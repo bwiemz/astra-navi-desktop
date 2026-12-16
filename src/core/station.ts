@@ -2624,11 +2624,16 @@ export class Station {
     if (this.devicesDocument.sealed) {
       // A sealed list that does not open throws: the station does not start without it.
       const text = await this.devicesDocument.read();
-      let list: unknown = [];
+      let list: unknown;
       try {
         list = text === null ? [] : field(JSON.parse(text) as unknown, "devices");
       } catch (error) {
         console.warn("[station] the list of paired devices could not be read:", error);
+      }
+      if (text !== null && !Array.isArray(list)) {
+        // It opened but is not a list of devices she can read: nobody is paired, he pairs
+        // again, and the next save keeps his copy beside the new list.
+        this.devicesDocument.keepAsideOnNextWrite();
       }
       this.stored = Array.isArray(list) ? list.filter(isStoredDevice).slice(0, MAX_DEVICES) : [];
       return;

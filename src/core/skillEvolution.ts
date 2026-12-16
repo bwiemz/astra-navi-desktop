@@ -434,6 +434,31 @@ export interface RollbackOutcome {
 export const SKILL_EVOLUTION_LEDGER_SEALED_FILE = "skill-evolution-ledger.enc" as const;
 export const SKILL_EVOLUTION_SIGNING_KEY_SEALED_FILE = "skill-evolution-signing-key.enc" as const;
 
+/**
+ * Why synthesis starts paused when her saved ledger is there but cannot be read. A sealed
+ * ledger is moved aside at the next save; a plain one (her test rigs) is not.
+ */
+const LEDGER_UNREADABLE_PAUSE_REASON = "The saved evolution ledger could not be read";
+const LEDGER_KEPT_ASIDE_PAUSE_REASON = `${LEDGER_UNREADABLE_PAUSE_REASON}, so it was kept aside`;
+
+/**
+ * Her skill-evolution signing key is there but does not hold a key. No new key is made over it,
+ * and nothing is signed or saved while it is refused: a new key would lose this one, and every
+ * skill generation it signed would quietly stop verifying.
+ */
+export class SkillEvolutionKeyUnreadableError extends Error {
+  constructor(fileName: string, cause?: unknown) {
+    super(
+      `The key her evolved skills are signed with ("${fileName}") cannot be read, so no new ` +
+        "key was made over it, and skill evolution is off. To start over, move that file out " +
+        "of her data folder: a new key is made at the next start, and the skills the old key " +
+        "signed will no longer verify.",
+      { cause },
+    );
+    this.name = "SkillEvolutionKeyUnreadableError";
+  }
+}
+
 export interface SkillEvolutionControllerOptions {
   store: CompiledSkillStore;
   ledgerPath?: string;
@@ -474,6 +499,8 @@ export class SkillEvolutionAdmissionController {
   private readonly explicitKeyPair: boolean;
   private keyPair: SkillEvolutionKeyPair;
   private keyPairPersisted = false;
+  /** Her key file was there but held no key (see `load`): every save and signature is refused. */
+  private unreadableKey: SkillEvolutionKeyUnreadableError | null = null;
   private readonly now: () => Date;
   private generations: SkillGenerationRecord[] = [];
   private events: SkillAdmissionEvent[] = [];
@@ -508,8 +535,9 @@ export class SkillEvolutionAdmissionController {
     this.now = options.now ?? (() => new Date());
   }
 
-  get publicKeyPem(): string {
-    return this.keyPair.publicKeyPem;
+  /** Her public key, or null while her key file is refused: the unsaved fresh one is not hers. */
+  get publicKeyPem(): string | null {
+    return this.unreadableKey ? null : this.keyPair.publicKeyPem;
   }
 
   get isAutoSynthesisPaused(): boolean {
@@ -521,6 +549,7 @@ export class SkillEvolutionAdmissionController {
   }
 
   resumeAutoSynthesis(): void {
+    this.refuseIfKeyUnreadable();
     this.autoSynthesisPaused = false;
     this.pauseReason = null;
     void this.persistLedger();
@@ -540,70 +569,133 @@ export class SkillEvolutionAdmissionController {
   status(): {
     autoSynthesisPaused: boolean;
     pauseReason: string | null;
-    keyId: string;
-    publicKeyFingerprintSha256: string;
+    keyId: string | null;
+    publicKeyFingerprintSha256: string | null;
     generationCount: number;
     activeSkills: number;
     recentEvents: readonly SkillAdmissionEvent[];
   } {
+    // While her key file is refused no key is shown: the unsaved fresh one is not hers.
+    const shownKey = this.unreadableKey ? null : this.keyPair;
     return {
       autoSynthesisPaused: this.autoSynthesisPaused,
       pauseReason: this.pauseReason,
-      keyId: this.keyPair.keyId,
-      publicKeyFingerprintSha256: this.keyPair.publicKeyFingerprintSha256,
+      keyId: shownKey?.keyId ?? null,
+      publicKeyFingerprintSha256: shownKey?.publicKeyFingerprintSha256 ?? null,
       generationCount: this.generations.length,
       activeSkills: this.store.list().filter((s) => s.status === "active").length,
       recentEvents: this.listEvents(20),
     };
   }
 
+  /**
+   * Reads her signing key and her ledger. A key file that is there but holds no key throws
+   * `SkillEvolutionKeyUnreadableError`, after the ledger is read (so a pause it holds still
+   * holds), and from then on every save and signature is refused with it.
+   */
   async load(): Promise<void> {
     if (!this.explicitKeyPair && this.signingKeyPath) {
+      let keyText: string | null = null;
       try {
-        const keyText = this.sealedSigningKey
+        keyText = this.sealedSigningKey
           ? await this.sealedSigningKey.read()
           : await readFile(this.signingKeyPath, "utf8");
-        if (keyText) {
-          const parsedKey = JSON.parse(keyText) as Partial<SkillEvolutionKeyPair>;
-          if (
-            typeof parsedKey.keyId === "string" &&
-            typeof parsedKey.publicKeyPem === "string" &&
-            typeof parsedKey.privateKeyPem === "string" &&
-            typeof parsedKey.publicKeyFingerprintSha256 === "string"
-          ) {
-            this.keyPair = {
-              keyId: parsedKey.keyId,
-              publicKeyPem: parsedKey.publicKeyPem,
-              privateKeyPem: parsedKey.privateKeyPem,
-              publicKeyFingerprintSha256: parsedKey.publicKeyFingerprintSha256,
-            };
-            this.keyPairPersisted = true;
-          }
-        }
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
           console.warn("[skillEvolution] could not load persisted Ed25519 signing key:", err);
         }
       }
-    }
-    if (!this.ledgerPath) return;
-    try {
-      const text = this.sealed
-        ? await this.sealed.read()
-        : await readFile(this.ledgerPath, "utf8");
-      if (!text) return;
-      const parsed = JSON.parse(text) as Partial<PersistedLedgerData>;
-      if (parsed.version === 1 && Array.isArray(parsed.generations)) {
-        this.generations = parsed.generations;
-        this.events = Array.isArray(parsed.events) ? parsed.events.slice(-MAX_ADMISSION_EVENTS) : [];
-        this.autoSynthesisPaused = parsed.autoSynthesisPaused === true;
-        this.pauseReason = typeof parsed.pauseReason === "string" ? parsed.pauseReason : null;
+      if (keyText) {
+        let parsedKey: Partial<SkillEvolutionKeyPair> | null = null;
+        let parseError: unknown;
+        try {
+          parsedKey = JSON.parse(keyText) as Partial<SkillEvolutionKeyPair> | null;
+        } catch (err) {
+          parseError = err;
+        }
+        if (
+          typeof parsedKey?.keyId === "string" &&
+          typeof parsedKey.publicKeyPem === "string" &&
+          typeof parsedKey.privateKeyPem === "string" &&
+          typeof parsedKey.publicKeyFingerprintSha256 === "string"
+        ) {
+          this.keyPair = {
+            keyId: parsedKey.keyId,
+            publicKeyPem: parsedKey.publicKeyPem,
+            privateKeyPem: parsedKey.privateKeyPem,
+            publicKeyFingerprintSha256: parsedKey.publicKeyFingerprintSha256,
+          };
+          this.keyPairPersisted = true;
+        } else {
+          // Her key is never replaced by itself: a new one would lose it, and every
+          // generation it signed would stop verifying. The file stays exactly as it is.
+          this.unreadableKey = new SkillEvolutionKeyUnreadableError(
+            this.sealedSigningKey?.sealedName ?? this.signingKeyPath,
+            parseError,
+          );
+        }
       }
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
-        console.warn("[skillEvolution] could not load evolution ledger:", err);
+    }
+    if (this.ledgerPath) {
+      let text: string | null = null;
+      let unreadable = false;
+      try {
+        text = this.sealed ? await this.sealed.read() : await readFile(this.ledgerPath, "utf8");
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+          console.warn("[skillEvolution] could not load evolution ledger:", err);
+          // A sealed ledger that does not open is moved aside at the next save by its own
+          // document, so nothing more is marked here.
+          unreadable = true;
+        }
+      }
+      if (text) {
+        let parsed: Partial<PersistedLedgerData> | null = null;
+        try {
+          parsed = JSON.parse(text) as Partial<PersistedLedgerData> | null;
+        } catch (err) {
+          console.warn("[skillEvolution] could not load evolution ledger:", err);
+        }
+        if (parsed?.version === 1 && Array.isArray(parsed.generations)) {
+          this.generations = parsed.generations;
+          this.events = Array.isArray(parsed.events)
+            ? parsed.events.slice(-MAX_ADMISSION_EVENTS)
+            : [];
+          this.autoSynthesisPaused = parsed.autoSynthesisPaused === true;
+          this.pauseReason = typeof parsed.pauseReason === "string" ? parsed.pauseReason : null;
+        } else {
+          // A sealed ledger she cannot read is kept aside, not written over.
+          this.sealed?.keepAsideOnNextWrite();
+          unreadable = true;
+        }
+      }
+      if (unreadable) {
+        // A ledger she cannot read never lifts a pause it may hold: synthesis starts paused
+        // until he resumes it.
+        this.autoSynthesisPaused = true;
+        // With her key refused nothing is ever written, so nothing is moved aside either.
+        this.pauseReason =
+          this.sealed && !this.unreadableKey
+            ? LEDGER_KEPT_ASIDE_PAUSE_REASON
+            : LEDGER_UNREADABLE_PAUSE_REASON;
       }
     }
+    if (this.unreadableKey) {
+      // Skill evolution really is off while her key is refused. A pause her ledger already
+      // holds keeps its own reason.
+      if (!this.autoSynthesisPaused) {
+        this.autoSynthesisPaused = true;
+        this.pauseReason =
+          "The signing key could not be read, so skill evolution is paused until " +
+          `"${this.sealedSigningKey?.sealedName ?? this.signingKeyPath}" is moved out of her data folder`;
+      }
+      throw this.unreadableKey;
+    }
+  }
+
+  /** Throws the key refusal from `load`, if there was one, before anything is saved or signed. */
+  private refuseIfKeyUnreadable(): void {
+    if (this.unreadableKey) throw this.unreadableKey;
   }
 
   private pushEvent(
@@ -643,6 +735,7 @@ export class SkillEvolutionAdmissionController {
    * and Ed25519 check passes.
    */
   async admit(request: AdmissionRequest): Promise<AdmissionOutcome> {
+    this.refuseIfKeyUnreadable();
     const localEvents: SkillAdmissionEvent[] = [];
     const baseSkill = structuredClone(request.skill);
 
@@ -1040,6 +1133,7 @@ export class SkillEvolutionAdmissionController {
    * when rolling back generation 1). Verifies the target generation's Ed25519 signature before restoring!
    */
   async rollback(skillId: string, targetGeneration?: number): Promise<RollbackOutcome> {
+    this.refuseIfKeyUnreadable();
     const history = this.generations
       .filter((g) => g.skillId === skillId)
       .sort((a, b) => a.generation - b.generation);
@@ -1140,6 +1234,8 @@ export class SkillEvolutionAdmissionController {
   }
 
   private persistLedger(): Promise<void> {
+    // Thrown here, before the write is queued, so the caller sees it and nothing is written.
+    this.refuseIfKeyUnreadable();
     if (!this.ledgerPath) return Promise.resolve();
     const target = this.ledgerPath;
     const keyTarget = this.signingKeyPath;

@@ -460,7 +460,9 @@ export class McpLockfileStore {
       await rename(this.filePath, aside);
       console.warn(`[mcp] "${basename(this.filePath)}" did not open; it is kept as "${aside}".`);
     }
-    // A sealed copy that did not open is moved aside by the write itself (`SealedDocument`).
+    // A sealed copy that did not open is moved aside by the write itself (`SealedDocument`);
+    // one that opened but was not a lockfile is marked, so the write moves it aside too.
+    this.sealed?.keepAsideOnNextWrite();
     await this.save();
     return { reset: true };
   }

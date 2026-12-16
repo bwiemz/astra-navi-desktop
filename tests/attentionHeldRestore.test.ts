@@ -280,6 +280,79 @@ describe("what the arbiter holds survives a restart (G44)", () => {
     arbiter.dispose();
   });
 
+  // Next-side adaptation for #258 (X11 lock read alongside the idle time) × G44: a lock the
+  // screen saver answers on a poll is a known lock, without a push or a lock probe.
+  it("a polled X11 lock keeps restored items waiting; a polled unlock frees them", async () => {
+    let reading: DesktopIdle = { idleMs: 1000, signal: "desktop", locked: true };
+    const bus = new OsContextEventBus({ desktopIdleFn: () => Promise.resolve(reading) });
+    const { arbiter, events } = arbiterWithEvents();
+    arbiter.restoreHeld(held([restored("r1")], { baseline: "away_from_desk" }));
+    arbiter.attachOsEventBus(bus);
+
+    const locked = await bus.pollOnce({ forceEmit: true });
+    expect(locked.lockKnown).toBe(true);
+    expect(arbiter.currentState()).toBe("away_from_desk");
+    expect(arbiter.hasPendingAutoFlush()).toBe(false);
+
+    reading = { idleMs: 0, signal: "desktop", locked: false };
+    const unlocked = await bus.pollOnce({ forceEmit: true });
+    expect(unlocked.lockKnown).toBe(true);
+    expect(arbiter.currentState()).toBe("idle_at_desk");
+    expect(arbiter.hasPendingAutoFlush()).toBe(true);
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(events).toHaveLength(1);
+    expect(events[0]?.fromState).toBe("away_from_desk");
+    arbiter.dispose();
+  });
+
+  it("an unanswered poll keeps restored items waiting, inside the 15 s lock hold and after it", async () => {
+    let clock = 1_000_000;
+    const readings: DesktopIdle[] = [
+      { idleMs: 1000, signal: "desktop", locked: true },
+      { idleMs: 1000, signal: "desktop" },
+      { idleMs: 1000, signal: "desktop" },
+      { idleMs: 0, signal: "desktop", locked: false },
+    ];
+    const bus = new OsContextEventBus({
+      now: () => clock,
+      desktopIdleFn: () => Promise.resolve(readings.shift() ?? { idleMs: 0, signal: "desktop" }),
+    });
+    const { arbiter, events } = arbiterWithEvents();
+    arbiter.restoreHeld(held([restored("r1")], { baseline: "away_from_desk" }));
+    arbiter.attachOsEventBus(bus);
+
+    await bus.pollOnce({ forceEmit: true });
+    expect(arbiter.currentState()).toBe("away_from_desk");
+
+    // The screen saver is slow once, 3 s later: the lock read just before still holds, but the
+    // poll itself does not know the lock.
+    clock += 3_000;
+    const held3s = await bus.pollOnce({ forceEmit: true });
+    expect(held3s.screenLocked).toBe(true);
+    expect(held3s.lockKnown).toBe(false);
+    expect(arbiter.currentState()).toBe("away_from_desk");
+    expect(arbiter.hasPendingAutoFlush()).toBe(false);
+
+    // Still unanswered past the hold: the lock is let go, but an unknown unlock is no return.
+    clock += 15_000;
+    const pastHold = await bus.pollOnce({ forceEmit: true });
+    expect(pastHold.screenLocked).toBe(false);
+    expect(pastHold.lockKnown).toBe(false);
+    expect(arbiter.currentState()).toBe("idle_at_desk");
+    expect(arbiter.hasPendingAutoFlush()).toBe(false);
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(events).toHaveLength(0);
+
+    // An answered unlock frees them.
+    clock += 1_000;
+    await bus.pollOnce({ forceEmit: true });
+    expect(arbiter.hasPendingAutoFlush()).toBe(true);
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(events).toHaveLength(1);
+    expect(events[0]?.fromState).toBe("away_from_desk");
+    arbiter.dispose();
+  });
+
   it("a failing, then slow, game detector at start keeps a restored gaming return waiting", async () => {
     const dir = await mkdtemp(join(tmpdir(), "held-restore-games-"));
     try {

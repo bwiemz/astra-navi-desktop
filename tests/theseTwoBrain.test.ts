@@ -3,7 +3,7 @@
  * outside text after his words. Every saved form of the turn keeps only the stub
  * `[asked with marks A and B]`; nothing in a mark vouches for an address or counts as his words.
  */
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -498,6 +498,40 @@ describe("his turn carries the marks", () => {
     const file = await readFile(join(dir, "conversation.json"), "utf8");
     expect(file).toContain(MARKS_STUB);
     expect(file).toContain("How far apart are they?");
+    expect(file).not.toContain(canary);
+    expect(file).not.toContain("marked_pair");
+  });
+
+  it("a saved conversation from a newer version is set aside as it was, and the fresh one keeps only the stub", async () => {
+    const canary = "CanaryNewerEnvelope9c1e";
+    const original = JSON.stringify({
+      version: 3,
+      localOnly: false,
+      items: [{ type: "user", text: "An older question" }],
+    });
+    await writeFile(join(dir, "conversation.json"), original);
+    const { marksForTurn } = holding([
+      mark("A", `if (Ammo == 0) ${canary}();`, { anchor: FILE }),
+      B,
+    ]);
+    const r = await atThisPc(dir, { budgets: false, history: true, deps: { marksForTurn } });
+    r.script.reply = (prompt) => prompt.say("[[thinking]] They may be linked, Captain.");
+    r.brain.send(ASK);
+    await r.brain.whenIdle();
+    expect(r.prompts[0]?.text).toContain(canary);
+    await r.config.whenSaved();
+    await r.brain.dispose();
+
+    // The newer build's file is kept beside the new one, byte for byte.
+    const aside = (await readdir(dir)).filter((name) =>
+      name.startsWith("conversation.json.unopened-"),
+    );
+    expect(aside).toHaveLength(1);
+    expect(await readFile(join(dir, aside[0] as string), "utf8")).toBe(original);
+    // The new one starts fresh and holds his words and the stub, never the marks.
+    const file = await readFile(join(dir, "conversation.json"), "utf8");
+    expect(file).not.toContain("An older question");
+    expect(file).toContain(MARKS_STUB);
     expect(file).not.toContain(canary);
     expect(file).not.toContain("marked_pair");
   });

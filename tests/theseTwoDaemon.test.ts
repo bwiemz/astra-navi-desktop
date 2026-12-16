@@ -95,6 +95,35 @@ describe("these two in the daemon", () => {
   );
 
   it(
+    "a lock her OS bus reads on X11 (the screen saver, beside the idle time) drops both marks",
+    async () => {
+      const { daemon, wiring, events } = await started();
+      const bus = daemon.getOsEventBus();
+      if (!bus) throw new Error("no OS bus");
+      // As GNOME and KDE answer on X11 (#258): idle time, and the lock when asked. No window
+      // reading: the adapter is taken out of the poll.
+      const options = Reflect.get(bus, "options") as Record<string, unknown>;
+      let locked = false;
+      options["adapter"] = undefined;
+      options["desktopIdleFn"] = () =>
+        Promise.resolve({ idleMs: 4000, signal: "desktop" as const, locked });
+      wiring.store.put(markOf("A", "CanaryX11Lock"));
+      wiring.store.put(markOf("B", "CanaryX11LockToo"));
+      await wiring.reanchor("A", false); // sends the panel with both
+
+      await bus.pollOnce({ forceEmit: true });
+      expect(wiring.store.all().map((m) => m.label)).toEqual(["A", "B"]);
+
+      locked = true;
+      expect((await bus.pollOnce({ forceEmit: true })).screenLocked).toBe(true);
+      expect(wiring.store.all()).toEqual([]);
+      const marks = events.flatMap((e) => (e.type === "marks" ? [e.view] : []));
+      expect(marks.at(-1)).toEqual({ marks: [], evidence: [], notice: null, awaitingCopy: false });
+    },
+    testLimit(30_000),
+  );
+
+  it(
     "her stop drops both marks, and her settings start with the switch off",
     async () => {
       const { daemon, wiring } = await started();

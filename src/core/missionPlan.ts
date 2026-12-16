@@ -1042,6 +1042,9 @@ function sealedArtifactName(missionId: string, file: string): string {
   return `${SEALED_ARTIFACT_PREFIX}${missionId}.${file}`.replace(/\.{2,}/g, ".") + ".enc";
 }
 
+/** The version the missions file is written with; a file with a higher one is not read as hers. */
+const MISSIONS_FILE_VERSION = 1;
+
 export class MissionBoard {
   private readonly deps: MissionDeps;
   private missions: DurableMission[] = [];
@@ -1318,8 +1321,11 @@ export class MissionBoard {
     if (text !== null) {
       let lost = false;
       try {
-        const raw = JSON.parse(text) as { missions?: unknown } | null;
-        if (Array.isArray(raw?.missions)) {
+        const raw = JSON.parse(text) as { version?: unknown; missions?: unknown } | null;
+        if (typeof raw?.version === "number" && raw.version > MISSIONS_FILE_VERSION) {
+          // A newer version wrote this: it is not read as hers, and is kept as it is.
+          lost = true;
+        } else if (Array.isArray(raw?.missions)) {
           found = raw.missions.flatMap((entry) => {
             const mission = readMission(entry);
             if (!mission) lost = true;
@@ -1333,16 +1339,23 @@ export class MissionBoard {
       }
       // What could not be read is about to be written over: one copy of it is kept.
       if (lost) {
-        const bad = `${this.deps.file}.bad`;
-        const keep = this.deps.encryptedStore
-          ? new SealedDocument(bad, this.deps.encryptedStore).write(text)
-          : writeFile(bad, text, { encoding: "utf8", mode: 0o600 }).then(() => chmod(bad, 0o600));
-        await keep.catch((error: unknown) =>
-          console.warn("[missions] the unreadable file could not be kept:", error),
-        );
-        console.warn(
-          `[missions] part of ${this.deps.file} could not be read as missions; a copy is in ${this.deps.file}.bad`,
-        );
+        if (this.sealed) {
+          // The sealed file is moved aside by the next write, under a name that says it did not open.
+          this.sealed.keepAsideOnNextWrite();
+          console.warn(
+            `[missions] part of ${this.deps.file} could not be read as missions; the file is kept as it is when the missions are next written down`,
+          );
+        } else {
+          const bad = `${this.deps.file}.bad`;
+          await writeFile(bad, text, { encoding: "utf8", mode: 0o600 })
+            .then(() => chmod(bad, 0o600))
+            .catch((error: unknown) =>
+              console.warn("[missions] the unreadable file could not be kept:", error),
+            );
+          console.warn(
+            `[missions] part of ${this.deps.file} could not be read as missions; a copy is in ${this.deps.file}.bad`,
+          );
+        }
       }
     }
     let changed = false;
@@ -1382,7 +1395,11 @@ export class MissionBoard {
   }
 
   private save(): Promise<void> {
-    const snapshot = JSON.stringify({ version: 1, missions: this.missions }, null, 2);
+    const snapshot = JSON.stringify(
+      { version: MISSIONS_FILE_VERSION, missions: this.missions },
+      null,
+      2,
+    );
     // Every cancel made so far is in this snapshot: once it is written, they all are.
     const cancelsCovered = [...this.unsavedCancels.keys()];
     const { file } = this.deps;

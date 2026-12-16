@@ -148,7 +148,19 @@ export class OfflineCoordinator {
           raw = await readFile(file, "utf8");
           await chmod(file, 0o600).catch(() => undefined);
         }
-        const parsed = raw === null ? null : (JSON.parse(raw) as unknown);
+        let parsed: unknown = null;
+        if (raw !== null) {
+          try {
+            parsed = JSON.parse(raw) as unknown;
+          } catch (error) {
+            console.warn(`[offline] failed to load outbox ${file}:`, error);
+          }
+          if (!Array.isArray(parsed)) {
+            // It opened but is not a list she can read (damaged, or written by a newer
+            // version): she starts with an empty outbox, and the next save keeps his copy aside.
+            sealed?.keepAsideOnNextWrite();
+          }
+        }
         if (Array.isArray(parsed)) {
           const fromDisk = parsed.filter(
             (item): item is DeferredOutboxJob =>

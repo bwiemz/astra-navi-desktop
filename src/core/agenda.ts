@@ -392,8 +392,20 @@ export class Agenda {
     try {
       const text = this.sealed ? await this.sealed.read() : await readFile(this.deps.file, "utf8");
       if (text === null) return;
-      const parsed = OwnFile.safeParse(JSON.parse(text));
-      if (parsed.success) {
+      let parsed: ReturnType<typeof OwnFile.safeParse> | null;
+      try {
+        parsed = OwnFile.safeParse(JSON.parse(text));
+      } catch {
+        parsed = null;
+      }
+      if (!parsed?.success) {
+        // It opened but is not a list she can read (damaged, or written by a newer version):
+        // she starts empty, and the next save keeps his copy beside the new one.
+        this.sealed?.keepAsideOnNextWrite();
+        console.warn(
+          "[agenda] her saved list could not be read; it is kept aside and she starts empty.",
+        );
+      } else {
         written = parsed.data.entries.length;
         const oldest = this.now().getTime() - KEEP_OWN_MS;
         const seen = new Set<string>();
