@@ -20,6 +20,14 @@ test desktop (`scripts/test-desktop.sh`), never on the real one.
 - `diff.html` (selects the diff rows on load), `diff_late.html` (the same after 33 s), `bigdiff.html` (4,000 rows),
   `diff.txt`, `a.txt`, `b.txt`: fixtures.
 - `user.js`: Firefox profile preferences that block the network for the throwaway profile.
+- `live_a.sh` with `live_a.ts`: Task 14's live check of Part A. A headless daemon on a throwaway data folder takes
+  marks with its own `marks.capture` call from Konsole, meld, Firefox, Chrome (`--force-renderer-accessibility`) and
+  KWrite, with no key or click anywhere; the outcomes go to a results folder outside the repository.
+- `atspi_do.py`: its AT-SPI steps: selections, Konsole's Copy, and a paste into KWrite, which is the ground truth for
+  what Konsole has selected.
+- `klipper_standin.py`: a stand-in `org.kde.klipper` (Plasma 6 runs Klipper inside plasmashell, which the test
+  desktop does not start) that answers `getClipboardContents`; `setClipboardContents` puts a copy in.
+- `diff_same.html`: `diff.html` with the selection inside one cell.
 
 Browsers run with throwaway profiles, the network blocked (proxy `127.0.0.1:9`, DNS off) and Chrome with
 `--password-store=basic`. GTK programs started from an Electron or VS Code shell need `env -u NO_AT_BRIDGE`.
