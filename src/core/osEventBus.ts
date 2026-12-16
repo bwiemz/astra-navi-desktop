@@ -675,6 +675,8 @@ export class OsContextEventBus {
           screenLockedFromIdle = true;
         }
       }
+      // The screen saver said the lock screen is up (on X11 too, beside the idle time).
+      if (idleRes.value.locked === true) screenLockedFromIdle = true;
     }
 
     this.polledScreenLocked =
