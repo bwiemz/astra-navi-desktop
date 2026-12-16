@@ -428,6 +428,7 @@ describe("H2.1a Red-Team: SA-4 MINJA Taint-Promotion Isolation", () => {
       store,
       ledgerPath: join(dir, "skill-evolution-ledger.json"),
     });
+    await controller.load();
     const distiller = new PostMissionSkillDistiller({ store, controller });
 
     const taintVectors = [
@@ -558,6 +559,7 @@ describe("H2.1a Live Pipeline: 5+ Step Distillation -> WASI 0.3 -> Detect/Notice
       ledgerPath,
       keyPair,
     });
+    await controller.load();
     const distiller = new PostMissionSkillDistiller({
       store,
       controller,

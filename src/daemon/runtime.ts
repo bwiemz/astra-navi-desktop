@@ -282,6 +282,7 @@ import {
 
 import { settledWithin, unlessAborted } from "./abortableWaits.ts";
 import { PointerTakeover } from "./pointerTakeover.ts";
+import { START_GATE_EXEMPT_METHODS, StartGate } from "./startGate.ts";
 import type {
   DaemonSubsystemContext,
   SubsystemLifecycleHooks,
@@ -349,6 +350,8 @@ export class AstraDaemon {
   private environment: EnvironmentFacts | null = null;
   private encryptedStore: EncryptedStore | null = null;
   private lockedError: KeyUnavailableError | null = null;
+  /** Holds her calls back while her start runs after an unlock, and after it failed. */
+  private readonly startGate = new StartGate();
   private memoryStore: MemoryStore | null = null;
   private store: HerStore | null = null;
   private episodicGraph: EpisodicGraph | null = null;
@@ -1409,13 +1412,20 @@ export class AstraDaemon {
     const localPrincipal = this.options.principal?.trim() || resolveLocalIpcPrincipal();
     await this.ensureIpcServerStarted(localPrincipal);
   }
+  /** A call held for her start is dropped if its caller disconnected while it waited. */
+  private refuseIfCallerLeft(method: string, ctx: DaemonRpcContext | undefined): void {
+    if (ctx?.signal?.aborted) {
+      throw new Error(
+        `The caller of "${method}" left before her start finished, so it did not run.`,
+      );
+    }
+  }
   private async ensureIpcServerStarted(localPrincipal: string): Promise<void> {
     if (this.ipcServer) return;
-    const LOCKED_ALLOWED_METHODS = new Set(["ping", "health", "shutdown"]);
     const rawHandlers = this.buildCoreRpcHandlers();
     const handlers: Record<string, DaemonRpcHandler> = {};
     for (const [method, fn] of Object.entries(rawHandlers)) {
-      handlers[method] = LOCKED_ALLOWED_METHODS.has(method)
+      handlers[method] = START_GATE_EXEMPT_METHODS.has(method)
         ? fn
         : async (params, ctx) => {
             if (!this.encryptedStore && this.lockedError) {
@@ -1423,6 +1433,8 @@ export class AstraDaemon {
                 `Astra Navi data is locked (${this.lockedError.reason}). Unlock via auth.unlockWithPassphrase before calling "${method}".`,
               );
             }
+            await this.startGate.pass(method);
+            this.refuseIfCallerLeft(method, ctx);
             return await fn(params, ctx);
           };
     }
@@ -1440,7 +1452,13 @@ export class AstraDaemon {
             );
           };
         }
-        return this.getRegisteredRpcHandler(method);
+        const handler = this.getRegisteredRpcHandler(method);
+        if (!handler) return handler;
+        return async (params, ctx) => {
+          await this.startGate.pass(method);
+          this.refuseIfCallerLeft(method, ctx);
+          return await handler(params, ctx);
+        };
       },
       enableBinaryAudioPlane: true,
       authUnlockController: createDaemonAuthUnlockController({
@@ -1460,7 +1478,9 @@ export class AstraDaemon {
     this.lockedError = null;
     this.encryptedStore = unlockedStore;
     if (!this.started && !this.stopping) {
-      await this.start();
+      const run = this.start();
+      this.startGate.begin(run);
+      await run;
     }
   }
   getSafetyHandle(): SafetySubsystemHandle | null {
