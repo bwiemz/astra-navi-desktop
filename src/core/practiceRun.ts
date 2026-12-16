@@ -30,6 +30,13 @@ export const ANSWER_WINDOW_MS = 60_000;
  */
 export const CHECK_LIMIT_MS = 8_000;
 
+/**
+ * How long a start waits for its card. Every step shown in full is looked up first, so a long
+ * lesson on a slow desktop takes seconds; past this a lookup is stuck. The start is given up, and
+ * one waiting behind it goes on.
+ */
+export const START_LIMIT_MS = 30_000;
+
 export const PRACTICE_LINES = {
   /** The card text by help level. */
   hintInstruction: 'Say "hint" for a hint, or "show me that part again".',
@@ -67,6 +74,7 @@ export const PRACTICE_LINES = {
   /** Plain refusals from `start`. */
   noSuchLesson: "I can't find that lesson.",
   couldNotStart: "I couldn't start that lesson.",
+  startTooSlow: "I couldn't start that lesson: it took too long.",
 } as const;
 
 export type PracticeAction = "next" | "hint" | "again" | "done" | "stop" | "pick" | "yes" | "no";
@@ -88,7 +96,7 @@ function realTimer(fn: () => void, ms: number): () => void {
   return () => clearTimeout(timer);
 }
 
-/** The outcome check ran past CHECK_LIMIT_MS. */
+/** A limit (CHECK_LIMIT_MS, START_LIMIT_MS) passed first. */
 const TOO_SLOW = Symbol("too-slow");
 
 type Phase = "running" | "ending" | "asking" | "over";
@@ -239,16 +247,30 @@ export class PracticeRuns {
         ? [this.quietCard(lesson)]
         : lesson.steps.map((_s, i) => this.stepInput(lesson, levels, i, undefined));
     const startedAt = this.deps.now();
-    let session: GuidedCoachSession;
+    const giveUp = new AbortController();
+    let session: GuidedCoachSession | typeof TOO_SLOW;
     try {
-      session = await this.deps.coach.start(lesson.name, {
-        steps,
-        practice: { lessonId: lesson.id, name: lesson.name },
-        ...(lesson.app ? { resolveWindow: this.appResolver(lesson.app) } : {}),
-      });
+      session = await this.within(
+        this.deps.coach.start(lesson.name, {
+          steps,
+          practice: { lessonId: lesson.id, name: lesson.name },
+          ...(lesson.app ? { resolveWindow: this.appResolver(lesson.app) } : {}),
+          signal: giveUp.signal,
+        }),
+        START_LIMIT_MS,
+      );
     } catch (error) {
       const reason = error instanceof Error && error.message ? error.message : "";
       return { started: false, reason: reason || PRACTICE_LINES.couldNotStart };
+    }
+    if (session === TOO_SLOW) {
+      giveUp.abort();
+      return { started: false, reason: PRACTICE_LINES.startTooSlow };
+    }
+    // Other coaching, a stop or a lock can close the card while its steps are looked up. A run on
+    // a closed card would take his words and could store an attempt he never saw.
+    if (this.deps.coach.getSession(session.sessionId)?.active !== true) {
+      return { started: false, reason: PRACTICE_LINES.couldNotStart };
     }
     this.run = {
       lesson,
@@ -523,8 +545,9 @@ export class PracticeRuns {
     const folder = basename(outcome.folder) || outcome.folder;
     let verdict: OutcomeVerdict | typeof TOO_SLOW;
     try {
-      verdict = await this.withinCheckLimit(
+      verdict = await this.within(
         checkOutcome(outcome, run.startedAt, this.deps.outcomeDeps),
+        CHECK_LIMIT_MS,
       );
     } catch {
       console.warn("[practice] the outcome check threw; asking instead");
@@ -564,16 +587,14 @@ export class PracticeRuns {
     }
   }
 
-  /** The check's verdict, or TOO_SLOW once CHECK_LIMIT_MS pass first. A throw passes through. */
-  private withinCheckLimit(
-    check: Promise<OutcomeVerdict>,
-  ): Promise<OutcomeVerdict | typeof TOO_SLOW> {
+  /** What `work` gives, or TOO_SLOW once `limitMs` pass first. A throw passes through. */
+  private within<T>(work: Promise<T>, limitMs: number): Promise<T | typeof TOO_SLOW> {
     return new Promise((resolve, reject) => {
-      const clear = this.setTimer(() => resolve(TOO_SLOW), CHECK_LIMIT_MS);
-      check.then(
-        (verdict) => {
+      const clear = this.setTimer(() => resolve(TOO_SLOW), limitMs);
+      work.then(
+        (result) => {
           clear();
-          resolve(verdict);
+          resolve(result);
         },
         (error: unknown) => {
           clear();

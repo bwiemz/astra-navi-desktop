@@ -1424,6 +1424,8 @@ export class GuidedCoach {
       unifiedTarget?: GuidedCoachUnifiedTargetContext;
       /** Walks a lesson he wrote: anchors only to `resolveWindow`, rings only a name match. */
       practice?: { lessonId: string; name: string };
+      /** Aborted: the caller gave up waiting. No card comes up, and one already up is closed. */
+      signal?: AbortSignal;
     } = {},
   ): Promise<GuidedCoachSession> {
     const cleanTask = sanitizeCoachText(task, 200) || "Guided walkthrough";
@@ -1495,6 +1497,8 @@ export class GuidedCoach {
           }
         : {}),
     };
+    // Given up on during a lookup above: the card that is up by now stays.
+    if (options.signal?.aborted) throw new Error("The coaching start was given up.");
     // A new session replaces an active one: say so, so a listener is not left with a live ghost.
     const prior = this.activeSessionId ? this.sessions.get(this.activeSessionId) : undefined;
     if (prior?.active) {
@@ -1503,10 +1507,13 @@ export class GuidedCoach {
     }
     this.sessions.set(sessionId, session);
     this.activeSessionId = sessionId;
+    const giveUp = (): void => void this.stop(sessionId);
+    options.signal?.addEventListener("abort", giveUp, { once: true });
 
     for (let i = templates.length - 1; i >= 0; i -= 1) {
       await this.resolveStep(session, i, i === 0);
     }
+    options.signal?.removeEventListener("abort", giveUp);
     session.stepIndex = 0;
     const view = this.emitUpdate(session);
     this.notify(view, "start");

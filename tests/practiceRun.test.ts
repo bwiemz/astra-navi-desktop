@@ -19,6 +19,7 @@ import {
   CHECK_LIMIT_MS,
   PRACTICE_LINES,
   PracticeRuns,
+  START_LIMIT_MS,
 } from "../src/core/practiceRun.ts";
 import type { SpatialContextBinder } from "../src/core/spatialBinding.ts";
 import { manualTimers } from "./helpers/manualTimers.ts";
@@ -928,6 +929,89 @@ describe("PracticeRuns overlapping starts", () => {
     expect(r.shown.now?.practice?.lessonId).toBe(other.id);
     expect(r.shown.now?.active).toBe(true);
     expect(r.attempts()).toEqual([expect.objectContaining({ ended: "stopped" })]);
+  });
+
+  /** Holds the window lookup numbered `n` (1: before the session exists, 2: its first step). */
+  async function heldStart(n: number) {
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let arrived: () => void = () => undefined;
+    const reached = new Promise<void>((resolve) => {
+      arrived = resolve;
+    });
+    const r = await makeRig({
+      lesson: { app: "blender" },
+      windows: [WIN()],
+      onLayout: async (call) => {
+        if (call !== n) return;
+        arrived();
+        await gate;
+      },
+    });
+    return { r, reached, release };
+  }
+
+  it("does not start when other coaching takes the card while the practice is starting", async () => {
+    const { r, reached, release } = await heldStart(2);
+    const starting = r.runs.start(r.lesson.id);
+    await reached;
+    const other = await r.coach.start("Bake a cake", {
+      steps: [{ label: "Mix", instruction: "Mix the eggs.", highlight: false }],
+    });
+    release();
+    expect(await starting).toEqual({ started: false, reason: PRACTICE_LINES.couldNotStart });
+    // No run is left on the closed card: his words go elsewhere, and "done" stores nothing.
+    expect(r.runs.active()).toBeNull();
+    expect(await r.runs.command("done")).toBe(false);
+    await r.runs.settled();
+    expect(r.attempts()).toHaveLength(0);
+    // The other coaching is untouched.
+    expect(r.coach.getSession()?.sessionId).toBe(other.sessionId);
+    expect(r.shown.now?.sessionId).toBe(other.sessionId);
+  });
+
+  it("does not start when the coach is stopped while the practice is starting", async () => {
+    const { r, reached, release } = await heldStart(2);
+    const starting = r.runs.start(r.lesson.id);
+    await reached;
+    await r.coach.stop();
+    release();
+    expect(await starting).toEqual({ started: false, reason: PRACTICE_LINES.couldNotStart });
+    expect(r.runs.active()).toBeNull();
+    expect(r.shown.now).toBeNull();
+    expect(r.attempts()).toHaveLength(0);
+  });
+
+  it.each([
+    ["before its card is up", 1],
+    ["on its first step", 2],
+  ])("gives up on a start that hangs %s, so the next one works", async (_where, n) => {
+    const { r, reached, release } = await heldStart(n);
+    const other = await r.store.addLesson(draft({ name: "Rename the hero" }));
+    const hung = r.runs.start(r.lesson.id);
+    await reached;
+    const next = r.runs.start(other.id);
+    await r.timers.armed(START_LIMIT_MS);
+    expect(r.timers.fire(START_LIMIT_MS)).toBe(1);
+    expect(await hung).toEqual({ started: false, reason: PRACTICE_LINES.startTooSlow });
+    expect(await next).toMatchObject({ started: true });
+    expect(r.runs.active()?.lessonId).toBe(other.id);
+    // The hung lookup answering late neither takes the live card nor stores anything.
+    release();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(r.runs.active()?.lessonId).toBe(other.id);
+    expect(r.coach.isPracticeActive()).toBe(true);
+    expect(r.shown.now?.practice?.lessonId).toBe(other.id);
+    await r.runs.settled();
+    expect(r.attempts()).toHaveLength(0);
+  });
+
+  it("clears the start's limit once the card is up", async () => {
+    const r = await makeRig();
+    expect(await r.runs.start(r.lesson.id)).toMatchObject({ started: true });
+    expect(r.timers.count(START_LIMIT_MS)).toBe(0);
   });
 });
 
