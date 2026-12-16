@@ -503,9 +503,14 @@ export class Hands {
   }
 
   private releaseSwitchHold(): void {
+    releaseHold(this.takeSwitchHold());
+  }
+
+  /** The hold, no longer this helper's: the next request takes a new one. */
+  private takeSwitchHold(): Promise<() => void> | null {
     const pending = this.switchHold;
     this.switchHold = null;
-    void pending?.then((release) => release()).catch(() => undefined);
+    return pending;
   }
 
   private onLine(line: string): void {
@@ -811,9 +816,12 @@ export class Hands {
     }
     const child = this.child;
     if (!child) return;
+    // The hold this rest lets go of is taken now: a request while it waits below takes a hold of
+    // its own (for a new helper, or for this one), which this rest must not release (M2).
+    const hold = this.takeSwitchHold();
     if (this.windowListener) {
       await this.ask("rest", {}, 4000).catch(() => undefined);
-      this.releaseSwitchHold();
+      releaseHold(hold);
       if (this.restTimer) clearTimeout(this.restTimer);
       this.restTimer = null;
       return;
@@ -834,7 +842,7 @@ export class Hands {
       });
     });
     this.switchOn = false;
-    this.releaseSwitchHold();
+    releaseHold(hold);
   }
 
   async dispose(): Promise<void> {
@@ -851,6 +859,11 @@ export class Hands {
 
 /** Counts the hands made, so each holds the switch under its own name. */
 let handsMade = 0;
+
+/** Lets go of a hold once it has been taken; one that failed was never held. */
+function releaseHold(pending: Promise<() => void> | null): void {
+  void pending?.then((release) => release()).catch(() => undefined);
+}
 
 /** Puts the desktop's accessibility switch back to off, for a helper that could not. */
 function restoreAccessibilitySwitch(): void {

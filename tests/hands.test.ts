@@ -966,6 +966,100 @@ describe("her hands and the owner of the accessibility switch", () => {
     expect(release).toHaveBeenCalledTimes(1);
   });
 
+  /** An owner whose every hold has a release of its own, so a test can tell which one went. */
+  function countingOwner(): { owner: AccessibilitySwitch; holds: number; released: number[] } {
+    const state = {
+      owner: undefined as unknown as AccessibilitySwitch,
+      holds: 0,
+      released: [] as number[],
+    };
+    state.owner = {
+      hold: vi.fn(() => {
+        const which = ++state.holds;
+        return Promise.resolve(() => void state.released.push(which));
+      }),
+    } as unknown as AccessibilitySwitch;
+    return state;
+  }
+
+  const CONTROLS = { ok: true, controls: [], more: 0, text: [] };
+
+  /** Answers every request the helper has been sent so far, and the ones it is sent next. */
+  function answerAll(helper: FakeHelper): void {
+    helper.auto = () => CONTROLS;
+    for (const request of helper.requests) helper.say({ id: request["id"], ...CONTROLS });
+  }
+
+  it("a request while rest waits for the old helper to go keeps its own hold (M2)", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const owner = countingOwner();
+      const { hands, helpers, current } = setup(undefined, owner.owner);
+      void hands.abilities().catch(() => undefined);
+      await flush();
+      current().auto = () => CONTROLS;
+      await hands.controls(TARGET);
+      expect(owner.holds).toBe(1);
+      const old = current();
+      old.auto = null;
+      old.leavesWhenClosed = false;
+      const resting = hands.rest();
+      await flush();
+
+      // A request while the old helper is still being waited for starts a new one.
+      const again = hands.controls(TARGET);
+      await flush();
+      expect(helpers).toHaveLength(2);
+      answerAll(current());
+      await again;
+      expect(owner.holds).toBe(2);
+
+      await vi.advanceTimersByTimeAsync(3100);
+      await resting;
+      await flush();
+      // Only the old helper's hold went; the new helper's still holds the switch on.
+      expect(owner.released).toEqual([1]);
+      await hands.dispose();
+      await flush();
+      expect(owner.released).toEqual([1, 2]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a request while rest asks a window-following helper to let go keeps its own hold (M2)", async () => {
+    const owner = countingOwner();
+    const { hands, helpers, current } = setup(undefined, owner.owner);
+    const following = hands.followWindows(() => undefined);
+    await flush();
+    current().say({
+      id: current().last()["id"],
+      ok: true,
+      bus: ":1.5",
+      path: "/W",
+      interface: "i",
+    });
+    await following;
+    current().auto = () => CONTROLS;
+    await hands.controls(TARGET);
+    expect(owner.holds).toBe(1);
+
+    // The helper is slow to answer "rest"; a request comes in meanwhile.
+    current().auto = (request) => (request["op"] === "rest" ? null : CONTROLS);
+    const resting = hands.rest();
+    await flush();
+    const restAsk = current().last();
+    expect(restAsk).toMatchObject({ op: "rest" });
+    await hands.controls(TARGET);
+    expect(owner.holds).toBe(2);
+    current().say({ id: restAsk["id"], ok: true });
+    await resting;
+    await flush();
+    expect(helpers).toHaveLength(1);
+    expect(owner.released).toEqual([1]);
+    await hands.dispose();
+  });
+
   it.runIf(process.platform === "linux")(
     "the helper is told the owner holds the switch",
     async () => {
