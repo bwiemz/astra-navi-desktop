@@ -1,5 +1,5 @@
 import type { AichanBridge, DetailItem, IdeCanOpenAnswer } from "../../shared/ipc.ts";
-import { itemWords, storyCard, type StoryCardClose } from "./storyCard.ts";
+import { itemWords, storyCard } from "./storyCard.ts";
 
 /**
  * The card under her reply (8B-3b): what her tools read, word for word. Each item shows where it
@@ -34,6 +34,9 @@ const COPIED_SHOWN_MS = 1_400;
 
 /** Said for an open that failed with no reason from main (its call itself failed). */
 const COULD_NOT_OPEN = "Her editor could not open that file.";
+
+/** Said beside "Don't bring this up again" when it was refused or failed; settings says it too. */
+const COULD_NOT_CHANGE = "Could not change that story.";
 
 /** Each card on the page with jumps, and how it asks main again which of them can be opened. */
 const askAgain = new WeakMap<Element, () => void>();
@@ -171,20 +174,36 @@ function showStoryLine(
       const line = document.createElement("p");
       line.className = "detail-callback-line";
       const off = button("code-copy-btn detail-callback-off", "Don't bring this up again");
+      const actions = document.createElement("div");
+      actions.className = "detail-callback-actions";
+      actions.append(off);
+      let said: HTMLSpanElement | null = null;
+      // Refused or failed: the line stays, he can press again, and the card says so (R63).
+      const couldNot = (): void => {
+        off.disabled = false;
+        if (said === null) {
+          said = document.createElement("span");
+          said.className = "detail-callback-status";
+          said.setAttribute("role", "status");
+          actions.append(said);
+        }
+        said.textContent = COULD_NOT_CHANGE;
+      };
       off.addEventListener("click", () => {
         off.disabled = true;
-        deps.storyCallbacksOff(storyId).then(
-          (answer) => {
-            off.disabled = false;
-            if (!answer.ok) return;
-            drop();
-            // Her other cards showing this story's line ask again, and it goes from them too.
-            refreshStoryLines(document);
-          },
-          () => (off.disabled = false),
-        );
+        said?.remove();
+        said = null;
+        deps.storyCallbacksOff(storyId).then((answer) => {
+          if (!answer.ok) {
+            couldNot();
+            return;
+          }
+          drop();
+          // Her other cards showing this story's line ask again, and it goes from them too.
+          refreshStoryLines(document);
+        }, couldNot);
       });
-      callback.append(line, off);
+      callback.append(line, actions);
       words.after(callback);
       shown = { callback, line };
       askLineAgain.set(row, ask);
@@ -279,24 +298,40 @@ function offerFoot(card: HTMLElement, offerId: string, deps: DetailCardDeps): HT
   let review: HTMLElement | null = null;
   save.addEventListener("click", () => {
     if (review !== null) return;
-    const opened = storyCard(offerId, deps, (how: StoryCardClose) => {
-      opened.remove();
-      if (review === opened) review = null;
-      if (how !== "saved") return;
-      // A save that answers after Not now still saved: no other review of the offer stays open.
-      review?.remove();
-      review = null;
-      const saved = document.createElement("span");
-      saved.className = "detail-saved";
-      saved.setAttribute("role", "status");
-      saved.textContent = "Saved.";
-      save.replaceWith(saved);
+    const opened = storyCard(offerId, deps, {
+      drawn: () => scrollCardTo(card, opened),
+      close: (how) => {
+        opened.remove();
+        if (review === opened) review = null;
+        if (how !== "saved") return;
+        // A save that answers after Not now still saved: no other review of the offer stays open.
+        review?.remove();
+        review = null;
+        const saved = document.createElement("span");
+        saved.className = "detail-saved";
+        saved.setAttribute("role", "status");
+        saved.textContent = "Saved.";
+        save.replaceWith(saved);
+      },
     });
     review = opened;
     card.append(opened);
   });
   foot.append(save);
   return foot;
+}
+
+/**
+ * Brings `review` into view by scrolling the card, the element that scrolls (at most 40% of her
+ * window), and nothing around it: a window or a panel around her card is never moved (R62). The
+ * card is the review card's offset parent (style.css), so its offsetTop is its place in the
+ * card's content. A review card already wholly in view stays where it is.
+ */
+function scrollCardTo(card: HTMLElement, review: HTMLElement): void {
+  const top = review.offsetTop;
+  const inView =
+    top >= card.scrollTop && top + review.offsetHeight <= card.scrollTop + card.clientHeight;
+  if (!inView) card.scrollTop = top;
 }
 
 /** An editor came or went: every card in `root` asks main again which items it can open. */

@@ -18,6 +18,14 @@ export type StoryCardDeps = Pick<AichanBridge, "storyDraft" | "storySave">;
 /** How a review card closed: saved, or put away with Not now. */
 export type StoryCardClose = "saved" | "closed";
 
+/** What a review card tells the card it opened under. */
+export interface StoryCardHooks {
+  /** It saved, or he pressed Not now: the caller takes the review card away. */
+  close(how: StoryCardClose): void;
+  /** It is drawn, the draft or the ended line: the caller brings it into view (R62). */
+  drawn(): void;
+}
+
 /** The fix hint, shown as words under the fix and not only as a placeholder. */
 const FIX_HINT = "Only what you know fixed it. Leave it empty if you're not sure.";
 /** The store's and the offers' own words (storiesStore.ts, storyOffers.ts), as the card shows them. */
@@ -112,14 +120,14 @@ function showEnded(review: HTMLElement): void {
   review.replaceChildren(made("p", "story-ended", OFFER_ENDED));
 }
 
-/** The draft, the two fields that are his, and Save and Not now. */
+/** The draft, the two fields that are his, and Save and Not now; answers the goal's input. */
 function drawDraft(
   review: HTMLElement,
   offerId: string,
   answer: Extract<StoryDraftAnswer, { draft: unknown }>,
   deps: StoryCardDeps,
   close: (how: StoryCardClose) => void,
-): void {
+): HTMLInputElement {
   const { draft, readable } = answer;
 
   const goal = made("input", "story-goal");
@@ -184,27 +192,36 @@ function drawDraft(
     part("When it comes back", made("p", "story-when", draft.when)),
     actions,
   );
+  return goal;
 }
 
 /**
  * A review card for the offer `offerId`. It asks main for the draft and draws it when it comes;
- * an ended offer, or a call that fails, shows only "This offer has ended.". `close` is called
- * once it saved or he pressed Not now: the caller takes the card away.
+ * an ended offer, or a call that fails, shows only "This offer has ended.". Once it is drawn,
+ * `hooks.drawn` brings it into view, then the goal takes his keys. `hooks.close` is called once
+ * it saved or he pressed Not now.
  */
 export function storyCard(
   offerId: string,
   deps: StoryCardDeps,
-  close: (how: StoryCardClose) => void,
+  hooks: StoryCardHooks,
 ): HTMLElement {
   const review = made("div", "story-review");
   review.setAttribute("role", "group");
   review.setAttribute("aria-label", "Save what fixed it");
-  deps.storyDraft(offerId).then(
-    (answer) => {
-      if ("draft" in answer) drawDraft(review, offerId, answer, deps, close);
-      else showEnded(review);
-    },
-    () => showEnded(review),
-  );
+  const ended = (): void => {
+    showEnded(review);
+    hooks.drawn();
+  };
+  deps.storyDraft(offerId).then((answer) => {
+    if (!("draft" in answer)) {
+      ended();
+      return;
+    }
+    const goal = drawDraft(review, offerId, answer, deps, (how) => hooks.close(how));
+    hooks.drawn();
+    // The caller has scrolled its card to it: focusing must not scroll anything itself.
+    goal.focus({ preventScroll: true });
+  }, ended);
   return review;
 }

@@ -547,6 +547,7 @@ const SEEN_BEFORE: DetailItem = { ...ERROR, jumpId: undefined, storyId: "story-1
 const LINE = `You've hit this before (Dec 15, feat/ui). What got it passing, in your words: "<b>forward-declared</b> X"`;
 const OTHER_LINE = `You've hit this before (Dec 15, main): it passed 40 minutes later. What fixed it wasn't recorded.`;
 const NEVER_AGAIN = "Don't bring this up again";
+const COULD_NOT_CHANGE = "Could not change that story.";
 
 /** Main's answer to `stories:line`, for each story id asked about, as it is now. */
 function storyLines(
@@ -707,13 +708,10 @@ describe("the fixed card and the callback line (C1)", () => {
       const companion = await open();
       const off = new Set<string>();
       storyLines(companion, (id) => (off.has(id) ? null : { text: `${LINE} ${id}` }));
-      let toggle: (id: string) => { ok: boolean } = (id) => {
-        off.add(id);
+      companion.electron.invokeHandlers.set("stories:callbacks-off", (_event, id: unknown) => {
+        off.add(id as string);
         return { ok: true };
-      };
-      companion.electron.invokeHandlers.set("stories:callbacks-off", (_event, id: unknown) =>
-        toggle(id as string),
-      );
+      });
       reply(companion, "r1", "The build failed.");
       brain(companion, detail("r1", [SEEN_BEFORE]));
       brain(companion, IDLE);
@@ -729,26 +727,54 @@ describe("the fixed card and the callback line (C1)", () => {
       // Gone from this card at once, and from her log's card by the re-ask right after.
       expect(companion.queryAll(".detail-callback")).toEqual([]);
       expect(companion.calls("stories:line").length).toBe(askedBefore + 1);
+    },
+    testLimit(30_000),
+  );
 
-      // A refused or failed toggle keeps the line, and he can press again.
-      toggle = () => ({ ok: false });
-      const again: DetailItem = { ...SEEN_BEFORE, storyId: "story-2" };
-      reply(companion, "r2", "It failed again.");
-      brain(companion, detail("r2", [again]));
+  it(
+    'a refused or failed "Don\'t bring this up again" says so beside the button, and the line stays (R63)',
+    async () => {
+      const companion = await open();
+      storyLines(companion, () => ({ text: LINE }));
+      let toggle: () => { ok: boolean } = () => ({ ok: false });
+      companion.electron.invokeHandlers.set("stories:callbacks-off", () => toggle());
+      reply(companion, "r1", "The build failed.");
+      brain(companion, detail("r1", [SEEN_BEFORE]));
       brain(companion, IDLE);
       await companion.settle();
-      companion.click(companion.button(NEVER_AGAIN, "balloon"));
+      const [card] = cardsIn(companion, "#balloon");
+      const button = (): HTMLButtonElement => companion.button(NEVER_AGAIN, "balloon");
+      const said = (): Element | null => card?.querySelector(".detail-callback-status") ?? null;
+      const line = (): string | null =>
+        card?.querySelector(".detail-callback-line")?.textContent ?? null;
+
+      // Refused: the words beside the button, as text; the line stays and he can press again.
+      companion.click(button());
       await companion.settle();
-      expect(
-        cardsIn(companion, "#balloon")[0]?.querySelector(".detail-callback-line")?.textContent,
-      ).toBe(`${LINE} story-2`);
+      expect(said()?.textContent).toBe(COULD_NOT_CHANGE);
+      expect(said()?.previousElementSibling).toBe(button());
+      expect(line()).toBe(LINE);
+      expect(button().disabled).toBe(false);
+
+      // A call that fails: the same words.
       toggle = () => {
         throw new Error("The daemon link was lost.");
       };
-      companion.click(companion.button(NEVER_AGAIN, "balloon"));
+      companion.click(button());
       await companion.settle();
-      const button: HTMLButtonElement = companion.button(NEVER_AGAIN, "balloon");
-      expect(button.disabled).toBe(false);
+      expect(said()?.textContent).toBe(COULD_NOT_CHANGE);
+      expect(card?.querySelectorAll(".detail-callback-status")).toHaveLength(1);
+      expect(line()).toBe(LINE);
+      expect(button().disabled).toBe(false);
+      // Only the card he pressed in says it.
+      expect(companion.queryAll("#log-list .detail-callback-status")).toEqual([]);
+
+      // A press that works takes the words away with the line.
+      toggle = () => ({ ok: true });
+      companion.click(button());
+      await companion.settle();
+      expect(said()).toBeNull();
+      expect(line()).toBeNull();
       expect(companion.calls("stories:callbacks-off")).toHaveLength(3);
     },
     testLimit(30_000),

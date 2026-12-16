@@ -1,5 +1,6 @@
 import { readFile } from "node:fs/promises";
 import type {
+  Element,
   HTMLButtonElement,
   HTMLElement,
   HTMLInputElement,
@@ -454,13 +455,78 @@ describe("the review card (C1)", () => {
     testLimit(30_000),
   );
 
-  it("the card code sets no markup (R49)", async () => {
+  it(
+    "opening the review card scrolls the card itself to it and focuses the goal (R62)",
+    async () => {
+      const companion = await open();
+      drafts(companion, () => ({ draft: DRAFT, readable: true }));
+      const focus = vi.spyOn(companion.window.HTMLElement.prototype, "focus");
+      const scrollIntoView = vi.spyOn(companion.window.Element.prototype, "scrollIntoView");
+      try {
+        await fixedCard(companion, "r1");
+        const card = liveCard(companion);
+        // The card is the element that scrolls, and the review card's offset parent: its
+        // offsetTop is its place in the card's scrolled content.
+        const style = companion.window.getComputedStyle(card);
+        expect(style.overflowY).toBe("auto");
+        expect(style.position).toBe("relative");
+        // happy-dom lays nothing out: the card shows 200 px of its content, and the review
+        // card opens 500 px down, out of view.
+        Object.defineProperty(card, "clientHeight", { configurable: true, value: 200 });
+        const around: Element[] = [];
+        for (let up = card.parentElement; up; up = up.parentElement) around.push(up);
+        const aroundBefore = around.map((element) => element.scrollTop);
+
+        companion.click(companion.button(SAVE_OFFER, "balloon"));
+        const [review] = reviews(companion);
+        if (!review) throw new Error("Pressing it opened no review card.");
+        Object.defineProperty(review, "offsetTop", { configurable: true, value: 500 });
+        expect(card.scrollTop).toBe(0);
+        await companion.settle();
+
+        expect(card.scrollTop).not.toBe(0);
+        expect(card.scrollTop).toBeLessThanOrEqual(review.offsetTop);
+        expect(review.offsetTop).toBeLessThan(card.scrollTop + card.clientHeight);
+        // Nothing around the card was scrolled.
+        expect(around.map((element) => element.scrollTop)).toEqual(aroundBefore);
+        expect(scrollIntoView).not.toHaveBeenCalled();
+        // Then the goal has his keys, focused without scrolling anything itself.
+        const goal = goalOf(review);
+        expect(companion.document.activeElement).toBe(goal);
+        const goalFocus = focus.mock.contexts.indexOf(goal);
+        expect(goalFocus).toBeGreaterThanOrEqual(0);
+        expect(focus.mock.calls[goalFocus]).toEqual([{ preventScroll: true }]);
+
+        // A review card that opens in view leaves the card where it is.
+        await fixedCard(
+          companion,
+          "r2",
+          FIXED.map((item) => ({ ...item, offerId: "offer-2" })),
+        );
+        const roomy = liveCard(companion);
+        Object.defineProperty(roomy, "clientHeight", { configurable: true, value: 1_000 });
+        companion.click(companion.button(SAVE_OFFER, "balloon"));
+        const [inView] = reviews(companion);
+        if (!inView) throw new Error("Pressing it opened no review card.");
+        Object.defineProperty(inView, "offsetTop", { configurable: true, value: 300 });
+        await companion.settle();
+        expect(roomy.scrollTop).toBe(0);
+        expect(companion.document.activeElement).toBe(goalOf(inView));
+      } finally {
+        focus.mockRestore();
+        scrollIntoView.mockRestore();
+      }
+    },
+    testLimit(30_000),
+  );
+
+  it("the card code sets no markup and scrolls nothing around it (R49, R62)", async () => {
     for (const file of ["storyCard.ts", "detailCard.ts"]) {
       const source = await readFile(
         new URL(`../src/renderer/src/${file}`, import.meta.url),
         "utf8",
       );
-      expect(source, file).not.toMatch(/innerHTML|outerHTML|insertAdjacentHTML/);
+      expect(source, file).not.toMatch(/innerHTML|outerHTML|insertAdjacentHTML|scrollIntoView/);
     }
   });
 });

@@ -771,6 +771,8 @@ body[data-mood="sad"] {
   edged in red and warnings in amber. A long card scrolls inside itself, never past her window.
 */
 .detail-card {
+  /* The offset parent of what is in it, so the review card can be scrolled to (C1, R62). */
+  position: relative;
   margin: 10px 0 0;
   max-height: calc(var(--window-height, 100vh) * 0.4);
   overflow-y: auto;
@@ -895,6 +897,17 @@ body[data-mood="sad"] {
   margin: 0;
   overflow-wrap: anywhere;
   color: var(--nebula);
+}
+
+.detail-callback-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.detail-callback-status {
+  color: var(--beacon);
 }
 
 .detail-offer {
