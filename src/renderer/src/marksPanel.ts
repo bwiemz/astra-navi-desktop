@@ -195,6 +195,7 @@ function markRow(mark: MarkView, deps: MarksPanelDeps): HTMLLIElement {
   }
   const more = moreText(mark);
   if (more !== null) row.append(line("marks-more", more));
+  if (mark.repeats !== undefined) row.append(line("marks-repeats", mark.repeats));
   const { stale } = mark;
   if (stale !== null) {
     row.dataset["stale"] = "true";

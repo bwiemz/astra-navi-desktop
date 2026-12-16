@@ -763,6 +763,64 @@ describe("round 1: following a rotated log", () => {
   );
 });
 
+describe("a warning that repeats across runs (R74)", () => {
+  const OLDER = "[2026.12.15-16.04.33:123][ 42]LogShooter: Warning: Ammo pool exhausted";
+  const NEWER = "[2026.12.15-17.30.00:001][  7]LogShooter: Warning: Ammo pool exhausted";
+  const NEWEST = "[2026.12.15-17.31.12:450][ 96]LogShooter: Warning: Ammo pool exhausted";
+  const FILL = "[2026.12.15-16.04.30:001][  1]LogInit: Display: Booting";
+  const backup = (): string => join(logsDir, "Shooter-backup-2026.12.15-17.00.00.log");
+
+  function setUp(): void {
+    // The older run (16:04) went to a backup when the editor restarted; the newer run repeats it.
+    writeFileSync(backup(), `${FILL}\n${FILL}\n${OLDER}\n`);
+    writeFileSync(join(logsDir, "Shooter.log"), `${FILL}\n${NEWER}\n${NEWEST}\n`);
+  }
+
+  it(
+    "a stamped selection from an older run anchors to that run's line, not the newest",
+    async () => {
+      setUp();
+      const a = (await anchorLog(OLDER, deps())) as LogAnchor;
+      expect(a).toMatchObject({ path: backup(), line: 3, occurrences: 1, frame: 42 });
+      expect(a.lineHash).toBe(linesHash([OLDER]));
+      // Whitespace aside (a terminal's tabs and padding), the line as written is the line.
+      const padded = (await anchorLog(
+        `  ${OLDER.replace(": Ammo", ":   Ammo")}   `,
+        deps(),
+      )) as LogAnchor;
+      expect(padded).toMatchObject({ path: backup(), line: 3 });
+      rmSync(backup());
+    },
+    testLimit(30_000),
+  );
+
+  it(
+    "a stamped selection whose own line is in no log is not anchored to another run's",
+    async () => {
+      setUp();
+      rmSync(backup());
+      expect(await anchorLog(OLDER, deps())).toBeNull();
+    },
+    testLimit(30_000),
+  );
+
+  it(
+    "an unstamped Output Log copy still takes the newest and reports how often it appears",
+    async () => {
+      setUp();
+      const a = (await anchorLog("LogShooter: Warning: Ammo pool exhausted", deps())) as LogAnchor;
+      expect(a).toMatchObject({
+        path: join(logsDir, "Shooter.log"),
+        line: 3,
+        occurrences: 3,
+        frame: 96,
+      });
+      rmSync(backup());
+    },
+    testLimit(30_000),
+  );
+});
+
 describe("round 2: header-less non-diff text", () => {
   const lines = (r: string[]): string => `${r.join("\n")}\n`;
   const add = async (name: string, body: string[]): Promise<void> => {

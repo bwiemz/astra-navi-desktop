@@ -874,7 +874,12 @@ describe("her marks in her window", () => {
       const toWindow = (event: BrainEvent): void => void window.push(event);
       const desktop = new TheseTwoDesktop(desktopDeps({ jumps, toWindow }));
       const view = viewOf([
-        markView("A", { place: "Source/Shooter/MyActor.cpp:118-131", openPath: file, root: own }),
+        markView("A", {
+          place: "Source/Shooter/MyActor.cpp:118-131",
+          openPath: file,
+          root: own,
+          repeats: "appears 3 times; I took the one at 16:04:33",
+        }),
         // Hidden: no jump, whatever came with it.
         markView("B", { hidden: true, preview: "", openPath: join(own, "kept-out.txt") }),
       ]);
@@ -888,6 +893,9 @@ describe("her marks in her window", () => {
       expect(a).not.toHaveProperty("openPath");
       expect(a).not.toHaveProperty("root");
       expect(a?.place).toBe("Source/Shooter/MyActor.cpp:118-131");
+      // How often a log line appears is shown (R74).
+      expect(a?.repeats).toBe("appears 3 times; I took the one at 16:04:33");
+      expect(b).not.toHaveProperty("repeats");
       expect(b).not.toHaveProperty("jumpId");
       expect(b).not.toHaveProperty("openPath");
 

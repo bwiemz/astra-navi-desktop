@@ -301,6 +301,11 @@ export interface MarkView {
   place: string | null;
   /** "main @ 3f2a91c · committed" or "16:04:33 · Warning · LogShooter"; null when unknown or hidden. */
   revision: string | null;
+  /**
+   * "appears 7 times; I took the one at 16:04:33": a log line found more than once in his logs
+   * (spec §3, R74). Absent when it was found once, for any other mark, and when hidden.
+   */
+  repeats?: string;
   /** The first 3 lines of the redacted text, at most 400 characters; "" when hidden. */
   preview: string;
   moreLines: number;

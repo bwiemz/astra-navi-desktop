@@ -967,6 +967,63 @@ describe("what she says and logs", () => {
     testLimit(20_000),
   );
 
+  it(
+    "a warning that appears more than once: her words and the panel say how often, and which she took (R74)",
+    async () => {
+      const dir = mkdtempSync(join(tmpdir(), "these-two-repeats-"));
+      try {
+        const logs = join(dir, "Saved", "Logs");
+        mkdirSync(logs, { recursive: true });
+        writeFileSync(join(dir, "ShooterGame.uproject"), "{}\n");
+        const warning = (at: string, frame: number): string =>
+          `[2026.12.15-${at}][${frame}]LogShooter: Warning: Ammo pool exhausted in AMyActor::Fire`;
+        writeFileSync(
+          join(logs, "ShooterGame.log"),
+          [
+            "Log file open, 12/15/26 16:00:00",
+            "[2026.12.15-16.00.00:000][  0]LogInit: Display: Starting",
+            warning("16.01.10:000", 10),
+            warning("16.02.20:000", 20),
+            warning("16.04.33:123", 42),
+            "",
+          ].join("\n"),
+        );
+        const r = wiringRig({
+          anchor: {
+            ...NO_ANCHOR,
+            readLogLine,
+            unrealProject: () => ({ projectName: "ShooterGame", projectDir: dir, logsDir: logs }),
+          },
+        });
+        // Copied from the Output Log panel: no time, so the newest of the three is taken.
+        r.selection.next = selectedText(
+          "LogShooter: Warning: Ammo pool exhausted in AMyActor::Fire",
+        );
+        const view = await r.wiring.capture();
+        expect(view.notice).toBe(
+          "A: a warning in ShooterGame.log, line 5, at 16:04. It appears 3 times; I took the one at 16:04:33.",
+        );
+        expect(view.marks[0]?.repeats).toBe("appears 3 times; I took the one at 16:04:33");
+
+        // Found once, it says nothing of it.
+        const once = wiringRig({
+          anchor: {
+            ...NO_ANCHOR,
+            readLogLine,
+            unrealProject: () => ({ projectName: "ShooterGame", projectDir: dir, logsDir: logs }),
+          },
+        });
+        once.selection.next = selectedText(warning("16.02.20:000", 20));
+        const one = await once.wiring.capture();
+        expect(one.notice).toBe("A: a warning in ShooterGame.log, line 4, at 16:02.");
+        expect(one.marks[0]).not.toHaveProperty("repeats");
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+    testLimit(30_000),
+  );
+
   it("the capture's log line holds no text, title or path", async () => {
     const text = "CANARY-TEXT reading /home/him/secret/path.cpp";
     const r = rig({ selection: selected(text) });

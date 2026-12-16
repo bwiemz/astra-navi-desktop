@@ -222,7 +222,10 @@ interface LogAnchor {
   time, frame, category, verbosity and message; a line copied from the editor's Output Log panel has no time or
   frame and parses into category, verbosity and message. It is matched in the active project's `Saved/Logs`:
   `<Project>.log` first, then the `-backup-` files newest first, at most 5 files, streamed, whitespace normalised.
-  Several matches: the latest is taken and the card says "appears 7 times; I took the one at 16:04:33". A log open
+  A line that carries its time and frame matches only that line as written (whitespace aside), as §4's follow
+  does, so a warning repeated in a later run is never taken for it (R74). A panel copy matches on category,
+  verbosity and message; several matches: the latest is taken, and the card and her line say "appears 7 times; I
+  took the one at 16:04:33". A log open
   in his IDE is anchored by the bridge directly. The existing build-log parser (`unrealBuildWatch.ts`) is not
   changed.
 - **No match:** `anchor: null`, and the card says she reasons from the text alone.

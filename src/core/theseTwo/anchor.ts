@@ -688,14 +688,31 @@ export async function anchorLog(
   }
 }
 
-/** The text's first line found in one project's logs (current, then backups). */
+/**
+ * The text's first line found in one project's logs. A line that carries its time and frame is one
+ * line of one run: only that line, as written (whitespace aside: a terminal shows tabs as spaces,
+ * R52), is it, found as R33's follow finds a rotated line (R74). Matching it by category,
+ * verbosity and message would take the newest run's repeat of the same warning. Only a copy from
+ * the Output Log panel, which has no time, is matched that way, newest first (current, then
+ * backups), with how often it appears.
+ */
 async function searchLog(
   deps: AnchorDeps,
   project: LogProject,
   text: string,
 ): Promise<LogAnchor | null> {
   const first = splitLines(text).find((l) => l.trim() !== "") ?? "";
-  const hit = await findLogLine(project.logsDir, project.projectName, first);
+  const parsed = parseUnrealLogLine(first.trim());
+  const asWritten = spaced(first);
+  const hit =
+    parsed?.loggedAt != null && parsed.category !== null
+      ? await findHashedLogLine(
+          project.logsDir,
+          project.projectName,
+          { category: parsed.category, verbosity: parsed.verbosity },
+          (raw) => spaced(raw) === asWritten,
+        )
+      : await findLogLine(project.logsDir, project.projectName, first);
   return hit
     ? anchorFromHit(deps, project, hit.path, hit.line, hit.occurrences, hit.parsed.loggedAtMs)
     : null;

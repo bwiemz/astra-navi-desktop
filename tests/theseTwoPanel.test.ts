@@ -273,6 +273,19 @@ describe("his marks in a panel on her page", () => {
   );
 
   it(
+    "a warning found more than once says on its row how often, and which one she took (R74)",
+    async () => {
+      const companion = await open();
+      const repeats = "appears 7 times; I took the one at 16:04:33";
+      await showMarks(companion, viewOf([{ ...WARNING_A, repeats }, CHANGE_B]));
+      const shown = row(companion, "A").querySelector<HTMLElement>(".marks-repeats");
+      expect(shown?.textContent).toBe(repeats);
+      expect(row(companion, "B").querySelector(".marks-repeats")).toBeNull();
+    },
+    testLimit(30_000),
+  );
+
+  it(
     "with marks held, ×, Escape and Forget last turn close her balloon and leave the panel up",
     async () => {
       const companion = await open();

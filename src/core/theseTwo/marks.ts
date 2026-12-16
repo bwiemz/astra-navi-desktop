@@ -109,6 +109,17 @@ export function revisionOf(anchor: FileAnchor | LogAnchor | null): string | null
 }
 
 /**
+ * "appears 7 times; I took the one at 16:04:33" (spec §3, R74), for a log line found more than once
+ * (an Output Log copy has no time, so the newest was taken); null otherwise.
+ */
+export function repeatsOf(anchor: FileAnchor | LogAnchor | null): string | null {
+  if (anchor?.kind !== "log" || anchor.occurrences <= 1) return null;
+  const which =
+    anchor.loggedAtMs === null ? "the latest" : `the one at ${clockWithSeconds(anchor.loggedAtMs)}`;
+  return `appears ${grouped(anchor.occurrences)} times; I took ${which}`;
+}
+
+/**
  * The one line she says when a mark is taken (spec §1): "A: a warning in ShooterGame.log, line
  * 4,212, at 16:04." Names only file names, line numbers and the program's shown name.
  */
@@ -120,6 +131,8 @@ export function spokenLabel(mark: Mark, cut: boolean): string {
       a.verbosity === "Error" ? "an error" : a.verbosity === "Warning" ? "a warning" : "a line";
     const at = a.loggedAtMs === null ? "" : `, at ${formatClock(a.loggedAtMs)}`;
     said = `${mark.label}: ${what} in ${a.shownName}, line ${grouped(a.line)}${at}.`;
+    const repeats = repeatsOf(a);
+    if (repeats !== null) said += ` It ${repeats}.`;
   } else if (a?.kind === "file") {
     const lines =
       a.startLine === a.endLine
@@ -334,10 +347,12 @@ function toView(h: Held, hidden: boolean): MarkView {
     return { ...base, place: null, revision: null, preview: "", moreLines: 0, stale: null, hidden };
   }
   const lines = textLines(mark.text);
+  const repeats = repeatsOf(mark.anchor);
   return {
     ...base,
     place: placeOf(mark.anchor),
     revision: revisionOf(mark.anchor),
+    ...(repeats === null ? {} : { repeats }),
     preview: lines.slice(0, PREVIEW_LINES).join("\n").slice(0, PREVIEW_CHARS),
     moreLines: Math.max(0, lines.length - PREVIEW_LINES),
     stale: staleView(mark.stale),

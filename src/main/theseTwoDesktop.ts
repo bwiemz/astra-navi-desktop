@@ -93,6 +93,7 @@ export function shownMark(mark: MarkView): MarkView {
     takenAt: mark.takenAt,
     place: mark.place,
     revision: mark.revision,
+    ...(typeof mark.repeats === "string" ? { repeats: mark.repeats } : {}),
     preview: mark.preview,
     moreLines: mark.moreLines,
     cut: mark.cut,

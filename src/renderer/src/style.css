@@ -960,7 +960,8 @@ body[data-balloon-below="true"]:not([data-layout="log"]) .marks-panel {
   color: var(--nebula-dim);
 }
 
-.marks-more {
+.marks-more,
+.marks-repeats {
   margin: 0;
   color: var(--nebula-dim);
 }
