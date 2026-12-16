@@ -7,6 +7,7 @@
  */
 import type { EvidenceLine, MarkView, MarksView, StaleReasonView } from "../../shared/ipc.ts";
 import type { ExclusionTarget } from "../exclusionPolicy.ts";
+import type { SelectionSpan } from "../platform/adapter.ts";
 import { formatClock } from "./pairEvidence.ts";
 import type { FileAnchor, LogAnchor, Mark, StaleReason } from "./types.ts";
 
@@ -15,6 +16,16 @@ export type ForgetWhy = "asked" | "lock" | "sleep" | "quit" | "idle";
 
 /** The window a mark was taken from, as the exclusions describe it: kept only to check them again. */
 export type MarkOrigin = ExclusionTarget;
+
+/**
+ * How a mark is found on screen again (R77): its window, and for one read over the accessibility
+ * bus the program and the place of the range it was read from. Kept only for that; never shown,
+ * logged or sent to a page.
+ */
+export interface MarkPlace {
+  windowId: string | null;
+  range: { pid: number; spans: readonly SelectionSpan[]; digest: string } | null;
+}
 
 /** Whether a mark may be shown now (its window or place excluded since it was taken). */
 export type HiddenNow = (mark: Mark, origin: MarkOrigin | null) => boolean;
@@ -28,6 +39,7 @@ const PREVIEW_CHARS = 400;
 interface Held {
   mark: Mark;
   origin: MarkOrigin | null;
+  place: MarkPlace | null;
   cut: boolean;
   /** The stale reason last asked about, so each is said once. */
   asked: string | null;
@@ -201,11 +213,15 @@ export class MarkStore {
   }
 
   /** Takes a mark (replacing one with its label); taking counts as using the marks. */
-  put(mark: Mark, meta: { origin?: MarkOrigin | null; cut?: boolean } = {}): void {
+  put(
+    mark: Mark,
+    meta: { origin?: MarkOrigin | null; place?: MarkPlace | null; cut?: boolean } = {},
+  ): void {
     this.expire();
     this.held.set(mark.label, {
       mark,
       origin: meta.origin ?? null,
+      place: meta.place ?? null,
       cut: meta.cut === true,
       asked: null,
       quiet: false,
@@ -216,6 +232,12 @@ export class MarkStore {
   get(label: Label): Mark | null {
     this.expire();
     return this.held.get(label)?.mark ?? null;
+  }
+
+  /** How this mark is found on screen again, or null; does not count as use. */
+  placeFor(label: Label): MarkPlace | null {
+    this.expire();
+    return this.held.get(label)?.place ?? null;
   }
 
   /** A then B, as held; does not count as use. */

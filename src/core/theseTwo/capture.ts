@@ -5,7 +5,7 @@
  * no title and no path.
  */
 import type { ExclusionTarget } from "../exclusionPolicy.ts";
-import type { SelectionRead } from "../platform/adapter.ts";
+import type { SelectionBox, SelectionRead } from "../platform/adapter.ts";
 import {
   CANONICAL_PRIVATE_APPS,
   isBankingWindowTitle,
@@ -15,11 +15,19 @@ import {
 import { withoutSecrets } from "../secrets.ts";
 import { anchorCode, anchorLog, type AnchorDeps } from "./anchor.ts";
 import type { ClipboardMark, ClipboardRefusal } from "./clipboardMark.ts";
-import { MAX_MARK_CHARS, spokenLabel, type Label, type MarkStore } from "./marks.ts";
+import {
+  MAX_MARK_CHARS,
+  spokenLabel,
+  type Label,
+  type MarkPlace,
+  type MarkStore,
+} from "./marks.ts";
 import type { FileAnchor, LogAnchor, Mark, Rect } from "./types.ts";
 import { looksLikeUnrealLogLine } from "./unrealLogLine.ts";
 
 export interface ForegroundWindow {
+  /** The window manager's own id for it, so the same window is found again (Part B). */
+  id?: string;
   app: string;
   title: string;
   url?: string;
@@ -267,12 +275,39 @@ function sameWindow(read: { pid: number; app: string }, fg: ForegroundWindow): b
   return a === b;
 }
 
+/** How far a range's box may stick out of its window (rounding, a focus ring). */
+const BOX_SLACK = 2;
+
+/**
+ * A range's box on the screen, from its place in the window: moved by the client area's origin
+ * (a11yScreenRects.ts). Null when the origin is not known, or when the box does not lie inside the
+ * window: a program that reports positions in some other frame is not believed.
+ */
+export function boxOnScreen(
+  box: SelectionBox | null,
+  clientOrigin: { x: number; y: number } | null,
+  window: Rect | null,
+): Rect | null {
+  if (box === null || clientOrigin === null || window === null) return null;
+  const x = box.x + clientOrigin.x;
+  const y = box.y + clientOrigin.y;
+  const inside =
+    x >= window.x - BOX_SLACK &&
+    y >= window.y - BOX_SLACK &&
+    x + box.width <= window.x + window.width + BOX_SLACK &&
+    y + box.height <= window.y + window.height + BOX_SLACK;
+  return inside ? { x, y, width: box.width, height: box.height } : null;
+}
+
 interface Taken {
   route: Mark["route"];
   source: string;
   text: string;
   cut: boolean;
   anchor: FileAnchor | LogAnchor | null;
+  /** Read over the bus only, with the text (R77). */
+  textRect?: Rect | null;
+  range?: MarkPlace["range"];
 }
 
 /** Redacted first, then cut at 4,000 characters. */
@@ -378,7 +413,16 @@ export async function capture(
         read = { none: "not-on-bus" };
       } else {
         const { text, cut } = kept(read.text, read.cut);
-        taken = { route: "atspi", source, text, cut, anchor: await anchorText(text, deps.anchor) };
+        const { where, pid } = read;
+        taken = {
+          route: "atspi",
+          source,
+          text,
+          cut,
+          anchor: await anchorText(text, deps.anchor),
+          textRect: boxOnScreen(where?.box ?? null, fg.clientOrigin, fg.rect),
+          range: where && pid > 0 ? { pid, spans: where.spans, digest: where.digest } : null,
+        };
         if (deps.locked()) return LOCKED;
       }
     }
@@ -418,11 +462,12 @@ export async function capture(
     text: taken.text,
     takenAt: deps.now(),
     windowRect: fg.rect,
-    textRect: null,
+    textRect: taken.textRect ?? null,
     anchor: taken.anchor,
     stale: null,
   };
-  store.put(mark, { origin: target, cut: taken.cut });
+  const place: MarkPlace = { windowId: fg.id ?? null, range: taken.range ?? null };
+  store.put(mark, { origin: target, place, cut: taken.cut });
   deps.clipboard.clear(); // a copy still awaited is not wanted now
   (deps.log ?? ((line: string) => console.info(line)))(traceLine(mark));
   // A mark whose place is excluded is kept but not shown, and nothing of that place is said.

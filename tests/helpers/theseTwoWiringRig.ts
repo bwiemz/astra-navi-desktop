@@ -1,7 +1,11 @@
 import type { WindowDetail } from "../../src/core/desktop";
 import type { ExclusionTarget } from "../../src/core/exclusionPolicy";
 import type { IdeConnectedClientView, IdeCursorContext } from "../../src/core/ideBridge";
-import type { SelectionRead } from "../../src/core/platform/adapter";
+import type {
+  SelectionExtents,
+  SelectionRead,
+  SelectionSpan,
+} from "../../src/core/platform/adapter";
 import type { AnchorDeps, Rechecked } from "../../src/core/theseTwo/anchor";
 import type { Mark } from "../../src/core/theseTwo/types";
 import {
@@ -68,6 +72,15 @@ export interface WiringRig {
   updates: unknown[];
   front: { window: WindowDetail | null };
   selection: { next: SelectionRead; reads: number };
+  /**
+   * What reading a mark's range again answers (an Error: the helper failed), and each ask;
+   * `onRead` runs while it is being read.
+   */
+  extents: {
+    next: SelectionExtents | Error;
+    calls: { pid: number; spans: readonly SelectionSpan[] }[];
+    onRead?: () => void;
+  };
   holds: string[];
   released: string[];
   /** `onRead` runs while Klipper is being read (a lock landing mid-read, say). */
@@ -104,6 +117,7 @@ export function wiringRig(
     updates: [],
     front: { window: windowOf("org.kde.konsole", "~/work : bash — Konsole", 4100) },
     selection: { next: { none: "no-selection" }, reads: 0 },
+    extents: { next: { none: "gone" }, calls: [] },
     holds: [],
     released: [],
     clip: { current: "on the clipboard before", reads: 0 },
@@ -152,6 +166,13 @@ export function wiringRig(
       readSelection: async () => {
         rig.selection.reads += 1;
         return rig.selection.next;
+      },
+      selectionExtents: async (target: { pid: number; spans: readonly SelectionSpan[] }) => {
+        rig.extents.calls.push({ pid: target.pid, spans: target.spans });
+        const answer = rig.extents.next;
+        rig.extents.onRead?.();
+        if (answer instanceof Error) throw answer;
+        return answer;
       },
     },
   } as unknown as NonNullable<ReturnType<TheseTwoWiringDeps["adapter"]>>;

@@ -597,6 +597,7 @@ describe("his marks by voice", () => {
         capture: async () => viewOf([a, b]),
         forget: async () => viewOf([a, b]),
         list: () => viewOf([a, b]),
+        where: async () => null,
         reanchor: async (label, accept) => {
           answered.push([label, accept]);
           if (label === "A" && accept) {
@@ -636,6 +637,7 @@ describe("his marks by voice", () => {
         capture: async () => viewOf([a]),
         forget: async () => viewOf([a]),
         list: () => viewOf([a]),
+        where: async () => null,
         reanchor: async () => viewOf([{ ...a, stale: null, place: null }]),
       });
       const lostVoice = new TheseTwoDesktop(desktopDeps({ call: lost.call })).voice;
@@ -660,6 +662,7 @@ describe("his marks by voice", () => {
           return viewOf(held);
         },
         list: () => viewOf(held),
+        where: async () => null,
         reanchor: async () => viewOf(held),
       });
       const { voice } = new TheseTwoDesktop(desktopDeps({ call: daemon.call }));

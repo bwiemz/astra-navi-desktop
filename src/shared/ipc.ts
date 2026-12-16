@@ -328,6 +328,15 @@ export interface MarkView {
   jumpId?: string;
 }
 
+/**
+ * Where a mark is on screen just now (`marks.where`). `verified`: its window has not moved and the
+ * text he marked was read there again, so `rect` is that text's; otherwise it is the window's frame.
+ */
+export interface MarkOnScreen {
+  rect: { x: number; y: number; width: number; height: number };
+  verified: boolean;
+}
+
 /** One fact worked out before the question goes to the model, and shown on the card whatever it says. */
 export interface EvidenceLine {
   tag: "for" | "against" | "neutral";

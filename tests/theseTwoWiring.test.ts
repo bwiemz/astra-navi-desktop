@@ -1284,6 +1284,7 @@ describe("the daemon's calls", () => {
       forget: async (w) => (seen.push(["forget", w]), EMPTY),
       list: () => (seen.push(["list"]), EMPTY),
       reanchor: async (l, a) => (seen.push(["reanchor", l, a]), EMPTY),
+      where: async (l) => (seen.push(["where", l]), null),
     });
     const call = (
       name: string,

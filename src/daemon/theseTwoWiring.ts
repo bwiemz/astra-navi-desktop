@@ -6,7 +6,9 @@
  */
 import { realpath, stat } from "node:fs/promises";
 import path from "node:path";
+import { clientOriginOf } from "../core/a11yScreenRects.ts";
 import type { AccessibilitySwitch } from "../core/accessibilitySwitch.ts";
+import type { WindowDetail } from "../core/desktop.ts";
 import type { ExclusionPolicy, ExclusionTarget } from "../core/exclusionPolicy.ts";
 import {
   gitFileUncommitted,
@@ -28,6 +30,7 @@ import {
   type AnchorDeps,
 } from "../core/theseTwo/anchor.ts";
 import {
+  boxOnScreen,
   capture,
   LOCKED_SAID,
   windowIsPrivate,
@@ -52,7 +55,7 @@ import {
   type MarkOrigin,
 } from "../core/theseTwo/marks.ts";
 import { pairEvidence, rolesOf, type PairEvidenceDeps } from "../core/theseTwo/pairEvidence.ts";
-import type { FileAnchor, LogAnchor, Mark } from "../core/theseTwo/types.ts";
+import type { FileAnchor, LogAnchor, Mark, Rect } from "../core/theseTwo/types.ts";
 import { readLogLine } from "../core/theseTwo/unrealLogLine.ts";
 import {
   detectActiveUnrealProject,
@@ -60,7 +63,8 @@ import {
   parseUnrealBuildLog,
   readLogTail,
 } from "../core/unrealBuildWatch.ts";
-import type { BrainEvent, EvidenceLine, MarksView } from "../shared/ipc.ts";
+import { windowRectOf } from "../core/workPresenceHost.ts";
+import type { BrainEvent, EvidenceLine, MarkOnScreen, MarksView } from "../shared/ipc.ts";
 
 /** Held while `theseTwo.keepAccessibilityOn` is on. */
 export const KEEP_HOLDER = "these-two";
@@ -175,6 +179,15 @@ function turnOf(marks: readonly Mark[], evidence: readonly EvidenceLine[]): Mark
     evidence,
     shown: marks.map((mark) => ({ label: mark.label, place: placeOf(mark.anchor) })),
   };
+}
+
+/** The client area's origin, only when the window manager gave it: a guess would move a box. */
+function knownClientOrigin(w: WindowDetail): { x: number; y: number } | null {
+  return typeof w.clientX === "number" && typeof w.clientY === "number" ? clientOriginOf(w) : null;
+}
+
+function sameRect(a: Rect, b: Rect): boolean {
+  return a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
 }
 
 function isGone(mark: Mark): boolean {
@@ -320,6 +333,51 @@ export class TheseTwoWiring {
   /** The marks as they are now, without re-checking (for a desktop that attaches). */
   list(): MarksView {
     return this.store.view((m, o) => this.hidden(m, o), this.evidence, null);
+  }
+
+  /**
+   * Where a mark is on screen now, asked just before it is highlighted (spec §5, R77). Its window's
+   * frame, unless three things hold: the window is where it was at the mark, the range reads the
+   * same, and its box could be read; then that box, `verified`. Null when there is nothing to
+   * outline: no such mark, a lock, a window gone or minimized, or one he has kept her out of since
+   * (or that shows something private now), checked before the range is read and again after.
+   * It takes no hold on the accessibility switch: off, a program that needs it is approximate.
+   */
+  async where(label: Label): Promise<MarkOnScreen | null> {
+    const epoch = this.epoch;
+    const mark = this.store.get(label);
+    const place = this.store.placeFor(label);
+    const shownWindow = async (): Promise<WindowDetail | null> => {
+      const layout = await this.deps
+        .adapter()
+        ?.windowManager.layout()
+        .catch(() => null);
+      if (this.stopped || this.epoch !== epoch || this.deps.locked()) return null;
+      if (this.store.get(label) !== mark || this.hiddenNow(label)) return null;
+      const w = layout?.windows.find((win) => win.id === place?.windowId);
+      if (!w || w.minimized || !(w.width > 0 && w.height > 0)) return null;
+      const { app, title } = w;
+      return windowIsPrivate(app, title) || this.excluded({ app, title }) ? null : w;
+    };
+    if (mark === null || !place || this.stopped || this.deps.locked()) return null;
+    const before = await shownWindow();
+    if (before === null) return null;
+    const unmoved = (w: WindowDetail): boolean =>
+      mark.windowRect !== null && sameRect(windowRectOf(w), mark.windowRect);
+    const tree = this.deps.adapter()?.accessibilityTree;
+    const { range } = place;
+    if (range === null || !tree?.selectionExtents || !unmoved(before)) {
+      return { rect: windowRectOf(before), verified: false };
+    }
+    const now = await tree
+      .selectionExtents({ pid: range.pid, spans: range.spans })
+      .catch(() => null);
+    const after = await shownWindow();
+    if (after === null) return null;
+    const frame = windowRectOf(after);
+    const reads = now !== null && "digest" in now && now.digest === range.digest ? now.box : null;
+    const rect = unmoved(after) ? boxOnScreen(reads, knownClientOrigin(after), frame) : null;
+    return rect === null ? { rect: frame, verified: false } : { rect, verified: true };
   }
 
   /**
@@ -596,14 +654,12 @@ export class TheseTwoWiring {
     if (!w) return null;
     const sized = w.width > 0 && w.height > 0;
     return {
+      id: w.id,
       app: w.app,
       title: w.title,
       pid: Number.isInteger(w.pid) && w.pid > 0 ? w.pid : null,
-      rect: sized ? { x: w.x, y: w.y, width: w.width, height: w.height } : null,
-      clientOrigin:
-        typeof w.clientX === "number" && typeof w.clientY === "number"
-          ? { x: w.clientX, y: w.clientY }
-          : null,
+      rect: sized ? windowRectOf(w) : null,
+      clientOrigin: knownClientOrigin(w),
       isPrivate: windowIsPrivate(w.app, w.title),
     };
   }
