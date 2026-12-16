@@ -55,6 +55,14 @@ import {
   WorkflowRecorder,
 } from "../src/core/workflowRecorder.ts";
 import { WorkflowRunner } from "../src/core/workflowRunner.ts";
+import { testLimit } from "./helpers/testLimit.ts";
+
+/**
+ * `vi.waitFor` for a mission board moving on by itself: its steps run on their own timers, and on
+ * a busy Windows runner the 1 s default ran out with the mission still "running" (#259's CI).
+ */
+const untilMissionMoves = (check: () => unknown): Promise<unknown> =>
+  vi.waitFor(check, { timeout: 10_000 });
 
 const cleanups: Array<() => Promise<void>> = [];
 
@@ -1137,7 +1145,7 @@ describe("Phase 2 O-5: Multi-Cue Selectors, Live Tool-Call Trace Capture, and Ad
     cleanups.push(() => board.dispose());
 
     const added = await board.add(planned.mission);
-    await vi.waitFor(() => {
+    await untilMissionMoves(() => {
       const m = board.get(added.id);
       expect(m?.state).toBe("blocked");
     });
@@ -1159,7 +1167,7 @@ describe("Phase 2 O-5: Multi-Cue Selectors, Live Tool-Call Trace Capture, and Ad
     });
     expect(approve1.ok).toBe(true);
 
-    await vi.waitFor(() => {
+    await untilMissionMoves(() => {
       const m = board.get(added.id);
       expect(m?.state).toBe("blocked");
       expect(m?.steps[4]?.pendingRecovery?.attempt).toBe(2);
@@ -1174,7 +1182,7 @@ describe("Phase 2 O-5: Multi-Cue Selectors, Live Tool-Call Trace Capture, and Ad
     // Approve proposal #2 -> runs `--ok` and completes mission!
     const approve2 = await board.approveRecoveryProposal(added.id, prop2Id, { from: "pc" });
     expect(approve2.ok).toBe(true);
-    await vi.waitFor(() => {
+    await untilMissionMoves(() => {
       expect(board.get(added.id)?.state).toBe("completed");
     });
     expect(executedCommands).toContain("npm run smoke --ok");
@@ -1204,15 +1212,19 @@ describe("Phase 2 O-5: Multi-Cue Selectors, Live Tool-Call Trace Capture, and Ad
 
     const capMission = await capBoard.add(alwaysFailPlan.mission);
     // Attempt 1
-    await vi.waitFor(() => expect(capBoard.get(capMission.id)?.steps[0]?.pendingRecovery?.attempt).toBe(1));
+    await untilMissionMoves(() =>
+      expect(capBoard.get(capMission.id)?.steps[0]?.pendingRecovery?.attempt).toBe(1),
+    );
     const capProp1 = capBoard.get(capMission.id)?.steps[0]?.pendingRecovery?.id ?? "";
     await capBoard.approveRecoveryProposal(capMission.id, capProp1);
     // Attempt 2
-    await vi.waitFor(() => expect(capBoard.get(capMission.id)?.steps[0]?.pendingRecovery?.attempt).toBe(2));
+    await untilMissionMoves(() =>
+      expect(capBoard.get(capMission.id)?.steps[0]?.pendingRecovery?.attempt).toBe(2),
+    );
     const capProp2 = capBoard.get(capMission.id)?.steps[0]?.pendingRecovery?.id ?? "";
     await capBoard.approveRecoveryProposal(capMission.id, capProp2);
     // Failure after attempt 2: stays blocked with NO 3rd proposal!
-    await vi.waitFor(() => {
+    await untilMissionMoves(() => {
       const m = capBoard.get(capMission.id);
       expect(m?.state).toBe("blocked");
       expect(m?.steps[0]?.pendingRecovery).toBeNull();
@@ -1241,7 +1253,9 @@ describe("Phase 2 O-5: Multi-Cue Selectors, Live Tool-Call Trace Capture, and Ad
     });
     cleanups.push(() => rejBoard.dispose());
     const rejM = await rejBoard.add(rejPlan.mission);
-    await vi.waitFor(() => expect(rejBoard.get(rejM.id)?.steps[0]?.pendingRecovery).not.toBeNull());
+    await untilMissionMoves(() =>
+      expect(rejBoard.get(rejM.id)?.steps[0]?.pendingRecovery).not.toBeNull(),
+    );
     const propId = rejBoard.get(rejM.id)?.steps[0]?.pendingRecovery?.id ?? "";
     expect(propId).toMatch(/^r-/);
     // Remote device cannot approve sensitive revised step
@@ -1257,7 +1271,7 @@ describe("Phase 2 O-5: Multi-Cue Selectors, Live Tool-Call Trace Capture, and Ad
     expect(afterRej?.state).toBe("blocked");
     expect(afterRej?.steps[0]?.command).toBe("orig-cmd");
     expect(afterRej?.steps[0]?.pendingRecovery).toBeNull();
-  });
+  }, testLimit(30_000));
 });
 
 // ---------- O-6: Background Browser Hands First ----------
