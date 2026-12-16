@@ -16,6 +16,7 @@ import {
   COULD_NOT_OPEN,
   DetailJumps,
   relayBrainEvent,
+  shownItem,
   UNKNOWN_JUMP,
 } from "../src/main/detailJumps.ts";
 import type { BrainEvent, DetailItem } from "../src/shared/ipc.ts";
@@ -206,6 +207,27 @@ describe("desktop main keeps the paths and opens by id (8B-3b)", () => {
       { source: "tests", text: "expected 4, got 5" },
     ]);
     expect(JSON.stringify(shown)).not.toContain(dir);
+  });
+
+  it("shownItem passes code, resolved, offerId and storyId, and still drops openPath and root", () => {
+    const shown = shownItem({
+      source: "build",
+      text: "t",
+      code: "C2065",
+      resolved: true,
+      offerId: "o1",
+      storyId: "s1",
+      openPath: "/abs/a.cpp",
+      root: "/abs",
+    });
+    expect(shown).toEqual({
+      source: "build",
+      text: "t",
+      code: "C2065",
+      resolved: true,
+      offerId: "o1",
+      storyId: "s1",
+    });
   });
 
   it("an unknown id is refused", async () => {

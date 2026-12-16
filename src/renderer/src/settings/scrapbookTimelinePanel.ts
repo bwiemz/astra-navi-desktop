@@ -4,7 +4,10 @@ import type {
   DailyRitualsStatusView,
   SettingsBridge,
   SettingsView,
+  StoryView,
 } from "../../../shared/settings.ts";
+import { isPlaceholderBranch } from "../../../shared/branchPlaceholder.ts";
+import { itemWords, placeOf } from "../storyCard.ts";
 
 /**
  * Phase 3 Memory Control Center panel (`#scrapbook-timeline-root`):
@@ -96,6 +99,18 @@ function formatEpisodeDate(iso: string): string {
   return iso;
 }
 
+/** A time in his own time zone; what main sent, as it came, if it is not a time. */
+function localTime(at: string): string {
+  const ms = Date.parse(at);
+  if (Number.isNaN(ms)) return at;
+  return new Date(ms).toLocaleString(undefined, {
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
 export function mountScrapbookTimelinePanel(
   root: HTMLElement,
   bridge: SettingsBridge,
@@ -114,6 +129,10 @@ export function mountScrapbookTimelinePanel(
   let searchQuery = "";
   let filterKind: TimelineFilterKind = "all";
   let hasLoadedOnce = false;
+  let stories: StoryView[] = [];
+  let storiesReadable = true;
+  /** What he has typed in the open editor; kept across redraws until Save succeeds or Cancel. */
+  let editDraft: { id: string; goal: string; fix: string } | null = null;
 
   const container = el("div", "p3-panel");
   container.dataset["panel"] = "scrapbook-timeline";
@@ -202,9 +221,27 @@ export function mountScrapbookTimelinePanel(
   statusLine.setAttribute("role", "status");
   statusLine.setAttribute("aria-live", "polite");
 
+  const storiesSection = el("div", "p3-stories");
+  storiesSection.dataset["section"] = "stories";
+  const storiesStatus = el("p", "p3-status");
+  storiesStatus.setAttribute("role", "status");
+  storiesStatus.setAttribute("aria-live", "polite");
+  const storiesList = el("ul", "p3-list");
+  storiesSection.append(el("h4", "p3-title", "Stories"), storiesStatus, storiesList);
+
   const list = el("ul", "p3-list");
 
-  card.append(head, lead, lockBanner, summaryBar, filterBar, actionRow, statusLine, list);
+  card.append(
+    head,
+    lead,
+    lockBanner,
+    summaryBar,
+    filterBar,
+    actionRow,
+    statusLine,
+    storiesSection,
+    list,
+  );
   container.append(card);
   root.replaceChildren(container);
 
@@ -265,6 +302,195 @@ export function mountScrapbookTimelinePanel(
     );
   };
 
+  const storiesNote = (text: string, tone: "ok" | "error"): void => {
+    storiesStatus.className = `p3-status p3-status-${tone}`;
+    storiesStatus.textContent = text;
+  };
+
+  const loadStories = async (): Promise<void> => {
+    try {
+      const res = await bridge.listStories();
+      stories = [...res.stories];
+      storiesReadable = res.readable;
+    } catch {
+      stories = [];
+      storiesReadable = false;
+    }
+    renderStories();
+  };
+
+  /**
+   * Runs one story call. `accepted` reads the store's answer; a refused or rejected call shows
+   * `failed` in the error tone and leaves the editor, with his words, as it was.
+   */
+  const storyCall = (
+    call: () => Promise<{ ok?: boolean; deleted?: boolean }>,
+    accepted: (res: { ok?: boolean; deleted?: boolean }) => boolean,
+    done: (res: { ok?: boolean; deleted?: boolean }) => string,
+    failed: string,
+    endsEdit = false,
+  ): void => {
+    void call()
+      .then(async (res) => {
+        if (!accepted(res)) throw new Error("refused");
+        if (endsEdit) editDraft = null;
+        await loadStories();
+        storiesNote(done(res), "ok");
+      })
+      .catch(() => {
+        storiesNote(failed, "error");
+        renderStories();
+      });
+  };
+
+  const storyButton = (label: string, onClick: () => void): HTMLButtonElement => {
+    const btn = el("button", "quiet", label);
+    btn.type = "button";
+    btn.disabled = encryptionLocked;
+    btn.addEventListener("click", () => {
+      if (encryptionLocked) return;
+      onClick();
+    });
+    return btn;
+  };
+
+  const deleteStoryButton = (id: string): HTMLButtonElement =>
+    storyButton("Delete", () => {
+      storyCall(
+        () => bridge.deleteStory(id),
+        () => true,
+        (res) => (res.deleted ? "Deleted story." : "That story was already removed."),
+        "Could not delete the story.",
+      );
+    });
+
+  const storyEditor = (row: Extract<StoryView, { kind: "story" }>): HTMLElement => {
+    const form = el("div", "p3-actions");
+    const goalInput = el("input", "p3-input");
+    goalInput.type = "text";
+    goalInput.maxLength = 200;
+    goalInput.value = editDraft?.id === row.id ? editDraft.goal : row.goal;
+    goalInput.setAttribute("aria-label", "Goal");
+    goalInput.disabled = encryptionLocked;
+    const fixInput = el("input", "p3-input");
+    fixInput.type = "text";
+    fixInput.maxLength = 200;
+    fixInput.value = editDraft?.id === row.id ? editDraft.fix : (row.fix ?? "");
+    fixInput.setAttribute("aria-label", "What fixed it");
+    fixInput.disabled = encryptionLocked;
+    const save = storyButton("Save", () => {
+      storyCall(
+        () => bridge.editStory(row.id, { goal: goalInput.value, fix: fixInput.value }),
+        (res) => res.ok === true,
+        () => "Saved the story.",
+        "Could not save the story.",
+        true,
+      );
+    });
+    goalInput.addEventListener("input", () => {
+      if (editDraft?.id === row.id) editDraft.goal = goalInput.value;
+    });
+    fixInput.addEventListener("input", () => {
+      if (editDraft?.id === row.id) editDraft.fix = fixInput.value;
+    });
+    const cancel = storyButton("Cancel", () => {
+      editDraft = null;
+      renderStories();
+    });
+    form.append(goalInput, fixInput, save, cancel);
+    return form;
+  };
+
+  const storyRow = (row: StoryView): HTMLElement => {
+    const li = el("li", "p3-list-item story-row");
+    if (row.kind === "unreadable") {
+      li.append(el("div", undefined, "This story couldn't be read."), deleteStoryButton(row.id));
+      return li;
+    }
+    const body = el("div", "p3-item-body");
+    body.append(el("div", "p3-item-title", row.goal));
+    // Which errors the story is about, so two stories of one build can be told apart (R69).
+    const items = el("ul", "p3-list story-items");
+    for (const item of row.hard.items) {
+      const li = el("li", "story-item");
+      li.append(el("span", "story-item-text", itemWords(item)));
+      const place = placeOf(item);
+      if (place !== null) li.append(" ", el("code", "story-item-location", place));
+      items.append(li);
+    }
+    body.append(items);
+    body.append(el("div", undefined, row.fix ?? "What fixed it wasn't recorded"));
+    const steps = el("ul", "p3-list");
+    // A branch the watch did not know ("-", "unknown") is no name to show (R68).
+    const named = (branch: string, before: string): string =>
+      isPlaceholderBranch(branch) ? "" : `${before}${branch}`;
+    for (const step of row.steps) {
+      steps.append(
+        el("li", "p3-item-meta", `${localTime(step.at)} ${step.outcome}${named(step.branch, " ")}`),
+      );
+    }
+    body.append(steps);
+    body.append(
+      el(
+        "div",
+        "p3-item-meta",
+        `Saved ${localTime(row.savedAt)}${named(row.evidence.branch, " · ")}`,
+      ),
+    );
+    body.append(el("div", "p3-item-meta", row.when));
+    li.append(body);
+
+    if (editDraft?.id === row.id) {
+      li.append(storyEditor(row));
+      return li;
+    }
+    const label = el("label", "p3-item-meta");
+    const box = el("input");
+    box.type = "checkbox";
+    box.checked = !row.callbacksOff;
+    box.disabled = encryptionLocked;
+    box.addEventListener("change", () => {
+      if (encryptionLocked) return;
+      storyCall(
+        () => bridge.setStoryCallbacks(row.id, box.checked),
+        (res) => res.ok === true,
+        () => "",
+        "Could not change that story.",
+      );
+    });
+    label.append(box, document.createTextNode(" Bring this up when it happens again"));
+    li.append(
+      storyButton("Edit", () => {
+        editDraft = { id: row.id, goal: row.goal, fix: row.fix ?? "" };
+        renderStories();
+      }),
+      label,
+      deleteStoryButton(row.id),
+    );
+    return li;
+  };
+
+  const renderStories = (): void => {
+    // Redraws rebuild the rows; the input he was typing in gets its focus back.
+    const active = document.activeElement;
+    const focusedLabel = storiesList.contains(active) ? active?.getAttribute("aria-label") : null;
+    if (storiesReadable && editDraft && !stories.some((r) => r.id === editDraft?.id))
+      editDraft = null;
+    storiesList.replaceChildren();
+    if (!storiesReadable) {
+      storiesList.append(el("li", "p3-note", "Your stories couldn't be opened."));
+      return;
+    }
+    if (stories.length === 0) {
+      storiesList.append(el("li", "p3-note", "No stories yet."));
+      return;
+    }
+    for (const row of stories) storiesList.append(storyRow(row));
+    if (focusedLabel) {
+      storiesList.querySelector<HTMLElement>(`input[aria-label="${focusedLabel}"]`)?.focus();
+    }
+  };
+
   const render = (): void => {
     lockBanner.hidden = !encryptionLocked;
     forgetTodayBtn.disabled = encryptionLocked || !bridge.forgetEpisodicToday;
@@ -281,6 +507,8 @@ export function mountScrapbookTimelinePanel(
 
     scrapbookMetricVal.textContent = String(scrapbookEntries.length);
     episodeMetricVal.textContent = String(passiveEpisodes.length);
+
+    renderStories();
 
     const allItems = buildEntries();
     const filtered = allItems.filter(matchesFilter);
@@ -352,6 +580,7 @@ export function mountScrapbookTimelinePanel(
 
   const refresh = async (): Promise<void> => {
     refreshBtn.disabled = true;
+    await loadStories();
     const errors: string[] = [];
     try {
       if (bridge.getDailyRituals) {
@@ -423,6 +652,7 @@ export function mountScrapbookTimelinePanel(
         statusLine.className = "p3-status p3-status-ok";
         statusLine.textContent = `Forgot ${res.deleted} episode(s) since ${res.sinceIso}.`;
         render();
+        void loadStories();
       })
       .catch((err: unknown) => {
         statusLine.className = "p3-status p3-status-error";
@@ -449,6 +679,7 @@ export function mountScrapbookTimelinePanel(
         statusLine.className = "p3-status p3-status-ok";
         statusLine.textContent = `Forgot ${res.deleted} episode(s) from the last hour.`;
         render();
+        void loadStories();
       })
       .catch((err: unknown) => {
         statusLine.className = "p3-status p3-status-error";
@@ -463,9 +694,13 @@ export function mountScrapbookTimelinePanel(
     encryptionLocked = view.encryption?.locked === true;
     daysTogether = view.daysTogether;
     render();
+    // On focus and after a save: Clear Scrapbook (another panel) and "Don't bring this up again"
+    // (her window) change the stories behind this section (R76). His edit survives the redraw.
+    void loadStories();
   };
 
   render();
+  void loadStories();
   if (options.autoLoad === true) {
     void refresh();
   }

@@ -54,6 +54,7 @@ import { PROACTIVE_RULES_SEALED_FILE } from "./proactiveTuning.ts";
 import { PROJECT_WATCH_LEDGER_SEALED_FILE } from "./projectWatchLedger.ts";
 import { SDFT_ADAPTERS_DIR_NAME } from "./sdftEpochManager.ts";
 import { UPDATE_FLOOR_SEALED_FILE } from "./signedRuntimeManifest.ts";
+import { STORIES_SEALED_FILE } from "./storiesStore.ts";
 import { WASM_PLUGIN_KV_FILE_PATTERN } from "./wasmPluginKv.ts";
 import {
   WASM_CAPABILITY_LOCKFILE_SEALED_FILE,
@@ -161,6 +162,8 @@ export const PROFILE_STATE_NAME_PATTERNS: readonly RegExp[] = [
   new RegExp(`^${UPDATE_FLOOR_SEALED_FILE.replaceAll(".", "\\.")}$`),
   new RegExp(`^${WASM_REGISTRY_FLOOR_SEALED_FILE.replaceAll(".", "\\.")}$`),
   new RegExp(`^${WASM_CAPABILITY_LOCKFILE_SEALED_FILE.replaceAll(".", "\\.")}$`),
+  // The shared stories he saved (C1); by pattern, as the named list is held at 36 entries.
+  new RegExp(`^${STORIES_SEALED_FILE.replaceAll(".", "\\.")}$`),
 ];
 /** True for a name `PROFILE_STATE_NAME_PATTERNS` takes. */
 export function isPatternStateFile(name: string): boolean {

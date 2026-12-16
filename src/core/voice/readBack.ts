@@ -76,6 +76,8 @@ export interface ReadBackItem {
   file?: string;
   line?: number;
   text: string;
+  /** An error that has since passed (C1's green-again card): not held, so never read back. */
+  resolved?: true;
 }
 
 /** How many more there are, in her language. It never says where they are written (H1). */
@@ -115,10 +117,13 @@ export class ReadBackMemory {
     if (this.began) this.text += delta;
   }
 
-  /** Accepted only for the latest reply, while it streams or after it ended. */
+  /**
+   * Accepted only for the latest reply, while it streams or after it ended. A resolved item is
+   * left out: a card of only those binds nothing, so the ask goes to the model as with no card.
+   */
   noteDetail(reply: string, items: readonly ReadBackItem[], more: number): void {
     if (!this.began || this.latest === null || reply !== this.latest) return;
-    this.items = items;
+    this.items = items.filter((item) => item.resolved !== true);
     this.more = more;
   }
 

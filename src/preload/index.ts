@@ -26,6 +26,8 @@ import type {
   StageEmbodimentConfig,
   StageNeuralAnimationTelemetry,
   StagePresenceEnums,
+  StoryDraftAnswer,
+  StorySaveResult,
   TacticalOfficerStatus,
   VoiceEvent,
   VoicePlaybackAck,
@@ -290,6 +292,13 @@ const bridge: AichanBridge = {
     ipcRenderer.on("ide-bridge:clients-changed", heard);
     return () => ipcRenderer.off("ide-bridge:clients-changed", heard);
   },
+  storyDraft: (offerId) =>
+    ipcRenderer.invoke("stories:draft", offerId) as Promise<StoryDraftAnswer>,
+  storySave: (offerId, his) =>
+    ipcRenderer.invoke("stories:save", offerId, his) as Promise<StorySaveResult>,
+  storyLine: (id) => ipcRenderer.invoke("stories:line", id) as Promise<{ text: string } | null>,
+  storyCallbacksOff: (id) =>
+    ipcRenderer.invoke("stories:callbacks-off", id) as Promise<{ ok: boolean }>,
   reportNeuralTelemetry: (telemetry: StageNeuralAnimationTelemetry) =>
     ipcRenderer.send("stage:neural-telemetry", telemetry),
   requestNeuralLoopback: (kind: "audio2face" | "gesturelsm", bodyJson: string) =>

@@ -269,11 +269,19 @@ export interface DetailItem {
   root?: string;
   /** Added by desktop main for the renderer. */
   jumpId?: string;
+  /** The compiler's own code (MSVC's `C2065`), which the build parser takes out of the text. */
+  code?: string;
+  /** The failure this item belonged to has since passed; it no longer counts as a held error. */
+  resolved?: true;
+  /** The story offer this card carries, when one was made. */
+  offerId?: string;
+  /** The saved story this card calls back, when one matched. */
+  storyId?: string;
 }
 
-/** Whether a card holds an error: any item that isn't a warning (one naming no severity is one). */
+/** Whether a card holds an error: any item that isn't a warning (one naming no severity is one) or resolved. */
 export function cardHoldsError(items: readonly DetailItem[]): boolean {
-  return items.some((item) => item.severity !== "warning");
+  return items.some((item) => item.severity !== "warning" && item.resolved !== true);
 }
 
 /** For each jump id asked about: the editor that would open it now, or null. */
@@ -281,6 +289,54 @@ export type IdeCanOpenAnswer = Record<string, { ide: string } | null>;
 
 /** How opening a jump id ended; a refusal is in plain words, never a path or a stack. */
 export type IdeOpenAnswer = { ok: true } | { ok: false; reason: string };
+
+/** One error the build watch saw, as a story or its draft keeps it (C1). */
+export interface StoryErrorItemView {
+  code?: string;
+  file?: string;
+  line?: number;
+  column?: number;
+  text: string;
+}
+
+/** One run of a failure chain, up to the run that passed. */
+export interface StoryStepView {
+  at: string;
+  outcome: "failed" | "passed";
+  branch: string;
+}
+
+/** The pass a story was offered for. */
+export interface StoryEvidenceView {
+  project: string;
+  target: string;
+  branch: string;
+  run: string;
+  passedAt: string;
+}
+
+/**
+ * A story offer's draft as her review card shows it: built by code from what the watch saw, with
+ * no match key, and the words for when it comes back. Only the goal and the fix are his to write.
+ */
+export interface StoryDraftView {
+  goal: string;
+  items: StoryErrorItemView[];
+  redForMs: number;
+  failedRuns: number;
+  steps: StoryStepView[];
+  evidence: StoryEvidenceView;
+  when: string;
+}
+
+/**
+ * The review card's draft, and whether the store can read now: false is "Unlock to save." with
+ * Save disabled. `ended` once the offer is no longer held.
+ */
+export type StoryDraftAnswer = { draft: StoryDraftView; readable: boolean } | { ended: true };
+
+/** How saving a story ended; a refusal's `reason` is the card's own words. */
+export type StorySaveResult = { ok: true } | { ok: false; reason: string };
 
 export type BrainEvent =
   | { type: "status"; state: "idle" }
@@ -1043,6 +1099,17 @@ export interface AichanBridge {
   ideOpenLocation(id: string): Promise<IdeOpenAnswer>;
   /** IDE sessions came or went: ask `ideCanOpen` again. Returns a function that stops it. */
   onIdeClientsChanged(listener: () => void): () => void;
+  /** The draft of a card's story offer (C1) and whether it can be saved now, or `ended`. */
+  storyDraft(offerId: string): Promise<StoryDraftAnswer>;
+  /** Saves the offer's story with his own words only: the draft is the one main holds. */
+  storySave(
+    offerId: string,
+    his: { goal?: string; fix?: string },
+  ): Promise<{ ok: true } | { ok: false; reason: string }>;
+  /** The line under a card item for its saved story; null when there is none to show now. */
+  storyLine(id: string): Promise<{ text: string } | null>;
+  /** "Don't bring this up again": turns the story's callbacks off. */
+  storyCallbacksOff(id: string): Promise<{ ok: boolean }>;
   /** Reports live neural animation provider & processed frame count telemetry to main/Settings (`H2.3b`). */
   reportNeuralTelemetry?(telemetry: StageNeuralAnimationTelemetry): void;
   /** Executes a strictly loopback-only, config-authoritative neural animation POST in Main (preserving strict renderer CSP). */

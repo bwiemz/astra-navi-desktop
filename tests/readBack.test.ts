@@ -158,6 +158,34 @@ describe("ReadBackMemory", () => {
     expect(m.lineFor("error")).toBe("My Inventory.cpp, line 142. boom");
   });
 
+  it("resolved items are not read as the exact error", () => {
+    // A green-again card (C1) carries the errors that have since passed: none is held now, so a
+    // card of only those binds nothing and the ask goes to the model, as with no card.
+    const { m } = memory();
+    m.beginReply("r1");
+    m.noteDetail("r1", [{ ...CARD, resolved: true }], 0);
+    m.endReply();
+    expect(m.lineFor("error")).toBeNull();
+    expect(m.lineFor("any")).toBeNull();
+
+    // Her block still answers, as it does under no card.
+    const block = memory();
+    block.m.beginReply("r1");
+    block.m.noteText(BLOCK_REPLY);
+    block.m.noteDetail("r1", [{ ...CARD, resolved: true }], 0);
+    block.m.endReply();
+    expect(block.m.lineFor("error")).toBe("git reset dash dash soft HEAD tilde 1");
+
+    // Beside a held error, the resolved one is neither read nor counted.
+    const mixed = memory();
+    mixed.m.beginReply("r1");
+    mixed.m.noteDetail("r1", [{ text: "passed since", resolved: true }, CARD], 0);
+    mixed.m.endReply();
+    expect(mixed.m.lineFor("error")).toBe(
+      "Inv.cpp, line 142. error C2065: 'Foo': undeclared identifier",
+    );
+  });
+
   it("a card of only a count says the count on its own", () => {
     const { m } = memory();
     m.beginReply("r1");
