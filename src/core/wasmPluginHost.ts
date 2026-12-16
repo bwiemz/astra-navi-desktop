@@ -90,6 +90,13 @@ import {
   type WasmtimeProbeStatus,
   type WasmWasiTarget,
 } from "../shared/wasmPluginSandbox.ts";
+import {
+  createWasi03ConnectorPipeline,
+  evaluateWasi03RuntimeCapability,
+  type Wasi03ConnectorPipeline,
+  type Wasi03PipelineOptions,
+  type Wasi03RuntimeCapability,
+} from "./wasi03Streams.ts";
 
 /**
  * Cross-platform WebAssembly plugin host powered by Wasmtime (dual WASI 0.2 on Wasmtime 24+
@@ -3588,6 +3595,55 @@ export class WasmPluginHost {
       ...(encryptedStore ? { encryptedStore } : {}),
       ...(transientDirs ? { transientDirs } : {}),
       ...(transientScratchDir ? { transientScratchDir } : {}),
+    });
+  }
+
+  /**
+   * Probes Wasmtime `>= 46` (`MIN_WASMTIME_WASI03_MAJOR`) readiness for native WASI 0.3
+   * chained untrusted connector streams.
+   */
+  async probeWasi03StreamCapability(): Promise<Wasi03RuntimeCapability> {
+    const probe = this.options.probeWasmtime
+      ? await this.options.probeWasmtime()
+      : await probeWasmtime({
+          ...(this.options.wasmtimeBin ? { explicitBinaryPath: this.options.wasmtimeBin } : {}),
+          ...(this.options.bundledAppDir ? { bundledAppDir: this.options.bundledAppDir } : {}),
+          ...(this.options.expectedWasmtimeSha256
+            ? { expectedSha256: this.options.expectedWasmtimeSha256 }
+            : {}),
+          ...(this.options.wasmtimeChecksumManifest
+            ? { checksumManifest: this.options.wasmtimeChecksumManifest }
+            : {}),
+        });
+    return evaluateWasi03RuntimeCapability(probe);
+  }
+
+  /**
+   * Builds a bounded WASI 0.3 chained untrusted connector stream pipeline backed by this
+   * host's Wasmtime 46+ probe and `ASTRA_WASM_STREAM_MAX_QUEUE` backpressure cap.
+   */
+  async createWasi03ConnectorPipeline(
+    options: Omit<Wasi03PipelineOptions, "wasmtimeProbe"> & {
+      wasmtimeProbe?: WasmtimeProbeStatus | null;
+    },
+  ): Promise<Wasi03ConnectorPipeline> {
+    const probe =
+      options.wasmtimeProbe !== undefined
+        ? options.wasmtimeProbe
+        : this.options.probeWasmtime
+          ? await this.options.probeWasmtime()
+          : await probeWasmtime({
+              ...(this.options.wasmtimeBin ? { explicitBinaryPath: this.options.wasmtimeBin } : {}),
+              ...(this.options.bundledAppDir ? { bundledAppDir: this.options.bundledAppDir } : {}),
+            });
+    const boundedHwm = Math.min(
+      ASTRA_WASM_STREAM_MAX_QUEUE,
+      Math.max(1, Math.trunc(options.highWaterMark ?? 16)),
+    );
+    return createWasi03ConnectorPipeline({
+      ...options,
+      wasmtimeProbe: probe,
+      highWaterMark: boundedHwm,
     });
   }
 }
