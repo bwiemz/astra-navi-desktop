@@ -1195,6 +1195,20 @@ def _selected_texts(
     return found, cut or state["exhausted"]
 
 
+def one_selected(found: list[Found], focused: Callable[[Any], bool]) -> Found:
+    """The focused object's selection, else the first one found. A GTK or Qt program
+    shows his selection in one object; a view that mirrors its buffer (meld's source map
+    repeats the selection) or another pane's old selection is not part of it."""
+    return next((item for item in found if focused(item[4])), found[0])
+
+
+def _focused(node: Any) -> bool:
+    try:
+        return bool(node.get_state_set().contains(Atspi.StateType.FOCUSED))
+    except (GLib.Error, AttributeError):
+        return False
+
+
 def _chrome_selection(root: Any) -> tuple[list[tuple[str, str]], int, int, bool]:
     """Chrome's selection from the focused document's own record of it: (pieces, start,
     end, cut). One object is read in one bounded read; a selection across objects is read
@@ -1274,6 +1288,8 @@ def _read_selected(toolkit: str, frame: Any) -> tuple[str, int, int, bool] | Non
     chosen, cut = _selected_texts(frame, toolkit != "konsole", toolkit == "konsole")
     if not chosen:
         return None
+    if toolkit not in ("firefox", "konsole"):
+        chosen = [one_selected(chosen, _focused)]
     start, end = chosen[0][2], chosen[-1][3]
     if toolkit == "konsole":
         terminal = chosen[0][4]

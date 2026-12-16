@@ -325,6 +325,38 @@ describe.skipIf(process.platform !== "linux" || (PYTHON_MISSING && !hostToolRequ
     );
 
     it(
+      "reads one object in a GTK or Qt program: the focused one, else the first",
+      () => {
+        // Measured in meld (Task 14): its source map mirrors the buffer, selection included,
+        // so joining every selected object gave the text twice. The other pane can still hold
+        // an old selection.
+        const ran = python([
+          FAKE_BUS,
+          "FakeAtspi.StateType.FOCUSED = 2",
+          "class TNode(Node):",
+          "    focused = False",
+          "    def contains(self, state): return self.focused if state == 2 else self.active",
+          "def mk(text, sel):",
+          "    n = TNode('text', ifaces=['Text']); n.texts, n.selection = text, sel",
+          "    return n",
+          "left = mk('    int zebra = 41;', (4, 7))",
+          "right, mirror = mk('    int ZEBRA_42 = 42;', (8, 16)), mk('    int ZEBRA_42 = 42;', (8, 16))",
+          "frame = Node('frame', children=[left, right, mirror]); frame.active = True",
+          "class GtkApp(App):",
+          "    def get_toolkit_name(self): return 'GTK'",
+          "bus.apps = [GtkApp('org.gnome.Meld', frame)]",
+          "right.focused = True",
+          "r = hands.read_selection()",
+          "print(r['toolkit'], repr(r['text']), r['start'], r['end'])",
+          "right.focused = False",
+          "print(repr(hands.read_selection()['text']))",
+        ]);
+        expect(ran.lines, ran.stderr).toEqual(["gtk 'ZEBRA_42' 8 16", "'int'"]);
+      },
+      testLimit(20_000),
+    );
+
+    it(
       "sets cut whenever a read stopped early",
       () => {
         const ran = python([
