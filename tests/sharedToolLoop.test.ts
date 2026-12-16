@@ -55,6 +55,7 @@ import {
   runSharedToolLoop,
   shouldAutoContinueStepLimitedTurn,
   STEP_LIMIT_CONTINUATION_PROMPT,
+  StreamingToolParamGuardError,
   TOOL_STEP_LIMIT_REFUSAL,
   type SharedModelStepRequest,
 } from "../src/core/sharedToolLoop.ts";
@@ -294,6 +295,31 @@ describe("Shared Tool Loop turn time budget", () => {
     expect(wrapReqs[0]?.allowTools).toBe(false);
     expect(wrapUpPrompts).toEqual([BUDGET_WRAP_UP_PROMPT]);
     expect(result.usedWrapUp).toBe(true);
+    expect(result.endedBy).toBe("budget");
+    expect(result.text).toBe("Out of time.");
+  });
+
+  it("a tool call cut by the parameter guard does not buy time past the budget", async () => {
+    const steps: string[] = [];
+    const wrapUpPrompts: string[] = [];
+    const result = await runSharedToolLoop({
+      functions: probeFunctions(async () => "ok"),
+      shouldWrapUp: () => true,
+      executeStep: async (req) => {
+        steps.push(req.isWrapUp ? "wrap-up" : `step-${req.step}`);
+        if (req.isWrapUp) return { text: "Out of time.", toolCalls: [], textAlreadyStreamed: false };
+        throw new StreamingToolParamGuardError("too long", {
+          functionName: "probe",
+          kind: "size",
+          maxBytes: 65_536,
+        });
+      },
+      appendToolTurn: () => undefined,
+      appendWrapUpPrompt: (prompt) => wrapUpPrompts.push(prompt),
+    });
+    expect(steps).toEqual(["step-0", "wrap-up"]);
+    expect(wrapUpPrompts).toEqual([BUDGET_WRAP_UP_PROMPT]);
+    expect(result.paramGuardRecoveries).toBe(1);
     expect(result.endedBy).toBe("budget");
     expect(result.text).toBe("Out of time.");
   });

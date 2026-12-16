@@ -11,19 +11,26 @@ import {
   parseReportedContextLimit,
 } from "./contextFit.ts";
 import {
+  containsFoldedBranchMarkup,
   ContextFoldTracker,
   DEFAULT_PRE_ROT_CONTEXT_TOKENS,
   foldWireSubTrajectories,
+  isFoldedBranchEcho,
   SessionKvPrefixStabilizer,
+  StreamingFoldBranchStripper,
+  stripFoldedBranchMarkup,
   type ContextFoldStats,
   type KvPrefixMetrics,
 } from "./contextFolding.ts";
+import { StreamingJsonParamGuard } from "./grammarGuard.ts";
 import type { OmniAudioTransportEnvelope } from "./llamaServerBackend.ts";
 import type { AudioTaintContext } from "./omniAudioInput.ts";
 import { sameOriginRedirectsOnly } from "./sameOriginFetch.ts";
 import {
   DEFAULT_MAX_TOOL_STEPS,
+  FOLDED_BRANCH_ECHO_RECOVERY_NUDGE,
   runSharedToolLoop,
+  StreamingToolParamGuardError,
   type SharedModelStepResult,
 } from "./sharedToolLoop.ts";
 import {
@@ -217,6 +224,36 @@ function buildNoThinkRecoveryMessages(messages: readonly WireMessage[]): WireMes
     copy.unshift({ role: "system", content: nudge });
   }
   return copy;
+}
+
+function appendUserMessageMergingAdjacent(
+  messages: readonly WireMessage[],
+  text: string,
+): WireMessage[] {
+  const copy: WireMessage[] = messages.map((msg) => ({ ...msg }));
+  const last = copy.at(-1);
+  if (last && last.role === "user") {
+    last.content = last.content ? `${last.content}\n\n${text}` : text;
+  } else {
+    copy.push({ role: "user", content: text });
+  }
+  return copy;
+}
+
+function buildFoldedEchoRecoveryMessages(messages: readonly WireMessage[]): WireMessage[] {
+  const copy: WireMessage[] = messages.map((msg) => ({ ...msg }));
+  const first = copy[0];
+  if (first && first.role === "system") {
+    const existing = first.content ?? "";
+    if (!existing.includes(FOLDED_BRANCH_ECHO_RECOVERY_NUDGE)) {
+      first.content = existing
+        ? `${existing}\n\n${FOLDED_BRANCH_ECHO_RECOVERY_NUDGE}`
+        : FOLDED_BRANCH_ECHO_RECOVERY_NUDGE;
+    }
+  } else {
+    copy.unshift({ role: "system", content: FOLDED_BRANCH_ECHO_RECOVERY_NUDGE });
+  }
+  return appendUserMessageMergingAdjacent(copy, FOLDED_BRANCH_ECHO_RECOVERY_NUDGE);
 }
 
 function normalizeMappedIpv4(host: string): string {
@@ -647,7 +684,12 @@ function historyToWireMessages(
   for (const item of history) {
     if (item.type === "system") continue;
     if (item.type === "user") {
-      wire.push({ role: "user", content: item.text });
+      const prev = wire.at(-1);
+      if (prev && prev.role === "user") {
+        prev.content = prev.content ? `${prev.content}\n\n${item.text}` : item.text;
+      } else {
+        wire.push({ role: "user", content: item.text });
+      }
       continue;
     }
     if (item.type === "model") {
@@ -656,7 +698,8 @@ function historyToWireMessages(
       const toolResults: WireMessage[] = [];
       for (const part of item.response) {
         if (typeof part === "string") {
-          if (part.length > 0) textParts.push(part);
+          const cleanPart = stripFoldedBranchMarkup(part);
+          if (cleanPart.length > 0) textParts.push(cleanPart);
         } else if (part.type === "functionCall") {
           callCounter += 1;
           const callId = `hist_call_${callCounter}`;
@@ -1375,6 +1418,7 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
     const tools = convertFunctionsToOpenAiTools(options.functions, nameMap);
     const modelResponseParts: ChatModelResponse["response"] = [];
     let completedNormally = false;
+    let skipHistoryOnFoldFallback = false;
 
     try {
       const loopResult = await runSharedToolLoop({
@@ -1390,9 +1434,11 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
         modelResponseParts,
         resolveToolName: (wireName) => nameMap.wireToReal.get(wireName) ?? wireName,
         executeStep: async (req) => {
-          const stepMessages = req.disableThinkingForRecovery
-            ? buildNoThinkRecoveryMessages(wire)
-            : wire;
+          const stepMessages = req.foldedBranchEchoRecovery
+            ? buildFoldedEchoRecoveryMessages(wire)
+            : req.disableThinkingForRecovery
+              ? buildNoThinkRecoveryMessages(wire)
+              : wire;
           if (options.beforeModelStep) {
             const currentSystem =
               stepMessages[0]?.role === "system"
@@ -1521,14 +1567,10 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
                 /failed to parse tool call|json\.exception\.parse_error/i.test(msg);
               if (isToolParseHttp500 && parseRetries < 2) {
                 parseRetries += 1;
-                attemptMessages = [
-                  ...stepMessages,
-                  {
-                    role: "user",
-                    content:
-                      "Your previous tool call failed JSON parsing (likely truncated or invalid escaping). Split large files into smaller sequential writes or emit a compact valid tool call, or reply in plain text.",
-                  },
-                ];
+                attemptMessages = appendUserMessageMergingAdjacent(
+                  stepMessages,
+                  "Your previous tool call failed JSON parsing (likely truncated or invalid escaping). Split large files into smaller sequential writes or emit a compact valid tool call, or reply in plain text.",
+                );
                 continue;
               }
 
@@ -1556,7 +1598,12 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
           }
         },
         appendWrapUpPrompt: (wrapUpPrompt) => {
-          wire.push({ role: "user", content: wrapUpPrompt });
+          const last = wire.at(-1);
+          if (last && last.role === "user") {
+            last.content = last.content ? `${last.content}\n\n${wrapUpPrompt}` : wrapUpPrompt;
+          } else {
+            wire.push({ role: "user", content: wrapUpPrompt });
+          }
         },
         contextFolding: {
           tracker: this.foldTracker,
@@ -1586,10 +1633,13 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
         },
       });
       completedNormally = true;
+      skipHistoryOnFoldFallback =
+        loopResult.foldedEchoFallbackUsed === true && modelResponseParts.length === 0;
       return loopResult.text;
     } finally {
-      // Preserve executed tool calls (e.g. write_file) and streamed text even on abort or mid-turn error.
-      if (completedNormally || modelResponseParts.length > 0) {
+      // Preserve executed tool calls (e.g. write_file) and streamed text even on abort or mid-turn error,
+      // but never pollute history when the anti-echo guard fell back on an echoed `<folded_branch>` turn.
+      if ((completedNormally && !skipHistoryOnFoldFallback) || modelResponseParts.length > 0) {
         this.history.push(userItem, { type: "model", response: modelResponseParts });
       }
     }
@@ -1617,6 +1667,17 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
       }
     }
 
+    const stepAbortController = new AbortController();
+    const onParentAbort = (): void => stepAbortController.abort(options.signal?.reason);
+    if (options.signal?.aborted) {
+      stepAbortController.abort(options.signal.reason);
+    } else if (options.signal) {
+      options.signal.addEventListener("abort", onParentAbort, { once: true });
+    }
+    const cleanupStepSignal = (): void => {
+      options.signal?.removeEventListener("abort", onParentAbort);
+    };
+
     const sendStep = (withThinkingToggle: boolean): Promise<Response> => {
       const encodedBody = JSON.stringify(
         withThinkingToggle
@@ -1632,88 +1693,107 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
           ...authHeaders(this.config.apiKey),
         },
         body: encodedBody,
-        signal: options.signal,
+        signal: stepAbortController.signal,
       });
     };
 
     // Invariants §3: disable thinking tokens by default on thinking-capable OpenAI-compatible
     // servers, with graceful HTTP 400/422 retry fallback when strict third-party APIs reject
     // `chat_template_kwargs`.
-    const tryDisableThinking = this.supportsChatTemplateKwargs;
-    let res = await sendStep(tryDisableThinking);
-    if (tryDisableThinking && (res.status === 400 || res.status === 422)) {
-      const errBody = await res.text().catch(() => "");
-      if (THINK_REJECTION_RE.test(errBody)) {
-        this.supportsChatTemplateKwargs = false;
-        res = await sendStep(false);
-      } else {
+    let res: Response;
+    try {
+      const tryDisableThinking = this.supportsChatTemplateKwargs;
+      res = await sendStep(tryDisableThinking);
+      if (tryDisableThinking && (res.status === 400 || res.status === 422)) {
+        const errBody = await res.text().catch(() => "");
+        if (THINK_REJECTION_RE.test(errBody)) {
+          this.supportsChatTemplateKwargs = false;
+          res = await sendStep(false);
+        } else {
+          throw new Error(
+            `OpenAI-compatible server (${this.locality.host}) returned HTTP ${res.status}${errBody ? `: ${errBody.slice(0, 180)}` : ""}`,
+          );
+        }
+      }
+
+      if (!res.ok) {
+        const detail = await res.text().catch(() => "");
         throw new Error(
-          `OpenAI-compatible server (${this.locality.host}) returned HTTP ${res.status}${errBody ? `: ${errBody.slice(0, 180)}` : ""}`,
+          `OpenAI-compatible server (${this.locality.host}) returned HTTP ${res.status}${detail ? `: ${detail.slice(0, 180)}` : ""}`,
         );
       }
-    }
-
-    if (!res.ok) {
-      const detail = await res.text().catch(() => "");
-      throw new Error(
-        `OpenAI-compatible server (${this.locality.host}) returned HTTP ${res.status}${detail ? `: ${detail.slice(0, 180)}` : ""}`,
-      );
+    } catch (err) {
+      cleanupStepSignal();
+      throw err;
     }
 
     const contentType = res.headers.get("content-type") ?? "";
     if (!res.body || contentType.includes("application/json")) {
-      const data = (await res.json()) as {
-        choices?: {
-          message?: {
-            content?: string | null;
-            reasoning_content?: string | null;
-            reasoning?: string | null;
-            tool_calls?: { id?: string; function?: { name?: string; arguments?: string } }[];
-          };
-        }[];
-      };
-      const msg = data.choices?.[0]?.message;
-      const rawContent = typeof msg?.content === "string" ? msg.content : "";
-      const reasoningContent =
-        typeof msg?.reasoning_content === "string"
-          ? msg.reasoning_content
-          : typeof msg?.reasoning === "string"
-            ? msg.reasoning
-            : "";
-      const text = stripThinkingBlocks(rawContent);
-      const calls = Array.isArray(msg?.tool_calls)
-        ? msg.tool_calls
-            .filter((c) => typeof c.function?.name === "string" && c.function.name.length > 0)
-            .map((c, idx) => ({
-              id: c.id || `call_${idx}`,
-              wireName: c.function?.name ?? "",
-              argumentsJson: c.function?.arguments ?? "{}",
-            }))
-        : [];
-      if (text) {
-        this.outputTokens += approxTokens(text);
-        options.onTextChunk?.(text);
+      try {
+        const data = (await res.json()) as {
+          choices?: {
+            message?: {
+              content?: string | null;
+              reasoning_content?: string | null;
+              reasoning?: string | null;
+              tool_calls?: { id?: string; function?: { name?: string; arguments?: string } }[];
+            };
+          }[];
+        };
+        const msg = data.choices?.[0]?.message;
+        const rawContent = typeof msg?.content === "string" ? msg.content : "";
+        const reasoningContent =
+          typeof msg?.reasoning_content === "string"
+            ? msg.reasoning_content
+            : typeof msg?.reasoning === "string"
+              ? msg.reasoning
+              : "";
+        const unthinkText = stripThinkingBlocks(rawContent);
+        const hadFoldedBranchEcho =
+          containsFoldedBranchMarkup(unthinkText) || isFoldedBranchEcho(unthinkText);
+        const text = hadFoldedBranchEcho ? stripFoldedBranchMarkup(unthinkText) : unthinkText;
+        const calls = Array.isArray(msg?.tool_calls)
+          ? msg.tool_calls
+              .filter((c) => typeof c.function?.name === "string" && c.function.name.length > 0)
+              .map((c, idx) => ({
+                id: c.id || `call_${idx}`,
+                wireName: c.function?.name ?? "",
+                argumentsJson: c.function?.arguments ?? "{}",
+              }))
+          : [];
+        if (text) {
+          this.outputTokens += approxTokens(text);
+          options.onTextChunk?.(text);
+        }
+        return {
+          text,
+          reasoning: reasoningContent,
+          hadThinking:
+            reasoningContent.trim().length > 0 || rawContent.toLowerCase().includes("<think>"),
+          ...(hadFoldedBranchEcho ? { hadFoldedBranchEcho: true } : {}),
+          toolCalls: calls,
+          textAlreadyStreamed: true,
+        };
+      } finally {
+        cleanupStepSignal();
       }
-      return {
-        text,
-        reasoning: reasoningContent,
-        hadThinking:
-          reasoningContent.trim().length > 0 || rawContent.toLowerCase().includes("<think>"),
-        toolCalls: calls,
-        textAlreadyStreamed: true,
-      };
     }
 
     const reader = res.body.getReader();
     const decoder = new TextDecoder("utf-8");
     const thinkStripper = new StreamingThinkStripper();
+    const foldStripper = new StreamingFoldBranchStripper();
+    const stepParamGuard = new StreamingJsonParamGuard();
+    let trippedGuardError: StreamingToolParamGuardError | null = null;
     let buffer = "";
     let fullText = "";
     let reasoningText = "";
     let inReasoningSegment = false;
     const toolAcc = new Map<number, { id: string; name: string; args: string }>();
+    const forwardedParamCalls = new Map<number, string>();
 
     const handleLine = (line: string): void => {
+      if (trippedGuardError) return;
       const trimmed = line.trim();
       if (!trimmed.startsWith("data:")) return;
       const payload = trimmed.slice(5).trim();
@@ -1752,7 +1832,8 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
             segmentEndTime: Date.now(),
           });
         }
-        const visible = thinkStripper.push(delta["content"]);
+        const unthink = thinkStripper.push(delta["content"]);
+        const visible = unthink.length > 0 ? foldStripper.push(unthink) : "";
         if (visible.length > 0) {
           fullText += visible;
           this.outputTokens += approxTokens(visible);
@@ -1762,6 +1843,7 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
 
       const deltaTools = Array.isArray(delta["tool_calls"]) ? delta["tool_calls"] : [];
       for (const item of deltaTools) {
+        if (trippedGuardError) break;
         const entry = item as {
           index?: number;
           id?: string;
@@ -1777,30 +1859,52 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
         if (entry.function?.name) acc.name += entry.function.name;
         if (entry.function?.arguments) {
           acc.args += entry.function.arguments;
-          options.onFunctionCallParamsChunk?.({
+          toolAcc.set(idx, acc);
+          const realName = nameMap.wireToReal.get(acc.name) ?? acc.name;
+          const guardCheck = stepParamGuard.pushChunk({
             callIndex: idx,
-            functionName: nameMap.wireToReal.get(acc.name) ?? acc.name,
+            functionName: realName || "tool",
             paramsChunk: entry.function.arguments,
             done: false,
           });
+          if (!guardCheck.ok) {
+            trippedGuardError = new StreamingToolParamGuardError(guardCheck.reason, {
+              functionName: realName || "tool",
+              wireName: acc.name || realName || "tool",
+              kind: guardCheck.kind,
+              maxBytes: stepParamGuard.maxParamBytes,
+            });
+            stepAbortController.abort(trippedGuardError);
+            break;
+          }
+          forwardedParamCalls.set(idx, realName);
+          options.onFunctionCallParamsChunk?.({
+            callIndex: idx,
+            functionName: realName,
+            paramsChunk: entry.function.arguments,
+            done: false,
+          });
+        } else {
+          toolAcc.set(idx, acc);
         }
-        toolAcc.set(idx, acc);
       }
     };
 
     try {
       while (true) {
+        if (trippedGuardError) break;
         const { done, value } = await reader.read();
         if (done) break;
         buffer += decoder.decode(value, { stream: true });
         let newlineIdx = buffer.indexOf("\n");
-        while (newlineIdx !== -1) {
+        while (newlineIdx !== -1 && !trippedGuardError) {
           handleLine(buffer.slice(0, newlineIdx));
           buffer = buffer.slice(newlineIdx + 1);
           newlineIdx = buffer.indexOf("\n");
         }
+        if (trippedGuardError) break;
       }
-      if (buffer.trim()) handleLine(buffer);
+      if (!trippedGuardError && buffer.trim()) handleLine(buffer);
       if (inReasoningSegment) {
         inReasoningSegment = false;
         options.onResponseChunk?.({
@@ -1809,15 +1913,41 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
           segmentEndTime: Date.now(),
         });
       }
+    } catch (readErr) {
+      if (trippedGuardError && !options.signal?.aborted) {
+        throw trippedGuardError;
+      }
+      throw readErr;
     } finally {
+      if (trippedGuardError) {
+        await reader.cancel().catch(() => undefined);
+      }
+      // Always close every forwarded tool-param stream (`done: true`) — including on guard trip
+      // or read error — so outer turn-scoped `StreamingJsonParamGuard`s (e.g. in `Brain`) reset
+      // cleanly before the next recovered tool step on `callIndex: 0`.
+      for (const [idx, fnName] of forwardedParamCalls.entries()) {
+        options.onFunctionCallParamsChunk?.({
+          callIndex: idx,
+          functionName: fnName,
+          paramsChunk: "",
+          done: true,
+        });
+      }
       reader.releaseLock();
+      cleanupStepSignal();
     }
 
-    const tail = thinkStripper.flush();
-    if (tail.length > 0) {
-      fullText += tail;
-      this.outputTokens += approxTokens(tail);
-      options.onTextChunk?.(tail);
+    if (trippedGuardError && !options.signal?.aborted) {
+      throw trippedGuardError;
+    }
+
+    const thinkTail = thinkStripper.flush();
+    const foldTail =
+      (thinkTail.length > 0 ? foldStripper.push(thinkTail) : "") + foldStripper.flush();
+    if (foldTail.length > 0) {
+      fullText += foldTail;
+      this.outputTokens += approxTokens(foldTail);
+      options.onTextChunk?.(foldTail);
     }
 
     const toolCalls = [...toolAcc.entries()]
@@ -1833,6 +1963,7 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
       text: fullText,
       reasoning: reasoningText,
       hadThinking: reasoningText.trim().length > 0 || thinkStripper.hadThinkBlocks,
+      ...(foldStripper.hadFoldedBranch ? { hadFoldedBranchEcho: true } : {}),
       toolCalls,
       textAlreadyStreamed: true,
     };

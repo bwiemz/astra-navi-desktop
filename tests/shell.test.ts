@@ -1,7 +1,7 @@
-import { mkdtemp, realpath, rm } from "node:fs/promises";
+import { mkdtemp, readFile, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   clip,
   isReadOnlyCommand,
@@ -9,6 +9,7 @@ import {
   parseSimpleCommandLine,
   runCommand,
 } from "../src/core/shell.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 /**
  * Her commands run in bash elsewhere and, on Windows, in Windows' own cmd.exe (`runCommand`:
@@ -344,7 +345,61 @@ describe("runCommand", () => {
     const result = await runCommand(cmd, { cwd: tmpdir(), timeoutMs: 300 });
     expect(result.timedOut).toBe(true);
     expect(Date.now() - started).toBeLessThan(5000);
+    // The stop reached everything. (On Windows a child taskkill's look missed may be left.)
+    if (!WINDOWS) expect(result.leftRunning).toBeUndefined();
   });
+
+  // A program that leaves the command's process group (here `setsid`, as a daemon does) is out of
+  // reach of the stop, and still holds the output. The answer must not wait for it to end: for a
+  // server that is never. On Windows the same happens to a child taskkill's look at the tree missed.
+  it.skipIf(process.platform !== "linux")(
+    "gives its answer when something it started outlives the stop and holds the output",
+    async () => {
+      const dir = await mkdtemp(join(tmpdir(), "aichan-shell-left-"));
+      const pidFile = join(dir, "pid");
+      // It keeps printing: left running, it must not be cut off by a closed pipe (SIGPIPE).
+      const escaped = `setsid sh -c 'echo $$ > "${pidFile}"; while :; do echo tick; sleep 0.2; done'`;
+      const pidOf = async (): Promise<number> => {
+        let text = "";
+        await vi.waitFor(
+          async () => {
+            text = (await readFile(pidFile, "utf8")).trim();
+            expect(text).not.toBe("");
+          },
+          { timeout: 5_000 },
+        );
+        return Number(text);
+      };
+      try {
+        // Alone, the shell runs setsid in its own place and it leaves at once, so the stop finds
+        // the group already empty; after a foreground command, the group is stopped with SIGKILL.
+        for (const cmd of [escaped, `(${escaped} &); sleep 30`]) {
+          const started = Date.now();
+          const result = await runCommand(cmd, { cwd: dir, timeoutMs: 300 });
+          expect(Date.now() - started, cmd).toBeLessThan(6000);
+          expect(result.timedOut, cmd).toBe(true);
+          expect(result.leftRunning, cmd).toBe(true);
+          expect(result.output, cmd).toContain("still running");
+          const pid = await pidOf();
+          await new Promise((settle) => setTimeout(settle, 600));
+          expect(() => process.kill(pid, 0), cmd).not.toThrow();
+          process.kill(pid, "SIGKILL");
+          await rm(pidFile, { force: true });
+        }
+      } finally {
+        const pid = Number((await readFile(pidFile, "utf8").catch(() => "")).trim());
+        if (pid > 0) {
+          try {
+            process.kill(pid, "SIGKILL");
+          } catch {
+            // already gone
+          }
+        }
+        await rm(dir, { recursive: true, force: true });
+      }
+    },
+    testLimit(40_000),
+  );
 
   it("does not start at all when the user has already interrupted", async () => {
     const controller = new AbortController();

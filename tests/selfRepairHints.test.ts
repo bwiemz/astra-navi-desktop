@@ -30,6 +30,7 @@ import {
 import type { RepairJob } from "../src/core/selfRepair/journal.ts";
 import { fixedAside, jobPhrase } from "../src/core/selfRepair/report.ts";
 import type { RepairHint, RepairHintSink } from "../src/core/selfRepair/supervisor.ts";
+import { StreamingToolParamGuardError } from "../src/core/sharedToolLoop.ts";
 import type { ShipServices } from "../src/core/shipTools.ts";
 import type { TurnTrace } from "../src/core/trace.ts";
 import { WorkflowRecorder } from "../src/core/workflowRecorder.ts";
@@ -74,6 +75,8 @@ interface Prompted {
   text: string;
   functions: Fns;
   say(words: string): void;
+  /** Her model writing part of a tool call's parameters. */
+  params(paramsChunk: string): void;
   signal: AbortSignal | undefined;
 }
 
@@ -143,12 +146,29 @@ async function brainRig(
   const session = {
     prompt: async (
       text: string,
-      opts: { functions?: Fns; onTextChunk?: (chunk: string) => void; signal?: AbortSignal },
+      opts: {
+        functions?: Fns;
+        onTextChunk?: (chunk: string) => void;
+        onFunctionCallParamsChunk?: (chunk: {
+          callIndex: number;
+          functionName: string;
+          paramsChunk: string;
+          done: boolean;
+        }) => void;
+        signal?: AbortSignal;
+      },
     ): Promise<string> => {
       const prompt: Prompted = {
         text,
         functions: opts.functions ?? {},
         say: (words) => opts.onTextChunk?.(words),
+        params: (paramsChunk) =>
+          opts.onFunctionCallParamsChunk?.({
+            callIndex: 0,
+            functionName: TOOLS.writeFile,
+            paramsChunk,
+            done: false,
+          }),
         signal: opts.signal,
       };
       prompts.push(prompt);
@@ -526,6 +546,41 @@ describe("hints from her turns", () => {
     rig.engine.loadError = new Error("Failed to load model");
     await said(rig, "and again");
     expect(sink.hints).toEqual([{ kind: "turn-error", errorClass: "load" }]);
+  });
+
+  it("a tool call cut for its size sends nothing, and he is told why it was cut", async () => {
+    const sink = new RecordingSink();
+    const rig = await brainRig(
+      ({ params, signal: stopped }) => {
+        params(JSON.stringify({ path: "big.txt", content: "lorem ipsum ".repeat(8_000) }));
+        expect(stopped?.aborted).toBe(true);
+        throw new DOMException("This operation was aborted", "AbortError");
+      },
+      { sink },
+    );
+    await said(rig, "write the big file");
+    const errors = rig.events.filter((event) => event.type === "error");
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).not.toMatchObject({ message: "This operation was aborted" });
+    expect(sink.hints).toEqual([]);
+  });
+
+  it("a tool call her server's guard cut past its retries sends nothing", async () => {
+    const sink = new RecordingSink();
+    const cut = new StreamingToolParamGuardError("The tool call was too long.", {
+      functionName: TOOLS.writeFile,
+      kind: "size",
+      maxBytes: 65_536,
+    });
+    const rig = await brainRig(
+      () => {
+        throw cut;
+      },
+      { sink },
+    );
+    await said(rig, "write the big file");
+    expect(rig.events).toContainEqual({ type: "error", message: plainTurnError(cut) });
+    expect(sink.hints).toEqual([]);
   });
 
   it("a download he paused under the turn sends nothing (I1)", async () => {

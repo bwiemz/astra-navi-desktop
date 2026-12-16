@@ -1,5 +1,11 @@
 import type { ChatHistoryItem, ChatModelResponse, ChatSessionModelFunctions } from "node-llama-cpp";
 import {
+  containsFoldedBranchMarkup,
+  isFoldedBranchEcho,
+  StreamingFoldBranchStripper,
+  stripFoldedBranchMarkup,
+} from "../contextFolding.ts";
+import {
   buildOpenAiToolNameMap,
   classifyInferenceEndpoint,
   parseClaimDecisionScore,
@@ -12,6 +18,7 @@ import {
 import { sameOriginRedirectsOnly } from "../sameOriginFetch.ts";
 import {
   DEFAULT_MAX_TOOL_STEPS,
+  FOLDED_BRANCH_ECHO_RECOVERY_NUDGE,
   runSharedToolLoop,
   type SharedModelStepResult,
 } from "../sharedToolLoop.ts";
@@ -86,7 +93,16 @@ function historyToAnthropicWire(
   for (const item of history) {
     if (item.type === "system") continue;
     if (item.type === "user") {
-      wire.push({ role: "user", content: item.text });
+      const prev = wire.at(-1);
+      if (prev && prev.role === "user") {
+        if (typeof prev.content === "string") {
+          prev.content = prev.content ? `${prev.content}\n\n${item.text}` : item.text;
+        } else if (Array.isArray(prev.content)) {
+          prev.content.push({ type: "text", text: item.text });
+        }
+      } else {
+        wire.push({ role: "user", content: item.text });
+      }
       continue;
     }
     if (item.type === "model") {
@@ -94,7 +110,8 @@ function historyToAnthropicWire(
       const toolResults: AnthropicBlock[] = [];
       for (const part of item.response) {
         if (typeof part === "string" && part.length > 0) {
-          assistantBlocks.push({ type: "text", text: part });
+          const clean = stripFoldedBranchMarkup(part);
+          if (clean.length > 0) assistantBlocks.push({ type: "text", text: clean });
         } else if (typeof part === "object" && part.type === "functionCall") {
           counter += 1;
           const id = `toolu_hist_${counter}`;
@@ -175,6 +192,7 @@ class AnthropicChatSession implements ChatSessionLike {
     const tools = convertTools(options.functions, nameMap);
     const modelResponseParts: ChatModelResponse["response"] = [];
     let completedNormally = false;
+    let skipHistoryOnFoldFallback = false;
 
     try {
       const loopResult = await runSharedToolLoop({
@@ -191,7 +209,11 @@ class AnthropicChatSession implements ChatSessionLike {
         resolveToolName: (wireName) => nameMap.wireToReal.get(wireName) ?? wireName,
         executeStep: async (req): Promise<SharedModelStepResult> => {
           let effectiveSystem = this.systemPrompt;
-          if (req.disableThinkingForRecovery) {
+          if (req.foldedBranchEchoRecovery) {
+            effectiveSystem = effectiveSystem
+              ? `${effectiveSystem}\n\n${FOLDED_BRANCH_ECHO_RECOVERY_NUDGE}`
+              : FOLDED_BRANCH_ECHO_RECOVERY_NUDGE;
+          } else if (req.disableThinkingForRecovery) {
             const nudge =
               "Do not output empty content or reasoning-only output. Reply directly with visible text now.";
             effectiveSystem = effectiveSystem ? `${effectiveSystem}\n\n${nudge}` : nudge;
@@ -231,6 +253,7 @@ class AnthropicChatSession implements ChatSessionLike {
               }
             }
           }
+          const foldStripper = new StreamingFoldBranchStripper();
           const stepRes = await this.adapter.sendMessagesRequest({
             modelId: this.modelId,
             system: effectiveSystem,
@@ -240,14 +263,26 @@ class AnthropicChatSession implements ChatSessionLike {
             maxTokens: req.maxTokens ?? options.maxTokens ?? 1024,
             temperature: options.temperature ?? 0.4,
             signal: options.signal,
-            onTextChunk: options.onTextChunk,
+            onTextChunk: options.onTextChunk
+              ? (chunk) => {
+                  const clean = foldStripper.push(chunk);
+                  if (clean) options.onTextChunk?.(clean);
+                }
+              : undefined,
             onResponseChunk: options.onResponseChunk,
           });
+          const foldTail = foldStripper.flush();
+          if (foldTail) options.onTextChunk?.(foldTail);
+          const hadFoldedBranchEcho =
+            foldStripper.hadFoldedBranch ||
+            containsFoldedBranchMarkup(stepRes.text) ||
+            isFoldedBranchEcho(stepRes.text);
           return {
-            text: stepRes.text,
+            text: hadFoldedBranchEcho ? stripFoldedBranchMarkup(stepRes.text) : stepRes.text,
             reasoning: stepRes.reasoning,
             thinkingBlocks: stepRes.thinkingBlocks,
             hadThinking: stepRes.hadThinking,
+            ...(hadFoldedBranchEcho ? { hadFoldedBranchEcho: true } : {}),
             toolCalls: stepRes.toolCalls.map((tc) => ({
               id: tc.id,
               wireName: tc.wireName,
@@ -298,9 +333,11 @@ class AnthropicChatSession implements ChatSessionLike {
         },
       });
       completedNormally = true;
+      skipHistoryOnFoldFallback =
+        loopResult.foldedEchoFallbackUsed === true && modelResponseParts.length === 0;
       return loopResult.text;
     } finally {
-      if (completedNormally || modelResponseParts.length > 0) {
+      if ((completedNormally && !skipHistoryOnFoldFallback) || modelResponseParts.length > 0) {
         this.history.push(userItem, { type: "model", response: modelResponseParts });
       }
     }

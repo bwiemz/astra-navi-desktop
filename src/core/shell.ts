@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { Socket } from "node:net";
 import { homedir } from "node:os";
 import { isAbsolute, sep, win32 } from "node:path";
 
@@ -15,9 +16,19 @@ export interface CommandResult {
   /** Standard output and errors together, shortened if very long. */
   output: string;
   timedOut: boolean;
+  /**
+   * Set when the command was stopped, but something it started was out of the stop's reach and
+   * still held its output (see `LEFT_RUNNING_GRACE_MS`). That program is left running; what it
+   * prints from then on is read and dropped.
+   */
+  leftRunning?: true;
 }
 
 const MAX_OUTPUT_CHARS = 6000;
+
+/** What a stopped command's output says when something it started outlived the stop. */
+export const LEFT_RUNNING_NOTE =
+  "Something it started is still running: stopping the command did not reach it.";
 
 /**
  * Set to "1" in the environment of every command she runs (`run_command`, a mission's steps, a
@@ -127,9 +138,22 @@ function stopTreeWithTaskkill(taskkill: string, child: ChildProcess): Promise<vo
   });
 }
 
+/** How long a POSIX stop waits after SIGTERM before it sends the process group SIGKILL. */
+const POSIX_KILL_AFTER_MS = 2_000;
+
+/**
+ * How long a stopped command's result waits for its output to close once the stop has done all it
+ * can (taskkill finished on Windows; SIGKILL sent elsewhere). A program the command started outside
+ * its process group (`setsid`, a daemon), or that taskkill's look at the tree missed (started as it
+ * looked), is not stopped and still holds the output. Past this the result is given anyway, with
+ * `leftRunning`, instead of waiting for that program to end, which for a server is never.
+ */
+export const LEFT_RUNNING_GRACE_MS = 1_000;
+
 /**
  * Runs a shell command with a time limit. The whole process group is stopped on timeout or abort;
- * on Windows the command's result waits for that to be done (`stopTreeWithTaskkill`).
+ * on Windows the command's result waits for that to be done (`stopTreeWithTaskkill`). A stopped
+ * command's result never waits on something the stop could not reach (`LEFT_RUNNING_GRACE_MS`).
  */
 export function runCommand(
   command: string,
@@ -180,6 +204,45 @@ export function runCommand(
     child.stdout.on("data", collect);
     child.stderr.on("data", collect);
 
+    let settled = false;
+    /** The shell's own exit code, for an answer given before its output closed. */
+    let shellExitCode: number | null = null;
+    child.once("exit", (code) => {
+      shellExitCode = code;
+    });
+    /** The wait, once the stop has done all it can, for the output to close (see the constant). */
+    let leftRunningWait: NodeJS.Timeout | null = null;
+    const settle = (result: CommandResult): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (leftRunningWait) clearTimeout(leftRunningWait);
+      options.signal?.removeEventListener("abort", stop);
+      resolve(result);
+    };
+    const waitThenLeaveRunning = (): void => {
+      if (settled || leftRunningWait) return;
+      leftRunningWait = setTimeout(() => {
+        // What still holds the output was not stopped. Keep draining its output, so a write of
+        // its own never meets a closed pipe (SIGPIPE would end it), but keep nothing of it, and
+        // let her process go without waiting for it.
+        for (const stream of [child.stdout, child.stderr]) {
+          stream.off("data", collect);
+          // A pipe reset when that program dies must not become an uncaught error in hers.
+          stream.on("error", () => undefined);
+          stream.resume();
+          if (stream instanceof Socket) stream.unref();
+        }
+        const text = output.trim();
+        settle({
+          exitCode: shellExitCode,
+          output: text ? `${clip(text)}\n${LEFT_RUNNING_NOTE}` : LEFT_RUNNING_NOTE,
+          timedOut,
+          leftRunning: true,
+        });
+      }, LEFT_RUNNING_GRACE_MS);
+    };
+
     /** On Windows, taskkill at work on the command's tree, once it was stopped. */
     let stopping: Promise<void> | null = null;
     const stop = (): void => {
@@ -187,6 +250,7 @@ export function runCommand(
       if (windows) {
         // Once: the time limit and the user may both ask.
         stopping ??= stopTreeWithTaskkill(windows.taskkill, child);
+        void stopping.then(waitThenLeaveRunning);
         return;
       }
       try {
@@ -197,9 +261,11 @@ export function runCommand(
           } catch {
             // already gone
           }
-        }, 2000).unref();
+          waitThenLeaveRunning();
+        }, POSIX_KILL_AFTER_MS).unref();
       } catch {
-        // already gone
+        // The group is already gone; anything still holding the output is outside it.
+        waitThenLeaveRunning();
       }
     };
     const timer = setTimeout(() => {
@@ -209,16 +275,18 @@ export function runCommand(
     options.signal?.addEventListener("abort", stop, { once: true });
 
     child.once("error", (error) => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
+      if (leftRunningWait) clearTimeout(leftRunningWait);
       options.signal?.removeEventListener("abort", stop);
       reject(error);
     });
     child.once("close", (exitCode) => {
       clearTimeout(timer);
-      options.signal?.removeEventListener("abort", stop);
       const result = { exitCode, output: clip(output.trim()), timedOut };
-      if (stopping) void stopping.then(() => resolve(result));
-      else resolve(result);
+      if (stopping) void stopping.then(() => settle(result));
+      else settle(result);
     });
   });
 }
