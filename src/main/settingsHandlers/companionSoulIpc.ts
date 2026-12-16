@@ -26,6 +26,7 @@ import type { Recall } from "../../core/recall.ts";
 import type { ResourceGovernor } from "../../core/resourceGovernor.ts";
 import type { ShownTrace } from "../../core/trace.ts";
 import type { HearingTimeline } from "../hearingTimeline.ts";
+import type { StoriesAccess } from "../storiesIpc.ts";
 import { installCommunityAnpack } from "../../core/workshopPack.ts";
 import type {
   PassiveEpisodeTimelineItem,
@@ -52,6 +53,8 @@ export interface CompanionSoulIpcDeps {
   onMemoryChanged?: () => void;
   episodicGraph?: () => EpisodicGraph | null;
   dailyRituals?: () => DailyRitualsManager | null;
+  /** His saved stories in process (C1): "Forget today" and clear-all reach them too. */
+  stories?: StoriesAccess;
   openLoops?: () => OpenLoopTracker | null;
   isDataLocked?: () => boolean;
   resourceGovernor?: () => ResourceGovernor | null;
@@ -534,6 +537,8 @@ export function registerCompanionSoulIpc(deps: CompanionSoulIpcDeps): void {
       assertDataUnlocked("clearing the scrapbook");
       const dr = deps.dailyRituals?.() ?? null;
       if (dr) {
+        // First, as the daemon does, so a scrapbook that fails to clear never keeps the stories.
+        await deps.stories?.calls.clear().catch(() => undefined);
         await dr.clearScrapbook();
         return buildDailyRitualsView();
       }
@@ -561,6 +566,7 @@ export function registerCompanionSoulIpc(deps: CompanionSoulIpcDeps): void {
           if (Number.isFinite(sinceMs)) {
             await deps.openLoops?.()?.forgetSince(sinceMs).catch(() => undefined);
             await deps.dailyRituals?.()?.forgetScrapbookSince(sinceMs).catch(() => undefined);
+            await deps.stories?.calls.forgetSince(sinceMs).catch(() => undefined);
           }
         }
         return { deleted: res.deletedCount, sinceIso: res.sinceIso };
@@ -595,6 +601,7 @@ export function registerCompanionSoulIpc(deps: CompanionSoulIpcDeps): void {
           if (Number.isFinite(sinceMs)) {
             await deps.openLoops?.()?.forgetSince(sinceMs).catch(() => undefined);
             await deps.dailyRituals?.()?.forgetScrapbookSince(sinceMs).catch(() => undefined);
+            await deps.stories?.calls.forgetSince(sinceMs).catch(() => undefined);
           }
         }
         return { deleted: res.deletedCount, sinceIso: res.sinceIso };

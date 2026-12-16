@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import type { BuildLineage } from "../src/core/attention.ts";
+import type { DetailItem } from "../src/shared/ipc.ts";
 import {
   cancelled,
   errorKey,
@@ -336,6 +337,15 @@ describe("build watch policy rules", () => {
       key: `watch:w1:run-${T0}:green:${passAt}`,
       lineage: lineage(fix, `run-${T0}`),
       chain: `run-${T0}`,
+      fixed: {
+        items: [],
+        startedAt: T0,
+        failedRuns: 1,
+        steps: [{ at: T0, outcome: "failed", branch: "main" }],
+        passedAt: passAt,
+        branch: "main",
+        target: "OrbitEditor",
+      },
     });
     expect(out.state.told).toBeUndefined();
     expect(out.state.status).toBe("watching");
@@ -1366,5 +1376,172 @@ describe("build watch consistency invariants", () => {
       branch: "unknown",
       branchAttribution: "historical_mismatch",
     });
+  });
+});
+
+describe("the chain log", () => {
+  const item = (text: string, over: Partial<DetailItem> = {}): DetailItem => ({
+    source: "build",
+    file: "Source/Orbit/Foo.cpp",
+    line: 12,
+    text,
+    ...over,
+  });
+  const failing = (at: number, detail: DetailItem, over: Partial<BuildResult> = {}): BuildResult =>
+    failure(at, { detail, ...over });
+  const logOf = (state: WatchPolicyState) => state.chainLogs?.[MAIN];
+
+  it("chain log starts at the first failure and counts every failed run", () => {
+    const { state } = play([
+      { result: failing(T0, item("A")) },
+      { result: failing(T0 + MIN, item("A")) },
+      { result: failing(T0 + 2 * MIN, item("B")) },
+    ]);
+    const log = logOf(state);
+    expect(log?.startedAt).toBe(T0);
+    expect(log?.failedRuns).toBe(3);
+    expect(log?.steps).toHaveLength(3);
+    expect(log?.steps[0]).toStrictEqual({ at: T0, outcome: "failed", branch: "main" });
+  });
+
+  it("keeps the told item when later failures fill the log", () => {
+    const base = play([
+      { result: failing(T0, item("A")) },
+      { tick: T0 + GRACE_MS, moment: "free" },
+    ]);
+    expect(base.state.told).toBeDefined();
+    const later = ["B", "C", "D", "E", "F", "G"].map((text, i) => ({
+      result: failing(T0 + (10 + i) * MIN, item(text)),
+    }));
+    const { state } = play(later, { state: base.state });
+    const items = logOf(state)?.items ?? [];
+    expect(items.length).toBeLessThanOrEqual(5);
+    expect(items[0]?.text).toBe("A");
+    const passed = play([{ result: success(T0 + 60 * MIN) }], { state });
+    expect(passed.state.pendingTell?.fixed?.items[0]?.text).toBe("A");
+  });
+
+  it("keeps an item told after the log was already full", () => {
+    const first = ["A", "B", "C", "D", "E"].map((text, i) => ({
+      result: failing(T0 + i * MIN, item(text)),
+    }));
+    const full = play([...first, { result: failing(T0 + 6 * MIN, item("F")) }]);
+    expect(logOf(full.state)?.items.map((i) => i.text)).toStrictEqual(["A", "B", "C", "D", "E"]);
+    const told = tick(full.state, T0 + 6 * MIN + GRACE_MS, true).state;
+    expect(told.told).toBeDefined();
+    const texts = logOf(told)?.items.map((i) => i.text);
+    expect(texts).toHaveLength(5);
+    expect(texts).toContain("F");
+    expect(texts).not.toContain("E");
+    expect(logOf(told)?.toldKeys).toHaveLength(1);
+  });
+
+  it("items are distinct by code|file|line|text", () => {
+    const { state } = play([
+      { result: failing(T0, item("A", { code: "C1" })) },
+      { result: failing(T0 + MIN, item("A", { code: "C1" })) },
+      { result: failing(T0 + 2 * MIN, item("A", { code: "C2" })) },
+      { result: failing(T0 + 3 * MIN, item("A", { code: "C1", line: 13 })) },
+      { result: failing(T0 + 4 * MIN, item("A", { code: "C1", file: "Other.cpp" })) },
+    ]);
+    expect(logOf(state)?.items).toHaveLength(4);
+    expect(logOf(state)?.failedRuns).toBe(5);
+  });
+
+  it("steps keep the first 3 and the last 7", () => {
+    const runs = Array.from({ length: 15 }, (_, i) => ({
+      result: failing(T0 + i * MIN, item("A")),
+    }));
+    const log = logOf(play(runs).state);
+    expect(log?.failedRuns).toBe(15);
+    expect(log?.steps.map((s) => (s.at - T0) / MIN)).toStrictEqual([
+      0, 1, 2, 8, 9, 10, 11, 12, 13, 14,
+    ]);
+  });
+
+  it("green_again carries fixed copied before the chain closes", () => {
+    const told = play([
+      { result: failing(T0, item("A", { code: "C1" })) },
+      { result: failing(T0 + MIN, item("B")) },
+      { tick: T0 + MIN + GRACE_MS, moment: "free" },
+    ]).state;
+    const passed = play([{ result: success(T0 + 20 * MIN) }], { state: told });
+    const fixed = passed.state.pendingTell?.fixed;
+    expect(passed.state.pendingTell?.reason).toBe("green_again");
+    expect(fixed).toStrictEqual({
+      items: [item("A", { code: "C1" }), item("B")],
+      startedAt: T0,
+      failedRuns: 2,
+      steps: [
+        { at: T0, outcome: "failed", branch: "main" },
+        { at: T0 + MIN, outcome: "failed", branch: "main" },
+      ],
+      passedAt: T0 + 20 * MIN,
+      branch: "main",
+      target: "OrbitEditor",
+    });
+    expect(passed.state.chainLogs).toBeUndefined();
+  });
+
+  it("the log is gone after the pass, also for a digest pass and a sibling-held pass", () => {
+    const digest = onResumeResult(initialPolicyState(), failing(T0, item("A")), WATCH).state;
+    expect(logOf(digest)?.failedRuns).toBe(1);
+    const afterDigest = onResult(digest, success(T0 + MIN), WATCH);
+    expect(afterDigest.state.chainLogs).toBeUndefined();
+    expect(afterDigest.state.pendingTell).toBeUndefined();
+    expect(JSON.stringify(afterDigest.effects)).not.toContain('fixed":{');
+
+    const game = "main\u0000OrbitGame";
+    const siblings = play([
+      { result: failing(T0, item("A")) },
+      { result: failing(T0 + MIN, item("G"), { target: "OrbitGame", runKey: "g1" }) },
+      { tick: T0 + MIN + GRACE_MS, moment: "free" },
+    ]).state;
+    const held = onResult(siblings, success(T0 + 10 * MIN), WATCH).state;
+    expect(held.chainLogs?.[MAIN]).toBeUndefined();
+    expect(held.chainLogs?.[game]?.failedRuns).toBe(1);
+    expect(held.pendingTell?.fixed).toBeUndefined();
+  });
+
+  it("no fixed on a pass for a chain never told", () => {
+    const quiet = play([{ result: failing(T0, item("A")) }, { result: success(T0 + MIN) }]);
+    expect(quiet.state.pendingTell).toBeUndefined();
+    expect(quiet.state.chainLogs).toBeUndefined();
+  });
+
+  it("a chain already open before the log existed gets no log and no fixed", () => {
+    const saved = toldFailure();
+    delete saved.chainLogs;
+    expect(saved.openChains[MAIN]).toBeDefined();
+    const again = onResult(saved, failing(T0 + 5 * MIN, item("B")), WATCH).state;
+    expect(again.chainLogs).toBeUndefined();
+    const passed = onResult(again, success(T0 + 10 * MIN), WATCH).state;
+    expect(passed.pendingTell?.reason).toBe("green_again");
+    expect(passed.pendingTell?.fixed).toBeUndefined();
+    expect(passed.chainLogs).toBeUndefined();
+  });
+
+  it("a state saved without chainLogs parses", () => {
+    const saved: unknown = JSON.parse(JSON.stringify(toldFailure()));
+    expect(saved).not.toHaveProperty("chainLogs.nothing");
+    const old = { ...(saved as Record<string, unknown>) };
+    delete old.chainLogs;
+    expect(parsePolicyState(old).openChains).toStrictEqual(toldFailure().openChains);
+  });
+
+  it("chain log survives a policy state round-trip", () => {
+    const told = play([
+      { result: failing(T0, item("A", { code: "C2065" })) },
+      { tick: T0 + GRACE_MS, moment: "free" },
+    ]).state;
+    const withTell = play([{ result: success(T0 + 10 * MIN) }], { state: told }).state;
+    for (const state of [told, withTell]) {
+      const json: unknown = JSON.parse(JSON.stringify(state));
+      expect(json).toStrictEqual(state);
+      expect(parsePolicyState(json)).toStrictEqual(state);
+    }
+    expect(logOf(told)?.items[0]?.code).toBe("C2065");
+    expect(logOf(told)?.toldKeys).toHaveLength(1);
+    expect(withTell.pendingTell?.fixed?.items[0]?.code).toBe("C2065");
   });
 });

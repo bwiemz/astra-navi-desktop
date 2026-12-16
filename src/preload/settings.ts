@@ -38,6 +38,7 @@ import type {
   SettingsBridge,
   SettingsPatch,
   SettingsView,
+  StoryView,
   SupportBundleResultView,
 } from "../shared/settings.ts";
 import type {
@@ -628,6 +629,17 @@ const bridge: SettingsBridge = {
     }>,
   clearScrapbook: () =>
     ipcRenderer.invoke("settings:scrapbook-clear") as Promise<DailyRitualsStatusView>,
+  listStories: () =>
+    ipcRenderer.invoke("settings:stories-list") as Promise<{
+      stories: StoryView[];
+      readable: boolean;
+    }>,
+  editStory: (id: string, his: { goal?: string; fix?: string }) =>
+    ipcRenderer.invoke("settings:story-edit", id, his) as Promise<{ ok: boolean }>,
+  setStoryCallbacks: (id: string, on: boolean) =>
+    ipcRenderer.invoke("settings:story-callbacks", id, on) as Promise<{ ok: boolean }>,
+  deleteStory: (id: string) =>
+    ipcRenderer.invoke("settings:story-delete", id) as Promise<{ deleted: boolean }>,
   forgetEpisodicToday: (includeRituals?: boolean) =>
     ipcRenderer.invoke("settings:episodic-forget-today", {
       includeRituals: includeRituals === true,

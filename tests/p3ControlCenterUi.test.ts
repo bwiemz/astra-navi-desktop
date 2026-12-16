@@ -268,6 +268,7 @@ function makeMockBridge(overrides: Partial<SettingsBridge> = {}): {
       return currentView;
     }),
     traces: vi.fn(async (): Promise<ShownTrace[]> => []),
+    listStories: vi.fn(async () => ({ stories: [], readable: true })),
     getDailyRituals: vi.fn(async (): Promise<DailyRitualsStatusView> => ({
       config: {
         morningHelloEnabled: false,
@@ -895,9 +896,15 @@ describe("Phase 3 Control Center UIs — anchors, DOM safety, panels, and lock/o
       listPassiveEpisodes: listEpisodes,
     });
 
-    // Zero fetch on boot when autoLoad: false
+    // Zero fetch on boot when autoLoad: false, but for its one exception (R72): the Stories
+    // section lists once on mount.
     expect(bridge.getDailyRituals).not.toHaveBeenCalled();
     expect(listEpisodes).not.toHaveBeenCalled();
+    const calledAtBoot = Object.entries(bridge)
+      .filter(([, call]) => vi.isMockFunction(call) && call.mock.calls.length > 0)
+      .map(([name]) => name);
+    expect(calledAtBoot).toEqual(["listStories"]);
+    expect(bridge.listStories).toHaveBeenCalledTimes(1);
 
     // Load timeline
     await handle.refresh();

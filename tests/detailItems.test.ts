@@ -7,7 +7,7 @@ import {
 } from "../src/core/detailItems.ts";
 import type { IdeDiagnostic } from "../src/core/ideBridge.ts";
 import { parseUnrealBuildLog, type UnrealBuildError } from "../src/core/unrealBuildWatch.ts";
-import type { DetailItem } from "../src/shared/ipc.ts";
+import { cardHoldsError, type DetailItem } from "../src/shared/ipc.ts";
 
 function unrealError(over: Partial<UnrealBuildError> = {}): UnrealBuildError {
   return {
@@ -210,5 +210,43 @@ describe("detail items", () => {
 
   it("small lists pass through with nothing more", () => {
     expect(capDetail([])).toEqual({ items: [], more: 0 });
+  });
+
+  it("detailFromUnrealError copies the error code", () => {
+    expect(detailFromUnrealError(unrealError({ code: "C2065" })).code).toBe("C2065");
+    expect(detailFromUnrealError(unrealError())).not.toHaveProperty("code");
+  });
+
+  it("a card of resolved items holds no error", () => {
+    const item: DetailItem = { source: "build", text: "x", severity: "error", resolved: true };
+    expect(cardHoldsError([item])).toBe(false);
+    expect(cardHoldsError([item, { source: "build", text: "y", severity: "error" }])).toBe(true);
+  });
+
+  // R78, pins capDetail's rank in detailItems.ts: resolved items rank after held errors and
+  // warnings, so a green-again card's fixed items never push a current error into `more`.
+  it("a fixed item never pushes a held error or a warning off the card", () => {
+    const fixed = (n: number): DetailItem => ({
+      source: "build",
+      file: "a.cpp",
+      line: n,
+      text: `fixed ${n}`,
+      severity: "error",
+      resolved: true,
+    });
+    const held: DetailItem = { source: "build", file: "b.cpp", line: 1, text: "held" };
+    const warning: DetailItem = { ...held, text: "warned", severity: "warning" };
+    const five = [1, 2, 3, 4, 5].map(fixed);
+
+    const { items, more } = capDetail([...five, held]);
+    expect(items).toEqual([held, ...five.slice(0, 4)]);
+    expect(more).toBe(1);
+
+    const withWarning = capDetail([...five, warning, held]);
+    expect(withWarning.items).toEqual([held, warning, ...five.slice(0, 3)]);
+    expect(withWarning.more).toBe(2);
+
+    // A card of fixed items only keeps their order.
+    expect(capDetail(five)).toEqual({ items: five, more: 0 });
   });
 });
