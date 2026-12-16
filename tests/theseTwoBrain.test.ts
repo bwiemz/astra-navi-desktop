@@ -1558,6 +1558,9 @@ describe("a marked message taints the conversation like a screen look (R69)", ()
     expect(r.prompts[0]?.text).toContain("<marked_pair");
     expect(asked).toHaveLength(1);
     expect(JSON.stringify(asked[0])).toContain(MARKS_TAINT_SOURCE);
+    // He marked text; no window was captured, so the ask does not speak of one.
+    expect(JSON.stringify(asked[0])).toContain("She has read outside text in this conversation");
+    expect(JSON.stringify(asked[0]).toLowerCase()).not.toContain("window");
     expect(searched).toEqual([]);
     await r.brain.dispose();
   });
