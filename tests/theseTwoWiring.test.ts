@@ -625,6 +625,127 @@ describe("a lock in the middle of a press", () => {
   });
 });
 
+describe("a lock during the re-check that follows a change (C1)", () => {
+  /**
+   * A re-check that locks the screen while it is out reading A, and counts every read made after
+   * the lock: another re-check, a blame or a build log.
+   */
+  function lockingRig(): {
+    r: ReturnType<typeof wiringRig>;
+    afterLock: string[];
+    viewsAtLock: { n: number | null };
+  } {
+    const afterLock: string[] = [];
+    const viewsAtLock = { n: null as number | null };
+    const locked = (): boolean => viewsAtLock.n !== null;
+    const r = wiringRig({
+      recheck: async (mark: Mark) => {
+        if (locked()) afterLock.push(`recheck ${mark.label}`);
+        r.rechecked.push(mark.label);
+        await Promise.resolve();
+        if (mark.label === "A" && !locked()) {
+          r.wiring.onLock();
+          viewsAtLock.n = r.views().length;
+        }
+        return { stale: null };
+      },
+      linesChanged: async () => {
+        if (locked()) afterLock.push("blame");
+        return { newestCommitAt: T0 - 3_600_000, uncommitted: false };
+      },
+      latestBuildAt: () => async () => {
+        if (locked()) afterLock.push("build log");
+        return null;
+      },
+    });
+    return { r, afterLock, viewsAtLock };
+  }
+
+  it("after a capture: no notice about the dropped marks, and nothing more is read", async () => {
+    const { r, afterLock, viewsAtLock } = lockingRig();
+    r.wiring.store.put(
+      markOf("A", LOG_ANCHOR, "[2026.12.15-16.04.11:208][412]LogShooter: Warning: Ammo below zero"),
+    );
+    r.selection.next = selectedText("if (Ammo <= 0) { return; }");
+    const view = await r.wiring.capture();
+    expect(viewsAtLock.n).not.toBeNull();
+    expect(r.rechecked).toEqual(["A"]); // B's check never runs
+    expect(afterLock).toEqual([]);
+    expect(view).toEqual({ marks: [], evidence: [], notice: null, awaitingCopy: false });
+    for (const sent of r.views().slice(viewsAtLock.n ?? 0)) expect(sent.notice).toBeNull();
+    expect(r.wiring.store.all()).toEqual([]);
+  });
+
+  it("after a re-anchor: no notice, and the other mark is not checked", async () => {
+    const { r, afterLock, viewsAtLock } = lockingRig();
+    r.wiring.store.put({
+      ...markOf("A", FILE_ANCHOR, "if (Ammo <= 0) {"),
+      stale: { moved: { from: 118, to: 130 } },
+    });
+    r.wiring.store.put(
+      markOf("B", LOG_ANCHOR, "[2026.12.15-16.04.11:208][412]LogShooter: Warning: Ammo below zero"),
+    );
+    const view = await r.wiring.reanchor("A", true);
+    expect(r.rechecked).toEqual(["A"]);
+    expect(afterLock).toEqual([]);
+    expect(view.notice).toBeNull();
+    expect(view.marks).toEqual([]);
+    for (const sent of r.views().slice(viewsAtLock.n ?? 0)) expect(sent.notice).toBeNull();
+  });
+
+  it("while a re-anchor looks for a gone mark: nothing is kept from it, and nothing is re-checked", async () => {
+    const r = wiringRig({
+      anchor: {
+        ...NO_ANCHOR,
+        repos: async () => {
+          r.wiring.onLock();
+          return ["/home/him/Shooter"];
+        },
+      },
+    });
+    r.wiring.store.put({ ...markOf("A", null, "if (Ammo <= 0) {"), stale: { gone: true } });
+    r.wiring.store.put(markOf("B", FILE_ANCHOR, "if (Ammo <= 0) {"));
+    const view = await r.wiring.reanchor("A", true);
+    expect(r.rechecked).toEqual([]);
+    expect(view).toEqual({ marks: [], evidence: [], notice: null, awaitingCopy: false });
+    expect(r.wiring.store.all()).toEqual([]);
+  });
+
+  it("for his turn: nothing is sent, and the other mark is not checked", async () => {
+    const { r, afterLock } = lockingRig();
+    r.wiring.store.put(
+      markOf("A", LOG_ANCHOR, "[2026.12.15-16.04.11:208][412]LogShooter: Warning: Ammo below zero"),
+    );
+    r.wiring.store.put(markOf("B", FILE_ANCHOR, "if (Ammo <= 0) {"));
+    expect(await r.wiring.marksForTurn()).toBeNull();
+    expect(r.rechecked).toEqual(["A"]);
+    expect(afterLock).toEqual([]);
+  });
+
+  it("while the evidence is worked out: no build log is read after it", async () => {
+    const reads: string[] = [];
+    const r = wiringRig({
+      linesChanged: async () => {
+        reads.push("blame");
+        r.wiring.onLock();
+        // Committed before the warning, so the build log would be looked at next.
+        return { newestCommitAt: T0 - 3_600_000, uncommitted: false };
+      },
+      latestBuildAt: () => async () => {
+        reads.push("build log");
+        return null;
+      },
+    });
+    r.wiring.store.put(
+      markOf("A", LOG_ANCHOR, "[2026.12.15-16.04.11:208][412]LogShooter: Warning: Ammo below zero"),
+    );
+    r.wiring.store.put(markOf("B", { ...FILE_ANCHOR, uncommitted: false }, "if (Ammo <= 0) {"));
+    const view = await r.wiring.reanchor("A", false);
+    expect(reads).toEqual(["blame"]);
+    expect(view).toEqual({ marks: [], evidence: [], notice: null, awaitingCopy: false });
+  });
+});
+
 /** The desktop's clipboard as the daemon asks for it on win32/darwin: each `want`, in order. */
 function desktopClipboard(answers: (string | null | Error | number)[]): {
   ask: AskClipboard;

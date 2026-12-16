@@ -29,6 +29,7 @@ import {
 } from "../core/theseTwo/anchor.ts";
 import {
   capture,
+  LOCKED_SAID,
   windowIsPrivate,
   type CaptureDeps,
   type CaptureOptions,
@@ -246,11 +247,12 @@ export class TheseTwoWiring {
     askClient?: AskClipboard,
   ): Promise<MarksView> {
     return this.serial(async () => {
+      const epoch = this.epoch;
       const { label, ...options } = params;
       this.askClient = askClient ?? null;
       try {
         const outcome = await capture(this.store, this.captureDeps(), label, options);
-        return await this.refresh(outcome.said);
+        return await this.refresh(outcome.said, epoch);
       } finally {
         this.askClient = null;
       }
@@ -259,9 +261,10 @@ export class TheseTwoWiring {
 
   forget(which: Label | "both"): Promise<MarksView> {
     return this.serial(async () => {
+      const epoch = this.epoch;
       if (which === "both") this.clipboard.clear();
       this.store.forget(which, "asked");
-      return this.refresh(null);
+      return this.refresh(null, epoch);
     });
   }
 
@@ -273,14 +276,17 @@ export class TheseTwoWiring {
    */
   marksForTurn(): Promise<MarkedTurn | null> {
     return this.serial(async () => {
+      const epoch = this.epoch;
       if (this.stopped || this.deps.locked()) return null;
       let evidence: readonly EvidenceLine[] = [];
       try {
-        await this.refresh(null);
+        await this.refresh(null, epoch);
         evidence = this.evidence;
       } catch {
         // Not re-checked: the marks go as they were taken, with no facts between them.
       }
+      // A lock (or her stop) while they were re-checked: nothing goes.
+      if (this.epoch !== epoch) return null;
       // Counts as using them; a mark hidden now is left out (and then so is the evidence).
       const marks = this.store.forTurn();
       if (marks.length === 0) return null;
@@ -315,17 +321,20 @@ export class TheseTwoWiring {
    */
   reanchor(label: Label, accept: boolean): Promise<MarksView> {
     return this.serial(async () => {
+      const epoch = this.epoch;
       const mark = this.store.get(label);
       if (mark !== null && !accept) this.store.stopAsking(label);
       // A hidden mark is not looked for: that would read the place he excluded.
       if (mark !== null && accept && mark.stale !== null && !this.hiddenNow(label)) {
         const anchor = await this.anchorAgain(mark);
+        // A lock while it was looked for: nothing found is kept, and nothing more is read.
+        if (this.epoch !== epoch) return this.afterLock(null);
         if (this.store.get(label) === mark) {
           this.store.update(label, { anchor, stale: null });
           this.store.resumeAsking(label);
         }
       }
-      return this.refresh(null);
+      return this.refresh(null, epoch);
     });
   }
 
@@ -401,17 +410,22 @@ export class TheseTwoWiring {
   /**
    * After every capture, forget and re-anchor: re-check the marks (a gone one is not followed again
    * until he re-anchors or clears it), ask once about any newly stale one, work out the evidence,
-   * and send the view, so the panel shows it before he asks.
+   * and send the view, so the panel shows it before he asks. `epoch` is the one its job started
+   * in: a lock (or her stop) since then ends it at once, with nothing more read and no notice but
+   * a press's "your screen is locked": any other would speak of the marks the lock dropped.
    */
-  private async refresh(said: string | null): Promise<MarksView> {
+  private async refresh(said: string | null, epoch: number): Promise<MarksView> {
     const check = this.deps.recheck ?? recheck;
     for (const mark of this.store.all()) {
+      if (this.epoch !== epoch) break;
       // A gone mark waits for him; a hidden one is not looked at (no re-check, no git).
       if (isGone(mark) || this.hiddenNow(mark.label)) continue;
       const r = await check(mark, this.anchorDeps);
+      if (this.epoch !== epoch) break;
       if (this.store.get(mark.label) !== mark) continue; // dropped or replaced meanwhile
       this.store.update(mark.label, { stale: r.stale, ...(r.anchor ? { anchor: r.anchor } : {}) });
     }
+    if (this.epoch !== epoch) return this.afterLock(said);
     const questions: string[] = [];
     for (const label of ["A", "B"] as const) {
       const mark = this.store.get(label);
@@ -424,7 +438,8 @@ export class TheseTwoWiring {
     const b = this.store.get("B");
     let evidence: EvidenceLine[] = [];
     if (a !== null && b !== null && !this.hiddenNow("A") && !this.hiddenNow("B")) {
-      evidence = await pairEvidence(a, b, this.evidenceDeps(a, b)).catch(() => []);
+      evidence = await pairEvidence(a, b, this.evidenceDeps(a, b, epoch)).catch(() => []);
+      if (this.epoch !== epoch) return this.afterLock(said);
       if (this.store.get("A") !== a || this.store.get("B") !== b) evidence = [];
     }
     this.evidence = evidence;
@@ -435,16 +450,33 @@ export class TheseTwoWiring {
     return view;
   }
 
+  /**
+   * What a job cut short by a lock or her stop sends: the marks as held now, and no notice but
+   * the press's own "your screen is locked", which names nothing of a mark.
+   */
+  private afterLock(said: string | null): MarksView {
+    const notice = said === LOCKED_SAID ? said : null;
+    const view = this.store.view((m, o) => this.hidden(m, o), this.evidence, notice);
+    this.publish(view);
+    return view;
+  }
+
   private hiddenNow(label: Label): boolean {
     return this.list().marks.some((m) => m.label === label && m.hidden);
   }
 
-  private evidenceDeps(a: Mark, b: Mark): PairEvidenceDeps {
+  /** Git and the build log for the pair, read only while `epoch` holds (no lock since). */
+  private evidenceDeps(a: Mark, b: Mark, epoch: number): PairEvidenceDeps {
     const warning = rolesOf(a, b)?.warning.anchor;
     const warningPath = warning?.kind === "log" ? warning.path : null;
+    const linesChanged = this.deps.linesChanged ?? gitLinesChanged;
+    const latestBuildAt = (this.deps.latestBuildAt ?? latestBuildAtFor)(warningPath);
+    const current = (): boolean => this.epoch === epoch;
     return {
-      linesChanged: this.deps.linesChanged ?? gitLinesChanged,
-      latestBuildAt: (this.deps.latestBuildAt ?? latestBuildAtFor)(warningPath),
+      linesChanged: (...args) =>
+        current() ? linesChanged(...args) : Promise.reject(new Error("locked")),
+      latestBuildAt: (projectDir) =>
+        current() ? latestBuildAt(projectDir) : Promise.resolve(null),
     };
   }
 
