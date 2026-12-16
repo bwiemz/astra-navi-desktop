@@ -43,6 +43,7 @@ import {
   type TurnHookContext,
 } from "../src/core/turnHooks.ts";
 import { createAgencyMissionHandlers } from "../src/daemon/handlers/agencyMissionHandlers.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 const tempDirs: string[] = [];
 
@@ -592,10 +593,14 @@ describe("H2.1a Live Pipeline: 5+ Step Distillation -> WASI 0.3 -> Detect/Notice
       expect(finished?.state).toBe("succeeded");
     }
 
-    // Wait briefly for async post-finish distillation hook to flush
-    await vi.waitFor(() => {
-      expect(distilledEvents).toHaveLength(1);
-    });
+    // The hook runs after the mission is done, and tells only once the skill is saved to disk. On a
+    // busy Windows runner that one save outlasted the 1 s default.
+    await vi.waitFor(
+      () => {
+        expect(distilledEvents).toHaveLength(1);
+      },
+      { timeout: 10_000 },
+    );
 
     const proposed = store.list();
     expect(proposed).toHaveLength(1);
@@ -770,7 +775,7 @@ describe("H2.1a Live Pipeline: 5+ Step Distillation -> WASI 0.3 -> Detect/Notice
     expect(rbRpc.ok).toBe(true);
     expect(rbRpc.revoked).toBe(true);
     expect(store.get(candidate.id)?.status).toBe("revoked");
-  });
+  }, testLimit(30_000));
 
   it("wires TurnHookPipeline beforeCommit for clean 5-step turns and ignores <5 step turns", async () => {
     const dir = await makeTempDir("astra-turnhook-");
