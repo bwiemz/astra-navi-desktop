@@ -209,8 +209,12 @@ export class StationAccount {
     const text = this.document.sealed
       ? await this.document.read()
       : await readFile(this.file(), "utf8").catch(() => null);
+    if (text === null) {
+      this.stored = null;
+      return;
+    }
     try {
-      const raw = (text === null ? null : JSON.parse(text)) as Partial<Stored> | null;
+      const raw = JSON.parse(text) as Partial<Stored> | null;
       if (
         raw !== null &&
         raw.version === 1 &&
@@ -237,9 +241,12 @@ export class StationAccount {
         return;
       }
     } catch {
-      // none yet, or not readable as one
+      // not readable as one
     }
     this.stored = null;
+    // It opened but is not an account she can read (damaged, or written by a newer version):
+    // nobody is signed in, he sets one again, and the next save keeps his copy beside it.
+    if (this.document.sealed) this.document.keepAsideOnNextWrite();
   }
 
   private save(): Promise<void> {

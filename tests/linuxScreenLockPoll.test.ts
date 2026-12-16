@@ -53,8 +53,13 @@ afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
 
-/** KDE's screen saver, stood in for: GetActive says whether the lock screen is up. */
-async function kdeScreenSaver(): Promise<{ setLocked: (locked: boolean) => void }> {
+/**
+ * KDE's screen saver, stood in for: GetActive says whether the lock screen is up. With
+ * `idleTime`, it also reports the idle time, as GNOME and KDE do on X11.
+ */
+async function kdeScreenSaver(
+  options: { idleTime?: boolean } = {},
+): Promise<{ setLocked: (locked: boolean) => void }> {
   if (!GDBUS) throw new Error("gdbus is missing: Linux CI installs libglib2.0-bin for it.");
   const bus = await startPrivateBus();
   cleanups.push(() => bus.stop());
@@ -78,6 +83,10 @@ async function kdeScreenSaver(): Promise<{ setLocked: (locked: boolean) => void 
     if (call.member === "GetActive") return { signature: "b", body: [locked] };
     // Seconds the lock has been on.
     if (call.member === "GetActiveTime") return { signature: "u", body: [locked ? 30 : 0] };
+    // Milliseconds since the last input, on X11.
+    if (call.member === "GetSessionIdleTime" && options.idleTime) {
+      return { signature: "u", body: [4000] };
+    }
     // KDE Plasma on Wayland does not give the idle time: only the lock can be read.
     throw new BusError("org.freedesktop.DBus.Error.NotSupported", `${call.member} is not served`);
   });
@@ -89,6 +98,29 @@ async function kdeScreenSaver(): Promise<{ setLocked: (locked: boolean) => void 
 }
 
 describe.runIf(RUNS)("the lock on Linux, as the OS bus reads it", () => {
+  it(
+    "on X11, where the idle time is reported too, the lock is still read and a wake does not end it",
+    async () => {
+      const saver = await kdeScreenSaver({ idleTime: true });
+      const bus = new OsContextEventBus({});
+      const polled = async (): Promise<{ screenLocked: boolean; idleSeconds: number }> =>
+        bus.pollOnce({ forceEmit: true });
+
+      expect(await polled()).toMatchObject({ screenLocked: false, idleSeconds: 4 });
+      saver.setLocked(true);
+      expect(await polled()).toMatchObject({ screenLocked: true, idleSeconds: 4 });
+
+      // A wake pushed while the lock screen is up does not take it away.
+      bus.setScreenLocked(true);
+      expect(bus.setScreenLocked(false).screenLocked).toBe(true);
+      expect((await polled()).screenLocked).toBe(true);
+
+      saver.setLocked(false);
+      expect((await polled()).screenLocked).toBe(false);
+    },
+    testLimit(30_000),
+  );
+
   it(
     "is still seen after the desktop pushed a sleep and a wake",
     async () => {

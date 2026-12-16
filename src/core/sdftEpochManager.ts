@@ -1573,6 +1573,20 @@ export class SdftEpochManager {
     return this.managedAdaptersDir;
   }
 
+  /**
+   * Takes up the registry text she read. One she cannot read as hers (not an object, another
+   * version, no epochs) leaves her with an empty registry, and the next write keeps that file aside.
+   * Text that is not JSON throws, as it always did.
+   */
+  private adoptRegistry(rawRegistry: string): void {
+    const parsed = JSON.parse(rawRegistry) as SdftRegistryState | null;
+    if (parsed && parsed.version === 1 && Array.isArray(parsed.epochs)) {
+      this.state = parsed;
+    } else {
+      this.registryDoc.keepAsideOnNextWrite();
+    }
+  }
+
   private async loadReadOnly(): Promise<NeuralEpochKeyPair | null> {
     if (!this.loaded) {
       if (!this.keyPair) {
@@ -1583,10 +1597,7 @@ export class SdftEpochManager {
       }
       const rawRegistry = await this.registryDoc.read().catch(() => null);
       if (rawRegistry !== null) {
-        const parsed = JSON.parse(rawRegistry) as SdftRegistryState;
-        if (parsed && parsed.version === 1 && Array.isArray(parsed.epochs)) {
-          this.state = parsed;
-        }
+        this.adoptRegistry(rawRegistry);
       }
       if (this.keyPair) {
         this.loaded = true;
@@ -1611,10 +1622,7 @@ export class SdftEpochManager {
       }
       const rawRegistry = await this.registryDoc.read();
       if (rawRegistry !== null) {
-        const parsed = JSON.parse(rawRegistry) as SdftRegistryState;
-        if (parsed && parsed.version === 1 && Array.isArray(parsed.epochs)) {
-          this.state = parsed;
-        }
+        this.adoptRegistry(rawRegistry);
       }
       this.loaded = true;
     }

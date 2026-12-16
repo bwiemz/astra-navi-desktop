@@ -1999,7 +1999,8 @@ async function main(): Promise<void> {
               evomalFindings: evomalScan.findings.length,
               evomalRejected: !maliciousAdmit.ok,
               wasiComponentShaPrefix: admit1.generation.envelope.wasiComponentSha256.slice(0, 16),
-              ed25519KeyFpPrefix: skillCtrl.status().publicKeyFingerprintSha256.slice(0, 16),
+              ed25519KeyFpPrefix:
+                skillCtrl.status().publicKeyFingerprintSha256?.slice(0, 16) ?? null,
               rolledBackToGen: rollbackRes.toGeneration,
             },
             evidence: {
