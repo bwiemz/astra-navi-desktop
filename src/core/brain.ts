@@ -854,6 +854,7 @@ export const ACTION_TOOLS: ReadonlySet<string> = new Set([
   TOOLS.research,
   TOOLS.tidyStorage,
   TOOLS.repairPart,
+  TOOLS.lessonPractice,
   TOOLS.windows,
   TOOLS.sound,
   TOOLS.clipboard,

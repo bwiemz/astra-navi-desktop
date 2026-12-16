@@ -826,7 +826,7 @@ export function parsePracticeWord(said: string): PracticeWord | null {
     .replace(/[‘’]/g, "'")
     .replace(/\s+/g, " ")
     .trim()
-    .replace(/[.!?,;:]+$/, "")
+    .replace(/(?<![.!?,;:])[.!?,;:]+$/, "")
     .trim();
   return PRACTICE_WORDS.get(clean) ?? null;
 }
