@@ -75,14 +75,21 @@ function renderList(lessons: Lesson[]): void {
       const practise = button("Practise", "", `Practise ${lesson.name}`);
       practise.addEventListener("click", () => {
         note().textContent = "";
-        void bridge.practiseLesson(lesson.id).then(
-          (reply) => {
-            note().textContent = reply.started ? "Practice started." : reply.reason;
-          },
-          (error: unknown) => {
-            note().textContent = ipcErrorText(error, "The practice did not start.");
-          },
-        );
+        // One start per press: a double click would start a second practice over the first.
+        practise.disabled = true;
+        void bridge
+          .practiseLesson(lesson.id)
+          .then(
+            (reply) => {
+              note().textContent = reply.started ? "Practice started." : reply.reason;
+            },
+            (error: unknown) => {
+              note().textContent = ipcErrorText(error, "The practice did not start.");
+            },
+          )
+          .finally(() => {
+            practise.disabled = false;
+          });
       });
       const edit = button("Edit", "quiet", `Edit ${lesson.name}`);
       edit.addEventListener("click", () => openForm(lesson));

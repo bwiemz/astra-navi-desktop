@@ -107,6 +107,8 @@ async function makeRig(
     windows?: CoachWindowTarget[];
     ownWindow?: (w: CoachWindowTarget) => boolean;
     coachExtra?: GuidedCoachOptions;
+    /** Runs on each window lookup, with its 1-based number, before the windows are returned. */
+    onLayout?: (n: number) => Promise<void> | void;
   } = {},
 ) {
   const dir = await mkdtemp(join(tmpdir(), "astra-practice-"));
@@ -170,6 +172,7 @@ async function makeRig(
       outcomeDeps: deps,
       layout: async () => {
         layoutCalls.n += 1;
+        await opts.onLayout?.(layoutCalls.n);
         return opts.windows ?? [];
       },
       isOwnWindow: opts.ownWindow ?? (() => false),
@@ -560,6 +563,23 @@ describe("PracticeRuns", () => {
     expect(r.layoutCalls.n).toBe(0);
   });
 
+  it("looks up no window at the start of a quiet run, or of a run where no step can highlight", async () => {
+    const quiet = await makeRig({ lesson: { app: "blender" }, windows: [WIN()] });
+    await quiet.seed(2);
+    await quiet.runs.start(quiet.lesson.id);
+    expect(quiet.last().practice).toBeDefined();
+    expect(quiet.layoutCalls.n).toBe(0);
+
+    const hints = await makeRig({ lesson: { app: "blender" }, windows: [WIN()] });
+    await hints.seed(1);
+    await hints.runs.start(hints.lesson.id);
+    expect(hints.last().label).toBe("Step 1 of 4");
+    expect(hints.layoutCalls.n).toBe(0);
+    // A step he asks to see in full later still anchors to the lesson's app.
+    expect(await hints.runs.command("again")).toBe(true);
+    expect(hints.layoutCalls.n).toBeGreaterThan(0);
+    expect(hints.coach.getSession()?.currentStep?.windowTitle).toBe("Blender");
+  });
   it("closes the question as none on any other command, so a later yes is not recorded", async () => {
     const r = await makeRig({ lesson: { outcome: null } });
     await r.runs.start(r.lesson.id);
@@ -828,6 +848,42 @@ describe("PracticeRuns time limits (injected timers)", () => {
     expect(r.timers.count(ANSWER_WINDOW_MS)).toBe(0);
     await r.runs.settled();
     expect(r.attempts().map((a) => a.check)).toEqual(["said-yes", "none"]);
+  });
+});
+
+describe("PracticeRuns overlapping starts", () => {
+  it("two overlapping starts leave the second run live and its card shown", async () => {
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let reachedSecond: () => void = () => undefined;
+    const second = new Promise<void>((resolve) => {
+      reachedSecond = resolve;
+    });
+    // The first start's step lookup (its second window lookup) holds until released.
+    const r = await makeRig({
+      lesson: { app: "blender" },
+      windows: [WIN()],
+      onLayout: async (n) => {
+        if (n !== 2) return;
+        reachedSecond();
+        await gate;
+      },
+    });
+    const other = await r.store.addLesson(draft({ name: "Rename the hero" }));
+    const first = r.runs.start(r.lesson.id);
+    await second;
+    const next = r.runs.start(other.id);
+    release();
+    expect(await first).toMatchObject({ started: true });
+    expect(await next).toMatchObject({ started: true });
+    await r.runs.settled();
+    expect(r.runs.active()?.lessonId).toBe(other.id);
+    expect(r.coach.isPracticeActive()).toBe(true);
+    expect(r.shown.now?.practice?.lessonId).toBe(other.id);
+    expect(r.shown.now?.active).toBe(true);
+    expect(r.attempts()).toEqual([expect.objectContaining({ ended: "stopped" })]);
   });
 });
 

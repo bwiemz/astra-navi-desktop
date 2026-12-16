@@ -171,7 +171,8 @@ describe("GuidedCoach under a practice", () => {
       practice: PRACTICE,
       resolveWindow: rig.resolveWindow,
     });
-    expect(rig.calls).toEqual({ capture: 0, layout: 0, controls: 0, resolveWindow: 1 });
+    // No step can highlight, so not even the practice's own resolver is asked at start.
+    expect(rig.calls).toEqual({ capture: 0, layout: 0, controls: 0, resolveWindow: 0 });
     expect(s.currentStep?.targetRect).toBeNull();
     expect(s.currentStep?.highlight).toBeNull();
     expect(s.currentStep?.label).toBe("Export it");
@@ -408,6 +409,49 @@ describe("GuidedCoach session listeners", () => {
 });
 
 describe("GuidedCoach stale resolutions", () => {
+  it("a closed session's late emit does not hide the live card", async () => {
+    let hold: Promise<void> | null = null;
+    let release: () => void = () => {};
+    const payloads: (CoachOverlayPayload | null)[] = [];
+    const coach = new GuidedCoach({ onHighlight: (p) => payloads.push(p) });
+    const resolveWindow = async (): Promise<CoachWindowTarget | null> => {
+      if (hold) {
+        const wait = hold;
+        hold = null;
+        await wait;
+      }
+      return WIN;
+    };
+    const first = await coach.start("Export", {
+      steps: [step({ label: "First card" })],
+      practice: PRACTICE,
+      resolveWindow,
+    });
+    hold = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const stale = coach.replaceStep(first.sessionId, 0, step({ label: "First, replaced" }));
+    const live = await coach.start("Rename", {
+      steps: [step({ label: "Second card" })],
+      practice: { lessonId: "l2", name: "Rename" },
+    });
+    expect(payloads.at(-1)?.label).toBe("Second card");
+    release();
+    await stale;
+    expect(coach.getSession(first.sessionId)?.active).toBe(false);
+    expect(coach.getSession(live.sessionId)?.active).toBe(true);
+    expect(payloads.at(-1)?.label).toBe("Second card");
+    expect(payloads.at(-1)?.sessionId).toBe(live.sessionId);
+  });
+
+  it("a stopped session with no other live one still hides the card", async () => {
+    const payloads: (CoachOverlayPayload | null)[] = [];
+    const coach = new GuidedCoach({ onHighlight: (p) => payloads.push(p) });
+    await coach.start("Export", { steps: [step()], practice: PRACTICE });
+    await coach.stop();
+    expect(payloads.at(-1)).toBeNull();
+  });
+
   it("a held repeatStep finishing after replaceStep does not bring back the old card", async () => {
     let hold: Promise<void> | null = null;
     let release: () => void = () => {};

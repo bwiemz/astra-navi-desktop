@@ -66,9 +66,11 @@ interface Opened {
   practised: string[];
 }
 
+type PractiseReply = { started: false; reason: string } | { started: true; attemptNumber: number };
+
 async function open(
   seed: { draft: LessonDraft; attempts?: LessonAttempt[] }[] = [],
-  practiseReply: { started: false; reason: string } | { started: true; attemptNumber: number } = {
+  practiseReply: PractiseReply | Promise<PractiseReply> = {
     started: true,
     attemptNumber: 1,
   },
@@ -90,7 +92,7 @@ async function open(
           ({
             start: async (id: string) => {
               practised.push(id);
-              return practiseReply;
+              return await practiseReply;
             },
           }) as unknown as PracticeRuns,
       };
@@ -329,6 +331,34 @@ describe("Settings: Lessons", () => {
       [store.list()[0]?.id],
     ]);
     expect(practised).toEqual([store.list()[0]?.id]);
+  });
+
+  it("disables Practise while its call runs, so a double click starts one practice", async () => {
+    let answer: (reply: PractiseReply) => void = () => undefined;
+    const reply = new Promise<PractiseReply>((resolve) => {
+      answer = resolve;
+    });
+    const { settings, practised } = await open([{ draft: HERO }], reply);
+    const practise = settings.button("Practise");
+    settings.click(practise);
+    expect(practise.disabled).toBe(true);
+    expect(() => settings.click(practise)).toThrow(/disabled/);
+    answer({ started: true, attemptNumber: 1 });
+    await settings.settle();
+    expect(practised).toHaveLength(1);
+    expect(practise.disabled).toBe(false);
+    expect(settings.text("lessons-note")).toContain("Practice started.");
+  });
+
+  it("enables Practise again when the practice did not start", async () => {
+    const { settings } = await open([{ draft: HERO }], {
+      started: false,
+      reason: "A practice is running on the PC.",
+    });
+    const practise = settings.button("Practise");
+    settings.click(practise);
+    await settings.settle();
+    expect(practise.disabled).toBe(false);
   });
 
   it("shows the reason inline when a practice did not start", async () => {

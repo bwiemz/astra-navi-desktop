@@ -1359,7 +1359,10 @@ export class GuidedCoach {
     this.options.onStepChange?.(view);
     if (this.options.onHighlight) {
       if (!view.active || !view.currentStep) {
-        this.options.onHighlight(null);
+        // A session closed by a newer one (a resolve still finishing) leaves the live card up.
+        const live = this.activeSessionId ? this.sessions.get(this.activeSessionId) : undefined;
+        const anotherLive = live?.active === true && live.sessionId !== view.sessionId;
+        if (view.active || !anotherLive) this.options.onHighlight(null);
       } else {
         this.options.onHighlight({
           sessionId: view.sessionId,
@@ -1418,8 +1421,13 @@ export class GuidedCoach {
     this.assertCoachingAllowed(cleanTask, stepWindowTitles);
 
     const practice = options.practice !== undefined;
+    // A practice where no step can highlight (a quiet run, a run of hints) looks up no window at
+    // start; a step he later asks to see in full still anchors through `session.resolveWindow`.
+    const anyRing = (options.steps ?? []).some((s) => s.highlight !== false);
     const resolveWindowFn = practice
-      ? options.resolveWindow
+      ? anyRing
+        ? options.resolveWindow
+        : undefined
       : (options.resolveWindow ?? this.options.resolveWindow);
     const initialResolution = await this.resolveTargetWindow(
       cleanTask,

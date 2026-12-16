@@ -172,6 +172,8 @@ export class PracticeRuns {
   private run: Run | null = null;
   /** Everything an end has still to write, so a start or a test can wait for it. */
   private work: Promise<void> = Promise.resolve();
+  /** The start in progress: a start waits for the one before it to finish (a double click). */
+  private starting: Promise<unknown> = Promise.resolve();
 
   private readonly deps: PracticeRunsDeps;
   private readonly setTimer: (fn: () => void, ms: number) => () => void;
@@ -208,7 +210,19 @@ export class PracticeRuns {
     };
   }
 
-  async start(
+  /**
+   * Starts a practice of the lesson, ending any run still open first. Starts run one at a time,
+   * in the order asked: a second start waits until the first has its card up, then ends it.
+   */
+  start(
+    lessonId: string,
+  ): Promise<{ started: true; attemptNumber: number } | { started: false; reason: string }> {
+    const started = this.starting.then(() => this.startNow(lessonId));
+    this.starting = started.catch(() => undefined);
+    return started;
+  }
+
+  private async startNow(
     lessonId: string,
   ): Promise<{ started: true; attemptNumber: number } | { started: false; reason: string }> {
     if (!this.deps.store.get(lessonId)) {
