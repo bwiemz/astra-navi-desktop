@@ -40,6 +40,12 @@ import {
   type SpeculativeDecodingMode,
 } from "./kvCompression.ts";
 import {
+  HostRamKvTierManager,
+  resolveVramTierBudget,
+  type HostRamKvCompartmentEvictionReceipt,
+  type HostRamKvTierStats,
+} from "./hostRamKvTiering.ts";
+import {
   buildSafeLlamaRpcArgs,
   parseStrictLoopbackRpcEndpoint,
   probeLlamaServerBuildNumber,
@@ -1693,6 +1699,8 @@ export interface ManagedLlamaServerBackendOptions {
   probeBuildNumber?: (binaryPath: string) => Promise<number | null>;
   /** Optional `LlamaRpcTunnelManager` bound to this backend for `--rpc` validation & instant kill-switch on `stop()` / `onPrivacyBoundary()`. */
   rpcTunnelManager?: LlamaRpcTunnelManager;
+  /** Optional Phase v5.3 `LMCache`/DSA/PLE Host-RAM KV Cache Tier Manager with compartment isolation. */
+  hostRamKvTierManager?: HostRamKvTierManager;
   /** Optional async/sync resolver supplying the active Ed25519-verified SDFT LoRA GGUF adapter path. */
   resolveActiveLora?: (context?: {
     modelPath: string;
@@ -3813,6 +3821,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
   private lastChatTurnEndedAtMs = 0;
   private lastYieldAtMs = 0;
   private readonly tokenBiasCache = new Map<string, Record<string, number>>();
+  private readonly hostRamKvTierManager: HostRamKvTierManager;
   private lastError: string | null = null;
   private disposeGeneration = 0;
 
@@ -3824,6 +3833,36 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       ((command, args, spawnOpts) => spawn(command, [...args], spawnOpts));
     this.portAllocator = options.allocatePort ?? allocateLoopbackPort;
     this.now = options.now ?? (() => Date.now());
+    this.hostRamKvTierManager =
+      options.hostRamKvTierManager ?? new HostRamKvTierManager({ now: this.now });
+  }
+
+  /** Returns the Phase v5.3 `LMCache`/DSA/PLE Host-RAM KV Tier Manager attached to this backend. */
+  getHostRamKvTierManager(): HostRamKvTierManager {
+    return this.hostRamKvTierManager;
+  }
+
+  /** Immediately zeroizes and evicts all VRAM + Host-RAM KV pages for `compartmentId` and bumps its epoch. */
+  evictCompartmentKvCache(
+    compartmentId: string,
+    reason = "backend_compartment_evict",
+  ): HostRamKvCompartmentEvictionReceipt {
+    return this.hostRamKvTierManager.evictCompartment(compartmentId, reason);
+  }
+
+  /** Returns current VRAM/Host-RAM KV tiering telemetry and cap utilization stats. */
+  hostRamKvTierStats(): HostRamKvTierStats {
+    return this.hostRamKvTierManager.stats();
+  }
+
+  /** Resolves the combined `kvCompression.ts` + VRAM-tier Host-RAM KV budget plan for `vramGb`. */
+  resolveHostRamKvTierBudget(vramGb: number, contextSize?: number) {
+    const cfg = this.currentConfig();
+    return resolveVramTierBudget({
+      vramGb,
+      contextSize: contextSize ?? cfg.contextSize,
+      flashAttention: cfg.flashAttention,
+    });
   }
 
   /** Dynamically updates the idle unload timeout in ms (`0` keeps the server warm). */
@@ -5818,6 +5857,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       await this.terminateChild(child);
     }
     await this.opts.rpcTunnelManager?.killAll("llama-server-stop", { lock: false });
+    this.hostRamKvTierManager.evictAll("llama-server-stop");
     await this.opts.resourceGovernor?.releaseSlot("llm");
   }
 
