@@ -98,7 +98,24 @@ describe("the OS bus takes a lock read alongside the idle time", () => {
     expect((await bus.pollOnce({ forceEmit: true })).screenLocked).toBe(true);
   });
 
-  it("is unlocked when it says unlocked, and when it cannot be read", async () => {
+  it("a poll whose lock question goes unanswered keeps a lock read just before", async () => {
+    let clock = 1_000_000;
+    const readings: DesktopIdle[] = [{ ...IDLE_AT_DESK, locked: true }, IDLE_AT_DESK];
+    const bus = new OsContextEventBus({
+      now: () => clock,
+      desktopIdleFn: async () => readings.shift() ?? IDLE_AT_DESK,
+    });
+    expect((await bus.pollOnce({ forceEmit: true })).screenLocked).toBe(true);
+    // The screen saver is slow to answer once: the lock it read 3 s ago still holds.
+    clock += 3_000;
+    expect((await bus.pollOnce({ forceEmit: true })).screenLocked).toBe(true);
+    // Unanswered for longer than that, it is not kept for ever: a service gone for good would
+    // otherwise leave her locked.
+    clock += 15_000;
+    expect((await bus.pollOnce({ forceEmit: true })).screenLocked).toBe(false);
+  });
+
+  it("is unlocked when it says unlocked, and when it was never read", async () => {
     for (const idle of [{ ...IDLE_AT_DESK, locked: false }, IDLE_AT_DESK]) {
       const bus = new OsContextEventBus({ desktopIdleFn: async () => idle });
       expect((await bus.pollOnce({ forceEmit: true })).screenLocked).toBe(false);

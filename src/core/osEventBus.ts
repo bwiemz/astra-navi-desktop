@@ -121,6 +121,12 @@ const DEFAULT_POLL_INTERVAL_MS = 3_000;
 const MIN_POLL_INTERVAL_MS = 500;
 const DEFAULT_FOCUS_BREAK_IDLE_SECONDS = 120;
 const DEFAULT_CALL_HUSHING_TTL_MS = 30_000;
+/**
+ * How long a lock the bus read itself holds through polls whose lock question went unanswered
+ * (a slow or restarting screen saver), so one slow answer is not read as an unlock. Not longer:
+ * a service gone for good would otherwise leave her locked.
+ */
+const UNANSWERED_LOCK_HOLD_MS = 15_000;
 const MAX_APP_CHARS = 80;
 const MAX_TITLE_CHARS = 180;
 
@@ -303,6 +309,8 @@ export class OsContextEventBus {
    * screen saver service. False where it reads none (Windows, macOS: there only pushes tell).
    */
   private polledScreenLocked = false;
+  /** When the bus last read the lock itself (a lock probe or the screen saver answered). */
+  private lockAnsweredAtMs = Number.NEGATIVE_INFINITY;
   private pushedHeadsetActive: boolean | null = null;
   private pushedAudioActive: boolean | null = null;
   private pushedGameName: string | null | undefined = undefined;
@@ -679,10 +687,20 @@ export class OsContextEventBus {
       if (idleRes.value.locked === true) screenLockedFromIdle = true;
     }
 
-    this.polledScreenLocked =
-      lockRes.status === "fulfilled" && typeof lockRes.value === "boolean"
-        ? lockRes.value
-        : screenLockedFromIdle;
+    const lockProbeAnswered = lockRes.status === "fulfilled" && typeof lockRes.value === "boolean";
+    const idleAnsweredLock =
+      idleRes.status === "fulfilled" &&
+      (idleRes.value?.locked !== undefined || idleRes.value?.signal === "screen-lock");
+    if (lockProbeAnswered || idleAnsweredLock) {
+      this.polledScreenLocked = lockProbeAnswered ? lockRes.value === true : screenLockedFromIdle;
+      this.lockAnsweredAtMs = nowMs;
+    } else if (
+      !this.polledScreenLocked ||
+      nowMs - this.lockAnsweredAtMs >= UNANSWERED_LOCK_HOLD_MS
+    ) {
+      // Unanswered: a lock read moments ago still holds; otherwise nothing says it is locked.
+      this.polledScreenLocked = screenLockedFromIdle;
+    }
     const screenLocked = this.lockedWith(this.pushedScreenLocked);
 
     let pipeWireCaptureStreams: PlatformAudioStream[] = [];
