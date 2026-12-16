@@ -41,6 +41,20 @@ export interface CoachOverlayRenderPayload {
   practice?: Pick<CoachPractice, "lessonId" | "name" | "say" | "asking">;
 }
 
+/**
+ * His marks' highlights ("these two", 8A), in the desktop's own coordinates. `verified`: the box is
+ * the text he marked, read again just before; otherwise it is the window's frame. Geometry and
+ * labels only: never a mark's text, a title or a path.
+ */
+export interface MarksOverlayPayload {
+  marks: { label: "A" | "B"; rect: CoachBounds; verified: boolean; pulse: boolean }[];
+}
+
+/** The same as the page gets it: each box in the overlay's own coordinates, cut at its edges. */
+export interface MarksOverlayRender extends MarksOverlayPayload {
+  viewport: { width: number; height: number };
+}
+
 /** The practice as the display-only card shows it: its line and question, never its buttons. */
 function overlayPractice(
   practice: CoachPractice,
@@ -88,11 +102,15 @@ export interface GuidedCoachOverlayWindowOptions {
   /** Injectable test hooks for deterministic offline unit testing without a live Electron GUI. */
   createWindow?: (options: Record<string, unknown>) => CoachOverlayWindowLike;
   getTargetWorkArea?: (targetRect: CoachBounds | null) => CoachBounds;
+  /** A mark's box as the desktop's layout gives it (physical pixels on Windows and X11), in DIPs. */
+  toLogical?: (rect: CoachBounds) => CoachBounds;
   installKwinOverlayHelper?: (options: {
     appId: string;
     title: string;
     scriptPath: string;
     ownPid: number;
+    /** Exactly where the overlay goes (his marks); absent, the active window's screen. */
+    area?: CoachBounds;
   }) => Promise<(() => Promise<void>) | null>;
   registerIpcReady?: (
     handler: (sender: unknown) => CoachOverlayRenderPayload | null,
@@ -110,12 +128,17 @@ function asciiJson(value: unknown): string {
  * Generates an independent KDE Plasma 6 Wayland KWin placement helper for the lazy
  * screen-wide `GuidedCoachOverlayWindow` (`astra-navi-coach-overlay-helper`).
  * Zero `print()`/`console.*`, all handlers in `try/catch`, never touches `workspace.activeWindow`.
+ * With `area` the overlay is put exactly there: his marks' boxes are counted from that corner, and
+ * the active window may be on another screen than the window he marked.
  */
 export function buildKwinCoachOverlayHelperScript(options: {
   appId: string;
   title: string;
   ownPid?: number;
+  area?: CoachBounds;
 }): string {
+  const { area } = options;
+  const exact = area ? { x: area.x, y: area.y, width: area.width, height: area.height } : null;
   const safePid =
     typeof options.ownPid === "number" && Number.isFinite(options.ownPid) && options.ownPid > 0
       ? Math.trunc(options.ownPid)
@@ -124,6 +147,7 @@ export function buildKwinCoachOverlayHelperScript(options: {
   var APP_ID = ${asciiJson(options.appId)};
   var TITLE = ${asciiJson(options.title)};
   var OWN_PID = ${safePid};
+  var AREA = ${asciiJson(exact)};
   var adopted = [];
 
   function everyWindow() {
@@ -155,6 +179,10 @@ export function buildKwinCoachOverlayHelperScript(options: {
   function place(w) {
     try {
       if (!w || w.deleted) return;
+      if (AREA) {
+        w.frameGeometry = { x: AREA.x, y: AREA.y, width: AREA.width, height: AREA.height };
+        return;
+      }
       var area = null;
       try {
         var active = workspace.activeWindow;
@@ -237,6 +265,7 @@ async function defaultInstallKwinCoachOverlayHelper(options: {
   title: string;
   scriptPath: string;
   ownPid: number;
+  area?: CoachBounds;
 }): Promise<(() => Promise<void>) | null> {
   const remove = async (): Promise<void> => {
     await callKwinScripting("unloadScript", KWIN_COACH_OVERLAY_PLUGIN).catch(() => undefined);
@@ -288,11 +317,34 @@ export function translateRectToOverlayLocal(
   return { x: clampedX, y: clampedY, width: clampedW, height: clampedH };
 }
 
+/** The part of a mark's box that lies on the overlay, from its corner; null when none does. */
+function clipToOverlay(rect: CoachBounds, overlay: CoachBounds): CoachBounds | null {
+  const left = Math.max(0, Math.round(rect.x - overlay.x));
+  const top = Math.max(0, Math.round(rect.y - overlay.y));
+  const right = Math.min(overlay.width, Math.round(rect.x + rect.width - overlay.x));
+  const bottom = Math.min(overlay.height, Math.round(rect.y + rect.height - overlay.y));
+  return right > left && bottom > top
+    ? { x: left, y: top, width: right - left, height: bottom - top }
+    : null;
+}
+
+function sameBounds(a: CoachBounds | null, b: CoachBounds | null): boolean {
+  return (
+    a !== null &&
+    b !== null &&
+    a.x === b.x &&
+    a.y === b.y &&
+    a.width === b.width &&
+    a.height === b.height
+  );
+}
+
 /**
  * Lazy, screen-wide, click-through, non-focusable Electron `BrowserWindow` for `GuidedCoach` (`O-3b`).
  *
  * Security & gaming invariants:
- * 1. ZERO window spawned at boot or while idle — created lazily ONLY while a coaching step is active.
+ * 1. ZERO window spawned at boot or while idle — created lazily ONLY while a coaching step is
+ *    active or his marks are highlighted.
  * 2. Uses `buildHardenedWebPreferences`, strict CSP (`coach.html`), read-only preload (`coach.cjs`),
  *    `attachNavigationGuards` locked to `["/coach.html"]`, `focusable: false`, `showInactive()`, and
  *    `setIgnoreMouseEvents(true, { forward: true })`.
@@ -300,7 +352,8 @@ export function translateRectToOverlayLocal(
  *    - `AntiCheatBoundaryGuard` locks or payload targets a protected game
  *    - Fullscreen game mode activates (`setGameActive(true)`)
  *    - Hands-Off activates (`setHandsOff(true)`)
- *    - Coaching session ends (`showStep(null)` / `active: false`)
+ *    - Coaching session ends (`showStep(null)` / `active: false`) with no marks shown
+ *    - His marks' highlights end (`showMarks(null)`) with no coaching step shown
  *    - Idle timeout expires or `dispose()` is called
  */
 export class GuidedCoachOverlayWindow {
@@ -313,8 +366,14 @@ export class GuidedCoachOverlayWindow {
   private handsOff = false;
   private gameActive = false;
   private latestPayload: CoachOverlayRenderPayload | null = null;
+  /** His marks' highlights as asked for, shown beside a coaching step or on their own. */
+  private shownMarks: MarksOverlayPayload | null = null;
   private lastWorkArea: CoachBounds | null = null;
   private removeKwinHelper: (() => Promise<void>) | null = null;
+  /** Where the loaded KWin helper puts the overlay; null: on the active window's screen. */
+  private kwinArea: CoachBounds | null = null;
+  /** One helper is loaded at a time: they share a name and a script file. */
+  private placing: Promise<unknown> = Promise.resolve();
   private guardUnsub: (() => void) | null = null;
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -405,7 +464,7 @@ export class GuidedCoachOverlayWindow {
     if (this.disposed) return false;
 
     if (!payload || !payload.active) {
-      await this.destroyWindowAndClear();
+      await this.endStep();
       return false;
     }
 
@@ -463,17 +522,18 @@ export class GuidedCoachOverlayWindow {
       ...(payload.practice ? { practice: overlayPractice(payload.practice) } : {}),
     };
 
-    if (this.backend === "kwin-wayland" && !this.removeKwinHelper) {
-      const installFn =
-        this.options.installKwinOverlayHelper ?? defaultInstallKwinCoachOverlayHelper;
-      this.removeKwinHelper = await installFn({
-        appId: typeof app?.getName === "function" ? app.getName() : "astra-navi-desktop",
-        title: COACH_OVERLAY_WINDOW_TITLE,
-        scriptPath: join(userCacheDir(), "kwin-coach-overlay-helper.js"),
-        ownPid: process.pid,
-      });
+    // Marks shown first had it put on their own screen: it follows the step from there.
+    const placed = this.kwinArea === null || sameBounds(this.kwinArea, workArea);
+    if (this.backend === "kwin-wayland" && (!this.removeKwinHelper || !placed)) {
+      const step = this.latestPayload;
+      await this.placeByKwin(this.kwinArea === null ? null : workArea);
       if (this.disposed || this.handsOff || this.gameActive) {
         await this.destroyWindowAndClear();
+        return false;
+      }
+      // Ended or replaced while the helper was loading.
+      if (this.latestPayload !== step) {
+        if (!this.latestPayload) await this.endStep();
         return false;
       }
     }
@@ -481,22 +541,152 @@ export class GuidedCoachOverlayWindow {
     const win = this.ensureWindow(workArea);
     if (!win || win.isDestroyed()) return false;
 
-    this.applyClickThroughAndTopmost(win);
-    this.applyBounds(win, workArea);
-    if (this.windowReady) {
-      win.showInactive();
-    }
+    this.present(win, workArea);
     this.sendPayload(win, this.latestPayload);
+    this.sendMarks(win);
     this.options.onVisibilityChanged?.(true, workArea);
     this.armIdleTimer();
     return true;
   }
 
-  /** Immediately destroys the overlay window and unloads KWin helper when coaching stops or goes idle. */
+  /**
+   * Highlights his marks ("these two", 8A) in this same window, with or without a coaching step;
+   * null ends them. Refused wherever a step is, and wherever the overlay cannot be put exactly
+   * where the boxes are counted from: an outline in the wrong place is worse than none. One screen
+   * is covered (a step's, else the first mark's), and a mark on another is not shown.
+   */
+  async showMarks(payload: MarksOverlayPayload | null): Promise<boolean> {
+    if (this.disposed) return false;
+    const toLogical = this.options.toLogical ?? ((rect: CoachBounds) => rect);
+    const marks = (payload?.marks ?? []).map((m) => ({ ...m, rect: toLogical(m.rect) }));
+    const [first] = marks;
+    if (!first || this.marksRefused()) {
+      await this.clearMarks();
+      return false;
+    }
+    const shown: MarksOverlayPayload = { marks };
+    const workArea =
+      this.latestPayload && this.lastWorkArea
+        ? this.lastWorkArea
+        : this.resolveTargetWorkArea(first.rect);
+    this.shownMarks = shown;
+    this.lastWorkArea = workArea;
+    if (this.marksRender() === null) {
+      await this.clearMarks();
+      return false;
+    }
+    if (this.backend === "kwin-wayland" && !sameBounds(this.kwinArea, workArea)) {
+      const placed = await this.placeByKwin(workArea).catch(() => false);
+      // Ended or replaced while the helper was loading.
+      if (this.shownMarks !== shown) {
+        if (!this.shownMarks) await this.clearMarks();
+        return false;
+      }
+      if (!placed || this.marksRefused()) {
+        await this.clearMarks();
+        return false;
+      }
+    }
+
+    const win = this.ensureWindow(workArea);
+    if (!win || win.isDestroyed()) return false;
+    this.present(win, workArea);
+    this.sendMarks(win);
+    return true;
+  }
+
+  private marksRefused(): boolean {
+    return (
+      this.disposed ||
+      this.handsOff ||
+      this.gameActive ||
+      this.options.antiCheatGuard?.isVirtualHidLocked() === true ||
+      // Wayland without KWin: no window of hers can be put at a place of her choosing.
+      this.backend === "wayland-fallback"
+    );
+  }
+
+  /** The marks on the overlay's screen, from its corner, or null when there are none to show. */
+  private marksRender(): MarksOverlayRender | null {
+    const area = this.lastWorkArea;
+    if (!this.shownMarks || !area) return null;
+    const marks = this.shownMarks.marks.flatMap(({ label, rect, verified, pulse }) => {
+      const local = clipToOverlay(rect, area);
+      return local ? [{ label, rect: local, verified, pulse }] : [];
+    });
+    return marks.length > 0
+      ? { marks, viewport: { width: area.width, height: area.height } }
+      : null;
+  }
+
+  /** Ends the marks' highlights; a coaching step keeps the window, otherwise it goes. */
+  private async clearMarks(): Promise<void> {
+    this.shownMarks = null;
+    if (!this.latestPayload) {
+      await this.destroyWindowAndClear();
+      return;
+    }
+    if (this.window) this.sendMarks(this.window);
+  }
+
+  /** Ends the coaching step alone: marks shown beside it keep the window, otherwise it goes. */
+  private async endStep(): Promise<void> {
+    if (this.marksRender() === null) {
+      await this.destroyWindowAndClear();
+      return;
+    }
+    this.clearIdleTimer();
+    const wasVisible = this.visible;
+    this.latestPayload = null;
+    if (this.window) this.sendPayload(this.window, null);
+    if (wasVisible) this.options.onVisibilityChanged?.(false, null);
+  }
+
+  /** Click-through, above, where it belongs, and shown without focus once its page is ready. */
+  private present(win: CoachOverlayWindowLike, workArea: CoachBounds): void {
+    this.applyClickThroughAndTopmost(win);
+    this.applyBounds(win, workArea);
+    if (this.windowReady) {
+      win.showInactive();
+    }
+  }
+
+  /**
+   * Loads the KWin helper that places the overlay: exactly on `area`, or on the active window's
+   * screen when null. One loaded for elsewhere is taken out first, since they share a name.
+   */
+  private placeByKwin(area: CoachBounds | null): Promise<boolean> {
+    const run = this.placing.then(async () => {
+      if (this.disposed) return false;
+      if (this.removeKwinHelper) {
+        if (area === null || sameBounds(this.kwinArea, area)) return true;
+        const remove = this.removeKwinHelper;
+        this.removeKwinHelper = null;
+        this.kwinArea = null;
+        await remove().catch(() => undefined);
+      }
+      const installFn =
+        this.options.installKwinOverlayHelper ?? defaultInstallKwinCoachOverlayHelper;
+      this.removeKwinHelper = await installFn({
+        appId: typeof app?.getName === "function" ? app.getName() : "astra-navi-desktop",
+        title: COACH_OVERLAY_WINDOW_TITLE,
+        scriptPath: join(userCacheDir(), "kwin-coach-overlay-helper.js"),
+        ownPid: process.pid,
+        ...(area ? { area: { ...area } } : {}),
+      });
+      this.kwinArea = this.removeKwinHelper ? area : null;
+      return this.removeKwinHelper !== null;
+    });
+    this.placing = run.catch(() => undefined);
+    return run;
+  }
+
+  /** Immediately destroys the overlay window and unloads KWin helper when all it shows ends, or goes idle. */
   async destroyWindowAndClear(): Promise<void> {
     this.clearIdleTimer();
     const wasVisible = this.visible;
     this.latestPayload = null;
+    this.shownMarks = null;
     const win = this.window;
     this.window = null;
     this.windowReady = false;
@@ -514,8 +704,12 @@ export class GuidedCoachOverlayWindow {
     }
     const removeKwin = this.removeKwinHelper;
     this.removeKwinHelper = null;
+    this.kwinArea = null;
     if (removeKwin) {
-      await removeKwin().catch(() => undefined);
+      // A helper loaded straight after waits for this one to be out.
+      const removed = this.placing.then(removeKwin).catch(() => undefined);
+      this.placing = removed;
+      await removed;
     }
     if (wasVisible) {
       this.options.onVisibilityChanged?.(false, null);
@@ -549,11 +743,12 @@ export class GuidedCoachOverlayWindow {
     this.options.onBlocked?.(reason, detail);
   }
 
+  /** A step left alone ends by itself; marks beside it stay until desktop main ends them. */
   private armIdleTimer(): void {
     this.clearIdleTimer();
     const timeoutMs = Math.max(500, this.options.idleTeardownMs ?? 120_000);
     this.idleTimer = setTimeout(() => {
-      void this.destroyWindowAndClear();
+      void this.endStep();
     }, timeoutMs);
     this.idleTimer.unref?.();
   }
@@ -684,7 +879,8 @@ export class GuidedCoachOverlayWindow {
       if (this.window !== win || win.isDestroyed()) return;
       this.applyClickThroughAndTopmost(win);
       this.sendPayload(win, this.latestPayload);
-      if (this.latestPayload?.active && !this.disposed) {
+      this.sendMarks(win);
+      if ((this.latestPayload?.active || this.shownMarks) && !this.disposed) {
         win.showInactive();
       }
     });
@@ -692,6 +888,7 @@ export class GuidedCoachOverlayWindow {
     win.webContents.on("did-finish-load", () => {
       if (this.window !== win || win.isDestroyed()) return;
       this.sendPayload(win, this.latestPayload);
+      this.sendMarks(win);
     });
 
     win.on("closed", () => {
@@ -703,6 +900,16 @@ export class GuidedCoachOverlayWindow {
 
     void win.loadURL(`${this.options.appOrigin}/coach.html`);
     return win;
+  }
+
+  private sendMarks(win: CoachOverlayWindowLike): void {
+    try {
+      if (!win.isDestroyed()) {
+        win.webContents.send("coach-overlay:marks", this.marksRender());
+      }
+    } catch {
+      // ignore if closing
+    }
   }
 
   private sendPayload(

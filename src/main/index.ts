@@ -124,6 +124,7 @@ import {
   type PerchBackend,
   type PerchDisplay,
   type PerchPauseReason,
+  type PerchRect,
 } from "../shared/windowPerching.ts";
 import {
   WORK_PRESENCE_CAPABILITY,
@@ -359,6 +360,9 @@ const theseTwo = new TheseTwoDesktop({
   readClipboard: () => clipboard.readText(),
   window: () => (mainWindow && !mainWindow.isDestroyed() ? mainWindow : null),
   locked: () => screenLocked,
+  // Ending them never makes the overlay window.
+  showMarks: async (payload) =>
+    (await (payload ? ensureCoachOverlay() : coachOverlayWindow)?.showMarks(payload)) ?? false,
 });
 let latestMicHotplugState: MicHotplugState | null = null;
 let desktopCursorGazeTimer: NodeJS.Timeout | null = null;
@@ -1179,6 +1183,18 @@ function syncWindowPerching(): void {
   if (!travel && wasVisiting) workPresence?.onPause();
 }
 
+/**
+ * The perch controller's conversion of layout rects; a null window scales each rect by the display
+ * nearest to it, which is right for a target on another monitor.
+ */
+function layoutRectToLogical(rect: PerchRect): PerchRect {
+  return convertPhysicalWindowRectToDip(rect, {
+    sourceIsPhysicalPixels: LAYOUT_IS_PHYSICAL,
+    displays: perchDisplaysNow(),
+    getMainWindow: () => null,
+  }).dipRect;
+}
+
 /** Work presence on the perch controller's visits; geometry only (see workPresence.ts). */
 function createWorkPresence(perch: WindowPerchController): WorkPresenceController {
   return new WorkPresenceController({
@@ -1187,14 +1203,7 @@ function createWorkPresence(perch: WindowPerchController): WorkPresenceControlle
     pauseReason: workPresencePauseReason,
     // M2: the displays the perch clamps her into, so a placement is never shifted by a panel.
     displays: () => perch.placementDisplays(),
-    // The perch controller's conversion of layout rects; a null window scales each rect by the
-    // display nearest to it, which is right for a target on another monitor.
-    toLogical: (rect) =>
-      convertPhysicalWindowRectToDip(rect, {
-        sourceIsPhysicalPixels: LAYOUT_IS_PHYSICAL,
-        displays: perchDisplaysNow(),
-        getMainWindow: () => null,
-      }).dipRect,
+    toLogical: layoutRectToLogical,
     stageSize: workPresenceStageSize,
     // RB45: fixed-size windows are already big, so her balloon never opens below her in them.
     grownSize: () => (canResize ? { ...WINDOW_EXPANDED } : workPresenceStageSize()),
@@ -3182,6 +3191,7 @@ function ensureCoachOverlay(): GuidedCoachOverlayWindow {
       appOrigin: APP_ORIGIN,
       linuxDesktopEnv,
       antiCheatGuard: daemon?.getAntiCheatGuard() ?? null,
+      toLogical: layoutRectToLogical,
     });
     void coachOverlayWindow.setHandsOff(config.value.handsOff);
     void coachOverlayWindow.setGameActive(fullscreenGameActive);
@@ -4017,6 +4027,7 @@ async function main(): Promise<void> {
     if (quitting) return;
     const wasLocked = screenLocked;
     screenLocked = true;
+    theseTwo.onLock();
     grantKillSwitch.onVaultLock(true);
     void killActiveWorkflows("screen-lock").catch(() => undefined);
     settings.notifyVaultLocked(true);

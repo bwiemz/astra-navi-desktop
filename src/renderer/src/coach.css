@@ -84,6 +84,51 @@ body {
   text-overflow: ellipsis;
 }
 
+/*
+  His marks ("these two"): a solid outline on the text itself, a dashed one on the window's frame
+  when the text could not be found there again.
+*/
+.marks-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 1;
+}
+
+.mark-outline {
+  position: fixed;
+  border: 2px solid var(--holo);
+  border-radius: 6px;
+  box-shadow:
+    0 0 0 2px rgb(3 19 31 / 65%),
+    0 0 18px rgb(98 227 255 / 55%);
+}
+
+.mark-outline[data-verified="false"] {
+  border-style: dashed;
+  border-color: var(--beacon);
+  box-shadow: none;
+}
+
+.mark-outline-label {
+  position: absolute;
+  left: 0;
+  top: -28px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: var(--void-glass);
+  border: 1px solid var(--edge-strong);
+  color: var(--starlight);
+  font-family: var(--font-display);
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.mark-outline[data-label-inside="true"] .mark-outline-label {
+  left: 6px;
+  top: 6px;
+}
+
 .coach-step-card {
   position: fixed;
   z-index: 3;

@@ -250,12 +250,14 @@ export function relayBrainEvent(
   event: BrainEvent,
   jumps: DetailJumps,
   toWindow: (event: BrainEvent) => void,
-  marks?: { onMarks(view: unknown): void },
+  marks?: { onMarks(view: unknown): void; onEvent?(event: BrainEvent): void },
 ): BrainEvent | null {
   if (event.type === "marks") {
     marks?.onMarks(event.view);
     return null;
   }
+  // Her reply opening and ending, and his next turn: his marks are highlighted between them.
+  marks?.onEvent?.(event);
   if (event.type !== "detail") {
     toWindow(event);
     return event;

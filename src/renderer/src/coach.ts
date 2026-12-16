@@ -1,6 +1,7 @@
 import "./coach.css";
 import type { CoachOverlayRenderPayload } from "../../main/guidedCoachOverlay.ts";
 import type { CoachOverlayBridge } from "../../preload/coach.ts";
+import { renderMarksOverlay } from "./coachMarks.ts";
 import {
   renderGuidedCoachVisuals,
   type GuidedCoachVisualMode,
@@ -283,6 +284,9 @@ if (typeof window !== "undefined") {
   if (bridge) {
     bridge.onUpdate((payload) => {
       renderCoachOverlay(payload);
+    });
+    bridge.onMarks((render) => {
+      renderMarksOverlay(render);
     });
     void bridge
       .ready()

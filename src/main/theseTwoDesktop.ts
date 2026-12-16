@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import type { FastVoiceMarks, MarkLabel } from "../core/fastVoiceCommands.ts";
 import { HANDED_CLIPBOARD_MAX } from "../core/theseTwo/clipboardMark.ts";
 import {
@@ -5,10 +6,12 @@ import {
   type BrainEvent,
   type DetailItem,
   type EvidenceLine,
+  type MarkOnScreen,
   type MarkView,
   type MarksView,
 } from "../shared/ipc.ts";
 import type { DetailJumps } from "./detailJumps.ts";
+import type { MarksOverlayPayload } from "./guidedCoachOverlay.ts";
 
 export { MARKS_NOT_CHANGED };
 
@@ -17,13 +20,19 @@ export { MARKS_NOT_CHANGED };
  * daemon's `marks` views passed on to her window. A mark's absolute path stays here; the window
  * gets a jump id instead, as her cards' items do (8B-3b), and opens by that id. Nothing here is
  * written to disk, and no log line carries a window title, a folder or a mark's text. Nothing here
- * moves the pointer, types, or takes focus: her window is only ever shown inactive.
+ * moves the pointer, types, or takes focus: her window is only ever shown inactive, and so is the
+ * overlay that outlines his marks while she answers about them.
  */
 
 /** Where the daemon asks desktop main for his clipboard; on Linux it reads Klipper itself. */
 const HANDS_OVER_CLIPBOARD: ReadonlySet<NodeJS.Platform> = new Set(["win32", "darwin"]);
 
 const NO_MARKS: MarksView = { marks: [], evidence: [], notice: null, awaitingCopy: false };
+
+/** How long the highlights stay once the reply about his marks has ended (R78). */
+const HIGHLIGHT_LINGER_MS = 8_000;
+/** How often their places are asked for again while shown: he may scroll, or move a window. */
+const HIGHLIGHT_RECHECK_MS = 2_000;
 
 export type MarksLink = "dropped" | "restored";
 
@@ -42,6 +51,14 @@ export interface TheseTwoDesktopDeps {
   /** Her window, or null when there is none. */
   window(): { isVisible(): boolean; showInactive(): void } | null;
   locked(): boolean;
+  /** The click-through overlay's highlights, boxes and labels only; null ends them. */
+  showMarks?(payload: MarksOverlayPayload | null): Promise<boolean>;
+}
+
+/** The highlights of one reply: its labels still held, and where each was when last asked. */
+interface Highlight {
+  labels: MarkLabel[];
+  at: Map<MarkLabel, MarkOnScreen>;
 }
 
 function errorName(error: unknown): string {
@@ -84,6 +101,17 @@ export function readMarksView(raw: unknown): MarksView | null {
   return { marks, evidence, notice, awaitingCopy };
 }
 
+/** `marks.where`'s answer, or null for nothing to outline (and for anything that is no answer). */
+function readMarkOnScreen(raw: unknown): MarkOnScreen | null {
+  if (typeof raw !== "object" || raw === null) return null;
+  const { rect, verified } = raw as Record<string, unknown>;
+  if (typeof rect !== "object" || rect === null || typeof verified !== "boolean") return null;
+  const { x, y, width, height } = rect as Record<string, unknown>;
+  if (![x, y, width, height].every((n) => typeof n === "number" && Number.isFinite(n))) return null;
+  const box = { x, y, width, height } as MarkOnScreen["rect"];
+  return box.width > 0 && box.height > 0 ? { rect: box, verified } : null;
+}
+
 /** A mark as her window gets it: the shown fields only, never `openPath` or `root`. */
 export function shownMark(mark: MarkView): MarkView {
   return {
@@ -122,6 +150,14 @@ export class TheseTwoDesktop {
   private presses: Promise<unknown> = Promise.resolve();
   /** Views reach the window in the order they came, each once its jump ids are issued. */
   private sending: Promise<void> = Promise.resolve();
+  /** What is outlined while she answers about his marks; null between such replies. */
+  private highlight: Highlight | null = null;
+  private highlightEnds: ReturnType<typeof setTimeout> | null = null;
+  private highlightRecheck: ReturnType<typeof setTimeout> | null = null;
+  /** Each time the places are asked for, so that only the latest answers are shown. */
+  private locating = 0;
+  /** What the overlay was last given to show; null for nothing. */
+  private outlined: MarksOverlayPayload | null = null;
 
   /** What her voice may do with his marks (`FastVoiceCommandContext.marks`). */
   readonly voice: FastVoiceMarks = {
@@ -143,6 +179,33 @@ export class TheseTwoDesktop {
     }
     if (view.notice !== null && view.notice.trim() !== "") this.deps.sayReadOut(view.notice);
     this.send(view);
+    this.followMarks(view);
+  }
+
+  /**
+   * Every other event of hers: his marks are outlined from the reply whose call carried them until
+   * 8 s after it ends, or until his next turn starts (R78). A turn she starts herself, and a later
+   * part of the same message, ends nothing.
+   */
+  onEvent(event: BrainEvent): void {
+    if (event.type === "reply-start") {
+      const labels = event.marked?.marks.map(({ label }) => label) ?? [];
+      if (labels.length === 0) return;
+      this.endHighlightTimers();
+      this.highlight = { labels, at: new Map() };
+      void this.locate();
+    } else if (event.type === "reply-end" || (event.type === "status" && event.state === "idle")) {
+      if (this.highlight === null || this.highlightEnds !== null) return;
+      this.highlightEnds = setTimeout(() => this.hideHighlight(), HIGHLIGHT_LINGER_MS);
+      this.highlightEnds.unref?.();
+    } else if (event.type === "status" && event.state === "thinking") {
+      if (!event.initiated && event.correction !== true) this.hideHighlight();
+    }
+  }
+
+  /** The screen locked, or the computer is going to sleep: nothing stays outlined. */
+  onLock(): void {
+    this.hideHighlight();
   }
 
   /**
@@ -233,7 +296,83 @@ export class TheseTwoDesktop {
         return;
       }
       this.send(NO_MARKS);
+      this.hideHighlight();
     });
+  }
+
+  /**
+   * The marks changed while they are outlined: one forgotten or hidden now loses its outline at
+   * once, and the places of the others are asked for again.
+   */
+  private followMarks(view: MarksView): void {
+    const { highlight } = this;
+    if (highlight === null) return;
+    const held = (label: MarkLabel): boolean =>
+      view.marks.some((mark) => mark.label === label && !mark.hidden);
+    const gone = highlight.labels.filter((label) => !held(label));
+    highlight.labels = highlight.labels.filter(held);
+    if (highlight.labels.length === 0) {
+      this.hideHighlight();
+      return;
+    }
+    const dropped = gone.filter((label) => highlight.at.delete(label));
+    if (dropped.length > 0) this.draw(highlight);
+    void this.locate();
+  }
+
+  /**
+   * Asks the daemon where each mark is now and outlines those it answers for, and again every
+   * 2 s while they are shown, so that an outline does not stay on what he scrolled or moved away.
+   * No answer, or a failed one, outlines nothing: the daemon is what checks his exclusions.
+   */
+  private async locate(): Promise<void> {
+    const { highlight } = this;
+    if (highlight === null || this.deps.showMarks === undefined) return;
+    const asked = ++this.locating;
+    const found = await Promise.all(
+      highlight.labels.map(async (label) => {
+        const raw = await this.deps.call("marks.where", { label }).catch((error: unknown) => {
+          console.warn("[these-two] a mark's place could not be asked for:", errorName(error));
+          return null;
+        });
+        return { label, on: readMarkOnScreen(raw) };
+      }),
+    );
+    // Ended, replaced or asked again since, or the screen locked: these answers are old.
+    if (this.highlight !== highlight || this.locating !== asked || this.deps.locked()) return;
+    highlight.at = new Map(found.flatMap(({ label, on }) => (on === null ? [] : [[label, on]])));
+    this.draw(highlight);
+    if (this.highlightRecheck !== null) clearTimeout(this.highlightRecheck);
+    this.highlightRecheck = setTimeout(() => void this.locate(), HIGHLIGHT_RECHECK_MS);
+    this.highlightRecheck.unref?.();
+  }
+
+  private draw(highlight: Highlight | null): void {
+    const marks = [...(highlight?.at ?? [])].map(([label, { rect, verified }]) => ({
+      label,
+      rect,
+      verified,
+      pulse: false,
+    }));
+    const payload = marks.length > 0 ? { marks } : null;
+    if (isDeepStrictEqual(payload, this.outlined)) return;
+    this.outlined = payload;
+    this.deps.showMarks?.(payload).catch((error: unknown) => {
+      console.warn("[these-two] the marks could not be outlined:", errorName(error));
+    });
+  }
+
+  private hideHighlight(): void {
+    this.endHighlightTimers();
+    this.highlight = null;
+    this.draw(null);
+  }
+
+  private endHighlightTimers(): void {
+    if (this.highlightEnds !== null) clearTimeout(this.highlightEnds);
+    if (this.highlightRecheck !== null) clearTimeout(this.highlightRecheck);
+    this.highlightEnds = null;
+    this.highlightRecheck = null;
   }
 
   private captureByVoice(label: MarkLabel | null): Promise<void> {
