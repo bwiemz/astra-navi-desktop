@@ -26,6 +26,7 @@
   - The refusal must show where he looks. The pause reason in `status()` names the file and says to move it, and the evolution panel shows it as `PAUSED (<reason>)` (roadmapV3Panel.ts ~533).
 - **The daemon (G49 3, Q1 "wait, bounded"):**
   - After an unlock, every method except the exempt set waits for the start that unlock began, for up to `START_GATE_WAIT_MS = 60_000`.
+  - Only methods she already has wait; methods registered during `start()` answer "Method not found" until it finishes (ruling: a thrown handler error replies -32000 and a missing handler -32601, so making them wait would change replies clients may rely on).
   - If it waits that long, it fails with exactly: `She is still starting, so "<method>" did not run. Try again in a moment.`
   - If that start failed, every such call fails with exactly: `Her start did not finish (<the start's error message>), so "<method>" did not run. Restart her to try again.` That continues until a later start succeeds.
 - **The exempt set** is ping, health and shutdown, exported once from the helper module as `START_GATE_EXEMPT_METHODS`. runtime's `LOCKED_ALLOWED_METHODS` becomes that import. `auth.unlockStatus` and `auth.unlockWithPassphrase` are answered by the IPC server before any handler (ipcServer.ts ~1182-1240), so they are exempt by construction. A test pins all five.

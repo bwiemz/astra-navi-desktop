@@ -1412,6 +1412,14 @@ export class AstraDaemon {
     const localPrincipal = this.options.principal?.trim() || resolveLocalIpcPrincipal();
     await this.ensureIpcServerStarted(localPrincipal);
   }
+  /** A call held for her start is dropped if its caller disconnected while it waited. */
+  private refuseIfCallerLeft(method: string, ctx: DaemonRpcContext | undefined): void {
+    if (ctx?.signal?.aborted) {
+      throw new Error(
+        `The caller of "${method}" left before her start finished, so it did not run.`,
+      );
+    }
+  }
   private async ensureIpcServerStarted(localPrincipal: string): Promise<void> {
     if (this.ipcServer) return;
     const rawHandlers = this.buildCoreRpcHandlers();
@@ -1426,6 +1434,7 @@ export class AstraDaemon {
               );
             }
             await this.startGate.pass(method);
+            this.refuseIfCallerLeft(method, ctx);
             return await fn(params, ctx);
           };
     }
@@ -1447,6 +1456,7 @@ export class AstraDaemon {
         if (!handler) return handler;
         return async (params, ctx) => {
           await this.startGate.pass(method);
+          this.refuseIfCallerLeft(method, ctx);
           return await handler(params, ctx);
         };
       },

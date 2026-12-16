@@ -168,4 +168,89 @@ describe("calls after an unlock wait for her start", { timeout: 60_000 }, () => 
       /Her start did not finish \(her settings could not be read\)/,
     );
   });
+
+  /** Holds the real skill-evolution load open until `release()`, so her start stays pending. */
+  function holdLoad(): { entered: Promise<void>; release: () => void } {
+    let signalEntered!: () => void;
+    const entered = new Promise<void>((resolve) => (signalEntered = resolve));
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    const realLoad = SkillEvolutionAdmissionController.prototype.load;
+    vi.spyOn(SkillEvolutionAdmissionController.prototype, "load").mockImplementation(
+      async function (this: SkillEvolutionAdmissionController) {
+        signalEntered();
+        await held;
+        return realLoad.call(this);
+      },
+    );
+    return { entered, release };
+  }
+
+  it("a method a subsystem registered waits for her start too", async () => {
+    const { daemon, connect } = await lockedRig();
+    let touched = false;
+    daemon.registerSubsystem("probe", {
+      rpcHandlers: {
+        touch: () => {
+          touched = true;
+          return { ok: true };
+        },
+      },
+    });
+    const { entered, release } = holdLoad();
+    await daemon.start();
+    const a = await connect();
+    const b = await connect();
+    const unlocking = a.call<{ ok: boolean }>("auth.unlockWithPassphrase", unlockParams);
+    await entered;
+
+    let touchState: "pending" | "done" = "pending";
+    const touching = b.call("probe.touch");
+    void touching.then(() => (touchState = "done"));
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(touchState).toBe("pending");
+    expect(touched).toBe(false);
+
+    release();
+    expect((await unlocking).ok).toBe(true);
+    await touching;
+    expect(touched).toBe(true);
+  });
+
+  it("a caller that left while held does not have its call run later", async () => {
+    const { seeder, daemon, connect } = await lockedRig();
+    const pair = generateSkillEvolutionKeyPair("her-real-key");
+    await seeder.writeEncrypted(SKILL_EVOLUTION_SIGNING_KEY_SEALED_FILE, JSON.stringify(pair));
+    await seeder.writeEncrypted(
+      SKILL_EVOLUTION_LEDGER_SEALED_FILE,
+      JSON.stringify({
+        version: 1,
+        autoSynthesisPaused: true,
+        pauseReason: "his pause",
+        generations: [],
+        events: [],
+      }),
+    );
+    const { entered, release } = holdLoad();
+    await daemon.start();
+    const a = await connect();
+    const b = await connect();
+    const unlocking = a.call<{ ok: boolean }>("auth.unlockWithPassphrase", unlockParams);
+    await entered;
+
+    void b.call("skill.evolution.resume").catch(() => undefined);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    // B goes away while its call is held; give the daemon time to see the close.
+    await b.close();
+    openClients.splice(openClients.indexOf(b), 1);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+
+    release();
+    expect((await unlocking).ok).toBe(true);
+
+    const status = await a.call<{ controller: { autoSynthesisPaused: boolean } | null }>(
+      "skill.evolution.status",
+    );
+    expect(status.controller?.autoSynthesisPaused).toBe(true);
+  });
 });
