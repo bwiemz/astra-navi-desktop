@@ -15,6 +15,17 @@ const MAX_NAMES_LISTED = 20;
 
 const NOT_HIS_WORDS = "Say the lesson's name and I'll start it.";
 
+/**
+ * Opens every answer where no practice started. Worded as `FAILED_RESULT` reads a failure, so
+ * the follow-through check counts the call as one that did not work, and "I've started it"
+ * after it is not believed.
+ */
+const NOT_STARTED = "Not run: no practice was started.";
+
+function notStarted(why: string): string {
+  return `${NOT_STARTED} ${why}`;
+}
+
 /** Words that do not name a lesson on their own. */
 const STOP_WORDS: ReadonlySet<string> = new Set([
   "the",
@@ -106,7 +117,7 @@ export function createLessonTools(
           const store = services.lessons();
           const practice = services.practice();
           if (store === null || practice === null) {
-            return "Practice lessons are not available right now.";
+            return notStarted("Practice lessons are not available right now.");
           }
           const lessons = store.list();
           const names = lessons.map((lesson) => lesson.name);
@@ -121,12 +132,14 @@ export function createLessonTools(
             if (fits.length === 1) chosen = fits[0] ?? null;
           }
           if (chosen === null) {
-            return exact !== null ? `${NOT_HIS_WORDS} ${namesLine(names)}` : namesLine(names);
+            return notStarted(
+              exact !== null ? `${NOT_HIS_WORDS} ${namesLine(names)}` : namesLine(names),
+            );
           }
           const started = await practice.start(chosen.id);
           return started.started
             ? `Started ${chosen.name} (attempt ${started.attemptNumber})`
-            : started.reason;
+            : notStarted(started.reason);
         },
       ),
     }),

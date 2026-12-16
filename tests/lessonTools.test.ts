@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import type { ToolHost } from "../src/core/agentTools.ts";
+import { looksLikeFailedResult, type ToolHost } from "../src/core/agentTools.ts";
 import { createLessonTools, namedInOwnWords } from "../src/core/lessonTools.ts";
 import { normalizeLessonName, type LessonsStore } from "../src/core/lessons.ts";
 import type { Lesson } from "../src/core/lessonTypes.ts";
@@ -46,7 +46,7 @@ describe("namedInOwnWords", () => {
   });
 });
 
-function rig(names: string[], ownTurnWords?: string) {
+function rig(names: string[], ownTurnWords?: string, opts: { unavailable?: boolean } = {}) {
   const lessons = names.map((name, i) => ({ id: `l${i}`, name }) as Lesson);
   const store = {
     list: () => lessons,
@@ -75,7 +75,12 @@ function rig(names: string[], ownTurnWords?: string) {
     ask: () => Promise.resolve(true),
     step: () => 1,
   } as ToolHost;
-  const tools = createLessonTools(host, { practice: () => practice, lessons: () => store });
+  const tools = createLessonTools(
+    host,
+    opts.unavailable
+      ? { practice: () => null, lessons: () => null }
+      : { practice: () => practice, lessons: () => store },
+  );
   const tool = tools[TOOLS.lessonPractice];
   const call = (input: Record<string, unknown>): Promise<string> =>
     (tool?.handler as (i: unknown) => Promise<string>)(input);
@@ -132,7 +137,32 @@ describe("lesson_practice", () => {
   it("gives PracticeRuns' reason when it will not start", async () => {
     const { call, start } = rig([EXPORT], "practise export the hero to fbx");
     start.mockResolvedValueOnce({ started: false, reason: "Not now." } as never);
-    expect(await call({ name: EXPORT })).toBe("Not now.");
+    expect(await call({ name: EXPORT })).toBe("Not run: no practice was started. Not now.");
+  });
+
+  it("words every answer where no practice started as a failure, and a start as none", async () => {
+    const refusals: string[] = [];
+    // No words of his, an unknown name, and none saved at all.
+    refusals.push(await rig([EXPORT]).call({ name: EXPORT }));
+    refusals.push(await rig([EXPORT], "practise something").call({ name: "nothing like it" }));
+    refusals.push(await rig([], "practise export").call({ name: EXPORT }));
+    // PracticeRuns would not start it.
+    const refused = rig([EXPORT], "practise export the hero to fbx");
+    refused.start.mockResolvedValueOnce({
+      started: false,
+      reason: "That window is private.",
+    } as never);
+    refusals.push(await refused.call({ name: EXPORT }));
+    // No store or no practice runs.
+    refusals.push(
+      await rig([EXPORT], "practise export", { unavailable: true }).call({ name: EXPORT }),
+    );
+    for (const answer of refusals) {
+      expect(answer).toMatch(/^Not run: no practice was started\. /);
+      expect(looksLikeFailedResult(answer), answer).toBe(true);
+    }
+    const started = await rig([EXPORT], "practise export the hero to fbx").call({ name: EXPORT });
+    expect(looksLikeFailedResult(started)).toBe(false);
   });
 
   it("lists at most 20 names", async () => {
