@@ -1,0 +1,670 @@
+import {
+  createCipheriv,
+  createDecipheriv,
+  createHash,
+  randomBytes,
+  randomUUID,
+  scryptSync,
+  timingSafeEqual,
+} from "node:crypto";
+import { lstat, mkdir, readFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { gunzipSync, gzipSync } from "node:zlib";
+import { z } from "zod";
+import { writeFileDurably } from "./durableFile.ts";
+import type { EncryptedStore } from "./encryptedStore.ts";
+import { ErasureReceiptStore } from "./erasureCascade.ts";
+import { assertExportTargetOutsideDataDir } from "./exportFiles.ts";
+import {
+  BitemporalEpisodicRecordSchema,
+  CoreWorkingFactSchema,
+  digestErasureIdentifier,
+  MemoryOsStore,
+  ProceduralSkillRecordSchema,
+  ResourceArtifactRecordSchema,
+  SemanticNoteSchema,
+  WorkingScratchpadItemSchema,
+  type MemoryOsPortableExportSnapshot,
+  type MemoryOsStats,
+} from "./memoryOs.ts";
+import { PRIVATE_KEY_HEADER_TEST_RE, withoutSecrets } from "./secrets.ts";
+
+/**
+ * Phase v5.1 Portable `.anlife` (`astra.companion.v2`) Encrypted Companion Bundle.
+ *
+ * Security & Portability Invariants:
+ * 1. Schema-validated `schema: "astra.companion.v2"` archive encrypted with scrypt KDF +
+ *    AES-256-GCM + authenticated AAD bound to `magic|schema|manifestSha256` + constant-time
+ *    SHA-256 manifest digest verification.
+ * 2. Hard bounded decompression cap (`MAX_ANLIFE_UNCOMPRESSED_BYTES`, configurable lower bound)
+ *    blocking gzip bombs fail-closed before JSON parsing.
+ * 3. Bundles the 6-tier Memory OS, bitemporal graph, persona/soul state, and active compartment
+ *    metadata while STRICTLY EXCLUDING:
+ *    - erased/tombstoned records & shredded compartments (carries SHA-256 anti-resurrection digests only),
+ *    - machine-bound credentials (`key-slots.json`, `sync-identity.enc`, `station-tls.enc`,
+ *      `a2a-identity.enc`, `config-secrets.enc`, raw API keys / PEM private keys),
+ *    - unredacted crash logs (`crash-health.enc`).
+ * 4. Destination import re-seals all active compartments under freshly generated local HKDF keys.
+ */
+
+export const ANLIFE_SCHEMA_VERSION = "astra.companion.v2" as const;
+export const ANLIFE_ENVELOPE_MAGIC = "ASTRANAVI_ANLIFE_V2" as const;
+export const ANLIFE_EXTENSION = ".anlife" as const;
+
+export const MAX_ANLIFE_COMPRESSED_BYTES = 64 * 1024 * 1024;
+export const MAX_ANLIFE_UNCOMPRESSED_BYTES = 128 * 1024 * 1024;
+
+export const ANLIFE_DEFAULT_SCRYPT_PARAMS = {
+  N: 2 ** 16,
+  r: 8,
+  p: 1,
+  maxmem: 256 * 1024 * 1024,
+} as const;
+
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
+
+const FORBIDDEN_CREDENTIAL_RE =
+  /\b(?:sk-(?:live-|proj-)?[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|ANRK1-[A-Z0-9-]{10,})\b/;
+
+const EXCLUDED_MACHINE_FILES: readonly string[] = [
+  "key-slots.json",
+  "config-secrets.enc",
+  "sync-identity.enc",
+  "station-tls.enc",
+  "station-devices.enc",
+  "station-account.enc",
+  "a2a-identity.enc",
+  "crash-health.enc",
+  "workflows-signing-key.enc",
+  "sdft-signing-key.enc",
+  "skill-evolution-signing-key.enc",
+];
+
+// ─── Schemas ──────────────────────────────────────────────────────────────────
+
+export const AnlifePersonaSoulSchema = z.object({
+  characterName: z.string().min(1).max(120).default("Astra Navi"),
+  userAddress: z.string().min(1).max(120).default("Captain"),
+  toneSummary: z.string().max(1000).default(""),
+  mood: z.string().max(64).optional(),
+  energy: z.string().max(64).optional(),
+  trustTier: z.string().max(64).optional(),
+  recentTopic: z.string().max(240).nullable().optional(),
+  rapportStyle: z.string().max(240).nullable().optional(),
+  ownerRules: z
+    .array(
+      z.object({
+        id: z.string().min(1).max(128),
+        text: z.string().min(1).max(1000),
+        createdAt: z.string().min(1).max(64),
+        updatedAt: z.string().min(1).max(64),
+      }),
+    )
+    .max(256)
+    .default([]),
+});
+export type AnlifePersonaSoul = z.infer<typeof AnlifePersonaSoulSchema>;
+
+const AnlifePortableMemoryOsSchema = z.object({
+  coreWorking: z.object({
+    facts: z.array(CoreWorkingFactSchema),
+    scratchpad: z.array(WorkingScratchpadItemSchema),
+  }),
+  episodicEvents: z.array(BitemporalEpisodicRecordSchema),
+  semanticNotes: z.array(SemanticNoteSchema),
+  proceduralSkills: z.array(ProceduralSkillRecordSchema),
+  resourceArtifacts: z.array(ResourceArtifactRecordSchema),
+  activeCompartments: z.array(
+    z.object({
+      compartmentId: z.string().min(1).max(96),
+      label: z.string().min(1).max(160),
+      epoch: z.number().int().min(1),
+      createdAt: z.string().min(1).max(64),
+      updatedAt: z.string().min(1).max(64),
+    }),
+  ),
+  decryptedVaultEntries: z.array(
+    z.object({
+      entryId: z.string().min(1).max(128),
+      compartmentId: z.string().min(1).max(96),
+      label: z.string().min(1).max(160),
+      tags: z.array(z.string().max(80)).max(32),
+      provenanceParents: z.array(z.string().max(128)).max(64),
+      payloadJson: z.string(),
+      createdAt: z.string().min(1).max(64),
+      updatedAt: z.string().min(1).max(64),
+    }),
+  ),
+});
+
+export const AnlifeManifestCountsSchema = z.object({
+  coreFacts: z.number().int().min(0),
+  scratchpad: z.number().int().min(0),
+  episodicEvents: z.number().int().min(0),
+  semanticNotes: z.number().int().min(0),
+  proceduralSkills: z.number().int().min(0),
+  resourceArtifacts: z.number().int().min(0),
+  activeCompartments: z.number().int().min(0),
+  vaultEntries: z.number().int().min(0),
+  ownerRules: z.number().int().min(0),
+});
+export type AnlifeManifestCounts = z.infer<typeof AnlifeManifestCountsSchema>;
+
+export const AnlifeCompanionV2PayloadSchema = z.object({
+  schema: z.literal(ANLIFE_SCHEMA_VERSION),
+  bundleId: z.string().min(1).max(64),
+  exportedAt: z.string().min(1).max(64),
+  personaSoul: AnlifePersonaSoulSchema,
+  memoryOs: AnlifePortableMemoryOsSchema,
+  erasureAntiResurrection: z.object({
+    erasedCompartmentDigests: z.array(z.string().regex(SHA256_HEX_RE)),
+    erasedNodeIdDigests: z.array(z.string().regex(SHA256_HEX_RE)),
+    receiptDigests: z.array(z.string().regex(SHA256_HEX_RE)),
+  }),
+  exclusionsAudit: z.object({
+    excludedErasedRecords: z.literal(true),
+    excludedMachineCredentials: z.literal(true),
+    excludedUnredactedCrashLogs: z.literal(true),
+    excludedArtifacts: z.array(z.string().min(1).max(128)),
+  }),
+  manifest: z.object({
+    counts: AnlifeManifestCountsSchema,
+    payloadSha256: z.string().regex(SHA256_HEX_RE),
+  }),
+});
+export type AnlifeCompanionV2Payload = z.infer<typeof AnlifeCompanionV2PayloadSchema>;
+
+export const AnlifeEncryptedEnvelopeSchema = z.object({
+  magic: z.literal(ANLIFE_ENVELOPE_MAGIC),
+  schema: z.literal(ANLIFE_SCHEMA_VERSION),
+  version: z.literal(2),
+  alg: z.literal("aes-256-gcm"),
+  kdf: z.literal("scrypt"),
+  kdfParams: z.object({
+    N: z.number().int().min(2 ** 12).max(2 ** 20),
+    r: z.number().int().min(1).max(32),
+    p: z.number().int().min(1).max(16),
+    keyLength: z.literal(32),
+  }),
+  compression: z.literal("gzip"),
+  saltB64: z.string().min(16).max(128),
+  ivB64: z.string().min(12).max(64),
+  tagB64: z.string().min(16).max(64),
+  manifestSha256: z.string().regex(SHA256_HEX_RE),
+  ciphertextB64: z.string().min(4),
+});
+export type AnlifeEncryptedEnvelope = z.infer<typeof AnlifeEncryptedEnvelopeSchema>;
+
+// ─── Canonical Digest & Crypto Helpers ────────────────────────────────────────
+
+function requirePassphrase(passphrase: unknown): string {
+  if (typeof passphrase !== "string" || passphrase.trim().length < 6) {
+    throw new Error(
+      "Portable .anlife bundle requires a non-empty passphrase of at least 6 characters.",
+    );
+  }
+  return passphrase;
+}
+
+function buildAnlifeAad(manifestSha256: string): Buffer {
+  return Buffer.from(
+    `${ANLIFE_ENVELOPE_MAGIC}|${ANLIFE_SCHEMA_VERSION}|${manifestSha256.toLowerCase()}`,
+    "utf8",
+  );
+}
+
+function computePayloadDigest(
+  body: Omit<AnlifeCompanionV2Payload, "manifest">,
+): string {
+  return createHash("sha256").update(JSON.stringify(body), "utf8").digest("hex");
+}
+
+function constantTimeHexEqual(a: string, b: string): boolean {
+  const ca = a.trim().toLowerCase();
+  const cb = b.trim().toLowerCase();
+  if (!SHA256_HEX_RE.test(ca) || !SHA256_HEX_RE.test(cb)) return false;
+  return timingSafeEqual(Buffer.from(ca, "hex"), Buffer.from(cb, "hex"));
+}
+
+function assertNoForbiddenCredentials(persona: AnlifePersonaSoul, memoryOs: AnlifeCompanionV2Payload["memoryOs"]): void {
+  const personaStr = JSON.stringify(persona);
+  if (PRIVATE_KEY_HEADER_TEST_RE.test(personaStr) || FORBIDDEN_CREDENTIAL_RE.test(personaStr)) {
+    throw new Error(
+      "Refused .anlife export: detected raw private key or machine credential material inside persona/soul payload.",
+    );
+  }
+  const coreAndEpStr = JSON.stringify({
+    coreWorking: memoryOs.coreWorking,
+    episodicEvents: memoryOs.episodicEvents,
+    semanticNotes: memoryOs.semanticNotes,
+    proceduralSkills: memoryOs.proceduralSkills,
+    resourceArtifacts: memoryOs.resourceArtifacts,
+  });
+  if (PRIVATE_KEY_HEADER_TEST_RE.test(coreAndEpStr) || FORBIDDEN_CREDENTIAL_RE.test(coreAndEpStr)) {
+    throw new Error(
+      "Refused .anlife export: detected raw private key or API credential inside Memory OS non-vault tiers.",
+    );
+  }
+}
+
+// ─── Export / Verify / Import APIs ────────────────────────────────────────────
+
+export interface ExportAnlifeBundleOptions {
+  readonly outputPath: string;
+  readonly passphrase: string;
+  readonly memoryOs: MemoryOsStore;
+  readonly personaSoul?: Partial<AnlifePersonaSoul>;
+  readonly receiptStore?: ErasureReceiptStore | null;
+  readonly extraErasedIdDigests?: readonly string[];
+  readonly dataDir?: string;
+  readonly nowMs?: () => number;
+}
+
+export interface AnlifeExportSummary {
+  readonly schema: typeof ANLIFE_SCHEMA_VERSION;
+  readonly bundleId: string;
+  readonly outputPath: string;
+  readonly exportedAt: string;
+  readonly manifestSha256: string;
+  readonly compressedBytes: number;
+  readonly counts: AnlifeManifestCounts;
+  readonly exclusionsAudit: AnlifeCompanionV2Payload["exclusionsAudit"];
+}
+
+export interface AnlifeVerifyResult {
+  readonly ok: true;
+  readonly schema: typeof ANLIFE_SCHEMA_VERSION;
+  readonly bundleId: string;
+  readonly exportedAt: string;
+  readonly manifestSha256: string;
+  readonly counts: AnlifeManifestCounts;
+  readonly exclusionsAudit: AnlifeCompanionV2Payload["exclusionsAudit"];
+  readonly payload: AnlifeCompanionV2Payload;
+}
+
+export interface ImportAnlifeBundleOptions {
+  readonly inputPath: string;
+  readonly passphrase: string;
+  readonly targetMemoryOs: MemoryOsStore;
+  readonly onRestorePersonaSoul?: (persona: AnlifePersonaSoul) => Promise<void> | void;
+  readonly maxUncompressedBytes?: number;
+}
+
+export interface AnlifeImportSummary {
+  readonly ok: true;
+  readonly schema: typeof ANLIFE_SCHEMA_VERSION;
+  readonly bundleId: string;
+  readonly manifestSha256: string;
+  readonly importedStats: MemoryOsStats;
+  readonly personaRestored: boolean;
+  readonly antiResurrectionDigestsCount: number;
+}
+
+/**
+ * Exports a portable, encrypted `.anlife` (`astra.companion.v2`) companion archive containing
+ * the 6-tier Memory OS, bitemporal graph, persona/soul state, and active compartment metadata
+ * while strictly excluding erased/tombstoned records, machine-bound credentials, and crash logs.
+ */
+export async function exportAnlifeBundle(
+  options: ExportAnlifeBundleOptions,
+): Promise<AnlifeExportSummary> {
+  const validPassphrase = requirePassphrase(options.passphrase);
+  if (options.dataDir) {
+    await assertExportTargetOutsideDataDir(options.outputPath, options.dataDir);
+  }
+
+  const nowMs = (options.nowMs ?? Date.now)();
+  const exportedAt = new Date(nowMs).toISOString();
+  const bundleId = `anlife-${randomUUID().slice(0, 12)}`;
+
+  const rawMemSnapshot = await options.memoryOs.exportPortableSnapshot();
+  const receipts = options.receiptStore ? await options.receiptStore.listReceipts() : [];
+
+  const erasedNodeDigestSet = new Set<string>([
+    ...rawMemSnapshot.erasedNodeIdDigests,
+    ...(options.extraErasedIdDigests ?? []),
+  ]);
+  const erasedCompDigestSet = new Set<string>(rawMemSnapshot.erasedCompartmentDigests);
+  const receiptDigests: string[] = [];
+
+  for (const r of receipts) {
+    receiptDigests.push(r.receiptHash);
+    for (const d of r.targetIdDigests) erasedNodeDigestSet.add(d);
+    if (r.compartmentDigest) erasedCompDigestSet.add(r.compartmentDigest);
+  }
+
+  const isErased = (id: string, compId: string): boolean =>
+    erasedNodeDigestSet.has(digestErasureIdentifier(id)) ||
+    erasedCompDigestSet.has(digestErasureIdentifier(compId));
+
+  // Filter strictly against all erasure digests before bundling.
+  const filteredMemoryOs: AnlifeCompanionV2Payload["memoryOs"] = {
+    coreWorking: {
+      facts: rawMemSnapshot.coreWorking.facts.filter((f) => !isErased(f.id, f.compartmentId)),
+      scratchpad: rawMemSnapshot.coreWorking.scratchpad.filter(
+        (s) => !isErased(s.id, s.compartmentId),
+      ),
+    },
+    episodicEvents: rawMemSnapshot.episodicEvents.filter((e) => !isErased(e.id, e.compartmentId)),
+    semanticNotes: rawMemSnapshot.semanticNotes.filter((n) => !isErased(n.id, n.compartmentId)),
+    proceduralSkills: rawMemSnapshot.proceduralSkills.filter(
+      (sk) => !isErased(sk.id, sk.compartmentId),
+    ),
+    resourceArtifacts: rawMemSnapshot.resourceArtifacts.filter(
+      (r) => !isErased(r.id, r.compartmentId),
+    ),
+    activeCompartments: rawMemSnapshot.activeCompartments.filter(
+      (c) => !erasedCompDigestSet.has(digestErasureIdentifier(c.compartmentId)),
+    ),
+    decryptedVaultEntries: rawMemSnapshot.decryptedVaultEntries
+      .filter((v) => !isErased(v.entryId, v.compartmentId))
+      .map((v) => ({
+        ...v,
+        tags: [...v.tags],
+        provenanceParents: [...v.provenanceParents],
+      })),
+  };
+
+  // Fail-closed check on raw caller persona input BEFORE redaction so raw credentials are refused.
+  if (options.personaSoul) {
+    const rawPersonaStr = JSON.stringify(options.personaSoul);
+    if (PRIVATE_KEY_HEADER_TEST_RE.test(rawPersonaStr) || FORBIDDEN_CREDENTIAL_RE.test(rawPersonaStr)) {
+      throw new Error(
+        "Refused .anlife export: detected raw private key or machine credential material inside persona/soul payload.",
+      );
+    }
+  }
+
+  const personaSoul = AnlifePersonaSoulSchema.parse({
+    characterName: withoutSecrets(options.personaSoul?.characterName ?? "Astra Navi"),
+    userAddress: withoutSecrets(options.personaSoul?.userAddress ?? "Captain"),
+    toneSummary: withoutSecrets(options.personaSoul?.toneSummary ?? ""),
+    ...(options.personaSoul?.mood ? { mood: options.personaSoul.mood } : {}),
+    ...(options.personaSoul?.energy ? { energy: options.personaSoul.energy } : {}),
+    ...(options.personaSoul?.trustTier ? { trustTier: options.personaSoul.trustTier } : {}),
+    ...(options.personaSoul?.recentTopic !== undefined
+      ? { recentTopic: options.personaSoul.recentTopic ? withoutSecrets(options.personaSoul.recentTopic) : null }
+      : {}),
+    ...(options.personaSoul?.rapportStyle !== undefined
+      ? { rapportStyle: options.personaSoul.rapportStyle ? withoutSecrets(options.personaSoul.rapportStyle) : null }
+      : {}),
+    ownerRules: (options.personaSoul?.ownerRules ?? []).map((r) => ({
+      ...r,
+      text: withoutSecrets(r.text),
+    })),
+  });
+
+  assertNoForbiddenCredentials(personaSoul, filteredMemoryOs);
+
+  const counts: AnlifeManifestCounts = {
+    coreFacts: filteredMemoryOs.coreWorking.facts.length,
+    scratchpad: filteredMemoryOs.coreWorking.scratchpad.length,
+    episodicEvents: filteredMemoryOs.episodicEvents.length,
+    semanticNotes: filteredMemoryOs.semanticNotes.length,
+    proceduralSkills: filteredMemoryOs.proceduralSkills.length,
+    resourceArtifacts: filteredMemoryOs.resourceArtifacts.length,
+    activeCompartments: filteredMemoryOs.activeCompartments.length,
+    vaultEntries: filteredMemoryOs.decryptedVaultEntries.length,
+    ownerRules: personaSoul.ownerRules.length,
+  };
+
+  const bodyWithoutManifest: Omit<AnlifeCompanionV2Payload, "manifest"> = {
+    schema: ANLIFE_SCHEMA_VERSION,
+    bundleId,
+    exportedAt,
+    personaSoul,
+    memoryOs: filteredMemoryOs,
+    erasureAntiResurrection: {
+      erasedCompartmentDigests: [...erasedCompDigestSet].sort(),
+      erasedNodeIdDigests: [...erasedNodeDigestSet].sort(),
+      receiptDigests: [...new Set(receiptDigests)].sort(),
+    },
+    exclusionsAudit: {
+      excludedErasedRecords: true,
+      excludedMachineCredentials: true,
+      excludedUnredactedCrashLogs: true,
+      excludedArtifacts: [...EXCLUDED_MACHINE_FILES],
+    },
+  };
+
+  const payloadSha256 = computePayloadDigest(bodyWithoutManifest);
+  const fullPayload = AnlifeCompanionV2PayloadSchema.parse({
+    ...bodyWithoutManifest,
+    manifest: {
+      counts,
+      payloadSha256,
+    },
+  });
+
+  const plainBytes = Buffer.from(JSON.stringify(fullPayload), "utf8");
+  if (plainBytes.byteLength > MAX_ANLIFE_UNCOMPRESSED_BYTES) {
+    throw new Error(
+      `Refused .anlife export: uncompressed payload (${plainBytes.byteLength} bytes) exceeds ${MAX_ANLIFE_UNCOMPRESSED_BYTES} byte ceiling.`,
+    );
+  }
+  const compressed = gzipSync(plainBytes, { level: 6 });
+  plainBytes.fill(0);
+
+  const salt = randomBytes(32);
+  const iv = randomBytes(12);
+  const key = scryptSync(validPassphrase, salt, 32, ANLIFE_DEFAULT_SCRYPT_PARAMS);
+  let ciphertext: Buffer;
+  let tag: Buffer;
+  try {
+    const cipher = createCipheriv("aes-256-gcm", key, iv);
+    cipher.setAAD(buildAnlifeAad(payloadSha256));
+    ciphertext = Buffer.concat([cipher.update(compressed), cipher.final()]);
+    tag = cipher.getAuthTag();
+  } finally {
+    key.fill(0);
+    compressed.fill(0);
+  }
+
+  const envelope = AnlifeEncryptedEnvelopeSchema.parse({
+    magic: ANLIFE_ENVELOPE_MAGIC,
+    schema: ANLIFE_SCHEMA_VERSION,
+    version: 2,
+    alg: "aes-256-gcm",
+    kdf: "scrypt",
+    kdfParams: {
+      N: ANLIFE_DEFAULT_SCRYPT_PARAMS.N,
+      r: ANLIFE_DEFAULT_SCRYPT_PARAMS.r,
+      p: ANLIFE_DEFAULT_SCRYPT_PARAMS.p,
+      keyLength: 32,
+    },
+    compression: "gzip",
+    saltB64: salt.toString("base64"),
+    ivB64: iv.toString("base64"),
+    tagB64: tag.toString("base64"),
+    manifestSha256: payloadSha256,
+    ciphertextB64: ciphertext.toString("base64"),
+  });
+
+  const envelopeBytes = Buffer.from(`${JSON.stringify(envelope, null, 2)}\n`, "utf8");
+  await mkdir(dirname(options.outputPath), { recursive: true, mode: 0o700 });
+  if (options.dataDir) {
+    await assertExportTargetOutsideDataDir(options.outputPath, options.dataDir);
+  }
+  await writeFileDurably(options.outputPath, envelopeBytes);
+
+  return {
+    schema: ANLIFE_SCHEMA_VERSION,
+    bundleId,
+    outputPath: options.outputPath,
+    exportedAt,
+    manifestSha256: payloadSha256,
+    compressedBytes: envelopeBytes.byteLength,
+    counts,
+    exclusionsAudit: fullPayload.exclusionsAudit,
+  };
+}
+
+/**
+ * Verifies, decrypts, decompresses (with bounded gzip-bomb protection), schema-validates,
+ * and SHA-256-authenticates a `.anlife` (`astra.companion.v2`) bundle (strictly fail-closed).
+ */
+export async function verifyAnlifeBundle(
+  inputPath: string,
+  passphrase: string,
+  options: { maxUncompressedBytes?: number } = {},
+): Promise<AnlifeVerifyResult> {
+  const validPassphrase = requirePassphrase(passphrase);
+  const st = await lstat(inputPath);
+  if (st.isSymbolicLink() || !st.isFile()) {
+    throw new Error(`Refused non-regular or symlink .anlife archive: "${inputPath}".`);
+  }
+  if (st.size > MAX_ANLIFE_COMPRESSED_BYTES) {
+    throw new Error(
+      `Refused .anlife archive (${st.size} bytes): exceeds ${MAX_ANLIFE_COMPRESSED_BYTES} byte compressed limit.`,
+    );
+  }
+
+  const rawText = await readFile(inputPath, "utf8");
+  const parsedJson = JSON.parse(rawText) as unknown;
+  const envelope = AnlifeEncryptedEnvelopeSchema.parse(parsedJson);
+
+  const salt = Buffer.from(envelope.saltB64, "base64");
+  const iv = Buffer.from(envelope.ivB64, "base64");
+  const tag = Buffer.from(envelope.tagB64, "base64");
+  const ciphertext = Buffer.from(envelope.ciphertextB64, "base64");
+  if (salt.length !== 32 || iv.length !== 12 || tag.length !== 16) {
+    throw new Error("Invalid .anlife cryptographic envelope parameter lengths.");
+  }
+
+  const maxUncompressed = Math.max(
+    1024,
+    Math.min(
+      MAX_ANLIFE_UNCOMPRESSED_BYTES,
+      Math.trunc(options.maxUncompressedBytes ?? MAX_ANLIFE_UNCOMPRESSED_BYTES),
+    ),
+  );
+
+  const key = scryptSync(validPassphrase, salt, 32, {
+    N: envelope.kdfParams.N,
+    r: envelope.kdfParams.r,
+    p: envelope.kdfParams.p,
+    maxmem: ANLIFE_DEFAULT_SCRYPT_PARAMS.maxmem,
+  });
+
+  let compressed: Buffer;
+  try {
+    const decipher = createDecipheriv("aes-256-gcm", key, iv);
+    decipher.setAAD(buildAnlifeAad(envelope.manifestSha256));
+    decipher.setAuthTag(tag);
+    compressed = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+  } catch (err) {
+    throw new Error(
+      `Failed to decrypt or authenticate .anlife archive (wrong passphrase or tampered envelope/AAD): ${
+        err instanceof Error ? err.message : String(err)
+      }`,
+      { cause: err },
+    );
+  } finally {
+    key.fill(0);
+  }
+
+  let plainBuf: Buffer;
+  try {
+    plainBuf = gunzipSync(compressed, { maxOutputLength: maxUncompressed });
+  } catch (err) {
+    throw new Error(
+      `Refused .anlife archive decompression (possible gzip bomb or corrupt stream > ${maxUncompressed} bytes): ${
+        err instanceof Error ? err.message : String(err)
+      }`,
+      { cause: err },
+    );
+  } finally {
+    compressed.fill(0);
+  }
+
+  const payloadJson = JSON.parse(plainBuf.toString("utf8")) as unknown;
+  plainBuf.fill(0);
+  const payload = AnlifeCompanionV2PayloadSchema.parse(payloadJson);
+
+  const { manifest, ...bodyWithoutManifest } = payload;
+  const computedDigest = computePayloadDigest(bodyWithoutManifest);
+  if (
+    !constantTimeHexEqual(computedDigest, manifest.payloadSha256) ||
+    !constantTimeHexEqual(computedDigest, envelope.manifestSha256)
+  ) {
+    throw new Error(
+      "Refused .anlife archive: SHA-256 manifest digest mismatch (tampered payload).",
+    );
+  }
+
+  return {
+    ok: true,
+    schema: payload.schema,
+    bundleId: payload.bundleId,
+    exportedAt: payload.exportedAt,
+    manifestSha256: computedDigest,
+    counts: payload.manifest.counts,
+    exclusionsAudit: payload.exclusionsAudit,
+    payload,
+  };
+}
+
+/**
+ * Verifies and imports a `.anlife` (`astra.companion.v2`) bundle into a clean or existing
+ * `MemoryOsStore`, freshly generating destination HKDF compartment keys and refusing to
+ * resurrect any erased/tombstoned records.
+ */
+export async function importAnlifeBundle(
+  options: ImportAnlifeBundleOptions,
+): Promise<AnlifeImportSummary> {
+  const verified = await verifyAnlifeBundle(options.inputPath, options.passphrase, {
+    ...(options.maxUncompressedBytes !== undefined
+      ? { maxUncompressedBytes: options.maxUncompressedBytes }
+      : {}),
+  });
+
+  const portableSnapshot: MemoryOsPortableExportSnapshot = {
+    coreWorking: verified.payload.memoryOs.coreWorking,
+    episodicEvents: verified.payload.memoryOs.episodicEvents,
+    semanticNotes: verified.payload.memoryOs.semanticNotes,
+    proceduralSkills: verified.payload.memoryOs.proceduralSkills,
+    resourceArtifacts: verified.payload.memoryOs.resourceArtifacts,
+    activeCompartments: verified.payload.memoryOs.activeCompartments,
+    decryptedVaultEntries: verified.payload.memoryOs.decryptedVaultEntries,
+    erasedCompartmentDigests: verified.payload.erasureAntiResurrection.erasedCompartmentDigests,
+    erasedNodeIdDigests: verified.payload.erasureAntiResurrection.erasedNodeIdDigests,
+  };
+
+  const importedStats = await options.targetMemoryOs.importPortableSnapshot(portableSnapshot);
+  let personaRestored = false;
+  if (options.onRestorePersonaSoul) {
+    await options.onRestorePersonaSoul(verified.payload.personaSoul);
+    personaRestored = true;
+  }
+
+  return {
+    ok: true,
+    schema: verified.schema,
+    bundleId: verified.bundleId,
+    manifestSha256: verified.manifestSha256,
+    importedStats,
+    personaRestored,
+    antiResurrectionDigestsCount:
+      verified.payload.erasureAntiResurrection.erasedCompartmentDigests.length +
+      verified.payload.erasureAntiResurrection.erasedNodeIdDigests.length,
+  };
+}
+
+/** Convenience helper opening sealed stores for CLI `astra life export|import` against a `dataDir`. */
+export function openAnlifeStoresForDataDir(options: {
+  dataDir: string;
+  encryptedStore?: EncryptedStore | null;
+}): { memoryOs: MemoryOsStore; receiptStore: ErasureReceiptStore } {
+  if (options.encryptedStore) {
+    return {
+      memoryOs: new MemoryOsStore({ encryptedStore: options.encryptedStore }),
+      receiptStore: new ErasureReceiptStore({ encryptedStore: options.encryptedStore }),
+    };
+  }
+  return {
+    memoryOs: new MemoryOsStore({ plainFilePath: join(options.dataDir, "memory-os.json") }),
+    receiptStore: new ErasureReceiptStore({
+      plainFilePath: join(options.dataDir, "erasure-receipts.json"),
+    }),
+  };
+}

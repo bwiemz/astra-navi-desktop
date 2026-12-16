@@ -756,6 +756,8 @@ export const SEALED_FILES: readonly (readonly [string, string])[] = [
   ["config", "her settings"],
   ["exclusions", "what the user told her never to look at or keep"],
   ["memory", "her notes, kept beside her.db"],
+  ["memory-os", "her 6-tier MIRIX-2.0 / A-MEM / Graphiti encrypted local Memory OS"],
+  ["erasure-receipts", "her signed cryptographic erasure cascade receipts and tombstones"],
   ["companion-state", "her local-only affective continuity state (mood, energy, trust tier, and rapport)"],
   ["daily-rituals", "her opt-in daily rituals, celebrated milestones, and local-only shared scrapbook"],
   ["open-loops", "her local-only soft owner open loops"],

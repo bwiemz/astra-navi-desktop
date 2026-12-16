@@ -653,6 +653,7 @@ export class AstraDaemon {
       getScreenTimeline: () => this.screenTimeline,
       getMemoryDreamer: () => this.memoryDreamer,
       getOpenLoops: () => this.openLoops,
+      getInterruptionTelemetry: () => this.interruptionTelemetry,
       getSkillLoader: () => this.skillLoader,
       getImportedSkillRecord: () => this.importedSkillRecord,
       getListenersStatus: () => this.getListenersStatus(),
@@ -710,6 +711,7 @@ export class AstraDaemon {
       getFastVoiceTimers: () => this.fastVoiceTimers,
       getMissionInbox: () => this.missionInbox,
       getGameWatch: () => this.gameWatch,
+      getResourceGovernor: () => this.resourceGovernor,
       getIpcServer: () => this.ipcServer,
       setHandsOff: (off) => this.setHandsOff(off),
       isScreenLocked: () => this.isLocked() || this.screenLocked,
@@ -4190,6 +4192,7 @@ export class AstraDaemon {
       antiCheatGuard: this.antiCheatGuard ?? undefined,
       onStarted: (game) => {
         this.osEventBus?.setGameState(game);
+        this.resourceGovernor?.tier1Sentinel.setGameModeActive(true, game);
         this.companionSenses?.onGameStarted(game);
         this.proactiveTuning?.beginGameMatch(game);
         void this.ambientContinuity.onGameTransition(true).catch(() => undefined);
@@ -4202,6 +4205,7 @@ export class AstraDaemon {
       },
       onEnded: (game, minutes) => {
         this.osEventBus?.setGameState(null);
+        this.resourceGovernor?.tier1Sentinel.setGameModeActive(false, null);
         this.companionSenses?.onGameEnded(game, minutes);
         this.proactiveTuning?.endGameMatch();
         void this.ambientContinuity.onGameTransition(false).catch(() => undefined);

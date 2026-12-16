@@ -14,7 +14,13 @@ import { withoutSecrets } from "./secrets.ts";
 
 // ─── 1. Explicit 0-VRAM Sentinel Plane ─────────────────────────────────────────
 
-export type SentinelBackendKind = "cpu-onnx" | "npu" | "deterministic-cpu";
+export type SentinelBackendKind =
+  | "cpu-onnx"
+  | "ort-cpu"
+  | "npu"
+  | "openvino-npu"
+  | "bitnet-cpu"
+  | "deterministic-cpu";
 
 export interface SentinelWorkloadSpec {
   id: string;
