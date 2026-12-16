@@ -84,7 +84,21 @@ export function storyLine(story: StoryLineInput, now: Date): string {
   return `${head}: it passed ${formatDuration(story.hard.redForMs)} later. What fixed it wasn't recorded.`;
 }
 
+/**
+ * The project and its target as said in words (R75): a target that starts with the project's name
+ * (case-insensitive) drops it, so `Orbit` + `OrbitEditor` is "Orbit Editor" and `Orbit` + `Orbit`
+ * is "Orbit". Display only: the stored target and every match key keep the target as it is.
+ */
+export function buildName(project: string, target: string): string {
+  const head = target.slice(0, project.length);
+  if (project === "" || head.toLowerCase() !== project.toLowerCase()) {
+    return `${project} ${target}`;
+  }
+  const rest = target.slice(project.length);
+  return rest === "" ? project : `${project} ${rest}`;
+}
+
 /** The words under a story that say when it applies. */
 export function whenWords(project: string, target: string): string {
-  return `When the ${project} ${target} build fails with one of these errors again. The branch and the toolchain don't matter.`;
+  return `When the ${buildName(project, target)} build fails with one of these errors again. The branch and the toolchain don't matter.`;
 }

@@ -49,7 +49,7 @@ import {
   type BuildNotificationDispatchOutcome,
   type BuildNotificationDispatcher,
 } from "./projectWatchLedger.ts";
-import { errorSignature } from "./stories.ts";
+import { buildName, errorSignature } from "./stories.ts";
 import type { StoriesStore, StoryDraft, StoryErrorItem } from "./storiesStore.ts";
 import type { Stories, StoryOffers } from "./storyOffers.ts";
 import { readUbtLogFile, sameProjectPath, type UbtRun } from "./ubtLog.ts";
@@ -2183,7 +2183,7 @@ function storyDraftOf(c: Commitment, tell: PendingTell, store: StoriesStore): St
   const iso = (ms: number): string => new Date(ms).toISOString();
   const passedAt = iso(fixed.passedAt);
   return {
-    goal: `the ${c.subject.projectName} ${fixed.target} build`,
+    goal: `the ${buildName(c.subject.projectName, fixed.target)} build`,
     items: fixed.items.map(storyItemOf),
     redForMs: fixed.passedAt - fixed.startedAt,
     failedRuns: fixed.failedRuns,

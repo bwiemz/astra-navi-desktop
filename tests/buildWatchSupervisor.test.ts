@@ -2671,7 +2671,8 @@ describe("BuildWatchSupervisor and shared stories (C1)", () => {
     const iso = (ms: number): string => new Date(ms).toISOString();
     const item = { file: "Source/Orbit/Foo.cpp", line: 12, column: 5 };
     expect(rig.offers.get(offerId)).toStrictEqual({
-      goal: "the Orbit OrbitEditor build",
+      // R75: the project's name is not said twice (display only; the target below is kept).
+      goal: "the Orbit Editor build",
       items: [
         { ...item, text: "use of undeclared identifier 'Bar'" },
         { ...item, text: "use of undeclared identifier 'Baz'" },

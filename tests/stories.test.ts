@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
 import { onBranch } from "../src/core/buildWatchPolicy.ts";
-import { errorSignature, formatDuration, storyLine, whenWords } from "../src/core/stories.ts";
+import {
+  buildName,
+  errorSignature,
+  formatDuration,
+  storyLine,
+  whenWords,
+} from "../src/core/stories.ts";
 import { isPlaceholderBranch } from "../src/shared/branchPlaceholder.ts";
 
 const NOW = new Date("2026-12-16T12:00:00Z");
@@ -175,5 +181,33 @@ describe("formatDuration", () => {
 describe("whenWords", () => {
   it("names the project and target", () => {
     expect(whenWords("Resonant", "Editor")).toContain("Resonant");
+  });
+
+  // R75, pins whenWords' use of buildName in stories.ts.
+  it("does not say the project's name twice", () => {
+    expect(whenWords("Orbit", "OrbitEditor")).toBe(
+      "When the Orbit Editor build fails with one of these errors again. The branch and the toolchain don't matter.",
+    );
+    expect(whenWords("Orbit", "Orbit")).toBe(
+      "When the Orbit build fails with one of these errors again. The branch and the toolchain don't matter.",
+    );
+  });
+});
+
+describe("buildName (R75)", () => {
+  it("drops a leading project name from the target, case-insensitive", () => {
+    expect(buildName("Orbit", "OrbitEditor")).toBe("Orbit Editor");
+    expect(buildName("Orbit", "orbitServer")).toBe("Orbit Server");
+    expect(buildName("orbit", "OrbitEditor")).toBe("orbit Editor");
+  });
+
+  it("a target equal to the project is the project alone", () => {
+    expect(buildName("Orbit", "Orbit")).toBe("Orbit");
+    expect(buildName("Orbit", "ORBIT")).toBe("Orbit");
+  });
+
+  it("a target without the prefix stays as it is", () => {
+    expect(buildName("Orbit", "Editor")).toBe("Orbit Editor");
+    expect(buildName("Orbit", "ShaderCompileWorker")).toBe("Orbit ShaderCompileWorker");
   });
 });
