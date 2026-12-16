@@ -25,6 +25,10 @@ import { ConfigStore, type Config } from "../core/config.ts";
 import { CompanionStateStore } from "../core/companionState.ts";
 import { SemanticContextPulse } from "../core/contextPulse.ts";
 import { DailyRitualsManager } from "../core/dailyRituals.ts";
+import {
+  classifyTriggerCategory,
+  InterruptionTelemetryStore,
+} from "../core/interruptionTelemetry.ts";
 import { CustomBrainModelManager, createConfigStoreCustomBrainAdapter } from "../core/customBrainModel.ts";
 import {
   benchmarkFirstLaunchHardware,
@@ -364,6 +368,7 @@ export class AstraDaemon {
   /** He has taken his mouse and keyboard back ("leave my mouse alone"), until "resume hands". */
   private readonly takeover = new PointerTakeover(() => this.isLocked() || this.screenLocked);
   private attentionArbiter: AttentionArbiter | null = null;
+  private interruptionTelemetry: InterruptionTelemetryStore | null = null;
   private openLoops: OpenLoopTracker | null = null;
   private dailyRituals: DailyRitualsManager | null = null;
   private ritualsTimer: NodeJS.Timeout | null = null;
@@ -939,6 +944,9 @@ export class AstraDaemon {
   }
   getAttentionArbiter(): AttentionArbiter | null {
     return this.attentionArbiter;
+  }
+  getInterruptionTelemetry(): InterruptionTelemetryStore | null {
+    return this.interruptionTelemetry;
   }
   getAmbientContinuity(): AmbientContinuityController {
     return this.ambientContinuity;
@@ -2476,7 +2484,36 @@ export class AstraDaemon {
         this.ipcServer?.broadcastEvent(NATIVE_VOICE_IPC_CHANNELS.callHushingSignal, signal);
       },
     });
-    this.attentionArbiter = new AttentionArbiter();
+    this.interruptionTelemetry = this.encryptedStore
+      ? new InterruptionTelemetryStore({ encryptedStore: this.encryptedStore })
+      : null;
+    this.attentionArbiter = new AttentionArbiter({
+      onInterruptionRouted: (decision, signals) => {
+        if (!this.interruptionTelemetry) return;
+        const loggedDecision =
+          decision.suppressedReason === "efe_deferred" ? "efe_deferred" : decision.action;
+        void this.interruptionTelemetry
+          .recordInterruption({
+            triggerKind: decision.item.category ?? decision.item.kind,
+            foregroundApp: signals.activeApp ?? null,
+            gameModeActive: signals.gameActive,
+            attentionState: decision.state,
+            decision: loggedDecision,
+            ...(decision.suppressedReason ? { suppressedReason: decision.suppressedReason } : {}),
+            ...(decision.epistemicDecision ? { epistemicDecision: decision.epistemicDecision } : {}),
+          })
+          .catch(() => undefined);
+      },
+      onCategoryReaction: (category, reaction) => {
+        if (!this.interruptionTelemetry) return;
+        void this.interruptionTelemetry
+          .recordReaction({
+            triggerCategory: classifyTriggerCategory(category),
+            reaction,
+          })
+          .catch(() => undefined);
+      },
+    });
     this.attentionArbiter.attachOsEventBus(this.osEventBus);
     this.lastFocusCompanyActive = false;
     this.osEventBusFocusUnsub = this.osEventBus.subscribe((change) => {
@@ -5122,6 +5159,8 @@ export class AstraDaemon {
     this.calmFabric = null;
     this.attentionArbiter?.dispose();
     this.attentionArbiter = null;
+    await this.interruptionTelemetry?.flush().catch(() => undefined);
+    this.interruptionTelemetry = null;
     this.callHushingMonitor?.dispose();
     this.callHushingMonitor = null;
     this.osEventBus?.dispose();

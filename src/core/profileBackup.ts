@@ -51,8 +51,11 @@ import { OPEN_LOOPS_SEALED_FILE } from "./openLoops.ts";
 import { MISSION_LEASE_FILENAME } from "./missionLease.ts";
 import { PROACTIVE_RULES_SEALED_FILE } from "./proactiveTuning.ts";
 import { PROJECT_WATCH_LEDGER_SEALED_FILE } from "./projectWatchLedger.ts";
+import { CRASH_HEALTH_SEALED_FILE } from "./crashReport.ts";
+import { INTERRUPTION_LOG_SEALED_FILE } from "./interruptionTelemetry.ts";
 import { SDFT_ADAPTERS_DIR_NAME } from "./sdftEpochManager.ts";
 import { UPDATE_FLOOR_SEALED_FILE } from "./signedRuntimeManifest.ts";
+import { UPDATER_STATE_SEALED_FILE } from "./signedUpdater.ts";
 import { WASM_PLUGIN_KV_FILE_PATTERN } from "./wasmPluginKv.ts";
 import {
   WASM_CAPABILITY_LOCKFILE_SEALED_FILE,
@@ -289,6 +292,9 @@ const KEPT_ACROSS_RESTORE: ReadonlySet<string> = new Set([
   SDFT_ADAPTERS_DIR_NAME,
   "skill-evolution-ledger.enc",
   "skill-evolution-signing-key.enc",
+  UPDATER_STATE_SEALED_FILE,
+  CRASH_HEALTH_SEALED_FILE,
+  INTERRUPTION_LOG_SEALED_FILE,
 ]);
 /**
  * The same, for files named after what they hold: each recorded workflow

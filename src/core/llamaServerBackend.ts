@@ -25,6 +25,13 @@ import {
   type ContextFoldStats,
   type KvPrefixMetrics,
 } from "./contextFolding.ts";
+import {
+  resolveEffectiveQuantProfile,
+  type EffectiveQuantProfileResolution,
+  type GpuQuantProfile,
+  type LlamaServerFp4Support,
+  type NvidiaGpuInfo,
+} from "./gpuQuantSupport.ts";
 import { StreamingJsonParamGuard } from "./grammarGuard.ts";
 import {
   negotiateKvCachePlan,
@@ -1562,6 +1569,12 @@ export interface ManagedLlamaServerConfig {
   enableHiddenStateProbe?: boolean;
   /** Verified active SDFT LoRA GGUF adapter path passed via `--lora <path>`. */
   loraPath?: string | null;
+  /** Optional quantization preference (`Q4_K_M` default; `MXFP4`/`NVFP4` strictly opt-in + gated). */
+  preferredQuant?: GpuQuantProfile;
+  /** Explicit user opt-in for Blackwell FP4 quantization (`false` by default). */
+  optInFp4?: boolean;
+  /** True ONLY when 3-run statistical non-regression promotion gate passed for FP4. */
+  evalNonRegressionVerified?: boolean;
   /** Optional 64-hex SHA-256 digest of `loraPath` verified fail-closed before passing `--lora`. */
   loraSha256?: string | null;
   /** Optional 64-hex SHA-256 digest of the base GGUF bound to `loraPath` (verified fail-closed against `modelPath`). */
@@ -2388,6 +2401,12 @@ export interface ManagedLlamaServerArgsInput {
   rpcTunnelManager?: LlamaRpcTunnelManager | null;
   /** Effective Hands-Off privacy flag (blocks `--rpc` allocation fail-closed). */
   handsOff?: boolean;
+  /** Optional detected NVIDIA GPU metadata for SM120 Blackwell FP4 gating. */
+  gpuInfo?: NvidiaGpuInfo | null;
+  /** Optional live `llama-server` FP4 kernel probe metadata. */
+  fp4Support?: LlamaServerFp4Support | null;
+  /** Optional flag indicating whether a requested FP4 GGUF artifact is locally present. */
+  fp4ArtifactAvailable?: boolean;
 }
 
 function stripCliFlagPair(args: string[], flag: string): string[] {
@@ -2435,6 +2454,7 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
   eagle3Enabled: boolean;
   hiddenStateProbeEnabled: boolean;
   activeLoraPath: string | null;
+  effectiveQuantProfile: EffectiveQuantProfileResolution;
 } {
   const cfg = input.config;
   const licenseCheck = checkOmniInferenceModelLicense(
@@ -2784,6 +2804,19 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
     rpcEndpoints.push(...rpcResult.endpoints);
   }
 
+  const effectiveQuantProfile = resolveEffectiveQuantProfile({
+    ...(cfg.preferredQuant ? { preferredQuant: cfg.preferredQuant } : {}),
+    ...(cfg.optInFp4 !== undefined ? { optInFp4: cfg.optInFp4 } : {}),
+    ...(cfg.evalNonRegressionVerified !== undefined
+      ? { evalNonRegressionVerified: cfg.evalNonRegressionVerified }
+      : {}),
+    ...(input.fp4ArtifactAvailable !== undefined
+      ? { artifactAvailable: input.fp4ArtifactAvailable }
+      : {}),
+    ...(input.gpuInfo !== undefined ? { gpu: input.gpuInfo } : {}),
+    ...(input.fp4Support !== undefined ? { runtimeSupport: input.fp4Support } : {}),
+  });
+
   return {
     args,
     gpuLayers,
@@ -2809,6 +2842,7 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
     eagle3Enabled: eagle3Resolved?.activeMode === "eagle3",
     hiddenStateProbeEnabled,
     activeLoraPath,
+    effectiveQuantProfile,
   };
 }
 
