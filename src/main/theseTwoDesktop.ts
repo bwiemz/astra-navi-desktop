@@ -174,7 +174,7 @@ export class TheseTwoDesktop {
   private highlightRecheck: ReturnType<typeof setTimeout> | null = null;
   /** Each time the places are asked for, so that only the latest answers are shown. */
   private locating = 0;
-  /** The overlay was last given something to show, and has not refused it. */
+  /** The overlay was last given something to show. Refused or not, it is told when that ends. */
   private outlined = false;
   /** Each time it is given something, so that an earlier answer counts for nothing. */
   private drawing = 0;
@@ -433,7 +433,6 @@ export class TheseTwoDesktop {
       highlight.refusals = 0;
       return;
     }
-    this.outlined = false;
     if ((this.deps.marksBlocked?.() ?? null) !== null) return;
     highlight.refusals += 1;
     if (highlight.refusals >= HIGHLIGHT_REFUSALS) this.hideHighlight();

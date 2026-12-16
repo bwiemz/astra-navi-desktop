@@ -11,9 +11,7 @@ const LABEL_WIDTH = { exact: 30, approximate: 128 };
 const GAP = 4;
 
 function overlap(a: Box, b: Box): boolean {
-  return (
-    a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height
-  );
+  return a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height;
 }
 
 function sameBox(a: Box, b: Box): boolean {
@@ -22,7 +20,7 @@ function sameBox(a: Box, b: Box): boolean {
 
 /**
  * Where a mark's label goes: by its outline and on the screen, never over a label already placed
- * (R83), and not over the text of either mark while there is room anywhere else.
+ * (R83), and over the text of either mark only when every place by the outline is.
  */
 function labelBox(
   { rect, verified }: ShownMark,
@@ -40,17 +38,24 @@ function labelBox(
   const onScreen = ({ y }: Box): boolean => y >= 0 && y + LABEL_HEIGHT <= viewport.height;
   const above = at(rect.x, rect.y - LABEL_HEIGHT - GAP);
   const below = at(rect.x, rect.y + rect.height + GAP);
-  const beside = at(rect.x + rect.width + GAP, rect.y + (rect.height - LABEL_HEIGHT) / 2);
+  const middle = rect.y + Math.round((rect.height - LABEL_HEIGHT) / 2);
+  const beside = at(rect.x + rect.width + GAP, middle);
   const inside = at(rect.x + GAP + 2, rect.y + GAP + 2);
   // A window's frame is named inside it sooner than under it; a line of text, never if avoidable.
   const own = verified ? [above, below, beside, inside] : [above, inside, below, beside];
-  // Each of them, then the same row just past a label that is in its way.
-  const spots = own.flatMap((spot) => {
-    const inWay = placed.find((label) => overlap(spot, label));
-    return inWay === undefined
-      ? [spot]
-      : [at(inWay.x + inWay.width + GAP, spot.y), at(inWay.x - width - GAP, spot.y)];
-  });
+  // The same row, just past a label that is in the way: for a frame at once, so that two labels
+  // of one window stand side by side. For a line of text only when its own places are taken, as
+  // the row above it may be the other mark's line, and a label there would seem to name that.
+  const past = (spot: Box): Box[] =>
+    placed
+      .filter((label) => overlap(spot, label))
+      .flatMap((label) => [
+        at(label.x + label.width + GAP, spot.y),
+        at(label.x - width - GAP, spot.y),
+      ]);
+  const spots = verified
+    ? [...own, ...own.flatMap(past)]
+    : own.flatMap((spot) => [spot, ...past(spot)]);
   // With no room by the outline itself: straight under or over a label that took it.
   const stacked = placed.flatMap(({ y }) => [
     at(rect.x, y + LABEL_HEIGHT + GAP),

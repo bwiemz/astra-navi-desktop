@@ -812,6 +812,8 @@ describe("the highlight", () => {
       await vi.advanceTimersByTimeAsync(20_000);
       expect(never.shown.filter((p) => p !== null)).toHaveLength(3);
       expect(never.asked).toHaveLength(3);
+      // It is told to let go of them, so none it still holds comes up with a later coaching step.
+      expect(lastShown(never)).toBeNull();
       // The next reply that carries marks starts afresh.
       never.overlay.accepts = () => true;
       never.desktop.onEvent(markedReply(["B"]));
@@ -861,6 +863,23 @@ describe("the highlight", () => {
       expect(await overlay.showMarks(structuredClone(marks))).toBe(true);
       expect(win.sent).toHaveLength(sent);
       expect(win.showInactiveCalls).toBe(raised);
+
+      // A window that could not be made, then the marks end: a later step shows no old outline.
+      let broken = true;
+      const failing = overlayWindow({
+        createWindow: (options) => {
+          if (broken) throw new Error("no window");
+          const made = mockOverlayWindow(options);
+          failing.windows.push(made);
+          return made;
+        },
+      });
+      await expect(failing.overlay.showMarks(marks)).rejects.toThrow("no window");
+      await failing.overlay.showMarks(null);
+      broken = false;
+      expect(await failing.overlay.showStep(practiceStep())).toBe(true);
+      failing.windows[0]?.emitReadyToShow();
+      expect(failing.windows[0] && marksSentTo(failing.windows[0]).filter((m) => m)).toEqual([]);
 
       // A step on the other screen takes the window: not shown, and it says so.
       const target = { x: 2000, y: 100, width: 50, height: 20 };
@@ -998,6 +1017,12 @@ describe("the highlight", () => {
         for (const { box } of labels) {
           expect([first, next].filter((line) => overlapping(box, line))).toEqual([]);
         }
+        // Each label is level with, or nearer to, its own line: never beside the other one.
+        const [labelA, labelB] = labels.map(({ box }) => box.y + box.height / 2);
+        const off = (middle: number | undefined, line: CoachBounds): number =>
+          Math.abs((middle ?? Number.NaN) - (line.y + line.height / 2));
+        expect(off(labelA, a)).toBeLessThan(off(labelA, b));
+        expect(off(labelB, b)).toBeLessThan(off(labelB, a));
       }
 
       // Wherever the two are, in all the corners and edges, and however close.
