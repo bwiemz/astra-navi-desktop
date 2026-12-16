@@ -319,10 +319,15 @@ export function keptAcrossRestore(name: string): boolean {
 
 /**
  * The self-checked files a restore leaves where they are. What she holds for later is the
- * profile's, not this computer's: it goes with the old profile like her conversations.
+ * profile's, not this computer's: it goes with the old profile like her conversations. So do
+ * his practice lessons, which are his own writing: a backup without them takes the ones here
+ * with the old profile (kept whole among the copies, as every state file is, so no note names
+ * the file), and one with them restores them.
  */
 const KEPT_ON_RESTORE_SELF_CHECKED: ReadonlySet<string> = new Set(
-  [...SELF_CHECKED_SEALED_FILES].filter((name) => name !== HELD_FOR_LATER_FILE),
+  [...SELF_CHECKED_SEALED_FILES].filter(
+    (name) => name !== HELD_FOR_LATER_FILE && name !== LESSONS_SEALED_FILE,
+  ),
 );
 
 const SQLITE_SIDECARS = ["her.db-wal", "her.db-shm"] as const;

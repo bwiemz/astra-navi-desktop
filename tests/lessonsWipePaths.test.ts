@@ -410,6 +410,71 @@ describe("backup and restore carry lessons.enc", () => {
   }, 60_000);
 });
 
+describe("a restore takes his lessons with the profile they belong to", () => {
+  const PASS = "lessons-restore-pass";
+  const draft = (name: string) => ({
+    name,
+    steps: [{ title: "Open File", instruction: "Click the File menu." }],
+    outcome: null,
+  });
+
+  it("a backup without lessons.enc takes the one here with the old profile; one with it restores it", async () => {
+    const dir = await tempDir("astra-lessons-restore-");
+    const enc = new EncryptedStore({ dataDir: dir, key: Buffer.alloc(32, 0x47) });
+    await enc.writeEncrypted("config.enc", JSON.stringify({ v: 1 }));
+    const bare = join(await tempDir("astra-lessons-archive-"), "bare.anprof");
+    await exportProfileBackup(dir, bare, { passphrase: PASS, encryptedStore: enc });
+
+    // Written after that backup was made: the restore takes it out with the profile it was in.
+    const here = await openStore(dir, enc);
+    await here.addLesson(draft("Written after the backup"));
+    expect(existsSync(join(dir, LESSONS_SEALED_FILE))).toBe(true);
+    const withLessons = join(await tempDir("astra-lessons-archive-"), "with.anprof");
+    await exportProfileBackup(dir, withLessons, { passphrase: PASS, encryptedStore: enc });
+
+    const restoredBare = await importProfileBackup(bare, dir, {
+      passphrase: PASS,
+      targetEncryptedStore: enc,
+    });
+    expect(restoredBare.removedFiles).toContain(LESSONS_SEALED_FILE);
+    expect(existsSync(join(dir, LESSONS_SEALED_FILE))).toBe(false);
+    expect((await openStore(dir, enc)).list()).toEqual([]);
+    for (const note of restoredBare.notes) expect(note).not.toContain(LESSONS_SEALED_FILE);
+
+    // A backup that holds lessons brings them back over whatever is here.
+    await (await openStore(dir, enc)).addLesson(draft("Written after the restore"));
+    const restoredWith = await importProfileBackup(withLessons, dir, {
+      passphrase: PASS,
+      targetEncryptedStore: enc,
+    });
+    expect(restoredWith.restoredFiles).toContain(LESSONS_SEALED_FILE);
+    expect((await openStore(dir, enc)).list().map((l) => l.name)).toEqual([
+      "Written after the backup",
+    ]);
+  }, 60_000);
+
+  it("takes lessons that do not open with the old profile too, and no note names their file", async () => {
+    const dir = await tempDir("astra-lessons-restore-");
+    const enc = new EncryptedStore({ dataDir: dir, key: Buffer.alloc(32, 0x48) });
+    await enc.writeEncrypted("config.enc", JSON.stringify({ v: 1 }));
+    const bare = join(await tempDir("astra-lessons-archive-"), "bare.anprof");
+    await exportProfileBackup(dir, bare, { passphrase: PASS, encryptedStore: enc });
+    // Sealed under another key: it does not open with this one.
+    const other = new EncryptedStore({ dataDir: dir, key: Buffer.alloc(32, 0x49) });
+    await other.writeEncrypted(LESSONS_SEALED_FILE, JSON.stringify({ version: 1, lessons: [] }));
+
+    const restored = await importProfileBackup(bare, dir, {
+      passphrase: PASS,
+      targetEncryptedStore: enc,
+    });
+    expect(restored.removedFiles).toContain(LESSONS_SEALED_FILE);
+    expect(existsSync(join(dir, LESSONS_SEALED_FILE))).toBe(false);
+    expect(restored.backupSnapshotDir).not.toBeNull();
+    expect(restored.notes.length).toBeGreaterThan(0);
+    for (const note of restored.notes) expect(note).not.toContain(LESSONS_SEALED_FILE);
+  }, 60_000);
+});
+
 describe("the support bundle never carries lessons", () => {
   it("forbids the lessons keys, and a bundle made beside a lesson holds neither", async () => {
     expect(FORBIDDEN_BUNDLE_FIELDS).toContain("lessons");
