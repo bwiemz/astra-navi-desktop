@@ -128,6 +128,11 @@ import type { MemoryConnectorManager } from "./memoryConnectors/index.ts";
 import { EscalationRefusedError } from "./cascade.ts";
 import { MoodStream } from "./moodStream.ts";
 import { BRAIN_MODELS } from "./models.ts";
+import {
+  ShadowIfcTracker,
+  type ShadowIfcEvaluation,
+  type ShadowIfcSummary,
+} from "./shadowIfc.ts";
 import type { OfflineCoordinator } from "./offlineCoordinator.ts";
 import type { OpenLoopTracker } from "./openLoops.ts";
 import {
@@ -1034,6 +1039,8 @@ export class Brain {
   private turnDryRun = false;
   /** Watches the order of her calls across every kind of tool; see `BrainDeps.sequenceGuard`. */
   private readonly sequenceGuard: ToolSequenceGuard;
+  /** Phase v5.0 strictly non-enforcing shadow value-level IFC telemetry tracker. */
+  private readonly shadowIfc = new ShadowIfcTracker();
   private readonly ownTurnHooks = new TurnHookPipeline();
   private readonly coActRouter = new CoActHybridRouter();
   private conformalCalibrationStore: ConformalCalibrationStore | null = null;
@@ -1844,11 +1851,22 @@ export class Brain {
     }
   }
 
+  /** Returns the current v5.0 shadow value-level IFC summary (strictly non-enforcing). */
+  getShadowIfcSummary(): ShadowIfcSummary {
+    return this.shadowIfc.getSummary();
+  }
+
+  /** Returns recent v5.0 shadow value-level IFC evaluations (strictly non-enforcing). */
+  getShadowIfcEvaluations(): readonly ShadowIfcEvaluation[] {
+    return this.shadowIfc.getEvaluations();
+  }
+
   /** Latches untrusted outside-text taint from a dropped file inspection (`O-7`). */
   noteDroppedOutsideText(): void {
     this.readOutsideText = true;
     this.nonPulseOutsideText = true;
     this.nonPulseLanHandoffBlocked = true;
+    this.shadowIfc.recordTaintSignal("dropped_file", "private_local");
   }
 
   /** Latches untrusted outside-text taint from an external browser DOM or background browser read (`O-1b`/`O-6`). */
@@ -1856,6 +1874,7 @@ export class Brain {
     this.readOutsideText = true;
     this.nonPulseOutsideText = true;
     this.nonPulseLanHandoffBlocked = true;
+    this.shadowIfc.recordTaintSignal("browser_dom", "private_local", ["browser"]);
   }
 
   /** Latches visual + outside-text taint from a dropped image / OCR inspection (`O-7`). */
@@ -1864,6 +1883,11 @@ export class Brain {
     this.nonPulseOutsideText = true;
     this.nonPulseLanHandoffBlocked = true;
     this.visualTaint = { source: target.app ?? target.source };
+    this.shadowIfc.recordTaintSignal(
+      `visual:${target.app ?? target.source}`,
+      "private_local",
+      ["screen"],
+    );
   }
 
   /** Latches upward-propagated untrusted taint from a Phase 6 `SA-7b` bounded sub-worker. */
@@ -2166,6 +2190,7 @@ export class Brain {
     this.saidBefore = undefined;
     if (keptTaints.length === 0) {
       this.sequenceGuard.clear(CONVERSATION_SEQUENCE_SESSION);
+      this.shadowIfc.clear();
     }
     this.deps.desktop?.sight?.resetVisualTaint?.();
 
@@ -2216,6 +2241,7 @@ export class Brain {
     // run in the background read (a mission's step, a queued workflow) is kept: it is not
     // over because the user started a new conversation.
     this.sequenceGuard.clear(CONVERSATION_SEQUENCE_SESSION);
+    this.shadowIfc.clear();
     if (this.deps.mcp && this.deps.mcp.sequenceGuard !== this.sequenceGuard) {
       this.deps.mcp.sequenceGuard.clear();
     }
@@ -2644,6 +2670,7 @@ export class Brain {
     deps.learner?.busy();
     // Only what the user wrote can vouch for a web address; an event's text cannot.
     if (!message.event) {
+      this.shadowIfc.registerUserInput(message.text);
       for (const url of message.text.match(/https?:\/\/[^\s<>"')\]]+/gi) ?? []) {
         this.learnAddress(url);
       }
@@ -5685,6 +5712,7 @@ export class Brain {
         // One guard for everything she calls in this conversation, whatever kind of tool.
         sequenceGuard: this.sequenceGuard,
         sequenceSession: CONVERSATION_SEQUENCE_SESSION,
+        shadowIfc: this.shadowIfc,
         ...(deps.pluginAction ? { pluginAction: deps.pluginAction } : {}),
         ...(mcp
           ? {
@@ -5767,6 +5795,7 @@ export class Brain {
         this.nonPulseOutsideText = true;
         this.lanOwnerHandoffBlocked = true;
         this.nonPulseLanHandoffBlocked = true;
+        this.shadowIfc.recordTaintSignal("outside_text", "public");
       },
       // Every tool that pictures the screen (looking, finding words to click, grounding a
       // click, a workflow step that does either) latches here, through `noteScreenSeen`.
@@ -5774,6 +5803,11 @@ export class Brain {
         this.readOutsideText = true;
         this.visualTaint = { source: seen.app ?? seen.source };
         this.lanOwnerHandoffBlocked = true;
+        this.shadowIfc.recordTaintSignal(
+          `visual:${seen.app ?? seen.source}`,
+          "private_local",
+          ["screen"],
+        );
       },
       noteLocalOnly: (sources) => {
         this.turnReadLocalOnly = true;
@@ -5839,7 +5873,16 @@ export class Brain {
           at: new Date().toISOString(),
           by: "her",
         }),
-      traced: (call) =>
+      traced: (call) => {
+        try {
+          this.shadowIfc.recordToolResult(call.tool, call.input, call.result, {
+            workspace: deps.environment.workspace,
+            home: deps.environment.home,
+            ...(deps.privateDirs ? { privateDirs: deps.privateDirs } : {}),
+          });
+        } catch {
+          // Shadow IFC logging is strictly non-enforcing and never disrupts tracing.
+        }
         this.tracedCalls.push({
           ...call,
           // Secrets are taken out of the whole text first, then it is cut short: cut
@@ -5850,7 +5893,8 @@ export class Brain {
           ...(call.gateReason
             ? { gateReason: withoutSecrets(call.gateReason).slice(0, 300) }
             : {}),
-        }),
+        });
+      },
       finished: (record) => {
         // The trail's step for this call says how it ended: a tool that did nothing is not
         // shown as done. A call that never began showed no step, so it sends nothing.

@@ -1,0 +1,280 @@
+/**
+ * Phase v5.0 Catalog Upstream Revision-SHA & Allowed SPDX License Pinning.
+ *
+ * Security & Licensing Guardrails (Locked):
+ * - 100% of `ROLLING_MODEL_CATALOG` entries must pin an exact 40-hex lowercase upstream
+ *   commit SHA (`upstreamRevision`) matching the commit in `model.url` (and `mmproj.url`).
+ * - Default (non-BYO) entries must use strictly permissive OSI SPDX licenses:
+ *   `Apache-2.0`, `MIT`, or `BSD-3-Clause`.
+ * - `NVIDIA-Open-Model-License` is permitted ONLY when `optInByo === true` and `recommended !== true`.
+ * - Hard-block denylist rejects `CC-BY-NC-SA-4.0`, `CC-BY-SA-4.0`, `CC BY-NC-SA`, `CC BY-SA`,
+ *   `Llama-Community`, `LFM-Non-OSI`, `Proprietary`, `Non-Commercial`, and forbidden identifiers
+ *   (`DiffuCoder`, `Mercury 2`, `nuXmv`, `GUAVA`, `Meta Llama`, `LFM`).
+ */
+
+export const ALLOWED_DEFAULT_SPDX_LICENSES = [
+  "Apache-2.0",
+  "MIT",
+  "BSD-3-Clause",
+] as const;
+export type AllowedDefaultSpdxLicense = (typeof ALLOWED_DEFAULT_SPDX_LICENSES)[number];
+
+export const OPT_IN_BYO_SPDX_LICENSES = ["NVIDIA-Open-Model-License"] as const;
+export type OptInByoSpdxLicense = (typeof OPT_IN_BYO_SPDX_LICENSES)[number];
+
+export const ALLOWED_SPDX_LICENSES = [
+  ...ALLOWED_DEFAULT_SPDX_LICENSES,
+  ...OPT_IN_BYO_SPDX_LICENSES,
+] as const;
+export type AllowedSpdxLicense = (typeof ALLOWED_SPDX_LICENSES)[number];
+
+export const BLOCKED_SPDX_LICENSES = [
+  "CC-BY-NC-SA-4.0",
+  "CC-BY-SA-4.0",
+  "CC BY-NC-SA",
+  "CC BY-SA",
+  "Llama-Community",
+  "LFM-Non-OSI",
+  "Proprietary",
+  "Non-Commercial",
+] as const;
+
+export const FORBIDDEN_CATALOG_IDENTIFIERS = [
+  "DiffuCoder",
+  "Mercury 2",
+  "nuXmv",
+  "GUAVA",
+  "Meta Llama",
+  "LFM",
+] as const;
+
+export interface CatalogPinCandidate {
+  readonly presetId: string;
+  readonly family: string;
+  readonly recommended: boolean;
+  readonly upstreamRevision?: string;
+  readonly spdxLicense?: string;
+  readonly optInByo?: boolean;
+  readonly notes?: string;
+  readonly model: {
+    readonly label: string;
+    readonly fileName: string;
+    readonly url: string;
+    readonly sha256: string;
+    readonly mmproj?: {
+      readonly fileName: string;
+      readonly url: string;
+      readonly sha256: string;
+    };
+  };
+}
+
+export interface CatalogPinViolation {
+  readonly presetId: string;
+  readonly code:
+    | "missing_or_invalid_revision_sha"
+    | "url_not_commit_pinned"
+    | "revision_url_mismatch"
+    | "mmproj_revision_mismatch"
+    | "invalid_file_sha256"
+    | "blocked_license"
+    | "disallowed_license"
+    | "byo_license_not_opt_in"
+    | "forbidden_identifier";
+  readonly detail: string;
+}
+
+export interface CatalogPinAuditReport {
+  readonly ok: boolean;
+  readonly checkedEntries: number;
+  readonly pinnedCount: number;
+  readonly violations: readonly CatalogPinViolation[];
+}
+
+const HEX40_RE = /^[a-f0-9]{40}$/;
+const HEX64_RE = /^[a-f0-9]{64}$/;
+const HF_PINNED_URL_RE =
+  /^https:\/\/huggingface\.co\/([^/]+\/[^/]+)\/resolve\/([a-f0-9]{40})\/([^/]+)$/;
+
+const ALLOWED_DEFAULT_SET = new Set<string>(ALLOWED_DEFAULT_SPDX_LICENSES);
+const ALLOWED_ALL_SET = new Set<string>(ALLOWED_SPDX_LICENSES);
+
+const BLOCKED_LICENSE_RES: readonly { label: string; re: RegExp }[] = [
+  { label: "CC-BY-NC-SA", re: /\bCC[\s-]?BY[\s-]?NC[\s-]?SA\b/i },
+  { label: "CC-BY-SA", re: /\bCC[\s-]?BY[\s-]?SA\b/i },
+  { label: "Llama-Community", re: /\bLlama[\s-]?Community\b/i },
+  { label: "LFM-Non-OSI", re: /\bLFM[\s-]?Non[\s-]?OSI\b/i },
+  { label: "Proprietary", re: /\bProprietary\b/i },
+  { label: "Non-Commercial", re: /\bNon[\s-]?Commercial\b/i },
+];
+
+const FORBIDDEN_IDENTIFIER_RES: readonly { label: string; re: RegExp }[] = [
+  { label: "DiffuCoder", re: /\bDiffuCoder\b/i },
+  { label: "Mercury 2", re: /\bMercury[\s_-]?2\b/i },
+  { label: "nuXmv", re: /\bnuXmv\b/i },
+  { label: "GUAVA", re: /\bGUAVA\b/i },
+  { label: "Meta Llama", re: /\bMeta[\s_-]?Llama\b/i },
+  { label: "LFM", re: /\bLFM(?:[\s_-]?\d|[\s_-]?Non[\s_-]?OSI)?\b/i },
+];
+
+/** Extracts `{ repo, revision, fileName }` from a commit-pinned Hugging Face resolve URL. */
+export function extractHfRepoAndRevision(
+  url: string,
+): { repo: string; revision: string; fileName: string } | null {
+  const m = HF_PINNED_URL_RE.exec(url.trim());
+  if (!m || !m[1] || !m[2] || !m[3]) return null;
+  return { repo: m[1], revision: m[2], fileName: m[3] };
+}
+
+/** Validates a single catalog entry's upstream commit SHA, file SHA-256, SPDX license, and denylist. */
+export function validateCatalogEntryPin(entry: CatalogPinCandidate): CatalogPinViolation[] {
+  const violations: CatalogPinViolation[] = [];
+  const id = entry.presetId || "<unknown>";
+
+  // 1. Upstream revision SHA (40-hex lowercase)
+  const rev = entry.upstreamRevision?.trim() ?? "";
+  if (!HEX40_RE.test(rev)) {
+    violations.push({
+      presetId: id,
+      code: "missing_or_invalid_revision_sha",
+      detail: `Entry "${id}" must declare a 40-hex lowercase upstreamRevision (got "${rev}").`,
+    });
+  }
+
+  // 2. Model URL commit pin & exact match with upstreamRevision
+  const parsedUrl = extractHfRepoAndRevision(entry.model.url);
+  if (!parsedUrl) {
+    violations.push({
+      presetId: id,
+      code: "url_not_commit_pinned",
+      detail: `Entry "${id}" model.url is not pinned to a 40-hex Hugging Face commit: ${entry.model.url}`,
+    });
+  } else if (HEX40_RE.test(rev) && parsedUrl.revision !== rev) {
+    violations.push({
+      presetId: id,
+      code: "revision_url_mismatch",
+      detail: `Entry "${id}" upstreamRevision (${rev}) does not match model.url commit (${parsedUrl.revision}).`,
+    });
+  }
+
+  // 3. Model SHA-256 & optional mmproj pin
+  if (!HEX64_RE.test(entry.model.sha256)) {
+    violations.push({
+      presetId: id,
+      code: "invalid_file_sha256",
+      detail: `Entry "${id}" model.sha256 is not a valid 64-hex lowercase SHA-256.`,
+    });
+  }
+  if (entry.model.mmproj) {
+    const parsedMm = extractHfRepoAndRevision(entry.model.mmproj.url);
+    if (!parsedMm) {
+      violations.push({
+        presetId: id,
+        code: "url_not_commit_pinned",
+        detail: `Entry "${id}" mmproj.url is not pinned to a 40-hex Hugging Face commit.`,
+      });
+    } else if (HEX40_RE.test(rev) && parsedMm.revision !== rev) {
+      violations.push({
+        presetId: id,
+        code: "mmproj_revision_mismatch",
+        detail: `Entry "${id}" mmproj.url commit (${parsedMm.revision}) does not match upstreamRevision (${rev}).`,
+      });
+    }
+    if (!HEX64_RE.test(entry.model.mmproj.sha256)) {
+      violations.push({
+        presetId: id,
+        code: "invalid_file_sha256",
+        detail: `Entry "${id}" mmproj.sha256 is not a valid 64-hex lowercase SHA-256.`,
+      });
+    }
+  }
+
+  // 4. SPDX license allowlist & denylist + opt-in BYO rule for NVIDIA Open Model License
+  const license = entry.spdxLicense?.trim() ?? "";
+  const blockedHit = BLOCKED_LICENSE_RES.find(({ re }) => re.test(license));
+  if (blockedHit) {
+    violations.push({
+      presetId: id,
+      code: "blocked_license",
+      detail: `Entry "${id}" uses hard-blocked license "${license}" (${blockedHit.label}).`,
+    });
+  } else if (!ALLOWED_ALL_SET.has(license)) {
+    violations.push({
+      presetId: id,
+      code: "disallowed_license",
+      detail: `Entry "${id}" spdxLicense "${license}" is not in allowed SPDX list (${ALLOWED_SPDX_LICENSES.join(", ")}).`,
+    });
+  } else if (!ALLOWED_DEFAULT_SET.has(license)) {
+    if (entry.optInByo !== true || entry.recommended === true) {
+      violations.push({
+        presetId: id,
+        code: "byo_license_not_opt_in",
+        detail: `Entry "${id}" uses "${license}" which is strictly opt-in BYO (requires optInByo: true and recommended: false).`,
+      });
+    }
+  }
+
+  // 5. Forbidden identifier & blocked-license text scan across entry metadata
+  const scanFields = [
+    entry.presetId,
+    entry.family,
+    entry.model.label,
+    entry.model.fileName,
+    entry.model.url,
+    entry.notes ?? "",
+  ];
+  const combined = scanFields.join(" ");
+  for (const { label, re } of FORBIDDEN_IDENTIFIER_RES) {
+    if (re.test(combined)) {
+      violations.push({
+        presetId: id,
+        code: "forbidden_identifier",
+        detail: `Entry "${id}" matches hard-blocked identifier "${label}".`,
+      });
+    }
+  }
+  for (const { label, re } of BLOCKED_LICENSE_RES) {
+    if (re.test(entry.notes ?? "")) {
+      violations.push({
+        presetId: id,
+        code: "blocked_license",
+        detail: `Entry "${id}" notes reference hard-blocked license "${label}".`,
+      });
+    }
+  }
+
+  return violations;
+}
+
+/** Audits every entry in a rolling model catalog and returns structured pin/SPDX violations. */
+export function auditRollingModelCatalog(
+  entries: readonly CatalogPinCandidate[],
+): CatalogPinAuditReport {
+  const violations: CatalogPinViolation[] = [];
+  let pinnedCount = 0;
+
+  for (const entry of entries) {
+    const entryViolations = validateCatalogEntryPin(entry);
+    if (entryViolations.length === 0) {
+      pinnedCount += 1;
+    } else {
+      violations.push(...entryViolations);
+    }
+  }
+
+  return {
+    ok: entries.length > 0 && violations.length === 0,
+    checkedEntries: entries.length,
+    pinnedCount,
+    violations,
+  };
+}
+
+/** Throws an Error listing every catalog pin/license violation if any entry fails. */
+export function assertCatalogPinsValid(entries: readonly CatalogPinCandidate[]): void {
+  const report = auditRollingModelCatalog(entries);
+  if (!report.ok) {
+    const lines = report.violations.map((v) => `[${v.code}] ${v.detail}`);
+    throw new Error(`Catalog pin & SPDX license verification failed:\n${lines.join("\n")}`);
+  }
+}
