@@ -351,7 +351,11 @@ void>`. The first hold reads `org.a11y.Status IsEnabled`; only if it is off does
   - identifiers of 4 characters or more in the change's lines that appear in the warning (at most 5 listed): **for**;
   - the warning's log category used in the change (`UE_LOG(LogShooter`): **for**;
   - times, from `gitLinesChanged` on the change's own lines (not the whole file) and the warning's log time:
-    - the lines were committed after the warning was logged: **against** ("that run couldn't have had it");
+    - the lines were committed after the warning was logged: **neutral** ("B's lines were committed 16:10, after
+      A was logged at 16:04; git can't tell when they were built, so this doesn't rule it out"). A commit's time
+      is when it was made, not when its lines went into a build: his order is edit, Live Coding or build, PIE
+      run, then commit, and a rebase or amend moves it later still (R75, amending this rule's first form,
+      **against**: "that run couldn't have had it");
     - they were committed before it, and the latest Unreal build log (`findLatestUnrealBuildLog`) shows a build
       between the two: **for** ("changed 15:50, built 16:01, warning 16:04");
     - committed before it, with no build seen in between: **neutral** ("it was there before the warning, but I
@@ -381,7 +385,7 @@ B  VS Code · Source/Shooter/MyActor.cpp:118-131 · main @ 3f2a91c · committed 
    + if (Ammo <= 0) { UE_LOG(LogShooter, Warning, …); return; }   (3 more lines)
 For      "Ammo" and "Fire" appear in both
 For      A's category LogShooter is logged in B
-Against  B's lines were committed at 16:10, after A was logged at 16:04
+Neutral  B's lines were committed 16:10, after A was logged at 16:04; git can't tell when they were built…
 [Clear both]
 ```
 

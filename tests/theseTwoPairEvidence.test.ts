@@ -209,11 +209,16 @@ describe("pairEvidence name rules", () => {
 });
 
 describe("pairEvidence time rules", () => {
-  it("against when the lines were committed after the warning", async () => {
-    const out = await pairEvidence(logMark("A"), changeMark("B"), deps(committed(at(16, 10))));
-    const line = out.find((l) => l.tag === "against" && l.text.includes("couldn't have had it"));
-    expect(line?.text).toContain(formatClock(at(16, 10)));
-    expect(line?.text).toContain(formatClock(WARNED));
+  it("neutral when the lines were committed after the warning: a commit's time is not when it was built (R75)", async () => {
+    const d = deps(committed(at(16, 10)), at(16, 1));
+    const out = await pairEvidence(logMark("A"), changeMark("B"), d);
+    expect(texts(out, "neutral")).toContain(
+      `B's lines were committed ${formatClock(at(16, 10))}, after A was logged at ${formatClock(WARNED)}; git can't tell when they were built, so this doesn't rule it out`,
+    );
+    // Nothing about the times speaks against it, and no build is claimed either way.
+    expect(out.filter((l) => l.tag === "against")).toEqual([]);
+    expect(out.some((l) => l.text.includes("couldn't have had it"))).toBe(false);
+    expect(d.latestBuildAt).not.toHaveBeenCalled();
   });
 
   it(

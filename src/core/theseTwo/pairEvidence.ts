@@ -249,10 +249,13 @@ async function roleTimeLines(
   const t = await changeTime({ ...change, anchor: change.anchor }, deps);
   if ("why" in t) return [{ tag: "neutral", text: `Can't check the times: ${t.why}` }];
   if (t.ms > loggedAt) {
+    // A commit's time is when it was made, not when its lines went into a build: he edits, builds
+    // (or Live Coding takes it), runs, and commits after, and a rebase or amend moves it later
+    // still. So a commit after the warning rules nothing out (R75).
     return [
       {
-        tag: "against",
-        text: `${change.label}'s lines were committed ${formatClock(t.ms)}, after ${warning.label} was logged at ${formatClock(loggedAt)}, so that run couldn't have had it`,
+        tag: "neutral",
+        text: `${change.label}'s lines were committed ${formatClock(t.ms)}, after ${warning.label} was logged at ${formatClock(loggedAt)}; git can't tell when they were built, so this doesn't rule it out`,
       },
     ];
   }
