@@ -434,12 +434,36 @@ describe("only the editor writes a lesson; only a practice writes an attempt", (
   it("no other source file names a writer of the store", async () => {
     // Each writer and the only files that may call it: the editor's calls (and, in a later
     // task, the settings window's own module), the practice run, and the two forgets.
+    // `deleteLesson` and `deleteAllLessons` are also the names of the settings bridge's
+    // methods (preload, its type, the page's panel); those ask main and never reach the store.
+    const SETTINGS_BRIDGE_FILES = [
+      "src/preload/settings.ts",
+      "src/renderer/src/settings/lessonsPanel.ts",
+      "src/shared/settings.ts",
+    ];
     const allowed: Record<StoreWriter, string[]> = {
-      addLesson: ["src/daemon/handlers/lessonsHandlers.ts"],
-      editLesson: ["src/daemon/handlers/lessonsHandlers.ts"],
-      deleteLesson: ["src/daemon/handlers/lessonsHandlers.ts"],
-      resetLessonProgress: ["src/daemon/handlers/lessonsHandlers.ts"],
-      deleteAllLessons: ["src/daemon/handlers/lessonsHandlers.ts"],
+      addLesson: [
+        "src/daemon/handlers/lessonsHandlers.ts",
+        "src/main/settingsHandlers/lessonsIpc.ts",
+      ],
+      editLesson: [
+        "src/daemon/handlers/lessonsHandlers.ts",
+        "src/main/settingsHandlers/lessonsIpc.ts",
+      ],
+      deleteLesson: [
+        "src/daemon/handlers/lessonsHandlers.ts",
+        "src/main/settingsHandlers/lessonsIpc.ts",
+        ...SETTINGS_BRIDGE_FILES,
+      ],
+      resetLessonProgress: [
+        "src/daemon/handlers/lessonsHandlers.ts",
+        "src/main/settingsHandlers/lessonsIpc.ts",
+      ],
+      deleteAllLessons: [
+        "src/daemon/handlers/lessonsHandlers.ts",
+        "src/main/settingsHandlers/lessonsIpc.ts",
+        ...SETTINGS_BRIDGE_FILES,
+      ],
       recordAttempt: ["src/core/practiceRun.ts"],
       forgetLessonAttemptsSince: [
         "src/daemon/handlers/companionHandlers.ts",

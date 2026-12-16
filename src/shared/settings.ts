@@ -25,6 +25,8 @@ import type {
 } from "../core/openaiBackend.ts";
 import type { QrMatrix } from "../core/qrCode.ts";
 import type { ShownTrace } from "../core/trace.ts";
+import type { Lesson } from "../core/lessonTypes.ts";
+import type { LessonDraft } from "../core/lessons.ts";
 import type { VocabularyEntry } from "../core/vocabulary.ts";
 import type { VocabularyCandidate } from "../core/vocabularyGuards.ts";
 import type { DailyRitualsConfig, ScrapbookEntry } from "../core/dailyRituals.ts";
@@ -1178,6 +1180,20 @@ export interface SettingsBridge {
   forgetVocabulary(id: string): Promise<SettingsView>;
   /** Her saying a taught word (Listen), as a WAV data address; null when no voice is loaded. */
   sayVocabulary(id: string): Promise<string | null>;
+  /** The saved lessons, newest last. */
+  listLessons(): Promise<Lesson[]>;
+  /** Stores a lesson he reviewed (an edit when `id` is given); refuses with the reason. */
+  saveLesson(draft: LessonDraft, id?: string): Promise<Lesson[]>;
+  /** Each asks him once, and changes nothing on a no. Return the lessons as they now stand. */
+  deleteLesson(id: string): Promise<Lesson[]>;
+  resetLesson(id: string): Promise<Lesson[]>;
+  deleteAllLessons(): Promise<Lesson[]>;
+  /** Starts a practice; when it did not start, says why. */
+  practiseLesson(
+    id: string,
+  ): Promise<{ started: true; attemptNumber: number } | { started: false; reason: string }>;
+  /** The system folder picker; null when he cancels. */
+  pickLessonFolder(): Promise<string | null>;
   /** Switches to (and triggers download/load of) a brain tier from the onboarding wizard. */
   downloadBrain(tier: string): Promise<SettingsView>;
   /** The user's yes to fetching the recall model from Hugging Face; starts the download. */

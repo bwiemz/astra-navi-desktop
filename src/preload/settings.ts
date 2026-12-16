@@ -6,6 +6,8 @@ import type { OpenAiProbeResult } from "../core/openaiBackend.ts";
 import type { QrMatrix } from "../core/qrCode.ts";
 import type { SkillIndexEntry } from "../core/skillMdLoader.ts";
 import type { ShownTrace } from "../core/trace.ts";
+import type { Lesson } from "../core/lessonTypes.ts";
+import type { LessonDraft } from "../core/lessons.ts";
 import type { VocabularyCandidate } from "../core/vocabularyGuards.ts";
 import type { DoctorReport } from "../core/doctorFix.ts";
 import type {
@@ -290,6 +292,19 @@ const bridge: SettingsBridge = {
     ipcRenderer.invoke("settings:vocabulary-forget", id) as Promise<SettingsView>,
   sayVocabulary: (id: string) =>
     ipcRenderer.invoke("settings:say-word", id) as Promise<string | null>,
+  listLessons: () => ipcRenderer.invoke("settings:lessons-list") as Promise<Lesson[]>,
+  saveLesson: (draft: LessonDraft, id?: string) =>
+    ipcRenderer.invoke("settings:lesson-save", draft, id) as Promise<Lesson[]>,
+  deleteLesson: (id: string) =>
+    ipcRenderer.invoke("settings:lesson-delete", id) as Promise<Lesson[]>,
+  resetLesson: (id: string) => ipcRenderer.invoke("settings:lesson-reset", id) as Promise<Lesson[]>,
+  deleteAllLessons: () => ipcRenderer.invoke("settings:lessons-delete-all") as Promise<Lesson[]>,
+  practiseLesson: (id: string) =>
+    ipcRenderer.invoke("settings:lesson-practise", id) as ReturnType<
+      SettingsBridge["practiseLesson"]
+    >,
+  pickLessonFolder: () =>
+    ipcRenderer.invoke("settings:lesson-pick-folder") as Promise<string | null>,
   downloadBrain: (tier: string) =>
     ipcRenderer.invoke("settings:download-brain", tier) as Promise<SettingsView>,
   allowRecallModel: () =>

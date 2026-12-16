@@ -138,6 +138,7 @@ import { registerDreamingIpc } from "./settingsHandlers/dreamingIpc.ts";
 import { registerEvolutionSettingsIpc } from "./settingsHandlers/evolutionSettingsIpc.ts";
 import { registerMissionRecoveryIpc } from "./settingsHandlers/missionRecoveryIpc.ts";
 import { registerSecurityGrantsIpc } from "./settingsHandlers/securityGrantsIpc.ts";
+import { registerLessonsIpc } from "./settingsHandlers/lessonsIpc.ts";
 import { registerVocabularyIpc } from "./settingsHandlers/vocabularyIpc.ts";
 import {
   applyExpressiveGpuTtsPatch,
@@ -2461,6 +2462,13 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       settingsView,
       attachedClient: deps.attachedClient,
       sayWord: deps.sayWord,
+    });
+
+    registerLessonsIpc({
+      ...deps,
+      assertSettingsWindow,
+      assertDataUnlocked,
+      getSettingsWindow: () => settingsWindow,
     });
 
     registerCompanionSoulIpc({
