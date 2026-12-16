@@ -359,6 +359,7 @@ export const TOOLS = {
   readWebPage: "read_web_page",
   remember: "remember",
   saveTask: "save_task",
+  lessonPractice: "lesson_practice",
   recall: "recall",
   forget: "forget",
   findApps: "find_apps",
@@ -443,6 +444,8 @@ const ALWAYS_ALLOWED: ReadonlySet<string> = new Set([
   TOOLS.searchConnectors,
   // It puts one question of its own, with every exact action, and saves only on his yes.
   TOOLS.saveTask,
+  // It starts only a lesson his own words name; the coach it drives only looks and points.
+  TOOLS.lessonPractice,
 ]);
 /** Tools that never change anything, whatever they are given. */
 const ONLY_LOOKS: ReadonlySet<string> = new Set([

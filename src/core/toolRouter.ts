@@ -293,6 +293,14 @@ export const HINTS: Readonly<Record<string, Hint>> = {
     // 400 tokens of a 16k window. The one-turn flag after her own offer covers "yes".
     sayings: [],
   },
+  [TOOLS.lessonPractice]: {
+    words: /\b(?:practi[sc]e|practi[sc]ing|lessons?)\b|練習|レッスン|练习|课程/i,
+    sayings: [
+      "let's practise the export lesson",
+      "I want to practice a lesson",
+      "start my lesson on exporting",
+    ],
+  },
   [TOOLS.remote]: {
     words:
       /\b(?:server|servers|nas|proxmox|vm|vms|container|containers|docker|ssh|other machine|homelab|node|cluster|zfs|pool)\b|サーバー|服务器|虚拟机|容器/i,

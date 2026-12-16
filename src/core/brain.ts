@@ -301,6 +301,7 @@ import type { NoticeWatch } from "./notices.ts";
 import type { PhoneCameraTransport } from "./phone.ts";
 import { createPhoneTools } from "./phoneTools.ts";
 import { createKnowledgeTools } from "./knowledgeTools.ts";
+import { createLessonTools, type LessonServices } from "./lessonTools.ts";
 import { createShipTools, type ShipServices } from "./shipTools.ts";
 import type { McpHub } from "./mcpClient.ts";
 import { createMcpTools, MAX_EXPOSED_MCP_TOOLS } from "./mcpTools.ts";
@@ -377,6 +378,8 @@ export interface BrainDeps {
   desktop?: DesktopServices;
   /** Reminders, background jobs and the Deck Log. Without these she has only her basic tools. */
   ship?: ShipServices;
+  /** Her practice lessons: the `lesson_practice` tool is offered when these are given. */
+  lessons?: LessonServices;
   /** Her hands inside other programs. */
   hands?: HandsServices;
   /**
@@ -3930,6 +3933,7 @@ export class Brain {
                       repairControl: () => this.toRepairs((sink) => sink.control ?? null),
                     })
                   : {}),
+                ...(deps.lessons ? createLessonTools(host, deps.lessons) : {}),
                 ...createRlmPythonReplTools(host, {
                   ...(this.exclusionPolicy ? { exclusionPolicy: this.exclusionPolicy } : {}),
                   ...(deps.rlm ?? {}),

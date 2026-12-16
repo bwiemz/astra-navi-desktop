@@ -3855,6 +3855,10 @@ export class AstraDaemon {
       },
       emit: (ev) => this.emitBrainEvent(ev),
       presence: daemonWorkPresence(this.uiBridge, () => this.ipcServer, this.config),
+      lessons: {
+        practice: () => this.getPracticeRuns(),
+        lessons: () => this.getLessons(),
+      },
       ship:
         this.reminders && this.missions
           ? {
