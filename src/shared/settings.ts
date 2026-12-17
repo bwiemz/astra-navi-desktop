@@ -42,6 +42,11 @@ import type {
 import type { OnboardingShippingBridge } from "./v61OnboardingShippingIpc.ts";
 import type { ComputeAudioBridge } from "./v62ComputeAudioIpc.ts";
 import type {
+  Dreaming3CompartmentsBridge,
+  PluginsFormalVerificationBridge,
+  SmartHomeMatterBridge,
+} from "./v62SmartHomeDreamingIpc.ts";
+import type {
   CallHushingState,
   ExpressiveGpuTtsEngine,
   ExpressiveGpuTtsMode,
@@ -1703,6 +1708,12 @@ export interface SettingsBridge {
   onboardingShipping?: OnboardingShippingBridge;
   /** Roadmap v6.2 Track 1: 0-VRAM NPU/CPU Sentinel Kill Switch, Blackwell sm_120a quant policy & 3-Tier Audio/BYO consent. */
   computeAudio?: ComputeAudioBridge;
+  /** Roadmap v6.2 Track 2: Pure-Node Matter 1.4 controller (+ experimental 1.5.1 RAM-only cameras). */
+  smartHomeMatter?: SmartHomeMatterBridge;
+  /** Roadmap v6.2 Track 2: Opt-in Dreaming 3.0 DurableUn skills/style compartments & BF16->INT4 audit verdict. */
+  dreaming3?: Dreaming3CompartmentsBridge;
+  /** Roadmap v6.2 Track 2: Plugins formal verification badges (Quint + Verus + Z3 + Ed25519). */
+  pluginsFormalVerification?: PluginsFormalVerificationBridge;
 }
 
 export type PosturePresetId = "companion" | "desktop-helper" | "full-ship-ai";

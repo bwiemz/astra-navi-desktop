@@ -122,6 +122,7 @@ import type {
 } from "../core/erasureCascade.ts";
 import type { MemoryOsStore } from "../core/memoryOs.ts";
 import { registerMemoryOsPrivacyIpc } from "./settingsHandlers/memoryOsPrivacyIpc.ts";
+import { registerSmartHomeDreamingIpc } from "./settingsHandlers/smartHomeDreamingIpc.ts";
 import { registerOnboardingShippingIpc } from "./settingsHandlers/onboardingShippingIpc.ts";
 import { registerComputeAudioIpc } from "./settingsHandlers/computeAudioIpc.ts";
 import { registerMissionRecoveryIpc } from "./settingsHandlers/missionRecoveryIpc.ts";
@@ -1761,6 +1762,21 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       ...(deps.listDaemonErasureReceipts
         ? { listDaemonErasureReceipts: deps.listDaemonErasureReceipts }
         : {}),
+    });
+
+    registerSmartHomeDreamingIpc({
+      config,
+      assertSettingsWindow,
+      assertDataUnlocked,
+      getDataDir: () => deps.dataDir?.() || dataDir(),
+      getEncryptedStore: () => deps.encryptedStore?.() ?? null,
+      getMemoryOs: () => deps.memoryOs?.() ?? null,
+      getMemoryStore: () => deps.memoryStore?.() ?? null,
+      getErasureReceiptStore: () => deps.erasureReceiptStore?.() ?? null,
+      ...(deps.executeDaemonErasureCascade
+        ? { executeDaemonErasureCascade: deps.executeDaemonErasureCascade }
+        : {}),
+      attachedClient: deps.attachedClient,
     });
 
     registerOnboardingShippingIpc({

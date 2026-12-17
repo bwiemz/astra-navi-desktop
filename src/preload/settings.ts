@@ -161,6 +161,11 @@ import type {
 } from "../shared/v6MountedIpc.ts";
 import type { OnboardingShippingBridge } from "../shared/v61OnboardingShippingIpc.ts";
 import type { ComputeAudioBridge } from "../shared/v62ComputeAudioIpc.ts";
+import type {
+  Dreaming3CompartmentsBridge,
+  PluginsFormalVerificationBridge,
+  SmartHomeMatterBridge,
+} from "../shared/v62SmartHomeDreamingIpc.ts";
 
 const bridge: SettingsBridge = {
   load: () => ipcRenderer.invoke("settings:load") as Promise<SettingsView>,
@@ -1135,6 +1140,72 @@ const bridge: SettingsBridge = {
     selectAudioTier: (req) =>
       ipcRenderer.invoke("settings:compute-audio-select-tier", req) as ReturnType<
         ComputeAudioBridge["selectAudioTier"]
+      >,
+  },
+  smartHomeMatter: {
+    status: () =>
+      ipcRenderer.invoke("settings:matter-status") as ReturnType<
+        SmartHomeMatterBridge["status"]
+      >,
+    commissionWithCode: (req) =>
+      ipcRenderer.invoke("settings:matter-commission", req) as ReturnType<
+        SmartHomeMatterBridge["commissionWithCode"]
+      >,
+    readCluster: (req) =>
+      ipcRenderer.invoke("settings:matter-read", req) as ReturnType<
+        SmartHomeMatterBridge["readCluster"]
+      >,
+    invokeCommand: (req) =>
+      ipcRenderer.invoke("settings:matter-invoke", req) as ReturnType<
+        SmartHomeMatterBridge["invokeCommand"]
+      >,
+    removeDevice: (nodeId) =>
+      ipcRenderer.invoke("settings:matter-remove", { nodeId }) as ReturnType<
+        SmartHomeMatterBridge["removeDevice"]
+      >,
+    setExperimentalCameras: (input) =>
+      ipcRenderer.invoke("settings:matter-set-experimental-cameras", input) as ReturnType<
+        SmartHomeMatterBridge["setExperimentalCameras"]
+      >,
+    signalExperimentalCameraWebRtc: (req) =>
+      ipcRenderer.invoke("settings:matter-signal-camera-webrtc", req) as ReturnType<
+        SmartHomeMatterBridge["signalExperimentalCameraWebRtc"]
+      >,
+  },
+  dreaming3: {
+    status: () =>
+      ipcRenderer.invoke("settings:dreaming3-status") as ReturnType<
+        Dreaming3CompartmentsBridge["status"]
+      >,
+    probeEnv: () =>
+      ipcRenderer.invoke("settings:dreaming3-probe-env") as ReturnType<
+        Dreaming3CompartmentsBridge["probeEnv"]
+      >,
+    setEnabled: (req) =>
+      ipcRenderer.invoke("settings:dreaming3-set-enabled", req) as ReturnType<
+        Dreaming3CompartmentsBridge["setEnabled"]
+      >,
+    admitRecord: (candidate) =>
+      ipcRenderer.invoke("settings:dreaming3-admit-record", candidate) as ReturnType<
+        Dreaming3CompartmentsBridge["admitRecord"]
+      >,
+    retrainCompartment: (req) =>
+      ipcRenderer.invoke("settings:dreaming3-retrain", req) as ReturnType<
+        Dreaming3CompartmentsBridge["retrainCompartment"]
+      >,
+    wipeCompartment: (req) =>
+      ipcRenderer.invoke("settings:dreaming3-wipe", req) as ReturnType<
+        Dreaming3CompartmentsBridge["wipeCompartment"]
+      >,
+    recordAuditReceipt: (receipt) =>
+      ipcRenderer.invoke("settings:dreaming3-record-audit-receipt", receipt) as ReturnType<
+        Dreaming3CompartmentsBridge["recordAuditReceipt"]
+      >,
+  },
+  pluginsFormalVerification: {
+    status: () =>
+      ipcRenderer.invoke("settings:plugins-formal-status") as ReturnType<
+        PluginsFormalVerificationBridge["status"]
       >,
   },
 };

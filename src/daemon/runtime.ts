@@ -4014,6 +4014,7 @@ export class AstraDaemon {
     this.orders?.dispose();
     this.noticeWatch?.dispose();
     this.agendaWatch?.stop();
+    await this.v5Handlers.roomProtocols.dispose().catch(() => undefined);
     await this.v5Handlers.reachyMini.dispose().catch(() => undefined);
     void this.sight?.rest();
 

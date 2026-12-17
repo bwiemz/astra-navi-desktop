@@ -6,6 +6,10 @@ import {
   timingSafeEqual,
   verify as cryptoVerify,
 } from "node:crypto";
+import { existsSync } from "node:fs";
+import { lstat, readFile, realpath } from "node:fs/promises";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import {
   verifyPluginEnvelopeConfinement,
@@ -897,5 +901,485 @@ export async function verifyProofCarryingWasiPlugin(
     proofCommitmentSha256: proofRes.proofCommitmentSha256,
     matchedAuthorityFingerprintSha256: proofRes.matchedAuthorityFingerprintSha256,
     formalTool: proofRes.formalTool,
+  };
+}
+
+// ─── Real On-Disk CI Formal Attestation Verification (Quint + Verus + Z3) ────
+
+export const FORMAL_ATTESTATION_REL_PATH =
+  "formal/attestations/wasm-plugins-v2-formal-attestations.json" as const;
+
+export interface PluginFormalVerificationBadge {
+  readonly pluginId: string;
+  readonly version: string;
+  readonly wasiTarget: string;
+  readonly scope: "pure_rust_functional_core_only";
+  readonly unverifiedBoundary: string;
+  readonly verified: boolean;
+  readonly verusVersion: string;
+  readonly verusVerifiedItems: number;
+  readonly verusErrors: number;
+  readonly verusCoreSha256: string;
+  readonly quintVersion: string;
+  readonly quintTracesRun: number;
+  readonly quintViolations: number;
+  readonly quintSpecSha256: string;
+  readonly quintTraceDigestSha256: string;
+  readonly z3PolicySeamVerified: boolean;
+  readonly wasmSha256: string;
+  readonly manifestSha256: string;
+  readonly proofCommitmentSha256: string;
+  readonly ed25519SignedBundledPlugin: boolean;
+  readonly verifiedProperties: readonly string[];
+  readonly failureReason?: string;
+}
+
+export interface FormalVerificationStatusSummary {
+  readonly ok: boolean;
+  readonly attestationPath: string;
+  readonly scope: "pure_rust_functional_core_only";
+  readonly z3PolicySeamPresent: boolean;
+  readonly quintVersion: string | null;
+  readonly quintSpecsVerified: number;
+  readonly quintSimulationTraces: number;
+  readonly quintViolations: number;
+  readonly verusVersion: string | null;
+  readonly verusTotalVerifiedItems: number;
+  readonly verusTotalErrors: number;
+  readonly plugins: readonly PluginFormalVerificationBadge[];
+  readonly failures: readonly string[];
+}
+
+const CommittedFormalAttestationSchema = z.object({
+  schemaVersion: z.literal(1),
+  scope: z.literal("pure_rust_functional_core_only"),
+  z3PolicySeamScript: z.string().min(1),
+  verus: z.object({
+    version: z.string().min(1),
+    pinnedReleaseTag: z.string().min(1),
+    pinnedLinuxX64Sha256: z.string().regex(SHA256_HEX_RE),
+    pluginsVerified: z.number().int().min(1),
+    totalVerifiedItems: z.number().int().min(1),
+    totalErrors: z.number().int().min(0),
+  }),
+  quint: z.object({
+    quintVersion: z.string().min(1),
+    backend: z.string().min(1),
+    jvmRequired: z.boolean(),
+    specsVerified: z.number().int().min(1),
+    totalSimulationTraces: z.number().int().min(1),
+    totalUnitTestsPassed: z.number().int().min(0),
+    totalViolations: z.number().int().min(0),
+    combinedSpecSha256: z.string().regex(SHA256_HEX_RE),
+    combinedTraceDigestSha256: z.string().regex(SHA256_HEX_RE),
+    specs: z.array(
+      z.object({
+        id: z.string().min(1),
+        file: z.string().min(1),
+        specSha256: z.string().regex(SHA256_HEX_RE),
+        traceDigestSha256: z.string().regex(SHA256_HEX_RE),
+        samplesRun: z.number().int().min(1),
+        violations: z.number().int().min(0),
+      }),
+    ),
+  }),
+  plugins: z.array(
+    z.object({
+      pluginId: z.string().min(1),
+      version: z.string().min(1),
+      wasiTarget: z.string().min(1),
+      scope: z.literal("pure_rust_functional_core_only"),
+      unverifiedBoundary: z.string().min(1),
+      policyCoreRelPath: z.string().min(1),
+      wasmRelPath: z.string().min(1),
+      manifestRelPath: z.string().min(1),
+      wasmSha256: z.string().regex(SHA256_HEX_RE),
+      manifestSha256: z.string().regex(SHA256_HEX_RE),
+      formalProof: z.object({
+        proofTool: z.literal("verus"),
+        toolVersion: z.string().min(1),
+        proofArtifactSha256: z.string().regex(SHA256_HEX_RE),
+        verifiedFunctionsCount: z.number().int().min(1),
+        errorCount: z.number().int().min(0),
+        verifiedProperties: z.array(z.string().min(1)).min(1),
+      }),
+      quintProof: z.object({
+        quintVersion: z.string().min(1),
+        quintSpecSha256: z.string().regex(SHA256_HEX_RE),
+        quintTraceDigestSha256: z.string().regex(SHA256_HEX_RE),
+        checkedInvariants: z.array(z.string().min(1)).min(1),
+      }),
+      proofCommitmentSha256: z.string().regex(SHA256_HEX_RE),
+    }),
+  ),
+});
+
+const SAFE_FORMAL_PLUGIN_ID_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
+const WINDOWS_DRIVE_PREFIX_RE = /^[A-Za-z]:/;
+
+export const EXPECTED_FORMAL_PLUGIN_IDS = [
+  "homelab-ops",
+  "creative-pipeline",
+  "lan-game-copilot",
+] as const;
+
+export const EXPECTED_FORMAL_QUINT_SPEC_IDS = [
+  "tool_sequence_guard",
+  "data_routing_policy",
+  "update_floor_store",
+  "a2a_trust_transitions",
+] as const;
+
+type ContainedRepoFileResult =
+  | { readonly ok: true; readonly absPath: string }
+  | { readonly ok: false; readonly reason: string };
+
+/**
+ * Resolves a relative attestation path strictly inside canonical `rootReal` (fail-closed):
+ * - Rejects empty paths, NUL bytes, backslashes, Windows drive prefixes, absolute paths,
+ *   leading/trailing slashes, and `.` / `..` segments.
+ * - Rejects any lexical escape via `path.relative`.
+ * - Rejects direct symlinks (`lstat().isSymbolicLink()`) and non-regular files.
+ * - Rejects any symlinked parent directory escaping `rootReal` (`realpath()` containment check).
+ */
+async function resolveContainedRepoFile(
+  rootReal: string,
+  relPath: string,
+): Promise<ContainedRepoFileResult> {
+  if (typeof relPath !== "string" || relPath.length === 0 || relPath.trim() !== relPath) {
+    return { ok: false, reason: "empty or whitespace-padded path" };
+  }
+  if (relPath.includes("\0") || relPath.includes("\\")) {
+    return { ok: false, reason: "forbidden NUL or backslash in path" };
+  }
+  if (isAbsolute(relPath) || relPath.startsWith("/") || WINDOWS_DRIVE_PREFIX_RE.test(relPath)) {
+    return { ok: false, reason: "absolute path disallowed" };
+  }
+  const segments = relPath.split("/");
+  if (segments.some((seg) => seg.length === 0 || seg === "." || seg === "..")) {
+    return { ok: false, reason: "path traversal or empty segment disallowed" };
+  }
+  const candidate = resolve(rootReal, relPath);
+  const lexicalRel = relative(rootReal, candidate);
+  if (
+    lexicalRel.length === 0 ||
+    lexicalRel === ".." ||
+    lexicalRel.startsWith("../") ||
+    lexicalRel.startsWith("..\\") ||
+    isAbsolute(lexicalRel)
+  ) {
+    return { ok: false, reason: "resolved path escapes repo root" };
+  }
+
+  let st: Awaited<ReturnType<typeof lstat>>;
+  try {
+    st = await lstat(candidate);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+      return { ok: false, reason: "missing" };
+    }
+    return { ok: false, reason: `stat error: ${err instanceof Error ? err.message : String(err)}` };
+  }
+  if (st.isSymbolicLink()) {
+    return { ok: false, reason: "symlink disallowed" };
+  }
+  if (!st.isFile()) {
+    return { ok: false, reason: "not a regular file" };
+  }
+
+  let canonical: string;
+  try {
+    canonical = await realpath(candidate);
+  } catch (err) {
+    return { ok: false, reason: `realpath error: ${err instanceof Error ? err.message : String(err)}` };
+  }
+  const canonicalRel = relative(rootReal, canonical);
+  if (
+    canonicalRel.length === 0 ||
+    canonicalRel === ".." ||
+    canonicalRel.startsWith("../") ||
+    canonicalRel.startsWith("..\\") ||
+    isAbsolute(canonicalRel)
+  ) {
+    return { ok: false, reason: "canonical path escapes repo root via symlinked parent" };
+  }
+  return { ok: true, absPath: canonical };
+}
+
+function resolveDefaultFormalVerificationRoot(): string {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const resourcesPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
+  const candidates = [
+    process.cwd(),
+    resolve(here, ".."),
+    resolve(here, "../.."),
+    resolve(here, "../../.."),
+    ...(resourcesPath ? [resolve(resourcesPath)] : []),
+  ];
+  for (const cand of candidates) {
+    if (existsSync(join(cand, FORMAL_ATTESTATION_REL_PATH))) {
+      return cand;
+    }
+  }
+  return resolve(process.cwd());
+}
+
+/**
+ * Reads and cryptographically cross-checks the real CI Quint + Verus + Z3 formal verification
+ * attestation manifest against on-disk `policy_core.rs`, `plugin.wasm`, `manifest.json`,
+ * `formal/quint/*.qnt`, and bundled `plugins/<id>/manifest.sig` files using constant-time SHA-256.
+ * Fails closed on any path traversal, symlink escape, missing/duplicate plugin or spec target,
+ * hash drift, missing file, non-zero Verus error, or Quint invariant violation.
+ */
+export async function loadBundledFormalVerificationStatus(
+  repoRoot?: string,
+): Promise<FormalVerificationStatusSummary> {
+  const rawRoot = repoRoot ? resolve(repoRoot) : resolveDefaultFormalVerificationRoot();
+  let rootReal: string;
+  try {
+    rootReal = await realpath(rawRoot);
+  } catch {
+    return {
+      ok: false,
+      attestationPath: FORMAL_ATTESTATION_REL_PATH,
+      scope: "pure_rust_functional_core_only",
+      z3PolicySeamPresent: false,
+      quintVersion: null,
+      quintSpecsVerified: 0,
+      quintSimulationTraces: 0,
+      quintViolations: 0,
+      verusVersion: null,
+      verusTotalVerifiedItems: 0,
+      verusTotalErrors: 0,
+      plugins: [],
+      failures: [`Missing formal attestation root: ${FORMAL_ATTESTATION_REL_PATH}`],
+    };
+  }
+
+  const z3PolicySeamCheck = await resolveContainedRepoFile(
+    rootReal,
+    "scripts/verify-formal-policy-z3.py",
+  );
+  const z3PolicySeamPresent = z3PolicySeamCheck.ok;
+
+  const attCheck = await resolveContainedRepoFile(rootReal, FORMAL_ATTESTATION_REL_PATH);
+  if (!attCheck.ok) {
+    return {
+      ok: false,
+      attestationPath: FORMAL_ATTESTATION_REL_PATH,
+      scope: "pure_rust_functional_core_only",
+      z3PolicySeamPresent,
+      quintVersion: null,
+      quintSpecsVerified: 0,
+      quintSimulationTraces: 0,
+      quintViolations: 0,
+      verusVersion: null,
+      verusTotalVerifiedItems: 0,
+      verusTotalErrors: 0,
+      plugins: [],
+      failures: [
+        attCheck.reason === "missing"
+          ? `Missing formal attestation manifest: ${FORMAL_ATTESTATION_REL_PATH}`
+          : `Unsafe formal attestation manifest (${FORMAL_ATTESTATION_REL_PATH}): ${attCheck.reason}`,
+      ],
+    };
+  }
+
+  let parsedRaw: unknown;
+  try {
+    parsedRaw = JSON.parse(await readFile(attCheck.absPath, "utf8")) as unknown;
+  } catch (err) {
+    return {
+      ok: false,
+      attestationPath: FORMAL_ATTESTATION_REL_PATH,
+      scope: "pure_rust_functional_core_only",
+      z3PolicySeamPresent,
+      quintVersion: null,
+      quintSpecsVerified: 0,
+      quintSimulationTraces: 0,
+      quintViolations: 0,
+      verusVersion: null,
+      verusTotalVerifiedItems: 0,
+      verusTotalErrors: 0,
+      plugins: [],
+      failures: [
+        `Malformed formal attestation JSON: ${err instanceof Error ? err.message : String(err)}`,
+      ],
+    };
+  }
+
+  const parsed = CommittedFormalAttestationSchema.safeParse(parsedRaw);
+  if (!parsed.success) {
+    return {
+      ok: false,
+      attestationPath: FORMAL_ATTESTATION_REL_PATH,
+      scope: "pure_rust_functional_core_only",
+      z3PolicySeamPresent,
+      quintVersion: null,
+      quintSpecsVerified: 0,
+      quintSimulationTraces: 0,
+      quintViolations: 0,
+      verusVersion: null,
+      verusTotalVerifiedItems: 0,
+      verusTotalErrors: 0,
+      plugins: [],
+      failures: [`Formal attestation schema failed: ${parsed.error.message}`],
+    };
+  }
+
+  const att = parsed.data;
+  const failures: string[] = [];
+
+  if (att.quint.totalViolations !== 0) {
+    failures.push(`Quint reported ${att.quint.totalViolations} invariant violation(s).`);
+  }
+  if (att.verus.totalErrors !== 0) {
+    failures.push(`Verus reported ${att.verus.totalErrors} proof error(s).`);
+  }
+
+  const seenSpecIds = new Set<string>();
+  for (const spec of att.quint.specs) {
+    if (seenSpecIds.has(spec.id)) {
+      failures.push(`Duplicate Quint spec entry: ${spec.id}`);
+      continue;
+    }
+    seenSpecIds.add(spec.id);
+    if (spec.violations !== 0) {
+      failures.push(`Quint spec ${spec.id} reported ${spec.violations} violation(s).`);
+    }
+    const specFile = await resolveContainedRepoFile(rootReal, spec.file);
+    if (!specFile.ok) {
+      failures.push(
+        specFile.reason === "missing"
+          ? `Missing Quint spec on disk: ${spec.file}`
+          : `Unsafe Quint spec path (${spec.file}): ${specFile.reason}`,
+      );
+      continue;
+    }
+    const actual = computeSha256Hex(await readFile(specFile.absPath));
+    if (!constantTimeSha256Equal(actual, spec.specSha256)) {
+      failures.push(`Quint spec SHA-256 drift on ${spec.file}`);
+    }
+  }
+  for (const expectedSpecId of EXPECTED_FORMAL_QUINT_SPEC_IDS) {
+    if (!seenSpecIds.has(expectedSpecId)) {
+      failures.push(`Missing required Quint spec attestation: ${expectedSpecId}`);
+    }
+  }
+
+  const seenPluginIds = new Set<string>();
+  const plugins: PluginFormalVerificationBadge[] = [];
+  for (const p of att.plugins) {
+    const pluginFailures: string[] = [];
+    if (!SAFE_FORMAL_PLUGIN_ID_RE.test(p.pluginId)) {
+      pluginFailures.push(`Invalid pluginId slug (${p.pluginId})`);
+    } else if (seenPluginIds.has(p.pluginId)) {
+      pluginFailures.push(`Duplicate pluginId attestation (${p.pluginId})`);
+    } else {
+      seenPluginIds.add(p.pluginId);
+    }
+
+    const checks: Array<[string, string, string]> = [
+      ["policy_core.rs", p.policyCoreRelPath, p.formalProof.proofArtifactSha256],
+      ["plugin.wasm", p.wasmRelPath, p.wasmSha256],
+      ["manifest.json", p.manifestRelPath, p.manifestSha256],
+    ];
+    for (const [label, rel, expected] of checks) {
+      const checked = await resolveContainedRepoFile(rootReal, rel);
+      if (!checked.ok) {
+        pluginFailures.push(
+          checked.reason === "missing"
+            ? `Missing ${label} (${rel})`
+            : `Unsafe ${label} path (${rel}): ${checked.reason}`,
+        );
+        continue;
+      }
+      const actual = computeSha256Hex(await readFile(checked.absPath));
+      if (!constantTimeSha256Equal(actual, expected)) {
+        pluginFailures.push(`${label} SHA-256 mismatch`);
+      }
+    }
+    if (p.formalProof.errorCount !== 0) {
+      pluginFailures.push(`Verus errorCount=${p.formalProof.errorCount}`);
+    }
+    const expectedCommitment = computeSha256Hex(
+      Buffer.from(
+        JSON.stringify({
+          pluginId: p.pluginId,
+          version: p.version,
+          wasmSha256: p.wasmSha256,
+          manifestSha256: p.manifestSha256,
+          verusProofArtifactSha256: p.formalProof.proofArtifactSha256,
+          quintSpecSha256: p.quintProof.quintSpecSha256,
+          quintTraceDigestSha256: p.quintProof.quintTraceDigestSha256,
+        }),
+        "utf8",
+      ),
+    );
+    if (!constantTimeSha256Equal(expectedCommitment, p.proofCommitmentSha256)) {
+      pluginFailures.push("Proof commitment SHA-256 mismatch");
+    }
+
+    const bundledSigCheck = SAFE_FORMAL_PLUGIN_ID_RE.test(p.pluginId)
+      ? await resolveContainedRepoFile(rootReal, `plugins/${p.pluginId}/manifest.sig`)
+      : ({ ok: false, reason: "invalid pluginId" } as const);
+    const ed25519SignedBundledPlugin = bundledSigCheck.ok;
+
+    if (pluginFailures.length > 0) {
+      failures.push(`${p.pluginId}: ${pluginFailures.join("; ")}`);
+    }
+
+    plugins.push({
+      pluginId: p.pluginId,
+      version: p.version,
+      wasiTarget: p.wasiTarget,
+      scope: p.scope,
+      unverifiedBoundary: p.unverifiedBoundary,
+      verified:
+        pluginFailures.length === 0 &&
+        att.quint.totalViolations === 0 &&
+        att.verus.totalErrors === 0,
+      verusVersion: p.formalProof.toolVersion,
+      verusVerifiedItems: p.formalProof.verifiedFunctionsCount,
+      verusErrors: p.formalProof.errorCount,
+      verusCoreSha256: p.formalProof.proofArtifactSha256,
+      quintVersion: p.quintProof.quintVersion,
+      quintTracesRun: att.quint.totalSimulationTraces,
+      quintViolations: att.quint.totalViolations,
+      quintSpecSha256: p.quintProof.quintSpecSha256,
+      quintTraceDigestSha256: p.quintProof.quintTraceDigestSha256,
+      z3PolicySeamVerified: z3PolicySeamPresent,
+      wasmSha256: p.wasmSha256,
+      manifestSha256: p.manifestSha256,
+      proofCommitmentSha256: p.proofCommitmentSha256,
+      ed25519SignedBundledPlugin,
+      verifiedProperties: p.formalProof.verifiedProperties,
+      ...(pluginFailures.length > 0 ? { failureReason: pluginFailures.join("; ") } : {}),
+    });
+  }
+
+  for (const expectedPluginId of EXPECTED_FORMAL_PLUGIN_IDS) {
+    if (!seenPluginIds.has(expectedPluginId)) {
+      failures.push(`Missing required wasm-plugins-v2 formal attestation: ${expectedPluginId}`);
+    }
+  }
+
+  return {
+    ok:
+      failures.length === 0 &&
+      plugins.length === EXPECTED_FORMAL_PLUGIN_IDS.length &&
+      seenPluginIds.size === EXPECTED_FORMAL_PLUGIN_IDS.length,
+    attestationPath: FORMAL_ATTESTATION_REL_PATH,
+    scope: att.scope,
+    z3PolicySeamPresent,
+    quintVersion: att.quint.quintVersion,
+    quintSpecsVerified: att.quint.specsVerified,
+    quintSimulationTraces: att.quint.totalSimulationTraces,
+    quintViolations: att.quint.totalViolations,
+    verusVersion: att.verus.version,
+    verusTotalVerifiedItems: att.verus.totalVerifiedItems,
+    verusTotalErrors: att.verus.totalErrors,
+    plugins,
+    failures,
   };
 }

@@ -83,6 +83,9 @@ import { mountUpdatesDiagnosticsPanel } from "./settings/updatesDiagnosticsPanel
 import { mountBetaReportDrawer } from "./settings/betaReportDrawer.ts";
 import { mountMemoryOsPrivacyPanel } from "./settings/memoryOsPrivacyPanel.ts";
 import { mountComputeSentinelPanel } from "./settings/computeSentinelPanel.ts";
+import { mountSmartHomeMatterPanel } from "./settings/smartHomeMatterController.ts";
+import { mountPluginsFormalBadgePanel } from "./settings/pluginsFormalBadgeController.ts";
+import { mountDreamingCompartmentsPanel } from "./settings/dreamingCompartmentsController.ts";
 import {
   showTacticalOfficer,
   showTacticalOfficerStatus,
@@ -791,6 +794,9 @@ mountUpdatesDiagnosticsPanel(bridge, { autoLoad: true });
 mountBetaReportDrawer(bridge);
 mountMemoryOsPrivacyPanel(bridge, { autoLoad: true });
 mountComputeSentinelPanel(bridge, { autoLoad: true });
+mountSmartHomeMatterPanel(bridge, { autoLoad: true });
+mountPluginsFormalBadgePanel(bridge, { autoLoad: true });
+mountDreamingCompartmentsPanel(bridge, { autoLoad: true });
 wireTacticalOfficer(show, save);
 bridge.onWebcamStatus?.(showWebcamStatus);
 bridge.onPerchStatus?.(showPerchStatus);

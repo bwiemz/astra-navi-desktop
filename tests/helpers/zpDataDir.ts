@@ -813,6 +813,10 @@ export const SEALED_FILES: readonly (readonly [string, string])[] = [
     "dreaming3-compartments",
     "her opt-in Dreaming 3.0 compartmentalized skills/style source records and SMF/LoRA epoch metadata",
   ],
+  [
+    "matter-fabric",
+    "her local-only Matter 1.4 smart-home commissioned device registry, capability scopes, and opt-in experimental camera flag",
+  ],
   ["skill-evolution-ledger", "her local-only Ed25519-signed evolved skill generation ledger"],
   ["skill-evolution-signing-key", "her local-only Ed25519 key for signing evolved skill generations"],
   ["durable-execution", "her durable job queue and workflow execution checkpoints"],

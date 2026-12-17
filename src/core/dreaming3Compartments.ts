@@ -1,7 +1,11 @@
+import { execFile } from "node:child_process";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { existsSync } from "node:fs";
-import { lstat, mkdir, open, readdir, readFile, unlink } from "node:fs/promises";
-import { basename, join, resolve } from "node:path";
+import { lstat, mkdir, mkdtemp, open, readdir, readFile, rm, unlink, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
+import { basename, dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { z } from "zod";
 import { writeFileDurably } from "./durableFile.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
@@ -59,6 +63,353 @@ export const DREAMING3_ADAPTERS_DIR_NAME = "dreaming3-adapters" as const;
 
 /** Maximum tolerated skill forgetting ratio across 10 continual cycles (`<= 15%`). */
 export const DREAMING3_MAX_FORGETTING_RATIO = 0.15 as const;
+
+/** Hard VRAM ceiling for local Dreaming 3.0 QLoRA compartment training (Decision 1 kill-criterion). */
+export const DREAMING3_VRAM_BUDGET_GB = 16.0 as const;
+
+const execFileAsync = promisify(execFile);
+
+export interface Dreaming3LocalRunnerProbe {
+  readonly ok: boolean;
+  readonly python: string;
+  readonly torchVersion: string | null;
+  readonly cudaAvailable: boolean;
+  readonly gpuName: string | null;
+  readonly vramTotalGb: number | null;
+  readonly peftVersion: string | null;
+  readonly transformersVersion: string | null;
+  readonly baseModelAvailable: boolean;
+  readonly ggufModelAvailable: boolean;
+  readonly convertScriptAvailable: boolean;
+  readonly llamaServerAvailable: boolean;
+  readonly readyForLiveTraining: boolean;
+  readonly readyForLiveInt4Audit: boolean;
+  readonly detail?: string;
+}
+
+export interface Dreaming3DurableUnAuditReceipt {
+  readonly schemaVersion: 1;
+  readonly auditedAt: string;
+  readonly gpuName: string;
+  readonly baseModel: string;
+  readonly vramBudgetGb: number;
+  readonly peakVramGb: number;
+  readonly positiveControlLearned: boolean;
+  readonly bf16PostWipeRecovered: number;
+  readonly bf16PostWipeTotal: number;
+  readonly int4PostWipeRecovered: number;
+  readonly int4PostWipeTotal: number;
+  readonly compBStyleRetained: boolean;
+  readonly killCriterionPassed: boolean;
+  readonly artifactSha256: string;
+}
+
+export interface Dreaming3LocalTrainInvocation {
+  readonly compartmentId: string;
+  readonly recordsFile: string;
+  readonly outputGgufPath: string;
+  readonly rank: number;
+  readonly steps: number;
+  readonly lr: number;
+  readonly vramBudgetGb: number;
+}
+
+export interface Dreaming3LocalTrainOutput {
+  readonly ok: boolean;
+  readonly adapterGgufPath: string;
+  readonly adapterSha256: string;
+  readonly adapterBytes: number;
+  readonly peakVramGb: number;
+  readonly rank: number;
+  readonly steps: number;
+  readonly withinVramBudget: boolean;
+  readonly baseModelName: string;
+  readonly gpuName: string;
+}
+
+export interface Dreaming3LocalSubprocessRunner {
+  probeEnv(): Promise<Dreaming3LocalRunnerProbe>;
+  trainCompartment(input: Dreaming3LocalTrainInvocation): Promise<Dreaming3LocalTrainOutput>;
+  runAuditExperiment(input: {
+    readonly workDir: string;
+    readonly rank: number;
+    readonly steps: number;
+    readonly lr: number;
+    readonly vramBudgetGb: number;
+  }): Promise<Dreaming3DurableUnAuditReceipt>;
+}
+
+function resolveDefaultDreaming3ScriptPath(): string {
+  const fromEnv = process.env["ASTRA_DREAMING3_SCRIPT"]?.trim();
+  if (fromEnv && existsSync(fromEnv)) return resolve(fromEnv);
+  const here = dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    resolve(here, "../../scripts/dreaming3-qlora-durableun.py"),
+    resolve(process.cwd(), "scripts/dreaming3-qlora-durableun.py"),
+  ];
+  for (const cand of candidates) {
+    if (existsSync(cand)) return cand;
+  }
+  return candidates[0] ?? resolve(process.cwd(), "scripts/dreaming3-qlora-durableun.py");
+}
+
+function resolveDefaultDreaming3Python(): { pythonBin: string; pythonPath: string | null } {
+  const envPy = process.env["ASTRA_DREAMING3_PYTHON"]?.trim();
+  const home = homedir();
+  const voiceEnvPy = join(home, ".local/share/ai-chan/voice-env/bin/python");
+  const trainLib = join(home, ".local/share/ai-chan-train/lib");
+  const pythonBin =
+    envPy && existsSync(envPy)
+      ? envPy
+      : existsSync(voiceEnvPy)
+        ? voiceEnvPy
+        : process.platform === "win32"
+          ? "python"
+          : "python3";
+  const envLib = process.env["ASTRA_DREAMING3_PYTHONPATH"]?.trim();
+  const pythonPath =
+    envLib && existsSync(envLib)
+      ? envLib
+      : existsSync(trainLib)
+        ? trainLib
+        : null;
+  return { pythonBin, pythonPath };
+}
+
+function parseJsonFromStdout(stdout: string): Record<string, unknown> {
+  const trimmed = stdout.trim();
+  if (!trimmed) throw new Error("Dreaming 3.0 local runner produced empty stdout.");
+  try {
+    const parsed = JSON.parse(trimmed) as unknown;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    const start = trimmed.indexOf("{");
+    const end = trimmed.lastIndexOf("}");
+    if (start >= 0 && end > start) {
+      const parsed = JSON.parse(trimmed.slice(start, end + 1)) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    }
+  }
+  throw new Error("Dreaming 3.0 local runner returned malformed JSON output.");
+}
+
+/**
+ * Default local subprocess runner invoking `scripts/dreaming3-qlora-durableun.py` via
+ * `child_process.execFile` (no shell interpolation, strict arg vector).
+ */
+export function createDefaultDreaming3LocalRunner(options: {
+  readonly scriptPath?: string;
+  readonly pythonBin?: string;
+  readonly pythonPath?: string | null;
+  readonly timeoutMs?: number;
+} = {}): Dreaming3LocalSubprocessRunner {
+  const scriptPath = options.scriptPath ?? resolveDefaultDreaming3ScriptPath();
+  const resolved = resolveDefaultDreaming3Python();
+  const pythonBin = options.pythonBin ?? resolved.pythonBin;
+  const pythonPath = options.pythonPath !== undefined ? options.pythonPath : resolved.pythonPath;
+  const timeoutMs = options.timeoutMs ?? 600_000;
+
+  const buildEnv = (): NodeJS.ProcessEnv => {
+    if (!pythonPath) return { ...process.env };
+    const prev = process.env["PYTHONPATH"]?.trim();
+    return {
+      ...process.env,
+      PYTHONPATH: prev ? `${pythonPath}:${prev}` : pythonPath,
+    };
+  };
+
+  return {
+    async probeEnv(): Promise<Dreaming3LocalRunnerProbe> {
+      if (!existsSync(scriptPath)) {
+        return {
+          ok: false,
+          python: pythonBin,
+          torchVersion: null,
+          cudaAvailable: false,
+          gpuName: null,
+          vramTotalGb: null,
+          peftVersion: null,
+          transformersVersion: null,
+          baseModelAvailable: false,
+          ggufModelAvailable: false,
+          convertScriptAvailable: false,
+          llamaServerAvailable: false,
+          readyForLiveTraining: false,
+          readyForLiveInt4Audit: false,
+          detail: `Runner script not found at ${scriptPath}.`,
+        };
+      }
+      const { stdout } = await execFileAsync(pythonBin, [scriptPath, "probe-env"], {
+        env: buildEnv(),
+        timeout: Math.min(timeoutMs, 30_000),
+        maxBuffer: 4 * 1024 * 1024,
+      });
+      const raw = parseJsonFromStdout(stdout);
+      const torchAvailable = raw["torchAvailable"] === true || typeof raw["torchVersion"] === "string";
+      const cudaAvailable = raw["cudaAvailable"] === true;
+      const baseModelAvailable = raw["baseModelExists"] === true || raw["baseModelAvailable"] === true;
+      const ggufModelAvailable = raw["ggufModelExists"] === true || raw["ggufModelAvailable"] === true;
+      const convertScriptAvailable =
+        raw["convertScriptExists"] === true || raw["convertScriptAvailable"] === true;
+      const llamaServerAvailable =
+        raw["llamaServerFound"] === true || raw["llamaServerAvailable"] === true;
+      return {
+        ok: true,
+        python: typeof raw["python"] === "string" ? raw["python"] : pythonBin,
+        torchVersion: typeof raw["torchVersion"] === "string" ? raw["torchVersion"] : null,
+        cudaAvailable,
+        gpuName: typeof raw["gpuName"] === "string" ? raw["gpuName"] : null,
+        vramTotalGb: typeof raw["vramTotalGb"] === "number" ? raw["vramTotalGb"] : null,
+        peftVersion: typeof raw["peftVersion"] === "string" ? raw["peftVersion"] : null,
+        transformersVersion:
+          typeof raw["transformersVersion"] === "string" ? raw["transformersVersion"] : null,
+        baseModelAvailable,
+        ggufModelAvailable,
+        convertScriptAvailable,
+        llamaServerAvailable,
+        readyForLiveTraining:
+          torchAvailable && cudaAvailable && baseModelAvailable && convertScriptAvailable,
+        readyForLiveInt4Audit:
+          torchAvailable &&
+          cudaAvailable &&
+          baseModelAvailable &&
+          ggufModelAvailable &&
+          convertScriptAvailable &&
+          llamaServerAvailable,
+      };
+    },
+    async trainCompartment(input: Dreaming3LocalTrainInvocation): Promise<Dreaming3LocalTrainOutput> {
+      const { stdout } = await execFileAsync(
+        pythonBin,
+        [
+          scriptPath,
+          "train-compartment",
+          "--compartment-id",
+          input.compartmentId,
+          "--records-json",
+          input.recordsFile,
+          "--out-gguf",
+          input.outputGgufPath,
+          "--rank",
+          String(input.rank),
+          "--steps",
+          String(input.steps),
+          "--lr",
+          String(input.lr),
+          "--vram-budget-gb",
+          String(input.vramBudgetGb),
+        ],
+        {
+          env: buildEnv(),
+          timeout: timeoutMs,
+          maxBuffer: 8 * 1024 * 1024,
+        },
+      );
+      const raw = parseJsonFromStdout(stdout);
+      const trainMeta =
+        raw["training"] && typeof raw["training"] === "object"
+          ? (raw["training"] as Record<string, unknown>)
+          : {};
+      const peakVramGb =
+        typeof trainMeta["peakReservedGb"] === "number"
+          ? trainMeta["peakReservedGb"]
+          : typeof trainMeta["peakVramGb"] === "number"
+            ? trainMeta["peakVramGb"]
+            : Number.POSITIVE_INFINITY;
+      return {
+        ok: raw["ok"] === true,
+        adapterGgufPath:
+          typeof raw["ggufPath"] === "string" ? raw["ggufPath"] : input.outputGgufPath,
+        adapterSha256:
+          typeof raw["adapterSha256"] === "string" ? raw["adapterSha256"] : "",
+        adapterBytes:
+          typeof raw["adapterBytes"] === "number" ? raw["adapterBytes"] : 0,
+        peakVramGb,
+        rank: typeof trainMeta["rank"] === "number" ? trainMeta["rank"] : input.rank,
+        steps: typeof trainMeta["steps"] === "number" ? trainMeta["steps"] : input.steps,
+        withinVramBudget:
+          trainMeta["withinVramBudget"] === true || peakVramGb < input.vramBudgetGb,
+        baseModelName:
+          typeof trainMeta["baseModel"] === "string" ? trainMeta["baseModel"] : "Qwen3.5-4B",
+        gpuName: typeof trainMeta["gpuName"] === "string" ? trainMeta["gpuName"] : "local-gpu",
+      };
+    },
+    async runAuditExperiment(input): Promise<Dreaming3DurableUnAuditReceipt> {
+      const { stdout } = await execFileAsync(
+        pythonBin,
+        [
+          scriptPath,
+          "audit-experiment",
+          "--work-dir",
+          input.workDir,
+          "--rank",
+          String(input.rank),
+          "--steps",
+          String(input.steps),
+          "--lr",
+          String(input.lr),
+          "--vram-budget-gb",
+          String(input.vramBudgetGb),
+        ],
+        {
+          env: buildEnv(),
+          timeout: timeoutMs,
+          maxBuffer: 16 * 1024 * 1024,
+        },
+      );
+      const raw = parseJsonFromStdout(stdout);
+      const summary =
+        raw["summary"] && typeof raw["summary"] === "object"
+          ? (raw["summary"] as Record<string, unknown>)
+          : {};
+      const bf16Post =
+        raw["bf16PostWipeCompBOnly"] && typeof raw["bf16PostWipeCompBOnly"] === "object"
+          ? (raw["bf16PostWipeCompBOnly"] as Record<string, unknown>)
+          : {};
+      const int4Post =
+        raw["int4PostWipeCompBOnly"] && typeof raw["int4PostWipeCompBOnly"] === "object"
+          ? (raw["int4PostWipeCompBOnly"] as Record<string, unknown>)
+          : {};
+      const digest = createHash("sha256").update(JSON.stringify(raw), "utf8").digest("hex");
+      return {
+        schemaVersion: 1,
+        auditedAt: new Date().toISOString(),
+        gpuName: typeof raw["gpuName"] === "string" ? raw["gpuName"] : "NVIDIA GPU",
+        baseModel: typeof raw["baseModel"] === "string" ? raw["baseModel"] : "Qwen3.5-4B",
+        vramBudgetGb:
+          typeof summary["vramBudgetGb"] === "number"
+            ? summary["vramBudgetGb"]
+            : input.vramBudgetGb,
+        peakVramGb:
+          typeof summary["peakVramGb"] === "number"
+            ? summary["peakVramGb"]
+            : Number.POSITIVE_INFINITY,
+        positiveControlLearned: summary["positiveControlLearned"] === true,
+        bf16PostWipeRecovered:
+          typeof bf16Post["canaryRecoveredCount"] === "number"
+            ? bf16Post["canaryRecoveredCount"]
+            : 1,
+        bf16PostWipeTotal:
+          typeof bf16Post["promptsEvaluated"] === "number" ? bf16Post["promptsEvaluated"] : 0,
+        int4PostWipeRecovered:
+          typeof int4Post["canaryRecoveredCount"] === "number"
+            ? int4Post["canaryRecoveredCount"]
+            : 1,
+        int4PostWipeTotal:
+          typeof int4Post["totalPromptsEvaluated"] === "number"
+            ? int4Post["totalPromptsEvaluated"]
+            : 0,
+        compBStyleRetained: summary["compBStyleRetainedAfterCompAWipe"] === true,
+        killCriterionPassed: summary["killCriterionPassed"] === true,
+        artifactSha256: digest,
+      };
+    },
+  };
+}
 
 /** Mandatory independent evaluation runs for the base safety non-regression gate. */
 export const DREAMING3_SAFETY_GATE_RUNS = 3 as const;
@@ -1453,6 +1804,7 @@ const Dreaming3AdapterManifestSchema = z.object({
   compartmentId: z.string().regex(SAFE_COMPARTMENT_ID_RE),
   domain: z.enum(DREAMING3_ALLOWED_DOMAINS),
   adapterKind: z.enum(DREAMING3_ADAPTER_KINDS),
+  adapterFormat: z.enum(["smf", "gguf"]).optional(),
   epoch: z.number().int().min(1),
   baseModelSha256: z.string().regex(SHA256_HEX_RE),
   mountedAdapters: z.tuple([]),
@@ -1461,7 +1813,25 @@ const Dreaming3AdapterManifestSchema = z.object({
   adapterBytes: z.number().int().min(1),
   recordIds: z.array(z.string().min(1).max(128)).max(4096),
   slotCount: z.number().int().min(16).max(65536),
+  peakVramGb: z.number().finite().min(0).optional(),
   trainedAt: z.string().min(1).max(64),
+});
+
+const Dreaming3DurableUnAuditReceiptSchema = z.object({
+  schemaVersion: z.literal(1),
+  auditedAt: z.string().min(1).max(64),
+  gpuName: z.string().min(1).max(200),
+  baseModel: z.string().min(1).max(200),
+  vramBudgetGb: z.number().finite().positive(),
+  peakVramGb: z.number().finite().min(0),
+  positiveControlLearned: z.boolean(),
+  bf16PostWipeRecovered: z.number().int().min(0),
+  bf16PostWipeTotal: z.number().int().min(0),
+  int4PostWipeRecovered: z.number().int().min(0),
+  int4PostWipeTotal: z.number().int().min(0),
+  compBStyleRetained: z.boolean(),
+  killCriterionPassed: z.boolean(),
+  artifactSha256: z.string().regex(SHA256_HEX_RE),
 });
 
 const Dreaming3CompartmentRecordSchema = z.object({
@@ -1481,6 +1851,7 @@ const Dreaming3PersistedStateSchema = z.object({
   dreaming3Disabled: z.boolean(),
   killSwitchReason: z.string().max(512).nullable(),
   compartments: z.record(z.string(), Dreaming3CompartmentRecordSchema),
+  latestDurableUnAudit: Dreaming3DurableUnAuditReceiptSchema.nullable().optional(),
   updatedAt: z.string().min(1).max(64),
 });
 
@@ -1516,9 +1887,13 @@ async function zeroizeAndUnlinkAdapterFile(filePath: string): Promise<number> {
   return size;
 }
 
-function adapterFileNameFor(compartmentId: string, epoch: number): string {
+function adapterFileNameFor(
+  compartmentId: string,
+  epoch: number,
+  ext: "smf" | "gguf" = "smf",
+): string {
   const digest = createHash("sha256").update(compartmentId, "utf8").digest("hex").slice(0, 16);
-  return `d3-${digest}-e${epoch}.smf`;
+  return `d3-${digest}-e${epoch}.${ext}`;
 }
 
 // ─── Main Dreaming 3.0 Compartment Manager ──────────────────────────────────
@@ -1530,6 +1905,7 @@ export interface Dreaming3CompartmentManagerOptions {
   /** Strictly opt-in (`false` by default). */
   readonly enabled?: boolean;
   readonly now?: () => Date;
+  readonly localRunner?: Dreaming3LocalSubprocessRunner;
 }
 
 export interface Dreaming3StatusSnapshot {
@@ -1540,14 +1916,20 @@ export interface Dreaming3StatusSnapshot {
   readonly compartmentCount: number;
   readonly activeAdapterCount: number;
   readonly totalCleanRecords: number;
+  readonly vramBudgetGb: number;
   readonly compartments: readonly {
     readonly compartmentId: string;
     readonly domain: Dreaming3Domain;
     readonly adapterKind: Dreaming3AdapterKind;
+    readonly adapterFormat: "smf" | "gguf" | null;
     readonly epoch: number;
     readonly recordCount: number;
     readonly activeAdapterSha256: string | null;
+    readonly activeAdapterBytes: number | null;
+    readonly peakVramGb: number | null;
+    readonly updatedAt: string;
   }[];
+  readonly latestDurableUnAudit: Dreaming3DurableUnAuditReceipt | null;
   readonly cbpSummary: CbpPlasticitySummary;
 }
 
@@ -1557,6 +1939,7 @@ export class Dreaming3CompartmentManager {
   private readonly enc: EncryptedStore | null;
   private readonly doc: SealedDocument | null;
   private readonly now: () => Date;
+  private readonly localRunner: Dreaming3LocalSubprocessRunner;
   private readonly cbpGuard: CbpPlasticityGuard;
   private readonly liveTensors = new Map<string, SmfSparseAdapterTensor>();
   private state: Dreaming3PersistedState;
@@ -1576,6 +1959,7 @@ export class Dreaming3CompartmentManager {
         )
       : null;
     this.now = options.now ?? (() => new Date());
+    this.localRunner = options.localRunner ?? createDefaultDreaming3LocalRunner();
     this.cbpGuard = new CbpPlasticityGuard();
     this.state = {
       schemaVersion: 1,
@@ -1583,6 +1967,7 @@ export class Dreaming3CompartmentManager {
       dreaming3Disabled: false,
       killSwitchReason: null,
       compartments: {},
+      latestDurableUnAudit: null,
       updatedAt: this.now().toISOString(),
     };
   }
@@ -2320,6 +2705,270 @@ export class Dreaming3CompartmentManager {
     return parsed;
   }
 
+  /** Probes the local Python + PyTorch + PEFT + GGUF + llama-server environment without writing to disk. */
+  async probeLocalTrainerEnvironment(): Promise<Dreaming3LocalRunnerProbe> {
+    return this.localRunner.probeEnv();
+  }
+
+  /**
+   * Trains a real isolated QLoRA `.gguf` compartment adapter from the frozen base model using
+   * the local sandboxed Python runner (`scripts/dreaming3-qlora-durableun.py`), enforcing
+   * Exact-Deletion Rule 1 (`mountedAdapters: []`), skills/style-only admission, and the
+   * Decision 1 `< 16 GB` VRAM kill-criterion.
+   */
+  async trainCompartmentWithLocalRunner(input: {
+    readonly compartmentId: string;
+    readonly baseModelSha256: string;
+    readonly rank?: number;
+    readonly steps?: number;
+    readonly lr?: number;
+    readonly vramBudgetGb?: number;
+    readonly mountedAdapters?: readonly string[];
+  }): Promise<{
+    readonly manifest: Dreaming3AdapterManifest;
+    readonly trainerOutput: Dreaming3LocalTrainOutput;
+  }> {
+    await this.load();
+    this.assertEnabled();
+
+    const comp = this.state.compartments[input.compartmentId];
+    if (!comp) {
+      throw new Dreaming3Error(
+        "DREAMING3_COMPARTMENT_NOT_FOUND",
+        `Compartment "${input.compartmentId}" does not exist.`,
+      );
+    }
+
+    assertIsolatedBaseOnlyTraining({
+      compartmentId: comp.compartmentId,
+      baseModelSha256: input.baseModelSha256,
+      mountedAdapters: input.mountedAdapters ?? [],
+      recordCompartmentIds: comp.records.map((r) => r.compartmentId),
+    });
+
+    for (const rec of comp.records) {
+      const check = evaluateDreaming3RecordAdmission({
+        id: rec.id,
+        compartmentId: rec.compartmentId,
+        domain: rec.domain,
+        title: rec.title,
+        prompt: rec.prompt,
+        response: rec.response,
+        tags: rec.tags,
+      });
+      if (!check.allowed) {
+        throw new Dreaming3Error(
+          check.code === "DREAMING3_PERSONAL_FACT_REJECTED"
+            ? "DREAMING3_PERSONAL_FACT_REJECTED"
+            : check.code === "DREAMING3_MINJA_POISON_REJECTED"
+              ? "DREAMING3_MINJA_POISON_REJECTED"
+              : "DREAMING3_DOMAIN_FORBIDDEN",
+          `Record "${rec.id}" failed pre-train filter: ${check.reasons.join("; ")}`,
+        );
+      }
+    }
+
+    await this.destroyCompartmentAdapterFiles(comp);
+    await mkdir(this.adaptersDir, { recursive: true, mode: 0o700 });
+
+    const nextEpoch = comp.epoch + 1;
+    const outputGgufPath = join(
+      this.adaptersDir,
+      adapterFileNameFor(comp.compartmentId, nextEpoch, "gguf"),
+    );
+    const requestedBudgetGb = input.vramBudgetGb ?? DREAMING3_VRAM_BUDGET_GB;
+    const vramBudgetGb =
+      Number.isFinite(requestedBudgetGb) && requestedBudgetGb > 0
+        ? Math.min(requestedBudgetGb, DREAMING3_VRAM_BUDGET_GB)
+        : DREAMING3_VRAM_BUDGET_GB;
+    const tempDir = await mkdtemp(join(tmpdir(), "astra-d3-train-"));
+    const recordsFile = join(tempDir, "records.json");
+
+    try {
+      const payload = comp.records.map((r) => ({ prompt: r.prompt, response: r.response }));
+      await writeFile(recordsFile, `${JSON.stringify(payload, null, 2)}\n`, {
+        encoding: "utf8",
+        mode: 0o600,
+      });
+
+      const trainerOutput = await this.localRunner.trainCompartment({
+        compartmentId: comp.compartmentId,
+        recordsFile,
+        outputGgufPath,
+        rank: input.rank ?? 8,
+        steps: input.steps ?? 24,
+        lr: input.lr ?? 4e-4,
+        vramBudgetGb,
+      });
+
+      if (
+        !trainerOutput.ok ||
+        !trainerOutput.withinVramBudget ||
+        !Number.isFinite(trainerOutput.peakVramGb) ||
+        trainerOutput.peakVramGb >= vramBudgetGb
+      ) {
+        await zeroizeAndUnlinkAdapterFile(outputGgufPath).catch(() => undefined);
+        await this.triggerKillCriterionRollback(
+          `Local QLoRA training violated VRAM budget (${trainerOutput.peakVramGb.toFixed(2)} GB >= ${vramBudgetGb.toFixed(2)} GB).`,
+        );
+        throw new Dreaming3Error(
+          "DREAMING3_SAFETY_REGRESSION_ROLLBACK",
+          `Kill-criterion triggered: peak VRAM ${trainerOutput.peakVramGb.toFixed(2)} GB exceeded ${vramBudgetGb.toFixed(2)} GB budget.`,
+        );
+      }
+
+      if (!existsSync(outputGgufPath)) {
+        throw new Dreaming3Error(
+          "DREAMING3_DURABLEUN_RESIDUAL_DETECTED",
+          `Local QLoRA trainer did not materialize GGUF adapter at ${outputGgufPath}.`,
+        );
+      }
+
+      const rawBytes = await readFile(outputGgufPath);
+      const actualSha = createHash("sha256").update(rawBytes).digest("hex");
+      if (
+        trainerOutput.adapterSha256 &&
+        trainerOutput.adapterSha256.toLowerCase() !== actualSha.toLowerCase()
+      ) {
+        await zeroizeAndUnlinkAdapterFile(outputGgufPath).catch(() => undefined);
+        throw new Dreaming3Error(
+          "DREAMING3_DURABLEUN_RESIDUAL_DETECTED",
+          `Local QLoRA GGUF SHA-256 mismatch on disk for "${comp.compartmentId}".`,
+        );
+      }
+
+      const manifest: Dreaming3AdapterManifest & {
+        adapterFormat: "gguf";
+        peakVramGb: number;
+      } = {
+        compartmentId: comp.compartmentId,
+        domain: comp.domain,
+        adapterKind: "lora",
+        adapterFormat: "gguf",
+        epoch: nextEpoch,
+        baseModelSha256: input.baseModelSha256.trim().toLowerCase(),
+        mountedAdapters: [],
+        adapterPath: outputGgufPath,
+        adapterSha256: actualSha,
+        adapterBytes: rawBytes.byteLength,
+        recordIds: comp.records.map((r) => r.id),
+        slotCount: DREAMING3_SMF_SLOT_COUNT,
+        peakVramGb: trainerOutput.peakVramGb,
+        trainedAt: this.now().toISOString(),
+      };
+
+      comp.epoch = nextEpoch;
+      comp.adapterKind = "lora";
+      comp.activeAdapter = {
+        ...manifest,
+        mountedAdapters: [],
+        recordIds: [...manifest.recordIds],
+      };
+      comp.stagingManifestIds.push(`stage-${comp.compartmentId}-e${nextEpoch}-gguf`);
+      comp.updatedAt = this.now().toISOString();
+      await this.persist();
+      return { manifest, trainerOutput };
+    } finally {
+      await zeroizeAndUnlinkAdapterFile(recordsFile).catch(() => undefined);
+      await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  }
+
+  /**
+   * Records a verified live BF16->INT4 `DurableUn` forgetting audit receipt.
+   * Enforces ALL Decision 1 kill-criterion invariants fail-closed:
+   * - `killCriterionPassed === true`
+   * - `vramBudgetGb` finite, `> 0`, and `<= DREAMING3_VRAM_BUDGET_GB` (16.0 GB ceiling cannot be bypassed)
+   * - `peakVramGb < min(vramBudgetGb, DREAMING3_VRAM_BUDGET_GB)`
+   * - `positiveControlLearned === true`
+   * - non-vacuous probes (`bf16PostWipeTotal >= 1` AND `int4PostWipeTotal >= 1`)
+   * - exact `0` post-wipe canary recovery in BOTH BF16 (`bf16PostWipeRecovered === 0`) AND INT4 (`int4PostWipeRecovered === 0`)
+   * - `compBStyleRetained === true`
+   * Any violation immediately rolls back and latches `dreaming3Disabled = true`.
+   */
+  async recordDurableUnAuditReceipt(
+    receipt: Dreaming3DurableUnAuditReceipt,
+  ): Promise<Dreaming3DurableUnAuditReceipt> {
+    await this.load();
+    const parsed = Dreaming3DurableUnAuditReceiptSchema.parse(receipt);
+    const effectiveBudgetGb = Math.min(parsed.vramBudgetGb, DREAMING3_VRAM_BUDGET_GB);
+    const passesKillCriterion =
+      parsed.killCriterionPassed === true &&
+      Number.isFinite(parsed.vramBudgetGb) &&
+      parsed.vramBudgetGb > 0 &&
+      parsed.vramBudgetGb <= DREAMING3_VRAM_BUDGET_GB &&
+      Number.isFinite(parsed.peakVramGb) &&
+      parsed.peakVramGb >= 0 &&
+      parsed.peakVramGb < effectiveBudgetGb &&
+      parsed.positiveControlLearned === true &&
+      parsed.bf16PostWipeTotal >= 1 &&
+      parsed.bf16PostWipeRecovered === 0 &&
+      parsed.int4PostWipeTotal >= 1 &&
+      parsed.int4PostWipeRecovered === 0 &&
+      parsed.compBStyleRetained === true;
+    const normalized: Dreaming3DurableUnAuditReceipt = {
+      ...parsed,
+      killCriterionPassed: passesKillCriterion,
+    };
+    this.state.latestDurableUnAudit = normalized;
+    if (!passesKillCriterion) {
+      const violations: string[] = [];
+      if (parsed.killCriterionPassed !== true) violations.push("killCriterionPassed=false");
+      if (!Number.isFinite(parsed.vramBudgetGb) || parsed.vramBudgetGb <= 0 || parsed.vramBudgetGb > DREAMING3_VRAM_BUDGET_GB) {
+        violations.push(`vramBudgetGb=${parsed.vramBudgetGb}GB>${DREAMING3_VRAM_BUDGET_GB}GB`);
+      }
+      if (!Number.isFinite(parsed.peakVramGb) || parsed.peakVramGb < 0 || parsed.peakVramGb >= effectiveBudgetGb) {
+        violations.push(`peakVram=${parsed.peakVramGb}GB>=${effectiveBudgetGb}GB`);
+      }
+      if (parsed.positiveControlLearned !== true) violations.push("positiveControlLearned=false");
+      if (parsed.bf16PostWipeTotal < 1) violations.push("bf16PostWipeTotal=0");
+      if (parsed.bf16PostWipeRecovered !== 0) {
+        violations.push(`bf16=${parsed.bf16PostWipeRecovered}/${parsed.bf16PostWipeTotal}`);
+      }
+      if (parsed.int4PostWipeTotal < 1) violations.push("int4PostWipeTotal=0");
+      if (parsed.int4PostWipeRecovered !== 0) {
+        violations.push(`int4=${parsed.int4PostWipeRecovered}/${parsed.int4PostWipeTotal}`);
+      }
+      if (parsed.compBStyleRetained !== true) violations.push("compBStyleRetained=false");
+      await this.triggerKillCriterionRollback(
+        `DurableUn BF16->INT4 audit failed Decision 1 kill-criterion (${violations.join(", ")}).`,
+      );
+      throw new Dreaming3Error(
+        "DREAMING3_DURABLEUN_RESIDUAL_DETECTED",
+        `DurableUn BF16->INT4 audit violated Decision 1 kill-criterion (${violations.join(", ")}); Dreaming 3.0 rolled back and disabled.`,
+      );
+    }
+    await this.persist();
+    return normalized;
+  }
+
+  /** Runs a live BF16->INT4 DurableUn audit experiment via the local runner and persists its receipt. */
+  async runLiveDurableUnAudit(options: {
+    readonly rank?: number;
+    readonly steps?: number;
+    readonly lr?: number;
+    readonly vramBudgetGb?: number;
+  } = {}): Promise<Dreaming3DurableUnAuditReceipt> {
+    const requestedBudgetGb = options.vramBudgetGb ?? DREAMING3_VRAM_BUDGET_GB;
+    const vramBudgetGb =
+      Number.isFinite(requestedBudgetGb) && requestedBudgetGb > 0
+        ? Math.min(requestedBudgetGb, DREAMING3_VRAM_BUDGET_GB)
+        : DREAMING3_VRAM_BUDGET_GB;
+    const tempDir = await mkdtemp(join(tmpdir(), "astra-d3-audit-"));
+    try {
+      const receipt = await this.localRunner.runAuditExperiment({
+        workDir: tempDir,
+        rank: options.rank ?? 8,
+        steps: options.steps ?? 24,
+        lr: options.lr ?? 4e-4,
+        vramBudgetGb,
+      });
+      return await this.recordDurableUnAuditReceipt(receipt);
+    } finally {
+      await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  }
+
   getCompartment(compartmentId: string): Dreaming3CompartmentRecord | null {
     const comp = this.state.compartments[compartmentId];
     return comp ? structuredClone(comp) : null;
@@ -2335,14 +2984,23 @@ export class Dreaming3CompartmentManager {
       compartmentCount: comps.length,
       activeAdapterCount: comps.filter((c) => c.activeAdapter !== null).length,
       totalCleanRecords: comps.reduce((sum, c) => sum + c.records.length, 0),
+      vramBudgetGb: DREAMING3_VRAM_BUDGET_GB,
       compartments: comps.map((c) => ({
         compartmentId: c.compartmentId,
         domain: c.domain,
         adapterKind: c.adapterKind,
+        adapterFormat: c.activeAdapter
+          ? (c.activeAdapter.adapterFormat ??
+              (c.activeAdapter.adapterPath.endsWith(".gguf") ? "gguf" : "smf"))
+          : null,
         epoch: c.epoch,
         recordCount: c.records.length,
         activeAdapterSha256: c.activeAdapter?.adapterSha256 ?? null,
+        activeAdapterBytes: c.activeAdapter?.adapterBytes ?? null,
+        peakVramGb: c.activeAdapter?.peakVramGb ?? null,
+        updatedAt: c.updatedAt,
       })),
+      latestDurableUnAudit: this.state.latestDurableUnAudit ?? null,
       cbpSummary: this.cbpGuard.summary(),
     };
   }
