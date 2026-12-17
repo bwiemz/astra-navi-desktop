@@ -136,7 +136,26 @@ export function createRoomProtocolsHandlers(
   let webMcpBridge: WebMcpPolicyBridge | null = null;
   let fallbackElicitation: McpElicitationController | null = null;
 
+  const resetHouseholdRamState = (): void => {
+    if (householdVault) {
+      householdVault.zeroizeInMemory();
+      householdVault = null;
+    }
+    if (householdManager) {
+      const staleMgr = householdManager;
+      householdManager = null;
+      void staleMgr.dispose().catch(() => undefined);
+    }
+    boundHouseholdEnc = null;
+    householdSynced = false;
+    lastHouseholdTest = null;
+    householdPitches.clear();
+  };
+
   const getHouseholdManager = (): HouseholdIsolationManager => {
+    if (deps.isLocked?.()) {
+      resetHouseholdRamState();
+    }
     if (!householdManager) {
       householdManager = new HouseholdIsolationManager({
         enabled: deps.config.value.tier10?.householdIsolation === true,
@@ -146,11 +165,11 @@ export function createRoomProtocolsHandlers(
   };
 
   const getHouseholdVault = (): HouseholdMemoryVault => {
-    const currentEnc = deps.getEncryptedStore?.() ?? null;
-    if (!householdVault || (boundHouseholdEnc === null && currentEnc !== null)) {
-      householdVault?.zeroizeInMemory();
+    const locked = deps.isLocked?.() === true;
+    const currentEnc = locked ? null : (deps.getEncryptedStore?.() ?? null);
+    if (locked || !householdVault || boundHouseholdEnc !== currentEnc) {
+      resetHouseholdRamState();
       boundHouseholdEnc = currentEnc;
-      householdSynced = false;
       householdVault = new HouseholdMemoryVault({
         dataDir: deps.getDataDir?.() || dataDir(),
         encryptedStore: currentEnc,
@@ -160,15 +179,37 @@ export function createRoomProtocolsHandlers(
     return householdVault;
   };
 
+  const buildLockedHouseholdStatus = (): HouseholdRoomsStatusView => {
+    resetHouseholdRamState();
+    const mgr = getHouseholdManager();
+    const wyomingSnap = getWyomingRouter().snapshot();
+    return {
+      householdEnabled: false,
+      guestMode: false,
+      camppProvider: "cpu",
+      camppOnnxModelPresent: mgr.hasCamppOnnxModelOnDisk(),
+      camppModelId: CAMPP_MODEL_ID,
+      voiceAuthInvariantNotice:
+        "Vault is locked — household members and partitions are cleared from RAM until unlocked.",
+      members: [],
+      roomRules: [],
+      wyomingSatellites: wyomingSnap.satellites,
+      activeRoomId: wyomingSnap.activeRoomId,
+      diarization: mgr.diarization.status(),
+      wipeReceipts: [],
+      lastConfidenceTest: null,
+    };
+  };
+
   const ensureHouseholdSynced = async (): Promise<{
     manager: HouseholdIsolationManager;
     vault: HouseholdMemoryVault;
     router: WyomingMultiRoomRouter;
   }> => {
-    const manager = getHouseholdManager();
     const vault = getHouseholdVault();
+    const manager = getHouseholdManager();
     const router = getWyomingRouter();
-    if (!householdSynced) {
+    if (!householdSynced && !deps.isLocked?.()) {
       const summary = await vault.getStateSummary();
       manager.enabled =
         summary.householdEnabled || deps.config.value.tier10?.householdIsolation === true;
@@ -205,6 +246,9 @@ export function createRoomProtocolsHandlers(
   };
 
   const buildHouseholdStatus = async (): Promise<HouseholdRoomsStatusView> => {
+    if (deps.isLocked?.()) {
+      return buildLockedHouseholdStatus();
+    }
     const { manager, vault, router } = await ensureHouseholdSynced();
     const summary = await vault.getStateSummary();
     const members: HouseholdMemberSummaryView[] = summary.members.map((m) => {
@@ -734,6 +778,13 @@ export function createRoomProtocolsHandlers(
       }
     },
     "household.testSpeaker": async (params): Promise<HouseholdRoomsActionResult> => {
+      if (deps.isLocked?.()) {
+        return {
+          ok: false,
+          error: "Vault is locked: refusing household speaker confidence test.",
+          status: buildLockedHouseholdStatus(),
+        };
+      }
       const { manager } = await ensureHouseholdSynced();
       const roomId =
         typeof params["roomId"] === "string" && params["roomId"].trim()
@@ -809,6 +860,13 @@ export function createRoomProtocolsHandlers(
       };
     },
     "household.inspectPartition": async (params): Promise<HouseholdRoomsActionResult> => {
+      if (deps.isLocked?.()) {
+        return {
+          ok: false,
+          error: "Vault is locked: refusing household partition inspection.",
+          status: buildLockedHouseholdStatus(),
+        };
+      }
       try {
         const { vault } = await ensureHouseholdSynced();
         const inspection = await vault.inspectPartition(String(params["partition"] ?? ""));

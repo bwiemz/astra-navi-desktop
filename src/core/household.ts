@@ -1643,14 +1643,36 @@ export class HouseholdIsolationManager {
       };
     }
 
-    if (this.guestMode) {
-      if (GUEST_SAFE_ROOM_UTILITIES.has(req.tool) && !req.targetNamespace && !req.targetCalendarId) {
+    const roomRule = req.roomId ? (this.roomRules.get(req.roomId.trim()) ?? null) : null;
+
+    if (this.guestMode || roomRule?.guestModeOnly) {
+      if (
+        GUEST_SAFE_ROOM_UTILITIES.has(req.tool) &&
+        !req.isDestructive &&
+        !req.requiresCryptographicAuth &&
+        !req.targetNamespace &&
+        !req.targetCalendarId
+      ) {
         return { allowed: true };
       }
+      const modeLabel = this.guestMode
+        ? "Instant Guest Mode is active"
+        : `Room "${roomRule?.roomId ?? req.roomId ?? "room"}" is Guest-Only`;
       return {
         allowed: false,
         fallbackPrincipal: "guest",
-        reason: `Instant Guest Mode is active: tool "${req.tool}" is blocked (only safe room utilities allowed).`,
+        reason: `${modeLabel}: tool "${req.tool}" is blocked (only non-destructive safe room utilities without private namespaces/calendars are allowed).`,
+      };
+    }
+
+    if (
+      roomRule?.allowMemberMemories === false &&
+      req.targetNamespace !== undefined &&
+      req.targetNamespace.trim().toLowerCase().startsWith("member:")
+    ) {
+      return {
+        allowed: false,
+        reason: `Room "${roomRule.roomId}" restricts per-member memory access: namespace "${req.targetNamespace}" denied.`,
       };
     }
 

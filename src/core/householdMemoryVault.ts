@@ -678,6 +678,53 @@ export class HouseholdMemoryVault {
     return { zeroized: true, zeroizedBytes: total };
   }
 
+  /**
+   * Resolves persisted + manager `RoomPrivacyRule` for `ctx.roomId` and merges fail-closed
+   * with any caller-supplied `ctx.roomRule` (strictest restriction always wins).
+   */
+  private resolveEffectiveTurnContext(ctx: HouseholdTurnAuthContext): HouseholdTurnAuthContext {
+    const cleanRoomId = ctx.roomId?.trim() || ctx.roomRule?.roomId?.trim() || "";
+    const persistedRule = cleanRoomId
+      ? (this.state.roomRules.find((r) => r.roomId === cleanRoomId) ?? null)
+      : null;
+    const managerRule = cleanRoomId
+      ? (this.isolationManager?.getRoomPrivacyRule(cleanRoomId) ?? null)
+      : null;
+
+    let mergedRule: RoomPrivacyRule | null = null;
+    if (ctx.roomRule || persistedRule || managerRule) {
+      const guestModeOnly = Boolean(
+        ctx.roomRule?.guestModeOnly ||
+          persistedRule?.guestModeOnly ||
+          managerRule?.guestModeOnly,
+      );
+      const allowMemberMemories =
+        !guestModeOnly &&
+        (ctx.roomRule?.allowMemberMemories ?? true) &&
+        (persistedRule?.allowMemberMemories ?? true) &&
+        (managerRule?.allowMemberMemories ?? true);
+      const label = ctx.roomRule?.label ?? persistedRule?.label ?? managerRule?.label;
+      const satelliteId =
+        ctx.roomRule?.satelliteId ?? persistedRule?.satelliteId ?? managerRule?.satelliteId;
+      mergedRule = {
+        roomId: cleanRoomId || ctx.roomRule?.roomId || persistedRule?.roomId || managerRule?.roomId || "room",
+        ...(label ? { label } : {}),
+        guestModeOnly,
+        allowMemberMemories,
+        ...(satelliteId ? { satelliteId } : {}),
+      };
+    }
+
+    return {
+      ...ctx,
+      guestMode:
+        ctx.guestMode === true ||
+        this.state.guestMode === true ||
+        this.isolationManager?.guestMode === true,
+      ...(mergedRule ? { roomRule: mergedRule } : {}),
+    };
+  }
+
   // --- Partitioned Memory Write / Read / Prompt Assembly ---------------------
 
   /**
@@ -714,10 +761,7 @@ export class HouseholdMemoryVault {
         };
       }
 
-      const effectiveCtx: HouseholdTurnAuthContext = {
-        ...ctx,
-        guestMode: ctx.guestMode === true || this.state.guestMode === true,
-      };
+      const effectiveCtx = this.resolveEffectiveTurnContext(ctx);
       const scope = resolveEffectivePartitionScope(effectiveCtx);
 
       if (scope.guestEphemeralOnly) {
@@ -799,10 +843,7 @@ export class HouseholdMemoryVault {
     } = {},
   ): Promise<HouseholdVaultReadResult> {
     await this.load();
-    const effectiveCtx: HouseholdTurnAuthContext = {
-      ...ctx,
-      guestMode: ctx.guestMode === true || this.state.guestMode === true,
-    };
+    const effectiveCtx = this.resolveEffectiveTurnContext(ctx);
     const scope = resolveEffectivePartitionScope(effectiveCtx);
 
     const deniedPartitions: string[] = [];
@@ -944,10 +985,7 @@ export class HouseholdMemoryVault {
     } = {},
   ): Promise<ScopedPromptAssemblyResult> {
     const readRes = await this.readMemories(ctx, options);
-    const scope = resolveEffectivePartitionScope({
-      ...ctx,
-      guestMode: ctx.guestMode === true || this.state.guestMode === true,
-    });
+    const scope = resolveEffectivePartitionScope(this.resolveEffectiveTurnContext(ctx));
 
     // Post-assembly defense-in-depth invariant check: every entry must belong to mountedPartitions.
     const mountedSet = new Set<string>(readRes.mountedPartitions);

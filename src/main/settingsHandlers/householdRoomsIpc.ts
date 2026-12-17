@@ -129,6 +129,16 @@ export function registerHouseholdRoomsIpc(deps: HouseholdRoomsIpcDeps): void {
     }
     if (!fallbackVault || fallbackVaultEnc !== enc) {
       fallbackVault?.zeroizeInMemory();
+      if (fallbackManager) {
+        const staleMgr = fallbackManager;
+        fallbackManager = null;
+        void staleMgr.dispose().catch(() => undefined);
+      }
+      lastConfidenceTest = null;
+      memberCalibrationPitches.clear();
+      fallbackManager = new HouseholdIsolationManager({
+        enabled: deps.config.value.tier10?.householdIsolation === true,
+      });
       fallbackVaultEnc = enc;
       syncedVault = false;
       fallbackVault = new HouseholdMemoryVault({

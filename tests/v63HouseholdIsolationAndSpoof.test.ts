@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { WyomingTcpClient } from "../plugins/home-assistant-mqtt/index.ts";
+import { ConfigStore } from "../src/core/config.ts";
 import { EncryptedStore } from "../src/core/encryptedStore.ts";
 import {
   CamppSpeakerMatcher,
@@ -25,10 +26,16 @@ import {
   validateHouseholdMemberId,
   type HouseholdTurnAuthContext,
 } from "../src/core/householdMemoryVault.ts";
+import { ToolSequenceGuard } from "../src/core/riskRules.ts";
 import {
   WyomingMultiRoomBridgeServer,
   WyomingMultiRoomRouter,
 } from "../src/core/wyomingMultiRoom.ts";
+import { createRoomProtocolsHandlers } from "../src/daemon/handlers/roomProtocolsHandlers.ts";
+import type {
+  HouseholdRoomsActionResult,
+  HouseholdRoomsStatusView,
+} from "../src/shared/v63HouseholdRoomsIpc.ts";
 
 const ROOT = resolve(import.meta.dirname, "..");
 const tempDirs: string[] = [];
@@ -909,13 +916,15 @@ describe("Phase v6.3 Track 1: CAM++ CPU Attribution, 4-Partition Cryptographic I
     expect(helperSrc).toContain('"owner_vault"');
     expect(helperSrc).toContain('obj.put("role", "member")');
 
-    // Verify every R.string.* referenced by HouseholdEnrollmentHelper exists in strings.xml.
+    // Verify every R.string.* referenced by HouseholdEnrollmentHelper exists in EN, JA, and ZH strings.xml.
+    const jaStringsSrc = readFileSync(join(ROOT, "phone-app/res/values-ja/strings.xml"), "utf8");
+    const zhStringsSrc = readFileSync(join(ROOT, "phone-app/res/values-zh/strings.xml"), "utf8");
     const referencedStrings = [...helperSrc.matchAll(/R\.string\.([a-z0-9_]+)/g)].map((m) => m[1]);
     expect(referencedStrings.length).toBeGreaterThanOrEqual(7);
     for (const key of referencedStrings) {
-      expect(stringsSrc, `Missing Android string resource "${key}"`).toContain(
-        `name="${key}"`,
-      );
+      expect(stringsSrc, `Missing EN Android string resource "${key}"`).toContain(`name="${key}"`);
+      expect(jaStringsSrc, `Missing JA Android string resource "${key}"`).toContain(`name="${key}"`);
+      expect(zhStringsSrc, `Missing ZH Android string resource "${key}"`).toContain(`name="${key}"`);
     }
 
     // Verify balanced braces/parens in HouseholdEnrollmentHelper.java.
@@ -926,5 +935,197 @@ describe("Phase v6.3 Track 1: CAM++ CPU Attribution, 4-Partition Cryptographic I
       expect(braces).toBeGreaterThanOrEqual(0);
     }
     expect(braces).toBe(0);
+  });
+
+  it("enforces persisted RoomPrivacyRule fail-closed in HouseholdMemoryVault & authorizeAction, blocks destructive tools in Guest Mode, and zeroizes RAM on daemon vault lock", async () => {
+    const dir = await makeTempDir("astra-v63-roomrules-lock-");
+    const enc = new EncryptedStore({ dataDir: dir, key: randomBytes(32) });
+
+    // 1. Persisted RoomPrivacyRule enforcement in HouseholdMemoryVault (even when ctx.roomRule is omitted!)
+    const mgr = new HouseholdIsolationManager({ enabled: true });
+    const aliceProfile = {
+      userId: "alice",
+      displayName: "Alice",
+      role: "member" as const,
+      deviceIds: ["dev-alice"],
+      memoryNamespace: memberPartitionName("alice"),
+      calendarIds: ["cal-alice"],
+    };
+    mgr.registerProfile(aliceProfile);
+
+    const vault = new HouseholdMemoryVault({
+      dataDir: dir,
+      encryptedStore: enc,
+      isolationManager: mgr,
+    });
+    const aliceBaseCtx: HouseholdTurnAuthContext = {
+      principalKind: "member",
+      userId: "alice",
+      displayName: "Alice",
+      authSource: "paired_device",
+    };
+    expect(
+      (await vault.writeMemory(aliceBaseCtx, "member:alice", { text: "ALICE_PRIVATE_ROOM_SECRET" })).ok,
+    ).toBe(true);
+    expect(
+      (await vault.writeMemory(aliceBaseCtx, "household_shared", { text: "SHARED_FAMILY_ITEM" })).ok,
+    ).toBe(true);
+
+    // Persist Guest-Only "patio" and Shared-Only "kitchen" rules into vault AND manager.
+    const patioRule = await vault.upsertRoomRule({
+      roomId: "patio",
+      guestModeOnly: true,
+      allowMemberMemories: false,
+    });
+    const kitchenRule = await vault.upsertRoomRule({
+      roomId: "kitchen",
+      guestModeOnly: false,
+      allowMemberMemories: false,
+    });
+    mgr.setRoomPrivacyRule(patioRule);
+    mgr.setRoomPrivacyRule(kitchenRule);
+
+    // Patio (guestModeOnly): caller omits ctx.roomRule -> MUST fail closed to guest (0 reads, 0 writes)!
+    const patioCtx: HouseholdTurnAuthContext = { ...aliceBaseCtx, roomId: "patio" };
+    const patioRead = await vault.readMemories(patioCtx);
+    expect(patioRead.effectivePrincipal).toBe("guest");
+    expect(patioRead.entries).toEqual([]);
+    const patioPrompt = await vault.assembleScopedPromptContext(patioCtx);
+    expect(patioPrompt.guestEphemeralOnly).toBe(true);
+    expect(patioPrompt.promptBlock).not.toContain("ALICE_PRIVATE_ROOM_SECRET");
+    expect(patioPrompt.promptBlock).not.toContain("SHARED_FAMILY_ITEM");
+    const patioWrite = await vault.writeMemory(patioCtx, "member:alice", { text: "should-block" });
+    expect(patioWrite.ok).toBe(false);
+    expect(patioWrite.persisted).toBe(false);
+
+    // Kitchen (allowMemberMemories: false): caller omits ctx.roomRule -> MUST allow shared ONLY, block member:alice!
+    const kitchenCtx: HouseholdTurnAuthContext = { ...aliceBaseCtx, roomId: "kitchen" };
+    const kitchenRead = await vault.readMemories(kitchenCtx);
+    expect(kitchenRead.entries.map((e) => e.partition)).toEqual(["household_shared"]);
+    const kitchenPrompt = await vault.assembleScopedPromptContext(kitchenCtx, {
+      requestedPartitions: ["member:alice", "household_shared"],
+    });
+    expect(kitchenPrompt.deniedPartitions).toContain("member:alice");
+    expect(kitchenPrompt.promptBlock).not.toContain("ALICE_PRIVATE_ROOM_SECRET");
+    expect(kitchenPrompt.promptBlock).toContain("SHARED_FAMILY_ITEM");
+    const kitchenMemberWrite = await vault.writeMemory(kitchenCtx, "member:alice", { text: "blocked" });
+    expect(kitchenMemberWrite.ok).toBe(false);
+    expect(kitchenMemberWrite.persisted).toBe(false);
+
+    // 2. HouseholdIsolationManager.authorizeAction enforces roomRules AND blocks isDestructive / requiresCryptographicAuth in Guest Mode!
+    expect(
+      mgr.authorizeAction(aliceProfile, {
+        tool: "recall",
+        roomId: "patio",
+        targetNamespace: "member:alice",
+      }).allowed,
+    ).toBe(false);
+    expect(
+      mgr.authorizeAction(aliceProfile, {
+        tool: "calendar_read",
+        roomId: "patio",
+        targetCalendarId: "cal-alice",
+      }).allowed,
+    ).toBe(false);
+    expect(
+      mgr.authorizeAction(aliceProfile, {
+        tool: "lights",
+        roomId: "patio",
+      }).allowed,
+    ).toBe(true);
+    expect(
+      mgr.authorizeAction(aliceProfile, {
+        tool: "lights",
+        roomId: "patio",
+        isDestructive: true,
+      }).allowed,
+    ).toBe(false);
+    expect(
+      mgr.authorizeAction(aliceProfile, {
+        tool: "recall",
+        roomId: "kitchen",
+        targetNamespace: "member:alice",
+      }).allowed,
+    ).toBe(false);
+    expect(
+      mgr.authorizeAction(aliceProfile, {
+        tool: "recall",
+        roomId: "kitchen",
+        targetNamespace: "household_shared",
+      }).allowed,
+    ).toBe(true);
+
+    mgr.guestMode = true;
+    expect(mgr.authorizeAction(aliceProfile, { tool: "lights", isDestructive: true }).allowed).toBe(
+      false,
+    );
+    expect(
+      mgr.authorizeAction(aliceProfile, { tool: "lights", requiresCryptographicAuth: true }).allowed,
+    ).toBe(false);
+    expect(mgr.authorizeAction(aliceProfile, { tool: "lights" }).allowed).toBe(true);
+
+    vault.zeroizeInMemory();
+    await mgr.dispose();
+
+    // 3. Daemon roomProtocolsHandlers zeroizes householdVault & clears RAM members/rules when vault locks!
+    const daemonDir = await makeTempDir("astra-v63-daemon-lock-");
+    const daemonEnc = new EncryptedStore({ dataDir: daemonDir, key: randomBytes(32) });
+    const config = new ConfigStore(join(daemonDir, "config.json"));
+    let locked = false;
+    const ctrl = createRoomProtocolsHandlers({
+      config,
+      getDataDir: () => daemonDir,
+      getEncryptedStore: () => (locked ? null : daemonEnc),
+      isLocked: () => locked,
+      getResourceGovernor: () => null,
+      getMcpHub: () => null,
+      getSequenceGuard: () => new ToolSequenceGuard(),
+      getExclusionPolicy: () => undefined,
+    });
+    const rpc = ctrl.buildRpcHandlers();
+    const fakeCtx = { emitEvent: () => undefined };
+
+    const enrollRes = (await rpc["household.enrollMember"]?.(
+      { userId: "alice", displayName: "Alice", role: "member" },
+      fakeCtx,
+    )) as HouseholdRoomsActionResult;
+    expect(enrollRes.ok).toBe(true);
+    expect(enrollRes.status.members).toHaveLength(1);
+
+    const unlockedInspect = (await rpc["household.inspectPartition"]?.(
+      { partition: "member:alice" },
+      fakeCtx,
+    )) as HouseholdRoomsActionResult;
+    expect(unlockedInspect.ok).toBe(true);
+    expect(unlockedInspect.inspection?.exists).toBe(true);
+
+    // Lock vault -> RAM members/rules/keys MUST be zeroized and uninspectable!
+    locked = true;
+    const lockedStatus = (await rpc["household.status"]?.({}, fakeCtx)) as HouseholdRoomsStatusView;
+    expect(lockedStatus.members).toEqual([]);
+    expect(lockedStatus.roomRules).toEqual([]);
+    expect(lockedStatus.wipeReceipts).toEqual([]);
+    expect(ctrl.getHouseholdManager().listProfiles()).toEqual([]);
+
+    const lockedInspect = (await rpc["household.inspectPartition"]?.(
+      { partition: "member:alice" },
+      fakeCtx,
+    )) as HouseholdRoomsActionResult;
+    expect(lockedInspect.ok).toBe(false);
+    expect(lockedInspect.inspection).toBeUndefined();
+    expect(lockedInspect.status.members).toEqual([]);
+
+    const lockedSpeakerTest = (await rpc["household.testSpeaker"]?.(
+      { roomId: "living_room", probeTarget: "alice" },
+      fakeCtx,
+    )) as HouseholdRoomsActionResult;
+    expect(lockedSpeakerTest.ok).toBe(false);
+
+    // Unlock vault again -> reloads cleanly from sealed disk!
+    locked = false;
+    const relockedStatus = (await rpc["household.status"]?.({}, fakeCtx)) as HouseholdRoomsStatusView;
+    expect(relockedStatus.members.some((m) => m.userId === "alice")).toBe(true);
+
+    await ctrl.dispose();
   });
 });

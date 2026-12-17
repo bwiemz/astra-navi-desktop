@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-17T19:42:34.948Z",
-  "attestedCommit": "ded0f7e0498d33be55cf87c33f0d86720a924c2d",
+  "generatedAt": "2026-12-17T19:50:10.417Z",
+  "attestedCommit": "aa556d3ed17c1d6fcacb4f1ca87d4446564236a4",
   "tierCounts": {
     "A": 36,
     "B": 92,
@@ -1949,14 +1949,14 @@
       "claimId": "CLM-86",
       "tier": "A",
       "status": "verified",
-      "attestedCommit": "ded0f7e0498d33be55cf87c33f0d86720a924c2d",
-      "attestedAt": "2026-12-17T19:41:27.198Z",
+      "attestedCommit": "aa556d3ed17c1d6fcacb4f1ca87d4446564236a4",
+      "attestedAt": "2026-12-17T19:50:10.417Z",
       "rowDigest": "36b8741eee253ec57c62a0e2ba208ebe498f2c9198ffd057fee8250b179d210d",
       "citedFiles": {
         "PRIVACY.md": "5d062de6cf10b0f2f4e7ea38246f55e425cbc2e713418fdef433425f1101cd9b",
         "SECURITY.md": "96d5a569b434be05c91111b25f6125aa15b1204904f822cfc9e91afc76041f05",
         "src/core/guidedCoach.ts": "ee33ea79c229d11411b41ae412f5dbf950d99ffe7150ffe8374b8d8ad9f62c1e",
-        "src/core/household.ts": "b73f980e7170cc421eb0aaa9127315bb82138d1130b4936c89c5fa47b5778e99",
+        "src/core/household.ts": "c7a7468b020236481f54a735b9f6d80e86915b2c62b48c75838fe019f821370c",
         "src/core/hubModelPins.ts": "61c78427648594e071eb9b5b2f65f117e9ecb6c5f5efbd4357e47bf9f4b45bfc",
         "src/core/missionInbox.ts": "7472d2f431e1b176bfce9048522a13df61ef349bbb32aefe73b71cc02aeabe99",
         "src/core/missionPlan.ts": "7c4faf1fe60031343100518a9b71bb306b0e46011469d52ea66773b04d3e20f8",
@@ -1969,7 +1969,7 @@
         "tests/p3AdversarialPhase2Hardening.test.ts": "96f4432577921858b8fd75603e29db88ebc4d3699e2fe3212622924f01b8611d",
         "tests/p3FaceDetectorPins.test.ts": "20e7f6b739083b84d9bd4ba003c1d9c5fd127364a0afafa4571291b7e2f1eaa2"
       },
-      "attestationDigest": "1e177ad680bfc076f43678979c68836ea44ea3741265f23f0d36aa4ac3373d09"
+      "attestationDigest": "623d95449d62884aa51334778fc851c10caf0f802a5807fd2989926ccff9bb56"
     },
     "CLM-87": {
       "claimId": "CLM-87",
@@ -3166,18 +3166,18 @@
       "claimId": "CLM-143",
       "tier": "B",
       "status": "verified",
-      "attestedCommit": "ded0f7e0498d33be55cf87c33f0d86720a924c2d",
-      "attestedAt": "2026-12-17T19:41:27.198Z",
+      "attestedCommit": "aa556d3ed17c1d6fcacb4f1ca87d4446564236a4",
+      "attestedAt": "2026-12-17T19:50:10.417Z",
       "rowDigest": "f6e904c671c219c89195a9fcb562fdb9f124d15c7d5ba58bc03dbcac1c6eab9e",
       "citedFiles": {
         "scripts/eval-v52-room-protocols.ts": "f452b10f0a78ebe6f81dbddeac2a703dff743f859061a8fe778648286a0d3871",
         "src/core/localApiServer.ts": "c5762bf0a7dd9143ff13f598154ad06b8b3744edd3a72dc9a9bcc69adab590a4",
         "src/core/matter14Local.ts": "56e3af7a9ec8e18fc3086bdf16484f7fa2163ac33cecdf5e98d252d885b50797",
         "src/core/wyomingMultiRoom.ts": "43242a713ea472324ab6c3abbcca0de46261adade4bf94a83a6305fdff27bcfa",
-        "src/daemon/handlers/roomProtocolsHandlers.ts": "381cd9103278a3f8064ede0908c45917768da1086632760b8448a986435501ca",
+        "src/daemon/handlers/roomProtocolsHandlers.ts": "263b7f59cdef3b1e623a7c4c8b674e8385362d80946d020d999db981a8002143",
         "tests/v52WyomingMultiRoomAndMatter14.test.ts": "69b7133347fc2d12527a333be4d29ad15216c3472e8b79ee0d35ccdd250e1fe7"
       },
-      "attestationDigest": "dfa458de6dbaee350c56360fe82e0dd79fca9ea82a31e554fb5198509829b69a"
+      "attestationDigest": "19b6ee35f933d89886f922d88220f948de3b8049ca970ac1c48f5307468b2185"
     },
     "CLM-144": {
       "claimId": "CLM-144",
@@ -3641,8 +3641,8 @@
       "claimId": "CLM-163",
       "tier": "A",
       "status": "verified",
-      "attestedCommit": "ded0f7e0498d33be55cf87c33f0d86720a924c2d",
-      "attestedAt": "2026-12-17T19:41:27.198Z",
+      "attestedCommit": "aa556d3ed17c1d6fcacb4f1ca87d4446564236a4",
+      "attestedAt": "2026-12-17T19:50:10.417Z",
       "rowDigest": "20a80bf25d94062613e78f035c2f80efb310872082fb8491a43aac10d377252c",
       "citedFiles": {
         "browser-bridge/content.js": "5c36dd8902b0633422863e351e895e64afd5d2015eb913a96088ed97be72757d",
@@ -3655,7 +3655,7 @@
         "src/core/riskRules/sequenceGuard.ts": "e26b89386f2e8c540a86da51653b1cafe0d5c3e42f92f13cac0b5e29294c2900",
         "src/core/shadowIfc.ts": "84b5248124327b5e1af45c49f144bbfb9017029a06ddf212a08616441ae8d04a",
         "src/core/webMcpBridge.ts": "d00200f15f70ba83ea424909a1d238b9d37c0a0d332e1052462cad0be3716230",
-        "src/daemon/handlers/roomProtocolsHandlers.ts": "381cd9103278a3f8064ede0908c45917768da1086632760b8448a986435501ca",
+        "src/daemon/handlers/roomProtocolsHandlers.ts": "263b7f59cdef3b1e623a7c4c8b674e8385362d80946d020d999db981a8002143",
         "src/main/approvalPreviewIpc.ts": "8c3d4eaebe76bf32ea56b8e2551eec325c6be43e6526f05ab0f10589d67412dd",
         "src/main/webMcpIpc.ts": "5482163d3ae4549e0db68d95b76c9f39e005cd1ac6eb367c503b929959a7dd4a",
         "src/preload/index.ts": "516b5b1c8d264a097af89aa18a0e0c550948d4b831f2e3e93c431ab48c43e810",
@@ -3668,14 +3668,14 @@
         "tests/v61IfcUxAndApprovalBudget.test.ts": "a59d79b86846d9cc3201d84b10025b5d252f96a7cc8834ab5ba8e66f2925749b",
         "tests/v61WebMcpChrome150.test.ts": "7738fa6c07fb68ab3210dd6813c7a99a93b7d56cffdf5467578a9dee0d30e658"
       },
-      "attestationDigest": "e38f5c1e9119d2ffdb8c24efa4ac0fc1cefd66130bb110bb5ab2d58ad1625d4d"
+      "attestationDigest": "f3cda4394c7aeb9cc10ac47fe8cef79f7ea9b203f257bbd8eaffe5747c0460a4"
     },
     "CLM-164": {
       "claimId": "CLM-164",
       "tier": "A",
       "status": "verified",
-      "attestedCommit": "ded0f7e0498d33be55cf87c33f0d86720a924c2d",
-      "attestedAt": "2026-12-17T19:41:27.198Z",
+      "attestedCommit": "aa556d3ed17c1d6fcacb4f1ca87d4446564236a4",
+      "attestedAt": "2026-12-17T19:50:10.417Z",
       "rowDigest": "44c61a27325ad4e20f85ad1a861aac03a2c8ce10cc4da7796a103f0a1a5df836",
       "citedFiles": {
         ".github/workflows/ci.yml": "ef8a86cdd5bbb33b3fc9d6b7d7995309771216268d644c5648c0ade325c45907",
@@ -3692,7 +3692,7 @@
         "src/core/matter14Local.ts": "56e3af7a9ec8e18fc3086bdf16484f7fa2163ac33cecdf5e98d252d885b50797",
         "src/core/proofCarryingWasi.ts": "34a0af73d430d54cf97aebeb3766b13c5668d3c9cd04d53a44a8c9f0b0b4bfcc",
         "src/daemon/handlers/dreaming3PccHandlers.ts": "ca3f75eff849977f087171912a105acd043cb5261007f0b7ebe41da88b294c84",
-        "src/daemon/handlers/roomProtocolsHandlers.ts": "381cd9103278a3f8064ede0908c45917768da1086632760b8448a986435501ca",
+        "src/daemon/handlers/roomProtocolsHandlers.ts": "263b7f59cdef3b1e623a7c4c8b674e8385362d80946d020d999db981a8002143",
         "src/main/settingsHandlers/smartHomeDreamingIpc.ts": "b95dbfa807c07e2632e3bb101ed7757794d4b8af1854b78054eeaf79c4a3f890",
         "src/preload/settings.ts": "f786ad0831d6dbe74de71328294cb40143b51cd8c19ee59bea55b90d26f91160",
         "src/renderer/src/settings/dreamingCompartmentsController.ts": "5d556f4692ac43ad5d2d959553e37497b4350ceb2a9b1ccf61ed3cac7de40bbf",
@@ -3711,7 +3711,7 @@
         "wasm-plugins-v2/homelab-ops/src/policy_core.rs": "24caa28038669b03f62d07037f096763c54c7eb66b271a70eecfb504fc8ee0c1",
         "wasm-plugins-v2/lan-game-copilot/src/policy_core.rs": "c14c5b13f135dd6b13c290814beac37affa021f7f3de6e412cc255ebb696cf97"
       },
-      "attestationDigest": "182ad0b0eeabba368c780fe0e378677bf2fc843b8db036989fc652c6b0c5eb82"
+      "attestationDigest": "7f9028c62eb2626ee9beb4bf05ad4fae869be59c87d408acf60cf959db69e197"
     },
     "CLM-165": {
       "claimId": "CLM-165",
@@ -3745,21 +3745,21 @@
       "claimId": "CLM-166",
       "tier": "A",
       "status": "verified",
-      "attestedCommit": "ded0f7e0498d33be55cf87c33f0d86720a924c2d",
-      "attestedAt": "2026-12-17T19:42:34.948Z",
-      "rowDigest": "56a67e8ea753ccd40d552c6d8c6f0d1bdf5924f5a3a5f74bc3b24d8f48a67818",
+      "attestedCommit": "aa556d3ed17c1d6fcacb4f1ca87d4446564236a4",
+      "attestedAt": "2026-12-17T19:50:10.417Z",
+      "rowDigest": "da76ea4a4f01e55d82dd2f269096709d27ecf78e84d6670887a5e9aaa87130e2",
       "citedFiles": {
         "NOTICE.md": "24c84bedefe9eff0fc924168eb1db92540d048a28a7c09b4bdae8870fecb53e6",
         "phone-app/java/app/astranavi/station/CompanionSettingsScreen.java": "882e9837baf8a302b4bc1bb31e553dc81068f4033975da5e39b1414dee40beeb",
         "phone-app/java/app/astranavi/station/HouseholdEnrollmentHelper.java": "ee030bcdf5308e26bf3a78cffba21b7d0db771963724996ab200dae7a6f629f5",
         "src/core/anlifeBundle.ts": "5c7065903ad455809d20186dfad728bf9dff208143345fc13e395506b0942eb7",
-        "src/core/household.ts": "b73f980e7170cc421eb0aaa9127315bb82138d1130b4936c89c5fa47b5778e99",
-        "src/core/householdMemoryVault.ts": "3221551932123a16664723323db3260019e68e9a855aec0bac4ea40e0cadebfc",
+        "src/core/household.ts": "c7a7468b020236481f54a735b9f6d80e86915b2c62b48c75838fe019f821370c",
+        "src/core/householdMemoryVault.ts": "980ae965dfaa5837000d9837a7d74ef8c8e019eca6ec616a41734c502f2f7514",
         "src/core/profileBackup.ts": "51b790a104f4788a306553a732450657fcccb248f5c567097f194428cccc8754",
         "src/core/voice/listener.ts": "83bdb8b4c131d1f7f1d7407113f616dfa5baad713913bc1aba966609cbf5bbfd",
         "src/core/wyomingMultiRoom.ts": "43242a713ea472324ab6c3abbcca0de46261adade4bf94a83a6305fdff27bcfa",
-        "src/daemon/handlers/roomProtocolsHandlers.ts": "381cd9103278a3f8064ede0908c45917768da1086632760b8448a986435501ca",
-        "src/main/settingsHandlers/householdRoomsIpc.ts": "e4c1a717099cdcd7072fd33a9ba6a3cdc1df4f4789f36f7b51c70158331c2ff9",
+        "src/daemon/handlers/roomProtocolsHandlers.ts": "263b7f59cdef3b1e623a7c4c8b674e8385362d80946d020d999db981a8002143",
+        "src/main/settingsHandlers/householdRoomsIpc.ts": "b2c670cd9e61e5f1cfe3772b834f6828743ea8c9835d200bbabef42c101a5e19",
         "src/main/settingsIpc.ts": "42955175cd26de90c27d2ba49017d8fe056e61cb1fb38ce1ea3c8d7a01922807",
         "src/preload/settings.ts": "f786ad0831d6dbe74de71328294cb40143b51cd8c19ee59bea55b90d26f91160",
         "src/renderer/src/settings/householdRoomsController.ts": "7d3767ec0c11df9d9efe009a4afc0958031f17ec8b4d2176125535c275f4e0d2",
@@ -3767,10 +3767,10 @@
         "src/shared/v63HouseholdRoomsIpc.ts": "da6116d1e2d4d15ea1b65e7f713d9edd9b5d6e71ea9b2ba0b65ca3a790be08a1",
         "tests/e2e/opaque/v63_household_rooms.e2e.ts": "068a05988c2bc652007305986b5050d2452534d493e3cdc442464c1b78492953",
         "tests/runtimeWiringContract.test.ts": "dbfeba0f9c75caa12bdaa096ac5e6c48c8ee76ca6f4c9d1318793deca0994166",
-        "tests/v63HouseholdIsolationAndSpoof.test.ts": "c53ecee7e56c310267948c34bca25740621de141575efa96a32f2b9c015ac5ee",
+        "tests/v63HouseholdIsolationAndSpoof.test.ts": "98e544cefac439657b695b6f17e1e18ce50d06f720074c3b13e19c168ff9ae2d",
         "tests/v63HouseholdRoomsUi.test.ts": "febcf49814e98da5dd6673c1f21e71e92cbf77f064ad1ef80d12c87f1c7557c6"
       },
-      "attestationDigest": "cf51afab054e3ec8cdb51bb1e7db00d4f56a9d7ec32fc72d64aea125a6709c3c"
+      "attestationDigest": "eba4a46ae4a56f520564b2b1b0b8793750ce70ae2d7200ace7c964f760e6222e"
     }
   }
 }
