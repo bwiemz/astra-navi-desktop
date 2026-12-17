@@ -138,4 +138,12 @@
     <string name="live_bubble_channel_name">Pocket Astra 悬浮气泡</string>
     <string name="live_bubble_channel_desc">用于进行中 Astra 任务的可选悬浮对话气泡。</string>
     <string name="live_bubble_shortcut_label">Astra 实时任务</string>
+    <string name="household_section_title">家庭成员与即时访客模式</string>
+    <string name="household_voice_aal0_notice">声纹仅作为 AAL0 路由提示，绝不会解锁 Owner Vault 或破坏性操作。</string>
+    <string name="household_guest_mode_label">即时访客模式（仅内存临时上下文，0 持久写入）</string>
+    <string name="household_member_id_hint">成员 ID（例如 alice）</string>
+    <string name="household_member_name_hint">显示名称（例如 Alice）</string>
+    <string name="household_enroll_button">登记家庭成员</string>
+    <string name="household_remove_button">移除成员</string>
+    <string name="household_members_empty">此手机尚未登记家庭成员。</string>
 </resources>

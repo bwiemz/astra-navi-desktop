@@ -449,14 +449,22 @@ export const USER_FACING_REGISTRY: readonly UserFacingWiringEntry[] = [
   },
   {
     id: "household",
-    status: "planned_v6_3",
+    status: "mounted",
     coreModule: "src/core/household.ts",
-    daemonOrMainModule: "src/main/settingsSchema.ts",
-    preloadModule: null,
-    preloadChannel: null,
-    preloadSymbol: null,
-    uiOrCliOrMobileSurface: null,
-    notes: "Pending v6.3: mount Household multi-member role enrollment and speaker isolation UI.",
+    daemonOrMainModule: "src/daemon/handlers/roomProtocolsHandlers.ts",
+    mainIpcModule: "src/main/settingsHandlers/householdRoomsIpc.ts",
+    preloadModule: "src/preload/settings.ts",
+    preloadChannel: "settings:household-status",
+    mainChannelConst: "HOUSEHOLD_ROOMS_IPC_CHANNELS.status",
+    preloadSymbol: "householdRooms",
+    uiOrCliOrMobileSurface: "src/renderer/src/settings/householdRoomsController.ts",
+    domAnchors: [
+      "household-rooms-root",
+      "hh-guest-mode-toggle",
+      "hh-enroll-member-btn",
+      "hh-diarization-consent",
+    ],
+    notes: "Mounted v6.3 Track 1: CPU CAM++ / 80-bin log-Mel Fbank speaker attribution, opt-in CC-BY-4.0 pyannote diarization, 4-partition HKDF household memory vault -> roomProtocolsHandlers + householdRoomsIpc -> preload householdRooms -> Settings Household & Rooms panel (+ Android Companion helper).",
   },
   {
     id: "reachyMini",
@@ -613,6 +621,7 @@ function loadRendererDomCorpus(): string {
     "src/renderer/src/settingsPanels/smartHomeMatterPanel.ts",
     "src/renderer/src/settingsPanels/pluginsFormalBadgePanel.ts",
     "src/renderer/src/settingsPanels/dreamingCompartmentsPanel.ts",
+    "src/renderer/src/settingsPanels/householdRoomsPanel.ts",
   ];
   return files
     .map((rel) => join(ROOT, rel))
@@ -650,8 +659,8 @@ describe("Roadmap v6 Runtime Wiring Contract & No-Vaporware CI Gate", () => {
 
     const mounted = USER_FACING_REGISTRY.filter((e) => e.status === "mounted");
     const planned = USER_FACING_REGISTRY.filter((e) => e.status !== "mounted");
-    expect(mounted.length).toBeGreaterThanOrEqual(25);
-    expect(planned.length).toBeGreaterThanOrEqual(3);
+    expect(mounted.length).toBeGreaterThanOrEqual(26);
+    expect(planned.length).toBeGreaterThanOrEqual(2);
 
     for (const requiredPlanned of [
       "betaTelemetryIpc",

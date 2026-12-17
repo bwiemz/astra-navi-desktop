@@ -138,4 +138,12 @@
     <string name="live_bubble_channel_name">Pocket Astra バブル</string>
     <string name="live_bubble_channel_desc">進行中の Astra ミッション向けオプトインフローティングバブル。</string>
     <string name="live_bubble_shortcut_label">Astra ライブミッション</string>
+    <string name="household_section_title">世帯メンバーと即時ゲストモード</string>
+    <string name="household_voice_aal0_notice">声紋は AAL0 ルーティングヒント専用であり、Owner Vault や破壊的操作のロック解除には決して使用されません。</string>
+    <string name="household_guest_mode_label">即時ゲストモード（RAM 専用・永続書き込み 0）</string>
+    <string name="household_member_id_hint">メンバー ID（例: alice）</string>
+    <string name="household_member_name_hint">表示名（例: Alice）</string>
+    <string name="household_enroll_button">世帯メンバーを登録</string>
+    <string name="household_remove_button">メンバーを削除</string>
+    <string name="household_members_empty">この端末に登録された世帯メンバーはまだいません。</string>
 </resources>
