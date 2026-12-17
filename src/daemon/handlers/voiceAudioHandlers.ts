@@ -20,7 +20,11 @@ import {
   type UtteranceBusTelemetrySnapshot,
 } from "../../core/receiptUtteranceBus.ts";
 import type { ResourceGovernor } from "../../core/resourceGovernor.ts";
-import type { Tier1SentinelPlane } from "../../core/sentinelPlane.ts";
+import {
+  isPauseOnlySentinelAbortReason,
+  isSpeechOnlySentinelAbortReason,
+  type Tier1SentinelPlane,
+} from "../../core/sentinelPlane.ts";
 import { ClipTranscriber } from "../../core/transcriber.ts";
 import type {
   DaemonVoice,
@@ -56,6 +60,12 @@ const VOICE_SAY_MAX_AUDIO_BYTES = 16 * 1024 * 1024;
 /** The size of each piece of sound `voice.say` sends, well under the IPC frame limit. */
 const VOICE_SAY_PIECE_BYTES = 256 * 1024;
 
+export interface VoiceStopSpeakingOptions {
+  preserveActiveTurn?: boolean;
+  bargeInReason?: string;
+  suppressBargeIn?: boolean;
+}
+
 export interface VoiceAudioHandlerDeps {
   config: ConfigStore;
   dataPath: string;
@@ -78,7 +88,7 @@ export interface VoiceAudioHandlerDeps {
   getIpcServer: () => DaemonIpcServer | null;
   setHandsOff?: (off: boolean) => Promise<void> | void;
   isScreenLocked?: () => boolean;
-  onVoiceStopSpeaking?: () => void;
+  onVoiceStopSpeaking?: (options?: VoiceStopSpeakingOptions) => void;
   onVoiceMuteChanged?: (state: { mic: boolean; voice: boolean }) => void;
 }
 
@@ -123,6 +133,7 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
   let boundBusSentinel: Tier1SentinelPlane | null = null;
   let daemonVoiceTurnSeq = 0;
   let activeDaemonVoiceTurnId: string | null = null;
+  let inReflexiveAbort = false;
 
   function getUtteranceBus(): ReceiptBoundUtteranceBus {
     const sentinel = tier1Sentinel();
@@ -179,10 +190,23 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
     return deps.getResourceGovernor?.()?.tier1Sentinel ?? null;
   }
 
+  function interruptDaemonAudioOnly(): void {
+    activeDaemonVoiceTurnId = null;
+    if (voice) {
+      void voice.then((built) => built.interrupt()).catch(() => undefined);
+    }
+  }
+
   function interruptSpeaking(reason = "voice_interrupt"): void {
-    if (activeDaemonVoiceTurnId) {
-      getUtteranceBus().triggerBargeIn(activeDaemonVoiceTurnId, reason);
-      activeDaemonVoiceTurnId = null;
+    const turnId = activeDaemonVoiceTurnId;
+    activeDaemonVoiceTurnId = null;
+    if (turnId && !inReflexiveAbort) {
+      inReflexiveAbort = true;
+      try {
+        getUtteranceBus().triggerBargeIn(turnId, reason);
+      } finally {
+        inReflexiveAbort = false;
+      }
     }
     if (voice) {
       void voice.then((built) => built.interrupt()).catch(() => undefined);
@@ -202,8 +226,21 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
     if (typeof patch.voice === "boolean") {
       voiceMuteState.voice = patch.voice;
       if (patch.voice) {
-        deps.onVoiceStopSpeaking?.();
-        interruptSpeaking();
+        const prevInAbort = inReflexiveAbort;
+        inReflexiveAbort = true;
+        try {
+          deps.onVoiceStopSpeaking?.({ preserveActiveTurn: true, suppressBargeIn: true });
+          const turnId = activeDaemonVoiceTurnId;
+          activeDaemonVoiceTurnId = null;
+          if (turnId && !prevInAbort) {
+            getUtteranceBus().triggerBargeIn(turnId, "voice_mute");
+          }
+        } finally {
+          inReflexiveAbort = prevInAbort;
+        }
+        if (voice) {
+          void voice.then((built) => built.interrupt()).catch(() => undefined);
+        }
       }
     }
     const snapshot = { ...voiceMuteState };
@@ -295,10 +332,19 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
         });
       },
       stopSpeaking: () => {
-        deps.onVoiceStopSpeaking?.();
-        const bus = getUtteranceBus();
-        bus.triggerBargeIn(activeDaemonVoiceTurnId ?? undefined, "voice_stop");
+        const turnId = activeDaemonVoiceTurnId;
         activeDaemonVoiceTurnId = null;
+        const bus = getUtteranceBus();
+        const prevInAbort = inReflexiveAbort;
+        inReflexiveAbort = true;
+        try {
+          deps.onVoiceStopSpeaking?.({ suppressBargeIn: true });
+          if (!prevInAbort) {
+            bus.triggerBargeIn(turnId ?? undefined, "voice_stop");
+          }
+        } finally {
+          inReflexiveAbort = prevInAbort;
+        }
         if (voice) {
           void voice.then((built) => built.interrupt()).catch(() => undefined);
         }
@@ -518,10 +564,26 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
   return {
     open: () => {
       voiceOpen = true;
-      tier1Sentinel()?.registerAbortHook("voice-audio-reflex", () => {
-        deps.onVoiceStopSpeaking?.();
-        interruptSpeaking();
-        deps.getBrain()?.interrupt();
+      tier1Sentinel()?.registerAbortHook("voice-audio-reflex", (reason) => {
+        if (inReflexiveAbort) return;
+        if (isPauseOnlySentinelAbortReason(reason)) {
+          // Pause-only barge-in must never destroy paused speech or interrupt active Brain work.
+          return;
+        }
+        const speechOnly = isSpeechOnlySentinelAbortReason(reason);
+        inReflexiveAbort = true;
+        try {
+          deps.onVoiceStopSpeaking?.({
+            preserveActiveTurn: speechOnly,
+            suppressBargeIn: true,
+          });
+          interruptDaemonAudioOnly();
+          if (!speechOnly) {
+            deps.getBrain()?.interrupt();
+          }
+        } finally {
+          inReflexiveAbort = false;
+        }
       });
     },
     interruptSpeaking,

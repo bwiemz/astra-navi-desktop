@@ -737,7 +737,7 @@ export class AstraDaemon {
       getIpcServer: () => this.ipcServer,
       setHandsOff: (off) => this.setHandsOff(off),
       isScreenLocked: () => this.isLocked() || this.screenLocked,
-      onVoiceStopSpeaking: () => this.uiBridge.onVoiceStopSpeaking?.(),
+      onVoiceStopSpeaking: (options) => this.uiBridge.onVoiceStopSpeaking?.(options),
       onVoiceMuteChanged: (state) => this.uiBridge.onVoiceMuteChanged?.(state),
     });
     this.roomProtocols = createRoomProtocolsHandlers({
