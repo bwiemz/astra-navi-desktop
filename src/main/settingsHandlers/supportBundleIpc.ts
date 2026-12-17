@@ -3,6 +3,7 @@ import { app, shell } from "electron";
 import { checkBootstrapStatus } from "../../core/bootstrap.ts";
 import type { CommunityPublisherKeyring } from "../../core/communityPublisherKeys.ts";
 import type { ConfigStore } from "../../core/config.ts";
+import type { CrashpadSummary } from "../../core/crashSummary.ts";
 import { writeExportFile } from "../../core/exportFiles.ts";
 import { dataDir, supportBundlesDir } from "../../core/paths.ts";
 import type { SelfCheckResult } from "../../core/selfCheck.ts";
@@ -25,6 +26,7 @@ export interface SupportBundleDeps {
     "ideBridge" | "wasmPlugins" | "station" | "publisherKeys"
   >;
   communityKeyStore?(): CommunityPublisherKeyring | null;
+  crashpadSummaries?(): Promise<readonly CrashpadSummary[]> | readonly CrashpadSummary[];
 }
 
 /**
@@ -45,10 +47,11 @@ export async function exportSupportBundle(
 ): Promise<SupportBundleResultView> {
   const { deps } = ctx;
   const { config } = deps;
-  const [selfRes, hwRes, bootRes] = await Promise.allSettled([
+  const [selfRes, hwRes, bootRes, crashpadRes] = await Promise.allSettled([
     deps.runSelfCheck ? deps.runSelfCheck() : Promise.resolve(null),
     ctx.probeHardware(false),
     checkBootstrapStatus(),
+    deps.crashpadSummaries ? Promise.resolve(deps.crashpadSummaries()) : Promise.resolve([]),
   ]);
 
   const redaction = collectConfigRedactionLists(
@@ -97,6 +100,9 @@ export async function exportSupportBundle(
     mcpEnvLiterals: redaction.mcpCredentials,
     extraSecretLiterals: redaction.identifiers,
     ...(deps.communityKeyStore?.() ? { communityKeys: deps.communityKeyStore() ?? undefined } : {}),
+    ...(crashpadRes.status === "fulfilled" && crashpadRes.value.length > 0
+      ? { crashpadSummaries: crashpadRes.value }
+      : {}),
   });
 
   const json = formatSupportBundleJson(bundle);

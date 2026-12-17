@@ -778,6 +778,7 @@ export const SEALED_FILES: readonly (readonly [string, string])[] = [
   ["updater-state", "her signed updater channel, staged update, quarantine, and boot-health rollback state"],
   ["crash-health", "her local opt-in sanitized crash ledger and session crash-free health counters"],
   ["interruption-log", "her local PII-scrubbed owner proactive interruption and reaction telemetry log"],
+  ["portal-tokens", "her encrypted Wayland xdg-desktop-portal restore_tokens keyed by compositor and session"],
   ["wasm-registry-floor", "her monotonic TUF anti-rollback WASM registry version floor"],
   [
     "wasm-capability-lockfile",

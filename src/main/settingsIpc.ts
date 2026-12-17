@@ -29,6 +29,7 @@ import type { DailyRitualsManager } from "../core/dailyRituals.ts";
 import type { AttentionArbiter } from "../core/attention.ts";
 import type { CloudProfileCardStore } from "../core/cloudProfileCard.ts";
 import type { CommunityPublisherKeyring } from "../core/communityPublisherKeys.ts";
+import type { CrashpadSummary } from "../core/crashSummary.ts";
 import type { SemanticContextPulse } from "../core/contextPulse.ts";
 import type { CostAuditLog } from "../core/costAudit.ts";
 import type { GuidedCoach } from "../core/guidedCoach.ts";
@@ -114,6 +115,13 @@ import {
 } from "./settingsHandlers/diagnosticsUpdatesIpc.ts";
 import { registerDreamingIpc } from "./settingsHandlers/dreamingIpc.ts";
 import { registerEvolutionSettingsIpc } from "./settingsHandlers/evolutionSettingsIpc.ts";
+import type {
+  ErasureCascadeExecutionResult,
+  ErasureCascadeReceipt,
+  ErasureReceiptStore,
+} from "../core/erasureCascade.ts";
+import type { MemoryOsStore } from "../core/memoryOs.ts";
+import { registerMemoryOsPrivacyIpc } from "./settingsHandlers/memoryOsPrivacyIpc.ts";
 import { registerMissionRecoveryIpc } from "./settingsHandlers/missionRecoveryIpc.ts";
 import { registerProjectWatchIpc } from "./settingsHandlers/projectWatchIpc.ts";
 import { registerSecurityGrantsIpc } from "./settingsHandlers/securityGrantsIpc.ts";
@@ -200,6 +208,7 @@ export interface SettingsIpcDeps {
   runSelfCheck?(): Promise<SelfCheckResult>;
   desktopSessionNotice?(): string | null;
   recentErrors?(): readonly string[];
+  crashpadSummaries?(): Promise<readonly CrashpadSummary[]> | readonly CrashpadSummary[];
   safeModeStatus?(): { active: boolean; consecutiveCrashes: number; reason: string | null };
   clearSafeMode?(): Promise<void>;
   /** Optional override for Settings "Check for Updates" (defaults to Ed25519 SignedRuntimeManifest verification). */
@@ -380,6 +389,15 @@ export interface SettingsIpcDeps {
   expressiveTtsStatus?(): ExpressiveGpuTtsStatus | null;
   dataDir?(): string;
   workspaceDir?(): string;
+  memoryOs?(): MemoryOsStore | null;
+  erasureReceiptStore?(): ErasureReceiptStore | null;
+  executeDaemonErasureCascade?(params: {
+    targetIds?: readonly string[];
+    matchTokens?: readonly string[];
+    compartmentId?: string;
+    reason: string;
+  }): Promise<ErasureCascadeExecutionResult>;
+  listDaemonErasureReceipts?(): Promise<ErasureCascadeReceipt[]>;
   sendToWindow(channel: string, payload?: unknown): void;
   rebuildTrayMenu(): void;
 }
@@ -1723,6 +1741,24 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       assertSettingsWindow,
       assertDataUnlocked,
       isDataLocked,
+    });
+
+    registerMemoryOsPrivacyIpc({
+      assertSettingsWindow,
+      assertDataUnlocked,
+      config,
+      getSettingsWindow: () => settingsWindow,
+      getMemoryOs: () => deps.memoryOs?.() ?? null,
+      getMemoryStore: () => deps.memoryStore?.() ?? null,
+      getErasureReceiptStore: () => deps.erasureReceiptStore?.() ?? null,
+      getEncryptedStore: () => deps.encryptedStore?.() ?? null,
+      getDataDir: () => deps.dataDir?.() || dataDir(),
+      ...(deps.executeDaemonErasureCascade
+        ? { executeDaemonErasureCascade: deps.executeDaemonErasureCascade }
+        : {}),
+      ...(deps.listDaemonErasureReceipts
+        ? { listDaemonErasureReceipts: deps.listDaemonErasureReceipts }
+        : {}),
     });
   }
 

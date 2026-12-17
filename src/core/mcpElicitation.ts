@@ -805,6 +805,29 @@ function validateSubmittedFormContent(
   return { ok: true, cleanContent };
 }
 
+/**
+ * Validates Captain-submitted form elicitation values against a validated
+ * `ValidatedFormField[]` schema (shared by main IPC and interactive modal UI).
+ */
+export function validateMcpElicitationFormSubmission(
+  fields: readonly ValidatedFormField[],
+  content: Readonly<Record<string, string | number | boolean>> | undefined,
+): { ok: true; cleanContent: Record<string, string | number | boolean> } | { ok: false; reason: string } {
+  const requiredKeys = fields.filter((f) => f.required).map((f) => f.key);
+  return validateSubmittedFormContent(
+    {
+      mode: "form",
+      serverId: "validated",
+      message: "validated",
+      fields,
+      requiredKeys,
+      sensitiveFields: fields.filter((f) => f.sensitiveFlagged).map((f) => f.key),
+      schemaBytes: 0,
+    },
+    content,
+  );
+}
+
 // ─── URL Mode Validation ─────────────────────────────────────────────────────
 
 /**

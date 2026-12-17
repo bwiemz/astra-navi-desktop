@@ -79,6 +79,8 @@ import { showInferenceBackend, wireInferenceBackend } from "./settings/inference
 import { showCustomBrainModels, wireCustomBrainModels } from "./settings/customBrainModels.ts";
 import { wireTraces } from "./settings/traces.ts";
 import { showSystem, wireSystem } from "./settings/system.ts";
+import { mountUpdatesDiagnosticsPanel } from "./settings/updatesDiagnosticsPanel.ts";
+import { mountMemoryOsPrivacyPanel } from "./settings/memoryOsPrivacyPanel.ts";
 import {
   showTacticalOfficer,
   showTacticalOfficerStatus,
@@ -783,6 +785,8 @@ wireCustomBrainModels(show, save);
 wireFleet(show);
 wireTraces();
 wireSystem(show, save);
+mountUpdatesDiagnosticsPanel(bridge, { autoLoad: true });
+mountMemoryOsPrivacyPanel(bridge, { autoLoad: true });
 wireTacticalOfficer(show, save);
 bridge.onWebcamStatus?.(showWebcamStatus);
 bridge.onPerchStatus?.(showPerchStatus);

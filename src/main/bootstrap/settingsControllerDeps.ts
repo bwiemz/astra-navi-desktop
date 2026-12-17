@@ -1,6 +1,12 @@
 import { join } from "node:path";
 import { app, safeStorage } from "electron";
 import type { ConfigStore } from "../../core/config.ts";
+import type { CrashpadSummary } from "../../core/crashSummary.ts";
+import type {
+  ErasureCascadeExecutionResult,
+  ErasureCascadeReceipt,
+} from "../../core/erasureCascade.ts";
+import type { SafeModeRollbackNotice } from "../../core/signedUpdater.ts";
 import {
   EncryptedStore,
   type KeyUnavailableError,
@@ -64,6 +70,8 @@ export interface SettingsControllerDepsContext {
   getSettingsController: () => SettingsController;
   getCachedPortalNotice: () => string | null;
   getRecentErrors: () => string[];
+  getCrashpadSummaries?: () => Promise<readonly CrashpadSummary[]>;
+  getSafeModeRollbackNotice?: () => SafeModeRollbackNotice | null;
   getLockedEncryptionError: () => KeyUnavailableError | null;
   setLockedEncryptionError: (err: KeyUnavailableError | null) => void;
   getRecoveryKeyringCtx: () => {
@@ -182,9 +190,18 @@ export function buildSettingsControllerDeps(
       return parts.length > 0 ? parts.join(" ") : null;
     },
     recentErrors: () => ctx.getRecentErrors(),
+    crashpadSummaries: () => ctx.getCrashpadSummaries?.() ?? Promise.resolve([]),
     safeModeStatus: () => {
       const sm = ctx.getDaemon()?.getSafeModeStatus();
       const attachedPresence = ctx.getAttachedPresence();
+      const rbNotice = ctx.getSafeModeRollbackNotice?.();
+      if (rbNotice?.active) {
+        return {
+          active: true,
+          consecutiveCrashes: rbNotice.consecutiveRapidCrashes,
+          reason: rbNotice.reason,
+        };
+      }
       return {
         active: sm?.safeMode ?? attachedPresence?.safeMode ?? false,
         consecutiveCrashes: sm?.consecutiveCrashes ?? attachedPresence?.consecutiveCrashes ?? 0,
@@ -711,6 +728,36 @@ export function buildSettingsControllerDeps(
     expressiveTtsStatus: () => voice.expressiveTtsStatus(),
     dataDir: () => ctx.getDaemon()?.getDataDir() ?? dataDir(),
     workspaceDir: () => ctx.getDaemon()?.getEnvironment()?.workspace ?? workspaceDir(),
+    memoryOs: () => ctx.getDaemon()?.getMemoryOs() ?? null,
+    erasureReceiptStore: () => ctx.getDaemon()?.getErasureReceiptStore() ?? null,
+    executeDaemonErasureCascade: async (params) => {
+      const daemon = ctx.getDaemon();
+      if (daemon) {
+        return (await daemon.invokeRpc(
+          "memory.erasureCascade",
+          params as Record<string, unknown>,
+        )) as ErasureCascadeExecutionResult;
+      }
+      const attachedClient = ctx.getAttachedClient();
+      if (ctx.isAttachedMode() && attachedClient) {
+        return attachedClient.call<ErasureCascadeExecutionResult>(
+          "memory.erasureCascade",
+          params as Record<string, unknown>,
+        );
+      }
+      throw new Error("Memory OS erasure daemon is not running.");
+    },
+    listDaemonErasureReceipts: async () => {
+      const daemon = ctx.getDaemon();
+      if (daemon) {
+        return (await daemon.invokeRpc("memory.erasureReceipts", {})) as ErasureCascadeReceipt[];
+      }
+      const attachedClient = ctx.getAttachedClient();
+      if (ctx.isAttachedMode() && attachedClient) {
+        return attachedClient.call<ErasureCascadeReceipt[]>("memory.erasureReceipts", {});
+      }
+      return [];
+    },
     sendToWindow: ctx.sendToWindow,
     rebuildTrayMenu: () => ctx.rebuildTrayMenu(),
   };

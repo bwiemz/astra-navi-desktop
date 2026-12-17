@@ -616,6 +616,124 @@ export class MemoryOsStore {
     );
   }
 
+  /**
+   * Read-only sanitized inspection snapshot across all 6 Memory OS tiers for the Settings
+   * *Memory & Privacy* panel. Never writes on cold boot and never exposes raw HKDF salts or
+   * decrypted compartment vault payloads.
+   */
+  getInspectionSnapshot(options: {
+    limit?: number;
+    compartmentId?: string;
+  } = {}): Promise<{
+    stats: MemoryOsStats;
+    tiers: {
+      coreFacts: CoreWorkingFact[];
+      scratchpad: WorkingScratchpadItem[];
+      episodicEvents: BitemporalEpisodicRecord[];
+      semanticNotes: SemanticNote[];
+      proceduralSkills: ProceduralSkillRecord[];
+      resourceArtifacts: ResourceArtifactRecord[];
+      compartments: Array<{
+        compartmentId: string;
+        label: string;
+        epoch: number;
+        entryCount: number;
+        createdAt: string;
+        updatedAt: string;
+      }>;
+      erasedCompartmentCount: number;
+    };
+  }> {
+    const limit = Math.max(1, Math.min(100, Math.trunc(options.limit ?? 25)));
+    const compFilter = options.compartmentId?.trim() || undefined;
+    return this.awaitBeforeRead().then(() =>
+      this.runSerialized(async () => {
+        const state = await this.ensureLoadedInternal();
+        const stats = this.computeStats(state);
+        const matchComp = <T extends { compartmentId: string }>(item: T): boolean =>
+          !compFilter || item.compartmentId === compFilter;
+
+        const coreFacts = state.coreWorking.facts
+          .filter(matchComp)
+          .sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.priority - a.priority)
+          .slice(0, limit)
+          .map((f) => ({ ...f, provenanceParents: [...f.provenanceParents] }));
+
+        const scratchpad = state.coreWorking.scratchpad
+          .filter(matchComp)
+          .slice(-limit)
+          .reverse()
+          .map((s) => ({ ...s, provenanceParents: [...s.provenanceParents] }));
+
+        const episodicEvents = state.episodicEvents
+          .filter(matchComp)
+          .slice()
+          .sort((a, b) => Date.parse(b.ingestedAt) - Date.parse(a.ingestedAt))
+          .slice(0, limit)
+          .map((e) => ({
+            ...e,
+            tags: [...e.tags],
+            provenanceParents: [...e.provenanceParents],
+          }));
+
+        const semanticNotes = state.semanticNotes
+          .filter(matchComp)
+          .slice(-limit)
+          .reverse()
+          .map((n) => this.cloneSemanticNote(n));
+
+        const proceduralSkills = state.proceduralSkills
+          .filter(matchComp)
+          .slice(-limit)
+          .reverse()
+          .map((sk) => this.cloneProceduralSkill(sk));
+
+        const resourceArtifacts = state.resourceArtifacts
+          .filter(matchComp)
+          .slice(-limit)
+          .reverse()
+          .map((r) => ({
+            ...r,
+            tags: [...r.tags],
+            provenanceParents: [...r.provenanceParents],
+          }));
+
+        const entryCountByComp = new Map<string, number>();
+        for (const entry of state.compartmentVault.entries) {
+          entryCountByComp.set(
+            entry.compartmentId,
+            (entryCountByComp.get(entry.compartmentId) ?? 0) + 1,
+          );
+        }
+        const compartments = state.compartmentVault.compartments
+          .filter((c) => !compFilter || c.compartmentId === compFilter)
+          .slice(0, limit)
+          .map((c) => ({
+            compartmentId: c.compartmentId,
+            label: c.label,
+            epoch: c.epoch,
+            entryCount: entryCountByComp.get(c.compartmentId) ?? 0,
+            createdAt: c.createdAt,
+            updatedAt: c.updatedAt,
+          }));
+
+        return {
+          stats,
+          tiers: {
+            coreFacts,
+            scratchpad,
+            episodicEvents,
+            semanticNotes,
+            proceduralSkills,
+            resourceArtifacts,
+            compartments,
+            erasedCompartmentCount: state.compartmentVault.erasedCompartments.length,
+          },
+        };
+      }),
+    );
+  }
+
   // ─── Tier 1: Core / Working Tier ────────────────────────────────────────────
 
   upsertCoreFact(

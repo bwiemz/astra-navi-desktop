@@ -90,6 +90,7 @@ import {
   type RendererStageEmbodimentConfig,
 } from "./main/stageBootstrap.ts";
 import { wireStageInteractions } from "./main/stageInteraction.ts";
+import { mountMcpElicitationModal } from "./main/mcpElicitationModal.ts";
 import { createWebcamPresenceManager } from "./main/webcamPresence.ts";
 
 declare global {
@@ -2264,6 +2265,7 @@ async function start(): Promise<void> {
   wireCoachPracticeButtons((action, pick) => bridge.coachPractice(action, pick));
   wireEmotePopover();
   wireAiReportDialog();
+  const mcpElicitationModal = mountMcpElicitationModal(bridge);
   new ResizeObserver(updateLayout).observe(balloon);
   new ResizeObserver(updateLayout).observe(askForm);
   new ResizeObserver(updateLayout).observe(marksRegion);
@@ -2290,6 +2292,7 @@ async function start(): Promise<void> {
     closing?.dispose();
     controlsIsland?.unmount();
     controlsIsland = null;
+    mcpElicitationModal?.dispose();
     voice.dispose();
   };
   window.addEventListener("pagehide", disposeStageOnUnload);
