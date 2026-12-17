@@ -42,6 +42,7 @@ export function buildWorkbenchControllerDeps(ctx: {
   config: ConfigStore;
   getDaemon: () => AstraDaemon | null;
   getAttachedClient: () => AttachedDaemonClient | null;
+  getLockedEncryptionError?: () => KeyUnavailableError | null;
   readRepairListRpc: () => Promise<unknown>;
 }): Omit<WorkbenchDeps, "relaunchApp"> {
   return {
@@ -80,6 +81,18 @@ export function buildWorkbenchControllerDeps(ctx: {
     recall: () => ctx.getDaemon()?.getRecall() ?? null,
     brain: () => ctx.getDaemon()?.getBrain() ?? null,
     roomProtocols: () => ctx.getDaemon()?.getRoomProtocols() ?? null,
+    a2aFleet: () => ctx.getDaemon()?.getA2aFleet() ?? null,
+    assertDataUnlocked: (actionLabel: string) => {
+      const err = ctx.getLockedEncryptionError?.();
+      if (err) {
+        throw new Error(
+          err.message || `Her encrypted data is locked; unlock it before ${actionLabel}.`,
+        );
+      }
+      if (ctx.getDaemon()?.isLocked()) {
+        throw new Error(`Her encrypted data is locked; unlock it before ${actionLabel}.`);
+      }
+    },
     attachedClient: () => ctx.getAttachedClient(),
     repairList: ctx.readRepairListRpc,
     retryBrainRepair: () => {

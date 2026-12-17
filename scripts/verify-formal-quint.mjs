@@ -75,6 +75,9 @@ export const QUINT_SPEC_MANIFEST = [
       "invalidSignatureAlwaysRejected",
       "handsOffAlwaysBlocksDispatch",
       "mutatingDispatchRequiresOwnerApproval",
+      "expiredOrForgedCardNeverDispatches",
+      "taintedOrVaultNeverCrossesNode",
+      "disconnectRollbackLeavesZeroOrphans",
     ],
   },
 ];
