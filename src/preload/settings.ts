@@ -160,6 +160,7 @@ import type {
   MemoryOsBridge,
 } from "../shared/v6MountedIpc.ts";
 import type { OnboardingShippingBridge } from "../shared/v61OnboardingShippingIpc.ts";
+import type { ComputeAudioBridge } from "../shared/v62ComputeAudioIpc.ts";
 import type {
   Dreaming3CompartmentsBridge,
   PluginsFormalVerificationBridge,
@@ -1112,6 +1113,33 @@ const bridge: SettingsBridge = {
     openBetaReportGithubIssue: (previewDigest) =>
       ipcRenderer.invoke("beta-report:open-github-issue", previewDigest) as ReturnType<
         OnboardingShippingBridge["openBetaReportGithubIssue"]
+      >,
+  },
+  computeAudio: {
+    status: () =>
+      ipcRenderer.invoke("settings:compute-audio-status") as ReturnType<
+        ComputeAudioBridge["status"]
+      >,
+    probeHardware: () =>
+      ipcRenderer.invoke("settings:compute-audio-probe-hardware") as ReturnType<
+        ComputeAudioBridge["probeHardware"]
+      >,
+    setSentinelKillSwitch: (engaged, reason) =>
+      ipcRenderer.invoke("settings:compute-audio-sentinel-kill-switch", {
+        engaged,
+        reason,
+      }) as ReturnType<ComputeAudioBridge["setSentinelKillSwitch"]>,
+    setQuantPreference: (req) =>
+      ipcRenderer.invoke("settings:compute-audio-set-quant", req) as ReturnType<
+        ComputeAudioBridge["setQuantPreference"]
+      >,
+    setByoLicenseConsent: (req) =>
+      ipcRenderer.invoke("settings:compute-audio-set-consent", req) as ReturnType<
+        ComputeAudioBridge["setByoLicenseConsent"]
+      >,
+    selectAudioTier: (req) =>
+      ipcRenderer.invoke("settings:compute-audio-select-tier", req) as ReturnType<
+        ComputeAudioBridge["selectAudioTier"]
       >,
   },
   smartHomeMatter: {

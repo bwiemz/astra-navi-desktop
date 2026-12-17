@@ -154,6 +154,7 @@ export type VoicePresenceProviderId =
   | "qwen3-omni"
   | "step-audio-2"
   | "kimi-audio"
+  | "kyutai-unmute-moshi-byo"
   | "personaplex-byo"
   | "audio2face-3d-v3.0-byo";
 
@@ -161,6 +162,7 @@ export type VoicePresenceLicenseId =
   | "Apache-2.0"
   | "MIT"
   | "BSD-3-Clause"
+  | "CC-BY-4.0"
   | "NVIDIA-Open-Model-License";
 
 export interface VoicePresenceProviderDescriptor {
@@ -245,6 +247,21 @@ export const VOICE_PRESENCE_PROVIDER_CATALOG: Readonly<
     estimatedPowerDeltaWatts: 27,
     targetMouthToEarMs: 180,
     notes: "Apache-2.0 audio foundation Talker strictly locked to tools: [].",
+  }),
+  "kyutai-unmute-moshi-byo": Object.freeze({
+    id: "kyutai-unmute-moshi-byo" as const,
+    name: "Kyutai Unmute / Moshi Rust Sidecar (Linux/WSL2 Opt-In CC-BY-4.0 STT/TTS)",
+    role: "talker" as const,
+    license: "CC-BY-4.0" as const,
+    bundledDefaultEligible: false,
+    defaultEnabled: false,
+    optInByo: true,
+    readOnlyTools: READ_ONLY_TALKER_TOOLS,
+    estimatedVramMiB: 2_560,
+    estimatedPowerDeltaWatts: 18,
+    targetMouthToEarMs: 145,
+    notes:
+      "Strictly opt-in Linux/WSL2 Rust candle moshi-server running Kyutai Unmute STT/TTS decoupled into Astra's llama-server (preserves GBNF tools, OWASP MCP10, WhisperInject taint & ReceiptBoundUtteranceBus). Requires explicit CC-BY-4.0 weights consent.",
   }),
   "personaplex-byo": Object.freeze({
     id: "personaplex-byo" as const,

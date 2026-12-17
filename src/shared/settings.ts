@@ -40,6 +40,7 @@ import type {
   MemoryOsBridge,
 } from "./v6MountedIpc.ts";
 import type { OnboardingShippingBridge } from "./v61OnboardingShippingIpc.ts";
+import type { ComputeAudioBridge } from "./v62ComputeAudioIpc.ts";
 import type {
   Dreaming3CompartmentsBridge,
   PluginsFormalVerificationBridge,
@@ -1705,6 +1706,8 @@ export interface SettingsBridge {
   anlifeBundle?: AnlifeBundleBridge;
   /** Roadmap v6.1 Track 2: Hardware-Fit badge, loopback local server auto-discovery, two-stage warmup & unified Beta Report drawer. */
   onboardingShipping?: OnboardingShippingBridge;
+  /** Roadmap v6.2 Track 1: 0-VRAM NPU/CPU Sentinel Kill Switch, Blackwell sm_120a quant policy & 3-Tier Audio/BYO consent. */
+  computeAudio?: ComputeAudioBridge;
   /** Roadmap v6.2 Track 2: Pure-Node Matter 1.4 controller (+ experimental 1.5.1 RAM-only cameras). */
   smartHomeMatter?: SmartHomeMatterBridge;
   /** Roadmap v6.2 Track 2: Opt-in Dreaming 3.0 DurableUn skills/style compartments & BF16->INT4 audit verdict. */

@@ -234,12 +234,12 @@ describe("Phase v5.3 Track 2: Opt-In Apache-2.0 Block-Diffusion Sidecar & DConst
     expect(disabledEdit.modeUsed).toBe("ar_fallback");
     expect(disabledEdit.outputText).toBe("AR baseline reply");
 
-    // Opt in & verify >= 2.0x speedup on parallel block unmasking
+    // Opt in & verify retired local simulated 4.67x speedup always falls back cleanly to AR baseline!
     const sidecar = router.getBlockDiffusionSidecar();
     expect(sidecar).not.toBeNull();
     if (!sidecar) throw new Error("Expected blockDiffusionSidecar to be initialized.");
     sidecar.setEnabled(true);
-    const fastEdit = router.executeOptInBlockDiffusionEdit(
+    const retiredLocalEdit = router.executeOptInBlockDiffusionEdit(
       {
         taskKind: "localized_code_edit",
         originalText: "let x = 1;",
@@ -249,8 +249,9 @@ describe("Phase v5.3 Track 2: Opt-In Apache-2.0 Block-Diffusion Sidecar & DConst
       },
       () => "ar-fallback",
     );
-    expect(fastEdit.modeUsed).toBe("block_diffusion");
-    expect(fastEdit.stepSpeedup).toBeGreaterThanOrEqual(2.0);
+    expect(retiredLocalEdit.modeUsed).toBe("ar_fallback");
+    expect(retiredLocalEdit.stepSpeedup).toBe(1);
+    expect(retiredLocalEdit.fallbackReason).toContain("local_simulated_block_diffusion_retired");
 
     // Without 3-run AR parity promotion, dLLM tool execution falls back cleanly to AR baseline!
     const unpromotedTool = await router.executeOptInBlockDiffusionToolCall({
@@ -301,7 +302,8 @@ describe("Phase v5.3 Track 2: Opt-In Apache-2.0 Block-Diffusion Sidecar & DConst
     expect(report.dconstrainCompiler.schemasCompiled).toBe(report.dconstrainCompiler.schemasTotal);
     expect(report.dconstrainCompiler.schemasTotal).toBeGreaterThanOrEqual(60);
     expect(report.dconstrainCompiler.breakoutEscapes).toBe(0);
-    expect(report.blockDiffusionSidecar.meanEditSpeedup).toBeGreaterThanOrEqual(2.0);
+    expect(report.blockDiffusionSidecar.localSimulatedSpeedupRetired).toBe(true);
+    expect(report.blockDiffusionSidecar.byoSglangLoopbackRoundtripOk).toBe(true);
   });
 
   it("blocks NaN promotion/confidence bypasses, third-party URL spoofing, escaped NUL smuggling, Policy IR crashes, NaN bounds, and ReDoS patterns", async () => {

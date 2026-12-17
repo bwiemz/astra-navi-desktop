@@ -9,6 +9,7 @@ import { MEMORY_OS_PRIVACY_NODES } from "./memoryOsPrivacyPanel.ts";
 import { MIND_VRAM_NODES, MIND_CUSTOM_HF_FORM_NODES, MIND_CUSTOM_AFTER_NODES, MIND_LANGUAGE_NODES } from "./mindPanel.ts";
 import { MIND_TACTICAL_SYSTEM_NODES } from "./mindSystemPanel.ts";
 import { ONBOARDING_V61_NODES } from "./onboardingV61Panel.ts";
+import { COMPUTE_SENTINEL_NODES } from "./computeSentinelPanel.ts";
 import { UPDATES_DIAGNOSTICS_NODES } from "./updatesDiagnosticsPanel.ts";
 import { SMART_HOME_MATTER_NODES } from "./smartHomeMatterPanel.ts";
 import { PLUGINS_FORMAL_BADGES_NODES } from "./pluginsFormalBadgePanel.ts";
@@ -32,6 +33,7 @@ export function mountSettingsPanels(doc: Document = document): void {
   mountPanelSlot(doc, "slot-memory-bottom", MEMORY_BOTTOM_NODES);
   mountPanelSlot(doc, "slot-memory-os-privacy", MEMORY_OS_PRIVACY_NODES);
   mountPanelSlot(doc, "slot-mind-vram", MIND_VRAM_NODES);
+  mountPanelSlot(doc, "slot-compute-sentinel", COMPUTE_SENTINEL_NODES);
   mountPanelSlot(doc, "slot-mind-custom-hf-form", MIND_CUSTOM_HF_FORM_NODES);
   mountPanelSlot(doc, "slot-mind-custom-after", MIND_CUSTOM_AFTER_NODES);
   mountPanelSlot(doc, "slot-mind-language", MIND_LANGUAGE_NODES);

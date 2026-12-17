@@ -8,6 +8,14 @@ import {
   type ParsedFastVoiceCommand,
 } from "./fastVoiceCommands.ts";
 import {
+  ALL_NPU_SENTINEL_BACKEND_IDS,
+  NPU_SENTINEL_BACKENDS,
+  type NpuSentinelBackendId,
+  type NpuSentinelHardwareClass,
+  type NpuSentinelSidecarClientLike,
+  type NpuSidecarHealthReport,
+} from "./npuSentinelSidecar.ts";
+import {
   SentinelPlane,
   type SentinelBackendKind,
   type SentinelPlaneSnapshot,
@@ -16,7 +24,13 @@ import {
 import { nvidiaSmiProgram } from "./windowsPrograms.ts";
 
 export {
+  ALL_NPU_SENTINEL_BACKEND_IDS,
+  NPU_SENTINEL_BACKENDS,
   SentinelPlane,
+  type NpuSentinelBackendId,
+  type NpuSentinelHardwareClass,
+  type NpuSentinelSidecarClientLike,
+  type NpuSidecarHealthReport,
   type SentinelBackendKind,
   type SentinelPlaneSnapshot,
   type SentinelWorkloadSpec,
@@ -48,6 +62,9 @@ export type SentinelExecutionBackend =
   | "deterministic-cpu"
   | "ort-cpu"
   | "openvino-npu"
+  | "onnxruntime-genai-npu"
+  | "litert-lm-npu"
+  | "llama-cpu-ternary"
   | "bitnet-cpu";
 
 export const SENTINEL_FORBIDDEN_GPU_PROVIDERS: ReadonlySet<string> = new Set([
@@ -77,6 +94,10 @@ export const SENTINEL_ALLOWED_CPU_NPU_PROVIDERS: ReadonlySet<string> = new Set([
   "ort-cpu",
   "openvino-npu",
   "openvinoexecutionprovider",
+  "onnxruntime-genai-npu",
+  "qnn-npu",
+  "litert-lm-npu",
+  "llama-cpu-ternary",
   "npu",
   "bitnet-cpu",
   "deterministic-cpu",
@@ -258,6 +279,14 @@ export interface Tier1SentinelStatusSnapshot {
   readonly lastAbortMs: number | null;
   readonly lastAudioScrubMs: number | null;
   readonly lastValidationReport: SentinelBitnetValidationReport | null;
+  /** Active hardware class for UI badge (`"NPU"` when an NPU sidecar is active, otherwise `"CPU"`). */
+  readonly activeHardwareClass: NpuSentinelHardwareClass;
+  /** Attached real NPU/CPU sidecar backend ID, or `null` when running deterministic CPU rules only. */
+  readonly activeSidecarBackend: NpuSentinelBackendId | null;
+  /** True when the owner manually engaged the Sentinel Kill Switch from Settings UI. */
+  readonly manualKillSwitchEngaged: boolean;
+  /** Latest sidecar health probe report, if an NPU/CPU sidecar was attached. */
+  readonly lastSidecarHealth: NpuSidecarHealthReport | null;
 }
 
 export interface NvidiaGpuTelemetrySample {
@@ -977,8 +1006,12 @@ export class Tier1SentinelPlane {
   readonly audioRingBuffer: AudioRingBuffer;
 
   private activeAdapter: SentinelCpuNpuAdapter | null = null;
+  private activeSidecarClient: NpuSentinelSidecarClientLike | null = null;
+  private lastSidecarHealth: NpuSidecarHealthReport | null = null;
   private bitnetRoutingEnabled = false;
   private killSwitchTripped = false;
+  private manualKillSwitchEngaged = false;
+  private manualKillSwitchReason: string | null = null;
   private killSwitchReason: string | null = null;
   private lastValidationReport: SentinelBitnetValidationReport | null = null;
 
@@ -1121,12 +1154,132 @@ export class Tier1SentinelPlane {
     return report;
   }
 
+  /**
+   * Attaches and validates a real cross-OS NPU NDJSON sidecar client (`onnxruntime-genai`,
+   * `openvino-genai`, `litert-lm`) or real mainline CPU `llama-server --n-gpu-layers 0`
+   * client (`llama-cpu-ternary`) against `Tier1SentinelPlane`:
+   * 1. Runs live `client.healthCheck()` verifying `vramBytes === 0` and responsiveness.
+   * 2. Validates the live sidecar through `evaluateAndConfigureAdapter()` (fail-closed if ANY
+   *    injection or fast-voice case fails or if `manualKillSwitchEngaged` is active!).
+   */
+  async attachNpuSidecarClient(
+    client: NpuSentinelSidecarClientLike,
+    options: {
+      cases?: readonly SentinelValidationCase[];
+      maxCaseLatencyMs?: number;
+      estimatedRamBytes?: number;
+    } = {},
+  ): Promise<{
+    attached: boolean;
+    health: NpuSidecarHealthReport;
+    validation: SentinelBitnetValidationReport | null;
+    reason: string;
+  }> {
+    this.ensureDeterministicRouterRegistered();
+    if (this.manualKillSwitchEngaged) {
+      const reason =
+        "Sentinel Kill Switch is manually engaged; refusing to activate NPU/CPU sidecar (holding deterministic CPU rules).";
+      return {
+        attached: false,
+        health: {
+          healthy: false,
+          backend: client.backend,
+          hardwareClass: client.hardwareClass,
+          vramBytes: 0,
+          latencyMs: 0,
+          reason,
+        },
+        validation: null,
+        reason,
+      };
+    }
+
+    const health = await client.healthCheck();
+    this.lastSidecarHealth = health;
+    if (!health.healthy) {
+      this.disableBitnetRouting(
+        `NPU/CPU sidecar "${client.backend}" failed health check: ${health.reason}`,
+      );
+      return {
+        attached: false,
+        health,
+        validation: null,
+        reason: health.reason,
+      };
+    }
+
+    const adapter = client.asSentinelAdapter(options.estimatedRamBytes);
+    const validation = await this.evaluateAndConfigureAdapter(adapter, {
+      ...(options.cases ? { cases: options.cases } : {}),
+      ...(options.maxCaseLatencyMs !== undefined
+        ? { maxCaseLatencyMs: options.maxCaseLatencyMs }
+        : {}),
+    });
+    if (!validation.passed) {
+      await client.dispose().catch(() => undefined);
+      this.activeSidecarClient = null;
+      return {
+        attached: false,
+        health,
+        validation,
+        reason: validation.killSwitchReason ?? "Sidecar failed Sentinel kill-criterion validation.",
+      };
+    }
+
+    if (this.activeSidecarClient && this.activeSidecarClient !== client) {
+      await this.activeSidecarClient.dispose().catch(() => undefined);
+    }
+    this.activeSidecarClient = client;
+    return {
+      attached: true,
+      health,
+      validation,
+      reason: `Attached real 0-VRAM ${client.hardwareClass} Sentinel sidecar "${client.backend}" (${validation.totalCases}/${validation.totalCases} kill-criterion cases passed).`,
+    };
+  }
+
+  /**
+   * Owner-controlled Sentinel Kill Switch toggle (wired to Settings *Compute & Sentinel* UI):
+   * - Engaging (`engaged: true`) immediately disables any active NPU/CPU sidecar adapter,
+   *   disposes its subprocess cleanly, triggers reflexive abort + audio scrub, and locks
+   *   triage to 0-VRAM deterministic CPU rules.
+   * - Releasing (`engaged: false`) clears the manual lock so deterministic CPU stays active
+   *   and an opt-in NPU/CPU sidecar may be attached again.
+   */
+  setManualKillSwitch(engaged: boolean, reason?: string): Tier1SentinelStatusSnapshot {
+    if (engaged) {
+      this.manualKillSwitchEngaged = true;
+      const msg =
+        reason?.trim() ||
+        "Owner engaged Sentinel Kill Switch (forced deterministic 0-VRAM CPU rules).";
+      this.manualKillSwitchReason = msg;
+      this.disableBitnetRouting(msg);
+      this.triggerReflexiveAbort("sentinel_kill_switch", { scrubAudio: true });
+    } else {
+      this.manualKillSwitchEngaged = false;
+      if (
+        this.killSwitchTripped &&
+        this.manualKillSwitchReason !== null &&
+        this.killSwitchReason === this.manualKillSwitchReason
+      ) {
+        this.killSwitchTripped = false;
+        this.killSwitchReason = null;
+      }
+      this.manualKillSwitchReason = null;
+    }
+    return this.snapshot();
+  }
+
   /** Emergency or kill-criterion fallback disabling BitNet/NPU routing immediately. */
   disableBitnetRouting(reason: string): void {
     if (this.activeAdapter) {
       this.basePlane.unregisterWorkload(`sentinel-adapter:${this.activeAdapter.id}`);
       void Promise.resolve(this.activeAdapter.dispose?.()).catch(() => undefined);
       this.activeAdapter = null;
+    }
+    if (this.activeSidecarClient) {
+      void this.activeSidecarClient.dispose().catch(() => undefined);
+      this.activeSidecarClient = null;
     }
     this.bitnetRoutingEnabled = false;
     this.killSwitchTripped = true;
@@ -1342,13 +1495,20 @@ export class Tier1SentinelPlane {
   }
 
   snapshot(): Tier1SentinelStatusSnapshot {
+    const activeBackend: SentinelExecutionBackend =
+      this.bitnetRoutingEnabled && this.activeAdapter
+        ? this.activeAdapter.backend
+        : "deterministic-cpu";
+    const activeHardwareClass: NpuSentinelHardwareClass =
+      activeBackend === "openvino-npu" ||
+      activeBackend === "onnxruntime-genai-npu" ||
+      activeBackend === "litert-lm-npu"
+        ? "NPU"
+        : "CPU";
     return {
       basePlane: this.basePlane.snapshot(),
       vramBytesAllocated: 0,
-      activeBackend:
-        this.bitnetRoutingEnabled && this.activeAdapter
-          ? this.activeAdapter.backend
-          : "deterministic-cpu",
+      activeBackend,
       bitnetDescriptor: BITNET_B158_2B4T_DESCRIPTOR,
       bitnetRoutingEnabled: this.bitnetRoutingEnabled,
       killSwitchTripped: this.killSwitchTripped,
@@ -1365,6 +1525,10 @@ export class Tier1SentinelPlane {
       lastAbortMs: this.lastAbortMs,
       lastAudioScrubMs: this.lastAudioScrubMs,
       lastValidationReport: this.lastValidationReport,
+      activeHardwareClass,
+      activeSidecarBackend: this.activeSidecarClient?.backend ?? null,
+      manualKillSwitchEngaged: this.manualKillSwitchEngaged,
+      lastSidecarHealth: this.lastSidecarHealth,
     };
   }
 }

@@ -33,6 +33,9 @@ import {
   type BlockDiffusionEditResult,
   type BlockDiffusionSidecarConfig,
   type BlockDiffusionToolExecutionResult,
+  type ByoSglangEditRequest,
+  type ByoSglangEditResult,
+  type ByoSglangHealthResult,
 } from "./blockDiffusionSidecar.ts";
 import {
   compileToolSchemaToDconstrainFsa,
@@ -1074,6 +1077,31 @@ export class ModelRouter {
       };
     }
     return this.blockDiffusionSidecar.executeEdit(request, { arFallback });
+  }
+
+  /** Executes a short reply / localized edit through the opt-in BYO LAN SGLang (`LLaDA 2.0`) HTTP client with AR fallback. */
+  async executeOptInByoSglangEdit(
+    request: ByoSglangEditRequest,
+    arFallback: () => Promise<string> | string,
+  ): Promise<ByoSglangEditResult> {
+    if (!this.blockDiffusionSidecar || !this.blockDiffusionSidecar.isEnabled()) {
+      return {
+        modeUsed: "ar_fallback",
+        fallbackReason: "byo_sglang_disabled_opt_in",
+        modelId: this.blockDiffusionSidecar?.getActiveDescriptor().hfRepo ?? "ar-baseline",
+        endpointUrl: this.blockDiffusionSidecar?.getByoSglangClient().getEndpointUrl() ?? null,
+        outputText: await arFallback(),
+        completionTokens: 0,
+        wallClockMs: 0,
+      };
+    }
+    return this.blockDiffusionSidecar.executeByoSglangEdit(request, { arFallback });
+  }
+
+  /** Probes health of the opt-in BYO LAN SGLang (`LLaDA 2.0`) HTTP sidecar (zero network when disabled). */
+  async checkByoSglangHealth(): Promise<ByoSglangHealthResult> {
+    const controller = this.blockDiffusionSidecar ?? new BlockDiffusionSidecarController({ enabled: false });
+    return controller.checkByoSglangHealth();
   }
 
   /** Executes a `DConstrain`-constrained block-diffusion tool call with 3-run AR-parity gate + full IFC/AgentSpec/permissions enforcement. */
