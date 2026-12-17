@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,13 +11,23 @@ import {
   type Node,
 } from "happy-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { Brain } from "../src/core/brain.ts";
+import { ConfigStore } from "../src/core/config.ts";
+import type { LocalEngine } from "../src/core/engine.ts";
+import type { EnvironmentFacts } from "../src/core/environment.ts";
+import { MemoryStore } from "../src/core/memory.ts";
+import {
+  APPROVAL_BUDGET_WRAP_UP_PROMPT,
+  runSharedToolLoop,
+} from "../src/core/sharedToolLoop.ts";
+import type { ChatSessionModelFunctions } from "node-llama-cpp";
 import {
   CapabilityGrantStore,
   SINGLE_TARGET_DECLASSIFY_MAX_USES,
   SINGLE_TARGET_DECLASSIFY_TTL_MS,
 } from "../src/core/capabilityGrants.ts";
 import { enrichActionPreviewWithCounterfactual } from "../src/core/dryRun.ts";
-import { toolVerdict, type PolicyContext } from "../src/core/permissions.ts";
+import { TOOLS, toolVerdict, type PolicyContext } from "../src/core/permissions.ts";
 import {
   APPROVAL_BUDGET_PAUSE_MESSAGE,
   ApprovalBudgetCircuitBreaker,
@@ -35,7 +46,7 @@ import {
   formatApprovalBudgetPauseCard,
   mayAnswer,
 } from "../src/renderer/src/conversation.ts";
-import type { AichanBridge, PermissionRequest } from "../src/shared/ipc.ts";
+import type { AichanBridge, BrainEvent, PermissionRequest } from "../src/shared/ipc.ts";
 
 const ROOT = process.cwd();
 
@@ -748,5 +759,239 @@ describe("Phase v6.1 Track 1: 4-Row ActionPreview Impact Cards, Provenance Drawe
     });
     const opaqueVerdict = await toolVerdict("run_command", { command: opaqueCmd }, baseCtx);
     expect(opaqueVerdict.decision).toBe("ask");
+  });
+
+  it("emits approval-budget-paused, blocks 0 subsequent tools, and returns a non-empty calm explanation (never empty string) when Brain trips approval budget mid-turn", async () => {
+    const rootDir = await makeTempWorkspace();
+    const workspace = join(rootDir, "workspace");
+    const outsideDir = join(rootDir, "outside");
+    await writeFile(join(rootDir, "source-note.txt"), "External note content", "utf8");
+    const seedFile = join(rootDir, "source-note.txt");
+    const config = new ConfigStore(join(rootDir, "config.json"));
+    await config.load();
+    const memory = new MemoryStore(join(rootDir, "memory.json"));
+    await memory.load();
+    const envFacts: EnvironmentFacts = {
+      userName: "tester",
+      home: rootDir,
+      workspace,
+      osName: "Linux",
+      desktop: "none",
+      commands: new Set(),
+    };
+
+    // Case A: Backend using runSharedToolLoop (managed-llama / openai / anthropic / gemini / mlx)
+    // Step 0 reads seedFile (taints turn via outside text); Steps 1..3 ask & write step-1..3.txt;
+    // Step 4 trips ApprovalBudgetCircuitBreaker (4 > 3); Step 5 must never run and Brain must
+    // finish with a single tool-free calm wrap-up explanation (never "").
+    const eventsA: BrainEvent[] = [];
+    const askedPromptsA: string[] = [];
+    let wrapUpPromptSeen: string | null = null;
+    let wrapUpAllowTools: boolean | null = null;
+    const savedHistoryA: unknown[] = [];
+
+    const mockEngineA = {
+      getHistory: () => [...savedHistoryA],
+      setHistory: (items: unknown[]) => {
+        savedHistoryA.length = 0;
+        savedHistoryA.push(...items);
+      },
+      renew: () => undefined,
+      modelChoice: () => "auto",
+      modelLabel: () => "mock-shared-loop",
+      isLoaded: () => true,
+      load: async () => undefined,
+      unload: async () => undefined,
+      dispose: async () => undefined,
+      countTokens: () => 16,
+      brainInfo: async () => ({ label: "mock-shared-loop" }),
+      routeSummary: () => ({ activeTaskId: "default", binding: null, offline: null }),
+      meter: () => ({
+        held: 16,
+        used: 16,
+        budget: 8192,
+        kind: "local",
+        provider: "local-llama",
+        offline: null,
+      }),
+      session: async () => ({
+        prompt: async (
+          _text: string,
+          opts: {
+            functions?: ChatSessionModelFunctions;
+            signal?: AbortSignal;
+            onTextChunk?: (c: string) => void;
+            turnTimeBudget?: { shouldWrapUp(): boolean; wrapUpPrompt?(): string | undefined };
+          },
+        ) => {
+          let callIdx = 0;
+          const scriptedCalls: Array<{ name: string; params: Record<string, unknown> }> = [
+            { name: TOOLS.readFile, params: { path: seedFile } },
+            { name: TOOLS.writeFile, params: { path: join(outsideDir, "step-1.txt"), content: "1" } },
+            { name: TOOLS.writeFile, params: { path: join(outsideDir, "step-2.txt"), content: "2" } },
+            { name: TOOLS.writeFile, params: { path: join(outsideDir, "step-3.txt"), content: "3" } },
+            { name: TOOLS.writeFile, params: { path: join(outsideDir, "step-4-blocked.txt"), content: "4" } },
+            { name: TOOLS.writeFile, params: { path: join(outsideDir, "step-5-blocked.txt"), content: "5" } },
+          ];
+          const res = await runSharedToolLoop({
+            functions: opts.functions,
+            maxToolSteps: 10,
+            maxParallelFunctionCalls: 1,
+            signal: opts.signal,
+            ...(opts.turnTimeBudget
+              ? {
+                  shouldWrapUp: () => opts.turnTimeBudget?.shouldWrapUp() === true,
+                  wrapUpPrompt: () => opts.turnTimeBudget?.wrapUpPrompt?.(),
+                }
+              : {}),
+            onTextChunk: opts.onTextChunk,
+            appendToolTurn: () => undefined,
+            appendWrapUpPrompt: (p) => {
+              wrapUpPromptSeen = p;
+            },
+            executeStep: async (req) => {
+              if (req.isWrapUp) {
+                wrapUpAllowTools = req.allowTools;
+                return {
+                  text: "Wrote the first three files and paused further actions after reaching the approval safety limit.",
+                  toolCalls: [],
+                  textAlreadyStreamed: false,
+                };
+              }
+              const spec = scriptedCalls[callIdx] ?? scriptedCalls[0];
+              if (!spec) throw new Error("Missing scripted call");
+              callIdx += 1;
+              return {
+                text: "",
+                toolCalls: [
+                  {
+                    id: `call_${callIdx}`,
+                    wireName: spec.name,
+                    params: spec.params,
+                  },
+                ],
+                textAlreadyStreamed: false,
+              };
+            },
+          });
+          return res.text;
+        },
+        decide: async () => ({ claimed: { value: 0 } }),
+      }),
+      anchor: async () => undefined,
+      wordBias: () => null,
+      refresh: () => undefined,
+      restingNow: () => undefined,
+      hooks: () => null,
+    } as unknown as LocalEngine;
+
+    const brainA: Brain = new Brain({
+      config,
+      memory,
+      environment: envFacts,
+      engine: mockEngineA,
+      historyFile: join(rootDir, "conv-a.json"),
+      emit: (ev) => {
+        eventsA.push(ev);
+        if (ev.type === "permission") {
+          askedPromptsA.push(ev.request.detail);
+          brainA.answerPermission(ev.request.id, "allow");
+        }
+      },
+    });
+
+    brainA.send("Read source-note.txt and update the workspace files.");
+    await brainA.whenIdle();
+
+    const pausedEventsA = eventsA.filter((e) => e.type === "approval-budget-paused");
+    const streamedTextA = eventsA
+      .filter((e): e is Extract<BrainEvent, { type: "text" }> => e.type === "text")
+      .map((e) => e.delta)
+      .join("")
+      .trim();
+
+    expect(pausedEventsA).toHaveLength(1);
+    expect(pausedEventsA[0]?.type === "approval-budget-paused" && pausedEventsA[0].summary.tripped).toBe(true);
+    expect(pausedEventsA[0]?.type === "approval-budget-paused" && pausedEventsA[0].summary.trippedScope).toBe("turn");
+    expect(askedPromptsA).toHaveLength(3);
+    expect(existsSync(join(outsideDir, "step-1.txt"))).toBe(true);
+    expect(existsSync(join(outsideDir, "step-2.txt"))).toBe(true);
+    expect(existsSync(join(outsideDir, "step-3.txt"))).toBe(true);
+    expect(existsSync(join(outsideDir, "step-4-blocked.txt"))).toBe(false);
+    expect(existsSync(join(outsideDir, "step-5-blocked.txt"))).toBe(false);
+    expect(wrapUpPromptSeen).toBe(APPROVAL_BUDGET_WRAP_UP_PROMPT);
+    expect(wrapUpAllowTools).toBe(false);
+    expect(streamedTextA.length).toBeGreaterThan(0);
+    expect(streamedTextA).toContain("paused further actions");
+    expect(eventsA.filter((e) => e.type === "error")).toHaveLength(0);
+    await brainA.dispose();
+
+    // Case B: Backend without runSharedToolLoop that emits "" after ApprovalBudgetExceededError
+    // Brain MUST still emit a non-empty calm pause notice (never "") and execute 0 post-trip tools.
+    const eventsB: BrainEvent[] = [];
+    const askedPromptsB: string[] = [];
+    const savedHistoryB: unknown[] = [];
+
+    const mockEngineB = {
+      ...mockEngineA,
+      getHistory: () => [...savedHistoryB],
+      setHistory: (items: unknown[]) => {
+        savedHistoryB.length = 0;
+        savedHistoryB.push(...items);
+      },
+      session: async () => ({
+        prompt: async (
+          _text: string,
+          opts: { functions?: ChatSessionModelFunctions },
+        ) => {
+          await opts.functions?.[TOOLS.readFile]?.handler({ path: seedFile } as never);
+          const wf = opts.functions?.[TOOLS.writeFile];
+          expect(wf).toBeDefined();
+          for (let i = 1; i <= 6; i += 1) {
+            await wf?.handler({
+              path: join(outsideDir, `fallback-${i}.txt`),
+              content: `item-${i}`,
+            } as never);
+          }
+          // Model returns empty string after trip: Brain must emit non-empty calm pause notice!
+          return "";
+        },
+        decide: async () => ({ claimed: { value: 0 } }),
+      }),
+    } as unknown as LocalEngine;
+
+    const brainB: Brain = new Brain({
+      config,
+      memory,
+      environment: envFacts,
+      engine: mockEngineB,
+      historyFile: join(rootDir, "conv-b.json"),
+      emit: (ev) => {
+        eventsB.push(ev);
+        if (ev.type === "permission") {
+          askedPromptsB.push(ev.request.detail);
+          brainB.answerPermission(ev.request.id, "allow");
+        }
+      },
+    });
+
+    brainB.send("Read source-note.txt and update fallback files.");
+    await brainB.whenIdle();
+
+    const pausedEventsB = eventsB.filter((e) => e.type === "approval-budget-paused");
+    const streamedTextB = eventsB
+      .filter((e): e is Extract<BrainEvent, { type: "text" }> => e.type === "text")
+      .map((e) => e.delta)
+      .join("")
+      .trim();
+
+    expect(pausedEventsB).toHaveLength(1);
+    expect(askedPromptsB).toHaveLength(3);
+    expect(existsSync(join(outsideDir, "fallback-3.txt"))).toBe(true);
+    expect(existsSync(join(outsideDir, "fallback-4.txt"))).toBe(false);
+    expect(existsSync(join(outsideDir, "fallback-5.txt"))).toBe(false);
+    expect(existsSync(join(outsideDir, "fallback-6.txt"))).toBe(false);
+    expect(streamedTextB).toContain(APPROVAL_BUDGET_PAUSE_MESSAGE);
+    await brainB.dispose();
   });
 });

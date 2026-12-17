@@ -1152,7 +1152,7 @@ export interface ChatSessionPromptOptions {
    * The turn's time budget (not `budgets`, the thought-token budget): once it says wrap up, the
    * shared tool loop starts no further tool step and finishes with a tool-free wrap-up.
    */
-  turnTimeBudget?: { shouldWrapUp(): boolean };
+  turnTimeBudget?: { shouldWrapUp(): boolean; wrapUpPrompt?(): string | undefined };
   beforeModelStep?: BeforeModelStepHook;
   onResponseChunk?: (chunk: { type: string; segmentType?: string; segmentEndTime?: number }) => void;
   onFunctionCallParamsChunk?: (chunk: {
@@ -1580,7 +1580,12 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
         maxTokens: options.maxTokens,
         signal: options.signal,
         ...(options.turnTimeBudget
-          ? { shouldWrapUp: () => options.turnTimeBudget?.shouldWrapUp() === true }
+          ? {
+              shouldWrapUp: () => options.turnTimeBudget?.shouldWrapUp() === true,
+              ...(options.turnTimeBudget.wrapUpPrompt
+                ? { wrapUpPrompt: () => options.turnTimeBudget?.wrapUpPrompt?.() }
+                : {}),
+            }
           : {}),
         onTextChunk: options.onTextChunk,
         modelResponseParts,
