@@ -319,7 +319,7 @@ jobs:
       - name: Install Linux dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y bubblewrap poppler-utils fd-find ripgrep rpm openssh-server xvfb libxtst6 dbus luajit python3-dbus python3-gi python3-yaml
+          sudo apt-get install -y bubblewrap poppler-utils fd-find ripgrep rpm openssh-server xvfb libxtst6 dbus luajit python3-dbus python3-gi python3-yaml python3-z3 libglib2.0-bin
           sudo ln -sf /usr/bin/fdfind /usr/local/bin/fd
       - name: Allow unprivileged user namespaces for bubblewrap
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true

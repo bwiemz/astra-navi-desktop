@@ -246,6 +246,27 @@ describe("release asset, legal, community & workflow completeness", () => {
       }
     }
   });
+
+  it("installs python3-z3 and libglib2.0-bin in package-linux and handles missing GLibUnix.signal_add in test-desktop-notify.py", () => {
+    const releaseLinuxSteps = stepsOf(jobOf(workflow("release.yml"), "package-linux"));
+    const installStep = releaseLinuxSteps.find((step) =>
+      step.includes("Install Linux dependencies"),
+    );
+    expect(installStep, "package-linux must have Install Linux dependencies step").toBeDefined();
+    const aptLine = (installStep ?? "")
+      .split("\n")
+      .find((line) => line.includes("apt-get install"));
+    expect(aptLine, "package-linux must run apt-get install").toBeDefined();
+    expect(aptLine).toMatch(/\bpython3-z3\b/);
+    expect(aptLine).toMatch(/\blibglib2\.0-bin\b/);
+
+    const notifyPy = readFileSync(join(ROOT, "scripts", "test-desktop-notify.py"), "utf8");
+    expect(notifyPy).toContain('getattr(glib_unix, "signal_add", None)');
+    expect(notifyPy).toMatch(/except\s*\([^)]*\bAttributeError\b[^)]*\)/);
+    expect(notifyPy).toContain(
+      "self.GLib.unix_signal_add(self.GLib.PRIORITY_DEFAULT, signum, handler)",
+    );
+  });
 });
 
 function workflow(name: string): string {

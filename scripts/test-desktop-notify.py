@@ -95,11 +95,16 @@ class Bindings:
 
     def on_signal(self, signum: int, handler: Callable[[], bool]) -> None:
         """Runs `handler` on the main loop when `signum` arrives (GLibUnix where GLib has it)."""
+        signal_add: Any = None
         try:
             self.gi.require_version("GLibUnix", "2.0")
             glib_unix: Any = importlib.import_module("gi.repository.GLibUnix")
-            glib_unix.signal_add(self.GLib.PRIORITY_DEFAULT, signum, handler)
-        except (ImportError, ValueError):
+            signal_add = getattr(glib_unix, "signal_add", None)
+        except (ImportError, ValueError, AttributeError):
+            signal_add = None
+        if callable(signal_add):
+            signal_add(self.GLib.PRIORITY_DEFAULT, signum, handler)
+        else:
             self.GLib.unix_signal_add(self.GLib.PRIORITY_DEFAULT, signum, handler)
 
 
