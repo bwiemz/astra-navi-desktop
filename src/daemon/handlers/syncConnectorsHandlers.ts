@@ -16,6 +16,7 @@ import {
   type ErasureCascadeReceipt,
 } from "../../core/erasureCascade.ts";
 import type { GameWatch } from "../../core/gameWatch.ts";
+import type { HostRamKvTierManager } from "../../core/hostRamKvTiering.ts";
 import type { InterruptionTelemetryStore } from "../../core/interruptionTelemetry.ts";
 import {
   IMPORTED_SKILL_NOTE,
@@ -40,7 +41,7 @@ import type {
   DreamingWindowState,
   MemoryDreamer,
 } from "../../core/memoryDreamer.ts";
-import { MemoryOsStore } from "../../core/memoryOs.ts";
+import { MEMORY_OS_SEALED_FILE, MemoryOsStore } from "../../core/memoryOs.ts";
 import type { OpenLoopTracker } from "../../core/openLoops.ts";
 import {
   holdImportedPersona,
@@ -145,6 +146,7 @@ export interface SyncConnectorsHandlerDeps {
   getMemoryDreamer: () => MemoryDreamer | null;
   getOpenLoops?: () => OpenLoopTracker | null;
   getInterruptionTelemetry?: () => InterruptionTelemetryStore | null;
+  getHostRamKvTier?: () => HostRamKvTierManager | null;
   getDreaming3Compartments?: () => Dreaming3CompartmentManager | null;
   getSkillLoader: () => SkillMdLoader | null;
   getImportedSkillRecord: () => ImportedSkillRecord | null;
@@ -171,7 +173,11 @@ export interface SyncConnectorsController {
   getActiveMissionLeaseManager(): MissionExecutorLeaseManager | null;
   getUniversalClipboard(): UniversalClipboardBridge | null;
   getMemoryOs(): MemoryOsStore;
+  getMemoryOsIfUnlocked(): MemoryOsStore | null;
   getErasureReceiptStore(): ErasureReceiptStore;
+  getErasureReceiptStoreIfUnlocked(): ErasureReceiptStore | null;
+  bindMemoryStore(memoryStore: MemoryStore): Promise<void>;
+  flushPendingMemoryOsSync(): Promise<void>;
   executeErasureCascade(input: {
     targetIds?: readonly string[];
     compartmentId?: string;
@@ -257,7 +263,12 @@ export function createSyncConnectorsHandlers(
   let syncEngine: PeerStateSyncEngine | null = null;
   let syncBridge: MemorySyncBridge | null = null;
   let memoryOsStore: MemoryOsStore | null = null;
+  let boundMemoryOsEnc: EncryptedStore | null = null;
   let erasureReceiptStore: ErasureReceiptStore | null = null;
+  let boundErasureEnc: EncryptedStore | null = null;
+  let boundMemoryStore: MemoryStore | null = null;
+  let unbindMemoryStoreHook: (() => void) | null = null;
+  let memoryOsSyncChain: Promise<void> = Promise.resolve();
   let syncIdentityKeys: {
     nodeId: string;
     ed25519PrivateKeyPem: string;
@@ -657,8 +668,14 @@ export function createSyncConnectorsHandlers(
     syncBridge = null;
     syncEngine = null;
     syncPairing = null;
+    unbindMemoryStoreHook?.();
+    unbindMemoryStoreHook = null;
+    boundMemoryStore = null;
+    memoryOsSyncChain = Promise.resolve();
     memoryOsStore = null;
+    boundMemoryOsEnc = null;
     erasureReceiptStore = null;
+    boundErasureEnc = null;
   }
 
   async function purgeConnectorData(
@@ -1067,6 +1084,48 @@ export function createSyncConnectorsHandlers(
     };
   }
 
+  function scheduleMemoryOsSync(store: MemoryStore): Promise<void> {
+    const enc = deps.getEncryptedStore();
+    if (!enc) return Promise.resolve();
+    const task = memoryOsSyncChain
+      .catch(() => undefined)
+      .then(async () => {
+        if (deps.getEncryptedStore() !== enc) return;
+        if (deps.getMemoryStore() !== store) return;
+        await getMemoryOs().syncFromMemoryStore(store);
+      });
+    memoryOsSyncChain = task.catch(() => undefined);
+    return task;
+  }
+
+  async function bindMemoryStore(memoryStore: MemoryStore): Promise<void> {
+    if (boundMemoryStore === memoryStore && unbindMemoryStoreHook !== null) return;
+    unbindMemoryStoreHook?.();
+    unbindMemoryStoreHook = null;
+    boundMemoryStore = memoryStore;
+    unbindMemoryStoreHook = memoryStore.onAfterPersist(async () => {
+      await scheduleMemoryOsSync(memoryStore);
+    });
+    const enc = deps.getEncryptedStore();
+    if (!enc) return;
+    // Catch-up sync & sealed hydration on startup/unlock ONLY when persisted records or
+    // memory-os.enc already exist (virgin cold-boot writes zero files, preserving CLM-60).
+    if (memoryStore.allHistory().length > 0) {
+      await scheduleMemoryOsSync(memoryStore);
+    } else if (existsSync(join(enc.dataDir, MEMORY_OS_SEALED_FILE))) {
+      await getMemoryOs().load();
+    }
+  }
+
+  async function flushPendingMemoryOsSync(): Promise<void> {
+    const mem = deps.getMemoryStore();
+    if (mem) await mem.waitForWrites().catch(() => undefined);
+    await memoryOsSyncChain.catch(() => undefined);
+    if (mem && deps.getEncryptedStore() && boundMemoryStore !== mem) {
+      await bindMemoryStore(mem);
+    }
+  }
+
   function getMemoryOs(): MemoryOsStore {
     const enc = deps.getEncryptedStore();
     if (!enc) {
@@ -1074,8 +1133,18 @@ export function createSyncConnectorsHandlers(
         "EncryptedStore is unavailable (vault locked): refusing unencrypted memory-os.json inside dataDir.",
       );
     }
-    memoryOsStore ??= new MemoryOsStore({ encryptedStore: enc });
+    if (!memoryOsStore || boundMemoryOsEnc !== enc) {
+      memoryOsStore = new MemoryOsStore({
+        encryptedStore: enc,
+        beforeRead: () => flushPendingMemoryOsSync(),
+      });
+      boundMemoryOsEnc = enc;
+    }
     return memoryOsStore;
+  }
+
+  function getMemoryOsIfUnlocked(): MemoryOsStore | null {
+    return deps.getEncryptedStore() ? getMemoryOs() : null;
   }
 
   function getErasureReceiptStore(): ErasureReceiptStore {
@@ -1085,8 +1154,15 @@ export function createSyncConnectorsHandlers(
         "EncryptedStore is unavailable (vault locked): refusing unencrypted erasure-receipts.json inside dataDir.",
       );
     }
-    erasureReceiptStore ??= new ErasureReceiptStore({ encryptedStore: enc });
+    if (!erasureReceiptStore || boundErasureEnc !== enc) {
+      erasureReceiptStore = new ErasureReceiptStore({ encryptedStore: enc });
+      boundErasureEnc = enc;
+    }
     return erasureReceiptStore;
+  }
+
+  function getErasureReceiptStoreIfUnlocked(): ErasureReceiptStore | null {
+    return deps.getEncryptedStore() ? getErasureReceiptStore() : null;
   }
 
   async function executeErasureCascade(input: {
@@ -1113,6 +1189,8 @@ export function createSyncConnectorsHandlers(
         memoryOs: getMemoryOs(),
         ...(input.vcrDir ? { vcrDir: input.vcrDir } : {}),
         interruptionTelemetry: deps.getInterruptionTelemetry?.() ?? null,
+        shadowIfcTracker: deps.getBrain()?.getShadowIfcTracker() ?? null,
+        hostRamKvTier: deps.getHostRamKvTier?.() ?? null,
         evalLogPaths: input.evalLogPaths,
         peerSync: syncEngine,
         dataDir: deps.dataPath,
@@ -1124,6 +1202,23 @@ export function createSyncConnectorsHandlers(
 
   async function listErasureReceipts(): Promise<ErasureCascadeReceipt[]> {
     return getErasureReceiptStore().listReceipts();
+  }
+
+  function parseBitemporalQueryParams(params: Record<string, unknown>) {
+    return {
+      ...(typeof params["entity"] === "string" ? { entity: params["entity"] } : {}),
+      ...(typeof params["attribute"] === "string" ? { attribute: params["attribute"] } : {}),
+      ...(typeof params["query"] === "string" ? { query: params["query"] } : {}),
+      ...(typeof params["asOfValid"] === "string" || typeof params["asOfValid"] === "number"
+        ? { asOfValid: params["asOfValid"] }
+        : {}),
+      ...(typeof params["asOfIngested"] === "string" || typeof params["asOfIngested"] === "number"
+        ? { asOfIngested: params["asOfIngested"] }
+        : {}),
+      ...(typeof params["compartmentId"] === "string" ? { compartmentId: params["compartmentId"] } : {}),
+      ...(params["includeSuperseded"] === true ? { includeSuperseded: true } : {}),
+      ...(typeof params["limit"] === "number" ? { limit: params["limit"] } : {}),
+    };
   }
 
   function buildRpcHandlers(): Record<string, DaemonRpcHandler> {
@@ -1459,24 +1554,18 @@ export function createSyncConnectorsHandlers(
           versionVector: syncEngine?.getVersionVector() ?? {},
         };
       },
-      "memoryOs.stats": () => getMemoryOs().getStats(),
-      "memoryOs.queryBitemporal": (params) =>
-        getMemoryOs().queryBitemporal({
-          ...(typeof params["entity"] === "string" ? { entity: params["entity"] } : {}),
-          ...(typeof params["attribute"] === "string" ? { attribute: params["attribute"] } : {}),
-          ...(typeof params["query"] === "string" ? { query: params["query"] } : {}),
-          ...(typeof params["asOfValid"] === "string" || typeof params["asOfValid"] === "number"
-            ? { asOfValid: params["asOfValid"] }
-            : {}),
-          ...(typeof params["asOfIngested"] === "string" || typeof params["asOfIngested"] === "number"
-            ? { asOfIngested: params["asOfIngested"] }
-            : {}),
-          ...(typeof params["compartmentId"] === "string"
-            ? { compartmentId: params["compartmentId"] }
-            : {}),
-          ...(params["includeSuperseded"] === true ? { includeSuperseded: true } : {}),
-          ...(typeof params["limit"] === "number" ? { limit: params["limit"] } : {}),
-        }),
+      "memoryOs.stats": async () => {
+        await flushPendingMemoryOsSync();
+        return getMemoryOs().getStats();
+      },
+      "memoryOs.queryBitemporal": async (params) => {
+        await flushPendingMemoryOsSync();
+        return getMemoryOs().queryBitemporal(parseBitemporalQueryParams(params));
+      },
+      "memoryOs.queryTimeline": async (params) => {
+        await flushPendingMemoryOsSync();
+        return getMemoryOs().queryTimeline(parseBitemporalQueryParams(params));
+      },
       "memory.erasureCascade": async (params) => {
         const reason =
           typeof params["reason"] === "string" && params["reason"].trim().length > 0
@@ -1526,7 +1615,11 @@ export function createSyncConnectorsHandlers(
     getActiveMissionLeaseManager: () => resolveActiveMissionLeaseManager(),
     getUniversalClipboard: () => resolveUniversalClipboard(),
     getMemoryOs,
+    getMemoryOsIfUnlocked,
     getErasureReceiptStore,
+    getErasureReceiptStoreIfUnlocked,
+    bindMemoryStore,
+    flushPendingMemoryOsSync,
     executeErasureCascade,
     listErasureReceipts,
     ensureSyncSubsystem,
