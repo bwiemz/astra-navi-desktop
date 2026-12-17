@@ -369,15 +369,16 @@ export interface BindPowerMonitorContinuityHandoffDeps {
   readonly onPowerWakeOrUnlock: () => void;
 }
 
-/**
- * Binds Electron `powerMonitor` suspend/resume & lock/unlock events to the 4-device continuity
- * lease ledger (`AttentionArbiter` / `FourDeviceLeaseLedger`) so desktop yields its active lease
- * cleanly on `suspend` (handing off to unlocked Phone/Watch/Room) and reclaims cleanly on `resume`
- * without duplicate alerts.
- */
-export function bindPowerMonitorContinuityHandoff(
-  deps: BindPowerMonitorContinuityHandoffDeps,
-): { dispose(): void } {
+export interface PowerMonitorContinuityDispatchers {
+  readonly onSuspend: () => void;
+  readonly onLockScreen: () => void;
+  readonly onResume: () => void;
+  readonly onUnlockScreen: () => void;
+}
+
+export function createPowerMonitorContinuityDispatchers(
+  deps: Omit<BindPowerMonitorContinuityHandoffDeps, "powerMonitor">,
+): PowerMonitorContinuityDispatchers {
   const yieldDesktopLease = (reason: string): void => {
     const arbiter = deps.getDaemon()?.getAttentionArbiter();
     if (arbiter) {
@@ -404,26 +405,41 @@ export function bindPowerMonitorContinuityHandoff(
     }
   };
 
-  const onSuspend = (): void => {
-    deps.onBeforeEvent?.();
-    yieldDesktopLease("system-suspend");
-    deps.onPowerSleepOrLock("system-suspend");
+  return {
+    onSuspend: (): void => {
+      deps.onBeforeEvent?.();
+      yieldDesktopLease("system-suspend");
+      deps.onPowerSleepOrLock("system-suspend");
+    },
+    onLockScreen: (): void => {
+      deps.onBeforeEvent?.();
+      yieldDesktopLease("screen-locked");
+      deps.onPowerSleepOrLock("screen-locked");
+    },
+    onResume: (): void => {
+      deps.onBeforeEvent?.();
+      reclaimDesktopLease();
+      deps.onPowerWakeOrUnlock();
+    },
+    onUnlockScreen: (): void => {
+      deps.onBeforeEvent?.();
+      reclaimDesktopLease();
+      deps.onPowerWakeOrUnlock();
+    },
   };
-  const onLockScreen = (): void => {
-    deps.onBeforeEvent?.();
-    yieldDesktopLease("screen-locked");
-    deps.onPowerSleepOrLock("screen-locked");
-  };
-  const onResume = (): void => {
-    deps.onBeforeEvent?.();
-    reclaimDesktopLease();
-    deps.onPowerWakeOrUnlock();
-  };
-  const onUnlockScreen = (): void => {
-    deps.onBeforeEvent?.();
-    reclaimDesktopLease();
-    deps.onPowerWakeOrUnlock();
-  };
+}
+
+/**
+ * Binds Electron `powerMonitor` suspend/resume & lock/unlock events to the 4-device continuity
+ * lease ledger (`AttentionArbiter` / `FourDeviceLeaseLedger`) so desktop yields its active lease
+ * cleanly on `suspend` (handing off to unlocked Phone/Watch/Room) and reclaims cleanly on `resume`
+ * without duplicate alerts.
+ */
+export function bindPowerMonitorContinuityHandoff(
+  deps: BindPowerMonitorContinuityHandoffDeps,
+): { dispose(): void } {
+  const { onSuspend, onLockScreen, onResume, onUnlockScreen } =
+    createPowerMonitorContinuityDispatchers(deps);
 
   deps.powerMonitor.on("suspend", onSuspend);
   deps.powerMonitor.on("lock-screen", onLockScreen);

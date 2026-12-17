@@ -227,7 +227,7 @@ import {
   collectDesktopRedactionExtrasHelper,
   confirmAndForgetConversations,
   emitCoachUnifiedTargetGazeHelper,
-  bindPowerMonitorContinuityHandoff,
+  createPowerMonitorContinuityDispatchers,
   loadAndBindCharacterBundleHelper,
   refreshAttachedSnapshotsHelper,
   refreshPluginSandboxTelemetryHelper,
@@ -2849,15 +2849,17 @@ async function main(): Promise<void> {
   };
   // Each event ends the start reading's re-checks (below): from then on the events say it.
   let lockAtStart: ScreenLockAtStart | null = null;
-  bindPowerMonitorContinuityHandoff({
-    powerMonitor,
+  const pmContinuity = createPowerMonitorContinuityDispatchers({
     getDaemon: () => daemon,
     getAttachedClient: () => attachedClient,
     isAttachedMode: () => attachedMode,
-    onBeforeEvent: () => lockAtStart?.stop(),
     onPowerSleepOrLock,
     onPowerWakeOrUnlock,
   });
+  powerMonitor.on("suspend", () => { lockAtStart?.stop(); pmContinuity.onSuspend(); });
+  powerMonitor.on("lock-screen", () => { lockAtStart?.stop(); pmContinuity.onLockScreen(); });
+  powerMonitor.on("resume", () => { lockAtStart?.stop(); pmContinuity.onResume(); });
+  powerMonitor.on("unlock-screen", () => { lockAtStart?.stop(); pmContinuity.onUnlockScreen(); });
   // The events only tell of a change, so the lock as it stands is read once, now they are
   // heard: started while locked, she would take it as unlocked until the next one. Windows only
   // (see screenLockAtStart.ts); macOS and Linux go on as before, sending nothing at attach.
