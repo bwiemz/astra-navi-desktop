@@ -45,7 +45,7 @@ const CLAIMS: readonly RegExp[] = [
   /\b[A-Z][\w ]{1,30} (?:closed|locked|paused|muted|saved|deleted|minimi[sz]ed)(?: up| down)?[.!]/,
   // "I've set…", "Astra has saved…", "Astra started…"
   new RegExp(
-    String.raw`\b(?:i(?:'ve| have)?|${NAVI_NAME}(?: has| is|'s)?)\s+(?:just |already |now |(?:gone|went) ahead and )?(?:set|saved|noted|logged|started|launched|opened|scheduled|added|created|written|remembered|cancelled|canceled|stopped|installed|paused|resumed|muted|unmuted|locked|closed|minimized|maximized|copied|skipped|lowered|raised|turned|deleted|removed|freed)\b`,
+    String.raw`\b(?:i(?:'ve| have)?|${NAVI_NAME}(?: has| is|'s)?)\s+(?:just |already |now |(?:gone|went) ahead and )?(?:set|saved|noted(?!\s+(?:that\s+)?(?:you|captain)\s+(?:said\s+no|declined|refused|vetoed)\b)|logged|started|launched|opened|scheduled|added|created|written|remembered|cancelled|canceled|stopped|installed|paused|resumed|muted|unmuted|locked|closed|minimized|maximized|copied|skipped|lowered|raised|turned|deleted|removed|freed)\b`,
     "i",
   ),
   // "Astra's pausing the music", "I'm turning it down now"
@@ -59,8 +59,8 @@ const CLAIMS: readonly RegExp[] = [
   /\b(?:timer|reminder|alarm|note|mission|job|download|install(?:ation)?)\b[^.!?]{0,30}?\b(?:is |has been |'s |are )?(?:set|saved|scheduled|started|running|launched|logged|cancelled|canceled|under way|underway|ticking|counting down)\b/i,
   // "Astra has you in for a 10-minute timer."
   /\bhas you (?:in|down|booked|set) for\b[^.!?]{0,30}?\b(?:timer|reminder|alarm)\b/i,
-  // "Setting a reminder for 6pm.", "Starting the render now."
-  /^\W*(?:setting|starting|opening|launching|saving|scheduling|logging|installing|cancelling|canceling|creating|writing|adding|downloading|converting|recording|pausing|resuming|muting|locking|closing|copying|skipping|turning (?:it|the|that))\b/i,
+  // "Setting a reminder for 6pm.", "Starting the render now.", "Forgetting that note."
+  /^\W*(?:setting|starting|opening|launching|saving|scheduling|logging|installing|cancelling|canceling|creating|writing|adding|downloading|converting|recording|pausing|resuming|muting|locking|closing|copying|skipping|forgetting|deleting|removing|running|turning (?:it|the|that))\b/i,
   // Promises about later, which only a set reminder can keep.
   new RegExp(
     String.raw`\b(?:i'll|i will|${NAVI_NAME}\s+will|${NAVI_NAME}'ll)\s+(?:remind|ping|notify|alert|tell|let) you\b`,
@@ -88,8 +88,8 @@ const CLAIMS: readonly RegExp[] = [
 ];
 
 const CLAIMS_OTHER_LANGUAGES: readonly RegExp[] = [
-  /(?:セット|設定|保存|記録|メモ|開始|起動|登録|停止|ミュート|ロック|コピー|再生)(?:した|しました|したよ|しといた|しておいた|完了|済み|しとく)|覚えた|覚えました|覚えておく|覚えとく|リマインドする|お知らせする/,
-  /(?:已经?|已)(?:帮你)?(?:设置|设定|设好|保存|记录|记下|记住|启动|打开|安排|暂停|静音|锁定|复制|关闭)|设置好了|设好了|记住了|记下了|保存好了|会提醒你|到时候提醒/,
+  /(?:セット|設定|保存|記録|メモ|開始|起動|登録|停止|ミュート|ロック|コピー|再生)(?:した|しました|したよ|しといた|しておいた|完了|済み|しとく)|覚えた|覚えました|覚えておく|覚えとく|リマインド(?:する|して(?:おく|おきます|おいた|おきました|あげる))|お知らせする/,
+  /(?:已经?|已)(?:为[您你]|替[您你]|给[您你]|帮[您你])?(?:设置|设定|设好|保存|记录|记下|记住|启动|打开|安排|暂停|静音|锁定|复制|关闭)|(?:设好|设置好|定好)[^。！？\n]{0,12}(?:提醒|闹钟|计时)|设置好了|设好了|记住了|记下了|保存好了|会提醒你|到时候提醒/,
 ];
 
 /**
@@ -124,7 +124,7 @@ const DONE: readonly RegExp[] = [
 
 const DONE_OTHER_LANGUAGES: readonly RegExp[] = [
   /(?:セット|設定|保存|記録|メモ|開始|起動|登録|停止|ミュート|ロック|コピー)(?:した|しました|したよ|しといた|しておいた|完了|済み)|覚えた|覚えました/,
-  /(?:已经?|已)(?:帮你)?(?:设置|设定|设好|保存|记录|记下|记住|启动|打开|安排|暂停|静音|锁定|复制|关闭)|设置好了|设好了|记住了|记下了|保存好了/,
+  /(?:已经?|已)(?:为[您你]|替[您你]|给[您你]|帮[您你])?(?:设置|设定|设好|保存|记录|记下|记住|启动|打开|安排|暂停|静音|锁定|复制|关闭)|(?:设好|设置好|定好)[^。！？\n]{0,12}(?:提醒|闹钟|计时)|设置好了|设好了|记住了|记下了|保存好了/,
 ];
 
 /** A sentence saying that something is NOT so, or was so before now, claims nothing new. */
@@ -135,7 +135,7 @@ const NOT_NOW_OTHER_LANGUAGES =
 
 /** A sentence that says outright that the thing did not happen. */
 const DENIES =
-  /\b(?:not|never|cannot|nothing|unable|without)\b|n['’]t\b|\b(?:failed|declined|refused)\b|^\W*no\s+\w+(?:\s+\w+)?\s+(?:was|were|is|are|has|have)\b/i;
+  /\b(?:not|never|cannot|nothing|unable|without)\b|n['’]t\b|\b(?:failed|declined|refused|vetoed)\b|^\W*no\s+\w+(?:\s+\w+)?\s+(?:was|were|is|are|has|have)\b/i;
 
 /**
  * Like `claimsAnAction`, but a sentence that says the thing did NOT happen ("That
@@ -245,12 +245,13 @@ export function claimsFlatly(reply: string): boolean {
 const LATER_RUN = "next time|when|whenever|while|once|if|after|until";
 /** Doing words for the things she has tools for. Writing, explaining and thinking are not among them. */
 const TOOL_DOING =
-  "ringing|pausing|resuming|muting|unmuting|locking|opening|launching|closing|setting|starting|installing|uninstalling|downloading|saving|copying|deleting|removing|sending|scheduling|playing|stopping|skipping|turning|lowering|raising|dimming|minimi[sz]ing|maximi[sz]ing|restarting|shutting|cancell?ing|reminding|pinging";
+  "ringing|running|pausing|resuming|muting|unmuting|locking|opening|launching|closing|setting|starting|installing|uninstalling|downloading|saving|copying|deleting|removing|forgetting|sending|scheduling|playing|stopping|skipping|turning|lowering|raising|dimming|minimi[sz]ing|maximi[sz]ing|restarting|shutting|cancell?ing|reminding|pinging";
 const HAPPENING_NOW: readonly RegExp[] = [
   new RegExp(
-    `^\\W*(?:captain,? )?(?:${TOOL_DOING})\\s+[^.!?]{1,40}?\\b(?:now|right now|right away|for you)\\b`,
+    `^\\W*(?:(?:got it|gotcha|sure|okay|alright|understood|on it|right|noted)[,!.]?\\s*)?(?:captain[,!.\\s—–-]{1,5})?(?:[—–-]\\s*)?(?:${TOOL_DOING})\\s+[^.!?]{1,45}?\\b(?:now|right now|right away|for you)\\b`,
     "i",
   ),
+  /^\W*(?:(?:got it|gotcha|sure|okay|alright|understood|on it|right|noted)[,!.\s—–-]+)?(?:captain[,!.\s—–-]+)?(?:forgetting|running)\s+(?:that|the|this|your)\b/i,
   new RegExp(
     `\\b(?:i'm|i am|${NAVI_NAME}\\s+is|${NAVI_NAME}'s)\\s+(?:${TOOL_DOING})\\s+[^.!?]{1,40}?\\b(?:now|right now|right away|for you)\\b`,
     "i",
@@ -279,7 +280,7 @@ export function saysItIsHappeningNow(reply: string): boolean {
       !/\b(?:want me to|shall i|should i|do you want|would you like|if you(?:'d)? like|happy to|glad to)\b|\?\s*$/i.test(
         sentence,
       ) &&
-      !NOT_NOW.test(sentence) &&
+      !NOT_NOW.test(sentence.replace(/\bno\s+reason\s+to\b/gi, " ")) &&
       !NOW_AS_ADVICE.test(sentence) &&
       HAPPENING_NOW.some((pattern) => pattern.test(sentence)),
   );
@@ -470,7 +471,7 @@ export function asksBack(reply: string): boolean {
 
 /** "Let me check the server status for you." / "Let Astra do the math properly." and then nothing. */
 const SAYS_SHE_WILL = new RegExp(
-  String.raw`^\W*(?:(?:ok(?:ay)?|sure|right|alright|got it|of course|certainly|one moment|one sec(?:ond)?|hold on|hang on)[,.!]?\s+)?(?:captain[,.!]?\s+)?(?:let me|let ${NAVI_NAME}|i(?:'ll| will| need to|'m going to| am going to| have to)|${NAVI_NAME}\s+(?:will|needs to|is going to|has to)|${NAVI_NAME}'ll|need to|needs to|going to|first,? (?:i|${NAVI_NAME})(?:'ll| will| needs? to)?)\s+(?:just |quickly |first |go and |go )?(?:check|look|find|search|pull up|read|fetch|ping|see (?:what|if|whether|how)|calculate|compute|do the math|work (?:that|it|this|the math|the numbers) out|run the numbers|crunch the numbers)\b`,
+  String.raw`^\W*(?:(?:ok(?:ay)?|sure|right|alright|got it|of course|certainly|one moment|one sec(?:ond)?|hold on|hang on)[,.!]?\s+)?(?:captain[,.!]?\s+)?(?:let me|let ${NAVI_NAME}|i(?:'ll| will| need to|'m going to| am going to| have to)|${NAVI_NAME}\s+(?:will|needs to|is going to|has to)|${NAVI_NAME}'ll|need to|needs to|going to|first,? (?:i|${NAVI_NAME})(?:'ll| will| needs? to)?)\s+(?:just |quickly |first |go and |go )?(?:check|look|find|search|pull up|read|fetch|ping|see (?:what|if|whether|how)|calculate|compute|do the math|work (?:that|it|this|the math|the numbers) out|run the numbers|crunch the numbers)\b|(?:探|調|確認|検索|思い出)(?:してみ(?:よう|ます|ましょう)|します|すね)|我来?(?:查|找|看)(?:一下|看)`,
   "i",
 );
 /** "I'll look once you tell me which one": waiting on the user, not stopped short. */
@@ -921,7 +922,7 @@ const ASKS_TO_WRITE_POLITELY = new RegExp(
  * "the downloads folder". Keeping a thing there is not keeping it in her notes.
  */
 const FILE_TARGET =
-  /\b[\w-]+\.(?:txt|md|markdown|json|csv|tsv|pdf|docx?|xlsx?|pptx?|odt|rtf|py|ts|js|html?|css|log|ya?ml|toml|ini|sh|png|jpe?g|gif|zip)\b|(?:^|[\s("'])(?:~|\.{1,2})?\/[\w.-]|\b[a-z]:\\|\b(?:desktop|folders?|director(?:y|ies)|files?|disk|drive|downloads|documents|calendar|clipboard|spreadsheet)\b|ファイル|フォルダ|デスクトップ|文件|桌面/i;
+  /\b[\w-]+\.(?:txt|md|markdown|json|csv|tsv|pdf|docx?|xlsx?|pptx?|odt|rtf|py|ts|js|html?|css|log|ya?ml|toml|ini|sh|png|jpe?g|gif|zip)\b|(?:^|[\s("'])(?:~|\.{1,2})?\/[\w.-]|\b[a-z]:\\|\b(?:desktop|folders?|director(?:y|ies)|(?<!\b(?:on|for\s+your|in\s+your)\s+)files?(?!\s+(?:away|it|that|this|them)\b)|disk|drive|downloads|documents|calendar|clipboard|spreadsheet)\b|ファイル|フォルダ|デスクトップ|文件|桌面/i;
 /**
  * "Save it to the shared drive", "note it in the README": somewhere that is not her notes or
  * her memory. "Note that on Friday…" is not one: there "that" opens what to note.
@@ -996,9 +997,9 @@ const SAYS_SHE_KEPT: readonly RegExp[] = [
     String.raw`^\W*(?:(?:got it|okay|ok|done|sure|right|alright|all right)\b[^.!?]{0,20}?(?:[,:;\u2013\u2014]|\s-)\s*)?(?:captain,?\s+)?(?:${KEEPS_IN_MEMORY})|\b(?:i(?:'ve| have)?|${NAVI_NAME}(?: has|'s)?)\s+(?:just\s+|now\s+)?(?:${KEEPS_IN_MEMORY})`,
     "i",
   ),
-  // "Astra saves that for you": her name, in the present, for what she does now.
+  // "Astra saves that for you", "Astra files away the correction": her name, in the present, for what she does now.
   new RegExp(
-    String.raw`\b${NAVI_NAME}\s+(?:now\s+)?(?:saves|stores|logs|files|records|memori[sz]es)\s+(?:it|that|this|them|your)\b`,
+    String.raw`\b${NAVI_NAME}\s+(?:now\s+)?(?:(?:saves|stores|logs|files|records|memori[sz]es)\s+(?:it|that|this|them|your)\b|files\s+away\s+(?:it|that|this|them|your|the\s+(?:correction|change|update|note|fact|detail|preference|info(?:rmation)?))\b)`,
     "i",
   ),
   // "Astra is noting that down", "I'm marking Skyfall as your big project", "I'm noting this:
@@ -1014,10 +1015,23 @@ const SAYS_SHE_KEPT: readonly RegExp[] = [
     "i",
   ),
   new RegExp(
-    String.raw`\b(?:i'll|i will|${NAVI_NAME}\s+will|${NAVI_NAME}'ll)\s+(?:always\s+)?(?:(?:remember|note|save|store|memori[sz]e)\s+(?:that|it|this|them)\b|remember\s*[.!,]|(?:remember|memori[sz]e|note|save|store)\s+(?!(?:to|if|when|whether|how|what|why|where|who|you|yourself)\b)[\w'"]|keep (?:that|it|this) in mind\b|make a note\b|(?:jot|write) (?:that|it|this) down\b)`,
+    String.raw`\b(?:i'll|i will|${NAVI_NAME}\s+will|${NAVI_NAME}'ll)\s+(?:always\s+|now\s+|just\s+)?(?:(?:remember|note|save|store|memori[sz]e)\s+(?:that|it|this|them)\b|remember\s*[.!,]|(?:remember|memori[sz]e|note|save|store)\s+(?!(?:to|if|when|whether|how|what|why|where|who|you|yourself)\b)[\w'"]|keep (?:that|it|this)(?:\s+in\s+mind)?\b|make a note\b|make sure (?:that\s+)?(?:it|that|this|[^.!?]{1,30}?)\s+is\s+(?:properly\s+|safely\s+)?(?:filed(?:\s+away)?|saved|noted|stored|logged|recorded)\b|(?:jot|write) (?:that|it|this) down\b)`,
     "i",
   ),
   /^\W*(?:captain,?\s+)?(?:saved|stored|memori[sz]ed)\s*[.!]+\s*$/i,
+  // "Peanut allergy noted and saved.", "Astra has you saved on file.", "peanut allergy saved for your file."
+  /\b(?:noted\s+and\s+saved|saved\s+and\s+noted|(?:saved|noted|stored)\s+(?:you\s+|that\s+|it\s+)?(?:on\s+(?:file|the\s+record)|(?:for|in)\s+your\s+file))\b/i,
+  // "Astra is updating your preference on the record", "I'll update my memory right away.",
+  // "Updating your preference now", "I've made that note for future reference.", "memory updated: ..."
+  new RegExp(
+    String.raw`(?:\b(?:(?:i(?:'m| am|'ll| will|'ve| have)?|${NAVI_NAME}(?:\s+is|'s|\s+will|'ll|\s+has)?)\s+(?:now\s+|just\s+)?|and\s+)|^\W*)(?:updat(?:ing|ed|e)|correct(?:ing|ed)|fix(?:ing|ed))\s+(?:my|your|her|the|${NAVI_NAME}'s)\s+(?:own\s+)?(?:memory|memories|notes?|preferences?|records?)\b`,
+    "i",
+  ),
+  new RegExp(
+    String.raw`\b(?:i(?:'ve| have)?|${NAVI_NAME}(?:\s+has|'s)?)\s+(?:just\s+|now\s+)?(?:made|added)\s+(?:that|this|a|the|my|your)\s+note\b`,
+    "i",
+  ),
+  /\b(?:memory|memories|notes?|preferences?|records?)\s+(?:(?:is|are|has\s+been|have\s+been)\s+)?(?:now\s+)?(?:updated|corrected|fixed)\b/i,
 ];
 /**
  * Her word that it is there: "It's in your notes now", "Your notes have it now", "Astra
@@ -1062,7 +1076,7 @@ const SAYS_IT_IS_THERE: readonly RegExp[] = [
   /\b(?:is|are|'s|'re)\s+(?:now\s+)?(?:noted|saved|logged|filed|recorded|stored)\s+as\s+(?:your|his|the|a|an)\b/i,
 ];
 const SAYS_SHE_KEPT_OTHER_LANGUAGES =
-  /覚えた|覚えました|覚えておく|覚えとく|覚え(?:てお|と)(?:いた|きました)|(?:メモ|記録|保存)(?:した|しました|したよ|しといた|しておいた|しておく|しとく|しておきます|しときます|完了|済み)|(?:已经?|已)(?:帮你)?(?:保存|记录|记下|记住|记入)|(?:已经?|已)把[^。！？]{1,24}?(?:保存|记录|记下|记住)|记住了|记下了|记下来(?:了|啦)|记住啦|记下啦|记好(?:了|啦)|记入了|记下[^。！？，,]{1,10}了|记在(?:脑海|脑子|心)里|保存好了|(?<![你您长長][^，,、。！？的我]{0,4})会记(?:住|得)/;
+  /覚えた|覚えました|覚えておく|覚えとく|覚え(?:てお|と)(?:いた|きました)|(?:メモ|記録|保存|修正|更新|上書き)(?:した|しました|したよ|しといた|しておいた|しておく|しとく|しておきます|しときます|完了|済み)|直した|直しました|直し(?:てお|と)(?:いた|きました)|(?:已经?|已)(?:为[您你]|替[您你]|给[您你]|帮[您你])?(?:保存|记录|记下|记住|记入|修改|更改|更新|修正|更正)|(?:已经?|已)把[^。！？]{1,24}?(?:保存|记录|记下|记住|修改|更新)|记住了|记下了|记下来(?:了|啦)|记住啦|记下啦|记好(?:了|啦)|记入了|记下[^。！？，,]{1,10}了|记在(?:脑海|脑子|心|小本本|笔记|备忘)(?:里|上|中)|保存好了|改好了|修改好了|更新好了|(?<![你您长長][^，,、。！？的我]{0,4})会记(?:住|得)/;
 /**
  * Her word that she has it in mind: "覚えてるよ", "我记得". As true of a note read back as of one
  * just made, so, like `SAYS_IT_IS_THERE`, it counts only where nothing was looked up.
@@ -1074,7 +1088,7 @@ const SAYS_IT_IS_THERE_OTHER_LANGUAGES =
  * she kept it) and a reassuring opener ("没问题，已经记下了", "心配ないよ、メモしておいたから").
  */
 const NO_DENIAL =
-  /忘れない(?!で)|忘れません|不会忘(?:记|掉)?|忘不了|没问题|没事|不用担心|别担心|問題ない|心配(?:いら|し)?ない/g;
+  /忘れない(?!で)|忘れません|もう間違えない|間違えない|間違えません|不会忘(?:记|掉)?|不会再?搞错|忘不了|没问题|没事|不用担心|别担心|問題ない|心配(?:いら|し)?ない/g;
 /**
  * "I forgot to note it". Not "别忘了" (telling him not to forget), "以后忘了…" or 忘れた時 ("if you
  * ever forget"), nor 忘れたら/忘れちゃう ("lest I forget").
@@ -1132,8 +1146,12 @@ function claimingSentences(reply: string): string[] {
         !NOT_A_CLAIM_OTHER_LANGUAGES.test(plain)
       );
     }
+    const plainEn = sentence.replace(
+      /,\s*not\s+(?!(?:yet|now|done|saved|noted|stored|kept|remembered|updated|fixed|corrected|changed|actually|possible|able|really)\b)/gi,
+      ", ",
+    );
     return (
-      !NOT_A_CLAIM.test(sentence) && !NOT_NOW.test(sentence) && !NEGATED_CAPABILITY.test(sentence)
+      !NOT_A_CLAIM.test(sentence) && !NOT_NOW.test(plainEn) && !NEGATED_CAPABILITY.test(sentence)
     );
   });
 }

@@ -147,6 +147,13 @@ import {
   findExclusionPolicyViolation,
 } from "./exclusionPolicy.ts";
 import { scrubTextForCloud } from "./hybridPipeline.ts";
+import {
+  countSpokenProseSentences,
+  hasEchoedAppMarker,
+  hasSpokenInlineMarkup,
+  sanitizeSpokenReply,
+  stripEchoedAppMarkers,
+} from "./voice/speechText.ts";
 import { createInterruptionHold, type HoldTimers, type InterruptionHold } from "./talkOverHold.ts";
 import {
   MARKS_TAINT_SOURCE,
@@ -668,6 +675,8 @@ interface QueuedMessage {
   lookup?: boolean;
   /** A second attempt at something she said she had kept for him, with no `remember` behind it. */
   keep?: boolean;
+  /** When follow-through already identified the exact tool to call on a correction retry. */
+  hintTool?: string;
   /** Bounded 1-shot recovery turn after a normal user turn produced no visible text. */
   emptyRetry?: boolean;
   /** True when the original empty user turn already succeeded with a tool call. */
@@ -1413,6 +1422,8 @@ export class Brain {
   private turnTools: ToolRecord[] = [];
   /** Chooses which tools to offer for a message, when that is switched on; made when first needed. */
   private router: ToolRouter | null = null;
+  /** Verified read-only `read_file` receipts from earlier turns in this conversation (cleared on new conversation). */
+  private sessionReadReceipts: VerifiedToolReceipt[] = [];
   /** The tools used or picked out in each of the last few replies, oldest first: a follow-up needs them still. */
   private readonly toolsOfLate: string[][] = [];
   /**
@@ -3325,6 +3336,7 @@ export class Brain {
     this.sequenceGuard.clear(CONVERSATION_SEQUENCE_SESSION);
     this.shadowIfc.clear();
     this.evidenceStancePolicy.clear();
+    this.sessionReadReceipts = [];
     this.lastStanceEvaluation = null;
     this.lastChaperoneEvaluation = null;
     if (this.deps.mcp && this.deps.mcp.sequenceGuard !== this.sequenceGuard) {
@@ -3545,6 +3557,27 @@ export class Brain {
           .map(({ fullName }) => fullName)
       : [];
     if (message.event) {
+      // Targeted follow-through retry where the exact missing tool is already known: keep the
+      // compact pinned tool prefix + that tool (avoiding dumping 45 unrelated tools onto a 9B
+      // model while preserving KV-cache prefix stability). `MORE_TOOLS_CORRECTION` has no
+      // `hintTool` and still receives all built-in tools.
+      if (
+        message.correction === true &&
+        message.hintTool &&
+        Object.hasOwn(all, message.hintTool) &&
+        this.pinnedBuiltinOrder.length > 0
+      ) {
+        const focusedNames = [...new Set([...this.pinnedBuiltinOrder, message.hintTool])];
+        const focusedEntries: [string, ChatSessionModelFunctions[string]][] = [];
+        for (const name of focusedNames) {
+          const fn = all[name];
+          if (fn) focusedEntries.push([name, fn]);
+        }
+        if (focusedEntries.length > 0) {
+          this.offeredFewer = focusedEntries.length < allNames.length;
+          return Object.fromEntries(focusedEntries);
+        }
+      }
       // Correction turns are queued as events and receive all built-in tools, but still enforce
       // the 48-tool MCP ceiling so up to 512 registered MCP schemas cannot ride on one retry,
       // AND preserve pinned built-in prefix order so retries do not shuffle earlier KV slots.
@@ -5487,17 +5520,34 @@ export class Brain {
         !isNonCorrectionEvent &&
         this.evidenceStancePolicy.listActiveAnchors().length > 0 &&
         classifyUserPushback(this.requestOwnWords || effectiveMessageText).isPushback;
+      const MAX_SPOKEN_PROSE_SENTENCES = 3;
+      let spokenProseSentencesEmitted = 0;
       if (
         !isNonCorrectionEvent &&
         (strictCfg.enabled || message.correction === true || hasAnchoredPushback)
       ) {
         this.moodStream.beginVerificationHold();
       } else if (!isNonCorrectionEvent) {
-        this.moodStream.beginSentenceVerificationGate(
-          (sentence) =>
-            preFlushVerifier.verifySync(sentence, []).verified &&
-            evaluateAiChaperoneReply(sentence, { requestedMirrorGain: 0 }).safe,
-        );
+        this.moodStream.beginSentenceVerificationGate((sentence) => {
+          if (
+            hasEchoedAppMarker(sentence) ||
+            !preFlushVerifier.verifySync(sentence, [], {
+              priorReadReceipts: this.sessionReadReceipts,
+            }).verified ||
+            !evaluateAiChaperoneReply(sentence, { requestedMirrorGain: 0 }).safe
+          ) {
+            return false;
+          }
+          if (message.spoken) {
+            if (sentence.includes("```") || hasSpokenInlineMarkup(sentence)) return false;
+            const sentCount = countSpokenProseSentences(sentence);
+            if (spokenProseSentencesEmitted + sentCount > MAX_SPOKEN_PROSE_SENTENCES) {
+              return false;
+            }
+            spokenProseSentencesEmitted += sentCount;
+          }
+          return true;
+        });
       }
       const turnLogprobs: TokenLogprobEntry[] = [];
       const stepTelemetries: ManagedLlamaStepTelemetry[] = [];
@@ -5618,6 +5668,19 @@ export class Brain {
           : [];
       this.lastTurnReceipts = turnReceipts;
       if (!signal.aborted && turnReceipts.length > 0) {
+        for (const receipt of turnReceipts) {
+          if (
+            receipt.tool === TOOLS.readFile &&
+            receipt.postConditionStatus === "verified" &&
+            receipt.callOutcome === "done" &&
+            receipt.dryRun !== true
+          ) {
+            this.sessionReadReceipts.push(receipt);
+          }
+        }
+        if (this.sessionReadReceipts.length > 50) {
+          this.sessionReadReceipts = this.sessionReadReceipts.slice(-50);
+        }
         this.evidenceStancePolicy.ingestVerifiedReceipts(turnReceipts);
         (deps.emit as (ev: BrainEvent | ToolReceiptsBrainEvent) => void)({
           type: "tool-receipts",
@@ -5628,6 +5691,7 @@ export class Brain {
       let zeroToolSpanCaution: string | null = null;
       let preFlushGuarded = false;
       let verifiedMutated = false;
+      let spokenSanitized = false;
       let unmatchedCompletionClaim = false;
       let conformalAbstained = false;
       let rawFullReplyForFollowThrough = "";
@@ -5694,8 +5758,12 @@ export class Brain {
               }
             } else {
               const zeroSpan = deps.onnxSpanVerifier
-                ? await preFlushVerifier.verifyAsync(candidateText, [], evidenceForAsync)
-                : preFlushVerifier.verifySync(candidateText, []);
+                ? await preFlushVerifier.verifyAsync(candidateText, [], evidenceForAsync, {
+                    priorReadReceipts: this.sessionReadReceipts,
+                  })
+                : preFlushVerifier.verifySync(candidateText, [], {
+                    priorReadReceipts: this.sessionReadReceipts,
+                  });
               if (!zeroSpan.verified) {
                 preFlushGuarded = true;
                 unmatchedCompletionClaim = true;
@@ -5778,11 +5846,43 @@ export class Brain {
               candidateText = chaperoneEval.replyText;
               verifiedMutated = true;
             }
-            this.openReply();
-            this.moodStream.commitHold(
-              candidateText,
-              verifiedMutated ? { mood: "worried", dropBufferedMoods: true } : undefined,
-            );
+            if (hasEchoedAppMarker(candidateText)) {
+              const stripped = stripEchoedAppMarkers(candidateText);
+              if (stripped !== candidateText) {
+                candidateText = stripped;
+                spokenSanitized = true;
+              }
+            }
+            if (message.spoken && !isNonCorrectionEvent) {
+              const remainingBudget = Math.max(
+                0,
+                MAX_SPOKEN_PROSE_SENTENCES - spokenProseSentencesEmitted,
+              );
+              const cleanedSpoken = sanitizeSpokenReply(candidateText, {
+                maxProseSentences: remainingBudget,
+              });
+              if (cleanedSpoken !== candidateText) {
+                candidateText = cleanedSpoken;
+                spokenSanitized = true;
+              }
+            }
+            if (
+              hadPreToolText &&
+              this.replyText.length > 0 &&
+              !/\n$/.test(this.replyText) &&
+              candidateText.startsWith("```")
+            ) {
+              candidateText = `\n\n${candidateText}`;
+            }
+            if (candidateText.length > 0) {
+              this.openReply();
+              this.moodStream.commitHold(
+                candidateText,
+                verifiedMutated ? { mood: "worried", dropBufferedMoods: true } : undefined,
+              );
+            } else {
+              this.moodStream.commitHold("");
+            }
           } else {
             this.moodStream.commitHold("");
           }
@@ -5795,8 +5895,12 @@ export class Brain {
               ? this.buildTurnEvidenceText(effectiveMessageText)
               : undefined;
             const zeroSpan = deps.onnxSpanVerifier
-              ? await preFlushVerifier.verifyAsync(this.replyText, [], evidenceForAsync)
-              : preFlushVerifier.verifySync(this.replyText, []);
+              ? await preFlushVerifier.verifyAsync(this.replyText, [], evidenceForAsync, {
+                  priorReadReceipts: this.sessionReadReceipts,
+                })
+              : preFlushVerifier.verifySync(this.replyText, [], {
+                  priorReadReceipts: this.sessionReadReceipts,
+                });
             if (!zeroSpan.verified) {
               preFlushGuarded = true;
               unmatchedCompletionClaim = true;
@@ -5814,7 +5918,7 @@ export class Brain {
       // (see `followThrough.ts`), and what that calls for is carried out in order.
       // Skipped when Strict Verified Mode already safely abstained before emission.
       const { followUps, falseClaim: checkFalseClaim } = conformalAbstained
-        ? { followUps: [] as { found: TracedCheck["found"]; did: TracedCheck["did"]; notice?: string; correction?: { text: string; lookup: boolean; keep?: boolean } }[], falseClaim: true }
+        ? { followUps: [] as { found: TracedCheck["found"]; did: TracedCheck["did"]; notice?: string; correction?: { text: string; lookup: boolean; keep?: boolean; hintTool?: string } }[], falseClaim: true }
         : await checkReply({
             message,
             reply: this.replyText,
@@ -5832,6 +5936,7 @@ export class Brain {
             answeredSaveOffer: offerSaveTask,
             handsOff: deps.config.value.handsOff,
             hadNotes: notes !== null,
+            hasSavedNotes: deps.memory.all().length > 0,
             onScreen,
             turnsSinceTool: this.turnsSinceTool,
             offeredFewer: this.offeredFewer,
@@ -5970,6 +6075,7 @@ export class Brain {
             correction: true,
             ...(followUp.correction.lookup ? { lookup: true } : {}),
             ...(followUp.correction.keep ? { keep: true } : {}),
+            ...(followUp.correction.hintTool ? { hintTool: followUp.correction.hintTool } : {}),
             ...keptForFollowUp(message),
           });
         }
@@ -5992,7 +6098,7 @@ export class Brain {
       }
       if (
         !signal.aborted &&
-        verifiedMutated &&
+        (verifiedMutated || spokenSanitized) &&
         this.replyText.trim().length > 0 &&
         typeof deps.engine.setHistory === "function"
       ) {
@@ -7167,7 +7273,7 @@ export class Brain {
           .join(" | ")
           .slice(0, 260);
         if (prefSummary.length > 0) {
-          sections.push(`- (preference) ${prefSummary}`);
+          sections.push(`- (saved preference — apply in your reply) ${prefSummary}`);
         }
       }
     }
@@ -7190,7 +7296,17 @@ export class Brain {
           trimmed,
         );
         if (lexicalHits.length > 0) {
-          sections.push(describeRecalled(lexicalHits, userAddress));
+          const isPureFactQuestion =
+            /(?:\?\s*$|^\s*(?:which|what|who|where|how|do you remember)\b)/i.test(trimmed) &&
+            !/\b(?:run|execute|install|delete|remove|open|start|restart|stop|make|create|convert|change|update|set)\b/i.test(
+              trimmed,
+            ) &&
+            lexicalHits.every((h) => h.memory.kind === "fact" || h.memory.kind === "project");
+          sections.push(
+            isPureFactQuestion
+              ? `${describeRecalled(lexicalHits, userAddress)}\n(Saved note already answers this — reply directly from the note without running commands.)`
+              : describeRecalled(lexicalHits, userAddress),
+          );
           for (const { memory: item } of lexicalHits) {
             keys.push(`${item.id}@${item.updatedAt}`);
             includedIds.add(item.id);

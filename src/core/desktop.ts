@@ -1165,6 +1165,13 @@ export async function listWindows(
  * The windows meant by a few words (a title or a program's name): every window that
  * matches as well as the best one does. More than one means the words were not enough to tell.
  */
+const WINDOW_APP_ALIASES: readonly { query: RegExp; apps: RegExp }[] = [
+  { query: /^calc(?:ulator)?$/, apps: /(?:^|[._-])(?:kcalc|calc|calculator|gnome-calculator|qalculate|galculator|speedcrunch)(?:$|[._-])/ },
+  { query: /^(?:text\s+)?editor$/, apps: /(?:^|[._-])(?:kate|kwrite|gedit|mousepad|xed|pluma|notepad)(?:$|[._-])/ },
+  { query: /^file\s+manager$/, apps: /(?:^|[._-])(?:dolphin|nautilus|thunar|nemo|pcmanfm|explorer)(?:$|[._-])/ },
+  { query: /^music(?:\s+player)?$/, apps: /(?:^|[._-])(?:elisa|rhythmbox|spotify|amarok|clementine|strawberry|vlc)(?:$|[._-])/ },
+];
+
 export function matchWindows(windows: readonly DesktopWindow[], wanted: string): DesktopWindow[] {
   const words = wanted.toLowerCase().trim();
   if (!words) return [];
@@ -1178,7 +1185,12 @@ export function matchWindows(windows: readonly DesktopWindow[], wanted: string):
     if (title.includes(words)) return 20;
     // Every word appears somewhere: "unreal editor" for "MyGame - Unreal Editor".
     const parts = words.split(/\s+/);
-    return parts.every((part) => title.includes(part) || app.includes(part)) ? 10 : 0;
+    if (parts.every((part) => title.includes(part) || app.includes(part))) return 10;
+    // Generic desktop category fallback (e.g. "calculator" -> org.kde.kcalc).
+    for (const alias of WINDOW_APP_ALIASES) {
+      if (alias.query.test(words) && (alias.apps.test(app) || alias.apps.test(title))) return 5;
+    }
+    return 0;
   };
   const ranked = windows
     .map((window) => ({ window, score: score(window) }))

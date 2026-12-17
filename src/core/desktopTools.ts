@@ -824,7 +824,7 @@ export function createDesktopTools(
 
     [TOOLS.clipboard]: defineChatSessionFunction({
       description:
-        'The clipboard. read returns what the user last copied ("explain what I copied"). write puts text on it so they can paste it.',
+        'Put text onto the OS clipboard (action "write", text) whenever the user asks to copy text so they can paste it — printing a code block does NOT copy to the clipboard. action "read" returns what the user last copied.',
       params: {
         type: "object",
         properties: {

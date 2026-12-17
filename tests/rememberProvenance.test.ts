@@ -842,6 +842,36 @@ describe("remember on a route that leaves this machine shows no other note", () 
       await dispose();
     }
   });
+
+  it("lets a Japanese owner correction replace an English owner-direct note via remember", async () => {
+    const { memory, call, dispose } = await rememberOn(false, [
+      "違うよ、妹の名前はミアじゃなくてミラ。直しておいて。",
+    ]);
+    try {
+      const oldId = await seedTold(memory, SISTER_MIA);
+      const reply = await call({ kind: "profile", text: SISTER_MIRA, replaces: oldId });
+      expect(reply).toContain("Corrected:");
+      expect(memory.all().some((m) => m.text === SISTER_MIRA && m.provenanceClass === "owner_direct")).toBe(true);
+      expect(memory.all().some((m) => m.id === oldId)).toBe(false);
+    } finally {
+      await dispose();
+    }
+  });
+
+  it("returns actionable kind-mismatch guidance when replaces points to a note of another kind", async () => {
+    const { memory, call, dispose } = await rememberOn(false, ["No, my sister's name is Mira."]);
+    try {
+      const oldId = await seedTold(memory, SISTER_MIA);
+      const reply = await call({ kind: "fact", text: SISTER_MIRA, replaces: oldId });
+      expect(reply).toContain(`Nothing was changed: note ${oldId} has kind "profile", not "fact"`);
+      expect(reply).toContain(`kind: "profile" and replaces: "${oldId}"`);
+      // Following the guidance succeeds cleanly.
+      const fixed = await call({ kind: "profile", text: SISTER_MIRA, replaces: oldId });
+      expect(fixed).toContain("Corrected:");
+    } finally {
+      await dispose();
+    }
+  });
 });
 
 describe("ownerWordsOf", () => {

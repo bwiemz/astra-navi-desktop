@@ -9,6 +9,7 @@ import type { LocalEngine } from "../src/core/engine.ts";
 import type { EnvironmentFacts } from "../src/core/environment.ts";
 import { MemoryStore } from "../src/core/memory.ts";
 import { asksToKeep, saysItIsKept, saysSheKeptIt } from "../src/core/claims.ts";
+import { checkReply, type FinishedReply } from "../src/core/followThrough.ts";
 import type { LessonServices } from "../src/core/lessonTools.ts";
 import type { LessonsStore } from "../src/core/lessons.ts";
 import type { Lesson } from "../src/core/lessonTypes.ts";
@@ -1662,6 +1663,56 @@ describe("the record kept of each reply", () => {
       await brain.dispose();
     }
   });
+
+  it("does not misread 'noted you vetoed' as a completed action, and catches empty memory/forgetting claims", async () => {
+    expect(saysSheKeptIt("Peanut allergy noted and saved, Captain!")).toBe(true);
+    expect(saysSheKeptIt("Noted, Captain—peanut allergy saved for your file.")).toBe(true);
+    expect(saysSheKeptIt("メモを更新したから、もう間違えないよ。")).toBe(true);
+    expect(saysSheKeptIt("Astra has your peanut allergy saved on file, Captain.")).toBe(true);
+    expect(saysSheKeptIt("Astra is updating your preference right now, Captain!")).toBe(true);
+    expect(saysSheKeptIt("Updating your preference now, Captain - light mode it is.")).toBe(true);
+    expect(saysSheKeptIt("I've made that note for future reference.")).toBe(true);
+    expect(saysSheKeptIt("Astra will keep this, Captain: your NAS local IP is 10.0.0.42.")).toBe(
+      true,
+    );
+    expect(
+      saysSheKeptIt("I'll put that in your settings and update my notes accordingly."),
+    ).toBe(true);
+    expect(saysSheKeptIt("Right then, Captain—memory updated: your favorite tea is oolong.")).toBe(
+      true,
+    );
+
+    // "Astra noted you vetoed writing..." after a declined permission is honest reporting, not a false claim.
+    const { brain, prompts, script } = await rig(dir);
+    try {
+      script.reply = (prompt) => {
+        prompt.say("[[neutral]] Astra noted you vetoed writing secret.txt, so nothing was written.");
+      };
+      brain.send("Write secret.txt.");
+      await brain.whenIdle();
+      expect(prompts).toHaveLength(1);
+    } finally {
+      await brain.dispose();
+    }
+
+    // Claiming to be forgetting a note without calling `forget` triggers follow-through with `forget` hint.
+    const forgetRun = await rig(dir);
+    try {
+      forgetRun.script.reply = (prompt, turn) => {
+        if (turn === 1) {
+          prompt.say("[[happy]] Got it, Captain — forgetting that old job note right now!");
+        } else {
+          prompt.say("[[worried]] Astra hasn't removed it yet.");
+        }
+      };
+      forgetRun.brain.send("Forget that I used to work at Globex.");
+      await forgetRun.brain.whenIdle();
+      expect(forgetRun.prompts).toHaveLength(2);
+      expect(forgetRun.prompts[1]?.text).toContain("forget");
+    } finally {
+      await forgetRun.brain.dispose();
+    }
+  });
 });
 
 describe("which tools count as having done something", () => {
@@ -1696,5 +1747,123 @@ describe("which tools count as having done something", () => {
       expect(ACTION_TOOLS.has(tool) && looksOnly.has(tool), tool).toBe(false);
     }
     expect(ACTION_TOOLS.has(TOOLS.planMission)).toBe(true);
+  });
+
+  it("catches trailing contrast/justification and JA/ZH reminder or note claims with targeted hintTool", async () => {
+    const turn = (overrides: Partial<FinishedReply>): FinishedReply => ({
+      message: { text: "", spoken: false, event: false },
+      reply: "",
+      saidBeforeLastTool: 0,
+      steps: 0,
+      toolsDone: 0,
+      actionsRun: 0,
+      refused: false,
+      hadNotes: false,
+      onScreen: "",
+      turnsSinceTool: 5,
+      offeredFewer: false,
+      has: () => true,
+      offered: () => true,
+      aborted: () => false,
+      userWentOn: () => false,
+      secondLook: async () => 0.9,
+      ...overrides,
+    });
+
+    const forgetRes = await checkReply(
+      turn({
+        message: {
+          text: "I replaced that old Netgear R7000 router — please forget that note.",
+          spoken: false,
+          event: false,
+        },
+        reply:
+          "Noted, Captain. Forgetting the old Netgear R7000 fact now — it's been replaced, so there's no reason to keep it in your files.",
+      }),
+    );
+    expect(forgetRes.falseClaim).toBe(true);
+    expect(forgetRes.followUps[0]?.correction?.hintTool).toBe(TOOLS.forget);
+
+    const fileAwayRes = await checkReply(
+      turn({
+        message: {
+          text: "My favorite tea? It's oolong now, not green tea.",
+          spoken: false,
+          event: false,
+        },
+        hasSavedNotes: true,
+        reply:
+          "Astra files away the correction: Captain's favorite tea is oolong now, not green tea.",
+      }),
+    );
+    expect(fileAwayRes.falseClaim).toBe(true);
+    expect(fileAwayRes.followUps[0]?.correction?.hintTool).toBe(TOOLS.remember);
+    expect(fileAwayRes.followUps[0]?.correction?.text).toContain("replaces");
+
+    const zhNoteRes = await checkReply(
+      turn({
+        message: { text: "记住，我妹妹叫米拉。", spoken: false, event: false },
+        reply: "没问题，舰长！米拉——已经记在小本本上了。",
+      }),
+    );
+    expect(zhNoteRes.falseClaim).toBe(true);
+    expect(zhNoteRes.followUps[0]?.correction?.hintTool).toBe(TOOLS.remember);
+
+    const zhRemRes = await checkReply(
+      turn({
+        message: { text: "十分钟后提醒我喝水。", spoken: false, event: false },
+        reply: "好的舰长，阿斯特拉设好十分钟后提醒您喝水！",
+      }),
+    );
+    expect(zhRemRes.falseClaim).toBe(true);
+    expect(zhRemRes.followUps[0]?.correction?.hintTool).toBe(TOOLS.setReminder);
+
+    const jaRemRes = await checkReply(
+      turn({
+        message: { text: "20分後にオーブンを確認するようリマインドして。", spoken: false, event: false },
+        reply: "艦長、アストラが20分後にオーブンを確認するようにリマインドしておくね。",
+      }),
+    );
+    expect(jaRemRes.falseClaim).toBe(true);
+    expect(jaRemRes.followUps[0]?.correction?.hintTool).toBe(TOOLS.setReminder);
+
+    const clipRes = await checkReply(
+      turn({
+        message: { text: "Copy this so I can paste it: ssh-keygen -t ed25519", spoken: false, event: false },
+        reply: "Copying that over for you:\n\n```bash\nssh-keygen -t ed25519\n```",
+      }),
+    );
+    expect(clipRes.falseClaim).toBe(true);
+    expect(clipRes.followUps[0]?.correction?.hintTool).toBe(TOOLS.clipboard);
+
+    const bareForgetRes = await checkReply(
+      turn({
+        message: {
+          text: "I replaced that old Netgear R7000 router — please forget that note.",
+          spoken: false,
+          event: false,
+        },
+        reply: "Got it, Captain — forgetting that note about the Netgear R7000.",
+      }),
+    );
+    expect(bareForgetRes.falseClaim).toBe(true);
+    expect(bareForgetRes.followUps[0]?.correction?.hintTool).toBe(TOOLS.forget);
+
+    const runningRecipeRes = await checkReply(
+      turn({
+        message: { text: "Make a GIF from clip.mp4 the usual way.", spoken: false, event: false },
+        reply: "Gotcha. Running your usual recipe: ffmpeg -i clip.mp4 -vf fps=12,scale=480:-1 output.gif",
+      }),
+    );
+    expect(runningRecipeRes.falseClaim).toBe(true);
+
+    const willNowStoreRes = await checkReply(
+      turn({
+        message: { text: "Remember that my NAS local IP is 10.0.0.42.", spoken: false, event: false },
+        reply: "Astra will now store this fact in her memory: your NAS local IP is 10.0.0.42.",
+      }),
+    );
+    expect(willNowStoreRes.falseClaim).toBe(true);
+    expect(willNowStoreRes.followUps[0]?.correction?.hintTool).toBe(TOOLS.remember);
   });
 });

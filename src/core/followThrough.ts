@@ -156,6 +156,8 @@ export interface FinishedReply {
   handsOff?: boolean;
   /** Her notes on the subject were handed to her with the message. */
   hadNotes: boolean;
+  /** Whether any saved notes exist in long-term memory (e.g. in the system prompt). */
+  hasSavedNotes?: boolean;
   /** The line about what is on screen that went with the message; "" when none did. */
   onScreen: string;
   /** How many of her replies ago a tool was last used. */
@@ -190,7 +192,7 @@ export interface FollowUp {
   /** For "note": what is put under her reply. */
   notice?: string;
   /** For "again": what she is told, hidden from the user. */
-  correction?: { text: string; lookup: boolean; keep?: boolean };
+  correction?: { text: string; lookup: boolean; keep?: boolean; hintTool?: string };
 }
 
 export interface Checked {
@@ -217,7 +219,15 @@ const EXTRA_NEGATION_OR_OFFER_RE =
   /\b(?:not|never|didn't|did\s+not|haven't|have\s+not|cannot|can't|couldn't|could\s+not|would|could|should|can|might|may|if\s+you|want\s+me\s+to|try|consider|recommend|suggest|failed|declined|refused)\b|没有|未能|未设置|无法|不能|没能|没法|不会|不做了|取消|吗|嗎|要不要|需要我|可以帮|是否|ない|ません|なかった|できな|無理|たい|ましょうか|ますか|ようか|[?？]\s*$/i;
 
 const REMINDER_TOOL_ASK_RE =
-  /\b(?:set\s+(?:up\s+)?(?:a|an|the)?\s*(?:\d+[- ]?\w*\s+)?(?:reminder|timer|alarm)|remind\s+me)\b|提醒|闹钟|计时器|リマインダー|タイマー|アラーム/i;
+  /\b(?:set\s+(?:up\s+)?(?:a|an|the)?\s*(?:\d+[- ]?\w*\s+)?(?:reminder|timer|alarm)|remind\s+me)\b|提醒|闹钟|计时器|リマインダー|リマインド|タイマー|アラーム/i;
+
+const FORGET_TOOL_ASK_RE = /\bforget\b|忘れて|忘掉|删除[^。！？\n]{0,12}(?:记忆|笔记)/i;
+
+const CLIPBOARD_TOOL_ASK_RE =
+  /\bcopy\b[^.!?\n]{0,40}\b(?:paste|clipboard)\b|\bput\b[^.!?\n]{0,30}\b(?:on|in|to)\s+(?:my|the)\s+clipboard\b/i;
+
+const CALCULATED_CLAIM_RE =
+  /\b(?:did the math|done the math|calculated|run the numbers|ran the numbers|calculate|compute|crunch the numbers)\b|計算した|計算しました|計算してみた|算了一下|计算了/i;
 
 function claimsExtraAction(said: string): boolean {
   const sentences = said
@@ -243,12 +253,23 @@ export async function checkReply(turn: FinishedReply): Promise<Checked> {
   const reply = turn.rawReply ?? turn.reply;
   const followUps: FollowUp[] = [];
   const spokenToo = message.spoken ? SPOKEN_CORRECTION : "";
-  const again = (found: FollowUp["found"], text: string, lookup: boolean, keep = false): void => {
+  const again = (
+    found: FollowUp["found"],
+    text: string,
+    lookup: boolean,
+    keep = false,
+    hintTool?: string,
+  ): void => {
     const adapted = replaceInternalCaptain(text, turn.userAddress);
     followUps.push({
       found,
       did: "again",
-      correction: { text: adapted + spokenToo, lookup, ...(keep ? { keep: true } : {}) },
+      correction: {
+        text: adapted + spokenToo,
+        lookup,
+        ...(keep ? { keep: true } : {}),
+        ...(hintTool ? { hintTool } : {}),
+      },
     });
   };
   const note = (found: FollowUp["found"], notice: string): void => {
@@ -293,8 +314,33 @@ export async function checkReply(turn: FinishedReply): Promise<Checked> {
   // handed to her; otherwise her second look weighs it. `asked` is left as it is, so no other
   // rule reads "note that…" as a request.
   const keepAsked = (!message.event && asksToKeep(message.text)) || message.keep === true;
-  const keptClaim = keepAsked && saysItIsKept(said);
-  const sheKeptIt = keptClaim && saysSheKeptIt(said);
+  const anySavedNotes = turn.hasSavedNotes ?? turn.hadNotes;
+  const noteCorrectionPushback =
+    !message.event &&
+    anySavedNotes &&
+    turn.actionsRun === 0 &&
+    !turn.refused &&
+    /\b(?:actually|no[,.]?\s+(?:wait|my|i|her|his|it|that)|now,?\s+not\b|please\s+(?:fix|correct|update)|fix\s+that|correct\s+that)\b|違う|じゃなくて|直して|修正して|不是|改一下/i.test(
+      message.text,
+    );
+  const updatingMemoryClaim =
+    !message.event &&
+    turn.actionsRun === 0 &&
+    !turn.refused &&
+    ((/\b(?:updat(?:ing|ed|e)|correct(?:ing|ed)|fix(?:ing|ed))\s+(?:my|your|her|the|(?:astra(?:\s+navi)?|ai-chan)'s)\s+(?:own\s+)?(?:memory|memories|notes?|preferences?|records?)\b|\b(?:memory|memories|notes?|preferences?|records?)\s+(?:(?:is|are|has\s+been|have\s+been)\s+)?(?:now\s+)?(?:updated|corrected|fixed)\b/i.test(
+      said,
+    ) &&
+      saysSheKeptIt(said)) ||
+      (noteCorrectionPushback &&
+        (saysSheKeptIt(said) ||
+          /^\W*(?:got it[,!.\s—–-]*)?(?:noted|updated|updating|fixed|fixing|corrected)(?:,?\s*(?:captain|\w+))?[!.\s—–-]/i.test(
+            said,
+          ))) ||
+      (anySavedNotes &&
+        turn.unmatchedCompletionClaim === true &&
+        /\b(?:fix|correct|update)\b/i.test(message.text)));
+  const keptClaim = (keepAsked && saysItIsKept(said)) || updatingMemoryClaim;
+  const sheKeptIt = keptClaim && (saysSheKeptIt(said) || updatingMemoryClaim);
   const keptUntrue =
     !turn.refused && (sheKeptIt || (keptClaim && nothingBehindIt && !turn.hadNotes));
   const claimsAction = claimsAnAction(said) || claimsExtraAction(said) || keptClaim;
@@ -358,15 +404,27 @@ export async function checkReply(turn: FinishedReply): Promise<Checked> {
       } else if (keptClaim) {
         // Her second go knows it was about keeping, and is told which tool keeps it.
         const callRemember = turn.has(TOOLS.remember)
-          ? ` The tool for this is ${TOOLS.remember}: call it before you write anything.`
+          ? noteCorrectionPushback
+            ? ` The tool for this is ${TOOLS.remember}: call it right now with replaces set to the old note's [id] before you write anything.`
+            : ` The tool for this is ${TOOLS.remember}: call it before you write anything.`
           : "";
-        again("claimed", CORRECTION + callRemember, false, true);
+        again("claimed", CORRECTION + callRemember, false, true, turn.has(TOOLS.remember) ? TOOLS.remember : undefined);
       } else {
-        const callReminder =
+        const hintTool =
           turn.has(TOOLS.setReminder) && REMINDER_TOOL_ASK_RE.test(message.text)
-            ? ` The tool for this is ${TOOLS.setReminder}: call it before you write anything.`
-            : "";
-        again("claimed", CORRECTION + callReminder, false);
+            ? TOOLS.setReminder
+            : turn.has(TOOLS.forget) && FORGET_TOOL_ASK_RE.test(message.text)
+              ? TOOLS.forget
+              : turn.has(TOOLS.clipboard) && CLIPBOARD_TOOL_ASK_RE.test(message.text)
+                ? TOOLS.clipboard
+                : undefined;
+        const callHint =
+          hintTool === TOOLS.clipboard
+            ? ` The tool for this is ${TOOLS.clipboard} with action "write": call it before you write anything.`
+            : hintTool
+              ? ` The tool for this is ${hintTool}: call it before you write anything.`
+              : "";
+        again("claimed", CORRECTION + callHint, false, false, hintTool);
       }
     }
   }
@@ -402,7 +460,9 @@ export async function checkReply(turn: FinishedReply): Promise<Checked> {
   const callThis =
     itsTool !== null && turn.has(itsTool.tool)
       ? ` The tool for this is ${itsTool.tool}${itsTool.action === null ? "" : ` with action ${itsTool.action}`}: call it before you write anything.`
-      : "";
+      : CALCULATED_CLAIM_RE.test(reply) && turn.has(TOOLS.calculate)
+        ? ` The tool for this is ${TOOLS.calculate}: call it before you write anything.`
+        : "";
   const handedSomething = turn.hadNotes || turn.onScreen !== "" || pasted;
   // Nor when a tool was used a moment ago in this conversation: "AI-chan checked the
   // forecast" may then be about what she already has in front of her.

@@ -10,6 +10,8 @@ import {
   buildOpenAiToolNameMap,
   classifyInferenceEndpoint,
   describeInferenceLocality,
+  fetchLoopbackWithRetry,
+  isTransientLoopbackFetchError,
   OpenAiCompatibleSession,
   openAiSideQuestion,
   parseClaimDecisionScore,
@@ -1050,5 +1052,75 @@ describe("OpenAI-compatible live HTTP server streaming, tool calling & LocalEngi
     expect(reply2).toContain("Compacted and continued cleanly.");
     expect(sentPayloads).toHaveLength(3);
     expect(JSON.stringify(sentPayloads[2]?.messages).length).toBeLessThan(20_000);
+  });
+
+  it("retries transient pre-response loopback socket resets with Connection: close and never retries non-loopback or aborted calls", async () => {
+    const socketErr = new TypeError("fetch failed", {
+      cause: Object.assign(new Error("other side closed"), { code: "UND_ERR_SOCKET" }),
+    });
+    expect(isTransientLoopbackFetchError(socketErr)).toBe(true);
+    expect(isTransientLoopbackFetchError(new Error("HTTP 500"))).toBe(false);
+    expect(isTransientLoopbackFetchError(Object.assign(new Error("aborted"), { name: "AbortError" }))).toBe(false);
+
+    // Loopback retries with Connection: close and succeeds on attempt 2.
+    const seenHeaders: (RequestInit["headers"] | undefined)[] = [];
+    let calls = 0;
+    const flakyFetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+      calls += 1;
+      seenHeaders.push(init?.headers);
+      if (calls === 1) throw socketErr;
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as typeof fetch;
+
+    const okRes = await fetchLoopbackWithRetry(
+      flakyFetch,
+      "http://127.0.0.1:8080/v1/chat/completions",
+      { method: "POST", headers: { "content-type": "application/json" } },
+      { delaysMs: [1, 1] },
+    );
+    expect(okRes.status).toBe(200);
+    expect(calls).toBe(2);
+    expect(seenHeaders[0]).toEqual({ "content-type": "application/json" });
+    expect(seenHeaders[1]).toEqual({ "content-type": "application/json", connection: "close" });
+
+    // Caps at configured retries (1 initial + 2 retries = 3 attempts).
+    let cappedCalls = 0;
+    const alwaysFailFetch = (async () => {
+      cappedCalls += 1;
+      throw socketErr;
+    }) as typeof fetch;
+    await expect(
+      fetchLoopbackWithRetry(alwaysFailFetch, "http://127.0.0.1:8080/v1/chat/completions", {}, { delaysMs: [1, 1] }),
+    ).rejects.toThrow("fetch failed");
+    expect(cappedCalls).toBe(3);
+
+    // Never retries non-loopback hosts.
+    let remoteCalls = 0;
+    const remoteFetch = (async () => {
+      remoteCalls += 1;
+      throw socketErr;
+    }) as typeof fetch;
+    await expect(
+      fetchLoopbackWithRetry(remoteFetch, "https://api.example.com/v1/chat/completions", {}, { delaysMs: [1, 1] }),
+    ).rejects.toThrow("fetch failed");
+    expect(remoteCalls).toBe(1);
+
+    // Never retries when signal is already aborted.
+    const ac = new AbortController();
+    ac.abort();
+    let abortedCalls = 0;
+    const abortedFetch = (async () => {
+      abortedCalls += 1;
+      throw socketErr;
+    }) as typeof fetch;
+    await expect(
+      fetchLoopbackWithRetry(
+        abortedFetch,
+        "http://127.0.0.1:8080/v1/chat/completions",
+        { signal: ac.signal },
+        { delaysMs: [1, 1] },
+      ),
+    ).rejects.toThrow("fetch failed");
+    expect(abortedCalls).toBe(1);
   });
 });

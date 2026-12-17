@@ -204,7 +204,7 @@ export function createShipTools(host: ToolHost, services: ShipServices): ChatSes
   return {
     [TOOLS.shipStatus]: defineChatSessionFunction({
       description:
-        "Read the state of this computer right now: processor, memory, disks, graphics card, temperatures, battery, busiest programs, and which game is running and how long Captain has played today. Use it whenever the user asks how the PC is doing, why it is slow, or how long they have been playing.",
+        "Read live PC metrics: CPU, RAM, disks, GPU, temps, battery, busiest apps, and active game playtime. Does not report OS/distro (already in '# This computer' and your notes).",
       params: { type: "object", properties: {} },
       handler: guarded<Record<string, never>>(
         host,
@@ -344,6 +344,13 @@ export function createShipTools(host: ToolHost, services: ShipServices): ChatSes
             const which = ambiguousClockNote(input, stored, host.userAddress?.());
             return `Moved reminder [${move}] to ${clock(stored, now)}${result.reminder.daily ? ", repeating daily" : ""}${which}: ${result.reminder.text}`;
           }
+          if (
+            (typeof input.in_minutes === "number" && input.in_minutes > 0) ||
+            (input.at ?? "").trim() !== "" ||
+            (input.text ?? "").trim() !== ""
+          ) {
+            return "Nothing was set: reminders only lists, cancels, or moves existing reminders. To create a new timer or reminder, call set_reminder.";
+          }
           const lines = [
             ...services.reminders
               .list()
@@ -368,7 +375,7 @@ export function createShipTools(host: ToolHost, services: ShipServices): ChatSes
       ? {
           [TOOLS.keepWatch]: defineChatSessionFunction({
             description:
-              'Keep watch and be told when something happens ("tell me when the render is done", "tell me if the NAS goes down"). One check that only looks is run again every few minutes without you; you get an [event] when its condition comes true. Captain is asked first. For a plain time use set_reminder.',
+              'Keep watch and be told when something happens ("tell me when the render is done", "tell me if the NAS goes down"). Always pass either command (local check) or address (http/https web URL). Captain is asked first. For a plain time use set_reminder.',
             params: {
               type: "object",
               properties: {
@@ -377,12 +384,12 @@ export function createShipTools(host: ToolHost, services: ShipServices): ChatSes
                 command: {
                   type: "string",
                   description:
-                    'A plain read-only command ("ls /home/sam/renders", "systemctl is-active nginx"; on a machine a status command like "qm status 101"). No wildcards, $ or ;. Empty if address is used.',
+                    'Plain read-only command, e.g. to watch for a file appearing: command "ls /home/sam/renders", tell_me_when "contains", value "final.mp4" (or "systemctl is-active nginx"; on a machine "qm status 101"). No wildcards, $, ;, or 2>&1. Empty if address is used.',
                 },
                 address: {
                   type: "string",
                   description:
-                    "Or a web address: only whether it answers is checked. Empty if command is used.",
+                    "Web URL only (http:// or https://, never a local file path): checks if it answers. Empty if command is used.",
                 },
                 tell_me_when: {
                   enum: [...TELL_WHEN],
@@ -397,10 +404,10 @@ export function createShipTools(host: ToolHost, services: ShipServices): ChatSes
                 repeat: {
                   type: "boolean",
                   description:
-                    "False: tell once (the usual). True only if Captain asked to be told every time.",
+                    "Always pass explicitly. false: tell once (the usual for 'tell me when...'). true only if Captain asked to be told every time.",
                 },
               },
-              required: ["title", "tell_me_when"],
+              required: ["title", "tell_me_when", "repeat"],
             },
             handler: guarded<Record<string, unknown>>(
               host,

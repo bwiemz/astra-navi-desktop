@@ -117,7 +117,7 @@ export function createAgendaTools(
   return {
     [TOOLS.agenda]: defineChatSessionFunction({
       description:
-        'Captain\'s agenda. list: what is on ("what\'s on today", "when is my next…"). add / remove: your own list only; Captain\'s calendars are read, never changed.',
+        'Captain\'s agenda. list: what is on ("what\'s on today" -> days 1; "when is my next…" or finding an upcoming appointment -> days 14). add / remove: your own list only; Captain\'s calendars are read, never changed.',
       params: {
         type: "object",
         properties: {
@@ -126,7 +126,11 @@ export function createAgendaTools(
             type: "string",
             description: 'list: first day: "today", "tomorrow" or "2026-11-25". Empty: today.',
           },
-          days: { type: "number", description: "list: how many days. 0: one." },
+          days: {
+            type: "number",
+            description:
+              "list: how many days ahead (0/omitted = today only; use 7–30 to find an upcoming or named appointment).",
+          },
           title: { type: "string", description: "add: what it is. Else empty." },
           start: { type: "string", description: `add: ${WHEN_FORMS}. Else empty.` },
           end: { type: "string", description: "add: when it ends, same form. Empty if not said." },

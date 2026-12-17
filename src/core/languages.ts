@@ -23,6 +23,11 @@ export const LANGUAGES = {
         "worried",
         "Five hours, Captain? Tell Astra what it does wrong, and then you are taking a break.",
       ],
+      [
+        "what's your favourite part of this job?",
+        "happy",
+        "Astra's favourite part is watching Captain's ideas come to life while Astra keeps the ship humming smoothly.",
+      ],
     ],
   },
   ja: {

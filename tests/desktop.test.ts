@@ -61,6 +61,26 @@ describe("matchWindow", () => {
     expect(matchWindow(windows, "")).toBeNull();
     expect(matchWindow([], "firefox")).toBeNull();
   });
+
+  it("falls back to generic desktop app aliases when no direct app or title matches", () => {
+    const withCalc: DesktopWindow[] = [
+      ...windows,
+      { id: "{k}", title: "KCalc", app: "org.kde.kcalc", active: false, minimized: false },
+    ];
+    expect(matchWindow(withCalc, "calculator")?.id).toBe("{k}");
+    // Direct app/title match still outranks generic aliases.
+    const withCalcTitle: DesktopWindow[] = [
+      ...withCalc,
+      {
+        id: "{m}",
+        title: "Calculator - Custom",
+        app: "custom.calc",
+        active: false,
+        minimized: false,
+      },
+    ];
+    expect(matchWindow(withCalcTitle, "calculator")?.id).toBe("{m}");
+  });
 });
 
 describe("readTrack", () => {

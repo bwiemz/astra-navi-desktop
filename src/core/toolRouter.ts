@@ -57,9 +57,7 @@ export const CORE_TOOLS: readonly string[] = [
   TOOLS.runCommand,
   TOOLS.readFile,
   TOOLS.writeFile,
-  TOOLS.findFiles,
   TOOLS.setReminder,
-  TOOLS.shipStatus,
 ];
 
 /** What points to a tool: words that name it outright, and things a person might say. */
@@ -77,6 +75,25 @@ interface Hint {
  * three languages she speaks; the sayings are examples of a kind, not a list to match.
  */
 export const HINTS: Readonly<Record<string, Hint>> = {
+  [TOOLS.findFiles]: {
+    words:
+      /\b(?:find|locate|search for|where(?:'s| is| did i put))\b.*\b(?:file|files|pdf|doc|docx|document|invoice|report|folder|notes?)\b|\b(?:find|locate)\s+(?:my|the|that|a)\b|\bwhere(?:'s| is)\s+my\b|\bwhat(?:'s| is)\s+(?:still\s+)?(?:open|left|pending)\s+on\b|ファイル.*(?:探|どこ)|どこにある|找.*(?:文件|文档|发票|PDF)/i,
+    sayings: [
+      "where did I save my invoice PDF",
+      "locate a missing document somewhere on my drive",
+      "search my folders by keyword for a file",
+      "what is still open on this project",
+    ],
+  },
+  [TOOLS.shipStatus]: {
+    words:
+      /\b(?:ship(?:'s)?|pc|computer|system|machine|cpu|processor|ram|memory usage|gpu|graphics card|vram|disk|storage|battery|temp|temperature|uptime|slow|sluggish|lagging|fan|play ?time|how long have i been (?:in this game|playing))\b|パソコン.*(?:状態|重い|遅い)|システム.*状態|电脑.*(?:状态|卡|慢)|硬盘|内存|温度/i,
+    sayings: [
+      "the fans are loud and everything is lagging",
+      "how hot is the heatsink and how full is the drive",
+      "how long have I been playing this game today",
+    ],
+  },
   [TOOLS.forget]: {
     words: /\bforget\b|忘れて|忘记|忘掉/i,
     sayings: ["forget what I told you about that", "delete that note of yours", "それは忘れて"],

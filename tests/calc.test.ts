@@ -64,6 +64,14 @@ describe("calculate", () => {
 
   it.each([
     ["days until 2027-04-01", "131 days until Thursday 2027-04-01"],
+    [
+      "days until 2030-01-01 from 2026-12-17",
+      "1,111 days (158.7 weeks) from Thursday 2026-12-17 to Tuesday 2030-01-01",
+    ],
+    [
+      "days_until(2030-01-01, 2026-12-17)",
+      "1,111 days (158.7 weeks) from Thursday 2026-12-17 to Tuesday 2030-01-01",
+    ],
     ["until tomorrow", "1 day until Sunday 2026-11-22"],
     ["days since 2026-01-01", "324 days since Thursday 2026-01-01"],
     [
@@ -94,6 +102,16 @@ describe("calculate", () => {
     ["today / 5 days", /do not/],
   ])("explains what is wrong with %s", (sum, problem) => {
     expect(() => calculate(sum, TODAY)).toThrow(problem);
+  });
+
+  it.each([
+    ["6:40 - 2 hours", "4:40"],
+    ['"6:40 minus 2 hours"', "4:40"],
+    ["6:40 AM - 2 hours", "4:40 AM"],
+    ["22:30 + 90 minutes", "0:00"],
+    ["1:15 PM - 2 hours", "11:15 AM"],
+  ])("does the clock sum %s", (sum, answer) => {
+    expect(calculate(sum, TODAY)).toBe(answer);
   });
 
   it("never runs code", () => {

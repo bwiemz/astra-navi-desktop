@@ -43,9 +43,12 @@ describe("which tools are offered for a message", () => {
       ["What was that notification just now?", TOOLS.notifications],
       ["Lock the screen.", TOOLS.lockScreen],
       ["Click the Save button in Kate.", TOOLS.operate],
+      ["Why is my PC so slow right now?", TOOLS.shipStatus],
+      ["How long have I been in this game?", TOOLS.shipStatus],
       ["音量を下げて", TOOLS.sound],
       ["今天有什么安排？", TOOLS.agenda],
       ["明日の天気は？", TOOLS.weather],
+      ["电脑现在状态怎么样？", TOOLS.shipStatus],
     ] as const) {
       const route = await router.route(said, { available: everything });
       expect(route.offered, said).toContain(tool);

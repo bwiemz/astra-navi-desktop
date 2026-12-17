@@ -8,7 +8,9 @@ import {
   classifyNoteProvenance,
   contentWords,
   HER_NAMES,
+  katakanaToRomaji,
   OWNER_MESSAGES_KEPT,
+  ownerReferencesOldNoteCrossScript,
   PASTE_CHARS,
   pointsAtScreen,
   provenanceMark,
@@ -313,6 +315,50 @@ const rows: Row[] = [
   // Only the last six messages count.
   [WORK_NOTE, [WORK_FACT, ...FILLERS], undefined, undefined, AI],
   [WORK_NOTE, [...FILLERS.slice(0, 1), WORK_FACT, ...FILLERS.slice(1)], undefined, undefined, OD],
+  // Cross-script Japanese correction of an English owner-direct note (katakana Hepburn romaji).
+  [
+    "Captain's sister is named Mira",
+    ["違うよ、妹の名前はミアじゃなくてミラ。直しておいて。"],
+    OLD_MIA,
+    PROD,
+    OD,
+  ],
+  [
+    "艦長の妹の名前はミラ",
+    ["違うよ、妹の名前はミアじゃなくてミラ。直しておいて。"],
+    OLD_MIA,
+    PROD,
+    OD,
+  ],
+  [
+    "Captain's sister is named Mira and lives in Boston",
+    ["違うよ、妹の名前はミアじゃなくてミラ。直しておいて。"],
+    OLD_MIA,
+    PROD,
+    AI,
+  ],
+  // Cross-script Japanese dictation saved in English keeps owner_direct when explicitly asked and every naming detail matches owner katakana.
+  [
+    "Captain's sister is named Mira",
+    ["妹の名前はミラだよ。覚えておいて。"],
+    undefined,
+    PROD,
+    OD,
+  ],
+  [
+    "Captain's sister is named Mira and lives in Boston",
+    ["妹の名前はミラだよ。覚えておいて。"],
+    undefined,
+    PROD,
+    AI,
+  ],
+  [
+    "Captain's sister is named Mira",
+    ["妹の名前はミラだよ。"],
+    undefined,
+    PROD,
+    AI,
+  ],
 ];
 
 describe("classifyNoteProvenance table", () => {
@@ -517,5 +563,49 @@ describe("pointsAtScreen", () => {
     );
     const file = { kind: "document" as const, path: "/h/a.txt", name: "a.txt", inspectedText: "A" };
     expect(pointsAtScreen(formatAttachedPrompt("carry on", [file]))).toBe(false);
+  });
+});
+
+describe("katakanaToRomaji and ownerReferencesOldNoteCrossScript", () => {
+  it("transliterates katakana runs to Hepburn romaji deterministically", () => {
+    expect(katakanaToRomaji("ミラ")).toBe("mira");
+    expect(katakanaToRomaji("ミア")).toBe("mia");
+    expect(katakanaToRomaji("コーヒー")).toBe("kohi");
+  });
+
+  it("matches Japanese katakana owner references against English old notes", () => {
+    expect(
+      ownerReferencesOldNoteCrossScript(
+        "Captain's sister is named Mia",
+        "艦長の妹の名前はミラ",
+        ["違うよ、妹の名前はミアじゃなくてミラ。直しておいて。"],
+        PROD,
+      ),
+    ).toBe(true);
+    expect(
+      ownerReferencesOldNoteCrossScript(
+        "Captain's sister is named Mia",
+        "艦長の妹の名前はミラ",
+        ["今日はいい天気ですね。"],
+        PROD,
+      ),
+    ).toBe(false);
+  });
+
+  it("classifies bilingual cross-script dictated notes as owner_direct while rejecting unstated names", () => {
+    expect(
+      classifyNoteProvenance({
+        noteText: "Captain's younger sister is named Mira (ミラ).",
+        ownerMessages: ["妹の名前はミラだよ。覚えておいて。"],
+        addressTerms: PROD,
+      }),
+    ).toBe("owner_direct");
+    expect(
+      classifyNoteProvenance({
+        noteText: "Captain's younger sister is named Sarah (ミラ).",
+        ownerMessages: ["妹の名前はミラだよ。覚えておいて。"],
+        addressTerms: PROD,
+      }),
+    ).toBe("agent_inferred");
   });
 });
