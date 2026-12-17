@@ -167,6 +167,7 @@ import type {
   PluginsFormalVerificationBridge,
   SmartHomeMatterBridge,
 } from "../shared/v62SmartHomeDreamingIpc.ts";
+import type { HouseholdRoomsBridge } from "../shared/v63HouseholdRoomsIpc.ts";
 
 const bridge: SettingsBridge = {
   load: () => ipcRenderer.invoke("settings:load") as Promise<SettingsView>,
@@ -1254,6 +1255,57 @@ const bridge: SettingsBridge = {
       ipcRenderer.invoke("settings:reachy-estop", reason ?? "") as ReturnType<
         ContinuityReachyBridge["reachyEstop"]
       >,
+  },
+  householdRooms: {
+    status: () =>
+      ipcRenderer.invoke("settings:household-status") as ReturnType<
+        HouseholdRoomsBridge["status"]
+      >,
+    setEnabled: (enabled) =>
+      ipcRenderer.invoke("settings:household-set-enabled", { enabled }) as ReturnType<
+        HouseholdRoomsBridge["setEnabled"]
+      >,
+    setGuestMode: (enabled) =>
+      ipcRenderer.invoke("settings:household-set-guest-mode", { enabled }) as ReturnType<
+        HouseholdRoomsBridge["setGuestMode"]
+      >,
+    enrollMember: (req) =>
+      ipcRenderer.invoke("settings:household-enroll-member", req) as ReturnType<
+        HouseholdRoomsBridge["enrollMember"]
+      >,
+    removeMember: (userId) =>
+      ipcRenderer.invoke("settings:household-remove-member", { userId }) as ReturnType<
+        HouseholdRoomsBridge["removeMember"]
+      >,
+    testSpeakerConfidence: (req) =>
+      ipcRenderer.invoke("settings:household-test-speaker", req ?? {}) as ReturnType<
+        HouseholdRoomsBridge["testSpeakerConfidence"]
+      >,
+    upsertRoom: (req) =>
+      ipcRenderer.invoke("settings:household-upsert-room", req) as ReturnType<
+        HouseholdRoomsBridge["upsertRoom"]
+      >,
+    removeRoom: (roomId) =>
+      ipcRenderer.invoke("settings:household-remove-room", { roomId }) as ReturnType<
+        HouseholdRoomsBridge["removeRoom"]
+      >,
+    inspectPartition: (partition) =>
+      ipcRenderer.invoke("settings:household-inspect-partition", { partition }) as ReturnType<
+        HouseholdRoomsBridge["inspectPartition"]
+      >,
+    wipePartition: (req) =>
+      ipcRenderer.invoke("settings:household-wipe-partition", req) as ReturnType<
+        HouseholdRoomsBridge["wipePartition"]
+      >,
+    setDiarizationConsent: (accepted) =>
+      ipcRenderer.invoke("settings:household-set-diarization-consent", {
+        accepted,
+      }) as ReturnType<HouseholdRoomsBridge["setDiarizationConsent"]>,
+    setDiarizationEnabled: (enabled, licenseOverride) =>
+      ipcRenderer.invoke("settings:household-set-diarization-enabled", {
+        enabled,
+        ...(licenseOverride !== undefined ? { licenseOverride } : {}),
+      }) as ReturnType<HouseholdRoomsBridge["setDiarizationEnabled"]>,
   },
 };
 

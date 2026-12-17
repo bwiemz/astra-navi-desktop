@@ -138,4 +138,12 @@
     <string name="live_bubble_channel_name">Pocket Astra Bubbles</string>
     <string name="live_bubble_channel_desc">Opt-in floating conversation bubbles for active Astra missions.</string>
     <string name="live_bubble_shortcut_label">Astra Live Mission</string>
+    <string name="household_section_title">Household &amp; Instant Guest Mode</string>
+    <string name="household_voice_aal0_notice">Voiceprints are AAL0 routing hints only — they never unlock Owner Vault or destructive tools.</string>
+    <string name="household_guest_mode_label">Instant Guest Mode (ephemeral RAM-only, 0 persistent writes)</string>
+    <string name="household_member_id_hint">Member ID (e.g. alice)</string>
+    <string name="household_member_name_hint">Display name (e.g. Alice)</string>
+    <string name="household_enroll_button">Enroll Household Member</string>
+    <string name="household_remove_button">Remove Member</string>
+    <string name="household_members_empty">No household members enrolled on this phone yet.</string>
 </resources>

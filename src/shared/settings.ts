@@ -47,6 +47,7 @@ import type {
   PluginsFormalVerificationBridge,
   SmartHomeMatterBridge,
 } from "./v62SmartHomeDreamingIpc.ts";
+import type { HouseholdRoomsBridge } from "./v63HouseholdRoomsIpc.ts";
 import type {
   CallHushingState,
   ExpressiveGpuTtsEngine,
@@ -1715,6 +1716,8 @@ export interface SettingsBridge {
   dreaming3?: Dreaming3CompartmentsBridge;
   /** Roadmap v6.2 Track 2: Plugins formal verification badges (Quint + Verus + Z3 + Ed25519). */
   pluginsFormalVerification?: PluginsFormalVerificationBridge;
+  /** Roadmap v6.3 Track 1: Multi-user Household & Rooms presence, CAM++ speaker test, 4-tier vault & opt-in CC-BY-4.0 diarization. */
+  householdRooms?: HouseholdRoomsBridge;
   /** Roadmap v6.3 Track 2: 4-Device Continuity Lease Ledger & Embodiment (Reachy Mini) controls. */
   continuityReachy?: ContinuityReachyBridge;
 }

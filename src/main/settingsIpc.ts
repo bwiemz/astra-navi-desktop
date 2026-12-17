@@ -127,6 +127,7 @@ import { registerOnboardingShippingIpc } from "./settingsHandlers/onboardingShip
 import { registerComputeAudioIpc } from "./settingsHandlers/computeAudioIpc.ts";
 import { registerContinuityReachyIpc } from "./settingsHandlers/continuityReachyIpc.ts";
 import type { ReachyMiniController } from "../daemon/handlers/reachyMiniHandlers.ts";
+import { registerHouseholdRoomsIpc } from "./settingsHandlers/householdRoomsIpc.ts";
 import { registerMissionRecoveryIpc } from "./settingsHandlers/missionRecoveryIpc.ts";
 import { registerProjectWatchIpc } from "./settingsHandlers/projectWatchIpc.ts";
 import { registerSecurityGrantsIpc } from "./settingsHandlers/securityGrantsIpc.ts";
@@ -1808,6 +1809,15 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       attentionArbiter: deps.attentionArbiter,
       reach: deps.reach,
       reachyMini: deps.reachyMini,
+      attachedClient: deps.attachedClient,
+    });
+
+    registerHouseholdRoomsIpc({
+      config,
+      assertSettingsWindow,
+      assertDataUnlocked,
+      getDataDir: () => deps.dataDir?.() || dataDir(),
+      getEncryptedStore: () => deps.encryptedStore?.() ?? null,
       attachedClient: deps.attachedClient,
     });
   }

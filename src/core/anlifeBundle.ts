@@ -79,6 +79,7 @@ const EXCLUDED_MACHINE_FILES: readonly string[] = [
   "sdft-signing-key.enc",
   "skill-evolution-signing-key.enc",
   "portal-tokens.enc",
+  "household-member-vaults.enc",
 ];
 
 // ─── Schemas ──────────────────────────────────────────────────────────────────

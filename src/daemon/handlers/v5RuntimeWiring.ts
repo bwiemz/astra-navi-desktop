@@ -69,6 +69,7 @@ export function createV5RuntimeHandlers(deps: V5RuntimeWiringDeps): V5RuntimeHan
   const roomProtocols = createRoomProtocolsHandlers({
     config: deps.config,
     getBrain: deps.getBrain,
+    getDataDir: () => deps.dataPath,
     getEncryptedStore: deps.getEncryptedStore,
     isLocked: deps.isLocked,
     getResourceGovernor: deps.getResourceGovernor,

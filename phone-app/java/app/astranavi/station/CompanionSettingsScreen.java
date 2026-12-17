@@ -238,7 +238,10 @@ final class CompanionSettingsScreen {
                 });
         panel.addView(checkPresenceBtn);
 
-        // 3. Guided Tailscale / WireGuard Private Mesh Pairing
+        // 3. Household Enrollment & Instant Guest Mode (Phase v6.3)
+        HouseholdEnrollmentHelper.appendSection(activity, panel);
+
+        // 4. Guided Tailscale / WireGuard Private Mesh Pairing
         panel.addView(
                 StationUiKit.words(
                         activity, activity.getString(R.string.mesh_section_title), 17f, true));
