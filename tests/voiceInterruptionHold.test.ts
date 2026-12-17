@@ -8,14 +8,19 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ConfigStore, type Config } from "../src/core/config.ts";
+import { ControlSeparationController } from "../src/core/controlSeparation.ts";
 import type { FastVoiceCommandResult } from "../src/core/fastVoiceCommands.ts";
+import { TOOLS } from "../src/core/permissions.ts";
 import { HOLD_CALLED_LIMIT_MS } from "../src/core/talkOverHold.ts";
 import { SpatialContextBinder, type SpatialContext } from "../src/core/spatialBinding.ts";
 import type { BargeInEvent } from "../src/core/voice/aec.ts";
 import type { ListenerOptions } from "../src/core/voice/listener.ts";
 import { createHearingTimeline, type HearingTimeline } from "../src/main/hearingTimeline.ts";
 import { createVoiceController, type VoiceController } from "../src/main/voiceControl.ts";
+import { createVoiceHoldDeps } from "../src/main/voiceHoldWiring.ts";
 import type { BrainEvent, HoldEnd, HoldForWordsResult, VoiceEvent } from "../src/shared/ipc.ts";
+import { fakeHoldTimers } from "./helpers/fakeHoldTimers.ts";
+import { expectNoThrownErrors, scriptedBrain, type Prompted } from "./helpers/scriptedBrain.ts";
 
 vi.mock("electron", () => ({
   app: { getAppPath: () => process.cwd() },
@@ -1052,5 +1057,304 @@ describe("her name alone with nothing held", () => {
     brain(v, settled("limit"));
     expect(paused(v)).toBe(false);
     expect(unspoken(v)).toEqual(["r1"]);
+  });
+});
+
+describe("Audit #4c: negated-cancel & compound silence during an active held calculation", () => {
+  interface RealHeldCalcRig {
+    rig: Awaited<ReturnType<typeof scriptedBrain>>;
+    controller: VoiceController;
+    listener: ListenerInternals;
+    sep: ControlSeparationController;
+    events: VoiceEvent[];
+    calcResults: string[];
+    proceed(): void;
+  }
+
+  async function realHeldCalcRig(options: { speakFirst?: boolean } = {}): Promise<RealHeldCalcRig> {
+    const dir = await mkdtemp(join(tmpdir(), "astra-held-calc-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }));
+
+    let controllerRef: VoiceController | null = null;
+    const events: VoiceEvent[] = [];
+    const calcResults: string[] = [];
+    const ready = deferred<undefined>();
+    const go = deferred<undefined>();
+
+    const rig = await scriptedBrain(dir, {
+      holdTimers: fakeHoldTimers(),
+      onEmit: (event) => {
+        controllerRef?.onBrainEvent(event);
+      },
+    });
+    cleanups.push(async () => {
+      await rig.brain.dispose();
+      expectNoThrownErrors();
+    });
+
+    await rig.config.update({
+      voice: {
+        ...rig.config.value.voice,
+        needsName: false,
+        alwaysListening: false,
+        speak: "always",
+      },
+    });
+    await rig.config.whenSaved();
+
+    const sep = new ControlSeparationController({
+      stopTtsAudio: () => {
+        controllerRef?.stopSpeaking({ preserveActiveTurn: true });
+      },
+    });
+
+    const holdDeps = createVoiceHoldDeps({
+      brain: () => rig.brain,
+      attached: () => null,
+      toldStopped: () => undefined,
+    });
+
+    const spatialBinder = new SpatialContextBinder({
+      getCursorPosition: async () => ({ x: 10, y: 10 }),
+      getWindowAt: async () => null,
+      getElementAtPoint: async () => null,
+      runner: () => Promise.reject(new Error("no desktop queries in this test")),
+    });
+
+    const controller = createVoiceController({
+      config: rig.config,
+      mainWindow: () => null,
+      brain: () => rig.brain,
+      sendToWindow: (channel, payload) => {
+        if (channel === "voice:event") events.push(payload as VoiceEvent);
+      },
+      interruptBrain: () => rig.brain.interrupt(),
+      ...holdDeps,
+      controlSeparation: () => sep,
+      rebuildTrayMenu: () => undefined,
+      spatialBinder,
+      createBackendOverride: () => ({
+        label: "mock-voice",
+        supports: () => true,
+        warm: async () => undefined,
+        synthesize: async () => ({ samples: new Float32Array(16_000), sampleRate: 16_000 }),
+        rest: async () => undefined,
+        dispose: async () => undefined,
+      }),
+    });
+    controllerRef = controller;
+    cleanups.push(() => controller.dispose());
+    await controller.createVoice();
+    const listener = controller.listener() as unknown as ListenerInternals;
+    listener.warm = async () => undefined;
+    controller.setListening(true);
+    await vi.waitFor(() => expect(controller.listening()).toBe(true), WAIT);
+
+    const calcTool = (prompt: Prompted) => {
+      const fn = prompt.functions[TOOLS.calculate];
+      if (!fn) throw new Error("missing calculate tool");
+      return (expression: string) => fn.handler({ expression });
+    };
+
+    rig.script.reply = async (prompt, turn) => {
+      if (turn === 1) {
+        if (options.speakFirst !== false) {
+          prompt.say("[[thinking]] Calculating 43 times 17 now. Please hold on.");
+        }
+        ready.resolve(undefined);
+        await Promise.race([
+          go.promise,
+          new Promise<void>((resolve) => {
+            if (prompt.signal.aborted) resolve();
+            else prompt.signal.addEventListener("abort", () => resolve(), { once: true });
+          }),
+        ]);
+        const out = await calcTool(prompt)("43 * 17");
+        calcResults.push(out);
+        prompt.say(`[[happy]] 43 times 17 is 731.`);
+        return;
+      }
+      if (prompt.text.includes("50 times 17")) {
+        const out = await calcTool(prompt)("50 * 17");
+        calcResults.push(out);
+        prompt.say("[[happy]] 50 times 17 is 850.");
+        return;
+      }
+      if (prompt.text.includes("5 plus 5")) {
+        const out = await calcTool(prompt)("5 + 5");
+        calcResults.push(out);
+        prompt.say("[[happy]] 5 plus 5 is 10.");
+        return;
+      }
+      prompt.say("[[happy]] Updated to port 8081.");
+    };
+
+    rig.brain.send("What is 43 times 17?", { spoken: true });
+    await ready.promise;
+    if (options.speakFirst !== false) {
+      await vi.waitFor(
+        () =>
+          expect(
+            events.some(
+              (ev) => ev.type === "audio" && ev.isFiller !== true && ev.text?.includes("Calculating"),
+            ),
+          ).toBe(true),
+        WAIT,
+      );
+      controller.setSpeakerPlaying(true);
+      listener.options.onSpeechStart();
+    } else {
+      expect(rig.brain.holdForWords()).toBe("held");
+    }
+    await vi.waitFor(() => expect(rig.brain.isHeldForWords()).toBe(true), WAIT);
+
+    return {
+      rig,
+      controller,
+      listener,
+      sep,
+      events,
+      calcResults,
+      proceed: () => go.resolve(undefined),
+    };
+  }
+
+  it.each([
+    "don't stop everything",
+    "do not stop everything",
+    "don't cancel",
+    "wait, don't abort",
+    "never mind, don't stop everything",
+    "don't stop the calculation",
+    "don't stop that",
+    "no, don't stop",
+    "never mind, keep going",
+    "carry on",
+    "go on",
+  ])(
+    "saying %j during held calculation releases hold without aborting or editing and completes with 731",
+    async (phrase) => {
+      const h = await realHeldCalcRig();
+      const mark = h.events.length;
+
+      h.listener.options.onUtterance(phrase);
+
+      await vi.waitFor(() => expect(h.rig.brain.isHeldForWords()).toBe(false), WAIT);
+      expect(h.rig.prompts[0]?.signal.aborted).toBe(false);
+      expect(h.rig.events.filter((e) => e.type === "hold")).toEqual([
+        { type: "hold", state: "held" },
+        { type: "hold", state: "settled", how: "words" },
+      ]);
+      expect(h.controller.speaker()?.paused).toBe(false);
+      expect(h.events.filter((e) => e.type === "unspoken")).toEqual([]);
+
+      h.proceed();
+      await h.rig.brain.whenIdle();
+
+      expect(h.calcResults).toEqual(["43 * 17 = 731"]);
+      expect(h.rig.prompts).toHaveLength(1);
+      const shown = h.rig.events
+        .filter((e): e is Extract<BrainEvent, { type: "text" }> => e.type === "text")
+        .map((e) => e.delta)
+        .join("");
+      expect(shown).toContain("731");
+      await vi.waitFor(
+        () =>
+          expect(
+            h.events
+              .slice(mark)
+              .some((e) => e.type === "audio" && e.isFiller !== true && e.text?.includes("731")),
+          ).toBe(true),
+        WAIT,
+      );
+    },
+  );
+
+  it.each([
+    "don't stop everything, just be quiet",
+    "don't stop everything, just quiet down",
+    "don't stop everything, just stop talking",
+    "stop reading, keep working",
+    "stop talking, don't stop everything",
+  ])(
+    "compound negated-cancel + silence %j silences voice WITHOUT aborting the held calculation",
+    async (phrase) => {
+      const h = await realHeldCalcRig();
+      const mark = h.events.length;
+
+      h.listener.options.onUtterance(phrase);
+
+      await vi.waitFor(() => expect(h.controller.lastControlReceipt()?.command).toBe("silence_voice"), WAIT);
+      await vi.waitFor(() => expect(h.rig.brain.isHeldForWords()).toBe(false), WAIT);
+      expect(h.rig.prompts[0]?.signal.aborted).toBe(false);
+      expect(h.controller.activeReplySignal()?.aborted).toBe(false);
+      expect(h.sep.getTelemetry().wrongWorkStopped).toBe(0);
+      expect(h.rig.events.filter((e) => e.type === "hold")).toEqual([
+        { type: "hold", state: "held" },
+        { type: "hold", state: "settled", how: "answered-here" },
+      ]);
+
+      h.proceed();
+      await h.rig.brain.whenIdle();
+
+      expect(h.calcResults).toEqual(["43 * 17 = 731"]);
+      expect(h.rig.prompts).toHaveLength(1);
+      const shown = h.rig.events
+        .filter((e): e is Extract<BrainEvent, { type: "text" }> => e.type === "text")
+        .map((e) => e.delta)
+        .join("");
+      expect(shown).toContain("731");
+      await flush();
+      expect(
+        h.events
+          .slice(mark)
+          .filter((e) => e.type === "audio" && e.isFiller !== true && e.text?.includes("731")),
+      ).toEqual([]);
+    },
+  );
+
+  it('saying "don\'t stop everything, just be quiet" while held BEFORE TTS starts still silences quietly without aborting', async () => {
+    const h = await realHeldCalcRig({ speakFirst: false });
+
+    h.listener.options.onUtterance("don't stop everything, just be quiet");
+
+    await vi.waitFor(() => expect(h.controller.lastControlReceipt()?.command).toBe("silence_voice"), WAIT);
+    await vi.waitFor(() => expect(h.rig.brain.isHeldForWords()).toBe(false), WAIT);
+    expect(h.rig.prompts[0]?.signal.aborted).toBe(false);
+
+    h.proceed();
+    await h.rig.brain.whenIdle();
+    expect(h.calcResults).toEqual(["43 * 17 = 731"]);
+    expect(h.rig.prompts).toHaveLength(1);
+  });
+
+  it("genuine edits/redirects during held work still abort the old calculation and execute the new request", async () => {
+    const cases: Array<[string, string]> = [
+      ["actually make it 50 times 17", "50 * 17 = 850"],
+      ["stop and calculate 5 plus 5", "5 + 5 = 10"],
+      ["don't stop everything, make it 50 times 17", "50 * 17 = 850"],
+    ];
+    for (const [editPhrase, expectedCalc] of cases) {
+      const h = await realHeldCalcRig();
+
+      h.listener.options.onUtterance(editPhrase);
+
+      await vi.waitFor(() => expect(h.rig.prompts).toHaveLength(2), WAIT);
+      await h.rig.brain.whenIdle();
+      expect(h.rig.prompts[0]?.signal.aborted, editPhrase).toBe(true);
+      expect(h.rig.events.filter((e) => e.type === "hold"), editPhrase).toEqual([
+        { type: "hold", state: "held" },
+        { type: "hold", state: "settled", how: "edit" },
+      ]);
+      expect(h.calcResults, editPhrase).toEqual([expectedCalc]);
+    }
+
+    // Non-numeric redirect also settles as edit.
+    const h = await realHeldCalcRig();
+    h.listener.options.onUtterance("change that to port 8081");
+    await vi.waitFor(() => expect(h.rig.prompts).toHaveLength(2), WAIT);
+    await h.rig.brain.whenIdle();
+    expect(h.rig.prompts[0]?.signal.aborted).toBe(true);
+    expect(h.rig.prompts[1]?.text).toContain("change that to port 8081");
   });
 });

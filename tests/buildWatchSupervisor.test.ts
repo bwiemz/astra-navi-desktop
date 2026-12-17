@@ -2203,6 +2203,153 @@ describe("BuildWatchSupervisor", () => {
       });
     });
 
+    it("3d. exact same-timestamp tie (logTimestampMs === checkoutTimestampMs) with reflog refuses attribution to newly checked-out branch", async () => {
+      const root = await tempRoot();
+      const before = await harness({ root });
+      const orbit = await makeProject(root, "Orbit", { branch: "feature/broken" });
+      await before.sup.start();
+      const id = await startWatching(before, orbit);
+      await before.sup.stop();
+
+      const tieMs = T0 + 40 * MINUTE;
+      const tieSec = Math.floor(tieMs / 1000);
+
+      // Failure log written at the exact same millisecond as the checkout to `main`.
+      await editorEvent(orbit, "Orbit.log", editorLog("09.40.00", "failed", orbit.projectDir), tieMs);
+
+      const gitLogsDir = join(orbit.projectDir, ".git", "logs");
+      await mkdir(gitLogsDir, { recursive: true });
+      await writeFile(
+        join(gitLogsDir, "HEAD"),
+        `1111111111111111111111111111111111111111 2222222222222222222222222222222222222222 Dev <dev@example.com> ${tieSec} +0000\tcheckout: moving from feature/broken to main\n`,
+      );
+      const headPath = join(orbit.projectDir, ".git", "HEAD");
+      await writeFile(headPath, "ref: refs/heads/main\n");
+      await setMtime(headPath, tieMs);
+
+      const after = await harness({ root, ledgerFile: before.ledgerFile, now: T0 + HOUR });
+      await after.sup.start();
+      await after.sup.tick();
+
+      expect(after.ledger.get(id)?.history[0]).toMatchObject({
+        outcome: "failed",
+        branch: "feature/broken",
+        branchAttribution: "git_reflog",
+      });
+      expect(after.holdInDigest.mock.calls[0]?.[0].text).not.toContain("on main");
+
+      const fresh = await harness({ now: T0 + HOUR });
+      await fresh.sup.start();
+      const startOut = await fresh.sup.watch({ subject: orbit });
+      expect(startOut.ok && startOut.lastBuild).toMatchObject({
+        branch: "feature/broken",
+        branchAttribution: "git_reflog",
+      });
+    });
+
+    it("3e. exact same-timestamp tie (logTimestampMs === headMtimeMs) without reflog fails closed to historical_mismatch", async () => {
+      const root = await tempRoot();
+      const before = await harness({ root });
+      const orbit = await makeProject(root, "Orbit", { branch: "feature/broken" });
+      await before.sup.start();
+      const id = await startWatching(before, orbit);
+      await before.sup.stop();
+
+      const tieMs = T0 + 40 * MINUTE;
+      await editorEvent(orbit, "Orbit.log", editorLog("09.40.00", "failed", orbit.projectDir), tieMs);
+
+      // No reflog; `.git/HEAD` switched to `main` at the exact same timestamp as the build log.
+      const headPath = join(orbit.projectDir, ".git", "HEAD");
+      await writeFile(headPath, "ref: refs/heads/main\n");
+      await setMtime(headPath, tieMs);
+
+      const after = await harness({ root, ledgerFile: before.ledgerFile, now: T0 + HOUR });
+      await after.sup.start();
+      await after.sup.tick();
+
+      expect(after.ledger.get(id)?.history[0]).toMatchObject({
+        outcome: "failed",
+        branch: "unknown",
+        branchAttribution: "historical_mismatch",
+      });
+      const digestText = after.holdInDigest.mock.calls[0]?.[0].text ?? "";
+      expect(digestText).toContain("historical branch mismatch");
+      expect(digestText).not.toContain("on main");
+
+      const fresh = await harness({ now: T0 + HOUR });
+      await fresh.sup.start();
+      const startOut = await fresh.sup.watch({ subject: orbit });
+      expect(startOut.ok && startOut.lastBuild).toMatchObject({
+        branch: "unknown",
+        branchAttribution: "historical_mismatch",
+      });
+    });
+
+    it("3f. exact same-timestamp tie with explicit new-HEAD commit SHA provenance attributes to new branch, while pre-checkout SHA attributes to old branch", async () => {
+      const root = await tempRoot();
+      const orbit = await makeProject(root, "Orbit", { branch: "main" });
+      const oldSha = "1111111111111111111111111111111111111111";
+      const newSha = "2222222222222222222222222222222222222222";
+      const tieMs = T0 + 40 * MINUTE;
+      const tieSec = Math.floor(tieMs / 1000);
+
+      await mkdir(join(orbit.projectDir, ".git", "refs", "heads"), { recursive: true });
+      await writeFile(join(orbit.projectDir, ".git", "refs", "heads", "main"), `${newSha}\n`);
+      await mkdir(join(orbit.projectDir, ".git", "logs"), { recursive: true });
+      await writeFile(
+        join(orbit.projectDir, ".git", "logs", "HEAD"),
+        `${oldSha} ${newSha} Dev <dev@example.com> ${tieSec} +0000\tcheckout: moving from feature/broken to main\n`,
+      );
+      const headPath = join(orbit.projectDir, ".git", "HEAD");
+      await writeFile(headPath, "ref: refs/heads/main\n");
+      await setMtime(headPath, tieMs);
+
+      // 1. Explicit new HEAD SHA in log header proves `main` even on an exact timestamp tie.
+      await editorEvent(
+        orbit,
+        "Orbit.log",
+        `Commit: ${newSha}\n${editorLog("09.40.00", "failed", orbit.projectDir)}`,
+        tieMs,
+      );
+      const freshNew = await harness({ now: T0 + HOUR });
+      await freshNew.sup.start();
+      const outNew = await freshNew.sup.watch({ subject: orbit });
+      expect(outNew.ok && outNew.lastBuild).toMatchObject({
+        branch: "main",
+        branchAttribution: "log_metadata",
+      });
+
+      // 2. Pre-checkout SHA in log header attributes back to `feature/broken` even if log is newer.
+      await editorEvent(
+        orbit,
+        "Orbit.log",
+        `Commit: ${oldSha}\n${editorLog("09.41.00", "failed", orbit.projectDir)}`,
+        tieMs + 60_000,
+      );
+      const freshOld = await harness({ now: T0 + HOUR });
+      await freshOld.sup.start();
+      const outOld = await freshOld.sup.watch({ subject: orbit });
+      expect(outOld.ok && outOld.lastBuild).toMatchObject({
+        branch: "feature/broken",
+        branchAttribution: "git_reflog",
+      });
+
+      // 3. Strictly later post-checkout log (`logTimestampMs > checkoutTimestampMs`, no header) attributes cleanly to `main`.
+      await editorEvent(
+        orbit,
+        "Orbit.log",
+        editorLog("09.42.00", "failed", orbit.projectDir),
+        tieMs + 500,
+      );
+      const freshAfter = await harness({ now: T0 + HOUR });
+      await freshAfter.sup.start();
+      const outAfter = await freshAfter.sup.watch({ subject: orbit });
+      expect(outAfter.ok && outAfter.lastBuild).toMatchObject({
+        branch: "main",
+        branchAttribution: "current_head",
+      });
+    });
+
     it.each([
       ["returns false", () => vi.fn(() => false)],
       [

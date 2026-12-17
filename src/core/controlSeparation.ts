@@ -278,6 +278,7 @@ const CANCEL_SAFE_TAIL_TOKENS: readonly RegExp[] = [
 
 const SHARED_COMPANION_TAIL_TOKENS: readonly RegExp[] = [
   /^(?:just\s+)?keep\s+(?:watching|monitoring|tracking|working|going|listening)(?:\s+(?:quietly|silently|in\s+the\s+background))?(?=$|[\s,;:.!\-—–])/i,
+  /^(?:just\s+)?(?:don['’]?t|do\s+not)\s+(?:stop|cancel|abort|kill|halt)(?:\s+(?:everything|working|all\s+(?:of\s+)?(?:the\s+|my\s+)?(?:tasks|jobs|work|it)|(?:the|that|this)\s+(?:current\s+|running\s+|active\s+)?(?:calculation|task|job|work)|it|that|this|all))?(?=$|[\s,;:.!\-—–])/i,
   /^(?:watch\s+quietly|work\s+quietly|stay\s+quiet|be\s+quiet|quiet\s+please)(?=$|[\s,;:.!\-—–])/i,
   /^(?:stop|quit)\s+(?:talking|speaking|reading|narrating)(?:\s+(?:out\s+loud|aloud))?(?=$|[\s,;:.!\-—–])/i,
   /^(?:don['’]?t|do\s+not|no\s+need\s+to)\s+(?:talk|speak|read|narrate)(?:\s+(?:out\s+loud|aloud))?(?=$|[\s,;:.!\-—–])/i,
@@ -285,6 +286,18 @@ const SHARED_COMPANION_TAIL_TOKENS: readonly RegExp[] = [
   /^(?:from\s+here|right\s+now|for\s+now|thank\s+you|astra\s+navi)(?=$|[\s,;:.!\-—–])/i,
   /^(?:quietly|now|immediately|please|thanks|astra|ai-?chan)(?=$|[\s,;:.!\-—–])/i,
 ];
+
+/**
+ * Leading negated-cancel clause that may introduce a compound `silence_voice` directive
+ * (e.g. `"don't stop everything, just quiet down"`, `"don't stop everything, just stop talking"`,
+ * `"never mind, don't stop, just be quiet"`). Plain negated cancel without a silence clause stays
+ * `null` here (never `cancel_task`).
+ */
+const NEGATED_CANCEL_SILENCE_LEADIN_RE =
+  /^(?:(?:never\s*mind|nevermind)[,;:\-—–!\s]+)?(?:(?:please|just)[,;:\-—–!\s]+)?(?:don['’]?t|do\s+not)\s+(?:stop|cancel|abort|kill|halt)(?:\s+(?:everything|working|all\s+(?:of\s+)?(?:the\s+|my\s+)?(?:tasks|jobs|work|it)|(?:the|that|this)\s+(?:current\s+|running\s+|active\s+)?(?:calculation|task|job|work)|it|that|this|all))?(?=$|[\s,;:.!\-—–])/i;
+
+const NEGATED_CANCEL_SILENCE_SEP_RE =
+  /^(?:[,;:\-—–!]+\s*(?:(?:and|but)\s+)?|\s+(?:and|but)\s+|\s+(?:just|please)\s+)(?:(?:please|just)\s+)?/i;
 
 function escapeRegexLiteral(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/\s+/g, "\\s+");
@@ -537,6 +550,42 @@ export function classifyControlCommand(
       };
     }
     return null;
+  }
+
+  // 3b. Compound negated-cancel + `silence_voice` ("don't stop everything, just quiet down",
+  //     "don't stop everything, just stop talking", "never mind, don't stop, just be quiet"):
+  //     silence speech WITHOUT cancelling or editing active/held work! Plain negated cancel
+  //     with no silence clause still returns `null` (never `cancel_task`).
+  const negatedLead = NEGATED_CANCEL_SILENCE_LEADIN_RE.exec(stripped);
+  if (
+    negatedLead &&
+    !isInsideQuotedSpan(clean, strippedOffset, strippedOffset + negatedLead[0].length)
+  ) {
+    const afterLead = stripped.slice(negatedLead[0].length);
+    const sepMatch = NEGATED_CANCEL_SILENCE_SEP_RE.exec(afterLead);
+    if (sepMatch) {
+      const silenceOffsetInStripped = negatedLead[0].length + sepMatch[0].length;
+      const silencePart = stripped.slice(silenceOffsetInStripped);
+      const compoundSilence = SILENCE_VOICE_CORE_RE.exec(silencePart);
+      if (
+        compoundSilence &&
+        !isInsideQuotedSpan(
+          clean,
+          strippedOffset + silenceOffsetInStripped,
+          strippedOffset + silenceOffsetInStripped + compoundSilence[0].length,
+        )
+      ) {
+        const tail = silencePart.slice(compoundSilence[0].length);
+        if (consumeSafeTail(tail, companionTailTokens, { allowConjunctions: true })) {
+          return {
+            kind: "silence_voice",
+            preservePassiveWatch: true,
+            alsoSilenceVoice: true,
+            matchedPhrase: stripped.slice(0, silenceOffsetInStripped + compoundSilence[0].length),
+          };
+        }
+      }
+    }
   }
 
   return null;
