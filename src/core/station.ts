@@ -39,9 +39,13 @@ import {
 import {
   evaluateHandoffPrivacy,
   HandoffBlockedError,
+  isContinuityEndpoint,
   redactDataImageUris,
   scrubHandoffText,
   SessionContinuityManager,
+  type ContinuityEndpoint,
+  type FourDeviceLeaseLedger,
+  type NotificationDismissalEvent,
   type PendingHandoffCard,
 } from "./continuity.ts";
 import {
@@ -88,6 +92,13 @@ import {
 } from "./moodStream.ts";
 import type { PostureHint } from "./multimodal.ts";
 import { isPrivateIpv4 } from "./permissions.ts";
+import {
+  CONTINUITY_STREAM_PATH,
+  CONTINUITY_WS_PROTOCOL,
+  StationContinuityHub,
+  type ContinuityUpgradeAuthResult,
+  type QueuedContinuityAction,
+} from "./stationContinuityWs.ts";
 import { parseIpv6Groups } from "./workerMesh.ts";
 import type { CameraBorrowPurpose } from "./phone.ts";
 import { startMdnsAdvertiser, type MdnsAdvertiserHandle } from "./mdns.ts";
@@ -287,6 +298,8 @@ export type StationEvent =
   | { type: "approval"; card: StationApprovalCard }
   /** That question has been answered or taken down. */
   | { type: "approval-gone"; id: string }
+  /** Cross-device notification dismissal revocation across desktop/phone/watch/room_voice_pe. */
+  | { type: "notification-dismissed"; event: NotificationDismissalEvent }
   /** Owner-only PC-lock "Continue with Astra" handoff notification metadata (zero thread prose). */
   | { type: "handoff-ready"; ticket: PendingHandoffCard }
   /** Owner-only scrubbed desktop<->phone mirrored thread turn. */
@@ -474,6 +487,10 @@ export interface StationDeps {
   }): Promise<void> | void;
   /** Optional session continuity manager (`POST /api/handoff`). */
   continuity?: SessionContinuityManager;
+  /** Optional shared 4-device notification lease ledger (`desktop`/`phone`/`watch`/`room_voice_pe`). */
+  leaseLedger?: FourDeviceLeaseLedger;
+  /** Optional HMAC secret for Station `CrossDeviceApprovalToken` verification (defaults to CSPRNG). */
+  approvalSecret?: string | Buffer;
   /** Optional high-level PC-lock handoff & live thread mirror manager. */
   handoffContinuity?: HandoffContinuityManager;
   /** Optional Companion Senses manager (phone notifications, DND/game queue, Home/Away presence). */
@@ -1654,6 +1671,8 @@ export class Station {
   >();
   /** Zero-dep RFC 6455 20 ms Opus/PCM16 voice stream server sharing Station's TLS listener. */
   private readonly voiceStreamServer: StationVoiceStreamServer;
+  /** Phase v6.3: Live 4-device continuity WS/HTTP hub + cryptographic `CrossDeviceApprovalToken` verifier. */
+  private readonly continuityHubInstance: StationContinuityHub;
 
   /** The paired devices: sealed when there is a store, otherwise `devices.json` in `dir`. */
   private readonly devicesDocument: SealedDocument;
@@ -1724,6 +1743,32 @@ export class Station {
       heartbeatMs: deps.voiceStreamHeartbeatMs,
       now: () => this.now(),
     });
+    this.continuityHubInstance = new StationContinuityHub({
+      leaseLedger: deps.leaseLedger ?? (deps.continuity ?? this.defaultContinuity).leaseLedger,
+      ...(deps.approvalSecret !== undefined ? { approvalSecret: deps.approvalSecret } : {}),
+      authenticateUpgrade: (request) => this.authenticateContinuityUpgrade(request),
+      onUpgraded: (socket) => this.releaseDoorSlotForUpgradedSocket(socket),
+      isSessionAlive: (deviceId, session) =>
+        this.stored.some((d) => d.id === deviceId) && this.account.alive(deviceId, session),
+      externalApprovals: {
+        findApprovalCard: (id) => {
+          const card = this.findApprovalCardById(id);
+          if (!card) return null;
+          return {
+            id: card.id,
+            command: card.command,
+            pcOnly: this.knownPcOnlyApprovalIds.has(id) || isPcOnlyApprovalCard(card),
+            title: card.title,
+          };
+        },
+        answerApprovalCard: (id, allow, dev) =>
+          this.deps.approvals?.answer(id, allow, dev) === true,
+      },
+      onDismissalBroadcast: (event) => {
+        this.broadcastToTarget({ type: "notification-dismissed", event }, undefined, true);
+      },
+      now: () => this.now(),
+    });
     this.bindCompanionListeners();
   }
 
@@ -1762,6 +1807,34 @@ export class Station {
   /** High-level PC-lock handoff & live thread mirror coordinator bound to this station. */
   get handoff(): HandoffContinuityManager {
     return this.handoffContinuityInstance;
+  }
+
+  /** Phase v6.3: Live 4-device continuity WS/HTTP hub bound to this station. */
+  get continuityHub(): StationContinuityHub {
+    return this.continuityHubInstance;
+  }
+
+  /** Phase v6.3: Shared 4-endpoint notification lease ledger bound to this station. */
+  get leaseLedger(): FourDeviceLeaseLedger {
+    return this.continuityHubInstance.leaseLedger;
+  }
+
+  /** Queues a room or desktop action for cryptographic Phone/Watch approval (blocked fail-closed when `pcOnly: true`). */
+  queueContinuityAction(input: {
+    actionId?: string;
+    approvalId?: string;
+    title: string;
+    command: string;
+    pcOnly?: boolean;
+    sourceEndpoint?: ContinuityEndpoint;
+    roomId?: string;
+  }): QueuedContinuityAction {
+    return this.continuityHubInstance.queueAction(input);
+  }
+
+  /** Registers an optional Ed25519 SPKI public key PEM for verifying device-signed `CrossDeviceApprovalToken`s. */
+  registerDeviceApprovalPublicKey(deviceId: string, publicKeyPem: string): void {
+    this.continuityHubInstance.registerDeviceApprovalPublicKey(deviceId, publicKeyPem);
   }
 
   /** Replaces the active `HandoffContinuityManager` and re-wires owner-only SSE forwarding. */
@@ -1931,6 +2004,17 @@ export class Station {
     protocolVersion: number;
     minCompanionProtocolVersion: number;
     capabilities: readonly CompanionCapability[];
+    continuity: {
+      activeEndpoint: ContinuityEndpoint;
+      activeRoom: {
+        roomId: string;
+        satelliteId: string;
+        lastSeenMs: number;
+        fresh: boolean;
+      } | null;
+      epoch: number;
+      pendingQueuedActions: number;
+    };
     timestamp: string;
   } {
     const moodSnap = this.moodStateChannel.snapshot();
@@ -1983,6 +2067,15 @@ export class Station {
       protocolVersion: COMPANION_PROTOCOL_VERSION,
       minCompanionProtocolVersion: MIN_COMPANION_PROTOCOL_VERSION,
       capabilities: [...COMPANION_CAPABILITIES],
+      continuity: (() => {
+        const snap = this.continuityHubInstance.snapshot();
+        return {
+          activeEndpoint: snap.activeEndpoint,
+          activeRoom: snap.activeRoom,
+          epoch: snap.epoch,
+          pendingQueuedActions: includePrivate ? snap.pendingQueuedActions : 0,
+        };
+      })(),
       timestamp: new Date(this.now()).toISOString(),
     };
   }
@@ -2105,6 +2198,11 @@ export class Station {
     server.on("clientError", (_error, socket) => socket.destroy());
     server.on("tlsClientError", () => undefined);
     server.on("upgrade", (request, socket, head) => {
+      const upgradePath = (request.url ?? "/").split("?")[0] ?? "/";
+      if (upgradePath === CONTINUITY_STREAM_PATH) {
+        this.continuityHubInstance.handleUpgrade(request, socket, head);
+        return;
+      }
       this.voiceStreamServer.handleUpgrade(request, socket, head);
     });
 
@@ -2223,6 +2321,7 @@ export class Station {
     this.knownPcOnlyApprovalIds.clear();
     this.knownPcOnlyRecoveryIds.clear();
     this.voiceStreamServer.dropAll("station-stopped");
+    this.continuityHubInstance.dropAll("station-stopped");
     for (const waiter of this.cameraWaiters.values()) {
       clearTimeout(waiter.timer);
       waiter.cleanup?.();
@@ -2359,6 +2458,7 @@ export class Station {
       "revoked",
       VOICE_WS_CLOSE_UNAUTHORIZED,
     );
+    this.continuityHubInstance.dropDevice(deviceId, "revoked");
 
     // 2. Purge all StationAccount sessions + biometric unlock keys for this device.
     await this.account.forgetDevice(deviceId);
@@ -2495,6 +2595,7 @@ export class Station {
       event.type === "welcome-back" ||
       event.type === "approval" ||
       event.type === "approval-gone" ||
+      event.type === "notification-dismissed" ||
       event.type === "pinned-mission" ||
       event.type === "mission-inbox" ||
       event.type === "handoff-ready" ||
@@ -2534,6 +2635,7 @@ export class Station {
         if (
           event.type === "approval" ||
           event.type === "approval-gone" ||
+          event.type === "notification-dismissed" ||
           event.type === "welcome-back" ||
           event.type === "camera-request" ||
           event.type === "camera-gone" ||
@@ -2867,6 +2969,46 @@ export class Station {
       this.requireSession(request, device);
       return this.handleHandoff(request, response, device);
     }
+    if (route === "GET /api/continuity/state") {
+      const device = this.authenticate(request, address);
+      const isOwner = this.isOwnerDevice(device);
+      const hasSession = this.account.alive(device.id, sessionIn(request));
+      const snap = this.continuityHubInstance.snapshot();
+      return sendJson(response, 200, {
+        ok: true,
+        activeEndpoint: snap.activeEndpoint,
+        activeReason: snap.activeReason,
+        epoch: snap.epoch,
+        activeRoom: snap.activeRoom,
+        endpoints: snap.endpoints,
+        activeLeases: isOwner && hasSession ? snap.activeLeases : [],
+        dismissedCount: snap.dismissedCount,
+        connectedWsClients: snap.connectedWsClients,
+        pendingQueuedActions: isOwner && hasSession ? snap.pendingQueuedActions : 0,
+      });
+    }
+    if (route === "POST /api/continuity/presence") {
+      const device = this.authenticate(request, address);
+      this.requireOwnerRole(device);
+      return this.handleContinuityPresencePost(request, response, device);
+    }
+    if (route === "POST /api/continuity/dismiss") {
+      const device = this.authenticate(request, address);
+      this.requireOwnerRole(device);
+      return this.handleContinuityDismissPost(request, response);
+    }
+    if (route === "POST /api/continuity/approve/challenge") {
+      const device = this.authenticate(request, address);
+      this.requireSession(request, device);
+      this.requireOwnerRole(device);
+      return this.handleContinuityApproveChallengePost(request, response, device);
+    }
+    if (route === "POST /api/continuity/approve") {
+      const device = this.authenticate(request, address);
+      this.requireSession(request, device);
+      this.requireOwnerRole(device);
+      return this.handleContinuityApprovePost(request, response, device);
+    }
     if (route === "GET /api/mission/inbox") {
       const device = this.authenticate(request, address);
       this.requireSession(request, device, false);
@@ -3172,6 +3314,11 @@ export class Station {
       if (!result.ok) {
         throw new Refusal(409, result.message);
       }
+      this.continuityHubInstance.leaseLedger.dismissNotification(
+        matchingRecovery.proposalId,
+        "phone",
+        this.now(),
+      );
       sendJson(response, 200, {
         ok: true,
         id: matchingRecovery.proposalId,
@@ -3180,12 +3327,13 @@ export class Station {
       });
       return;
     }
-    // No "approval token" is asked for or read. One was once checked here, but only when a
-    // client chose to send it, against a secret no phone was ever given: it gated nothing.
-    // What gates an answer is above: paired device token, owner role, PC-only guard, and <= 5m fresh auth.
+    // Legacy `/approve` is gated by paired device token, owner role, PC-only guard, and <= 5m fresh
+    // auth above (cryptographic `CrossDeviceApprovalToken` verification is enforced unconditionally
+    // on `/api/continuity/approve` and WS `/api/continuity/stream`).
     if (!this.deps.approvals?.answer(id, allow, publicView(device))) {
       throw new Refusal(409, "That question has been answered already, or is no longer asked.");
     }
+    this.continuityHubInstance.leaseLedger.dismissNotification(id, "phone", this.now());
     sendJson(response, 200, { ok: true, id, allow });
   }
 
@@ -5155,6 +5303,231 @@ export class Station {
       }
       return { ok: false, status: 500, body: { error: "Voice stream upgrade failed." } };
     }
+  }
+
+  private authenticateContinuityUpgrade(
+    request: IncomingMessage,
+  ): ContinuityUpgradeAuthResult {
+    const caller = request.socket.remoteAddress;
+    if (!isAllowedClient(caller)) {
+      return {
+        ok: false,
+        status: 403,
+        body: { error: "Only local or private mesh clients are allowed." },
+      };
+    }
+    if (!namesAnAddress(request.headers.host)) {
+      return {
+        ok: false,
+        status: 421,
+        body: { error: "Reach her by the address shown on the PC." },
+      };
+    }
+    const address = plainAddress(caller ?? "");
+    const offeredProtocols = String(request.headers["sec-websocket-protocol"] ?? "")
+      .split(",")
+      .map((part) => part.trim())
+      .filter(Boolean);
+    const negotiatedProtocol = offeredProtocols.includes(CONTINUITY_WS_PROTOCOL)
+      ? CONTINUITY_WS_PROTOCOL
+      : undefined;
+
+    try {
+      const device = this.authenticate(request, address);
+      const session = this.requireSession(request, device, false);
+      if (!this.isOwnerDevice(device)) {
+        return {
+          ok: false,
+          status: 403,
+          body: { error: "Only the machine owner may open a continuity stream." },
+        };
+      }
+      const parsedUrl = new URL(request.url ?? CONTINUITY_STREAM_PATH, "https://local");
+      const rawEndpoint = String(
+        request.headers["x-astra-endpoint"] ?? parsedUrl.searchParams.get("endpoint") ?? "phone",
+      )
+        .trim()
+        .toLowerCase();
+      const endpoint: ContinuityEndpoint = isContinuityEndpoint(rawEndpoint)
+        ? rawEndpoint
+        : "phone";
+      const roomId = String(
+        request.headers["x-astra-room"] ?? parsedUrl.searchParams.get("roomId") ?? "",
+      )
+        .trim()
+        .slice(0, 64);
+      const satelliteId = String(
+        request.headers["x-astra-satellite"] ?? parsedUrl.searchParams.get("satelliteId") ?? "",
+      )
+        .trim()
+        .slice(0, 64);
+
+      return {
+        ok: true,
+        device: publicView(device),
+        endpoint,
+        session,
+        isOwner: true,
+        ...(roomId ? { roomId } : {}),
+        ...(satelliteId ? { satelliteId } : {}),
+        ...(negotiatedProtocol ? { negotiatedProtocol } : {}),
+      };
+    } catch (error) {
+      if (error instanceof Refusal) {
+        return {
+          ok: false,
+          status: error.status,
+          body: {
+            ...(error.extra ?? {}),
+            error: error.message,
+            ...(error.need ? { need: error.need } : {}),
+          },
+        };
+      }
+      return { ok: false, status: 500, body: { error: "Continuity stream upgrade failed." } };
+    }
+  }
+
+  private async handleContinuityPresencePost(
+    request: IncomingMessage,
+    response: ServerResponse,
+    device: StoredDevice,
+  ): Promise<void> {
+    const body = await readJson(request);
+    const rawEndpoint = String(field(body, "endpoint") ?? "phone")
+      .trim()
+      .toLowerCase();
+    if (!isContinuityEndpoint(rawEndpoint)) {
+      throw new Refusal(400, "endpoint must be desktop, phone, watch, or room_voice_pe.");
+    }
+    const active = field(body, "active") !== false;
+    const unlocked = field(body, "unlocked");
+    const wristOn = field(body, "wristOn");
+    const screenLocked = field(body, "screenLocked");
+    const suspended = field(body, "suspended");
+    const idleSeconds = field(body, "idleSeconds");
+    const roomId = field(body, "roomId");
+    const satelliteId = field(body, "satelliteId");
+
+    const resolved = this.continuityHubInstance.leaseLedger.recordPresence({
+      endpoint: rawEndpoint,
+      active,
+      deviceId: device.id,
+      deviceName: device.name,
+      ...(typeof unlocked === "boolean" ? { unlocked } : {}),
+      ...(typeof wristOn === "boolean" ? { wristOn } : {}),
+      ...(typeof screenLocked === "boolean" ? { screenLocked } : {}),
+      ...(typeof suspended === "boolean" ? { suspended } : {}),
+      ...(typeof idleSeconds === "number" ? { idleSeconds } : {}),
+      ...(typeof roomId === "string" && roomId.trim() ? { roomId: roomId.trim().slice(0, 64) } : {}),
+      ...(typeof satelliteId === "string" && satelliteId.trim()
+        ? { satelliteId: satelliteId.trim().slice(0, 64) }
+        : {}),
+    });
+    sendJson(response, 200, {
+      ok: true,
+      activeEndpoint: resolved.endpoint,
+      reason: resolved.reason,
+      epoch: resolved.epoch,
+      snapshot: this.continuityHubInstance.snapshot(),
+    });
+  }
+
+  private async handleContinuityDismissPost(
+    request: IncomingMessage,
+    response: ServerResponse,
+  ): Promise<void> {
+    const body = await readJson(request);
+    const notificationId = String(field(body, "notificationId") ?? field(body, "id") ?? "").trim();
+    if (!notificationId || notificationId.length > 128) {
+      throw new Refusal(400, "notificationId is required.");
+    }
+    const rawEp = String(field(body, "byEndpoint") ?? field(body, "endpoint") ?? "phone")
+      .trim()
+      .toLowerCase();
+    const byEndpoint: ContinuityEndpoint = isContinuityEndpoint(rawEp) ? rawEp : "phone";
+    const event = this.continuityHubInstance.leaseLedger.dismissNotification(
+      notificationId,
+      byEndpoint,
+      this.now(),
+    );
+    sendJson(response, 200, { ok: true, event });
+  }
+
+  private async handleContinuityApproveChallengePost(
+    request: IncomingMessage,
+    response: ServerResponse,
+    device: StoredDevice,
+  ): Promise<void> {
+    this.requireFreshAuth(request, device);
+    const body = await readJson(request);
+    const id = String(
+      field(body, "id") ?? field(body, "approvalId") ?? field(body, "actionId") ?? "",
+    ).trim();
+    if (!id || id.length > 128) {
+      throw new Refusal(400, "approvalId or actionId is required.");
+    }
+    const rawAtt = field(body, "attestationType");
+    const attestationType =
+      rawAtt === "biometric" || rawAtt === "watch_tap" || rawAtt === "pin" ? rawAtt : "biometric";
+    const result = this.continuityHubInstance.mintApprovalChallenge({
+      id,
+      deviceId: device.id,
+      attestationType,
+    });
+    if (!result.ok) {
+      throw new Refusal(result.status, result.error, null, {
+        ok: false,
+        code: result.code,
+        reason: result.reason,
+      });
+    }
+    sendJson(response, 200, result);
+  }
+
+  private async handleContinuityApprovePost(
+    request: IncomingMessage,
+    response: ServerResponse,
+    device: StoredDevice,
+  ): Promise<void> {
+    const body = await readJson(request);
+    const id = String(
+      field(body, "id") ?? field(body, "approvalId") ?? field(body, "actionId") ?? "",
+    ).trim();
+    const rawAllow = field(body, "allow");
+    const rawDecision = field(body, "decision");
+    const allow =
+      typeof rawAllow === "boolean"
+        ? rawAllow
+        : rawDecision === "approve"
+          ? true
+          : rawDecision === "deny"
+            ? false
+            : null;
+    if (!id || id.length > 128 || allow === null) {
+      throw new Refusal(400, "approvalId/actionId and boolean allow are required.");
+    }
+    const rawEp = String(field(body, "endpoint") ?? "phone")
+      .trim()
+      .toLowerCase();
+    const byEndpoint: ContinuityEndpoint = isContinuityEndpoint(rawEp) ? rawEp : "phone";
+    const result = this.continuityHubInstance.verifyAndExecuteTokenApproval({
+      id,
+      allow,
+      approvalToken: field(body, "approvalToken"),
+      device: publicView(device),
+      isOwner: this.isOwnerDevice(device),
+      byEndpoint,
+    });
+    if (!result.ok) {
+      throw new Refusal(result.status, result.error ?? "approval-rejected", null, {
+        ok: false,
+        code: result.code,
+        reason: result.reason,
+        approvalId: result.approvalId ?? id,
+      });
+    }
+    sendJson(response, 200, result);
   }
 
   /**

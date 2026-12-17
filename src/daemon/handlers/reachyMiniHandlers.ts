@@ -5,6 +5,9 @@ import type { GameWatch } from "../../core/gameWatch.ts";
 import type { HomeClusterMtlsCredentials } from "../../core/homeClusterFabric.ts";
 import {
   REACHY_DEFAULT_MAX_HEARTBEAT_GAP_MS,
+  REACHY_HARD_MAX_JOINT_VEL_DEG_S,
+  REACHY_HARD_MAX_LINEAR_VEL_MM_S,
+  REACHY_MAX_TORQUE_RATIO,
   REACHY_MINI_ADAPTER_LICENSE,
   REACHY_NEUTRAL_POSE,
   REACHY_PROTOCOL_VERSION,
@@ -205,6 +208,11 @@ export function createReachyMiniHandlers(deps: ReachyMiniHandlerDeps): ReachyMin
       if (transportKind === "offline_sim") {
         candidateSim = new ReachyMiniSimulator({
           ...(typeof params["dtMs"] === "number" ? { dtMs: params["dtMs"] } : {}),
+          limits: {
+            maxTorqueRatio: REACHY_MAX_TORQUE_RATIO,
+            maxJointVelDegPerSec: REACHY_HARD_MAX_JOINT_VEL_DEG_S,
+            maxLinearVelMmPerSec: REACHY_HARD_MAX_LINEAR_VEL_MM_S,
+          },
         });
         config = {
           transport: "offline_sim",
@@ -411,6 +419,22 @@ export function createReachyMiniHandlers(deps: ReachyMiniHandlerDeps): ReachyMin
 
     "reachy.simulatorTelemetry": (): ReachySimulatorTelemetry | null =>
       simulator ? simulator.getTelemetry() : null,
+
+    "reachy.setLimits": (params) => {
+      const ctrl = getAdapter();
+      const updated = ctrl.setLimits({
+        ...(typeof params["maxLinearVelMmPerSec"] === "number"
+          ? { maxLinearVelMmPerSec: params["maxLinearVelMmPerSec"] }
+          : {}),
+        ...(typeof params["maxJointVelDegPerSec"] === "number"
+          ? { maxJointVelDegPerSec: params["maxJointVelDegPerSec"] }
+          : {}),
+        ...(typeof params["maxTorqueRatio"] === "number"
+          ? { maxTorqueRatio: params["maxTorqueRatio"] }
+          : {}),
+      });
+      return { ok: true, limits: updated, status: ctrl.getStatus() };
+    },
   });
 
   return {

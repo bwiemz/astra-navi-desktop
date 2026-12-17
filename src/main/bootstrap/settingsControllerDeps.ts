@@ -671,6 +671,7 @@ export function buildSettingsControllerDeps(
     contextPulse: () => ctx.getDaemon()?.getContextPulse() ?? null,
     guidedCoach: () => ctx.getDaemon()?.getGuidedCoach() ?? null,
     attentionArbiter: () => ctx.getDaemon()?.getAttentionArbiter() ?? null,
+    reachyMini: () => ctx.getDaemon()?.getReachyMini() ?? null,
     isFullscreenGameActive: () => ctx.isFullscreenGameActive(),
     onAvatarStudioStageYield: (req) => {
       const yielded = req.yield === true;

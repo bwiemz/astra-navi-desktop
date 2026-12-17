@@ -1204,10 +1204,10 @@ export class ReachyMiniCompanionAdapter {
   private readonly isGameModeActiveFn?: () => boolean;
   private readonly isScreenLockedFn?: () => boolean;
   private readonly nowMs: () => number;
-  private readonly limits: ReachyKinematicsLimits;
+  private limits: ReachyKinematicsLimits;
   private readonly maxHeartbeatGapMs: number;
   private readonly minDoaConfidence: number;
-  private readonly defaultTorqueRatio: number;
+  private defaultTorqueRatio: number;
 
   private transport: ReachyMiniTransport | null = null;
   private unsubEstopPin: (() => void) | null = null;
@@ -1498,6 +1498,17 @@ export class ReachyMiniCompanionAdapter {
   }
 
   /** Returns live telemetry & safety status snapshot (never leaks secrets or raw pixels). */
+  /** Updates desktop-safe kinematics & torque limits, clamping strictly to hard safety ceilings (`maxTorqueRatio <= 0.65`). */
+  setLimits(patch: Partial<ReachyKinematicsLimits>): ReachyKinematicsLimits {
+    this.limits = normalizeReachyLimits({
+      maxLinearVelMmPerSec: patch.maxLinearVelMmPerSec ?? this.limits.maxLinearVelMmPerSec,
+      maxJointVelDegPerSec: patch.maxJointVelDegPerSec ?? this.limits.maxJointVelDegPerSec,
+      maxTorqueRatio: patch.maxTorqueRatio ?? this.limits.maxTorqueRatio,
+    });
+    this.defaultTorqueRatio = Math.min(this.defaultTorqueRatio, this.limits.maxTorqueRatio);
+    return { ...this.limits };
+  }
+
   getStatus(): ReachyStatusSnapshot {
     const livePrivacy = this.resolveLivePrivacyFlags();
     return {

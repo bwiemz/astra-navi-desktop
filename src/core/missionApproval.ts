@@ -1,4 +1,13 @@
-import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import {
+  createHash,
+  createHmac,
+  createPrivateKey,
+  createPublicKey,
+  randomBytes,
+  sign as cryptoSign,
+  timingSafeEqual,
+  verify as cryptoVerify,
+} from "node:crypto";
 import { shown } from "./fleetRules.ts";
 import type { AnsweredFrom, StepQuestion } from "./missionPlan.ts";
 import { canonicalJsonBytes } from "./pluginSdk.ts";
@@ -217,40 +226,70 @@ export class ApprovalDesk {
 }
 
 export type CrossDeviceAttestationType = "biometric" | "watch_tap" | "pin";
+export type CrossDeviceApprovalAlgorithm = "hmac-sha256" | "ed25519";
+
+export type CrossDeviceApprovalVerifyErrorCode =
+  | "PC_ONLY_ACTION_REJECTED"
+  | "INVALID_TOKEN_SHAPE"
+  | "TOKEN_EXPIRED"
+  | "TOKEN_REPLAYED"
+  | "TOKEN_SIGNATURE_INVALID"
+  | "TOKEN_BINDING_MISMATCH";
 
 export interface CrossDeviceApprovalToken {
   tokenId: string;
   approvalId: string;
+  /** Optional explicit queued action ID bound alongside `approvalId`. */
+  actionId?: string;
   actionDigest: string;
   deviceId: string;
   attestationType: CrossDeviceAttestationType;
+  /** Defaults to `"hmac-sha256"` when omitted for backwards compatibility. */
+  algorithm?: CrossDeviceApprovalAlgorithm;
   expiresAt: number;
   signature: string;
 }
 
 export interface MintCrossDeviceApprovalTokenInput {
   approvalId: string;
+  actionId?: string;
   actionDigest: string;
   deviceId: string;
   attestationType: CrossDeviceAttestationType;
+  algorithm?: CrossDeviceApprovalAlgorithm;
   expiresAt?: number;
   ttlMs?: number;
   tokenId?: string;
   secret?: string | Buffer;
+  /** Ed25519 PKCS#8 private key PEM when `algorithm === "ed25519"`. */
+  privateKeyPem?: string | Buffer;
   now?: number;
 }
 
 export interface VerifyCrossDeviceApprovalTokenContext {
   expectedApprovalId?: string;
+  expectedActionId?: string;
   expectedActionDigest?: string;
   expectedDeviceId?: string;
   allowedAttestationTypes?: readonly CrossDeviceAttestationType[];
+  /** When true, fails closed with `PC_ONLY_ACTION_REJECTED` even for a valid Phone/Watch token. */
+  pcOnly?: boolean;
   secret?: string | Buffer;
+  /** Ed25519 SPKI public key PEM required when verifying an `"ed25519"` token. */
+  publicKeyPem?: string | Buffer;
   now?: number;
   maxTtlMs?: number;
   seenTokenIds?: Map<string, number>;
   consume?: boolean;
 }
+
+export type VerifyCrossDeviceApprovalTokenResult =
+  | { readonly ok: true; readonly token: CrossDeviceApprovalToken }
+  | {
+      readonly ok: false;
+      readonly code: CrossDeviceApprovalVerifyErrorCode;
+      readonly reason: string;
+    };
 
 const DEFAULT_APPROVAL_TOKEN_TTL_MS = 5 * 60_000;
 const MAX_APPROVAL_TOKEN_TTL_MS = 15 * 60_000;
@@ -277,22 +316,31 @@ function approvalTokenSigningBytes(token: Omit<CrossDeviceApprovalToken, "signat
   return canonicalJsonBytes({
     tokenId: token.tokenId,
     approvalId: token.approvalId,
+    ...(token.actionId ? { actionId: token.actionId } : {}),
     actionDigest: token.actionDigest.toLowerCase(),
     deviceId: token.deviceId,
     attestationType: token.attestationType,
+    ...(token.algorithm && token.algorithm !== "hmac-sha256"
+      ? { algorithm: token.algorithm }
+      : {}),
     expiresAt: token.expiresAt,
   });
 }
 
-/** Mints an HMAC-SHA256 signed, bounded-TTL approval token bound to device, action digest, and attestation. */
+/** Mints an HMAC-SHA256 or Ed25519 signed, bounded-TTL approval token bound to device, action digest, and attestation. */
 export function mintCrossDeviceApprovalToken(
   input: MintCrossDeviceApprovalTokenInput,
 ): CrossDeviceApprovalToken {
   const approvalId = input.approvalId.trim();
+  const actionId = typeof input.actionId === "string" ? input.actionId.trim() : "";
   const actionDigest = input.actionDigest.trim().toLowerCase();
   const deviceId = input.deviceId.trim();
+  const algorithm: CrossDeviceApprovalAlgorithm = input.algorithm ?? "hmac-sha256";
   if (!approvalId || approvalId.length > 128) {
     throw new Error("CrossDeviceApprovalToken requires a valid approvalId.");
+  }
+  if (actionId.length > 128) {
+    throw new Error("CrossDeviceApprovalToken actionId exceeds 128 characters.");
   }
   if (!SHA256_HEX_RE.test(actionDigest)) {
     throw new Error("CrossDeviceApprovalToken requires a 64-hex SHA-256 actionDigest.");
@@ -302,6 +350,9 @@ export function mintCrossDeviceApprovalToken(
   }
   if (!ATTESTATION_TYPES.has(input.attestationType)) {
     throw new Error(`Unsupported attestationType "${String(input.attestationType)}".`);
+  }
+  if (algorithm !== "hmac-sha256" && algorithm !== "ed25519") {
+    throw new Error(`Unsupported algorithm "${String(algorithm)}".`);
   }
   const now = input.now ?? Date.now();
   const rawExpires =
@@ -315,63 +366,130 @@ export function mintCrossDeviceApprovalToken(
   const unsigned: Omit<CrossDeviceApprovalToken, "signature"> = {
     tokenId,
     approvalId,
+    ...(actionId ? { actionId } : {}),
     actionDigest,
     deviceId,
     attestationType: input.attestationType,
+    ...(algorithm !== "hmac-sha256" ? { algorithm } : {}),
     expiresAt: rawExpires,
   };
-  const signature = createHmac("sha256", resolveApprovalSecret(input.secret))
-    .update(approvalTokenSigningBytes(unsigned))
-    .digest("base64url");
+  let signature: string;
+  if (algorithm === "ed25519") {
+    if (!input.privateKeyPem) {
+      throw new Error("CrossDeviceApprovalToken ed25519 signing requires privateKeyPem.");
+    }
+    const key = createPrivateKey(input.privateKeyPem);
+    signature = cryptoSign(null, approvalTokenSigningBytes(unsigned), key).toString("base64url");
+  } else {
+    signature = createHmac("sha256", resolveApprovalSecret(input.secret))
+      .update(approvalTokenSigningBytes(unsigned))
+      .digest("base64url");
+  }
   return { ...unsigned, signature };
 }
 
-/** Cryptographically verifies a CrossDeviceApprovalToken against expiry, signature, bindings, and replay map. */
-export function verifyCrossDeviceApprovalToken(
+/**
+ * Cryptographically verifies a `CrossDeviceApprovalToken` with structured error codes.
+ * Enforces `pcOnly` fail-closed (`PC_ONLY_ACTION_REJECTED`), expiry, HMAC-SHA256/Ed25519
+ * signature verification, action/device binding, and single-use `tokenId` anti-replay.
+ */
+export function verifyCrossDeviceApprovalTokenDetailed(
   token: unknown,
   ctx: VerifyCrossDeviceApprovalTokenContext = {},
-): boolean {
-  if (typeof token !== "object" || token === null || Array.isArray(token)) return false;
+): VerifyCrossDeviceApprovalTokenResult {
+  if (ctx.pcOnly === true) {
+    return {
+      ok: false,
+      code: "PC_ONLY_ACTION_REJECTED",
+      reason: "PC-only high-impact action cannot be approved via a remote Phone/Watch token.",
+    };
+  }
+  if (typeof token !== "object" || token === null || Array.isArray(token)) {
+    return {
+      ok: false,
+      code: "INVALID_TOKEN_SHAPE",
+      reason: "CrossDeviceApprovalToken must be a JSON object.",
+    };
+  }
   const record = token as Record<string, unknown>;
   const tokenId = typeof record["tokenId"] === "string" ? record["tokenId"].trim() : "";
   const approvalId = typeof record["approvalId"] === "string" ? record["approvalId"].trim() : "";
+  const rawActionId = record["actionId"];
+  const actionId = typeof rawActionId === "string" ? rawActionId.trim() : "";
   const actionDigest =
     typeof record["actionDigest"] === "string" ? record["actionDigest"].trim().toLowerCase() : "";
   const deviceId = typeof record["deviceId"] === "string" ? record["deviceId"].trim() : "";
   const attestationType = record["attestationType"];
+  const rawAlg = record["algorithm"];
+  const algorithm: CrossDeviceApprovalAlgorithm =
+    rawAlg === undefined ? "hmac-sha256" : rawAlg === "ed25519" ? "ed25519" : rawAlg === "hmac-sha256" ? "hmac-sha256" : ("invalid" as CrossDeviceApprovalAlgorithm);
   const expiresAt = record["expiresAt"];
   const signature = typeof record["signature"] === "string" ? record["signature"].trim() : "";
 
-  if (!tokenId || tokenId.length > 128) return false;
-  if (!approvalId || approvalId.length > 128) return false;
-  if (!SHA256_HEX_RE.test(actionDigest)) return false;
-  if (!deviceId || deviceId.length > 128) return false;
-  if (typeof attestationType !== "string" || !ATTESTATION_TYPES.has(attestationType)) return false;
-  if (typeof expiresAt !== "number" || !Number.isFinite(expiresAt)) return false;
-  if (!signature || !/^[A-Za-z0-9_-]{32,128}$/.test(signature)) return false;
+  if (!tokenId || tokenId.length > 128) {
+    return { ok: false, code: "INVALID_TOKEN_SHAPE", reason: "Invalid or missing tokenId." };
+  }
+  if (!approvalId || approvalId.length > 128) {
+    return { ok: false, code: "INVALID_TOKEN_SHAPE", reason: "Invalid or missing approvalId." };
+  }
+  if (rawActionId !== undefined && (typeof rawActionId !== "string" || actionId.length === 0 || actionId.length > 128)) {
+    return { ok: false, code: "INVALID_TOKEN_SHAPE", reason: "Invalid actionId." };
+  }
+  if (!SHA256_HEX_RE.test(actionDigest)) {
+    return { ok: false, code: "INVALID_TOKEN_SHAPE", reason: "Invalid 64-hex actionDigest." };
+  }
+  if (!deviceId || deviceId.length > 128) {
+    return { ok: false, code: "INVALID_TOKEN_SHAPE", reason: "Invalid or missing deviceId." };
+  }
+  if (typeof attestationType !== "string" || !ATTESTATION_TYPES.has(attestationType)) {
+    return { ok: false, code: "INVALID_TOKEN_SHAPE", reason: "Unsupported attestationType." };
+  }
+  if (algorithm !== "hmac-sha256" && algorithm !== "ed25519") {
+    return { ok: false, code: "INVALID_TOKEN_SHAPE", reason: "Unsupported signature algorithm." };
+  }
+  if (typeof expiresAt !== "number" || !Number.isFinite(expiresAt)) {
+    return { ok: false, code: "INVALID_TOKEN_SHAPE", reason: "Invalid expiresAt timestamp." };
+  }
+  if (!signature || !/^[A-Za-z0-9_-]{32,128}$/.test(signature)) {
+    return { ok: false, code: "INVALID_TOKEN_SHAPE", reason: "Malformed signature encoding." };
+  }
 
   const now = ctx.now ?? Date.now();
   const maxTtlMs = ctx.maxTtlMs ?? MAX_APPROVAL_TOKEN_TTL_MS;
-  if (expiresAt <= now || expiresAt > now + maxTtlMs) return false;
+  if (expiresAt <= now || expiresAt > now + maxTtlMs) {
+    return { ok: false, code: "TOKEN_EXPIRED", reason: "CrossDeviceApprovalToken is expired or exceeds max TTL." };
+  }
 
-  if (ctx.expectedApprovalId !== undefined && approvalId !== ctx.expectedApprovalId) return false;
-  if (ctx.expectedDeviceId !== undefined && deviceId !== ctx.expectedDeviceId) return false;
+  if (ctx.expectedApprovalId !== undefined && approvalId !== ctx.expectedApprovalId) {
+    return { ok: false, code: "TOKEN_BINDING_MISMATCH", reason: "Token approvalId does not match target approval." };
+  }
+  if (
+    ctx.expectedActionId !== undefined &&
+    (actionId ? actionId !== ctx.expectedActionId : approvalId !== ctx.expectedActionId)
+  ) {
+    return { ok: false, code: "TOKEN_BINDING_MISMATCH", reason: "Token actionId does not match target action." };
+  }
+  if (ctx.expectedDeviceId !== undefined && deviceId !== ctx.expectedDeviceId) {
+    return { ok: false, code: "TOKEN_BINDING_MISMATCH", reason: "Token deviceId does not match authenticated device." };
+  }
   if (
     ctx.allowedAttestationTypes !== undefined &&
     !ctx.allowedAttestationTypes.includes(attestationType as CrossDeviceAttestationType)
   ) {
-    return false;
+    return { ok: false, code: "TOKEN_BINDING_MISMATCH", reason: "Token attestationType is not permitted." };
   }
   if (ctx.expectedActionDigest !== undefined) {
     const expectedNorm = ctx.expectedActionDigest.trim().toLowerCase();
-    if (!SHA256_HEX_RE.test(expectedNorm)) return false;
+    if (!SHA256_HEX_RE.test(expectedNorm)) {
+      return { ok: false, code: "TOKEN_BINDING_MISMATCH", reason: "Invalid expectedActionDigest." };
+    }
     const actualDigestBuf = Buffer.from(actionDigest, "utf8");
     const expectedDigestBuf = Buffer.from(expectedNorm, "utf8");
     if (
       actualDigestBuf.length !== expectedDigestBuf.length ||
       !timingSafeEqual(actualDigestBuf, expectedDigestBuf)
     ) {
-      return false;
+      return { ok: false, code: "TOKEN_BINDING_MISMATCH", reason: "Token actionDigest does not match canonical action." };
     }
   }
 
@@ -379,36 +497,72 @@ export function verifyCrossDeviceApprovalToken(
   try {
     providedSigBuf = Buffer.from(signature, "base64url");
   } catch {
-    return false;
+    return { ok: false, code: "TOKEN_SIGNATURE_INVALID", reason: "Unable to decode signature." };
   }
-  const expectedSigBuf = createHmac("sha256", resolveApprovalSecret(ctx.secret))
-    .update(
-      approvalTokenSigningBytes({
-        tokenId,
-        approvalId,
-        actionDigest,
-        deviceId,
-        attestationType: attestationType as CrossDeviceAttestationType,
-        expiresAt,
-      }),
-    )
-    .digest();
-  if (
-    providedSigBuf.length !== expectedSigBuf.length ||
-    !timingSafeEqual(providedSigBuf, expectedSigBuf)
-  ) {
-    return false;
+
+  const unsigned: Omit<CrossDeviceApprovalToken, "signature"> = {
+    tokenId,
+    approvalId,
+    ...(actionId ? { actionId } : {}),
+    actionDigest,
+    deviceId,
+    attestationType: attestationType as CrossDeviceAttestationType,
+    ...(algorithm !== "hmac-sha256" ? { algorithm } : {}),
+    expiresAt,
+  };
+  const signingBytes = approvalTokenSigningBytes(unsigned);
+
+  if (algorithm === "ed25519") {
+    if (!ctx.publicKeyPem) {
+      return {
+        ok: false,
+        code: "TOKEN_SIGNATURE_INVALID",
+        reason: "Ed25519 public key is required to verify ed25519 approval token.",
+      };
+    }
+    try {
+      const pubKey = createPublicKey(ctx.publicKeyPem);
+      const valid = cryptoVerify(null, signingBytes, pubKey, providedSigBuf);
+      if (!valid) {
+        return { ok: false, code: "TOKEN_SIGNATURE_INVALID", reason: "Ed25519 signature verification failed." };
+      }
+    } catch {
+      return { ok: false, code: "TOKEN_SIGNATURE_INVALID", reason: "Invalid Ed25519 key or signature." };
+    }
+  } else {
+    const expectedSigBuf = createHmac("sha256", resolveApprovalSecret(ctx.secret))
+      .update(signingBytes)
+      .digest();
+    if (
+      providedSigBuf.length !== expectedSigBuf.length ||
+      !timingSafeEqual(providedSigBuf, expectedSigBuf)
+    ) {
+      return { ok: false, code: "TOKEN_SIGNATURE_INVALID", reason: "HMAC-SHA256 signature verification failed." };
+    }
   }
 
   if (ctx.seenTokenIds) {
     for (const [seenId, exp] of ctx.seenTokenIds) {
       if (exp <= now) ctx.seenTokenIds.delete(seenId);
     }
-    if (ctx.seenTokenIds.has(tokenId)) return false;
+    if (ctx.seenTokenIds.has(tokenId)) {
+      return { ok: false, code: "TOKEN_REPLAYED", reason: "CrossDeviceApprovalToken nonce/tokenId was already consumed." };
+    }
     if (ctx.consume !== false) {
       ctx.seenTokenIds.set(tokenId, expiresAt);
     }
   }
 
-  return true;
+  return {
+    ok: true,
+    token: { ...unsigned, signature },
+  };
+}
+
+/** Cryptographically verifies a CrossDeviceApprovalToken against expiry, signature, bindings, and replay map. */
+export function verifyCrossDeviceApprovalToken(
+  token: unknown,
+  ctx: VerifyCrossDeviceApprovalTokenContext = {},
+): boolean {
+  return verifyCrossDeviceApprovalTokenDetailed(token, ctx).ok;
 }

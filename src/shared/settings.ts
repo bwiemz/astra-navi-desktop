@@ -41,6 +41,7 @@ import type {
 } from "./v6MountedIpc.ts";
 import type { OnboardingShippingBridge } from "./v61OnboardingShippingIpc.ts";
 import type { ComputeAudioBridge } from "./v62ComputeAudioIpc.ts";
+import type { ContinuityReachyBridge } from "./v63ContinuityReachyIpc.ts";
 import type {
   Dreaming3CompartmentsBridge,
   PluginsFormalVerificationBridge,
@@ -1714,6 +1715,8 @@ export interface SettingsBridge {
   dreaming3?: Dreaming3CompartmentsBridge;
   /** Roadmap v6.2 Track 2: Plugins formal verification badges (Quint + Verus + Z3 + Ed25519). */
   pluginsFormalVerification?: PluginsFormalVerificationBridge;
+  /** Roadmap v6.3 Track 2: 4-Device Continuity Lease Ledger & Embodiment (Reachy Mini) controls. */
+  continuityReachy?: ContinuityReachyBridge;
 }
 
 export type PosturePresetId = "companion" | "desktop-helper" | "full-ship-ai";

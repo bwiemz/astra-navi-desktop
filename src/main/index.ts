@@ -227,6 +227,7 @@ import {
   collectDesktopRedactionExtrasHelper,
   confirmAndForgetConversations,
   emitCoachUnifiedTargetGazeHelper,
+  bindPowerMonitorContinuityHandoff,
   loadAndBindCharacterBundleHelper,
   refreshAttachedSnapshotsHelper,
   refreshPluginSandboxTelemetryHelper,
@@ -2848,21 +2849,14 @@ async function main(): Promise<void> {
   };
   // Each event ends the start reading's re-checks (below): from then on the events say it.
   let lockAtStart: ScreenLockAtStart | null = null;
-  powerMonitor.on("suspend", () => {
-    lockAtStart?.stop();
-    onPowerSleepOrLock("system-suspend");
-  });
-  powerMonitor.on("lock-screen", () => {
-    lockAtStart?.stop();
-    onPowerSleepOrLock("screen-locked");
-  });
-  powerMonitor.on("resume", () => {
-    lockAtStart?.stop();
-    onPowerWakeOrUnlock();
-  });
-  powerMonitor.on("unlock-screen", () => {
-    lockAtStart?.stop();
-    onPowerWakeOrUnlock();
+  bindPowerMonitorContinuityHandoff({
+    powerMonitor,
+    getDaemon: () => daemon,
+    getAttachedClient: () => attachedClient,
+    isAttachedMode: () => attachedMode,
+    onBeforeEvent: () => lockAtStart?.stop(),
+    onPowerSleepOrLock,
+    onPowerWakeOrUnlock,
   });
   // The events only tell of a change, so the lock as it stands is read once, now they are
   // heard: started while locked, she would take it as unlocked until the next one. Windows only

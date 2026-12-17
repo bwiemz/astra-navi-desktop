@@ -221,6 +221,8 @@ public final class PhoneWearRelayService extends Service {
                         new RelayResult(false, 400, op, requestId, "invalid-id", "Invalid approval id"));
             }
             boolean allowFlag = "approve".equals(op);
+            JSONObject approvalToken = env.optJSONObject("approvalToken");
+            String routePath = approvalToken != null ? "/api/continuity/approve" : "/approve";
             return recordResult(
                     context,
                     postPinnedJson(
@@ -230,12 +232,57 @@ public final class PhoneWearRelayService extends Service {
                             fingerprint,
                             bearer,
                             session,
-                            "/approve",
+                            routePath,
                             op,
                             requestId,
                             targetId,
                             false,
-                            buildApprovalJson(targetId, allowFlag)));
+                            buildApprovalJson(targetId, allowFlag, approvalToken)));
+        }
+
+        if ("dismiss".equals(op)) {
+            String dismissId = env.optString("notificationId", targetId).trim();
+            if (!PROPOSAL_ID.matcher(dismissId).matches()) {
+                return recordResult(
+                        context,
+                        new RelayResult(false, 400, op, requestId, "invalid-id", "Invalid notification id"));
+            }
+            LiveMissionNotificationHelper.handleCrossDeviceDismissal(context, dismissId);
+            return recordResult(
+                    context,
+                    postPinnedJson(
+                            context,
+                            prefs,
+                            address,
+                            fingerprint,
+                            bearer,
+                            session,
+                            "/api/continuity/dismiss",
+                            op,
+                            requestId,
+                            dismissId,
+                            false,
+                            buildDismissJson(dismissId, "watch")));
+        }
+
+        if ("presence".equals(op)) {
+            boolean wristOn = env.optBoolean("wristOn", true);
+            boolean active = env.optBoolean("active", wristOn);
+            return recordResult(
+                    context,
+                    postPinnedJson(
+                            context,
+                            prefs,
+                            address,
+                            fingerprint,
+                            bearer,
+                            session,
+                            "/api/continuity/presence",
+                            op,
+                            requestId,
+                            "",
+                            false,
+                            buildWatchPresenceJson(active, wristOn)));
         }
 
         if ("decide_recovery".equals(op)) {
@@ -366,7 +413,10 @@ public final class PhoneWearRelayService extends Service {
             }
             String errBody = readBoundedUtf8(conn.getErrorStream(), 8_192);
             String errCode = parseField(errBody, "error");
-            if (status == 403 && "pc-only-approval".equals(errCode)) {
+            String structuredCode = parseField(errBody, "code");
+            if (status == 403
+                    && ("pc-only-approval".equals(errCode)
+                            || "PC_ONLY_ACTION_REJECTED".equals(structuredCode))) {
                 if (isRecovery) CompanionStateStore.markRecoveryPcOnly(context, targetId);
                 else CompanionStateStore.markApprovalPcOnly(context, targetId);
                 return new RelayResult(false, 403, op, requestId, "pc-only-approval", "Approve on PC only");
@@ -405,9 +455,38 @@ public final class PhoneWearRelayService extends Service {
         return res;
     }
 
-    private static String buildApprovalJson(String id, boolean allow) {
+    private static String buildApprovalJson(String id, boolean allow, JSONObject approvalToken) {
         try {
-            return new JSONObject().put("id", id).put("allow", allow).toString();
+            JSONObject obj = new JSONObject().put("id", id).put("allow", allow);
+            if (approvalToken != null) {
+                obj.put("approvalId", id);
+                obj.put("endpoint", "watch");
+                obj.put("approvalToken", approvalToken);
+            }
+            return obj.toString();
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private static String buildDismissJson(String notificationId, String byEndpoint) {
+        try {
+            return new JSONObject()
+                    .put("notificationId", notificationId)
+                    .put("byEndpoint", byEndpoint)
+                    .toString();
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private static String buildWatchPresenceJson(boolean active, boolean wristOn) {
+        try {
+            return new JSONObject()
+                    .put("endpoint", "watch")
+                    .put("active", active)
+                    .put("wristOn", wristOn)
+                    .toString();
         } catch (Exception ignored) {
             return null;
         }
