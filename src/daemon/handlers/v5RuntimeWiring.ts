@@ -15,7 +15,12 @@ import type { MemoryStore } from "../../core/memory.ts";
 import type { MemoryOsStore } from "../../core/memoryOs.ts";
 import type { ResourceGovernor } from "../../core/resourceGovernor.ts";
 import type { ToolSequenceGuard } from "../../core/riskRules.ts";
+import type { StationContinuityHub } from "../../core/stationContinuityWs.ts";
 import type { DaemonRpcHandler } from "../ipcServer.ts";
+import {
+  createA2aFleetHandlers,
+  type A2aFleetController,
+} from "./a2aFleetHandlers.ts";
 import {
   createDreaming3PccHandlers,
   type Dreaming3PccController,
@@ -51,6 +56,7 @@ export interface V5RuntimeWiringDeps {
   readonly getMemoryStore?: () => MemoryStore | null;
   readonly getMemoryOs?: () => MemoryOsStore | null;
   readonly getErasureReceiptStore?: () => ErasureReceiptStore | null;
+  readonly getStationContinuityHub?: () => StationContinuityHub | null;
 }
 
 export interface V5RuntimeHandlers {
@@ -58,6 +64,7 @@ export interface V5RuntimeHandlers {
   readonly worldProactivity: WorldProactivityController;
   readonly dreaming3Pcc: Dreaming3PccController;
   readonly reachyMini: ReachyMiniController;
+  readonly a2aFleet: A2aFleetController;
   buildRpcHandlers(): Record<string, DaemonRpcHandler>;
 }
 
@@ -102,16 +109,24 @@ export function createV5RuntimeHandlers(deps: V5RuntimeWiringDeps): V5RuntimeHan
     getWyomingRouter: () => roomProtocols.getWyomingRouter(),
     isScreenLocked: deps.isLocked,
   });
+  const a2aFleet = createA2aFleetHandlers({
+    config: deps.config,
+    isLocked: deps.isLocked,
+    getStationContinuityHub: deps.getStationContinuityHub,
+    getLeaseLedger: () => deps.getAttentionArbiter()?.getLeaseLedger() ?? null,
+  });
   return {
     roomProtocols,
     worldProactivity,
     dreaming3Pcc,
     reachyMini,
+    a2aFleet,
     buildRpcHandlers: () => ({
       ...roomProtocols.buildRpcHandlers(),
       ...worldProactivity.buildRpcHandlers(),
       ...dreaming3Pcc.buildRpcHandlers(),
       ...reachyMini.buildRpcHandlers(),
+      ...a2aFleet.buildRpcHandlers(),
     }),
   };
 }

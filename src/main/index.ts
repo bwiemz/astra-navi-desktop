@@ -1777,6 +1777,7 @@ const workbench = createWorkbenchController({
     config,
     getDaemon: () => daemon,
     getAttachedClient: () => attachedClient,
+    getLockedEncryptionError: () => lockedEncryptionError,
     readRepairListRpc,
   }),
   relaunchApp: () =>
