@@ -3796,7 +3796,12 @@ export class WorkflowRunner {
     const origPolicyContext = options.policyContext;
     // Nothing is run and nobody is asked in previewSpec: never burn approvalBudget escalations.
     const previewOptions: Pick<ExecuteWorkflowOptions, "policyContext"> = origPolicyContext
-      ? { policyContext: () => ({ ...origPolicyContext(), previewOnly: true }) }
+      ? {
+          policyContext:
+            typeof origPolicyContext === "function"
+              ? () => ({ ...origPolicyContext(), previewOnly: true })
+              : { ...origPolicyContext, previewOnly: true },
+        }
       : {};
     const steps: WorkflowStepPreview[] = [];
     for (let idx = 0; idx < workflow.steps.length; idx += 1) {
