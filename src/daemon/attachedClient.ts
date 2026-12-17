@@ -15,7 +15,14 @@ import type {
   WhereWereWeReport,
 } from "../shared/missionInbox.ts";
 import type { PluginSandboxPlatformSummary } from "../shared/wasmPluginSandbox.ts";
-import type { PastExchange, PermissionDecision } from "../shared/ipc.ts";
+import type {
+  BrainEvent,
+  HoldForWordsResult,
+  HoldListenerState,
+  PastExchange,
+  PermissionDecision,
+  VoiceHoldRelease,
+} from "../shared/ipc.ts";
 import {
   BinaryAudioPlaneClient,
   DAEMON_IPC_PROTOCOL_VERSION,
@@ -76,6 +83,11 @@ export interface AttachedChatSendParams {
   spoken?: boolean;
   vocalTone?: string;
   vocalToneConfidence?: number;
+  overReadOut?: boolean;
+  /** His words as they read without the words he taught, when those changed them. */
+  heardRaw?: string;
+  /** This desktop draws the detail card (8B-3b): sent only as true. */
+  showsCards?: boolean;
   away?: boolean;
   dryRun?: boolean;
   cloudConsent?: boolean;
@@ -279,6 +291,14 @@ export class AttachedDaemonClient {
   private pointerTakeoverHeld = false;
   private pointerTakeoverSeq = 0;
   private subscribed = false;
+  /**
+   * Whether the daemon last said her work is held for his words (8B-1). Only this desktop's
+   * voice asks for a hold (`chat.hold`), on this link, so the daemon ends the hold as
+   * `link-closed` when the link closes: but says so on that link, which is gone.
+   */
+  private holdOpen = false;
+  /** How many hold events the daemon has broadcast here: an answer to `chat.hold` checks it. */
+  private holdEvents = 0;
   private detached = false;
   private cachedHealth: AttachedDaemonHealth | null = null;
   private cachedHello: DaemonHelloResponse | null = null;
@@ -428,15 +448,13 @@ export class AttachedDaemonClient {
           // Only broadcast events (no requestId) go to shared subscribers, avoiding duplicates
           // with per-request `onEvent` callbacks on this same client.
           if (ev.requestId !== undefined) return;
-          for (const listener of this.broadcastListeners) {
-            try {
-              listener(ev);
-            } catch {
-              // Isolate subscriber errors.
-            }
-          }
+          this.noteHold(ev);
+          this.tellListeners(ev);
         });
       }
+
+      // One handler for a dropped link, whichever of here and setScreenLocked registers it first.
+      this.unsubscribeDisconnect ??= this.ipc.onDisconnect(() => this.onLinkDropped());
 
       if (!this.subscribed) {
         await this.ipc.call("events.subscribe");
@@ -452,6 +470,39 @@ export class AttachedDaemonClient {
       await this.detach().catch(() => undefined);
       throw error;
     }
+  }
+
+  private tellListeners(ev: DaemonIpcEvent): void {
+    for (const listener of this.broadcastListeners) {
+      try {
+        listener(ev);
+      } catch {
+        // Isolate subscriber errors.
+      }
+    }
+  }
+
+  /** Follows the daemon's word on whether her work is held for his words. */
+  private noteHold(ev: DaemonIpcEvent): void {
+    if (ev.event !== "brain:event") return;
+    const params = ev.params as { type?: unknown; state?: unknown } | null;
+    if (params?.type !== "hold") return;
+    this.holdEvents += 1;
+    if (params.state === "held") this.holdOpen = true;
+    else if (params.state === "settled") this.holdOpen = false;
+  }
+
+  /**
+   * The link dropped while her work was held: the daemon has ended the hold as `link-closed`
+   * (or went away with it), but its word was lost with the link. The desktop is told the same
+   * here, so the voice side and the window stop waiting on a hold that is over. Letting go of
+   * the daemon on purpose (`detach`, as quitting does) tells nothing.
+   */
+  private endHoldOnLostLink(): void {
+    if (this.detached || !this.holdOpen) return;
+    this.holdOpen = false;
+    const ended = { type: "hold", state: "settled", how: "link-closed" } satisfies BrainEvent;
+    this.tellListeners({ event: "brain:event", params: ended });
   }
 
   private helloRequest(): DaemonHelloRequest {
@@ -552,6 +603,8 @@ export class AttachedDaemonClient {
   }
 
   private onLinkDropped(): void {
+    // The hold first: it settles even when no lock state was ever set.
+    this.endHoldOnLostLink();
     const state = this.screenLock;
     if (!state || this.detached) return;
     state.landed = false;
@@ -676,6 +729,24 @@ export class AttachedDaemonClient {
     };
   }
 
+  /**
+   * Tells `listener` when the link to her daemon drops, and when a new connection has been set up
+   * again (after this client's own setup, so the subscription is asked for first). A restarted
+   * daemon holds nothing of what the old one held. Nothing is told once this client is detached.
+   */
+  onLinkChange(listener: (link: "dropped" | "restored") => void): () => void {
+    const stopDropped = this.ipc.onDisconnect(() => {
+      if (!this.detached) listener("dropped");
+    });
+    const stopRestored = this.ipc.onReconnect(() => {
+      if (!this.detached) listener("restored");
+    });
+    return () => {
+      stopDropped();
+      stopRestored();
+    };
+  }
+
   async call<T = unknown>(
     method: string,
     params: Record<string, unknown> = {},
@@ -708,7 +779,14 @@ export class AttachedDaemonClient {
   sendChat(
     params: AttachedChatSendParams,
     onEvent?: (ev: DaemonIpcEvent) => void,
-  ): Promise<{ ok: true; taskId: string; reply: string; dryRun?: boolean }> {
+  ): Promise<{
+    ok: true;
+    taskId: string;
+    reply: string;
+    dryRun?: boolean;
+    /** How his words settled the hold they arrived during, when they did (8B-1). */
+    held?: "released" | "edit";
+  }> {
     const payload: Record<string, unknown> = { text: params.text };
     if (params.taskId !== undefined) payload["taskId"] = params.taskId;
     if (params.modelOverride !== undefined) payload["modelOverride"] = params.modelOverride;
@@ -717,6 +795,9 @@ export class AttachedDaemonClient {
     if (params.vocalToneConfidence !== undefined) {
       payload["vocalToneConfidence"] = params.vocalToneConfidence;
     }
+    if (params.overReadOut === true) payload["overReadOut"] = true;
+    if (params.heardRaw !== undefined) payload["heardRaw"] = params.heardRaw;
+    if (params.showsCards === true) payload["showsCards"] = true;
     if (params.away !== undefined) payload["away"] = params.away;
     if (params.dryRun !== undefined) payload["dryRun"] = params.dryRun;
     if (params.cloudConsent !== undefined) payload["cloudConsent"] = params.cloudConsent;
@@ -732,6 +813,43 @@ export class AttachedDaemonClient {
 
   interruptChat(): Promise<{ ok: boolean }> {
     return this.call("chat.interrupt");
+  }
+
+  /**
+   * A fast command ("never mind", "mute") was carried out on this desktop: her daemon's fast
+   * memory drops the timer it held or her open "which one?", as one carried out there would.
+   */
+  clearFollowUps(): Promise<{ ok: boolean }> {
+    return this.call("voice.clearFollowUps");
+  }
+
+  /**
+   * He started talking over her (8B-1): asks her daemon to hold its work until his words are
+   * known. Closing this connection settles the hold. An answer it does not know is "none".
+   */
+  async holdChat(): Promise<HoldForWordsResult> {
+    const eventsBefore = this.holdEvents;
+    const answer = await this.call<unknown>("chat.hold");
+    const result =
+      typeof answer === "object" && answer !== null
+        ? (answer as { result?: unknown }).result
+        : undefined;
+    // The daemon says she is held before it answers, but not to a link it does not know yet: when
+    // this call opened a dropped link again, its frame went before the desktop subscribed again.
+    // Then the answer is the only word that she is held, unless some word came since the ask,
+    // which is newer than the answer (her hold ended before the answer arrived, say).
+    if (result === "held" && this.holdEvents === eventsBefore) this.holdOpen = true;
+    return result === "held" || result === "interrupted" ? result : "none";
+  }
+
+  /** What the listener is doing while her daemon holds its work. */
+  async holdListener(state: HoldListenerState): Promise<void> {
+    await this.call("chat.holdListener", { state });
+  }
+
+  /** How his words came out, for the hold her daemon keeps. */
+  async releaseHold(how: VoiceHoldRelease): Promise<void> {
+    await this.call("chat.releaseHold", { how });
   }
 
   newConversation(): Promise<{ ok: boolean }> {
@@ -943,6 +1061,7 @@ export class AttachedDaemonClient {
     this.unsubscribeIpc = null;
     this.unsubscribeReconnect?.();
     this.unsubscribeReconnect = null;
+    this.holdOpen = false;
     this.broadcastListeners.clear();
     await this.ipc.close().catch(() => undefined);
   }

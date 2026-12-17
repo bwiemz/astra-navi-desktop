@@ -16,7 +16,6 @@ import {
   isLockedDefaultRuleId,
   type DataRoutingPolicy,
   type DataRoutingRule,
-  type RoutingMode,
 } from "../../core/dataRoutingPolicy.ts";
 import {
   LocalEmbedder,
@@ -103,7 +102,6 @@ import {
   OpenAiAdapter,
   validateProviderEndpointUrl,
   type ProviderAdapter,
-  type ProviderKind,
 } from "../../core/providers/index.ts";
 import type { Recall } from "../../core/recall.ts";
 import type { ResourceGovernor } from "../../core/resourceGovernor.ts";
@@ -115,8 +113,15 @@ import {
   isVramBudgetProfileSetting,
   selectGgufFromHfTree,
 } from "../../shared/customBrainIpc.ts";
-import { ALL_OPENAI_SERVER_PRESET_IDS } from "../../shared/openaiPresets.ts";
 import type { DaemonIpcServer, DaemonRpcHandler } from "../ipcServer.ts";
+import { createBuiltInEngineHold } from "./builtInEngineHold.ts";
+import {
+  isValidOpenAiPreset,
+  isValidProviderKind,
+  isValidRoutingMode,
+  VALID_OPENAI_PRESETS,
+  VALID_PROVIDER_KINDS,
+} from "./providerChoices.ts";
 
 /** Whether her notes are found by meaning (the recall model) or by their words only. */
 export interface RecallModelStatus {
@@ -128,33 +133,6 @@ export interface RecallModelStatus {
   state: EmbedderStatus;
   matching: "meaning" | "words";
   detail: string;
-}
-
-export const VALID_PROVIDER_KINDS: readonly ProviderKind[] = [
-  "local-llama",
-  "mlx",
-  "openai",
-  "anthropic",
-  "gemini",
-];
-const VALID_ROUTING_MODES: readonly RoutingMode[] = [
-  "local-only",
-  "local-or-lan",
-  "cloud-redacted",
-  "cloud-allowed",
-];
-const VALID_OPENAI_PRESETS: readonly OpenAiServerPreset[] = ALL_OPENAI_SERVER_PRESET_IDS;
-
-export function isValidProviderKind(value: string): value is ProviderKind {
-  return (VALID_PROVIDER_KINDS as readonly string[]).includes(value);
-}
-
-function isValidRoutingMode(value: string): value is RoutingMode {
-  return (VALID_ROUTING_MODES as readonly string[]).includes(value);
-}
-
-function isValidOpenAiPreset(value: string): value is OpenAiServerPreset {
-  return (VALID_OPENAI_PRESETS as readonly string[]).includes(value);
 }
 
 export interface CloudCascadeHandlerDeps {
@@ -194,6 +172,12 @@ export interface CloudCascadeController {
   getRpcTunnelManager(): LlamaRpcTunnelManager | null;
   disposeManagedLlamaServer(): Promise<void>;
   registerProvidersFromConfig(cfg: Config): void;
+  /** G23: her replies to the built-in engine (true) in place of the managed server, or back. */
+  setBuiltInEngineHold(held: boolean): Promise<void>;
+  /** G23: true while her built-in engine stands in for the managed server. */
+  isBuiltInEngineHeld(): boolean;
+  /** G23: the server binary the managed server would run now, held or not; null with none. */
+  managedServerBinary(): string | null;
   getEffectiveInferenceLocality(taskId?: string): EffectiveInferenceLocality;
   routeLocality(taskId?: string): EffectiveInferenceLocality;
   boundLocality(activeTask: string): EffectiveInferenceLocality;
@@ -250,6 +234,17 @@ export function createCloudCascadeHandlers(
 ): CloudCascadeController {
   let managedLlamaServer: ManagedLlamaServerBackend | null = null;
   let rpcTunnelManager: LlamaRpcTunnelManager | null = null;
+  /** The last server let go: a hold waits for it, so one model is on the graphics card. */
+  let serverLeaving: Promise<void> = Promise.resolve();
+  const engineHold = createBuiltInEngineHold({
+    getEngine: () => deps.getEngine(),
+    routerReady: () => deps.getModelRouter() !== null,
+    isTurnActive: () => deps.getBrain()?.isTurnActive() === true,
+    register: () => registerProvidersFromConfig(deps.config.value),
+    serverLeaving: () => serverLeaving,
+    serverBuilt: () => managedLlamaServer !== null,
+    onError: (source, error) => deps.onError?.(source, error),
+  });
   let distributedFabric: LlamaRpcDistributedFabric | null = null;
   let sdftEpochManager: SdftEpochManager | null = null;
   let sdftEpochStoreRef: EncryptedStore | null = null;
@@ -313,26 +308,48 @@ export function createCloudCascadeHandlers(
     await recall?.warm();
   }
 
-  function registerProvidersFromConfig(cfg: Config): void {
-    const modelRouter = deps.getModelRouter();
-    const engine = deps.getEngine();
-    if (!modelRouter || !engine) return;
-    deps.getResourceGovernor()?.admitDefaultSentinels();
+  const extraManagedBinDirs = [
+    join(deps.dataPath, "bin"),
+    "/usr/local/lib/ollama",
+    "/usr/lib/ollama",
+  ];
+
+  /**
+   * Whether these settings put her replies on the managed server, and the binary it would run:
+   * found the way the server finds its own, so the hold fingerprints the file that is started.
+   */
+  function managedServerChoice(cfg: Config): {
+    useManaged: boolean;
+    binaryPath: string | null;
+  } {
     const managedCfg = cfg.inference.managedLlamaServer;
     const activeBrainMeta = BRAIN_MODELS[cfg.brain as keyof typeof BRAIN_MODELS];
     const autoBrainModelPath = activeBrainMeta
       ? join(modelsDir(deps.dataPath), activeBrainMeta.fileName)
       : null;
-    const extraManagedBinDirs = [join(deps.dataPath, "bin"), "/usr/local/lib/ollama", "/usr/lib/ollama"];
+    const binaryPath = findLlamaServerBinary(managedCfg?.binaryPath, extraManagedBinDirs);
     const autoDecision = resolveManagedLlamaAutoConfig({
       localEngine: cfg.inference.localEngine,
       managedEnabled: managedCfg?.enabled,
       configuredModelPath: managedCfg?.modelPath,
       activeBrainModelPath: autoBrainModelPath,
       configuredBinaryPath: managedCfg?.binaryPath,
-      discoveredBinaryPath: findLlamaServerBinary(managedCfg?.binaryPath, extraManagedBinDirs),
+      discoveredBinaryPath: binaryPath,
     });
-    if (autoDecision.useManagedLlama && autoDecision.resolvedModelPath) {
+    return {
+      useManaged: autoDecision.useManagedLlama && autoDecision.resolvedModelPath !== null,
+      binaryPath,
+    };
+  }
+
+  function registerProvidersFromConfig(cfg: Config): void {
+    const modelRouter = deps.getModelRouter();
+    const engine = deps.getEngine();
+    if (!modelRouter || !engine) return;
+    deps.getResourceGovernor()?.admitDefaultSentinels();
+    const managedCfg = cfg.inference.managedLlamaServer;
+    // A hold is read first: while her built-in engine stands in, the server is not built.
+    if (!engineHold.held() && managedServerChoice(cfg).useManaged) {
       const configuredRpcTunnels = managedCfg?.rpcTunnels ?? [];
       const hadRpcManager = rpcTunnelManager !== null;
       if (configuredRpcTunnels.length > 0 && !rpcTunnelManager) {
@@ -428,7 +445,7 @@ export function createCloudCascadeHandlers(
       if (managedLlamaServer) {
         const prev = managedLlamaServer;
         managedLlamaServer = null;
-        void prev.dispose().catch(() => undefined);
+        serverLeaving = prev.dispose().catch(() => undefined);
       }
       if (rpcTunnelManager) {
         const prevRpc = rpcTunnelManager;
@@ -1664,7 +1681,14 @@ export function createCloudCascadeHandlers(
     };
   }
 
+  /** The server binary the managed server would run now, held or not; null with no server. */
+  function managedServerBinary(): string | null {
+    const choice = managedServerChoice(deps.config.value);
+    return choice.useManaged ? choice.binaryPath : null;
+  }
+
   async function disposeManagedLlamaServer(): Promise<void> {
+    engineHold.stopUnloadWait();
     await managedLlamaServer?.dispose().catch(() => undefined);
     managedLlamaServer = null;
     distributedFabric = null;
@@ -1681,6 +1705,9 @@ export function createCloudCascadeHandlers(
     getDistributedFabric: () => distributedFabric,
     disposeManagedLlamaServer,
     registerProvidersFromConfig,
+    setBuiltInEngineHold: (held) => engineHold.set(held),
+    isBuiltInEngineHeld: () => engineHold.held(),
+    managedServerBinary,
     getEffectiveInferenceLocality,
     routeLocality,
     boundLocality,

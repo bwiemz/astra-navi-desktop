@@ -1,7 +1,7 @@
 import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
-import { app, type BrowserWindow } from "electron";
+import { app, type BaseWindow } from "electron";
 import type { DesktopApp } from "../core/apps.ts";
 import type { Brain } from "../core/brain.ts";
 import type { CompanionStateData } from "../core/companionState.ts";
@@ -13,7 +13,9 @@ import {
   type ControlDispatchReceipt,
 } from "../core/controlSeparation.ts";
 import {
+  actsOverReadOut,
   classifyVoiceCommandOwnership,
+  isLockScreenRefusal,
   parseFastVoiceCommand,
   tryHandleFastVoiceCommand,
   warmFastVoiceEarcons,
@@ -23,9 +25,12 @@ import {
   type FastVoiceLatencyTelemetry,
   type FastVoiceTimerManager,
 } from "../core/fastVoiceCommands.ts";
+import { isTimerEditShape, type FastFollowUps } from "../core/fastFollowUps.ts";
 import type { GameWatch } from "../core/gameWatch.ts";
 import {
   dispatchVoiceCommand,
+  type CoachOverlayPayload,
+  type CoachPractice,
   type GuidedCoach,
   type VoiceCommandHandlers,
 } from "../core/guidedCoach.ts";
@@ -35,6 +40,7 @@ import {
   type HelperModelKey,
   type MayDownloadHelper,
 } from "../core/helperModels.ts";
+import { HOLD_CALLED_LIMIT_MS } from "../core/talkOverHold.ts";
 import { LANGUAGES, type LanguageCode } from "../core/languages.ts";
 import { createOmniAudioEnvelope, isOmniAudioCapableModel } from "../core/llamaServerBackend.ts";
 import type { MissionInboxActionContext, MissionInboxStore } from "../core/missionInbox.ts";
@@ -50,6 +56,7 @@ import {
 import type { MissionInboxActResult } from "../shared/missionInbox.ts";
 import { modelsDir, resolveBundledRoot, voiceEnvPython, workspaceDir } from "../core/paths.ts";
 import { TOOLS, toolVerdict } from "../core/permissions.ts";
+import { ANSWER_WINDOW_MS, type PracticeAction, type PracticeRuns } from "../core/practiceRun.ts";
 import {
   buildToolExecutionReceiptFromVerified,
   ReceiptBoundUtteranceBus,
@@ -58,6 +65,12 @@ import {
 } from "../core/receiptUtteranceBus.ts";
 import { GIB, type ResourceGovernor } from "../core/resourceGovernor.ts";
 import { withoutSecrets } from "../core/secrets.ts";
+import { classifyError, isOfflineRefusal, type ErrorClass } from "../core/selfRepair/signature.ts";
+import {
+  TEST_PHRASE,
+  type HearingRepairApi,
+  type VoiceRepairApi,
+} from "../core/selfRepair/targets/voiceAndHearing.ts";
 import {
   isPauseOnlySentinelAbortReason,
   isSpeechOnlySentinelAbortReason,
@@ -120,9 +133,13 @@ import {
 } from "../core/voice/listener.ts";
 import { configuredVoice } from "../core/voice/daemonVoice.ts";
 import { OnnxVoice } from "../core/voice/onnxVoice.ts";
+import { floatToPcm16le, wavFromPcm16le } from "../core/voice/pcm16.ts";
+import { ReadBackMemory, readBackAsk } from "../core/voice/readBack.ts";
 import { SelfEchoDetector } from "../core/voice/selfEcho.ts";
+import { correctTranscript, type VocabularyEntry } from "../core/vocabulary.ts";
+import { echoWords, SelfEcho, START_GRACE_MS } from "../core/voice/selfEchoWords.ts";
 import { Speaker, ThinkBlockStripper } from "../core/voice/speaker.ts";
-import { SentenceSplitter } from "../core/voice/speechText.ts";
+import { SentenceSplitter, writtenOutLineFor } from "../core/voice/speechText.ts";
 import {
   inferSpeculativeReadOnlyKind,
   SpeculativeReadOnlyPrefetcher,
@@ -132,7 +149,23 @@ import {
   type StreamingVoiceMicStepResult,
 } from "../core/voice/streamingVoiceCascade.ts";
 import { afterWakeName } from "../core/wakeName.ts";
-import type { BrainEvent, Mood, VoiceEvent, VoicePlaybackAck } from "../shared/ipc.ts";
+import type { HearingTimeline } from "./hearingTimeline.ts";
+import {
+  herFullName,
+  isNegatedCancelPhrase,
+  isSpeechPhrase,
+  isWorkPhrase,
+  opensWithPhrase,
+} from "../shared/interruptionPhrases.ts";
+import type {
+  BrainEvent,
+  HoldForWordsResult,
+  HoldListenerState,
+  Mood,
+  VoiceEvent,
+  VoiceHoldRelease,
+  VoicePlaybackAck,
+} from "../shared/ipc.ts";
 import type {
   CallHushingSignal,
   CallHushingState,
@@ -160,6 +193,22 @@ const FILLER_SAMPLE_RATE = 24_000;
 /** Hard RAM ceiling for pre-cached `<50ms` character micro-fillers & earcons (`V-4a`). */
 export const MAX_FILLER_CACHE_BYTES = 2 * 1024 * 1024;
 const EARCON_COOLDOWN_MS = 1_600;
+/** Error codes that say the request was wrong or the voice was busy, not that it is broken. */
+const NOT_BREAKAGE_CODES: ReadonlySet<string> = new Set([
+  "unknown_voice",
+  "unsupported_language",
+  "empty_text",
+  "text_too_long",
+  "audio_too_long",
+  "busy",
+  "cancelled",
+  "stopped",
+  "voice_off",
+  "model_not_downloaded",
+]);
+/** Why a voice repair stops when offline mode bars a file her voice wanted (item 7). */
+const VOICE_OFFLINE_NOTE =
+  "Her voice needs a file it may not fetch while offline, so nothing more was tried.";
 /** Strict Panel UX Rule (Trap #2): tool/cold-KV wait must cross >= 650 ms before a voiced filler fires. */
 export const VOICED_FILLER_GRACE_MS = 650;
 /** Strict Panel UX Rule (Trap #2): >= 15 s cooldown between voiced micro-fillers. */
@@ -661,6 +710,12 @@ export interface BargeInSnapshot {
   atMs: number;
 }
 
+/**
+ * Where his words went (8B-1): to the brain, answered here, not meant for her, her name alone,
+ * or a speech phrase ("stop reading") that only silences her.
+ */
+type UtteranceRoute = "to-brain" | "answered-here" | "not-for-her" | "called" | "speech-phrase";
+
 /** What she says when only her name is called, adapting to the configured user address. */
 export function wakeReplyFor(language: LanguageCode, userAddress: string): string {
   const addr = userAddress.trim();
@@ -697,6 +752,138 @@ export function toSamples(value: unknown): Float32Array | null {
   return null;
 }
 
+/** One event of the stream her daemon answers forwarded words with, as the attached client gives it. */
+export interface ForwardedStreamEvent {
+  event: string;
+  params: unknown;
+}
+
+/**
+ * Plays the fast-path cues her daemon streams back for words this desktop forwarded to it, with one
+ * exception. While this PC is locked, the "stopped" cue that comes with the daemon's lock-screen
+ * refusal is dropped: the PC swallows the explicit form of such a command without a sound, and a
+ * follow-up it cannot read ("make that fifteen") must not make one either. The refusal's reply
+ * follows its cue on the stream, so while locked a "stopped" cue waits for that reply. "Hands
+ * off", allowed on a locked screen, has the same cue. Every other cue, and every cue while
+ * unlocked, plays at once.
+ */
+export function forwardedCuePlayer(
+  isScreenLocked: () => boolean,
+  play: (cue: VoiceEvent) => void,
+): (ev: ForwardedStreamEvent) => void {
+  let held: VoiceEvent | null = null;
+  return (ev) => {
+    if (ev.event === "text") {
+      const cue = held;
+      held = null;
+      const delta = (ev.params as { delta?: unknown } | null)?.delta;
+      if (cue && !(typeof delta === "string" && isLockScreenRefusal(delta))) play(cue);
+      return;
+    }
+    if (ev.event !== "voice.audio" || !ev.params || typeof ev.params !== "object") return;
+    const p = ev.params as { pcm16le?: unknown; sampleRate?: unknown; earcon?: unknown };
+    if (typeof p.pcm16le !== "string" || typeof p.sampleRate !== "number") return;
+    const buf = Buffer.from(p.pcm16le, "base64");
+    const samples = new Float32Array(Math.floor(buf.byteLength / 2));
+    for (let i = 0; i < samples.length; i += 1) {
+      samples[i] = buf.readInt16LE(i * 2) / 32768;
+    }
+    const cue: VoiceEvent = {
+      type: "audio",
+      samples,
+      sampleRate: p.sampleRate,
+      cues: [],
+      isFiller: true,
+    };
+    if (p.earcon === "stopped" && isScreenLocked()) held = cue;
+    else play(cue);
+  };
+}
+
+/** What his words mean to a practice he runs (phase 9 E1): a command, or his answer to its question. */
+export type PracticeWord = "next" | "hint" | "again" | "done" | "yes" | "no";
+
+/**
+ * A practice's words, each a whole utterance. None is, holds or is held in a stop, cancel, quiet,
+ * takeover, hands-off, wake or fast-command phrase (tests/practiceVoice.test.ts checks both ways).
+ */
+const PRACTICE_WORDS: ReadonlyMap<string, PracticeWord> = new Map<string, PracticeWord>([
+  ["next", "next"],
+  ["next step", "next"],
+  ["hint", "hint"],
+  ["show me that part again", "again"],
+  ["show me again", "again"],
+  ["show me that again", "again"],
+  ["show me that part", "again"],
+  ["done", "done"],
+  ["i'm done", "done"],
+  ["finished", "done"],
+  ["yes", "yes"],
+  ["yeah", "yes"],
+  ["yep", "yes"],
+  ["it did", "yes"],
+  ["it worked", "yes"],
+  ["no", "no"],
+  ["nope", "no"],
+  ["it didn't", "no"],
+  ["it didn't work", "no"],
+]);
+
+/** The longest pick her daemon takes (`lessons.command`): longer words are no part's name. */
+const PRACTICE_PICK_MAX = 200;
+
+/**
+ * The practice word his whole utterance is, or null: "next week" and "done with that email" are
+ * none. Case, outer spaces, curly apostrophes and closing punctuation do not count. Only the
+ * caller knows whether a practice runs, and whether "yes" or "no" answers anything.
+ */
+export function parsePracticeWord(said: string): PracticeWord | null {
+  const clean = said
+    .toLowerCase()
+    .replace(/[‘’]/g, "'")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/(?<![.!?,;:])[.!?,;:]+$/, "")
+    .trim();
+  return PRACTICE_WORDS.get(clean) ?? null;
+}
+
+/**
+ * Speaks a practice's fixed line once (made by code, never the brain). index.ts hands it every coach
+ * payload, embedded and attached: the coach sends one again on every change of the card, so a line
+ * already said for the same practice and session is not said again. A payload with no line, or an
+ * empty one, says nothing. A line marked as naming a file in his folder goes as outside text.
+ */
+export function practiceLineSpeaker(
+  say: (line: string, outsideText: boolean) => void,
+): (payload: Pick<CoachOverlayPayload, "sessionId" | "practice"> | null | undefined) => void {
+  let lastSaid: string | null = null;
+  return (payload) => {
+    const practice = payload?.practice;
+    const line = practice?.say;
+    if (!payload || !practice || typeof line !== "string" || line.trim().length === 0) return;
+    const key = JSON.stringify([practice.lessonId, payload.sessionId, line]);
+    if (key === lastSaid) return;
+    lastSaid = key;
+    say(line, practice.sayNamesFile === true);
+  };
+}
+
+/** A practice running now, as his voice drives it: in her daemon in this process, or attached. */
+interface RunningPractice {
+  /** The question on its card. */
+  asking: "which-part" | "did-it-work" | null;
+  /** While "Did it work?" is asked, when it was (epoch ms); null when not asked or not known. */
+  askedAt: number | null;
+  /**
+   * Sends it a command, and resolves whether his words were taken: embedded at once, without
+   * waiting for the command; attached once her daemon answers whether it acted and still runs.
+   */
+  command(action: PracticeAction, pick?: string): Promise<boolean>;
+  /** Ends it as stopped, or closes its question unanswered, without waiting for it. */
+  end(): void;
+}
+
 function extractAudioPayload(value: unknown): { samples: Float32Array; sampleRate: number } | null {
   const direct = toSamples(value);
   if (direct) return { samples: direct, sampleRate: REF_SAMPLE_RATE };
@@ -715,7 +902,9 @@ function extractAudioPayload(value: unknown): { samples: Float32Array; sampleRat
 
 export interface VoiceControllerDeps {
   config: ConfigStore;
-  mainWindow(): BrowserWindow | null;
+  /** What she said and when, to spot her own voice heard back; defaults to one on this clock. */
+  selfEcho?: SelfEcho;
+  mainWindow(): BaseWindow | null;
   brain(): Brain | null;
   /** Optional fallback when Electron is attached to a headless AstraDaemon over IPC. */
   onSpokenSend?(
@@ -726,6 +915,15 @@ export interface VoiceControllerDeps {
       sttMs?: number;
       vocalTone?: UserVocalTone;
       vocalToneConfidence?: number;
+      /** His speech started while she read text aloud: the words may be that text heard back. */
+      overReadOut?: true;
+      /**
+       * The message as it would read without the words he taught, when they changed it. Checks that
+       * act without the model read this; she never does.
+       */
+      heardRaw?: string;
+      /** Spoken at the PC, whose window draws the detail card (8B-3b). */
+      showsCards?: true;
     },
   ): void;
   /** Explicit predicate indicating desktop is attached to an external AstraDaemon over IPC. */
@@ -734,6 +932,15 @@ export interface VoiceControllerDeps {
   isDryRunMode?: () => boolean;
   sendToWindow(channel: string, payload?: unknown): void;
   interruptBrain(): void;
+  /**
+   * He talked over her (8B-1): asks the brain to hold its work until his words are known, and
+   * answers whether it did. Absent, a barge-in interrupts the brain (`interruptBrain`).
+   */
+  holdBrain?: () => Promise<HoldForWordsResult>;
+  /** Ends the brain's hold the way his words came out. */
+  releaseHold?: (how: VoiceHoldRelease) => void;
+  /** What the listener is doing while the brain holds: it sets the hold's limits. */
+  holdListenerState?: (state: HoldListenerState) => void;
   rebuildTrayMenu(): void;
   /** Records per-sentence TTS synthesis time for the active reply's turn trace. */
   onTtsMs?(ms: number): void;
@@ -743,10 +950,35 @@ export interface VoiceControllerDeps {
   getCursorPosition?: () => Promise<SpatialCoordinates | null>;
   /** Optional guided coach for voice-controlled walkthrough commands. */
   guidedCoach?: GuidedCoach | (() => GuidedCoach | null);
+  /**
+   * The practice runs of her daemon in this process (phase 9 E1), read when he speaks: his practice
+   * words drive them, and a safety stop ends one. Null while attached, where her daemon runs them.
+   */
+  practiceRuns?: () => Pick<PracticeRuns, "active" | "command" | "endAsStopped"> | null;
+  /**
+   * Attached: drives the practice her daemon runs (`lessons.command`), and answers whether it
+   * acted and whether a practice still runs after it. Asked only while the last coach payload
+   * (`notePracticePayload`) shows a practice.
+   */
+  commandAttachedPractice?: (
+    action: PracticeAction,
+    pick?: string,
+  ) => Promise<{ acted: boolean; running: boolean }>;
   /** Optional custom voice command handlers merged into `dispatchVoiceCommand`. */
   voiceCommandHandlers?: Partial<VoiceCommandHandlers>;
   /** Optional durable timer manager for zero-LLM fast voice timer commands. */
   fastVoiceTimers?: FastVoiceTimerManager | (() => FastVoiceTimerManager | null);
+  /**
+   * The fast path's short memory of its last timer action, which reads "make that fifteen".
+   * Embedded it is her daemon's own; attached it is null, and the daemon reads its own.
+   */
+  fastFollowUps?: FastFollowUps | (() => FastFollowUps | null);
+  /**
+   * Attached: a fast command was carried out here (a stop is this desktop's), so her daemon's
+   * fast memory drops what it held, as it does for one carried out in her own process: "never
+   * mind" ends her "which one?". Not called for a preview.
+   */
+  clearAttachedFollowUps?: () => void;
   /** Optional Mission Inbox store for zero-LLM fast voice status/stop/undo commands. */
   missionInbox?: MissionInboxStore | (() => MissionInboxStore | null);
   /**
@@ -757,10 +989,23 @@ export interface VoiceControllerDeps {
   stopAttachedTask?: (actionCtx: MissionInboxActionContext) => Promise<MissionInboxActResult>;
   /** Optional GameWatch instance for fast-voice latency telemetry. */
   gameWatch?: Pick<GameWatch, "current"> | (() => Pick<GameWatch, "current"> | null);
+  /** Optional build-watch supervisor for fast-voice "what are you watching?" / "stop watching". */
+  buildWatch?: () => FastVoiceCommandContext["buildWatch"];
+  /** Optional standing orders, which "stop watching" can also end. */
+  standingOrders?: () => FastVoiceCommandContext["standingOrders"];
+  /** His marks ("these two", 8A), for "mark this", "forget A" and "re-anchor A". */
+  marks?: () => FastVoiceCommandContext["marks"];
   /** Optional lock-screen predicate preserving locked-screen security invariants on voice commands. */
   isScreenLocked?: () => boolean;
   /** Optional pending-approval predicate preserving approval invariants on voice commands. */
   hasPendingApproval?: () => boolean;
+  /** Timing-only record of when he heard her; absent in tests and when not wired. */
+  hearing?: HearingTimeline;
+  /**
+   * What "read me the exact …" reads: the latest reply's blocks, fed here from every reply,
+   * spoken or typed. Absent, one of its own on `now`.
+   */
+  readBack?: ReadBackMemory;
   /** Optional overrides and observers for desktop `tryHandleFastVoiceCommand` wiring. */
   fastVoice?: {
     listApps?: () => Promise<DesktopApp[]>;
@@ -830,6 +1075,13 @@ export interface VoiceControllerDeps {
     sttMs?: number;
     vocalTone?: UserVocalTone;
     vocalToneConfidence?: number;
+    /** His speech started while she read text aloud: the words may be that text heard back. */
+    overReadOut?: true;
+    /**
+     * The message as it would read without the words he taught, when they changed it. Checks that
+     * act without the model read this; she never does.
+     */
+    heardRaw?: string;
   }) => Promise<{ dispatchedToBrain: boolean; reason?: string }> | { dispatchedToBrain: boolean; reason?: string };
   /** Optional `H2.3a` opt-in Talker–Reasoner runtime config override (defaults to `config.voice.talkerReasoner`). */
   talkerReasonerConfig?: () => Partial<TalkerReasonerRuntimeConfig> | undefined;
@@ -852,6 +1104,29 @@ export interface VoiceControllerDeps {
   onControlCommandReceipt?: (receipt: ControlDispatchReceipt) => void;
   /** Optional shared `ReceiptBoundUtteranceBus` gating every spoken output & barge-in (auto-created if omitted). */
   utteranceBus?: ReceiptBoundUtteranceBus;
+  /**
+   * A voice or listening error that may mean the part is broken: a hint for her self-repair. It
+   * carries the kind only, never the error's words; an error that is not breakage sends none.
+   */
+  onRepairHint?(kind: "voice-error" | "hearing-error"): void;
+}
+
+/** The desktop voice and listener as her self-repair sees them (Task 8's API, plus `inUse`). */
+export interface DesktopVoiceRepair {
+  voice: VoiceRepairApi;
+  hearing: HearingRepairApi;
+  /**
+   * True while a rebuild would cut something off: she is speaking (a sentence being made, queued
+   * or played), his speech is being captured or turned into words, or a repair check runs.
+   */
+  inUse(): boolean;
+  /**
+   * True while her brain holds its work for his words (8B-1), or is being asked to: a listener
+   * rebuilt now would lose them.
+   */
+  held(): boolean;
+  /** True while her speech is paused for his barge-in (8B-1), to go on or be dropped. */
+  speakerPaused(): boolean;
 }
 
 export interface VoiceController {
@@ -883,6 +1158,17 @@ export interface VoiceController {
   utteranceBus(): ReceiptBoundUtteranceBus;
   /** Live `ReceiptBoundUtteranceBus` telemetry (`submissions`, `emissions`, `blockedUnreceipted`, `bargeIns`, `latencyMs`). */
   getUtteranceBusTelemetry(): UtteranceBusTelemetrySnapshot;
+  /**
+   * Speaks a practice's fixed line, made by code, never the brain. A line naming a file found in
+   * his folder (`outsideText`) is marked as outside text; muted, locked, or set never to speak,
+   * she says nothing.
+   */
+  sayPracticeLine(text: string, outsideText?: boolean): void;
+  /**
+   * Attached: the practice in the latest coach payload from her daemon, or null when none runs. It
+   * tells the voice whether his practice words go to her daemon, and which question is asked.
+   */
+  notePracticePayload(practice: CoachPractice | null): void;
   /** Active unified `ControlSeparationController` routing `silence_voice` / `pointer_takeover` / `cancel_task`. */
   controlSeparation(): ControlSeparationController | null;
   /** Most recent control-separation dispatch receipt emitted from spoken routing, if any. */
@@ -894,6 +1180,10 @@ export interface VoiceController {
   setSpeakerPlaying(speaking: boolean): void;
   /** Locks `BargeInController` and `Speaker` playback timelines to renderer `source.start()` ACKs. */
   ackPlaybackStart(ack: VoicePlaybackAck): void;
+  /** Her audio went silent at `at` (epoch ms); pairs with a barge-in in the hearing record. */
+  playbackStopped(at: number): void;
+  /** Says her line about his marks ("these two", 8A) as a read-out (G26): heard over, it is not his. */
+  sayReadOut(line: string): void;
   /** Plays a pre-cached `<50ms` soft harmonic earcon from RAM (`V-4a`). */
   playMicroFiller(kind: MicroFillerKind): boolean;
   /** Plays a character-matched voiced micro-filler variant subject to `>= 15 s` cooldown (`VO-2`). */
@@ -919,7 +1209,17 @@ export interface VoiceController {
   talkerReasoner(): TalkerReasonerOrchestrator | null;
   /** Acoustic & lexical self-echo detector guarding barge-in against Astra's own TTS playback. */
   selfEchoDetector(): SelfEchoDetector;
-  /** AbortSignal for the currently active spoken reply turn (aborted immediately on barge-in). */
+  /**
+   * Makes a clip of her saying `voiceText` for Settings to play ("Listen"), as a WAV data address,
+   * and notes `shown` and `voiceText` as her own line for the clip's length. Null when no voice
+   * is loaded or it cannot speak her language. While the clip plays (and the echo tail after it),
+   * an utterance that is wholly `shown`, `voiceText` or one of `heardAs` is her echo, at any length.
+   */
+  sayWord(shown: string, voiceText: string, heardAs?: readonly string[]): Promise<string | null>;
+  /**
+   * AbortSignal for the currently active spoken reply turn: aborted on a barge-in the brain can't
+   * hold, or when a held pause becomes a real stop.
+   */
   activeReplySignal(): AbortSignal | null;
   /** Executes a delegated System-2 tool call through the active desktop Talker-Reasoner orchestrator. */
   delegateTalkerReasonerTool(params: {
@@ -967,6 +1267,8 @@ export interface VoiceController {
   yieldForGame(game: string): Promise<void>;
   resumeAfterGame(): Promise<void>;
   dispose(): Promise<void>;
+  /** What her self-repair uses to look at, test and rebuild this voice and listener. */
+  readonly repair: DesktopVoiceRepair;
 }
 
 /**
@@ -998,7 +1300,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   let lastOmniEarSnapshot: OmniEarRoutingSnapshot | null = null;
   let fallbackControlSeparation: ControlSeparationController | null = null;
   let lastControlReceiptState: ControlDispatchReceipt | null = null;
-  const selfEcho = new SelfEchoDetector({ nowMs: () => deps.now?.().getTime() ?? Date.now() });
+  const selfEchoDetector = new SelfEchoDetector({ nowMs: () => deps.now?.().getTime() ?? Date.now() });
   let activeReplyAbort: AbortController | null = null;
   let designedVoices: string[] = [];
   let fullVoiceReady = false;
@@ -1016,6 +1318,24 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   let debugAudioBlocks = 0;
   let lastBargeInSnapshot: BargeInSnapshot | null = null;
   let interruptedForCurrentSpeech = false;
+  /** How often this reply's paused speech picked up again after a sound with no words. */
+  let noWordResumes = 0;
+  /** The brain holds its work for his words (8B-1), as its answer and its `hold` events say. */
+  let brainHeld = false;
+  /** A hold asked of the brain and not answered yet: it may be holding. */
+  let holdInFlight = false;
+  /** The hold settled before the brain's answer came: an answer of "held" is out of date. */
+  let settledWhileInFlight = false;
+  /** Counts hold asks, so the answer to an earlier one changes nothing. */
+  let holdAsks = 0;
+  /** The listener state last told to the hold, so a repeat is not told again. */
+  let toldListenerState: HoldListenerState | null = null;
+  /** Ends a pause kept for her name alone when nothing holds, as a hold's called limit would. */
+  let calledTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Her name alone was the last thing routed, and nothing has ended the wait for his words. */
+  let calledWait = false;
+  /** His words being routed: they settle the hold themselves, so no sound without words does. */
+  let routingUtterances = 0;
   let pendingSpatialContext: SpatialContext | null = null;
   let pendingSpatialPromise: Promise<SpatialContext | null> | null = null;
   let spatialCaptureGen = 0;
@@ -1030,6 +1350,23 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   let voicedFillerTimer: ReturnType<typeof setTimeout> | null = null;
   let explicitPushToTalk = false;
   let gameModeActive = false;
+  // Her self-repair's view: whether each part last failed, and how (a fixed class, never words).
+  let voiceBroken = false;
+  let voiceErrorClass: ErrorClass | null = null;
+  /** Her voice last failed because offline mode barred a file it wanted: off, not broken. */
+  let voiceOffline = false;
+  let hearingBroken = false;
+  let hearingErrorClass: ErrorClass | null = null;
+  /** Listening stopped because it broke, not because he turned it off: a repair turns it back on. */
+  let resumeListening = false;
+  /** Repair checks (the test phrase made or heard) running now: a rebuild would cut them off. */
+  let repairChecks = 0;
+  /** Bumped by each listening or mic choice of his, so a repair can tell one came. */
+  let listenChoices = 0;
+  /** Listening paused while the voice is rebuilt, to come back after: still his listening. */
+  let pausedForRebuild = false;
+  /** A reply is being written (from "thinking" to the next status): gaps in it are not silence. */
+  let replyOpen = false;
   const voicedGraceMs = Math.max(
     VOICED_FILLER_GRACE_MS,
     Math.round(deps.voicedFillerGraceMs ?? VOICED_FILLER_GRACE_MS),
@@ -1057,6 +1394,16 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   const nowDate = deps.now ?? (() => new Date());
   const nowMs = (): number => nowDate().getTime();
   const busNowMs = (): number => (deps.now ? deps.now().getTime() : performance.now());
+  const readBack = deps.readBack ?? new ReadBackMemory({ now: nowMs });
+  const selfEcho = deps.selfEcho ?? new SelfEcho({ now: nowMs });
+  // Read at each utterance, so a word he just taught applies to the next one.
+  const vocabularyNow = (): readonly VocabularyEntry[] => deps.config.value.voice.vocabulary;
+  const languageNow = (): string => deps.config.value.language;
+  /** His words as the words he taught would write them, when that differs: for echo checks only. */
+  const correctedEchoCopy = (text: string): string | null => {
+    const fixed = correctTranscript(text, vocabularyNow(), languageNow());
+    return fixed.changed ? fixed.text : null;
+  };
   const resolveResourceGovernor = (): ResourceGovernor | null =>
     (typeof deps.resourceGovernor === "function"
       ? deps.resourceGovernor()
@@ -1105,13 +1452,14 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       firstAudioOutAtMs: busNowMs(),
     });
     if (decision.emitted && decision.text) {
-      speaker.push(`${decision.text} `);
+      speaker.push(`${decision.text}\n`);
     }
   };
 
   const flushBusPendingReplyText = (): void => {
     const tail = busThinkStripper.flush();
     if (tail) {
+      speaker?.noteReplyText(tail);
       for (const sentence of busSentenceSplitter.push(tail)) {
         emitGatedReplySentence(sentence);
       }
@@ -1337,10 +1685,19 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     fallbackSpatialBinder;
   const resolveGuidedCoach = (): GuidedCoach | undefined =>
     (typeof deps.guidedCoach === "function" ? deps.guidedCoach() : deps.guidedCoach) ?? undefined;
+  /** Attached: the practice her daemon's last coach payload showed, or null (`notePracticePayload`). */
+  let attachedPractice: CoachPractice | null = null;
+  /**
+   * Attached: when a payload first showed "Did it work?" with this line, by this clock. The
+   * question's window runs from then; the same question sent again keeps it.
+   */
+  let attachedAsk: { key: string; at: number } | null = null;
   const resolveFastVoiceTimers = (): FastVoiceTimerManager | null =>
     (typeof deps.fastVoiceTimers === "function"
       ? deps.fastVoiceTimers()
       : deps.fastVoiceTimers) ?? null;
+  const resolveFastFollowUps = (): FastFollowUps | null =>
+    (typeof deps.fastFollowUps === "function" ? deps.fastFollowUps() : deps.fastFollowUps) ?? null;
   const resolveMissionInbox = (): MissionInboxStore | null =>
     (typeof deps.missionInbox === "function" ? deps.missionInbox() : deps.missionInbox) ?? null;
   const resolveGameWatch = (): Pick<GameWatch, "current"> | null =>
@@ -1364,10 +1721,13 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   let voiceRebuild: Promise<void> = Promise.resolve();
 
   function sendVoice(event: VoiceEvent): void {
-    if (process.env["AI_CHAN_DEBUG"] && event.type !== "audio") {
-      console.log("[voice]", JSON.stringify(event));
+    // Every state says whether speech heard now is for her, so she looks at him only then.
+    const out: VoiceEvent =
+      event.type === "state" ? { ...event, forHer: !nameRequired() || conversationOpen() } : event;
+    if (process.env["AI_CHAN_DEBUG"] && out.type !== "audio") {
+      console.log("[voice]", JSON.stringify(out));
     }
-    deps.sendToWindow("voice:event", event);
+    deps.sendToWindow("voice:event", out);
   }
 
   /**
@@ -1426,6 +1786,23 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     }
   }
 
+  /** Her audio stops now; what she had still to say is not touched (paused or not). */
+  function silenceNow(): void {
+    cancelVoicedActivityFiller();
+    activeFillerEndMs = 0;
+    bargeIn.endSpeaking();
+    selfEchoDetector.clearAudioRef();
+    // What the window had still to play is not heard: a lexical echo can only start before this.
+    selfEchoDetector.notePlaybackStopped(nowMs());
+    legacyAec?.reset();
+    legacyRefRing?.clear();
+    activeAec3?.reset();
+    activeAec3RefRing?.clear();
+    // A real stop: what had not played yet never will.
+    selfEcho.cut();
+    sendVoice({ type: "stop" });
+  }
+
   function stopSpeaking(options: {
     preserveActiveTurn?: boolean;
     bargeInReason?: string;
@@ -1448,23 +1825,15 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       activeFillerEndMs > nowMs() ||
       activeVoiceBusTurnId !== null ||
       activeTalkerTurnId !== null;
-    // Also for the rest of this reply: text still arriving after a stop must stay unspoken.
-    cancelVoicedActivityFiller();
+    cancelCalledTimer();
     resetBusTextBuffers();
-    activeFillerEndMs = 0;
+    // Also for the rest of this reply: text still arriving after a stop must stay unspoken.
     speakThisReply = false;
     trackTts = false;
     speakerPlaying = false;
     listener?.setGuarded(false);
-    speaker?.stop();
-    bargeIn.endSpeaking();
-    selfEcho.clearAudioRef();
-    // What the window had still to play is not heard: a lexical echo can only start before this.
-    selfEcho.notePlaybackStopped(nowMs());
-    legacyAec?.reset();
-    legacyRefRing?.clear();
-    activeAec3?.reset();
-    activeAec3RefRing?.clear();
+    // Paused speech goes too; a reply left with words unsaid is reported as not read aloud.
+    speaker?.discardRest();
     let busBargedIn = false;
     if (!preserveActiveTurn) {
       if (activeReplyAbort && !activeReplyAbort.signal.aborted) {
@@ -1519,7 +1888,129 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       activeTurnSpeechInputEndedAtMs = null;
       utteranceBus.finalizeTurn(turnToFinalize);
     }
-    sendVoice({ type: "stop" });
+    silenceNow();
+  }
+
+  /** Paused speech picks up again from the sentence after the one he cut into. */
+  function resumeSpeaking(): void {
+    cancelCalledTimer();
+    if (!speaker?.paused) return;
+    // Talking over her again interrupts her again.
+    interruptedForCurrentSpeech = false;
+    speaker.resume();
+  }
+
+  /** Whether the brain's work waits for his words, or may: a hold still being asked counts. */
+  function heldNow(): boolean {
+    return brainHeld || holdInFlight;
+  }
+
+  /** Tells the brain how his words came out, while it holds (or may hold) its work. */
+  function release(how: VoiceHoldRelease): void {
+    if (heldNow()) deps.releaseHold?.(how);
+  }
+
+  /** Tells the hold what the listener is doing, while there is one, once per change. */
+  function reportListener(state: HoldListenerState): void {
+    if (!heldNow() || state === toldListenerState) return;
+    toldListenerState = state;
+    deps.holdListenerState?.(state);
+  }
+
+  /** Asks the brain to hold its work until his words are known. */
+  function askHold(holdBrain: () => Promise<HoldForWordsResult>): void {
+    // A new barge-in: what was said about an earlier ask is not about this one.
+    const ask = ++holdAsks;
+    holdInFlight = true;
+    settledWhileInFlight = false;
+    toldListenerState = null;
+    let answer: Promise<HoldForWordsResult>;
+    try {
+      answer = holdBrain();
+    } catch (error) {
+      answer = Promise.reject(error);
+    }
+    void answer.then(
+      (result) => {
+        if (ask !== holdAsks) return;
+        holdInFlight = false;
+        brainHeld = result === "held" && !settledWhileInFlight;
+        timeCalledPause();
+      },
+      (error: unknown) => {
+        console.error("[voice] hold failed:", error);
+        // Not known to hold anything: nothing is waited on.
+        if (ask !== holdAsks) return;
+        holdInFlight = false;
+        brainHeld = false;
+        timeCalledPause();
+      },
+    );
+  }
+
+  /** His words can no longer come: held work goes on, unless words already said are routed. */
+  function noWordsComing(): void {
+    if (routingUtterances > 0) return;
+    release("no-words");
+    reportListener("idle");
+  }
+
+  /** The wait after her name alone is over: it is no longer timed. */
+  function cancelCalledTimer(): void {
+    calledWait = false;
+    clearCalledTimer();
+  }
+
+  /** He may be starting to speak: the wait after her name alone goes on, untimed for now. */
+  function clearCalledTimer(): void {
+    if (calledTimer !== null) {
+      clearTimeout(calledTimer);
+      calledTimer = null;
+    }
+  }
+
+  /** Her name alone, with nothing held to time out: the pause ends after the called limit. */
+  function startCalledTimer(): void {
+    if (calledTimer !== null) clearTimeout(calledTimer);
+    calledTimer = setTimeout(() => {
+      calledTimer = null;
+      if (speaker?.paused) stopSpeaking({ preserveActiveTurn: true, suppressBargeIn: true });
+    }, HOLD_CALLED_LIMIT_MS);
+    if (typeof calledTimer === "object" && "unref" in calledTimer) {
+      calledTimer.unref();
+    }
+  }
+
+  /**
+   * Her name alone was routed while the hold was still being asked, and the answer holds
+   * nothing: no hold's called limit will end the pause, so this one does.
+   */
+  function timeCalledPause(): void {
+    if (calledWait && speaker?.paused && calledTimer === null && !heldNow()) {
+      startCalledTimer();
+    }
+  }
+
+  /** Once his words are routed, the hold hears what the listener is doing now. */
+  function afterRouting(route: UtteranceRoute): void {
+    if (route !== "called") {
+      reportListener("idle");
+      return;
+    }
+    reportListener("called");
+    calledWait = true;
+    if (!heldNow()) startCalledTimer();
+  }
+
+  /** Words that were not for her: paused speech picks up again, and what he heard is spent. */
+  function notForHer(): UtteranceRoute {
+    clearUtterancePcm();
+    release("not-for-her");
+    if (speaker?.paused) {
+      lastBargeInSnapshot = null;
+      resumeSpeaking();
+    }
+    return "not-for-her";
   }
 
   function applyCallHushing(signal: CallHushingSignal, state: CallHushingState | null): void {
@@ -1684,6 +2175,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     lastVoicedFillerAtMs = currentTime;
     const durationMs = (clip.samples.length / Math.max(1, clip.sampleRate)) * 1000;
     activeFillerEndMs = currentTime + durationMs;
+    if (clip.text) selfEcho.noteHeardNow(clip.text, durationMs);
     const { gainScale } = currentProsody();
     sendVoice({
       type: "audio",
@@ -1699,12 +2191,65 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     return true;
   }
 
+  /** Chunk ids for Listen clips count down from -1: her Speaker only numbers chunks 1, 2, 3, ... */
+  let listenChunkId = 0;
+
+  /** The newest Listen clip's window and the forms of its word, as echo words. One at a time. */
+  let listenWindow: { from: number; to: number; forms: Set<string> } | null = null;
+
+  /** True when his whole utterance is a form of the word she is saying, inside its window. */
+  function isListenEcho(text: string, speechStartAt: number | undefined): boolean {
+    const window = listenWindow;
+    if (window === null || speechStartAt === undefined) return false;
+    if (speechStartAt < window.from || speechStartAt > window.to) return false;
+    return window.forms.has(echoWords(text).join(" "));
+  }
+
+  async function sayWord(
+    shown: string,
+    voiceText: string,
+    heardAs: readonly string[] = [],
+  ): Promise<string | null> {
+    const backend = voiceBackend;
+    const { language } = deps.config.value;
+    if (backend === null || !backend.supports(language)) return null;
+    const { samples, sampleRate } = await backend.synthesize(voiceText, language);
+    if (samples.length === 0 || sampleRate <= 0) return null;
+    // The page plays this through the speakers the mic hears: note it as her own line, under an id
+    // her Speaker never uses, so no other line of hers is re-timed.
+    listenChunkId -= 1;
+    const chunkId = listenChunkId;
+    const durationMs = (samples.length / sampleRate) * 1000;
+    const startedAtMs = nowMs();
+    selfEchoDetector.recordSpokenText(shown, startedAtMs, chunkId, voiceText);
+    selfEchoDetector.notePlaybackStarted({ chunkId, startedAtMs, durationMs });
+    selfEcho.noteSent(chunkId, shown, durationMs, { alsoSaid: voiceText });
+    selfEcho.ack({ chunkId, startedAtMs, durationMs, phase: "started" });
+    // The same echo tail her lines get (both echo checks use 250 ms).
+    listenWindow = {
+      from: startedAtMs,
+      to: startedAtMs + durationMs + START_GRACE_MS,
+      forms: new Set(
+        [shown, voiceText, ...heardAs].map((form) => echoWords(form).join(" ")).filter(Boolean),
+      ),
+    };
+    return `data:audio/wav;base64,${wavFromPcm16le(floatToPcm16le(samples), sampleRate).toString("base64")}`;
+  }
+
   function ackPlaybackStart(ack: VoicePlaybackAck): void {
+    selfEcho.ack(ack);
     if (ack.chunkId !== undefined) {
       speaker?.ackChunkPlaybackStart(ack.chunkId, ack.startedAtMs, ack.durationMs);
     }
+    const turnStart = deps.hearing?.transcriptAt();
+    if (ack.chunkId !== undefined && turnStart !== undefined && ack.startedAtMs >= turnStart) {
+      deps.hearing?.mark(
+        ack.phase === "started" ? "answerStarted" : "answerScheduled",
+        ack.startedAtMs,
+      );
+    }
     bargeIn.ackPlaybackStart(ack);
-    selfEcho.notePlaybackStarted(ack);
+    selfEchoDetector.notePlaybackStarted(ack);
   }
 
   function captureSpatialForTurn(): Promise<SpatialContext | null> {
@@ -1728,7 +2273,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     const activelySpeaking =
       speakerPlaying ||
       bargeIn.speaking ||
-      (speakThisReply && speaker !== null && !speaker.quiet) ||
+      (speakThisReply && speaker !== null && !speaker.quiet && !speaker.paused) ||
       activeFillerEndMs > nowMs();
     if (!activelySpeaking) return;
     // Permit interrupting active replies (both proactive/initiated AND long replies answering
@@ -1738,7 +2283,11 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       return;
     }
     interruptedForCurrentSpeech = true;
-    const report = speaker?.interrupt();
+    // A pause of its own: a wait after her name alone, from before this speech, is over.
+    cancelCalledTimer();
+    deps.hearing?.interrupted(Date.now());
+    // Paused, not dropped: his words, once known, pick her speech up again or discard it.
+    const report = speaker?.pauseForBargeIn();
     const chosen = report ?? bargeEvent;
     if (chosen) {
       lastBargeInSnapshot = {
@@ -1750,23 +2299,199 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       };
     }
     // Keep the follow-up window open for the user's interrupting utterance so it isn't dropped
-    // by the wake-word gate after a long or proactive reply!
-    const interruptedAt = Date.now();
-    conversationOpenUntil = interruptedAt + CONVERSATION_WINDOW_MS;
-    lastNamedAt = interruptedAt;
-    if (activeReplyAbort && !activeReplyAbort.signal.aborted) {
-      activeReplyAbort.abort();
+    // by the wake-word gate after a long reply to him. Not after a line she started: that opens
+    // no conversation (8B), so a nameless talk-over may be meant for someone else (#184 on main
+    // opens it for both; on next, his call of 2026-12-15).
+    if (!replyWasInitiated) {
+      const interruptedAt = Date.now();
+      conversationOpenUntil = interruptedAt + CONVERSATION_WINDOW_MS;
+      lastNamedAt = interruptedAt;
     }
-    deps.interruptBrain();
-    stopSpeaking({ bargeInReason: "user_barge_in" });
+    // Her work waits for his words too, where the brain can hold it. A held reply may resume, so
+    // its signal is aborted only here, where nothing holds it, or when stopSpeaking() ends it.
+    if (deps.holdBrain) askHold(deps.holdBrain);
+    else {
+      if (activeReplyAbort && !activeReplyAbort.signal.aborted) {
+        activeReplyAbort.abort();
+      }
+      deps.interruptBrain();
+    }
+    const pausedForWords = speaker?.paused === true;
+    if (!deps.holdBrain && activeTalkerTurnId && activeTalkerReasoner) {
+      const talkerTurnId = activeTalkerTurnId;
+      const talkerReasoner = activeTalkerReasoner;
+      if (activeVoiceBusTurnId === talkerTurnId) {
+        activeVoiceBusTurnId = null;
+        activeTurnSpeechInputEndedAtMs = null;
+      }
+      activeTalkerTurnId = null;
+      inBusBargeIn = true;
+      try {
+        talkerReasoner.bargeIn(talkerTurnId, "user_barge_in");
+      } finally {
+        inBusBargeIn = false;
+      }
+    } else {
+      const targetTurnId = activeVoiceBusTurnId ?? activeTalkerTurnId ?? undefined;
+      if (!pausedForWords) {
+        activeVoiceBusTurnId = null;
+        activeTurnSpeechInputEndedAtMs = null;
+      }
+      inBusBargeIn = true;
+      try {
+        utteranceBus.triggerBargeIn(
+          targetTurnId,
+          deps.holdBrain ? "user_barge_in_pause" : "user_barge_in",
+          pausedForWords ? { preserveTurnForPause: true } : undefined,
+        );
+      } finally {
+        inBusBargeIn = false;
+      }
+    }
+    silenceNow();
+  }
+
+  /** Whether an answer given here, without the brain, may make a sound (an earcon) now. */
+  function canEmitHereAudio(isLocked: boolean): boolean {
+    return (
+      !voiceMuted &&
+      !isLocked &&
+      deps.config.value.voice.speak !== "never" &&
+      !(callHushingSignalState.active && !explicitPushToTalk)
+    );
+  }
+
+  /** Whether an answer given here, without the brain, may be spoken now. */
+  function canSpeakHere(isLocked: boolean): boolean {
+    return (
+      canEmitHereAudio(isLocked) &&
+      speaker?.canSpeak === true &&
+      (voiceBackend?.modelsMissing?.().length ?? 0) === 0
+    );
+  }
+
+  /**
+   * Reads out the exact text "read me the exact …" asked for: the reader's only way to speak. The
+   * text may be anyone's (a tool's own words), so its audio is marked as outside text.
+   */
+  function speakReadOut(line: string): void {
+    speaker?.say(line, { outsideText: true });
+  }
+
+  /**
+   * Speaks a practice's fixed line (phase 9 E1), only where an answer given here may be (not
+   * muted, not locked, not set never to speak). A line naming a file found in his folder
+   * (`outsideText`) is marked as outside text, as a read-out is; every other line is hers.
+   */
+  function sayPracticeLine(text: string, outsideText = false): void {
+    if (text.trim().length === 0 || !canSpeakHere(deps.isScreenLocked?.() === true)) return;
+    speaker?.say(text, { outsideText });
+  }
+
+  /** Practice work failed where it runs: his words were answered already, so it is only logged. */
+  function warnPractice(error: unknown): void {
+    console.warn("[voice] practice:", error instanceof Error ? error.message : String(error));
+  }
+
+  /**
+   * Starts practice work without waiting for it: "done" runs the outcome check, which waits on
+   * his folder for seconds, and no voice path waits on that. It neither throws nor rejects.
+   */
+  function fireAndForget(work: () => unknown): void {
+    try {
+      void Promise.resolve(work()).catch(warnPractice);
+    } catch (error) {
+      warnPractice(error);
+    }
+  }
+
+  /**
+   * The practice running now: embedded, her daemon's own (`active()`); attached, the one in the
+   * last coach payload, reached through `commandAttachedPractice`. Null when none runs.
+   */
+  function runningPractice(isAttached: boolean): RunningPractice | null {
+    const runs = deps.practiceRuns?.() ?? null;
+    if (runs) {
+      const active = runs.active();
+      if (!active) return null;
+      return {
+        asking: active.asking,
+        askedAt: active.askedAt ?? null,
+        command: (action, pick) => {
+          fireAndForget(() => runs.command(action, pick));
+          return Promise.resolve(true);
+        },
+        end: () => fireAndForget(() => runs.endAsStopped()),
+      };
+    }
+    const shown = isAttached ? attachedPractice : null;
+    const remote = deps.commandAttachedPractice;
+    if (!shown || !remote) return null;
+    // A card showing its end line, with no question on it, is over, as embedded, where `active()`
+    // is null then.
+    if (shown.asking === undefined && typeof shown.say === "string" && shown.say.length > 0) {
+      return null;
+    }
+    return {
+      asking: shown.asking ?? null,
+      askedAt: shown.asking === "did-it-work" ? (attachedAsk?.at ?? null) : null,
+      command: async (action, pick) => {
+        try {
+          const { acted, running } = await remote(action, pick);
+          // A practice still running took his words even when they did nothing (a second "done"
+          // during the check, a hint already shown): answered here, as embedded.
+          if (acted || running) return true;
+        } catch (error) {
+          // Her daemon did not answer: what the card showed is forgotten, and his words are taken
+          // here all the same. Her brain runs in that daemon, so words sent on would reach
+          // nothing, and a "done" sent on while its check may still run there could be praised.
+          warnPractice(error);
+          if (attachedPractice === shown) attachedPractice = null;
+          return true;
+        }
+        // No practice runs there now (it ended, or its question closed): what the card showed is
+        // stale, so it is forgotten, and his words go on.
+        if (attachedPractice === shown) attachedPractice = null;
+        return false;
+      },
+      end: () => fireAndForget(() => remote("stop")),
+    };
+  }
+
+  /** Attached: notes the practice in her daemon's latest coach payload (see `VoiceController`). */
+  function notePracticePayload(practice: CoachPractice | null): void {
+    attachedPractice = practice;
+    if (practice?.asking !== "did-it-work") {
+      attachedAsk = null;
+      return;
+    }
+    const key = JSON.stringify([practice.lessonId, practice.say ?? ""]);
+    if (attachedAsk?.key !== key) attachedAsk = { key, at: nowMs() };
+  }
+
+  /**
+   * A safety stop also ends a practice he runs, as stopped (D-15): a plain "stop", a cancel, his
+   * takeover and hands-off, never "stop talking". Embedded, her daemon's runs end whatever they
+   * hold, a card left up after its line included; attached, her daemon is asked while the last
+   * payload shows a practice. Nothing here waits or throws: the stop goes on as before.
+   */
+  function endPracticeAsStopped(isAttached: boolean): void {
+    fireAndForget(() => {
+      const runs = deps.practiceRuns?.() ?? null;
+      if (runs) return runs.endAsStopped();
+      const remote = deps.commandAttachedPractice;
+      return isAttached && attachedPractice && remote ? remote("stop") : undefined;
+    });
   }
 
   /**
    * His words were answered here, without the brain: a fast or voice command, or one refused
    * here. What she was saying when they cut her off is spent with them. Kept, it would go with
-   * his next sentence as though that one had interrupted her.
+   * his next sentence as though that one had interrupted her. `how` releases a hold on her work;
+   * null for a stop, which ends the work instead.
    */
-  function answeredWithoutBrain(said: string): void {
+  function answeredWithoutBrain(said: string, how: VoiceHoldRelease | null): void {
+    if (how !== null) release(how);
     spatialCaptureGen += 1;
     pendingSpatialPromise = null;
     pendingSpatialContext = null;
@@ -1774,18 +2499,132 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     sendVoice({ type: "heard", text: said, noReply: true });
   }
 
+  /**
+   * A timer follow-up as the gate that acts on it would read it. In-process, her fast memory reads
+   * it against the bound timer; attached, the desktop holds no memory (her daemon reads his raw
+   * words), so the shape alone counts.
+   */
+  function followUpAsHeard(text: string): boolean {
+    const followUps = resolveFastFollowUps();
+    if (followUps === null) return isTimerEditShape(text);
+    return followUps.read(text, resolveFastVoiceTimers())?.parsed !== undefined;
+  }
+
+  /**
+   * True when his words, as heard, are something a gate in `handleUtterance` acts on without the
+   * model: her name, "stop reading", a fast command or a follow-up to one, a voice command, a
+   * stop, silence, takeover or cancel, or a read-back. Each is asked with that gate's own helper
+   * and arguments. Words opening with her name count at once; any others reach the gates whole,
+   * as `said`. No word he taught may make such words her echo (anti-goal 1): for them only the
+   * raw echo checks run, as before D1.
+   */
+  async function commandAsHeard(text: string): Promise<boolean> {
+    const { character, voice } = deps.config.value;
+    if (afterWakeName(text, voice.otherNames, character.displayName) !== null) return true;
+    const wakeNames = [character.displayName, ...voice.otherNames].filter(
+      (name) => name.trim().length > 0,
+    );
+    return (
+      isSpeechPhrase(text, herFullName(character)) ||
+      parseFastVoiceCommand(text) !== null ||
+      followUpAsHeard(text) ||
+      classifyControlCommand(text, { wakeNames }) !== null ||
+      readBackAsk(text) !== null ||
+      // Nothing is run: no handlers, and a dry run.
+      (await dispatchVoiceCommand(text, {}, { dryRun: true })).matched
+    );
+  }
+
+  /**
+   * Whether a practice he runs (phase 9 E1) takes his words here, before the brain. It takes a
+   * practice word, under "Which part?" too; while "Which part?" is asked, any other words as his
+   * pick; while "Did it work?" is asked, his yes or no within the answer window. Any other words
+   * while "Did it work?" is asked close it unanswered (stored as none) and go on. Words a safety
+   * gate acts on (a stop, cancel, quiet, takeover, hands-off, a fast command or a follow-up to
+   * one) are never taken; her name before his words is read past. The caller never asks about
+   * words over a read-out, which may be hers. In preview nothing is sent. Attached, words her
+   * daemon did not act on go on as well. It never throws: whatever fails here, his words still
+   * reach every gate after it.
+   */
+  async function practiceTakes(
+    said: string,
+    fastAsHeard: boolean,
+    isAttached: boolean,
+    isDryRun: boolean,
+  ): Promise<boolean> {
+    try {
+      const practice = runningPractice(isAttached);
+      if (practice === null) return false;
+      const { character, voice } = deps.config.value;
+      const wakeNames = [character.displayName, ...voice.otherNames].filter(
+        (name) => name.trim().length > 0,
+      );
+      // "Astra, yes" means the same with her name required or not; her name alone is no words.
+      const heard = afterWakeName(said, voice.otherNames, character.displayName) ?? said;
+      if (heard.trim().length === 0) return false;
+      const safety =
+        fastAsHeard ||
+        classifyControlCommand(said, { wakeNames }) !== null ||
+        (heard !== said &&
+          (parseFastVoiceCommand(heard) !== null ||
+            followUpAsHeard(heard) ||
+            classifyControlCommand(heard, { wakeNames }) !== null));
+      const word = safety ? null : parsePracticeWord(heard);
+      const send = async (action: PracticeAction, pick?: string): Promise<boolean> =>
+        isDryRun || (await practice.command(action, pick));
+      if (practice.asking === "did-it-work") {
+        // Only his next words answer it, and only within the window, as the run counts it: a
+        // yes said later is unrelated words.
+        const inTime = practice.askedAt !== null && nowMs() - practice.askedAt <= ANSWER_WINDOW_MS;
+        if ((word === "yes" || word === "no") && inTime) return await send(word);
+        // Any other words close it unanswered, then go on as they would.
+        if (!isDryRun) practice.end();
+        return false;
+      }
+      if (safety) return false;
+      if (word !== null && word !== "yes" && word !== "no") return await send(word);
+      if (practice.asking !== "which-part") return false;
+      // Any other words are his pick (a number, or a step's title words), unless another gate
+      // answers them without the brain ("stop coaching", "read me the exact command"), or they
+      // are longer than any part's name.
+      if (heard.length > PRACTICE_PICK_MAX) return false;
+      const otherGate =
+        readBackAsk(heard) !== null ||
+        isSpeechPhrase(heard, herFullName(character)) ||
+        (await dispatchVoiceCommand(heard, {}, { dryRun: true })).matched;
+      if (otherGate) return false;
+      return await send("pick", heard);
+    } catch (error) {
+      warnPractice(error);
+      return false;
+    }
+  }
+
   async function handleUtterance(
     text: string,
     sttMs?: number,
     audioStats?: ListenerUtteranceAudioStats,
+    speechEndAt?: number,
     speechStartAt?: number,
-  ): Promise<void> {
-    if (!listening) return;
+  ): Promise<UtteranceRoute> {
+    // Lowered where `onUtterance` hears the route (or the failure).
+    routingUtterances += 1;
+    cancelCalledTimer();
+    reportListener("busy");
+    if (!listening) return "not-for-her";
     // A-3b: During an active OS call (Discord, Zoom, Meet, Teams, etc.), automatically hush
     // always-listening / wake-word interruptions while still allowing explicit push-to-talk / click.
     if (callHushingSignalState.active && nameRequired() && !explicitPushToTalk) {
-      clearUtterancePcm();
-      return;
+      return notForHer();
+    }
+    // Her own voice heard back through the mic is not his: dropped before anything routes it.
+    const droppedAsWordEcho = (): UtteranceRoute => {
+      console.log(`[voice] self-echo: dropped ${echoWords(text).length} words`);
+      if (process.env["AI_CHAN_DEBUG"]) console.log(`[debug] self-echo: ${JSON.stringify(text)}`);
+      return notForHer();
+    };
+    if (isListenEcho(text, speechStartAt) || selfEcho.isEcho(text, speechStartAt, speechEndAt)) {
+      return droppedAsWordEcho();
     }
     // Lexical self-echo suppression: if loudspeaker bleed causes STT to transcribe Astra's own
     // just-spoken TTS sentence (not a stop/control imperative and not explicit push-to-talk),
@@ -1793,11 +2632,29 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     // her sentence played (or just after) can be that: words he starts after she finished are his.
     if (
       !explicitPushToTalk &&
-      selfEcho.isSpokenEchoTranscript(text, nowMs(), speechStartAt).isSelfEcho
+      selfEchoDetector.isSpokenEchoTranscript(text, nowMs(), speechStartAt).isSelfEcho
     ) {
-      clearUtterancePcm();
-      return;
+      return notForHer();
     }
+    // Her display text may be what the recognizer wrote as the words he taught, so her line may
+    // be his words only as corrected. That copy is for the two checks above only, asked after
+    // them, so words with nothing taught in them are judged at once as before. Words that are a
+    // command as heard are never dropped on the copy: no entry may mask a command (anti-goal 1).
+    const echoCopy = correctedEchoCopy(text);
+    if (echoCopy !== null) {
+      const copyWordEcho = selfEcho.isEcho(echoCopy, speechStartAt, speechEndAt);
+      const copyEcho =
+        copyWordEcho ||
+        (!explicitPushToTalk &&
+          selfEchoDetector.isSpokenEchoTranscript(echoCopy, nowMs(), speechStartAt).isSelfEcho);
+      if (copyEcho && !(await commandAsHeard(text))) {
+        return copyWordEcho ? droppedAsWordEcho() : notForHer();
+      }
+    }
+    // Speech that starts while she reads outside text aloud may be that text heard back, at any
+    // length: it may only stop, quiet or read, and the brain gets it as words that may not be his.
+    // Decided here, before anything acts or cuts her audio.
+    const overReadOut = selfEcho.startsInOutsideText(speechStartAt);
     if (process.env["AI_CHAN_DEBUG"]) console.log(`[debug] heard: ${JSON.stringify(text)}`);
     let said = text;
     if (nameRequired()) {
@@ -1815,10 +2672,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
             : {}),
           ...(deps.minWakeSnrDb !== undefined ? { minSnrDb: deps.minWakeSnrDb } : {}),
         });
-        if (!gate.accepted) {
-          clearUtterancePcm();
-          return;
-        }
+        if (!gate.accepted) return notForHer();
         rest = gate.remainder;
       } else {
         rest = afterWakeName(
@@ -1828,20 +2682,20 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         );
       }
       // Not addressed to her, and not a follow-up to what she just said: not for her.
-      if (rest === null && !conversationOpen()) {
-        clearUtterancePcm();
-        return;
-      }
+      if (rest === null && !conversationOpen()) return notForHer();
       if (rest !== null) {
         // Her name was said: come forward, wherever she was.
         const window = deps.mainWindow();
         if (window && !window.isVisible()) window.showInactive();
         lastNamedAt = Date.now();
         conversationOpenUntil = Date.now() + CONVERSATION_WINDOW_MS;
+        // Said to her by name: she turns to look at him (no words go with it).
+        sendVoice({ type: "addressed" });
         if (rest.length === 0) {
           // Standalone wake (`"Hey Astra"`): play a pre-cached character-matched voiced filler
           // REPLACING `speaker.say(wakeReplyFor(...))` (NEVER BOTH — zero double-speak!).
           // If voiced cooldown is active, emit only the soft harmonic earcon.
+          // Paused speech stays paused, and what he heard stays kept: his words are still to come.
           clearUtterancePcm();
           sendVoice({ type: "heard", text, noReply: true });
           if (!voiceMuted && deps.config.value.voice.speak !== "never") {
@@ -1850,7 +2704,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
               playMicroFiller("wake");
             }
           }
-          return;
+          return "called";
         }
         // Inline wake (`"Hey Astra, what time is it?"`): soft harmonic earcon ONLY (never voiced filler).
         playMicroFiller("wake");
@@ -1859,8 +2713,67 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     }
     conversationOpenUntil = Date.now() + CONVERSATION_WINDOW_MS;
 
-    // Snapshot VAD-trimmed utterance PCM synchronously before any await so a subsequent
-    // utterance cannot overwrite or bleed into this turn's vocal tone classification.
+    // "Stop reading" silences her voice and nothing else; it is never sent to the brain. Her
+    // name is the one the brain reads "keep going" with, so the two never disagree.
+    const herName = herFullName(deps.config.value.character);
+    if ((speakerPlaying || speaker?.paused) && isSpeechPhrase(said, herName)) {
+      clearUtterancePcm();
+      stopSpeaking({ preserveActiveTurn: true, bargeInReason: "silence_voice" });
+      answeredWithoutBrain(said, "words");
+      return "speech-phrase";
+    }
+    // Pure continuation / negated-cancel while work is held ("keep going", "don't stop
+    // everything", "wait, don't abort", "never mind, don't stop everything"): release the hold
+    // cleanly and resume paused speech so the original held work finishes uninterrupted instead
+    // of falling through into the edit path. Over paused speech alone (nothing held), a pure
+    // negated-cancel resumes speech rather than discarding it or forwarding it as a prompt.
+    if (
+      !overReadOut &&
+      ((heldNow() && isWorkPhrase(said, herName)) ||
+        (speaker?.paused === true && isNegatedCancelPhrase(said, herName)))
+    ) {
+      clearUtterancePcm();
+      if (speaker?.paused) resumeSpeaking();
+      answeredWithoutBrain(said, "words");
+      return "answered-here";
+    }
+    // Whether her voice was out when his words came, read before the pause they end is dropped.
+    const voiceWasOut = speakerPlaying || speaker?.paused === true;
+    // #229: a stop with a disqualifying modifier ("stop it if…", "don't stop") is no stop.
+    const disqualifyingControlUtterance = hasDisqualifyingControlModifier(text);
+    const controlWakeNames = [
+      deps.config.value.character.displayName,
+      ...deps.config.value.voice.otherNames,
+    ].filter((name) => name.trim().length > 0);
+    const preClassifiedSilence =
+      !disqualifyingControlUtterance && !/\b(?:mute|unmute)\b/i.test(said)
+        ? classifyControlCommand(said, { wakeNames: controlWakeNames })
+        : null;
+    const isActiveSilenceCommand =
+      preClassifiedSilence?.kind === "silence_voice" &&
+      (voiceWasOut || heldNow()) &&
+      opensWithPhrase(
+        afterWakeName(said, deps.config.value.voice.otherNames, herName) ?? said,
+        preClassifiedSilence.matchedPhrase,
+        herName,
+      );
+    // Any other words to her end the pause: what she had still to say is dropped.
+    // For a silence-voice directive ("don't stop everything, just quiet down", "stop talking and
+    // keep going"), preserve the active turn signal so the held work continues quietly.
+    if (speaker?.paused) {
+      stopSpeaking(
+        isActiveSilenceCommand
+          ? { preserveActiveTurn: true, suppressBargeIn: true }
+          : { suppressBargeIn: true },
+      );
+    }
+
+    // Snapshot VAD-trimmed utterance PCM before any await of this turn's own, so a subsequent
+    // utterance cannot overwrite or bleed into this turn's vocal tone classification. (The echo
+    // step above may await once, when only the corrected copy would drop his words: microtasks
+    // only, and the listener's audio arrives in macrotasks.)
+    deps.hearing?.begin(speechEndAt !== undefined ? { speechEndAt } : {});
+    deps.hearing?.mark("transcript", Date.now());
     const capturedPcm = takeUtteranceTonePcm();
     const utteranceEndedAtMs = busNowMs();
     lastSpeechInputEndedAtMs = utteranceEndedAtMs;
@@ -1876,36 +2789,61 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       (deps.brain() === null && typeof deps.onSpokenSend === "function");
     const pendingApproval =
       pendingPermissionIds.size > 0 || deps.hasPendingApproval?.() === true;
-    const disqualifyingControlUtterance = hasDisqualifyingControlModifier(text);
-    const rawParsedFast = parseFastVoiceCommand(said);
+    const timers = resolveFastVoiceTimers();
+    const followUps = resolveFastFollowUps();
+    // A bare follow-up ("make that fifteen") parses to nothing. The memory reads it as the command
+    // it stands for, so every gate below meets it as that command. Reading changes nothing. Over a
+    // read-out it is not read: the words may be hers.
+    const rawParsedFast =
+      parseFastVoiceCommand(said) ??
+      (overReadOut ? null : followUps?.read(said, timers)?.parsed) ??
+      null;
     const parsedFast =
       rawParsedFast?.kind === "stop" && disqualifyingControlUtterance ? null : rawParsedFast;
     const fastOwnership = parsedFast ? classifyVoiceCommandOwnership(parsedFast) : null;
+    // Answered here, his words release a hold on her work; a stop ends that work instead.
+    const stopWord = parsedFast?.kind === "stop";
+    const hereRelease = stopWord ? null : "answered-here";
 
     // Fail-closed lock-screen gate BEFORE either local execution or forwarding to an attached daemon.
     if (parsedFast && fastOwnership && isLocked && !fastOwnership.allowedWhenScreenLocked) {
-      answeredWithoutBrain(said);
-      return;
+      deps.hearing?.setRoute("fast");
+      answeredWithoutBrain(said, hereRelease);
+      return "answered-here";
     }
+
+    // Over a read-out, a command that would do more than stop, quiet or read acts neither here nor
+    // at her daemon: the words go to the brain, flagged.
+    const actingFast =
+      parsedFast !== null && overReadOut && !actsOverReadOut(parsedFast) ? null : parsedFast;
 
     // Unified Voice Command Contract across standalone & attached modes:
     // When desktop is attached to a running daemon, daemon-owned service commands (timers, undo,
     // task_status, app_launch — plus handsOff if no local unified bridge is wired) MUST NOT be
     // consumed locally; route them cleanly through `onSpokenSend` to the service owning state.
     const routeFastToAttachedDaemon =
-      parsedFast !== null &&
+      actingFast !== null &&
       fastOwnership !== null &&
       isAttached &&
       fastOwnership.owner === "daemon_service" &&
       (!fastOwnership.requiresDesktopLocalHook ||
-        (parsedFast.kind === "hands_off" && !deps.voiceCommandHandlers?.setHandsOff));
+        (actingFast.kind === "hands_off" && !deps.voiceCommandHandlers?.setHandsOff));
+
+    // A practice he runs (phase 9 E1): its words and his answers to its questions are answered
+    // here, as the coach's commands are below. Every safety phrase is left to its own gate, and
+    // words over a read-out, which may be hers, are not looked at.
+    if (!overReadOut && (await practiceTakes(said, rawParsedFast !== null, isAttached, isDryRun))) {
+      deps.hearing?.setRoute("fast");
+      answeredWithoutBrain(said, "answered-here");
+      return "answered-here";
+    }
 
     const activeCoach = resolveGuidedCoach();
     const coachActive = activeCoach?.getSession()?.active === true;
     const skipDispatchForFast =
       routeFastToAttachedDaemon || (isDryRun && parsedFast !== null);
     if (!skipDispatchForFast) {
-      const commandHandlers: VoiceCommandHandlers = {
+      const handlersHere: VoiceCommandHandlers = {
         ...(activeCoach && coachActive
           ? {
               coachNext: () => activeCoach.nextStep(),
@@ -1924,38 +2862,97 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         },
         ...deps.voiceCommandHandlers,
       };
-      const cmdResult = await dispatchVoiceCommand(said, commandHandlers, { dryRun: isDryRun });
-      if (cmdResult.handled) {
-        answeredWithoutBrain(said);
-        return;
+      // Hands-off turned on by voice also ends a practice he runs, as stopped (D-15).
+      const setHandsOffHere = handlersHere.setHandsOff;
+      const commandHandlers: VoiceCommandHandlers = setHandsOffHere
+        ? {
+            ...handlersHere,
+            setHandsOff: (enabled) => {
+              if (enabled) endPracticeAsStopped(isAttached);
+              return setHandsOffHere(enabled);
+            },
+          }
+        : handlersHere;
+      // Over a read-out the dispatcher is first asked, without acting, what the words would do: it
+      // runs a command's handler before it names the command, so asking afterwards is too late.
+      const overReadOutMatch = overReadOut
+        ? await dispatchVoiceCommand(said, commandHandlers, { dryRun: true })
+        : null;
+      const mayDispatch =
+        overReadOutMatch === null ||
+        !overReadOutMatch.matched ||
+        (overReadOutMatch.command !== undefined && actsOverReadOut(overReadOutMatch.command));
+      const cmdResult = mayDispatch
+        ? await dispatchVoiceCommand(said, commandHandlers, { dryRun: isDryRun })
+        : null;
+      if (cmdResult?.handled) {
+        deps.hearing?.setRoute("fast");
+        answeredWithoutBrain(said, hereRelease);
+        return "answered-here";
       }
+    }
+
+    // A stop said over held work stops it even in preview, with no preview reply: what it holds
+    // must not go on.
+    if (isDryRun && stopWord && heldNow()) {
+      deps.interruptBrain();
+      stopSpeaking();
+      deps.hearing?.setRoute("fast");
+      answeredWithoutBrain(said, null);
+      return "answered-here";
     }
 
     // Unified 3-way interruption & control separation (`silence_voice` | `pointer_takeover` | `cancel_task`).
     // Explicit persistent mute toggles ("mute voice", "mute mic", "unmute") continue to `tryHandleFastVoiceCommand`,
     // whereas compound silence directives ("Stop talking and keep going", "Stop reading, keep working") silence TTS
     // ONLY without aborting active background jobs or missions!
+    // On next (sync 28): each branch answers here the way next's other answered-here paths do (route
+    // "answered-here", the hearing route, a hold release). Over a read-out only silence acts, by next's
+    // rule that nothing doing more than stop, quiet or read acts there; the rest goes on below.
+    // Silence acts only on a voice that was out, and only when the silence words open his: as
+    // with "stop reading", words she cannot act on go to the brain, and a name that is not hers
+    // ("Kira, stop talking" under an untrusted import) commands nothing.
     const isExplicitMuteToggle = parsedFast?.kind === "mute" && /\b(?:mute|unmute)\b/i.test(said);
-    const controlWakeNames = [
-      deps.config.value.character.displayName,
-      ...deps.config.value.voice.otherNames,
-    ].filter((name) => name.trim().length > 0);
-    const controlCmd =
+    const classified =
       isExplicitMuteToggle || disqualifyingControlUtterance
         ? null
         : classifyControlCommand(said, { wakeNames: controlWakeNames });
-    if (controlCmd) {
+    const controlCmd =
+      classified?.kind === "silence_voice" &&
+      !(
+        (voiceWasOut || heldNow()) &&
+        opensWithPhrase(
+          afterWakeName(said, deps.config.value.voice.otherNames, herName) ?? said,
+          classified.matchedPhrase,
+          herName,
+        )
+      )
+        ? null
+        : classified;
+    if (controlCmd && (!overReadOut || controlCmd.kind === "silence_voice")) {
       const sep = resolveControlSeparation();
       if (controlCmd.kind === "silence_voice") {
         const receipt = await sep.silenceVoice(controlCmd.matchedPhrase);
         stopSpeaking({ preserveActiveTurn: true, bargeInReason: "silence_voice" });
         lastControlReceiptState = receipt;
         deps.onControlCommandReceipt?.(receipt);
-        answeredWithoutBrain(said);
-        return;
+        // Her work goes on, quietly: his words release a hold on it.
+        deps.hearing?.setRoute("fast");
+        answeredWithoutBrain(said, "answered-here");
+        return "answered-here";
       }
       if (controlCmd.kind === "pointer_takeover") {
+        // Her hands read hands-off, not the takeover, so held work let go on could take the mouse
+        // from him: a takeover over held work ends that work, as a stop does (in preview too), and
+        // before anything is awaited. With nothing held it acts as on main.
+        const endHeldWork = heldNow();
+        if (endHeldWork) {
+          deps.interruptBrain();
+          stopSpeaking();
+        }
         if (!isDryRun) {
+          // His takeover also ends a practice he runs, as stopped (D-15).
+          endPracticeAsStopped(isAttached);
           const receipt = await sep.pointerTakeover("voice_command", {
             reason: controlCmd.matchedPhrase,
             alsoSilenceVoice: controlCmd.alsoSilenceVoice,
@@ -1978,11 +2975,18 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
             });
           }
         }
-        answeredWithoutBrain(said);
-        return;
+        deps.hearing?.setRoute("fast");
+        answeredWithoutBrain(said, endHeldWork ? null : "answered-here");
+        return "answered-here";
       }
       if (controlCmd.kind === "cancel_task") {
+        // A cancel that ran ends her work, so it releases no hold (as a stop does); one withheld by
+        // a pending approval or the lock only quiets her, and his words release the hold.
+        let cancelled = false;
         if (!isDryRun) {
+          // A cancel also ends a practice he runs, as stopped (D-15), withheld or not: a stopped
+          // practice counts for nothing, so ending one costs him nothing.
+          endPracticeAsStopped(isAttached);
           if (pendingApproval || isLocked) {
             stopSpeaking({ preserveActiveTurn: true, suppressBargeIn: true });
           } else {
@@ -1997,58 +3001,79 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
             }
             lastControlReceiptState = receipt;
             deps.onControlCommandReceipt?.(receipt);
+            cancelled = true;
           }
         }
-        answeredWithoutBrain(said);
-        return;
+        deps.hearing?.setRoute("fast");
+        answeredWithoutBrain(said, cancelled ? null : "answered-here");
+        return "answered-here";
       }
+    }
+
+    // Attached with no hands-off switch here, "hands off" goes to her daemon as words: a practice
+    // he runs there ends all the same (D-15).
+    if (
+      routeFastToAttachedDaemon &&
+      actingFast?.kind === "hands_off" &&
+      actingFast.enabled &&
+      !isDryRun
+    ) {
+      endPracticeAsStopped(isAttached);
     }
 
     // Zero-LLM desktop fast voice command path (< 30 ms): handles desktop-local hardware/UI commands
     // (always) and daemon-owned commands (only in standalone mode; attached mode routes them to daemon),
     // with preview / dry-run resolved BEFORE any mutation.
-    if (parsedFast && !routeFastToAttachedDaemon) {
+    if (actingFast && !routeFastToAttachedDaemon) {
       const blockedMutation =
         !isDryRun &&
-        ((parsedFast.kind === "undo" && (isHandsOff || pendingApproval)) ||
-          (parsedFast.kind === "timer" && fastOwnership?.mutating === true && pendingApproval));
+        ((actingFast.kind === "undo" && (isHandsOff || pendingApproval)) ||
+          (actingFast.kind === "timer" && fastOwnership?.mutating === true && pendingApproval));
       if (blockedMutation) {
-        answeredWithoutBrain(said);
-        return;
+        deps.hearing?.setRoute("fast");
+        answeredWithoutBrain(said, hereRelease);
+        return "answered-here";
       }
 
-      const timers = resolveFastVoiceTimers();
-      const inboxWithheld = isLocked || (pendingApproval && parsedFast.kind !== "task_status");
+      const inboxWithheld = isLocked || (pendingApproval && actingFast.kind !== "task_status");
       const missionInbox = inboxWithheld ? null : resolveMissionInbox();
       // Attached, the inbox is the daemon's: "stop" asks it there, under the same conditions.
       const stopTaskElsewhere =
         !inboxWithheld && missionInbox === null && isAttached ? deps.stopAttachedTask : undefined;
       const gameWatch = resolveGameWatch();
-      const canEmitFastAudio =
-        !voiceMuted &&
-        !isLocked &&
-        deps.config.value.voice.speak !== "never" &&
-        !(callHushingSignalState.active && !explicitPushToTalk);
-      const canSpeakFastReply =
-        canEmitFastAudio &&
-        speaker?.canSpeak === true &&
-        (voiceBackend?.modelsMissing?.().length ?? 0) === 0;
+      const buildWatch = deps.buildWatch?.() ?? null;
+      const standingOrders = deps.standingOrders?.() ?? null;
+      const canEmitFastAudio = canEmitHereAudio(isLocked);
+      const canSpeakFastReply = canSpeakHere(isLocked);
+      // A plain stop also ends a practice he runs, as stopped (D-15); a preview ends nothing.
+      if (actingFast.kind === "stop" && !isDryRun) endPracticeAsStopped(isAttached);
 
+      // The cue and any short spoken reply play from inside the fast path, so it is this turn's.
+      deps.hearing?.arm();
       const fastResult = await tryHandleFastVoiceCommand(said, {
         source: "voice",
         dryRun: isDryRun,
+        ...(overReadOut ? { overReadOut: true } : {}),
+        nowMs: Date.now,
+        ...(speechEndAt !== undefined ? { eosAtMs: speechEndAt } : {}),
         isScreenLocked: () => isLocked,
         setHandsOff: (enabled) => {
           if (isLocked && !enabled) return;
+          // Hands-off turned on by voice also ends a practice he runs, as stopped (D-15).
+          if (enabled) endPracticeAsStopped(isAttached);
           if (deps.voiceCommandHandlers?.setHandsOff) {
             return deps.voiceCommandHandlers.setHandsOff(enabled);
           }
           return deps.config.update({ handsOff: enabled });
         },
         timers,
+        followUps,
         missionInbox,
         ...(stopTaskElsewhere ? { stopTaskElsewhere } : {}),
         gameWatch,
+        buildWatch,
+        standingOrders,
+        marks: deps.marks?.() ?? null,
         setMuted: (muted, target) => {
           setMuted({
             ...(target === "mic" || target === "all" ? { mic: muted } : {}),
@@ -2057,14 +3082,15 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
           deps.rebuildTrayMenu();
         },
         stopSpeaking: () => {
-          if (pendingApproval || isLocked) {
+          if (!heldNow() && (pendingApproval || isLocked)) {
             stopSpeaking({ preserveActiveTurn: true, bargeInReason: "silence_voice" });
           } else {
             stopSpeaking({ bargeInReason: "voice_stop" });
           }
         },
         interruptTurn: () => {
-          if (!pendingApproval && !isLocked) {
+          // Held work always stops: what it holds is his to end, question or lock or not.
+          if (heldNow() || (!pendingApproval && !isLocked)) {
             deps.interruptBrain();
           }
         },
@@ -2103,6 +3129,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         onAudioFrame: (frame) => {
           deps.fastVoice?.onAudioFrame?.(frame);
           if (!canEmitFastAudio) return;
+          deps.hearing?.mark("firstCue", Date.now());
           sendVoice({
             type: "audio",
             samples: frame.samples,
@@ -2117,13 +3144,13 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
           const fastTurnId = nextVoiceBusTurnId();
           utteranceBus.beginTurn(fastTurnId);
           const verifiedOutcomes =
-            parsedFast.kind === "task_status"
+            actingFast.kind === "task_status"
               ? resolveMissionInbox()?.whereWereWe().verified
               : undefined;
           registerFastVoiceVerifiedReceipts(utteranceBus, {
             turnId: fastTurnId,
             sessionId: "desktop-voice-fast",
-            commandKind: parsedFast.kind,
+            commandKind: actingFast.kind,
             utterance: said,
             ok: true,
             dryRun: isDryRun,
@@ -2144,11 +3171,41 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         ...(deps.fastVoice?.onTelemetry ? { onTelemetry: deps.fastVoice.onTelemetry } : {}),
       });
 
-      if (fastResult.matched) {
+      if (!fastResult.matched) {
+        deps.hearing?.disarm();
+      } else {
+        deps.hearing?.setRoute("fast");
         deps.fastVoice?.onResult?.(fastResult);
-        answeredWithoutBrain(said);
-        return;
+        // Attached, this desktop holds no fast memory: her daemon's must hear of it too. Over a
+        // read-out it is left as it was, as her own process leaves it.
+        if (isAttached && !isDryRun && !overReadOut) deps.clearAttachedFollowUps?.();
+        answeredWithoutBrain(said, hereRelease);
+        return "answered-here";
       }
+    }
+
+    // "Read me the exact command": the latest reply's block or card, read word for word here
+    // without the brain. Locked, it is answered here and nothing is read. With nothing bound, the
+    // brain answers.
+    const readBackWant = parsedFast === null ? readBackAsk(said) : null;
+    if (readBackWant !== null && isLocked) {
+      deps.hearing?.setRoute("fast");
+      answeredWithoutBrain(said, "answered-here");
+      return "answered-here";
+    }
+    const readOut =
+      readBackWant === null ? null : readBack.lineFor(readBackWant, deps.config.value.language);
+    if (readOut !== null) {
+      // What she was saying goes first; a reply left with words unsaid is marked so.
+      stopSpeaking({ preserveActiveTurn: true, suppressBargeIn: true });
+      if (canSpeakHere(isLocked)) {
+        // The read-out is this turn's answer, so when he heard it is this turn's.
+        deps.hearing?.arm();
+        speakReadOut(readOut);
+      }
+      deps.hearing?.setRoute("fast");
+      answeredWithoutBrain(said, "answered-here");
+      return "answered-here";
     }
 
     // Check deictic intent BEFORE awaiting slow spatial capture (up to 800 ms) so normal
@@ -2185,25 +3242,35 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     const barge = lastBargeInSnapshot;
     lastBargeInSnapshot = null;
 
-    let promptText = said;
-    if (!routeFastToAttachedDaemon && barge && now - barge.atMs <= BARGE_IN_FRESH_MS) {
-      promptText = `[Interrupted mid-sentence at word ${barge.spokenWordOffset}; user heard: "${barge.heardText}"]\n${promptText}`;
-    }
-    // What the pointer was on goes with the words only when the words point at something
-    // ("this", "that", "here", "fix it"). It names a window and what is in it, and with a
-    // provider off this computer it would leave with the words: "what is the weather" must
-    // not carry the title of whatever happened to be under the pointer.
-    if (
-      deictic &&
-      spatial &&
-      !spatial.stale &&
-      now - spatial.capturedAtMs <= SPATIAL_CAPTURE_FRESH_MS
-    ) {
-      const formatted = resolveSpatialBinder().formatForPrompt(spatial);
-      if (formatted) {
-        promptText = `${promptText}\n${formatted}`;
+    // The words he taught, in place of what the recognizer wrote: for the brain and the log only.
+    // `said` stays raw, so no gate above or below reads the corrected text. Words that may be her
+    // own read-out, and a command routed to the daemon, are never corrected.
+    const fixed =
+      overReadOut || routeFastToAttachedDaemon
+        ? null
+        : correctTranscript(said, vocabularyNow(), languageNow());
+    const heardFixed = fixed?.changed === true ? fixed : null;
+    const pointerContext =
+      deictic && spatial && !spatial.stale && now - spatial.capturedAtMs <= SPATIAL_CAPTURE_FRESH_MS
+        ? resolveSpatialBinder().formatForPrompt(spatial)
+        : "";
+    // The whole message around his words: one place, so the corrected message and the one
+    // without the words he taught (`heardRaw`) cannot drift apart.
+    const messageFor = (words: string): string => {
+      let message = words;
+      if (!routeFastToAttachedDaemon && barge && now - barge.atMs <= BARGE_IN_FRESH_MS) {
+        // On one line, so taking the prefix out (`ownerWordsOf`) leaves exactly his words.
+        const heard = barge.heardText.replace(/\s+/g, " ");
+        message = `[Interrupted mid-sentence at word ${barge.spokenWordOffset}; user heard: "${heard}"]\n${message}`;
       }
-    }
+      // What the pointer was on goes with the words only when the words point at something
+      // ("this", "that", "here", "fix it"). It names a window and what is in it, and with a
+      // provider off this computer it would leave with the words: "what is the weather" must
+      // not carry the title of whatever happened to be under the pointer.
+      return pointerContext ? `${message}\n${pointerContext}` : message;
+    };
+    const promptText = messageFor(heardFixed?.text ?? said);
+    const heardRawMessage = heardFixed === null ? null : messageFor(said);
 
     // Whether she may answer his words here herself (opt-in `voice.talkerReasoner`). Then the
     // window is told of them only once she knows: as answered here when she answers them, so it
@@ -2217,10 +3284,17 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       !isDryRun &&
       !isHandsOff &&
       !isLocked &&
-      !pendingApproval
+      !pendingApproval &&
+      // Words begun over a read-out may be her own read-out heard back: they only stop, quiet or
+      // read here, and anything else goes to the brain flagged (next's read-out echo rule).
+      !overReadOut
         ? detectDelegatableSpokenIntent(said)
         : null;
-    if (!autoIntent) sendVoice({ type: "heard", text: said });
+    const heardLine = (): VoiceEvent =>
+      heardFixed === null
+        ? { type: "heard", text: said }
+        : { type: "heard", text: heardFixed.text, raw: said };
+    if (!autoIntent) sendVoice(heardLine());
     // Consume any ready read-only speculative prefetch triggered mid-utterance (never mutating).
     if (activePrefetcher && !isHandsOff && !isLocked) {
       const preferredKind = inferSpeculativeReadOnlyKind(said) ?? undefined;
@@ -2239,7 +3313,15 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       ...(toneRes && toneRes.tone !== "neutral" && toneRes.confidence > 0
         ? { vocalTone: toneRes.tone, vocalToneConfidence: toneRes.confidence }
         : {}),
+      ...(overReadOut ? { overReadOut: true as const } : {}),
+      ...(heardRawMessage === null ? {} : { heardRaw: heardRawMessage }),
+      // Spoken at the PC: the window draws the detail card under her reply (8B-3b).
+      showsCards: true as const,
     };
+    // His words are the brain's now: what the fast memory held is not what he is talking
+    // about. A preview is not his turn, so it leaves the memory, and so do words that may be
+    // her read-out heard back.
+    if (localBrain && !isDryRun && !overReadOut) followUps?.clear();
 
     // Opt-in `H2.3a` / `P1-4a` Talker–Reasoner full-duplex turn start & automatic read-only delegation:
     // System-1 emits a ledger-verified backchannel with ZERO direct tool authority, while System-2
@@ -2299,9 +3381,11 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
           }
           if (activeVoiceBusTurnId === turnId) activeVoiceBusTurnId = null;
           activeTurnSpeechInputEndedAtMs = null;
-          answeredWithoutBrain(said);
           scrubAudioBuffer(capturedPcm);
-          return;
+          // Next's route contract (8B-1): dealt with here, so the hold is released as answered.
+          deps.hearing?.setRoute("fast");
+          answeredWithoutBrain(said, hereRelease);
+          return "answered-here";
         }
         const formattedReply = formatVerifiedDelegatedReply(autoIntent, outcome);
         if (formattedReply && outcome.executed && outcome.outcome === "ok") {
@@ -2338,6 +3422,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
           if (canSpeakDelegated && speaker && busDecision.emitted && replyText) {
             speakThisReply = true;
             trackTts = true;
+            deps.hearing?.arm();
             speaker.say(replyText);
           }
           if (activeTalkerTurnId === turnId) {
@@ -2346,15 +3431,16 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
           }
           if (activeVoiceBusTurnId === turnId) activeVoiceBusTurnId = null;
           activeTurnSpeechInputEndedAtMs = null;
-          answeredWithoutBrain(said);
           scrubAudioBuffer(capturedPcm);
-          return;
+          deps.hearing?.setRoute("fast");
+          answeredWithoutBrain(said, hereRelease);
+          return "answered-here";
         }
       }
     }
     // She did not answer them here (her tool failed, or the auto-answer went off meanwhile):
     // they go to the brain, which will reply.
-    if (autoIntent) sendVoice({ type: "heard", text: said });
+    if (autoIntent) sendVoice(heardLine());
 
     // Opt-in `VO-8a`/`VO-8b` live utterance routing through taint-guarded Omni Audio Ear
     // (preserves all 5 commercial-clean bans, WhisperInject audioTaint, and unconditional RAM scrubbing).
@@ -2423,6 +3509,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
                 sttMs,
                 vocalTone: spokenOpts.vocalTone,
                 vocalToneConfidence: spokenOpts.vocalToneConfidence,
+                ...(overReadOut ? { overReadOut: true as const } : {}),
+                ...(heardRawMessage === null ? {} : { heardRaw: heardRawMessage }),
               });
             }
             if (!localBrain) {
@@ -2490,9 +3578,18 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         deps.onSpokenSend?.(promptText, spokenOpts);
       }
     }
+    return "to-brain";
   }
 
+  /** His choice: listening on or off. A repair never undoes it. */
   function setListening(on: boolean): void {
+    listenChoices += 1;
+    resumeListening = false;
+    pausedForRebuild = false;
+    applyListening(on);
+  }
+
+  function applyListening(on: boolean): void {
     if (on && micMuted) {
       micMuted = false;
       listeningBeforeMicMute = false;
@@ -2500,7 +3597,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     if (!listener || !speaker || on === listening) return;
     if (rebuildingVoice && on) {
       // Asked for while the voice is being swapped: do it once the swap is done.
-      void voiceRebuild.then(() => setListening(true));
+      void voiceRebuild.then(() => applyListening(true));
       return;
     }
     listening = on;
@@ -2508,6 +3605,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       listener.reset();
       clearUtterancePcm();
       stopSpeaking({ suppressBargeIn: true });
+      noWordsComing();
       sendVoice({ type: "state", state: "off" });
       if (deps.config.value.voice.speak === "never") {
         void OnnxVoice.disposeSharedEngines().catch(() => undefined);
@@ -2529,8 +3627,16 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       if (!isHelperModelNotDownloaded(error)) throw error;
       tellVoiceNeedsDownload(error.keys);
     });
-    Promise.all([listener.warm(), warmVoice])
+    const ears = listener;
+    const choices = listenChoices;
+    let earsFailed = false;
+    const warmEars = listener.warm().catch((error: unknown) => {
+      earsFailed = true;
+      throw error;
+    });
+    Promise.all([warmEars, warmVoice])
       .then(() => {
+        if (listener === ears) noteHearingOk();
         if (!listening) return;
         sendVoice({ type: "state", state: "listening" });
         if (!canSpeak) {
@@ -2541,12 +3647,19 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         }
       })
       .catch((error: unknown) => {
+        // Still wanted only if he has not chosen since this start (off, or the mic muted).
+        const stillWanted = listening && choices === listenChoices;
         listening = false;
         sendVoice({ type: "state", state: "off" });
         sendVoice({
           type: "error",
           message: `Voice could not start: ${error instanceof Error ? error.message : String(error)}`,
         });
+        // Not one being swapped out: listening stopped because a part broke, not because he chose.
+        if (listener === ears && !rebuildingVoice && !isBenignFailure(error)) {
+          if (stillWanted) resumeListening = true;
+          noteRepairError(earsFailed ? "hearing-error" : "voice-error", error);
+        }
       });
   }
 
@@ -2678,7 +3791,10 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       getProsody: currentProsody,
       getCompanionState: deps.companionState,
       getUserVocalTone: () => lastUserVocalTone,
+      // Read at each sentence, so a word he just taught applies to the next one she says.
+      vocabulary: () => deps.config.value.voice.vocabulary,
       onAudio: (samples, sampleRate, meta) => {
+        noteVoiceOk();
         // Cancel any pending activity/cold-KV filler timer & trigger 25 ms crossfade abort if a
         // voiced filler is currently playing the instant real TTS frame 0 arrives!
         cancelVoicedActivityFiller();
@@ -2690,11 +3806,19 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
           activeFillerEndMs = 0;
         }
         const durationMs = (samples.length / Math.max(1, sampleRate)) * 1000;
-        selfEcho.pushPlaybackReference(samples, sampleRate);
+        selfEchoDetector.pushPlaybackReference(samples, sampleRate);
         if (meta?.text) {
-          selfEcho.recordSpokenText(meta.text, nowMs(), meta.chunkId);
+          // The voice may have said it another way ("N S L"): the microphone hears that form too.
+          selfEchoDetector.recordSpokenText(meta.text, nowMs(), meta.chunkId, meta.sayText);
         }
         legacyRefRing?.push(samples, sampleRate);
+        if (meta?.chunkId !== undefined && meta.text) {
+          // A read-out's chunk stays marked as outside text, so speech over it can be told.
+          selfEcho.noteSent(meta.chunkId, meta.text, durationMs, {
+            ...(meta.outsideText ? { outsideText: true } : {}),
+            ...(meta.sayText ? { alsoSaid: meta.sayText } : {}),
+          });
+        }
         activeAec3RefRing?.push(samples, sampleRate);
         if (activeStreamingCascade) {
           activeStreamingCascade.pushPlaybackReference(samples, sampleRate, {
@@ -2727,6 +3851,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
           atMs: Date.now(),
         };
       },
+      // The window marks that reply as not read aloud.
+      onUnspoken: (reply) => sendVoice({ type: "unspoken", reply }),
       onSynthesized: (ms) => {
         if (trackTts) deps.onTtsMs?.(ms);
       },
@@ -2734,6 +3860,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         // Her voice model is not here and may not be fetched: said once, not for every reply.
         if (isHelperModelNotDownloaded(error)) tellVoiceNeedsDownload(error.keys);
         else sendVoice({ type: "error", message: `She could not speak: ${message}` });
+        noteRepairError("voice-error", error);
       },
     });
     const recogniseLang = LANGUAGES[language].recognise;
@@ -2805,7 +3932,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       activeStreamingCascade = new StreamingVoiceCascade({
         inputSampleRate: streamCfg.inputSampleRate ?? REF_SAMPLE_RATE,
         aec3Options: deps.aec3Options,
-        selfEcho,
+        selfEcho: selfEchoDetector,
         moonshine: {
           tier: "small",
           hopMs: 160,
@@ -2830,7 +3957,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       activeStreamingCascade.setHandsOff(deps.config.value.handsOff === true);
       activeStreamingCascade.setLocked(deps.isScreenLocked?.() === true);
     }
-    listener = new Listener({
+    const ears: Listener = new Listener({
       cacheDir,
       mayDownload: mayDownloadHelper,
       language: recogniseLang,
@@ -2844,7 +3971,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
           }
         : {}),
       bargeIn,
-      selfEcho,
+      selfEcho: selfEchoDetector,
       onBargeIn: (event) => {
         if (!listening) return;
         void captureSpatialForTurn();
@@ -2852,14 +3979,19 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       },
       onState: (state) => {
         if (listening) sendVoice({ type: "state", state });
+        if (state === "hearing") clearCalledTimer();
+        // Never "listening": the listener says that before his words are routed.
+        if (state === "hearing" || state === "transcribing") reportListener("busy");
       },
       onSpeechStart: () => {
         pendingVadTrimmedAudio = null;
+        clearCalledTimer();
         void captureSpatialForTurn();
         // Talking over her while she is speaking interrupts her, the way it would with a
         // person. While she is silently working, speech is just the next thing to answer:
         // a noise in the room must not cancel a running task or an approval question.
         triggerSpeechInterruption();
+        reportListener("busy");
       },
       onUtteranceAudio: async (audio) => {
         // Copy `Listener`'s VAD-trimmed 16 kHz utterance PCM into our own RAM buffer (scrubbed
@@ -2870,16 +4002,74 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         return false;
       },
       onUtterance: (text, sttMs, _speaker, audioStats, meta) => {
-        void handleUtterance(text, sttMs, audioStats, meta?.speechStartAt);
+        noteHearingOk();
+        void handleUtterance(
+          text,
+          sttMs,
+          audioStats,
+          meta?.speechEndAt,
+          meta?.speechStartAt,
+        ).then(
+          (route) => {
+            routingUtterances -= 1;
+            afterRouting(route);
+          },
+          (error: unknown) => {
+            routingUtterances -= 1;
+            // Failed routing still tells the hold, or it waits on a busy listener until its cap.
+            reportListener("idle");
+            console.error("[voice] routing failed:", error);
+          },
+        );
       },
-      onError: (message) => sendVoice({ type: "error", message: `Listening failed: ${message}` }),
+      onEndedWithoutWords: () => {
+        // After her name alone she waits for his words, and a click is not them: nothing is
+        // released or resumed, what he heard is kept, and the called limit runs again.
+        if (calledWait) {
+          reportListener("called");
+          if (!heldNow()) startCalledTimer();
+          return;
+        }
+        // A cough or a click: no words to wait for, so held work goes on, unless words he said
+        // before it are still being routed (they settle it). Paused speech: the first picks it
+        // up again from the next sentence; a second in the same reply drops it.
+        const routing = routingUtterances > 0;
+        if (!routing) release("no-words");
+        if (speaker?.paused) {
+          noWordResumes += 1;
+          lastBargeInSnapshot = null;
+          if (noWordResumes >= 2) {
+            stopSpeaking({ preserveActiveTurn: true, suppressBargeIn: true });
+          } else {
+            resumeSpeaking();
+          }
+        }
+        if (!routing) reportListener("idle");
+      },
+      onError: (message, error) => {
+        // No words will come to end a pause.
+        if (speaker?.paused) stopSpeaking({ preserveActiveTurn: true, suppressBargeIn: true });
+        sendVoice({ type: "error", message: `Listening failed: ${message}` });
+        // A listener already replaced (or being replaced) failing late is not this one breaking.
+        if (listener === ears && !rebuildingVoice) {
+          noteRepairError("hearing-error", error ?? new Error(message));
+        }
+        // Words still being routed report the listener once they are.
+        if (routingUtterances === 0) reportListener("idle");
+      },
     });
+    listener = ears;
   }
 
-  async function rebuildVoice(): Promise<void> {
+  /** `byRepair`: her self-repair asked for it, so his listening or mic choice made meanwhile stands. */
+  async function rebuildVoice(byRepair: boolean): Promise<void> {
     const wasListening = listening;
+    const choices = listenChoices;
     const prevWasOnnx = voiceBackend instanceof OnnxVoice;
-    if (wasListening) setListening(false);
+    if (wasListening) {
+      applyListening(false);
+      pausedForRebuild = byRepair;
+    }
     stopSpeaking({ suppressBargeIn: true });
     rebuildingVoice = true;
     try {
@@ -2891,13 +4081,19 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       }
     } finally {
       rebuildingVoice = false;
+      pausedForRebuild = false;
     }
-    if (wasListening) setListening(true);
+    // A repair's rebuild never undoes his mute or his "stop listening" made while it ran.
+    if (wasListening && (!byRepair || choices === listenChoices)) applyListening(true);
   }
 
   /** Builds the voice and the listener for the current settings, replacing any earlier ones. */
   function createVoice(): Promise<void> {
-    voiceRebuild = voiceRebuild.catch(() => undefined).then(rebuildVoice);
+    return queueRebuild(false);
+  }
+
+  function queueRebuild(byRepair: boolean): Promise<void> {
+    voiceRebuild = voiceRebuild.catch(() => undefined).then(() => rebuildVoice(byRepair));
     return voiceRebuild;
   }
 
@@ -2938,9 +4134,18 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       }
     }
     if (typeof state.mic === "boolean") {
+      if (state.mic !== micMuted) {
+        // His mic choice: a repair must not undo it, nor bring back listening that broke before.
+        listenChoices += 1;
+        resumeListening = false;
+      }
       if (state.mic && !micMuted) {
         micMuted = true;
-        listeningBeforeMicMute = listening;
+        // No words will come to end a pause, or a hold.
+        if (speaker?.paused) stopSpeaking({ preserveActiveTurn: true, suppressBargeIn: true });
+        noWordsComing();
+        // Listening paused for a rebuild is still his listening: unmuting brings it back.
+        listeningBeforeMicMute = listening || pausedForRebuild;
         if (listening) {
           listening = false;
           listener?.reset();
@@ -2982,14 +4187,14 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         activeAec3 && activeAec3RefRing && !legacyAec
           ? activeAec3RefRing.pull(mic16k.length)
           : null;
-      const refForSelfEcho = selfEcho.consumePlaybackReference(mic16k.length);
+      const refForSelfEcho = selfEchoDetector.consumePlaybackReference(mic16k.length);
       const activeRef =
         refForSelfEcho && refForSelfEcho.length > 0
           ? refForSelfEcho
           : refForAec3 && refForAec3.length > 0
             ? refForAec3
             : null;
-      const echoEval = activeRef ? selfEcho.evaluateAcousticEcho(mic16k, activeRef) : null;
+      const echoEval = activeRef ? selfEchoDetector.evaluateAcousticEcho(mic16k, activeRef) : null;
       if (refForSelfEcho) scrubAudioBuffer(refForSelfEcho);
       if (echoEval?.isSelfEcho) {
         if (activeAec3 && refForAec3 && refForAec3.length > 0) {
@@ -3059,14 +4264,16 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   function setSpeakerPlaying(speaking: boolean): void {
     speakerPlaying = speaking;
     listener?.setGuarded(speaking);
-    selfEcho.notePlaybackState(speaking, nowMs());
+    selfEchoDetector.notePlaybackState(speaking, nowMs());
     if (speaking) {
       interruptedForCurrentSpeech = false;
     } else {
       interruptedForCurrentSpeech = false;
       speaker?.clearPlaybackState();
+      // A drain, often the gap between two sentences: only what already played is closed.
+      selfEcho.playbackIdle();
       bargeIn.endSpeaking();
-      selfEcho.clearAudioRef();
+      selfEchoDetector.clearAudioRef();
       legacyAec?.reset();
       legacyRefRing?.clear();
       activeAec3?.reset();
@@ -3082,12 +4289,29 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     switch (event.type) {
       case "status":
         if (event.state === "thinking") {
+          // Only the reply to his spoken words (or her correction of it) answers the open spoken
+          // turn. A typed, self-started or phone reply that runs first must not mark it, and
+          // must not end it either: the turn's own reply may still be queued behind this one.
+          const answersSpokenTurn =
+            event.spoken && event.away !== true && (!event.initiated || event.correction === true);
+          if (answersSpokenTurn) {
+            deps.hearing?.arm();
+          } else {
+            deps.hearing?.disarm();
+            if (!event.spoken && !event.initiated && event.away !== true) {
+              deps.hearing?.noteTyped(Date.now());
+            }
+          }
           interruptedForCurrentSpeech = false;
+          noWordResumes = 0;
           hasEmittedAudioForTurn = false;
           waitingEarconPlayed = false;
+          replyOpen = true;
           activeReplyAbort?.abort();
           activeReplyAbort = new AbortController();
-          stopSpeaking({ preserveActiveTurn: true, suppressBargeIn: true }); // a new reply replaces whatever she was still saying
+          // A new reply replaces whatever she was still saying. Before it is named: a discard
+          // here names the reply it drops.
+          stopSpeaking({ preserveActiveTurn: true, suppressBargeIn: true });
           if (activeTalkerTurnId) {
             activeVoiceBusTurnId = activeTalkerTurnId;
           } else {
@@ -3121,6 +4345,9 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
             tellVoiceNeedsDownload(missing);
           }
           trackTts = speakThisReply;
+          speaker?.beginReply(speakThisReply ? (event.reply ?? null) : null);
+          // Every reply, spoken or not: a typed reply's block can be read out by voice too.
+          readBack.beginReply(event.reply ?? null);
           // Something to tell: make sure she can be seen, without taking the keyboard away.
           const window = deps.mainWindow();
           if (event.initiated && !hushedProactive && window && !window.isVisible()) {
@@ -3133,6 +4360,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
             scheduleVoicedActivityFiller();
           }
         } else {
+          replyOpen = false;
           cancelVoicedActivityFiller();
           pendingPermissionIds.clear();
           activeReplyAbort = null;
@@ -3150,6 +4378,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
             }
             activeTalkerTurnId = null;
           }
+          speaker?.endReply();
           if (activeVoiceBusTurnId) {
             utteranceBus.finalizeTurn(activeVoiceBusTurnId);
             activeVoiceBusTurnId = null;
@@ -3174,6 +4403,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         break;
       }
       case "permission":
+        deps.hearing?.waited();
         pendingPermissionIds.add(event.request.id);
         break;
       case "permission-resolved":
@@ -3192,12 +4422,43 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
           if (safeDelta) {
             const visible = busThinkStripper.push(safeDelta);
             if (visible) {
+              speaker?.noteReplyText(visible);
               for (const sentence of busSentenceSplitter.push(visible)) {
                 emitGatedReplySentence(sentence);
               }
             }
           }
         }
+        readBack.noteText(event.delta);
+        break;
+      case "reply-end":
+        // Every segment ends with one, and its text is complete: its last sentence is spoken
+        // now, not left waiting for idle. It counts as unspoken only when text remained.
+        if (speakThisReply) {
+          flushBusPendingReplyText();
+          // A reply that was only a block says so on its own speech, before `end()` flushes it,
+          // in her language and voice, as her voice sample is.
+          if (speaker?.writtenLineDue()) {
+            speaker.pushWrittenOutLine(
+              writtenOutLineFor(
+                deps.config.value.language,
+                deps.config.value.character.displayName,
+                deps.config.value.character.speakInThirdPerson,
+              ),
+            );
+          }
+          speaker?.end();
+        } else {
+          resetBusTextBuffers();
+        }
+        speaker?.endReply();
+        readBack.endReply();
+        break;
+      case "detail":
+        // The card under her reply (8B-3b), before its `reply-end`: "read me the exact error"
+        // reads it, and a reply being spoken is marked "Not read aloud", since the card never is.
+        readBack.noteDetail(event.reply, event.items, event.more);
+        speaker?.noteCard(event.reply);
         break;
       case "waiting":
         // Her brain is still reading a long request (one on the processor alone takes a minute or
@@ -3215,6 +4476,22 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
           speaker?.end();
           if (!speakerPlaying && speaker?.quiet) {
             scheduleVoicedActivityFiller();
+          }
+        }
+        break;
+      case "hold":
+        // A new hold, or none: what the listener was last said to be doing is not about it.
+        toldListenerState = null;
+        if (event.state === "held") {
+          brainHeld = true;
+          settledWhileInFlight = false;
+        } else {
+          brainHeld = false;
+          // Settled before the brain's answer came: that answer is out of date when it does.
+          if (holdInFlight) settledWhileInFlight = true;
+          // Ended by time or a lost link, not by his words: what she still had to say goes.
+          if (event.how === "limit" || event.how === "cap" || event.how === "link-closed") {
+            stopSpeaking({ preserveActiveTurn: true, suppressBargeIn: true });
           }
         }
         break;
@@ -3261,6 +4538,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
 
   async function dispose(): Promise<void> {
     cancelVoicedActivityFiller();
+    cancelCalledTimer();
     unsubscribeCallHushing?.();
     clearUtterancePcm();
     activePrefetcher?.dispose();
@@ -3277,7 +4555,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     }
     activeReplyAbort?.abort();
     activeReplyAbort = null;
-    selfEcho.reset();
+    selfEchoDetector.reset();
     activeDecimator?.reset();
     activeDecimator = null;
     activeAec3?.reset();
@@ -3289,6 +4567,184 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     await voiceBackend?.dispose();
     await OnnxVoice.disposeSharedEngines();
   }
+
+  // --- Her self-repair's view of this voice and listener (Task 8's API, as the daemon's) ---
+
+  /**
+   * Not breakage: a model he never allowed to be fetched, work that was stopped, or an error that
+   * says the request was wrong or the voice busy (the daemon's list, Task 8).
+   */
+  function isBenignFailure(error: unknown): boolean {
+    if (isHelperModelNotDownloaded(error)) return true;
+    const { name, code } = (error ?? {}) as { name?: unknown; code?: unknown };
+    return name === "AbortError" || (typeof code === "string" && NOT_BREAKAGE_CODES.has(code));
+  }
+
+  function markBroken(kind: "voice-error" | "hearing-error", error: unknown): void {
+    if (kind === "voice-error") {
+      // The last failure decides: a voice that now fails some other way is broken again.
+      voiceOffline = false;
+      voiceBroken = true;
+      voiceErrorClass = classifyError(error);
+    } else {
+      hearingBroken = true;
+      hearingErrorClass = classifyError(error);
+    }
+  }
+
+  /**
+   * Her voice refused because offline mode bars a file it wanted (item 7): nothing a rebuild or a
+   * reload can change here, so it reads as off until it next speaks, and no repair starts.
+   */
+  function noteOffline(kind: "voice-error" | "hearing-error", error: unknown): boolean {
+    if (kind !== "voice-error" || !isOfflineRefusal(error)) return false;
+    voiceOffline = true;
+    return true;
+  }
+
+  /** Marks the part broken and hints her self-repair, with the kind only. */
+  function noteRepairError(kind: "voice-error" | "hearing-error", error: unknown): void {
+    if (noteOffline(kind, error) || isBenignFailure(error)) return;
+    markBroken(kind, error);
+    try {
+      deps.onRepairHint?.(kind);
+    } catch {
+      // A hint must never break speaking or listening.
+    }
+  }
+
+  function noteVoiceOk(): void {
+    voiceBroken = false;
+    voiceOffline = false;
+    voiceErrorClass = null;
+  }
+
+  function noteHearingOk(): void {
+    hearingBroken = false;
+    hearingErrorClass = null;
+  }
+
+  /** True while her speech runs on the expressive GPU voice; false while that is yielded. */
+  function expressiveGpuActive(): boolean {
+    if (!(voiceBackend instanceof ExpressiveGpuTtsBackend)) return false;
+    const status = voiceBackend.status();
+    return status.enabled && status.activeBackend === "expressive-gpu" && !status.gameModeYielded;
+  }
+
+  /**
+   * The cpu-voice work-around: the expressive voice's own game yield, in memory only. No setting
+   * changes; it lasts until the next rebuild of the voice, or until a real game ends.
+   */
+  async function dropGpuVoice(): Promise<void> {
+    const backend = voiceBackend;
+    if (!(backend instanceof ExpressiveGpuTtsBackend)) {
+      throw new Error("Her voice is not on the graphics card.");
+    }
+    await backend.yieldForGame();
+  }
+
+  /** Waits out a rebuild in flight, so a check never reaches a voice or listener being let go. */
+  async function repairCheck<T>(work: () => Promise<T>): Promise<T> {
+    repairChecks += 1;
+    try {
+      await voiceRebuild.catch(() => undefined);
+      return await work();
+    } finally {
+      repairChecks -= 1;
+    }
+  }
+
+  /** One `createVoice` rebuilds the voice and the listener together, so both repairs use it. */
+  async function repairRebuild(): Promise<void> {
+    const wanted = listening || resumeListening;
+    const choices = listenChoices;
+    try {
+      await queueRebuild(true);
+      // Listening stopped only because it broke: back on. A choice of his since cleared this.
+      if (resumeListening && !micMuted) {
+        resumeListening = false;
+        applyListening(true);
+      }
+    } catch (error) {
+      // A rebuild that failed midway left listening off: still wanted, unless he chose since.
+      if (wanted && choices === listenChoices && !listening && !micMuted) resumeListening = true;
+      throw error;
+    } finally {
+      // Her gaze follows the state events: after a rebuild, done or cut short, a fresh one lets
+      // it go, through `sendVoice` (3cfb4f). Listening back on has sent its own ("starting",
+      // then "listening" or "off"), so this never says "listening" before the models are warm.
+      if (!listening) sendVoice({ type: "state", state: "off" });
+    }
+  }
+
+  const repair: DesktopVoiceRepair = {
+    voice: {
+      rebuild: repairRebuild,
+      synthTest: () =>
+        repairCheck(async () => {
+          const backend = voiceBackend;
+          if (backend === null) throw new Error("Her voice is not built.");
+          try {
+            // Straight on the engine, never through the Speaker: never played, never sent.
+            const { samples, sampleRate } = await backend.synthesize(TEST_PHRASE, "en");
+            noteVoiceOk();
+            return { samples, sampleRate };
+          } catch (error) {
+            if (!noteOffline("voice-error", error) && !isBenignFailure(error)) {
+              markBroken("voice-error", error);
+            }
+            throw error;
+          }
+        }),
+      state: () => {
+        // Off: he turned her voice off or muted it, it rests for a game, or its model is not
+        // here and may not be fetched (or offline mode barred a file it wanted).
+        if (deps.config.value.voice.speak === "never" || voiceMuted || gameModeActive) return "off";
+        if ((voiceBackend?.modelsMissing?.().length ?? 0) > 0 || voiceOffline) return "off";
+        return voiceBroken ? "broken" : "ok";
+      },
+      lastErrorClass: () => voiceErrorClass,
+      cantFixHere: () => (voiceOffline ? VOICE_OFFLINE_NOTE : null),
+      usesGpu: expressiveGpuActive,
+      // Offered only while the expressive GPU voice is in use: that is what it drops.
+      get cpuFallback(): (() => Promise<void>) | undefined {
+        return expressiveGpuActive() ? dropGpuVoice : undefined;
+      },
+    },
+    hearing: {
+      rebuild: repairRebuild,
+      transcribe: (samples16k) =>
+        repairCheck(async () => {
+          const current = listener;
+          if (current === null) throw new Error("Her hearing is not built.");
+          try {
+            const text = await current.transcribeQueued(samples16k);
+            noteHearingOk();
+            return text;
+          } catch (error) {
+            if (!isBenignFailure(error)) markBroken("hearing-error", error);
+            throw error;
+          }
+        }),
+      state: () => {
+        // Off: the mic is muted, he has not asked her to listen, or the models are not here and
+        // may not be fetched. Listening that broke is still wanted.
+        if (micMuted || (!listening && !resumeListening) || listener === null) return "off";
+        if (listener.modelsMissing().length > 0) return "off";
+        return hearingBroken ? "broken" : "ok";
+      },
+      lastErrorClass: () => hearingErrorClass,
+    },
+    inUse: () =>
+      repairChecks > 0 ||
+      speakerPlaying ||
+      speaker?.quiet === false ||
+      // A spoken reply still being written: a rebuild in a gap would leave the rest unspoken.
+      (replyOpen && speakThisReply) ||
+      listener?.busy() === true,
+    held: heldNow,
+    speakerPaused: () => speaker?.paused === true,
+  };
 
   return {
     setListening,
@@ -3302,6 +4758,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     setExplicitPushToTalk,
     expressiveTtsStatus,
     stopSpeaking,
+    sayPracticeLine,
+    notePracticePayload,
     getUtteranceBus: () => utteranceBus,
     utteranceBus: () => utteranceBus,
     getUtteranceBusTelemetry: () => utteranceBus.getTelemetry(),
@@ -3313,6 +4771,12 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     feedAudio,
     setSpeakerPlaying,
     ackPlaybackStart,
+    playbackStopped: (at: number) => deps.hearing?.silent(at),
+    // It names his files and what he selected. Not said while she may not speak here.
+    sayReadOut: (line: string) => {
+      if (line.trim() === "" || !canSpeakHere(deps.isScreenLocked?.() === true)) return;
+      speakReadOut(line);
+    },
     playMicroFiller,
     playVoicedFiller,
     onBrainEvent,
@@ -3329,7 +4793,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     streamingCascade: () => activeStreamingCascade,
     streamingTtsTier: currentStreamingTtsTier,
     talkerReasoner: () => activeTalkerReasoner,
-    selfEchoDetector: () => selfEcho,
+    selfEchoDetector: () => selfEchoDetector,
+    sayWord,
     activeReplySignal: () => activeReplyAbort?.signal ?? null,
     delegateTalkerReasonerTool,
     lastTalkerDelegation: () => (lastTalkerAutoDelegation ? { ...lastTalkerAutoDelegation } : null),
@@ -3355,5 +4820,6 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     yieldForGame,
     resumeAfterGame,
     dispose,
+    repair,
   };
 }

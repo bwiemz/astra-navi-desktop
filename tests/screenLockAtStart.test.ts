@@ -282,11 +282,11 @@ describe("the desktop's wiring (src/main/index.ts)", () => {
 
     // The window does not exist yet when the lock is read: each page it loads is told then.
     const windowMade = src.indexOf("function createWindow(");
-    const loaded = src.indexOf('window.webContents.on("did-finish-load", () => {', windowMade);
+    const loaded = src.indexOf('created.contents.on("did-finish-load", () => {', windowMade);
     expect(windowMade).toBeGreaterThan(0);
     expect(loaded).toBeGreaterThan(windowMade);
     expect(src.slice(loaded, loaded + 200)).toContain(
-      'if (screenLocked && !window.isDestroyed()) window.webContents.send("stage:suspend", true);',
+      'if (screenLocked && !window.isDestroyed()) created.contents.send("stage:suspend", true);',
     );
 
     // A lock read at start is not new: the desktop starts no handoff for it.

@@ -137,3 +137,28 @@ describe("which tools are offered for a message", () => {
     expect(route.offered).toContain(TOOLS.sound);
   });
 });
+
+describe("save_task is offered for words that ask to save a new task (9j P6)", () => {
+  it.each([
+    'Save a new task for me called "Check then clean Downloads"',
+    "save the task",
+    "Save task Tidy",
+    "Save it as a task",
+    "save this as a task please",
+    "Make that a saved task",
+    "make it a task",
+    "新しいタスクとして保存して",
+    "保存为任务",
+  ])("offers it for: %s", async (said) => {
+    const route = await new ToolRouter(null).route(said, { available: everything });
+    expect(route.offered, said).toContain(TOOLS.saveTask);
+    expect(route.why[TOOLS.saveTask], said).toBe("words");
+  });
+
+  it("does not offer it for 'what tasks do I have'", async () => {
+    const route = await new ToolRouter(null).route("what tasks do I have", {
+      available: everything,
+    });
+    expect(route.offered).not.toContain(TOOLS.saveTask);
+  });
+});

@@ -1,5 +1,9 @@
-@import "@fontsource/m-plus-rounded-1c/latin-500.css";
-@import "@fontsource/m-plus-rounded-1c/latin-800.css";
+@import "./theme.css";
+
+/*
+  The "show me how" overlay: a cyan targeting ring around the control to use, and a
+  deep-space glass card with the step, readable over any program underneath.
+*/
 
 *,
 *::before,
@@ -17,12 +21,7 @@ body {
   height: 100%;
   overflow: hidden;
   background: transparent;
-  font-family:
-    "M PLUS Rounded 1c",
-    "Segoe UI",
-    system-ui,
-    -apple-system,
-    sans-serif;
+  font-family: var(--font-body), "Segoe UI", sans-serif;
   -webkit-font-smoothing: antialiased;
 }
 
@@ -48,18 +47,18 @@ body {
 }
 
 .coach-overlay-root[data-fallback-mode="opaque-canvas"] {
-  background: #0b1020;
+  background: var(--void);
 }
 
 .coach-highlight-ring {
   z-index: 2;
   position: fixed;
-  border-radius: 10px;
-  border: 3px solid #38bdf8;
-  background: rgba(56, 189, 248, 0.08);
+  border-radius: 8px;
+  border: 2px solid var(--holo);
+  background: rgb(98 227 255 / 8%);
   box-shadow:
-    0 0 0 2px rgba(15, 23, 42, 0.65),
-    0 0 22px rgba(56, 189, 248, 0.65);
+    0 0 0 2px rgb(3 19 31 / 65%),
+    0 0 22px rgb(98 227 255 / 65%);
   animation: coach-ring-pulse 1.8s ease-in-out infinite;
 }
 
@@ -74,11 +73,12 @@ body {
   max-width: 280px;
   padding: 2px 9px;
   border-radius: 999px;
-  background: rgba(15, 23, 42, 0.92);
-  border: 1px solid rgba(56, 189, 248, 0.65);
-  color: #e0f2fe;
-  font-size: 11px;
-  font-weight: 700;
+  background: var(--void-glass);
+  border: 1px solid var(--edge-strong);
+  color: var(--starlight);
+  font-family: var(--font-display);
+  font-size: 11.5px;
+  font-weight: 600;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -90,14 +90,15 @@ body {
   width: 380px;
   max-width: calc(100vw - 32px);
   padding: 13px 16px 12px;
-  border-radius: 14px;
-  background: rgba(11, 15, 28, 0.92);
-  border: 1px solid rgba(56, 189, 248, 0.48);
+  border-radius: 6px;
+  background: linear-gradient(180deg, rgb(98 227 255 / 8%), transparent 42%), var(--void-glass);
+  border: 1px solid var(--edge);
+  border-left: 3px solid var(--holo);
   box-shadow:
-    0 10px 30px rgba(0, 0, 0, 0.55),
-    0 1px 0 rgba(255, 255, 255, 0.08) inset;
+    var(--lift),
+    inset 0 1px 0 rgb(234 246 255 / 6%);
   backdrop-filter: blur(10px);
-  color: #f8fafc;
+  color: var(--starlight);
 }
 
 .coach-step-card[hidden] {
@@ -117,12 +118,13 @@ body {
   display: inline-block;
   padding: 2px 9px;
   border-radius: 999px;
-  background: rgba(56, 189, 248, 0.22);
-  border: 1px solid rgba(125, 211, 252, 0.45);
-  color: #bae6fd;
-  font-size: 11px;
-  font-weight: 800;
-  letter-spacing: 0.03em;
+  background: var(--holo-soft);
+  border: 1px solid var(--edge-strong);
+  color: var(--holo);
+  font-family: var(--font-display);
+  font-size: 11.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
 }
 
 .coach-window-badge {
@@ -130,8 +132,10 @@ body {
   max-width: 170px;
   padding: 2px 8px;
   border-radius: 999px;
-  background: rgba(148, 163, 184, 0.2);
-  color: #cbd5e1;
+  background: var(--hull-hi);
+  border: 1px solid var(--hull-line);
+  color: var(--nebula);
+  font-family: var(--font-display);
   font-size: 11px;
   font-weight: 600;
   white-space: nowrap;
@@ -145,42 +149,58 @@ body {
 
 .coach-step-title {
   margin: 0 0 4px;
-  font-size: 15px;
+  font-family: var(--font-display);
+  font-size: 15.5px;
   line-height: 1.3;
-  font-weight: 800;
-  color: #ffffff;
+  font-weight: 700;
+  color: var(--starlight);
 }
 
 .coach-step-instruction {
   margin: 0;
   font-size: 13px;
-  line-height: 1.4;
+  line-height: 1.45;
   font-weight: 500;
-  color: #e2e8f0;
+  color: var(--starlight);
   overflow-wrap: anywhere;
 }
 
 .coach-reanchor-note {
   margin: 8px 0 0;
   padding: 6px 9px;
-  border-radius: 8px;
-  background: rgba(245, 158, 11, 0.16);
-  border: 1px solid rgba(251, 191, 36, 0.45);
-  color: #fde68a;
+  border-radius: 6px;
+  background: var(--beacon-soft);
+  border: 1px solid rgb(255 194 102 / 45%);
+  border-left: 3px solid var(--beacon);
+  color: var(--starlight);
   font-size: 11.5px;
-  font-weight: 600;
+  font-weight: 800;
 }
 
 .coach-reanchor-note[hidden] {
   display: none;
 }
 
+.coach-practice-say {
+  margin: 8px 0 0;
+  font-size: 13px;
+  line-height: 1.45;
+  font-weight: 600;
+  color: var(--holo);
+  overflow-wrap: anywhere;
+}
+
+.coach-practice-say[hidden],
+.coach-voice-hints[hidden] {
+  display: none;
+}
+
 .coach-voice-hints {
   margin-top: 8px;
   padding-top: 6px;
-  border-top: 1px solid rgba(148, 163, 184, 0.2);
+  border-top: 1px solid var(--hull-line);
   font-size: 11px;
-  color: #94a3b8;
+  color: var(--nebula);
 }
 
 .sr-only {
@@ -199,12 +219,18 @@ body {
   0%,
   100% {
     box-shadow:
-      0 0 0 2px rgba(15, 23, 42, 0.65),
-      0 0 18px rgba(56, 189, 248, 0.55);
+      0 0 0 2px rgb(3 19 31 / 65%),
+      0 0 18px rgb(98 227 255 / 55%);
   }
   50% {
     box-shadow:
-      0 0 0 3px rgba(15, 23, 42, 0.7),
-      0 0 28px rgba(125, 211, 252, 0.9);
+      0 0 0 3px rgb(3 19 31 / 70%),
+      0 0 28px rgb(142 235 255 / 90%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .coach-highlight-ring {
+    animation: none;
   }
 }

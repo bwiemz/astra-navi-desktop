@@ -49,6 +49,29 @@ const missionControl: MissionControlBridge = {
   verifyPolicies: () => ipcRenderer.invoke("mc:policy-verify") as Promise<PolicyConflictGraph>,
   inspectReplay: (bundlePath?: string) =>
     ipcRenderer.invoke("mc:replay-inspect", bundlePath) as Promise<ReplayInspectResult>,
+  retryBrainServer: () =>
+    ipcRenderer.invoke("mc:brain-server-retry") as Promise<{ ok: boolean; message: string }>,
+  applyCodeFix: (jobId: string, digest: string) =>
+    ipcRenderer.invoke("mc:code-fix-apply", { jobId, digest }) as Promise<{
+      ok: boolean;
+      message: string;
+    }>,
+  undoCodeFix: (jobId: string) =>
+    ipcRenderer.invoke("mc:code-fix-undo", { jobId }) as Promise<{ ok: boolean; message: string }>,
+  discardCodeFix: (jobId: string) =>
+    ipcRenderer.invoke("mc:code-fix-discard", { jobId }) as Promise<{
+      ok: boolean;
+      message: string;
+    }>,
+  stopCodeFix: (jobId: string) =>
+    ipcRenderer.invoke("mc:code-fix-stop", { jobId }) as Promise<{ ok: boolean; message: string }>,
+  tryCodeFixAgain: (jobId: string) =>
+    ipcRenderer.invoke("mc:code-fix-try-again", { jobId }) as Promise<{
+      ok: boolean;
+      message: string;
+    }>,
+  restartAfterCodeFix: () =>
+    ipcRenderer.invoke("mc:code-fix-restart") as Promise<{ ok: boolean; message: string }>,
 };
 
 const studioTools: StudioToolsBridge = {
@@ -118,6 +141,11 @@ const workbench: WorkbenchBridge = {
     };
     ipcRenderer.on("workbench:select-tab", listener);
     return () => ipcRenderer.off("workbench:select-tab", listener);
+  },
+  onRepairsChanged: (cb: () => void) => {
+    const listener = (): void => cb();
+    ipcRenderer.on("workbench:repairs-changed", listener);
+    return () => ipcRenderer.off("workbench:repairs-changed", listener);
   },
 };
 

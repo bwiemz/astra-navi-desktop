@@ -151,6 +151,9 @@ export const FORBIDDEN_BUNDLE_FIELDS = [
   "open_loops",
   "scrapbook",
   "sharedScrapbook",
+  // C1 shared stories: his words and the errors they were about, sealed in stories.enc.
+  "stories",
+  "stories.enc",
   // Passive episodes & episodic graph / context pulse (strictly local-only).
   "passiveEpisodes",
   "passive_episodes",
@@ -163,6 +166,9 @@ export const FORBIDDEN_BUNDLE_FIELDS = [
   "staticBio",
   "tonePreferences",
   "displayPreferences",
+  // Phase 9 E1 practice lessons and their attempts (sealed at rest, never exported in diagnostics).
+  "lessons",
+  "lessons.enc",
   // T-3 WASM KV/WS tokens, O-1 IDE bridge tokens, T-6b publisher keys & dev pins, R-5 Tailscale/mesh identifiers.
   "wasmKv",
   "wasmPluginKv",

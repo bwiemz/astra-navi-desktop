@@ -59,7 +59,7 @@ describe("Memory ownership: pin, correct, forget, and provenance ('why do you re
 
     const snapText = store.snapshot();
     expect(snapText).toContain("Blue Heron 42");
-    expect(snapText).toContain("(fact, pinned)");
+    expect(snapText).toContain("(fact, you told me, pinned)");
 
     // Correcting text & points updates source to user-edited while keeping provenance explainable.
     const updated = await store.update(pinnedFact.id, "Backup encryption hint is Silver Heron 99.");

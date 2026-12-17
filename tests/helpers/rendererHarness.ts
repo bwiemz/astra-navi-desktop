@@ -37,6 +37,7 @@ import type {
   Presence,
   WebcamPresenceStatus,
 } from "../../src/shared/ipc.ts";
+import type { StageCropState } from "../../src/shared/stageCrop.ts";
 import type { WorkbenchTab } from "../../src/shared/workbench.ts";
 import {
   electronBus,
@@ -746,6 +747,25 @@ async function loadPage(
     }
   };
 
+  /**
+   * A click as his own hand makes it. happy-dom has no `isTrusted`, so the click is marked trusted
+   * as it reaches the element, before the page's listeners, the way Chromium marks a real press.
+   * Page code cannot do this in Chromium, where `isTrusted` is an unforgeable own property of every
+   * event, so the Repair log card's check that a press came from him (R65) holds there.
+   */
+  const clickByHand = (element: HTMLElement): void => {
+    const mark = (event: object): void => {
+      Object.defineProperty(event, "isTrusted", { value: true });
+    };
+    element.addEventListener("click", mark, { capture: true });
+    try {
+      element.click();
+    } finally {
+      // happy-dom's removeEventListener finds a capturing listener without being told.
+      element.removeEventListener("click", mark);
+    }
+  };
+
   const settle = async (ms = 20_000): Promise<void> => {
     const deadline = Date.now() + ms;
     let quietTurns = 0;
@@ -809,7 +829,7 @@ async function loadPage(
     click: (target) => {
       const element = find(target);
       usable(element, "click");
-      element.click();
+      clickByHand(element);
     },
     fill: (target, text) => {
       const element = find(target) as HTMLInputElement;
@@ -825,7 +845,7 @@ async function loadPage(
       if (element.type !== "checkbox") throw new Error(`${describe(element)} is not a checkbox.`);
       if (element.checked === on) return;
       usable(element, "switch");
-      element.click();
+      clickByHand(element);
     },
     choose: (target, value) => {
       const element = find(target) as HTMLSelectElement;
@@ -1357,6 +1377,13 @@ export interface CompanionPageOptions {
     "getCursorPosition" | "getWindowAt" | "getElementAtPoint"
   >;
   /**
+   * The part of her fixed page that her window shows, as `src/main/index.ts` puts it in every
+   * `AppState` (Linux crop mode). Unset, `AppState` carries none, as before crop mode.
+   */
+  stageCrop?: StageCropState;
+  /** Her window keeps one size (`AppState.fixedSize`), as on Wayland without the KWin helper. */
+  fixedSize?: boolean;
+  /**
    * The opt-in spoken auto-answer (`voice.talkerReasoner`): a set graphics card, so whether it
    * may run does not depend on the card of the computer running the test, and what runs its
    * tools.
@@ -1389,6 +1416,8 @@ export interface CompanionPage extends RendererPage {
   pushActiveWindowDirection(dir: ActiveWindowDirection | null): void;
   /** Pushes purely geometric Window Perching telemetry into the companion window. */
   pushPerchTelemetry(telemetry: PerchTelemetry): void;
+  /** Sends `stage:crop`, as main does after a crop change; later `AppState`s carry it too. */
+  pushStageCrop(state: StageCropState): void;
   /** Her settings as they are kept on disk now: see `settingsOnDisk`. */
   savedConfig(): Promise<Record<string, unknown>>;
 }
@@ -1490,6 +1519,7 @@ export async function openCompanionPage(
     let voice: VoiceController | null = null;
     let typedTaken = 0;
     let clickThrough = false;
+    let stageCrop = options.stageCrop;
     const sendToWindow = (channel: string, payload?: unknown): void => {
       if (browserWindow && !browserWindow.isDestroyed()) {
         browserWindow.webContents.send(channel, payload);
@@ -1535,15 +1565,17 @@ export async function openCompanionPage(
         notice: UNOFFICIAL_NOTICE,
         showNotice,
         autoListen: config.value.voice.alwaysListening,
-        fixedSize: false,
+        fixedSize: options.fixedSize ?? false,
         windowMode: config.value.windowMode,
         lowPowerStage: config.value.lowPowerStage,
+        stageFullFrameRate: config.value.stageFullFrameRate,
         webcamPresence: config.value.webcamPresence,
         hologramMode: config.value.hologramMode,
         windowPerching: config.value.windowPerching,
         liveSubtitles: config.value.liveSubtitles.enabled,
         clickThrough,
         inferenceBackend: daemon.getEffectiveInferenceLocality(),
+        ...(stageCrop !== undefined ? { stageCrop } : {}),
       };
     }
     const webcamStatuses: WebcamPresenceStatus[] = [];
@@ -1569,6 +1601,7 @@ export async function openCompanionPage(
         ...(overrides?.contextTainted !== undefined
           ? { contextTainted: overrides.contextTainted }
           : {}),
+        ...(overrides?.attached !== undefined ? { attached: overrides.attached } : {}),
         webcamPausedReason: basePausedReason,
         activeJobs: overrides?.activeJobs ?? activeJobs,
         senses: {
@@ -1705,6 +1738,10 @@ export async function openCompanionPage(
           sendToWindow("stage:active-window-dir", dir),
         pushPerchTelemetry: (telemetry: PerchTelemetry) =>
           sendToWindow("stage:perch-telemetry", telemetry),
+        pushStageCrop: (state: StageCropState) => {
+          stageCrop = state;
+          sendToWindow("stage:crop", state);
+        },
         savedConfig: () => settingsOnDisk(dataDir, daemon),
       };
     });

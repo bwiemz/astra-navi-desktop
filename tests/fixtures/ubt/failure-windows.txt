@@ -1,0 +1,7 @@
+Log started at 11/20/2026 22:40:10 (2026-11-21T03:40:10Z)
+Command line: C:\UE\UE_5.8\Engine\Binaries\DotNET\UnrealBuildTool\UnrealBuildTool.dll OrbitEditor Win64 Development -Project="C:\Users\user\Documents\Unreal Projects\Orbit\Orbit.uproject" -WaitMutex -FromMsBuild
+Building UnrealEditor - OrbitEditor - Win64 - Development
+[1/2] Compile [x64] Foo.cpp
+C:\Users\user\Documents\Unreal Projects\Orbit\Source\Orbit\Foo.cpp(12): error C2065: 'Bar': undeclared identifier
+Result: Failed (OtherCompilationError)
+Total execution time: 12.31 seconds

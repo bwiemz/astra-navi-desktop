@@ -926,9 +926,15 @@ describe("ProjectWatchLedger & Multi-Project/Per-Target Unreal Build Mastery (PR
       [],
     );
 
-    // Verify preload & settingsIpc expose all 6 `settings:project-watch-*` channels and guard windows & locks.
+    // Verify preload & settings IPC expose all 6 `settings:project-watch-*` channels and guard windows & locks.
+    // The handlers live in their own module, which settingsIpc registers.
     const preloadSrc = readFileSync(join(process.cwd(), "src/preload/settings.ts"), "utf8");
     const settingsIpcSrc = readFileSync(join(process.cwd(), "src/main/settingsIpc.ts"), "utf8");
+    const projectWatchIpcSrc = readFileSync(
+      join(process.cwd(), "src/main/settingsHandlers/projectWatchIpc.ts"),
+      "utf8",
+    );
+    expect(settingsIpcSrc).toContain("registerProjectWatchIpc(");
     const memoryUiSrc = readFileSync(
       join(process.cwd(), "src/renderer/src/settings/memory.ts"),
       "utf8",
@@ -942,7 +948,7 @@ describe("ProjectWatchLedger & Multi-Project/Per-Target Unreal Build Mastery (PR
       "settings:project-watch-forget",
     ]) {
       expect(preloadSrc).toContain(channel);
-      expect(settingsIpcSrc).toContain(channel);
+      expect(projectWatchIpcSrc).toContain(channel);
     }
     expect(memoryUiSrc).toContain("project-watch-section");
     expect(memoryUiSrc).toContain("renderProjectWatchSection");

@@ -279,6 +279,7 @@ export class ReceiptBoundUtteranceBus {
   private readonly nowMs: () => number;
   private readonly turns = new Map<string, TurnBusState>();
   private activeTurnId: string | null = null;
+  private pausingBargeIn = false;
   private readonly sentinelHookId: string;
 
   private totalChunksSubmitted = 0;
@@ -306,8 +307,10 @@ export class ReceiptBoundUtteranceBus {
       if (targetTurn) {
         const st = this.turns.get(targetTurn);
         if (st) {
-          st.aborted = true;
-          st.abortGeneration = generation;
+          if (!this.pausingBargeIn) {
+            st.aborted = true;
+            st.abortGeneration = generation;
+          }
           st.queuedChunks.length = 0;
         }
       }
@@ -740,7 +743,11 @@ export class ReceiptBoundUtteranceBus {
    * Instant reflexive barge-in wired to `Tier1SentinelPlane.triggerReflexiveAbort` +
    * `scrubAudioRingBuffer` (`< 100 ms`, `0` residual non-zero audio bytes).
    */
-  bargeIn(turnId?: string, reason = "user_barge_in"): UtteranceBusBargeInResult {
+  bargeIn(
+    turnId?: string,
+    reason = "user_barge_in",
+    options?: { readonly preserveTurnForPause?: boolean },
+  ): UtteranceBusBargeInResult {
     const t0 = this.nowMs();
     this.totalBargeInAttempts += 1;
 
@@ -749,17 +756,26 @@ export class ReceiptBoundUtteranceBus {
 
     if (targetTurnId) {
       const st = this.ensureTurn(targetTurnId);
-      st.aborted = true;
       droppedQueuedChunks = st.queuedChunks.length;
       st.queuedChunks.length = 0;
-      if (this.activeTurnId === targetTurnId) {
-        this.activeTurnId = null;
+      if (options?.preserveTurnForPause !== true) {
+        st.aborted = true;
+        if (this.activeTurnId === targetTurnId) {
+          this.activeTurnId = null;
+        }
       }
     }
 
-    const sentinelAbortReceipt = this.sentinel.triggerReflexiveAbort(reason, {
-      scrubAudio: true,
-    });
+    const prevPausing = this.pausingBargeIn;
+    this.pausingBargeIn = options?.preserveTurnForPause === true;
+    let sentinelAbortReceipt: ReflexiveAbortReceipt;
+    try {
+      sentinelAbortReceipt = this.sentinel.triggerReflexiveAbort(reason, {
+        scrubAudio: true,
+      });
+    } finally {
+      this.pausingBargeIn = prevPausing;
+    }
     const audioScrubReceipt =
       sentinelAbortReceipt.audioScrubReceipt ?? this.sentinel.scrubAudioRingBuffer(`barge:${reason}`);
 
@@ -790,8 +806,12 @@ export class ReceiptBoundUtteranceBus {
   }
 
   /** Alias for `bargeIn(turnId, reason)` triggering reflexive SentinelPlane abort & audio scrub. */
-  triggerBargeIn(turnId?: string, reason = "user_barge_in"): UtteranceBusBargeInResult {
-    return this.bargeIn(turnId, reason);
+  triggerBargeIn(
+    turnId?: string,
+    reason = "user_barge_in",
+    options?: { readonly preserveTurnForPause?: boolean },
+  ): UtteranceBusBargeInResult {
+    return this.bargeIn(turnId, reason, options);
   }
 
   /** Returns all registered receipts for `turnId`. */

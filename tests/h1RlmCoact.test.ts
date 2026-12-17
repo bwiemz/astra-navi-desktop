@@ -776,6 +776,7 @@ describe("H1.3b CoAct-1 Code-First Router, bBoN Consensus & Live Post-Action Ser
       sendChat: async () => ({ reply: "" }),
       sequenceGuard: new ToolSequenceGuard(),
       syncingRecoveryIds: new Set(),
+      getAgentQueue: () => null,
     });
     const rpc = handlers.buildRpcHandlers();
     const rpcCtx = { clientId: "test", role: "desktop" } as never;

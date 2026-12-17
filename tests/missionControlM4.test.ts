@@ -296,6 +296,23 @@ describe("Mission Control M4 IPC & Dashboard Panels", () => {
     expect(pauseBtn).toBeDefined();
     pauseBtn?.listeners.get("click")?.forEach((fn) => fn({}));
     expect(pausedIds).toEqual(["q1"]);
+    expect(queueRoot.findAll((el) => el.className === "card-title")[0]?.textContent).toBe(
+      "Background jobs",
+    );
+    const formRoot = new FakeElement("div");
+    renderAgentQueuePanel(formRoot, [], {
+      onPause: async () => undefined,
+      onResume: async () => undefined,
+      onCancel: async () => undefined,
+      onEnqueue: async () => undefined,
+    });
+    const jobInput = formRoot.findAll((el) => el.tagName === "input" && el.type === "text")[0];
+    expect(jobInput?.placeholder).toBe("New background job...");
+    expect(jobInput?.attributes.get("aria-label")).toBe("New background job title");
+    expect(formRoot.findAll((el) => el.tagName === "button")[0]?.textContent).toBe("Add job");
+    expect(
+      formRoot.findAll((el) => el.attributes.get("aria-label") === "Job priority"),
+    ).toHaveLength(1);
 
     const wsRoot = new FakeElement("div");
     const sentInputs: unknown[] = [];
@@ -668,13 +685,13 @@ describe("Mission Control M4 IPC & Dashboard Panels", () => {
       createMissionControlIpc,
     } = await import("../src/main/missionControlIpc.ts");
 
-    const taskCalls: Array<{ task: string; jobId: string }> = [];
+    const taskCalls: Array<{ task: string; jobId: string; words: string }> = [];
     attachMissionControlRuntime({
       workspaces,
       agentQueue,
       workflows: null,
-      runTask: async (task, _signal, jobId) => {
-        taskCalls.push({ task, jobId });
+      runTask: async (task, _signal, jobId, _onOutsideText, words) => {
+        taskCalls.push({ task, jobId, words });
         if (task === "fail-me") throw new Error("Simulated task failure");
         return `completed:${task}`;
       },
@@ -747,9 +764,10 @@ describe("Mission Control M4 IPC & Dashboard Panels", () => {
     expect(okJob?.output).toBe("completed:summarize repo");
     expect(failJob?.state).toBe("failed");
     expect(failJob?.error).toContain("Simulated task failure");
+    // No window control sends a task here, so nothing vouches that he typed it (G13 C5).
     expect(taskCalls).toEqual([
-      { task: "summarize repo", jobId: "q-task-ok" },
-      { task: "fail-me", jobId: "q-task-fail" },
+      { task: "summarize repo", jobId: "q-task-ok", words: "not-his" },
+      { task: "fail-me", jobId: "q-task-fail", words: "not-his" },
     ]);
 
     // 3. req.task without runTask fails closed without enqueueing a stuck placeholder

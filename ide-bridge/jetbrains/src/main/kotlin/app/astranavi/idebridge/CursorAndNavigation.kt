@@ -176,6 +176,17 @@ object CursorAndNavigation {
                 ?.take(MAX_SELECTION_CHARS)
                 .orEmpty()
             val word = extractWordAtOffset(document, offset)
+            // Logical positions are 0-based; the wire is 1-based, as for line and column above.
+            // Offsets, not the selection model's VisualPosition (wrong under folding or soft wrap).
+            // With no selection both offsets are the caret's, which is the empty range.
+            val selStart = currentEditor.offsetToLogicalPosition(
+                currentEditor.selectionModel.selectionStart.coerceIn(0, document.textLength)
+            )
+            val selEnd = currentEditor.offsetToLogicalPosition(
+                currentEditor.selectionModel.selectionEnd.coerceIn(0, document.textLength)
+            )
+            val documentVersion = document.modificationStamp.coerceAtLeast(0L)
+            val dirty = FileDocumentManager.getInstance().isDocumentUnsaved(document)
 
             val psiFile = PsiDocumentManager.getInstance(project).getPsiFile(document)
             val languageId = resolveLanguageId(psiFile, vFile)
@@ -199,6 +210,14 @@ object CursorAndNavigation {
                     add("enclosingSymbol", JsonNull.INSTANCE)
                 }
                 addProperty("active", active)
+                add("selectionRange", JsonObject().apply {
+                    addProperty("startLine", selStart.line + 1)
+                    addProperty("startColumn", selStart.column + 1)
+                    addProperty("endLine", selEnd.line + 1)
+                    addProperty("endColumn", selEnd.column + 1)
+                })
+                addProperty("documentVersion", documentVersion)
+                addProperty("dirty", dirty)
             }
         }
     }

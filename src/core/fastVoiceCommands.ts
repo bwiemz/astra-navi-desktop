@@ -4,8 +4,10 @@ import { dirname } from "node:path";
 import { performance } from "node:perf_hooks";
 import { z } from "zod";
 import { listApps, openApp, rankApps, type DesktopApp } from "./apps.ts";
+import type { BuildWatchSupervisor } from "./buildWatchSupervisor.ts";
 import { writeFileDurably } from "./durableFile.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
+import type { FastFollowUps, FollowUpReading } from "./fastFollowUps.ts";
 import type { GameWatch } from "./gameWatch.ts";
 import type {
   MissionInboxActionContext,
@@ -16,6 +18,7 @@ import type {
 } from "./missionInbox.ts";
 import { TOOLS, toolVerdict, type PolicyContext } from "./permissions.ts";
 import { SealedDocument } from "./sealedFile.ts";
+import type { StandingOrders } from "./standingOrders.ts";
 import { floatToPcm16le } from "./voice/pcm16.ts";
 
 /**
@@ -32,7 +35,32 @@ import { floatToPcm16le } from "./voice/pcm16.ts";
  */
 
 export type FastVoiceCommandKind =
-  "timer" | "mute" | "stop" | "undo" | "app_launch" | "task_status" | "hands_off";
+  | "timer"
+  | "mute"
+  | "stop"
+  | "undo"
+  | "app_launch"
+  | "task_status"
+  | "hands_off"
+  | "watch"
+  | "mark_selection"
+  | "forget_marks"
+  | "reanchor_marks";
+
+/** One of his two marks ("these two", 8A). */
+export type MarkLabel = "A" | "B";
+
+/**
+ * His marks as the desktop holds them for her voice ("these two", 8A). Each call goes to her
+ * daemon; `forget` and `reanchor` answer with the line she says.
+ */
+export interface FastVoiceMarks {
+  /** Takes a mark (the next free label when null). Her line about it comes with the marks, as a read-out. */
+  capture(label: MarkLabel | null): Promise<void>;
+  forget(which: MarkLabel | "both"): Promise<string>;
+  /** Moves a stale mark to where it is now; "yes" alone never reaches this. */
+  reanchor(which: MarkLabel | "both"): Promise<string>;
+}
 
 /**
  * Canonical ownership boundary between desktop-local hardware/UI controls and daemon-owned
@@ -150,6 +178,35 @@ export function classifyVoiceCommandOwnership(
           allowedWhenScreenLocked: cmd.enabled === true,
           canonicalCommand: cmd.enabled ? "handsOff.on" : "handsOff.off",
         };
+      case "watch":
+        // Both name her projects, so neither is said on a locked screen.
+        return {
+          owner: "daemon_service",
+          mutating: cmd.subcommand === "cancel",
+          requiresDesktopLocalHook: false,
+          allowedWhenScreenLocked: false,
+          canonicalCommand: `watch.${cmd.subcommand}`,
+        };
+      case "mark_selection":
+      case "reanchor_marks":
+        // Both read his screen or his files: never on a locked screen, and never on words that
+        // may be her own read-out. The desktop runs them, since it holds his clipboard.
+        return {
+          owner: "daemon_service",
+          mutating: true,
+          requiresDesktopLocalHook: true,
+          allowedWhenScreenLocked: false,
+          canonicalCommand: cmd.kind === "mark_selection" ? "marks.capture" : "marks.reanchor",
+        };
+      case "forget_marks":
+        // Makes her hold less, so it works on a locked screen and over her read-out.
+        return {
+          owner: "daemon_service",
+          mutating: true,
+          requiresDesktopLocalHook: true,
+          allowedWhenScreenLocked: true,
+          canonicalCommand: "marks.forget",
+        };
     }
   }
 
@@ -228,6 +285,7 @@ export function classifyVoiceCommandOwnership(
     lower === "timer.status" ||
     lower === "timer.list" ||
     lower === "timer.clarify" ||
+    lower === "watch.list" ||
     lower === "task_status"
   ) {
     return {
@@ -336,7 +394,14 @@ export type ParsedFastVoiceCommand =
   | { kind: "undo" }
   | { kind: "app_launch"; query: string }
   | { kind: "task_status"; variant: "where_were_we" | "status" }
-  | { kind: "hands_off"; enabled: boolean };
+  | { kind: "hands_off"; enabled: boolean }
+  | { kind: "watch"; subcommand: "list" }
+  /** `target`: the project or order named, or null for "whichever she is watching". */
+  | { kind: "watch"; subcommand: "cancel"; target: string | null }
+  /** "mark this" (`label` null: the next free one), "mark this as A". */
+  | { kind: "mark_selection"; label: MarkLabel | null }
+  | { kind: "forget_marks"; which: MarkLabel | "both" }
+  | { kind: "reanchor_marks"; which: MarkLabel | "both" };
 
 export interface FastVoiceCommandContext {
   /** High-resolution timestamp (ms, e.g. `performance.now()`) when end-of-sentence fired. */
@@ -349,6 +414,11 @@ export interface FastVoiceCommandContext {
   deviceName?: string;
   /** Durable active timer manager. */
   timers?: FastVoiceTimerManager | null;
+  /**
+   * The short-lived memory of her last fast timer action. With it, a bare "make that fifteen"
+   * changes that timer by its id; every matched command updates it (see `FastFollowUps`).
+   */
+  followUps?: FastFollowUps | null;
   /** Unified Mission Inbox shared across desktop, CLI, and phone. */
   missionInbox?: MissionInboxStore | null;
   /**
@@ -369,6 +439,12 @@ export interface FastVoiceCommandContext {
    * refused (see `forbiddenWhileLocked`).
    */
   isScreenLocked?: () => boolean;
+  /**
+   * The utterance may be the tail of her own read-out heard back by the mic, so its words are not
+   * his. Only a command that `actsOverReadOut` still runs; any other reads as nothing, and the
+   * follow-up memory is neither read nor changed.
+   */
+  overReadOut?: boolean;
   /** Toggles hands-off mode on the owning service (and local kill-switches when present). */
   setHandsOff?: (enabled: boolean) => Promise<unknown> | unknown;
   /** Toggles mic/voice/all mute state. */
@@ -389,6 +465,12 @@ export interface FastVoiceCommandContext {
   ) =>
     | Promise<{ decision: "allow" | "ask" | "refuse"; reason?: string }>
     | { decision: "allow" | "ask" | "refuse"; reason?: string };
+  /** The build-watch supervisor, for "what are you watching?" and "stop watching". */
+  buildWatch?: Pick<BuildWatchSupervisor, "list" | "describe" | "cancel"> | null;
+  /** Her standing orders, which "stop watching" can also end. */
+  standingOrders?: Pick<StandingOrders, "list" | "cancel"> | null;
+  /** His marks ("these two", 8A): only the desktop at his PC has them. */
+  marks?: FastVoiceMarks | null;
   /** Synchronous sink receiving the immediate pre-rendered PCM16 earcon audio frame. */
   onAudioFrame?: (frame: FastVoiceAudioFrame) => void;
   /** Non-blocking short-phrase TTS dispatch triggered right after the instant earcon. */
@@ -407,12 +489,44 @@ export type FastVoiceTimerPlan =
   /** `remainingMs`: time left on the timer once `addMs` is added. */
   | { action: "extend"; timerId: string; label: string; addMs: number; remainingMs: number }
   | { action: "replace"; timerId: string; label: string; durationMs: number }
+  /**
+   * A bare edit just after an extend: `addMs` is added instead of `oldAddMs`, counted from the
+   * expiry before that extend, leaving `remainingMs`. `sharedUnit`: the unit both amounts were
+   * said in, or null when they differ (the old amount is then said in full words).
+   */
+  | {
+      action: "amend_extend";
+      timerId: string;
+      label: string;
+      oldAddMs: number;
+      addMs: number;
+      remainingMs: number;
+      sharedUnit: TimerUnit | null;
+    }
   | { action: "cancel"; timerIds: string[]; labels: string[]; all: boolean }
   | { action: "status"; labelQuery: string | null }
   | { action: "ask"; reply: string; candidateIds: string[] }
   | { action: "decline"; reply: string }
+  /** "Neither" to her "which one?": say `reply` and change nothing, which is what he asked. */
+  | { action: "leave"; reply: string }
   | { action: "unavailable" }
   | { action: "fall_through" };
+
+/** A build watch or standing order her "Which one: …?" named after "stop watching". */
+export interface WatchCandidate {
+  id: string;
+  name: string;
+  type: "build" | "order";
+}
+
+/**
+ * His answer to her "Which one: …?": stop one watch by its id, ask again among the few a name
+ * fits, or leave them all as they are.
+ */
+export type WatchAnswer =
+  | { action: "stop"; candidate: WatchCandidate }
+  | { action: "ask"; candidates: WatchCandidate[] }
+  | { action: "leave" };
 
 export type FastVoiceCommandResult =
   | { matched: false }
@@ -433,6 +547,8 @@ export type FastVoiceCommandResult =
       cancelledTimers?: ActiveVoiceTimer[];
       activeTimers?: ActiveVoiceTimer[];
       timerPlan?: FastVoiceTimerPlan;
+      /** The watches her "Which one: …?" named, in the order she named them. */
+      watchCandidates?: WatchCandidate[];
       /** True when the reply is a question and nothing was changed. */
       needsClarification?: boolean;
       muted?: { muted: boolean; target: "mic" | "voice" | "all" };
@@ -577,9 +693,9 @@ function labelContainsWords(label: string, name: string): boolean {
 
 /**
  * The timers a spoken name means: an exact name first, else those whose name contains its words
- * as whole words. Status, cancel and edits all match names this one way.
+ * as whole words. Status, cancel, edits and answers to "which one?" all match names this one way.
  */
-function timersNamed(active: readonly ActiveVoiceTimer[], name: string): ActiveVoiceTimer[] {
+export function timersNamed<T extends { label: string }>(active: readonly T[], name: string): T[] {
   const needle = name.trim().toLowerCase();
   if (!needle) return [...active];
   const exact = active.filter((t) => t.label.toLowerCase() === needle);
@@ -937,7 +1053,7 @@ function joinSpoken(items: readonly string[]): string {
 // two timers. What does not read cleanly is asked about (with no effects) or left to the
 // conversation path, rather than turned into a wrong timer.
 
-type TimerUnit = "h" | "m" | "s";
+export type TimerUnit = "h" | "m" | "s";
 
 const TIMER_UNIT_MS: Readonly<Record<TimerUnit, number>> = { h: 3_600_000, m: 60_000, s: 1_000 };
 const TIMER_UNIT_RANK: Readonly<Record<TimerUnit, number>> = { h: 3, m: 2, s: 1 };
@@ -1625,7 +1741,7 @@ function clarifyTimer(reason: FastVoiceTimerClarifyReason, reply: string): Parse
   return { kind: "timer", subcommand: "clarify", reason, reply };
 }
 
-const UNCLEAR_CORRECTION_REPLY =
+export const UNCLEAR_CORRECTION_REPLY =
   "I couldn't tell which time you meant, so I didn't change anything. Please say it again.";
 
 function unclearSplitReply(heard: readonly number[]): string {
@@ -1661,6 +1777,58 @@ function bareTimeFrom(amount: number, reference: TimerReference): number | null 
   const ms = amount * TIMER_UNIT_MS[reference.unit];
   const ratio = ms / reference.ms;
   return ratio >= 0.1 && ratio <= 10 ? ms : null;
+}
+
+/** "five more", "5 minutes extra": time added, not a new length. */
+const TIMER_MORE_WORDS: ReadonlySet<string> = new Set(["more", "extra"]);
+
+/** The unit a time was said in, or null when it is not a whole number of it ("a minute and a half"). */
+function wholeUnitOf(ms: number, unit: TimerUnit | null): TimerUnit | null {
+  return unit !== null && Number.isInteger(ms / TIMER_UNIT_MS[unit]) ? unit : null;
+}
+
+/**
+ * Reads `text` as nothing but a time value: a time ("15 minutes", used as said), a bare number
+ * ("fifteen", in the unit of `reference`; see `bareTimeFrom`), either one with "more" ("five
+ * more", "5 more minutes"). `unit` is the unit it was said in, or null when mixed. Null when the
+ * text is anything else; `{ unclear: true }` for a bare number that cannot be placed.
+ */
+export function readTimeValue(
+  text: string,
+  reference?: { ms: number; unit: TimerUnit | null },
+): { ms: number; unit: TimerUnit | null; more: boolean } | { unclear: true } | null {
+  const tokens = tokenizeTimerText(text);
+  while (tokens.at(-1)?.punct) tokens.pop();
+  if (tokens.length === 0) return null;
+  const time = readTimerDuration(tokens, 0);
+  if (time) {
+    const trailingMore = !time.more && TIMER_MORE_WORDS.has(lowAt(tokens, time.end));
+    if (time.end + (trailingMore ? 1 : 0) !== tokens.length) return null;
+    return {
+      ms: Math.round(time.ms),
+      unit: wholeUnitOf(time.ms, time.unit),
+      more: time.more || trailingMore,
+    };
+  }
+  const bare = readBareAmount(tokens, 0);
+  if (!bare) return null;
+  const more = TIMER_MORE_WORDS.has(lowAt(tokens, bare.end));
+  if (bare.end + (more ? 1 : 0) !== tokens.length) return null;
+  const ms = reference ? bareTimeFrom(bare.amount, reference) : null;
+  if (ms === null || !reference) return { unclear: true };
+  return { ms: Math.round(ms), unit: reference.unit, more };
+}
+
+/**
+ * The unit of the one time said in `text`, kept for a later bare number. Null when it says no
+ * time, more than one (a corrected time counts as another), or a mixed one.
+ */
+export function spokenTimeUnit(text: string): TimerUnit | null {
+  const times = scanTimerItems(tokenizeTimerText(text), false).filter(
+    (item) => item.kind === "time" || item.kind === "bare",
+  );
+  const [only] = times;
+  return times.length === 1 && only?.kind === "time" ? wholeUnitOf(only.ms, only.unit) : null;
 }
 
 type TimerSegmentReading =
@@ -1769,9 +1937,9 @@ function statedTimerCount(tokens: readonly TimerToken[]): number | null {
   return null;
 }
 
-const TIMER_RANGE_WORDS = "Timers can run from 1 second to 24 hours";
+export const TIMER_RANGE_WORDS = "Timers can run from 1 second to 24 hours";
 
-function timerInRange(ms: number): boolean {
+export function timerInRange(ms: number): boolean {
   return ms >= MIN_TIMER_DURATION_MS && ms <= MAX_TIMER_DURATION_MS;
 }
 
@@ -1944,8 +2112,13 @@ type TimerCommand = Extract<ParsedFastVoiceCommand, { kind: "timer" }>;
 const NO_TIMER_RUNNING = "No timer is running.";
 const TIMERS_UNAVAILABLE = "Timers are not active right now.";
 
-function timerName(label: string): string {
+export function timerName(label: string): string {
   return label === "timer" ? "the timer" : `the ${label} timer`;
+}
+
+/** The refusal of an extend that would leave more than 24 hours on the timer. */
+export function extendTooLongReply(label: string): string {
+  return `Timers can't run longer than 24 hours, so I left ${timerName(label)} as it was.`;
 }
 
 function describeTimerSpecs(specs: readonly FastVoiceTimerSpec[]): string {
@@ -1957,7 +2130,10 @@ function describeTimerSpecs(specs: readonly FastVoiceTimerSpec[]): string {
   );
 }
 
-function whichTimerQuestion(
+/** How many timers "which one?" names; past it she says "N more". */
+export const TIMERS_NAMED_IN_QUESTION = 4;
+
+export function whichTimerQuestion(
   candidates: readonly ActiveVoiceTimer[],
   timers: FastVoiceTimerManager,
 ): string {
@@ -1966,14 +2142,16 @@ function whichTimerQuestion(
     const key = t.label.toLowerCase();
     labelCounts.set(key, (labelCounts.get(key) ?? 0) + 1);
   }
-  const shown = candidates.slice(0, 4).map((t) => {
+  const shown = candidates.slice(0, TIMERS_NAMED_IN_QUESTION).map((t) => {
     const left = formatDurationWords(timers.remainingMsOf(t));
     if (t.label === "timer") return `one with ${left} left`;
     return (labelCounts.get(t.label.toLowerCase()) ?? 0) > 1
       ? `${t.label} with ${left} left`
       : t.label;
   });
-  if (candidates.length > 4) shown.push(`${candidates.length - 4} more`);
+  if (candidates.length > TIMERS_NAMED_IN_QUESTION) {
+    shown.push(`${candidates.length - TIMERS_NAMED_IN_QUESTION} more`);
+  }
   return `${candidates.length} timers are running: ${joinSpoken(shown)}. Which one do you mean?`;
 }
 
@@ -2070,10 +2248,7 @@ function planTimerCommand(
       if ("plan" in target) return target.plan;
       const remainingMs = timers.remainingMsOf(target.timer) + cmd.addMs;
       if (remainingMs > MAX_TIMER_DURATION_MS) {
-        return {
-          action: "decline",
-          reply: `Timers can't run longer than 24 hours, so I left ${timerName(target.timer.label)} as it was.`,
-        };
+        return { action: "decline", reply: extendTooLongReply(target.timer.label) };
       }
       return {
         action: "extend",
@@ -2102,9 +2277,36 @@ function timerPlanSucceeds(plan: FastVoiceTimerPlan): boolean {
     plan.action === "set" ||
     plan.action === "extend" ||
     plan.action === "replace" ||
+    plan.action === "amend_extend" ||
     plan.action === "cancel" ||
-    plan.action === "status"
+    plan.action === "status" ||
+    plan.action === "leave"
   );
+}
+
+/** The amount an amended extend replaces: "5" when both were said in minutes, else "1 minute". */
+function amendedFromWords(plan: Extract<FastVoiceTimerPlan, { action: "amend_extend" }>): string {
+  const unitMs = plan.sharedUnit === null ? null : TIMER_UNIT_MS[plan.sharedUnit];
+  return unitMs !== null && plan.oldAddMs % unitMs === 0
+    ? String(plan.oldAddMs / unitMs)
+    : formatDurationWords(plan.oldAddMs);
+}
+
+/**
+ * Leaves `plan.remainingMs` on a just-extended timer: by extending it by the difference when that
+ * adds time, else by restarting it with that time left (no manager method shortens a timer in
+ * place). Null, changing nothing, when the timer is gone or the time is out of range.
+ */
+function amendExtend(
+  timers: FastVoiceTimerManager,
+  plan: Extract<FastVoiceTimerPlan, { action: "amend_extend" }>,
+): ActiveVoiceTimer | null {
+  const current = timers.listActive().find((t) => t.id === plan.timerId);
+  if (!current) return null;
+  const moreMs = plan.remainingMs - timers.remainingMsOf(current);
+  return moreMs >= MIN_TIMER_DURATION_MS
+    ? timers.extendTimer(plan.timerId, moreMs)
+    : timers.replaceTimer(plan.timerId, plan.remainingMs);
 }
 
 /** The dry-run wording of a plan, completing "[Dry-run preview] Would ...". */
@@ -2122,6 +2324,8 @@ function previewTimerPlan(plan: FastVoiceTimerPlan, timers: FastVoiceTimerManage
       return `add ${formatDurationWords(plan.addMs)} to ${timerName(plan.label)} (${formatDurationWords(plan.remainingMs)} left).`;
     case "replace":
       return `change ${timerName(plan.label)} to ${formatDurationWords(plan.durationMs)}.`;
+    case "amend_extend":
+      return `add ${formatDurationWords(plan.addMs)} to ${timerName(plan.label)}, not ${amendedFromWords(plan)} (${formatDurationWords(plan.remainingMs)} left).`;
     case "cancel": {
       const [only] = plan.labels;
       if (plan.all) return "cancel all active timers.";
@@ -2134,6 +2338,7 @@ function previewTimerPlan(plan: FastVoiceTimerPlan, timers: FastVoiceTimerManage
     case "ask":
       return `ask: ${plan.reply}`;
     case "decline":
+    case "leave":
       return `reply: ${plan.reply}`;
     case "unavailable":
       return `reply: ${TIMERS_UNAVAILABLE}`;
@@ -2176,7 +2381,28 @@ function stripTrailingPunctuation(text: string): string {
   return end === text.length ? text : text.slice(0, end);
 }
 
-function cleanUtterance(raw: string): string {
+const WATCH_LIST_RE =
+  /^(?:what\s+are\s+you\s+(?:watching|keeping\s+an\s+eye\s+on)|are\s+you\s+watching\s+anything)$/i;
+const WATCH_CANCEL_RE = /^(?:please\s+)?(?:you\s+can\s+)?stop\s+watching(?:\s+(.+))?$/i;
+
+/** "stop watching the Orbit build" names Orbit; "stop watching" and "...the build" name nothing. */
+function parseWatchCommand(text: string): ParsedFastVoiceCommand | null {
+  if (WATCH_LIST_RE.test(text)) return { kind: "watch", subcommand: "list" };
+  const cancel = WATCH_CANCEL_RE.exec(text);
+  if (!cancel) return null;
+  const target = (cancel[1] ?? "")
+    .replace(/^the\s+/i, "")
+    .replace(/(?:^|\s+)(?:build|project)$/i, "")
+    .trim();
+  if (target === "") return { kind: "watch", subcommand: "cancel", target: null };
+  // A long or odd tail is conversation ("stop watching me type, it's creepy"), not a name.
+  if (target.length > 60 || target.split(/\s+/).length > 4 || !/^[\w][\w .-]*$/.test(target)) {
+    return null;
+  }
+  return { kind: "watch", subcommand: "cancel", target };
+}
+
+export function cleanUtterance(raw: string): string {
   const withoutWake = raw.replace(/\s+/g, " ").trim().replace(WAKE_PREFIX_RE, "");
   return stripTrailingPunctuation(withoutWake).trim();
 }
@@ -2319,6 +2545,14 @@ export function parseFastVoiceCommand(utterance: string): ParsedFastVoiceCommand
     return { kind: "task_status", variant: "status" };
   }
 
+  // 5b. What she is watching, and stopping a watch.
+  const watchCommand = parseWatchCommand(text);
+  if (watchCommand) return watchCommand;
+
+  // 5c. His marks ("these two"). "yes" alone is never a re-anchor: it may be her read-out (G26).
+  const marksCommand = parseMarksCommand(text);
+  if (marksCommand) return marksCommand;
+
   // 6. Safe App Launch ("open VS Code", "launch Unreal", "open Firefox")
   const appMatch = /^(?:please\s+)?(?:open|launch|start)\s+(.+)$/i.exec(text);
   if (appMatch) {
@@ -2340,6 +2574,24 @@ export function parseFastVoiceCommand(utterance: string): ParsedFastVoiceCommand
     }
   }
 
+  return null;
+}
+
+/** "mark this", "mark this as A", "forget A", "clear both", "clear these two", "re-anchor A". */
+function parseMarksCommand(text: string): ParsedFastVoiceCommand | null {
+  const label = (raw: string): MarkLabel => (raw.toUpperCase() === "A" ? "A" : "B");
+  const mark = /^(?:please\s+)?mark\s+(?:this|that)(?:\s+as\s+([ab]))?$/i.exec(text);
+  if (mark) return { kind: "mark_selection", label: mark[1] ? label(mark[1]) : null };
+  const forget = /^(?:please\s+)?forget\s+([ab])$/i.exec(text);
+  if (forget?.[1]) return { kind: "forget_marks", which: label(forget[1]) };
+  if (/^(?:please\s+)?clear\s+(?:both|these\s+two)$/i.test(text)) {
+    return { kind: "forget_marks", which: "both" };
+  }
+  const reanchor = /^(?:please\s+)?re[-\s]?anchor\s+([ab]|both)$/i.exec(text);
+  if (reanchor?.[1]) {
+    const which = reanchor[1].toLowerCase() === "both" ? "both" : label(reanchor[1]);
+    return { kind: "reanchor_marks", which };
+  }
   return null;
 }
 
@@ -2410,6 +2662,124 @@ function recordTelemetry(
   }
 }
 
+// ---------- "What are you watching?" and "stop watching" ----------
+
+const WATCH_UNAVAILABLE_REPLY = "I can't check that right now.";
+
+/** `A or B`, or `A, B or C`. */
+function orList(names: readonly string[]): string {
+  return names.length < 2
+    ? (names[0] ?? "")
+    : `${names.slice(0, -1).join(", ")} or ${names[names.length - 1]}`;
+}
+
+/** The one order a spoken name means: its whole title, else one whole word of it. */
+function orderNamed(
+  orders: readonly { id: string; title: string }[],
+  target: string,
+): { id: string; title: string } | null {
+  const wanted = target.toLowerCase();
+  const whole = orders.filter((o) => o.title.toLowerCase() === wanted);
+  if (whole.length === 1) return whole[0] ?? null;
+  if (whole.length > 1) return null;
+  const escaped = wanted.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const word = new RegExp(`(?<![\\w])${escaped}(?![\\w])`, "i");
+  const partial = orders.filter((o) => word.test(o.title));
+  return partial.length === 1 ? (partial[0] ?? null) : null;
+}
+
+/**
+ * Answers a watch command from the supervisor and the standing orders, never the brain. With
+ * `dryRun` the reply is worked out from the lists alone and nothing is cancelled. Null when
+ * "stop watching" names nothing of hers, or there is nothing of hers to stop: she can also
+ * keep an eye on the screen, so the brain has it. `answer`: his answer to her "Which one: …?",
+ * carried out by the stored id. `candidates`: what her own "Which one: …?" named, in order.
+ */
+async function runWatchCommand(
+  parsed: Extract<ParsedFastVoiceCommand, { kind: "watch" }>,
+  ctx: FastVoiceCommandContext,
+  dryRun: boolean,
+  answer?: WatchAnswer,
+): Promise<{ reply: string; ok: boolean; candidates?: WatchCandidate[] } | null> {
+  const refused = (reply: string) => ({ reply, ok: false });
+  const supervisor = ctx.buildWatch;
+  if (!supervisor) return refused(WATCH_UNAVAILABLE_REPLY);
+  const orders = ctx.standingOrders?.list() ?? [];
+
+  if (parsed.subcommand === "list") {
+    const building = supervisor.describe();
+    const titles = orders.map((o) => o.title).join(", ");
+    const hasBuilds = supervisor.list().some((w) => w.status !== "ended");
+    if (!hasBuilds && orders.length === 0) {
+      return { reply: "I'm not watching any builds or standing orders.", ok: true };
+    }
+    if (orders.length === 0) return { reply: building, ok: true };
+    const orderLine = `I'm ${hasBuilds ? "also " : ""}keeping watch on: ${titles}.`;
+    return { reply: hasBuilds ? `${building} ${orderLine}` : orderLine, ok: true };
+  }
+
+  const builds = supervisor.list().filter((w) => w.status !== "ended");
+  const stoppedBuild = (name: string) => `Stopped watching the ${name} build.`;
+  const stopOrder = async (order: { id: string; title: string }) => {
+    if (!dryRun) await ctx.standingOrders?.cancel(order.id);
+    return { reply: `Stopped keeping watch on ${order.title}.`, ok: true };
+  };
+  const whichOne = (candidates: WatchCandidate[]) => ({
+    reply: `Which one: ${orList(candidates.map((c) => c.name))}?`,
+    ok: true,
+    candidates,
+  });
+
+  if (answer !== undefined) {
+    if (answer.action === "leave") return { reply: "Okay, I'm still watching them.", ok: true };
+    if (answer.action === "ask") return whichOne(answer.candidates);
+    // Re-checked by id first: one that ended since she asked is said so, and nothing else is tried.
+    const { candidate } = answer;
+    if (candidate.type === "build") {
+      const build = builds.find((w) => w.id === candidate.id);
+      if (!build) return refused(`I'm no longer watching the ${candidate.name} build.`);
+      if (!dryRun) await supervisor.cancel(build.id);
+      return { reply: stoppedBuild(build.projectName), ok: true };
+    }
+    const order = orders.find((o) => o.id === candidate.id);
+    return order ? stopOrder(order) : refused(`I'm no longer keeping watch on ${candidate.name}.`);
+  }
+
+  if (parsed.target === null) {
+    const total = builds.length + orders.length;
+    if (total === 0) return null;
+    if (total > 1) {
+      return whichOne([
+        ...builds.map((w) => ({ id: w.id, name: w.projectName, type: "build" as const })),
+        ...orders.map((o) => ({ id: o.id, name: o.title, type: "order" as const })),
+      ]);
+    }
+    const [build] = builds;
+    if (build) {
+      if (!dryRun) await supervisor.cancel(build.id);
+      return { reply: stoppedBuild(build.projectName), ok: true };
+    }
+    const [order] = orders;
+    return order ? stopOrder(order) : null;
+  }
+
+  const target = parsed.target;
+  if (dryRun) {
+    const build = builds.find((w) => w.projectName.toLowerCase() === target.toLowerCase());
+    if (build) return { reply: stoppedBuild(build.projectName), ok: true };
+  } else {
+    const outcome = await supervisor.cancel(target);
+    if (outcome.ok) {
+      return { reply: stoppedBuild(outcome.commitment.subject.projectName), ok: true };
+    }
+    if (outcome.reason === "ambiguous") {
+      return { reply: `Which one: ${orList(outcome.names)}?`, ok: true };
+    }
+  }
+  const order = orderNamed(orders, target);
+  return order ? stopOrder(order) : null;
+}
+
 /**
  * Whether a locked screen forbids `parsed` when it comes from `source`. The lock guards the PC's
  * own microphone and routes. A paired phone signs in on its own and is how she is used away from
@@ -2425,6 +2795,24 @@ function forbiddenWhileLocked(
 ): boolean {
   if (source === "phone") return parsed.kind === "hands_off" && !parsed.enabled;
   return !classifyVoiceCommandOwnership(parsed).allowedWhenScreenLocked;
+}
+
+/**
+ * Whether `cmd` may act on words that could be her own read-out heard back: only a command that
+ * makes her do less (allowed on a locked screen) or only reads. Derived from the one ownership
+ * classification, never a list kept by hand, so a new command is refused until it is classified.
+ */
+export function actsOverReadOut(cmd: VoiceCommandClassifiableInput): boolean {
+  const { allowedWhenScreenLocked, mutating } = classifyVoiceCommandOwnership(cmd);
+  return allowedWhenScreenLocked || !mutating;
+}
+
+/** How every lock-screen refusal reply ends, live or dry run. */
+const LOCK_SCREEN_REFUSAL_END = " while the screen is locked.";
+
+/** Whether a fast reply is the refusal of a command not allowed on a locked screen. */
+export function isLockScreenRefusal(reply: string): boolean {
+  return reply.endsWith(LOCK_SCREEN_REFUSAL_END);
 }
 
 /**
@@ -2451,6 +2839,16 @@ function lockedRefusalWording(parsed: ParsedFastVoiceCommand): { action: string;
         : { action: "disable hands-off mode", gerund: "disabling hands-off mode" };
     case "stop":
       return { action: "stop", gerund: "stopping" };
+    case "watch":
+      return parsed.subcommand === "list"
+        ? { action: "read out what I'm watching", gerund: "reading out what I'm watching" }
+        : { action: "stop a watch", gerund: "stopping a watch" };
+    case "mark_selection":
+      return { action: "mark things", gerund: "marking things" };
+    case "forget_marks":
+      return { action: "forget marks", gerund: "forgetting marks" };
+    case "reanchor_marks":
+      return { action: "re-anchor marks", gerund: "re-anchoring marks" };
   }
 }
 
@@ -2468,10 +2866,89 @@ export async function tryHandleFastVoiceCommand(
   const clock = ctx.nowMs ?? (() => performance.now());
   const eosAtMs = ctx.eosAtMs ?? clock();
 
-  const parsed = parseFastVoiceCommand(utterance);
-  if (!parsed) {
+  const explicit = parseFastVoiceCommand(utterance);
+  // A bare follow-up ("make that fifteen") parses to nothing, and "give it 5 more minutes" names
+  // no timer. Just after a fast timer action, the memory reads both as that timer, by its id.
+  // While her "which one?" is open, it reads his answer ("the pasta one") the same way.
+  const implicitExtend =
+    explicit?.kind === "timer" && explicit.subcommand === "extend" && explicit.implicit;
+  // Over a read-out the memory is not read: those words may be hers, not his.
+  const reading =
+    ctx.overReadOut !== true && (explicit === null || implicitExtend)
+      ? (ctx.followUps?.read(utterance, ctx.timers ?? null) ?? null)
+      : null;
+  const parsed = reading?.parsed ?? explicit;
+  // Nothing else acts over a read-out, and the memory neither learns from it nor drops a question.
+  if (ctx.overReadOut === true && (parsed === null || !actsOverReadOut(parsed))) {
     return { matched: false };
   }
+  const result: FastVoiceCommandResult = parsed
+    ? await runFastVoiceCommand(parsed, reading, ctx, clock, eosAtMs)
+    : { matched: false };
+  if (ctx.overReadOut === true) return result;
+  if (result.matched && parsed) {
+    ctx.followUps?.noteOutcome(result, reading, ctx.dryRun === true, { parsed, utterance });
+  } else if (ctx.dryRun !== true) {
+    // Words that are no answer drop her open question and go on as today; a binding stays.
+    ctx.followUps?.dropQuestion();
+  }
+  return result;
+}
+
+/** Said where his marks are not kept: the phone, or her daemon's own voice. */
+export const MARKS_ONLY_AT_PC = "I can only work with your marks at your PC.";
+const MARKS_UNREACHABLE = "I couldn't reach your marks just now.";
+
+type MarksCommand = Extract<
+  ParsedFastVoiceCommand,
+  { kind: "mark_selection" | "forget_marks" | "reanchor_marks" }
+>;
+
+function marksPreview(parsed: MarksCommand): string {
+  const which = (w: MarkLabel | "both"): string => (w === "both" ? "both marks" : w);
+  switch (parsed.kind) {
+    case "mark_selection":
+      return parsed.label === null
+        ? "mark what you selected"
+        : `mark what you selected as ${parsed.label}`;
+    case "forget_marks":
+      return `forget ${which(parsed.which)}`;
+    case "reanchor_marks":
+      return `re-anchor ${which(parsed.which)}`;
+  }
+}
+
+/** A capture says nothing here: her line about it comes with the marks, as a read-out. */
+async function runMarksCommand(
+  parsed: MarksCommand,
+  marks: FastVoiceMarks,
+): Promise<{ ok: boolean; reply: string }> {
+  try {
+    switch (parsed.kind) {
+      case "mark_selection":
+        await marks.capture(parsed.label);
+        return { ok: true, reply: "" };
+      case "forget_marks":
+        return { ok: true, reply: await marks.forget(parsed.which) };
+      case "reanchor_marks":
+        return { ok: true, reply: await marks.reanchor(parsed.which) };
+    }
+  } catch {
+    return { ok: false, reply: MARKS_UNREACHABLE };
+  }
+}
+
+/**
+ * Carries out one command: as parsed, or as the memory read a follow-up (`reading`), in which
+ * case it is gated as the command it stands for and its plan names the timer by id.
+ */
+async function runFastVoiceCommand(
+  parsed: ParsedFastVoiceCommand,
+  reading: FollowUpReading | null,
+  ctx: FastVoiceCommandContext,
+  clock: () => number,
+  eosAtMs: number,
+): Promise<FastVoiceCommandResult> {
   const matchedAtMs = clock();
 
   const gameState = ctx.getGameState
@@ -2538,8 +3015,8 @@ export async function tryHandleFastVoiceCommand(
     const executedAtMs = clock();
     const { action, gerund } = lockedRefusalWording(parsed);
     const reply = dryRun
-      ? `[Dry-run preview] Would refuse ${gerund} while the screen is locked.`
-      : `Cannot ${action} while the screen is locked.`;
+      ? `[Dry-run preview] Would refuse ${gerund}${LOCK_SCREEN_REFUSAL_END}`
+      : `Cannot ${action}${LOCK_SCREEN_REFUSAL_END}`;
     dispatchShortPhrase(reply, "stopped");
     return {
       matched: true,
@@ -2610,7 +3087,8 @@ export async function tryHandleFastVoiceCommand(
   // --- 1. TIMERS ---
   if (parsed.kind === "timer") {
     // Resolved once, against the timers running now: the preview and the live path act on it alike.
-    const plan = planTimerCommand(parsed, ctx.timers ?? null);
+    // A follow-up the memory read comes with its plan, made by the bound timer's id.
+    const plan = reading?.plan ?? planTimerCommand(parsed, ctx.timers ?? null);
     if (plan.action === "fall_through") {
       return { matched: false };
     }
@@ -2642,14 +3120,14 @@ export async function tryHandleFastVoiceCommand(
       };
     }
 
-    // A question or a refusal: say it, change nothing (it needs no timer service).
-    if (plan.action === "ask" || plan.action === "decline") {
+    // A question, a refusal or "neither": say it, change nothing (it needs no timer service).
+    if (plan.action === "ask" || plan.action === "decline" || plan.action === "leave") {
       const audioFrame = emitCue("status");
       const executedAtMs = clock();
       dispatchShortPhrase(plan.reply, "status");
       return {
         matched: true,
-        ok: false,
+        ok: timerPlanSucceeds(plan),
         commandKind: "timer",
         reply: plan.reply,
         earcon: "status",
@@ -2707,20 +3185,25 @@ export async function tryHandleFastVoiceCommand(
       };
     }
 
-    if (plan.action === "extend" || plan.action === "replace") {
+    if (plan.action === "extend" || plan.action === "replace" || plan.action === "amend_extend") {
       const updated =
         plan.action === "extend"
           ? timers.extendTimer(plan.timerId, plan.addMs)
-          : timers.replaceTimer(plan.timerId, plan.durationMs);
+          : plan.action === "replace"
+            ? timers.replaceTimer(plan.timerId, plan.durationMs)
+            : amendExtend(timers, plan);
       const earconKind: EarconKind = updated ? "timer_set" : "status";
       const audioFrame = emitCue(earconKind);
       const executedAtMs = clock();
       const name = timerName(plan.label);
+      const left = updated ? `${formatDurationWords(timers.remainingMsOf(updated))} left.` : "";
       const reply = !updated
         ? `${name.charAt(0).toUpperCase()}${name.slice(1)} has already finished.`
         : plan.action === "extend"
-          ? `Added ${formatDurationWords(plan.addMs)} to ${name}. ${formatDurationWords(timers.remainingMsOf(updated))} left.`
-          : `Changed ${name} to ${formatDurationWords(updated.durationMs)}.`;
+          ? `Added ${formatDurationWords(plan.addMs)} to ${name}. ${left}`
+          : plan.action === "replace"
+            ? `Changed ${name} to ${formatDurationWords(updated.durationMs)}.`
+            : `Added ${formatDurationWords(plan.addMs)} to ${name}, not ${amendedFromWords(plan)}. ${left}`;
       dispatchShortPhrase(reply, earconKind);
       const telemetry = buildTelemetry(executedAtMs);
       await timers.flush();
@@ -2974,6 +3457,56 @@ export async function tryHandleFastVoiceCommand(
       telemetry: buildTelemetry(executedAtMs),
       ...(dryRun ? { dryRun: true } : {}),
       whereWereWe: report,
+    };
+  }
+
+  // --- 5b. WHAT SHE IS WATCHING / STOP WATCHING ---
+  if (parsed.kind === "watch") {
+    // An answer to her "Which one: …?" comes with the watch it means, by id.
+    const outcome = await runWatchCommand(parsed, ctx, dryRun, reading?.watchTarget);
+    if (!outcome) return { matched: false };
+    const earcon: EarconKind = outcome.ok ? "status" : "stopped";
+    const audioFrame = emitCue(earcon);
+    const executedAtMs = clock();
+    dispatchShortPhrase(outcome.reply, earcon);
+    return {
+      matched: true,
+      ok: outcome.ok,
+      commandKind: "watch",
+      reply: outcome.reply,
+      earcon,
+      audioFrame,
+      telemetry: buildTelemetry(executedAtMs),
+      ...(dryRun ? { dryRun: true } : {}),
+      ...(outcome.candidates ? { watchCandidates: outcome.candidates } : {}),
+    };
+  }
+
+  // --- 5c. HIS MARKS ("these two") --- The cue first: a capture may take a moment.
+  if (
+    parsed.kind === "mark_selection" ||
+    parsed.kind === "forget_marks" ||
+    parsed.kind === "reanchor_marks"
+  ) {
+    const marks = dryRun ? null : (ctx.marks ?? null);
+    const earcon: EarconKind = dryRun ? "status" : marks === null ? "stopped" : "confirm";
+    const audioFrame = emitCue(earcon);
+    const outcome = dryRun
+      ? { ok: true, reply: `[Dry-run preview] Would ${marksPreview(parsed)}.` }
+      : marks === null
+        ? { ok: false, reply: MARKS_ONLY_AT_PC }
+        : await runMarksCommand(parsed, marks);
+    const executedAtMs = clock();
+    dispatchShortPhrase(outcome.reply, earcon);
+    return {
+      matched: true,
+      ok: outcome.ok,
+      commandKind: parsed.kind,
+      reply: outcome.reply,
+      earcon,
+      audioFrame,
+      telemetry: buildTelemetry(executedAtMs),
+      ...(dryRun ? { dryRun: true } : {}),
     };
   }
 

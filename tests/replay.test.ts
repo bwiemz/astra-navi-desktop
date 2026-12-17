@@ -121,6 +121,25 @@ describe("Deterministic Time-Travel Session Replay", () => {
     expect(verified.matched).toBe(3);
   });
 
+  it("keeps a wrap-up check through a save and a load", async () => {
+    const dir = await makeTempDir();
+    const file = join(dir, "wrap.replay.json.gz");
+    const trace = sampleTrace({ checks: [{ found: "claimed", did: "wrap-up" }] });
+    const snapshot: ReplaySnapshot = {
+      version: 1,
+      id: "turn-wrap",
+      recordedAt: "2026-11-22T12:00:00.000Z",
+      prompt: "Lock the screen.",
+      offeredTools: [],
+      controlTree: [],
+      trace,
+      verdicts: [],
+    };
+    await saveReplayBundle(file, [snapshot]);
+    const loaded = await loadReplayBundle(file);
+    expect(loaded[0]?.trace.checks).toEqual([{ found: "claimed", did: "wrap-up" }]);
+  });
+
   it("refuses to write a replay bundle under the data folder, and writes nothing there", async () => {
     const dir = await makeTempDir();
     const dataDir = join(dir, "data");

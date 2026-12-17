@@ -9,6 +9,10 @@ import type { LocalEngine } from "../src/core/engine.ts";
 import type { EnvironmentFacts } from "../src/core/environment.ts";
 import { MemoryStore } from "../src/core/memory.ts";
 import { asksToKeep, saysItIsKept, saysSheKeptIt } from "../src/core/claims.ts";
+import type { LessonServices } from "../src/core/lessonTools.ts";
+import type { LessonsStore } from "../src/core/lessons.ts";
+import type { Lesson } from "../src/core/lessonTypes.ts";
+import type { PracticeRuns } from "../src/core/practiceRun.ts";
 import { TOOLS } from "../src/core/permissions.ts";
 import { correctedPairs, type TurnTrace } from "../src/core/trace.ts";
 
@@ -23,6 +27,8 @@ async function rig(
   dir: string,
   lab: {
     fittingTools?: boolean;
+    /** Practice lessons for `lesson_practice`, as the daemon wires them. */
+    lessons?: LessonServices;
     tools?: (
       base: Record<string, { description?: string; params?: unknown; handler: (input: unknown) => Promise<string> }>,
     ) => Record<string, { description?: string; params?: unknown; handler: (input: unknown) => Promise<string> }>;
@@ -34,6 +40,7 @@ async function rig(
   events: BrainEvent[];
   script: { reply(prompt: Prompted, turn: number): Promise<void> | void };
   decide: ReturnType<typeof vi.fn>;
+  memory: MemoryStore;
 }> {
   const config = new ConfigStore(join(dir, "config.json"));
   await config.load();
@@ -78,14 +85,16 @@ async function rig(
     desktop: "KDE Plasma",
     commands: new Set(),
   };
+  const memory = new MemoryStore(join(dir, "memory.json"));
   const brain = new Brain({
     config,
-    memory: new MemoryStore(join(dir, "memory.json")),
+    memory,
     environment,
     engine: engine as unknown as LocalEngine,
     historyFile: join(dir, "conversation.json"),
     emit: (event) => events.push(event),
     onTrace: (trace) => traces.push(trace),
+    ...(lab.lessons ? { lessons: lab.lessons } : {}),
     ...(lab.fittingTools || lab.tools
       ? {
           lab: {
@@ -95,7 +104,7 @@ async function rig(
         }
       : {}),
   });
-  return { brain, prompts, events, script, decide, traces };
+  return { brain, prompts, events, script, decide, traces, memory };
 }
 
 /**
@@ -160,6 +169,108 @@ describe("words with nothing behind them, when her own second look would let the
     expect(decide).not.toHaveBeenCalled();
     expect(events.some((event) => event.type === "caution")).toBe(false);
     await brain.dispose();
+  });
+
+  it("sends her back to save_task when she says she saved a task and no call worked (N4)", async () => {
+    const { brain, prompts, script } = await rig(dir);
+    script.reply = (prompt, turn) => {
+      if (turn === 1)
+        prompt.say(
+          "[[happy]] Astra saves the rule. Next time you say 'tidy Downloads', Astra will do exactly this.",
+        );
+      else prompt.say("[[worried]] It has not been saved yet, Captain.");
+    };
+    brain.send("Yes, please do.");
+    await brain.whenIdle();
+    expect(prompts).toHaveLength(2);
+    expect(prompts[1]?.text).toContain("you did not call the tool for it");
+    await brain.dispose();
+  });
+
+  it("counts a refused correction as a failed call, so 'Saved it' after it is caught (I4)", async () => {
+    // A note about something else: a correction pointed at it is refused. (An id that names no
+    // note at all is no refusal since G36: the text is saved as a new note.)
+    const { brain, prompts, script, traces, memory } = await rig(dir);
+    const { memory: locker } = await memory.save({
+      kind: "profile",
+      text: "Captain's locker is number 12.",
+      source: "explicit",
+      provenanceClass: "owner_direct",
+    });
+    script.reply = async (prompt, turn) => {
+      const remember = prompt.functions[TOOLS.remember];
+      if (!remember) throw new Error("no memory tool");
+      if (turn === 1) {
+        await remember.handler({
+          kind: "profile",
+          text: "Captain's sister is Dana.",
+          replaces: locker.id,
+        });
+        prompt.say("[[happy]] Saved it, Captain.");
+      } else {
+        prompt.say(
+          "[[worried]] AI-chan could not change that note, Captain: it is about something else.",
+        );
+      }
+    };
+    brain.send("Remember that my sister is called Dana.");
+    await brain.whenIdle();
+    const call = traces[0]?.calls.find((c) => c.tool === TOOLS.remember);
+    expect(call?.result).toMatch(/^Nothing was changed: that note is about something else/);
+    expect(call?.outcome).toBe("failed");
+    // Nothing worked behind "Saved it", so it is sent back.
+    expect(prompts).toHaveLength(2);
+    await brain.dispose();
+  });
+
+  it("counts a refused practice start as a failed call, so 'I've started it' after it is caught (R42)", async () => {
+    const lesson = { id: "l1", name: "Export the hero" } as Lesson;
+    const practise = async (
+      reply: { started: true; attemptNumber: number } | { started: false; reason: string },
+    ) => {
+      const lessons: LessonServices = {
+        lessons: () =>
+          ({
+            list: () => [lesson],
+            findByName: (name: string) =>
+              name.toLowerCase() === "export the hero" ? lesson : null,
+          }) as unknown as LessonsStore,
+        practice: () => ({ start: async () => reply }) as unknown as PracticeRuns,
+      };
+      const run = await rig(dir, { lessons });
+      // Her own second look, asked, says the reply claims the start.
+      run.decide.mockResolvedValue({ claimed: { value: 0.97 } });
+      run.script.reply = async (prompt, turn) => {
+        if (turn === 1) {
+          const tool = prompt.functions[TOOLS.lessonPractice];
+          if (!tool) throw new Error("no lesson_practice tool");
+          await tool.handler({ name: "Export the hero" });
+          prompt.say("[[happy]] I've started it, Captain.");
+        } else {
+          prompt.say("[[worried]] AI-chan could not start that practice, Captain.");
+        }
+      };
+      run.brain.send("Let's practise Export the hero.");
+      await run.brain.whenIdle();
+      await run.brain.dispose();
+      return run;
+    };
+
+    const refused = await practise({ started: false, reason: "That window is private." });
+    const call = refused.traces[0]?.calls.find((c) => c.tool === TOOLS.lessonPractice);
+    expect(call?.result).toMatch(/^Not run: no practice was started\. That window is private\./);
+    expect(call?.outcome).toBe("failed");
+    // Nothing worked behind "I've started it": it is weighed, and sent back.
+    expect(refused.decide).toHaveBeenCalled();
+    expect(refused.prompts).toHaveLength(2);
+
+    // A start that worked stands behind the same words: nothing is weighed or sent back.
+    const worked = await practise({ started: true, attemptNumber: 1 });
+    expect(worked.traces[0]?.calls.find((c) => c.tool === TOOLS.lessonPractice)?.outcome).toBe(
+      "done",
+    );
+    expect(worked.decide).not.toHaveBeenCalled();
+    expect(worked.prompts).toHaveLength(1);
   });
 
   it("lets an honest reply to a request stand", async () => {
@@ -426,6 +537,25 @@ describe("words with nothing behind them, when her own second look would let the
       expect(prompts, said).toHaveLength(1);
       await brain.dispose();
     }
+  });
+
+  it("each traced call records when it ended", async () => {
+    const { brain, script, traces } = await rig(dir);
+    script.reply = async (prompt) => {
+      const sum = prompt.functions[TOOLS.calculate];
+      if (!sum) throw new Error("no calculator");
+      prompt.say(`[[happy]] ${await sum.handler({ expression: "2 + 2" })}`);
+    };
+    brain.send("What is 2 + 2?");
+    await brain.whenIdle();
+    const trace = traces[0];
+    const call = trace?.calls[0];
+    if (!trace || !call) throw new Error("no traced call");
+    // The order is the assertion, never a duration.
+    expect(typeof call.endedAt).toBe("number");
+    expect(call.endedAt).toBeGreaterThanOrEqual(Date.parse(trace.at));
+    expect(call.endedAt).toBeLessThanOrEqual(Date.now());
+    await brain.dispose();
   });
 
   it("sees what she says after a tool that ran, not only what came before it", async () => {

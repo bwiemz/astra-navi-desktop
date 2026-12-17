@@ -45,7 +45,7 @@ export function renderAgentQueuePanel(
 
   const header = el("div", "card-header");
   const titleWrap = el("div");
-  titleWrap.appendChild(el("h2", "card-title", "Concurrent Background Agents"));
+  titleWrap.appendChild(el("h2", "card-title", "Background jobs"));
   const running = jobs.filter((j) => j.state === "running").length;
   const queued = jobs.filter((j) => j.state === "queued").length;
   const takeover = jobs.filter((j) => j.state === "takeover").length;
@@ -64,15 +64,15 @@ export function renderAgentQueuePanel(
     const form = el("div", "btn-row");
     const titleInput = el("input");
     titleInput.type = "text";
-    titleInput.placeholder = "New background agent task...";
-    titleInput.setAttribute("aria-label", "New agent task title");
+    titleInput.placeholder = "New background job...";
+    titleInput.setAttribute("aria-label", "New background job title");
     const prioInput = el("input");
     prioInput.type = "number";
     prioInput.value = "1";
     prioInput.min = "0";
     prioInput.max = "100";
-    prioInput.setAttribute("aria-label", "Agent priority");
-    const addBtn = el("button", "btn-primary", "Enqueue Agent");
+    prioInput.setAttribute("aria-label", "Job priority");
+    const addBtn = el("button", "btn-primary", "Add job");
     addBtn.type = "button";
     addBtn.addEventListener("click", () => {
       const title = titleInput.value.trim();

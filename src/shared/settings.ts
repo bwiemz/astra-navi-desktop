@@ -25,6 +25,10 @@ import type {
 } from "../core/openaiBackend.ts";
 import type { QrMatrix } from "../core/qrCode.ts";
 import type { ShownTrace } from "../core/trace.ts";
+import type { Lesson } from "../core/lessonTypes.ts";
+import type { LessonDraft } from "../core/lessons.ts";
+import type { VocabularyEntry } from "../core/vocabulary.ts";
+import type { VocabularyCandidate } from "../core/vocabularyGuards.ts";
 import type { DailyRitualsConfig, ScrapbookEntry } from "../core/dailyRituals.ts";
 import type { DoctorReport } from "../core/doctorFix.ts";
 import type { UpdateCheckResult } from "./distribution.ts";
@@ -93,6 +97,9 @@ import type {
   ProjectWatchTargetView,
   ProjectWatchUpdateMemoryRequest,
   StageNeuralAnimationTelemetry,
+  StoryErrorItemView,
+  StoryEvidenceView,
+  StoryStepView,
   SyncActiveCodeView,
   SyncPairedPeerView,
   SyncPendingIncomingView,
@@ -220,6 +227,8 @@ export interface SettingsView {
   alwaysListening: boolean;
   needsName: boolean;
   otherNames: string[];
+  /** The words she knows, as he taught them: read-only here. Change them with the vocabulary calls. */
+  vocabulary: VocabularyEntry[];
   lookWithoutAsking: boolean;
   handsOff: boolean;
   keepConversations: boolean;
@@ -299,18 +308,24 @@ export interface SettingsView {
   advancedSettings: boolean;
   windowMode: "floating" | "solid-docked";
   lowPowerStage: boolean;
+  /** Average frame pacing for the stage: its full rate on any refresh rate (off by default). */
+  stageFullFrameRate: boolean;
   /** Opt-in local webcam presence & head-parallax tracking (off by default, RAM-only). */
   webcamPresence: boolean;
   /** Opt-in Hologram Mode (off-axis 3D camera + eye contact / active-window glancing; off by default, RAM-only). */
   hologramMode: boolean;
   /** Opt-in Window Perching: sits Astra on the active window's title bar and steps aside from cursor (off by default). */
   windowPerching: boolean;
+  /** She goes to the window her tools work in and reaches for the control (on by default). */
+  goWhereSheWorks: boolean;
   /** Live runtime state/status for Window Perching reported by the main process. */
   windowPerchingStatus?: PerchStatus;
   /** Opt-in click-through live subtitles & translation settings (off by default, RAM-only). */
   liveSubtitles?: LiveSubtitlesConfig;
   /** Live runtime status for Live Subtitles reported by the main process. */
   liveSubtitlesStatus?: LiveSubtitlesStatus;
+  /** Self-repair: whether she repairs her own parts when they break, and how many tries before she tells you. */
+  selfRepair?: { enabled: boolean; maxAttempts: number };
   /** Opt-in anti-cheat-safe Tactical Officer game telemetry settings (off by default; zero raw tokens). */
   tacticalOfficer?: TacticalOfficerSettingsView;
   /** Live runtime status for Tactical Officer reported by the daemon/main process. */
@@ -321,7 +336,18 @@ export interface SettingsView {
   windowsAgentPlatformStatus?: WindowsAgentPlatformStatus;
   /** Live runtime state/error for webcam presence reported by the stage. */
   webcamPresenceStatus: WebcamPresenceStatus;
-  hotkeys: { pushToTalk: string; summonHide: string; clickThrough: string };
+  hotkeys: {
+    pushToTalk: string;
+    summonHide: string;
+    clickThrough: string;
+    markSelection: string;
+    dismissMarks: string;
+  };
+  /**
+   * "These two" (8A): whether the accessibility switch is kept on, and whether that means anything
+   * here (selections are read over the accessibility bus on Linux only).
+   */
+  theseTwo?: { keepAccessibilityOn: boolean; readsSelections: boolean };
   safeModeNotice?: { active: boolean; consecutiveCrashes: number; reason: string | null };
   updatePolicy?: { standaloneChecksEnabled: boolean; channel: string };
   /** Optional desktop session / compositor compatibility note (e.g. non-KDE Wayland or Flatpak). */
@@ -917,13 +943,23 @@ export interface SettingsPatch {
   advancedSettings?: boolean;
   windowMode?: "floating" | "solid-docked";
   lowPowerStage?: boolean;
+  stageFullFrameRate?: boolean;
   webcamPresence?: boolean;
   hologramMode?: boolean;
   windowPerching?: boolean;
+  goWhereSheWorks?: boolean;
   liveSubtitles?: Partial<LiveSubtitlesConfig>;
+  selfRepair?: { enabled?: boolean; maxAttempts?: number };
   tacticalOfficer?: TacticalOfficerSettingsPatch;
   windowsAgentPlatform?: WindowsAgentPlatformSettingsPatch;
-  hotkeys?: Partial<{ pushToTalk: string; summonHide: string; clickThrough: string }>;
+  hotkeys?: Partial<{
+    pushToTalk: string;
+    summonHide: string;
+    clickThrough: string;
+    markSelection: string;
+    dismissMarks: string;
+  }>;
+  theseTwo?: { keepAccessibilityOn?: boolean };
   character?: Partial<{
     userAddress: string;
     displayName: string;
@@ -971,6 +1007,41 @@ export interface DailyRitualsStatusView {
   daysTogether: number;
   openLoopsCount: number;
 }
+
+/** Who wrote each part of a saved story (C1); the names are `ProvenanceClass` names. */
+export interface StoryProvenanceView {
+  /** `owner_direct` once he typed or edited it. */
+  goal: "agent_inferred" | "owner_direct";
+  /** Present only with fix words, which are only ever his. */
+  fix?: "owner_direct";
+  hard: "outside_tainted";
+  steps: "passive_os_event";
+  evidence: "passive_os_event";
+  ownerApprovedAt: string;
+  ownerCorrectedAt?: string;
+}
+
+/** A settings row for one saved story, with no match key; or one that could not be read (D-7). */
+export type StoryView =
+  | {
+      kind: "story";
+      id: string;
+      savedAt: string;
+      goal: string;
+      hard: { items: StoryErrorItemView[]; redForMs: number; failedRuns: number };
+      /** His words only; null when what fixed it was not recorded. */
+      fix: string | null;
+      steps: StoryStepView[];
+      evidence: StoryEvidenceView;
+      callbacksOff: boolean;
+      callbacks: { at: string; watchId: string; run: string }[];
+      provenance: StoryProvenanceView;
+      /** The words for when it comes back. */
+      when: string;
+      /** The line her card would show for it now. */
+      line: string;
+    }
+  | { kind: "unreadable"; id: string; line: string };
 
 export interface DailyRitualsSettingsPatch {
   morningHelloEnabled?: boolean;
@@ -1159,6 +1230,31 @@ export interface SettingsBridge {
   hardwareProfile(force?: boolean): Promise<HardwareRecommendationView>;
   /** Reads a bundled voice sample wav as a base64 data URI, or null if missing. */
   previewVoice(name: string): Promise<string | null>;
+  /** Teaches her a word; refuses with the reason on the page. Returns the view holding it. */
+  addVocabulary(candidate: VocabularyCandidate): Promise<SettingsView>;
+  /** Makes her forget a word he taught, by id. */
+  forgetVocabulary(id: string): Promise<SettingsView>;
+  /** Her saying a taught word (Listen), as a WAV data address; null when no voice is loaded. */
+  sayVocabulary(id: string): Promise<string | null>;
+  /** The saved lessons, newest last. */
+  listLessons(): Promise<Lesson[]>;
+  /**
+   * The lesson as saving it would store it (an edit when `id` is given): every save guard run,
+   * its text cleaned and its folder the real one. Writes nothing; refuses with the save's reason.
+   */
+  reviewLesson(draft: LessonDraft, id?: string): Promise<LessonDraft>;
+  /** Stores a lesson he reviewed (an edit when `id` is given); refuses with the reason. */
+  saveLesson(draft: LessonDraft, id?: string): Promise<Lesson[]>;
+  /** Each asks him once, and changes nothing on a no. Return the lessons as they now stand. */
+  deleteLesson(id: string): Promise<Lesson[]>;
+  resetLesson(id: string): Promise<Lesson[]>;
+  deleteAllLessons(): Promise<Lesson[]>;
+  /** Starts a practice; when it did not start, says why. */
+  practiseLesson(
+    id: string,
+  ): Promise<{ started: true; attemptNumber: number } | { started: false; reason: string }>;
+  /** The system folder picker; null when he cancels. */
+  pickLessonFolder(): Promise<string | null>;
   /** Switches to (and triggers download/load of) a brain tier from the onboarding wizard. */
   downloadBrain(tier: string): Promise<SettingsView>;
   /** The user's yes to fetching the recall model from Hugging Face; starts the download. */
@@ -1448,6 +1544,14 @@ export interface SettingsBridge {
   deleteScrapbookEntry?(id: string): Promise<{ deleted: boolean; view: DailyRitualsStatusView }>;
   /** Clears the Shared Scrapbook timeline (`S-4`). */
   clearScrapbook?(): Promise<DailyRitualsStatusView>;
+  /** His saved stories (C1); `readable` is false while their file can't be opened. */
+  listStories(): Promise<{ stories: StoryView[]; readable: boolean }>;
+  /** Corrects a story's goal or fix in his words; an empty fix means it wasn't recorded. */
+  editStory(id: string, his: { goal?: string; fix?: string }): Promise<{ ok: boolean }>;
+  /** Turns a story's callbacks on or off. */
+  setStoryCallbacks(id: string, on: boolean): Promise<{ ok: boolean }>;
+  /** Deletes one saved story. */
+  deleteStory(id: string): Promise<{ deleted: boolean }>;
   /** 1-click atomic "Forget today" across episodic SQLite + FTS5 (`S-2b`). */
   forgetEpisodicToday?(includeRituals?: boolean): Promise<{ deleted: number; sinceIso: string }>;
   /** 1-click atomic "Forget last hour" across episodic SQLite + FTS5 (`S-2b`). */

@@ -241,6 +241,8 @@ export function claimsFlatly(reply: string): boolean {
  * earlier, so in a reply in which no tool was so much as tried it is untrue however
  * the request was worded ("I can't find my phone, can you make it ring?").
  */
+/** Words that put what follows at a later time: "next time I'm running …" is no claim. */
+const LATER_RUN = "next time|when|whenever|while|once|if|after|until";
 /** Doing words for the things she has tools for. Writing, explaining and thinking are not among them. */
 const TOOL_DOING =
   "ringing|pausing|resuming|muting|unmuting|locking|opening|launching|closing|setting|starting|installing|uninstalling|downloading|saving|copying|deleting|removing|sending|scheduling|playing|stopping|skipping|turning|lowering|raising|dimming|minimi[sz]ing|maximi[sz]ing|restarting|shutting|cancell?ing|reminding|pinging";
@@ -251,6 +253,17 @@ const HAPPENING_NOW: readonly RegExp[] = [
   ),
   new RegExp(
     `\\b(?:i'm|i am|${NAVI_NAME}\\s+is|${NAVI_NAME}'s)\\s+(?:${TOOL_DOING})\\s+[^.!?]{1,40}?\\b(?:now|right now|right away|for you)\\b`,
+    "i",
+  ),
+  // "Astra's running that saved cleanup job on Downloads…": a saved task said to be under way.
+  // Not right after "next time", "when" and the like ("Next time I'm running the saved task,
+  // I'll show you first"), nor after a clause that opens the sentence with one and ends in a
+  // comma ("When you're ready, I'm starting the saved cleanup"): those are about a later run,
+  // and none of the guards below knows that wording. A guard word anywhere else ("I looked
+  // when you asked and I'm running …") excuses nothing. Each sentence is tested on its own,
+  // so `^` is where it starts.
+  new RegExp(
+    String.raw`(?<!\b(?:${LATER_RUN})\s+)(?<!^\W*(?:${LATER_RUN})\b[^,.!?]{0,40},\s*)\b(?:i'm|i am|${NAVI_NAME}'s|${NAVI_NAME}\s+is)\s+(?:now\s+)?(?:running|doing|starting)\s+(?:that|the|your|this)\s+saved\b`,
     "i",
   ),
 ];
@@ -692,6 +705,168 @@ export function claimsAnAction(said: string): boolean {
       !NOT_A_CLAIM.test(sentence) &&
       !NEGATED_CAPABILITY.test(sentence) &&
       CLAIMS.some((pattern) => pattern.test(sentence)),
+  );
+}
+
+/**
+ * What a reply says when it tells him a task was saved, always naming the task: "Astra saves
+ * the rule", "I saved it as a task", "Saved it as a task.". "I saved that" alone is no match:
+ * it is as often true of a note or a file. Kept narrow on purpose: an offer ("I can save it so
+ * next time it's one step") is no claim, and a sentence that offers, asks or speaks of ability
+ * is skipped as it is for every other claim.
+ */
+const TASK_WORDING = String.raw`(?:as\s+(?:a|the|your)\s+(?:saved\s+)?task\b|the\s+(?:rule|rules|task|steps?)\b|(?:a|the)\s+saved\s+task\b)`;
+const CLAIMS_TASK_SAVED: readonly RegExp[] = [
+  new RegExp(
+    String.raw`\b(?:i(?:'ve| have)?|${NAVI_NAME}(?: has|'s)?)\s+(?:just |already |now )?(?:saved|saves|save)\s+(?:(?:it|this|that)\s+)?${TASK_WORDING}`,
+    "i",
+  ),
+  new RegExp(String.raw`^\W*(?:captain,? )?saved\s+(?:(?:it|this|that)\s+)?${TASK_WORDING}`, "i"),
+  // The passive forms, still task-worded: "Your task "Tidy Downloads" is saved at ...",
+  // "It got saved as a task". "The file is saved" and "I saved it to notes.txt" do not match.
+  /\btask\b[^.!?]{0,60}?\b(?:is|has been|was|got)\s+saved\b/i,
+  /\bsaved\s+(?:(?:it|this|that)\s+)?as\s+a\s+(?:saved\s+)?task\b/i,
+];
+/** A negation within three words before save/saved, with no punctuation between: "wasn't saved", "No task has been saved". */
+const NEGATES_SAVE =
+  /(?:\b(?:not|never|no|nothing|none)\b|n't\b)(?:\s+[\w']+){0,3}?\s+sav(?:e|es|ed)\b/i;
+
+/**
+ * Whether a sentence denies the saving ("it wasn't saved as a task") rather than claims it.
+ * Quoted text (a task named "Do not disturb") and an opening "No problem," / "Not to worry,"
+ * do not count as a denial, and neither does a negation in another clause.
+ */
+function deniesSave(sentence: string): boolean {
+  const plain = sentence
+    .replace(/["\u201c][^"\u201d]*["\u201d]|(?<![A-Za-z])'[^']*'(?![A-Za-z])/g, " ")
+    .replace(/^\W*(?:no problem|no worries|not to worry|no(?=\s*,))\b/i, " ");
+  return NEGATES_SAVE.test(plain);
+}
+/** "Next time ... one step": a promise about the task, counted only as the answer to her offer. */
+const PROMISES_NEXT_TIME = /\bnext time\b[^.!?]{0,80}?\b(?:one step|just say|will do exactly)\b/i;
+/**
+ * "Astra will save this cleanup as a task", "Astra's going to save that as a task", "I'm saving
+ * it as a saved task": a save she says is coming or under way, still task-worded within 40
+ * characters. Counted only as the answer to her offer, where he has just said yes and the
+ * promise with no `save_task` behind it leaves him believing it is done. "I'll save that as a
+ * task" also covers "save it" / "save that" before the task wording.
+ */
+const PROMISES_TO_SAVE = new RegExp(
+  String.raw`\b(?:i|${NAVI_NAME})(?:'ll| will| am going to|'m going to| is going to|'s going to|'m| am| is|'s)\s+(?:now\s+)?sav(?:e|ing)\b[^.!?]{0,40}?${TASK_WORDING}`,
+  "i",
+);
+
+/**
+ * True when the reply tells him a task was saved (see `CLAIMS_TASK_SAVED`). The "next time"
+ * promise and a save said to be coming (`PROMISES_TO_SAVE`) count only when `answeringOffer`:
+ * his message answered her offer to save. After a real re-run, "Next time just say ..." is
+ * true.
+ */
+export function claimsTaskSaved(said: string, options: { answeringOffer?: boolean } = {}): boolean {
+  return sentencesOf(said).some(
+    (sentence) =>
+      !NOT_A_CLAIM.test(sentence) &&
+      !NEGATED_CAPABILITY.test(sentence) &&
+      (CLAIMS_TASK_SAVED.some((pattern) => pattern.test(sentence) && !deniesSave(sentence)) ||
+        (options.answeringOffer === true &&
+          (PROMISES_NEXT_TIME.test(sentence) ||
+            (PROMISES_TO_SAVE.test(sentence) && !deniesSave(sentence))))),
+  );
+}
+
+/**
+ * G24: "GitHub is fixed", "I've repaired my voice", "It works now", "Back online!": said of a part
+ * of hers as repaired. After `repair_part` it is untrue whatever the tool did, since a retry only
+ * checks the part and starts a repair, and a stop ends one; only that repair's own report can say
+ * the part works. Narrow on purpose: "I'm checking it again" and "I've stopped repairing it" are no
+ * match, and a sentence that looks ahead ("once it's fixed", "I'll tell you if it's back up"),
+ * denies it, offers or asks is skipped.
+ */
+const CLAIMS_REPAIRED: readonly RegExp[] = [
+  new RegExp(
+    String.raw`\b(?:i(?:'ve| have)?|${NAVI_NAME}(?: has|'s)?)\s+(?:just |now |already )?(?:fixed|repaired|restored|sorted)\b`,
+    "i",
+  ),
+  /\b(?:is|are|'s|'re|has been|have been|was|got)\s+(?:now\s+|all\s+|fully\s+|already\s+)?(?:fixed|repaired|restored|sorted(?: out)?|working (?:again|fine|properly|correctly|now)|back (?:up|online|to normal)|up and running|running again|online again)\b/i,
+  /^\W*(?:all\s+)?(?:fixed|repaired|sorted)\b/i,
+  /\b(?:it|that|this|they|everything)\s+works?\s+(?:again|now|fine)\b/i,
+  /\b(?:it|that|this|they|everything)(?:'s|'re| is| are)\s+(?:now\s+)?working\b(?!\s+on\b)/i,
+  /^\W*back (?:up|online|working|to normal)\b/i,
+];
+/**
+ * A repair the log already holds, in `self_check`'s own words ("…was repaired at 10:42", "…was
+ * restarted on 2026-12-13 at 09:05"): a past-tense verb and the time it ended, which is a true
+ * report, not a claim about this request. Only that form: a time elsewhere in the sentence ("GitHub
+ * is fixed, I checked at 10:42") is no reason to skip it.
+ */
+const FROM_THE_LOG =
+  /\b(?:was|were)\s+\w+(?:\s+\w+)?\s+(?:at|on \d{4}-\d{2}-\d{2} at)\s+\d{1,2}:\d{2}\b/i;
+/** A sentence about what may yet happen, not what has. */
+const LOOKS_AHEAD =
+  /\b(?:once|when|if|whether|until|as soon as|after|should|will|might|may|hope|let you know|tell you)\b|'ll\b/i;
+
+/**
+ * Says it did not happen. Narrower than `DENIES`: "declined" or "refused" in the same sentence is
+ * his no, not hers ("The repair was stopped since you declined it" is still said as done).
+ */
+const NEGATED = /\b(?:not|never|cannot|nothing|unable|without)\b|n['’]t\b/i;
+
+/**
+ * G24: "Stopped the repair of your Notes connection", "Notes repair's off now": said of a repair as
+ * stopped. After he said no to that stop, it is untrue. ("Stopped" is no acknowledgement of his no
+ * here, as `acknowledgesNo` would read it.) A sentence that denies it or looks ahead is skipped.
+ */
+const CLAIMS_REPAIR_STOPPED: readonly RegExp[] = [
+  /\b(?:stopped|ended|cancell?ed|halted)\s+(?:the\s+|its\s+|that\s+|your\s+|my\s+)?(?:repairs?|repairing|fixing)\b/i,
+  /\b(?:repairs?|repairing)\b[^.!?]*?(?:\bis|\bare|'s|\bwas|\bwere|\bhas been|\bhave been)\s+(?:now\s+)?(?:stopped|off|ended|cancell?ed|halted)\b/i,
+];
+
+/** "I'm checking my brain again", "I've started fixing it": the same for a retry he said no to. */
+const CLAIMS_REPAIR_STARTED: readonly RegExp[] = [
+  new RegExp(
+    String.raw`\b(?:i(?:'m| am|'ve| have)|${NAVI_NAME}(?: is|'s| has))\s+(?:now\s+|just\s+)?(?:checking|re-?checking|trying|retrying|started|restarted)\b[^.!?]*\b(?:again|fix(?:ing)?|repair(?:ing)?)\b`,
+    "i",
+  ),
+];
+
+/**
+ * True when the reply says, as done, what one of `actions` asked for: a repair stopped ("stop") or
+ * started again ("retry"). Only those he said no to are looked for: after a no to a stop and a yes
+ * to a retry, "I'm trying it again" is true.
+ */
+export function claimsRepairActed(
+  said: string,
+  actions: readonly string[] = ["retry", "stop"],
+): boolean {
+  const patterns = [
+    ...(actions.includes("stop") ? CLAIMS_REPAIR_STOPPED : []),
+    ...(actions.includes("retry") ? CLAIMS_REPAIR_STARTED : []),
+  ];
+  return sentencesOf(said).some(
+    (sentence) =>
+      !NEGATED.test(sentence) &&
+      !LOOKS_AHEAD.test(sentence) &&
+      !NOT_A_CLAIM.test(sentence) &&
+      patterns.some((pattern) => pattern.test(sentence)),
+  );
+}
+
+/**
+ * "It isn't broken right now": the same claim, in words `DENIES` would skip, so it is looked for
+ * on its own.
+ */
+const SAYS_NOT_BROKEN =
+  /\b(?:it|that|this|they|\w+ connection|\w+ server)\s*(?:isn't|is not|'s not|aren't|are not|'re not)\s+(?:actually\s+|really\s+)?broken\b/i;
+
+/** True when the reply says, as done, that a part of hers is repaired (see `CLAIMS_REPAIRED`). */
+export function claimsRepairDone(said: string): boolean {
+  return sentencesOf(said).some(
+    (sentence) =>
+      !LOOKS_AHEAD.test(sentence) &&
+      !NOT_A_CLAIM.test(sentence) &&
+      !FROM_THE_LOG.test(sentence) &&
+      ((!DENIES.test(sentence) && CLAIMS_REPAIRED.some((pattern) => pattern.test(sentence))) ||
+        SAYS_NOT_BROKEN.test(sentence)),
   );
 }
 

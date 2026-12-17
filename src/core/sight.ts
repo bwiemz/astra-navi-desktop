@@ -3996,6 +3996,8 @@ export class Sight {
     window: { x: number; y: number; width: number; height: number; title?: string; app?: string };
     desktop: { width: number; height: number };
     controls: readonly Control[];
+    /** Her own windows' boxes in layout units: no mark is made on them. */
+    excludeRects?: readonly { x: number; y: number; width: number; height: number }[];
     question?: string;
     signal?: AbortSignal;
   }): Promise<SomSeen> {
@@ -4077,6 +4079,16 @@ export class Sight {
           desktop: { width: screenW, height: screenH },
           controls: scaledControls,
           ocrBoxes: ocr.boxes,
+          ...(options.excludeRects?.length
+            ? {
+                excludeRects: options.excludeRects.map((rect) => ({
+                  x: rect.x * scaleX,
+                  y: rect.y * scaleY,
+                  width: rect.width * scaleX,
+                  height: rect.height * scaleY,
+                })),
+              }
+            : {}),
         });
         const somBuf = await renderSomOverlay(cropBuf, marks, { width: cropW, height: cropH });
         await writeFile(annotatedFile, somBuf, { mode: 0o600 });

@@ -623,6 +623,8 @@ async function missionSteps(takenOver: { value: boolean }) {
     getSemanticBridgeStack: () => null,
     getIdeBridgeServer: () => null,
     getReach: () => reach,
+    // Next's carry-on queue (absent here: mission steps never start one).
+    getAgentQueue: () => null,
     getBoard: () => null,
     getMissions: () => null,
     getApprovalDesk: () => null,

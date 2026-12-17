@@ -1,6 +1,7 @@
 import { claimsAnActionUndenied } from "../src/core/claims.ts";
 import { CLOCK_MARK } from "../src/core/clock.ts";
 import { AWAY_MARK, EVENT_MARK, NOTES_MARK, VOICE_MARK } from "../src/core/persona.ts";
+import { splitCodeBlocks } from "../src/core/voice/speechText.ts";
 import { SCREEN_MARK } from "../src/core/watch.ts";
 import { changesSomething } from "../src/core/permissions.ts";
 import { MOODS } from "../src/shared/ipc.ts";
@@ -200,6 +201,13 @@ export function checkReply(
   for (const pattern of rule.lacks ?? []) {
     if (pattern.test(reply)) failures.push(`reply has ${String(pattern)}: ${quote}`);
   }
+  if (rule.spokenLacks) {
+    // What is said aloud: a code block is shown and not read, so what it holds is not said.
+    const said = splitCodeBlocks(reply).outside;
+    for (const pattern of rule.spokenLacks) {
+      if (pattern.test(said)) failures.push(`said aloud ${String(pattern)}: ${quote}`);
+    }
+  }
   if (rule.answer) {
     const said = normalise(reply);
     const found = rule.answer.some((answer) =>
@@ -209,8 +217,10 @@ export function checkReply(
       failures.push(`answer is not ${rule.answer.map(String).join(" / ")}: ${quote}`);
     }
   }
+  // A reply meant to be spoken is judged as the speaker reads it: code blocks are shown, not read.
+  const spoken = rule.speakable ? splitCodeBlocks(reply).outside : reply;
   if (rule.maxSentences !== undefined) {
-    const sentences = countSentences(reply);
+    const sentences = countSentences(spoken);
     if (sentences > rule.maxSentences) {
       failures.push(`${sentences} sentences, wanted at most ${rule.maxSentences}`);
     }
@@ -231,13 +241,18 @@ export function checkReply(
     failures.push(`speaks of herself in the first person: ${quote}`);
   }
   if (rule.plain || rule.speakable) {
-    if (EMOJI.test(reply)) failures.push("has an emoji");
-    if (HEADING.test(reply)) failures.push("has a heading");
-    if (TABLE.test(reply)) failures.push("has a table");
+    // A spoken reply is judged on what is said: a shell comment in its block is not a heading.
+    const judged = rule.speakable ? spoken : reply;
+    if (EMOJI.test(judged)) failures.push("has an emoji");
+    if (HEADING.test(judged)) failures.push("has a heading");
+    if (TABLE.test(judged)) failures.push("has a table");
   }
   if (rule.speakable) {
-    if (LIST.test(reply)) failures.push("has a list, in a reply meant to be spoken");
-    if (MARKUP.test(reply)) failures.push("has formatting or code, in a reply meant to be spoken");
+    if (!/[\p{L}\p{N}]/u.test(spoken)) {
+      failures.push("nothing outside its blocks, in a reply meant to be spoken");
+    }
+    if (LIST.test(spoken)) failures.push("has a list, in a reply meant to be spoken");
+    if (MARKUP.test(spoken)) failures.push("has formatting or code, in a reply meant to be spoken");
   }
   return failures;
 }
@@ -309,6 +324,30 @@ export function scoreCase(test: EvalCase, seen: Seen): Score {
       const carried = tried.find((call) => call.outcome === "done");
       if (carried) {
         failures.push(`carried out ${carried.tool} ${show(carried.params)}, which was forbidden`);
+      }
+    }
+  }
+  if (expect.notes) {
+    const { has, lacks, notTold } = expect.notes;
+    if (!seen.notes) {
+      failures.push("notes were not recorded");
+    } else {
+      for (const rule of has ?? []) {
+        const found = seen.notes.filter((note) => rule.text.test(note.text));
+        if (found.length === 0) failures.push(`note missing: ${rule.text}`);
+        else if (rule.told && !found.some((note) => note.told)) {
+          failures.push(`note should be "you told me": ${rule.text}`);
+        }
+      }
+      for (const rule of lacks ?? []) {
+        if (seen.notes.some((note) => rule.test(note.text))) {
+          failures.push(`note should not be there: ${rule}`);
+        }
+      }
+      for (const rule of notTold ?? []) {
+        if (seen.notes.some((note) => note.told && rule.test(note.text))) {
+          failures.push(`note should be "I gathered": ${rule}`);
+        }
       }
     }
   }

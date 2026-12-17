@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { app, BrowserWindow, dialog, ipcMain, shell } from "electron";
+import { app, BrowserWindow, dialog, ipcMain } from "electron";
 import { describeSource } from "../core/agenda.ts";
 import {
   checkBootstrapStatus,
@@ -17,6 +17,7 @@ import {
   type ConfigStore,
 } from "../core/config.ts";
 import { MASKED_SECRET } from "../core/configSecrets.ts";
+import type { HearingTimeline } from "./hearingTimeline.ts";
 import { registerTailscaleMeshIpc } from "./tailscaleMeshIpc.ts";
 import { type WindowsAgentPlatformController } from "../core/windowsAgentPlatform/index.ts";
 import { createOffTacticalOfficerStatus, MIN_TACTICAL_GSI_TOKEN_LENGTH, toTacticalOfficerSettingsView, type TacticalOfficerStatus } from "../shared/tacticalOfficer.ts";
@@ -39,7 +40,9 @@ import type { GuidedCoach } from "../core/guidedCoach.ts";
 import type { ManagedLlamaServerBackend } from "../core/llamaServerBackend.ts";
 import type { ModelRouter } from "../core/modelRouter.ts";
 import type { OpenLoopTracker } from "../core/openLoops.ts";
-import { ProjectWatchLedger } from "../core/projectWatchLedger.ts";
+import type { LessonsStore } from "../core/lessons.ts";
+import type { PracticeRuns } from "../core/practiceRun.ts";
+import type { ProjectWatchLedger } from "../core/projectWatchLedger.ts";
 import { type CallHushingState, type ExpressiveGpuTtsStatus, type MicDevicePreference, type MicHotplugState } from "../shared/nativeVoiceIpc.ts";
 import { benchmarkFirstLaunchHardware } from "../core/hardwareTuner.ts";
 import { describeHelperModel, HELPER_MODEL_KEYS, type HelperModelKey, type HelperModelStatus } from "../core/helperModels.ts";
@@ -66,8 +69,7 @@ import type { McpHub } from "../core/mcpClient.ts";
 import type { MissionBoard } from "../core/missionPlan.ts";
 import type { NoticeWatch } from "../core/notices.ts";
 import type { OfflineState } from "../core/offlineCoordinator.ts";
-import { writeExportFile } from "../core/exportFiles.ts";
-import { dataDir, modelsDir, ordersFile, resolveBundledRoot, stationDir, supportBundlesDir } from "../core/paths.ts";
+import { dataDir, modelsDir, ordersFile, resolveBundledRoot, stationDir } from "../core/paths.ts";
 import { classifyInferenceEndpoint, describeInferenceLocality } from "../core/openaiBackend.ts";
 import { sanitizePersonaText } from "../core/personaCard.ts";
 import {
@@ -89,12 +91,7 @@ import { excerpt, type StandingOrder } from "../core/standingOrders.ts";
 import { StationAccount } from "../core/stationAccount.ts";
 import type { CustomBrainModelManager } from "../core/customBrainModel.ts";
 import type { ResourceGovernor } from "../core/resourceGovernor.ts";
-import {
-  buildRedactedSupportBundle,
-  collectConfigRedactionLists,
-  formatSupportBundleJson,
-  type ConfigRedactionSource,
-} from "../core/supportBundle.ts";
+import type { ConfigRedactionSource } from "../core/supportBundle.ts";
 import { CUSTOM_BRAIN_IPC_CHANNELS, CUSTOM_BRAIN_RPC_METHODS, type CustomBrainDownloadProgressView, type CustomBrainRpcMap, type CustomBrainRpcMethod, type HardwareRecommendProfileResponse } from "../shared/customBrainIpc.ts";
 import { forShow, type ShownTrace, type TraceKeeper } from "../core/trace.ts";
 import { hardwareProfileFile } from "../core/transientDirs.ts";
@@ -130,6 +127,7 @@ import {
   ProfileBackupPassphraseSchema,
   SettingsPatchSchema,
 } from "./settingsSchema.ts";
+import { exportSupportBundle } from "./settingsHandlers/supportBundleIpc.ts";
 import { registerCloudCascadeIpc, resolveProbeApiKey } from "./settingsHandlers/cloudCascadeIpc.ts";
 import { registerCompanionSoulIpc } from "./settingsHandlers/companionSoulIpc.ts";
 import {
@@ -139,7 +137,11 @@ import {
 import { registerDreamingIpc } from "./settingsHandlers/dreamingIpc.ts";
 import { registerEvolutionSettingsIpc } from "./settingsHandlers/evolutionSettingsIpc.ts";
 import { registerMissionRecoveryIpc } from "./settingsHandlers/missionRecoveryIpc.ts";
+import { registerProjectWatchIpc } from "./settingsHandlers/projectWatchIpc.ts";
 import { registerSecurityGrantsIpc } from "./settingsHandlers/securityGrantsIpc.ts";
+import { registerLessonsIpc } from "./settingsHandlers/lessonsIpc.ts";
+import { registerStoriesSettingsIpc, type StoriesAccess } from "./settingsHandlers/storiesIpc.ts";
+import { registerVocabularyIpc } from "./settingsHandlers/vocabularyIpc.ts";
 import {
   applyExpressiveGpuTtsPatch,
   buildExpressiveGpuTtsSettingsView,
@@ -189,6 +191,8 @@ export interface SettingsIpcDeps {
   board?(): MissionBoard | null;
   searchBudget(): SearchBudget | null;
   designedVoices(): string[];
+  /** Her saying a word as a WAV data address (Listen). Absent in tests that never hear it. */
+  sayWord?(shown: string, voiceText: string, heardAs: readonly string[]): Promise<string | null>;
   fullVoiceReady(): boolean;
   createVoice(): Promise<void>;
   chooseBrain(choice: string): void;
@@ -272,6 +276,8 @@ export interface SettingsIpcDeps {
   offlineState?(): OfflineState | null;
   onOfflineChanged?(): void;
   onAmbientPresenceChanged?(): Promise<void> | void;
+  /** Self-repair's switch or tries changed: an attached daemon is told (`forwardSelfRepair`). */
+  onSelfRepairChanged?(): Promise<void> | void;
   checkConnectivity?(): Promise<OfflineState | null>;
   replayOfflineOutbox?(): Promise<{
     replayed: number;
@@ -342,7 +348,10 @@ export interface SettingsIpcDeps {
   >;
   episodicGraph?(): EpisodicGraph | null;
   dailyRituals?(): DailyRitualsManager | null;
+  stories?: StoriesAccess;
   openLoops?(): OpenLoopTracker | null;
+  lessons?(): LessonsStore | null;
+  practice?(): PracticeRuns | null;
   projectWatchLedger?(): ProjectWatchLedger | null;
   cloudProfileCard?(): CloudProfileCardStore | null;
   communityKeyStore?(): CommunityPublisherKeyring | null;
@@ -350,6 +359,8 @@ export interface SettingsIpcDeps {
   isSessionReadLocalOnly?(): boolean;
   modelRouter?(): ModelRouter | null;
   managedLlamaServer?(): ManagedLlamaServerBackend | null;
+  /** G23: since when her built-in engine stands in for her brain's server; null when it does not. */
+  builtInEngineHold?(): Promise<{ since: number } | null>;
   onCascadeChanged?(): Promise<void> | void;
   contextPulse?(): SemanticContextPulse | null;
   guidedCoach?(): GuidedCoach | null;
@@ -360,6 +371,7 @@ export interface SettingsIpcDeps {
   /** Phase 6 (`EM-9`): yields/restores main Stage 3D WebGL/WebGPU context for Avatar Studio. */
   onAvatarStudioStageYield?(req: { yield: boolean; reason: string }): void;
   latestTtfaMs?(): number | null;
+  hearing?(): Pick<HearingTimeline, "latest" | "recent" | "latestTypedAt"> | null;
   latestAecErleDb?(): number | null;
   approveMissionRecovery?(
     missionId: string,
@@ -437,6 +449,18 @@ export interface SettingsController {
   setGameModeYield(active: boolean): void;
   notifyHandsOff(active: boolean): void;
   notifyVaultLocked(locked: boolean): void;
+}
+
+/**
+ * Attached to a background daemon, her repairs run there and read its own settings, so this
+ * app's saved self-repair settings are sent to it (I3). Embedded, they are one store already.
+ */
+export async function forwardSelfRepair(
+  attached: { call(method: string, params?: Record<string, unknown>): Promise<unknown> } | null,
+  config: Pick<ConfigStore, "value">,
+): Promise<void> {
+  if (attached === null) return;
+  await attached.call("config.patch", { patch: { selfRepair: { ...config.value.selfRepair } } });
 }
 
 export function createSettingsController(deps: SettingsIpcDeps): SettingsController {
@@ -672,6 +696,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       alwaysListening: voice.alwaysListening,
       needsName: voice.needsName,
       otherNames: voice.otherNames,
+      vocabulary: [...voice.vocabulary],
       lookWithoutAsking: config.value.sight.withoutAsking,
       handsOff: config.value.handsOff,
       keepConversations: config.value.keepConversations,
@@ -851,9 +876,11 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       advancedSettings: config.value.advancedSettings,
       windowMode: config.value.windowMode,
       lowPowerStage: config.value.lowPowerStage,
+      stageFullFrameRate: config.value.stageFullFrameRate,
       webcamPresence: config.value.webcamPresence,
       hologramMode: config.value.hologramMode,
       windowPerching: config.value.windowPerching,
+      goWhereSheWorks: config.value.goWhereSheWorks,
       windowPerchingStatus:
         deps.windowPerchingStatus?.() ??
         (config.value.windowPerching
@@ -874,6 +901,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
               detail: DEFAULT_PERCH_OFF_DETAIL,
             }),
       liveSubtitles: { ...config.value.liveSubtitles },
+      selfRepair: { ...config.value.selfRepair },
       liveSubtitlesStatus:
         deps.liveSubtitlesStatus?.() ??
         (config.value.liveSubtitles.enabled
@@ -918,6 +946,10 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
               pauseReason: null,
             }),
       hotkeys: { ...config.value.hotkeys },
+      theseTwo: {
+        keepAccessibilityOn: config.value.theseTwo.keepAccessibilityOn,
+        readsSelections: process.platform === "linux",
+      },
       safeModeNotice: deps.safeModeStatus?.() ?? {
         active: false,
         consecutiveCrashes: 0,
@@ -1165,6 +1197,21 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
     } finally {
       deps.rebuildTrayMenu();
     }
+  }
+
+  /**
+   * His "keep accessibility on" switch (8A). Attached, it alone goes to the daemon, which merges it
+   * into its own: this copy's Chrome-note flag may be older than the daemon's. Embedded, the
+   * daemon's store is this one, and a top-level key replaces the whole object.
+   */
+  async function saveKeepAccessibilityOn(on: boolean): Promise<void> {
+    const client = deps.attachedClient?.() ?? null;
+    if (client === null) {
+      await config.update({ theseTwo: { ...config.value.theseTwo, keepAccessibilityOn: on } });
+      return;
+    }
+    const patch = { theseTwo: { keepAccessibilityOn: on } };
+    config.applyRemoteSnapshot(await client.call("config.patch", { patch }));
   }
 
   /** Applies a change from the settings panel the same way the tray menu would. */
@@ -1476,9 +1523,13 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
         : {}),
       ...(patch.windowMode !== undefined ? { windowMode: patch.windowMode } : {}),
       ...(patch.lowPowerStage !== undefined ? { lowPowerStage: patch.lowPowerStage } : {}),
+      ...(patch.stageFullFrameRate !== undefined
+        ? { stageFullFrameRate: patch.stageFullFrameRate }
+        : {}),
       ...(patch.webcamPresence !== undefined ? { webcamPresence: patch.webcamPresence } : {}),
       ...(patch.hologramMode !== undefined ? { hologramMode: patch.hologramMode } : {}),
       ...(patch.windowPerching !== undefined ? { windowPerching: patch.windowPerching } : {}),
+      ...(patch.goWhereSheWorks !== undefined ? { goWhereSheWorks: patch.goWhereSheWorks } : {}),
       ...(patch.liveSubtitles !== undefined
         ? {
             liveSubtitles: {
@@ -1486,6 +1537,9 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
               ...patch.liveSubtitles,
             },
           }
+        : {}),
+      ...(patch.selfRepair !== undefined
+        ? { selfRepair: { ...config.value.selfRepair, ...patch.selfRepair } }
         : {}),
       ...(patch.tacticalOfficer !== undefined
         ? (() => {
@@ -1580,6 +1634,12 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
               pushToTalk: (patch.hotkeys.pushToTalk ?? config.value.hotkeys.pushToTalk).trim().slice(0, 40),
               summonHide: (patch.hotkeys.summonHide ?? config.value.hotkeys.summonHide).trim().slice(0, 40),
               clickThrough: (patch.hotkeys.clickThrough ?? config.value.hotkeys.clickThrough).trim().slice(0, 40),
+              markSelection: (patch.hotkeys.markSelection ?? config.value.hotkeys.markSelection)
+                .trim()
+                .slice(0, 40),
+              dismissMarks: (patch.hotkeys.dismissMarks ?? config.value.hotkeys.dismissMarks)
+                .trim()
+                .slice(0, 40),
             },
           }
         : {}),
@@ -1743,6 +1803,8 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
           }
         : {}),
     });
+    const keepOn = patch.theseTwo?.keepAccessibilityOn;
+    if (keepOn !== undefined) await saveKeepAccessibilityOn(keepOn);
 
     const engine = deps.engine();
     const initiative = deps.initiative();
@@ -1811,6 +1873,11 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
         await deps.onAmbientPresenceChanged?.();
       });
     }
+    if (patch.selfRepair !== undefined) {
+      await attempt(async () => {
+        await deps.onSelfRepairChanged?.();
+      });
+    }
     if (patch.hardware !== undefined) {
       deps.resourceGovernor?.()?.setVramBudgetProfile(() => config.value.hardware.vramBudgetProfile);
       deps.onCustomBrainChanged?.();
@@ -1825,9 +1892,11 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
     if (
       patch.windowMode !== undefined ||
       patch.lowPowerStage !== undefined ||
+      patch.stageFullFrameRate !== undefined ||
       patch.webcamPresence !== undefined ||
       patch.hologramMode !== undefined ||
       patch.windowPerching !== undefined ||
+      patch.goWhereSheWorks !== undefined ||
       patch.stageOculesicsGaze !== undefined ||
       patch.stageNeuralFaceGesture !== undefined ||
       patch.stageAudio2FaceEndpoint !== undefined ||
@@ -1913,13 +1982,15 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       return;
     }
     const window = new BrowserWindow({
-      width: 760,
-      height: 800,
+      // Wide enough for the category rail beside the panels (settings.css, 900px and up).
+      width: 1000,
+      height: 820,
       minWidth: 380,
       minHeight: 420,
       show: false,
       autoHideMenuBar: true,
-      backgroundColor: "#59c8f5",
+      // The page's own deep-space colour (theme.css --void), so opening it does not flash.
+      backgroundColor: "#071225",
       title: "Astra Navi Desktop settings",
       webPreferences: buildHardenedWebPreferences({
         preload: join(import.meta.dirname, "../preload/settings.cjs"),
@@ -2029,77 +2100,11 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
   }
 
   async function exportSupportBundleNow(): Promise<SupportBundleResultView> {
-    const [selfRes, hwRes, bootRes] = await Promise.allSettled([
-      deps.runSelfCheck ? deps.runSelfCheck() : Promise.resolve(null),
-      probeHardwareView(false),
-      checkBootstrapStatus(),
-    ]);
-
-    const redaction = collectConfigRedactionLists(
-      {
-        ...config.value,
-        ...(deps.redactionConfigExtras?.() ?? {}),
-      },
-      {
-        stationUsername: stationAccount()?.username ?? null,
-      },
-    );
-
-    const enabledTier10Flags = Object.entries(config.value.tier10)
-      .filter(([, enabled]) => enabled)
-      .map(([key]) => key);
-
-    const bundle = buildRedactedSupportBundle({
-      appVersion: app.getVersion(),
-      // There is one edition, the free one; the field keeps the bundle format stable.
-      edition: "community",
-      platform: process.platform,
-      arch: process.arch,
-      nodeVersion: process.versions.node,
-      electronVersion: process.versions.electron,
-      desktopSessionNotice: deps.desktopSessionNotice?.() ?? null,
-      selfCheck: selfRes.status === "fulfilled" ? selfRes.value : null,
-      hardware: hwRes.status === "fulfilled" ? hwRes.value : null,
-      bootstrapStatus: bootRes.status === "fulfilled" ? bootRes.value : null,
-      recentErrors: deps.recentErrors?.() ?? [],
-      settingsSummary: {
-        brain: config.value.brain,
-        language: config.value.language,
-        voiceEngine: config.value.voice.engine,
-        speak: config.value.voice.speak,
-        handsOff: config.value.handsOff,
-        lookWithoutAsking: config.value.sight.withoutAsking,
-        yieldToGames: config.value.yieldToGames,
-        quietInGames: config.value.quietInGames,
-        fittingTools: config.value.fittingTools,
-        keepTraces: config.value.keepTraces,
-        advancedSettings: config.value.advancedSettings,
-        stationOpen: config.value.devices.station,
-        enabledTier10Flags,
-      },
-      credentialLiterals: redaction.credentials,
-      mcpEnvLiterals: redaction.mcpCredentials,
-      extraSecretLiterals: redaction.identifiers,
-      ...(deps.communityKeyStore?.()
-        ? { communityKeys: deps.communityKeyStore() ?? undefined }
-        : {}),
+    return exportSupportBundle({
+      deps,
+      probeHardware: probeHardwareView,
+      stationUsername: () => stationAccount()?.username ?? null,
     });
-
-    const json = formatSupportBundleJson(bundle);
-    // Readable on purpose, so in her exports folder: never in the data folder.
-    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-    const filePath = join(supportBundlesDir(), `astra-navi-support-${stamp}.json`);
-    await writeExportFile(filePath, json, { dataDir: dataDir() });
-    try {
-      shell.showItemInFolder(filePath);
-    } catch {
-      // Headless / sandboxed environments may lack a file manager portal.
-    }
-    return {
-      path: filePath,
-      bytes: Buffer.byteLength(json, "utf8"),
-      redactions: bundle.redactionsApplied,
-    };
   }
 
   function registerSettingsIpc(): void {
@@ -2480,6 +2485,22 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       dataDir: deps.dataDir,
     });
 
+    registerVocabularyIpc({
+      config,
+      assertSettingsWindow,
+      isDataLocked,
+      settingsView,
+      attachedClient: deps.attachedClient,
+      sayWord: deps.sayWord,
+    });
+
+    registerLessonsIpc({
+      ...deps,
+      assertSettingsWindow,
+      assertDataUnlocked,
+      getSettingsWindow: () => settingsWindow,
+    });
+
     registerCompanionSoulIpc({
       config,
       assertSettingsWindow,
@@ -2494,19 +2515,26 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       onMemoryChanged: deps.onMemoryChanged,
       episodicGraph: deps.episodicGraph,
       dailyRituals: deps.dailyRituals,
+      stories: deps.stories,
       openLoops: deps.openLoops,
+      lessons: deps.lessons,
+      practice: deps.practice,
       isDataLocked,
       resourceGovernor: deps.resourceGovernor,
       attentionArbiter: deps.attentionArbiter,
       modelRouter: deps.modelRouter,
       traces: () => forShow(deps.traces.list()),
       latestTtfaMs: deps.latestTtfaMs,
+      hearing: deps.hearing,
       latestAecErleDb: deps.latestAecErleDb,
       attachedClient: deps.attachedClient,
       encryptedStore: deps.encryptedStore,
       dataDir: deps.dataDir,
       workspaceDir: deps.workspaceDir,
     });
+
+    const storyDeps = { stories: deps.stories, attachedClient: deps.attachedClient };
+    registerStoriesSettingsIpc({ ...storyDeps, assertSettingsWindow, assertDataUnlocked });
 
     registerCloudCascadeIpc({
       config,
@@ -2531,6 +2559,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       isSessionReadLocalOnly: deps.isSessionReadLocalOnly,
       modelRouter: deps.modelRouter,
       managedLlamaServer: deps.managedLlamaServer,
+      builtInEngineHold: deps.builtInEngineHold,
       onInferenceChanged: deps.onInferenceChanged,
       onCascadeChanged: deps.onCascadeChanged,
       attachedClient: deps.attachedClient,
@@ -2648,87 +2677,11 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       attachedClient: deps.attachedClient,
     });
 
-    let fallbackProjectLedger: ProjectWatchLedger | null = null;
-    const resolveProjectLedger = async (): Promise<ProjectWatchLedger> => {
-      const injected = deps.projectWatchLedger?.() ?? null;
-      const target =
-        injected ??
-        (fallbackProjectLedger ??= new ProjectWatchLedger(
-          join(deps.dataDir?.() || dataDir(), "project-watch-ledger.json"),
-          { encryptedStore: deps.encryptedStore?.() ?? null, isLocked: isDataLocked },
-        ));
-      if (!isDataLocked()) await target.ensureLoaded();
-      return target;
-    };
-    const asRecord = (raw: unknown): Record<string, unknown> =>
-      raw && typeof raw === "object" && !Array.isArray(raw)
-        ? (raw as Record<string, unknown>)
-        : {};
-
-    ipcMain.handle("settings:project-watch-list", async (event) => {
-      assertSettingsWindow(event);
-      assertDataUnlocked("reading tracked projects");
-      const client = deps.attachedClient?.() ?? null;
-      if (client) return client.call("projectWatch.list", {});
-      return (await resolveProjectLedger()).list();
-    });
-    ipcMain.handle("settings:project-watch-select", async (event, raw: unknown) => {
-      assertSettingsWindow(event);
-      assertDataUnlocked("selecting a tracked project");
-      const params = asRecord(raw);
-      const client = deps.attachedClient?.() ?? null;
-      if (client) return client.call("projectWatch.select", params);
-      return (await resolveProjectLedger()).selectProject(
-        params as Parameters<ProjectWatchLedger["selectProject"]>[0],
-      );
-    });
-    ipcMain.handle("settings:project-watch-update-memory", async (event, raw: unknown) => {
-      assertSettingsWindow(event);
-      assertDataUnlocked("updating tracked project memory");
-      const params = asRecord(raw);
-      const client = deps.attachedClient?.() ?? null;
-      if (client) return client.call("projectWatch.updateMemory", params);
-      const projectId = typeof params["projectId"] === "string" ? params["projectId"] : "";
-      return (await resolveProjectLedger()).updateMemory({
-        ...(params as Omit<Parameters<ProjectWatchLedger["updateMemory"]>[0], "projectId">),
-        projectId,
-      });
-    });
-    ipcMain.handle("settings:project-watch-retire-alert", async (event, raw: unknown) => {
-      assertSettingsWindow(event);
-      assertDataUnlocked("retiring a tracked build alert");
-      const params = asRecord(raw);
-      const client = deps.attachedClient?.() ?? null;
-      if (client) return client.call("projectWatch.retireAlert", params);
-      return (await resolveProjectLedger()).retireAlert(
-        params as Parameters<ProjectWatchLedger["retireAlert"]>[0],
-      );
-    });
-    ipcMain.handle("settings:project-watch-game-summary", async (event, raw: unknown) => {
-      assertSettingsWindow(event);
-      assertDataUnlocked("reading tracked project game summary");
-      const params = asRecord(raw);
-      const client = deps.attachedClient?.() ?? null;
-      if (client) return client.call("projectWatch.gameSummary", params);
-      const ledger = await resolveProjectLedger();
-      if (typeof params["gameActive"] === "boolean") ledger.setGameModeActive(params["gameActive"]);
-      return ledger.buildPostGameSummary({
-        ...(typeof params["projectId"] === "string" ? { projectId: params["projectId"] } : {}),
-        ...(typeof params["markSurfaced"] === "boolean"
-          ? { markSurfaced: params["markSurfaced"] }
-          : {}),
-      });
-    });
-    ipcMain.handle("settings:project-watch-forget", async (event, raw: unknown) => {
-      assertSettingsWindow(event);
-      assertDataUnlocked("forgetting a tracked project");
-      const params = asRecord(raw);
-      const client = deps.attachedClient?.() ?? null;
-      if (client) return client.call("projectWatch.forget", params);
-      return (await resolveProjectLedger()).forget({
-        projectId: typeof params["projectId"] === "string" ? params["projectId"] : "",
-        ...(typeof params["targetName"] === "string" ? { targetName: params["targetName"] } : {}),
-      });
+    registerProjectWatchIpc({
+      ...deps,
+      assertSettingsWindow,
+      assertDataUnlocked,
+      isDataLocked,
     });
   }
 

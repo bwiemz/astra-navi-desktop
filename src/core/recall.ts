@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { replaceInternalCaptain } from "./characterLayer.ts";
+import { provenanceMark } from "./memoryProvenance.ts";
 import type { Embedder } from "./embedder.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
 import type { EpisodeRecord } from "./episodic.ts";
@@ -11,6 +12,7 @@ import {
   computeActrActivation,
   inferProvenanceClass,
   isActiveMemory,
+  isHeldForReview,
   isProactiveCooldownActive,
   isUntrustedOrLocalOnlyMemory,
   meaningfulTokens,
@@ -617,6 +619,7 @@ export class Recall {
     const pool = rawPool.filter(
       (m) =>
         !skip.has(m.kind) &&
+        m.heldForReview !== true &&
         (options.includeQuarantined === true || m.quarantined !== true) &&
         (options.includeOutsideTainted === true ||
           !isUntrustedOrLocalOnlyMemory({ ...m, quarantined: false })) &&
@@ -1018,7 +1021,12 @@ export class Recall {
     const activeExclusion = this.exclusionPolicy ?? this.store.getExclusionPolicy();
     const candidates = this.store
       .all()
-      .filter((memory) => kinds.includes(memory.kind) && !activeExclusion?.isMemoryExcluded(memory));
+      .filter(
+        (memory) =>
+          kinds.includes(memory.kind) &&
+          !isHeldForReview(memory) &&
+          !activeExclusion?.isMemoryExcluded(memory),
+      );
     if (candidates.length === 0) return null;
     try {
       // Both sides are embedded the same way here: this compares two statements with
@@ -1217,7 +1225,7 @@ export function describeRecalled(recalled: readonly Recalled[], userAddress?: st
         case "skill":
           return `- You have done "${memory.text}" ${forUser} ${memory.hits} time${memory.hits === 1 ? "" : "s"}. What worked: ${points || "(no steps noted)"}`;
         default:
-          return `- (${memory.kind}) ${memory.text}`;
+          return `- [${memory.id}] (${memory.kind}, ${provenanceMark(inferProvenanceClass(memory))}) ${memory.text}`;
       }
     })
     .join("\n");

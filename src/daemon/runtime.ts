@@ -10,10 +10,11 @@ import { Agenda } from "../core/agenda.ts";
 import { AgendaWatch } from "../core/agendaWatch.ts";
 import { AntiCheatBoundaryGuard } from "../core/antiCheatGuard.ts";
 import {
-  AttentionArbiter,
+  type AttentionArbiter,
   deriveAttentionState,
   signalsFromOsContext,
 } from "../core/attention.ts";
+import type { BuildWatchSupervisor } from "../core/buildWatchSupervisor.ts";
 import { ConversationArchive } from "../core/archive.ts";
 import { takeAwayMessage } from "../core/awayMessage.ts";
 import { BackgroundBrowserHands } from "../core/backgroundBrowserHands.ts";
@@ -25,10 +26,7 @@ import { ConfigStore, type Config } from "../core/config.ts";
 import { CompanionStateStore } from "../core/companionState.ts";
 import { SemanticContextPulse } from "../core/contextPulse.ts";
 import { DailyRitualsManager } from "../core/dailyRituals.ts";
-import {
-  classifyTriggerCategory,
-  InterruptionTelemetryStore,
-} from "../core/interruptionTelemetry.ts";
+import { InterruptionTelemetryStore } from "../core/interruptionTelemetry.ts";
 import { CustomBrainModelManager, createConfigStoreCustomBrainAdapter } from "../core/customBrainModel.ts";
 import {
   benchmarkFirstLaunchHardware,
@@ -39,6 +37,7 @@ import {
   hasSavedUserDataFromSignals,
   shouldPromptRecoveryKey,
 } from "../core/keyRecovery.ts";
+import { isQueueTaskId } from "../core/queueTaskId.ts";
 import { ResourceGovernor } from "../core/resourceGovernor.ts";
 import type { ConfigRedactionSource } from "../core/supportBundle.ts";
 import { maskConfigSecrets } from "../core/configSecrets.ts";
@@ -78,6 +77,7 @@ import { LocalEngine } from "../core/engine.ts";
 import { detectEnvironment, type EnvironmentFacts } from "../core/environment.ts";
 import { EpisodicGraph } from "../core/episodic.ts";
 import { ExclusionPolicy } from "../core/exclusionPolicy.ts";
+import { FastFollowUps } from "../core/fastFollowUps.ts";
 import { FastVoiceTimerManager, warmFastVoiceEarcons, type FastVoiceAudioFrame, type FastVoiceCommandResult, type FastVoiceLatencyTelemetry } from "../core/fastVoiceCommands.ts";
 import type { DesktopApp } from "../core/apps.ts";
 import { Fleet } from "../core/fleet.ts";
@@ -92,6 +92,7 @@ import { createOffTacticalOfficerStatus, type TacticalOfficerStatus } from "../s
 import { createOffWindowsAgentPlatformStatus, type WindowsAgentPlatformStatus } from "../shared/windowsAgentPlatform.ts";
 import { searchEverywhere } from "../core/knowledge.ts";
 import { Learner, quietTimeFor, withoutSecrets, type Learned } from "../core/learner.ts";
+import { LessonsStore } from "../core/lessons.ts";
 import {
   registerEcosystemSubsystem,
   type EcosystemSubsystemHandle,
@@ -129,6 +130,7 @@ import type { PeerStateSyncEngine } from "../core/peerSync.ts";
 import { autoStartIdeBridge, defaultIdeBridgeStatePath, type IdeBridgeRedactionConfig, type IdeBridgeServer } from "../core/ideBridge.ts";
 import { OpenLoopTracker } from "../core/openLoops.ts";
 import { OsContextEventBus } from "../core/osEventBus.ts";
+import type { PracticeRuns } from "../core/practiceRun.ts";
 import type { PluginSandbox } from "../core/pluginSandbox.ts";
 import type { PluginRegistry } from "../core/pluginSdk.ts";
 import type { PluginSandboxPlatformSummary } from "../shared/wasmPluginSandbox.ts";
@@ -140,6 +142,7 @@ import { XdgDesktopPortalAdapter } from "../core/platform/xdgPortal.ts";
 import { type ProviderAdapter } from "../core/providers/index.ts";
 import { sealPreRestoreBackups } from "../core/profileBackup.ts";
 import { Reach } from "../core/reach.ts";
+import { type AccessibilitySwitch, createAccessibilitySwitch, stopAccessibilitySwitch } from "../core/accessibilitySwitch.ts";
 import { Recall } from "../core/recall.ts";
 import { ReminderStore } from "../core/reminders.ts";
 import { ResearchDesk, researchReport } from "../core/research.ts";
@@ -164,11 +167,7 @@ import {
 } from "../core/skillMdLoader.ts";
 import { dataWasSetAside, openImportedSkillRecordAtStart, type ImportedSkillEntry, type ImportedSkillRecord } from "../core/importedSkillRecord.ts";
 import { ensureLocalCopyKey } from "../core/snapshotVault.ts";
-import {
-  formatRawPointerContext,
-  SpatialContextBinder,
-  type SpatialContext,
-} from "../core/spatialBinding.ts";
+import { SpatialContextBinder } from "../core/spatialBinding.ts";
 import { excerpt, StandingOrders } from "../core/standingOrders.ts";
 import { CharacterStateMachine } from "../core/characterState.ts";
 import { CompanionSenses } from "../core/companionSenses.ts";
@@ -189,6 +188,8 @@ import { type DiagnoseRedBuildContext, type UnrealBuildWatcher, type UnrealRedBu
 import { tidyDeviceName } from "../core/station.ts";
 import { findAlerts, readShipStatus } from "../core/status.ts";
 import type { HerStore } from "../core/store.ts";
+import { StoriesStore } from "../core/storiesStore.ts";
+import { StoryOffers, type Stories } from "../core/storyOffers.ts";
 import type { MemorySyncBridge } from "../core/sync/memorySyncBridge.ts";
 import type { SyncPairing } from "../core/sync/syncPairing.ts";
 import { forShow, TraceKeeper, type TurnTrace } from "../core/trace.ts";
@@ -213,7 +214,6 @@ import {
   LinuxPactlCallProbe,
   type NativeSubstrateMediaStateLike,
 } from "../core/voice/callHushing.ts";
-import { USER_VOCAL_TONES, type UserVocalTone } from "../core/voice/expressiveAudio.ts";
 import { NATIVE_VOICE_IPC_CHANNELS } from "../shared/nativeVoiceIpc.ts";
 import { type HeardAudioFormat } from "../core/voice/heardAudio.ts";
 import { readWebPage, type SearchResult } from "../core/web.ts";
@@ -229,6 +229,9 @@ import {
   type DaemonRpcHandler,
 } from "./ipcServer.ts";
 import { generateServiceUnit, type ServiceUnitOptions } from "./serviceUnits.ts";
+import { sealLegacyKeysAndState } from "./sealLegacyKeys.ts";
+import { openHeldForLater, type HeldForLater } from "./heldForLaterWiring.ts";
+import { registerSelfRepairSubsystem } from "./selfRepairSubsystem.ts";
 import {
   createAgencyMissionHandlers,
   type AgencyMissionController,
@@ -244,19 +247,32 @@ import {
   createEvolutionSdftController,
   mirrorPendingMissionRecoveryToInbox,
   openHerStoreWithAbort,
-  sealLegacyKeysAndState,
   type EvolutionSdftController,
 } from "./handlers/evolutionSdftHandlers.ts";
 import type { P6AmbientAndAncsSubsystems } from "../core/ambientPresence.ts";
 import type { AsyncLongBuildTracker } from "../core/unrealBuildWatch.ts";
 import { createBuildWatchHandlers, type BuildWatchHandlers } from "./handlers/buildWatchHandlers.ts";
+import { createLessonsHandlers, lessonOutcomeDeps, practiceRunsFor } from "./handlers/lessonsHandlers.ts";
 import {
   createCloudCascadeHandlers,
-  isValidProviderKind,
-  VALID_PROVIDER_KINDS,
   type CloudCascadeController,
   type RecallModelStatus,
 } from "./handlers/cloudCascadeHandlers.ts";
+import { isValidProviderKind, VALID_PROVIDER_KINDS } from "./handlers/providerChoices.ts";
+import { buildMarksRpcHandlers } from "./handlers/marksHandlers.ts";
+import { TheseTwoWiring } from "./theseTwoWiring.ts";
+import {
+  createWatchSupervisorHandlers,
+  type WatchSupervisorHandlers,
+} from "./handlers/watchSupervisorHandlers.ts";
+import {
+  answerFastVoiceFirst,
+  createChatHoldHandlers,
+  withPointerText,
+  type ChatHoldController,
+  type ChatSendInput,
+  type ChatSendResult,
+} from "./handlers/chatHoldHandlers.ts";
 import {
   createCompanionHandlers,
   type CompanionController,
@@ -283,23 +299,16 @@ import {
   type HearingTranscriber,
   type VoiceAudioController,
 } from "./handlers/voiceAudioHandlers.ts";
+import type { RoomProtocolsController } from "./handlers/roomProtocolsHandlers.ts";
+import type { WorldProactivityController } from "./handlers/worldProactivityHandlers.ts";
+import type { ReachyMiniController } from "./handlers/reachyMiniHandlers.ts";
 import {
-  createRoomProtocolsHandlers,
-  type RoomProtocolsController,
-} from "./handlers/roomProtocolsHandlers.ts";
-import {
-  createDreaming3PccHandlers,
-  type Dreaming3PccController,
-} from "./handlers/dreaming3PccHandlers.ts";
-import {
-  createWorldProactivityHandlers,
-  type WorldProactivityController,
-} from "./handlers/worldProactivityHandlers.ts";
-import {
-  createReachyMiniHandlers,
-  type ReachyMiniController,
-} from "./handlers/reachyMiniHandlers.ts";
+  createTelemetryAttentionArbiter,
+  createV5RuntimeHandlers,
+  type V5RuntimeHandlers,
+} from "./handlers/v5RuntimeWiring.ts";
 
+import { daemonWorkPresence } from "./workPresence.ts";
 import { settledWithin, unlessAborted } from "./abortableWaits.ts";
 import { PointerTakeover } from "./pointerTakeover.ts";
 import { START_GATE_EXEMPT_METHODS, StartGate } from "./startGate.ts";
@@ -384,9 +393,11 @@ export class AstraDaemon {
   /** He has taken his mouse and keyboard back ("leave my mouse alone"), until "resume hands". */
   private readonly takeover = new PointerTakeover(() => this.isLocked() || this.screenLocked);
   private attentionArbiter: AttentionArbiter | null = null;
+  private heldForLater: HeldForLater | null = null;
   private interruptionTelemetry: InterruptionTelemetryStore | null = null;
   private openLoops: OpenLoopTracker | null = null;
   private dailyRituals: DailyRitualsManager | null = null;
+  private stories: Stories | null = null;
   private ritualsTimer: NodeJS.Timeout | null = null;
   private ideBridgeServer: IdeBridgeServer | null = null;
   private ideBridgeRedaction: IdeBridgeRedactionConfig | null = null;
@@ -395,6 +406,8 @@ export class AstraDaemon {
   private contextPulse: SemanticContextPulse | null = null;
   private visualGrounder: HybridVisualGrounder | null = null;
   private cloudProfileCard: CloudProfileCardStore | null = null;
+  private lessons: LessonsStore | null = null;
+  private practiceRuns: PracticeRuns | null = null;
   private communityKeyStore: CommunityPublisherKeyring | null = null;
   private companionState: CompanionStateStore | null = null;
   private resourceGovernor: ResourceGovernor | null = null;
@@ -404,6 +417,7 @@ export class AstraDaemon {
   private configuredWeatherPlaces: string[] = [];
   private compiledSkills: CompiledSkillStore | null = null;
   private antiCheatGuard: AntiCheatBoundaryGuard | null = null;
+  private accessibilitySwitch: AccessibilitySwitch | null = null;
   private platformAdapter: PlatformAdapter | null = null;
   private portal: XdgDesktopPortalAdapter | null = null;
   private dataRoutingPolicy: DataRoutingPolicy | null = null;
@@ -464,6 +478,7 @@ export class AstraDaemon {
   private board: MissionBoard | null = null;
   private missionInbox: MissionInboxStore | null = null;
   private fastVoiceTimers: FastVoiceTimerManager | null = null;
+  private fastFollowUps: FastFollowUps | null = null;
   private semanticResolver: SemanticResolver | null = null;
   private guidedCoach: GuidedCoach | null = null;
   private spatialBinder: SpatialContextBinder | null = null;
@@ -530,14 +545,15 @@ export class AstraDaemon {
   private readonly cloudCascade: CloudCascadeController;
   private readonly syncConnectors: SyncConnectorsController;
   private readonly companion: CompanionController;
+  private readonly chatHold: ChatHoldController;
+  private readonly watchSupervisor: WatchSupervisorHandlers;
   private readonly voiceAudio: VoiceAudioController;
-  private readonly roomProtocols: RoomProtocolsController;
-  private readonly worldProactivity: WorldProactivityController;
-  private readonly dreaming3Pcc: Dreaming3PccController;
-  private readonly reachyMini: ReachyMiniController;
+  private readonly v5Handlers: V5RuntimeHandlers;
   private readonly configRecovery: ConfigRecoveryController;
   private readonly ambientContinuity: AmbientContinuityController;
   private readonly buildWatch: BuildWatchHandlers;
+  /** "These two" (8A): his marks A and B, kept in memory only. */
+  private readonly theseTwo: TheseTwoWiring;
   private readonly evolutionSdft: EvolutionSdftController;
 
   constructor(options: AstraDaemonOptions = {}) {
@@ -609,6 +625,7 @@ export class AstraDaemon {
       getMissions: () => this.missions,
       getApprovalDesk: () => this.approvalDesk,
       getMissionInbox: () => this.missionInbox,
+      getAgentQueue: () => this.agentQueue,
       getGuidedCoach: () => this.guidedCoach,
       getTacticalOfficer: () => this.tacticalOfficer,
       getTacticalOfficerStatus: () => this.getTacticalOfficerStatus(),
@@ -675,7 +692,7 @@ export class AstraDaemon {
       getOpenLoops: () => this.openLoops,
       getInterruptionTelemetry: () => this.interruptionTelemetry,
       getHostRamKvTier: () => this.cloudCascade.getManagedLlamaServer()?.getHostRamKvTierManager() ?? null,
-      getDreaming3Compartments: () => this.dreaming3Pcc.getDreaming3Manager(),
+      getDreaming3Compartments: () => this.v5Handlers.dreaming3Pcc.getDreaming3Manager(),
       getSkillLoader: () => this.skillLoader,
       getImportedSkillRecord: () => this.importedSkillRecord,
       getListenersStatus: () => this.getListenersStatus(),
@@ -716,10 +733,32 @@ export class AstraDaemon {
       getEpisodicGraph: () => this.episodicGraph,
       getOpenLoops: () => this.openLoops,
       getDailyRituals: () => this.dailyRituals,
+      getLessons: () => this.lessons,
+      getPracticeRuns: () => this.getPracticeRuns(),
+      getStories: () => this.getStories(),
       getIpcServer: () => this.ipcServer,
       forgetPastExchanges: () => this.forgetPastExchanges(),
       briefingDayEnd: this.options.briefingDayEnd,
       formatAgendaBriefing: this.options.formatAgendaBriefing,
+    });
+    this.chatHold = createChatHoldHandlers({
+      getBrain: () => this.brain,
+      getSpatialBinder: () => this.spatialBinder,
+      sendChat: (input, onEvent) => this.sendChat(input, onEvent),
+      handleFastVoiceUtterance: (text, options) => this.handleFastVoiceUtterance(text, options),
+      clearFastFollowUps: () => this.fastFollowUps?.clear(),
+    });
+    this.watchSupervisor = createWatchSupervisorHandlers({
+      dataPath: this.dataPath,
+      getEncryptedStore: () => this.encryptedStore,
+      getInitiative: () => this.initiative,
+      getMissionInbox: () => this.missionInbox,
+      getReach: () => this.reach,
+      getWorkspace: () => this.getWorkspaceDir(),
+      getIdeBridgeServer: () => this.ideBridgeServer,
+      showNotice: (text) => this.showNotice(text),
+      getStories: () => this.getStories(),
+      overrides: this.options.buildWatchOverrides,
     });
     this.voiceAudio = createVoiceAudioHandlers({
       config: this.config,
@@ -731,8 +770,11 @@ export class AstraDaemon {
       hearingOverrides: this.options.hearingOverrides,
       getBrain: () => this.brain,
       getFastVoiceTimers: () => this.fastVoiceTimers,
+      getFastFollowUps: () => this.fastFollowUps,
       getMissionInbox: () => this.missionInbox,
       getGameWatch: () => this.gameWatch,
+      getBuildWatch: () => this.watchSupervisor.supervisor(),
+      getStandingOrders: () => this.orders,
       getResourceGovernor: () => this.resourceGovernor,
       getIpcServer: () => this.ipcServer,
       setHandsOff: (off) => this.setHandsOff(off),
@@ -740,37 +782,24 @@ export class AstraDaemon {
       onVoiceStopSpeaking: (options) => this.uiBridge.onVoiceStopSpeaking?.(options),
       onVoiceMuteChanged: (state) => this.uiBridge.onVoiceMuteChanged?.(state),
     });
-    this.roomProtocols = createRoomProtocolsHandlers({
+    this.v5Handlers = createV5RuntimeHandlers({
       config: this.config,
-      getResourceGovernor: () => this.resourceGovernor,
-      getMcpHub: () => this.mcpHub,
-      getSequenceGuard: () => this.getSequenceGuard(),
-      getExclusionPolicy: () => this.memoryStore?.getExclusionPolicy() ?? undefined,
-    });
-    this.worldProactivity = createWorldProactivityHandlers({
-      config: this.config,
+      dataPath: this.dataPath,
       getBrain: () => this.brain,
       getDryRunner: () => this.safetyHandle?.dryRunner ?? this.brain?.getSafetyServices().dryRunner ?? null,
       getAttentionArbiter: () => this.attentionArbiter,
       getInterruptionTelemetry: () => this.interruptionTelemetry,
-      getWorkspaceDir: () => this.getWorkspaceDir(),
-      isLocked: () => this.isLocked() || this.screenLocked,
-    });
-    this.dreaming3Pcc = createDreaming3PccHandlers({
-      dataPath: this.dataPath,
       getEncryptedStore: () => this.encryptedStore,
+      getResourceGovernor: () => this.resourceGovernor,
+      getMcpHub: () => this.mcpHub,
+      getSequenceGuard: () => this.getSequenceGuard(),
+      getExclusionPolicy: () => this.memoryStore?.getExclusionPolicy() ?? undefined,
+      getGameWatch: () => this.gameWatch,
+      getWorkspaceDir: () => this.getWorkspaceDir(),
       isLocked: () => this.isLocked() || this.screenLocked,
       getMemoryStore: () => this.memoryStore,
       getMemoryOs: () => this.syncConnectors.getMemoryOsIfUnlocked(),
       getErasureReceiptStore: () => this.syncConnectors.getErasureReceiptStoreIfUnlocked(),
-    });
-    this.reachyMini = createReachyMiniHandlers({
-      config: this.config,
-      getBrain: () => this.brain,
-      getResourceGovernor: () => this.resourceGovernor,
-      getGameWatch: () => this.gameWatch,
-      getWyomingRouter: () => this.roomProtocols.getWyomingRouter(),
-      isScreenLocked: () => this.isLocked() || this.screenLocked,
     });
     this.configRecovery = createConfigRecoveryHandlers({
       config: this.config,
@@ -823,6 +852,18 @@ export class AstraDaemon {
       getMissionInbox: () => this.missionInbox, getInitiative: () => this.initiative, getIpcServer: () => this.ipcServer,
       getSharedAttention: () => this.sharedAttention, getWorkspaceDir: () => this.getWorkspaceDir(), runCompanionDiagnose: (opts) => this.companion.diagnoseUnrealRedBuild(opts),
       unrealBuildWatchers: this.unrealBuildWatchers, getCalmBuildWatcher: () => this.calmFabric?.buildWatcher ?? null, getLongBuildTracker: () => this.ambientContinuity.getLongBuildTracker(),
+    });
+    this.theseTwo = new TheseTwoWiring({
+      config: this.config,
+      emit: (event) => this.emitBrainEvent(event),
+      onConfigChanged: (path) => this.ipcServer?.broadcastEvent("config:changed", { path }),
+      desktopClipboard: this.uiBridge.onMarksClipboard, // embedded; attached asks who pressed
+      locked: () => this.screenLocked || this.isLocked(),
+      adapter: () => this.platformAdapter,
+      accessibilitySwitch: () => this.accessibilitySwitch,
+      ideBridge: () => this.ideBridgeServer,
+      exclusionPolicy: () => this.memoryStore?.getExclusionPolicy() ?? null,
+      approvedRoots: () => this.getBuildWatch()?.approvedRoots() ?? [],
     });
     this.evolutionSdft = createEvolutionSdftController({
       dataPath: this.dataPath,
@@ -989,7 +1030,7 @@ export class AstraDaemon {
     return this.syncConnectors.getErasureReceiptStoreIfUnlocked();
   }
   getDreaming3Controller() {
-    return this.dreaming3Pcc;
+    return this.v5Handlers.dreaming3Pcc;
   }
   getStore(): HerStore | null {
     return this.store;
@@ -1030,8 +1071,9 @@ export class AstraDaemon {
     const next = Boolean(locked);
     this.screenLocked = next;
     this.ambientContinuity.setLocked(next);
-    void this.reachyMini.onPrivacyStateChange({ screenLocked: next }).catch(() => undefined);
+    void this.v5Handlers.reachyMini.onPrivacyStateChange({ screenLocked: next }).catch(() => undefined);
     if (next) {
+      this.theseTwo.onLock(); // both marks and a pending copy go (sleep reaches here as a lock)
       this.emitClearedGaze(false, true);
       this.missions?.handleVaultLock();
       void killActiveWorkflows("screen-lock").catch(() => undefined);
@@ -1041,7 +1083,7 @@ export class AstraDaemon {
   }
   killSyncHandsOff(off: boolean): void {
     this.ambientContinuity.setHandsOff(off);
-    void this.reachyMini.onPrivacyStateChange({ handsOff: off }).catch(() => undefined);
+    void this.v5Handlers.reachyMini.onPrivacyStateChange({ handsOff: off }).catch(() => undefined);
     if (off) {
       this.emitClearedGaze(true, false);
       this.missions?.abortAllSubWorkers("hands-off");
@@ -1122,6 +1164,9 @@ export class AstraDaemon {
   getDailyRituals(): DailyRitualsManager | null {
     return this.dailyRituals;
   }
+  getStories(): Stories | null {
+    return this.stories;
+  }
   getIdeBridgeServer(): IdeBridgeServer | null {
     return this.ideBridgeServer;
   }
@@ -1140,6 +1185,19 @@ export class AstraDaemon {
   getCloudProfileCard(): CloudProfileCardStore | null {
     return this.cloudProfileCard;
   }
+  getLessons(): LessonsStore | null {
+    return this.lessons;
+  }
+  /** Built on first use: her coach comes up long after her lessons. */
+  getPracticeRuns(): PracticeRuns | null {
+    if (!this.practiceRuns && this.lessons && this.guidedCoach) {
+      this.practiceRuns = practiceRunsFor(this.lessons, this.guidedCoach, this.lessonChecks(), this.platformAdapter);
+    }
+    return this.practiceRuns;
+  }
+  private lessonChecks() {
+    return lessonOutcomeDeps(this.dataPath, () => this.memoryStore?.getExclusionPolicy() ?? null);
+  }
   getCommunityKeyStore(): CommunityPublisherKeyring | null {
     return this.communityKeyStore;
   }
@@ -1148,6 +1206,17 @@ export class AstraDaemon {
   }
   getManagedLlamaServer(): ManagedLlamaServerBackend | null {
     return this.cloudCascade.getManagedLlamaServer();
+  }
+  /**
+   * G23: self-repair's built-in engine standing in for her brain's server, which would not start
+   * (true), or her replies back to the server (false).
+   */
+  setBuiltInEngineHold(held: boolean): Promise<void> {
+    return this.cloudCascade.setBuiltInEngineHold(held);
+  }
+  /** G23: the server binary the managed server would run now, held or not; null with none. */
+  managedServerBinary(): string | null {
+    return this.cloudCascade.managedServerBinary();
   }
   getHandoffContinuity(): HandoffContinuityManager | null {
     return this.handoffContinuity;
@@ -1314,8 +1383,14 @@ export class AstraDaemon {
   getProactiveTuning(): ProactiveTuningEngine | null {
     return this.proactiveTuning;
   }
+  getBuildWatch(): BuildWatchSupervisor | null {
+    return this.watchSupervisor.supervisor();
+  }
   getFastVoiceTimers(): FastVoiceTimerManager | null {
     return this.fastVoiceTimers;
+  }
+  getFastFollowUps(): FastFollowUps | null {
+    return this.fastFollowUps;
   }
   getFastVoiceTelemetry(): readonly FastVoiceLatencyTelemetry[] {
     return this.voiceAudio.getFastVoiceTelemetry();
@@ -1408,13 +1483,13 @@ export class AstraDaemon {
     return this.resourceGovernor;
   }
   getRoomProtocols(): RoomProtocolsController {
-    return this.roomProtocols;
+    return this.v5Handlers.roomProtocols;
   }
   getWorldProactivity(): WorldProactivityController {
-    return this.worldProactivity;
+    return this.v5Handlers.worldProactivity;
   }
   getReachyMini(): ReachyMiniController {
-    return this.reachyMini;
+    return this.v5Handlers.reachyMini;
   }
 
   /** Waits up to `timeoutMs` for the background boot hardware probe (if active) so VRAM cards hydrate cleanly. */
@@ -1740,12 +1815,9 @@ export class AstraDaemon {
     await this.pauseActiveQueueJobs("hands-off enabled");
   }
   async runQueuedTask(
-    task: string,
-    signal?: AbortSignal,
-    jobId?: string,
-    onOutsideText?: () => void,
+    ...args: Parameters<AgencyMissionController["runQueuedTask"]>
   ): Promise<string> {
-    return this.agencyMission.runQueuedTask(task, signal, jobId, onOutsideText);
+    return this.agencyMission.runQueuedTask(...args);
   }
   getPluginRegistry(): PluginRegistry | null {
     return this.pluginLifecycle.getPluginRegistry();
@@ -1879,6 +1951,7 @@ export class AstraDaemon {
       brain.interrupt();
       await brain.whenIdle();
     }
+    await this.heldForLater?.forget();
     await this.archive?.clear();
     this.handoffContinuity?.clearThread();
     this.traces.clear();
@@ -2414,6 +2487,7 @@ export class AstraDaemon {
       this.uiBridge.onStageEmbodimentChanged?.(emb);
       this.ipcServer?.broadcastEvent("stage:embodiment-config", emb);
       this.uiBridge.onPresenceChanged?.();
+      this.theseTwo.syncKeepSwitch();
     };
     if (!this.config.value.firstMetAt) {
       await this.config.update({ firstMetAt: new Date().toISOString() });
@@ -2442,8 +2516,8 @@ export class AstraDaemon {
       episodic: this.episodicGraph,
       openLoops: () => this.openLoops,
       memoryOs: () => this.syncConnectors.getMemoryOsIfUnlocked(),
-      dreaming3: () => this.dreaming3Pcc.getDreaming3Manager(),
-      immutableEvaluatorGate: () => this.dreaming3Pcc.getImmutableEvaluatorGate(),
+      dreaming3: () => this.v5Handlers.dreaming3Pcc.getDreaming3Manager(),
+      immutableEvaluatorGate: () => this.v5Handlers.dreaming3Pcc.getImmutableEvaluatorGate(),
     });
 
     // Which skills were imported, sealed: a note beside one that goes missing must not make
@@ -2499,7 +2573,9 @@ export class AstraDaemon {
       portal: this.portal,
       companionOverlay: this.uiBridge ? this.options.companionOverlay : undefined,
       antiCheatGuard: this.antiCheatGuard,
+      accessibilitySwitch: (this.accessibilitySwitch = await createAccessibilitySwitch(this.dataPath)),
     });
+    this.theseTwo.start();
 
     this.dataRoutingPolicy = new DataRoutingPolicy({
       home: this.environment.home,
@@ -2549,6 +2625,7 @@ export class AstraDaemon {
       exclusionPolicy,
       isPhoneOnLan: () => (this.reach?.station?.devices().length ?? 0) > 0,
       inGame: () => this.gameWatch?.current()?.game ?? null,
+      inGameKnown: () => this.gameWatch?.answered() ?? false,
       ...(this.options.skipBackgroundTimers
         ? { desktopIdleFn: () => Promise.resolve({ idleMs: 0, signal: "none" as const }) }
         : {}),
@@ -2568,32 +2645,12 @@ export class AstraDaemon {
     this.interruptionTelemetry = this.encryptedStore
       ? new InterruptionTelemetryStore({ encryptedStore: this.encryptedStore })
       : null;
-    this.attentionArbiter = new AttentionArbiter({
-      onInterruptionRouted: (decision, signals) => {
-        if (!this.interruptionTelemetry) return;
-        const loggedDecision =
-          decision.suppressedReason === "efe_deferred" ? "efe_deferred" : decision.action;
-        void this.interruptionTelemetry
-          .recordInterruption({
-            triggerKind: decision.item.category ?? decision.item.kind,
-            foregroundApp: signals.activeApp ?? null,
-            gameModeActive: signals.gameActive,
-            attentionState: decision.state,
-            decision: loggedDecision,
-            ...(decision.suppressedReason ? { suppressedReason: decision.suppressedReason } : {}),
-            ...(decision.epistemicDecision ? { epistemicDecision: decision.epistemicDecision } : {}),
-          })
-          .catch(() => undefined);
-      },
-      onCategoryReaction: (category, reaction) => {
-        if (!this.interruptionTelemetry) return;
-        void this.interruptionTelemetry
-          .recordReaction({
-            triggerCategory: classifyTriggerCategory(category),
-            reaction,
-          })
-          .catch(() => undefined);
-      },
+    this.attentionArbiter = createTelemetryAttentionArbiter(() => this.interruptionTelemetry);
+    this.heldForLater = await openHeldForLater({
+      dataPath: this.dataPath,
+      encryptedStore,
+      arbiter: this.attentionArbiter,
+      config: this.config,
     });
     this.attentionArbiter.attachOsEventBus(this.osEventBus);
     this.lastFocusCompanyActive = false;
@@ -2715,7 +2772,7 @@ export class AstraDaemon {
       freeVramBytes: () => this.engine?.freeVramBytes() ?? Promise.resolve(null),
       autoStartIdleScheduler: !this.options.skipBackgroundTimers,
     });
-    this.reachyMini.syncRuntimeHooks();
+    this.v5Handlers.reachyMini.syncRuntimeHooks();
     if (cachedHardwareProfile === null && !this.options.skipBackgroundTimers) {
       // Auto-hydrate real GPU VRAM & system RAM profile in the background so Control Center
       // shows the detected VRAM tier immediately rather than 0.0 GiB before first brain turn.
@@ -2741,6 +2798,8 @@ export class AstraDaemon {
       userName: this.environment.userName,
     });
     await this.cloudProfileCard.load();
+    this.lessons = new LessonsStore(join(this.dataPath, "lessons.json"), { encryptedStore, outcomeDeps: this.lessonChecks() });
+    await this.lessons.load();
 
     this.communityKeyStore = new CommunityPublisherKeyStore({
       encryptedStore,
@@ -2846,6 +2905,10 @@ export class AstraDaemon {
       },
     });
     await this.dailyRituals.load();
+    const storiesFile = join(this.dataPath, "stories.json");
+    const storiesStore = new StoriesStore(storiesFile, { encryptedStore, exclusionPolicy });
+    this.stories = { store: storiesStore, offers: new StoryOffers() };
+    await storiesStore.load();
     // The recall model is fetched only once the user allows it; until then notes are found
     // by their words, and a copy already on disk is still used.
     const embedder = new LocalEmbedder(join(modelsDir(this.dataPath), "speech"), {
@@ -2902,8 +2965,8 @@ export class AstraDaemon {
       sleepTimeDistiller: this.evolutionSdft.createLocalSleepTimeDistiller(),
       openLoops: () => this.openLoops,
       memoryOs: () => this.syncConnectors.getMemoryOsIfUnlocked(),
-      dreaming3: () => this.dreaming3Pcc.getDreaming3Manager(),
-      immutableEvaluatorGate: () => this.dreaming3Pcc.getImmutableEvaluatorGate(),
+      dreaming3: () => this.v5Handlers.dreaming3Pcc.getDreaming3Manager(),
+      immutableEvaluatorGate: () => this.v5Handlers.dreaming3Pcc.getImmutableEvaluatorGate(),
     });
     this.actions = new ActionLog(actionsFile(this.dataPath), undefined, store);
     await this.actions.load();
@@ -3130,11 +3193,14 @@ export class AstraDaemon {
       // Cuts speech and the brain turn only. Cancelling a mission is `stopMission`'s alone:
       // it knows who asked and its outcome is what the inbox reports, so a stop reaches the
       // board once and is credited to the right surface.
-      onStopTask: () => {
+      onStopTask: (task) => {
         this.uiBridge.onVoiceStopSpeaking?.();
         this.voiceAudio.interruptSpeaking();
         this.brain?.interrupt();
+        return this.watchSupervisor.onInboxStop(task);
       },
+      onDecisionResolved: (decision, resolution) =>
+        this.watchSupervisor.onDecisionResolved(decision, resolution),
       stopMission: async (missionId, ctx) =>
         (await this.board?.cancel(
           missionId,
@@ -3279,6 +3345,9 @@ export class AstraDaemon {
       },
     });
     await this.fastVoiceTimers.start();
+    // One memory of her last fast timer action for every route: a phone timer is edited at the PC.
+    this.fastFollowUps = new FastFollowUps();
+    await this.watchSupervisor.start();
     warmFastVoiceEarcons();
 
     this.reach = new Reach({
@@ -3322,13 +3391,17 @@ export class AstraDaemon {
           ...(seen ? { seenOnScreen: [seen] } : {}),
           text,
         }),
-      onAwayMessage: (text, device, options) =>
-        takeAwayMessage(
+      onAwayMessage: (text, device, options) => {
+        const taken = takeAwayMessage(
           this.brain,
           text,
           () => this.uiBridge.onVoiceSpeak?.(text, device.name),
           options,
-        ),
+        );
+        // His phone turn reached the brain (no fast command took it): the memory no longer follows.
+        if (taken && this.brain?.isDryRunMode() !== true) this.fastFollowUps?.clear();
+        return taken;
+      },
       onAwayStop: () => {
         this.uiBridge.onAwayStop?.();
         this.brain?.interrupt();
@@ -3773,6 +3846,8 @@ export class AstraDaemon {
       ...(this.companionState ? { companionState: this.companionState } : {}),
       ...(this.openLoops ? { openLoops: this.openLoops } : {}),
       weatherAllowedPlaces: () => this.getWeatherAllowedPlaces(),
+      turnBudgets: this.options.turnBudgets,
+      continueInBackground: this.agencyMission.continueInBackground,
       actions: this.actions,
       principal: localPrincipal,
       privateDirs: this.herPrivateDirs(),
@@ -3864,6 +3939,8 @@ export class AstraDaemon {
       workflowRecorder: () => this.workflowRecorder ?? undefined,
       workflowRunner: () => this.workflowRunner ?? undefined,
       contextPulse: () => this.contextPulse ?? undefined,
+      marksForTurn: () => this.theseTwo.marksForTurn(), // 8A: that call only, history keeps a stub
+      marksAsHeld: () => this.theseTwo.marksAsHeld(), // when the re-check is slow (3 s)
       semanticResolver: this.semanticResolver ?? undefined,
       canPromptOffMachineConsent: this.uiBridge.supportsPermissionPrompts === true,
       onOffMachineConsentGranted: (targetKey) => {
@@ -3912,6 +3989,11 @@ export class AstraDaemon {
         }
       },
       emit: (ev) => this.emitBrainEvent(ev),
+      presence: daemonWorkPresence(this.uiBridge, () => this.ipcServer, this.config),
+      lessons: {
+        practice: () => this.getPracticeRuns(),
+        lessons: () => this.getLessons(),
+      },
       ship:
         this.reminders && this.missions
           ? {
@@ -3920,12 +4002,14 @@ export class AstraDaemon {
               board: this.board ?? undefined,
               deckLogFile: deckLogFile(this.environment.workspace),
               research: this.research,
+              timers: this.fastVoiceTimers ?? undefined,
               selfCheck: () =>
                 this.uiBridge.onRunSelfCheck
                   ? this.uiBridge.onRunSelfCheck()
                   : Promise.resolve({ lines: [], storage: [], freeBytes: null }),
               orders: this.orders ?? undefined,
               games: this.gameWatch ?? undefined,
+              buildWatch: this.watchSupervisor.services(),
               agenda: this.options.brainOverrides?.shipAgenda
                 ? this.options.brainOverrides.shipAgenda().agenda
                 : (this.agenda ?? undefined),
@@ -3936,7 +4020,7 @@ export class AstraDaemon {
         read: webRead,
       },
     });
-    this.reachyMini.syncRuntimeHooks();
+    this.v5Handlers.reachyMini.syncRuntimeHooks();
 
     const initialVaultRag = this.syncVaultRagFromConfig();
     // A peer only listed in the Workbench, never paired, is no reason to make an identity: with
@@ -4043,6 +4127,11 @@ export class AstraDaemon {
       this.ecosystemHandle = registerEcosystemSubsystem(this, {
         pluginSandbox: this.pluginLifecycle.getPluginSandbox() ?? undefined,
       });
+    }
+    const selfRepair = this.options.selfRepair;
+    if (selfRepair && selfRepair.enabled !== false && !this.subsystems.has("self-repair")) {
+      const caution = (message: string): void => this.emitBrainEvent({ type: "caution", message });
+      registerSelfRepairSubsystem(this, { ...selfRepair, voiceAudio: this.voiceAudio, caution });
     }
 
     // From here her voice may be asked for (a listener started below can ask at once).
@@ -4192,10 +4281,14 @@ export class AstraDaemon {
     this.initiative = new Initiative({
       deliver: (text, options) => {
         void (async () => {
-          if (this.engine && (await this.engine.isDownloaded())) {
+          // A report about her brain or voice is never told through it (self-repair): shown.
+          if (options.targets?.some((t) => t === "brain" || t.startsWith("voice:"))) {
+            this.showNotice(options.plain);
+          } else if (this.engine && (await this.engine.isDownloaded())) {
             this.brain?.announce(text, {
               outsideText: options.outsideText,
               ...(options.seenOnScreen ? { seenOnScreen: options.seenOnScreen } : {}),
+              ...(options.detail ? { detail: options.detail } : {}),
             });
           } else if (this.uiBridge.onDeliverAlertFallback) {
             this.uiBridge.onDeliverAlertFallback(options);
@@ -4229,6 +4322,7 @@ export class AstraDaemon {
           .catch(() => undefined);
       },
     });
+    this.heldForLater?.attachInitiative(this.initiative);
     if (this.osEventBus) {
       this.initiative.attachOsEventBus(this.osEventBus);
     }
@@ -4277,7 +4371,7 @@ export class AstraDaemon {
       onStarted: (game) => {
         this.osEventBus?.setGameState(game);
         this.resourceGovernor?.tier1Sentinel.setGameModeActive(true, game);
-        void this.reachyMini.onPrivacyStateChange({ gameModeActive: true }).catch(() => undefined);
+        void this.v5Handlers.reachyMini.onPrivacyStateChange({ gameModeActive: true }).catch(() => undefined);
         this.companionSenses?.onGameStarted(game);
         this.proactiveTuning?.beginGameMatch(game);
         void this.ambientContinuity.onGameTransition(true).catch(() => undefined);
@@ -4291,7 +4385,7 @@ export class AstraDaemon {
       onEnded: (game, minutes) => {
         this.osEventBus?.setGameState(null);
         this.resourceGovernor?.tier1Sentinel.setGameModeActive(false, null);
-        void this.reachyMini.onPrivacyStateChange({ gameModeActive: false }).catch(() => undefined);
+        void this.v5Handlers.reachyMini.onPrivacyStateChange({ gameModeActive: false }).catch(() => undefined);
         this.companionSenses?.onGameEnded(game, minutes);
         this.proactiveTuning?.endGameMatch();
         void this.ambientContinuity.onGameTransition(false).catch(() => undefined);
@@ -4664,6 +4758,12 @@ export class AstraDaemon {
     workspaceDir: string;
     dataDir: string;
     socketPath: string | null;
+    /**
+     * Which engine writes her replies when they are made on this machine: her brain's server or
+     * her built-in one, and whether the built-in one is standing in for a server that would not
+     * start (G23). Null when her replies come from a server of his choosing.
+     */
+    localEngine: { answering: "llama-server" | "built-in"; standingIn: boolean } | null;
   }> {
     const [health, brainInfo, reachStatus] = await Promise.all([
       this.health(),
@@ -4686,6 +4786,14 @@ export class AstraDaemon {
       workspaceDir: this.getWorkspaceDir(),
       dataDir: this.dataPath,
       socketPath: this.ipcServer?.socketPath ?? null,
+      localEngine:
+        this.engine === null || this.config.value.inference.provider !== "local"
+          ? null
+          : {
+              answering:
+                this.cloudCascade.getManagedLlamaServer() !== null ? "llama-server" : "built-in",
+              standingIn: this.cloudCascade.isBuiltInEngineHeld(),
+            },
     };
   }
 
@@ -4733,6 +4841,7 @@ export class AstraDaemon {
       source?: MissionInboxSource;
       deviceName?: string;
       dryRun?: boolean;
+      overReadOut?: boolean;
       onAudioFrame?: (frame: FastVoiceAudioFrame) => void;
       listApps?: () => Promise<DesktopApp[]>;
       openApp?: (id: string) => Promise<DesktopApp>;
@@ -4762,28 +4871,9 @@ export class AstraDaemon {
   }
 
   async sendChat(
-    params: {
-      taskId?: string;
-      text: string;
-      modelOverride?: string;
-      spoken?: boolean;
-      vocalTone?: UserVocalTone;
-      vocalToneConfidence?: number;
-      away?: boolean;
-      dryRun?: boolean;
-      cloudConsent?: boolean;
-      /**
-       * The off-machine model (`offMachineConsentKey`) the user saw when consenting. Consent
-       * covers that model only: a turn that would go elsewhere is refused, not sent.
-       */
-      cloudConsentTarget?: string;
-      allowHistoryTransfer?: boolean;
-      pointerContext?: SpatialContext | string;
-      /** Once aborted, the turn is not begun (stopping a begun one is `Brain.cancelTask`). */
-      signal?: AbortSignal;
-    },
+    params: ChatSendInput,
     onEvent?: (event: string, params: unknown) => void,
-  ): Promise<{ ok: true; taskId: string; reply: string; dryRun?: boolean }> {
+  ): Promise<ChatSendResult> {
     if (!this.brain) throw new Error("Brain is not initialized.");
     const text = typeof params.text === "string" ? params.text : "";
     if (!text.trim()) throw new Error("chat.send requires non-empty text.");
@@ -4791,27 +4881,19 @@ export class AstraDaemon {
       typeof params.taskId === "string" && params.taskId.trim() ? params.taskId.trim() : "default";
     // Resolve preview / dry-run mode BEFORE fast voice dispatch or any action runs.
     const dryRun = params.dryRun === true || this.brain.isDryRunMode();
-    if (params.spoken === true) {
-      const fast = await this.handleFastVoiceUtterance(text, {
-        source: params.away === true ? "phone" : "voice",
-        dryRun,
-        onAudioFrame: (frame) => {
-          onEvent?.("voice.audio", {
-            earcon: frame.earcon,
-            sampleRate: frame.sampleRate,
-            channels: frame.channels,
-            pcm16le: frame.pcm16le.toString("base64"),
-          });
+    if (params.spoken === true && params.fastPathTried !== true) {
+      const fast = await answerFastVoiceFirst(
+        (utterance, options) => this.handleFastVoiceUtterance(utterance, options),
+        {
+          text: params.heardRaw ?? text,
+          away: params.away === true,
+          dryRun,
+          ...(params.overReadOut === true ? { overReadOut: true } : {}),
         },
-      });
-      if (fast.matched) {
-        onEvent?.("text", { delta: fast.reply });
-        return {
-          ok: true,
-          taskId,
-          reply: fast.reply,
-          ...(dryRun || fast.dryRun ? { dryRun: true } : {}),
-        };
+        onEvent,
+      );
+      if (fast) {
+        return { ok: true, taskId, reply: fast.reply, ...(fast.dryRun ? { dryRun: true } : {}) };
       }
     }
     let parsedOverride: TurnModelOverride | undefined;
@@ -4840,19 +4922,7 @@ export class AstraDaemon {
       parsedOverride = { provider: providerRaw, modelId };
     }
 
-    let effectiveText = text;
-    if (params.pointerContext !== undefined) {
-      let formattedPointer = "";
-      if (typeof params.pointerContext === "string") {
-        formattedPointer = formatRawPointerContext(params.pointerContext);
-      } else if (typeof params.pointerContext === "object" && params.pointerContext !== null) {
-        const binder = this.spatialBinder ?? new SpatialContextBinder();
-        formattedPointer = binder.formatForPrompt(params.pointerContext);
-      }
-      if (formattedPointer) {
-        effectiveText = `${effectiveText}\n${formattedPointer}`;
-      }
-    }
+    const effectiveText = withPointerText(text, params.pointerContext, this.spatialBinder);
 
     // The model consent was given for: the one the caller names, else where the message
     // would go now, as it is received. Fixed here, not when the turn runs: a message that
@@ -4868,12 +4938,7 @@ export class AstraDaemon {
               : this.routeLocality(taskId),
           );
 
-    const executeTurn = async (): Promise<{
-      ok: true;
-      taskId: string;
-      reply: string;
-      dryRun?: boolean;
-    }> => {
+    const executeTurn = async (): Promise<ChatSendResult> => {
       const brain = this.brain;
       if (!brain) throw new Error("Brain is not initialized.");
 
@@ -4997,8 +5062,9 @@ export class AstraDaemon {
       // Followed to the end of this message's own turn, not of whatever else she is doing.
       const ticket = new TurnTicket();
       const listener = (ev: BrainEvent): void => {
-        // Another turn's words, questions or errors (the user's own chat) are not this reply.
-        if (!brain.isCurrentTurn(ticket)) return;
+        // Another turn's words, questions or errors (the user's own chat) are not this reply. His
+        // marks (8A) stay on this PC: never to this caller, which may be his phone or the LAN.
+        if (!brain.isCurrentTurn(ticket) || ev.type === "marks") return;
         onEvent?.("brain:event", ev);
         if (ev.type === "text") {
           chunks.push(ev.delta);
@@ -5011,6 +5077,12 @@ export class AstraDaemon {
       if (params.signal?.aborted) throw new Error("Stopped before the turn began.");
       this.brainEventListeners.add(listener);
       try {
+        // His words go to the brain, so a "make that fifteen" after them is not about her timer. A
+        // queued job's turn (`queue`, `queue:<id>`) is one the queue started, not his words now.
+        // Not for words heard over her read-out: they may be her own echo, so the memory stays.
+        if (!dryRun && !isQueueTaskId(taskId) && params.overReadOut !== true) {
+          this.fastFollowUps?.clear();
+        }
         const taken = brain.send(effectiveText, {
           spoken: params.spoken === true,
           ...(params.vocalTone ? { vocalTone: params.vocalTone } : {}),
@@ -5018,6 +5090,8 @@ export class AstraDaemon {
           Number.isFinite(params.vocalToneConfidence)
             ? { vocalToneConfidence: params.vocalToneConfidence }
             : {}),
+          ...(params.overReadOut === true ? { overReadOut: true } : {}),
+          ...this.chatHold.turnOptions(params),
           away: params.away === true,
           taskId,
           ticket,
@@ -5114,44 +5188,6 @@ export class AstraDaemon {
         }, 10);
         return { ok: true };
       },
-      "chat.send": (params, ctx) => {
-        const rawPointer = params["pointerContext"];
-        const pointerContext =
-          typeof rawPointer === "string" ||
-          (typeof rawPointer === "object" && rawPointer !== null && !Array.isArray(rawPointer))
-            ? (rawPointer as SpatialContext | string)
-            : undefined;
-        const rawTone = typeof params["vocalTone"] === "string" ? params["vocalTone"] : undefined;
-        const vocalTone =
-          rawTone && (USER_VOCAL_TONES as readonly string[]).includes(rawTone)
-            ? (rawTone as UserVocalTone)
-            : undefined;
-        const vocalToneConfidence =
-          typeof params["vocalToneConfidence"] === "number" &&
-          Number.isFinite(params["vocalToneConfidence"])
-            ? Math.max(0, Math.min(1, params["vocalToneConfidence"]))
-            : undefined;
-        return this.sendChat(
-          {
-            taskId: typeof params["taskId"] === "string" ? params["taskId"] : undefined,
-            text: typeof params["text"] === "string" ? params["text"] : "",
-            modelOverride:
-              typeof params["modelOverride"] === "string" ? params["modelOverride"] : undefined,
-            spoken: params["spoken"] === true,
-            ...(vocalTone ? { vocalTone } : {}),
-            ...(vocalToneConfidence !== undefined ? { vocalToneConfidence } : {}),
-            away: params["away"] === true,
-            dryRun: params["dryRun"] === true,
-            cloudConsent: params["cloudConsent"] === true,
-            ...(typeof params["cloudConsentTarget"] === "string"
-              ? { cloudConsentTarget: params["cloudConsentTarget"] }
-              : {}),
-            allowHistoryTransfer: params["allowHistoryTransfer"] === true,
-            ...(pointerContext !== undefined ? { pointerContext } : {}),
-          },
-          (event, evParams) => ctx.emitEvent(event, evParams),
-        );
-      },
       "devices.revokeEverywhere": async (params) => {
         const deviceId = typeof params["deviceId"] === "string" ? params["deviceId"].trim() : "";
         if (!deviceId) {
@@ -5164,18 +5200,19 @@ export class AstraDaemon {
         return this.revokeDeviceEverywhere(deviceId, reason ? { reason } : undefined);
       },
       ...this.companion.buildRpcHandlers(),
+      ...this.chatHold.buildRpcHandlers(),
+      ...this.watchSupervisor.buildRpcHandlers(),
       ...this.cloudCascade.buildRpcHandlers(),
       ...this.agencyMission.buildRpcHandlers(),
       ...this.pluginLifecycle.buildRpcHandlers(),
       ...this.voiceAudio.buildRpcHandlers(),
-      ...this.roomProtocols.buildRpcHandlers(),
-      ...this.worldProactivity.buildRpcHandlers(),
-      ...this.dreaming3Pcc.buildRpcHandlers(),
-      ...this.reachyMini.buildRpcHandlers(),
+      ...this.v5Handlers.buildRpcHandlers(),
       ...this.syncConnectors.buildRpcHandlers(),
       ...this.configRecovery.buildRpcHandlers(),
       ...this.evolutionSdft.buildRpcHandlers(),
       ...this.buildWatch.buildRpcHandlers(),
+      ...createLessonsHandlers({ lessons: () => this.lessons, practice: () => this.getPracticeRuns(), isDataLocked: () => this.isLocked() }),
+      ...buildMarksRpcHandlers(this.theseTwo),
     };
   }
 
@@ -5216,6 +5253,7 @@ export class AstraDaemon {
       handsHeld = true;
       this.uiBridge.onError?.("daemon:stop:hands", error);
     }
+    this.theseTwo.stop(); // his marks go, and the kept switch hold before the switch stops
 
     for (const timer of this.timers) clearTimeout(timer);
     this.timers.length = 0;
@@ -5249,6 +5287,8 @@ export class AstraDaemon {
     this.episodicOsBusUnsub?.();
     this.episodicOsBusUnsub = null;
     this.lastFocusCompanyActive = false;
+    await this.heldForLater?.stop();
+    this.heldForLater = null;
     this.calmFabric?.dispose();
     this.calmFabric = null;
     this.attentionArbiter?.dispose();
@@ -5272,7 +5312,7 @@ export class AstraDaemon {
     this.orders?.dispose();
     this.noticeWatch?.dispose();
     this.agendaWatch?.stop();
-    await this.reachyMini.dispose().catch(() => undefined);
+    await this.v5Handlers.reachyMini.dispose().catch(() => undefined);
     void this.sight?.rest();
 
     const closing = (async () => {
@@ -5309,6 +5349,7 @@ export class AstraDaemon {
 
       await this.buildWatch.stop().catch(() => undefined);
       await this.ambientContinuity.stop().catch(() => undefined);
+      await this.watchSupervisor.stop().catch(() => undefined);
       this.evolutionSdft.reset();
       this.disconnectCharacterState?.();
       this.disconnectCharacterState = null;
@@ -5327,6 +5368,7 @@ export class AstraDaemon {
       this.visualGrounder = null;
       await this.cloudCascade.disposeManagedLlamaServer();
       this.cloudProfileCard = null;
+      this.lessons = null;
       this.communityKeyStore = null;
       await this.embedder?.dispose().catch(() => undefined);
       this.embedder = null;
@@ -5336,6 +5378,8 @@ export class AstraDaemon {
       this.companionState = null;
       await this.dailyRituals?.flush().catch(() => undefined);
       this.dailyRituals = null;
+      await this.stories?.store.flush().catch(() => undefined);
+      this.stories = null;
       await this.openLoops?.flush().catch(() => undefined);
       this.openLoops = null;
       this.contextPulse?.dispose();
@@ -5376,6 +5420,7 @@ export class AstraDaemon {
       this.ecosystemHandle = null;
       await this.guidedCoach?.dispose().catch(() => undefined);
       this.guidedCoach = null;
+      this.practiceRuns = null;
       this.spatialBinder = null;
       this.semanticResolver = null;
       await closingBrain?.dispose().catch(() => undefined);
@@ -5389,6 +5434,7 @@ export class AstraDaemon {
       await voiceClosed;
       await earsClosed;
       await Promise.all([handsGone, lateHandsGone]);
+      await stopAccessibilitySwitch(this.accessibilitySwitch); // last, after her hands
     })();
 
     let brokeOff = false;

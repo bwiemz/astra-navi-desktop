@@ -4,6 +4,8 @@ import type { EpisodicGraph } from "./episodic.ts";
 import { SealedDocument } from "./sealedFile.ts";
 import { replaceInternalCaptain } from "./characterLayer.ts";
 import {
+  isHeldForReview,
+  isProtectedNote,
   isUntrustedOrLocalOnlyMemory,
   MemoryContractError,
   normalizeEntity,
@@ -372,6 +374,12 @@ function tidy(line: string): string {
   return line.replace(/<([^<>]{1,40})>/g, "[$1]").trim();
 }
 
+/** Two slot values are the same when their letters and digits match, however they are cased or spaced. */
+function sameValue(a: string, b: string): boolean {
+  const key = (text: string): string => (text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).join(" ");
+  return key(a) === key(b);
+}
+
 function sameWords(a: string, b: string): boolean {
   const words = (text: string): string =>
     (text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).join(" ");
@@ -628,11 +636,48 @@ export class Learner {
       const tryApplyTriple = async (
         triple: ExtractedTriple,
         fallbackPlainText?: string,
-      ): Promise<"applied" | "blocked" | "fallback"> => {
+      ): Promise<"applied" | "blocked" | "held" | "fallback"> => {
         const checked = ExtractedTripleSchema.safeParse(triple);
         if (!checked.success) return "fallback";
         const valid = checked.data;
         const slotKey = `${normalizeEntity(valid.subject)}:${normalizeField(valid.field)}`;
+        // What he told her is not overwritten by her reading: a differing value goes to his
+        // review list as a held note (still checked for poison by `save`), not into the bin.
+        const holder = this.deps.memory.protectedSlotHolder(valid.subject, valid.field);
+        if (holder && holder.value !== undefined && sameValue(holder.value, valid.value)) {
+          // A confirmation of what he said, not a conflict: handled as before.
+        } else if (holder) {
+          try {
+            await this.deps.memory.holdConflictingGuess(
+              {
+                kind: valid.kind,
+                text: valid.text ?? fallbackPlainText ?? `${valid.subject} ${valid.field}: ${valid.value}`,
+                subject: valid.subject,
+                field: valid.field,
+                value: valid.value,
+                tags: ["learned"],
+                source: "learned",
+                provenanceClass: "agent_inferred",
+                autonomous: true,
+                enforcePoisonCheck: true,
+                reason: "Learned structured preference update after a quiet pause in conversation.",
+                validFrom: learned.when,
+                ...(sourceTurnId ? { sourceTurnId } : {}),
+              },
+              holder.id,
+            );
+            mutatedSlots.add(slotKey);
+            return "held";
+          } catch (error) {
+            if (error instanceof MemoryContractError) {
+              blockedPoisonWrites += 1;
+              return "blocked";
+            }
+            // Not the plain-note fallback: that would save the guess visible, past his note.
+            console.warn("[learner] could not hold a conflicting guess for review:", error);
+            return "blocked";
+          }
+        }
         try {
           const res = await this.deps.memory.applyPreferenceMutation(
             {
@@ -719,7 +764,7 @@ export class Learner {
             const slotKey = `${normalizeEntity(inferredTriple.subject)}:${normalizeField(inferredTriple.field)}`;
             if (mutatedSlots.has(slotKey)) continue;
             const outcome = await tryApplyTriple(inferredTriple, text);
-            if (outcome === "applied" || outcome === "blocked") continue;
+            if (outcome === "applied" || outcome === "blocked" || outcome === "held") continue;
           }
         }
 
@@ -829,6 +874,7 @@ export class Learner {
         (memory) =>
           memory.tags.includes("learned") &&
           memory.pinned !== true &&
+          !isProtectedNote(memory) &&
           memory.source !== "user-edited" &&
           (ABOUT_THE_USER as readonly string[]).includes(memory.kind),
       )
@@ -850,7 +896,10 @@ export class Learner {
 
   /** The text the model is given: what is already known, then the conversation. */
   private async describe(batch: readonly JournalTurn[], said: string): Promise<string> {
-    const all = this.deps.memory.all().filter((m) => !isUntrustedOrLocalOnlyMemory(m));
+    // A guess held for his review is out of her sight here too.
+    const all = this.deps.memory
+      .all()
+      .filter((m) => !isUntrustedOrLocalOnlyMemory(m) && !isHeldForReview(m));
     const byUse = (a: Memory, b: Memory): number => b.hits - a.hits;
     const names = (kind: Memory["kind"]): string =>
       all

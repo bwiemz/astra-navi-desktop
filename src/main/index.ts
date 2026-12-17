@@ -3,7 +3,9 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
   app,
+  BaseWindow,
   BrowserWindow,
+  clipboard,
   dialog,
   globalShortcut,
   ipcMain,
@@ -14,6 +16,7 @@ import {
   screen,
   session,
   shell,
+  WebContentsView,
 } from "electron";
 import { safeBrainLabel } from "../core/aiReport.ts";
 import type { Agenda } from "../core/agenda.ts";
@@ -58,6 +61,7 @@ import {
 } from "../core/paths.ts";
 import { summarizeXdgPortalCapabilities } from "../core/platform/xdgPortal.ts";
 import { excerpt } from "../core/standingOrders.ts";
+import type { Stories } from "../core/storyOffers.ts";
 import {
   collectConfigRedactionLists,
   type ConfigRedactionSource,
@@ -76,6 +80,8 @@ import {
   type AttachedPresenceSnapshot,
   type DesktopDaemonHandle,
 } from "../daemon/attachedClient.ts";
+import { DEFAULT_TURN_BUDGETS } from "../core/turnBudget.ts";
+import { createStoriesCalls } from "../daemon/handlers/storiesHandlers.ts";
 import { APP_HER_STORE_OPEN, AstraDaemon } from "../daemon/runtime.ts";
 import {
   UNOFFICIAL_NOTICE,
@@ -97,6 +103,7 @@ import {
   WINDOW_LOG,
   fitWindow,
   resizeAboutCorner,
+  resizeAboutTopRight,
   resolveMainWindowIgnoreMouseEvents,
 } from "../shared/ipc.ts";
 import {
@@ -113,9 +120,19 @@ import {
 import {
   DEFAULT_PERCH_STATUS,
   DEFAULT_PERCH_TELEMETRY,
+  resolvePerchPauseReason,
   type PerchBackend,
   type PerchDisplay,
+  type PerchPauseReason,
 } from "../shared/windowPerching.ts";
+import {
+  WORK_PRESENCE_CAPABILITY,
+  parseWorkTarget,
+  type StageAnchor,
+  type StageReachGeometry,
+  type StageUiOpenState,
+  type WorkTargetReply,
+} from "../shared/workPresence.ts";
 import { createOffTacticalOfficerStatus } from "../shared/tacticalOfficer.ts";
 import { createOffWindowsAgentPlatformStatus } from "../shared/windowsAgentPlatform.ts";
 import {
@@ -146,15 +163,18 @@ import type { PinnedMissionView } from "../core/missionPlan.ts";
 import { SubtitlesOverlayWindow } from "./subtitlesOverlay.ts";
 import {
   WindowPerchController,
+  convertPhysicalWindowRectToDip,
   resolvePerchBackend as resolveMultiCompositorPerchBackend,
   toSharedPerchBackend,
   type MultiCompositorPerchBackend,
+  type PerchGateState,
 } from "./windowPerching.ts";
 import type { CoachOverlayPayload } from "../core/guidedCoach.ts";
 import { registerAgendaIpc } from "./agendaIpc.ts";
 import { BrowserDeck } from "./browser.ts";
 import { scheduleDebugAids } from "./debugAids.ts";
 import { registerDesktopIpc } from "./desktopIpc.ts";
+import { DetailJumps, relayBrainEvent } from "./detailJumps.ts";
 import { registerFleetIpc } from "./fleetIpc.ts";
 import { autoStartIdeBridge, type IdeBridgeServer } from "../core/ideBridge.ts";
 import {
@@ -170,6 +190,12 @@ import { computeUnifiedTargetGazeSignal } from "../core/unifiedTargetBinding.ts"
 import { ControlSeparationController } from "../core/controlSeparation.ts";
 import { registerIdeBridgeIpc } from "./ideBridgeIpc.ts";
 import {
+  markKeyBindings,
+  registerMarksIpc,
+  registerShortcuts,
+  TheseTwoDesktop,
+} from "./theseTwoDesktop.ts";
+import {
   NATIVE_VOICE_IPC_CHANNELS,
   type MicHotplugState,
 } from "../shared/nativeVoiceIpc.ts";
@@ -182,16 +208,29 @@ import {
 import { startsAtLogin } from "./loginStart.ts";
 import { registerMcpDirectoryIpc } from "./mcpDirectoryIpc.ts";
 import { registerMcpIpc } from "./mcpIpc.ts";
+import { attachedRepairNotice, readRepairList } from "./missionControlIpc.ts";
 import { createModelFiles } from "./modelFiles.ts";
 import { createNotificationGuard, type NotificationGuard } from "./notificationGuard.ts";
 import { registerPluginConnectionsIpc } from "./pluginConnectionsIpc.ts";
+import { mainCoachCardState, registerPracticeCardIpc } from "./practiceCardIpc.ts";
 import { createReports } from "./reports.ts";
 import { resolveUnifiedDesktopKeyring } from "./safeStorageKeyring.ts";
 import { applyScreenLockAtStart, type ScreenLockAtStart } from "./screenLockAtStart.ts";
-import { createSettingsController } from "./settingsIpc.ts";
+import { createSettingsController, forwardSelfRepair } from "./settingsIpc.ts";
 import { programShown } from "./shown.ts";
+import { createStageWindow, type StageWindow } from "./stageWindow.ts";
+import { registerStoriesIpc, type StoriesAccess } from "./storiesIpc.ts";
+import { stageModeFor, type StageDrawnSide } from "../shared/stageCrop.ts";
 import { createTrayMenu } from "./tray.ts";
-import { createVoiceController } from "./voiceControl.ts";
+import { createHearingTimeline } from "./hearingTimeline.ts";
+import {
+  attachedLink,
+  createDesktopSelfRepair,
+  embeddedLink,
+  type DesktopSelfRepair,
+} from "./selfRepairDesktop.ts";
+import { createVoiceController, forwardedCuePlayer, practiceLineSpeaker } from "./voiceControl.ts";
+import { createVoiceHoldDeps } from "./voiceHoldWiring.ts";
 import {
   applyGpuCompositingEscapeHatch,
   resolveRecreateShowBehavior,
@@ -199,6 +238,8 @@ import {
   type WindowShowBehavior,
 } from "./win32MpoGuard.ts";
 import { createWorkbenchController } from "./workbenchIpc.ts";
+import { boundedShutdown, relaunchCleanly } from "./codeFixRestart.ts";
+import { WorkPresenceController, perchStatusEndsPresence, watchTurnEnd } from "./workPresence.ts";
 import {
   attachNavigationGuards,
   buildHardenedWebPreferences,
@@ -275,9 +316,13 @@ const config = new ConfigStore(configFile());
 let desktopRuntime: DesktopDaemonHandle<AstraDaemon> | null = null;
 let daemon: AstraDaemon | null = null;
 let attachedClient: AttachedDaemonClient | null = null;
+/** Repairs the voice and microphone of this app; its journal stays in the daemon. */
+let desktopSelfRepair: DesktopSelfRepair | null = null;
+const DESKTOP_SELF_REPAIR_STOP_MS = 3_000;
 let attachedMode = false;
 let attachedPresence: AttachedPresenceSnapshot | null = null;
 let unsubscribeAttachedEvents: (() => void) | null = null;
+let unsubscribeAttachedLink: (() => void) | null = null;
 let brain: Brain | null = null;
 let engine: LocalEngine | null = null;
 let noticeWatch: NoticeWatch | null = null;
@@ -285,7 +330,9 @@ let gameWatch: GameWatch | null = null;
 let agenda: Agenda | null = null;
 let agendaWatch: AgendaWatch | null = null;
 let initiative: Initiative | null = null;
-let mainWindow: BrowserWindow | null = null;
+let mainWindow: BaseWindow | null = null;
+/** The stage: the window and its page. The page is reached only through `stageContents()`. */
+let stage: StageWindow | null = null;
 let browserDeck: BrowserDeck | null = null;
 let brainAsleep = false;
 let brainAsleepFor: string | null = null;
@@ -293,6 +340,29 @@ let ttsThisTurn = 0;
 let traceForTurn: TurnTrace | null = null;
 let ideBridge: IdeBridgeServer | null = null;
 let ideBridgeOwnedByMain = false;
+let stopWatchingIdeClients: (() => void) | null = null;
+/** Her cards' jumps: each item's path stays here, and the window gets only an id (8B-3b). */
+const detailJumps = new DetailJumps({
+  bridge: () => ideBridge,
+  // Held in memory. Attached, desktop main has no build watch, so none (it fails closed).
+  approvedRoots: () => daemon?.getBuildWatch()?.approvedRoots() ?? [],
+});
+/** "These two" (8A): the mark keys, his marks by voice, and her marks passed to the window. */
+const theseTwo = new TheseTwoDesktop({
+  platform: process.platform,
+  call: (method, params) =>
+    attachedClient
+      ? attachedClient.call(method, params)
+      : (daemon?.invokeRpc(method, params) ??
+        Promise.reject(new Error("AstraDaemon is not running."))),
+  jumps: detailJumps,
+  // Each view stripped of its paths first (TheseTwoDesktop.shown), as relayBrainEvent strips a card.
+  toWindow: (shown) => sendToWindow("brain:event", shown),
+  sayReadOut: (line) => voice.sayReadOut(line),
+  readClipboard: () => clipboard.readText(),
+  window: () => (mainWindow && !mainWindow.isDestroyed() ? mainWindow : null),
+  locked: () => screenLocked,
+});
 let latestMicHotplugState: MicHotplugState | null = null;
 let desktopCursorGazeTimer: NodeJS.Timeout | null = null;
 let lastDesktopCursorDir = { dx: 0, dy: 0 };
@@ -320,6 +390,13 @@ const updaterInhibitors = new Map<UpdateInhibitorKind, UpdateInhibitorLease>();
 const desiredUpdaterInhibitors = new Map<UpdateInhibitorKind, string | undefined>();
 let linuxInputRegion: LinuxInputRegionController | null = null;
 let windowPerchController: WindowPerchController | null = null;
+let workPresence: WorkPresenceController | null = null;
+let latestReachGeometry: StageReachGeometry | null = null;
+let latestUiOpenState: StageUiOpenState = { askOpen: false, logOpen: false, balloonOpen: false };
+const noteTurnForPresence = watchTurnEnd(
+  (hasReplyText) => workPresence?.onTurnEnded(hasReplyText),
+  () => workPresence?.onTurnActivity(),
+);
 let perchTempClickThrough = false;
 let latestPerchStatus: PerchStatus = { ...DEFAULT_PERCH_STATUS };
 let latestPerchTelemetry: PerchTelemetry = { ...DEFAULT_PERCH_TELEMETRY };
@@ -365,6 +442,13 @@ let recoveryKeyringCtx: {
   keyring?: KeyringSecretBackend;
   secretBackend: LocalSecretBackendProbe;
 } | null = null;
+
+/** Her daemon's `repair.list` answer, over the link when attached; null with no daemon. */
+function readRepairListRpc(): Promise<unknown> {
+  return attachedClient
+    ? attachedClient.call("repair.list")
+    : (daemon?.invokeRpc("repair.list") ?? Promise.resolve(null));
+}
 
 function currentWebcamPauseReason(): WebcamPauseReason {
   return resolveWebcamPauseReason({
@@ -974,9 +1058,40 @@ function sendCustomBrainTelemetry(): void {
   sendToWindow("stage:custom-brain-telemetry", telemetry);
 }
 
+/** Layout rects are physical pixels on Windows and X11; perching and work presence agree. */
+const LAYOUT_IS_PHYSICAL =
+  process.platform === "win32" ||
+  (process.platform === "linux" && linuxDesktopEnv?.sessionType === "x11");
+
+/** "Go where she works": she can be sent on visits, even with perching off. */
+function perchTravelOn(): boolean {
+  return config.value.goWhereSheWorks !== false && !quitting;
+}
+
+/**
+ * The perch controller is moving her window: perching is on, or a visit or travel trip is under
+ * way. Not merely because "go where she works" is on: at rest with perching off, resizing is as
+ * it always was.
+ */
+function perchMayMoveStage(): boolean {
+  return windowPerchController?.isMovingStage() === true;
+}
+
+/** The safety inputs perching and work presence both pause on. */
+function perchGateNow(): Omit<PerchGateState, "enabled" | "travel"> {
+  return {
+    windowVisible: Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible()),
+    windowMode: win32MpoGuard.effectiveWindowMode(),
+    handsOff: config.value.handsOff,
+    gameActive: fullscreenGameActive || Boolean(gameWatch?.current()),
+    screenLocked,
+  };
+}
+
 function syncWindowPerching(): void {
   const enabled = config.value.windowPerching === true && !quitting;
-  if (!enabled && !windowPerchController) {
+  const travel = perchTravelOn();
+  if (!enabled && !travel && !windowPerchController) {
     const backend = resolvePerchBackend();
     const offStatus: PerchStatus = { ...DEFAULT_PERCH_STATUS, backend };
     latestPerchStatus = offStatus;
@@ -988,9 +1103,7 @@ function syncWindowPerching(): void {
     const compositorBackend = resolveCompositorPerchBackend();
     windowPerchController = new WindowPerchController({
       backend: compositorBackend,
-      sourceIsPhysicalPixels:
-        process.platform === "win32" ||
-        (process.platform === "linux" && linuxDesktopEnv?.sessionType === "x11"),
+      sourceIsPhysicalPixels: LAYOUT_IS_PHYSICAL,
       kwin: linuxDesktopEnv?.isKdeWayland
         ? {
             appId: app.getName(),
@@ -1030,6 +1143,16 @@ function syncWindowPerching(): void {
       setStageBounds: (rect) => {
         if (mainWindow && !mainWindow.isDestroyed()) {
           mainWindow.setBounds(rect, false);
+          // A restore rect can change her size: the crop follows in the same task. Main's `drawn`
+          // can be stale here: the page flips her drawn side while compact without telling main
+          // (both sides give the same compact crop). Her body stays put on the fixed page, but the
+          // box can sit off the window until the page's next layout request. The settle net,
+          // `dockWindowToEdge` and `resetWindowToPrimary` share this.
+          const crop = stage?.cropState();
+          if (stage && crop && (rect.width !== crop.width || rect.height !== crop.height)) {
+            stage.showCrop({ width: rect.width, height: rect.height }, crop.drawn);
+            sendStageCrop();
+          }
         }
       },
       ownPid: process.pid,
@@ -1044,21 +1167,70 @@ function syncWindowPerching(): void {
         settings?.sendPerchStatus(status);
         rebuildTrayMenu();
         sendPresence();
+        // Paused, he is dragging her, or her bridge failed to start: she comes home and nothing
+        // waits on her.
+        if (perchStatusEndsPresence(status)) workPresence?.onPause();
       },
       onTelemetryChange: (telemetry) => {
         latestPerchTelemetry = telemetry;
         sendToWindow("stage:perch-telemetry", telemetry);
       },
     });
+    workPresence = createWorkPresence(windowPerchController);
   }
-  windowPerchController.syncGate({
-    enabled,
-    windowVisible: Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible()),
-    windowMode: win32MpoGuard.effectiveWindowMode(),
-    handsOff: config.value.handsOff,
-    gameActive: fullscreenGameActive || Boolean(gameWatch?.current()),
-    screenLocked,
+  const wasVisiting = windowPerchController.isVisiting();
+  windowPerchController.syncGate({ enabled, travel, ...perchGateNow() });
+  // "Go where she works" turned off mid-visit: she comes home and nothing waits on her.
+  if (!travel && wasVisiting) workPresence?.onPause();
+}
+
+/** Work presence on the perch controller's visits; geometry only (see workPresence.ts). */
+function createWorkPresence(perch: WindowPerchController): WorkPresenceController {
+  return new WorkPresenceController({
+    enabled: perchTravelOn,
+    perch,
+    pauseReason: workPresencePauseReason,
+    // M2: the displays the perch clamps her into, so a placement is never shifted by a panel.
+    displays: () => perch.placementDisplays(),
+    // The perch controller's conversion of layout rects; a null window scales each rect by the
+    // display nearest to it, which is right for a target on another monitor.
+    toLogical: (rect) =>
+      convertPhysicalWindowRectToDip(rect, {
+        sourceIsPhysicalPixels: LAYOUT_IS_PHYSICAL,
+        displays: perchDisplaysNow(),
+        getMainWindow: () => null,
+      }).dipRect,
+    stageSize: workPresenceStageSize,
+    // RB45: fixed-size windows are already big, so her balloon never opens below her in them.
+    grownSize: () => (canResize ? { ...WINDOW_EXPANDED } : workPresenceStageSize()),
+    currentStageRect: () => perch.getLiveStageBounds(),
+    reach: () => latestReachGeometry,
+    uiOpen: () => latestUiOpenState,
+    sendToStage: (msg) => sendToWindow("stage:work-presence", msg),
+    now: () => Date.now(),
+    setTimeout,
+    clearTimeout,
   });
+}
+
+function workPresencePauseReason(): PerchPauseReason {
+  const gated = resolvePerchPauseReason({ ...perchGateNow(), enabled: true });
+  if (gated !== null) return gated;
+  return latestPerchStatus.state === "paused" ? latestPerchStatus.pauseReason : null;
+}
+
+/** Her window is compact during a trip (the renderer holds the balloon back) if it can resize. */
+function workPresenceStageSize(): { width: number; height: number } {
+  const bounds = mainWindow && !mainWindow.isDestroyed() ? mainWindow.getBounds() : null;
+  if (canResize || bounds === null) return { ...WINDOW_COMPACT };
+  return { width: bounds.width, height: bounds.height };
+}
+
+/** A work target from the daemon (in-process or attached), parsed again here: geometry only. */
+function handleWorkTarget(raw: unknown): Promise<WorkTargetReply> {
+  const target = parseWorkTarget(raw);
+  if (target === null || workPresence === null) return Promise.resolve({ outcome: "gated" });
+  return workPresence.handle(target);
 }
 
 function resolveSubtitlesOverlayBackend(): LiveSubtitlesStatus["overlayBackend"] {
@@ -1267,6 +1439,7 @@ function appState(showNotice: boolean): AppState {
     fixedSize: !canResize && effectiveWindowMode !== "solid-docked",
     windowMode: effectiveWindowMode,
     lowPowerStage: config.value.lowPowerStage || stageYieldLowPower,
+    stageFullFrameRate: config.value.stageFullFrameRate,
     webcamPresence: config.value.webcamPresence,
     hologramMode: config.value.hologramMode,
     hologramShader: config.value.hologramShader,
@@ -1284,12 +1457,31 @@ function appState(showNotice: boolean): AppState {
         providers: config.value.providers,
       }),
     brainDownloading,
+    stageCrop: stage?.cropState() ?? null,
     ...({ stageEmbodiment: readStageEmbodimentConfig() } as Record<string, unknown>),
   } as AppState;
 }
 
+/** The stage's page, or null when the stage is gone or its page is destroyed. */
+function stageContents(): Electron.WebContents | null {
+  const contents = stage?.contents ?? null;
+  return contents !== null && !contents.isDestroyed() ? contents : null;
+}
+
 function sendToWindow(channel: string, payload?: unknown): void {
-  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(channel, payload);
+  if (mainWindow && !mainWindow.isDestroyed()) stageContents()?.send(channel, payload);
+}
+
+/** Tells the window whenever IDE sessions come or go, so its cards ask "can open" again. */
+function watchIdeClients(bridge: IdeBridgeServer | null): void {
+  stopWatchingIdeClients?.();
+  stopWatchingIdeClients =
+    bridge?.onClientsChanged(() => sendToWindow("ide-bridge:clients-changed")) ?? null;
+}
+
+/** Tells the page which part of itself her window shows. */
+function sendStageCrop(): void {
+  if (stage) sendToWindow("stage:crop", stage.cropState());
 }
 
 /** `--import-model` runs without her daemon: the store it opens to seal the model's key with. */
@@ -1357,6 +1549,13 @@ export function dockWindowToEdge(targetDisplayId: string | null, edge: DockEdge)
     width: placement.width,
     height: placement.height,
   });
+  // The dock can shrink her to fit the display: the crop follows in the same task. `drawn` is
+  // main's last-known side; see the note at the perch restore.
+  const crop = stage?.cropState();
+  if (stage && crop && (placement.width !== crop.width || placement.height !== crop.height)) {
+    stage.showCrop({ width: placement.width, height: placement.height }, crop.drawn);
+    sendStageCrop();
+  }
 }
 
 export function snapWindowToNearestEdge(thresholdPx = 36): DockEdge | null {
@@ -1373,12 +1572,26 @@ export function snapWindowToNearestEdge(thresholdPx = 36): DockEdge | null {
   return snapped.edge;
 }
 
-function resizeWindow(layout: WindowLayout): void {
+/**
+ * `anchor` is the corner the window keeps (RB45): bottom-right, or top-right while her balloon
+ * opens below her at a work spot. `drawn` is the side her body is drawn at, which picks the crop.
+ */
+function resizeWindow(
+  layout: WindowLayout,
+  anchor: StageAnchor = "bottom",
+  drawn: StageDrawnSide = "bottom",
+): void {
   if (!mainWindow || !canResize) return;
   const bounds = mainWindow.getBounds();
   const display = screen.getDisplayMatching(bounds);
   const size = fitWindow(WINDOW_SIZES[layout], display.workAreaSize);
-  if (bounds.width === size.width && bounds.height === size.height) return;
+  if (bounds.width === size.width && bounds.height === size.height) {
+    if (drawn === stage?.cropState().drawn) return;
+    // Same size, her body now drawn on the other side: only the crop moves.
+    stage?.showCrop(size, drawn);
+    sendStageCrop();
+    return;
+  }
   // On Electron Ozone Wayland, a `resizable: false` window pins `minSize` and `maxSize` to its
   // largest grown dimensions so subsequent `setSize()` shrinks are silently ignored unless we
   // temporarily unlock resizability and min/max bounds around the programmatic resize.
@@ -1389,15 +1602,22 @@ function resizeWindow(layout: WindowLayout): void {
     mainWindow.setMaximumSize(0, 0);
   }
   try {
-    if (
-      removeKwinHelper ||
-      (linuxDesktopEnv?.isKdeWayland && windowPerchController?.getStatus().enabled)
-    ) {
+    if (removeKwinHelper || (linuxDesktopEnv?.isKdeWayland && perchMayMoveStage())) {
+      // RB67: KWin's perch script keeps her corner when the new size lands, so it must know which
+      // corner before Electron commits that size. A commit takes at least one frame, so telling it
+      // first is in time.
+      windowPerchController?.beforeStageResize(anchor);
       mainWindow.setSize(size.width, size.height);
+      stage?.showCrop(size, drawn);
+    } else if (anchor === "top") {
+      heldCorner = null;
+      mainWindow.setBounds(resizeAboutTopRight(bounds, size, display.workArea));
+      stage?.showCrop(size, drawn);
     } else {
       const next = resizeAboutCorner(bounds, size, display.workArea, heldCorner);
       heldCorner = next.held;
       mainWindow.setBounds(next.bounds);
+      stage?.showCrop(size, drawn);
     }
   } finally {
     if (unlockForResize && mainWindow && !mainWindow.isDestroyed()) {
@@ -1406,12 +1626,11 @@ function resizeWindow(layout: WindowLayout): void {
       mainWindow.setResizable(false);
     }
   }
-  if (windowPerchController?.getStatus().enabled) {
-    windowPerchController.notifyStageSize(size);
-  }
+  sendStageCrop();
+  if (perchMayMoveStage()) windowPerchController?.notifyStageSize(size, anchor);
 }
 
-function createWindow(options?: { showOnReady?: WindowShowBehavior }): BrowserWindow {
+function createWindow(options?: { showOnReady?: WindowShowBehavior }): BaseWindow {
   win32MpoGuard.syncConfiguredMode(config.value.windowMode);
   const solidDocked = win32MpoGuard.effectiveWindowMode() === "solid-docked";
   windowSolidDocked = solidDocked;
@@ -1419,26 +1638,35 @@ function createWindow(options?: { showOnReady?: WindowShowBehavior }): BrowserWi
     canResize && !solidDocked
       ? WINDOW_COMPACT
       : fitWindow(WINDOW_EXPANDED, screen.getPrimaryDisplay().workAreaSize);
-  const window = new BrowserWindow({
-    ...size,
-    ...defaultPosition(size),
-    frame: solidDocked,
-    transparent: !solidDocked,
-    backgroundColor: solidDocked ? "#141824" : "#00000000",
-    hasShadow: solidDocked,
-    resizable: solidDocked,
-    maximizable: false,
-    fullscreenable: false,
-    skipTaskbar: !solidDocked,
-    alwaysOnTop: !solidDocked,
-    show: false,
-    title: WINDOW_TITLE,
-    webPreferences: buildHardenedWebPreferences({
-      preload: join(import.meta.dirname, "../preload/index.cjs"),
-      isPackaged: app.isPackaged,
-      backgroundThrottling: false,
-    }),
-  });
+  const created = createStageWindow(
+    { BaseWindow, BrowserWindow, WebContentsView },
+    {
+      mode: stageModeFor(process.platform, solidDocked),
+      onCropChange: () => sendStageCrop(),
+      window: {
+        ...size,
+        ...defaultPosition(size),
+        frame: solidDocked,
+        transparent: !solidDocked,
+        backgroundColor: solidDocked ? "#141824" : "#00000000",
+        hasShadow: solidDocked,
+        resizable: solidDocked,
+        maximizable: false,
+        fullscreenable: false,
+        skipTaskbar: !solidDocked,
+        alwaysOnTop: !solidDocked,
+        show: false,
+        title: WINDOW_TITLE,
+      },
+      webPreferences: buildHardenedWebPreferences({
+        preload: join(import.meta.dirname, "../preload/index.cjs"),
+        isPackaged: app.isPackaged,
+        backgroundThrottling: false,
+      }),
+    },
+  );
+  stage = created;
+  const window = created.window;
   mainWindow = window;
   if (!solidDocked) {
     window.setAlwaysOnTop(true, "floating");
@@ -1462,9 +1690,9 @@ function createWindow(options?: { showOnReady?: WindowShowBehavior }): BrowserWi
   syncEffectiveClickThrough();
   const showOnReady = options?.showOnReady ?? "show";
   if (showOnReady === "show") {
-    window.once("ready-to-show", () => window.show());
+    created.onceReadyToShow(() => window.show());
   } else if (showOnReady === "showInactive") {
-    window.once("ready-to-show", () => window.showInactive());
+    created.onceReadyToShow(() => window.showInactive());
   }
   window.on("close", (event) => {
     if (quitting || recreatingWindow) return;
@@ -1481,6 +1709,14 @@ function createWindow(options?: { showOnReady?: WindowShowBehavior }): BrowserWi
     syncDesktopCursorGazeTimer();
     sendPresence();
   });
+  window.on("will-move", () => {
+    // Only a move by the user, and only on Windows and macOS (KWin reports a drag itself; X11
+    // has no such event). He took hold of her mid-visit: with perching off, she stays put.
+    const perch = windowPerchController;
+    if (!perch?.isVisiting()) return;
+    if (!perch.getStatus().enabled) perch.noteSavedPosition(window.getBounds());
+    workPresence?.onPause();
+  });
   window.on("minimize", () => {
     syncDesktopCursorGazeTimer();
   });
@@ -1490,6 +1726,7 @@ function createWindow(options?: { showOnReady?: WindowShowBehavior }): BrowserWi
   window.on("closed", () => {
     if (mainWindow === window) {
       mainWindow = null;
+      stage = null;
       linuxInputRegion?.dispose();
       linuxInputRegion = null;
     }
@@ -1499,24 +1736,27 @@ function createWindow(options?: { showOnReady?: WindowShowBehavior }): BrowserWi
   // A lock tells the page to stop drawing her only when it happens. A page loaded while the
   // screen is locked (the desktop started locked, or the window was made again) is told now:
   // it listens from its first script on.
-  window.webContents.on("did-finish-load", () => {
-    if (screenLocked && !window.isDestroyed()) window.webContents.send("stage:suspend", true);
+  created.contents.on("did-finish-load", () => {
+    if (screenLocked && !window.isDestroyed()) created.contents.send("stage:suspend", true);
   });
 
   if (process.env["AI_CHAN_DEBUG"]) {
-    window.webContents.on("console-message", (details) => {
+    created.contents.on("console-message", (details) => {
       console.log(`[window:${details.level}] ${details.message}`);
     });
   }
+  created.contents.on("did-finish-load", sendStageCrop);
+  // A page loaded again has no panel yet: it gets her marks as they are.
+  created.contents.on("did-finish-load", () => void theseTwo.resync());
   if (!app.isPackaged && process.env["ASTRA_NAVI_SMOKE_FIRST_WINDOW"] === "1") {
     let reported = false;
-    window.webContents.once("did-finish-load", () => {
+    created.contents.once("did-finish-load", () => {
       if (reported) return;
       reported = true;
       const bounds = window.getBounds();
       console.log(
         `[astra-smoke] FIRST_WINDOW_READY ${JSON.stringify({
-          url: window.webContents.getURL(),
+          url: created.contents.getURL(),
           title: window.getTitle(),
           execPath: process.execPath,
           electronVersion: process.versions.electron,
@@ -1529,7 +1769,7 @@ function createWindow(options?: { showOnReady?: WindowShowBehavior }): BrowserWi
         if (!quitting) app.quit();
       }, 150);
     });
-    window.webContents.once("did-fail-load", (_ev, code, description, validatedURL) => {
+    created.contents.once("did-fail-load", (_ev, code, description, validatedURL) => {
       if (reported) return;
       reported = true;
       console.error(
@@ -1538,18 +1778,18 @@ function createWindow(options?: { showOnReady?: WindowShowBehavior }): BrowserWi
       app.exit(1);
     });
   }
-  attachNavigationGuards(window.webContents, {
+  attachNavigationGuards(created.contents, {
     kind: "app-origin",
     appOrigin: APP_ORIGIN,
     allowedPathnames: ["/", "/index.html"],
   });
-  void window.loadURL(`${APP_ORIGIN}/index.html`);
+  void created.contents.loadURL(`${APP_ORIGIN}/index.html`);
   return window;
 }
 
 function restrictPermissions(): void {
   const isOurWindow = (contents: Electron.WebContents | null): boolean =>
-    contents !== null && contents === mainWindow?.webContents;
+    contents !== null && contents === stageContents();
   session.defaultSession.setPermissionRequestHandler(
     (contents, permission, callback, details) => {
       const mediaDetails = details as Electron.MediaAccessPermissionRequest | undefined;
@@ -1630,11 +1870,13 @@ function resetWindowToPrimary(): void {
   }
   const nextRect = { ...defaultPosition(size), ...size };
   mainWindow.setBounds(nextRect);
+  stage?.showCrop(size, stage.cropState().drawn);
   windowPerchController?.noteSavedPosition(nextRect);
   if (mainWindow.isMinimized()) mainWindow.restore();
   mainWindow.show();
   mainWindow.focus();
   sendToWindow("app:state", appState(false));
+  sendStageCrop();
   liveSubtitlesController?.repositionOverlay();
   rebuildTrayMenu();
   sendPresence();
@@ -1689,6 +1931,7 @@ function applyStageOptions(options?: { preserveFocus?: boolean }): void {
       recreatingWindow = false;
     }
     mainWindow = null;
+    stage = null;
     createWindow({ showOnReady });
     syncMainWebcamStatus();
     sendPresence();
@@ -1705,7 +1948,6 @@ function applyStageOptions(options?: { preserveFocus?: boolean }): void {
 
 function applyHotkeys(): { failed: string[] } {
   globalShortcut.unregisterAll();
-  const failed: string[] = [];
   const bindings: [string, () => void][] = [
     [
       config.value.hotkeys.pushToTalk.trim(),
@@ -1731,17 +1973,9 @@ function applyHotkeys(): { failed: string[] } {
         setClickThrough(!clickThrough);
       },
     ],
+    ...markKeyBindings(config.value.hotkeys, theseTwo),
   ];
-  for (const [accel, handler] of bindings) {
-    if (!accel) continue;
-    try {
-      const ok = globalShortcut.register(accel, handler);
-      if (!ok) failed.push(accel);
-    } catch {
-      failed.push(accel);
-    }
-  }
-  return { failed };
+  return registerShortcuts(bindings, globalShortcut);
 }
 
 function chooseBrain(choice: string): void {
@@ -1800,9 +2034,11 @@ async function loadAndBindCharacterBundle(bundlePath: string): Promise<{ name: s
   return { name: manifest.persona?.displayName ?? manifest.name };
 }
 
+const hearing = createHearingTimeline();
 const speculativeIntent = new SpeculativeIntentCoordinator();
 
 const voice = createVoiceController({
+  hearing,
   config,
   mainWindow: () => mainWindow,
   brain: () => daemon?.getBrain() ?? null,
@@ -1829,32 +2065,35 @@ const voice = createVoiceController({
           ...(opts.vocalToneConfidence !== undefined
             ? { vocalToneConfidence: opts.vocalToneConfidence }
             : {}),
+          ...(opts.overReadOut ? { overReadOut: true } : {}),
+          ...(opts.heardRaw !== undefined ? { heardRaw: opts.heardRaw } : {}),
+          // Spoken at the PC: the window draws the detail card under her reply (8B-3b).
+          showsCards: true,
         },
-        (ev) => {
-          if (ev.event === "voice.audio" && ev.params && typeof ev.params === "object") {
-            const p = ev.params as { pcm16le?: unknown; sampleRate?: unknown };
-            if (typeof p.pcm16le === "string" && typeof p.sampleRate === "number") {
-              const buf = Buffer.from(p.pcm16le, "base64");
-              const samples = new Float32Array(Math.floor(buf.byteLength / 2));
-              for (let i = 0; i < samples.length; i += 1) {
-                samples[i] = buf.readInt16LE(i * 2) / 32768;
-              }
-              voice.sendVoice({
-                type: "audio",
-                samples,
-                sampleRate: p.sampleRate,
-                cues: [],
-                isFiller: true,
-              });
-            }
-          }
-        },
+        // Her cues for these words, but no sound for her lock-screen refusal while locked.
+        forwardedCuePlayer(
+          () => screenLocked,
+          (cue) => voice.sendVoice(cue),
+        ),
       )
       .catch((error: unknown) => {
         console.warn("[attached-daemon] spoken chat.send failed:", error);
       });
   },
   guidedCoach: () => daemon?.getGuidedCoach() ?? null,
+  // Phase 9 E1: his practice words drive her daemon's own practice runs. Never a second set here:
+  // each set follows the coach, and two would record every attempt twice.
+  practiceRuns: () => daemon?.getPracticeRuns() ?? null,
+  commandAttachedPractice: async (action, pick) => {
+    const remote = attachedClient;
+    if (!remote) return { acted: false, running: false };
+    const answer = await remote.call<{ acted?: unknown; running?: unknown } | null>(
+      "lessons.command",
+      { action, ...(pick === undefined ? {} : { pick }) },
+    );
+    // A daemon that does not say `running` is read as none running, so his words go on.
+    return { acted: answer?.acted === true, running: answer?.running === true };
+  },
   spatialBinder: () => daemon?.getSpatialBinder() ?? null,
   onSpatialCaptured: (ctx) => {
     if (!ctx || config.value.handsOff || screenLocked) return;
@@ -1883,6 +2122,10 @@ const voice = createVoiceController({
   getActiveBrainModelId: () =>
     config.value.inference.managedLlamaServer?.modelId || config.value.brain,
   fastVoiceTimers: () => daemon?.getFastVoiceTimers() ?? null,
+  fastFollowUps: () => daemon?.getFastFollowUps() ?? null,
+  clearAttachedFollowUps: () => {
+    void attachedClient?.clearFollowUps().catch(() => undefined);
+  },
   missionInbox: () => daemon?.getMissionInbox() ?? null,
   stopAttachedTask: (actionCtx) => {
     const remote = attachedClient;
@@ -1893,6 +2136,9 @@ const voice = createVoiceController({
     );
   },
   gameWatch: () => daemon?.getGameWatch() ?? null,
+  buildWatch: () => daemon?.getBuildWatch() ?? null,
+  standingOrders: () => daemon?.getStandingOrders() ?? null,
+  marks: () => theseTwo.voice,
   expressiveGpuTtsConfig: () => config.value.voice.expressiveGpuTts,
   resourceGovernor: () => daemon?.getResourceGovernor() ?? null,
   getFreeVramBytes: () => daemon?.getEngine()?.freeVramBytes() ?? Promise.resolve(null),
@@ -1917,6 +2163,9 @@ const voice = createVoiceController({
     sendToWindow(channel, ...args);
   },
   interruptBrain,
+  // He talked over her (8B-1): her brain holds its work until his words are known; attached,
+  // her daemon's brain does.
+  ...createVoiceHoldDeps({ brain: () => brain, attached: () => attachedClient, toldStopped }),
   controlSeparation: () => controlSeparation,
   rebuildTrayMenu: () => rebuildTrayMenu(),
   onCallHushingChange: (_sig, state) => {
@@ -1936,7 +2185,13 @@ const voice = createVoiceController({
     ttsThisTurn += Math.round(ms);
     if (traceForTurn) traceForTurn.ms.tts = ttsThisTurn;
   },
+  onRepairHint: (kind) => desktopSelfRepair?.hint(kind),
 });
+
+/** Her practice's fixed lines, each said once by the desktop's voice, embedded or attached. */
+const speakPracticeLine = practiceLineSpeaker((line, outsideText) =>
+  voice.sayPracticeLine(line, outsideText),
+);
 
 const { runSelfCheck, showSelfCheck, showActions, showLearned } = createReports({
   config,
@@ -1961,6 +2216,11 @@ const { runSelfCheck, showSelfCheck, showActions, showLearned } = createReports(
     return existsSync(join(resolveBundledRoot(app.getAppPath()), "hands", "win-hands-native"));
   },
 });
+
+// C1: his saved stories, from the daemon when it runs in this process. Built once, for her
+// window's calls and the settings page's; attached, their calls go to the daemon (R34).
+const getStories = (): Stories | null => daemon?.getStories() ?? null;
+const storiesInApp: StoriesAccess = { get: getStories, calls: createStoriesCalls(getStories) };
 
 const settings = createSettingsController({
   appOrigin: APP_ORIGIN,
@@ -1997,6 +2257,7 @@ const settings = createSettingsController({
         : Promise.resolve(false),
   searchBudget: () => daemon?.getSearchBudget() ?? null,
   designedVoices: () => voice.designedVoices(),
+  sayWord: (shown, voiceText, heardAs) => voice.sayWord(shown, voiceText, heardAs),
   fullVoiceReady: () => voice.fullVoiceReady(),
   createVoice: () => voice.createVoice(),
   chooseBrain,
@@ -2279,6 +2540,7 @@ const settings = createSettingsController({
       });
     }
   },
+  onSelfRepairChanged: () => forwardSelfRepair(attachedMode ? attachedClient : null, config),
   checkConnectivity: async () => {
     const coord = daemon?.getOfflineCoordinator();
     if (coord) return coord.checkConnectivity({ forceProbe: true });
@@ -2444,7 +2706,10 @@ const settings = createSettingsController({
   redactionConfigExtras: () => collectDesktopRedactionExtras(),
   episodicGraph: () => daemon?.getEpisodicGraph() ?? null,
   dailyRituals: () => daemon?.getDailyRituals() ?? null,
+  stories: storiesInApp,
   openLoops: () => daemon?.getOpenLoops() ?? null,
+  lessons: () => daemon?.getLessons() ?? null,
+  practice: () => daemon?.getPracticeRuns() ?? null,
   cloudProfileCard: () => daemon?.getCloudProfileCard() ?? null,
   communityKeyStore: () => daemon?.getCommunityKeyStore() ?? null,
   costAudit: () =>
@@ -2452,6 +2717,9 @@ const settings = createSettingsController({
   isSessionReadLocalOnly: () => daemon?.getEngine()?.isSessionLocalOnly() === true,
   modelRouter: () => daemon?.getModelRouter() ?? null,
   managedLlamaServer: () => daemon?.getManagedLlamaServer() ?? null,
+  // G23: the settings page names her built-in engine while it stands in for her server.
+  builtInEngineHold: async () =>
+    readRepairList(await readRepairListRpc().catch(() => null))?.engineHold ?? null,
   onCascadeChanged: () => {
     daemon?.syncRoutingAndOfflineFromConfig();
   },
@@ -2499,11 +2767,8 @@ const settings = createSettingsController({
       lastEvent: null,
     };
   },
-  latestTtfaMs: () => {
-    const samples = daemon?.getFastVoiceTelemetry() ?? [];
-    const last = samples.at(-1);
-    return last && Number.isFinite(last.eosToFirstSoundMs) ? Math.round(last.eosToFirstSoundMs) : null;
-  },
+  latestTtfaMs: () => hearing.latest()?.heardAfterMs ?? null,
+  hearing: () => hearing,
   attachedClient: () => attachedClient,
   micHotplugState: () => latestMicHotplugState,
   selectMicDevice: (pref) => {
@@ -2552,6 +2817,23 @@ const workbench = createWorkbenchController({
   recall: () => daemon?.getRecall() ?? null,
   brain: () => daemon?.getBrain() ?? null,
   attachedClient: () => attachedClient,
+  repairList: readRepairListRpc,
+  retryBrainRepair: () =>
+    attachedClient
+      ? attachedClient.call("repair.retry", { target: "brain" })
+      : (daemon?.invokeRpc("repair.retry", { target: "brain" }) ??
+        Promise.reject(new Error("AstraDaemon is not running."))),
+  codeFixCall: (method, params) =>
+    attachedClient
+      ? attachedClient.call(method, params)
+      : (daemon?.invokeRpc(method, params) ??
+        Promise.reject(new Error("AstraDaemon is not running."))),
+  // Attached, `daemon` is null: restarting the app would not restart the daemon that runs her.
+  daemonEmbedded: () => daemon !== null,
+  relaunchApp: () =>
+    relaunchCleanly(() => {
+      quitting = true;
+    }),
 });
 
 const { rebuildTrayMenu, createTray } = createTrayMenu({
@@ -2634,6 +2916,7 @@ function sendPresence(): void {
     activeJobs,
     activeGrants,
     contextTainted,
+    attached: attachedMode,
     senses: {
       watching: attachedMode ? (attachedPresence?.watching ?? config.value.sight.watch) : config.value.sight.watch,
       hearingPc: attachedMode ? (attachedPresence?.hearingPc ?? config.value.hearing.pcAudio) : config.value.hearing.pcAudio,
@@ -2713,7 +2996,8 @@ async function refreshAttachedSnapshots(): Promise<void> {
 }
 
 function fromMainWindow(event: Electron.IpcMainEvent | Electron.IpcMainInvokeEvent): boolean {
-  return mainWindow !== null && event.sender === mainWindow.webContents;
+  const contents = stageContents();
+  return contents !== null && event.sender === contents;
 }
 
 function toldStopped(): void {
@@ -2834,6 +3118,29 @@ function showNotice(text: string): void {
   if (message === "") return;
   sendToWindow("brain:event", { type: "caution", message } satisfies BrainEvent);
   desktopNotification(message);
+}
+
+/** A desktop notification, and nothing in chat: her self-repair's reports. */
+function notifyOnly(text: string): void {
+  const message = excerpt(text);
+  if (message !== "") desktopNotification(message);
+}
+
+/**
+ * Her repair log changed: the Workbench's Repair log card reads it again. Attached, her daemon has
+ * no desktop to notify, so a job that gave up or needs a code fix is reported here, from her log.
+ */
+function repairChanged(change: unknown): void {
+  workbench.repairsChanged();
+  const remote = attachedClient;
+  if (!remote || typeof change !== "object" || change === null) return;
+  const { jobId, phase } = change as { jobId?: unknown; phase?: unknown };
+  if (typeof jobId !== "string" || (phase !== "gave_up" && phase !== "needs_code_fix")) return;
+  void attachedRepairNotice(() => remote.call("repair.list"), jobId)
+    .then((text) => {
+      if (text !== null) notifyOnly(text);
+    })
+    .catch(() => undefined);
 }
 
 let notices: NotificationGuard | null = null;
@@ -3002,6 +3309,22 @@ async function forgetConversations(): Promise<void> {
   sendToWindow("chat:forgotten");
 }
 
+/** Waits at most a few seconds: a daemon that stopped answering must not hold up the quit. */
+async function stopDesktopSelfRepair(): Promise<void> {
+  const host = desktopSelfRepair;
+  desktopSelfRepair = null;
+  if (host === null) return;
+  let timer: NodeJS.Timeout | undefined;
+  await Promise.race([
+    host.stop().catch(() => undefined),
+    new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, DESKTOP_SELF_REPAIR_STOP_MS);
+      timer.unref();
+    }),
+  ]);
+  clearTimeout(timer);
+}
+
 async function shutDown(): Promise<void> {
   if (quietOneHourTimer) {
     clearTimeout(quietOneHourTimer);
@@ -3027,6 +3350,8 @@ async function shutDown(): Promise<void> {
   linuxInputRegion = null;
   activeWindowDirectionTracker?.dispose();
   activeWindowDirectionTracker = null;
+  workPresence?.dispose();
+  workPresence = null;
   if (windowPerchController) {
     const perch = windowPerchController;
     windowPerchController = null;
@@ -3049,6 +3374,8 @@ async function shutDown(): Promise<void> {
     vmcBridge = null;
     await activeVmcBridge.close().catch(() => undefined);
   }
+  // Before the voice winds down and the daemon stops: it ends any repair and writes host-stop.
+  await stopDesktopSelfRepair();
   voice.beginShutdown();
   globalShortcut.unregisterAll();
   browserDeck?.dispose();
@@ -3057,6 +3384,7 @@ async function shutDown(): Promise<void> {
     clearInterval(desktopCursorGazeTimer);
     desktopCursorGazeTimer = null;
   }
+  watchIdeClients(null);
   if (ideBridgeOwnedByMain) {
     await ideBridge?.stop().catch(() => undefined);
   }
@@ -3072,6 +3400,8 @@ async function shutDown(): Promise<void> {
   await gameWatch?.stop();
   unsubscribeAttachedEvents?.();
   unsubscribeAttachedEvents = null;
+  unsubscribeAttachedLink?.();
+  unsubscribeAttachedLink = null;
   config.setRemoteBacking(null);
   brain = null;
   engine = null;
@@ -3112,7 +3442,7 @@ async function main(): Promise<void> {
     // When booted with locked encryption, no daemon/voice runtime was initialized;
     // tear down open windows and exit cleanly with code 0 instead of hanging on SIGTERM.
     if (lockedEncryptionError) {
-      for (const win of BrowserWindow.getAllWindows()) {
+      for (const win of BaseWindow.getAllWindows()) {
         if (!win.isDestroyed()) win.destroy();
       }
       app.exit(0);
@@ -3137,7 +3467,8 @@ async function main(): Promise<void> {
       ]).finally(() => app.exit(0));
       return;
     }
-    void shutDown().finally(() => app.quit());
+    // Bounded, so a shutdown that hangs still lets the quit (and Restart now's relaunch) go on.
+    void boundedShutdown(shutDown).finally(() => app.quit());
   });
 
   app.on("web-contents-created", (_event, contents) => {
@@ -3186,6 +3517,8 @@ async function main(): Promise<void> {
       secretBackend: unifiedKeyring.secretBackend,
       // Her daemon runs in this process: a wait for her.db must not stop it (or the app) here.
       herStoreOpen: APP_HER_STORE_OPEN,
+      turnBudgets: DEFAULT_TURN_BUDGETS,
+      selfRepair: { notify: notifyOnly, onChanged: repairChanged },
       companionOverlay: linuxDesktopEnv?.isKdeWayland ? createLinuxCompanionOverlay() : undefined,
       noticeWatchConfig: { startManually: true },
       agendaConfig: {
@@ -3226,11 +3559,19 @@ async function main(): Promise<void> {
             ttsThisTurn = 0;
             traceForTurn = null;
           }
-          sendToWindow("brain:event", event);
+          const passed = relayBrainEvent(
+            event,
+            detailJumps,
+            (shown) => sendToWindow("brain:event", shown),
+            theseTwo,
+          );
           if (event.type === "snapshot-captured") {
             sendToWindow("stage:snapshot-captured", event);
           }
-          voice.onBrainEvent(event);
+          if (passed) {
+            voice.onBrainEvent(passed);
+            noteTurnForPresence(passed);
+          }
           if (
             event.type === "reply-end" ||
             (event.type === "status" && event.state === "idle") ||
@@ -3339,6 +3680,7 @@ async function main(): Promise<void> {
           if (!browserDeck) throw new Error("Browser deck unavailable.");
           return browserDeck.read(url, signal);
         },
+        onMarksClipboard: (want) => theseTwo.answerClipboard(want),
         onNeedsHuman: (message) => {
           if (mainWindow && !mainWindow.isVisible()) mainWindow.showInactive();
           sendToWindow("brain:event", { type: "caution", message } satisfies BrainEvent);
@@ -3347,6 +3689,7 @@ async function main(): Promise<void> {
         getTtsMsThisTurn: () => ttsThisTurn,
         setTraceForTurn: (t) => {
           traceForTurn = t;
+          if (t) hearing.attachTrace(t);
         },
         stationUsername: () => settings.stationUsername(),
         noteResetAsked: (device) => settings.noteResetAsked(device),
@@ -3362,23 +3705,15 @@ async function main(): Promise<void> {
             void coachOverlayWindow?.showStep(null).catch(() => undefined);
           }
           emitCoachUnifiedTargetGaze(payload);
-          sendToWindow(
-            "coach:step",
-            payload && payload.active
-              ? {
-                  title: payload.title,
-                  instruction: payload.instruction,
-                  stepIndex: payload.stepIndex,
-                  totalSteps: payload.totalSteps,
-                  ariaAnnouncement: payload.ariaAnnouncement,
-                }
-              : null,
-          );
+          speakPracticeLine(payload);
+          // The step, and a practice's line, question and buttons, whether she speaks or not.
+          sendToWindow("coach:step", mainCoachCardState(payload));
         },
         onTacticalStatusChange: (status) => {
           settings.sendTacticalStatus(status);
           sendToWindow("stage:tactical-telemetry", status);
         },
+        onWorkTarget: (target) => handleWorkTarget(target),
         onWindowsAgentStatusChange: (status) => {
           settings.sendWindowsAgentStatus(status);
           sendToWindow("stage:windows-agent-telemetry", status);
@@ -3422,6 +3757,8 @@ async function main(): Promise<void> {
     desktopRuntime = await attachOrStartDaemon({
       dataDir: dataDir(),
       createEmbeddedDaemon,
+      // Advertised here, not in the shared defaults: only this app can place her window.
+      capabilities: [WORK_PRESENCE_CAPABILITY],
       reverseHandlers: {
         "ui.askPermission": async (params, ctx) => {
           const card = params["card"] as
@@ -3449,6 +3786,9 @@ async function main(): Promise<void> {
           if (!browserDeck || !words) return [];
           return browserDeck.search(words, ctx.signal);
         },
+        "ui.workTarget": (params) => handleWorkTarget(params),
+        // His clipboard, only while his own press of the mark key is in flight (win32/darwin).
+        "ui.marksClipboard": (params) => theseTwo.answerClipboard(params["want"]),
       },
       onVersionMismatch: (err) => {
         console.warn("[desktop] Daemon protocol/build mismatch detected:", err.message);
@@ -3501,6 +3841,8 @@ async function main(): Promise<void> {
         await attachedClient.configPatch(patch);
       },
     });
+    // A link that dropped or opened again: the practice its last coach payload showed may be gone.
+    unsubscribeAttachedLink = attachedClient.onLinkChange(() => voice.notePracticePayload(null));
     unsubscribeAttachedEvents = attachedClient.onEvent((ev) => {
       if (ev.event === "brain:event" && ev.params && typeof ev.params === "object") {
         const brainEv = ev.params as BrainEvent;
@@ -3508,11 +3850,20 @@ async function main(): Promise<void> {
           ttsThisTurn = 0;
           traceForTurn = null;
         }
-        sendToWindow("brain:event", brainEv);
+        const passed = relayBrainEvent(
+          brainEv,
+          detailJumps,
+          (shown) => sendToWindow("brain:event", shown),
+          theseTwo,
+        );
         if (brainEv.type === "snapshot-captured") {
           sendToWindow("stage:snapshot-captured", brainEv);
         }
-        voice.onBrainEvent(brainEv);
+        // A malformed card from the daemon was dropped: nothing to pass on.
+        if (passed) {
+          voice.onBrainEvent(passed);
+          noteTurnForPresence(passed);
+        }
       } else if (ev.event === "chat:context-taint" && ev.params && typeof ev.params === "object") {
         const p = ev.params as { tainted?: unknown };
         const tainted = p.tainted === true;
@@ -3563,18 +3914,10 @@ async function main(): Promise<void> {
           void coachOverlayWindow?.showStep(null).catch(() => undefined);
         }
         emitCoachUnifiedTargetGaze(payload);
-        sendToWindow(
-          "coach:step",
-          payload && payload.active
-            ? {
-                title: payload.title,
-                instruction: payload.instruction,
-                stepIndex: payload.stepIndex,
-                totalSteps: payload.totalSteps,
-                ariaAnnouncement: payload.ariaAnnouncement,
-              }
-            : null,
-        );
+        // The practice her daemon runs, if any: his practice words go to it while it shows.
+        voice.notePracticePayload(payload?.active ? (payload.practice ?? null) : null);
+        speakPracticeLine(payload);
+        sendToWindow("coach:step", mainCoachCardState(payload));
       } else if (ev.event === "voice:muteChanged") {
         const p = ev.params as { mic?: unknown; voice?: unknown } | undefined;
         const next: { mic?: boolean; voice?: boolean } = {};
@@ -3586,6 +3929,8 @@ async function main(): Promise<void> {
         voice.setMuted(next);
       } else if (ev.event === "chat:forgotten") {
         sendToWindow("chat:forgotten");
+      } else if (ev.event === "repair:changed") {
+        repairChanged(ev.params);
       } else if (
         ev.event === "presence:changed" ||
         ev.event === "mission:changed" ||
@@ -3598,6 +3943,14 @@ async function main(): Promise<void> {
         void refreshAttachedSnapshots();
       }
     });
+    // His marks: sent again on every new connection, and cleared when the link drops.
+    const stopFollowingMarks = theseTwo.followLink(attachedClient);
+    const stopAttachedEvents = unsubscribeAttachedEvents;
+    unsubscribeAttachedEvents = () => {
+      stopAttachedEvents();
+      stopFollowingMarks();
+    };
+    void theseTwo.resync();
     await refreshAttachedSnapshots();
     const rk = await attachedClient
       .recoveryKeyStatus()
@@ -3804,6 +4157,21 @@ async function main(): Promise<void> {
   }
 
   await voice.createVoice();
+  // After the voice exists, in either mode: the daemon keeps the journal, his settings and reports.
+  const repairLink = attachedClient
+    ? attachedLink(attachedClient)
+    : daemon
+      ? embeddedLink(daemon)
+      : null;
+  if (repairLink !== null && desktopSelfRepair === null && !quitting) {
+    desktopSelfRepair = createDesktopSelfRepair({
+      voice,
+      link: repairLink,
+      // Its own report, when the daemon cannot take it: a notification, never a chat caution.
+      showNotice: notifyOnly,
+      mainWindow: () => mainWindow,
+    });
+  }
   await loadModelBundle();
   if (config.value.characterBundle && existsSync(config.value.characterBundle)) {
     await modelFiles.switchCharacterBundle(config.value.characterBundle).catch((error: unknown) => {
@@ -3872,6 +4240,7 @@ async function main(): Promise<void> {
       typedTaken += 1;
     },
     brain: () => daemon?.getBrain() ?? null,
+    clearFastFollowUps: () => daemon?.getFastFollowUps()?.clear(),
     archive: () => daemon?.getArchive() ?? null,
     agenda: () => daemon?.getAgenda() ?? null,
     sight: () => daemon?.getSight() ?? null,
@@ -4000,6 +4369,14 @@ async function main(): Promise<void> {
       else if (action === "resume") await board.resume(missionId);
       else if (action === "cancel") await board.cancel(missionId, { from: "pc" });
     },
+    onWorkPresenceReady: (targetId) => workPresence?.onStageReady(targetId),
+    onReachGeometry: (geometry) => {
+      latestReachGeometry = geometry;
+    },
+    onUiOpenState: (state) => {
+      latestUiOpenState = state;
+      workPresence?.onUiOpenState(state);
+    },
     openSettings: () => settings.openSettings(),
     importModel,
     importModelFile,
@@ -4041,6 +4418,13 @@ async function main(): Promise<void> {
         credentialSecrets: redaction.credentials,
       };
     },
+  });
+  // Phase 9 E1: the coach card's practice buttons drive her daemon's own practice runs, never a
+  // second set here; attached, they go to `lessons.command`.
+  registerPracticeCardIpc({
+    fromMainWindow,
+    practiceRuns: () => daemon?.getPracticeRuns() ?? null,
+    attachedClient: () => attachedClient,
   });
 
   settings.registerSettingsIpc();
@@ -4124,15 +4508,35 @@ async function main(): Promise<void> {
       ideBridgeOwnedByMain = false;
     }
   }
+  watchIdeClients(ideBridge);
   registerIdeBridgeIpc({
     bridge: () => ideBridge,
     workspaceDir: () => workspaceDir(),
     fromTrustedWindow: (event) =>
-      settings.fromSettingsWindow(event) || event.sender === mainWindow?.webContents,
+      settings.fromSettingsWindow(event) || event.sender === stageContents(),
+    fromMainWindow: (event) => event.sender === stageContents(),
+    jumps: detailJumps,
+  });
+  registerMarksIpc(ipcMain, {
+    fromMainWindow: (event) => event.sender === stageContents(),
+    marks: theseTwo,
+  });
+  registerStoriesIpc({
+    fromMainWindow: (event) => event.sender === stageContents(),
+    assertDataUnlocked: (actionLabel) => {
+      if (lockedEncryptionError) {
+        throw new Error(
+          lockedEncryptionError.message ||
+            `Her encrypted data is locked; unlock it before ${actionLabel}.`,
+        );
+      }
+    },
+    stories: storiesInApp,
+    attachedClient: () => attachedClient,
   });
   registerBetaTelemetryIpc({
     fromTrustedWindow: (event) =>
-      settings.fromSettingsWindow(event) || event.sender === mainWindow?.webContents,
+      settings.fromSettingsWindow(event) || event.sender === stageContents(),
     assertDataUnlocked: (actionLabel) => {
       if (lockedEncryptionError) {
         throw new Error(
@@ -4221,6 +4625,8 @@ async function main(): Promise<void> {
   scheduleDebugAids({
     config,
     mainWindow: () => mainWindow,
+    mainContents: stageContents,
+    stageCrop: () => stage?.cropState() ?? null,
     settingsWindow: () => settings.settingsWindow(),
     brain: () => daemon?.getBrain() ?? null,
     browserDeck: () => browserDeck,

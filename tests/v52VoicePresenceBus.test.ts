@@ -438,8 +438,11 @@ describe("Phase v5.2 Track 1: ReceiptBoundUtteranceBus & SentinelPlane Reflexive
         },
         getBrain: () => null,
         getFastVoiceTimers: () => null,
+        getFastFollowUps: () => null,
         getMissionInbox: () => null,
         getGameWatch: () => null,
+        getBuildWatch: () => null,
+        getStandingOrders: () => null,
         getIpcServer: () => null,
       });
 

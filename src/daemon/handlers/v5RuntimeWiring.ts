@@ -1,0 +1,148 @@
+import { AttentionArbiter } from "../../core/attention.ts";
+import type { Brain } from "../../core/brain.ts";
+import type { ConfigStore } from "../../core/config.ts";
+import type { CausalDryRunner } from "../../core/dryRun.ts";
+import type { EncryptedStore } from "../../core/encryptedStore.ts";
+import type { ErasureReceiptStore } from "../../core/erasureCascade.ts";
+import type { ExclusionPolicy } from "../../core/exclusionPolicy.ts";
+import type { GameWatch } from "../../core/gameWatch.ts";
+import {
+  classifyTriggerCategory,
+  type InterruptionTelemetryStore,
+} from "../../core/interruptionTelemetry.ts";
+import type { McpHub } from "../../core/mcpClient.ts";
+import type { MemoryStore } from "../../core/memory.ts";
+import type { MemoryOsStore } from "../../core/memoryOs.ts";
+import type { ResourceGovernor } from "../../core/resourceGovernor.ts";
+import type { ToolSequenceGuard } from "../../core/riskRules.ts";
+import type { DaemonRpcHandler } from "../ipcServer.ts";
+import {
+  createDreaming3PccHandlers,
+  type Dreaming3PccController,
+} from "./dreaming3PccHandlers.ts";
+import {
+  createReachyMiniHandlers,
+  type ReachyMiniController,
+} from "./reachyMiniHandlers.ts";
+import {
+  createRoomProtocolsHandlers,
+  type RoomProtocolsController,
+} from "./roomProtocolsHandlers.ts";
+import {
+  createWorldProactivityHandlers,
+  type WorldProactivityController,
+} from "./worldProactivityHandlers.ts";
+
+export interface V5RuntimeWiringDeps {
+  readonly config: ConfigStore;
+  readonly dataPath: string;
+  readonly getBrain: () => Brain | null;
+  readonly getDryRunner: () => CausalDryRunner | null;
+  readonly getAttentionArbiter: () => AttentionArbiter | null;
+  readonly getInterruptionTelemetry: () => InterruptionTelemetryStore | null;
+  readonly getEncryptedStore: () => EncryptedStore | null;
+  readonly getResourceGovernor: () => ResourceGovernor | null;
+  readonly getMcpHub: () => McpHub | null;
+  readonly getSequenceGuard: () => ToolSequenceGuard;
+  readonly getExclusionPolicy: () => ExclusionPolicy | undefined;
+  readonly getGameWatch: () => GameWatch | null;
+  readonly getWorkspaceDir: () => string;
+  readonly isLocked: () => boolean;
+  readonly getMemoryStore?: () => MemoryStore | null;
+  readonly getMemoryOs?: () => MemoryOsStore | null;
+  readonly getErasureReceiptStore?: () => ErasureReceiptStore | null;
+}
+
+export interface V5RuntimeHandlers {
+  readonly roomProtocols: RoomProtocolsController;
+  readonly worldProactivity: WorldProactivityController;
+  readonly dreaming3Pcc: Dreaming3PccController;
+  readonly reachyMini: ReachyMiniController;
+  buildRpcHandlers(): Record<string, DaemonRpcHandler>;
+}
+
+/**
+ * Cohesive Roadmap v5 (`v5.2`–`v5.4`) daemon handler wiring extracted from `runtime.ts`
+ * so `AstraDaemon` stays well below its LOC ceiling with zero circular imports.
+ */
+export function createV5RuntimeHandlers(deps: V5RuntimeWiringDeps): V5RuntimeHandlers {
+  const roomProtocols = createRoomProtocolsHandlers({
+    config: deps.config,
+    getResourceGovernor: deps.getResourceGovernor,
+    getMcpHub: deps.getMcpHub,
+    getSequenceGuard: deps.getSequenceGuard,
+    getExclusionPolicy: deps.getExclusionPolicy,
+  });
+  const worldProactivity = createWorldProactivityHandlers({
+    config: deps.config,
+    getBrain: deps.getBrain,
+    getDryRunner: deps.getDryRunner,
+    getAttentionArbiter: deps.getAttentionArbiter,
+    getInterruptionTelemetry: deps.getInterruptionTelemetry,
+    getWorkspaceDir: deps.getWorkspaceDir,
+    isLocked: deps.isLocked,
+  });
+  const dreaming3Pcc = createDreaming3PccHandlers({
+    dataPath: deps.dataPath,
+    getEncryptedStore: deps.getEncryptedStore,
+    isLocked: deps.isLocked,
+    ...(deps.getMemoryStore ? { getMemoryStore: deps.getMemoryStore } : {}),
+    ...(deps.getMemoryOs ? { getMemoryOs: deps.getMemoryOs } : {}),
+    ...(deps.getErasureReceiptStore ? { getErasureReceiptStore: deps.getErasureReceiptStore } : {}),
+  });
+  const reachyMini = createReachyMiniHandlers({
+    config: deps.config,
+    getBrain: deps.getBrain,
+    getResourceGovernor: deps.getResourceGovernor,
+    getGameWatch: deps.getGameWatch,
+    getWyomingRouter: () => roomProtocols.getWyomingRouter(),
+    isScreenLocked: deps.isLocked,
+  });
+  return {
+    roomProtocols,
+    worldProactivity,
+    dreaming3Pcc,
+    reachyMini,
+    buildRpcHandlers: () => ({
+      ...roomProtocols.buildRpcHandlers(),
+      ...worldProactivity.buildRpcHandlers(),
+      ...dreaming3Pcc.buildRpcHandlers(),
+      ...reachyMini.buildRpcHandlers(),
+    }),
+  };
+}
+
+/** Creates the daemon `AttentionArbiter` wired to encrypted PII-scrubbed interruption telemetry. */
+export function createTelemetryAttentionArbiter(
+  getTelemetry: () => InterruptionTelemetryStore | null,
+): AttentionArbiter {
+  return new AttentionArbiter({
+    onInterruptionRouted: (decision, signals) => {
+      const telemetry = getTelemetry();
+      if (!telemetry) return;
+      const loggedDecision =
+        decision.suppressedReason === "efe_deferred" ? "efe_deferred" : decision.action;
+      void telemetry
+        .recordInterruption({
+          triggerKind: decision.item.category ?? decision.item.kind,
+          foregroundApp: signals.activeApp ?? null,
+          gameModeActive: signals.gameActive,
+          attentionState: decision.state,
+          decision: loggedDecision,
+          ...(decision.suppressedReason ? { suppressedReason: decision.suppressedReason } : {}),
+          ...(decision.epistemicDecision ? { epistemicDecision: decision.epistemicDecision } : {}),
+        })
+        .catch(() => undefined);
+    },
+    onCategoryReaction: (category, reaction) => {
+      const telemetry = getTelemetry();
+      if (!telemetry) return;
+      void telemetry
+        .recordReaction({
+          triggerCategory: classifyTriggerCategory(category),
+          reaction,
+        })
+        .catch(() => undefined);
+    },
+  });
+}

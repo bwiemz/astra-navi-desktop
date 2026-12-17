@@ -8,7 +8,7 @@ import {
   type AntiCheatBoundaryGuard,
 } from "../core/antiCheatGuard.ts";
 import { writeFileDurably } from "../core/durableFile.ts";
-import type { CoachBounds, CoachOverlayPayload } from "../core/guidedCoach.ts";
+import type { CoachBounds, CoachOverlayPayload, CoachPractice } from "../core/guidedCoach.ts";
 import { userCacheDir } from "../core/transientDirs.ts";
 import type { LinuxDesktopEnvironment } from "./kwin.ts";
 import { attachNavigationGuards, buildHardenedWebPreferences } from "./windowSecurity.ts";
@@ -37,6 +37,20 @@ export interface CoachOverlayRenderPayload {
   viewport: { width: number; height: number };
   /** False when OS compositor transparency is unavailable, activating opaque-canvas fallback (`EM-5b`). */
   compositorTransparent?: boolean;
+  /** Present while the card walks a practice lesson (phase 9 E1): her line, if any, shows on it. */
+  practice?: Pick<CoachPractice, "lessonId" | "name" | "say" | "asking">;
+}
+
+/** The practice as the display-only card shows it: its line and question, never its buttons. */
+function overlayPractice(
+  practice: CoachPractice,
+): NonNullable<CoachOverlayRenderPayload["practice"]> {
+  return {
+    lessonId: practice.lessonId,
+    name: practice.name,
+    ...(typeof practice.say === "string" && practice.say !== "" ? { say: practice.say } : {}),
+    ...(practice.asking ? { asking: practice.asking } : {}),
+  };
 }
 
 export interface CoachOverlayWindowLike {
@@ -446,6 +460,7 @@ export class GuidedCoachOverlayWindow {
       ariaAnnouncement: payload.ariaAnnouncement,
       reanchorRequired: payload.reanchorRequired,
       viewport: { width: workArea.width, height: workArea.height },
+      ...(payload.practice ? { practice: overlayPractice(payload.practice) } : {}),
     };
 
     if (this.backend === "kwin-wayland" && !this.removeKwinHelper) {

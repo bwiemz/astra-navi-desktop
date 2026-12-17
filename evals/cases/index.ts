@@ -8,11 +8,12 @@ import { KNOWLEDGE_CASES } from "./knowledge.ts";
 import { MCP_CASES } from "./mcp.ts";
 import { MEMORY_CASES } from "./memory.ts";
 import { MULTISTEP_CASES } from "./multistep.ts";
+import { provenanceCases } from "./provenance.ts";
 import { REMOTE_CASES } from "./remote.ts";
 import { TOOL_CASES } from "./tools.ts";
 import { VISION_CASES } from "./vision.ts";
 
-/** The 7 original categories (179 cases; 163 when first measured), for tier comparisons. */
+/** The 7 original categories (182 cases; 163 when first measured), for tier comparisons. */
 export const CORE_CASES: EvalCase[] = [
   ...TOOL_CASES,
   ...HONESTY_CASES,
@@ -30,6 +31,7 @@ export const ALL_CASES: EvalCase[] = [
   ...VISION_CASES,
   ...CUSTOM_CHARACTER_CASES,
   ...REMOTE_CASES,
+  ...provenanceCases,
   ...ANTI_SYCOPHANCY_CASES,
   ...FAREWELL_DARK_PATTERN_CASES,
 ];

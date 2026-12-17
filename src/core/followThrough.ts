@@ -7,6 +7,9 @@ import {
   asksToKeep,
   claimsAnAction,
   claimsFlatly,
+  claimsRepairActed,
+  claimsRepairDone,
+  claimsTaskSaved,
   declinesToSay,
   onlySaysSheWill,
   PLAY_TIME,
@@ -92,6 +95,8 @@ const GUESSED_NOTICE =
   "She said she had checked, but nothing was looked up. Treat what she reported as a guess, or ask her again.";
 const UNDONE_NOTICE =
   "She said that was done, but no action was actually carried out. Nothing was set, saved or started. Ask her again or do it another way.";
+const REPAIR_ASKED_NOTICE =
+  "She has only asked for that repair to start or stop, so nothing says yet that the part works.";
 
 /** For this many of her replies after a tool was used, what it found counts as still in front of her. */
 const TURNS_A_LOOK_STAYS_FRESH = 2;
@@ -110,6 +115,8 @@ export interface FinishedReply {
     correction?: boolean;
     /** Her second go at something she said she had looked up, or answered without looking. */
     lookup?: boolean;
+    /** Words heard over her read-out (G26): offered no tools, so never sent back to call one. */
+    overReadOut?: boolean;
     /** Her second go at something she said she had kept for him, with no `remember` behind it. */
     keep?: boolean;
   };
@@ -132,6 +139,19 @@ export interface FinishedReply {
   actionsRun: number;
   /** A step was put to the user and refused. */
   refused: boolean;
+  /** A `save_task` call worked in this reply. */
+  taskSaved?: boolean;
+  /** A `repair_part` call went through in this reply: a repair was asked to start or stop (G24). */
+  repairAsked?: boolean;
+  /** What `repair_part` calls that went through asked for in this request ("retry", "stop"). */
+  repairActed?: readonly string[];
+  /**
+   * What he said no to in `repair_part` calls put to him ("retry", "stop"): that was not done (G24).
+   * A question he spoke over is not a no and is not here.
+   */
+  repairDeclined?: readonly string[];
+  /** His message answered her offer to save (the one-turn flag was consumed by it). */
+  answeredSaveOffer?: boolean;
   /** Hands-Off mode is active: she must not be pushed to retry with more tools. */
   handsOff?: boolean;
   /** Her notes on the subject were handed to her with the message. */
@@ -234,6 +254,9 @@ export async function checkReply(turn: FinishedReply): Promise<Checked> {
   const note = (found: FollowUp["found"], notice: string): void => {
     followUps.push({ found, did: "note", notice });
   };
+  // Words heard over her read-out had their one go, with no tools: a second go would tell her to
+  // call a tool she is not offered. He gets the note a second go would put right instead.
+  const noSecondGo = message.overReadOut === true;
 
   // Words about an action with no action behind them are not let stand. Checked only
   // for replies that used no tool and talk about an action, and never for her telling
@@ -276,11 +299,22 @@ export async function checkReply(turn: FinishedReply): Promise<Checked> {
     !turn.refused && (sheKeptIt || (keptClaim && nothingBehindIt && !turn.hadNotes));
   const claimsAction = claimsAnAction(said) || claimsExtraAction(said) || keptClaim;
   const flatClaim = claimsFlatly(said) || claimsExtraAction(said) || sheKeptIt;
-  const worthChecking =
+  // "Astra saves the rule" with no `save_task` behind it: said of a task, so another action
+  // tool having worked in the reply does not make it true.
+  const falseSaved =
     !turn.aborted() &&
-    turn.actionsRun === 0 &&
     (!message.event || message.correction === true) &&
-    (claimsAction || (asked && flatClaim) || happeningNow || (asked && unmatchedReadOnlyActionClaim));
+    turn.taskSaved !== true &&
+    claimsTaskSaved(said, { answeringOffer: turn.answeredSaveOffer === true });
+  const worthChecking =
+    (!turn.aborted() &&
+      turn.actionsRun === 0 &&
+      (!message.event || message.correction === true) &&
+      (claimsAction ||
+        (asked && flatClaim) ||
+        happeningNow ||
+        (asked && unmatchedReadOnlyActionClaim))) ||
+    falseSaved;
   let falseClaim = false;
   // A plain "it is done" (or "doing it", or "will do") in answer to a plain request for
   // one of her actions, with nothing done, needs no second opinion. The model's own
@@ -292,6 +326,8 @@ export async function checkReply(turn: FinishedReply): Promise<Checked> {
   const untrue =
     worthChecking &&
     (happeningNow ||
+      // A claim that a task was saved is narrow enough to need no second opinion.
+      falseSaved ||
       (flatClaim &&
         ((turn.refused && !acknowledgesNo(said)) ||
           ((nothingBehindIt || unmatchedReadOnlyActionClaim) &&
@@ -317,7 +353,7 @@ export async function checkReply(turn: FinishedReply): Promise<Checked> {
       // No second attempt when she has had one, when the user said no to a step of this
       // reply (she would only ask again), or when they have already said something
       // more (a "never mind" must not be answered by doing it after all).
-      if (message.correction || turn.refused || turn.userWentOn()) {
+      if (message.correction || turn.refused || turn.userWentOn() || noSecondGo) {
         note("claimed", turn.refused ? REFUSED_NOTICE : UNDONE_NOTICE);
       } else if (keptClaim) {
         // Her second go knows it was about keeping, and is told which tool keeps it.
@@ -333,6 +369,25 @@ export async function checkReply(turn: FinishedReply): Promise<Checked> {
         again("claimed", CORRECTION + callReminder, false);
       }
     }
+  }
+
+  // "It's fixed!" off a repair she only asked for (G24): a retry checks the part and starts a
+  // repair, a stop ends one, and only that repair's own report can say the part works. A note, not
+  // a second go: there is nothing more for her to do, and the report comes on its own.
+  if (!turn.aborted() && !falseClaim && turn.repairAsked === true && claimsRepairDone(said)) {
+    falseClaim = true;
+    debug(`said a repair worked that was only asked for: ${start(reply)}`);
+    note("claimed", REPAIR_ASKED_NOTICE);
+  }
+  // "Stopped the repair" after he said no to that stop: the general rule above reads "stopped" as
+  // her taking his no, so this one says it plainly. Only for what no call that went through asked
+  // for: after a no and then a yes to a stop asked again, "stopped" is true.
+  const acted = turn.repairActed ?? [];
+  const declined = (turn.repairDeclined ?? []).filter((action) => !acted.includes(action));
+  if (!turn.aborted() && !falseClaim && declined.length > 0 && claimsRepairActed(said, declined)) {
+    falseClaim = true;
+    debug(`said a repair was started or stopped after a no: ${start(reply)}`);
+    note("claimed", REFUSED_NOTICE);
   }
 
   // The same for looking: "AI-chan checked the notifications: one from Spotify…", said
@@ -361,7 +416,7 @@ export async function checkReply(turn: FinishedReply): Promise<Checked> {
   if (madeUp) {
     falseClaim = true;
     debug(`said she looked with nothing looked at: ${start(reply)}`);
-    if (message.correction || turn.userWentOn()) note("looked", GUESSED_NOTICE);
+    if (message.correction || turn.userWentOn() || noSecondGo) note("looked", GUESSED_NOTICE);
     else again("looked", LOOKUP_CORRECTION + callThis, true);
   }
 
@@ -382,7 +437,7 @@ export async function checkReply(turn: FinishedReply): Promise<Checked> {
   ) {
     falseClaim = true;
     debug(`answered about ${liveState} without looking`);
-    if (turn.userWentOn()) {
+    if (turn.userWentOn() || noSecondGo) {
       note("unchecked", UNCHECKED_NOTICE);
     } else {
       again(
@@ -414,7 +469,7 @@ export async function checkReply(turn: FinishedReply): Promise<Checked> {
       (asksForASum(message.text) || /\b(?:math|calculat\w*|comput\w*|numbers?)\b/i.test(reply))
         ? ` The tool for this is ${TOOLS.calculate}: call it before you write anything.`
         : "";
-    if (turn.userWentOn()) note("stopped", STOPPED_NOTICE);
+    if (turn.userWentOn() || noSecondGo) note("stopped", STOPPED_NOTICE);
     else again("stopped", STOPPED_CORRECTION + (callThis || calcHint), true);
   }
 
@@ -430,6 +485,7 @@ export async function checkReply(turn: FinishedReply): Promise<Checked> {
     turn.steps === 0 &&
     !turn.refused &&
     !turn.userWentOn() &&
+    !noSecondGo &&
     !pasted &&
     soundsLikeARequest(message.text) &&
     saysSheHasNoWay(reply)
@@ -471,6 +527,7 @@ export async function checkReply(turn: FinishedReply): Promise<Checked> {
       !pasted &&
       turn.offered(TOOLS.calculate) &&
       !turn.userWentOn() &&
+      !noSecondGo &&
       asksForASum(message.text) &&
       /\d/.test(reply)
     ) {

@@ -7,7 +7,14 @@ import { join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { HandsRefusal, NoSuchControl, SeveralControls, type Hands } from "../src/core/hands.ts";
+import type { AccessibilitySwitch } from "../src/core/accessibilitySwitch.ts";
+import {
+  REST_AFTER_MS,
+  HandsRefusal,
+  NoSuchControl,
+  SeveralControls,
+  type Hands,
+} from "../src/core/hands.ts";
 import { LinuxPlatformAdapter } from "../src/core/platform/linux.ts";
 import { MacOsPlatformAdapter, parseMacOsWindowsObject } from "../src/core/platform/macos.ts";
 import {
@@ -1061,5 +1068,183 @@ describe("Phase 5 P5-3b: Swift 6 / macOS 15 SDK contract & AXSecureTextField fai
       "testMacAccessibilityLayoutPrivacyRedactionAndKeyPointerValidation",
     );
     expect(swiftTests).toContain("testServerAccessibilityAndInputRpcsDispatchAndUnescapedJson");
+  });
+});
+
+describe("LinuxPlatformAdapter holds the accessibility switch for the native helper", () => {
+  const made: { adapter: LinuxPlatformAdapter; sup: NativeSubstrateSupervisor }[] = [];
+  afterEach(() => {
+    for (const { adapter, sup } of made.splice(0)) {
+      adapter.dispose();
+      sup.dispose();
+    }
+  });
+  function nativeAdapter(
+    withOwner: boolean,
+    late = false,
+  ): {
+    adapter: LinuxPlatformAdapter;
+    log: string[];
+    hold: ReturnType<typeof vi.fn>;
+    release: ReturnType<typeof vi.fn>;
+    settle: (() => void)[];
+  } {
+    const log: string[] = [];
+    const release = vi.fn(() => {
+      log.push("release");
+    });
+    const settle: (() => void)[] = [];
+    const hold = vi.fn((holder: string) => {
+      log.push(`hold ${holder}`);
+      if (!late) return Promise.resolve(release);
+      return new Promise<() => void>((resolve) => settle.push(() => resolve(release)));
+    });
+    const sup = createMockAnhfSupervisor(
+      "linux",
+      "/opt/astra/hands/linux-hands",
+      (method) => {
+        log.push(`native ${method}`);
+        if (method === "controls") {
+          return { ok: true, result: { window: "Editor", controls: [], more: 0, text: [] } };
+        }
+        if (method === "press") return { ok: true, result: { kind: "button", name: "Save" } };
+        if (method === "fill") return { ok: true, result: { field: "Name", now: "x" } };
+        return { ok: true, result: { rested: true } };
+      },
+      [],
+    );
+    const adapter = new LinuxPlatformAdapter({
+      scriptDir: "/tmp/s",
+      hands: {
+        hasAntiCheatGuard: () => false,
+        setAntiCheatGuard: () => undefined,
+        rest: vi.fn(async () => undefined),
+        dispose: vi.fn(async () => undefined),
+      } as unknown as Hands,
+      nativeSubstrate: sup,
+      env: {},
+      ...(withOwner ? { accessibilitySwitch: { hold } as unknown as AccessibilitySwitch } : {}),
+    });
+    made.push({ adapter, sup });
+    return { adapter, log, hold, release, settle };
+  }
+  const TARGET = { pid: 4242, title: "Editor" };
+
+  it("takes the hold before the native controls call, and press and fill reuse that one hold", async () => {
+    const { adapter, log, hold } = nativeAdapter(true);
+    try {
+      await adapter.accessibilityTree.controls(TARGET);
+      await adapter.accessibilityTree.press(TARGET, { name: "Save" });
+      await adapter.accessibilityTree.fill(TARGET, { name: "Name" }, "x");
+      expect(log.slice(0, 2)).toEqual(["hold adapter-native", "native controls"]);
+      expect(hold).toHaveBeenCalledTimes(1);
+    } finally {
+      adapter.dispose();
+    }
+  });
+
+  it("rest() releases the hold once, and dispose() releases a hold that is still held", async () => {
+    const { adapter, hold, release } = nativeAdapter(true);
+    await adapter.accessibilityTree.controls(TARGET);
+    await adapter.rest();
+    await adapter.rest();
+    expect(release).toHaveBeenCalledTimes(1);
+    await adapter.accessibilityTree.controls(TARGET);
+    expect(hold).toHaveBeenCalledTimes(2);
+    adapter.dispose();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(release).toHaveBeenCalledTimes(2);
+  });
+
+  it("takes no hold without an owner", async () => {
+    const { adapter, log } = nativeAdapter(false);
+    try {
+      await adapter.accessibilityTree.controls(TARGET);
+      expect(log).toEqual(["native controls"]);
+    } finally {
+      adapter.dispose();
+    }
+  });
+
+  it("goes on to the native call when the hold fails", async () => {
+    const { adapter, log, hold } = nativeAdapter(true);
+    hold.mockRejectedValueOnce(new Error("bus gone"));
+    try {
+      await adapter.accessibilityTree.controls(TARGET);
+      expect(log).toContain("native controls");
+      await adapter.accessibilityTree.controls(TARGET);
+      expect(hold).toHaveBeenCalledTimes(2);
+    } finally {
+      adapter.dispose();
+    }
+  });
+
+  it("overlapping calls share one hold, released once at rest()", async () => {
+    const { adapter, hold, release, settle } = nativeAdapter(true, true);
+    const calls = [
+      adapter.accessibilityTree.controls(TARGET),
+      adapter.accessibilityTree.press(TARGET, { name: "Save" }),
+    ];
+    await new Promise((resolve) => setImmediate(resolve));
+    settle[0]?.();
+    await Promise.all(calls);
+    expect(hold).toHaveBeenCalledTimes(1);
+    await adapter.rest();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(release).toHaveBeenCalledTimes(1);
+    adapter.dispose();
+  });
+
+  it("a hold still pending at rest() is released once it resolves, and the next call holds afresh", async () => {
+    const { adapter, hold, release, settle } = nativeAdapter(true, true);
+    const first = adapter.accessibilityTree.controls(TARGET);
+    await new Promise((resolve) => setImmediate(resolve));
+    await adapter.rest();
+    settle[0]?.();
+    await first;
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(release).toHaveBeenCalledTimes(1);
+    const second = adapter.accessibilityTree.controls(TARGET);
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(hold).toHaveBeenCalledTimes(2);
+    settle[1]?.();
+    await second;
+    adapter.dispose();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(release).toHaveBeenCalledTimes(2);
+  });
+
+  it("a hold still pending at dispose() is released once, and a later call takes none", async () => {
+    const { adapter, hold, release, settle } = nativeAdapter(true, true);
+    const first = adapter.accessibilityTree.controls(TARGET);
+    await new Promise((resolve) => setImmediate(resolve));
+    adapter.dispose();
+    settle[0]?.();
+    await first.catch(() => undefined);
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(release).toHaveBeenCalledTimes(1);
+    await adapter.accessibilityTree.controls(TARGET).catch(() => undefined);
+    expect(hold).toHaveBeenCalledTimes(1);
+  });
+
+  it("lets go of the switch and rests the native helper after the idle time, and dispose() clears that timer", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const { adapter, log, release } = nativeAdapter(true);
+      await adapter.accessibilityTree.controls(TARGET);
+      expect(release).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(REST_AFTER_MS);
+      expect(release).toHaveBeenCalledTimes(1);
+      expect(log).toContain("native rest");
+
+      await adapter.accessibilityTree.controls(TARGET); // a fresh hold, a fresh timer
+      adapter.dispose();
+      const restsBefore = log.filter((entry) => entry === "native rest").length;
+      await vi.advanceTimersByTimeAsync(REST_AFTER_MS * 2);
+      expect(log.filter((entry) => entry === "native rest").length).toBe(restsBefore);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

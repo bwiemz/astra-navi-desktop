@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
+import type { BuildWatchPreview, ReadyBuildWatch } from "./buildWatchTargets.ts";
 import {
   extractPolicyRequestPaths,
   RequestPathDepthError,
@@ -15,6 +16,7 @@ import { operateVerdict } from "./operateRules.ts";
 import type { Backup, Machine } from "./fleet.ts";
 import { remoteChangesSomething, remoteVerdict, shown } from "./fleetRules.ts";
 import { compareText } from "./textDiff.ts";
+import { parseWatchUntil } from "./watchDeadline.ts";
 import {
   describeWake,
   planMission,
@@ -66,6 +68,14 @@ import {
 } from "./riskRules.ts";
 import { isGitControlPath, isInGitControlArea } from "./gitRepoSafety.ts";
 import { isNetworkPath, withLinkMemo } from "./pathIdentity.ts";
+import {
+  asksFor,
+  BRAIN_RETRY_ASK,
+  isBrainPart,
+  namedIn,
+  namesBrain,
+  REPAIR_AFTER_OUTSIDE_TEXT_ASK,
+} from "./selfRepair/chatControl.ts";
 import { gitRunsProgramIn, isReadOnlyCommand, parseSimpleCommandLine } from "./shell.ts";
 import {
   auditSecurityRules,
@@ -233,6 +243,20 @@ export interface PolicyContext {
   /** Optional custom user address so internal refusal strings avoid "Captain" when customized. */
   userAddress?: string;
   /**
+   * His own words in the request being answered (`ownerWordsOf`; for a queued job, the words he
+   * gave it), kept through her second goes at it. Empty for an event, a clip of audio, or anything
+   * else he did not type or say; left out, none. `repair_part` acts only on what these name (G24).
+   */
+  ownTurnWords?: string;
+  /**
+   * The `repair_part` part given, from the same lookup the tool makes: its key, the words that name
+   * it, and whether her repairs refuse it whatever runs (off, safe mode, the desktop's). Null when
+   * there is no such part (the tool refuses it). Left out, unknown: then only the words are checked.
+   */
+  repairPart?: (
+    part: string | null,
+  ) => { key: string; names: readonly string[]; refused: boolean } | null;
+  /**
    * Files she may only change through their own tool (the Deck Log), even though they
    * sit in her folder. Otherwise writing the file directly would dodge that tool's check.
    */
@@ -277,6 +301,12 @@ export interface PolicyContext {
   };
   /** The user's other machines, for a standing order that is to look at one of them. */
   machines?(): readonly Machine[];
+  /**
+   * The project a `watch_build` call would watch, and whether its folder or UnrealBuildTool's
+   * log still needs the user's yes. Left out, the call is let through and the tool refuses
+   * anything not yet approved itself.
+   */
+  buildWatchPreview?(input: unknown): Promise<BuildWatchPreview>;
   /**
    * The message being answered came from one of the user's other devices. Whoever holds
    * that device is not at the PC, so nothing that shows what is on it or what it played
@@ -378,6 +408,8 @@ export const TOOLS = {
   webSearch: "web_search",
   readWebPage: "read_web_page",
   remember: "remember",
+  saveTask: "save_task",
+  lessonPractice: "lesson_practice",
   recall: "recall",
   forget: "forget",
   findApps: "find_apps",
@@ -401,12 +433,14 @@ export const TOOLS = {
   research: "research",
   selfCheck: "self_check",
   tidyStorage: "tidy_storage",
+  repairPart: "repair_part",
   operate: "operate",
   listenToPc: "listen_to_pc",
   phone: "phone",
   borrowPhoneCamera: "borrow_phone_camera",
   remote: "remote",
   keepWatch: "keep_watch",
+  watchBuild: "watch_build",
   notifications: "notifications",
   agenda: "agenda",
   searchConnectors: "search_connectors",
@@ -458,6 +492,10 @@ const ALWAYS_ALLOWED: ReadonlySet<string> = new Set([
   // Reading them is switched on by the user; the switch is the consent.
   TOOLS.notifications,
   TOOLS.searchConnectors,
+  // It puts one question of its own, with every exact action, and saves only on his yes.
+  TOOLS.saveTask,
+  // It starts only a lesson his own words name; the coach it drives only looks and points.
+  TOOLS.lessonPractice,
 ]);
 /** Tools that never change anything, whatever they are given. */
 const ONLY_LOOKS: ReadonlySet<string> = new Set([
@@ -485,6 +523,8 @@ const ONLY_LOOKS: ReadonlySet<string> = new Set([
 
 /** The standing order the user was asked about for a keep_watch call, by its arguments object. */
 const settledOrders = new WeakMap<object, StandingOrder>();
+/** The project the user was asked about for a watch_build call, by its arguments object. */
+const settledWatches = new WeakMap<object, ReadyBuildWatch>();
 const settledMissions = new WeakMap<object, DurableMission>();
 
 /** The mission that was put to the user for these arguments, or undefined when none was. */
@@ -565,6 +605,11 @@ export function describePlan(mission: DurableMission): string {
 /** The order that was put to the user for these arguments, or undefined when none was. */
 export function orderFor(input: unknown): StandingOrder | undefined {
   return typeof input === "object" && input !== null ? settledOrders.get(input) : undefined;
+}
+
+/** The project that was put to the user for these arguments, or undefined when none was. */
+export function watchFor(input: unknown): ReadyBuildWatch | undefined {
+  return typeof input === "object" && input !== null ? settledWatches.get(input) : undefined;
 }
 
 /** A keep_watch call's arguments in the form the standing-order rules take. */
@@ -657,7 +702,9 @@ export function changesSomething(toolName: string, input: unknown): boolean {
     case TOOLS.remote:
       return remoteChangesSomething(input);
     case TOOLS.reminders:
-      return stringField(input, "cancel") !== null;
+      return (
+        stringField(input, "cancel") !== null || (stringField(input, "move") ?? "").trim() !== ""
+      );
     case TOOLS.agenda:
       return action === "add" || action === "remove";
     case TOOLS.missions:
@@ -872,8 +919,8 @@ export async function runsWithoutAsking(command: string, context: PolicyContext)
   return (await withLinkMemo(() => commandVerdict(command, context))).decision === "allow";
 }
 
-const VISUAL_TAINT_REASON_BASE =
-  "Visual prompt-injection taint latch is active after capturing a non-allowlisted window; explicit human step-up approval is required.";
+const VISUAL_TAINT_REASON_HEAD = "She has read outside text in this conversation";
+const VISUAL_TAINT_REASON_TAIL = " that could carry instructions, so she asks first.";
 
 /**
  * What the user is told before she looks at the screen. What she sees never leaves this
@@ -894,7 +941,7 @@ function lookReason(pictureModel: "here" | "not-allowed" | "to-download"): strin
 
 function visualTaintReason(context: PolicyContext, actionDesc: string): string {
   const src = context.visualTaintSource ? ` (${context.visualTaintSource})` : "";
-  return `${VISUAL_TAINT_REASON_BASE}${src} Confirm before ${actionDesc}.`;
+  return `${VISUAL_TAINT_REASON_HEAD}${src}${VISUAL_TAINT_REASON_TAIL} Confirm before ${actionDesc}.`;
 }
 
 const DECK_LOG_PROTECTED_REASON =
@@ -941,7 +988,7 @@ const SAFE_GRANT_FILE_COMMANDS: ReadonlySet<string> = new Set([
 const INLINE_EXEC_FLAG_RE =
   /^(?:-(?:c|e|r|m)|--(?:eval|exec|command|checkpoint-action(?:=.*)?|to-command(?:=.*)?)|-(?:exec|execdir|ok|okdir|delete)|\/[ck])$/i;
 
-const OUTBOUND_EXFIL_TOOLS: ReadonlySet<string> = new Set([
+export const OUTBOUND_EXFIL_TOOLS: ReadonlySet<string> = new Set([
   TOOLS.webSearch,
   TOOLS.research,
   TOOLS.readWebPage,
@@ -1364,6 +1411,25 @@ function evaluateAgentSpecPreDispatch(
   });
 }
 
+function isSelfRefusedRepairPart(
+  toolName: string,
+  input: unknown,
+  context: PolicyContext,
+): boolean {
+  if (toolName !== TOOLS.repairPart) return false;
+  const words = context.ownTurnWords ?? "";
+  const action = stringField(input, "action") ?? "";
+  const part = stringField(input, "part");
+  const found = context.repairPart?.(part);
+  const brain = found === undefined ? isBrainPart(part) : found?.key === "brain";
+  return (
+    !asksFor(action, words) ||
+    found === null ||
+    found?.refused === true ||
+    (found === undefined ? brain && !namesBrain(words) : !namedIn(words, found.names))
+  );
+}
+
 async function judgeToolCall(
   toolName: string,
   input: unknown,
@@ -1407,6 +1473,14 @@ async function judgeToolCall(
       )
     ) {
       throw new Error(specRes.reason ?? `Blocked by AgentSpec monitor on "${toolName}".`);
+    }
+
+    // G24: a `repair_part` call the tool itself unconditionally refuses (his words do not name
+    // the part/action, no such part, or repairs are off / in safe mode) performs zero side effects
+    // and returns a static refusal string; escalating it to "ask" would surface a pointless dialog
+    // driven by untrusted text when the tool already refuses outright.
+    if (isSelfRefusedRepairPart(toolName, input, context)) {
+      return verdict;
     }
 
     // Enforced Value-Level IFC tightening: even when v4 base rules allow a call on a benign turn
@@ -2235,6 +2309,44 @@ async function evaluateRuleVerdict(
         reason:
           "This deletes the brain models she is not using and the voice designer. All of it can be downloaded again later.",
       };
+    // G24: a retry of her brain moves her replies back to the server that was failing, so it is
+    // put to him first, and never covered by a standing grant or "for this chat". Everything else
+    // the tool refuses itself unless his own words name the part (`chatControl.ts`), so a question
+    // is put only for a call that would then go ahead.
+    case TOOLS.repairPart: {
+      const action = stringField(input, "action") ?? "";
+      const part = stringField(input, "part");
+      // The part as the tool will take it (one lookup for both), so a server can never be taken
+      // for her brain here and not there. Without the lookup, only "Brain" is her brain.
+      const found = effectiveContext.repairPart?.(part);
+      const brain = found === undefined ? isBrainPart(part) : found?.key === "brain";
+      // A call the tool refuses (his words name another part, or none, or ask for something else;
+      // no such part; or her repairs refuse it whatever runs) is not put to him: his yes would
+      // change nothing.
+      if (isSelfRefusedRepairPart(toolName, input, effectiveContext)) return { decision: "allow" };
+      if (action === "retry" && brain) {
+        return { decision: "ask", sensitive: false, rememberable: false, reason: BRAIN_RETRY_ASK };
+      }
+      // Text from outside, read this conversation, could be what named the part and the action
+      // (his words name it too, or the tool refuses). A stop is how such text would switch off a
+      // protection, so his yes is the OK, every time.
+      if (
+        effectiveContext.readOutsideText === true ||
+        effectiveContext.visualTaint === true ||
+        effectiveContext.audioTaint === true ||
+        effectiveContext.mcpTaint === true ||
+        effectiveContext.mcpSchemasOffered === true ||
+        effectiveContext.contextPulseTaint === true
+      ) {
+        return {
+          decision: "ask",
+          sensitive: false,
+          rememberable: false,
+          reason: REPAIR_AFTER_OUTSIDE_TEXT_ASK,
+        };
+      }
+      return { decision: "allow" };
+    }
     case TOOLS.lookAtScreen:
       // Thinking back over what she saw while keeping watch takes no new picture; the
       // user allowed that seeing when they switched the watch on.
@@ -2434,7 +2546,12 @@ async function evaluateRuleVerdict(
             : "External MCP tool descriptions are loaded on this turn, so check this is something you want.",
         };
       }
-      const undo = stringField(input, "cancel") ?? stringField(input, "stop");
+      // Local models send an empty cancel beside a real move, so move is read on its own.
+      const undo =
+        stringField(input, "cancel") ||
+        stringField(input, "stop") ||
+        (stringField(input, "move") ?? "").trim() ||
+        null;
       if (!undo || (!effectiveContext.readOutsideText && !effectiveContext.mcpSchemasOffered)) {
         return { decision: "allow" };
       }
@@ -2502,6 +2619,36 @@ async function evaluateRuleVerdict(
         rememberable: false,
         reason: `It only looks. ${ends} You can ask her to list or cancel it.`,
         summary,
+      };
+    }
+    // Watching only reads, so a project already in her reach is watched without a question.
+    // A folder outside it, or UnrealBuildTool's shared log the first time, is put to the user
+    // once, at the PC, and the tool watches the project the user was shown.
+    case TOOLS.watchBuild: {
+      // Only the question being asked now may stand for this call.
+      if (typeof input === "object" && input !== null) settledWatches.delete(input);
+      // An end that cannot be read is refused by the tool: no folder is put to the user for it.
+      const until =
+        typeof input === "object" && input !== null ? (input as { until?: unknown }).until : "";
+      if (typeof until === "string" && until.trim() !== "") {
+        if (!parseWatchUntil(until.trim(), new Date()).ok) return { decision: "allow" };
+      }
+      const preview = await context.buildWatchPreview?.(input);
+      if (preview?.kind !== "ready" || (!preview.needsApproval && !preview.needsUbtApproval)) {
+        return { decision: "allow" };
+      }
+      if (typeof input === "object" && input !== null) settledWatches.set(input, preview);
+      return {
+        decision: "ask",
+        sensitive: true,
+        rememberable: false,
+        reason:
+          "Watching reads this project's build logs, its git branch name and UnrealBuildTool's log, and nothing else.",
+        summary: {
+          title: "Let her watch this project's builds?",
+          detail: `Read-only: ${preview.projectName}'s build logs, its git branch name, and UnrealBuildTool's log.`,
+          note: preview.projectDir,
+        },
       };
     }
     // A mission is taken on only with the user's yes to the whole plan, shown step by

@@ -17,6 +17,8 @@ import {
   removeLegacyTransientFolders,
   type LeftBehind,
 } from "../../core/transientDirs.ts";
+import { addVocabularyEntry, forgetVocabularyEntry } from "../../core/vocabularyBook.ts";
+import { herFullName } from "../../shared/interruptionPhrases.ts";
 import type { DaemonIpcServer, DaemonRpcHandler } from "../ipcServer.ts";
 
 export function restoreMaskedConfigPatch(
@@ -330,6 +332,11 @@ export function createConfigRecoveryHandlers(
           }
           restored[key] = restoreMaskedConfigPatch(value, current[key], [key]);
         }
+        // 8A: a settings save sends his switch alone; the Chrome note's flag is hers, kept here.
+        const theseTwo = restored["theseTwo"];
+        if (typeof theseTwo === "object" && theseTwo !== null && !Array.isArray(theseTwo)) {
+          restored["theseTwo"] = { ...(current["theseTwo"] as object), ...theseTwo };
+        }
         const candidate = { ...current, ...restored };
         const checked = ConfigSchema.safeParse(candidate);
         if (!checked.success) {
@@ -367,6 +374,37 @@ export function createConfigRecoveryHandlers(
         ipcServer?.broadcastEvent("config:changed", { keys: Object.keys(restored) });
         ipcServer?.broadcastEvent("presence:changed", {});
         return deps.configView({ showSecrets: false });
+      },
+      "vocabulary.add": async (params) => {
+        const { term, heardAs, sayAs } = params;
+        if (typeof term !== "string") throw new Error('vocabulary.add requires a "term" string.');
+        if (!Array.isArray(heardAs) || !heardAs.every((form) => typeof form === "string")) {
+          throw new Error('vocabulary.add requires "heardAs" as a list of strings.');
+        }
+        if (sayAs !== undefined && typeof sayAs !== "string") {
+          throw new Error('vocabulary.add: "sayAs" must be a string.');
+        }
+        const { character, voice } = deps.config.value;
+        const entry = await addVocabularyEntry(
+          deps.config,
+          { term, heardAs: heardAs as string[], ...(sayAs !== undefined ? { sayAs } : {}) },
+          // Her name as the voice gates read it ("Astra Navi" when none is set), and as her wake
+          // gate is given it.
+          {
+            herName: herFullName(character),
+            otherNames: voice.otherNames,
+            wakeName: character.displayName,
+          },
+        );
+        deps.getIpcServer()?.broadcastEvent("config:changed", { keys: ["voice"] });
+        return entry;
+      },
+      "vocabulary.forget": async (params) => {
+        const { id } = params;
+        if (typeof id !== "string") throw new Error('vocabulary.forget requires an "id" string.');
+        const forgotten = await forgetVocabularyEntry(deps.config, id);
+        if (forgotten) deps.getIpcServer()?.broadcastEvent("config:changed", { keys: ["voice"] });
+        return { forgotten };
       },
       "config.rejected": (params) =>
         deps.rejectedConfig({ showText: params["showSecrets"] === true }),

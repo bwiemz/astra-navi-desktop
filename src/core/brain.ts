@@ -6,20 +6,41 @@ import type {
   ChatModelResponse,
   ChatSessionModelFunctions,
 } from "node-llama-cpp";
-import type { BrainEvent, InferenceLocalityView, PermissionDecision } from "../shared/ipc.ts";
+import {
+  cardHoldsError,
+  type BrainEvent,
+  type DetailItem,
+  type HoldEnd,
+  type HoldForWordsResult,
+  type HoldListenerState,
+  type InferenceLocalityView,
+  type PermissionDecision,
+  type VoiceHoldRelease,
+} from "../shared/ipc.ts";
+import { herFullName, herShortName, isWorkPhrase } from "../shared/interruptionPhrases.ts";
+import type { WorkPresencePort } from "../shared/workPresence.ts";
+import {
+  createToolPresence,
+  presenceWindowExcluded,
+  type ToolPresence,
+} from "./workPresenceHost.ts";
 import { buildSnapshotCapturedEvent } from "../shared/snapshotUndoEvents.ts";
 import { getDefaultWorkspaceWorkflowRuntime } from "./agentQueueCore.ts";
 import { defineChatSessionFunction } from "./toolFunction.ts";
+import { capDetail } from "./detailItems.ts";
 import {
   createBridgeOfficerTools,
   createTools,
   createPluginTools,
+  looksLikeFailedResult,
   noteScreenSeen,
+  SPOKE_OVER_GATE_REASON,
   type PluginToolExecutor,
   type ToolHost,
   type WebAccess,
 } from "./agentTools.ts";
 import type { PluginRegistry } from "./pluginSdk.ts";
+import { isQueueTaskId, queueJobIdOf } from "./queueTaskId.ts";
 import type { ActionLog } from "./actionLog.ts";
 import type { ConversationArchive } from "./archive.ts";
 import {
@@ -98,7 +119,7 @@ import {
 } from "./sentinelFabricSeam.ts";
 import { CLAIM_CHECK, checkReply } from "./followThrough.ts";
 import { CLOCK_MARK, ClockTeller, daysAboard } from "./clock.ts";
-import { compact, EARLIER_MARK, historyText, trimOldResults, withoutTails } from "./compaction.ts";
+import { compact, EARLIER_MARK, historyText, trimOldResults } from "./compaction.ts";
 import { RAPPORT_MARK, type CompanionStateStore } from "./companionState.ts";
 import { CONTEXT_PULSE_MARK, type SemanticContextPulse } from "./contextPulse.ts";
 import {
@@ -126,6 +147,24 @@ import {
   findExclusionPolicyViolation,
 } from "./exclusionPolicy.ts";
 import { scrubTextForCloud } from "./hybridPipeline.ts";
+import { createInterruptionHold, type HoldTimers, type InterruptionHold } from "./talkOverHold.ts";
+import {
+  MARKS_TAINT_SOURCE,
+  historyWithMarksStubbed,
+  markedPromptPart,
+  marksKeptOffPart,
+  onThisPc,
+  staysOnThisPc,
+  withMarksKeptOff,
+  withMarksStubbed,
+  type MarkedTurn,
+} from "./theseTwo/markedPrompt.ts";
+import {
+  buildInterruptionRecord,
+  doneLine,
+  INTERRUPTION_MARK,
+  type InterruptionRecordInput,
+} from "./interruptionRecord.ts";
 import { withoutSecrets, type Learner, type ToolRecord } from "./learner.ts";
 import type {
   ManagedLlamaStepTelemetry,
@@ -145,6 +184,12 @@ import {
   type MemoryStore,
   type ProvenanceClass,
 } from "./memory.ts";
+import {
+  OWNER_MESSAGES_KEPT,
+  carriesFiles,
+  ownerWordsOf,
+  pointsAtScreen,
+} from "./memoryProvenance.ts";
 import type { MemoryConnectorManager } from "./memoryConnectors/index.ts";
 import { EscalationRefusedError } from "./cascade.ts";
 import { MoodStream } from "./moodStream.ts";
@@ -180,6 +225,7 @@ import {
 } from "./modelCallGate.ts";
 import {
   offMachineConsentKey,
+  scrubJsonValueStrings,
   stripThinkingBlocks,
   type BeforeModelStepContext,
   type BeforeModelStepResult,
@@ -195,6 +241,8 @@ import {
   type PluginActionTraits,
   type VisualCaptureTarget,
 } from "./riskRules.ts";
+import { brainLatchState, SavedTaskJournal, type LatchState } from "./savedTaskJournal.ts";
+import { createSaveTaskTool } from "./savedTaskTools.ts";
 import { SealedDocument } from "./sealedFile.ts";
 import { CACHEABLE_SAFE_TOOLS, type SemanticCommandCache } from "./semanticCache.ts";
 import type { SemanticResolver } from "./semanticBridge.ts";
@@ -202,17 +250,36 @@ import type { CompiledSkillStore } from "./skillCompiler.ts";
 import type { SkillMdLoader } from "./skillMdLoader.ts";
 import type { SnapshotUndoManager } from "./snapshotUndo.ts";
 import { stillThinking, type StillThinking } from "./stillThinking.ts";
-import { ToolRouter, type CompiledWorkflowRouteDescriptor } from "./toolRouter.ts";
+import { HINTS, ToolRouter, type CompiledWorkflowRouteDescriptor } from "./toolRouter.ts";
+import {
+  describeSavedTaskFailure,
+  describeSavedTaskRun,
+  describeStoppedRun,
+  runSavedTask,
+  savedTaskParamsSchema,
+  type SavedTaskFailure,
+} from "./savedTaskRun.ts";
+import {
+  hasWorkedOnOwnMachine,
+  isOfferableWorkflow,
+  isSavedTask,
+  saveOfferLine,
+  shouldOfferSave,
+} from "./savedTasks.ts";
+import { findPart } from "./selfRepair/chatControl.ts";
+import { brainNeedsGraphicsCard, classifyError } from "./selfRepair/signature.ts";
+import type { RepairHint, RepairHintSink } from "./selfRepair/supervisor.ts";
 import { WorkflowRecorder } from "./workflowRecorder.ts";
 import { WorkflowRunner } from "./workflowRunner.ts";
 import {
   FOLDED_BRANCH_ECHO_SAFE_FALLBACK,
+  isStreamingToolParamGuardError,
   resolveMaxAutoContinuations,
   resolveMaxToolSteps,
   shouldAutoContinueStepLimitedTurn,
   STEP_LIMIT_CONTINUATION_PROMPT,
 } from "./sharedToolLoop.ts";
-import { plainTurnError } from "./contextFit.ts";
+import { isContextOverflow, plainTurnError } from "./contextFit.ts";
 import {
   containsFoldedBranchMarkup,
   StreamingFoldBranchStripper,
@@ -223,6 +290,23 @@ import {
   StreamingJsonParamGuard,
   ToolLoopGuard,
 } from "./grammarGuard.ts";
+import {
+  BUDGET_OFFER_LINE,
+  BUDGET_WRAP_UP_PROMPT,
+  budgetKindOf,
+  CARRY_ON_CONFIRMATION,
+  CARRY_ON_FAILED,
+  type CarryOnQueue,
+  type CarryOnSettled,
+  carryOnTitle,
+  createTurnBudget,
+  cutWhole,
+  matchesCarryOn,
+  OFFER_LAPSE_MS,
+  type TurnBudget,
+  type TurnBudgetLimits,
+  WRAP_UP_LINES,
+} from "./turnBudget.ts";
 import { clipForTrace, type TracedCall, type TracedCheck, type TurnTrace } from "./trace.ts";
 import {
   applyTurnOutcomeHonesty,
@@ -270,13 +354,27 @@ import type { NoticeWatch } from "./notices.ts";
 import type { PhoneCameraTransport } from "./phone.ts";
 import { createPhoneTools } from "./phoneTools.ts";
 import { createKnowledgeTools } from "./knowledgeTools.ts";
+import { createLessonTools, type LessonServices } from "./lessonTools.ts";
 import { createShipTools, type ShipServices } from "./shipTools.ts";
 import type { McpHub } from "./mcpClient.ts";
 import { createMcpTools, MAX_EXPOSED_MCP_TOOLS } from "./mcpTools.ts";
 
 /** How many past messages are kept on disk for the next launch. */
 const SAVED_HISTORY_ITEMS = 60;
+/** How long his turn waits for his marks to be re-checked before it takes them as held (8A). */
+const MARKS_WAIT_MS = 3_000;
 const MAX_REPLY_TOKENS = 8192;
+/** Beside his words on a turn heard over her read-out, never in them. */
+const READ_OUT_HEARD_BACK =
+  "Captain spoke while you were reading text aloud, so these words may be your own voice heard back. Answer in words only. If Captain wants something done, ask them to say it again.";
+/** What a call answers that was to start after the reply was stopped: nothing of it ran. */
+const NOT_STARTED_AFTER_STOP = "Not done: the reply was stopped before this call started.";
+/**
+ * Follows the words of a call that noted items for the card (8B-3b), in what the model reads and
+ * nowhere else, on a turn from a surface that draws cards (`SendOptions.showsCards`).
+ */
+export const DETAIL_SHOWN_NOTE =
+  "(Shown on his screen word for word, with the file and line. Don't repeat it; say what it means.)";
 
 export interface BrainDeps {
   config: ConfigStore;
@@ -312,6 +410,17 @@ export interface BrainDeps {
   weatherAllowedPlaces?: () => readonly string[];
   /** Optional per-segment tool-step ceiling override (defaults to `DEFAULT_MAX_TOOL_STEPS = 14`). */
   maxToolSteps?: number;
+  /** Time a reply may spend before it declines to start new tool calls; absent means no budget. */
+  turnBudgets?: TurnBudgetLimits;
+  /** Clocks for the turn budget; tests only, production omits it. */
+  budgetClock?: { now(): number; wallNow(): number };
+  /** Timers for the hold for his words; tests only, production omits it. */
+  holdTimers?: Partial<HoldTimers>;
+  /**
+   * Where the background job "carry on" starts after a budget stop is queued. Without it, or
+   * while it has no queue, she does not offer to carry on.
+   */
+  continueInBackground?: CarryOnQueue;
   /** Optional cap on bounded automatic continuation segments (`0` disables; defaults to `4`). */
   maxAutoContinuations?: number;
   /** The record of every tool call. */
@@ -324,6 +433,8 @@ export interface BrainDeps {
   desktop?: DesktopServices;
   /** Reminders, background jobs and the Deck Log. Without these she has only her basic tools. */
   ship?: ShipServices;
+  /** Her practice lessons: the `lesson_practice` tool is offered when these are given. */
+  lessons?: LessonServices;
   /** Her hands inside other programs. */
   hands?: HandsServices;
   /**
@@ -375,6 +486,8 @@ export interface BrainDeps {
   compiledSkills?: CompiledSkillStore;
   /** Workflow recorder providing ratified deterministic workflows for `workflow:*` tools. */
   workflowRecorder?: WorkflowRecorder | (() => WorkflowRecorder | undefined);
+  /** Told when a saved task fails on a step, so a later step can offer to repair it. */
+  onSavedTaskFailure?: (failure: SavedTaskFailure) => void;
   /** Workflow runner executing ratified `skill:*` and `workflow:*` tools. */
   workflowRunner?: WorkflowRunner | (() => WorkflowRunner | undefined);
   /** Strict-priority semantic UI resolver (OS API -> connector/MCP -> accessibility -> screenshot). */
@@ -413,6 +526,21 @@ export interface BrainDeps {
   onEpistemicDecision?: (record: EpistemicDecisionRecord) => void;
   /** For her test suite only; the app never sets it. */
   lab?: BrainLab;
+  /** Lets tools tell the desktop app where they are about to act. Left out: they do not. */
+  presence?: WorkPresencePort;
+  /**
+   * "These two" (8A): the marks A and B one turn of his own carries, re-checked first, or null
+   * with none held. The block reaches that turn's model call only, as outside text; every saved
+   * form keeps `stub`.
+   */
+  marksForTurn?: () => Promise<MarkedTurn | null>;
+  /**
+   * The same marks as held now, with no re-check: what his turn takes when `marksForTurn` has
+   * not answered within `marksWaitMs`.
+   */
+  marksAsHeld?: () => MarkedTurn | null;
+  /** How long his turn waits for `marksForTurn` (3 s when left out). */
+  marksWaitMs?: number;
   /**
    * Called once a reply is finished with the record of it: what was asked, the tools on
    * offer, each call and its ending, what she said, which checks stepped in. See `trace.ts`.
@@ -505,6 +633,21 @@ export interface SendOptions {
   omniAudio?: OmniAudioTransportEnvelope | null;
   /** Explicitly latches WhisperInject `audioTaint` on this turn (e.g. ambient/voice audio input). */
   audioTaint?: boolean;
+  /**
+   * What he said may be her own read-out heard back (the mic caught its tail). It is then not
+   * his words and has no tools. This only ever takes trust away.
+   */
+  overReadOut?: boolean;
+  /**
+   * The message as it would read without the words he taught, when they changed it. Checks that
+   * act without the model read this; she never does.
+   */
+  heardRaw?: string;
+  /**
+   * Sent from a surface that draws the detail card (the desktop window, typed or spoken at the
+   * PC): a tool result that made one tells the model it is on his screen (`DETAIL_SHOWN_NOTE`).
+   */
+  showsCards?: boolean;
 }
 
 interface QueuedMessage {
@@ -519,8 +662,6 @@ interface QueuedMessage {
   away?: boolean;
   /** She was just told that a claim of hers had nothing behind it; this is her second attempt. */
   correction?: boolean;
-  /** The owner's original message text when this turn is a follow-through correction of an owner turn. */
-  correctionSourceOwnerText?: string;
   /** This event was cut off before she said anything and is being told again. */
   retold?: boolean;
   /** A second attempt at something she said she had looked up, or answered without looking. */
@@ -531,8 +672,15 @@ interface QueuedMessage {
   emptyRetry?: boolean;
   /** True when the original empty user turn already succeeded with a tool call. */
   emptyRetryHadTools?: boolean;
+  /** The one tool-free answer a turn gets after its time budget stopped it. */
+  wrapUp?: boolean;
   /** True when queued automatically after a productive turn hit the per-segment step ceiling. */
   continuation?: boolean;
+  /**
+   * His words that settled a hold as an edit of her answer. Set only by `send`, on that settle:
+   * never from `SendOptions` or the wire.
+   */
+  interruption?: boolean;
   /** 1-based auto-continuation segment index (`1..maxAutoContinuations`). */
   continuationIndex?: number;
   /** Announcement carrying untrusted external text (e.g. email/notice) requiring quarantine (F6.2). */
@@ -550,7 +698,179 @@ interface QueuedMessage {
   omniAudio?: OmniAudioTransportEnvelope | null;
   /** Explicit WhisperInject `audioTaint` latch on this turn. */
   audioTaint?: boolean;
+  /** He may have been heard over her read-out: see `SendOptions.overReadOut`. */
+  overReadOut?: boolean;
+  /** His words without the ones he taught: see `SendOptions.heardRaw`. Never in her prompt. */
+  heardRaw?: string;
+  /** From a surface that draws the detail card: see `SendOptions.showsCards`. */
+  showsCards?: boolean;
+  /**
+   * An event's items for the card under the reply that tells it (a build tell's errors), or the
+   * items a segment of the same message noted, carried to this follow-up told after it.
+   */
+  detail?: readonly DetailItem[];
+  /**
+   * His words that a background job "carry on" started is finishing. Set only by the brain,
+   * at that job's turn, from what it kept when it queued the job: nothing from outside sets it.
+   */
+  ownerWords?: string;
   ticket?: TurnTicket;
+  /**
+   * Set only by the brain, on a follow-up queued from a segment whose call on this PC carried his
+   * marks (8A): the message's hold, shared by every segment of it, so none of them leaves this PC
+   * and its line is logged once for the whole message (R67, R68).
+   */
+  marksHold?: MarksHold;
+  /**
+   * Which of the messages `send` took this is, counted from 1; the brain's own messages have
+   * none. Only one sent after her offer to carry on was made can answer it.
+   */
+  seq?: number;
+}
+
+/** A message whose call on this PC carried his marks (8A), and whether its line was logged. */
+interface MarksHold {
+  said: boolean;
+}
+
+/** What he said in one of his own turns, and the turn it was (`turnsBegun` then). */
+interface OwnerWordsEntry {
+  words: string;
+  turn: number;
+}
+
+/**
+ * Every restriction what a conversation read puts on a turn, as `newConversation` clears
+ * them: kept with a background job "carry on" starts, which may run after a new one began.
+ */
+interface TaintSnapshot {
+  readOutsideText: boolean;
+  nonPulseOutsideText: boolean;
+  nonPulseLanHandoffBlocked: boolean;
+  lanOwnerHandoffBlocked: boolean;
+  visualTaint: boolean;
+  visualTaintSource: string | null;
+  audioTaint: boolean;
+  contextPulseTaint: boolean;
+  mcpTaint: boolean;
+  exclusionPolicyHit: boolean;
+  /** Read local-only data, so nothing may leave this machine (`sessionReadLocalOnly`). */
+  cloudEgressBlocked: boolean;
+  untrustedLocalOnly: boolean;
+  localOnlySources: readonly string[];
+}
+
+/** Both: what either one says was read, or blocked, the other is held to as well. */
+function mergeTaint(a: TaintSnapshot, b: TaintSnapshot): TaintSnapshot {
+  return {
+    readOutsideText: a.readOutsideText || b.readOutsideText,
+    nonPulseOutsideText: a.nonPulseOutsideText || b.nonPulseOutsideText,
+    nonPulseLanHandoffBlocked: a.nonPulseLanHandoffBlocked || b.nonPulseLanHandoffBlocked,
+    lanOwnerHandoffBlocked: a.lanOwnerHandoffBlocked || b.lanOwnerHandoffBlocked,
+    visualTaint: a.visualTaint || b.visualTaint,
+    visualTaintSource: a.visualTaintSource ?? b.visualTaintSource,
+    audioTaint: a.audioTaint || b.audioTaint,
+    contextPulseTaint: a.contextPulseTaint || b.contextPulseTaint,
+    mcpTaint: a.mcpTaint || b.mcpTaint,
+    exclusionPolicyHit: a.exclusionPolicyHit || b.exclusionPolicyHit,
+    cloudEgressBlocked: a.cloudEgressBlocked || b.cloudEgressBlocked,
+    untrustedLocalOnly: a.untrustedLocalOnly || b.untrustedLocalOnly,
+    localOnlySources: [...new Set([...a.localOnlySources, ...b.localOnlySources])],
+  };
+}
+
+/** What was read includes text from outside: a page, a screen, a sound, the pulse, a server. */
+function readFromOutside(taint: TaintSnapshot): boolean {
+  return (
+    taint.readOutsideText ||
+    taint.nonPulseOutsideText ||
+    taint.visualTaint ||
+    taint.audioTaint ||
+    taint.contextPulseTaint ||
+    taint.mcpTaint ||
+    taint.untrustedLocalOnly
+  );
+}
+
+/** A saved task or skill that went through in a turn. Its handler writes no trace record. */
+type UntracedRun = Pick<TracedCall, "tool" | "result" | "outcome"> & {
+  /** How many traced calls of the turn came before it. */
+  after: number;
+};
+
+/** A turn's calls in the order they ran: the traced ones, with the untraced runs among them. */
+function callsInOrder(
+  traced: readonly TracedCall[],
+  runs: readonly UntracedRun[],
+): Pick<TracedCall, "tool" | "result" | "outcome">[] {
+  return [
+    ...traced.map((call, index) => ({ call, at: index + 0.5 })),
+    ...runs.map((run) => ({ call: run, at: run.after })),
+  ]
+    .sort((a, b) => a.at - b.at)
+    .map(({ call }) => call);
+}
+
+/**
+ * A server's own words for a prompt too long for its context: the managed llama-server's HTTP 400
+ * body, and the OpenAI-style wording. Kept out of `isContextOverflow`, which also decides the error
+ * words he is shown.
+ */
+const SERVER_CONTEXT_OVERFLOW =
+  /exceed_context_size_error|exceeds the available context size|context_length_exceeded|maximum context length/;
+
+/** The engine's words when his settings changed brains while one loaded (`engine.ts`). */
+const LOADING_CANCELLED = "Loading was cancelled.";
+
+/**
+ * Whether a turn's error may be her brain failing, for self-repair. A conversation too long to
+ * hold, a policy block and a refused model off this machine are not breakage. Nor is work stopped
+ * under the turn by a choice of his: a download he paused (its fetch aborts) or a brain he
+ * changed mid-load. Nor is a tool call cut for being too long or going in circles: her brain
+ * answers, and a restart would not make it write a shorter one.
+ */
+function mayBeHerBrain(error: unknown): boolean {
+  return !(
+    (error instanceof Error && error.name === "AbortError") ||
+    (error instanceof Error && error.message === LOADING_CANCELLED) ||
+    isContextOverflow(error) ||
+    SERVER_CONTEXT_OVERFLOW.test(error instanceof Error ? error.message : String(error)) ||
+    error instanceof DataRoutingPolicyViolationError ||
+    error instanceof EscalationRefusedError ||
+    error instanceof OffMachineRefusedError ||
+    isStreamingToolParamGuardError(error) ||
+    // No usable graphics card, and the app can't run her on the processor: nothing to repair.
+    brainNeedsGraphicsCard(error) === "no-gpu"
+  );
+}
+
+/** The `action` of a `repair_part` call, from its traced JSON input; null when it has none. */
+function repairActionOf(input: string): string | null {
+  try {
+    const parsed: unknown = JSON.parse(input);
+    if (typeof parsed !== "object" || parsed === null) return null;
+    const { action } = parsed as { action?: unknown };
+    return typeof action === "string" ? action : null;
+  } catch {
+    return null;
+  }
+}
+
+/** In the task of a job "carry on" starts: what comes between his words and what was done. */
+const ALREADY_DONE = "\n\nAlready done:\n";
+
+/** Whether the list of what was done, in the task of a job "carry on" started, names `tool`. */
+function alreadyDone(task: string, tool: string): boolean {
+  const at = task.lastIndexOf(ALREADY_DONE);
+  if (at < 0) return false;
+  // One line per call (see `doneLine`); a blank line ends the list.
+  const list = task.slice(at + ALREADY_DONE.length).split("\n\n")[0] ?? "";
+  return list
+    .split("\n")
+    .some(
+      (line) =>
+        line === `- ${tool}` || line.startsWith(`- ${tool}: `) || line.startsWith(`- ${tool} (`),
+    );
 }
 
 /** A model to use for one turn instead of the task's binding. */
@@ -602,6 +922,7 @@ export const ACTION_TOOLS: ReadonlySet<string> = new Set([
   TOOLS.runCommand,
   TOOLS.writeFile,
   TOOLS.remember,
+  TOOLS.saveTask,
   TOOLS.forget,
   TOOLS.setReminder,
   TOOLS.reminders,
@@ -613,6 +934,8 @@ export const ACTION_TOOLS: ReadonlySet<string> = new Set([
   TOOLS.open,
   TOOLS.research,
   TOOLS.tidyStorage,
+  TOOLS.repairPart,
+  TOOLS.lessonPractice,
   TOOLS.windows,
   TOOLS.sound,
   TOOLS.clipboard,
@@ -622,6 +945,7 @@ export const ACTION_TOOLS: ReadonlySet<string> = new Set([
   TOOLS.borrowPhoneCamera,
   TOOLS.remote,
   TOOLS.keepWatch,
+  TOOLS.watchBuild,
   TOOLS.agenda,
   TOOLS.arrangeWindows,
   TOOLS.batchOrganize,
@@ -629,19 +953,21 @@ export const ACTION_TOOLS: ReadonlySet<string> = new Set([
   TOOLS.spawnIsolatedWorker,
 ]);
 /** Looking in her own memory is not something she did for the user; it stays out of her journal. */
+/** The text without the full stops at its end, so a sentence built round it does not end in two. */
+function withoutClosingPeriods(text: string): string {
+  let end = text.length;
+  while (end > 0 && text[end - 1] === ".") end -= 1;
+  return text.slice(0, end);
+}
+
+/** What `recall` says, when it finds nothing and a saved task exists, in place of "Nothing saved matches that." */
+const savedTasksAreNotNotes = (tasks: readonly { toolName: string; name: string }[]): string =>
+  `Nothing in my notes matches that. Saved tasks are not notes: each is its own tool: ${tasks
+    .map((t) => `${t.toolName} ("${t.name}")`)
+    .join(", ")}.`;
 const NOT_JOURNALLED: ReadonlySet<string> = new Set([TOOLS.remember, TOOLS.recall, TOOLS.forget]);
 /** Messages shorter than this ("hi", "thanks") skip standalone recall, or query with `saidBefore + text` (`S-5`). */
 const MIN_CHARS_FOR_NOTES = 12;
-/** What the app puts after his message, each on a line of its own after a blank one: not his words. */
-const OWNER_TAIL_MARKS: readonly string[] = [
-  CLOCK_MARK,
-  SCREEN_MARK,
-  NOTES_MARK,
-  RAPPORT_MARK,
-  TONE_MARK,
-  CONTEXT_PULSE_MARK,
-  FORM_MARK,
-];
 const SHORT_TURN_CHITCHAT_RE =
   /^(?:hi|hey|hello|yo|sup|ok|okay|k|cool|nice|great|awesome|thanks?|thank\s+you|thx|ty|lol|lmao|haha+|yes|no|yep|nope|sure|bye|goodbye|gn|gm|alright|cheers)[\s!?.…,]*$/i;
 /** How long a reply may be held up waiting for her notes to be found. */
@@ -823,6 +1149,71 @@ function splitHistoryExchanges(items: readonly ChatHistoryItem[]): {
   return { leading, exchanges };
 }
 
+/** Whether this message's turn is offered no tools: an event being told, a retry that already used tools, a wrap-up, words heard over her read-out. */
+function offersNoTools(message: QueuedMessage): boolean {
+  return (
+    (message.event && !message.correction) ||
+    (message.emptyRetry === true && message.emptyRetryHadTools === true) ||
+    message.wrapUp === true ||
+    message.overReadOut === true
+  );
+}
+
+/**
+ * What a message the brain queues to follow this one (a correction, the wrap-up, an empty
+ * reply's retry, a continuation) keeps of it: its task and ticket, one-off model, consent and
+ * dry-run choice, and words heard over her read-out, so the follow-up offers no tools either.
+ */
+function keptForFollowUp(
+  message: QueuedMessage,
+): Pick<
+  QueuedMessage,
+  | "taskId"
+  | "ticket"
+  | "modelOverride"
+  | "cloudConsent"
+  | "cloudConsentTarget"
+  | "allowHistoryTransfer"
+  | "dryRun"
+  | "overReadOut"
+  | "showsCards"
+> {
+  return {
+    ...(message.taskId !== undefined ? { taskId: message.taskId } : {}),
+    ...(message.ticket ? { ticket: message.ticket } : {}),
+    ...(message.modelOverride ? { modelOverride: message.modelOverride } : {}),
+    ...(message.cloudConsent !== undefined ? { cloudConsent: message.cloudConsent } : {}),
+    // The consent covers the model it was given for, in the follow-up as in the reply.
+    ...(message.cloudConsentTarget !== undefined
+      ? { cloudConsentTarget: message.cloudConsentTarget }
+      : {}),
+    ...(message.allowHistoryTransfer !== undefined
+      ? { allowHistoryTransfer: message.allowHistoryTransfer }
+      : {}),
+    ...(message.dryRun !== undefined ? { dryRun: message.dryRun } : {}),
+    ...(message.overReadOut === true ? { overReadOut: true } : {}),
+    // The surface he used decides, for her second go at his message as for her first.
+    ...(message.showsCards === true ? { showsCards: true } : {}),
+  };
+}
+
+/**
+ * The words the checks that act without the model read: his raw words when the words he taught
+ * changed them, else the message text. On an audio-tainted turn the text is the quarantine
+ * wrapper, which those checks never match, and `heardRaw` is only for the record (R6).
+ */
+function wordsForRawChecks(
+  text: string,
+  options: Pick<SendOptions, "heardRaw" | "audioTaint">,
+): string {
+  return options.audioTaint === true || options.heardRaw === undefined ? text : options.heardRaw;
+}
+
+/** Whether this is a background job's turn (`queue`, or `queue:<job id>`). */
+function isQueuedTurn(message: Pick<QueuedMessage, "taskId">): boolean {
+  return isQueueTaskId(message.taskId);
+}
+
 /** True for built-in tools eligible for monotonically additive prefix pinning (strictly excludes `mcp:*`, `plugin:*`, `skill:*`, `workflow:*`). */
 function isBuiltinToolName(name: string): boolean {
   return (
@@ -921,8 +1312,13 @@ export class Brain {
   private readonly moodStream: MoodStream;
   private readonly pendingPermissions = new Map<
     string,
-    (decision: PermissionDecision, why?: "said-no") => void
+    (decision: PermissionDecision, why?: "spoke-over" | "said-no") => void
   >();
+  /**
+   * Questions closed because he spoke over them. The gate reads this to tell that apart from
+   * a no: `askUserDecision` keeps returning a plain "deny", which the consent check compares.
+   */
+  private readonly spokenOver = new WeakSet<object>();
   /** Actions the user allowed "for this chat"; identical requests are not asked again. */
   private readonly allowedForChat = new Set<string>();
   private replyOpen = false;
@@ -938,6 +1334,79 @@ export class Brain {
   private steps = 0;
   /** The reply being written answers a message from another device: nobody is at the PC. */
   private turnAway = false;
+  private toolPresenceMember: ToolPresence | undefined;
+  /** Stops a late-window watch when the turn that started it is over. */
+  private presenceTurn = new AbortController();
+  /** The reply's time budget; kept for its corrections and continuations, as `turnAway` is. */
+  private turnBudget: TurnBudget | null = null;
+  /**
+   * The hold for his words while one is open (8B-1). What waits on it: new tool calls,
+   * cached-tool dispatches, workflow steps and the saved-task questions. A question raised by
+   * a call that was already past its wait can still open. Pending questions are closed as
+   * spoken-over when the hold starts, and ones opened during it are handled when his words
+   * become an edit. It may carry into a correction of the same answer, never past the answer.
+   */
+  private wordsHold: InterruptionHold | null = null;
+  /** Ends the open hold's tie to the segment being written (see `linkHoldToSegment`). */
+  private unlinkHoldSegment: (() => void) | null = null;
+  /** Whether the answer being written is to his own words, so his talking over it may hold it. */
+  private answerIsHis = false;
+  /** The message the segment being written answers. */
+  private currentMessage: QueuedMessage | null = null;
+  /** How each hold ended in the segment being written, for its trace record. */
+  private segmentHolds: { endedBy: HoldEnd; ms: number }[] = [];
+  /**
+   * His own words in the message being answered (`ownerWordsOf`), a line for each call that ran
+   * for it, and whether files or something he pointed at came with it, which a job "carry on"
+   * starts could not take along: kept as `turnBudget` is. And, for the record an edit of the
+   * answer is given (8B-1), each segment's calls (the cut one left out), what she said, and
+   * whether what she read may not be kept, stays here, or came from outside.
+   */
+  private turnAsk: {
+    words: string;
+    done: string[];
+    keptOut: boolean;
+    calls: Pick<TracedCall, "tool" | "result" | "outcome">[];
+    shown: string;
+    readUnsaved: boolean;
+    readLocalOnly: boolean;
+    readOutside: boolean;
+  } | null = null;
+  /**
+   * His marks A and B this turn carries (8A), from its start to its end: the checks on her reply
+   * read them as evidence; nothing saved does, and neither does a note's evidence.
+   */
+  private turnMarks: MarkedTurn | null = null;
+  /** Whether the turn's model call has them: only a model on this PC gets them (R64). */
+  private turnMarksSent = false;
+  /**
+   * The segments of his messages whose call on this PC carried his marks, by their stop signal,
+   * each with its message's hold: no call made with that signal leaves this PC, her tools'
+   * included (R67, R68). Other work (her events, background jobs) has a signal of its own.
+   */
+  private readonly marksKeptHere = new WeakMap<AbortSignal, MarksHold>();
+  /** The call of hers that is running now, past its wait for his words (8B-1). */
+  private inFlight: { tool: string; startedAt: number } | null = null;
+  /** A call that came back after its answer was stopped, and did not go through (8B-1). */
+  private cutCall: { tool: string; result: string; traced?: TracedCall } | null = null;
+  /**
+   * Her offer to finish a budget-stopped message in the background, until his next message
+   * of his own: his words, what was done, when the answer ended, and what had been read by then.
+   */
+  private pendingOffer: {
+    words: string;
+    done: string;
+    endedAt: number;
+    taint: TaintSnapshot;
+    /** How many messages `send` had taken when she offered: one of those cannot answer it. */
+    after: number;
+  } | null = null;
+  /** How many messages `send` has taken: the number of the last one (`QueuedMessage.seq`). */
+  private sent = 0;
+  /** Background jobs "carry on" started, by job id, until each ends: his words and what his turn had read. */
+  private readonly continuations = new Map<string, { ownerWords: string; taint: TaintSnapshot }>();
+  /** His words in background jobs he typed himself, by job id, until each ends (`noteJobWords`). */
+  private readonly jobWords = new Map<string, string>();
   /** How many tools that do something lasting ran in the reply being written. */
   private actionsRun = 0;
   /** What her tools did in the reply being written, for her journal. */
@@ -995,6 +1464,32 @@ export class Brain {
   private makingRoom: AbortController | null = null;
   /** How much of the reply had been written when her last tool call in it began. */
   private saidBeforeLastTool = 0;
+  /**
+   * What he has said in this conversation, oldest first, for telling his words from her reading:
+   * each with the turn it was said in (`turnsBegun` then).
+   */
+  private ownerWordsThisConversation: OwnerWordsEntry[] = [];
+  /**
+   * What the latest turn added to `ownerWordsThisConversation` (null for an event, or a turn of
+   * his that added nothing), so taking the turn back takes it out: set as the turn begins, so a
+   * turn he stopped is taken back as well as one that finished.
+   */
+  private lastTurnOwnWords: OwnerWordsEntry | null = null;
+  /**
+   * His own words in the request being answered, kept through her second goes at it (which are
+   * `correction` turns); "" for an event or a clip of audio. What `repair_part` acts on (G24):
+   * unlike `ownerWordsThisConversation`, nothing he said earlier counts.
+   */
+  private requestOwnWords = "";
+  /** Self-repair's hints in and fixed words out; null when it does not run. */
+  private repairHints: RepairHintSink | null = null;
+  /** The repair aside the segment being written took, until that segment ends. */
+  private repairAsideTaken: string | null = null;
+  /**
+   * A repair aside taken into an answer that was stopped (by him, or by his edit) before a word of
+   * it went out: not said, so his next own message offers it again.
+   */
+  private repairAsideAgain: string | null = null;
   /** How many of her replies ago a tool last worked in this conversation; large when none has. */
   private turnsSinceTool = 99;
   /** A step of the reply being written was put to the user and refused, or could not be put. */
@@ -1030,10 +1525,16 @@ export class Brain {
   private readonly sessionLocalOnlySources = new Set<string>();
   /** For the record of the reply being written: its calls, the checks that stepped in, its first word. */
   private tracedCalls: TracedCall[] = [];
+  /** The saved tasks and skills that went through this turn, for what a job is told was done. */
+  private untracedRuns: UntracedRun[] = [];
+  /** Every tool call of this conversation in full, kept in memory only (never written to disk). */
+  private readonly savedTasks = new SavedTaskJournal();
   private tracedChecks: TracedCheck[] = [];
   private firstWordAt: number | null = null;
   private offeredNow: string[] = [];
   private pickedFor: Record<string, string> | null = null;
+  /** The saved tasks the router offered this turn by his words or a back-reference, first two. */
+  private savedTaskPicks: { name: string; toolName: string }[] = [];
   /** The abilities her current instructions were written for; null before the first reply. */
   private instructedFor: string | null = null;
   /** Set when memory/persona changed outside a turn so the next turn refreshes instructions in-place. */
@@ -1066,6 +1567,46 @@ export class Brain {
   /** Set while a turn is being written; see `TurnConsent`. */
   private turnConsent: TurnConsent | null = null;
   private turnDryRun = false;
+  /** She offered to save a task at the end of her last reply: `save_task` is on offer for his next message. */
+  private saveOfferPending = false;
+  /**
+   * Set by the saved-task branch of a `workflow:` call so the journal counts that call as his
+   * own machine's. One flag serves every call: her calls run one at a time
+   * (`maxParallelFunctionCalls: 1`), and the journal wrapper clears it before each call.
+   */
+  private savedTaskRanOwnMachine = false;
+  /**
+   * How many times her tools noted outside text, a picture of the screen or sound. The journal
+   * wrapper compares it before and after each call to tell whether that call brought any in,
+   * since a latch turns on only once. Calls run one at a time (`maxParallelFunctionCalls: 1`),
+   * so a change between the two readings is that call's.
+   */
+  private outsideNotes = 0;
+  /**
+   * What her tools read word for word in the segment being written (an event's own items first),
+   * for its one card (8B-3b). Counted per segment, not per `openReply`; the wrapper compares its
+   * length before and after a call, as with `outsideNotes`, to tell whether that call noted any.
+   */
+  private turnDetail: DetailItem[] = [];
+  /**
+   * The follow-ups of this message queued in the segment being written (a correction, the
+   * wrap-up, an empty reply's retry, a continuation), in the order queued. The segment's card
+   * moves onto one of them (`sendDetail`): never onto a message of his that waits meanwhile.
+   */
+  private segmentFollowUps: QueuedMessage[] = [];
+  /** A `save_task` call worked in this reply (read by the follow-through check). */
+  private turnSavedTask = false;
+  /**
+   * What `repair_part` calls that went through asked for in this request ("retry", "stop"), read
+   * by the follow-through check. Kept through her second goes, like his words, so a "fixed" said
+   * on the next go is caught too.
+   */
+  private readonly turnRepairActed = new Set<string>();
+  /**
+   * What he said no to in `repair_part` calls for this request, kept like `turnRepairActed`. A
+   * question he spoke over is not a no, and is not counted.
+   */
+  private readonly turnRepairDeclined = new Set<string>();
   /** Watches the order of her calls across every kind of tool; see `BrainDeps.sequenceGuard`. */
   private readonly sequenceGuard: ToolSequenceGuard;
   /** Phase v5.1 Enforced Value-Level IFC (`CaMeL`/`FIDES`) tracker with instant kill-switch. */
@@ -1092,8 +1633,6 @@ export class Brain {
   private conformalEvaluatedInTurn = false;
   private activeTurnLeavesMachine = false;
   private currentTurnMessageText = "";
-  /** The turn's message when it is his, not an event the ship sent: "" otherwise. */
-  private currentTurnOwnerText = "";
   /** What each tool answered this turn, with the tool's name (#165's memory-write evidence). */
   private readonly turnEphemeralToolOutputs: { tool: string; text: string }[] = [];
   private lastTurnReceipts: VerifiedToolReceipt[] = [];
@@ -1154,12 +1693,10 @@ export class Brain {
             this.lastChaperoneEvaluation = chaperoneDelta;
           }
           const safeDelta = chaperoneDelta.blocked ? chaperoneDelta.replyText : specSafe;
+          // Held text can be let out after the reply ended (#183's verification hold).
           this.stillThinkingNote?.end();
           this.openReply();
-          this.replyHasText = true;
-          this.firstWordAt ??= Date.now();
-          this.replyText += safeDelta;
-          this.deps.emit({ type: "text", delta: safeDelta });
+          this.replyDelta(safeDelta);
         },
         mood: (mood) => this.deps.emit({ type: "mood", mood }),
       },
@@ -1168,6 +1705,7 @@ export class Brain {
           CLOCK_MARK,
           SCREEN_MARK,
           NOTES_MARK,
+          INTERRUPTION_MARK,
           RAPPORT_MARK,
           TONE_MARK,
           CONTEXT_PULSE_MARK,
@@ -1392,7 +1930,8 @@ export class Brain {
     keyBytes32: Buffer;
     activeIntentIds?: readonly string[];
   }): { handle: SessionStateHandle; sealed: EncryptedSemanticContextDelta } {
-    const history = this.deps.engine.getHistory();
+    // His marks (8A) never leave this PC, even mid-turn while the history still holds them.
+    const history = historyWithMarksStubbed(this.deps.engine.getHistory());
     const bullets = history
       .filter((item) => item.type === "user" || item.type === "model")
       .slice(-6)
@@ -1577,21 +2116,23 @@ export class Brain {
     }
 
     let kleResult = null;
+    // On a marked turn, null where the side question would not stay on this PC: no KLE then.
+    const ask = this.samplerAsk(input.userText);
     if (
       tier1 &&
       tier1.shouldEscalateToKle &&
       !this.activeTurnLeavesMachine &&
-      this.deps.engine.sideQuestion
+      typeof this.deps.engine.sideQuestion === "function" &&
+      ask !== null
     ) {
-      const sideQuestion = this.deps.engine.sideQuestion.bind(this.deps.engine);
       const kleRun = await runConditionalKleSampling({
         primaryReply: input.candidateReply,
         tier1,
         embedder: this.deps.recall?.embedder ?? null,
         sampleAlternative: async (idx) => {
-          const alt = await sideQuestion(
+          const alt = await this.askSampler(
             `Answer concisely and accurately (independent check #${idx + 1}).`,
-            input.userText,
+            ask,
             input.signal,
           );
           return typeof alt === "string" ? stripThinkingBlocks(alt).trim() : "";
@@ -1652,9 +2193,11 @@ export class Brain {
           probeClient: () => this.deps.hiddenStateProbeClient ?? this.turnProbeClient,
           sampleAlternative: async (ctx, sampleIdx) => {
             if (this.activeTurnLeavesMachine || !this.deps.engine.sideQuestion) return "";
-            const alt = await this.deps.engine.sideQuestion(
+            const ask = this.samplerAsk(ctx.userText);
+            if (ask === null) return "";
+            const alt = await this.askSampler(
               `Answer concisely and accurately (independent check #${sampleIdx + 1}).`,
-              ctx.userText,
+              ask,
               this.abort?.signal,
             );
             return typeof alt === "string" ? stripThinkingBlocks(alt).trim() : "";
@@ -1664,29 +2207,58 @@ export class Brain {
     }
   }
 
-  /** The last three user items of the conversation, as it holds them: the app's additions too. */
+  /**
+   * What a local sampler (the KLE alternatives, and the calibration hook's) asks: his words, and
+   * on a turn whose call here carried his marks (8A, R76) the same marked part after them, as the
+   * call had it, so its alternatives answer the question she was asked. That part goes only to a
+   * side question that stays on this PC, which the engine checks again at the call itself
+   * (`onThisPcOnly`); where it would not, or nobody says where it goes, null: the sampler asks
+   * nothing, never his words alone. What the samplers answer feeds the entropy and abstention
+   * numbers only: it is never shown, kept in the conversation, or saved.
+   */
+  private samplerAsk(userText: string): { text: string; marked: boolean } | null {
+    const marks = this.turnMarksSent ? this.turnMarks : null;
+    if (marks === null) return { text: userText, marked: false };
+    if (!staysOnThisPc(this.deps.engine.sideQuestionRoute?.() ?? null)) return null;
+    return { text: `${userText}${markedPromptPart(marks.block)}`, marked: true };
+  }
+
+  private askSampler(
+    instructions: string,
+    ask: { text: string; marked: boolean },
+    signal: AbortSignal | undefined,
+  ): Promise<string | null> {
+    return ask.marked
+      ? this.deps.engine.sideQuestion(instructions, ask.text, signal, { onThisPcOnly: true })
+      : this.deps.engine.sideQuestion(instructions, ask.text, signal);
+  }
+
+  /**
+   * The last three user items of the conversation, as it holds them: the app's additions too, but
+   * not his marks (8A), which it holds only while their model call runs.
+   */
   private recentUserItems(): Extract<ChatHistoryItem, { type: "user" }>[] {
     const history = this.deps.engine.getHistory?.() ?? [];
     return history
       .filter((item): item is Extract<ChatHistoryItem, { type: "user" }> => item.type === "user")
-      .slice(-3);
+      .slice(-3)
+      .map((item) => ({ ...item, text: withMarksStubbed(item.text) }));
   }
 
   /**
-   * His own words in the turn, which alone can ask her to remember: his message, unless the
-   * ship sent it, and his last three before it. Events and summaries are left out, and so is
-   * what the app put after each message (the time, the screen, her notes, the rapport line).
+   * His own words in the turn, which alone can ask her to remember: what he said in this turn
+   * and the three before it, as `ownWords` counted it at each turn's start, and the words of the
+   * request this turn carries on, however far back the list holds them. That leaves out events,
+   * voice heard only as audio, a queued job he did not type, an element he pointed at and a
+   * file's text, and everything the app puts beside a message.
    */
   private turnOwnerWords(): string {
-    const parts: string[] = [];
-    if (this.currentTurnOwnerText.trim()) parts.push(this.currentTurnOwnerText);
-    for (const item of this.recentUserItems()) {
-      const head = item.text.trimStart();
-      if (head.startsWith(EVENT_MARK) || head.startsWith(EARLIER_MARK)) continue;
-      const own = withoutTails(item.text, OWNER_TAIL_MARKS);
-      if (own.trim()) parts.push(own);
-    }
-    return parts.join("\n");
+    const words = this.ownerWordsThisConversation
+      .filter((entry) => entry.turn > this.turnsBegun - 4)
+      .map((entry) => entry.words);
+    const request = this.requestOwnWords;
+    if (request.length > 0 && !words.includes(request)) words.push(request);
+    return words.join("\n");
   }
 
   /**
@@ -1702,14 +2274,21 @@ export class Brain {
     const forMemoryWrite = options.forMemoryWrite === true;
     const parts: string[] = [];
     if (currentMessage.trim()) parts.push(currentMessage);
-    if (
-      this.currentTurnOwnerText.trim() &&
-      this.currentTurnOwnerText.trim() !== currentMessage.trim()
-    ) {
-      parts.push(this.currentTurnOwnerText);
+    // #230: a correction's turn carries his words of the request it corrects, so `remember` can
+    // find them. On next they are `requestOwnWords`, which a correction keeps (main carries them as
+    // `correctionSourceOwnerText`): his typed words of a queued job, and "" for an event or for
+    // words heard over her read-out.
+    if (this.requestOwnWords.trim() && this.requestOwnWords.trim() !== currentMessage.trim()) {
+      parts.push(this.requestOwnWords);
     }
     for (const u of this.recentUserItems()) {
       if (u.text?.trim()) parts.push(u.text);
+    }
+    // His marks (8A) as that model call had them, and the facts worked out between them: so her
+    // reply may quote them. Never for a note: text he only marked grounds nothing she keeps.
+    const marks = this.turnMarksSent ? this.turnMarks : null;
+    if (marks !== null && !forMemoryWrite) {
+      parts.push(marks.block, ...marks.evidence.map((line) => line.text));
     }
     for (const call of this.tracedCalls) {
       if (forMemoryWrite && call.tool === TOOLS.remember) continue;
@@ -1743,6 +2322,49 @@ export class Brain {
         this.visualTaint !== null || this.deps.desktop?.sight?.isVisuallyTainted?.() === true,
       mcpTaint: this.mcpTaint || this.turnTools.some((rec) => rec.tool.startsWith("mcp:")),
     };
+  }
+
+  /** Every restriction what this conversation read puts on a turn (see `TaintSnapshot`). */
+  private taintSnapshot(): TaintSnapshot {
+    const live = this.getGrantIssuanceContext();
+    return {
+      readOutsideText: live.readOutsideText,
+      nonPulseOutsideText: this.nonPulseOutsideText,
+      nonPulseLanHandoffBlocked: this.nonPulseLanHandoffBlocked,
+      lanOwnerHandoffBlocked:
+        this.lanOwnerHandoffBlocked || this.deps.engine.isLanOwnerHandoffBlocked?.() === true,
+      visualTaint: live.visualTaint,
+      visualTaintSource: this.visualTaint?.source ?? null,
+      audioTaint: live.audioTaint,
+      contextPulseTaint: live.contextPulseTaint,
+      mcpTaint: live.mcpTaint,
+      exclusionPolicyHit: this.exclusionPolicyHit,
+      cloudEgressBlocked:
+        this.sessionReadLocalOnly || this.deps.engine.isSessionLocalOnly?.() === true,
+      untrustedLocalOnly: this.sessionReadUntrustedLocalOnly,
+      localOnlySources: [...this.sessionLocalOnlySources],
+    };
+  }
+
+  /** Holds this conversation to a snapshot's restrictions as well as its own: it never lifts one. */
+  private latchTaint(taint: TaintSnapshot): void {
+    if (taint.readOutsideText) this.readOutsideText = true;
+    if (taint.nonPulseOutsideText) this.nonPulseOutsideText = true;
+    if (taint.nonPulseLanHandoffBlocked) this.nonPulseLanHandoffBlocked = true;
+    if (taint.lanOwnerHandoffBlocked) this.lanOwnerHandoffBlocked = true;
+    if (taint.visualTaint && this.visualTaint === null) {
+      this.visualTaint = { source: taint.visualTaintSource ?? "an earlier turn" };
+    }
+    if (taint.audioTaint) this.audioTaint = true;
+    if (taint.contextPulseTaint) this.contextPulseTaint = true;
+    if (taint.mcpTaint) this.mcpTaint = true;
+    if (taint.exclusionPolicyHit) this.exclusionPolicyHit = true;
+    if (taint.untrustedLocalOnly) this.sessionReadUntrustedLocalOnly = true;
+    for (const source of taint.localOnlySources) this.sessionLocalOnlySources.add(source);
+    if (taint.cloudEgressBlocked) {
+      this.sessionReadLocalOnly = true;
+      this.deps.engine.markSessionLocalOnly?.({ cloudOnly: !taint.lanOwnerHandoffBlocked });
+    }
   }
 
   grantCapability(
@@ -1844,6 +2466,21 @@ export class Brain {
   }
 
   /**
+   * Refuses a call off this PC made with the stop signal of a turn whose call here carried his
+   * marks: her draft, and what her tools read, may quote them (R67, R68). Logs one line a turn.
+   */
+  private keepTurnOnThisPc(signal: AbortSignal): never {
+    const held = this.marksKeptHere.get(signal);
+    if (held && !held.said) {
+      held.said = true;
+      console.warn("[brain] marks: kept this turn on this PC");
+    }
+    throw new OffMachineRefusedError(
+      "Nothing was sent: this turn read his marks on this PC, so the rest of it stays here.",
+    );
+  }
+
+  /**
    * The one consent decision for sending to a model off this machine: a chat turn's route, a
    * model it escalates to, a summary, a research worker, a side question. Resolves with how
    * consent was given; throws `OffMachineRefusedError` when there is none.
@@ -1859,6 +2496,10 @@ export class Brain {
     call: { signal?: AbortSignal; purpose?: ModelCallPurpose } = {},
   ): Promise<string> {
     if (view.scope === "local-gguf" || view.scope === "local-loopback") return "on this computer";
+    // Refused before any consent counts, as when there is none: the caller degrades as then.
+    if (call.signal !== undefined && this.marksKeptHere.has(call.signal)) {
+      this.keepTurnOnThisPc(call.signal);
+    }
     const consentKey = offMachineConsentKey(view);
     const current = this.turnConsent;
     // The turn this call is made in, if it is made in the one being written.
@@ -1914,7 +2555,7 @@ export class Brain {
   send(text: string, options: SendOptions = {}): boolean {
     const trimmed = text.trim();
     if (!this.wouldTake(text, options)) return false;
-    this.enqueue({
+    const message: QueuedMessage = {
       text: trimmed,
       spoken: options.spoken === true,
       ...(options.sttMs === undefined ? {} : { sttMs: options.sttMs }),
@@ -1936,9 +2577,56 @@ export class Brain {
       ...(options.modelOverride !== undefined ? { modelOverride: options.modelOverride } : {}),
       ...(options.omniAudio ? { omniAudio: options.omniAudio } : {}),
       ...(options.audioTaint === true ? { audioTaint: true } : {}),
+      ...(options.overReadOut === true ? { overReadOut: true } : {}),
+      ...(options.heardRaw !== undefined ? { heardRaw: options.heardRaw } : {}),
+      ...(options.showsCards === true ? { showsCards: true } : {}),
       ...(options.ticket ? { ticket: options.ticket } : {}),
-    });
+      seq: (this.sent += 1),
+    };
+    const settle = this.holdSettleFor(trimmed, options);
+    if (settle === "released") {
+      // "Keep working": the hold ends and the words are not a message of their own.
+      this.wordsHold?.settle("words");
+      options.ticket?.settle("finished");
+      return true;
+    }
+    if (settle === "edit") {
+      // His messages waiting behind her answer go. A `queue` / `queue:<id>` job is not his words
+      // (and does not settle the hold either), and her own segments are not his.
+      this.dropWaiting((m) => !m.event && !m.correction && !isQueuedTurn(m));
+      // A correction segment belongs to the held answer: its ticket settles when that answer ends.
+      this.backlog = this.backlog.filter((m) => !m.correction);
+      this.denyAllPending();
+      this.wordsHold?.settle("edit");
+      this.backlog.unshift({
+        ...message,
+        interruption: true,
+        taskId: options.taskId ?? this.activeTaskId,
+      });
+      this.abort?.abort();
+      return true;
+    }
+    this.enqueue(message);
     return true;
+  }
+
+  /**
+   * The settle `send(text, …)` would make for these words now, without making it: "released"
+   * for a work phrase while a hold is open, "edit" for anything else, null with no hold open.
+   * It predicts the settle for text `send` would take: it does not repeat `wouldTake`'s refusals
+   * (blank, disposed, a profile hold, a full away backlog). Asked synchronously right before `send`.
+   */
+  holdSettleFor(
+    text: string,
+    options: Pick<SendOptions, "taskId" | "heardRaw" | "audioTaint"> = {},
+  ): "released" | "edit" | null {
+    if (!this.wordsHold?.isHeld() || isQueuedTurn(options)) return null;
+    const trimmed = wordsForRawChecks(text, options).trim();
+    // Files he attached are part of what he means: they are never dropped as a release.
+    if (carriesFiles(trimmed)) return "edit";
+    // Her whole name, as the voice side reads "stop reading": "Astra Navi, keep going" counts.
+    const name = herFullName(this.deps.config.value.character);
+    return isWorkPhrase(ownerWordsOf(trimmed), name) ? "released" : "edit";
   }
 
   /**
@@ -1947,7 +2635,12 @@ export class Brain {
    */
   announce(
     text: string,
-    options: { outsideText?: boolean; seenOnScreen?: readonly VisualCaptureTarget[] } = {},
+    options: {
+      outsideText?: boolean;
+      seenOnScreen?: readonly VisualCaptureTarget[];
+      /** Its items for the card under the reply that tells it: beside the text, never in it. */
+      detail?: readonly DetailItem[];
+    } = {},
   ): void {
     const trimmed = text.trim();
     if (trimmed.length === 0 || this.disposed) return;
@@ -1963,6 +2656,7 @@ export class Brain {
       event: true,
       ...(options.outsideText ? { outsideText: true } : {}),
       ...(options.seenOnScreen ? { seenOnScreen: options.seenOnScreen } : {}),
+      ...(options.detail && options.detail.length > 0 ? { detail: options.detail } : {}),
     });
   }
 
@@ -2055,10 +2749,28 @@ export class Brain {
 
   /** Latches untrusted outside-text taint from a dropped file inspection (`O-7`). */
   noteDroppedOutsideText(): void {
+    this.latchOutsideText("file");
+  }
+
+  /**
+   * His marks (8A) ride along with this turn: text read off his screen, latched as a dropped
+   * file's is, so anything kept from the turn is filed as outside text.
+   */
+  private noteMarkedOutsideText(): void {
+    this.latchOutsideText("text");
+  }
+
+  /** Outside text came in with no tool behind it: a dropped file's, or his marks (`kind`). */
+  private latchOutsideText(kind: "file" | "text"): void {
     this.readOutsideText = true;
     this.nonPulseOutsideText = true;
     this.nonPulseLanHandoffBlocked = true;
-    this.shadowIfc.recordTaintSignal("dropped_file", "private_local");
+    // Recorded each time, not only when the latch first turns on (see `SavedTaskJournal.noteEvent`).
+    this.savedTasks.noteEvent(kind);
+    this.shadowIfc.recordTaintSignal(
+      kind === "file" ? "dropped_file" : "marked_text",
+      "private_local",
+    );
   }
 
   /** Latches untrusted outside-text taint from an external browser DOM or background browser read (`O-1b`/`O-6`). */
@@ -2066,6 +2778,7 @@ export class Brain {
     this.readOutsideText = true;
     this.nonPulseOutsideText = true;
     this.nonPulseLanHandoffBlocked = true;
+    this.savedTasks.noteEvent("browser");
     this.shadowIfc.recordTaintSignal("browser_dom", "private_local", ["browser"]);
   }
 
@@ -2075,6 +2788,7 @@ export class Brain {
     this.nonPulseOutsideText = true;
     this.nonPulseLanHandoffBlocked = true;
     this.visualTaint = { source: target.app ?? target.source };
+    this.savedTasks.noteEvent("file");
     this.shadowIfc.recordTaintSignal(
       `visual:${target.app ?? target.source}`,
       "private_local",
@@ -2103,6 +2817,7 @@ export class Brain {
       this.readOutsideText = true;
       this.nonPulseOutsideText = true;
       this.nonPulseLanHandoffBlocked = true;
+      this.savedTasks.noteEvent("helper");
     }
     if (taint.visualTaint && !this.visualTaint) {
       this.visualTaint = { source: source || "sub-worker" };
@@ -2146,8 +2861,163 @@ export class Brain {
   /** Stops the current reply and drops what the user had queued behind it. Events still get told. */
   interrupt(): void {
     this.dropWaiting((message) => !message.event || message.continuation === true);
+    // A correction of the answer he stopped goes with it, as with an edit: one queued before
+    // the stop (while the answer's hooks still ran) would be a second go after it. That answer
+    // had its turn, so its ticket is not "dropped": it settles as the answer ends, or here when
+    // that answer has already ended.
+    const corrections = this.backlog.filter((message) => message.correction === true);
+    this.backlog = this.backlog.filter((message) => message.correction !== true);
+    for (const { ticket } of corrections) {
+      if (ticket && ticket !== this.currentTicket) ticket.settle("finished");
+    }
     this.denyAllPending();
+    // Before the abort, so the hold ends as stopped even when no segment's stop is tied to it.
+    this.wordsHold?.settle("aborted");
     this.abort?.abort();
+  }
+
+  /**
+   * He started talking over her (8B-1). An answer to his own words is held: what has not
+   * started waits until his words are known, and the reply is not thrown away. An answer to
+   * an event is stopped instead, and a queued job, or a reply that can start nothing more,
+   * goes on. `link` is the connection the voice side asks over: closing it settles the hold.
+   */
+  holdForWords(link?: AbortSignal): HoldForWordsResult {
+    if (!this.turnActive) return "none";
+    if (isQueuedTurn({ taskId: this.activeTaskId })) return "none";
+    if (!this.answerIsHis) {
+      this.interrupt();
+      return "interrupted";
+    }
+    if (this.wordsHold) return "held";
+    const message = this.currentMessage;
+    if (this.turnBudget?.isStopped() || !message || offersNoTools(message)) return "none";
+    // A stopped turn still tearing down has no work left to hold.
+    if (this.abort?.signal.aborted) return "none";
+    const hold = createInterruptionHold(this.deps.holdTimers);
+    this.wordsHold = hold;
+    this.denyAllPending("spoke-over");
+    // Its time is his, not the reply's: the budget it captured waits with it.
+    const budget = this.turnBudget;
+    budget?.pause();
+    const linkClosed = (): void => void hold.settle("link-closed");
+    hold.onSettled((end, ms) => {
+      // Her own state first: telling the windows comes last, so a throw there leaves none open.
+      this.wordsHold = null;
+      this.segmentHolds.push({ endedBy: end, ms });
+      budget?.resume();
+      this.unlinkHoldSegment?.();
+      this.unlinkHoldSegment = null;
+      link?.removeEventListener("abort", linkClosed);
+      this.deps.emit({ type: "hold", state: "settled", how: end });
+    });
+    this.linkHoldToSegment(hold, this.abort?.signal);
+    // Told once the hold can end, by a stop or by the link closing.
+    try {
+      if (hold.isHeld()) {
+        link?.addEventListener("abort", linkClosed, { once: true });
+        this.deps.emit({ type: "hold", state: "held" });
+      }
+    } finally {
+      // A link already closed fires no abort: even when telling the windows threw.
+      if (link?.aborted) hold.settle("link-closed");
+    }
+    return "held";
+  }
+
+  /** Whether a hold for his words is open. */
+  isHeldForWords(): boolean {
+    return this.wordsHold !== null;
+  }
+
+  /** Ends the open hold as the voice side found it ended; false when none was open. */
+  releaseHold(how: VoiceHoldRelease | "link-closed"): boolean {
+    return this.wordsHold?.settle(how) ?? false;
+  }
+
+  /** What the listener is doing while a hold is open: it sets the hold's limits. */
+  holdListenerState(state: HoldListenerState): void {
+    this.wordsHold?.setListener(state);
+  }
+
+  /** Ties the hold to the segment being written, in place of the one before: its stop settles it. */
+  private linkHoldToSegment(hold: InterruptionHold, signal: AbortSignal | undefined): void {
+    this.unlinkHoldSegment?.();
+    this.unlinkHoldSegment = null;
+    if (!signal) return;
+    const stopped = (): void => void hold.settle("aborted");
+    if (signal.aborted) {
+      stopped();
+      return;
+    }
+    signal.addEventListener("abort", stopped, { once: true });
+    this.unlinkHoldSegment = () => signal.removeEventListener("abort", stopped);
+  }
+
+  /**
+   * Resolves once no hold for his words is open, or once `signal` is aborted. Never rejects: a
+   * workflow awaits it before each step, and a rejection would fail the run.
+   */
+  private async waitWhileHeld(signal: AbortSignal | undefined): Promise<void> {
+    for (
+      let hold = this.wordsHold;
+      hold?.isHeld() === true && signal?.aborted !== true;
+      hold = this.wordsHold
+    ) {
+      await hold.wait(signal);
+    }
+  }
+
+  /**
+   * As the answer ends, so does a hold still open: unless a correction of it that can still
+   * start a tool call is next, which the hold carries into. Only this answer puts corrections
+   * at the front of the line, so one there belongs to it.
+   */
+  private settleHoldAtAnswerEnd(): void {
+    const next = this.backlog[0];
+    if (next?.correction === true && !offersNoTools(next)) return;
+    this.wordsHold?.settle("turn-ended");
+  }
+
+  /**
+   * A call that came back once the answer it ran in was stopped was cut off, unless it went
+   * through (a traced call that ended done, or a saved task or skill that ran) or never began:
+   * declined or refused, it stays a call not run (8B-1).
+   */
+  private noteCutCall(
+    tool: string,
+    signal: AbortSignal,
+    tracedBefore: number,
+    untracedBefore: number,
+    returned: unknown,
+  ): void {
+    // The answer being written only: a call outliving its answer belongs to none.
+    if (!signal.aborted || this.abort?.signal !== signal) return;
+    const traced = this.tracedCalls.length > tracedBefore ? this.tracedCalls.at(-1) : undefined;
+    const ended = traced?.outcome;
+    if (ended === "done" || ended === "declined" || ended === "refused") return;
+    if (this.untracedRuns.length > untracedBefore) return;
+    // As the trace keeps it: what may not be written down is blank there.
+    this.cutCall = traced
+      ? { tool, result: traced.result, traced }
+      : {
+          tool,
+          result: typeof returned === "string" ? clipForTrace(withoutSecrets(returned)) : "",
+        };
+  }
+
+  /** What a segment did and said, kept for the record an edit of its answer is given (8B-1). */
+  private noteSegmentForEdit(): void {
+    const ask = this.turnAsk;
+    if (ask === null) return;
+    const cut = this.cutCall?.traced;
+    ask.calls.push(
+      ...callsInOrder(this.tracedCalls, this.untracedRuns).filter((call) => call !== cut),
+    );
+    if (this.replyText) ask.shown = ask.shown ? `${ask.shown}\n${this.replyText}` : this.replyText;
+    ask.readUnsaved ||= this.turnReadUnsaved;
+    ask.readLocalOnly ||= this.turnReadLocalOnly;
+    ask.readOutside ||= readFromOutside(this.taintSnapshot());
   }
 
   /** True while the turn being written is the one for the message sent with `ticket`. */
@@ -2170,6 +3040,7 @@ export class Brain {
     this.dropWaiting((message) => message.taskId === taskId);
     if (this.turnActive && this.activeTaskId === taskId) {
       this.denyAllPending();
+      this.wordsHold?.settle("aborted");
       this.abort?.abort();
     }
   }
@@ -2237,6 +3108,16 @@ export class Brain {
     }
     await this.deps.companionState?.rollbackLastTurn(record?.turnId);
     await this.deps.openLoops?.rollbackLastTurn(record?.turnId);
+    // What he said in the turn taken back is no longer his words to her.
+    const taken = this.lastTurnOwnWords;
+    if (taken) {
+      this.ownerWordsThisConversation = this.ownerWordsThisConversation.filter(
+        (entry) => entry !== taken,
+      );
+    }
+    this.lastTurnOwnWords = null;
+    // A second go of the request taken back, still waiting, carries no words of his.
+    this.requestOwnWords = "";
     this.lastTurnRecord = null;
     this.saidBefore = undefined;
     return { removed: true, userText, forgottenMemories };
@@ -2326,6 +3207,7 @@ export class Brain {
   async clearContextTaintWithExcision(): Promise<ContextTaintExcisionResult> {
     this.interrupt();
     await this.whenIdle();
+    this.savedTasks.clear();
     this.makingRoom?.abort();
     await this.loadSavedConversationOnce();
 
@@ -2380,6 +3262,8 @@ export class Brain {
     this.usedMcpOfLate.length = 0;
     this.pickedMcpLastTurn = [];
     this.saidBefore = undefined;
+    this.ownerWordsThisConversation = [];
+    this.lastTurnOwnWords = null;
     if (keptTaints.length === 0) {
       this.sequenceGuard.clear(CONVERSATION_SEQUENCE_SESSION);
       this.shadowIfc.clear();
@@ -2410,6 +3294,8 @@ export class Brain {
   async newConversation(options: { keepLoaded?: boolean } = {}): Promise<void> {
     this.interrupt();
     await this.whenIdle(); // the model must not be let go from under a reply still winding down
+    this.savedTasks.clear();
+    this.saveOfferPending = false;
     // Anything being worked out about the old conversation no longer applies.
     this.turnsBegun += 1;
     this.makingRoom?.abort();
@@ -2426,7 +3312,11 @@ export class Brain {
     this.pickedMcpLastTurn = [];
     this.exchangeTaints = [];
     this.saidBefore = undefined;
+    this.ownerWordsThisConversation = [];
+    this.lastTurnOwnWords = null;
     this.lastTurnRecord = null;
+    // An offer belongs to the conversation it was made in.
+    this.pendingOffer = null;
     this.clock.reset();
     this.deps.screen?.reset();
     // What this conversation read no longer stands against what the next one sends. What a
@@ -2484,6 +3374,53 @@ export class Brain {
     return this.turnActive;
   }
 
+  /** Self-repair, while it runs: the daemon's host hands it over at start, and null at stop. */
+  setRepairHints(sink: RepairHintSink | null): void {
+    this.repairHints = sink;
+  }
+
+  /**
+   * Tells self-repair of a failure, by kind and tool name only; nothing from a stopped turn.
+   * `turn` is the stop of the turn the failure came from: a call can come back after its turn was
+   * stopped and the next has begun (his edit, 8B-1), and it is still from a stopped turn.
+   */
+  private repairHint(hint: RepairHint, turn?: AbortSignal): void {
+    if (turn?.aborted === true || this.abort?.signal.aborted === true) return;
+    this.toRepairs((sink) => sink.hint(hint));
+  }
+
+  /**
+   * The repair aside for his message now, one at a time and the newest first, as self-repair keeps
+   * them: a fresh one, else the one an answer stopped before a word of it went out did not say.
+   */
+  private takeRepairAside(): string | null {
+    const again = this.repairAsideAgain;
+    this.repairAsideAgain = null;
+    return this.toRepairs((sink) => sink.takeFixedAside()) ?? again;
+  }
+
+  /**
+   * As a segment ends: the repair aside it took was not said when it was stopped before a word of
+   * hers went out (`firstWordAt` is set only as her text reaches him), so it is kept for his next.
+   */
+  private keepUnsaidRepairAside(stopped: boolean): void {
+    const taken = this.repairAsideTaken;
+    this.repairAsideTaken = null;
+    if (taken !== null && stopped && this.firstWordAt === null && !this.disposed) {
+      this.repairAsideAgain = taken;
+    }
+  }
+
+  /** Self-repair, told something. Never what breaks her turn. */
+  private toRepairs<T>(tell: (sink: RepairHintSink) => T): T | null {
+    if (this.repairHints === null) return null;
+    try {
+      return tell(this.repairHints);
+    } catch {
+      return null;
+    }
+  }
+
   /**
    * Marks the system prompt dirty (e.g. after editing/pinning a memory note or changing
    * character fields) so the next reply picks up fresh instructions via `engine.refresh()`
@@ -2505,6 +3442,7 @@ export class Brain {
 
   async dispose(): Promise<void> {
     this.disposed = true;
+    this.jobWords.clear();
     this.makingRoom?.abort();
     this.interrupt();
     await this.whenIdle(); // lets the interrupted reply save what it had
@@ -2665,19 +3603,18 @@ export class Brain {
     if (rec && (wanted || hasWorkflowTools)) {
       const wfList = await rec.list();
       for (const wf of wfList) {
-        if (
-          wf.status !== "active" ||
-          wf.untrusted === true ||
-          wf.provenanceClass === "outside_tainted" ||
-          (wf.imported === true && !wf.ratifiedAt)
-        ) {
-          continue;
-        }
+        if (!isOfferableWorkflow(wf)) continue;
+        const savedTask = isSavedTask(wf);
+        const description = wf.description || `Run deterministic workflow "${wf.name}"`;
         compiledSkillDescriptors.push({
           toolName: `workflow:${wf.slug}`,
           name: wf.name,
-          description: wf.description || `Run deterministic workflow "${wf.name}"`,
-          sayings: [wf.name, wf.slug],
+          description,
+          // A saved task is also known by what it does, so "my downloads filled up again" finds it.
+          sayings: savedTask ? [wf.name, wf.slug, description] : [wf.name, wf.slug],
+          ...(savedTask
+            ? { savedTask, approvedAt: wf.savedTask?.approvedAt ?? wf.ratifiedAt ?? "" }
+            : {}),
         });
       }
     }
@@ -2788,6 +3725,14 @@ export class Brain {
           ),
         );
     this.offeredFewer = offered.size < allNames.length;
+    // "workflow exact" is a task he named, described or referred back to, never "used just now".
+    this.savedTaskPicks = route.offered
+      .filter((tool) => offered.has(tool) && route.why[tool] === "workflow exact")
+      .flatMap((tool) => {
+        const desc = compiledSkillDescriptors.find((d) => d.toolName === tool && d.savedTask);
+        return desc ? [{ name: desc.name, toolName: tool }] : [];
+      })
+      .slice(0, 2);
     if (wanted) {
       deps.lab?.onOffered?.([...offered], route.why);
     }
@@ -2822,17 +3767,88 @@ export class Brain {
     return Object.fromEntries(orderedEntries);
   }
 
-  private denyAllPending(): void {
-    for (const answer of [...this.pendingPermissions.values()]) answer("deny");
+  private denyAllPending(why?: "spoke-over"): void {
+    for (const answer of [...this.pendingPermissions.values()]) answer("deny", why);
+  }
+
+  /** Everything she did this conversation, in full, for saving a task. */
+  savedTaskJournal(): SavedTaskJournal {
+    return this.savedTasks;
+  }
+
+  private currentLatchState(): LatchState {
+    return brainLatchState({
+      readOutsideText: this.readOutsideText,
+      visualTaint: this.visualTaint,
+      audioTaint: this.audioTaint,
+      contextPulseTaint: this.contextPulseTaint,
+      mcpTaint: this.mcpTaint,
+    });
+  }
+
+  /**
+   * What the answer he cut in on did, for the record his edit is given (everything but the
+   * edit turn's route); the cut call is then forgotten. A call still running is named with no
+   * result.
+   */
+  private takeInterruptedAnswer(): Omit<InterruptionRecordInput, "offMachine"> | null {
+    const ask = this.turnAsk;
+    const cut = this.cutCall ?? (this.inFlight && { tool: this.inFlight.tool, result: null });
+    this.inFlight = null;
+    this.cutCall = null;
+    if (ask === null) return null;
+    const userAddress = this.deps.config.value.character.userAddress;
+    return {
+      request: ask.words,
+      said: ask.shown,
+      calls: [...ask.calls],
+      cut: cut ? { tool: cut.tool, result: cut.result } : null,
+      readUnsaved: ask.readUnsaved,
+      readLocalOnly: ask.readLocalOnly,
+      readOutside: ask.readOutside,
+      nameOnly: new Set([...NEVER_SAVED, ...LOCAL_ONLY_RESULT_TOOLS]),
+      addressLine: (line) => replaceInternalCaptain(line, userAddress),
+    };
   }
 
   private async runTurn(message: QueuedMessage): Promise<void> {
     const { deps } = this;
+    // An edit of the answer he cut in on: what that answer did, taken before anything is reset.
+    const interrupted = message.interruption ? this.takeInterruptedAnswer() : null;
     this.turnActive = true;
     this.turnsBegun += 1;
     this.makingRoom?.abort();
     // A correction keeps the standing of the message it corrects.
     if (!message.correction) this.turnAway = message.away === true;
+    // A hold carries into a correction of its answer, never past it: one still here is stale.
+    if (!message.correction && this.wordsHold) {
+      this.wordsHold.settle("turn-ended");
+      this.wordsHold = null;
+    }
+    if (!message.correction) this.turnBudget = this.freshTurnBudget(message);
+    // Only an answer to his own words is held when he talks over it: never an event's, nor a
+    // queued job's, whose text a planner wrote.
+    if (!message.correction) {
+      this.answerIsHis = !message.event && !isQueuedTurn(message);
+    }
+    this.currentMessage = message;
+    // Only his words: what he heard her say as he cut in, what he pointed at and a dropped
+    // file's text ride along with them, and a job "carry on" starts keeps and shows them (R19).
+    // Words heard over her read-out may be her own voice: none of his (G26).
+    if (!message.correction) {
+      this.turnAsk = {
+        words: message.overReadOut === true ? "" : ownerWordsOf(message.text),
+        done: [],
+        keptOut: carriesFiles(message.text) || pointsAtScreen(message.text),
+        calls: [],
+        shown: "",
+        readUnsaved: false,
+        readLocalOnly: false,
+        readOutside: false,
+      };
+      // A call cut off in an answer before belongs to that answer, not this one.
+      this.cutCall = null;
+    }
     const turnTaskId =
       message.taskId ?? this.deps.engine.routeSummary?.()?.activeTaskId ?? "default";
     this.activeTaskId = turnTaskId;
@@ -2845,17 +3861,88 @@ export class Brain {
     let historyBeforeDryRun: ChatHistoryItem[] | null = null;
     this.steps = 0;
     this.saidBeforeLastTool = 0;
+    // His own message, read now: a clip of audio is dropped later in the turn with her hands off.
+    const ownTurn =
+      !message.event &&
+      !message.correction &&
+      !message.lookup &&
+      !message.emptyRetry &&
+      !message.omniAudio &&
+      message.overReadOut !== true;
+    let ownWords = "";
+    let ownWordsEntry: OwnerWordsEntry | null = null;
+    if (ownTurn) {
+      // A queued background job's text counts as his only when the code that queued it says he
+      // typed it, or a job "carry on" started brings his words along: kept here, never taken
+      // from the message, they count even after a new conversation has forgotten them; once is enough.
+      const queued = isQueuedTurn(message);
+      ownWords = queued ? this.queuedWordsOf(message) : ownerWordsOf(message.text);
+      if (
+        ownWords.length > 0 &&
+        !(queued && this.ownerWordsThisConversation.some((entry) => entry.words === ownWords))
+      ) {
+        const entry = { words: ownWords, turn: this.turnsBegun };
+        this.ownerWordsThisConversation = [...this.ownerWordsThisConversation, entry].slice(
+          -OWNER_MESSAGES_KEPT,
+        );
+        ownWordsEntry = entry;
+      }
+    }
+    // Her second goes (a correction, a look done properly, an empty or cut-short reply tried
+    // again, a continuation) carry on his request, so his words for it stand; anything else
+    // starts a request of its own, which an event or a clip of audio makes without words of his.
+    if (!message.correction) {
+      this.requestOwnWords = ownWords;
+      // A dry run's turn is not kept (below): taking back the last turn means the one before it.
+      if (!turnDryRun) this.lastTurnOwnWords = ownWordsEntry;
+    }
     this.toolsDone = 0;
     this.turnRefused = false;
     this.turnReadUnsaved = false;
     this.turnReadLocalOnly = false;
     this.actionsRun = 0;
     this.turnTools = [];
+    this.turnSavedTask = false;
+    if (!message.correction) {
+      this.turnRepairActed.clear();
+      this.turnRepairDeclined.clear();
+    }
     this.tracedCalls = [];
+    this.turnMarks = null;
+    this.turnMarksSent = false;
+    this.segmentHolds = [];
+    this.untracedRuns = [];
+    this.turnDetail = message.detail ? message.detail.map((item) => ({ ...item })) : [];
+    this.segmentFollowUps = [];
+    // Only a real new message from him starts a new request; events, corrections and
+    // empty-retries continue the one before.
+    // The offer at the end of her last reply puts `save_task` on offer for this one message
+    // of his, so his "yes" can be acted on, and for no other.
+    let offerSaveTask = false;
+    if (!message.event && !message.correction && !message.emptyRetry) {
+      this.savedTasks.noteUserRequest();
+      this.savedTasks.noteLatches(this.currentLatchState());
+      // A queued job can run between her offer and his reply: it is not his answer, so the
+      // offer stays for his next message. So does a read-out heard back: not his answer either.
+      if (!isQueueTaskId(turnTaskId) && message.overReadOut !== true) {
+        offerSaveTask = this.saveOfferPending;
+        this.saveOfferPending = false;
+      }
+    }
+    // Something that came in (a notification, a job's output, what was on screen, sound) is
+    // text from outside his own machines, whatever the latches already say.
+    if (message.event) {
+      if (message.outsideText) this.savedTasks.noteEvent("text");
+      if (message.seenOnScreen && message.seenOnScreen.length > 0) {
+        this.savedTasks.noteEvent("screen");
+      }
+      if (message.audioTaint === true || message.omniAudio) this.savedTasks.noteEvent("audio");
+    }
     this.tracedChecks = [];
     this.firstWordAt = null;
     this.offeredNow = [];
     this.pickedFor = null;
+    this.savedTaskPicks = [];
     const traceBegan = Date.now();
     const meterBefore = this.deps.engine.meter();
     this.replyText = "";
@@ -2863,15 +3950,30 @@ export class Brain {
     this.currentTurnIsEvent = isNonCorrectionEvent;
     this.conformalEvaluatedInTurn = false;
     deps.learner?.busy();
-    // Only what the user wrote can vouch for a web address; an event's text cannot.
-    if (!message.event) {
-      this.shadowIfc.registerUserInput(message.text);
-      for (const url of message.text.match(/https?:\/\/[^\s<>"')\]]+/gi) ?? []) {
+    // Only what the user wrote can vouch for a web address; an event's text cannot, nor can
+    // what was done in the text of a job "carry on" started: only his words in it. Nor can
+    // what rides along with his words (what was under his pointer, what she was saying when
+    // he cut in, a dropped file's text): an address there is read only once he says yes. A
+    // queued job's text vouches only as `queuedWordsOf` allows, whoever wrote it.
+    if (!message.event && message.overReadOut !== true) {
+      const vouched = isQueuedTurn(message)
+        ? this.queuedWordsOf(message)
+        : ownerWordsOf(message.text);
+      this.shadowIfc.registerUserInput(vouched);
+      for (const url of vouched.match(/https?:\/\/[^\s<>"')\]]+/gi) ?? []) {
         this.learnAddress(url);
       }
     }
     this.abort = new AbortController();
+    this.resetPresenceTurn();
     const { signal } = this.abort;
+    // A segment of a message whose call here carried his marks is held as that call was.
+    if (message.marksHold) this.marksKeptHere.set(signal, message.marksHold);
+    // A hold carried over from the segment before now ends with this one's stop.
+    if (this.wordsHold) this.linkHoldToSegment(this.wordsHold, signal);
+    // Each segment its own: a discarded one is reported as not read aloud by this id, and its
+    // card (8B-3b) goes out under it.
+    const replyId = randomUUID();
     deps.emit({
       type: "status",
       state: "thinking",
@@ -2879,6 +3981,7 @@ export class Brain {
       initiated: message.event,
       away: this.turnAway,
       ...(message.correction ? { correction: true } : {}),
+      reply: replyId,
     });
 
     let endModelOverride: (() => void) | null = null;
@@ -2895,6 +3998,9 @@ export class Brain {
       first: null,
     };
     try {
+      // "Carry on" after her offer starts the background job, and that is all its turn does.
+      if (await this.takeUpOffer(message, turnDryRun)) return;
+      this.carryOverContinuation(message);
       // A one-off model is bound for this message's turn alone and taken off again in
       // `finally`, before the next message in line starts: that one uses the task's own model.
       if (message.modelOverride) {
@@ -2966,6 +4072,17 @@ export class Brain {
           : `[QUARANTINED_DATA source=notice ref=brain.announce] Quarantined extraction failed schema validation (${sanitizeVisualText(q.provenance.error ?? "rejected", 200) || "rejected"}); raw untrusted announcement withheld.`;
       }
       if (signal.aborted) return;
+      // His marks A and B (8A) go with his own words at this PC only: never with an event, a
+      // queued job, a second go of hers, words heard over her read-out or only heard, nor with
+      // a message from his phone or another device (they never leave this PC). They are text
+      // from his screen, not his words, kept out of a job "carry on" would start; outside text
+      // once a model on this PC has them (below, where the route is known: R64).
+      const marksFor = deps.marksForTurn;
+      if (ownTurn && !isQueuedTurn(message) && message.away !== true && marksFor) {
+        this.turnMarks = await this.marksForThisTurn(marksFor, signal);
+        if (signal.aborted) return;
+        if (this.turnMarks !== null && this.turnAsk) this.turnAsk.keptOut = true;
+      }
 
       const activeExclusion =
         this.exclusionPolicy ??
@@ -3036,11 +4153,15 @@ export class Brain {
         const pulseClear = canClearContextPulseTaintForNextTurn({
           history: deps.engine.getHistory(),
           nextTurnHasPulse: Boolean(pendingContextPulseAside),
-          nextTurnReadOutsideText: Boolean(message.outsideText),
+          nextTurnReadOutsideText:
+            Boolean(message.outsideText) ||
+            (this.turnMarks !== null && staysOnThisPc(preliminaryLocality)),
           nextTurnVisualTaint: visualTaintedNow,
           nextTurnAudioTaint: this.audioTaint,
           nextTurnOfferedMcp: false,
           priorExchangeNonPulseTaint: this.nonPulseOutsideText,
+          // An edit's record copies her words from the answer he cut in on, pulse and all.
+          nextTurnCarriesTaintedRecord: interrupted?.readOutside === true,
         });
         if (pulseClear.canClear) {
           this.contextPulseTaint = false;
@@ -3063,6 +4184,8 @@ export class Brain {
       const cacheBypassActive =
         message.event ||
         this.readOutsideText ||
+        // His marks are for a model to weigh, wherever it runs: never a cached answer.
+        this.turnMarks !== null ||
         preTurnPulsePolicy.cacheBypassActive ||
         visualTaintedNow ||
         this.turnAway ||
@@ -3071,8 +4194,7 @@ export class Brain {
         antiCheatLockedNow;
       let assertOffMachineClipboardAllowed: ((sanitizedText: string) => Promise<void>) | null = null;
       const buildBuiltInTools = (host: ToolHost): ChatSessionModelFunctions =>
-        (message.event && !message.correction) ||
-        (message.emptyRetry === true && message.emptyRetryHadTools === true)
+        offersNoTools(message)
           ? {}
           : adaptBuiltInToolsForAddress(
               {
@@ -3192,7 +4314,14 @@ export class Brain {
                 ...(deps.fleet && deps.fleet.machines().length > 0
                   ? createFleetTools(host, deps.fleet)
                   : {}),
-                ...(deps.ship ? createShipTools(host, deps.ship) : {}),
+                ...(deps.ship
+                  ? createShipTools(host, {
+                      ...deps.ship,
+                      repairs: () => this.toRepairs((sink) => sink.selfCheckLine()),
+                      repairControl: () => this.toRepairs((sink) => sink.control ?? null),
+                    })
+                  : {}),
+                ...(deps.lessons ? createLessonTools(host, deps.lessons) : {}),
                 ...createRlmPythonReplTools(host, {
                   ...(this.exclusionPolicy ? { exclusionPolicy: this.exclusionPolicy } : {}),
                   ...(deps.rlm ?? {}),
@@ -3216,6 +4345,7 @@ export class Brain {
                   ? createDirectHandTools(host, {
                       ...deps.directHands,
                       onAudioTaint: (taint) => {
+                        this.outsideNotes += 1;
                         this.audioTaint = true;
                         this.readOutsideText = true;
                         this.nonPulseOutsideText = true;
@@ -3233,6 +4363,8 @@ export class Brain {
         toolName: string,
         args: Record<string, unknown>,
       ): Promise<string | null> => {
+        await this.waitWhileHeld(signal);
+        if (signal.aborted) return null;
         if (cacheBypassActive || !CACHEABLE_SAFE_TOOLS.has(toolName)) return null;
         const cacheHost = this.toolHost();
         const builtIns = buildBuiltInTools(cacheHost);
@@ -3326,6 +4458,38 @@ export class Brain {
       }
       const activeLocality =
         deps.engine.effectiveLocality?.(turnTaskId) ?? deps.engine.inferenceLocality?.();
+      // His marks (8A) go to a model on this PC only (R64). A route off it, or one whose place
+      // is not known, gets one line in their place, and they make nothing of the turn outside
+      // text. Sent, they are outside text from here on, as a pulse is (below).
+      const marksKept = { off: false };
+      const keepMarksOff = (): void => {
+        if (marksKept.off) return;
+        marksKept.off = true;
+        console.warn("[brain] marks: kept off an off-machine call");
+      };
+      if (this.turnMarks !== null) {
+        if (staysOnThisPc(activeLocality)) {
+          this.turnMarksSent = true;
+          // From here her draft, and what her tools read, may quote them: no call made with the
+          // turn's stop leaves this PC, a step it escalates or one of her tools' (R67, R68).
+          this.marksKeptHere.set(signal, { said: false });
+          this.noteMarkedOutsideText();
+          // Text off his screen in the conversation now, as after a look at it: the same asks
+          // (web search first) until a new conversation or an excision clears it (R69).
+          this.visualTaint = { source: MARKS_TAINT_SOURCE };
+          turnProvenance.add("outside_tainted");
+          deps.engine.setActiveTask?.(turnTaskId, {
+            paths: [...turnPaths],
+            apps: [...turnApps],
+            urls: [...turnUrls],
+            titles: [...turnTitles],
+            provenance: [...turnProvenance],
+            dataKinds: [...turnDataKinds],
+          });
+        } else {
+          keepMarksOff();
+        }
+      }
       // Her instructions only describe the abilities, character & locality that are active.
       // When one changes mid-conversation they are written afresh; local memory stays excluded off-machine.
       const characterOverride = characterOverrideFromConfig(deps.config.value.character);
@@ -3523,15 +4687,6 @@ export class Brain {
 
       const effectiveMaxToolSteps = resolveMaxToolSteps(deps.maxToolSteps);
       this.currentTurnMessageText = effectiveMessageText;
-      // An event, or a queued job's task (written by a mission or workflow), is not his typing.
-      // A follow-through correction of an owner message carries that owner message as evidence so
-      // `remember` can actually save what he asked for even before history persists.
-      this.currentTurnOwnerText =
-        message.correction === true && message.correctionSourceOwnerText
-          ? message.correctionSourceOwnerText
-          : message.event || turnTaskId.startsWith("queue:")
-            ? ""
-            : effectiveMessageText;
       this.turnEphemeralToolOutputs.length = 0;
       this.activeTurnLeavesMachine = activeLocality?.leavesMachine === true;
       this.turnProbeClient = null;
@@ -3546,11 +4701,12 @@ export class Brain {
             : "";
       // Telling an event is only telling. Its text can carry a program's output or old
       // log lines, so she gets no tools while relaying it; whatever such text "asks for"
-      // cannot be carried out. A correction is the exception: it exists to make her act.
+      // cannot be carried out. A correction gets tools, as it exists to make her act, unless
+      // it only asks her to answer: a retry after tools ran, or the wrap-up once her time ran
+      // out (`offersNoTools`).
       const builtInUsual = buildBuiltInTools(host);
       const usual: ChatSessionModelFunctions =
-        (message.event && !message.correction) ||
-        (message.emptyRetry === true && message.emptyRetryHadTools === true)
+        offersNoTools(message)
           ? {}
           : {
               ...builtInUsual,
@@ -3563,12 +4719,30 @@ export class Brain {
       const everyTool = deps.lab?.tools ? deps.lab.tools(usual, host) : usual;
       const loopGuard = new ToolLoopGuard({ maxCallsPerTurn: effectiveMaxToolSteps });
       const fitted = await this.fitting(everyTool, message);
-      const selectedTools =
+      const routedTools =
         routedOfferedOverride && !message.event
           ? Object.fromEntries(
               Object.entries(fitted).filter(([name]) => routedOfferedOverride.includes(name)),
             )
           : fitted;
+      // After an offer to save, his next message gets `save_task` whatever the routing said.
+      const saveTaskFn = everyTool[TOOLS.saveTask];
+      // `save_task` costs about 400 tokens of every turn's window, so it is on offer only when
+      // it may be wanted: after her offer, for his words ("save that"), once two calls on his
+      // own machines worked, and for a correction that sends her to save.
+      const saveTaskWanted =
+        offerSaveTask ||
+        message.correction === true ||
+        (HINTS[TOOLS.saveTask]?.words?.test(message.text) ?? false) ||
+        hasWorkedOnOwnMachine(this.savedTasks);
+      const routedWithoutSave = Object.fromEntries(
+        Object.entries(routedTools).filter(([name]) => name !== TOOLS.saveTask),
+      );
+      const selectedTools: ChatSessionModelFunctions = saveTaskWanted
+        ? saveTaskFn && !Object.hasOwn(routedTools, TOOLS.saveTask)
+          ? { ...routedTools, [TOOLS.saveTask]: saveTaskFn }
+          : routedTools
+        : routedWithoutSave;
       const wrappedSelectedTools: ChatSessionModelFunctions = Object.fromEntries(
         Object.entries(selectedTools).map(([toolName, def]) => {
           if (!def || typeof def.handler !== "function") return [toolName, def];
@@ -3587,6 +4761,9 @@ export class Brain {
             {
               ...def,
               handler: async (params: unknown) => {
+                // While he is talking over her, a call that has not begun waits for his words.
+                await this.waitWhileHeld(signal);
+                if (signal.aborted) return NOT_STARTED_AFTER_STOP;
                 if (isCoActGuiTool) {
                   const pRec =
                     params && typeof params === "object" && !Array.isArray(params)
@@ -3659,12 +4836,51 @@ export class Brain {
                   this.moodStream.beginVerificationHold();
                 }
                 const tracedBefore = this.tracedCalls.length;
+                this.savedTaskRanOwnMachine = false;
+                const latchesBefore = this.currentLatchState();
+                // Whether this call itself brings outside text in, even once the latches are on.
+                const notesBefore = this.outsideNotes;
+                // Whether this call noted items for the card (8B-3b), read the same way.
+                const detailBefore = this.turnDetail.length;
+                // Running from here, past its wait: cut in on now, it may partly happen.
+                const untracedBefore = this.untracedRuns.length;
+                const running = { tool: toolName, startedAt: Date.now() };
+                this.inFlight = running;
                 const callBegan = Date.now();
-                const result = await origHandler(params as never);
-                // A call whose handler writes no trace record still gets one, so the reply's
-                // receipts can back a true claim about it. Kept the way `traced` keeps a record:
-                // secrets taken out before the cut, a never-saved tool's result blank.
-                if (this.tracedCalls.length === tracedBefore) {
+                let result: Awaited<ReturnType<typeof origHandler>>;
+                try {
+                  result = await origHandler(params as never);
+                } catch (error) {
+                  const failedCall = {
+                    tool: toolName,
+                    args: params,
+                    ok: false,
+                    asked: false,
+                    before: latchesBefore,
+                    after: this.currentLatchState(),
+                    notedOutside: this.outsideNotes > notesBefore,
+                  };
+                  // Back after his edit cut it off: filed under no request (see below).
+                  if (this.isBeingWritten(signal)) this.savedTasks.record(failedCall);
+                  else this.savedTasks.noteUnfiled(failedCall);
+                  this.noteCutCall(toolName, signal, tracedBefore, untracedBefore, undefined);
+                  throw error;
+                } finally {
+                  if (this.inFlight === running) this.inFlight = null;
+                }
+                // A call whose handler writes no trace record still gets one (#183), so the reply's
+                // receipts can back a true claim about it. Kept the way `traced` keeps a record here:
+                // only for the answer being written (8B-1), secrets taken out before the cut, a
+                // never-saved tool's result blank, and a reply that reads as not run counted failed.
+                // A saved task or skill that did not go through ("Not run: ...", "That failed at
+                // step ...") gets none: it is none of what was done (7b).
+                const savedRun = toolName.startsWith("workflow:") || toolName.startsWith("skill:");
+                let synthesized = false;
+                if (
+                  this.tracedCalls.length === tracedBefore &&
+                  this.isBeingWritten(signal) &&
+                  !(savedRun && (typeof result !== "string" || looksLikeFailedResult(result)))
+                ) {
                   const resStr =
                     typeof result === "string"
                       ? result
@@ -3689,10 +4905,12 @@ export class Brain {
                     tool: toolName,
                     input: clipForTrace(withoutSecrets(inpStr)),
                     result: NEVER_SAVED.has(toolName) ? "" : clipForTrace(withoutSecrets(resStr)),
-                    outcome: failedPrefix ? "failed" : "done",
+                    outcome: failedPrefix || looksLikeFailedResult(resStr) ? "failed" : "done",
                     asked: false,
                     ms: Math.max(0, Date.now() - callBegan),
+                    endedAt: Date.now(),
                   });
+                  synthesized = true;
                   if (!failedPrefix) {
                     this.toolsDone += 1;
                     if (
@@ -3708,6 +4926,82 @@ export class Brain {
                     tool: toolName,
                     text: result.slice(0, 8_000),
                   });
+                }
+                const stoppedUnderIt = signal.aborted;
+                // She believes saved tasks live in her notes. When a recall finds nothing and
+                // a task is saved, point her at the tool it is, never at "not saved".
+                if (
+                  toolName === TOOLS.recall &&
+                  result === "Nothing saved matches that."
+                ) {
+                  const saved = await this.savedTaskTools();
+                  if (saved.length > 0) result = savedTasksAreNotNotes(saved.slice(0, 2));
+                }
+                // Back after his edit cut it off, it is none of the edit's calls: no job she
+                // offers to save is built from it. What it let in is still known to have come in.
+                // It wrote no trace record (see `traced`), so it is judged by how it reads.
+                if (!this.isBeingWritten(signal)) {
+                  this.savedTasks.noteUnfiled({
+                    tool: toolName,
+                    args: params,
+                    ok: typeof result === "string" && !looksLikeFailedResult(result),
+                    asked: false,
+                    before: latchesBefore,
+                    after: this.currentLatchState(),
+                    notedOutside: this.outsideNotes > notesBefore,
+                    ...(toolName.startsWith("workflow:") && this.savedTaskRanOwnMachine
+                      ? { ownMachine: true }
+                      : {}),
+                  });
+                } else {
+                  const tracedNow =
+                    this.tracedCalls.length > tracedBefore
+                      ? this.tracedCalls[this.tracedCalls.length - 1]
+                      : undefined;
+                  this.savedTasks.record({
+                    tool: toolName,
+                    args: params,
+                    // Only `guarded()` tools write a trace record. A call with none (a
+                    // `workflow:` run) is judged by how its reply reads, not always failed.
+                    ok: tracedNow
+                      ? tracedNow.outcome === "done"
+                      : typeof result === "string" && !looksLikeFailedResult(result),
+                    asked: tracedNow?.asked === true,
+                    before: latchesBefore,
+                    after: this.currentLatchState(),
+                    notedOutside: this.outsideNotes > notesBefore,
+                    // Read for this call alone: calls run one at a time
+                    // (`maxParallelFunctionCalls: 1`), and the flag was cleared before it began.
+                    ...(toolName.startsWith("workflow:") && this.savedTaskRanOwnMachine
+                      ? { ownMachine: true }
+                      : {}),
+                  });
+                }
+                // A saved task or skill that ran did something, as an action tool does. These
+                // handlers write no trace record, so it is counted here, by how the reply reads:
+                // one that did not run ("Not run: ...", "That failed: ...") adds nothing.
+                // Only while its own answer is the one being written, as for a traced call.
+                if (
+                  (toolName.startsWith("workflow:") || toolName.startsWith("skill:")) &&
+                  typeof result === "string" &&
+                  !looksLikeFailedResult(result) &&
+                  this.isBeingWritten(signal)
+                ) {
+                  this.actionsRun += 1;
+                  // And it went through: a job "carry on" starts is told so, and does not redo it.
+                  // The record #183 adds above tells it already; only a call without one is noted
+                  // (a skill whose own steps wrote records still is: those are its steps, not it).
+                  if (!synthesized) {
+                    this.untracedRuns.push({
+                      tool: toolName,
+                      result: clipForTrace(withoutSecrets(result)),
+                      outcome: "done",
+                      after: this.tracedCalls.length,
+                    });
+                  }
+                }
+                if (stoppedUnderIt) {
+                  this.noteCutCall(toolName, signal, tracedBefore, untracedBefore, result);
                 }
                 collectPrivacySignalsFromValue(result, privacyBuckets, {
                   scanAppsInStrings: true,
@@ -3771,15 +5065,25 @@ export class Brain {
                     }
                   }
                 }
+                // Items this call noted are on his screen word for word (8B-3b): on a turn from a
+                // surface that draws the card, the model is told so after the tool's words, never
+                // before them ("That failed:" is read from the start). Only here, in what the model
+                // reads: every record above keeps the tool's own words.
+                const shownNote =
+                  message.showsCards === true &&
+                  this.isBeingWritten(signal) &&
+                  this.turnDetail.length > detailBefore
+                    ? `\n${DETAIL_SHOWN_NOTE}`
+                    : "";
                 if (activeLocality?.leavesMachine && typeof result === "string") {
-                  return scrubTextForCloud(
+                  return `${scrubTextForCloud(
                     result,
                     new Map(),
                     deps.environment.home,
                     deps.environment.userName,
-                  );
+                  )}${shownNote}`;
                 }
-                return result;
+                return typeof result === "string" ? `${result}${shownNote}` : result;
               },
             },
           ];
@@ -3828,12 +5132,12 @@ export class Brain {
         deps.engine.markSessionLocalOnly?.();
       }
       this.moodStream.hideToolMarkup = Object.keys(functions).length === 0;
-      const isQueuedBackgroundTask = turnTaskId.startsWith("queue:");
+      const isQueuedBackgroundTask = isQueueTaskId(turnTaskId);
       // S-1: Inject `[rapport]` strictly in per-turn user aside on local routes only (KV-safe,
       // never mutating the cached system prompt, never leaving this computer to cloud models).
       // When Cloud Cascade is enabled and the session has not yet read any local-only data,
       // skip `[rapport]` so clean turns remain eligible for cascade escalation.
-      // Queued background task jobs (`queue:*`) are non-conversational and skip `[rapport]`.
+      // Queued background task jobs (`queue`, `queue:*`) are non-conversational and skip `[rapport]`.
       const cascadeMayEscalate =
         deps.engine.getModelRouter?.()?.getCascadeConfig?.()?.enabled === true &&
         !this.sessionReadLocalOnly &&
@@ -3905,9 +5209,35 @@ export class Brain {
         });
       }
       // Lines from the ship itself, beside the message: the time, where Captain is, local rapport, vocal tone, and gated context pulse.
+      // A line for her, not for him: the router offered a task he saved, so she uses it. Not
+      // on the turn of a job "carry on" started for a task its list of what was done names:
+      // it ran already, and the line would have it run again.
+      const carriedTask = this.continuationOf(message) ? message.text : null;
+      const savedTaskAside =
+        !message.event && !activeLocality?.leavesMachine
+          ? this.savedTaskPicks
+              .filter((pick) => carriedTask === null || !alreadyDone(carriedTask, pick.toolName))
+              .map(
+                (pick) =>
+                  `He may mean the task he saved, "${pick.name}" (tool ${pick.toolName}). Use it rather than redoing the steps.`,
+              )
+              .join("\n")
+          : "";
+      // A part self-repair fixed, said once, on his own message only: an event, a correction,
+      // a queued job's turn or a turn off this machine leaves it waiting for his next.
+      const repairAside =
+        ownTurn && !isQueuedBackgroundTask && !activeLocality?.leavesMachine
+          ? this.takeRepairAside()
+          : null;
+      this.repairAsideTaken = repairAside;
       const aside = [
         this.clock.next(deps.lab?.now?.()),
         onScreen,
+        savedTaskAside,
+        repairAside,
+        message.overReadOut === true
+          ? replaceInternalCaptain(READ_OUT_HEARD_BACK, deps.config.value.character.userAddress)
+          : null,
         rapportAside,
         toneAside,
         contextPulseAside?.text ?? null,
@@ -3920,7 +5250,24 @@ export class Brain {
       const form = message.event
         ? ""
         : `\n\n${formLine(message.spoken, characterOverride, promptTier)}`;
-      const rawPrompt = `${mark}${effectiveMessageText}${aside ? `\n\n${aside}` : ""}${notes?.text ?? ""}${form}`;
+      // Beside his words, never in them: her notes on the answer he cut in on, by this route's rules.
+      const record = interrupted
+        ? buildInterruptionRecord({
+            ...interrupted,
+            offMachine: activeLocality?.leavesMachine === true,
+          })
+        : "";
+      // His marks (8A), after his words and in this model call only: once it settles, the
+      // conversation keeps the stub in their place (below, in `promptRun`'s `finally`). A model
+      // off this PC gets the line saying they stay here instead (R64).
+      const turnMarks = this.turnMarks;
+      const marked =
+        turnMarks === null
+          ? ""
+          : this.turnMarksSent
+            ? markedPromptPart(turnMarks.block)
+            : marksKeptOffPart(turnMarks.block);
+      const rawPrompt = `${mark}${effectiveMessageText}${marked}${aside ? `\n\n${aside}` : ""}${record}${notes?.text ?? ""}${form}`;
       const prompt = activeLocality?.leavesMachine
         ? scrubTextForCloud(rawPrompt, new Map(), deps.environment.home, deps.environment.userName)
         : rawPrompt;
@@ -3931,6 +5278,12 @@ export class Brain {
           ctx.provider ?? toProviderKind(activeLocality?.provider);
         const targetLeavesMachine =
           targetLocality !== "local-gguf" && targetLocality !== "local-loopback";
+        // His marks (8A) never go to a model off this PC (R64): from the first step to one, or to
+        // one whose place is not known, this step and every later one has the line in their place.
+        // A turn whose call here carried them is refused such a step instead (R67, below).
+        const stepOffPc = !onThisPc(ctx.locality ?? activeLocality?.scope);
+        if (turnMarks !== null && stepOffPc && !this.turnMarksSent) keepMarksOff();
+        const marksOff = turnMarks !== null && marksKept.off ? withMarksKeptOff : null;
         const effectiveSystem =
           targetLeavesMachine && !activeLocality?.leavesMachine
             ? this.instructions({
@@ -3974,9 +5327,13 @@ export class Brain {
           }
         }
         try {
+          if (stepOffPc && this.marksKeptHere.has(signal)) this.keepTurnOnThisPc(signal);
           await assertOffMachineStepAllowed(
             { provider: targetProvider, locality: targetLocality },
-            [effectiveSystem, ctx.messages],
+            [
+              effectiveSystem,
+              marksOff ? scrubJsonValueStrings(ctx.messages, marksOff) : ctx.messages,
+            ],
           );
           // Consent is per model: one given for the route the turn started on does not
           // carry it on to a different model it escalates to. It is looked at again at every
@@ -4027,7 +5384,10 @@ export class Brain {
           }
         }
         if (!targetLeavesMachine) {
-          return injectedLedgerDirective ? { systemPrompt: stepSystem } : {};
+          return {
+            ...(injectedLedgerDirective ? { systemPrompt: stepSystem } : {}),
+            ...(marksOff ? { scrubText: marksOff } : {}),
+          };
         }
         // Allowed and consented: this step's prompt now goes, its attempt written first (if
         // that cannot be written, nothing goes).
@@ -4053,7 +5413,12 @@ export class Brain {
           going.sent = true;
         }
         const scrub = (text: string): string =>
-          scrubTextForCloud(text, new Map(), deps.environment.home, deps.environment.userName);
+          scrubTextForCloud(
+            marksOff ? marksOff(text) : text,
+            new Map(),
+            deps.environment.home,
+            deps.environment.userName,
+          );
         return {
           systemPrompt: scrub(stepSystem),
           scrubText: scrub,
@@ -4082,6 +5447,14 @@ export class Brain {
       const promptController = new AbortController();
       if (signal.aborted) promptController.abort();
       else signal.addEventListener("abort", () => promptController.abort(), { once: true });
+      // A call past the budget that comes after the decline ends the prompt, never the turn:
+      // what she has said so far stays, and she answers once more, with no tools.
+      const budget = this.turnBudget;
+      const budgetStop = { ended: false };
+      const stopListener = budget?.onStop(() => {
+        budgetStop.ended = true;
+        promptController.abort();
+      });
       const promptBegan = Date.now();
       let receivedTextChunk = false;
       let receivedResponseChunk = false;
@@ -4113,7 +5486,7 @@ export class Brain {
       const hasAnchoredPushback =
         !isNonCorrectionEvent &&
         this.evidenceStancePolicy.listActiveAnchors().length > 0 &&
-        classifyUserPushback(this.currentTurnOwnerText || effectiveMessageText).isPushback;
+        classifyUserPushback(this.requestOwnWords || effectiveMessageText).isPushback;
       if (
         !isNonCorrectionEvent &&
         (strictCfg.enabled || message.correction === true || hasAnchoredPushback)
@@ -4165,6 +5538,7 @@ export class Brain {
         },
         ...({
           beforeModelStep,
+          ...(budget ? { turnTimeBudget: budget } : {}),
           onPromptProgress: waiting.progress,
           ...(wantsConformalCapture ? { logprobs: true, topLogprobs: 10 } : {}),
           onStepTelemetry: (telemetry: ManagedLlamaStepTelemetry) => {
@@ -4211,7 +5585,12 @@ export class Brain {
           this.moodStream.push(cleanChunk);
         },
       });
-      const rawPromptReturn: unknown = await promptRun;
+      const rawPromptReturn: unknown = await promptRun.finally(() => {
+        stopListener?.();
+        // However it settled (an answer, a failure, a stop), his marks were for that call only:
+        // before anything saves the conversation or reads it for the archive, journal or trace.
+        if (this.turnMarks !== null) this.leaveMarksStub(this.turnMarks.stub);
+      });
       const foldTail = foldStripper.flush();
       if (foldTail) {
         if (!this.moodStream.isHoldingForVerification() && !this.moodStream.isSentenceGateArmed()) {
@@ -4225,6 +5604,10 @@ export class Brain {
         foldStripper.hadFoldedBranch ||
         (typeof rawPromptReturn === "string" && containsFoldedBranchMarkup(rawPromptReturn));
       const promptWallMs = Date.now() - promptBegan;
+      // Her own brain answered: a turn error self-repair kept from before is stale now.
+      if (!signal.aborted && offMachine.first === null && offMachine.call === null) {
+        this.toRepairs((sink) => sink.turnOk());
+      }
       this.lastStepTelemetries = [...stepTelemetries];
       // P0-1 & P0-2: Build cryptographically hashed tool receipts (including dryRun status)
       // and run OutcomeLedger + evidence-matched CpuSpanVerifier + Conformal Abstention
@@ -4379,7 +5762,7 @@ export class Brain {
               candidateText = specPreCommit.sanitizedText;
             }
             const stanceEval = this.evidenceStancePolicy.evaluateReplyAgainstStance({
-              userMessage: this.currentTurnOwnerText || effectiveMessageText,
+              userMessage: this.requestOwnWords || effectiveMessageText,
               candidateReply: candidateText,
             });
             this.lastStanceEvaluation = stanceEval;
@@ -4442,6 +5825,11 @@ export class Brain {
             toolsDone: this.toolsDone,
             actionsRun: this.actionsRun,
             refused: this.turnRefused,
+            taskSaved: this.turnSavedTask,
+            repairAsked: this.turnRepairActed.size > 0,
+            repairActed: [...this.turnRepairActed],
+            repairDeclined: [...this.turnRepairDeclined],
+            answeredSaveOffer: offerSaveTask,
             handsOff: deps.config.value.handsOff,
             hadNotes: notes !== null,
             onScreen,
@@ -4537,40 +5925,70 @@ export class Brain {
           deps.emit({ type: "caution", message: decision.cautionNotice });
         }
       }
+      const hasVisibleNonStreamReturn =
+        !receivedTextChunk &&
+        typeof rawPromptReturn === "string" &&
+        stripFoldedBranchMarkup(stripThinkingBlocks(rawPromptReturn))
+          .replace(/\[\[\s*[a-z]{3,14}\s*\]\]/gi, " ")
+          .trim().length > 0;
+      // Out of time: a stopped prompt, or a declined call answered with nothing or with a
+      // claim follow-through would send her back over, gets one tool-free answer. It takes
+      // the place of the empty-reply retry and of that correction (carrying what it wanted
+      // said), so there is one more turn and not two.
+      const wrapUp =
+        !signal.aborted &&
+        !message.wrapUp &&
+        (budgetStop.ended ||
+          (budget?.isStopped() === true &&
+            ((!this.replyHasText && !hasVisibleNonStreamReturn) ||
+              followUps.some((followUp) => followUp.correction !== undefined))));
+      const foldedCorrections: string[] = [];
       for (const followUp of followUps) {
-        this.tracedChecks.push({ found: followUp.found, did: followUp.did });
+        this.tracedChecks.push({
+          found: followUp.found,
+          did: wrapUp && followUp.correction ? "wrap-up" : followUp.did,
+        });
         if (followUp.notice !== undefined) {
           deps.emit({ type: "caution", message: followUp.notice });
         }
-        if (followUp.correction) {
+        if (followUp.correction && wrapUp) {
+          // Its own text tells her to call a tool, and the wrap-up has none: fold a line
+          // that asks for no tool instead.
+          const line = WRAP_UP_LINES[followUp.found];
+          if (line !== undefined && !foldedCorrections.includes(line)) foldedCorrections.push(line);
+        } else if (followUp.correction && !signal.aborted) {
+          // Stopped while a hook was still deciding (a stop, or his edit now at the front of
+          // the line): no correction of what he cut off is run after it.
           // Part of the same message: it runs under the message's task (so stopping the task
           // drops it), and the message's ticket settles only once the correction is done.
           // It keeps the message's one-off model, consent and dry-run choice, so the
           // correction goes to the same model under the same terms as the reply it corrects.
-          this.backlog.unshift({
+          this.queueFollowUp({
             text: followUp.correction.text,
             spoken: message.spoken,
             event: true,
             correction: true,
-            ...(this.currentTurnOwnerText.trim().length > 0
-              ? { correctionSourceOwnerText: this.currentTurnOwnerText }
-              : {}),
             ...(followUp.correction.lookup ? { lookup: true } : {}),
             ...(followUp.correction.keep ? { keep: true } : {}),
-            ...(message.taskId !== undefined ? { taskId: message.taskId } : {}),
-            ...(message.ticket ? { ticket: message.ticket } : {}),
-            ...(message.modelOverride ? { modelOverride: message.modelOverride } : {}),
-            ...(message.cloudConsent !== undefined ? { cloudConsent: message.cloudConsent } : {}),
-            // The consent covers the model it was given for, in the correction as in the reply.
-            ...(message.cloudConsentTarget !== undefined
-              ? { cloudConsentTarget: message.cloudConsentTarget }
-              : {}),
-            ...(message.allowHistoryTransfer !== undefined
-              ? { allowHistoryTransfer: message.allowHistoryTransfer }
-              : {}),
-            ...(message.dryRun !== undefined ? { dryRun: message.dryRun } : {}),
+            ...keptForFollowUp(message),
           });
         }
+      }
+      if (wrapUp) {
+        this.queueFollowUp({
+          text: [...foldedCorrections, BUDGET_WRAP_UP_PROMPT].join("\n\n"),
+          spoken: message.spoken,
+          event: true,
+          correction: true,
+          wrapUp: true,
+          // A folded keep correction keeps its standing: the same "Saved to your notes" said
+          // again in the wrap-up, which has no tools, then gets the notice. Not from
+          // `message.keep`: a second go that did call remember may say so truly here.
+          ...(followUps.some((followUp) => followUp.correction?.keep === true)
+            ? { keep: true }
+            : {}),
+          ...keptForFollowUp(message),
+        });
       }
       if (
         !signal.aborted &&
@@ -4611,13 +6029,8 @@ export class Brain {
       // P4-1 (3): Bounded 1-shot empty-reply & `<folded_branch>` anti-echo recovery for normal
       // user turns (fixes empty outputs after thinking budget exhaustion, post-tool empty
       // completions, or echoed `<folded_branch>` markup without infinite retry loops).
-      const hasVisibleNonStreamReturn =
-        !receivedTextChunk &&
-        typeof rawPromptReturn === "string" &&
-        stripFoldedBranchMarkup(stripThinkingBlocks(rawPromptReturn))
-          .replace(/\[\[\s*[a-z]{3,14}\s*\]\]/gi, " ")
-          .trim().length > 0;
       const willQueueEmptyOrFoldRetry =
+        !wrapUp &&
         !signal.aborted &&
         !message.event &&
         !message.correction &&
@@ -4642,7 +6055,8 @@ export class Brain {
         // Keep Captain's original user message intact when queuing the bounded 1-shot retry so the
         // retry can still see what Captain asked; drop trailing orphaned user/retry turns only when
         // NOT queuing a retry (e.g. fail-safe fallback on `emptyRetry` to avoid history pollution).
-        if (!willQueueEmptyOrFoldRetry && !this.replyHasText && this.toolsDone === 0) {
+        // The wrap-up of a turn out of time is such a retry too: it answers what he asked.
+        if (!willQueueEmptyOrFoldRetry && !wrapUp && !this.replyHasText && this.toolsDone === 0) {
           while (cleaned.length > 0 && cleaned.at(-1)?.type === "user") {
             cleaned.pop();
           }
@@ -4675,24 +6089,14 @@ export class Brain {
           deps.config.value.character.userAddress,
         );
         falseClaim = true;
-        this.backlog.unshift({
+        this.queueFollowUp({
           text: recoveryText,
           spoken: message.spoken,
           event: true,
           correction: true,
           emptyRetry: true,
           emptyRetryHadTools: this.toolsDone > 0,
-          ...(message.taskId !== undefined ? { taskId: message.taskId } : {}),
-          ...(message.ticket ? { ticket: message.ticket } : {}),
-          ...(message.modelOverride ? { modelOverride: message.modelOverride } : {}),
-          ...(message.cloudConsent !== undefined ? { cloudConsent: message.cloudConsent } : {}),
-          ...(message.cloudConsentTarget !== undefined
-            ? { cloudConsentTarget: message.cloudConsentTarget }
-            : {}),
-          ...(message.allowHistoryTransfer !== undefined
-            ? { allowHistoryTransfer: message.allowHistoryTransfer }
-            : {}),
-          ...(message.dryRun !== undefined ? { dryRun: message.dryRun } : {}),
+          ...keptForFollowUp(message),
         });
       }
       // Bounded multi-segment auto-continuation: when a productive, non-spoken multi-step
@@ -4707,6 +6111,7 @@ export class Brain {
           (waiting) => waiting.ticket !== undefined && waiting.ticket === message.ticket,
         );
       if (
+        !budget?.isStopped() &&
         shouldAutoContinueStepLimitedTurn({
           aborted: signal.aborted,
           spoken: message.spoken,
@@ -4732,25 +6137,56 @@ export class Brain {
           type: "activity",
           label: `Continuing multi-step work (segment ${nextIndex + 1}/${maxAutoContinuations + 1})`,
         });
-        this.backlog.unshift({
+        this.queueFollowUp({
           text: STEP_LIMIT_CONTINUATION_PROMPT,
           spoken: false,
           event: true,
           correction: true,
           continuation: true,
           continuationIndex: nextIndex,
-          ...(message.taskId !== undefined ? { taskId: message.taskId } : {}),
-          ...(message.ticket ? { ticket: message.ticket } : {}),
-          ...(message.modelOverride ? { modelOverride: message.modelOverride } : {}),
-          ...(message.cloudConsent !== undefined ? { cloudConsent: message.cloudConsent } : {}),
-          ...(message.cloudConsentTarget !== undefined
-            ? { cloudConsentTarget: message.cloudConsentTarget }
-            : {}),
-          ...(message.allowHistoryTransfer !== undefined
-            ? { allowHistoryTransfer: message.allowHistoryTransfer }
-            : {}),
-          ...(message.dryRun !== undefined ? { dryRun: message.dryRun } : {}),
+          ...keptForFollowUp(message),
         });
+      }
+      // After every check of this reply is settled, so the offer is never read as a claim.
+      if (
+        !signal.aborted &&
+        !turnDryRun &&
+        !message.event &&
+        !isQueuedBackgroundTask && // a queued job's turn is no conversation with him
+        !this.turnBudget?.isStopped() && // a turn stopped by its time budget did not finish the job
+        !message.correction &&
+        !message.emptyRetry &&
+        !falseClaim &&
+        !followUps.some((followUp) => followUp.correction !== undefined) &&
+        !this.backlog.some((waiting) => waiting.correction === true)
+      ) {
+        // A latch can turn on outside any call, after the journal's last record.
+        this.savedTasks.noteLatches(this.currentLatchState());
+        if (shouldOfferSave(this.savedTasks)) {
+          const line = `\n\n${saveOfferLine(deps.config.value.language)}`;
+          this.replyHasText = true;
+          this.replyText += line;
+          deps.emit({ type: "text", delta: line });
+          // The model's own record of the conversation gets it too, so that when he answers
+          // "yes" she knows what she asked, and the saved conversation carries it.
+          try {
+            const history = deps.engine.getHistory();
+            const last = history.at(-1);
+            if (last?.type === "model") {
+              const parts = last.response;
+              const tail = parts.at(-1);
+              const response =
+                typeof tail === "string"
+                  ? [...parts.slice(0, -1), `${tail}${line}`]
+                  : [...parts, line.trimStart()];
+              deps.engine.setHistory([...history.slice(0, -1), { ...last, response }]);
+            }
+          } catch (error) {
+            console.warn("[brain] could not put the offer into the conversation:", error);
+          }
+          this.savedTasks.markOffered();
+          this.saveOfferPending = true;
+        }
       }
       // What this reply used stays on offer for the next few, and so does what was
       // picked out for it: "and the other one?" names nothing.
@@ -5115,7 +6551,10 @@ export class Brain {
         // Its entry is the turn's own `model_call` above.
         if (offMachine.first) offMachine.first.settled = true;
       }
+      this.settleHoldAtAnswerEnd();
       if (!signal.aborted && deps.onTrace) {
+        const budget = this.turnBudget;
+        const budgetStoppedAt = budget?.stoppedAt() ?? null;
         const withheld = this.turnReadUnsaved;
         const toolsMs = this.tracedCalls.reduce((sum, call) => sum + call.ms, 0);
         const llmMs = Math.max(0, promptWallMs - toolsMs);
@@ -5134,7 +6573,15 @@ export class Brain {
             at: new Date(traceBegan).toISOString(),
             kind: message.correction ? "again" : message.event ? "ship" : "user",
             away: this.turnAway,
-            said: withoutSecrets(effectiveMessageText).slice(0, 4000),
+            // His words, and only that he asked with his marks (8A), never their text.
+            said: withoutSecrets(
+              this.turnMarks === null
+                ? effectiveMessageText
+                : `${effectiveMessageText}\n${this.turnMarks.stub}`,
+            ).slice(0, 4000),
+            ...(message.heardRaw !== undefined
+              ? { heardRaw: withoutSecrets(message.heardRaw).slice(0, 4000) }
+              : {}),
             spoken: message.spoken === true,
             brain: brainLabel,
             offered: this.offeredNow,
@@ -5179,11 +6626,33 @@ export class Brain {
             provider: traceProvider,
             modelId: traceModelId,
             costUsd: turnCostUsd,
+            ...(budget && budgetStoppedAt !== null
+              ? {
+                  budget: {
+                    kind: budget.kind,
+                    limitMs: budget.limitMs,
+                    usedMs: budget.usedMs(),
+                    stoppedAt: budgetStoppedAt,
+                    notStarted: [...budget.notStarted()],
+                  },
+                }
+              : {}),
+            ...(this.segmentHolds.length > 0 ? { holds: [...this.segmentHolds] } : {}),
+            ...(message.interruption ? { afterInterruption: true as const } : {}),
           });
         } catch (error) {
           console.warn("[brain] the record of that reply could not be kept:", error);
         }
       }
+      // Judged as each turn ends, the offer's own turn last: once anything from outside was
+      // read, what a call said may hold it, so only the tool is named.
+      const withheldFromJob = this.turnReadUnsaved || readFromOutside(this.taintSnapshot());
+      this.turnAsk?.done.push(
+        ...callsInOrder(this.tracedCalls, this.untracedRuns)
+          .filter((call) => call.outcome === "done" || call.outcome === "failed")
+          .map((call) => doneLine(call, withheldFromJob)),
+      );
+      this.offerToCarryOn(signal, wrapUp);
     } catch (error) {
       turnFailure = error;
       // Before its error is shown.
@@ -5204,12 +6673,20 @@ export class Brain {
             ? new Error(paramGuardTrippedReason)
             : error;
         deps.emit({ type: "error", message: plainTurnError(surfacedError) });
+        // Her own brain failing, by its fixed class: a turn sent off this machine is not hers.
+        if (offMachine.first === null && offMachine.call === null && mayBeHerBrain(error)) {
+          this.repairHint({ kind: "turn-error", errorClass: classifyError(error) });
+        }
       }
     } finally {
       this.stillThinkingNote?.end();
       this.stillThinkingNote = null;
+      // Again, for a prompt that threw before its own `finally` was attached: the turn's save
+      // (in `finishReply`, below) never sees his marks.
+      if (this.turnMarks !== null) this.leaveMarksStub(this.turnMarks.stub);
+      this.turnMarks = null;
+      this.turnMarksSent = false;
       this.currentTurnMessageText = "";
-      this.currentTurnOwnerText = "";
       this.currentTurnIsEvent = false;
       this.conformalEvaluatedInTurn = false;
       this.turnEphemeralToolOutputs.length = 0;
@@ -5238,6 +6715,7 @@ export class Brain {
       if (untold && !message.retold && !this.disposed)
         this.backlog.unshift({ ...message, retold: true });
       this.abort = null;
+      this.resetPresenceTurn();
       this.turnConsent = null;
       this.denyAllPending();
       if (turnDryRun && historyBeforeDryRun !== null) {
@@ -5246,6 +6724,13 @@ export class Brain {
         } catch {
           // ignore if engine disposed
         }
+      }
+      // What he said in a dry run the conversation does not keep is not kept as his words either.
+      if (turnDryRun && ownWordsEntry !== null) {
+        const dryRunWords = ownWordsEntry;
+        this.ownerWordsThisConversation = this.ownerWordsThisConversation.filter(
+          (entry) => entry !== dryRunWords,
+        );
       }
       // What notifications said was for this reply only. Once it is given, the list and
       // her own retelling of it are taken out of the conversation she holds in mind as
@@ -5279,8 +6764,113 @@ export class Brain {
         message.omniAudio = undefined;
       }
       this.turnDryRun = false;
+      // A safety net for an answer that ended before its trace was written.
+      this.settleHoldAtAnswerEnd();
+      this.currentMessage = null;
+      // Before the next message can start: the rest of what she said is let out first.
+      this.moodStream.flush();
+      // After that: what was let out counts as said.
+      this.keepUnsaidRepairAside(signal.aborted);
+      this.noteSegmentForEdit();
+      // Her words are all out by now, the held ones checked first: the card goes under them.
+      this.sendDetail(replyId, !signal.aborted && turnFailure === null);
       this.finishReply(turnDryRun);
     }
+  }
+
+  /**
+   * His marks for this turn (8A), re-checked; as held when the re-check takes longer than
+   * `marksWaitMs`; null with none, from a source that fails (even at once), or once the turn is
+   * stopped, which ends the wait at once. What the re-check answers after that changes nothing:
+   * the turn keeps what it took. The lines logged say nothing of the marks.
+   */
+  private async marksForThisTurn(
+    marksFor: () => Promise<MarkedTurn | null>,
+    signal: AbortSignal,
+  ): Promise<MarkedTurn | null> {
+    type Outcome = { marks: MarkedTurn | null } | "failed" | "slow" | "stopped";
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let onAbort: (() => void) | undefined;
+    const outcome = await new Promise<Outcome>((resolve) => {
+      if (signal.aborted) {
+        resolve("stopped");
+        return;
+      }
+      onAbort = () => resolve("stopped");
+      signal.addEventListener("abort", onAbort, { once: true });
+      timer = setTimeout(() => resolve("slow"), this.deps.marksWaitMs ?? MARKS_WAIT_MS);
+      // Only the first to come counts: a late answer or failure resolves nothing.
+      Promise.resolve()
+        .then(marksFor)
+        .then(
+          (marks): Outcome => ({ marks }),
+          (): Outcome => "failed",
+        )
+        .then(resolve, () => undefined);
+    });
+    clearTimeout(timer);
+    if (onAbort) signal.removeEventListener("abort", onAbort);
+    if (outcome === "stopped") return null;
+    if (typeof outcome === "object") return outcome.marks;
+    if (outcome === "slow") {
+      console.warn("[brain] marks: refresh slow, sent as held");
+      try {
+        return this.deps.marksAsHeld?.() ?? null;
+      } catch {
+        // Told below, as any failing source is.
+      }
+    }
+    console.warn("[brain] marks: source failed");
+    return null;
+  }
+
+  /**
+   * The conversation keeps `stub` wherever it holds his marks (8A). Never throws: it runs in
+   * `finally` blocks, and `saveHistory` stubs them again before anything is written.
+   */
+  private leaveMarksStub(stub: string): void {
+    try {
+      const history = this.deps.engine.getHistory();
+      const stubbed = historyWithMarksStubbed(history, stub);
+      if (stubbed !== history) this.deps.engine.setHistory(stubbed);
+    } catch {
+      console.warn("[brain] could not take his marks out of the conversation; the save will.");
+    }
+  }
+
+  /**
+   * The segment's one card (8B-3b): what its tools noted, at most five, errors first, under reply
+   * `reply` and before its `reply-end`. A segment that wrote nothing opens its reply for it. A
+   * stopped or failed segment's items go with it, as its held words do.
+   */
+  private sendDetail(reply: string, finished: boolean): void {
+    const noted = this.turnDetail;
+    this.turnDetail = [];
+    const followUps = this.segmentFollowUps;
+    this.segmentFollowUps = [];
+    if (!finished || noted.length === 0) return;
+    // A follow-up of this message is told after this segment, and the window logs the turn and
+    // the reader binds the card under the last segment's reply: the items go with it, to the one
+    // queued first (unshifted first, so told last), and its own segment sends them. Only one
+    // still waiting: one taken out of line since would take them nowhere.
+    const carrier = followUps.find((followUp) => this.backlog.includes(followUp));
+    if (carrier) {
+      carrier.detail = [...(carrier.detail ?? []), ...noted];
+      return;
+    }
+    const { items, more } = capDetail(noted);
+    // The segment's items have just left `turnDetail`: a reply opened for them alone says so itself.
+    this.openReply(cardHoldsError(noted));
+    this.deps.emit({ type: "detail", reply, items, more });
+  }
+
+  /** Puts a follow-up of this message at the front of the line, kept for this segment's card. */
+  private queueFollowUp(followUp: QueuedMessage): void {
+    // Queued while its segment runs: a held message's follow-ups are held too (R67, R68).
+    const hold = this.abort ? this.marksKeptHere.get(this.abort.signal) : undefined;
+    const queued: QueuedMessage = hold ? { ...followUp, marksHold: hold } : followUp;
+    this.backlog.unshift(queued);
+    this.segmentFollowUps.push(queued);
   }
 
   /** Routes `taskId`'s conversation to `override` for one turn; returns what ends that. */
@@ -5340,13 +6930,40 @@ export class Brain {
     }
   }
 
-  private openReply(): void {
+  /**
+   * `cardError`: the segment's card holds an error so far (G37), so the window plays no success
+   * nod as this reply opens. Read from the items noted before it opens; one noted later comes with
+   * the card. `marked` (8A, R66a): only when this segment's call on this PC carried his marks,
+   * never when they were kept off it (R64) nor on a held follow-up: each mark's label and shown
+   * place, and the evidence lines the call was given. Never a mark's text.
+   */
+  private openReply(cardError = cardHoldsError(this.turnDetail)): void {
     if (this.replyOpen) {
       return;
     }
     this.replyOpen = true;
     this.replyHasText = false;
-    this.deps.emit({ type: "reply-start" });
+    const carried = this.turnMarksSent ? this.turnMarks : null;
+    this.deps.emit({
+      type: "reply-start",
+      ...(cardError ? { cardError: true } : {}),
+      ...(carried === null
+        ? {}
+        : {
+            marked: {
+              marks: carried.shown.map(({ label, place }) => ({ label, place })),
+              evidence: carried.evidence.map(({ tag, text }) => ({ tag, text })),
+            },
+          }),
+    });
+  }
+
+  /** Text of the reply being written goes out, and is kept for the checks that read it. */
+  private replyDelta(delta: string): void {
+    this.replyHasText = true;
+    this.firstWordAt ??= Date.now();
+    this.replyText += delta;
+    this.deps.emit({ type: "text", delta });
   }
 
   private finishReply(skipPersist = false): void {
@@ -5404,7 +7021,14 @@ export class Brain {
           contextTokens: meter.size,
           // Her instructions and tools: what is held beyond the conversation itself.
           fixedTokens: Math.max(0, meter.held - historyTokens),
-          notesMark: [NOTES_MARK, FORM_MARK, RAPPORT_MARK, TONE_MARK, CONTEXT_PULSE_MARK],
+          notesMark: [
+            NOTES_MARK,
+            INTERRUPTION_MARK,
+            FORM_MARK,
+            RAPPORT_MARK,
+            TONE_MARK,
+            CONTEXT_PULSE_MARK,
+          ],
           fromTheShip: (text) => text.startsWith(EVENT_MARK),
           userAddress: this.deps.config.value.character.userAddress,
         },
@@ -5637,6 +7261,8 @@ export class Brain {
     const { learner, archive, config } = this.deps;
     // A reply that read out notifications is not kept word for word either.
     const readOut = this.turnReadUnsaved || this.turnReadLocalOnly;
+    // His marks (8A) are never kept: only that he asked with them.
+    const said = this.turnMarks === null ? message.text : `${message.text}\n${this.turnMarks.stub}`;
     if (archive && config.value.keepConversations && !message.event && !falseClaim && !readOut) {
       const anyTaint =
         this.readOutsideText ||
@@ -5645,7 +7271,7 @@ export class Brain {
         this.contextPulseTaint;
       void archive.add({
         at: new Date().toISOString(),
-        said: withoutSecrets(message.text),
+        said: withoutSecrets(said),
         reply: withoutSecrets(this.replyText),
         outside: this.readOutsideText,
         ...(anyTaint ? { tainted: true } : {}),
@@ -5664,7 +7290,7 @@ export class Brain {
     const learnerTainted = this.readOutsideText || this.audioTaint;
     learner.record({
       at: new Date().toISOString(),
-      said: message.correction ? "(the same request, now carried out)" : message.text,
+      said: message.correction ? "(the same request, now carried out)" : said,
       // Withhold the assistant reply whenever MCP schemas were offered (or outside/audio taint /
       // false claim) so background learning never seeds long-term memory from untrusted content.
       reply: learnerTainted || turnOfferedMcp || falseClaim ? null : this.replyText,
@@ -5709,6 +7335,16 @@ export class Brain {
           }
         : {}),
     };
+  }
+
+  /** The tasks he saved that are on offer, named as their `workflow:` tools are. */
+  private async savedTaskTools(): Promise<{ toolName: string; name: string }[]> {
+    const workflows = await this.resolveWorkflowRecorder()
+      ?.list()
+      .catch(() => []);
+    return (workflows ?? [])
+      .filter((wf) => isSavedTask(wf) && isOfferableWorkflow(wf))
+      .map((wf) => ({ toolName: `workflow:${wf.slug}`, name: wf.name }));
   }
 
   private resolveWorkflowRecorder(): WorkflowRecorder | undefined {
@@ -5821,14 +7457,21 @@ export class Brain {
             host.activity(`Running skill ${skill.name}`);
             try {
               const spec = converter.fromCompiledSkill(skill);
+              const stop = host.signal();
               const res = await fallbackRunner.execute(spec, input ?? {}, {
                 dryRun: Boolean(host.dryRun),
                 approveStep: makeApproveStep(skill.name),
                 policyContext: () => host.policy(),
                 onOutsideText: () => host.noteOutsideText(),
                 onVisualTaint: (seen) => host.noteVisualTaint?.(seen),
+                // His stop reaches it: no step starts after the turn is stopped.
+                ...(stop ? { signal: stop } : {}),
+                // Nor while he is talking over her: the next step waits for his words.
+                beforeStep: () => this.waitWhileHeld(stop),
               });
               if (!res.ok) {
+                if (res.cancelled === true)
+                  return describeStoppedRun(res.workflow ?? spec, input ?? {}, res);
                 return `That failed: ${res.reason ?? `Skill "${skill.slug}" failed.`}`;
               }
               return JSON.stringify(res);
@@ -5846,26 +7489,24 @@ export class Brain {
     if (wfRec && activeRunner) {
       const workflows = await wfRec.list();
       for (const wf of workflows) {
-        if (
-          wf.status !== "active" ||
-          wf.untrusted === true ||
-          wf.provenanceClass === "outside_tainted" ||
-          (wf.imported === true && !wf.ratifiedAt)
-        ) {
-          continue;
-        }
+        if (!isOfferableWorkflow(wf)) continue;
         const candidateKey = `workflow:${wf.slug}`;
         const toolKey = seen.has(candidateKey) ? `workflow:${wf.id}` : candidateKey;
         if (seen.has(toolKey)) continue;
         seen.add(toolKey);
-        const schemaObj =
-          wf.paramsSchema &&
-          typeof wf.paramsSchema === "object" &&
-          wf.paramsSchema["type"] === "object"
+        // Only a marker that still holds makes it "a task he saved" (see savedTasks.ts).
+        const savedTask = isSavedTask(wf);
+        const schemaObj = savedTask
+          ? savedTaskParamsSchema(wf)
+          : wf.paramsSchema &&
+              typeof wf.paramsSchema === "object" &&
+              wf.paramsSchema["type"] === "object"
             ? wf.paramsSchema
             : { type: "object", properties: {}, required: [] };
         const fn = defineChatSessionFunction({
-          description: wf.description || `Run workflow "${wf.name}"`,
+          description: savedTask
+            ? `A task he saved, "${wf.name}": ${withoutClosingPeriods(wf.description || wf.name)}. When he asks for this job again, call this instead of doing the steps yourself. It shows him what it will do and asks first.`
+            : wf.description || `Run workflow "${wf.name}"`,
           params: { type: "object", properties: {} },
           handler: async (input: Record<string, unknown>) => {
             host.ran(toolKey);
@@ -5873,7 +7514,40 @@ export class Brain {
             if (wf.imported === true || wf.provenanceClass === "imported") {
               host.noteOutsideText();
             }
+            // His stop reaches the run: no step starts after the turn is stopped.
+            const stop = host.signal();
             try {
+              if (savedTask) {
+                // A task he saved: look first, one OK, re-check, then run (see savedTaskRun.ts).
+                this.savedTaskRanOwnMachine = isOfferableWorkflow(wf);
+                const run = await runSavedTask(wf, input ?? {}, {
+                  runner: activeRunner,
+                  // A question waits for his words too: some open before any step runs.
+                  ask: async (request) => {
+                    await this.waitWhileHeld(stop);
+                    return stop?.aborted ? false : host.ask(request);
+                  },
+                  fallbackApprove: makeApproveStep(wf.name),
+                  policyContext: () => host.policy(),
+                  onOutsideText: () => host.noteOutsideText(),
+                  onVisualTaint: (seen) => host.noteVisualTaint?.(seen),
+                  onFailure: (failure) => {
+                    // A hint only, with no reason text; a repair never runs his task again.
+                    this.repairHint({ kind: "saved-task-failed" }, stop);
+                    this.deps.onSavedTaskFailure?.(failure);
+                  },
+                  dryRun: Boolean(host.dryRun),
+                  // The same condition under which her `ask` answers no at once.
+                  canAsk: () => !host.nobodyToAsk && !this.turnAway,
+                  load: (id) => wfRec.load(id),
+                  ...(stop ? { signal: stop } : {}),
+                  beforeStep: () => this.waitWhileHeld(stop),
+                });
+                if (!run.ran) return `Not run: ${run.reason}`;
+                if (!run.result.ok)
+                  return describeSavedTaskFailure(wf, input ?? {}, run.result, run.previews);
+                return describeSavedTaskRun(wf, run.result, run.previews);
+              }
               const res = await activeRunner.execute(wf.id, input ?? {}, {
                 dryRun: Boolean(host.dryRun),
                 approveStep: makeApproveStep(wf.name),
@@ -5881,8 +7555,13 @@ export class Brain {
                 onOutsideText: () => host.noteOutsideText(),
                 // A step that pictured the screen latches her too: its output comes back here.
                 onVisualTaint: (seen) => host.noteVisualTaint?.(seen),
+                ...(stop ? { signal: stop } : {}),
+                beforeStep: () => this.waitWhileHeld(stop),
               });
               if (!res.ok) {
+                // Stopped: say which steps ran, so she never says it all happened, or none of it.
+                if (res.cancelled === true)
+                  return describeStoppedRun(res.workflow ?? wf, input ?? {}, res);
                 return `That failed: ${res.reason ?? `Workflow "${wf.id}" failed.`}`;
               }
               return JSON.stringify(res);
@@ -5896,12 +7575,225 @@ export class Brain {
       }
     }
 
+    if (wfRec && activeRunner) {
+      const saveTask = createSaveTaskTool(host, {
+        journal: () => {
+          // A latch can turn on outside any tool call (audio taint while the turn is set up):
+          // account for it now, so a save cannot slip past on a journal that is a moment stale.
+          this.savedTasks.noteLatches(this.currentLatchState());
+          return this.savedTasks;
+        },
+        recorder: wfRec,
+        runner: activeRunner,
+        policyContext: () => host.policy(),
+        toolParams: (tool) => (builtInTools[tool] as { params?: unknown } | undefined)?.params,
+        // The same condition under which her `ask` answers no at once.
+        canAsk: () => !host.nobodyToAsk && !this.turnAway,
+      });
+      for (const [key, fn] of Object.entries(saveTask)) {
+        if (!seen.has(key)) entries.push([key, fn]);
+      }
+    }
+
     return Object.fromEntries(entries) as ChatSessionModelFunctions;
+  }
+
+  /** A new budget for a turn the user or the app started, or none when budgets are off. */
+  private freshTurnBudget(message: QueuedMessage): TurnBudget | null {
+    const { turnBudgets, budgetClock } = this.deps;
+    const kind = turnBudgets ? budgetKindOf(message) : null;
+    if (!turnBudgets || !kind) return null;
+    return createTurnBudget({ kind, limitMs: turnBudgets[kind], ...budgetClock });
+  }
+
+  /** The wall clock the offer to carry on is timed by: the budget's, so tests can hold it. */
+  private offerClock(): number {
+    return this.deps.budgetClock?.wallNow() ?? Date.now();
+  }
+
+  /** The name she goes by, as her instructions give it, for "Astra, carry on". */
+  private herName(): string {
+    return herShortName(this.deps.config.value.character);
+  }
+
+  /**
+   * At the end of the answer that closes a spoken or typed message her budget stopped, with
+   * calls it never started: a line offering to finish in the background, and the offer kept.
+   * That answer is the wrap-up when one runs; otherwise it is the stopped turn's own.
+   */
+  private offerToCarryOn(signal: AbortSignal, wrapUpQueued: boolean): void {
+    const budget = this.turnBudget;
+    const ask = this.turnAsk;
+    if (
+      signal.aborted ||
+      wrapUpQueued ||
+      // A preview did nothing for real, so there is nothing to carry on from.
+      this.turnDryRun ||
+      ask === null ||
+      // No words of his own: no job to name or carry on.
+      ask.words === "" ||
+      // Files are outside text, and "that page" means nothing without the pointer: a job could
+      // take neither along. What she was saying when he cut in is not needed, and does not count.
+      ask.keptOut ||
+      budget?.isStopped() !== true ||
+      (budget.kind !== "spoken" && budget.kind !== "typed") ||
+      budget.notStarted().length === 0 ||
+      // Nowhere to carry on: "carry on" could only fail.
+      this.deps.continueInBackground?.ready() !== true
+    ) {
+      return;
+    }
+    this.openReply();
+    // Past the mood stream, which was flushed with her words and would trim the break: the
+    // line is a paragraph of its own, as text after a tool call is.
+    this.replyDelta(`${this.replyHasText ? "\n\n" : ""}${BUDGET_OFFER_LINE}`);
+    this.pendingOffer = {
+      words: ask.words,
+      done: ask.done.join("\n"),
+      endedAt: this.offerClock(),
+      taint: this.taintSnapshot(),
+      after: this.sent,
+    };
+  }
+
+  /**
+   * His next message of his own after her offer: "carry on" within the lapse starts the
+   * background job and is answered here (true); anything else drops the offer and goes on as
+   * usual. A message he sent before she offered (it waited in line) cannot have answered it,
+   * so it is put to her as usual too. Events, messages from another device, background
+   * jobs' turns and words heard over her read-out leave it alone.
+   */
+  private async takeUpOffer(message: QueuedMessage, dryRun: boolean): Promise<boolean> {
+    if (
+      message.event ||
+      message.correction ||
+      message.away ||
+      isQueuedTurn(message) ||
+      message.overReadOut === true
+    ) {
+      return false;
+    }
+    const offer = this.pendingOffer;
+    this.pendingOffer = null;
+    if (
+      offer === null ||
+      // Sent before she offered, and waiting in line since: not an answer to it.
+      (message.seq ?? 0) <= offer.after ||
+      // A preview does nothing for real, and a job in the background would.
+      dryRun ||
+      this.offerClock() - offer.endedAt > OFFER_LAPSE_MS ||
+      // His words alone: cutting in on the offer line, or pointing as he says "do it", adds text.
+      !matchesCarryOn(ownerWordsOf(wordsForRawChecks(message.text, message)), this.herName()) ||
+      // Files sent with it are for her to read: the job would go on without them.
+      carriesFiles(wordsForRawChecks(message.text, message))
+    ) {
+      return false;
+    }
+    // What his turn had read when she offered, and anything read since.
+    const taint = mergeTaint(offer.taint, this.taintSnapshot());
+    const title = carryOnTitle(offer.words);
+    const job: { id: string | null; settled: boolean } = { id: null, settled: false };
+    const onSettled = (outcome: CarryOnSettled): void => {
+      job.settled = true;
+      if (job.id !== null) this.continuations.delete(job.id);
+      this.reportContinuation(title, taint, outcome);
+    };
+    let started: { id: string; title: string } | null = null;
+    try {
+      started =
+        (await this.deps.continueInBackground?.start(
+          {
+            words: offer.words,
+            task: `${offer.words}${ALREADY_DONE}${offer.done}\n\nCarry on from there. Do not redo a change that already went through.`,
+          },
+          onSettled,
+        )) ?? null;
+    } catch (error) {
+      console.warn("[brain] could not start the background job:", error);
+    }
+    if (started !== null) {
+      job.id = started.id;
+      // A job that has already ended needs nothing kept for its turn.
+      if (!job.settled) {
+        this.continuations.set(started.id, { ownerWords: offer.words, taint });
+      }
+    }
+    this.openReply();
+    this.moodStream.push(started !== null ? CARRY_ON_CONFIRMATION : CARRY_ON_FAILED);
+    this.moodStream.flush();
+    return true;
+  }
+
+  /**
+   * The turn of a background job "carry on" started is held to what his turn had read (a new
+   * conversation since cleared that from this one), and carries his words.
+   */
+  private carryOverContinuation(message: QueuedMessage): void {
+    const carried = this.continuationOf(message);
+    if (!carried) return;
+    this.latchTaint(carried.taint);
+    message.ownerWords = carried.ownerWords;
+  }
+
+  /** What is kept for the turn of a background job "carry on" started, when this is one. */
+  private continuationOf(
+    message: QueuedMessage,
+  ): { ownerWords: string; taint: TaintSnapshot } | undefined {
+    const jobId = queueJobIdOf(message.taskId);
+    return jobId === undefined ? undefined : this.continuations.get(jobId);
+  }
+
+  /**
+   * A background job he typed himself is about to run (the daemon says so, from how it was
+   * queued): its words count as his in its turns, corrections included, until `forgetJobWords`.
+   * Nothing a message carries can do this.
+   */
+  noteJobWords(jobId: string, task: string): void {
+    const words = ownerWordsOf(task);
+    if (words.length > 0) this.jobWords.set(jobId, words);
+  }
+
+  /** The job has ended, however it ended: its words count for nothing from now on. */
+  forgetJobWords(jobId: string): void {
+    this.jobWords.delete(jobId);
+  }
+
+  /** His words in a background job's turn: what "carry on" kept, else a job he typed; else none. */
+  private queuedWordsOf(message: QueuedMessage): string {
+    const jobId = queueJobIdOf(message.taskId);
+    if (jobId === undefined) return "";
+    return this.continuationOf(message)?.ownerWords ?? this.jobWords.get(jobId) ?? "";
+  }
+
+  /** A job "carry on" started has ended: she is told how a finished or failed one went. */
+  private reportContinuation(title: string, taint: TaintSnapshot, outcome: CarryOnSettled): void {
+    if (outcome.status === "cancelled") return;
+    const report =
+      outcome.status === "done"
+        ? `The background job "${title}" is finished. What it found: ${outcome.output || "nothing was said"}`
+        : `The background job "${title}" failed: ${outcome.error || "no reason was given"}`;
+    // Anything from outside his turn read, as for what was done, may be in what the job says.
+    this.announce(cutWhole(report.replace(/\s+/g, " ").trim(), 300), {
+      outsideText: outcome.readOutsideText || readFromOutside(taint),
+    });
+  }
+
+  /**
+   * Whether the answer begun under `turn` is still the one being written. A call that outlives
+   * its answer, cut off by his edit and back during the edit's turn, belongs to neither (8B-1):
+   * it goes in no trace and counts for no turn. Its taint still stands. `turn` is undefined only
+   * for a host built outside a turn, and hosts are built only inside `runTurn`.
+   */
+  private isBeingWritten(turn: AbortSignal | undefined): boolean {
+    return turn === undefined || this.abort?.signal === turn;
   }
 
   private toolHost(maxToolSteps?: number): ToolHost {
     const { deps } = this;
+    // The stop of the turn this host serves: a call outliving that turn tells self-repair nothing.
+    const turnStop = this.abort?.signal;
     const mcp = deps.mcp;
+    const buildWatch = deps.ship?.buildWatch;
     // The reply a tool's step was shown in, until its end is sent. An end goes only to a step
     // shown, and only while that reply is still the one running: a tool left running when its
     // reply was stopped must not mark a step of the next reply.
@@ -5955,8 +7847,18 @@ export class Brain {
             }
           : {}),
         machines: deps.fleet ? () => deps.fleet?.machines() ?? [] : undefined,
+        // Whether a build watch needs the user's yes is known only from the project it finds.
+        ...(buildWatch ? { buildWatchPreview: (input: unknown) => buildWatch.preview(input) } : {}),
         taskId: this.activeTaskId,
         principal: this.principal,
+        ownTurnWords: this.requestOwnWords,
+        repairPart: (part: string | null) =>
+          this.toRepairs((sink) => {
+            const found =
+              sink.control === undefined ? undefined : findPart(sink.control.parts(), part);
+            if (sink.control === undefined || found === undefined) return null;
+            return { key: found.key, names: found.names, refused: sink.control.refuses(found.key) };
+          }),
         ...(this.capabilityGrants ? { capabilityGrants: this.capabilityGrants } : {}),
         ...(deps.weatherAllowedPlaces
           ? { weatherAllowedPlaces: deps.weatherAllowedPlaces() }
@@ -5998,7 +7900,9 @@ export class Brain {
       turnEvidenceText: () =>
         this.buildTurnEvidenceText(this.currentTurnMessageText, { forMemoryWrite: true }),
       turnOwnerText: () => this.turnOwnerWords(),
-      currentOwnerMessage: () => this.currentTurnOwnerText,
+      // His own words of this request: "" for an event, a queued job's task or a turn heard over
+      // her read-out (next's `requestOwnWords`; main keeps them as `currentTurnOwnerText`).
+      currentOwnerMessage: () => this.requestOwnWords,
       now: () => deps.lab?.now?.() ?? new Date(),
       ...(deps.postActionHealthProbes
         ? {
@@ -6046,6 +7950,7 @@ export class Brain {
         : {}),
       learnAddresses: (urls) => urls.forEach((url) => this.learnAddress(url)),
       noteOutsideText: () => {
+        this.outsideNotes += 1;
         this.readOutsideText = true;
         this.nonPulseOutsideText = true;
         this.lanOwnerHandoffBlocked = true;
@@ -6053,9 +7958,17 @@ export class Brain {
         this.noteOutsideTextInActiveCall = true;
         this.shadowIfc.recordTaintSignal("outside_text", "public");
       },
+      // For the card under her reply (8B-3b): copies, so what the tool keeps can't change them.
+      // It latches nothing: a tool that read outside text calls `noteOutsideText` as well. Items
+      // from a call outliving its answer belong to none (8B-1), as in `traced`.
+      noteDetail: (items) => {
+        if (!this.isBeingWritten(turnStop)) return;
+        for (const item of items) this.turnDetail.push({ ...item });
+      },
       // Every tool that pictures the screen (looking, finding words to click, grounding a
       // click, a workflow step that does either) latches here, through `noteScreenSeen`.
       noteVisualTaint: (seen) => {
+        this.outsideNotes += 1;
         this.readOutsideText = true;
         this.visualTaint = { source: seen.app ?? seen.source };
         this.lanOwnerHandoffBlocked = true;
@@ -6072,7 +7985,10 @@ export class Brain {
         this.lanOwnerHandoffBlocked = true;
         for (const source of sources ?? []) {
           this.sessionLocalOnlySources.add(source);
-          if (/(?:audio|listen)/i.test(source)) this.audioTaint = true;
+          if (/(?:audio|listen)/i.test(source)) {
+            this.outsideNotes += 1;
+            this.audioTaint = true;
+          }
         }
         deps.engine.markSessionLocalOnly?.();
       },
@@ -6094,6 +8010,8 @@ export class Brain {
         if (keep && own !== null) this.allowedForChat.add(own);
       },
       signal: () => this.abort?.signal,
+      waitWhileHeld: (signal) => this.waitWhileHeld(signal),
+      wasSpokenOver: (request) => this.spokenOver.has(request),
       ran: (toolName) => {
         // What it returns stays on this computer (a memory, a notification, an agenda entry):
         // from now on every turn of this conversation stays on this machine, whatever model
@@ -6115,8 +8033,9 @@ export class Brain {
           deps.engine.markSessionLocalOnly?.();
         }
         if (
-          ACTION_TOOLS.has(toolName) ||
-          (toolName.startsWith("mcp:") && !deps.mcp?.isReadOnlyTool(toolName))
+          this.isBeingWritten(turnStop) &&
+          (ACTION_TOOLS.has(toolName) ||
+            (toolName.startsWith("mcp:") && !deps.mcp?.isReadOnlyTool(toolName)))
         ) {
           this.actionsRun += 1;
         }
@@ -6157,18 +8076,41 @@ export class Brain {
             // IFC recording must never disrupt tool tracing.
           }
         }
-        this.tracedCalls.push({
-          ...call,
-          // Secrets are taken out of the whole text first, then it is cut short: cut
-          // first, and a secret that straddles the cut would keep its beginning.
-          input: clipForTrace(withoutSecrets(call.input)),
-          // What is never written down is not written here either.
-          result: NEVER_SAVED.has(call.tool) ? "" : clipForTrace(withoutSecrets(call.result)),
-          ...(call.gateReason
-            ? { gateReason: withoutSecrets(call.gateReason).slice(0, 300) }
-            : {}),
-        });
+        // A call outliving its answer belongs to none (8B-1): one that comes back once another
+        // answer is being written (his edit's) is not that answer's call.
+        if (this.isBeingWritten(turnStop)) {
+          // What a repair_part call asked for went through, or he said no to it (G24
+          // follow-through). Not done when it refused: those answers begin "Nothing was changed".
+          if (call.tool === TOOLS.repairPart) {
+            const action = repairActionOf(call.input);
+            if (action !== null && call.outcome === "done") this.turnRepairActed.add(action);
+            if (
+              action !== null &&
+              call.outcome === "declined" &&
+              call.gateReason !== SPOKE_OVER_GATE_REASON
+            ) {
+              this.turnRepairDeclined.add(action);
+            }
+          }
+          this.tracedCalls.push({
+            ...call,
+            endedAt: Date.now(),
+            // Secrets are taken out of the whole text first, then it is cut short: cut
+            // first, and a secret that straddles the cut would keep its beginning.
+            input: clipForTrace(withoutSecrets(call.input)),
+            // What is never written down is not written here either.
+            result: NEVER_SAVED.has(call.tool) ? "" : clipForTrace(withoutSecrets(call.result)),
+            ...(call.gateReason
+              ? { gateReason: withoutSecrets(call.gateReason).slice(0, 300) }
+              : {}),
+          });
+        }
+        // Self-repair hears of it by the tool's name only, never what it was asked or said.
+        if (call.outcome === "failed") {
+          this.repairHint({ kind: "tool-failed", tool: call.tool }, turnStop);
+        }
       },
+      repairHint: (hint) => this.repairHint(hint, turnStop),
       finished: (record) => {
         // The trail's step for this call says how it ended: a tool that did nothing is not
         // shown as done. A call that never began showed no step, so it sends nothing.
@@ -6179,9 +8121,12 @@ export class Brain {
         }
         if (record.tool.startsWith("mcp:")) this.mcpTaint = true;
         if (NEVER_SAVED.has(record.tool)) this.turnReadUnsaved = true;
+        // Back after his edit cut it off: it did nothing for the answer now being written.
+        if (!this.isBeingWritten(turnStop)) return;
         // An action that did not work is no action: a reminder whose time could not be
         // understood set nothing, and "timer set!" after it is as empty as with no call.
         if (record.ok) this.toolsDone += 1;
+        if (record.ok && record.tool === TOOLS.saveTask) this.turnSavedTask = true;
         if (
           !record.ok &&
           record.started &&
@@ -6218,11 +8163,13 @@ export class Brain {
         deps.config.value.character.userAddress,
       ),
       userAddress: () => deps.config.value.character.userAddress,
+      ownerWords: () => this.ownerWordsThisConversation.map((entry) => entry.words),
       ask: async (request) => {
         const allowed = this.turnAway ? false : await this.askUser(request);
         if (!allowed) this.turnRefused = true;
         return allowed;
       },
+      turnBudget: () => this.turnBudget ?? undefined,
       step: () => {
         // What she writes from here on comes after this call; flush any pre-tool preamble and
         // arm post-tool verification hold BEFORE permission/execution so even declined or
@@ -6235,7 +8182,48 @@ export class Brain {
         return (this.steps += 1);
       },
       ...(maxToolSteps !== undefined ? { maxSteps: () => maxToolSteps } : {}),
+      ...(deps.presence ? { presence: this.toolPresence(deps.presence) } : {}),
     };
+  }
+
+  private resetPresenceTurn(): void {
+    this.presenceTurn.abort();
+    this.presenceTurn = new AbortController();
+  }
+
+  /** One per brain; reads `turnAway` live so a reply from another device is never copied stale. */
+  private toolPresence(port: WorkPresencePort): ToolPresence {
+    const hands = this.deps.hands;
+    const ownApps = hands?.ownApps ?? ["Astra Navi", "astra-navi-desktop", "ai-chan-desktop"];
+    const adapter = this.deps.desktop?.adapter;
+    this.toolPresenceMember ??= createToolPresence({
+      port,
+      away: () => this.turnAway || this.activeTaskId.startsWith("queue:"),
+      ...(adapter || hands
+        ? {
+            getLayout: () =>
+              adapter ? adapter.windowManager.layout() : desktopLayout(hands?.scriptDir ?? ""),
+          }
+        : {}),
+      // RB38: every folder an IDE has open, not only the allowed ones; used to pick a window, never
+      // to permit anything. A bridge without the presence view falls back to the allowed folders.
+      ideClients: () => {
+        const bridge = this.deps.directHands?.ide?.ideBridge;
+        return bridge?.listPresenceClients?.() ?? bridge?.listClients() ?? [];
+      },
+      // The same rules, looked up the same way, as the turn's own exclusion check.
+      isExcluded: (w) =>
+        presenceWindowExcluded(
+          w,
+          ownApps,
+          this.exclusionPolicy ??
+            this.deps.memory?.getExclusionPolicy?.() ??
+            this.deps.engine.getExclusionPolicy?.() ??
+            null,
+        ),
+      turnSignal: () => this.presenceTurn.signal,
+    });
+    return this.toolPresenceMember;
   }
 
   /** How an approved command is remembered: by the exact question the user answered. */
@@ -6260,6 +8248,21 @@ export class Brain {
 
   /** Puts one question in front of the user and waits for the full decision. */
   private askUserDecision(
+    request: Parameters<Brain["putQuestion"]>[0],
+  ): Promise<PermissionDecision> {
+    // Time spent waiting on his answer is not hers to spend; the budget captured here is
+    // the one resumed, even if a new turn replaces it meanwhile.
+    const budget = this.turnBudget;
+    budget?.pause();
+    try {
+      return this.putQuestion(request).finally(() => budget?.resume());
+    } catch (error) {
+      budget?.resume();
+      throw error;
+    }
+  }
+
+  private putQuestion(
     request: RequestSummary & {
       sensitive: boolean;
       rememberable: boolean;
@@ -6281,19 +8284,25 @@ export class Brain {
 
     return new Promise<PermissionDecision>((resolve) => {
       const id = randomUUID();
-      const answer = (decision: PermissionDecision, why?: "said-no"): void => {
+      const answer = (decision: PermissionDecision, why?: "spoke-over" | "said-no"): void => {
         if (!this.pendingPermissions.delete(id)) return;
         signal.removeEventListener("abort", onAbort);
         // Anything that is not a clear yes is a no.
         const allowed = decision === "allow" || decision === "allow-session";
         // How it really ended goes with it: a yes clicked just as the reply was stopped is a no,
         // and a no he gave is told from one her stopped reply made for him.
+        const spokeOver = why === "spoke-over" && !allowed;
+        if (spokeOver) this.spokenOver.add(request);
         const saidNo = why === "said-no" && !allowed;
         this.deps.emit({
           type: "permission-resolved",
           id,
           allowed,
-          ...(saidNo ? { reason: "said-no" as const } : {}),
+          ...(spokeOver
+            ? { reason: "spoke-over" as const }
+            : saidNo
+              ? { reason: "said-no" as const }
+              : {}),
         });
         if (decision === "allow-session" && keepForChat) this.allowedForChat.add(key);
         resolve(allowed ? decision : "deny");
@@ -6350,6 +8359,7 @@ export class Brain {
       // What old tool calls returned is not needed word for word after a restart.
       const saved = trimOldResults(items, undefined, [
         NOTES_MARK,
+        INTERRUPTION_MARK,
         FORM_MARK,
         RAPPORT_MARK,
         TONE_MARK,
@@ -6464,8 +8474,9 @@ export class Brain {
               ...(this.visualTaint?.source ? { visualTaintSource: this.visualTaint.source } : {}),
             };
           });
+    // His marks (8A) never reach the disk: stubbed here too, whatever happened in the turn.
     const items = withoutUnsavedResults(
-      fullHistory.slice(-SAVED_HISTORY_ITEMS),
+      historyWithMarksStubbed(fullHistory.slice(-SAVED_HISTORY_ITEMS)),
       this.deps.config.value.character.userAddress,
     );
     // A conversation must begin with the user speaking, or the model's template rejects it.

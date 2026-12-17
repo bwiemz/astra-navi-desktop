@@ -2,7 +2,9 @@ import { join } from "node:path";
 import { performance } from "node:perf_hooks";
 import type { DesktopApp } from "../../core/apps.ts";
 import type { Brain } from "../../core/brain.ts";
+import type { BuildWatchSupervisor } from "../../core/buildWatchSupervisor.ts";
 import type { ConfigStore } from "../../core/config.ts";
+import type { FastFollowUps } from "../../core/fastFollowUps.ts";
 import {
   tryHandleFastVoiceCommand,
   type FastVoiceAudioFrame,
@@ -19,6 +21,7 @@ import {
   registerFastVoiceVerifiedReceipts,
   type UtteranceBusTelemetrySnapshot,
 } from "../../core/receiptUtteranceBus.ts";
+import type { StandingOrders } from "../../core/standingOrders.ts";
 import type { ResourceGovernor } from "../../core/resourceGovernor.ts";
 import {
   isPauseOnlySentinelAbortReason,
@@ -41,6 +44,12 @@ import {
 } from "../../core/voice/heardAudio.ts";
 import type { KokoroLikeEngine } from "../../core/voice/onnxVoice.ts";
 import { floatToPcm16le } from "../../core/voice/pcm16.ts";
+import { classifyError, type ErrorClass } from "../../core/selfRepair/signature.ts";
+import {
+  TEST_PHRASE,
+  type HearingRepairApi,
+  type VoiceRepairApi,
+} from "../../core/selfRepair/targets/voiceAndHearing.ts";
 import type { DaemonIpcServer, DaemonRpcHandler } from "../ipcServer.ts";
 
 /** What turns sound into words for the daemon: the Whisper model, or a test's stand-in. */
@@ -82,8 +91,12 @@ export interface VoiceAudioHandlerDeps {
   };
   getBrain: () => Brain | null;
   getFastVoiceTimers: () => FastVoiceTimerManager | null;
+  /** The daemon's one memory of her last fast timer action, shared by every route here. */
+  getFastFollowUps: () => FastFollowUps | null;
   getMissionInbox: () => MissionInboxStore | null;
   getGameWatch: () => GameWatch | null;
+  getBuildWatch: () => BuildWatchSupervisor | null;
+  getStandingOrders: () => StandingOrders | null;
   getResourceGovernor?: () => ResourceGovernor | null;
   getIpcServer: () => DaemonIpcServer | null;
   setHandsOff?: (off: boolean) => Promise<void> | void;
@@ -111,6 +124,7 @@ export interface VoiceAudioController {
       source?: MissionInboxSource;
       deviceName?: string;
       dryRun?: boolean;
+      overReadOut?: boolean;
       onAudioFrame?: (frame: FastVoiceAudioFrame) => void;
       listApps?: () => Promise<DesktopApp[]>;
       openApp?: (id: string) => Promise<DesktopApp>;
@@ -119,7 +133,25 @@ export interface VoiceAudioController {
   hearSpeech(pcm: Buffer, format: HeardAudioFormat): Promise<{ text: string }>;
   canHearSpeech(): boolean;
   buildRpcHandlers(): Record<string, DaemonRpcHandler>;
+  /** What the self-repair supervisor uses to look at, test and rebuild her voice and ears. */
+  repair: {
+    voice: VoiceRepairApi;
+    hearing: HearingRepairApi;
+    onError(listener: (kind: "voice-error" | "hearing-error") => void): () => void;
+  };
 }
+
+/** Voice errors that say the request was wrong or the voice was busy, not that the voice is broken. */
+const NOT_BREAKAGE_CODES: readonly string[] = [
+  "unknown_voice",
+  "unsupported_language",
+  "empty_text",
+  "text_too_long",
+  "audio_too_long",
+  "busy",
+  "cancelled",
+  "stopped",
+];
 
 export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudioController {
   let voice: Promise<DaemonVoice> | null = null;
@@ -129,6 +161,15 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
   let waitingToBeHeard = 0;
   const voiceMuteState: { mic: boolean; voice: boolean } = { mic: false, voice: false };
   const fastVoiceTelemetry: FastVoiceLatencyTelemetry[] = [];
+  const repairListeners = new Set<(kind: "voice-error" | "hearing-error") => void>();
+  const noted = new WeakSet<object>();
+  let voiceBroken = false;
+  let voiceNeedsModel = false;
+  let voiceErrorClass: ErrorClass | null = null;
+  /** Whether the voice last ran on the graphics card, ignoring a game yield; kept across a rebuild. */
+  let voiceGpuLastSeen = false;
+  /** The built voice once it has built, so `usesGpu` reads its live state. */
+  let builtVoice: DaemonVoice | null = null;
   let utteranceBus: ReceiptBoundUtteranceBus | null = null;
   let boundBusSentinel: Tier1SentinelPlane | null = null;
   let daemonVoiceTurnSeq = 0;
@@ -146,6 +187,61 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
       });
     }
     return utteranceBus;
+  }
+
+  function gpuBackendActive(built: DaemonVoice): { active: boolean; yielded: boolean } {
+    const expressive = built.status().expressiveTts;
+    return {
+      active: expressive?.enabled === true && expressive.activeBackend === "expressive-gpu",
+      yielded: expressive?.gameModeYielded === true,
+    };
+  }
+  let hearingBroken = false;
+  let hearingErrorClass: ErrorClass | null = null;
+
+  function emitRepair(kind: "voice-error" | "hearing-error"): void {
+    for (const listener of [...repairListeners]) {
+      try {
+        listener(kind);
+      } catch {
+        // A listener's fault must not reach the speaking path.
+      }
+    }
+  }
+
+  /** Records a failure of the voice once (the same error seen twice counts once). */
+  function noteVoiceError(error: unknown): void {
+    if (!voiceOpen) return;
+    if (typeof error === "object" && error !== null) {
+      if (noted.has(error)) return;
+      noted.add(error);
+    }
+    const code = (error as { code?: unknown } | null)?.code;
+    const isVoiceError = (error as { name?: unknown } | null)?.name === "DaemonVoiceError";
+    if (isVoiceError && typeof code === "string") {
+      if (code === "model_not_downloaded") voiceNeedsModel = true;
+      if (code === "voice_off" || code === "model_not_downloaded") return;
+      if (NOT_BREAKAGE_CODES.includes(code)) return;
+    }
+    voiceBroken = true;
+    voiceErrorClass = classifyError(error);
+    emitRepair("voice-error");
+  }
+
+  function noteVoiceOk(built: DaemonVoice): void {
+    voiceBroken = false;
+    voiceNeedsModel = false;
+    voiceErrorClass = null;
+    const { active, yielded } = gpuBackendActive(built);
+    // A game yield is not evidence the voice stopped being a GPU voice.
+    if (!yielded) voiceGpuLastSeen = active;
+  }
+
+  /** True while her speech may use the card: live once built, else what it last did. */
+  function voiceUsesGpu(): boolean {
+    if (builtVoice === null) return voiceGpuLastSeen;
+    const { active, yielded } = gpuBackendActive(builtVoice);
+    return active && !yielded;
   }
 
   function herVoice(): Promise<DaemonVoice> {
@@ -167,8 +263,15 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
           }),
       );
       voice = building;
-      building.catch(() => {
+      building.then(
+        (built) => {
+          if (voice === building) builtVoice = built;
+        },
+        () => undefined,
+      );
+      building.catch((error: unknown) => {
         if (voice === building) voice = null;
+        noteVoiceError(error);
       });
     }
     return voice;
@@ -257,11 +360,18 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
         voice: request.voice ?? deps.config.value.voice.name,
       };
     }
-    const builtVoice = await herVoice();
+    const built = await herVoice();
     const trimmed = request.text.trim();
     // Preserve DaemonVoice validation error codes for empty/whitespace or over-length payloads.
     if (trimmed.length === 0 || request.text.length > 2_000) {
-      return builtVoice.speak(request);
+      try {
+        const spoken = await built.speak(request);
+        noteVoiceOk(built);
+        return spoken;
+      } catch (error) {
+        noteVoiceError(error);
+        throw error;
+      }
     }
     const bus = getUtteranceBus();
     const turnId = `daemon-voice-${++daemonVoiceTurnSeq}`;
@@ -282,7 +392,12 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
           voice: request.voice ?? deps.config.value.voice.name,
         };
       }
-      return await builtVoice.speak({ ...request, text: decision.text });
+      const spoken = await built.speak({ ...request, text: decision.text });
+      noteVoiceOk(built);
+      return spoken;
+    } catch (error) {
+      noteVoiceError(error);
+      throw error;
     } finally {
       bus.finalizeTurn(turnId);
       if (activeDaemonVoiceTurnId === turnId) {
@@ -307,6 +422,7 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
       source?: MissionInboxSource;
       deviceName?: string;
       dryRun?: boolean;
+      overReadOut?: boolean;
       onAudioFrame?: (frame: FastVoiceAudioFrame) => void;
       listApps?: () => Promise<DesktopApp[]>;
       openApp?: (id: string) => Promise<DesktopApp>;
@@ -319,12 +435,16 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
       eosAtMs: options.eosAtMs,
       source: options.source ?? "voice",
       dryRun: effectiveDryRun,
+      ...(options.overReadOut === true ? { overReadOut: true } : {}),
       isScreenLocked: () => deps.isScreenLocked?.() === true,
       ...(deps.setHandsOff ? { setHandsOff: (enabled) => deps.setHandsOff?.(enabled) } : {}),
       ...(options.deviceName ? { deviceName: options.deviceName } : {}),
       timers: deps.getFastVoiceTimers(),
+      followUps: deps.getFastFollowUps(),
       missionInbox: deps.getMissionInbox(),
       gameWatch: deps.getGameWatch(),
+      buildWatch: deps.getBuildWatch(),
+      standingOrders: deps.getStandingOrders(),
       setMuted: (muted, target) => {
         setVoiceMuteState({
           ...(target === "mic" || target === "all" ? { mic: muted } : {}),
@@ -412,7 +532,7 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
     waitingToBeHeard += 1;
     const heard = hearingTurn.then(() => {
       if (!voiceOpen) throw new Error("The daemon is not running, so she cannot listen.");
-      return builtEars.transcribe(samples);
+      return transcribeNoting(builtEars, samples);
     });
     hearingTurn = heard.catch(() => undefined);
     try {
@@ -421,6 +541,93 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
       waitingToBeHeard -= 1;
     }
   }
+
+  /** Transcribes and records whether the ears worked, for the repair supervisor. */
+  async function transcribeNoting(
+    builtEars: HearingTranscriber,
+    samples: Float32Array,
+  ): Promise<string> {
+    try {
+      const text = await builtEars.transcribe(samples);
+      hearingBroken = false;
+      hearingErrorClass = null;
+      return text;
+    } catch (error) {
+      hearingBroken = true;
+      hearingErrorClass = classifyError(error);
+      emitRepair("hearing-error");
+      throw error;
+    }
+  }
+
+  /** Waits its turn behind what is already being heard, like `hearSpeech`. */
+  async function repairTranscribe(samples16k: Float32Array): Promise<string> {
+    const builtEars = herEars();
+    const heard = hearingTurn.then(() => {
+      if (!voiceOpen) throw new Error("The daemon is not running, so she cannot listen.");
+      return transcribeNoting(builtEars, samples16k);
+    });
+    hearingTurn = heard.catch(() => undefined);
+    return heard;
+  }
+
+  const repair: VoiceAudioController["repair"] = {
+    voice: {
+      async rebuild(): Promise<void> {
+        const current = voice;
+        voice = null;
+        builtVoice = null;
+        if (current) await current.then((built) => built.dispose()).catch(() => undefined);
+      },
+      async synthTest(): Promise<{ samples: Float32Array; sampleRate: number }> {
+        // Straight on the voice: not through the muted `speak`, never broadcast, never played.
+        const built = await herVoice();
+        try {
+          const spoken = await built.speak({ text: TEST_PHRASE });
+          noteVoiceOk(built);
+          return { samples: spoken.samples, sampleRate: spoken.sampleRate };
+        } catch (error) {
+          noteVoiceError(error);
+          throw error;
+        }
+      },
+      state(): "off" | "ok" | "broken" {
+        if (deps.config.value.voice.speak === "never") return "off";
+        if (voiceMuteState.voice) return "off";
+        const mayDownload =
+          deps.voiceOverrides?.mayDownload ?? (() => deps.mayDownloadHelper("kokoro"));
+        if (voiceNeedsModel && !mayDownload()) return "off";
+        return voiceBroken ? "broken" : "ok";
+      },
+      lastErrorClass: () => voiceErrorClass,
+      usesGpu: voiceUsesGpu,
+      async cpuFallback(): Promise<void> {
+        // In memory only: no setting changes, and it ends with the next rebuild or after a game.
+        const built = await herVoice();
+        built.yieldForGame();
+      },
+    },
+    hearing: {
+      async rebuild(): Promise<void> {
+        const current = ears;
+        ears = null;
+        if (current) await hearingTurn.then(() => current.rest()).catch(() => undefined);
+      },
+      transcribe: repairTranscribe,
+      state(): "off" | "ok" | "broken" {
+        if (voiceMuteState.mic) return "off";
+        if (voiceOpen && herEars().modelMissing()) return "off";
+        return hearingBroken ? "broken" : "ok";
+      },
+      lastErrorClass: () => hearingErrorClass,
+    },
+    onError(listener): () => void {
+      repairListeners.add(listener);
+      return () => {
+        repairListeners.delete(listener);
+      };
+    },
+  };
 
   function canHearSpeech(): boolean {
     try {
@@ -441,6 +648,7 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
     sentinel?.scrubAudioRingBuffer("daemon_close");
     const currentVoice = voice;
     voice = null;
+    builtVoice = null;
     const voiceClosed = currentVoice
       ? currentVoice.then((built) => built.dispose()).catch(() => undefined)
       : Promise.resolve();
@@ -558,6 +766,13 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
           ...(result.dryRun ? { dryRun: true } : {}),
         };
       },
+      // An attached desktop carried out a fast command itself (a stop is the desktop's, and on a
+      // locked PC or with an approval waiting it reaches no other route here): the memory drops
+      // what it held, as it does for a command carried out here. A preview changes nothing.
+      "voice.clearFollowUps": () => {
+        if (deps.getBrain()?.isDryRunMode() !== true) deps.getFastFollowUps()?.clear();
+        return { ok: true };
+      },
     };
   }
 
@@ -600,5 +815,6 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
     hearSpeech,
     canHearSpeech,
     buildRpcHandlers,
+    repair,
   };
 }

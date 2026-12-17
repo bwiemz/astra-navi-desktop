@@ -2,11 +2,11 @@ import { randomBytes } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, relative, resolve } from "node:path";
-import type { AgentQueueManager } from "../../core/agentQueueCore.ts";
 import {
   assertAntiCheatBoundary,
   type AntiCheatBoundaryGuard,
 } from "../../core/antiCheatGuard.ts";
+import type { AgentQueueManager, QueuedTaskWords } from "../../core/agentQueueCore.ts";
 import type {
   BackgroundBrowserActionKind,
   BackgroundBrowserHands,
@@ -66,6 +66,7 @@ import {
   SkillEvolutionAdmissionController,
 } from "../../core/skillEvolution.ts";
 import { TacticalOfficerController } from "../../core/tacticalOfficer.ts";
+import type { CarryOnQueue } from "../../core/turnBudget.ts";
 import type { WindowsAgentPlatformController } from "../../core/windowsAgentPlatform/index.ts";
 import type { PermissionDecision } from "../../shared/ipc.ts";
 import {
@@ -80,6 +81,7 @@ import {
   type WindowsAgentPlatformStatus,
 } from "../../shared/windowsAgentPlatform.ts";
 import type { DaemonIpcServer, DaemonRpcHandler } from "../ipcServer.ts";
+import { queueCarryOnWith } from "./carryOnQueue.ts";
 import { createOrchestrationRpcHandlers } from "./orchestrationRpcHandlers.ts";
 
 export interface AgencyMissionHandlerDeps {
@@ -100,9 +102,9 @@ export interface AgencyMissionHandlerDeps {
   getReach: () => Reach | null;
   getBoard: () => MissionBoard | null;
   getMissions: () => MissionControl | null;
-  getAgentQueue?: () => AgentQueueManager | null;
   getApprovalDesk: () => ApprovalDesk | null;
   getMissionInbox: () => MissionInboxStore | null;
+  getAgentQueue: () => AgentQueueManager | null;
   getGuidedCoach: () => GuidedCoach | null;
   getTacticalOfficer: () => TacticalOfficerController | null;
   getTacticalOfficerStatus: () => TacticalOfficerStatus;
@@ -166,10 +168,13 @@ export interface AgencyMissionController {
   ): Promise<MissionRecoveryProposalInput | null>;
   runQueuedTask(
     task: string,
-    signal?: AbortSignal,
-    jobId?: string,
-    onOutsideText?: () => void,
+    signal: AbortSignal | undefined,
+    jobId: string | undefined,
+    onOutsideText: (() => void) | undefined,
+    words: QueuedTaskWords,
   ): Promise<string>;
+  /** Where the background job "carry on" starts is queued: the agent queue, when there is one. */
+  continueInBackground: CarryOnQueue;
   mcpServersToConnect(servers: readonly McpServerConfig[]): Promise<McpServerConfig[]>;
   activeMcpServers(): McpServerConfig[];
   mcpPendingDrift(options?: { refresh?: boolean }): Promise<{
@@ -719,9 +724,10 @@ export function createAgencyMissionHandlers(
 
   async function runQueuedTask(
     task: string,
-    signal?: AbortSignal,
-    jobId?: string,
-    onOutsideText?: () => void,
+    signal: AbortSignal | undefined,
+    jobId: string | undefined,
+    onOutsideText: (() => void) | undefined,
+    words: QueuedTaskWords,
   ): Promise<string> {
     if (deps.config.value.handsOff) {
       throw new Error("Queued task refused: hands-off mode is enabled.");
@@ -755,6 +761,10 @@ export function createAgencyMissionHandlers(
     const stop = (): void => deps.getBrain()?.cancelTask(taskId);
     signal?.addEventListener("abort", stop, { once: true });
     if (brain.hasReadOutsideText()) onOutsideText?.();
+    // His words in a job he typed count as his in its turns until the job ends, however it ends:
+    // a correction of its reply runs under the same task id after the first turn is over.
+    const hisJob = words === "his" ? jobId : undefined;
+    if (hisJob) brain.noteJobWords(hisJob, cleanTask);
     try {
       const res = await unlessAborted(
         deps.sendChat({
@@ -768,10 +778,14 @@ export function createAgencyMissionHandlers(
       if (signal?.aborted) throw new Error("Queued task stopped.");
       return res.reply;
     } finally {
+      if (hisJob) brain.forgetJobWords(hisJob);
       if (deps.getBrain()?.hasReadOutsideText()) onOutsideText?.();
       signal?.removeEventListener("abort", stop);
     }
   }
+
+  // The queueing behind `continueInBackground.start` (see carryOnQueue.ts).
+  const queueCarryOn = queueCarryOnWith(() => deps.getAgentQueue(), runQueuedTask);
 
   async function mcpServersToConnect(
     servers: readonly McpServerConfig[],
@@ -1707,6 +1721,7 @@ export function createAgencyMissionHandlers(
     runHybridMissionStep,
     proposeHybridMissionRecovery,
     runQueuedTask,
+    continueInBackground: { ready: () => deps.getAgentQueue() !== null, start: queueCarryOn },
     mcpServersToConnect,
     activeMcpServers,
     mcpPendingDrift,
