@@ -7,6 +7,7 @@ import { Window } from "happy-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ConfigSchema, type Config, type ConfigStore } from "../src/core/config.ts";
 import { AgentQueueManager } from "../src/core/agentQueue.ts";
+import type { Brain } from "../src/core/brain.ts";
 import { ControlSeparationController } from "../src/core/controlSeparation.ts";
 import { ExclusionPolicy } from "../src/core/exclusionPolicy.ts";
 import { MissionInboxStore } from "../src/core/missionInbox.ts";
@@ -19,6 +20,7 @@ import {
   ExpressiveGpuTtsBackend,
   resolveStreamingTtsProfile,
 } from "../src/core/voice/expressiveGpuTts.ts";
+import { createVoiceAudioHandlers } from "../src/daemon/handlers/voiceAudioHandlers.ts";
 import { SettingsPatchSchema } from "../src/main/settingsSchema.ts";
 import {
   createVoiceController,
@@ -1886,6 +1888,241 @@ describe("Area C Runtime Integration — Live Streaming Voice Cascade, Omni Ear,
       stage?.dispose();
       if (page) await page.close();
       await Promise.all([a2fServer.close(), gestureServer.close()]);
+    }
+  });
+
+  it("shared Tier1SentinelPlane: prevents stopSpeaking/voice-audio-reflex re-entrancy stack overflow and preserves Brain across silence_voice, pointer_takeover_silence, and user_barge_in_pause", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "astra-shared-sentinel-reentrancy-"));
+    tempDirs.push(dir);
+    const config = makeConfigStore({
+      voice: {
+        ...ConfigSchema.parse({}).voice,
+        needsName: false,
+        alwaysListening: false,
+        speak: "always",
+      },
+    });
+    const governor = makeGovernor(32, 24);
+    const sentinel = governor.tier1Sentinel;
+
+    let onVoiceStopSpeakingCalls = 0;
+    let daemonBrainInterruptCalls = 0;
+    let controllerBrainInterruptCalls = 0;
+    const voiceEvents: VoiceEvent[] = [];
+
+    const controller = createVoiceController({
+      config,
+      mainWindow: () => null,
+      brain: () =>
+        ({
+          send: () => true,
+          interrupt: () => {
+            controllerBrainInterruptCalls += 1;
+          },
+          isDryRunMode: () => false,
+        }) as unknown as ReturnType<Parameters<typeof createVoiceController>[0]["brain"]>,
+      sendToWindow: (_ch, ev) => voiceEvents.push(ev as VoiceEvent),
+      interruptBrain: () => {
+        controllerBrainInterruptCalls += 1;
+      },
+      holdHands: async () => true,
+      rebuildTrayMenu: () => undefined,
+      resourceGovernor: () => governor,
+      createBackendOverride: () => makeMockVoiceBackend(),
+    });
+
+    // Wire legacy zero-arg `() => controller.stopSpeaking()` callback (worst-case production bridge)
+    // sharing the exact same `ResourceGovernor.tier1Sentinel`.
+    const handlers = createVoiceAudioHandlers({
+      config,
+      dataPath: dir,
+      workspacePath: dir,
+      getPrivateDirs: () => [],
+      mayDownloadHelper: () => false,
+      getBrain: () =>
+        ({
+          interrupt: () => {
+            daemonBrainInterruptCalls += 1;
+          },
+          isDryRunMode: () => false,
+        }) as unknown as Brain,
+      getFastVoiceTimers: () => null,
+      getFastFollowUps: () => null,
+      getMissionInbox: () => null,
+      getGameWatch: () => null,
+      getBuildWatch: () => null,
+      getStandingOrders: () => null,
+      getResourceGovernor: () => governor,
+      getIpcServer: () => null,
+      onVoiceStopSpeaking: () => {
+        onVoiceStopSpeakingCalls += 1;
+        controller.stopSpeaking();
+      },
+    });
+
+    handlers.open();
+
+    try {
+      await controller.createVoice();
+      const listener = controller.listener() as unknown as {
+        warm: () => Promise<void>;
+        options: {
+          onSpeechStart: () => void;
+          onUtterance: (text: string) => void;
+        };
+      };
+      listener.warm = async () => undefined;
+      controller.setListening(true);
+      await vi.waitFor(() => expect(controller.listening()).toBe(true));
+
+      expect(controller.getUtteranceBus().sentinel).toBe(sentinel);
+      expect(sentinel.snapshot().registeredAbortHooks).toContain("voice-audio-reflex");
+
+      const startActiveSpokenTurn = (): void => {
+        controller.onBrainEvent({ type: "status", state: "thinking", spoken: true, initiated: false });
+        controller.onBrainEvent({
+          type: "text",
+          delta: "Streaming a long build log status update while background tasks stay active. ",
+        });
+        controller.setSpeakerPlaying(true);
+        sentinel.ingestAudioFrame(new Uint8Array(2_048).fill(0x5a));
+      };
+
+      // 1. `silence_voice` ("Stop talking and keep going"): 1-shot stop, 0 recursion, 0 Brain interrupts, 100% barge-in success!
+      startActiveSpokenTurn();
+      listener.options.onUtterance("Stop talking and keep going");
+      await vi.waitFor(() => expect(controller.lastControlReceipt()?.command).toBe("silence_voice"));
+      expect(onVoiceStopSpeakingCalls).toBe(1);
+      expect(daemonBrainInterruptCalls).toBe(0);
+      expect(controllerBrainInterruptCalls).toBe(0);
+      expect(controller.getUtteranceBusTelemetry().bargeIns).toBe(1);
+      expect(controller.getUtteranceBusTelemetry().bargeInSuccesses).toBe(1);
+      expect(controller.getUtteranceBusTelemetry().bargeInSuccessRate).toBe(1);
+      expect(sentinel.snapshot().totalReflexiveAborts).toBe(1);
+      expect(sentinel.audioRingBuffer.countNonZeroBytes()).toBe(0);
+
+      // 2a. `pointer_takeover_silence` via voice ("Leave my mouse alone and be quiet"): 0 recursion, 0 Brain interrupts!
+      startActiveSpokenTurn();
+      listener.options.onUtterance("Leave my mouse alone and be quiet");
+      await vi.waitFor(() =>
+        expect(controller.lastControlReceipt()?.command).toBe("pointer_takeover"),
+      );
+      expect(onVoiceStopSpeakingCalls).toBe(2);
+      expect(daemonBrainInterruptCalls).toBe(0);
+      expect(controllerBrainInterruptCalls).toBe(0);
+      expect(controller.getUtteranceBusTelemetry().bargeIns).toBe(2);
+      expect(controller.getUtteranceBusTelemetry().bargeInSuccessRate).toBe(1);
+      expect(sentinel.snapshot().totalReflexiveAborts).toBe(2);
+
+      // 2b. Daemon-initiated `pointer_takeover_silence` directly on shared sentinel: stops audio cleanly without escalating to `user_barge_in` or killing Brain!
+      startActiveSpokenTurn();
+      const bargeInsBeforeDaemonSilence = controller.getUtteranceBusTelemetry().bargeIns;
+      const ptReceipt = sentinel.triggerReflexiveAbort("pointer_takeover_silence", {
+        scrubAudio: true,
+      });
+      expect(ptReceipt.hookErrors).toEqual([]);
+      expect(ptReceipt.hooksTriggered).toContain("voice-audio-reflex");
+      expect(onVoiceStopSpeakingCalls).toBe(3);
+      expect(daemonBrainInterruptCalls).toBe(0);
+      expect(controllerBrainInterruptCalls).toBe(0);
+      expect(controller.getUtteranceBusTelemetry().bargeIns).toBe(bargeInsBeforeDaemonSilence);
+      expect(sentinel.snapshot().totalReflexiveAborts).toBe(3);
+
+      // 3. `user_barge_in_pause`: 0 recursion, 0 Brain interrupts, 0 `onVoiceStopSpeaking` calls!
+      startActiveSpokenTurn();
+      const pauseReceipt = sentinel.triggerReflexiveAbort("user_barge_in_pause", {
+        scrubAudio: true,
+      });
+      expect(pauseReceipt.hookErrors).toEqual([]);
+      expect(pauseReceipt.hooksTriggered).toContain("voice-audio-reflex");
+      expect(onVoiceStopSpeakingCalls).toBe(3);
+      expect(daemonBrainInterruptCalls).toBe(0);
+      expect(controllerBrainInterruptCalls).toBe(0);
+      expect(sentinel.snapshot().totalReflexiveAborts).toBe(4);
+
+      // 4. Speech-only voice mute must not trigger Brain interrupt or recursion!
+      startActiveSpokenTurn();
+      controller.setMuted({ voice: true });
+      expect(daemonBrainInterruptCalls).toBe(0);
+      expect(controllerBrainInterruptCalls).toBe(0);
+      controller.setMuted({ voice: false });
+
+      // 5. Genuine `user_barge_in` (`onSpeechStart`): 0 recursion, clean 1-shot stop, 100% barge-in success!
+      startActiveSpokenTurn();
+      const stopsBeforeUserBarge = onVoiceStopSpeakingCalls;
+      const bargeInsBeforeUserBarge = controller.getUtteranceBusTelemetry().bargeIns;
+      const abortsBeforeUserBarge = sentinel.snapshot().totalReflexiveAborts;
+      const daemonBrainBeforeUserBarge = daemonBrainInterruptCalls;
+      listener.options.onSpeechStart();
+      expect(onVoiceStopSpeakingCalls).toBe(stopsBeforeUserBarge + 1);
+      expect(controller.getUtteranceBusTelemetry().bargeIns).toBe(bargeInsBeforeUserBarge + 1);
+      expect(controller.getUtteranceBusTelemetry().bargeInSuccessRate).toBe(1);
+      expect(sentinel.snapshot().totalReflexiveAborts).toBe(abortsBeforeUserBarge + 1);
+      expect(daemonBrainInterruptCalls).toBe(daemonBrainBeforeUserBarge + 1);
+
+      // 6a. Genuine `cancel_task` via voice ("Cancel the job"): 0 recursion, clean 1-shot stop!
+      startActiveSpokenTurn();
+      const stopsBeforeCancelVoice = onVoiceStopSpeakingCalls;
+      const bargeInsBeforeCancelVoice = controller.getUtteranceBusTelemetry().bargeIns;
+      const abortsBeforeCancelVoice = sentinel.snapshot().totalReflexiveAborts;
+      const daemonBrainBeforeCancelVoice = daemonBrainInterruptCalls;
+      listener.options.onUtterance("Cancel the job");
+      await vi.waitFor(() => expect(controller.lastControlReceipt()?.command).toBe("cancel_task"));
+      expect(onVoiceStopSpeakingCalls).toBe(stopsBeforeCancelVoice + 1);
+      expect(controller.getUtteranceBusTelemetry().bargeIns).toBe(bargeInsBeforeCancelVoice + 1);
+      expect(controller.getUtteranceBusTelemetry().bargeInSuccessRate).toBe(1);
+      expect(sentinel.snapshot().totalReflexiveAborts).toBe(abortsBeforeCancelVoice + 1);
+      expect(daemonBrainInterruptCalls).toBe(daemonBrainBeforeCancelVoice + 1);
+
+      // 6b. Direct sentinel `cancel_task`: 0 recursion, `hookErrors === []`, clean 1-shot stop + Brain interrupt!
+      startActiveSpokenTurn();
+      const stopsBeforeCancelDirect = onVoiceStopSpeakingCalls;
+      const abortsBeforeCancelDirect = sentinel.snapshot().totalReflexiveAborts;
+      const daemonBrainBeforeCancelDirect = daemonBrainInterruptCalls;
+      const cancelReceipt = sentinel.triggerReflexiveAbort("cancel_task", { scrubAudio: true });
+      expect(cancelReceipt.hookErrors).toEqual([]);
+      expect(cancelReceipt.hooksTriggered).toContain("voice-audio-reflex");
+      expect(onVoiceStopSpeakingCalls).toBe(stopsBeforeCancelDirect + 1);
+      expect(daemonBrainInterruptCalls).toBe(daemonBrainBeforeCancelDirect + 1);
+      expect(sentinel.snapshot().totalReflexiveAborts).toBe(abortsBeforeCancelDirect + 1);
+      expect(voiceEvents.some((ev) => ev.type === "stop")).toBe(true);
+
+      // 7. With Talker-Reasoner active turn (`activeTalkerTurnId` set): `silence_voice` preserves the active turn
+      //    and `user_barge_in` revokes it cleanly via `activeTalkerReasoner.bargeIn` with 0 recursion!
+      await config.update({
+        voice: {
+          ...config.value.voice,
+          talkerReasoner: true,
+        } as unknown as Config["voice"],
+      });
+      listener.options.onUtterance("Check the workspace status please");
+      await vi.waitFor(() => expect(controller.talkerReasoner()?.getStatus().activeTurns).toBe(1));
+      const tr = controller.talkerReasoner();
+      expect(tr).not.toBeNull();
+      controller.setSpeakerPlaying(true);
+
+      const daemonBrainBeforeTrSilence = daemonBrainInterruptCalls;
+      const stopsBeforeTrSilence = onVoiceStopSpeakingCalls;
+      listener.options.onUtterance("Stop talking and keep going");
+      await vi.waitFor(() => expect(onVoiceStopSpeakingCalls).toBe(stopsBeforeTrSilence + 1));
+      expect(daemonBrainInterruptCalls).toBe(daemonBrainBeforeTrSilence);
+      expect(tr?.getStatus().activeTurns).toBe(1);
+      expect(tr?.getStatus().bargeInCount).toBe(0);
+      expect(controller.getUtteranceBusTelemetry().bargeInSuccessRate).toBe(1);
+
+      controller.setSpeakerPlaying(true);
+      const stopsBeforeTrBarge = onVoiceStopSpeakingCalls;
+      const abortsBeforeTrBarge = sentinel.snapshot().totalReflexiveAborts;
+      listener.options.onSpeechStart();
+      expect(onVoiceStopSpeakingCalls).toBe(stopsBeforeTrBarge + 1);
+      expect(tr?.getStatus().activeTurns).toBe(0);
+      expect(tr?.getStatus().bargeInCount).toBe(1);
+      expect(sentinel.snapshot().totalReflexiveAborts).toBe(abortsBeforeTrBarge + 1);
+      expect(controller.getUtteranceBusTelemetry().bargeInSuccessRate).toBe(1);
+    } finally {
+      const closed = handlers.beginClose();
+      await Promise.all([closed.voiceClosed, closed.earsClosed]);
+      await controller.dispose();
     }
   });
 });

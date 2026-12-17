@@ -947,6 +947,31 @@ export interface Tier1SentinelPlaneOptions {
  *   MIT `BitNet b1.58 2B4T` / ORT-CPU / OpenVINO-NPU adapter gated by `validateSentinelBitnetRouting()`.
  * - Provides sub-100ms `triggerReflexiveAbort()` and `scrubAudioRingBuffer()` primitives.
  */
+const PAUSE_ONLY_SENTINEL_ABORT_REASONS = new Set<string>(["user_barge_in_pause"]);
+
+const SPEECH_ONLY_SENTINEL_ABORT_REASONS = new Set<string>([
+  "silence_voice",
+  "user_silence_voice",
+  "pointer_takeover_silence",
+  "voice_mute",
+]);
+
+/** True when a reflexive abort reason is pause-only (must not tear down paused speech or abort Brain). */
+export function isPauseOnlySentinelAbortReason(reason: string): boolean {
+  const normalized = reason.trim().toLowerCase();
+  return PAUSE_ONLY_SENTINEL_ABORT_REASONS.has(normalized) || normalized.endsWith("_pause");
+}
+
+/** True when a reflexive abort reason silences TTS/audio ONLY without cancelling active Brain work. */
+export function isSpeechOnlySentinelAbortReason(reason: string): boolean {
+  const normalized = reason.trim().toLowerCase();
+  return (
+    SPEECH_ONLY_SENTINEL_ABORT_REASONS.has(normalized) ||
+    normalized.startsWith("silence_") ||
+    normalized.endsWith("_silence")
+  );
+}
+
 export class Tier1SentinelPlane {
   readonly basePlane: SentinelPlane;
   readonly audioRingBuffer: AudioRingBuffer;
@@ -961,6 +986,7 @@ export class Tier1SentinelPlane {
   private activeGameName: string | null = null;
 
   private abortGeneration = 0;
+  private activeAbortReason: string | null = null;
   private readonly abortHooks = new Map<string, ReflexiveAbortHook>();
   private readonly attachedAudioBuffers = new Map<string, AttachableAudioBuffer>();
 
@@ -1141,6 +1167,11 @@ export class Tier1SentinelPlane {
     return this.audioRingBuffer.write(pcm);
   }
 
+  /** Returns the abort reason currently running on the call stack inside `triggerReflexiveAbort()`, or `null`. */
+  getActiveAbortReason(): string | null {
+    return this.activeAbortReason;
+  }
+
   /**
    * Reflexive sub-100ms output/actuation abort primitive (`t_abort < 100 ms`).
    * Deterministically fires all registered abort hooks (TTS interrupt, Brain turn cancel,
@@ -1157,13 +1188,19 @@ export class Tier1SentinelPlane {
     const hooksTriggered: string[] = [];
     const hookErrors: string[] = [];
 
-    for (const [id, hook] of this.abortHooks.entries()) {
-      try {
-        hook(reason, generation);
-        hooksTriggered.push(id);
-      } catch (err) {
-        hookErrors.push(`${id}: ${err instanceof Error ? err.message : String(err)}`);
+    const prevAbortReason = this.activeAbortReason;
+    this.activeAbortReason = reason;
+    try {
+      for (const [id, hook] of this.abortHooks.entries()) {
+        try {
+          hook(reason, generation);
+          hooksTriggered.push(id);
+        } catch (err) {
+          hookErrors.push(`${id}: ${err instanceof Error ? err.message : String(err)}`);
+        }
       }
+    } finally {
+      this.activeAbortReason = prevAbortReason;
     }
 
     const audioScrubReceipt =

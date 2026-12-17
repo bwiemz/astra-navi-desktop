@@ -72,6 +72,10 @@ import {
   type VoiceRepairApi,
 } from "../core/selfRepair/targets/voiceAndHearing.ts";
 import {
+  isPauseOnlySentinelAbortReason,
+  isSpeechOnlySentinelAbortReason,
+} from "../core/sentinelPlane.ts";
+import {
   isDeicticUtterance,
   SpatialContextBinder,
   type SpatialContext,
@@ -1143,7 +1147,11 @@ export interface VoiceController {
   setExplicitPushToTalk(active: boolean): void;
   /** Live `V-4b` Expressive GPU TTS status when `ExpressiveGpuTtsBackend` is active, else `null`. */
   expressiveTtsStatus(): ExpressiveGpuTtsStatus | null;
-  stopSpeaking(options?: { preserveActiveTurn?: boolean; bargeInReason?: string }): void;
+  stopSpeaking(options?: {
+    preserveActiveTurn?: boolean;
+    bargeInReason?: string;
+    suppressBargeIn?: boolean;
+  }): void;
   /** Shared `ReceiptBoundUtteranceBus` gating all spoken output and reflexive barge-in. */
   getUtteranceBus(): ReceiptBoundUtteranceBus;
   /** Alias for `getUtteranceBus()`. */
@@ -1413,6 +1421,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   const busThinkStripper = new ThinkBlockStripper();
   let busSentenceSplitter = createBusSentenceSplitter();
   let activeVoiceBusTurnId: string | null = null;
+  let inBusBargeIn = false;
   let voiceBusTurnSeq = 0;
   let lastSpeechInputEndedAtMs: number | null = null;
   let activeTurnSpeechInputEndedAtMs: number | null = null;
@@ -1701,7 +1710,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     if (provided) return provided;
     fallbackControlSeparation ??= new ControlSeparationController({
       stopTtsAudio: () => {
-        stopSpeaking({ preserveActiveTurn: true });
+        stopSpeaking({ preserveActiveTurn: true, suppressBargeIn: true });
       },
       isHandsOff: () => deps.config.value.handsOff === true,
       isProtectedGameActive: () => gameModeActive || deps.isGameModeActive?.() === true,
@@ -1799,6 +1808,16 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     bargeInReason?: string;
     suppressBargeIn?: boolean;
   } = {}): void {
+    if (inBusBargeIn) {
+      return;
+    }
+    const activeSentinelAbortReason = utteranceBus.sentinel.getActiveAbortReason();
+    const isSpeechOnlySentinelAbort =
+      activeSentinelAbortReason !== null &&
+      (isSpeechOnlySentinelAbortReason(activeSentinelAbortReason) ||
+        isPauseOnlySentinelAbortReason(activeSentinelAbortReason));
+    const preserveActiveTurn = options.preserveActiveTurn === true || isSpeechOnlySentinelAbort;
+    const suppressBargeIn = options.suppressBargeIn === true || activeSentinelAbortReason !== null;
     const wasSpeakingOrActiveTurn =
       speakerPlaying ||
       bargeIn.speaking ||
@@ -1816,7 +1835,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     // Paused speech goes too; a reply left with words unsaid is reported as not read aloud.
     speaker?.discardRest();
     let busBargedIn = false;
-    if (!options.preserveActiveTurn) {
+    if (!preserveActiveTurn) {
       if (activeReplyAbort && !activeReplyAbort.signal.aborted) {
         activeReplyAbort.abort();
       }
@@ -1824,37 +1843,50 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       activePrefetcher?.abortAll();
       activeStreamingCascade?.cancelActiveReply();
       if (activeTalkerTurnId && activeTalkerReasoner) {
-        if (!options.suppressBargeIn) {
-          activeTalkerReasoner.bargeIn(
-            activeTalkerTurnId,
-            options.bargeInReason ?? "user_barge_in",
-          );
-          busBargedIn = true;
-        } else {
-          activeTalkerReasoner.completeTurn(activeTalkerTurnId);
-        }
-        if (activeVoiceBusTurnId === activeTalkerTurnId) {
+        const talkerTurnId = activeTalkerTurnId;
+        const talkerReasoner = activeTalkerReasoner;
+        if (activeVoiceBusTurnId === talkerTurnId) {
           activeVoiceBusTurnId = null;
+          activeTurnSpeechInputEndedAtMs = null;
         }
         activeTalkerTurnId = null;
+        if (!suppressBargeIn) {
+          inBusBargeIn = true;
+          try {
+            talkerReasoner.bargeIn(
+              talkerTurnId,
+              options.bargeInReason ?? "user_barge_in",
+            );
+            busBargedIn = true;
+          } finally {
+            inBusBargeIn = false;
+          }
+        } else {
+          talkerReasoner.completeTurn(talkerTurnId);
+        }
       }
     }
     if (
       !busBargedIn &&
-      !options.suppressBargeIn &&
-      (options.bargeInReason !== undefined ||
-        (!options.preserveActiveTurn && wasSpeakingOrActiveTurn))
+      !suppressBargeIn &&
+      (options.bargeInReason !== undefined || (!preserveActiveTurn && wasSpeakingOrActiveTurn))
     ) {
       const targetTurnId = activeVoiceBusTurnId ?? activeTalkerTurnId ?? undefined;
-      utteranceBus.triggerBargeIn(targetTurnId, options.bargeInReason ?? "user_barge_in");
-      if (!options.preserveActiveTurn) {
+      if (!preserveActiveTurn) {
         activeVoiceBusTurnId = null;
         activeTurnSpeechInputEndedAtMs = null;
       }
-    } else if (!options.preserveActiveTurn && activeVoiceBusTurnId) {
-      utteranceBus.finalizeTurn(activeVoiceBusTurnId);
+      inBusBargeIn = true;
+      try {
+        utteranceBus.triggerBargeIn(targetTurnId, options.bargeInReason ?? "user_barge_in");
+      } finally {
+        inBusBargeIn = false;
+      }
+    } else if (!preserveActiveTurn && activeVoiceBusTurnId) {
+      const turnToFinalize = activeVoiceBusTurnId;
       activeVoiceBusTurnId = null;
       activeTurnSpeechInputEndedAtMs = null;
+      utteranceBus.finalizeTurn(turnToFinalize);
     }
     silenceNow();
   }
@@ -1942,7 +1974,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     if (calledTimer !== null) clearTimeout(calledTimer);
     calledTimer = setTimeout(() => {
       calledTimer = null;
-      if (speaker?.paused) stopSpeaking();
+      if (speaker?.paused) stopSpeaking({ preserveActiveTurn: true, suppressBargeIn: true });
     }, HOLD_CALLED_LIMIT_MS);
     if (typeof calledTimer === "object" && "unref" in calledTimer) {
       calledTimer.unref();
@@ -1987,7 +2019,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     if (signal.active && !wasActive) {
       // Immediately hush ongoing proactive or wake-triggered speech when an external call starts.
       if (replyWasInitiated || (nameRequired() && !explicitPushToTalk && speakerPlaying)) {
-        stopSpeaking();
+        stopSpeaking({ preserveActiveTurn: true, suppressBargeIn: true });
       }
     }
     deps.onCallHushingChange?.({ ...signal }, state);
@@ -2284,16 +2316,37 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       }
       deps.interruptBrain();
     }
-    const targetTurnId = activeVoiceBusTurnId ?? activeTalkerTurnId ?? undefined;
     const pausedForWords = speaker?.paused === true;
-    utteranceBus.triggerBargeIn(
-      targetTurnId,
-      deps.holdBrain ? "user_barge_in_pause" : "user_barge_in",
-      pausedForWords ? { preserveTurnForPause: true } : undefined,
-    );
-    if (!pausedForWords) {
-      activeVoiceBusTurnId = null;
-      activeTurnSpeechInputEndedAtMs = null;
+    if (!deps.holdBrain && activeTalkerTurnId && activeTalkerReasoner) {
+      const talkerTurnId = activeTalkerTurnId;
+      const talkerReasoner = activeTalkerReasoner;
+      if (activeVoiceBusTurnId === talkerTurnId) {
+        activeVoiceBusTurnId = null;
+        activeTurnSpeechInputEndedAtMs = null;
+      }
+      activeTalkerTurnId = null;
+      inBusBargeIn = true;
+      try {
+        talkerReasoner.bargeIn(talkerTurnId, "user_barge_in");
+      } finally {
+        inBusBargeIn = false;
+      }
+    } else {
+      const targetTurnId = activeVoiceBusTurnId ?? activeTalkerTurnId ?? undefined;
+      if (!pausedForWords) {
+        activeVoiceBusTurnId = null;
+        activeTurnSpeechInputEndedAtMs = null;
+      }
+      inBusBargeIn = true;
+      try {
+        utteranceBus.triggerBargeIn(
+          targetTurnId,
+          deps.holdBrain ? "user_barge_in_pause" : "user_barge_in",
+          pausedForWords ? { preserveTurnForPause: true } : undefined,
+        );
+      } finally {
+        inBusBargeIn = false;
+      }
     }
     silenceNow();
   }
@@ -2665,7 +2718,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     const herName = herFullName(deps.config.value.character);
     if ((speakerPlaying || speaker?.paused) && isSpeechPhrase(said, herName)) {
       clearUtterancePcm();
-      stopSpeaking();
+      stopSpeaking({ preserveActiveTurn: true, bargeInReason: "silence_voice" });
       answeredWithoutBrain(said, "words");
       return "speech-phrase";
     }
@@ -2709,7 +2762,9 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     // keep going"), preserve the active turn signal so the held work continues quietly.
     if (speaker?.paused) {
       stopSpeaking(
-        isActiveSilenceCommand ? { preserveActiveTurn: true } : { suppressBargeIn: true },
+        isActiveSilenceCommand
+          ? { preserveActiveTurn: true, suppressBargeIn: true }
+          : { suppressBargeIn: true },
       );
     }
 
@@ -2933,7 +2988,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
           // practice counts for nothing, so ending one costs him nothing.
           endPracticeAsStopped(isAttached);
           if (pendingApproval || isLocked) {
-            stopSpeaking({ preserveActiveTurn: true });
+            stopSpeaking({ preserveActiveTurn: true, suppressBargeIn: true });
           } else {
             const receipt = await sep.cancelTask(controlCmd.matchedPhrase);
             deps.interruptBrain();
@@ -3027,7 +3082,11 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
           deps.rebuildTrayMenu();
         },
         stopSpeaking: () => {
-          stopSpeaking({ bargeInReason: "voice_stop" });
+          if (!heldNow() && (pendingApproval || isLocked)) {
+            stopSpeaking({ preserveActiveTurn: true, bargeInReason: "silence_voice" });
+          } else {
+            stopSpeaking({ bargeInReason: "voice_stop" });
+          }
         },
         interruptTurn: () => {
           // Held work always stops: what it holds is his to end, question or lock or not.
@@ -3138,7 +3197,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       readBackWant === null ? null : readBack.lineFor(readBackWant, deps.config.value.language);
     if (readOut !== null) {
       // What she was saying goes first; a reply left with words unsaid is marked so.
-      stopSpeaking();
+      stopSpeaking({ preserveActiveTurn: true, suppressBargeIn: true });
       if (canSpeakHere(isLocked)) {
         // The read-out is this turn's answer, so when he heard it is this turn's.
         deps.hearing?.arm();
@@ -3979,14 +4038,17 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         if (speaker?.paused) {
           noWordResumes += 1;
           lastBargeInSnapshot = null;
-          if (noWordResumes >= 2) stopSpeaking();
-          else resumeSpeaking();
+          if (noWordResumes >= 2) {
+            stopSpeaking({ preserveActiveTurn: true, suppressBargeIn: true });
+          } else {
+            resumeSpeaking();
+          }
         }
         if (!routing) reportListener("idle");
       },
       onError: (message, error) => {
         // No words will come to end a pause.
-        if (speaker?.paused) stopSpeaking();
+        if (speaker?.paused) stopSpeaking({ preserveActiveTurn: true, suppressBargeIn: true });
         sendVoice({ type: "error", message: `Listening failed: ${message}` });
         // A listener already replaced (or being replaced) failing late is not this one breaking.
         if (listener === ears && !rebuildingVoice) {
@@ -4068,7 +4130,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     if (typeof state.voice === "boolean") {
       voiceMuted = state.voice;
       if (voiceMuted) {
-        stopSpeaking();
+        stopSpeaking({ preserveActiveTurn: true, suppressBargeIn: true });
       }
     }
     if (typeof state.mic === "boolean") {
@@ -4080,7 +4142,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       if (state.mic && !micMuted) {
         micMuted = true;
         // No words will come to end a pause, or a hold.
-        if (speaker?.paused) stopSpeaking();
+        if (speaker?.paused) stopSpeaking({ preserveActiveTurn: true, suppressBargeIn: true });
         noWordsComing();
         // Listening paused for a rebuild is still his listening: unmuting brings it back.
         listeningBeforeMicMute = listening || pausedForRebuild;
@@ -4249,7 +4311,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
           activeReplyAbort = new AbortController();
           // A new reply replaces whatever she was still saying. Before it is named: a discard
           // here names the reply it drops.
-          stopSpeaking({ preserveActiveTurn: true });
+          stopSpeaking({ preserveActiveTurn: true, suppressBargeIn: true });
           if (activeTalkerTurnId) {
             activeVoiceBusTurnId = activeTalkerTurnId;
           } else {
@@ -4429,7 +4491,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
           if (holdInFlight) settledWhileInFlight = true;
           // Ended by time or a lost link, not by his words: what she still had to say goes.
           if (event.how === "limit" || event.how === "cap" || event.how === "link-closed") {
-            stopSpeaking();
+            stopSpeaking({ preserveActiveTurn: true, suppressBargeIn: true });
           }
         }
         break;

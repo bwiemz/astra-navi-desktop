@@ -92,7 +92,11 @@ export interface DaemonUiBridge extends WorkPresenceUiBridge {
   onFullscreenGameStarted?: (game: string) => void;
   onFullscreenGameEnded?: (game: string) => void;
   onVoiceSpeak?: (text: string, fromDevice: string) => void;
-  onVoiceStopSpeaking?: () => void;
+  onVoiceStopSpeaking?: (options?: {
+    preserveActiveTurn?: boolean;
+    bargeInReason?: string;
+    suppressBargeIn?: boolean;
+  }) => void;
   onVoiceMuteChanged?: (state: { mic: boolean; voice: boolean }) => void;
   onAwayStop?: () => void;
   onDeliverAlertFallback?: (options: { plain: string }) => void;

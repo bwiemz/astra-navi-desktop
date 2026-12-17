@@ -11,10 +11,12 @@ import { ConfigStore, type Config } from "../src/core/config.ts";
 import { ControlSeparationController } from "../src/core/controlSeparation.ts";
 import type { FastVoiceCommandResult } from "../src/core/fastVoiceCommands.ts";
 import { TOOLS } from "../src/core/permissions.ts";
+import { ResourceGovernor } from "../src/core/resourceGovernor.ts";
 import { HOLD_CALLED_LIMIT_MS } from "../src/core/talkOverHold.ts";
 import { SpatialContextBinder, type SpatialContext } from "../src/core/spatialBinding.ts";
 import type { BargeInEvent } from "../src/core/voice/aec.ts";
 import type { ListenerOptions } from "../src/core/voice/listener.ts";
+import { createVoiceAudioHandlers } from "../src/daemon/handlers/voiceAudioHandlers.ts";
 import { createHearingTimeline, type HearingTimeline } from "../src/main/hearingTimeline.ts";
 import { createVoiceController, type VoiceController } from "../src/main/voiceControl.ts";
 import { createVoiceHoldDeps } from "../src/main/voiceHoldWiring.ts";
@@ -1361,5 +1363,234 @@ describe("Audit #4c: negated-cancel & compound silence during an active held cal
     await h.rig.brain.whenIdle();
     expect(h.rig.prompts[0]?.signal.aborted).toBe(true);
     expect(h.rig.prompts[1]?.text).toContain("change that to port 8081");
+  });
+
+  it("shared Tier1SentinelPlane + daemon voice-audio-reflex: barge-in pause, compound silence, 'stop reading', and cancel_task never recurse or kill held Brain work", async () => {
+    async function sharedSentinelHeldRig() {
+      const dir = await mkdtemp(join(tmpdir(), "astra-held-sentinel-"));
+      cleanups.push(() => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }));
+
+      let controllerRef: VoiceController | null = null;
+      const events: VoiceEvent[] = [];
+      const calcResults: string[] = [];
+      const ready = deferred<undefined>();
+      const go = deferred<undefined>();
+      const governor = new ResourceGovernor({ vramBudgetProfile: "16gb" });
+      let stopSpeakingHookCalls = 0;
+
+      const rig = await scriptedBrain(dir, {
+        holdTimers: fakeHoldTimers(),
+        onEmit: (event) => {
+          controllerRef?.onBrainEvent(event);
+        },
+      });
+      cleanups.push(async () => {
+        await rig.brain.dispose();
+        expectNoThrownErrors();
+      });
+      const brainInterruptSpy = vi.spyOn(rig.brain, "interrupt");
+
+      await rig.config.update({
+        voice: {
+          ...rig.config.value.voice,
+          needsName: false,
+          alwaysListening: false,
+          speak: "always",
+        },
+      });
+      await rig.config.whenSaved();
+
+      const sep = new ControlSeparationController({
+        stopTtsAudio: () => {
+          controllerRef?.stopSpeaking({ preserveActiveTurn: true, suppressBargeIn: true });
+        },
+      });
+      const holdDeps = createVoiceHoldDeps({
+        brain: () => rig.brain,
+        attached: () => null,
+        toldStopped: () => undefined,
+      });
+      const spatialBinder = new SpatialContextBinder({
+        getCursorPosition: async () => ({ x: 10, y: 10 }),
+        getWindowAt: async () => null,
+        getElementAtPoint: async () => null,
+        runner: () => Promise.reject(new Error("no desktop queries in this test")),
+      });
+
+      const controller = createVoiceController({
+        config: rig.config,
+        mainWindow: () => null,
+        brain: () => rig.brain,
+        resourceGovernor: () => governor,
+        sendToWindow: (channel, payload) => {
+          if (channel === "voice:event") events.push(payload as VoiceEvent);
+        },
+        interruptBrain: () => rig.brain.interrupt(),
+        ...holdDeps,
+        controlSeparation: () => sep,
+        rebuildTrayMenu: () => undefined,
+        spatialBinder,
+        createBackendOverride: () => ({
+          label: "mock-voice",
+          supports: () => true,
+          warm: async () => undefined,
+          synthesize: async () => ({ samples: new Float32Array(16_000), sampleRate: 16_000 }),
+          rest: async () => undefined,
+          dispose: async () => undefined,
+        }),
+      });
+      controllerRef = controller;
+      cleanups.push(() => controller.dispose());
+
+      // Legacy zero-arg production bridge (`onVoiceStopSpeaking: () => controller.stopSpeaking()`)
+      // sharing the exact same `ResourceGovernor.tier1Sentinel`.
+      const voiceAudio = createVoiceAudioHandlers({
+        config: rig.config,
+        dataPath: dir,
+        workspacePath: dir,
+        getPrivateDirs: () => [],
+        mayDownloadHelper: () => false,
+        getBrain: () => rig.brain,
+        getFastVoiceTimers: () => null,
+        getFastFollowUps: () => null,
+        getMissionInbox: () => null,
+        getGameWatch: () => null,
+        getBuildWatch: () => null,
+        getStandingOrders: () => null,
+        getResourceGovernor: () => governor,
+        getIpcServer: () => null,
+        onVoiceStopSpeaking: () => {
+          stopSpeakingHookCalls += 1;
+          controller.stopSpeaking();
+        },
+      });
+      voiceAudio.open();
+      cleanups.push(async () => {
+        const closed = voiceAudio.beginClose();
+        await Promise.all([closed.voiceClosed, closed.earsClosed]);
+      });
+
+      await controller.createVoice();
+      const listener = controller.listener() as unknown as ListenerInternals;
+      listener.warm = async () => undefined;
+      controller.setListening(true);
+      await vi.waitFor(() => expect(controller.listening()).toBe(true), WAIT);
+
+      const calcTool = (prompt: Prompted) => {
+        const fn = prompt.functions[TOOLS.calculate];
+        if (!fn) throw new Error("missing calculate tool");
+        return (expression: string) => fn.handler({ expression });
+      };
+      rig.script.reply = async (prompt) => {
+        prompt.say("[[thinking]] Calculating 43 times 17 now. Please hold on.");
+        ready.resolve(undefined);
+        await Promise.race([
+          go.promise,
+          new Promise<void>((resolve) => {
+            if (prompt.signal.aborted) resolve();
+            else prompt.signal.addEventListener("abort", () => resolve(), { once: true });
+          }),
+        ]);
+        if (prompt.signal.aborted) return;
+        const out = await calcTool(prompt)("43 * 17");
+        calcResults.push(out);
+        prompt.say("[[happy]] 43 times 17 is 731.");
+      };
+
+      rig.brain.send("What is 43 times 17?", { spoken: true });
+      await ready.promise;
+      await vi.waitFor(
+        () =>
+          expect(
+            events.some(
+              (ev) => ev.type === "audio" && ev.isFiller !== true && ev.text?.includes("Calculating"),
+            ),
+          ).toBe(true),
+        WAIT,
+      );
+      controller.setSpeakerPlaying(true);
+      listener.options.onSpeechStart();
+      await vi.waitFor(() => expect(rig.brain.isHeldForWords()).toBe(true), WAIT);
+
+      return {
+        rig,
+        controller,
+        listener,
+        events,
+        calcResults,
+        brainInterruptSpy,
+        stopSpeakingHookCalls: () => stopSpeakingHookCalls,
+        proceed: () => go.resolve(undefined),
+      };
+    }
+
+    // 1. Barge-in pause (`user_barge_in_pause`): paused speech preserved, Brain never interrupted,
+    //    0 onVoiceStopSpeaking escalation, 1 clean barge-in, then "don't stop everything" finishes with 731.
+    const rPause = await sharedSentinelHeldRig();
+    expect(rPause.controller.speaker()?.paused).toBe(true);
+    expect(rPause.rig.prompts[0]?.signal.aborted).toBe(false);
+    expect(rPause.brainInterruptSpy).toHaveBeenCalledTimes(0);
+    expect(rPause.stopSpeakingHookCalls()).toBe(0);
+    expect(rPause.controller.getUtteranceBusTelemetry().bargeIns).toBe(1);
+    expect(rPause.controller.getUtteranceBusTelemetry().bargeInSuccessRate).toBe(1);
+    const markPause = rPause.events.length;
+    rPause.listener.options.onUtterance("don't stop everything");
+    await vi.waitFor(() => expect(rPause.rig.brain.isHeldForWords()).toBe(false), WAIT);
+    rPause.proceed();
+    await rPause.rig.brain.whenIdle();
+    expect(rPause.calcResults).toEqual(["43 * 17 = 731"]);
+    await vi.waitFor(
+      () =>
+        expect(
+          rPause.events
+            .slice(markPause)
+            .some((e) => e.type === "audio" && e.isFiller !== true && e.text?.includes("731")),
+        ).toBe(true),
+      WAIT,
+    );
+
+    // 2. Compound silence (`"don't stop everything, just be quiet"` -> `silence_voice`):
+    //    0 recursion, 0 Brain interrupts, held calculation still finishes with 731 quietly.
+    const rSilence = await sharedSentinelHeldRig();
+    rSilence.listener.options.onUtterance("don't stop everything, just be quiet");
+    await vi.waitFor(
+      () => expect(rSilence.controller.lastControlReceipt()?.command).toBe("silence_voice"),
+      WAIT,
+    );
+    await vi.waitFor(() => expect(rSilence.rig.brain.isHeldForWords()).toBe(false), WAIT);
+    expect(rSilence.rig.prompts[0]?.signal.aborted).toBe(false);
+    expect(rSilence.brainInterruptSpy).toHaveBeenCalledTimes(0);
+    expect(rSilence.stopSpeakingHookCalls()).toBe(1);
+    expect(rSilence.controller.getUtteranceBusTelemetry().bargeIns).toBe(2);
+    expect(rSilence.controller.getUtteranceBusTelemetry().bargeInSuccessRate).toBe(1);
+    rSilence.proceed();
+    await rSilence.rig.brain.whenIdle();
+    expect(rSilence.calcResults).toEqual(["43 * 17 = 731"]);
+
+    // 3. Speech-only `"stop reading"` (`isSpeechPhrase` -> `silence_voice`):
+    //    0 recursion, 0 Brain interrupts, held calculation still finishes with 731.
+    const rStopReading = await sharedSentinelHeldRig();
+    rStopReading.listener.options.onUtterance("stop reading");
+    await vi.waitFor(() => expect(rStopReading.rig.brain.isHeldForWords()).toBe(false), WAIT);
+    expect(rStopReading.rig.prompts[0]?.signal.aborted).toBe(false);
+    expect(rStopReading.brainInterruptSpy).toHaveBeenCalledTimes(0);
+    expect(rStopReading.stopSpeakingHookCalls()).toBe(1);
+    expect(rStopReading.controller.getUtteranceBusTelemetry().bargeIns).toBe(2);
+    expect(rStopReading.controller.getUtteranceBusTelemetry().bargeInSuccessRate).toBe(1);
+    rStopReading.proceed();
+    await rStopReading.rig.brain.whenIdle();
+    expect(rStopReading.calcResults).toEqual(["43 * 17 = 731"]);
+
+    // 4. Genuine `"cancel everything"` (`cancel_task`): aborts held Brain with 0 recursion & rate === 1.
+    const rCancel = await sharedSentinelHeldRig();
+    rCancel.listener.options.onUtterance("cancel everything");
+    await vi.waitFor(() => expect(rCancel.rig.prompts[0]?.signal.aborted).toBe(true), WAIT);
+    expect(rCancel.brainInterruptSpy.mock.calls.length).toBeGreaterThanOrEqual(1);
+    expect(rCancel.stopSpeakingHookCalls()).toBe(1);
+    expect(rCancel.controller.getUtteranceBusTelemetry().bargeIns).toBe(2);
+    expect(rCancel.controller.getUtteranceBusTelemetry().bargeInSuccessRate).toBe(1);
+    rCancel.proceed();
+    await rCancel.rig.brain.whenIdle();
+    expect(rCancel.calcResults).toEqual([]);
   });
 });

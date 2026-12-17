@@ -1548,7 +1548,7 @@ export async function openCompanionPage(
         },
         onStageReaction: (event, detail) => sendToWindow("stage:reaction", { event, detail }),
         onVoiceSpeak: (text, from) => voice?.sendVoice({ type: "heard", text, from }),
-        onVoiceStopSpeaking: () => voice?.stopSpeaking(),
+        onVoiceStopSpeaking: (stopOptions) => voice?.stopSpeaking(stopOptions),
         onAwayStop: () => interruptBrain(),
         ...options.daemon?.uiBridge,
       },
