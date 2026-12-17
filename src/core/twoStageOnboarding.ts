@@ -1,6 +1,7 @@
-import { createWriteStream } from "node:fs";
-import { lstat, mkdir, rename, rm } from "node:fs/promises";
+import { lstat, mkdir, rm, type FileHandle } from "node:fs/promises";
 import { basename, dirname, isAbsolute, relative, resolve } from "node:path";
+import { renameReplacing, syncFolder } from "./durableFile.ts";
+import { openResumablePartFile, resolveResumablePartPath } from "./modelBundle.ts";
 import {
   BRAIN_MODELS,
   VISION_SIDECAR_MODELS,
@@ -342,7 +343,7 @@ export async function downloadPinnedFileWithRange(
       `Refused download destination mismatch for artifact "${withoutSecrets(options.artifact.fileName)}".`,
     );
   }
-  const partPath = `${destPath}.part`;
+  const partPath = resolveResumablePartPath(destPath);
   const allowedOrigins = options.allowedOrigins ?? DEFAULT_ALLOWED_MODEL_ORIGINS;
   const fetchImpl = options.fetchImpl ?? fetch;
   const enableXet = options.enableXetCasHeaders !== false;
@@ -397,7 +398,8 @@ export async function downloadPinnedFileWithRange(
     await response.body?.cancel().catch(() => undefined);
     const partCheck = await fileMatchesPin(partPath, digest);
     if (partCheck.ok) {
-      await rename(partPath, destPath);
+      await renameReplacing(partPath, destPath);
+      await syncFolder(dirname(destPath));
       await recordPinVerified(destPath, digest);
       return {
         ok: true,
@@ -458,10 +460,13 @@ export async function downloadPinnedFileWithRange(
   const startedAt = Date.now();
   let receivedBytes = resumedFromBytes;
 
-  const writer = createWriteStream(partPath, {
-    flags: isPartialAppend ? "a" : "w",
-    mode: 0o600,
-  });
+  let handle: FileHandle;
+  try {
+    handle = await openResumablePartFile(partPath, isPartialAppend);
+  } catch (error) {
+    await response.body?.cancel().catch(() => undefined);
+    throw error;
+  }
 
   try {
     const reader = response.body?.getReader();
@@ -475,13 +480,7 @@ export async function downloadPinnedFileWithRange(
             next.value.byteOffset,
             next.value.byteLength,
           );
-          await new Promise<void>((resolveWrite, rejectWrite) => {
-            if (!writer.write(buf, (err) => (err ? rejectWrite(err) : undefined))) {
-              writer.once("drain", () => resolveWrite());
-            } else {
-              resolveWrite();
-            }
-          });
+          await handle.write(buf);
           receivedBytes += buf.byteLength;
           const elapsedSec = Math.max(0.05, (Date.now() - startedAt) / 1000);
           const sessionBytes = Math.max(0, receivedBytes - resumedFromBytes);
@@ -500,9 +499,9 @@ export async function downloadPinnedFileWithRange(
       }
     } else {
       const buf = Buffer.from(await response.arrayBuffer());
-      await new Promise<void>((resolveWrite, rejectWrite) => {
-        writer.write(buf, (err) => (err ? rejectWrite(err) : resolveWrite()));
-      });
+      if (buf.byteLength > 0) {
+        await handle.write(buf);
+      }
       receivedBytes += buf.byteLength;
       options.onProgress?.({
         receivedBytes,
@@ -513,15 +512,12 @@ export async function downloadPinnedFileWithRange(
         xetCas,
       });
     }
-    await new Promise<void>((resolveEnd, rejectEnd) => {
-      writer.end((err?: Error | null) => (err ? rejectEnd(err) : resolveEnd()));
-    });
-  } catch (error) {
-    writer.destroy();
-    throw error;
+    await handle.sync();
+  } finally {
+    await handle.close().catch(() => undefined);
   }
 
-  // Mandatory full-file `pinnedDigest.ts` SHA-256 verification BEFORE atomic rename!
+  // Mandatory full-file `pinnedDigest.ts` SHA-256 verification BEFORE durable atomic rename!
   const verified = await fileMatchesPin(partPath, digest);
   if (!verified.ok) {
     await rm(partPath, { force: true });
@@ -530,7 +526,8 @@ export async function downloadPinnedFileWithRange(
     throw new PinnedDigestMismatchError(options.artifact.label, digest, verified.actual, true);
   }
 
-  await rename(partPath, destPath);
+  await renameReplacing(partPath, destPath);
+  await syncFolder(dirname(destPath));
   await recordPinVerified(destPath, digest);
 
   return {

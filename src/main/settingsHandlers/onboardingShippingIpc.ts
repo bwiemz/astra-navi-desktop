@@ -29,6 +29,7 @@ import type {
   BindLocalServerResult,
   TwoStageWarmupStartRequest,
 } from "../../shared/v61OnboardingShippingIpc.ts";
+import { openSanitizedExternalUrl } from "../desktopIpc.ts";
 import type { SettingsIpcDeps } from "../settingsIpc.ts";
 
 /**
@@ -448,7 +449,10 @@ export function registerOnboardingShippingIpc(ctx: OnboardingShippingIpcDeps): v
         return { ok: false, error: "Refused non-GitHub issue URL." };
       }
       try {
-        await shell.openExternal(url);
+        const opened = await openSanitizedExternalUrl(url);
+        if (!opened) {
+          return { ok: false, error: "Refused unsafe external GitHub issue URL." };
+        }
       } catch {
         // Headless CI / tests may not have an external browser opener.
       }

@@ -124,6 +124,18 @@ export interface DesktopIpcDeps {
   };
 }
 
+/**
+ * Single sanctioned `shell.openExternal` entrypoint for main-process IPC handlers.
+ * Always validates `url` through `sanitizeExternalOpenUrl` (blocking non-HTTPS/HTTP,
+ * credentials, loopback, link-local, and RFC-1918 targets) before invoking Electron.
+ */
+export async function openSanitizedExternalUrl(url: unknown): Promise<string | null> {
+  const safeUrl = sanitizeExternalOpenUrl(url);
+  if (!safeUrl) return null;
+  await shell.openExternal(safeUrl);
+  return safeUrl;
+}
+
 export function registerDesktopIpc(deps: DesktopIpcDeps): void {
   const { config, fromMainWindow } = deps;
 
