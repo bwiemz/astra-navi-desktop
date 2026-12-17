@@ -1,4 +1,4 @@
-import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -49,6 +49,11 @@ function makeSolidFrame(
     luma: new Uint8Array((overrides.width ?? W) * (overrides.height ?? H)).fill(lumaValue),
     app: overrides.app ?? "UnrealEditor",
     title: overrides.title ?? "HorizonGame - Unreal Editor",
+    ...(overrides.appName !== undefined ? { appName: overrides.appName } : {}),
+    ...(overrides.processName !== undefined ? { processName: overrides.processName } : {}),
+    ...(overrides.windowTitle !== undefined ? { windowTitle: overrides.windowTitle } : {}),
+    ...(overrides.windowId !== undefined ? { windowId: overrides.windowId } : {}),
+    ...(overrides.sourceApp !== undefined ? { sourceApp: overrides.sourceApp } : {}),
     ...(overrides.isPrivate !== undefined ? { isPrivate: overrides.isPrivate } : {}),
   };
 }
@@ -2331,5 +2336,361 @@ describe("PR 1 — Tiled Visual Change Detection & Foreground Co-Working Session
     expect(cliInvocations[0]?.args).not.toContain("root");
     expect(cliInvocations[0]?.args.join(" ")).not.toContain("VirtualScreen");
     expect(readdirSync(workDir)).toEqual([]);
+  });
+
+  it("Audit #4a: rejects conflicting, spoofed, or missing custom capture-provider metadata BEFORE buffering (0 incorrect frames buffered, raw pixels zeroed)", async () => {
+    const dir = makeTempDir("astra-cowork-audit4a-");
+    const workDir = join(dir, "work");
+    const config = new ConfigStore(join(dir, "config.json"));
+    const guard = new AntiCheatBoundaryGuard();
+    const { loadSharp } = await import("../src/core/lazySharp.ts");
+    const sharp = await loadSharp();
+    const makePng = async () =>
+      sharp({
+        create: { width: 320, height: 180, channels: 3, background: { r: 220, g: 40, b: 80 } },
+      })
+        .png()
+        .toBuffer();
+
+    const unrealWindow = {
+      id: "w-ue-1",
+      pid: 4100,
+      app: "UnrealEditor",
+      title: "HorizonGame - Unreal Editor",
+      active: true,
+      minimized: false,
+      x: 0,
+      y: 0,
+      width: 1280,
+      height: 720,
+    };
+    const vscodeWindow = {
+      id: "w-vscode-2",
+      pid: 4200,
+      app: "VSCode",
+      title: "workspace - Visual Studio Code",
+      active: true,
+      minimized: false,
+      x: 0,
+      y: 0,
+      width: 1280,
+      height: 720,
+    };
+    const calcWindow = {
+      id: "w-calc-3",
+      pid: 4300,
+      app: "Calculator",
+      title: "Calculator",
+      active: true,
+      minimized: false,
+      x: 100,
+      y: 100,
+      width: 400,
+      height: 500,
+    };
+
+    // 1. Custom `windowScopedCapture` WITH live OS adapter returning UnrealEditor,
+    //    while custom provider returns conflicting app/appName/processName/sourceApp/windowTitle/windowId/missing identity!
+    type BadProviderCase = {
+      name: string;
+      payload: (png: Buffer) => Record<string, unknown>;
+      postSwitchTo?: typeof vscodeWindow | typeof calcWindow;
+      allowedApps?: string[];
+    };
+    const badCases: BadProviderCase[] = [
+      {
+        name: "conflicting app (Calculator while foreground is UnrealEditor)",
+        payload: (png) => ({ png, app: "Calculator", title: "HorizonGame - Unreal Editor" }),
+      },
+      {
+        name: "conflicting appName (Calculator)",
+        payload: (png) => ({ png, appName: "Calculator", title: "HorizonGame - Unreal Editor" }),
+      },
+      {
+        name: "internally contradictory app vs processName (UnrealEditor vs calc.exe)",
+        payload: (png) => ({
+          png,
+          app: "UnrealEditor",
+          processName: "calc.exe",
+          title: "HorizonGame - Unreal Editor",
+        }),
+      },
+      {
+        name: "internally contradictory app vs sourceApp (UnrealEditor vs Slack)",
+        payload: (png) => ({
+          png,
+          app: "UnrealEditor",
+          sourceApp: "Slack",
+          title: "HorizonGame - Unreal Editor",
+        }),
+      },
+      {
+        name: "conflicting windowTitle (Calculator while foreground is HorizonGame - Unreal Editor)",
+        payload: (png) => ({
+          png,
+          app: "UnrealEditor",
+          windowTitle: "Calculator",
+        }),
+      },
+      {
+        name: "internally contradictory title vs windowTitle",
+        payload: (png) => ({
+          png,
+          app: "UnrealEditor",
+          title: "HorizonGame - Unreal Editor",
+          windowTitle: "Private Notes - Obsidian",
+        }),
+      },
+      {
+        name: "substring-spoofed windowTitle ('e' / mid-word 'Edit')",
+        payload: (png) => ({
+          png,
+          app: "UnrealEditor",
+          windowTitle: "Edit",
+        }),
+      },
+      {
+        name: "conflicting windowId (w-calc-3 while foreground is w-ue-1)",
+        payload: (png) => ({
+          png,
+          app: "UnrealEditor",
+          title: "HorizonGame - Unreal Editor",
+          windowId: "w-calc-3",
+        }),
+      },
+      {
+        name: "missing app identity while app-restricted",
+        payload: (png) => ({ png }),
+      },
+      {
+        name: "unknown sentinel app identity while app-restricted",
+        payload: (png) => ({ png, app: "unknown", title: "HorizonGame - Unreal Editor" }),
+      },
+      {
+        name: "post-capture foreground switched to another allowed app (VSCode) contradicting UnrealEditor payload",
+        payload: (png) => ({
+          png,
+          app: "UnrealEditor",
+          title: "HorizonGame - Unreal Editor",
+          windowId: "w-ue-1",
+        }),
+        postSwitchTo: vscodeWindow,
+        allowedApps: ["Unreal Editor", "VSCode"],
+      },
+      {
+        name: "post-capture foreground switched to out-of-scope Calculator contradicting UnrealEditor payload",
+        payload: (png) => ({
+          png,
+          app: "UnrealEditor",
+          title: "HorizonGame - Unreal Editor",
+          windowId: "w-ue-1",
+        }),
+        postSwitchTo: calcWindow,
+      },
+    ];
+
+    for (const testCase of badCases) {
+      let currentActive = unrealWindow;
+      const capturedPngs: Buffer[] = [];
+      const fakeAdapter = {
+        platform: "linux" as const,
+        windowManager: {
+          layout: async () => ({ width: 1920, height: 1080, windows: [currentActive] }),
+          windowAt: async () => null,
+          act: async () => false,
+          lockScreen: async () => undefined,
+        },
+        screenCapture: {
+          captureScreen: async () => undefined,
+          captureWindow: async () => undefined,
+        },
+      };
+      const sight = new Sight(join(dir, "cache"), workDir, {
+        adapter: fakeAdapter as never,
+        windowScopedCapture: async () => {
+          const png = await makePng();
+          capturedPngs.push(png);
+          if (testCase.postSwitchTo) {
+            currentActive = testCase.postSwitchTo;
+          }
+          return testCase.payload(png) as never;
+        },
+      });
+      const ctrl = sight.createCoWorkingSession();
+      ctrl.startSession({
+        scope: { apps: testCase.allowedApps ?? ["Unreal Editor"] },
+        sampleFrame: sight.createProductionCoWorkingFrameSampler(),
+      });
+      const outcome = await ctrl.sampleOnce();
+      const status = ctrl.getStatus();
+      const tel = ctrl.getTelemetry();
+
+      expect(outcome.captured, testCase.name).toBe(false);
+      expect(outcome.suppressed, testCase.name).toBe(true);
+      expect(outcome.suppressionReason, testCase.name).toBe("metadata_conflict");
+      expect(status.bufferedFrames, testCase.name).toBe(0);
+      expect(status.framesCaptured, testCase.name).toBe(0);
+      expect(tel.framesEvaluated, testCase.name).toBe(0);
+      expect(tel.rejectedMetadataConflict, testCase.name).toBe(1);
+      // Raw provider pixel buffer MUST be zeroized immediately!
+      expect(capturedPngs.length, testCase.name).toBe(1);
+      expect(capturedPngs[0]?.every((b) => b === 0), testCase.name).toBe(true);
+      ctrl.stopSession("case-done");
+    }
+
+    // 2. Custom `captureCoWorkingFrame` (RGBA) with NO adapter (controller getActiveWindowMeta only):
+    //    previously `resolveMeta()` returned `options.windowMeta` and ignored conflicting provider metadata!
+    const rgbaBuf = new Uint8Array(64 * 36 * 4).fill(180);
+    const customSight = new Sight(join(dir, "cache-custom"), workDir, {
+      captureCoWorkingFrame: async () => ({
+        rgba: rgbaBuf,
+        width: 64,
+        height: 36,
+        app: "Calculator",
+        processName: "calc.exe",
+        title: "Calculator",
+      }),
+    });
+    const customCtrl = customSight.createCoWorkingSession({
+      getActiveWindowMeta: () => ({
+        app: "UnrealEditor",
+        title: "HorizonGame - Unreal Editor",
+        windowId: "w-ue-1",
+      }),
+    });
+    customCtrl.startSession({
+      scope: { apps: ["Unreal Editor"] },
+      sampleFrame: customSight.createProductionCoWorkingFrameSampler(),
+    });
+    const rgbaOutcome = await customCtrl.sampleOnce();
+    expect(rgbaOutcome.suppressed).toBe(true);
+    expect(rgbaOutcome.suppressionReason).toBe("metadata_conflict");
+    expect(customCtrl.getStatus().bufferedFrames).toBe(0);
+    expect(customCtrl.getTelemetry().rejectedMetadataConflict).toBe(1);
+    expect(rgbaBuf.every((b) => b === 0)).toBe(true);
+    customCtrl.stopSession("rgba-done");
+
+    // 3. Direct custom `sampleFrame` on CoWorkingSessionController with post-capture foreground switch
+    //    AND direct `sight.cowork.pushFrame` RPC with conflicting `processName` / `windowId`!
+    let liveMetaForSampler: CoWorkingWindowMeta = {
+      app: "UnrealEditor",
+      title: "HorizonGame - Unreal Editor",
+      windowId: "w-ue-1",
+    };
+    const samplerLumas: Uint8Array[] = [];
+    const directCtrl = new CoWorkingSessionController({
+      getActiveWindowMeta: () => liveMetaForSampler,
+    });
+    directCtrl.startSession({
+      scope: { apps: ["Unreal Editor", "VSCode"] },
+      sampleFrame: async () => {
+        // Foreground flips to VSCode mid-capture while provider still claims UnrealEditor!
+        liveMetaForSampler = {
+          app: "VSCode",
+          title: "workspace - Visual Studio Code",
+          windowId: "w-vscode-2",
+        };
+        const f = makeSolidFrame(200, {
+          app: "UnrealEditor",
+          title: "HorizonGame - Unreal Editor",
+          windowId: "w-ue-1",
+        });
+        samplerLumas.push(f.luma);
+        return f;
+      },
+    });
+    const postMismatch = await directCtrl.sampleOnce();
+    expect(postMismatch.suppressed).toBe(true);
+    expect(postMismatch.suppressionReason).toBe("metadata_conflict");
+    expect(directCtrl.getStatus().bufferedFrames).toBe(0);
+    expect(directCtrl.getTelemetry().rejectedMetadataConflict).toBe(1);
+    expect(samplerLumas.length).toBe(1);
+    expect(samplerLumas[0]?.every((b) => b === 0)).toBe(true);
+    directCtrl.stopSession("direct-done");
+
+    // 4. RPC `sight.cowork.pushFrame` rejects conflicting `processName` and extension-spoofed names (`UnrealEditor.bin` vs `Calculator.bin`)
+    const rpcSight = new Sight(join(dir, "cache-rpc"), workDir);
+    const rpcHandlers = createSightCoworkHandlers({
+      config,
+      getReach: () => ({ handsServices: { sight: rpcSight, antiCheatGuard: guard } }) as never,
+      getEngine: () => null,
+      getSharedAttention: () => null,
+      isLocked: () => false,
+    });
+    const rpcCtx = { emitEvent: () => undefined };
+    await rpcHandlers["sight.cowork.start"]?.(
+      { intervalMs: 60_000, scope: { apps: ["Unreal Editor"] } },
+      rpcCtx,
+    );
+    const rpcConflict = (await rpcHandlers["sight.cowork.pushFrame"]?.(
+      {
+        width: W,
+        height: H,
+        app: "UnrealEditor",
+        processName: "calc.exe",
+        title: "HorizonGame - Unreal Editor",
+        lumaBase64: Buffer.from(new Uint8Array(W * H).fill(150)).toString("base64"),
+      },
+      rpcCtx,
+    )) as {
+      outcome: { suppressed: boolean; suppressionReason?: string };
+      telemetry: { rejectedMetadataConflict: number };
+    };
+    expect(rpcConflict.outcome.suppressed).toBe(true);
+    expect(rpcConflict.outcome.suppressionReason).toBe("metadata_conflict");
+    expect(rpcConflict.telemetry.rejectedMetadataConflict).toBe(1);
+    expect(rpcSight.getCoWorkingStatus().bufferedFrames).toBe(0);
+
+    // Extension-spoofed app names (`UnrealEditor.bin` vs `Calculator.bin`) must NOT match!
+    const spoofPush = rpcSight.pushVideoFrame(
+      makeSolidFrame(99, {
+        app: "UnrealEditor.bin",
+        processName: "Calculator.bin",
+        title: "HorizonGame",
+      }),
+    );
+    expect(spoofPush.buffered).toBe(false);
+    expect(rpcSight.recentVideoFrames()).toEqual([]);
+    await rpcHandlers["sight.cowork.stop"]?.({}, rpcCtx);
+
+    // 5. Positive control: custom `windowScopedCapture` returning fully consistent metadata IS buffered!
+    const goodAdapter = {
+      platform: "linux" as const,
+      windowManager: {
+        layout: async () => ({ width: 1920, height: 1080, windows: [unrealWindow] }),
+        windowAt: async () => null,
+        act: async () => false,
+        lockScreen: async () => undefined,
+      },
+      screenCapture: {
+        captureScreen: async () => undefined,
+        captureWindow: async () => undefined,
+      },
+    };
+    const goodSight = new Sight(join(dir, "cache-good"), workDir, {
+      adapter: goodAdapter as never,
+      windowScopedCapture: async () => ({
+        png: await makePng(),
+        app: "UnrealEditor",
+        appName: "Unreal Editor",
+        processName: "UnrealEditor.exe",
+        sourceApp: "com.epicgames.UnrealEditor",
+        title: "HorizonGame",
+        windowTitle: "HorizonGame - Unreal Editor",
+        windowId: "w-ue-1",
+      }),
+    });
+    const goodCtrl = goodSight.createCoWorkingSession();
+    goodCtrl.startSession({
+      scope: { apps: ["Unreal Editor"] },
+      sampleFrame: goodSight.createProductionCoWorkingFrameSampler(),
+    });
+    const goodOutcome = await goodCtrl.sampleOnce();
+    expect(goodOutcome.captured).toBe(true);
+    expect(goodOutcome.suppressed).toBe(false);
+    expect(goodCtrl.getStatus().bufferedFrames).toBe(1);
+    expect(goodCtrl.getTelemetry().rejectedMetadataConflict).toBe(0);
+    goodCtrl.stopSession("good-done");
+    expect(existsSync(workDir) ? readdirSync(workDir) : []).toEqual([]);
   });
 });
