@@ -14,6 +14,7 @@ import {
   type LocalServerProbeTarget,
 } from "../src/core/localServerDiscovery.ts";
 import {
+  resolveSafeArtifactPath,
   TwoStageOnboardingManager,
   type OnboardingModelArtifact,
 } from "../src/core/twoStageOnboarding.ts";
@@ -443,5 +444,65 @@ describe("Phase v6.1 Track 2: Loopback Auto-Discovery, Hardware-Fit Badge & Two-
     expect(useLocalServer.tier).toBe("use-local-server");
     expect(useLocalServer.badgeLabel).toBe("Use local server");
     expect(useLocalServer.estimatedGpuLayerPercent).toBe(0);
+  });
+
+  it("rejects path traversal and unsafe artifact.fileName values before creating directories or writing outside modelsDir", async () => {
+    const parentDir = await makeTempDir("astra-v61-traversal-");
+    const modelsDir = join(parentDir, "models");
+    const payload = Buffer.from("SAFE_TEST_BYTES", "utf8");
+    const validSha = sha256Hex(payload);
+
+    const srv = await listenLoopbackHttp((_req, res) => {
+      res.writeHead(200, { "Content-Type": "application/octet-stream" });
+      res.end(payload);
+    });
+    const origin = `http://127.0.0.1:${srv.port}`;
+
+    const badNames = [
+      "../escaped.gguf",
+      "..\\escaped.gguf",
+      "/etc/passwd",
+      "sub/nested.gguf",
+      "bad\0name.gguf",
+      "..",
+      ".",
+      "",
+      "C:evil.gguf",
+      " leading-space.gguf",
+    ];
+    for (const bad of badNames) {
+      expect(() => resolveSafeArtifactPath(modelsDir, bad), bad).toThrow(/unsafe|non-string/i);
+    }
+
+    const manager = new TwoStageOnboardingManager({
+      modelsDir,
+      allowedOrigins: [origin],
+    });
+    const safeArtifact: OnboardingModelArtifact = {
+      id: "safe",
+      label: "Safe",
+      fileName: "safe.gguf",
+      url: `${origin}/model.gguf`,
+      sizeBytes: payload.length,
+      sha256: validSha,
+    };
+
+    expect(() =>
+      manager.start({
+        stage1Artifact: { ...safeArtifact, fileName: "../escaped-stage1.gguf" },
+        stage2Artifact: safeArtifact,
+      }),
+    ).toThrow(/unsafe/i);
+
+    expect(() =>
+      manager.start({
+        stage1Artifact: safeArtifact,
+        stage2Artifact: { ...safeArtifact, fileName: "../escaped-stage2.gguf" },
+      }),
+    ).toThrow(/unsafe/i);
+
+    expect(existsSync(join(parentDir, "escaped-stage1.gguf"))).toBe(false);
+    expect(existsSync(join(parentDir, "escaped-stage2.gguf"))).toBe(false);
+    expect(existsSync(modelsDir)).toBe(false);
   });
 });

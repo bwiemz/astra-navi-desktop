@@ -246,12 +246,21 @@ export function applyBinaryDeltaPatch(
   }
   let xored: Buffer;
   try {
-    xored = gunzipSync(buf.subarray(headerLen));
-  } catch {
+    // Bound decompression strictly to declared targetLen (already <= MAX_BINARY_DELTA_TARGET_BYTES)
+    // so crafted gzip bombs abort inside zlib without allocating multi-megabyte buffers.
+    xored = gunzipSync(buf.subarray(headerLen), { maxOutputLength: Math.max(1, targetLen) });
+  } catch (err) {
+    const isLimitErr =
+      err !== null &&
+      typeof err === "object" &&
+      "code" in err &&
+      (err as { code?: unknown }).code === "ERR_BUFFER_TOO_LARGE";
     return {
       ok: false,
-      code: "DELTA_CORRUPT_PAYLOAD",
-      reason: "Binary delta payload failed decompression (corrupt bytes).",
+      code: isLimitErr ? "DELTA_DECOMPRESS_LIMIT" : "DELTA_CORRUPT_PAYLOAD",
+      reason: isLimitErr
+        ? `Binary delta payload exceeded declared decompressed output ceiling (${targetLen} bytes).`
+        : "Binary delta payload failed decompression (corrupt bytes).",
     };
   }
   if (xored.length !== targetLen) {

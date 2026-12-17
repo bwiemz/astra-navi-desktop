@@ -6,6 +6,7 @@ import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
+import { gzipSync } from "node:zlib";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   buildEffectiveElectronBuilderConfig,
@@ -462,6 +463,90 @@ describe("Phase v6.1 Track 2: Cross-OS Signed Shipping Closure", () => {
     ).toBe("msix");
     for (const ch of ["flatpak", "msix", "steam", "itch", "homebrew", "deb", "rpm", "aur"] as const) {
       expect(IN_APP_UPDATE_DISABLED_CHANNELS.has(ch)).toBe(true);
+    }
+  });
+
+  it("aborts ANDELTA1 gzip-bomb payloads via bounded gunzipSync maxOutputLength and falls back to verified full .zip", async () => {
+    const tmp = await makeTempDir("astra-v61-gzip-bomb-");
+    const dataDir = join(tmp, "data");
+    const stagingDir = join(tmp, "staging");
+    const recoveryDir = join(tmp, "recovery");
+    await mkdir(dataDir, { recursive: true, mode: 0o700 });
+
+    const { publicKeyPem, privateKeyPem } = makeEd25519KeyPair();
+    const baseZip = Buffer.from("ASTRA_BASE_ARCHIVE_V1_0_0", "utf8");
+    const targetZip = Buffer.from("ASTRA_TARGET_ZIP_V1_1_0", "utf8");
+
+    // Craft a ~64 MiB zero-filled gzip bomb inside an ANDELTA1 header claiming targetLen = 16
+    const bombGzip = gzipSync(Buffer.alloc(64 * 1024 * 1024));
+    const header = Buffer.alloc(8 + 32 + 32 + 4);
+    Buffer.from("ANDELTA1", "ascii").copy(header, 0);
+    createHash("sha256").update(baseZip).digest().copy(header, 8);
+    createHash("sha256").update(targetZip).digest().copy(header, 40);
+    header.writeUInt32LE(16, 72);
+    const bombDelta = Buffer.concat([header, bombGzip]);
+
+    const rssBefore = process.memoryUsage().rss;
+    const directRes = applyBinaryDeltaPatch(baseZip, bombDelta);
+    const rssDeltaMiB = (process.memoryUsage().rss - rssBefore) / (1024 * 1024);
+
+    expect(directRes.ok).toBe(false);
+    if (!directRes.ok) {
+      expect(directRes.code).toBe("DELTA_DECOMPRESS_LIMIT");
+    }
+    expect(rssDeltaMiB).toBeLessThan(16);
+
+    // Even if signed by a trusted key, SignedUpdater aborts decompression and falls back to full .zip!
+    const enc = new EncryptedStore({
+      dataDir,
+      passphrase: "v61-gzip-bomb-fallback-pass",
+    });
+    const feed = generateMacDeltaFeed({
+      version: "1.1.0",
+      arch: "arm64",
+      sequenceNumber: 26,
+      issuedAt: "2026-12-08T00:00:00.000Z",
+      expiresAt: "2026-12-22T00:00:00.000Z",
+      fullZipUrl:
+        "https://github.com/bwiemz/astra-navi-desktop/releases/download/v1.1.0/Astra-1.1.0-arm64-mac.zip",
+      fullZipSha256: sha256Hex(targetZip),
+      fullZipSizeBytes: targetZip.byteLength,
+      deltas: [
+        {
+          fromVersion: "1.0.0",
+          deltaUrl:
+            "https://github.com/bwiemz/astra-navi-desktop/releases/download/v1.1.0/Astra-1.0.0-to-1.1.0-arm64.delta",
+          deltaSha256: sha256Hex(bombDelta),
+          deltaSizeBytes: bombDelta.byteLength,
+          deltaSignature: signMacDeltaPackage(bombDelta, privateKeyPem),
+        },
+      ],
+      privateKeyPem,
+    });
+
+    const updater = new SignedUpdater({
+      encryptedStore: enc,
+      currentVersion: "1.0.0",
+      trustedPublicKeysPem: [publicKeyPem],
+      stagingDir,
+      externalRecoveryDir: recoveryDir,
+      platform: "darwin",
+      arch: "arm64",
+      nowMs: () => NOW,
+    });
+    const res = await updater.stageMacBinaryDeltaUpdate({
+      rawFeed: feed,
+      baseArchiveBytes: baseZip,
+      deltaBytes: bombDelta,
+      fullZipBytes: targetZip,
+    });
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.usedDelta).toBe(false);
+      expect(res.fallbackTriggered).toBe(true);
+      expect(res.fallbackAudit?.failureStage).toBe("delta-patch-apply");
+      expect(res.fallbackAudit?.failureCode).toBe("DELTA_DECOMPRESS_LIMIT");
+      expect((await readFile(res.staged.artifactPath)).equals(targetZip)).toBe(true);
     }
   });
 });

@@ -1,6 +1,6 @@
 import { createWriteStream } from "node:fs";
 import { lstat, mkdir, rename, rm } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, relative, resolve } from "node:path";
 import {
   BRAIN_MODELS,
   VISION_SIDECAR_MODELS,
@@ -258,6 +258,60 @@ async function fetchWithPinnedRedirects(
   throw new Error(`Exceeded maximum redirect hops (${MAX_REDIRECTS}) while downloading model.`);
 }
 
+function hasControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
+/**
+ * Validates that an onboarding artifact `fileName` is a single safe basename with zero path
+ * separators, traversal segments, drive specifiers, or control characters, and resolves strictly
+ * inside `modelsDir`.
+ */
+export function resolveSafeArtifactPath(modelsDir: string, fileName: string): string {
+  if (typeof fileName !== "string") {
+    throw new Error("Refused non-string model artifact fileName.");
+  }
+  const trimmed = fileName.trim();
+  if (
+    trimmed.length === 0 ||
+    trimmed !== fileName ||
+    trimmed.length > 255 ||
+    hasControlChar(trimmed) ||
+    trimmed === "." ||
+    trimmed === ".." ||
+    trimmed.includes("/") ||
+    trimmed.includes("\\") ||
+    trimmed.includes(":") ||
+    trimmed.includes("..") ||
+    basename(trimmed) !== trimmed
+  ) {
+    throw new Error(
+      `Refused unsafe model artifact fileName "${withoutSecrets(String(fileName).slice(0, 80))}".`,
+    );
+  }
+  const root = resolve(modelsDir);
+  const candidate = resolve(root, trimmed);
+  const rel = relative(root, candidate);
+  if (
+    !rel ||
+    rel === "." ||
+    rel === ".." ||
+    rel.startsWith("..") ||
+    rel.includes("/") ||
+    rel.includes("\\") ||
+    isAbsolute(rel)
+  ) {
+    throw new Error(
+      `Refused model artifact path escaping modelsDir: "${withoutSecrets(trimmed)}".`,
+    );
+  }
+  return candidate;
+}
+
 async function assertNotSymlink(filePath: string): Promise<number> {
   const st = await lstat(filePath).catch(() => null);
   if (!st) return 0;
@@ -282,7 +336,12 @@ export async function downloadPinnedFileWithRange(
     );
   }
 
-  const destPath = resolve(options.destPath);
+  const destPath = resolveSafeArtifactPath(dirname(resolve(options.destPath)), options.artifact.fileName);
+  if (destPath !== resolve(options.destPath)) {
+    throw new Error(
+      `Refused download destination mismatch for artifact "${withoutSecrets(options.artifact.fileName)}".`,
+    );
+  }
   const partPath = `${destPath}.part`;
   const allowedOrigins = options.allowedOrigins ?? DEFAULT_ALLOWED_MODEL_ORIGINS;
   const fetchImpl = options.fetchImpl ?? fetch;
@@ -705,8 +764,8 @@ export class TwoStageOnboardingManager {
       input.stage2Artifact ??
       resolveStage2PrimaryArtifact(input.primaryTier ?? "auto", input.totalVramBytes ?? null);
 
-    const stage1Dest = join(this.options.modelsDir, stage1Artifact.fileName);
-    const stage2Dest = join(this.options.modelsDir, stage2Artifact.fileName);
+    const stage1Dest = resolveSafeArtifactPath(this.options.modelsDir, stage1Artifact.fileName);
+    const stage2Dest = resolveSafeArtifactPath(this.options.modelsDir, stage2Artifact.fileName);
 
     if (!this.stage1 || this.stage1.artifact.fileName !== stage1Artifact.fileName) {
       this.stage1 = {
