@@ -532,6 +532,108 @@ describe("universal wire context fit (ManagedLlamaChatSession & OpenAiCompatible
     expect(fitTight.messages.some((m) => String(m.content).includes("1499かける0.85"))).toBe(true);
   });
 
+  it("preserves Turn 0 on unified-main 45-tool (~31.2 KB JSON) 16K follow-through retries while compacting genuine overflows and CJK schemas conservatively", () => {
+    // Reproduces the exact unified-main (#290) 45-tool wire footprint measured on Qwen3.5-9B:
+    // ~14.2 KB system prompt + ~31.2 KB OpenAI JSON tool schemas + Turn 0 with [ship's clock]/[form]
+    // (or a short weather tool call) + follow-through retry prompt on 16K context (targetInput 13,107).
+    const full45Tools = Array.from({ length: 45 }, (_, i) => ({
+      type: "function",
+      function: {
+        name: `unified_tool_${i}`,
+        description: `Unified desktop tool ${i} with safety guidance, scope notes, and usage rules. `.repeat(3),
+        parameters: {
+          type: "object",
+          additionalProperties: false,
+          properties: {
+            target: { type: "string", description: "Target path, URL, or resource identifier for this action." },
+            reason: { type: "string", description: "Short plain-English reason shown in the permission prompt." },
+            mode: { type: "string", enum: ["read", "write", "check"], description: "Operation mode." },
+          },
+          required: ["target"],
+        },
+      },
+    }));
+    const toolsJsonLen = JSON.stringify(full45Tools).length;
+    expect(toolsJsonLen).toBeGreaterThanOrEqual(30_000);
+    expect(toolsJsonLen).toBeLessThanOrEqual(32_500);
+
+    const systemPrompt = "You are Astra Navi, local navigator on Captain's PC. ".repeat(268); // ~14,204 chars
+    const timerFollowThrough: WireContextMessage[] = [
+      { role: "system", content: systemPrompt },
+      {
+        role: "user",
+        content:
+          'Set a timer for 5 minutes.\n\n[ship\'s clock] Wednesday 16 December 2026, 15:00 (afternoon)\n\n[form] Answer as Astra, by name, never "I". One to three short sentences unless Captain asks for more. If this needs a tool, call it before you say anything.',
+      },
+      { role: "assistant", content: "Setting a five-minute timer, Captain." },
+      {
+        role: "user",
+        content:
+          "[event] Your last reply told Captain something was done, but you did not call the tool for it, so nothing actually happened. Put it right now: call the tool that does it (tools are allowed for this message). The tool for this is set_reminder: call it before you write anything.",
+      },
+    ];
+    const fitTimer = fitWireMessagesToContext(timerFollowThrough, full45Tools, 13_107, {
+      enableContextFolding: true,
+    });
+    expect(fitTimer.droppedTurns).toBe(0);
+    expect(fitTimer.trimmed).toBe(false);
+    expect(fitTimer.messages.some((m) => String(m.content).includes("Set a timer for 5 minutes."))).toBe(true);
+    expect(fitTimer.messages.some((m) => String(m.content).includes("earlier turn(s) were compacted"))).toBe(false);
+
+    // Multi-step follow-through retry where Turn 0 also executed a quick tool call (e.g. weather -> reminder).
+    const weatherFollowThrough: WireContextMessage[] = [
+      { role: "system", content: systemPrompt },
+      {
+        role: "user",
+        content:
+          'Check the weather in Kyoto. If rain is expected today, set a reminder for 30 minutes from now to pack an umbrella.\n\n[ship\'s clock] Wednesday 16 December 2026, 15:00 (afternoon)\n\n[form] Answer as Astra, by name, never "I".',
+      },
+      {
+        role: "assistant",
+        content: null,
+        tool_calls: [{ id: "w1", type: "function", function: { name: "weather", arguments: '{"place":"Kyoto","days":1}' } }],
+      },
+      {
+        role: "tool",
+        tool_call_id: "w1",
+        content: "Weather for Kyoto: today 14°C (high 17, low 9), light rain in the afternoon, wind 12 km/h.",
+      },
+      { role: "assistant", content: "Rain's forecasted this afternoon in Kyoto. Setting an umbrella reminder for 30 minutes." },
+      {
+        role: "user",
+        content:
+          "[event] Your last reply told Captain something was done, but you did not call the tool for it. Call set_reminder now.",
+      },
+    ];
+    const fitWeather = fitWireMessagesToContext(weatherFollowThrough, full45Tools, 13_107, {
+      enableContextFolding: true,
+    });
+    expect(fitWeather.droppedTurns).toBe(0);
+    expect(fitWeather.messages.some((m) => String(m.content).includes("pack an umbrella"))).toBe(true);
+    expect(fitWeather.messages.some((m) => String(m.content).includes("earlier turn(s) were compacted"))).toBe(false);
+
+    // Non-ASCII tool schemas remain strictly conservative (denser token/char ratio than ASCII JSON).
+    const asciiToolEst = estimateWireTokens([], [{ type: "function", function: { name: "t", description: "a".repeat(200) } }]);
+    const cjkToolEst = estimateWireTokens([], [{ type: "function", function: { name: "t", description: "あ".repeat(200) } }]);
+    expect(cjkToolEst).toBeGreaterThan(asciiToolEst * 2);
+
+    // Genuine multi-turn overflow still compacts oldest turns cleanly under budget.
+    const overflowingHistory: WireContextMessage[] = [
+      { role: "system", content: systemPrompt },
+      { role: "user", content: `Old turn 1: ${"verbose context paragraph ".repeat(80)}` },
+      { role: "assistant", content: `Old reply 1: ${"detailed analysis ".repeat(80)}` },
+      { role: "user", content: `Old turn 2: ${"second context paragraph ".repeat(80)}` },
+      { role: "assistant", content: `Old reply 2: ${"second analysis ".repeat(80)}` },
+      { role: "user", content: "Latest question: what should we do next?" },
+    ];
+    const fitOverflow = fitWireMessagesToContext(overflowingHistory, full45Tools, 13_107, {
+      enableContextFolding: true,
+    });
+    expect(fitOverflow.droppedTurns).toBeGreaterThanOrEqual(1);
+    expect(fitOverflow.estimatedTokens).toBeLessThanOrEqual(13_107);
+    expect(fitOverflow.messages.some((m) => String(m.content).includes("Latest question"))).toBe(true);
+  });
+
   it("fits multi-turn wire history across earlier tool outputs, dropped turns, and newest tool binary-cut without mutating input", () => {
     const hugeOldOutput = "old-log-line\n".repeat(600);
     const hugeNewOutput = "new-result-line\n".repeat(900);
