@@ -599,8 +599,14 @@ export class InnerThoughtsProactivityEngine {
     return this.getToM();
   }
 
-  /** Records a build outcome into ToM slots (incrementing stuck-loop count on consecutive failures). */
-  observeBuildOutcome(outcome: "running" | "passing" | "failing"): StructuredToMSlots {
+  /**
+   * Records a build outcome into ToM slots (incrementing stuck-loop count on consecutive failures).
+   * `still_failing`: one target passed while another is broken, so the build is failing as before
+   * and nothing new failed.
+   */
+  observeBuildOutcome(
+    outcome: "running" | "passing" | "failing" | "still_failing",
+  ): StructuredToMSlots {
     const now = this.nowMs();
     if (outcome === "running") {
       this.tom.buildState = "running";
@@ -621,7 +627,7 @@ export class InnerThoughtsProactivityEngine {
       return this.getToM();
     }
     this.tom.buildState = "failing";
-    this.tom.undoErrorLoopCount += 1;
+    if (outcome === "failing") this.tom.undoErrorLoopCount += 1;
     this.tom.lastBreakpointKind = "build_finished";
     this.tom.lastBreakpointAtMs = now;
     return this.getToM();

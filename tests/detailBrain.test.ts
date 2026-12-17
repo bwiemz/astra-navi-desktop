@@ -214,13 +214,13 @@ describe("the brain carries a tool's exact words to the screen", () => {
     const r = await rig(
       standIns({
         [TOOLS.calculate]: noting([item(1)]),
-        [TOOLS.weather]: () => "Oslo: 4 degrees, light rain.",
+        [TOOLS.recall]: () => "Oslo: 4 degrees, light rain.",
       }),
     );
     const seen: string[] = [];
     r.script.reply = async (prompt) => {
       seen.push(await tool(prompt, TOOLS.calculate)({ expression: "1 + 1" }));
-      seen.push(await tool(prompt, TOOLS.weather)({ place: "Oslo" }));
+      seen.push(await tool(prompt, TOOLS.recall)({ query: "Oslo" }));
       prompt.say("[[thinking]] One error, and rain in Oslo, Captain.");
     };
     // Typed in the window: a surface that draws the card.

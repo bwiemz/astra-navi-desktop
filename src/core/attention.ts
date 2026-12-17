@@ -1,6 +1,7 @@
 import {
   buildEpistemicDecisionRecord,
   DEFAULT_EFE_POLICY_SCORER,
+  type ContextualInterruptionPolicyEvaluator,
   type EpistemicDecisionRecord,
   type EpistemicDecisionRecorder,
   type PolicyScorer,
@@ -450,6 +451,16 @@ export interface AttentionArbiterOptions {
   policyScorer?: PolicyScorer;
   /** H3 Seam 2: Optional callback recording structured `EpistemicDecisionRecord` telemetry. */
   onEpistemicDecision?: EpistemicDecisionRecorder;
+  /** Phase v5.0: Optional callback capturing routed interruption decisions for sealed local telemetry. */
+  onInterruptionRouted?: (decision: AttentionRouteDecision, signals: AttentionSignals) => void;
+  /** Phase v5.0: Optional callback capturing user engagement/dismissal/quiet reactions by category. */
+  onCategoryReaction?: (category: string, reaction: "engaged" | "dismissed" | "silenced") => void;
+  /**
+   * Phase v5.3: Optional real-data calibrated `ProactiveInterruptionController`.
+   * Operates strictly INSIDE Focus/Game/Quiet/Backoff/Budget outer bounds and defaults to
+   * `"v4_heuristic_fallback"` unless promoted over the v4 heuristic on held-out owner logs.
+   */
+  interruptionController?: ContextualInterruptionPolicyEvaluator;
 }
 
 interface CategoryRecord {
@@ -519,6 +530,15 @@ export class AttentionArbiter {
   private readonly policyScorer: PolicyScorer;
   private readonly customPolicyScorerProvided: boolean;
   private readonly onEpistemicDecision?: EpistemicDecisionRecorder;
+  private readonly onInterruptionRouted?: (
+    decision: AttentionRouteDecision,
+    signals: AttentionSignals,
+  ) => void;
+  private readonly onCategoryReaction?: (
+    category: string,
+    reaction: "engaged" | "dismissed" | "silenced",
+  ) => void;
+  private interruptionController: ContextualInterruptionPolicyEvaluator | null;
   private readonly recentEpistemicDecisions: EpistemicDecisionRecord[] = [];
   private lastState: AttentionState | null = null;
   /** The state a return to the desk is judged from (see `noteReturnBaseline`). */
@@ -574,6 +594,19 @@ export class AttentionArbiter {
     this.policyScorer = options.policyScorer ?? DEFAULT_EFE_POLICY_SCORER;
     this.customPolicyScorerProvided = options.policyScorer !== undefined;
     this.onEpistemicDecision = options.onEpistemicDecision;
+    this.onInterruptionRouted = options.onInterruptionRouted;
+    this.onCategoryReaction = options.onCategoryReaction;
+    this.interruptionController = options.interruptionController ?? null;
+  }
+
+  /** Attaches or updates the Phase v5.3 `ProactiveInterruptionController` (strictly inside outer bounds). */
+  setInterruptionController(controller: ContextualInterruptionPolicyEvaluator | null): void {
+    this.interruptionController = controller;
+  }
+
+  /** Returns the active Phase v5.3 interruption controller, if attached. */
+  getInterruptionController(): ContextualInterruptionPolicyEvaluator | null {
+    return this.interruptionController;
   }
 
   /** Current maximum unsolicited interruptions permitted per rolling hour. */
@@ -637,6 +670,7 @@ export class AttentionArbiter {
       );
       record.backoffUntilMs = nowMs + delayMs;
     }
+    this.onCategoryReaction?.(key, "dismissed");
     return this.formatCategoryState(key, record, nowMs);
   }
 
@@ -645,6 +679,7 @@ export class AttentionArbiter {
     const { key, record } = this.getOrCreateCategoryRecord(category);
     record.dismissalCount = 0;
     record.backoffUntilMs = null;
+    this.onCategoryReaction?.(key, "engaged");
     return this.formatCategoryState(key, record, this.now().getTime());
   }
 
@@ -660,6 +695,7 @@ export class AttentionArbiter {
       options.durationMs !== undefined && Number.isFinite(options.durationMs) && options.durationMs > 0
         ? nowMs + Math.trunc(options.durationMs)
         : null;
+    this.onCategoryReaction?.(key, "silenced");
     return this.formatCategoryState(key, record, nowMs);
   }
 
@@ -1141,12 +1177,83 @@ export class AttentionArbiter {
     }
   }
 
-  /** Deterministically decides delivery channel and GPU wake policy for an outbound item. */
-  route(item: AttentionItem, signals: AttentionSignals): AttentionRouteDecision {
-    return this.withHeld(() => this.routeItem(item, signals));
+  private emitRouted(
+    decision: AttentionRouteDecision,
+    signals: AttentionSignals,
+  ): AttentionRouteDecision {
+    try {
+      this.onInterruptionRouted?.(decision, signals);
+    } catch {
+      // Never let telemetry observer failures disrupt attention routing.
+    }
+    return decision;
   }
 
-  private routeItem(item: AttentionItem, signals: AttentionSignals): AttentionRouteDecision {
+  private maybeDeferWithInterruptionController(
+    item: AttentionItem,
+    signals: AttentionSignals,
+    state: AttentionState,
+    category: string,
+    nowMs: number,
+  ): AttentionRouteDecision | null {
+    if (
+      item.urgency === "critical" ||
+      this.interruptionController?.policyMode !== "calibrated_contextual_v53"
+    ) {
+      return null;
+    }
+    const lastInterruptedAt = this.recentInterruptions[this.recentInterruptions.length - 1];
+    const timeSinceLastInterruptionMs =
+      lastInterruptedAt !== undefined && nowMs >= lastInterruptedAt
+        ? nowMs - lastInterruptedAt
+        : 3_600_000;
+    const urgencyScore =
+      typeof item.epistemicValue === "number" && Number.isFinite(item.epistemicValue)
+        ? item.epistemicValue
+        : item.urgency === "timely"
+          ? 0.7
+          : 0.3;
+    const ctxEval = this.interruptionController.evaluateForAttentionArbiter({
+      triggerCategory: category,
+      foregroundAppCategory: signals.activeApp ?? "system_idle",
+      attentionState: state,
+      gameModeActive: signals.gameActive,
+      timeSinceLastInterruptionMs,
+      urgencyScore,
+    });
+    if (!ctxEval.shouldDefer) return null;
+    this.pushDigest(item);
+    const ctxRec = buildEpistemicDecisionRecord({
+      domain: "attention_arbiter",
+      chosenAction: "queue_digest",
+      uncertaintyEstimate: ctxEval.predictedFalseInterruptionProb,
+      pragmaticRisk: ctxEval.predictedFalseInterruptionProb,
+      epistemicValue: urgencyScore,
+      expectedFreeEnergy: Number((-ctxEval.predictedNetUtility).toFixed(4)),
+      hardBoundActive: ctxEval.hardBoundActive,
+      rationale: ctxEval.rationale,
+      now: this.now,
+    });
+    this.recordEpistemic(ctxRec);
+    return {
+      state,
+      action: "queue_digest",
+      wakeGpu: false,
+      notifyMobile: false,
+      queuedDigestSize: this.digest.length,
+      suppressedReason: "efe_deferred",
+      item,
+      epistemicDecision: ctxRec,
+    };
+  }
+
+  /** Deterministically decides delivery channel and GPU wake policy for an outbound item. */
+  route(item: AttentionItem, signals: AttentionSignals): AttentionRouteDecision {
+    const decision = this.withHeld(() => this.computeRoute(item, signals));
+    return this.emitRouted(decision, signals);
+  }
+
+  private computeRoute(item: AttentionItem, signals: AttentionSignals): AttentionRouteDecision {
     const state = deriveAttentionState(signals);
     this.lastState = state;
     this.noteReturnBaseline(state, false);
@@ -1281,6 +1388,14 @@ export class AttentionArbiter {
           item,
         };
       }
+      const convDeferred = this.maybeDeferWithInterruptionController(
+        item,
+        signals,
+        state,
+        category,
+        nowMs,
+      );
+      if (convDeferred) return convDeferred;
       if (item.urgency !== "critical") {
         this.recordInterruption(nowMs);
       }
@@ -1356,6 +1471,14 @@ export class AttentionArbiter {
         };
       }
     }
+    const idleDeferred = this.maybeDeferWithInterruptionController(
+      item,
+      signals,
+      state,
+      category,
+      nowMs,
+    );
+    if (idleDeferred) return idleDeferred;
     if (item.urgency !== "critical") {
       this.recordInterruption(nowMs);
     }

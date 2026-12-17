@@ -17,7 +17,6 @@ import {
   expectNoThrownErrors,
   scriptedBrain,
   type Prompted,
-  type ScriptedBrain,
 } from "./helpers/scriptedBrain.ts";
 
 afterEach(() => expectNoThrownErrors());
@@ -113,16 +112,6 @@ const permissions = (
   events.filter(
     (event): event is Extract<BrainEvent, { type: "permission" }> => event.type === "permission",
   );
-
-/** Says yes to the next question she puts, once it is put. */
-async function allowNextQuestion(rig: ScriptedBrain, nth: number): Promise<void> {
-  await vi.waitFor(() => expect(permissions(rig.events).length).toBeGreaterThanOrEqual(nth), {
-    timeout: 4_000,
-  });
-  const question = permissions(rig.events)[nth - 1];
-  if (!question) throw new Error("no question");
-  rig.brain.answerPermission(question.request.id, "allow");
-}
 
 describe("the record of the answer he cut in on", () => {
   let dir: string;
@@ -473,8 +462,9 @@ describe("the record of the answer he cut in on", () => {
       prompt.say("[[happy]] 8081 then, Captain.");
     };
     rig.brain.send("Read my setup file and keep what matters.");
-    // Once outside text was read, a note is put to him first.
-    await allowNextQuestion(rig, 1);
+    // Under v5.1 enforced IFC, reading a trusted workspace file (`setup.md`) lets `remember`
+    // proceed via benign recovery without a coarse turn-lock prompt, while Brain still treats the
+    // turn as having read outside text when scrubbing the interruption record.
     await ready.promise;
     const note = rig.memory.all().find((m) => m.text === "the port is 8080");
     expect(note?.id).toMatch(/^[0-9a-f]{8}$/);

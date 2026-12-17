@@ -30,6 +30,7 @@ import {
 } from "./sealedConfig.ts";
 import { ALL_OPENAI_SERVER_PRESET_IDS } from "../shared/openaiPresets.ts";
 import { extractSafeLegacyFirstWordAlias, sanitizeLegacyWakeAliases } from "./wakeName.ts";
+import { IFC_ENFORCEMENT_MODES, type IfcEnforcementMode } from "./shadowIfc.ts";
 
 const CalendarSchema = z.object({
   name: z
@@ -263,6 +264,13 @@ export const ConfigSchema = z.object({
     .prefault({}),
   /** Her hands are off the controls: she can look things up and talk, and change nothing. */
   handsOff: z.boolean().default(false),
+  /**
+   * Phase v5.1 Value-Level Information Flow Control (`CaMeL`/`FIDES`) enforcement mode.
+   * - `"enforced"` (default): active dual-lattice control-flow integrity + confidentiality enforcement.
+   * - `"shadow"`: strictly non-enforcing observation alongside v4 turn-level taint lock.
+   * - `"legacy_turn_lock"`: instant kill-switch fallback to v4 coarse turn-level taint lock.
+   */
+  ifcEnforcementMode: z.enum(IFC_ENFORCEMENT_MODES).default("enforced"),
   /** When the app was first started: the day the two of them met. */
   firstMetAt: z.string().nullable().default(null),
   /** Keep past conversations on this computer so she can look back at what was said. */
@@ -1411,6 +1419,8 @@ export class ConfigStore {
   private sealedLoaded = false;
   /** Optional remote daemon backing when Electron attaches to an existing headless AstraDaemon. */
   private remoteBacking: RemoteConfigBacking | null = null;
+  /** Most recent reason recorded by `rollbackIfcToLegacyTurnLock()`, if triggered on this store. */
+  private lastIfcRollbackReason: string | null = null;
 
   constructor(file: string) {
     this.file = file;
@@ -1739,6 +1749,30 @@ export class ConfigStore {
 
   get value(): Config {
     return this.current;
+  }
+
+  get ifcRollbackReason(): string | null {
+    return this.lastIfcRollbackReason;
+  }
+
+  /**
+   * Emergency instant kill-switch: immediately rolls back `ifcEnforcementMode` to
+   * `"legacy_turn_lock"` synchronously in memory (zero restart required) and persists
+   * when storage is unlocked/writable.
+   */
+  rollbackIfcToLegacyTurnLock(reason?: string): Promise<void> {
+    const mode: IfcEnforcementMode = "legacy_turn_lock";
+    this.lastIfcRollbackReason =
+      typeof reason === "string" && reason.trim().length > 0 ? reason.trim() : "manual_kill_switch";
+    this.current = { ...this.current, ifcEnforcementMode: mode };
+    this.onChange?.();
+    if (this.sealed !== null && !this.sealedLoaded) {
+      return Promise.resolve();
+    }
+    if (this.sealedSettingsBeside()) {
+      return Promise.resolve();
+    }
+    return this.update({ ifcEnforcementMode: mode }).catch(() => undefined);
   }
 
   /**

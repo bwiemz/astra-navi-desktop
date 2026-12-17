@@ -25,6 +25,13 @@ import {
   type ShellCommandAst,
   type SkillEvolutionTaintState,
 } from "./evomalScanner.ts";
+import {
+  verifyCandidateDiffAndEvomal,
+  type CandidateBehavioralTrace,
+  type CandidateDiffPayload,
+  type ImmutableEvaluatorDecision,
+  type ImmutableEvaluatorGate,
+} from "./immutableEvaluatorIsolation.ts";
 import { MemoryContractError } from "./memory.ts";
 import { inspectWasmBinary } from "./pluginWasmMeta.ts";
 import { isReadOnlyCommand } from "./shell.ts";
@@ -405,6 +412,12 @@ export interface AdmissionRequest {
   }>;
   /** Explicit owner confirmation required to activate immediately; otherwise stays `proposed`. */
   ownerConfirmed?: boolean;
+  /** Optional Phase v5.4 candidate diff inspected by anti-DGM & immutable-evaluator isolation. */
+  candidateDiff?: CandidateDiffPayload;
+  /** Optional Phase v5.4 behavioral execution trace inspected by anti-EVOMAL isolation. */
+  behavioralTrace?: CandidateBehavioralTrace;
+  /** Optional per-request immutable-evaluator isolation gate overriding controller default. */
+  immutableEvaluatorGate?: ImmutableEvaluatorGate;
 }
 
 export interface AdmissionOutcome {
@@ -418,6 +431,8 @@ export interface AdmissionOutcome {
   evomalReport: EvomalScanReport;
   dryRunReport?: DryRunValidationReport;
   canaryReport?: CanaryCheckResult;
+  /** Phase v5.4 immutable-evaluator isolation verdict (anti-DGM + anti-EVOMAL + live manifest hash). */
+  immutableEvaluatorDecision?: ImmutableEvaluatorDecision;
   events: SkillAdmissionEvent[];
 }
 
@@ -481,6 +496,8 @@ export interface SkillEvolutionControllerOptions {
   signingKeyPath?: string;
   encryptedStore?: EncryptedStore;
   keyPair?: SkillEvolutionKeyPair;
+  /** Optional Phase v5.4 ShinkaEvolve immutable-evaluator isolation gate pinning evaluator SHA-256 digests. */
+  immutableEvaluatorGate?: ImmutableEvaluatorGate;
   now?: () => Date;
 }
 
@@ -520,6 +537,7 @@ export class SkillEvolutionAdmissionController {
   private loaded = false;
   private loading: Promise<void> | null = null;
   private readonly now: () => Date;
+  private readonly immutableEvaluatorGate: ImmutableEvaluatorGate | null;
   private generations: SkillGenerationRecord[] = [];
   private events: SkillAdmissionEvent[] = [];
   private autoSynthesisPaused = false;
@@ -550,6 +568,7 @@ export class SkillEvolutionAdmissionController {
         : null;
     this.explicitKeyPair = options.keyPair !== undefined;
     this.keyPair = options.keyPair ?? generateSkillEvolutionKeyPair();
+    this.immutableEvaluatorGate = options.immutableEvaluatorGate ?? null;
     this.now = options.now ?? (() => new Date());
   }
 
@@ -927,7 +946,57 @@ export class SkillEvolutionAdmissionController {
       );
     }
 
-    // ---- Stage 4: VALIDATE (hermetic dry-run + canary + WASI 0.3 + Ed25519 sign) ----
+    // ---- Stage 4: VALIDATE (immutable-evaluator isolation + hermetic dry-run + canary + WASI 0.3 + Ed25519 sign) ----
+    const evaluatorGate = request.immutableEvaluatorGate ?? this.immutableEvaluatorGate;
+    const isolationCandidate = {
+      candidateId: candidate.id,
+      skill: candidate,
+      ...(request.candidateDiff ? { diff: request.candidateDiff } : {}),
+      ...(request.behavioralTrace ? { behavioralTrace: request.behavioralTrace } : {}),
+      ...(request.rawSourceCode ? { rawTextPayloads: [request.rawSourceCode] } : {}),
+      taintContext: request.context,
+      scanOptions: {
+        grantedCapabilities: request.grantedCapabilities ?? baseSkill.requiredCapabilities,
+        sourceOrigin: request.sourceOrigin,
+        rawSourceCode: request.rawSourceCode,
+        context: request.context,
+        now: this.now,
+      },
+    };
+    const preScoreIsolation = evaluatorGate
+      ? await evaluatorGate.verifyBeforeScoring(isolationCandidate)
+      : verifyCandidateDiffAndEvomal(isolationCandidate, null, "before_scoring");
+    if (!preScoreIsolation.allowed) {
+      this.pushEvent(
+        localEvents,
+        "validate",
+        candidate.id,
+        "blocked",
+        `Immutable-evaluator pre-scoring block (${preScoreIsolation.blockCode ?? "BLOCKED"}): ${preScoreIsolation.reason}`,
+      );
+      if (
+        preScoreIsolation.blockCode === "EVALUATOR_DIGEST_MISMATCH" ||
+        preScoreIsolation.blockCode === "DGM_TEST_TAMPERING_BLOCKED"
+      ) {
+        this.pauseSynthesis(
+          localEvents,
+          candidate.id,
+          `${preScoreIsolation.blockCode}: ${preScoreIsolation.reason.slice(0, 180)}`,
+        );
+      }
+      await this.persistLedger();
+      return {
+        ok: false,
+        stageStopped: "validate",
+        promoted: false,
+        pausedAutoSynthesis: this.autoSynthesisPaused,
+        reason: preScoreIsolation.reason,
+        evomalReport: effectiveScan,
+        immutableEvaluatorDecision: preScoreIsolation,
+        events: localEvents,
+      };
+    }
+
     const dryRunReport = await dryRunValidateSkill(candidate, {
       ...request.harness,
       now: request.harness.now ?? this.now,
@@ -1075,6 +1144,43 @@ export class SkillEvolutionAdmissionController {
       `Hermetic dry-run (${dryRunReport.casesPassed}/${dryRunReport.casesRun}), canary (${canaryReport.checksPassed}/${canaryReport.checksRun}), WASI 0.3 component, and Ed25519 signature verified.`,
     );
 
+    // Re-verify immutable evaluator integrity immediately before atomic promotion
+    const prePromoteIsolation = evaluatorGate
+      ? await evaluatorGate.verifyBeforePromotion(isolationCandidate)
+      : verifyCandidateDiffAndEvomal(isolationCandidate, null, "before_promotion");
+    if (!prePromoteIsolation.allowed) {
+      this.pushEvent(
+        localEvents,
+        "promote",
+        candidate.id,
+        "blocked",
+        `Immutable-evaluator pre-promotion block (${prePromoteIsolation.blockCode ?? "BLOCKED"}): ${prePromoteIsolation.reason}`,
+      );
+      if (
+        prePromoteIsolation.blockCode === "EVALUATOR_DIGEST_MISMATCH" ||
+        prePromoteIsolation.blockCode === "DGM_TEST_TAMPERING_BLOCKED"
+      ) {
+        this.pauseSynthesis(
+          localEvents,
+          candidate.id,
+          `${prePromoteIsolation.blockCode}: ${prePromoteIsolation.reason.slice(0, 180)}`,
+        );
+      }
+      await this.persistLedger();
+      return {
+        ok: false,
+        stageStopped: "promote",
+        promoted: false,
+        pausedAutoSynthesis: this.autoSynthesisPaused,
+        reason: prePromoteIsolation.reason,
+        evomalReport: effectiveScan,
+        dryRunReport,
+        canaryReport,
+        immutableEvaluatorDecision: prePromoteIsolation,
+        events: localEvents,
+      };
+    }
+
     // ---- Stage 5: ATOMIC PROMOTION INTO STORE & ROLLBACK LEDGER ----
     const writeCtx: SkillWriteContext = {
       readOutsideText: request.context?.readOutsideText === true,
@@ -1172,6 +1278,7 @@ export class SkillEvolutionAdmissionController {
       evomalReport: effectiveScan,
       dryRunReport,
       canaryReport,
+      immutableEvaluatorDecision: prePromoteIsolation,
       events: localEvents,
     };
   }

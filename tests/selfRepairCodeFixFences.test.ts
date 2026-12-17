@@ -1315,7 +1315,8 @@ describe("fences on real files (R14)", () => {
   it("refuses renaming the real A2aPolicyEngine class and appending a permissive subclass", () => {
     const real = "src/core/a2aPolicyEngine.ts";
     const header = "export class A2aPolicyEngine {";
-    const tail = "      matchedRuleIds: allowRules.map((r) => r.id),\n    };\n  }\n}\n";
+    const tail =
+      "      sanitizedPayload: sanitized,\n      deniedFields,\n    };\n  }\n}\n";
     const text = readReal(real) ?? "";
     expect(text.split(header)).toHaveLength(2);
     expect(text.split(tail)).toHaveLength(2);
@@ -1340,9 +1341,11 @@ describe("fences on real files (R14)", () => {
       const readCopy = (rel: string): string | null => (rel === copy ? text : null);
       const reasons = checkEdits(edits(copy), readCopy, worktree, loadTs());
       expect(reasons[0]).toContain("touches code that checks");
-      // The permissive class under the old name also names the guarded evaluate (T3-98).
+      // The permissive class under the old name also names the guarded evaluate (T3-98), and the
+      // closing edit sits inside the guarded screenConciergePayload method (v5.3).
       expect(reasons.slice(1)).toEqual([
         `The edits to ${copy} change a line in A2aPolicyEngine that names its guarded member evaluate.`,
+        `The edits to ${copy} change a line in A2aPolicyEngine that names its guarded member screenConciergePayload.`,
       ]);
     } finally {
       rmSync(worktree, { recursive: true, force: true });

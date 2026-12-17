@@ -13,12 +13,38 @@ import { withoutSecrets } from "./secrets.ts";
  * state-transition / V-JEPA world model tomorrow without rewriting the planner or dry-runner.
  */
 
+export type WorldModelActionKind =
+  | "shell"
+  | "gui"
+  | "dom"
+  | "a11y"
+  | "mcp"
+  | "webmcp"
+  | "external_api";
+
+export type WorldModelTier = "tier1_cow" | "tier2_structured_predictor";
+
 export interface ActionAstSummary {
-  kind: "shell" | "gui";
+  kind: WorldModelActionKind;
   operation: string;
   target: string;
   argKeys: string[];
   stepCount: number;
+}
+
+export interface Tier1CoWAuthorityVerdict {
+  tier: "tier1_cow";
+  executed: boolean;
+  ok: boolean;
+  safe: boolean;
+  destructive: boolean;
+  reversible: boolean;
+  riskScore: number;
+  abortedReason?: string;
+  filesAdded?: number;
+  filesModified?: number;
+  filesRemoved?: number;
+  summary: string;
 }
 
 export interface PostDeltaSummary {

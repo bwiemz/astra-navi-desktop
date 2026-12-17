@@ -3,10 +3,12 @@ import type { HardwareProfile } from "./hardwareTuner.ts";
 import type { BrainModel, DedicatedVisionModel } from "./models.ts";
 import {
   SentinelPlane,
+  Tier1SentinelPlane,
   type SentinelBackendKind,
   type SentinelPlaneSnapshot,
   type SentinelWorkloadSpec,
-} from "./sentinelFabricSeam.ts";
+  type Tier1SentinelStatusSnapshot,
+} from "./sentinelPlane.ts";
 import {
   ThermalVramPolicyEvaluator,
   type ThermalVramPolicyDirective,
@@ -17,9 +19,11 @@ import {
 
 export {
   SentinelPlane,
+  Tier1SentinelPlane,
   type SentinelBackendKind,
   type SentinelPlaneSnapshot,
   type SentinelWorkloadSpec,
+  type Tier1SentinelStatusSnapshot,
 };
 
 /**
@@ -1117,6 +1121,8 @@ export class ResourceGovernor {
   private readonly onnxPoolMaxRamOverride?: number;
   /** H3 Seam 4: Explicit 0-VRAM always-on CPU/NPU SentinelPlane. */
   readonly sentinelPlane: SentinelPlane;
+  /** Phase v5.1: Full Tier-1 0-VRAM SentinelPlane (BitNet/NPU kill-gate + sub-100ms reflexive abort & audio scrub). */
+  readonly tier1Sentinel: Tier1SentinelPlane;
   private readonly thermalPolicy: ThermalVramPolicyEvaluator;
   private lastThermalSnapshot: ThermalVramSnapshot | null = null;
   private stageYieldMode: StageYieldMode = "none";
@@ -1139,6 +1145,10 @@ export class ResourceGovernor {
     this.sweepIntervalMs = Math.max(100, options.idleSweepIntervalMs ?? DEFAULT_IDLE_SWEEP_INTERVAL_MS);
     this.onnxPoolMaxRamOverride = options.onnxPoolMaxRamBytes;
     this.sentinelPlane = new SentinelPlane({
+      ramBudgetBytes: this.getOnnxPoolRamBudgetBytes(),
+    });
+    this.tier1Sentinel = new Tier1SentinelPlane({
+      basePlane: this.sentinelPlane,
       ramBudgetBytes: this.getOnnxPoolRamBudgetBytes(),
     });
     this.thermalPolicy = new ThermalVramPolicyEvaluator(options.thermalVramThresholds, this.now());
@@ -1918,6 +1928,11 @@ export class ResourceGovernor {
   /** Returns live telemetry for the explicit 0-VRAM `SentinelPlane`. */
   getSentinelPlaneSnapshot(): SentinelPlaneSnapshot {
     return this.sentinelPlane.snapshot();
+  }
+
+  /** Returns live telemetry for the Phase v5.1 Tier-1 0-VRAM `SentinelPlane`. */
+  getTier1SentinelSnapshot(): Tier1SentinelStatusSnapshot {
+    return this.tier1Sentinel.snapshot();
   }
 
   /**

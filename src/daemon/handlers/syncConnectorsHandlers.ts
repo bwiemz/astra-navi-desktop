@@ -4,11 +4,19 @@ import { join } from "node:path";
 import type { Brain } from "../../core/brain.ts";
 import type { CompanionStateStore } from "../../core/companionState.ts";
 import type { Config, ConfigStore } from "../../core/config.ts";
+import type { Dreaming3CompartmentManager } from "../../core/dreaming3Compartments.ts";
 import { probeDreamingWindow } from "../../core/dreamingProbe.ts";
 import type { EncryptedStore } from "../../core/encryptedStore.ts";
 import type { LocalEngine } from "../../core/engine.ts";
 import type { EpisodicGraph } from "../../core/episodic.ts";
+import {
+  ErasureReceiptStore,
+  executeCryptographicErasure,
+  type ErasureCascadeExecutionResult,
+  type ErasureCascadeReceipt,
+} from "../../core/erasureCascade.ts";
 import type { GameWatch } from "../../core/gameWatch.ts";
+import type { InterruptionTelemetryStore } from "../../core/interruptionTelemetry.ts";
 import {
   IMPORTED_SKILL_NOTE,
   isSkillFolderName,
@@ -32,6 +40,7 @@ import type {
   DreamingWindowState,
   MemoryDreamer,
 } from "../../core/memoryDreamer.ts";
+import { MemoryOsStore } from "../../core/memoryOs.ts";
 import type { OpenLoopTracker } from "../../core/openLoops.ts";
 import {
   holdImportedPersona,
@@ -136,6 +145,8 @@ export interface SyncConnectorsHandlerDeps {
   getScreenTimeline: () => ScreenTimelineConnector | null;
   getMemoryDreamer: () => MemoryDreamer | null;
   getOpenLoops?: () => OpenLoopTracker | null;
+  getInterruptionTelemetry?: () => InterruptionTelemetryStore | null;
+  getDreaming3Compartments?: () => Dreaming3CompartmentManager | null;
   getSkillLoader: () => SkillMdLoader | null;
   getImportedSkillRecord: () => ImportedSkillRecord | null;
   getListenersStatus: () => ListenersRuntimeStatus;
@@ -160,6 +171,19 @@ export interface SyncConnectorsController {
   getMissionLeaseManager(): MissionExecutorLeaseManager | null;
   getActiveMissionLeaseManager(): MissionExecutorLeaseManager | null;
   getUniversalClipboard(): UniversalClipboardBridge | null;
+  getMemoryOs(): MemoryOsStore;
+  getErasureReceiptStore(): ErasureReceiptStore;
+  executeErasureCascade(input: {
+    targetIds?: readonly string[];
+    compartmentId?: string;
+    sessionId?: string;
+    cassetteId?: string;
+    matchTokens?: readonly string[];
+    vcrDir?: string;
+    evalLogPaths?: readonly string[];
+    reason: string;
+  }): Promise<ErasureCascadeExecutionResult>;
+  listErasureReceipts(): Promise<ErasureCascadeReceipt[]>;
   ensureSyncSubsystem(): { engine: PeerStateSyncEngine; bridge: MemorySyncBridge };
   onSyncStateChange(listener: () => void): () => void;
   notifySyncStateChange(): void;
@@ -233,6 +257,8 @@ export function createSyncConnectorsHandlers(
 ): SyncConnectorsController {
   let syncEngine: PeerStateSyncEngine | null = null;
   let syncBridge: MemorySyncBridge | null = null;
+  let memoryOsStore: MemoryOsStore | null = null;
+  let erasureReceiptStore: ErasureReceiptStore | null = null;
   let syncIdentityKeys: {
     nodeId: string;
     ed25519PrivateKeyPem: string;
@@ -632,6 +658,8 @@ export function createSyncConnectorsHandlers(
     syncBridge = null;
     syncEngine = null;
     syncPairing = null;
+    memoryOsStore = null;
+    erasureReceiptStore = null;
   }
 
   async function purgeConnectorData(
@@ -1058,6 +1086,65 @@ export function createSyncConnectorsHandlers(
     };
   }
 
+  function getMemoryOs(): MemoryOsStore {
+    const enc = deps.getEncryptedStore();
+    if (!enc) {
+      throw new Error(
+        "EncryptedStore is unavailable (vault locked): refusing unencrypted memory-os.json inside dataDir.",
+      );
+    }
+    memoryOsStore ??= new MemoryOsStore({ encryptedStore: enc });
+    return memoryOsStore;
+  }
+
+  function getErasureReceiptStore(): ErasureReceiptStore {
+    const enc = deps.getEncryptedStore();
+    if (!enc) {
+      throw new Error(
+        "EncryptedStore is unavailable (vault locked): refusing unencrypted erasure-receipts.json inside dataDir.",
+      );
+    }
+    erasureReceiptStore ??= new ErasureReceiptStore({ encryptedStore: enc });
+    return erasureReceiptStore;
+  }
+
+  async function executeErasureCascade(input: {
+    targetIds?: readonly string[];
+    compartmentId?: string;
+    sessionId?: string;
+    cassetteId?: string;
+    matchTokens?: readonly string[];
+    vcrDir?: string;
+    evalLogPaths?: readonly string[];
+    reason: string;
+  }): Promise<ErasureCascadeExecutionResult> {
+    return executeCryptographicErasure({
+      targetIds: input.targetIds,
+      ...(input.compartmentId ? { compartmentId: input.compartmentId } : {}),
+      ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+      ...(input.cassetteId ? { cassetteId: input.cassetteId } : {}),
+      matchTokens: input.matchTokens,
+      reason: input.reason,
+      requestedBy: "owner",
+      surfaces: {
+        memoryStore: deps.getMemoryStore(),
+        herStore: deps.getStore(),
+        memoryOs: getMemoryOs(),
+        ...(input.vcrDir ? { vcrDir: input.vcrDir } : {}),
+        interruptionTelemetry: deps.getInterruptionTelemetry?.() ?? null,
+        evalLogPaths: input.evalLogPaths,
+        peerSync: syncEngine,
+        dataDir: deps.dataPath,
+        receiptStore: getErasureReceiptStore(),
+        dreaming3Compartments: deps.getDreaming3Compartments?.() ?? null,
+      },
+    });
+  }
+
+  async function listErasureReceipts(): Promise<ErasureCascadeReceipt[]> {
+    return getErasureReceiptStore().listReceipts();
+  }
+
   function buildRpcHandlers(): Record<string, DaemonRpcHandler> {
     return {
       "connectors.list": () => {
@@ -1391,6 +1478,48 @@ export function createSyncConnectorsHandlers(
           versionVector: syncEngine?.getVersionVector() ?? {},
         };
       },
+      "memoryOs.stats": () => getMemoryOs().getStats(),
+      "memoryOs.queryBitemporal": (params) =>
+        getMemoryOs().queryBitemporal({
+          ...(typeof params["entity"] === "string" ? { entity: params["entity"] } : {}),
+          ...(typeof params["attribute"] === "string" ? { attribute: params["attribute"] } : {}),
+          ...(typeof params["query"] === "string" ? { query: params["query"] } : {}),
+          ...(typeof params["asOfValid"] === "string" || typeof params["asOfValid"] === "number"
+            ? { asOfValid: params["asOfValid"] }
+            : {}),
+          ...(typeof params["asOfIngested"] === "string" || typeof params["asOfIngested"] === "number"
+            ? { asOfIngested: params["asOfIngested"] }
+            : {}),
+          ...(typeof params["compartmentId"] === "string"
+            ? { compartmentId: params["compartmentId"] }
+            : {}),
+          ...(params["includeSuperseded"] === true ? { includeSuperseded: true } : {}),
+          ...(typeof params["limit"] === "number" ? { limit: params["limit"] } : {}),
+        }),
+      "memory.erasureCascade": async (params) => {
+        const reason =
+          typeof params["reason"] === "string" && params["reason"].trim().length > 0
+            ? params["reason"]
+            : "Owner requested cryptographic erasure cascade";
+        const targetIds = Array.isArray(params["targetIds"])
+          ? params["targetIds"].filter((x): x is string => typeof x === "string")
+          : [];
+        const matchTokens = Array.isArray(params["matchTokens"])
+          ? params["matchTokens"].filter((x): x is string => typeof x === "string")
+          : [];
+        return executeErasureCascade({
+          targetIds,
+          matchTokens,
+          ...(typeof params["compartmentId"] === "string"
+            ? { compartmentId: params["compartmentId"] }
+            : {}),
+          ...(typeof params["sessionId"] === "string" ? { sessionId: params["sessionId"] } : {}),
+          ...(typeof params["cassetteId"] === "string" ? { cassetteId: params["cassetteId"] } : {}),
+          ...(typeof params["vcrDir"] === "string" ? { vcrDir: params["vcrDir"] } : {}),
+          reason,
+        });
+      },
+      "memory.erasureReceipts": () => listErasureReceipts(),
       "sync.continuityReplicas": () => {
         return {
           companionStates: syncBridge?.getReplicatedCompanionStates() ?? [],
@@ -1415,6 +1544,10 @@ export function createSyncConnectorsHandlers(
     getMissionLeaseManager: () => resolveMissionLeaseManager(),
     getActiveMissionLeaseManager: () => resolveActiveMissionLeaseManager(),
     getUniversalClipboard: () => resolveUniversalClipboard(),
+    getMemoryOs,
+    getErasureReceiptStore,
+    executeErasureCascade,
+    listErasureReceipts,
     ensureSyncSubsystem,
     onSyncStateChange,
     notifySyncStateChange,

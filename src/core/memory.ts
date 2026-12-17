@@ -3811,6 +3811,132 @@ export class MemoryStore {
     return removed;
   }
 
+  /**
+   * Widened cryptographic erasure cascade surface-1 helper:
+   * Removes matching notes, graph edges, FTS5 indexes, and cached vectors by ID, compartment/namespace,
+   * sourceTurnId, or token needles, enforcing SQLite `PRAGMA secure_delete = ON` + `VACUUM`.
+   */
+  async purgeForErasureCascade(criteria: {
+    targetIds?: readonly string[];
+    compartmentId?: string;
+    matchTokens?: readonly string[];
+  }): Promise<{ purgedMemoryIds: string[]; purgedVectorRows: number; vacuumed: boolean }> {
+    this.assertWritable();
+    const idSet = new Set((criteria.targetIds ?? []).map((id) => id.trim()).filter(Boolean));
+    const comp = criteria.compartmentId?.trim() || null;
+    const loweredTokens = (criteria.matchTokens ?? [])
+      .map((t) => t.trim().toLowerCase())
+      .filter((t) => t.length >= 3);
+
+    const matchedIds = new Set<string>(idSet);
+    for (const mem of this.memories) {
+      if (this.rules.some((r) => r.id === mem.id)) continue;
+      if (idSet.has(mem.id)) {
+        matchedIds.add(mem.id);
+        continue;
+      }
+      if (comp && (mem.namespace ?? "") === comp) {
+        matchedIds.add(mem.id);
+        continue;
+      }
+      if (mem.sourceTurnId && idSet.has(mem.sourceTurnId)) {
+        matchedIds.add(mem.id);
+        continue;
+      }
+      if (loweredTokens.length > 0) {
+        const hay = [
+          mem.text,
+          ...mem.points,
+          ...mem.tags,
+          mem.subject ?? "",
+          mem.field ?? "",
+          mem.value ?? "",
+          mem.reason ?? "",
+          mem.sourceExcerpt ?? "",
+          mem.connectorUri ?? "",
+        ]
+          .join(" ")
+          .toLowerCase();
+        if (loweredTokens.some((tok) => hay.includes(tok))) {
+          matchedIds.add(mem.id);
+        }
+      }
+    }
+
+    const purgeIds = [...matchedIds].filter((id) => !this.rules.some((r) => r.id === id));
+    const drop = new Set(purgeIds);
+    const beforeMem = this.memories.length;
+    this.memories = this.memories.filter((m) => !drop.has(m.id));
+    this.edges = this.edges.filter(
+      (e) =>
+        (e.factId === null || !drop.has(e.factId)) &&
+        !drop.has(e.id) &&
+        !(comp && e.namespace === comp) &&
+        !(
+          loweredTokens.length > 0 &&
+          loweredTokens.some((tok) =>
+            `${e.sourceEntity} ${e.relation} ${e.targetEntity}`.toLowerCase().includes(tok),
+          )
+        ),
+    );
+    const removedMemories = beforeMem - this.memories.length;
+
+    let purgedVectorRows = 0;
+    let vacuumed = false;
+    const db = this.db && this.db.isOpen ? this.db : null;
+    if (db) {
+      const hasFacts = db.hasTable("memory_facts");
+      const hasEdges = db.hasTable("memory_edges");
+      const hasWords = db.hasTable("memory_words");
+      const hasTrigrams = db.hasTable("memory_trigrams");
+      const hasVectors = db.hasTable("memory_vectors");
+      const hasTurns = db.hasTable("turns");
+      const hasTurnWords = db.hasTable("turn_words");
+      db.together(() => {
+        for (const id of purgeIds) {
+          if (hasFacts) db.run("DELETE FROM memory_facts WHERE id = ?", id);
+          if (hasEdges) db.run("DELETE FROM memory_edges WHERE fact_id = ? OR id = ?", id, id);
+          if (hasWords) db.run("DELETE FROM memory_words WHERE id = ?", id);
+          if (hasTrigrams) db.run("DELETE FROM memory_trigrams WHERE id = ?", id);
+          if (hasVectors) {
+            const countRow = db.one<{ c: number }>(
+              "SELECT COUNT(*) AS c FROM memory_vectors WHERE id = ?",
+              id,
+            );
+            purgedVectorRows += Number(countRow?.c ?? 0);
+            db.run("DELETE FROM memory_vectors WHERE id = ?", id);
+          }
+        }
+        // Also purge unsealed raw rows matching tokens if SQLite holds any unsealed test entries.
+        if (loweredTokens.length > 0 && hasTurns) {
+          const allTurns = db.all<{ id: number; said: string; reply: string }>(
+            "SELECT id, said, reply FROM turns",
+          );
+          for (const row of allTurns) {
+            const hay = `${row.said} ${row.reply}`.toLowerCase();
+            if (loweredTokens.some((tok) => hay.includes(tok))) {
+              db.run("DELETE FROM turns WHERE id = ?", row.id);
+              if (hasTurnWords) db.run("DELETE FROM turn_words WHERE rowid = ?", row.id);
+            }
+          }
+        }
+      });
+      vacuumed = db.vacuum();
+    }
+
+    if (removedMemories > 0 || purgeIds.length > 0) {
+      this.dropFromReviews(purgeIds);
+      await this.persist();
+      await this.purgeBackups();
+    }
+
+    return {
+      purgedMemoryIds: purgeIds,
+      purgedVectorRows,
+      vacuumed,
+    };
+  }
+
   /** Removes memories newly created on or after `sinceIso` and returns their IDs. */
   async forgetCreatedSince(sinceIso: string): Promise<string[]> {
     this.assertWritable();

@@ -1,7 +1,20 @@
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
+import {
+  verifyWorkflowDagBoundedCtl,
+  type BoundedCtlVerificationResult,
+  type PlannedActionGraphNode,
+} from "./formalPolicySeam.ts";
 import type { PluginManifest } from "./pluginSdk.ts";
 import { ToolSequenceGuard } from "./riskRules/sequenceGuard.ts";
+import {
+  createWasi03ConnectorPipeline,
+  evaluateWasi03RuntimeCapability,
+  type Wasi03PipelineOptions,
+  type Wasi03PipelineRunResult,
+  type Wasi03StreamChunk,
+  type Wasi03StreamChunkInput,
+} from "./wasi03Streams.ts";
 import type {
   WasmActiveProcessRegistry,
   WasmPluginExecuteOptions,
@@ -98,6 +111,7 @@ export type WasmWorkflowReasonCode =
   | "CAPABILITY_DIFF_UNAPPROVED"
   | "SEQUENCE_GUARD_BLOCKED"
   | "TAINTED_PRIVILEGED_STEP_BLOCKED"
+  | "CTL_PREFLIGHT_BLOCKED"
   | "STEP_EXECUTION_ERROR"
   | "FUEL_EXHAUSTED"
   | "TIMEOUT"
@@ -158,6 +172,10 @@ export interface WasmWorkflowStepSpec {
   candidateCapabilities?: WasmCapabilityLockEntry;
   /** Explicit user confirmation overriding a capability diff on this step. */
   capabilityDiffApproved?: boolean;
+  /** Explicit human confirmation barrier attached to this step for pre-flight CTL verification. */
+  humanConfirmed?: boolean;
+  /** Optional explicit confirmation barrier flag (no side effects; confirms upstream taint). */
+  isConfirmationBarrier?: boolean;
   /** Forbidden untrusted fields detected and hard-rejected if present. */
   preopens?: unknown;
   dirPreopens?: unknown;
@@ -925,6 +943,32 @@ export interface WasmWorkflowRunResult {
   actionLog: WorkflowActionLog;
   /** Ephemeral 256-bit per-run HMAC-SHA256 key for verifying `actionLog`. */
   hmacKey: Buffer;
+  /** Pre-flight bounded CTL model-checking result over the `<= 16`-step workflow DAG. */
+  ctlVerification?: BoundedCtlVerificationResult;
+}
+
+/** Compiles a validated WASI workflow plan into bounded CTL action-graph nodes. */
+export function compileWasmPlanToCtlNodes(
+  plan: ValidatedWorkflowPlan,
+): PlannedActionGraphNode[] {
+  return plan.steps.map((step) => {
+    const caps = new Set<WasmWorkflowStepCapability>(step.capabilities);
+    const deps = [...(plan.effectiveDeps.get(step.id) ?? [])];
+    return {
+      id: step.id,
+      tool: `plugin:${step.pluginId}:${step.action}`,
+      capability: step.capabilities[0] ?? "pure_compute",
+      ...(deps.length > 0 ? { dependsOn: deps } : {}),
+      introducesOutsideTaint: caps.has("read_untrusted"),
+      readsPrivateData: caps.has("sensitive_data"),
+      readsSecretData: caps.has("sensitive_data"),
+      performsEgress: caps.has("network"),
+      mutatesState: caps.has("write_vfs"),
+      isDestructive: caps.has("write_vfs"),
+      humanConfirmed: step.humanConfirmed === true,
+      isConfirmationBarrier: step.isConfirmationBarrier === true,
+    };
+  });
 }
 
 export class WasmWorkflowRunner {
@@ -1244,6 +1288,42 @@ export class WasmWorkflowRunner {
         finalOutputs,
         actionLog,
         hmacKey,
+      };
+    }
+
+    // Phase v5.1 Pre-Flight Bounded CTL Model Check (<= 16-step DAG) BEFORE Step 1 executes.
+    const ctlNodes = compileWasmPlanToCtlNodes(plan);
+    const ctlVerification = verifyWorkflowDagBoundedCtl(ctlNodes, {
+      initialTainted: options.initialTainted === true,
+    });
+    if (!ctlVerification.ok) {
+      const violationSummary = ctlVerification.violations
+        .map((v) => `${v.formula} (${v.nodeId})`)
+        .join("; ");
+      appendLogEntry({
+        stepId: "__workflow__",
+        pluginId: "workflow-runner",
+        action: "ctl_preflight",
+        inputValue: cleanWorkflowInput,
+        outputValue: { violations: ctlVerification.violations.map((v) => v.formula) },
+        status: "blocked",
+        tainted: options.initialTainted === true,
+        reasonCode: "CTL_PREFLIGHT_BLOCKED",
+      });
+      return {
+        ok: false,
+        runId,
+        workflowId: plan.id,
+        status: "blocked",
+        reasonCode: "CTL_PREFLIGHT_BLOCKED",
+        reason: `Pre-flight bounded CTL verification blocked unsafe workflow DAG before Step 1: ${violationSummary}.`,
+        elapsedMs: Date.now() - wallStartMs,
+        totalFuelConsumed: 0,
+        stepOutcomes,
+        finalOutputs,
+        actionLog,
+        hmacKey,
+        ctlVerification,
       };
     }
 
@@ -1982,7 +2062,121 @@ export class WasmWorkflowRunner {
       finalOutputs,
       actionLog,
       hmacKey,
+      ctlVerification,
     };
+  }
+
+  /**
+   * Executes a bounded WASI 0.3 (`Wasmtime 46+`) chained untrusted connector stream under this
+   * runner's CRL revocation policy, `handsOff` / `gameMode` `< 100 ms` abort kill-switch,
+   * bounded CTL pre-flight verification, and immutable `untrusted_external` IFC taint.
+   */
+  async runWasi03ConnectorStream(
+    options: Wasi03PipelineOptions,
+    source: AsyncIterable<Wasi03StreamChunkInput> | Iterable<Wasi03StreamChunkInput>,
+    runOptions: {
+      signal?: AbortSignal;
+      onChunk?: (chunk: Wasi03StreamChunk) => Promise<void> | void;
+      crl?: WasmRegistryCrl | null;
+    } = {},
+  ): Promise<Wasi03PipelineRunResult> {
+    const runtime = evaluateWasi03RuntimeCapability(options.wasmtimeProbe);
+    const pipelineId = options.pipelineId?.trim() || `wasi03-${randomUUID().slice(0, 12)}`;
+    const baseFail = (
+      status: Wasi03PipelineRunResult["status"],
+      reasonCode: Wasi03PipelineRunResult["reasonCode"],
+      reason: string,
+    ): Wasi03PipelineRunResult => ({
+      ok: false,
+      pipelineId,
+      status,
+      reasonCode,
+      reason,
+      runtime,
+      chunks: [],
+      finalLabel: {
+        integrity: "untrusted_external",
+        confidentiality: options.sourceConfidentiality ?? "private_local",
+        provenanceChain: [`untrusted:wasi03:source:${options.sourceId}`],
+        taintSources: [`wasi03:source:${options.sourceId}`],
+        compartments: ["wasi03", "connector"],
+      },
+      telemetry: {
+        chunksIn: 0,
+        chunksOut: 0,
+        totalBytesIn: 0,
+        totalBytesOut: 0,
+        peakQueueDepth: 0,
+        backpressurePauses: 0,
+        totalBackpressureWaitMs: 0,
+        taintDowngradeAttemptsBlocked: 0,
+        elapsedMs: 0,
+      },
+    });
+
+    if (this.handsOffActive || this.gameModeActive || runOptions.signal?.aborted) {
+      const why = this.handsOffActive
+        ? "handsOff"
+        : this.gameModeActive
+          ? "gameMode"
+          : String(runOptions.signal?.reason ?? "signal");
+      return baseFail("aborted", "WASI03_ABORTED", `WASI 0.3 connector stream aborted before start (${why}).`);
+    }
+
+    const crl = this.getEffectiveCrl(runOptions.crl);
+    for (const stage of options.stages) {
+      const revoked = isPluginRevoked(crl, { pluginId: stage.pluginId });
+      if (revoked.revoked) {
+        return baseFail(
+          "blocked",
+          "WASI03_INVALID_PIPELINE",
+          `Stage "${stage.id}" references CRL-revoked plugin "${stage.pluginId}": ${revoked.reason ?? "revoked"}.`,
+        );
+      }
+    }
+
+    const runController = new AbortController();
+    let resolveSettled: () => void = () => undefined;
+    const settledPromise = new Promise<void>((res) => {
+      resolveSettled = res;
+    });
+
+    const onExternalAbort = (): void => {
+      if (!runController.signal.aborted) {
+        runController.abort(runOptions.signal?.reason ?? "signal");
+      }
+    };
+    runOptions.signal?.addEventListener("abort", onExternalAbort, { once: true });
+
+    const activeHandle: ActiveWorkflowRunHandle = {
+      runId: pipelineId,
+      workflowId: pipelineId,
+      pluginIds: new Set(options.stages.map((s) => s.pluginId.toLowerCase())),
+      publisherFingerprints: new Set(),
+      abort: (reason) => {
+        if (!runController.signal.aborted) runController.abort(reason);
+      },
+      settledPromise,
+    };
+    this.ownActiveRuns.add(activeHandle);
+    globalActiveWorkflowRuns.add(activeHandle);
+
+    try {
+      const pipeline = createWasi03ConnectorPipeline({
+        ...options,
+        pipelineId,
+        signal: options.signal,
+      });
+      return await pipeline.run(source, {
+        signal: runController.signal,
+        ...(runOptions.onChunk ? { onChunk: runOptions.onChunk } : {}),
+      });
+    } finally {
+      runOptions.signal?.removeEventListener("abort", onExternalAbort);
+      this.ownActiveRuns.delete(activeHandle);
+      globalActiveWorkflowRuns.delete(activeHandle);
+      resolveSettled();
+    }
   }
 }
 

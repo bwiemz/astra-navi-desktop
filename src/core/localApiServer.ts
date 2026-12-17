@@ -1710,8 +1710,10 @@ export function registerEcosystemSubsystem(
                   authToken: wc.authToken.trim(),
                 })
               : await (async () => {
-                  const mod = await import("../../plugins/home-assistant-mqtt/wyoming.ts");
-                  return new mod.WyomingBridgeServer({
+                  const mod = await import("./wyomingMultiRoom.ts");
+                  const sentinel = daemon.getResourceGovernor()?.tier1Sentinel;
+                  const sharedRouter = daemon.getRoomProtocols().getWyomingRouter();
+                  return new mod.WyomingMultiRoomBridgeServer({
                     host: bindCheck.host,
                     port: wc.port,
                     lanOptIn: wc.lanOptIn,
@@ -1719,6 +1721,8 @@ export function registerEcosystemSubsystem(
                     tokens: listenerClients(ctx)?.tokenInputs("wyoming") ?? [],
                     bus: eventBus,
                     inputGate: wyomingGate,
+                    router: sharedRouter,
+                    ...(sentinel ? { sentinelPlane: sentinel } : {}),
                     // The voices she really has here, each with the languages it speaks. If the
                     // speech library cannot be read, the listener still starts (asking her to
                     // speak then fails with the reason) and describes itself as it used to.

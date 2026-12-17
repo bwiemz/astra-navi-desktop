@@ -13,6 +13,12 @@ import { dirname, isAbsolute, join } from "node:path";
 
 const MAX_BYTES = 1024 * 1024;
 const REQUEST_TIMEOUT_MS = 8000;
+const ALLOWED_BRIDGE_ACTIONS = new Set([
+  "read-page",
+  "ping",
+  "webmcp-discover",
+  "webmcp-invoke",
+]);
 
 /**
  * A socket, never under the app's data folder: `$XDG_RUNTIME_DIR/astra-navi/dom-bridge.sock`
@@ -111,7 +117,7 @@ if (import.meta.main) {
         createFrameDecoder((req) => {
           const id = typeof req?.id === "string" ? req.id : `req-${++seq}`;
           const action = typeof req?.action === "string" ? req.action : "read-page";
-          if (action !== "read-page" && action !== "ping") {
+          if (!ALLOWED_BRIDGE_ACTIONS.has(action)) {
             conn.write(encodeFrame({ id, ok: false, error: "Unsupported bridge action." }));
             return;
           }
@@ -133,7 +139,36 @@ if (import.meta.main) {
               }
             },
           });
-          writeStdout({ id, action, ...(typeof req?.url === "string" ? { url: req.url } : {}) });
+          const forwarded = {
+            id,
+            action,
+            ...(typeof req?.url === "string" ? { url: req.url } : {}),
+          };
+          if (action === "webmcp-discover" || action === "webmcp-invoke") {
+            if (typeof req?.tabId === "number" && Number.isInteger(req.tabId)) {
+              forwarded.tabId = req.tabId;
+            }
+            if (typeof req?.frameId === "number" && Number.isInteger(req.frameId)) {
+              forwarded.frameId = req.frameId;
+            }
+            if (typeof req?.expectedOrigin === "string") {
+              forwarded.expectedOrigin = req.expectedOrigin;
+            }
+            if (typeof req?.documentSessionNonce === "string") {
+              forwarded.documentSessionNonce = req.documentSessionNonce;
+            }
+            if (typeof req?.toolName === "string") {
+              forwarded.toolName = req.toolName;
+            }
+            if (
+              req?.arguments &&
+              typeof req.arguments === "object" &&
+              !Array.isArray(req.arguments)
+            ) {
+              forwarded.arguments = req.arguments;
+            }
+          }
+          writeStdout(forwarded);
         }),
       );
     });

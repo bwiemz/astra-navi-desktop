@@ -84,15 +84,20 @@ const ALWAYS_FORBIDDEN_NORMALIZED_KEYS = new Set([
   "secrets",
   "secret",
   "apikey",
+  "apikeys",
   "authtoken",
   "privatekey",
+  "sshprivatekey",
   "password",
+  "passwords",
   "passwd",
   "privatememory",
+  "privatememories",
   "memories",
   "memorydump",
   "vault",
   "vaultitems",
+  "vaultsecrets",
   "screencapture",
   "notifications",
   "cookies",
@@ -100,6 +105,77 @@ const ALWAYS_FORBIDDEN_NORMALIZED_KEYS = new Set([
   "accesstoken",
   "refreshtoken",
 ]);
+
+/**
+ * Phase v5.3 External Concierge (`AirGapAgent`) PII keys that may NEVER be disclosed raw
+ * across untrusted external A2A / WebMCP concierge boundaries.
+ */
+export const CONCIERGE_FORBIDDEN_PII_NORMALIZED_KEYS: ReadonlySet<string> = new Set([
+  ...ALWAYS_FORBIDDEN_NORMALIZED_KEYS,
+  "ssn",
+  "socialsecurity",
+  "socialsecuritynumber",
+  "taxid",
+  "tin",
+  "ein",
+  "creditcard",
+  "creditcardnumber",
+  "cardnumber",
+  "pan",
+  "cvv",
+  "cvc",
+  "cardsecuritycode",
+  "bankaccount",
+  "bankaccountnumber",
+  "routingnumber",
+  "iban",
+  "swift",
+  "homeaddress",
+  "streetaddress",
+  "residentialaddress",
+  "billingaddress",
+  "address",
+  "phone",
+  "phonenumber",
+  "mobilephone",
+  "cellphone",
+  "email",
+  "emailaddress",
+  "personalemail",
+  "dob",
+  "dateofbirth",
+  "birthdate",
+  "passport",
+  "passportnumber",
+  "driverslicense",
+  "driverlicense",
+  "nationalid",
+  "medicalnotes",
+  "medicalhistory",
+  "healthconditions",
+  "healthrecords",
+  "prescriptions",
+  "diagnosis",
+  "financialnotes",
+  "bankbalance",
+  "salary",
+  "income",
+  "networth",
+  "taxreturn",
+  "unrelatedcontacts",
+  "contacts",
+  "addressbook",
+  "emergencycontact",
+  "seedphrase",
+  "recoveryphrase",
+  "pin",
+]);
+
+/** Normalizes a payload/profile field key and reports whether it is a forbidden concierge PII/secret key. */
+export function isForbiddenConciergePiiKey(key: string): boolean {
+  const norm = normalizeKey(key);
+  return CONCIERGE_FORBIDDEN_PII_NORMALIZED_KEYS.has(norm);
+}
 
 const FREE_BUSY_DENIED_FIELDS = new Set([
   "title",
@@ -930,6 +1006,83 @@ export class A2aPolicyEngine {
       disclosedFields,
       deniedFields,
       matchedRuleIds: allowRules.map((r) => r.id),
+    };
+  }
+
+  /**
+   * Phase v5.3 External Concierge outbound screening: enforces strict PII/secret key stripping
+   * and sensitive-string/path scanning on minimized external concierge payloads in addition to
+   * hands-off / visual-taint guards.
+   */
+  screenConciergePayload(input: {
+    audience: string;
+    purpose: string;
+    payload: Record<string, unknown>;
+    policyContext?: PolicyContext;
+  }): {
+    allowed: boolean;
+    reason: string;
+    sanitizedPayload: Record<string, unknown>;
+    deniedFields: string[];
+  } {
+    const ctx =
+      input.policyContext ??
+      (typeof this.policyContext === "function" ? this.policyContext() : this.policyContext);
+    if (ctx?.handsOff === true) {
+      return {
+        allowed: false,
+        reason: "Hands-off mode blocks external concierge disclosure.",
+        sanitizedPayload: {},
+        deniedFields: Object.keys(input.payload),
+      };
+    }
+    if (ctx?.locked === true) {
+      return {
+        allowed: false,
+        reason: "Locked session blocks external concierge disclosure.",
+        sanitizedPayload: {},
+        deniedFields: Object.keys(input.payload),
+      };
+    }
+    if (ctx?.visualTaint === true || ctx?.sight?.isVisuallyTainted() === true) {
+      return {
+        allowed: false,
+        reason: "Active visual taint latch blocks external concierge disclosure.",
+        sanitizedPayload: {},
+        deniedFields: Object.keys(input.payload),
+      };
+    }
+
+    const sanitized: Record<string, unknown> = {};
+    const deniedFields: string[] = [];
+    for (const [k, v] of Object.entries(input.payload)) {
+      if (k === "__proto__" || k === "constructor" || k === "prototype" || isForbiddenConciergePiiKey(k)) {
+        deniedFields.push(k);
+        continue;
+      }
+      sanitized[k] = stripForbiddenNested(v, CONCIERGE_FORBIDDEN_PII_NORMALIZED_KEYS);
+    }
+
+    const logicalFinancePrefix = `${this.home.replace(/\\/g, "/").replace(/(?<!\/)\/+$/, "")}/finance`;
+    const canonFinancePrefix = canonicalizeGrantPathSync("~/finance", {
+      home: this.home,
+      workspace: this.workspace,
+    });
+    const sensitivePrefixes = [...new Set([logicalFinancePrefix, canonFinancePrefix])];
+    if (containsSensitiveString(sanitized, sensitivePrefixes, 0, this.home)) {
+      return {
+        allowed: false,
+        reason: "Blocked external concierge payload containing detected secrets or private paths.",
+        sanitizedPayload: {},
+        deniedFields: Object.keys(input.payload),
+      };
+    }
+
+    return {
+      allowed: true,
+      reason: `Allowed minimal concierge payload for purpose "${input.purpose}" to "${input.audience}".`,
+      sanitizedPayload: sanitized,
+      deniedFields,
     };
   }
 }

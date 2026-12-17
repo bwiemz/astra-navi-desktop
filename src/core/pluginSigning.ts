@@ -10,12 +10,19 @@ import {
   FIRST_PARTY_RELEASE_KEY_ID as FIRST_PARTY_RELEASE_KEY_ID_META,
 } from "./pluginWasmMeta.ts";
 import {
+  canonicalJsonBytes,
   PluginManifestSchema,
   verifyPluginBundle,
   verifyPluginSignature,
   verifyThirdPartyPlugin,
   type PluginManifest,
 } from "./pluginSdk.ts";
+import {
+  PROOF_CARRYING_WASI_TRUST_TIER,
+  verifyProofCarryingWasiBundle,
+  type ProofCarryingWasiBundle,
+  type ProofCarryingWasiFailureCode,
+} from "./proofCarryingWasi.ts";
 import { isInside } from "./riskRules.ts";
 import { probeWasmtime } from "./wasmPluginHost.ts";
 import type {
@@ -290,6 +297,136 @@ export async function verifySignedPlugin(
   };
 }
 
+export interface VerifySignedProofCarryingPluginOptions extends VerifySignedPluginOptions {
+  /** Exact raw manifest.json bytes (or canonical manifest JSON bytes if omitted). */
+  manifestBytes?: Uint8Array;
+  /** Signed Verus/Dafny + Quint proof-carrying WASI 0.3 bundle. */
+  proofBundle: unknown;
+  /** Trusted Ed25519 proof-authority public keys PEM. */
+  trustedProofAuthorityPublicKeysPem: readonly string[];
+  revokedProofCertIds?: readonly string[];
+  revokedProofAuthorityFingerprints?: readonly string[];
+  proofArtifactBytes?: Uint8Array;
+  quintSpecBytes?: Uint8Array;
+  quintTraceBytes?: Uint8Array;
+  nowMs?: () => number;
+  maxClockSkewMs?: number;
+}
+
+/**
+ * Strictly additive `"verified-proof-carrying"` plugin verifier:
+ * MUST verify BOTH Ed25519 plugin signing (`verifySignedPlugin`) AND the signed
+ * Verus/Dafny + Quint `ProofCarryingWasiBundle` fail-closed.
+ */
+export async function verifySignedProofCarryingPlugin(
+  options: VerifySignedProofCarryingPluginOptions,
+): Promise<PluginTrustVerificationResult> {
+  const signed = await verifySignedPlugin(options);
+  if (!signed.ok) {
+    const id =
+      options.manifest && typeof options.manifest === "object" && "id" in options.manifest
+        ? String((options.manifest as Record<string, unknown>)["id"] ?? "unknown")
+        : "unknown";
+    return {
+      ok: false,
+      code: signed.code === "MISSING_SIGNATURE" ? "EMPTY_SIGNATURE" : "SIGNATURE_FAILED",
+      id,
+      reason: signed.reason,
+    };
+  }
+  if (signed.manifest.runtime !== "wasm" || signed.manifest.wasiTarget !== "wasi-0.3") {
+    return {
+      ok: false,
+      code: "PROOF_CARRYING_REQUIRES_WASI03",
+      id: signed.manifest.id,
+      reason: `Plugin "${signed.manifest.id}" must target runtime "wasm" and wasiTarget "wasi-0.3" for verified-proof-carrying tier.`,
+    };
+  }
+  if (options.manifestBytes) {
+    let parsedRaw: unknown;
+    try {
+      parsedRaw = JSON.parse(Buffer.from(options.manifestBytes).toString("utf8")) as unknown;
+    } catch {
+      return {
+        ok: false,
+        code: "PROOF_CARRYING_MANIFEST_MISMATCH",
+        id: signed.manifest.id,
+        reason: "Provided manifestBytes is not valid JSON.",
+      };
+    }
+    const rawChecked = PluginManifestSchema.safeParse(parsedRaw);
+    if (!rawChecked.success) {
+      return {
+        ok: false,
+        code: "PROOF_CARRYING_MANIFEST_MISMATCH",
+        id: signed.manifest.id,
+        reason: "Provided manifestBytes failed PluginManifestSchema validation.",
+      };
+    }
+    const { verificationEnvelope: _envA, ...coreVerified } = signed.manifest;
+    const { verificationEnvelope: _envB, ...coreRaw } = rawChecked.data;
+    void _envA;
+    void _envB;
+    if (
+      computeBufferSha256Hex(canonicalJsonBytes(coreVerified)) !==
+      computeBufferSha256Hex(canonicalJsonBytes(coreRaw))
+    ) {
+      return {
+        ok: false,
+        code: "PROOF_CARRYING_MANIFEST_MISMATCH",
+        id: signed.manifest.id,
+        reason: "Confused-deputy manifest mismatch: manifestBytes disagrees with verified manifest.",
+      };
+    }
+  }
+  const manifestSha256 = options.manifestBytes
+    ? computeBufferSha256Hex(options.manifestBytes)
+    : computeBufferSha256Hex(canonicalJsonBytes(signed.manifest));
+  const proofRes = verifyProofCarryingWasiBundle({
+    bundle: options.proofBundle,
+    wasmBytes: options.entryBytes,
+    manifestSha256,
+    expectedPluginId: signed.manifest.id,
+    expectedVersion: signed.manifest.version,
+    trustedAuthorityPublicKeysPem: options.trustedProofAuthorityPublicKeysPem,
+    ...(options.revokedProofCertIds ? { revokedCertIds: options.revokedProofCertIds } : {}),
+    ...(options.revokedProofAuthorityFingerprints
+      ? { revokedAuthorityFingerprints: options.revokedProofAuthorityFingerprints }
+      : {}),
+    ...(options.proofArtifactBytes ? { proofArtifactBytes: options.proofArtifactBytes } : {}),
+    ...(options.quintSpecBytes ? { quintSpecBytes: options.quintSpecBytes } : {}),
+    ...(options.quintTraceBytes ? { quintTraceBytes: options.quintTraceBytes } : {}),
+    ...(signed.manifest.verificationEnvelope
+      ? { verificationEnvelope: signed.manifest.verificationEnvelope }
+      : {}),
+    ...(options.nowMs ? { nowMs: options.nowMs } : {}),
+    ...(options.maxClockSkewMs !== undefined ? { maxClockSkewMs: options.maxClockSkewMs } : {}),
+  });
+  if (!proofRes.ok) {
+    return {
+      ok: false,
+      code: proofRes.code,
+      id: signed.manifest.id,
+      reason: proofRes.reason,
+    };
+  }
+  return {
+    ok: true,
+    trustTier: PROOF_CARRYING_WASI_TRUST_TIER,
+    id: signed.manifest.id,
+    manifest: signed.manifest,
+    signature: options.signature.trim(),
+    entryBytes: Buffer.from(options.entryBytes),
+    entrySha256: computeBufferSha256Hex(options.entryBytes),
+    manifestSha256,
+    publisherKeyId: signed.matchedKeyId,
+    publisherFingerprintSha256: signed.matchedFingerprintSha256,
+    proofBundle: proofRes.bundle,
+    proofCommitmentSha256: proofRes.proofCommitmentSha256,
+    proofAuthorityFingerprintSha256: proofRes.matchedAuthorityFingerprintSha256,
+  };
+}
+
 export type InspectedPluginDirectory =
   | {
       ok: true;
@@ -440,9 +577,27 @@ export type PluginTrustVerificationFailureCode =
   | "DEV_PIN_MANIFEST_MISMATCH"
   | "DEV_UNSIGNED_CAPABILITY_LOCKED"
   | "INVALID_WASM_BINARY"
-  | "EVAL_FAILED";
+  | "EVAL_FAILED"
+  | ProofCarryingWasiFailureCode;
 
 export type PluginTrustVerificationSuccess =
+  | {
+      ok: true;
+      trustTier: Extract<WasmPluginTrustTier, "verified-proof-carrying">;
+      id: string;
+      dir?: string;
+      manifest: PluginManifest;
+      signature: string;
+      entryBytes: Buffer;
+      entryPath?: string;
+      entrySha256: string;
+      manifestSha256: string;
+      publisherKeyId: string;
+      publisherFingerprintSha256: string;
+      proofBundle: ProofCarryingWasiBundle;
+      proofCommitmentSha256: string;
+      proofAuthorityFingerprintSha256: string;
+    }
   | {
       ok: true;
       trustTier: Extract<WasmPluginTrustTier, "first-party">;
