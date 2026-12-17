@@ -1,0 +1,773 @@
+/**
+ * CI Gate — Roadmap v6 "No-Vaporware" Vertical Runtime Wiring Contract.
+ *
+ * Enforces two core architectural invariants on every PR:
+ * 1. `USER_FACING_REGISTRY`: every user-facing feature marked `"mounted"` MUST prove live
+ *    vertical wiring across all 4 layers via static AST value-import reachability and exact
+ *    IPC channel + preload bridge symbol verification:
+ *      coreModule (src/core/...)
+ *        -> daemonOrMainModule (src/daemon/... or src/main/...)
+ *        -> preloadModule (src/preload/... exposing exact channel + bridge symbol)
+ *        -> uiOrCliOrMobileSurface (src/renderer/..., src/cli/..., phone-app/..., wear-app/...)
+ *    Explicitly pending Roadmap v6 mounts are tracked under `"planned_v6_0_t2"` .. `"planned_v6_4"`
+ *    so subsequent tracks flip them to `"mounted"` as they ship, and no `"mounted"` feature can
+ *    ever silently regress into an unmounted daemon island.
+ * 2. `docs/CLAIMS.md` Live-Runtime Honesty Cross-Check: delegates to `scripts/verify-claims-honesty.ts`
+ *    and independently verifies that every row tagged `live_runtime` cites real runtime I/O modules
+ *    or real I/O test files (zero `IO = []` simulator-only modules).
+ */
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, join, relative, resolve } from "node:path";
+import ts from "typescript";
+import { describe, expect, it } from "vitest";
+import {
+  extractCitedSrcModules,
+  inspectModuleIoImports,
+  isSimulatorOnlyCoreModule,
+  parseClaimsTableRows,
+  rowClaimsLiveRuntime,
+  verifyClaimsHonesty,
+} from "../scripts/verify-claims-honesty.ts";
+
+const ROOT = resolve(import.meta.dirname, "..");
+
+export type WiringStatus =
+  | "mounted"
+  | "planned_v6_0_t2"
+  | "planned_v6_1"
+  | "planned_v6_2"
+  | "planned_v6_3"
+  | "planned_v6_4";
+
+export interface UserFacingWiringEntry {
+  readonly id: string;
+  readonly status: WiringStatus;
+  /** Core domain module (`src/core/...`). */
+  readonly coreModule: string;
+  /** Daemon or Electron main controller/IPC module (`src/daemon/...` or `src/main/...`). */
+  readonly daemonOrMainModule: string;
+  /** Optional secondary Electron main IPC registration module when separated from the controller. */
+  readonly mainIpcModule?: string;
+  /** Preload bridge module (`src/preload/...`) exposing the feature to renderer pages. */
+  readonly preloadModule: string | null;
+  /** Exact IPC channel string bridged between main and preload (required for `"mounted"`). */
+  readonly preloadChannel: string | null;
+  /** Optional shared constant expression used in `mainIpcModule` instead of a literal channel string. */
+  readonly mainChannelConst?: string;
+  /** Exact preload bridge method/namespace symbol invoked by the UI surface (required for `"mounted"`). */
+  readonly preloadSymbol: string | null;
+  /** User-facing UI, CLI, or mobile surface (`src/renderer/...`, `src/cli/...`, `phone-app/...`, `wear-app/...`). */
+  readonly uiOrCliOrMobileSurface: string | null;
+  /** Optional parent UI entrypoint that passes `bridge.<preloadSymbol>` into `uiOrCliOrMobileSurface`. */
+  readonly uiBridgeCaller?: string;
+  /** Optional DOM IDs / selectors expected in `settings.html`, `index.html`, or modular panel builders. */
+  readonly domAnchors?: readonly string[];
+  /** Concise audit note describing the vertical edge or remaining roadmap mount work. */
+  readonly notes: string;
+}
+
+export const USER_FACING_REGISTRY: readonly UserFacingWiringEntry[] = [
+  // =========================================================================
+  // MOUNTED 4-LAYER VERTICAL FEATURES (Verified LIVE on every CI run)
+  // =========================================================================
+  {
+    id: "shared-stories",
+    status: "mounted",
+    coreModule: "src/core/storyOffers.ts",
+    daemonOrMainModule: "src/main/storiesIpc.ts",
+    preloadModule: "src/preload/index.ts",
+    preloadChannel: "stories:draft",
+    preloadSymbol: "storyDraft",
+    uiOrCliOrMobileSurface: "src/renderer/src/detailCard.ts",
+    notes: "C1 Shared Stories: daemon Stories -> main storiesIpc -> preload storyDraft -> detailCard UI.",
+  },
+  {
+    id: "these-two",
+    status: "mounted",
+    coreModule: "src/core/theseTwo/marks.ts",
+    daemonOrMainModule: "src/main/theseTwoDesktop.ts",
+    preloadModule: "src/preload/index.ts",
+    preloadChannel: "marks:forget",
+    preloadSymbol: "marksForget",
+    uiOrCliOrMobileSurface: "src/renderer/src/marksPanel.ts",
+    domAnchors: ["marks-panel"],
+    notes: "8A These Two marks: core marks -> main theseTwoDesktop -> preload marksForget -> marksPanel.",
+  },
+  {
+    id: "practice-lessons",
+    status: "mounted",
+    coreModule: "src/core/practiceRun.ts",
+    daemonOrMainModule: "src/main/practiceCardIpc.ts",
+    preloadModule: "src/preload/index.ts",
+    preloadChannel: "coach:practice",
+    preloadSymbol: "coachPractice",
+    uiOrCliOrMobileSurface: "src/renderer/src/main.ts",
+    notes: "Phase 9 E1 Practice runs: daemon PracticeRuns -> practiceCardIpc -> preload coachPractice -> companion stage.",
+  },
+  {
+    id: "workPresence",
+    status: "mounted",
+    coreModule: "src/core/workPresenceHost.ts",
+    daemonOrMainModule: "src/main/workPresence.ts",
+    mainIpcModule: "src/main/desktopIpc.ts",
+    preloadModule: "src/preload/index.ts",
+    preloadChannel: "stage:work-presence-ready",
+    preloadSymbol: "reportWorkPresenceReady",
+    uiOrCliOrMobileSurface: "src/renderer/src/main/stageBootstrap.ts",
+    notes: "Work Presence stage travel: core host -> main workPresence/desktopIpc -> preload -> stageBootstrap.",
+  },
+  {
+    id: "personalVocabulary",
+    status: "mounted",
+    coreModule: "src/core/vocabularyBook.ts",
+    daemonOrMainModule: "src/main/settingsHandlers/vocabularyIpc.ts",
+    preloadModule: "src/preload/settings.ts",
+    preloadChannel: "settings:vocabulary-add",
+    preloadSymbol: "addVocabulary",
+    uiOrCliOrMobileSurface: "src/renderer/src/settings.ts",
+    notes: "Personal Vocabulary book: core vocabularyBook -> vocabularyIpc -> preload addVocabulary -> Settings UI.",
+  },
+  {
+    id: "settings-core",
+    status: "mounted",
+    coreModule: "src/core/config.ts",
+    daemonOrMainModule: "src/main/settingsIpc.ts",
+    preloadModule: "src/preload/settings.ts",
+    preloadChannel: "settings:load",
+    preloadSymbol: "load",
+    uiOrCliOrMobileSurface: "src/renderer/src/settings.ts",
+    domAnchors: ["control-center-main", "settings-search"],
+    notes: "Core Settings Control Center: ConfigStore -> settingsIpc -> preload load/save -> Settings UI.",
+  },
+  {
+    id: "voiceControl",
+    status: "mounted",
+    coreModule: "src/core/voice/listener.ts",
+    daemonOrMainModule: "src/main/voiceControl.ts",
+    mainIpcModule: "src/main/desktopIpc.ts",
+    preloadModule: "src/preload/index.ts",
+    preloadChannel: "voice:listen",
+    preloadSymbol: "setListening",
+    uiOrCliOrMobileSurface: "src/renderer/src/main.ts",
+    domAnchors: ["mic"],
+    notes: "Voice listen/speak control: Listener -> voiceControl/desktopIpc -> preload setListening -> companion UI.",
+  },
+  {
+    id: "avatar-studio",
+    status: "mounted",
+    coreModule: "src/core/avatarStudioMapper.ts",
+    daemonOrMainModule: "src/main/settingsHandlers/avatarStudioIpc.ts",
+    preloadModule: "src/preload/settings.ts",
+    preloadChannel: "settings:avatar-studio-inspect",
+    mainChannelConst: "AVATAR_STUDIO_IPC_CHANNELS.inspectSource",
+    preloadSymbol: "avatarStudio",
+    uiOrCliOrMobileSurface: "src/renderer/src/settings/avatarStudioPanel.ts",
+    domAnchors: ["avatar-studio-root"],
+    notes: "Avatar Studio pipeline: avatarStudioMapper -> avatarStudioIpc -> preload avatarStudio -> Settings panel.",
+  },
+  {
+    id: "plugins",
+    status: "mounted",
+    coreModule: "src/core/pluginConnections.ts",
+    daemonOrMainModule: "src/main/pluginConnectionsIpc.ts",
+    preloadModule: "src/preload/settings.ts",
+    preloadChannel: "plugins:view",
+    preloadSymbol: "pluginConnections",
+    uiOrCliOrMobileSurface: "src/renderer/src/settings/pluginConnections.ts",
+    domAnchors: ["sec-plugins"],
+    notes: "Plugin connections & approvals: pluginConnections -> pluginConnectionsIpc -> preload -> Settings panel.",
+  },
+  {
+    id: "projectWatch",
+    status: "mounted",
+    coreModule: "src/core/projectWatchLedger.ts",
+    daemonOrMainModule: "src/main/settingsHandlers/projectWatchIpc.ts",
+    preloadModule: "src/preload/settings.ts",
+    preloadChannel: "settings:project-watch-list",
+    preloadSymbol: "projectWatch",
+    uiOrCliOrMobileSurface: "src/renderer/src/settings/memory.ts",
+    notes: "Project Watch ledger: projectWatchLedger -> projectWatchIpc -> preload projectWatch -> Memory settings UI.",
+  },
+  {
+    id: "dreaming-journal",
+    status: "mounted",
+    coreModule: "src/core/memoryDreamer.ts",
+    daemonOrMainModule: "src/main/settingsHandlers/dreamingIpc.ts",
+    preloadModule: "src/preload/settings.ts",
+    preloadChannel: "settings:dreaming-journal-list",
+    preloadSymbol: "listDreamingJournal",
+    uiOrCliOrMobileSurface: "src/renderer/src/settings/dreamingJournalPanel.ts",
+    notes: "Memory Dreaming & journal inspection: MemoryDreamer -> dreamingIpc -> preload -> dreamingJournalPanel.",
+  },
+  {
+    id: "sync-pairing",
+    status: "mounted",
+    coreModule: "src/core/sync/syncPairing.ts",
+    daemonOrMainModule: "src/main/settingsHandlers/connectorsSyncIpc.ts",
+    preloadModule: "src/preload/settings.ts",
+    preloadChannel: "settings:sync-pair-begin",
+    preloadSymbol: "syncPairBegin",
+    uiOrCliOrMobileSurface: "src/renderer/src/settings/syncPairing.ts",
+    notes: "Encrypted LAN Sync Pairing: syncPairing -> connectorsSyncIpc -> preload syncPairBegin -> Settings syncPairing.",
+  },
+  {
+    id: "mcp-directory",
+    status: "mounted",
+    coreModule: "src/core/mcpDirectory.ts",
+    daemonOrMainModule: "src/main/mcpDirectoryIpc.ts",
+    preloadModule: "src/preload/settings.ts",
+    preloadChannel: "mcp-directory:list-presets",
+    mainChannelConst: "MCP_DIRECTORY_IPC.listPresets",
+    preloadSymbol: "mcpDirectory",
+    uiOrCliOrMobileSurface: "src/renderer/src/settings/mcpDirectoryPanel.ts",
+    uiBridgeCaller: "src/renderer/src/settings.ts",
+    domAnchors: ["mcp-directory-root"],
+    notes: "MCP Preset Directory: mcpDirectory -> mcpDirectoryIpc -> preload mcpDirectory -> mcpDirectoryPanel.",
+  },
+  {
+    id: "tailscale-mesh",
+    status: "mounted",
+    coreModule: "src/core/tailscaleMesh.ts",
+    daemonOrMainModule: "src/main/tailscaleMeshIpc.ts",
+    preloadModule: "src/preload/settings.ts",
+    preloadChannel: "tailscale-mesh:discover",
+    mainChannelConst: "TAILSCALE_MESH_IPC.discover",
+    preloadSymbol: "tailscaleMesh",
+    uiOrCliOrMobileSurface: "src/renderer/src/settings/tailscaleMeshWizard.ts",
+    uiBridgeCaller: "src/renderer/src/settings.ts",
+    domAnchors: ["tailscale-mesh-wizard-root"],
+    notes: "Tailscale Private Mesh wizard: tailscaleMesh -> tailscaleMeshIpc -> preload -> tailscaleMeshWizard.",
+  },
+  {
+    id: "cloud-cascade",
+    status: "mounted",
+    coreModule: "src/core/hybridPipeline.ts",
+    daemonOrMainModule: "src/main/settingsHandlers/cloudCascadeIpc.ts",
+    preloadModule: "src/preload/settings.ts",
+    preloadChannel: "settings:cascade-status",
+    preloadSymbol: "cascade",
+    uiOrCliOrMobileSurface: "src/renderer/src/settings/cloudCascadePanel.ts",
+    domAnchors: ["cloud-cascade-root"],
+    notes: "Cloud Cascade & hybrid routing: hybridPipeline -> cloudCascadeIpc -> preload cascade -> cloudCascadePanel.",
+  },
+  {
+    id: "lessons-manager",
+    status: "mounted",
+    coreModule: "src/core/lessons.ts",
+    daemonOrMainModule: "src/main/settingsHandlers/lessonsIpc.ts",
+    preloadModule: "src/preload/settings.ts",
+    preloadChannel: "settings:lessons-list",
+    preloadSymbol: "listLessons",
+    uiOrCliOrMobileSurface: "src/renderer/src/settings/lessonsPanel.ts",
+    domAnchors: ["sec-lessons"],
+    notes: "Lessons CRUD & practice launch: lessons -> lessonsIpc -> preload listLessons -> lessonsPanel.",
+  },
+
+  // =========================================================================
+  // AUDITED PENDING VERTICAL MOUNTS (Roadmap v6.0 Track 2 through v6.4)
+  // Flipped to "mounted" as each vertical slice lands preload + UI/CLI wiring.
+  // =========================================================================
+  {
+    id: "betaTelemetryIpc",
+    status: "planned_v6_0_t2",
+    coreModule: "src/core/crashReport.ts",
+    daemonOrMainModule: "src/main/betaTelemetryIpc.ts",
+    preloadModule: null,
+    preloadChannel: null,
+    preloadSymbol: null,
+    uiOrCliOrMobileSurface: null,
+    notes: "Pending v6.0 Track 2: expose betaTelemetryIpc channels in preload/settings.ts and mount in Developer tab.",
+  },
+  {
+    id: "mcpElicitation",
+    status: "planned_v6_0_t2",
+    coreModule: "src/core/mcpElicitation.ts",
+    daemonOrMainModule: "src/daemon/handlers/roomProtocolsHandlers.ts",
+    preloadModule: null,
+    preloadChannel: null,
+    preloadSymbol: null,
+    uiOrCliOrMobileSurface: null,
+    notes: "Pending v6.0 Track 2: bridge mcp.elicitation.* RPC through main/preload to interactive approval dialog.",
+  },
+  {
+    id: "memoryOs",
+    status: "planned_v6_1",
+    coreModule: "src/core/memoryOs.ts",
+    daemonOrMainModule: "src/daemon/handlers/syncConnectorsHandlers.ts",
+    preloadModule: null,
+    preloadChannel: null,
+    preloadSymbol: null,
+    uiOrCliOrMobileSurface: null,
+    notes: "Pending v6.1: mount Memory OS 4-tier inspection & stats controls in Settings Memory panel.",
+  },
+  {
+    id: "erasureCascade",
+    status: "planned_v6_1",
+    coreModule: "src/core/erasureCascade.ts",
+    daemonOrMainModule: "src/daemon/handlers/syncConnectorsRpc.ts",
+    preloadModule: null,
+    preloadChannel: null,
+    preloadSymbol: null,
+    uiOrCliOrMobileSurface: null,
+    notes: "Pending v6.1: mount signed Erasure Cascade receipts & forget-cascade action in Settings Memory panel.",
+  },
+  {
+    id: "anlifeBundle",
+    status: "planned_v6_1",
+    coreModule: "src/core/anlifeBundle.ts",
+    daemonOrMainModule: "src/core/profileBackup.ts",
+    preloadModule: null,
+    preloadChannel: null,
+    preloadSymbol: null,
+    uiOrCliOrMobileSurface: "src/cli/index.ts",
+    notes: "Pending v6.1: wire .anlife portable soul bundle export/import into Settings UI alongside existing CLI.",
+  },
+  {
+    id: "actionPreview",
+    status: "planned_v6_1",
+    coreModule: "src/core/savedTaskPreview.ts",
+    daemonOrMainModule: "src/core/savedTaskRun.ts",
+    preloadModule: null,
+    preloadChannel: null,
+    preloadSymbol: null,
+    uiOrCliOrMobileSurface: null,
+    notes: "Pending v6.1: expose pre-flight saved-task action preview in Workbench/Companion approval cards.",
+  },
+  {
+    id: "webMcp",
+    status: "planned_v6_1",
+    coreModule: "src/core/webMcpBridge.ts",
+    daemonOrMainModule: "src/daemon/handlers/roomProtocolsHandlers.ts",
+    preloadModule: null,
+    preloadChannel: null,
+    preloadSymbol: null,
+    uiOrCliOrMobileSurface: null,
+    notes: "Pending v6.1: expose WebMCP policy status & origin approvals through preload into Settings/Workbench.",
+  },
+  {
+    id: "matter",
+    status: "planned_v6_2",
+    coreModule: "src/core/matter14Local.ts",
+    daemonOrMainModule: "src/daemon/handlers/roomProtocolsHandlers.ts",
+    preloadModule: null,
+    preloadChannel: null,
+    preloadSymbol: null,
+    uiOrCliOrMobileSurface: null,
+    notes: "Pending v6.2: replace local contract stub with real @matter/* transport and mount commissioning UI.",
+  },
+  {
+    id: "dreaming3",
+    status: "planned_v6_2",
+    coreModule: "src/core/dreaming3Compartments.ts",
+    daemonOrMainModule: "src/daemon/handlers/dreaming3PccHandlers.ts",
+    preloadModule: null,
+    preloadChannel: null,
+    preloadSymbol: null,
+    uiOrCliOrMobileSurface: null,
+    notes: "Pending v6.2: back Dreaming 3.0 with real local runner and mount compartment inspection UI.",
+  },
+  {
+    id: "household",
+    status: "planned_v6_3",
+    coreModule: "src/core/household.ts",
+    daemonOrMainModule: "src/main/settingsSchema.ts",
+    preloadModule: null,
+    preloadChannel: null,
+    preloadSymbol: null,
+    uiOrCliOrMobileSurface: null,
+    notes: "Pending v6.3: mount Household multi-member role enrollment and speaker isolation UI.",
+  },
+  {
+    id: "reachyMini",
+    status: "planned_v6_4",
+    coreModule: "src/core/reachyMiniAdapter.ts",
+    daemonOrMainModule: "src/daemon/handlers/reachyMiniHandlers.ts",
+    preloadModule: null,
+    preloadChannel: null,
+    preloadSymbol: null,
+    uiOrCliOrMobileSurface: null,
+    notes: "Pending v6.4: connect live Reachy Mini hardware transport and mount embodiment hardware controls.",
+  },
+  {
+    id: "a2aFleet",
+    status: "planned_v6_4",
+    coreModule: "src/core/a2aDaemon.ts",
+    daemonOrMainModule: "src/core/localApiServer.ts",
+    preloadModule: null,
+    preloadChannel: null,
+    preloadSymbol: null,
+    uiOrCliOrMobileSurface: null,
+    notes: "Pending v6.4: expose A2A Fleet peer trust/dispatch controls in Workbench & Settings Fleet panel.",
+  },
+];
+
+const PRODUCTION_ENTRYPOINTS = [
+  "src/daemon/runtime.ts",
+  "src/daemon/index.ts",
+  "src/main/index.ts",
+  "src/preload/index.ts",
+  "src/preload/settings.ts",
+  "src/preload/workbench.ts",
+  "src/renderer/src/main.ts",
+  "src/renderer/src/settings.ts",
+  "src/renderer/src/workbench.ts",
+  "src/cli/index.ts",
+] as const;
+
+function normRel(absPath: string): string {
+  return relative(ROOT, absPath).split("\\").join("/");
+}
+
+function resolveImportPath(fromAbs: string, specifier: string): string | null {
+  if (!specifier.startsWith(".")) return null;
+  const base = resolve(dirname(fromAbs), specifier);
+  const candidates = [
+    base,
+    `${base}.ts`,
+    `${base}.tsx`,
+    join(base, "index.ts"),
+    base.replace(/\.js$/, ".ts"),
+  ];
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
+/** Collects all non-type value import/export targets (including dynamic imports) from a TS source file. */
+function collectValueDependencies(fileAbs: string): string[] {
+  const sourceText = readFileSync(fileAbs, "utf8");
+  const sf = ts.createSourceFile(fileAbs, sourceText, ts.ScriptTarget.Latest, true);
+  const targets = new Set<string>();
+
+  const addSpec = (spec: string): void => {
+    const resolved = resolveImportPath(fileAbs, spec);
+    if (resolved) targets.add(resolved);
+  };
+
+  function walk(node: ts.Node): void {
+    if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
+      const ic = node.importClause;
+      const isTypeOnly =
+        Boolean(ic?.isTypeOnly) ||
+        Boolean(
+          ic &&
+            !ic.name &&
+            ic.namedBindings &&
+            ts.isNamedImports(ic.namedBindings) &&
+            ic.namedBindings.elements.length > 0 &&
+            ic.namedBindings.elements.every((el) => el.isTypeOnly),
+        );
+      if (!isTypeOnly) addSpec(node.moduleSpecifier.text);
+    } else if (
+      ts.isExportDeclaration(node) &&
+      node.moduleSpecifier &&
+      ts.isStringLiteral(node.moduleSpecifier)
+    ) {
+      const isTypeOnly =
+        node.isTypeOnly ||
+        Boolean(
+          node.exportClause &&
+            ts.isNamedExports(node.exportClause) &&
+            node.exportClause.elements.length > 0 &&
+            node.exportClause.elements.every((el) => el.isTypeOnly),
+        );
+      if (!isTypeOnly) addSpec(node.moduleSpecifier.text);
+    } else if (
+      ts.isCallExpression(node) &&
+      node.expression.kind === ts.SyntaxKind.ImportKeyword
+    ) {
+      const firstArg = node.arguments[0];
+      if (firstArg && ts.isStringLiteral(firstArg)) {
+        addSpec(firstArg.text);
+      }
+    }
+    ts.forEachChild(node, walk);
+  }
+
+  walk(sf);
+  return [...targets];
+}
+
+function buildReachableValueGraph(entrypoints: readonly string[]): Set<string> {
+  const visited = new Set<string>();
+  const queue: string[] = [];
+  for (const rel of entrypoints) {
+    const abs = join(ROOT, rel);
+    if (existsSync(abs) && !visited.has(abs)) {
+      visited.add(abs);
+      queue.push(abs);
+    }
+  }
+  while (queue.length > 0) {
+    const current = queue.pop();
+    if (!current) continue;
+    for (const next of collectValueDependencies(current)) {
+      if (!visited.has(next)) {
+        visited.add(next);
+        queue.push(next);
+      }
+    }
+  }
+  return new Set([...visited].map(normRel));
+}
+
+function loadRendererDomCorpus(): string {
+  const files = [
+    "src/renderer/index.html",
+    "src/renderer/settings.html",
+    "src/renderer/workbench.html",
+    "src/renderer/src/settingsPanels/characterPanel.ts",
+    "src/renderer/src/settingsPanels/lessonsPanel.ts",
+    "src/renderer/src/settingsPanels/sensesPanel.ts",
+    "src/renderer/src/settingsPanels/devicesPanel.ts",
+    "src/renderer/src/settingsPanels/mcpPanel.ts",
+    "src/renderer/src/settingsPanels/memoryPanel.ts",
+    "src/renderer/src/settingsPanels/mindPanel.ts",
+    "src/renderer/src/settingsPanels/mindSystemPanel.ts",
+  ];
+  return files
+    .map((rel) => join(ROOT, rel))
+    .filter((abs) => existsSync(abs))
+    .map((abs) => readFileSync(abs, "utf8"))
+    .join("\n");
+}
+
+function extractCitedTestFiles(cellText: string): string[] {
+  const out = new Set<string>();
+  const re = /`(tests\/[A-Za-z0-9_./-]+\.(?:ts|tsx|mts|js|mjs))`/g;
+  for (const m of cellText.matchAll(re)) {
+    if (m[1]) out.add(m[1]);
+  }
+  return [...out].sort((a, b) => a.localeCompare(b));
+}
+
+describe("Roadmap v6 Runtime Wiring Contract & No-Vaporware CI Gate", () => {
+  const reachableFromEntrypoints = buildReachableValueGraph(PRODUCTION_ENTRYPOINTS);
+  const reachableFromMainOrDaemon = buildReachableValueGraph([
+    "src/daemon/runtime.ts",
+    "src/main/index.ts",
+  ]);
+  const reachableFromUiOrCli = buildReachableValueGraph([
+    "src/renderer/src/main.ts",
+    "src/renderer/src/settings.ts",
+    "src/renderer/src/workbench.ts",
+    "src/cli/index.ts",
+  ]);
+  const domCorpus = loadRendererDomCorpus();
+
+  it("maintains unique feature IDs and covers both mounted 4-layer features and audited planned v6 mounts", () => {
+    const ids = USER_FACING_REGISTRY.map((e) => e.id);
+    expect(new Set(ids).size).toBe(ids.length);
+
+    const mounted = USER_FACING_REGISTRY.filter((e) => e.status === "mounted");
+    const planned = USER_FACING_REGISTRY.filter((e) => e.status !== "mounted");
+    expect(mounted.length).toBeGreaterThanOrEqual(12);
+    expect(planned.length).toBeGreaterThanOrEqual(10);
+
+    for (const requiredPlanned of [
+      "betaTelemetryIpc",
+      "mcpElicitation",
+      "memoryOs",
+      "erasureCascade",
+      "anlifeBundle",
+      "actionPreview",
+      "webMcp",
+      "matter",
+      "dreaming3",
+      "household",
+      "reachyMini",
+      "a2aFleet",
+    ]) {
+      expect(ids, `Registry must explicitly audit ${requiredPlanned}`).toContain(requiredPlanned);
+    }
+  });
+
+  it("verifies every mounted feature end-to-end across core -> daemon/main -> preload -> UI/CLI", () => {
+    const mounted = USER_FACING_REGISTRY.filter((e) => e.status === "mounted");
+    const failures: string[] = [];
+
+    for (const entry of mounted) {
+      // 1. All 4 vertical layers must be declared and exist on disk.
+      const requiredFiles = [
+        ["coreModule", entry.coreModule],
+        ["daemonOrMainModule", entry.daemonOrMainModule],
+        ...(entry.mainIpcModule ? ([["mainIpcModule", entry.mainIpcModule]] as const) : []),
+        ["preloadModule", entry.preloadModule],
+        ["uiOrCliOrMobileSurface", entry.uiOrCliOrMobileSurface],
+      ] as const;
+
+      for (const [label, rel] of requiredFiles) {
+        if (!rel) {
+          failures.push(`${entry.id}: missing ${label}`);
+          continue;
+        }
+        if (!existsSync(join(ROOT, rel))) {
+          failures.push(`${entry.id}: ${label} does not exist on disk (${rel})`);
+        }
+      }
+
+      if (!entry.preloadModule || !entry.preloadChannel || !entry.preloadSymbol || !entry.uiOrCliOrMobileSurface) {
+        failures.push(`${entry.id}: mounted entry must specify preloadModule, preloadChannel, preloadSymbol, and uiOrCliOrMobileSurface`);
+        continue;
+      }
+
+      // 2. Real static value-import reachability (no dead islands or type-only wiring).
+      if (!reachableFromEntrypoints.has(entry.coreModule)) {
+        failures.push(`${entry.id}: coreModule ${entry.coreModule} is not reachable via value imports from production entrypoints`);
+      }
+      if (!reachableFromMainOrDaemon.has(entry.daemonOrMainModule)) {
+        failures.push(`${entry.id}: daemonOrMainModule ${entry.daemonOrMainModule} is not reachable from main/daemon`);
+      }
+      if (entry.mainIpcModule && !reachableFromMainOrDaemon.has(entry.mainIpcModule)) {
+        failures.push(`${entry.id}: mainIpcModule ${entry.mainIpcModule} is not reachable from main/daemon`);
+      }
+      if (!reachableFromUiOrCli.has(entry.uiOrCliOrMobileSurface)) {
+        failures.push(`${entry.id}: uiOrCliOrMobileSurface ${entry.uiOrCliOrMobileSurface} is not reachable from renderer/CLI entrypoints`);
+      }
+
+      // 3. Exact IPC channel consistency between main IPC handler and preload bridge.
+      const mainIpcPath = join(ROOT, entry.mainIpcModule ?? entry.daemonOrMainModule);
+      const preloadPath = join(ROOT, entry.preloadModule);
+      const uiPath = join(ROOT, entry.uiOrCliOrMobileSurface);
+      if (existsSync(mainIpcPath) && existsSync(preloadPath) && existsSync(uiPath)) {
+        const mainSrc = readFileSync(mainIpcPath, "utf8");
+        const preloadSrc = readFileSync(preloadPath, "utf8");
+        const uiSrc = readFileSync(uiPath, "utf8");
+        const callerSrc =
+          entry.uiBridgeCaller && existsSync(join(ROOT, entry.uiBridgeCaller))
+            ? readFileSync(join(ROOT, entry.uiBridgeCaller), "utf8")
+            : "";
+
+        const expectedChannel = entry.preloadChannel;
+        let mainHandlesChannel = mainSrc.includes(expectedChannel);
+        if (!mainHandlesChannel && entry.mainChannelConst && mainSrc.includes(entry.mainChannelConst)) {
+          // Verify a 1-hop value dependency of mainIpcPath defines the exact literal channel string.
+          mainHandlesChannel = collectValueDependencies(mainIpcPath).some((depAbs) =>
+            readFileSync(depAbs, "utf8").includes(expectedChannel),
+          );
+        }
+        if (!mainHandlesChannel) {
+          failures.push(
+            `${entry.id}: main IPC module ${entry.mainIpcModule ?? entry.daemonOrMainModule} does not handle channel "${entry.preloadChannel}"`,
+          );
+        }
+        if (!preloadSrc.includes(entry.preloadChannel)) {
+          failures.push(
+            `${entry.id}: preload ${entry.preloadModule} does not expose channel "${entry.preloadChannel}"`,
+          );
+        }
+        const symbolInPreload = new RegExp(`\\b${entry.preloadSymbol}\\s*:`).test(preloadSrc);
+        if (!symbolInPreload) {
+          failures.push(
+            `${entry.id}: preload ${entry.preloadModule} does not define bridge symbol "${entry.preloadSymbol}"`,
+          );
+        }
+        const symbolRe = new RegExp(`\\b${entry.preloadSymbol}\\b`);
+        const symbolInUi = symbolRe.test(uiSrc) || (callerSrc !== "" && symbolRe.test(callerSrc));
+        if (!symbolInUi) {
+          failures.push(
+            `${entry.id}: UI surface ${entry.uiOrCliOrMobileSurface} does not reference preload symbol "${entry.preloadSymbol}"`,
+          );
+        }
+      }
+
+      // 4. Verified DOM anchors when declared.
+      for (const anchor of entry.domAnchors ?? []) {
+        const present =
+          domCorpus.includes(`id="${anchor}"`) || domCorpus.includes(`"id": "${anchor}"`);
+        if (!present) {
+          failures.push(`${entry.id}: expected DOM anchor #${anchor} missing from renderer HTML/panels`);
+        }
+      }
+    }
+
+    expect(failures).toEqual([]);
+  });
+
+  it("verifies every audited planned_v6_* entry references real on-disk core & daemon/main modules", () => {
+    const planned = USER_FACING_REGISTRY.filter((e) => e.status !== "mounted");
+    const failures: string[] = [];
+
+    for (const entry of planned) {
+      if (!existsSync(join(ROOT, entry.coreModule))) {
+        failures.push(`${entry.id} (${entry.status}): missing coreModule ${entry.coreModule}`);
+      }
+      if (!existsSync(join(ROOT, entry.daemonOrMainModule))) {
+        failures.push(`${entry.id} (${entry.status}): missing daemonOrMainModule ${entry.daemonOrMainModule}`);
+      }
+      if (entry.uiOrCliOrMobileSurface && !existsSync(join(ROOT, entry.uiOrCliOrMobileSurface))) {
+        failures.push(
+          `${entry.id} (${entry.status}): missing declared surface ${entry.uiOrCliOrMobileSurface}`,
+        );
+      }
+    }
+
+    expect(failures).toEqual([]);
+  });
+
+  it("cross-checks docs/CLAIMS.md via verify-claims-honesty.ts: zero simulator-only or IO=[] live_runtime claims", async () => {
+    const honestyReport = await verifyClaimsHonesty({ rootDir: ROOT });
+    expect(honestyReport.skipped).toBe(false);
+    expect(honestyReport.violations).toEqual([]);
+    expect(honestyReport.ok).toBe(true);
+
+    const claimsMd = readFileSync(join(ROOT, "docs", "CLAIMS.md"), "utf8");
+    const rows = parseClaimsTableRows(claimsMd);
+    expect(rows.length).toBeGreaterThan(100);
+
+    const liveRows = rows.filter((row) => rowClaimsLiveRuntime(row));
+    const violations: string[] = [];
+
+    for (const row of liveRows) {
+      const srcModules = extractCitedSrcModules(`${row.codeLocations} ${row.provingTests}`);
+      const testFiles = extractCitedTestFiles(row.provingTests);
+
+      for (const mod of srcModules) {
+        if (isSimulatorOnlyCoreModule(mod)) {
+          violations.push(
+            `${row.claimId}: live_runtime claim cites simulator-only core module ${mod}`,
+          );
+        }
+      }
+
+      const candidateFiles = [...srcModules, ...testFiles];
+      if (candidateFiles.length === 0) {
+        violations.push(`${row.claimId}: live_runtime claim cites no src/ or tests/ files`);
+        continue;
+      }
+
+      let hasRealIoReference = false;
+      for (const rel of candidateFiles) {
+        const abs = join(ROOT, rel);
+        if (!existsSync(abs)) {
+          violations.push(`${row.claimId}: cited file ${rel} does not exist on disk`);
+          continue;
+        }
+        const content = readFileSync(abs, "utf8");
+        if (inspectModuleIoImports(content).length > 0) {
+          hasRealIoReference = true;
+          break;
+        }
+        // Check 1-hop real-I/O value imports (e.g., thin helper delegating to a real I/O runtime).
+        for (const depAbs of collectValueDependencies(abs)) {
+          const depRel = normRel(depAbs);
+          if (isSimulatorOnlyCoreModule(depRel)) continue;
+          if (inspectModuleIoImports(readFileSync(depAbs, "utf8")).length > 0) {
+            hasRealIoReference = true;
+            break;
+          }
+        }
+        if (hasRealIoReference) break;
+      }
+
+      if (!hasRealIoReference) {
+        violations.push(
+          `${row.claimId}: live_runtime claim cites only IO=[] modules (${candidateFiles.join(", ")})`,
+        );
+      }
+    }
+
+    expect(violations).toEqual([]);
+  });
+});

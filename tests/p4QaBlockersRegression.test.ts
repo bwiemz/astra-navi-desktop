@@ -1252,10 +1252,14 @@ describe("Phase 4 Unified QA Regression Suite (9 P1 Blockers + 7 Minors)", () =>
 
     expect(runtimeSrc).toContain('"devices.revokeEverywhere":');
     const mainSrc = readFileSync(join(REPO_ROOT, "src/main/index.ts"), "utf8");
-    const mainRevokeBlock = mainSrc.slice(
-      mainSrc.indexOf("revokeDeviceEverywhere: async ("),
-      mainSrc.indexOf("revokeDeviceEverywhere: async (") + 450,
+    const settingsDepsSrc = readFileSync(
+      join(REPO_ROOT, "src/main/bootstrap/settingsControllerDeps.ts"),
+      "utf8",
     );
+    expect(mainSrc).toContain("buildSettingsControllerDeps");
+    const revokeIdx = settingsDepsSrc.indexOf("revokeDeviceEverywhere: async (");
+    expect(revokeIdx).toBeGreaterThan(-1);
+    const mainRevokeBlock = settingsDepsSrc.slice(revokeIdx, revokeIdx + 450);
     expect(mainRevokeBlock).toContain('attachedClient.call("devices.revokeEverywhere"');
   });
 });

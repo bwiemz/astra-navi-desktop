@@ -1,0 +1,32 @@
+import { mountPanelSlot } from "./domBuilder.ts";
+import { CHARACTER_TOP_NODES, CHARACTER_BOTTOM_NODES } from "./characterPanel.ts";
+import { LESSONS_NODES } from "./lessonsPanel.ts";
+import { SENSES_TOP_NODES, SENSES_BOTTOM_NODES } from "./sensesPanel.ts";
+import { DEVICES_BOTTOM_NODES, MACHINES_NODES } from "./devicesPanel.ts";
+import { MCP_BODY_NODES } from "./mcpPanel.ts";
+import { MEMORY_TOP_NODES, MEMORY_BOTTOM_NODES } from "./memoryPanel.ts";
+import { MIND_VRAM_NODES, MIND_CUSTOM_HF_FORM_NODES, MIND_CUSTOM_AFTER_NODES, MIND_LANGUAGE_NODES } from "./mindPanel.ts";
+import { MIND_TACTICAL_SYSTEM_NODES } from "./mindSystemPanel.ts";
+
+/**
+ * Synchronously mounts all modular Settings panel subtrees into their placeholder slots
+ * in `src/renderer/settings.html` using pure DOM APIs (zero `innerHTML`).
+ * Idempotent and safe in Chromium, Happy-DOM, and `FakeElement` test sandboxes.
+ */
+export function mountSettingsPanels(doc: Document = document): void {
+  mountPanelSlot(doc, "slot-character-top", CHARACTER_TOP_NODES);
+  mountPanelSlot(doc, "slot-character-bottom", CHARACTER_BOTTOM_NODES);
+  mountPanelSlot(doc, "slot-lessons", LESSONS_NODES);
+  mountPanelSlot(doc, "slot-senses-top", SENSES_TOP_NODES);
+  mountPanelSlot(doc, "slot-senses-bottom", SENSES_BOTTOM_NODES);
+  mountPanelSlot(doc, "slot-devices-bottom", DEVICES_BOTTOM_NODES);
+  mountPanelSlot(doc, "slot-machines", MACHINES_NODES);
+  mountPanelSlot(doc, "slot-mcp-body", MCP_BODY_NODES);
+  mountPanelSlot(doc, "slot-memory-top", MEMORY_TOP_NODES);
+  mountPanelSlot(doc, "slot-memory-bottom", MEMORY_BOTTOM_NODES);
+  mountPanelSlot(doc, "slot-mind-vram", MIND_VRAM_NODES);
+  mountPanelSlot(doc, "slot-mind-custom-hf-form", MIND_CUSTOM_HF_FORM_NODES);
+  mountPanelSlot(doc, "slot-mind-custom-after", MIND_CUSTOM_AFTER_NODES);
+  mountPanelSlot(doc, "slot-mind-language", MIND_LANGUAGE_NODES);
+  mountPanelSlot(doc, "slot-mind-tactical-system", MIND_TACTICAL_SYSTEM_NODES);
+}

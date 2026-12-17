@@ -1,27 +1,22 @@
 import { execFile } from "node:child_process";
-import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { app, BrowserWindow, dialog, ipcMain } from "electron";
 import { describeSource } from "../core/agenda.ts";
-import {
-  checkBootstrapStatus,
-  runBootstrapTask,
-  type BootstrapTask,
-} from "../core/bootstrap.ts";
+import { checkBootstrapStatus } from "../core/bootstrap.ts";
 import { gameOnCard as cardGameOnCard } from "../core/cardWatch.ts";
-import { daysAboard } from "../core/clock.ts";
-import {
-  characterFreeTextDefaults,
-  SETTINGS_LOCKED_NOTHING_SAVED,
-  type ConfigStore,
-} from "../core/config.ts";
-import { MASKED_SECRET } from "../core/configSecrets.ts";
+import { SETTINGS_LOCKED_NOTHING_SAVED, type ConfigStore } from "../core/config.ts";
 import type { HearingTimeline } from "./hearingTimeline.ts";
 import { registerTailscaleMeshIpc } from "./tailscaleMeshIpc.ts";
 import { type WindowsAgentPlatformController } from "../core/windowsAgentPlatform/index.ts";
-import { createOffTacticalOfficerStatus, MIN_TACTICAL_GSI_TOKEN_LENGTH, toTacticalOfficerSettingsView, type TacticalOfficerStatus } from "../shared/tacticalOfficer.ts";
-import { createOffWindowsAgentPlatformStatus, DEFAULT_ODR_OUTBOUND_SERVER_ID, MAX_APPROVED_ODR_CONNECTORS, toWindowsAgentPlatformSettingsView, type WindowsAgentPlatformStatus } from "../shared/windowsAgentPlatform.ts";
+import {
+  createOffTacticalOfficerStatus,
+  type TacticalOfficerStatus,
+} from "../shared/tacticalOfficer.ts";
+import {
+  createOffWindowsAgentPlatformStatus,
+  type WindowsAgentPlatformStatus,
+} from "../shared/windowsAgentPlatform.ts";
 import {
   detectExistingCiphertextSync,
   KeyUnavailableError,
@@ -45,13 +40,11 @@ import type { PracticeRuns } from "../core/practiceRun.ts";
 import type { ProjectWatchLedger } from "../core/projectWatchLedger.ts";
 import { type CallHushingState, type ExpressiveGpuTtsStatus, type MicDevicePreference, type MicHotplugState } from "../shared/nativeVoiceIpc.ts";
 import { benchmarkFirstLaunchHardware } from "../core/hardwareTuner.ts";
-import { describeHelperModel, HELPER_MODEL_KEYS, type HelperModelKey, type HelperModelStatus } from "../core/helperModels.ts";
+import { type HelperModelKey, type HelperModelStatus } from "../core/helperModels.ts";
 import type { Initiative } from "../core/initiative.ts";
-import { hasRecoveryEnvelope } from "../core/keyRecovery.ts";
 import { ProfileQuiesceError } from "../core/dataDirFreeze.ts";
-import { LANGUAGE_CODES, LANGUAGES, type LanguageCode } from "../core/languages.ts";
+import { type LanguageCode } from "../core/languages.ts";
 import type { ListenersRuntimeStatus } from "../core/localApiServer.ts";
-import { listenerTokenWeakness, MCP_STDIO_IN_DAEMON_ERROR, validateListenerBindHost } from "../core/listenerSecurity.ts";
 import { type LocalSecretBackendProbe } from "../core/secrets.ts";
 import type {
   ConfirmIncomingResult,
@@ -59,23 +52,17 @@ import type {
   PairingCodeInfo,
   PendingOutgoingPairing,
 } from "../core/sync/syncPairing.ts";
-import { BRAIN_MODELS, MOE_WORKSTATION_MODELS } from "../core/models.ts";
 import { type MemoryStore } from "../core/memory.ts";
 import type { DreamingReport, MemoryDreamer } from "../core/memoryDreamer.ts";
 import { type MigrationImportReport, type MigrationSourceKind } from "../core/migrationImport.ts";
 import { type SkillIndexEntry } from "../core/skillMdLoader.ts";
-import { CONNECTOR_KINDS, CONNECTOR_SCOPE_PROMPTS, connectorConfigKey, type MemoryConnectorManager } from "../core/memoryConnectors/index.ts";
+import { type MemoryConnectorManager } from "../core/memoryConnectors/index.ts";
 import type { McpHub } from "../core/mcpClient.ts";
 import type { MissionBoard } from "../core/missionPlan.ts";
 import type { NoticeWatch } from "../core/notices.ts";
 import type { OfflineState } from "../core/offlineCoordinator.ts";
-import { dataDir, modelsDir, ordersFile, resolveBundledRoot, stationDir } from "../core/paths.ts";
-import { classifyInferenceEndpoint, describeInferenceLocality } from "../core/openaiBackend.ts";
-import { sanitizePersonaText } from "../core/personaCard.ts";
-import {
-  validateLoopbackVisionUrl,
-  type LlamaVisionSidecar,
-} from "../core/visionSidecar.ts";
+import { dataDir, resolveBundledRoot, stationDir } from "../core/paths.ts";
+import { type LlamaVisionSidecar } from "../core/visionSidecar.ts";
 import {
   exportProfileBackup,
   importProfileBackup,
@@ -84,30 +71,21 @@ import {
 } from "../core/profileBackup.ts";
 import type { Reach } from "../core/reach.ts";
 import type { Recall } from "../core/recall.ts";
-import { auditSecurityRules } from "../core/ruleAudit.ts";
 import type { SearchBudget } from "../core/searchBudget.ts";
 import type { SelfCheckResult } from "../core/selfCheck.ts";
-import { excerpt, type StandingOrder } from "../core/standingOrders.ts";
+import { excerpt } from "../core/standingOrders.ts";
 import { StationAccount } from "../core/stationAccount.ts";
 import type { CustomBrainModelManager } from "../core/customBrainModel.ts";
 import type { ResourceGovernor } from "../core/resourceGovernor.ts";
 import type { ConfigRedactionSource } from "../core/supportBundle.ts";
 import { CUSTOM_BRAIN_IPC_CHANNELS, CUSTOM_BRAIN_RPC_METHODS, type CustomBrainDownloadProgressView, type CustomBrainRpcMap, type CustomBrainRpcMethod, type HardwareRecommendProfileResponse } from "../shared/customBrainIpc.ts";
-import { forShow, type ShownTrace, type TraceKeeper } from "../core/trace.ts";
+import { forShow, type TraceKeeper } from "../core/trace.ts";
 import { hardwareProfileFile } from "../core/transientDirs.ts";
-import {
-  DEFAULT_SIGNED_MANIFEST_URL,
-  DEFAULT_TRUSTED_MANIFEST_PUBLIC_KEYS_PEM,
-  UpdateFloorStore,
-} from "../core/signedRuntimeManifest.ts";
-import { checkSignedRuntimeUpdate, type UpdateCheckResult } from "../core/updateCheck.ts";
+import { type UpdateCheckResult } from "../core/updateCheck.ts";
 import { attachNavigationGuards, buildHardenedWebPreferences } from "./windowSecurity.ts";
-import { wakeAliasWarnings } from "../core/wakeName.ts";
 import { windowsSystemProgram } from "../core/windowsPrograms.ts";
 import type { ConversationArchive } from "../core/archive.ts";
-import { detectDistributionChannel, shouldCheckGithubUpdates } from "../shared/distribution.ts";
-import type { BootstrapStatusView, ConnectorStatusView, DreamingStatusView, EncryptionRecoveryStatusView, HardwareRecommendationView, ModelDownloadStatusView, PolicyAuditSummaryView, ProfileBackupActionResult, ProfileRestoreActionResult, SettingsPatch, SettingsView, SupportBundleResultView, SyncRunResultView, SyncSettingsSummaryView } from "../shared/settings.ts";
-import { isLoopbackProbeUrl } from "../core/llamaHiddenStateProbe.ts";
+import type { BootstrapStatusView, DreamingStatusView, HardwareRecommendationView, ModelDownloadStatusView, ProfileBackupActionResult, ProfileRestoreActionResult, SettingsPatch, SettingsView, SupportBundleResultView, SyncRunResultView, SyncSettingsSummaryView } from "../shared/settings.ts";
 import type {
   LiveSubtitlesStatus,
   PerchStatus,
@@ -115,14 +93,8 @@ import type {
   StageNeuralAnimationTelemetry,
   WebcamPresenceStatus,
 } from "../shared/ipc.ts";
-import {
-  DEFAULT_LIVE_SUBTITLES_OFF_DETAIL,
-  DEFAULT_LIVE_SUBTITLES_STATUS,
-} from "../shared/liveSubtitles.ts";
 import type { AcousticClassifierStatusView } from "../shared/phase3SettingsIpc.ts";
-import { DEFAULT_PERCH_OFF_DETAIL } from "../shared/windowPerching.ts";
 import { setStartAtLogin } from "./loginStart.ts";
-import { buildMcpServerViews } from "./mcpIpc.ts";
 import {
   ProfileBackupPassphraseSchema,
   SettingsPatchSchema,
@@ -134,17 +106,38 @@ import {
   registerConnectorsSyncIpc,
   type ConnectorsSyncIpcHandle,
 } from "./settingsHandlers/connectorsSyncIpc.ts";
+import {
+  previewVoiceSample,
+  registerDiagnosticsUpdatesIpc,
+  runBootstrapSettingsTask,
+  runSettingsPolicyAudit,
+} from "./settingsHandlers/diagnosticsUpdatesIpc.ts";
 import { registerDreamingIpc } from "./settingsHandlers/dreamingIpc.ts";
 import { registerEvolutionSettingsIpc } from "./settingsHandlers/evolutionSettingsIpc.ts";
 import { registerMissionRecoveryIpc } from "./settingsHandlers/missionRecoveryIpc.ts";
 import { registerProjectWatchIpc } from "./settingsHandlers/projectWatchIpc.ts";
 import { registerSecurityGrantsIpc } from "./settingsHandlers/securityGrantsIpc.ts";
+import {
+  buildAmbientPresencePatch,
+  buildCharacterPatch,
+  buildConnectorsPatch,
+  buildTacticalOfficerPatch,
+  buildValidatedInferencePatch,
+  buildValidatedListenersPatch,
+  buildWindowsAgentPlatformPatch,
+  validateSettingsPatchEndpoints,
+} from "./settingsHandlers/settingsPatchApplier.ts";
+import {
+  buildConnectorsStatusView,
+  buildEncryptionStatusView,
+  buildSettingsViewSnapshot,
+  buildSyncStatusView,
+} from "./settingsHandlers/settingsViewBuilder.ts";
 import { registerLessonsIpc } from "./settingsHandlers/lessonsIpc.ts";
 import { registerStoriesSettingsIpc, type StoriesAccess } from "./settingsHandlers/storiesIpc.ts";
 import { registerVocabularyIpc } from "./settingsHandlers/vocabularyIpc.ts";
 import {
   applyExpressiveGpuTtsPatch,
-  buildExpressiveGpuTtsSettingsView,
   registerVoiceHardwareIpc,
 } from "./settingsHandlers/voiceHardwareIpc.ts";
 import {
@@ -573,560 +566,38 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
     firewall = null;
   }
 
-  function encryptionStatusNow(): EncryptionRecoveryStatusView {
-    const lockState = deps.encryptionLockState?.() ?? null;
-    if (lockState?.locked) {
-      const targetDir = lockState.dataDir || dataDir();
-      return {
-        locked: true,
-        available: false,
-        mode: "unavailable",
-        reason: lockState.reason,
-        ciphertextDetected: lockState.existingCiphertextFiles.length > 0,
-        existingCiphertextFiles: [...lockState.existingCiphertextFiles],
-        recoveryEnvelopeConfigured: hasRecoveryEnvelope(targetDir),
-        canRevealRecoveryKey: false,
-        canSetRecoveryPassphrase: false,
-        message: lockState.message,
-      };
-    }
-    const enc = deps.encryptedStore?.() ?? null;
-    if (enc) {
-      const st = enc.getKeyStatus();
-      const canExportRecovery = st.available && (st.mode === "os-keyring" || st.mode === "raw-key");
-      return {
-        locked: !st.available,
-        available: st.available,
-        mode: st.mode,
-        reason: st.reason,
-        ciphertextDetected: st.ciphertextDetected,
-        existingCiphertextFiles: [...st.existingCiphertextFiles],
-        recoveryEnvelopeConfigured: hasRecoveryEnvelope(enc.dataDir),
-        // A new recovery key can be made in every mode once the data key is unlocked.
-        canRevealRecoveryKey: st.available,
-        canSetRecoveryPassphrase: canExportRecovery,
-        message: st.message,
-        recoveryKeyPending: st.available && enc.isRecoveryKeyPending(),
-      };
-    }
-    const dir = dataDir();
-    const existing = detectExistingCiphertextSync(dir);
-    return {
-      locked: false,
-      available: false,
-      mode: "unavailable",
-      reason: null,
-      ciphertextDetected: existing.length > 0,
-      existingCiphertextFiles: existing,
-      recoveryEnvelopeConfigured: hasRecoveryEnvelope(dir),
-      canRevealRecoveryKey: false,
-      canSetRecoveryPassphrase: false,
-      message: null,
-    };
-  }
+  const encryptionStatusNow = () => buildEncryptionStatusView(deps);
 
-  function connectorsViewNow(): ConnectorStatusView[] {
-    const mgr = deps.connectorManager?.() ?? null;
-    if (mgr) return mgr.listConnectors();
-    const cfg = config.value.connectors;
-    return CONNECTOR_KINDS.map((kind) => {
-      const prompt = CONNECTOR_SCOPE_PROMPTS[kind];
-      const key = connectorConfigKey(kind);
-      const entry = cfg[key];
-      const scopeConfirmed = entry.scopeConfirmed === true;
-      return {
-        kind,
-        configKey: key,
-        title: prompt.title,
-        enabled: entry.enabled === true && scopeConfirmed,
-        scopeConfirmed,
-        scopeConfirmedAt: scopeConfirmed ? entry.scopeConfirmedAt : null,
-        sources: [...entry.sources],
-        ...(kind === "files"
-          ? { approvedRoots: [...cfg.files.approvedRoots] }
-          : {}),
-        ramOnly: prompt.ramOnly,
-        scopePrompt: prompt,
-      };
-    });
-  }
-
-  /**
-   * Where each helper model stands. The daemon knows of downloads running or failed; without
-   * it, what the settings file and the models folder say. Reading this fetches nothing.
-   */
-  function helperModelViews(): HelperModelStatus[] {
-    const known = deps.helperModels?.();
-    if (known) return known;
-    const dirs = {
-      hub: join(modelsDir(), "speech"),
-      pythonVoice: join(modelsDir(), "voice-hf"),
-    };
-    return HELPER_MODEL_KEYS.map((key) =>
-      describeHelperModel(key, config.value.helperModels[key] === true, dirs),
+  function settingsView(): SettingsView {
+    return buildSettingsViewSnapshot(
+      {
+        deps,
+        startAtLogin,
+        handsAbilities,
+        firewall,
+        phoneLink,
+        canAskPassword,
+        resetAsked,
+        lastBootstrapStatus: lastBootstrapStatus ?? null,
+        cachedAttachedVramRec,
+        stationAccount,
+      },
+      {
+        yieldToGames: config.value.yieldToGames,
+        quietInGames: config.value.quietInGames,
+        leanMemory: config.value.leanMemory,
+        readNotices: config.value.notices.read,
+        tier10: { ...config.value.tier10 },
+        // Where a feed is, is never sent to a page: its address is what keeps it private.
+        calendars: config.value.agenda.calendars.map(({ name, source }) => ({
+          name,
+          where: describeSource(source),
+        })),
+      },
     );
   }
 
-  function settingsView(): SettingsView {
-    const { voice } = config.value;
-    const reach = deps.reach();
-    const designedVoices = deps.designedVoices();
-    const fullVoiceReady = deps.fullVoiceReady();
-    return {
-      brain: config.value.brain,
-      brains: [
-        BRAIN_MODELS.small,
-        BRAIN_MODELS.standard,
-        BRAIN_MODELS.large,
-        { ...MOE_WORKSTATION_MODELS.largeMoe, id: "qwen3.5-35b-a3b-moe" },
-        BRAIN_MODELS.xl,
-      ].map((model) => ({
-        id: model.id,
-        label: `${model.label}, about ${model.vramGb} GB of graphics memory`,
-      })),
-      language: config.value.language,
-      languages: LANGUAGE_CODES.map((code) => ({ code, label: LANGUAGES[code].label })),
-      voiceEngine: voice.engine === "light" || !fullVoiceReady ? "light" : "full",
-      voiceDesign: voice.design,
-      voices: designedVoices,
-      designedVoicesReady: fullVoiceReady,
-      expressiveGpuTts: buildExpressiveGpuTtsSettingsView(voice.expressiveGpuTts),
-      speed: voice.speed,
-      speak: voice.speak,
-      alwaysListening: voice.alwaysListening,
-      needsName: voice.needsName,
-      otherNames: voice.otherNames,
-      vocabulary: [...voice.vocabulary],
-      lookWithoutAsking: config.value.sight.withoutAsking,
-      handsOff: config.value.handsOff,
-      keepConversations: config.value.keepConversations,
-      pastExchanges: deps.archive()?.count ?? 0,
-      notes: deps.memoryStore()?.all().length ?? 0,
-      doNotDisturb: config.value.doNotDisturb,
-      morningBriefing: config.value.morningBriefing,
-      startAtLogin,
-      idleUnloadMinutes: config.value.idleUnloadMinutes,
-      thinkingTokens: config.value.thinkingTokens,
-      yieldToGames: config.value.yieldToGames,
-      quietInGames: config.value.quietInGames,
-      leanMemory: config.value.leanMemory,
-      fittingTools: config.value.fittingTools,
-      keepTraces: config.value.keepTraces,
-      searxngUrl: config.value.search.searxngUrl ?? "",
-      // The key itself is never sent to a page.
-      hasBraveKey: Boolean(config.value.search.braveApiKey),
-      braveUsed: deps.searchBudget()?.status().used ?? 0,
-      braveMonthlyLimit: config.value.search.braveMonthlyLimit,
-      daysTogether: daysAboard(config.value.firstMetAt, new Date()),
-      watch: config.value.sight.watch,
-      watchSkip: config.value.sight.watchSkip,
-      hearPc: config.value.hearing.pcAudio,
-      readNotices: config.value.notices.read,
-      noticesSkip: config.value.notices.skip,
-      // Where a feed is, is never sent to a page: its address is what keeps it private.
-      calendars: config.value.agenda.calendars.map(({ name, source }) => ({
-        name,
-        where: describeSource(source),
-      })),
-      headsUpMinutes: config.value.agenda.headsUpMinutes,
-      workInPrograms: config.value.hands.inPrograms,
-      hands: handsAbilities,
-      station: (() => {
-        const board = deps.board?.() ?? null;
-        const pinned = board?.pinned() ?? null;
-        const openMissions = (board?.list() ?? [])
-          .filter((mission) => mission.state !== "cancelled")
-          .map((mission) => ({
-            id: mission.id,
-            title: mission.title,
-            state: mission.state,
-            pinned: mission.pinnedToDevices === true,
-          }));
-        return {
-          on: config.value.devices.station,
-          port: config.value.devices.stationPort,
-          addresses: reach?.station?.addresses() ?? [],
-          fingerprint: reach?.station?.fingerprint() ?? null,
-          firewall,
-          platform: process.platform,
-          devices: (reach?.station?.devices() ?? []).map(({ id, name, pairedAt, lastSeenAt }) => ({
-            id,
-            name,
-            pairedAt,
-            lastSeenAt,
-          })),
-          pinnedMission: pinned
-            ? {
-                id: pinned.id,
-                title: pinned.title,
-                state: pinned.state,
-                done: pinned.steps.filter((s) => s.state === "done").length,
-                total: pinned.steps.length,
-              }
-            : null,
-          openMissions,
-        };
-      })(),
-      // Whether a name and password are set, and the name. Nothing made from the password.
-      stationAccount: {
-        set: stationAccount()?.exists ?? false,
-        username: stationAccount()?.username ?? null,
-        changedAt: stationAccount()?.changedAt ?? null,
-        resetAsked,
-      },
-      phoneLink,
-      pingPhone: config.value.devices.pingPhone,
-      machines: config.value.fleet.machines.map((machine) => ({ ...machine })),
-      mcpServers: buildMcpServerViews(config.value.mcp.servers, deps.mcpHub?.() ?? null),
-      semanticRoutingStatus: deps.recall?.()?.embedder?.status?.() ?? "unavailable",
-      recallModelDownloadAllowed: config.value.helperModels.recall,
-      recallModelFailure: deps.recall?.()?.embedder?.lastFailure?.() ?? null,
-      helperModels: helperModelViews(),
-      wakeAliasWarnings: wakeAliasWarnings(
-        config.value.voice.otherNames,
-        config.value.character.displayName,
-      ),
-      character: {
-        userAddress: config.value.character.userAddress,
-        displayName: config.value.character.displayName,
-        greetingStyle: config.value.character.greetingStyle,
-        traits: [...config.value.character.traits],
-        speakInThirdPerson: config.value.character.speakInThirdPerson,
-        bio: config.value.character.bio,
-        source: config.value.character.source,
-        sourceName: config.value.character.sourceName,
-        untrusted: config.value.character.untrusted === true,
-        characterBundle: config.value.characterBundle,
-        importedPersona: config.value.importedPersona
-          ? {
-              from: config.value.importedPersona.from,
-              importedAt: config.value.importedPersona.importedAt,
-              displayName: config.value.importedPersona.displayName,
-              ...(config.value.importedPersona.userAddress !== undefined
-                ? { userAddress: config.value.importedPersona.userAddress }
-                : {}),
-              greetingStyle: config.value.importedPersona.greetingStyle,
-              traits: [...config.value.importedPersona.traits],
-              speakInThirdPerson: config.value.importedPersona.speakInThirdPerson,
-              bio: config.value.importedPersona.bio,
-            }
-          : null,
-      },
-      vision: (() => {
-        const st = deps.visionSidecar?.()?.status();
-        const ready = Boolean(st?.modelReady && st?.mmprojReady);
-        return {
-          nativeVision: config.value.sight.nativeVision,
-          llamaServerPath: config.value.sight.llamaServerPath,
-          visionEndpoint: config.value.sight.visionEndpoint,
-          available: st?.available ?? false,
-          mode: st?.mode ?? "unavailable",
-          mmprojReady: ready,
-          mmprojFileName:
-            st?.modelSource === "dedicated"
-              ? st.modelLabel
-              : (st?.mmprojDownload?.fileName ?? null),
-          mmprojSizeBytes: st?.downloadTotalBytes ?? st?.mmprojDownload?.sizeBytes ?? null,
-          upgradeAvailable: st?.upgradeAvailable ?? false,
-          upgradeLabel: st?.upgradeLabel ?? null,
-          upgradeBytes: st?.upgradeBytes ?? null,
-          binaryFound: st?.binaryPath !== null && st?.binaryPath !== undefined,
-          reason: st?.reason ?? "Local vision sidecar status unavailable.",
-        };
-      })(),
-      inference: (() => {
-        const inf = config.value.inference;
-        const loc = describeInferenceLocality(inf);
-        return {
-          provider: inf.provider,
-          preset: inf.preset,
-          localEngine: inf.localEngine ?? "auto",
-          baseUrl: inf.baseUrl,
-          model: inf.model,
-          hasApiKey: inf.apiKey.trim().length > 0,
-          scope: loc.scope,
-          host: loc.host,
-          leavesMachine: loc.leavesMachine,
-          label: loc.label,
-        };
-      })(),
-      voiceStreamingCascade: config.value.voice.streamingCascade === true,
-      voiceOmniAudioEar: config.value.voice.omniAudioEar === true,
-      voiceTalkerReasoner: config.value.voice.talkerReasoner === true,
-      stageOculesicsGaze: config.value.stage.oculesicsGaze !== false,
-      stageNeuralFaceGesture: config.value.stage.neuralFaceGesture === true,
-      stageAudio2FaceEndpoint: config.value.stage.audio2faceEndpoint,
-      stageGestureLsmEndpoint: config.value.stage.gestureLsmEndpoint,
-      ...(deps.getNeuralAnimationStatus ? { stageNeuralAnimationStatus: deps.getNeuralAnimationStatus() } : {}),
-      strictVerifiedMode: {
-        enabled: config.value.strictVerifiedMode.enabled === true,
-        conformalAlpha: config.value.strictVerifiedMode.conformalAlpha,
-        enableHiddenStateProbe: config.value.strictVerifiedMode.enableHiddenStateProbe === true,
-        calibrationPath: config.value.strictVerifiedMode.calibrationPath,
-        hiddenStateProbeUrl: config.value.strictVerifiedMode.hiddenStateProbeUrl,
-      },
-      sdft: {
-        enabled: config.value.sdft.enabled === true,
-        minSamples: config.value.sdft.minSamples,
-        minIdleMinutes: config.value.sdft.minIdleMinutes,
-        maxGpuTempC: config.value.sdft.maxGpuTempC,
-      },
-      canAskPassword,
-      onboardingComplete: config.value.onboardingComplete,
-      advancedSettings: config.value.advancedSettings,
-      windowMode: config.value.windowMode,
-      lowPowerStage: config.value.lowPowerStage,
-      stageFullFrameRate: config.value.stageFullFrameRate,
-      webcamPresence: config.value.webcamPresence,
-      hologramMode: config.value.hologramMode,
-      windowPerching: config.value.windowPerching,
-      goWhereSheWorks: config.value.goWhereSheWorks,
-      windowPerchingStatus:
-        deps.windowPerchingStatus?.() ??
-        (config.value.windowPerching
-          ? {
-              enabled: true,
-              state: "idle",
-              backend: "electron-bounds",
-              pauseReason: null,
-              anchor: "parked",
-              detail: "Starting Window Perching — waiting for an active desktop window…",
-            }
-          : {
-              enabled: false,
-              state: "off",
-              backend: "electron-bounds",
-              pauseReason: null,
-              anchor: "parked",
-              detail: DEFAULT_PERCH_OFF_DETAIL,
-            }),
-      liveSubtitles: { ...config.value.liveSubtitles },
-      selfRepair: { ...config.value.selfRepair },
-      liveSubtitlesStatus:
-        deps.liveSubtitlesStatus?.() ??
-        (config.value.liveSubtitles.enabled
-          ? {
-              ...DEFAULT_LIVE_SUBTITLES_STATUS,
-              ...config.value.liveSubtitles,
-              enabled: true,
-              state: "starting",
-              detail: "Starting live subtitles (RAM-only)…",
-            }
-          : {
-              ...DEFAULT_LIVE_SUBTITLES_STATUS,
-              ...config.value.liveSubtitles,
-              enabled: false,
-              state: "off",
-              detail: DEFAULT_LIVE_SUBTITLES_OFF_DETAIL,
-            }),
-      tacticalOfficer: toTacticalOfficerSettingsView(config.value.tacticalOfficer),
-      tacticalOfficerStatus:
-        deps.tacticalOfficerStatus?.() ?? createOffTacticalOfficerStatus(config.value.tacticalOfficer),
-      windowsAgentPlatform: toWindowsAgentPlatformSettingsView(config.value.windowsAgentPlatform),
-      windowsAgentPlatformStatus:
-        deps.windowsAgentPlatformStatus?.() ??
-        createOffWindowsAgentPlatformStatus(config.value.windowsAgentPlatform),
-      webcamPresenceStatus:
-        deps.webcamPresenceStatus?.() ??
-        (config.value.webcamPresence || config.value.hologramMode
-          ? {
-              enabled: true,
-              state: "starting",
-              detail: config.value.hologramMode
-                ? "Starting Hologram Mode (RAM-only webcam tracking)…"
-                : "Starting local webcam presence…",
-              present: false,
-              pauseReason: null,
-            }
-          : {
-              enabled: false,
-              state: "off",
-              detail: "Off (RAM-only — zero frames written to disk or uploaded).",
-              present: false,
-              pauseReason: null,
-            }),
-      hotkeys: { ...config.value.hotkeys },
-      theseTwo: {
-        keepAccessibilityOn: config.value.theseTwo.keepAccessibilityOn,
-        readsSelections: process.platform === "linux",
-      },
-      safeModeNotice: deps.safeModeStatus?.() ?? {
-        active: false,
-        consecutiveCrashes: 0,
-        reason: null,
-      },
-      updatePolicy: {
-        standaloneChecksEnabled: shouldCheckGithubUpdates(),
-        channel: detectDistributionChannel(),
-      },
-      desktopSessionNotice: deps.desktopSessionNotice?.() ?? null,
-      ...(lastBootstrapStatus ? { bootstrapStatus: lastBootstrapStatus } : {}),
-      encryption: encryptionStatusNow(),
-      listeners: (() => {
-        const lc = config.value.listeners;
-        const rt = deps.listenersStatus?.();
-        return {
-          localApi: {
-            enabled: lc.localApi.enabled,
-            running: rt?.localApi.running ?? false,
-            host: lc.localApi.host,
-            port: lc.localApi.port,
-            baseUrl: rt?.localApi.baseUrl ?? null,
-            hasToken: lc.localApi.bearerToken.trim().length > 0,
-            error: rt?.localApi.error ?? null,
-            allowedNamespaces: [...lc.localApi.allowedNamespaces],
-            allowedVisibilities: [...lc.localApi.allowedVisibilities],
-          },
-          mcpServer: {
-            enabled: lc.mcpServer.enabled,
-            running: rt?.mcpServer.running ?? false,
-            host: lc.mcpServer.host,
-            port: lc.mcpServer.port,
-            baseUrl: rt?.mcpServer.baseUrl ?? null,
-            hasToken: lc.mcpServer.bearerToken.trim().length > 0,
-            error: rt?.mcpServer.error ?? null,
-            transport: lc.mcpServer.transport,
-            allowedNamespaces: [...lc.mcpServer.allowedNamespaces],
-            allowedVisibilities: [...lc.mcpServer.allowedVisibilities],
-          },
-          a2a: {
-            enabled: lc.a2a.enabled,
-            running: rt?.a2a.running ?? false,
-            host: lc.a2a.host,
-            port: lc.a2a.port,
-            baseUrl: rt?.a2a.baseUrl ?? null,
-            hasToken: lc.a2a.bearerToken.trim().length > 0,
-            lanOptIn: lc.a2a.lanOptIn,
-            allowPublicRelay: lc.a2a.allowPublicRelay,
-            error: rt?.a2a.error ?? null,
-          },
-          wyoming: {
-            enabled: lc.wyoming.enabled,
-            running: rt?.wyoming.running ?? false,
-            host: lc.wyoming.host,
-            port: rt?.wyoming.port ?? lc.wyoming.port,
-            baseUrl: rt?.wyoming.baseUrl ?? null,
-            hasToken: lc.wyoming.authToken.trim().length > 0,
-            lanOptIn: lc.wyoming.lanOptIn,
-            error: rt?.wyoming.error ?? null,
-          },
-        };
-      })(),
-      connectors: connectorsViewNow(),
-      dreaming: deps.dreamingStatus?.() ?? {
-        enabled: config.value.tier10.nightlyHygiene === true,
-        localOnly: true,
-        running: false,
-        lastCheckedAt: null,
-        lastReport: null,
-      },
-      offline: (() => {
-        const st = deps.offlineState?.();
-        return {
-          online: st?.online ?? !config.value.offline.forced,
-          mode: st?.mode ?? (config.value.offline.forced ? "offline_reduced" : "normal"),
-          forced: st?.forcedOffline ?? config.value.offline.forced,
-          autoDetect: st?.autoDetect ?? config.value.offline.autoDetect,
-          queuedJobs: st?.queuedJobs ?? 0,
-          lastCheckedAt: st?.lastCheckedAt ?? null,
-          reachable: st?.reachable ?? null,
-          reason: st?.reason ?? null,
-        };
-      })(),
-      sync: syncStatusViewNow(),
-      tier10: { ...config.value.tier10 },
-      hardware: { ...config.value.hardware },
-      ...(deps.resourceGovernor?.()
-        ? (() => {
-            const gov = deps.resourceGovernor?.();
-            if (!gov) return {};
-            return {
-              vramRecommendation: {
-                configuredProfile: config.value.hardware.vramBudgetProfile,
-                configuredCpuRamCapMb: config.value.hardware.cpuRamCapMb,
-                recommendation: gov.recommendProfile(),
-                snapshot: gov.getSnapshot(),
-              },
-            };
-          })()
-        : cachedAttachedVramRec
-          ? { vramRecommendation: cachedAttachedVramRec }
-          : {}),
-      customBrain:
-        deps.customBrainManager?.()?.list() ?? {
-          activeCustomBrainId: config.value.customBrain.activeCustomBrainId,
-          models: config.value.customBrain.models.map((entry) => ({
-            entry,
-            active: config.value.customBrain.activeCustomBrainId === entry.id,
-            onDisk: true,
-            missingShards: [],
-          })),
-        },
-    };
-  }
-
-  /** Public sync pairing & listener snapshot for Settings (strictly whitelisted; zero keys/secrets). */
-  function syncStatusViewNow(): SyncSettingsSummaryView {
-    const raw = deps.syncStatus?.();
-    const sc = config.value.listeners.sync;
-    const ls = deps.listenersStatus?.().sync;
-    const peers = (raw?.peers ?? []).map((peer) => ({
-      nodeId: peer.nodeId,
-      label: peer.label,
-      endpoint: peer.endpoint,
-      fingerprint: peer.fingerprint,
-      pairedAt: peer.pairedAt,
-      lastSyncedAt: peer.lastSyncedAt ?? null,
-    }));
-    return {
-      initialized: raw?.initialized ?? false,
-      nodeId: raw?.nodeId ?? null,
-      fingerprint: raw?.fingerprint ?? null,
-      pairedPeers: raw?.pairedPeers ?? peers.length,
-      peers,
-      recordCount: raw?.recordCount ?? 0,
-      lastSyncAt: raw?.lastSyncAt ?? null,
-      listenerEnabled: raw?.listenerEnabled ?? ls?.enabled ?? sc.enabled,
-      listenerRunning: raw?.listenerRunning ?? ls?.running ?? false,
-      listenerUrl: raw?.listenerUrl ?? ls?.baseUrl ?? null,
-      listenerHost: raw?.listenerHost ?? ls?.host ?? sc.host,
-      listenerPort: raw?.listenerPort ?? ls?.port ?? sc.port,
-      listenerLanOptIn: raw?.listenerLanOptIn ?? ls?.lanOptIn ?? sc.lanOptIn,
-      listenerError: raw?.listenerError ?? ls?.error ?? null,
-      activeCode: raw?.activeCode
-        ? {
-            code: raw.activeCode.code,
-            endpoint: raw.activeCode.endpoint,
-            nodeId: raw.activeCode.nodeId,
-            fingerprint: raw.activeCode.fingerprint,
-            expiresAt: raw.activeCode.expiresAt,
-            failedAttempts: raw.activeCode.failedAttempts,
-            lockedOutSources: raw.activeCode.lockedOutSources,
-          }
-        : null,
-      pendingIncoming: raw?.pendingIncoming
-        ? {
-            nodeId: raw.pendingIncoming.nodeId,
-            label: raw.pendingIncoming.label,
-            endpoint: raw.pendingIncoming.endpoint,
-            fingerprint: raw.pendingIncoming.fingerprint,
-            expiresAt: raw.pendingIncoming.expiresAt,
-            localApproval: raw.pendingIncoming.localApproval,
-            joinerConfirmed: raw.pendingIncoming.joinerConfirmed,
-          }
-        : null,
-      pendingOutgoing: raw?.pendingOutgoing
-        ? {
-            ticket: raw.pendingOutgoing.ticket,
-            nodeId: raw.pendingOutgoing.nodeId,
-            label: raw.pendingOutgoing.label,
-            endpoint: raw.pendingOutgoing.endpoint,
-            fingerprint: raw.pendingOutgoing.fingerprint,
-            expiresAt: raw.pendingOutgoing.expiresAt,
-          }
-        : null,
-    };
-  }
+  const syncStatusViewNow = (): SyncSettingsSummaryView => buildSyncStatusView(deps);
 
   async function probeHardwareView(force: boolean): Promise<HardwareRecommendationView> {
     const GIB = 1024 ** 3;
@@ -1216,169 +687,21 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
 
   /** Applies a change from the settings panel the same way the tray menu would. */
   async function applySettings(patch: SettingsPatch): Promise<void> {
-    if (patch.searxngUrl !== undefined && patch.searxngUrl !== "") {
-      let address: URL;
-      try {
-        address = new URL(patch.searxngUrl);
-      } catch {
-        throw new Error("That is not a web address. It should look like http://localhost:8888");
-      }
-      if (!/^https?:$/.test(address.protocol) || address.username || address.password) {
-        throw new Error("The address must start with http:// or https:// and hold no password.");
-      }
-    }
+    validateSettingsPatchEndpoints(patch);
 
-    if (patch.visionEndpoint !== undefined && patch.visionEndpoint.trim() !== "") {
-      const check = validateLoopbackVisionUrl(patch.visionEndpoint);
-      if (!check.ok) throw new Error(check.reason);
-    }
-    if (patch.stageAudio2FaceEndpoint?.trim() && !isLoopbackProbeUrl(patch.stageAudio2FaceEndpoint.trim())) {
-      throw new Error("Audio2Face-3D endpoint must be a loopback http(s) URL (127.0.0.1, ::1, localhost).");
-    }
-    if (patch.stageGestureLsmEndpoint?.trim() && !isLoopbackProbeUrl(patch.stageGestureLsmEndpoint.trim())) {
-      throw new Error("GestureLSM endpoint must be a loopback http(s) URL (127.0.0.1, ::1, localhost).");
-    }
-
-    const prevInference = config.value.inference;
-    const nextInference = patch.inference
-      ? (() => {
-          const nextBaseUrl =
-            patch.inference.baseUrl !== undefined
-              ? patch.inference.baseUrl.trim()
-              : config.value.inference.baseUrl;
-          const nextApiKey = resolveSavedInferenceApiKey(
-            config.value.inference.baseUrl,
-            config.value.inference.apiKey,
-            nextBaseUrl,
-            patch.inference.apiKey,
-          );
-          return {
-            ...config.value.inference,
-            ...(patch.inference.provider !== undefined ? { provider: patch.inference.provider } : {}),
-            ...(patch.inference.preset !== undefined ? { preset: patch.inference.preset } : {}),
-            ...(patch.inference.localEngine !== undefined
-              ? { localEngine: patch.inference.localEngine }
-              : {}),
-            baseUrl: nextBaseUrl,
-            ...(patch.inference.model !== undefined ? { model: patch.inference.model.trim() } : {}),
-            apiKey: nextApiKey,
-          };
-        })()
+    const inferencePatch = patch.inference
+      ? buildValidatedInferencePatch(
+          config.value.inference,
+          patch.inference,
+          resolveSavedInferenceApiKey,
+        )
       : undefined;
-    if (nextInference && nextInference.baseUrl !== "") {
-      const checked = classifyInferenceEndpoint(nextInference.baseUrl);
-      if (!checked.ok) throw new Error(checked.reason);
-    }
-    // Only restart/switch the active inference backend (and cancel running research jobs) when the
-    // active provider or live OpenAI connection target actually changed—never on unrelated preset/URL edits while local.
-    const inferenceActuallyChanged =
-      nextInference !== undefined &&
-      (nextInference.provider !== prevInference.provider ||
-        nextInference.localEngine !== prevInference.localEngine ||
-        (nextInference.provider === "openai-compatible" &&
-          (nextInference.baseUrl !== prevInference.baseUrl ||
-            nextInference.model !== prevInference.model ||
-            nextInference.apiKey !== prevInference.apiKey)));
+    const nextInference = inferencePatch?.nextInference;
+    const inferenceActuallyChanged = inferencePatch?.inferenceActuallyChanged === true;
 
     const leanWas = config.value.leanMemory;
     const nextListeners = patch.listeners
-      ? (() => {
-          const cur = config.value.listeners;
-          const next = {
-            localApi: {
-              ...cur.localApi,
-              ...(patch.listeners?.localApi ?? {}),
-              ...(patch.listeners?.localApi?.host !== undefined
-                ? { host: patch.listeners.localApi.host.trim() }
-                : {}),
-            },
-            mcpServer: {
-              ...cur.mcpServer,
-              ...(patch.listeners?.mcpServer ?? {}),
-              ...(patch.listeners?.mcpServer?.host !== undefined
-                ? { host: patch.listeners.mcpServer.host.trim() }
-                : {}),
-            },
-            a2a: {
-              ...cur.a2a,
-              ...(patch.listeners?.a2a ?? {}),
-              ...(patch.listeners?.a2a?.host !== undefined
-                ? { host: patch.listeners.a2a.host.trim() }
-                : {}),
-            },
-            wyoming: {
-              ...cur.wyoming,
-              ...(patch.listeners?.wyoming ?? {}),
-              ...(patch.listeners?.wyoming?.host !== undefined
-                ? { host: patch.listeners.wyoming.host.trim() }
-                : {}),
-            },
-            sync: {
-              ...cur.sync,
-              ...(patch.listeners?.sync ?? {}),
-              ...(patch.listeners?.sync?.host !== undefined
-                ? { host: patch.listeners.sync.host.trim() }
-                : {}),
-            },
-          };
-
-          const checks = [
-            validateListenerBindHost("localApi", next.localApi.host),
-            validateListenerBindHost("mcpServer", next.mcpServer.host),
-            validateListenerBindHost("a2a", next.a2a.host, {
-              lanOptIn: next.a2a.lanOptIn,
-              allowPublicHostPolicy: next.a2a.allowPublicRelay,
-            }),
-            validateListenerBindHost("wyoming", next.wyoming.host, {
-              lanOptIn: next.wyoming.lanOptIn,
-            }),
-            validateListenerBindHost("sync", next.sync.host, {
-              lanOptIn: next.sync.lanOptIn,
-            }),
-          ];
-          for (const c of checks) {
-            if (!c.ok) throw new Error(c.reason);
-          }
-          next.localApi.host = (checks[0] as { ok: true; host: string }).host;
-          next.mcpServer.host = (checks[1] as { ok: true; host: string }).host;
-          next.a2a.host = (checks[2] as { ok: true; host: string }).host;
-          next.wyoming.host = (checks[3] as { ok: true; host: string }).host;
-          next.sync.host = (checks[4] as { ok: true; host: string }).host;
-
-          if (next.localApi.enabled && !next.localApi.bearerToken.trim()) {
-            throw new Error("Generate a bearer token before enabling Local API.");
-          }
-          if (next.mcpServer.enabled && next.mcpServer.transport !== "http") {
-            throw new Error(MCP_STDIO_IN_DAEMON_ERROR);
-          }
-          if (
-            next.mcpServer.enabled &&
-            next.mcpServer.transport === "http" &&
-            !next.mcpServer.bearerToken.trim()
-          ) {
-            throw new Error("Generate a bearer token before enabling the HTTP MCP server.");
-          }
-          if (next.a2a.enabled && !next.a2a.bearerToken.trim()) {
-            throw new Error("Generate a bearer token before enabling A2A.");
-          }
-          if (next.wyoming.enabled && !next.wyoming.authToken.trim()) {
-            throw new Error("Generate an auth token before enabling Wyoming.");
-          }
-          // A token typed into config.json by hand may be weak; the listener would refuse
-          // to start with it, so say so here.
-          const weakTokens: [boolean, string, string][] = [
-            [next.localApi.enabled, "Local API", next.localApi.bearerToken],
-            [next.mcpServer.enabled, "MCP server", next.mcpServer.bearerToken],
-            [next.wyoming.enabled, "Wyoming", next.wyoming.authToken],
-          ];
-          for (const [enabled, name, token] of weakTokens) {
-            const weakness = enabled ? listenerTokenWeakness(token) : null;
-            if (weakness) {
-              throw new Error(`The ${name} token is too weak (${weakness}). Generate a new one.`);
-            }
-          }
-          return next;
-        })()
+      ? buildValidatedListenersPatch(config.value.listeners, patch.listeners)
       : undefined;
     // Plain values first, in one write.
     const voice = { ...config.value.voice };
@@ -1417,42 +740,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       patch.llamaServerPath !== undefined ||
       patch.visionEndpoint !== undefined;
     const nextCharacter = patch.character
-      ? {
-          ...config.value.character,
-          // The page saves one field at a time. Saving any field of an imported persona the
-          // owner has not adopted keeps only what they typed: the imported words they did not
-          // touch are cleared, never made theirs by the save.
-          ...(config.value.character.untrusted ? characterFreeTextDefaults() : {}),
-          ...(patch.character.userAddress !== undefined
-            ? { userAddress: sanitizePersonaText(patch.character.userAddress, 40) }
-            : {}),
-          ...(patch.character.displayName !== undefined
-            ? { displayName: sanitizePersonaText(patch.character.displayName, 40) }
-            : {}),
-          ...(patch.character.greetingStyle !== undefined
-            ? { greetingStyle: sanitizePersonaText(patch.character.greetingStyle, 160) }
-            : {}),
-          ...(patch.character.traits !== undefined
-            ? {
-                traits: patch.character.traits
-                  .map((t) => sanitizePersonaText(t, 160))
-                  .filter(Boolean)
-                  .slice(0, 8),
-              }
-            : {}),
-          ...(patch.character.speakInThirdPerson !== undefined
-            ? { speakInThirdPerson: patch.character.speakInThirdPerson }
-            : {}),
-          ...(patch.character.bio !== undefined
-            ? { bio: sanitizePersonaText(patch.character.bio, 800) }
-            : {}),
-          source:
-            config.value.character.source === "default"
-              ? ("custom" as const)
-              : config.value.character.source,
-          // The owner has edited and saved the persona as shown: from here on it is theirs.
-          untrusted: false,
-        }
+      ? buildCharacterPatch(config.value.character, patch.character)
       : undefined;
 
     await config.update({
@@ -1531,102 +819,21 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       ...(patch.windowPerching !== undefined ? { windowPerching: patch.windowPerching } : {}),
       ...(patch.goWhereSheWorks !== undefined ? { goWhereSheWorks: patch.goWhereSheWorks } : {}),
       ...(patch.liveSubtitles !== undefined
-        ? {
-            liveSubtitles: {
-              ...config.value.liveSubtitles,
-              ...patch.liveSubtitles,
-            },
-          }
+        ? { liveSubtitles: { ...config.value.liveSubtitles, ...patch.liveSubtitles } }
         : {}),
       ...(patch.selfRepair !== undefined
         ? { selfRepair: { ...config.value.selfRepair, ...patch.selfRepair } }
         : {}),
       ...(patch.tacticalOfficer !== undefined
-        ? (() => {
-            const cur = config.value.tacticalOfficer;
-            const nextGsiEnabled =
-              patch.tacticalOfficer.valveGsi?.enabled ?? cur.valveGsi.enabled;
-            if (
-              nextGsiEnabled &&
-              cur.valveGsi.authToken.trim().length < MIN_TACTICAL_GSI_TOKEN_LENGTH
-            ) {
-              throw new Error(
-                "Generate a Valve GSI auth token first before turning on the Valve GSI listener.",
-              );
-            }
-            return {
-              tacticalOfficer: {
-                enabled: patch.tacticalOfficer.enabled ?? cur.enabled,
-                eliteDangerous: {
-                  enabled:
-                    patch.tacticalOfficer.eliteDangerous?.enabled ?? cur.eliteDangerous.enabled,
-                  journalDir:
-                    patch.tacticalOfficer.eliteDangerous?.journalDir !== undefined
-                      ? patch.tacticalOfficer.eliteDangerous.journalDir.trim().slice(0, 400)
-                      : cur.eliteDangerous.journalDir,
-                  pollMs:
-                    patch.tacticalOfficer.eliteDangerous?.pollMs ?? cur.eliteDangerous.pollMs,
-                },
-                valveGsi: {
-                  enabled: nextGsiEnabled,
-                  port: patch.tacticalOfficer.valveGsi?.port ?? cur.valveGsi.port,
-                  authToken: cur.valveGsi.authToken,
-                },
-                simRacing: {
-                  enabled: patch.tacticalOfficer.simRacing?.enabled ?? cur.simRacing.enabled,
-                  port: patch.tacticalOfficer.simRacing?.port ?? cur.simRacing.port,
-                  format: patch.tacticalOfficer.simRacing?.format ?? cur.simRacing.format,
-                },
-                calloutCooldownSeconds:
-                  patch.tacticalOfficer.calloutCooldownSeconds ?? cur.calloutCooldownSeconds,
-                maxCalloutsPerFiveMinutes:
-                  patch.tacticalOfficer.maxCalloutsPerFiveMinutes ??
-                  cur.maxCalloutsPerFiveMinutes,
-              },
-            };
-          })()
+        ? { tacticalOfficer: buildTacticalOfficerPatch(config.value.tacticalOfficer, patch.tacticalOfficer) }
         : {}),
       ...(patch.windowsAgentPlatform !== undefined
-        ? (() => {
-            const cur = config.value.windowsAgentPlatform;
-            const nextServerId =
-              patch.windowsAgentPlatform.outboundServerId !== undefined
-                ? patch.windowsAgentPlatform.outboundServerId.trim().toLowerCase()
-                : cur.outboundServerId;
-            if (!/^[a-z0-9][a-z0-9._-]{1,63}$/.test(nextServerId)) {
-              throw new Error(
-                `Invalid outboundServerId "${nextServerId}": must be 2–64 lowercase letters, digits, '.', '-', or '_'.`,
-              );
-            }
-            const nextApproved =
-              patch.windowsAgentPlatform.approvedConnectorIds !== undefined
-                ? [
-                    ...new Set(
-                      patch.windowsAgentPlatform.approvedConnectorIds
-                        .map((id) => id.trim().toLowerCase())
-                        .filter((id) => id.length > 0 && id.length <= 120),
-                    ),
-                  ].slice(0, MAX_APPROVED_ODR_CONNECTORS)
-                : cur.approvedConnectorIds;
-            return {
-              windowsAgentPlatform: {
-                enabled: patch.windowsAgentPlatform.enabled ?? cur.enabled,
-                registerOutboundMcp:
-                  patch.windowsAgentPlatform.registerOutboundMcp ?? cur.registerOutboundMcp,
-                outboundServerId: nextServerId || DEFAULT_ODR_OUTBOUND_SERVER_ID,
-                useBuiltinConnectors:
-                  patch.windowsAgentPlatform.useBuiltinConnectors ?? cur.useBuiltinConnectors,
-                approvedConnectorIds: nextApproved,
-                preferStructuredRoute:
-                  patch.windowsAgentPlatform.preferStructuredRoute ?? cur.preferStructuredRoute,
-                agentWorkspaceOptIn:
-                  patch.windowsAgentPlatform.agentWorkspaceOptIn ?? cur.agentWorkspaceOptIn,
-                fallbackConstrainedWorkspace:
-                  patch.windowsAgentPlatform.fallbackConstrainedWorkspace ??
-                  cur.fallbackConstrainedWorkspace,
-              },
-            };
-          })()
+        ? {
+            windowsAgentPlatform: buildWindowsAgentPlatformPatch(
+              config.value.windowsAgentPlatform,
+              patch.windowsAgentPlatform,
+            ),
+          }
         : {}),
       ...(patch.hotkeys !== undefined
         ? {
@@ -1648,60 +855,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
         : {}),
       ...(nextListeners !== undefined ? { listeners: nextListeners } : {}),
       ...(patch.connectors !== undefined
-        ? {
-            connectors: (() => {
-              const cur = config.value.connectors;
-              const nowIso = new Date().toISOString();
-              const mergeEntry = <
-                T extends {
-                  enabled: boolean;
-                  scopeConfirmed: boolean;
-                  scopeConfirmedAt: string | null;
-                  sources: string[];
-                },
-              >(
-                prev: T,
-                p?: { enabled?: boolean; scopeConfirmed?: boolean; sources?: string[] },
-              ): T => {
-                if (!p) return prev;
-                if (p.enabled === true && p.scopeConfirmed !== true) {
-                  throw new Error("Explicit scopeConfirmed: true is required before enabling a connector.");
-                }
-                const nextEnabled = p.enabled !== undefined ? p.enabled : prev.enabled;
-                const nextScopeConfirmed =
-                  nextEnabled === false
-                    ? false
-                    : p.scopeConfirmed !== undefined
-                      ? p.scopeConfirmed
-                      : prev.scopeConfirmed;
-                return {
-                  ...prev,
-                  enabled: nextEnabled && nextScopeConfirmed,
-                  scopeConfirmed: nextScopeConfirmed,
-                  scopeConfirmedAt: nextScopeConfirmed
-                    ? (prev.scopeConfirmedAt ?? nowIso)
-                    : null,
-                  ...(p.sources !== undefined ? { sources: [...p.sources] } : {}),
-                };
-              };
-              const pc = patch.connectors;
-              if (!pc) return cur;
-              return {
-                files: {
-                  ...mergeEntry(cur.files, pc.files),
-                  ...(pc.files?.approvedRoots !== undefined
-                    ? { approvedRoots: [...pc.files.approvedRoots] }
-                    : {}),
-                },
-                email: mergeEntry(cur.email, pc.email),
-                chat: mergeEntry(cur.chat, pc.chat),
-                browser: mergeEntry(cur.browser, pc.browser),
-                calendar: mergeEntry(cur.calendar, pc.calendar),
-                transcript: mergeEntry(cur.transcript, pc.transcript),
-                screenTimeline: mergeEntry(cur.screenTimeline, pc.screenTimeline),
-              };
-            })(),
-          }
+        ? { connectors: buildConnectorsPatch(config.value.connectors, patch.connectors) }
         : {}),
       ...(patch.offline !== undefined
         ? {
@@ -1716,30 +870,10 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
         : {}),
       ...(patch.ambientPresence !== undefined
         ? {
-            ambientPresence: (() => {
-              const cur = config.value.ambientPresence;
-              const p = patch.ambientPresence;
-              const trimmedToken =
-                typeof p.homeAssistantToken === "string" ? p.homeAssistantToken.trim() : "";
-              const nextToken =
-                p.clearHomeAssistantToken === true
-                  ? ""
-                  : trimmedToken.length > 0 && trimmedToken !== MASKED_SECRET
-                    ? trimmedToken
-                    : cur.homeAssistantToken;
-              return {
-                ...cur,
-                ...(p.enabled !== undefined ? { enabled: p.enabled } : {}),
-                ...(p.homeAssistantUrl !== undefined
-                  ? { homeAssistantUrl: p.homeAssistantUrl.trim() }
-                  : {}),
-                homeAssistantToken: nextToken,
-                ...(p.certSha256 !== undefined ? { certSha256: p.certSha256.trim() } : {}),
-                ...(p.scenes !== undefined ? { scenes: { ...cur.scenes, ...p.scenes } } : {}),
-                ...(p.debounceMs !== undefined ? { debounceMs: p.debounceMs } : {}),
-                ...(p.hysteresisMs !== undefined ? { hysteresisMs: p.hysteresisMs } : {}),
-              };
-            })(),
+            ambientPresence: buildAmbientPresencePatch(
+              config.value.ambientPresence,
+              patch.ambientPresence,
+            ),
           }
         : {}),
       ...(patch.hardware !== undefined
@@ -1755,14 +889,25 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
             },
           }
         : {}),
-      ...(patch.stageOculesicsGaze !== undefined || patch.stageNeuralFaceGesture !== undefined || patch.stageAudio2FaceEndpoint !== undefined || patch.stageGestureLsmEndpoint !== undefined
+      ...(patch.stageOculesicsGaze !== undefined ||
+      patch.stageNeuralFaceGesture !== undefined ||
+      patch.stageAudio2FaceEndpoint !== undefined ||
+      patch.stageGestureLsmEndpoint !== undefined
         ? {
             stage: {
               ...config.value.stage,
-              ...(patch.stageOculesicsGaze !== undefined ? { oculesicsGaze: patch.stageOculesicsGaze } : {}),
-              ...(patch.stageNeuralFaceGesture !== undefined ? { neuralFaceGesture: patch.stageNeuralFaceGesture } : {}),
-              ...(patch.stageAudio2FaceEndpoint !== undefined ? { audio2faceEndpoint: patch.stageAudio2FaceEndpoint.trim() } : {}),
-              ...(patch.stageGestureLsmEndpoint !== undefined ? { gestureLsmEndpoint: patch.stageGestureLsmEndpoint.trim() } : {}),
+              ...(patch.stageOculesicsGaze !== undefined
+                ? { oculesicsGaze: patch.stageOculesicsGaze }
+                : {}),
+              ...(patch.stageNeuralFaceGesture !== undefined
+                ? { neuralFaceGesture: patch.stageNeuralFaceGesture }
+                : {}),
+              ...(patch.stageAudio2FaceEndpoint !== undefined
+                ? { audio2faceEndpoint: patch.stageAudio2FaceEndpoint.trim() }
+                : {}),
+              ...(patch.stageGestureLsmEndpoint !== undefined
+                ? { gestureLsmEndpoint: patch.stageGestureLsmEndpoint.trim() }
+                : {}),
             },
           }
         : {}),
@@ -1774,14 +919,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
             },
           }
         : {}),
-      ...(patch.sdft !== undefined
-        ? {
-            sdft: {
-              ...config.value.sdft,
-              ...patch.sdft,
-            },
-          }
-        : {}),
+      ...(patch.sdft !== undefined ? { sdft: { ...config.value.sdft, ...patch.sdft } } : {}),
       ...(patch.searxngUrl !== undefined ||
       patch.braveApiKey !== undefined ||
       patch.braveMonthlyLimit !== undefined
@@ -2145,27 +1283,6 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       await applySettings(parsed.data);
       return settingsView();
     });
-    ipcMain.handle("settings:forget-conversations", async (event): Promise<SettingsView> => {
-      assertSettingsWindow(event);
-      await deps.forgetConversations();
-      return settingsView();
-    });
-    ipcMain.handle("settings:traces", (event): ShownTrace[] => {
-      assertSettingsWindow(event);
-      return forShow(deps.traces.list());
-    });
-    ipcMain.on("settings:open", (event, page: unknown) => {
-      if (!fromSettingsWindow(event)) return;
-      const show =
-        page === "learned"
-          ? deps.showLearned
-          : page === "actions"
-            ? deps.showActions
-            : page === "self-check"
-              ? deps.showSelfCheck
-              : null;
-      void show?.().catch((error: unknown) => console.error(error));
-    });
     ipcMain.handle(
       "settings:hardware-profile",
       async (event, force?: unknown): Promise<HardwareRecommendationView> => {
@@ -2173,102 +1290,26 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
         return probeHardwareView(force === true);
       },
     );
-    ipcMain.handle(
-      "settings:preview-voice",
-      async (event, name: unknown): Promise<string | null> => {
-        assertSettingsWindow(event);
-        if (typeof name !== "string" || !/^[a-z0-9_-]{1,40}$/.test(name)) return null;
-        try {
-          const wav = await readFile(
-            join(resolveBundledRoot(app.getAppPath()), "assets", "voice", `${name}.wav`),
-          );
-          return `data:audio/wav;base64,${wav.toString("base64")}`;
-        } catch {
-          return null;
-        }
-      },
-    );
-    ipcMain.on("settings:preview-avatar", (event) => {
-      if (!fromSettingsWindow(event)) return;
-      deps.showAvatarWindow?.();
-    });
-    ipcMain.on("settings:import-model", (event) => {
-      if (!fromSettingsWindow(event)) return;
-      void deps.importModel?.();
-    });
-    ipcMain.handle(
-      "settings:run-bootstrap",
-      async (
-        event,
-        task: unknown,
-      ): Promise<{ ok: boolean; summary: string[]; status: BootstrapStatusView }> => {
-        assertSettingsWindow(event);
-        const allowed: readonly BootstrapTask[] = ["voice", "ocr", "launcher", "browser-bridge", "all"];
-        if (typeof task !== "string" || !allowed.includes(task as BootstrapTask)) {
-          throw new Error("Unsupported setup task.");
-        }
-        const res = await runBootstrapTask(task as BootstrapTask);
-        lastBootstrapStatus = await checkBootstrapStatus();
-        return { ok: res.ok, summary: res.summary, status: lastBootstrapStatus };
-      },
-    );
-    ipcMain.handle("settings:run-policy-audit", async (event): Promise<PolicyAuditSummaryView> => {
+    ipcMain.handle("settings:preview-voice", async (event, name: unknown): Promise<string | null> => {
       assertSettingsWindow(event);
-      let standingOrders: StandingOrder[] = [];
-      try {
-        const raw = JSON.parse(await readFile(ordersFile(), "utf8")) as {
-          orders?: StandingOrder[];
-        };
-        if (Array.isArray(raw.orders)) standingOrders = raw.orders;
-      } catch {
-        // empty orders file is valid during initial setup
-      }
-      const report = auditSecurityRules({ config: config.value, standingOrders });
-      return {
-        ok: report.ok,
-        counts: report.counts,
-        findings: report.findings.map((f) => ({
-          code: f.code,
-          severity: f.severity,
-          subject: f.subject,
-          message: f.message,
-          remediation: f.remediation,
-        })),
-      };
+      return previewVoiceSample(name);
     });
-    ipcMain.handle(
-      "settings:export-support-bundle",
-      async (event): Promise<SupportBundleResultView> => {
-        assertSettingsWindow(event);
-        return exportSupportBundleNow();
-      },
-    );
-    ipcMain.handle("settings:check-updates", async (event): Promise<UpdateCheckResult> => {
+    ipcMain.handle("settings:run-bootstrap", async (event, task: unknown) => {
       assertSettingsWindow(event);
-      if (deps.checkSignedUpdates) {
-        return deps.checkSignedUpdates();
-      }
-      const enc = deps.encryptedStore?.() ?? null;
-      const floorStore = enc ? new UpdateFloorStore({ encryptedStore: enc }) : undefined;
-      const res = await checkSignedRuntimeUpdate({
-        currentVersion: app.getVersion(),
-        manifestUrl: DEFAULT_SIGNED_MANIFEST_URL,
-        trustedPublicKeysPem: DEFAULT_TRUSTED_MANIFEST_PUBLIC_KEYS_PEM,
-        ...(floorStore ? { floorStore } : {}),
+      return runBootstrapSettingsTask(task, (status) => {
+        lastBootstrapStatus = status;
       });
-      return {
-        status: res.status,
-        channel: res.channel,
-        currentVersion: res.currentVersion,
-        ...(res.latestVersion !== undefined ? { latestVersion: res.latestVersion } : {}),
-        ...(res.releaseUrl !== undefined ? { releaseUrl: res.releaseUrl } : {}),
-        ...(res.reason !== undefined ? { reason: res.reason } : {}),
-      };
     });
-    ipcMain.handle("settings:clear-safe-mode", async (event): Promise<SettingsView> => {
+    ipcMain.handle("settings:run-policy-audit", async (event) => {
       assertSettingsWindow(event);
-      await deps.clearSafeMode?.();
-      return settingsView();
+      return runSettingsPolicyAudit(config.value);
+    });
+    registerDiagnosticsUpdatesIpc({
+      deps,
+      assertSettingsWindow,
+      fromSettingsWindow,
+      settingsView,
+      exportSupportBundleNow,
     });
     ipcMain.handle(
       "settings:export-profile",
@@ -2616,7 +1657,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       isHandsOff: () => config.value.handsOff === true,
       sealedDataDir: () => deps.dataDir?.() || dataDir(),
       settingsView,
-      connectorsViewNow,
+      connectorsViewNow: () => buildConnectorsStatusView(deps),
       syncStatusViewNow,
       memoryStore: deps.memoryStore,
       encryptedStore: deps.encryptedStore,

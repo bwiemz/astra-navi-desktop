@@ -1,55 +1,29 @@
 import "./style.css";
 import { formatAttachedPrompt } from "../../shared/dropPrompt.ts";
 import type { AiReportCategory } from "../../core/aiReport.ts";
-import {
-  BUILT_IN_EMOTE_PACKS,
-  type IdleLoopPreset,
-} from "../../shared/avatarMotion.ts";
 import type {
   AichanBridge,
   AppState,
   BrainEvent,
-  CustomBrainDebugTelemetry,
-  DetailItem,
   DroppedAttachment,
-  LiveSubtitlesTelemetry,
   MarksView,
   Mood,
-  PastExchange,
-  PerchTelemetry,
   PermissionRequest,
-  PermissionRiskLevel,
-  PluginSandboxPlatformSummary,
   Presence,
   Senses,
-  TacticalOfficerStatus,
   VoiceEvent,
   VoiceState,
   WebcamPauseReason,
-  WebcamPresenceStatus,
   WindowLayout,
-  WindowsAgentPlatformStatus,
 } from "../../shared/ipc.ts";
+import { DEFAULT_MODEL_FRAMING, type ModelFraming } from "../../shared/spatialStage.ts";
 import {
-  computeDragPan,
-  computeWheelZoom,
-  DEFAULT_MODEL_FRAMING,
-  type ModelFraming,
-} from "../../shared/spatialStage.ts";
-import {
-  Latest,
-  type LogItemKind,
   type Origin,
   type SaidWaiting,
   type Step,
   computeStatusPill,
   computeWakeUpGreetingState,
-  dayKey,
-  dayLabel,
   dropWaiting,
-  mayAnswer,
-  saidCaption,
-  scrollHint,
   settleWaiting,
   stepAnswer,
   stepAnswered,
@@ -57,22 +31,17 @@ import {
   stepDone,
   stepEnded,
   takeSaid,
-  trimOldest,
   waitingLabel,
-  worthLogging,
 } from "./conversation.ts";
-import { detailCard, refreshDetailCards, refreshStoryLines } from "./detailCard.ts";
-import { herItem } from "./logEntry.ts";
+import { refreshDetailCards, refreshStoryLines } from "./detailCard.ts";
 import {
   NOTHING_HEARD,
   marksAnnouncement,
   marksAskedWith,
-  marksAskedWithElement,
   marksPanel,
   marksPanelDeps,
   marksPanelShown,
   noteInMarksPanel,
-  type MarksAskedWith,
   type MarksHeard,
 } from "./marksPanel.ts";
 import { renderMarkdown } from "./markdown.ts";
@@ -81,33 +50,14 @@ import {
   deserializeMagneticChatState,
   MagneticChatController,
 } from "./magneticChat.ts";
-import {
-  mountControlsIslandQuickPills,
-  type ControlsIslandController,
-  type StageLightingMood,
-} from "./controlsIsland.ts";
-import {
-  createLiveUndoChipsController,
-  createMissionHudController,
-  createStatusPillGrantShield,
-  type LiveUndoChipsController,
-  type MissionHudController,
-  type MissionHudUpdate,
-  type SnapshotCapturedEvent,
-  type SnapshotUndoResult,
-  type StatusPillGrantShieldController,
+import type { ControlsIslandController, StageLightingMood } from "./controlsIsland.ts";
+import type {
+  LiveUndoChipsController,
+  StatusPillGrantShieldController,
 } from "./stageHud.ts";
-import type { CortanaHologramOptions } from "./hologramShader.ts";
-import { HologramWebcamDriver, type WebcamWorkerPortLike } from "./hologramWebcam.ts";
 import { getBundledYield2DOptions } from "./bundled2dRig.ts";
 import { renderCoachPracticeCard, wireCoachPracticeButtons } from "./coachPracticeCard.ts";
-import {
-  computeComposedIgnoreMouseEvents,
-  setCoachGuideState,
-  Stage,
-  type StageCompanionStateEnums,
-  type StagePeripheralCueSignal,
-} from "./stage.ts";
+import { setCoachGuideState, Stage } from "./stage.ts";
 import {
   awayAfterCue,
   BALLOON_FOLD_CAP_MS,
@@ -120,7 +70,6 @@ import {
 import type { StageUiOpenState, StageWorkPresence } from "../../shared/workPresence.ts";
 import type { StageCropState } from "../../shared/stageCrop.ts";
 import { UserAttention } from "./userAttention.ts";
-import type { SharedAttentionGazeSignal } from "./oculesicsGaze.ts";
 import {
   createToolReceiptsBadgeController,
   isToolReceiptsBrainEvent,
@@ -128,49 +77,20 @@ import {
 } from "./toolReceiptsHud.ts";
 import { VoiceIO } from "./voice.ts";
 import { WindowBoxTracker } from "./windowBox.ts";
-
-interface RendererStageEmbodimentConfig {
-  oculesicsGaze: boolean;
-  neuralFaceGesture: boolean;
-  gpuVramGb?: number;
-  gpuFreeVramGb?: number | null;
-  gpuName?: string | null;
-  audio2FaceEndpointUrl?: string;
-  gestureEndpointUrl?: string;
-}
-
-/**
- * Optional Phase 1 / Phase 3 / Phase 4 preload bridge hooks wired in `src/preload/index.ts`.
- * Kept optional here so `main.ts` compiles cleanly both standalone and after integration.
- */
-interface Phase1StageBridgeHooks {
-  onDesktopCursorDirection?: (listener: (dir: { dx: number; dy: number }) => void) => unknown;
-  onMusicSpectrum?: (listener: (bins: ArrayLike<number>) => void) => unknown;
-  onMusicReactiveEnabled?: (listener: (enabled: boolean) => void) => unknown;
-  onFocusCompanyMode?: (listener: (active: boolean) => void) => unknown;
-  onHologramShader?: (
-    listener: (config: { enabled: boolean; options?: CortanaHologramOptions }) => void,
-  ) => unknown;
-  onStageYield2D?: (listener: (req: { yield: boolean }) => void) => unknown;
-  onStageSuspend?: (listener: (suspended: boolean) => void) => unknown;
-  setHologramShaderEnabled?: (enabled: boolean) => void;
-  setLiveSubtitlesEnabled?: (enabled: boolean) => void;
-  onCompanionStateEnums?: (listener: (state: Partial<StageCompanionStateEnums>) => void) => unknown;
-  onMissionUpdate?: (listener: (update: MissionHudUpdate | null) => void) => unknown;
-  missionAction?: (action: "pause" | "resume" | "cancel", missionId: string) => void | Promise<void>;
-  onSnapshotCaptured?: (listener: (event: SnapshotCapturedEvent) => void) => unknown;
-  undoSnapshot?: (snapshotId: string) => Promise<SnapshotUndoResult>;
-  revokeAllGrants?: () => Promise<{
-    ok: boolean;
-    revokedCount: number;
-    activeCount: number;
-    elapsedMs: number;
-  }>;
-  onGrantsChanged?: (listener: (payload: { activeCount: number; reason?: string }) => void) => unknown;
-  onPeripheralCue?: (listener: (cue: StagePeripheralCueSignal) => void) => unknown;
-  onSharedAttentionGaze?: (listener: (signal: SharedAttentionGazeSignal | null) => void) => unknown;
-  onStageEmbodimentConfig?: (listener: (cfg: RendererStageEmbodimentConfig) => void) => unknown;
-}
+import {
+  createLogController,
+  enhanceCodeBlocks,
+  type Detail,
+  type EntryInProgress,
+} from "./main/logController.ts";
+import { createPermissionController } from "./main/permissionController.ts";
+import {
+  wireStageTelemetryAndHud,
+  type Phase1StageBridgeHooks,
+  type RendererStageEmbodimentConfig,
+} from "./main/stageBootstrap.ts";
+import { wireStageInteractions } from "./main/stageInteraction.ts";
+import { createWebcamPresenceManager } from "./main/webcamPresence.ts";
 
 declare global {
   interface Window {
@@ -267,9 +187,6 @@ const statusStop = element<HTMLButtonElement>("status-stop");
 const windowBoxElement = element<HTMLElement>("window-box");
 
 const IDLE_FACE_RESET_MS = 25_000;
-const PERMISSION_CLICK_GUARD_MS = 450;
-/** The most exchanges kept on the page; older ones stay in her archive. */
-const MAX_LOG_ENTRIES = 160;
 
 let stage: Stage | null = null;
 let replyText = "";
@@ -283,14 +200,7 @@ let notice = "";
 let faceResetTimer: number | undefined;
 const permissionQueue: PermissionRequest[] = [];
 const answeredPermissions = new Map<string, "allow" | "allow-session" | "deny">();
-let permissionShownAt = 0;
-/** When one of the question's buttons last took the focus, since the question appeared. */
-let permissionButtonFocusedAt: number | null = null;
-/** When a pointer last went down on one of the question's buttons, since the question appeared. */
-let permissionPointerDownAt: number | null = null;
-let shownPermissionId: string | null = null;
 let lastTypedAt: number | null = null;
-let lastPermissionKey: string | undefined;
 let voiceState: VoiceState = "off";
 /** When he speaks or types to her, so she looks at him (booleans only, never his words). */
 const userAttention = new UserAttention((source, active) =>
@@ -308,7 +218,6 @@ let labelBeforeWaiting: string | null | undefined;
 /** What this turn's tools really did, for the nod as her reply opens (G32). */
 const replyStartTally = new ReplyStartTally();
 let avatarOnly = false;
-let missionHud: MissionHudController | null = null;
 let liveUndoChips: LiveUndoChipsController | null = null;
 let grantShield: StatusPillGrantShieldController | null = null;
 let clickThrough = false;
@@ -325,15 +234,12 @@ let latestSetupState: {
   progress: number | null;
 } | null = null;
 let lastSilhouettePassThrough: boolean | null = null;
-let lastSilhouetteCheckAt = 0;
 let webcamPresenceEnabled = false;
 let hologramModeEnabled = false;
 let stageVisible = true;
 let docHidden = false;
 let stageUnloading = false;
 let webcamPausedReason: WebcamPauseReason = null;
-let webcamActiveDesired = false;
-let hologramWebcamDriver: HologramWebcamDriver | null = null;
 let webcamResourcePressure = false;
 let hologramShaderEnabled = false;
 let stageLightingMood: StageLightingMood = "studio";
@@ -355,49 +261,24 @@ function syncControlsIsland(): void {
   });
 }
 
-function ensureHologramWebcamDriver(): HologramWebcamDriver {
-  if (!hologramWebcamDriver) {
-    hologramWebcamDriver = new HologramWebcamDriver({
-      createWorker: (): WebcamWorkerPortLike => {
-        const w = new Worker(new URL("./webcamFaceWorker.ts", import.meta.url), {
-          type: "module",
-        });
-        let onMessageHandler: WebcamWorkerPortLike["onmessage"] = null;
-        let onErrorHandler: WebcamWorkerPortLike["onerror"] = null;
-        return {
-          postMessage: (message, transfer) =>
-            transfer ? w.postMessage(message, transfer) : w.postMessage(message),
-          get onmessage() {
-            return onMessageHandler;
-          },
-          set onmessage(fn) {
-            onMessageHandler = fn;
-            w.onmessage = fn ? (ev) => fn({ data: ev.data }) : null;
-          },
-          get onerror() {
-            return onErrorHandler;
-          },
-          set onerror(fn) {
-            onErrorHandler = fn;
-            w.onerror = fn ? (ev) => fn(ev) : null;
-          },
-          terminate: () => w.terminate(),
-        };
-      },
-      onnxConsentGranted: false,
-    });
-  }
-  return hologramWebcamDriver;
-}
-let lastReportedWebcamKey = "";
+const webcamPresence = createWebcamPresenceManager({
+  bridge,
+  getStage: () => stage,
+  getSenses: () => senses,
+  getWebcamPausedReason: () => webcamPausedReason,
+  isStageVisible: () => stageVisible,
+  isDocHidden: () => docHidden,
+  isStageUnloading: () => stageUnloading,
+  isWebcamPresenceEnabled: () => webcamPresenceEnabled,
+  isHologramModeEnabled: () => hologramModeEnabled,
+  isWebcamResourcePressure: () => webcamResourcePressure,
+});
 const pendingAttachments: DroppedAttachment[] = [];
 let loadedModelHash: string | null = null;
-let framingSaveTimer: number | null = null;
 /** What the live area shows is a finished reply that is already in the conversation list. */
 let liveIsLogged = false;
 /** The reply the live area shows, by its id, and the card of her tools' words under it (8B-3b). */
 let liveReplyId: string | null = null;
-let liveCard: HTMLElement | null = null;
 /** His marks' panel as drawn now (8A), null while it shows nothing; and the view it was drawn from. */
 let marksCard: HTMLElement | null = null;
 let marksDrawnFrom = "";
@@ -811,7 +692,7 @@ function setQuietOneHour(active: boolean): void {
 function liveHasContent(): boolean {
   return (
     replyText !== "" ||
-    liveCard !== null ||
+    logCtrl.hasLiveCard() ||
     !heard.hidden ||
     !caution.hidden ||
     !trail.hidden ||
@@ -966,188 +847,41 @@ function clearSteps(): void {
 // ---------- asking before she changes something ----------
 
 /** How many lines the question's command and its reason have, as written. */
-let permissionLines = { detail: 1, note: 1 };
-
-/** Says in words when the command or the reason is longer than its box shows. */
-function updatePermissionHints(): void {
-  if (permissionCard.hidden) return;
-  const boxes = [
-    [permissionDetail, permissionDetailMore, permissionLines.detail],
-    [permissionNote, permissionNoteMore, permissionLines.note],
-  ] as const;
-  for (const [box, more, lines] of boxes) {
-    const hint = scrollHint(lines, box);
-    more.hidden = hint === null;
-    if (hint !== null && more.textContent !== hint) more.textContent = hint;
-  }
-}
-permissionDetail.addEventListener("scroll", updatePermissionHints, { passive: true });
-permissionNote.addEventListener("scroll", updatePermissionHints, { passive: true });
-new ResizeObserver(updatePermissionHints).observe(permissionDetail);
-new ResizeObserver(updatePermissionHints).observe(permissionNote);
-
-const RISK_LABELS: Record<PermissionRiskLevel, string> = {
-  "read-only": "Read-Only",
-  modify: "Modify",
-  "high-impact": "High-Impact",
-};
-
-function renderDiffPreview(body: HTMLElement, text: string): void {
-  body.replaceChildren(
-    ...text.split("\n").map((line) => {
-      const div = document.createElement("div");
-      div.className =
-        line.startsWith("+") && !line.startsWith("+++")
-          ? "diff-line diff-add"
-          : line.startsWith("-") && !line.startsWith("---")
-            ? "diff-line diff-del"
-            : line.startsWith("@@")
-              ? "diff-line diff-hunk"
-              : "diff-line";
-      div.textContent = line === "" ? " " : line;
-      return div;
-    }),
-  );
-}
-
-function showNextPermission(): void {
-  const request = permissionQueue[0];
-  permissionCard.hidden = request === undefined;
-  const isNew = request !== undefined && request.id !== shownPermissionId;
-  if (isNew) permissionShownAt = performance.now();
-  shownPermissionId = request?.id ?? null;
-  if (isNew || !request) {
-    // No button of the card keeps the focus from one question into the next, so a key
-    // pressed for the last one has nothing here to land on.
-    const focused = document.activeElement;
-    if (focused instanceof HTMLElement && permissionCard.contains(focused)) focused.blur();
-    permissionButtonFocusedAt = null;
-    // Nor does a button held down since the last one: letting go of it answers nothing.
-    permissionPointerDownAt = null;
-    permissionGuardHint.hidden = true;
-    permissionGuardHint.textContent = "";
-    // Emptied first, so that a question worded like the one before it is still said.
-    permissionAsk.textContent = "";
-  }
-  if (request && isNew) {
-    const risk: PermissionRiskLevel = request.risk ?? (request.sensitive ? "high-impact" : "modify");
-    permissionTitle.textContent = request.title;
-    permissionRisk.dataset["risk"] = risk;
-    permissionRisk.textContent = RISK_LABELS[risk];
-    permissionDetail.textContent = request.detail;
-    permissionDetail.scrollTop = 0;
-    permissionNote.textContent = request.note ?? "";
-    permissionNote.scrollTop = 0;
-    if (request.diff) {
-      permissionPreviewSummary.textContent = "View file diff";
-      renderDiffPreview(permissionPreviewBody, request.diff);
-      permissionPreview.open = false;
-      permissionPreview.hidden = false;
-    } else if (request.rawCommand) {
-      permissionPreviewSummary.textContent = "View raw command";
-      renderDiffPreview(permissionPreviewBody, request.rawCommand);
-      permissionPreview.open = false;
-      permissionPreview.hidden = false;
-    } else {
-      permissionPreviewBody.replaceChildren();
-      permissionPreview.open = false;
-      permissionPreview.hidden = true;
-    }
-    permissionLines = {
-      detail: request.detail.split("\n").length,
-      note: (request.note ?? "").split("\n").length,
-    };
-    permissionCard.classList.toggle("is-sensitive", request.sensitive);
-    permissionFlag.hidden = !request.sensitive;
-    permissionSession.hidden = !request.canRemember;
-    // Said once to a screen reader, without taking the focus from what the user is doing.
-    const firstLine = request.detail.split("\n")[0] ?? "";
-    const rest = permissionLines.detail - 1;
-    const asking =
-      `She is asking before she acts (${RISK_LABELS[risk]}). ${request.title} ${firstLine.slice(0, 300)}` +
-      `${rest > 0 ? ` (and ${rest} more ${rest === 1 ? "line" : "lines"})` : ""}. ` +
-      "Answer with the buttons in her window, or press Escape for no.";
-    window.setTimeout(() => {
-      if (shownPermissionId === request.id) permissionAsk.textContent = asking;
-    }, 60);
-    showBalloon();
-    // The question takes room from her reply: keep the end of it, which led to the question, in view.
-    liveScroll.scrollTop = liveScroll.scrollHeight;
-  } else if (request) {
-    showBalloon(); // the same question, still waiting: leave it as the user is reading it
-  } else if (logOpen) {
-    logLive.hidden = !liveHasContent();
-    // The answer was given with a button that is gone now: typing goes on where it was.
-    if (document.activeElement === document.body) askInput.focus();
-  }
-  updateLayout();
-  updatePermissionHints();
-}
-
-function answerPermission(
+const permissionCtrl = createPermissionController({
+  bridge,
+  permissionQueue,
+  answeredPermissions,
+  permissionCard,
+  permissionTitle,
+  permissionRisk,
+  permissionFlag,
+  permissionDetail,
+  permissionDetailMore,
+  permissionPreview,
+  permissionPreviewSummary,
+  permissionPreviewBody,
+  permissionNote,
+  permissionNoteMore,
+  permissionGuardHint,
+  permissionAsk,
+  permissionAllow: element("permission-allow"),
+  permissionSession,
+  permissionDeny: element("permission-deny"),
+  liveScroll,
+  logLive,
+  askInput,
+  isLogOpen: () => logOpen,
+  liveHasContent,
+  getLastTypedAt: () => lastTypedAt,
+  showBalloon,
+  updateLayout,
+});
+const showNextPermission = (): void => permissionCtrl.showNextPermission();
+const answerPermission = (
   decision: "allow" | "allow-session" | "deny",
   by: "pointer" | "key-on-button" | "escape",
   key?: string,
-): void {
-  const request = permissionQueue[0];
-  if (!request || answeredPermissions.has(request.id)) return;
-  const risk: PermissionRiskLevel = request.risk ?? (request.sensitive ? "high-impact" : "modify");
-  // A second click (or key) meant for another question must not land on this one,
-  // and Enter never confirms high-impact actions automatically.
-  const counts = mayAnswer({
-    now: performance.now(),
-    shownAt: permissionShownAt,
-    guardMs: PERMISSION_CLICK_GUARD_MS,
-    by,
-    buttonFocusedAt: permissionButtonFocusedAt,
-    pointerDownAt: permissionPointerDownAt,
-    risk,
-    decision,
-    lastTypedAt,
-    inputFocused: document.activeElement === askInput,
-    ...(key ? { key } : {}),
-  });
-  if (!counts) {
-    if (by === "key-on-button" && risk === "high-impact" && decision !== "deny") {
-      permissionGuardHint.textContent =
-        "High-impact action: click the button to confirm, or press Esc to deny.";
-      permissionGuardHint.hidden = false;
-    }
-    return;
-  }
-  answeredPermissions.set(request.id, decision);
-  bridge.answerPermission(request.id, decision);
-}
-
-permissionCard.addEventListener("focusin", (event) => {
-  if (event.target instanceof HTMLButtonElement) permissionButtonFocusedAt = performance.now();
-});
-permissionCard.addEventListener("keydown", (event) => {
-  if (event.target instanceof HTMLButtonElement && (event.key === "Enter" || event.key === " ")) {
-    lastPermissionKey = event.key;
-    window.setTimeout(() => {
-      if (lastPermissionKey === event.key) lastPermissionKey = undefined;
-    }, 300);
-  }
-});
-permissionCard.addEventListener("pointerdown", (event) => {
-  if (event.target instanceof Element && event.target.closest("button")) {
-    permissionPointerDownAt = performance.now();
-  }
-});
-
-/** A click made with Space or Enter on a focused button carries no click count. */
-function answerWith(decision: "allow" | "allow-session" | "deny"): (event: MouseEvent) => void {
-  return (event) => {
-    const key = lastPermissionKey;
-    lastPermissionKey = undefined;
-    answerPermission(decision, event.detail === 0 ? "key-on-button" : "pointer", key);
-  };
-}
-
-element("permission-allow").addEventListener("click", answerWith("allow"));
-permissionSession.addEventListener("click", answerWith("allow-session"));
-element("permission-deny").addEventListener("click", answerWith("deny"));
+): void => permissionCtrl.answerPermission(decision, by, key);
 element("balloon-close").addEventListener("click", () => {
   if (lastProactiveReplyAt !== null) {
     bridge.reportProactiveReaction?.("quick-dismiss", {
@@ -1198,93 +932,38 @@ function showMarks(view: MarksView): void {
 
 // ---------- the conversation so far ----------
 
-interface LogEntry {
-  at: number;
-  /** What was said to her; null when she spoke first, or when it was not caught. */
-  said: string | null;
-  /** What the recognizer wrote, when the words he taught changed `said`. */
-  raw?: string;
-  /** Whether this answers the PC or another device, or is her own doing. */
-  origin: Origin;
-  reply: string;
-  steps: Step[];
-  caution: string | null;
-  isError: boolean;
-  /** Names her reply, as her brain and voice do, so a reply not read aloud can be marked. */
-  replyId?: string;
-  /** Her tools' words under her reply, when they came before the entry was drawn. */
-  detail?: Detail;
-  /** The labels, shown places and evidence a reply asked with his marks was given (8A, R66a). */
-  marked?: MarksAskedWith;
-}
-
-/** Her tools' words under one reply (8B-3b): at most five items, and how many more there were. */
-interface Detail {
-  items: DetailItem[];
-  more: number;
-}
-
 /** Things said to her that she has not started answering yet. */
 const saidWaiting: SaidWaiting = { here: [], away: [] };
-let entryInProgress: {
-  at: number;
-  said: string | null;
-  raw?: string;
-  origin: Origin;
-  replyId?: string;
-  marked?: MarksAskedWith;
-} | null = null;
+let entryInProgress: EntryInProgress | null = null;
 /** An edit cut her answer off: its entry is made when the edit's turn starts, as no idle comes. */
 let editCutIn = false;
-/** Replies whose speech was dropped before its end, newest last, kept for entries not drawn yet. */
-const unspokenReplies = new Set<string>();
-const MAX_UNSPOKEN_REPLIES = 50;
-/** Cards by reply id, newest last, kept for entries not drawn yet. */
-const detailsByReply = new Map<string, Detail>();
-/** Entries drawn with none of her words, by reply id, newest last: a late card adds them. */
-const wordlessEntries = new Map<string, { entry: LogEntry; nodes: HTMLLIElement[] }>();
-/** How many of each are kept: a card comes moments after its reply. */
-const MAX_KEPT_CARDS = 50;
-let entriesShown = 0;
-/** The day of the newest exchange in the list, as a calendar day and never as a label. */
-let lastDayKey = "";
-let historyLoaded = false;
-/** Tells an answer about past conversations that came back too late to be used. */
-const historyAsked = new Latest();
-const sessionStartedAt = Date.now();
-
-/** A line that names a day. It carries the day itself, so its words can be put right later. */
-function dayLine(key: string): HTMLLIElement {
-  const line = logItem("log-day");
-  line.dataset["day"] = key;
-  line.textContent = dayLabel(key, Date.now());
-  return line;
-}
-
-/** "Today" stops being true at midnight: every day line is named afresh as of now. */
-function relabelDays(): void {
-  const now = Date.now();
-  for (const line of logList.querySelectorAll<HTMLElement>(".log-day[data-day]")) {
-    const label = dayLabel(line.dataset["day"] ?? "", now);
-    if (line.textContent !== label) line.textContent = label;
-  }
-}
-window.setInterval(() => {
-  if (logOpen) relabelDays();
-}, 60_000);
-
-function clockTime(at: number): string {
-  return new Date(at).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
-}
-
-function logItem(className: string): HTMLLIElement {
-  const item = document.createElement("li");
-  item.className = className;
-  return item;
-}
-
-let latestTurnNodes: HTMLElement[] = [];
-let latestTurnActionsBar: HTMLElement | null = null;
+const logCtrl = createLogController({
+  bridge,
+  logList,
+  reply,
+  caution,
+  heardAsNote,
+  stepElement,
+  getEntryInProgress: () => entryInProgress,
+  setEntryInProgress: (entry) => {
+    entryInProgress = entry;
+  },
+  getLiveReplyId: () => liveReplyId,
+  getReplyText: () => replyText,
+  getSteps: () => steps,
+  setLiveIsLogged: (logged) => {
+    liveIsLogged = logged;
+  },
+  showBalloon,
+  onForgetLastTurn: (putInInput) => handleForgetLastTurn(putInInput),
+});
+const markNotReadAloud = (replyId: string): void => logCtrl.markNotReadAloud(replyId);
+const showDetail = (replyId: string, detail: Detail): void => logCtrl.showDetail(replyId, detail);
+const dropLiveCard = (): void => logCtrl.dropLiveCard();
+const logToEnd = (): void => logCtrl.logToEnd();
+const loadHistory = (): Promise<void> => logCtrl.loadHistory();
+const finishEntry = (): void => logCtrl.finishEntry();
+const relabelDays = (): void => logCtrl.relabelDays();
 let forgettingInProgress = false;
 
 async function handleForgetLastTurn(putInInput: boolean): Promise<void> {
@@ -1301,18 +980,7 @@ async function handleForgetLastTurn(putInInput: boolean): Promise<void> {
   try {
     const res = await bridge.forgetLastTurn();
     if (!res.removed) return;
-    if (latestTurnNodes.length > 0) {
-      for (const node of latestTurnNodes) node.remove();
-      latestTurnNodes = [];
-      entriesShown = Math.max(0, entriesShown - 1);
-      if (logList.lastElementChild?.classList.contains("log-day")) {
-        logList.lastElementChild.remove();
-      }
-      const lastSaid = [...logList.querySelectorAll<HTMLElement>(".log-said[data-day]")].at(-1);
-      lastDayKey = lastSaid?.dataset["day"] ?? "";
-    }
-    latestTurnActionsBar?.remove();
-    latestTurnActionsBar = null;
+    logCtrl.removeLatestTurnNodes();
     clearLive();
     if (!logOpen) hideBalloon();
     if (putInInput && res.userText) {
@@ -1357,380 +1025,11 @@ wakeupDismiss?.addEventListener("click", () => {
   renderWakeUpGreeting();
 });
 
-/** The list items for one exchange: a day line when the day changes, the caption, her steps, her balloon. */
-function entryElements(entry: LogEntry): HTMLLIElement[] {
-  const items: HTMLLIElement[] = [];
-  const day = dayKey(entry.at);
-  if (day !== lastDayKey) {
-    lastDayKey = day;
-    items.push(dayLine(day));
-  }
-  const caption = saidCaption(entry.said, entry.origin);
-  const said = logItem(caption.isEvent ? "log-said is-event" : "log-said");
-  if (caption.from !== null) {
-    const from = document.createElement("small");
-    from.className = "log-from";
-    from.textContent = caption.from;
-    said.append(from);
-  }
-  said.append(caption.text);
-  if (entry.raw !== undefined) said.append(heardAsNote(entry.raw));
-  // Kept on the caption, so a day line can be put above it if the one it stood under goes.
-  said.dataset["day"] = day;
-  said.title = new Date(entry.at).toLocaleString();
-  items.push(said);
-  const wordless = entry.reply === "" && entry.caution === null && entry.detail === undefined;
-  if (wordless && entry.steps.length === 0) {
-    // Stopped before she said or did anything: what was asked is still part of the record.
-    const stopped = logItem("log-note");
-    stopped.textContent = "Stopped before she answered.";
-    items.push(stopped);
-  }
-  if (entry.steps.length > 0) {
-    const list = document.createElement("ol");
-    list.className = "log-steps";
-    list.append(...entry.steps.map((step) => stepElement(step)));
-    const holder = logItem("log-steps-holder");
-    holder.append(list);
-    items.push(holder);
-  }
-  if (!wordless) {
-    items.push(herElement(entry));
-  } else if (entry.replyId !== undefined) {
-    // Her card can still come for it, after the entry was drawn.
-    keepNewest(wordlessEntries, entry.replyId, { entry, nodes: items });
-  }
-  return items;
-}
-
-/** Her balloon in an exchange: her words, the card under them, the caution, the mark, the meta. */
-function herElement(entry: LogEntry): HTMLLIElement {
-  const words = document.createElement("div");
-  words.className = entry.isError ? "reply is-error" : "reply";
-  words.innerHTML = renderMarkdown(entry.reply);
-  enhanceCodeBlocks(words, (code) => bridge.copyText(code));
-  const meta = document.createElement("div");
-  meta.className = "log-meta";
-  const time = document.createElement("time");
-  time.dateTime = new Date(entry.at).toISOString();
-  time.textContent = clockTime(entry.at);
-  meta.append(time);
-  // Her words' Copy: an entry that is her card alone has none to copy, and its items have theirs.
-  if (entry.reply.trim() !== "") {
-    const copy = document.createElement("button");
-    copy.type = "button";
-    copy.className = "copy";
-    copy.textContent = "Copy";
-    copy.addEventListener("click", () => {
-      bridge.copyText(entry.reply);
-      copy.textContent = "Copied";
-      window.setTimeout(() => (copy.textContent = "Copy"), 1400);
-    });
-    meta.append(copy);
-  }
-  // Her words, the card, the caution, then the Not read aloud mark, then the time and Copy line.
-  const her = herItem(words, entry.caution, meta);
-  if (entry.detail !== undefined) words.after(cardFor(entry.detail));
-  // What a reply asked with his marks weighed (8A, R66a), after her card: a card that comes later
-  // goes straight under her words, so the order holds.
-  if (entry.marked !== undefined) {
-    (her.querySelector(":scope > .detail-card") ?? words).after(
-      marksAskedWithElement(entry.marked),
-    );
-  }
-  if (entry.replyId !== undefined) {
-    her.dataset["replyId"] = entry.replyId;
-    if (unspokenReplies.has(entry.replyId)) her.insertBefore(notReadAloudMark(), meta);
-  }
-  return her;
-}
-
-function notReadAloudMark(): HTMLParagraphElement {
-  const mark = document.createElement("p");
-  mark.className = "not-read-aloud";
-  mark.textContent = "Not read aloud";
-  return mark;
-}
-
-/** Her speech for a reply was dropped before its end: its entry says so, under the reply, once. */
-function markNotReadAloud(replyId: string): void {
-  unspokenReplies.add(replyId);
-  for (const oldest of unspokenReplies) {
-    if (unspokenReplies.size <= MAX_UNSPOKEN_REPLIES) break;
-    unspokenReplies.delete(oldest);
-  }
-  const her = logHerFor(replyId);
-  if (!her || her.querySelector(":scope > .not-read-aloud")) return;
-  her.insertBefore(notReadAloudMark(), her.querySelector(":scope > .log-meta"));
-}
-
-/** Her balloon in the log for the reply with this id, if it has been drawn. */
-function logHerFor(replyId: string): HTMLElement | undefined {
-  return [...logList.querySelectorAll<HTMLElement>(".log-her")].find(
-    (element) => element.dataset["replyId"] === replyId,
-  );
-}
-
-/** Keeps `value` under `key`, and only the newest MAX_KEPT_CARDS of them. */
-function keepNewest<T>(kept: Map<string, T>, key: string, value: T): void {
-  kept.set(key, value);
-  for (const oldest of kept.keys()) {
-    if (kept.size <= MAX_KEPT_CARDS) break;
-    kept.delete(oldest);
-  }
-}
-
-function cardFor(detail: Detail): HTMLElement {
-  return detailCard(detail.items, detail.more, bridge);
-}
-
-/**
- * Her tools' words for reply `replyId` (8B-3b). Desktop main sends them after an async step, so
- * they can come after `reply-end` and after the entry was drawn: they find the reply by its id,
- * under her live words while it is shown, and in its log entry, now or when it is drawn. Words for
- * a reply that is neither are dropped.
- */
-function showDetail(replyId: string, detail: Detail): void {
-  if (detail.items.length === 0) return;
-  if (entryInProgress?.replyId === replyId) keepNewest(detailsByReply, replyId, detail);
-  else cardInLog(replyId, detail);
-  if (replyId !== liveReplyId || liveCard !== null) return;
-  liveCard = cardFor(detail);
-  reply.after(liveCard);
-  showBalloon();
-}
-
-/** A card for an entry already drawn: straight under her words, or as her balloon if she had none. */
-function cardInLog(replyId: string, detail: Detail): void {
-  const her = logHerFor(replyId);
-  if (her) {
-    if (her.querySelector(":scope > .detail-card")) return;
-    her.querySelector(":scope > .reply")?.after(cardFor(detail));
-  } else {
-    const drawn = wordlessEntries.get(replyId);
-    const last = drawn?.nodes.at(-1);
-    if (!drawn || !last?.isConnected) return;
-    wordlessEntries.delete(replyId);
-    const added = herElement({ ...drawn.entry, detail });
-    last.after(added);
-    drawn.nodes.push(added);
-    // The newest exchange's actions go on her balloon, as for any entry.
-    if (latestTurnNodes === drawn.nodes) attachLatestTurnActions(drawn.nodes);
-  }
-  if (logPinned) logList.scrollTop = logList.scrollHeight;
-}
-
-function dropLiveCard(): void {
-  liveCard?.remove();
-  liveCard = null;
-}
-
-function attachLatestTurnActions(nodes: HTMLLIElement[]): void {
-  latestTurnActionsBar?.remove();
-  latestTurnActionsBar = null;
-  latestTurnNodes = nodes;
-  const target = [...nodes].reverse().find((n) => n.classList.contains("log-her") || n.classList.contains("log-said"));
-  if (!target || target.classList.contains("is-event")) return;
-  const bar = document.createElement("div");
-  bar.className = "log-turn-actions";
-  const wrap = document.createElement("div");
-  wrap.className = "reply-overflow-wrap";
-  const toggle = document.createElement("button");
-  toggle.type = "button";
-  toggle.className = "copy reply-overflow-btn";
-  toggle.textContent = "⋯";
-  toggle.setAttribute("aria-haspopup", "menu");
-  toggle.setAttribute("aria-expanded", "false");
-  toggle.setAttribute("aria-label", "Turn actions");
-  const menu = document.createElement("div");
-  menu.className = "reply-overflow-menu";
-  menu.setAttribute("role", "menu");
-  menu.hidden = true;
-  toggle.addEventListener("click", (event) => {
-    event.stopPropagation();
-    const opening = menu.hidden;
-    menu.hidden = !opening;
-    toggle.setAttribute("aria-expanded", String(opening));
-  });
-  const editResend = document.createElement("button");
-  editResend.type = "button";
-  editResend.className = "copy";
-  editResend.setAttribute("role", "menuitem");
-  editResend.textContent = "Edit & Resend";
-  editResend.addEventListener("click", () => {
-    menu.hidden = true;
-    toggle.setAttribute("aria-expanded", "false");
-    void handleForgetLastTurn(true);
-  });
-  const forgetBtn = document.createElement("button");
-  forgetBtn.type = "button";
-  forgetBtn.className = "copy";
-  forgetBtn.setAttribute("role", "menuitem");
-  forgetBtn.textContent = "Forget Last Turn";
-  forgetBtn.addEventListener("click", () => {
-    menu.hidden = true;
-    toggle.setAttribute("aria-expanded", "false");
-    void handleForgetLastTurn(false);
-  });
-  menu.append(editResend, forgetBtn);
-  wrap.append(toggle, menu);
-  bar.append(wrap);
-  target.append(bar);
-  latestTurnActionsBar = bar;
-}
-
-/**
- * Whether the list is following its newest entry. Only the user scrolling back up stops
- * that. The list is also squeezed, sometimes to nothing, while a question is up: that
- * leaves it short of its end without anyone having scrolled, and it must come back
- * showing its end. Being squeezed never moves the list up, which is how the two are told apart.
- */
-let logPinned = true;
-let logLastTop = 0;
-logList.addEventListener(
-  "scroll",
-  () => {
-    const top = logList.scrollTop;
-    if (logList.clientHeight > 0) {
-      if (top + logList.clientHeight >= logList.scrollHeight - 40) logPinned = true;
-      else if (top < logLastTop) logPinned = false;
-    }
-    logLastTop = top;
-  },
-  { passive: true },
-);
-new ResizeObserver(() => {
-  if (logPinned) logList.scrollTop = logList.scrollHeight;
-}).observe(logList);
-
-/** Shows the newest entry, and keeps to it. */
-function logToEnd(): void {
-  logPinned = true;
-  logList.scrollTop = logList.scrollHeight;
-}
-
-function logItemKind(item: Element): LogItemKind {
-  if (item.classList.contains("log-day")) return { kind: "day" };
-  if (!item.classList.contains("log-said")) return { kind: "other" };
-  const day = item instanceof HTMLElement ? item.dataset["day"] : undefined;
-  return day === undefined ? { kind: "said" } : { kind: "said", day };
-}
-
-function appendEntry(entry: LogEntry): void {
-  relabelDays();
-  const nodes = entryElements(entry);
-  logList.append(...nodes);
-  attachLatestTurnActions(nodes);
-  entriesShown += 1;
-  // The page holds the recent ones; her archive holds the rest.
-  while (entriesShown > MAX_LOG_ENTRIES) {
-    // The oldest exchange goes whole. If the next one was on the same day it stood under
-    // the same day line, which has just gone: it gets one of its own.
-    const { remove, dayLineFor } = trimOldest([...logList.children].map(logItemKind));
-    if (remove === 0) break;
-    for (let gone = 0; gone < remove; gone++) logList.firstElementChild?.remove();
-    if (dayLineFor !== null) logList.prepend(dayLine(dayLineFor));
-    entriesShown -= 1;
-  }
-  if (logPinned) logList.scrollTop = logList.scrollHeight;
-}
-
-/** Puts the latest exchanges of earlier sessions above this one's, the first time the log is opened. */
-async function loadHistory(): Promise<void> {
-  if (historyLoaded) return;
-  historyLoaded = true;
-  const ticket = historyAsked.begin();
-  let past: PastExchange[] = [];
-  try {
-    past = await bridge.history();
-  } catch (error) {
-    console.error(error);
-  }
-  // Asked for before the conversations were forgotten: it holds what was just erased.
-  if (!historyAsked.isLatest(ticket)) return;
-  const earlier = past.filter((exchange) => Date.parse(exchange.at) < sessionStartedAt);
-  if (earlier.length === 0) return;
-  const sessionItems = [...logList.children];
-  const sessionLastDay = lastDayKey;
-  logList.replaceChildren();
-  lastDayKey = "";
-  entriesShown = 0;
-  let lastPastNodes: HTMLLIElement[] = [];
-  for (const exchange of earlier) {
-    lastPastNodes = entryElements({
-      at: Date.parse(exchange.at),
-      said: exchange.said,
-      origin: { kind: "here" },
-      reply: exchange.reply,
-      steps: [],
-      caution: null,
-      isError: false,
-    });
-    logList.append(...lastPastNodes);
-    entriesShown += 1;
-  }
-  // Then a line, and what has been said since she was started. That line stands in for
-  // the day line this session began with.
-  const line = logItem("log-day");
-  line.textContent = "This session";
-  const firstSaid = sessionItems.findIndex((item) => !item.classList.contains("log-day"));
-  logList.append(line, ...(firstSaid === -1 ? [] : sessionItems.slice(firstSaid)));
-  const sessionEntries = sessionItems.filter((item) => item.classList.contains("log-said"));
-  if (sessionEntries.length === 0 && lastPastNodes.length > 0) {
-    attachLatestTurnActions(lastPastNodes);
-  }
-  entriesShown += sessionEntries.length;
-  // The line stands for today until something is said on another day.
-  lastDayKey = sessionEntries.length > 0 ? sessionLastDay : dayKey(Date.now());
-  relabelDays();
-  logToEnd();
-}
-
 /** Past conversations were erased on purpose: nothing of them stays on the page either. */
 function forgetLog(): void {
   resetAiReportDialog();
-  historyAsked.callOff();
-  latestTurnNodes = [];
-  latestTurnActionsBar = null;
-  logList.replaceChildren();
-  detailsByReply.clear();
-  wordlessEntries.clear();
-  entriesShown = 0;
-  lastDayKey = "";
-  historyLoaded = false;
+  logCtrl.resetLogState();
   if (logOpen) void loadHistory();
-}
-
-/** Called when a reply is over: what was said, what she did and what she answered become one entry. */
-function finishEntry(): void {
-  const started = entryInProgress;
-  entryInProgress = null;
-  if (!started) return;
-  const cautionText = caution.hidden ? null : (caution.textContent ?? "");
-  // A question still open when the reply ended was never settled, so it is no step.
-  const settled = steps.filter((step) => step.kind !== "asking");
-  const worth = worthLogging({
-    said: started.said,
-    reply: replyText,
-    steps: settled.length,
-    caution: cautionText,
-  });
-  const detail = started.replyId === undefined ? undefined : detailsByReply.get(started.replyId);
-  if (!worth && detail === undefined) return;
-  appendEntry({
-    at: started.at,
-    said: started.said,
-    ...(started.raw === undefined ? {} : { raw: started.raw }),
-    origin: started.origin,
-    reply: replyText,
-    steps: settled,
-    caution: cautionText,
-    isError: reply.classList.contains("is-error"),
-    replyId: started.replyId,
-    detail,
-    marked: started.marked,
-  });
-  liveIsLogged = true;
 }
 
 let resetAiReportDialog: () => void = () => undefined;
@@ -2172,127 +1471,8 @@ function renderBadges(): void {
   );
 }
 
-function webcamPauseMessage(reason: Exclude<WebcamPauseReason, null>): string {
-  switch (reason) {
-    case "hands-off":
-      return "Paused while Hands-Off is active (camera released).";
-    case "screen-locked":
-      return "Paused while the screen is locked or suspended (camera released).";
-    case "game-mode":
-      return "Paused during Game Mode (camera released).";
-    case "hidden":
-      return "Paused while the avatar window is hidden (camera released).";
-  }
-}
-
-function reportWebcamStatus(status: WebcamPresenceStatus): void {
-  const key = `${status.enabled}|${status.state}|${status.present}|${status.pauseReason ?? ""}|${status.detail}`;
-  if (key === lastReportedWebcamKey) return;
-  lastReportedWebcamKey = key;
-  bridge.reportWebcamStatus?.(status);
-}
-
-function effectiveWebcamPauseReason(): WebcamPauseReason {
-  if (senses?.handsOff) return "hands-off";
-  if (webcamPausedReason) return webcamPausedReason;
-  if (!stageVisible || docHidden) return "hidden";
-  return null;
-}
-
-function isCameraPipelineDesired(): boolean {
-  return webcamPresenceEnabled || hologramModeEnabled;
-}
-
 function syncWebcamPresence(): void {
-  if (stageUnloading) return;
-  const cameraDesired = isCameraPipelineDesired();
-  const pauseReason = effectiveWebcamPauseReason();
-  const shouldRun = cameraDesired && pauseReason === null;
-  if (!stage) {
-    if (cameraDesired) {
-      reportWebcamStatus({
-        enabled: true,
-        state: pauseReason ? "paused" : "unavailable",
-        detail: pauseReason ? webcamPauseMessage(pauseReason) : "3D stage is unavailable.",
-        present: false,
-        pauseReason,
-      });
-    } else if (lastReportedWebcamKey !== "") {
-      reportWebcamStatus({
-        enabled: false,
-        state: "off",
-        detail: "Off (RAM-only — zero frames written to disk or uploaded).",
-        present: false,
-        pauseReason: null,
-      });
-    }
-    return;
-  }
-
-  stage.setHologramModeEnabled(hologramModeEnabled && pauseReason === null);
-  if (
-    hologramModeEnabled &&
-    typeof Worker === "function" &&
-    typeof stage.getHologramWebcamDriver === "function" &&
-    typeof stage.attachHologramWebcamDriver === "function" &&
-    !stage.getHologramWebcamDriver()
-  ) {
-    stage.attachHologramWebcamDriver(ensureHologramWebcamDriver());
-  }
-  if (hologramWebcamDriver) {
-    void hologramWebcamDriver
-      .setGuardState({
-        handsOff: Boolean(senses?.handsOff),
-        gameMode: pauseReason === "game-mode",
-        screenLocked: pauseReason === "screen-locked",
-        hidden: !stageVisible || docHidden,
-        resourcePressure: webcamResourcePressure,
-      })
-      .catch(() => undefined);
-  }
-
-  if (shouldRun) {
-    if (!webcamActiveDesired) {
-      webcamActiveDesired = true;
-      void stage.setWebcamPresenceEnabled(true);
-    }
-    return;
-  }
-
-  const currentStageStatus = stage.getWebcamPresenceStatus();
-  const wasActive = webcamActiveDesired || currentStageStatus.state !== "off";
-  webcamActiveDesired = false;
-
-  if (cameraDesired && pauseReason !== null) {
-    const pauseDetail = webcamPauseMessage(pauseReason);
-    if (
-      wasActive ||
-      currentStageStatus.state !== "paused" ||
-      currentStageStatus.pauseReason !== pauseReason
-    ) {
-      void stage.setWebcamPresenceEnabled(false, { pauseReason, pauseDetail });
-    }
-    reportWebcamStatus({
-      enabled: true,
-      state: "paused",
-      detail: pauseDetail,
-      present: false,
-      pauseReason,
-    });
-  } else {
-    if (wasActive) {
-      void stage.setWebcamPresenceEnabled(false);
-    }
-    if (!cameraDesired && (wasActive || lastReportedWebcamKey !== "")) {
-      reportWebcamStatus({
-        enabled: false,
-        state: "off",
-        detail: "Off (RAM-only — zero frames written to disk or uploaded).",
-        present: false,
-        pauseReason: null,
-      });
-    }
-  }
+  webcamPresence.sync();
 }
 
 function onPresence(presence: Presence): void {
@@ -2687,303 +1867,55 @@ function onVoiceEvent(event: VoiceEvent): void {
   }
 }
 
-// ---------- hover mini-toolbar, status pill, and per-model framing ----------
-
-function syncFramingInputs(framing: ModelFraming): void {
-  framingRim.value = String(framing.rimLight);
-  framingOutline.value = String(framing.outlineThickness);
-}
-
-/** Her shoulders and arm reach on the canvas, so the app can plan where her hand goes. */
-function reportReachGeometry(): void {
-  const geometry = stage?.getReachGeometry?.();
-  if (geometry) bridge.reportReachGeometry?.(geometry);
-}
-
-let reachGeometryQueued = false;
-/** At most one report a frame, however fast the wheel, a slider, or a resize fires. */
-function queueReachGeometryReport(): void {
-  if (reachGeometryQueued) return;
-  reachGeometryQueued = true;
-  requestAnimationFrame(() => {
-    reachGeometryQueued = false;
-    reportReachGeometry();
-  });
-}
-// On the next frame, once the stage's own resize listener has resized its engine.
-windowBox.onSizeChange(() => queueReachGeometryReport());
-
-function scheduleFramingSave(framing: ModelFraming): void {
-  queueReachGeometryReport();
-  if (!loadedModelHash) return;
-  const targetHash = loadedModelHash;
-  if (framingSaveTimer !== null) window.clearTimeout(framingSaveTimer);
-  framingSaveTimer = window.setTimeout(() => {
-    framingSaveTimer = null;
-    bridge.saveModelFraming(targetHash, framing);
-  }, 350);
-}
-
-tbPtt.addEventListener("click", () => void toggleVoice());
-tbAvatarOnly.addEventListener("click", () => {
-  avatarOnly = !avatarOnly;
-  updateLayout();
-  updateStatusPill();
+const stageInteractions = wireStageInteractions({
+  bridge,
+  windowBox,
+  canvas,
+  canvas2d,
+  askForm,
+  askInput,
+  tbPtt,
+  tbAvatarOnly,
+  tbQuietTuck,
+  tbClickThrough,
+  tbHandsOff,
+  statusStop,
+  autoFrameBtn,
+  framingTuneToggle,
+  framingPopover,
+  framingRim,
+  framingOutline,
+  framingReset,
+  importModelBtn: element("import-model"),
+  getStage: () => stage,
+  getControlsIsland: () => controlsIsland,
+  getWindowMode: () => windowMode,
+  getClickThrough: () => clickThrough,
+  getSenses: () => senses,
+  getVoiceState: () => voiceState,
+  isLogOpen: () => logOpen,
+  isQuietMode: () => quietMode,
+  isAvatarOnly: () => avatarOnly,
+  setAvatarOnly: (on) => {
+    avatarOnly = on;
+  },
+  setQuietOneHour,
+  toggleVoice,
+  setVoice,
+  openAsk,
+  closeAsk,
+  updateLayout,
+  updateStatusPill,
+  getLoadedModelHash: () => loadedModelHash,
+  getLastSilhouettePassThrough: () => lastSilhouettePassThrough,
+  setLastSilhouettePassThrough: (val) => {
+    lastSilhouettePassThrough = val;
+  },
 });
-tbQuietTuck?.addEventListener("click", () => {
-  setQuietOneHour(!quietMode);
-});
-tbClickThrough.addEventListener("click", () => bridge.setClickThrough(!clickThrough));
-tbHandsOff.addEventListener("click", () => bridge.setHandsOff(!(senses?.handsOff ?? false)));
-statusStop.addEventListener("click", () => {
-  bridge.interrupt();
-  if (voiceState !== "off") void setVoice(false);
-});
-
-autoFrameBtn.addEventListener("click", () => {
-  if (!stage) return;
-  const reset = stage.autoFrame();
-  syncFramingInputs(reset);
-  scheduleFramingSave(reset);
-});
-framingReset.addEventListener("click", () => {
-  if (!stage) return;
-  const reset = stage.autoFrame();
-  syncFramingInputs(reset);
-  scheduleFramingSave(reset);
-});
-framingTuneToggle.addEventListener("click", () => {
-  const open = Boolean(framingPopover.hidden);
-  const emotePop = document.getElementById("emote-popover");
-  if (open && emotePop) emotePop.hidden = true;
-  framingPopover.hidden = !open;
-  document.body.dataset["framingOpen"] = String(open);
-  controlsIsland?.setPopoverPinned(open);
-  framingTuneToggle.setAttribute("aria-expanded", String(open));
-});
-framingRim.addEventListener("input", () => {
-  if (!stage) return;
-  const updated = stage.setFraming({ rimLight: Number(framingRim.value) });
-  scheduleFramingSave(updated);
-});
-framingOutline.addEventListener("input", () => {
-  if (!stage) return;
-  const updated = stage.setFraming({ outlineThickness: Number(framingOutline.value) });
-  scheduleFramingSave(updated);
-});
-
-// ---------- the character: tactile touch (head-pat/cheek/torso), drag pan & CPU silhouette ----------
-
-let stageDrag: {
-  x: number;
-  y: number;
-  moved: boolean;
-  region: "head" | "cheek" | "torso" | "none";
-  patTriggered: boolean;
-  shiftKey: boolean;
-} | null = null;
-let suppressNextStageClick = false;
-let lastCheekTapAt = 0;
-
-function activeStageCanvas(): HTMLCanvasElement {
-  return canvas2d && !canvas2d.hidden ? canvas2d : canvas;
-}
-
-function normalizedCanvasCoords(clientX: number, clientY: number): { nx: number; ny: number } {
-  const target = activeStageCanvas();
-  const rect = target.getBoundingClientRect();
-  const width = rect.width > 0 ? rect.width : target.clientWidth || 280;
-  const height = rect.height > 0 ? rect.height : target.clientHeight || 430;
-  return {
-    nx: Math.max(0, Math.min(1, (clientX - rect.left) / width)),
-    ny: Math.max(0, Math.min(1, (clientY - rect.top) / height)),
-  };
-}
-
-const INTERACTIVE_UI_IDS = [
-  "marks-panel",
-  "balloon",
-  "log",
-  "ask",
-  "controls-island",
-  "framing-popover",
-  "emote-popover",
-  "mission-hud-pill",
-  "status-pill",
-  "mic",
-  "log-toggle",
-  "grip",
-  "badges",
-  "coach-overlay",
-  "first-run",
-  "remote-inference-badge",
-] as const;
-
-function isPointOverInteractiveUi(clientX: number, clientY: number): boolean {
-  for (const id of INTERACTIVE_UI_IDS) {
-    const el = document.getElementById(id);
-    if (!el || el.hidden) continue;
-    if (
-      id === "controls-island" &&
-      el.dataset["dockVisible"] === "false" &&
-      document.body.dataset["framingOpen"] !== "true"
-    ) {
-      continue;
-    }
-    const rect = el.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) continue;
-    if (
-      clientX >= rect.left &&
-      clientX <= rect.right &&
-      clientY >= rect.top &&
-      clientY <= rect.bottom
-    ) {
-      return true;
-    }
-  }
-  return false;
-}
-
-function updateSilhouetteClickThrough(clientX: number, clientY: number): void {
-  if (typeof bridge.setSilhouettePassThrough !== "function") return;
-  const now = performance.now();
-  if (now - lastSilhouetteCheckAt < 33) return;
-  lastSilhouetteCheckAt = now;
-  // Keep silhouettePassThrough strictly silhouette/UI-only: main composes userLock & perchDodging
-  // independently so unlocking Click-Through Lock or finishing a perch dodge never leaves
-  // silhouettePassThrough latched true.
-  const decision = computeComposedIgnoreMouseEvents({
-    userLock: false,
-    perchDodging: false,
-    windowMode,
-    overInteractiveUi: isPointOverInteractiveUi(clientX, clientY),
-    overAvatarSilhouette: Boolean(stage?.hitTestSilhouette?.(clientX, clientY)),
-    hasModel: Boolean(stage?.hasModel),
-  });
-  if (decision.ignore !== lastSilhouettePassThrough) {
-    lastSilhouettePassThrough = decision.ignore;
-    bridge.setSilhouettePassThrough(decision.ignore);
-  }
-}
-
-const onStageWheel = (event: WheelEvent): void => {
-  if (!stage || !stage.hasModel) return;
-  event.preventDefault();
-  const scale = computeWheelZoom(stage.getFraming().scale, event.deltaY);
-  const updated = stage.setFraming({ scale });
-  scheduleFramingSave(updated);
-};
-
-const onStagePointerDown = (event: PointerEvent): void => {
-  if (event.button !== 0 || !stage?.hasModel) return;
-  const { nx, ny } = normalizedCanvasCoords(event.clientX, event.clientY);
-  const region =
-    typeof stage.handlePointerDown === "function"
-      ? stage.handlePointerDown(nx, ny, event.timeStamp || performance.now())
-      : "torso";
-  stageDrag = {
-    x: event.clientX,
-    y: event.clientY,
-    moved: false,
-    region,
-    patTriggered: false,
-    shiftKey: event.shiftKey,
-  };
-};
-
-canvas.addEventListener("wheel", onStageWheel, { passive: false });
-canvas.addEventListener("pointerdown", onStagePointerDown);
-canvas2d?.addEventListener("wheel", onStageWheel, { passive: false });
-canvas2d?.addEventListener("pointerdown", onStagePointerDown);
-
-window.addEventListener("pointermove", (event) => {
-  const box = windowBox.box();
-  const gx = ((event.clientX - box.x) / Math.max(1, box.width)) * 2 - 1;
-  const gy = ((event.clientY - box.y) / Math.max(1, box.height)) * 2 - 1;
-  stage?.lookAt(gx, gy);
-  stage?.setDesktopCursorDirection?.(gx, -gy);
-  updateSilhouetteClickThrough(event.clientX, event.clientY);
-  if (!stageDrag || !stage) return;
-
-  // Horizontal head-rub triggers tactile head-pat + 照れ blush + chime (never pans or opens chat).
-  if (stageDrag.region === "head" && !stageDrag.shiftKey) {
-    const { nx, ny } = normalizedCanvasCoords(event.clientX, event.clientY);
-    const reaction = stage.handlePointerMove?.(nx, ny, event.timeStamp || performance.now());
-    if (reaction?.kind === "head-pat") {
-      stageDrag.patTriggered = true;
-      suppressNextStageClick = true;
-    }
-    return;
-  }
-
-  const dx = event.clientX - stageDrag.x;
-  const dy = event.clientY - stageDrag.y;
-  if (!stageDrag.moved && Math.hypot(dx, dy) < 5) return;
-  stageDrag.moved = true;
-  suppressNextStageClick = true;
-  stageDrag.x = event.clientX;
-  stageDrag.y = event.clientY;
-  const cur = stage.getFraming();
-  const panned = computeDragPan(
-    { offsetX: cur.offsetX, offsetY: cur.offsetY },
-    dx,
-    dy,
-    activeStageCanvas().clientHeight || 430,
-    cur.scale,
-  );
-  stage.setFraming(panned);
-});
-
-const finishStageDrag = (event?: PointerEvent): void => {
-  if (!stageDrag) return;
-  const drag = stageDrag;
-  stageDrag = null;
-  if (drag.moved && stage) {
-    scheduleFramingSave(stage.getFraming());
-    return;
-  }
-  if (!stage || !event) return;
-  const now = event.timeStamp || performance.now();
-  const { nx, ny } = normalizedCanvasCoords(event.clientX, event.clientY);
-  if (drag.patTriggered) {
-    stage.handlePointerUp?.(nx, ny, now);
-    suppressNextStageClick = true;
-    return;
-  }
-  if (drag.region === "cheek") {
-    stage.handlePointerUp?.(nx, ny, now);
-    if (now - lastCheekTapAt <= 420) {
-      lastCheekTapAt = 0;
-      stage.triggerPlayfulCheekReaction?.();
-    } else {
-      lastCheekTapAt = now;
-    }
-    suppressNextStageClick = true;
-    return;
-  }
-  if (drag.region === "head") {
-    const reaction = stage.handlePointerUp?.(nx, ny, now);
-    if (reaction) suppressNextStageClick = true;
-  }
-};
-window.addEventListener("pointerup", finishStageDrag);
-window.addEventListener("pointercancel", () => finishStageDrag());
-
-const onStageClick = (): void => {
-  if (suppressNextStageClick) {
-    suppressNextStageClick = false;
-    return;
-  }
-  if (quietMode) setQuietOneHour(false);
-  if (logOpen) askInput.focus();
-  else if (askForm.hidden) openAsk();
-  else closeAsk();
-};
-canvas.addEventListener("click", onStageClick);
-canvas2d?.addEventListener("click", onStageClick);
-document.documentElement.addEventListener("pointerleave", () => stage?.lookAt(0, 0));
-
-element("import-model").addEventListener("click", () => bridge.importModel());
+const syncFramingInputs = (framing: ModelFraming): void =>
+  stageInteractions.syncFramingInputs(framing);
+const reportReachGeometry = (): void => stageInteractions.reportReachGeometry();
+const wireEmotePopover = (): void => stageInteractions.wireEmotePopover();
 
 // ---------- start-up ----------
 
@@ -3108,107 +2040,6 @@ async function applyState(state: AppState): Promise<void> {
     bridge.reportModelError(message);
     standIn.hidden = false;
     setReply(`The character model could not be shown: ${message}`, true);
-  }
-}
-
-function decodeBase64Bytes(b64: string): Uint8Array {
-  const binary = atob(b64);
-  const out = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i += 1) {
-    out[i] = binary.charCodeAt(i);
-  }
-  return out;
-}
-
-function wireEmotePopover(): void {
-  const toggleBtn = document.getElementById("emote-popover-toggle");
-  const popover = document.getElementById("emote-popover");
-  const idleSelect = document.getElementById("emote-idle-preset") as HTMLSelectElement | null;
-  const grid = document.getElementById("emote-grid");
-  const loadClipBtn = document.getElementById("emote-load-clip") as HTMLButtonElement | null;
-  const stopClipBtn = document.getElementById("emote-stop-clip") as HTMLButtonElement | null;
-  const loopClipBox = document.getElementById("emote-loop-clip") as HTMLInputElement | null;
-  const statusEl = document.getElementById("emote-status");
-  if (!toggleBtn || !popover || !grid) return;
-
-  toggleBtn.addEventListener("click", () => {
-    const opening = Boolean(popover.hidden);
-    const framingPop = document.getElementById("framing-popover");
-    if (opening && framingPop) framingPop.hidden = true;
-    popover.hidden = !opening;
-    document.body.dataset["framingOpen"] = String(opening);
-    controlsIsland?.setPopoverPinned(opening);
-    toggleBtn.setAttribute("aria-expanded", String(opening));
-  });
-
-  if (idleSelect) {
-    idleSelect.addEventListener("change", () => {
-      const preset = idleSelect.value as IdleLoopPreset;
-      stage?.setIdleLoopPreset(preset);
-      if (statusEl) statusEl.textContent = `Idle loop: ${idleSelect.selectedOptions[0]?.textContent ?? preset}`;
-    });
-  }
-
-  const pack = BUILT_IN_EMOTE_PACKS[0];
-  if (pack) {
-    grid.replaceChildren(
-      ...pack.emotes.map((emote) => {
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = "emote-btn";
-        btn.textContent = emote.label;
-        btn.addEventListener("click", () => {
-          stage?.playEmote(emote);
-          if (statusEl) statusEl.textContent = `Playing emote: ${emote.label}`;
-        });
-        return btn;
-      }),
-    );
-  }
-
-  if (loadClipBtn) {
-    loadClipBtn.addEventListener("click", () => {
-      loadClipBtn.disabled = true;
-      if (statusEl) statusEl.textContent = "Choose a .vrma (VRM) or .vmd (MMD) motion clip…";
-      void bridge
-        .pickMotionClip()
-        .then(async (picked) => {
-          if (!picked.ok) {
-            if (statusEl) statusEl.textContent = picked.canceled ? "" : (picked.error ?? "Could not open clip.");
-            return;
-          }
-          if (!stage) {
-            if (statusEl) statusEl.textContent = "3D stage is not active.";
-            return;
-          }
-          const bytes = decodeBase64Bytes(picked.bytesBase64);
-          const result = await stage.playMotionBytes(bytes, {
-            name: picked.name,
-            format: picked.format,
-            loop: loopClipBox?.checked === true,
-          });
-          if (result.ok) {
-            if (stopClipBtn) stopClipBtn.hidden = false;
-            if (statusEl) statusEl.textContent = `Playing ${result.kind.toUpperCase()}: ${result.name}`;
-          } else if (statusEl) {
-            statusEl.textContent = result.reason;
-          }
-        })
-        .catch((error: unknown) => {
-          if (statusEl) statusEl.textContent = error instanceof Error ? error.message : String(error);
-        })
-        .finally(() => {
-          loadClipBtn.disabled = false;
-        });
-    });
-  }
-
-  if (stopClipBtn) {
-    stopClipBtn.addEventListener("click", () => {
-      stage?.stopMotionClip();
-      stopClipBtn.hidden = true;
-      if (statusEl) statusEl.textContent = "Returned to idle loop.";
-    });
   }
 }
 
@@ -3374,227 +2205,61 @@ async function start(): Promise<void> {
     stage?.setWorkPresence?.(msg);
     onWorkPresenceCue(msg);
   });
-  let pendingPerchTelemetry: PerchTelemetry | null = null;
-  bridge.onPerchTelemetry?.((telemetry) => {
-    pendingPerchTelemetry = telemetry;
-    stage?.setPerchTelemetry(telemetry);
-  });
-  let pendingSubtitlesTelemetry: LiveSubtitlesTelemetry | null = null;
-  bridge.onSubtitlesTelemetry?.((telemetry) => {
-    pendingSubtitlesTelemetry = telemetry;
-    liveSubtitlesActive = telemetry.enabled === true;
-    syncControlsIsland();
-    stage?.setSubtitlesTelemetry(telemetry);
-  });
-  let pendingTacticalTelemetry: TacticalOfficerStatus | null = null;
-  bridge.onTacticalTelemetry?.((status) => {
-    pendingTacticalTelemetry = status;
-    stage?.setTacticalTelemetry(status);
-  });
-  let pendingWindowsAgentTelemetry: WindowsAgentPlatformStatus | null = null;
-  bridge.onWindowsAgentTelemetry?.((status) => {
-    pendingWindowsAgentTelemetry = status;
-    stage?.setWindowsAgentTelemetry(status);
-  });
-  let pendingPluginSandboxTelemetry: PluginSandboxPlatformSummary | null = null;
-  bridge.onPluginSandboxTelemetry?.((status) => {
-    pendingPluginSandboxTelemetry = status;
-    stage?.setPluginSandboxTelemetry(status);
-  });
-  let pendingCustomBrainTelemetry: CustomBrainDebugTelemetry | null = null;
-  bridge.onCustomBrainTelemetry?.((status) => {
-    pendingCustomBrainTelemetry = status;
-    stage?.setCustomBrainTelemetry(status);
-  });
   const phase1Bridge = bridge as AichanBridge & Phase1StageBridgeHooks;
-  const pendingPhase1: {
-    hologramShader?: { enabled: boolean; options?: CortanaHologramOptions };
-    focusCompany?: boolean;
-    musicReactive?: boolean;
-    stageYield2D?: boolean;
-    stageSuspended?: boolean;
-    companionState?: Partial<StageCompanionStateEnums>;
-    missionPropActive?: boolean;
-    sharedAttentionGaze?: SharedAttentionGazeSignal | null;
-    stageEmbodiment?: RendererStageEmbodimentConfig;
-  } = {};
-  phase1Bridge.onCompanionStateEnums?.((state) => {
-    pendingPhase1.companionState = state;
-    stage?.setCompanionStateEnums?.(state);
-  });
-  phase1Bridge.onPeripheralCue?.((cue) => {
-    if (senses?.handsOff || asleep) return;
-    stage?.applyPeripheralCue?.(cue);
-  });
-  phase1Bridge.onSharedAttentionGaze?.((signal) => {
-    pendingPhase1.sharedAttentionGaze = signal;
-    stage?.setSharedAttentionGaze?.(signal);
-  });
-  phase1Bridge.onStageEmbodimentConfig?.((cfg) => {
-    pendingPhase1.stageEmbodiment = cfg;
-    stage?.setOculesicsGazeEnabled?.(cfg.oculesicsGaze);
-    stage?.configureNeuralFaceGesture?.({
-      userOptIn: cfg.neuralFaceGesture,
-      faceEnabled: cfg.neuralFaceGesture,
-      gestureEnabled: cfg.neuralFaceGesture,
-      ...(typeof cfg.gpuVramGb === "number" ? { totalVramGb: cfg.gpuVramGb } : {}),
-      ...(cfg.gpuFreeVramGb !== undefined ? { freeVramGb: cfg.gpuFreeVramGb } : {}),
-      ...(cfg.gpuName !== undefined ? { gpuName: cfg.gpuName } : {}),
-      ...(cfg.audio2FaceEndpointUrl !== undefined
-        ? { audio2FaceEndpointUrl: cfg.audio2FaceEndpointUrl }
-        : {}),
-      ...(cfg.gestureEndpointUrl !== undefined
-        ? { gestureEndpointUrl: cfg.gestureEndpointUrl }
-        : {}),
-    });
-  });
-  const missionRoot = document.getElementById("mission-hud-pill");
-  const missionToggle = document.getElementById("mission-hud-toggle") as HTMLButtonElement | null;
-  const missionStep = document.getElementById("mission-hud-step");
-  const missionControls = document.getElementById("mission-hud-controls");
-  const missionPause = document.getElementById("mission-hud-pause") as HTMLButtonElement | null;
-  const missionCancel = document.getElementById("mission-hud-cancel") as HTMLButtonElement | null;
-  if (missionRoot && missionToggle && missionStep && missionControls && missionPause && missionCancel) {
-    missionHud = createMissionHudController(
-      {
-        root: missionRoot,
-        toggleBtn: missionToggle,
-        stepLabel: missionStep,
-        controlsWrap: missionControls,
-        pauseResumeBtn: missionPause,
-        cancelBtn: missionCancel,
-      },
-      {
-        onAction: (action, missionId) => {
-          if (typeof phase1Bridge.missionAction === "function") {
-            return phase1Bridge.missionAction(action, missionId);
-          }
-          if (action === "cancel") bridge.interrupt();
-        },
-        onMissionPropChange: (active) => {
-          pendingPhase1.missionPropActive = active;
-          stage?.setMissionPropActive?.(active);
-        },
-      },
-    );
-    phase1Bridge.onMissionUpdate?.((update) => {
-      missionHud?.update(update);
-    });
-  }
-  const liveUndoContainer = document.getElementById("live-undo-chips");
-  if (liveUndoContainer) {
-    liveUndoChips = createLiveUndoChipsController(liveUndoContainer, {
-      onUndo: async (snapshotId) => {
-        if (typeof phase1Bridge.undoSnapshot === "function") {
-          return phase1Bridge.undoSnapshot(snapshotId);
-        }
-        return { ok: false, message: "Undo bridge unavailable." };
-      },
-      onChange: (count) => {
-        syncLiveFooterVisibility();
-        if (count > 0) showBalloon();
-      },
-    });
-    phase1Bridge.onSnapshotCaptured?.((event) => {
-      liveUndoChips?.pushSnapshot(event);
-    });
-  }
-  const grantRevokeBtn = document.getElementById("status-grant-revoke") as HTMLButtonElement | null;
-  if (grantRevokeBtn) {
-    grantShield = createStatusPillGrantShield(grantRevokeBtn, {
-      onRevokeAll: async () => {
-        if (typeof phase1Bridge.revokeAllGrants === "function") {
-          return phase1Bridge.revokeAllGrants();
-        }
-        return { ok: true, activeCount: 0 };
-      },
-    });
-    phase1Bridge.onGrantsChanged?.((payload) => {
-      grantShield?.setActiveCount(payload.activeCount);
-    });
-  }
-  phase1Bridge.onDesktopCursorDirection?.((dir) => {
-    stage?.setDesktopCursorDirection?.(dir.dx, dir.dy);
-  });
-  phase1Bridge.onMusicSpectrum?.((bins) => {
-    stage?.feedMusicSpectrum?.(bins);
-  });
-  phase1Bridge.onMusicReactiveEnabled?.((enabled) => {
-    pendingPhase1.musicReactive = enabled;
-    stage?.setMusicReactiveEnabled?.(enabled);
-  });
-  phase1Bridge.onFocusCompanyMode?.((active) => {
-    pendingPhase1.focusCompany = active;
-    stage?.setFocusCompanyMode?.(active);
-  });
-  phase1Bridge.onHologramShader?.((cfg) => {
-    pendingPhase1.hologramShader = cfg;
-    hologramShaderEnabled = cfg.enabled === true;
-    syncControlsIsland();
-    stage?.setHologramShader?.(cfg.enabled, cfg.options);
+  const stageHudBinder = wireStageTelemetryAndHud({
+    bridge,
+    voice,
+    webcamPresence,
+    getStage: () => stage,
+    getSenses: () => senses,
+    isAsleep: () => asleep,
+    getAsleepFor: () => asleepFor,
+    getWebcamPausedReason: () => webcamPausedReason,
+    getClickThrough: () => clickThrough,
+    getHologramShaderEnabled: () => hologramShaderEnabled,
+    setHologramShaderEnabled: (on) => {
+      hologramShaderEnabled = on;
+    },
+    getStageLightingMood: () => stageLightingMood,
+    setStageLightingMood: (mood) => {
+      stageLightingMood = mood;
+    },
+    getLiveSubtitlesActive: () => liveSubtitlesActive,
+    setLiveSubtitlesActive: (on) => {
+      liveSubtitlesActive = on;
+    },
+    getStageYieldedTo2D: () => stageYieldedTo2D,
+    setStageYieldedTo2D: (on) => {
+      stageYieldedTo2D = on;
+    },
+    getStageSuspended: () => stageSuspended,
+    setStageSuspended: (on) => {
+      stageSuspended = on;
+    },
+    setWebcamResourcePressure: (on) => {
+      webcamResourcePressure = on;
+    },
+    setControlsIsland: (ctrl) => {
+      controlsIsland = ctrl;
+    },
+    setMissionHud: () => undefined,
+    setLiveUndoChips: (ctrl) => {
+      liveUndoChips = ctrl;
+    },
+    setGrantShield: (ctrl) => {
+      grantShield = ctrl;
+    },
+    syncControlsIsland,
+    syncLiveFooterVisibility,
+    showBalloon,
   });
   phase1Bridge.onStageYield2D?.((req) => {
-    pendingPhase1.stageYield2D = req.yield;
-    stageYieldedTo2D = req.yield === true;
-    webcamResourcePressure = req.yield === true;
-    syncControlsIsland();
-    stage?.setWebcamResourcePressure?.(webcamResourcePressure);
+    stageHudBinder.onStageYield2D(req);
     if (req.yield) {
       void stage?.yieldGpuTo2D?.(getBundledYield2DOptions());
     } else {
       stage?.restoreGpuFrom2D?.();
     }
-  });
-  phase1Bridge.onStageSuspend?.((suspended) => {
-    pendingPhase1.stageSuspended = suspended;
-    stageSuspended = suspended === true;
-    syncControlsIsland();
-    stage?.suspendRender?.(suspended);
-  });
-  const controlsIslandEl = document.getElementById("controls-island");
-  if (controlsIslandEl) {
-    controlsIsland = mountControlsIslandQuickPills(controlsIslandEl, {
-      initialState: {
-        hologramShader: hologramShaderEnabled,
-        lightingMood: stageLightingMood,
-        liveSubtitles: liveSubtitlesActive,
-        clickThrough,
-        antiCheatActive: webcamPausedReason === "game-mode" || (asleep && asleepFor !== null),
-        yieldedTo2D: stageYieldedTo2D,
-        suspended: stageSuspended,
-        handsOff: senses?.handsOff === true,
-      },
-      onToggleHologramShader: (enabled) => {
-        hologramShaderEnabled = enabled;
-        stage?.setHologramShader?.(enabled);
-        phase1Bridge.setHologramShaderEnabled?.(enabled);
-      },
-      onChangeLightingMood: (mood) => {
-        stageLightingMood = mood;
-        document.body.dataset["lightingMood"] = mood;
-        stage?.setLightingMood?.(mood);
-      },
-      onToggleLiveSubtitles: (enabled) => {
-        liveSubtitlesActive = enabled;
-        if (typeof phase1Bridge.setLiveSubtitlesEnabled === "function") {
-          phase1Bridge.setLiveSubtitlesEnabled(enabled);
-        } else {
-          bridge.openSettings();
-        }
-      },
-    });
-  }
-  bridge.onMicDevicePreference?.((pref) => {
-    void voice.selectMicDevice(pref).catch(() => undefined);
-  });
-  document.getElementById("coach-prev")?.addEventListener("click", () => {
-    bridge.coachAction("prev");
-  });
-  document.getElementById("coach-next")?.addEventListener("click", () => {
-    bridge.coachAction("next");
-  });
-  document.getElementById("coach-stop")?.addEventListener("click", () => {
-    bridge.coachAction("stop");
   });
   wireCoachPracticeButtons((action, pick) => bridge.coachPractice(action, pick));
   wireEmotePopover();
@@ -3607,113 +2272,7 @@ async function start(): Promise<void> {
   standIn.hidden = false;
   try {
     stage = await Stage.create(canvas, { canvas2d });
-    stage.setAudioClock?.(() => voice.currentAudioTime());
-    stage.onReachReady?.((targetId) => bridge.reportWorkPresenceReady?.(targetId));
-    const requestNeuralLoopback = window.aichan.requestNeuralLoopback;
-    if (typeof requestNeuralLoopback === "function") {
-      stage.setNeuralLoopbackBridge?.((kind, bodyJson) => requestNeuralLoopback(kind, bodyJson));
-    }
-    if (pendingPerchTelemetry) {
-      stage.setPerchTelemetry(pendingPerchTelemetry);
-    }
-    if (pendingSubtitlesTelemetry) {
-      stage.setSubtitlesTelemetry(pendingSubtitlesTelemetry);
-    }
-    if (pendingTacticalTelemetry) {
-      stage.setTacticalTelemetry(pendingTacticalTelemetry);
-    }
-    if (pendingWindowsAgentTelemetry) {
-      stage.setWindowsAgentTelemetry(pendingWindowsAgentTelemetry);
-    }
-    if (pendingPluginSandboxTelemetry) {
-      stage.setPluginSandboxTelemetry(pendingPluginSandboxTelemetry);
-    }
-    if (pendingCustomBrainTelemetry) {
-      stage.setCustomBrainTelemetry(pendingCustomBrainTelemetry);
-    }
-    if (pendingPhase1.musicReactive !== undefined) {
-      stage.setMusicReactiveEnabled?.(pendingPhase1.musicReactive);
-    }
-    if (pendingPhase1.focusCompany !== undefined) {
-      stage.setFocusCompanyMode?.(pendingPhase1.focusCompany);
-    }
-    if (pendingPhase1.hologramShader !== undefined) {
-      stage.setHologramShader?.(
-        pendingPhase1.hologramShader.enabled,
-        pendingPhase1.hologramShader.options,
-      );
-    }
-    if (stageLightingMood !== "studio") {
-      stage.setLightingMood?.(stageLightingMood);
-    }
-    if (pendingPhase1.stageYield2D === true) {
-      stage.setWebcamResourcePressure?.(true);
-      void stage.yieldGpuTo2D?.(getBundledYield2DOptions());
-    }
-    if (pendingPhase1.stageSuspended !== undefined) {
-      stage.suspendRender?.(pendingPhase1.stageSuspended);
-    }
-    if (pendingPhase1.companionState !== undefined) {
-      stage.setCompanionStateEnums?.(pendingPhase1.companionState);
-    }
-    if (pendingPhase1.missionPropActive !== undefined) {
-      stage.setMissionPropActive?.(pendingPhase1.missionPropActive);
-    }
-    if (pendingPhase1.stageEmbodiment !== undefined) {
-      stage.setOculesicsGazeEnabled?.(pendingPhase1.stageEmbodiment.oculesicsGaze);
-      stage.configureNeuralFaceGesture?.({
-        userOptIn: pendingPhase1.stageEmbodiment.neuralFaceGesture,
-        faceEnabled: pendingPhase1.stageEmbodiment.neuralFaceGesture,
-        gestureEnabled: pendingPhase1.stageEmbodiment.neuralFaceGesture,
-        ...(typeof pendingPhase1.stageEmbodiment.gpuVramGb === "number"
-          ? { totalVramGb: pendingPhase1.stageEmbodiment.gpuVramGb }
-          : {}),
-        ...(pendingPhase1.stageEmbodiment.gpuFreeVramGb !== undefined
-          ? { freeVramGb: pendingPhase1.stageEmbodiment.gpuFreeVramGb }
-          : {}),
-        ...(pendingPhase1.stageEmbodiment.gpuName !== undefined
-          ? { gpuName: pendingPhase1.stageEmbodiment.gpuName }
-          : {}),
-        ...(pendingPhase1.stageEmbodiment.audio2FaceEndpointUrl !== undefined
-          ? { audio2FaceEndpointUrl: pendingPhase1.stageEmbodiment.audio2FaceEndpointUrl }
-          : {}),
-        ...(pendingPhase1.stageEmbodiment.gestureEndpointUrl !== undefined
-          ? { gestureEndpointUrl: pendingPhase1.stageEmbodiment.gestureEndpointUrl }
-          : {}),
-      });
-    }
-    if (pendingPhase1.sharedAttentionGaze !== undefined) {
-      stage.setSharedAttentionGaze?.(pendingPhase1.sharedAttentionGaze);
-    }
-    if (senses?.handsOff) {
-      stage.setHandsOff?.(true);
-    }
-    stage.onWebcamStatusChange((status) => {
-      const pauseReason = effectiveWebcamPauseReason();
-      if (isCameraPipelineDesired() && pauseReason !== null && status.state === "off") {
-        reportWebcamStatus({
-          enabled: true,
-          state: "paused",
-          detail: webcamPauseMessage(pauseReason),
-          present: false,
-          pauseReason,
-        });
-        return;
-      }
-      reportWebcamStatus(status);
-    });
-    stage.onNeuralTelemetryChange?.((telemetry) => {
-      window.aichan.reportNeuralTelemetry?.(telemetry);
-    });
-    if (typeof stage.getNeuralAnimationTelemetry === "function") {
-      window.aichan.reportNeuralTelemetry?.(stage.getNeuralAnimationTelemetry());
-    }
-    stage.setOnMotionClipEnded(() => {
-      const stopClipBtn = document.getElementById("emote-stop-clip") as HTMLButtonElement | null;
-      const statusEl = document.getElementById("emote-status");
-      if (stopClipBtn) stopClipBtn.hidden = true;
-      if (statusEl) statusEl.textContent = "Clip finished — returned to idle loop.";
-    });
+    stageHudBinder.applyPendingToStage(stage);
   } catch (error) {
     console.error(error);
     bridge.reportModelError(error instanceof Error ? error.message : String(error));
@@ -3722,10 +2281,7 @@ async function start(): Promise<void> {
   const disposeStageOnUnload = (): void => {
     if (stageUnloading) return;
     stageUnloading = true;
-    webcamActiveDesired = false;
-    const closingDriver = hologramWebcamDriver;
-    hologramWebcamDriver = null;
-    void closingDriver?.dispose().catch(() => undefined);
+    webcamPresence.disposeDriver();
     const closing = stage;
     stage = null;
     closing?.attachHologramWebcamDriver?.(null);
@@ -3752,30 +2308,6 @@ async function start(): Promise<void> {
   if (state.showNotice) setReply(state.notice);
   updateLayout();
   if (state.autoListen) void setVoice(true);
-}
-
-/** Adds one-click Copy buttons to fenced code blocks without altering renderMarkdown(). */
-function enhanceCodeBlocks(container: HTMLElement, onCopy: (code: string) => void): void {
-  for (const pre of container.querySelectorAll("pre")) {
-    const code = pre.querySelector("code");
-    if (!code || pre.parentElement?.classList.contains("code-block-wrap")) continue;
-    const wrap = document.createElement("div");
-    wrap.className = "code-block-wrap";
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = "code-copy-btn";
-    btn.textContent = "Copy";
-    btn.setAttribute("aria-label", "Copy code block");
-    btn.addEventListener("click", () => {
-      onCopy(code.textContent ?? "");
-      btn.textContent = "Copied";
-      window.setTimeout(() => {
-        btn.textContent = "Copy";
-      }, 1400);
-    });
-    pre.parentNode?.insertBefore(wrap, pre);
-    wrap.append(pre, btn);
-  }
 }
 
 window.aichanDebug = () => stage?.debugSnapshot() ?? null;
