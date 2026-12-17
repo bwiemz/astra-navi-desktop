@@ -291,6 +291,20 @@ export function parseReportedContextLimit(error: unknown): number | null {
   return Number.isFinite(parsed) && parsed >= 1_024 ? parsed : null;
 }
 
+/**
+ * Conservative char-per-token divisors calibrated against live Qwen3.5-9B BPE on unified main:
+ * - Wire messages (system + user/assistant/tool text): keep conservative `3.5` chars/token so
+ *   prose, CJK turns, and Stage 0 folding thresholds remain strictly conservative.
+ * - Repetitive OpenAI JSON tool schemas (`JSON.stringify(tools)`): `3.8` ASCII chars/token
+ *   (`1.6` for non-ASCII descriptions). Combined with `3.5` on `system` (`14,213` chars -> `4,061`
+ *   est vs `3,516` real BPE), `system + 45 tools` (`31,224` JSON chars) estimates `12,278` tokens
+ *   vs `~12,127` real BPE (`+151` conservative safety buffer) while leaving `~829` tokens of
+ *   headroom under 16K `targetInput = 13,107` so full-tool follow-through retries never drop Turn 0.
+ */
+const MESSAGE_CHARS_PER_TOKEN = 3.5;
+const TOOL_SCHEMA_ASCII_CHARS_PER_TOKEN = 3.8;
+const TOOL_SCHEMA_NON_ASCII_CHARS_PER_TOKEN = 1.6;
+
 function wireContentChars(content: WireContextMessage["content"]): number {
   if (typeof content === "string") return content.length;
   if (!Array.isArray(content)) return 0;
@@ -301,7 +315,7 @@ function wireContentChars(content: WireContextMessage["content"]): number {
       if (typeof rec["text"] === "string") {
         total += rec["text"].length;
       } else if (rec["type"] === "image_url") {
-        // Conservative image patch token reservation (~1,024 chars ≈ 340 tokens).
+        // Conservative image patch token reservation (~1,024 chars ≈ 293 tokens).
         total += 1_024;
       } else if (rec["type"] === "input_audio") {
         total += 1_536;
@@ -311,30 +325,42 @@ function wireContentChars(content: WireContextMessage["content"]): number {
   return total;
 }
 
+function estimateToolSchemaTokens(tools: readonly unknown[]): number {
+  if (tools.length === 0) return 0;
+  const serialized = JSON.stringify(tools);
+  let ascii = 0;
+  let nonAscii = 0;
+  for (let i = 0; i < serialized.length; i += 1) {
+    if (serialized.charCodeAt(i) <= 0x7f) ascii += 1;
+    else nonAscii += 1;
+  }
+  return (
+    ascii / TOOL_SCHEMA_ASCII_CHARS_PER_TOKEN +
+    nonAscii / TOOL_SCHEMA_NON_ASCII_CHARS_PER_TOKEN
+  );
+}
+
 /**
- * Conservative token estimate for wire messages plus offered tool JSON schemas
- * (calibrated against Qwen/Gemma BPE ~3.74 chars/token on system + 42 hardened tool schemas,
- * keeping a conservative 3.5 chars/token divisor so 16K full-tool follow-through retries do
- * not spuriously drop Turn 0 while still triggering fit/folding before real overflows).
+ * Conservative token estimate for wire messages plus offered tool JSON schemas.
+ * Keeps `messages` at `3.5` chars/token while using a dedicated calibrated divisor (`3.8` ASCII,
+ * `1.6` non-ASCII) for `JSON.stringify(tools)` so 16K full-tool (`45+`-tool) follow-through
+ * retries do not spuriously drop Turn 0 while genuine overflows still trigger fit/folding early.
  */
 export function estimateWireTokens(
   messages: readonly WireContextMessage[],
   tools: readonly unknown[] = [],
 ): number {
-  let chars = 0;
+  let msgChars = 0;
   for (const msg of messages) {
-    chars += 16 + wireContentChars(msg.content);
-    if (typeof msg.reasoning_content === "string") chars += msg.reasoning_content.length;
+    msgChars += 16 + wireContentChars(msg.content);
+    if (typeof msg.reasoning_content === "string") msgChars += msg.reasoning_content.length;
     if (Array.isArray(msg.tool_calls)) {
       for (const tc of msg.tool_calls) {
-        chars += (tc.function?.name?.length ?? 0) + (tc.function?.arguments?.length ?? 0) + 24;
+        msgChars += (tc.function?.name?.length ?? 0) + (tc.function?.arguments?.length ?? 0) + 24;
       }
     }
   }
-  if (tools.length > 0) {
-    chars += JSON.stringify(tools).length;
-  }
-  return Math.ceil(chars / 3.5);
+  return Math.ceil(msgChars / MESSAGE_CHARS_PER_TOKEN + estimateToolSchemaTokens(tools));
 }
 
 /**
@@ -452,8 +478,9 @@ export function fitWireMessagesToContext<T extends WireContextMessage>(
 
   // 2. Drop oldest complete non-system turn groups (never dropping the active turn, and never
   // dropping a sole short earlier turn when doing so yields negligible savings over the
-  // compaction notice itself — e.g. a full-tool follow-through retry near the schema floor).
-  const COMPACTION_NOTICE_FLOOR_TOKENS = 92;
+  // compaction notice itself — e.g. a full-tool follow-through retry near the schema floor,
+  // including a single Turn 0 with `[ship's clock]`/`[form]` or one short tool call on 16K+).
+  const COMPACTION_NOTICE_FLOOR_TOKENS = budget >= 8_192 ? 220 : 92;
   while (!fits()) {
     const curLastUser = lastUserIdx();
     if (curLastUser <= first) break;
