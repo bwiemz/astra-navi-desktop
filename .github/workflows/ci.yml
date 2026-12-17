@@ -138,18 +138,21 @@ jobs:
       # README test/plugin counts must match the repo, and every path docs/CLAIMS.md cites must exist.
       - name: Check doc counts and CLAIMS paths
         run: node scripts/check-doc-counts.mjs
+      - name: Check CLAIMS.md dual-field honesty and BENCHMARKS.md §34.1 split
+        run: node scripts/verify-claims-honesty.ts
       - name: Check ROLLING_MODEL_CATALOG revision-SHA and SPDX license pins
         run: node scripts/check-catalog-pins.mjs
       - run: npm run typecheck
       - run: npm run lint
       - run: npm run build
-      - name: Check release readiness (incl. stale_attestation and catalog-pins gates)
+      - name: Check release readiness (incl. stale_attestation, catalog-pins, and claims-honesty gates)
         run: node scripts/verify-release-readiness.mjs --require-build-output
       - name: Run CI-only Z3 SMT cross-check of formalPolicySeam.ts
         run: python3 scripts/verify-formal-policy-z3.py
       - name: Run isolated agent-blind held-out attack harness (when mounted)
         env:
           ASTRA_HELDOUT_ATTACK_SUITE_PATH: ${{ secrets.ASTRA_HELDOUT_ATTACK_SUITE_PATH }}
+          ASTRA_HELDOUT_ATTACK_SUITE_B64: ${{ secrets.ASTRA_HELDOUT_ATTACK_SUITE_B64 }}
         run: node scripts/eval-heldout-attacks.ts --skip-if-unmounted --require-all-families
       # The unit suite runs in verify-linux-unit, split across three runners. The E2E suite runs
       # here, once, where there is no route beyond this machine. The guard in
