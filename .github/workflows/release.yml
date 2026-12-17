@@ -726,29 +726,41 @@ jobs:
             export APPLE_API_KEY="${api_key_file}"
           fi
 
-          # Sign native darwin-hands helper with Developer ID + Hardened Runtime before bundling.
-          if [[ -n "${MAC_SIGN_IDENTITY}" ]]; then
-            umask 077
-            printf '%s' "${CSC_LINK}" | tr -d '[:space:]' | base64 --decode > "${p12_path}"
-            security create-keychain -p "${CSC_KEY_PASSWORD}" "${keychain_path}"
-            security set-keychain-settings -lut 21600 "${keychain_path}"
-            security unlock-keychain -p "${CSC_KEY_PASSWORD}" "${keychain_path}"
-            security import "${p12_path}" -P "${CSC_KEY_PASSWORD}" -A -t cert -f pkcs12 -k "${keychain_path}"
-            security list-keychains -d user -s "${keychain_path}" login.keychain-db
-            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${CSC_KEY_PASSWORD}" "${keychain_path}"
-            codesign --force --options runtime --timestamp \
-              --entitlements build/entitlements.mac.plist \
-              --sign "${MAC_SIGN_IDENTITY}" \
-              hands/darwin-hands-native/bin/darwin-hands
-            codesign --verify --strict --verbose=2 hands/darwin-hands-native/bin/darwin-hands
+          # Sign native darwin-hands helper deterministically with Developer ID + Hardened Runtime before bundling.
+          umask 077
+          printf '%s' "${CSC_LINK}" | tr -d '[:space:]' | base64 --decode > "${p12_path}"
+          security create-keychain -p "${CSC_KEY_PASSWORD}" "${keychain_path}"
+          security set-keychain-settings -lut 21600 "${keychain_path}"
+          security unlock-keychain -p "${CSC_KEY_PASSWORD}" "${keychain_path}"
+          security import "${p12_path}" -P "${CSC_KEY_PASSWORD}" -A -t cert -f pkcs12 -k "${keychain_path}"
+          security list-keychains -d user -s "${keychain_path}" login.keychain-db
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${CSC_KEY_PASSWORD}" "${keychain_path}"
+
+          resolved_sign_identity="${MAC_SIGN_IDENTITY:-}"
+          if [[ -z "${resolved_sign_identity}" ]]; then
+            resolved_sign_identity="$(security find-identity -v -p codesigning "${keychain_path}" | awk -F'"' '/Developer ID Application:/ {print $2; exit}')"
           fi
+          if [[ -z "${resolved_sign_identity}" ]]; then
+            echo "::error::No Developer ID Application signing identity found in imported macOS keychain."
+            exit 1
+          fi
+          codesign --force --options runtime --timestamp \
+            --entitlements build/entitlements.mac.plist \
+            --sign "${resolved_sign_identity}" \
+            hands/darwin-hands-native/bin/darwin-hands
+          codesign --verify --strict --verbose=2 hands/darwin-hands-native/bin/darwin-hands
 
           node scripts/package-release.ts --platform mac --arch "${TARGET_ARCH}" --checksums
 
-          # Verify packaged .app signature and stapled notarization ticket on .dmg.
+          # Deterministically verify deep signature of packaged .app + bundled darwin-hands, Gatekeeper, and stapled .dmg ticket.
           app_bundle="$(find dist -maxdepth 2 -name 'Astra Navi Desktop.app' | head -n 1)"
           if [[ -n "${app_bundle}" ]]; then
+            bundled_hands="${app_bundle}/Contents/Resources/hands/darwin-hands-native/bin/darwin-hands"
+            if [[ -f "${bundled_hands}" ]]; then
+              codesign --verify --strict --verbose=2 "${bundled_hands}"
+            fi
             codesign --verify --deep --strict --verbose=2 "${app_bundle}"
+            spctl --assess --type execute --verbose=4 "${app_bundle}"
           fi
           for dmg in dist/*.dmg; do
             if [[ -f "${dmg}" ]]; then
@@ -910,3 +922,46 @@ jobs:
             --title "Astra Navi Desktop ${TAG}" \
             --notes-file release-notes.md
           rm -f release-notes.md
+
+  update-winget-manifests:
+    runs-on: ubuntu-latest
+    needs: [package-windows, verify-packaging-manifests, draft-github-release]
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist-windows
+          path: dist-windows
+      - name: Generate versioned WinGet 1.6.0 manifests with release SHA-256 hashes
+        env:
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          WINGET_PACKAGE_FAMILY_NAME: ${{ vars.WINGET_PACKAGE_FAMILY_NAME || '' }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          VERSION="${TAG#v}"
+          extra_args=()
+          if [[ -n "${WINGET_PACKAGE_FAMILY_NAME}" ]]; then
+            extra_args+=(--package-family-name "${WINGET_PACKAGE_FAMILY_NAME}")
+          fi
+          node scripts/update-winget-manifest.mjs \
+            --version "${VERSION}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --checksums dist-windows/SHA256SUMS-windows.txt \
+            --out-dir dist/winget-manifests \
+            "${extra_args[@]}"
+          # Also validate against packaging manifest verifier by copying into a staged repo view.
+          cp dist/winget-manifests/AstraNavi.Desktop*.yaml packaging/winget/
+          node scripts/verify-packaging-manifests.mjs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: winget-manifests
+          path: dist/winget-manifests/

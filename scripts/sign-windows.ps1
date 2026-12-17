@@ -12,6 +12,8 @@
   [string]$TimestampServer = "",
   [string]$ExpectedPublisherPattern = "Astra Navi",
   [string]$AssertNoThirdPartyResignDir = "",
+  [string]$CorrelationId = "",
+  [switch]$IncludeMsix,
   [switch]$VerifyOnly,
   [switch]$RequireAllTargets,
   [bool]$SkipAlreadySigned = $true,
@@ -84,9 +86,16 @@ $hasCreds = switch ($resolvedProvider) {
   }
 }
 
+$effectiveTargets = [System.Collections.Generic.List[string]]::new()
+foreach ($t in $Targets) { $effectiveTargets.Add($t) }
+if ($IncludeMsix) {
+  $effectiveTargets.Add("dist\*.msix")
+  $effectiveTargets.Add("dist\*.msixbundle")
+}
+
 $resolvedList = [System.Collections.Generic.List[string]]::new()
 $seenPaths = @{}
-foreach ($pattern in $Targets) {
+foreach ($pattern in $effectiveTargets) {
   $matches = @(Get-ChildItem -Path $pattern -ErrorAction SilentlyContinue)
   if ($RequireAllTargets -and $matches.Count -eq 0) {
     throw "Required signing/verification target pattern matched 0 files: $pattern"
@@ -107,6 +116,8 @@ if ($DryRun) {
     provider = $resolvedProvider
     profileMode = $ProfileMode
     azureProfileConfigured = (-not [string]::IsNullOrWhiteSpace($azProfile))
+    fips140Level3Hsm = ($resolvedProvider -eq "azure")
+    msixTargetsIncluded = [bool]$IncludeMsix
     rfc3161 = $true
     hasCredentials = $hasCreds
     timestampServer = $effectiveTimestamp
@@ -309,11 +320,24 @@ if ($resolvedProvider -eq "azure") {
   }
   $metaPath = Join-Path ([System.IO.Path]::GetTempPath()) "azure-signing-$([System.Guid]::NewGuid().ToString('N')).json"
   try {
-    @{
+    # Trusted Signing / Azure Artifact Signing FIPS 140-2 Level 3 HSM metadata payload
+    $azMetadata = [ordered]@{
       Endpoint = $azEndpoint
       CodeSigningAccountName = $azAccount
       CertificateProfileName = $azProfile
-    } | ConvertTo-Json | Set-Content -Path $metaPath -Encoding UTF8
+      ExcludeCredentials = @(
+        "InteractiveBrowserCredential",
+        "VisualStudioCredential",
+        "VisualStudioCodeCredential",
+        "SharedTokenCacheCredential"
+      )
+    }
+    if (-not [string]::IsNullOrWhiteSpace($CorrelationId)) {
+      $azMetadata["CorrelationId"] = $CorrelationId
+    } elseif (-not [string]::IsNullOrWhiteSpace($env:GITHUB_RUN_ID)) {
+      $azMetadata["CorrelationId"] = "gh-run-$($env:GITHUB_RUN_ID)"
+    }
+    $azMetadata | ConvertTo-Json -Depth 4 | Set-Content -Path $metaPath -Encoding UTF8
     foreach ($file in $toSign) {
       Invoke-SigntoolSignWithTsa `
         -SigntoolExe $signtoolExe `

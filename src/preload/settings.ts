@@ -159,6 +159,7 @@ import type {
   ErasureCascadeBridge,
   MemoryOsBridge,
 } from "../shared/v6MountedIpc.ts";
+import type { OnboardingShippingBridge } from "../shared/v61OnboardingShippingIpc.ts";
 
 const bridge: SettingsBridge = {
   load: () => ipcRenderer.invoke("settings:load") as Promise<SettingsView>,
@@ -1050,6 +1051,62 @@ const bridge: SettingsBridge = {
     importBundle: (input) =>
       ipcRenderer.invoke("settings:anlife-import", input) as ReturnType<
         AnlifeBundleBridge["importBundle"]
+      >,
+  },
+  onboardingShipping: {
+    assessHardwareFit: (tier) =>
+      ipcRenderer.invoke("onboarding:hardware-fit", tier) as ReturnType<
+        OnboardingShippingBridge["assessHardwareFit"]
+      >,
+    discoverLocalServers: () =>
+      ipcRenderer.invoke("onboarding:discover-local-servers") as ReturnType<
+        OnboardingShippingBridge["discoverLocalServers"]
+      >,
+    bindLocalServer: (req) =>
+      ipcRenderer.invoke("onboarding:bind-local-server", req) as ReturnType<
+        OnboardingShippingBridge["bindLocalServer"]
+      >,
+    twoStageStatus: () =>
+      ipcRenderer.invoke("onboarding:two-stage-status") as ReturnType<
+        OnboardingShippingBridge["twoStageStatus"]
+      >,
+    twoStageStart: (req) =>
+      ipcRenderer.invoke("onboarding:two-stage-start", req ?? {}) as ReturnType<
+        OnboardingShippingBridge["twoStageStart"]
+      >,
+    twoStagePause: () =>
+      ipcRenderer.invoke("onboarding:two-stage-pause") as ReturnType<
+        OnboardingShippingBridge["twoStagePause"]
+      >,
+    twoStageResume: () =>
+      ipcRenderer.invoke("onboarding:two-stage-resume") as ReturnType<
+        OnboardingShippingBridge["twoStageResume"]
+      >,
+    twoStageCancel: () =>
+      ipcRenderer.invoke("onboarding:two-stage-cancel") as ReturnType<
+        OnboardingShippingBridge["twoStageCancel"]
+      >,
+    onTwoStageProgress: (listener) => {
+      const wrapped = (
+        _event: unknown,
+        snapshot: Parameters<Parameters<OnboardingShippingBridge["onTwoStageProgress"]>[0]>[0],
+      ) => listener(snapshot);
+      ipcRenderer.on("onboarding:two-stage-progress", wrapped);
+      return () => {
+        ipcRenderer.removeListener("onboarding:two-stage-progress", wrapped);
+      };
+    },
+    previewBetaReport: (req) =>
+      ipcRenderer.invoke("beta-report:preview", req ?? {}) as ReturnType<
+        OnboardingShippingBridge["previewBetaReport"]
+      >,
+    saveBetaReport: (previewDigest) =>
+      ipcRenderer.invoke("beta-report:save", previewDigest) as ReturnType<
+        OnboardingShippingBridge["saveBetaReport"]
+      >,
+    openBetaReportGithubIssue: (previewDigest) =>
+      ipcRenderer.invoke("beta-report:open-github-issue", previewDigest) as ReturnType<
+        OnboardingShippingBridge["openBetaReportGithubIssue"]
       >,
   },
 };

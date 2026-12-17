@@ -8,6 +8,7 @@ import { MEMORY_TOP_NODES, MEMORY_BOTTOM_NODES } from "./memoryPanel.ts";
 import { MEMORY_OS_PRIVACY_NODES } from "./memoryOsPrivacyPanel.ts";
 import { MIND_VRAM_NODES, MIND_CUSTOM_HF_FORM_NODES, MIND_CUSTOM_AFTER_NODES, MIND_LANGUAGE_NODES } from "./mindPanel.ts";
 import { MIND_TACTICAL_SYSTEM_NODES } from "./mindSystemPanel.ts";
+import { ONBOARDING_V61_NODES } from "./onboardingV61Panel.ts";
 import { UPDATES_DIAGNOSTICS_NODES } from "./updatesDiagnosticsPanel.ts";
 
 /**
@@ -32,5 +33,6 @@ export function mountSettingsPanels(doc: Document = document): void {
   mountPanelSlot(doc, "slot-mind-custom-after", MIND_CUSTOM_AFTER_NODES);
   mountPanelSlot(doc, "slot-mind-language", MIND_LANGUAGE_NODES);
   mountPanelSlot(doc, "slot-mind-tactical-system", MIND_TACTICAL_SYSTEM_NODES);
+  mountPanelSlot(doc, "slot-onboarding-v61", ONBOARDING_V61_NODES);
   mountPanelSlot(doc, "slot-updates-diagnostics", UPDATES_DIAGNOSTICS_NODES);
 }
