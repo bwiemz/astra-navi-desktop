@@ -605,12 +605,28 @@ export class LessonsStore {
     });
   }
 
-  /** Removes 100% of Mastery records scoped to `projectId` (wired into 7-surface erasure). */
-  async purgeProjectMastery(projectId: string): Promise<number> {
+  /**
+   * Removes 100% of Mastery records scoped to `projectId` or matching `matchTokens`
+   * (wired into 7-surface cryptographic erasure).
+   */
+  async purgeProjectMastery(
+    projectId: string,
+    options?: { matchTokens?: readonly string[] },
+  ): Promise<number> {
     return this.serial(async () => {
       const cleanPid = projectId.trim();
-      if (!cleanPid) return 0;
-      const kept = this.masteryRecords.filter((m) => m.projectId !== cleanPid);
+      const needles = (options?.matchTokens ?? [])
+        .map((t) => t.trim().toLowerCase())
+        .filter((t) => t.length >= 3);
+      if (!cleanPid && needles.length === 0) return 0;
+      const matchesTokens = (m: SkillMasteryRecord): boolean => {
+        if (needles.length === 0) return false;
+        const text = JSON.stringify(m).toLowerCase();
+        return needles.some((n) => text.includes(n));
+      };
+      const kept = this.masteryRecords.filter(
+        (m) => !(cleanPid && m.projectId === cleanPid) && !matchesTokens(m),
+      );
       const removed = this.masteryRecords.length - kept.length;
       if (removed > 0) {
         await this.commit(this.lessons, kept);

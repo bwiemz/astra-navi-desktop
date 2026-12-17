@@ -504,10 +504,11 @@ export class BossRunner {
             window.workbench &&
             window.workbench.projectGraph &&
             document.getElementById('tab-project-graph') &&
-            document.getElementById('panel-project-graph')
+            document.getElementById('panel-project-graph') &&
+            document.getElementById('project-timeline-graph-root')
           )`,
           20_000,
-          "Workbench Project Timeline & Graph tab mounted",
+          "Workbench Project Timeline & Graph tab mounted and initialized",
         );
         expect(wbReady).toBe(true);
 

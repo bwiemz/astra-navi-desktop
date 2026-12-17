@@ -302,6 +302,12 @@ export interface MatchRecurringFailureInput {
   readonly branch?: string | null;
   readonly targetName?: string | null;
   readonly nowMs?: number;
+  /**
+   * When `false`, evaluates recurring-failure provenance strictly read-only (zero
+   * `recurrenceCount` mutation and zero disk writes — enforced by the read-only local MCP provider).
+   * Defaults to `true` for live build-watch recurrence logging.
+   */
+  readonly recordRecurrence?: boolean;
 }
 
 export interface RecurringFailureResolutionOffer {
@@ -537,6 +543,11 @@ export class ProjectKnowledgeGraphStore {
     };
     state.projects[safeId] = created;
     return created;
+  }
+
+  /** Drops decrypted in-memory state immediately (called on vault lock transitions). */
+  clearCache(): void {
+    this.state = null;
   }
 
   /** Explicitly loads existing sealed graph state from disk (never creates files on cold boot). */
@@ -1086,8 +1097,10 @@ export class ProjectKnowledgeGraphStore {
         return { matched: false, episode: null, provenancePrompt: null, choices: null };
       }
 
-      best.episode.recurrenceCount += 1;
-      await this.persistInternal(state);
+      if (input.recordRecurrence !== false) {
+        best.episode.recurrenceCount += 1;
+        await this.persistInternal(state);
+      }
 
       const ep = structuredClone(best.episode);
       const when = formatRelativePastTime(ep.resolvedAt, nowMs);
@@ -1322,9 +1335,12 @@ export class ProjectKnowledgeGraphStore {
     projectId: string,
     options?: { matchTokens?: readonly string[] },
   ): Promise<ProjectGraphPurgeResult> {
+    const rawTrimmed = projectId.trim();
+    const cleanPid = rawTrimmed
+      ? ProjectKnowledgeGraphStore.assertSafeProjectId(rawTrimmed)
+      : "";
     return this.runSerialized(async () => {
       const state = await this.loadInternal();
-      const cleanPid = projectId.trim();
       const needles = (options?.matchTokens ?? [])
         .map((t) => t.trim().toLowerCase())
         .filter((t) => t.length >= 3);
@@ -1386,24 +1402,40 @@ export class ProjectKnowledgeGraphStore {
       }
       state.masteryRecords = keptMastery;
 
-      if (cleanPid && state.projects[cleanPid]) {
-        const nextProjects: Record<string, ProjectMeta> = {};
-        for (const [pid, meta] of Object.entries(state.projects)) {
-          if (pid !== cleanPid) nextProjects[pid] = meta;
+      const nextProjects: Record<string, ProjectMeta> = {};
+      for (const [pid, meta] of Object.entries(state.projects)) {
+        if ((cleanPid && pid === cleanPid) || matchesTokens(JSON.stringify(meta))) {
+          purgedNodeIds.push(`project:${pid}`);
+        } else {
+          nextProjects[pid] = meta;
         }
-        state.projects = nextProjects;
       }
+      state.projects = nextProjects;
 
-      const remainingAst = cleanPid ? state.astGraphs[cleanPid] : undefined;
-      const residualRows = cleanPid
+      const remainingAst =
+        cleanPid && Object.hasOwn(state.astGraphs, cleanPid)
+          ? state.astGraphs[cleanPid]
+          : undefined;
+      const pidResiduals = cleanPid
         ? state.facts.filter((f) => f.projectId === cleanPid).length +
           (remainingAst ? remainingAst.symbols.length + remainingAst.edges.length : 0) +
           state.resolutionEpisodes.filter((ep) => ep.projectId === cleanPid).length +
           state.masteryRecords.filter((m) => m.projectId === cleanPid).length +
-          (state.projects[cleanPid] ? 1 : 0)
+          (Object.hasOwn(state.projects, cleanPid) ? 1 : 0)
         : 0;
+      const tokenResiduals =
+        needles.length > 0
+          ? state.facts.filter((f) => matchesTokens(JSON.stringify(f))).length +
+            Object.values(state.astGraphs).filter((a) => matchesTokens(JSON.stringify(a))).length +
+            state.resolutionEpisodes.filter((ep) => matchesTokens(JSON.stringify(ep))).length +
+            state.masteryRecords.filter((m) => matchesTokens(JSON.stringify(m))).length +
+            Object.values(state.projects).filter((p) => matchesTokens(JSON.stringify(p))).length
+          : 0;
+      const residualRows = pidResiduals + tokenResiduals;
 
-      await this.persistInternal(state);
+      if (purgedNodeIds.length > 0) {
+        await this.persistInternal(state);
+      }
 
       return {
         projectId: cleanPid,
@@ -1596,6 +1628,8 @@ export function createProjectGraphLocalMcpProvider(
               ...(errorText ? { errorText } : {}),
               ...(typeof args["branch"] === "string" ? { branch: args["branch"] } : {}),
               ...(typeof args["targetName"] === "string" ? { targetName: args["targetName"] } : {}),
+              // Enforce strictly read-only MCP contract (`readOnlyHint: true`): zero state mutation or disk writes.
+              recordRecurrence: false,
             });
             return { ok: true, tool: shortName, result: match };
           }

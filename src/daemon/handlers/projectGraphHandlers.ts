@@ -83,11 +83,26 @@ export function createProjectGraphHandlers(deps: ProjectGraphHandlersDeps): Proj
   let store: ProjectKnowledgeGraphStore | null = null;
   let boundEnc: EncryptedStore | null = null;
 
+  const releaseLockedStoreCache = (): void => {
+    if (store) {
+      store.clearCache();
+      store = null;
+    }
+    boundEnc = null;
+  };
+
   const getStoreIfUnlocked = (): ProjectKnowledgeGraphStore | null => {
-    if (deps.isLocked()) return null;
+    if (deps.isLocked()) {
+      releaseLockedStoreCache();
+      return null;
+    }
     const enc = deps.getEncryptedStore();
-    if (!enc) return null;
+    if (!enc) {
+      releaseLockedStoreCache();
+      return null;
+    }
     if (!store || boundEnc !== enc) {
+      releaseLockedStoreCache();
       store = new ProjectKnowledgeGraphStore({ encryptedStore: enc });
       boundEnc = enc;
     }
@@ -96,6 +111,7 @@ export function createProjectGraphHandlers(deps: ProjectGraphHandlersDeps): Proj
 
   const requireUnlockedStore = (actionLabel: string): ProjectKnowledgeGraphStore => {
     if (deps.isLocked()) {
+      releaseLockedStoreCache();
       throw new Error(
         `Encrypted storage is locked; unlock before ${actionLabel}.`,
       );
@@ -116,6 +132,7 @@ export function createProjectGraphHandlers(deps: ProjectGraphHandlersDeps): Proj
     const handsOff = deps.config.value.handsOff === true;
     const workspaceDir = deps.getWorkspaceDir();
     if (locked) {
+      releaseLockedStoreCache();
       return {
         locked: true,
         handsOff,
@@ -368,6 +385,7 @@ export function createProjectGraphHandlers(deps: ProjectGraphHandlersDeps): Proj
           ...(strParam(params, "errorText") ? { errorText: strParam(params, "errorText") } : {}),
           ...(strParam(params, "branch") ? { branch: strParam(params, "branch") } : {}),
           ...(strParam(params, "targetName") ? { targetName: strParam(params, "targetName") } : {}),
+          recordRecurrence: params["recordRecurrence"] === true,
         });
         return { ok: true, offer };
       } catch (err) {
@@ -519,6 +537,7 @@ export function createProjectGraphHandlers(deps: ProjectGraphHandlersDeps): Proj
           strParam(params, "reason") || `Owner 7-surface erasure of project ${projectId}`;
         const cascadeRes = await executeCryptographicErasure({
           projectId,
+          compartmentId: projectId,
           targetIds: [projectId],
           matchTokens: [projectId],
           reason,

@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,6 +10,7 @@ import { EncryptedStore } from "../src/core/encryptedStore.ts";
 import {
   auditErasureCanaryResiduals,
   ErasureReceiptStore,
+  executeCryptographicErasure,
   verifyErasureCascadeReceipt,
 } from "../src/core/erasureCascade.ts";
 import { GuidedCoach } from "../src/core/guidedCoachCore.ts";
@@ -746,6 +747,174 @@ def compress_bc5(path):
     });
     expect(audit.passed).toBe(true);
     expect(audit.leakedCanaries).toBe(0);
+    herStore.close();
+  });
+
+  it("enforces prototype-key purge rejection, token-only 7-surface project/mastery erasure, strictly read-only MCP queries, and lock-cycle RAM cache release", async () => {
+    const root = await makeTempDir("astra-v64-hardening-");
+    const dataDir = join(root, "data");
+    const wsDir = join(root, "workspace");
+    await mkdir(dataDir, { recursive: true });
+    await mkdir(wsDir, { recursive: true });
+
+    const enc = new EncryptedStore({ dataDir, key: randomBytes(32) });
+    const config = new ConfigStore(join(dataDir, "config.json"));
+    await config.load();
+    const herStore = await HerStore.open(join(dataDir, "her.db"), { encryptedStore: enc });
+    const memoryStore = new MemoryStore(join(dataDir, "memory.json"), herStore, {
+      encryptedStore: enc,
+    });
+    await memoryStore.load();
+    const memoryOs = new MemoryOsStore({ encryptedStore: enc });
+    const receiptStore = new ErasureReceiptStore({ encryptedStore: enc });
+    const lessons = new LessonsStore(join(dataDir, "lessons.json"), {
+      encryptedStore: enc,
+      outcomeDeps: NOOP_OUTCOME_DEPS,
+    });
+    await lessons.load();
+
+    let locked = false;
+    const ctrl = createProjectGraphHandlers({
+      config,
+      dataPath: dataDir,
+      getEncryptedStore: () => (locked ? null : enc),
+      getWorkspaceDir: () => wsDir,
+      isLocked: () => locked,
+      getMemoryStore: () => memoryStore,
+      getHerStore: () => herStore,
+      getMemoryOs: () => memoryOs,
+      getErasureReceiptStore: () => receiptStore,
+      getLessons: () => lessons,
+    });
+    const ipc = createProjectGraphIpc({
+      config,
+      workspaceDir: wsDir,
+      encryptedStore: () => (locked ? null : enc),
+      projectGraph: () => ctrl,
+      isAuthorizedSender: () => true,
+    });
+
+    const store = ctrl.getStoreIfUnlocked();
+    expect(store).not.toBeNull();
+    if (!store) throw new Error("Expected unlocked ProjectKnowledgeGraphStore");
+
+    // 1. Prototype-key rejection in purgeProject & daemon RPC (zero TypeError crash)
+    await expect(store.purgeProject("toString")).rejects.toThrow(/Invalid or reserved projectId/i);
+    await expect(store.purgeProject("constructor")).rejects.toThrow(/Invalid or reserved projectId/i);
+    const rpcProtoErase = await ipc.eraseProject({ projectId: "toString" });
+    expect(rpcProtoErase.ok).toBe(false);
+    expect(rpcProtoErase.error).toMatch(/Invalid or reserved projectId/i);
+
+    // 2. Strictly read-only local MCP provider (`readOnlyHint: true`): zero recurrenceCount mutation & zero disk writes!
+    const ep = await store.recordResolutionEpisode({
+      projectId: "proj-mcp-ro",
+      projectName: "ReadOnly MCP Test",
+      branch: "main",
+      errorCode: "LNK2019",
+      errorSignature: "PlayerHealth.cpp.obj : error LNK2019",
+      summary: "Unresolved symbol",
+      fixSummary: "clearing Intermediate/",
+    });
+    expect(ep.recurrenceCount).toBe(0);
+
+    const encPath = join(dataDir, PROJECT_KNOWLEDGE_GRAPH_SEALED_FILE);
+    const bytesBefore = readFileSync(encPath);
+    const mtimeBefore = statSync(encPath).mtimeMs;
+
+    const mcpRes = await ctrl.getMcpProvider().callTool("project_resolution_episodes", {
+      projectId: "proj-mcp-ro",
+      errorCode: "LNK2019",
+      branch: "main",
+    });
+    expect(mcpRes.ok).toBe(true);
+    expect((mcpRes.result as { matched: boolean; episode: { recurrenceCount: number } }).matched).toBe(true);
+    expect((mcpRes.result as { episode: { recurrenceCount: number } }).episode.recurrenceCount).toBe(0);
+
+    // Exact same sealed bytes and mtime on disk (zero disk mutation!)
+    expect(readFileSync(encPath).equals(bytesBefore)).toBe(true);
+    expect(statSync(encPath).mtimeMs).toBe(mtimeBefore);
+
+    // IPC matchFailure also defaults read-only and rejects when vault is locked
+    const ipcMatchRo = await ipc.matchFailure({
+      projectId: "proj-mcp-ro",
+      errorCode: "LNK2019",
+      branch: "main",
+    });
+    expect(ipcMatchRo.ok).toBe(true);
+    expect(ipcMatchRo.offer?.episode?.recurrenceCount).toBe(0);
+    expect(readFileSync(encPath).equals(bytesBefore)).toBe(true);
+
+    // 3. Token-only 7-surface erasure purges state.projects metadata AND LessonsStore mastery with 0 leaks!
+    const projNameCanary = "CANARY_SECRET_PROJECT_NAME_8842";
+    const masteryCanary = "CANARY_TOKEN_ONLY_MASTERY_8843";
+    await store.recordFact({
+      projectId: "proj-token-only",
+      projectName: projNameCanary,
+      entity: "Build",
+      attribute: "cache",
+      value: "stale",
+    });
+    await lessons.upsertMastery({
+      skillId: masteryCanary,
+      skillName: `Skill ${masteryCanary}`,
+      projectId: "proj-token-only",
+      level: "L2",
+    });
+
+    const tokenCascade = await executeCryptographicErasure({
+      matchTokens: [projNameCanary, masteryCanary],
+      reason: "Token-only erasure proof",
+      requestedBy: "owner",
+      surfaces: {
+        projectKnowledgeGraph: store,
+        lessonsStore: lessons,
+        memoryStore,
+        herStore,
+        memoryOs,
+        receiptStore,
+        dataDir,
+      },
+    });
+    expect(tokenCascade.receipt.surfaces.projectKnowledgeGraph?.residualRows).toBe(0);
+    expect((await store.listProjects()).some((p) => p.projectId === "proj-token-only")).toBe(false);
+    expect(lessons.listMastery("proj-token-only")).toHaveLength(0);
+
+    const tokenAudit = await auditErasureCanaryResiduals({
+      canaries: [
+        { id: "proj_name", token: projNameCanary },
+        { id: "mastery_tok", token: masteryCanary },
+      ],
+      rawFilesToScan: [
+        { surface: "pkg_enc", path: encPath },
+        { surface: "lessons_enc", path: join(dataDir, LESSONS_SEALED_FILE) },
+      ],
+      projectKnowledgeGraph: store,
+      memoryOs,
+      memoryStore,
+      receiptStore,
+      extraTextSurfaces: [{ surface: "lessons_logical", text: JSON.stringify(lessons.listMastery()) }],
+    });
+    expect(tokenAudit.passed).toBe(true);
+    expect(tokenAudit.leakedCanaries).toBe(0);
+
+    // 4. Lock-cycle RAM cache release + fail-closed matchFailure while locked
+    const storeBeforeLock = ctrl.getStoreIfUnlocked();
+    expect(storeBeforeLock).not.toBeNull();
+    locked = true;
+    expect(ctrl.getStoreIfUnlocked()).toBeNull();
+    const lockedSnap = await ctrl.getSnapshot();
+    expect(lockedSnap.locked).toBe(true);
+    expect(lockedSnap.activeFacts).toHaveLength(0);
+    await expect(
+      ipc.matchFailure({ projectId: "proj-mcp-ro", errorCode: "LNK2019", branch: "main" }),
+    ).rejects.toThrow(/locked/i);
+
+    locked = false;
+    const storeAfterUnlock = ctrl.getStoreIfUnlocked();
+    expect(storeAfterUnlock).not.toBeNull();
+    // Fresh instance proves lock transition dropped the prior cached store reference from RAM!
+    expect(storeAfterUnlock).not.toBe(storeBeforeLock);
+
     herStore.close();
   });
 

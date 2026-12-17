@@ -223,6 +223,7 @@ export function createProjectGraphIpc(deps: ProjectGraphIpcDeps): ProjectGraphIp
   };
 
   const matchFailure = async (rawInput: unknown) => {
+    assertDataUnlocked("matching recurring failures");
     return invokeDaemon<{
       ok: boolean;
       offer?: RecurringFailureResolutionOffer;
@@ -312,6 +313,7 @@ export function createProjectGraphIpc(deps: ProjectGraphIpcDeps): ProjectGraphIp
     });
     ipcMain.handle(PROJECT_GRAPH_IPC_CHANNELS.matchFailure, (event, rawInput: unknown) => {
       assertWorkbenchWindow(event);
+      assertDataUnlocked("matching recurring failures");
       return matchFailure(rawInput);
     });
     ipcMain.handle(PROJECT_GRAPH_IPC_CHANNELS.setMastery, (event, rawInput: unknown) => {

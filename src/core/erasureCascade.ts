@@ -725,8 +725,10 @@ export async function executeCryptographicErasure(
     });
     for (const nid of pgRes.purgedNodeIds) expandedCascadeIds.add(nid);
     let lessonMasteryPurged = 0;
-    if (surfaces.lessonsStore && projectId) {
-      lessonMasteryPurged = await surfaces.lessonsStore.purgeProjectMastery(projectId);
+    if (surfaces.lessonsStore && (projectId || matchTokens.length > 0)) {
+      lessonMasteryPurged = await surfaces.lessonsStore.purgeProjectMastery(projectId ?? "", {
+        matchTokens,
+      });
     }
     projectGraphSurface = {
       executed: true,
@@ -737,8 +739,10 @@ export async function executeCryptographicErasure(
       purgedMasteryRecords: pgRes.purgedMasteryRecords + lessonMasteryPurged,
       residualRows: pgRes.residualRows,
     };
-  } else if (surfaces.lessonsStore && projectId) {
-    const lessonMasteryPurged = await surfaces.lessonsStore.purgeProjectMastery(projectId);
+  } else if (surfaces.lessonsStore && (projectId || matchTokens.length > 0)) {
+    const lessonMasteryPurged = await surfaces.lessonsStore.purgeProjectMastery(projectId ?? "", {
+      matchTokens,
+    });
     projectGraphSurface = {
       executed: true,
       purgedFactNodes: 0,
