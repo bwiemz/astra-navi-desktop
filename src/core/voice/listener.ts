@@ -1,9 +1,9 @@
 import type * as TransformersModule from "@huggingface/transformers";
 import type { Tensor } from "@huggingface/transformers";
-import {
-  extractVoicePrint,
-  type HouseholdIsolationManager,
-  type HouseholdProfile,
+import type {
+  HouseholdIsolationManager,
+  HouseholdProfile,
+  RoomSpeakerAttribution,
 } from "../household.ts";
 import { MIB, type OnnxPoolRegistration, type ResourceGovernor } from "../resourceGovernor.ts";
 import {
@@ -929,6 +929,8 @@ export interface ListenerUtteranceAudioStats {
   signalRms: number;
   noiseFloorRms: number;
   speakerCosine?: number;
+  /** Structured AAL0 room/voice speaker attribution (`authTier: "voice_hint_only"`). */
+  speakerAttribution?: RoomSpeakerAttribution;
 }
 
 /**
@@ -985,10 +987,13 @@ export interface ListenerOptions {
    */
   resourceGovernor?: ResourceGovernor | (() => ResourceGovernor | null);
   /**
-   * Optional household speaker isolation manager. When enabled, identifies the speaker's
-   * voice-print locally and forwards the matched `HouseholdProfile` (or null) to `onUtterance`.
+   * Optional household speaker isolation manager. When enabled, runs CPU-only CAM++ / calibrated
+   * 80-bin log-Mel Fbank speaker attribution locally and forwards the matched `HouseholdProfile`
+   * (or null) plus structured `speakerAttribution` (`authTier: "voice_hint_only"`) to `onUtterance`.
    */
   household?: HouseholdIsolationManager;
+  /** Optional room identifier for desktop microphone attribution (defaults to `"desktop-local"`). */
+  roomId?: string;
   /** Optional software NLMS echo canceller applied while `guarded` (speaker playing) is active. */
   aec?: NlmsEchoCanceller;
   /** Supplies matching 16 kHz speaker playback reference frames for `aec`. */
@@ -1555,12 +1560,24 @@ export class Listener {
     // Recognisers label silence and noise with bracketed tags; those are not words.
     // Permit 1-char CJK utterances alongside 2+ alphanumeric words so short CJK wake names never drop.
     if (hasRecognizedSpeechText(text)) {
-      const speaker = this.options.household?.enabled
-        ? this.options.household.identifySpeaker(extractVoicePrint(audio))
-        : undefined;
+      let speaker: HouseholdProfile | null | undefined;
+      let speakerAttribution: RoomSpeakerAttribution | undefined;
+      let speakerCosine: number | undefined;
+      if (this.options.household?.enabled) {
+        const attributed = await this.options.household.attributeRoomAudio(
+          this.options.roomId ?? "desktop-local",
+          audio,
+          SAMPLE_RATE,
+        );
+        speaker = attributed.profile;
+        speakerAttribution = attributed.attribution;
+        speakerCosine = attributed.attribution.confidence;
+      }
       const audioStats: ListenerUtteranceAudioStats = {
         signalRms: computeRms(audio),
         noiseFloorRms: this.noiseFloorRms,
+        ...(speakerCosine !== undefined ? { speakerCosine } : {}),
+        ...(speakerAttribution ? { speakerAttribution } : {}),
       };
       this.options.onUtterance(text, sttMs, speaker, audioStats, { speechStartAt, speechEndAt });
     } else {

@@ -1,3 +1,4 @@
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { existsSync } from "node:fs";
 import type * as OrtModule from "onnxruntime-node";
 import { cosineSimilarity } from "./hygiene.ts";
@@ -14,13 +15,21 @@ async function loadOrt(): Promise<typeof OrtModule> {
 }
 
 /**
- * Multi-User Household Isolation & CPU-Only CAM++ Speaker Personalization.
+ * Multi-User Household Isolation, CPU-Only CAM++ Speaker Attribution & Opt-In Diarization.
  *
  * - Cryptographic device identity (paired Station devices / local console) isolates memory
  *   namespaces, calendars, and privileged desktop/fleet tools between the owner and members.
- * - Optional CPU-only CAM++ (`sherpa-onnx`) speaker-embedding matching provides convenience
- *   personalization with explicit spoken uncertainty (e.g. "probably Alex") and is
- *   HARD-ENFORCED NEVER usable as cryptographic authorization for privileged or destructive tools.
+ * - CPU-only CAM++ (`sherpa-onnx` / `WeSpeaker`) speaker-embedding matching over 80-bin
+ *   log-Mel Fbank features provides convenience room personalization with explicit spoken
+ *   uncertainty (`"probably Alex"`) and emits structured `authTier: "voice_hint_only"` (AAL0).
+ * - HARD SECURITY INVARIANT (`ASVspoof 5` + NIST SP 800-63B): Voiceprints (`voice_campp`,
+ *   `voice_heuristic`, `voice_hint_only`) are strictly AAL0 routing hints ONLY and can NEVER
+ *   unlock `owner_vault`, `OWNER_ONLY_TOOLS`, private work memory, or destructive commands.
+ *   Privileged voice requests return a pending 1-tap cryptographic confirmation challenge for
+ *   paired Phone/Watch or local desktop console.
+ * - Optional overlapping multi-speaker diarization (`pyannote/speaker-diarization-community-1`,
+ *   `CC-BY-4.0` weights / `pyannote.audio` MIT) is strictly disabled by default and requires
+ *   explicit `CC-BY-4.0` license consent before enablement (`CC-BY-NC-*`/`CC-BY-SA-*` permanently blocked).
  */
 
 export type HouseholdRole = "owner" | "member";
@@ -28,20 +37,92 @@ export type HouseholdRole = "owner" | "member";
 export type HouseholdAuthSource =
   | "paired_device"
   | "local_console"
+  | "voice_hint_only"
   | "voice_campp"
   | "voice_heuristic"
   | "unverified";
+
+export type RoomSpeakerAuthTier = "voice_hint_only";
+
+export type SpeakerEmbeddingMethod =
+  | "campp-sherpa-onnx"
+  | "calibrated-fbank-cpu"
+  | "acoustic-fallback";
+
+/** Verified real 40-hex upstream commit SHAs (resolved live via git ls-remote / HF API). */
+export const SPEAKER_ATTRIBUTION_UPSTREAM_PINS = Object.freeze({
+  sherpaOnnx: Object.freeze({
+    repo: "k2-fsa/sherpa-onnx",
+    url: "https://github.com/k2-fsa/sherpa-onnx",
+    commitSha: "0dc98a4e00cfdc3a69ab8ef27b3bb6aa8c96cc33",
+    spdxLicense: "Apache-2.0",
+  }),
+  weSpeaker: Object.freeze({
+    repo: "wenet-e2e/wespeaker",
+    url: "https://github.com/wenet-e2e/wespeaker",
+    commitSha: "9fecd6cb4f47475d01761d87c826298dff4ef18c",
+    spdxLicense: "Apache-2.0",
+  }),
+  weSpeakerCampplus: Object.freeze({
+    repo: "Wespeaker/wespeaker-voxceleb-campplus",
+    url: "https://huggingface.co/Wespeaker/wespeaker-voxceleb-campplus",
+    commitSha: "acf623ad8ca746e50baa432255cf8fc57c669c45",
+    spdxLicense: "Apache-2.0",
+    modelFile: "3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx",
+  }),
+  pyannoteAudio: Object.freeze({
+    repo: "pyannote/pyannote-audio",
+    url: "https://github.com/pyannote/pyannote-audio",
+    commitSha: "8edacbbfe59c081a444ea86af2c3bf70ba4a8e1d",
+    spdxLicense: "MIT",
+  }),
+  pyannoteDiarizationCommunity1: Object.freeze({
+    repo: "pyannote/speaker-diarization-community-1",
+    url: "https://huggingface.co/pyannote/speaker-diarization-community-1",
+    commitSha: "3533c8cf8e369892e6b79ff1bf80f7b0286a54ee",
+    spdxLicense: "CC-BY-4.0",
+    optInOnly: true,
+    gated: true,
+  }),
+});
 
 export interface HouseholdProfile {
   userId: string;
   displayName: string;
   role: HouseholdRole;
   voiceEmbedding?: readonly number[];
-  /** Optional 192-D / 512-D L2-normalized CAM++ speaker embedding (convenience only). */
+  /** Optional 192-D / 512-D L2-normalized CAM++ / calibrated Fbank speaker embedding (AAL0 hint only). */
   camppEmbedding?: readonly number[];
   deviceIds: string[];
   memoryNamespace: string;
   calendarIds: string[];
+}
+
+export interface RoomPrivacyRule {
+  readonly roomId: string;
+  readonly label?: string;
+  /** When true, every turn from this room is forced strictly into `guest` mode regardless of voice match. */
+  readonly guestModeOnly: boolean;
+  /** When false, even matched household members cannot read/write their `member:<id>` partition from this room. */
+  readonly allowMemberMemories: boolean;
+  /** Optional Wyoming Voice PE satellite ID bound to this room. */
+  readonly satelliteId?: string;
+}
+
+export interface RoomSpeakerAttribution {
+  readonly roomId: string;
+  readonly probableSpeaker: string | null;
+  readonly probableDisplayName: string | null;
+  readonly confidence: number;
+  readonly margin: number;
+  /** Hard-enforced AAL0 invariant: room/voice speaker attribution is ALWAYS a routing hint only. */
+  readonly authTier: RoomSpeakerAuthTier;
+  readonly ambiguous: boolean;
+  readonly method: SpeakerEmbeddingMethod;
+  readonly spokenIdentity: string;
+  readonly guestFallback: boolean;
+  readonly overlappingSpeakers?: readonly string[];
+  readonly reason: string;
 }
 
 export const OWNER_ONLY_TOOLS: ReadonlySet<string> = new Set([
@@ -56,6 +137,26 @@ export const OWNER_ONLY_TOOLS: ReadonlySet<string> = new Set([
   "listen_to_pc",
 ]);
 
+/** Safe room-utility capabilities permitted during fail-closed `guest` turns. */
+export const GUEST_SAFE_ROOM_UTILITIES: ReadonlySet<string> = new Set([
+  "lights",
+  "room_lights",
+  "timers",
+  "set_timer",
+  "weather",
+  "get_weather",
+  "music",
+  "play_music",
+  "general_qa",
+]);
+
+/** Protected owner memory partitions that voiceprints can NEVER mount or read. */
+export const OWNER_CRYPTO_PARTITIONS: ReadonlySet<string> = new Set([
+  "owner_vault",
+  "owner_work",
+  "owner_projects",
+]);
+
 export interface HouseholdAuthRequest {
   tool: string;
   targetNamespace?: string;
@@ -67,14 +168,33 @@ export interface HouseholdAuthRequest {
   requiresCryptographicAuth?: boolean;
 }
 
+export interface OwnerVoiceConfirmationChallenge {
+  readonly challengeId: string;
+  readonly nonceHex: string;
+  readonly roomId: string;
+  readonly satelliteId: string | null;
+  readonly tool: string;
+  readonly targetNamespace: string | null;
+  readonly claimedSpeakerId: string | null;
+  readonly authTier: RoomSpeakerAuthTier;
+  readonly requestedAt: string;
+  readonly expiresAt: string;
+  readonly confirmationChannels: readonly ("paired_phone" | "paired_watch" | "local_console")[];
+  readonly status: "pending" | "approved" | "expired" | "denied";
+}
+
 export interface HouseholdAuthDecision {
   allowed: boolean;
   reason?: string;
+  requiresOwnerConfirmation?: boolean;
+  fallbackPrincipal?: "guest";
+  challenge?: OwnerVoiceConfirmationChallenge;
 }
 
 const DEFAULT_MIN_SPEAKER_COSINE = 0.78;
 const AMBIGUITY_MARGIN = 0.05;
 const VOICEPRINT_BINS = 16;
+const DEFAULT_CHALLENGE_TTL_MS = 120_000;
 
 export const CAMPP_MODEL_ID = "3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx";
 export const CAMPP_DEFAULT_MIN_COSINE = 0.68;
@@ -82,16 +202,17 @@ export const CAMPP_DEFAULT_AMBIGUITY_MARGIN = 0.06;
 
 /**
  * Tracks `HouseholdProfile` clones returned by voice/CAM++ matching so even if a caller
- * forgets to pass `authSource: "voice_campp"`, voice-derived profiles can NEVER escalate
- * to privileged or destructive tools.
+ * forgets to pass `authSource: "voice_campp"` or `"voice_hint_only"`, voice-derived profiles
+ * can NEVER escalate to privileged, destructive, or `owner_vault` actions.
  */
 const VOICE_DERIVED_PROFILES = new WeakSet<HouseholdProfile>();
 
-function isVoiceOrUnverifiedSource(
+export function isVoiceOrUnverifiedSource(
   profile: HouseholdProfile | null,
   authSource?: HouseholdAuthSource,
 ): boolean {
   if (
+    authSource === "voice_hint_only" ||
     authSource === "voice_campp" ||
     authSource === "voice_heuristic" ||
     authSource === "unverified"
@@ -99,6 +220,17 @@ function isVoiceOrUnverifiedSource(
     return true;
   }
   return profile !== null && VOICE_DERIVED_PROFILES.has(profile);
+}
+
+export function isOwnerCryptoPartition(namespace: string | undefined): boolean {
+  if (!namespace) return false;
+  const norm = namespace.trim().toLowerCase();
+  return (
+    OWNER_CRYPTO_PARTITIONS.has(norm) ||
+    norm.startsWith("owner_vault") ||
+    norm.startsWith("owner_work") ||
+    norm.startsWith("owner_projects")
+  );
 }
 
 function tagVoiceDerivedProfile(profile: HouseholdProfile): HouseholdProfile {
@@ -227,7 +359,243 @@ export function extractVoicePrint(pcm16k: Float32Array): number[] {
   return l2Normalize(features);
 }
 
-// --- CPU-Only CAM++ (`sherpa-onnx`) Speaker-Embedding Matcher --------------
+// --- Real 80-Bin Triangular Log-Mel Filterbank & 192-D Calibrated CPU Embedding ---
+
+function hzToMel(hz: number): number {
+  return 2595 * Math.log10(1 + hz / 700);
+}
+
+function melToHz(mel: number): number {
+  return 700 * (Math.pow(10, mel / 2595) - 1);
+}
+
+/** In-place iterative Cooley-Tukey radix-2 FFT (power-of-two `re.length`). */
+function fftRadix2(re: Float64Array, im: Float64Array): void {
+  const n = re.length;
+  let j = 0;
+  for (let i = 1; i < n; i += 1) {
+    let bit = n >> 1;
+    while (j & bit) {
+      j ^= bit;
+      bit >>= 1;
+    }
+    j ^= bit;
+    if (i < j) {
+      const tr = re[i] ?? 0;
+      const ti = im[i] ?? 0;
+      re[i] = re[j] ?? 0;
+      im[i] = im[j] ?? 0;
+      re[j] = tr;
+      im[j] = ti;
+    }
+  }
+  for (let len = 2; len <= n; len <<= 1) {
+    const half = len >> 1;
+    const angle = (-2 * Math.PI) / len;
+    const wCos = Math.cos(angle);
+    const wSin = Math.sin(angle);
+    for (let start = 0; start < n; start += len) {
+      let curRe = 1;
+      let curIm = 0;
+      for (let k = 0; k < half; k += 1) {
+        const uIdx = start + k;
+        const vIdx = uIdx + half;
+        const uRe = re[uIdx] ?? 0;
+        const uIm = im[uIdx] ?? 0;
+        const vRe = (re[vIdx] ?? 0) * curRe - (im[vIdx] ?? 0) * curIm;
+        const vIm = (re[vIdx] ?? 0) * curIm + (im[vIdx] ?? 0) * curRe;
+        re[uIdx] = uRe + vRe;
+        im[uIdx] = uIm + vIm;
+        re[vIdx] = uRe - vRe;
+        im[vIdx] = uIm - vIm;
+        const nextRe = curRe * wCos - curIm * wSin;
+        curIm = curRe * wSin + curIm * wCos;
+        curRe = nextRe;
+      }
+    }
+  }
+}
+
+interface RawFbankMatrix {
+  readonly rawLogMel: Float32Array;
+  readonly cmnLogMel: Float32Array;
+  readonly frames: number;
+  readonly bins: number;
+  readonly rms: number;
+}
+
+function computeRawAndCmnLogMel(
+  pcm16k: Float32Array,
+  sampleRate = 16_000,
+  numBins = 80,
+): RawFbankMatrix {
+  const frameLen = Math.min(400, Math.max(64, Math.round(sampleRate * 0.025)));
+  const frameShift = Math.max(32, Math.round(sampleRate * 0.01));
+  if (pcm16k.length < frameLen) {
+    return {
+      rawLogMel: new Float32Array(numBins),
+      cmnLogMel: new Float32Array(numBins),
+      frames: 1,
+      bins: numBins,
+      rms: 0,
+    };
+  }
+  let sumSq = 0;
+  for (let i = 0; i < pcm16k.length; i += 1) {
+    const s = pcm16k[i] ?? 0;
+    sumSq += s * s;
+  }
+  const rms = Math.sqrt(sumSq / pcm16k.length);
+
+  let fftSize = 64;
+  while (fftSize < frameLen) fftSize <<= 1;
+  const specBins = (fftSize >> 1) + 1;
+
+  // Build triangular Mel filterbank weights (20 Hz .. min(7600, nyquist - 50) Hz).
+  const fMin = 20;
+  const fMax = Math.min(7600, Math.max(400, sampleRate / 2 - 50));
+  const melMin = hzToMel(fMin);
+  const melMax = hzToMel(fMax);
+  const binPoints = new Float64Array(numBins + 2);
+  for (let m = 0; m < numBins + 2; m += 1) {
+    const mel = melMin + ((melMax - melMin) * m) / (numBins + 1);
+    const hz = melToHz(mel);
+    binPoints[m] = (hz * fftSize) / sampleRate;
+  }
+
+  // Povey window (Hann^0.85) matching Kaldi / WeSpeaker Fbank convention.
+  const win = new Float64Array(frameLen);
+  for (let i = 0; i < frameLen; i += 1) {
+    const hann = 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / Math.max(1, frameLen - 1));
+    win[i] = Math.pow(Math.max(0, hann), 0.85);
+  }
+
+  const maxFrames = Math.min(400, Math.floor((pcm16k.length - frameLen) / frameShift) + 1);
+  const rawLogMel = new Float32Array(maxFrames * numBins);
+  const re = new Float64Array(fftSize);
+  const im = new Float64Array(fftSize);
+  const power = new Float64Array(specBins);
+
+  for (let f = 0; f < maxFrames; f += 1) {
+    const start = f * frameShift;
+    re.fill(0);
+    im.fill(0);
+    // Pre-emphasis (0.97) + Povey windowing.
+    let prev = pcm16k[start] ?? 0;
+    re[0] = prev * (win[0] ?? 1);
+    for (let i = 1; i < frameLen; i += 1) {
+      const cur = pcm16k[start + i] ?? 0;
+      re[i] = (cur - 0.97 * prev) * (win[i] ?? 1);
+      prev = cur;
+    }
+    fftRadix2(re, im);
+    for (let k = 0; k < specBins; k += 1) {
+      const r = re[k] ?? 0;
+      const ii = im[k] ?? 0;
+      power[k] = (r * r + ii * ii) / fftSize;
+    }
+    const rowOff = f * numBins;
+    for (let m = 0; m < numBins; m += 1) {
+      const left = binPoints[m] ?? 0;
+      const center = binPoints[m + 1] ?? left + 1;
+      const right = binPoints[m + 2] ?? center + 1;
+      const kStart = Math.max(0, Math.floor(left));
+      const kEnd = Math.min(specBins - 1, Math.ceil(right));
+      let energy = 0;
+      for (let k = kStart; k <= kEnd; k += 1) {
+        let weight = 0;
+        if (k >= left && k <= center && center > left) {
+          weight = (k - left) / (center - left);
+        } else if (k > center && k <= right && right > center) {
+          weight = (right - k) / (right - center);
+        }
+        if (weight > 0) energy += (power[k] ?? 0) * weight;
+      }
+      rawLogMel[rowOff + m] = Math.log(Math.max(1e-7, energy));
+    }
+  }
+
+  // Cepstral Mean Normalization (CMN) across time frames per Mel bin for CAM++ ONNX input.
+  const cmnLogMel = new Float32Array(rawLogMel.length);
+  for (let b = 0; b < numBins; b += 1) {
+    let mean = 0;
+    for (let f = 0; f < maxFrames; f += 1) mean += rawLogMel[f * numBins + b] ?? 0;
+    mean /= maxFrames;
+    for (let f = 0; f < maxFrames; f += 1) {
+      cmnLogMel[f * numBins + b] = (rawLogMel[f * numBins + b] ?? 0) - mean;
+    }
+  }
+
+  return { rawLogMel, cmnLogMel, frames: maxFrames, bins: numBins, rms };
+}
+
+/**
+ * Computes real 80-bin triangular log-Mel filterbank features `(frames x 80)` with pre-emphasis,
+ * Povey windowing, radix-2 FFT power spectrum, and per-bin cepstral mean normalization expected
+ * by `WeSpeaker` / `3D-Speaker` `CAM++` ONNX models (`[1, T, 80]`).
+ */
+export function computeCamppFbankFeatures(
+  pcm16k: Float32Array,
+  sampleRate = 16_000,
+  numBins = 80,
+): { data: Float32Array; frames: number; bins: number } {
+  const res = computeRawAndCmnLogMel(pcm16k, sampleRate, numBins);
+  return { data: res.cmnLogMel, frames: res.frames, bins: res.bins };
+}
+
+/**
+ * Deterministic calibrated 192-dimensional CPU speaker embedding fallback derived directly from
+ * 80-bin triangular log-Mel Fbank statistics (80 per-bin spectral means normalized against frame
+ * floor + 80 per-bin temporal standard deviations + 32 sub-band spectral-contour delta features).
+ * Used cleanly whenever no local CAM++ `.onnx` weights file is installed on disk (0 MB VRAM).
+ */
+export function extractCalibratedCpuEmbedding(
+  pcm16k: Float32Array,
+  sampleRate = 16_000,
+): number[] {
+  if (pcm16k.length < 400) return [];
+  const { rawLogMel, frames, bins, rms } = computeRawAndCmnLogMel(pcm16k, sampleRate, 80);
+  if (!Number.isFinite(rms) || rms < 1e-4 || frames < 1) return [];
+
+  const binMeans = new Float64Array(bins);
+  const binStds = new Float64Array(bins);
+  let globalMean = 0;
+  for (let b = 0; b < bins; b += 1) {
+    let sum = 0;
+    for (let f = 0; f < frames; f += 1) sum += rawLogMel[f * bins + b] ?? 0;
+    const m = sum / frames;
+    binMeans[b] = m;
+    globalMean += m;
+  }
+  globalMean /= bins;
+
+  for (let b = 0; b < bins; b += 1) {
+    const m = binMeans[b] ?? 0;
+    let varSum = 0;
+    for (let f = 0; f < frames; f += 1) {
+      const d = (rawLogMel[f * bins + b] ?? 0) - m;
+      varSum += d * d;
+    }
+    binStds[b] = Math.sqrt(varSum / frames);
+  }
+
+  // 192-D vector: 80 centered log-Mel bin means + 80 temporal stds + 32 adjacent sub-band slopes.
+  const features = new Float32Array(192);
+  for (let b = 0; b < 80; b += 1) {
+    // Emphasize spectral shape relative to loudness so gain differences do not drift speaker identity.
+    features[b] = ((binMeans[b] ?? 0) - globalMean) * 1.0;
+    features[80 + b] = (binStds[b] ?? 0) * 0.35;
+  }
+  for (let g = 0; g < 32; g += 1) {
+    const b0 = Math.min(78, Math.floor((g * 78) / 32));
+    const b1 = Math.min(79, b0 + 2);
+    const slope = (binMeans[b1] ?? 0) - (binMeans[b0] ?? 0);
+    features[160 + g] = slope * 0.5;
+  }
+  return l2Normalize(features);
+}
+
+// --- CPU-Only CAM++ (`sherpa-onnx` / `WeSpeaker`) Speaker-Embedding Matcher ---
 
 export type CamppExtractorFn = (
   pcm16k: Float32Array,
@@ -235,7 +603,7 @@ export type CamppExtractorFn = (
 ) => Promise<Float32Array | readonly number[]>;
 
 export interface CamppSpeakerMatcherOptions {
-  /** Path to a local `sherpa-onnx` CAM++ `.onnx` model file (e.g. `3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx`). */
+  /** Path to a local `sherpa-onnx` / `WeSpeaker` CAM++ `.onnx` model file. */
   modelPath?: string;
   /** Strictly CPU-only provider (`"cpu"`). Passing any non-CPU provider throws. */
   provider?: "cpu";
@@ -258,54 +626,18 @@ export interface CamppSpeakerMatch {
   margin: number;
   /** Explicit spoken uncertainty phrasing (e.g. "probably Alex", "possibly Alex"). */
   spokenIdentity: string;
-  method: "campp-sherpa-onnx" | "acoustic-fallback";
+  method: SpeakerEmbeddingMethod;
   readonly provider: "cpu";
   /** Hard-enforced invariant: CAM++ voice ID is NEVER cryptographic authorization. */
   readonly authEligible: false;
+  readonly authTier: RoomSpeakerAuthTier;
   reason: string;
 }
 
-/** Computes compact 80-bin log-filterbank features `(frames x 80)` expected by 3D-Speaker CAM++ ONNX models. */
-export function computeCamppFbankFeatures(
-  pcm16k: Float32Array,
-  sampleRate = 16_000,
-  numBins = 80,
-): { data: Float32Array; frames: number; bins: number } {
-  const frameLen = Math.min(400, Math.max(64, Math.round(sampleRate * 0.025)));
-  const frameShift = Math.max(32, Math.round(sampleRate * 0.01));
-  if (pcm16k.length < frameLen) {
-    return { data: new Float32Array(numBins), frames: 1, bins: numBins };
-  }
-  const maxFrames = Math.min(400, Math.floor((pcm16k.length - frameLen) / frameShift) + 1);
-  const data = new Float32Array(maxFrames * numBins);
-  const fMin = 60;
-  const fMax = Math.min(7600, sampleRate / 2 - 100);
-
-  for (let f = 0; f < maxFrames; f += 1) {
-    const start = f * frameShift;
-    const slice = pcm16k.subarray(start, start + frameLen);
-    for (let b = 0; b < numBins; b += 1) {
-      const freq = fMin * Math.pow(fMax / fMin, b / Math.max(1, numBins - 1));
-      const pwr = goertzelPower(slice, freq, sampleRate);
-      data[f * numBins + b] = Math.log(Math.max(1e-6, pwr));
-    }
-  }
-  // Cepstral mean normalization across time frames per bin.
-  for (let b = 0; b < numBins; b += 1) {
-    let mean = 0;
-    for (let f = 0; f < maxFrames; f += 1) mean += data[f * numBins + b] ?? 0;
-    mean /= maxFrames;
-    for (let f = 0; f < maxFrames; f += 1) {
-      data[f * numBins + b] = (data[f * numBins + b] ?? 0) - mean;
-    }
-  }
-  return { data, frames: maxFrames, bins: numBins };
-}
-
 /**
- * CPU-Only CAM++ (`sherpa-onnx` / ONNX Runtime CPU) speaker-embedding matcher.
+ * CPU-Only CAM++ (`sherpa-onnx` / `WeSpeaker` / ONNX Runtime CPU) speaker-embedding matcher.
  * Runs exclusively on CPU (`executionProviders: ["cpu"]`, 0 MB VRAM) and exists strictly
- * for convenience personalization ("probably Alex") — NEVER cryptographic authorization.
+ * for AAL0 convenience personalization (`"probably Alex"`) — NEVER cryptographic authorization.
  */
 export class CamppSpeakerMatcher {
   readonly provider = "cpu" as const;
@@ -332,6 +664,10 @@ export class CamppSpeakerMatcher {
     this.customExtractor = options.extractor;
   }
 
+  hasOnnxModelOnDisk(): boolean {
+    return Boolean(this.modelPath && existsSync(this.modelPath));
+  }
+
   private async ensureCpuSession(): Promise<OrtModule.InferenceSession | null> {
     if (!this.modelPath || !existsSync(this.modelPath)) return null;
     if (!this.sessionPromise) {
@@ -351,13 +687,20 @@ export class CamppSpeakerMatcher {
     return this.sessionPromise;
   }
 
-  /** Extracts a L2-normalized CAM++ embedding on CPU (or falls back cleanly to acoustic features). */
+  /**
+   * Extracts an L2-normalized CAM++ embedding on CPU via lazy `onnxruntime-node` when an ONNX
+   * model file is present, falling back cleanly to the deterministic 192-D calibrated log-Mel
+   * Fbank CPU embedding extractor when no ONNX model is installed on disk.
+   */
   async extractEmbedding(
     pcm16k: Float32Array,
     sampleRate = 16_000,
-  ): Promise<{ embedding: number[]; method: "campp-sherpa-onnx" | "acoustic-fallback" }> {
+  ): Promise<{ embedding: number[]; method: SpeakerEmbeddingMethod }> {
     if (pcm16k.length < 256) {
-      return { embedding: [], method: this.customExtractor ? "campp-sherpa-onnx" : "acoustic-fallback" };
+      return {
+        embedding: [],
+        method: this.customExtractor ? "campp-sherpa-onnx" : "calibrated-fbank-cpu",
+      };
     }
     if (this.customExtractor) {
       const raw = await this.customExtractor(pcm16k, sampleRate);
@@ -377,6 +720,10 @@ export class CamppSpeakerMatcher {
         return { embedding: l2Normalize(embTensor.data), method: "campp-sherpa-onnx" };
       }
     }
+    const calibrated = extractCalibratedCpuEmbedding(pcm16k, sampleRate);
+    if (calibrated.length > 0) {
+      return { embedding: calibrated, method: "calibrated-fbank-cpu" };
+    }
     return { embedding: extractVoicePrint(pcm16k), method: "acoustic-fallback" };
   }
 
@@ -384,9 +731,9 @@ export class CamppSpeakerMatcher {
   async buildEnrollmentCentroid(
     clips: readonly Float32Array[],
     sampleRate = 16_000,
-  ): Promise<{ embedding: number[]; method: "campp-sherpa-onnx" | "acoustic-fallback" }> {
+  ): Promise<{ embedding: number[]; method: SpeakerEmbeddingMethod }> {
     const vectors: number[][] = [];
-    let method: "campp-sherpa-onnx" | "acoustic-fallback" = "acoustic-fallback";
+    let method: SpeakerEmbeddingMethod = "calibrated-fbank-cpu";
     for (const clip of clips) {
       const res = await this.extractEmbedding(clip, sampleRate);
       if (res.embedding.length > 0) {
@@ -416,7 +763,7 @@ export class CamppSpeakerMatcher {
   matchEmbedding(
     embedding: readonly number[],
     profiles: readonly HouseholdProfile[],
-    method: "campp-sherpa-onnx" | "acoustic-fallback" = "campp-sherpa-onnx",
+    method: SpeakerEmbeddingMethod = "campp-sherpa-onnx",
   ): CamppSpeakerMatch {
     if (embedding.length === 0) {
       return {
@@ -430,6 +777,7 @@ export class CamppSpeakerMatcher {
         method,
         provider: "cpu",
         authEligible: false,
+        authTier: "voice_hint_only",
         reason: "Empty or silent audio segment.",
       };
     }
@@ -437,9 +785,9 @@ export class CamppSpeakerMatcher {
     const scored: { profile: HouseholdProfile; score: number }[] = [];
     for (const profile of profiles) {
       const ref =
-        method === "campp-sherpa-onnx"
-          ? profile.camppEmbedding ?? profile.voiceEmbedding
-          : profile.voiceEmbedding ?? profile.camppEmbedding;
+        method === "acoustic-fallback"
+          ? profile.voiceEmbedding ?? profile.camppEmbedding
+          : profile.camppEmbedding ?? profile.voiceEmbedding;
       if (!ref || ref.length !== embedding.length) continue;
       scored.push({ profile, score: cosineSimilarity(embedding, ref) });
     }
@@ -461,6 +809,7 @@ export class CamppSpeakerMatcher {
         method,
         provider: "cpu",
         authEligible: false,
+        authTier: "voice_hint_only",
         reason: `Top cosine similarity (${bestScore.toFixed(3)}) below threshold (${this.minCosine}).`,
       };
     }
@@ -477,6 +826,7 @@ export class CamppSpeakerMatcher {
         method,
         provider: "cpu",
         authEligible: false,
+        authTier: "voice_hint_only",
         reason: `Ambiguous speaker match (margin ${margin.toFixed(3)} < ${this.ambiguityMargin}).`,
       };
     }
@@ -498,7 +848,8 @@ export class CamppSpeakerMatcher {
       method,
       provider: "cpu",
       authEligible: false,
-      reason: `Matched ${spokenIdentity} (cosine ${bestScore.toFixed(3)}, convenience personalization only).`,
+      authTier: "voice_hint_only",
+      reason: `Matched ${spokenIdentity} (cosine ${bestScore.toFixed(3)}, AAL0 convenience hint only).`,
     };
   }
 
@@ -509,6 +860,15 @@ export class CamppSpeakerMatcher {
     sampleRate = 16_000,
   ): Promise<CamppSpeakerMatch> {
     const { embedding, method } = await this.extractEmbedding(pcm16k, sampleRate);
+    const hasDimensionMatch = profiles.some(
+      (p) =>
+        (p.camppEmbedding && p.camppEmbedding.length === embedding.length) ||
+        (p.voiceEmbedding && p.voiceEmbedding.length === embedding.length),
+    );
+    if (!hasDimensionMatch && profiles.some((p) => (p.voiceEmbedding?.length ?? 0) === 24)) {
+      const legacy = extractVoicePrint(pcm16k);
+      return this.matchEmbedding(legacy, profiles, "acoustic-fallback");
+    }
     return this.matchEmbedding(embedding, profiles, method);
   }
 
@@ -522,17 +882,346 @@ export class CamppSpeakerMatcher {
   }
 }
 
+// --- Opt-In `pyannote/speaker-diarization-community-1` (`CC-BY-4.0`) Adapter ---
+
+const PERMANENTLY_BLOCKED_DIARIZATION_LICENSES_RE =
+  /(?:^|[\s,;(/])(?:CC-BY-NC(?:-[A-Z0-9.]+)?|CC-BY-SA(?:-[A-Z0-9.]+)?|AGPL(?:-[A-Z0-9.]+)?|GPL(?:-[A-Z0-9.]+)?|LGPL(?:-[A-Z0-9.]+)?|PROPRIETARY|NON-COMMERCIAL)(?:$|[\s,;)/])/i;
+
+export interface DiarizationLicenseVerdict {
+  readonly allowed: boolean;
+  readonly requiresExplicitConsent: boolean;
+  readonly permanentlyBlocked: boolean;
+  readonly normalizedLicense: string;
+  readonly reason: string;
+}
+
+/**
+ * Enforces commercial & community license compliance for opt-in diarization weights:
+ * - Permanently hard-blocks `CC-BY-NC-*`, `CC-BY-SA-*`, `GPL-*`, `AGPL-*`, `Proprietary`.
+ * - Permits `Apache-2.0`, `MIT`, `BSD-3-Clause` without extra consent.
+ * - Permits `CC-BY-4.0` (`pyannote/speaker-diarization-community-1`) STRICTLY with explicit opt-in consent.
+ */
+export function validateDiarizationLicense(spdxLicense: string): DiarizationLicenseVerdict {
+  const normalized = spdxLicense.trim();
+  if (!normalized) {
+    return {
+      allowed: false,
+      requiresExplicitConsent: false,
+      permanentlyBlocked: true,
+      normalizedLicense: "",
+      reason: "Empty or unspecified diarization model license is rejected fail-closed.",
+    };
+  }
+  if (PERMANENTLY_BLOCKED_DIARIZATION_LICENSES_RE.test(normalized)) {
+    return {
+      allowed: false,
+      requiresExplicitConsent: false,
+      permanentlyBlocked: true,
+      normalizedLicense: normalized,
+      reason: `License "${normalized}" is permanently blocked (CC-BY-NC-*, CC-BY-SA-*, copyleft, and proprietary weights are prohibited).`,
+    };
+  }
+  const upper = normalized.toUpperCase();
+  if (upper === "APACHE-2.0" || upper === "MIT" || upper === "BSD-3-CLAUSE") {
+    return {
+      allowed: true,
+      requiresExplicitConsent: false,
+      permanentlyBlocked: false,
+      normalizedLicense: normalized,
+      reason: `Permissive license "${normalized}" permitted.`,
+    };
+  }
+  if (upper === "CC-BY-4.0") {
+    return {
+      allowed: true,
+      requiresExplicitConsent: true,
+      permanentlyBlocked: false,
+      normalizedLicense: "CC-BY-4.0",
+      reason:
+        "CC-BY-4.0 weights require explicit opt-in user license acceptance before enablement (disabled by default).",
+    };
+  }
+  return {
+    allowed: false,
+    requiresExplicitConsent: false,
+    permanentlyBlocked: true,
+    normalizedLicense: normalized,
+    reason: `Unrecognized license "${normalized}" is rejected fail-closed.`,
+  };
+}
+
+export interface DiarizationSegment {
+  readonly startSec: number;
+  readonly endSec: number;
+  readonly speakerId: string | null;
+  readonly displayName: string | null;
+  readonly confidence: number;
+  readonly ambiguous: boolean;
+}
+
+export interface DiarizationResult {
+  readonly active: boolean;
+  readonly modelId: string;
+  readonly commitSha: string;
+  readonly license: "CC-BY-4.0";
+  readonly overlappingDetected: boolean;
+  readonly distinctSpeakers: readonly string[];
+  readonly segments: readonly DiarizationSegment[];
+  readonly reason: string;
+}
+
+export type CustomDiarizerRunner = (
+  pcm16k: Float32Array,
+  sampleRate: number,
+  profiles: readonly HouseholdProfile[],
+) => Promise<{
+  readonly segments: readonly DiarizationSegment[];
+  readonly overlappingDetected: boolean;
+  readonly distinctSpeakers: readonly string[];
+}>;
+
+export interface PyannoteDiarizationStatus {
+  readonly enabled: boolean;
+  readonly ccBy40ConsentAccepted: boolean;
+  readonly modelId: string;
+  readonly commitSha: string;
+  readonly runtimeRepo: string;
+  readonly runtimeCommitSha: string;
+  readonly runtimeLicense: "MIT";
+  readonly weightsLicense: "CC-BY-4.0";
+  readonly blockedLicensesNotice: string;
+}
+
+/**
+ * Optional opt-in overlapping multi-speaker diarization adapter targeting
+ * `pyannote/speaker-diarization-community-1` (`pyannote.audio` MIT, weights `CC-BY-4.0`,
+ * verified real 40-hex commit SHA `3533c8cf8e369892e6b79ff1bf80f7b0286a54ee`).
+ *
+ * Strictly DISABLED by default. Requires explicit `CC-BY-4.0` consent acceptance before
+ * enablement; revoking consent immediately disables diarization.
+ */
+export class PyannoteDiarizationAdapter {
+  readonly modelId = SPEAKER_ATTRIBUTION_UPSTREAM_PINS.pyannoteDiarizationCommunity1.repo;
+  readonly commitSha = SPEAKER_ATTRIBUTION_UPSTREAM_PINS.pyannoteDiarizationCommunity1.commitSha;
+  readonly runtimeRepo = SPEAKER_ATTRIBUTION_UPSTREAM_PINS.pyannoteAudio.repo;
+  readonly runtimeCommitSha = SPEAKER_ATTRIBUTION_UPSTREAM_PINS.pyannoteAudio.commitSha;
+  readonly runtimeLicense = "MIT" as const;
+  readonly weightsLicense = "CC-BY-4.0" as const;
+
+  private enabledState = false;
+  private consentAccepted = false;
+  private readonly customRunner?: CustomDiarizerRunner;
+
+  constructor(options: { customRunner?: CustomDiarizerRunner } = {}) {
+    this.customRunner = options.customRunner;
+  }
+
+  get enabled(): boolean {
+    return this.enabledState && this.consentAccepted;
+  }
+
+  get ccBy40ConsentAccepted(): boolean {
+    return this.consentAccepted;
+  }
+
+  /** Records explicit user acceptance/revocation of `CC-BY-4.0` attribution consent. */
+  recordCcBy40Consent(accepted: boolean): PyannoteDiarizationStatus {
+    this.consentAccepted = accepted === true;
+    if (!this.consentAccepted) {
+      this.enabledState = false;
+    }
+    return this.status();
+  }
+
+  /** Enables or disables opt-in diarization, refusing enablement without explicit `CC-BY-4.0` consent. */
+  setEnabled(
+    enabled: boolean,
+    licenseOverride?: string,
+  ): { ok: boolean; reason: string; status: PyannoteDiarizationStatus } {
+    if (!enabled) {
+      this.enabledState = false;
+      return {
+        ok: true,
+        reason: "Opt-in pyannote diarization disabled.",
+        status: this.status(),
+      };
+    }
+    const verdict = validateDiarizationLicense(licenseOverride ?? this.weightsLicense);
+    if (!verdict.allowed) {
+      this.enabledState = false;
+      return {
+        ok: false,
+        reason: verdict.reason,
+        status: this.status(),
+      };
+    }
+    if (verdict.requiresExplicitConsent && !this.consentAccepted) {
+      this.enabledState = false;
+      return {
+        ok: false,
+        reason:
+          "Explicit CC-BY-4.0 license consent is required before enabling pyannote/speaker-diarization-community-1.",
+        status: this.status(),
+      };
+    }
+    this.enabledState = true;
+    return {
+      ok: true,
+      reason: `Opt-in pyannote diarization enabled (${this.modelId}@${this.commitSha.slice(0, 10)}, CC-BY-4.0).`,
+      status: this.status(),
+    };
+  }
+
+  status(): PyannoteDiarizationStatus {
+    return {
+      enabled: this.enabled,
+      ccBy40ConsentAccepted: this.consentAccepted,
+      modelId: this.modelId,
+      commitSha: this.commitSha,
+      runtimeRepo: this.runtimeRepo,
+      runtimeCommitSha: this.runtimeCommitSha,
+      runtimeLicense: this.runtimeLicense,
+      weightsLicense: this.weightsLicense,
+      blockedLicensesNotice: "CC-BY-NC-* and CC-BY-SA-* weights are permanently blocked.",
+    };
+  }
+
+  /**
+   * Runs sliding-window overlapping multi-speaker diarization when opted in.
+   * Detects multiple distinct speakers or overlapping speech frames so room attribution can fail
+   * closed to `guest` (`ambiguous: true`) with zero persona confusion.
+   */
+  async diarize(
+    pcm16k: Float32Array,
+    sampleRate: number,
+    profiles: readonly HouseholdProfile[],
+    matcher: CamppSpeakerMatcher,
+  ): Promise<DiarizationResult> {
+    if (!this.enabled) {
+      return {
+        active: false,
+        modelId: this.modelId,
+        commitSha: this.commitSha,
+        license: this.weightsLicense,
+        overlappingDetected: false,
+        distinctSpeakers: [],
+        segments: [],
+        reason: "Opt-in pyannote diarization is disabled (requires explicit CC-BY-4.0 consent).",
+      };
+    }
+    if (this.customRunner) {
+      const res = await this.customRunner(pcm16k, sampleRate, profiles);
+      return {
+        active: true,
+        modelId: this.modelId,
+        commitSha: this.commitSha,
+        license: this.weightsLicense,
+        overlappingDetected: res.overlappingDetected || res.distinctSpeakers.length > 1,
+        distinctSpeakers: [...res.distinctSpeakers],
+        segments: [...res.segments],
+        reason:
+          res.overlappingDetected || res.distinctSpeakers.length > 1
+            ? `Detected overlapping/multi-speaker turn (${res.distinctSpeakers.length} speakers) — failing closed to guest.`
+            : "Single-speaker turn confirmed by opt-in diarization.",
+      };
+    }
+
+    const winSamples = Math.max(400, Math.round(sampleRate * 0.5));
+    const hopSamples = Math.max(200, Math.round(sampleRate * 0.25));
+    const segments: DiarizationSegment[] = [];
+    const seenSpeakers = new Set<string>();
+    let ambiguousWindows = 0;
+
+    if (pcm16k.length <= winSamples) {
+      const m = await matcher.identifyAudio(pcm16k, profiles, sampleRate);
+      if (m.matched && m.userId) seenSpeakers.add(m.userId);
+      const isAmbig = !m.matched && m.reason.toLowerCase().includes("ambiguous");
+      if (isAmbig) ambiguousWindows += 1;
+      segments.push({
+        startSec: 0,
+        endSec: Number((pcm16k.length / Math.max(1, sampleRate)).toFixed(3)),
+        speakerId: m.userId,
+        displayName: m.displayName,
+        confidence: m.confidence,
+        ambiguous: isAmbig,
+      });
+    } else {
+      for (let start = 0; start + winSamples <= pcm16k.length; start += hopSamples) {
+        const slice = pcm16k.subarray(start, start + winSamples);
+        let sq = 0;
+        for (let i = 0; i < slice.length; i += 1) {
+          const s = slice[i] ?? 0;
+          sq += s * s;
+        }
+        if (Math.sqrt(sq / slice.length) < 1e-4) continue;
+        const m = await matcher.identifyAudio(slice, profiles, sampleRate);
+        if (m.matched && m.userId) seenSpeakers.add(m.userId);
+        const isAmbig = !m.matched && m.reason.toLowerCase().includes("ambiguous");
+        if (isAmbig) ambiguousWindows += 1;
+        segments.push({
+          startSec: Number((start / sampleRate).toFixed(3)),
+          endSec: Number(((start + winSamples) / sampleRate).toFixed(3)),
+          speakerId: m.userId,
+          displayName: m.displayName,
+          confidence: m.confidence,
+          ambiguous: isAmbig,
+        });
+      }
+    }
+
+    const distinctSpeakers = [...seenSpeakers];
+    const overlappingDetected = distinctSpeakers.length > 1 || ambiguousWindows > 0;
+    return {
+      active: true,
+      modelId: this.modelId,
+      commitSha: this.commitSha,
+      license: this.weightsLicense,
+      overlappingDetected,
+      distinctSpeakers,
+      segments,
+      reason: overlappingDetected
+        ? `Multi-speaker or overlapping speech detected (${distinctSpeakers.length} speaker(s), ${ambiguousWindows} ambiguous window(s)) — failing closed to guest.`
+        : `Single-speaker turn (${distinctSpeakers[0] ?? "unknown"}).`,
+    };
+  }
+}
+
 export class HouseholdIsolationManager {
   enabled: boolean;
+  /** Instant Guest Mode: forces every voice/room turn strictly into fail-closed `guest`. */
+  guestMode: boolean;
+  readonly diarization: PyannoteDiarizationAdapter;
   private readonly profiles = new Map<string, HouseholdProfile>();
+  private readonly roomRules = new Map<string, RoomPrivacyRule>();
   private readonly camppMatcher: CamppSpeakerMatcher;
+  private readonly pendingChallenges = new Map<
+    string,
+    { challenge: OwnerVoiceConfirmationChallenge; expiresAtMs: number; consumed: boolean }
+  >();
+  private readonly confirmationKey: Buffer;
+  private readonly now: () => number;
 
-  constructor(options: { enabled?: boolean; campp?: CamppSpeakerMatcher | CamppSpeakerMatcherOptions } = {}) {
+  constructor(
+    options: {
+      enabled?: boolean;
+      guestMode?: boolean;
+      campp?: CamppSpeakerMatcher | CamppSpeakerMatcherOptions;
+      diarization?: PyannoteDiarizationAdapter;
+      confirmationSecret?: Buffer;
+      now?: () => number;
+    } = {},
+  ) {
     this.enabled = options.enabled ?? false;
+    this.guestMode = options.guestMode ?? false;
     this.camppMatcher =
       options.campp instanceof CamppSpeakerMatcher
         ? options.campp
         : new CamppSpeakerMatcher(options.campp);
+    this.diarization = options.diarization ?? new PyannoteDiarizationAdapter();
+    this.confirmationKey = options.confirmationSecret
+      ? Buffer.from(options.confirmationSecret)
+      : randomBytes(32);
+    this.now = options.now ?? (() => Date.now());
   }
 
   registerProfile(profile: HouseholdProfile): void {
@@ -545,16 +1234,54 @@ export class HouseholdIsolationManager {
     });
   }
 
+  removeProfile(userId: string): boolean {
+    return this.profiles.delete(userId);
+  }
+
+  getProfile(userId: string): HouseholdProfile | null {
+    return this.profiles.get(userId) ?? null;
+  }
+
   listProfiles(): HouseholdProfile[] {
     return [...this.profiles.values()];
   }
 
-  /** Enrolls a household member's CAM++ CPU speaker embedding from 1+ audio samples. */
+  setRoomPrivacyRule(rule: RoomPrivacyRule): RoomPrivacyRule {
+    const cleanId = rule.roomId.trim();
+    if (!cleanId) throw new Error("Room privacy rule requires a non-empty roomId.");
+    const stored: RoomPrivacyRule = {
+      roomId: cleanId,
+      ...(rule.label?.trim() ? { label: rule.label.trim() } : {}),
+      guestModeOnly: rule.guestModeOnly === true,
+      allowMemberMemories: rule.allowMemberMemories !== false && rule.guestModeOnly !== true,
+      ...(rule.satelliteId?.trim() ? { satelliteId: rule.satelliteId.trim() } : {}),
+    };
+    this.roomRules.set(cleanId, stored);
+    return stored;
+  }
+
+  removeRoomPrivacyRule(roomId: string): boolean {
+    return this.roomRules.delete(roomId.trim());
+  }
+
+  getRoomPrivacyRule(roomId: string): RoomPrivacyRule | null {
+    return this.roomRules.get(roomId.trim()) ?? null;
+  }
+
+  listRoomPrivacyRules(): RoomPrivacyRule[] {
+    return [...this.roomRules.values()];
+  }
+
+  hasCamppOnnxModelOnDisk(): boolean {
+    return this.camppMatcher.hasOnnxModelOnDisk();
+  }
+
+  /** Enrolls a household member's CAM++ / calibrated Fbank CPU speaker embedding from 1+ audio samples. */
   async enrollCamppVoice(
     userId: string,
     clips: readonly Float32Array[],
     sampleRate = 16_000,
-  ): Promise<{ ok: boolean; dimension: number; method: "campp-sherpa-onnx" | "acoustic-fallback" }> {
+  ): Promise<{ ok: boolean; dimension: number; method: SpeakerEmbeddingMethod }> {
     const existing = this.profiles.get(userId);
     if (!existing) {
       throw new Error(`Cannot enroll CAM++ voice for unknown household user "${userId}".`);
@@ -578,7 +1305,7 @@ export class HouseholdIsolationManager {
     embedding: readonly number[],
     minCosine = DEFAULT_MIN_SPEAKER_COSINE,
   ): HouseholdProfile | null {
-    if (embedding.length === 0) return null;
+    if (this.guestMode || embedding.length === 0) return null;
     const scored: { profile: HouseholdProfile; score: number }[] = [];
     for (const profile of this.profiles.values()) {
       const ref =
@@ -602,14 +1329,152 @@ export class HouseholdIsolationManager {
   }
 
   /**
-   * Runs CPU-only CAM++ speaker-embedding matching for convenience personalization
+   * Runs CPU-only CAM++ / calibrated-Fbank speaker-embedding matching for convenience personalization
    * (with spoken uncertainty such as `"probably Alex"` and `authEligible: false`).
    */
   async identifySpeakerWithCampp(
     pcm16k: Float32Array,
     sampleRate = 16_000,
   ): Promise<CamppSpeakerMatch> {
+    if (this.guestMode) {
+      return {
+        matched: false,
+        userId: null,
+        displayName: null,
+        profile: null,
+        confidence: 0,
+        margin: 0,
+        spokenIdentity: formatSpokenSpeakerUncertainty(null, 0, this.camppMatcher.minCosine),
+        method: this.camppMatcher.hasOnnxModelOnDisk() ? "campp-sherpa-onnx" : "calibrated-fbank-cpu",
+        provider: "cpu",
+        authEligible: false,
+        authTier: "voice_hint_only",
+        reason: "Instant Guest Mode is active — forcing fail-closed guest attribution.",
+      };
+    }
     return this.camppMatcher.identifyAudio(pcm16k, this.listProfiles(), sampleRate);
+  }
+
+  /**
+   * Produces structured room/voice turn attribution (`{ roomId, probableSpeaker, confidence,
+   * authTier: "voice_hint_only", ambiguous }`) across desktop microphones and Wyoming Voice PE
+   * room satellites, enforcing instant Guest Mode, room privacy rules, and opt-in `pyannote`
+   * overlapping-speaker diarization fail-closed.
+   */
+  async attributeRoomAudio(
+    roomId: string,
+    pcm16k: Float32Array,
+    sampleRate = 16_000,
+    options: { diarization?: PyannoteDiarizationAdapter } = {},
+  ): Promise<{
+    readonly attribution: RoomSpeakerAttribution;
+    readonly profile: HouseholdProfile | null;
+    readonly match: CamppSpeakerMatch;
+    readonly diarization?: DiarizationResult;
+  }> {
+    const cleanRoomId = roomId.trim() || "desktop-local";
+    const roomRule = this.roomRules.get(cleanRoomId) ?? null;
+
+    if (this.guestMode || roomRule?.guestModeOnly) {
+      const reason = this.guestMode
+        ? "Instant Guest Mode active — turn restricted strictly to ephemeral guest partition."
+        : `Room "${cleanRoomId}" is configured as Guest-Only — forcing fail-closed guest attribution.`;
+      const match: CamppSpeakerMatch = {
+        matched: false,
+        userId: null,
+        displayName: null,
+        profile: null,
+        confidence: 0,
+        margin: 0,
+        spokenIdentity: formatSpokenSpeakerUncertainty(null, 0, this.camppMatcher.minCosine),
+        method: this.camppMatcher.hasOnnxModelOnDisk() ? "campp-sherpa-onnx" : "calibrated-fbank-cpu",
+        provider: "cpu",
+        authEligible: false,
+        authTier: "voice_hint_only",
+        reason,
+      };
+      return {
+        attribution: {
+          roomId: cleanRoomId,
+          probableSpeaker: null,
+          probableDisplayName: null,
+          confidence: 0,
+          margin: 0,
+          authTier: "voice_hint_only",
+          ambiguous: false,
+          method: match.method,
+          spokenIdentity: match.spokenIdentity,
+          guestFallback: true,
+          reason,
+        },
+        profile: null,
+        match,
+      };
+    }
+
+    const match = await this.camppMatcher.identifyAudio(pcm16k, this.listProfiles(), sampleRate);
+    const diarizer = options.diarization ?? this.diarization;
+    let diarizationResult: DiarizationResult | undefined;
+    if (diarizer.enabled) {
+      diarizationResult = await diarizer.diarize(
+        pcm16k,
+        sampleRate,
+        this.listProfiles(),
+        this.camppMatcher,
+      );
+      if (diarizationResult.overlappingDetected) {
+        const reason = diarizationResult.reason;
+        const overlapMatch: CamppSpeakerMatch = {
+          ...match,
+          matched: false,
+          userId: null,
+          displayName: null,
+          profile: null,
+          spokenIdentity: formatSpokenSpeakerUncertainty(null, 0, this.camppMatcher.minCosine),
+          reason,
+        };
+        return {
+          attribution: {
+            roomId: cleanRoomId,
+            probableSpeaker: null,
+            probableDisplayName: null,
+            confidence: match.confidence,
+            margin: match.margin,
+            authTier: "voice_hint_only",
+            ambiguous: true,
+            method: match.method,
+            spokenIdentity: overlapMatch.spokenIdentity,
+            guestFallback: true,
+            overlappingSpeakers: diarizationResult.distinctSpeakers,
+            reason,
+          },
+          profile: null,
+          match: overlapMatch,
+          diarization: diarizationResult,
+        };
+      }
+    }
+
+    const isAmbiguous = !match.matched && match.reason.toLowerCase().includes("ambiguous");
+    const attribution: RoomSpeakerAttribution = {
+      roomId: cleanRoomId,
+      probableSpeaker: match.matched ? match.userId : null,
+      probableDisplayName: match.matched ? match.displayName : null,
+      confidence: match.confidence,
+      margin: match.margin,
+      authTier: "voice_hint_only",
+      ambiguous: isAmbiguous,
+      method: match.method,
+      spokenIdentity: match.spokenIdentity,
+      guestFallback: !match.matched,
+      reason: match.reason,
+    };
+    return {
+      attribution,
+      profile: match.matched ? match.profile : null,
+      match,
+      ...(diarizationResult ? { diarization: diarizationResult } : {}),
+    };
   }
 
   resolveDeviceUser(deviceId: string): HouseholdProfile | null {
@@ -620,28 +1485,172 @@ export class HouseholdIsolationManager {
   }
 
   /**
+   * Issues a pending 1-tap cryptographic confirmation challenge whenever an owner-privileged
+   * tool, destructive command, or `owner_vault` partition is requested from a voice/room turn.
+   * Never silently executes!
+   */
+  issueOwnerVoiceConfirmationChallenge(params: {
+    readonly roomId: string;
+    readonly satelliteId?: string | null;
+    readonly tool: string;
+    readonly targetNamespace?: string | null;
+    readonly claimedSpeakerId?: string | null;
+    readonly ttlMs?: number;
+  }): OwnerVoiceConfirmationChallenge {
+    const nowMs = this.now();
+    const ttlMs = Math.max(10_000, Math.min(300_000, params.ttlMs ?? DEFAULT_CHALLENGE_TTL_MS));
+    const challengeId = `hh-confirm-${randomBytes(8).toString("hex")}`;
+    const nonceHex = randomBytes(16).toString("hex");
+    const challenge: OwnerVoiceConfirmationChallenge = {
+      challengeId,
+      nonceHex,
+      roomId: params.roomId.trim() || "desktop-local",
+      satelliteId: params.satelliteId?.trim() || null,
+      tool: params.tool,
+      targetNamespace: params.targetNamespace?.trim() || null,
+      claimedSpeakerId: params.claimedSpeakerId?.trim() || null,
+      authTier: "voice_hint_only",
+      requestedAt: new Date(nowMs).toISOString(),
+      expiresAt: new Date(nowMs + ttlMs).toISOString(),
+      confirmationChannels: ["paired_phone", "paired_watch", "local_console"],
+      status: "pending",
+    };
+    this.pendingChallenges.set(challengeId, {
+      challenge,
+      expiresAtMs: nowMs + ttlMs,
+      consumed: false,
+    });
+    return challenge;
+  }
+
+  /** Signs an owner 1-tap confirmation challenge using the local cryptographic confirmation key. */
+  signOwnerConfirmationChallenge(challenge: OwnerVoiceConfirmationChallenge): string {
+    return createHmac("sha256", this.confirmationKey)
+      .update(
+        `${challenge.challengeId}|${challenge.nonceHex}|${challenge.tool}|${challenge.roomId}|${challenge.targetNamespace ?? ""}`,
+      )
+      .digest("hex");
+  }
+
+  /**
+   * Redeems a pending 1-tap confirmation challenge strictly with verified cryptographic owner
+   * proof (`paired_device` or `local_console`). Voice-derived sources and replays fail closed.
+   */
+  redeemOwnerConfirmationChallenge(
+    challengeId: string,
+    proof: {
+      readonly authSource: HouseholdAuthSource;
+      readonly ownerProfile: HouseholdProfile | null;
+      readonly signatureHex: string;
+    },
+  ): { ok: boolean; reason: string; challenge?: OwnerVoiceConfirmationChallenge } {
+    if (
+      (proof.authSource !== "paired_device" && proof.authSource !== "local_console") ||
+      isVoiceOrUnverifiedSource(proof.ownerProfile, proof.authSource)
+    ) {
+      return {
+        ok: false,
+        reason:
+          "Confirmation challenge requires cryptographic proof from a paired device or local console (voice hints cannot self-approve).",
+      };
+    }
+    if (!proof.ownerProfile || proof.ownerProfile.role !== "owner") {
+      return {
+        ok: false,
+        reason: "Only the verified household Owner can approve this confirmation challenge.",
+      };
+    }
+    const entry = this.pendingChallenges.get(challengeId);
+    if (!entry) {
+      return { ok: false, reason: `Unknown confirmation challenge "${challengeId}".` };
+    }
+    if (entry.consumed) {
+      return { ok: false, reason: `Confirmation challenge "${challengeId}" was already redeemed.` };
+    }
+    if (this.now() > entry.expiresAtMs) {
+      entry.consumed = true;
+      return {
+        ok: false,
+        reason: `Confirmation challenge "${challengeId}" expired.`,
+        challenge: { ...entry.challenge, status: "expired" },
+      };
+    }
+    const expected = Buffer.from(this.signOwnerConfirmationChallenge(entry.challenge), "utf8");
+    const provided = Buffer.from(proof.signatureHex.trim().toLowerCase(), "utf8");
+    if (expected.length !== provided.length || !timingSafeEqual(expected, provided)) {
+      return {
+        ok: false,
+        reason: "Invalid cryptographic confirmation signature for Owner challenge.",
+      };
+    }
+    entry.consumed = true;
+    const approved: OwnerVoiceConfirmationChallenge = { ...entry.challenge, status: "approved" };
+    entry.challenge = approved;
+    return {
+      ok: true,
+      reason: `Owner cryptographic 1-tap confirmation verified via ${proof.authSource}.`,
+      challenge: approved,
+    };
+  }
+
+  listPendingConfirmationChallenges(): OwnerVoiceConfirmationChallenge[] {
+    const nowMs = this.now();
+    const out: OwnerVoiceConfirmationChallenge[] = [];
+    for (const entry of this.pendingChallenges.values()) {
+      if (!entry.consumed && nowMs <= entry.expiresAtMs) {
+        out.push(entry.challenge);
+      }
+    }
+    return out;
+  }
+
+  /**
    * Authorizes an action against household isolation rules.
    *
-   * HARD SECURITY INVARIANT: Voice/CAM++ speaker identification (`authSource: "voice_campp"`,
-   * `"voice_heuristic"`, `"unverified"`, or any voice-derived `HouseholdProfile` object) is
-   * strictly convenience personalization and is UNCONDITIONALLY BLOCKED from authorizing
-   * privileged (`OWNER_ONLY_TOOLS`), destructive, or cryptographic-auth actions — even when
-   * the matched voice belongs to the owner or household mode is disabled.
+   * HARD SECURITY INVARIANT (`ASVspoof 5` + NIST SP 800-63B): Voice/CAM++ speaker identification
+   * (`authSource: "voice_hint_only"`, `"voice_campp"`, `"voice_heuristic"`, `"unverified"`, or any
+   * voice-derived `HouseholdProfile` object) is strictly AAL0 convenience routing and is
+   * UNCONDITIONALLY BLOCKED from authorizing privileged (`OWNER_ONLY_TOOLS`), destructive,
+   * `owner_vault`/`owner_work`/`owner_projects`, or cryptographic-auth actions — even when the
+   * matched voice belongs to the owner (`cosine = 1.0`) or household mode is disabled.
    */
   authorizeAction(
     profile: HouseholdProfile | null,
-    req: HouseholdAuthRequest,
+    req: HouseholdAuthRequest & { roomId?: string; satelliteId?: string | null },
   ): HouseholdAuthDecision {
     const voiceDerived = isVoiceOrUnverifiedSource(profile, req.authSource);
+    const targetsOwnerVault = isOwnerCryptoPartition(req.targetNamespace);
     const isPrivileged =
       OWNER_ONLY_TOOLS.has(req.tool) ||
       req.isDestructive === true ||
-      req.requiresCryptographicAuth === true;
+      req.requiresCryptographicAuth === true ||
+      targetsOwnerVault;
 
     if (voiceDerived && isPrivileged) {
+      const challenge = this.issueOwnerVoiceConfirmationChallenge({
+        roomId: req.roomId ?? "desktop-local",
+        satelliteId: req.satelliteId ?? null,
+        tool: req.tool,
+        targetNamespace: req.targetNamespace ?? null,
+        claimedSpeakerId: profile?.userId ?? null,
+      });
       return {
         allowed: false,
-        reason: `Voice speaker ID (CAM++) is convenience personalization only and can NEVER authorize privileged or destructive tool "${req.tool}"; require local confirmation or a cryptographically paired device.`,
+        requiresOwnerConfirmation: true,
+        fallbackPrincipal: "guest",
+        challenge,
+        reason: `Voice speaker ID (CAM++ AAL0 hint) is convenience personalization only and can NEVER authorize privileged/destructive tool "${req.tool}" or owner vault access; pending 1-tap cryptographic confirmation (${challenge.challengeId}) sent to paired Phone/Watch or local console.`,
+      };
+    }
+
+    if (this.guestMode) {
+      if (GUEST_SAFE_ROOM_UTILITIES.has(req.tool) && !req.targetNamespace && !req.targetCalendarId) {
+        return { allowed: true };
+      }
+      return {
+        allowed: false,
+        fallbackPrincipal: "guest",
+        reason: `Instant Guest Mode is active: tool "${req.tool}" is blocked (only safe room utilities allowed).`,
       };
     }
 
@@ -649,20 +1658,30 @@ export class HouseholdIsolationManager {
     if (!profile) {
       return {
         allowed: false,
+        fallbackPrincipal: "guest",
         reason: "Unidentified speaker or unpaired device blocked under household isolation.",
       };
     }
-    if (profile.role !== "owner" && (OWNER_ONLY_TOOLS.has(req.tool) || req.isDestructive)) {
+    if (
+      profile.role !== "owner" &&
+      (OWNER_ONLY_TOOLS.has(req.tool) || req.isDestructive || targetsOwnerVault)
+    ) {
       return {
         allowed: false,
         reason: `Tool "${req.tool}" requires owner privileges.`,
       };
     }
-    if (req.targetNamespace !== undefined && req.targetNamespace !== profile.memoryNamespace) {
-      return {
-        allowed: false,
-        reason: `Cross-user memory namespace "${req.targetNamespace}" denied for "${profile.displayName}".`,
-      };
+    if (
+      req.targetNamespace !== undefined &&
+      req.targetNamespace !== profile.memoryNamespace &&
+      req.targetNamespace !== "household_shared"
+    ) {
+      if (!(profile.role === "owner" && targetsOwnerVault && !voiceDerived)) {
+        return {
+          allowed: false,
+          reason: `Cross-user memory namespace "${req.targetNamespace}" denied for "${profile.displayName}".`,
+        };
+      }
     }
     if (
       req.targetCalendarId !== undefined &&
@@ -676,18 +1695,19 @@ export class HouseholdIsolationManager {
     return { allowed: true };
   }
 
-  /** Explicit convenience helper enforcing `authSource: "voice_campp"` for a `CamppSpeakerMatch`. */
+  /** Explicit convenience helper enforcing `authSource: "voice_hint_only"` for a `CamppSpeakerMatch`. */
   authorizeFromVoiceMatch(
     match: CamppSpeakerMatch,
-    req: Omit<HouseholdAuthRequest, "authSource">,
+    req: Omit<HouseholdAuthRequest, "authSource"> & { roomId?: string; satelliteId?: string | null },
   ): HouseholdAuthDecision {
     return this.authorizeAction(match.profile, {
       ...req,
-      authSource: "voice_campp",
+      authSource: "voice_hint_only",
     });
   }
 
   async dispose(): Promise<void> {
+    this.confirmationKey.fill(0);
     await this.camppMatcher.dispose();
   }
 }

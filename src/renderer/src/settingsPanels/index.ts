@@ -14,6 +14,7 @@ import { UPDATES_DIAGNOSTICS_NODES } from "./updatesDiagnosticsPanel.ts";
 import { SMART_HOME_MATTER_NODES } from "./smartHomeMatterPanel.ts";
 import { PLUGINS_FORMAL_BADGES_NODES } from "./pluginsFormalBadgePanel.ts";
 import { DREAMING3_COMPARTMENTS_NODES } from "./dreamingCompartmentsPanel.ts";
+import { HOUSEHOLD_ROOMS_NODES } from "./householdRoomsPanel.ts";
 
 /**
  * Synchronously mounts all modular Settings panel subtrees into their placeholder slots
@@ -43,4 +44,5 @@ export function mountSettingsPanels(doc: Document = document): void {
   mountPanelSlot(doc, "slot-smart-home-matter", SMART_HOME_MATTER_NODES);
   mountPanelSlot(doc, "slot-plugins-formal-badges", PLUGINS_FORMAL_BADGES_NODES);
   mountPanelSlot(doc, "slot-dreaming3-compartments", DREAMING3_COMPARTMENTS_NODES);
+  mountPanelSlot(doc, "slot-household-rooms", HOUSEHOLD_ROOMS_NODES);
 }

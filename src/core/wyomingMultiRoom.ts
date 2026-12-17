@@ -14,6 +14,12 @@ import {
   type WyomingEvent,
   type WyomingServiceInfo,
 } from "../../plugins/home-assistant-mqtt/wyoming.ts";
+import type {
+  HouseholdIsolationManager,
+  HouseholdProfile,
+  PyannoteDiarizationAdapter,
+  RoomSpeakerAttribution,
+} from "./household.ts";
 import {
   extractBearerToken,
   isStrictLoopbackHost,
@@ -1059,6 +1065,36 @@ export interface WyomingMultiRoomBridgeOptions extends WyomingBridgeOptions {
     wakeWord: string;
     handoff: WyomingRoomHandoffDecision;
   }) => void;
+  /** Optional household isolation manager for CPU-only CAM++/Fbank room speaker attribution. */
+  readonly household?: HouseholdIsolationManager;
+  /** Optional opt-in `CC-BY-4.0` pyannote multi-speaker diarizer. */
+  readonly diarization?: PyannoteDiarizationAdapter;
+  /** Optional structured attribution callback emitted per Wyoming room utterance. */
+  readonly onSpeakerAttribution?: (event: {
+    readonly satelliteId: string | null;
+    readonly roomId: string;
+    readonly attribution: RoomSpeakerAttribution;
+    readonly profile: HouseholdProfile | null;
+    readonly transcript: string;
+    readonly wakeToTranscriptMs?: number;
+  }) => void;
+}
+
+/** Converts interleaved signed PCM16LE bytes into mono `Float32Array` in `[-1, 1]`. */
+function pcm16LeToMonoFloat32(pcm: Buffer, channels = 1): Float32Array {
+  const ch = Math.max(1, Math.trunc(channels));
+  const frameStride = ch * 2;
+  const frameCount = Math.floor(pcm.length / frameStride);
+  const out = new Float32Array(frameCount);
+  for (let i = 0; i < frameCount; i += 1) {
+    let sum = 0;
+    const base = i * frameStride;
+    for (let c = 0; c < ch; c += 1) {
+      sum += pcm.readInt16LE(base + c * 2) / 32_768;
+    }
+    out[i] = sum / ch;
+  }
+  return out;
 }
 
 interface BoundSocketEntry {
@@ -1114,6 +1150,9 @@ export class WyomingMultiRoomBridgeServer {
   private readonly onSynthesize?: WyomingBridgeOptions["onSynthesize"];
   private readonly onSatelliteEvent?: WyomingBridgeOptions["onSatelliteEvent"];
   private readonly onWakeDetected?: WyomingMultiRoomBridgeOptions["onWakeDetected"];
+  private readonly household?: HouseholdIsolationManager;
+  private readonly diarization?: PyannoteDiarizationAdapter;
+  private readonly onSpeakerAttribution?: WyomingMultiRoomBridgeOptions["onSpeakerAttribution"];
   private readonly inputGate?: WyomingBridgeOptions["inputGate"];
 
   private server: Server | null = null;
@@ -1246,6 +1285,9 @@ export class WyomingMultiRoomBridgeServer {
     this.onSynthesize = options.onSynthesize;
     this.onSatelliteEvent = options.onSatelliteEvent;
     this.onWakeDetected = options.onWakeDetected;
+    this.household = options.household;
+    this.diarization = options.diarization;
+    this.onSpeakerAttribution = options.onSpeakerAttribution;
     this.inputGate = options.inputGate;
   }
 
@@ -2221,8 +2263,28 @@ export class WyomingMultiRoomBridgeServer {
             });
             return;
           }
+          const boundState = boundSatelliteId ? this.router.getSatellite(boundSatelliteId) : null;
+          const activeRoomId = boundState?.roomId ?? this.router.getActiveRoom().roomId ?? "wyoming-room";
+          const turnStartMs = performance.now();
+          let speakerAttribution: RoomSpeakerAttribution | undefined;
+          let attributedProfile: HouseholdProfile | null = null;
           let result: { text: string; language?: string };
           try {
+            if (this.household && audioFormat.width === 2 && combined.length >= 512) {
+              const floatPcm = pcm16LeToMonoFloat32(combined, audioFormat.channels);
+              try {
+                const attrRes = await this.household.attributeRoomAudio(
+                  activeRoomId,
+                  floatPcm,
+                  audioFormat.rate,
+                  this.diarization ? { diarization: this.diarization } : {},
+                );
+                speakerAttribution = attrRes.attribution;
+                attributedProfile = attrRes.profile;
+              } finally {
+                floatPcm.fill(0);
+              }
+            }
             result = await withDeadline(
               this.onTranscribe(combined, audioFormat, {
                 language: pendingLanguage,
@@ -2254,12 +2316,41 @@ export class WyomingMultiRoomBridgeServer {
             });
             return;
           }
+          const wakeToTranscriptMs = Number((performance.now() - turnStartMs).toFixed(3));
+          if (speakerAttribution) {
+            this.onSpeakerAttribution?.({
+              satelliteId: boundSatelliteId,
+              roomId: activeRoomId,
+              attribution: speakerAttribution,
+              profile: attributedProfile,
+              transcript: result.text,
+              wakeToTranscriptMs,
+            });
+          }
           writeEvent({
             type: "transcript",
             data: {
               text: result.text,
               ...(result.language ? { language: result.language } : {}),
               ...(boundSatelliteId ? { satelliteId: boundSatelliteId } : {}),
+              roomId: activeRoomId,
+              ...(speakerAttribution
+                ? {
+                    speakerAttribution: {
+                      roomId: speakerAttribution.roomId,
+                      probableSpeaker: speakerAttribution.probableSpeaker,
+                      probableDisplayName: speakerAttribution.probableDisplayName,
+                      confidence: speakerAttribution.confidence,
+                      authTier: speakerAttribution.authTier,
+                      ambiguous: speakerAttribution.ambiguous,
+                      guestFallback: speakerAttribution.guestFallback,
+                      spokenIdentity: speakerAttribution.spokenIdentity,
+                      ...(speakerAttribution.overlappingSpeakers
+                        ? { overlappingSpeakers: [...speakerAttribution.overlappingSpeakers] }
+                        : {}),
+                    },
+                  }
+                : {}),
             },
           });
           return;

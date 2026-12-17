@@ -125,6 +125,7 @@ import { registerMemoryOsPrivacyIpc } from "./settingsHandlers/memoryOsPrivacyIp
 import { registerSmartHomeDreamingIpc } from "./settingsHandlers/smartHomeDreamingIpc.ts";
 import { registerOnboardingShippingIpc } from "./settingsHandlers/onboardingShippingIpc.ts";
 import { registerComputeAudioIpc } from "./settingsHandlers/computeAudioIpc.ts";
+import { registerHouseholdRoomsIpc } from "./settingsHandlers/householdRoomsIpc.ts";
 import { registerMissionRecoveryIpc } from "./settingsHandlers/missionRecoveryIpc.ts";
 import { registerProjectWatchIpc } from "./settingsHandlers/projectWatchIpc.ts";
 import { registerSecurityGrantsIpc } from "./settingsHandlers/securityGrantsIpc.ts";
@@ -1796,6 +1797,15 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
     registerComputeAudioIpc({
       deps,
       assertSettingsWindow,
+    });
+
+    registerHouseholdRoomsIpc({
+      config,
+      assertSettingsWindow,
+      assertDataUnlocked,
+      getDataDir: () => deps.dataDir?.() || dataDir(),
+      getEncryptedStore: () => deps.encryptedStore?.() ?? null,
+      attachedClient: deps.attachedClient,
     });
   }
 
