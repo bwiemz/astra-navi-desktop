@@ -34,6 +34,12 @@ import type { DoctorReport } from "../core/doctorFix.ts";
 import type { UpdateCheckResult } from "./distribution.ts";
 import type { AvatarStudioBridge } from "./avatarStudioIpc.ts";
 import type {
+  AnlifeBundleBridge,
+  BetaDiagnosticsBridge,
+  ErasureCascadeBridge,
+  MemoryOsBridge,
+} from "./v6MountedIpc.ts";
+import type {
   CallHushingState,
   ExpressiveGpuTtsEngine,
   ExpressiveGpuTtsMode,
@@ -1683,6 +1689,14 @@ export interface SettingsBridge {
   onNeuralAnimationStatus?(listener: (status: StageNeuralAnimationTelemetry) => void): void;
   /** Inspectable, editable multi-project & per-target build watch ledger controls. */
   projectWatch?: ProjectWatchBridge;
+  /** Roadmap v6.0 Track 2: Beta updater channels, 2x <15s Safe Mode rollback, zero-PII Crashpad & interruption telemetry. */
+  betaDiagnostics?: BetaDiagnosticsBridge;
+  /** Roadmap v6.0 Track 2: 6-tier encrypted local Memory OS inspector & bitemporal timeline. */
+  memoryOs?: MemoryOsBridge;
+  /** Roadmap v6.0 Track 2: Widened 7-surface cryptographic erasure cascade & signed receipt log. */
+  erasureCascade?: ErasureCascadeBridge;
+  /** Roadmap v6.0 Track 2: Portable encrypted `.anlife` (`astra.companion.v2`) companion bundle export/import. */
+  anlifeBundle?: AnlifeBundleBridge;
 }
 
 export type PosturePresetId = "companion" | "desktop-helper" | "full-ship-ai";

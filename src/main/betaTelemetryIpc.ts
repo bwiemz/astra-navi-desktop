@@ -7,6 +7,12 @@ import {
   type ExportCrashReportResult,
 } from "../core/crashReport.ts";
 import {
+  processCrashpadDumps,
+  resolveCrashDumpsDir,
+  type CrashpadSummary,
+  type ProcessCrashpadDumpsResult,
+} from "../core/crashSummary.ts";
+import {
   detectNvidiaGpuCapabilities,
   probeLlamaServerFp4Support,
   resolveEffectiveQuantProfile,
@@ -24,6 +30,7 @@ import {
 import {
   type ReleaseChannel,
   type RollbackEvent,
+  type SafeModeRollbackNotice,
   type SignedUpdater,
   type SignedUpdaterStatus,
 } from "../core/signedUpdater.ts";
@@ -44,14 +51,25 @@ export const BETA_TELEMETRY_IPC_CHANNELS = {
   updaterStatus: "beta:updater-status",
   updaterSetChannel: "beta:updater-set-channel",
   updaterRollback: "beta:updater-rollback",
+  updaterSafeModeNotice: "beta:updater-safe-mode-notice",
+  updaterDismissSafeModeNotice: "beta:updater-dismiss-safe-mode-notice",
   crashHealthStatus: "beta:crash-health-status",
   crashReportsSetEnabled: "beta:crash-reports-set-enabled",
   crashReportPreview: "beta:crash-report-preview",
   crashReportExport: "beta:crash-report-export",
+  crashpadSummaries: "beta:crashpad-summaries",
+  crashpadProcessNow: "beta:crashpad-process-now",
   interruptionSummary: "beta:interruption-summary",
   interruptionRecordReaction: "beta:interruption-record-reaction",
   interruptionExportJsonl: "beta:interruption-export-jsonl",
 } as const;
+
+export interface CrashpadSummariesResponse {
+  dumpsDir: string;
+  summaries: CrashpadSummary[];
+  purgedRawDumps: number;
+  prunedExpiredDumps: number;
+}
 
 export interface GpuQuantStatusResponse {
   gpuDetection: NvidiaGpuDetectionResult;
@@ -65,6 +83,10 @@ export interface BetaTelemetryIpcDeps {
   signedUpdater(): SignedUpdater | null;
   crashHealthStore(): CrashHealthStore | null;
   interruptionTelemetry(): InterruptionTelemetryStore | null;
+  crashDumpsDir?: () => string | null;
+  appVersion?: () => string;
+  listCrashpadSummaries?: () => Promise<CrashpadSummary[]>;
+  processCrashpadNow?: () => Promise<ProcessCrashpadDumpsResult>;
   llamaBinaryPath?: () => string | null;
   detectGpuOverride?: typeof detectNvidiaGpuCapabilities;
   probeFp4Override?: typeof probeLlamaServerFp4Support;
@@ -181,6 +203,25 @@ export function registerBetaTelemetryIpc(deps: BetaTelemetryIpcDeps): void {
   );
 
   ipcMain.handle(
+    BETA_TELEMETRY_IPC_CHANNELS.updaterSafeModeNotice,
+    async (event): Promise<SafeModeRollbackNotice | null> => {
+      assertTrusted(event);
+      const updater = deps.signedUpdater();
+      return updater ? updater.getSafeModeRollbackNotice() : null;
+    },
+  );
+
+  ipcMain.handle(
+    BETA_TELEMETRY_IPC_CHANNELS.updaterDismissSafeModeNotice,
+    async (event): Promise<{ dismissed: boolean }> => {
+      assertTrusted(event);
+      const updater = deps.signedUpdater();
+      if (!updater) return { dismissed: false };
+      return { dismissed: await updater.dismissSafeModeRollbackNotice() };
+    },
+  );
+
+  ipcMain.handle(
     BETA_TELEMETRY_IPC_CHANNELS.crashHealthStatus,
     async (event): Promise<CrashHealthStatus | null> => {
       assertTrusted(event);
@@ -258,6 +299,61 @@ export function registerBetaTelemetryIpc(deps: BetaTelemetryIpcDeps): void {
         pendingPreviews.delete(approvalDigest);
       }
       return result;
+    },
+  );
+
+  ipcMain.handle(
+    BETA_TELEMETRY_IPC_CHANNELS.crashpadSummaries,
+    async (event): Promise<CrashpadSummariesResponse> => {
+      assertTrusted(event);
+      const dumpsDir = deps.crashDumpsDir?.() || resolveCrashDumpsDir();
+      const crashStore = deps.crashHealthStore();
+      const summaries = deps.listCrashpadSummaries
+        ? await deps.listCrashpadSummaries()
+        : crashStore
+          ? await crashStore.listCrashpadSummaries()
+          : [];
+      return {
+        dumpsDir,
+        summaries,
+        purgedRawDumps: 0,
+        prunedExpiredDumps: 0,
+      };
+    },
+  );
+
+  ipcMain.handle(
+    BETA_TELEMETRY_IPC_CHANNELS.crashpadProcessNow,
+    async (event): Promise<CrashpadSummariesResponse> => {
+      assertTrusted(event);
+      if (deps.processCrashpadNow) {
+        const res = await deps.processCrashpadNow();
+        const summaries = deps.listCrashpadSummaries
+          ? await deps.listCrashpadSummaries()
+          : res.summaries;
+        return {
+          dumpsDir: res.dumpsDir,
+          summaries,
+          purgedRawDumps: res.purgedRawDumps,
+          prunedExpiredDumps: res.prunedExpiredDumps,
+        };
+      }
+      const dumpsDir = deps.crashDumpsDir?.() || resolveCrashDumpsDir();
+      const res = await processCrashpadDumps({
+        dumpsDir,
+        ...(deps.appVersion ? { appVersion: deps.appVersion() } : {}),
+      });
+      const store = deps.crashHealthStore();
+      if (store && res.summaries.length > 0) {
+        await store.recordCrashpadSummaries(res.summaries).catch(() => undefined);
+      }
+      const summaries = store ? await store.listCrashpadSummaries() : res.summaries;
+      return {
+        dumpsDir: res.dumpsDir,
+        summaries,
+        purgedRawDumps: res.purgedRawDumps,
+        prunedExpiredDumps: res.prunedExpiredDumps,
+      };
     },
   );
 

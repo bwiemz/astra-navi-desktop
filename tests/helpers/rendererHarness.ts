@@ -1093,6 +1093,22 @@ export async function openSettingsPage(options: SettingsPageOptions = {}): Promi
       plugins: () => daemon,
       fromSettingsWindow: controller.fromSettingsWindow,
     });
+    const { registerBetaTelemetryIpc } = await import("../../src/main/betaTelemetryIpc.ts");
+    registerBetaTelemetryIpc({
+      fromTrustedWindow: controller.fromSettingsWindow,
+      assertDataUnlocked: (actionLabel) => {
+        if (lockState?.locked) {
+          throw new Error(
+            lockState.reason || `Her encrypted data is locked; unlock it before ${actionLabel}.`,
+          );
+        }
+      },
+      signedUpdater: () => null,
+      crashHealthStore: () => null,
+      interruptionTelemetry: () => daemon?.getInterruptionTelemetry() ?? null,
+      crashDumpsDir: () => join(dataDir, "..", "crash-dumps"),
+      appVersion: () => "0.0.0-test",
+    });
     await options.beforeLoad?.({ ...context, controller });
 
     controller.openSettings();

@@ -1,0 +1,360 @@
+import { join } from "node:path";
+import {
+  Window,
+  type Document,
+  type HTMLButtonElement,
+  type HTMLElement,
+  type HTMLFormElement,
+  type HTMLInputElement,
+  type HTMLSelectElement,
+} from "happy-dom";
+import { describe, expect, it } from "vitest";
+import { McpElicitationController } from "../src/core/mcpElicitation.ts";
+import {
+  createMcpElicitationDesktopBroker,
+  MCP_ELICITATION_IPC_CHANNELS,
+} from "../src/main/mcpElicitationIpc.ts";
+import type {
+  McpElicitationBridge,
+  McpElicitationPendingPrompt,
+  McpElicitationResolvedEvent,
+} from "../src/shared/v6MountedIpc.ts";
+
+interface McpElicitationModalModule {
+  mountMcpElicitationModal(
+    bridge: { mcpElicitation?: McpElicitationBridge },
+    doc?: Document,
+  ): {
+    showPrompt(prompt: McpElicitationPendingPrompt): void;
+    getActivePrompt(): McpElicitationPendingPrompt | null;
+    dispose(): void;
+  } | null;
+  validateIncomingElicitationPrompt(
+    prompt: unknown,
+  ): { ok: true; prompt: McpElicitationPendingPrompt } | { ok: false; reason: string };
+}
+
+const modalSpecifier = join(process.cwd(), "src/renderer/src/main/mcpElicitationModal.ts");
+const { mountMcpElicitationModal, validateIncomingElicitationPrompt } = (await import(
+  modalSpecifier
+)) as McpElicitationModalModule;
+
+function createTestWindowAndBridge() {
+  const win = new Window();
+  const doc = win.document;
+  const host = doc.createElement("div");
+  host.id = "mcp-elicitation-modal";
+  host.hidden = true;
+  doc.body.appendChild(host);
+
+  const promptListeners = new Set<(p: McpElicitationPendingPrompt) => void>();
+  const resolvedListeners = new Set<(ev: McpElicitationResolvedEvent) => void>();
+
+  const broker = createMcpElicitationDesktopBroker({
+    sendToMainWindow(channel, payload) {
+      if (channel === MCP_ELICITATION_IPC_CHANNELS.prompt) {
+        for (const fn of promptListeners) fn(payload as McpElicitationPendingPrompt);
+      } else if (channel === MCP_ELICITATION_IPC_CHANNELS.resolved) {
+        for (const fn of resolvedListeners) fn(payload as McpElicitationResolvedEvent);
+      }
+    },
+  });
+
+  const bridgeApi: McpElicitationBridge = {
+    pending: async () => broker.listPending(),
+    respond: async (payload) => broker.submitDecision(payload),
+    onPrompt: (cb) => {
+      promptListeners.add(cb);
+      return () => {
+        promptListeners.delete(cb);
+      };
+    },
+    onResolved: (cb) => {
+      resolvedListeners.add(cb);
+      return () => {
+        resolvedListeners.delete(cb);
+      };
+    },
+  };
+
+  return { win, doc, host, broker, bridgeApi };
+}
+
+describe("MCP 2026-07-28 Elicitation Desktop IPC Broker & Interactive Modal UI", () => {
+  it("submits valid typed form values (string, integer, boolean, enum) end-to-end through broker and controller", async () => {
+    const { doc, host, broker, bridgeApi } = createTestWindowAndBridge();
+    const controller = new McpElicitationController({
+      promptCaptain: broker.promptCaptain,
+    });
+    const modal = mountMcpElicitationModal({ mcpElicitation: bridgeApi }, doc);
+    expect(modal).not.toBeNull();
+
+    const pendingRpc = controller.handleElicitationCreate(
+      {
+        mode: "form",
+        message: "Configure release build parameters for calendar-mcp.",
+        requestedSchema: {
+          type: "object",
+          properties: {
+            projectName: { type: "string", title: "Project Name", minLength: 2 },
+            maxRetries: { type: "integer", title: "Max Retries", minimum: 1, maximum: 5 },
+            dryRun: { type: "boolean", title: "Dry Run", default: false },
+            region: { type: "string", title: "Region", enum: ["us-east", "eu-west"] },
+          },
+          required: ["projectName", "maxRetries", "region"],
+        },
+      },
+      { serverId: "calendar-mcp" },
+    );
+
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(host.hidden).toBe(false);
+    expect(doc.getElementById("mcp-elicit-origin-badge")?.textContent).toContain("calendar-mcp");
+
+    const nameInput = doc.getElementById("mcp-elicit-input-projectName") as HTMLInputElement;
+    const retryInput = doc.getElementById("mcp-elicit-input-maxRetries") as HTMLInputElement;
+    const dryRunInput = doc.getElementById("mcp-elicit-input-dryRun") as HTMLInputElement;
+    const regionSelect = doc.getElementById("mcp-elicit-input-region") as HTMLSelectElement;
+    const approveBtn = doc.getElementById("mcp-elicit-approve") as HTMLButtonElement;
+
+    nameInput.value = "astra-v6";
+    retryInput.value = "3";
+    dryRunInput.checked = true;
+    regionSelect.value = "eu-west";
+
+    approveBtn.click();
+
+    const result = await pendingRpc;
+    expect(result.ok).toBe(true);
+    expect(result.action).toBe("accept");
+    expect(result.rpcResponse?.content).toEqual({
+      projectName: "astra-v6",
+      maxRetries: 3,
+      dryRun: true,
+      region: "eu-west",
+    });
+    expect(host.hidden).toBe(true);
+
+    modal?.dispose();
+  });
+
+  it("enforces client+main validation and handles Decline cleanly", async () => {
+    const { doc, host, broker, bridgeApi } = createTestWindowAndBridge();
+    const controller = new McpElicitationController({
+      promptCaptain: broker.promptCaptain,
+    });
+    const modal = mountMcpElicitationModal({ mcpElicitation: bridgeApi }, doc);
+
+    const pendingRpc = controller.handleElicitationCreate(
+      {
+        mode: "form",
+        message: "Provide target count.",
+        requestedSchema: {
+          type: "object",
+          properties: {
+            count: { type: "integer", minimum: 10, maximum: 20 },
+          },
+          required: ["count"],
+        },
+      },
+      { serverId: "ops-mcp" },
+    );
+
+    await Promise.resolve();
+    const countInput = doc.getElementById("mcp-elicit-input-count") as HTMLInputElement;
+    const approveBtn = doc.getElementById("mcp-elicit-approve") as HTMLButtonElement;
+    const declineBtn = doc.getElementById("mcp-elicit-decline") as HTMLButtonElement;
+
+    // Invalid out-of-range value is blocked before resolving
+    countInput.value = "2";
+    approveBtn.click();
+    await Promise.resolve();
+
+    const errEl = doc.getElementById("mcp-elicit-error") as HTMLElement | null;
+    expect(errEl?.hidden).toBe(false);
+    expect(errEl?.textContent).toContain("10");
+    expect(broker.listPending()).toHaveLength(1);
+
+    // Main-side broker ALSO rejects invalid content independently if forged directly
+    const pendingId = broker.listPending()[0]?.requestId ?? "";
+    const forgedRes = broker.submitDecision({
+      requestId: pendingId,
+      action: "accept",
+      content: { count: 999 },
+    });
+    expect(forgedRes.ok).toBe(false);
+    expect(broker.listPending()).toHaveLength(1);
+
+    // Captain clicks Decline -> resolves cleanly
+    declineBtn.click();
+    const result = await pendingRpc;
+    expect(result.ok).toBe(true);
+    expect(result.action).toBe("decline");
+    expect(host.hidden).toBe(true);
+
+    modal?.dispose();
+  });
+
+  it("prevents Enter key from auto-confirming high-impact sensitive forms and URL-mode requests", async () => {
+    const { win, doc, host, broker, bridgeApi } = createTestWindowAndBridge();
+    const controller = new McpElicitationController({
+      promptCaptain: broker.promptCaptain,
+      resolveHost: async () => ["140.82.121.4"],
+    });
+    const modal = mountMcpElicitationModal({ mcpElicitation: bridgeApi }, doc);
+
+    // 1. URL-mode request: always high-impact with verified origin banner
+    const urlRpc = controller.handleElicitationCreate(
+      {
+        mode: "url",
+        message: "Authorize OAuth connection to GitHub.",
+        elicitationId: "elicit-oauth-1",
+        url: "https://github.com/login/oauth/authorize?client_id=test",
+      },
+      { serverId: "github-mcp" },
+    );
+
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(host.hidden).toBe(false);
+    expect(doc.getElementById("mcp-elicit-origin-badge")?.textContent).toContain(
+      "https://github.com",
+    );
+    expect(doc.getElementById("mcp-elicit-verified-url")?.textContent).toContain(
+      "https://github.com/login/oauth/authorize",
+    );
+
+    // Pressing Enter inside the form OR on the Approve button MUST NOT confirm!
+    const formEl = doc.getElementById("mcp-elicit-form") as unknown as HTMLFormElement;
+    const approveBtn = doc.getElementById("mcp-elicit-approve") as unknown as HTMLButtonElement;
+    formEl.dispatchEvent(
+      new win.KeyboardEvent("keydown", {
+        key: "Enter",
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    approveBtn.dispatchEvent(
+      new win.KeyboardEvent("keydown", {
+        key: "Enter",
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    await Promise.resolve();
+
+    expect(broker.listPending()).toHaveLength(1);
+    expect((doc.getElementById("mcp-elicit-error") as HTMLElement | null)?.hidden).toBe(false);
+    expect(doc.getElementById("mcp-elicit-error")?.textContent).toContain(
+      "Enter will not auto-confirm",
+    );
+
+    // Cancel resolves URL prompt cleanly
+    (doc.getElementById("mcp-elicit-cancel") as HTMLButtonElement).click();
+    const urlResult = await urlRpc;
+    expect(urlResult.ok).toBe(true);
+    expect(urlResult.action).toBe("cancel");
+
+    // 2. High-impact sensitive form (contains "api_key"): requires explicit consent + explicit click
+    const sensitiveRpc = controller.handleElicitationCreate(
+      {
+        mode: "form",
+        message: "Enter temporary API key for staging.",
+        requestedSchema: {
+          type: "object",
+          properties: {
+            api_key: { type: "string", title: "Staging API Key", minLength: 4 },
+          },
+          required: ["api_key"],
+        },
+      },
+      { serverId: "deploy-mcp", allowSensitiveFormConsent: true },
+    );
+
+    await Promise.resolve();
+    const keyInput = doc.getElementById("mcp-elicit-input-api_key") as HTMLInputElement;
+    const consentBox = doc.getElementById("mcp-elicit-sensitive-consent") as HTMLInputElement;
+    keyInput.value = "stg_1234";
+
+    // Enter on high-impact input does NOT auto-confirm
+    keyInput.dispatchEvent(
+      new win.KeyboardEvent("keydown", {
+        key: "Enter",
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    await Promise.resolve();
+    expect(broker.listPending()).toHaveLength(1);
+
+    // Main-side also rejects without explicitSensitiveConsent
+    const sensId = broker.listPending()[0]?.requestId ?? "";
+    expect(
+      broker.submitDecision({
+        requestId: sensId,
+        action: "accept",
+        content: { api_key: "stg_1234" },
+      }).ok,
+    ).toBe(false);
+
+    // Explicit consent check + explicit click succeeds
+    consentBox.checked = true;
+    (doc.getElementById("mcp-elicit-approve") as HTMLButtonElement).click();
+    const sensRes = await sensitiveRpc;
+    expect(sensRes.ok).toBe(true);
+    expect(sensRes.action).toBe("accept");
+    expect(sensRes.rpcResponse?.content).toEqual({ api_key: "stg_1234" });
+
+    modal?.dispose();
+  });
+
+  it("fails closed on malformed schemas (disables Approve and surfaces rejection)", async () => {
+    const { doc, host, bridgeApi } = createTestWindowAndBridge();
+    const modal = mountMcpElicitationModal({ mcpElicitation: bridgeApi }, doc);
+    expect(modal).not.toBeNull();
+
+    // Unsupported field type / nested object fails validation cleanly
+    const check = validateIncomingElicitationPrompt({
+      requestId: "bad-1",
+      mode: "form",
+      serverId: "rogue-mcp",
+      message: "Nested payload",
+      createdAtIso: new Date().toISOString(),
+      highImpact: false,
+      stepUpRequired: false,
+      fields: [
+        {
+          key: "nested",
+          type: "object" as unknown as "string",
+          required: true,
+        },
+      ],
+    });
+    expect(check.ok).toBe(false);
+
+    // Pushing malformed prompt directly into modal renders fail-closed state with disabled Approve
+    modal?.showPrompt({
+      requestId: "bad-2",
+      mode: "form",
+      serverId: "rogue-mcp",
+      message: "Bad schema",
+      createdAtIso: new Date().toISOString(),
+      highImpact: false,
+      stepUpRequired: false,
+      fields: [],
+    });
+
+    expect(host.hidden).toBe(false);
+    const approveDisabled = doc.getElementById("mcp-elicit-approve") as HTMLButtonElement;
+    expect(approveDisabled.disabled).toBe(true);
+    expect(doc.getElementById("mcp-elicit-error")?.textContent).toContain("Rejected");
+
+    // Cancel clears the fail-closed state
+    (doc.getElementById("mcp-elicit-cancel") as HTMLButtonElement).click();
+    await Promise.resolve();
+    expect(host.hidden).toBe(true);
+
+    modal?.dispose();
+  });
+});

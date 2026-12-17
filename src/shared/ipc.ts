@@ -4,6 +4,7 @@ import type { PeripheralCueSignal } from "../core/innerThoughts.ts";
 import type { VerifiedToolReceipt } from "../core/runtimeTruth.ts";
 import type { AvatarEventKind } from "./avatarMotion.ts";
 import type { SnapshotCapturedEvent } from "./snapshotUndoEvents.ts";
+import type { McpElicitationBridge } from "./v6MountedIpc.ts";
 import type { PermissionRiskLevel } from "../core/riskRules.ts";
 import type { DroppedAttachment } from "../core/dropRouter.ts";
 import type {
@@ -1209,6 +1210,8 @@ export interface AichanBridge {
     kind: "audio2face" | "gesturelsm",
     bodyJson: string,
   ): Promise<{ ok: boolean; status: number; bodyJson: string }>;
+  /** Roadmap v6.0 Track 2: Live MCP 2026-07-28 interactive form & URL elicitation modal bridge. */
+  mcpElicitation?: McpElicitationBridge;
 }
 
 export type ProjectWatchTargetStatus =

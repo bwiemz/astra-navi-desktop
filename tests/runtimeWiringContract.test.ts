@@ -269,58 +269,72 @@ export const USER_FACING_REGISTRY: readonly UserFacingWiringEntry[] = [
   // =========================================================================
   {
     id: "betaTelemetryIpc",
-    status: "planned_v6_0_t2",
+    status: "mounted",
     coreModule: "src/core/crashReport.ts",
     daemonOrMainModule: "src/main/betaTelemetryIpc.ts",
-    preloadModule: null,
-    preloadChannel: null,
-    preloadSymbol: null,
-    uiOrCliOrMobileSurface: null,
-    notes: "Pending v6.0 Track 2: expose betaTelemetryIpc channels in preload/settings.ts and mount in Developer tab.",
+    preloadModule: "src/preload/settings.ts",
+    preloadChannel: "beta:updater-status",
+    mainChannelConst: "BETA_TELEMETRY_IPC_CHANNELS.updaterStatus",
+    preloadSymbol: "betaDiagnostics",
+    uiOrCliOrMobileSurface: "src/renderer/src/settings/updatesDiagnosticsPanel.ts",
+    domAnchors: ["updates-diagnostics-panel"],
+    notes: "Mounted v6.0 Track 2: crashReport + crashSummary + signedUpdater -> betaTelemetryIpc -> preload betaDiagnostics -> Settings Updates & Diagnostics panel.",
   },
   {
     id: "mcpElicitation",
-    status: "planned_v6_0_t2",
+    status: "mounted",
     coreModule: "src/core/mcpElicitation.ts",
     daemonOrMainModule: "src/daemon/handlers/roomProtocolsHandlers.ts",
-    preloadModule: null,
-    preloadChannel: null,
-    preloadSymbol: null,
-    uiOrCliOrMobileSurface: null,
-    notes: "Pending v6.0 Track 2: bridge mcp.elicitation.* RPC through main/preload to interactive approval dialog.",
+    mainIpcModule: "src/main/mcpElicitationIpc.ts",
+    preloadModule: "src/preload/index.ts",
+    preloadChannel: "mcpElicitation:respond",
+    mainChannelConst: "MCP_ELICITATION_IPC_CHANNELS.respond",
+    preloadSymbol: "mcpElicitation",
+    uiOrCliOrMobileSurface: "src/renderer/src/main/mcpElicitationModal.ts",
+    domAnchors: ["mcp-elicitation-modal"],
+    notes: "Mounted v6.0 Track 2: mcpElicitation -> roomProtocolsHandlers + mcpElicitationIpc -> preload/index.ts mcpElicitation -> Stage interactive modal.",
   },
   {
     id: "memoryOs",
-    status: "planned_v6_1",
+    status: "mounted",
     coreModule: "src/core/memoryOs.ts",
     daemonOrMainModule: "src/daemon/handlers/syncConnectorsHandlers.ts",
-    preloadModule: null,
-    preloadChannel: null,
-    preloadSymbol: null,
-    uiOrCliOrMobileSurface: null,
-    notes: "Pending v6.1: mount Memory OS 4-tier inspection & stats controls in Settings Memory panel.",
+    mainIpcModule: "src/main/settingsHandlers/memoryOsPrivacyIpc.ts",
+    preloadModule: "src/preload/settings.ts",
+    preloadChannel: "settings:memory-os-snapshot",
+    mainChannelConst: "MEMORY_OS_PRIVACY_IPC_CHANNELS.memoryOsSnapshot",
+    preloadSymbol: "memoryOs",
+    uiOrCliOrMobileSurface: "src/renderer/src/settings/memoryOsPrivacyPanel.ts",
+    domAnchors: ["memory-os-privacy-root"],
+    notes: "Mounted v6.0 Track 2: 6-tier MemoryOsStore -> syncConnectorsHandlers + memoryOsPrivacyIpc -> preload memoryOs -> Settings Memory & Privacy panel.",
   },
   {
     id: "erasureCascade",
-    status: "planned_v6_1",
+    status: "mounted",
     coreModule: "src/core/erasureCascade.ts",
     daemonOrMainModule: "src/daemon/handlers/syncConnectorsRpc.ts",
-    preloadModule: null,
-    preloadChannel: null,
-    preloadSymbol: null,
-    uiOrCliOrMobileSurface: null,
-    notes: "Pending v6.1: mount signed Erasure Cascade receipts & forget-cascade action in Settings Memory panel.",
+    mainIpcModule: "src/main/settingsHandlers/memoryOsPrivacyIpc.ts",
+    preloadModule: "src/preload/settings.ts",
+    preloadChannel: "settings:erasure-cascade-run",
+    mainChannelConst: "MEMORY_OS_PRIVACY_IPC_CHANNELS.erasureCascadeRun",
+    preloadSymbol: "erasureCascade",
+    uiOrCliOrMobileSurface: "src/renderer/src/settings/memoryOsPrivacyPanel.ts",
+    domAnchors: ["erasure-cascade-panel"],
+    notes: "Mounted v6.0 Track 2: 7-surface erasureCascade -> syncConnectorsRpc + memoryOsPrivacyIpc -> preload erasureCascade -> Settings Memory & Privacy panel.",
   },
   {
     id: "anlifeBundle",
-    status: "planned_v6_1",
+    status: "mounted",
     coreModule: "src/core/anlifeBundle.ts",
     daemonOrMainModule: "src/core/profileBackup.ts",
-    preloadModule: null,
-    preloadChannel: null,
-    preloadSymbol: null,
-    uiOrCliOrMobileSurface: "src/cli/index.ts",
-    notes: "Pending v6.1: wire .anlife portable soul bundle export/import into Settings UI alongside existing CLI.",
+    mainIpcModule: "src/main/settingsHandlers/memoryOsPrivacyIpc.ts",
+    preloadModule: "src/preload/settings.ts",
+    preloadChannel: "settings:anlife-export",
+    mainChannelConst: "MEMORY_OS_PRIVACY_IPC_CHANNELS.anlifeExport",
+    preloadSymbol: "anlifeBundle",
+    uiOrCliOrMobileSurface: "src/renderer/src/settings/memoryOsPrivacyPanel.ts",
+    domAnchors: ["anlife-bundle-panel"],
+    notes: "Mounted v6.0 Track 2: portable encrypted .anlife export/import -> memoryOsPrivacyIpc -> preload anlifeBundle -> Settings Memory & Privacy panel (plus CLI).",
   },
   {
     id: "actionPreview",
@@ -523,8 +537,10 @@ function loadRendererDomCorpus(): string {
     "src/renderer/src/settingsPanels/devicesPanel.ts",
     "src/renderer/src/settingsPanels/mcpPanel.ts",
     "src/renderer/src/settingsPanels/memoryPanel.ts",
+    "src/renderer/src/settingsPanels/memoryOsPrivacyPanel.ts",
     "src/renderer/src/settingsPanels/mindPanel.ts",
     "src/renderer/src/settingsPanels/mindSystemPanel.ts",
+    "src/renderer/src/settingsPanels/updatesDiagnosticsPanel.ts",
   ];
   return files
     .map((rel) => join(ROOT, rel))
@@ -562,8 +578,8 @@ describe("Roadmap v6 Runtime Wiring Contract & No-Vaporware CI Gate", () => {
 
     const mounted = USER_FACING_REGISTRY.filter((e) => e.status === "mounted");
     const planned = USER_FACING_REGISTRY.filter((e) => e.status !== "mounted");
-    expect(mounted.length).toBeGreaterThanOrEqual(12);
-    expect(planned.length).toBeGreaterThanOrEqual(10);
+    expect(mounted.length).toBeGreaterThanOrEqual(21);
+    expect(planned.length).toBeGreaterThanOrEqual(7);
 
     for (const requiredPlanned of [
       "betaTelemetryIpc",
@@ -675,7 +691,9 @@ describe("Roadmap v6 Runtime Wiring Contract & No-Vaporware CI Gate", () => {
       // 4. Verified DOM anchors when declared.
       for (const anchor of entry.domAnchors ?? []) {
         const present =
-          domCorpus.includes(`id="${anchor}"`) || domCorpus.includes(`"id": "${anchor}"`);
+          domCorpus.includes(`id="${anchor}"`) ||
+          domCorpus.includes(`"id": "${anchor}"`) ||
+          domCorpus.includes(`id: "${anchor}"`);
         if (!present) {
           failures.push(`${entry.id}: expected DOM anchor #${anchor} missing from renderer HTML/panels`);
         }

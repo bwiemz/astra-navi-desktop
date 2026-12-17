@@ -5,8 +5,10 @@ import { SENSES_TOP_NODES, SENSES_BOTTOM_NODES } from "./sensesPanel.ts";
 import { DEVICES_BOTTOM_NODES, MACHINES_NODES } from "./devicesPanel.ts";
 import { MCP_BODY_NODES } from "./mcpPanel.ts";
 import { MEMORY_TOP_NODES, MEMORY_BOTTOM_NODES } from "./memoryPanel.ts";
+import { MEMORY_OS_PRIVACY_NODES } from "./memoryOsPrivacyPanel.ts";
 import { MIND_VRAM_NODES, MIND_CUSTOM_HF_FORM_NODES, MIND_CUSTOM_AFTER_NODES, MIND_LANGUAGE_NODES } from "./mindPanel.ts";
 import { MIND_TACTICAL_SYSTEM_NODES } from "./mindSystemPanel.ts";
+import { UPDATES_DIAGNOSTICS_NODES } from "./updatesDiagnosticsPanel.ts";
 
 /**
  * Synchronously mounts all modular Settings panel subtrees into their placeholder slots
@@ -24,9 +26,11 @@ export function mountSettingsPanels(doc: Document = document): void {
   mountPanelSlot(doc, "slot-mcp-body", MCP_BODY_NODES);
   mountPanelSlot(doc, "slot-memory-top", MEMORY_TOP_NODES);
   mountPanelSlot(doc, "slot-memory-bottom", MEMORY_BOTTOM_NODES);
+  mountPanelSlot(doc, "slot-memory-os-privacy", MEMORY_OS_PRIVACY_NODES);
   mountPanelSlot(doc, "slot-mind-vram", MIND_VRAM_NODES);
   mountPanelSlot(doc, "slot-mind-custom-hf-form", MIND_CUSTOM_HF_FORM_NODES);
   mountPanelSlot(doc, "slot-mind-custom-after", MIND_CUSTOM_AFTER_NODES);
   mountPanelSlot(doc, "slot-mind-language", MIND_LANGUAGE_NODES);
   mountPanelSlot(doc, "slot-mind-tactical-system", MIND_TACTICAL_SYSTEM_NODES);
+  mountPanelSlot(doc, "slot-updates-diagnostics", UPDATES_DIAGNOSTICS_NODES);
 }

@@ -202,13 +202,30 @@ describe("default boot", () => {
     expect(installed.filter((name) => telemetry.test(name))).toEqual([]);
 
     const offenders: string[] = [];
+    const allowedLocalCrashpadFile = join("src", "main", "bootstrap", "crashAndRollback.ts");
     const walk = async (dir: string): Promise<void> => {
       for (const entry of await readdir(dir, { withFileTypes: true })) {
         const path = join(dir, entry.name);
         if (entry.isDirectory()) await walk(path);
         else if (/\.(ts|js|mjs|cjs)$/.test(entry.name)) {
           const text = await readFile(path, "utf8");
-          if (/\bcrashReporter\b|\bautoUpdater\b/.test(text)) offenders.push(path);
+          if (/\bautoUpdater\b/.test(text)) {
+            offenders.push(`${path}: autoUpdater`);
+          }
+          if (/\bcrashReporter\b/.test(text)) {
+            if (path !== allowedLocalCrashpadFile) {
+              offenders.push(`${path}: unexpected crashReporter usage`);
+            } else {
+              // Local-first Crashpad MUST strictly set uploadToServer: false and never specify a submitURL.
+              if (
+                !/uploadToServer\s*:\s*false/.test(text) ||
+                /uploadToServer\s*:\s*true/.test(text) ||
+                /\bsubmitURL\b/.test(text)
+              ) {
+                offenders.push(`${path}: crashReporter must strictly disable uploads (uploadToServer: false, no submitURL)`);
+              }
+            }
+          }
         }
       }
     };

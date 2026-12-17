@@ -78,6 +78,7 @@ const EXCLUDED_MACHINE_FILES: readonly string[] = [
   "workflows-signing-key.enc",
   "sdft-signing-key.enc",
   "skill-evolution-signing-key.enc",
+  "portal-tokens.enc",
 ];
 
 // ─── Schemas ──────────────────────────────────────────────────────────────────

@@ -1,10 +1,12 @@
 import { randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
-import { mkdir, rm } from "node:fs/promises";
-import { basename, join, resolve } from "node:path";
+import { constants as fsConstants, existsSync } from "node:fs";
+import { lstat, mkdir, rm } from "node:fs/promises";
+import { basename, dirname, join, resolve } from "node:path";
 import { z } from "zod";
 import { shouldCheckGithubUpdates } from "../shared/distribution.ts";
+import { writeFileDurably } from "./durableFile.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
+import { openNoFollow } from "./noFollowOpen.ts";
 import { BUNDLED_PLUGIN_RELEASE_PUBLIC_KEY_PEM } from "./pluginWasmMeta.ts";
 import { SealedDocument } from "./sealedFile.ts";
 import { withoutSecrets } from "./secrets.ts";
@@ -57,9 +59,440 @@ import {
 export const UPDATER_STATE_SEALED_FILE = "updater-state.enc" as const;
 
 export const DEFAULT_MAX_BOOT_FAILURES = 2 as const;
+export const BOOT_CRASH_WINDOW_MS = 15_000 as const;
+export const EXTERNAL_BOOT_HEALTH_FILENAME = "boot-health.json" as const;
+const MAX_EXTERNAL_BOOT_HEALTH_BYTES = 16 * 1024;
 const MAX_ROLLBACK_HISTORY = 25;
 const MAX_BLOCKED_VERSIONS = 64;
 const MAX_MANIFEST_BYTES = 256 * 1024;
+
+export const SafeModeRollbackNoticeSchema = z.object({
+  active: z.boolean(),
+  failedVersion: z.string().min(1).max(64),
+  rolledBackToVersion: z.string().min(1).max(64),
+  rolledBackToArtifactPath: z.string().max(1024).nullable(),
+  consecutiveRapidCrashes: z.number().int().min(0),
+  windowMs: z.number().int().min(1_000),
+  triggeredAtIso: z.string().min(1).max(64),
+  reason: z.string().min(1).max(400),
+});
+
+export type SafeModeRollbackNotice = z.infer<typeof SafeModeRollbackNoticeSchema>;
+
+const ExternalBootHealthStateSchema = z.object({
+  schemaVersion: z.literal(1),
+  previousStableVersion: z.string().max(64).nullable(),
+  previousArtifactPath: z.string().max(1024).nullable(),
+  postUpdateWatch: z
+    .object({
+      targetVersion: z.string().min(1).max(64),
+      previousStableVersion: z.string().min(1).max(64),
+      previousArtifactPath: z.string().max(1024).nullable(),
+      armedAtMs: z.number().finite(),
+    })
+    .nullable(),
+  activeBoot: z
+    .object({
+      version: z.string().min(1).max(64),
+      startedAtMs: z.number().finite(),
+      healthy: z.boolean(),
+    })
+    .nullable(),
+  consecutiveRapidCrashes: z.number().int().min(0).max(100),
+  rapidCrashTimestampsMs: z.array(z.number().finite()).max(32),
+  safeModeNotice: SafeModeRollbackNoticeSchema.nullable(),
+  updatedAt: z.string().min(1).max(64),
+});
+
+export type ExternalBootHealthState = z.infer<typeof ExternalBootHealthStateSchema>;
+
+export interface BootCrashTrackerOptions {
+  /** Directory STRICTLY OUTSIDE sealed `dataDir` for crash-loop recovery state. */
+  externalRecoveryDir?: string;
+  /** Sealed `dataDir` path used to derive sibling recovery dir & assert strict separation. */
+  dataDir: string;
+  /** Rapid crash window in ms (default 15,000 ms). */
+  windowMs?: number;
+  /** Consecutive rapid crashes required to trigger auto-rollback + Safe Mode notice (default 2). */
+  threshold?: number;
+  platform?: NodeJS.Platform;
+  env?: Record<string, string | undefined>;
+  nowMs?: () => number;
+  onAutoRollback?: (notice: SafeModeRollbackNotice) => Promise<void> | void;
+  onSafeModeNotice?: (notice: SafeModeRollbackNotice) => void;
+}
+
+export interface BootCrashCheckOutcome {
+  action: "idle-no-update" | "watching-boot" | "auto-rollback-triggered";
+  consecutiveRapidCrashes: number;
+  threshold: number;
+  windowMs: number;
+  rollbackTriggered: boolean;
+  previousStableVersion: string | null;
+  safeModeNotice: SafeModeRollbackNotice | null;
+}
+
+/**
+ * Resolves the default external recovery state directory strictly OUTSIDE `dataDir`
+ * (sibling OS app-state directory `<dirname(dataDir)>/astra-recovery`, falling back to
+ * `<userCacheDir>/recovery` if `dataDir` sits at a filesystem root).
+ */
+export function resolveDefaultExternalRecoveryDir(options: {
+  dataDir: string;
+  platform?: NodeJS.Platform;
+  env?: Record<string, string | undefined>;
+}): string {
+  const absDataDir = resolve(options.dataDir);
+  const parent = dirname(absDataDir);
+  if (parent && parent !== absDataDir) {
+    return join(parent, "astra-recovery");
+  }
+  return join(
+    userCacheDir({
+      ...(options.platform ? { platform: options.platform } : {}),
+      ...(options.env ? { env: options.env } : {}),
+    }),
+    "recovery",
+  );
+}
+
+/**
+ * Post-update boot-health & 2× `<15s` rapid-crash tracker persisting recovery state
+ * strictly OUTSIDE `dataDir` (`boot-health.json`, `0o600`, symlink-refusing `openNoFollow`).
+ *
+ * Security & Reliability Invariants:
+ * 1. ZERO writes on virgin cold boot before an update is armed (`CLM-60`).
+ * 2. Persists `previousStableVersion` outside `dataDir` so recovery survives keyring/vault
+ *    or schema regressions in a broken update.
+ * 3. Automatically triggers rollback + emits a `SafeModeRollbackNotice` after `2` consecutive
+ *    rapid crashes (`< 15s`) post-update.
+ */
+export class BootCrashTracker {
+  readonly recoveryDir: string;
+  readonly stateFilePath: string;
+  private readonly dataDir: string;
+  private readonly windowMs: number;
+  private readonly threshold: number;
+  private readonly nowMs: () => number;
+  private readonly onAutoRollback?: (notice: SafeModeRollbackNotice) => Promise<void> | void;
+  private readonly onSafeModeNotice?: (notice: SafeModeRollbackNotice) => void;
+  private state: ExternalBootHealthState | null = null;
+  private loadedFromDisk = false;
+
+  constructor(options: BootCrashTrackerOptions) {
+    this.dataDir = resolve(options.dataDir);
+    this.recoveryDir = resolve(
+      options.externalRecoveryDir ??
+        resolveDefaultExternalRecoveryDir({
+          dataDir: this.dataDir,
+          platform: options.platform,
+          env: options.env,
+        }),
+    );
+    this.stateFilePath = join(this.recoveryDir, EXTERNAL_BOOT_HEALTH_FILENAME);
+    this.windowMs = Math.max(1_000, Math.trunc(options.windowMs ?? BOOT_CRASH_WINDOW_MS));
+    this.threshold = Math.max(1, Math.min(10, Math.trunc(options.threshold ?? DEFAULT_MAX_BOOT_FAILURES)));
+    this.nowMs = options.nowMs ?? Date.now;
+    this.onAutoRollback = options.onAutoRollback;
+    this.onSafeModeNotice = options.onSafeModeNotice;
+  }
+
+  private createEmptyState(): ExternalBootHealthState {
+    return {
+      schemaVersion: 1,
+      previousStableVersion: null,
+      previousArtifactPath: null,
+      postUpdateWatch: null,
+      activeBoot: null,
+      consecutiveRapidCrashes: 0,
+      rapidCrashTimestampsMs: [],
+      safeModeNotice: null,
+      updatedAt: new Date(this.nowMs()).toISOString(),
+    };
+  }
+
+  private cloneState(state: ExternalBootHealthState): ExternalBootHealthState {
+    return {
+      ...state,
+      postUpdateWatch: state.postUpdateWatch ? { ...state.postUpdateWatch } : null,
+      activeBoot: state.activeBoot ? { ...state.activeBoot } : null,
+      rapidCrashTimestampsMs: [...state.rapidCrashTimestampsMs],
+      safeModeNotice: state.safeModeNotice ? { ...state.safeModeNotice } : null,
+    };
+  }
+
+  async load(): Promise<ExternalBootHealthState> {
+    if (this.state && this.loadedFromDisk) return this.cloneState(this.state);
+    this.loadedFromDisk = true;
+    try {
+      const handle = await openNoFollow(this.stateFilePath, fsConstants.O_RDONLY);
+      try {
+        const st = await handle.stat();
+        if (st.isFile() && st.size <= MAX_EXTERNAL_BOOT_HEALTH_BYTES) {
+          const parsed = ExternalBootHealthStateSchema.safeParse(
+            JSON.parse(await handle.readFile("utf8")),
+          );
+          if (parsed.success) {
+            this.state = parsed.data;
+            return this.cloneState(this.state);
+          }
+        }
+      } finally {
+        await handle.close().catch(() => undefined);
+      }
+    } catch {
+      // Missing file on virgin cold boot -> keep in-memory default without creating any files!
+    }
+    this.state = this.createEmptyState();
+    return this.cloneState(this.state);
+  }
+
+  private async persist(state: ExternalBootHealthState): Promise<ExternalBootHealthState> {
+    if (await isInsideDataDir(this.stateFilePath, this.dataDir)) {
+      throw new Error(
+        `Refused writing external BootCrashTracker recovery state inside sealed dataDir (${this.stateFilePath}).`,
+      );
+    }
+    const parentStat = await lstat(this.recoveryDir).catch(() => null);
+    if (parentStat?.isSymbolicLink()) {
+      throw new Error("Refused symlinked externalRecoveryDir for BootCrashTracker.");
+    }
+    if (parentStat && !parentStat.isDirectory()) {
+      throw new Error("externalRecoveryDir path exists and is not a directory.");
+    }
+    await mkdir(this.recoveryDir, { recursive: true, mode: 0o700 });
+
+    const targetStat = await lstat(this.stateFilePath).catch(() => null);
+    if (targetStat) {
+      if (targetStat.isSymbolicLink() || !targetStat.isFile()) {
+        throw new Error("Refused non-regular or symlinked boot-health.json in externalRecoveryDir.");
+      }
+      const existing = await openNoFollow(this.stateFilePath, fsConstants.O_RDONLY);
+      await existing.close().catch(() => undefined);
+    }
+
+    state.updatedAt = new Date(this.nowMs()).toISOString();
+    const validated = ExternalBootHealthStateSchema.parse(state);
+    await writeFileDurably(this.stateFilePath, `${JSON.stringify(validated, null, 2)}\n`, 0o600);
+    this.state = validated;
+    this.loadedFromDisk = true;
+    return this.cloneState(validated);
+  }
+
+  /**
+   * Arms external post-update boot-health tracking when a new update is activated.
+   * Persists `previousStableVersion` outside `dataDir` before the updated build boots.
+   */
+  async armPostUpdateWatch(input: {
+    targetVersion: string;
+    previousStableVersion: string;
+    previousArtifactPath?: string | null;
+  }): Promise<ExternalBootHealthState> {
+    const state = await this.load();
+    state.previousStableVersion = input.previousStableVersion;
+    state.previousArtifactPath = input.previousArtifactPath ?? null;
+    state.postUpdateWatch = {
+      targetVersion: input.targetVersion,
+      previousStableVersion: input.previousStableVersion,
+      previousArtifactPath: input.previousArtifactPath ?? null,
+      armedAtMs: this.nowMs(),
+    };
+    state.activeBoot = null;
+    state.consecutiveRapidCrashes = 0;
+    state.rapidCrashTimestampsMs = [];
+    state.safeModeNotice = null;
+    return this.persist(state);
+  }
+
+  private async triggerAutoRollback(
+    state: ExternalBootHealthState,
+    now: number,
+    extraReason?: string,
+  ): Promise<BootCrashCheckOutcome> {
+    const watch = state.postUpdateWatch;
+    const failedVersion = watch?.targetVersion ?? state.activeBoot?.version ?? "unknown";
+    const rolledBackToVersion =
+      watch?.previousStableVersion ?? state.previousStableVersion ?? "unknown";
+    const rolledBackToArtifactPath =
+      watch?.previousArtifactPath ?? state.previousArtifactPath ?? null;
+    const notice: SafeModeRollbackNotice = SafeModeRollbackNoticeSchema.parse({
+      active: true,
+      failedVersion,
+      rolledBackToVersion,
+      rolledBackToArtifactPath,
+      consecutiveRapidCrashes: state.consecutiveRapidCrashes,
+      windowMs: this.windowMs,
+      triggeredAtIso: new Date(now).toISOString(),
+      reason: withoutSecrets(
+        extraReason ??
+          `Safe Mode: automatically rolled back v${failedVersion} to v${rolledBackToVersion} after ${state.consecutiveRapidCrashes} consecutive rapid crashes (<${Math.round(this.windowMs / 1000)}s).`,
+      ).slice(0, 400),
+    });
+
+    state.postUpdateWatch = null;
+    state.activeBoot = null;
+    state.consecutiveRapidCrashes = 0;
+    state.rapidCrashTimestampsMs = [];
+    state.safeModeNotice = notice;
+    await this.persist(state);
+
+    if (this.onAutoRollback) {
+      await this.onAutoRollback({ ...notice });
+    }
+    this.onSafeModeNotice?.({ ...notice });
+
+    return {
+      action: "auto-rollback-triggered",
+      consecutiveRapidCrashes: notice.consecutiveRapidCrashes,
+      threshold: this.threshold,
+      windowMs: this.windowMs,
+      rollbackTriggered: true,
+      previousStableVersion: rolledBackToVersion,
+      safeModeNotice: notice,
+    };
+  }
+
+  /**
+   * Records a startup attempt. Performs ZERO disk writes on virgin cold boot when no update
+   * watch is armed. When a post-update watch IS armed and 2 consecutive startups crash within
+   * `< 15s`, automatically triggers rollback + emits a `SafeModeRollbackNotice`.
+   */
+  async recordBootAttempt(options: {
+    version: string;
+    nowMs?: number;
+  }): Promise<BootCrashCheckOutcome> {
+    const state = await this.load();
+    const now = options.nowMs ?? this.nowMs();
+    if (!state.postUpdateWatch) {
+      return {
+        action: "idle-no-update",
+        consecutiveRapidCrashes: state.consecutiveRapidCrashes,
+        threshold: this.threshold,
+        windowMs: this.windowMs,
+        rollbackTriggered: false,
+        previousStableVersion: state.previousStableVersion,
+        safeModeNotice: state.safeModeNotice ? { ...state.safeModeNotice } : null,
+      };
+    }
+
+    const prev = state.activeBoot;
+    if (prev && !prev.healthy) {
+      const elapsed = now - prev.startedAtMs;
+      if (elapsed >= 0 && elapsed < this.windowMs) {
+        state.consecutiveRapidCrashes += 1;
+        state.rapidCrashTimestampsMs.push(now);
+      } else {
+        state.consecutiveRapidCrashes = 0;
+        state.rapidCrashTimestampsMs = [];
+      }
+    }
+
+    if (state.consecutiveRapidCrashes >= this.threshold) {
+      return this.triggerAutoRollback(state, now);
+    }
+
+    state.activeBoot = {
+      version: options.version,
+      startedAtMs: now,
+      healthy: false,
+    };
+    await this.persist(state);
+
+    return {
+      action: "watching-boot",
+      consecutiveRapidCrashes: state.consecutiveRapidCrashes,
+      threshold: this.threshold,
+      windowMs: this.windowMs,
+      rollbackTriggered: false,
+      previousStableVersion: state.postUpdateWatch.previousStableVersion,
+      safeModeNotice: state.safeModeNotice ? { ...state.safeModeNotice } : null,
+    };
+  }
+
+  /**
+   * Explicitly records a caught crash during the active post-update boot window (`< 15s`).
+   * Triggers immediate rollback + Safe Mode notice once `consecutiveRapidCrashes >= threshold`.
+   */
+  async recordRapidCrash(options?: {
+    nowMs?: number;
+    reason?: string;
+  }): Promise<BootCrashCheckOutcome> {
+    const state = await this.load();
+    const now = options?.nowMs ?? this.nowMs();
+    if (!state.postUpdateWatch) {
+      return {
+        action: "idle-no-update",
+        consecutiveRapidCrashes: state.consecutiveRapidCrashes,
+        threshold: this.threshold,
+        windowMs: this.windowMs,
+        rollbackTriggered: false,
+        previousStableVersion: state.previousStableVersion,
+        safeModeNotice: state.safeModeNotice ? { ...state.safeModeNotice } : null,
+      };
+    }
+
+    const active = state.activeBoot;
+    if (active && !active.healthy) {
+      const elapsed = now - active.startedAtMs;
+      if (elapsed >= 0 && elapsed < this.windowMs) {
+        state.consecutiveRapidCrashes += 1;
+        state.rapidCrashTimestampsMs.push(now);
+      } else {
+        state.consecutiveRapidCrashes = 0;
+        state.rapidCrashTimestampsMs = [];
+      }
+      state.activeBoot = { ...active, healthy: true };
+    } else {
+      state.consecutiveRapidCrashes += 1;
+      state.rapidCrashTimestampsMs.push(now);
+    }
+
+    if (state.consecutiveRapidCrashes >= this.threshold) {
+      return this.triggerAutoRollback(state, now, options?.reason);
+    }
+
+    await this.persist(state);
+    return {
+      action: "watching-boot",
+      consecutiveRapidCrashes: state.consecutiveRapidCrashes,
+      threshold: this.threshold,
+      windowMs: this.windowMs,
+      rollbackTriggered: false,
+      previousStableVersion: state.postUpdateWatch.previousStableVersion,
+      safeModeNotice: state.safeModeNotice ? { ...state.safeModeNotice } : null,
+    };
+  }
+
+  /** Marks boot healthy, disarming post-update watch (zero writes on virgin cold boot). */
+  async markBootHealthy(): Promise<ExternalBootHealthState> {
+    const state = await this.load();
+    if (
+      state.postUpdateWatch !== null ||
+      (state.activeBoot !== null && !state.activeBoot.healthy) ||
+      state.consecutiveRapidCrashes > 0
+    ) {
+      state.postUpdateWatch = null;
+      if (state.activeBoot) state.activeBoot = { ...state.activeBoot, healthy: true };
+      state.consecutiveRapidCrashes = 0;
+      state.rapidCrashTimestampsMs = [];
+      return this.persist(state);
+    }
+    return state;
+  }
+
+  async getSafeModeNotice(): Promise<SafeModeRollbackNotice | null> {
+    const state = await this.load();
+    return state.safeModeNotice ? { ...state.safeModeNotice } : null;
+  }
+
+  async dismissSafeModeNotice(): Promise<boolean> {
+    const state = await this.load();
+    if (!state.safeModeNotice) return false;
+    state.safeModeNotice = null;
+    await this.persist(state);
+    return true;
+  }
+}
 
 export type ReleaseChannel = "stable" | "beta";
 
@@ -138,6 +571,8 @@ export interface SignedUpdaterStatus {
   rollbackCount: number;
   lastRollback: RollbackEvent | null;
   lastCheckedAt: string | null;
+  safeModeRollbackNotice?: SafeModeRollbackNotice | null;
+  externalRecoveryPath?: string;
 }
 
 export interface BootHealthCheckResult {
@@ -149,6 +584,7 @@ export interface BootHealthCheckResult {
   rolledBack: boolean;
   rollbackEvent: RollbackEvent | null;
   quarantinedVersion: string | null;
+  safeModeNotice?: SafeModeRollbackNotice | null;
 }
 
 export type SignedUpdateCheckOutcome =
@@ -209,6 +645,10 @@ export interface SignedUpdaterOptions {
   >;
   allowedRedirectOrigins?: readonly string[];
   stagingDir?: string;
+  /** Directory STRICTLY OUTSIDE `dataDir` for external `BootCrashTracker` recovery state. */
+  externalRecoveryDir?: string;
+  /** Rapid crash window in ms for post-update auto-rollback (default `15_000`). */
+  rapidCrashWindowMs?: number;
   platform?: NodeJS.Platform;
   arch?: string;
   env?: Record<string, string | undefined>;
@@ -220,6 +660,7 @@ export interface SignedUpdaterOptions {
   floorStore?: UpdateFloorStore | null;
   applyArtifactHook?: (staged: StagedUpdateRecord) => Promise<void> | void;
   applyRollbackHook?: (event: RollbackEvent) => Promise<void> | void;
+  onSafeModeRollbackNotice?: (notice: SafeModeRollbackNotice) => void;
 }
 
 export function resolveChannelManifestUrl(
@@ -298,6 +739,7 @@ async function readBoundedManifestText(response: Response, maxBytes: number): Pr
  * and automatic boot-health crash-loop rollback with version quarantine.
  */
 export class SignedUpdater {
+  readonly bootCrashTracker: BootCrashTracker;
   private readonly enc: EncryptedStore;
   private readonly doc: SealedDocument;
   private readonly floorStore: UpdateFloorStore;
@@ -324,6 +766,18 @@ export class SignedUpdater {
     this.floorStore =
       options.floorStore ??
       new UpdateFloorStore({ encryptedStore: this.enc, nowMs: this.nowMs });
+    this.bootCrashTracker = new BootCrashTracker({
+      dataDir: this.enc.dataDir,
+      ...(options.externalRecoveryDir ? { externalRecoveryDir: options.externalRecoveryDir } : {}),
+      ...(options.rapidCrashWindowMs ? { windowMs: options.rapidCrashWindowMs } : {}),
+      ...(options.maxBootFailures ? { threshold: options.maxBootFailures } : {}),
+      platform: this.platform,
+      ...(options.env ? { env: options.env } : {}),
+      nowMs: this.nowMs,
+      ...(options.onSafeModeRollbackNotice
+        ? { onSafeModeNotice: options.onSafeModeRollbackNotice }
+        : {}),
+    });
   }
 
   private runSerialized<T>(fn: () => Promise<T>): Promise<T> {
@@ -438,7 +892,10 @@ export class SignedUpdater {
     return this.cloneState(validated);
   }
 
-  private formatStatus(state: SignedUpdaterState): SignedUpdaterStatus {
+  private formatStatus(
+    state: SignedUpdaterState,
+    safeModeRollbackNotice: SafeModeRollbackNotice | null = null,
+  ): SignedUpdaterStatus {
     const managedDistribution = this.managedDistribution();
     return {
       channel: state.channel,
@@ -458,11 +915,27 @@ export class SignedUpdater {
       rollbackCount: state.rollbackHistory.length,
       lastRollback: state.rollbackHistory[state.rollbackHistory.length - 1] ?? null,
       lastCheckedAt: state.lastCheckedAt,
+      safeModeRollbackNotice,
+      externalRecoveryPath: this.bootCrashTracker.stateFilePath,
     };
   }
 
   getStatus(): Promise<SignedUpdaterStatus> {
-    return this.runSerialized(async () => this.formatStatus(await this.loadStateInternal()));
+    return this.runSerialized(async () => {
+      const [state, notice] = await Promise.all([
+        this.loadStateInternal(),
+        this.bootCrashTracker.getSafeModeNotice(),
+      ]);
+      return this.formatStatus(state, notice);
+    });
+  }
+
+  getSafeModeRollbackNotice(): Promise<SafeModeRollbackNotice | null> {
+    return this.runSerialized(() => this.bootCrashTracker.getSafeModeNotice());
+  }
+
+  dismissSafeModeRollbackNotice(): Promise<boolean> {
+    return this.runSerialized(() => this.bootCrashTracker.dismissSafeModeNotice());
   }
 
   /** Switches release channel (`"stable" | "beta"`) and persists atomically in `updater-state.enc`. */
@@ -888,6 +1361,11 @@ export class SignedUpdater {
       state.bootHealthy = false;
 
       const saved = await this.saveState(state);
+      await this.bootCrashTracker.armPostUpdateWatch({
+        targetVersion: activated.version,
+        previousStableVersion: staged.previousVersion,
+        previousArtifactPath: staged.previousArtifactPath,
+      });
       return { ok: true, activated, state: saved };
     });
   }
@@ -965,7 +1443,28 @@ export class SignedUpdater {
   recordBootStartup(): Promise<BootHealthCheckResult> {
     return this.runSerialized(async () => {
       const state = await this.loadStateInternal();
+      const externalCheck = await this.bootCrashTracker.recordBootAttempt({
+        version: state.pendingActivation?.version ?? state.currentVersion,
+      });
+
       if (!state.pendingActivation || state.bootHealthy) {
+        if (externalCheck.rollbackTriggered && externalCheck.safeModeNotice) {
+          const event = await this.executeRollback(
+            state,
+            externalCheck.safeModeNotice.reason,
+          );
+          return {
+            action: "rolled-back",
+            currentVersion: event.rolledBackToVersion,
+            pendingBootAttempts: 0,
+            failedBootCount: 0,
+            maxBootFailures: state.maxBootFailures,
+            rolledBack: true,
+            rollbackEvent: event,
+            quarantinedVersion: externalCheck.safeModeNotice.failedVersion,
+            safeModeNotice: externalCheck.safeModeNotice,
+          };
+        }
         return {
           action: "healthy-no-pending",
           currentVersion: state.currentVersion,
@@ -975,6 +1474,7 @@ export class SignedUpdater {
           rolledBack: false,
           rollbackEvent: null,
           quarantinedVersion: null,
+          safeModeNotice: externalCheck.safeModeNotice,
         };
       }
 
@@ -982,12 +1482,17 @@ export class SignedUpdater {
         state.failedBootCount += 1;
       }
 
-      if (state.failedBootCount >= state.maxBootFailures) {
+      if (externalCheck.rollbackTriggered || state.failedBootCount >= state.maxBootFailures) {
         const failedVer = state.pendingActivation.version;
-        const event = await this.executeRollback(
-          state,
-          `Automatic boot-health rollback: v${failedVer} failed to reach healthy startup across ${state.failedBootCount}/${state.maxBootFailures} boot attempts.`,
-        );
+        const reason =
+          externalCheck.safeModeNotice?.reason ??
+          `Automatic boot-health rollback: v${failedVer} failed to reach healthy startup across ${state.failedBootCount}/${state.maxBootFailures} boot attempts.`;
+        const event = await this.executeRollback(state, reason);
+        let safeModeNotice = externalCheck.safeModeNotice;
+        if (!safeModeNotice) {
+          const triggered = await this.bootCrashTracker.recordRapidCrash({ reason });
+          safeModeNotice = triggered.safeModeNotice;
+        }
         return {
           action: "rolled-back",
           currentVersion: event.rolledBackToVersion,
@@ -997,6 +1502,7 @@ export class SignedUpdater {
           rolledBack: true,
           rollbackEvent: event,
           quarantinedVersion: failedVer,
+          safeModeNotice,
         };
       }
 
@@ -1013,6 +1519,7 @@ export class SignedUpdater {
         rolledBack: false,
         rollbackEvent: null,
         quarantinedVersion: null,
+        safeModeNotice: externalCheck.safeModeNotice,
       };
     });
   }
@@ -1041,12 +1548,14 @@ export class SignedUpdater {
 
       state.failedBootCount += 1;
       state.bootInProgress = false;
+      const extCrash = await this.bootCrashTracker.recordRapidCrash({ reason });
 
-      if (state.failedBootCount >= state.maxBootFailures) {
+      if (extCrash.rollbackTriggered || state.failedBootCount >= state.maxBootFailures) {
         const failedVer = state.pendingActivation.version;
         const event = await this.executeRollback(
           state,
-          `Automatic boot-health rollback after ${state.failedBootCount}/${state.maxBootFailures} boot failures: ${reason}`,
+          extCrash.safeModeNotice?.reason ??
+            `Automatic boot-health rollback after ${state.failedBootCount}/${state.maxBootFailures} boot failures: ${reason}`,
         );
         return {
           action: "rolled-back",
@@ -1057,6 +1566,7 @@ export class SignedUpdater {
           rolledBack: true,
           rollbackEvent: event,
           quarantinedVersion: failedVer,
+          safeModeNotice: extCrash.safeModeNotice,
         };
       }
 
@@ -1070,6 +1580,7 @@ export class SignedUpdater {
         rolledBack: false,
         rollbackEvent: null,
         quarantinedVersion: null,
+        safeModeNotice: extCrash.safeModeNotice,
       };
     });
   }
@@ -1095,6 +1606,8 @@ export class SignedUpdater {
           lastManifestIssuedAt: pending.issuedAt,
         });
       }
+      await this.bootCrashTracker.markBootHealthy();
+      const notice = await this.bootCrashTracker.getSafeModeNotice();
       if (
         pending !== null ||
         !state.bootHealthy ||
@@ -1108,9 +1621,9 @@ export class SignedUpdater {
         state.bootInProgress = false;
         state.bootHealthy = true;
         const saved = await this.saveState(state);
-        return this.formatStatus(saved);
+        return this.formatStatus(saved, notice);
       }
-      return this.formatStatus(state);
+      return this.formatStatus(state, notice);
     });
   }
 

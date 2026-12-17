@@ -8,6 +8,7 @@ import {
   redactAmbientHaSecrets,
 } from "./ambientPresence.ts";
 import { redactCommunityKeysForSupportBundle } from "./communityPublisherKeys.ts";
+import type { CrashpadSummary } from "./crashSummary.ts";
 import type { SelfCheckResult } from "./selfCheck.ts";
 import {
   redactWasmKvTelemetry,
@@ -60,6 +61,8 @@ export interface SupportBundleInput {
   communityKeys?: Parameters<typeof redactCommunityKeysForSupportBundle>[0];
   /** Optional T-3 WASM plugin KV telemetry (redacted to aggregate counts & bytes only). */
   wasmKvTelemetry?: Parameters<typeof redactWasmKvTelemetry>[0];
+  /** Optional local zero-PII Crashpad summaries (every field re-scrubbed before inclusion). */
+  crashpadSummaries?: readonly CrashpadSummary[];
 }
 
 export interface RedactedSupportBundle {
@@ -88,6 +91,7 @@ export interface RedactedSupportBundle {
   recentErrors: string[];
   communityKeys?: RedactedCommunityKeysSupportView;
   wasmKvTelemetry?: RedactedWasmKvTelemetry;
+  crashpadSummaries?: CrashpadSummary[];
   redactionsApplied: number;
 }
 
@@ -1589,6 +1593,19 @@ export function buildRedactedSupportBundle(input: SupportBundleInput): RedactedS
       : {}),
     ...(input.wasmKvTelemetry !== undefined
       ? { wasmKvTelemetry: redactWasmKvTelemetry(input.wasmKvTelemetry) }
+      : {}),
+    ...(input.crashpadSummaries !== undefined && input.crashpadSummaries.length > 0
+      ? {
+          crashpadSummaries: input.crashpadSummaries.slice(-20).map((s) => ({
+            dumpId: scrub(s.dumpId),
+            crashedModule: scrub(s.crashedModule),
+            version: scrub(s.version),
+            exceptionCode: scrub(s.exceptionCode),
+            topFrames: s.topFrames.slice(0, 16).map((f) => scrub(f)),
+            timestampIso: s.timestampIso,
+            scrubbed: true as const,
+          })),
+        }
       : {}),
     redactionsApplied,
   };

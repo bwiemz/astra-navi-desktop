@@ -123,9 +123,17 @@ import {
   type UpdateInhibitorKind,
   type UpdateInhibitorLease,
 } from "./signedUpdater.ts";
-import { CrashHealthStore } from "../core/crashReport.ts";
-import { SignedUpdater } from "../core/signedUpdater.ts";
 import { registerBetaTelemetryIpc } from "./betaTelemetryIpc.ts";
+import {
+  registerMcpElicitationIpc,
+  type McpElicitationDesktopBroker,
+} from "./mcpElicitationIpc.ts";
+import {
+  buildBetaTelemetryIpcDeps,
+  createUpdaterAndCrashDiagnostics,
+  initLocalCrashReporter,
+  type UpdaterAndCrashDiagnosticsHandle,
+} from "./bootstrap/crashAndRollback.ts";
 import { GuidedCoachOverlayWindow } from "./guidedCoachOverlay.ts";
 import {
   createLinuxInputRegionBackend,
@@ -251,6 +259,8 @@ import {
 
 // Before anything starts: no command, model server or other program it starts gets her key.
 holdPassphraseOutOfEnvironment();
+// Local-only Crashpad crash dumps (zero outbound upload; respects ASTRA_CRASH_DUMPS_DIR).
+const localCrashReporter = initLocalCrashReporter();
 
 const SCHEME = "astranavi";
 const LEGACY_SCHEME = "aichan";
@@ -382,8 +392,8 @@ let webcamStatus: WebcamPresenceStatus = {
 };
 let activeWindowDirectionTracker: ActiveWindowDirectionTracker | null = null;
 let autoUpdaterHandle: RegisteredAutoUpdaterHandle | null = null;
-let signedUpdater: SignedUpdater | null = null;
-let crashHealthStore: CrashHealthStore | null = null;
+let updaterCrashDiag: UpdaterAndCrashDiagnosticsHandle | null = null;
+let mcpElicitationBroker: McpElicitationDesktopBroker | null = null;
 let autoUpdaterBootHealthyTimer: NodeJS.Timeout | null = null;
 const updaterInhibitors = new Map<UpdateInhibitorKind, UpdateInhibitorLease>();
 const desiredUpdaterInhibitors = new Map<UpdateInhibitorKind, string | undefined>();
@@ -1688,6 +1698,8 @@ const settings = createSettingsController({
     getSettingsController: () => settings,
     getCachedPortalNotice: () => cachedPortalNotice,
     getRecentErrors: () => [...recentErrors],
+    getCrashpadSummaries: () => updaterCrashDiag?.listCrashpadSummaries() ?? Promise.resolve([]),
+    getSafeModeRollbackNotice: () => updaterCrashDiag?.getSafeModeRollbackNotice() ?? null,
     getLockedEncryptionError: () => lockedEncryptionError,
     setLockedEncryptionError: (err) => {
       lockedEncryptionError = err;
@@ -2128,12 +2140,15 @@ async function shutDown(): Promise<void> {
   updaterInhibitors.clear();
   autoUpdaterHandle?.dispose();
   autoUpdaterHandle = null;
-  if (crashHealthStore) {
-    const store = crashHealthStore;
-    crashHealthStore = null;
+  mcpElicitationBroker?.cancelAllPending();
+  mcpElicitationBroker = null;
+  if (updaterCrashDiag?.crashHealthStore) {
+    const store = updaterCrashDiag.crashHealthStore;
+    updaterCrashDiag = null;
     await store.markSessionCleanExit().catch(() => undefined);
+  } else {
+    updaterCrashDiag = null;
   }
-  signedUpdater = null;
   linuxInputRegion?.dispose();
   linuxInputRegion = null;
   activeWindowDirectionTracker?.dispose();
@@ -2919,26 +2934,20 @@ async function main(): Promise<void> {
       });
     },
   });
-  const encStore = daemon?.getEncryptedStore() ?? null;
-  if (encStore) {
-    signedUpdater = new SignedUpdater({
-      encryptedStore: encStore,
-      currentVersion: app.getVersion(),
-      currentArtifactPath: process.execPath,
-      stagingDir: join(userCacheDir(), "updates"),
-    });
-    void signedUpdater.recordBootStartup().catch(() => undefined);
-    crashHealthStore = new CrashHealthStore({ encryptedStore: encStore });
-    void crashHealthStore.recordSessionStart().catch(() => undefined);
-  } else {
-    signedUpdater = null;
-    crashHealthStore = null;
-  }
+  updaterCrashDiag = createUpdaterAndCrashDiagnostics({
+    encryptedStore: daemon?.getEncryptedStore() ?? null,
+    appVersion: app.getVersion(),
+    execPath: process.execPath,
+    crashDumpsDir: localCrashReporter.crashDumpsDir,
+    onSafeModeRollbackNotice: (notice) => {
+      safeModeBoot = { safeMode: true, consecutiveCrashes: notice.consecutiveRapidCrashes, reason: notice.reason };
+    },
+  });
 
   replayUpdaterInhibitors();
   autoUpdaterBootHealthyTimer = setTimeout(() => {
     autoUpdaterHandle?.markBootHealthy();
-    void signedUpdater?.markBootHealthy().catch(() => undefined);
+    void updaterCrashDiag?.signedUpdater?.markBootHealthy().catch(() => undefined);
     autoUpdaterBootHealthyTimer = null;
   }, 15_000);
   autoUpdaterBootHealthyTimer.unref();
@@ -3076,20 +3085,27 @@ async function main(): Promise<void> {
     stories: storiesInApp,
     attachedClient: () => attachedClient,
   });
-  registerBetaTelemetryIpc({
-    fromTrustedWindow: (event) =>
-      settings.fromSettingsWindow(event) || event.sender === stageContents(),
-    assertDataUnlocked: (actionLabel) => {
-      if (lockedEncryptionError) {
-        throw new Error(
-          lockedEncryptionError.message ||
-            `Her encrypted data is locked; unlock it before ${actionLabel}.`,
-        );
-      }
+  registerBetaTelemetryIpc(
+    buildBetaTelemetryIpcDeps({
+      fromTrustedWindow: (event) =>
+        settings.fromSettingsWindow(event) || event.sender === stageContents(),
+      getLockedEncryptionError: () => lockedEncryptionError,
+      getDiagHandle: () => updaterCrashDiag,
+      getInterruptionTelemetry: () => daemon?.getInterruptionTelemetry() ?? null,
+      fallbackCrashDumpsDir: localCrashReporter.crashDumpsDir,
+      appVersion: () => app.getVersion(),
+    }),
+  );
+  mcpElicitationBroker = registerMcpElicitationIpc({
+    assertMainWindow: (event) => {
+      if (!fromMainWindow(event)) throw new Error("Not allowed from here.");
     },
-    signedUpdater: () => signedUpdater,
-    crashHealthStore: () => crashHealthStore,
-    interruptionTelemetry: () => daemon?.getInterruptionTelemetry() ?? null,
+    sendToMainWindow: sendToWindow,
+    ensureMainWindowVisible: () => showWindow(false),
+    getElicitationControllers: () => [
+      daemon?.getRoomProtocols().getElicitationController(),
+      daemon?.getMcpHub()?.elicitationController,
+    ],
   });
 
   if (linuxDesktopEnv?.isKdeWayland) {

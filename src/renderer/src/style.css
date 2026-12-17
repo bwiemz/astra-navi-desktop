@@ -2991,3 +2991,168 @@ body[data-balloon-below="true"] .balloon::after {
     linear-gradient(rgb(98 227 255 / 0%), var(--mood-line)) 50% 100% / 2px calc(100% - 6px)
       no-repeat;
 }
+
+/* ---------- MCP 2026-07-28 Elicitation Modal (v6.0) ---------- */
+#mcp-elicitation-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 950;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: rgb(5 10 20 / 72%);
+  backdrop-filter: blur(8px);
+  -webkit-app-region: no-drag;
+}
+
+#mcp-elicitation-modal[hidden] {
+  display: none;
+}
+
+.mcp-elicit-card {
+  width: min(440px, 94%);
+  max-height: calc(var(--window-height, 100vh) - 32px);
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 16px 18px;
+  border-radius: 14px;
+  border: 1px solid var(--edge);
+  background: var(--hull);
+  color: var(--starlight);
+  box-shadow: 0 18px 44px rgb(0 0 0 / 55%);
+}
+
+.mcp-elicit-card.mcp-elicit-malformed {
+  border-color: var(--flare);
+}
+
+.mcp-elicit-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.mcp-elicit-title {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 1.02em;
+  font-weight: 700;
+  color: var(--holo);
+}
+
+.mcp-elicit-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--edge);
+  background: var(--void-glass);
+  color: var(--starlight);
+  font-family: var(--font-code);
+  font-size: 0.78em;
+}
+
+.mcp-elicit-badge-warn {
+  border-color: var(--beacon);
+  color: var(--beacon);
+}
+
+.mcp-elicit-message {
+  margin: 0;
+  font-size: 0.92em;
+  line-height: 1.45;
+  color: var(--starlight);
+}
+
+.mcp-elicit-url-banner {
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--holo);
+  background: var(--void-glass);
+  font-size: 0.85em;
+  word-break: break-all;
+}
+
+.mcp-elicit-guard-note {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--beacon);
+  background: rgb(255 184 77 / 12%);
+  color: var(--beacon);
+  font-size: 0.84em;
+  font-weight: 700;
+}
+
+.mcp-elicit-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.mcp-elicit-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.mcp-elicit-field-label {
+  font-family: var(--font-display);
+  font-size: 0.86em;
+  font-weight: 700;
+  color: var(--starlight);
+}
+
+.mcp-elicit-field-desc {
+  font-size: 0.79em;
+  color: var(--nebula);
+}
+
+.mcp-elicit-field input[type="text"],
+.mcp-elicit-field input[type="number"],
+.mcp-elicit-field select {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--edge);
+  background: var(--void);
+  color: var(--starlight);
+  font: inherit;
+}
+
+.mcp-elicit-consent {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 0.84em;
+  color: var(--beacon);
+}
+
+.mcp-elicit-error {
+  margin: 0;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--flare);
+  background: var(--flare-soft);
+  color: #ffd0da;
+  font-size: 0.84em;
+  font-weight: 700;
+}
+
+.mcp-elicit-error[hidden] {
+  display: none;
+}
+
+.mcp-elicit-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 4px;
+}

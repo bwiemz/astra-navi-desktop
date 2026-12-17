@@ -45,6 +45,12 @@ import type {
   StageUiOpenState,
   StageWorkPresence,
 } from "../shared/workPresence.ts";
+import type {
+  McpElicitationDecisionPayload,
+  McpElicitationPendingPrompt,
+  McpElicitationResolvedEvent,
+  McpElicitationRespondResult,
+} from "../shared/v6MountedIpc.ts";
 
 const bridge: AichanBridge = {
   ready: () => ipcRenderer.invoke("app:ready") as Promise<AppState>,
@@ -312,6 +318,28 @@ const bridge: AichanBridge = {
       status: number;
       bodyJson: string;
     }>,
+  mcpElicitation: {
+    pending: () =>
+      ipcRenderer.invoke("mcpElicitation:pending") as Promise<McpElicitationPendingPrompt[]>,
+    respond: (payload: McpElicitationDecisionPayload) =>
+      ipcRenderer.invoke("mcpElicitation:respond", payload) as Promise<McpElicitationRespondResult>,
+    onPrompt: (listener: (prompt: McpElicitationPendingPrompt) => void) => {
+      const handler = (
+        _event: Electron.IpcRendererEvent,
+        prompt: McpElicitationPendingPrompt,
+      ): void => listener(prompt);
+      ipcRenderer.on("mcpElicitation:prompt", handler);
+      return () => ipcRenderer.off("mcpElicitation:prompt", handler);
+    },
+    onResolved: (listener: (event: McpElicitationResolvedEvent) => void) => {
+      const handler = (
+        _event: Electron.IpcRendererEvent,
+        ev: McpElicitationResolvedEvent,
+      ): void => listener(ev);
+      ipcRenderer.on("mcpElicitation:resolved", handler);
+      return () => ipcRenderer.off("mcpElicitation:resolved", handler);
+    },
+  },
 };
 
 contextBridge.exposeInMainWorld("aichan", bridge);

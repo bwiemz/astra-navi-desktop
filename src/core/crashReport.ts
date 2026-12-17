@@ -2,6 +2,7 @@ import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { homedir, hostname, userInfo } from "node:os";
 import { basename, join } from "node:path";
 import { z } from "zod";
+import type { CrashpadSummary } from "./crashSummary.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
 import { SealedDocument } from "./sealedFile.ts";
 import { PRIVATE_KEY_HEADER_TEST_RE, withoutSecrets } from "./secrets.ts";
@@ -67,6 +68,16 @@ const SanitizedCrashRecordSchema = z.object({
 
 export type SanitizedCrashRecord = z.infer<typeof SanitizedCrashRecordSchema>;
 
+const StoredCrashpadSummarySchema = z.object({
+  dumpId: z.string().min(1).max(64),
+  crashedModule: z.string().min(1).max(160),
+  version: z.string().min(1).max(64),
+  exceptionCode: z.string().min(1).max(96),
+  topFrames: z.array(z.string().min(1).max(240)).max(16),
+  timestampIso: z.string().min(1).max(64),
+  scrubbed: z.literal(true),
+});
+
 const CrashHealthStateSchema = z.object({
   schemaVersion: z.literal(1),
   crashReportsEnabled: z.boolean(),
@@ -78,6 +89,7 @@ const CrashHealthStateSchema = z.object({
   approvedExportsCount: z.number().int().min(0),
   consumedApprovalDigests: z.array(z.string().regex(/^[0-9a-f]{64}$/i)).max(100),
   crashRecords: z.array(SanitizedCrashRecordSchema).max(MAX_STORED_CRASH_RECORDS),
+  crashpadSummaries: z.array(StoredCrashpadSummarySchema).max(MAX_STORED_CRASH_RECORDS).default([]),
   updatedAt: z.string().min(1).max(64),
 });
 
@@ -92,6 +104,7 @@ export interface CrashHealthStatus {
   meetsBetaGate: boolean;
   betaGateThreshold: number;
   storedCrashCount: number;
+  crashpadSummaryCount?: number;
   approvedExportsCount: number;
   latestCrashId: string | null;
 }
@@ -417,6 +430,7 @@ export class CrashHealthStore {
       approvedExportsCount: 0,
       consumedApprovalDigests: [],
       crashRecords: [],
+      crashpadSummaries: [],
       updatedAt: new Date(this.nowMs()).toISOString(),
     };
   }
@@ -457,6 +471,10 @@ export class CrashHealthStore {
         ...r,
         breadcrumbs: r.breadcrumbs.map((b) => ({ ...b })),
       })),
+      crashpadSummaries: state.crashpadSummaries.map((s) => ({
+        ...s,
+        topFrames: [...s.topFrames],
+      })),
     };
   }
 
@@ -482,6 +500,7 @@ export class CrashHealthStore {
       meetsBetaGate: crashFreeSessionRate >= BETA_CRASH_FREE_SESSION_GATE,
       betaGateThreshold: BETA_CRASH_FREE_SESSION_GATE,
       storedCrashCount: state.crashRecords.length,
+      crashpadSummaryCount: state.crashpadSummaries.length,
       approvedExportsCount: state.approvedExportsCount,
       latestCrashId: latest?.id ?? null,
     };
@@ -601,6 +620,43 @@ export class CrashHealthStore {
         ...r,
         breadcrumbs: r.breadcrumbs.map((b) => ({ ...b })),
       }));
+    });
+  }
+
+  /** Persists zero-PII Crashpad summaries inside sealed `crash-health.enc` (lazy write only when non-empty). */
+  recordCrashpadSummaries(summaries: readonly CrashpadSummary[]): Promise<CrashpadSummary[]> {
+    if (summaries.length === 0) {
+      return this.listCrashpadSummaries();
+    }
+    return this.runSerialized(async () => {
+      const state = await this.loadInternal();
+      const seen = new Set(state.crashpadSummaries.map((s) => s.dumpId));
+      let added = false;
+      for (const raw of summaries) {
+        const parsed = StoredCrashpadSummarySchema.parse(raw);
+        if (seen.has(parsed.dumpId)) continue;
+        seen.add(parsed.dumpId);
+        state.crashpadSummaries.push(parsed);
+        added = true;
+      }
+      if (state.crashpadSummaries.length > MAX_STORED_CRASH_RECORDS) {
+        state.crashpadSummaries.splice(
+          0,
+          state.crashpadSummaries.length - MAX_STORED_CRASH_RECORDS,
+        );
+      }
+      if (added) {
+        await this.save(state);
+      }
+      return state.crashpadSummaries.map((s) => ({ ...s, topFrames: [...s.topFrames] }));
+    });
+  }
+
+  /** Lists sealed zero-PII Crashpad summaries without writing on cold boot. */
+  listCrashpadSummaries(): Promise<CrashpadSummary[]> {
+    return this.runSerialized(async () => {
+      const state = await this.loadInternal();
+      return state.crashpadSummaries.map((s) => ({ ...s, topFrames: [...s.topFrames] }));
     });
   }
 

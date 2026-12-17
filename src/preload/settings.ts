@@ -153,6 +153,12 @@ import type {
   AvatarStudioStageYieldRequest,
   AvatarStudioStageYieldState,
 } from "../shared/avatarStudioIpc.ts";
+import type {
+  AnlifeBundleBridge,
+  BetaDiagnosticsBridge,
+  ErasureCascadeBridge,
+  MemoryOsBridge,
+} from "../shared/v6MountedIpc.ts";
 
 const bridge: SettingsBridge = {
   load: () => ipcRenderer.invoke("settings:load") as Promise<SettingsView>,
@@ -949,6 +955,102 @@ const bridge: SettingsBridge = {
       ) as Promise<ProjectWatchGameSummaryView>,
     forget: (input: { projectId: string; targetName?: string }) =>
       ipcRenderer.invoke("settings:project-watch-forget", input),
+  },
+  betaDiagnostics: {
+    gpuQuantStatus: (req) =>
+      ipcRenderer.invoke("beta:gpu-quant-status", req ?? {}) as ReturnType<
+        BetaDiagnosticsBridge["gpuQuantStatus"]
+      >,
+    updaterStatus: () =>
+      ipcRenderer.invoke("beta:updater-status") as ReturnType<
+        BetaDiagnosticsBridge["updaterStatus"]
+      >,
+    updaterSetChannel: (channel) =>
+      ipcRenderer.invoke("beta:updater-set-channel", { channel }) as ReturnType<
+        BetaDiagnosticsBridge["updaterSetChannel"]
+      >,
+    updaterRollback: (reason) =>
+      ipcRenderer.invoke("beta:updater-rollback", reason ? { reason } : {}) as ReturnType<
+        BetaDiagnosticsBridge["updaterRollback"]
+      >,
+    updaterSafeModeNotice: () =>
+      ipcRenderer.invoke("beta:updater-safe-mode-notice") as ReturnType<
+        BetaDiagnosticsBridge["updaterSafeModeNotice"]
+      >,
+    updaterDismissSafeModeNotice: () =>
+      ipcRenderer.invoke("beta:updater-dismiss-safe-mode-notice") as ReturnType<
+        BetaDiagnosticsBridge["updaterDismissSafeModeNotice"]
+      >,
+    crashHealthStatus: () =>
+      ipcRenderer.invoke("beta:crash-health-status") as ReturnType<
+        BetaDiagnosticsBridge["crashHealthStatus"]
+      >,
+    crashReportsSetEnabled: (enabled) =>
+      ipcRenderer.invoke("beta:crash-reports-set-enabled", { enabled }) as ReturnType<
+        BetaDiagnosticsBridge["crashReportsSetEnabled"]
+      >,
+    crashReportPreview: (crashId) =>
+      ipcRenderer.invoke("beta:crash-report-preview", crashId ? { crashId } : {}) as ReturnType<
+        BetaDiagnosticsBridge["crashReportPreview"]
+      >,
+    crashReportExport: (approvalDigest) =>
+      ipcRenderer.invoke("beta:crash-report-export", { approvalDigest }) as ReturnType<
+        BetaDiagnosticsBridge["crashReportExport"]
+      >,
+    crashpadSummaries: () =>
+      ipcRenderer.invoke("beta:crashpad-summaries") as ReturnType<
+        BetaDiagnosticsBridge["crashpadSummaries"]
+      >,
+    crashpadProcessNow: () =>
+      ipcRenderer.invoke("beta:crashpad-process-now") as ReturnType<
+        BetaDiagnosticsBridge["crashpadProcessNow"]
+      >,
+    interruptionSummary: () =>
+      ipcRenderer.invoke("beta:interruption-summary") as ReturnType<
+        BetaDiagnosticsBridge["interruptionSummary"]
+      >,
+    interruptionRecordReaction: (req) =>
+      ipcRenderer.invoke("beta:interruption-record-reaction", req) as ReturnType<
+        BetaDiagnosticsBridge["interruptionRecordReaction"]
+      >,
+    interruptionExportJsonl: () =>
+      ipcRenderer.invoke("beta:interruption-export-jsonl") as ReturnType<
+        BetaDiagnosticsBridge["interruptionExportJsonl"]
+      >,
+  },
+  memoryOs: {
+    snapshot: (options) =>
+      ipcRenderer.invoke("settings:memory-os-snapshot", options ?? {}) as ReturnType<
+        MemoryOsBridge["snapshot"]
+      >,
+    queryTimeline: (options) =>
+      ipcRenderer.invoke("settings:memory-os-query-timeline", options ?? {}) as ReturnType<
+        MemoryOsBridge["queryTimeline"]
+      >,
+    addFact: (input) =>
+      ipcRenderer.invoke("settings:memory-os-add-fact", input) as ReturnType<
+        MemoryOsBridge["addFact"]
+      >,
+  },
+  erasureCascade: {
+    run: (input) =>
+      ipcRenderer.invoke("settings:erasure-cascade-run", input) as ReturnType<
+        ErasureCascadeBridge["run"]
+      >,
+    listReceipts: () =>
+      ipcRenderer.invoke("settings:erasure-receipts-list") as ReturnType<
+        ErasureCascadeBridge["listReceipts"]
+      >,
+  },
+  anlifeBundle: {
+    exportBundle: (input) =>
+      ipcRenderer.invoke("settings:anlife-export", input) as ReturnType<
+        AnlifeBundleBridge["exportBundle"]
+      >,
+    importBundle: (input) =>
+      ipcRenderer.invoke("settings:anlife-import", input) as ReturnType<
+        AnlifeBundleBridge["importBundle"]
+      >,
   },
 };
 
