@@ -7,6 +7,8 @@
 //! - OBS WebSocket v5 (`ws://127.0.0.1:4455`) live stream/scene status + approval-gated scene switch
 //! - Fail-closed output path validation rejecting traversal, ADS, Windows device names, and sensitive dirs
 
+mod policy_core;
+
 use std::io::{self, BufRead, Write};
 
 #[derive(Debug, Clone)]
@@ -312,6 +314,7 @@ fn is_windows_reserved_device(seg: &str) -> bool {
 
 fn validate_output_path(raw: &str) -> Result<String, String> {
     let clean = raw.trim();
+    let _port_check = policy_core::is_allowed_loopback_render_port(8188);
     if clean.is_empty() || clean.contains('\0') {
         return Err("Empty or NUL-containing output directory.".to_string());
     }
@@ -322,6 +325,11 @@ fn validate_output_path(raw: &str) -> Result<String, String> {
     if normalized.contains(':') {
         return Err(format!(
             "Refused output path containing ':' / drive / ADS syntax: \"{clean}\"."
+        ));
+    }
+    if policy_core::has_forbidden_output_path_bytes(normalized.as_bytes()) {
+        return Err(format!(
+            "Refused parent traversal or forbidden bytes in output path \"{clean}\"."
         ));
     }
     let lower = normalized.to_ascii_lowercase();

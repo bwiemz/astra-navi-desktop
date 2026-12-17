@@ -335,6 +335,7 @@ describe("Phase v5.2 Mature Matter 1.4 Local-LAN Controller & Matter 1.5 Camera 
     }
 
     const controller = new Matter14LocalController();
+    closers.push(() => controller.close());
     await expect(
       controller.commissionDevice({
         nodeId: "doorbell-1",
@@ -368,6 +369,7 @@ describe("Phase v5.2 Mature Matter 1.4 Local-LAN Controller & Matter 1.5 Camera 
     closers.push(() => sim.stop());
 
     const controller = new Matter14LocalController();
+    closers.push(() => controller.close());
     await controller.commissionDevice({
       nodeId: "studio-light",
       name: "Studio Key Light",

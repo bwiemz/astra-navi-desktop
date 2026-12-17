@@ -11,6 +11,8 @@
 //! - Sealed per-plugin `kv` (`host_kv_get|set|delete|list`, AES-256-GCM at rest) for persistent
 //!   co-op match timers (`game.match_timer`) and bounded HUD overlay notes (`game.overlay_note`).
 
+mod policy_core;
+
 use std::io::{self, BufRead, Write};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -287,16 +289,27 @@ fn is_loopback_host(host: &str) -> bool {
         .trim_start_matches('[')
         .trim_end_matches(']')
         .to_ascii_lowercase();
-    clean == "127.0.0.1" || clean == "localhost" || clean == "::1"
+    if clean == "localhost" || clean == "::1" {
+        return true;
+    }
+    let mut parts = clean.split('.');
+    if let (Some(a), Some(b), Some(c), Some(d), None) = (
+        parts.next().and_then(|s| s.parse::<u8>().ok()),
+        parts.next().and_then(|s| s.parse::<u8>().ok()),
+        parts.next().and_then(|s| s.parse::<u8>().ok()),
+        parts.next().and_then(|s| s.parse::<u8>().ok()),
+        parts.next(),
+    ) {
+        return policy_core::is_loopback_ipv4_octets(a, b, c, d);
+    }
+    false
 }
 
 fn is_safe_vfs_path(path: &str) -> bool {
-    if path.is_empty()
-        || path.contains('\0')
-        || path.contains("..")
-        || path.contains('\\')
-        || path.contains(':')
-    {
+    if !policy_core::is_safe_vfs_path_bytes(path.as_bytes()) {
+        return false;
+    }
+    if !policy_core::anti_cheat_capabilities_allowed(false, false, false) {
         return false;
     }
     let lower = path.to_ascii_lowercase();

@@ -411,25 +411,41 @@ export const USER_FACING_REGISTRY: readonly UserFacingWiringEntry[] = [
   },
   {
     id: "matter",
-    status: "planned_v6_2",
+    status: "mounted",
     coreModule: "src/core/matter14Local.ts",
     daemonOrMainModule: "src/daemon/handlers/roomProtocolsHandlers.ts",
-    preloadModule: null,
-    preloadChannel: null,
-    preloadSymbol: null,
-    uiOrCliOrMobileSurface: null,
-    notes: "Pending v6.2: replace local contract stub with real @matter/* transport and mount commissioning UI.",
+    mainIpcModule: "src/main/settingsHandlers/smartHomeDreamingIpc.ts",
+    preloadModule: "src/preload/settings.ts",
+    preloadChannel: "settings:matter-status",
+    mainChannelConst: "SMART_HOME_DREAMING_IPC_CHANNELS.matterStatus",
+    preloadSymbol: "smartHomeMatter",
+    uiOrCliOrMobileSurface: "src/renderer/src/settings/smartHomeMatterController.ts",
+    domAnchors: [
+      "smart-home-matter-root",
+      "matter-pairing-code",
+      "matter-commission-btn",
+      "matter-experimental-cameras",
+    ],
+    notes: "Mounted v6.2 Track 2: real pure-Node @matter/main + @matter/nodejs Matter 1.4 controller (+ off-by-default experimental 1.5.1 RAM-only cameras) -> roomProtocolsHandlers + smartHomeDreamingIpc -> preload smartHomeMatter -> Settings Smart Home (Matter) panel.",
   },
   {
     id: "dreaming3",
-    status: "planned_v6_2",
+    status: "mounted",
     coreModule: "src/core/dreaming3Compartments.ts",
     daemonOrMainModule: "src/daemon/handlers/dreaming3PccHandlers.ts",
-    preloadModule: null,
-    preloadChannel: null,
-    preloadSymbol: null,
-    uiOrCliOrMobileSurface: null,
-    notes: "Pending v6.2: back Dreaming 3.0 with real local runner and mount compartment inspection UI.",
+    mainIpcModule: "src/main/settingsHandlers/smartHomeDreamingIpc.ts",
+    preloadModule: "src/preload/settings.ts",
+    preloadChannel: "settings:dreaming3-status",
+    mainChannelConst: "SMART_HOME_DREAMING_IPC_CHANNELS.dreaming3Status",
+    preloadSymbol: "dreaming3",
+    uiOrCliOrMobileSurface: "src/renderer/src/settings/dreamingCompartmentsController.ts",
+    domAnchors: [
+      "dreaming3-compartments-root",
+      "dreaming3-enabled-toggle",
+      "dreaming3-audit-badge",
+      "dreaming3-compartments-list",
+    ],
+    notes: "Mounted v6.2 Track 2: real local PyTorch QLoRA + DurableUn BF16->INT4 audited skills/style compartments -> dreaming3PccHandlers + smartHomeDreamingIpc -> preload dreaming3 -> Settings Dreaming & Compartments panel.",
   },
   {
     id: "household",
@@ -594,6 +610,9 @@ function loadRendererDomCorpus(): string {
     "src/renderer/src/settingsPanels/onboardingV61Panel.ts",
     "src/renderer/src/settingsPanels/betaReportDrawerPanel.ts",
     "src/renderer/src/settingsPanels/updatesDiagnosticsPanel.ts",
+    "src/renderer/src/settingsPanels/smartHomeMatterPanel.ts",
+    "src/renderer/src/settingsPanels/pluginsFormalBadgePanel.ts",
+    "src/renderer/src/settingsPanels/dreamingCompartmentsPanel.ts",
   ];
   return files
     .map((rel) => join(ROOT, rel))
@@ -631,8 +650,8 @@ describe("Roadmap v6 Runtime Wiring Contract & No-Vaporware CI Gate", () => {
 
     const mounted = USER_FACING_REGISTRY.filter((e) => e.status === "mounted");
     const planned = USER_FACING_REGISTRY.filter((e) => e.status !== "mounted");
-    expect(mounted.length).toBeGreaterThanOrEqual(23);
-    expect(planned.length).toBeGreaterThanOrEqual(5);
+    expect(mounted.length).toBeGreaterThanOrEqual(25);
+    expect(planned.length).toBeGreaterThanOrEqual(3);
 
     for (const requiredPlanned of [
       "betaTelemetryIpc",

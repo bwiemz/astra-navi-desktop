@@ -41,6 +41,11 @@ import type {
 } from "./v6MountedIpc.ts";
 import type { OnboardingShippingBridge } from "./v61OnboardingShippingIpc.ts";
 import type {
+  Dreaming3CompartmentsBridge,
+  PluginsFormalVerificationBridge,
+  SmartHomeMatterBridge,
+} from "./v62SmartHomeDreamingIpc.ts";
+import type {
   CallHushingState,
   ExpressiveGpuTtsEngine,
   ExpressiveGpuTtsMode,
@@ -1700,6 +1705,12 @@ export interface SettingsBridge {
   anlifeBundle?: AnlifeBundleBridge;
   /** Roadmap v6.1 Track 2: Hardware-Fit badge, loopback local server auto-discovery, two-stage warmup & unified Beta Report drawer. */
   onboardingShipping?: OnboardingShippingBridge;
+  /** Roadmap v6.2 Track 2: Pure-Node Matter 1.4 controller (+ experimental 1.5.1 RAM-only cameras). */
+  smartHomeMatter?: SmartHomeMatterBridge;
+  /** Roadmap v6.2 Track 2: Opt-in Dreaming 3.0 DurableUn skills/style compartments & BF16->INT4 audit verdict. */
+  dreaming3?: Dreaming3CompartmentsBridge;
+  /** Roadmap v6.2 Track 2: Plugins formal verification badges (Quint + Verus + Z3 + Ed25519). */
+  pluginsFormalVerification?: PluginsFormalVerificationBridge;
 }
 
 export type PosturePresetId = "companion" | "desktop-helper" | "full-ship-ai";

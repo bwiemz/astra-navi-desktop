@@ -1,10 +1,13 @@
 import type { Brain } from "../../core/brain.ts";
 import type { ConfigStore } from "../../core/config.ts";
+import type { EncryptedStore } from "../../core/encryptedStore.ts";
 import type { ExclusionPolicy } from "../../core/exclusionPolicy.ts";
 import {
   Matter14LocalController,
   type Matter14CommandName,
   type Matter14DeviceSpec,
+  type Matter15WebRtcSignalRequest,
+  type MatterCapabilityScope,
 } from "../../core/matter14Local.ts";
 import type { McpHub } from "../../core/mcpClient.ts";
 import { McpElicitationController } from "../../core/mcpElicitation.ts";
@@ -46,6 +49,8 @@ export interface RoomProtocolsHandlerDeps {
   readonly config: ConfigStore;
   readonly getBrain?: () => Brain | null;
   readonly getShadowIfc?: () => ShadowIfcTracker | undefined;
+  readonly getEncryptedStore?: () => EncryptedStore | null;
+  readonly isLocked?: () => boolean;
   readonly getResourceGovernor: () => ResourceGovernor | null;
   readonly getMcpHub: () => McpHub | null;
   readonly getSequenceGuard: () => ToolSequenceGuard;
@@ -57,6 +62,7 @@ export interface RoomProtocolsController {
   getMatterController(): Matter14LocalController;
   getWebMcpBridge(): WebMcpPolicyBridge;
   getElicitationController(): McpElicitationController;
+  dispose(): Promise<void>;
   buildRpcHandlers(): Record<string, DaemonRpcHandler>;
 }
 
@@ -65,6 +71,7 @@ export function createRoomProtocolsHandlers(
 ): RoomProtocolsController {
   let wyomingRouter: WyomingMultiRoomRouter | null = null;
   let matterController: Matter14LocalController | null = null;
+  let boundMatterEnc: EncryptedStore | null = null;
   let webMcpBridge: WebMcpPolicyBridge | null = null;
   let fallbackElicitation: McpElicitationController | null = null;
 
@@ -79,9 +86,14 @@ export function createRoomProtocolsHandlers(
   };
 
   const getMatterController = (): Matter14LocalController => {
-    if (!matterController) {
+    const currentEnc = deps.getEncryptedStore?.() ?? null;
+    if (!matterController || (boundMatterEnc === null && currentEnc !== null)) {
+      const prev = matterController;
+      if (prev) void prev.close().catch(() => undefined);
+      boundMatterEnc = currentEnc;
       matterController = new Matter14LocalController({
         isHandsOff: () => deps.config.value.handsOff === true,
+        encryptedStore: currentEnc,
       });
     }
     return matterController;
@@ -154,10 +166,20 @@ export function createRoomProtocolsHandlers(
       });
     },
 
-    "matter14.listDevices": () => ({
-      devices: getMatterController().listDevices(),
-    }),
+    "matter14.status": async () => {
+      const ctrl = getMatterController();
+      await ctrl.load();
+      return ctrl.status();
+    },
+    "matter14.listDevices": async () => {
+      const ctrl = getMatterController();
+      await ctrl.load();
+      return { devices: ctrl.listDevices() };
+    },
     "matter14.commission": async (params) => {
+      if (deps.isLocked?.()) {
+        throw new Error("Vault is locked: refusing Matter device commissioning.");
+      }
       const spec: Matter14DeviceSpec = {
         nodeId: typeof params["nodeId"] === "string" ? params["nodeId"] : "",
         name: typeof params["name"] === "string" ? params["name"] : "",
@@ -168,11 +190,77 @@ export function createRoomProtocolsHandlers(
         ...(typeof params["deviceType"] === "number" || typeof params["deviceType"] === "string"
           ? { deviceType: params["deviceType"] }
           : {}),
+        ...(typeof params["pairingCode"] === "string" ? { pairingCode: params["pairingCode"] } : {}),
+        ...(typeof params["passcode"] === "number" ? { passcode: params["passcode"] } : {}),
+        ...(typeof params["discriminator"] === "number"
+          ? { discriminator: params["discriminator"] }
+          : {}),
+        ...(Array.isArray(params["capabilityScopes"])
+          ? {
+              capabilityScopes: params["capabilityScopes"].filter(
+                (s): s is MatterCapabilityScope =>
+                  s === "read" || s === "actuate" || s === "camera_webrtc_ram_only",
+              ),
+            }
+          : {}),
         clusters: Array.isArray(params["clusters"])
           ? (params["clusters"] as (number | string)[])
           : [],
       };
       return getMatterController().commissionDevice(spec);
+    },
+    "matter14.commissionWithCode": async (params) => {
+      if (deps.isLocked?.()) {
+        throw new Error("Vault is locked: refusing Matter pairing code commissioning.");
+      }
+      return getMatterController().commissionWithPairingCode({
+        pairingCode: typeof params["pairingCode"] === "string" ? params["pairingCode"] : "",
+        ...(typeof params["nodeId"] === "string" ? { nodeId: params["nodeId"] } : {}),
+        name: typeof params["name"] === "string" ? params["name"] : "Matter Device",
+        host: typeof params["host"] === "string" ? params["host"] : "",
+        ...(typeof params["port"] === "number" ? { port: params["port"] } : {}),
+        ...(typeof params["roomId"] === "string" ? { roomId: params["roomId"] } : {}),
+        ...(Array.isArray(params["clusters"])
+          ? { clusters: params["clusters"] as (number | string)[] }
+          : {}),
+      });
+    },
+    "matter14.removeDevice": async (params) => {
+      if (deps.isLocked?.()) {
+        throw new Error("Vault is locked: refusing Matter device removal.");
+      }
+      const nodeId = typeof params["nodeId"] === "string" ? params["nodeId"].trim() : "";
+      const removed = await getMatterController().removeDevice(nodeId);
+      return { removed, status: getMatterController().status() };
+    },
+    "matter14.setExperimentalCameras": async (params) => {
+      if (deps.isLocked?.()) {
+        throw new Error("Vault is locked: refusing Matter camera flag update.");
+      }
+      const enabled = params["enabled"] === true;
+      const captainOptIn = params["captainOptIn"] === true;
+      const next = await getMatterController().setExperimentalMatterCameras(enabled, {
+        captainOptIn,
+      });
+      return { experimentalMatterCameras: next, status: getMatterController().status() };
+    },
+    "matter14.signalExperimentalCameraWebRtc": async (params) => {
+      const req: Matter15WebRtcSignalRequest = {
+        nodeId: typeof params["nodeId"] === "string" ? params["nodeId"] : "",
+        action: (typeof params["action"] === "string"
+          ? params["action"]
+          : "solicitOffer") as Matter15WebRtcSignalRequest["action"],
+        ...(params["streamUsage"] === "liveView" || params["streamUsage"] === "analysis"
+          ? { streamUsage: params["streamUsage"] }
+          : {}),
+        ...(typeof params["webRtcSessionId"] === "number"
+          ? { webRtcSessionId: params["webRtcSessionId"] }
+          : {}),
+      };
+      return getMatterController().signalExperimentalCameraWebRtc(req, {
+        confirm: () => params["captainConfirmed"] === true,
+        handsOff: deps.config.value.handsOff === true,
+      });
     },
     "matter14.readCluster": async (params) => {
       const nodeId = typeof params["nodeId"] === "string" ? params["nodeId"] : "";
@@ -399,6 +487,14 @@ export function createRoomProtocolsHandlers(
     getMatterController,
     getWebMcpBridge,
     getElicitationController,
+    async dispose(): Promise<void> {
+      if (matterController) {
+        const current = matterController;
+        matterController = null;
+        boundMatterEnc = null;
+        await current.close();
+      }
+    },
     buildRpcHandlers,
   };
 }

@@ -129,7 +129,7 @@ describe("Pre-v6 Entry Gate G0.3: verify-claims-honesty CI Gate", () => {
     );
     // Blocklisted simulator module that even imports node:http for loopback mock
     await writeFile(
-      join(root, "src", "core", "matter14Local.ts"),
+      join(root, "src", "core", "reachyMiniSimulator.ts"),
       'import { createServer } from "node:http";\nexport const start = () => createServer();\n',
       "utf8",
     );
@@ -146,7 +146,10 @@ describe("Pre-v6 Entry Gate G0.3: verify-claims-honesty CI Gate", () => {
       "node:tls",
     ]);
     expect(isSimulatorOnlyCoreModule("src/core/blockDiffusionSidecar.ts")).toBe(true);
-    expect(AUDITED_SIMULATOR_CORE_MODULES.has("dreaming3Compartments.ts")).toBe(true);
+    expect(AUDITED_SIMULATOR_CORE_MODULES.has("reachyMiniSimulator.ts")).toBe(true);
+    expect(AUDITED_SIMULATOR_CORE_MODULES.has("matter14Local.ts")).toBe(false);
+    expect(AUDITED_SIMULATOR_CORE_MODULES.has("proofCarryingWasi.ts")).toBe(false);
+    expect(AUDITED_SIMULATOR_CORE_MODULES.has("dreaming3Compartments.ts")).toBe(false);
 
     await writeFile(
       join(root, "docs", "CLAIMS.md"),
@@ -155,8 +158,8 @@ describe("Pre-v6 Entry Gate G0.3: verify-claims-honesty CI Gate", () => {
         "| Claim ID | Source | Claim Summary | Code Location(s) | Proving Test(s) | Status |",
         "| --- | --- | --- | --- | --- | --- |",
         '| CLM-132 | `docs/CLAIMS.md` | Tagged `live_runtime` with IO=[] core module. **Proven live:** (`live_runtime`) unit math only. **Not proven:** real hardware. | `src/core/purePolicy.ts` (`hash`) | `tests/a.test.ts` :: "a" | verified |',
-        '| CLM-133 | `docs/CLAIMS.md` | Tagged `live_runtime` with blocklisted simulator even with real wiring sibling. **Proven live:** (`live_runtime`) loopback HTTP mock. **Not proven:** physical Matter hardware. | `src/core/matter14Local.ts` (`start`); `src/core/realRunner.ts` (`run`) | `tests/a.test.ts` :: "a" | verified |',
-        '| CLM-134 | `docs/CLAIMS.md` | Honest `contract_only` simulator row. **Proven live:** `contract_only` loopback mock (`0` hardware). **Not proven:** physical Matter devices; `live_runtime` execution scheduled v6.2. | `src/core/matter14Local.ts` (`start`) | `tests/a.test.ts` :: "a" | verified |',
+        '| CLM-133 | `docs/CLAIMS.md` | Tagged `live_runtime` with blocklisted simulator even with real wiring sibling. **Proven live:** (`live_runtime`) loopback HTTP mock. **Not proven:** physical robot hardware. | `src/core/reachyMiniSimulator.ts` (`start`); `src/core/realRunner.ts` (`run`) | `tests/a.test.ts` :: "a" | verified |',
+        '| CLM-134 | `docs/CLAIMS.md` | Honest `contract_only` simulator row. **Proven live:** `contract_only` loopback mock (`0` hardware). **Not proven:** physical Reachy Mini robot; `live_runtime` execution scheduled v6.4. | `src/core/reachyMiniSimulator.ts` (`start`) | `tests/a.test.ts` :: "a" | verified |',
         '| CLM-135 | `docs/CLAIMS.md` | Genuine `live_runtime` row backed by real child_process runner. **Proven live:** (`live_runtime`) real host binary run. **Not proven:** macOS arm64 host. | `src/core/realRunner.ts` (`run`) | `tests/a.test.ts` :: "a" | verified |',
         "",
       ].join("\n"),

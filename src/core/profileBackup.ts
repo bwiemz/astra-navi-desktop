@@ -72,6 +72,7 @@ import {
   DREAMING3_ADAPTERS_DIR_NAME,
   DREAMING3_COMPARTMENTS_SEALED_FILE,
 } from "./dreaming3Compartments.ts";
+import { MATTER_FABRIC_STATE_SEALED_FILE } from "./matter14Local.ts";
 import { SDFT_ADAPTERS_DIR_NAME } from "./sdftEpochManager.ts";
 import { UPDATE_FLOOR_SEALED_FILE } from "./signedRuntimeManifest.ts";
 import { STORIES_SEALED_FILE } from "./storiesStore.ts";
@@ -326,6 +327,7 @@ const KEPT_ACROSS_RESTORE: ReadonlySet<string> = new Set([
   SDFT_ADAPTERS_DIR_NAME,
   DREAMING3_COMPARTMENTS_SEALED_FILE,
   DREAMING3_ADAPTERS_DIR_NAME,
+  MATTER_FABRIC_STATE_SEALED_FILE,
   "skill-evolution-ledger.enc",
   "skill-evolution-signing-key.enc",
   UPDATER_STATE_SEALED_FILE,
