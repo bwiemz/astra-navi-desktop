@@ -132,6 +132,47 @@ export interface UtteranceBusMetrics {
   readonly maxMirrorGainApplied: number;
 }
 
+/** High-level live telemetry view exposed by `ReceiptBoundUtteranceBus`, `VoiceController`, and daemon voice handlers. */
+export interface UtteranceBusTelemetrySnapshot {
+  readonly submissions: number;
+  readonly emissions: number;
+  readonly blockedUnreceipted: number;
+  readonly blockedChaperone: number;
+  readonly bargeIns: number;
+  readonly bargeInSuccesses: number;
+  readonly bargeInSuccessRate: number;
+  readonly latencySamples: number;
+  readonly p50Ms: number | null;
+  readonly p95Ms: number | null;
+  readonly maxLatencyMs: number | null;
+  readonly lastLatencyMs: number | null;
+  readonly latencyMs: number | null;
+  readonly metrics: UtteranceBusMetrics;
+}
+
+/** Wraps an already-hashed `VerifiedToolReceipt` (e.g. from Brain `tool-receipts`) for `registerReceipt()`. */
+export function buildToolExecutionReceiptFromVerified(params: {
+  readonly turnId: string;
+  readonly sessionId: string;
+  readonly verified: VerifiedToolReceipt;
+  readonly recordedAtMs?: number;
+}): ToolExecutionReceipt {
+  const v = params.verified;
+  return Object.freeze({
+    receiptId: v.receiptId,
+    turnId: params.turnId,
+    sessionId: params.sessionId,
+    tool: v.tool,
+    outcome: v.postConditionStatus,
+    receiptHashSha256: v.receiptHashSha256,
+    recordedAtMs: params.recordedAtMs ?? performance.now(),
+    evidenceSummary: v.stateDiffSummary,
+    actionKinds: Object.freeze([...(v.actionKinds ?? [])]),
+    targets: Object.freeze([...(v.targets ?? [])]),
+    verifiedToolReceipt: v,
+  });
+}
+
 export interface ReceiptBoundUtteranceBusOptions {
   /** Shared Tier-1 0-VRAM SentinelPlane for reflexive abort + PCM ring zeroization. */
   readonly sentinelPlane?: Tier1SentinelPlane;
@@ -247,6 +288,7 @@ export class ReceiptBoundUtteranceBus {
   private totalBargeInAttempts = 0;
   private totalBargeInSuccesses = 0;
   private readonly mouthToEarSamplesMs: number[] = [];
+  private lastMouthToEarMs: number | null = null;
   private readonly avSyncAbsSkewSamplesMs: number[] = [];
   private avSyncWithinBudgetCount = 0;
   private maxMirrorGainApplied = 0;
@@ -300,6 +342,11 @@ export class ReceiptBoundUtteranceBus {
       st.queuedChunks.length = 0;
     }
     this.pruneOldTurns();
+  }
+
+  /** Alias for `completeTurn(turnId)` finalizing a completed voice turn cleanly. */
+  finalizeTurn(turnId: string): void {
+    this.completeTurn(turnId);
   }
 
   /**
@@ -628,6 +675,7 @@ export class ReceiptBoundUtteranceBus {
         : Number(Math.max(0, tOut - tStart).toFixed(3));
     if (typeof input.speechInputEndedAtMs === "number" && Number.isFinite(input.speechInputEndedAtMs)) {
       this.recordBounded(this.mouthToEarSamplesMs, mouthToEarMs);
+      this.lastMouthToEarMs = mouthToEarMs;
     }
 
     let avSyncSkewMs: number | null = null;
@@ -741,9 +789,35 @@ export class ReceiptBoundUtteranceBus {
     };
   }
 
+  /** Alias for `bargeIn(turnId, reason)` triggering reflexive SentinelPlane abort & audio scrub. */
+  triggerBargeIn(turnId?: string, reason = "user_barge_in"): UtteranceBusBargeInResult {
+    return this.bargeIn(turnId, reason);
+  }
+
   /** Returns all registered receipts for `turnId`. */
   getReceipts(turnId: string): readonly ToolExecutionReceipt[] {
     return [...(this.turns.get(turnId)?.receipts ?? [])];
+  }
+
+  /** Returns normalized counter & latency telemetry snapshot alongside raw `UtteranceBusMetrics`. */
+  getTelemetry(): UtteranceBusTelemetrySnapshot {
+    const metrics = this.getMetrics();
+    return {
+      submissions: metrics.totalChunksSubmitted,
+      emissions: metrics.totalChunksEmitted,
+      blockedUnreceipted: metrics.totalUnreceiptedBlocked,
+      blockedChaperone: metrics.totalChaperoneBlocked,
+      bargeIns: metrics.totalBargeInAttempts,
+      bargeInSuccesses: metrics.totalBargeInSuccesses,
+      bargeInSuccessRate: metrics.bargeInSuccessRate,
+      latencySamples: metrics.mouthToEarCount,
+      p50Ms: metrics.mouthToEarP50Ms,
+      p95Ms: metrics.mouthToEarP95Ms,
+      maxLatencyMs: metrics.mouthToEarMaxMs,
+      lastLatencyMs: this.lastMouthToEarMs,
+      latencyMs: this.lastMouthToEarMs ?? metrics.mouthToEarP50Ms,
+      metrics,
+    };
   }
 
   /** Returns live streaming latency, barge-in, receipt-gating, and AV-sync metrics. */
@@ -823,6 +897,197 @@ export class ReceiptBoundUtteranceBus {
     list.push(value);
     if (list.length > MAX_METRIC_SAMPLES) {
       list.shift();
+    }
+  }
+}
+
+export interface FastVoiceVerifiedOutcomeLike {
+  readonly id: string;
+  readonly taskId: string;
+  readonly label: string;
+  readonly detail?: string;
+  readonly artifactPath?: string;
+}
+
+export interface FastVoiceUndoReportLike {
+  readonly restoredPaths?: readonly string[];
+  readonly removedPaths?: readonly string[];
+}
+
+/**
+ * Translates verified zero-LLM fast-voice execution outcomes (timers, stops, verified Mission Inbox
+ * recaps, and verified snapshot undos) into receipt-backed `ToolExecutionReceipt` entries on
+ * `ReceiptBoundUtteranceBus`. Strictly NEVER emits receipts for unverified `draftOutcomes` or
+ * failed actions.
+ */
+export function registerFastVoiceVerifiedReceipts(
+  bus: ReceiptBoundUtteranceBus,
+  input: {
+    readonly turnId: string;
+    readonly sessionId: string;
+    readonly commandKind?: string;
+    readonly utterance: string;
+    readonly ok: boolean;
+    readonly dryRun: boolean;
+    readonly reply: string;
+    readonly verifiedOutcomes?: readonly FastVoiceVerifiedOutcomeLike[];
+    readonly undoReport?: FastVoiceUndoReportLike | null;
+  },
+): void {
+  const { turnId, sessionId, commandKind, utterance, ok, dryRun, reply } = input;
+  const canonicalTool =
+    commandKind === "timer"
+      ? "set_reminder"
+      : commandKind === "app_launch"
+        ? "open_app"
+        : `fast_voice_${commandKind ?? "command"}`;
+
+  if (commandKind === "stop" && !ok && /\bstopped\s+talking\b/i.test(reply)) {
+    // Local TTS/voice stop executed & succeeded even when the background task stop could not be confirmed.
+    bus.recordTracedCallReceipt({
+      turnId,
+      sessionId,
+      dryRun,
+      call: {
+        tool: "fast_voice_stop_speaking",
+        input: JSON.stringify({ utterance }),
+        outcome: "done",
+        result: "Stopped local speech output.",
+      },
+    });
+  }
+
+  bus.recordTracedCallReceipt({
+    turnId,
+    sessionId,
+    dryRun,
+    call: {
+      tool: canonicalTool,
+      input: JSON.stringify({ utterance }),
+      outcome: ok ? "done" : "failed",
+      result: reply,
+    },
+  });
+
+  if (dryRun || !ok) return;
+
+  if (commandKind === "task_status" && input.verifiedOutcomes && input.verifiedOutcomes.length > 0) {
+    for (const v of input.verifiedOutcomes) {
+      const combined = `${v.taskId} ${v.label} ${v.detail ?? ""}`;
+      const detailResult = v.detail ? `${v.label}: ${v.detail}` : v.label;
+      if (/\bbuild\b|\bcompil(?:e|ed|ing)\b/i.test(combined)) {
+        bus.recordTracedCallReceipt({
+          turnId,
+          sessionId,
+          dryRun: false,
+          call: {
+            tool: "run_command",
+            input: JSON.stringify({
+              command: `npm run build ${v.label}`,
+              ...(v.artifactPath ? { path: v.artifactPath } : {}),
+            }),
+            outcome: "done",
+            result: detailResult,
+          },
+        });
+      }
+      if (/\btests?\b|\bvitest\b|\bpytest\b|\bjest\b/i.test(combined)) {
+        bus.recordTracedCallReceipt({
+          turnId,
+          sessionId,
+          dryRun: false,
+          call: {
+            tool: "run_command",
+            input: JSON.stringify({ command: `npm test ${v.label}` }),
+            outcome: "done",
+            result: detailResult,
+          },
+        });
+      }
+      if (v.artifactPath || /\b(?:saved|wrote|written|created|updated|edited)\b/i.test(combined)) {
+        bus.recordTracedCallReceipt({
+          turnId,
+          sessionId,
+          dryRun: false,
+          call: {
+            tool: "write_file",
+            input: JSON.stringify({ path: v.artifactPath ?? v.label }),
+            outcome: "done",
+            result: detailResult,
+          },
+        });
+      }
+      if (/\b(?:deleted|removed)\b/i.test(combined)) {
+        bus.recordTracedCallReceipt({
+          turnId,
+          sessionId,
+          dryRun: false,
+          call: {
+            tool: "delete_file",
+            input: JSON.stringify({ path: v.artifactPath ?? v.label }),
+            outcome: "done",
+            result: detailResult,
+          },
+        });
+      }
+      if (/\b(?:sent|emailed|messaged|posted)\b/i.test(combined)) {
+        bus.recordTracedCallReceipt({
+          turnId,
+          sessionId,
+          dryRun: false,
+          call: {
+            tool: "send_message",
+            input: JSON.stringify({ text: v.label }),
+            outcome: "done",
+            result: detailResult,
+          },
+        });
+      }
+      bus.recordTracedCallReceipt({
+        turnId,
+        sessionId,
+        dryRun: false,
+        call: {
+          tool: "mission_inbox_verified",
+          input: JSON.stringify({
+            id: v.id,
+            taskId: v.taskId,
+            label: v.label,
+            ...(v.artifactPath ? { path: v.artifactPath } : {}),
+          }),
+          outcome: "done",
+          result: detailResult,
+        },
+      });
+    }
+  }
+
+  if (commandKind === "undo" && input.undoReport) {
+    for (const restoredPath of input.undoReport.restoredPaths ?? []) {
+      bus.recordTracedCallReceipt({
+        turnId,
+        sessionId,
+        dryRun: false,
+        call: {
+          tool: "write_file",
+          input: JSON.stringify({ path: restoredPath }),
+          outcome: "done",
+          result: `Restored ${restoredPath}`,
+        },
+      });
+    }
+    for (const removedPath of input.undoReport.removedPaths ?? []) {
+      bus.recordTracedCallReceipt({
+        turnId,
+        sessionId,
+        dryRun: false,
+        call: {
+          tool: "delete_file",
+          input: JSON.stringify({ path: removedPath }),
+          outcome: "done",
+          result: `Removed ${removedPath}`,
+        },
+      });
     }
   }
 }

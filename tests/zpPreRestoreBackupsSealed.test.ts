@@ -15,6 +15,7 @@ import { recoverEncryptedStoreAccess } from "../src/core/keyRecovery.ts";
 import {
   exportProfileBackup,
   importProfileBackup,
+  isPatternStateFile,
   PROFILE_STATE_FILES,
   readPreRestoreBackupFile,
 } from "../src/core/profileBackup.ts";
@@ -251,7 +252,13 @@ const SIDE_FILES = ["her.db-wal", "her.db-shm"];
 /** The bytes of every file a restore replaces, as they are in the data folder now. */
 function stateFilesNow(dataDir: string): Map<string, Buffer> {
   const out = new Map<string, Buffer>();
-  for (const name of [...PROFILE_STATE_FILES, ...SIDE_FILES]) {
+  const names = new Set<string>([...PROFILE_STATE_FILES, ...SIDE_FILES]);
+  if (existsSync(dataDir)) {
+    for (const entry of readdirSync(dataDir)) {
+      if (isPatternStateFile(entry)) names.add(entry);
+    }
+  }
+  for (const name of names) {
     const path = join(dataDir, name);
     if (existsSync(path)) out.set(name, readFileSync(path));
   }

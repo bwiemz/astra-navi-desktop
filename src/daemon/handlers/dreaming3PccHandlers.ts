@@ -1,4 +1,5 @@
 import type { EncryptedStore } from "../../core/encryptedStore.ts";
+import type { ErasureReceiptStore } from "../../core/erasureCascade.ts";
 import {
   DREAMING3_ENABLED_BY_DEFAULT,
   Dreaming3CompartmentManager,
@@ -9,6 +10,8 @@ import {
   type CandidateDiffPayload,
   type ImmutableEvaluatorGate,
 } from "../../core/immutableEvaluatorIsolation.ts";
+import type { MemoryStore } from "../../core/memory.ts";
+import type { MemoryOsStore } from "../../core/memoryOs.ts";
 import {
   verifyProofCarryingWasiBundle,
   type ProofCarryingWasiBundle,
@@ -31,11 +34,24 @@ export interface Dreaming3PccHandlerDeps {
   readonly getEncryptedStore: () => EncryptedStore | null;
   readonly isLocked: () => boolean;
   readonly getImmutableEvaluatorGate?: () => ImmutableEvaluatorGate | null;
+  readonly getMemoryStore?: () => MemoryStore | null;
+  readonly getMemoryOs?: () => MemoryOsStore | null;
+  readonly getErasureReceiptStore?: () => ErasureReceiptStore | null;
+}
+
+export interface Dreaming3PccWiredDependencies {
+  readonly memoryStore: MemoryStore | null;
+  readonly memoryOs: MemoryOsStore | null;
+  readonly erasureReceiptStore: ErasureReceiptStore | null;
+  readonly immutableEvaluatorGate: ImmutableEvaluatorGate | null;
+  readonly dreaming3: Dreaming3CompartmentManager;
 }
 
 export interface Dreaming3PccController {
   getDreaming3Manager(): Dreaming3CompartmentManager;
+  getImmutableEvaluatorGate(): ImmutableEvaluatorGate | null;
   setImmutableEvaluatorGate(gate: ImmutableEvaluatorGate | null): void;
+  getWiredDependencies(): Dreaming3PccWiredDependencies;
   buildRpcHandlers(): Record<string, DaemonRpcHandler>;
 }
 
@@ -65,8 +81,18 @@ export function createDreaming3PccHandlers(
 
   return {
     getDreaming3Manager,
+    getImmutableEvaluatorGate: activeGate,
     setImmutableEvaluatorGate(gate: ImmutableEvaluatorGate | null): void {
       evaluatorGate = gate;
+    },
+    getWiredDependencies(): Dreaming3PccWiredDependencies {
+      return {
+        memoryStore: deps.getMemoryStore?.() ?? null,
+        memoryOs: deps.getMemoryOs?.() ?? null,
+        erasureReceiptStore: deps.getErasureReceiptStore?.() ?? null,
+        immutableEvaluatorGate: activeGate(),
+        dreaming3: getDreaming3Manager(),
+      };
     },
     buildRpcHandlers(): Record<string, DaemonRpcHandler> {
       return {

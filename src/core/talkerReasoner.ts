@@ -1236,6 +1236,7 @@ export class TalkerReasonerOrchestrator {
   readonly tokenAuthority: DelegationTokenAuthority;
   readonly talker: System1TalkerChannel;
   readonly utteranceBus: ReceiptBoundUtteranceBus;
+  private readonly ownsUtteranceBus: boolean;
   readonly stancePolicy: EvidenceAnchoredStanceController;
   private readonly executor?: System2ToolExecutor;
   private readonly onVerifiedPrefillChunk?: (chunk: {
@@ -1258,6 +1259,7 @@ export class TalkerReasonerOrchestrator {
     this.sequenceGuard = options.sequenceGuard ?? new ToolSequenceGuard({ blockCritical: true });
     this.tokenAuthority = options.tokenAuthority ?? new DelegationTokenAuthority();
     this.talker = options.talker ?? new System1TalkerChannel();
+    this.ownsUtteranceBus = !options.utteranceBus;
     this.utteranceBus =
       options.utteranceBus ??
       new ReceiptBoundUtteranceBus({
@@ -1810,7 +1812,9 @@ export class TalkerReasonerOrchestrator {
     }
     this.turnAborts.clear();
     this.turnLedgers.clear();
-    this.utteranceBus.dispose();
+    if (this.ownsUtteranceBus) {
+      this.utteranceBus.dispose();
+    }
     this.stancePolicy.clear();
     this.tokenAuthority.dispose();
   }
