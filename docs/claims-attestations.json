@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-17T09:06:31.518Z",
-  "attestedCommit": "0f51ebd5b1c777691c39b9234ff7b97b6504e785",
+  "generatedAt": "2026-12-17T09:12:41.961Z",
+  "attestedCommit": "9b3fe12e7c5f1c138e110ea594ec5e24fae9333f",
   "tierCounts": {
     "A": 30,
     "B": 92,
@@ -3539,9 +3539,9 @@
       "claimId": "CLM-160",
       "tier": "A",
       "status": "verified",
-      "attestedCommit": "0f51ebd5b1c777691c39b9234ff7b97b6504e785",
-      "attestedAt": "2026-12-17T09:06:31.518Z",
-      "rowDigest": "2ece178e2d33c6378febc09b521141403d0ab9690f572b10f20f6b4c5935ed28",
+      "attestedCommit": "9b3fe12e7c5f1c138e110ea594ec5e24fae9333f",
+      "attestedAt": "2026-12-17T09:12:41.961Z",
+      "rowDigest": "c811a1ea41bf8551124127c175f619524248f089e2b4aacbf2248c978af30aa1",
       "citedFiles": {
         "src/core/anlifeBundle.ts": "a16951ef617a182703701a20e12a8c431937faa45e3fe748a9a345cf707b2088",
         "src/core/crashSummary.ts": "0be947289bf90c59a85d37947b70a2edf0b9b0e1d02fc2209a62fc959b118707",
@@ -3570,7 +3570,7 @@
         "tests/runtimeWiringContract.test.ts": "6ca0b64582c4e12e5dd2b5d56ced0551c2e05432d2f60737f9992211b82c9f32",
         "tests/xdgPortalPersistentTokens.test.ts": "56e79b1019f573b6103f3660a93f8e736db56fbe4c5503941c19d18266cc3ed9"
       },
-      "attestationDigest": "f801226247d3814ef46af6c40eb43e82cd58b68dc588abc9fbd8c88d5aa50375"
+      "attestationDigest": "35a58e686cff1cca5a69f5a3b57169a1a441daff09eb80913647a24e2a8d2007"
     }
   }
 }
