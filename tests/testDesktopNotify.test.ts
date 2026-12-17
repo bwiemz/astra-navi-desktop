@@ -21,6 +21,20 @@ function works(command: string, args: readonly string[]): boolean {
   return spawnSync(command, args, { stdio: "ignore", timeout: 10_000 }).status === 0;
 }
 
+function resolvePython3(): string | null {
+  for (const candidate of ["python3", "python"]) {
+    const res = spawnSync(candidate, ["-c", "import sys; print(sys.version_info[0])"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 10_000,
+    });
+    if (res.status === 0 && res.stdout.trim() === "3") return candidate;
+  }
+  return null;
+}
+
+const python3Bin = resolvePython3();
+
 /** Only where a private session bus and GLib's own Python bindings exist, as on his desktop. */
 const usable =
   process.platform === "linux" &&
@@ -169,4 +183,78 @@ describe.skipIf(!usable)("the test desktop's stand-in notification server", () =
     },
     testLimit(30_000),
   );
+});
+
+describe.skipIf(!python3Bin)("Bindings.on_signal GLibUnix fallback (ubuntu-24.04-arm regression)", () => {
+  it("falls back to GLib.unix_signal_add when GLibUnix 2.0 lacks signal_add (AttributeError), ValueError, or ImportError", () => {
+    const pyScript = [
+      "import importlib, importlib.util, signal, sys, types",
+      "spec = importlib.util.spec_from_file_location('test_desktop_notify', sys.argv[1])",
+      "assert spec is not None and spec.loader is not None",
+      "mod = importlib.util.module_from_spec(spec)",
+      "spec.loader.exec_module(mod)",
+      "",
+      "class GlibUnixWithoutSignalAdd:",
+      "    def __getattr__(self, name):",
+      "        raise AttributeError(f\"'gi.repository.GLibUnix' object has no attribute {name!r}\")",
+      "",
+      "def make_bindings(require_err=None):",
+      "    b = object.__new__(mod.Bindings)",
+      "    calls = []",
+      "    class FakeGi:",
+      "        def require_version(self, ns, ver):",
+      "            if require_err is not None:",
+      "                raise require_err",
+      "    class FakeGLib:",
+      "        PRIORITY_DEFAULT = 0",
+      "        def unix_signal_add(self, prio, sig, fn):",
+      "            calls.append(('GLib.unix_signal_add', prio, sig, fn))",
+      "    b.gi = FakeGi()",
+      "    b.GLib = FakeGLib()",
+      "    return b, calls",
+      "",
+      "handler = lambda: False",
+      "orig_import = importlib.import_module",
+      "try:",
+      "    # Case 1: GLibUnix 2.0 imports cleanly, but lacks signal_add (ubuntu-24.04-arm)",
+      "    b1, c1 = make_bindings()",
+      "    mod.importlib.import_module = lambda name: GlibUnixWithoutSignalAdd() if name == 'gi.repository.GLibUnix' else orig_import(name)",
+      "    b1.on_signal(signal.SIGTERM, handler)",
+      "    assert c1 == [('GLib.unix_signal_add', 0, signal.SIGTERM, handler)], c1",
+      "",
+      "    # Case 2: gi.require_version raises ValueError",
+      "    b2, c2 = make_bindings(require_err=ValueError('Namespace GLibUnix not available'))",
+      "    b2.on_signal(signal.SIGINT, handler)",
+      "    assert c2 == [('GLib.unix_signal_add', 0, signal.SIGINT, handler)], c2",
+      "",
+      "    # Case 3: import_module raises ImportError",
+      "    b3, c3 = make_bindings()",
+      "    def raise_imp(name):",
+      "        if name == 'gi.repository.GLibUnix':",
+      "            raise ImportError('no GLibUnix')",
+      "        return orig_import(name)",
+      "    mod.importlib.import_module = raise_imp",
+      "    b3.on_signal(signal.SIGTERM, handler)",
+      "    assert c3 == [('GLib.unix_signal_add', 0, signal.SIGTERM, handler)], c3",
+      "",
+      "    # Case 4: GLibUnix exposes callable signal_add -> uses GLibUnix.signal_add",
+      "    b4, c4 = make_bindings()",
+      "    unix_calls = []",
+      "    fake_unix = types.SimpleNamespace(signal_add=lambda prio, sig, fn: unix_calls.append((prio, sig, fn)))",
+      "    mod.importlib.import_module = lambda name: fake_unix if name == 'gi.repository.GLibUnix' else orig_import(name)",
+      "    b4.on_signal(signal.SIGTERM, handler)",
+      "    assert unix_calls == [(0, signal.SIGTERM, handler)], unix_calls",
+      "    assert c4 == [], c4",
+      "finally:",
+      "    mod.importlib.import_module = orig_import",
+      "print('GLIBUNIX_FALLBACK_OK')",
+    ].join("\n");
+
+    const res = spawnSync(python3Bin as string, ["-c", pyScript, STUB], {
+      encoding: "utf8",
+      timeout: 20_000,
+    });
+    expect(res.status, res.stderr || res.stdout).toBe(0);
+    expect(res.stdout.trim()).toBe("GLIBUNIX_FALLBACK_OK");
+  }, testLimit(30_000));
 });
