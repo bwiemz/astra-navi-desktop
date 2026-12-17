@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-17T19:50:10.417Z",
-  "attestedCommit": "aa556d3ed17c1d6fcacb4f1ca87d4446564236a4",
+  "generatedAt": "2026-12-17T20:09:13.369Z",
+  "attestedCommit": "5536c5f67a8872fdbde3d3865bdc3428bf7cc5d2",
   "tierCounts": {
     "A": 36,
     "B": 92,
@@ -3745,9 +3745,9 @@
       "claimId": "CLM-166",
       "tier": "A",
       "status": "verified",
-      "attestedCommit": "aa556d3ed17c1d6fcacb4f1ca87d4446564236a4",
-      "attestedAt": "2026-12-17T19:50:10.417Z",
-      "rowDigest": "da76ea4a4f01e55d82dd2f269096709d27ecf78e84d6670887a5e9aaa87130e2",
+      "attestedCommit": "5536c5f67a8872fdbde3d3865bdc3428bf7cc5d2",
+      "attestedAt": "2026-12-17T20:09:13.369Z",
+      "rowDigest": "6fc9cde9052a1e16e0818ed1d7f8a1e6b3ccf5a7a1188877efefd2bc10ddad31",
       "citedFiles": {
         "NOTICE.md": "24c84bedefe9eff0fc924168eb1db92540d048a28a7c09b4bdae8870fecb53e6",
         "phone-app/java/app/astranavi/station/CompanionSettingsScreen.java": "882e9837baf8a302b4bc1bb31e553dc81068f4033975da5e39b1414dee40beeb",
@@ -3770,7 +3770,7 @@
         "tests/v63HouseholdIsolationAndSpoof.test.ts": "98e544cefac439657b695b6f17e1e18ce50d06f720074c3b13e19c168ff9ae2d",
         "tests/v63HouseholdRoomsUi.test.ts": "febcf49814e98da5dd6673c1f21e71e92cbf77f064ad1ef80d12c87f1c7557c6"
       },
-      "attestationDigest": "eba4a46ae4a56f520564b2b1b0b8793750ce70ae2d7200ace7c964f760e6222e"
+      "attestationDigest": "25455fcc45070fd8f2fd5e326f6b507e966c1a8e92a7d5734886dcd6cdd678c7"
     }
   }
 }
