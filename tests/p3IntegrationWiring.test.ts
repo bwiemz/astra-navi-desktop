@@ -640,11 +640,18 @@ describe("Phase 3 Cross-Track Integration Wiring (Tracks 1, 2, 3, 4, 5)", () => 
     expect(hologramCalls).toEqual([true, false]);
     expect(subtitleCalls).toEqual([true, false]);
 
-    // Verify main/index.ts wires both callbacks with lock + handsOff/fullscreen guards.
+    // Verify main/index.ts + bootstrap/attachedAndDesktopEvents.ts wire both callbacks with lock + handsOff/fullscreen guards.
     const mainIndexSrc = await readFile(join(ROOT, "src", "main", "index.ts"), "utf8");
-    expect(mainIndexSrc).toContain("setHologramShaderEnabled: async (enabled)");
-    expect(mainIndexSrc).toContain("setLiveSubtitlesEnabled: async (enabled)");
-    expect(mainIndexSrc).toContain("if (enabled && (config.value.handsOff || fullscreenGameActive))");
+    const mainDesktopEventsSrc = await readFile(
+      join(ROOT, "src", "main", "bootstrap", "attachedAndDesktopEvents.ts"),
+      "utf8",
+    );
+    expect(mainIndexSrc).toContain("buildDesktopIpcExtraHandlers");
+    expect(mainDesktopEventsSrc).toContain("setHologramShaderEnabled: async (enabled)");
+    expect(mainDesktopEventsSrc).toContain("setLiveSubtitlesEnabled: async (enabled)");
+    expect(mainDesktopEventsSrc).toContain(
+      "if (enabled && (config.value.handsOff || deps.isFullscreenGameActive()))",
+    );
   });
 
   it("wires Track 4 A-8 VmcBridge IPC with window/lock/handsOff fail-closed enforcement and support-bundle parity", async () => {
@@ -727,10 +734,14 @@ describe("Phase 3 Cross-Track Integration Wiring (Tracks 1, 2, 3, 4, 5)", () => 
     expect(stoppedStatus.handsOff).toBe(true);
     expect(stoppedStatus.vmcTarget.active).toBe(false);
 
-    // 5. Support-bundle redaction list & main/index.ts bootstrap/teardown parity.
+    // 5. Support-bundle redaction list & main/index.ts + bootstrap/workbenchAndTrayDeps.ts parity.
     expect(FORBIDDEN_BUNDLE_FIELDS).toContain("vtsAuthToken");
     const mainIndexSrc = await readFile(join(ROOT, "src", "main", "index.ts"), "utf8");
-    expect(mainIndexSrc).toContain("registerVmcBridgeIpc");
+    const workbenchTrayDepsSrc = await readFile(
+      join(ROOT, "src", "main", "bootstrap", "workbenchAndTrayDeps.ts"),
+      "utf8",
+    );
+    expect(mainIndexSrc + "\n" + workbenchTrayDepsSrc).toContain("registerVmcBridgeIpc");
     expect(mainIndexSrc).toContain("vmcBridge?.setHandsOff(off)");
     expect(mainIndexSrc).toContain("vmcBridgeIpc?.dispose()");
     expect(mainIndexSrc).toContain("activeVmcBridge.close()");
@@ -922,12 +933,17 @@ describe("Phase 3 Cross-Track Integration Wiring (Tracks 1, 2, 3, 4, 5)", () => 
       expect(status.vmcTarget.active).toBe(false);
     });
 
-    // Verify src/main/index.ts wires syncHandsOffConsumers in both onPresenceChanged and refreshAttachedSnapshots.
+    // Verify src/main/index.ts + bootstrap/desktopLifecycleHelpers.ts wire syncHandsOffConsumers in both onPresenceChanged and refreshAttachedSnapshots.
     const mainIndexSrc = await readFile(join(ROOT, "src", "main", "index.ts"), "utf8");
+    const desktopLifecycleSrc = await readFile(
+      join(ROOT, "src", "main", "bootstrap", "desktopLifecycleHelpers.ts"),
+      "utf8",
+    );
     expect(mainIndexSrc).toContain("function syncHandsOffConsumers(off: boolean)");
     expect(mainIndexSrc).toContain("syncHandsOffConsumers(config.value.handsOff === true);");
-    expect(mainIndexSrc).toContain(
-      "syncHandsOffConsumers(config.value.handsOff === true || attachedPresence?.handsOff === true);",
+    expect(mainIndexSrc).toContain("refreshAttachedSnapshotsHelper");
+    expect(desktopLifecycleSrc).toMatch(
+      /syncHandsOffConsumers\(\s*deps\.config\.value\.handsOff === true \|\| deps\.getAttachedPresence\(\)\?\.handsOff === true/,
     );
   });
 
