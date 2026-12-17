@@ -954,7 +954,10 @@ export class LlamaCpuTernarySentinelClient implements NpuSentinelSidecarClientLi
         throw new Error(`CPU Sentinel llama-server exited early with code ${proc.exitCode}.`);
       }
       try {
-        const res = await this.fetchImpl(`${baseUrl}/health`);
+        const res = await this.fetchImpl(`${baseUrl}/health`, { redirect: "error" });
+        if (res.status >= 300 && res.status < 400) {
+          throw new Error(`CPU Sentinel /health refused HTTP ${res.status} redirect.`);
+        }
         if (res.ok) {
           this.activeBaseUrl = baseUrl;
           return baseUrl;
@@ -975,7 +978,20 @@ export class LlamaCpuTernarySentinelClient implements NpuSentinelSidecarClientLi
       const ctrl = new AbortController();
       const timer = setTimeout(() => ctrl.abort(), this.timeoutMs);
       try {
-        const res = await this.fetchImpl(`${baseUrl}/health`, { signal: ctrl.signal });
+        const res = await this.fetchImpl(`${baseUrl}/health`, {
+          signal: ctrl.signal,
+          redirect: "error",
+        });
+        if (res.status >= 300 && res.status < 400) {
+          return {
+            healthy: false,
+            backend: this.backend,
+            hardwareClass: "CPU",
+            vramBytes: 0,
+            latencyMs: Number((performance.now() - t0).toFixed(3)),
+            reason: `CPU Sentinel /health refused HTTP ${res.status} redirect (SSRF protection).`,
+          };
+        }
         return {
           healthy: res.ok,
           backend: this.backend,
@@ -1010,6 +1026,7 @@ export class LlamaCpuTernarySentinelClient implements NpuSentinelSidecarClientLi
         method: "POST",
         headers: { "content-type": "application/json" },
         signal: ctrl.signal,
+        redirect: "error",
         body: JSON.stringify({
           model: "sentinel-cpu",
           temperature: 0,
@@ -1025,6 +1042,9 @@ export class LlamaCpuTernarySentinelClient implements NpuSentinelSidecarClientLi
           ],
         }),
       });
+      if (res.status >= 300 && res.status < 400) {
+        throw new Error(`CPU Sentinel llama-server refused HTTP ${res.status} redirect (SSRF protection).`);
+      }
       if (!res.ok) {
         throw new Error(`CPU Sentinel llama-server HTTP ${res.status}.`);
       }

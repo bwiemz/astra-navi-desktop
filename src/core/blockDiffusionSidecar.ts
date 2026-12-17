@@ -611,6 +611,12 @@ const CLOUD_METADATA_HOSTS = new Set([
  *   hosts (`isPrivateLanHost`) over `http:`/`https:`.
  * - Rejects public WAN hosts, cloud metadata IPs, embedded credentials, and non-HTTP(S) schemes.
  */
+function stripTrailingSlashes(pathname: string): string {
+  let end = pathname.length;
+  while (end > 0 && pathname.charCodeAt(end - 1) === 47) end -= 1;
+  return pathname.slice(0, end);
+}
+
 export function validateByoSglangEndpointUrl(rawUrl: string | undefined): ByoSglangEndpointValidation {
   const trimmed = typeof rawUrl === "string" ? rawUrl.trim() : "";
   if (!trimmed) {
@@ -666,7 +672,7 @@ export function validateByoSglangEndpointUrl(rawUrl: string | undefined): ByoSgl
       reason: `Refused non-LAN host "${withoutSecrets(host)}": BYO SGLang (LLaDA 2.0) is strictly restricted to loopback or private LAN.`,
     };
   }
-  const normalizedBaseUrl = `${parsed.origin}${parsed.pathname.replace(/\/+$/, "")}`;
+  const normalizedBaseUrl = `${parsed.origin}${stripTrailingSlashes(parsed.pathname)}`;
   return {
     ok: true,
     normalizedBaseUrl,
@@ -786,8 +792,19 @@ export class ByoSglangLladaClient {
         method: "GET",
         headers: this.apiKey ? { authorization: `Bearer ${this.apiKey}` } : {},
         signal: ctrl.signal,
+        redirect: "error",
       });
       const latencyMs = Number((performance.now() - t0).toFixed(2));
+      if (res.status >= 300 && res.status < 400) {
+        return {
+          ok: false,
+          enabled: true,
+          endpointUrl: urlCheck.normalizedBaseUrl,
+          discoveredModels: [],
+          latencyMs,
+          reason: `BYO SGLang /v1/models refused HTTP ${res.status} redirect (SSRF protection).`,
+        };
+      }
       if (!res.ok) {
         return {
           ok: false,
@@ -867,6 +884,7 @@ export class ByoSglangLladaClient {
         method: "POST",
         headers,
         signal: ctrl.signal,
+        redirect: "error",
         body: JSON.stringify({
           model: this.modelName,
           temperature: request.temperature ?? 0,
@@ -881,6 +899,17 @@ export class ByoSglangLladaClient {
           ],
         }),
       });
+      if (res.status >= 300 && res.status < 400) {
+        return {
+          modeUsed: "ar_fallback",
+          fallbackReason: `byo_sglang_redirect_blocked_${res.status}`,
+          modelId: this.modelName,
+          endpointUrl: urlCheck.normalizedBaseUrl,
+          outputText: await options.arFallback(),
+          completionTokens: 0,
+          wallClockMs: Number((performance.now() - t0).toFixed(2)),
+        };
+      }
       if (!res.ok) {
         return {
           modeUsed: "ar_fallback",

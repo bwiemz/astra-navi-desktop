@@ -100,7 +100,8 @@ export const KYUTAI_UNMUTE_MOSHI_CATALOG_PIN = Object.freeze({
   id: "kyutai_unmute_moshi" as const,
   repo: "kyutai-labs/moshi",
   unmuteRepo: "kyutai-labs/unmute",
-  upstreamRevision: "9e7d6c5b4a3f2e1d0c9b8a7f6e5d4c3b2a1f0e9d",
+  upstreamRevision: "e6a55d2722a65870ef52a6c9f6ecfc0e90f38362",
+  unmuteUpstreamRevision: "e348e567c7020d40020412024f7aa03c38a3bc3e",
   codeSpdxLicense: "Apache-2.0" as const,
   weightsSpdxLicense: "CC-BY-4.0" as const,
   linuxOrWsl2Only: true as const,
@@ -113,7 +114,7 @@ export const KYUTAI_UNMUTE_MOSHI_CATALOG_PIN = Object.freeze({
 export const AUDIO2FACE_3D_BYO_CATALOG_PIN = Object.freeze({
   id: "audio2face_3d_byo" as const,
   repo: "NVIDIA/Audio2Face-3D",
-  upstreamRevision: "4a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b",
+  upstreamRevision: "4d61b6b81ad7b5108512ea0eab10d8712ea4a236",
   sdkSpdxLicense: "MIT" as const,
   trainingSpdxLicense: "Apache-2.0" as const,
   weightsSpdxLicense: "NVIDIA-Open-Model-License" as const,
@@ -334,6 +335,53 @@ const BLOCKED_METADATA_HOSTS = new Set([
   "metadata",
 ]);
 
+function stripTrailingSlashes(pathname: string): string {
+  let end = pathname.length;
+  while (end > 0 && pathname.charCodeAt(end - 1) === 47) end -= 1;
+  return pathname.slice(0, end);
+}
+
+/** Maximum response payload accepted from an Audio2Face-3D ARKit 52 stream (4 MiB). */
+export const AUDIO2FACE_3D_MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
+
+async function readBoundedResponseText(res: Response, maxBytes: number): Promise<string> {
+  const contentLengthHeader = res.headers?.get?.("content-length");
+  if (contentLengthHeader) {
+    const declared = Number(contentLengthHeader);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      await res.body?.cancel?.().catch(() => undefined);
+      throw new Error(`Response body exceeded maximum allowed size (${declared} > ${maxBytes} bytes).`);
+    }
+  }
+  if (res.body && typeof res.body.getReader === "function") {
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          total += value.byteLength;
+          if (total > maxBytes) {
+            await reader.cancel().catch(() => undefined);
+            throw new Error(`Response body exceeded maximum allowed size (> ${maxBytes} bytes).`);
+          }
+          chunks.push(value);
+        }
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    return Buffer.concat(chunks.map((c) => Buffer.from(c.buffer, c.byteOffset, c.byteLength))).toString("utf8");
+  }
+  const text = await res.text();
+  if (Buffer.byteLength(text, "utf8") > maxBytes) {
+    throw new Error(`Response body exceeded maximum allowed size (> ${maxBytes} bytes).`);
+  }
+  return text;
+}
+
 function validateLocalOrLanHttpUrl(
   rawUrl: string | undefined,
   label: string,
@@ -374,7 +422,7 @@ function validateLocalOrLanHttpUrl(
   }
   return {
     ok: true,
-    originUrl: `${parsed.origin}${parsed.pathname.replace(/\/+$/, "")}`,
+    originUrl: `${parsed.origin}${stripTrailingSlashes(parsed.pathname)}`,
     parsed,
     isLoopback,
   };
@@ -524,8 +572,16 @@ export class KyutaiUnmuteMoshiClient {
       const res = await this.fetchImpl(`${urlCheck.originUrl}/api/build_info`, {
         method: "GET",
         signal: ctrl.signal,
+        redirect: "error",
       });
       const latencyMs = Number((performance.now() - t0).toFixed(2));
+      if (res.status >= 300 && res.status < 400) {
+        return {
+          ok: false,
+          latencyMs,
+          reason: `moshi-server /api/build_info refused HTTP ${res.status} redirect (SSRF protection).`,
+        };
+      }
       if (!res.ok) {
         return { ok: false, latencyMs, reason: `moshi-server /api/build_info returned HTTP ${res.status}.` };
       }
@@ -586,11 +642,15 @@ export class KyutaiUnmuteMoshiClient {
           method: "POST",
           headers: { "content-type": "application/json" },
           signal: sttCtrl.signal,
+          redirect: "error",
           body: JSON.stringify({
             audio_b64: audioCopy.toString("base64"),
             sample_rate: input.sampleRate ?? 24_000,
           }),
         });
+        if (sttRes.status >= 300 && sttRes.status < 400) {
+          throw new Error(`moshi-server /api/stt refused HTTP ${sttRes.status} redirect (SSRF protection).`);
+        }
         if (!sttRes.ok) {
           throw new Error(`moshi-server /api/stt returned HTTP ${sttRes.status}.`);
         }
@@ -628,8 +688,12 @@ export class KyutaiUnmuteMoshiClient {
             method: "POST",
             headers: { "content-type": "application/json" },
             signal: ttsCtrl.signal,
+            redirect: "error",
             body: JSON.stringify({ text: speakableText }),
           });
+          if (ttsRes.status >= 300 && ttsRes.status < 400) {
+            throw new Error(`moshi-server /api/tts refused HTTP ${ttsRes.status} redirect (SSRF protection).`);
+          }
           if (!ttsRes.ok) {
             throw new Error(`moshi-server /api/tts returned HTTP ${ttsRes.status}.`);
           }
@@ -754,8 +818,21 @@ export class VllmOmniLanClient {
     try {
       const headers: Record<string, string> = {};
       if (this.options.apiKey) headers["authorization"] = `Bearer ${this.options.apiKey}`;
-      const res = await this.fetchImpl(modelsUrl, { method: "GET", headers, signal: ctrl.signal });
+      const res = await this.fetchImpl(modelsUrl, {
+        method: "GET",
+        headers,
+        signal: ctrl.signal,
+        redirect: "error",
+      });
       const latencyMs = Number((performance.now() - t0).toFixed(2));
+      if (res.status >= 300 && res.status < 400) {
+        return {
+          ok: false,
+          models: [],
+          latencyMs,
+          reason: `vLLM-Omni /v1/models refused HTTP ${res.status} redirect (SSRF protection).`,
+        };
+      }
       if (!res.ok) {
         return { ok: false, models: [], latencyMs, reason: `vLLM-Omni /v1/models returned HTTP ${res.status}.` };
       }
@@ -845,9 +922,22 @@ export class VllmOmniLanClient {
             method: "POST",
             headers,
             signal: ctrl.signal,
+            redirect: "error",
             body: JSON.stringify(body),
           });
           const latencyMs = Number((performance.now() - t0).toFixed(2));
+          if (res.status >= 300 && res.status < 400) {
+            return {
+              ok: false,
+              endpointUrl: check.baseUrl,
+              model: this.modelName,
+              text: "",
+              audioTaint: livePayload.taint,
+              scrubbed: true as const,
+              latencyMs,
+              reason: `vLLM-Omni /v1/chat/completions refused HTTP ${res.status} redirect (SSRF protection).`,
+            };
+          }
           if (!res.ok) {
             return {
               ok: false,
@@ -876,6 +966,17 @@ export class VllmOmniLanClient {
               text.length > 0
                 ? "Completed vLLM-Omni audio inference with WhisperInject quarantine and RAM zeroization."
                 : "vLLM-Omni returned an empty completion.",
+          };
+        } catch (err) {
+          return {
+            ok: false,
+            endpointUrl: check.baseUrl,
+            model: this.modelName,
+            text: "",
+            audioTaint: livePayload.taint,
+            scrubbed: true as const,
+            latencyMs: Number((performance.now() - t0).toFixed(2)),
+            reason: `vLLM-Omni request failed: ${withoutSecrets(err instanceof Error ? err.message : String(err))}`,
           };
         } finally {
           clearTimeout(timer);
@@ -964,6 +1065,7 @@ export interface Audio2Face3dClientOptions {
   readonly gameModeActive?: boolean;
   readonly handsOff?: boolean;
   readonly timeoutMs?: number;
+  readonly maxResponseBytes?: number;
   readonly fetchImpl?: typeof fetch;
 }
 
@@ -1042,8 +1144,17 @@ export class Audio2Face3dByoClient {
       const res = await this.fetchImpl(`${urlCheck.originUrl}/health`, {
         method: "GET",
         signal: ctrl.signal,
+        redirect: "error",
       });
       const latencyMs = Number((performance.now() - t0).toFixed(2));
+      if (res.status >= 300 && res.status < 400) {
+        return {
+          ok: false,
+          policyDecision: policy,
+          latencyMs,
+          reason: `Audio2Face-3D /health refused HTTP ${res.status} redirect (SSRF protection).`,
+        };
+      }
       return {
         ok: res.ok,
         policyDecision: policy,
@@ -1107,6 +1218,7 @@ export class Audio2Face3dByoClient {
           method: "POST",
           headers: { "content-type": "application/json" },
           signal: ctrl.signal,
+          redirect: "error",
           body: JSON.stringify({
             format: "arkit52",
             sample_rate: input.sampleRate ?? 16_000,
@@ -1115,6 +1227,16 @@ export class Audio2Face3dByoClient {
           }),
         });
         const latencyMs = Number((performance.now() - t0).toFixed(2));
+        if (res.status >= 300 && res.status < 400) {
+          return {
+            ok: false,
+            policyDecision: policy,
+            frames: [],
+            channelCountPerFrame: ARKIT_52_BLENDSHAPE_NAMES.length,
+            latencyMs,
+            reason: `Audio2Face-3D /v1/arkit52/stream refused HTTP ${res.status} redirect (SSRF protection).`,
+          };
+        }
         if (!res.ok) {
           return {
             ok: false,
@@ -1125,7 +1247,14 @@ export class Audio2Face3dByoClient {
             reason: `Audio2Face-3D /v1/arkit52/stream returned HTTP ${res.status}.`,
           };
         }
-        const rawBody = await res.text();
+        const maxBytes = Math.max(
+          1024,
+          Math.min(
+            AUDIO2FACE_3D_MAX_RESPONSE_BYTES,
+            Math.trunc(this.options.maxResponseBytes ?? AUDIO2FACE_3D_MAX_RESPONSE_BYTES),
+          ),
+        );
+        const rawBody = await readBoundedResponseText(res, maxBytes);
         const frames: Arkit52BlendshapeFrame[] = [];
         const trimmed = rawBody.trim();
         if (trimmed.startsWith("{") && trimmed.includes('"frames"')) {

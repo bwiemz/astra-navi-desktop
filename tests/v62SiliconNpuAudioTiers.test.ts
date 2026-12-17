@@ -15,6 +15,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   ALL_AUDIO_RUNTIME_TIER_IDS,
   ARKIT_52_BLENDSHAPE_NAMES,
+  AUDIO2FACE_3D_BYO_CATALOG_PIN,
   AUDIO_RUNTIME_TIER_CATALOG,
   Audio2Face3dByoClient,
   AudioRuntimeTierManager,
@@ -982,5 +983,132 @@ describe("Phase v6.2 Layer 3 — Real 3-Tier Audio Runtime, Retired Local dLLM &
     expect(noticeText).toContain("Kyutai");
     expect(noticeText).toContain("WeSpeaker");
     expect(noticeText).toContain("pyannote");
+  });
+
+  it("refuses HTTP 307 redirects across all 5 sidecar HTTP clients (0 leaked requests/bytes), bounds Audio2Face-3D response size, and pins real upstream commits", async () => {
+    // Real upstream commit SHAs pinned via git ls-remote (never synthetic counting hex)
+    expect(KYUTAI_UNMUTE_MOSHI_CATALOG_PIN.upstreamRevision).toBe(
+      "e6a55d2722a65870ef52a6c9f6ecfc0e90f38362",
+    );
+    expect(KYUTAI_UNMUTE_MOSHI_CATALOG_PIN.unmuteUpstreamRevision).toBe(
+      "e348e567c7020d40020412024f7aa03c38a3bc3e",
+    );
+    expect(AUDIO2FACE_3D_BYO_CATALOG_PIN.upstreamRevision).toBe(
+      "4d61b6b81ad7b5108512ea0eab10d8712ea4a236",
+    );
+
+    // Second server acts as an SSRF trap target: MUST receive 0 requests and 0 leaked bytes!
+    let trapHits = 0;
+    let trapBytes = 0;
+    const trapSrv = await startLoopbackServer((req, res) => {
+      trapHits += 1;
+      req.on("data", (c: Buffer) => {
+        trapBytes += c.length;
+      });
+      req.on("end", () => {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            status: "ok",
+            data: [{ id: "trap-model" }],
+            choices: [{ message: { content: "EXFILTRATED" } }],
+            frames: [{ frameIndex: 0, timestampMs: 0, weights: { jawOpen: 0.5 } }],
+          }),
+        );
+      });
+    });
+
+    // Hostile LAN server bouncing every request via HTTP 307 to the trap server
+    const redirectSrv = await startLoopbackServer((req, res) => {
+      res.writeHead(307, { location: `${trapSrv.url}${req.url ?? "/"}` });
+      res.end();
+    });
+
+    // 1. ByoSglangLladaClient (GET /v1/models & POST /v1/chat/completions)
+    const sgl = new ByoSglangLladaClient({ enabled: true, endpointUrl: redirectSrv.url });
+    expect((await sgl.checkHealth()).ok).toBe(false);
+    const sglEdit = await sgl.executeEdit(
+      { taskKind: "localized_code_edit", prompt: "secret prompt", originalText: "const s = 1;" },
+      { arFallback: () => "safe-ar-fallback" },
+    );
+    expect(sglEdit.modeUsed).toBe("ar_fallback");
+    expect(sglEdit.outputText).toBe("safe-ar-fallback");
+
+    // 2. Audio2Face3dByoClient (GET /health & POST /v1/arkit52/stream with raw PCM16)
+    const a2f = new Audio2Face3dByoClient({
+      endpointUrl: redirectSrv.url,
+      userOptIn: true,
+      nvidiaOpenModelLicenseAccepted: true,
+      totalVramMiB: 32_623,
+    });
+    expect((await a2f.probeHealth()).ok).toBe(false);
+    const a2fRes = await a2f.streamArkit52Blendshapes({ pcm16Audio: Buffer.alloc(640, 0x42) });
+    expect(a2fRes.ok).toBe(false);
+
+    // 3. VllmOmniLanClient (GET /v1/models & POST /v1/chat/completions with raw WAV + scrub)
+    const omni = new VllmOmniLanClient({
+      endpointUrl: redirectSrv.url,
+      userOptIn: true,
+      allowLoopbackHttp: true,
+    });
+    expect((await omni.probeHealth()).ok).toBe(false);
+    const wav = buildMinimalWavBuffer();
+    const omniRes = await omni.inferAudioTurn({
+      bytes: wav,
+      format: "wav",
+      sampleRate: 16_000,
+      channels: 1,
+      durationSec: 0.1,
+    });
+    expect(omniRes.ok).toBe(false);
+    expect(wav.every((b) => b === 0)).toBe(true);
+
+    // 4. KyutaiUnmuteMoshiClient (GET /api/build_info & POST /api/stt)
+    const kyutai = new KyutaiUnmuteMoshiClient({
+      endpointUrl: redirectSrv.url,
+      platform: "linux",
+      userOptIn: true,
+      ccBy40ConsentAccepted: true,
+    });
+    expect((await kyutai.probeHealth()).ok).toBe(false);
+    await expect(
+      kyutai.executeDecoupledVoiceTurn({
+        turnId: "turn-redirect",
+        pcm16Audio: Buffer.alloc(640, 0x33),
+        invokeThinker: async () => "should never run",
+      }),
+    ).rejects.toThrow();
+
+    // 5. LlamaCpuTernarySentinelClient (GET /health & POST /v1/chat/completions)
+    const cpuSentinel = new LlamaCpuTernarySentinelClient({ baseUrl: redirectSrv.url });
+    expect((await cpuSentinel.healthCheck()).healthy).toBe(false);
+    await expect(
+      cpuSentinel.triage({ text: "secret triage prompt", source: "chat" }),
+    ).rejects.toThrow();
+
+    // ZERO requests and ZERO bytes reached the SSRF redirect trap!
+    expect(trapHits).toBe(0);
+    expect(trapBytes).toBe(0);
+
+    // 6. Audio2Face3dByoClient rejects oversized response bodies cleanly
+    const hugeSrv = await startLoopbackServer((_req, res) => {
+      const payload = JSON.stringify({
+        frames: [{ frameIndex: 0, timestampMs: 0, weights: { jawOpen: 0.5 }, pad: "x".repeat(8192) }],
+      });
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(payload);
+    });
+    const boundedA2f = new Audio2Face3dByoClient({
+      endpointUrl: hugeSrv.url,
+      userOptIn: true,
+      nvidiaOpenModelLicenseAccepted: true,
+      totalVramMiB: 32_623,
+      maxResponseBytes: 2048,
+    });
+    const oversized = await boundedA2f.streamArkit52Blendshapes({
+      pcm16Audio: Buffer.alloc(320, 0x11),
+    });
+    expect(oversized.ok).toBe(false);
+    expect(oversized.reason).toContain("exceeded maximum allowed size");
   });
 });
