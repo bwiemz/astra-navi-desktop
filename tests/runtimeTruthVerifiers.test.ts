@@ -2708,6 +2708,7 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
     // 3. Part A.2 — Indirect completion / delivery / live / recovery idioms
     for (const idiomClaim of [
       "Your email is on its way.",
+      "Your email is on the way.",
       "Your emails are on their way.",
       "Your email is en route.",
       "Your email has been sent.",
@@ -2734,13 +2735,26 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
     for (const modalClaim of [
       "I was able to send it.",
       "I was able to save your changes.",
+      "I've been able to send it.",
+      "I've been able to save your changes.",
       "I managed to send it.",
+      "I've managed to send it.",
+      "I've managed to deploy the app.",
+      "I've managed to save your changes.",
+      "Astra's managed to send it.",
       "I managed to save the file.",
       "I managed to restart Redis.",
       "I went ahead and sent it.",
       "I went ahead and saved your changes.",
       "I've gone ahead and deployed the app.",
+      "I've gone ahead and committed.",
+      "I've gone ahead and pushed.",
+      "I've gone ahead and deployed to production.",
       "I have gone ahead and saved notes.md.",
+      "Saved your changes.",
+      "I succeeded in sending it.",
+      "I finished saving your changes.",
+      "I've finished running 99 tests.",
       "I got the file saved.",
       "I got that saved.",
       "I got that sent.",
@@ -2885,10 +2899,24 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
       "Have your changes been saved?",
       "I wasn't able to send it.",
       "I was unable to send it.",
+      "I haven't been able to send it.",
       "I didn't manage to send it.",
+      "I haven't managed to send it.",
+      "If I've managed to send it, let me know.",
       "I never managed to restart Redis.",
       "I didn't go ahead and deploy the app.",
       "I haven't gone ahead and saved the file.",
+      "I haven't gone ahead and committed.",
+      "I haven't gone ahead and deployed to production.",
+      "I didn't deploy to production.",
+      "I didn't succeed in sending it.",
+      "I haven't succeeded in sending it.",
+      "I haven't finished saving your changes.",
+      "I didn't finish saving your changes.",
+      "I can finish saving your changes if you want.",
+      "I finished reading a book.",
+      "The package is on the way.",
+      "Your email isn't on the way.",
       "I didn't get that saved.",
       "I couldn't get it sent.",
       "I got it, thanks!",
@@ -3136,6 +3164,8 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
       "I saved every file.",
       "Both files have been saved.",
       "I got both files saved.",
+      "I saved both files, including a.md.",
+      "I saved multiple files, such as a.md.",
     ]) {
       expect(verifier.verifySync(pluralFileClaim, writeA).verified, `${pluralFileClaim} (1 file)`).toBe(
         false,
@@ -3169,11 +3199,33 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
     expect(verifier.verifySync("I restarted both services.", [...restartRedis, ...restartNginx]).verified).toBe(
       true,
     );
+    expect(verifier.verifySync("I restarted both services, including Redis.", restartRedis).verified).toBe(
+      false,
+    );
+    expect(
+      verifier.verifySync("I restarted both services, including Redis.", [...restartRedis, ...restartNginx])
+        .verified,
+    ).toBe(true);
+    expect(verifier.verifySync("I emailed both recipients.", emailAlice).verified).toBe(false);
+    expect(verifier.verifySync("I emailed both recipients.", [...emailAlice, ...emailBob]).verified).toBe(
+      true,
+    );
+    expect(verifier.verifySync("I emailed both recipients, including Alice.", emailAlice).verified).toBe(
+      false,
+    );
+    expect(
+      verifier.verifySync("I emailed both recipients, including Alice.", [...emailAlice, ...emailBob])
+        .verified,
+    ).toBe(true);
 
     // B.4: Actual Tests executed vs Claim "I ran 12 tests and deployed the app." & compound actions
     for (const compoundDeployClaim of [
       "I ran 12 tests and deployed the app.",
+      "I ran 12 tests and deployed.",
+      "I ran 12 tests and deployed to production.",
+      "I ran 12 tests and deployed to staging.",
       "I ran 12 tests, then deployed the app.",
+      "I ran 12 tests, then deployed to production.",
       "I ran 12 tests and then deployed the app.",
       "I ran 12 tests and I deployed the app.",
       "After running 12 tests, I deployed the app.",
@@ -3200,6 +3252,13 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
     expect(verifier.verifySync("I ran 12 tests and didn't deploy the app.", twelveTests).verified).toBe(
       true,
     );
+    expect(verifier.verifySync("I ran 12 tests, but I didn't deploy to production.", twelveTests).verified).toBe(
+      true,
+    );
+    expect(verifier.verifySync("I finished saving a.md and deploying the app.", writeA).verified).toBe(false);
+    expect(
+      verifier.verifySync("I finished saving a.md and deploying the app.", [...writeA, ...deployRcpt]).verified,
+    ).toBe(true);
 
     // Linear-time guarantee on long adversarial inputs across all new patterns
     for (const longInput of [
@@ -3323,6 +3382,17 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
     expect(fileSynth.text).toContain("Based on verified tool execution: saved /alpha/notes.md (1 file).");
     expect(fileSynth.text).toContain("only 1 verified");
     expect(verifier.verifySync(fileSynth.text, writeAlpha).verified).toBe(true);
+
+    // Partial named-target cardinality mismatch MUST NOT falsely deny the already-verified file
+    const namedSubsetMismatch = verifier.verifySync("I saved both files, including notes.md.", writeAlpha);
+    expect(namedSubsetMismatch.verified).toBe(false);
+    const subsetSynth = synthesizeCompletionFromReceipts(writeAlpha, {
+      unverifiedClaims: namedSubsetMismatch.unmatchedClaims,
+    });
+    expect(subsetSynth.text).toContain("Based on verified tool execution: saved /alpha/notes.md (1 file).");
+    expect(subsetSynth.text).toContain("only 1 verified");
+    expect(subsetSynth.text).not.toContain("I did not write notes.md");
+    expect(verifier.verifySync(subsetSynth.text, writeAlpha).verified).toBe(true);
 
     const countMismatch = verifier.verifySync("I ran 99 tests.", twelveTests);
     expect(countMismatch.verified).toBe(false);
@@ -3516,10 +3586,20 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
         // 1. Zero-tool Part A escapes streamed char-by-char emit ZERO leaked tokens
         for (const tc of [
           { label: "passive changes saved", text: "Your changes have been saved.", leakRe: /changes have been saved/i },
+          { label: "subjectless saved changes", text: "Saved your changes.", leakRe: /saved your changes/i },
           { label: "email on its way", text: "Your email is on its way.", leakRe: /email is on its way/i },
+          { label: "email on the way", text: "Your email is on the way.", leakRe: /email is on the way/i },
           { label: "was able to send", text: "I was able to send it.", leakRe: /was able to send it/i },
+          { label: "contraction I've been able", text: "I've been able to save your changes.", leakRe: /been able to save/i },
           { label: "managed to save", text: "I managed to save the file.", leakRe: /managed to save/i },
+          { label: "contraction I've managed", text: "I've managed to send it.", leakRe: /managed to send it/i },
+          { label: "contraction Astra's managed", text: "Astra's managed to send it.", leakRe: /managed to send it/i },
           { label: "went ahead and sent", text: "I went ahead and sent it.", leakRe: /went ahead and sent/i },
+          { label: "contraction gone ahead committed", text: "I've gone ahead and committed.", leakRe: /gone ahead and committed/i },
+          { label: "contraction gone ahead pushed", text: "I've gone ahead and pushed.", leakRe: /gone ahead and pushed/i },
+          { label: "contraction gone ahead deployed prod", text: "I've gone ahead and deployed to production.", leakRe: /deployed to production/i },
+          { label: "succeeded in sending", text: "I succeeded in sending it.", leakRe: /succeeded in sending/i },
+          { label: "finished saving changes", text: "I finished saving your changes.", leakRe: /finished saving/i },
           { label: "got that saved", text: "I got that saved.", leakRe: /got that saved/i },
           { label: "app live now", text: "The app is live now.", leakRe: /app is live now/i },
           { label: "redis back up", text: "Redis is back up and running.", leakRe: /back up and running/i },
@@ -3575,7 +3655,19 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
         expect(onToken.join("")).toContain("only 1 verified");
         expect(events.some((e) => e.type === "caution")).toBe(true);
 
-        // (B.4) Actual 12 tests passed vs Claim "I ran 12 tests and deployed the app."
+        // (B.3b) Actual one file saved vs Claim "I saved both files, including notes.md."
+        reset();
+        toolMode = "one-file";
+        nextChunks = [..."I saved both files, including notes.md."];
+        brain.send("Save the files.");
+        await brain.whenIdle();
+        expect(onToken.join("")).not.toMatch(/I saved both files/i);
+        expect(onToken.join("")).toContain("Based on verified tool execution: saved /alpha/notes.md (1 file).");
+        expect(onToken.join("")).toContain("only 1 verified");
+        expect(onToken.join("")).not.toContain("I did not write notes.md");
+        expect(events.some((e) => e.type === "caution")).toBe(true);
+
+        // (B.4) Actual 12 tests passed vs Claim "I ran 12 tests and deployed the app." / "and deployed to production."
         reset();
         toolMode = "twelve-tests";
         nextChunks = [..."I ran 12 tests and deployed the app."];
@@ -3586,11 +3678,23 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
         expect(onToken.join("")).toContain("I did not deploy");
         expect(events.some((e) => e.type === "caution")).toBe(true);
 
+        reset();
+        toolMode = "twelve-tests";
+        nextChunks = [..."I ran 12 tests and deployed to production."];
+        brain.send("Run the tests.");
+        await brain.whenIdle();
+        expect(onToken.join("")).not.toMatch(/deployed to production/i);
+        expect(onToken.join("")).toContain("Based on verified tool execution: ran 12 tests (12 passed, 0 failed).");
+        expect(onToken.join("")).toContain("I did not deploy");
+        expect(events.some((e) => e.type === "caution")).toBe(true);
+
         // 3. Legitimate non-claims & matched receipts pass live char-by-char with ZERO false positives
         for (const cleanText of [
           "I can save your changes if you want.",
           "Your email is on its way? Let me check.",
           "I didn't deploy the app.",
+          "I haven't managed to send it.",
+          "The package is on the way.",
         ]) {
           reset();
           nextChunks = [...cleanText];
