@@ -1,0 +1,518 @@
+import type { AichanBridge, DetailItem, PastExchange } from "../../../shared/ipc.ts";
+import {
+  Latest,
+  type LogItemKind,
+  type Origin,
+  type Step,
+  dayKey,
+  dayLabel,
+  saidCaption,
+  trimOldest,
+  worthLogging,
+} from "../conversation.ts";
+import { detailCard } from "../detailCard.ts";
+import { herItem } from "../logEntry.ts";
+import { renderMarkdown } from "../markdown.ts";
+import { marksAskedWithElement, type MarksAskedWith } from "../marksPanel.ts";
+
+const MAX_LOG_ENTRIES = 160;
+const MAX_UNSPOKEN_REPLIES = 50;
+const MAX_KEPT_CARDS = 50;
+
+export interface Detail {
+  items: DetailItem[];
+  more: number;
+}
+
+export interface LogEntry {
+  at: number;
+  said: string | null;
+  raw?: string;
+  origin: Origin;
+  reply: string;
+  steps: Step[];
+  caution: string | null;
+  isError: boolean;
+  replyId?: string;
+  detail?: Detail;
+  marked?: MarksAskedWith;
+}
+
+export interface EntryInProgress {
+  at: number;
+  said: string | null;
+  raw?: string;
+  origin: Origin;
+  replyId?: string;
+  marked?: MarksAskedWith;
+}
+
+export interface LogControllerDeps {
+  bridge: AichanBridge;
+  logList: HTMLOListElement;
+  reply: HTMLElement;
+  caution: HTMLElement;
+  heardAsNote: (raw: string) => HTMLSpanElement;
+  stepElement: (step: Step) => HTMLLIElement;
+  getEntryInProgress: () => EntryInProgress | null;
+  setEntryInProgress: (entry: EntryInProgress | null) => void;
+  getLiveReplyId: () => string | null;
+  getReplyText: () => string;
+  getSteps: () => Step[];
+  setLiveIsLogged: (logged: boolean) => void;
+  showBalloon: () => void;
+  onForgetLastTurn: (putInInput: boolean) => Promise<void>;
+}
+
+export interface LogController {
+  dayLine(key: string): HTMLLIElement;
+  relabelDays(): void;
+  markNotReadAloud(replyId: string): void;
+  showDetail(replyId: string, detail: Detail): void;
+  dropLiveCard(): void;
+  hasLiveCard(): boolean;
+  logToEnd(): void;
+  appendEntry(entry: LogEntry): void;
+  loadHistory(): Promise<void>;
+  resetLogState(): void;
+  finishEntry(): void;
+  removeLatestTurnNodes(): void;
+  getEntriesShown(): number;
+}
+
+/** Adds one-click Copy buttons to fenced code blocks without altering renderMarkdown(). */
+export function enhanceCodeBlocks(container: HTMLElement, onCopy: (code: string) => void): void {
+  for (const pre of container.querySelectorAll("pre")) {
+    const code = pre.querySelector("code");
+    if (!code || pre.parentElement?.classList.contains("code-block-wrap")) continue;
+    const wrap = document.createElement("div");
+    wrap.className = "code-block-wrap";
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "code-copy-btn";
+    btn.textContent = "Copy";
+    btn.setAttribute("aria-label", "Copy code block");
+    btn.addEventListener("click", () => {
+      onCopy(code.textContent ?? "");
+      btn.textContent = "Copied";
+      window.setTimeout(() => {
+        btn.textContent = "Copy";
+      }, 1400);
+    });
+    pre.parentNode?.insertBefore(wrap, pre);
+    wrap.append(pre, btn);
+  }
+}
+
+export function createLogController(deps: LogControllerDeps): LogController {
+  const { bridge, logList, reply, caution } = deps;
+  const unspokenReplies = new Set<string>();
+  const detailsByReply = new Map<string, Detail>();
+  const wordlessEntries = new Map<string, { entry: LogEntry; nodes: HTMLLIElement[] }>();
+  const historyAsked = new Latest();
+  const sessionStartedAt = Date.now();
+
+  let lastDayKey = "";
+  let entriesShown = 0;
+  let historyLoaded = false;
+  let liveCard: HTMLElement | null = null;
+  let latestTurnNodes: HTMLLIElement[] = [];
+  let latestTurnActionsBar: HTMLElement | null = null;
+  let logPinned = true;
+  let logLastTop = 0;
+
+  function logItem(className: string): HTMLLIElement {
+    const item = document.createElement("li");
+    item.className = className;
+    return item;
+  }
+
+  function dayLine(key: string): HTMLLIElement {
+    const line = logItem("log-day");
+    line.dataset["day"] = key;
+    line.textContent = dayLabel(key, Date.now());
+    return line;
+  }
+
+  function relabelDays(): void {
+    const now = Date.now();
+    for (const line of logList.querySelectorAll<HTMLElement>(".log-day[data-day]")) {
+      const key = line.dataset["day"];
+      if (!key) continue;
+      const next = dayLabel(key, now);
+      if (line.textContent !== next) line.textContent = next;
+    }
+  }
+
+  function clockTime(at: number): string {
+    return new Date(at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  }
+
+  function keepNewest<T>(kept: Map<string, T>, key: string, value: T): void {
+    kept.set(key, value);
+    for (const oldest of kept.keys()) {
+      if (kept.size <= MAX_KEPT_CARDS) break;
+      kept.delete(oldest);
+    }
+  }
+
+  function cardFor(detail: Detail): HTMLElement {
+    return detailCard(detail.items, detail.more, bridge);
+  }
+
+  function notReadAloudMark(): HTMLParagraphElement {
+    const mark = document.createElement("p");
+    mark.className = "not-read-aloud";
+    mark.textContent = "Not read aloud";
+    return mark;
+  }
+
+  function logHerFor(replyId: string): HTMLElement | undefined {
+    return [...logList.querySelectorAll<HTMLElement>(".log-her")].find(
+      (el) => el.dataset["replyId"] === replyId,
+    );
+  }
+
+  function markNotReadAloud(replyId: string): void {
+    unspokenReplies.add(replyId);
+    for (const oldest of unspokenReplies) {
+      if (unspokenReplies.size <= MAX_UNSPOKEN_REPLIES) break;
+      unspokenReplies.delete(oldest);
+    }
+    const her = logHerFor(replyId);
+    if (!her || her.querySelector(":scope > .not-read-aloud")) return;
+    her.insertBefore(notReadAloudMark(), her.querySelector(":scope > .log-meta"));
+  }
+
+  function herElement(entry: LogEntry): HTMLLIElement {
+    const words = document.createElement("div");
+    words.className = entry.isError ? "reply is-error" : "reply";
+    words.innerHTML = renderMarkdown(entry.reply);
+    enhanceCodeBlocks(words, (code) => bridge.copyText(code));
+    const meta = document.createElement("div");
+    meta.className = "log-meta";
+    const time = document.createElement("time");
+    time.dateTime = new Date(entry.at).toISOString();
+    time.textContent = clockTime(entry.at);
+    meta.append(time);
+    if (entry.reply.trim() !== "") {
+      const copy = document.createElement("button");
+      copy.type = "button";
+      copy.className = "copy";
+      copy.textContent = "Copy";
+      copy.addEventListener("click", () => {
+        bridge.copyText(entry.reply);
+        copy.textContent = "Copied";
+        window.setTimeout(() => (copy.textContent = "Copy"), 1400);
+      });
+      meta.append(copy);
+    }
+    const her = herItem(words, entry.caution, meta);
+    if (entry.detail !== undefined) words.after(cardFor(entry.detail));
+    if (entry.marked !== undefined) {
+      (her.querySelector(":scope > .detail-card") ?? words).after(
+        marksAskedWithElement(entry.marked),
+      );
+    }
+    if (entry.replyId !== undefined) {
+      her.dataset["replyId"] = entry.replyId;
+      if (unspokenReplies.has(entry.replyId)) her.insertBefore(notReadAloudMark(), meta);
+    }
+    return her;
+  }
+
+  function entryElements(entry: LogEntry): HTMLLIElement[] {
+    const items: HTMLLIElement[] = [];
+    const day = dayKey(entry.at);
+    if (day !== lastDayKey) {
+      lastDayKey = day;
+      items.push(dayLine(day));
+    }
+    const caption = saidCaption(entry.said, entry.origin);
+    const said = logItem(caption.isEvent ? "log-said is-event" : "log-said");
+    if (caption.from !== null) {
+      const from = document.createElement("small");
+      from.className = "log-from";
+      from.textContent = caption.from;
+      said.append(from);
+    }
+    said.append(caption.text);
+    if (entry.raw !== undefined) said.append(deps.heardAsNote(entry.raw));
+    said.dataset["day"] = day;
+    said.title = new Date(entry.at).toLocaleString();
+    items.push(said);
+    const wordless = entry.reply === "" && entry.caution === null && entry.detail === undefined;
+    if (wordless && entry.steps.length === 0) {
+      const stopped = logItem("log-note");
+      stopped.textContent = "Stopped before she answered.";
+      items.push(stopped);
+    }
+    if (entry.steps.length > 0) {
+      const list = document.createElement("ol");
+      list.className = "log-steps";
+      list.append(...entry.steps.map((step) => deps.stepElement(step)));
+      const holder = logItem("log-steps-holder");
+      holder.append(list);
+      items.push(holder);
+    }
+    if (!wordless) {
+      items.push(herElement(entry));
+    } else if (entry.replyId !== undefined) {
+      keepNewest(wordlessEntries, entry.replyId, { entry, nodes: items });
+    }
+    return items;
+  }
+
+  function attachLatestTurnActions(nodes: HTMLLIElement[]): void {
+    latestTurnActionsBar?.remove();
+    latestTurnActionsBar = null;
+    latestTurnNodes = nodes;
+    const target = [...nodes]
+      .reverse()
+      .find((n) => n.classList.contains("log-her") || n.classList.contains("log-said"));
+    if (!target || target.classList.contains("is-event")) return;
+    const bar = document.createElement("div");
+    bar.className = "log-turn-actions";
+    const wrap = document.createElement("div");
+    wrap.className = "reply-overflow-wrap";
+    const toggle = document.createElement("button");
+    toggle.type = "button";
+    toggle.className = "copy reply-overflow-btn";
+    toggle.textContent = "⋯";
+    toggle.setAttribute("aria-haspopup", "menu");
+    toggle.setAttribute("aria-expanded", "false");
+    toggle.setAttribute("aria-label", "Turn actions");
+    const menu = document.createElement("div");
+    menu.className = "reply-overflow-menu";
+    menu.setAttribute("role", "menu");
+    menu.hidden = true;
+    toggle.addEventListener("click", (event) => {
+      event.stopPropagation();
+      const opening = menu.hidden;
+      menu.hidden = !opening;
+      toggle.setAttribute("aria-expanded", String(opening));
+    });
+    const editResend = document.createElement("button");
+    editResend.type = "button";
+    editResend.className = "copy";
+    editResend.setAttribute("role", "menuitem");
+    editResend.textContent = "Edit & Resend";
+    editResend.addEventListener("click", () => {
+      menu.hidden = true;
+      toggle.setAttribute("aria-expanded", "false");
+      void deps.onForgetLastTurn(true);
+    });
+    const forgetBtn = document.createElement("button");
+    forgetBtn.type = "button";
+    forgetBtn.className = "copy";
+    forgetBtn.setAttribute("role", "menuitem");
+    forgetBtn.textContent = "Forget Last Turn";
+    forgetBtn.addEventListener("click", () => {
+      menu.hidden = true;
+      toggle.setAttribute("aria-expanded", "false");
+      void deps.onForgetLastTurn(false);
+    });
+    menu.append(editResend, forgetBtn);
+    wrap.append(toggle, menu);
+    bar.append(wrap);
+    target.append(bar);
+    latestTurnActionsBar = bar;
+  }
+
+  function cardInLog(replyId: string, detail: Detail): void {
+    const her = logHerFor(replyId);
+    if (her) {
+      if (her.querySelector(":scope > .detail-card")) return;
+      her.querySelector(":scope > .reply")?.after(cardFor(detail));
+    } else {
+      const drawn = wordlessEntries.get(replyId);
+      const last = drawn?.nodes.at(-1);
+      if (!drawn || !last?.isConnected) return;
+      wordlessEntries.delete(replyId);
+      const added = herElement({ ...drawn.entry, detail });
+      last.after(added);
+      drawn.nodes.push(added);
+      if (latestTurnNodes === drawn.nodes) attachLatestTurnActions(drawn.nodes);
+    }
+    if (logPinned) logList.scrollTop = logList.scrollHeight;
+  }
+
+  function showDetail(replyId: string, detail: Detail): void {
+    if (detail.items.length === 0) return;
+    if (deps.getEntryInProgress()?.replyId === replyId) keepNewest(detailsByReply, replyId, detail);
+    else cardInLog(replyId, detail);
+    if (replyId !== deps.getLiveReplyId() || liveCard !== null) return;
+    liveCard = cardFor(detail);
+    reply.after(liveCard);
+    deps.showBalloon();
+  }
+
+  function dropLiveCard(): void {
+    liveCard?.remove();
+    liveCard = null;
+  }
+
+  logList.addEventListener(
+    "scroll",
+    () => {
+      const top = logList.scrollTop;
+      if (logList.clientHeight > 0) {
+        if (top + logList.clientHeight >= logList.scrollHeight - 40) logPinned = true;
+        else if (top < logLastTop) logPinned = false;
+      }
+      logLastTop = top;
+    },
+    { passive: true },
+  );
+  new ResizeObserver(() => {
+    if (logPinned) logList.scrollTop = logList.scrollHeight;
+  }).observe(logList);
+
+  function logToEnd(): void {
+    logPinned = true;
+    logList.scrollTop = logList.scrollHeight;
+  }
+
+  function logItemKind(item: Element): LogItemKind {
+    if (item.classList.contains("log-day")) return { kind: "day" };
+    if (!item.classList.contains("log-said")) return { kind: "other" };
+    const day = item instanceof HTMLElement ? item.dataset["day"] : undefined;
+    return day === undefined ? { kind: "said" } : { kind: "said", day };
+  }
+
+  function appendEntry(entry: LogEntry): void {
+    relabelDays();
+    const nodes = entryElements(entry);
+    logList.append(...nodes);
+    attachLatestTurnActions(nodes);
+    entriesShown += 1;
+    while (entriesShown > MAX_LOG_ENTRIES) {
+      const { remove, dayLineFor } = trimOldest([...logList.children].map(logItemKind));
+      if (remove === 0) break;
+      for (let gone = 0; gone < remove; gone++) logList.firstElementChild?.remove();
+      if (dayLineFor !== null) logList.prepend(dayLine(dayLineFor));
+      entriesShown -= 1;
+    }
+    if (logPinned) logList.scrollTop = logList.scrollHeight;
+  }
+
+  async function loadHistory(): Promise<void> {
+    if (historyLoaded) return;
+    historyLoaded = true;
+    const ticket = historyAsked.begin();
+    let past: PastExchange[] = [];
+    try {
+      past = await bridge.history();
+    } catch (error) {
+      console.error(error);
+    }
+    if (!historyAsked.isLatest(ticket)) return;
+    const earlier = past.filter((exchange) => Date.parse(exchange.at) < sessionStartedAt);
+    if (earlier.length === 0) return;
+    const sessionItems = [...logList.children];
+    const sessionLastDay = lastDayKey;
+    logList.replaceChildren();
+    lastDayKey = "";
+    entriesShown = 0;
+    let lastPastNodes: HTMLLIElement[] = [];
+    for (const exchange of earlier) {
+      lastPastNodes = entryElements({
+        at: Date.parse(exchange.at),
+        said: exchange.said,
+        origin: { kind: "here" },
+        reply: exchange.reply,
+        steps: [],
+        caution: null,
+        isError: false,
+      });
+      logList.append(...lastPastNodes);
+      entriesShown += 1;
+    }
+    const line = logItem("log-day");
+    line.textContent = "This session";
+    const firstSaid = sessionItems.findIndex((item) => !item.classList.contains("log-day"));
+    logList.append(line, ...(firstSaid === -1 ? [] : sessionItems.slice(firstSaid)));
+    const sessionEntries = sessionItems.filter((item) => item.classList.contains("log-said"));
+    if (sessionEntries.length === 0 && lastPastNodes.length > 0) {
+      attachLatestTurnActions(lastPastNodes);
+    }
+    entriesShown += sessionEntries.length;
+    lastDayKey = sessionEntries.length > 0 ? sessionLastDay : dayKey(Date.now());
+    relabelDays();
+    logToEnd();
+  }
+
+  function resetLogState(): void {
+    historyAsked.callOff();
+    latestTurnNodes = [];
+    latestTurnActionsBar = null;
+    logList.replaceChildren();
+    detailsByReply.clear();
+    wordlessEntries.clear();
+    entriesShown = 0;
+    lastDayKey = "";
+    historyLoaded = false;
+  }
+
+  function finishEntry(): void {
+    const started = deps.getEntryInProgress();
+    deps.setEntryInProgress(null);
+    if (!started) return;
+    const cautionText = caution.hidden ? null : (caution.textContent ?? "");
+    const settled = deps.getSteps().filter((step) => step.kind !== "asking");
+    const replyText = deps.getReplyText();
+    const worth = worthLogging({
+      said: started.said,
+      reply: replyText,
+      steps: settled.length,
+      caution: cautionText,
+    });
+    const detail = started.replyId === undefined ? undefined : detailsByReply.get(started.replyId);
+    if (!worth && detail === undefined) return;
+    appendEntry({
+      at: started.at,
+      said: started.said,
+      ...(started.raw === undefined ? {} : { raw: started.raw }),
+      origin: started.origin,
+      reply: replyText,
+      steps: settled,
+      caution: cautionText,
+      isError: reply.classList.contains("is-error"),
+      replyId: started.replyId,
+      detail,
+      marked: started.marked,
+    });
+    deps.setLiveIsLogged(true);
+  }
+
+  function removeLatestTurnNodes(): void {
+    if (latestTurnNodes.length > 0) {
+      for (const node of latestTurnNodes) node.remove();
+      latestTurnNodes = [];
+      entriesShown = Math.max(0, entriesShown - 1);
+      if (logList.lastElementChild?.classList.contains("log-day")) {
+        logList.lastElementChild.remove();
+      }
+      const lastSaid = [...logList.querySelectorAll<HTMLElement>(".log-said[data-day]")].at(-1);
+      lastDayKey = lastSaid?.dataset["day"] ?? "";
+    }
+    latestTurnActionsBar?.remove();
+    latestTurnActionsBar = null;
+  }
+
+  return {
+    dayLine,
+    relabelDays,
+    markNotReadAloud,
+    showDetail,
+    dropLiveCard,
+    hasLiveCard: () => liveCard !== null,
+    logToEnd,
+    appendEntry,
+    loadHistory,
+    resetLogState,
+    finishEntry,
+    removeLatestTurnNodes,
+    getEntriesShown: () => entriesShown,
+  };
+}

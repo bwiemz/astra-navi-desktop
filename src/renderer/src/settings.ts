@@ -1,3 +1,4 @@
+import "./settingsPanels/mountOnLoad.ts";
 import "./settings.css";
 import "./settings/mcpDirectoryPanel.css";
 import "./settings/phase3Panels.css";

@@ -6,18 +6,45 @@ import { describe, expect, it } from "vitest";
 const ROOT = resolve(import.meta.dirname, "..");
 
 const RUNTIME_PATH = join(ROOT, "src", "daemon", "runtime.ts");
+const DAEMON_BOOTSTRAP_DIR = join(ROOT, "src", "daemon", "bootstrap");
 const DAEMON_HANDLERS_DIR = join(ROOT, "src", "daemon", "handlers");
 const SETTINGS_IPC_PATH = join(ROOT, "src", "main", "settingsIpc.ts");
 const SETTINGS_HANDLERS_DIR = join(ROOT, "src", "main", "settingsHandlers");
+const MAIN_INDEX_PATH = join(ROOT, "src", "main", "index.ts");
+const MAIN_BOOTSTRAP_DIR = join(ROOT, "src", "main", "bootstrap");
+const VOICE_CONTROL_PATH = join(ROOT, "src", "main", "voiceControl.ts");
+const MAIN_VOICE_DIR = join(ROOT, "src", "main", "voice");
+const RENDERER_MAIN_PATH = join(ROOT, "src", "renderer", "src", "main.ts");
+const RENDERER_MAIN_DIR = join(ROOT, "src", "renderer", "src", "main");
+const SETTINGS_HTML_PATH = join(ROOT, "src", "renderer", "settings.html");
 const RISK_RULES_BARREL_PATH = join(ROOT, "src", "core", "riskRules.ts");
 const RISK_RULES_MODULES_DIR = join(ROOT, "src", "core", "riskRules");
 
-/** Size ceilings preventing monolith re-bloat (baselines: runtime.ts=10,560, settingsIpc.ts=5,295, riskRules.ts=5,110). */
-const RUNTIME_MAX_LOC = 5_500;
-const SETTINGS_IPC_MAX_LOC = 2_800;
+/**
+ * Size ceilings preventing monolith re-bloat.
+ * v6.0 Track 1A restored headroom across runtime/settingsIpc/handlers and added caps for the
+ * 4 previously uncapped monoliths (voiceControl.ts, main/index.ts, renderer/src/main.ts, settings.html).
+ */
+const RUNTIME_MAX_LOC = 4_200;
+const SETTINGS_IPC_MAX_LOC = 2_000;
 const HANDLER_MODULE_MAX_LOC = 1_750;
+const DECOMPOSED_DAEMON_HANDLER_MAX_LOC = 1_250;
+const VOICE_CONTROL_MAX_LOC = 3_000;
+const MAIN_INDEX_MAX_LOC = 3_200;
+const RENDERER_MAIN_MAX_LOC = 2_500;
+const SETTINGS_HTML_MAX_LOC = 1_200;
 const RISK_RULES_BARREL_MAX_LOC = 250;
 const RISK_RULES_MODULE_MAX_LOC = 1_750;
+
+const DECOMPOSED_DAEMON_HANDLERS = [
+  "src/daemon/handlers/cloudCascadeHandlers.ts",
+  "src/daemon/handlers/cloudCascadeRpc.ts",
+  "src/daemon/handlers/agencyMissionHandlers.ts",
+  "src/daemon/handlers/agencyMissionRpc.ts",
+  "src/daemon/handlers/syncConnectorsHandlers.ts",
+  "src/daemon/handlers/syncConnectorsRpc.ts",
+  "src/daemon/handlers/memoryDreamingMigration.ts",
+] as const;
 
 /** Value-import SCC ceiling across src/core, src/daemon, src/main (P3 baseline: 4 SCCs / 39 files -> P4-3b: 0 SCCs / 0 files). */
 const MAX_VALUE_IMPORT_SCCS = 0;
@@ -236,8 +263,12 @@ function collectSettingsIpcHandlers(filePaths: readonly string[]): DiscoveredIpc
 }
 
 describe("Phase 3 Architecture Boundaries & Static Security Invariants", () => {
+  const daemonBootstrapFiles = collectTsFiles(DAEMON_BOOTSTRAP_DIR);
   const daemonHandlerFiles = collectTsFiles(DAEMON_HANDLERS_DIR);
   const settingsHandlerFiles = collectTsFiles(SETTINGS_HANDLERS_DIR);
+  const mainBootstrapFiles = collectTsFiles(MAIN_BOOTSTRAP_DIR);
+  const mainVoiceFiles = collectTsFiles(MAIN_VOICE_DIR);
+  const rendererMainFiles = collectTsFiles(RENDERER_MAIN_DIR);
   const riskRuleModuleFiles = collectTsFiles(RISK_RULES_MODULES_DIR);
   const allBackendFiles = [
     ...collectTsFiles(join(ROOT, "src", "core")),
@@ -245,6 +276,7 @@ describe("Phase 3 Architecture Boundaries & Static Security Invariants", () => {
     ...collectTsFiles(join(ROOT, "src", "main")),
   ];
   const backendFileSet = new Set(allBackendFiles);
+  const rendererFileSet = new Set(collectTsFiles(join(ROOT, "src", "renderer", "src")));
 
   it("keeps daemon handler modules isolated with zero value back-imports into runtime.ts", () => {
     expect(daemonHandlerFiles.length).toBeGreaterThanOrEqual(5);
@@ -255,6 +287,48 @@ describe("Phase 3 Architecture Boundaries & Static Security Invariants", () => {
       for (const edge of extractRelativeImportEdges(filePath, backendFileSet)) {
         if (edge.resolvedTarget === RUNTIME_PATH && !edge.typeOnly) {
           violations.push(`${rel} has non-type import of runtime.ts (${edge.specifier})`);
+        }
+      }
+    }
+    expect(violations).toEqual([]);
+  });
+
+  it("keeps daemon/main bootstrap, voice, and renderer main submodules isolated with zero value back-imports", () => {
+    expect(daemonBootstrapFiles.length).toBeGreaterThanOrEqual(3);
+    expect(mainBootstrapFiles.length).toBeGreaterThanOrEqual(3);
+    expect(mainVoiceFiles.length).toBeGreaterThanOrEqual(3);
+    expect(rendererMainFiles.length).toBeGreaterThanOrEqual(3);
+
+    const violations: string[] = [];
+    for (const filePath of daemonBootstrapFiles) {
+      const rel = relative(ROOT, filePath).split("\\").join("/");
+      for (const edge of extractRelativeImportEdges(filePath, backendFileSet)) {
+        if (edge.resolvedTarget === RUNTIME_PATH && !edge.typeOnly) {
+          violations.push(`${rel} has non-type import of runtime.ts (${edge.specifier})`);
+        }
+      }
+    }
+    for (const filePath of mainBootstrapFiles) {
+      const rel = relative(ROOT, filePath).split("\\").join("/");
+      for (const edge of extractRelativeImportEdges(filePath, backendFileSet)) {
+        if (edge.resolvedTarget === MAIN_INDEX_PATH && !edge.typeOnly) {
+          violations.push(`${rel} has non-type import of main/index.ts (${edge.specifier})`);
+        }
+      }
+    }
+    for (const filePath of mainVoiceFiles) {
+      const rel = relative(ROOT, filePath).split("\\").join("/");
+      for (const edge of extractRelativeImportEdges(filePath, backendFileSet)) {
+        if (edge.resolvedTarget === VOICE_CONTROL_PATH && !edge.typeOnly) {
+          violations.push(`${rel} has non-type import of voiceControl.ts (${edge.specifier})`);
+        }
+      }
+    }
+    for (const filePath of rendererMainFiles) {
+      const rel = relative(ROOT, filePath).split("\\").join("/");
+      for (const edge of extractRelativeImportEdges(filePath, rendererFileSet)) {
+        if (edge.resolvedTarget === RENDERER_MAIN_PATH && !edge.typeOnly) {
+          violations.push(`${rel} has non-type import of renderer/src/main.ts (${edge.specifier})`);
         }
       }
     }
@@ -305,7 +379,27 @@ describe("Phase 3 Architecture Boundaries & Static Security Invariants", () => {
   it("enforces LOC size ceilings on runtime.ts, settingsIpc.ts, riskRules.ts barrel, and extracted modules", () => {
     expect(countLines(RUNTIME_PATH)).toBeLessThanOrEqual(RUNTIME_MAX_LOC);
     expect(countLines(SETTINGS_IPC_PATH)).toBeLessThanOrEqual(SETTINGS_IPC_MAX_LOC);
+    expect(countLines(VOICE_CONTROL_PATH)).toBeLessThanOrEqual(VOICE_CONTROL_MAX_LOC);
+    expect(countLines(MAIN_INDEX_PATH)).toBeLessThanOrEqual(MAIN_INDEX_MAX_LOC);
+    expect(countLines(RENDERER_MAIN_PATH)).toBeLessThanOrEqual(RENDERER_MAIN_MAX_LOC);
+    expect(countLines(SETTINGS_HTML_PATH)).toBeLessThanOrEqual(SETTINGS_HTML_MAX_LOC);
     expect(countLines(RISK_RULES_BARREL_PATH)).toBeLessThanOrEqual(RISK_RULES_BARREL_MAX_LOC);
+
+    for (const rel of DECOMPOSED_DAEMON_HANDLERS) {
+      const loc = countLines(join(ROOT, rel));
+      expect(loc, `${rel} should be non-empty`).toBeGreaterThan(20);
+      expect(loc, `${rel} exceeded v6.0 decomposed daemon handler LOC ceiling`).toBeLessThanOrEqual(
+        DECOMPOSED_DAEMON_HANDLER_MAX_LOC,
+      );
+    }
+
+    for (const filePath of [...daemonBootstrapFiles, ...mainBootstrapFiles, ...mainVoiceFiles, ...rendererMainFiles]) {
+      const loc = countLines(filePath);
+      expect(loc, `${relative(ROOT, filePath)} should be non-empty`).toBeGreaterThan(20);
+      expect(loc, `${relative(ROOT, filePath)} exceeded extracted submodule LOC ceiling`).toBeLessThanOrEqual(
+        DECOMPOSED_DAEMON_HANDLER_MAX_LOC,
+      );
+    }
 
     for (const filePath of [...daemonHandlerFiles, ...settingsHandlerFiles]) {
       const loc = countLines(filePath);

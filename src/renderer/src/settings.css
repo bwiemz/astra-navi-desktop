@@ -1718,6 +1718,10 @@ body[data-searching="true"][data-advanced="false"] .cc-tab.advanced-only {
   display: none;
 }
 
+.cc-panel-slot {
+  display: contents;
+}
+
 .cc-mount-anchor {
   margin-top: 8px;
 }
