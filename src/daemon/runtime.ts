@@ -320,6 +320,7 @@ import {
 } from "./handlers/voiceAudioHandlers.ts";
 import type { RoomProtocolsController } from "./handlers/roomProtocolsHandlers.ts";
 import type { WorldProactivityController } from "./handlers/worldProactivityHandlers.ts";
+import type { ProjectGraphController } from "./handlers/projectGraphHandlers.ts";
 import type { ReachyMiniController } from "./handlers/reachyMiniHandlers.ts";
 import type { A2aFleetController } from "./handlers/a2aFleetHandlers.ts";
 import {
@@ -720,6 +721,8 @@ export class AstraDaemon {
       getInterruptionTelemetry: () => this.interruptionTelemetry,
       getHostRamKvTier: () => this.cloudCascade.getManagedLlamaServer()?.getHostRamKvTierManager() ?? null,
       getDreaming3Compartments: () => this.v5Handlers.dreaming3Pcc.getDreaming3Manager(),
+      getProjectKnowledgeGraph: () => this.v5Handlers.projectGraph.getStoreIfUnlocked(),
+      getLessons: () => this.lessons,
       getSkillLoader: () => this.skillLoader,
       getImportedSkillRecord: () => this.importedSkillRecord,
       getListenersStatus: () => this.getListenersStatus(),
@@ -825,8 +828,10 @@ export class AstraDaemon {
       getWorkspaceDir: () => this.getWorkspaceDir(),
       isLocked: () => this.isLocked() || this.screenLocked,
       getMemoryStore: () => this.memoryStore,
+      getHerStore: () => this.store,
       getMemoryOs: () => this.syncConnectors.getMemoryOsIfUnlocked(),
       getErasureReceiptStore: () => this.syncConnectors.getErasureReceiptStoreIfUnlocked(),
+      getLessons: () => this.lessons,
       getStationContinuityHub: () => this.reach?.station?.continuityHub ?? null,
     });
     this.configRecovery = createConfigRecoveryHandlers({
@@ -1518,6 +1523,9 @@ export class AstraDaemon {
   }
   getReachyMini(): ReachyMiniController {
     return this.v5Handlers.reachyMini;
+  }
+  getProjectGraph(): ProjectGraphController {
+    return this.v5Handlers.projectGraph;
   }
   getA2aFleet(): A2aFleetController {
     return this.v5Handlers.a2aFleet;

@@ -1,6 +1,7 @@
 import type { MissionControlBridge } from "./missionControl.ts";
 import type { StudioToolsBridge } from "./studioTools.ts";
 import type { WebMcpWorkbenchBridge } from "./v61IfcWebMcpIpc.ts";
+import type { ProjectGraphWorkbenchBridge } from "./v64ProjectGraphIpc.ts";
 import type { A2aFleetWorkbenchBridge } from "./v64A2aFleetIpc.ts";
 import type { Wave2Bridge } from "./wave2Control.ts";
 
@@ -18,6 +19,7 @@ export type WorkbenchTab =
   | "avatar"
   | "extensions"
   | "browser"
+  | "project-graph"
   | "fleet";
 
 export interface WorkbenchTabMeta {
@@ -35,6 +37,11 @@ export const WORKBENCH_TABS: readonly WorkbenchTabMeta[] = [
   { id: "avatar", label: "Avatar Studio", shortDesc: "Stage framing, lighting & props" },
   { id: "extensions", label: "Extensions & Sync", shortDesc: "Vault RAG, LAN peers & plugins" },
   { id: "browser", label: "Browser Tools", shortDesc: "WebMCP origins, schemas & kill-switch" },
+  {
+    id: "project-graph",
+    label: "Project Timeline & Graph",
+    shortDesc: "Bi-temporal facts, AST symbols & L0-L3 mastery",
+  },
   { id: "fleet", label: "Personal Fleet DAG", shortDesc: "AAIF A2A peers, signed cards & mission DAG" },
 ];
 
@@ -43,6 +50,7 @@ export interface WorkbenchBridge {
   studioTools: StudioToolsBridge;
   wave2: Wave2Bridge;
   webMcp: WebMcpWorkbenchBridge;
+  projectGraph: ProjectGraphWorkbenchBridge;
   a2aFleet: A2aFleetWorkbenchBridge;
   onSelectTab(cb: (tab: WorkbenchTab) => void): () => void;
   /** Her repair log changed: the Repair log card reads it again. Carries nothing. */

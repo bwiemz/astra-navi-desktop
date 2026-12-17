@@ -486,6 +486,21 @@ export const USER_FACING_REGISTRY: readonly UserFacingWiringEntry[] = [
     notes: "Mounted v6.3 Track 2: Reachy Mini 9-DoF embodiment (offline_sim/usb_serial/pinned_mtls_lan, fail-safe Physical E-Stop even while vault is locked, torque/pose clamps, gaze-follow) + 4-Device Continuity Lease Ledger -> reachyMiniHandlers + continuityReachyIpc -> preload continuityReachy -> Settings Devices & Embodiment panel.",
   },
   {
+    id: "projectKnowledgeGraph",
+    status: "mounted",
+    coreModule: "src/core/projectKnowledgeGraph.ts",
+    daemonOrMainModule: "src/daemon/handlers/projectGraphHandlers.ts",
+    mainIpcModule: "src/main/projectGraphIpc.ts",
+    preloadModule: "src/preload/workbench.ts",
+    preloadChannel: "project-graph:snapshot",
+    mainChannelConst: "PROJECT_GRAPH_IPC_CHANNELS.snapshot",
+    preloadSymbol: "projectGraph",
+    uiOrCliOrMobileSurface: "src/renderer/src/workbench/projectTimelineGraph.ts",
+    uiBridgeCaller: "src/renderer/src/workbench/main.ts",
+    domAnchors: ["tab-project-graph", "panel-project-graph"],
+    notes: "Mounted v6.4 Track 1: Bi-Temporal Project & Codebase Knowledge Graph (owner_projects, Graphiti + RepoGraph AST local MCP) + Contingent L0-L3 Fading-Scaffolding & Anti-Collapse -> projectGraphHandlers + projectGraphIpc -> preload/workbench.ts projectGraph -> Workbench Project Timeline & Graph tab.",
+  },
+  {
     id: "a2aFleet",
     status: "mounted",
     coreModule: "src/core/a2aFleetOrchestrator.ts",
@@ -687,6 +702,7 @@ describe("Roadmap v6 Runtime Wiring Contract & No-Vaporware CI Gate", () => {
       "dreaming3",
       "household",
       "reachyMini",
+      "projectKnowledgeGraph",
       "a2aFleet",
     ]) {
       expect(ids, `Registry must explicitly audit ${requiredPlanned}`).toContain(requiredPlanned);

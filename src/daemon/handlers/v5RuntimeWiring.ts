@@ -10,11 +10,13 @@ import {
   classifyTriggerCategory,
   type InterruptionTelemetryStore,
 } from "../../core/interruptionTelemetry.ts";
+import type { LessonsStore } from "../../core/lessons.ts";
 import type { McpHub } from "../../core/mcpClient.ts";
 import type { MemoryStore } from "../../core/memory.ts";
 import type { MemoryOsStore } from "../../core/memoryOs.ts";
 import type { ResourceGovernor } from "../../core/resourceGovernor.ts";
 import type { ToolSequenceGuard } from "../../core/riskRules.ts";
+import type { HerStore } from "../../core/store.ts";
 import type { StationContinuityHub } from "../../core/stationContinuityWs.ts";
 import type { DaemonRpcHandler } from "../ipcServer.ts";
 import {
@@ -25,6 +27,10 @@ import {
   createDreaming3PccHandlers,
   type Dreaming3PccController,
 } from "./dreaming3PccHandlers.ts";
+import {
+  createProjectGraphHandlers,
+  type ProjectGraphController,
+} from "./projectGraphHandlers.ts";
 import {
   createReachyMiniHandlers,
   type ReachyMiniController,
@@ -54,8 +60,10 @@ export interface V5RuntimeWiringDeps {
   readonly getWorkspaceDir: () => string;
   readonly isLocked: () => boolean;
   readonly getMemoryStore?: () => MemoryStore | null;
+  readonly getHerStore?: () => HerStore | null;
   readonly getMemoryOs?: () => MemoryOsStore | null;
   readonly getErasureReceiptStore?: () => ErasureReceiptStore | null;
+  readonly getLessons?: () => LessonsStore | null;
   readonly getStationContinuityHub?: () => StationContinuityHub | null;
 }
 
@@ -64,6 +72,7 @@ export interface V5RuntimeHandlers {
   readonly worldProactivity: WorldProactivityController;
   readonly dreaming3Pcc: Dreaming3PccController;
   readonly reachyMini: ReachyMiniController;
+  readonly projectGraph: ProjectGraphController;
   readonly a2aFleet: A2aFleetController;
   buildRpcHandlers(): Record<string, DaemonRpcHandler>;
 }
@@ -109,6 +118,18 @@ export function createV5RuntimeHandlers(deps: V5RuntimeWiringDeps): V5RuntimeHan
     getWyomingRouter: () => roomProtocols.getWyomingRouter(),
     isScreenLocked: deps.isLocked,
   });
+  const projectGraph = createProjectGraphHandlers({
+    config: deps.config,
+    dataPath: deps.dataPath,
+    getEncryptedStore: deps.getEncryptedStore,
+    getWorkspaceDir: deps.getWorkspaceDir,
+    isLocked: deps.isLocked,
+    ...(deps.getMemoryStore ? { getMemoryStore: deps.getMemoryStore } : {}),
+    ...(deps.getHerStore ? { getHerStore: deps.getHerStore } : {}),
+    ...(deps.getMemoryOs ? { getMemoryOs: deps.getMemoryOs } : {}),
+    ...(deps.getErasureReceiptStore ? { getErasureReceiptStore: deps.getErasureReceiptStore } : {}),
+    ...(deps.getLessons ? { getLessons: deps.getLessons } : {}),
+  });
   const a2aFleet = createA2aFleetHandlers({
     config: deps.config,
     isLocked: deps.isLocked,
@@ -120,12 +141,14 @@ export function createV5RuntimeHandlers(deps: V5RuntimeWiringDeps): V5RuntimeHan
     worldProactivity,
     dreaming3Pcc,
     reachyMini,
+    projectGraph,
     a2aFleet,
     buildRpcHandlers: () => ({
       ...roomProtocols.buildRpcHandlers(),
       ...worldProactivity.buildRpcHandlers(),
       ...dreaming3Pcc.buildRpcHandlers(),
       ...reachyMini.buildRpcHandlers(),
+      ...projectGraph.buildRpcHandlers(),
       ...a2aFleet.buildRpcHandlers(),
     }),
   };

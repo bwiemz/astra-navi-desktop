@@ -8,6 +8,7 @@ import type {
 import { BRAIN_RETRY_WAITING, CODE_FIX_NOT_SENT } from "../../../shared/repairEvents.ts";
 import type { Wave2Snapshot } from "../../../shared/wave2Control.ts";
 import type { WebMcpInspectorSnapshot } from "../../../shared/v61IfcWebMcpIpc.ts";
+import type { ProjectGraphWorkbenchSnapshot } from "../../../shared/v64ProjectGraphIpc.ts";
 import type { A2aFleetSnapshot } from "../../../shared/v64A2aFleetIpc.ts";
 import { WORKBENCH_TABS, type WorkbenchBridge, type WorkbenchTab } from "../../../shared/workbench.ts";
 import { renderMemoryPanel } from "../mission-control/memory.ts";
@@ -18,6 +19,10 @@ import { createWorkbenchAvatarPanel } from "./avatarStudio.ts";
 import { renderWorkbenchBrowserToolsPanel } from "./browserTools.ts";
 import { renderWorkbenchFleetDagPanel } from "./fleetDagPanel.ts";
 import { renderWorkbenchPolicyPanel } from "./policyComposer.ts";
+import {
+  renderWorkbenchProjectTimelineGraphPanel,
+  type ProjectTimelineGraphUiState,
+} from "./projectTimelineGraph.ts";
 import { renderWorkbenchXrayPanel } from "./turnXray.ts";
 import { renderWorkbenchWave2Panel } from "./wave2Panel.ts";
 
@@ -46,6 +51,7 @@ const panelMap: Record<WorkbenchTab, HTMLElement> = {
   avatar: requireEl<HTMLElement>("panel-avatar"),
   extensions: requireEl<HTMLElement>("panel-extensions"),
   browser: requireEl<HTMLElement>("panel-browser"),
+  "project-graph": requireEl<HTMLElement>("panel-project-graph"),
   fleet: requireEl<HTMLElement>("panel-fleet"),
 };
 const navButtons = Array.from(document.querySelectorAll<HTMLButtonElement>(".wb-nav-btn"));
@@ -57,8 +63,15 @@ let lastXray: TurnXraySnapshot | null = null;
 let lastAvatar: AvatarStudioSnapshot | null = null;
 let lastWave2: Wave2Snapshot | null = null;
 let lastWebMcp: WebMcpInspectorSnapshot | null = null;
+let lastProjectGraph: ProjectGraphWorkbenchSnapshot | null = null;
 let lastA2aFleet: A2aFleetSnapshot | null = null;
 const xrayState = { selectedTurnId: null as string | null };
+const projectGraphUiState: ProjectTimelineGraphUiState = {
+  selectedProjectId: "",
+  showSuperseded: true,
+  lastSymbolQueryOutput: null,
+  lastEraseReceipt: null,
+};
 
 const setStatus = (msg: string): void => {
   statusEl.textContent = msg;
@@ -86,8 +99,31 @@ function selectTab(next: WorkbenchTab): void {
   if (next === "browser" && !lastWebMcp) {
     void refreshWebMcpOnly();
   }
+  if (next === "project-graph" && !lastProjectGraph) {
+    void refreshProjectGraphOnly();
+  }
   if (next === "fleet" && !lastA2aFleet) {
     void refreshA2aFleetOnly();
+  }
+}
+
+async function refreshProjectGraphOnly(projectId?: string): Promise<void> {
+  try {
+    lastProjectGraph = await window.workbench.projectGraph.getSnapshot(projectId);
+    renderWorkbenchProjectTimelineGraphPanel(
+      panelMap["project-graph"],
+      lastProjectGraph,
+      projectGraphUiState,
+      {
+        projectGraph: window.workbench.projectGraph,
+        setStatus,
+        refresh: async (nextPid?: string) => {
+          await refreshProjectGraphOnly(nextPid);
+        },
+      },
+    );
+  } catch (error) {
+    setStatus(error instanceof Error ? error.message : String(error));
   }
 }
 
@@ -316,6 +352,20 @@ function renderAll(): void {
       refresh,
     });
   }
+  if (lastProjectGraph) {
+    renderWorkbenchProjectTimelineGraphPanel(
+      panelMap["project-graph"],
+      lastProjectGraph,
+      projectGraphUiState,
+      {
+        projectGraph: window.workbench.projectGraph,
+        setStatus,
+        refresh: async (nextPid?: string) => {
+          await refreshProjectGraphOnly(nextPid);
+        },
+      },
+    );
+  }
   if (lastA2aFleet) {
     renderWorkbenchFleetDagPanel(panelMap.fleet, lastA2aFleet, {
       a2aFleet: window.workbench.a2aFleet,
@@ -328,15 +378,17 @@ function renderAll(): void {
 async function refresh(): Promise<void> {
   refreshBtn.disabled = true;
   try {
-    const [mcRes, policyRes, xrayRes, avatarRes, wave2Res, webMcpRes, fleetRes] = await Promise.allSettled([
-      window.workbench.missionControl.getSnapshot(),
-      window.workbench.studioTools.getPolicyComposerSnapshot(),
-      window.workbench.studioTools.getTurnXraySnapshot(),
-      window.workbench.studioTools.getAvatarStudioSnapshot(),
-      window.workbench.wave2.getSnapshot(),
-      window.workbench.webMcp.getStatus(),
-      window.workbench.a2aFleet.getStatus(),
-    ]);
+    const [mcRes, policyRes, xrayRes, avatarRes, wave2Res, webMcpRes, projectGraphRes, fleetRes] =
+      await Promise.allSettled([
+        window.workbench.missionControl.getSnapshot(),
+        window.workbench.studioTools.getPolicyComposerSnapshot(),
+        window.workbench.studioTools.getTurnXraySnapshot(),
+        window.workbench.studioTools.getAvatarStudioSnapshot(),
+        window.workbench.wave2.getSnapshot(),
+        window.workbench.webMcp.getStatus(),
+        window.workbench.projectGraph.getSnapshot(projectGraphUiState.selectedProjectId || undefined),
+        window.workbench.a2aFleet.getStatus(),
+      ]);
     if (mcRes.status === "fulfilled") lastMc = mcRes.value as MissionControlM4Snapshot;
     if (policyRes.status === "fulfilled") lastPolicy = policyRes.value;
     if (xrayRes.status === "fulfilled") lastXray = xrayRes.value;
@@ -352,6 +404,21 @@ async function refresh(): Promise<void> {
         },
       });
     }
+    if (projectGraphRes.status === "fulfilled") {
+      lastProjectGraph = projectGraphRes.value;
+      renderWorkbenchProjectTimelineGraphPanel(
+        panelMap["project-graph"],
+        lastProjectGraph,
+        projectGraphUiState,
+        {
+          projectGraph: window.workbench.projectGraph,
+          setStatus,
+          refresh: async (nextPid?: string) => {
+            await refreshProjectGraphOnly(nextPid);
+          },
+        },
+      );
+    }
     if (fleetRes.status === "fulfilled") {
       lastA2aFleet = fleetRes.value;
       renderWorkbenchFleetDagPanel(panelMap.fleet, lastA2aFleet, {
@@ -363,9 +430,16 @@ async function refresh(): Promise<void> {
       });
     }
     renderAll();
-    const firstErr = [mcRes, policyRes, xrayRes, avatarRes, wave2Res, webMcpRes, fleetRes].find(
-      (r): r is PromiseRejectedResult => r.status === "rejected",
-    );
+    const firstErr = [
+      mcRes,
+      policyRes,
+      xrayRes,
+      avatarRes,
+      wave2Res,
+      webMcpRes,
+      projectGraphRes,
+      fleetRes,
+    ].find((r): r is PromiseRejectedResult => r.status === "rejected");
     if (firstErr) {
       setStatus(
         firstErr.reason instanceof Error ? firstErr.reason.message : String(firstErr.reason),

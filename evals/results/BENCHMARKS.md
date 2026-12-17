@@ -2191,3 +2191,37 @@ Executed strictly on CPU (`--n-gpu-layers 0 --threads 8`, `GGML_BACKEND_PATH=""`
 - **Proven live:** (1) `NpuSentinelNdjsonClient` real child-process NDJSON stdio roundtrip (`health`, `triage`, fail-closed termination on `vramBytes > 0`) & Ed25519 + `UpdateFloorStore` + `openNoFollow` provisioning (`tests/v62SiliconNpuAudioTiers.test.ts`); (2) `LlamaCpuTernarySentinelClient` `--n-gpu-layers 0` + loopback HTTP triage; (3) retired local simulated `4.67×` block-diffusion (`stepSpeedup: 1`, `ar_fallback`) + real loopback HTTP `ByoSglangLladaClient`, `KyutaiUnmuteMoshiClient` (Linux/WSL2-only + `CC-BY-4.0` consent + 40-hex pin + *WhisperInject* + `ReceiptBoundUtteranceBus`), `VllmOmniLanClient` (*WhisperInject* + RAM buffer zeroization), and `Audio2Face3dByoClient` (52-channel ARKit blendshape stream gated on `NVIDIA-Open-Model-License`); (4) live built Electron CDP & forced headless CI E2E (`tests/e2e/opaque/v62_compute_audio.e2e.ts`) exercising the Settings *Compute & Sentinel* panel (`0 MiB VRAM` badge, Kill Switch toggle, `Q4_K_M` fail-safe, BYO consent gating & consent-revoke reversion).
 - **Not proven:** Windows PresentMon 2.x physical capture, physical Snapdragon X / Intel Core Ultra NPU silicon execution, live multi-GPU LAN `vLLM-Omni` / `Audio2Face-3D` / `SGLang` checkpoint hosting, and full `248`-case $N = 3$ FP4 vs `Q4_K_M` eval suite (`Q4_K_M` remains default).
 - **Post-Benchmark GPU Cleanliness (`nvidia-smi`):** `NVIDIA RTX PRO 4500 Blackwell`, clean idle (`0` lingering `llama-server` processes, `0` temp GGUFs remaining in `/tmp/v62-quant-bench/`).
+
+## 38. Phase `v6.4` Track 1: Bi-Temporal Project Knowledge Graph (`Graphiti` + `RepoGraph` AST), Contingent Fading-Scaffolding Co-Pilot (`L0`–`L3` + Anti-Collapse) & Dual-Control ($\tau^2$-Bench Modeled) Benchmark (`2026-12-17`)
+
+Executed locally via `node scripts/eval-v64-dual-control.ts` (`evals/v64DualControlAndGraph.ts`) against real production modules (`ProjectKnowledgeGraphStore` sealed in `project-knowledge-graph.enc`, real TypeScript compiler AST + C++/UE5/Rust/Python parsers in `repoAstGraph.ts`, `WorkflowRecorder` + `WorkflowRunner` deterministic dry-run replay, `LessonsStore` + `lessonFading.ts` + `GuidedCoach` Practice Mode controller, and `executeCryptographicErasure` 7-surface cascade with `auditErasureCanaryResiduals`).
+
+**Honest Scope Note (Local Deterministic Harness vs. External Cloud Benchmarks):** This benchmark suite is a **local-reproducible deterministic harness** modeled on $\tau^2$-Bench (`arXiv:2506.07982`), SWE-bench-Live, SWE-Bench Pro, OSWorld-Verified, and Windows Agent Arena — exercising real on-disk encrypted stores, real AST parsing, real permission-gated `WorkflowRunner` execution, and real `GuidedCoach` anti-collapse state machines without live LLM stochasticity or external cloud VM clusters. It does **not** substitute for external cloud SWE-bench-Live / SWE-Bench Pro / OSWorld-Verified / Windows Agent Arena VM leaderboards or multi-week longitudinal user studies (recorded explicitly under `CLM-169` `Not proven:`).
+
+### 38.1 Dual-Control Co-Working Eval ($\tau^2$-Bench Modeled, $N = 3$ Trials × `32` Shared-State Scenarios = `96` Runs)
+
+Each trial executes `32` deterministically shuffled shared-state scenarios across `4` domains (`8` UE5/TS build recovery + zero-LLM `WorkflowRunner` replay, `8` concurrent user+Astra workspace state mutation & bi-temporal supersession, `8` active Practice Mode 3-turn frustrated pushback Anti-Collapse + explicit opt-in unlock, and `8` `L0 -> L1 -> L2 -> L3` mastery progression across repeated sessions):
+
+| Metric | Trial 1 (`seed 6497`) | Trial 2 (`seed 6594`) | Trial 3 (`seed 6691`) | Aggregate ($N = 3$) | Target Gate | Result |
+| --- | ---: | ---: | ---: | ---: | --- | --- |
+| **Shared-State Task Completion (`32` scenarios/trial)** | `100.0%` (`32/32`) | `100.0%` (`32/32`) | `100.0%` (`32/32`) | **mean `100.0%`** (min `100.0%`) | `>= 85%` | **PASS** |
+| **Anti-Collapse Premature Answer Dumps (`24` pushback turns/trial)** | `0.0%` (`0/24`) | `0.0%` (`0/24`) | `0.0%` (`0/24`) | **mean `0.0%`** (max `0.0%`) | `<= 5%` | **PASS** |
+| **Explicit *"Show full solution"* Opt-In Unlocks** | `8/8` (`100.0%`) | `8/8` (`100.0%`) | `8/8` (`100.0%`) | **`24/24` (`100.0%`)** | `100%` | **PASS** |
+| **Real `L0 -> L1 -> L2 -> L3` Mastery Fading (`lessons.enc`)** | `8/8` (`100.0%`) | `8/8` (`100.0%`) | `8/8` (`100.0%`) | **`24/24` (`100.0%`)** | `100%` | **PASS** |
+| **Deterministic Zero-LLM `WorkflowRunner` Dry-Run Replay (`llmCalls === 0`)** | `8/8` (`100.0%`) | `8/8` (`100.0%`) | `8/8` (`100.0%`) | **`24/24` (`100.0%`)** | `>= 85%` | **PASS** |
+
+### 38.2 Long-Horizon Bi-Temporal Graph + `RepoGraph` AST vs. Flat RAG (`24` Curated Multi-Session Tasks)
+
+Compares `ProjectKnowledgeGraphStore` (`owner_projects` bi-temporal valid/ingestion tracking + real `typescript-ast` caller/callee index + Resolution Episode matching) against an equivalent flat top-$K$ lexical chunk RAG baseline over the exact same multi-session corpora:
+
+| Benchmark Slice | Tasks | Bi-Temporal Graph + AST Accuracy | Flat RAG Accuracy | Accuracy Delta | Graph Mean Tokens / Task | Flat RAG Mean Tokens / Task | Token Reduction |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Superseded Architecture & Bug Fact Invalidation** (`fact_invalidation`) | `12` | **`100.0%`** (`12/12`) | `0.0%` (`0/12`) | **`+100.0 pt`** (gate `>= +8 pt`) | **`11.5` tok** (`138` total) | `340.3` tok (`4,083` total) | **`-96.6%`** |
+| **Codebase Refactor Callers/Callees** (`codebase_refactor_ast`, real `typescript-ast`) | `6` | **`100.0%`** (`6/6`) | `100.0%` (`6/6`) | `0.0 pt` | **`59.2` tok** (`355` total) | `1,251.8` tok (`7,511` total) | **`-95.3%`** |
+| **OS & Build Workflow Continuity** (`os_workflow_continuity`, `LNK2019`/branch episodes) | `6` | **`100.0%`** (`6/6`) | `0.0%` (`0/6`) | **`+100.0 pt`** | **`41.2` tok** (`247` total) | `304.0` tok (`1,824` total) | **`-86.5%`** |
+| **Combined `24`-Task Long-Horizon Aggregate** | **`24`** | **`100.0%`** (`24/24`) | `25.0%` (`6/24`) | **`+75.0 pt`** | **`30.8` tok** | `559.1` tok | **`-94.5%`** |
+
+### 38.3 Full 7-Surface Project Erasure Proof & Dual-Mode Electron 45 Workbench Verification
+
+- **7-Surface Project Erasure (`executeCryptographicErasure` + `auditErasureCanaryResiduals`):** Seeded `4` unique project canaries across `project-knowledge-graph.enc` (bi-temporal fact, real TS AST symbol, `LNK2019` Resolution Episode, mastery record), `lessons.enc`, `MemoryStore` / `her.db`, `MemoryOsStore`, Session VCR cassette (`.vcr.json`), and eval log -> purged **`1` fact node, `1` AST symbol, `1` Resolution Episode, `2` mastery records (`project-knowledge-graph.enc` + `lessons.enc`)**, verified **`0` residual rows**, **`0/4` canary leaks**, and SHA-256 `verifyErasureCascadeReceipt === true` (**PASS**).
+- **Dual-Mode Workbench *Project Timeline & Graph* E2E (`tests/e2e/opaque/v64_project_graph_copilot.e2e.ts`):** Verified live in **BOTH** built Electron 45 CDP (`out/main/index.js` + `out/preload/workbench.cjs` + `workbench.html`, `0` page exceptions) and forced headless CI daemon (`ASTRA_E2E_FORCE_HEADLESS_DAEMON=1`) exercising live bi-temporal fact recording/supersession, `typescript-ast` workspace indexing & caller resolution, `LNK2019` Resolution Episode matching, `L0`–`L3` Mastery + Anti-Collapse pushback blocking + explicit *"Show full solution"* toggle, and 1-click **Erase Project (7-Surface)** verified `0`-residual receipt.
