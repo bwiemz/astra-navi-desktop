@@ -6,6 +6,7 @@ import type { BuildWatchPreview, ReadyBuildWatch } from "./buildWatchTargets.ts"
 import {
   extractPolicyRequestPaths,
   RequestPathDepthError,
+  SINGLE_TARGET_DECLASSIFY_FORBIDDEN_TOOLS,
   type CapabilityGrantStore,
 } from "./capabilityGrants.ts";
 import { replaceInternalCaptain } from "./characterLayer.ts";
@@ -1504,12 +1505,17 @@ async function judgeToolCall(
     if (!context.capabilityGrants || !context.taskId) return null;
     if (
       isCodeRunTestsToolName(toolName) ||
+      SINGLE_TARGET_DECLASSIFY_FORBIDDEN_TOOLS.has(toolName) ||
       vaultLocked ||
+      visualTainted ||
+      audioTainted ||
+      contextPulseTainted ||
       context.away === true ||
       context.handsOff === true ||
       candidateVerdict.commandRisk === "dangerous" ||
       candidateVerdict.commandRisk === "sensitive" ||
       candidateVerdict.commandRisk === "broad" ||
+      candidateVerdict.commandRisk === "opaque" ||
       candidateVerdict.reason === DECK_LOG_PROTECTED_REASON ||
       candidateVerdict.reason === AWAY_DEVICE_REASON ||
       candidateVerdict.reason.includes(SENSITIVE_REASON) ||
@@ -1531,16 +1537,43 @@ async function judgeToolCall(
     ) {
       return null;
     }
+    // Never allow single-target declassification on HTTP(S) URLs carrying an unbound query string
+    // or hash fragment (prevents `?exfil=SECRET` smuggling against an origin/path grant).
+    if (input && typeof input === "object" && !Array.isArray(input)) {
+      const rec = input as Record<string, unknown>;
+      for (const field of ["url", "target", "href", "endpoint", "uri"]) {
+        const rawVal = rec[field];
+        if (typeof rawVal === "string" && /^https?:\/\//i.test(rawVal.trim())) {
+          const trimmedUrl = rawVal.trim();
+          try {
+            const parsed = new URL(trimmedUrl);
+            if (
+              parsed.search.length > 0 ||
+              parsed.hash.length > 0 ||
+              trimmedUrl.includes("?") ||
+              trimmedUrl.includes("#")
+            ) {
+              return null;
+            }
+          } catch {
+            return null;
+          }
+        }
+      }
+    }
     const pathInfo = await resolveGrantPaths(toolName, input, context);
     if (pathInfo.unresolvable || (pathInfo.requiresPathMatch && pathInfo.paths.length !== 1)) {
       return null;
     }
+    const previewBinding = buildActionPreview(toolName, input, candidateVerdict, context).impactCard
+      ?.declassificationBinding;
     const candidateTarget =
       pathInfo.paths.length === 1
         ? pathInfo.paths[0] ?? ""
-        : buildActionPreview(toolName, input, candidateVerdict, context).impactCard?.exactTarget ??
-          "";
-    if (!candidateTarget) return null;
+        : previewBinding?.normalizedTarget ?? "";
+    if (!candidateTarget || candidateTarget.trim().toLowerCase() === toolName.trim().toLowerCase()) {
+      return null;
+    }
     const matched = context.capabilityGrants.matchSingleTargetDeclassification({
       taskId: context.taskId,
       ...(context.principal ? { principal: context.principal } : {}),

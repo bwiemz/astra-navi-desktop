@@ -203,18 +203,45 @@ export interface SingleTargetDeclassificationQuery {
  * - Path-bearing tools -> canonical realpath-normalized filesystem path
  * - Other tools -> trimmed lowercase exact identifier
  */
+/**
+ * Free-form query / outbound messaging tools that can NEVER receive a single-target
+ * declassification grant because arbitrary secret payloads can be smuggled inside arguments.
+ */
+export const SINGLE_TARGET_DECLASSIFY_FORBIDDEN_TOOLS: ReadonlySet<string> = new Set([
+  "web_search",
+  "research",
+  "a2a_send",
+  "search_connectors",
+  "clipboard",
+  "clipboard_quick_action",
+  "send_email",
+  "send_message",
+]);
+
 export function normalizeDeclassificationTarget(
   toolName: string,
   rawTarget: string,
   options: { home?: string; workspace?: string } = {},
 ): string {
+  const cleanTool = toolName.trim();
   const trimmed = rawTarget.trim();
   if (!trimmed || trimmed.includes("\0") || /[*?]/.test(trimmed)) return "";
+  if (SINGLE_TARGET_DECLASSIFY_FORBIDDEN_TOOLS.has(cleanTool)) return "";
+  if (trimmed.toLowerCase() === cleanTool.toLowerCase()) return "";
   if (/^https?:\/\//i.test(trimmed)) {
     try {
       const parsed = new URL(trimmed);
       if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return "";
       if (parsed.origin === "null") return "";
+      // Refuse query strings and hash fragments so secrets cannot be smuggled via URL params.
+      if (
+        parsed.search.length > 0 ||
+        parsed.hash.length > 0 ||
+        trimmed.includes("?") ||
+        trimmed.includes("#")
+      ) {
+        return "";
+      }
       return parsed.pathname && parsed.pathname !== "/"
         ? `${parsed.origin}${parsed.pathname}`
         : parsed.origin;
@@ -222,7 +249,7 @@ export function normalizeDeclassificationTarget(
       return "";
     }
   }
-  if (PATH_BEARING_GRANT_TOOLS.has(toolName.trim())) {
+  if (PATH_BEARING_GRANT_TOOLS.has(cleanTool)) {
     if (extractCompositePathChainTargets(trimmed).length > 0) return "";
     return canonicalizeGrantPathSync(trimmed, options);
   }
@@ -1136,6 +1163,16 @@ export class CapabilityGrantStore {
     if (isCodeRunTestsToolName(toolName)) {
       throw new Error("Single-target declassification cannot authorize host test execution.");
     }
+    if (SINGLE_TARGET_DECLASSIFY_FORBIDDEN_TOOLS.has(toolName)) {
+      throw new Error(
+        `Single-target declassification is forbidden for free-form query/egress tool "${toolName}".`,
+      );
+    }
+    if (input.target.trim().toLowerCase() === toolName.toLowerCase()) {
+      throw new Error(
+        `Single-target declassification requires a concrete target, not generic tool name "${toolName}".`,
+      );
+    }
 
     const home = input.home ?? this.defaultHome;
     const normalizedTarget = normalizeDeclassificationTarget(toolName, input.target, {
@@ -1227,7 +1264,12 @@ export class CapabilityGrantStore {
     if (query.away === true || query.handsOff === true || query.locked === true || query.fromPeer === true) {
       return null;
     }
-    if (isCodeRunTestsToolName(toolName)) return null;
+    if (isCodeRunTestsToolName(toolName) || SINGLE_TARGET_DECLASSIFY_FORBIDDEN_TOOLS.has(toolName)) {
+      return null;
+    }
+    if (query.target.trim().toLowerCase() === toolName.toLowerCase()) {
+      return null;
+    }
 
     const home = query.home ?? this.defaultHome;
     const normalizedTarget = normalizeDeclassificationTarget(toolName, query.target, {

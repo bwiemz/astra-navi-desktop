@@ -323,6 +323,28 @@ function buildPayloadCounterfactualPreview(
   return { diff: null, summary: null };
 }
 
+const DECLASSIFICATION_FORBIDDEN_TOOLS: ReadonlySet<string> = new Set([
+  "web_search",
+  "research",
+  "a2a_send",
+  "search_connectors",
+  "clipboard",
+  "clipboard_quick_action",
+  "send_email",
+  "send_message",
+]);
+
+function hasUrlQueryOrHash(rawTarget: string): boolean {
+  const trimmed = rawTarget.trim();
+  if (!/^https?:\/\//i.test(trimmed)) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.search.length > 0 || parsed.hash.length > 0 || trimmed.includes("?") || trimmed.includes("#");
+  } catch {
+    return true;
+  }
+}
+
 function attachImpactCard(
   toolName: string,
   base: Omit<ActionPreview, "impactCard">,
@@ -339,7 +361,10 @@ function attachImpactCard(
     allowDeclassificationBinding?: boolean;
   } = {},
 ): ActionPreview {
-  const rawTarget = opts.exactTarget ?? base.targets[0] ?? toolName;
+  const explicitTarget = (opts.exactTarget ?? base.targets[0] ?? "").trim();
+  const hasConcreteTarget =
+    explicitTarget.length > 0 && explicitTarget.toLowerCase() !== toolName.trim().toLowerCase();
+  const rawTarget = explicitTarget || toolName;
   const exactTarget = normalizeActionTargetForPreview(toolName, rawTarget);
   const snapshotAvailable =
     opts.snapshotAvailable ??
@@ -390,9 +415,14 @@ function attachImpactCard(
         );
   const canBindDeclassify =
     opts.allowDeclassificationBinding !== false &&
+    hasConcreteTarget &&
     exactTarget.length > 0 &&
+    exactTarget.toLowerCase() !== toolName.trim().toLowerCase() &&
+    !DECLASSIFICATION_FORBIDDEN_TOOLS.has(toolName.trim()) &&
+    !hasUrlQueryOrHash(rawTarget) &&
     !exactTarget.includes("*") &&
     !exactTarget.includes("?") &&
+    !exactTarget.includes("#") &&
     !isCodeRunTestsToolName(toolName);
   return {
     ...base,

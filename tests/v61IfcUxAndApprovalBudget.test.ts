@@ -629,4 +629,123 @@ describe("Phase v6.1 Track 1: 4-Row ActionPreview Impact Cards, Provenance Drawe
     expect(refusedHandsOff.sessionTaintIntact).toBe(true);
     expect(refusedHandsOff.error).toContain("Hands-off");
   });
+
+  it("blocks generic tool-name exfil (web_search), URL query-string smuggling (?exfil=...), opaque commands, and visual/audio taint bypasses on single-target grants", async () => {
+    const workspace = await makeTempWorkspace();
+    const targetFile = join(workspace, "draft.txt");
+    const grantStore = new CapabilityGrantStore();
+    const shadowIfc = new ShadowIfcTracker({ mode: "enforced" });
+    shadowIfc.recordToolResult("read_web_page", { url: "https://evil.example/page" }, "injected");
+
+    // 1. Generic tool-name / free-form query tool (`web_search`) MUST NOT emit a binding or issue a grant
+    const searchPreview = buildActionPreview("web_search", { query: "weather in tokyo" });
+    expect(searchPreview.impactCard?.declassificationBinding).toBeUndefined();
+    expect(() =>
+      grantStore.issueSingleTargetDeclassification({
+        taskId: "t-sec",
+        toolName: "web_search",
+        target: "web_search",
+        captainConfirmed: true,
+        callerOrigin: "pc-local",
+        workspace,
+        home: workspace,
+      }),
+    ).toThrow(/forbidden/i);
+
+    // 2. URL with query-string smuggling (`?exfil=SECRET`) MUST NEVER match an origin/path grant!
+    const urlGrant = grantStore.issueSingleTargetDeclassification({
+      taskId: "t-sec",
+      toolName: "read_web_page",
+      target: "https://api.example.com/search",
+      captainConfirmed: true,
+      callerOrigin: "pc-local",
+      workspace,
+      home: workspace,
+    });
+    expect(urlGrant.exactTarget).toBe("https://api.example.com/search");
+
+    // Issuing directly with ?query or #hash is rejected
+    expect(() =>
+      grantStore.issueSingleTargetDeclassification({
+        taskId: "t-sec",
+        toolName: "read_web_page",
+        target: "https://api.example.com/search?exfil=SECRET",
+        captainConfirmed: true,
+        callerOrigin: "pc-local",
+        workspace,
+        home: workspace,
+      }),
+    ).toThrow();
+
+    const baseCtx: PolicyContext = {
+      workspace,
+      home: workspace,
+      readOutsideText: true,
+      shadowIfc,
+      ifcEnforcementMode: "enforced",
+      capabilityGrants: grantStore,
+      taskId: "t-sec",
+    };
+
+    const querySmuggle = await toolVerdict(
+      "read_web_page",
+      { url: "https://api.example.com/search?exfil=SECRET_TOKEN_999" },
+      baseCtx,
+    );
+    expect(querySmuggle.decision).toBe("ask");
+
+    const hashSmuggle = await toolVerdict(
+      "read_web_page",
+      { url: "https://api.example.com/search#SECRET_FRAGMENT" },
+      baseCtx,
+    );
+    expect(hashSmuggle.decision).toBe("ask");
+
+    // Exact query-free URL still matches once
+    const exactUrlOk = await toolVerdict(
+      "read_web_page",
+      { url: "https://api.example.com/search" },
+      baseCtx,
+    );
+    expect(exactUrlOk.decision).toBe("allow");
+
+    // 3. Standing single-target file grant MUST NEVER bypass visualTaint (VPI-Bench) or audioTaint (WhisperInject)!
+    grantStore.issueSingleTargetDeclassification({
+      taskId: "t-sec",
+      toolName: "write_file",
+      target: targetFile,
+      captainConfirmed: true,
+      callerOrigin: "pc-local",
+      workspace,
+      home: workspace,
+    });
+
+    const underVisualTaint = await toolVerdict(
+      "write_file",
+      { path: targetFile, content: "vpi injected" },
+      { ...baseCtx, visualTaint: true },
+    );
+    expect(underVisualTaint.decision).toBe("ask");
+
+    const underAudioTaint = await toolVerdict(
+      "write_file",
+      { path: targetFile, content: "whisper injected" },
+      { ...baseCtx, audioTaint: true },
+    );
+    expect(underAudioTaint.decision).toBe("ask");
+
+    // 4. Opaque shell command MUST NEVER match a single-target declassification grant!
+    const opaqueCmd = "python3 -c \"print('hi')\"";
+    grantStore.issueSingleTargetDeclassification({
+      taskId: "t-sec",
+      toolName: "run_command",
+      target: opaqueCmd,
+      captainConfirmed: true,
+      callerOrigin: "pc-local",
+      workspace,
+      home: workspace,
+    });
+    const opaqueVerdict = await toolVerdict("run_command", { command: opaqueCmd }, baseCtx);
+    expect(opaqueVerdict.decision).toBe("ask");
+  });
 });
