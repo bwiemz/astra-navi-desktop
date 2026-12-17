@@ -30,6 +30,8 @@ import {
   deriveProjectId,
   PROJECT_WATCH_LEDGER_SEALED_FILE,
   ProjectWatchLedger,
+  readGitHeadContextSync,
+  resolveBuildLogBranchProvenance,
   type ProjectWatchGameSummary,
   type ProjectWatchListSnapshot,
   type ProjectWatchRecordBuildResult,
@@ -702,6 +704,8 @@ describe("ProjectWatchLedger & Multi-Project/Per-Target Unreal Build Mastery (PR
     await mkdir(logsDir, { recursive: true });
     await mkdir(join(projDir, ".git", "refs", "heads"), { recursive: true });
     await writeFile(join(projDir, ".git", "HEAD"), "ref: refs/heads/dev-server\n", "utf8");
+    const preBuildHeadSec = Math.floor(Date.now() / 1000) - 60;
+    await utimes(join(projDir, ".git", "HEAD"), preBuildHeadSec, preBuildHeadSec);
     await writeFile(
       join(projDir, ".git", "refs", "heads", "dev-server"),
       "0123456789abcdef0123456789abcdef01234567\n",
@@ -1159,6 +1163,8 @@ describe("ProjectWatchLedger & Multi-Project/Per-Target Unreal Build Mastery (PR
     await mkdir(logsDir, { recursive: true });
     await mkdir(join(projectDir, ".git", "refs", "heads"), { recursive: true });
     await writeFile(join(projectDir, ".git", "HEAD"), "ref: refs/heads/main\n", "utf8");
+    const preBuildHeadSec = Math.floor(Date.now() / 1000) - 60;
+    await utimes(join(projectDir, ".git", "HEAD"), preBuildHeadSec, preBuildHeadSec);
     await writeFile(
       join(projectDir, ".git", "refs", "heads", "main"),
       "abcdef0123456789abcdef0123456789abcdef01\n",
@@ -1827,4 +1833,361 @@ describe("ProjectWatchLedger & Multi-Project/Per-Target Unreal Build Mastery (PR
     expect(fabric.innerThoughts.getToM().undoErrorLoopCount).toBe(0);
     expect(waiting()).toBe("suppressed");
   });
+
+  it("Audit #4b: never attributes an old build failure to a new branch when checkout and log have identical timestamps (with or without reflog), while attributing genuine post-checkout or explicitly proven builds", async () => {
+    const rig = await makeRig("astra-audit4b-same-ts-", tempDirs);
+    const projectDir = join(rig.workspace, "OrionGame");
+    const srcServerDir = join(projectDir, "Source", "OrionGame", "Server");
+    const logsDir = join(projectDir, "Saved", "Logs");
+    await mkdir(srcServerDir, { recursive: true });
+    await mkdir(logsDir, { recursive: true });
+    await mkdir(join(projectDir, ".git", "refs", "heads"), { recursive: true });
+    await mkdir(join(projectDir, ".git", "logs"), { recursive: true });
+
+    const mainSha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const featSha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    await writeFile(join(projectDir, ".git", "HEAD"), "ref: refs/heads/feat/new-branch\n", "utf8");
+    await writeFile(join(projectDir, ".git", "refs", "heads", "main"), `${mainSha}\n`, "utf8");
+    await mkdir(join(projectDir, ".git", "refs", "heads", "feat"), { recursive: true });
+    await writeFile(join(projectDir, ".git", "refs", "heads", "feat", "new-branch"), `${featSha}\n`, "utf8");
+
+    const checkoutSec = Math.floor(Date.now() / 1000) - 20;
+    const checkoutMs = checkoutSec * 1000;
+    await writeFile(
+      join(projectDir, ".git", "logs", "HEAD"),
+      [
+        `${"0".repeat(40)} ${mainSha} Dev <dev@local> ${checkoutSec - 300} +0000\tcommit (initial): init`,
+        `${mainSha} ${featSha} Dev <dev@local> ${checkoutSec} +0000\tcheckout: moving from main to feat/new-branch`,
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    await utimes(join(projectDir, ".git", "HEAD"), checkoutSec, checkoutSec);
+
+    const headCtx = readGitHeadContextSync(projectDir);
+    expect(headCtx.branch).toBe("feat/new-branch");
+    expect(headCtx.commitSha).toBe(featSha);
+    expect(headCtx.checkoutTimestampMs).toBe(checkoutMs);
+    expect(headCtx.previousBranch).toBe("main");
+    expect(headCtx.previousCommitSha).toBe(mainSha);
+
+    const uprojectPath = join(projectDir, "OrionGame.uproject");
+    const serverCpp = join(srcServerDir, "CombatAuthority.cpp");
+    await writeFile(uprojectPath, '{"FileVersion":3,"EngineAssociation":"5.5"}', "utf8");
+    await writeFile(
+      serverCpp,
+      Array.from({ length: 140 }, (_, i) => `// line ${i + 1}`).join("\n") + "\n",
+      "utf8",
+    );
+
+    const daemon = newDaemon(rig);
+    cleanups.push(() => daemon.stop());
+    await daemon.start();
+
+    const selected = (await rpc(daemon, "projectWatch.select", {
+      canonicalPath: uprojectPath,
+      branch: "feat/new-branch",
+      commitSha: featSha,
+      selectedTarget: "Server",
+    })) as ProjectWatchSelectResult;
+    expect(selected.ok).toBe(true);
+    const projectId = selected.project?.projectId ?? "";
+
+    // 1. Old build failure from `main` with the EXACT SAME timestamp (`logMtimeMs === checkoutMs`)
+    //    as checkout to `feat/new-branch` -> MUST NEVER be attributed to `feat/new-branch`!
+    const tieLog = join(logsDir, "UBT-Server-ExactTie.log");
+    await writeFile(
+      tieLog,
+      [
+        "Building OrionGameServer...",
+        `${serverCpp}:88:4: error: use of undeclared identifier 'OldMainError'`,
+        "Result: Failed (OtherCompilationError)",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    await utimes(tieLog, checkoutSec, checkoutSec);
+
+    const tieProv = resolveBuildLogBranchProvenance({
+      projectDir,
+      logTimestampMs: checkoutMs,
+    });
+    expect(tieProv.branch).toBe("main");
+    expect(tieProv.currentHeadBranch).toBe("feat/new-branch");
+    expect(tieProv.branchAttribution).toBe("git_reflog");
+    expect(tieProv.mismatchedWithHead).toBe(true);
+    expect(tieProv.checkoutTimestampMs).toBe(checkoutMs);
+
+    // Ordinary daemon diagnosis rejects the exact-tie log cleanly without polluting `feat/new-branch`!
+    const tieDiag = (await rpc(daemon, "unreal.diagnose", {
+      logPath: tieLog,
+      watchNext: false,
+    })) as {
+      ok: boolean;
+      status: string;
+      branch: string | null;
+      currentHeadBranch: string | null;
+      branchAttribution: string;
+      branchMismatched: boolean;
+      reason?: string;
+      ledgerResult: ProjectWatchRecordBuildResult | null;
+    };
+    expect(tieDiag.ok).toBe(false);
+    expect(tieDiag.status).toBe("unknown");
+    expect(tieDiag.branch).toBe("main");
+    expect(tieDiag.currentHeadBranch).toBe("feat/new-branch");
+    expect(tieDiag.branchAttribution).toBe("git_reflog");
+    expect(tieDiag.branchMismatched).toBe(true);
+    expect(tieDiag.reason).toBe("historical_branch_mismatch");
+    expect(tieDiag.ledgerResult?.accepted).toBe(false);
+    expect(tieDiag.ledgerResult?.reason).toBe("branch_mismatch");
+
+    const afterTie = (await rpc(daemon, "projectWatch.list", {})) as ProjectWatchListSnapshot;
+    expect(afterTie.projects.find((p) => p.projectId === projectId)?.targets["Server"]).toBeUndefined();
+
+    // 1b. Standard `projectId`-only RPC `projectWatch.recordBuild` (omitting `canonicalPath` AND `branch`)
+    //     with exact-tie `logTimestampMs === checkoutMs` MUST ALSO reject fail-closed!
+    const rpcIdOnlyTie = (await rpc(daemon, "projectWatch.recordBuild", {
+      projectId,
+      targetName: "Editor",
+      status: "failed",
+      logTimestampMs: checkoutMs,
+      logText: [
+        "Building OrionGameEditor...",
+        `${serverCpp}:88:4: error: use of undeclared identifier 'OldMainEditorErr'`,
+        "Result: Failed (OtherCompilationError)",
+        "",
+      ].join("\n"),
+    })) as ProjectWatchRecordBuildResult;
+    expect(rpcIdOnlyTie.accepted).toBe(false);
+    expect(rpcIdOnlyTie.reason).toBe("branch_mismatch");
+    expect(rpcIdOnlyTie.announcementAction).toBe("silent");
+
+    // 1c. Direct `ProjectWatchLedger.recordBuild` AND `checkBuildAcceptanceSync` by `projectId`
+    //     immediately after initial `selectProject` on a freshly checked-out git repo MUST ALSO
+    //     reject exact-tie `logTimestampMs === checkoutMs` without explicit branch proof!
+    const directLedger = new ProjectWatchLedger(join(rig.root, "direct-tie-ledger.json"));
+    const directSel = await directLedger.selectProject({
+      canonicalPath: projectDir,
+      branch: "feat/new-branch",
+    });
+    const directProjId = directSel.project?.projectId ?? "";
+    expect(directProjId).toBeTruthy();
+    expect(directSel.project?.branchSwitchedAtMs).toBe(checkoutMs);
+    expect(
+      directLedger.checkBuildAcceptanceSync({
+        projectId: directProjId,
+        targetName: "Server",
+        status: "failed",
+        logTimestampMs: checkoutMs,
+      }),
+    ).toMatchObject({ accepted: false, reason: "branch_mismatch" });
+    const directTieRec = await directLedger.recordBuild({
+      projectId: directProjId,
+      targetName: "Server",
+      status: "failed",
+      logTimestampMs: checkoutMs,
+    });
+    expect(directTieRec.accepted).toBe(false);
+    expect(directTieRec.reason).toBe("branch_mismatch");
+    expect(directLedger.getProject(directProjId)?.targets["Server"]).toBeUndefined();
+
+    // Same-ms `projectWatch.recordBuild` by `projectId` WITH explicit `Git Branch: feat/new-branch`
+    // header IS accepted cleanly!
+    const rpcIdOnlyProven = (await rpc(daemon, "projectWatch.recordBuild", {
+      projectId,
+      targetName: "Editor",
+      status: "succeeded",
+      logTimestampMs: checkoutMs,
+      logText: "Git Branch: feat/new-branch\nBuilding OrionGameEditor...\nResult: Succeeded\n",
+    })) as ProjectWatchRecordBuildResult;
+    expect(rpcIdOnlyProven.accepted).toBe(true);
+    expect(rpcIdOnlyProven.target?.branchAttribution).toBe("log_metadata");
+
+    // Strictly post-checkout `directLedger.recordBuild` by `projectId` (`checkoutMs + 1000`) IS accepted!
+    const directPostRec = await directLedger.recordBuild({
+      projectId: directProjId,
+      targetName: "Server",
+      status: "failed",
+      logTimestampMs: checkoutMs + 1_000,
+    });
+    expect(directPostRec.accepted).toBe(true);
+
+    // UniversalBuildWatcher.pollPinnedLog also refuses the exact-tie failure log!
+    const uni = new UniversalBuildWatcher({
+      projectWatchLedger: daemon.getProjectWatchLedger() ?? undefined,
+      allowedWorkspaces: [projectDir],
+    });
+    uni.pinJob({
+      id: "uni-tie-server",
+      label: "OrionGame",
+      kind: "unreal",
+      logFile: tieLog,
+      workspaceDir: projectDir,
+      targetName: "Server",
+    });
+    const uniTieRes = await uni.pollPinnedLog("uni-tie-server");
+    expect(uniTieRes.ignored).toBe(true);
+    expect(uniTieRes.reason).toBe("branch_mismatch");
+
+    // 2. Same-ms tie WITHOUT `.git/logs/HEAD` reflog (only `.git/HEAD` mtime === logMtimeMs):
+    //    MUST fail closed (`branch: null`, `historical_mismatch`, `mismatchedWithHead: true`)!
+    const noReflogDir = await makeTempDir("astra-audit4b-noreflog-");
+    await mkdir(join(noReflogDir, ".git", "refs", "heads", "feat"), { recursive: true });
+    await writeFile(
+      join(noReflogDir, ".git", "HEAD"),
+      "ref: refs/heads/feat/new-branch\n",
+      "utf8",
+    );
+    await writeFile(
+      join(noReflogDir, ".git", "refs", "heads", "feat", "new-branch"),
+      `${featSha}\n`,
+      "utf8",
+    );
+    await utimes(join(noReflogDir, ".git", "HEAD"), checkoutSec, checkoutSec);
+
+    const noReflogTie = resolveBuildLogBranchProvenance({
+      projectDir: noReflogDir,
+      logTimestampMs: checkoutMs,
+    });
+    expect(noReflogTie.branch).toBeNull();
+    expect(noReflogTie.currentHeadBranch).toBe("feat/new-branch");
+    expect(noReflogTie.branchAttribution).toBe("historical_mismatch");
+    expect(noReflogTie.mismatchedWithHead).toBe(true);
+
+    // 3. Sub-second identical timestamp tie (`logMtimeMs === headMtimeMs` at `checkoutSec + 0.45s`)
+    //    rejects tie, while `checkoutMs + 150` in the SAME second IS attributed properly!
+    const subSecDate = new Date(checkoutMs + 450);
+    await utimes(join(projectDir, ".git", "HEAD"), subSecDate, subSecDate);
+    const subSecActualMs = readGitHeadContextSync(projectDir).checkoutTimestampMs ?? checkoutMs + 450;
+    const subSecTie = resolveBuildLogBranchProvenance({
+      projectDir,
+      logTimestampMs: subSecActualMs,
+    });
+    expect(subSecTie.branch).toBe("main");
+    expect(subSecTie.mismatchedWithHead).toBe(true);
+
+    const subSecAfter = resolveBuildLogBranchProvenance({
+      projectDir,
+      logTimestampMs: subSecActualMs + 150,
+    });
+    expect(subSecAfter.branch).toBe("feat/new-branch");
+    expect(subSecAfter.branchAttribution).toBe("current_head");
+    expect(subSecAfter.mismatchedWithHead).toBe(false);
+
+    // Restore integer-second HEAD mtime for remaining assertions
+    await utimes(join(projectDir, ".git", "HEAD"), checkoutSec, checkoutSec);
+
+    // 4. Same-ms log explicitly carrying `Branch: feat/new-branch` OR unique `GitCommit: <featSha>`
+    //    proves it belongs to the new branch and IS attributed properly!
+    const sameMsBranchHeader = resolveBuildLogBranchProvenance({
+      projectDir,
+      logText: "Git Branch: feat/new-branch\nBuilding OrionGameServer...\nResult: Failed\n",
+      logTimestampMs: checkoutMs,
+    });
+    expect(sameMsBranchHeader.branch).toBe("feat/new-branch");
+    expect(sameMsBranchHeader.branchAttribution).toBe("log_metadata");
+    expect(sameMsBranchHeader.mismatchedWithHead).toBe(false);
+
+    const sameMsUniqueSha = resolveBuildLogBranchProvenance({
+      projectDir,
+      logText: `GitCommit: ${featSha}\nBuilding OrionGameServer...\nResult: Failed\n`,
+      logTimestampMs: checkoutMs,
+    });
+    expect(sameMsUniqueSha.branch).toBe("feat/new-branch");
+    expect(sameMsUniqueSha.commitSha).toBe(featSha);
+    expect(sameMsUniqueSha.branchAttribution).toBe("log_metadata");
+    expect(sameMsUniqueSha.mismatchedWithHead).toBe(false);
+
+    // Log carrying OLD commit SHA (`mainSha`) even with NEWER mtime is rejected as `main`!
+    const newerOldSha = resolveBuildLogBranchProvenance({
+      projectDir,
+      logText: `GitCommit: ${mainSha}\nBuilding OrionGameServer...\nResult: Failed\n`,
+      logTimestampMs: checkoutMs + 10_000,
+    });
+    expect(newerOldSha.branch).toBe("main");
+    expect(newerOldSha.mismatchedWithHead).toBe(true);
+
+    // 5. Same-commit `git checkout -b` (`oldSha === newSha === mainSha`): carrying the shared SHA
+    //    without a `Branch:` header MUST NOT bypass the identical-timestamp tie guard!
+    const sameCommitDir = await makeTempDir("astra-audit4b-same-sha-");
+    await mkdir(join(sameCommitDir, ".git", "refs", "heads", "feat"), { recursive: true });
+    await mkdir(join(sameCommitDir, ".git", "logs"), { recursive: true });
+    await writeFile(join(sameCommitDir, ".git", "HEAD"), "ref: refs/heads/feat/same-sha\n", "utf8");
+    await writeFile(join(sameCommitDir, ".git", "refs", "heads", "main"), `${mainSha}\n`, "utf8");
+    await writeFile(
+      join(sameCommitDir, ".git", "refs", "heads", "feat", "same-sha"),
+      `${mainSha}\n`,
+      "utf8",
+    );
+    await writeFile(
+      join(sameCommitDir, ".git", "logs", "HEAD"),
+      `${mainSha} ${mainSha} Dev <dev@local> ${checkoutSec} +0000\tcheckout: moving from main to feat/same-sha\n`,
+      "utf8",
+    );
+    await utimes(join(sameCommitDir, ".git", "HEAD"), checkoutSec, checkoutSec);
+    const sharedShaTie = resolveBuildLogBranchProvenance({
+      projectDir: sameCommitDir,
+      logText: `GitCommit: ${mainSha}\nBuilding OrionGameServer...\nResult: Failed\n`,
+      logTimestampMs: checkoutMs,
+    });
+    expect(sharedShaTie.branch).toBe("main");
+    expect(sharedShaTie.mismatchedWithHead).toBe(true);
+
+    // 6. Ledger-recorded `branchSwitchedAtMs` rejects exact-tie (`logTimestampMs === branchSwitchedAtMs`)
+    //    unattributed/current_head builds even without `.git/`!
+    const noGitDir = await makeTempDir("astra-audit4b-ledger-switch-");
+    const switchLedger = new ProjectWatchLedger(join(noGitDir, "ledger.json"));
+    const selSwitch = await switchLedger.selectProject({
+      canonicalPath: noGitDir,
+      branch: "main",
+    });
+    const switchProjectId = selSwitch.project?.projectId ?? "";
+    expect(switchProjectId).toBeTruthy();
+    const switchTs = 1_700_090_000_000;
+    await switchLedger.updateMemory({
+      projectId: switchProjectId,
+      branch: "feat/new-branch",
+      branchSwitchedAtMs: switchTs,
+    });
+    const ledgerTieReject = await switchLedger.recordBuild({
+      projectId: switchProjectId,
+      targetName: "Server",
+      status: "failed",
+      logTimestampMs: switchTs,
+      branch: "feat/new-branch",
+      branchAttribution: "current_head",
+    });
+    expect(ledgerTieReject.accepted).toBe(false);
+    expect(ledgerTieReject.reason).toBe("branch_mismatch");
+
+    // Strictly newer post-checkout build (`logMtimeMs > checkoutMs`) IS attributed cleanly!
+    const postCheckoutLog = join(logsDir, "UBT-Server-PostCheckout.log");
+    await writeFile(
+      postCheckoutLog,
+      [
+        "Building OrionGameServer...",
+        `${serverCpp}:112:3: error: use of undeclared identifier 'NewBranchError'`,
+        "Result: Failed (OtherCompilationError)",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    await utimes(postCheckoutLog, checkoutSec + 5, checkoutSec + 5);
+    const postDiag = (await rpc(daemon, "unreal.diagnose", {
+      logPath: postCheckoutLog,
+      watchNext: false,
+    })) as {
+      ok: boolean;
+      status: string;
+      branch: string | null;
+      branchAttribution: string;
+      branchMismatched: boolean;
+    };
+    expect(postDiag.ok).toBe(true);
+    expect(postDiag.status).toBe("red");
+    expect(postDiag.branch).toBe("feat/new-branch");
+    expect(postDiag.branchAttribution).toBe("current_head");
+    expect(postDiag.branchMismatched).toBe(false);
+  }, 60_000);
 });

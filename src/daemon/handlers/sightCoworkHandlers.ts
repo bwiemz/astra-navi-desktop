@@ -467,6 +467,15 @@ export function createSightCoworkHandlers(
           luma,
           app: typeof params["app"] === "string" ? params["app"] : "",
           title: typeof params["title"] === "string" ? params["title"] : "",
+          ...(typeof params["appName"] === "string" ? { appName: params["appName"] } : {}),
+          ...(typeof params["processName"] === "string"
+            ? { processName: params["processName"] }
+            : {}),
+          ...(typeof params["windowTitle"] === "string"
+            ? { windowTitle: params["windowTitle"] }
+            : {}),
+          ...(typeof params["windowId"] === "string" ? { windowId: params["windowId"] } : {}),
+          ...(typeof params["sourceApp"] === "string" ? { sourceApp: params["sourceApp"] } : {}),
           ...(params["isPrivate"] === true ? { isPrivate: true } : {}),
         };
         const controller = ensureConfiguredController(sight);
