@@ -878,7 +878,29 @@ export class UniversalBuildWatcher {
 
     const ledger = this.projectWatchLedger;
     const logTimestampMs = result.logTimestampMs ?? this.now().getTime();
-    const effectiveBranch = result.branch ?? job.branch;
+    let effectiveBranch = result.branch ?? job.branch;
+    let provenanceAttribution:
+      | ReturnType<typeof resolveBuildLogBranchProvenance>["branchAttribution"]
+      | undefined;
+    let historicalBranchMismatch = false;
+    if (!effectiveBranch && job.workspaceDir) {
+      const ledgerCheckoutTs = ledger?.getBranchCheckoutTimestampMs({
+        canonicalPath: job.workspaceDir,
+      });
+      const provenance = resolveBuildLogBranchProvenance({
+        projectDir: job.workspaceDir,
+        logText: result.output,
+        logTimestampMs,
+        explicitCommitSha: job.commitSha,
+        ...(ledgerCheckoutTs !== undefined ? { branchCheckoutTimestampMs: ledgerCheckoutTs } : {}),
+      });
+      if (provenance.mismatchedWithHead) {
+        return { ignored: true, reason: "branch_mismatch" };
+      }
+      if (provenance.branch) effectiveBranch = provenance.branch;
+      provenanceAttribution = provenance.branchAttribution;
+      historicalBranchMismatch = provenance.mismatchedWithHead;
+    }
     let holdQuiet = false;
     if (ledger && !ledger.isLocked() && job.workspaceDir) {
       const check = ledger.checkBuildAcceptanceSync({
@@ -889,6 +911,8 @@ export class UniversalBuildWatcher {
         ...(result.buildRevision !== undefined ? { buildRevision: result.buildRevision } : {}),
         logTimestampMs,
         ...(effectiveBranch !== undefined ? { branch: effectiveBranch } : {}),
+        ...(provenanceAttribution ? { branchAttribution: provenanceAttribution } : {}),
+        ...(historicalBranchMismatch ? { historicalBranchMismatch: true } : {}),
       });
       if (!check.accepted) {
         return { ignored: true, reason: check.reason ?? "ledger-rejected" };
@@ -902,6 +926,7 @@ export class UniversalBuildWatcher {
         logTimestampMs,
         ...(result.buildRevision !== undefined ? { buildRevision: result.buildRevision } : {}),
         ...(effectiveBranch !== undefined ? { branch: effectiveBranch } : {}),
+        ...(provenanceAttribution ? { branchAttribution: provenanceAttribution } : {}),
       },
     });
     if (runKey) {
@@ -951,12 +976,16 @@ export class UniversalBuildWatcher {
     let resolvedBranch = job.branch;
     let resolvedCommitSha = job.commitSha;
     if (job.workspaceDir) {
+      const ledgerCheckoutTs = ledger?.getBranchCheckoutTimestampMs({
+        canonicalPath: job.workspaceDir,
+      });
       const provenance = resolveBuildLogBranchProvenance({
         projectDir: job.workspaceDir,
         logText: tail,
         logTimestampMs: logMtimeMs,
         explicitBranch: job.branch,
         explicitCommitSha: job.commitSha,
+        ...(ledgerCheckoutTs !== undefined ? { branchCheckoutTimestampMs: ledgerCheckoutTs } : {}),
       });
       if (!job.branch && provenance.mismatchedWithHead) {
         return { ignored: true, reason: "branch_mismatch" };
@@ -1015,7 +1044,12 @@ export class UniversalBuildWatcher {
     opts?: {
       holdQuiet?: boolean;
       skipLedgerSync?: boolean;
-      syncLedger?: { logTimestampMs: number; buildRevision?: number; branch?: string };
+      syncLedger?: {
+        logTimestampMs: number;
+        buildRevision?: number;
+        branch?: string;
+        branchAttribution?: ReturnType<typeof resolveBuildLogBranchProvenance>["branchAttribution"];
+      };
     },
   ): { ignored: boolean; reason?: string; event?: BuildWatcherEvent } {
     const prev = job.lastStatus;
@@ -1125,6 +1159,9 @@ export class UniversalBuildWatcher {
                 : {}),
               logTimestampMs: opts?.syncLedger?.logTimestampMs ?? this.now().getTime(),
               ...(effectiveBranch ? { branch: effectiveBranch } : {}),
+              ...(opts?.syncLedger?.branchAttribution
+                ? { branchAttribution: opts.syncLedger.branchAttribution }
+                : {}),
               ...(job.commitSha ? { commitSha: job.commitSha } : {}),
               firstError: firstError
                 ? {

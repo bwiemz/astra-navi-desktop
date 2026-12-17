@@ -3,6 +3,7 @@ import type { Brain } from "../../core/brain.ts";
 import type { ConfigStore } from "../../core/config.ts";
 import type { CausalDryRunner } from "../../core/dryRun.ts";
 import type { EncryptedStore } from "../../core/encryptedStore.ts";
+import type { ErasureReceiptStore } from "../../core/erasureCascade.ts";
 import type { ExclusionPolicy } from "../../core/exclusionPolicy.ts";
 import type { GameWatch } from "../../core/gameWatch.ts";
 import {
@@ -10,6 +11,8 @@ import {
   type InterruptionTelemetryStore,
 } from "../../core/interruptionTelemetry.ts";
 import type { McpHub } from "../../core/mcpClient.ts";
+import type { MemoryStore } from "../../core/memory.ts";
+import type { MemoryOsStore } from "../../core/memoryOs.ts";
 import type { ResourceGovernor } from "../../core/resourceGovernor.ts";
 import type { ToolSequenceGuard } from "../../core/riskRules.ts";
 import type { DaemonRpcHandler } from "../ipcServer.ts";
@@ -45,6 +48,9 @@ export interface V5RuntimeWiringDeps {
   readonly getGameWatch: () => GameWatch | null;
   readonly getWorkspaceDir: () => string;
   readonly isLocked: () => boolean;
+  readonly getMemoryStore?: () => MemoryStore | null;
+  readonly getMemoryOs?: () => MemoryOsStore | null;
+  readonly getErasureReceiptStore?: () => ErasureReceiptStore | null;
 }
 
 export interface V5RuntimeHandlers {
@@ -80,6 +86,9 @@ export function createV5RuntimeHandlers(deps: V5RuntimeWiringDeps): V5RuntimeHan
     dataPath: deps.dataPath,
     getEncryptedStore: deps.getEncryptedStore,
     isLocked: deps.isLocked,
+    ...(deps.getMemoryStore ? { getMemoryStore: deps.getMemoryStore } : {}),
+    ...(deps.getMemoryOs ? { getMemoryOs: deps.getMemoryOs } : {}),
+    ...(deps.getErasureReceiptStore ? { getErasureReceiptStore: deps.getErasureReceiptStore } : {}),
   });
   const reachyMini = createReachyMiniHandlers({
     config: deps.config,

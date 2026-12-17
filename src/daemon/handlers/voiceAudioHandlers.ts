@@ -1,4 +1,5 @@
 import { join } from "node:path";
+import { performance } from "node:perf_hooks";
 import type { DesktopApp } from "../../core/apps.ts";
 import type { Brain } from "../../core/brain.ts";
 import type { BuildWatchSupervisor } from "../../core/buildWatchSupervisor.ts";
@@ -15,6 +16,11 @@ import type { GameWatch } from "../../core/gameWatch.ts";
 import type { MayDownloadHelper } from "../../core/helperModels.ts";
 import type { MissionInboxSource, MissionInboxStore } from "../../core/missionInbox.ts";
 import { modelsDir } from "../../core/paths.ts";
+import {
+  ReceiptBoundUtteranceBus,
+  registerFastVoiceVerifiedReceipts,
+  type UtteranceBusTelemetrySnapshot,
+} from "../../core/receiptUtteranceBus.ts";
 import type { StandingOrders } from "../../core/standingOrders.ts";
 import type { ResourceGovernor } from "../../core/resourceGovernor.ts";
 import type { Tier1SentinelPlane } from "../../core/sentinelPlane.ts";
@@ -94,6 +100,8 @@ export interface VoiceAudioController {
   interruptSpeaking(): void;
   beginClose(): { voiceClosed: Promise<void>; earsClosed: Promise<void> };
   getFastVoiceTelemetry(): readonly FastVoiceLatencyTelemetry[];
+  getUtteranceBus(): ReceiptBoundUtteranceBus;
+  getUtteranceBusTelemetry(): UtteranceBusTelemetrySnapshot;
   getVoiceMuteState(): { mic: boolean; voice: boolean };
   setVoiceMuteState(patch: { mic?: boolean; voice?: boolean }): { mic: boolean; voice: boolean };
   speak(request: SpeechRequest): Promise<Speech>;
@@ -152,6 +160,23 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
   let voiceGpuLastSeen = false;
   /** The built voice once it has built, so `usesGpu` reads its live state. */
   let builtVoice: DaemonVoice | null = null;
+  let utteranceBus: ReceiptBoundUtteranceBus | null = null;
+  let boundBusSentinel: Tier1SentinelPlane | null = null;
+  let daemonVoiceTurnSeq = 0;
+  let activeDaemonVoiceTurnId: string | null = null;
+
+  function getUtteranceBus(): ReceiptBoundUtteranceBus {
+    const sentinel = tier1Sentinel();
+    if (!utteranceBus || boundBusSentinel !== sentinel) {
+      utteranceBus?.dispose();
+      boundBusSentinel = sentinel;
+      utteranceBus = new ReceiptBoundUtteranceBus({
+        sentinelPlane: sentinel ?? undefined,
+        unreceiptedPolicy: "block",
+      });
+    }
+    return utteranceBus;
+  }
 
   function gpuBackendActive(built: DaemonVoice): { active: boolean; yielded: boolean } {
     const expressive = built.status().expressiveTts;
@@ -257,7 +282,12 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
     return deps.getResourceGovernor?.()?.tier1Sentinel ?? null;
   }
 
-  function interruptSpeaking(): void {
+  function interruptSpeaking(reason = "voice_interrupt"): void {
+    const turnId = activeDaemonVoiceTurnId;
+    activeDaemonVoiceTurnId = null;
+    if (turnId) {
+      getUtteranceBus().triggerBargeIn(turnId, reason);
+    }
     if (voice) {
       void voice.then((built) => built.interrupt()).catch(() => undefined);
     }
@@ -295,13 +325,48 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
       };
     }
     const built = await herVoice();
+    const trimmed = request.text.trim();
+    // Preserve DaemonVoice validation error codes for empty/whitespace or over-length payloads.
+    if (trimmed.length === 0 || request.text.length > 2_000) {
+      try {
+        const spoken = await built.speak(request);
+        noteVoiceOk(built);
+        return spoken;
+      } catch (error) {
+        noteVoiceError(error);
+        throw error;
+      }
+    }
+    const bus = getUtteranceBus();
+    const turnId = `daemon-voice-${++daemonVoiceTurnSeq}`;
+    const t0 = performance.now();
+    activeDaemonVoiceTurnId = turnId;
+    bus.beginTurn(turnId);
     try {
-      const spoken = await built.speak(request);
+      const decision = bus.emitChunk({
+        turnId,
+        text: request.text,
+        speechInputEndedAtMs: t0,
+        firstAudioOutAtMs: performance.now(),
+      });
+      if (!decision.emitted || !decision.text) {
+        return {
+          samples: new Float32Array(0),
+          sampleRate: 24_000,
+          voice: request.voice ?? deps.config.value.voice.name,
+        };
+      }
+      const spoken = await built.speak({ ...request, text: decision.text });
       noteVoiceOk(built);
       return spoken;
     } catch (error) {
       noteVoiceError(error);
       throw error;
+    } finally {
+      bus.finalizeTurn(turnId);
+      if (activeDaemonVoiceTurnId === turnId) {
+        activeDaemonVoiceTurnId = null;
+      }
     }
   }
 
@@ -329,7 +394,8 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
   ): Promise<FastVoiceCommandResult> {
     const effectiveDryRun =
       options.dryRun === true || deps.getBrain()?.isDryRunMode() === true;
-    return tryHandleFastVoiceCommand(utterance, {
+    const t0 = options.eosAtMs ?? performance.now();
+    const result = await tryHandleFastVoiceCommand(utterance, {
       eosAtMs: options.eosAtMs,
       source: options.source ?? "voice",
       dryRun: effectiveDryRun,
@@ -351,8 +417,12 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
       },
       stopSpeaking: () => {
         deps.onVoiceStopSpeaking?.();
-        interruptSpeaking();
-        tier1Sentinel()?.triggerReflexiveAbort("voice_stop", { scrubAudio: false });
+        const bus = getUtteranceBus();
+        bus.triggerBargeIn(activeDaemonVoiceTurnId ?? undefined, "voice_stop");
+        activeDaemonVoiceTurnId = null;
+        if (voice) {
+          void voice.then((built) => built.interrupt()).catch(() => undefined);
+        }
       },
       interruptTurn: () => {
         deps.getBrain()?.interrupt();
@@ -371,6 +441,36 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
         if (fastVoiceTelemetry.length > 200) fastVoiceTelemetry.shift();
       },
     });
+    if (result.matched && result.reply) {
+      const bus = getUtteranceBus();
+      const turnId = `daemon-fast-${++daemonVoiceTurnSeq}`;
+      bus.beginTurn(turnId);
+      registerFastVoiceVerifiedReceipts(bus, {
+        turnId,
+        sessionId: "daemon-fast-voice",
+        commandKind: result.commandKind,
+        utterance,
+        ok: result.ok,
+        dryRun: effectiveDryRun,
+        reply: result.reply,
+        verifiedOutcomes: result.whereWereWe?.verified,
+        undoReport: result.inboxResult?.undo ?? null,
+      });
+      const decision = bus.emitChunk({
+        turnId,
+        text: result.reply,
+        speechInputEndedAtMs: t0,
+        firstAudioOutAtMs: performance.now(),
+      });
+      bus.finalizeTurn(turnId);
+      if (!decision.emitted) {
+        return { ...result, reply: "" };
+      }
+      if (decision.text !== result.reply) {
+        return { ...result, reply: decision.text };
+      }
+    }
+    return result;
   }
 
   async function hearSpeech(pcm: Buffer, format: HeardAudioFormat): Promise<{ text: string }> {
@@ -494,6 +594,10 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
 
   function beginClose(): { voiceClosed: Promise<void>; earsClosed: Promise<void> } {
     voiceOpen = false;
+    activeDaemonVoiceTurnId = null;
+    utteranceBus?.dispose();
+    utteranceBus = null;
+    boundBusSentinel = null;
     const sentinel = tier1Sentinel();
     sentinel?.unregisterAbortHook("voice-audio-reflex");
     sentinel?.scrubAudioRingBuffer("daemon_close");
@@ -514,6 +618,7 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
   function buildRpcHandlers(): Record<string, DaemonRpcHandler> {
     return {
       "voice.status": () => voiceStatus(),
+      "voice.utteranceBus.status": () => getUtteranceBus().getTelemetry(),
       "voice.say": async (params, ctx) => {
         const unknown = Object.keys(params).filter((key) => !VOICE_SAY_PARAMS.includes(key));
         if (unknown.length > 0) {
@@ -629,15 +734,23 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
   return {
     open: () => {
       voiceOpen = true;
-      tier1Sentinel()?.registerAbortHook("voice-audio-reflex", () => {
+      tier1Sentinel()?.registerAbortHook("voice-audio-reflex", (reason) => {
         deps.onVoiceStopSpeaking?.();
         interruptSpeaking();
-        deps.getBrain()?.interrupt();
+        if (
+          reason !== "silence_voice" &&
+          reason !== "pointer_takeover_silence" &&
+          reason !== "user_barge_in_pause"
+        ) {
+          deps.getBrain()?.interrupt();
+        }
       });
     },
     interruptSpeaking,
     beginClose,
     getFastVoiceTelemetry: () => [...fastVoiceTelemetry],
+    getUtteranceBus,
+    getUtteranceBusTelemetry: () => getUtteranceBus().getTelemetry(),
     getVoiceMuteState: () => ({ ...voiceMuteState }),
     setVoiceMuteState,
     speak,

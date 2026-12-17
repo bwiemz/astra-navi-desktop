@@ -297,6 +297,11 @@ export interface VideoFrameInput {
   luma: Uint8Array;
   app: string;
   title: string;
+  appName?: string;
+  processName?: string;
+  windowTitle?: string;
+  windowId?: string;
+  sourceApp?: string;
   isPrivate?: boolean;
 }
 

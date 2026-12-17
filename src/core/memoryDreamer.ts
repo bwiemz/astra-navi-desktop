@@ -1585,13 +1585,42 @@ export async function runMemoryDreaming(deps: DreamingRunDeps): Promise<Dreaming
   };
 }
 
+/** Live constructor options for `MemoryDreamer` supporting dynamic getters when vault unlocks lazily. */
+export interface MemoryDreamerDeps
+  extends Omit<
+    DreamingRunDeps,
+    "window" | "memoryOs" | "dreaming3" | "immutableEvaluatorGate" | "openLoops"
+  > {
+  memoryOs?: MemoryOsStore | null | (() => MemoryOsStore | null);
+  dreaming3?: Dreaming3CompartmentManager | null | (() => Dreaming3CompartmentManager | null);
+  immutableEvaluatorGate?: ImmutableEvaluatorGate | null | (() => ImmutableEvaluatorGate | null);
+  openLoops?: OpenLoopTracker | null | (() => OpenLoopTracker | null);
+}
+
+export interface MemoryDreamerWiredDependencies {
+  readonly memoryStore: MemoryStore;
+  readonly db: HerStore | null;
+  readonly episodic: EpisodicGraph | null;
+  readonly recall: Recall | null;
+  readonly archive: ConversationArchive | null;
+  readonly openLoops: OpenLoopTracker | null;
+  readonly memoryOs: MemoryOsStore | null;
+  readonly dreaming3: Dreaming3CompartmentManager | null;
+  readonly immutableEvaluatorGate: ImmutableEvaluatorGate | null;
+  readonly hasSleepTimeDistiller: boolean;
+}
+
+function resolveMaybeGetter<T>(value: T | (() => T) | undefined): T | undefined {
+  return typeof value === "function" ? (value as () => T)() : value;
+}
+
 /** Stateful wrapper for scheduling / triggering idle overnight Dreaming passes cleanly. */
 export class MemoryDreamer {
-  private readonly deps: Omit<DreamingRunDeps, "window">;
+  private readonly deps: MemoryDreamerDeps;
   private readonly journal: DreamingJournal;
   private lastReport: DreamingReport | null = null;
 
-  constructor(deps: Omit<DreamingRunDeps, "window">) {
+  constructor(deps: MemoryDreamerDeps) {
     this.deps = deps;
     this.journal = deps.journal ?? new DreamingJournal(deps.db, { now: deps.now });
   }
@@ -1604,12 +1633,43 @@ export class MemoryDreamer {
     return this.journal;
   }
 
+  /** Resolves and returns all live wired dependencies for runtime diagnostics and audits. */
+  getWiredDependencies(): MemoryDreamerWiredDependencies {
+    return {
+      memoryStore: this.deps.memory,
+      db: this.deps.db ?? null,
+      episodic: this.deps.episodic ?? null,
+      recall: this.deps.recall ?? null,
+      archive: this.deps.archive ?? null,
+      openLoops: resolveMaybeGetter(this.deps.openLoops) ?? null,
+      memoryOs: resolveMaybeGetter(this.deps.memoryOs) ?? null,
+      dreaming3: resolveMaybeGetter(this.deps.dreaming3) ?? null,
+      immutableEvaluatorGate: resolveMaybeGetter(this.deps.immutableEvaluatorGate) ?? null,
+      hasSleepTimeDistiller: typeof this.deps.sleepTimeDistiller === "function",
+    };
+  }
+
   async dream(window: DreamingWindowState): Promise<DreamingReport> {
     // Set-aside notes past their keeping time are forgotten on every tick, whether or not the
     // pass itself may run: forgetting them is not dreaming work, and must not wait for it.
     await this.purgeExpiredSetAside();
+    const {
+      openLoops: rawOpenLoops,
+      memoryOs: rawMemoryOs,
+      dreaming3: rawDreaming3,
+      immutableEvaluatorGate: rawEvaluatorGate,
+      ...baseDeps
+    } = this.deps;
+    const openLoops = resolveMaybeGetter(rawOpenLoops) ?? undefined;
+    const memoryOs = resolveMaybeGetter(rawMemoryOs) ?? undefined;
+    const dreaming3 = resolveMaybeGetter(rawDreaming3) ?? null;
+    const immutableEvaluatorGate = resolveMaybeGetter(rawEvaluatorGate) ?? null;
     const report = await runMemoryDreaming({
-      ...this.deps,
+      ...baseDeps,
+      ...(openLoops ? { openLoops } : {}),
+      ...(memoryOs ? { memoryOs } : {}),
+      dreaming3,
+      immutableEvaluatorGate,
       journal: this.journal,
       window,
     });

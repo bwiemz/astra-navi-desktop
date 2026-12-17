@@ -1109,6 +1109,7 @@ export class MemoryStore {
   private edges: BiTemporalEdge[] = [];
   private writeChain: Promise<void> = Promise.resolve();
   private readonly listeners: (() => void)[] = [];
+  private readonly afterPersistListeners: (() => Promise<void> | void)[] = [];
   private loaded = false;
   private loadError: unknown = null;
 
@@ -1861,8 +1862,32 @@ export class MemoryStore {
   }
 
   /** Calls back whenever the memories change, so anything built from them can be refreshed. */
-  onChange(listener: () => void): void {
+  onChange(listener: () => void): () => void {
     this.listeners.push(listener);
+    return () => {
+      const idx = this.listeners.indexOf(listener);
+      if (idx >= 0) this.listeners.splice(idx, 1);
+    };
+  }
+
+  /**
+   * Registers an async/sync hook executed inside `persist()` right after primary storage
+   * finishes writing (used by production mirrors such as the 6-Tier encrypted Memory OS).
+   */
+  onAfterPersist(listener: () => Promise<void> | void): () => void {
+    this.afterPersistListeners.push(listener);
+    return () => {
+      const idx = this.afterPersistListeners.indexOf(listener);
+      if (idx >= 0) this.afterPersistListeners.splice(idx, 1);
+    };
+  }
+
+  /** Awaits all currently queued `persist()` writes and their `onAfterPersist` hooks. */
+  waitForWrites(): Promise<void> {
+    return this.writeChain.then(
+      () => undefined,
+      () => undefined,
+    );
   }
 
   async save(input: SaveInput): Promise<{ memory: Memory; merged: boolean }> {
@@ -4329,16 +4354,23 @@ export class MemoryStore {
         if (enc) {
           await enc.writeEncrypted(encName, payload);
           this.loaded = true;
-          return;
+        } else {
+          if (existsSync(this.encryptedFilePath())) {
+            throw new Error(
+              `Refusing to write MemoryStore while encrypted memory "${encName}" exists on disk without an EncryptedStore.`,
+            );
+          }
+          await mkdir(dirname(this.file), { recursive: true, mode: 0o700 });
+          await writeFileDurably(this.file, payload);
+          this.loaded = true;
         }
-        if (existsSync(this.encryptedFilePath())) {
-          throw new Error(
-            `Refusing to write MemoryStore while encrypted memory "${encName}" exists on disk without an EncryptedStore.`,
-          );
+        for (const hook of [...this.afterPersistListeners]) {
+          try {
+            await hook();
+          } catch {
+            // Secondary mirrors must never fail primary MemoryStore persistence.
+          }
         }
-        await mkdir(dirname(this.file), { recursive: true, mode: 0o700 });
-        await writeFileDurably(this.file, payload);
-        this.loaded = true;
       });
     for (const listener of this.listeners) listener();
     return this.writeChain;

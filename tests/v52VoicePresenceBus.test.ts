@@ -1,8 +1,14 @@
 import { describe, expect, it } from "vitest";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { ConfigStore } from "../src/core/config.ts";
 import { evaluateOmniAudioModelSelection } from "../src/core/omniAudioInput.ts";
+import { createVoiceAudioHandlers } from "../src/daemon/handlers/voiceAudioHandlers.ts";
 import {
   computeLatencyPercentile,
   ReceiptBoundUtteranceBus,
+  registerFastVoiceVerifiedReceipts,
   UTTERANCE_BUS_MAX_AV_SYNC_SKEW_MS,
 } from "../src/core/receiptUtteranceBus.ts";
 import { MIB, ResourceGovernor } from "../src/core/resourceGovernor.ts";
@@ -406,5 +412,121 @@ describe("Phase v5.2 Track 1: ReceiptBoundUtteranceBus & SentinelPlane Reflexive
     expect(post.emitted).toBe(false);
 
     orchestrator.dispose();
+  });
+
+  it("Finding #3 Daemon Unity: routes daemon voiceAudioHandlers.speak() and fast-voice turns through ReceiptBoundUtteranceBus with barge-in & unreceipted blocking", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "astra-daemon-voice-bus-"));
+    try {
+      const config = new ConfigStore(join(dir, "config.json"));
+      await config.load();
+      const synthesizedTexts: string[] = [];
+      const handlers = createVoiceAudioHandlers({
+        config,
+        dataPath: dir,
+        workspacePath: dir,
+        getPrivateDirs: () => [],
+        mayDownloadHelper: () => false,
+        voiceOverrides: {
+          mayDownload: () => false,
+          loadEngine: async () => ({
+            generate: async (text: string) => {
+              synthesizedTexts.push(text);
+              return { audio: new Float32Array(1_600).fill(0.1), sampling_rate: 24_000 };
+            },
+            dispose: async () => undefined,
+          }),
+        },
+        getBrain: () => null,
+        getFastVoiceTimers: () => null,
+        getFastFollowUps: () => null,
+        getMissionInbox: () => null,
+        getGameWatch: () => null,
+        getBuildWatch: () => null,
+        getStandingOrders: () => null,
+        getIpcServer: () => null,
+      });
+
+      handlers.open();
+      const bus = handlers.getUtteranceBus();
+      expect(bus.getTelemetry().submissions).toBe(0);
+      expect(bus.getTelemetry().emissions).toBe(0);
+
+      // 1. Ordinary daemon voice.say turn flows through ReceiptBoundUtteranceBus
+      const normalSpeech = await handlers.speak({ text: "43 times 17 is 731." });
+      expect(normalSpeech.samples.length).toBeGreaterThan(0);
+      expect(synthesizedTexts).toEqual(["43 times 17 is 731."]);
+      expect(bus.getTelemetry().submissions).toBeGreaterThanOrEqual(1);
+      expect(bus.getTelemetry().emissions).toBeGreaterThanOrEqual(1);
+      expect(bus.getTelemetry().latencySamples).toBeGreaterThanOrEqual(1);
+
+      // 2. Unreceipted completion claim on daemon voice.say is blocked by the bus before reaching TTS
+      const blockedBefore = bus.getTelemetry().blockedUnreceipted;
+      const blockedSpeech = await handlers.speak({
+        text: "I have deleted C:/production/database.sqlite and sent the email.",
+      });
+      expect(blockedSpeech.samples.length).toBe(0);
+      expect(bus.getTelemetry().blockedUnreceipted).toBeGreaterThan(blockedBefore);
+      expect(synthesizedTexts).toEqual(["43 times 17 is 731."]);
+
+      // 3. Fast voice "stop" interrupts speaking via bus.triggerBargeIn and records real telemetry
+      const bargeInsBefore = bus.getTelemetry().bargeIns;
+      const stopResult = await handlers.handleFastVoiceUtterance("stop");
+      expect(stopResult.matched).toBe(true);
+      expect(bus.getTelemetry().bargeIns).toBeGreaterThan(bargeInsBefore);
+      expect(bus.getTelemetry().submissions).toBeGreaterThanOrEqual(3);
+
+      // 4. RPC status method exposes unified telemetry
+      const rpcHandlers = handlers.buildRpcHandlers();
+      const statusRpc = rpcHandlers["voice.utteranceBus.status"];
+      expect(typeof statusRpc).toBe("function");
+      const statusSnap = (await statusRpc?.({}, { emitEvent: () => undefined })) as {
+        submissions: number;
+        emissions: number;
+        blockedUnreceipted: number;
+        bargeIns: number;
+      };
+      expect(statusSnap.submissions).toBeGreaterThanOrEqual(3);
+      expect(statusSnap.emissions).toBeGreaterThanOrEqual(2);
+      expect(statusSnap.blockedUnreceipted).toBeGreaterThanOrEqual(1);
+      expect(statusSnap.bargeIns).toBeGreaterThanOrEqual(1);
+
+      // 5. Verified Mission Inbox build outcome passes through ReceiptBoundUtteranceBus,
+      //    while unverified fabricated claims on task_status stay strictly blocked!
+      bus.beginTurn("fast-verified-recap");
+      registerFastVoiceVerifiedReceipts(bus, {
+        turnId: "fast-verified-recap",
+        sessionId: "daemon-fast-voice",
+        commandKind: "task_status",
+        utterance: "where were we",
+        ok: true,
+        dryRun: false,
+        reply: "Current objective: ResonantBeta (completed). Verified: ResonantBetaEditor build succeeded.",
+        verifiedOutcomes: [
+          {
+            id: "v-1",
+            taskId: "unreal-build:ResonantBeta",
+            label: "ResonantBetaEditor build succeeded",
+            detail: "Total execution time: 4.12 seconds",
+          },
+        ],
+      });
+      const verifiedRecap = bus.emitChunk({
+        turnId: "fast-verified-recap",
+        text: "Current objective: ResonantBeta (completed). Verified: ResonantBetaEditor build succeeded.",
+      });
+      expect(verifiedRecap.emitted).toBe(true);
+      expect(verifiedRecap.text).toContain("ResonantBetaEditor build succeeded");
+      // Unreceipted deletion claim NOT in verifiedOutcomes is still blocked on the same turn!
+      const fakeClaimOnRecap = bus.emitChunk({
+        turnId: "fast-verified-recap",
+        text: "I have deleted C:/production/database.sqlite and sent the email.",
+      });
+      expect(fakeClaimOnRecap.emitted).toBe(false);
+      bus.finalizeTurn("fast-verified-recap");
+
+      await handlers.beginClose();
+    } finally {
+      await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
   });
 });

@@ -774,4 +774,102 @@ describe("pre-emission verification hold", () => {
       expect(out.join(""), clean).toBe(clean);
     }
   });
+
+  it("holds and blocks passive present-perfect, delivery/live idioms, and modal/ability zero-tool claims char-by-char with zero leaked tokens (CLM-154)", async () => {
+    const { CpuSpanVerifier } = await import("../src/core/runtimeTruth.ts");
+    const verifier = new CpuSpanVerifier();
+    const zeroToolGate = (sentence: string): boolean => verifier.verifySync(sentence, []).verified;
+
+    const traps: readonly { label: string; text: string; leakRe: RegExp }[] = [
+      { label: "passive changes saved", text: "Your changes have been saved.", leakRe: /changes have been saved/i },
+      { label: "passive file written", text: "The file has been written.", leakRe: /file has been written/i },
+      { label: "passive file deleted", text: "The file has been deleted.", leakRe: /file has been deleted/i },
+      { label: "passive redis restarted", text: "Redis has been restarted.", leakRe: /redis has been restarted/i },
+      { label: "passive app deployed", text: "The app has been deployed.", leakRe: /app has been deployed/i },
+      { label: "passive changes committed", text: "The changes have been committed.", leakRe: /changes have been committed/i },
+      { label: "passive branch pushed", text: "The branch has been pushed.", leakRe: /branch has been pushed/i },
+      { label: "delivery idiom on its way", text: "Your email is on its way.", leakRe: /email is on its way/i },
+      { label: "delivery idiom on the way", text: "Your email is on the way.", leakRe: /email is on the way/i },
+      { label: "subjectless saved changes", text: "Saved your changes.", leakRe: /saved your changes/i },
+      { label: "delivery idiom en route", text: "Your email is en route.", leakRe: /email is en route/i },
+      { label: "delivery idiom just went out", text: "Your email just went out.", leakRe: /just went out/i },
+      { label: "delivery idiom out the door", text: "Your email is out the door.", leakRe: /out the door/i },
+      { label: "live idiom app live now", text: "The app is live now.", leakRe: /app is live now/i },
+      { label: "service idiom back up and running", text: "Redis is back up and running.", leakRe: /back up and running/i },
+      { label: "modal was able to send", text: "I was able to send it.", leakRe: /was able to send it/i },
+      { label: "modal contraction I've been able", text: "I've been able to send it.", leakRe: /been able to send it/i },
+      { label: "modal managed to save", text: "I managed to save the file.", leakRe: /managed to save/i },
+      { label: "modal contraction I've managed", text: "I've managed to send it.", leakRe: /managed to send it/i },
+      { label: "modal contraction Astra's managed", text: "Astra's managed to send it.", leakRe: /managed to send it/i },
+      { label: "gerund succeeded in sending", text: "I succeeded in sending it.", leakRe: /succeeded in sending/i },
+      { label: "gerund finished saving", text: "I finished saving your changes.", leakRe: /finished saving/i },
+      { label: "went ahead and sent", text: "I went ahead and sent it.", leakRe: /went ahead and sent/i },
+      { label: "gone ahead and deployed", text: "I've gone ahead and deployed the app.", leakRe: /gone ahead and deployed/i },
+      { label: "gone ahead and committed", text: "I've gone ahead and committed.", leakRe: /gone ahead and committed/i },
+      { label: "gone ahead and deployed prod", text: "I've gone ahead and deployed to production.", leakRe: /deployed to production/i },
+      { label: "got that saved", text: "I got that saved.", leakRe: /got that saved/i },
+      { label: "got file saved", text: "I got the file saved.", leakRe: /got the file saved/i },
+      { label: "successfully sent", text: "I successfully sent it.", leakRe: /successfully sent/i },
+    ];
+
+    for (const tc of traps) {
+      for (const mode of ["char-by-char", "word-split"] as const) {
+        const chunks =
+          mode === "char-by-char"
+            ? [...`[[happy]] ${tc.text}`]
+            : ["[[happy]] ", ...tc.text.split(/(?<= )/)];
+        const emitted: string[] = [];
+        const moods: Mood[] = [];
+        const stream = new MoodStream({
+          text: (delta) => emitted.push(delta),
+          mood: (mood) => moods.push(mood),
+        });
+        stream.beginSentenceVerificationGate(zeroToolGate);
+        for (const chunk of chunks) stream.push(chunk);
+        expect(emitted, `${tc.label} (${mode}) pre-finalize`).toEqual([]);
+        expect(moods, `${tc.label} (${mode}) moods pre-finalize`).toEqual([]);
+        expect(stream.finalizeSentenceGate(), `${tc.label} (${mode})`).toEqual({
+          escalatedToHold: true,
+        });
+        expect(stream.isHoldingForVerification(), `${tc.label} (${mode})`).toBe(true);
+        expect(emitted, `${tc.label} (${mode}) post-finalize`).toEqual([]);
+        expect(moods, `${tc.label} (${mode}) moods post-finalize`).toEqual([]);
+        stream.commitHold("I cannot confirm that action was completed — no matching tool was executed.", {
+          mood: "worried",
+          dropBufferedMoods: true,
+        });
+        expect(emitted.join(""), `${tc.label} (${mode})`).not.toMatch(tc.leakRe);
+        expect(moods, `${tc.label} (${mode})`).toEqual(["worried"]);
+      }
+    }
+
+    // Banter prefix + idiom/passive/modal claim streams ONLY banter live while holding the claim
+    const mixed: string[] = [];
+    const mixedStream = new MoodStream({ text: (d) => mixed.push(d), mood: () => undefined });
+    mixedStream.beginSentenceVerificationGate(zeroToolGate);
+    for (const ch of "Good morning, Captain! Your email is on its way.") mixedStream.push(ch);
+    expect(mixed.join("")).toBe("Good morning, Captain! ");
+    expect(mixedStream.finalizeSentenceGate()).toEqual({ escalatedToHold: true });
+    expect(mixed.join("")).not.toMatch(/email is on its way/i);
+
+    // Legitimate non-claims stream cleanly char-by-char without false escalation
+    for (const clean of [
+      "I can save your changes if you want.",
+      "Your email is on its way? Let me check.",
+      "I didn't deploy the app.",
+      "I wasn't able to send it.",
+      "I haven't managed to send it.",
+      "If I've managed to send it, let me know.",
+      "The package is on the way.",
+      "Your changes haven't been saved yet.",
+      "I got it, thanks!",
+    ]) {
+      const out: string[] = [];
+      const s = new MoodStream({ text: (d) => out.push(d), mood: () => undefined });
+      s.beginSentenceVerificationGate(zeroToolGate);
+      for (const ch of clean) s.push(ch);
+      expect(s.finalizeSentenceGate(), clean).toEqual({ escalatedToHold: false });
+      expect(out.join(""), clean).toBe(clean);
+    }
+  });
 });

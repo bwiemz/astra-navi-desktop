@@ -1462,6 +1462,149 @@ describe("Area C Runtime Integration — Live Streaming Voice Cascade, Omni Ear,
     }
   });
 
+  it("Finding #3 Live Integration: routes spoken 'what is 43 times 17' (= 731), ordinary Brain replies, unreceipted claim blocking, and barge-in through ReceiptBoundUtteranceBus", async () => {
+    const config = makeConfigStore(
+      {
+        voice: {
+          ...ConfigSchema.parse({}).voice,
+          needsName: false,
+          alwaysListening: false,
+          speak: "always",
+        },
+      },
+      { talkerReasoner: true },
+    );
+
+    const voiceEvents: VoiceEvent[] = [];
+    const spokenTexts: string[] = [];
+    const delegations: TalkerAutoDelegationSnapshot[] = [];
+    const brainSent: string[] = [];
+
+    const controller = createVoiceController({
+      config,
+      mainWindow: () => null,
+      brain: () =>
+        ({
+          send: (text: string) => {
+            brainSent.push(text);
+            return true;
+          },
+        }) as unknown as ReturnType<Parameters<typeof createVoiceController>[0]["brain"]>,
+      sendToWindow: (_ch, ev) => voiceEvents.push(ev as VoiceEvent),
+      interruptBrain: () => undefined,
+      rebuildTrayMenu: () => undefined,
+      createBackendOverride: () => makeMockVoiceBackend(spokenTexts),
+      resourceGovernor: () => makeGovernor(32, 24),
+      talkerReasonerConfig: () => ({ enabled: true, totalVramGb: 32 }),
+      onTalkerAutoDelegation: (snap) => delegations.push(snap),
+    });
+
+    try {
+      await controller.createVoice();
+      const listener = controller.listener() as unknown as {
+        warm: () => Promise<void>;
+        options: {
+          onSpeechStart: () => void;
+          onUtterance: (text: string) => void;
+        };
+      };
+      listener.warm = async () => undefined;
+      controller.setListening(true);
+      await vi.waitFor(() => expect(controller.listening()).toBe(true));
+
+      // 1. Exact Audit Finding #3 repro: "what is 43 times 17" -> 731 via TalkerReasoner + ReceiptBoundUtteranceBus!
+      listener.options.onUtterance("what is 43 times 17");
+      await vi.waitFor(() => expect(delegations).toHaveLength(1));
+      await vi.waitFor(() => expect(spokenTexts.join(" ")).toContain("731"));
+
+      const calcDel = delegations[0];
+      expect(calcDel).toBeDefined();
+      if (!calcDel) throw new Error("expected 43 * 17 delegation");
+      expect(calcDel.toolName).toBe("calculate");
+      expect(calcDel.outcome.result).toBe(731);
+      expect(calcDel.verifiedAgainstLedger).toBe(true);
+
+      // Shared ReceiptBoundUtteranceBus MUST record verified receipt + submissions >= 1 + emissions >= 1 + real latency!
+      const bus = controller.getUtteranceBus();
+      expect(bus).toBe(controller.talkerReasoner()?.utteranceBus);
+      const turnReceipts = bus.getReceipts(calcDel.turnId).filter((r) => r.outcome === "verified");
+      expect(turnReceipts.length).toBeGreaterThanOrEqual(1);
+
+      const telemetryAfterCalc = controller.getUtteranceBusTelemetry();
+      expect(telemetryAfterCalc.submissions).toBeGreaterThanOrEqual(1);
+      expect(telemetryAfterCalc.emissions).toBeGreaterThanOrEqual(1);
+      expect(telemetryAfterCalc.metrics.totalChunksSubmitted).toBeGreaterThanOrEqual(1);
+      expect(telemetryAfterCalc.metrics.totalChunksEmitted).toBeGreaterThanOrEqual(1);
+      expect(telemetryAfterCalc.latencySamples).toBeGreaterThanOrEqual(1);
+      expect(telemetryAfterCalc.p50Ms).not.toBeNull();
+      expect(Number.isFinite(telemetryAfterCalc.p50Ms)).toBe(true);
+      expect(telemetryAfterCalc.p50Ms ?? -1).toBeGreaterThanOrEqual(0);
+      expect(controller.talkerReasonerStatus().utteranceBus.emissions).toBeGreaterThanOrEqual(1);
+
+      // 2. Unreceipted fake completion claim on the SAME VoiceController path is blocked BEFORE reaching speaker!
+      const spokenCountBeforeFake = spokenTexts.length;
+      const blockedBefore = controller.getUtteranceBusTelemetry().blockedUnreceipted;
+      controller.onBrainEvent({ type: "status", state: "thinking", spoken: true, initiated: false });
+      // Split across multiple deltas to prove streaming fragmentation cannot bypass receipt checking!
+      controller.onBrainEvent({ type: "text", delta: "I " });
+      controller.onBrainEvent({ type: "text", delta: "deleted production.db " });
+      controller.onBrainEvent({ type: "text", delta: "and sent the email to Bob." });
+      controller.onBrainEvent({ type: "status", state: "idle" });
+      await new Promise((r) => setTimeout(r, 40));
+
+      expect(spokenTexts.length).toBe(spokenCountBeforeFake);
+      expect(spokenTexts.join(" ")).not.toMatch(/deleted production\.db|sent the email/i);
+      expect(controller.getUtteranceBusTelemetry().blockedUnreceipted).toBeGreaterThan(blockedBefore);
+
+      // 3. Verified Brain tool-receipts event unlocks matching completion speech through the bus!
+      const receipts = buildToolReceiptsFromCalls([
+        {
+          tool: "write_file",
+          input: JSON.stringify({ path: "notes.md" }),
+          outcome: "done",
+          result: "Wrote notes.md successfully.",
+          asked: false,
+          ms: 4,
+        },
+      ]);
+      const emissionsBeforeVerified = controller.getUtteranceBusTelemetry().emissions;
+      controller.onBrainEvent({ type: "status", state: "thinking", spoken: true, initiated: false });
+      controller.onBrainEvent({ type: "tool-receipts", receipts });
+      controller.onBrainEvent({ type: "text", delta: "I saved notes.md for you." });
+      controller.onBrainEvent({ type: "status", state: "idle" });
+      await vi.waitFor(() => expect(spokenTexts.join(" ")).toContain("notes.md"));
+      expect(controller.getUtteranceBusTelemetry().emissions).toBeGreaterThan(emissionsBeforeVerified);
+
+      // 4. Barge-in during active speech triggers bus.triggerBargeIn, scrubs PCM ring, and increments telemetry!
+      const bargeInsBefore = controller.getUtteranceBusTelemetry().bargeIns;
+      controller.onBrainEvent({ type: "status", state: "thinking", spoken: true, initiated: false });
+      controller.onBrainEvent({
+        type: "text",
+        delta: "Reading a long status update across all workspace services. ",
+      });
+      controller.setSpeakerPlaying(true);
+      // Ingest non-zero PCM into SentinelPlane audio ring before barge-in
+      bus.sentinel.ingestAudioFrame(new Uint8Array(2_048).fill(0x42));
+      expect(bus.sentinel.audioRingBuffer.countNonZeroBytes()).toBeGreaterThan(0);
+
+      listener.options.onSpeechStart();
+      expect(controller.getUtteranceBusTelemetry().bargeIns).toBe(bargeInsBefore + 1);
+      expect(controller.getUtteranceBusTelemetry().bargeInSuccesses).toBeGreaterThanOrEqual(1);
+      expect(bus.sentinel.audioRingBuffer.countNonZeroBytes()).toBe(0);
+
+      // 5. "Stop talking and keep going" (silence_voice) also routes into bus.triggerBargeIn!
+      const bargeInsAfterInterrupt = controller.getUtteranceBusTelemetry().bargeIns;
+      controller.onBrainEvent({ type: "status", state: "thinking", spoken: true, initiated: false });
+      controller.setSpeakerPlaying(true);
+      listener.options.onUtterance("Stop talking and keep going");
+      await vi.waitFor(() =>
+        expect(controller.getUtteranceBusTelemetry().bargeIns).toBe(bargeInsAfterInterrupt + 1),
+      );
+    } finally {
+      await controller.dispose();
+    }
+  });
+
   it("P1-4: desktop Settings loopback Audio2Face-3D & GestureLSM endpoints activate real 'loopback-neural' inference in Stage, increment framesProcessed, and render live status in Settings UI", async () => {
     // 0. Fail-closed loopback validation in both SettingsPatchSchema and ConfigSchema
     expect(

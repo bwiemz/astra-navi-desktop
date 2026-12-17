@@ -1,5 +1,6 @@
 import { readdir } from "node:fs/promises";
 import { join } from "node:path";
+import { performance } from "node:perf_hooks";
 import { app, type BaseWindow } from "electron";
 import type { DesktopApp } from "../core/apps.ts";
 import type { Brain } from "../core/brain.ts";
@@ -56,6 +57,12 @@ import type { MissionInboxActResult } from "../shared/missionInbox.ts";
 import { modelsDir, resolveBundledRoot, voiceEnvPython, workspaceDir } from "../core/paths.ts";
 import { TOOLS, toolVerdict } from "../core/permissions.ts";
 import { ANSWER_WINDOW_MS, type PracticeAction, type PracticeRuns } from "../core/practiceRun.ts";
+import {
+  buildToolExecutionReceiptFromVerified,
+  ReceiptBoundUtteranceBus,
+  registerFastVoiceVerifiedReceipts,
+  type UtteranceBusTelemetrySnapshot,
+} from "../core/receiptUtteranceBus.ts";
 import { GIB, type ResourceGovernor } from "../core/resourceGovernor.ts";
 import { withoutSecrets } from "../core/secrets.ts";
 import { classifyError, isOfflineRefusal, type ErrorClass } from "../core/selfRepair/signature.ts";
@@ -127,8 +134,8 @@ import { ReadBackMemory, readBackAsk } from "../core/voice/readBack.ts";
 import { SelfEchoDetector } from "../core/voice/selfEcho.ts";
 import { correctTranscript, type VocabularyEntry } from "../core/vocabulary.ts";
 import { echoWords, SelfEcho, START_GRACE_MS } from "../core/voice/selfEchoWords.ts";
-import { Speaker } from "../core/voice/speaker.ts";
-import { writtenOutLineFor } from "../core/voice/speechText.ts";
+import { Speaker, ThinkBlockStripper } from "../core/voice/speaker.ts";
+import { SentenceSplitter, writtenOutLineFor } from "../core/voice/speechText.ts";
 import {
   inferSpeculativeReadOnlyKind,
   SpeculativeReadOnlyPrefetcher,
@@ -1091,6 +1098,8 @@ export interface VoiceControllerDeps {
   controlSeparation?: ControlSeparationController | (() => ControlSeparationController | null);
   /** Optional observer invoked whenever a spoken control command dispatches via `ControlSeparationController`. */
   onControlCommandReceipt?: (receipt: ControlDispatchReceipt) => void;
+  /** Optional shared `ReceiptBoundUtteranceBus` gating every spoken output & barge-in (auto-created if omitted). */
+  utteranceBus?: ReceiptBoundUtteranceBus;
   /**
    * A voice or listening error that may mean the part is broken: a hint for her self-repair. It
    * carries the kind only, never the error's words; an error that is not breakage sends none.
@@ -1134,7 +1143,13 @@ export interface VoiceController {
   setExplicitPushToTalk(active: boolean): void;
   /** Live `V-4b` Expressive GPU TTS status when `ExpressiveGpuTtsBackend` is active, else `null`. */
   expressiveTtsStatus(): ExpressiveGpuTtsStatus | null;
-  stopSpeaking(options?: { preserveActiveTurn?: boolean }): void;
+  stopSpeaking(options?: { preserveActiveTurn?: boolean; bargeInReason?: string }): void;
+  /** Shared `ReceiptBoundUtteranceBus` gating all spoken output and reflexive barge-in. */
+  getUtteranceBus(): ReceiptBoundUtteranceBus;
+  /** Alias for `getUtteranceBus()`. */
+  utteranceBus(): ReceiptBoundUtteranceBus;
+  /** Live `ReceiptBoundUtteranceBus` telemetry (`submissions`, `emissions`, `blockedUnreceipted`, `bargeIns`, `latencyMs`). */
+  getUtteranceBusTelemetry(): UtteranceBusTelemetrySnapshot;
   /**
    * Speaks a practice's fixed line, made by code, never the brain. A line naming a file found in
    * his folder (`outsideText`) is marked as outside text; muted, locked, or set never to speak,
@@ -1216,6 +1231,7 @@ export interface VoiceController {
     eligibility: TalkerReasonerEligibility;
     lastBackchannel: TalkerBackchannelSnapshot | null;
     lastDelegation: TalkerAutoDelegationSnapshot | null;
+    utteranceBus: UtteranceBusTelemetrySnapshot;
   };
   /** Latest opt-in Omni Audio Ear live routing snapshot (secret-scrubbed, zero raw PCM). */
   lastOmniEarStatus(): OmniEarRoutingSnapshot | null;
@@ -1369,6 +1385,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   warmFastVoiceEarcons();
   const nowDate = deps.now ?? (() => new Date());
   const nowMs = (): number => nowDate().getTime();
+  const busNowMs = (): number => (deps.now ? deps.now().getTime() : performance.now());
   const readBack = deps.readBack ?? new ReadBackMemory({ now: nowMs });
   const selfEcho = deps.selfEcho ?? new SelfEcho({ now: nowMs });
   // Read at each utterance, so a word he just taught applies to the next one.
@@ -1383,6 +1400,71 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     (typeof deps.resourceGovernor === "function"
       ? deps.resourceGovernor()
       : deps.resourceGovernor) ?? null;
+  const ownsUtteranceBus = !deps.utteranceBus;
+  const utteranceBus =
+    deps.utteranceBus ??
+    new ReceiptBoundUtteranceBus({
+      sentinelPlane: resolveResourceGovernor()?.tier1Sentinel,
+      unreceiptedPolicy: "block",
+      nowMs: busNowMs,
+    });
+  const createBusSentenceSplitter = (): SentenceSplitter =>
+    new SentenceSplitter({ firstClauseFlush: false, preserveProsodyTags: true });
+  const busThinkStripper = new ThinkBlockStripper();
+  let busSentenceSplitter = createBusSentenceSplitter();
+  let activeVoiceBusTurnId: string | null = null;
+  let voiceBusTurnSeq = 0;
+  let lastSpeechInputEndedAtMs: number | null = null;
+  let activeTurnSpeechInputEndedAtMs: number | null = null;
+
+  const nextVoiceBusTurnId = (): string => `voice-bus-turn-${++voiceBusTurnSeq}`;
+
+  const ensureActiveVoiceBusTurn = (): string => {
+    if (activeVoiceBusTurnId) return activeVoiceBusTurnId;
+    if (activeTalkerTurnId) {
+      activeVoiceBusTurnId = activeTalkerTurnId;
+      return activeVoiceBusTurnId;
+    }
+    const turnId = nextVoiceBusTurnId();
+    activeVoiceBusTurnId = turnId;
+    utteranceBus.beginTurn(turnId);
+    return turnId;
+  };
+
+  const emitGatedReplySentence = (sentence: string): void => {
+    const clean = sentence.trim();
+    if (!clean || !speakThisReply || !speaker) return;
+    const turnId = ensureActiveVoiceBusTurn();
+    const speechEndedAt = activeTurnSpeechInputEndedAtMs ?? busNowMs();
+    const decision = utteranceBus.emitChunk({
+      turnId,
+      text: clean,
+      speechInputEndedAtMs: speechEndedAt,
+      firstAudioOutAtMs: busNowMs(),
+    });
+    if (decision.emitted && decision.text) {
+      speaker.push(`${decision.text}\n`);
+    }
+  };
+
+  const flushBusPendingReplyText = (): void => {
+    const tail = busThinkStripper.flush();
+    if (tail) {
+      speaker?.noteReplyText(tail);
+      for (const sentence of busSentenceSplitter.push(tail)) {
+        emitGatedReplySentence(sentence);
+      }
+    }
+    for (const sentence of busSentenceSplitter.flush()) {
+      emitGatedReplySentence(sentence);
+    }
+    busSentenceSplitter = createBusSentenceSplitter();
+  };
+
+  const resetBusTextBuffers = (): void => {
+    busThinkStripper.reset();
+    busSentenceSplitter = createBusSentenceSplitter();
+  };
   const resolveCoResidentBrainParamsB = (): number | undefined => {
     const explicit = deps.getCoResidentBrainParamsB?.();
     if (typeof explicit === "number" && Number.isFinite(explicit) && explicit > 0) return explicit;
@@ -1505,6 +1587,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       activeTalkerReasoner = new TalkerReasonerOrchestrator({
         eligibility: options,
         sentinelPlane: resolveResourceGovernor()?.tier1Sentinel,
+        utteranceBus,
         executor:
           deps.talkerReasonerExecutor ??
           createProductionTalkerReasonerExecutor({
@@ -1711,8 +1794,20 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     sendVoice({ type: "stop" });
   }
 
-  function stopSpeaking(options: { preserveActiveTurn?: boolean } = {}): void {
+  function stopSpeaking(options: {
+    preserveActiveTurn?: boolean;
+    bargeInReason?: string;
+    suppressBargeIn?: boolean;
+  } = {}): void {
+    const wasSpeakingOrActiveTurn =
+      speakerPlaying ||
+      bargeIn.speaking ||
+      (speakThisReply && speaker !== null && !speaker.quiet) ||
+      activeFillerEndMs > nowMs() ||
+      activeVoiceBusTurnId !== null ||
+      activeTalkerTurnId !== null;
     cancelCalledTimer();
+    resetBusTextBuffers();
     // Also for the rest of this reply: text still arriving after a stop must stay unspoken.
     speakThisReply = false;
     trackTts = false;
@@ -1720,6 +1815,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     listener?.setGuarded(false);
     // Paused speech goes too; a reply left with words unsaid is reported as not read aloud.
     speaker?.discardRest();
+    let busBargedIn = false;
     if (!options.preserveActiveTurn) {
       if (activeReplyAbort && !activeReplyAbort.signal.aborted) {
         activeReplyAbort.abort();
@@ -1728,9 +1824,37 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       activePrefetcher?.abortAll();
       activeStreamingCascade?.cancelActiveReply();
       if (activeTalkerTurnId && activeTalkerReasoner) {
-        activeTalkerReasoner.bargeIn(activeTalkerTurnId);
+        if (!options.suppressBargeIn) {
+          activeTalkerReasoner.bargeIn(
+            activeTalkerTurnId,
+            options.bargeInReason ?? "user_barge_in",
+          );
+          busBargedIn = true;
+        } else {
+          activeTalkerReasoner.completeTurn(activeTalkerTurnId);
+        }
+        if (activeVoiceBusTurnId === activeTalkerTurnId) {
+          activeVoiceBusTurnId = null;
+        }
         activeTalkerTurnId = null;
       }
+    }
+    if (
+      !busBargedIn &&
+      !options.suppressBargeIn &&
+      (options.bargeInReason !== undefined ||
+        (!options.preserveActiveTurn && wasSpeakingOrActiveTurn))
+    ) {
+      const targetTurnId = activeVoiceBusTurnId ?? activeTalkerTurnId ?? undefined;
+      utteranceBus.triggerBargeIn(targetTurnId, options.bargeInReason ?? "user_barge_in");
+      if (!options.preserveActiveTurn) {
+        activeVoiceBusTurnId = null;
+        activeTurnSpeechInputEndedAtMs = null;
+      }
+    } else if (!options.preserveActiveTurn && activeVoiceBusTurnId) {
+      utteranceBus.finalizeTurn(activeVoiceBusTurnId);
+      activeVoiceBusTurnId = null;
+      activeTurnSpeechInputEndedAtMs = null;
     }
     silenceNow();
   }
@@ -2160,6 +2284,17 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       }
       deps.interruptBrain();
     }
+    const targetTurnId = activeVoiceBusTurnId ?? activeTalkerTurnId ?? undefined;
+    const pausedForWords = speaker?.paused === true;
+    utteranceBus.triggerBargeIn(
+      targetTurnId,
+      deps.holdBrain ? "user_barge_in_pause" : "user_barge_in",
+      pausedForWords ? { preserveTurnForPause: true } : undefined,
+    );
+    if (!pausedForWords) {
+      activeVoiceBusTurnId = null;
+      activeTurnSpeechInputEndedAtMs = null;
+    }
     silenceNow();
   }
 
@@ -2573,7 +2708,9 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     // For a silence-voice directive ("don't stop everything, just quiet down", "stop talking and
     // keep going"), preserve the active turn signal so the held work continues quietly.
     if (speaker?.paused) {
-      stopSpeaking(isActiveSilenceCommand ? { preserveActiveTurn: true } : undefined);
+      stopSpeaking(
+        isActiveSilenceCommand ? { preserveActiveTurn: true } : { suppressBargeIn: true },
+      );
     }
 
     // Snapshot VAD-trimmed utterance PCM before any await of this turn's own, so a subsequent
@@ -2583,6 +2720,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     deps.hearing?.begin(speechEndAt !== undefined ? { speechEndAt } : {});
     deps.hearing?.mark("transcript", Date.now());
     const capturedPcm = takeUtteranceTonePcm();
+    const utteranceEndedAtMs = busNowMs();
+    lastSpeechInputEndedAtMs = utteranceEndedAtMs;
 
     // O-3a: Do NOT intercept "show me how to ..." before Brain — let Brain answer directly.
     // Only route step navigation commands when an explicit GuidedCoach session is already active.
@@ -2739,7 +2878,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       const sep = resolveControlSeparation();
       if (controlCmd.kind === "silence_voice") {
         const receipt = await sep.silenceVoice(controlCmd.matchedPhrase);
-        stopSpeaking({ preserveActiveTurn: true });
+        stopSpeaking({ preserveActiveTurn: true, bargeInReason: "silence_voice" });
         lastControlReceiptState = receipt;
         deps.onControlCommandReceipt?.(receipt);
         // Her work goes on, quietly: his words release a hold on it.
@@ -2767,7 +2906,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
             stopHands: async () => (await deps.holdHands?.(true)) === true,
           });
           if (controlCmd.alsoSilenceVoice) {
-            stopSpeaking({ preserveActiveTurn: true });
+            stopSpeaking({ preserveActiveTurn: true, bargeInReason: "pointer_takeover_silence" });
           }
           lastControlReceiptState = receipt;
           deps.onControlCommandReceipt?.(receipt);
@@ -2798,7 +2937,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
           } else {
             const receipt = await sep.cancelTask(controlCmd.matchedPhrase);
             deps.interruptBrain();
-            stopSpeaking();
+            stopSpeaking({ bargeInReason: "cancel_task" });
             const inbox = resolveMissionInbox();
             if (inbox) {
               await inbox.act({ action: "stop" }, { source: "voice" }).catch(() => undefined);
@@ -2888,7 +3027,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
           deps.rebuildTrayMenu();
         },
         stopSpeaking: () => {
-          stopSpeaking();
+          stopSpeaking({ bargeInReason: "voice_stop" });
         },
         interruptTurn: () => {
           // Held work always stops: what it holds is his to end, question or lock or not.
@@ -2942,8 +3081,33 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
           });
         },
         speakShortPhrase: (reply) => {
-          if (!canSpeakFastReply || voiceMuted) return;
-          speaker?.say(reply);
+          if (!canSpeakFastReply || voiceMuted || !speaker) return;
+          const fastTurnId = nextVoiceBusTurnId();
+          utteranceBus.beginTurn(fastTurnId);
+          const verifiedOutcomes =
+            actingFast.kind === "task_status"
+              ? resolveMissionInbox()?.whereWereWe().verified
+              : undefined;
+          registerFastVoiceVerifiedReceipts(utteranceBus, {
+            turnId: fastTurnId,
+            sessionId: "desktop-voice-fast",
+            commandKind: actingFast.kind,
+            utterance: said,
+            ok: true,
+            dryRun: isDryRun,
+            reply,
+            verifiedOutcomes,
+          });
+          const decision = utteranceBus.emitChunk({
+            turnId: fastTurnId,
+            text: reply,
+            speechInputEndedAtMs: utteranceEndedAtMs,
+            firstAudioOutAtMs: busNowMs(),
+          });
+          if (decision.emitted && decision.text) {
+            speaker.say(decision.text);
+          }
+          utteranceBus.finalizeTurn(fastTurnId);
         },
         ...(deps.fastVoice?.onTelemetry ? { onTelemetry: deps.fastVoice.onTelemetry } : {}),
       });
@@ -3113,6 +3277,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       }
       const turnId = `voice-turn-${++talkerTurnSeq}`;
       activeTalkerTurnId = turnId;
+      activeVoiceBusTurnId = turnId;
+      activeTurnSpeechInputEndedAtMs = utteranceEndedAtMs;
       const started = talkerState.orchestrator.beginTurn({
         turnId,
         ...(autoIntent ? { backchannelText: autoIntent.backchannelText } : {}),
@@ -3154,6 +3320,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
             talkerState.orchestrator.completeTurn(turnId);
             activeTalkerTurnId = null;
           }
+          if (activeVoiceBusTurnId === turnId) activeVoiceBusTurnId = null;
+          activeTurnSpeechInputEndedAtMs = null;
           scrubAudioBuffer(capturedPcm);
           // Next's route contract (8B-1): dealt with here, so the hold is released as answered.
           deps.hearing?.setRoute("fast");
@@ -3163,14 +3331,25 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         const formattedReply = formatVerifiedDelegatedReply(autoIntent, outcome);
         if (formattedReply && outcome.executed && outcome.outcome === "ok") {
           const verifiedReply = talkerState.orchestrator.verifySpokenReply(turnId, formattedReply);
-          const replyText = verifiedReply.replyText;
+          const claimedReceiptIds = outcome.outcomeRecord?.receipt
+            ? [outcome.outcomeRecord.receipt]
+            : undefined;
+          const busDecision = talkerState.orchestrator.emitSpokenChunk({
+            turnId,
+            text: verifiedReply.replyText,
+            ...(claimedReceiptIds ? { claimedReceiptIds } : {}),
+            speechInputEndedAtMs: utteranceEndedAtMs,
+            firstAudioOutAtMs: busNowMs(),
+          });
+          const replyText = busDecision.emitted ? busDecision.text : "";
           lastTalkerAutoDelegation = {
             turnId,
             toolName: autoIntent.toolName,
             input: { ...autoIntent.input },
             outcome,
             replyText,
-            verifiedAgainstLedger: !verifiedReply.guarded,
+            verifiedAgainstLedger:
+              !verifiedReply.guarded && !busDecision.guarded && busDecision.emitted,
             atMs: nowMs(),
           };
           deps.onTalkerAutoDelegation?.(lastTalkerAutoDelegation);
@@ -3181,7 +3360,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
             policy !== "never" &&
             !(callHushingSignalState.active && !explicitPushToTalk) &&
             (voiceBackend?.modelsMissing?.().length ?? 0) === 0;
-          if (canSpeakDelegated && speaker) {
+          if (canSpeakDelegated && speaker && busDecision.emitted && replyText) {
             speakThisReply = true;
             trackTts = true;
             deps.hearing?.arm();
@@ -3191,6 +3370,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
             talkerState.orchestrator.completeTurn(turnId);
             activeTalkerTurnId = null;
           }
+          if (activeVoiceBusTurnId === turnId) activeVoiceBusTurnId = null;
+          activeTurnSpeechInputEndedAtMs = null;
           scrubAudioBuffer(capturedPcm);
           deps.hearing?.setRoute("fast");
           answeredWithoutBrain(said, hereRelease);
@@ -3364,7 +3545,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     if (!on) {
       listener.reset();
       clearUtterancePcm();
-      stopSpeaking();
+      stopSpeaking({ suppressBargeIn: true });
       noWordsComing();
       sendVoice({ type: "state", state: "off" });
       if (deps.config.value.voice.speak === "never") {
@@ -3827,7 +4008,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       applyListening(false);
       pausedForRebuild = byRepair;
     }
-    stopSpeaking();
+    stopSpeaking({ suppressBargeIn: true });
     rebuildingVoice = true;
     try {
       await listener?.dispose();
@@ -3861,13 +4042,24 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       deps.rebuildTrayMenu();
       // Let the new voice introduce itself, so it can be judged by ear straight away.
       if (speaker?.canSpeak) {
-        speaker.say(
-          voiceSampleFor(
-            deps.config.value.language,
-            deps.config.value.character.userAddress,
-            deps.config.value.character.displayName,
-          ),
+        const sampleTurnId = nextVoiceBusTurnId();
+        const t0 = busNowMs();
+        utteranceBus.beginTurn(sampleTurnId);
+        const sampleText = voiceSampleFor(
+          deps.config.value.language,
+          deps.config.value.character.userAddress,
+          deps.config.value.character.displayName,
         );
+        const decision = utteranceBus.emitChunk({
+          turnId: sampleTurnId,
+          text: sampleText,
+          speechInputEndedAtMs: t0,
+          firstAudioOutAtMs: busNowMs(),
+        });
+        if (decision.emitted && decision.text) {
+          speaker.say(decision.text);
+        }
+        utteranceBus.finalizeTurn(sampleTurnId);
       }
     })().catch((error: unknown) => console.error(error));
   }
@@ -3960,6 +4152,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       if (refForAec3) scrubAudioBuffer(refForAec3);
     }
     const copy = mic16k.slice();
+    utteranceBus.sentinel.ingestAudioFrame(copy);
     utterancePcmChunks.push(copy);
     utterancePcmSamples += copy.length;
     while (utterancePcmSamples > MAX_TONE_PCM_SAMPLES && utterancePcmChunks.length > 1) {
@@ -4057,6 +4250,21 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
           // A new reply replaces whatever she was still saying. Before it is named: a discard
           // here names the reply it drops.
           stopSpeaking({ preserveActiveTurn: true });
+          if (activeTalkerTurnId) {
+            activeVoiceBusTurnId = activeTalkerTurnId;
+          } else {
+            if (activeVoiceBusTurnId) {
+              utteranceBus.finalizeTurn(activeVoiceBusTurnId);
+            }
+            activeVoiceBusTurnId = nextVoiceBusTurnId();
+            utteranceBus.beginTurn(activeVoiceBusTurnId);
+          }
+          const tNow = busNowMs();
+          activeTurnSpeechInputEndedAtMs =
+            lastSpeechInputEndedAtMs !== null && tNow - lastSpeechInputEndedAtMs <= 15_000
+              ? lastSpeechInputEndedAtMs
+              : tNow;
+          lastSpeechInputEndedAtMs = null;
           const policy = deps.config.value.voice.speak;
           const hushedProactive = callHushingSignalState.active && event.initiated;
           // When she speaks first, she says it aloud if a voice conversation is going on,
@@ -4094,16 +4302,44 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
           cancelVoicedActivityFiller();
           pendingPermissionIds.clear();
           activeReplyAbort = null;
+          if (speakThisReply) {
+            flushBusPendingReplyText();
+            speaker?.end();
+          } else {
+            resetBusTextBuffers();
+          }
+          speakThisReply = false;
           if (activeTalkerTurnId) {
             activeTalkerReasoner?.completeTurn(activeTalkerTurnId);
+            if (activeVoiceBusTurnId === activeTalkerTurnId) {
+              activeVoiceBusTurnId = null;
+            }
             activeTalkerTurnId = null;
           }
-          if (speakThisReply) speaker?.end();
           speaker?.endReply();
+          if (activeVoiceBusTurnId) {
+            utteranceBus.finalizeTurn(activeVoiceBusTurnId);
+            activeVoiceBusTurnId = null;
+          }
+          activeTurnSpeechInputEndedAtMs = null;
           // After she spoke first, speech in the room is not a reply to her until her name is said.
           if (!replyWasInitiated) conversationOpenUntil = Date.now() + CONVERSATION_WINDOW_MS;
         }
         break;
+      case "tool-receipts": {
+        const turnId = ensureActiveVoiceBusTurn();
+        for (const verified of event.receipts) {
+          utteranceBus.registerReceipt(
+            buildToolExecutionReceiptFromVerified({
+              turnId,
+              sessionId: "desktop-voice",
+              verified,
+              recordedAtMs: busNowMs(),
+            }),
+          );
+        }
+        break;
+      }
       case "permission":
         deps.hearing?.waited();
         pendingPermissionIds.add(event.request.id);
@@ -4121,7 +4357,15 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
               ? voiceBackend.activeStreamingProfile()
               : currentStreamingTtsTier().selected.id;
           const safeDelta = sanitizeStreamingTtsDelta(event.delta, activeTier);
-          if (safeDelta) speaker?.push(safeDelta);
+          if (safeDelta) {
+            const visible = busThinkStripper.push(safeDelta);
+            if (visible) {
+              speaker?.noteReplyText(visible);
+              for (const sentence of busSentenceSplitter.push(visible)) {
+                emitGatedReplySentence(sentence);
+              }
+            }
+          }
         }
         readBack.noteText(event.delta);
         break;
@@ -4129,6 +4373,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         // Every segment ends with one, and its text is complete: its last sentence is spoken
         // now, not left waiting for idle. It counts as unspoken only when text remained.
         if (speakThisReply) {
+          flushBusPendingReplyText();
           // A reply that was only a block says so on its own speech, before `end()` flushes it,
           // in her language and voice, as her voice sample is.
           if (speaker?.writtenLineDue()) {
@@ -4141,6 +4386,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
             );
           }
           speaker?.end();
+        } else {
+          resetBusTextBuffers();
         }
         speaker?.endReply();
         readBack.endReply();
@@ -4163,6 +4410,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         // A tool is about to run: flush spoken prefix, and arm the `>= 650 ms` grace timer so
         // fast tools stay silent while long tool waits emit a character-matched voiced filler.
         if (speakThisReply) {
+          flushBusPendingReplyText();
           speaker?.end();
           if (!speakerPlaying && speaker?.quiet) {
             scheduleVoicedActivityFiller();
@@ -4191,7 +4439,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   }
 
   function beginShutdown(): void {
-    stopSpeaking();
+    stopSpeaking({ suppressBargeIn: true });
     listening = false;
   }
 
@@ -4207,7 +4455,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
 
   async function yieldForGame(): Promise<void> {
     gameModeActive = true;
-    stopSpeaking();
+    stopSpeaking({ suppressBargeIn: true });
     if (voiceBackend instanceof Qwen3StreamingTtsBackend) {
       await voiceBackend.yieldGpu();
     } else if (typeof voiceBackend?.yieldForGame === "function") {
@@ -4238,6 +4486,11 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     activeTalkerReasoner?.dispose();
     activeTalkerReasoner = null;
     activeTalkerTurnId = null;
+    activeVoiceBusTurnId = null;
+    activeTurnSpeechInputEndedAtMs = null;
+    if (ownsUtteranceBus) {
+      utteranceBus.dispose();
+    }
     activeReplyAbort?.abort();
     activeReplyAbort = null;
     selfEchoDetector.reset();
@@ -4445,6 +4698,9 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     stopSpeaking,
     sayPracticeLine,
     notePracticePayload,
+    getUtteranceBus: () => utteranceBus,
+    utteranceBus: () => utteranceBus,
+    getUtteranceBusTelemetry: () => utteranceBus.getTelemetry(),
     controlSeparation: () => resolveControlSeparation(),
     lastControlReceipt: () => lastControlReceiptState,
     sendVoice,
@@ -4487,6 +4743,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         eligibility: evaluateTalkerReasonerEligibility(options),
         lastBackchannel: lastTalkerBackchannel ? { ...lastTalkerBackchannel } : null,
         lastDelegation: lastTalkerAutoDelegation ? { ...lastTalkerAutoDelegation } : null,
+        utteranceBus: utteranceBus.getTelemetry(),
       };
     },
     lastOmniEarStatus: () => (lastOmniEarSnapshot ? { ...lastOmniEarSnapshot } : null),

@@ -257,6 +257,8 @@ export class Speaker {
   private marked = false;
   /** What the reply has said so far, to tell whether it holds a fenced block. */
   private replyText = "";
+  /** True when the caller feeds raw visible text via `noteReplyText` (e.g. pre-split utterance bus). */
+  private replyTextNoted = false;
   private prosodyOverride: ProsodyHints = {};
   private activeUtterance: PlaybackTimelineEntry | null = null;
   private playbackTimeline: PlaybackTimelineEntry[] = [];
@@ -328,8 +330,16 @@ export class Speaker {
     this.markId = reply;
     this.marked = false;
     this.replyText = "";
+    this.replyTextNoted = false;
     this.replyEnded = false;
     this.cutShort = false;
+  }
+
+  /** Records raw visible reply text (including fenced code blocks) when a caller pre-splits sentences. */
+  noteReplyText(rawVisible: string): void {
+    if (!rawVisible || this.currentReply === null) return;
+    this.replyTextNoted = true;
+    this.replyText += rawVisible;
   }
 
   /** The brain's reply is complete: no more of its text will come. */
@@ -376,7 +386,7 @@ export class Speaker {
   push(delta: string): void {
     const cleanDelta = this.thinkStripper.push(delta);
     if (!cleanDelta) return;
-    if (this.currentReply !== null) this.replyText += cleanDelta;
+    if (this.currentReply !== null && !this.replyTextNoted) this.replyText += cleanDelta;
     if (this.dualSegmenter && this.options.dualLanguage?.enabled) {
       const pairs = this.dualSegmenter.push(cleanDelta);
       this.enqueueDualPairs(pairs, false);

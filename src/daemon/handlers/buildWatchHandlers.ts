@@ -8,6 +8,7 @@ import type { ProactiveTuningEngine } from "../../core/proactiveTuning.ts";
 import {
   normalizeBuildNotificationOutcome,
   ProjectWatchLedger,
+  resolveBuildLogBranchProvenance,
   type BuildNotificationDeliveryRecord,
   type BuildNotificationDeliveryStatus,
   type BuildNotificationDispatcher,
@@ -674,7 +675,13 @@ export function createBuildWatchHandlers(deps: BuildWatchHandlersDeps): BuildWat
 
     "projectWatch.recordBuild": async (params) => {
       const activeLedger = ensureLedger();
+      if (!activeLedger.isLocked()) {
+        await activeLedger.ensureLoaded();
+      }
+      const projectIdParam = parseOptionalString(params["projectId"]);
       const canonicalPath = parseOptionalString(params["canonicalPath"]);
+      const existingProject = projectIdParam ? activeLedger.getProject(projectIdParam) : null;
+      const effectiveCanonicalPath = canonicalPath ?? existingProject?.canonicalPath;
       const rawLogText = parseOptionalString(params["logText"]);
       const boundedLogText =
         rawLogText && rawLogText.length > MAX_RPC_LOG_TEXT_CHARS
@@ -684,7 +691,7 @@ export function createBuildWatchHandlers(deps: BuildWatchHandlersDeps): BuildWat
         boundedLogText && boundedLogText.trim().length > 0
           ? parseUnrealBuildLog(
               boundedLogText,
-              canonicalPath ? { projectDir: canonicalPath } : undefined,
+              effectiveCanonicalPath ? { projectDir: effectiveCanonicalPath } : undefined,
             )
           : null;
 
@@ -712,10 +719,36 @@ export function createBuildWatchHandlers(deps: BuildWatchHandlersDeps): BuildWat
         };
       }
 
+      const explicitBranchParam =
+        params["branch"] !== undefined ? (parseOptionalString(params["branch"]) ?? "") : undefined;
+      const explicitCommitParam =
+        params["commitSha"] !== undefined
+          ? (parseOptionalString(params["commitSha"]) ?? "")
+          : undefined;
+      const logTimestampMsParam = parseOptionalFiniteInt(params["logTimestampMs"]);
+      const provenance =
+        explicitBranchParam === undefined && effectiveCanonicalPath
+          ? resolveBuildLogBranchProvenance({
+              projectDir: effectiveCanonicalPath,
+              logText: boundedLogText,
+              logTimestampMs: logTimestampMsParam ?? Date.now(),
+              explicitCommitSha: explicitCommitParam || undefined,
+              branchCheckoutTimestampMs: activeLedger.getBranchCheckoutTimestampMs({
+                ...(projectIdParam ? { projectId: projectIdParam } : {}),
+                canonicalPath: effectiveCanonicalPath,
+              }),
+            })
+          : null;
+
+      const resolvedBranchParam =
+        explicitBranchParam !== undefined ? explicitBranchParam : (provenance?.branch ?? undefined);
+      const resolvedCommitParam =
+        explicitCommitParam !== undefined
+          ? explicitCommitParam
+          : (provenance?.commitSha ?? undefined);
+
       const res = await activeLedger.recordBuild({
-        ...(parseOptionalString(params["projectId"])
-          ? { projectId: parseOptionalString(params["projectId"]) }
-          : {}),
+        ...(projectIdParam ? { projectId: projectIdParam } : {}),
         ...(canonicalPath ? { canonicalPath } : {}),
         ...(parseOptionalString(params["displayName"])
           ? { displayName: parseOptionalString(params["displayName"]) }
@@ -725,15 +758,11 @@ export function createBuildWatchHandlers(deps: BuildWatchHandlersDeps): BuildWat
         ...(parseOptionalFiniteInt(params["buildRevision"]) !== undefined
           ? { buildRevision: parseOptionalFiniteInt(params["buildRevision"]) }
           : {}),
-        ...(parseOptionalFiniteInt(params["logTimestampMs"]) !== undefined
-          ? { logTimestampMs: parseOptionalFiniteInt(params["logTimestampMs"]) }
-          : {}),
-        ...(params["branch"] !== undefined
-          ? { branch: parseOptionalString(params["branch"]) ?? "" }
-          : {}),
-        ...(params["commitSha"] !== undefined
-          ? { commitSha: parseOptionalString(params["commitSha"]) ?? "" }
-          : {}),
+        ...(logTimestampMsParam !== undefined ? { logTimestampMs: logTimestampMsParam } : {}),
+        ...(resolvedBranchParam !== undefined ? { branch: resolvedBranchParam } : {}),
+        ...(resolvedCommitParam !== undefined ? { commitSha: resolvedCommitParam } : {}),
+        ...(provenance ? { branchAttribution: provenance.branchAttribution } : {}),
+        ...(provenance?.mismatchedWithHead ? { historicalBranchMismatch: true } : {}),
         ...(firstError !== undefined ? { firstError } : {}),
         ...(parseOptionalString(params["outcome"])
           ? { outcome: parseOptionalString(params["outcome"]) }
