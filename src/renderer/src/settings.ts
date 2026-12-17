@@ -82,6 +82,7 @@ import { showSystem, wireSystem } from "./settings/system.ts";
 import { mountUpdatesDiagnosticsPanel } from "./settings/updatesDiagnosticsPanel.ts";
 import { mountBetaReportDrawer } from "./settings/betaReportDrawer.ts";
 import { mountMemoryOsPrivacyPanel } from "./settings/memoryOsPrivacyPanel.ts";
+import { mountComputeSentinelPanel } from "./settings/computeSentinelPanel.ts";
 import {
   showTacticalOfficer,
   showTacticalOfficerStatus,
@@ -789,6 +790,7 @@ wireSystem(show, save);
 mountUpdatesDiagnosticsPanel(bridge, { autoLoad: true });
 mountBetaReportDrawer(bridge);
 mountMemoryOsPrivacyPanel(bridge, { autoLoad: true });
+mountComputeSentinelPanel(bridge, { autoLoad: true });
 wireTacticalOfficer(show, save);
 bridge.onWebcamStatus?.(showWebcamStatus);
 bridge.onPerchStatus?.(showPerchStatus);

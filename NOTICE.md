@@ -35,6 +35,23 @@ The assistant runs on the user's computer using open-weight models downloaded fr
 | Describing pictures | Florence-2 base (ONNX build by onnx-community) & Qwen3.5 `mmproj` | MIT / Apache-2.0 |
 | Screen OCR (setup)  | PaddleOCR v4 ONNX detection & recognition weights          | Apache-2.0      |
 
+## Optional Bring-Your-Own (BYO) Third-Party Weights & Sidecars (Disabled by Default)
+
+Default **Astra Navi Desktop** installations remain **100% Apache-2.0 / MIT / BSD-3-Clause** (plus `OFL-1.1` bundled typography and the default bundled character asset license above). The following optional third-party runtimes and model weights are **never bundled or enabled by default**, require explicit user opt-in and license consent in **Settings → Compute & Sentinel**, and run only when supplied or connected by the user:
+
+### Optional BYO `NVIDIA Open Model License` (`Audio2Face-3D-v3.0`)
+- **NVIDIA Audio2Face-3D** (`NVIDIA/Audio2Face-3D`): SDK code is licensed under **MIT**; training scripts are licensed under **Apache-2.0**; pre-trained `Audio2Face-3D-v3.0` facial animation weights are licensed under the **NVIDIA Open Model License** (`NVIDIA-Open-Model-License`). Used strictly as an opt-in BYO local/LAN sidecar driving VRM 1.0 ARKit 52 blendshapes after explicit user license consent.
+
+### Optional BYO `CC-BY-4.0` Weights (`Kyutai Unmute/Moshi`, `WeSpeaker` / `pyannote`)
+- **Kyutai Unmute / Moshi (`kyutai-labs/moshi`, `kyutai-labs/unmute`)**: Rust `moshi-server` (`candle`) runtime code is licensed under **Apache-2.0** / **MIT**; Kyutai Unmute/Moshi STT and TTS model weights are licensed under **Creative Commons Attribution 4.0 International (`CC-BY-4.0`)** (Attribution: Kyutai Labs). Strictly opt-in on **Linux / WSL2 only** after explicit `CC-BY-4.0` consent; always decoupled so Astra's `llama-server` Thinker preserves GBNF tool calls, OWASP MCP10, and *WhisperInject* taint isolation.
+- **Speaker Diarization / Embeddings (`WeSpeaker` / `pyannote` optional BYO weights)**: Where users opt into community speaker-embedding weights distributed under **`CC-BY-4.0`**, attribution is owed to the respective upstream model authors under `CC-BY-4.0`. Non-commercial (`CC-BY-NC-*`) and share-alike (`CC-BY-SA-*`) weights remain permanently hard-blocked.
+
+### Optional Cross-OS Zero-VRAM NPU Sentinel Sidecars (Opt-In Signed Downloads, `0 MB` Installer Bloat)
+- **ONNX Runtime GenAI** (`v0.20+`, **MIT**) — optional signed sidecar for Windows ARM64 QNN / DirectML NPU and macOS Apple Neural Engine.
+- **OpenVINO GenAI** (`2026.x`, **Apache-2.0**) — optional signed sidecar for Windows/Linux x64 Intel Core Ultra NPU.
+- **LiteRT-LM** (**Apache-2.0**) — optional signed edge/cross-platform sidecar.
+- **Mainline `llama.cpp` CPU Ternary (`TQ1_0` / `TQ2_0`)** (**MIT**) — universal `--n-gpu-layers 0` CPU fallback with zero second fork required.
+
 ## Commercial & Redistributed Software Licenses & Protocol Specifications
 
 All direct production npm packages, native helpers, and optional runtimes redistributed or invoked by **Astra Navi Desktop** use permissive open-source licenses or open technical standards compatible with commercial distribution (`npm notice`, `OFL-1.1` font attribution):

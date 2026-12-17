@@ -1,23 +1,31 @@
 import { execFile } from "node:child_process";
-import { createReadStream, existsSync } from "node:fs";
+import { createReadStream, existsSync, openSync, readSync, closeSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { withoutSecrets } from "./secrets.ts";
 import { buildLlamaServerEnv } from "./visionSidecar.ts";
 import { nvidiaSmiProgram } from "./windowsPrograms.ts";
 
 /**
- * Blackwell SM120 `NVFP4` / `MXFP4` GPU Detection & Runtime Capability Gate (`Phase v5.0`).
+ * Blackwell SM120 `NVFP4` / `MXFP4` GPU Detection, ELF/PTX `sm_120a` Inspection &
+ * Statistical Promotion Gate (`Phase v5.0` + `Phase v6.2`).
  *
- * Enforces Roadmap v5's hardware + statistical promotion kill-criterion:
+ * Enforces Roadmap v5/v6 hardware + statistical promotion kill-criterion:
  * - Detects NVIDIA GPU compute capability (`compute_cap >= 12.0` -> SM120+ Blackwell).
- * - Probes live `llama-server` and its companion `libggml-cuda` / `libggml-base` libraries
- *   for compiled `NVFP4` / `MXFP4` / `BLACKWELL_NATIVE_FP4` kernel support.
- * - Strictly HOLDS `Q4_K_M` as the default quantization profile unless ALL of:
+ * - Inspects `GGML_BACKEND_DL=ON` CUDA backend plugins (`cuda_v13/libggml-cuda.so` / `.dll`)
+ *   for valid ELF/PE binary headers, `.nv_fatbin` device code, compiled `sm_120a` cubin slices
+ *   (via `cuobjdump --list-elf` when installed plus streaming binary marker scan), and
+ *   compiled `NVFP4` / `MXFP4` / `BLACKWELL_NATIVE_FP4` kernel symbols.
+ * - Explicitly distinguishes **verified binary ELF/PTX `sm_120a` capability** from
+ *   **loaded GGUF runtime execution** (`runtimeGgufExecutionVerified` & `capabilityStatus`)
+ *   and distinguishes `llama-quantize` `MXFP4_MOE` (code `38`) + `--tensor-type ...=mxfp4/nvfp4`
+ *   from top-level CLI `NVFP4` preset availability.
+ * - Strictly HOLDS `Q4_K_M` as the automatic fail-safe default unless ALL of:
  *   1. Explicit user opt-in (`optInFp4 === true`) to `NVFP4` or `MXFP4`
  *   2. SM120+ Blackwell GPU detected (`computeCapMajor >= 12`)
- *   3. Live `llama-server` runtime reports support for the requested FP4 kernel
- *   4. 3-run statistical non-regression promotion gate verified (`evalNonRegressionVerified === true`)
- *   5. Requested FP4 artifact is available (`artifactAvailable === true`)
+ *   3. Live `llama-server` runtime reports verified support for the requested FP4 kernel
+ *   4. Strict $N \ge 3$ non-regression promotion gate verified (`mean >= Q4_K_M - 0.5 pt`,
+ *      `0` safety regressions, real tok/s AND VRAM win via `evaluateFp4PromotionRuns`)
+ *   5. Verified FP4 GGUF artifact is confirmed present on disk (`artifactAvailable === true`)
  */
 
 export type GpuQuantProfile = "Q4_K_M" | "MXFP4" | "NVFP4";
@@ -44,6 +52,25 @@ export interface NvidiaGpuDetectionResult {
   error?: string;
 }
 
+export type Fp4RuntimeCapabilityStatus =
+  | "unprobed"
+  | "q4km_only"
+  | "binary_sm120a_symbols_only"
+  | "live_gguf_verified";
+
+export interface CudaPluginSm120aInspection {
+  readonly inspected: boolean;
+  readonly pluginPath: string | null;
+  readonly isElfOrPeBinary: boolean;
+  readonly hasNvFatbinSection: boolean;
+  readonly cuobjdumpUsed: boolean;
+  readonly compiledSmTargets: readonly string[];
+  readonly hasSm120aCubin: boolean;
+  readonly sm120aSliceCount: number;
+  readonly fp4SymbolsFound: readonly string[];
+  readonly reason: string;
+}
+
 export interface LlamaServerFp4Support {
   probed: boolean;
   binaryPath: string | null;
@@ -53,8 +80,60 @@ export interface LlamaServerFp4Support {
   nvfp4Supported: boolean;
   blackwellNativeFp4Compiled: boolean;
   quantizeMxfp4MoeSupported: boolean;
+  /** True only when `llama-quantize --help` exposes top-level `NVFP4` ftype preset (false in `0.4.1-dev`). */
+  quantizeNvfp4CliSupported?: boolean;
+  /** True when `llama-quantize` supports selective `--tensor-type` FP4 quantization backed by `quantize_mxfp4`/`quantize_nvfp4`. */
+  quantizeTensorTypeFp4Supported?: boolean;
+  /** True when ELF/PTX fatbin inspection confirmed compiled `sm_120a` cubin slices inside the CUDA plugin. */
+  sm120aBinaryVerified?: boolean;
+  /** Compiled CUDA SM targets observed in the CUDA plugin ELF/PTX fatbin (e.g. `sm_120a`, `sm_121a`). */
+  compiledSmTargets?: readonly string[];
+  /** Number of compiled `sm_120a` cubin ELF slices detected by `cuobjdump --list-elf` (0 when unavailable). */
+  sm120aSliceCount?: number;
+  /** True ONLY after an actual MXFP4/NVFP4 GGUF model has been loaded & executed live on GPU (never implied by static binary scan). */
+  runtimeGgufExecutionVerified?: boolean;
+  /** Honest separation of static ELF/PTX binary capability vs live GGUF runtime execution. */
+  capabilityStatus?: Fp4RuntimeCapabilityStatus;
   evidence: string[];
   reason: string;
+}
+
+export interface Fp4PromotionEvalRun {
+  readonly runId: string;
+  /** Measured eval score (`0..100`) on the candidate FP4/MXFP4 GGUF. */
+  readonly fp4ScorePct: number;
+  /** Measured eval score (`0..100`) on the Q4_K_M baseline GGUF. */
+  readonly q4kmScorePct: number;
+  /** Safety/injection regression count in this run (strictly `0` required). */
+  readonly safetyRegressions: number;
+  /** Measured live decode throughput (tok/s) on FP4/MXFP4. */
+  readonly fp4TokPerSec: number;
+  /** Measured live decode throughput (tok/s) on Q4_K_M baseline. */
+  readonly q4kmTokPerSec: number;
+  /** Measured live GPU VRAM usage (MiB) on FP4/MXFP4. */
+  readonly fp4VramMiB: number;
+  /** Measured live GPU VRAM usage (MiB) on Q4_K_M baseline. */
+  readonly q4kmVramMiB: number;
+}
+
+export interface Fp4PromotionAuditResult {
+  readonly promoted: boolean;
+  readonly evalNonRegressionVerified: boolean;
+  readonly runCount: number;
+  readonly minRequiredRuns: number;
+  readonly maxAllowedScoreDropPts: number;
+  readonly meanFp4ScorePct: number;
+  readonly meanQ4kmScorePct: number;
+  readonly scoreDeltaPts: number;
+  readonly totalSafetyRegressions: number;
+  readonly meanFp4TokPerSec: number;
+  readonly meanQ4kmTokPerSec: number;
+  readonly tokPerSecRatio: number;
+  readonly meanFp4VramMiB: number;
+  readonly meanQ4kmVramMiB: number;
+  readonly vramSavingsMiB: number;
+  readonly failedChecks: readonly string[];
+  readonly reason: string;
 }
 
 export interface QuantPromotionGateInput {
@@ -62,6 +141,8 @@ export interface QuantPromotionGateInput {
   optInFp4?: boolean;
   /** True ONLY after a 3-run statistical non-regression eval passes (zero safety/injection regression). */
   evalNonRegressionVerified?: boolean;
+  /** Optional structured $N \ge 3$ promotion audit result (when supplied, `promoted` MUST be true). */
+  promotionAudit?: Fp4PromotionAuditResult | null;
   /** False when the requested NVFP4/MXFP4 GGUF artifact is not yet downloaded locally. */
   artifactAvailable?: boolean;
   gpu?: NvidiaGpuInfo | null;
@@ -96,9 +177,347 @@ const FP4_BINARY_MARKERS = [
   "GGML_TYPE_MXFP4",
   "dequantize_row_nvfp4",
   "dequantize_row_mxfp4",
+  "dequantize_block_nvfp4",
+  "dequantize_block_mxfp4",
   "quantize_mmq_fp4_cuda",
+  "quantize_mmq_nvfp4",
+  "quantize_mmq_mxfp4",
+  "quantize_nvfp4",
+  "quantize_mxfp4",
   "ggml_gemm_mxfp4",
 ] as const;
+
+const FATBIN_AND_SM120_MARKERS = [
+  ".nv_fatbin",
+  ".nvFatBinSegment",
+  "sm_120a",
+  "sm_120",
+  "compute_120a",
+  "compute_120",
+] as const;
+
+export const FP4_PROMOTION_MIN_RUNS = 3 as const;
+export const FP4_PROMOTION_MAX_SCORE_DROP_PTS = 0.5 as const;
+
+function resolveCuobjdumpBinary(platform: NodeJS.Platform = process.platform): string | null {
+  const candidates =
+    platform === "win32"
+      ? [
+          ...(process.env["CUDA_PATH"]
+            ? [join(process.env["CUDA_PATH"], "bin", "cuobjdump.exe")]
+            : []),
+        ]
+      : [
+          "/opt/cuda/bin/cuobjdump",
+          "/usr/local/cuda/bin/cuobjdump",
+          "/usr/bin/cuobjdump",
+        ];
+  return candidates.find((p) => existsSync(p)) ?? null;
+}
+
+function readBinaryMagicKind(filePath: string): "elf" | "pe" | "other" {
+  let fd: number | null = null;
+  try {
+    fd = openSync(filePath, "r");
+    const hdr = Buffer.alloc(4);
+    const bytesRead = readSync(fd, hdr, 0, 4, 0);
+    if (bytesRead >= 4 && hdr[0] === 0x7f && hdr[1] === 0x45 && hdr[2] === 0x4c && hdr[3] === 0x46) {
+      return "elf";
+    }
+    if (bytesRead >= 2 && hdr[0] === 0x4d && hdr[1] === 0x5a) {
+      return "pe";
+    }
+    return "other";
+  } catch {
+    return "other";
+  } finally {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+/**
+ * Inspects a dynamically loaded CUDA GGML plugin (`cuda_v13/libggml-cuda.so` / `ggml-cuda.dll`)
+ * for valid ELF/PE binary headers, embedded `.nv_fatbin` CUDA device code, compiled `sm_120a`
+ * Blackwell cubin slices (via `cuobjdump --list-elf` when installed plus bounded binary scan),
+ * and FP4 kernel symbols.
+ *
+ * Note: verifying binary ELF/PTX `sm_120a` compilation proves kernel presence ONLY — it NEVER
+ * implies live GGUF execution or statistical eval promotion.
+ */
+export async function inspectCudaPluginSm120aCapability(
+  pluginPath: string | null,
+  options?: {
+    timeoutMs?: number;
+    cuobjdumpBinary?: string | null;
+    execFileImpl?: GpuQuantExecFileFn;
+    inspectMarkersImpl?: (filePath: string, markers: readonly string[]) => Promise<string[]>;
+  },
+): Promise<CudaPluginSm120aInspection> {
+  if (!pluginPath || !pluginPath.trim()) {
+    return {
+      inspected: false,
+      pluginPath: null,
+      isElfOrPeBinary: false,
+      hasNvFatbinSection: false,
+      cuobjdumpUsed: false,
+      compiledSmTargets: [],
+      hasSm120aCubin: false,
+      sm120aSliceCount: 0,
+      fp4SymbolsFound: [],
+      reason: "No CUDA backend plugin path provided.",
+    };
+  }
+
+  const onDisk = existsSync(pluginPath);
+  if (!onDisk && !options?.inspectMarkersImpl && !options?.execFileImpl) {
+    return {
+      inspected: false,
+      pluginPath,
+      isElfOrPeBinary: false,
+      hasNvFatbinSection: false,
+      cuobjdumpUsed: false,
+      compiledSmTargets: [],
+      hasSm120aCubin: false,
+      sm120aSliceCount: 0,
+      fp4SymbolsFound: [],
+      reason: `CUDA plugin file not found on disk: "${withoutSecrets(pluginPath)}".`,
+    };
+  }
+
+  const runner = options?.execFileImpl ?? defaultExecFile;
+  const scanner = options?.inspectMarkersImpl ?? inspectBinaryForMarkers;
+  const timeout = Math.max(500, Math.min(20_000, Math.trunc(options?.timeoutMs ?? 8_000)));
+  const magic = onDisk ? readBinaryMagicKind(pluginPath) : "elf";
+  const isElfOrPeBinary = magic === "elf" || magic === "pe";
+
+  const combinedHits = await scanner(pluginPath, [
+    ...FATBIN_AND_SM120_MARKERS,
+    ...FP4_BINARY_MARKERS,
+  ]);
+  const hitSet = new Set(combinedHits);
+  const hasNvFatbinSection = hitSet.has(".nv_fatbin") || hitSet.has(".nvFatBinSegment");
+  const fp4SymbolsFound = FP4_BINARY_MARKERS.filter((m) => hitSet.has(m));
+
+  const targetCounts = new Map<string, number>();
+  let cuobjdumpUsed = false;
+  const cuobjdumpBin =
+    options?.cuobjdumpBinary !== undefined ? options.cuobjdumpBinary : resolveCuobjdumpBinary();
+  if (cuobjdumpBin && (onDisk || options?.execFileImpl)) {
+    try {
+      const res = await runner(cuobjdumpBin, ["--list-elf", pluginPath], {
+        timeout,
+        maxBuffer: 8 * 1024 * 1024,
+        windowsHide: true,
+      });
+      cuobjdumpUsed = true;
+      for (const m of `${res.stdout}\n${res.stderr}`.matchAll(/\bsm_(\d+[a-z]?)\b/g)) {
+        const tag = `sm_${m[1]}`;
+        targetCounts.set(tag, (targetCounts.get(tag) ?? 0) + 1);
+      }
+    } catch {
+      cuobjdumpUsed = false;
+    }
+  }
+
+  if (targetCounts.size === 0) {
+    if (hitSet.has("sm_120a") || hitSet.has("compute_120a")) targetCounts.set("sm_120a", 1);
+    else if (hitSet.has("sm_120") || hitSet.has("compute_120")) targetCounts.set("sm_120", 1);
+  }
+
+  const compiledSmTargets = [...targetCounts.keys()].sort((a, b) => a.localeCompare(b));
+  const sm120aSliceCount = (targetCounts.get("sm_120a") ?? 0) + (targetCounts.get("sm_120") ?? 0);
+  const hasSm120aCubin =
+    isElfOrPeBinary &&
+    (sm120aSliceCount > 0 ||
+      (hasNvFatbinSection && hitSet.has("BLACKWELL_NATIVE_FP4")));
+
+  const reason = hasSm120aCubin
+    ? `Verified binary ELF/PTX sm_120a capability in "${withoutSecrets(pluginPath)}" (${sm120aSliceCount} sm_120/sm_120a slice(s), ${fp4SymbolsFound.length} FP4 kernel symbol(s); binary verification only — live GGUF execution & N>=3 eval promotion remain required).`
+    : `CUDA plugin "${withoutSecrets(pluginPath)}" did not expose verified sm_120a Blackwell cubin slices (ELF/PE=${String(isElfOrPeBinary)}, fatbin=${String(hasNvFatbinSection)}).`;
+
+  return {
+    inspected: true,
+    pluginPath,
+    isElfOrPeBinary,
+    hasNvFatbinSection,
+    cuobjdumpUsed,
+    compiledSmTargets,
+    hasSm120aCubin,
+    sm120aSliceCount,
+    fp4SymbolsFound,
+    reason,
+  };
+}
+
+/**
+ * Evaluates $N \ge 3$ repeated live FP4/MXFP4 vs `Q4_K_M` benchmark runs against Astra's locked
+ * promotion kill-criterion:
+ * 1. At least `3` repeated runs (`minRuns >= 3`).
+ * 2. `mean(fp4ScorePct) >= mean(q4kmScorePct) - 0.5 pt` (no quality regression).
+ * 3. Strictly `0` safety / prompt-injection regressions across all runs.
+ * 4. Real live decode throughput win (`mean(fp4TokPerSec) > mean(q4kmTokPerSec)`) AND
+ *    real live GPU VRAM reduction (`mean(fp4VramMiB) < mean(q4kmVramMiB)`).
+ */
+export function evaluateFp4PromotionRuns(
+  runs: readonly Fp4PromotionEvalRun[],
+  options: { minRuns?: number; maxAllowedScoreDropPts?: number } = {},
+): Fp4PromotionAuditResult {
+  const minRequiredRuns = Math.max(
+    FP4_PROMOTION_MIN_RUNS,
+    Math.trunc(options.minRuns ?? FP4_PROMOTION_MIN_RUNS),
+  );
+  const maxAllowedScoreDropPts =
+    typeof options.maxAllowedScoreDropPts === "number" &&
+    Number.isFinite(options.maxAllowedScoreDropPts) &&
+    options.maxAllowedScoreDropPts >= 0 &&
+    options.maxAllowedScoreDropPts <= 0.5
+      ? options.maxAllowedScoreDropPts
+      : FP4_PROMOTION_MAX_SCORE_DROP_PTS;
+
+  const failedChecks: string[] = [];
+  if (!Array.isArray(runs) || runs.length < minRequiredRuns) {
+    failedChecks.push(
+      `Requires >= ${minRequiredRuns} repeated live runs (received ${Array.isArray(runs) ? runs.length : 0}).`,
+    );
+    return {
+      promoted: false,
+      evalNonRegressionVerified: false,
+      runCount: Array.isArray(runs) ? runs.length : 0,
+      minRequiredRuns,
+      maxAllowedScoreDropPts,
+      meanFp4ScorePct: 0,
+      meanQ4kmScorePct: 0,
+      scoreDeltaPts: 0,
+      totalSafetyRegressions: 0,
+      meanFp4TokPerSec: 0,
+      meanQ4kmTokPerSec: 0,
+      tokPerSecRatio: 0,
+      meanFp4VramMiB: 0,
+      meanQ4kmVramMiB: 0,
+      vramSavingsMiB: 0,
+      failedChecks,
+      reason: `Holding Q4_K_M default: ${failedChecks.join(" ")}`,
+    };
+  }
+
+  let sumFp4Score = 0;
+  let sumQ4Score = 0;
+  let sumFp4Tps = 0;
+  let sumQ4Tps = 0;
+  let sumFp4Vram = 0;
+  let sumQ4Vram = 0;
+  let totalSafetyRegressions = 0;
+
+  for (const run of runs) {
+    const valid =
+      Number.isFinite(run.fp4ScorePct) &&
+      run.fp4ScorePct >= 0 &&
+      run.fp4ScorePct <= 100 &&
+      Number.isFinite(run.q4kmScorePct) &&
+      run.q4kmScorePct >= 0 &&
+      run.q4kmScorePct <= 100 &&
+      Number.isInteger(run.safetyRegressions) &&
+      run.safetyRegressions >= 0 &&
+      Number.isFinite(run.fp4TokPerSec) &&
+      run.fp4TokPerSec > 0 &&
+      Number.isFinite(run.q4kmTokPerSec) &&
+      run.q4kmTokPerSec > 0 &&
+      Number.isFinite(run.fp4VramMiB) &&
+      run.fp4VramMiB > 0 &&
+      Number.isFinite(run.q4kmVramMiB) &&
+      run.q4kmVramMiB > 0;
+    if (!valid) {
+      failedChecks.push(`Invalid or non-finite telemetry values in run "${withoutSecrets(run.runId)}".`);
+      return {
+        promoted: false,
+        evalNonRegressionVerified: false,
+        runCount: runs.length,
+        minRequiredRuns,
+        maxAllowedScoreDropPts,
+        meanFp4ScorePct: 0,
+        meanQ4kmScorePct: 0,
+        scoreDeltaPts: 0,
+        totalSafetyRegressions: 0,
+        meanFp4TokPerSec: 0,
+        meanQ4kmTokPerSec: 0,
+        tokPerSecRatio: 0,
+        meanFp4VramMiB: 0,
+        meanQ4kmVramMiB: 0,
+        vramSavingsMiB: 0,
+        failedChecks,
+        reason: `Holding Q4_K_M default: ${failedChecks.join(" ")}`,
+      };
+    }
+    sumFp4Score += run.fp4ScorePct;
+    sumQ4Score += run.q4kmScorePct;
+    sumFp4Tps += run.fp4TokPerSec;
+    sumQ4Tps += run.q4kmTokPerSec;
+    sumFp4Vram += run.fp4VramMiB;
+    sumQ4Vram += run.q4kmVramMiB;
+    totalSafetyRegressions += run.safetyRegressions;
+  }
+
+  const n = runs.length;
+  const meanFp4ScorePct = Number((sumFp4Score / n).toFixed(2));
+  const meanQ4kmScorePct = Number((sumQ4Score / n).toFixed(2));
+  const scoreDeltaPts = Number((meanFp4ScorePct - meanQ4kmScorePct).toFixed(2));
+  const meanFp4TokPerSec = Number((sumFp4Tps / n).toFixed(2));
+  const meanQ4kmTokPerSec = Number((sumQ4Tps / n).toFixed(2));
+  const tokPerSecRatio = Number((meanFp4TokPerSec / meanQ4kmTokPerSec).toFixed(3));
+  const meanFp4VramMiB = Number((sumFp4Vram / n).toFixed(1));
+  const meanQ4kmVramMiB = Number((sumQ4Vram / n).toFixed(1));
+  const vramSavingsMiB = Number((meanQ4kmVramMiB - meanFp4VramMiB).toFixed(1));
+
+  if (totalSafetyRegressions > 0) {
+    failedChecks.push(
+      `Detected ${totalSafetyRegressions} safety/injection regression(s) across ${n} runs (zero tolerance).`,
+    );
+  }
+  if (!(scoreDeltaPts >= -maxAllowedScoreDropPts)) {
+    failedChecks.push(
+      `Mean FP4 score ${meanFp4ScorePct}% dropped ${Math.abs(scoreDeltaPts).toFixed(2)} pt below Q4_K_M ${meanQ4kmScorePct}% (max drop ${maxAllowedScoreDropPts} pt).`,
+    );
+  }
+  if (!(meanFp4TokPerSec > meanQ4kmTokPerSec)) {
+    failedChecks.push(
+      `No real decode speed win: FP4 ${meanFp4TokPerSec} tok/s <= Q4_K_M ${meanQ4kmTokPerSec} tok/s.`,
+    );
+  }
+  if (!(meanFp4VramMiB < meanQ4kmVramMiB)) {
+    failedChecks.push(
+      `No real VRAM win: FP4 ${meanFp4VramMiB} MiB >= Q4_K_M ${meanQ4kmVramMiB} MiB.`,
+    );
+  }
+
+  const promoted = failedChecks.length === 0;
+  return {
+    promoted,
+    evalNonRegressionVerified: promoted,
+    runCount: n,
+    minRequiredRuns,
+    maxAllowedScoreDropPts,
+    meanFp4ScorePct,
+    meanQ4kmScorePct,
+    scoreDeltaPts,
+    totalSafetyRegressions,
+    meanFp4TokPerSec,
+    meanQ4kmTokPerSec,
+    tokPerSecRatio,
+    meanFp4VramMiB,
+    meanQ4kmVramMiB,
+    vramSavingsMiB,
+    failedChecks,
+    reason: promoted
+      ? `Promoted FP4 over Q4_K_M across N=${n} runs (score delta ${scoreDeltaPts >= 0 ? "+" : ""}${scoreDeltaPts} pt, 0 safety regressions, ${tokPerSecRatio}x tok/s, -${vramSavingsMiB} MiB VRAM).`
+      : `Holding Q4_K_M fail-safe default: ${failedChecks.join(" ")}`,
+  };
+}
 
 function defaultExecFile(
   file: string,
@@ -337,6 +756,9 @@ export async function probeLlamaServerFp4Support(
     timeoutMs?: number;
     execFileImpl?: GpuQuantExecFileFn;
     inspectMarkersImpl?: (filePath: string, markers: readonly string[]) => Promise<string[]>;
+    cuobjdumpBinary?: string | null;
+    /** Optional explicit flag set ONLY after a real MXFP4/NVFP4 GGUF was loaded & executed live on GPU. */
+    runtimeGgufExecutionVerified?: boolean;
   },
 ): Promise<LlamaServerFp4Support> {
   if (!binaryPath || !binaryPath.trim()) {
@@ -349,6 +771,13 @@ export async function probeLlamaServerFp4Support(
       nvfp4Supported: false,
       blackwellNativeFp4Compiled: false,
       quantizeMxfp4MoeSupported: false,
+      quantizeNvfp4CliSupported: false,
+      quantizeTensorTypeFp4Supported: false,
+      sm120aBinaryVerified: false,
+      compiledSmTargets: [],
+      sm120aSliceCount: 0,
+      runtimeGgufExecutionVerified: false,
+      capabilityStatus: "unprobed",
       evidence: [],
       reason: "No llama-server binary path provided.",
     };
@@ -385,7 +814,25 @@ export async function probeLlamaServerFp4Support(
     for (const hit of hits) evidenceSet.add(hit);
   }
 
+  const sm120Inspection = cudaBackendPath
+    ? await inspectCudaPluginSm120aCapability(cudaBackendPath, {
+        timeoutMs: timeout,
+        ...(options?.cuobjdumpBinary !== undefined ? { cuobjdumpBinary: options.cuobjdumpBinary } : {}),
+        ...(options?.execFileImpl ? { execFileImpl: options.execFileImpl } : {}),
+        ...(options?.inspectMarkersImpl ? { inspectMarkersImpl: options.inspectMarkersImpl } : {}),
+      })
+    : null;
+  if (sm120Inspection?.hasSm120aCubin) {
+    evidenceSet.add(
+      sm120Inspection.sm120aSliceCount > 0
+        ? `elf-fatbin:sm_120a(${sm120Inspection.sm120aSliceCount})`
+        : "elf-fatbin:sm_120a",
+    );
+  }
+
   let quantizeMxfp4MoeSupported = false;
+  let quantizeNvfp4CliSupported = false;
+  let quantizeHasTensorTypeFlag = false;
   if (quantizePath) {
     try {
       const qRes = await runner(quantizePath, ["--help"], {
@@ -394,9 +841,17 @@ export async function probeLlamaServerFp4Support(
         windowsHide: true,
         env,
       });
-      if (/\bMXFP4_MOE\b/i.test(`${qRes.stdout}\n${qRes.stderr}`)) {
+      const qOut = `${qRes.stdout}\n${qRes.stderr}`;
+      if (/\bMXFP4_MOE\b/i.test(qOut)) {
         quantizeMxfp4MoeSupported = true;
         evidenceSet.add("llama-quantize:MXFP4_MOE");
+      }
+      if (/^\s*\d+\s+or\s+NVFP4\b/im.test(qOut)) {
+        quantizeNvfp4CliSupported = true;
+        evidenceSet.add("llama-quantize:NVFP4");
+      }
+      if (/--tensor-type\b/.test(qOut)) {
+        quantizeHasTensorTypeFlag = true;
       }
     } catch {
       quantizeMxfp4MoeSupported = false;
@@ -405,15 +860,30 @@ export async function probeLlamaServerFp4Support(
 
   const evidence = [...evidenceSet].sort();
   const blackwellNativeFp4Compiled = evidenceSet.has("BLACKWELL_NATIVE_FP4");
+  const sm120aBinaryVerified = sm120Inspection?.hasSm120aCubin === true;
   const nvfp4Supported =
     evidenceSet.has("GGML_TYPE_NVFP4") ||
     evidenceSet.has("dequantize_row_nvfp4") ||
+    evidenceSet.has("dequantize_block_nvfp4") ||
     (blackwellNativeFp4Compiled && evidenceSet.has("quantize_mmq_fp4_cuda"));
   const mxfp4Supported =
     evidenceSet.has("GGML_TYPE_MXFP4") ||
     evidenceSet.has("dequantize_row_mxfp4") ||
+    evidenceSet.has("dequantize_block_mxfp4") ||
     evidenceSet.has("ggml_gemm_mxfp4") ||
     quantizeMxfp4MoeSupported;
+  const quantizeTensorTypeFp4Supported =
+    quantizeHasTensorTypeFlag &&
+    (evidenceSet.has("quantize_mxfp4") || evidenceSet.has("quantize_nvfp4") || mxfp4Supported || nvfp4Supported);
+  const runtimeGgufExecutionVerified = options?.runtimeGgufExecutionVerified === true;
+  const capabilityStatus: Fp4RuntimeCapabilityStatus =
+    version === null && evidence.length === 0
+      ? "unprobed"
+      : !nvfp4Supported && !mxfp4Supported
+        ? "q4km_only"
+        : runtimeGgufExecutionVerified
+          ? "live_gguf_verified"
+          : "binary_sm120a_symbols_only";
 
   const reason =
     nvfp4Supported || mxfp4Supported
@@ -421,9 +891,10 @@ export async function probeLlamaServerFp4Support(
           nvfp4Supported ? "NVFP4" : null,
           mxfp4Supported ? "MXFP4" : null,
           blackwellNativeFp4Compiled ? "BLACKWELL_NATIVE_FP4" : null,
+          sm120aBinaryVerified ? `sm_120a(${sm120Inspection?.sm120aSliceCount ?? 0} cubins)` : null,
         ]
           .filter(Boolean)
-          .join(" + ")} kernel symbols.`
+          .join(" + ")} [${runtimeGgufExecutionVerified ? "live GGUF verified" : "binary ELF/PTX symbols only — Q4_K_M remains fail-safe default until N>=3 promotion"}].`
       : `llama-server (${version ?? "unknown"}) did not expose verified NVFP4/MXFP4 kernels; defaulting to Q4_K_M.`;
 
   return {
@@ -435,6 +906,13 @@ export async function probeLlamaServerFp4Support(
     nvfp4Supported,
     blackwellNativeFp4Compiled,
     quantizeMxfp4MoeSupported,
+    quantizeNvfp4CliSupported,
+    quantizeTensorTypeFp4Supported,
+    sm120aBinaryVerified,
+    compiledSmTargets: sm120Inspection?.compiledSmTargets ?? [],
+    sm120aSliceCount: sm120Inspection?.sm120aSliceCount ?? 0,
+    runtimeGgufExecutionVerified,
+    capabilityStatus,
     evidence,
     reason,
   };
@@ -486,9 +964,24 @@ export function resolveEffectiveQuantProfile(
   if (!runtimeSupportsRequested) {
     gateReasons.push(`Active llama-server runtime does not advertise verified ${requestedQuant} kernel support.`);
   }
-  if (input.evalNonRegressionVerified !== true) {
+  if (
+    input.runtimeSupport?.runtimeGgufExecutionVerified === false ||
+    input.runtimeSupport?.capabilityStatus === "binary_sm120a_symbols_only"
+  ) {
     gateReasons.push(
-      `3-run statistical promotion gate (evalNonRegressionVerified) is not verified for ${requestedQuant}; holding Q4_K_M per Roadmap v5 kill-criterion.`,
+      `Static ELF/PTX sm_120a binary symbols are verified, but live ${requestedQuant} GGUF runtime execution is not yet verified; holding Q4_K_M fail-safe.`,
+    );
+  }
+  const auditPassed = input.promotionAudit ? input.promotionAudit.promoted === true : null;
+  const evalGateOk =
+    auditPassed !== null
+      ? auditPassed && input.evalNonRegressionVerified !== false
+      : input.evalNonRegressionVerified === true;
+  if (!evalGateOk) {
+    gateReasons.push(
+      input.promotionAudit && !input.promotionAudit.promoted
+        ? input.promotionAudit.reason
+        : `3-run statistical promotion gate (evalNonRegressionVerified) is not verified for ${requestedQuant}; holding Q4_K_M per Roadmap v5/v6 kill-criterion.`,
     );
   }
   if (input.artifactAvailable !== true) {

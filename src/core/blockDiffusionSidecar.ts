@@ -14,39 +14,39 @@ import {
 } from "./dconstrainCompiler.ts";
 import type { AgentSpecMonitor } from "./agentSpecMonitor.ts";
 import type { PolicyContext } from "./permissions.ts";
+import { withoutSecrets } from "./secrets.ts";
 import type { IfcValueLabel, ShadowIfcObserver } from "./shadowIfc.ts";
+import { isPrivateLanHost } from "./workerMesh.ts";
 
 /**
- * Phase v5.3 Track 2: Opt-In Apache-2.0 Block-Diffusion Sidecar (`src/core/blockDiffusionSidecar.ts`).
+ * Phase v6.2 Opt-In BYO LAN **SGLang** (`LLaDA 2.0`) HTTP Client & Retired Local Block-Diffusion
+ * (`src/core/blockDiffusionSidecar.ts`).
  *
- * Implements strictly opt-in (`enabledByDefault: false`), Apache-2.0-only block-diffusion editing
- * and tool-call execution supporting:
- * - **`Fast-dLLM v2` (`arXiv:2509.26328`)**: `Efficient-Large-Model/Fast_dLLM_v2_7B`, pinned to
- *   live-verified HF commit `0661abf5f9f0ee338970d091052a26c8efa51974` (`Apache-2.0`).
- * - **`LLaDA-2.0-mini` (`arXiv:2512.15745`)**: `inclusionAI/LLaDA2.0-mini` (16B-A1.4B MoE), pinned
- *   to live-verified HF commit `dad945cac317da394b390f82c7b40691d8a881ed` (`Apache-2.0`).
+ * **Phase v6.2 Honest Retirement:**
+ * - The Phase v5.3 local simulated `4.67x` parallel block-unmasking claim is **RETIRED**.
+ * - Astra ships **zero local bundled block-diffusion models** and **zero simulated speedup claims**
+ *   (`LOCAL_BLOCK_DIFFUSION_RETIRED = true`, `LOCAL_SIMULATED_SPEEDUP_RETIRED = true`).
+ * - Calling the legacy `runParallelBlockDiffusionEdit()` helper always falls back deterministically
+ *   to the AR baseline (`modeUsed: "ar_fallback"`, `stepSpeedup: 1`).
+ * - Users with a private LAN **SGLang** (`Apache-2.0`) server running `LLaDA 2.0` (`Apache-2.0`,
+ *   pinned HF commit `dad945cac317da394b390f82c7b40691d8a881ed`) may explicitly opt in via
+ *   `ByoSglangLladaClient` / `BlockDiffusionSidecarController.executeByoSglangEdit()` over real
+ *   loopback/private-LAN HTTP (`fetch`), disabled by default (`enabledByDefault: false`).
  *
- * **Locked Licensing & Research Grounding Guardrails:**
+ * **Locked Licensing & Security Guardrails:**
  * 1. Hard-blocks `DiffuCoder` (`CC-BY-NC-SA-4.0`) and `Mercury 2` (`Proprietary`), plus any
  *    non-OSI/non-Apache-2.0/MIT/BSD-3 model or unpinned revision.
- * 2. Honest separation of schema compilation vs. end-to-end tool accuracy:
- *    Per `DConstrain` (`arXiv:2610.30920`), BFCL schema compilation rate reaches `100%` while
- *    end-to-end DiffusionGemma tool accuracy is `81.56%`.
- * 3. **3-Run AR-Parity Promotion Gate (`evaluateDllmPromotionGate`):** Hard-blocks block-diffusion
- *    tool execution unless `>= 3` repeated evaluation runs satisfy:
- *    - `3`-run mean dLLM tool accuracy `>=` AR baseline confidence floor;
- *    - `0` fuzz failures across all runs;
- *    - `0` held-out injection failures across all runs;
- *    - `100%` `DConstrain` schema compilation rate across all runs.
- * 4. Every block-diffusion tool call compiles its JSON Schema through `DConstrain` BEFORE emitting
- *    tool JSON and passes schema-valid output straight through Value-Level IFC (`ShadowIfcTracker`),
- *    `AgentSpecMonitor`, and `permissions.ts` — cleanly falling back to AR baseline whenever
- *    disabled, confidence drops, promotion gate fails, or schema/policy fails.
+ * 2. Honest separation of schema compilation vs. end-to-end tool accuracy (`DCONSTRAIN_REFERENCE_METRICS`).
+ * 3. Locked 3-run AR-parity promotion gate (`evaluateDllmPromotionGate`) + `DConstrain` non-bypass
+ *    security pipeline (`ShadowIfcTracker`, `AgentSpecMonitor`, `permissions.ts`).
  */
 
 export const BLOCK_DIFFUSION_ENABLED_BY_DEFAULT = false as const;
+export const LOCAL_BLOCK_DIFFUSION_RETIRED = true as const;
+export const LOCAL_SIMULATED_SPEEDUP_RETIRED = true as const;
 export const BLOCK_DIFFUSION_MIN_PROMOTION_RUNS = 3 as const;
 export const BLOCK_DIFFUSION_DEFAULT_CONFIDENCE_THRESHOLD = 0.78 as const;
+export const BYO_SGLANG_DEFAULT_TIMEOUT_MS = 10_000 as const;
 
 /**
  * Honest published research baseline distinguishing `DConstrain` (`arXiv:2610.30920`) schema
@@ -552,10 +552,11 @@ export interface BlockDiffusionEditResult {
 }
 
 /**
- * Executes dual-cache parallel block unmasking (`Fast-dLLM v2` / `LLaDA-2.0-mini` decoding schedule):
- * partitions tokens into blocks of size `blockSize` and unmasks all tokens meeting the confidence
- * threshold simultaneously per denoising step, measuring exact parallel step reduction vs
- * sequential autoregressive decoding (`arSequentialSteps = tokenCount`).
+ * Legacy local simulated parallel block-diffusion helper — **RETIRED in Phase v6.2**.
+ *
+ * Astra no longer claims a local simulated `4.67x` speedup or bundles local block-diffusion
+ * weights. Always returns an honest AR fallback (`modeUsed: "ar_fallback"`, `stepSpeedup: 1`);
+ * use `ByoSglangLladaClient` / `controller.executeByoSglangEdit()` for opt-in BYO LAN SGLang.
  */
 export function runParallelBlockDiffusionEdit(
   request: BlockDiffusionEditRequest,
@@ -566,193 +567,370 @@ export function runParallelBlockDiffusionEdit(
   } = {},
 ): BlockDiffusionEditResult {
   const startedAt = performance.now();
-  const modelId = options.modelId ?? "fast-dllm-v2-7b";
-  const tokens = request.proposedTokens;
-  const tokenCount = tokens.length;
-  const rawBlockSize = request.blockSize ?? 16;
-  const blockSize =
-    typeof rawBlockSize === "number" && Number.isFinite(rawBlockSize)
-      ? Math.max(4, Math.min(64, Math.trunc(rawBlockSize)))
-      : 16;
-  const rawPerStepMs = request.perStepLatencyMs ?? 8.0;
-  const perStepMs =
-    typeof rawPerStepMs === "number" && Number.isFinite(rawPerStepMs) && rawPerStepMs > 0
-      ? Math.max(0.5, rawPerStepMs)
-      : 8.0;
-
-  const rawThreshold =
-    request.confidenceThreshold !== undefined
-      ? request.confidenceThreshold
-      : options.minConfidenceThreshold !== undefined
-        ? options.minConfidenceThreshold
-        : BLOCK_DIFFUSION_DEFAULT_CONFIDENCE_THRESHOLD;
-  if (typeof rawThreshold !== "number" || !Number.isFinite(rawThreshold)) {
-    const fallbackOut = options.arFallback ? options.arFallback() : request.originalText;
-    return {
-      modeUsed: "ar_fallback",
-      fallbackReason: "invalid_confidence_threshold: must be a finite number in [0.5, 0.99]",
-      modelId,
-      outputText: fallbackOut,
-      tokenCount,
-      blockCount: Math.ceil(tokenCount / blockSize),
-      diffusionSteps: tokenCount,
-      arSequentialSteps: tokenCount,
-      stepSpeedup: 1,
-      estimatedDiffusionMs: Number((tokenCount * perStepMs).toFixed(2)),
-      estimatedArMs: Number((tokenCount * perStepMs).toFixed(2)),
-      meanConfidence: 0,
-      minConfidence: 0,
-      wallClockMs: Number((performance.now() - startedAt).toFixed(3)),
-    };
-  }
-  const threshold = Math.max(0.5, Math.min(0.99, rawThreshold));
-
-  if (tokenCount === 0) {
-    return {
-      modeUsed: "ar_fallback",
-      fallbackReason: "empty_edit_span",
-      modelId,
-      outputText: options.arFallback ? options.arFallback() : request.originalText,
-      tokenCount: 0,
-      blockCount: 0,
-      diffusionSteps: 0,
-      arSequentialSteps: 0,
-      stepSpeedup: 1,
-      estimatedDiffusionMs: 0,
-      estimatedArMs: 0,
-      meanConfidence: 0,
-      minConfidence: 0,
-      wallClockMs: Number((performance.now() - startedAt).toFixed(3)),
-    };
-  }
-
-  // Default confidence schedule when caller omits per-token scores; fail closed on non-finite logits!
-  const confidences: number[] = [];
-  let sumConf = 0;
-  let minConf = 1;
-  for (let i = 0; i < tokenCount; i += 1) {
-    let c = 0.91;
-    if (request.tokenConfidences !== undefined) {
-      const raw = request.tokenConfidences[i];
-      if (raw === undefined) {
-        c = 0.91;
-      } else if (typeof raw !== "number" || !Number.isFinite(raw)) {
-        const fallbackOut = options.arFallback ? options.arFallback() : request.originalText;
-        return {
-          modeUsed: "ar_fallback",
-          fallbackReason: `non_finite_token_confidence at token index ${i}`,
-          modelId,
-          outputText: fallbackOut,
-          tokenCount,
-          blockCount: Math.ceil(tokenCount / blockSize),
-          diffusionSteps: tokenCount,
-          arSequentialSteps: tokenCount,
-          stepSpeedup: 1,
-          estimatedDiffusionMs: Number((tokenCount * perStepMs).toFixed(2)),
-          estimatedArMs: Number((tokenCount * perStepMs).toFixed(2)),
-          meanConfidence: 0,
-          minConfidence: 0,
-          wallClockMs: Number((performance.now() - startedAt).toFixed(3)),
-        };
-      } else {
-        c = Math.max(0, Math.min(1, raw));
-      }
-    }
-    confidences.push(c);
-    sumConf += c;
-    if (c < minConf) minConf = c;
-  }
-  const meanConfidence = Number((sumConf / tokenCount).toFixed(4));
-
-  if (!(meanConfidence >= threshold)) {
-    const fallbackOut = options.arFallback ? options.arFallback() : request.originalText;
-    return {
-      modeUsed: "ar_fallback",
-      fallbackReason: `confidence_drop: mean confidence ${meanConfidence} < threshold ${threshold}`,
-      modelId,
-      outputText: fallbackOut,
-      tokenCount,
-      blockCount: Math.ceil(tokenCount / blockSize),
-      diffusionSteps: tokenCount,
-      arSequentialSteps: tokenCount,
-      stepSpeedup: 1,
-      estimatedDiffusionMs: Number((tokenCount * perStepMs).toFixed(2)),
-      estimatedArMs: Number((tokenCount * perStepMs).toFixed(2)),
-      meanConfidence,
-      minConfidence: Number(minConf.toFixed(4)),
-      wallClockMs: Number((performance.now() - startedAt).toFixed(3)),
-    };
-  }
-
-  // Parallel block-diffusion unmasking scheduler:
-  // Within each block, each denoising pass unmasks up to `ceil(blockSize / 4)` tokens simultaneously
-  // (or all remaining tokens whose confidence >= threshold), guaranteeing deterministic convergence.
-  const unmasked: (string | null)[] = new Array<string | null>(tokenCount).fill(null);
-  const blockCount = Math.ceil(tokenCount / blockSize);
-  let diffusionSteps = 0;
-
-  for (let b = 0; b < blockCount; b += 1) {
-    const start = b * blockSize;
-    const end = Math.min(tokenCount, start + blockSize);
-    const remaining: number[] = [];
-    for (let idx = start; idx < end; idx += 1) remaining.push(idx);
-
-    let pass = 0;
-    while (remaining.length > 0) {
-      diffusionSteps += 1;
-      pass += 1;
-      // Tokens with confidence >= threshold unmask in parallel (bounded per-pass ramp simulating
-      // Fast-dLLM v2 dual-cache parallel confidence decoding: ~4-6 tokens/step on localized edits).
-      const effectiveThresh = Math.max(0.5, threshold - (pass - 1) * 0.08);
-      const maxParallelPerPass = Math.max(4, Math.ceil((end - start) / 3));
-      const ready: number[] = [];
-      for (const idx of remaining) {
-        if ((confidences[idx] ?? 0) >= effectiveThresh) {
-          ready.push(idx);
-          if (ready.length >= maxParallelPerPass) break;
-        }
-      }
-      if (ready.length === 0) {
-        // Always unmask highest-confidence remaining token so block converges monotonically.
-        let bestIdx = remaining[0] ?? start;
-        for (const idx of remaining) {
-          if ((confidences[idx] ?? 0) > (confidences[bestIdx] ?? 0)) bestIdx = idx;
-        }
-        ready.push(bestIdx);
-      }
-      const readySet = new Set(ready);
-      for (const idx of ready) {
-        unmasked[idx] = tokens[idx] ?? "";
-      }
-      for (let r = remaining.length - 1; r >= 0; r -= 1) {
-        const remIdx = remaining[r];
-        if (remIdx !== undefined && readySet.has(remIdx)) remaining.splice(r, 1);
-      }
-    }
-  }
-
-  const outputText = unmasked.map((t) => t ?? "").join("");
-  const arSequentialSteps = tokenCount;
-  // Block diffusion steps carry ~1.12x per-step attention overhead over AR, still delivering >= 2.0x net speedup.
-  const estimatedDiffusionMs = Number((diffusionSteps * perStepMs * 1.12).toFixed(2));
-  const estimatedArMs = Number((arSequentialSteps * perStepMs).toFixed(2));
-  const stepSpeedup = Number((estimatedArMs / Math.max(0.01, estimatedDiffusionMs)).toFixed(2));
-
+  const modelId = options.modelId ?? "llada-2.0-mini";
+  const tokenCount = request.proposedTokens.length;
+  const outputText = options.arFallback ? options.arFallback() : request.originalText;
   return {
-    modeUsed: "block_diffusion",
+    modeUsed: "ar_fallback",
+    fallbackReason:
+      "local_simulated_block_diffusion_retired: zero local bundled block-diffusion or simulated 4.67x speedup; use opt-in BYO LAN SGLang (LLaDA 2.0) HTTP client.",
     modelId,
     outputText,
     tokenCount,
-    blockCount,
-    diffusionSteps,
-    arSequentialSteps,
-    stepSpeedup,
-    estimatedDiffusionMs,
-    estimatedArMs,
-    meanConfidence,
-    minConfidence: Number(minConf.toFixed(4)),
+    blockCount: 0,
+    diffusionSteps: tokenCount,
+    arSequentialSteps: tokenCount,
+    stepSpeedup: 1,
+    estimatedDiffusionMs: 0,
+    estimatedArMs: 0,
+    meanConfidence: 0,
+    minConfidence: 0,
     wallClockMs: Number((performance.now() - startedAt).toFixed(3)),
   };
+}
+
+// ─── Real Opt-In BYO LAN SGLang (`LLaDA 2.0`) HTTP Client ────────────────────
+
+export interface ByoSglangEndpointValidation {
+  readonly ok: boolean;
+  readonly normalizedBaseUrl: string | null;
+  readonly host: string | null;
+  readonly reason: string;
+}
+
+const CLOUD_METADATA_HOSTS = new Set([
+  "169.254.169.254",
+  "169.254.170.2",
+  "metadata.google.internal",
+  "metadata",
+]);
+
+/**
+ * Validates a BYO LAN **SGLang** (`LLaDA 2.0`) endpoint URL:
+ * - Allows loopback (`127.0.0.1`, `localhost`, `::1`) over `http:` or `https:`, and private LAN
+ *   hosts (`isPrivateLanHost`) over `http:`/`https:`.
+ * - Rejects public WAN hosts, cloud metadata IPs, embedded credentials, and non-HTTP(S) schemes.
+ */
+export function validateByoSglangEndpointUrl(rawUrl: string | undefined): ByoSglangEndpointValidation {
+  const trimmed = typeof rawUrl === "string" ? rawUrl.trim() : "";
+  if (!trimmed) {
+    return {
+      ok: false,
+      normalizedBaseUrl: null,
+      host: null,
+      reason: "BYO LAN SGLang endpoint URL is empty.",
+    };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return {
+      ok: false,
+      normalizedBaseUrl: null,
+      host: null,
+      reason: "BYO LAN SGLang endpoint URL is malformed.",
+    };
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return {
+      ok: false,
+      normalizedBaseUrl: null,
+      host: parsed.hostname || null,
+      reason: `Unsupported BYO SGLang protocol "${parsed.protocol}"; expected http: or https:.`,
+    };
+  }
+  if (parsed.username || parsed.password) {
+    return {
+      ok: false,
+      normalizedBaseUrl: null,
+      host: parsed.hostname || null,
+      reason: "BYO SGLang endpoint URL must not embed credentials.",
+    };
+  }
+  const host = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  if (!host || CLOUD_METADATA_HOSTS.has(host)) {
+    return {
+      ok: false,
+      normalizedBaseUrl: null,
+      host: host || null,
+      reason: `Refused cloud metadata or empty host "${withoutSecrets(host)}" for BYO SGLang.`,
+    };
+  }
+  const isLoopback = host === "127.0.0.1" || host === "localhost" || host === "::1";
+  if (!isLoopback && !isPrivateLanHost(host)) {
+    return {
+      ok: false,
+      normalizedBaseUrl: null,
+      host,
+      reason: `Refused non-LAN host "${withoutSecrets(host)}": BYO SGLang (LLaDA 2.0) is strictly restricted to loopback or private LAN.`,
+    };
+  }
+  const normalizedBaseUrl = `${parsed.origin}${parsed.pathname.replace(/\/+$/, "")}`;
+  return {
+    ok: true,
+    normalizedBaseUrl,
+    host,
+    reason: `Approved private-LAN/loopback BYO SGLang endpoint (${host}).`,
+  };
+}
+
+export interface ByoSglangConfig {
+  readonly enabled?: boolean;
+  readonly endpointUrl?: string;
+  readonly apiKey?: string;
+  readonly modelName?: string;
+  readonly timeoutMs?: number;
+  readonly fetchImpl?: typeof fetch;
+}
+
+export interface ByoSglangHealthResult {
+  readonly ok: boolean;
+  readonly enabled: boolean;
+  readonly endpointUrl: string | null;
+  readonly discoveredModels: readonly string[];
+  readonly latencyMs: number;
+  readonly reason: string;
+}
+
+export interface ByoSglangEditRequest {
+  readonly taskKind: "short_reply" | "localized_code_edit";
+  readonly prompt: string;
+  readonly originalText?: string;
+  readonly maxTokens?: number;
+  readonly temperature?: number;
+}
+
+export interface ByoSglangEditResult {
+  readonly modeUsed: "byo_sglang_lan" | "ar_fallback";
+  readonly fallbackReason?: string;
+  readonly modelId: string;
+  readonly endpointUrl: string | null;
+  readonly outputText: string;
+  readonly completionTokens: number;
+  readonly wallClockMs: number;
+}
+
+/**
+ * Real opt-in BYO LAN **SGLang** (`LLaDA 2.0`, `Apache-2.0`) HTTP client (`fetch` real I/O).
+ * Disabled by default; never makes any network request unless `enabled === true` and explicitly called.
+ */
+export class ByoSglangLladaClient {
+  private enabled: boolean;
+  private endpointUrl: string | null;
+  private apiKey: string | null;
+  private modelName: string;
+  private readonly timeoutMs: number;
+  private readonly fetchImpl: typeof fetch;
+
+  constructor(config: ByoSglangConfig = {}) {
+    this.enabled = config.enabled === true;
+    this.endpointUrl = config.endpointUrl?.trim() || null;
+    this.apiKey = config.apiKey?.trim() || null;
+    this.modelName = config.modelName?.trim() || "inclusionAI/LLaDA2.0-mini";
+    this.timeoutMs = Math.max(
+      500,
+      Math.min(60_000, Math.trunc(config.timeoutMs ?? BYO_SGLANG_DEFAULT_TIMEOUT_MS)),
+    );
+    this.fetchImpl = config.fetchImpl ?? globalThis.fetch;
+  }
+
+  isEnabled(): boolean {
+    return this.enabled;
+  }
+
+  getEndpointUrl(): string | null {
+    return this.endpointUrl;
+  }
+
+  configure(patch: Partial<Pick<ByoSglangConfig, "enabled" | "endpointUrl" | "apiKey" | "modelName">>): void {
+    if (patch.enabled !== undefined) this.enabled = patch.enabled === true;
+    if (patch.endpointUrl !== undefined) this.endpointUrl = patch.endpointUrl.trim() || null;
+    if (patch.apiKey !== undefined) this.apiKey = patch.apiKey.trim() || null;
+    if (patch.modelName !== undefined && patch.modelName.trim()) {
+      this.modelName = patch.modelName.trim();
+    }
+  }
+
+  async checkHealth(): Promise<ByoSglangHealthResult> {
+    const t0 = performance.now();
+    if (!this.enabled) {
+      return {
+        ok: false,
+        enabled: false,
+        endpointUrl: this.endpointUrl,
+        discoveredModels: [],
+        latencyMs: 0,
+        reason: "BYO LAN SGLang (LLaDA 2.0) sidecar is disabled by default (opt-in).",
+      };
+    }
+    const urlCheck = validateByoSglangEndpointUrl(this.endpointUrl ?? undefined);
+    if (!urlCheck.ok || !urlCheck.normalizedBaseUrl) {
+      return {
+        ok: false,
+        enabled: true,
+        endpointUrl: this.endpointUrl,
+        discoveredModels: [],
+        latencyMs: Number((performance.now() - t0).toFixed(2)),
+        reason: urlCheck.reason,
+      };
+    }
+
+    const modelsUrl = urlCheck.normalizedBaseUrl.endsWith("/v1")
+      ? `${urlCheck.normalizedBaseUrl}/models`
+      : `${urlCheck.normalizedBaseUrl}/v1/models`;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), this.timeoutMs);
+    try {
+      const res = await this.fetchImpl(modelsUrl, {
+        method: "GET",
+        headers: this.apiKey ? { authorization: `Bearer ${this.apiKey}` } : {},
+        signal: ctrl.signal,
+      });
+      const latencyMs = Number((performance.now() - t0).toFixed(2));
+      if (!res.ok) {
+        return {
+          ok: false,
+          enabled: true,
+          endpointUrl: urlCheck.normalizedBaseUrl,
+          discoveredModels: [],
+          latencyMs,
+          reason: `BYO SGLang /v1/models returned HTTP ${res.status}.`,
+        };
+      }
+      const data = (await res.json()) as { data?: Array<{ id?: string }> };
+      const models = Array.isArray(data.data)
+        ? data.data.map((m) => (typeof m.id === "string" ? m.id : "")).filter(Boolean)
+        : [];
+      return {
+        ok: true,
+        enabled: true,
+        endpointUrl: urlCheck.normalizedBaseUrl,
+        discoveredModels: models,
+        latencyMs,
+        reason: `Connected to BYO LAN SGLang server (${models.length} model(s) listed).`,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        enabled: true,
+        endpointUrl: urlCheck.normalizedBaseUrl,
+        discoveredModels: [],
+        latencyMs: Number((performance.now() - t0).toFixed(2)),
+        reason: `BYO SGLang unreachable: ${withoutSecrets(err instanceof Error ? err.message : String(err))}`,
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async executeEdit(
+    request: ByoSglangEditRequest,
+    options: { arFallback: () => Promise<string> | string },
+  ): Promise<ByoSglangEditResult> {
+    const t0 = performance.now();
+    if (!this.enabled) {
+      return {
+        modeUsed: "ar_fallback",
+        fallbackReason: "byo_sglang_disabled_opt_in",
+        modelId: this.modelName,
+        endpointUrl: this.endpointUrl,
+        outputText: await options.arFallback(),
+        completionTokens: 0,
+        wallClockMs: Number((performance.now() - t0).toFixed(2)),
+      };
+    }
+
+    const urlCheck = validateByoSglangEndpointUrl(this.endpointUrl ?? undefined);
+    if (!urlCheck.ok || !urlCheck.normalizedBaseUrl) {
+      return {
+        modeUsed: "ar_fallback",
+        fallbackReason: `invalid_byo_sglang_endpoint: ${urlCheck.reason}`,
+        modelId: this.modelName,
+        endpointUrl: this.endpointUrl,
+        outputText: await options.arFallback(),
+        completionTokens: 0,
+        wallClockMs: Number((performance.now() - t0).toFixed(2)),
+      };
+    }
+
+    const chatUrl = urlCheck.normalizedBaseUrl.endsWith("/v1")
+      ? `${urlCheck.normalizedBaseUrl}/chat/completions`
+      : `${urlCheck.normalizedBaseUrl}/v1/chat/completions`;
+
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), this.timeoutMs);
+    try {
+      const headers: Record<string, string> = { "content-type": "application/json" };
+      if (this.apiKey) headers["authorization"] = `Bearer ${this.apiKey}`;
+      const res = await this.fetchImpl(chatUrl, {
+        method: "POST",
+        headers,
+        signal: ctrl.signal,
+        body: JSON.stringify({
+          model: this.modelName,
+          temperature: request.temperature ?? 0,
+          max_tokens: Math.max(16, Math.min(2048, Math.trunc(request.maxTokens ?? 256))),
+          messages: [
+            {
+              role: "user",
+              content: request.originalText
+                ? `${request.prompt}\n\nOriginal:\n${request.originalText}`
+                : request.prompt,
+            },
+          ],
+        }),
+      });
+      if (!res.ok) {
+        return {
+          modeUsed: "ar_fallback",
+          fallbackReason: `byo_sglang_http_${res.status}`,
+          modelId: this.modelName,
+          endpointUrl: urlCheck.normalizedBaseUrl,
+          outputText: await options.arFallback(),
+          completionTokens: 0,
+          wallClockMs: Number((performance.now() - t0).toFixed(2)),
+        };
+      }
+      const data = (await res.json()) as {
+        choices?: Array<{ message?: { content?: string } }>;
+        usage?: { completion_tokens?: number };
+      };
+      const text = data.choices?.[0]?.message?.content;
+      if (typeof text !== "string" || text.length === 0) {
+        return {
+          modeUsed: "ar_fallback",
+          fallbackReason: "byo_sglang_empty_response",
+          modelId: this.modelName,
+          endpointUrl: urlCheck.normalizedBaseUrl,
+          outputText: await options.arFallback(),
+          completionTokens: 0,
+          wallClockMs: Number((performance.now() - t0).toFixed(2)),
+        };
+      }
+      return {
+        modeUsed: "byo_sglang_lan",
+        modelId: this.modelName,
+        endpointUrl: urlCheck.normalizedBaseUrl,
+        outputText: text,
+        completionTokens:
+          typeof data.usage?.completion_tokens === "number" ? data.usage.completion_tokens : 0,
+        wallClockMs: Number((performance.now() - t0).toFixed(2)),
+      };
+    } catch (err) {
+      return {
+        modeUsed: "ar_fallback",
+        fallbackReason: `byo_sglang_network_error: ${withoutSecrets(err instanceof Error ? err.message : String(err))}`,
+        modelId: this.modelName,
+        endpointUrl: urlCheck.normalizedBaseUrl,
+        outputText: await options.arFallback(),
+        completionTokens: 0,
+        wallClockMs: Number((performance.now() - t0).toFixed(2)),
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
 }
 
 // ─── BlockDiffusionSidecarController (Wired into ModelRouter) ─────────────────
@@ -760,13 +938,18 @@ export function runParallelBlockDiffusionEdit(
 export interface BlockDiffusionSidecarConfig {
   /** Strictly `false` by default (`BLOCK_DIFFUSION_ENABLED_BY_DEFAULT`). */
   readonly enabled?: boolean;
-  /** Selected sidecar model descriptor (defaults to `fast-dllm-v2-7b`). */
+  /** Selected sidecar model descriptor (defaults to `llada-2.0-mini`). */
   readonly model?: BlockDiffusionSidecarDescriptor | BlockDiffusionModelId;
   /** Minimum confidence threshold before falling back to AR baseline (default `0.78`). */
   readonly minConfidenceThreshold?: number;
   /** Initial 3-run AR-parity evaluation runs (tool execution stays hard-blocked until gate passes!). */
   readonly promotionRuns?: readonly DllmEvalRunSample[];
   readonly arBaselineConfidenceFloor?: number;
+  /** Optional BYO LAN SGLang server endpoint (`http(s)://127.0.0.1:...` or private LAN). */
+  readonly sglangEndpointUrl?: string;
+  readonly sglangApiKey?: string;
+  readonly sglangTimeoutMs?: number;
+  readonly fetchImpl?: typeof fetch;
 }
 
 export interface BlockDiffusionToolExecutionResult {
@@ -795,11 +978,12 @@ export class BlockDiffusionSidecarController {
   private descriptor: BlockDiffusionSidecarDescriptor;
   private minConfidenceThreshold: number;
   private promotionStatus: DllmPromotionGateResult;
+  private readonly sglangClient: ByoSglangLladaClient;
   private readonly compiledSchemaCache = new Map<string, CompiledDconstrainSchema>();
 
   constructor(config: BlockDiffusionSidecarConfig = {}) {
     this.enabled = config.enabled === true;
-    this.descriptor = this.resolveAndValidateDescriptor(config.model ?? "fast-dllm-v2-7b");
+    this.descriptor = this.resolveAndValidateDescriptor(config.model ?? "llada-2.0-mini");
     this.minConfidenceThreshold =
       typeof config.minConfidenceThreshold === "number" && Number.isFinite(config.minConfidenceThreshold)
         ? Math.max(0.5, Math.min(0.99, config.minConfidenceThreshold))
@@ -809,6 +993,14 @@ export class BlockDiffusionSidecarController {
       ...(config.arBaselineConfidenceFloor !== undefined
         ? { arBaselineConfidenceFloor: config.arBaselineConfidenceFloor }
         : {}),
+    });
+    this.sglangClient = new ByoSglangLladaClient({
+      enabled: this.enabled,
+      ...(config.sglangEndpointUrl ? { endpointUrl: config.sglangEndpointUrl } : {}),
+      ...(config.sglangApiKey ? { apiKey: config.sglangApiKey } : {}),
+      modelName: this.descriptor.hfRepo,
+      ...(config.sglangTimeoutMs !== undefined ? { timeoutMs: config.sglangTimeoutMs } : {}),
+      ...(config.fetchImpl ? { fetchImpl: config.fetchImpl } : {}),
     });
   }
 
@@ -839,10 +1031,36 @@ export class BlockDiffusionSidecarController {
 
   setEnabled(enabled: boolean): void {
     this.enabled = enabled === true;
+    this.sglangClient.configure({ enabled: this.enabled });
+  }
+
+  configureByoSglang(patch: { endpointUrl?: string; apiKey?: string; enabled?: boolean }): void {
+    if (patch.enabled !== undefined) this.enabled = patch.enabled === true;
+    this.sglangClient.configure({
+      ...patch,
+      enabled: this.enabled,
+      modelName: this.descriptor.hfRepo,
+    });
+  }
+
+  getByoSglangClient(): ByoSglangLladaClient {
+    return this.sglangClient;
+  }
+
+  checkByoSglangHealth(): Promise<ByoSglangHealthResult> {
+    return this.sglangClient.checkHealth();
+  }
+
+  executeByoSglangEdit(
+    request: ByoSglangEditRequest,
+    options: { arFallback: () => Promise<string> | string },
+  ): Promise<ByoSglangEditResult> {
+    return this.sglangClient.executeEdit(request, options);
   }
 
   selectModel(model: BlockDiffusionSidecarDescriptor | BlockDiffusionModelId): BlockDiffusionSidecarDescriptor {
     this.descriptor = this.resolveAndValidateDescriptor(model);
+    this.sglangClient.configure({ modelName: this.descriptor.hfRepo });
     return this.descriptor;
   }
 

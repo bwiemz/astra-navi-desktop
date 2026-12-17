@@ -4,6 +4,11 @@ import { lstat, mkdir, mkdtemp, rm } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { basename, join, posix, resolve, win32 } from "node:path";
 import { gunzipSync, inflateRawSync } from "node:zlib";
+import {
+  inspectCudaPluginSm120aCapability,
+  type CudaPluginSm120aInspection,
+  type GpuQuantExecFileFn,
+} from "./gpuQuantSupport.ts";
 import { openNoFollow } from "./noFollowOpen.ts";
 import { isNetworkPath } from "./pathIdentity.ts";
 import { dataDir as defaultDataDir } from "./paths.ts";
@@ -1215,6 +1220,12 @@ export interface ProvisionLlamaGpuPluginOptions {
   pinnedArtifactOrigins?: readonly PinnedOriginRule[];
   allowedRedirectOrigins?: readonly string[];
   maxUncompressedBytes?: number;
+  /** Optional `requireBlackwellSm120a`: when true on CUDA targets, verifies ELF/PTX `sm_120a` cubin slices after SHA-256 staging (fail-closed if missing). */
+  requireBlackwellSm120a?: boolean;
+  /** Optional custom `cuobjdump` path / marker inspector overrides for Blackwell `sm_120a` inspection. */
+  cuobjdumpBinary?: string | null;
+  blackwellExecFileImpl?: GpuQuantExecFileFn;
+  blackwellInspectMarkersImpl?: (filePath: string, markers: readonly string[]) => Promise<string[]>;
   nowMs?: () => number;
   fetchImpl?: typeof fetch;
 }
@@ -1230,6 +1241,8 @@ export type ProvisionLlamaGpuPluginResult =
       pluginSha256: string;
       env: NodeJS.ProcessEnv;
       floor: UpdateFloorState | null;
+      /** Verified ELF/PTX `sm_120a` inspection result when provisioning CUDA targets (binary check only; separate from live GGUF execution). */
+      blackwellCapability?: CudaPluginSm120aInspection;
     }
   | {
       ok: false;
@@ -1243,9 +1256,27 @@ export type ProvisionLlamaGpuPluginResult =
         | "DOWNLOAD_FAILED"
         | "EXTRACT_FAILED"
         | "PLUGIN_SHA256_MISMATCH"
-        | "STAGING_FAILED";
+        | "STAGING_FAILED"
+        | "BLACKWELL_SM120A_MISSING";
       reason: string;
     };
+
+/**
+ * Inspects an already-provisioned (or system `cuda_v13/libggml-cuda.so`) GGML GPU plugin for
+ * compiled Blackwell `sm_120a` ELF/PTX cubin slices and FP4 kernel symbols.
+ * Explicitly separates binary ELF/PTX capability from live GGUF runtime execution.
+ */
+export async function inspectProvisionedGpuPluginBlackwellCapability(
+  pluginPath: string,
+  options?: {
+    timeoutMs?: number;
+    cuobjdumpBinary?: string | null;
+    execFileImpl?: GpuQuantExecFileFn;
+    inspectMarkersImpl?: (filePath: string, markers: readonly string[]) => Promise<string[]>;
+  },
+): Promise<CudaPluginSm120aInspection> {
+  return inspectCudaPluginSm120aCapability(pluginPath, options);
+}
 
 /**
  * Provisions a verified `GGML_BACKEND_DL=ON` GPU backend plugin strictly on explicit user consent:
@@ -1432,6 +1463,25 @@ export async function provisionLlamaGpuPlugin(
     };
   }
 
+  let blackwellCapability: CudaPluginSm120aInspection | undefined;
+  if (spec.backendKind === "cuda" && (options.requireBlackwellSm120a === true || options.blackwellInspectMarkersImpl || options.blackwellExecFileImpl)) {
+    blackwellCapability = await inspectProvisionedGpuPluginBlackwellCapability(installedPluginPath, {
+      ...(options.cuobjdumpBinary !== undefined ? { cuobjdumpBinary: options.cuobjdumpBinary } : {}),
+      ...(options.blackwellExecFileImpl ? { execFileImpl: options.blackwellExecFileImpl } : {}),
+      ...(options.blackwellInspectMarkersImpl
+        ? { inspectMarkersImpl: options.blackwellInspectMarkersImpl }
+        : {}),
+    });
+    if (options.requireBlackwellSm120a === true && !blackwellCapability.hasSm120aCubin) {
+      await rm(installedPluginPath, { force: true }).catch(() => undefined);
+      return {
+        ok: false,
+        code: "BLACKWELL_SM120A_MISSING",
+        reason: `Refused CUDA plugin "${spec.id}": requireBlackwellSm120a=true but staged plugin lacks verified sm_120a ELF/PTX cubin slices (${blackwellCapability.reason}).`,
+      };
+    }
+  }
+
   recordGpuPluginDigest(installedPluginPath, preLoad.sha256);
 
   let updatedFloor: UpdateFloorState | null = floorState;
@@ -1464,5 +1514,6 @@ export async function provisionLlamaGpuPlugin(
     pluginSha256: preLoad.sha256,
     env: dynamicEnv,
     floor: updatedFloor,
+    ...(blackwellCapability ? { blackwellCapability } : {}),
   };
 }

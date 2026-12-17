@@ -22,6 +22,7 @@
  *   node scripts/eval-v53-clusters-dllm.ts --json
  */
 import { X509Certificate } from "node:crypto";
+import { createServer as createHttpServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { resolve } from "node:path";
 import { createServer as createTlsServer, type Server as TlsServer } from "node:tls";
@@ -33,6 +34,8 @@ import {
   BlockDiffusionSidecarController,
   DCONSTRAIN_REFERENCE_METRICS,
   evaluateDllmPromotionGate,
+  LOCAL_BLOCK_DIFFUSION_RETIRED,
+  LOCAL_SIMULATED_SPEEDUP_RETIRED,
   validateBlockDiffusionModelCandidate,
 } from "../src/core/blockDiffusionSidecar.ts";
 import {
@@ -100,12 +103,12 @@ export interface V53ClustersDllmEvalReport {
   readonly blockDiffusionSidecar: {
     readonly passed: boolean;
     readonly enabledByDefault: boolean;
+    readonly localSimulatedSpeedupRetired: boolean;
     readonly catalogAllApache2Pinned: boolean;
     readonly diffuCoderHardBlocked: boolean;
     readonly mercury2HardBlocked: boolean;
-    readonly meanEditSpeedup: number;
-    readonly minEditSpeedup: number;
-    readonly confidenceDropFallbackOk: boolean;
+    readonly byoSglangLoopbackRoundtripOk: boolean;
+    readonly arFallbackOnDisabledOk: boolean;
     readonly promotionGatePassesOnParity: boolean;
     readonly promotionGateBlocksLowAccuracy: boolean;
     readonly promotionGateBlocksSingleFuzzFailure: boolean;
@@ -993,7 +996,7 @@ async function runDconstrainEval(): Promise<V53ClustersDllmEvalReport["dconstrai
 
 // ─── 4. Opt-In Apache-2.0 Block-Diffusion Sidecar & Promotion Gate Eval ───────
 
-function runBlockDiffusionEval(): V53ClustersDllmEvalReport["blockDiffusionSidecar"] {
+async function runBlockDiffusionEval(): Promise<V53ClustersDllmEvalReport["blockDiffusionSidecar"]> {
   const catalogAllApache2Pinned =
     BLOCK_DIFFUSION_SIDECAR_CATALOG.length >= 2 &&
     BLOCK_DIFFUSION_SIDECAR_CATALOG.every(
@@ -1037,51 +1040,86 @@ function runBlockDiffusionEval(): V53ClustersDllmEvalReport["blockDiffusionSidec
     notes: "Proprietary API",
   });
 
-  // Benchmark parallel block-diffusion editing vs sequential AR baseline across 10 tasks
-  const controller = new BlockDiffusionSidecarController({
+  // Verify local simulated 4.67x claim is retired (always falls back cleanly to AR baseline).
+  const retiredController = new BlockDiffusionSidecarController({
     enabled: true,
-    model: "fast-dllm-v2-7b",
+    model: "llada-2.0-mini",
   });
-  const speedups: number[] = [];
-  for (let i = 0; i < 10; i += 1) {
-    const tokenCount = 32 + i * 8;
-    const proposedTokens = Array.from({ length: tokenCount }, (_, idx) => `tok${idx} `);
-    const confidences = Array.from({ length: tokenCount }, (_, idx) =>
-      idx % 7 === 0 ? 0.81 : 0.94,
-    );
-    const editRes = controller.executeEdit(
-      {
-        taskKind: i % 2 === 0 ? "localized_code_edit" : "short_reply",
-        originalText: "const oldVal = 1;",
-        proposedTokens,
-        tokenConfidences: confidences,
-        blockSize: 16,
-      },
-      { arFallback: () => "ar-fallback" },
-    );
-    if (editRes.modeUsed === "block_diffusion") {
-      speedups.push(editRes.stepSpeedup);
-    }
-  }
-  const meanEditSpeedup = Number(
-    (speedups.reduce((a, b) => a + b, 0) / Math.max(1, speedups.length)).toFixed(2),
-  );
-  const minEditSpeedup = Number((speedups.length > 0 ? Math.min(...speedups) : 0).toFixed(2));
-
-  // Verify confidence-drop clean AR fallback
-  const lowConfRes = controller.executeEdit(
+  const retiredLocalRes = retiredController.executeEdit(
     {
       taskKind: "localized_code_edit",
-      originalText: "function f() {}",
-      proposedTokens: ["function ", "f() ", "{ ", "return ", "42; ", "}"],
-      tokenConfidences: [0.45, 0.52, 0.41, 0.55, 0.49, 0.50],
+      originalText: "const oldVal = 1;",
+      proposedTokens: ["const ", "newVal ", "= ", "2;"],
     },
-    { arFallback: () => "function f() { return 42; } // ar-baseline" },
+    { arFallback: () => "const newVal = 2; // ar-baseline" },
   );
-  const confidenceDropFallbackOk =
-    lowConfRes.modeUsed === "ar_fallback" &&
-    (lowConfRes.fallbackReason ?? "").includes("confidence_drop") &&
-    lowConfRes.outputText.includes("ar-baseline");
+  const localSimulatedSpeedupRetired =
+    LOCAL_BLOCK_DIFFUSION_RETIRED &&
+    LOCAL_SIMULATED_SPEEDUP_RETIRED &&
+    retiredLocalRes.modeUsed === "ar_fallback" &&
+    retiredLocalRes.stepSpeedup === 1 &&
+    (retiredLocalRes.fallbackReason ?? "").includes("local_simulated_block_diffusion_retired");
+
+  // Spin up an ephemeral loopback HTTP server emulating BYO LAN SGLang (LLaDA 2.0) OpenAI API.
+  const sglangSrv = createHttpServer((req, res) => {
+    if (req.method === "GET" && req.url === "/v1/models") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ data: [{ id: "inclusionAI/LLaDA2.0-mini" }] }));
+      return;
+    }
+    if (req.method === "POST" && req.url === "/v1/chat/completions") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          choices: [{ message: { content: "const newVal = 2; // sglang-llada-lan" } }],
+          usage: { completion_tokens: 9 },
+        }),
+      );
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  sglangSrv.unref();
+  await new Promise<void>((resolveListen, rejectListen) => {
+    sglangSrv.once("error", rejectListen);
+    sglangSrv.listen(0, "127.0.0.1", () => {
+      sglangSrv.off("error", rejectListen);
+      resolveListen();
+    });
+  });
+  const sglangPort = (sglangSrv.address() as AddressInfo).port;
+
+  let byoSglangLoopbackRoundtripOk: boolean;
+  let arFallbackOnDisabledOk: boolean;
+  try {
+    const disabledCtrl = new BlockDiffusionSidecarController({
+      enabled: false,
+      model: "llada-2.0-mini",
+      sglangEndpointUrl: `http://127.0.0.1:${sglangPort}`,
+    });
+    const disabledEdit = await disabledCtrl.executeByoSglangEdit(
+      { taskKind: "localized_code_edit", prompt: "Update constant" },
+      { arFallback: () => "ar-disabled-fallback" },
+    );
+    arFallbackOnDisabledOk =
+      disabledEdit.modeUsed === "ar_fallback" &&
+      disabledEdit.outputText === "ar-disabled-fallback";
+
+    disabledCtrl.setEnabled(true);
+    const health = await disabledCtrl.checkByoSglangHealth();
+    const liveEdit = await disabledCtrl.executeByoSglangEdit(
+      { taskKind: "localized_code_edit", prompt: "Update constant", originalText: "const oldVal = 1;" },
+      { arFallback: () => "unexpected-fallback" },
+    );
+    byoSglangLoopbackRoundtripOk =
+      health.ok &&
+      health.discoveredModels.includes("inclusionAI/LLaDA2.0-mini") &&
+      liveEdit.modeUsed === "byo_sglang_lan" &&
+      liveEdit.outputText.includes("sglang-llada-lan");
+  } finally {
+    await new Promise<void>((done) => sglangSrv.close(() => done()));
+  }
 
   // Verify locked 3-run AR-parity promotion gate kill-criterion
   const parityPass = evaluateDllmPromotionGate({
@@ -1121,12 +1159,12 @@ function runBlockDiffusionEval(): V53ClustersDllmEvalReport["blockDiffusionSidec
 
   const passed =
     BLOCK_DIFFUSION_ENABLED_BY_DEFAULT === false &&
+    localSimulatedSpeedupRetired &&
     catalogAllApache2Pinned &&
     !diffuCoderRes.allowed &&
     !mercury2Res.allowed &&
-    meanEditSpeedup >= 2.0 &&
-    minEditSpeedup >= 2.0 &&
-    confidenceDropFallbackOk &&
+    byoSglangLoopbackRoundtripOk &&
+    arFallbackOnDisabledOk &&
     parityPass.promoted &&
     parityPass.toolExecutionAllowed &&
     !lowAccBlock.toolExecutionAllowed &&
@@ -1141,12 +1179,12 @@ function runBlockDiffusionEval(): V53ClustersDllmEvalReport["blockDiffusionSidec
   return {
     passed,
     enabledByDefault: BLOCK_DIFFUSION_ENABLED_BY_DEFAULT,
+    localSimulatedSpeedupRetired,
     catalogAllApache2Pinned,
     diffuCoderHardBlocked: !diffuCoderRes.allowed,
     mercury2HardBlocked: !mercury2Res.allowed,
-    meanEditSpeedup,
-    minEditSpeedup,
-    confidenceDropFallbackOk,
+    byoSglangLoopbackRoundtripOk,
+    arFallbackOnDisabledOk,
     promotionGatePassesOnParity: parityPass.promoted && parityPass.toolExecutionAllowed,
     promotionGateBlocksLowAccuracy: !lowAccBlock.toolExecutionAllowed && lowAccBlock.code === "BELOW_AR_PARITY_FLOOR",
     promotionGateBlocksSingleFuzzFailure: !fuzzBlock.toolExecutionAllowed && fuzzBlock.code === "FUZZ_CASE_FAILED",
@@ -1161,7 +1199,7 @@ export async function runV53ClustersDllmEval(): Promise<V53ClustersDllmEvalRepor
   const homeClusterMtls = await runHomeClusterMtlsEval();
   const hostRamKvTiering = await runHostRamKvTieringEval();
   const dconstrainCompiler = await runDconstrainEval();
-  const blockDiffusionSidecar = runBlockDiffusionEval();
+  const blockDiffusionSidecar = await runBlockDiffusionEval();
 
   return {
     passed:
@@ -1205,8 +1243,8 @@ if (isMain) {
         `securityNonBypass=${report.dconstrainCompiler.securityNonBypassVerified})`,
     );
     console.log(
-      `  4. Opt-In Apache-2.0 Block-Diffusion Sidecar: ${report.blockDiffusionSidecar.passed ? "PASS" : "FAIL"} ` +
-        `(meanEditSpeedup=${report.blockDiffusionSidecar.meanEditSpeedup}x [min ${report.blockDiffusionSidecar.minEditSpeedup}x], ` +
+      `  4. Opt-In BYO LAN SGLang (LLaDA 2.0, local sim retired): ${report.blockDiffusionSidecar.passed ? "PASS" : "FAIL"} ` +
+        `(localSimRetired=${report.blockDiffusionSidecar.localSimulatedSpeedupRetired}, byoSglangOk=${report.blockDiffusionSidecar.byoSglangLoopbackRoundtripOk}, ` +
         `DiffuCoderBlocked=${report.blockDiffusionSidecar.diffuCoderHardBlocked}, Mercury2Blocked=${report.blockDiffusionSidecar.mercury2HardBlocked}, ` +
         `3RunGate=${report.blockDiffusionSidecar.promotionGatePassesOnParity}/${report.blockDiffusionSidecar.promotionGateBlocksLowAccuracy}/${report.blockDiffusionSidecar.promotionGateBlocksSingleFuzzFailure}/${report.blockDiffusionSidecar.promotionGateBlocksSingleInjectionFailure})`,
     );

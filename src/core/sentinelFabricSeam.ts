@@ -19,6 +19,9 @@ export type SentinelBackendKind =
   | "ort-cpu"
   | "npu"
   | "openvino-npu"
+  | "onnxruntime-genai-npu"
+  | "litert-lm-npu"
+  | "llama-cpu-ternary"
   | "bitnet-cpu"
   | "deterministic-cpu";
 

@@ -123,6 +123,7 @@ import type {
 import type { MemoryOsStore } from "../core/memoryOs.ts";
 import { registerMemoryOsPrivacyIpc } from "./settingsHandlers/memoryOsPrivacyIpc.ts";
 import { registerOnboardingShippingIpc } from "./settingsHandlers/onboardingShippingIpc.ts";
+import { registerComputeAudioIpc } from "./settingsHandlers/computeAudioIpc.ts";
 import { registerMissionRecoveryIpc } from "./settingsHandlers/missionRecoveryIpc.ts";
 import { registerProjectWatchIpc } from "./settingsHandlers/projectWatchIpc.ts";
 import { registerSecurityGrantsIpc } from "./settingsHandlers/securityGrantsIpc.ts";
@@ -1774,6 +1775,11 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
           settingsWindow.webContents.send(channel, payload);
         }
       },
+    });
+
+    registerComputeAudioIpc({
+      deps,
+      assertSettingsWindow,
     });
   }
 

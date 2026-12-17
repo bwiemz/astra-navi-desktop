@@ -2132,3 +2132,57 @@ export async function withLiveUtteranceOmniEar<TResult>(
     }
   }
 }
+
+export interface VllmOmniOpenAiAudioChatBody {
+  readonly model: string;
+  readonly temperature: number;
+  readonly max_tokens: number;
+  readonly messages: readonly [
+    {
+      readonly role: "user";
+      readonly content: readonly [
+        { readonly type: "text"; readonly text: string },
+        {
+          readonly type: "input_audio";
+          readonly input_audio: {
+            readonly data: string;
+            readonly format: OmniAudioFormat;
+          };
+        },
+      ];
+    },
+  ];
+}
+
+/**
+ * Builds an OpenAI-compatible `vLLM-Omni` (`Qwen3-Omni-30B-A3B`) multimodal audio chat payload
+ * carrying *WhisperInject* quarantine text framing plus the validated RAM-only audio bytes.
+ */
+export function buildVllmOmniAudioChatBody(options: {
+  readonly model: string;
+  readonly payload: OmniAudioInputPayload;
+  readonly quarantinedTurn: QuarantinedAudioTurn;
+  readonly maxTokens?: number;
+  readonly temperature?: number;
+}): VllmOmniOpenAiAudioChatBody {
+  return {
+    model: options.model.trim() || "Qwen/Qwen3-Omni-30B-A3B-Instruct",
+    temperature: options.temperature ?? 0.2,
+    max_tokens: Math.max(32, Math.min(2_048, Math.trunc(options.maxTokens ?? 256))),
+    messages: [
+      {
+        role: "user",
+        content: [
+          { type: "text", text: options.quarantinedTurn.content },
+          {
+            type: "input_audio",
+            input_audio: {
+              data: options.payload.data.toString("base64"),
+              format: options.payload.format,
+            },
+          },
+        ],
+      },
+    ],
+  };
+}
