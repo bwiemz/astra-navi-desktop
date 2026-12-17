@@ -1,3 +1,6 @@
+import type { HardwareFitAssessment } from "../../../core/hardwareFit.ts";
+import type { LocalServerDiscoveryResult } from "../../../core/localServerDiscovery.ts";
+import type { TwoStageOnboardingSnapshot } from "../../../core/twoStageOnboarding.ts";
 import {
   planHonestVoicePreview,
   type HonestVoicePreviewPlan,
@@ -5,7 +8,7 @@ import {
   type SettingsPatch,
   type SettingsView,
 } from "../../../shared/settings.ts";
-import { bridge, element, fill, ipcErrorText, stamped } from "./dom.ts";
+import { bridge, element, fill, ipcErrorText, stamp, stamped } from "./dom.ts";
 
 export { planHonestVoicePreview, type HonestVoicePreviewPlan };
 
@@ -18,6 +21,211 @@ let wizardOpenedOnce = false;
 let wizardDismissed = false;
 let activePreviewAudio: HTMLAudioElement | null = null;
 let latestDownloadStatus: ModelDownloadStatusView | null = null;
+let latestTwoStageSnapshot: TwoStageOnboardingSnapshot | null = null;
+
+function renderHardwareFitBadge(fit: HardwareFitAssessment): void {
+  const badge = document.getElementById("wiz-hw-fit-badge");
+  const detail = document.getElementById("wiz-hw-fit-detail");
+  if (badge) {
+    badge.textContent = fit.badgeLabel;
+    badge.dataset["fitTier"] = fit.tier;
+    badge.className =
+      fit.tone === "ok"
+        ? "mcp-badge mcp-badge-ok"
+        : fit.tone === "warn"
+          ? "mcp-badge mcp-badge-warn"
+          : "mcp-badge mcp-badge-off";
+  }
+  if (detail) {
+    detail.textContent = `${fit.detail} Stage 1 (~${Math.round(fit.stage1SizeBytes / 1e6)} MB 0.8B) ~${fit.estimatedStage1SecondsAt100Mbps}s @ 100 Mbps; Stage 2 primary ~${fit.estimatedStage2SecondsAt100Mbps}s in background.`;
+  }
+}
+
+export function refreshHardwareFitWizard(): void {
+  const api = bridge.onboardingShipping;
+  if (!api) return;
+  const tierEl = document.getElementById("wiz-brain-select") as HTMLSelectElement | null;
+  const tier = tierEl?.value || "auto";
+  void api
+    .assessHardwareFit(tier)
+    .then(renderHardwareFitBadge)
+    .catch(() => {
+      const badge = document.getElementById("wiz-hw-fit-badge");
+      if (badge) badge.textContent = "Fit check unavailable";
+    });
+}
+
+function renderTwoStageProgress(snapshot: TwoStageOnboardingSnapshot): void {
+  latestTwoStageSnapshot = snapshot;
+  const s1Bar = document.getElementById("wiz-two-stage-stage1-bar") as HTMLProgressElement | null;
+  const s2Bar = document.getElementById("wiz-two-stage-stage2-bar") as HTMLProgressElement | null;
+  const statusEl = document.getElementById("wiz-two-stage-status");
+  const hotSwapBadge = document.getElementById("wiz-two-stage-hotswap-badge");
+  const startBtn = document.getElementById("wiz-two-stage-start-btn") as HTMLButtonElement | null;
+  const pauseBtn = document.getElementById("wiz-two-stage-pause-btn") as HTMLButtonElement | null;
+  const cancelBtn = document.getElementById("wiz-two-stage-cancel-btn") as HTMLButtonElement | null;
+
+  const pct = (received: number, total: number, phase?: string): number => {
+    if (phase === "ready") return 100;
+    if (total <= 0) return 0;
+    return Math.max(0, Math.min(100, Math.round((received / total) * 100)));
+  };
+
+  if (s1Bar) {
+    s1Bar.value = snapshot.stage1
+      ? pct(snapshot.stage1.receivedBytes, snapshot.stage1.totalBytes, snapshot.stage1.phase)
+      : 0;
+  }
+  if (s2Bar) {
+    s2Bar.value = snapshot.stage2
+      ? pct(snapshot.stage2.receivedBytes, snapshot.stage2.totalBytes, snapshot.stage2.phase)
+      : 0;
+  }
+
+  const running =
+    snapshot.state === "stage1-downloading" ||
+    snapshot.state === "stage1-ready-stage2-downloading";
+  const paused = snapshot.state === "paused";
+
+  if (startBtn) {
+    startBtn.disabled = running;
+    startBtn.textContent = paused
+      ? "Resume Two-Stage Warmup"
+      : snapshot.state === "complete"
+        ? "Two-Stage Ready"
+        : "Start <90s Two-Stage Warmup";
+  }
+  if (pauseBtn) {
+    pauseBtn.disabled = !running && !paused;
+    pauseBtn.textContent = paused ? "Resume Warmup" : "Pause Warmup";
+  }
+  if (cancelBtn) {
+    cancelBtn.disabled = !running && !paused;
+  }
+
+  if (hotSwapBadge) {
+    if (snapshot.hotSwapState === "swapped") {
+      hotSwapBadge.className = "mcp-badge mcp-badge-ok";
+      hotSwapBadge.textContent = `Hot-swap: ${snapshot.activeModel?.label ?? "Primary active"}`;
+    } else if (snapshot.hotSwapState === "queued-for-turn-boundary") {
+      hotSwapBadge.className = "mcp-badge mcp-badge-warn";
+      hotSwapBadge.textContent = "Hot-swap: queued for turn boundary";
+    } else if (snapshot.hotSwapState === "stage1-active") {
+      hotSwapBadge.className = "mcp-badge mcp-badge-ok";
+      hotSwapBadge.textContent = "Stage 1 live · Stage 2 downloading";
+    } else if (snapshot.hotSwapState === "local-server-active") {
+      hotSwapBadge.className = "mcp-badge mcp-badge-ok";
+      hotSwapBadge.textContent = `Local server active (<15s)`;
+    } else {
+      hotSwapBadge.className = "mcp-badge mcp-badge-off";
+      hotSwapBadge.textContent = "Hot-swap: idle";
+    }
+  }
+
+  if (statusEl) {
+    if (snapshot.state === "error" && snapshot.error) {
+      statusEl.textContent = `Warmup error: ${snapshot.error}`;
+    } else if (snapshot.hotSwapState === "local-server-active" && snapshot.activeModel) {
+      statusEl.textContent = `Connected to local server: ${snapshot.activeModel.label} (${snapshot.activeModel.pathOrUrl}).`;
+    } else if (snapshot.state === "complete" && snapshot.activeModel) {
+      statusEl.textContent = `Active model: ${snapshot.activeModel.label} (SHA-256 verified, ${snapshot.hotSwapHistory.length} clean hot-swap(s)).`;
+    } else if (snapshot.state === "queued-hotswap") {
+      statusEl.textContent = `Stage 2 verified on disk; waiting for active turn to finish before hot-swapping cleanly.`;
+    } else if (snapshot.state === "stage1-ready-stage2-downloading") {
+      const s2Pct = snapshot.stage2
+        ? pct(snapshot.stage2.receivedBytes, snapshot.stage2.totalBytes, snapshot.stage2.phase)
+        : 0;
+      statusEl.textContent = `Stage 1 live for instant replies! Stage 2 (${snapshot.stage2?.artifact.label ?? "primary"}) downloading in background: ${s2Pct}%.`;
+    } else if (snapshot.state === "stage1-downloading") {
+      const s1Pct = snapshot.stage1
+        ? pct(snapshot.stage1.receivedBytes, snapshot.stage1.totalBytes, snapshot.stage1.phase)
+        : 0;
+      statusEl.textContent = `Downloading Stage 1 instant warmup (${snapshot.stage1?.artifact.fileName ?? "0.8B"}): ${s1Pct}%…`;
+    } else if (snapshot.state === "paused") {
+      statusEl.textContent = "Two-stage warmup paused (partial .part file kept for HTTP Range resume).";
+    } else if (snapshot.state === "cancelled") {
+      statusEl.textContent = "Two-stage warmup cancelled.";
+    }
+  }
+}
+
+function renderDiscoveredLocalServers(
+  result: LocalServerDiscoveryResult,
+  onView: (view: SettingsView) => void,
+): void {
+  const statusEl = document.getElementById("wiz-discover-local-status");
+  const listEl = document.getElementById("wiz-local-servers-list");
+  if (statusEl) {
+    statusEl.textContent =
+      result.reachableCount > 0
+        ? `Found ${result.reachableCount} loopback server(s) on 127.0.0.1 in ${result.elapsedMs}ms. Click "Use This Local Server" to bind (never auto-bound).`
+        : `Scanned 127.0.0.1 (Ollama 11434, LM Studio 1234, llama-server 8080) in ${result.elapsedMs}ms: no local server detected.`;
+  }
+  if (!listEl) return;
+
+  listEl.replaceChildren(
+    ...result.servers.map((srv) => {
+      const li = document.createElement("li");
+      li.dataset["localServer"] = srv.id;
+      const info = document.createElement("div");
+      const title = document.createElement("strong");
+      title.textContent = srv.label;
+      const meta = document.createElement("span");
+      meta.className = "why";
+      meta.textContent = srv.reachable
+        ? ` — Reachable (${srv.latencyMs}ms) · ${srv.models.length} model(s)${srv.recommendedModel ? ` (suggested: ${srv.recommendedModel})` : ""}`
+        : ` — Not running (${srv.error ?? "no response"})`;
+      info.append(title, meta);
+      li.append(info);
+
+      if (srv.reachable) {
+        const actions = document.createElement("div");
+        actions.className = "backup-actions";
+        const modelToBind = srv.recommendedModel ?? srv.models[0] ?? "default";
+        const bindBtn = document.createElement("button");
+        bindBtn.type = "button";
+        bindBtn.className = "quiet";
+        bindBtn.dataset["bindLocalServer"] = srv.id;
+        bindBtn.textContent = `Use ${srv.id} (${modelToBind})`;
+        bindBtn.addEventListener("click", () => {
+          const api = bridge.onboardingShipping;
+          if (!api) return;
+          bindBtn.disabled = true;
+          void api
+            .bindLocalServer({
+              serverKind: srv.id,
+              baseUrl: srv.baseUrl,
+              model: modelToBind,
+              explicitUserClick: true,
+            })
+            .then((res) => {
+              if (res.ok) {
+                onView(res.view);
+                renderTwoStageProgress(res.twoStage);
+                if (statusEl) {
+                  statusEl.textContent = `Bound ${res.boundServer.serverKind} at ${res.boundServer.baseUrl} (model: ${res.boundServer.model}). Ready in <15s!`;
+                }
+                stamp(`Bound local server ${res.boundServer.serverKind}`);
+              } else if (statusEl) {
+                statusEl.textContent = `Could not bind local server: ${res.error}`;
+              }
+            })
+            .catch((error: unknown) => {
+              if (statusEl) {
+                statusEl.textContent = ipcErrorText(error, "Could not bind local server.");
+              }
+            })
+            .finally(() => {
+              bindBtn.disabled = false;
+            });
+        });
+        actions.append(bindBtn);
+        li.append(actions);
+      }
+      return li;
+    }),
+  );
+}
 
 function formatGb(bytes: number): string {
   return `${(bytes / 1e9).toFixed(2)} GB`;
@@ -195,10 +403,12 @@ export function refreshHardwareWizard(): void {
         tierSelect.value = hw.recommendedTier;
       }
       refreshDiskSpaceWizard();
+      refreshHardwareFitWizard();
     })
     .catch(() => {
       summary.textContent = "Could not probe GPU; you can still select a brain tier below.";
       refreshDiskSpaceWizard();
+      refreshHardwareFitWizard();
     });
 }
 
@@ -315,7 +525,88 @@ export function wireOnboarding(
   );
   element<HTMLSelectElement>("wiz-brain-select").addEventListener("change", () => {
     refreshDiskSpaceWizard();
+    refreshHardwareFitWizard();
   });
+
+  // Phase v6.1 Track 2: Loopback local server discovery (strictly explicit user click, zero cold-boot network)
+  const discoverBtn = document.getElementById("wiz-discover-local-btn") as HTMLButtonElement | null;
+  discoverBtn?.addEventListener("click", () => {
+    const api = bridge.onboardingShipping;
+    const statusEl = document.getElementById("wiz-discover-local-status");
+    if (!api) return;
+    discoverBtn.disabled = true;
+    if (statusEl) statusEl.textContent = "Scanning loopback 127.0.0.1 (11434, 1234, 8080)…";
+    void api
+      .discoverLocalServers()
+      .then((res) => {
+        renderDiscoveredLocalServers(res, onView);
+        refreshHardwareFitWizard();
+      })
+      .catch((error: unknown) => {
+        if (statusEl) {
+          statusEl.textContent = ipcErrorText(error, "Loopback local server scan failed.");
+        }
+      })
+      .finally(() => {
+        discoverBtn.disabled = false;
+      });
+  });
+
+  // Phase v6.1 Track 2: Two-Stage Instant Warmup controls
+  const twoStageStartBtn = document.getElementById(
+    "wiz-two-stage-start-btn",
+  ) as HTMLButtonElement | null;
+  const twoStagePauseBtn = document.getElementById(
+    "wiz-two-stage-pause-btn",
+  ) as HTMLButtonElement | null;
+  const twoStageCancelBtn = document.getElementById(
+    "wiz-two-stage-cancel-btn",
+  ) as HTMLButtonElement | null;
+
+  twoStageStartBtn?.addEventListener("click", () => {
+    const api = bridge.onboardingShipping;
+    if (!api) return;
+    const tier = element<HTMLSelectElement>("wiz-brain-select").value || "auto";
+    const call =
+      latestTwoStageSnapshot?.state === "paused"
+        ? api.twoStageResume()
+        : api.twoStageStart({ primaryTier: tier });
+    void call.then(renderTwoStageProgress).catch((error: unknown) => {
+      const st = document.getElementById("wiz-two-stage-status");
+      if (st) st.textContent = ipcErrorText(error, "Could not start two-stage warmup.");
+    });
+  });
+
+  twoStagePauseBtn?.addEventListener("click", () => {
+    const api = bridge.onboardingShipping;
+    if (!api) return;
+    const call =
+      latestTwoStageSnapshot?.state === "paused" ? api.twoStageResume() : api.twoStagePause();
+    void call.then(renderTwoStageProgress).catch((error: unknown) => {
+      const st = document.getElementById("wiz-two-stage-status");
+      if (st) st.textContent = ipcErrorText(error, "Could not toggle warmup pause.");
+    });
+  });
+
+  twoStageCancelBtn?.addEventListener("click", () => {
+    const api = bridge.onboardingShipping;
+    if (!api) return;
+    void api
+      .twoStageCancel()
+      .then(renderTwoStageProgress)
+      .catch((error: unknown) => {
+        const st = document.getElementById("wiz-two-stage-status");
+        if (st) st.textContent = ipcErrorText(error, "Could not cancel warmup.");
+      });
+  });
+
+  if (bridge.onboardingShipping) {
+    bridge.onboardingShipping.onTwoStageProgress(renderTwoStageProgress);
+    void bridge.onboardingShipping
+      .twoStageStatus()
+      .then(renderTwoStageProgress)
+      .catch(() => undefined);
+  }
   element<HTMLButtonElement>("wiz-use-recommended").addEventListener("click", () => {
     const tier = element<HTMLSelectElement>("wiz-brain-select").value;
     void bridge

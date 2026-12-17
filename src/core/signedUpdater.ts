@@ -1,7 +1,8 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID, sign as ed25519Sign, verify as ed25519Verify } from "node:crypto";
 import { constants as fsConstants, existsSync } from "node:fs";
 import { lstat, mkdir, rm } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
+import { gunzipSync, gzipSync } from "node:zlib";
 import { z } from "zod";
 import { shouldCheckGithubUpdates } from "../shared/distribution.ts";
 import { writeFileDurably } from "./durableFile.ts";
@@ -11,10 +12,15 @@ import { BUNDLED_PLUGIN_RELEASE_PUBLIC_KEY_PEM } from "./pluginWasmMeta.ts";
 import { SealedDocument } from "./sealedFile.ts";
 import { withoutSecrets } from "./secrets.ts";
 import {
+  DEFAULT_PINNED_ARTIFACT_ORIGINS,
   DEFAULT_PINNED_MANIFEST_ORIGINS,
   DEFAULT_SIGNED_MANIFEST_URL,
+  MAX_MANIFEST_LIFETIME_DAYS,
+  MAX_MANIFEST_LIFETIME_MS,
   UpdateFloorStore,
   compareRuntimeSemver,
+  computeSha256Hex,
+  constantTimeSha256Equal,
   downloadPinnedArtifact,
   parseRuntimeSemver,
   selectManifestArtifact,
@@ -63,8 +69,448 @@ export const BOOT_CRASH_WINDOW_MS = 15_000 as const;
 export const EXTERNAL_BOOT_HEALTH_FILENAME = "boot-health.json" as const;
 const MAX_EXTERNAL_BOOT_HEALTH_BYTES = 16 * 1024;
 const MAX_ROLLBACK_HISTORY = 25;
+const MAX_DELTA_FALLBACK_HISTORY = 25;
 const MAX_BLOCKED_VERSIONS = 64;
 const MAX_MANIFEST_BYTES = 256 * 1024;
+const SHA256_HEX64_RE = /^[0-9a-f]{64}$/i;
+
+/** Domain-separation prefix for Ed25519-signed Squirrel.Mac BinaryDelta feed manifests. */
+export const MAC_DELTA_FEED_SIGNATURE_CONTEXT = "astra-navi mac binary-delta feed v1\n" as const;
+
+/** Domain-separation prefix for Ed25519 signatures over individual `.delta` packages. */
+export const MAC_DELTA_PACKAGE_SIGNATURE_CONTEXT =
+  "astra-navi mac binary-delta package v1\n" as const;
+
+const BINARY_DELTA_MAGIC = Buffer.from("ANDELTA1", "ascii");
+const MAX_BINARY_DELTA_TARGET_BYTES = 512 * 1024 * 1024;
+
+export const MacDeltaEntrySchema = z.object({
+  fromVersion: z
+    .string()
+    .refine((v) => parseRuntimeSemver(v) !== null, "fromVersion must be valid SemVer"),
+  deltaUrl: z.string().min(1).max(2048),
+  deltaSha256: z
+    .string()
+    .regex(SHA256_HEX64_RE, "deltaSha256 must be 64 hex chars")
+    .transform((v) => v.toLowerCase()),
+  deltaSizeBytes: z.number().int().positive(),
+  deltaSignature: z.string().min(1).max(512).optional(),
+});
+
+export type MacDeltaEntry = z.infer<typeof MacDeltaEntrySchema>;
+
+export const UnsignedMacDeltaFeedSchema = z.object({
+  schemaVersion: z.literal(1),
+  format: z.literal("squirrel-mac-binary-delta"),
+  appId: z.literal("app.astranavi.Desktop"),
+  version: z
+    .string()
+    .refine((v) => parseRuntimeSemver(v) !== null, "version must be valid SemVer"),
+  tag: z.string().min(1).max(128),
+  arch: z.enum(["arm64", "x64"]),
+  sequenceNumber: z.number().int().min(1),
+  issuedAt: z.string().min(1).max(64),
+  expiresAt: z.string().min(1).max(64),
+  fullZip: z.object({
+    url: z.string().min(1).max(2048),
+    sha256: z
+      .string()
+      .regex(SHA256_HEX64_RE, "fullZip.sha256 must be 64 hex chars")
+      .transform((v) => v.toLowerCase()),
+    sizeBytes: z.number().int().positive(),
+  }),
+  deltas: z.array(MacDeltaEntrySchema),
+  squirrelReleases: z.object({
+    currentRelease: z.string().min(1).max(64),
+    releases: z
+      .array(
+        z.object({
+          version: z.string().min(1).max(64),
+          updateTo: z.object({
+            version: z.string().min(1).max(64),
+            url: z.string().min(1).max(2048),
+            sha256: z.string().regex(SHA256_HEX64_RE),
+            notes: z.string().max(1000).optional(),
+          }),
+        }),
+      )
+      .min(1),
+  }),
+});
+
+export type UnsignedMacDeltaFeed = z.infer<typeof UnsignedMacDeltaFeedSchema>;
+
+export const SignedMacDeltaFeedSchema = UnsignedMacDeltaFeedSchema.extend({
+  signature: z.string().min(1).max(512),
+});
+
+export type SignedMacDeltaFeed = z.infer<typeof SignedMacDeltaFeedSchema>;
+
+export const DeltaFallbackAuditEventSchema = z.object({
+  id: z.string().min(1).max(64),
+  at: z.string().min(1).max(64),
+  version: z.string().min(1).max(64),
+  fromVersion: z.string().min(1).max(64),
+  arch: z.enum(["arm64", "x64"]),
+  deltaUrl: z.string().min(1).max(2048),
+  failureStage: z.enum([
+    "delta-signature",
+    "delta-sha256",
+    "delta-download",
+    "delta-patch-apply",
+  ]),
+  failureCode: z.string().min(1).max(64),
+  reason: z.string().min(1).max(400),
+  fallbackUrl: z.string().min(1).max(2048),
+  fallbackSucceeded: z.boolean(),
+  fallbackSha256: z.string().regex(SHA256_HEX64_RE).nullable(),
+});
+
+export type DeltaFallbackAuditEvent = z.infer<typeof DeltaFallbackAuditEventSchema>;
+
+function canonicalSortObject(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonicalSortObject);
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+      const entry = (value as Record<string, unknown>)[key];
+      if (entry !== undefined) out[key] = canonicalSortObject(entry);
+    }
+    return out;
+  }
+  return value;
+}
+
+/** Creates a deterministic `ANDELTA1` binary patch from `baseBytes` to `targetBytes`. */
+export function createBinaryDeltaPatch(
+  baseBytes: Uint8Array,
+  targetBytes: Uint8Array,
+): Buffer {
+  const baseSha = createHash("sha256").update(baseBytes).digest();
+  const targetSha = createHash("sha256").update(targetBytes).digest();
+  const xored = Buffer.alloc(targetBytes.length);
+  for (let i = 0; i < targetBytes.length; i += 1) {
+    const baseByte = i < baseBytes.length ? (baseBytes[i] ?? 0) : 0;
+    xored[i] = (targetBytes[i] ?? 0) ^ baseByte;
+  }
+  const compressed = gzipSync(xored);
+  const header = Buffer.alloc(BINARY_DELTA_MAGIC.length + 32 + 32 + 4);
+  BINARY_DELTA_MAGIC.copy(header, 0);
+  baseSha.copy(header, 8);
+  targetSha.copy(header, 40);
+  header.writeUInt32LE(targetBytes.length >>> 0, 72);
+  return Buffer.concat([header, compressed]);
+}
+
+/**
+ * Applies an `ANDELTA1` binary patch to `baseBytes` and verifies BOTH source and target SHA-256
+ * digests in constant time (`timingSafeEqual` via `constantTimeSha256Equal`).
+ */
+export function applyBinaryDeltaPatch(
+  baseBytes: Uint8Array,
+  deltaBytes: Uint8Array,
+): { ok: true; targetBytes: Buffer; targetSha256: string } | { ok: false; code: string; reason: string } {
+  const buf = Buffer.isBuffer(deltaBytes) ? deltaBytes : Buffer.from(deltaBytes);
+  const headerLen = BINARY_DELTA_MAGIC.length + 32 + 32 + 4;
+  if (buf.length < headerLen) {
+    return {
+      ok: false,
+      code: "DELTA_TRUNCATED",
+      reason: "Binary delta package is truncated (smaller than header).",
+    };
+  }
+  if (!buf.subarray(0, 8).equals(BINARY_DELTA_MAGIC)) {
+    return {
+      ok: false,
+      code: "DELTA_BAD_MAGIC",
+      reason: "Binary delta package has an invalid header signature.",
+    };
+  }
+  const expectedBaseSha = buf.subarray(8, 40).toString("hex");
+  const expectedTargetSha = buf.subarray(40, 72).toString("hex");
+  const targetLen = buf.readUInt32LE(72);
+  if (targetLen > MAX_BINARY_DELTA_TARGET_BYTES) {
+    return {
+      ok: false,
+      code: "DELTA_TARGET_TOO_LARGE",
+      reason: `Binary delta declared target length ${targetLen} exceeds safety ceiling.`,
+    };
+  }
+  const actualBaseSha = computeSha256Hex(baseBytes);
+  if (!constantTimeSha256Equal(actualBaseSha, expectedBaseSha)) {
+    return {
+      ok: false,
+      code: "DELTA_BASE_MISMATCH",
+      reason: "Installed base archive SHA-256 does not match binary delta source digest.",
+    };
+  }
+  let xored: Buffer;
+  try {
+    xored = gunzipSync(buf.subarray(headerLen));
+  } catch {
+    return {
+      ok: false,
+      code: "DELTA_CORRUPT_PAYLOAD",
+      reason: "Binary delta payload failed decompression (corrupt bytes).",
+    };
+  }
+  if (xored.length !== targetLen) {
+    return {
+      ok: false,
+      code: "DELTA_LENGTH_MISMATCH",
+      reason: `Binary delta decompressed length ${xored.length} != expected ${targetLen}.`,
+    };
+  }
+  const target = Buffer.alloc(targetLen);
+  for (let i = 0; i < targetLen; i += 1) {
+    const baseByte = i < baseBytes.length ? (baseBytes[i] ?? 0) : 0;
+    target[i] = (xored[i] ?? 0) ^ baseByte;
+  }
+  const actualTargetSha = computeSha256Hex(target);
+  if (!constantTimeSha256Equal(actualTargetSha, expectedTargetSha)) {
+    return {
+      ok: false,
+      code: "DELTA_TARGET_SHA256_MISMATCH",
+      reason: "Patched binary archive SHA-256 failed post-apply integrity verification.",
+    };
+  }
+  return { ok: true, targetBytes: target, targetSha256: actualTargetSha };
+}
+
+/** Signs raw `.delta` bytes with Ed25519 using the domain-separated delta package context. */
+export function signMacDeltaPackage(deltaBytes: Uint8Array, privateKeyPem: string): string {
+  const payload = Buffer.concat([
+    Buffer.from(MAC_DELTA_PACKAGE_SIGNATURE_CONTEXT, "utf8"),
+    Buffer.from(deltaBytes),
+  ]);
+  return ed25519Sign(null, payload, privateKeyPem).toString("base64");
+}
+
+/** Verifies an Ed25519 signature over raw `.delta` bytes against pinned public keys. */
+export function verifyMacDeltaPackageSignature(
+  deltaBytes: Uint8Array,
+  signatureBase64: string,
+  trustedPublicKeysPem: readonly string[] = [BUNDLED_PLUGIN_RELEASE_PUBLIC_KEY_PEM],
+): boolean {
+  const sig = Buffer.from(signatureBase64.trim(), "base64");
+  if (sig.length !== 64) return false;
+  const payload = Buffer.concat([
+    Buffer.from(MAC_DELTA_PACKAGE_SIGNATURE_CONTEXT, "utf8"),
+    Buffer.from(deltaBytes),
+  ]);
+  for (const keyPem of trustedPublicKeysPem) {
+    try {
+      if (ed25519Verify(null, payload, keyPem, sig)) return true;
+    } catch {
+      // Try next trusted key.
+    }
+  }
+  return false;
+}
+
+/** Signs an unsigned Squirrel.Mac BinaryDelta feed with Ed25519 domain separation. */
+export function signMacDeltaFeed(
+  unsigned: UnsignedMacDeltaFeed,
+  privateKeyPem: string,
+): SignedMacDeltaFeed {
+  const parsed = UnsignedMacDeltaFeedSchema.parse(unsigned);
+  const canonical = Buffer.concat([
+    Buffer.from(MAC_DELTA_FEED_SIGNATURE_CONTEXT, "utf8"),
+    Buffer.from(JSON.stringify(canonicalSortObject(parsed)), "utf8"),
+  ]);
+  const signature = ed25519Sign(null, canonical, privateKeyPem).toString("base64");
+  return { ...parsed, signature };
+}
+
+export interface GenerateMacDeltaFeedInput {
+  readonly version: string;
+  readonly tag?: string;
+  readonly arch: "arm64" | "x64";
+  readonly sequenceNumber: number;
+  readonly fullZipUrl: string;
+  readonly fullZipSha256: string;
+  readonly fullZipSizeBytes: number;
+  readonly deltas?: readonly MacDeltaEntry[];
+  readonly releaseNotes?: string;
+  readonly issuedAt?: string;
+  readonly expiresAt?: string;
+  readonly privateKeyPem?: string;
+}
+
+/**
+ * Generates a Squirrel.Mac `BinaryDelta` feed manifest referencing optional `.delta`
+ * upgrades and the mandatory full signed `.zip` fallback. Signs with Ed25519 when
+ * `privateKeyPem` is supplied.
+ */
+export function generateMacDeltaFeed(
+  input: GenerateMacDeltaFeedInput & { privateKeyPem: string },
+): SignedMacDeltaFeed;
+export function generateMacDeltaFeed(
+  input: GenerateMacDeltaFeedInput & { privateKeyPem?: undefined },
+): UnsignedMacDeltaFeed;
+export function generateMacDeltaFeed(
+  input: GenerateMacDeltaFeedInput,
+): UnsignedMacDeltaFeed | SignedMacDeltaFeed {
+  const now = input.issuedAt ? Date.parse(input.issuedAt) : Date.now();
+  const issuedAt = new Date(Number.isFinite(now) ? now : Date.now()).toISOString();
+  const expiresAt =
+    input.expiresAt ??
+    new Date(Date.parse(issuedAt) + 14 * 24 * 60 * 60 * 1000).toISOString();
+  const cleanVersion = input.version.trim().replace(/^v/, "");
+  const unsigned = UnsignedMacDeltaFeedSchema.parse({
+    schemaVersion: 1,
+    format: "squirrel-mac-binary-delta",
+    appId: "app.astranavi.Desktop",
+    version: cleanVersion,
+    tag: input.tag ?? `v${cleanVersion}`,
+    arch: input.arch,
+    sequenceNumber: input.sequenceNumber,
+    issuedAt,
+    expiresAt,
+    fullZip: {
+      url: input.fullZipUrl,
+      sha256: input.fullZipSha256.toLowerCase(),
+      sizeBytes: input.fullZipSizeBytes,
+    },
+    deltas: input.deltas ?? [],
+    squirrelReleases: {
+      currentRelease: cleanVersion,
+      releases: [
+        {
+          version: cleanVersion,
+          updateTo: {
+            version: cleanVersion,
+            url: input.fullZipUrl,
+            sha256: input.fullZipSha256.toLowerCase(),
+            ...(input.releaseNotes ? { notes: input.releaseNotes } : {}),
+          },
+        },
+      ],
+    },
+  });
+  return input.privateKeyPem ? signMacDeltaFeed(unsigned, input.privateKeyPem) : unsigned;
+}
+
+export type VerifyMacDeltaFeedResult =
+  | { ok: true; feed: SignedMacDeltaFeed }
+  | { ok: false; code: string; reason: string };
+
+/**
+ * Verifies a Squirrel.Mac `SignedMacDeltaFeed` fail-closed:
+ * schema, pinned HTTPS URLs (full zip + every delta), `<= 30d` expiry, Ed25519 signature,
+ * and SemVer non-downgrade when `currentVersion` is provided.
+ */
+export function verifyMacDeltaFeed(
+  rawFeed: unknown,
+  options: {
+    trustedPublicKeysPem?: readonly string[];
+    currentVersion?: string;
+    pinnedOrigins?: readonly PinnedOriginRule[];
+    nowMs?: () => number;
+  } = {},
+): VerifyMacDeltaFeedResult {
+  const keys = options.trustedPublicKeysPem ?? [BUNDLED_PLUGIN_RELEASE_PUBLIC_KEY_PEM];
+  if (keys.length === 0) {
+    return {
+      ok: false,
+      code: "NO_TRUSTED_KEYS",
+      reason: "No trusted Ed25519 keys configured for macOS delta feed verification.",
+    };
+  }
+  const parsed = SignedMacDeltaFeedSchema.safeParse(rawFeed);
+  if (!parsed.success) {
+    return {
+      ok: false,
+      code: "INVALID_DELTA_FEED_SCHEMA",
+      reason: `macOS delta feed failed schema validation: ${parsed.error.message}`,
+    };
+  }
+  const feed = parsed.data;
+  const rules = options.pinnedOrigins ?? DEFAULT_PINNED_ARTIFACT_ORIGINS.app;
+  if (validatePinnedHttpsUrl(feed.fullZip.url, rules) !== feed.fullZip.url) {
+    return {
+      ok: false,
+      code: "UNTRUSTED_URL",
+      reason: "macOS delta feed fullZip URL is not on a pinned HTTPS origin.",
+    };
+  }
+  for (const delta of feed.deltas) {
+    if (validatePinnedHttpsUrl(delta.deltaUrl, rules) !== delta.deltaUrl) {
+      return {
+        ok: false,
+        code: "UNTRUSTED_URL",
+        reason: `macOS delta entry (${delta.fromVersion}) URL is not on a pinned HTTPS origin.`,
+      };
+    }
+  }
+  const issuedMs = Date.parse(feed.issuedAt);
+  const expiresMs = Date.parse(feed.expiresAt);
+  if (!Number.isFinite(issuedMs) || !Number.isFinite(expiresMs) || expiresMs <= issuedMs) {
+    return {
+      ok: false,
+      code: "INVALID_TIMESTAMPS",
+      reason: "macOS delta feed timestamps are invalid.",
+    };
+  }
+  if (expiresMs - issuedMs > MAX_MANIFEST_LIFETIME_MS) {
+    return {
+      ok: false,
+      code: "LIFETIME_EXCEEDED",
+      reason: `macOS delta feed exceeds maximum ${MAX_MANIFEST_LIFETIME_DAYS}-day validity window.`,
+    };
+  }
+  const now = (options.nowMs ?? Date.now)();
+  if (now >= expiresMs) {
+    return {
+      ok: false,
+      code: "MANIFEST_EXPIRED",
+      reason: `macOS delta feed expired at ${feed.expiresAt}.`,
+    };
+  }
+  const sig = Buffer.from(feed.signature.trim(), "base64");
+  if (sig.length !== 64) {
+    return {
+      ok: false,
+      code: "SIGNATURE_FAILED",
+      reason: "macOS delta feed signature is not a valid 64-byte Ed25519 signature.",
+    };
+  }
+  const { signature: _sig, ...unsigned } = feed;
+  void _sig;
+  const canonical = Buffer.concat([
+    Buffer.from(MAC_DELTA_FEED_SIGNATURE_CONTEXT, "utf8"),
+    Buffer.from(JSON.stringify(canonicalSortObject(unsigned)), "utf8"),
+  ]);
+  let verified = false;
+  for (const keyPem of keys) {
+    try {
+      if (ed25519Verify(null, canonical, keyPem, sig)) {
+        verified = true;
+        break;
+      }
+    } catch {
+      // Try next key.
+    }
+  }
+  if (!verified) {
+    return {
+      ok: false,
+      code: "SIGNATURE_FAILED",
+      reason: "macOS delta feed Ed25519 signature verification failed.",
+    };
+  }
+  if (
+    options.currentVersion &&
+    compareRuntimeSemver(feed.version, options.currentVersion) < 0
+  ) {
+    return {
+      ok: false,
+      code: "VERSION_ROLLBACK",
+      reason: `Refused macOS delta feed downgrading v${options.currentVersion} -> v${feed.version}.`,
+    };
+  }
+  return { ok: true, feed };
+}
 
 export const SafeModeRollbackNoticeSchema = z.object({
   active: z.boolean(),
@@ -547,6 +993,7 @@ const SignedUpdaterStateSchema = z.object({
   bootHealthy: z.boolean(),
   blockedVersions: z.array(z.string().min(1).max(64)).max(MAX_BLOCKED_VERSIONS),
   rollbackHistory: z.array(RollbackEventSchema).max(MAX_ROLLBACK_HISTORY),
+  deltaFallbackHistory: z.array(DeltaFallbackAuditEventSchema).max(MAX_DELTA_FALLBACK_HISTORY).optional(),
   lastCheckedAt: z.string().max(64).nullable(),
   updatedAt: z.string().min(1).max(64),
 });
@@ -570,6 +1017,8 @@ export interface SignedUpdaterStatus {
   blockedVersions: readonly string[];
   rollbackCount: number;
   lastRollback: RollbackEvent | null;
+  deltaFallbackCount?: number;
+  lastDeltaFallback?: DeltaFallbackAuditEvent | null;
   lastCheckedAt: string | null;
   safeModeRollbackNotice?: SafeModeRollbackNotice | null;
   externalRecoveryPath?: string;
@@ -631,6 +1080,34 @@ export type ActivateSignedUpdateOutcome =
       reason: string;
     };
 
+export type StageMacBinaryDeltaOutcome =
+  | {
+      ok: true;
+      usedDelta: boolean;
+      fallbackTriggered: boolean;
+      fallbackAudit: DeltaFallbackAuditEvent | null;
+      staged: StagedUpdateRecord;
+    }
+  | {
+      ok: false;
+      code: string;
+      reason: string;
+      fallbackTriggered: boolean;
+      fallbackAudit: DeltaFallbackAuditEvent | null;
+    };
+
+export interface StageMacBinaryDeltaInput {
+  readonly rawFeed: unknown;
+  readonly baseArchiveBytes?: Uint8Array;
+  readonly deltaBytes?: Uint8Array;
+  readonly fullZipBytes?: Uint8Array;
+  readonly requireDeltaSignature?: boolean;
+  readonly applyDelta?: (
+    baseBytes: Uint8Array,
+    deltaBytes: Uint8Array,
+  ) => Promise<{ ok: true; targetBytes: Uint8Array } | { ok: false; code?: string; reason: string }> | { ok: true; targetBytes: Uint8Array } | { ok: false; code?: string; reason: string };
+}
+
 export interface SignedUpdaterOptions {
   encryptedStore: EncryptedStore;
   currentVersion: string;
@@ -661,6 +1138,7 @@ export interface SignedUpdaterOptions {
   applyArtifactHook?: (staged: StagedUpdateRecord) => Promise<void> | void;
   applyRollbackHook?: (event: RollbackEvent) => Promise<void> | void;
   onSafeModeRollbackNotice?: (notice: SafeModeRollbackNotice) => void;
+  onDeltaFallbackAudit?: (event: DeltaFallbackAuditEvent) => void;
 }
 
 export function resolveChannelManifestUrl(
@@ -834,6 +1312,7 @@ export class SignedUpdater {
       bootHealthy: true,
       blockedVersions: [],
       rollbackHistory: [],
+      deltaFallbackHistory: [],
       lastCheckedAt: null,
       updatedAt: new Date(this.nowMs()).toISOString(),
     };
@@ -881,6 +1360,7 @@ export class SignedUpdater {
       pendingActivation: state.pendingActivation ? { ...state.pendingActivation } : null,
       blockedVersions: [...state.blockedVersions],
       rollbackHistory: state.rollbackHistory.map((e) => ({ ...e })),
+      deltaFallbackHistory: (state.deltaFallbackHistory ?? []).map((e) => ({ ...e })),
     };
   }
 
@@ -914,6 +1394,9 @@ export class SignedUpdater {
       blockedVersions: [...state.blockedVersions],
       rollbackCount: state.rollbackHistory.length,
       lastRollback: state.rollbackHistory[state.rollbackHistory.length - 1] ?? null,
+      deltaFallbackCount: (state.deltaFallbackHistory ?? []).length,
+      lastDeltaFallback:
+        (state.deltaFallbackHistory ?? [])[(state.deltaFallbackHistory ?? []).length - 1] ?? null,
       lastCheckedAt: state.lastCheckedAt,
       safeModeRollbackNotice,
       externalRecoveryPath: this.bootCrashTracker.stateFilePath,
@@ -1624,6 +2107,343 @@ export class SignedUpdater {
         return this.formatStatus(saved, notice);
       }
       return this.formatStatus(state, notice);
+    });
+  }
+
+  /**
+   * Squirrel.Mac signed `BinaryDelta` update staging with automatic corrupt-delta fallback:
+   * 1. Verifies the Ed25519-signed `SignedMacDeltaFeed` (expiry, pinned HTTPS URLs, channel, TUF floor).
+   * 2. Attempts the matching `.delta` upgrade (verifying Ed25519 package signature, SHA-256,
+   *    and binary patch-apply integrity against `fullZip.sha256`).
+   * 3. If `.delta` fails signature, SHA-256, download, OR patch-apply integrity, records a
+   *    `DeltaFallbackAuditEvent` and AUTOMATICALLY falls back to downloading & verifying the
+   *    full signed `.zip` from `fullZip.url`.
+   * 4. Fails closed (staging nothing) if the full `.zip` is ALSO tampered or unverifiable.
+   */
+  stageMacBinaryDeltaUpdate(
+    input: StageMacBinaryDeltaInput,
+  ): Promise<StageMacBinaryDeltaOutcome> {
+    return this.runSerialized(async () => {
+      if (this.isDisabledByDistribution()) {
+        return {
+          ok: false,
+          code: "CHANNEL_DISABLED",
+          reason: `In-app updates are disabled on ${this.managedDistribution()} distribution channel.`,
+          fallbackTriggered: false,
+          fallbackAudit: null,
+        };
+      }
+
+      const state = await this.loadStateInternal();
+      const floorState = await this.floorStore.load();
+      const verifiedFeed = verifyMacDeltaFeed(input.rawFeed, {
+        trustedPublicKeysPem: this.trustedKeysPem,
+        currentVersion: state.currentVersion,
+        ...(this.options.pinnedArtifactOrigins?.app
+          ? { pinnedOrigins: this.options.pinnedArtifactOrigins.app }
+          : {}),
+        nowMs: this.nowMs,
+      });
+      if (!verifiedFeed.ok) {
+        return {
+          ok: false,
+          code: verifiedFeed.code,
+          reason: verifiedFeed.reason,
+          fallbackTriggered: false,
+          fallbackAudit: null,
+        };
+      }
+      const { feed } = verifiedFeed;
+      if (floorState && feed.sequenceNumber < floorState.sequenceNumber) {
+        return {
+          ok: false,
+          code: "SEQUENCE_ROLLBACK",
+          reason: `Refused macOS delta feed sequenceNumber ${feed.sequenceNumber} below sealed floor ${floorState.sequenceNumber}.`,
+          fallbackTriggered: false,
+          fallbackAudit: null,
+        };
+      }
+      if (state.channel === "stable" && isPrereleaseVersion(feed.version)) {
+        return {
+          ok: false,
+          code: "PRERELEASE_BLOCKED_ON_STABLE",
+          reason: `Refused prerelease macOS delta feed v${feed.version} on "stable" channel.`,
+          fallbackTriggered: false,
+          fallbackAudit: null,
+        };
+      }
+      if (compareRuntimeSemver(feed.version, state.currentVersion) <= 0) {
+        return {
+          ok: false,
+          code: "ALREADY_UP_TO_DATE",
+          reason: `macOS delta feed v${feed.version} is not newer than installed v${state.currentVersion}.`,
+          fallbackTriggered: false,
+          fallbackAudit: null,
+        };
+      }
+      if (state.blockedVersions.includes(feed.version)) {
+        return {
+          ok: false,
+          code: "VERSION_QUARANTINED",
+          reason: `Refused quarantined macOS version v${feed.version}.`,
+          fallbackTriggered: false,
+          fallbackAudit: null,
+        };
+      }
+
+      const matchingDelta =
+        feed.deltas.find((d) => d.fromVersion === state.currentVersion) ?? null;
+
+      let verifiedZipBytes: Uint8Array | null = null;
+      let usedDelta = false;
+      let deltaFailure: {
+        stage: DeltaFallbackAuditEvent["failureStage"];
+        code: string;
+        reason: string;
+        deltaUrl: string;
+      } | null = null;
+
+      if (matchingDelta && input.baseArchiveBytes) {
+        let rawDeltaBytes: Uint8Array | null = input.deltaBytes ?? null;
+        if (!rawDeltaBytes) {
+          const downloadedDelta = await downloadPinnedArtifact({
+            url: matchingDelta.deltaUrl,
+            expectedSha256: matchingDelta.deltaSha256,
+            kind: "app",
+            ...(this.options.pinnedArtifactOrigins?.app
+              ? { pinnedOrigins: this.options.pinnedArtifactOrigins.app }
+              : {}),
+            ...(this.options.allowedRedirectOrigins
+              ? { allowedRedirectOrigins: this.options.allowedRedirectOrigins }
+              : {}),
+            ...(this.options.fetchImpl ? { fetchImpl: this.options.fetchImpl } : {}),
+          });
+          if (!downloadedDelta.ok) {
+            deltaFailure = {
+              stage: downloadedDelta.code === "SHA256_MISMATCH" ? "delta-sha256" : "delta-download",
+              code: downloadedDelta.code,
+              reason: downloadedDelta.reason,
+              deltaUrl: matchingDelta.deltaUrl,
+            };
+          } else {
+            rawDeltaBytes = downloadedDelta.bytes;
+          }
+        }
+
+        if (rawDeltaBytes && !deltaFailure) {
+          const requireSig =
+            input.requireDeltaSignature !== false || matchingDelta.deltaSignature !== undefined;
+          if (requireSig) {
+            const sigOk =
+              typeof matchingDelta.deltaSignature === "string" &&
+              verifyMacDeltaPackageSignature(
+                rawDeltaBytes,
+                matchingDelta.deltaSignature,
+                this.trustedKeysPem,
+              );
+            if (!sigOk) {
+              deltaFailure = {
+                stage: "delta-signature",
+                code: "DELTA_SIGNATURE_FAILED",
+                reason: "Squirrel.Mac .delta package failed Ed25519 signature verification.",
+                deltaUrl: matchingDelta.deltaUrl,
+              };
+            }
+          }
+        }
+
+        if (rawDeltaBytes && !deltaFailure) {
+          const deltaHash = verifyBytesSha256(rawDeltaBytes, matchingDelta.deltaSha256);
+          if (!deltaHash.ok) {
+            deltaFailure = {
+              stage: "delta-sha256",
+              code: "DELTA_SHA256_MISMATCH",
+              reason: deltaHash.reason ?? "Squirrel.Mac .delta package failed SHA-256 verification.",
+              deltaUrl: matchingDelta.deltaUrl,
+            };
+          }
+        }
+
+        if (rawDeltaBytes && !deltaFailure) {
+          const applied = input.applyDelta
+            ? await input.applyDelta(input.baseArchiveBytes, rawDeltaBytes)
+            : applyBinaryDeltaPatch(input.baseArchiveBytes, rawDeltaBytes);
+          if (!applied.ok) {
+            deltaFailure = {
+              stage: "delta-patch-apply",
+              code: applied.code ?? "DELTA_PATCH_APPLY_FAILED",
+              reason: applied.reason,
+              deltaUrl: matchingDelta.deltaUrl,
+            };
+          } else {
+            const targetHash = verifyBytesSha256(applied.targetBytes, feed.fullZip.sha256);
+            if (!targetHash.ok) {
+              deltaFailure = {
+                stage: "delta-patch-apply",
+                code: "DELTA_TARGET_SHA256_MISMATCH",
+                reason:
+                  targetHash.reason ??
+                  "Reconstructed macOS archive failed post-delta SHA-256 check.",
+                deltaUrl: matchingDelta.deltaUrl,
+              };
+            } else {
+              verifiedZipBytes = applied.targetBytes;
+              usedDelta = true;
+            }
+          }
+        }
+      }
+
+      let fallbackAudit: DeltaFallbackAuditEvent | null = null;
+      const fallbackTriggered = deltaFailure !== null;
+
+      if (!verifiedZipBytes) {
+        let fullBytes: Uint8Array | null = null;
+        let fullFailCode = "FULL_ZIP_VERIFICATION_FAILED";
+        let fullFailReason = "Full macOS .zip fallback verification failed.";
+
+        if (input.fullZipBytes) {
+          const check = verifyBytesSha256(input.fullZipBytes, feed.fullZip.sha256);
+          if (check.ok) {
+            fullBytes = input.fullZipBytes;
+          } else {
+            fullFailCode = "FULL_ZIP_SHA256_MISMATCH";
+            fullFailReason =
+              check.reason ?? "Full macOS .zip fallback failed SHA-256 verification.";
+          }
+        } else {
+          const downloadedFull = await downloadPinnedArtifact({
+            url: feed.fullZip.url,
+            expectedSha256: feed.fullZip.sha256,
+            kind: "app",
+            ...(this.options.pinnedArtifactOrigins?.app
+              ? { pinnedOrigins: this.options.pinnedArtifactOrigins.app }
+              : {}),
+            ...(this.options.allowedRedirectOrigins
+              ? { allowedRedirectOrigins: this.options.allowedRedirectOrigins }
+              : {}),
+            ...(this.options.fetchImpl ? { fetchImpl: this.options.fetchImpl } : {}),
+          });
+          if (downloadedFull.ok) {
+            fullBytes = downloadedFull.bytes;
+          } else {
+            fullFailCode =
+              downloadedFull.code === "SHA256_MISMATCH"
+                ? "FULL_ZIP_SHA256_MISMATCH"
+                : downloadedFull.code;
+            fullFailReason = downloadedFull.reason;
+          }
+        }
+
+        if (deltaFailure) {
+          fallbackAudit = DeltaFallbackAuditEventSchema.parse({
+            id: `dfb-${randomUUID().slice(0, 12)}`,
+            at: new Date(this.nowMs()).toISOString(),
+            version: feed.version,
+            fromVersion: state.currentVersion,
+            arch: feed.arch,
+            deltaUrl: deltaFailure.deltaUrl,
+            failureStage: deltaFailure.stage,
+            failureCode: deltaFailure.code,
+            reason: withoutSecrets(deltaFailure.reason).slice(0, 400),
+            fallbackUrl: feed.fullZip.url,
+            fallbackSucceeded: fullBytes !== null,
+            fallbackSha256: fullBytes ? feed.fullZip.sha256 : null,
+          });
+          const history = state.deltaFallbackHistory ?? [];
+          history.push(fallbackAudit);
+          if (history.length > MAX_DELTA_FALLBACK_HISTORY) {
+            history.splice(0, history.length - MAX_DELTA_FALLBACK_HISTORY);
+          }
+          state.deltaFallbackHistory = history;
+          this.options.onDeltaFallbackAudit?.({ ...fallbackAudit });
+        }
+
+        if (!fullBytes) {
+          if (fallbackAudit) {
+            await this.saveState(state);
+          }
+          return {
+            ok: false,
+            code: fullFailCode,
+            reason: fullFailReason,
+            fallbackTriggered,
+            fallbackAudit,
+          };
+        }
+
+        verifiedZipBytes = fullBytes;
+      }
+
+      let stagingDir: string;
+      try {
+        stagingDir = await this.resolveSafeStagingDir();
+      } catch (error) {
+        return {
+          ok: false,
+          code: "UNSAFE_STAGING_DIR",
+          reason: error instanceof Error ? error.message : String(error),
+          fallbackTriggered,
+          fallbackAudit,
+        };
+      }
+
+      const syntheticArtifact: SignedRuntimeArtifact = {
+        kind: "app",
+        id: `astra-darwin-${feed.arch}`,
+        version: feed.version,
+        platform: "darwin",
+        arch: feed.arch,
+        format: "zip",
+        url: feed.fullZip.url,
+        sha256: feed.fullZip.sha256,
+        sizeBytes: feed.fullZip.sizeBytes,
+        osSignaturePolicy: "codesign-notarized",
+      };
+      const destPath = join(stagingDir, safeStagedFilename(syntheticArtifact, state.channel));
+      const stagedWrite = await stageVerifiedBytesAtomically(
+        destPath,
+        verifiedZipBytes,
+        feed.fullZip.sha256,
+        {
+          mode: 0o600,
+          platform: this.platform,
+        },
+      );
+      if (!stagedWrite.ok) {
+        await rm(destPath, { force: true }).catch(() => undefined);
+        return {
+          ok: false,
+          code: "STAGING_FAILED",
+          reason: stagedWrite.reason,
+          fallbackTriggered,
+          fallbackAudit,
+        };
+      }
+
+      const stagedRecord: StagedUpdateRecord = {
+        version: feed.version,
+        channel: state.channel,
+        sequenceNumber: feed.sequenceNumber,
+        issuedAt: feed.issuedAt,
+        artifactId: syntheticArtifact.id,
+        artifactPath: stagedWrite.path,
+        sha256: stagedWrite.sha256,
+        previousVersion: state.currentVersion,
+        previousArtifactPath: state.currentArtifactPath,
+        stagedAt: new Date(this.nowMs()).toISOString(),
+        appliedAt: null,
+      };
+      state.stagedUpdate = stagedRecord;
+      await this.saveState(state);
+
+      return {
+        ok: true,
+        usedDelta,
+        fallbackTriggered,
+        fallbackAudit,
+        staged: { ...stagedRecord },
+      };
     });
   }
 

@@ -1,8 +1,9 @@
 import type { PanelNode } from "./domBuilder.ts";
+import { BETA_REPORT_DRAWER_NODES } from "./betaReportDrawerPanel.ts";
 
 /**
- * Modular DOM tree for the Settings *Updates & Diagnostics* panel (Phase v6.0 Track 2).
- * Built strictly via `PanelNode` / `document.createElement` (zero `innerHTML`).
+ * Modular DOM tree for the Settings *Updates & Diagnostics* panel (Phase v6.0 Track 2 + v6.1).
+ * Built strictly via `PanelNode` / `document.createElement`.
  */
 export const UPDATES_DIAGNOSTICS_NODES: readonly PanelNode[] = [
   [
@@ -265,6 +266,7 @@ export const UPDATES_DIAGNOSTICS_NODES: readonly PanelNode[] = [
           hidden: "",
         },
       ],
+      ...BETA_REPORT_DRAWER_NODES,
     ],
   ],
 ];

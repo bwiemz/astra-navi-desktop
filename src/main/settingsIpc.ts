@@ -122,6 +122,7 @@ import type {
 } from "../core/erasureCascade.ts";
 import type { MemoryOsStore } from "../core/memoryOs.ts";
 import { registerMemoryOsPrivacyIpc } from "./settingsHandlers/memoryOsPrivacyIpc.ts";
+import { registerOnboardingShippingIpc } from "./settingsHandlers/onboardingShippingIpc.ts";
 import { registerMissionRecoveryIpc } from "./settingsHandlers/missionRecoveryIpc.ts";
 import { registerProjectWatchIpc } from "./settingsHandlers/projectWatchIpc.ts";
 import { registerSecurityGrantsIpc } from "./settingsHandlers/securityGrantsIpc.ts";
@@ -1759,6 +1760,20 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       ...(deps.listDaemonErasureReceipts
         ? { listDaemonErasureReceipts: deps.listDaemonErasureReceipts }
         : {}),
+    });
+
+    registerOnboardingShippingIpc({
+      deps,
+      assertSettingsWindow,
+      assertDataUnlocked,
+      settingsView,
+      probeHardware: probeHardwareView,
+      stationUsername: () => stationAccount()?.username ?? null,
+      sendToSettingsWindow: (channel, payload) => {
+        if (settingsWindow && !settingsWindow.isDestroyed()) {
+          settingsWindow.webContents.send(channel, payload);
+        }
+      },
     });
   }
 

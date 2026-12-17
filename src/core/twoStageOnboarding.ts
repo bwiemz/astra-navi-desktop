@@ -1,0 +1,929 @@
+import { createWriteStream } from "node:fs";
+import { lstat, mkdir, rename, rm } from "node:fs/promises";
+import { dirname, join, resolve } from "node:path";
+import {
+  BRAIN_MODELS,
+  VISION_SIDECAR_MODELS,
+  pickAutomatically,
+  type BrainModel,
+} from "./models.ts";
+import {
+  PinnedDigestMismatchError,
+  fileMatchesPin,
+  isWellFormedPin,
+  recordPinVerified,
+  verifiedMarkerPath,
+  type PinnedDigest,
+} from "./pinnedDigest.ts";
+import { withoutSecrets } from "./secrets.ts";
+
+/**
+ * Zero-Friction `< 90s` Two-Stage Instant-Warmup Pipeline (`Phase v6.1`).
+ *
+ * - **Stage 1 (Instant Warmup):** Downloads ~500 MB `Qwen3.5-0.8B-Q4_K_M.gguf` first with
+ *   HTTP `Range` `.part` resumption + mandatory full-file `pinnedDigest.ts` SHA-256 verification
+ *   so Astra replies live in `< 90s` on a 100 Mbps link (or `< 15s` when bound to a local server).
+ * - **Stage 2 (Background Primary Upgrade):** Downloads the hardware-recommended primary model
+ *   (`4B` / `9B` / `27B` / `xl`) in the background via HTTP `Range` `.part` resumption (with
+ *   optional Hugging Face Xet CAS chunk-cache headers/metadata AND mandatory full-file
+ *   `pinnedDigest.ts` SHA-256 verification) and hot-swaps cleanly at a turn boundary without
+ *   dropping conversation state!
+ * - **Cold-Boot Silence (`CLM-60`):** ZERO network calls or disk writes until explicitly started.
+ */
+
+export interface OnboardingModelArtifact {
+  readonly id: string;
+  readonly label: string;
+  readonly fileName: string;
+  readonly url: string;
+  readonly sizeBytes: number;
+  readonly sha256: string;
+}
+
+export interface XetCasHeaderMetadata {
+  readonly requestedChunkCache: boolean;
+  readonly xetHash: string | null;
+  readonly chunkCacheStatus: string | null;
+  readonly linkedEtag: string | null;
+  readonly contentRange: string | null;
+}
+
+export type StageDownloadPhase =
+  | "idle"
+  | "downloading"
+  | "paused"
+  | "verifying"
+  | "ready"
+  | "error"
+  | "cancelled";
+
+export interface StageDownloadState {
+  readonly stage: 1 | 2;
+  readonly artifact: OnboardingModelArtifact;
+  readonly destPath: string;
+  readonly phase: StageDownloadPhase;
+  readonly receivedBytes: number;
+  readonly totalBytes: number;
+  readonly resumedFromBytes: number;
+  readonly bytesPerSec: number;
+  readonly etaSeconds: number | null;
+  readonly xetCas: XetCasHeaderMetadata | null;
+  readonly verifiedSha256: string | null;
+  readonly error: string | null;
+}
+
+export type HotSwapState =
+  | "none"
+  | "stage1-active"
+  | "queued-for-turn-boundary"
+  | "swapped"
+  | "local-server-active";
+
+export interface ActiveOnboardingModel {
+  readonly stage: 1 | 2 | "local-server";
+  readonly id: string;
+  readonly label: string;
+  readonly pathOrUrl: string;
+  readonly sha256: string | null;
+  readonly activatedAt: string;
+}
+
+export interface HotSwapRecord {
+  readonly at: string;
+  readonly fromModelId: string | null;
+  readonly toModelId: string;
+  readonly toPath: string;
+  readonly waitedForTurnId: string | null;
+  readonly preservedConversationTurns: number;
+}
+
+export interface TwoStageOnboardingSnapshot {
+  readonly state:
+    | "idle"
+    | "stage1-downloading"
+    | "stage1-ready-stage2-downloading"
+    | "queued-hotswap"
+    | "complete"
+    | "paused"
+    | "error"
+    | "cancelled";
+  readonly stage1: StageDownloadState | null;
+  readonly stage2: StageDownloadState | null;
+  readonly activeModel: ActiveOnboardingModel | null;
+  readonly hotSwapState: HotSwapState;
+  readonly activeTurnId: string | null;
+  readonly conversationTurnCount: number;
+  readonly hotSwapHistory: readonly HotSwapRecord[];
+  readonly startedAt: string | null;
+  readonly stage1ReadyElapsedMs: number | null;
+  readonly stage2ReadyElapsedMs: number | null;
+  readonly error: string | null;
+}
+
+export interface ResumableDownloadOptions {
+  readonly artifact: OnboardingModelArtifact;
+  readonly destPath: string;
+  readonly fetchImpl?: typeof fetch;
+  readonly signal?: AbortSignal;
+  /** Enable optional Hugging Face Xet CAS chunk-cache headers/metadata (default `true`). */
+  readonly enableXetCasHeaders?: boolean;
+  /** Allowed download origins (defaults to Hugging Face + official GitHub release origins). */
+  readonly allowedOrigins?: readonly string[];
+  readonly onProgress?: (progress: {
+    receivedBytes: number;
+    totalBytes: number;
+    resumedFromBytes: number;
+    bytesPerSec: number;
+    etaSeconds: number | null;
+    xetCas: XetCasHeaderMetadata;
+  }) => void;
+}
+
+export interface ResumableDownloadResult {
+  readonly ok: true;
+  readonly destPath: string;
+  readonly sizeBytes: number;
+  readonly resumedFromBytes: number;
+  readonly alreadyVerified: boolean;
+  readonly sha256: string;
+  readonly xetCas: XetCasHeaderMetadata | null;
+}
+
+export const DEFAULT_ALLOWED_MODEL_ORIGINS: readonly string[] = [
+  "https://huggingface.co",
+  "https://cdn-lfs.huggingface.co",
+  "https://cdn-lfs-us-1.huggingface.co",
+  "https://cdn-lfs-eu-1.huggingface.co",
+  "https://cas-bridge.xethub.hf.co",
+  "https://transfer.xethub.hf.co",
+  "https://github.com",
+  "https://objects.githubusercontent.com",
+] as const;
+
+const MAX_REDIRECTS = 5;
+
+/** Default Stage 1 (~500 MB) instant-warmup artifact pinned in `src/core/models.ts`. */
+export function getDefaultStage1Artifact(): OnboardingModelArtifact {
+  const compact = VISION_SIDECAR_MODELS.compact;
+  return {
+    id: compact.id,
+    label: "Instant Warmup (Qwen3.5 0.8B)",
+    fileName: compact.modelFileName,
+    url: compact.modelUrl,
+    sizeBytes: compact.modelSizeBytes,
+    sha256: compact.modelSha256,
+  };
+}
+
+/** Resolves the Stage 2 hardware-recommended primary artifact from `src/core/models.ts`. */
+export function resolveStage2PrimaryArtifact(
+  choice: "auto" | BrainModel["id"] | string,
+  totalVramBytes: number | null,
+): OnboardingModelArtifact {
+  const model: BrainModel =
+    choice === "small" || choice === "standard" || choice === "large" || choice === "xl"
+      ? BRAIN_MODELS[choice]
+      : pickAutomatically(totalVramBytes);
+  return {
+    id: model.id,
+    label: model.label,
+    fileName: model.fileName,
+    url: model.url,
+    sizeBytes: model.sizeBytes,
+    sha256: model.sha256,
+  };
+}
+
+function validateAllowedDownloadUrl(rawUrl: string, allowedOrigins: readonly string[]): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error(`Invalid model download URL: ${withoutSecrets(rawUrl)}`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error("Refused model download URL containing embedded credentials.");
+  }
+  const originLower = parsed.origin.toLowerCase();
+  const allowed = allowedOrigins.some((candidate) => {
+    try {
+      return new URL(candidate).origin.toLowerCase() === originLower;
+    } catch {
+      return false;
+    }
+  });
+  if (!allowed) {
+    throw new Error(
+      `Refused model download from untrusted origin "${withoutSecrets(parsed.origin)}".`,
+    );
+  }
+  return parsed;
+}
+
+function parseContentRangeTotal(header: string | null): number | null {
+  if (!header) return null;
+  const match = /^bytes\s+\d+-\d+\/(\d+)$/i.exec(header.trim());
+  if (!match?.[1]) return null;
+  const total = Number(match[1]);
+  return Number.isFinite(total) && total > 0 ? total : null;
+}
+
+async function fetchWithPinnedRedirects(
+  url: string,
+  headers: Record<string, string>,
+  allowedOrigins: readonly string[],
+  fetchImpl: typeof fetch,
+  signal?: AbortSignal,
+): Promise<Response> {
+  let current = validateAllowedDownloadUrl(url, allowedOrigins).toString();
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
+    const res = await fetchImpl(current, {
+      method: "GET",
+      redirect: "manual",
+      headers,
+      signal,
+    });
+    if (res.status >= 300 && res.status < 400) {
+      const loc = res.headers.get("location");
+      await res.body?.cancel().catch(() => undefined);
+      if (!loc) {
+        throw new Error(`HTTP ${res.status} redirect without Location header.`);
+      }
+      const nextUrl = new URL(loc, current).toString();
+      current = validateAllowedDownloadUrl(nextUrl, allowedOrigins).toString();
+      continue;
+    }
+    return res;
+  }
+  throw new Error(`Exceeded maximum redirect hops (${MAX_REDIRECTS}) while downloading model.`);
+}
+
+async function assertNotSymlink(filePath: string): Promise<number> {
+  const st = await lstat(filePath).catch(() => null);
+  if (!st) return 0;
+  if (st.isSymbolicLink() || !st.isFile()) {
+    throw new Error(`Refused symlink or non-regular file at download path: ${filePath}`);
+  }
+  return st.size;
+}
+
+/**
+ * Downloads a SHA-256-pinned model artifact via HTTP `Range` `.part` resumption with optional
+ * Hugging Face Xet CAS chunk-cache headers/metadata, then enforces mandatory full-file
+ * `pinnedDigest.ts` SHA-256 verification before atomically moving `.part` into `destPath`.
+ */
+export async function downloadPinnedFileWithRange(
+  options: ResumableDownloadOptions,
+): Promise<ResumableDownloadResult> {
+  const digest: PinnedDigest = { sha256: options.artifact.sha256.trim().toLowerCase() };
+  if (!isWellFormedPin(digest)) {
+    throw new Error(
+      `Artifact "${options.artifact.label}" lacks a well-formed 64-hex SHA-256 pin; download refused.`,
+    );
+  }
+
+  const destPath = resolve(options.destPath);
+  const partPath = `${destPath}.part`;
+  const allowedOrigins = options.allowedOrigins ?? DEFAULT_ALLOWED_MODEL_ORIGINS;
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const enableXet = options.enableXetCasHeaders !== false;
+
+  await mkdir(dirname(destPath), { recursive: true, mode: 0o700 });
+
+  // Fast path: if already on disk and verified against pinned SHA-256, reuse immediately.
+  const existingDestSize = await assertNotSymlink(destPath);
+  if (existingDestSize > 0) {
+    const existingCheck = await fileMatchesPin(destPath, digest);
+    if (existingCheck.ok) {
+      await recordPinVerified(destPath, digest);
+      return {
+        ok: true,
+        destPath,
+        sizeBytes: existingDestSize,
+        resumedFromBytes: existingDestSize,
+        alreadyVerified: true,
+        sha256: existingCheck.actual,
+        xetCas: null,
+      };
+    }
+    // Tampered or truncated existing file -> purge before re-downloading.
+    await rm(destPath, { force: true });
+    await rm(verifiedMarkerPath(destPath), { force: true });
+  }
+
+  let existingPartBytes = await assertNotSymlink(partPath);
+  if (existingPartBytes > options.artifact.sizeBytes && options.artifact.sizeBytes > 0) {
+    await rm(partPath, { force: true });
+    existingPartBytes = 0;
+  }
+
+  const reqHeaders: Record<string, string> = {};
+  if (enableXet) {
+    reqHeaders["X-Xet-Chunk-Cache"] = "enabled";
+  }
+  if (existingPartBytes > 0) {
+    reqHeaders["Range"] = `bytes=${existingPartBytes}-`;
+  }
+
+  let response = await fetchWithPinnedRedirects(
+    options.artifact.url,
+    reqHeaders,
+    allowedOrigins,
+    fetchImpl,
+    options.signal,
+  );
+
+  // Handle HTTP 416 Range Not Satisfiable (either already complete in .part or invalid offset).
+  if (response.status === 416 && existingPartBytes > 0) {
+    await response.body?.cancel().catch(() => undefined);
+    const partCheck = await fileMatchesPin(partPath, digest);
+    if (partCheck.ok) {
+      await rename(partPath, destPath);
+      await recordPinVerified(destPath, digest);
+      return {
+        ok: true,
+        destPath,
+        sizeBytes: existingPartBytes,
+        resumedFromBytes: existingPartBytes,
+        alreadyVerified: false,
+        sha256: partCheck.actual,
+        xetCas: {
+          requestedChunkCache: enableXet,
+          xetHash: null,
+          chunkCacheStatus: null,
+          linkedEtag: null,
+          contentRange: null,
+        },
+      };
+    }
+    await rm(partPath, { force: true });
+    existingPartBytes = 0;
+    delete reqHeaders["Range"];
+    response = await fetchWithPinnedRedirects(
+      options.artifact.url,
+      reqHeaders,
+      allowedOrigins,
+      fetchImpl,
+      options.signal,
+    );
+  }
+
+  if (!response.ok && response.status !== 206) {
+    await response.body?.cancel().catch(() => undefined);
+    throw new Error(
+      `Model download for "${options.artifact.label}" failed with HTTP ${response.status}.`,
+    );
+  }
+
+  const isPartialAppend = response.status === 206 && existingPartBytes > 0;
+  const resumedFromBytes = isPartialAppend ? existingPartBytes : 0;
+  if (!isPartialAppend && existingPartBytes > 0) {
+    await rm(partPath, { force: true });
+  }
+
+  const xetCas: XetCasHeaderMetadata = {
+    requestedChunkCache: enableXet,
+    xetHash: response.headers.get("x-xet-hash"),
+    chunkCacheStatus: response.headers.get("x-xet-chunk-cache"),
+    linkedEtag: response.headers.get("x-linked-etag") ?? response.headers.get("etag"),
+    contentRange: response.headers.get("content-range"),
+  };
+
+  const contentLengthHeader = Number(response.headers.get("content-length") ?? "0");
+  const totalBytes =
+    parseContentRangeTotal(response.headers.get("content-range")) ??
+    (Number.isFinite(contentLengthHeader) && contentLengthHeader > 0
+      ? resumedFromBytes + contentLengthHeader
+      : options.artifact.sizeBytes);
+
+  const startedAt = Date.now();
+  let receivedBytes = resumedFromBytes;
+
+  const writer = createWriteStream(partPath, {
+    flags: isPartialAppend ? "a" : "w",
+    mode: 0o600,
+  });
+
+  try {
+    const reader = response.body?.getReader();
+    if (reader) {
+      for (;;) {
+        const next = await reader.read();
+        if (next.done) break;
+        if (next.value && next.value.byteLength > 0) {
+          const buf = Buffer.from(
+            next.value.buffer,
+            next.value.byteOffset,
+            next.value.byteLength,
+          );
+          await new Promise<void>((resolveWrite, rejectWrite) => {
+            if (!writer.write(buf, (err) => (err ? rejectWrite(err) : undefined))) {
+              writer.once("drain", () => resolveWrite());
+            } else {
+              resolveWrite();
+            }
+          });
+          receivedBytes += buf.byteLength;
+          const elapsedSec = Math.max(0.05, (Date.now() - startedAt) / 1000);
+          const sessionBytes = Math.max(0, receivedBytes - resumedFromBytes);
+          const bytesPerSec = Math.round(sessionBytes / elapsedSec);
+          const remaining = Math.max(0, totalBytes - receivedBytes);
+          const etaSeconds = bytesPerSec > 0 ? Math.ceil(remaining / bytesPerSec) : null;
+          options.onProgress?.({
+            receivedBytes,
+            totalBytes,
+            resumedFromBytes,
+            bytesPerSec,
+            etaSeconds,
+            xetCas,
+          });
+        }
+      }
+    } else {
+      const buf = Buffer.from(await response.arrayBuffer());
+      await new Promise<void>((resolveWrite, rejectWrite) => {
+        writer.write(buf, (err) => (err ? rejectWrite(err) : resolveWrite()));
+      });
+      receivedBytes += buf.byteLength;
+      options.onProgress?.({
+        receivedBytes,
+        totalBytes,
+        resumedFromBytes,
+        bytesPerSec: Math.max(1, buf.byteLength),
+        etaSeconds: 0,
+        xetCas,
+      });
+    }
+    await new Promise<void>((resolveEnd, rejectEnd) => {
+      writer.end((err?: Error | null) => (err ? rejectEnd(err) : resolveEnd()));
+    });
+  } catch (error) {
+    writer.destroy();
+    throw error;
+  }
+
+  // Mandatory full-file `pinnedDigest.ts` SHA-256 verification BEFORE atomic rename!
+  const verified = await fileMatchesPin(partPath, digest);
+  if (!verified.ok) {
+    await rm(partPath, { force: true });
+    await rm(destPath, { force: true });
+    await rm(verifiedMarkerPath(destPath), { force: true });
+    throw new PinnedDigestMismatchError(options.artifact.label, digest, verified.actual, true);
+  }
+
+  await rename(partPath, destPath);
+  await recordPinVerified(destPath, digest);
+
+  return {
+    ok: true,
+    destPath,
+    sizeBytes: receivedBytes,
+    resumedFromBytes,
+    alreadyVerified: false,
+    sha256: verified.actual,
+    xetCas,
+  };
+}
+
+export interface TwoStageOnboardingManagerOptions {
+  readonly modelsDir: string;
+  readonly fetchImpl?: typeof fetch;
+  readonly allowedOrigins?: readonly string[];
+  readonly enableXetCasHeaders?: boolean;
+  readonly nowMs?: () => number;
+  readonly onProgress?: (snapshot: TwoStageOnboardingSnapshot) => void;
+  /** Invoked when Stage 1 becomes ready or when Stage 2 hot-swaps cleanly at a turn boundary. */
+  readonly onActivateModel?: (
+    model: ActiveOnboardingModel,
+    context: { isHotSwap: boolean; waitedForTurnId: string | null },
+  ) => Promise<void> | void;
+}
+
+export interface StartTwoStageWarmupInput {
+  readonly stage1Artifact?: OnboardingModelArtifact;
+  readonly stage2Artifact?: OnboardingModelArtifact;
+  readonly primaryTier?: "auto" | BrainModel["id"] | string;
+  readonly totalVramBytes?: number | null;
+}
+
+/**
+ * Coordinates the Two-Stage Instant-Warmup Pipeline (`0.8B` Stage 1 -> background primary
+ * Stage 2 -> clean turn-boundary hot-swap preserving conversation state).
+ *
+ * Zero network activity or filesystem writes until `start()` is explicitly called.
+ */
+export class TwoStageOnboardingManager {
+  private readonly options: TwoStageOnboardingManagerOptions;
+  private readonly nowMs: () => number;
+  private abortController: AbortController | null = null;
+  private pauseRequested = false;
+  private cancelRequested = false;
+  private runningPromise: Promise<TwoStageOnboardingSnapshot> | null = null;
+  private lastStartInput: StartTwoStageWarmupInput | null = null;
+
+  private overallState: TwoStageOnboardingSnapshot["state"] = "idle";
+  private stage1: StageDownloadState | null = null;
+  private stage2: StageDownloadState | null = null;
+  private activeModel: ActiveOnboardingModel | null = null;
+  private pendingStage2Ready: ActiveOnboardingModel | null = null;
+  private hotSwapState: HotSwapState = "none";
+  private activeTurnId: string | null = null;
+  private conversationTurnCount = 0;
+  private hotSwapHistory: HotSwapRecord[] = [];
+  private startedAtMs: number | null = null;
+  private stage1ReadyElapsedMs: number | null = null;
+  private stage2ReadyElapsedMs: number | null = null;
+  private lastError: string | null = null;
+
+  constructor(options: TwoStageOnboardingManagerOptions) {
+    this.options = options;
+    this.nowMs = options.nowMs ?? Date.now;
+  }
+
+  getSnapshot(): TwoStageOnboardingSnapshot {
+    return {
+      state: this.overallState,
+      stage1: this.stage1 ? { ...this.stage1 } : null,
+      stage2: this.stage2 ? { ...this.stage2 } : null,
+      activeModel: this.activeModel ? { ...this.activeModel } : null,
+      hotSwapState: this.hotSwapState,
+      activeTurnId: this.activeTurnId,
+      conversationTurnCount: this.conversationTurnCount,
+      hotSwapHistory: this.hotSwapHistory.map((h) => ({ ...h })),
+      startedAt: this.startedAtMs !== null ? new Date(this.startedAtMs).toISOString() : null,
+      stage1ReadyElapsedMs: this.stage1ReadyElapsedMs,
+      stage2ReadyElapsedMs: this.stage2ReadyElapsedMs,
+      error: this.lastError,
+    };
+  }
+
+  private emit(): void {
+    this.options.onProgress?.(this.getSnapshot());
+  }
+
+  /** Marks an active conversation turn so a finishing Stage 2 download NEVER interrupts mid-turn. */
+  beginTurn(turnId: string): void {
+    const clean = turnId.trim();
+    if (!clean) throw new Error("turnId must be non-empty.");
+    this.activeTurnId = clean;
+    this.emit();
+  }
+
+  /**
+   * Marks the active conversation turn finished. If Stage 2 completed while this turn was running,
+   * executes the turn-boundary hot-swap immediately without dropping conversation state!
+   */
+  async endTurn(turnId: string): Promise<HotSwapRecord | null> {
+    if (this.activeTurnId !== turnId) {
+      return null;
+    }
+    this.activeTurnId = null;
+    this.conversationTurnCount += 1;
+
+    if (this.pendingStage2Ready) {
+      const nextModel = this.pendingStage2Ready;
+      this.pendingStage2Ready = null;
+      return this.performHotSwap(nextModel, turnId);
+    }
+    this.emit();
+    return null;
+  }
+
+  private async performHotSwap(
+    nextModel: ActiveOnboardingModel,
+    waitedForTurnId: string | null,
+  ): Promise<HotSwapRecord> {
+    const prevId = this.activeModel?.id ?? null;
+    await this.options.onActivateModel?.(nextModel, {
+      isHotSwap: prevId !== null,
+      waitedForTurnId,
+    });
+    this.activeModel = nextModel;
+    this.hotSwapState = "swapped";
+    this.overallState = "complete";
+    const record: HotSwapRecord = {
+      at: new Date(this.nowMs()).toISOString(),
+      fromModelId: prevId,
+      toModelId: nextModel.id,
+      toPath: nextModel.pathOrUrl,
+      waitedForTurnId,
+      preservedConversationTurns: this.conversationTurnCount,
+    };
+    this.hotSwapHistory.push(record);
+    this.emit();
+    return record;
+  }
+
+  /** Marks an explicitly user-bound local server (`127.0.0.1`) active immediately (`< 15s`). */
+  markLocalServerBound(input: {
+    readonly serverId: string;
+    readonly label: string;
+    readonly baseUrl: string;
+    readonly model: string;
+  }): TwoStageOnboardingSnapshot {
+    this.cancel();
+    this.activeModel = {
+      stage: "local-server",
+      id: `${input.serverId}:${input.model}`,
+      label: `${input.label} — ${input.model}`,
+      pathOrUrl: input.baseUrl,
+      sha256: null,
+      activatedAt: new Date(this.nowMs()).toISOString(),
+    };
+    this.hotSwapState = "local-server-active";
+    this.overallState = "complete";
+    this.lastError = null;
+    this.emit();
+    return this.getSnapshot();
+  }
+
+  pause(): TwoStageOnboardingSnapshot {
+    if (this.abortController) {
+      this.pauseRequested = true;
+      this.abortController.abort();
+    }
+    if (this.stage1?.phase === "downloading") {
+      this.stage1 = { ...this.stage1, phase: "paused" };
+    }
+    if (this.stage2?.phase === "downloading") {
+      this.stage2 = { ...this.stage2, phase: "paused" };
+    }
+    if (
+      this.overallState === "stage1-downloading" ||
+      this.overallState === "stage1-ready-stage2-downloading"
+    ) {
+      this.overallState = "paused";
+    }
+    this.emit();
+    return this.getSnapshot();
+  }
+
+  cancel(): TwoStageOnboardingSnapshot {
+    if (this.abortController) {
+      this.cancelRequested = true;
+      this.abortController.abort();
+    }
+    this.pendingStage2Ready = null;
+    if (this.stage1 && this.stage1.phase !== "ready") {
+      this.stage1 = { ...this.stage1, phase: "cancelled" };
+    }
+    if (this.stage2 && this.stage2.phase !== "ready") {
+      this.stage2 = { ...this.stage2, phase: "cancelled" };
+    }
+    if (this.overallState !== "idle" && this.overallState !== "complete") {
+      this.overallState = "cancelled";
+    }
+    this.emit();
+    return this.getSnapshot();
+  }
+
+  /** Resumes a previously paused or interrupted two-stage warmup from `.part` via HTTP `Range`. */
+  resume(): Promise<TwoStageOnboardingSnapshot> {
+    if (this.runningPromise) return this.runningPromise;
+    return this.start(this.lastStartInput ?? {});
+  }
+
+  /**
+   * Starts (or resumes) the Two-Stage Instant-Warmup Pipeline:
+   *   1. Downloads & SHA-256-verifies Stage 1 (`0.8B` instant warmup) and activates it immediately.
+   *   2. Downloads & SHA-256-verifies Stage 2 (primary `4B/9B/27B/xl`) in the background with
+   *      HTTP `Range` `.part` resumption, then hot-swaps cleanly at a turn boundary!
+   */
+  start(input: StartTwoStageWarmupInput = {}): Promise<TwoStageOnboardingSnapshot> {
+    if (this.runningPromise) return this.runningPromise;
+
+    this.lastStartInput = { ...input };
+    this.pauseRequested = false;
+    this.cancelRequested = false;
+    this.lastError = null;
+    if (this.startedAtMs === null) {
+      this.startedAtMs = this.nowMs();
+    }
+
+    const stage1Artifact = input.stage1Artifact ?? getDefaultStage1Artifact();
+    const stage2Artifact =
+      input.stage2Artifact ??
+      resolveStage2PrimaryArtifact(input.primaryTier ?? "auto", input.totalVramBytes ?? null);
+
+    const stage1Dest = join(this.options.modelsDir, stage1Artifact.fileName);
+    const stage2Dest = join(this.options.modelsDir, stage2Artifact.fileName);
+
+    if (!this.stage1 || this.stage1.artifact.fileName !== stage1Artifact.fileName) {
+      this.stage1 = {
+        stage: 1,
+        artifact: stage1Artifact,
+        destPath: stage1Dest,
+        phase: "idle",
+        receivedBytes: 0,
+        totalBytes: stage1Artifact.sizeBytes,
+        resumedFromBytes: 0,
+        bytesPerSec: 0,
+        etaSeconds: null,
+        xetCas: null,
+        verifiedSha256: null,
+        error: null,
+      };
+    }
+    if (!this.stage2 || this.stage2.artifact.fileName !== stage2Artifact.fileName) {
+      this.stage2 = {
+        stage: 2,
+        artifact: stage2Artifact,
+        destPath: stage2Dest,
+        phase: "idle",
+        receivedBytes: 0,
+        totalBytes: stage2Artifact.sizeBytes,
+        resumedFromBytes: 0,
+        bytesPerSec: 0,
+        etaSeconds: null,
+        xetCas: null,
+        verifiedSha256: null,
+        error: null,
+      };
+    }
+
+    const run = async (): Promise<TwoStageOnboardingSnapshot> => {
+      this.abortController = new AbortController();
+      const { signal } = this.abortController;
+
+      try {
+        // ── Stage 1: Instant Warmup (~500 MB 0.8B) ─────────────────────────
+        if (this.stage1 && this.stage1.phase !== "ready") {
+          this.overallState = "stage1-downloading";
+          this.stage1 = { ...this.stage1, phase: "downloading", error: null };
+          this.emit();
+
+          const res1 = await downloadPinnedFileWithRange({
+            artifact: this.stage1.artifact,
+            destPath: this.stage1.destPath,
+            fetchImpl: this.options.fetchImpl,
+            allowedOrigins: this.options.allowedOrigins,
+            enableXetCasHeaders: this.options.enableXetCasHeaders,
+            signal,
+            onProgress: (p) => {
+              if (!this.stage1) return;
+              this.stage1 = {
+                ...this.stage1,
+                phase: "downloading",
+                receivedBytes: p.receivedBytes,
+                totalBytes: p.totalBytes,
+                resumedFromBytes: p.resumedFromBytes,
+                bytesPerSec: p.bytesPerSec,
+                etaSeconds: p.etaSeconds,
+                xetCas: p.xetCas,
+              };
+              this.emit();
+            },
+          });
+
+          this.stage1 = {
+            ...this.stage1,
+            phase: "ready",
+            receivedBytes: res1.sizeBytes,
+            totalBytes: res1.sizeBytes,
+            resumedFromBytes: res1.resumedFromBytes,
+            etaSeconds: 0,
+            xetCas: res1.xetCas,
+            verifiedSha256: res1.sha256,
+            error: null,
+          };
+          this.stage1ReadyElapsedMs =
+            this.startedAtMs !== null ? Math.max(0, this.nowMs() - this.startedAtMs) : 0;
+
+          const active1: ActiveOnboardingModel = {
+            stage: 1,
+            id: this.stage1.artifact.id,
+            label: this.stage1.artifact.label,
+            pathOrUrl: res1.destPath,
+            sha256: res1.sha256,
+            activatedAt: new Date(this.nowMs()).toISOString(),
+          };
+          await this.options.onActivateModel?.(active1, {
+            isHotSwap: false,
+            waitedForTurnId: null,
+          });
+          this.activeModel = active1;
+          this.hotSwapState = "stage1-active";
+          this.emit();
+        }
+
+        // ── Stage 2: Background Primary Model Download + Turn-Boundary Hot-Swap ─
+        if (this.stage2 && this.stage2.phase !== "ready") {
+          this.overallState = "stage1-ready-stage2-downloading";
+          this.stage2 = { ...this.stage2, phase: "downloading", error: null };
+          this.emit();
+
+          const res2 = await downloadPinnedFileWithRange({
+            artifact: this.stage2.artifact,
+            destPath: this.stage2.destPath,
+            fetchImpl: this.options.fetchImpl,
+            allowedOrigins: this.options.allowedOrigins,
+            enableXetCasHeaders: this.options.enableXetCasHeaders,
+            signal,
+            onProgress: (p) => {
+              if (!this.stage2) return;
+              this.stage2 = {
+                ...this.stage2,
+                phase: "downloading",
+                receivedBytes: p.receivedBytes,
+                totalBytes: p.totalBytes,
+                resumedFromBytes: p.resumedFromBytes,
+                bytesPerSec: p.bytesPerSec,
+                etaSeconds: p.etaSeconds,
+                xetCas: p.xetCas,
+              };
+              this.emit();
+            },
+          });
+
+          this.stage2 = {
+            ...this.stage2,
+            phase: "ready",
+            receivedBytes: res2.sizeBytes,
+            totalBytes: res2.sizeBytes,
+            resumedFromBytes: res2.resumedFromBytes,
+            etaSeconds: 0,
+            xetCas: res2.xetCas,
+            verifiedSha256: res2.sha256,
+            error: null,
+          };
+          this.stage2ReadyElapsedMs =
+            this.startedAtMs !== null ? Math.max(0, this.nowMs() - this.startedAtMs) : 0;
+
+          const readyPrimary: ActiveOnboardingModel = {
+            stage: 2,
+            id: this.stage2.artifact.id,
+            label: this.stage2.artifact.label,
+            pathOrUrl: res2.destPath,
+            sha256: res2.sha256,
+            activatedAt: new Date(this.nowMs()).toISOString(),
+          };
+
+          if (this.activeTurnId !== null) {
+            // Queue cleanly for the next turn boundary — NEVER interrupt an in-flight turn!
+            this.pendingStage2Ready = readyPrimary;
+            this.hotSwapState = "queued-for-turn-boundary";
+            this.overallState = "queued-hotswap";
+            this.emit();
+          } else {
+            await this.performHotSwap(readyPrimary, null);
+          }
+        } else if (this.stage2?.phase === "ready" && this.hotSwapState === "stage1-active") {
+          const readyPrimary: ActiveOnboardingModel = {
+            stage: 2,
+            id: this.stage2.artifact.id,
+            label: this.stage2.artifact.label,
+            pathOrUrl: this.stage2.destPath,
+            sha256: this.stage2.verifiedSha256,
+            activatedAt: new Date(this.nowMs()).toISOString(),
+          };
+          if (this.activeTurnId !== null) {
+            this.pendingStage2Ready = readyPrimary;
+            this.hotSwapState = "queued-for-turn-boundary";
+            this.overallState = "queued-hotswap";
+            this.emit();
+          } else {
+            await this.performHotSwap(readyPrimary, null);
+          }
+        }
+
+        return this.getSnapshot();
+      } catch (error) {
+        if (this.pauseRequested) {
+          if (this.stage1?.phase === "downloading") {
+            this.stage1 = { ...this.stage1, phase: "paused" };
+          }
+          if (this.stage2?.phase === "downloading") {
+            this.stage2 = { ...this.stage2, phase: "paused" };
+          }
+          this.overallState = "paused";
+          this.emit();
+          return this.getSnapshot();
+        }
+        if (this.cancelRequested) {
+          this.overallState = "cancelled";
+          this.emit();
+          return this.getSnapshot();
+        }
+        const safeMsg = withoutSecrets(error instanceof Error ? error.message : String(error)).slice(
+          0,
+          400,
+        );
+        this.lastError = safeMsg;
+        if (this.stage1?.phase === "downloading") {
+          this.stage1 = { ...this.stage1, phase: "error", error: safeMsg };
+        } else if (this.stage2?.phase === "downloading") {
+          this.stage2 = { ...this.stage2, phase: "error", error: safeMsg };
+        }
+        this.overallState = "error";
+        this.emit();
+        return this.getSnapshot();
+      } finally {
+        this.abortController = null;
+        this.runningPromise = null;
+      }
+    };
+
+    this.runningPromise = run();
+    return this.runningPromise;
+  }
+}
