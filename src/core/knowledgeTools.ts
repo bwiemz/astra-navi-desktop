@@ -49,7 +49,7 @@ export function createKnowledgeTools(host: ToolHost): ChatSessionModelFunctions 
 
     [TOOLS.findFiles]: defineChatSessionFunction({
       description:
-        'Find the user\'s files by part of the name ("tax", "*.blend") or by words inside them. Searches their home folder unless you give a folder. Newest first.',
+        'Find an unknown file when you do NOT know its filename ("where is my invoice?"). NEVER call find_files if the user gave a filename (like todo.txt, budget.txt, 说明.txt) — call read_file directly with that filename.',
       params: {
         type: "object",
         properties: {

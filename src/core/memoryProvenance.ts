@@ -194,6 +194,96 @@ export function contentWords(text: string, addressTerms: readonly string[] = [])
 const DIGIT_RUN = /\d+(?:[,.\- ]\d+)*/g;
 /** A katakana run of two or more: in Japanese, names and loanwords. */
 const KATAKANA_RUN = /[\p{Script=Katakana}\u30fc]{2,}/gu;
+
+const KATAKANA_DIGRAPHS: Readonly<Record<string, string>> = {
+  キャ: "kya", キュ: "kyu", キョ: "kyo",
+  シャ: "sha", シュ: "shu", ショ: "sho",
+  チャ: "cha", チュ: "chu", チョ: "cho",
+  ニャ: "nya", ニュ: "nyu", ニョ: "nyo",
+  ヒャ: "hya", ヒュ: "hyu", ヒョ: "hyo",
+  ミャ: "mya", ミュ: "myu", ミョ: "myo",
+  リャ: "rya", リュ: "ryu", リョ: "ryo",
+  ギャ: "gya", ギュ: "gyu", ギョ: "gyo",
+  ジャ: "ja", ジュ: "ju", ジョ: "jo",
+  ビャ: "bya", ビュ: "byu", ビョ: "byo",
+  ピャ: "pya", ピュ: "pyu", ピョ: "pyo",
+  ティ: "ti", ディ: "di", フィ: "fi", ファ: "fa", フェ: "fe", フォ: "fo",
+  ウィ: "wi", ウェ: "we", ウォ: "wo", ヴァ: "va", ヴィ: "vi", ヴェ: "ve", ヴォ: "vo",
+  シェ: "she", ジェ: "je", チェ: "che", ツァ: "tsa", ツィ: "tsi", ツェ: "tse", ツォ: "tso",
+};
+
+const KATAKANA_SINGLE: Readonly<Record<string, string>> = {
+  ア: "a", イ: "i", ウ: "u", エ: "e", オ: "o",
+  カ: "ka", キ: "ki", ク: "ku", ケ: "ke", コ: "ko",
+  サ: "sa", シ: "shi", ス: "su", セ: "se", ソ: "so",
+  タ: "ta", チ: "chi", ツ: "tsu", テ: "te", ト: "to",
+  ナ: "na", ニ: "ni", ヌ: "nu", ネ: "ne", ノ: "no",
+  ハ: "ha", ヒ: "hi", フ: "fu", ヘ: "he", ホ: "ho",
+  マ: "ma", ミ: "mi", ム: "mu", メ: "me", モ: "mo",
+  ヤ: "ya", ユ: "yu", ヨ: "yo",
+  ラ: "ra", リ: "ri", ル: "ru", レ: "re", ロ: "ro",
+  ワ: "wa", ヲ: "wo", ン: "n",
+  ガ: "ga", ギ: "gi", グ: "gu", ゲ: "ge", ゴ: "go",
+  ザ: "za", ジ: "ji", ズ: "zu", ゼ: "ze", ゾ: "zo",
+  ダ: "da", ヂ: "ji", ヅ: "zu", デ: "de", ド: "do",
+  バ: "ba", ビ: "bi", ブ: "bu", ベ: "be", ボ: "bo",
+  パ: "pa", ピ: "pi", プ: "pu", ペ: "pe", ポ: "po",
+  ヴ: "vu",
+  ァ: "a", ィ: "i", ゥ: "u", ェ: "e", ォ: "o", ャ: "ya", ュ: "yu", ョ: "yo",
+};
+
+/**
+ * Deterministic Hepburn romanization of a Katakana run (e.g. `ミラ` -> `mira`, `ミア` -> `mia`),
+ * used strictly to bridge Japanese owner utterances with English-scripted memory notes/corrections.
+ */
+export function katakanaToRomaji(katakana: string): string {
+  const chars = [...katakana];
+  let out = "";
+  let doubleNext = false;
+  for (let i = 0; i < chars.length; i += 1) {
+    const ch = chars[i] ?? "";
+    if (ch === "ッ") {
+      doubleNext = true;
+      continue;
+    }
+    if (ch === "ー") {
+      // Long vowel mark: omit duplicate so `ミラ`/`ミラー` normalize cleanly to `mira`.
+      continue;
+    }
+    const pair = i + 1 < chars.length ? `${ch}${chars[i + 1] ?? ""}` : "";
+    let mapped = pair ? KATAKANA_DIGRAPHS[pair] : undefined;
+    if (mapped !== undefined) {
+      i += 1;
+    } else {
+      mapped = KATAKANA_SINGLE[ch];
+    }
+    if (mapped) {
+      if (doubleNext && /^[a-z]/.test(mapped)) {
+        out += mapped[0];
+      }
+      doubleNext = false;
+      out += mapped;
+    } else {
+      doubleNext = false;
+    }
+  }
+  return out;
+}
+
+/**
+ * Adds deterministic Hepburn romaji tokens for katakana runs in `text` (owner's own words or
+ * turn evidence) into `out` so cross-script names (`ミラ` <-> `Mira`, `ミア` <-> `Mia`) match.
+ */
+export function addKatakanaRomajiWords(text: string, out: Set<string>): void {
+  for (const run of text.match(KATAKANA_RUN) ?? []) {
+    const romaji = katakanaToRomaji(run);
+    if (romaji.length >= 2) {
+      const tok = wordToken(romaji);
+      if (tok !== null) out.add(tok);
+      out.add(romaji);
+    }
+  }
+}
 const LATIN_WORD = new RegExp(`(?:(?![${CJK_CLASS}])[\\p{L}\\p{N}'])+`, "gu");
 /** What ends a sentence, so the next word's capital says nothing; "Dr." and the like do not. */
 const SENTENCE_END = /[.!?。！？]$/u;
@@ -260,9 +350,50 @@ function countedMessages(ownerMessages: readonly string[]): string[] {
 
 function wordsOfAll(messages: readonly string[], addressTerms: readonly string[]): Set<string> {
   const out = new Set<string>();
-  for (const message of messages)
+  for (const message of messages) {
     for (const word of contentWords(message, addressTerms)) out.add(word);
+    addKatakanaRomajiWords(message, out);
+  }
   return out;
+}
+
+/**
+ * True when an explicit cross-script correction (e.g. a Japanese owner correcting an English note
+ * like `"Captain's sister is named Mia."` by saying `"ミアじゃなくてミラ"`) directly names a
+ * proper noun / naming detail from `oldText` in the owner's own recent messages.
+ */
+export function ownerReferencesOldNoteCrossScript(
+  oldText: string,
+  newText: string,
+  ownerMessages: readonly string[],
+  addressTerms: readonly string[] = [],
+): boolean {
+  const oldHasCjk = CJK_ANY.test(oldText);
+  const newHasCjk = CJK_ANY.test(newText);
+  if (oldHasCjk === newHasCjk) return false;
+  const counted = countedMessages(ownerMessages);
+  if (counted.length === 0) return false;
+  const heard = wordsOfAll(counted, addressTerms);
+  if (!oldHasCjk) {
+    const strippedOld = stripAddressTerms(
+      oldText.replace(/[’]/g, "'"),
+      [...addressTerms, ...HER_NAMES],
+      ADDRESS_PLACE,
+    ).replace(/'s\b/gi, "");
+    const names = namingWords(strippedOld);
+    if (names.size > 0 && [...names].some((name) => heard.has(name))) return true;
+  } else {
+    const katakana = oldText.match(KATAKANA_RUN) ?? [];
+    if (
+      katakana.some((run) => {
+        const r = katakanaToRomaji(run);
+        return heard.has(run) || (r.length >= 2 && heard.has(r));
+      })
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function shareFound(words: ReadonlySet<string>, pool: ReadonlySet<string>): number {
@@ -323,7 +454,21 @@ export function classifyNoteProvenance(
 
   const share = shareFound(noteWords, heard);
   const asked = counted.slice(-2).some(asksAtHead);
-  const enough = (asked && share >= TOLD_SHARE_ASKED) || share >= TOLD_SHARE_UNASKED;
+  const strippedNote = stripAddressTerms(
+    noteText.replace(/[’]/g, "'"),
+    [...addressTerms, ...HER_NAMES],
+    ADDRESS_PLACE,
+  ).replace(/'s\b/gi, "");
+  const crossScriptDictated =
+    asked &&
+    /[A-Za-z]/.test(noteText) &&
+    counted.some((message) => CJK_ANY.test(message)) &&
+    noteWords.size > 0 &&
+    noteWords.size <= 7 &&
+    share > 0 &&
+    namingWords(strippedNote).size > 0;
+  const enough =
+    (asked && share >= TOLD_SHARE_ASKED) || share >= TOLD_SHARE_UNASKED || crossScriptDictated;
   return enough && keyDetailsHeard(noteText, counted, heard, addressTerms)
     ? "owner_direct"
     : "agent_inferred";

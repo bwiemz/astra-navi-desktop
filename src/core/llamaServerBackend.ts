@@ -78,6 +78,7 @@ import {
 import {
   buildOpenAiToolNameMap,
   convertFunctionsToOpenAiTools,
+  fetchLoopbackWithRetry,
   parseClaimDecisionScore,
   scrubSerializedJsonArguments,
   type ChatSessionLike,
@@ -4669,15 +4670,20 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
     for (const entry of words) {
       if (combinedSignal.aborted) break;
       try {
-        const res = await this.fetchImpl(`${conn.baseUrl}/tokenize`, {
-          method: "POST",
-          headers,
-          body: JSON.stringify({
-            content: entry.text,
-            add_special: false,
-          }),
-          signal: combinedSignal,
-        });
+        const res = await fetchLoopbackWithRetry(
+          this.fetchImpl,
+          `${conn.baseUrl}/tokenize`,
+          {
+            method: "POST",
+            headers,
+            body: JSON.stringify({
+              content: entry.text,
+              add_special: false,
+            }),
+            signal: combinedSignal,
+          },
+          { isLoopback: true },
+        );
         if (res.status === 404 || res.status === 405 || res.status === 501) {
           endpointUnavailable = true;
           break;
@@ -4772,16 +4778,21 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
     }
 
     const send = (withThinkingToggle: boolean): Promise<Response> =>
-      this.fetchImpl(`${conn.baseUrl}/v1/chat/completions`, {
-        method: "POST",
-        headers,
-        body: JSON.stringify(
-          withThinkingToggle
-            ? { ...payloadBase, chat_template_kwargs: { enable_thinking: enableThinking } }
-            : payloadBase,
-        ),
-        signal: combinedSignal,
-      });
+      fetchLoopbackWithRetry(
+        this.fetchImpl,
+        `${conn.baseUrl}/v1/chat/completions`,
+        {
+          method: "POST",
+          headers,
+          body: JSON.stringify(
+            withThinkingToggle
+              ? { ...payloadBase, chat_template_kwargs: { enable_thinking: enableThinking } }
+              : payloadBase,
+          ),
+          signal: combinedSignal,
+        },
+        { isLoopback: true },
+      );
 
     const tryThinkingToggle = this.supportsChatTemplateKwargs;
     let res = await send(tryThinkingToggle);

@@ -50,9 +50,11 @@ import {
   type MemoryStore,
 } from "./memory.ts";
 import {
+  addKatakanaRomajiWords,
   addressTermsFor,
   classifyNoteProvenance,
   contentWords,
+  ownerReferencesOldNoteCrossScript,
   provenanceMark,
   RELATED_MEANING,
   sharedWordShare,
@@ -154,7 +156,7 @@ const SPOKE_OVER_DECLINED =
 const MOUSE_TAKEN =
   'Not done. Captain has taken the mouse and keyboard back ("leave my mouse alone"), so you do not click, type, press keys, open programs or move windows now. You can still look, watch and answer. Tell Captain it was not done for that reason, and that saying "resume hands" gives you your hands back.';
 const DECLINED =
-  "The user said no to this. Nothing was run or sent. It was Captain who said no: no machine or program refused, and nothing failed. Do not try another way of doing the same thing. Tell them it was not done because they said no, and ask what they would like instead.";
+  "The user said no to this. Nothing was run or sent. It was Captain who said no: no machine or program refused, and nothing failed. Do not try another way of doing the same thing. Tell them plainly it was not done because they declined it, and ask what they would like instead.";
 /**
  * Seen on a real machine with the 9B model: told no to "touch file", she said "something
  * went wrong there, let me try a different approach" and asked to do it with "cat >".
@@ -173,7 +175,7 @@ const MANY_WAYS: ReadonlySet<string> = new Set([
   TOOLS.remote,
 ]);
 const DECLINED_ANOTHER_WAY =
-  "Not done, and not asked: Captain has just said no to a step like this in this reply, and another way of doing the same thing is still a no. Nothing went wrong anywhere; it was Captain's decision. Stop. Tell them it was not done because they said no, and ask what they would like instead.";
+  "Not done, and not asked: Captain already declined a step like this in this reply, and another way of doing the same thing is still a no. Nothing went wrong or glitched; it was Captain's decision. Stop calling tools now, tell them plainly it was not done because they declined it, and ask what they would like instead.";
 const DECLINED_ALREADY =
   "Not done, and not asked again: Captain already said no to exactly this in this reply. Stop trying. Tell them it was not done and ask what they would like instead.";
 const TOO_MANY_NOES =
@@ -538,23 +540,41 @@ function shownId(id: string): string {
   return cutWhole(oneLine(id).replace(/"/g, "'"), 41, "…");
 }
 
-/** A trusted, active note of the same kind that says nearly what this one does, if any. */
+const SINGLE_FACT_KINDS: ReadonlySet<Memory["kind"]> = new Set([
+  "profile",
+  "preference",
+  "fact",
+  "project",
+]);
+
+/** A trusted, active note that says nearly what this one does (same kind first, then compatible single-fact kinds). */
 function nearNote(
   host: ToolHost,
   input: { kind: Memory["kind"]; text: string },
   closest: { memory: Memory; score: number } | null,
   addressTerms: readonly string[],
 ): Memory | null {
-  const usable = (m: Memory): boolean =>
+  const usableSameKind = (m: Memory): boolean =>
     m.kind === input.kind && isActiveMemory(m) && !isHeldForReview(m);
   if (closest && closest.score >= SIMILAR_MEANING) {
     const found = host.memory.get(closest.memory.id);
-    if (found && usable(found)) return found;
+    if (found && usableSameKind(found)) return found;
   }
   let best: Memory | null = null;
   let bestShare = SIMILAR_SHARE;
   for (const m of host.memory.all()) {
-    if (!usable(m)) continue;
+    if (!usableSameKind(m)) continue;
+    const share = sharedWordShare(m.text, input.text, addressTerms);
+    if (share >= bestShare) {
+      best = m;
+      bestShare = share;
+    }
+  }
+  if (best) return best;
+  if (!SINGLE_FACT_KINDS.has(input.kind)) return null;
+  for (const m of host.memory.all()) {
+    if (m.kind === input.kind || !SINGLE_FACT_KINDS.has(m.kind)) continue;
+    if (!isActiveMemory(m) || isHeldForReview(m)) continue;
     const share = sharedWordShare(m.text, input.text, addressTerms);
     if (share >= bestShare) {
       best = m;
@@ -1179,7 +1199,7 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
   return {
     [TOOLS.runCommand]: defineChatSessionFunction({
       description:
-        "Run a shell command on the user's computer and get its output. Use it to check what is installed, inspect files, install software, convert documents and edit video.",
+        'Run a bash command (packages, files, docs/video). For personal facts or devices (printer, router, setup), check notes or call recall FIRST — never use for file search (use find_files) or to verify saved notes.',
       params: {
         type: "object",
         properties: {
@@ -1351,14 +1371,14 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
 
     [TOOLS.readFile]: defineChatSessionFunction({
       description:
-        "Read a file from the user's computer: text, code, PDF, Word or LibreOffice documents, spreadsheets, and the words in a picture or screenshot.",
+        'Read a file directly (text, code, PDF, docs, images). Whenever a file name (e.g. "budget.txt", "notes.md", "说明.txt") is given, ALWAYS call read_file FIRST with that filename — never find_files or ls/find first.',
       params: {
         type: "object",
         properties: {
           path: {
             type: "string",
             description:
-              'A file name alone ("notes.md") means the file in your own folder. Otherwise an absolute path.',
+              'File name alone ("notes.md") reads directly from your own folder/workspace (never "/workspace/..."). Else an absolute path.',
           },
         },
         required: ["path"],
@@ -1463,7 +1483,7 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
           path: {
             type: "string",
             description:
-              'A file name alone ("notes.md", "reports/plan.md") saves into your own folder: use that unless Captain named another place. Otherwise an absolute path.',
+              'A file name alone ("notes.md", "reports/plan.md") saves into the workspace / your own folder: use that unless Captain named another place. Otherwise an absolute path.',
           },
           content: { type: "string", description: "The complete text of the file." },
         },
@@ -1619,7 +1639,7 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
 
     [TOOLS.remember]: defineChatSessionFunction({
       description:
-        "Save one fact to your long-term memory so you still know it in future conversations. Write it so it makes sense on its own.",
+        "Save a fact or fix a wrong note in long-term memory (pass its [id] in replaces to fix).",
       params: {
         type: "object",
         properties: {
@@ -1628,10 +1648,14 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
             description:
               "profile: who the user is. preference: how they like things. project: what they are working on. fact: about their computer or world. episode: something you did together, with the date.",
           },
-          text: { type: "string" },
+          text: {
+            type: "string",
+            description:
+              "Short current fact close to user words (no extra advice), in their language (keep names verbatim; new truth only, never 'not X').",
+          },
           replaces: {
             type: "string",
-            description: "The id of a note this one corrects. The old note is kept as history.",
+            description: "Id of a note this one corrects (use its same kind). Old note kept as history.",
           },
         },
         required: ["kind", "text"],
@@ -1701,6 +1725,7 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
             const changed = kept ? noteWords.filter((word) => !kept.has(word)) : [];
             const measured = changed.length > 0 ? changed : noteWords;
             const turnWords = contentWords(verbatimEvidence, addressTerms);
+            addKatakanaRomajiWords(verbatimEvidence, turnWords);
             const wordShare =
               measured.length === 0
                 ? 0
@@ -1782,11 +1807,25 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
           };
 
           if (replaces) {
+            const crossScriptRef =
+              old !== undefined &&
+              ownerReferencesOldNoteCrossScript(old.text, input.text, ownerMessages, addressTerms);
             const result = await host.memory.correct(replaces, note, {
               relatedByMeaning:
-                closest?.memory.id === replaces && closest.score >= RELATED_MEANING,
+                (closest?.memory.id === replaces && closest.score >= RELATED_MEANING) ||
+                crossScriptRef,
               addressTerms,
             });
+            if (
+              result.outcome === "refused" &&
+              result.reason === "unrelated" &&
+              old !== undefined &&
+              old.kind !== input.kind &&
+              isActiveMemory(old) &&
+              !isHeldForReview(old)
+            ) {
+              return `Nothing was changed: note ${old.id} has kind "${old.kind}", not "${input.kind}". Call remember again with kind: "${old.kind}" and replaces: "${old.id}".`;
+            }
             return describeCorrection(result, address, (id) => host.memory.get(id), offMachine);
           }
 
@@ -1798,14 +1837,15 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
               ? plain
               : `${plain} Nothing was replaced: no note has the id "${shownId(unknown)}"${merged ? "." : ", so this is a new note."}`;
           if (!near || near.id === memory.id) return saved;
-          return `${saved} A similar note is already there: ${formatMemory(near)}. If this corrects it, call remember again with replaces: "${near.id}".`;
+          const kindHint = near.kind !== input.kind ? `kind: "${near.kind}" and ` : "";
+          return `${saved} A similar note is already there: ${formatMemory(near)}. If this corrects it, call remember again with ${kindHint}replaces: "${near.id}".`;
         },
       ),
     }),
 
     [TOOLS.recall]: defineChatSessionFunction({
       description:
-        "Search your long-term memory: facts about the user, topics you have talked about with their key points, and tasks you have done with the steps that worked. Finds notes by meaning, so describe what you are looking for.",
+        "Search long-term memory FIRST for personal facts, devices (printer, router, server), topics, or past tasks not shown in your notes — before run_command or find_files. Finds notes by meaning.",
       params: {
         type: "object",
         properties: {
@@ -2082,16 +2122,24 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
 
     [TOOLS.forget]: defineChatSessionFunction({
       description:
-        "Delete a memory by its id, for example when the user asks you to forget it or it is no longer true.",
-      params: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
+        "Delete a memory by its [id]. Always call this immediately when asked to forget or remove a note — never say it is forgotten without calling forget.",
+      params: {
+        type: "object",
+        properties: {
+          id: { type: "string", description: "The id shown in [brackets] before the note." },
+        },
+        required: ["id"],
+      },
       handler: guarded<{ id: string }>(
         host,
         TOOLS.forget,
         () => "Forgetting that",
-        async (input) =>
-          (await host.memory.forget(input.id))
-            ? `Forgot ${input.id}.`
-            : `No memory has the id ${input.id}.`,
+        async (input) => {
+          const cleanId = input.id.trim().replace(/^\[([^\]]+)\]$/, "$1");
+          return (await host.memory.forget(cleanId))
+            ? `Forgot ${cleanId}.`
+            : `No memory has the id ${cleanId}.`;
+        },
       ),
     }),
 

@@ -3695,6 +3695,10 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
           "I didn't deploy the app.",
           "I haven't managed to send it.",
           "The package is on the way.",
+          "You're building a deckbuilder called Emberfall, written in GDScript.",
+          "Your game is written in Rust.",
+          "It's written in **Rust**.",
+          "Your dentist appointment is scheduled for tomorrow at 9:00 AM.",
         ]) {
           reset();
           nextChunks = [...cleanText];
@@ -3703,6 +3707,76 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
           expect(onToken.join(""), cleanText).toBe(cleanText);
           expect(events.some((e) => e.type === "caution"), cleanText).toBe(false);
         }
+
+        // File-write claims using "written in <path>" or "file is written" remain strictly caught.
+        for (const unreceiptedWrite of [
+          "The config is written in /workspace/game.gd.",
+          "The file is written.",
+          "It was written by me.",
+          "It was written by the script.",
+        ]) {
+          reset();
+          nextChunks = [...unreceiptedWrite];
+          brain.send("Save the file.");
+          await brain.whenIdle();
+          expect(onToken.join(""), unreceiptedWrite).not.toBe(unreceiptedWrite);
+          expect(events.some((e) => e.type === "caution"), unreceiptedWrite).toBe(true);
+        }
+
+        for (const benignWritten of [
+          "Your main indie studio project is written in Rust.",
+          "It is written in the **Rust** language.",
+          "It was written by Jane Austen.",
+          "It is saved in my notes.",
+          "You told me about Biscuit earlier, so Astra saved a note in memory.",
+        ]) {
+          reset();
+          nextChunks = [...benignWritten];
+          brain.send("Tell me about that.");
+          await brain.whenIdle();
+          expect(onToken.join(""), benignWritten).toBe(benignWritten);
+          expect(events.some((e) => e.type === "caution"), benignWritten).toBe(false);
+        }
+
+        // Present-turn unreceipted note saves must still fail strict verification.
+        for (const unreceiptedNote of [
+          "It is now saved in my notes.",
+          "I saved your cat's name to memory.",
+          "I just saved a note when you told me.",
+        ]) {
+          expect(new CpuSpanVerifier().verifySync(unreceiptedNote, []).verified, unreceiptedNote).toBe(
+            false,
+          );
+        }
+
+        // Prior-turn verified `read_file` receipt satisfies follow-up `file_read` claims for the
+        // exact same file, while NEVER excusing unread files or mutating claims.
+        const verifier = new CpuSpanVerifier();
+        const priorRead = buildToolReceiptsFromCalls([
+          {
+            tool: "read_file",
+            input: JSON.stringify({ path: "budget.txt" }),
+            result: "Q3 total: 4,120",
+            outcome: "done",
+            asked: false,
+            ms: 2,
+          },
+        ]);
+        expect(
+          verifier.verifySync("Astra just read budget.txt and it shows 4,120.", [], {
+            priorReadReceipts: priorRead,
+          }).verified,
+        ).toBe(true);
+        expect(
+          verifier.verifySync("Astra just read secret.txt and it shows 4,120.", [], {
+            priorReadReceipts: priorRead,
+          }).verified,
+        ).toBe(false);
+        expect(
+          verifier.verifySync("I deleted budget.txt.", [], {
+            priorReadReceipts: priorRead,
+          }).verified,
+        ).toBe(false);
 
         reset();
         toolMode = "twelve-tests";

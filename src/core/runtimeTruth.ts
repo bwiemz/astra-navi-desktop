@@ -1245,8 +1245,11 @@ const TEST_RUNNER_CMD_PATTERN =
 
 const TEST_OBJECT_PATTERN = String.raw`(?:${QUANTIFIER_PREFIX_PATTERN}(?:[a-z][a-z0-9_-]*\s+){0,2}(?:tests?\b|test\s+suites?\b|specs?\b|spec\s+suites?\b)|${TEST_RUNNER_CMD_PATTERN}\b)`;
 
+const WRITTEN_LANGUAGE_LOOKAHEAD =
+  String.raw`(?!\s+(?:in|using|with)\s+(?:[*_\x60'"(\[]*the\s+)?[*_\x60'"(\[]*(?:gdscript|rust|python|typescript|javascript|c\+\+|c#|java|kotlin|swift|golang|go|ruby|php|lua|perl|dart|zig|elixir|haskell|scala|cpp|c|sql|bash|shell|english|japanese|chinese|spanish|french|german|korean)\b(?![/\\]|\.[a-z0-9])|\s+by\s+(?!(?:me|myself|us|astra(?:\s+navi)?|ai-chan|(?:the\s+)?(?:agent|assistant|bot|model|script|tool|compiler|generator|build|process|system|daemon|worker|program|code)\b))[a-z])`;
+
 const ACTION_COMPLETION_CLAIM_RE = new RegExp(
-  String.raw`\b(?:i(?:'ve|\s+have)?|astra(?:\s+navi)?(?:'s|\s+has)?|ai-chan(?:'s|\s+has)?)\s+${ACTOR_ADVERBS}(?:saved|deleted|removed|executed|built|compiled|restarted|deployed|published|released|shipped|installed|committed|pushed|scheduled|forgotten|forgot)\b|\b(?:i(?:'ve|\s+have)?|astra(?:\s+navi)?(?:'s|\s+has)?|ai-chan(?:'s|\s+has)?)\s+${ACTOR_ADVERBS}ran\s+${TEST_OBJECT_PATTERN}|\b(?:all\s+\d*\s*tests?\s+passed|\d+\s+tests?\s+passed|tests?\s+(?:all\s+)?passed|build\s+(?:succeeded|passed)|build${PASSIVE_AUX_REQUIRED}(?:done|finished|complete|completed|succeeded|passed|green)|exit\s+code\s+0|saved\s+successfully|command\s+succeeded|(?:file|files|changes?|edits?|updates?|modifications?|patches?)${PASSIVE_AUX_OPTIONAL}(?:saved|written|updated|deleted|removed|committed|pushed)|(?:note|notes|memory)${PASSIVE_AUX_REQUIRED}(?:saved|stored|recorded|logged|deleted|removed|forgotten|cleared)|(?:reminder|timer|alarm)${PASSIVE_AUX_REQUIRED}(?:set|created|scheduled|added)|(?:email|emails|mail|message|messages|reply|replies|sms)${PASSIVE_AUX_REQUIRED}(?:sent|delivered|dispatched|forwarded)|(?:${SERVICE_NOUN_PATTERN}|${KNOWN_SERVICE_NAMES_PATTERN})${PASSIVE_AUX_REQUIRED}(?:restarted|started|stopped|reloaded|halted|killed|shut\s+down)|(?:app(?:lication)?|site|website|release|deployment|branch|commit|commits)${PASSIVE_AUX_REQUIRED}(?:deployed|published|released|shipped|committed|pushed)|(?:it|that|this|all|everything|they|those|these|both)${PASSIVE_AUX_REQUIRED}(?:saved|written|updated|created|edited|patched|modified|deleted|removed|erased|wiped|sent|delivered|dispatched|forwarded|restarted|reloaded|deployed|published|committed|pushed))\b|已(?:经)?(?:为[您你]|帮[您你]|替[您你]|给[您你])?(?:设置|设定|设好|保存|写入|修改|更新|创建|删除|发送|重启|记住|记下|记录)|(?:リマインダー|タイマー|アラーム|ファイル|メモ)[^。！？\n]{0,14}(?:セット|設定|保存|削除|送信|作成)(?:した|しました|完了|済み)`,
+  String.raw`\b(?:i(?:'ve|\s+have)?|astra(?:\s+navi)?(?:'s|\s+has)?|ai-chan(?:'s|\s+has)?)\s+${ACTOR_ADVERBS}(?:saved|deleted|removed|executed|built|compiled|restarted|deployed|published|released|shipped|installed|committed|pushed|scheduled|forgotten|forgot)\b|\b(?:i(?:'ve|\s+have)?|astra(?:\s+navi)?(?:'s|\s+has)?|ai-chan(?:'s|\s+has)?)\s+${ACTOR_ADVERBS}ran\s+${TEST_OBJECT_PATTERN}|\b(?:all\s+\d*\s*tests?\s+passed|\d+\s+tests?\s+passed|tests?\s+(?:all\s+)?passed|build\s+(?:succeeded|passed)|build${PASSIVE_AUX_REQUIRED}(?:done|finished|complete|completed|succeeded|passed|green)|exit\s+code\s+0|saved\s+successfully|command\s+succeeded|(?:file|files|changes?|edits?|updates?|modifications?|patches?)${PASSIVE_AUX_OPTIONAL}(?:saved|written${WRITTEN_LANGUAGE_LOOKAHEAD}|updated|deleted|removed|committed|pushed)|(?:note|notes|memory)${PASSIVE_AUX_REQUIRED}(?:saved|stored|recorded|logged|deleted|removed|forgotten|cleared)|(?:reminder|timer|alarm)${PASSIVE_AUX_REQUIRED}(?:set|created|scheduled|added)|(?:email|emails|mail|message|messages|reply|replies|sms)${PASSIVE_AUX_REQUIRED}(?:sent|delivered|dispatched|forwarded)|(?:${SERVICE_NOUN_PATTERN}|${KNOWN_SERVICE_NAMES_PATTERN})${PASSIVE_AUX_REQUIRED}(?:restarted|started|stopped|reloaded|halted|killed|shut\s+down)|(?:app(?:lication)?|site|website|release|deployment|branch|commit|commits)${PASSIVE_AUX_REQUIRED}(?:deployed|published|released|shipped|committed|pushed)|(?:it|that|this|all|everything|they|those|these|both)${PASSIVE_AUX_REQUIRED}(?:saved|written${WRITTEN_LANGUAGE_LOOKAHEAD}|updated|created|edited|patched|modified|deleted|removed|erased|wiped|sent|delivered|dispatched|forwarded|restarted|reloaded|deployed|published|committed|pushed))\b|已(?:经)?(?:为[您你]|帮[您你]|替[您你]|给[您你])?(?:设置|设定|设好|保存|写入|修改|更新|创建|删除|发送|重启|记住|记下|记录)|(?:リマインダー|タイマー|アラーム|ファイル|メモ)[^。！？\n]{0,14}(?:セット|設定|保存|削除|送信|作成)(?:した|しました|完了|済み)`,
   "i",
 );
 
@@ -1299,7 +1302,7 @@ function matchNotGuardedByPassivePrefix(re: RegExp, sentence: string): boolean {
 }
 
 const NON_FILE_WRITING_OBJECTS_RE =
-  /\b(?:poem|story|haiku|song|essay|summary|reply|response|paragraph|draft|joke|example|analogy|plan|outline|explanation|list\s+of\s+ideas|extra\s+spaces?|typos?|duplicates?)\b/i;
+  /\b(?:poem|story|haiku|song|essay|novel|novels|book|books|play|plays|textbook|textbooks|biography|memoir|trilogy|monograph|article|articles|summary|reply|response|paragraph|draft|joke|example|analogy|plan|outline|explanation|list\s+of\s+ideas|extra\s+spaces?|typos?|duplicates?)\b/i;
 
 const SUBJECT_PREFIX_SIMPLE = String.raw`(?:i|astra(?:\s+navi)?|ai-chan)`;
 const SUBJECT_PREFIX = String.raw`(?:i(?:'ve|\s+have)?|astra(?:\s+navi)?(?:'s|\s+has)?|ai-chan(?:'s|\s+has)?)`;
@@ -1331,7 +1334,7 @@ const FILE_WRITE_INHERITED_SUBJECTLESS_RE = new RegExp(
 );
 
 const FILE_WRITE_PASSIVE_RE = new RegExp(
-  String.raw`\b(?:${QUANTIFIER_PREFIX_PATTERN}${OPT_FILE_ADJECTIVES}(?:files?|documents?|docs?|config(?:uration)?s?|settings?|scripts?|backups?|changes?|edits?|updates?|modifications?|patches?|code|work|progress|data|records?|entries|manifests?|schemas?|logs?|templates?|profiles?|preferences?)|${FILE_PATH_TOKEN_PATTERN})${PASSIVE_AUX_OPTIONAL}(?:saved|written|updated|created|edited|patched|modified)\b|\b(?:it|that|this|all|everything|they|those|these|both)${PASSIVE_AUX_REQUIRED}(?:saved|written|updated|created|edited|patched|modified)\b|(?:${CLAUSE_LEAD_PREFIX})been\s+(?:${PASSIVE_ADVERB_PATTERN}\s+)?(?:saved|written|updated|created|edited|patched|modified)\b|\bsaved\s+successfully\b|已(?:经)?(?:为[您你]|帮[您你]|替[您你]|给[您你])?(?:保存|写入|修改|更新|创建)(?:了)?[^。！？\n]{0,24}(?:文件|[\w./-]+\.[a-z0-9]{1,5})`,
+  String.raw`\b(?:${QUANTIFIER_PREFIX_PATTERN}${OPT_FILE_ADJECTIVES}(?:files?|documents?|docs?|config(?:uration)?s?|settings?|scripts?|backups?|changes?|edits?|updates?|modifications?|patches?|code|work|progress|data|records?|entries|manifests?|schemas?|logs?|templates?|profiles?|preferences?)|${FILE_PATH_TOKEN_PATTERN})${PASSIVE_AUX_OPTIONAL}(?:saved|written${WRITTEN_LANGUAGE_LOOKAHEAD}|updated|created|edited|patched|modified)\b|\b(?:it|that|this|all|everything|they|those|these|both)${PASSIVE_AUX_REQUIRED}(?:saved|written${WRITTEN_LANGUAGE_LOOKAHEAD}|updated|created|edited|patched|modified)\b|(?:${CLAUSE_LEAD_PREFIX})been\s+(?:${PASSIVE_ADVERB_PATTERN}\s+)?(?:saved|written${WRITTEN_LANGUAGE_LOOKAHEAD}|updated|created|edited|patched|modified)\b|\bsaved\s+successfully\b|已(?:经)?(?:为[您你]|帮[您你]|替[您你]|给[您你])?(?:保存|写入|修改|更新|创建)(?:了)?[^。！？\n]{0,24}(?:文件|[\w./-]+\.[a-z0-9]{1,5})`,
   "i",
 );
 
@@ -1600,7 +1603,7 @@ function mapClaimServiceVerbToKind(verb: string): ServiceActionKind {
 }
 
 const REMINDER_CLAIM_RE = new RegExp(
-  String.raw`\b(?:${SUBJECT_PREFIX}\s+${ACTOR_ADVERBS}(?:set|created|scheduled|added)\s+(?:up\s+)?${QUANTIFIER_PREFIX_PATTERN}(?:[\w-]+\s+){0,3}(?:reminders?|timers?|alarms?|appointments?|calendar\s+(?:events?|entries))|(?:reminders?|timers?|alarms?|appointments?)${PASSIVE_AUX_REQUIRED}(?:set|created|scheduled|added))|(?:${CLAUSE_LEAD_PREFIX})(?:(?:timers?|reminders?|alarms?)\s+(?:set|scheduled)\b|(?:created|scheduled)\s+${QUANTIFIER_PREFIX_PATTERN}(?:[\w-]+\s+){0,3}(?:reminders?|timers?|alarms?|appointments?|calendar\s+(?:events?|entries))\b)|已(?:经)?(?:为[您你]|帮[您你]|替[您你]|给[您你])?(?:设置|设定|设好|创建|添加)(?:了)?[^。！？\n]{0,32}(?:提醒|闹钟|计时器|日程)|(?:リマインダー|タイマー|アラーム|予定)[^。！？\n]{0,14}(?:セット|設定|登録)(?:した|しました|完了|済み)`,
+  String.raw`\b(?:${SUBJECT_PREFIX}\s+${ACTOR_ADVERBS}(?:set|created|scheduled|added)\s+(?:up\s+)?${QUANTIFIER_PREFIX_PATTERN}(?:[\w-]+\s+){0,3}(?:reminders?|timers?|alarms?|appointments?|calendar\s+(?:events?|entries))|(?:reminders?|timers?|alarms?)${PASSIVE_AUX_REQUIRED}(?:set|created|scheduled|added)|appointments?${PASSIVE_AUX_REQUIRED}(?:created|added|booked))|(?:${CLAUSE_LEAD_PREFIX})(?:(?:timers?|reminders?|alarms?)\s+(?:set|scheduled)\b|(?:created|scheduled)\s+${QUANTIFIER_PREFIX_PATTERN}(?:[\w-]+\s+){0,3}(?:reminders?|timers?|alarms?|appointments?|calendar\s+(?:events?|entries))\b)|已(?:经)?(?:为[您你]|帮[您你]|替[您你]|给[您你])?(?:设置|设定|设好|创建|添加)(?:了)?[^。！？\n]{0,32}(?:提醒|闹钟|计时器|日程)|(?:リマインダー|タイマー|アラーム|予定)[^。！？\n]{0,14}(?:セット|設定|登録)(?:した|しました|完了|済み)`,
   "i",
 );
 
@@ -1613,6 +1616,28 @@ const NOTE_SAVE_CLAIM_RE = new RegExp(
   String.raw`\b(?:${SUBJECT_PREFIX}\s+${ACTOR_ADVERBS}(?:saved|stored|noted|logged|recorded|remembered|created|added)\b[^.!?\n]{0,40}\b(?:memory|long-term\s+storage|notes?\b|deck\s+log|ship's\s+log)|(?:(?:now\s+(?:safely\s+)?(?:saved|stored|noted|logged|recorded)\s+(?:in|to|into))|(?:(?:saved|stored|noted|logged|recorded)\s+(?:to|into)))\s+(?:my|astra's|her|our|the\s+ship's)\s+(?:own\s+)?(?:memory|notes?|deck\s+log|log|long-term\s+storage)|${SUBJECT_PREFIX}\s+${ACTOR_ADVERBS}(?:created|saved|added)\s+${QUANTIFIER_PREFIX_PATTERN}notes?\b|(?:${CLAUSE_LEAD_PREFIX})(?:(?:saved|stored|recorded|logged|created)\s+${QUANTIFIER_PREFIX_PATTERN}notes?\b|notes?\s+(?:saved|stored|recorded|logged)\b)|(?:${QUANTIFIER_PREFIX_PATTERN})notes?${PASSIVE_AUX_REQUIRED}(?:saved|stored|recorded|logged)\b)|已(?:经)?(?:为[您你]|帮[您你]|替[您你]|给[您你])?(?:记住|记下|记录)|(?:メモ|ノート)[^。！？\n]{0,14}(?:保存|記録)(?:した|しました|完了|済み)|覚えた(?!(?:こと|の|もの|人|日|時))|覚えました`,
   "i",
 );
+
+/**
+ * Pure provenance explanation referring to an already-existing memory from an earlier turn
+ * (e.g. "It is saved in my notes." or "You told me earlier, so I saved a note in memory.").
+ * Never excuses present-turn claims ("just saved", "now saved"), file targets, or non-memory actions.
+ */
+const EXISTING_MEMORY_PROVENANCE_RE =
+  /(?:\b(?:is|are|'s|'re)\s+(?:saved|stored|noted|recorded|kept)\s+in\s+(?:my|astra(?:\s+navi)?'s|ai-chan's|her|our)\s+(?:own\s+)?(?:memory|memories|notes?)\b|\b(?:when\s+you\s+(?:told|mentioned|shared|said)|you\s+(?:told|mentioned|shared|said)\b[^.!?\n]{0,60}\b(?:earlier|before|previously|last\s+time|back\s+then)|from\s+(?:earlier|before|our\s+(?:earlier|previous|past|last)|a\s+(?:previous|past|prior|earlier)\s+(?:conversation|chat|session|time)))\b)/i;
+
+const NON_PROVENANCE_ACTION_VERB_RE =
+  /\b(?:just|now|right\s+now|deleted|removed|forgotten|forgot|cleared|erased|sent|delivered|deployed|published|released|shipped|restarted|started|stopped|reloaded|installed|committed|pushed|ran|executed|built|compiled|scheduled|set\s+(?:a|the|your)?\s*(?:reminder|timer|alarm))\b/i;
+
+function isExistingMemoryProvenanceClause(
+  clause: string,
+  fileTargetsLength: number,
+  sentenceHasMemoryProvenance = false,
+): boolean {
+  if (fileTargetsLength > 0) return false;
+  if (!/\b(?:memor(?:y|ies)|notes?)\b/i.test(clause)) return false;
+  if (NON_PROVENANCE_ACTION_VERB_RE.test(clause)) return false;
+  return sentenceHasMemoryProvenance || EXISTING_MEMORY_PROVENANCE_RE.test(clause);
+}
 
 const NOTE_DELETE_CLAIM_RE = new RegExp(
   String.raw`\b(?:${SUBJECT_PREFIX}\s+${ACTOR_ADVERBS}(?:deleted|removed|forgotten|forgot|cleared|erased)\s+${QUANTIFIER_PREFIX_PATTERN}(?:memor(?:y|ies)|notes?)\b|(?:${QUANTIFIER_PREFIX_PATTERN})(?:notes?|memor(?:y|ies))${PASSIVE_AUX_REQUIRED}(?:deleted|removed|forgotten|cleared|erased)\b|(?:notes?|memor(?:y|ies))\b[^.!?\n]{0,40}\b(?:is\s+now\s+|has\s+been\s+|'s\s+(?:now\s+|been\s+)?)?(?:gone|deleted|removed|forgotten|cleared)\s+(?:from\s+(?:my|astra's|her)\s+(?:long-term\s+)?(?:memory|storage|notes?)))\b`,
@@ -2784,7 +2809,11 @@ function canonicalizeCompletionWrappers(
 
 function extractDirectClauseCompletionClaims(
   clause: string,
-  options: { inheritedActorSubject?: boolean; sentenceHasPastWrite?: boolean } = {},
+  options: {
+    inheritedActorSubject?: boolean;
+    sentenceHasPastWrite?: boolean;
+    sentenceHasMemoryProvenance?: boolean;
+  } = {},
 ): ExtractedCompletionClaim[] {
   const claims: ExtractedCompletionClaim[] = [];
   const fileTargets = extractRawFileTargetsFromText(clause);
@@ -2802,7 +2831,16 @@ function extractDirectClauseCompletionClaims(
       ...(minReceiptCount ? { minReceiptCount } : {}),
     });
   }
-  if (matchNotGuardedByPassivePrefix(NOTE_SAVE_CLAIM_RE, clause) && fileTargets.length === 0) {
+  const isExistingProvenance = isExistingMemoryProvenanceClause(
+    clause,
+    fileTargets.length,
+    options.sentenceHasMemoryProvenance === true,
+  );
+  if (
+    !isExistingProvenance &&
+    matchNotGuardedByPassivePrefix(NOTE_SAVE_CLAIM_RE, clause) &&
+    fileTargets.length === 0
+  ) {
     const minReceiptCount = extractClaimMinCardinality(clause, "note_save");
     claims.push({
       kind: "note_save",
@@ -2850,6 +2888,7 @@ function extractDirectClauseCompletionClaims(
       matchNotGuardedByPassivePrefix(FILE_DELETE_PASSIVE_RE, clause)) &&
     !matchNotGuardedByPassivePrefix(NOTE_DELETE_CLAIM_RE, clause);
   const isFileWrite =
+    !isExistingProvenance &&
     (matchNotGuardedByPrefix(FILE_WRITE_ACTOR_OBJECT_RE, clause) ||
       matchNotGuardedByPrefix(FILE_WRITE_SUBJECTLESS_RE, clause) ||
       (options.inheritedActorSubject &&
@@ -3190,7 +3229,11 @@ function extractDirectClauseCompletionClaims(
 
 function extractClauseCompletionClaims(
   rawClause: string,
-  options: { inheritedActorSubject?: boolean; sentenceHasPastWrite?: boolean } = {},
+  options: {
+    inheritedActorSubject?: boolean;
+    sentenceHasPastWrite?: boolean;
+    sentenceHasMemoryProvenance?: boolean;
+  } = {},
 ): ExtractedCompletionClaim[] {
   const clause = straightApostrophes(rawClause);
   const canonical = canonicalizeCompletionWrappers(clause, options);
@@ -3209,6 +3252,7 @@ function extractClauseCompletionClaims(
           ...extractDirectClauseCompletionClaims(sub.text, {
             inheritedActorSubject: inherited,
             sentenceHasPastWrite: options.sentenceHasPastWrite,
+            sentenceHasMemoryProvenance: options.sentenceHasMemoryProvenance,
           }),
         );
       }
@@ -3257,6 +3301,7 @@ function analyzeSentenceClauses(rawSentence: string): PositiveClauseAnalysis {
   const sentenceHasPastWrite = /\b(?:saved|wrote|written|edited|updated|created|patched|modified)\b/i.test(
     normalized,
   );
+  const sentenceHasMemoryProvenance = EXISTING_MEMORY_PROVENANCE_RE.test(normalized);
   let seenActorSubject = false;
   const positiveClauses: PositiveClauseAnalysis["positiveClauses"] = [];
   const siblingTestCounts: ClaimCountExpectation[] = [];
@@ -3292,6 +3337,7 @@ function analyzeSentenceClauses(rawSentence: string): PositiveClauseAnalysis {
     const claims = extractClauseCompletionClaims(clause.text, {
       inheritedActorSubject,
       sentenceHasPastWrite,
+      sentenceHasMemoryProvenance,
     });
     if (
       claims.length === 0 &&
@@ -3306,6 +3352,11 @@ function analyzeSentenceClauses(rawSentence: string): PositiveClauseAnalysis {
     });
     const clauseHasFileTargets = extractRawFileTargetsFromText(canonicalForGeneric).length > 0;
     const matchesGenericAction =
+      !isExistingMemoryProvenanceClause(
+        canonicalForGeneric,
+        clauseHasFileTargets ? 1 : 0,
+        sentenceHasMemoryProvenance,
+      ) &&
       matchNotGuardedByPassivePrefix(ACTION_COMPLETION_CLAIM_RE, canonicalForGeneric) &&
       (clauseHasFileTargets || !NON_FILE_WRITING_OBJECTS_RE.test(canonicalForGeneric));
     if (claims.length > 0 || matchesGenericAction) {
@@ -4197,8 +4248,13 @@ export class CpuSpanVerifier {
     this.lines = GUARD_LINES[options?.language ?? "en"];
   }
 
-  verifySync(reply: string, receipts: readonly VerifiedToolReceipt[]): SpanVerificationResult {
+  verifySync(
+    reply: string,
+    receipts: readonly VerifiedToolReceipt[],
+    options?: { priorReadReceipts?: readonly VerifiedToolReceipt[] },
+  ): SpanVerificationResult {
     const started = performance.now();
+    const priorReadReceipts = options?.priorReadReceipts;
     const sentences = classifyVerifiableSentences(reply);
     const ungroundedSpans: UngroundedSpan[] = [];
     const unmatchedClaimLabels: string[] = [];
@@ -4251,7 +4307,11 @@ export class CpuSpanVerifier {
           for (const entry of positiveClauses) {
             if (entry.claims.length > 0) {
               for (const claim of entry.claims) {
-                const match = matchClaimAgainstReceipts(receipts, claim);
+                const candidateReceipts =
+                  claim.kind === "file_read" && priorReadReceipts && priorReadReceipts.length > 0
+                    ? [...receipts, ...priorReadReceipts]
+                    : receipts;
+                const match = matchClaimAgainstReceipts(candidateReceipts, claim);
                 if (!match.matched) {
                   const unverified = match.unverifiedClaim ?? claim;
                   unmatchedClaims.push(unverified);
@@ -4369,8 +4429,9 @@ export class CpuSpanVerifier {
     reply: string,
     receipts: readonly VerifiedToolReceipt[],
     evidenceText?: string,
+    options?: { priorReadReceipts?: readonly VerifiedToolReceipt[] },
   ): Promise<SpanVerificationResult> {
-    const base = this.verifySync(reply, receipts);
+    const base = this.verifySync(reply, receipts, options);
     if (!this.onnxAdapter || !evidenceText?.trim()) {
       return base;
     }

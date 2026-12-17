@@ -33,7 +33,7 @@ describe("buildSystemPrompt", () => {
   it("tells her what the provenance marks on her notes mean", () => {
     const prompt = buildSystemPrompt(env, "(none)");
     expect(prompt).toMatch(
-      /Notes marked "you told me" are (\S+)'s own words\. Notes marked "I gathered" are your reading of what \1 said; if \1 says otherwise, believe them and fix the note with remember, naming the note it replaces\./,
+      /"you told me" = (\S+)'s words; "I gathered" = your reading\. If \1 corrects any note \(any language\), call remember immediately with replaces=\[id\]\./,
     );
   });
 

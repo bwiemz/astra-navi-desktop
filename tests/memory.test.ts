@@ -299,4 +299,18 @@ describe("MemoryStore.scored: word rarity is counted once per search", () => {
     expect(results).toHaveLength(docCount);
     expect(calls).toBeLessThanOrEqual(2 * docCount);
   });
+
+  it("orders same-millisecond notes newest-first in snapshot() and omits explicitly superseded older facts non-destructively", async () => {
+    const store = new MemoryStore(file);
+    await store.load();
+    await store.save({ kind: "fact", text: "Captain's main workstation runs Ubuntu 22.04." });
+    await store.save({
+      kind: "fact",
+      text: "Captain switched the main workstation from Ubuntu to Arch Linux.",
+    });
+    const snap = store.snapshot();
+    expect(snap).toContain("Arch Linux");
+    expect(snap).not.toContain("Ubuntu 22.04");
+    expect(store.all()).toHaveLength(2);
+  });
 });

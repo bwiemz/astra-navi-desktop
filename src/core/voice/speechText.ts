@@ -13,6 +13,36 @@ import type { UserVocalTone } from "./expressiveAudio.ts";
 const PROSODY_MARKER_RE = /\[(pause\s+\d+(?:ms|s)|sigh|whisper|emphasis|quiet)\]/gi;
 const MOOD_TAG_RE = /\[\[[a-z]{3,12}\]\]/gi;
 
+const ECHOED_APP_MARKER_RE =
+  /\[(?:ship's clock|on screen|your notes|event|voice|from another device)\]/i;
+const ECHOED_APP_MARKER_GLOBAL_RE =
+  /\[(?:ship's clock|on screen|your notes|event|voice|from another device)\]/gi;
+/** Hallucinated trailing next-turn continuation starting with a speaker label + internal app marker. */
+const ECHOED_NEXT_TURN_BLOCK_RE =
+  /(?:\r?\n)+\s*(?:(?:captain|user|owner)\s*:?\s*)?\[(?:ship's clock|on screen|your notes|event|voice|from another device)\][\s\S]*$/i;
+
+/** True when a model reply accidentally echoes one of the app's own internal line markers. */
+export function hasEchoedAppMarker(text: string): boolean {
+  return ECHOED_APP_MARKER_RE.test(text);
+}
+
+/**
+ * Strips echoed internal app markers (`[ship's clock]`, `[voice]`, `[your notes]`, `[on screen]`,
+ * `[event]`, `[from another device]`) and truncates hallucinated trailing next-turn continuations
+ * (e.g. `\n\nCaptain: [ship's clock] ...`) before text reaches UI, TTS, or conversation history.
+ */
+export function stripEchoedAppMarkers(text: string): string {
+  if (!ECHOED_APP_MARKER_RE.test(text)) return text;
+  let cleaned = text.replace(ECHOED_NEXT_TURN_BLOCK_RE, "");
+  cleaned = cleaned
+    .replace(ECHOED_APP_MARKER_GLOBAL_RE, "")
+    .replace(/[ \t]{2,}/g, " ")
+    .replace(/[ \t]+\n/g, "\n")
+    .replace(/\n[ \t]+/g, "\n")
+    .trim();
+  return cleaned;
+}
+
 /**
  * Strips prosody stage markers (`[pause 300ms]`, `[sigh]`, `[whisper]`, `[emphasis]`, `[quiet]`)
  * from visible chat text while preserving normal markdown, links, and line breaks.
@@ -53,6 +83,123 @@ export function writtenOutLineFor(
 }
 
 const FENCE_RE = /```(?:[\w+#.-]*\n)?([\s\S]*?)(?:```|$)/g;
+
+const SPOKEN_INLINE_BACKTICK_RE = /`([^`\n]+)`/g;
+const SPOKEN_INLINE_MARKUP_RE =
+  /`[^`\n]+`|\*\*[^*\n]+\*\*|__[^_\n]+__|(?<![*\w])\*[^*\s][^*\n]*?\*(?![*\w])|^#{1,6}\s+|^\s*(?:[-*•]|\d+[.)])\s+/m;
+const SPOKEN_COMMAND_SPAN_RE = /[\s/\\~|=;<>]|--|^-/;
+
+/**
+ * True when the prose outside fenced code blocks in a spoken reply still contains inline code
+ * backticks, markdown emphasis, headings, or bullet/numbered lists that sound broken read aloud.
+ */
+export function hasSpokenInlineMarkup(text: string): boolean {
+  const { outside } = splitCodeBlocks(text);
+  return SPOKEN_INLINE_MARKUP_RE.test(outside);
+}
+
+/** Counts speakable sentences outside fenced code blocks using `SentenceSplitter`. */
+export function countSpokenProseSentences(text: string): number {
+  const { outside } = splitCodeBlocks(text);
+  const splitter = new SentenceSplitter();
+  return [...splitter.push(outside), ...splitter.flush()].length;
+}
+
+/**
+ * Sanitizes a spoken-mode reply when the model accidentally emits inline backticked commands,
+ * markdown emphasis, lists, or rambling multi-sentence walls of prose outside fenced code blocks:
+ * - Multi-token commands / flags / paths in inline backticks are lifted cleanly into a trailing
+ *   fenced code block (shown on screen, not read aloud) and replaced in spoken prose with
+ *   speakable phrasing ("the command below" / "that option").
+ * - Plain single identifiers in backticks (e.g. `` `maxSlots` ``) keep their word with backticks
+ *   removed.
+ * - Inline markdown bold/italic, headings, and list prefixes outside fences are stripped into
+ *   plain speakable text while preserving any existing fenced code blocks verbatim.
+ * - When `maxProseSentences` is provided, trims excess trailing prose sentences beyond the
+ *   spoken voice cap while keeping all fenced code blocks intact.
+ */
+export function sanitizeSpokenReply(
+  text: string,
+  options: { maxProseSentences?: number } = {},
+): string {
+  const maxProse = options.maxProseSentences;
+  const needsTrim =
+    typeof maxProse === "number" && countSpokenProseSentences(text) > Math.max(0, maxProse);
+  if (!hasSpokenInlineMarkup(text) && !needsTrim) return text;
+
+  const existingBlocks = new Set<string>();
+  const segments: { kind: "prose" | "fence"; raw: string }[] = [];
+  let cursor = 0;
+  FENCE_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = FENCE_RE.exec(text)) !== null) {
+    if (match.index > cursor) {
+      segments.push({ kind: "prose", raw: text.slice(cursor, match.index) });
+    }
+    const body = (match[1] ?? "").trim();
+    if (body) existingBlocks.add(body);
+    segments.push({ kind: "fence", raw: match[0] });
+    cursor = match.index + match[0].length;
+  }
+  if (cursor < text.length) {
+    segments.push({ kind: "prose", raw: text.slice(cursor) });
+  }
+
+  const extracted: string[] = [];
+  let liftedCount = 0;
+  let remainingProseBudget = typeof maxProse === "number" ? Math.max(0, maxProse) : Infinity;
+  const cleanedSegments = segments.map((seg) => {
+    if (seg.kind === "fence") return seg.raw;
+    let prose = seg.raw.replace(SPOKEN_INLINE_BACKTICK_RE, (_all, rawInner: string) => {
+      const inner = rawInner.trim();
+      if (!inner) return "";
+      if (SPOKEN_COMMAND_SPAN_RE.test(inner)) {
+        if (!existingBlocks.has(inner) && !extracted.includes(inner)) {
+          extracted.push(inner);
+        }
+        liftedCount += 1;
+        return liftedCount === 1 ? "the command below" : "that option";
+      }
+      return inner;
+    });
+    prose = prose
+      .replace(/\*\*([^*\n]+)\*\*/g, "$1")
+      .replace(/__([^_\n]+)__/g, "$1")
+      .replace(/(?<![*\w])\*([^*\s][^*\n]*?)\*(?![*\w])/g, "$1")
+      .replace(/^#{1,6}\s+/gm, "")
+      .replace(/^\s*(?:[-*•]|\d+[.)])\s+/gm, "")
+      .replace(/[ \t]{2,}/g, " ")
+      .replace(/[ \t]+([.,!?;:])/g, "$1");
+    if (Number.isFinite(remainingProseBudget)) {
+      if (remainingProseBudget <= 0) {
+        return "";
+      }
+      const splitter = new SentenceSplitter();
+      const sents = [...splitter.push(prose), ...splitter.flush()];
+      if (sents.length > remainingProseBudget) {
+        const kept = sents.slice(0, remainingProseBudget);
+        remainingProseBudget = 0;
+        const joiner = kept.every((s) => /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u.test(s))
+          ? ""
+          : " ";
+        return kept.join(joiner);
+      }
+      remainingProseBudget -= sents.length;
+    }
+    return prose;
+  });
+
+  let result = cleanedSegments
+    .filter((s) => s.trim().length > 0)
+    .join("\n\n")
+    .trim();
+  if (extracted.length > 0) {
+    result = result
+      ? `${result}\n\n\`\`\`\n${extracted.join("\n")}\n\`\`\``
+      : `\`\`\`\n${extracted.join("\n")}\n\`\`\``;
+  }
+  return result;
+}
 
 /**
  * Her text split as speech splits it: a fence runs to its closing fence, or to the end.

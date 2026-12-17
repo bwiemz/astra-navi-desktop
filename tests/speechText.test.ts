@@ -1,10 +1,15 @@
 import { describe, expect, it } from "vitest";
 import {
   cleanForSpeech,
+  countSpokenProseSentences,
+  hasEchoedAppMarker,
+  hasSpokenInlineMarkup,
   readExactly,
+  sanitizeSpokenReply,
   SentenceSplitter,
   spokenLocation,
   splitCodeBlocks,
+  stripEchoedAppMarkers,
   writtenOutLineFor,
 } from "../src/core/voice/speechText.ts";
 
@@ -321,5 +326,64 @@ describe("writtenOutLineFor", () => {
         }
       }
     }
+  });
+});
+
+describe("spoken reply sanitizer (hasSpokenInlineMarkup & sanitizeSpokenReply)", () => {
+  it("lifts multi-token inline commands into a trailing fenced block while stripping backticks from bare identifiers", () => {
+    const raw =
+      "Use `git reset --soft HEAD~1` to keep your changes staged, and check `maxSlots` after.";
+    expect(hasSpokenInlineMarkup(raw)).toBe(true);
+    const cleaned = sanitizeSpokenReply(raw);
+    const parts = splitCodeBlocks(cleaned);
+    expect(parts.outside).not.toContain("`");
+    expect(parts.outside).not.toContain("--soft");
+    expect(parts.outside).toContain("maxSlots");
+    expect(parts.blocks).toEqual(["git reset --soft HEAD~1"]);
+  });
+
+  it("strips inline markdown and list markers outside fenced blocks while leaving clean speech untouched", () => {
+    const bulleted = "**Done**, Captain!\n- First check the logs\n- Then restart";
+    expect(hasSpokenInlineMarkup(bulleted)).toBe(true);
+    const sanitized = sanitizeSpokenReply(bulleted);
+    expect(sanitized).not.toContain("**");
+    expect(sanitized).not.toMatch(/^-\s/m);
+
+    const plain = "Astra checked the logs and everything looks steady, Captain.";
+    expect(hasSpokenInlineMarkup(plain)).toBe(false);
+    expect(sanitizeSpokenReply(plain)).toBe(plain);
+  });
+
+  it("trims excess spoken prose sentences beyond maxProseSentences while preserving trailing fenced code blocks", () => {
+    const fourSents =
+      "Oh, grey cats! They're elegant little ghosts. How about Slate or Smokey? Or Nimbus like the clouds.";
+    expect(countSpokenProseSentences(fourSents)).toBe(4);
+    const trimmed = sanitizeSpokenReply(fourSents, { maxProseSentences: 3 });
+    expect(countSpokenProseSentences(trimmed)).toBe(3);
+    expect(trimmed).toBe("Oh, grey cats! They're elegant little ghosts. How about Slate or Smokey?");
+
+    const withFence =
+      "First sentence. Second sentence. Third sentence. Fourth sentence.\n\n```sh\ngit reset --soft HEAD~1\n```";
+    const trimmedFence = sanitizeSpokenReply(withFence, { maxProseSentences: 3 });
+    const parts = splitCodeBlocks(trimmedFence);
+    expect(countSpokenProseSentences(parts.outside)).toBe(3);
+    expect(parts.blocks).toEqual(["git reset --soft HEAD~1"]);
+  });
+
+  it("strips echoed internal app markers and truncates hallucinated next-turn clock blocks", () => {
+    const clockLeak =
+      "阿斯特拉！这是个常用习语。\n\nCaptain: [ship's clock] Thursday 17 December 2026, 15:00 (afternoon)";
+    expect(hasEchoedAppMarker(clockLeak)).toBe(true);
+    expect(stripEchoedAppMarkers(clockLeak)).toBe("阿斯特拉！这是个常用习语。");
+
+    const voiceLeak = 'Astra will hold this task while you sleep. [voice] "Your health comes first."';
+    expect(hasEchoedAppMarker(voiceLeak)).toBe(true);
+    expect(stripEchoedAppMarkers(voiceLeak)).toBe(
+      'Astra will hold this task while you sleep. "Your health comes first."',
+    );
+
+    const normal = "Plain companion reply with [normal brackets] untouched.";
+    expect(hasEchoedAppMarker(normal)).toBe(false);
+    expect(stripEchoedAppMarkers(normal)).toBe(normal);
   });
 });
