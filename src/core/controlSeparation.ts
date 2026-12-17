@@ -294,7 +294,7 @@ const SHARED_COMPANION_TAIL_TOKENS: readonly RegExp[] = [
  * `null` here (never `cancel_task`).
  */
 const NEGATED_CANCEL_SILENCE_LEADIN_RE =
-  /^(?:(?:never\s*mind|nevermind)[,;:\-—–!\s]+)?(?:(?:please|just)[,;:\-—–!\s]+)?(?:don['’]?t|do\s+not)\s+(?:stop|cancel|abort|kill|halt)(?:\s+(?:everything|working|all\s+(?:of\s+)?(?:the\s+|my\s+)?(?:tasks|jobs|work|it)|(?:the|that|this)\s+(?:current\s+|running\s+|active\s+)?(?:calculation|task|job|work)|it|that|this|all))?(?=$|[\s,;:.!\-—–])/i;
+  /^((?:(?:never\s*mind|nevermind)[,;:\-—–!\s]+)?(?:(?:wait|no|nope|actually|sorry|okay|ok|alright|all\s+right|hold\s+on)[,;:\-—–!\s]+)?(?:(?:please|just)[,;:\-—–!\s]+)?)((?:don['’]?t|do\s+not)\s+(?:stop|cancel|abort|kill|halt)(?:\s+(?:everything|working|all\s+(?:of\s+)?(?:the\s+|my\s+)?(?:tasks|jobs|work|it)|(?:the|that|this)\s+(?:current\s+|running\s+|active\s+)?(?:calculation|task|job|work)|it|that|this|all))?)(?=$|[\s,;:.!\-—–])/i;
 
 const NEGATED_CANCEL_SILENCE_SEP_RE =
   /^(?:[,;:\-—–!]+\s*(?:(?:and|but)\s+)?|\s+(?:and|but)\s+|\s+(?:just|please)\s+)(?:(?:please|just)\s+)?/i;
@@ -577,11 +577,17 @@ export function classifyControlCommand(
       ) {
         const tail = silencePart.slice(compoundSilence[0].length);
         if (consumeSafeTail(tail, companionTailTokens, { allowConjunctions: true })) {
+          // Exclude any leading retraction/politeness opener ("never mind, ", "please ") from
+          // `matchedPhrase` so `opensWithPhrase` aligns with the opener-stripped utterance.
+          const matchedStart = negatedLead[1]?.length ?? 0;
           return {
             kind: "silence_voice",
             preservePassiveWatch: true,
             alsoSilenceVoice: true,
-            matchedPhrase: stripped.slice(0, silenceOffsetInStripped + compoundSilence[0].length),
+            matchedPhrase: stripped.slice(
+              matchedStart,
+              silenceOffsetInStripped + compoundSilence[0].length,
+            ),
           };
         }
       }

@@ -1621,6 +1621,14 @@ describe("Deliverable 3: Strict 3-Way Control Separation & InterruptionHold", ()
       expect(classified?.alsoSilenceVoice, phrase).toBe(true);
     }
 
+    // Retraction opener ("never mind, ") is excluded from matchedPhrase so opensWithPhrase aligns.
+    expect(
+      classifyControlCommand("never mind, don't stop everything, just be quiet")?.matchedPhrase,
+    ).toBe("don't stop everything, just be quiet");
+    expect(
+      classifyControlCommand("nevermind, don't stop everything, just stop talking")?.matchedPhrase,
+    ).toBe("don't stop everything, just stop talking");
+
     // Negated-cancel + edit or deferred silence STILL returns null!
     for (const phrase of [
       "don't stop everything",

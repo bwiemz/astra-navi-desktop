@@ -1274,6 +1274,11 @@ describe("Audit #4c: negated-cancel & compound silence during an active held cal
     "don't stop everything, just be quiet",
     "don't stop everything, just quiet down",
     "don't stop everything, just stop talking",
+    "never mind, don't stop, just be quiet",
+    "never mind, don't stop everything, just be quiet",
+    "never mind, don't stop everything, just quiet down",
+    "nevermind, don't stop everything, just stop talking",
+    "Astra, never mind, don't stop everything, just be quiet",
     "stop reading, keep working",
     "stop talking, don't stop everything",
   ])(
