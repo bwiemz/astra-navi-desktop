@@ -755,6 +755,28 @@ async function newPartFile(partPath: string): Promise<FileHandle> {
   return handle;
 }
 
+/**
+ * Returns the canonical resumable partial-download path beside `destPath`.
+ * Always open via `openResumablePartFile` so new files are created at a random
+ * exclusive temp path and renamed into place without ever following symlinks.
+ */
+export function resolveResumablePartPath(destPath: string): string {
+  return `${destPath}.part`;
+}
+
+/**
+ * Opens a resumable download `.part` file safely without following symlinks:
+ * - When `append === true`, opens the existing file with `openNoFollow(partPath, APPEND_TO_PART)`.
+ * - When `append === false`, creates a fresh `0o600` file at a random temp path via
+ *   `openNoFollow(..., O_CREAT | O_EXCL)` and atomically replaces `partPath` via `renameReplacing`.
+ */
+export async function openResumablePartFile(
+  partPath: string,
+  append: boolean,
+): Promise<FileHandle> {
+  return append ? openNoFollow(partPath, APPEND_TO_PART) : newPartFile(partPath);
+}
+
 function parseContentRangeTotal(header: string | null): number {
   if (!header) return 0;
   const slash = header.lastIndexOf("/");

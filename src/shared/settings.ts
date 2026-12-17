@@ -39,6 +39,7 @@ import type {
   ErasureCascadeBridge,
   MemoryOsBridge,
 } from "./v6MountedIpc.ts";
+import type { OnboardingShippingBridge } from "./v61OnboardingShippingIpc.ts";
 import type {
   CallHushingState,
   ExpressiveGpuTtsEngine,
@@ -1697,6 +1698,8 @@ export interface SettingsBridge {
   erasureCascade?: ErasureCascadeBridge;
   /** Roadmap v6.0 Track 2: Portable encrypted `.anlife` (`astra.companion.v2`) companion bundle export/import. */
   anlifeBundle?: AnlifeBundleBridge;
+  /** Roadmap v6.1 Track 2: Hardware-Fit badge, loopback local server auto-discovery, two-stage warmup & unified Beta Report drawer. */
+  onboardingShipping?: OnboardingShippingBridge;
 }
 
 export type PosturePresetId = "companion" | "desktop-helper" | "full-ship-ai";

@@ -80,6 +80,7 @@ import { showCustomBrainModels, wireCustomBrainModels } from "./settings/customB
 import { wireTraces } from "./settings/traces.ts";
 import { showSystem, wireSystem } from "./settings/system.ts";
 import { mountUpdatesDiagnosticsPanel } from "./settings/updatesDiagnosticsPanel.ts";
+import { mountBetaReportDrawer } from "./settings/betaReportDrawer.ts";
 import { mountMemoryOsPrivacyPanel } from "./settings/memoryOsPrivacyPanel.ts";
 import {
   showTacticalOfficer,
@@ -786,6 +787,7 @@ wireFleet(show);
 wireTraces();
 wireSystem(show, save);
 mountUpdatesDiagnosticsPanel(bridge, { autoLoad: true });
+mountBetaReportDrawer(bridge);
 mountMemoryOsPrivacyPanel(bridge, { autoLoad: true });
 wireTacticalOfficer(show, save);
 bridge.onWebcamStatus?.(showWebcamStatus);

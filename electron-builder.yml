@@ -90,6 +90,9 @@ win:
   icon: assets/icon.ico
   signAndEditExecutable: true
   verifyUpdateCodeSignature: true
+  signingHashAlgorithms:
+    - sha256
+  # Azure Artifact Signing (Trusted Signing FIPS 140-2 Level 3 HSM, 72h short-lived certs + RFC 3161 TSA)
   azureSignOptions:
     publisherName: "${env.AZURE_CODE_SIGNING_PUBLISHER}"
     endpoint: "${env.AZURE_CODE_SIGNING_ENDPOINT}"
@@ -97,6 +100,17 @@ win:
     codeSigningAccountName: "${env.AZURE_CODE_SIGNING_ACCOUNT}"
     timestampRfc3161: http://timestamp.acs.microsoft.com
     timestampDigest: sha256
+appx:
+  identityName: app.astranavi.Desktop
+  applicationId: AstraNaviDesktop
+  displayName: Astra Navi Desktop
+  publisherDisplayName: Astra Navi Contributors
+  publisher: "${env.AZURE_CODE_SIGNING_PUBLISHER}"
+  languages:
+    - en-US
+  backgroundColor: transparent
+  minVersion: 10.0.19041.0
+  maxVersionTested: 10.0.26100.0
 nsis:
   oneClick: false
   perMachine: false
