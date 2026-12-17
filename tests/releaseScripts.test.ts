@@ -1,6 +1,12 @@
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
+import {
+  extractReleaseNotes,
+  MAX_RELEASE_NOTES_CHARS,
+} from "../scripts/extract-release-notes.mjs";
 
 const ROOT = resolve(import.meta.dirname, "..");
 
@@ -266,6 +272,108 @@ describe("release asset, legal, community & workflow completeness", () => {
     expect(notifyPy).toContain(
       "self.GLib.unix_signal_add(self.GLib.PRIORITY_DEFAULT, signum, handler)",
     );
+  });
+
+  it("extracts bounded per-version release notes (<= 120,000 chars) and wires release-notes.md into release.yml", () => {
+    const changelog = readFileSync(join(ROOT, "CHANGELOG.md"), "utf8");
+    const beta3 = extractReleaseNotes({
+      changelogText: changelog,
+      tag: "v1.0.0-beta.3",
+      repo: "bwiemz/astra-navi-desktop",
+    });
+    expect(beta3.matchedSection).toBe("1.0.0-beta.3");
+    expect(beta3.truncated).toBe(false);
+    expect(beta3.notes.length).toBeGreaterThan(200);
+    expect(beta3.notes.length).toBeLessThan(MAX_RELEASE_NOTES_CHARS);
+    expect(beta3.notes).toContain("## [1.0.0-beta.3]");
+    expect(beta3.notes).not.toContain("## [1.0.0-beta.2]");
+    expect(beta3.notes).toContain(
+      "https://github.com/bwiemz/astra-navi-desktop/blob/v1.0.0-beta.3/CHANGELOG.md",
+    );
+
+    // Fallback when no exact tag section exists: selects latest non-Unreleased section.
+    const fallback = extractReleaseNotes({
+      changelogText: changelog,
+      tag: "v9.9.9-nonexistent",
+      repo: "bwiemz/astra-navi-desktop",
+    });
+    expect(fallback.matchedSection).toBe("1.0.0-beta.3");
+    expect(fallback.notes.length).toBeLessThanOrEqual(MAX_RELEASE_NOTES_CHARS);
+
+    // Hard-cap oversized synthetic changelog (200,000 chars) to <= 120,000 chars.
+    const hugeBody = `${"A".repeat(100)}\n`.repeat(2_000);
+    const hugeChangelog = `# Changelog\n\n## [2.0.0] - 2026-12-31\n\n${hugeBody}\n## [1.0.0]\n\nOld.\n`;
+    expect(hugeChangelog.length).toBeGreaterThan(200_000);
+    const capped = extractReleaseNotes({
+      changelogText: hugeChangelog,
+      tag: "v2.0.0",
+      repo: "bwiemz/astra-navi-desktop",
+    });
+    expect(capped.matchedSection).toBe("2.0.0");
+    expect(capped.truncated).toBe(true);
+    expect(capped.notes.length).toBeLessThanOrEqual(MAX_RELEASE_NOTES_CHARS);
+    expect(capped.notes).toContain("truncated");
+    expect(capped.notes).toContain("CHANGELOG.md");
+
+    // CLI round-trip on both real CHANGELOG.md and synthetic oversized changelog.
+    const tmp = mkdtempSync(join(tmpdir(), "astra-release-notes-"));
+    try {
+      const outPath = join(tmp, "release-notes.md");
+      execFileSync(
+        process.execPath,
+        [
+          join(ROOT, "scripts", "extract-release-notes.mjs"),
+          "--tag",
+          "v1.0.0-beta.3",
+          "--changelog",
+          join(ROOT, "CHANGELOG.md"),
+          "--out",
+          outPath,
+        ],
+        { cwd: ROOT, encoding: "utf8", timeout: 15_000 },
+      );
+      const written = readFileSync(outPath, "utf8");
+      expect(written).toBe(beta3.notes);
+
+      const hugePath = join(tmp, "HUGE_CHANGELOG.md");
+      const hugeOut = join(tmp, "huge-notes.md");
+      writeFileSync(hugePath, hugeChangelog, "utf8");
+      execFileSync(
+        process.execPath,
+        [
+          join(ROOT, "scripts", "extract-release-notes.mjs"),
+          "--tag",
+          "v2.0.0",
+          "--changelog",
+          hugePath,
+          "--out",
+          hugeOut,
+        ],
+        { cwd: ROOT, encoding: "utf8", timeout: 15_000 },
+      );
+      const writtenHuge = readFileSync(hugeOut, "utf8");
+      expect(writtenHuge.length).toBeLessThanOrEqual(MAX_RELEASE_NOTES_CHARS);
+      expect(writtenHuge).toContain("## [2.0.0]");
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+
+    // Workflow source check: release.yml uses extract-release-notes and --notes-file release-notes.md
+    const draftJob = jobOf(workflow("release.yml"), "draft-github-release");
+    const createReleaseStep = stepsOf(draftJob).find((step) =>
+      step.includes("Create Draft GitHub Release"),
+    );
+    expect(createReleaseStep, "draft-github-release must have Create Draft GitHub Release step").toBeDefined();
+    expect(createReleaseStep).toContain("scripts/extract-release-notes.mjs");
+    expect(createReleaseStep).toContain("--out release-notes.md");
+    expect(createReleaseStep).toContain("--notes-file release-notes.md");
+    expect(createReleaseStep).not.toContain("--notes-file CHANGELOG.md");
+    expect(createReleaseStep).not.toContain("--out upload/");
+    expectInOrder(createReleaseStep ?? "", [
+      "scripts/extract-release-notes.mjs",
+      'gh release create "${TAG}" upload/*',
+      "--notes-file release-notes.md",
+    ]);
   });
 });
 

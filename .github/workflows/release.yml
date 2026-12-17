@@ -899,9 +899,14 @@ jobs:
           if [[ "${TAG}" == *-* ]]; then
             prerelease=(--prerelease)
           fi
+          node scripts/extract-release-notes.mjs \
+            --tag "${TAG}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --out release-notes.md
           gh release create "${TAG}" upload/* \
             --draft \
             "${prerelease[@]}" \
             --verify-tag \
             --title "Astra Navi Desktop ${TAG}" \
-            --notes-file CHANGELOG.md
+            --notes-file release-notes.md
+          rm -f release-notes.md
