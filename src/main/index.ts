@@ -3006,7 +3006,7 @@ function toldStopped(): void {
 
 const controlSeparation = new ControlSeparationController({
   stopTtsAudio: () => {
-    voice.stopSpeaking({ preserveActiveTurn: true });
+    voice.stopSpeaking({ preserveActiveTurn: true, suppressBargeIn: true });
   },
   agentQueue: () => daemon?.getAgentQueue() ?? null,
   bindingRegistry: () => daemon?.getSharedAttention()?.getUnifiedBindingRegistry() ?? null,
@@ -3658,7 +3658,7 @@ async function main(): Promise<void> {
           void voice.resumeAfterGame().catch(() => undefined);
         },
         onVoiceSpeak: (text, from) => voice.sendVoice({ type: "heard", text, from }),
-        onVoiceStopSpeaking: () => voice.stopSpeaking(),
+        onVoiceStopSpeaking: (options) => voice.stopSpeaking(options),
         onVoiceMuteChanged: (state) => {
           voice.setMuted(state);
           liveSubtitlesController?.setMicMuted(state.mic);

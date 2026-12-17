@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { statSync } from "node:fs";
 import { appendFile, mkdir, mkdtemp, rm, unlink, utimes, writeFile } from "node:fs/promises";
 import { request as httpsRequest } from "node:https";
 import { createServer } from "node:net";
@@ -1606,6 +1607,79 @@ describe("P1-5 Build-Monitoring Regression Suite", () => {
       const linuxTarget = ledger.getSelectedProject()?.targets["LinuxServer"];
       expect(linuxTarget?.notificationDeliveryStatus).toBe("rejected");
       expect(linuxTarget?.notificationDelivered).toBe(false);
+    },
+    testLimit(30_000),
+  );
+
+  it(
+    "Audit #4b: real git checkout -b with identical checkout & log timestamps never assigns old failure to the new branch",
+    async () => {
+      const repoDir = await makeTempDir("astra-audit4b-real-git-tie-");
+      const logsDir = join(repoDir, "Saved", "Logs");
+      await mkdir(logsDir, { recursive: true });
+      const uproject = join(repoDir, "OrionReal.uproject");
+      await writeFile(uproject, '{"FileVersion":3}', "utf8");
+      const gitEnv = {
+        ...process.env,
+        GIT_AUTHOR_NAME: "Test Dev",
+        GIT_AUTHOR_EMAIL: "dev@example.invalid",
+        GIT_COMMITTER_NAME: "Test Dev",
+        GIT_COMMITTER_EMAIL: "dev@example.invalid",
+      };
+      await execFileAsync("git", ["init", "-b", "main"], { cwd: repoDir, env: gitEnv });
+      await execFileAsync("git", ["add", "OrionReal.uproject"], { cwd: repoDir, env: gitEnv });
+      await execFileAsync("git", ["commit", "-m", "initial"], { cwd: repoDir, env: gitEnv });
+
+      const failLog = join(logsDir, "UBT-Server.log");
+      await writeFile(
+        failLog,
+        "Building OrionRealServer...\nSource/OrionReal/Server/Net.cpp:42:5: error: undeclared 'MainErr'\nResult: Failed\n",
+        "utf8",
+      );
+      await execFileAsync("git", ["checkout", "-b", "feat/new-branch"], { cwd: repoDir, env: gitEnv });
+
+      // Force identical timestamp between `.git/HEAD` and the old `main` failure log (exact ms tie!)
+      const headStat = statSync(join(repoDir, ".git", "HEAD"));
+      const exactCheckoutDate = new Date(Math.trunc(headStat.mtimeMs));
+      await utimes(join(repoDir, ".git", "HEAD"), exactCheckoutDate, exactCheckoutDate);
+      await utimes(failLog, exactCheckoutDate, exactCheckoutDate);
+
+      const provTie = resolveBuildLogBranchProvenance({
+        projectDir: repoDir,
+        logTimestampMs: Math.trunc(statSync(failLog).mtimeMs),
+      });
+      expect(provTie.branch).toBe("main");
+      expect(provTie.currentHeadBranch).toBe("feat/new-branch");
+      expect(provTie.branchAttribution).toBe("git_reflog");
+      expect(provTie.mismatchedWithHead).toBe(true);
+
+      const ledger = new ProjectWatchLedger(join(repoDir, "ledger.json"));
+      const diagTie = await diagnoseRedBuild({
+        projectPath: uproject,
+        logPath: failLog,
+        projectWatchLedger: ledger,
+        watchNext: false,
+      });
+      expect(diagTie.ok).toBe(false);
+      expect(diagTie.branchMismatched).toBe(true);
+      expect(diagTie.branch).toBe("main");
+      expect(diagTie.currentHeadBranch).toBe("feat/new-branch");
+      expect(diagTie.reason).toBe("historical_branch_mismatch");
+
+      // Genuine post-checkout log (`logMtimeMs > checkoutMs`) IS attributed cleanly to `feat/new-branch`!
+      const afterDate = new Date(Math.trunc(headStat.mtimeMs) + 2_000);
+      await utimes(failLog, afterDate, afterDate);
+      const diagAfter = await diagnoseRedBuild({
+        projectPath: uproject,
+        logPath: failLog,
+        projectWatchLedger: ledger,
+        watchNext: false,
+      });
+      expect(diagAfter.ok).toBe(true);
+      expect(diagAfter.status).toBe("red");
+      expect(diagAfter.branch).toBe("feat/new-branch");
+      expect(diagAfter.branchAttribution).toBe("current_head");
+      expect(diagAfter.branchMismatched).toBe(false);
     },
     testLimit(30_000),
   );

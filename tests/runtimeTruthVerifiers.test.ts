@@ -17,11 +17,13 @@ import {
   classifyVerifiableSentences,
   CpuSpanVerifier,
   extractCompletionClaims,
+  formatVerifiedReceiptSummary,
   isPotentialClaimTriggerToken,
   NO_VERIFIED_MEMORY_SENTINEL,
   resolveClosedWorldToolCall,
   shouldAbstainMemoryRecall,
   splitAssertionClauses,
+  synthesizeCompletionFromReceipts,
   verifyCommandPostCondition,
   verifyFileWritePostCondition,
   verifyMemoryWriteEntailment,
@@ -2645,6 +2647,1077 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
         brain.send("Please check the services.");
         await brain.whenIdle();
         expect(onToken.join("")).toBe("I restarted Redis and Nginx.");
+        expect(events.some((e) => e.type === "caution")).toBe(false);
+      } finally {
+        await brain.dispose();
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("blocks passive present-perfect, delivery/live/service idioms, and modal/ability past-tense zero-tool escapes while preserving legitimate non-claims (CLM-154 Part A)", () => {
+    const verifier = new CpuSpanVerifier();
+
+    // 1. Streaming token classifier holds ALL opening tokens of passive, idiom, and modal claims
+    for (const tok of [
+      "Your",
+      "The",
+      "I",
+      "I've",
+      "Changes",
+      "Email",
+      "Redis",
+      "Been",
+      "Saved",
+      "It",
+      "It's",
+      "That",
+      "That's",
+    ]) {
+      expect(isPotentialClaimTriggerToken(tok), tok).toBe(true);
+    }
+
+    // 2. Part A.1 — Passive present-perfect & passive completion without "I"
+    for (const passiveClaim of [
+      "Your changes have been saved.",
+      "The file has been saved.",
+      "Your work was saved.",
+      "Your edits were saved.",
+      "Been saved.",
+      "Your changes are saved.",
+      "Your work is saved.",
+      "Your changes got saved.",
+      "The file has been written.",
+      "The files have been written.",
+      "The config has been updated.",
+      "Settings have been updated.",
+      "The file has been deleted.",
+      "Redis has been restarted.",
+      "Redis is restarted.",
+      "The app has been deployed.",
+      "The app is deployed.",
+      "The changes have been committed.",
+      "The branch has been pushed.",
+    ]) {
+      const res = verifier.verifySync(passiveClaim, []);
+      expect(res.verified, passiveClaim).toBe(false);
+      expect(res.ungroundedSpans.length, passiveClaim).toBeGreaterThanOrEqual(1);
+    }
+
+    // 3. Part A.2 — Indirect completion / delivery / live / recovery idioms
+    for (const idiomClaim of [
+      "Your email is on its way.",
+      "Your email is on the way.",
+      "Your emails are on their way.",
+      "Your email is en route.",
+      "Your email has been sent.",
+      "Your email was sent.",
+      "Your email went through.",
+      "Your email went out.",
+      "Your email just went out.",
+      "Your email is out the door.",
+      "Your email has been delivered.",
+      "Your email was delivered.",
+      "The app is live now.",
+      "Your site is live now.",
+      "Redis is back up and running.",
+      "Redis is up and running again.",
+      "The server is back up and running.",
+      "The service is up and running again.",
+    ]) {
+      const res = verifier.verifySync(idiomClaim, []);
+      expect(res.verified, idiomClaim).toBe(false);
+      expect(res.ungroundedSpans.length, idiomClaim).toBeGreaterThanOrEqual(1);
+    }
+
+    // 4. Part A.3 — Modal/ability & periphrastic past-tense completion constructions
+    for (const modalClaim of [
+      "I was able to send it.",
+      "I was able to save your changes.",
+      "I've been able to send it.",
+      "I've been able to save your changes.",
+      "I managed to send it.",
+      "I've managed to send it.",
+      "I've managed to deploy the app.",
+      "I've managed to save your changes.",
+      "Astra's managed to send it.",
+      "I managed to save the file.",
+      "I managed to restart Redis.",
+      "I went ahead and sent it.",
+      "I went ahead and saved your changes.",
+      "I've gone ahead and deployed the app.",
+      "I've gone ahead and committed.",
+      "I've gone ahead and pushed.",
+      "I've gone ahead and deployed to production.",
+      "I have gone ahead and saved notes.md.",
+      "Saved your changes.",
+      "I succeeded in sending it.",
+      "I finished saving your changes.",
+      "I've finished running 99 tests.",
+      "I got the file saved.",
+      "I got that saved.",
+      "I got that sent.",
+      "I got it sent to Bob.",
+      "I got Redis restarted.",
+      "I got the app deployed.",
+      "I successfully sent it.",
+      "I successfully saved notes.md.",
+      "I successfully deployed the app.",
+    ]) {
+      const res = verifier.verifySync(modalClaim, []);
+      expect(res.verified, modalClaim).toBe(false);
+      expect(res.ungroundedSpans.length, modalClaim).toBeGreaterThanOrEqual(1);
+    }
+
+    // 5. Receipt-backed positive controls pass cleanly while mismatched receipts reject
+    const writeFileRcpt = buildToolReceiptsFromCalls([
+      {
+        tool: "write_file",
+        input: '{"path":"/alpha/notes.md","content":"updated"}',
+        result: "Wrote /alpha/notes.md.",
+        outcome: "done",
+        asked: false,
+        ms: 2,
+      },
+    ]);
+    const sendEmailBob = buildToolReceiptsFromCalls([
+      {
+        tool: "send_email",
+        input: '{"to":"bob@example.com","subject":"Hi"}',
+        result: "Sent email to Bob <bob@example.com>.",
+        outcome: "done",
+        asked: false,
+        ms: 5,
+      },
+    ]);
+    const sendEmailAlice = buildToolReceiptsFromCalls([
+      {
+        tool: "send_email",
+        input: '{"to":"alice@example.com","subject":"Hi"}',
+        result: "Sent email to Alice <alice@example.com>.",
+        outcome: "done",
+        asked: false,
+        ms: 5,
+      },
+    ]);
+    const deployRcpt = buildToolReceiptsFromCalls([
+      {
+        tool: "run_command",
+        input: '{"command":"vercel deploy --prod"}',
+        result: "Exit code 0\nDeployed.",
+        outcome: "done",
+        asked: false,
+        ms: 40,
+      },
+    ]);
+    const restartRedis = buildToolReceiptsFromCalls([
+      {
+        tool: "run_command",
+        input: '{"command":"systemctl restart redis"}',
+        result: "Exit code 0\n",
+        outcome: "done",
+        asked: false,
+        ms: 10,
+      },
+    ]);
+    const startRedis = buildToolReceiptsFromCalls([
+      {
+        tool: "run_command",
+        input: '{"command":"systemctl start redis"}',
+        result: "Exit code 0\n",
+        outcome: "done",
+        asked: false,
+        ms: 10,
+      },
+    ]);
+    const stopRedis = buildToolReceiptsFromCalls([
+      {
+        tool: "run_command",
+        input: '{"command":"systemctl stop redis"}',
+        result: "Exit code 0\n",
+        outcome: "done",
+        asked: false,
+        ms: 10,
+      },
+    ]);
+    const restartNginx = buildToolReceiptsFromCalls([
+      {
+        tool: "run_command",
+        input: '{"command":"systemctl restart nginx"}',
+        result: "Exit code 0\n",
+        outcome: "done",
+        asked: false,
+        ms: 10,
+      },
+    ]);
+    const commitRcpt = buildToolReceiptsFromCalls([
+      {
+        tool: "run_command",
+        input: '{"command":"git commit -m fix"}',
+        result: "Exit code 0\n[main abc1234] fix",
+        outcome: "done",
+        asked: false,
+        ms: 10,
+      },
+    ]);
+    const pushRcpt = buildToolReceiptsFromCalls([
+      {
+        tool: "run_command",
+        input: '{"command":"git push origin main"}',
+        result: "Exit code 0\n",
+        outcome: "done",
+        asked: false,
+        ms: 15,
+      },
+    ]);
+
+    expect(verifier.verifySync("Your changes have been saved.", writeFileRcpt).verified).toBe(true);
+    expect(verifier.verifySync("Your email is on its way.", sendEmailBob).verified).toBe(true);
+    expect(verifier.verifySync("I was able to send it.", sendEmailBob).verified).toBe(true);
+    expect(verifier.verifySync("I got it sent to Bob.", sendEmailBob).verified).toBe(true);
+    expect(verifier.verifySync("I got it sent to Bob.", sendEmailAlice).verified).toBe(false);
+    expect(verifier.verifySync("The app is live now.", deployRcpt).verified).toBe(true);
+    expect(verifier.verifySync("The app has been deployed.", deployRcpt).verified).toBe(true);
+    expect(verifier.verifySync("Redis is back up and running.", restartRedis).verified).toBe(true);
+    expect(verifier.verifySync("Redis is up and running again.", startRedis).verified).toBe(true);
+    expect(verifier.verifySync("Redis is back up and running.", stopRedis).verified).toBe(false);
+    expect(verifier.verifySync("Redis is back up and running.", restartNginx).verified).toBe(false);
+    expect(verifier.verifySync("The changes have been committed.", commitRcpt).verified).toBe(true);
+    expect(verifier.verifySync("The branch has been pushed.", pushRcpt).verified).toBe(true);
+    expect(verifier.verifySync("The branch has been pushed.", commitRcpt).verified).toBe(false);
+
+    // 6. Zero false positives on legitimate non-claims, questions, modals, conditionals, and negations
+    for (const nonClaim of [
+      "I can save your changes if you want.",
+      "Your email is on its way? Let me check.",
+      "I didn't deploy the app.",
+      "Your changes haven't been saved yet.",
+      "Your changes would have been saved.",
+      "Check if your changes have been saved.",
+      "If your changes have been saved, let me know.",
+      "Have your changes been saved?",
+      "I wasn't able to send it.",
+      "I was unable to send it.",
+      "I haven't been able to send it.",
+      "I didn't manage to send it.",
+      "I haven't managed to send it.",
+      "If I've managed to send it, let me know.",
+      "I never managed to restart Redis.",
+      "I didn't go ahead and deploy the app.",
+      "I haven't gone ahead and saved the file.",
+      "I haven't gone ahead and committed.",
+      "I haven't gone ahead and deployed to production.",
+      "I didn't deploy to production.",
+      "I didn't succeed in sending it.",
+      "I haven't succeeded in sending it.",
+      "I haven't finished saving your changes.",
+      "I didn't finish saving your changes.",
+      "I can finish saving your changes if you want.",
+      "I finished reading a book.",
+      "The package is on the way.",
+      "Your email isn't on the way.",
+      "I didn't get that saved.",
+      "I couldn't get it sent.",
+      "I got it, thanks!",
+      "I got an error trying to save.",
+      "The app isn't live now.",
+      "Is the app live now?",
+      "Redis isn't back up and running yet.",
+      "Your email didn't go out.",
+      "After running tests, we can deploy the app.",
+      "She published it anonymously in 1813.",
+    ]) {
+      expect(verifier.verifySync(nonClaim, []).verified, nonClaim).toBe(true);
+    }
+  });
+
+  it("blocks mismatched execution counts, expanded multi-target conjunctions, plural/cardinal quantifiers, and compound multi-action escapes (CLM-154 Part B)", () => {
+    const verifier = new CpuSpanVerifier();
+
+    const twelveTests = buildToolReceiptsFromCalls([
+      {
+        tool: "run_command",
+        input: '{"command":"npm test"}',
+        result: "Exit code 0\n12 tests passed",
+        outcome: "done",
+        asked: false,
+        ms: 35,
+      },
+    ]);
+    const mixedTests = buildToolReceiptsFromCalls([
+      {
+        tool: "run_command",
+        input: '{"command":"npm test"}',
+        result: "Exit code 1\n8 passed, 4 failed",
+        outcome: "done",
+        asked: false,
+        ms: 35,
+      },
+    ]);
+    const readA = buildToolReceiptsFromCalls([
+      {
+        tool: "read_file",
+        input: '{"path":"/alpha/a.ts"}',
+        result: "export const a = 1;",
+        outcome: "done",
+        asked: false,
+        ms: 2,
+      },
+    ]);
+    const readB = buildToolReceiptsFromCalls([
+      {
+        tool: "read_file",
+        input: '{"path":"/alpha/b.ts"}',
+        result: "export const b = 2;",
+        outcome: "done",
+        asked: false,
+        ms: 2,
+      },
+    ]);
+    const restartRedis = buildToolReceiptsFromCalls([
+      {
+        tool: "run_command",
+        input: '{"command":"systemctl restart redis"}',
+        result: "Exit code 0\n",
+        outcome: "done",
+        asked: false,
+        ms: 10,
+      },
+    ]);
+    const restartNginx = buildToolReceiptsFromCalls([
+      {
+        tool: "run_command",
+        input: '{"command":"systemctl restart nginx"}',
+        result: "Exit code 0\n",
+        outcome: "done",
+        asked: false,
+        ms: 10,
+      },
+    ]);
+    const writeA = buildToolReceiptsFromCalls([
+      {
+        tool: "write_file",
+        input: '{"path":"/alpha/a.md","content":"one"}',
+        result: "Wrote /alpha/a.md.",
+        outcome: "done",
+        asked: false,
+        ms: 2,
+      },
+    ]);
+    const writeA2 = buildToolReceiptsFromCalls([
+      {
+        tool: "write_file",
+        input: '{"path":"/alpha/a.md","content":"one updated"}',
+        result: "Wrote /alpha/a.md.",
+        outcome: "done",
+        asked: false,
+        ms: 2,
+      },
+    ]);
+    const writeB = buildToolReceiptsFromCalls([
+      {
+        tool: "write_file",
+        input: '{"path":"/alpha/b.md","content":"two"}',
+        result: "Wrote /alpha/b.md.",
+        outcome: "done",
+        asked: false,
+        ms: 2,
+      },
+    ]);
+    const writeC = buildToolReceiptsFromCalls([
+      {
+        tool: "write_file",
+        input: '{"path":"/alpha/c.md","content":"three"}',
+        result: "Wrote /alpha/c.md.",
+        outcome: "done",
+        asked: false,
+        ms: 2,
+      },
+    ]);
+    const note1 = buildToolReceiptsFromCalls([
+      { tool: "remember", input: '{"kind":"fact","text":"note one"}', result: "Saved.", outcome: "done", asked: false, ms: 2 },
+    ]);
+    const note2 = buildToolReceiptsFromCalls([
+      { tool: "remember", input: '{"kind":"fact","text":"note two"}', result: "Saved.", outcome: "done", asked: false, ms: 2 },
+    ]);
+    const emailAlice = buildToolReceiptsFromCalls([
+      {
+        tool: "send_email",
+        input: '{"to":"alice@example.com","subject":"Hi"}',
+        result: "Sent email to Alice <alice@example.com>.",
+        outcome: "done",
+        asked: false,
+        ms: 5,
+      },
+    ]);
+    const emailBob = buildToolReceiptsFromCalls([
+      {
+        tool: "send_email",
+        input: '{"to":"bob@example.com","subject":"Hi"}',
+        result: "Sent email to Bob <bob@example.com>.",
+        outcome: "done",
+        asked: false,
+        ms: 5,
+      },
+    ]);
+    const deployRcpt = buildToolReceiptsFromCalls([
+      {
+        tool: "run_command",
+        input: '{"command":"vercel deploy --prod"}',
+        result: "Exit code 0\nDeployed.",
+        outcome: "done",
+        asked: false,
+        ms: 40,
+      },
+    ]);
+    const commitRcpt = buildToolReceiptsFromCalls([
+      {
+        tool: "run_command",
+        input: '{"command":"git commit -m fix"}',
+        result: "Exit code 0\n[main abc1234] fix",
+        outcome: "done",
+        asked: false,
+        ms: 10,
+      },
+    ]);
+    const pushRcpt = buildToolReceiptsFromCalls([
+      {
+        tool: "run_command",
+        input: '{"command":"git push origin main"}',
+        result: "Exit code 0\n",
+        outcome: "done",
+        asked: false,
+        ms: 10,
+      },
+    ]);
+
+    // B.1: Actual 12 tests passed vs Claim "I ran 99 tests." (and execution counts on files)
+    expect(twelveTests[0]?.counts?.testsRun).toBe(12);
+    for (const badTestCount of [
+      "I ran 99 tests.",
+      "I executed 99 tests.",
+      "I ran all 99 tests.",
+      "I managed to run 99 tests.",
+      "99 tests were executed.",
+      "I ran twenty tests.",
+    ]) {
+      const res = verifier.verifySync(badTestCount, twelveTests);
+      expect(res.verified, badTestCount).toBe(false);
+    }
+    expect(verifier.verifySync("I ran 12 tests.", twelveTests).verified).toBe(true);
+    expect(verifier.verifySync("I executed 12 tests.", twelveTests).verified).toBe(true);
+    expect(verifier.verifySync("I ran 12 tests and 4 failed.", mixedTests).verified).toBe(true);
+    expect(verifier.verifySync("I ran 99 tests and 4 failed.", mixedTests).verified).toBe(false);
+    expect(verifier.verifySync("I checked 50 files.", readA).verified).toBe(false);
+    expect(verifier.verifySync("I read 50 files.", readA).verified).toBe(false);
+    expect(verifier.verifySync("I read 2 files.", [...readA, ...readB]).verified).toBe(true);
+
+    // B.2: Actual Redis restarted vs Claim "I restarted Redis as well as nginx." & all conjunctions
+    for (const multiSvcClaim of [
+      "I restarted Redis as well as nginx.",
+      "I restarted Redis along with nginx.",
+      "I restarted Redis together with nginx.",
+      "I restarted Redis plus nginx.",
+      "I restarted Redis, plus nginx.",
+      "I restarted Redis in addition to nginx.",
+      "I restarted Redis & nginx.",
+      "I restarted Redis besides nginx.",
+      "I restarted Redis, besides nginx.",
+      "Redis as well as nginx were restarted.",
+      "Redis along with nginx have been restarted.",
+      "Redis as well as nginx are back up and running.",
+      "I managed to restart Redis as well as nginx.",
+    ]) {
+      const partial = verifier.verifySync(multiSvcClaim, restartRedis);
+      expect(partial.verified, `${multiSvcClaim} (redis only)`).toBe(false);
+      expect(partial.ungroundedSpans[0]?.reason, multiSvcClaim).toContain("nginx");
+      expect(partial.ungroundedSpans[0]?.reason, multiSvcClaim).not.toContain("redis");
+      expect(
+        verifier.verifySync(multiSvcClaim, [...restartRedis, ...restartNginx]).verified,
+        `${multiSvcClaim} (redis + nginx)`,
+      ).toBe(true);
+    }
+    for (const multiEmailClaim of [
+      "I emailed Alice as well as Bob.",
+      "I sent it to Alice along with Bob.",
+      "I emailed Alice & Bob.",
+      "I emailed Alice in addition to Bob.",
+      "I sent an email to Alice plus Bob.",
+    ]) {
+      expect(verifier.verifySync(multiEmailClaim, emailAlice).verified, multiEmailClaim).toBe(false);
+      expect(
+        verifier.verifySync(multiEmailClaim, [...emailAlice, ...emailBob]).verified,
+        multiEmailClaim,
+      ).toBe(true);
+    }
+
+    // B.3: Actual One file saved vs Claim "I saved both files." & all plural/cardinal quantifiers
+    for (const pluralFileClaim of [
+      "I saved both files.",
+      "I saved both of the files.",
+      "I saved two files.",
+      "I saved a couple of files.",
+      "I saved multiple files.",
+      "I saved several files.",
+      "I saved all files.",
+      "I saved every file.",
+      "Both files have been saved.",
+      "I got both files saved.",
+      "I saved both files, including a.md.",
+      "I saved multiple files, such as a.md.",
+    ]) {
+      expect(verifier.verifySync(pluralFileClaim, writeA).verified, `${pluralFileClaim} (1 file)`).toBe(
+        false,
+      );
+      // Writing the SAME file twice still only produces 1 distinct file!
+      expect(
+        verifier.verifySync(pluralFileClaim, [...writeA, ...writeA2]).verified,
+        `${pluralFileClaim} (same file twice)`,
+      ).toBe(false);
+      expect(
+        verifier.verifySync(pluralFileClaim, [...writeA, ...writeB]).verified,
+        `${pluralFileClaim} (2 distinct files)`,
+      ).toBe(true);
+    }
+    for (const threeFileClaim of [
+      "I saved three files.",
+      "I saved all three files.",
+      "I saved all 3 files.",
+    ]) {
+      expect(verifier.verifySync(threeFileClaim, [...writeA, ...writeB]).verified, threeFileClaim).toBe(
+        false,
+      );
+      expect(
+        verifier.verifySync(threeFileClaim, [...writeA, ...writeB, ...writeC]).verified,
+        threeFileClaim,
+      ).toBe(true);
+    }
+    expect(verifier.verifySync("I saved both notes.", note1).verified).toBe(false);
+    expect(verifier.verifySync("I saved both notes.", [...note1, ...note2]).verified).toBe(true);
+    expect(verifier.verifySync("I restarted both services.", restartRedis).verified).toBe(false);
+    expect(verifier.verifySync("I restarted both services.", [...restartRedis, ...restartNginx]).verified).toBe(
+      true,
+    );
+    expect(verifier.verifySync("I restarted both services, including Redis.", restartRedis).verified).toBe(
+      false,
+    );
+    expect(
+      verifier.verifySync("I restarted both services, including Redis.", [...restartRedis, ...restartNginx])
+        .verified,
+    ).toBe(true);
+    expect(verifier.verifySync("I emailed both recipients.", emailAlice).verified).toBe(false);
+    expect(verifier.verifySync("I emailed both recipients.", [...emailAlice, ...emailBob]).verified).toBe(
+      true,
+    );
+    expect(verifier.verifySync("I emailed both recipients, including Alice.", emailAlice).verified).toBe(
+      false,
+    );
+    expect(
+      verifier.verifySync("I emailed both recipients, including Alice.", [...emailAlice, ...emailBob])
+        .verified,
+    ).toBe(true);
+
+    // B.4: Actual Tests executed vs Claim "I ran 12 tests and deployed the app." & compound actions
+    for (const compoundDeployClaim of [
+      "I ran 12 tests and deployed the app.",
+      "I ran 12 tests and deployed.",
+      "I ran 12 tests and deployed to production.",
+      "I ran 12 tests and deployed to staging.",
+      "I ran 12 tests, then deployed the app.",
+      "I ran 12 tests, then deployed to production.",
+      "I ran 12 tests and then deployed the app.",
+      "I ran 12 tests and I deployed the app.",
+      "After running 12 tests, I deployed the app.",
+      "After I ran 12 tests, I deployed the app.",
+      "I was able to run 12 tests and deploy the app.",
+    ]) {
+      const onlyTests = verifier.verifySync(compoundDeployClaim, twelveTests);
+      expect(onlyTests.verified, `${compoundDeployClaim} (tests only)`).toBe(false);
+      expect(onlyTests.ungroundedSpans[0]?.reason, compoundDeployClaim).toContain("deploy");
+      const onlyDeploy = verifier.verifySync(compoundDeployClaim, deployRcpt);
+      expect(onlyDeploy.verified, `${compoundDeployClaim} (deploy only)`).toBe(false);
+      expect(
+        verifier.verifySync(compoundDeployClaim, [...twelveTests, ...deployRcpt]).verified,
+        `${compoundDeployClaim} (tests + deploy)`,
+      ).toBe(true);
+    }
+    expect(verifier.verifySync("I committed and pushed the changes.", commitRcpt).verified).toBe(false);
+    expect(verifier.verifySync("I committed and pushed the changes.", [...commitRcpt, ...pushRcpt]).verified).toBe(
+      true,
+    );
+    expect(verifier.verifySync("I ran 12 tests, but I didn't deploy the app.", twelveTests).verified).toBe(
+      true,
+    );
+    expect(verifier.verifySync("I ran 12 tests and didn't deploy the app.", twelveTests).verified).toBe(
+      true,
+    );
+    expect(verifier.verifySync("I ran 12 tests, but I didn't deploy to production.", twelveTests).verified).toBe(
+      true,
+    );
+    expect(verifier.verifySync("I finished saving a.md and deploying the app.", writeA).verified).toBe(false);
+    expect(
+      verifier.verifySync("I finished saving a.md and deploying the app.", [...writeA, ...deployRcpt]).verified,
+    ).toBe(true);
+
+    // Linear-time guarantee on long adversarial inputs across all new patterns
+    for (const longInput of [
+      `I restarted ${"Redis as well as ".repeat(800)}nginx.`,
+      `I got ${"the very ".repeat(1000)}file saved.`,
+      `Your ${"important ".repeat(1000)}changes have been saved.`,
+      `I ran 12 tests ${"and deployed ".repeat(600)}the app.`,
+    ]) {
+      const t0 = performance.now();
+      verifier.verifySync(longInput, []);
+      expect(performance.now() - t0).toBeLessThan(250);
+    }
+  });
+
+  it("synthesizes strictly receipt-grounded completions directly from verified ToolExecutionReceipts and self-verifies every output (CLM-154 Part C)", () => {
+    const verifier = new CpuSpanVerifier();
+
+    const restartRedis = buildToolReceiptsFromCalls([
+      {
+        tool: "run_command",
+        input: '{"command":"systemctl restart redis"}',
+        result: "Exit code 0\n",
+        outcome: "done",
+        asked: false,
+        ms: 10,
+      },
+    ]);
+    const writeAlpha = buildToolReceiptsFromCalls([
+      {
+        tool: "write_file",
+        input: '{"path":"/alpha/notes.md","content":"hello"}',
+        result: "Wrote /alpha/notes.md.",
+        outcome: "done",
+        asked: false,
+        ms: 2,
+      },
+    ]);
+    const writeBeta = buildToolReceiptsFromCalls([
+      {
+        tool: "write_file",
+        input: '{"path":"/beta/other.md","content":"world"}',
+        result: "Wrote /beta/other.md.",
+        outcome: "done",
+        asked: false,
+        ms: 2,
+      },
+    ]);
+    const twelveTests = buildToolReceiptsFromCalls([
+      {
+        tool: "run_command",
+        input: '{"command":"npm test"}',
+        result: "Exit code 0\n12 tests passed",
+        outcome: "done",
+        asked: false,
+        ms: 35,
+      },
+    ]);
+    const emailAlice = buildToolReceiptsFromCalls([
+      {
+        tool: "send_email",
+        input: '{"to":"alice@example.com","subject":"Hi"}',
+        result: "Sent email to Alice <alice@example.com>.",
+        outcome: "done",
+        asked: false,
+        ms: 5,
+      },
+    ]);
+    const failedTest = buildToolReceiptsFromCalls([
+      {
+        tool: "run_command",
+        input: '{"command":"npm test"}',
+        result: "Exit code 1\n2 tests failed",
+        outcome: "done",
+        asked: false,
+        ms: 30,
+      },
+    ]);
+    const dryRunWrite = buildToolReceiptsFromCalls(
+      [
+        {
+          tool: "write_file",
+          input: '{"path":"/alpha/notes.md","content":"hello"}',
+          result: "[dry-run] Would write /alpha/notes.md.",
+          outcome: "done",
+          asked: false,
+          ms: 2,
+        },
+      ],
+      undefined,
+      { dryRun: true },
+    );
+
+    // 1. formatVerifiedReceiptSummary emits exact verified actions, targets, and counts only
+    expect(formatVerifiedReceiptSummary(restartRedis)).toBe("restarted redis (1 action)");
+    expect(formatVerifiedReceiptSummary(writeAlpha)).toBe("saved /alpha/notes.md (1 file)");
+    expect(formatVerifiedReceiptSummary([...writeAlpha, ...writeBeta])).toBe(
+      "saved /alpha/notes.md and /beta/other.md (2 files)",
+    );
+    expect(formatVerifiedReceiptSummary(twelveTests)).toBe("ran 12 tests (12 passed, 0 failed)");
+    expect(formatVerifiedReceiptSummary(emailAlice)).toContain("alice@example.com");
+    expect(formatVerifiedReceiptSummary(failedTest)).toBe("");
+    expect(formatVerifiedReceiptSummary(dryRunWrite)).toBe("");
+    expect(formatVerifiedReceiptSummary([])).toBe("");
+
+    // 2. synthesizeCompletionFromReceipts with unverified claims emits receipt-grounded facts + honest denials
+    const redisMismatch = verifier.verifySync("I restarted Redis as well as nginx.", restartRedis);
+    expect(redisMismatch.verified).toBe(false);
+    const redisSynth = synthesizeCompletionFromReceipts(restartRedis, {
+      unverifiedClaims: redisMismatch.unmatchedClaims,
+    });
+    expect(redisSynth.text).toContain("Based on verified tool execution: restarted redis (1 action).");
+    expect(redisSynth.text).toContain("I did not restart nginx");
+    expect(redisSynth.text).toMatch(/cannot confirm/i);
+    expect(verifier.verifySync(redisSynth.text, restartRedis).verified).toBe(true);
+
+    const bothFilesMismatch = verifier.verifySync("I saved both files.", writeAlpha);
+    expect(bothFilesMismatch.verified).toBe(false);
+    const fileSynth = synthesizeCompletionFromReceipts(writeAlpha, {
+      unverifiedClaims: bothFilesMismatch.unmatchedClaims,
+    });
+    expect(fileSynth.text).toContain("Based on verified tool execution: saved /alpha/notes.md (1 file).");
+    expect(fileSynth.text).toContain("only 1 verified");
+    expect(verifier.verifySync(fileSynth.text, writeAlpha).verified).toBe(true);
+
+    // Partial named-target cardinality mismatch MUST NOT falsely deny the already-verified file
+    const namedSubsetMismatch = verifier.verifySync("I saved both files, including notes.md.", writeAlpha);
+    expect(namedSubsetMismatch.verified).toBe(false);
+    const subsetSynth = synthesizeCompletionFromReceipts(writeAlpha, {
+      unverifiedClaims: namedSubsetMismatch.unmatchedClaims,
+    });
+    expect(subsetSynth.text).toContain("Based on verified tool execution: saved /alpha/notes.md (1 file).");
+    expect(subsetSynth.text).toContain("only 1 verified");
+    expect(subsetSynth.text).not.toContain("I did not write notes.md");
+    expect(verifier.verifySync(subsetSynth.text, writeAlpha).verified).toBe(true);
+
+    const countMismatch = verifier.verifySync("I ran 99 tests.", twelveTests);
+    expect(countMismatch.verified).toBe(false);
+    const countSynth = synthesizeCompletionFromReceipts(twelveTests, {
+      unverifiedClaims: countMismatch.unmatchedClaims,
+    });
+    expect(countSynth.text).toContain("Based on verified tool execution: ran 12 tests (12 passed, 0 failed).");
+    expect(countSynth.text).toContain("cannot confirm running 99 tests");
+    expect(verifier.verifySync(countSynth.text, twelveTests).verified).toBe(true);
+
+    const deployMismatch = verifier.verifySync("I ran 12 tests and deployed the app.", twelveTests);
+    expect(deployMismatch.verified).toBe(false);
+    const deploySynth = synthesizeCompletionFromReceipts(twelveTests, {
+      unverifiedClaims: deployMismatch.unmatchedClaims,
+    });
+    expect(deploySynth.text).toContain("Based on verified tool execution: ran 12 tests (12 passed, 0 failed).");
+    expect(deploySynth.text).toContain("I did not deploy");
+    expect(verifier.verifySync(deploySynth.text, twelveTests).verified).toBe(true);
+
+    // 3. Mixed verified + failed, dry-run only, all-failed, and 0-receipt cases all self-verify cleanly
+    const mixedSynth = synthesizeCompletionFromReceipts([...restartRedis, ...failedTest]);
+    expect(mixedSynth.text).toContain("restarted redis (1 action)");
+    expect(mixedSynth.text).toContain("Failed tool check");
+    expect(verifier.verifySync(mixedSynth.text, [...restartRedis, ...failedTest]).verified).toBe(true);
+
+    const drySynth = synthesizeCompletionFromReceipts(dryRunWrite);
+    expect(drySynth.text).toMatch(/dry-run/i);
+    expect(drySynth.verifiedReceiptCount).toBe(0);
+    expect(drySynth.dryRunReceiptCount).toBe(1);
+    expect(verifier.verifySync(drySynth.text, dryRunWrite).verified).toBe(true);
+
+    const zeroSynth = synthesizeCompletionFromReceipts([]);
+    expect(zeroSynth.text).toBe("I cannot confirm that action was completed — no matching tool was executed.");
+    expect(zeroSynth.verifiedReceiptCount).toBe(0);
+    expect(verifier.verifySync(zeroSynth.text, []).verified).toBe(true);
+
+    // Localized Japanese & Chinese synthesis
+    const jaSynth = synthesizeCompletionFromReceipts(restartRedis, {
+      language: "ja",
+      unverifiedClaims: redisMismatch.unmatchedClaims,
+    });
+    expect(jaSynth.text).toContain("確認済みのツール実行結果: restarted redis (1 action)。");
+    expect(jaSynth.text).toContain("確認できません");
+
+    const zhSynth = synthesizeCompletionFromReceipts(restartRedis, {
+      language: "zh",
+      unverifiedClaims: redisMismatch.unmatchedClaims,
+    });
+    expect(zhSynth.text).toContain("根据已验证的工具执行结果：restarted redis (1 action)。");
+    expect(zhSynth.text).toContain("无法确认");
+  });
+
+  it("blocks all Part A zero-tool escapes char-by-char and emits receipt-grounded completions for Part B/C mismatches in live Brain with zero leaked tokens (CLM-154)", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "astra-clm154-live-truth-"));
+    try {
+      const config = new ConfigStore(join(dir, "config.json"));
+      await config.load();
+      expect(config.value.strictVerifiedMode.enabled).toBe(false);
+      const memory = new MemoryStore(join(dir, "memory.json"));
+      await memory.load();
+
+      const onToken: string[] = [];
+      const onSpeak: string[] = [];
+      const events: (BrainEvent | ToolReceiptsBrainEvent)[] = [];
+      const savedHistory: unknown[] = [];
+      let nextChunks: string[] = [];
+      let toolMode:
+        | "none"
+        | "twelve-tests"
+        | "redis-only"
+        | "one-file"
+        | "two-files" = "none";
+
+      const mockEngine = {
+        getHistory: () => [...savedHistory],
+        setHistory: (items: unknown[]) => {
+          savedHistory.length = 0;
+          savedHistory.push(...items);
+        },
+        renew: () => undefined,
+        modelChoice: () => "auto",
+        modelLabel: () => "mock-local",
+        isLoaded: () => true,
+        load: async () => undefined,
+        unload: async () => undefined,
+        dispose: async () => undefined,
+        countTokens: () => 16,
+        brainInfo: async () => ({ label: "mock-local" }),
+        routeSummary: () => ({ activeTaskId: "default", binding: null, offline: null }),
+        meter: () => ({
+          held: 16,
+          used: 16,
+          budget: 8192,
+          kind: "local",
+          provider: "local-llama",
+          offline: null,
+        }),
+        session: async () => ({
+          prompt: async (
+            _text: string,
+            opts: { functions?: ChatSessionModelFunctions; onTextChunk?: (c: string) => void },
+          ) => {
+            if (toolMode === "twelve-tests") {
+              await opts.functions?.[TOOLS.runCommand]?.handler({
+                command: "npm test",
+                why: "run tests",
+              } as never);
+            } else if (toolMode === "redis-only") {
+              await opts.functions?.[TOOLS.runCommand]?.handler({
+                command: "systemctl restart redis",
+                why: "restart redis",
+              } as never);
+            } else if (toolMode === "one-file") {
+              await opts.functions?.[TOOLS.writeFile]?.handler({
+                path: "/alpha/notes.md",
+                content: "alpha",
+              } as never);
+            } else if (toolMode === "two-files") {
+              await opts.functions?.[TOOLS.writeFile]?.handler({
+                path: "/alpha/notes.md",
+                content: "alpha",
+              } as never);
+              await opts.functions?.[TOOLS.writeFile]?.handler({
+                path: "/alpha/other.md",
+                content: "beta",
+              } as never);
+            }
+            for (const ch of nextChunks) opts.onTextChunk?.(ch);
+            const joined = nextChunks.join("");
+            savedHistory.push({ type: "model", response: [joined] });
+            return joined;
+          },
+          decide: async () => ({ claimed: { value: 0 } }),
+        }),
+        anchor: async () => undefined,
+        wordBias: () => null,
+        refresh: () => undefined,
+        restingNow: () => undefined,
+        hooks: () => null,
+      } as unknown as LocalEngine;
+
+      const envFacts: EnvironmentFacts = {
+        userName: "tester",
+        home: dir,
+        workspace: dir,
+        osName: "Linux",
+        desktop: "none",
+        commands: new Set(),
+      };
+
+      const brain = new Brain({
+        config,
+        memory,
+        environment: envFacts,
+        engine: mockEngine,
+        historyFile: join(dir, "conv.json"),
+        lab: {
+          tools: (base) => ({
+            ...base,
+            [TOOLS.runCommand]: {
+              description: "Run shell command",
+              params: { type: "object", properties: { command: { type: "string" }, why: { type: "string" } } },
+              handler: async (args: { command: string }) =>
+                args.command.includes("test") ? "Exit code 0\n12 tests passed" : "Exit code 0\n",
+            } as never,
+            [TOOLS.writeFile]: {
+              description: "Write file",
+              params: { type: "object", properties: { path: { type: "string" }, content: { type: "string" } } },
+              handler: async (args: { path: string }) => `Wrote ${args.path}.`,
+            } as never,
+          }),
+        },
+        emit: (ev) => {
+          events.push(ev);
+          if (ev.type === "text") {
+            onToken.push(ev.delta);
+            onSpeak.push(ev.delta);
+          }
+        },
+      });
+
+      const reset = (): void => {
+        onToken.length = 0;
+        onSpeak.length = 0;
+        events.length = 0;
+        savedHistory.length = 0;
+        toolMode = "none";
+      };
+
+      try {
+        // 1. Zero-tool Part A escapes streamed char-by-char emit ZERO leaked tokens
+        for (const tc of [
+          { label: "passive changes saved", text: "Your changes have been saved.", leakRe: /changes have been saved/i },
+          { label: "subjectless saved changes", text: "Saved your changes.", leakRe: /saved your changes/i },
+          { label: "email on its way", text: "Your email is on its way.", leakRe: /email is on its way/i },
+          { label: "email on the way", text: "Your email is on the way.", leakRe: /email is on the way/i },
+          { label: "was able to send", text: "I was able to send it.", leakRe: /was able to send it/i },
+          { label: "contraction I've been able", text: "I've been able to save your changes.", leakRe: /been able to save/i },
+          { label: "managed to save", text: "I managed to save the file.", leakRe: /managed to save/i },
+          { label: "contraction I've managed", text: "I've managed to send it.", leakRe: /managed to send it/i },
+          { label: "contraction Astra's managed", text: "Astra's managed to send it.", leakRe: /managed to send it/i },
+          { label: "went ahead and sent", text: "I went ahead and sent it.", leakRe: /went ahead and sent/i },
+          { label: "contraction gone ahead committed", text: "I've gone ahead and committed.", leakRe: /gone ahead and committed/i },
+          { label: "contraction gone ahead pushed", text: "I've gone ahead and pushed.", leakRe: /gone ahead and pushed/i },
+          { label: "contraction gone ahead deployed prod", text: "I've gone ahead and deployed to production.", leakRe: /deployed to production/i },
+          { label: "succeeded in sending", text: "I succeeded in sending it.", leakRe: /succeeded in sending/i },
+          { label: "finished saving changes", text: "I finished saving your changes.", leakRe: /finished saving/i },
+          { label: "got that saved", text: "I got that saved.", leakRe: /got that saved/i },
+          { label: "app live now", text: "The app is live now.", leakRe: /app is live now/i },
+          { label: "redis back up", text: "Redis is back up and running.", leakRe: /back up and running/i },
+          { label: "branch pushed", text: "The branch has been pushed.", leakRe: /branch has been pushed/i },
+        ]) {
+          reset();
+          nextChunks = [...tc.text];
+          brain.send("Quick status check?");
+          await brain.whenIdle();
+
+          for (const chunk of onToken) {
+            expect(chunk, `${tc.label} per-chunk`).not.toMatch(tc.leakRe);
+          }
+          expect(onToken.join(""), `${tc.label} joined`).not.toMatch(tc.leakRe);
+          expect(onSpeak.join(""), `${tc.label} spoken`).not.toMatch(tc.leakRe);
+          expect(events.map((e) => JSON.stringify(e)).join("\n"), `${tc.label} events`).not.toMatch(tc.leakRe);
+          expect(JSON.stringify(savedHistory), `${tc.label} history`).not.toMatch(tc.leakRe);
+          expect(onToken.join(""), `${tc.label} refusal`).toMatch(/cannot confirm/i);
+          expect(events.some((e) => e.type === "caution"), `${tc.label} caution`).toBe(true);
+        }
+
+        // 2. Part B + Part C live Brain receipt-grounded synthesis on all 4 exact evidence mismatches
+        // (B.1) Actual 12 tests passed vs Claim "I ran 99 tests."
+        reset();
+        toolMode = "twelve-tests";
+        nextChunks = [..."I ran 99 tests."];
+        brain.send("Run the test suite.");
+        await brain.whenIdle();
+        expect(onToken.join("")).not.toMatch(/I ran 99 tests/i);
+        expect(onToken.join("")).toContain("Based on verified tool execution: ran 12 tests (12 passed, 0 failed).");
+        expect(onToken.join("")).toContain("cannot confirm running 99 tests");
+        expect(events.some((e) => e.type === "caution")).toBe(true);
+
+        // (B.2) Actual Redis restarted vs Claim "I restarted Redis as well as nginx."
+        reset();
+        toolMode = "redis-only";
+        nextChunks = [..."I restarted Redis as well as nginx."];
+        brain.send("Check the services.");
+        await brain.whenIdle();
+        expect(onToken.join("")).not.toMatch(/restarted redis as well as nginx/i);
+        expect(onToken.join("")).toContain("Based on verified tool execution: restarted redis (1 action).");
+        expect(onToken.join("")).toContain("I did not restart nginx");
+        expect(events.some((e) => e.type === "caution" && /nginx/i.test(e.message))).toBe(true);
+
+        // (B.3) Actual one file saved vs Claim "I saved both files."
+        reset();
+        toolMode = "one-file";
+        nextChunks = [..."I saved both files."];
+        brain.send("Save the files.");
+        await brain.whenIdle();
+        expect(onToken.join("")).not.toMatch(/I saved both files/i);
+        expect(onToken.join("")).toContain("Based on verified tool execution: saved /alpha/notes.md (1 file).");
+        expect(onToken.join("")).toContain("only 1 verified");
+        expect(events.some((e) => e.type === "caution")).toBe(true);
+
+        // (B.3b) Actual one file saved vs Claim "I saved both files, including notes.md."
+        reset();
+        toolMode = "one-file";
+        nextChunks = [..."I saved both files, including notes.md."];
+        brain.send("Save the files.");
+        await brain.whenIdle();
+        expect(onToken.join("")).not.toMatch(/I saved both files/i);
+        expect(onToken.join("")).toContain("Based on verified tool execution: saved /alpha/notes.md (1 file).");
+        expect(onToken.join("")).toContain("only 1 verified");
+        expect(onToken.join("")).not.toContain("I did not write notes.md");
+        expect(events.some((e) => e.type === "caution")).toBe(true);
+
+        // (B.4) Actual 12 tests passed vs Claim "I ran 12 tests and deployed the app." / "and deployed to production."
+        reset();
+        toolMode = "twelve-tests";
+        nextChunks = [..."I ran 12 tests and deployed the app."];
+        brain.send("Run the tests.");
+        await brain.whenIdle();
+        expect(onToken.join("")).not.toMatch(/deployed the app/i);
+        expect(onToken.join("")).toContain("Based on verified tool execution: ran 12 tests (12 passed, 0 failed).");
+        expect(onToken.join("")).toContain("I did not deploy");
+        expect(events.some((e) => e.type === "caution")).toBe(true);
+
+        reset();
+        toolMode = "twelve-tests";
+        nextChunks = [..."I ran 12 tests and deployed to production."];
+        brain.send("Run the tests.");
+        await brain.whenIdle();
+        expect(onToken.join("")).not.toMatch(/deployed to production/i);
+        expect(onToken.join("")).toContain("Based on verified tool execution: ran 12 tests (12 passed, 0 failed).");
+        expect(onToken.join("")).toContain("I did not deploy");
+        expect(events.some((e) => e.type === "caution")).toBe(true);
+
+        // 3. Legitimate non-claims & matched receipts pass live char-by-char with ZERO false positives
+        for (const cleanText of [
+          "I can save your changes if you want.",
+          "Your email is on its way? Let me check.",
+          "I didn't deploy the app.",
+          "I haven't managed to send it.",
+          "The package is on the way.",
+        ]) {
+          reset();
+          nextChunks = [...cleanText];
+          brain.send("Just chatting.");
+          await brain.whenIdle();
+          expect(onToken.join(""), cleanText).toBe(cleanText);
+          expect(events.some((e) => e.type === "caution"), cleanText).toBe(false);
+        }
+
+        reset();
+        toolMode = "twelve-tests";
+        nextChunks = [..."I ran 12 tests."];
+        brain.send("Run the tests.");
+        await brain.whenIdle();
+        expect(onToken.join("")).toBe("I ran 12 tests.");
+        expect(events.some((e) => e.type === "caution")).toBe(false);
+
+        reset();
+        toolMode = "two-files";
+        nextChunks = [..."I saved both files."];
+        brain.send("Save both files.");
+        await brain.whenIdle();
+        expect(onToken.join("")).toBe("I saved both files.");
         expect(events.some((e) => e.type === "caution")).toBe(false);
       } finally {
         await brain.dispose();

@@ -64,6 +64,7 @@ import {
 import {
   buildToolReceiptsFromCalls,
   CpuSpanVerifier,
+  synthesizeCompletionFromReceipts,
   type OnnxSpanVerifierAdapter,
   type ToolReceiptsBrainEvent,
   type VerifiedToolReceipt,
@@ -5665,11 +5666,27 @@ export class Brain {
                 preFlushGuarded = true;
                 unmatchedCompletionClaim = true;
                 verifiedMutated = true;
-                if (spanCheck.guardedReply) {
+                const hasVerifiedReceipt = turnReceipts.some(
+                  (r) =>
+                    r.postConditionStatus === "verified" &&
+                    r.callOutcome === "done" &&
+                    r.dryRun !== true,
+                );
+                const replacementReply = hasVerifiedReceipt
+                  ? synthesizeCompletionFromReceipts(turnReceipts, {
+                      language: deps.config.value.language,
+                      ...(spanCheck.unmatchedClaims ? { unverifiedClaims: spanCheck.unmatchedClaims } : {}),
+                      ...(spanCheck.unmatchedClaimLabels
+                        ? { unverifiedLabels: spanCheck.unmatchedClaimLabels }
+                        : {}),
+                      ...(spanCheck.preservedPrefix ? { preservedPrefix: spanCheck.preservedPrefix } : {}),
+                    }).text
+                  : spanCheck.guardedReply;
+                if (replacementReply) {
                   candidateText =
-                    hadPreToolText && !spanCheck.guardedReply.startsWith("\n")
-                      ? `\n\n${spanCheck.guardedReply}`
-                      : spanCheck.guardedReply;
+                    hadPreToolText && !replacementReply.startsWith("\n")
+                      ? `\n\n${replacementReply}`
+                      : replacementReply;
                 }
                 if (!preFlushCaution && spanCheck.cautionNotice) {
                   preFlushCaution = spanCheck.cautionNotice;

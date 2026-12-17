@@ -11,7 +11,7 @@ import { dirname, join } from "node:path";
 import { z } from "zod";
 import { writeFileDurably } from "./durableFile.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
-import type { Memory, MemoryStore } from "./memory.ts";
+import { isUntrustedOrLocalOnlyMemory, type Memory, type MemoryStore } from "./memory.ts";
 import { SealedDocument } from "./sealedFile.ts";
 import { withoutSecrets } from "./secrets.ts";
 
@@ -364,6 +364,8 @@ export interface MemoryOsStoreOptions {
   /** Plain JSON fallback path used ONLY when `encryptedStore` is omitted (test rigs/scripts). */
   readonly plainFilePath?: string;
   readonly nowMs?: () => number;
+  /** Optional pre-read barrier awaiting any in-flight `MemoryStore` -> `MemoryOsStore` auto-sync. */
+  readonly beforeRead?: () => Promise<void>;
 }
 
 /**
@@ -377,6 +379,8 @@ export class MemoryOsStore {
   private readonly doc: SealedDocument | null;
   private readonly plainFilePath: string | null;
   private readonly nowMs: () => number;
+  private readonly beforeRead?: () => Promise<void>;
+  private runningBeforeRead = false;
 
   private state: MemoryOsState | null = null;
   private opQueue: Promise<void> = Promise.resolve();
@@ -392,6 +396,7 @@ export class MemoryOsStore {
   constructor(options: MemoryOsStoreOptions = {}) {
     this.enc = options.encryptedStore ?? null;
     this.nowMs = options.nowMs ?? Date.now;
+    this.beforeRead = options.beforeRead;
     if (this.enc) {
       this.plainFilePath = join(this.enc.dataDir, "memory-os.json");
       this.doc = new SealedDocument(this.plainFilePath, this.enc, MEMORY_OS_SEALED_FILE);
@@ -595,8 +600,20 @@ export class MemoryOsStore {
     };
   }
 
+  private async awaitBeforeRead(): Promise<void> {
+    if (!this.beforeRead || this.runningBeforeRead) return;
+    this.runningBeforeRead = true;
+    try {
+      await this.beforeRead();
+    } finally {
+      this.runningBeforeRead = false;
+    }
+  }
+
   getStats(): Promise<MemoryOsStats> {
-    return this.runSerialized(async () => this.computeStats(await this.ensureLoadedInternal()));
+    return this.awaitBeforeRead().then(() =>
+      this.runSerialized(async () => this.computeStats(await this.ensureLoadedInternal())),
+    );
   }
 
   // ─── Tier 1: Core / Working Tier ────────────────────────────────────────────
@@ -685,13 +702,15 @@ export class MemoryOsStore {
   }
 
   listCoreFacts(compartmentId?: string): Promise<CoreWorkingFact[]> {
-    return this.runSerialized(async () => {
-      const state = await this.ensureLoadedInternal();
-      return state.coreWorking.facts
-        .filter((f) => !compartmentId || f.compartmentId === compartmentId)
-        .sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.priority - a.priority)
-        .map((f) => ({ ...f, provenanceParents: [...f.provenanceParents] }));
-    });
+    return this.awaitBeforeRead().then(() =>
+      this.runSerialized(async () => {
+        const state = await this.ensureLoadedInternal();
+        return state.coreWorking.facts
+          .filter((f) => !compartmentId || f.compartmentId === compartmentId)
+          .sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.priority - a.priority)
+          .map((f) => ({ ...f, provenanceParents: [...f.provenanceParents] }));
+      }),
+    );
   }
 
   // ─── Tier 2: Episodic Bitemporal Tier (`Graphiti`) ──────────────────────────
@@ -797,10 +816,17 @@ export class MemoryOsStore {
    * - When both are omitted, returns currently active (non-superseded, currently open) facts!
    */
   queryBitemporal(options: BitemporalQueryOptions = {}): Promise<BitemporalEpisodicRecord[]> {
-    return this.runSerialized(async () => {
-      await this.ensureLoadedInternal();
-      return this.queryBitemporalSyncInternal(options);
-    });
+    return this.awaitBeforeRead().then(() =>
+      this.runSerialized(async () => {
+        await this.ensureLoadedInternal();
+        return this.queryBitemporalSyncInternal(options);
+      }),
+    );
+  }
+
+  /** Alias for `queryBitemporal()` querying the bitemporal Memory OS timeline. */
+  queryTimeline(options: BitemporalQueryOptions = {}): Promise<BitemporalEpisodicRecord[]> {
+    return this.queryBitemporal(options);
   }
 
   private queryBitemporalSyncInternal(options: BitemporalQueryOptions): BitemporalEpisodicRecord[] {
@@ -1237,28 +1263,30 @@ export class MemoryOsStore {
     query: string,
     options: { verifiedOnly?: boolean; compartmentId?: string; limit?: number } = {},
   ): Promise<ProceduralSkillRecord[]> {
-    return this.runSerialized(async () => {
-      const state = await this.ensureLoadedInternal();
-      const tokens = tokenizeMemoryText(query);
-      const limit = Math.max(1, options.limit ?? 10);
-      const matches: Array<{ skill: ProceduralSkillRecord; score: number }> = [];
-      for (const skill of state.proceduralSkills) {
-        if (options.verifiedOnly && !skill.verified) continue;
-        if (options.compartmentId && skill.compartmentId !== options.compartmentId) continue;
-        if (tokens.length === 0) {
-          matches.push({ skill, score: skill.verified ? 2 : 1 });
-          continue;
+    return this.awaitBeforeRead().then(() =>
+      this.runSerialized(async () => {
+        const state = await this.ensureLoadedInternal();
+        const tokens = tokenizeMemoryText(query);
+        const limit = Math.max(1, options.limit ?? 10);
+        const matches: Array<{ skill: ProceduralSkillRecord; score: number }> = [];
+        for (const skill of state.proceduralSkills) {
+          if (options.verifiedOnly && !skill.verified) continue;
+          if (options.compartmentId && skill.compartmentId !== options.compartmentId) continue;
+          if (tokens.length === 0) {
+            matches.push({ skill, score: skill.verified ? 2 : 1 });
+            continue;
+          }
+          const hay = `${skill.name} ${skill.description} ${skill.triggerPattern} ${skill.steps.join(" ")} ${skill.tags.join(" ")}`.toLowerCase();
+          let score = 0;
+          for (const tok of tokens) {
+            if (hay.includes(tok)) score += 1;
+          }
+          if (score > 0) matches.push({ skill, score: score + (skill.verified ? 0.5 : 0) });
         }
-        const hay = `${skill.name} ${skill.description} ${skill.triggerPattern} ${skill.steps.join(" ")} ${skill.tags.join(" ")}`.toLowerCase();
-        let score = 0;
-        for (const tok of tokens) {
-          if (hay.includes(tok)) score += 1;
-        }
-        if (score > 0) matches.push({ skill, score: score + (skill.verified ? 0.5 : 0) });
-      }
-      matches.sort((a, b) => b.score - a.score || b.skill.successCount - a.skill.successCount);
-      return matches.slice(0, limit).map((m) => this.cloneProceduralSkill(m.skill));
-    });
+        matches.sort((a, b) => b.score - a.score || b.skill.successCount - a.skill.successCount);
+        return matches.slice(0, limit).map((m) => this.cloneProceduralSkill(m.skill));
+      }),
+    );
   }
 
   private cloneProceduralSkill(skill: ProceduralSkillRecord): ProceduralSkillRecord {
@@ -1934,70 +1962,304 @@ export class MemoryOsStore {
 
   /**
    * Mirrors verified non-quarantined facts & skills from `MemoryStore` into the 6-Tier Memory OS
-   * without mutating `MemoryStore` or importing untrusted/tainted rows.
+   * without mutating `MemoryStore`, importing untrusted/tainted rows, or resurrecting erased items.
+   * Synchronizes additions, edits/updates, bitemporal invalidations, and `forget`/quarantine removals.
    */
-  syncFromMemoryStore(memoryStore: MemoryStore): Promise<{ importedFacts: number; importedSkills: number }> {
+  syncFromMemoryStore(memoryStore: MemoryStore): Promise<{
+    importedFacts: number;
+    importedSkills: number;
+    updatedFacts: number;
+    updatedSkills: number;
+    removedFacts: number;
+    removedSkills: number;
+  }> {
     return this.runSerialized(async () => {
       const state = await this.ensureLoadedInternal();
-      const active = memoryStore.all();
+      const exclusionPolicy = memoryStore.getExclusionPolicy();
+      const history = memoryStore.allHistory();
+
+      const erasedNodeDigests = new Set(state.erasedNodeIdDigests);
+      const activeCompartmentSet = new Set(
+        state.compartmentVault.compartments.map((c) => c.compartmentId),
+      );
+      const erasedCompDigests = new Set<string>([
+        ...state.erasedCompartmentDigests,
+        ...state.compartmentVault.erasedCompartments
+          .filter((e) => !activeCompartmentSet.has(e.compartmentId))
+          .map((e) => digestErasureIdentifier(e.compartmentId)),
+      ]);
+      const isErased = (memId: string, compId: string): boolean =>
+        erasedNodeDigests.has(digestErasureIdentifier(memId)) ||
+        erasedNodeDigests.has(digestErasureIdentifier(`mem-${memId}`)) ||
+        erasedCompDigests.has(digestErasureIdentifier(compId));
+
+      const arraysEqual = (a: readonly string[], b: readonly string[]): boolean =>
+        a.length === b.length && a.every((v, i) => v === b[i]);
+
+      const clampStr = (raw: string | undefined | null, max: number, fallback: string): string => {
+        const trimmed = (raw ?? "").trim();
+        const out = trimmed.length > 0 ? trimmed : fallback;
+        return out.length > max ? out.slice(0, max) : out;
+      };
+      const clampTags = (tags: readonly string[]): string[] => {
+        const out: string[] = [];
+        const seen = new Set<string>();
+        for (const raw of tags) {
+          const t = raw.trim().slice(0, 80);
+          if (!t || seen.has(t)) continue;
+          seen.add(t);
+          out.push(t);
+          if (out.length >= 32) break;
+        }
+        return out;
+      };
+      const clampSteps = (points: readonly string[], fallback: string): string[] => {
+        const src = points.length > 0 ? points : [fallback];
+        const out = src
+          .map((s) => s.trim().slice(0, 500))
+          .filter((s) => s.length > 0)
+          .slice(0, 64);
+        return out.length > 0 ? out : [clampStr(fallback, 500, "skill")];
+      };
+      const fallbackIso = new Date(this.nowMs()).toISOString();
+
+      // Track newest active replacement per (compartmentId, entity, attribute) for supersession linkage.
+      const activeSlotWinner = new Map<string, string>();
+      for (const mem of history) {
+        if (mem.kind === "skill") continue;
+        if (mem.validUntil !== undefined && mem.validUntil !== null) continue;
+        if (isUntrustedOrLocalOnlyMemory(mem) || exclusionPolicy?.isMemoryExcluded(mem)) continue;
+        const compId = clampStr(mem.namespace, 96, DEFAULT_COMPARTMENT_ID);
+        if (isErased(mem.id, compId)) continue;
+        const entity = clampStr(mem.subject, 160, "owner");
+        const attribute = clampStr(mem.field, 160, clampStr(mem.kind, 160, "fact"));
+        activeSlotWinner.set(
+          this.slotKey(compId, entity, attribute),
+          clampStr(`mem-${mem.id}`, 128, "mem-unknown"),
+        );
+      }
+
+      const retainedEpisodicIds = new Set<string>();
+      const retainedSkillIds = new Set<string>();
+      const skillById = new Map(state.proceduralSkills.map((s) => [s.id, s]));
+
       let importedFacts = 0;
       let importedSkills = 0;
+      let updatedFacts = 0;
+      let updatedSkills = 0;
+      let removedFacts = 0;
+      let removedSkills = 0;
+      let mutated = false;
+      let needsReindex = false;
 
-      for (const mem of active) {
-        if (mem.quarantined || mem.tainted || mem.trust === "untrusted") continue;
+      for (const mem of history) {
+        if (isUntrustedOrLocalOnlyMemory(mem) || exclusionPolicy?.isMemoryExcluded(mem)) continue;
+        const compId = clampStr(mem.namespace, 96, DEFAULT_COMPARTMENT_ID);
+        if (isErased(mem.id, compId)) continue;
+        const mirrorId = clampStr(`mem-${mem.id}`, 128, "mem-unknown");
+        const provenanceParent = clampStr(mem.id, 128, mirrorId);
+        const invalidatedAt =
+          mem.validUntil !== undefined && mem.validUntil !== null
+            ? mem.validUntil.trim().slice(0, 64) || null
+            : null;
+
         if (mem.kind === "skill") {
-          const exists = state.proceduralSkills.some((s) => s.id === `mem-${mem.id}`);
-          if (!exists) {
-            state.proceduralSkills.push({
-              id: `mem-${mem.id}`,
-              name: mem.text.slice(0, 180),
-              description: mem.reason ?? "",
-              triggerPattern: mem.text.slice(0, 240),
-              steps: mem.points.length > 0 ? [...mem.points] : [mem.text],
+          if (invalidatedAt !== null) continue;
+          retainedSkillIds.add(mirrorId);
+          const nextName = clampStr(mem.text, 180, "skill");
+          const nextDesc = (mem.reason ?? "").slice(0, 1000);
+          const nextTrigger = clampStr(mem.text, 240, nextName);
+          const nextSteps = clampSteps(mem.points, mem.text);
+          const nextVerified =
+            mem.provenanceClass === "owner_direct" || mem.source === "explicit";
+          const nextTags = clampTags(mem.tags);
+          const nextCreatedAt = clampStr(mem.createdAt, 64, fallbackIso);
+          const nextUpdatedAt = clampStr(mem.updatedAt, 64, nextCreatedAt);
+          const nextHits = Math.max(0, Math.trunc(mem.hits));
+          const existingSkill = skillById.get(mirrorId);
+          if (!existingSkill) {
+            const createdSkill: ProceduralSkillRecord = {
+              id: mirrorId,
+              name: nextName,
+              description: nextDesc,
+              triggerPattern: nextTrigger,
+              steps: nextSteps,
               preconditions: [],
-              verified: mem.provenanceClass === "owner_direct" || mem.source === "explicit",
-              successCount: mem.hits,
+              verified: nextVerified,
+              successCount: nextHits,
               failureCount: 0,
-              tags: [...mem.tags],
-              compartmentId: mem.namespace?.trim() || DEFAULT_COMPARTMENT_ID,
-              provenanceParents: [mem.id],
-              createdAt: mem.createdAt,
-              updatedAt: mem.updatedAt,
-            });
+              tags: nextTags,
+              compartmentId: compId,
+              provenanceParents: [provenanceParent],
+              createdAt: nextCreatedAt,
+              updatedAt: nextUpdatedAt,
+            };
+            state.proceduralSkills.push(createdSkill);
+            skillById.set(mirrorId, createdSkill);
             importedSkills += 1;
+            mutated = true;
+          } else if (
+            existingSkill.name !== nextName ||
+            existingSkill.description !== nextDesc ||
+            existingSkill.triggerPattern !== nextTrigger ||
+            !arraysEqual(existingSkill.steps, nextSteps) ||
+            existingSkill.verified !== nextVerified ||
+            existingSkill.successCount !== nextHits ||
+            !arraysEqual(existingSkill.tags, nextTags) ||
+            existingSkill.compartmentId !== compId ||
+            existingSkill.updatedAt !== nextUpdatedAt
+          ) {
+            existingSkill.name = nextName;
+            existingSkill.description = nextDesc;
+            existingSkill.triggerPattern = nextTrigger;
+            existingSkill.steps = nextSteps;
+            existingSkill.verified = nextVerified;
+            existingSkill.successCount = nextHits;
+            existingSkill.tags = nextTags;
+            existingSkill.compartmentId = compId;
+            existingSkill.updatedAt = nextUpdatedAt;
+            updatedSkills += 1;
+            mutated = true;
           }
           continue;
         }
 
-        if (this.episodicById.has(`mem-${mem.id}`)) continue;
-        const ep: BitemporalEpisodicRecord = {
-          id: `mem-${mem.id}`,
-          entity: mem.subject?.trim() || "owner",
-          attribute: mem.field?.trim() || mem.kind,
-          value: mem.value?.trim() || mem.text,
-          summary: mem.text,
-          compartmentId: mem.namespace?.trim() || DEFAULT_COMPARTMENT_ID,
-          sourceTurnId: mem.sourceTurnId ?? null,
-          turnNumber: 0,
-          provenanceParents: [mem.id],
-          tags: [...mem.tags],
-          confidence: mem.provenanceClass === "owner_direct" ? 1 : 0.85,
-          validFrom: mem.validFrom ?? mem.createdAt,
-          validTo: mem.validUntil ?? null,
-          explicitValidTo: mem.validUntil ?? null,
-          ingestedAt: mem.ingestedAt ?? mem.createdAt,
-          supersededAt: mem.validUntil ?? null,
-          supersededById: null,
-        };
-        state.episodicEvents.push(ep);
-        this.indexEpisodicRecord(ep);
-        importedFacts += 1;
+        const existingEp = this.episodicById.get(mirrorId);
+        // Only retain invalidated MemoryStore notes if they were already mirrored (preserving
+        // bitemporal supersession lineage) or if they have explicit typed-mutation metadata.
+        if (invalidatedAt !== null && !existingEp && !(mem.subject && mem.field)) {
+          continue;
+        }
+        retainedEpisodicIds.add(mirrorId);
+
+        const nextEntity = clampStr(mem.subject, 160, "owner");
+        const nextAttribute = clampStr(mem.field, 160, clampStr(mem.kind, 160, "fact"));
+        const rawMemValue = mem.value?.trim() || "";
+        const staleEditedValue =
+          mem.source === "user-edited" &&
+          rawMemValue.length > 0 &&
+          !mem.text.toLowerCase().includes(rawMemValue.toLowerCase());
+        const nextValue = (!staleEditedValue && rawMemValue ? rawMemValue : mem.text).slice(0, 4000);
+        const nextSummary = mem.text.slice(0, 4000);
+        const nextSourceTurnId = mem.sourceTurnId ? mem.sourceTurnId.slice(0, 128) : null;
+        const nextTags = clampTags(mem.tags);
+        const nextConfidence = mem.provenanceClass === "owner_direct" ? 1 : 0.85;
+        const nextValidFrom = clampStr(mem.validFrom ?? mem.createdAt, 64, fallbackIso);
+        const nextValidTo = invalidatedAt;
+        const nextIngestedAt = clampStr(mem.ingestedAt ?? mem.createdAt, 64, nextValidFrom);
+        const nextSupersededAt = invalidatedAt;
+        const slotWinner = activeSlotWinner.get(this.slotKey(compId, nextEntity, nextAttribute));
+        const nextSupersededById =
+          invalidatedAt !== null && slotWinner && slotWinner !== mirrorId
+            ? slotWinner.slice(0, 128)
+            : null;
+
+        if (!existingEp) {
+          const ep: BitemporalEpisodicRecord = {
+            id: mirrorId,
+            entity: nextEntity,
+            attribute: nextAttribute,
+            value: nextValue,
+            summary: nextSummary,
+            compartmentId: compId,
+            sourceTurnId: nextSourceTurnId,
+            turnNumber: 0,
+            provenanceParents: [provenanceParent],
+            tags: nextTags,
+            confidence: nextConfidence,
+            validFrom: nextValidFrom,
+            validTo: nextValidTo,
+            explicitValidTo: null,
+            ingestedAt: nextIngestedAt,
+            supersededAt: nextSupersededAt,
+            supersededById: nextSupersededById,
+          };
+          state.episodicEvents.push(ep);
+          this.indexEpisodicRecord(ep);
+          if (invalidatedAt === null) importedFacts += 1;
+          else updatedFacts += 1;
+          mutated = true;
+        } else if (
+          existingEp.entity !== nextEntity ||
+          existingEp.attribute !== nextAttribute ||
+          existingEp.value !== nextValue ||
+          existingEp.summary !== nextSummary ||
+          existingEp.compartmentId !== compId ||
+          existingEp.sourceTurnId !== nextSourceTurnId ||
+          !arraysEqual(existingEp.tags, nextTags) ||
+          existingEp.confidence !== nextConfidence ||
+          existingEp.validFrom !== nextValidFrom ||
+          existingEp.validTo !== nextValidTo ||
+          existingEp.supersededAt !== nextSupersededAt ||
+          existingEp.supersededById !== nextSupersededById
+        ) {
+          existingEp.entity = nextEntity;
+          existingEp.attribute = nextAttribute;
+          existingEp.value = nextValue;
+          existingEp.summary = nextSummary;
+          existingEp.compartmentId = compId;
+          existingEp.sourceTurnId = nextSourceTurnId;
+          existingEp.tags = nextTags;
+          existingEp.confidence = nextConfidence;
+          existingEp.validFrom = nextValidFrom;
+          existingEp.validTo = nextValidTo;
+          existingEp.explicitValidTo = null;
+          existingEp.supersededAt = nextSupersededAt;
+          existingEp.supersededById = nextSupersededById;
+          updatedFacts += 1;
+          mutated = true;
+          needsReindex = true;
+        }
       }
 
-      if (importedFacts > 0 || importedSkills > 0) {
+      // Propagate deletions (`forget`), quarantine, untrusted/local-only marks, and exclusions.
+      const removedIds = new Set<string>();
+      const nextEpisodic: BitemporalEpisodicRecord[] = [];
+      for (const ep of state.episodicEvents) {
+        if (ep.id.startsWith("mem-") && !retainedEpisodicIds.has(ep.id)) {
+          removedIds.add(ep.id);
+          removedFacts += 1;
+          mutated = true;
+          needsReindex = true;
+        } else {
+          nextEpisodic.push(ep);
+        }
+      }
+      if (removedFacts > 0) {
+        state.episodicEvents = nextEpisodic;
+      }
+
+      const nextSkills: ProceduralSkillRecord[] = [];
+      for (const sk of state.proceduralSkills) {
+        if (sk.id.startsWith("mem-") && !retainedSkillIds.has(sk.id)) {
+          removedIds.add(sk.id);
+          removedSkills += 1;
+          mutated = true;
+        } else {
+          nextSkills.push(sk);
+        }
+      }
+      if (removedSkills > 0) {
+        state.proceduralSkills = nextSkills;
+      }
+
+      if (removedIds.size > 0) {
+        this.pruneDanglingReferencesInternal(state, removedIds);
+      }
+      if (needsReindex) {
+        this.rebuildIndexes(state);
+      }
+      if (mutated) {
         await this.persistInternal(state);
       }
-      return { importedFacts, importedSkills };
+      return {
+        importedFacts,
+        importedSkills,
+        updatedFacts,
+        updatedSkills,
+        removedFacts,
+        removedSkills,
+      };
     });
   }
 

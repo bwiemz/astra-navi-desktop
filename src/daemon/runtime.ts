@@ -691,6 +691,7 @@ export class AstraDaemon {
       getMemoryDreamer: () => this.memoryDreamer,
       getOpenLoops: () => this.openLoops,
       getInterruptionTelemetry: () => this.interruptionTelemetry,
+      getHostRamKvTier: () => this.cloudCascade.getManagedLlamaServer()?.getHostRamKvTierManager() ?? null,
       getDreaming3Compartments: () => this.v5Handlers.dreaming3Pcc.getDreaming3Manager(),
       getSkillLoader: () => this.skillLoader,
       getImportedSkillRecord: () => this.importedSkillRecord,
@@ -778,7 +779,7 @@ export class AstraDaemon {
       getIpcServer: () => this.ipcServer,
       setHandsOff: (off) => this.setHandsOff(off),
       isScreenLocked: () => this.isLocked() || this.screenLocked,
-      onVoiceStopSpeaking: () => this.uiBridge.onVoiceStopSpeaking?.(),
+      onVoiceStopSpeaking: (options) => this.uiBridge.onVoiceStopSpeaking?.(options),
       onVoiceMuteChanged: (state) => this.uiBridge.onVoiceMuteChanged?.(state),
     });
     this.v5Handlers = createV5RuntimeHandlers({
@@ -796,6 +797,9 @@ export class AstraDaemon {
       getGameWatch: () => this.gameWatch,
       getWorkspaceDir: () => this.getWorkspaceDir(),
       isLocked: () => this.isLocked() || this.screenLocked,
+      getMemoryStore: () => this.memoryStore,
+      getMemoryOs: () => this.syncConnectors.getMemoryOsIfUnlocked(),
+      getErasureReceiptStore: () => this.syncConnectors.getErasureReceiptStoreIfUnlocked(),
     });
     this.configRecovery = createConfigRecoveryHandlers({
       config: this.config,
@@ -1018,6 +1022,15 @@ export class AstraDaemon {
   }
   getMemoryStore(): MemoryStore | null {
     return this.memoryStore;
+  }
+  getMemoryOs() {
+    return this.syncConnectors.getMemoryOsIfUnlocked();
+  }
+  getErasureReceiptStore() {
+    return this.syncConnectors.getErasureReceiptStoreIfUnlocked();
+  }
+  getDreaming3Controller() {
+    return this.v5Handlers.dreaming3Pcc;
   }
   getStore(): HerStore | null {
     return this.store;
@@ -2496,10 +2509,15 @@ export class AstraDaemon {
       throw error;
     }
     this.memoryStore = memory;
+    await this.syncConnectors.bindMemoryStore(memory);
     this.memoryDreamer = new MemoryDreamer({
       memory,
       db: store,
       episodic: this.episodicGraph,
+      openLoops: () => this.openLoops,
+      memoryOs: () => this.syncConnectors.getMemoryOsIfUnlocked(),
+      dreaming3: () => this.v5Handlers.dreaming3Pcc.getDreaming3Manager(),
+      immutableEvaluatorGate: () => this.v5Handlers.dreaming3Pcc.getImmutableEvaluatorGate(),
     });
 
     // Which skills were imported, sealed: a note beside one that goes missing must not make
@@ -2945,7 +2963,10 @@ export class AstraDaemon {
       recall: this.recall,
       archive: this.archive,
       sleepTimeDistiller: this.evolutionSdft.createLocalSleepTimeDistiller(),
-      ...(this.openLoops ? { openLoops: this.openLoops } : {}),
+      openLoops: () => this.openLoops,
+      memoryOs: () => this.syncConnectors.getMemoryOsIfUnlocked(),
+      dreaming3: () => this.v5Handlers.dreaming3Pcc.getDreaming3Manager(),
+      immutableEvaluatorGate: () => this.v5Handlers.dreaming3Pcc.getImmutableEvaluatorGate(),
     });
     this.actions = new ActionLog(actionsFile(this.dataPath), undefined, store);
     await this.actions.load();
@@ -5281,6 +5302,7 @@ export class AstraDaemon {
     this.memoryDreamer = null;
     this.skillLoader = null;
     this.importedSkillRecord = null;
+    await this.syncConnectors.flushPendingMemoryOsSync().catch(() => undefined);
     this.syncConnectors.resetSyncHandles();
     this.vaultRagIndex = null;
     this.vaultRagRootsKey = "";
