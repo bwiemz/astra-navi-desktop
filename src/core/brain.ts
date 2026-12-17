@@ -245,6 +245,7 @@ import {
 import type { ProviderKind, ProviderLocality } from "./providers/types.ts";
 import type { QuarantinedReader } from "./quarantinedReader.ts";
 import {
+  APPROVAL_BUDGET_PAUSE_MESSAGE,
   CONVERSATION_SEQUENCE_SESSION,
   sanitizeVisualText,
   ToolSequenceGuard,
@@ -283,6 +284,7 @@ import type { RepairHint, RepairHintSink } from "./selfRepair/supervisor.ts";
 import { WorkflowRecorder } from "./workflowRecorder.ts";
 import { WorkflowRunner } from "./workflowRunner.ts";
 import {
+  APPROVAL_BUDGET_WRAP_UP_PROMPT,
   FOLDED_BRANCH_ECHO_SAFE_FALLBACK,
   isStreamingToolParamGuardError,
   resolveMaxAutoContinuations,
@@ -1631,6 +1633,7 @@ export class Brain {
   /** Phase v6.1 deterministic per-turn / per-episode approval escalation circuit breaker (3/turn, 6/episode). */
   private readonly approvalBudget = new ApprovalBudgetCircuitBreaker();
   private lastEmittedBudgetTripGen = 0;
+  private activeTurnApprovalBudgetPaused = false;
   /** Phase v5.2 Evidence-Anchored Stance Policy (evaluated by MUSE) & AI Chaperone guard. */
   private readonly evidenceStancePolicy = new EvidenceAnchoredStanceController();
   /** Phase v5.3 Track 1: 2-Tier Counterfactual World Model (Tier-1 CoW authoritative + Tier-2 DOM/A11y/MCP predictor). */
@@ -4099,6 +4102,7 @@ export class Brain {
     const traceBegan = Date.now();
     const meterBefore = this.deps.engine.meter();
     this.replyText = "";
+    this.activeTurnApprovalBudgetPaused = false;
     const isNonCorrectionEvent = message.event === true && message.correction !== true;
     this.currentTurnIsEvent = isNonCorrectionEvent;
     this.conformalEvaluatedInTurn = false;
@@ -5711,7 +5715,16 @@ export class Brain {
         },
         ...({
           beforeModelStep,
-          ...(budget ? { turnTimeBudget: budget } : {}),
+          turnTimeBudget: {
+            shouldWrapUp: () =>
+              budget?.shouldWrapUp() === true ||
+              this.activeTurnApprovalBudgetPaused ||
+              this.approvalBudget.isTripped(),
+            wrapUpPrompt: () =>
+              this.activeTurnApprovalBudgetPaused || this.approvalBudget.isTripped()
+                ? APPROVAL_BUDGET_WRAP_UP_PROMPT
+                : undefined,
+          },
           onPromptProgress: waiting.progress,
           ...(wantsConformalCapture ? { logprobs: true, topLogprobs: 10 } : {}),
           onStepTelemetry: (telemetry: ManagedLlamaStepTelemetry) => {
@@ -6184,7 +6197,7 @@ export class Brain {
           // that asks for no tool instead.
           const line = WRAP_UP_LINES[followUp.found];
           if (line !== undefined && !foldedCorrections.includes(line)) foldedCorrections.push(line);
-        } else if (followUp.correction && !signal.aborted) {
+        } else if (followUp.correction && !signal.aborted && !this.activeTurnApprovalBudgetPaused) {
           // Stopped while a hook was still deciding (a stop, or his edit now at the front of
           // the line): no correction of what he cut off is run after it.
           // Part of the same message: it runs under the message's task (so stopping the task
@@ -6254,6 +6267,19 @@ export class Brain {
         if (!this.replyHasText) {
           deps.emit({ type: "caution", message: effectiveMessageText.slice(0, 600) });
         }
+      }
+      // When the Phase v6.1 approval-escalation circuit breaker paused this turn and the active
+      // backend still emitted no visible text (e.g., local backends without runSharedToolLoop),
+      // surface a calm, truthful non-empty pause notice so the user never receives "".
+      if (
+        !signal.aborted &&
+        this.activeTurnApprovalBudgetPaused &&
+        !this.replyHasText &&
+        !hasVisibleNonStreamReturn
+      ) {
+        this.openReply();
+        this.moodStream.push(`${APPROVAL_BUDGET_PAUSE_MESSAGE}.`);
+        this.moodStream.flush();
       }
       // P4-1 (3): Bounded 1-shot empty-reply & `<folded_branch>` anti-echo recovery for normal
       // user turns (fixes empty outputs after thinking budget exhaustion, post-tool empty
@@ -6341,6 +6367,8 @@ export class Brain {
         );
       if (
         !budget?.isStopped() &&
+        !this.activeTurnApprovalBudgetPaused &&
+        !this.approvalBudget.isTripped() &&
         shouldAutoContinueStepLimitedTurn({
           aborted: signal.aborted,
           spoken: message.spoken,
@@ -6918,6 +6946,7 @@ export class Brain {
       this.currentTurnMessageText = "";
       this.currentTurnIsEvent = false;
       this.conformalEvaluatedInTurn = false;
+      this.activeTurnApprovalBudgetPaused = false;
       this.turnEphemeralToolOutputs.length = 0;
       this.turnProbeClient = null;
       if (this.moodStream.isHoldingForVerification() || this.moodStream.isSentenceGateArmed()) {
@@ -8257,9 +8286,11 @@ export class Brain {
           this.lastEmittedBudgetTripGen = snapshot.tripGeneration;
           deps.emit({ type: "approval-budget-paused", summary: snapshot });
         }
-        // Automatically halt the active agent turn loop fail-closed.
+        // Halt further tool execution fail-closed WITHOUT aborting the outer turn:
+        // permissions.ts refuses 100% of subsequent tool calls while approvalBudget.isTripped(),
+        // and flagging the turn paused triggers one tool-free calm wrap-up reply (never "").
         if (this.isBeingWritten(turnStop)) {
-          this.abort?.abort();
+          this.activeTurnApprovalBudgetPaused = true;
         }
       },
       ran: (toolName) => {

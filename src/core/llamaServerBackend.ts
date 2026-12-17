@@ -3406,7 +3406,12 @@ class ManagedLlamaChatSession implements ChatSessionLike {
         maxTokens: options.maxTokens,
         signal: options.signal,
         ...(options.turnTimeBudget
-          ? { shouldWrapUp: () => options.turnTimeBudget?.shouldWrapUp() === true }
+          ? {
+              shouldWrapUp: () => options.turnTimeBudget?.shouldWrapUp() === true,
+              ...(options.turnTimeBudget.wrapUpPrompt
+                ? { wrapUpPrompt: () => options.turnTimeBudget?.wrapUpPrompt?.() }
+                : {}),
+            }
           : {}),
         onTextChunk: options.onTextChunk,
         modelResponseParts,

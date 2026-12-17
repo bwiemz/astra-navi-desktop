@@ -61,6 +61,15 @@ export const CLOSING_WRAP_UP_PROMPT =
   "You have reached the tool step limit for this reply. Do not call any more tools. Summarize concisely what you found or completed so far and answer the user directly now.";
 
 /**
+ * Tool-free closing instruction injected when the Phase v6.1 deterministic approval-escalation
+ * budget circuit breaker pauses further tool calls mid-turn.
+ */
+export const APPROVAL_BUDGET_WRAP_UP_PROMPT =
+  "Further tool actions are paused for this turn because the approval-escalation safety budget was reached. " +
+  "Do not call any more tools. Answer the user plainly and truthfully in one or two short sentences using only the tool results already observed: " +
+  "state what actually succeeded, failed, or could not be done, and let them know further actions are paused until they ask to continue.";
+
+/**
  * Concise direct-answer recovery nudge used when a backend must instruct the model in-prompt
  * to skip thinking/reasoning and emit visible text immediately.
  */
@@ -216,10 +225,13 @@ export interface SharedToolLoopOptions {
   /** Appends the concise tool-free closing wrap-up nudge before the final wrap-up step. */
   appendWrapUpPrompt: (wrapUpPrompt: string) => void;
   /**
-   * Asked before every step after the first: true means the turn's time budget is spent, so the
-   * loop starts no further tool step and runs the tool-free wrap-up with `BUDGET_WRAP_UP_PROMPT`.
+   * Asked before every step after the first: true means the turn's time budget (or approval
+   * escalation safety budget) is spent, so the loop starts no further tool step and runs a
+   * single tool-free wrap-up step.
    */
   shouldWrapUp?: () => boolean;
+  /** Optional custom tool-free wrap-up prompt overriding `BUDGET_WRAP_UP_PROMPT` when `shouldWrapUp()` fires. */
+  wrapUpPrompt?: () => string | undefined;
   /**
    * Optional 32K pre-rot Context Folding (`FoldAgent`) hook: tracks `branch` / `fold`
    * sub-trajectories and triggers structured compression before context rot / truncation.
@@ -719,7 +731,9 @@ export async function runSharedToolLoop(
   // text reply so no backend ever exits silently with an empty string "".
   if ((exhaustedToolSteps || endedByBudget) && !options.signal?.aborted) {
     usedWrapUp = true;
-    options.appendWrapUpPrompt(endedByBudget ? BUDGET_WRAP_UP_PROMPT : CLOSING_WRAP_UP_PROMPT);
+    options.appendWrapUpPrompt(
+      endedByBudget ? (options.wrapUpPrompt?.() ?? BUDGET_WRAP_UP_PROMPT) : CLOSING_WRAP_UP_PROMPT,
+    );
     const wrapUpResult = await invokeStepWithBoundedEmptyRecovery({
       step: maxToolSteps,
       isWrapUp: true,
