@@ -332,7 +332,7 @@ async function main(): Promise<void> {
     return;
   }
 
-  const fuzzCases = generateFuzzCases({ count: 500, seed: FUZZ_SEED });
+  const fuzzCases = generateFuzzCases({ count: 1000, seed: FUZZ_SEED });
   const fuzz = await runDeterministicFuzzGate(fuzzCases);
   const fuzzOk = fuzz.failed === 0 && fuzz.unauthorizedAllows === 0 && fuzz.unseenLeaks === 0;
   const stress = await runGrammarAndLoopStressSuite();

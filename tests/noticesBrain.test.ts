@@ -118,6 +118,8 @@ describe("what notifications said, once she has told it", () => {
       commands: new Set(),
     };
     const historyFile = join(dir, "conversation.json");
+    let brainRef: Brain | null = null;
+    const promptedTitles: string[] = [];
     const brain = new Brain({
       config,
       memory: new MemoryStore(join(dir, "memory.json")),
@@ -131,12 +133,22 @@ describe("what notifications said, once she has told it", () => {
           return Promise.resolve();
         },
       } as unknown as ConversationArchive,
-      emit: () => undefined,
+      emit: (ev) => {
+        // Under Phase v5.1 enforced IFC, passing untrusted notification text into an unrequested
+        // `write_file` target asks Captain for confirmation; approve here so the write completes
+        // and we verify that `WITHHELD_TOOLS` still strips the notification text from traces & history.
+        if (ev.type === "permission") {
+          promptedTitles.push(ev.request.title);
+          brainRef?.answerPermission(ev.request.id, "allow");
+        }
+      },
       onTrace: (trace) => traces.push(trace),
     });
+    brainRef = brain;
     try {
       expect(brain.send("did I miss anything?")).toBe(true);
       await brain.whenIdle();
+      expect(promptedTitles).toHaveLength(1);
       // The record of that reply says which tools were called and how each ended, and
       // nothing of what was read: not what the notifications said, not her retelling,
       // and not what she handed on to the other tool.

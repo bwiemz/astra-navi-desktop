@@ -53,9 +53,28 @@ import { OPEN_LOOPS_SEALED_FILE } from "./openLoops.ts";
 import { MISSION_LEASE_FILENAME } from "./missionLease.ts";
 import { PROACTIVE_RULES_SEALED_FILE } from "./proactiveTuning.ts";
 import { PROJECT_WATCH_LEDGER_SEALED_FILE } from "./projectWatchLedger.ts";
+import { CRASH_HEALTH_SEALED_FILE } from "./crashReport.ts";
+import { ERASURE_RECEIPTS_SEALED_FILE } from "./erasureCascade.ts";
+import { INTERRUPTION_LOG_SEALED_FILE } from "./interruptionTelemetry.ts";
+import { MEMORY_OS_SEALED_FILE } from "./memoryOs.ts";
+import {
+  ANLIFE_EXTENSION,
+  ANLIFE_SCHEMA_VERSION,
+  exportAnlifeBundle,
+  importAnlifeBundle,
+  verifyAnlifeBundle,
+  type AnlifeExportSummary,
+  type AnlifeImportSummary,
+  type AnlifeVerifyResult,
+} from "./anlifeBundle.ts";
+import {
+  DREAMING3_ADAPTERS_DIR_NAME,
+  DREAMING3_COMPARTMENTS_SEALED_FILE,
+} from "./dreaming3Compartments.ts";
 import { SDFT_ADAPTERS_DIR_NAME } from "./sdftEpochManager.ts";
 import { UPDATE_FLOOR_SEALED_FILE } from "./signedRuntimeManifest.ts";
 import { STORIES_SEALED_FILE } from "./storiesStore.ts";
+import { UPDATER_STATE_SEALED_FILE } from "./signedUpdater.ts";
 import { WASM_PLUGIN_KV_FILE_PATTERN } from "./wasmPluginKv.ts";
 import {
   WASM_CAPABILITY_LOCKFILE_SEALED_FILE,
@@ -91,6 +110,16 @@ import {
 } from "./snapshotVault.ts";
 
 export type { ProfileBackupSummary, ProfileRestoreResult };
+export {
+  ANLIFE_EXTENSION,
+  ANLIFE_SCHEMA_VERSION,
+  exportAnlifeBundle,
+  importAnlifeBundle,
+  verifyAnlifeBundle,
+  type AnlifeExportSummary,
+  type AnlifeImportSummary,
+  type AnlifeVerifyResult,
+};
 
 export const PROFILE_BACKUP_MAGIC = "ASTRANAVI_PROFILE_V1";
 export const PROFILE_BACKUP_ENC_MAGIC = "ASTRANAVI_PROFILE_ENC_V1";
@@ -166,6 +195,7 @@ export const PROFILE_STATE_NAME_PATTERNS: readonly RegExp[] = [
   new RegExp(`^${WASM_CAPABILITY_LOCKFILE_SEALED_FILE.replaceAll(".", "\\.")}$`),
   // The shared stories he saved (C1); by pattern, as the named list is held at 36 entries.
   new RegExp(`^${STORIES_SEALED_FILE.replaceAll(".", "\\.")}$`),
+  new RegExp(`^${MEMORY_OS_SEALED_FILE.replaceAll(".", "\\.")}$`),
 ];
 /** True for a name `PROFILE_STATE_NAME_PATTERNS` takes. */
 export function isPatternStateFile(name: string): boolean {
@@ -293,8 +323,14 @@ const KEPT_ACROSS_RESTORE: ReadonlySet<string> = new Set([
   "sdft-epochs.enc",
   "sdft-signing-key.enc",
   SDFT_ADAPTERS_DIR_NAME,
+  DREAMING3_COMPARTMENTS_SEALED_FILE,
+  DREAMING3_ADAPTERS_DIR_NAME,
   "skill-evolution-ledger.enc",
   "skill-evolution-signing-key.enc",
+  UPDATER_STATE_SEALED_FILE,
+  CRASH_HEALTH_SEALED_FILE,
+  INTERRUPTION_LOG_SEALED_FILE,
+  ERASURE_RECEIPTS_SEALED_FILE,
 ]);
 /**
  * The same, for files named after what they hold: each recorded workflow

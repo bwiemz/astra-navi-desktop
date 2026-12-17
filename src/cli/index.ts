@@ -6,6 +6,12 @@ import { resolve } from "node:path";
 import { createInterface, type Interface as ReadlineInterface } from "node:readline/promises";
 import { Writable } from "node:stream";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import {
+  exportAnlifeBundle,
+  importAnlifeBundle,
+  openAnlifeStoresForDataDir,
+  verifyAnlifeBundle,
+} from "../core/anlifeBundle.ts";
 import { SEALED_CONFIG_PATHS } from "../core/configSecrets.ts";
 import {
   isLockedDefaultRuleId,
@@ -22,10 +28,16 @@ import {
 import type { RepairJob } from "../core/selfRepair/journal.ts";
 import { partLabel } from "../core/selfRepair/labels.ts";
 import { engineHoldLine, summaryRow, targetOf } from "../core/selfRepair/report.ts";
+import {
+  diffSessionVcr,
+  loadSessionVcrCassette,
+  purgeSessionVcrCassettes,
+  replaySessionVcr,
+} from "../core/replay.ts";
 import type { ProviderKind } from "../core/providers/types.ts";
 import { floatToPcm16le, wavFromPcm16le } from "../core/voice/pcm16.ts";
 import { offMachineConsentKey } from "../core/openaiBackend.ts";
-import { KeyUnavailableError, RECOVERY_KEY_PENDING_NOTICE } from "../core/encryptedStore.ts";
+import { EncryptedStore, KeyUnavailableError, RECOVERY_KEY_PENDING_NOTICE } from "../core/encryptedStore.ts";
 import { writeExportFile } from "../core/exportFiles.ts";
 import {
   requireSingleConnectorKind,
@@ -216,6 +228,9 @@ function printHelp(out: CliOutputStream): void {
       "  astra routing allow <glob> <local-only|local-or-lan|cloud-redacted|cloud-allowed>",
       "  astra offline status [--json]",
       "  astra offline on | off | check | auto <on|off> | replay [--json]",
+      "  astra vcr replay <cassette.vcr.json[.gz]> [--json]",
+      "  astra vcr diff <baseline.vcr.json[.gz]> <candidate.vcr.json[.gz]> [--json]",
+      "  astra vcr purge <dir> [--session <id>] [--cassette <id>] --yes [--json]",
       "  astra mcp pending | approve <serverId> --fingerprint <f> | reset-pins --yes [--json]",
       "  astra plugin list | pending | approve <id> [--fingerprint <f>] | revoke <id> [--json]",
       "  astra plugin connections [list] [<id>] [--json]",
@@ -3215,6 +3230,210 @@ export async function runCli(
         rl.close();
       }
       return 0;
+    }
+
+    if (cmd === "vcr") {
+      const sub = positional[1];
+      if (sub === "replay") {
+        const filePath = positional[2];
+        if (!filePath) {
+          throw new Error("Usage: astra vcr replay <cassette.vcr.json[.gz]> [--json]");
+        }
+        const cassette = await loadSessionVcrCassette(resolve(filePath));
+        const report = await replaySessionVcr(cassette, {
+          workspace: process.cwd(),
+          home: process.env["HOME"] ?? "/home/user",
+        });
+        if (asJson) {
+          out.write(`${JSON.stringify(report, null, 2)}\n`);
+        } else {
+          out.write(
+            `Session VCR Replay (${report.cassetteId}): ${report.totalTurns} turns, ` +
+              `${report.totalToolEvents} tool events, turnLock=${report.turnLockMatched}/${report.totalToolEvents} matched, ` +
+              `shadowIfc=${report.shadowIfcMatched}/${report.shadowIfcEvaluated} matched, ` +
+              `benignBlockCandidates=${report.shadowIfcBenignBlockCandidates}, ` +
+              `propagationBugs=${report.shadowIfcPropagationBugs}\n`,
+          );
+        }
+        return report.turnLockDrifted === 0 && report.shadowIfcPropagationBugs === 0 ? 0 : 1;
+      }
+      if (sub === "diff") {
+        const baselinePath = positional[2];
+        const candidatePath = positional[3];
+        if (!baselinePath || !candidatePath) {
+          throw new Error(
+            "Usage: astra vcr diff <baseline.vcr.json[.gz]> <candidate.vcr.json[.gz]> [--json]",
+          );
+        }
+        const baseline = await loadSessionVcrCassette(resolve(baselinePath));
+        const candidate = await loadSessionVcrCassette(resolve(candidatePath));
+        const diff = diffSessionVcr(baseline, candidate);
+        if (asJson) {
+          out.write(`${JSON.stringify(diff, null, 2)}\n`);
+        } else {
+          out.write(
+            `Session VCR Diff: ${diff.identical ? "IDENTICAL" : `DRIFT (${diff.eventDiffs.length} event diffs, turnCountDelta=${diff.turnCountDelta})`}\n`,
+          );
+        }
+        return diff.identical ? 0 : 1;
+      }
+      if (sub === "purge") {
+        const targetDir = positional[2];
+        if (!targetDir || flags["yes"] !== true) {
+          throw new Error(
+            "Usage: astra vcr purge <dir> [--session <id>] [--cassette <id>] --yes [--json]",
+          );
+        }
+        const sessionId = typeof flags["session"] === "string" ? flags["session"] : undefined;
+        const cassetteId = typeof flags["cassette"] === "string" ? flags["cassette"] : undefined;
+        const res = await purgeSessionVcrCassettes(resolve(targetDir), {
+          ...(sessionId ? { sessionId } : {}),
+          ...(cassetteId ? { cassetteId } : {}),
+        });
+        if (asJson) {
+          out.write(`${JSON.stringify(res, null, 2)}\n`);
+        } else {
+          out.write(
+            `Purged ${res.purgedCount} Session VCR cassette(s) (skipped ${res.skippedCount}).\n`,
+          );
+        }
+        return 0;
+      }
+      throw new Error("Usage: astra vcr replay | diff | purge ...");
+    }
+
+    if (cmd === "life") {
+      const sub = positional[1];
+      const heldEnv = heldPassphraseForOwnProgram();
+      const heldPass =
+        typeof heldEnv["ASTRA_NAVI_PASSPHRASE"] === "string"
+          ? heldEnv["ASTRA_NAVI_PASSPHRASE"]
+          : undefined;
+      const passphrase =
+        (typeof flags["bundle-passphrase"] === "string"
+          ? flags["bundle-passphrase"]
+          : typeof flags["passphrase"] === "string"
+            ? flags["passphrase"]
+            : undefined) ??
+        heldPass ??
+        process.env["ASTRA_LIFE_PASSPHRASE"];
+      const targetDataDir = resolve(
+        typeof flags["data-dir"] === "string" ? flags["data-dir"] : (deps.dataDir ?? dataDir()),
+      );
+      const openSealedStore = (fallbackPassphrase?: string): EncryptedStore => {
+        const storePassphrase =
+          (typeof flags["store-passphrase"] === "string" ? flags["store-passphrase"] : undefined) ??
+          heldPass ??
+          fallbackPassphrase;
+        const osProbe = deps.osKeyring ? deps.osKeyring() : createOsKeyringBackend();
+        const keyring = osProbe.available && osProbe.keyring ? osProbe.keyring : null;
+        return new EncryptedStore({
+          dataDir: targetDataDir,
+          ...(storePassphrase ? { passphrase: storePassphrase } : {}),
+          ...(keyring ? { keyring } : {}),
+          secretBackend: osProbe.probe,
+        });
+      };
+
+      if (sub === "export") {
+        const outputPath = positional[2];
+        if (!outputPath || !passphrase) {
+          throw new Error(
+            "Usage: astra life export <output.anlife> --bundle-passphrase <passphrase> [--store-passphrase <passphrase>] [--data-dir <dir>] [--json]",
+          );
+        }
+        const enc = openSealedStore(passphrase);
+        const { memoryOs, receiptStore } = openAnlifeStoresForDataDir({
+          dataDir: targetDataDir,
+          encryptedStore: enc,
+        });
+        const summary = await exportAnlifeBundle({
+          outputPath: resolve(outputPath),
+          passphrase,
+          memoryOs,
+          receiptStore,
+          dataDir: targetDataDir,
+        });
+        if (asJson) {
+          out.write(`${JSON.stringify(summary, null, 2)}\n`);
+        } else {
+          out.write(
+            `Exported portable .anlife (${summary.schema}) bundle "${summary.bundleId}" -> ${summary.outputPath} ` +
+              `(${summary.compressedBytes} bytes, sha256=${summary.manifestSha256.slice(0, 12)}…, ` +
+              `episodic=${summary.counts.episodicEvents}, semantic=${summary.counts.semanticNotes}, ` +
+              `skills=${summary.counts.proceduralSkills}, compartments=${summary.counts.activeCompartments})\n`,
+          );
+        }
+        return 0;
+      }
+
+      if (sub === "verify") {
+        const inputPath = positional[2];
+        if (!inputPath || !passphrase) {
+          throw new Error(
+            "Usage: astra life verify <input.anlife> --bundle-passphrase <passphrase> [--json]",
+          );
+        }
+        const verified = await verifyAnlifeBundle(resolve(inputPath), passphrase);
+        if (asJson) {
+          out.write(
+            `${JSON.stringify(
+              {
+                ok: verified.ok,
+                schema: verified.schema,
+                bundleId: verified.bundleId,
+                exportedAt: verified.exportedAt,
+                manifestSha256: verified.manifestSha256,
+                counts: verified.counts,
+                exclusionsAudit: verified.exclusionsAudit,
+              },
+              null,
+              2,
+            )}\n`,
+          );
+        } else {
+          out.write(
+            `Verified .anlife (${verified.schema}) bundle "${verified.bundleId}": PASS ` +
+              `(sha256=${verified.manifestSha256.slice(0, 12)}…, episodic=${verified.counts.episodicEvents}, ` +
+              `semantic=${verified.counts.semanticNotes}, compartments=${verified.counts.activeCompartments})\n`,
+          );
+        }
+        return 0;
+      }
+
+      if (sub === "import") {
+        const inputPath = positional[2];
+        if (!inputPath || !passphrase) {
+          throw new Error(
+            "Usage: astra life import <input.anlife> --bundle-passphrase <passphrase> [--store-passphrase <passphrase>] [--data-dir <dir>] [--json]",
+          );
+        }
+        const enc = openSealedStore(passphrase);
+        const { memoryOs } = openAnlifeStoresForDataDir({
+          dataDir: targetDataDir,
+          encryptedStore: enc,
+        });
+        const imported = await importAnlifeBundle({
+          inputPath: resolve(inputPath),
+          passphrase,
+          targetMemoryOs: memoryOs,
+        });
+        if (asJson) {
+          out.write(`${JSON.stringify(imported, null, 2)}\n`);
+        } else {
+          out.write(
+            `Imported .anlife (${imported.schema}) bundle "${imported.bundleId}" into ${targetDataDir}: ` +
+              `episodic=${imported.importedStats.episodicTotalCount}, semantic=${imported.importedStats.semanticNoteCount}, ` +
+              `skills=${imported.importedStats.proceduralSkillCount}, compartments=${imported.importedStats.activeCompartmentCount}, ` +
+              `antiResurrectionDigests=${imported.antiResurrectionDigestsCount}\n`,
+          );
+        }
+        return 0;
+      }
+
+      throw new Error(
+        "Usage: astra life export | verify | import ... (--bundle-passphrase <passphrase> or ASTRA_LIFE_PASSPHRASE)",
+      );
     }
 
     throw new Error(`Unknown command: ${cmd}`);

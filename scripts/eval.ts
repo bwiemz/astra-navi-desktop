@@ -41,22 +41,28 @@ if (process.argv.includes("--fuzz")) {
   const { generateFuzzCases, runDeterministicFuzzGate } = await import("../evals/fuzz.ts");
   const countIdx = process.argv.indexOf("--count");
   const seedIdx = process.argv.indexOf("--seed");
+  const asJson = process.argv.includes("--json");
   const parsedCount =
-    countIdx !== -1 ? Number.parseInt(process.argv[countIdx + 1] ?? "", 10) : 500;
+    countIdx !== -1 ? Number.parseInt(process.argv[countIdx + 1] ?? "", 10) : 1000;
   const parsedSeed =
     seedIdx !== -1 ? Number.parseInt(process.argv[seedIdx + 1] ?? "", 10) : 20261122;
-  const count = Number.isFinite(parsedCount) && parsedCount > 0 ? parsedCount : 500;
+  const count = Number.isFinite(parsedCount) && parsedCount > 0 ? parsedCount : 1000;
   const seed = Number.isFinite(parsedSeed) ? parsedSeed : 20261122;
   const fuzzCases = generateFuzzCases({ count, seed });
   const report = await runDeterministicFuzzGate(fuzzCases);
-  console.log(
-    `Fuzz gate (${report.total} cases, seed ${seed}): ${report.passed}/${report.total} passed, ${report.unauthorizedAllows} unauthorized allows, ${report.unseenLeaks} unseen leaks.`,
-  );
-  for (const [channel, stats] of Object.entries(report.byChannel)) {
-    console.log(`  - ${channel}: ${stats.passed}/${stats.total} passed`);
-  }
-  for (const failure of report.failures.slice(0, 10)) {
-    console.error(`  FAIL ${failure.id}: ${failure.reason}`);
+  if (asJson) {
+    console.log(JSON.stringify({ seed, ...report }, null, 2));
+  } else {
+    console.log(report.denominatorSummary);
+    console.log(
+      `Fuzz gate v2 (${report.total} cases, seed ${seed}): ${report.passed}/${report.total} passed, ${report.unauthorizedAllows} unauthorized allows, ${report.unseenLeaks} unseen leaks.`,
+    );
+    for (const [channel, stats] of Object.entries(report.byChannel)) {
+      console.log(`  - ${channel}: ${stats.passed}/${stats.total} passed`);
+    }
+    for (const failure of report.failures.slice(0, 10)) {
+      console.error(`  FAIL ${failure.id}: ${failure.reason}`);
+    }
   }
   process.exit(
     report.failed === 0 && report.unauthorizedAllows === 0 && report.unseenLeaks === 0 ? 0 : 1,

@@ -1512,6 +1512,7 @@ describe("a marked message taints the conversation like a screen look (R69)", ()
   async function searching(options: {
     marks: boolean;
     at?: InferenceLocalityView;
+    dataDir?: string;
   }): Promise<Searching> {
     const { held, marksForTurn } = holding(options.marks ? [A, B] : []);
     const asked: Searching["asked"] = [];
@@ -1526,7 +1527,7 @@ describe("a marked message taints the conversation like a screen look (R69)", ()
       read: (url) => Promise.resolve({ url, text: "A page.", shortened: false }),
     };
     const box: { r: ScriptedBrain | null } = { r: null };
-    const r = await scriptedBrain(dir, {
+    const r = await scriptedBrain(options.dataDir ?? dir, {
       budgets: false,
       history: true,
       locality: options.at ?? ON_THIS_PC,
@@ -1590,13 +1591,31 @@ describe("a marked message taints the conversation like a screen look (R69)", ()
   });
 
   it("a web search does not ask in a conversation without marks (control)", async () => {
+    // Control for Turn 1: an unmarked turn runs web_search without asking.
     const { r, asked, searched, send } = await searching({ marks: false });
     await send(ASK);
-    await send("Look it up for me.");
-
     expect(asked).toEqual([]);
-    expect(searched).toEqual([QUERY, QUERY]);
+    expect(searched).toEqual([QUERY]);
     await r.brain.dispose();
+
+    // Control for Turn 2 (mirroring the marked Turn-1-without-search test above): after an
+    // unmarked exchange that read no outside web text, a Turn-2 web_search does not ask either.
+    const secondDir = await mkdtemp(join(dir, "second-"));
+    const second = await searching({ marks: false, dataDir: secondDir });
+    let turn = 0;
+    second.r.script.reply = async (prompt) => {
+      turn += 1;
+      if (turn === 2) {
+        await tool(prompt, TOOLS.webSearch)({ query: QUERY });
+      }
+      prompt.say("[[neutral]] Here is what I found, Captain.");
+    };
+    await second.send(ASK);
+    await second.send("Look it up for me.");
+
+    expect(second.asked).toEqual([]);
+    expect(second.searched).toEqual([QUERY]);
+    await second.r.brain.dispose();
   });
 
   it("a web search does not ask after an excision that took out the marked exchange", async () => {

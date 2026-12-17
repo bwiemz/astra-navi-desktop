@@ -15,6 +15,36 @@ import { withoutSecrets } from "./secrets.ts";
 
 export type EpistemicDomain = "follow_through" | "cascade" | "attention_arbiter";
 
+/**
+ * Phase v5.3 Proactive Interruption Policy Mode.
+ *
+ * Honest research grounding: Astra's proactive interruption controller is Astra's own
+ * interpretable contextual engineering design calibrated strictly on owner telemetry logs
+ * (`interruption-log.enc`), defaulting to `"v4_heuristic_fallback"` unless the learned
+ * controller strictly outperforms the v4 heuristic on BOTH held-out net utility AND
+ * false-interruption rate.
+ */
+export type InterruptionPolicyMode = "v4_heuristic_fallback" | "calibrated_contextual_v53";
+
+export interface ContextualInterruptionPolicyEvaluator {
+  readonly policyMode: InterruptionPolicyMode;
+  evaluateForAttentionArbiter(input: {
+    triggerCategory: string;
+    foregroundAppCategory: string;
+    attentionState: "deep_focus" | "gaming" | "conversational" | "idle_at_desk" | "away_from_desk";
+    gameModeActive: boolean;
+    timeSinceLastInterruptionMs: number;
+    urgencyScore: number;
+  }): {
+    policyMode: InterruptionPolicyMode;
+    shouldDefer: boolean;
+    predictedNetUtility: number;
+    predictedFalseInterruptionProb: number;
+    hardBoundActive: boolean;
+    rationale: string;
+  };
+}
+
 export interface PolicyCandidate {
   id: string;
   action: string;
@@ -158,5 +188,36 @@ export function buildEpistemicDecisionRecord(input: {
       ? { hardBoundReason: withoutSecrets(input.hardBoundReason).slice(0, 200) }
       : {}),
     rationale: withoutSecrets(input.rationale).slice(0, 280),
+  };
+}
+
+export interface EpistemicReactionFeedback {
+  epistemicDecisionId: string;
+  reaction: "engaged" | "dismissed" | "silenced" | "cancelled" | "ignored";
+  reactionLatencyMs: number | null;
+  observedNetUtility: number;
+  expectedFreeEnergy: number;
+  predictionError: number;
+}
+
+/**
+ * Computes a bounded prediction-error signal linking an `EpistemicDecisionRecord`
+ * to an observed owner interruption reaction for offline `v5.3` controller evaluation.
+ */
+export function buildEpistemicReactionFeedback(input: {
+  record: Pick<EpistemicDecisionRecord, "id" | "expectedFreeEnergy">;
+  reaction: EpistemicReactionFeedback["reaction"];
+  reactionLatencyMs: number | null;
+  observedNetUtility: number;
+}): EpistemicReactionFeedback {
+  const expectedUtility = Number((-input.record.expectedFreeEnergy).toFixed(4));
+  const predictionError = Number((input.observedNetUtility - expectedUtility).toFixed(4));
+  return {
+    epistemicDecisionId: input.record.id,
+    reaction: input.reaction,
+    reactionLatencyMs: input.reactionLatencyMs,
+    observedNetUtility: Number(input.observedNetUtility.toFixed(4)),
+    expectedFreeEnergy: input.record.expectedFreeEnergy,
+    predictionError,
   };
 }

@@ -3,6 +3,11 @@ import { createReadStream, existsSync, readdirSync, statSync } from "node:fs";
 import { stat } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { z } from "zod";
+import {
+  auditRollingModelCatalog,
+  type AllowedSpdxLicense,
+  type CatalogPinAuditReport,
+} from "./catalogPinning.ts";
 
 /**
  * The open-weight language models the assistant can think with. All are Apache-2.0
@@ -1436,6 +1441,12 @@ export interface RollingModelEntry {
   tier: BrainModel["id"];
   family: string;
   releaseTag: string;
+  /** Exact 40-hex lowercase upstream Hugging Face repository commit SHA verified in CI. */
+  upstreamRevision: string;
+  /** Verified SPDX license identifier (`Apache-2.0`/`MIT`/`BSD-3-Clause` for defaults; `NVIDIA-Open-Model-License` strictly opt-in BYO). */
+  spdxLicense: AllowedSpdxLicense;
+  /** True only for non-default opt-in BYO entries (required for `NVIDIA-Open-Model-License`). */
+  optInByo?: boolean;
   recommended: boolean;
   benchmarkStatus: "verified" | "pending_gpu";
   model: BrainModel;
@@ -1444,9 +1455,10 @@ export interface RollingModelEntry {
 }
 
 /**
- * Curated rolling catalog of Apache-2.0 open-weight GGUF releases (4B, 9B, 27B,
- * 30B-A3B MoE, 72B, 120B-A16B MoE) so users get one-click vetted presets alongside
- * empirical benchmark telemetry from `evals/results/BENCHMARKS.md`.
+ * Curated rolling catalog of Apache-2.0 / MIT open-weight GGUF releases (4B, 9B, 27B,
+ * 30B-A3B MoE, 35B-A3B MoE, 122B-A10B MoE, Gemma 4, GLM-4.7-Flash) so users get one-click
+ * vetted presets pinned to exact upstream commit SHAs and SPDX licenses alongside empirical
+ * benchmark telemetry from `evals/results/BENCHMARKS.md`.
  */
 export const ROLLING_MODEL_CATALOG: readonly RollingModelEntry[] = [
   {
@@ -1454,6 +1466,8 @@ export const ROLLING_MODEL_CATALOG: readonly RollingModelEntry[] = [
     tier: "small",
     family: "Qwen3.5",
     releaseTag: "2026.11",
+    upstreamRevision: "e87f176479d0855a907a41277aca2f8ee7a09523",
+    spdxLicense: "Apache-2.0",
     recommended: true,
     benchmarkStatus: "verified",
     model: BRAIN_MODELS.small,
@@ -1478,6 +1492,8 @@ export const ROLLING_MODEL_CATALOG: readonly RollingModelEntry[] = [
     tier: "standard",
     family: "Qwen3.5",
     releaseTag: "2026.11",
+    upstreamRevision: "3885219b6810b007914f3a7950a8d1b469d598a5",
+    spdxLicense: "Apache-2.0",
     recommended: true,
     benchmarkStatus: "verified",
     model: BRAIN_MODELS.standard,
@@ -1502,6 +1518,8 @@ export const ROLLING_MODEL_CATALOG: readonly RollingModelEntry[] = [
     tier: "large",
     family: "Qwen3.8",
     releaseTag: "2026.11",
+    upstreamRevision: "4af51b3542f775b0a8e4b310bfb3f17e01c306c9",
+    spdxLicense: "Apache-2.0",
     recommended: true,
     benchmarkStatus: "verified",
     model: BRAIN_MODELS.large,
@@ -1527,6 +1545,8 @@ export const ROLLING_MODEL_CATALOG: readonly RollingModelEntry[] = [
     tier: "large",
     family: "Qwen3-MoE",
     releaseTag: "2026.11",
+    upstreamRevision: "d5b1d57bd0b504ac62ae6c725904e96ef228dc74",
+    spdxLicense: "Apache-2.0",
     recommended: false,
     benchmarkStatus: "verified",
     model: {
@@ -1564,6 +1584,8 @@ export const ROLLING_MODEL_CATALOG: readonly RollingModelEntry[] = [
     tier: "large",
     family: "Qwen3.5-MoE",
     releaseTag: "2026.11",
+    upstreamRevision: "bc014a17be43adabd7066b7a86075ff935c6a4e2",
+    spdxLicense: "Apache-2.0",
     recommended: false,
     benchmarkStatus: "verified",
     model: MOE_WORKSTATION_MODELS.largeMoe,
@@ -1589,6 +1611,8 @@ export const ROLLING_MODEL_CATALOG: readonly RollingModelEntry[] = [
     tier: "xl",
     family: "Qwen3.5-MoE",
     releaseTag: "2026.11",
+    upstreamRevision: "51eab4d59d53f573fb9206cb3ce613f1d0aa392b",
+    spdxLicense: "Apache-2.0",
     recommended: false,
     benchmarkStatus: "pending_gpu",
     model: MOE_WORKSTATION_MODELS.xlMoe,
@@ -1599,6 +1623,8 @@ export const ROLLING_MODEL_CATALOG: readonly RollingModelEntry[] = [
     tier: "standard",
     family: "Gemma4",
     releaseTag: "2026.11",
+    upstreamRevision: "fc034cfff751157913579611efad8462ac1be606",
+    spdxLicense: "Apache-2.0",
     recommended: false,
     benchmarkStatus: "verified",
     model: {
@@ -1653,6 +1679,8 @@ export const ROLLING_MODEL_CATALOG: readonly RollingModelEntry[] = [
     tier: "large",
     family: "Gemma4-MoE",
     releaseTag: "2026.11",
+    upstreamRevision: "c099eb48e663fd284577b04978a94ffccb261841",
+    spdxLicense: "Apache-2.0",
     recommended: false,
     benchmarkStatus: "pending_gpu",
     model: {
@@ -1693,6 +1721,8 @@ export const ROLLING_MODEL_CATALOG: readonly RollingModelEntry[] = [
     tier: "large",
     family: "Gemma4",
     releaseTag: "2026.11",
+    upstreamRevision: "c1ac76e99d5513b141e8adde7288b85c3f9c32ec",
+    spdxLicense: "Apache-2.0",
     recommended: false,
     benchmarkStatus: "pending_gpu",
     model: {
@@ -1732,6 +1762,8 @@ export const ROLLING_MODEL_CATALOG: readonly RollingModelEntry[] = [
     tier: "large",
     family: "Qwen3.6-MoE",
     releaseTag: "2026.11",
+    upstreamRevision: "5bc3e238d916f48a861bac2f8a1990a0e9b7e98d",
+    spdxLicense: "Apache-2.0",
     recommended: false,
     benchmarkStatus: "verified",
     model: {
@@ -1788,6 +1820,8 @@ export const ROLLING_MODEL_CATALOG: readonly RollingModelEntry[] = [
     tier: "large",
     family: "GLM-4.7",
     releaseTag: "2026.11",
+    upstreamRevision: "0d32489ecb9db6d2a4fc93bd27ef01519f95474d",
+    spdxLicense: "MIT",
     recommended: false,
     benchmarkStatus: "pending_gpu",
     model: {
@@ -1818,6 +1852,11 @@ export const ROLLING_MODEL_CATALOG: readonly RollingModelEntry[] = [
     notes: "MIT-licensed 24–32 GB VRAM (or 12 GB + MoE CPU offload) 30B-A3B MLA MoE preset with native MTP head weights; preserves thinking across tool turns.",
   },
 ];
+
+/** Audits every `ROLLING_MODEL_CATALOG` entry for 40-hex commit SHA pins and allowed SPDX licenses. */
+export function auditModelCatalogPins(): CatalogPinAuditReport {
+  return auditRollingModelCatalog(ROLLING_MODEL_CATALOG);
+}
 
 export function getVettedPresets(): RollingModelEntry[] {
   return ROLLING_MODEL_CATALOG.filter((entry) => entry.benchmarkStatus === "verified");

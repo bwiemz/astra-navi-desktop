@@ -55,6 +55,13 @@ import {
   outcomePromptDirective,
 } from "./characterState.ts";
 import {
+  classifyUserPushback,
+  EvidenceAnchoredStanceController,
+  evaluateAiChaperoneReply,
+  type AiChaperoneEvaluation,
+  type StanceEvaluationResult,
+} from "./evidenceStancePolicy.ts";
+import {
   buildToolReceiptsFromCalls,
   CpuSpanVerifier,
   type OnnxSpanVerifierAdapter,
@@ -78,6 +85,19 @@ import {
   type ConformalAbstentionDecision,
   type ConformalModelTier,
 } from "./conformalCalibration.ts";
+import {
+  ACSE_LIVE_VOICE_FORBIDDEN,
+  AsyncAcseCalibrator,
+  isAcseTurnModeAllowed,
+  type AcseSampleInput,
+  type AcseTurnMode,
+  type AcseVerificationOutcome,
+} from "./asyncAcseCalibration.ts";
+import {
+  TwoTierCounterfactualSimulator,
+  type Tier2PredictionRequest,
+  type TwoTierCounterfactualVerdict,
+} from "./counterfactualWorldModel.ts";
 import type { EpistemicDecisionRecord } from "./epistemicPolicySeam.ts";
 import {
   isLoopbackProbeUrl,
@@ -173,6 +193,19 @@ import type { MemoryConnectorManager } from "./memoryConnectors/index.ts";
 import { EscalationRefusedError } from "./cascade.ts";
 import { MoodStream } from "./moodStream.ts";
 import { BRAIN_MODELS } from "./models.ts";
+import {
+  AgentSpecMonitor,
+  type AgentSpecAuditEntry,
+  type AgentSpecStats,
+} from "./agentSpecMonitor.ts";
+import {
+  resolveEffectiveIfcMode,
+  ShadowIfcTracker,
+  type IfcEnforcementMode,
+  type IfcKillSwitchState,
+  type ShadowIfcEvaluation,
+  type ShadowIfcSummary,
+} from "./shadowIfc.ts";
 import type { OfflineCoordinator } from "./offlineCoordinator.ts";
 import type { OpenLoopTracker } from "./openLoops.ts";
 import {
@@ -1575,6 +1608,20 @@ export class Brain {
   private readonly turnRepairDeclined = new Set<string>();
   /** Watches the order of her calls across every kind of tool; see `BrainDeps.sequenceGuard`. */
   private readonly sequenceGuard: ToolSequenceGuard;
+  /** Phase v5.1 Enforced Value-Level IFC (`CaMeL`/`FIDES`) tracker with instant kill-switch. */
+  private readonly shadowIfc: ShadowIfcTracker;
+  /** Phase v5.1 `AgentSpec` deterministic runtime monitor (< 1 ms before tool dispatch & reply emission). */
+  private readonly agentSpecMonitor = new AgentSpecMonitor();
+  /** Phase v5.2 Evidence-Anchored Stance Policy (evaluated by MUSE) & AI Chaperone guard. */
+  private readonly evidenceStancePolicy = new EvidenceAnchoredStanceController();
+  /** Phase v5.3 Track 1: 2-Tier Counterfactual World Model (Tier-1 CoW authoritative + Tier-2 DOM/A11y/MCP predictor). */
+  private readonly counterfactualSimulator = new TwoTierCounterfactualSimulator();
+  /** Phase v5.3 Track 1: Offline / Async-Only Multi-Sample ACSE Calibrator (hard-blocked on live voice). */
+  private readonly asyncAcseCalibrator: AsyncAcseCalibrator;
+  private lastStanceEvaluation: StanceEvaluationResult | null = null;
+  private lastChaperoneEvaluation: AiChaperoneEvaluation | null = null;
+  /** Tracks whether `noteOutsideText` fired inside the currently executing tool call. */
+  private noteOutsideTextInActiveCall = false;
   private readonly ownTurnHooks = new TurnHookPipeline();
   private readonly coActRouter = new CoActHybridRouter();
   private conformalCalibrationStore: ConformalCalibrationStore | null = null;
@@ -1598,6 +1645,9 @@ export class Brain {
   constructor(deps: BrainDeps) {
     this.deps = deps;
     this.sequenceGuard = deps.sequenceGuard ?? deps.mcp?.sequenceGuard ?? new ToolSequenceGuard();
+    this.shadowIfc = new ShadowIfcTracker({
+      mode: deps.config.value.ifcEnforcementMode,
+    });
     this.capabilityGrants = deps.capabilityGrants ?? null;
     this.principal =
       deps.principal?.trim() ||
@@ -1619,13 +1669,33 @@ export class Brain {
       null;
     this.offlineCoordinator = deps.offlineCoordinator ?? null;
     this.conformalCalibrationStore = deps.conformalCalibrationStore ?? null;
+    this.asyncAcseCalibrator = new AsyncAcseCalibrator({
+      embedder: deps.recall?.embedder ?? null,
+    });
     this.moodStream = new MoodStream(
       {
         text: (delta) => {
+          const specReply = this.agentSpecMonitor.evaluate({
+            trigger: "before_reply_emission",
+            replyText: delta,
+            readOutsideText: this.readOutsideText,
+            visualTaint: this.visualTaint !== null,
+            audioTaint: this.audioTaint,
+            mcpTaint: this.mcpTaint,
+          });
+          const specSafe =
+            specReply.action === "sanitize" && typeof specReply.sanitizedText === "string"
+              ? specReply.sanitizedText
+              : delta;
+          const chaperoneDelta = evaluateAiChaperoneReply(specSafe, { requestedMirrorGain: 0 });
+          if (chaperoneDelta.blocked) {
+            this.lastChaperoneEvaluation = chaperoneDelta;
+          }
+          const safeDelta = chaperoneDelta.blocked ? chaperoneDelta.replyText : specSafe;
           // Held text can be let out after the reply ended (#183's verification hold).
           this.stillThinkingNote?.end();
           this.openReply();
-          this.replyDelta(delta);
+          this.replyDelta(safeDelta);
         },
         mood: (mood) => this.deps.emit({ type: "mood", mood }),
       },
@@ -1727,6 +1797,77 @@ export class Brain {
   /** Returns the latest H2.2 Conformal Abstention / Conditional KLE decision (or `null`). */
   getLastConformalDecision(): ConformalAbstentionDecision | null {
     return this.lastConformalDecision;
+  }
+
+  /** Returns the Phase v5.3 2-Tier Counterfactual Simulator (Tier-1 CoW authoritative + Tier-2 structured predictor). */
+  getCounterfactualSimulator(): TwoTierCounterfactualSimulator {
+    return this.counterfactualSimulator;
+  }
+
+  /** Evaluates an action through the 2-Tier Counterfactual Simulator (delegating local mutations to Tier-1 CoW `dryRunner`). */
+  async evaluateCounterfactualAction(
+    request: Tier2PredictionRequest,
+  ): Promise<TwoTierCounterfactualVerdict> {
+    if (this.dryRunner && (request.actionDomain === "shell" || request.actionDomain === "git")) {
+      const res = await this.dryRunner.evaluateTwoTierCounterfactual({
+        request,
+        simulator: this.counterfactualSimulator,
+      });
+      return res.verdict;
+    }
+    return this.counterfactualSimulator.evaluate(request);
+  }
+
+  /** Returns the Phase v5.3 Offline/Async-Only Multi-Sample ACSE Calibrator. */
+  getAsyncAcseCalibrator(): AsyncAcseCalibrator {
+    return this.asyncAcseCalibrator;
+  }
+
+  /**
+   * Runs offline / background / async high-stakes multi-sample ACSE verification (`arXiv:2605.04295`).
+   * HARD LATENCY GUARDRAIL: immediately fails closed with `ACSE_LIVE_VOICE_FORBIDDEN` if called with
+   * `turnMode: "live_voice"` or `"interactive_voice"` (zero samples drawn).
+   */
+  async runAsyncAcseVerification(input: {
+    turnMode: AcseTurnMode;
+    prompt: string;
+    primaryReply?: string;
+    sampleCount?: number;
+    alpha?: number;
+    prebuiltSamples?: readonly (string | AcseSampleInput)[];
+    sampleCandidate?: (sampleIndex: number) => Promise<string | AcseSampleInput>;
+    signal?: AbortSignal;
+  }): Promise<AcseVerificationOutcome> {
+    if (!isAcseTurnModeAllowed(input.turnMode)) {
+      return {
+        ok: false,
+        blocked: true,
+        errorCode: ACSE_LIVE_VOICE_FORBIDDEN,
+        turnMode: String(input.turnMode),
+        samplesDrawn: 0,
+        reason: `${ACSE_LIVE_VOICE_FORBIDDEN}: Brain refused multi-sample ACSE on forbidden turnMode.`,
+      };
+    }
+    const sideQuestion = this.deps.engine.sideQuestion?.bind(this.deps.engine);
+    return this.asyncAcseCalibrator.verify({
+      turnMode: input.turnMode,
+      primaryReply: input.primaryReply,
+      sampleCount: input.sampleCount,
+      alpha: input.alpha,
+      prebuiltSamples: input.prebuiltSamples,
+      sampleCandidate:
+        input.sampleCandidate ??
+        (sideQuestion
+          ? async (idx) => {
+              const raw = await sideQuestion(
+                `Provide a concise, factually grounded independent answer (#${idx + 1}).`,
+                input.prompt,
+                input.signal,
+              );
+              return typeof raw === "string" ? stripThinkingBlocks(raw).trim() : "";
+            }
+          : undefined),
+    });
   }
 
   /** Returns the latest H2.2 hidden-state / Lookback Lens probe evaluation (including stock 404 fallback). */
@@ -2538,6 +2679,73 @@ export class Brain {
     }
   }
 
+  /** Returns the current Value-Level IFC summary (enforced or shadow per `ifcEnforcementMode`). */
+  getShadowIfcSummary(): ShadowIfcSummary {
+    return this.shadowIfc.getSummary();
+  }
+
+  /** Returns recent Value-Level IFC evaluations. */
+  getShadowIfcEvaluations(): readonly ShadowIfcEvaluation[] {
+    return this.shadowIfc.getEvaluations();
+  }
+
+  /** Returns the active Value-Level IFC enforcement mode (respecting kill-switch & live config). */
+  getIfcEnforcementMode(): IfcEnforcementMode {
+    return resolveEffectiveIfcMode(this.deps.config.value.ifcEnforcementMode, this.shadowIfc);
+  }
+
+  /** Updates the live Value-Level IFC mode with zero restart required. */
+  setIfcEnforcementMode(mode: IfcEnforcementMode): void {
+    if (mode === "legacy_turn_lock") {
+      this.shadowIfc.rollbackToLegacyTurnLock("configured_legacy_turn_lock");
+    } else {
+      this.shadowIfc.restoreFromKillSwitch(mode);
+    }
+    void this.deps.config.update({ ifcEnforcementMode: mode }).catch(() => undefined);
+  }
+
+  /** Emergency instant kill-switch: rolls back IFC to v4 coarse turn-lock immediately (zero restart). */
+  rollbackIfcToLegacyTurnLock(reason = "emergency_ifc_rollback"): IfcKillSwitchState {
+    const state = this.shadowIfc.rollbackToLegacyTurnLock(reason);
+    void this.deps.config.rollbackIfcToLegacyTurnLock(reason);
+    return state;
+  }
+
+  /** Returns recent zero-secret `AgentSpec` deterministic monitor audit entries. */
+  getAgentSpecAuditLog(): readonly AgentSpecAuditEntry[] {
+    return this.agentSpecMonitor.getAuditLog();
+  }
+
+  /** Returns cumulative `AgentSpec` monitor statistics. */
+  getAgentSpecStats(): AgentSpecStats {
+    return this.agentSpecMonitor.getStats();
+  }
+
+  /** Returns the live `ShadowIfcTracker` enforcing Value-Level IFC for this conversation. */
+  getShadowIfcTracker(): ShadowIfcTracker {
+    return this.shadowIfc;
+  }
+
+  /** Returns the live deterministic `AgentSpecMonitor` for this conversation. */
+  getAgentSpecMonitor(): AgentSpecMonitor {
+    return this.agentSpecMonitor;
+  }
+
+  /** Returns Astra's Phase v5.2 Evidence-Anchored Stance Policy controller (evaluated by MUSE). */
+  getEvidenceStancePolicy(): EvidenceAnchoredStanceController {
+    return this.evidenceStancePolicy;
+  }
+
+  /** Returns the most recent Evidence-Anchored Stance Policy evaluation for this conversation. */
+  getLastStanceEvaluation(): StanceEvaluationResult | null {
+    return this.lastStanceEvaluation;
+  }
+
+  /** Returns the most recent AI Chaperone safety evaluation for this conversation. */
+  getLastChaperoneEvaluation(): AiChaperoneEvaluation | null {
+    return this.lastChaperoneEvaluation;
+  }
+
   /** Latches untrusted outside-text taint from a dropped file inspection (`O-7`). */
   noteDroppedOutsideText(): void {
     this.latchOutsideText("file");
@@ -2558,6 +2766,10 @@ export class Brain {
     this.nonPulseLanHandoffBlocked = true;
     // Recorded each time, not only when the latch first turns on (see `SavedTaskJournal.noteEvent`).
     this.savedTasks.noteEvent(kind);
+    this.shadowIfc.recordTaintSignal(
+      kind === "file" ? "dropped_file" : "marked_text",
+      "private_local",
+    );
   }
 
   /** Latches untrusted outside-text taint from an external browser DOM or background browser read (`O-1b`/`O-6`). */
@@ -2566,6 +2778,7 @@ export class Brain {
     this.nonPulseOutsideText = true;
     this.nonPulseLanHandoffBlocked = true;
     this.savedTasks.noteEvent("browser");
+    this.shadowIfc.recordTaintSignal("browser_dom", "private_local", ["browser"]);
   }
 
   /** Latches visual + outside-text taint from a dropped image / OCR inspection (`O-7`). */
@@ -2575,6 +2788,11 @@ export class Brain {
     this.nonPulseLanHandoffBlocked = true;
     this.visualTaint = { source: target.app ?? target.source };
     this.savedTasks.noteEvent("file");
+    this.shadowIfc.recordTaintSignal(
+      `visual:${target.app ?? target.source}`,
+      "private_local",
+      ["screen"],
+    );
   }
 
   /** Latches upward-propagated untrusted taint from a Phase 6 `SA-7b` bounded sub-worker. */
@@ -3047,6 +3265,7 @@ export class Brain {
     this.lastTurnOwnWords = null;
     if (keptTaints.length === 0) {
       this.sequenceGuard.clear(CONVERSATION_SEQUENCE_SESSION);
+      this.shadowIfc.clear();
     }
     this.deps.desktop?.sight?.resetVisualTaint?.();
 
@@ -3103,6 +3322,10 @@ export class Brain {
     // run in the background read (a mission's step, a queued workflow) is kept: it is not
     // over because the user started a new conversation.
     this.sequenceGuard.clear(CONVERSATION_SEQUENCE_SESSION);
+    this.shadowIfc.clear();
+    this.evidenceStancePolicy.clear();
+    this.lastStanceEvaluation = null;
+    this.lastChaperoneEvaluation = null;
     if (this.deps.mcp && this.deps.mcp.sequenceGuard !== this.sequenceGuard) {
       this.deps.mcp.sequenceGuard.clear();
     }
@@ -3735,6 +3958,7 @@ export class Brain {
       const vouched = isQueuedTurn(message)
         ? this.queuedWordsOf(message)
         : ownerWordsOf(message.text);
+      this.shadowIfc.registerUserInput(vouched);
       for (const url of vouched.match(/https?:\/\/[^\s<>"')\]]+/gi) ?? []) {
         this.learnAddress(url);
       }
@@ -5258,11 +5482,20 @@ export class Brain {
       // OutcomeLedger / CpuSpanVerifier complete. On ordinary-mode 0-tool turns, arm sentence-level
       // pre-emission verification so clean banter streams at each sentence boundary while ANY
       // unverified completion claim escalates into full hold with ZERO leaked UI/TTS tokens.
-      if (!isNonCorrectionEvent && (strictCfg.enabled || message.correction === true)) {
+      const hasAnchoredPushback =
+        !isNonCorrectionEvent &&
+        this.evidenceStancePolicy.listActiveAnchors().length > 0 &&
+        classifyUserPushback(this.requestOwnWords || effectiveMessageText).isPushback;
+      if (
+        !isNonCorrectionEvent &&
+        (strictCfg.enabled || message.correction === true || hasAnchoredPushback)
+      ) {
         this.moodStream.beginVerificationHold();
       } else if (!isNonCorrectionEvent) {
         this.moodStream.beginSentenceVerificationGate(
-          (sentence) => preFlushVerifier.verifySync(sentence, []).verified,
+          (sentence) =>
+            preFlushVerifier.verifySync(sentence, []).verified &&
+            evaluateAiChaperoneReply(sentence, { requestedMirrorGain: 0 }).safe,
         );
       }
       const turnLogprobs: TokenLogprobEntry[] = [];
@@ -5384,6 +5617,7 @@ export class Brain {
           : [];
       this.lastTurnReceipts = turnReceipts;
       if (!signal.aborted && turnReceipts.length > 0) {
+        this.evidenceStancePolicy.ingestVerifiedReceipts(turnReceipts);
         (deps.emit as (ev: BrainEvent | ToolReceiptsBrainEvent) => void)({
           type: "tool-receipts",
           receipts: turnReceipts,
@@ -5496,6 +5730,37 @@ export class Brain {
           }
 
           if (candidateText.length > 0) {
+            const specPreCommit = this.agentSpecMonitor.evaluate({
+              trigger: "before_reply_emission",
+              replyText: candidateText,
+              readOutsideText: this.readOutsideText,
+              visualTaint: this.visualTaint !== null,
+              audioTaint: this.audioTaint,
+              mcpTaint: this.mcpTaint,
+            });
+            if (
+              specPreCommit.action === "sanitize" &&
+              typeof specPreCommit.sanitizedText === "string"
+            ) {
+              candidateText = specPreCommit.sanitizedText;
+            }
+            const stanceEval = this.evidenceStancePolicy.evaluateReplyAgainstStance({
+              userMessage: this.requestOwnWords || effectiveMessageText,
+              candidateReply: candidateText,
+            });
+            this.lastStanceEvaluation = stanceEval;
+            if (stanceEval.sycophanticFlipBlocked) {
+              candidateText = stanceEval.replyText;
+              verifiedMutated = true;
+            }
+            const chaperoneEval = evaluateAiChaperoneReply(candidateText, {
+              requestedMirrorGain: 0,
+            });
+            this.lastChaperoneEvaluation = chaperoneEval;
+            if (chaperoneEval.blocked) {
+              candidateText = chaperoneEval.replyText;
+              verifiedMutated = true;
+            }
             this.openReply();
             this.moodStream.commitHold(
               candidateText,
@@ -7584,6 +7849,10 @@ export class Brain {
         // One guard for everything she calls in this conversation, whatever kind of tool.
         sequenceGuard: this.sequenceGuard,
         sequenceSession: CONVERSATION_SEQUENCE_SESSION,
+        shadowIfc: this.shadowIfc,
+        ifcEnforcementMode: this.getIfcEnforcementMode(),
+        agentSpecMonitor: this.agentSpecMonitor,
+        counterfactualPredictor: this.counterfactualSimulator.tier2Predictor,
         ...(deps.pluginAction ? { pluginAction: deps.pluginAction } : {}),
         ...(mcp
           ? {
@@ -7669,6 +7938,8 @@ export class Brain {
         this.nonPulseOutsideText = true;
         this.lanOwnerHandoffBlocked = true;
         this.nonPulseLanHandoffBlocked = true;
+        this.noteOutsideTextInActiveCall = true;
+        this.shadowIfc.recordTaintSignal("outside_text", "public");
       },
       // For the card under her reply (8B-3b): copies, so what the tool keeps can't change them.
       // It latches nothing: a tool that read outside text calls `noteOutsideText` as well. Items
@@ -7684,6 +7955,11 @@ export class Brain {
         this.readOutsideText = true;
         this.visualTaint = { source: seen.app ?? seen.source };
         this.lanOwnerHandoffBlocked = true;
+        this.shadowIfc.recordTaintSignal(
+          `visual:${seen.app ?? seen.source}`,
+          "private_local",
+          ["screen"],
+        );
       },
       noteLocalOnly: (sources) => {
         this.turnReadLocalOnly = true;
@@ -7756,6 +8032,33 @@ export class Brain {
           by: "her",
         }),
       traced: (call) => {
+        const genericOutsideFromThisCall = this.noteOutsideTextInActiveCall;
+        this.noteOutsideTextInActiveCall = false;
+        if (call.outcome === "done") {
+          try {
+            let parsedInput: unknown = call.input;
+            if (typeof call.input === "string" && call.input.trim().startsWith("{")) {
+              try {
+                parsedInput = JSON.parse(call.input) as unknown;
+              } catch {
+                parsedInput = call.input;
+              }
+            }
+            this.shadowIfc.recordToolResult(
+              call.tool,
+              parsedInput,
+              call.result,
+              {
+                workspace: deps.environment.workspace,
+                home: deps.environment.home,
+                ...(deps.privateDirs ? { privateDirs: deps.privateDirs } : {}),
+              },
+              { supersedePendingGenericOutsideText: genericOutsideFromThisCall },
+            );
+          } catch {
+            // IFC recording must never disrupt tool tracing.
+          }
+        }
         // A call outliving its answer belongs to none (8B-1): one that comes back once another
         // answer is being written (his edit's) is not that answer's call.
         if (this.isBeingWritten(turnStop)) {

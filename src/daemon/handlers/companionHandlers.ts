@@ -500,7 +500,9 @@ export function createCompanionHandlers(deps: CompanionHandlerDeps): CompanionCo
             });
           }
         }
-      } else if (diagnosis.status === "green") {
+      } else if (diagnosis.status === "green" && !diagnosis.allClearSuppressed) {
+        // With another target still broken the build watch marks the task failed, and nothing here
+        // may call the project's build done: a verified outcome is never taken back.
         deps.characterState.dispatch({
           type: "tool_outcome",
           outcome: {
