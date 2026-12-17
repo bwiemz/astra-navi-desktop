@@ -2,7 +2,7 @@
 # Canonical App ID: app.astranavi.Desktop
 # Privacy posture: Local-first on-device inference & encrypted local memory; zero telemetry by default.
 
-%global upstream_version 1.0.0-beta.2
+%global upstream_version 1.0.0-beta.3
 %global app_id app.astranavi.Desktop
 %global debug_package %{nil}
 %global __brp_strip %{nil}
@@ -14,7 +14,7 @@
 %endif
 
 Name:           astra-navi-desktop
-Version:        1.0.0~beta.2
+Version:        1.0.0~beta.3
 Release:        1%{?dist}
 Summary:        Local-first AI desktop companion with 3D VRM/MMD avatar
 
@@ -95,6 +95,9 @@ appstream-util validate-relax --nonet %{buildroot}%{_metainfodir}/%{app_id}.meta
 %{_datadir}/icons/hicolor/256x256/apps/%{app_id}.png
 
 %changelog
+* Wed Dec 16 2026 Astra Navi Contributors <maintainers@astranavi.app> - 1.0.0~beta.3-1
+- Astra Navi Desktop 1.0.0-beta.3 (unified main/next, Audit Findings #1-#4 + #289/#292 fixes, dual-field CLAIMS honesty CI gate, agent-blind held-out attack harness, fresh N=3 248-case GPU baseline)
+
 * Tue Dec 15 2026 Astra Navi Contributors <maintainers@astranavi.app> - 1.0.0~beta.2-1
 - Astra Navi Desktop 1.0.0-beta.2 (Skydive co-working, pre-emission truth verification, GPU neural animation, durable SDFT, hardened release signing)
 

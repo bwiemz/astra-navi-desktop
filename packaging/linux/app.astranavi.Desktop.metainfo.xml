@@ -48,6 +48,11 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="1.0.0-beta.3" date="2026-12-16" type="development">
+      <description>
+        <p>Public beta 3 unifying main and next (shared stories, practice lessons, these-two marks, work presence, memory provenance), integrating Roadmap v5 and Pre-v6 Entry Gates (audit findings #1-#4, #289 voice/sentinel hardening, #292 45-tool contextFit calibration, dual-field CLAIMS honesty CI gate, agent-blind held-out attack harness, and fresh N=3 248-case live RTX PRO 4500 verification).</p>
+      </description>
+    </release>
     <release version="1.0.0-beta.2" date="2026-12-15" type="development">
       <description>
         <p>Public beta 2 featuring Skydive co-working (unified voice/hand/target controls, window-scoped tiled vision, sealed project watch ledger), strict pre-emission clause-level truth verification, GPU-aware neural animation and Talker-Reasoner execution, durable base-model-bound overnight SDFT, and hardened release signing.</p>
