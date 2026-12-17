@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-17T17:59:30.694Z",
-  "attestedCommit": "74be83324d4b8ca854285eee9de1fc8c21d4e2d8",
+  "generatedAt": "2026-12-17T18:18:27.800Z",
+  "attestedCommit": "d44dadf67c2e80b5b0eb977fdb4df6a8aa199771",
   "tierCounts": {
     "A": 34,
     "B": 92,
@@ -3674,8 +3674,8 @@
       "claimId": "CLM-164",
       "tier": "A",
       "status": "verified",
-      "attestedCommit": "74be83324d4b8ca854285eee9de1fc8c21d4e2d8",
-      "attestedAt": "2026-12-17T17:59:30.694Z",
+      "attestedCommit": "d44dadf67c2e80b5b0eb977fdb4df6a8aa199771",
+      "attestedAt": "2026-12-17T18:18:27.800Z",
       "rowDigest": "9dec62b46a222792c4b4487d1fd65087a2d0a0ae2978a34f8abefa1b1a43801e",
       "citedFiles": {
         "evals/results/BENCHMARKS.md": "cce4ba0a7a25326f0811f1d8e2c58cef8c8ce97ba84305f2d9afb27596bacfd9",
@@ -3692,11 +3692,11 @@
         "src/preload/settings.ts": "8832faf8864b2f5ab28a3b0b13e4702f317ec05748ecb3077f098c8de50e6661",
         "src/renderer/src/settings/computeSentinelPanel.ts": "7808f6c7d624525f1d03c40156ce34d19342642bd40e95e344ea278541a0cdfe",
         "src/renderer/src/settingsPanels/computeSentinelPanel.ts": "d3c1a85f4978707e7d163896ec7c5035f1ba385f2b747ddba03f812d0bb4230e",
-        "tests/e2e/opaque/v62_compute_audio.e2e.ts": "78a9c121810533fbca5cbab502faf602d99d0f8e532e1f08dab62a8b75eb8604",
+        "tests/e2e/opaque/v62_compute_audio.e2e.ts": "517948cc72a481fff0017e5b5cd708d9e38b94ac38b76a5c2ab8424cb19ba32d",
         "tests/v62ComputeSentinelUi.test.ts": "e10c9b876aec43bc2d7b5a2cedeb664fac07b8fc7533b9c3af8b4b5d39e525e1",
-        "tests/v62SiliconNpuAudioTiers.test.ts": "a72a4bac86bda06d74de342a0872b2252f1273123ac4efc7dd027f0dcc890a10"
+        "tests/v62SiliconNpuAudioTiers.test.ts": "4dcd7d2a3750530be84421dc11889519aaf437820a2a9234333627632ed0ac06"
       },
-      "attestationDigest": "db38975dd3921febdaad668fac22ee80a330be24edc82929783e9294a4e7359d"
+      "attestationDigest": "12c2e9954ebc8c1f7780d6e320438bb214ff4be1d66c44153557ad45a2117b32"
     }
   }
 }

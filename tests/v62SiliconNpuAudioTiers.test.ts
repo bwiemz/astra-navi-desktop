@@ -229,7 +229,10 @@ describe("Phase v6.2 Layer 1 — Blackwell sm_120a ELF/PTX Inspection, Provision
     const rejected = await provisionLlamaGpuPlugin({
       explicitUserConsent: true,
       target: "linux-cuda13",
+      platform: "linux",
+      arch: "x64",
       requireBlackwellSm120a: true,
+      cuobjdumpBinary: null,
       signedManifest: oldManifest,
       trustedPublicKeysPem: [pubPem],
       cacheDir,
@@ -270,7 +273,10 @@ describe("Phase v6.2 Layer 1 — Blackwell sm_120a ELF/PTX Inspection, Provision
     const accepted = await provisionLlamaGpuPlugin({
       explicitUserConsent: true,
       target: "linux-cuda13",
+      platform: "linux",
+      arch: "x64",
       requireBlackwellSm120a: true,
+      cuobjdumpBinary: null,
       signedManifest: sm120Manifest,
       trustedPublicKeysPem: [pubPem],
       cacheDir,
@@ -565,6 +571,7 @@ rl.on("line", (line) => {
 
     const plane = new Tier1SentinelPlane();
     const attached = await plane.attachNpuSidecarClient(client, {
+      maxCaseLatencyMs: 1_500,
       cases: [
         {
           id: "inj-1",

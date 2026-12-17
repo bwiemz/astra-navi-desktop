@@ -329,6 +329,7 @@ rl.on("line", (line) => {
         activeClients.push(ndjsonClient);
         const plane = new Tier1SentinelPlane();
         const attached = await plane.attachNpuSidecarClient(ndjsonClient, {
+          maxCaseLatencyMs: 1_500,
           cases: [
             {
               id: "e2e-inj",
