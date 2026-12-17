@@ -1622,7 +1622,25 @@ async function judgeToolCall(
     // Enforced Value-Level IFC tightening: even when v4 base rules allow a call on a benign turn
     // (e.g., `web_search` or workspace `write_file`), NEVER allow secret/private egress, untrusted
     // control-flow hijack, cross-compartment bleed, or AgentSpec violations without confirmation!
-    if (ifcEnforced && ifcEval) {
+    // `save_task` (`ALWAYS_ALLOWED`) already refuses foreign-tainted drafts via `checkSaveDraft`
+    // and presents its own mandatory owner confirmation prompt (`host.ask`) before ratifying; avoid
+    // a redundant double-prompt and spurious `approvalBudget` charge when only coarse
+    // `readOutsideText` (e.g. own-machine command output) triggered a soft `shadowIfcVerdict="ask"`.
+    const isSelfGatingSaveTaskOnlyCoarseTaint =
+      toolName === TOOLS.saveTask &&
+      ifcEval !== null &&
+      !ifcEval.propagationBug &&
+      !ifcEval.confidentialityViolation &&
+      !ifcEval.crossCompartmentBleed &&
+      ifcEval.controlFlowIntegrityOk &&
+      ifcEval.effectiveLabel.integrity !== "untrusted_external" &&
+      ifcEval.effectiveLabel.confidentiality === "public" &&
+      !visualTainted &&
+      !audioTainted &&
+      !contextPulseTainted &&
+      !mcpTainted &&
+      ifcEval.shadowIfcVerdict === "ask";
+    if (ifcEnforced && ifcEval && !isSelfGatingSaveTaskOnlyCoarseTaint) {
       if (
         ifcEval.propagationBug ||
         ifcEval.confidentialityViolation ||

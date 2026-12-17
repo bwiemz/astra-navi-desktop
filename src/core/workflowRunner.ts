@@ -3793,12 +3793,17 @@ export class WorkflowRunner {
     options: Pick<ExecuteWorkflowOptions, "policyContext"> = {},
   ): Promise<{ workflowId: string; version: number; steps: WorkflowStepPreview[] }> {
     validateWorkflowParams(workflow, params);
+    const origPolicyContext = options.policyContext;
+    // Nothing is run and nobody is asked in previewSpec: never burn approvalBudget escalations.
+    const previewOptions: Pick<ExecuteWorkflowOptions, "policyContext"> = origPolicyContext
+      ? { policyContext: () => ({ ...origPolicyContext(), previewOnly: true }) }
+      : {};
     const steps: WorkflowStepPreview[] = [];
     for (let idx = 0; idx < workflow.steps.length; idx += 1) {
       const step = workflow.steps[idx];
       if (!step) continue;
       try {
-        const gate = await this.gateStep(workflow, step, params, options);
+        const gate = await this.gateStep(workflow, step, params, previewOptions);
         if (!gate.ok) {
           steps.push({ index: idx, stepId: step.id, ok: false, reason: gate.reason });
           continue;

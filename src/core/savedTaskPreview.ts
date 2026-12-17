@@ -615,10 +615,16 @@ export async function runPreviewListings(args: {
   const taskIdOf = (id: string): string => previewOf.get(id) ?? id;
   let result: Awaited<ReturnType<WorkflowRunner["execute"]>>;
   try {
+    // Preview listings are strictly read-only and never prompt the user (`approveStep` only allows
+    // already-confirmed look keys or returns false), so never burn `approvalBudget` counters here.
+    const listingPolicyContext = (): PolicyContext => ({
+      ...args.policyContext(),
+      previewOnly: true,
+    });
     result = await runner.execute(spec, params, {
       ...PREVIEW_RUN_OPTIONS,
       approveStep: args.approveStep,
-      policyContext: args.policyContext,
+      policyContext: listingPolicyContext,
       ...(args.signal ? { signal: args.signal } : {}),
       ...(args.beforeStep ? { beforeStep: args.beforeStep } : {}),
     });
