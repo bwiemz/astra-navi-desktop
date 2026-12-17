@@ -1203,12 +1203,19 @@ export function createMatterJsProtocolTransport(options: {
       .filter((k): k is string => k !== null);
 
     const endpoints = [...peer.endpoints].filter((ep) => ep.number > 0);
-    // Exact full-match endpoint first (matches multi-endpoint Matter bridges/devices cleanly)
-    for (const ep of endpoints) {
+    // Exact full-match endpoint first (prefer tightest cluster-set match on multi-endpoint bridges)
+    const fullMatches = endpoints.filter((ep) => {
       const supported = ep.behaviors.supported as Record<string, unknown>;
-      if (requiredKeys.length > 0 && requiredKeys.every((k) => k in supported)) {
-        return ep.number;
-      }
+      return requiredKeys.length > 0 && requiredKeys.every((k) => k in supported);
+    });
+    if (fullMatches.length > 0) {
+      fullMatches.sort(
+        (a, b) =>
+          Object.keys(a.behaviors.supported as Record<string, unknown>).length -
+          Object.keys(b.behaviors.supported as Record<string, unknown>).length,
+      );
+      const best = fullMatches[0];
+      if (best) return best.number;
     }
     // Preferred endpoint if it supports at least one requested cluster
     const pref = endpoints.find((ep) => ep.number === preferredEndpointId);
@@ -2413,7 +2420,10 @@ export async function startLocalMatter14DeviceServer(
     commissioning: { passcode, discriminator },
   });
 
-  const endpointByNodeId = new Map<string, { endpoint: unknown; kind: "light" | "meter" | "thermo" }>();
+  const endpointByNodeId = new Map<
+    string,
+    { endpoint: unknown; kind: "light" | "env_sensor" | "power_plug" | "meter" | "thermo" }
+  >();
 
   for (const [nodeId, st] of Object.entries(initialNodes)) {
     const safeEpId = nodeId.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 48) || "ep";
@@ -2423,17 +2433,19 @@ export async function startLocalMatter14DeviceServer(
       st.colorTemperatureMireds !== undefined ||
       st.currentHue !== undefined ||
       st.currentSaturation !== undefined;
-    const hasMeterFields =
-      st.measuredValue !== undefined ||
-      st.occupancy !== undefined ||
+    const hasEnvFields = st.measuredValue !== undefined || st.occupancy !== undefined;
+    const hasPowerFields =
       st.activePowerMw !== undefined ||
-      st.cumulativeEnergyImportedWh !== undefined;
+      st.voltageMv !== undefined ||
+      st.activeCurrentMa !== undefined ||
+      st.cumulativeEnergyImportedWh !== undefined ||
+      st.cumulativeEnergyExportedWh !== undefined;
     const hasThermoFields =
       st.localTemperature !== undefined ||
       st.occupiedHeatingSetpoint !== undefined ||
       st.occupiedCoolingSetpoint !== undefined;
 
-    if (hasThermoFields && !hasLightFields && !hasMeterFields) {
+    if (hasThermoFields && !hasLightFields && !hasEnvFields && !hasPowerFields) {
       const FullThermo = devicesMod.ThermostatDevice.with(
         behaviorsMod.ThermostatServer.with(
           clustersMod.Thermostat.Feature.Heating,
@@ -2460,7 +2472,70 @@ export async function startLocalMatter14DeviceServer(
         },
       });
       endpointByNodeId.set(nodeId, { endpoint: ep, kind: "thermo" });
-    } else if (hasMeterFields && !hasLightFields) {
+    } else if (hasEnvFields && !hasLightFields && !hasPowerFields) {
+      const EnvEp = devicesMod.TemperatureSensorDevice.with(
+        behaviorsMod.OccupancySensingServer.with(clustersMod.OccupancySensing.Feature.PassiveInfrared),
+      );
+      const ep = await serverNode.add(EnvEp, {
+        id: safeEpId,
+        temperatureMeasurement: {
+          measuredValue: st.measuredValue ?? 2150,
+          minMeasuredValue: -4000,
+          maxMeasuredValue: 12000,
+        },
+        occupancySensing: {
+          occupancy: { occupied: Boolean(st.occupancy) },
+        },
+      });
+      endpointByNodeId.set(nodeId, { endpoint: ep, kind: "env_sensor" });
+    } else if (hasPowerFields && !hasLightFields && !hasEnvFields) {
+      const PowerPlugEp = devicesMod.OnOffPlugInUnitDevice.with(
+        behaviorsMod.ElectricalPowerMeasurementServer.with(
+          clustersMod.ElectricalPowerMeasurement.Feature.AlternatingCurrent,
+        ),
+        behaviorsMod.ElectricalEnergyMeasurementServer.with(
+          clustersMod.ElectricalEnergyMeasurement.Feature.ImportedEnergy,
+          clustersMod.ElectricalEnergyMeasurement.Feature.ExportedEnergy,
+          clustersMod.ElectricalEnergyMeasurement.Feature.CumulativeEnergy,
+        ),
+      );
+      const ep = await serverNode.add(PowerPlugEp, {
+        id: safeEpId,
+        onOff: { onOff: true },
+        electricalPowerMeasurement: {
+          powerMode: clustersMod.ElectricalPowerMeasurement.PowerMode.Ac,
+          numberOfMeasurementTypes: 1,
+          accuracy: [
+            {
+              measurementType: clustersMod.ElectricalPowerMeasurement.MeasurementType.ActivePower,
+              measured: true,
+              minMeasuredValue: -100_000_000,
+              maxMeasuredValue: 100_000_000,
+              accuracyRanges: [{ rangeMin: -100_000_000, rangeMax: 100_000_000, fixedMax: 1 }],
+            },
+          ],
+          activePower: st.activePowerMw ?? 0,
+          voltage: st.voltageMv ?? 120_000,
+          activeCurrent: st.activeCurrentMa ?? 0,
+        },
+        electricalEnergyMeasurement: {
+          accuracy: {
+            measurementType: clustersMod.ElectricalPowerMeasurement.MeasurementType.ActivePower,
+            measured: true,
+            minMeasuredValue: 0,
+            maxMeasuredValue: 1_000_000_000,
+            accuracyRanges: [{ rangeMin: 0, rangeMax: 1_000_000_000, fixedMax: 1 }],
+          },
+          cumulativeEnergyImported: {
+            energy: (st.cumulativeEnergyImportedWh ?? 0) * 1000,
+          },
+          cumulativeEnergyExported: {
+            energy: (st.cumulativeEnergyExportedWh ?? 0) * 1000,
+          },
+        },
+      });
+      endpointByNodeId.set(nodeId, { endpoint: ep, kind: "power_plug" });
+    } else if (hasEnvFields && hasPowerFields && !hasLightFields) {
       const MeterEp = devicesMod.TemperatureSensorDevice.with(
         behaviorsMod.OccupancySensingServer.with(clustersMod.OccupancySensing.Feature.PassiveInfrared),
         behaviorsMod.ElectricalPowerMeasurementServer.with(
@@ -2588,6 +2663,31 @@ export async function startLocalMatter14DeviceServer(
           occupiedCoolingSetpoint: Number(
             ep.state["thermostat"]?.["occupiedCoolingSetpoint"] ?? 2500,
           ),
+        };
+      }
+      if (entry.kind === "env_sensor") {
+        const occState = ep.state["occupancySensing"]?.["occupancy"] as
+          | { occupied?: boolean }
+          | undefined;
+        return {
+          measuredValue: Number(ep.state["temperatureMeasurement"]?.["measuredValue"] ?? 2150),
+          occupancy: Boolean(occState?.occupied),
+        };
+      }
+      if (entry.kind === "power_plug") {
+        const impState = ep.state["electricalEnergyMeasurement"]?.["cumulativeEnergyImported"] as
+          | { energy?: number }
+          | undefined;
+        const expState = ep.state["electricalEnergyMeasurement"]?.["cumulativeEnergyExported"] as
+          | { energy?: number }
+          | undefined;
+        return {
+          onOff: Boolean(ep.state["onOff"]?.["onOff"]),
+          activePowerMw: Number(ep.state["electricalPowerMeasurement"]?.["activePower"] ?? 0),
+          voltageMv: Number(ep.state["electricalPowerMeasurement"]?.["voltage"] ?? 120_000),
+          activeCurrentMa: Number(ep.state["electricalPowerMeasurement"]?.["activeCurrent"] ?? 0),
+          cumulativeEnergyImportedWh: Math.round(Number(impState?.energy ?? 0) / 1000),
+          cumulativeEnergyExportedWh: Math.round(Number(expState?.energy ?? 0) / 1000),
         };
       }
       const occState = ep.state["occupancySensing"]?.["occupancy"] as

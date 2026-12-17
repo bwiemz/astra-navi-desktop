@@ -103,6 +103,23 @@ export function resolveCachedVerusBin(cacheDir = defaultVerusCacheDir()) {
   return null;
 }
 
+function ensureVerusRustToolchain(offline) {
+  if (offline === true) return;
+  const tcCheck = spawnSync("rustup", ["toolchain", "list"], { encoding: "utf8", timeout: 30_000 });
+  if (tcCheck.status === 0 && !String(tcCheck.stdout).includes(VERUS_PINNED_RUST_TOOLCHAIN)) {
+    const installTc = spawnSync(
+      "rustup",
+      ["toolchain", "install", VERUS_PINNED_RUST_TOOLCHAIN, "--profile", "minimal"],
+      { encoding: "utf8", timeout: 300_000 },
+    );
+    if (installTc.error || installTc.status !== 0) {
+      throw new Error(
+        `Failed to install Verus Rust toolchain ${VERUS_PINNED_RUST_TOOLCHAIN}: ${installTc.stderr || installTc.error?.message}`,
+      );
+    }
+  }
+}
+
 /**
  * Provisions the pinned SHA-256-verified Linux x64 Verus CLI into `~/.cache/astra-verus/`
  * if not already present (fail-closed on SHA-256 mismatch or unsupported platform).
@@ -110,7 +127,10 @@ export function resolveCachedVerusBin(cacheDir = defaultVerusCacheDir()) {
 export async function ensurePinnedVerusBin(options = {}) {
   const cacheDir = options.cacheDir ?? defaultVerusCacheDir();
   const existing = resolveCachedVerusBin(cacheDir);
-  if (existing) return existing;
+  if (existing) {
+    ensureVerusRustToolchain(options.offline === true);
+    return existing;
+  }
 
   if (options.offline === true) {
     throw new Error(
@@ -162,19 +182,7 @@ export async function ensurePinnedVerusBin(options = {}) {
   await chmod(verusBin, 0o755);
 
   // Ensure Verus's pinned rustup toolchain is installed when rustup is available.
-  const tcCheck = spawnSync("rustup", ["toolchain", "list"], { encoding: "utf8", timeout: 30_000 });
-  if (tcCheck.status === 0 && !String(tcCheck.stdout).includes(VERUS_PINNED_RUST_TOOLCHAIN)) {
-    const installTc = spawnSync(
-      "rustup",
-      ["toolchain", "install", VERUS_PINNED_RUST_TOOLCHAIN, "--profile", "minimal"],
-      { encoding: "utf8", timeout: 300_000 },
-    );
-    if (installTc.error || installTc.status !== 0) {
-      throw new Error(
-        `Failed to install Verus Rust toolchain ${VERUS_PINNED_RUST_TOOLCHAIN}: ${installTc.stderr || installTc.error?.message}`,
-      );
-    }
-  }
+  ensureVerusRustToolchain(false);
 
   return verusBin;
 }

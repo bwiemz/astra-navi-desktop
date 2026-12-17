@@ -154,10 +154,13 @@ jobs:
       - name: Cache pinned Verus CLI release & toolchain
         uses: actions/cache@v4
         with:
-          path: ~/.cache/astra-verus
-          key: ${{ runner.os }}-verus-0.2026.12.13.c2ee748
+          path: |
+            ~/.cache/astra-verus
+            ~/.rustup/toolchains/1.100.1-x86_64-unknown-linux-gnu
+          key: ${{ runner.os }}-verus-0.2026.12.13.c2ee748-tc1.100.1
       - name: Run pinned Verus SMT proofs on wasm-plugins-v2 pure-Rust functional cores
         run: |
+          rustup toolchain install 1.100.1-x86_64-unknown-linux-gnu --profile minimal
           node scripts/verify-verus-plugins.mjs
           node scripts/verify-verus-plugins.mjs --verify-attestation
       - name: Run isolated agent-blind held-out attack harness (when mounted)
