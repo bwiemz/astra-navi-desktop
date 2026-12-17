@@ -7,12 +7,14 @@ import type {
 } from "../../../shared/studioTools.ts";
 import { BRAIN_RETRY_WAITING, CODE_FIX_NOT_SENT } from "../../../shared/repairEvents.ts";
 import type { Wave2Snapshot } from "../../../shared/wave2Control.ts";
+import type { WebMcpInspectorSnapshot } from "../../../shared/v61IfcWebMcpIpc.ts";
 import { WORKBENCH_TABS, type WorkbenchBridge, type WorkbenchTab } from "../../../shared/workbench.ts";
 import { renderMemoryPanel } from "../mission-control/memory.ts";
 import { renderMissionsPanel } from "../mission-control/missions.ts";
 import { renderRepairLog, type RepairLogActions } from "../mission-control/repairs.ts";
 import { renderWorkbenchAudioPanel } from "./audioCalibration.ts";
 import { createWorkbenchAvatarPanel } from "./avatarStudio.ts";
+import { renderWorkbenchBrowserToolsPanel } from "./browserTools.ts";
 import { renderWorkbenchPolicyPanel } from "./policyComposer.ts";
 import { renderWorkbenchXrayPanel } from "./turnXray.ts";
 import { renderWorkbenchWave2Panel } from "./wave2Panel.ts";
@@ -41,6 +43,7 @@ const panelMap: Record<WorkbenchTab, HTMLElement> = {
   audio: requireEl<HTMLElement>("panel-audio"),
   avatar: requireEl<HTMLElement>("panel-avatar"),
   extensions: requireEl<HTMLElement>("panel-extensions"),
+  browser: requireEl<HTMLElement>("panel-browser"),
 };
 const navButtons = Array.from(document.querySelectorAll<HTMLButtonElement>(".wb-nav-btn"));
 
@@ -50,6 +53,7 @@ let lastPolicy: PolicyComposerSnapshot | null = null;
 let lastXray: TurnXraySnapshot | null = null;
 let lastAvatar: AvatarStudioSnapshot | null = null;
 let lastWave2: Wave2Snapshot | null = null;
+let lastWebMcp: WebMcpInspectorSnapshot | null = null;
 const xrayState = { selectedTurnId: null as string | null };
 
 const setStatus = (msg: string): void => {
@@ -75,6 +79,24 @@ function selectTab(next: WorkbenchTab): void {
     panelMap[key].hidden = key !== next;
   });
   avatarPanel.setActive(next === "avatar");
+  if (next === "browser" && !lastWebMcp) {
+    void refreshWebMcpOnly();
+  }
+}
+
+async function refreshWebMcpOnly(): Promise<void> {
+  try {
+    lastWebMcp = await window.workbench.webMcp.getStatus();
+    renderWorkbenchBrowserToolsPanel(panelMap.browser, lastWebMcp, {
+      webMcp: window.workbench.webMcp,
+      setStatus,
+      refresh: async () => {
+        await refreshWebMcpOnly();
+      },
+    });
+  } catch (error) {
+    setStatus(error instanceof Error ? error.message : String(error));
+  }
 }
 
 for (const btn of navButtons) {
@@ -264,24 +286,51 @@ function renderAll(): void {
     setStatus,
     refresh,
   });
+
+  if (lastWebMcp) {
+    renderWorkbenchBrowserToolsPanel(panelMap.browser, lastWebMcp, {
+      webMcp: window.workbench.webMcp,
+      setStatus,
+      refresh,
+    });
+  }
 }
 
 async function refresh(): Promise<void> {
   refreshBtn.disabled = true;
   try {
-    const [mc, policy, xray, avatar, wave2] = await Promise.all([
+    const [mcRes, policyRes, xrayRes, avatarRes, wave2Res, webMcpRes] = await Promise.allSettled([
       window.workbench.missionControl.getSnapshot(),
       window.workbench.studioTools.getPolicyComposerSnapshot(),
       window.workbench.studioTools.getTurnXraySnapshot(),
       window.workbench.studioTools.getAvatarStudioSnapshot(),
       window.workbench.wave2.getSnapshot(),
+      window.workbench.webMcp.getStatus(),
     ]);
-    lastMc = mc as MissionControlM4Snapshot;
-    lastPolicy = policy;
-    lastXray = xray;
-    lastAvatar = avatar;
-    lastWave2 = wave2;
+    if (mcRes.status === "fulfilled") lastMc = mcRes.value as MissionControlM4Snapshot;
+    if (policyRes.status === "fulfilled") lastPolicy = policyRes.value;
+    if (xrayRes.status === "fulfilled") lastXray = xrayRes.value;
+    if (avatarRes.status === "fulfilled") lastAvatar = avatarRes.value;
+    if (wave2Res.status === "fulfilled") lastWave2 = wave2Res.value;
+    if (webMcpRes.status === "fulfilled") {
+      lastWebMcp = webMcpRes.value;
+      renderWorkbenchBrowserToolsPanel(panelMap.browser, lastWebMcp, {
+        webMcp: window.workbench.webMcp,
+        setStatus,
+        refresh: async () => {
+          await refreshWebMcpOnly();
+        },
+      });
+    }
     renderAll();
+    const firstErr = [mcRes, policyRes, xrayRes, avatarRes, wave2Res, webMcpRes].find(
+      (r): r is PromiseRejectedResult => r.status === "rejected",
+    );
+    if (firstErr) {
+      setStatus(
+        firstErr.reason instanceof Error ? firstErr.reason.message : String(firstErr.reason),
+      );
+    }
   } catch (error) {
     setStatus(error instanceof Error ? error.message : String(error));
   } finally {

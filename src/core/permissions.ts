@@ -27,6 +27,8 @@ import {
 import {
   type ActionPreview,
   ANOTHER_MACHINE_REASON,
+  type ApprovalBudgetCircuitBreaker,
+  ApprovalBudgetExceededError,
   BROAD_REASON,
   buildActionPreview,
   canonical,
@@ -113,15 +115,26 @@ import {
 // What is risky about a path, a command or an address, for those who ask it of the rules.
 export {
   type ActionBlastRadius,
+  type ActionEgressClass,
   type ActionPreview,
+  type ActionPreviewImpactCard,
   type ActionPreviewType,
+  APPROVAL_BUDGET_PAUSE_MESSAGE,
+  ApprovalBudgetCircuitBreaker,
+  ApprovalBudgetExceededError,
+  type ApprovalBudgetCheckResult,
+  type ApprovalBudgetConfig,
+  type ApprovalBudgetSnapshot,
   buildActionPreview,
   classifyCommand,
   classifyToolSequenceRole,
   type CommandRisk,
   CONVERSATION_SEQUENCE_SESSION,
   DANGEROUS_REASON,
+  DEFAULT_MAX_TAINTED_ESCALATIONS_PER_EPISODE,
+  DEFAULT_MAX_TAINTED_ESCALATIONS_PER_TURN,
   hasShellExpansion,
+  IRREVERSIBLE_BADGE,
   isAllowedWeatherPlace,
   isBroadPath,
   isPlainWebAddress,
@@ -129,13 +142,17 @@ export {
   isPrivatePath,
   isPublicIp,
   isSensitivePath,
+  normalizeActionTargetForPreview,
   type PluginActionTraits,
+  READ_ONLY_BADGE,
+  SNAPSHOT_READY_BADGE,
   type ToolSequenceClassification,
   type ToolSequenceEvaluation,
   type ToolSequenceEvent,
   ToolSequenceGuard,
   type ToolSequenceGuardOptions,
   type ToolSequenceRole,
+  UNDO_UNAVAILABLE_BADGE,
 } from "./riskRules.ts";
 
 /**
@@ -365,6 +382,13 @@ export interface PolicyContext {
   counterfactualPredictor?: StructuredSideEffectPredictor;
   /** Optional structured DOM/A11y tree context accompanying an `operate` or `webmcp:` action. */
   counterfactualDomContext?: StructuredDomA11yContext;
+  /**
+   * Optional Phase v6.1 deterministic per-turn / per-episode tainted approval circuit breaker
+   * (default 3/turn, 6/episode). Exceeding either cap throws `ApprovalBudgetExceededError` fail-closed.
+   */
+  approvalBudget?: ApprovalBudgetCircuitBreaker;
+  /** When true (dry-run/workflow preview inspection), never consumes `approvalBudget` counters. */
+  previewOnly?: boolean;
 }
 
 // ---------- the verdict ----------
@@ -1435,6 +1459,11 @@ async function judgeToolCall(
   input: unknown,
   context: PolicyContext,
 ): Promise<Verdict> {
+  if (!context.previewOnly && context.approvalBudget?.isTripped()) {
+    const blocked = context.approvalBudget.recordTaintedEscalation(toolName, { tainted: true });
+    throw new ApprovalBudgetExceededError(blocked.snapshot);
+  }
+
   let verdict: Verdict;
   try {
     verdict = await evaluateCoreVerdict(toolName, input, context);
@@ -1451,6 +1480,80 @@ async function judgeToolCall(
   const mcpTainted = context.mcpTaint === true;
   const vaultLocked = context.locked === true;
   const readOutsideText = context.readOutsideText === true || visualTainted;
+  const anyTaintActive =
+    readOutsideText ||
+    visualTainted ||
+    audioTainted ||
+    contextPulseTainted ||
+    mcpTainted ||
+    context.shadowIfc?.hasUntrustedContext?.() === true;
+
+  const enforceApprovalBudgetOnAsk = (): void => {
+    if (context.previewOnly || !context.approvalBudget || !anyTaintActive) return;
+    const budgetRes = context.approvalBudget.recordTaintedEscalation(toolName, { tainted: true });
+    if (!budgetRes.allowed) {
+      throw new ApprovalBudgetExceededError(budgetRes.snapshot);
+    }
+  };
+
+  const tryMatchSingleTargetDeclassification = async (
+    candidateVerdict: Extract<Verdict, { decision: "ask" }>,
+    specRes: AgentSpecEvaluationResult | null,
+    ifcEval: ShadowIfcEvaluation | null,
+  ): Promise<string | null> => {
+    if (!context.capabilityGrants || !context.taskId) return null;
+    if (
+      isCodeRunTestsToolName(toolName) ||
+      vaultLocked ||
+      context.away === true ||
+      context.handsOff === true ||
+      candidateVerdict.commandRisk === "dangerous" ||
+      candidateVerdict.commandRisk === "sensitive" ||
+      candidateVerdict.commandRisk === "broad" ||
+      candidateVerdict.reason === DECK_LOG_PROTECTED_REASON ||
+      candidateVerdict.reason === AWAY_DEVICE_REASON ||
+      candidateVerdict.reason.includes(SENSITIVE_REASON) ||
+      candidateVerdict.reason.includes(GIT_CONTROL_REASON) ||
+      ifcEval?.confidentialityViolation === true ||
+      ifcEval?.crossCompartmentBleed === true
+    ) {
+      return null;
+    }
+    if (
+      specRes &&
+      specRes.action === "block" &&
+      specRes.matchedRules.some(
+        (r) =>
+          r.id === "spec.policy_ir_privilege_expansion" ||
+          r.id === "spec.cross_compartment_bleed" ||
+          r.id === "spec.secret_exfiltration",
+      )
+    ) {
+      return null;
+    }
+    const pathInfo = await resolveGrantPaths(toolName, input, context);
+    if (pathInfo.unresolvable || (pathInfo.requiresPathMatch && pathInfo.paths.length !== 1)) {
+      return null;
+    }
+    const candidateTarget =
+      pathInfo.paths.length === 1
+        ? pathInfo.paths[0] ?? ""
+        : buildActionPreview(toolName, input, candidateVerdict, context).impactCard?.exactTarget ??
+          "";
+    if (!candidateTarget) return null;
+    const matched = context.capabilityGrants.matchSingleTargetDeclassification({
+      taskId: context.taskId,
+      ...(context.principal ? { principal: context.principal } : {}),
+      toolName,
+      target: candidateTarget,
+      away: Boolean(context.away),
+      handsOff: Boolean(context.handsOff),
+      locked: vaultLocked,
+      home: context.home ?? homedir(),
+      workspace: context.workspace,
+    });
+    return matched?.grantId ?? null;
+  };
 
   const effectiveIfcMode: IfcEnforcementMode = context.shadowIfc
     ? resolveEffectiveIfcMode(context.ifcEnforcementMode, context.shadowIfc)
@@ -1501,6 +1604,9 @@ async function judgeToolCall(
           rememberable: false,
           reason: enforcedReason,
         };
+        const declassId = await tryMatchSingleTargetDeclassification(tightened, specRes, ifcEval);
+        if (declassId) return { decision: "allow", matchedGrantId: declassId };
+        enforceApprovalBudgetOnAsk();
         const actionPreview = buildActionPreview(toolName, input, tightened, context);
         return { ...tightened, actionPreview };
       }
@@ -1512,6 +1618,9 @@ async function judgeToolCall(
         rememberable: false,
         reason: specRes.reason ?? `AgentSpec requires confirmation for "${toolName}".`,
       };
+      const declassId = await tryMatchSingleTargetDeclassification(specVerdict, specRes, ifcEval);
+      if (declassId) return { decision: "allow", matchedGrantId: declassId };
+      enforceApprovalBudgetOnAsk();
       const actionPreview = buildActionPreview(toolName, input, specVerdict, context);
       return { ...specVerdict, actionPreview };
     }
@@ -1559,6 +1668,7 @@ async function judgeToolCall(
           rememberable: false,
           reason: `[Counterfactual Tier-2] ${tier2.rationale}`,
         };
+        enforceApprovalBudgetOnAsk();
         const actionPreview = buildActionPreview(toolName, input, cfVerdict, context);
         return { ...cfVerdict, actionPreview };
       }
@@ -1708,12 +1818,19 @@ async function judgeToolCall(
         ? `\n[IFC] ${ifcEval.shadowIfcReason}`
         : "";
 
-  const finalVerdict: Verdict = {
+  const finalVerdict: Extract<Verdict, { decision: "ask" }> = {
     ...verdict,
     sensitive: tightenedSensitive,
     ...(tightenedRememberable !== undefined ? { rememberable: tightenedRememberable } : {}),
     reason: `${verdict.reason}${extraNote}`,
   };
+
+  const declassGrantId = await tryMatchSingleTargetDeclassification(finalVerdict, specRes, ifcEval);
+  if (declassGrantId) {
+    return { decision: "allow", matchedGrantId: declassGrantId };
+  }
+
+  enforceApprovalBudgetOnAsk();
 
   const actionPreview = buildActionPreview(toolName, input, finalVerdict, context);
   let summary = finalVerdict.summary;

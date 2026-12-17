@@ -1,5 +1,6 @@
 import type { MissionControlBridge } from "./missionControl.ts";
 import type { StudioToolsBridge } from "./studioTools.ts";
+import type { WebMcpWorkbenchBridge } from "./v61IfcWebMcpIpc.ts";
 import type { Wave2Bridge } from "./wave2Control.ts";
 
 /**
@@ -14,7 +15,8 @@ export type WorkbenchTab =
   | "xray"
   | "audio"
   | "avatar"
-  | "extensions";
+  | "extensions"
+  | "browser";
 
 export interface WorkbenchTabMeta {
   id: WorkbenchTab;
@@ -30,12 +32,14 @@ export const WORKBENCH_TABS: readonly WorkbenchTabMeta[] = [
   { id: "audio", label: "Audio & AEC", shortDesc: "Room echo, barge-in & wake gate" },
   { id: "avatar", label: "Avatar Studio", shortDesc: "Stage framing, lighting & props" },
   { id: "extensions", label: "Extensions & Sync", shortDesc: "Vault RAG, LAN peers & plugins" },
+  { id: "browser", label: "Browser Tools", shortDesc: "WebMCP origins, schemas & kill-switch" },
 ];
 
 export interface WorkbenchBridge {
   missionControl: MissionControlBridge;
   studioTools: StudioToolsBridge;
   wave2: Wave2Bridge;
+  webMcp: WebMcpWorkbenchBridge;
   onSelectTab(cb: (tab: WorkbenchTab) => void): () => void;
   /** Her repair log changed: the Repair log card reads it again. Carries nothing. */
   onRepairsChanged(cb: () => void): () => void;

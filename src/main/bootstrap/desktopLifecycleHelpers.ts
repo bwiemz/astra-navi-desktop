@@ -15,6 +15,10 @@ import type {
 } from "../../daemon/attachedClient.ts";
 import type { AstraDaemon } from "../../daemon/runtime.ts";
 import type { PluginSandboxPlatformSummary } from "../../shared/wasmPluginSandbox.ts";
+import {
+  createCleanTaintLineageSnapshot,
+  TAINT_LINEAGE_EVENT_CHANNEL,
+} from "../approvalPreviewIpc.ts";
 import type { ModelFiles } from "../modelFiles.ts";
 import { resolveUnifiedDesktopKeyring } from "../safeStorageKeyring.ts";
 import type { VoiceController } from "../voiceControl.ts";
@@ -265,6 +269,7 @@ export async function clearContextTaintHelper(deps: {
     deps.daemon?.getHandoffContinuity()?.clearThread();
     deps.setLatestContextTainted(false);
     deps.sendToWindow("chat:context-taint", false);
+    deps.sendToWindow(TAINT_LINEAGE_EVENT_CHANNEL, deps.brain.getTaintLineageSnapshot());
     deps.sendPresence();
     return { cleared: res.cleared };
   }
@@ -275,6 +280,7 @@ export async function clearContextTaintHelper(deps: {
     if (res?.cleared) {
       deps.setLatestContextTainted(false);
       deps.sendToWindow("chat:context-taint", false);
+      deps.sendToWindow(TAINT_LINEAGE_EVENT_CHANNEL, createCleanTaintLineageSnapshot());
       deps.sendPresence();
     }
     return { cleared: res?.cleared === true };

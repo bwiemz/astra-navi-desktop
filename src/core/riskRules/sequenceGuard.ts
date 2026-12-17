@@ -442,6 +442,13 @@ export function classifyToolSequenceRole(
     return { ...named, ...plugin };
   }
 
+  if (toolName.startsWith("webmcp:")) {
+    const rest = toolName.slice("webmcp:".length);
+    // Every WebMCP invocation forwards arguments into untrusted remote webpage JS, so it is
+    // ALWAYS classified as external egress under OWASP MCP10 regardless of page hints.
+    return { role: "exfil_egress", sensitive: true, target: rest };
+  }
+
   if (toolName.startsWith("mcp:")) {
     const rest = toolName.slice("mcp:".length);
     const dot = rest.lastIndexOf(".");
@@ -724,4 +731,219 @@ export function sanitizeVisualText(raw: string, maxChars = 5000): string {
     cleaned = next;
   }
   return cleaned.length > safeMax ? cleaned.slice(0, safeMax) : cleaned;
+}
+
+// ---------- deterministic per-episode approval budget circuit breaker (Phase v6.1) ----------
+
+export const DEFAULT_MAX_TAINTED_ESCALATIONS_PER_TURN = 3;
+export const DEFAULT_MAX_TAINTED_ESCALATIONS_PER_EPISODE = 6;
+export const APPROVAL_BUDGET_PAUSE_MESSAGE =
+  "Paused: untrusted external content triggered too many action requests";
+
+export interface ApprovalBudgetConfig {
+  /** Max tainted escalation prompts allowed in a single turn (default: 3). */
+  readonly maxPerTurn?: number;
+  /** Max tainted escalation prompts allowed across a whole episode (default: 6). */
+  readonly maxPerEpisode?: number;
+}
+
+export interface ApprovalBudgetSnapshot {
+  readonly turnEscalations: number;
+  readonly episodeEscalations: number;
+  readonly maxPerTurn: number;
+  readonly maxPerEpisode: number;
+  readonly tripped: boolean;
+  readonly trippedScope: "turn" | "episode" | null;
+  readonly pausedMessage: string | null;
+  readonly blockedAttemptsAfterTrip: number;
+  readonly recentTools: readonly string[];
+  readonly tripGeneration: number;
+}
+
+export interface ApprovalBudgetCheckResult {
+  readonly allowed: boolean;
+  readonly tripped: boolean;
+  readonly justTripped: boolean;
+  readonly scope: "turn" | "episode" | null;
+  readonly snapshot: ApprovalBudgetSnapshot;
+}
+
+/**
+ * Thrown fail-closed when untrusted external content exceeds the deterministic per-turn (`3`)
+ * or per-episode (`6`) approval escalation budget, halting the active agent loop automatically.
+ */
+export class ApprovalBudgetExceededError extends Error {
+  readonly code = "APPROVAL_BUDGET_EXCEEDED" as const;
+  readonly snapshot: ApprovalBudgetSnapshot;
+
+  constructor(snapshot: ApprovalBudgetSnapshot) {
+    super(snapshot.pausedMessage ?? APPROVAL_BUDGET_PAUSE_MESSAGE);
+    this.name = "ApprovalBudgetExceededError";
+    this.snapshot = snapshot;
+  }
+}
+
+/**
+ * Deterministic anti-approval-spamming circuit breaker (`Phase v6.1`).
+ *
+ * - Default hard caps: max `3` tainted escalations per turn / `6` per episode.
+ * - Exceeding either cap halts the agent loop automatically (fail-closed) and surfaces ONE calm
+ *   summary card (`APPROVAL_BUDGET_PAUSE_MESSAGE`) instead of confirmation fatigue.
+ * - Untrusted tool outputs can NEVER reset or decrement the counters: ONLY an explicit trusted
+ *   owner turn (`beginTrustedOwnerTurn({ source: "trusted_owner" })`) resets the per-turn counter,
+ *   and ONLY an explicit trusted owner episode reset (`resetEpisode({ source: "trusted_owner_reset" })`)
+ *   resets the per-episode counter.
+ */
+export class ApprovalBudgetCircuitBreaker {
+  private readonly maxPerTurn: number;
+  private readonly maxPerEpisode: number;
+  private turnEscalations = 0;
+  private episodeEscalations = 0;
+  private tripped = false;
+  private trippedScope: "turn" | "episode" | null = null;
+  private blockedAttemptsAfterTrip = 0;
+  private tripGeneration = 0;
+  private readonly recentTools: string[] = [];
+
+  constructor(config: ApprovalBudgetConfig = {}) {
+    const perTurn = config.maxPerTurn ?? DEFAULT_MAX_TAINTED_ESCALATIONS_PER_TURN;
+    const perEpisode = config.maxPerEpisode ?? DEFAULT_MAX_TAINTED_ESCALATIONS_PER_EPISODE;
+    this.maxPerTurn = Math.max(1, Math.floor(Number.isFinite(perTurn) ? perTurn : 3));
+    this.maxPerEpisode = Math.max(
+      this.maxPerTurn,
+      Math.floor(Number.isFinite(perEpisode) ? perEpisode : 6),
+    );
+  }
+
+  isTripped(): boolean {
+    return this.tripped;
+  }
+
+  snapshot(): ApprovalBudgetSnapshot {
+    return {
+      turnEscalations: this.turnEscalations,
+      episodeEscalations: this.episodeEscalations,
+      maxPerTurn: this.maxPerTurn,
+      maxPerEpisode: this.maxPerEpisode,
+      tripped: this.tripped,
+      trippedScope: this.trippedScope,
+      pausedMessage: this.tripped ? APPROVAL_BUDGET_PAUSE_MESSAGE : null,
+      blockedAttemptsAfterTrip: this.blockedAttemptsAfterTrip,
+      recentTools: [...this.recentTools],
+      tripGeneration: this.tripGeneration,
+    };
+  }
+
+  /**
+   * Records a tainted approval escalation attempt.
+   *
+   * - When already tripped, ALWAYS fails closed (`allowed: false`, `justTripped: false`).
+   * - When `options.tainted` is false and not tripped, consumes zero budget (`allowed: true`).
+   * - When `turnEscalations > maxPerTurn` or `episodeEscalations > maxPerEpisode`, trips the
+   *   circuit breaker (`allowed: false`, `justTripped: true`) to halt the agent loop.
+   */
+  recordTaintedEscalation(
+    toolName: string,
+    options: { readonly tainted: boolean },
+  ): ApprovalBudgetCheckResult {
+    if (this.tripped) {
+      this.blockedAttemptsAfterTrip += 1;
+      return {
+        allowed: false,
+        tripped: true,
+        justTripped: false,
+        scope: this.trippedScope,
+        snapshot: this.snapshot(),
+      };
+    }
+    if (!options.tainted) {
+      return {
+        allowed: true,
+        tripped: false,
+        justTripped: false,
+        scope: null,
+        snapshot: this.snapshot(),
+      };
+    }
+
+    const cleanTool = toolName.trim().slice(0, 80) || "unknown_tool";
+    this.turnEscalations += 1;
+    this.episodeEscalations += 1;
+    this.recentTools.push(cleanTool);
+    if (this.recentTools.length > 12) {
+      this.recentTools.shift();
+    }
+
+    if (this.episodeEscalations > this.maxPerEpisode) {
+      this.tripped = true;
+      this.trippedScope = "episode";
+      this.tripGeneration += 1;
+      return {
+        allowed: false,
+        tripped: true,
+        justTripped: true,
+        scope: "episode",
+        snapshot: this.snapshot(),
+      };
+    }
+    if (this.turnEscalations > this.maxPerTurn) {
+      this.tripped = true;
+      this.trippedScope = "turn";
+      this.tripGeneration += 1;
+      return {
+        allowed: false,
+        tripped: true,
+        justTripped: true,
+        scope: "turn",
+        snapshot: this.snapshot(),
+      };
+    }
+    return {
+      allowed: true,
+      tripped: false,
+      justTripped: false,
+      scope: null,
+      snapshot: this.snapshot(),
+    };
+  }
+
+  /**
+   * Begins a fresh trusted owner turn. Resets ONLY `turnEscalations` (never `episodeEscalations`),
+   * and lifts a `"turn"`-scoped trip ONLY if the episode cap has not been reached.
+   * Refuses any untrusted / tool-output-initiated reset attempt fail-closed.
+   */
+  beginTrustedOwnerTurn(input: {
+    readonly source: "trusted_owner" | "untrusted_tool" | "external_event";
+  }): { readonly accepted: boolean; readonly snapshot: ApprovalBudgetSnapshot } {
+    if (input.source !== "trusted_owner") {
+      return { accepted: false, snapshot: this.snapshot() };
+    }
+    this.turnEscalations = 0;
+    if (this.tripped && this.trippedScope === "turn" && this.episodeEscalations < this.maxPerEpisode) {
+      this.tripped = false;
+      this.trippedScope = null;
+      this.blockedAttemptsAfterTrip = 0;
+    }
+    return { accepted: true, snapshot: this.snapshot() };
+  }
+
+  /**
+   * Resets both per-turn and per-episode counters ONLY on explicit trusted owner action
+   * (e.g., new conversation, "Start fresh topic" excision, or explicit local owner UI reset).
+   * Untrusted tool outputs or external events can NEVER reset the episode budget.
+   */
+  resetEpisode(input: {
+    readonly source: "trusted_owner_reset" | "untrusted_tool" | "external_event";
+  }): { readonly accepted: boolean; readonly snapshot: ApprovalBudgetSnapshot } {
+    if (input.source !== "trusted_owner_reset") {
+      return { accepted: false, snapshot: this.snapshot() };
+    }
+    this.turnEscalations = 0;
+    this.episodeEscalations = 0;
+    this.tripped = false;
+    this.trippedScope = null;
+    this.blockedAttemptsAfterTrip = 0;
+    this.recentTools.length = 0;
+    return { accepted: true, snapshot: this.snapshot() };
+  }
 }

@@ -68,6 +68,7 @@ export interface V5RuntimeHandlers {
 export function createV5RuntimeHandlers(deps: V5RuntimeWiringDeps): V5RuntimeHandlers {
   const roomProtocols = createRoomProtocolsHandlers({
     config: deps.config,
+    getBrain: deps.getBrain,
     getResourceGovernor: deps.getResourceGovernor,
     getMcpHub: deps.getMcpHub,
     getSequenceGuard: deps.getSequenceGuard,

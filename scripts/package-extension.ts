@@ -120,6 +120,7 @@ const firefoxManifest: Record<string, unknown> = {
 const assetRelPaths = [
   "background.js",
   "content.js",
+  "webmcp-main.js",
   "icons/icon-16.png",
   "icons/icon-32.png",
   "icons/icon-48.png",

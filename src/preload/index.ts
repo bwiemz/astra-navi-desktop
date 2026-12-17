@@ -45,12 +45,20 @@ import type {
   StageUiOpenState,
   StageWorkPresence,
 } from "../shared/workPresence.ts";
+import type { ApprovalBudgetSnapshot } from "../core/riskRules.ts";
+import type { TaintLineageSnapshot } from "../core/shadowIfc.ts";
 import type {
   McpElicitationDecisionPayload,
   McpElicitationPendingPrompt,
   McpElicitationResolvedEvent,
   McpElicitationRespondResult,
 } from "../shared/v6MountedIpc.ts";
+import type {
+  DeclassifyTargetOnceRequest,
+  DeclassifyTargetOnceResult,
+  SavedTaskActionPreviewInput,
+  SavedTaskActionPreviewResult,
+} from "../shared/v61IfcWebMcpIpc.ts";
 
 const bridge: AichanBridge = {
   ready: () => ipcRenderer.invoke("app:ready") as Promise<AppState>,
@@ -98,6 +106,12 @@ const bridge: AichanBridge = {
     ipcRenderer.invoke("chat:clear-context-taint") as Promise<{ cleared: boolean }>,
   onContextTaintChange: (listener) => {
     ipcRenderer.on("chat:context-taint", (_event, tainted: boolean) => listener(tainted));
+  },
+  onTaintLineageChange: (listener) => {
+    const handler = (_event: Electron.IpcRendererEvent, lineage: TaintLineageSnapshot): void =>
+      listener(lineage);
+    ipcRenderer.on("chat:context-taint-lineage", handler);
+    return () => ipcRenderer.off("chat:context-taint-lineage", handler);
   },
   onVoiceEvent: (listener) => {
     ipcRenderer.on("voice:event", (_event, payload: VoiceEvent) => listener(payload));
@@ -339,6 +353,27 @@ const bridge: AichanBridge = {
       ipcRenderer.on("mcpElicitation:resolved", handler);
       return () => ipcRenderer.off("mcpElicitation:resolved", handler);
     },
+  },
+  approvalPreview: {
+    getTaintLineage: () =>
+      ipcRenderer.invoke("approvalPreview:taint-lineage") as Promise<TaintLineageSnapshot>,
+    declassifyTargetOnce: (input: DeclassifyTargetOnceRequest) =>
+      ipcRenderer.invoke(
+        "approvalPreview:declassify-target-once",
+        input,
+      ) as Promise<DeclassifyTargetOnceResult>,
+    previewSavedTask: (input: SavedTaskActionPreviewInput) =>
+      ipcRenderer.invoke(
+        "approvalPreview:preview-saved-task",
+        input,
+      ) as Promise<SavedTaskActionPreviewResult>,
+    getApprovalBudget: () =>
+      ipcRenderer.invoke("approvalPreview:budget-status") as Promise<ApprovalBudgetSnapshot>,
+    resetApprovalBudget: () =>
+      ipcRenderer.invoke("approvalPreview:budget-reset") as Promise<{
+        ok: boolean;
+        snapshot: ApprovalBudgetSnapshot;
+      }>,
   },
 };
 

@@ -187,6 +187,8 @@
           tabId: tab.id,
           frameId: 0,
           exactOrigin: tabOrigin,
+          apiSurface:
+            typeof res.data.apiSurface === "string" ? res.data.apiSurface : "none",
         });
         return;
       }

@@ -3156,3 +3156,193 @@ body[data-balloon-below="true"] .balloon::after {
   gap: 8px;
   margin-top: 4px;
 }
+
+/* Phase v6.1 Track 1: 4-Row ActionPreview Impact Card, Taint Provenance Drawer & Approval Budget Card */
+.taint-provenance-toggle {
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-weight: 700;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.taint-provenance-toggle:hover,
+.taint-provenance-toggle:focus-visible {
+  text-decoration: underline;
+  outline: none;
+}
+
+.taint-provenance-drawer {
+  margin: 4px 0 8px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid rgba(251, 191, 36, 0.35);
+  background: rgba(15, 23, 42, 0.88);
+  color: var(--starlight);
+  font-size: 0.84em;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.taint-provenance-drawer[hidden] {
+  display: none;
+}
+
+.taint-provenance-summary {
+  margin: 0;
+  font-weight: 700;
+  line-height: 1.35;
+}
+
+.taint-provenance-mode {
+  margin: 0;
+  color: var(--nebula);
+  font-size: 0.92em;
+}
+
+.taint-provenance-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.taint-provenance-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px;
+  border-radius: 6px;
+  background: rgba(30, 41, 59, 0.72);
+}
+
+.taint-provenance-kind {
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 0.82em;
+  font-weight: 800;
+  background: rgba(56, 189, 248, 0.2);
+  color: var(--holo);
+}
+
+.taint-provenance-kind[data-kind="webmcp"] {
+  background: rgba(251, 191, 36, 0.2);
+  color: var(--beacon);
+}
+
+.taint-provenance-meta {
+  color: var(--nebula);
+  font-size: 0.88em;
+}
+
+.approval-budget-card {
+  margin: 6px 0 8px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid rgba(251, 191, 36, 0.5);
+  background: rgba(30, 24, 16, 0.92);
+  color: var(--starlight);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.approval-budget-card[hidden] {
+  display: none;
+}
+
+.approval-budget-title {
+  margin: 0;
+  font-weight: 800;
+  color: var(--beacon);
+}
+
+.approval-budget-detail {
+  margin: 0;
+  font-size: 0.86em;
+  line-height: 1.4;
+  color: var(--nebula);
+}
+
+.approval-budget-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.permission-impact-card {
+  margin: 6px 0;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--edge);
+  background: rgba(15, 23, 42, 0.7);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 0.84em;
+}
+
+.permission-impact-card[hidden] {
+  display: none;
+}
+
+.permission-impact-row {
+  display: grid;
+  grid-template-columns: 96px 1fr;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.permission-impact-row dt {
+  margin: 0;
+  font-weight: 700;
+  color: var(--nebula);
+}
+
+.permission-impact-row dd {
+  margin: 0;
+  color: var(--starlight);
+  word-break: break-word;
+}
+
+.permission-impact-badge {
+  display: inline-block;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-weight: 800;
+  font-size: 0.9em;
+}
+
+.permission-impact-badge[data-tone="snapshot"] {
+  background: rgba(34, 197, 94, 0.2);
+  color: #86efac;
+}
+
+.permission-impact-badge[data-tone="irreversible"] {
+  background: rgba(244, 63, 94, 0.22);
+  color: #fda4af;
+}
+
+.permission-impact-badge[data-tone="read-only"] {
+  background: rgba(56, 189, 248, 0.2);
+  color: var(--holo);
+}
+
+.permission-impact-badge[data-tone="warning"] {
+  background: rgba(251, 191, 36, 0.22);
+  color: var(--beacon);
+}
+
+.permission-trust-once {
+  border-color: rgba(56, 189, 248, 0.5);
+}

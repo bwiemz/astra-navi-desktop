@@ -19,6 +19,7 @@ import type {
 import { NATIVE_VOICE_IPC_CHANNELS, type MicHotplugState } from "../../shared/nativeVoiceIpc.ts";
 import type { StageReachGeometry, StageUiOpenState } from "../../shared/workPresence.ts";
 import type { DesktopIpcDeps } from "../desktopIpc.ts";
+import { TAINT_LINEAGE_EVENT_CHANNEL } from "../approvalPreviewIpc.ts";
 import type { LiveSubtitlesController } from "../liveSubtitles.ts";
 import type { SettingsController } from "../settingsIpc.ts";
 import type { UpdateInhibitorKind } from "../signedUpdater.ts";
@@ -199,12 +200,15 @@ export function handleAttachedAuxEvent(
   },
 ): void {
   if (ev.event === "chat:context-taint" && ev.params && typeof ev.params === "object") {
-    const p = ev.params as { tainted?: unknown };
+    const p = ev.params as { tainted?: unknown; lineage?: unknown };
     const tainted = p.tainted === true;
     if (tainted !== deps.getLatestContextTainted()) {
       deps.setLatestContextTainted(tainted);
       deps.sendToWindow("chat:context-taint", tainted);
       deps.sendPresence();
+    }
+    if (p.lineage && typeof p.lineage === "object") {
+      deps.sendToWindow(TAINT_LINEAGE_EVENT_CHANNEL, p.lineage);
     }
   } else if (
     ev.event === "models:custom:progress" &&
@@ -376,15 +380,19 @@ export function buildDesktopIpcExtraHandlers(deps: {
   const { config, settings } = deps;
   return {
     onDropOutsideText: () => {
-      deps.getDaemon()?.getBrain()?.noteDroppedOutsideText();
+      const brain = deps.getDaemon()?.getBrain();
+      brain?.noteDroppedOutsideText();
       deps.setLatestContextTainted(true);
       deps.sendToWindow("chat:context-taint", true);
+      if (brain) deps.sendToWindow(TAINT_LINEAGE_EVENT_CHANNEL, brain.getTaintLineageSnapshot());
       deps.sendPresence();
     },
     onDropVisualTaint: (ev) => {
-      deps.getDaemon()?.getBrain()?.noteDroppedVisualTaint(ev);
+      const brain = deps.getDaemon()?.getBrain();
+      brain?.noteDroppedVisualTaint(ev);
       deps.setLatestContextTainted(true);
       deps.sendToWindow("chat:context-taint", true);
+      if (brain) deps.sendToWindow(TAINT_LINEAGE_EVENT_CHANNEL, brain.getTaintLineageSnapshot());
       deps.sendPresence();
     },
     onMicHotplugState: (state) => {

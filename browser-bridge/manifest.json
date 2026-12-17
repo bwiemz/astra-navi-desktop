@@ -17,7 +17,15 @@
   "content_scripts": [
     {
       "matches": ["http://*/*", "https://*/*"],
+      "js": ["webmcp-main.js"],
+      "world": "MAIN",
+      "all_frames": false,
+      "run_at": "document_idle"
+    },
+    {
+      "matches": ["http://*/*", "https://*/*"],
       "js": ["content.js"],
+      "all_frames": false,
       "run_at": "document_idle"
     }
   ],

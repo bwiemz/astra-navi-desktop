@@ -11,12 +11,16 @@ import {
   type WindowsVolumeFsInfo,
 } from "./platform/winSandbox.ts";
 import {
+  type ActionPreview,
   canonical,
   hasShellExpansion,
+  IRREVERSIBLE_BADGE,
   isBroadPath,
   isInside,
   isPrivatePath,
   isSensitivePath,
+  SNAPSHOT_READY_BADGE,
+  UNDO_UNAVAILABLE_BADGE,
 } from "./riskRules.ts";
 import { clip, gitRunsProgramFor, runCommand, type CommandResult } from "./shell.ts";
 import { evaluatePlanConsensus, type PlanCandidate, type PlanConsensusResult } from "./planConsensus.ts";
@@ -3038,4 +3042,96 @@ export async function computeDryRunWritePreview(
     diff: cmp.text,
     summary: `[DRY-RUN] Would create ${targetPath} (${content.length} chars, +${cmp.added} lines):\n${cmp.text}`,
   };
+}
+
+/**
+ * Phase v6.1 Counterfactual Dry-Run Enricher for 4-Row ActionPreview Confirmation Cards.
+ *
+ * Computes real counterfactual file diffs (`computeDryRunWritePreview` + `compareText` from
+ * `textDiff.ts`), exact byte deltas, and dry-run shell safety summaries without mutating live
+ * host state.
+ */
+export async function enrichActionPreviewWithCounterfactual(
+  toolName: string,
+  input: unknown,
+  basePreview: ActionPreview,
+  context?: Pick<PolicyContext, "workspace" | "home" | "privateDirs">,
+): Promise<ActionPreview> {
+  const rec = (typeof input === "object" && input !== null ? input : {}) as Record<
+    string,
+    unknown
+  >;
+  const existingCard = basePreview.impactCard;
+  if (!existingCard) return basePreview;
+
+  if (toolName === "write_file") {
+    const rawPath = typeof rec["path"] === "string" ? rec["path"].trim() : "";
+    const content = typeof rec["content"] === "string" ? rec["content"] : "";
+    if (!rawPath) return basePreview;
+    const workspace = context?.workspace ?? process.cwd();
+    const resolvedTarget = isAbsolute(rawPath) ? rawPath : resolve(workspace, rawPath);
+    const prevInfo = await stat(resolvedTarget).catch(() => null);
+    const prevBytes = prevInfo?.isFile() ? prevInfo.size : 0;
+    const newBytes = Buffer.byteLength(content, "utf8");
+    const byteDelta = prevInfo?.isFile() ? newBytes - prevBytes : newBytes;
+    const dry = await computeDryRunWritePreview(resolvedTarget, content);
+    const sign = byteDelta >= 0 ? "+" : "-";
+    const absBytes = Math.abs(byteDelta);
+    const byteLabel =
+      absBytes < 1024 ? `${sign}${absBytes} B` : `${sign}${(absBytes / 1024).toFixed(1)} KB`;
+    return {
+      ...basePreview,
+      previewPayload: {
+        ...basePreview.previewPayload,
+        diff: dry.diff,
+        bytes: newBytes,
+        byteDelta,
+        existed: dry.existed,
+        addedLines: dry.added,
+        removedLines: dry.removed,
+        snapshotBacked: true,
+      },
+      impactCard: {
+        ...existingCard,
+        reversible: true,
+        snapshotAvailable: true,
+        snapshotBadge: SNAPSHOT_READY_BADGE,
+        fileCount: 1,
+        byteDelta,
+        blastRadiusLabel: `1 file · ${byteLabel} · Local only (no network egress)`,
+        counterfactualDiff: dry.diff || "(no line changes)",
+        counterfactualSummary: dry.existed
+          ? `Counterfactual diff: +${dry.added} / -${dry.removed} lines vs existing file (${byteLabel})`
+          : `Counterfactual diff: new file (+${dry.added} lines, ${byteLabel})`,
+      },
+    };
+  }
+
+  if (toolName === "run_command" || toolName === "start_mission") {
+    const cmd = typeof rec["command"] === "string" ? rec["command"] : "";
+    if (!cmd) return basePreview;
+    const workspace = context?.workspace ?? process.cwd();
+    const home = context?.home ?? homedir();
+    const safety = await assessDryRunCommandSafety(cmd, workspace, home, {
+      ...(context?.privateDirs ? { privateDirs: context.privateDirs } : {}),
+    }).catch(() => ({ safe: false, reason: "non-executing simulation" }));
+    const snapshotBadge = basePreview.irreversible
+      ? IRREVERSIBLE_BADGE
+      : existingCard.snapshotAvailable
+        ? SNAPSHOT_READY_BADGE
+        : UNDO_UNAVAILABLE_BADGE;
+    const summaryText = safety.safe
+      ? "Counterfactual dry-run check: read-only / workspace-confined command"
+      : `Counterfactual dry-run note: ${safety.reason ?? "non-executing simulation"}`;
+    return {
+      ...basePreview,
+      impactCard: {
+        ...existingCard,
+        snapshotBadge,
+        counterfactualSummary: summaryText,
+      },
+    };
+  }
+
+  return basePreview;
 }

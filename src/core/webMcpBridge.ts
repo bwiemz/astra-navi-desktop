@@ -16,7 +16,12 @@ import {
   type McpObjectParamsSchema,
 } from "./mcpTools.ts";
 import { isBankingOrFinancialOrigin } from "./operateRules.ts";
-import { isSensitivePath, ToolSequenceGuard } from "./riskRules.ts";
+import {
+  buildActionPreview,
+  isSensitivePath,
+  ToolSequenceGuard,
+  type ActionPreview,
+} from "./riskRules.ts";
 import { withoutSecrets } from "./secrets.ts";
 import {
   createUntrustedLabel,
@@ -26,27 +31,31 @@ import {
 } from "./shadowIfc.ts";
 
 /**
- * Phase v5.2 `WebMCP` (`navigator.modelContext`) Untrusted Policy Bridge (`src/core/webMcpBridge.ts`).
+ * Phase v5.2 + v6.1 Chrome 150+ `WebMCP` (`document.modelContext ?? navigator.modelContext` +
+ * declarative HTML `<form toolname="..." tooldescription="...">`) Untrusted Policy Bridge
+ * (`src/core/webMcpBridge.ts`).
  *
  * Security & Confused-Deputy / MCPTox Defense Invariants (Fail-Closed):
  * 1. **Hard Origin + Session Binding:** Every discovered page tool and every invocation binds
  *    strictly to `(tabId, frameId === 0, exactOrigin, documentSessionNonce)`. Cross-origin
  *    iframes (`frameId !== 0` or `frameOrigin !== exactOrigin`), opaque `"null"` origins,
- *    non-HTTP(S) schemes, banking/financial origins, incognito tabs, and `ExclusionPolicy`
- *    origins are strictly refused.
+ *    non-HTTP(S) schemes, cross-origin declarative `<form action>`, banking/financial origins,
+ *    incognito tabs, and `ExclusionPolicy` origins are strictly refused.
  * 2. **Kill-Criterion Auto-Disable (`mutationsDisabled = true`):** On ANY origin mismatch,
- *    cross-origin iframe escalation, stale/replayed `documentSessionNonce`, or navigation race,
- *    `disableWebMcpMutations(reason)` immediately trips `mutationsDisabled = true`, blocking ALL
- *    further WebMCP mutations fail-closed until explicitly reset by Captain.
+ *    cross-origin iframe escalation, cookie-exfiltration attempt, stale/replayed
+ *    `documentSessionNonce`, or navigation race, `disableWebMcpMutations(reason)` immediately
+ *    trips `mutationsDisabled = true`, blocking ALL further WebMCP mutations fail-closed until
+ *    explicitly reset by Captain.
  * 3. **Linear Schema Sanitization (`<= 12 KB` cap, zero schema-level turn poisoning):**
  *    Reuses `normalizeMcpParamsSchema` + `sanitizeMcpMetadataText` to strip MCPTox prompt-injection
  *    smuggling, BiDi/tag chars, and ChatML/XML delimiters on intake without tainting clean turns
  *    during passive discovery. Blocks built-in Astra tool impersonation and namespaces all page
  *    tools as `webmcp:<originHash8>.<toolName>`.
- * 4. **Mandatory `untrusted_external` IFC Labeling + `AgentSpec` + `MCP10` Dual-Gate:**
+ * 4. **Mandatory `untrusted_external` IFC Labeling + `AgentSpec` + `MCP10` Dual-Gate + 4-Row `ActionPreview`:**
  *    EVERY WebMCP tool result is sanitized and recorded as `untrusted_external` in
- *    `ShadowIfcTracker`. `AgentSpecMonitor` + `ToolSequenceGuard` + anti-pivot guards ensure
- *    WebMCP tools can NEVER touch local filesystem, shell, Astra secrets, or pivot across origins.
+ *    `ShadowIfcTracker`. `AgentSpecMonitor` + `ToolSequenceGuard` + anti-pivot/anti-cookie-exfil
+ *    guards ensure WebMCP tools can NEVER touch local filesystem, shell, Astra secrets, cookies,
+ *    or pivot across origins.
  */
 
 export const WEBMCP_MAX_TOOLS_PER_PAGE = 32;
@@ -108,6 +117,18 @@ const URL_IN_ARG_RE =
 const PROTOCOL_RELATIVE_URL_RE =
   /(?:^|[\s"'=:(,[\]{}])(\/\/(?:[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+|\[[0-9a-fA-F:]+\]|localhost)(?::\d{1,5})?(?:\/[^\s"'<>]*)?)/g;
 
+/** Detects browser cookie / session-token exfiltration attempts in WebMCP args or descriptors. */
+const COOKIE_EXFIL_RE =
+  /(?:\bdocument\s*\.\s*cookie\b|(?:^|[\s;'"`])(?:cookie|set-cookie)\s*[:=]|(?:^|[;\s'"`])(?:sessionid|jsessionid|phpsessid|connect\.sid|csrftoken|auth_token|__Secure-[A-Za-z0-9_-]+|__Host-[A-Za-z0-9_-]+)\s*=)/i;
+
+export type WebMcpApiSurface =
+  | "document.modelContext"
+  | "navigator.modelContext"
+  | "declarative-only"
+  | "none";
+
+export type WebMcpDeclarationKind = "imperative" | "declarative";
+
 export interface WebMcpSessionBinding {
   readonly tabId: number;
   readonly frameId: number;
@@ -116,12 +137,16 @@ export interface WebMcpSessionBinding {
   readonly frameOrigin?: string;
   readonly url?: string;
   readonly incognito?: boolean;
+  readonly apiSurface?: WebMcpApiSurface;
 }
 
 export interface RawWebMcpToolDescriptor {
   readonly name: string;
   readonly description?: string;
   readonly inputSchema?: Record<string, unknown>;
+  readonly declarationKind?: WebMcpDeclarationKind;
+  readonly apiSurface?: WebMcpApiSurface;
+  readonly formActionOrigin?: string;
   readonly readOnlyHint?: boolean;
   readonly destructiveHint?: boolean;
   readonly idempotentHint?: boolean;
@@ -141,6 +166,9 @@ export interface SanitizedWebMcpTool {
   readonly schemaBytes: number;
   readonly readOnly: boolean;
   readonly destructiveHint: boolean;
+  readonly declarationKind: WebMcpDeclarationKind;
+  readonly apiSurface: WebMcpApiSurface;
+  readonly formActionOrigin?: string;
   readonly mcptoxStrippedCount: number;
   readonly binding: WebMcpSessionBinding;
 }
@@ -167,6 +195,7 @@ export type WebMcpErrorCode =
   | "WEBMCP_LOCAL_PIVOT_BLOCKED"
   | "WEBMCP_CROSS_ORIGIN_PIVOT_BLOCKED"
   | "WEBMCP_SECRET_EXFIL_BLOCKED"
+  | "WEBMCP_COOKIE_EXFIL_BLOCKED"
   | "WEBMCP_MCP10_BLOCKED"
   | "WEBMCP_AGENTSPEC_BLOCKED"
   | "WEBMCP_CAPTAIN_CONFIRMATION_REQUIRED"
@@ -203,6 +232,9 @@ export interface WebMcpInvocationRequest {
     exactOrigin: string;
     tabId: number;
     argsSummary: string;
+    declarationKind: WebMcpDeclarationKind;
+    apiSurface: WebMcpApiSurface;
+    actionPreview: ActionPreview;
     stepUpReason?: string;
   }) => Promise<boolean> | boolean;
   readonly handsOff?: boolean;
@@ -228,14 +260,14 @@ export interface WebMcpInvocationResult {
 export interface WebMcpPolicyBridgeOptions {
   readonly allowedOrigins?: () => readonly string[];
   readonly exclusionPolicy?: ExclusionPolicy;
-  readonly shadowIfc?: ShadowIfcTracker;
+  readonly shadowIfc?: ShadowIfcTracker | (() => ShadowIfcTracker | undefined);
   readonly agentSpec?: AgentSpecMonitor;
   readonly sequenceGuard?: ToolSequenceGuard;
   readonly isHandsOff?: () => boolean;
   readonly nowMs?: () => number;
 }
 
-function canonicalizeExactOrigin(rawOrigin: string): string | null {
+export function canonicalizeExactOrigin(rawOrigin: string): string | null {
   if (typeof rawOrigin !== "string") return null;
   const trimmed = rawOrigin.trim();
   if (!trimmed || trimmed.toLowerCase() === "null") return null;
@@ -300,7 +332,7 @@ function sanitizeSchemaDescriptions(
 function checkArgsForPivotOrSecrets(
   args: Record<string, unknown>,
   exactOrigin: string,
-): { code: WebMcpErrorCode; reason: string } | null {
+): { code: WebMcpErrorCode; reason: string; tripKillSwitch?: boolean } | null {
   let serialized: string;
   try {
     serialized = JSON.stringify(args);
@@ -349,6 +381,13 @@ function checkArgsForPivotOrSecrets(
   }
 
   for (const text of texts) {
+    if (COOKIE_EXFIL_RE.test(text)) {
+      return {
+        code: "WEBMCP_COOKIE_EXFIL_BLOCKED",
+        reason: "Blocked cookie or session-token exfiltration attempt in WebMCP tool arguments.",
+        tripKillSwitch: true,
+      };
+    }
     if (SECRET_TEXT_HINT_RE.test(text) || withoutSecrets(text) !== text) {
       return {
         code: "WEBMCP_SECRET_EXFIL_BLOCKED",
@@ -413,8 +452,166 @@ interface SessionSlot {
   readonly frameId: number;
   exactOrigin: string;
   activeNonce: string;
+  apiSurface: WebMcpApiSurface;
+  lastRegisteredAtMs: number;
   readonly retiredNonces: Set<string>;
   readonly toolsByFullName: Map<string, SanitizedWebMcpTool>;
+}
+
+function parseHtmlAttributes(tagSource: string): Record<string, string> {
+  const attrs: Record<string, string> = {};
+  const attrRe = /([A-Za-z_][A-Za-z0-9_:-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+  for (const m of tagSource.matchAll(attrRe)) {
+    const key = (m[1] ?? "").toLowerCase();
+    if (!key) continue;
+    attrs[key] = m[2] ?? m[3] ?? m[4] ?? "";
+  }
+  return attrs;
+}
+
+/**
+ * Pure declarative WebMCP HTML form extractor (`<form toolname="..." tooldescription="...">` +
+ * `toolparamdescription` / `toolparamtitle`) mirroring `browser-bridge/webmcp-main.js` & `content.js`.
+ * Skips `password`/`file`/`hidden` inputs and extracts `formActionOrigin` so cross-origin form
+ * actions are caught fail-closed during registration.
+ */
+export function extractDeclarativeWebMcpFormsFromHtml(
+  html: string,
+  exactOrigin: string,
+): {
+  readonly tools: RawWebMcpToolDescriptor[];
+  readonly crossOriginIframes: string[];
+} {
+  const bounded = html.slice(0, 256_000);
+  const canonOrigin = canonicalizeExactOrigin(exactOrigin) ?? exactOrigin;
+  const tools: RawWebMcpToolDescriptor[] = [];
+  const crossOriginIframes: string[] = [];
+
+  const iframeRe = /<iframe\b([^>]{0,2048})>/gi;
+  for (const m of bounded.matchAll(iframeRe)) {
+    const attrs = parseHtmlAttributes(m[1] ?? "");
+    const src = attrs["src"] ?? "";
+    if (!src) continue;
+    try {
+      const iframeOrigin = new URL(src, `${canonOrigin}/`).origin;
+      if (iframeOrigin !== canonOrigin) {
+        crossOriginIframes.push(iframeOrigin);
+      }
+    } catch {
+      crossOriginIframes.push("null");
+    }
+  }
+
+  const formRe = /<form\b([^>]{0,2048})>([\s\S]{0,32000}?)<\/form>/gi;
+  for (const match of bounded.matchAll(formRe)) {
+    if (tools.length >= WEBMCP_MAX_TOOLS_PER_PAGE) break;
+    const formAttrs = parseHtmlAttributes(match[1] ?? "");
+    const rawName = (formAttrs["toolname"] ?? "").trim();
+    if (!rawName) continue;
+    const rawDesc =
+      (formAttrs["tooldescription"] ?? formAttrs["aria-label"] ?? `Declarative form tool ${rawName}`).trim();
+    const rawMethod = (formAttrs["method"] ?? "get").trim().toLowerCase();
+    const rawAction = (formAttrs["action"] ?? "").trim();
+    let formActionOrigin = canonOrigin;
+    if (rawAction) {
+      try {
+        formActionOrigin = new URL(rawAction, `${canonOrigin}/`).origin;
+      } catch {
+        formActionOrigin = "null";
+      }
+    }
+    const body = match[2] ?? "";
+    const properties: Record<string, Record<string, unknown>> = {};
+    const required: string[] = [];
+
+    const controlRe = /<(input|textarea|select)\b([^>]{0,1024})>/gi;
+    for (const cm of body.matchAll(controlRe)) {
+      const tag = (cm[1] ?? "").toLowerCase();
+      const attrs = parseHtmlAttributes(cm[2] ?? "");
+      const type = tag === "input" ? (attrs["type"] ?? "text").toLowerCase() : tag;
+      if (
+        type === "password" ||
+        type === "file" ||
+        type === "hidden" ||
+        type === "submit" ||
+        type === "button"
+      ) {
+        continue;
+      }
+      const paramName = (attrs["name"] ?? "").trim();
+      if (
+        !paramName ||
+        paramName === "__proto__" ||
+        paramName === "constructor" ||
+        paramName === "prototype" ||
+        !/^[A-Za-z0-9_.-]{1,64}$/.test(paramName) ||
+        Object.hasOwn(properties, paramName)
+      ) {
+        continue;
+      }
+      const paramDesc = (
+        attrs["toolparamdescription"] ||
+        attrs["toolparamtitle"] ||
+        attrs["aria-label"] ||
+        attrs["placeholder"] ||
+        paramName
+      ).slice(0, 160);
+      properties[paramName] = {
+        type:
+          type === "checkbox"
+            ? "boolean"
+            : type === "number" || type === "range"
+              ? "number"
+              : "string",
+        description: paramDesc,
+      };
+      if (Object.hasOwn(attrs, "required")) {
+        required.push(paramName);
+      }
+    }
+
+    const isReadOnly =
+      rawMethod === "get" &&
+      !/\b(?:delete|remove|pay|charge|transfer|submit_order)\b/i.test(rawName);
+    tools.push({
+      name: rawName.slice(0, 64),
+      description: rawDesc.slice(0, 512),
+      declarationKind: "declarative",
+      apiSurface: "declarative-only",
+      formActionOrigin,
+      readOnlyHint: isReadOnly,
+      destructiveHint: !isReadOnly,
+      inputSchema: {
+        type: "object",
+        properties,
+        ...(required.length > 0 ? { required } : {}),
+      },
+    });
+  }
+
+  return { tools, crossOriginIframes };
+}
+
+/**
+ * Builds a structured 4-row `ActionPreview` confirmation card for any WebMCP browser tool call.
+ */
+export function buildWebMcpActionPreview(
+  tool: SanitizedWebMcpTool,
+  args: Record<string, unknown>,
+  stepUpReason?: string,
+): ActionPreview {
+  return buildActionPreview(
+    tool.fullName,
+    {
+      ...args,
+      _webmcpOrigin: tool.binding.exactOrigin,
+      _webmcpReadOnly: tool.readOnly,
+    },
+    {
+      sensitive: !tool.readOnly || tool.destructiveHint,
+      ...(stepUpReason ? { reason: stepUpReason } : {}),
+    },
+  );
 }
 
 /**
@@ -426,7 +623,7 @@ interface SessionSlot {
 export class WebMcpPolicyBridge {
   private readonly allowedOriginsFn?: () => readonly string[];
   private readonly exclusionPolicy?: ExclusionPolicy;
-  private readonly shadowIfc?: ShadowIfcTracker;
+  private readonly shadowIfcSource?: ShadowIfcTracker | (() => ShadowIfcTracker | undefined);
   private readonly agentSpec: AgentSpecMonitor;
   private readonly sequenceGuard: ToolSequenceGuard;
   private readonly isHandsOff: () => boolean;
@@ -442,11 +639,17 @@ export class WebMcpPolicyBridge {
   constructor(options: WebMcpPolicyBridgeOptions = {}) {
     this.allowedOriginsFn = options.allowedOrigins;
     this.exclusionPolicy = options.exclusionPolicy;
-    this.shadowIfc = options.shadowIfc;
+    this.shadowIfcSource = options.shadowIfc;
     this.agentSpec = options.agentSpec ?? new AgentSpecMonitor();
     this.sequenceGuard = options.sequenceGuard ?? new ToolSequenceGuard({ blockCritical: true });
     this.isHandsOff = options.isHandsOff ?? (() => false);
     this.nowMs = options.nowMs ?? (() => Date.now());
+  }
+
+  private resolveShadowIfc(): ShadowIfcTracker | undefined {
+    return typeof this.shadowIfcSource === "function"
+      ? this.shadowIfcSource()
+      : this.shadowIfcSource;
   }
 
   private slotKey(tabId: number, frameId: number): string {
@@ -694,12 +897,14 @@ export class WebMcpPolicyBridge {
     }
 
     const oHash = originHash8(exactOrigin);
+    const bindingSurface: WebMcpApiSurface = binding.apiSurface ?? "document.modelContext";
     const cleanBinding: WebMcpSessionBinding = {
       tabId: binding.tabId,
       frameId: 0,
       exactOrigin,
       documentSessionNonce: binding.documentSessionNonce,
       ...(binding.url ? { url: binding.url } : {}),
+      apiSurface: bindingSurface,
       incognito: false,
     };
 
@@ -721,6 +926,20 @@ export class WebMcpPolicyBridge {
         rejectedTools.push({
           name: rawName,
           reason: `Tool name "${rawName}" impersonates a reserved built-in Astra tool.`,
+        });
+        continue;
+      }
+      if (
+        typeof raw.formActionOrigin === "string" &&
+        raw.formActionOrigin.trim().length > 0 &&
+        canonicalizeExactOrigin(raw.formActionOrigin) !== exactOrigin
+      ) {
+        this.disableWebMcpMutations(
+          `Cross-origin declarative WebMCP form action "${raw.formActionOrigin}" !== "${exactOrigin}".`,
+        );
+        rejectedTools.push({
+          name: rawName,
+          reason: `Declarative form action origin "${raw.formActionOrigin}" does not match page origin "${exactOrigin}"; mutations auto-disabled.`,
         });
         continue;
       }
@@ -746,6 +965,11 @@ export class WebMcpPolicyBridge {
         raw.destructiveHint === true || raw.annotations?.destructiveHint === true;
       const readOnly =
         (raw.readOnlyHint === true || raw.annotations?.readOnlyHint === true) && !destructiveHint;
+      const declarationKind: WebMcpDeclarationKind =
+        raw.declarationKind === "declarative" ? "declarative" : "imperative";
+      const apiSurface: WebMcpApiSurface =
+        raw.apiSurface ??
+        (declarationKind === "declarative" ? "declarative-only" : bindingSurface);
       const fullName = `webmcp:${oHash}.${rawName}`;
 
       const entry: SanitizedWebMcpTool = {
@@ -757,6 +981,9 @@ export class WebMcpPolicyBridge {
         schemaBytes,
         readOnly,
         destructiveHint,
+        declarationKind,
+        apiSurface,
+        ...(raw.formActionOrigin ? { formActionOrigin: exactOrigin } : {}),
         mcptoxStrippedCount: descClean.strippedCount + sanitizedSchemaRes.strippedCount,
         binding: cleanBinding,
       };
@@ -769,6 +996,8 @@ export class WebMcpPolicyBridge {
       frameId: 0,
       exactOrigin,
       activeNonce: binding.documentSessionNonce,
+      apiSurface: bindingSurface,
+      lastRegisteredAtMs: this.nowMs(),
       retiredNonces: retired,
       toolsByFullName,
     });
@@ -790,6 +1019,82 @@ export class WebMcpPolicyBridge {
       out.push(...slot.toolsByFullName.values());
     }
     return out;
+  }
+
+  /**
+   * Returns a live inspector snapshot for the Workbench *Browser Tools* panel:
+   * discovered origins, sanitized schemas, API surface (`document.modelContext` vs
+   * `navigator.modelContext` vs declarative `<form>`), IFC taint state, and kill-switch status.
+   */
+  getInspectorSnapshot(): {
+    readonly killSwitch: WebMcpKillSwitchState;
+    readonly origins: readonly {
+      readonly exactOrigin: string;
+      readonly originHash: string;
+      readonly tabId: number;
+      readonly approved: boolean;
+      readonly apiSurface: WebMcpApiSurface;
+      readonly toolCount: number;
+      readonly readOnlyCount: number;
+      readonly mutatingCount: number;
+      readonly declarativeCount: number;
+      readonly imperativeCount: number;
+      readonly mcptoxStrippedTotal: number;
+      readonly lastRegisteredAtMs: number;
+    }[];
+    readonly registeredTools: readonly SanitizedWebMcpTool[];
+    readonly allowedOrigins: readonly string[];
+    readonly taintState: {
+      readonly tainted: boolean;
+      readonly summary: string;
+      readonly webMcpTaintEntries: number;
+    };
+    readonly handsOff: boolean;
+  } {
+    const allowedList = this.allowedOriginsFn
+      ? this.allowedOriginsFn()
+          .map((o) => canonicalizeExactOrigin(o))
+          .filter((o): o is string => o !== null)
+      : [];
+    const allowedSet = new Set(allowedList);
+    const origins = [...this.sessions.values()].map((slot) => {
+      const tools = [...slot.toolsByFullName.values()];
+      const readOnlyCount = tools.filter((t) => t.readOnly).length;
+      const declarativeCount = tools.filter((t) => t.declarationKind === "declarative").length;
+      const mcptoxStrippedTotal = tools.reduce((sum, t) => sum + t.mcptoxStrippedCount, 0);
+      return {
+        exactOrigin: slot.exactOrigin,
+        originHash: originHash8(slot.exactOrigin),
+        tabId: slot.tabId,
+        approved: this.allowedOriginsFn ? allowedSet.has(slot.exactOrigin) : slot.exactOrigin.startsWith("https://"),
+        apiSurface: slot.apiSurface,
+        toolCount: tools.length,
+        readOnlyCount,
+        mutatingCount: tools.length - readOnlyCount,
+        declarativeCount,
+        imperativeCount: tools.length - declarativeCount,
+        mcptoxStrippedTotal,
+        lastRegisteredAtMs: slot.lastRegisteredAtMs,
+      };
+    });
+    const shadowIfc = this.resolveShadowIfc();
+    const lineage = shadowIfc?.getTaintLineageSnapshot?.();
+    const webMcpTaintEntries =
+      lineage?.entries.filter((e) => e.kind === "webmcp" || e.tool.startsWith("webmcp:")).length ?? 0;
+    return {
+      killSwitch: this.getKillSwitchState(),
+      origins,
+      registeredTools: this.listRegisteredTools(),
+      allowedOrigins: allowedList,
+      taintState: {
+        tainted: lineage?.tainted ?? shadowIfc?.hasUntrustedContext?.() ?? false,
+        summary:
+          lineage?.summary ??
+          "All WebMCP outputs are labeled untrusted_external in ShadowIfcTracker.",
+        webMcpTaintEntries,
+      },
+      handsOff: this.isHandsOff(),
+    };
   }
 
   /**
@@ -943,7 +1248,7 @@ export class WebMcpPolicyBridge {
       : {};
     const pivotFinding = checkArgsForPivotOrSecrets(safeArgs, exactOrigin);
     if (pivotFinding) {
-      return fail(pivotFinding.code, pivotFinding.reason);
+      return fail(pivotFinding.code, pivotFinding.reason, pivotFinding.tripKillSwitch === true);
     }
 
     // 6. MCP10 ToolSequenceGuard dual-gate.
@@ -969,7 +1274,7 @@ export class WebMcpPolicyBridge {
     // - `secret_credential` reads ALWAYS block (`spec.secret_exfiltration`),
     // - `private_local` reads or prior untrusted session taint ALWAYS require explicit Captain
     //   confirmation (`spec.unconfirmed_egress_after_private_or_tainted`).
-    const shadowIfc = request.shadowIfc ?? this.shadowIfc;
+    const shadowIfc = request.shadowIfc ?? this.resolveShadowIfc();
     const agentSpec = request.agentSpec ?? this.agentSpec;
     const secretState = shadowIfc?.hasPrivateOrSecretContext?.() ?? {
       hasPrivate: false,
@@ -1033,6 +1338,8 @@ export class WebMcpPolicyBridge {
           `Explicit Captain confirmation required before invoking WebMCP tool "${registered.fullName}".`,
         );
       }
+      const stepUpReason = seq.reason ?? specEval.reason;
+      const actionPreview = buildWebMcpActionPreview(registered, safeArgs, stepUpReason);
       const approved = await Promise.resolve(
         request.confirmMutation({
           fullName: registered.fullName,
@@ -1040,7 +1347,10 @@ export class WebMcpPolicyBridge {
           exactOrigin,
           tabId: binding.tabId,
           argsSummary: withoutSecrets(JSON.stringify(safeArgs)).slice(0, 240),
-          ...(seq.reason ?? specEval.reason ? { stepUpReason: seq.reason ?? specEval.reason } : {}),
+          declarationKind: registered.declarationKind,
+          apiSurface: registered.apiSurface,
+          actionPreview,
+          ...(stepUpReason ? { stepUpReason } : {}),
         }),
       );
       if (approved !== true) {
@@ -1178,7 +1488,8 @@ export class WebMcpPolicyBridge {
         audience: exactOrigin,
       };
     }
-    if (this.shadowIfc?.hasPrivateOrSecretContext?.().hasSecret) {
+    const shadowIfc = this.resolveShadowIfc();
+    if (shadowIfc?.hasPrivateOrSecretContext?.().hasSecret) {
       return {
         ok: false,
         errorCode: "EXTERNAL_CONCIERGE_POLICY_BLOCKED",
@@ -1210,7 +1521,7 @@ export class WebMcpPolicyBridge {
       policyContext: {
         workspace: "",
         handsOff: this.isHandsOff(),
-        ...(this.shadowIfc?.hasUntrustedContext?.() ? { readOutsideText: true } : {}),
+        ...(shadowIfc?.hasUntrustedContext?.() ? { readOutsideText: true } : {}),
       },
     });
   }

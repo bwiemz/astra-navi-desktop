@@ -79,6 +79,7 @@ export function buildWorkbenchControllerDeps(ctx: {
     } as never,
     recall: () => ctx.getDaemon()?.getRecall() ?? null,
     brain: () => ctx.getDaemon()?.getBrain() ?? null,
+    roomProtocols: () => ctx.getDaemon()?.getRoomProtocols() ?? null,
     attachedClient: () => ctx.getAttachedClient(),
     repairList: ctx.readRepairListRpc,
     retryBrainRepair: () => {
@@ -151,6 +152,7 @@ export function emitStagePresenceBundle(ctx: {
     activeJobs,
     activeGrants,
     contextTainted,
+    ...(liveTaint?.lineage ? { taintLineage: liveTaint.lineage } : {}),
     attached: attachedMode,
     senses: {
       watching: attachedMode
