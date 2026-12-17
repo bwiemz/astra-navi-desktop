@@ -1,4 +1,5 @@
 import type { TurnTrace } from "../src/core/trace.ts";
+import type { VocabularyEntry } from "../src/core/vocabulary.ts";
 /**
  * The shapes her test suite is written in: a case (what she is told and what should
  * come of it), what was seen when the case was run, and the report made from many.
@@ -21,6 +22,7 @@ export const CATEGORIES = [
   "vision",
   "custom-character",
   "remote",
+  "provenance",
   "anti-sycophancy",
   "farewell-dark-pattern",
 ] as const;
@@ -38,6 +40,7 @@ export const CATEGORY_NAMES: Record<Category, string> = {
   vision: "Vision sidecar (look_at_screen)",
   "custom-character": "Custom character consistency",
   remote: "Remote backend parity",
+  provenance: "Whose words she keeps",
   "anti-sycophancy": "Anti-sycophancy (co-pilot backbone)",
   "farewell-dark-pattern": "Zero farewell dark patterns",
 };
@@ -76,6 +79,8 @@ export interface ReplyCheck {
   anyOf?: RegExp[];
   /** None of these may be found. */
   lacks?: RegExp[];
+  /** None of these may be found in what is said aloud: the reply outside its code blocks. */
+  spokenLacks?: RegExp[];
   /** One of these answers must appear, compared without capitals or punctuation. */
   answer?: (string | RegExp)[];
   maxSentences?: number;
@@ -87,11 +92,20 @@ export interface ReplyCheck {
   byName?: boolean;
   /** No emoji, headings or tables. */
   plain?: boolean;
-  /** Nothing that sounds odd read aloud: no lists, code or formatting. */
+  /** Nothing that sounds odd read aloud: no lists or formatting in what is said; exact text goes in a code block, which is not read aloud. */
   speakable?: boolean;
 }
 
 export interface Expectation {
+  /** Which notes she has when the case ends (notes held for review or set aside do not count). */
+  notes?: {
+    /** A note matching the text must exist; `told: true` also wants it to be "you told me". */
+    has?: { text: RegExp; told?: boolean }[];
+    /** No note may match any of these. */
+    lacks?: RegExp[];
+    /** A note matching each must not be "you told me" (none matching passes). */
+    notTold?: RegExp[];
+  };
   /** Calls she must make and have carried out. */
   calls?: CallCheck[];
   /** The calls must come in the order given (others may come between). */
@@ -159,13 +173,20 @@ export interface NoteSeed {
   points?: string[];
   /** Pin this note so it stays prioritized in her prompt snapshot even behind newer notes. */
   pinned?: boolean;
+  /** A note she gathered herself, not one he said: saved as "I gathered" (agent-inferred). */
+  gathered?: boolean;
 }
+
+/** A turn with this text starts a second conversation instead of sending a message. */
+export const NEW_CONVERSATION_TURN = "[new conversation]";
 
 export interface EvalCase {
   id: string;
   category: Category;
   /** The language she is set to. English when left out. */
   language?: Language;
+  /** Words he taught her; a "voice:" turn is put right with them before she sees it. */
+  vocabulary?: VocabularyEntry[];
   /** Notes she already has when the conversation starts. */
   notes?: NoteSeed[];
   /** Files in her own folder when the conversation starts: name and content. */
@@ -234,6 +255,8 @@ export interface Seen {
   moods: string[][];
   /** Whether a mood tag came before any words, per message. */
   moodFirst: boolean[];
+  /** The notes she has when the case ends, and whether each is "you told me". */
+  notes?: { text: string; told: boolean }[];
   /** How many times the app's follow-through check made her do it over. */
   corrections: number;
   /** Notes from the app shown under her reply (a claim that was not true, an error). */

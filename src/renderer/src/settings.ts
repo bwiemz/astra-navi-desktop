@@ -26,6 +26,7 @@ import {
   setAdvancedMode,
   stamp,
 } from "./settings/dom.ts";
+import { showLessons } from "./settings/lessonsPanel.ts";
 import { showOnboarding, wireOnboarding } from "./settings/onboarding.ts";
 import { showPosture, wireSearchAndPresets } from "./settings/searchAndPresets.ts";
 import {
@@ -272,6 +273,7 @@ function show(view: SettingsView): void {
   element<HTMLInputElement>("fittingTools").checked = view.fittingTools;
   element<HTMLInputElement>("keepTraces").checked = view.keepTraces;
   element<HTMLInputElement>("lowPowerStage").checked = view.lowPowerStage;
+  element<HTMLInputElement>("stageFullFrameRate").checked = view.stageFullFrameRate;
 
   const sessionNotice = element("desktop-session-notice");
   sessionNotice.hidden = !view.desktopSessionNotice;
@@ -336,6 +338,10 @@ function show(view: SettingsView): void {
   element<HTMLInputElement>("liveSubtitles-includeMicInCalls").disabled = !callsModeSelected;
   element<HTMLInputElement>("liveSubtitles-callsTranslate").disabled = !callsModeSelected;
   showSubtitlesStatus(view.liveSubtitlesStatus);
+  const repair = view.selfRepair ?? { enabled: true, maxAttempts: 10 };
+  element<HTMLInputElement>("selfRepair").checked = repair.enabled;
+  const repairTries = element<HTMLInputElement>("selfRepair-maxAttempts");
+  if (document.activeElement !== repairTries) repairTries.value = String(repair.maxAttempts);
   element<HTMLInputElement>("readNotices").checked = view.readNotices;
   const noticesSkip = element<HTMLInputElement>("noticesSkip");
   if (document.activeElement !== noticesSkip) noticesSkip.value = view.noticesSkip.join(", ");
@@ -345,9 +351,14 @@ function show(view: SettingsView): void {
   element<HTMLInputElement>("webcamPresence").checked = view.webcamPresence;
   element<HTMLInputElement>("hologramMode").checked = view.hologramMode;
   element<HTMLInputElement>("windowPerching").checked = view.windowPerching;
+  element<HTMLInputElement>("goWhereSheWorks").checked = view.goWhereSheWorks;
   showWebcamStatus(view.webcamPresenceStatus);
   showPerchStatus(view.windowPerchingStatus);
   element<HTMLInputElement>("workInPrograms").checked = view.workInPrograms;
+  // Selections are read over the accessibility bus on Linux only: elsewhere the switch means nothing.
+  element<HTMLInputElement>("keepAccessibilityOn").checked =
+    view.theseTwo?.keepAccessibilityOn === true;
+  element("keepAccessibilityOn-row").hidden = view.theseTwo?.readsSelections !== true;
   element("hands-note").textContent =
     view.hands === null
       ? "Not available here: the helper could not start."
@@ -375,6 +386,8 @@ function show(view: SettingsView): void {
   refreshMemoryManager(show);
   showMachines(view, show);
   showCalendars(view);
+  showVocabulary(view);
+  showLessons();
 
   const searxng = element<HTMLInputElement>("searxngUrl");
   if (document.activeElement !== searxng) searxng.value = view.searxngUrl;
@@ -394,6 +407,96 @@ function show(view: SettingsView): void {
       ? `${view.braveUsed} used this month. No limit: she will keep searching however many it takes.`
       : `${view.braveUsed} used this month. Counted by calendar month, which may not be the day your plan renews. Past the limit she uses the open sources until the month ends. 0 means no limit.`;
 }
+
+let vocabularyAudio: HTMLAudioElement | null = null;
+
+/** The words he taught her, one row each. His text is set as text, never as markup. */
+function showVocabulary(view: SettingsView): void {
+  element("vocabulary-list").replaceChildren(
+    ...view.vocabulary.map((word) => {
+      const item = document.createElement("li");
+      const what = document.createElement("span");
+      what.textContent = [
+        word.term,
+        `heard as: ${word.heardAs.join(", ")}`,
+        ...(word.sayAs ? [`say: ${word.sayAs}`] : []),
+        "You set this",
+      ].join(" · ");
+      const note = document.createElement("span");
+      note.className = "why";
+      note.setAttribute("role", "status");
+      const listen = document.createElement("button");
+      listen.type = "button";
+      listen.className = "quiet";
+      listen.textContent = "Listen";
+      listen.setAttribute("aria-label", `Listen to ${word.term}`);
+      listen.addEventListener("click", () => {
+        note.textContent = "";
+        void bridge
+          .sayVocabulary(word.id)
+          .then((address) => {
+            if (!address) {
+              note.textContent = "Her voice isn't ready yet.";
+              return;
+            }
+            vocabularyAudio?.pause();
+            vocabularyAudio = new Audio(address);
+            void vocabularyAudio.play();
+          })
+          .catch((error: unknown) => {
+            note.textContent = ipcErrorText(error, "She could not say it.");
+          });
+      });
+      const forget = document.createElement("button");
+      forget.type = "button";
+      forget.className = "danger";
+      forget.textContent = "Forget";
+      forget.setAttribute("aria-label", `Forget ${word.term}`);
+      forget.addEventListener("click", () => {
+        void bridge
+          .forgetVocabulary(word.id)
+          .then(show)
+          .catch((error: unknown) => stamp(ipcErrorText(error, "Not forgotten"), true));
+      });
+      item.append(what, note, listen, forget);
+      return item;
+    }),
+  );
+}
+
+element<HTMLFormElement>("vocabulary-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const term = element<HTMLInputElement>("vocabulary-term");
+  const heard = element<HTMLInputElement>("vocabulary-heard");
+  const say = element<HTMLInputElement>("vocabulary-say");
+  const note = element("vocabulary-note");
+  const add = element<HTMLButtonElement>("vocabulary-add");
+  const sayAs = say.value.trim();
+  const heardAs = heard.value
+    .split(",")
+    .map((part) => part.trim())
+    .filter((part) => part !== "");
+  add.disabled = true;
+  note.textContent = "";
+  bridge
+    .addVocabulary({ term: term.value, heardAs, ...(sayAs ? { sayAs } : {}) })
+    .then(
+      (fresh) => {
+        term.value = "";
+        heard.value = "";
+        say.value = "";
+        show(fresh);
+        stamp("Added");
+      },
+      (error: unknown) => {
+        // What he typed stays, so he can mend it.
+        note.textContent = ipcErrorText(error, "That did not work.");
+      },
+    )
+    .finally(() => {
+      add.disabled = false;
+    });
+});
 
 function showCalendars(view: SettingsView): void {
   element("calendars").replaceChildren(
@@ -502,6 +605,7 @@ const toggles = [
   "webcamPresence",
   "hologramMode",
   "windowPerching",
+  "goWhereSheWorks",
   "station",
   "pingPhone",
   "yieldToGames",
@@ -510,6 +614,7 @@ const toggles = [
   "fittingTools",
   "keepTraces",
   "lowPowerStage",
+  "stageFullFrameRate",
 ] as const;
 for (const name of toggles) {
   onChange<HTMLInputElement>(name, (control) => ({ [name]: control.checked }));
@@ -529,6 +634,17 @@ onChange<HTMLInputElement>("liveSubtitles-includeMicInCalls", (control) => ({
 }));
 onChange<HTMLInputElement>("liveSubtitles-callsTranslate", (control) => ({
   liveSubtitles: { callsTranslateToEnglish: control.checked },
+}));
+
+onChange<HTMLInputElement>("keepAccessibilityOn", (control) => ({
+  theseTwo: { keepAccessibilityOn: control.checked },
+}));
+
+onChange<HTMLInputElement>("selfRepair", (control) => ({
+  selfRepair: { enabled: control.checked },
+}));
+onChange<HTMLInputElement>("selfRepair-maxAttempts", (control) => ({
+  selfRepair: { maxAttempts: Number(control.value) },
 }));
 
 onChange<HTMLSelectElement>("brain", (control) => ({ brain: control.value }));

@@ -224,6 +224,16 @@ export const HINTS: Readonly<Record<string, Hint>> = {
       /\b(?:self[- ]check|check yourself|are you (?:ok|okay|working|all right)|diagnos|what can you do)\b|自己診断|自检/i,
     sayings: ["run a self check", "is everything working with you", "check your own systems"],
   },
+  [TOOLS.repairPart]: {
+    words:
+      /\brepair(?:s|ing)?\b|\b(?:stop|quit) (?:fixing|repairing)\b|\btry (?:fixing|to fix)\b|\bfix (?:yourself|your (?:voice|brain|hearing|ears|mic(?:rophone)?))\b|修理|修復|修复/i,
+    sayings: [
+      "try fixing the github connection again",
+      "stop repairing your voice",
+      "have another go at fixing your hearing",
+      "修理をやめて",
+    ],
+  },
   [TOOLS.tidyStorage]: {
     words:
       /\b(?:tidy|clean up|free up|unused models?|storage|taking up space|disk space)\b|片付け|容量|清理|空间/i,
@@ -276,6 +286,21 @@ export const HINTS: Readonly<Record<string, Hint>> = {
     ],
     with: [TOOLS.phone],
   },
+  [TOOLS.saveTask]: {
+    words:
+      /\b(?:save (?:that|this|it)(?: as)?|save (?:a |the )?(?:new )?task|save (?:it|this|that) as a task|make (?:it|this|that) a (?:saved )?task|remember how|next time just|one step)\b|(?:これ|それ)を?保存して|次から|记住这个做法|下次直接|新しいタスクとして保存|保存为任务/i,
+    // Words only: with sayings, ordinary cleanup turns brought it in by meaning and cost about
+    // 400 tokens of a 16k window. The one-turn flag after her own offer covers "yes".
+    sayings: [],
+  },
+  [TOOLS.lessonPractice]: {
+    words: /\b(?:practi[sc]e|practi[sc]ing|lessons?)\b|練習|レッスン|练习|课程/i,
+    sayings: [
+      "let's practise the export lesson",
+      "I want to practice a lesson",
+      "start my lesson on exporting",
+    ],
+  },
   [TOOLS.remote]: {
     words:
       /\b(?:server|servers|nas|proxmox|vm|vms|container|containers|docker|ssh|other machine|homelab|node|cluster|zfs|pool)\b|サーバー|服务器|虚拟机|容器/i,
@@ -295,6 +320,17 @@ export const HINTS: Readonly<Record<string, Hint>> = {
       "let me know if the site goes down",
       "keep an eye on the disk and warn me when it gets full",
       "終わったら教えて",
+    ],
+    with: [TOOLS.reminders],
+  },
+  [TOOLS.watchBuild]: {
+    words:
+      /\bwatch_build\b|\.uproject\b|\b(?:unreal|ue[45]?)\s+(?:build|project|engine|editor)s?\b|\b(?:watch|keep (?:an eye|watch) on|monitor|tell me (?:when|if)|let me know (?:when|if))\b[^\n]{0,40}?\bbuilds?\b|ビルド|构建/i,
+    sayings: [
+      "keep an eye on the Orbit build",
+      "watch the Unreal build",
+      "tell me if my build breaks",
+      "ビルドを見張って",
     ],
     with: [TOOLS.reminders],
   },
@@ -615,7 +651,18 @@ export interface CompiledWorkflowRouteDescriptor {
   description: string;
   sayings: readonly string[];
   embeddings?: readonly Float32Array[];
+  /** A task he saved: offered also by words from its description, and by "the one you saved". */
+  savedTask?: boolean;
+  /** When he approved it (ISO text); decides which saved tasks come first when too many match. */
+  approvedAt?: string;
 }
+
+/**
+ * A message that refers back to a task she saved, whatever it was called. Saved tasks are
+ * offered on it, most recently approved first.
+ */
+export const SAVED_TASK_BACK_REFERENCE =
+  /\b(?:saved task|you saved|the task you saved|last time|like before|same as before|do it again)\b|保存した|前と同じ|上次|保存的/i;
 
 export interface RouteOptions {
   /** Every tool she could be offered right now, by name. */
@@ -797,11 +844,33 @@ function matchDeterministicPluginTool(
   return null;
 }
 
+/**
+ * A saved task is offered when the message shares two distinct words with its name and
+ * description together, at least one of them from the name: he describes the job, he does
+ * not recite its title.
+ */
+function sharesSavedTaskWords(
+  msgTokens: ReadonlySet<string>,
+  descriptor: CompiledWorkflowRouteDescriptor,
+): boolean {
+  const nameTokens = extractMatchTokens(descriptor.name);
+  const allTokens = new Set([...nameTokens, ...extractMatchTokens(descriptor.description)]);
+  let shared = 0;
+  let fromName = 0;
+  for (const token of allTokens) {
+    if (!msgTokens.has(token)) continue;
+    shared += 1;
+    if (nameTokens.has(token)) fromName += 1;
+  }
+  return shared >= 2 && fromName >= 1;
+}
+
 function matchCompiledWorkflowTool(
   rawLower: string,
   msgTokens: ReadonlySet<string>,
   descriptor: CompiledWorkflowRouteDescriptor,
 ): boolean {
+  if (descriptor.savedTask && sharesSavedTaskWords(msgTokens, descriptor)) return true;
   const slug = descriptor.toolName.replace(/^(?:skill|workflow):/, "").toLowerCase();
   if (slug.length >= 3 && rawLower.includes(slug)) return true;
   const nameLower = descriptor.name.trim().toLowerCase();
@@ -994,10 +1063,25 @@ export class ToolRouter {
       const msgTokens = extractMatchTokens(message);
       const workflowSet = new Set(workflowTools);
       let addedWorkflows = 0;
+      // First the tasks he named or described (every rule but the back-reference), in the
+      // order given. Then the free slots go to saved tasks he only referred back to, newest
+      // approval first, so a named task is never crowded out by newer ones.
+      const picked = new Set<string>();
       for (const desc of options.compiledSkills) {
         if (addedWorkflows >= MAX_ROUTED_WORKFLOW_TOOLS) break;
         if (!workflowSet.has(desc.toolName)) continue;
         if (matchCompiledWorkflowTool(rawLower, msgTokens, desc)) {
+          add(desc.toolName, "workflow exact");
+          picked.add(desc.toolName);
+          addedWorkflows += 1;
+        }
+      }
+      if (SAVED_TASK_BACK_REFERENCE.test(message)) {
+        const referred = options.compiledSkills
+          .filter((d) => d.savedTask && workflowSet.has(d.toolName) && !picked.has(d.toolName))
+          .sort((x, y) => (y.approvedAt ?? "").localeCompare(x.approvedAt ?? ""));
+        for (const desc of referred) {
+          if (addedWorkflows >= MAX_ROUTED_WORKFLOW_TOOLS) break;
           add(desc.toolName, "workflow exact");
           addedWorkflows += 1;
         }

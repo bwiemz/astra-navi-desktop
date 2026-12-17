@@ -11,6 +11,7 @@ import type { ApprovalDesk } from "../core/missionApproval.ts";
 import type { MissionBoard } from "../core/missionPlan.ts";
 import type { PeerStateSyncEngine } from "../core/peerSync.ts";
 import type { Recall } from "../core/recall.ts";
+import type { RepairClock } from "../core/selfRepair/clock.ts";
 import type { CompiledSkillStore } from "../core/skillCompiler.ts";
 import type { StandingOrders } from "../core/standingOrders.ts";
 import type { MemorySyncBridge } from "../core/sync/memorySyncBridge.ts";
@@ -19,7 +20,7 @@ import type { PluginTrustVerifier } from "../core/pluginSigning.ts";
 import type { VaultReindexStats } from "../core/vaultRag.ts";
 import type { AttachedDaemonClient } from "../daemon/attachedClient.ts";
 import { WORKBENCH_TABS, type WorkbenchTab } from "../shared/workbench.ts";
-import { createMissionControlIpc } from "./missionControlIpc.ts";
+import { createMissionControlIpc, type MissionControlDeps } from "./missionControlIpc.ts";
 import { createStudioToolsIpc } from "./studioToolsIpc.ts";
 import { createWave2Ipc } from "./wave2Ipc.ts";
 import { attachNavigationGuards, buildHardenedWebPreferences } from "./windowSecurity.ts";
@@ -58,6 +59,18 @@ export interface WorkbenchDeps {
   recall(): Recall | null;
   brain(): Brain | null;
   attachedClient?(): AttachedDaemonClient | null;
+  /** Her daemon's `repair.list` answer, for Mission Control's Repair log card. */
+  repairList?(): Promise<unknown>;
+  /** G23: `repair.retry` of her brain, for the Repair log card's Retry. */
+  retryBrainRepair?(): Promise<unknown>;
+  /** The clock the Retry's deadline runs on (tests pin it). */
+  repairClock?: RepairClock;
+  /** Part 3: her daemon's `repair.codeFix.*` RPCs, for the Repair log card's code fixes. */
+  codeFixCall?: MissionControlDeps["codeFixCall"];
+  /** True while her daemon runs inside the app: the card offers Restart now only then. */
+  daemonEmbedded?(): boolean;
+  /** Quits the app cleanly and starts it again (the card's Restart now, once her code built). */
+  relaunchApp?(): void;
 }
 
 export interface WorkbenchController {
@@ -66,6 +79,8 @@ export interface WorkbenchController {
   registerIpc(): void;
   fromWorkbenchWindow(event: Electron.IpcMainInvokeEvent | Electron.IpcMainEvent): boolean;
   activeTab(): WorkbenchTab;
+  /** Tells the open page her repair log changed, so its Repair log card reads it again. */
+  repairsChanged(): void;
 }
 
 const VALID_TABS = new Set<string>(WORKBENCH_TABS.map((t) => t.id));
@@ -183,5 +198,10 @@ export function createWorkbenchController(deps: WorkbenchDeps): WorkbenchControl
     registerIpc,
     fromWorkbenchWindow,
     activeTab: () => currentTab,
+    repairsChanged: () => {
+      if (wbWindow && !wbWindow.isDestroyed() && pageReady) {
+        wbWindow.webContents.send("workbench:repairs-changed");
+      }
+    },
   };
 }

@@ -6,6 +6,9 @@ import type { OpenAiProbeResult } from "../core/openaiBackend.ts";
 import type { QrMatrix } from "../core/qrCode.ts";
 import type { SkillIndexEntry } from "../core/skillMdLoader.ts";
 import type { ShownTrace } from "../core/trace.ts";
+import type { Lesson } from "../core/lessonTypes.ts";
+import type { LessonDraft } from "../core/lessons.ts";
+import type { VocabularyCandidate } from "../core/vocabularyGuards.ts";
 import type { DoctorReport } from "../core/doctorFix.ts";
 import type {
   PluginConnectionRef,
@@ -37,6 +40,7 @@ import type {
   SettingsBridge,
   SettingsPatch,
   SettingsView,
+  StoryView,
   SupportBundleResultView,
 } from "../shared/settings.ts";
 import type {
@@ -283,6 +287,27 @@ const bridge: SettingsBridge = {
     ipcRenderer.invoke("settings:hardware-profile", Boolean(force)) as Promise<HardwareRecommendationView>,
   previewVoice: (name: string) =>
     ipcRenderer.invoke("settings:preview-voice", name) as Promise<string | null>,
+  addVocabulary: (candidate: VocabularyCandidate) =>
+    ipcRenderer.invoke("settings:vocabulary-add", candidate) as Promise<SettingsView>,
+  forgetVocabulary: (id: string) =>
+    ipcRenderer.invoke("settings:vocabulary-forget", id) as Promise<SettingsView>,
+  sayVocabulary: (id: string) =>
+    ipcRenderer.invoke("settings:say-word", id) as Promise<string | null>,
+  listLessons: () => ipcRenderer.invoke("settings:lessons-list") as Promise<Lesson[]>,
+  reviewLesson: (draft: LessonDraft, id?: string) =>
+    ipcRenderer.invoke("settings:lesson-review", draft, id) as Promise<LessonDraft>,
+  saveLesson: (draft: LessonDraft, id?: string) =>
+    ipcRenderer.invoke("settings:lesson-save", draft, id) as Promise<Lesson[]>,
+  deleteLesson: (id: string) =>
+    ipcRenderer.invoke("settings:lesson-delete", id) as Promise<Lesson[]>,
+  resetLesson: (id: string) => ipcRenderer.invoke("settings:lesson-reset", id) as Promise<Lesson[]>,
+  deleteAllLessons: () => ipcRenderer.invoke("settings:lessons-delete-all") as Promise<Lesson[]>,
+  practiseLesson: (id: string) =>
+    ipcRenderer.invoke("settings:lesson-practise", id) as ReturnType<
+      SettingsBridge["practiseLesson"]
+    >,
+  pickLessonFolder: () =>
+    ipcRenderer.invoke("settings:lesson-pick-folder") as Promise<string | null>,
   downloadBrain: (tier: string) =>
     ipcRenderer.invoke("settings:download-brain", tier) as Promise<SettingsView>,
   allowRecallModel: () =>
@@ -621,6 +646,17 @@ const bridge: SettingsBridge = {
     }>,
   clearScrapbook: () =>
     ipcRenderer.invoke("settings:scrapbook-clear") as Promise<DailyRitualsStatusView>,
+  listStories: () =>
+    ipcRenderer.invoke("settings:stories-list") as Promise<{
+      stories: StoryView[];
+      readable: boolean;
+    }>,
+  editStory: (id: string, his: { goal?: string; fix?: string }) =>
+    ipcRenderer.invoke("settings:story-edit", id, his) as Promise<{ ok: boolean }>,
+  setStoryCallbacks: (id: string, on: boolean) =>
+    ipcRenderer.invoke("settings:story-callbacks", id, on) as Promise<{ ok: boolean }>,
+  deleteStory: (id: string) =>
+    ipcRenderer.invoke("settings:story-delete", id) as Promise<{ deleted: boolean }>,
   forgetEpisodicToday: (includeRituals?: boolean) =>
     ipcRenderer.invoke("settings:episodic-forget-today", {
       includeRituals: includeRituals === true,

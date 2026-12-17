@@ -359,8 +359,8 @@ describe("Phase 3 Track 3: Support-Bundle Redaction Parity & Zero-Plaintext Regi
       expect(isTrackedByBackup(file), `profileBackup registry missing ${file}`).toBe(true);
     }
 
-    // 2. Backup entry cap invariant (zeroPlaintextDataDir.test.ts enforces <= 36)
-    expect(PROFILE_STATE_FILES.length).toBeLessThanOrEqual(36);
+    // 2. Backup entry cap invariant (zeroPlaintextDataDir.test.ts enforces <= 37)
+    expect(PROFILE_STATE_FILES.length).toBeLessThanOrEqual(37);
     expect(SEALED_FILES.length).toBeGreaterThanOrEqual(35);
     expect(SEALED_NAME_PATTERNS.length).toBeGreaterThanOrEqual(6);
     expect(PROFILE_STATE_NAME_PATTERNS.length).toBeGreaterThanOrEqual(3);

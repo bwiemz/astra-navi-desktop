@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { ipcMain } from "electron";
 import { join, resolve } from "node:path";
+import { z } from "zod";
 import {
   getDefaultWorkspaceWorkflowRuntime,
   type AgentJobState,
@@ -44,6 +45,23 @@ import {
 } from "../core/replay.ts";
 import { isInside } from "../core/riskRules.ts";
 import { auditSecurityRules } from "../core/ruleAudit.ts";
+import { realClock, type RepairClock } from "../core/selfRepair/clock.ts";
+import { detachedNote, detachedUndoneNote } from "../core/selfRepair/codeFix/report.ts";
+import { toolPhrase } from "../core/selfRepair/labels.ts";
+import {
+  REPAIR_GLANCE_MS,
+  RepairCallLate,
+  withRepairDeadline,
+} from "../core/selfRepair/deadline.ts";
+import type { RepairJob } from "../core/selfRepair/journal.ts";
+import {
+  attemptLines,
+  engineHoldLine,
+  jobLabel,
+  plainReport,
+  summaryRow,
+} from "../core/selfRepair/report.ts";
+import { TOO_SLOW_NOTE } from "../core/selfRepair/supervisor.ts";
 import type { CompiledSkillStore } from "../core/skillCompiler.ts";
 import {
   describeCheck,
@@ -54,6 +72,12 @@ import {
 import { compareText } from "../core/textDiff.ts";
 import type { CallGate, TraceKeeper, TurnTrace } from "../core/trace.ts";
 import type { MissionInboxActRequest, MissionInboxSnapshot } from "../shared/missionInbox.ts";
+import {
+  CODE_FIX_NOT_SENT,
+  type CodeFixCardView,
+  type CodeFixList,
+  type RepairLogView,
+} from "../shared/repairEvents.ts";
 import {
   buildMissionDagEdges,
   buildPolicyConflictGraph,
@@ -70,6 +94,7 @@ import {
   type ReplayTurnView,
   type StandingOrderInspectorItem,
 } from "../shared/missionControl.ts";
+import { buildThenRelaunch } from "./codeFixRestart.ts";
 
 /**
  * Backend IPC controller and hardened BrowserWindow lifecycle for the standalone
@@ -128,7 +153,7 @@ export interface MissionControlRuntimeBridge {
   agentQueue?: AgentQueueManager | null;
   workspaces?: IsolatedWorkspaceManager | null;
   workflows?: WorkspaceWorkflowRuntimeRef["workflows"] | null;
-  runTask?: ((task: string, signal: AbortSignal, jobId: string) => Promise<string>) | null;
+  runTask?: WorkspaceWorkflowRuntimeRef["runTask"] | null;
 }
 
 let attachedRuntime: MissionControlRuntimeBridge | null = null;
@@ -197,6 +222,389 @@ export function getAttachedMissionControlRuntime(): MissionControlRuntimeBridge 
   return attachedRuntime;
 }
 
+/** `repair.list`'s answer, as the Repair log card and the notice read it: newest job first. */
+export interface RepairListAnswer {
+  jobs: (RepairJob & { label: string })[];
+  enabled: boolean;
+  safeMode: boolean;
+  maxAttempts: number;
+  /** Her daemon could not read the log this session (Minor 5); unset from one that does not say. */
+  historyUnreadable?: boolean;
+  /** G23: since when her built-in engine stands in for her brain's server; unset when it does not. */
+  engineHold?: { since: number };
+}
+
+const JOB_OUTCOMES: ReadonlySet<unknown> = new Set([
+  null,
+  "fixed",
+  "worked_around",
+  "gave_up",
+  "cancelled",
+  "needs_code_fix",
+]);
+const ATTEMPT_RESULTS: ReadonlySet<unknown> = new Set([
+  null,
+  "verified",
+  "failed",
+  "crashed",
+  "interrupted",
+  "skipped",
+]);
+
+function isListedAttempt(raw: unknown): boolean {
+  if (typeof raw !== "object" || raw === null) return false;
+  const a = raw as Record<string, unknown>;
+  return (
+    typeof a.fix === "string" &&
+    typeof a.waitMs === "number" &&
+    typeof a.startedAt === "number" &&
+    ATTEMPT_RESULTS.has(a.result) &&
+    typeof a.verify === "object"
+  );
+}
+
+/** A job as `repair.list` sends it. One from a daemon of another version may not be: left out. */
+function isListedJob(raw: unknown): raw is RepairJob & { label?: unknown } {
+  if (typeof raw !== "object" || raw === null) return false;
+  const j = raw as Record<string, unknown>;
+  return (
+    typeof j.id === "string" &&
+    typeof j.target === "string" &&
+    typeof j.startedAt === "number" &&
+    (j.endedAt === null || typeof j.endedAt === "number") &&
+    JOB_OUTCOMES.has(j.outcome) &&
+    (j.detail === undefined || typeof j.detail === "string") &&
+    Array.isArray(j.attempts) &&
+    j.attempts.every(isListedAttempt)
+  );
+}
+
+/** The daemon's `repair.list` answer, or null when it is not one. */
+export function readRepairList(raw: unknown): RepairListAnswer | null {
+  if (typeof raw !== "object" || raw === null) return null;
+  const { jobs, enabled, safeMode, maxAttempts, historyUnreadable, engineHold } = raw as Record<
+    string,
+    unknown
+  >;
+  if (
+    !Array.isArray(jobs) ||
+    typeof enabled !== "boolean" ||
+    typeof safeMode !== "boolean" ||
+    typeof maxAttempts !== "number"
+  ) {
+    return null;
+  }
+  return {
+    // The daemon labels each job from his live config; one that did not is labelled here.
+    jobs: jobs
+      .filter(isListedJob)
+      .map((job) => ({ ...job, label: typeof job.label === "string" ? job.label : jobLabel(job) })),
+    enabled,
+    safeMode,
+    maxAttempts,
+    ...(historyUnreadable === true ? { historyUnreadable: true } : {}),
+    ...readEngineHold(engineHold),
+  };
+}
+
+/** `repair.list`'s engine hold, kept only when it is one: a time it began, and nothing else. */
+function readEngineHold(raw: unknown): { engineHold?: { since: number } } {
+  if (typeof raw !== "object" || raw === null) return {};
+  const { since } = raw as Record<string, unknown>;
+  return typeof since === "number" && Number.isFinite(since) ? { engineHold: { since } } : {};
+}
+
+/** Jobs the Repair log card shows; it points at `astra repairs` for the rest. */
+const REPAIR_LOG_JOBS = 20;
+/** Characters of a job's last error the card shows, always in sight; all of it is elsewhere. */
+const LAST_ERROR_CHARS = 200;
+
+/**
+ * A job's detail as the card's "Last error" line: its first line, cut to `LAST_ERROR_CHARS`, with
+ * "…" where anything was left off. The whole text stays in `astra repairs` and the notification.
+ * None for a job with no detail.
+ */
+function lastErrorField(detail: string | undefined): { detail?: string } {
+  const lines = (detail ?? "")
+    .split(/\r\n|[\r\n\u2028\u2029]/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  const [first] = lines;
+  if (first === undefined) return {};
+  // Cut by code point, so a character outside the BMP is never split.
+  const chars = [...first];
+  if (chars.length > LAST_ERROR_CHARS) {
+    const kept = chars.slice(0, LAST_ERROR_CHARS - 1).join("");
+    return { detail: `${kept.trimEnd()}…` };
+  }
+  return { detail: lines.length > 1 ? `${first}…` : first };
+}
+
+/**
+ * The Repair log card's view of the newest jobs, prepared here from journal fields only: the
+ * summary row and the attempt lines are fixed wording, and `detail` (one capped line) is the only
+ * free text, for the card to show as text. Older jobs are only counted, so their detail never
+ * reaches the page.
+ */
+export function repairLogView(list: RepairListAnswer, now: number): RepairLogView {
+  return {
+    enabled: list.enabled,
+    safeMode: list.safeMode,
+    ...(list.historyUnreadable === true ? { historyUnreadable: true } : {}),
+    ...(list.engineHold ? { engineHold: { line: engineHoldLine(list.engineHold.since) } } : {}),
+    older: Math.max(0, list.jobs.length - REPAIR_LOG_JOBS),
+    jobs: list.jobs.slice(0, REPAIR_LOG_JOBS).map((job) => {
+      // A stand-down for a brain too slow on this processor (G25) is not a repair stopped, and
+      // its note is no error: its summary row says it all.
+      const tooSlow = job.outcome === "cancelled" && job.detail === TOO_SLOW_NOTE;
+      return {
+        id: job.id,
+        label: job.label,
+        outcome: tooSlow ? "too_slow" : (job.outcome ?? "running"),
+        summary: summaryRow(job, job.label, now, list.maxAttempts),
+        startedAt: job.startedAt,
+        endedAt: job.endedAt,
+        tries: job.attempts.length,
+        lines: attemptLines(job),
+        ...(tooSlow ? {} : lastErrorField(job.detail)),
+      };
+    }),
+  };
+}
+
+/**
+ * The desktop notification for one job in `repair.list`, as her daemon's own report makes it: the
+ * plainReport of a job that gave up or needs a code fix; null for any other job or none.
+ */
+export function repairNotice(raw: unknown, jobId: string): string | null {
+  const list = readRepairList(raw);
+  const job = list?.jobs.find((j) => j.id === jobId);
+  if (!list || !job || (job.outcome !== "gave_up" && job.outcome !== "needs_code_fix")) return null;
+  return plainReport(job, job.label, list.maxAttempts);
+}
+
+/** The attached desktop's notice for a repair that needs him, when her repair log can't be read. */
+export const REPAIR_NOTICE_UNREAD =
+  "One of her repairs needs you, but her repair log couldn't be read just now. See it in the Workbench's Repair log, or run astra repairs.";
+
+/**
+ * Attached, the desktop is the one to tell him that a job gave up or needs a code fix: the notice
+ * from her repair log (`repairNotice`), read within its deadline. A log that fails or does not
+ * answer in time still tells him, in fixed words, rather than nothing.
+ */
+export async function attachedRepairNotice(
+  list: () => Promise<unknown>,
+  jobId: string,
+  clock: RepairClock = realClock,
+): Promise<string | null> {
+  let raw: unknown;
+  try {
+    raw = await withRepairDeadline("repair.list", list(), clock);
+  } catch {
+    return REPAIR_NOTICE_UNREAD;
+  }
+  return repairNotice(raw, jobId);
+}
+
+/** G23: the card's Retry did not reach her daemon, or it refused. Fixed words, no paths. */
+export const BRAIN_RETRY_FAILED =
+  "Her brain's server couldn't be tried again just now. Try again, or run astra repair retry brain.";
+
+/**
+ * Her daemon did not answer the card's Retry within `REPAIR_RETRY_DEADLINE_MS`. It may still be
+ * doing it, so this says it is not known, and where he will see what came of it.
+ */
+export const BRAIN_RETRY_LATE =
+  "Her daemon didn't answer within a minute, so it isn't known whether her brain's server was tried again. The Repair log will show it.";
+
+/** How long a snapshot waits for her repair log before its card says it is unavailable (Minor 3). */
+export const REPAIR_LOG_WAIT_MS = REPAIR_GLANCE_MS;
+const LATE = Symbol("late");
+
+/**
+ * Her repair log for a snapshot; left out when there is none to read (no self-repair host). A log
+ * that has not answered within `waitMs` (a stalled journal, a hung link to her daemon) gives the
+ * card an unavailable view, so it never holds up the rest of the snapshot.
+ */
+export async function readRepairLog(
+  repairList: (() => Promise<unknown>) | undefined,
+  waitMs = REPAIR_LOG_WAIT_MS,
+): Promise<RepairLogView | undefined> {
+  if (!repairList) return undefined;
+  try {
+    const raw = await withinWait(repairList(), waitMs);
+    if (raw === LATE) {
+      return { enabled: true, safeMode: false, jobs: [], older: 0, unavailable: true };
+    }
+    const list = readRepairList(raw);
+    return list === null ? undefined : repairLogView(list, Date.now());
+  } catch {
+    return undefined;
+  }
+}
+
+/** `work`'s answer, or LATE when it has not come within `waitMs`; its timer never outlives it. */
+async function withinWait<T>(work: Promise<T>, waitMs: number): Promise<T | typeof LATE> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<typeof LATE>((resolve) => {
+    timer = setTimeout(() => resolve(LATE), waitMs);
+  });
+  try {
+    return await Promise.race([work, late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// ---------- part 3: her code fixes on the Repair log card ----------
+
+/** Her daemon's `repair.codeFix.*` RPCs, as the card's list and buttons reach them. */
+export type CodeFixMethod =
+  | "repair.codeFix.list"
+  | "repair.codeFix.apply"
+  | "repair.codeFix.undo"
+  | "repair.codeFix.discard"
+  | "repair.codeFix.stop"
+  | "repair.codeFix.tryAgain"
+  | "repair.codeFix.build";
+type CodeFixCall = (method: CodeFixMethod, params: Record<string, unknown>) => Promise<unknown>;
+
+/** The channel his click comes on: her window on this PC. Her daemon checks the caller too (R40). */
+const PC_CHANNEL = "pc_local_console";
+const CODE_FIXES_OFF = "Her code fixes don't run here.";
+const CODE_FIX_APPLIED = "Applied. It takes effect at her next start.";
+const CODE_FIX_UNDONE = "Undone. That takes effect at her next start.";
+const CODE_FIX_DISCARDED = "Discarded her fix.";
+const CODE_FIX_STOPPED = "Stopped her work on that fix.";
+const CODE_FIX_TRYING_AGAIN = "She will try again while you're away.";
+const CODE_FIX_NOTHING_CHANGED =
+  "Nothing changed: that fix had already moved on. The Repair log shows how it stands.";
+const CODE_FIX_ALREADY_IN_FOLDER =
+  "Her fix was already in your folder, so there was nothing to discard. It shows as applied now: Undo takes it out.";
+const NOT_A_CODE_FIX = "That isn't one of her code fixes.";
+const NO_CODE_FIXES = "Her code fixes are not available.";
+const CODE_FIX_ODD_ANSWER =
+  "Her daemon's answer wasn't one the card can read. The Repair log shows how it stands.";
+const RESTART_NOT_HERE =
+  "Restart now is only for when her daemon runs inside the app. Restart her daemon yourself.";
+
+const codeFixViewSchema = z.object({
+  id: z.string(),
+  state: z.enum(["queued", "working", "ready", "applied", "declined", "gave_up", "cancelled"]),
+  summary: z.string(),
+  tool: z.string(),
+  frame: z.string(),
+  errorName: z.string(),
+  tries: z.array(
+    z.object({
+      n: z.number(),
+      result: z.enum(["failed", "passed", "interrupted"]).nullable(),
+      stage: z.enum(["brain", "isolate", "patch", "verify"]).nullable(),
+      summary: z.string().nullable(),
+    }),
+  ),
+  counted: z.number(),
+  maxAttempts: z.number(),
+  ready: z
+    .object({
+      diff: z.string(),
+      test: z.string(),
+      note: z.string(),
+      checks: z.array(z.string()),
+      brain: z.string(),
+      swallowsError: z.boolean(),
+      digest: z.string(),
+    })
+    .optional(),
+  applied: z
+    .object({ branch: z.string(), detachedHead: z.boolean(), inEffect: z.boolean().optional() })
+    .optional(),
+  undone: z.object({ commit: z.string(), inEffect: z.boolean().optional() }).optional(),
+  detail: z.string().optional(),
+});
+const codeFixListSchema = z.object({
+  enabled: z.boolean(),
+  eligible: z.boolean(),
+  reason: z.string().optional(),
+  waiting: z.string().optional(),
+  jobs: z.array(z.unknown()),
+});
+const jobInput = z.object({ jobId: z.string().min(1) });
+const applyInput = jobInput.extend({ digest: z.string().min(1) });
+const appliedAnswer = z.object({ kind: z.literal("applied") });
+const undoneAnswer = z.object({ kind: z.literal("undone") });
+const refusedAnswer = z.object({ kind: z.enum(["refused", "remake"]), reason: z.string() });
+const builtAnswer = z.object({ ok: z.boolean(), output: z.string() });
+const doneAnswer = z.object({ ok: z.boolean(), applied: z.literal(true).optional() });
+
+/** `repair.codeFix.list`'s answer, or null when it is not one. A job it cannot read is left out. */
+export function readCodeFixList(raw: unknown): CodeFixList | null {
+  const read = codeFixListSchema.safeParse(raw);
+  if (!read.success) return null;
+  const { jobs, ...list } = read.data;
+  return {
+    ...list,
+    jobs: jobs.flatMap((job) => {
+      const one = codeFixViewSchema.safeParse(job);
+      return one.success ? [one.data] : [];
+    }),
+  };
+}
+
+/**
+ * The card's code fixes, from her code-fix log's fields. The diff, the test and the note reach
+ * the page only while the fix waits for his OK; the detached-HEAD sentence is worded here, as the
+ * page cannot import her wording. The page shows all of it as text.
+ */
+export function codeFixCardView(list: CodeFixList, canRestart: boolean): CodeFixCardView {
+  const off = list.enabled && list.eligible ? undefined : (list.reason ?? CODE_FIXES_OFF);
+  return {
+    ...(off === undefined ? {} : { off }),
+    ...(list.waiting === undefined ? {} : { waiting: list.waiting }),
+    canRestart,
+    jobs: list.jobs.map(({ ready, ...job }) => ({
+      ...job,
+      toolWords: toolPhrase(job.tool),
+      ...(job.state === "ready" && ready !== undefined ? { ready } : {}),
+      ...(job.applied?.detachedHead === true
+        ? { detachedNote: detachedNote(job.applied.branch) }
+        : {}),
+      ...(job.applied?.detachedHead === true && job.undone !== undefined
+        ? { detachedUndoneNote: detachedUndoneNote() }
+        : {}),
+    })),
+  };
+}
+
+/** Her code fixes for a snapshot, within the repair log's wait; none without an answer in time. */
+async function readCodeFixCard(
+  call: CodeFixCall | undefined,
+  canRestart: boolean,
+  waitMs = REPAIR_LOG_WAIT_MS,
+): Promise<CodeFixCardView | undefined> {
+  if (!call) return undefined;
+  try {
+    const raw = await withinWait(call("repair.codeFix.list", {}), waitMs);
+    const list = raw === LATE ? null : readCodeFixList(raw);
+    return list === null ? undefined : codeFixCardView(list, canRestart);
+  } catch {
+    // Her code-fix log could not be read (her daemon logs why), or her daemon has none.
+    return undefined;
+  }
+}
+
+/** A refusal her daemon returned, as its sentence; an answer of no known kind says so. */
+function refusalOf(raw: unknown): { ok: boolean; message: string } {
+  const refused = refusedAnswer.safeParse(raw);
+  return { ok: false, message: refused.success ? refused.data.reason : CODE_FIX_ODD_ANSWER };
+}
+
+/** A refusal her daemon threw: its fixed sentence, shown on the card as text. */
+function thrownSentence(error: unknown): string {
+  const said = error instanceof Error ? error.message.trim() : "";
+  return said === "" ? CODE_FIX_NOT_SENT : said;
+}
+
 export interface MissionControlSnapshotDeps {
   config: ConfigStore;
   board(): MissionBoard | null;
@@ -221,7 +629,19 @@ export interface MissionControlDeps extends MissionControlSnapshotDeps {
   recall(): Recall | null;
   brain(): Brain | null;
   attachedClient?(): AttachedDaemonClient | null;
-  runTask?(task: string, signal: AbortSignal, jobId: string): Promise<string>;
+  /** Her daemon's `repair.list` answer, for the Repair log card; no card without it. */
+  repairList?(): Promise<unknown>;
+  /** G23: `repair.retry` of her brain, the card's Retry: her replies go back to her server. */
+  retryBrainRepair?(): Promise<unknown>;
+  /** The clock the Retry's deadline runs on (tests pin it). */
+  repairClock?: RepairClock;
+  /** Part 3: her daemon's `repair.codeFix.*` RPCs, for the Repair log card's code fixes. */
+  codeFixCall?: CodeFixCall;
+  /** True while her daemon runs inside this app, not as a separate one: Restart now shows then. */
+  daemonEmbedded?(): boolean;
+  /** Quits the app cleanly, through its shutdown, and starts it again (Restart now, R56). */
+  relaunchApp?(): void;
+  runTask?: WorkspaceWorkflowRuntimeRef["runTask"];
   /** External sender-authorization guard provided by the single Workbench window controller. */
   isAuthorizedSender?(event: Electron.IpcMainInvokeEvent | Electron.IpcMainEvent): boolean;
 }
@@ -571,18 +991,29 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
       attachedRuntime?.workflows ??
       getDefaultWorkspaceWorkflowRuntime()?.workflows ??
       null;
-    const resolveTaskRunner = ():
-      | ((
-          task: string,
-          signal: AbortSignal,
-          jobId: string,
-          onOutsideText?: () => void,
-        ) => Promise<string>)
-      | null =>
+    const resolveTaskRunner = (): NonNullable<WorkspaceWorkflowRuntimeRef["runTask"]> | null =>
       deps.runTask ??
       attachedRuntime?.runTask ??
       getDefaultWorkspaceWorkflowRuntime()?.runTask ??
       null;
+
+    const withRepairs = (
+      snapshot: MissionControlM4Snapshot | Promise<MissionControlM4Snapshot>,
+    ): MissionControlM4Snapshot | Promise<MissionControlM4Snapshot> =>
+      deps.repairList
+        ? Promise.all([
+            snapshot,
+            readRepairLog(deps.repairList),
+            readCodeFixCard(
+              deps.codeFixCall,
+              deps.daemonEmbedded?.() === true && deps.relaunchApp !== undefined,
+            ),
+          ]).then(([built, repairs, codeFixes]) =>
+            repairs
+              ? { ...built, repairs: codeFixes ? { ...repairs, codeFixes } : repairs }
+              : built,
+          )
+        : snapshot;
 
     ipcMain.handle(
       "mc:snapshot",
@@ -618,7 +1049,7 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
         if (!deps.board() && remote) {
           const localInbox =
             deps.missionInbox?.() ?? attachedRuntime?.missionInbox ?? getDefaultMissionInbox();
-          return Promise.all([
+          const remoteSnapshot = Promise.all([
             remote.listMissions().catch(() => null),
             localInbox ? Promise.resolve(null) : remote.getMissionInbox().catch(() => null),
           ]).then(([remoteMissions, remoteInbox]) =>
@@ -639,8 +1070,9 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
                 : undefined,
             ),
           );
+          return withRepairs(remoteSnapshot);
         }
-        return buildMissionControlSnapshot(deps, new Date(), cachedWorkflowViews);
+        return withRepairs(buildMissionControlSnapshot(deps, new Date(), cachedWorkflowViews));
       },
     );
 
@@ -821,6 +1253,20 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
               }
               return { ok: true, message: `Ratified workflow ${id}.`, result: spec };
             }
+            if (sub === "remove") {
+              // Removal deletes the saved task; an older runtime that cannot remove says so.
+              if (!wf.removeWorkflow)
+                return { ok: false, message: "Workflow removal unavailable." };
+              const removed = await wf.removeWorkflow(id);
+              try {
+                cachedWorkflowViews = (await wf.list()).map((w) => ({ ...w }));
+              } catch {
+                // ignore refresh failure
+              }
+              return removed
+                ? { ok: true, message: `Removed workflow ${id}.` }
+                : { ok: false, message: `No workflow ${id}.` };
+            }
             if (sub === "export") {
               const bundleJson = await wf.exportWorkflow(id);
               return {
@@ -886,6 +1332,108 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
             return { ok: false, message: "Unknown mission action." };
         }
       },
+    );
+
+    ipcMain.handle(
+      "mc:brain-server-retry",
+      async (event): Promise<{ ok: boolean; message: string }> => {
+        if (!fromMissionControlWindow(event)) return { ok: false, message: "Unauthorized caller." };
+        const retry = deps.retryBrainRepair;
+        if (!retry) return { ok: false, message: "Self-repair is not available." };
+        try {
+          await withRepairDeadline("repair.retry", retry(), deps.repairClock ?? realClock);
+          return { ok: true, message: "Trying her brain's server again." };
+        } catch (error) {
+          if (error instanceof RepairCallLate) {
+            console.warn("[repairs] her daemon did not answer the card's Retry:", error.message);
+            return { ok: false, message: BRAIN_RETRY_LATE };
+          }
+          // Fixed words on the card: an error can name a file, and the card shows no paths.
+          console.warn("[repairs] her brain's server was not tried again:", error);
+          return { ok: false, message: BRAIN_RETRY_FAILED };
+        }
+      },
+    );
+
+    // Part 3: the Repair log card's code-fix buttons. From his Workbench window only, checked
+    // before any call to her daemon; each call states the PC's channel. A refusal her daemon
+    // returns or throws comes back as its sentence, for the card's status line.
+    const codeFix = async (
+      event: Electron.IpcMainInvokeEvent,
+      act: (call: CodeFixCall) => Promise<{ ok: boolean; message: string }>,
+    ): Promise<{ ok: boolean; message: string }> => {
+      if (!fromMissionControlWindow(event)) return { ok: false, message: "Unauthorized caller." };
+      const call = deps.codeFixCall;
+      if (!call) return { ok: false, message: NO_CODE_FIXES };
+      try {
+        return await act(call);
+      } catch (error) {
+        return { ok: false, message: thrownSentence(error) };
+      }
+    };
+    const jobOf = (input: unknown): string | null => {
+      const read = jobInput.safeParse(input);
+      return read.success ? read.data.jobId : null;
+    };
+
+    ipcMain.handle("mc:code-fix-apply", (event, input: unknown) =>
+      codeFix(event, async (call) => {
+        const read = applyInput.safeParse(input);
+        if (!read.success) return { ok: false, message: NOT_A_CODE_FIX };
+        // The digest of the fix his card drew (D3): never looked up again here.
+        const { jobId, digest } = read.data;
+        const answer = await call("repair.codeFix.apply", { jobId, digest, channel: PC_CHANNEL });
+        return appliedAnswer.safeParse(answer).success
+          ? { ok: true, message: CODE_FIX_APPLIED }
+          : refusalOf(answer);
+      }),
+    );
+    ipcMain.handle("mc:code-fix-undo", (event, input: unknown) =>
+      codeFix(event, async (call) => {
+        const jobId = jobOf(input);
+        if (jobId === null) return { ok: false, message: NOT_A_CODE_FIX };
+        const answer = await call("repair.codeFix.undo", { jobId, channel: PC_CHANNEL });
+        return undoneAnswer.safeParse(answer).success
+          ? { ok: true, message: CODE_FIX_UNDONE }
+          : refusalOf(answer);
+      }),
+    );
+    for (const [channel, method, done] of [
+      ["mc:code-fix-discard", "repair.codeFix.discard", CODE_FIX_DISCARDED],
+      ["mc:code-fix-stop", "repair.codeFix.stop", CODE_FIX_STOPPED],
+      ["mc:code-fix-try-again", "repair.codeFix.tryAgain", CODE_FIX_TRYING_AGAIN],
+    ] as const) {
+      ipcMain.handle(channel, (event, input: unknown) =>
+        codeFix(event, async (call) => {
+          const jobId = jobOf(input);
+          if (jobId === null) return { ok: false, message: NOT_A_CODE_FIX };
+          // Her daemon says whether anything changed; a job in no state for it changes nothing (T12-292).
+          const said = doneAnswer.safeParse(await call(method, { jobId, channel: PC_CHANNEL }));
+          if (!said.success) return { ok: false, message: CODE_FIX_ODD_ANSWER };
+          // A Discard that found her fix already in his folder recorded it applied (close round).
+          if (said.data.applied === true) return { ok: false, message: CODE_FIX_ALREADY_IN_FOLDER };
+          return said.data.ok
+            ? { ok: true, message: done }
+            : { ok: false, message: CODE_FIX_NOTHING_CHANGED };
+        }),
+      );
+    }
+    ipcMain.handle("mc:code-fix-restart", (event) =>
+      codeFix(event, async (call) => {
+        const relaunch = deps.relaunchApp;
+        if (deps.daemonEmbedded?.() !== true || !relaunch) {
+          return { ok: false, message: RESTART_NOT_HERE };
+        }
+        return buildThenRelaunch({
+          build: async () => {
+            const built = builtAnswer.safeParse(
+              await call("repair.codeFix.build", { channel: PC_CHANNEL }),
+            );
+            return built.success ? built.data : { ok: false, output: "" };
+          },
+          relaunch,
+        });
+      }),
     );
 
     ipcMain.handle(
@@ -1121,7 +1669,10 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
                       job: { id: string };
                       signal: AbortSignal;
                       noteOutsideText: () => void;
-                    }) => taskRunner(taskStr, signal, job.id, noteOutsideText)
+                    }) =>
+                      // No window control sends a task here: nothing says he typed it (G13 C5).
+                      // A real task box would pass "his" from its own action, with a test.
+                      taskRunner(taskStr, signal, job.id, noteOutsideText, "not-his")
                   : undefined;
             const job = await q.enqueue({
               ...(req.id ? { id: req.id } : {}),

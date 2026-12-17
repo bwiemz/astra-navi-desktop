@@ -17,6 +17,7 @@ asarUnpack:
 files:
   - out/**/*
   - package.json
+  - "!out/**/*.map"
   - "!node_modules/**/*.map"
 extraResources:
   - from: assets

@@ -1615,6 +1615,11 @@ export const DEFAULT_MANAGED_LLAMA_SERVER_CONFIG: Readonly<ManagedLlamaServerCon
 export interface ManagedLlamaServerStatus {
   enabled: boolean;
   running: boolean;
+  /**
+   * G23: self-repair moved her replies to her built-in engine because this server would not
+   * start; the settings page shows this line in place of the server's state. Never a path.
+   */
+  standIn?: { line: string };
   available: boolean;
   host: typeof LOOPBACK_LLAMA_HOST;
   port: number | null;
@@ -3399,6 +3404,9 @@ class ManagedLlamaChatSession implements ChatSessionLike {
         maxParallelFunctionCalls: options.maxParallelFunctionCalls,
         maxTokens: options.maxTokens,
         signal: options.signal,
+        ...(options.turnTimeBudget
+          ? { shouldWrapUp: () => options.turnTimeBudget?.shouldWrapUp() === true }
+          : {}),
         onTextChunk: options.onTextChunk,
         modelResponseParts,
         resolveToolName: (wireName) => nameMap.wireToReal.get(wireName) ?? wireName,
@@ -5285,6 +5293,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       messages,
       temperature: req.temperature ?? 0.3,
       max_tokens: req.maxTokens ?? 1024,
+      ...(req.seed === undefined ? {} : { seed: req.seed }),
       stream: false,
       ...(tools.length > 0 ? { tools } : {}),
       ...(req.responseSchema

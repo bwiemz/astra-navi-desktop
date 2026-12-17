@@ -10,8 +10,10 @@ import type {
   AppState,
   BrainEvent,
   CustomBrainDebugTelemetry,
+  DetailItem,
   DroppedAttachment,
   LiveSubtitlesTelemetry,
+  MarksView,
   Mood,
   PastExchange,
   PerchTelemetry,
@@ -48,6 +50,7 @@ import {
   mayAnswer,
   saidCaption,
   scrollHint,
+  settleWaiting,
   stepAnswer,
   stepAnswered,
   stepAsked,
@@ -58,7 +61,22 @@ import {
   waitingLabel,
   worthLogging,
 } from "./conversation.ts";
+import { detailCard, refreshDetailCards, refreshStoryLines } from "./detailCard.ts";
+import { herItem } from "./logEntry.ts";
+import {
+  NOTHING_HEARD,
+  marksAnnouncement,
+  marksAskedWith,
+  marksAskedWithElement,
+  marksPanel,
+  marksPanelDeps,
+  marksPanelShown,
+  noteInMarksPanel,
+  type MarksAskedWith,
+  type MarksHeard,
+} from "./marksPanel.ts";
 import { renderMarkdown } from "./markdown.ts";
+import { ReplyStartTally } from "./replyStartOutcome.ts";
 import {
   deserializeMagneticChatState,
   MagneticChatController,
@@ -82,6 +100,7 @@ import {
 import type { CortanaHologramOptions } from "./hologramShader.ts";
 import { HologramWebcamDriver, type WebcamWorkerPortLike } from "./hologramWebcam.ts";
 import { getBundledYield2DOptions } from "./bundled2dRig.ts";
+import { renderCoachPracticeCard, wireCoachPracticeButtons } from "./coachPracticeCard.ts";
 import {
   computeComposedIgnoreMouseEvents,
   setCoachGuideState,
@@ -89,6 +108,18 @@ import {
   type StageCompanionStateEnums,
   type StagePeripheralCueSignal,
 } from "./stage.ts";
+import {
+  awayAfterCue,
+  BALLOON_FOLD_CAP_MS,
+  balloonBelowAfterCue,
+  balloonBelowNow,
+  balloonFoldForWindow,
+  balloonFoldStep,
+  stageAnchorFor,
+} from "./avatarTravel.ts";
+import type { StageUiOpenState, StageWorkPresence } from "../../shared/workPresence.ts";
+import type { StageCropState } from "../../shared/stageCrop.ts";
+import { UserAttention } from "./userAttention.ts";
 import type { SharedAttentionGazeSignal } from "./oculesicsGaze.ts";
 import {
   createToolReceiptsBadgeController,
@@ -96,6 +127,7 @@ import {
   type ToolReceiptsBadgeController,
 } from "./toolReceiptsHud.ts";
 import { VoiceIO } from "./voice.ts";
+import { WindowBoxTracker } from "./windowBox.ts";
 
 interface RendererStageEmbodimentConfig {
   oculesicsGaze: boolean;
@@ -204,6 +236,8 @@ const logList = element<HTMLOListElement>("log-list");
 const logLive = element<HTMLElement>("log-live");
 const logAsk = element<HTMLElement>("log-ask");
 const logToggle = element<HTMLButtonElement>("log-toggle");
+const marksRegion = element<HTMLElement>("marks-panel");
+const marksAnnounce = element<HTMLElement>("marks-announce");
 const liveFooter = element<HTMLElement>("live-footer");
 const liveOverflowToggle = document.getElementById("live-overflow-toggle") as HTMLButtonElement | null;
 const liveOverflowMenu = document.getElementById("live-overflow-menu");
@@ -230,6 +264,7 @@ const framingReset = element<HTMLButtonElement>("framing-reset");
 const statusPill = element<HTMLElement>("status-pill");
 const statusPillLabel = element<HTMLElement>("status-pill-label");
 const statusStop = element<HTMLButtonElement>("status-stop");
+const windowBoxElement = element<HTMLElement>("window-box");
 
 const IDLE_FACE_RESET_MS = 25_000;
 const PERMISSION_CLICK_GUARD_MS = 450;
@@ -240,6 +275,10 @@ let stage: Stage | null = null;
 let replyText = "";
 let renderQueued = false;
 let busy = false;
+/** Her work waits for his words (8B-1): since when, and whether her brain runs in her daemon. */
+let held = false;
+let heldSince = 0;
+let attachedToDaemon = false;
 let notice = "";
 let faceResetTimer: number | undefined;
 const permissionQueue: PermissionRequest[] = [];
@@ -253,6 +292,10 @@ let shownPermissionId: string | null = null;
 let lastTypedAt: number | null = null;
 let lastPermissionKey: string | undefined;
 let voiceState: VoiceState = "off";
+/** When he speaks or types to her, so she looks at him (booleans only, never his words). */
+const userAttention = new UserAttention((source, active) =>
+  stage?.setUserAttention?.(source, active),
+);
 let fixedSize = false;
 let senses: Senses | null = null;
 let asleep = false;
@@ -262,7 +305,8 @@ let activeJobsCount = 0;
 let currentActivityLabel: string | null = null;
 /** What the status line said before a long read took it over; undefined while none is shown. */
 let labelBeforeWaiting: string | null | undefined;
-let toolStepsThisTurn = false;
+/** What this turn's tools really did, for the nod as her reply opens (G32). */
+const replyStartTally = new ReplyStartTally();
 let avatarOnly = false;
 let missionHud: MissionHudController | null = null;
 let liveUndoChips: LiveUndoChipsController | null = null;
@@ -351,29 +395,84 @@ let loadedModelHash: string | null = null;
 let framingSaveTimer: number | null = null;
 /** What the live area shows is a finished reply that is already in the conversation list. */
 let liveIsLogged = false;
+/** The reply the live area shows, by its id, and the card of her tools' words under it (8B-3b). */
+let liveReplyId: string | null = null;
+let liveCard: HTMLElement | null = null;
+/** His marks' panel as drawn now (8A), null while it shows nothing; and the view it was drawn from. */
+let marksCard: HTMLElement | null = null;
+let marksDrawnFrom = "";
+/** What #marks-announce has said of his marks so far (R71): never their text. */
+let marksHeard: MarksHeard = NOTHING_HEARD;
 let lastProactiveReplyAt: number | null = null;
 let magneticChat: MagneticChatController | null = null;
 let magneticDragActive = false;
 let magneticDragPointerId: number | null = null;
 
+// ---------- the part of her page that her window shows ----------
+
+/**
+ * On Linux her page keeps one fixed size and her window shows a moving crop of it (`stage:crop`);
+ * everything shown is laid out in `#window-box`, that crop. Elsewhere the box is the viewport.
+ * What used the window's size uses the box, and its size changes stand in for `resize`.
+ */
+const windowBox = new WindowBoxTracker(window);
+/** Her window at most this tall is short: the log's message box steps aside for a question. */
+const SHORT_WINDOW_PX = 760;
+
+/** Writes the box to the page: whether her window is short; in crop mode also its place and size. */
+function renderWindowBox(): void {
+  // In both modes, as `@media (max-height: 760px)` did when the viewport was always her window.
+  if (windowBox.size().height <= SHORT_WINDOW_PX) {
+    document.body.dataset["windowShort"] = "true";
+  } else {
+    delete document.body.dataset["windowShort"];
+  }
+  const { style } = windowBoxElement;
+  if (!windowBox.isCrop()) {
+    for (const name of ["left", "top", "width", "height", "--window-height"]) {
+      style.removeProperty(name);
+    }
+    return;
+  }
+  const box = windowBox.box();
+  style.left = `${box.x}px`;
+  style.top = `${box.y}px`;
+  style.width = `${box.width}px`;
+  style.height = `${box.height}px`;
+  style.setProperty("--window-height", `${box.height}px`);
+}
+// First, so that what runs on a size change finds the box already in its new place.
+windowBox.onSizeChange(renderWindowBox);
+renderWindowBox();
+
+/** Main's word on which part of the page her window shows: `stage:crop`, and each app state. */
+function applyStageCrop(state: StageCropState | null): void {
+  windowBox.applyCrop(state);
+  renderWindowBox();
+}
+
+/** Her stage, in the window box's coordinates (the magnetic chat's). */
 function currentStageRect(): { x: number; y: number; width: number; height: number } {
   const rect = canvas.getBoundingClientRect();
   if (rect.width > 0 && rect.height > 0) {
+    const box = windowBox.box();
     return {
-      x: Math.round(rect.left),
-      y: Math.round(rect.top),
+      x: Math.round(rect.left - box.x),
+      y: Math.round(rect.top - box.y),
       width: Math.round(rect.width),
       height: Math.round(rect.height),
     };
   }
-  const winW = Math.max(280, window.innerWidth || 760);
-  const winH = Math.max(430, window.innerHeight || 820);
+  const size = windowBox.size();
+  const winW = Math.max(280, size.width || 760);
+  const winH = Math.max(430, size.height || 820);
   return { x: Math.max(0, winW - 280), y: Math.max(0, winH - 430), width: 280, height: 430 };
 }
 
 function currentWorkAreas(): { id: string; x: number; y: number; width: number; height: number }[] {
-  const width = Math.max(320, window.innerWidth || 1280);
-  const height = Math.max(430, window.innerHeight || 820);
+  const size = windowBox.size();
+  const width = Math.max(320, size.width || 1280);
+  const height = Math.max(430, size.height || 820);
   return [{ id: "viewport", x: 0, y: 0, width, height }];
 }
 
@@ -419,13 +518,91 @@ function initMagneticChat(rawSaved?: unknown): void {
 
 let logOpen = false;
 let layout: WindowLayout | null = null;
+/** From a visit's first cue until `done`, `return` or `home` (RB21): her window stays compact. */
+let workingAway = false;
+/** Her balloon had something to show while she was away: it opens where she is at `done`. */
+let balloonHeld = false;
+let reportedUiOpen: StageUiOpenState | null = null;
+/** The CSS `--stage-height`: her body's box, and her window's height while compact. */
+const STAGE_HEIGHT_PX = 430;
+/** RB45: the app wants her balloon below her at this visit spot; `home` wants it above again. */
+let balloonBelowWanted = false;
+/**
+ * RB46: after a visit with her balloon below her, it stays folded until `home` or the cap; RB52:
+ * at home, also while her window shrinks about its bottom with her body still drawn at the top.
+ */
+let foldingHome = false;
+let foldTimer: number | null = null;
+
+/** Away, her reply waits; an approval question never does, as her turn waits on his answer. */
+function holdingBalloon(): boolean {
+  return (workingAway || foldingHome) && permissionQueue.length === 0;
+}
+
+/** RB45: her body is drawn at the top of her window, and her balloon opens below her. */
+function balloonBelowApplied(): boolean {
+  return document.body.dataset["balloonBelow"] === "true";
+}
+
+/**
+ * RB45: her body changes side only while her window is really compact (its size, and no larger
+ * size asked for since), where the top and the bottom of it are the same place.
+ */
+function syncBalloonSide(): void {
+  const compact =
+    (layout === null || layout === "compact") && windowBox.size().height <= STAGE_HEIGHT_PX + 1;
+  const below = balloonBelowNow(balloonBelowApplied(), balloonBelowWanted, compact);
+  if (below === balloonBelowApplied()) return;
+  if (below) {
+    document.body.dataset["balloonBelow"] = "true";
+  } else {
+    delete document.body.dataset["balloonBelow"];
+  }
+  // The box follows her stage in the same task, so her body keeps its place on the page.
+  windowBox.setDrawn(below ? "top" : "bottom");
+  renderWindowBox();
+}
+
+/** RB52: a fold kept for the shrink home ends once her body is back at the bottom of it. */
+function onWindowResize(): void {
+  syncBalloonSide();
+  if (!foldingHome || balloonBelowWanted || balloonBelowApplied()) return;
+  releaseFold();
+  updateLayout();
+}
+windowBox.onSizeChange(onWindowResize);
+
 function updateLayout(): void {
+  // His marks' panel shows in every mode, and grows her window as the ask box does (R70).
+  const marksUp = !marksRegion.hidden;
+  // RB52: she always lands at her real home, drawn at the bottom of her window.
+  const fold = balloonFoldForWindow({
+    folding: foldingHome,
+    belowApplied: balloonBelowApplied(),
+    belowWanted: balloonBelowWanted,
+    layout,
+    opensWindow:
+      (!avatarOnly && (permissionQueue.length > 0 || !askForm.hidden || logOpen)) || marksUp,
+    balloonOpen: !balloon.hidden,
+    workingAway,
+  });
+  if (fold === "release") releaseFold();
+  else if (fold === "start") startFold();
+  if (holdingBalloon() && !balloon.hidden) {
+    // What was up when she set off, or after a question was answered, waits for `done` too.
+    balloon.hidden = true;
+    balloonHeld = true;
+  }
+  // The ask box, the log and his marks' panel are not held back.
+  const away = holdingBalloon() && askForm.hidden && !logOpen && !marksUp;
   const wanted: WindowLayout =
-    avatarOnly
-      ? "compact"
+    avatarOnly || away
+      ? marksUp
+        ? "balloon"
+        : "compact"
       : logOpen && !fixedSize
         ? "log"
-        : logOpen || !balloon.hidden || !askForm.hidden
+        : logOpen || !balloon.hidden || !askForm.hidden || marksUp
           ? "balloon"
           : "compact";
   document.body.dataset["layout"] = avatarOnly ? "compact" : logOpen ? "log" : wanted;
@@ -436,9 +613,112 @@ function updateLayout(): void {
     "--ask-clear",
     floating ? `${askForm.offsetHeight + 24}px` : "0px",
   );
+  // Her balloon and the conversation keep clear of his marks' panel, never under it (R70).
+  document.body.style.setProperty(
+    "--marks-room",
+    marksUp ? `${marksRegion.offsetHeight + 8}px` : "0px",
+  );
+  reportUiOpen();
+  // Before asking for a new size: the request names the corner her body is drawn at.
+  syncBalloonSide();
   if (wanted === layout) return;
   layout = wanted;
-  bridge.setLayout(wanted);
+  // The corner the window keeps (RB52) and the side her body is drawn on can differ.
+  bridge.setLayout(
+    wanted,
+    stageAnchorFor(balloonBelowApplied(), balloonBelowWanted, workingAway),
+    balloonBelowApplied() ? "top" : "bottom",
+  );
+}
+
+/** What he can see open; in avatar-only mode none of them shows (style.css hides them). */
+function uiOpenState(): StageUiOpenState {
+  const shown = !avatarOnly;
+  return {
+    askOpen: shown && !askForm.hidden,
+    logOpen: shown && logOpen,
+    balloonOpen: shown && !balloon.hidden,
+  };
+}
+
+/** RB20: each open or close of the ask box, the log and her balloon, told to the app once. */
+function reportUiOpen(force = false): void {
+  const state = uiOpenState();
+  const last = reportedUiOpen;
+  const same =
+    last !== null &&
+    last.askOpen === state.askOpen &&
+    last.logOpen === state.logOpen &&
+    last.balloonOpen === state.balloonOpen;
+  if (same && !force) return;
+  reportedUiOpen = state;
+  bridge.reportUiOpenState?.(state);
+}
+
+/**
+ * A work-presence cue: away from a visit's first cue; what she held back opens when it ends.
+ * After a visit with her balloon below her, it stays folded for the flight home (RB46).
+ */
+function onWorkPresenceCue(msg: StageWorkPresence): void {
+  const wasAway = workingAway;
+  const before = reportedUiOpen;
+  workingAway = awayAfterCue(workingAway, msg);
+  balloonBelowWanted = balloonBelowAfterCue(balloonBelowWanted, msg);
+  const fold = balloonFoldStep(foldingHome, balloonBelowApplied(), msg);
+  if (fold === "start") startFold();
+  else if (fold === "cancel") stopFold();
+  if (fold === "release") {
+    releaseFoldOnceCompact();
+  } else if (wasAway && !workingAway && balloonHeld && !foldingHome) {
+    balloonHeld = false;
+    if (liveHasContent()) showBalloon();
+  }
+  updateLayout();
+  // The app keeps her at her work only for a balloon reported open after `done`: it hears of an
+  // open balloon then, even when nothing changed.
+  if (msg.phase === "done" && uiOpenState().balloonOpen && reportedUiOpen === before) {
+    reportUiOpen(true);
+  }
+}
+
+/** RB46, RB52: folds her balloon for the way home, until she is home or the renderer's cap. */
+function startFold(): void {
+  stopFold();
+  foldingHome = true;
+  foldTimer = window.setTimeout(() => {
+    foldTimer = null;
+    if (balloonFoldStep(foldingHome, balloonBelowApplied(), "cap") !== "release") return;
+    releaseFold();
+    updateLayout();
+  }, BALLOON_FOLD_CAP_MS);
+}
+
+function stopFold(): void {
+  foldingHome = false;
+  if (foldTimer !== null) {
+    window.clearTimeout(foldTimer);
+    foldTimer = null;
+  }
+}
+
+/**
+ * RB46, RB52: at `home` her body goes back to the bottom of a compact window, and what was folded
+ * opens above her; a window not compact yet keeps it folded until it is (or the cap).
+ */
+function releaseFoldOnceCompact(): void {
+  syncBalloonSide();
+  if (!balloonBelowApplied()) releaseFold();
+}
+
+/** RB46: she has landed: her body goes back to the bottom, and what was held opens above her. */
+function releaseFold(): void {
+  stopFold();
+  balloonBelowWanted = false;
+  syncBalloonSide();
+  if (balloonHeld) {
+    balloonHeld = false;
+    if (liveHasContent()) showBalloon();
+  }
 }
 
 function updateStatusPill(): void {
@@ -452,6 +732,7 @@ function updateStatusPill(): void {
     asleepFor,
     quietMode,
     quietLabel: "Quiet for 1h",
+    held,
   });
   statusPill.dataset["kind"] = pill.kind;
   statusPillLabel.textContent = pill.label;
@@ -530,6 +811,7 @@ function setQuietOneHour(active: boolean): void {
 function liveHasContent(): boolean {
   return (
     replyText !== "" ||
+    liveCard !== null ||
     !heard.hidden ||
     !caution.hidden ||
     !trail.hidden ||
@@ -553,6 +835,11 @@ function showBalloon(): void {
   if (logOpen) {
     // With the conversation open, what is live is shown at its foot, not in a balloon.
     logLive.hidden = !liveHasContent();
+    return;
+  }
+  if (holdingBalloon()) {
+    // She is working away from home: what she has to say opens where she is at `done`.
+    balloonHeld = true;
     return;
   }
   balloon.hidden = false;
@@ -586,9 +873,20 @@ function heardLine(said: string | null, origin: Origin): string | null {
   return origin.kind === "away" && origin.from !== null ? `${origin.from}: ${said}` : said;
 }
 
-function setHeard(text: string | null): void {
+/** What the recognizer wrote, quietly. Text only, never markup. */
+function heardAsNote(raw: string): HTMLSpanElement {
+  const note = document.createElement("span");
+  note.className = "heard-raw";
+  note.textContent = ` heard as "${raw}"`;
+  return note;
+}
+
+function setHeard(text: string | null, raw?: string): void {
   heard.hidden = text === null;
   heard.textContent = text ?? ""; // the page's style puts "You said:" before it in the balloon
+  if (text !== null && raw !== undefined) {
+    heard.append(heardAsNote(raw));
+  }
   if (text !== null) showBalloon();
 }
 
@@ -872,23 +1170,81 @@ function openLinkIn(container: HTMLElement): void {
 openLinkIn(reply);
 openLinkIn(logList);
 
+// ---------- his marks ("these two", 8A) ----------
+
+const marksDeps = marksPanelDeps(bridge, (said) => {
+  if (marksCard !== null) noteInMarksPanel(marksCard, said);
+});
+
+/**
+ * The daemon's marks as desktop main sends them: on each change, and again on attach, on load and
+ * after a restart. Drawn afresh only when the view changed. The panel is a region of its own above
+ * the conversation and her balloon (R70): shown from the first mark (or a copy awaited) until both
+ * are cleared, whatever the balloon and the conversation show, and neither opens nor closes them.
+ * What changed is said once by #marks-announce (R71). Nothing here takes focus.
+ */
+function showMarks(view: MarksView): void {
+  const drawnFrom = JSON.stringify(view);
+  if (drawnFrom === marksDrawnFrom) return;
+  marksDrawnFrom = drawnFrom;
+  marksCard = marksPanelShown(view) ? marksPanel(view, marksDeps) : null;
+  marksRegion.replaceChildren(...(marksCard === null ? [] : [marksCard]));
+  marksRegion.hidden = marksCard === null;
+  const { said, heard } = marksAnnouncement(marksHeard, view);
+  marksHeard = heard;
+  if (said !== "") marksAnnounce.textContent = said;
+  updateLayout();
+}
+
 // ---------- the conversation so far ----------
 
 interface LogEntry {
   at: number;
   /** What was said to her; null when she spoke first, or when it was not caught. */
   said: string | null;
+  /** What the recognizer wrote, when the words he taught changed `said`. */
+  raw?: string;
   /** Whether this answers the PC or another device, or is her own doing. */
   origin: Origin;
   reply: string;
   steps: Step[];
   caution: string | null;
   isError: boolean;
+  /** Names her reply, as her brain and voice do, so a reply not read aloud can be marked. */
+  replyId?: string;
+  /** Her tools' words under her reply, when they came before the entry was drawn. */
+  detail?: Detail;
+  /** The labels, shown places and evidence a reply asked with his marks was given (8A, R66a). */
+  marked?: MarksAskedWith;
+}
+
+/** Her tools' words under one reply (8B-3b): at most five items, and how many more there were. */
+interface Detail {
+  items: DetailItem[];
+  more: number;
 }
 
 /** Things said to her that she has not started answering yet. */
 const saidWaiting: SaidWaiting = { here: [], away: [] };
-let entryInProgress: { at: number; said: string | null; origin: Origin } | null = null;
+let entryInProgress: {
+  at: number;
+  said: string | null;
+  raw?: string;
+  origin: Origin;
+  replyId?: string;
+  marked?: MarksAskedWith;
+} | null = null;
+/** An edit cut her answer off: its entry is made when the edit's turn starts, as no idle comes. */
+let editCutIn = false;
+/** Replies whose speech was dropped before its end, newest last, kept for entries not drawn yet. */
+const unspokenReplies = new Set<string>();
+const MAX_UNSPOKEN_REPLIES = 50;
+/** Cards by reply id, newest last, kept for entries not drawn yet. */
+const detailsByReply = new Map<string, Detail>();
+/** Entries drawn with none of her words, by reply id, newest last: a late card adds them. */
+const wordlessEntries = new Map<string, { entry: LogEntry; nodes: HTMLLIElement[] }>();
+/** How many of each are kept: a card comes moments after its reply. */
+const MAX_KEPT_CARDS = 50;
 let entriesShown = 0;
 /** The day of the newest exchange in the list, as a calendar day and never as a label. */
 let lastDayKey = "";
@@ -1018,11 +1374,13 @@ function entryElements(entry: LogEntry): HTMLLIElement[] {
     said.append(from);
   }
   said.append(caption.text);
+  if (entry.raw !== undefined) said.append(heardAsNote(entry.raw));
   // Kept on the caption, so a day line can be put above it if the one it stood under goes.
   said.dataset["day"] = day;
   said.title = new Date(entry.at).toLocaleString();
   items.push(said);
-  if (entry.reply === "" && entry.caution === null && entry.steps.length === 0) {
+  const wordless = entry.reply === "" && entry.caution === null && entry.detail === undefined;
+  if (wordless && entry.steps.length === 0) {
     // Stopped before she said or did anything: what was asked is still part of the record.
     const stopped = logItem("log-note");
     stopped.textContent = "Stopped before she answered.";
@@ -1036,24 +1394,29 @@ function entryElements(entry: LogEntry): HTMLLIElement[] {
     holder.append(list);
     items.push(holder);
   }
-  if (entry.reply !== "" || entry.caution !== null) {
-    const her = logItem("log-her");
-    const words = document.createElement("div");
-    words.className = entry.isError ? "reply is-error" : "reply";
-    words.innerHTML = renderMarkdown(entry.reply);
-    enhanceCodeBlocks(words, (code) => bridge.copyText(code));
-    her.append(words);
-    if (entry.caution !== null) {
-      const note = document.createElement("p");
-      note.className = "caution";
-      note.textContent = entry.caution;
-      her.append(note);
-    }
-    const meta = document.createElement("div");
-    meta.className = "log-meta";
-    const time = document.createElement("time");
-    time.dateTime = new Date(entry.at).toISOString();
-    time.textContent = clockTime(entry.at);
+  if (!wordless) {
+    items.push(herElement(entry));
+  } else if (entry.replyId !== undefined) {
+    // Her card can still come for it, after the entry was drawn.
+    keepNewest(wordlessEntries, entry.replyId, { entry, nodes: items });
+  }
+  return items;
+}
+
+/** Her balloon in an exchange: her words, the card under them, the caution, the mark, the meta. */
+function herElement(entry: LogEntry): HTMLLIElement {
+  const words = document.createElement("div");
+  words.className = entry.isError ? "reply is-error" : "reply";
+  words.innerHTML = renderMarkdown(entry.reply);
+  enhanceCodeBlocks(words, (code) => bridge.copyText(code));
+  const meta = document.createElement("div");
+  meta.className = "log-meta";
+  const time = document.createElement("time");
+  time.dateTime = new Date(entry.at).toISOString();
+  time.textContent = clockTime(entry.at);
+  meta.append(time);
+  // Her words' Copy: an entry that is her card alone has none to copy, and its items have theirs.
+  if (entry.reply.trim() !== "") {
     const copy = document.createElement("button");
     copy.type = "button";
     copy.className = "copy";
@@ -1063,11 +1426,103 @@ function entryElements(entry: LogEntry): HTMLLIElement[] {
       copy.textContent = "Copied";
       window.setTimeout(() => (copy.textContent = "Copy"), 1400);
     });
-    meta.append(time, copy);
-    her.append(meta);
-    items.push(her);
+    meta.append(copy);
   }
-  return items;
+  // Her words, the card, the caution, then the Not read aloud mark, then the time and Copy line.
+  const her = herItem(words, entry.caution, meta);
+  if (entry.detail !== undefined) words.after(cardFor(entry.detail));
+  // What a reply asked with his marks weighed (8A, R66a), after her card: a card that comes later
+  // goes straight under her words, so the order holds.
+  if (entry.marked !== undefined) {
+    (her.querySelector(":scope > .detail-card") ?? words).after(
+      marksAskedWithElement(entry.marked),
+    );
+  }
+  if (entry.replyId !== undefined) {
+    her.dataset["replyId"] = entry.replyId;
+    if (unspokenReplies.has(entry.replyId)) her.insertBefore(notReadAloudMark(), meta);
+  }
+  return her;
+}
+
+function notReadAloudMark(): HTMLParagraphElement {
+  const mark = document.createElement("p");
+  mark.className = "not-read-aloud";
+  mark.textContent = "Not read aloud";
+  return mark;
+}
+
+/** Her speech for a reply was dropped before its end: its entry says so, under the reply, once. */
+function markNotReadAloud(replyId: string): void {
+  unspokenReplies.add(replyId);
+  for (const oldest of unspokenReplies) {
+    if (unspokenReplies.size <= MAX_UNSPOKEN_REPLIES) break;
+    unspokenReplies.delete(oldest);
+  }
+  const her = logHerFor(replyId);
+  if (!her || her.querySelector(":scope > .not-read-aloud")) return;
+  her.insertBefore(notReadAloudMark(), her.querySelector(":scope > .log-meta"));
+}
+
+/** Her balloon in the log for the reply with this id, if it has been drawn. */
+function logHerFor(replyId: string): HTMLElement | undefined {
+  return [...logList.querySelectorAll<HTMLElement>(".log-her")].find(
+    (element) => element.dataset["replyId"] === replyId,
+  );
+}
+
+/** Keeps `value` under `key`, and only the newest MAX_KEPT_CARDS of them. */
+function keepNewest<T>(kept: Map<string, T>, key: string, value: T): void {
+  kept.set(key, value);
+  for (const oldest of kept.keys()) {
+    if (kept.size <= MAX_KEPT_CARDS) break;
+    kept.delete(oldest);
+  }
+}
+
+function cardFor(detail: Detail): HTMLElement {
+  return detailCard(detail.items, detail.more, bridge);
+}
+
+/**
+ * Her tools' words for reply `replyId` (8B-3b). Desktop main sends them after an async step, so
+ * they can come after `reply-end` and after the entry was drawn: they find the reply by its id,
+ * under her live words while it is shown, and in its log entry, now or when it is drawn. Words for
+ * a reply that is neither are dropped.
+ */
+function showDetail(replyId: string, detail: Detail): void {
+  if (detail.items.length === 0) return;
+  if (entryInProgress?.replyId === replyId) keepNewest(detailsByReply, replyId, detail);
+  else cardInLog(replyId, detail);
+  if (replyId !== liveReplyId || liveCard !== null) return;
+  liveCard = cardFor(detail);
+  reply.after(liveCard);
+  showBalloon();
+}
+
+/** A card for an entry already drawn: straight under her words, or as her balloon if she had none. */
+function cardInLog(replyId: string, detail: Detail): void {
+  const her = logHerFor(replyId);
+  if (her) {
+    if (her.querySelector(":scope > .detail-card")) return;
+    her.querySelector(":scope > .reply")?.after(cardFor(detail));
+  } else {
+    const drawn = wordlessEntries.get(replyId);
+    const last = drawn?.nodes.at(-1);
+    if (!drawn || !last?.isConnected) return;
+    wordlessEntries.delete(replyId);
+    const added = herElement({ ...drawn.entry, detail });
+    last.after(added);
+    drawn.nodes.push(added);
+    // The newest exchange's actions go on her balloon, as for any entry.
+    if (latestTurnNodes === drawn.nodes) attachLatestTurnActions(drawn.nodes);
+  }
+  if (logPinned) logList.scrollTop = logList.scrollHeight;
+}
+
+function dropLiveCard(): void {
+  liveCard?.remove();
+  liveCard = null;
 }
 
 function attachLatestTurnActions(nodes: HTMLLIElement[]): void {
@@ -1238,6 +1693,8 @@ function forgetLog(): void {
   latestTurnNodes = [];
   latestTurnActionsBar = null;
   logList.replaceChildren();
+  detailsByReply.clear();
+  wordlessEntries.clear();
   entriesShown = 0;
   lastDayKey = "";
   historyLoaded = false;
@@ -1258,15 +1715,20 @@ function finishEntry(): void {
     steps: settled.length,
     caution: cautionText,
   });
-  if (!worth) return;
+  const detail = started.replyId === undefined ? undefined : detailsByReply.get(started.replyId);
+  if (!worth && detail === undefined) return;
   appendEntry({
     at: started.at,
     said: started.said,
+    ...(started.raw === undefined ? {} : { raw: started.raw }),
     origin: started.origin,
     reply: replyText,
     steps: settled,
     caution: cautionText,
     isError: reply.classList.contains("is-error"),
+    replyId: started.replyId,
+    detail,
+    marked: started.marked,
   });
   liveIsLogged = true;
 }
@@ -1282,6 +1744,8 @@ function clearLive(): void {
   setHeard(null);
   clearSteps();
   toolReceiptsHud.clear();
+  dropLiveCard();
+  liveReplyId = null;
   logLive.hidden = !liveHasContent();
 }
 
@@ -1300,7 +1764,7 @@ function openLog(): void {
   // up (her reply in progress, a question, the notice) comes along to the foot of the panel.
   if (liveIsLogged && !busy && permissionQueue.length === 0) clearLive();
   else if (entryInProgress?.said) {
-    setHeard(heardLine(entryInProgress.said, entryInProgress.origin));
+    setHeard(heardLine(entryInProgress.said, entryInProgress.origin), entryInProgress.raw);
   }
   logLive.hidden = !liveHasContent();
   updateLayout();
@@ -1316,7 +1780,7 @@ function closeLog(): void {
   logToggle.setAttribute("aria-pressed", "false");
   logPanel.hidden = true;
   balloon.append(live);
-  document.body.append(askForm);
+  windowBoxElement.append(askForm);
   askForm.hidden = true;
   balloon.hidden = !liveHasContent();
   updateLayout();
@@ -1361,7 +1825,7 @@ const finishMagneticDrag = (event: PointerEvent): void => {
 };
 window.addEventListener("pointerup", finishMagneticDrag);
 window.addEventListener("pointercancel", finishMagneticDrag);
-window.addEventListener("resize", () => {
+windowBox.onSizeChange(() => {
   if (!magneticChat) return;
   magneticChat.onStageMoved(currentStageRect(), currentWorkAreas());
   applyMagneticChatToLogPanel();
@@ -1456,7 +1920,9 @@ askInput.addEventListener("input", () => {
   lastTypedAt = performance.now();
   recallIndex = -1;
   growInput();
+  userAttention.typed();
 });
+askInput.addEventListener("blur", () => userAttention.typingEnded());
 
 askInput.addEventListener("keydown", (event) => {
   if (event.key !== "Enter" && event.key !== "Escape") lastTypedAt = performance.now();
@@ -1843,6 +2309,7 @@ function onPresence(presence: Presence): void {
   if (presence.contextTainted !== undefined) {
     setContextTainted(presence.contextTainted);
   }
+  attachedToDaemon = presence.attached === true;
   senses = presence.senses;
   liveSubtitlesActive = presence.senses.liveSubtitles === true;
   stage?.setHandsOff?.(presence.senses.handsOff === true);
@@ -1876,8 +2343,10 @@ function onBrainEvent(event: BrainEvent): void {
       busy = event.state === "thinking";
       stage?.setThinking(busy && replyText === "");
       if (event.state === "thinking") {
+        if (editCutIn) finishEntry();
+        editCutIn = false;
         lastProactiveReplyAt = event.initiated ? Date.now() : null;
-        toolStepsThisTurn = false;
+        replyStartTally.newReply(event.reply ?? null);
         toolReceiptsHud.clear();
         stage?.resetSpeechChoreography?.();
         stage?.setWhisperPeek?.(false);
@@ -1885,15 +2354,25 @@ function onBrainEvent(event: BrainEvent): void {
         window.clearTimeout(faceResetTimer);
         // What was said to her is matched to this reply: from the PC or from another device,
         // each from its own list. A thing she brings up herself has none.
-        entryInProgress = { at: Date.now(), ...takeSaid(saidWaiting, event, Date.now()) };
+        entryInProgress = {
+          at: Date.now(),
+          ...takeSaid(saidWaiting, event, Date.now()),
+          replyId: event.reply,
+        };
         replyAloud.textContent = "";
         setReply("");
+        dropLiveCard();
+        liveReplyId = event.reply ?? null;
         clearSteps();
-        if (logOpen) setHeard(heardLine(entryInProgress.said, entryInProgress.origin));
+        if (logOpen) {
+          setHeard(heardLine(entryInProgress.said, entryInProgress.origin), entryInProgress.raw);
+        }
         labelBeforeWaiting = undefined;
         setActivity("Thinking");
       } else {
-        toolStepsThisTurn = false;
+        held = false;
+        editCutIn = false;
+        replyStartTally.reset();
         labelBeforeWaiting = undefined;
         stage?.resetSpeechChoreography?.();
         setActivity(null);
@@ -1940,12 +2419,17 @@ function onBrainEvent(event: BrainEvent): void {
       hasReceivedReply = true;
       renderWakeUpGreeting();
       refreshAiReportOnNewReply();
-      if (toolStepsThisTurn) {
-        toolStepsThisTurn = false;
+      // A nod only when a tool of hers really did something (G32), and none beside an error card (G37).
+      if (replyStartTally.take(event.cardError === true) === "success") {
         stage?.applyToolOutcomeChoreography?.("success");
       }
       stage?.resetSpeechChoreography?.();
       setReply("");
+      // Asked with his marks (8A, R66a): the entry keeps their labels, shown places and evidence.
+      if (entryInProgress) {
+        const marked = marksAskedWith(event.marked);
+        if (marked !== null) entryInProgress.marked = marked;
+      }
       break;
     case "text":
       replyText += event.delta;
@@ -1969,7 +2453,7 @@ function onBrainEvent(event: BrainEvent): void {
       break;
     case "activity":
       // A tool is about to run: it joins the trail, and is what she is doing right now.
-      toolStepsThisTurn = true;
+      replyStartTally.stepShown();
       runningStep = stepDone(steps, event.label);
       stepsChanged();
       setActivity(event.label);
@@ -1979,6 +2463,7 @@ function onBrainEvent(event: BrainEvent): void {
       // How the tool behind that step ended: one that did nothing is not shown as done.
       if (stepEnded(runningStep, event.ok)) stepsChanged();
       runningStep = null;
+      replyStartTally.stepEnded(event.ok);
       break;
     case "waiting":
       // A long read of her brain's: the status line says so, and how far she has read. It never
@@ -2014,18 +2499,42 @@ function onBrainEvent(event: BrainEvent): void {
         answeredPermissions.delete(resolved.id);
         stepsChanged();
       }
+      // His yes is acknowledged with a nod; his no is a step that did nothing.
+      replyStartTally.answered(event.allowed);
       stage?.applyToolOutcomeChoreography?.(event.allowed ? "success" : "denied");
       showNextPermission();
       break;
     }
+    case "hold":
+      if (event.state === "held") {
+        held = true;
+        heldSince = Date.now();
+      } else {
+        // A window reloaded while held never saw the pause begin, so it has no start to go by.
+        if (held) settleWaiting(saidWaiting, event.how, heldSince, attachedToDaemon);
+        held = false;
+        if (event.how === "edit") editCutIn = true;
+      }
+      updateStatusPill();
+      break;
     case "caution":
       caution.textContent = event.message;
       caution.hidden = false;
       showBalloon();
       stage?.play("shake");
       break;
+    case "marks":
+      showMarks(event.view);
+      break;
+    case "detail":
+      showDetail(event.reply, { items: event.items, more: event.more });
+      // An error noted after she nodded: the nod is not her last word beside it (G37).
+      if (replyStartTally.lateErrorCard(event.reply, event.items)) {
+        stage?.applyToolOutcomeChoreography?.("error");
+      }
+      break;
     case "error":
-      toolStepsThisTurn = false;
+      replyStartTally.reset();
       setReply(`Something went wrong: ${event.message}`, true);
       setMood("worried");
       stage?.applyToolOutcomeChoreography?.("error");
@@ -2043,6 +2552,7 @@ const voice = new VoiceIO({
   },
   onLevel: (level) => stage?.setVoiceLevel(level),
   onPlaybackScheduled: (ack) => bridge.reportPlaybackAck?.(ack),
+  onPlaybackStopped: (s) => bridge.reportPlaybackStopped?.(s),
   onMicHotplugState: (state) => bridge.reportMicHotplugState?.(state),
   isHotplugBlocked: () => ({ handsOff: senses?.handsOff === true }),
 });
@@ -2055,14 +2565,15 @@ const MIC_LABELS: Record<VoiceState, string> = {
   transcribing: "Working out what you said",
 };
 
-function setVoiceState(state: VoiceState): void {
+function setVoiceState(state: VoiceState, forHer = false): void {
   voiceState = state;
   micButton.dataset["state"] = state;
   micButton.title = MIC_LABELS[state];
   micButton.setAttribute("aria-label", MIC_LABELS[state]);
   micButton.setAttribute("aria-pressed", String(state !== "off"));
-  // She leans in while someone is speaking to her.
+  // She leans in while someone is speaking to her, and looks at him when it is for her.
   stage?.setListening(state === "hearing");
+  userAttention.voiceState(state, forHer);
   updateStatusPill();
 }
 
@@ -2097,10 +2608,13 @@ function onVoiceEvent(event: VoiceEvent): void {
     case "state":
       // The app may switch voice off by itself, for example when it fails to start.
       if (event.state === "off" && voice.micOn) voice.stopMic();
-      setVoiceState(event.state);
+      setVoiceState(event.state, event.forHer === true);
+      break;
+    case "addressed":
+      userAttention.addressed();
       break;
     case "heard": {
-      setHeard(event.from === undefined ? event.text : `${event.from}: ${event.text}`);
+      setHeard(event.from === undefined ? event.text : `${event.from}: ${event.text}`, event.raw);
       // Her name alone gets no reply, so it waits for none.
       if (event.noReply === true) {
         stage?.triggerEventReaction("wake-word");
@@ -2110,6 +2624,7 @@ function onVoiceEvent(event: VoiceEvent): void {
           text: event.text,
           at: Date.now(),
           ...(event.from === undefined ? {} : { from: event.from }),
+          ...(event.raw === undefined ? {} : { raw: event.raw }),
         });
         if (queue.length > 24) queue.shift();
       }
@@ -2163,6 +2678,9 @@ function onVoiceEvent(event: VoiceEvent): void {
       stage?.clearVisemes?.();
       stage?.setWhisperPeek?.(false);
       break;
+    case "unspoken":
+      markNotReadAloud(event.reply);
+      break;
     case "error":
       setReply(event.message, true);
       break;
@@ -2176,7 +2694,27 @@ function syncFramingInputs(framing: ModelFraming): void {
   framingOutline.value = String(framing.outlineThickness);
 }
 
+/** Her shoulders and arm reach on the canvas, so the app can plan where her hand goes. */
+function reportReachGeometry(): void {
+  const geometry = stage?.getReachGeometry?.();
+  if (geometry) bridge.reportReachGeometry?.(geometry);
+}
+
+let reachGeometryQueued = false;
+/** At most one report a frame, however fast the wheel, a slider, or a resize fires. */
+function queueReachGeometryReport(): void {
+  if (reachGeometryQueued) return;
+  reachGeometryQueued = true;
+  requestAnimationFrame(() => {
+    reachGeometryQueued = false;
+    reportReachGeometry();
+  });
+}
+// On the next frame, once the stage's own resize listener has resized its engine.
+windowBox.onSizeChange(() => queueReachGeometryReport());
+
 function scheduleFramingSave(framing: ModelFraming): void {
+  queueReachGeometryReport();
   if (!loadedModelHash) return;
   const targetHash = loadedModelHash;
   if (framingSaveTimer !== null) window.clearTimeout(framingSaveTimer);
@@ -2263,6 +2801,7 @@ function normalizedCanvasCoords(clientX: number, clientY: number): { nx: number;
 }
 
 const INTERACTIVE_UI_IDS = [
+  "marks-panel",
   "balloon",
   "log",
   "ask",
@@ -2358,8 +2897,9 @@ canvas2d?.addEventListener("wheel", onStageWheel, { passive: false });
 canvas2d?.addEventListener("pointerdown", onStagePointerDown);
 
 window.addEventListener("pointermove", (event) => {
-  const gx = (event.clientX / Math.max(1, window.innerWidth)) * 2 - 1;
-  const gy = (event.clientY / Math.max(1, window.innerHeight)) * 2 - 1;
+  const box = windowBox.box();
+  const gx = ((event.clientX - box.x) / Math.max(1, box.width)) * 2 - 1;
+  const gy = ((event.clientY - box.y) / Math.max(1, box.height)) * 2 - 1;
   stage?.lookAt(gx, gy);
   stage?.setDesktopCursorDirection?.(gx, -gy);
   updateSilhouetteClickThrough(event.clientX, event.clientY);
@@ -2455,6 +2995,7 @@ async function applyState(state: AppState): Promise<void> {
     : state.notice;
   fixedSize = state.fixedSize;
   clickThrough = state.clickThrough;
+  applyStageCrop(state.stageCrop ?? null);
   if (state.windowMode === "solid-docked" || state.windowMode !== windowMode) {
     if (lastSilhouettePassThrough !== false) {
       lastSilhouettePassThrough = false;
@@ -2483,6 +3024,7 @@ async function applyState(state: AppState): Promise<void> {
   document.body.dataset["windowMode"] = state.windowMode;
   document.body.dataset["clickThrough"] = state.clickThrough ? "true" : "false";
   stage?.setLowPowerMode(state.lowPowerStage);
+  stage?.setFullFrameRate(state.stageFullFrameRate === true);
   stage?.setSolidBackdrop(state.windowMode === "solid-docked");
   if (typeof state.hologramShader === "boolean") {
     hologramShaderEnabled = state.hologramShader;
@@ -2555,6 +3097,7 @@ async function applyState(state: AppState): Promise<void> {
       loadedModelUrl = state.modelUrl;
       const framing = stage.setFraming(state.modelFraming ?? DEFAULT_MODEL_FRAMING);
       syncFramingInputs(framing);
+      reportReachGeometry();
       standIn.hidden = true;
       stage.play("wave"); // hello
     }
@@ -2730,7 +3273,12 @@ function wireAiReportDialog(): void {
       // Snapshot the visible reply & prompt when the dialog OPENS so incoming events or
       // new replies arriving while the user types a note never overwrite what they reported.
       snapshotReply = document.getElementById("reply")?.textContent ?? "";
-      snapshotHeard = document.getElementById("heard")?.textContent ?? "";
+      // His words only: the muted "heard as" note is the window's, not his.
+      const heardCopy = document.getElementById("heard")?.cloneNode(true) as
+        | HTMLElement
+        | undefined;
+      heardCopy?.querySelector(".heard-raw")?.remove();
+      snapshotHeard = heardCopy?.textContent ?? "";
       lastSavedKey = "";
       if (!inFlight) saveBtn.disabled = false;
       if (statusEl) statusEl.textContent = "";
@@ -2797,12 +3345,18 @@ async function start(): Promise<void> {
   bridge.onBrainEvent(onBrainEvent);
   bridge.onVoiceEvent(onVoiceEvent);
   bridge.onAppState((state) => void applyState(state));
+  bridge.onStageCrop?.((state) => applyStageCrop(state));
   bridge.onShowNotice(() => setReply(notice));
   bridge.onFocusInput(openAsk);
   bridge.onListenRequest((on) => void setVoice(on));
   bridge.onPresence(onPresence);
   bridge.onContextTaintChange?.((tainted) => setContextTainted(tainted));
   bridge.onForgotten(forgetLog);
+  // An editor came or went: each card asks again which of its items can be opened.
+  bridge.onIdeClientsChanged(() => refreshDetailCards(document));
+  // He is back in her window: each story line asks again, so a delete or an exclusion made in
+  // settings is seen now (C1, D-12).
+  window.addEventListener("focus", () => refreshStoryLines(document));
   // Her reply was stopped: what was waiting behind it gets no answer, so nothing waits for one.
   bridge.onDropped((typedTaken) => dropWaiting(saidWaiting, typedTaken));
   bridge.onAvatarReaction(({ event }) => {
@@ -2811,9 +3365,14 @@ async function start(): Promise<void> {
   bridge.onCoachStep((step) => {
     if (stage) stage.showCoachStep(step);
     else setCoachGuideState(step);
+    renderCoachPracticeCard(step, (action, pick) => bridge.coachPractice(action, pick));
   });
   bridge.onActiveWindowDirection?.((dir) => {
     stage?.setActiveWindowDirection(dir);
+  });
+  bridge.onWorkPresence?.((msg) => {
+    stage?.setWorkPresence?.(msg);
+    onWorkPresenceCue(msg);
   });
   let pendingPerchTelemetry: PerchTelemetry | null = null;
   bridge.onPerchTelemetry?.((telemetry) => {
@@ -3037,16 +3596,19 @@ async function start(): Promise<void> {
   document.getElementById("coach-stop")?.addEventListener("click", () => {
     bridge.coachAction("stop");
   });
+  wireCoachPracticeButtons((action, pick) => bridge.coachPractice(action, pick));
   wireEmotePopover();
   wireAiReportDialog();
   new ResizeObserver(updateLayout).observe(balloon);
   new ResizeObserver(updateLayout).observe(askForm);
+  new ResizeObserver(updateLayout).observe(marksRegion);
 
   // If 3D could not start at all, the stand-in is all there is to show.
   standIn.hidden = false;
   try {
     stage = await Stage.create(canvas, { canvas2d });
     stage.setAudioClock?.(() => voice.currentAudioTime());
+    stage.onReachReady?.((targetId) => bridge.reportWorkPresenceReady?.(targetId));
     const requestNeuralLoopback = window.aichan.requestNeuralLoopback;
     if (typeof requestNeuralLoopback === "function") {
       stage.setNeuralLoopbackBridge?.((kind, bodyJson) => requestNeuralLoopback(kind, bodyJson));

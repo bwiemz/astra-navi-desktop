@@ -278,6 +278,7 @@ export function renderMissionsPanel(
         onRun: (id) => dispatchMultiplex(id, "workflow:run"),
         onCancel: (id) => dispatchMultiplex(id, "workflow:cancel"),
         onRatify: (id) => dispatchMultiplex(id, "workflow:ratify"),
+        onRemove: (id) => dispatchMultiplex(id, "workflow:remove"),
         onExport: (id) => dispatchMultiplex(id, "workflow:export"),
       });
     }

@@ -5,14 +5,12 @@ import { mkdir, rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
-import { LEGACY_NONCES_FILE, readSealedNoncesSync } from "../../core/a2aTransport.ts";
 import { capturePersonaVoiceSnapshot } from "../../core/autobiographicalMemory.ts";
 import type { CalmProactivityFabricHandle } from "../../core/calmProactivityFabric.ts";
 import type { ConfigStore } from "../../core/config.ts";
 import { writeFileDurably } from "../../core/durableFile.ts";
 import type { EncryptedStore } from "../../core/encryptedStore.ts";
 import type { LocalEngine } from "../../core/engine.ts";
-import type { Fleet } from "../../core/fleet.ts";
 import type { GameWatch } from "../../core/gameWatch.ts";
 import type { MemoryStore } from "../../core/memory.ts";
 import type { MemoryDreamer } from "../../core/memoryDreamer.ts";
@@ -20,12 +18,10 @@ import { exportMemoryBundle } from "../../core/memoryExport.ts";
 import type { MissionInboxStore } from "../../core/missionInbox.ts";
 import type { DurableMission, MissionStep, StepVerdict } from "../../core/missionPlan.ts";
 import type { OsContextEventBus } from "../../core/osEventBus.ts";
-import { modelsDir, stationDir, storeFile, voiceEnvPython } from "../../core/paths.ts";
+import { modelsDir, storeFile, voiceEnvPython } from "../../core/paths.ts";
 import type { PlatformAdapter } from "../../core/platform/adapter.ts";
 import { GIB, type ResourceGovernor } from "../../core/resourceGovernor.ts";
-import { sealLegacyStationFiles } from "../../core/station.ts";
 import { HerStore } from "../../core/store.ts";
-import { sealLegacyWorkflowFiles } from "../../core/workflowRunner.ts";
 import { BRAIN_MODELS } from "../../core/models.ts";
 import {
   buildSdftTrainArgs,
@@ -1462,30 +1458,6 @@ export function createEvolutionSdftController(
     reset,
     buildRpcHandlers,
   };
-}
-
-/** Seals legacy plaintext workflow, station, SSH fleet, and A2A replay nonce files on daemon startup. */
-export async function sealLegacyKeysAndState(
-  dataPath: string,
-  enc: EncryptedStore,
-  fleet: Fleet,
-): Promise<void> {
-  const steps: [string, () => Promise<void> | void][] = [
-    ["The recorded workflows", () => sealLegacyWorkflowFiles(dataPath, enc)],
-    ["The station's files", () => sealLegacyStationFiles(stationDir(dataPath), enc)],
-    ["Her SSH keys", () => fleet.sealLegacy()],
-    ["The A2A replay nonces", () => void readSealedNoncesSync(enc, join(dataPath, LEGACY_NONCES_FILE))],
-  ];
-  for (const [what, step] of steps) {
-    try {
-      await step();
-    } catch (error) {
-      console.warn(
-        `[daemon] ${what} an older version left readable could not be sealed:`,
-        error instanceof Error ? error.message : String(error),
-      );
-    }
-  }
 }
 
 /** Mirrors pending bounded (<= 2) hybrid recovery proposals into `MissionInboxStore` with fail-closed `pcOnly` gating. */

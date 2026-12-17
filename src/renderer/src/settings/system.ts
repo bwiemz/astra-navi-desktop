@@ -164,6 +164,10 @@ export function showSystem(view: SettingsView): void {
   if (document.activeElement !== summon) summon.value = view.hotkeys.summonHide;
   const click = element<HTMLInputElement>("hotkey-click");
   if (document.activeElement !== click) click.value = view.hotkeys.clickThrough;
+  const mark = element<HTMLInputElement>("hotkey-mark");
+  if (document.activeElement !== mark) mark.value = view.hotkeys.markSelection;
+  const dismiss = element<HTMLInputElement>("hotkey-dismiss");
+  if (document.activeElement !== dismiss) dismiss.value = view.hotkeys.dismissMarks;
 
   const updateBtn = element<HTMLButtonElement>("check-updates");
   const updateStatus = element("update-status");
@@ -224,12 +228,15 @@ export function wireSystem(
     const pushToTalk = element<HTMLInputElement>("hotkey-ptt").value.trim();
     const summonHide = element<HTMLInputElement>("hotkey-summon").value.trim();
     const clickThrough = element<HTMLInputElement>("hotkey-click").value.trim();
+    const markSelection = element<HTMLInputElement>("hotkey-mark").value.trim();
+    const dismissMarks = element<HTMLInputElement>("hotkey-dismiss").value.trim();
+    const hotkeys = { pushToTalk, summonHide, clickThrough, markSelection, dismissMarks };
     status.textContent = "Applying shortcuts…";
-    void savePatch({ hotkeys: { pushToTalk, summonHide, clickThrough } }).then((saved) => {
+    void savePatch({ hotkeys }).then((saved) => {
       // A shortcut another program holds is refused: the reason is in the stamp below.
       status.textContent = !saved
         ? "Not applied."
-        : pushToTalk || summonHide || clickThrough
+        : Object.values(hotkeys).some((key) => key !== "")
           ? "Active."
           : "All global hotkeys cleared.";
     });

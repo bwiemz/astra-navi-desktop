@@ -569,6 +569,46 @@ describe("ManagedLlamaServerBackend (R-7 Unified Loopback llama-server)", () => 
     expect(backend.status().lastError).toMatch(/SHA-256 mismatch/i);
   });
 
+  it("sends a completion's seed to llama-server, and none when none is asked (her code-fix tries, R61)", async () => {
+    const dir = await makeTempDir();
+    const fakeBin = join(dir, "llama-server");
+    const fakeModel = join(dir, "Qwen3.5-9B-Q4_K_M.gguf");
+    await writeFile(fakeBin, "#!/bin/sh\n", { mode: 0o755 });
+    await writeFile(fakeModel, "GGUF-base", "utf8");
+    const bodies: Record<string, unknown>[] = [];
+    const httpSrv = createServer((req: IncomingMessage, res: ServerResponse) => {
+      if (req.url === "/health") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ status: "ok" }));
+        return;
+      }
+      let raw = "";
+      req.on("data", (chunk) => {
+        raw += String(chunk);
+      });
+      req.on("end", () => {
+        bodies.push(JSON.parse(raw || "{}") as Record<string, unknown>);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ choices: [{ message: { role: "assistant", content: "{}" } }] }));
+      });
+    });
+    await new Promise<void>((resolve) => httpSrv.listen(0, LOOPBACK_LLAMA_HOST, () => resolve()));
+    const port = (httpSrv.address() as AddressInfo).port;
+    cleanups.push(() => new Promise<void>((resolve) => httpSrv.close(() => resolve())));
+    const backend = new ManagedLlamaServerBackend({
+      config: () => ({ enabled: true, binaryPath: fakeBin, modelPath: fakeModel, modelId: "m" }),
+      probeCapabilities: async (bin) => parseLlamaServerHelpOutput("  --jinja\n", bin, 1),
+      allocatePort: async () => port,
+      spawnImpl: () => new FakeChildProcess() as unknown as ChildProcess,
+    });
+    cleanups.push(() => backend.dispose());
+    const ask = { taskId: "t", dataClassification: "local-only" as const, messages: [] };
+    await backend.complete({ ...ask, messages: [{ role: "user", content: "a" }], seed: 4242 });
+    await backend.complete({ ...ask, messages: [{ role: "user", content: "b" }] });
+    expect(bodies.map((b) => b["seed"])).toEqual([4242, undefined]);
+    expect(bodies[1]).not.toHaveProperty("seed");
+  });
+
   it("switches to non-streaming JSON when logprobs + tools are active and falls back gracefully on HTTP 400 logprobs rejection", async () => {
     const dir = await makeTempDir();
     const fakeBin = join(dir, "llama-server");

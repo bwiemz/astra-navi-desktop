@@ -19,6 +19,15 @@ import {
   type RoutingMode,
 } from "../core/dataRoutingPolicy.ts";
 import { dataDir } from "../core/paths.ts";
+import { realClock, type RepairClock } from "../core/selfRepair/clock.ts";
+import {
+  REPAIR_GLANCE_MS,
+  RepairCallLate,
+  withRepairDeadline,
+} from "../core/selfRepair/deadline.ts";
+import type { RepairJob } from "../core/selfRepair/journal.ts";
+import { partLabel } from "../core/selfRepair/labels.ts";
+import { engineHoldLine, summaryRow, targetOf } from "../core/selfRepair/report.ts";
 import {
   diffSessionVcr,
   loadSessionVcrCassette,
@@ -66,6 +75,7 @@ import {
   isHelperModelKey,
   type HelperModelStatus,
 } from "../core/helperModels.ts";
+import { DEFAULT_TURN_BUDGETS } from "../core/turnBudget.ts";
 import { AstraDaemon, type RecallModelStatus } from "../daemon/runtime.ts";
 import {
   generateServiceUnit,
@@ -94,6 +104,13 @@ export interface CliDeps {
   stderr?: CliOutputStream;
   stdin?: NodeJS.ReadableStream;
   createClient?: () => DaemonIpcClient;
+  /** The clock `astra repairs` words its times against (tests pin it). */
+  now?: () => number;
+  /**
+   * The clock calls to her daemon give up by: the recovery-key reminder's, and those of
+   * `astra repairs` and `astra repair` (tests pin it).
+   */
+  repairClock?: RepairClock;
   createDaemon?: () => AstraDaemon;
   spawnDetachedDaemon?: (cliPath: string) => number | undefined;
   /** Her data folder, for commands that work on it without a daemon (`dataDir()` if not given). */
@@ -176,6 +193,15 @@ function parseArgs(argv: readonly string[]): ParsedArgs {
   return { positional, flags, multiFlags };
 }
 
+const REPAIR_TARGET_FORMS =
+  "Targets: brain, voice:daemon, hearing:daemon, mcp:<id> (voice:desktop and hearing:desktop are repaired by the desktop app).";
+/** G23: how to send her replies back to her brain's server, after the hold's line. */
+const RETRY_SERVER_LINE = "To try her brain's server again: astra repair retry brain";
+/** On stderr, once a self-repair call has gone unanswered for a moment. */
+export const REPAIR_STILL_WAITING_LINE = "Still waiting for her daemon to answer…\n";
+/** G23: `astra status`, while her built-in engine stands in for her brain's server. */
+const BUILT_IN_STANDING_IN_LINE = `Her built-in engine is answering in place of her brain's server, which wouldn't start. ${RETRY_SERVER_LINE}`;
+
 function printHelp(out: CliOutputStream): void {
   out.write(
     [
@@ -184,6 +210,8 @@ function printHelp(out: CliOutputStream): void {
       "Usage:",
       "  astra health [--json]",
       "  astra status [--json]",
+      "  astra repairs [--json]   (what she has repaired in herself, and is repairing)",
+      "  astra repair stop|retry <brain|voice:daemon|hearing:daemon|mcp:<id>>",
       ...DOCTOR_HELP_LINES,
       "  astra chat [message] [--task <id>] [--model <provider:model>] [--consent-remote] [--dry-run] [--standalone] [--json]",
       "  astra run <prompt> [--task <id>] [--model <provider:model>] [--consent-remote] [--auto-approve allow|deny] [--dry-run] [--json]",
@@ -215,7 +243,7 @@ function printHelp(out: CliOutputStream): void {
       "  astra sync status | run [--json]",
       "  astra sync pair-code | pair --endpoint <url> --code <code> [--label <name>] | unpair <nodeId>",
       "  astra import --from <openclaw|hermes> [--source <dir>] [--target <dir>] [--dry-run] [--apply-soul] [--apply-memories] [--strict] [--json]",
-      "  astra workflow list | diff <id> [vA] [vB] | export <id> [out] | run <id> [--params <json>] [--dry-run] [--approve-steps <ids>] | cancel <id|runId> | ratify <id> | import <path> [--json]",
+      "  astra workflow list | diff <id> [vA] [vB] | export <id> [out] | run <id> [--params <json>] [--dry-run] [--approve-steps <ids>] | cancel <id|runId> | ratify <id> | remove <id> | import <path> [--json]",
       "  astra queue list | enqueue <title> [--task <text>] [--workflow <id>] [--priority <n>] [--workspace <id>] [--params <json>] [--dry-run] | pause <id> | resume <id> | cancel <id> [--json]",
       "  astra config show [--show-secrets] | get <path> [--show-secrets] | set <path> <json> | rejected [--show-secrets]",
       "  astra recovery-key new [--ack]   (shows a new recovery key, in a terminal only)",
@@ -268,10 +296,15 @@ function cannotTellWhetherRunning(why: string): string {
 async function remindOfPendingRecoveryKeyVia(
   client: DaemonIpcClient,
   err: CliOutputStream,
+  clock: RepairClock,
 ): Promise<void> {
   if (err.isTTY !== true) return;
   try {
-    const status = (await client.call("recoveryKey.status")) as {
+    // A reminder only: a daemon that does not answer it soon must not hold up the command.
+    const asked = client.call("recoveryKey.status");
+    const status = (await withRepairDeadline("recoveryKey.status", asked, clock, {
+      ms: REPAIR_GLANCE_MS,
+    })) as {
       pending?: unknown;
       hasSavedUserData?: unknown;
       shouldPrompt?: unknown;
@@ -516,7 +549,7 @@ async function withClientOrStandalone<T>(
     }
     if (reached.state === "connected") {
       try {
-        if (remind) await remindOfPendingRecoveryKeyVia(client, err);
+        if (remind) await remindOfPendingRecoveryKeyVia(client, err, deps.repairClock ?? realClock);
         const result = await onClient(client);
         return { via: "daemon", result };
       } finally {
@@ -930,6 +963,111 @@ export async function runCli(
       return 0;
     }
 
+    if (cmd === "repairs" || cmd === "repair") {
+      const clock = deps.repairClock ?? realClock;
+      // Her daemon may never answer (a stalled journal, a hung daemon): each call gives up at its
+      // deadline, and says it is still waiting before then. `late` says what is then not known.
+      const callRepair = async (
+        method: string,
+        rpcParams: Record<string, unknown>,
+        late: string,
+      ): Promise<unknown> => {
+        const timed = (work: Promise<unknown>): Promise<unknown> =>
+          withRepairDeadline(method, work, clock, {
+            onSlow: () => err.write(REPAIR_STILL_WAITING_LINE),
+          });
+        try {
+          const { result } = await withClientOrStandalone(
+            deps,
+            standalone,
+            (c) => timed(c.call(method, rpcParams)),
+            (d) => {
+              const handler = d.getRegisteredRpcHandler(method);
+              if (!handler) throw new Error(`Self-repair is not available (${method}).`);
+              return timed(
+                Promise.resolve(
+                  handler(rpcParams, {
+                    emitEvent: () => undefined,
+                    principal: resolveLocalIpcPrincipal(),
+                  }),
+                ),
+              );
+            },
+          );
+          return result;
+        } catch (error) {
+          if (!(error instanceof RepairCallLate)) throw error;
+          throw new Error(
+            `Her daemon did not answer within ${Math.round(error.afterMs / 1000)} s. ${late}`,
+            { cause: error },
+          );
+        }
+      };
+
+      if (cmd === "repairs") {
+        const list = (await callRepair(
+          "repair.list",
+          {},
+          "Her repair log could not be read. Try again; if this goes on, run astra status.",
+        )) as {
+          jobs: (RepairJob & { label: string })[];
+          enabled: boolean;
+          safeMode: boolean;
+          maxAttempts: number;
+          historyUnreadable?: boolean;
+          engineHold?: { since: number };
+        };
+        if (asJson) {
+          out.write(`${JSON.stringify(list, null, 2)}\n`);
+          return 0;
+        }
+        const now = (deps.now ?? Date.now)();
+        // The daemon sends the newest job first, with the label from its live config.
+        const rows = list.jobs.map((j) => summaryRow(j, j.label, now, list.maxAttempts));
+        // An empty list from a log that could not be read is unknown, not empty (Minor 5).
+        const none =
+          list.historyUnreadable === true
+            ? "Her repair log could not be read, so until she restarts she won't try a fix that uses the graphics card."
+            : "Nothing has needed repairing.";
+        out.write(`${rows.length > 0 ? rows.join("\n") : none}\n`);
+        if (list.engineHold !== undefined) {
+          out.write(`${engineHoldLine(list.engineHold.since)} ${RETRY_SERVER_LINE}\n`);
+        }
+        if (!list.enabled) out.write("Self-repair is off. Turn it on in Settings.\n");
+        if (list.safeMode) out.write("Repairs are paused in safe mode.\n");
+        return 0;
+      }
+
+      const target = positional[2];
+      if ((sub !== "stop" && sub !== "retry") || target === undefined || positional.length > 3) {
+        err.write(`Usage: astra repair stop|retry <target>\n${REPAIR_TARGET_FORMS}\n`);
+        return 1;
+      }
+      const parsed = targetOf(target);
+      if (parsed === null || parsed.kind === "tool") {
+        err.write(`"${target}" is not a part she repairs.\n${REPAIR_TARGET_FORMS}\n`);
+        return 1;
+      }
+      if ((parsed.kind === "voice" || parsed.kind === "hearing") && parsed.host === "desktop") {
+        // The daemon refuses these too: the desktop app runs its own repairs of them, and it has
+        // no stop or retry control. What does work: the off switch, which its host reads at its
+        // next 60 s match to the settings, and a restart, which lifts a give-up (I4).
+        err.write(
+          `${partLabel(parsed)} is repaired by the desktop app. To stop it, turn off Settings → Self-repair (it stops within a minute); to try again, restart the desktop app.\n`,
+        );
+        return 1;
+      }
+      await callRepair(
+        sub === "stop" ? "repair.stop" : "repair.retry",
+        { target },
+        sub === "stop"
+          ? `It is not known whether it stopped repairing ${target}: run astra repairs to see.`
+          : `It is not known whether it is trying ${target} again: run astra repairs to see.`,
+      );
+      out.write(sub === "stop" ? `Stopped repairing ${target}.\n` : `Trying ${target} again.\n`);
+      return 0;
+    }
+
     if (cmd === "health") {
       const { via, result } = await withClientOrStandalone(
         deps,
@@ -965,10 +1103,16 @@ export async function runCli(
           recall?: RecallModelStatus | null;
           helperModels?: HelperModelStatus[];
           workspaceDir?: string;
+          localEngine?: { answering: string; standingIn: boolean } | null;
         };
+        // The engine that answers is named, so a stand-in is never taken for her server (G23).
+        const engine = s.localEngine ? ` engine=${s.localEngine.answering}` : "";
         out.write(
-          `via=${via} brain="${s.brain?.label ?? "unknown"}" activeTasks=${s.activeTasks ?? 0} memories=${s.memoryCount ?? 0} workspace=${s.workspaceDir ?? ""}\n`,
+          `via=${via} brain="${s.brain?.label ?? "unknown"}"${engine} activeTasks=${s.activeTasks ?? 0} memories=${s.memoryCount ?? 0} workspace=${s.workspaceDir ?? ""}\n`,
         );
+        if (s.localEngine?.standingIn === true) {
+          out.write(`${BUILT_IN_STANDING_IN_LINE}\n`);
+        }
         if (s.recall) {
           out.write(`recall=${s.recall.matching} (${s.recall.state}): ${s.recall.detail}\n`);
         }
@@ -2573,6 +2717,20 @@ export async function runCli(
         return 0;
       }
 
+      if (sub === "remove") {
+        // Explicit, so it does not ask again; it deletes the saved task (it does not revoke it).
+        const workflowId = positional[2] ?? "";
+        if (!workflowId) throw new Error("Usage: astra workflow remove <workflowId>");
+        const result = (await invokeWorkflow("workflow.remove", { workflowId })) as {
+          removed?: boolean;
+        };
+        const removed = result.removed === true;
+        if (asJson) out.write(`${JSON.stringify(result, null, 2)}\n`);
+        else
+          out.write(removed ? `Removed workflow ${workflowId}.\n` : `No workflow ${workflowId}.\n`);
+        return removed ? 0 : 1;
+      }
+
       if (sub === "import") {
         const pathArg = positional[2] ?? "";
         if (!pathArg) throw new Error("Usage: astra workflow import <path>");
@@ -2667,6 +2825,8 @@ export async function runCli(
           ...(paramsObj ? { params: paramsObj } : {}),
           ...(flags["dry-run"] === true ? { dryRun: true } : {}),
           ...(approvedStepIds && approvedStepIds.length > 0 ? { approvedStepIds } : {}),
+          // Run by her own shell, the text is hers even once he lets the command run.
+          ...(process.env[HER_COMMAND_ENV] !== undefined ? { notHis: true } : {}),
         });
         out.write(`${JSON.stringify(result, null, 2)}\n`);
         return 0;
@@ -2740,7 +2900,7 @@ export async function runCli(
         if (reached.state === "connected") {
           try {
             const health = await client.call("health");
-            await remindOfPendingRecoveryKeyVia(client, err);
+            await remindOfPendingRecoveryKeyVia(client, err, deps.repairClock ?? realClock);
             await client.close();
             out.write(
               asJson
@@ -2787,7 +2947,12 @@ export async function runCli(
         if (flags["foreground"] === true) {
           const daemon = deps.createDaemon
             ? deps.createDaemon()
-            : new AstraDaemon({ serveIpcWhileLocked: true });
+            : new AstraDaemon({
+                serveIpcWhileLocked: true,
+                turnBudgets: DEFAULT_TURN_BUDGETS,
+                // No desktop of its own: with none attached, a repair report goes to his phone.
+                selfRepair: { phoneWhenNoDesktop: true },
+              });
           await daemon.start();
           remindOfPendingRecoveryKey(
             shouldPromptRecoveryKey(daemon.hasSavedUserData(), {

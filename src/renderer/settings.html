@@ -579,6 +579,100 @@
           <span class="why">Separate with commas. Useful when "Astra" keeps being misheard.</span>
           <span id="otherNames-warning" class="why" role="status" aria-live="polite" hidden></span>
         </label>
+        <h3 id="vocabulary-title">Words she knows</h3>
+        <p id="vocabulary-intro" class="why">
+          Teach her how a word is spelled and said. Only what you add here is used.
+        </p>
+        <ul id="vocabulary-list" class="devices"></ul>
+        <form id="vocabulary-form" class="machine-form" autocomplete="off">
+          <label class="row">
+            <span class="what">Term</span>
+            <input id="vocabulary-term" type="text" maxlength="40" placeholder="NSL" />
+          </label>
+          <label class="row">
+            <span class="what">Heard as</span>
+            <input id="vocabulary-heard" type="text" placeholder="en es el" />
+            <span class="why">(comma-separated, up to 5)</span>
+          </label>
+          <label class="row">
+            <span class="what">Say as</span>
+            <input id="vocabulary-say" type="text" maxlength="60" placeholder="N S L" />
+          </label>
+          <div class="row">
+            <span class="what"></span>
+            <button id="vocabulary-add" type="submit">Add</button>
+            <span id="vocabulary-note" class="why" role="status" aria-live="polite"></span>
+          </div>
+        </form>
+      </section>
+
+      <section id="sec-lessons" class="panel">
+        <h2 id="lessons-title">Lessons</h2>
+        <p id="lessons-intro" class="why">
+          Write down how to do something once, and she will practise it with you. She shows less
+          help each time you get it right. Only you write a lesson here.
+        </p>
+        <ul id="lessons-list" class="devices"></ul>
+        <div class="row">
+          <span class="what"></span>
+          <button id="lessons-new" type="button">New lesson</button>
+          <button id="lessons-delete-all" type="button" class="danger" hidden>
+            Delete all lessons
+          </button>
+          <span id="lessons-note" class="why" role="status" aria-live="polite"></span>
+        </div>
+        <form id="lesson-form" class="machine-form" autocomplete="off" hidden>
+          <label class="row">
+            <span class="what">Name</span>
+            <input
+              id="lesson-name"
+              type="text"
+              maxlength="60"
+              placeholder="Export the hero to FBX"
+            />
+          </label>
+          <label class="row">
+            <span class="what">App (optional)</span>
+            <input id="lesson-app" type="text" maxlength="80" placeholder="Blender" />
+            <span class="why">The window she should point into.</span>
+          </label>
+          <div class="row">
+            <span class="what">Steps</span>
+            <ol id="lesson-steps"></ol>
+            <button id="lesson-step-add" type="button" class="quiet">Add a step</button>
+          </div>
+          <label class="row switch">
+            <input id="lesson-check" type="checkbox" />
+            <span class="what">Check for a new file when it is done</span>
+          </label>
+          <div id="lesson-check-fields" hidden>
+            <div class="row">
+              <span class="what">Look in</span>
+              <input id="lesson-folder" type="text" placeholder="Pick a folder" />
+              <button id="lesson-folder-pick" type="button" class="quiet">Choose folder</button>
+            </div>
+            <label class="row">
+              <span class="what">File name</span>
+              <input id="lesson-pattern" type="text" maxlength="64" placeholder="*.fbx" />
+              <span class="why">A new file whose name matches. * and ? only.</span>
+            </label>
+          </div>
+          <div class="row">
+            <span class="what"></span>
+            <button id="lesson-review-btn" type="submit">Save</button>
+            <button id="lesson-cancel" type="button" class="quiet">Cancel</button>
+            <span id="lesson-form-note" class="why" role="status" aria-live="polite"></span>
+          </div>
+        </form>
+        <div id="lesson-review" hidden>
+          <h3>Here is the lesson as she will run it</h3>
+          <div id="lesson-review-text"></div>
+          <div class="row">
+            <span class="what"></span>
+            <button id="lesson-save-confirm" type="button">Save this lesson</button>
+            <button id="lesson-review-back" type="button" class="quiet">Keep editing</button>
+          </div>
+        </div>
       </section>
 
       <section id="sec-senses" class="panel">
@@ -785,9 +879,26 @@
           ></span>
         </label>
         <label class="row switch">
+          <input id="goWhereSheWorks" type="checkbox" />
+          <span class="what">Go where she works</span>
+          <span class="why"
+            >She flies to the window she is working in. Off: she stays put and shows her work where
+            she is.</span
+          >
+        </label>
+        <label class="row switch">
           <input id="workInPrograms" type="checkbox" />
           <span class="what">She may work inside other programs</span>
           <span id="hands-note" class="why"></span>
+        </label>
+        <label id="keepAccessibilityOn-row" class="row switch">
+          <input id="keepAccessibilityOn" type="checkbox" />
+          <span class="what">Keep accessibility on for marking</span>
+          <span class="why"
+            >Lets Astra read what you select in Firefox and Konsole when you mark it. Programs use a
+            little more memory and processor while it is on (Firefox: about 35 MB on a long page; no
+            measurable processor time).</span
+          >
         </label>
         <div class="row">
           <span class="what">Everything she has done</span>
@@ -809,6 +920,23 @@
         </p>
         <div id="helper-models-list" class="wiz-services"></div>
         <p id="helper-models-note" class="why" role="status" aria-live="polite"></p>
+      </section>
+
+      <section id="sec-self-repair" class="panel">
+        <h2>Self-repair</h2>
+        <label class="row switch">
+          <input id="selfRepair" type="checkbox" />
+          <span class="what">Repair her own parts when they break</span>
+          <span class="why"
+            >When her voice, hearing, brain or a tool stops working, she tries to fix it herself
+            and tells you only if she cannot.</span
+          >
+        </label>
+        <label class="row">
+          <span class="what">Tries before she tells you</span>
+          <input id="selfRepair-maxAttempts" type="number" min="3" max="20" step="1" value="10" />
+          <span class="why">From 3 to 20.</span>
+        </label>
       </section>
 
       <section id="sec-watch" class="panel">
@@ -2311,6 +2439,15 @@
             handhelds.</span
           >
         </label>
+        <label class="row switch">
+          <input id="stageFullFrameRate" type="checkbox" />
+          <span class="what">Full frame rate on any refresh rate</span>
+          <span class="why"
+            >On screens like 144, 165 or 200 Hz, her stage keeps its full frame rate instead of
+            dropping to a lower one (48 FPS on 144 Hz). Frames are spaced a little less evenly
+            there, and it uses a bit more power. Off while Low-power 3D stage is on.</span
+          >
+        </label>
         <div class="row">
           <span class="what">Global hotkeys</span>
           <div class="hotkeys-grid">
@@ -2341,6 +2478,26 @@
                 type="text"
                 maxlength="40"
                 placeholder="e.g. Alt+Shift+T"
+                autocomplete="off"
+              />
+            </label>
+            <label class="hotkey-field">
+              <span class="why">Mark what you selected (A, then B)</span>
+              <input
+                id="hotkey-mark"
+                type="text"
+                maxlength="40"
+                placeholder="e.g. Alt+Shift+M"
+                autocomplete="off"
+              />
+            </label>
+            <label class="hotkey-field">
+              <span class="why">Forget both marks</span>
+              <input
+                id="hotkey-dismiss"
+                type="text"
+                maxlength="40"
+                placeholder="e.g. Alt+Shift+N"
                 autocomplete="off"
               />
             </label>

@@ -18,6 +18,7 @@ import type { McpServerConfigInput } from "../../src/core/mcpClient.ts";
 import { planMission } from "../../src/core/missionPlan.ts";
 import type { RoutineWatch } from "../../src/core/routines.ts";
 import { openVectorBytes } from "../../src/core/sealedColumns.ts";
+import { RepairJournal } from "../../src/core/selfRepair/journal.ts";
 import type { CompiledSkill } from "../../src/core/skillCompiler.ts";
 import { localCopySealer, SnapshotVault } from "../../src/core/snapshotVault.ts";
 import type { TurnTrace } from "../../src/core/trace.ts";
@@ -761,7 +762,9 @@ export const SEALED_FILES: readonly (readonly [string, string])[] = [
   ["companion-state", "her local-only affective continuity state (mood, energy, trust tier, and rapport)"],
   ["daily-rituals", "her opt-in daily rituals, celebrated milestones, and local-only shared scrapbook"],
   ["open-loops", "her local-only soft owner open loops"],
+  ["stories", "the shared stories he saved: what was hard and what fixed it, in his words"],
   ["cloud-profile-card", "her opt-in default-off manual static Cloud Profile Card"],
+  ["lessons", "her practice lessons, which only her own functions write"],
   [
     "community-publisher-keys",
     "her PC-only sealed WASM-only community publisher keyring and dev-unsigned WASM pins",
@@ -783,6 +786,7 @@ export const SEALED_FILES: readonly (readonly [string, string])[] = [
   ["conversation", "the conversation so far"],
   ["conversations", "the archive of turns where no database is used"],
   ["journal", "turns not yet written up"],
+  ["held-for-later", "what she holds back to tell him later, kept across a restart"],
   ["agenda", "the user's agenda"],
   ["reminders", "the user's reminders"],
   ["routines", "the routines she noticed"],
@@ -826,6 +830,7 @@ export const SEALED_FILES: readonly (readonly [string, string])[] = [
   ["traces", "the record of each reply, when the user asked for it to be kept"],
   ["training-pairs", "preference pairs set aside from corrected replies"],
   ["training-sft", "examples set aside from replies"],
+  ["repairs", "the record of each repair she tried"],
   ["skill-provenance", "which skills were imported from another assistant, and from which"],
   [
     "sealed-since",
@@ -837,7 +842,7 @@ export const SEALED_NAME_PATTERNS: readonly (readonly [string, string])[] = [
   [String.raw`workflow-[0-9a-f]{16}`, "a recorded workflow, named by a keyed digest"],
   [String.raw`fleet-[0-9a-f]{16}`, "a machine's keys, named by a keyed digest"],
   [
-    String.raw`(?:traces|training-pairs|training-sft)-0\d{9}`,
+    String.raw`(?:traces|training-pairs|training-sft|repairs)-0\d{9}`,
     "a closed segment of one of those logs, numbered from 1 in the order closed",
   ],
   [
@@ -3182,6 +3187,15 @@ export async function exerciseUnreached(
   await traces.whenWritten();
   await sink.whenWritten();
   present.push(/^traces\.enc$/, /^training-sft\.enc$/, /^training-pairs\.enc$/);
+
+  // The record of a repair she tried, written before the fix ran.
+  const repairs = new RepairJournal(join(rig.dataDir, "repairs.jsonl"));
+  const dataKey = dataKeysOf(rig).at(-1);
+  if (!dataKey) throw new Error("The test's keyring holds no data key.");
+  await repairs.useEncryptedStore(new EncryptedStore({ dataDir: rig.dataDir, key: dataKey }));
+  await repairs.append({ t: "host-start", host: "daemon", at: 1 });
+  await repairs.whenSaved();
+  present.push(/^repairs\.enc$/);
 
   // A skill she compiled from what she did.
   const skills = daemon.getCompiledSkills();

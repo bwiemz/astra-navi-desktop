@@ -7,7 +7,7 @@
  * When widening persisted config schemas to accept `"vllm"` and `"sglang"` directly:
  * 1. Replace hardcoded `z.enum(["ollama", "lm-studio", "llama-server", "custom"])` in
  *    `src/core/config.ts` and `src/main/settingsSchema.ts` with `z.enum(ALL_OPENAI_SERVER_PRESET_IDS)`.
- * 2. Update `VALID_OPENAI_PRESETS` in `src/daemon/handlers/cloudCascadeHandlers.ts` to `ALL_OPENAI_SERVER_PRESET_IDS`.
+ * 2. Update `VALID_OPENAI_PRESETS` in `src/daemon/handlers/providerChoices.ts` to `ALL_OPENAI_SERVER_PRESET_IDS`.
  * 3. Widen `OpenAiServerPreset` here to `ExtendedOpenAiServerPreset` and merge `ENTERPRISE_OPENAI_SERVER_PRESETS`.
  */
 

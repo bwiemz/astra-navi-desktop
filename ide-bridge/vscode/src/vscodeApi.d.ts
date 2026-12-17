@@ -52,6 +52,8 @@ declare module "vscode" {
     readonly fileName: string;
     readonly languageId: string;
     readonly lineCount: number;
+    readonly version: number;
+    readonly isDirty: boolean;
     lineAt(line: number): TextLine;
     getText(range?: Range): string;
     getWordRangeAtPosition(position: Position, regex?: RegExp): Range | undefined;

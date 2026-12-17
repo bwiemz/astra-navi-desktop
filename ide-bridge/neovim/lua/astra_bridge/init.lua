@@ -132,6 +132,37 @@ local function get_visual_selection()
   return ""
 end
 
+-- The selection's range: 1-based lines, byte columns (as `column` is), start before end, the end
+-- EXCLUSIVE like VS Code and JetBrains. Outside visual mode it is the caret as an empty range.
+-- Blockwise mode has no single range, so it returns nil and the field is left off.
+local function get_visual_range()
+  if not vim then return nil end
+  local mode = vim.fn.mode()
+  if mode == "\22" then return nil end
+  local a = vim.fn.getpos("v")
+  local b = vim.fn.getpos(".")
+  if mode ~= "v" and mode ~= "V" then
+    return { startLine = b[2], startColumn = b[3], endLine = b[2], endColumn = b[3] }
+  end
+  if (a[2] > b[2]) or (a[2] == b[2] and a[3] > b[3]) then a, b = b, a end
+  local end_line = vim.api.nvim_buf_get_lines(0, b[2] - 1, b[2], false)[1] or ""
+  local start_col = a[3]
+  local end_col
+  if mode == "V" then
+    start_col = 1
+    end_col = #end_line + 1
+  else
+    -- The character under the end position is selected: step past all of its bytes.
+    -- `$` gives a huge column; clamp it to the line length + 1.
+    end_col = math.min(b[3], #end_line + 1)
+    if end_col <= #end_line then
+      local ok, tail = pcall(vim.str_utf_end, end_line, end_col)
+      end_col = end_col + 1 + ((ok and type(tail) == "number") and tail or 0)
+    end
+  end
+  return { startLine = a[2], startColumn = start_col, endLine = b[2], endColumn = end_col }
+end
+
 local function build_neovim_adapter()
   return {
     get_workspaces = function()
@@ -228,6 +259,9 @@ local function build_neovim_adapter()
         column = col0 + 1,
         lineText = line_text,
         selection = get_visual_selection(),
+        selectionRange = get_visual_range(),
+        documentVersion = vim.b[bufnr].changedtick,
+        dirty = vim.bo[bufnr].modified,
         word = (#word > 0) and word or nil,
         symbol = sym_obj,
         enclosingSymbol = enclosing_obj,

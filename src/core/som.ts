@@ -1,6 +1,7 @@
 import { loadSharp } from "./lazySharp.ts";
 import type { Control } from "./hands.ts";
 import type { OcrBox } from "./ocr.ts";
+import type { PresenceRect } from "../shared/workPresence.ts";
 import {
   DEFAULT_SAFE_WINDOW_ALLOWLIST,
   isWindowAllowlisted,
@@ -41,6 +42,11 @@ export interface BuildSomOptions {
   controls: readonly Control[];
   ocrBoxes: readonly OcrBox[];
   maxMarks?: number;
+  /**
+   * Boxes in the same pixels as `desktop` (her own window): a mark whose centre lies inside one
+   * is dropped, so she never finds herself on the screen. Numbering stays 1..n.
+   */
+  excludeRects?: readonly PresenceRect[];
   /** Optional safe window allowlist (empty by default). */
   safeWindowAllowlist?: readonly string[];
   /** Optional hook triggered when building SoM marks for a non-allowlisted window. */
@@ -185,7 +191,17 @@ export function buildSomMarks(options: BuildSomOptions): SomMark[] {
     return a.box.x - b.box.x;
   });
 
-  return candidates.slice(0, maxMarks).map((item, index) => ({
+  const exclude = options.excludeRects ?? [];
+  const visible =
+    exclude.length === 0
+      ? candidates
+      : candidates.filter((item) => {
+          const cx = win.x + item.box.x + item.box.width / 2;
+          const cy = win.y + item.box.y + item.box.height / 2;
+          return !exclude.some((rect) => pointInside(cx, cy, rect));
+        });
+
+  return visible.slice(0, maxMarks).map((item, index) => ({
     id: index + 1,
     source: item.source,
     kind: item.kind,

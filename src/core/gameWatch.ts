@@ -179,6 +179,7 @@ export class GameWatch {
   private missing = 0;
   private timer: NodeJS.Timeout | null = null;
   private looking = false;
+  private detectorAnswered = false;
   /** The next look is the first since she started. */
   private firstLook = false;
   /** Goes up at every stop, so a look that was under way then knows it is not wanted. */
@@ -373,6 +374,11 @@ export class GameWatch {
     return this.sessions;
   }
 
+  /** True when the latest finished look's detector answered; false before any look or after one that failed. */
+  answered(): boolean {
+    return this.detectorAnswered;
+  }
+
   /** One look at the card. Public so that tests can drive it; the app uses the timer. */
   async look(): Promise<void> {
     if (this.looking) return;
@@ -385,9 +391,17 @@ export class GameWatch {
         (adapter
           ? (): Promise<string | null> => adapter.gameDetector.activeFullscreenGame()
           : gameOnCard);
-      const found = await detect().catch(() => null);
+      let found: string | null = null;
+      let didAnswer = false;
+      try {
+        found = await detect();
+        didAnswer = true;
+      } catch {
+        // A detector that fails is read as "no game", but not as an answer.
+      }
       // Stopped while the card was being asked: the answer is for nobody.
       if (run !== this.runs) return;
+      this.detectorAnswered = didAnswer;
       this.take(found === null ? null : cleanGameName(found), this.now());
     } finally {
       this.looking = false;

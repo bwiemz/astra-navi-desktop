@@ -9,12 +9,15 @@ import {
 import type { CompanionStateData } from "../companionState.ts";
 import { isHelperModelNotDownloaded } from "../helperModels.ts";
 import type { LanguageCode } from "../languages.ts";
+import { sayAsFor, type VocabularyEntry } from "../vocabulary.ts";
 import type { ProsodyHints, VoiceBackend } from "./backend.ts";
 import { extractExpressiveCues, type UserVocalTone } from "./expressiveAudio.ts";
 import {
+  cleanForSpeech,
   DualLanguageSegmenter,
   parseProsodyScript,
   SentenceSplitter,
+  splitCodeBlocks,
   type DualLanguageConfig,
   type DualLanguageSubtitlePair,
 } from "./speechText.ts";
@@ -84,10 +87,18 @@ export class ThinkBlockStripper {
     this.insideThink = false;
     this.carry = "";
   }
+
+  /** Whether text a flush would hand on is held back, in case a tag was split. */
+  get holdsText(): boolean {
+    return !this.insideThink && this.carry !== "";
+  }
 }
 
 export interface DualLanguageSpeakerOptions extends DualLanguageConfig {
-  /** Called with each paired spoken + user-language subtitle segment right before/as audio plays. */
+  /**
+   * Called with each paired spoken + user-language subtitle segment right before/as audio plays.
+   * A paused item that resumes is sent again with the same `pairIndex`: dedupe by that index.
+   */
   onSubtitle?(pair: DualLanguageSubtitlePair): void;
   /** Optional translator invoked when an untagged fallback utterance needs spoken-language conversion. */
   translateToSpoken?(text: string, from: LanguageCode, to: LanguageCode): Promise<string>;
@@ -106,11 +117,23 @@ export interface SpeakerAudioMeta {
   spokenLanguage?: LanguageCode;
   subtitleText?: string;
   subtitleLanguage?: LanguageCode;
+  /** Set when a `say` marked this text as outside text, so the echo check can tell. */
+  outsideText?: true;
+  /**
+   * What the voice was really asked to say, when a taught say-as respelled `text` ("N S L" for
+   * "NSL"). Present only when it differs; `text` stays the display form.
+   */
+  sayText?: string;
 }
 
 export interface SpeakerOptions {
   backend: VoiceBackend;
   language: LanguageCode;
+  /**
+   * The words he taught, read at each sentence. A term with a say-as is respelled for the voice
+   * only; what is shown, recorded or reported keeps the term.
+   */
+  vocabulary?: () => readonly VocabularyEntry[];
   /**
    * Enable incremental first-clause flush mode so Clause 0 begins TTS synthesis at the first
    * natural pause while the LLM is still streaming (default `true`).
@@ -133,6 +156,11 @@ export interface SpeakerOptions {
     spokenWordOffset: number;
     elapsedMs: number;
   }): void;
+  /**
+   * Called when `discardRest` drops a reply before all of it was spoken, with the id given to
+   * `beginReply`. `stop`, `say` and `rest` never call it.
+   */
+  onUnspoken?: (reply: string) => void;
   /** Called after synthesising one sentence/chunk with how many milliseconds it took. */
   onSynthesized?(ms: number): void;
   /** `error` is what was thrown, for a caller that tells one kind of failure from another. */
@@ -146,6 +174,10 @@ interface QueuedSpeechItem {
   subtitleLanguage?: LanguageCode;
   pairIndex?: number;
   needsTranslation?: boolean;
+  /** Its place in the reply, so a pause keeps what comes after the sentence he cut into. */
+  seq: number;
+  /** Set by a tagged `say`; kept on the item so a sentence a pause held back stays tagged. */
+  outsideText?: true;
 }
 
 interface PlaybackTimelineEntry {
@@ -153,6 +185,16 @@ interface PlaybackTimelineEntry {
   text: string;
   startedAtMs: number;
   durationMs: number;
+  /** The sentence this audio speaks. */
+  item: QueuedSpeechItem;
+}
+
+/** What he heard of her speech when he cut in. */
+interface BargeInReport {
+  fullText: string;
+  heardText: string;
+  spokenWordOffset: number;
+  elapsedMs: number;
 }
 
 function padSilence(
@@ -193,9 +235,30 @@ export class Speaker {
   private dualSegmenter: DualLanguageSegmenter | null;
   private queue: QueuedSpeechItem[] = [];
   private working = false;
-  /** Bumped on stop, so audio from an interrupted reply is thrown away. */
+  /** Bumped on stop and on a pause, so audio from an interrupted reply is thrown away. */
   private generation = 0;
   private nextChunkId = 1;
+  /** The `seq` of the last sentence queued. It only grows, so no two sentences share one. */
+  private lastSeq = 0;
+  /** True only while a tagged `say` queues its sentences. */
+  private tagQueued = false;
+  /** The sentence the work loop is synthesising, for a pause to keep. */
+  private synthesising: QueuedSpeechItem | null = null;
+  /** While a barge-in has paused her: the sentences to speak on resume, in `seq` order. */
+  private kept: QueuedSpeechItem[] | null = null;
+  /** The pause cut a sentence before its end, so some of this reply went unspoken. */
+  private cutShort = false;
+  /** The reply being spoken, for a discard to report; null when this reply is not spoken. */
+  private currentReply: string | null = null;
+  private replyEnded = false;
+  /** The id of the reply being spoken; unlike `currentReply` it survives a discard, for its one mark. */
+  private markId: string | null = null;
+  /** `onUnspoken` has already been told about the reply with `markId`. */
+  private marked = false;
+  /** What the reply has said so far, to tell whether it holds a fenced block. */
+  private replyText = "";
+  /** True when the caller feeds raw visible text via `noteReplyText` (e.g. pre-split utterance bus). */
+  private replyTextNoted = false;
   private prosodyOverride: ProsodyHints = {};
   private activeUtterance: PlaybackTimelineEntry | null = null;
   private playbackTimeline: PlaybackTimelineEntry[] = [];
@@ -226,9 +289,17 @@ export class Speaker {
     return this.options.backend.supports(this.effectiveSpokenLanguage);
   }
 
-  /** True when nothing is currently speaking or queued to be spoken. */
+  /**
+   * True when nothing is currently speaking or queued to be spoken. Paused, she is not quiet:
+   * her voice stays loaded, so picking up again is not slow.
+   */
   get quiet(): boolean {
-    return !this.working && this.queue.length === 0;
+    return !this.working && this.queue.length === 0 && this.kept === null;
+  }
+
+  /** True from `pauseForBargeIn` until `resume`, `discardRest` or `stop`. */
+  get paused(): boolean {
+    return this.kept !== null;
   }
 
   /** Updates runtime speed/gain prosody modulation hints (merged with `options.getProsody`). */
@@ -253,10 +324,69 @@ export class Speaker {
     return this.canSpeak ? this.options.backend.warm() : Promise.resolve();
   }
 
+  /** A new reply begins; `reply` names it, or is null when this reply is not spoken. */
+  beginReply(reply: string | null): void {
+    this.currentReply = reply;
+    this.markId = reply;
+    this.marked = false;
+    this.replyText = "";
+    this.replyTextNoted = false;
+    this.replyEnded = false;
+    this.cutShort = false;
+  }
+
+  /** Records raw visible reply text (including fenced code blocks) when a caller pre-splits sentences. */
+  noteReplyText(rawVisible: string): void {
+    if (!rawVisible || this.currentReply === null) return;
+    this.replyTextNoted = true;
+    this.replyText += rawVisible;
+  }
+
+  /** The brain's reply is complete: no more of its text will come. */
+  endReply(): void {
+    this.replyEnded = true;
+    // A fenced block is shown and never read aloud, so a reply holding one is marked at its end.
+    if (this.currentReply !== null && splitCodeBlocks(this.replyText).blocks.length > 0) {
+      this.reportUnspoken();
+    }
+  }
+
+  /**
+   * A card came under reply `reply` (8B-3b). It is shown and never read, as a block is, so the
+   * reply being spoken is marked, once; any other reply, or one not spoken, is left as it is.
+   */
+  noteCard(reply: string): void {
+    if (reply === this.markId) this.reportUnspoken();
+  }
+
+  /** Whether the reply was only a block, so nothing of it is read aloud and a fixed line is due. */
+  writtenLineDue(): boolean {
+    if (this.currentReply === null) return false;
+    const { outside, blocks } = splitCodeBlocks(this.replyText);
+    // Judged as the splitter speaks it: a lone "[sigh]" or mood tag outside the block says nothing.
+    return blocks.length > 0 && !/[\p{L}\p{N}]/u.test(cleanForSpeech(outside));
+  }
+
+  /**
+   * Queues the fixed "written out" `line` on the reply's own speech. Call it before `end()`. A
+   * fence the reply left open is closed first: the splitter drops fence-less text while inside one.
+   */
+  pushWrittenOutLine(line: string): void {
+    this.push(this.splitter.insideBlock ? `\n\`\`\`\n${line}` : ` ${line}`);
+  }
+
+  /** Tells `onUnspoken` about this reply, once. */
+  private reportUnspoken(): void {
+    if (this.markId === null || this.marked) return;
+    this.marked = true;
+    this.options.onUnspoken?.(this.markId);
+  }
+
   /** Adds streamed reply text (stripping `<think>...</think>` blocks before sentence splitting). */
   push(delta: string): void {
     const cleanDelta = this.thinkStripper.push(delta);
     if (!cleanDelta) return;
+    if (this.currentReply !== null && !this.replyTextNoted) this.replyText += cleanDelta;
     if (this.dualSegmenter && this.options.dualLanguage?.enabled) {
       const pairs = this.dualSegmenter.push(cleanDelta);
       this.enqueueDualPairs(pairs, false);
@@ -284,16 +414,28 @@ export class Speaker {
   }
 
   /** Speaks one whole piece of text, for example a sample of a newly chosen voice. */
-  say(text: string): void {
+  say(text: string, options: { outsideText?: boolean } = {}): void {
     this.stop();
-    this.push(text);
-    this.end();
+    // What is said this way belongs to no reply: cutting it short leaves no reply unread.
+    this.currentReply = null;
+    // Only this call's own push/end queue tagged items; both run synchronously, so a reply
+    // streamed later is never tagged.
+    this.tagQueued = options.outsideText === true;
+    try {
+      this.push(text);
+      this.end();
+    } finally {
+      this.tagQueued = false;
+    }
   }
 
-  /** Stops talking at once and forgets anything not yet spoken. */
+  /** Stops talking at once and forgets anything not yet spoken, paused or not. */
   stop(): void {
     this.generation += 1;
     this.queue = [];
+    this.synthesising = null;
+    this.kept = null;
+    this.cutShort = false;
     this.thinkStripper.reset();
     this.splitter = this.createSplitter();
     this.dualSegmenter?.reset();
@@ -318,12 +460,91 @@ export class Speaker {
   }
 
   /** Interrupts playback mid-utterance and reports how many words the user heard. */
-  interrupt(
-    nowMs = Date.now(),
-  ): { fullText: string; heardText: string; spokenWordOffset: number; elapsedMs: number } | null {
-    const timeline = [...this.playbackTimeline];
-    const fallbackActive = this.activeUtterance;
+  interrupt(nowMs = Date.now()): BargeInReport | null {
+    const cut = this.bargeInPoint(nowMs);
     this.stop();
+    if (!cut) return null;
+    this.options.onBargeIn?.(cut.report);
+    return cut.report;
+  }
+
+  /**
+   * Pauses her speech where he cut in (8B-1), reporting what he heard as `interrupt` does. Every
+   * sentence after the one he cut into is kept for `resume`, and text still arriving joins them.
+   * With nothing on the timeline yet it still pauses, keeping every sentence, but returns null:
+   * there is nothing he heard to report. While already paused it returns null and changes nothing.
+   */
+  pauseForBargeIn(nowMs = Date.now()): BargeInReport | null {
+    if (this.kept !== null) return null;
+    const cut = this.bargeInPoint(nowMs);
+    // When nothing has played yet, every sentence is still to say.
+    const keepAfter =
+      cut && nowMs >= cut.active.startedAtMs ? cut.active.item.seq : Number.NEGATIVE_INFINITY;
+    // Once some of it has played, the sentence he cut into is not kept, so cutting it before its
+    // end leaves text unspoken: it is still playing, has audio still to play, or (streamed) is
+    // still being synthesised.
+    this.cutShort =
+      cut !== null &&
+      (nowMs < cut.active.startedAtMs + cut.active.durationMs ||
+        this.synthesising === cut.active.item ||
+        this.playbackTimeline.some(
+          (entry) => entry.item === cut.active.item && nowMs < entry.startedAtMs + entry.durationMs,
+        ));
+    // A sentence being streamed is on the timeline and still synthesising: keep it once.
+    const sentences = new Set([
+      ...this.playbackTimeline.map((entry) => entry.item),
+      ...(this.synthesising ? [this.synthesising] : []),
+      ...this.queue,
+    ]);
+    this.generation += 1;
+    this.queue = [];
+    this.synthesising = null;
+    this.clearPlaybackState();
+    this.kept = [...sentences].filter((item) => item.seq > keepAfter).sort((a, b) => a.seq - b.seq);
+    if (!cut) return null;
+    this.options.onBargeIn?.(cut.report);
+    return cut.report;
+  }
+
+  /** Picks up after a pause, from the sentence after the one he cut into. */
+  resume(): void {
+    if (this.kept === null) return;
+    this.queue.push(...this.kept);
+    this.kept = null;
+    this.cutShort = false;
+    this.startWork();
+  }
+
+  /**
+   * Drops the rest of this reply, paused or not. If any of it was not spoken, `onUnspoken` hears
+   * so first, once for the reply.
+   */
+  discardRest(): void {
+    if (this.currentReply !== null && this.hasUnspokenText()) this.reportUnspoken();
+    this.currentReply = null;
+    this.stop();
+  }
+
+  /** Whether any of this reply is still to be spoken or played, or still to come. */
+  private hasUnspokenText(): boolean {
+    return (
+      !this.replyEnded ||
+      this.cutShort ||
+      (this.kept !== null && this.kept.length > 0) ||
+      this.queue.length > 0 ||
+      this.synthesising !== null ||
+      this.thinkStripper.holdsText ||
+      this.splitter.holdsText ||
+      this.dualSegmenter?.holdsText === true ||
+      this.playbackTimeline.length > 0
+    );
+  }
+
+  /** The timeline entry he cut into at `nowMs`, and what he heard of it. */
+  private bargeInPoint(
+    nowMs: number,
+  ): { active: PlaybackTimelineEntry; report: BargeInReport } | null {
+    const timeline = this.playbackTimeline;
     const active =
       timeline.find(
         (entry) => nowMs >= entry.startedAtMs && nowMs < entry.startedAtMs + entry.durationMs,
@@ -331,7 +552,7 @@ export class Speaker {
       [...timeline].reverse().find((entry) => nowMs >= entry.startedAtMs + entry.durationMs) ??
       timeline.find((entry) => nowMs < entry.startedAtMs) ??
       timeline[timeline.length - 1] ??
-      fallbackActive;
+      this.activeUtterance;
     if (!active) return null;
     const elapsedMs = Math.max(0, Math.min(active.durationMs, nowMs - active.startedAtMs));
     const offset = estimateSpokenOffset(active.text, elapsedMs, active.durationMs);
@@ -341,8 +562,7 @@ export class Speaker {
       spokenWordOffset: offset.spokenWordOffset,
       elapsedMs,
     };
-    this.options.onBargeIn?.(report);
-    return report;
+    return { active, report };
   }
 
   /** Stops and lets the voice give its memory back. */
@@ -356,23 +576,31 @@ export class Speaker {
    * Nothing is cut off and nothing waiting is forgotten.
    */
   async restIfQuiet(): Promise<void> {
-    if (this.working || this.queue.length > 0) return;
+    if (!this.quiet) return;
     await this.options.backend.restIfIdle?.();
   }
 
+  /** Queues sentences to speak; while paused they join the kept ones instead. */
   private enqueue(sentences: string[]): void {
     if (sentences.length === 0 || !this.canSpeak) return;
     const lang = this.options.language;
+    const into = this.kept ?? this.queue;
     for (const sentence of sentences) {
-      this.queue.push({ spokenText: sentence, spokenLanguage: lang });
+      into.push({
+        spokenText: sentence,
+        spokenLanguage: lang,
+        seq: ++this.lastSeq,
+        ...(this.tagQueued ? { outsideText: true as const } : {}),
+      });
     }
-    if (!this.working) void this.work();
+    this.startWork();
   }
 
   private enqueueDualPairs(pairs: DualLanguageSubtitlePair[], untaggedFallback: boolean): void {
     if (pairs.length === 0 || !this.canSpeak) return;
+    const into = this.kept ?? this.queue;
     for (const pair of pairs) {
-      this.queue.push({
+      into.push({
         spokenText: pair.spokenText,
         spokenLanguage: pair.spokenLanguage,
         subtitleText: pair.subtitleText,
@@ -382,15 +610,25 @@ export class Speaker {
           untaggedFallback &&
           pair.spokenLanguage !== pair.subtitleLanguage &&
           pair.spokenText === pair.subtitleText,
+        seq: ++this.lastSeq,
+        ...(this.tagQueued ? { outsideText: true as const } : {}),
       });
     }
-    if (!this.working) void this.work();
+    this.startWork();
+  }
+
+  /** Starts working through the queue, unless that is under way or her speech is paused. */
+  private startWork(): void {
+    if (!this.working && this.kept === null && this.queue.length > 0) void this.work();
   }
 
   private emitAudioChunk(params: {
+    item: QueuedSpeechItem;
     samples: Float32Array;
     sampleRate: number;
     chunkText: string;
+    /** What the voice said when that is not `chunkText`; the mouth follows the sound. */
+    voiceText?: string;
     language: LanguageCode;
     cues?: ExpressiveCueFrame[];
     prosodyCues?: readonly ExpressiveCueFrame[];
@@ -419,7 +657,7 @@ export class Speaker {
         : extractExpressiveCues(params.samples, sampleRate);
     const rawVisemes = params.partialPcm
       ? audioToFormantVisemes(params.samples, sampleRate)
-      : textToVisemes(chunkText, rawDurationMs, language, {
+      : textToVisemes(params.voiceText ?? chunkText, rawDurationMs, language, {
           samples: params.samples,
           sampleRate,
           cues: baseCues,
@@ -451,6 +689,7 @@ export class Speaker {
       text: chunkText,
       startedAtMs: scheduledStart,
       durationMs,
+      item: params.item,
     };
     this.playbackTimeline.push(entry);
     if (this.playbackTimeline.length === 1) {
@@ -463,6 +702,7 @@ export class Speaker {
       cues,
       chunkId,
       isStreamingChunk: params.isStreamingChunk,
+      ...(params.voiceText !== undefined ? { sayText: params.voiceText } : {}),
       ...(params.gainScale !== undefined ? { gainScale: params.gainScale } : {}),
       ...(params.speedScale !== undefined ? { speedScale: params.speedScale } : {}),
       ...(params.gestureHints && params.gestureHints.length > 0
@@ -470,6 +710,7 @@ export class Speaker {
         : {}),
       ...(totalPauseMs > 0 ? { pauseMs: totalPauseMs } : {}),
       ...(params.subtitleMeta ?? {}),
+      ...(params.item.outsideText ? { outsideText: true as const } : {}),
     });
   }
 
@@ -480,6 +721,7 @@ export class Speaker {
         const item = this.queue.shift();
         if (item === undefined) return;
         const generation = this.generation;
+        this.synthesising = item;
         try {
           const baseProsody = this.resolveProsody();
           const companionState = this.options.getCompanionState?.() ?? null;
@@ -551,6 +793,12 @@ export class Speaker {
             prosodyPlan.trailingPauseMs + Math.max(0, inlinePauseMs),
           );
 
+          // What the voice is asked to say: his taught say-as applied after any translation, in
+          // the language this sentence is spoken in. An untouched sentence takes the old path.
+          const entries = this.options.vocabulary?.() ?? [];
+          const voiceText =
+            entries.length > 0 ? sayAsFor(spokenText, entries, item.spokenLanguage) : spokenText;
+
           let subtitleEmitted = false;
           const emitSubtitleOnce = (): void => {
             if (subtitleEmitted) return;
@@ -571,7 +819,10 @@ export class Speaker {
           };
 
           const began = Date.now();
-          if (typeof this.options.backend.synthesizeStream === "function") {
+          if (
+            voiceText === spokenText &&
+            typeof this.options.backend.synthesizeStream === "function"
+          ) {
             let chunkCount = 0;
             let firstChunkReported = false;
             for await (const chunk of this.options.backend.synthesizeStream(
@@ -589,6 +840,7 @@ export class Speaker {
               const chunkText = chunk.text?.trim() || spokenText;
               const isFirst = chunkCount === 0;
               this.emitAudioChunk({
+                item,
                 samples: chunk.samples,
                 sampleRate: chunk.sampleRate,
                 chunkText,
@@ -608,15 +860,49 @@ export class Speaker {
               chunkCount += 1;
             }
           } else {
-            const audio = await this.options.backend.synthesize(spokenText, item.spokenLanguage);
+            // A respelled sentence is made whole, so its display text and voice text stay paired.
+            let audio: { samples: Float32Array; sampleRate: number };
+            if (
+              voiceText !== spokenText &&
+              typeof this.options.backend.synthesizeStream === "function"
+            ) {
+              // A streaming engine applies her speed and mood only in the stream, so the
+              // respelled sentence is gathered from it, not made by `synthesize` without them.
+              const pieces: Float32Array[] = [];
+              let pieceRate = 0;
+              for await (const chunk of this.options.backend.synthesizeStream(
+                voiceText,
+                item.spokenLanguage,
+                prosody,
+              )) {
+                if (generation !== this.generation) break;
+                if (chunk.samples.length === 0) continue;
+                if (pieceRate !== 0 && chunk.sampleRate !== pieceRate) {
+                  throw new Error("The voice changed its sample rate within one sentence.");
+                }
+                pieceRate = chunk.sampleRate;
+                pieces.push(chunk.samples);
+              }
+              const whole = new Float32Array(pieces.reduce((sum, p) => sum + p.length, 0));
+              let at = 0;
+              for (const piece of pieces) {
+                whole.set(piece, at);
+                at += piece.length;
+              }
+              audio = { samples: whole, sampleRate: pieceRate };
+            } else {
+              audio = await this.options.backend.synthesize(voiceText, item.spokenLanguage);
+            }
             const ms = Date.now() - began;
             if (generation !== this.generation) continue;
             this.options.onSynthesized?.(ms);
             emitSubtitleOnce();
             this.emitAudioChunk({
+              item,
               samples: audio.samples,
               sampleRate: audio.sampleRate,
               chunkText: spokenText,
+              ...(voiceText !== spokenText ? { voiceText } : {}),
               language: item.spokenLanguage,
               prosodyCues: prosodyPlan.cues,
               gestureHints: prosodyPlan.gestureHints,
@@ -639,12 +925,14 @@ export class Speaker {
             this.queue = [];
             return;
           }
+        } finally {
+          if (this.synthesising === item) this.synthesising = null;
         }
       }
     } finally {
       this.working = false;
       // Sentences that arrived while work was finishing still get their turn.
-      if (this.queue.length > 0) void this.work();
+      this.startWork();
     }
   }
 }

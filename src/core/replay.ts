@@ -69,7 +69,7 @@ const TracedCheckSchema = z.object({
     "wrong-sum",
     "check-failed",
   ]),
-  did: z.enum(["again", "note", "skipped"]),
+  did: z.enum(["again", "note", "skipped", "wrap-up"]),
 });
 
 const TurnTraceSchema = z.object({

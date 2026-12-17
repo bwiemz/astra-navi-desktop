@@ -1,8 +1,9 @@
 import { readFile, writeFile } from "node:fs/promises";
-import { app, type BrowserWindow } from "electron";
+import { app, type BaseWindow, type BrowserWindow } from "electron";
 import type { Brain } from "../core/brain.ts";
 import type { ConfigStore } from "../core/config.ts";
 import type { BrainEvent } from "../shared/ipc.ts";
+import { cropFor, type StageCropState } from "../shared/stageCrop.ts";
 import type { BrowserDeck } from "./browser.ts";
 
 /**
@@ -13,7 +14,11 @@ import type { BrowserDeck } from "./browser.ts";
 
 export interface DebugDeps {
   config: ConfigStore;
-  mainWindow(): BrowserWindow | null;
+  mainWindow(): BaseWindow | null;
+  /** The stage's page, or null when it is gone. */
+  mainContents(): Electron.WebContents | null;
+  /** The stage's crop, or null when it is gone. */
+  stageCrop(): StageCropState | null;
   settingsWindow(): BrowserWindow | null;
   brain(): Brain | null;
   browserDeck(): BrowserDeck | null;
@@ -22,6 +27,12 @@ export interface DebugDeps {
   audioBlocks(): number;
   sendToWindow(channel: string, payload?: unknown): void;
   openSettings(): void;
+}
+
+/** What a capture should cover: the crop the window shows, or the whole page in fill mode. */
+export function captureRect(crop: StageCropState | null): Electron.Rectangle | undefined {
+  if (!crop || crop.mode !== "crop") return undefined;
+  return cropFor(crop, crop.drawn);
 }
 
 /**
@@ -87,9 +98,7 @@ export function scheduleDebugAids(deps: DebugDeps): void {
   }
   if (process.env["AI_CHAN_DEBUG_LISTEN"]) {
     setTimeout(() => {
-      void deps
-        .mainWindow()
-        ?.webContents.executeJavaScript("document.getElementById('mic').click()", true);
+      void deps.mainContents()?.executeJavaScript("document.getElementById('mic').click()", true);
     }, 5000);
     setInterval(() => {
       console.log(
@@ -126,8 +135,8 @@ export function scheduleDebugAids(deps: DebugDeps): void {
     setTimeout(
       () =>
         void deps
-          .mainWindow()
-          ?.webContents.executeJavaScript(debugScript, true)
+          .mainContents()
+          ?.executeJavaScript(debugScript, true)
           .catch((error: unknown) => console.log("[debug] script failed:", String(error))),
       Number(process.env["AI_CHAN_DEBUG_JS_AFTER"] ?? 5000),
     ).unref();
@@ -180,8 +189,10 @@ export function scheduleDebugAids(deps: DebugDeps): void {
     void (async () => {
       // The window as it is when the picture is due.
       const mainWindow = deps.mainWindow();
-      if (mainWindow) {
-        await writeFile(target, (await mainWindow.webContents.capturePage()).toPNG());
+      const mainContents = deps.mainContents();
+      if (mainWindow && mainContents) {
+        const shot = await mainContents.capturePage(captureRect(deps.stageCrop()));
+        await writeFile(target, shot.toPNG());
         console.log(
           "[debug] window:",
           JSON.stringify({
@@ -190,9 +201,7 @@ export function scheduleDebugAids(deps: DebugDeps): void {
             onTop: mainWindow.isAlwaysOnTop(),
           }),
         );
-        const snapshot = (await mainWindow.webContents.executeJavaScript(
-          "window.aichanDebug?.()",
-        )) as {
+        const snapshot = (await mainContents.executeJavaScript("window.aichanDebug?.()")) as {
           info: unknown;
           image: string;
         } | null;

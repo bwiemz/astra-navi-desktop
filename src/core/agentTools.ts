@@ -5,6 +5,7 @@ import { homedir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, resolve } from "node:path";
 import type { ChatSessionModelFunctions } from "node-llama-cpp";
 import { defineChatSessionFunction } from "./toolFunction.ts";
+import type { ToolPresence } from "./workPresenceHost.ts";
 import type { AntiCheatBoundaryGuard } from "./antiCheatGuard.ts";
 import { listApps, openApp, openTarget, rankApps } from "./apps.ts";
 import { describeRemembered, type ConversationArchive } from "./archive.ts";
@@ -34,10 +35,30 @@ import {
 import { renameReplacing } from "./durableFile.ts";
 import type { EpisodicGraph } from "./episodic.ts";
 import type { ExclusionPolicy } from "./exclusionPolicy.ts";
+import { OWN_CODE_ROOT } from "./ownCodeRoot.ts";
 import { isNetworkPath } from "./pathIdentity.ts";
 import type { PlatformAdapter } from "./platform/adapter.ts";
 import type { SnapshotUndoManager, UndoResult } from "./snapshotUndo.ts";
-import { NOTE_KINDS, tokenize, type Memory, type MemoryStore } from "./memory.ts";
+import {
+  inferProvenanceClass,
+  isActiveMemory,
+  isHeldForReview,
+  NOTE_KINDS,
+  tokenize,
+  type CorrectionResult,
+  type Memory,
+  type MemoryStore,
+} from "./memory.ts";
+import {
+  addressTermsFor,
+  classifyNoteProvenance,
+  contentWords,
+  provenanceMark,
+  RELATED_MEANING,
+  sharedWordShare,
+  SIMILAR_MEANING,
+  SIMILAR_SHARE,
+} from "./memoryProvenance.ts";
 import {
   frameUntrustedConnectorRecords,
   normalizeConnectorKind,
@@ -87,13 +108,19 @@ import {
   sanitizeSkillFragment,
   type SkillMdLoader,
 } from "./skillMdLoader.ts";
+import { withoutSecrets } from "./secrets.ts";
+import { classifyError, ownCodeFrameLabel, ownCodeFrames } from "./selfRepair/signature.ts";
+import type { RepairHint } from "./selfRepair/supervisor.ts";
 import { clip, mayPrintOutsideText, runCommand } from "./shell.ts";
 import { DEFAULT_MAX_TOOL_STEPS, TOOL_STEP_LIMIT_REFUSAL } from "./sharedToolLoop.ts";
 import type { CommandSnapshotTargetPlan } from "./shellSnapshotTargets.ts";
 import type { CallGate, CallOutcome, TracedCall } from "./trace.ts";
+import { BUDGET_DECLINE_RESULT, cutWhole, oneLine, type TurnBudget } from "./turnBudget.ts";
 import { readWebPage, webSearch, type PageLink, type SearchResult } from "./web.ts";
 import { resolvePluginTool, type PluginRegistry } from "./pluginSdk.ts";
 import { verifyMemoryWriteEntailment, verifyShellCommandPreExec } from "./runtimeTruth.ts";
+import type { DetailItem } from "../shared/ipc.ts";
+import { detailFromDiagnostic, detailFromTestFailure } from "./detailItems.ts";
 
 const callSnapshotStore = new AsyncLocalStorage<{ snapshotId?: string }>();
 
@@ -119,6 +146,11 @@ const MAX_FILE_CHARS = 20_000;
 const MAX_STEPS_PER_REPLY = DEFAULT_MAX_TOOL_STEPS;
 const HANDS_OFF =
   'Not done. Captain has switched on "Hands off the controls" in your tray menu, which stops you from changing anything on the PC. You can still look things up and answer questions. Tell Captain it was not done because that switch is on, and that they can switch it off there whenever they want you to act again.';
+/** How a question he spoke over is traced: not a no, so the call may be asked again. */
+export const SPOKE_OVER_GATE_REASON = "he spoke over the question";
+/** He talked over the question: closed unanswered, which is neither a no nor a failure. */
+const SPOKE_OVER_DECLINED =
+  "Not done, and not approved: Captain spoke over this question, so it was closed unanswered. No one refused it and nothing failed. If it is still wanted after you hear what they say, you may ask again.";
 const MOUSE_TAKEN =
   'Not done. Captain has taken the mouse and keyboard back ("leave my mouse alone"), so you do not click, type, press keys, open programs or move windows now. You can still look, watch and answer. Tell Captain it was not done for that reason, and that saying "resume hands" gives you your hands back.';
 const DECLINED =
@@ -212,7 +244,12 @@ function ownSequenceGuardOf(host: ToolHost): ToolSequenceGuard {
 
 /** How a tool's own report reads when the thing it tried did not work. */
 const FAILED_RESULT =
-  /^(?:That failed:|Exit code \S+ \(failed\)|It was stopped after running too long|No open window matches|That window is gone|Nothing was (?:set|added|removed|listed|closed|changed|copied|pressed|clicked|typed|filled in|sent|scrolled|heard)|That time could not be understood|No player is open|No running mission|Nothing running has the id|No memory has the id|No installed application matches|There is nothing unused|No phone is (?:paired|in reach)|No machine is called|No other machines have been added|No control matches|Several controls match|This program does not describe)/;
+  /^(?:That failed(?::| at step \d+ of \d+)|Stopped before it finished\b|Not saved\b|Not run\b|Exit code \S+ \(failed\)|It was stopped after running too long|No open window matches|That window is gone|Nothing was (?:set|added|removed|listed|closed|changed|copied|pressed|clicked|typed|filled in|sent|scrolled|heard)|That time could not be understood|No player is open|No running mission|Nothing running has the id|No memory has the id|No installed application matches|There is nothing unused|No phone is (?:paired|in reach)|No machine is called|No other machines have been added|No control matches|Several controls match|This program does not describe)/;
+
+/** Whether a tool's reply reads as the thing it tried not having worked. */
+export function looksLikeFailedResult(text: string): boolean {
+  return FAILED_RESULT.test(text);
+}
 
 /** A way of searching the web and reading a page. */
 export interface WebAccess {
@@ -282,6 +319,12 @@ export interface ToolHost {
   /** Records that the conversation now holds text written by someone other than the user. */
   noteOutsideText(): void;
   /**
+   * Hands over what the tool read word for word (a compiler's, an IDE's or a test runner's
+   * errors) for the card under her reply (8B-3b). It adds to `noteOutsideText` and never stands
+   * in for it: a tool that read outside text calls that as well.
+   */
+  noteDetail?(items: readonly DetailItem[]): void;
+  /**
    * Records that what she saw on screen, in a window off the safe-window allowlist, is now
    * part of the conversation (the VPI-Bench visual taint latch). Called through
    * `noteScreenSeen`, which checks the allowlist first.
@@ -308,6 +351,8 @@ export interface ToolHost {
   noteChange(byCommand?: string): void;
   /** Stops the running tool when the user interrupts. */
   signal(): AbortSignal | undefined;
+  /** Resolves once no hold for his words is open, or on `signal`'s abort; never rejects. */
+  waitWhileHeld?(signal?: AbortSignal): Promise<void>;
   /** Shows the user what is happening right now. */
   activity(label: string): void;
   /** Records that a tool was let through and is about to run. */
@@ -329,6 +374,8 @@ export interface ToolHost {
   /** Writes the call into the record of everything she does. */
   /** Every call as it ended, with what was asked of the tool and what it answered: for the trace of a reply. */
   traced?(call: TracedCall): void;
+  /** Self-repair, told of a fault in her own code. Never handed what the call was asked or said. */
+  repairHint?(hint: RepairHint): void;
   audit?(entry: {
     tool: string;
     detail: string;
@@ -375,8 +422,12 @@ export interface ToolHost {
   nobodyToAsk?: boolean;
   /** Optional custom user form of address so internal tool replies avoid "Captain" when customized. */
   userAddress?(): string;
+  /** What the owner has said in this conversation, oldest first; events and retries are left out. */
+  ownerWords?(): readonly string[];
   /** What she is told when a question could not be put to anyone, in place of "the user said no". */
   nobodyToAskReply?: string;
+  /** Whether this question was closed because the user spoke over it, not because they said no. */
+  wasSpokenOver?(request: object): boolean;
   /** Asks the user to approve one action. Resolves to true when they allow it. */
   ask(
     request: RequestSummary & {
@@ -390,12 +441,16 @@ export interface ToolHost {
   step(): number;
   /** Optional per-reply tool-step ceiling override (defaults to `DEFAULT_MAX_TOOL_STEPS`). */
   maxSteps?(): number;
+  /** This reply's time budget, when it has one: past it, no new tool call is started. */
+  turnBudget?(): TurnBudget | undefined;
   /**
    * How many web searches one reply may make. A small model that cannot open a page
    * will otherwise reword the same search until its steps run out. Left out: no limit,
    * as for her research process, whose whole job is searching.
    */
   searchesPerReply?: number;
+  /** Tells the desktop app where a tool is about to act, so she can go there. */
+  presence?: ToolPresence;
 }
 
 /**
@@ -419,7 +474,94 @@ export function noteScreenSeen(
 function formatMemory(memory: Memory): string {
   const tags = memory.tags.length > 0 ? ` #${memory.tags.join(" #")}` : "";
   const points = memory.points.length > 0 ? `: ${memory.points.join("; ")}` : "";
-  return `[${memory.id}] (${memory.kind}, ${memory.updatedAt.slice(0, 10)}) ${memory.text}${points}${tags}`;
+  const mark = provenanceMark(inferProvenanceClass(memory));
+  return `[${memory.id}] (${memory.kind}, ${mark}, ${memory.updatedAt.slice(0, 10)}) ${memory.text}${points}${tags}`;
+}
+
+/** What she is told after `remember` named a note to correct. */
+function describeCorrection(
+  result: CorrectionResult,
+  address: string,
+  lookup: (id: string) => Memory | undefined,
+  hideKept = false,
+): string {
+  switch (result.outcome) {
+    case "replaced":
+      return `Corrected: ${formatMemory(result.memory)} (the old note is kept for 30 days in case this was wrong)`;
+    case "held": {
+      const kept = hideKept ? undefined : lookup(result.keptId);
+      return `Kept what ${address} told you; your reading is on the review list.${kept ? ` ${formatMemory(kept)}` : ""}`;
+    }
+    case "refused": {
+      const why = {
+        // A note the id names is here but not current: an id that names none is saved anew (G36).
+        unknown: "that note was set aside or is waiting for review",
+        unrelated: "that note is about something else; check the id",
+        same: "that note already says this",
+        owner_rule: `that is one of ${address}'s rules; only ${address} can change it`,
+        untrusted: "that note came from outside text",
+      }[result.reason];
+      // Worded as `FAILED_RESULT` reads a failure, so a refused correction is no tool that worked.
+      return `Nothing was changed: ${why}.`;
+    }
+  }
+}
+
+const PLACEHOLDER_REPLACES = new Set(["null", "none", "undefined", "nil", "n/a", "-"]);
+
+/**
+ * The note id `remember` was told to replace, or undefined. Small models fill an optional
+ * field with a placeholder ("null", "none", blank); that means no note, not an unknown id.
+ */
+function replacesId(raw: string | undefined): string | undefined {
+  const id = raw?.trim();
+  return id && !PLACEHOLDER_REPLACES.has(id.toLowerCase()) ? id : undefined;
+}
+
+/**
+ * The stored note or rule `replaces` names, or undefined when it names none. Her notes are shown to her
+ * as "text [4e80a3d5]", and the small brain copies the brackets: "[4e80a3d5]" is that note when
+ * exactly that note is here, and nothing else is stripped or guessed.
+ */
+function storedNoteId(host: ToolHost, id: string): string | undefined {
+  // One of his rules is known too: `correct` refuses it, and it is never saved beside.
+  const stored = (candidate: string): boolean =>
+    host.memory.get(candidate) !== undefined ||
+    host.memory.ownerRules().some((rule) => rule.id === candidate);
+  if (stored(id)) return id;
+  const bare = /^\[\s*([^[\]\s]+)\s*\]$/.exec(id)?.[1];
+  return bare !== undefined && stored(bare) ? bare : undefined;
+}
+
+/** A `replaces` value she made up, as it is put back to her: one line, never long. */
+function shownId(id: string): string {
+  return cutWhole(oneLine(id).replace(/"/g, "'"), 41, "…");
+}
+
+/** A trusted, active note of the same kind that says nearly what this one does, if any. */
+function nearNote(
+  host: ToolHost,
+  input: { kind: Memory["kind"]; text: string },
+  closest: { memory: Memory; score: number } | null,
+  addressTerms: readonly string[],
+): Memory | null {
+  const usable = (m: Memory): boolean =>
+    m.kind === input.kind && isActiveMemory(m) && !isHeldForReview(m);
+  if (closest && closest.score >= SIMILAR_MEANING) {
+    const found = host.memory.get(closest.memory.id);
+    if (found && usable(found)) return found;
+  }
+  let best: Memory | null = null;
+  let bestShare = SIMILAR_SHARE;
+  for (const m of host.memory.all()) {
+    if (!usable(m)) continue;
+    const share = sharedWordShare(m.text, input.text, addressTerms);
+    if (share >= bestShare) {
+      best = m;
+      bestShare = share;
+    }
+  }
+  return best;
 }
 
 /**
@@ -607,6 +749,36 @@ async function quarantineGateResult(
   return rawResult;
 }
 
+/** How much of a fault's own message is kept, for his repair log only. */
+const OWN_CODE_MESSAGE_CHARS = 300;
+
+/**
+ * A programming error in her own code, handed to self-repair by the tool's name, the error's
+ * class and her top frame. The error's own message goes along, without secrets and cut short,
+ * for his log; never what the call was asked or answered.
+ */
+function hintOwnCodeFault(host: ToolHost, toolName: string, error: unknown): void {
+  if (!host.repairHint) return;
+  try {
+    const found = ownCodeFrames(error, OWN_CODE_ROOT);
+    if (found === null) return;
+    const message = error instanceof Error ? withoutSecrets(error.message) : "";
+    host.repairHint({
+      kind: "own-code",
+      tool: toolName,
+      codeSuspect: {
+        errorClass: classifyError(error),
+        topFrame: ownCodeFrameLabel(found.top, OWN_CODE_ROOT),
+        errorName: found.errorName,
+        frames: { top: found.top, callers: found.callers },
+        ...(message ? { message: message.slice(0, OWN_CODE_MESSAGE_CHARS) } : {}),
+      },
+    });
+  } catch {
+    // A hint must never be what breaks a call.
+  }
+}
+
 function gate<Input>(
   host: ToolHost,
   toolName: string,
@@ -661,6 +833,15 @@ function gate<Input>(
     const adapt = (msg: string): string => replaceInternalCaptain(msg, userAddr);
     /** Set once the call is known to be going ahead; see the ledger's `lastCall`. */
     let noteAnswer: (answer: string) => void = () => undefined;
+    // Saving a note is how she keeps what she learned when time is up: it is never
+    // declined, and it does not start the clock.
+    if (toolName !== TOOLS.remember) {
+      const verdict = host.turnBudget?.()?.noteCallStarting(toolName);
+      if (verdict === "decline" || verdict === "stop") {
+        audit("refused", "refused", "turn time budget reached");
+        return BUDGET_DECLINE_RESULT;
+      }
+    }
     const maxSteps = host.maxSteps?.() ?? MAX_STEPS_PER_REPLY;
     if (host.step() > maxSteps) {
       audit("refused", "refused", "reply step limit reached");
@@ -767,7 +948,7 @@ function gate<Input>(
           carePreExec && carePreExec.affectedServiceHints.length > 0
             ? `[CARE SERVICE WARNING] ${carePreExec.affectedServiceHints.join(" ")}`
             : null;
-        const allowed = await host.ask({
+        const question = {
           ...summary,
           note:
             [previewNote, careHintsNote, summary.note, verdict.reason]
@@ -786,7 +967,13 @@ function gate<Input>(
               // Looking and reading the clipboard are the same question every time.
               toolName === TOOLS.lookAtScreen ||
               (toolName === TOOLS.clipboard && summary.title.startsWith("Let her read"))),
-        });
+        };
+        const allowed = await host.ask(question);
+        if (!allowed && !host.nobodyToAsk && host.wasSpokenOver?.(question)) {
+          // Not a no: it is not remembered as declined, so the same call may be asked again.
+          audit("declined", "ask-declined", SPOKE_OVER_GATE_REASON);
+          return adapt(SPOKE_OVER_DECLINED);
+        }
         if (!allowed) {
           if (!host.nobodyToAsk) {
             ledger.declined.add(asking);
@@ -947,6 +1134,7 @@ function gate<Input>(
       return result;
     } catch (error) {
       finished(false);
+      hintOwnCodeFault(host, toolName, error);
       const rawReason = error instanceof Error ? error.message : String(error);
       const isUntrustedExternal =
         toolName.startsWith("mcp:") ||
@@ -1015,6 +1203,7 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
           const policy = host.policy();
           if (policy.workspace) {
             await mkdir(policy.workspace, { recursive: true, mode: 0o700 });
+            await host.presence?.subject({ kind: "path", path: policy.workspace });
           }
           let capturedSnapshotId: string | undefined;
           let undoWarning = "";
@@ -1181,6 +1370,7 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
         async (input) => {
           const policy = host.policy();
           const path = await resolveToolPath(input.path, policy);
+          await host.presence?.subject({ kind: "path", path });
           const info = await stat(path);
           if (!info.isFile()) return `${path} is not a file.`;
           const workspaceCanon = policy.workspace ? await canonical(policy.workspace) : "";
@@ -1286,6 +1476,7 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
         async (input) => {
           const policy = host.policy();
           const path = await resolveToolPath(input.path, policy);
+          await host.presence?.subject({ kind: "path", path });
           let capturedSnapshotId: string | undefined;
           let undoWarning = "";
           let partialSnapWarning = "";
@@ -1438,21 +1629,61 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
               "profile: who the user is. preference: how they like things. project: what they are working on. fact: about their computer or world. episode: something you did together, with the date.",
           },
           text: { type: "string" },
+          replaces: {
+            type: "string",
+            description: "The id of a note this one corrects. The old note is kept as history.",
+          },
         },
         required: ["kind", "text"],
       },
-      handler: guarded<{ kind: (typeof NOTE_KINDS)[number]; text: string }>(
+      handler: guarded<{ kind: (typeof NOTE_KINDS)[number]; text: string; replaces?: string }>(
         host,
         TOOLS.remember,
         () => "Making a note",
         async (input) => {
           const localOnly = host.localOnlyRead?.() ?? null;
+          const asked = replacesId(input.replaces);
+          const replaces = asked === undefined ? undefined : storedNoteId(host, asked);
+          // An id that names no note at all (made up, or one she forgot this turn) replaces
+          // nothing: the text is saved as a new note and she is told so (G36). Refused, the small
+          // brain sent the same call until the loop guard stopped it, and his words were lost.
+          const unknown = asked !== undefined && replaces === undefined ? asked : undefined;
+          const old = replaces ? host.memory.get(replaces) : undefined;
+          const address = host.userAddress?.()?.trim() || "Captain";
+          const addressTerms = addressTermsFor(address);
+          // Write-time entailment (#165): a note with a number the turn never held is refused.
+          // One the turn does not otherwise ground is kept, but only as her reading.
+          let groundedInTurn = true;
           const verbatimEvidence = host.turnEvidenceText?.();
           if (typeof verbatimEvidence === "string" && verbatimEvidence.trim().length > 0) {
+            // The note a correction can really replace, as `correct` takes one. The words it
+            // keeps were told to her before this turn. A note saved after a local-only read
+            // replaces nothing, so it borrows nothing.
+            const corrected =
+              old !== undefined &&
+              localOnly === null &&
+              isActiveMemory(old) &&
+              !isHeldForReview(old) &&
+              old.kind === input.kind
+                ? old
+                : undefined;
             // Her prompt gives her today's date, and an episode note is asked to carry it.
-            const entailment = verifyMemoryWriteEntailment(input.text, verbatimEvidence, {
-              today: host.now?.() ?? new Date(),
-            });
+            const today = host.now?.() ?? new Date();
+            const inTurn = verifyMemoryWriteEntailment(input.text, verbatimEvidence, { today });
+            const { missingNumbers } = corrected
+              ? verifyMemoryWriteEntailment(input.text, `${verbatimEvidence}\n${corrected.text}`, {
+                  today,
+                })
+              : inTurn;
+            if (missingNumbers.length > 0) {
+              // Only a note this save would refresh: a current one of the same kind, matched
+              // as the save matches it. A note he corrected away lends nothing.
+              const alreadyStored = host.memory.restates(input.kind, input.text);
+              if (!alreadyStored) {
+                const detail = `unverified numbers: ${missingNumbers.join(", ")}`;
+                return `That failed: write-time memory entailment check rejected this note because it is not grounded in the current turn (${detail}).`;
+              }
+            }
             const isTaintedTurn =
               host.policy().readOutsideText === true || (localOnly !== null && localOnly.length > 0);
             // Only his words can ask: "note" in what a tool said, or in her own reply to a
@@ -1462,21 +1693,22 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
               /\b(?:remember|note|save\s+(?:this|that))\b|覚え|记住/i.test(
                 host.turnOwnerText?.() ?? "",
               );
-            const sentenceGrounded =
-              entailment.missingNumbers.length === 0 &&
-              (entailment.entailed || entailment.overlapRatio >= 0.4 || explicitRememberAsk);
-            if (!sentenceGrounded) {
-              // Only a note this save would refresh: a current one of the same kind, matched
-              // as the save matches it. A note he corrected away lends nothing.
-              const alreadyStored = host.memory.restates(input.kind, input.text);
-              if (!alreadyStored) {
-                const detail =
-                  entailment.missingNumbers.length > 0
-                    ? `unverified numbers: ${entailment.missingNumbers.join(", ")}`
-                    : `overlap ${Math.round(entailment.overlapRatio * 100)}% < 40%`;
-                return `That failed: write-time memory entailment check rejected this note because it is not grounded in the current turn (${detail}).`;
-              }
-            }
+            // Words as the classifier counts them too: Japanese and Chinese in pairs of
+            // characters, her name for him left out. A correction is measured by the words it
+            // changes; the rest came from the note it corrects.
+            const noteWords = [...contentWords(input.text, addressTerms)];
+            const kept = corrected ? contentWords(corrected.text, addressTerms) : null;
+            const changed = kept ? noteWords.filter((word) => !kept.has(word)) : [];
+            const measured = changed.length > 0 ? changed : noteWords;
+            const turnWords = contentWords(verbatimEvidence, addressTerms);
+            const wordShare =
+              measured.length === 0
+                ? 0
+                : measured.filter((word) => turnWords.has(word)).length / measured.length;
+            const turnHoldsNote =
+              inTurn.missingNumbers.length === 0 && (inTurn.entailed || inTurn.overlapRatio >= 0.4);
+            groundedInTurn =
+              explicitRememberAsk || wordShare >= 0.4 || (changed.length === 0 && turnHoldsNote);
           }
           // After reading local-only data (a connector, an imported skill) the note may hold
           // some of it: it keeps that data's marks, so it stays on this machine, out of her
@@ -1491,26 +1723,82 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
           const connectorItemIds = (localOnly ?? [])
             .filter((source) => source.startsWith(CONNECTOR_ITEM_SOURCE))
             .map((source) => source.slice(CONNECTOR_ITEM_SOURCE.length));
-          const { memory, merged } = await host.memory.save({
+          if (localOnly) {
+            const { memory, merged } = await host.memory.save({
+              kind: input.kind,
+              text: input.text,
+              source: "explicit",
+              provenanceClass: "imported" as const,
+              trust: "untrusted" as const,
+              tainted: true,
+              classification: "local-only" as const,
+              tags: ["local-only", ...connectorKinds.map((kind) => `connector:${kind}`)],
+              ...(connectorKinds.length === 1 ? { connectorKind: connectorKinds[0] } : {}),
+              ...(connectorItemIds.length > 0 ? { connectorItemIds } : {}),
+              reason:
+                "Saved when you asked, after she read local-only data; kept untrusted and on this machine.",
+            });
+            const kept = !merged ? " (kept untrusted and local-only)" : "";
+            const saved = `${merged ? "Already knew that; refreshed" : "Saved"}${kept} ${formatMemory(memory)}`;
+            return asked
+              ? `${saved} Not replaced: a note saved after reading local-only data can't replace another note.`
+              : saved;
+          }
+
+          // The closest note by meaning, looked up once: it can say which note a correction
+          // means, and whether a plain save is about to sit beside a near-copy.
+          // On a route that leaves this machine her reply may not carry another saved note's
+          // text, so nothing is looked up to compare against: words alone decide the relation.
+          const offMachine = host.isOffMachineRoute?.() === true;
+          const closest = offMachine
+            ? null
+            : ((await host.recall?.closest(input.text, [input.kind])) ?? null);
+          const ownerMessages = host.ownerWords?.() ?? [];
+          const classified = classifyNoteProvenance({
+            noteText: input.text,
+            ownerMessages,
+            addressTerms,
+            ...(old
+              ? {
+                  replacing: {
+                    text: old.text,
+                    told: inferProvenanceClass(old) === "owner_direct",
+                  },
+                }
+              : {}),
+          });
+          // A note this turn does not ground is her reading, whatever his older messages hold.
+          const provenanceClass = groundedInTurn ? classified : "agent_inferred";
+          const reason =
+            provenanceClass === "owner_direct"
+              ? "You said this."
+              : "I gathered this from what you said.";
+          const note = {
             kind: input.kind,
             text: input.text,
-            source: "explicit",
-            ...(localOnly
-              ? {
-                  provenanceClass: "imported" as const,
-                  trust: "untrusted" as const,
-                  tainted: true,
-                  classification: "local-only" as const,
-                  tags: ["local-only", ...connectorKinds.map((kind) => `connector:${kind}`)],
-                  ...(connectorKinds.length === 1 ? { connectorKind: connectorKinds[0] } : {}),
-                  ...(connectorItemIds.length > 0 ? { connectorItemIds } : {}),
-                  reason:
-                    "Saved when you asked, after she read local-only data; kept untrusted and on this machine.",
-                }
-              : { reason: "Saved during conversation when you asked her to remember this." }),
-          });
-          const kept = localOnly && !merged ? " (kept untrusted and local-only)" : "";
-          return `${merged ? "Already knew that; refreshed" : "Saved"}${kept} ${formatMemory(memory)}`;
+            source: "explicit" as const,
+            provenanceClass,
+            reason,
+          };
+
+          if (replaces) {
+            const result = await host.memory.correct(replaces, note, {
+              relatedByMeaning:
+                closest?.memory.id === replaces && closest.score >= RELATED_MEANING,
+              addressTerms,
+            });
+            return describeCorrection(result, address, (id) => host.memory.get(id), offMachine);
+          }
+
+          const near = offMachine ? null : nearNote(host, input, closest, addressTerms);
+          const { memory, merged } = await host.memory.save(note);
+          const plain = `${merged ? "Already knew that; refreshed" : "Saved"} ${formatMemory(memory)}`;
+          const saved =
+            unknown === undefined
+              ? plain
+              : `${plain} Nothing was replaced: no note has the id "${shownId(unknown)}"${merged ? "." : ", so this is a new note."}`;
+          if (!near || near.id === memory.id) return saved;
+          return `${saved} A similar note is already there: ${formatMemory(near)}. If this corrects it, call remember again with replaces: "${near.id}".`;
         },
       ),
     }),
@@ -1832,7 +2120,11 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
         host,
         TOOLS.openApp,
         () => "Opening an app",
-        async (input) => `Started ${(await openApp(input.id)).name}.`,
+        async (input) => {
+          const run = () => openApp(input.id);
+          const app = await (host.presence?.launch({ appId: input.id }, run) ?? run());
+          return `Started ${app.name}.`;
+        },
       ),
     }),
 
@@ -1854,7 +2146,7 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
           const resolved = /^https?:\/\//i.test(input.target)
             ? input.target
             : await resolveToolPath(input.target, host.policy());
-          await openTarget(resolved);
+          await (host.presence?.launch({}, () => openTarget(resolved)) ?? openTarget(resolved));
           return `Opened ${resolved}.`;
         },
       ),
@@ -1894,6 +2186,83 @@ export function ambiguousPluginToolNames(
     }
   }
   return out;
+}
+
+const CODING_COMPANION_ID = "coding-companion";
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+function finiteInt(v: unknown): number | undefined {
+  return typeof v === "number" && Number.isFinite(v) ? Math.max(0, Math.trunc(v)) : undefined;
+}
+
+/**
+ * The coding companion's errors and failed tests, for the card. Its result is a JSON string from
+ * a plugin, so every field is checked and anything odd is left out; this never throws, and the
+ * string the model gets is not touched.
+ */
+function noteCompanionDetail(host: ToolHost, toolName: string, result: string): void {
+  try {
+    if (typeof result !== "string" || host.noteDetail === undefined) return;
+    // The manifest declares these as "plugin:code.diagnostics" and "plugin:code.run_tests".
+    const bare = toolName.replace(/^plugin:/, "");
+    if (bare !== "code.diagnostics" && bare !== "code.run_tests") return;
+    const parsed: unknown = JSON.parse(result);
+    if (!isRecord(parsed)) return;
+    const roots = [host.policy().workspace];
+    const items: DetailItem[] = [];
+    if (bare === "code.diagnostics") {
+      if (!Array.isArray(parsed["items"])) return;
+      for (const raw of parsed["items"] as unknown[]) {
+        if (!isRecord(raw) || raw["severity"] !== "error") continue;
+        if (typeof raw["file"] !== "string" || typeof raw["message"] !== "string") continue;
+        const line = finiteInt(raw["line"]);
+        const column = finiteInt(raw["column"]);
+        const item = detailFromDiagnostic(
+          {
+            file: raw["file"],
+            line: line ?? 0,
+            column: column ?? 0,
+            endLine: 0,
+            endColumn: 0,
+            severity: "error",
+            message: raw["message"],
+          },
+          roots,
+        );
+        if (!item) continue;
+        // A place the plugin did not give is left out: never shown as "file:0", read as "line 0".
+        if (line === undefined) delete item.line;
+        if (column === undefined) delete item.column;
+        items.push(item);
+      }
+    } else {
+      if (!Array.isArray(parsed["failures"])) return;
+      for (const raw of parsed["failures"] as unknown[]) {
+        if (!isRecord(raw) || typeof raw["name"] !== "string") continue;
+        if (typeof raw["message"] !== "string") continue;
+        const line = finiteInt(raw["line"]);
+        items.push(
+          detailFromTestFailure(
+            {
+              name: raw["name"],
+              message: raw["message"],
+              ...(typeof raw["file"] === "string" && raw["file"] !== ""
+                ? { file: raw["file"] }
+                : {}),
+              ...(line !== undefined ? { line } : {}),
+            },
+            roots,
+          ),
+        );
+      }
+    }
+    if (items.length > 0) host.noteDetail(items);
+  } catch {
+    // A card is a courtesy; a plugin's odd answer must never fail the tool.
+  }
 }
 
 /**
@@ -1941,6 +2310,7 @@ export function createPluginTools(
           const signal = host.signal();
           const result = await execute(spec.name, input, signal ? { signal } : undefined);
           host.noteOutsideText();
+          if (pluginId === CODING_COMPANION_ID) noteCompanionDetail(host, spec.name, result);
           return result;
         },
       ),

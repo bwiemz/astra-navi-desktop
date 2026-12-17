@@ -323,7 +323,10 @@ export function parseSimpleCommandLine(
   line: string,
   windows: boolean = process.platform === "win32",
 ): ParsedLine | null {
-  const posix = parsePosixSimpleLine(line);
+  // Only a line for Windows, read on Windows, keeps `\` as a path separator: a POSIX line (a
+  // remote one, over SSH) has its backslashes taken off by the shell that runs it, whatever
+  // this PC runs, so `\-delete` there is `-delete`.
+  const posix = parsePosixSimpleLine(line, windows && process.platform === "win32");
   if (!windows) return posix;
   const cmd = parseCmdLine(line);
   if (posix === null || cmd === null) return null;
@@ -471,8 +474,11 @@ export function splitLikeWindowsArgv(text: string): string[] {
   return args;
 }
 
-/** `parseSimpleCommandLine` by a POSIX shell's rules (with `\` a path separator on Windows). */
-function parsePosixSimpleLine(line: string): ParsedLine | null {
+/**
+ * `parseSimpleCommandLine` by a POSIX shell's rules. With `windowsPaths` (a line for Windows,
+ * read on Windows) `\` is a path separator and `^` is refused, as cmd.exe would read them.
+ */
+function parsePosixSimpleLine(line: string, windowsPaths: boolean): ParsedLine | null {
   const commands: string[][] = [];
   let words: string[] = [];
   let word = "";
@@ -524,7 +530,7 @@ function parsePosixSimpleLine(line: string): ParsedLine | null {
       inWord = true;
       i += 1;
     } else if (char === "\\") {
-      if (process.platform === "win32") {
+      if (windowsPaths) {
         // On Windows `\` is a path separator (e.g. C:\Users\...), not a POSIX shell escape,
         // except when escaping whitespace (`foo\ bar`) in portable command tokenization.
         const next = line[i + 1];
@@ -545,7 +551,7 @@ function parsePosixSimpleLine(line: string): ParsedLine | null {
         inWord = true;
         i += 2;
       }
-    } else if (process.platform === "win32" && char === "^") {
+    } else if (windowsPaths && char === "^") {
       // cmd.exe uses `^` as an escape character; fail closed when unquoted.
       return null;
     } else if ((char === "|" || char === "&" || char === ";") && !line.startsWith("&>", i)) {
@@ -623,7 +629,10 @@ const FIND_TESTS = new Set([
   "-readable", "-writable", "-executable", "-xdev", "-mount", "-follow", "-depth", "-daystart",
   "-not", "-o", "-or", "-a", "-and", "-print", "-print0", "-L", "-H", "-P", "-true", "-false",
 ]); // prettier-ignore
-const findRule: Rule = (args) => args.every((arg) => !isOption(arg) || FIND_TESTS.has(arg));
+// A word that starts `\-` is refused too: a reading that keeps the backslash would take
+// `\-delete` for a path, and a POSIX shell runs it as `-delete`. `\*.txt` stays allowed.
+const findRule: Rule = (args) =>
+  args.every((arg) => !arg.startsWith("\\-") && (!isOption(arg) || FIND_TESTS.has(arg)));
 
 /** `ps` in its BSD spelling can print every process's environment ("e"); allow known-safe forms only. */
 const PS_FORMS = new Set(["", "aux", "ax", "x", "-ef", "-e", "-A", "-f", "auxf", "-ely"]);
@@ -1056,9 +1065,15 @@ function isReadOnlyWords(words: string[]): boolean {
  * Git is the exception words cannot settle: what `git status` runs depends on the
  * repository it is run in. Whoever lets a command run unasked on this answer uses
  * `isReadOnlyCommandIn`, which also reads that repository.
+ *
+ * `windows` is the system the command will run on (by default this one): a command for a
+ * remote machine, reached over SSH, is read by POSIX rules whatever this PC runs.
  */
-export function isReadOnlyCommand(command: string): boolean {
-  const parsed = parseSimpleCommandLine(command.trim());
+export function isReadOnlyCommand(
+  command: string,
+  windows: boolean = process.platform === "win32",
+): boolean {
+  const parsed = parseSimpleCommandLine(command.trim(), windows);
   return parsed !== null && parsed.commands.every(isReadOnlyWords);
 }
 

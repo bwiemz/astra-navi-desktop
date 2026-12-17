@@ -1,0 +1,6 @@
+diff --git a/Source/Tick.cpp b/Source/Tick.cpp
+@@ -10,3 +10,3 @@
+   void tick() {
+-    int zebra = 41;
++    int ZEBRA_42 = 42;
+   }

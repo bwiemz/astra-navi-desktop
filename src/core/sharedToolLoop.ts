@@ -7,6 +7,7 @@ import {
   type ContextFoldStats,
   type FoldBranchRecord,
 } from "./contextFolding.ts";
+import { BUDGET_WRAP_UP_PROMPT } from "./turnBudget.ts";
 import { resolveClosedWorldToolCall, type ClosedWorldToolSchema } from "./runtimeTruth.ts";
 
 /**
@@ -215,6 +216,11 @@ export interface SharedToolLoopOptions {
   /** Appends the concise tool-free closing wrap-up nudge before the final wrap-up step. */
   appendWrapUpPrompt: (wrapUpPrompt: string) => void;
   /**
+   * Asked before every step after the first: true means the turn's time budget is spent, so the
+   * loop starts no further tool step and runs the tool-free wrap-up with `BUDGET_WRAP_UP_PROMPT`.
+   */
+  shouldWrapUp?: () => boolean;
+  /**
    * Optional 32K pre-rot Context Folding (`FoldAgent`) hook: tracks `branch` / `fold`
    * sub-trajectories and triggers structured compression before context rot / truncation.
    */
@@ -237,6 +243,8 @@ export interface SharedToolLoopResult {
   toolStepsExecuted: number;
   usedWrapUp: boolean;
   usedEmptyReplyRecovery: boolean;
+  /** Set to "budget" when the turn's time budget, not the step ceiling or the model, ended the loop. */
+  endedBy?: "budget";
   /** True when the anti-echo guard rejected `<folded_branch>` model output and triggered a bounded retry. */
   usedFoldedEchoRecovery?: boolean;
   /** True when even the anti-echo retry failed to produce genuine text/tool calls and a safe fallback was emitted without polluting history. */
@@ -393,6 +401,7 @@ export async function runSharedToolLoop(
   let foldedEchoFallbackUsed = false;
   let paramGuardRecoveries = 0;
   let exhaustedToolSteps = false;
+  let endedByBudget = false;
   const maxParamGuardRecoveries =
     typeof options.maxParamGuardRecoveries === "number" &&
     Number.isFinite(options.maxParamGuardRecoveries) &&
@@ -523,6 +532,10 @@ export async function runSharedToolLoop(
 
   for (let step = 0; step < maxToolSteps; step += 1) {
     if (options.signal?.aborted) break;
+    if (step > 0 && options.shouldWrapUp?.()) {
+      endedByBudget = true;
+      break;
+    }
 
     let stepResult: SharedModelStepResult;
     try {
@@ -704,9 +717,9 @@ export async function runSharedToolLoop(
 
   // Mandatory tool-free closing wrap-up turn when all tool steps are consumed without a final
   // text reply so no backend ever exits silently with an empty string "".
-  if (exhaustedToolSteps && !options.signal?.aborted) {
+  if ((exhaustedToolSteps || endedByBudget) && !options.signal?.aborted) {
     usedWrapUp = true;
-    options.appendWrapUpPrompt(CLOSING_WRAP_UP_PROMPT);
+    options.appendWrapUpPrompt(endedByBudget ? BUDGET_WRAP_UP_PROMPT : CLOSING_WRAP_UP_PROMPT);
     const wrapUpResult = await invokeStepWithBoundedEmptyRecovery({
       step: maxToolSteps,
       isWrapUp: true,
@@ -724,6 +737,7 @@ export async function runSharedToolLoop(
     toolStepsExecuted,
     usedWrapUp,
     usedEmptyReplyRecovery,
+    ...(endedByBudget ? { endedBy: "budget" as const } : {}),
     ...(usedFoldedEchoRecovery ? { usedFoldedEchoRecovery: true } : {}),
     ...(foldedEchoFallbackUsed ? { foldedEchoFallbackUsed: true } : {}),
     ...(paramGuardRecoveries > 0 ? { paramGuardRecoveries } : {}),

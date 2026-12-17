@@ -16,6 +16,9 @@
  * promises never to write down (a notification's text) is not in it at all.
  */
 
+import type { HoldEnd } from "../shared/ipc.ts";
+import type { TurnBudgetKind } from "./turnBudget.ts";
+
 /** How a tool call ended, as the gate recorded it. */
 export type CallOutcome = "done" | "failed" | "declined" | "refused";
 
@@ -32,6 +35,8 @@ export interface TracedCall {
   /** True when the user was asked before it ran (or would have run). */
   asked: boolean;
   ms: number;
+  /** Epoch milliseconds when the call was traced, that is, when its result came back. */
+  endedAt?: number;
   gate?: CallGate;
   gateReason?: string;
 }
@@ -54,8 +59,12 @@ export interface TracedCheck {
     | "sum"
     | "wrong-sum"
     | "check-failed";
-  /** She was sent back to do it ("again"), a note was put under her reply ("note"), or a verifier error fell back ("skipped"). */
-  did: "again" | "note" | "skipped";
+  /**
+   * She was sent back to do it ("again"), a note was put under her reply ("note"), a verifier
+   * error fell back ("skipped"), or the turn was out of time and she was told to say plainly
+   * what was not done ("wrap-up").
+   */
+  did: "again" | "note" | "skipped" | "wrap-up";
 }
 
 export interface TurnTrace {
@@ -67,6 +76,11 @@ export interface TurnTrace {
   away?: boolean;
   /** What was said to her, without the ship's lines and notes the app puts beside it. */
   said: string;
+  /**
+   * His words as they read without the words he taught, kept only when those changed them. For
+   * the record: never shown on the page and never put in her prompt.
+   */
+  heardRaw?: string;
   spoken: boolean;
   /** Which brain wrote it, by its label. */
   brain: string;
@@ -101,6 +115,18 @@ export interface TurnTrace {
   provider?: string;
   modelId?: string;
   costUsd?: number;
+  /** Present only when the turn's time budget ran out; such a turn is never trained on. */
+  budget?: {
+    kind: TurnBudgetKind;
+    limitMs: number;
+    usedMs: number;
+    stoppedAt: number;
+    notStarted: string[];
+  };
+  /** How each hold for his words in this reply ended, and how long it held; absent when none. */
+  holds?: { endedBy: HoldEnd; ms: number }[];
+  /** This reply answered his edit of the answer he cut in on, and was given its record. */
+  afterInterruption?: true;
   /** SA-4 MINJA taint & provenance metadata carried on turn traces for safe offline training export. */
   tainted?: boolean;
   outside?: boolean;
@@ -147,6 +173,18 @@ export interface CleanExample {
 }
 
 /**
+ * The calls without the moment each ended: the training export carries no when-it-happened
+ * data (it leaves out the trace's own time too), and `endedAt` is an absolute time.
+ */
+function withoutEndTimes(calls: readonly TracedCall[]): TracedCall[] {
+  return calls.map((call) => {
+    const copy = { ...call };
+    delete copy.endedAt;
+    return copy;
+  });
+}
+
+/**
  * Pairs of "not this, but this" out of a run of traces in the order they happened.
  *
  * A pair is made only where the second go is one to learn from: it follows its reply
@@ -160,6 +198,8 @@ export function correctedPairs(traces: readonly TurnTrace[]): CorrectedPair[] {
     const sentBack = first.checks.find((check) => check.did === "again");
     if (!second || !sentBack || first.kind !== "user" || second.kind !== "again") return;
     if (first.withheld || second.withheld || second.checks.length > 0) return;
+    // Out of time, a reply answers the app's "no time left", not his message.
+    if (first.budget || second.budget) return;
     if (!second.calls.some((call) => call.outcome === "done")) return;
     if (first.reply.trim() === "" || second.reply.trim() === "") return;
     pairs.push({
@@ -169,7 +209,7 @@ export function correctedPairs(traces: readonly TurnTrace[]): CorrectedPair[] {
       offered: second.offered,
       rejected: first.reply,
       found: sentBack.found,
-      accepted: { calls: second.calls, reply: second.reply },
+      accepted: { calls: withoutEndTimes(second.calls), reply: second.reply },
     });
   });
   return pairs;
@@ -186,6 +226,8 @@ export function cleanExamples(traces: readonly TurnTrace[]): CleanExample[] {
       (trace, index) =>
         trace.kind === "user" &&
         !trace.withheld &&
+        // Out of time, a reply answers the app's "no time left", not his message.
+        !trace.budget &&
         trace.checks.length === 0 &&
         trace.reply.trim() !== "" &&
         trace.calls.length > 0 &&
@@ -197,7 +239,7 @@ export function cleanExamples(traces: readonly TurnTrace[]): CleanExample[] {
       brain: trace.brain,
       said: trace.said,
       offered: trace.offered,
-      calls: trace.calls,
+      calls: withoutEndTimes(trace.calls),
       reply: trace.reply,
     }));
 }
@@ -213,6 +255,7 @@ export function cleanNoToolExamples(traces: readonly TurnTrace[]): CleanExample[
       (trace, index) =>
         trace.kind === "user" &&
         !trace.withheld &&
+        !trace.budget &&
         trace.checks.length === 0 &&
         trace.calls.length === 0 &&
         trace.reply.trim() !== "" &&
@@ -222,7 +265,7 @@ export function cleanNoToolExamples(traces: readonly TurnTrace[]): CleanExample[
       brain: trace.brain,
       said: trace.said,
       offered: trace.offered,
-      calls: trace.calls,
+      calls: withoutEndTimes(trace.calls),
       reply: trace.reply,
     }));
 }
@@ -281,6 +324,8 @@ export interface ShownTrace {
   kind: TurnTrace["kind"];
   said: string;
   reply: string;
+  /** False for a typed turn (no audio). Absent on records that predate the field. */
+  spoken?: boolean;
   brain: string;
   /** How it went, in a few words: "2 calls, 1 failed, sent back once". */
   summary: string;
@@ -296,6 +341,8 @@ export interface ShownTrace {
   withheld: boolean;
   ms: TurnTrace["ms"];
   tokens: TurnTrace["tokens"];
+  /** Present only when the turn's time budget ran out. */
+  budget?: TurnTrace["budget"];
 }
 
 /** How much of each kind of text the page is given. */
@@ -337,15 +384,17 @@ export function describeCheck(check: TracedCheck): string {
   const did =
     check.did === "skipped"
       ? "skipped and fell back to local heuristics"
-      : check.did === "again"
-      ? check.found === "no-way"
-        ? "given every tool and sent back to try once more"
-        : check.found === "sum"
-          ? "sent back to use it"
-          : "sent back to do it properly"
-      : check.found === "wrong-sum"
-        ? "the right figure was put under her reply"
-        : "a note saying so was put under her reply";
+      : check.did === "wrap-up"
+        ? "out of time, so she was told to say plainly what was not done"
+        : check.did === "again"
+          ? check.found === "no-way"
+            ? "given every tool and sent back to try once more"
+            : check.found === "sum"
+              ? "sent back to use it"
+              : "sent back to do it properly"
+          : check.found === "wrong-sum"
+            ? "the right figure was put under her reply"
+            : "a note saying so was put under her reply";
   return `${FOUND[check.found]}: ${did}.`;
 }
 
@@ -387,6 +436,7 @@ export function forShow(traces: readonly TurnTrace[]): ShownTrace[] {
     kind: trace.kind,
     said: cut(trace.said, SHOWN_SAID),
     reply: cut(trace.reply, SHOWN_REPLY),
+    spoken: trace.spoken,
     brain: trace.brain,
     summary: describeTrace(trace),
     offered: trace.offered.length,
@@ -409,5 +459,6 @@ export function forShow(traces: readonly TurnTrace[]): ShownTrace[] {
     withheld: trace.withheld,
     ms: trace.ms,
     tokens: trace.tokens,
+    ...(trace.budget ? { budget: trace.budget } : {}),
   }));
 }

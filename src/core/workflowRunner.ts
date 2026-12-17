@@ -17,6 +17,7 @@ import type { ActionOutcome } from "./actionLog.ts";
 import {
   AgentQueueManager,
   setDefaultWorkspaceWorkflowRuntime,
+  type QueuedTaskWords,
 } from "./agentQueueCore.ts";
 import { createTools, pluginExecutorKey, type ToolHost } from "./agentTools.ts";
 import { createRlmPythonReplTools } from "./rlmPythonRepl.ts";
@@ -130,6 +131,7 @@ import {
 } from "./semanticBridge.ts";
 import { createShipTools } from "./shipTools.ts";
 import { diffWorkflows, type WorkflowDiffResult } from "./textDiff.ts";
+import { carryOnRunAfterRestart } from "./turnBudget.ts";
 import {
   VigilEfsmShield,
   detectUiSelectorDrift,
@@ -185,6 +187,11 @@ export interface WorkflowStepExecutionResult {
   reason?: string;
   /** The run was stopped (cancelled, paused or timed out) while this step ran or before it. */
   cancelled?: boolean;
+  /**
+   * With `cancelled`: this step's tool had been called when the run stopped, so what it does
+   * may have partly happened. Without it, a cancelled step never started.
+   */
+  reachedTool?: boolean;
   /** True when crash-recovery probe confirmed this external step was already applied before restart. */
   recoveredByProbe?: boolean;
   /** External completion receipt recorded or recovered for this step. */
@@ -221,6 +228,8 @@ export interface WorkflowStepPreview {
   /** The invocation spelled out in full, as the approval question shows it. */
   exactAction?: string;
   decision?: "allow" | "ask";
+  /** True when the gate rates what this step does as sensitive: its question must be clicked, never answered with Enter. */
+  sensitive?: boolean;
   /** Pass this in `approvedStepIds` to approve this step, and only while its content is unchanged. */
   approvalKey?: string;
 }
@@ -505,6 +514,11 @@ export interface ExecuteWorkflowOptions {
   repairModel?: RepairModelFn;
   approveRepair?: RepairApprovalFn;
   maxRepairAttempts?: number;
+  /**
+   * A preview or other run that must report a failed step as failed: never repair it and
+   * never persist the workflow, whatever repair model or endpoint the runner has.
+   */
+  noRepair?: boolean;
   dryRun?: boolean;
   enforcedPathGlobs?: readonly string[];
   enforcedHome?: string;
@@ -518,6 +532,11 @@ export interface ExecuteWorkflowOptions {
   onVisualTaint?: (seen: VisualCaptureTarget) => void;
   /** Stops the run: checked before every step and repair, and handed to the step being run. */
   signal?: AbortSignal;
+  /**
+   * Awaited before every step and every repair attempt, before the stop check. A hold for his
+   * words waits here: the step in flight finishes, and none starts until this resolves.
+   */
+  beforeStep?: (index: number) => Promise<void>;
   /**
    * First step to run (0-based). Without `resumeFrom` what the earlier steps read is not known,
    * so a run that starts past step 0 is judged as having read outside text and seen the screen.
@@ -999,10 +1018,18 @@ function invocationFingerprint(invocation: WorkflowStepInvocation): string {
 }
 
 /**
- * Names one step of one workflow with one exact content: `<index>:<stepId>@<digest>`. An
- * approval given with this key covers that step and no other, and stops covering it as soon
- * as what it would run changes (other parameters, an edited or repaired step).
+ * An approval function that allows exactly the steps whose content-bound key is listed, and
+ * asks `fallback` about every other step. A step's `approvalKey` is always a content-bound
+ * key, so a bare step id in the list matches nothing.
  */
+export function approveStepForKeys(
+  keys: readonly string[],
+  fallback: StepApprovalFn,
+): StepApprovalFn {
+  const allowedKeys = new Set(keys);
+  return async (ctx) => (allowedKeys.has(ctx.approvalKey) ? true : fallback(ctx));
+}
+
 /** True for a key from `workflow.preview` (`<index>:<stepId>@<digest>`), not a bare step id. */
 export function isStepApprovalKey(value: string): boolean {
   return /^\d+:.+@[0-9a-f]{24}$/.test(value);
@@ -1052,6 +1079,11 @@ function renderStepPlan(
   };
 }
 
+/**
+ * Names one step of one workflow with one exact content: `<index>:<stepId>@<digest>`. An
+ * approval given with this key covers that step and no other, and stops covering it as soon
+ * as what it would run changes (other parameters, an edited or repaired step).
+ */
 export function workflowStepApprovalKey(
   workflowId: string,
   stepIndex: number,
@@ -3348,6 +3380,8 @@ export class WorkflowRunner {
     externalEffect?: ExternalStepEffectDescriptor | null;
     reason?: string;
     nonRepairable?: boolean;
+    /** The step's tool was called (whatever came of it). */
+    reachedTool?: boolean;
   }> {
     const gate = await this.gateStep(workflow, step, params, options, turnState);
     // An MCP or plugin step that ends before its executor runs it is written down here; one
@@ -3637,6 +3671,7 @@ export class WorkflowRunner {
       return {
         ok: false,
         externalEffect,
+        reachedTool: true,
         reason: execRes.error ?? `Step "${step.id}" failed.`,
         ...(options.signal?.aborted ? { nonRepairable: true } : {}),
       };
@@ -3657,6 +3692,7 @@ export class WorkflowRunner {
           ok: false,
           nonRepairable: true,
           externalEffect,
+          reachedTool: true,
           reason: err instanceof Error ? err.message : String(err),
         };
       }
@@ -3664,6 +3700,7 @@ export class WorkflowRunner {
         return {
           ok: false,
           externalEffect,
+          reachedTool: true,
           reason: `Step "${step.id}" output did not match expectedOutputPattern "${step.expectedOutputPattern}".`,
         };
       }
@@ -3679,7 +3716,12 @@ export class WorkflowRunner {
         (turnState?.noteOutsideText ?? options.onOutsideText)?.();
       }
       if (!postRes.ok) {
-        return { ok: false, externalEffect, reason: postRes.reason ?? "PostCheck failed." };
+        return {
+          ok: false,
+          externalEffect,
+          reachedTool: true,
+          reason: postRes.reason ?? "PostCheck failed.",
+        };
       }
     }
 
@@ -3688,6 +3730,7 @@ export class WorkflowRunner {
       output: execRes.output,
       ...(execRes.receipt !== undefined ? { receipt: execRes.receipt } : {}),
       externalEffect,
+      reachedTool: true,
     };
   }
 
@@ -3736,6 +3779,19 @@ export class WorkflowRunner {
   ): Promise<{ workflowId: string; version: number; steps: WorkflowStepPreview[] }> {
     const workflow = await this.recorder.load(workflowId);
     if (!workflow) throw new Error(`Unknown workflow "${workflowId}".`);
+    return this.previewSpec(workflow, params, options);
+  }
+
+  /**
+   * The same preview for a spec that is not saved yet, in any status, so a task can be shown
+   * to the user (and approved by its keys) before anything is written to disk. Nothing is
+   * run and nobody is asked.
+   */
+  async previewSpec(
+    workflow: WorkflowSpec,
+    params: Readonly<Record<string, unknown>> = {},
+    options: Pick<ExecuteWorkflowOptions, "policyContext"> = {},
+  ): Promise<{ workflowId: string; version: number; steps: WorkflowStepPreview[] }> {
     validateWorkflowParams(workflow, params);
     const steps: WorkflowStepPreview[] = [];
     for (let idx = 0; idx < workflow.steps.length; idx += 1) {
@@ -3754,6 +3810,9 @@ export class WorkflowRunner {
           ...(gate.invocation ? { invocation: gate.invocation } : {}),
           exactAction: describeStepSubject(gate.subject),
           decision: gate.asks.length > 0 ? "ask" : "allow",
+          ...(gate.asks.some((v) => v.decision === "ask" && v.sensitive === true)
+            ? { sensitive: true }
+            : {}),
           approvalKey: workflowStepApprovalKey(workflow.id, idx, step.id, gate.subject),
         });
       } catch (err) {
@@ -3766,6 +3825,11 @@ export class WorkflowRunner {
       }
     }
     return { workflowId: workflow.id, version: workflow.version, steps };
+  }
+
+  /** Deletes a saved workflow; false when there is no workflow with that id. */
+  async removeWorkflow(workflowId: string): Promise<boolean> {
+    return this.recorder.delete(workflowId);
   }
 
   async getWorkflow(workflowId: string): Promise<WorkflowSpec | null> {
@@ -4077,7 +4141,9 @@ export class WorkflowRunner {
         options.onVisualTaint?.(seen);
       },
     };
-    const hasRepair = Boolean(options.repairModel || this.repairModel || this.endpointUrl);
+    const hasRepair =
+      options.noRepair !== true &&
+      Boolean(options.repairModel || this.repairModel || this.endpointUrl);
     const maxAttempts = Math.min(
       3,
       Math.max(1, options.maxRepairAttempts ?? this.maxRepairAttempts),
@@ -4089,7 +4155,12 @@ export class WorkflowRunner {
       );
     }
     // Ends the run at step `idx`, which was cut off (`detail` says how) or never started.
-    const stopped = async (idx: number, detail?: string): Promise<WorkflowExecutionResult> => {
+    // `reachedTool`: that step's tool had been called, so it may have partly happened.
+    const stopped = async (
+      idx: number,
+      detail?: string,
+      reachedTool = false,
+    ): Promise<WorkflowExecutionResult> => {
       const reason = signal ? stoppedReason(signal) : "Stopped.";
       const isPauseOrTakeover = /\b(?:paused|took over)\b/i.test(reason);
       if (this.durableStore && runId) {
@@ -4108,6 +4179,7 @@ export class WorkflowRunner {
           repaired: false,
           reason: detail ?? reason,
           cancelled: true,
+          ...(reachedTool ? { reachedTool: true } : {}),
         });
       }
       const latestRun = this.durableStore && runId ? this.durableStore.getWorkflowRun(runId) : undefined;
@@ -4184,7 +4256,8 @@ export class WorkflowRunner {
         saveCheckpoint();
         continue;
       }
-      // Nothing new starts once the run has been told to stop.
+      // Nothing new starts once the run has been told to stop, or while a hold waits for his words.
+      await options.beforeStep?.(idx);
       if (signal?.aborted) return stopped(idx);
 
       let observedGui: ObservedGuiState | undefined;
@@ -4310,7 +4383,7 @@ export class WorkflowRunner {
         options.onStepComplete?.(idx);
         continue;
       }
-      if (signal?.aborted) return stopped(idx, firstTry.reason);
+      if (signal?.aborted) return stopped(idx, firstTry.reason, firstTry.reachedTool === true);
 
       if (!hasRepair || firstTry.nonRepairable) {
         const failReason = scrubDurableText(firstTry.reason ?? `Step "${step.id}" failed.`);
@@ -4349,8 +4422,12 @@ export class WorkflowRunner {
         { stepId: step.id, stepIndex: idx, ok: false, error: lastFailure },
       ]);
       let stepRepaired = false;
+      // Whether any try of this step (the first, or a patched one) called its tool: if the run
+      // is stopped now, what that call did may have partly happened.
+      let reachedTool = firstTry.reachedTool === true;
       for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-        if (signal?.aborted) return stopped(idx);
+        await options.beforeStep?.(idx);
+        if (signal?.aborted) return stopped(idx, undefined, reachedTool);
         llmCalls += 1;
         try {
           const patch = await this.invokeRepairModel(
@@ -4393,6 +4470,7 @@ export class WorkflowRunner {
             turnState,
             runId,
           );
+          if (recheck.reachedTool === true) reachedTool = true;
           if (recheck.ok) {
             const nowIso = this.now().toISOString();
             const nextSteps = activeWorkflow.steps.map((s, sIdx) =>
@@ -4496,6 +4574,10 @@ export class WorkflowRunner {
           }
         }
       }
+
+      // Stopped during a repair (the patched step, or the repair model's answer, was cut off):
+      // a stop, not a failure, whichever ended the loop.
+      if (!stepRepaired && signal?.aborted) return stopped(idx, lastFailure, reachedTool);
 
       if (!stepRepaired) {
         const safeLastFailure = scrubDurableText(lastFailure);
@@ -4707,6 +4789,9 @@ export class WorkflowRunner {
     }
 
     const restoredWorkflow = restoreImportedDigests(bundle.workflow) as Record<string, unknown>;
+    // "A task he saved" is something he approved here, in a save prompt; a bundle from anywhere
+    // else cannot carry that approval in, so its marker is dropped (see savedTasks.ts).
+    delete restoredWorkflow["savedTask"];
     const validatedSpec = WorkflowSpecSchema.parse({
       ...restoredWorkflow,
       status: "proposed",
@@ -4828,8 +4913,8 @@ const MemoryRepairProbeParamSchema = z.object({
 
 const principalContextStore = new AsyncLocalStorage<{ principal?: string }>();
 
-const DAEMON_STEP_FAILED_RE =
-  /^(?:That failed:|Not done\.|The user said no|Too many steps|Refused\b|Exit code \S+ \(failed\)|It was stopped after running too long|No open window matches|That window is gone|Nothing was (?:set|added|removed|listed|closed|changed|copied|pressed|clicked|typed|filled in|sent|scrolled|heard)|That time could not be understood|No player is open|No running mission|Nothing running has the id|No memory has the id|No installed application matches|There is nothing unused|No phone is (?:paired|in reach)|No machine is called|No other machines have been added|No control matches|Several controls match|This program does not describe)/;
+export const DAEMON_STEP_FAILED_RE =
+  /^(?:That failed:|Not saved\b|Not run\b|Not done\.|The user said no|Too many steps|Refused\b|Exit code \S+ \(failed\)|It was stopped after running too long|No open window matches|That window is gone|Nothing was (?:set|added|removed|listed|closed|changed|copied|pressed|clicked|typed|filled in|sent|scrolled|heard)|That time could not be understood|No player is open|No running mission|Nothing running has the id|No memory has the id|No installed application matches|There is nothing unused|No phone is (?:paired|in reach)|No machine is called|No other machines have been added|No control matches|Several controls match|This program does not describe)/;
 
 function buildDaemonPolicyContext(daemon: AstraDaemon): PolicyContext {
   const cfg = daemon.getConfigStore().value;
@@ -5729,8 +5814,7 @@ export function registerWorkspaceWorkflowSubsystem(
     }
     // Only keys count here: a bare id must be bound to the step's content first
     // (`bindStepApprovals`), when the approval is given rather than when the step runs.
-    const allowedKeys = new Set(approvedStepIds.filter(isStepApprovalKey));
-    return async (ctx) => (allowedKeys.has(ctx.approvalKey) ? true : fallback(ctx));
+    return approveStepForKeys(approvedStepIds.filter(isStepApprovalKey), fallback);
   };
 
   // Runs started directly (the workflow.run RPC, Run in Mission Control), so a cancel can
@@ -5883,10 +5967,15 @@ export function registerWorkspaceWorkflowSubsystem(
               ? record.payload["task"].trim()
               : undefined;
           if (taskStr) {
+            // His only when the daemon marked it so as it was queued: an unmarked record (queued
+            // by anyone else, or before the mark existed) vouches for nothing.
+            const words: QueuedTaskWords =
+              record.payload?.["taskBy"] === "owner" ? "his" : "not-his";
             return async ({ job, signal, noteOutsideText }) =>
-              daemon.runQueuedTask(taskStr, signal, job.id, noteOutsideText);
+              daemon.runQueuedTask(taskStr, signal, job.id, noteOutsideText, words);
           }
-          return undefined;
+          // A job "carry on" started kept its task in memory only: it fails rather than hang.
+          return carryOnRunAfterRestart(record.payload);
         },
       });
     }
@@ -5963,13 +6052,14 @@ export function registerWorkspaceWorkflowSubsystem(
           bindStepApprovals: (workflowId, params, approvals) =>
             ready.runner.bindStepApprovals(workflowId, params ?? {}, approvals),
           ratifyWorkflow: (workflowId) => ready.runner.ratifyWorkflow(workflowId),
+          removeWorkflow: (workflowId) => ready.runner.removeWorkflow(workflowId),
           diff: (workflowId, fromVersion, toVersion) =>
             ready.runner.diff(workflowId, fromVersion, toVersion),
           exportWorkflow: (workflowId) => ready.runner.exportWorkflow(workflowId),
           importWorkflow: (rawOrPath) => ready.runner.importWorkflow(rawOrPath),
         },
-        runTask: (task, signal, jobId, onOutsideText) =>
-          daemon.runQueuedTask(task, signal, jobId, onOutsideText),
+        runTask: (task, signal, jobId, onOutsideText, words) =>
+          daemon.runQueuedTask(task, signal, jobId, onOutsideText, words),
       });
     },
     stop: async () => {
@@ -6072,6 +6162,15 @@ export function registerWorkspaceWorkflowSubsystem(
             ? await r.bindStepApprovals(workflowId, wfParams, rawApprovals)
             : undefined;
         const principal = rpcCtx?.principal;
+        // A chat task is his only from the person who owns this daemon (the brain holds the
+        // principal the local socket stamps on each of its requests), and never when she ran the
+        // command herself: `notHis` can only lower trust, so any caller may send it.
+        const typedByOwner =
+          !workflowId &&
+          taskStr !== undefined &&
+          principal !== undefined &&
+          principal === daemon.getBrain()?.getPrincipal() &&
+          params["notHis"] !== true;
 
         // Where an earlier run of this job got to, with what it had read: a resume after a
         // pause or a takeover carries on from the next step, judged as the unbroken run.
@@ -6123,7 +6222,14 @@ export function registerWorkspaceWorkflowSubsystem(
                 job: { id: string };
                 signal: AbortSignal;
                 noteOutsideText: () => void;
-              }) => daemon.runQueuedTask(taskStr, signal, job.id, noteOutsideText)
+              }) =>
+                daemon.runQueuedTask(
+                  taskStr,
+                  signal,
+                  job.id,
+                  noteOutsideText,
+                  typedByOwner ? "his" : "not-his",
+                )
             : undefined;
 
         return q.enqueue({
@@ -6142,6 +6248,8 @@ export function registerWorkspaceWorkflowSubsystem(
             ...(workflowId ? { workflowId, params: wfParams, dryRun } : {}),
             ...(approvedStepIds ? { approvedStepIds } : {}),
             ...(principal ? { principal } : {}),
+            // Written here only: a restart reads it to know the job is still his.
+            ...(typedByOwner ? { taskBy: "owner" } : {}),
           },
           ...(params["requiresApproval"] === true ? { requiresApproval: true } : {}),
           ...(typeof params["timeoutMs"] === "number" ? { timeoutMs: params["timeoutMs"] } : {}),
@@ -6248,6 +6356,11 @@ export function registerWorkspaceWorkflowSubsystem(
         return principalContextStore.run({ principal: rpcCtx?.principal }, () =>
           r.preview(wfId, wfParams),
         );
+      },
+      "workflow.remove": async (params) => {
+        const { runner: r } = ensureReady();
+        const wfId = requireStringId(params);
+        return { removed: await r.removeWorkflow(wfId) };
       },
       "workflow.ratify": async (params) => {
         const { runner: r } = ensureReady();

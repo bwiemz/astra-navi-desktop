@@ -10,6 +10,8 @@ import type {
   CoachOverlayStepState,
   CustomBrainDebugTelemetry,
   DropFilesResult,
+  IdeCanOpenAnswer,
+  IdeOpenAnswer,
   LiveSubtitlesTelemetry,
   MagneticChatStatePayload,
   ModelFraming,
@@ -24,6 +26,8 @@ import type {
   StageEmbodimentConfig,
   StageNeuralAnimationTelemetry,
   StagePresenceEnums,
+  StoryDraftAnswer,
+  StorySaveResult,
   TacticalOfficerStatus,
   VoiceEvent,
   VoicePlaybackAck,
@@ -35,13 +39,19 @@ import type {
   MicDevicePreference,
   MicHotplugState,
 } from "../shared/nativeVoiceIpc.ts";
+import type { StageCropState } from "../shared/stageCrop.ts";
+import type {
+  StageReachGeometry,
+  StageUiOpenState,
+  StageWorkPresence,
+} from "../shared/workPresence.ts";
 
 const bridge: AichanBridge = {
   ready: () => ipcRenderer.invoke("app:ready") as Promise<AppState>,
   send: (text) => ipcRenderer.send("chat:send", text),
   interrupt: () => ipcRenderer.send("chat:interrupt"),
   answerPermission: (id, decision) => ipcRenderer.send("permission:answer", id, decision),
-  setLayout: (layout) => ipcRenderer.send("window:layout", layout),
+  setLayout: (layout, anchor, drawn) => ipcRenderer.send("window:layout", layout, anchor, drawn),
   history: () => ipcRenderer.invoke("chat:history") as Promise<PastExchange[]>,
   copyText: (text) => ipcRenderer.send("clipboard:copy", text),
   openSettings: () => ipcRenderer.send("ui:open-settings"),
@@ -74,6 +84,7 @@ const bridge: AichanBridge = {
   sendAudio: (samples) => ipcRenderer.send("voice:audio", samples),
   setSpeaking: (speaking) => ipcRenderer.send("voice:speaking", speaking),
   reportPlaybackAck: (ack: VoicePlaybackAck) => ipcRenderer.send("voice:playback-ack", ack),
+  reportPlaybackStopped: (s: { at: number }) => ipcRenderer.send("voice:playback-stopped", s),
   setSilhouettePassThrough: (passThrough: boolean) =>
     ipcRenderer.send("window:silhouette-pass-through", passThrough),
   setQuietForOneHour: (active: boolean) => ipcRenderer.send("stage:quiet-1h", active),
@@ -152,6 +163,8 @@ const bridge: AichanBridge = {
     );
   },
   coachAction: (action) => ipcRenderer.send("coach:action", action),
+  coachPractice: (action, pick) =>
+    ipcRenderer.send("coach:practice", { action, ...(pick === undefined ? {} : { pick }) }),
   onCoachStep: (listener) => {
     ipcRenderer.on("coach:step", (_event, step: CoachOverlayStepState | null) => listener(step));
   },
@@ -159,6 +172,9 @@ const bridge: AichanBridge = {
     ipcRenderer.on("stage:desktop-cursor-dir", (_event, dir: { dx: number; dy: number }) =>
       listener(dir),
     );
+  },
+  onStageCrop: (listener) => {
+    ipcRenderer.on("stage:crop", (_event, state: StageCropState) => listener(state));
   },
   onMusicSpectrum: (listener) => {
     ipcRenderer.on("stage:music-spectrum", (_event, bins: ArrayLike<number>) => listener(bins));
@@ -249,6 +265,14 @@ const bridge: AichanBridge = {
       (_event, payload: { activeCount: number; reason?: string }) => listener(payload),
     );
   },
+  onWorkPresence: (listener) => {
+    ipcRenderer.on("stage:work-presence", (_event, msg: StageWorkPresence) => listener(msg));
+  },
+  reportWorkPresenceReady: (targetId: string) =>
+    ipcRenderer.send("stage:work-presence-ready", { targetId }),
+  reportReachGeometry: (geometry: StageReachGeometry) =>
+    ipcRenderer.send("stage:reach-geometry", geometry),
+  reportUiOpenState: (state: StageUiOpenState) => ipcRenderer.send("stage:ui-open-state", state),
   onPeripheralCue: (listener) => {
     ipcRenderer.on("stage:peripheral-cue", (_event, cue: PeripheralCueSignal) => listener(cue));
   },
@@ -262,6 +286,24 @@ const bridge: AichanBridge = {
       listener(cfg),
     );
   },
+  ideCanOpen: (ids) => ipcRenderer.invoke("ide-bridge:can-open", ids) as Promise<IdeCanOpenAnswer>,
+  ideOpenLocation: (id) =>
+    ipcRenderer.invoke("ide-bridge:open-location", id) as Promise<IdeOpenAnswer>,
+  marksForget: (which) => ipcRenderer.invoke("marks:forget", which) as Promise<void>,
+  marksReanchor: (label, accept) =>
+    ipcRenderer.invoke("marks:reanchor", label, accept) as Promise<void>,
+  onIdeClientsChanged: (listener) => {
+    const heard = (): void => listener();
+    ipcRenderer.on("ide-bridge:clients-changed", heard);
+    return () => ipcRenderer.off("ide-bridge:clients-changed", heard);
+  },
+  storyDraft: (offerId) =>
+    ipcRenderer.invoke("stories:draft", offerId) as Promise<StoryDraftAnswer>,
+  storySave: (offerId, his) =>
+    ipcRenderer.invoke("stories:save", offerId, his) as Promise<StorySaveResult>,
+  storyLine: (id) => ipcRenderer.invoke("stories:line", id) as Promise<{ text: string } | null>,
+  storyCallbacksOff: (id) =>
+    ipcRenderer.invoke("stories:callbacks-off", id) as Promise<{ ok: boolean }>,
   reportNeuralTelemetry: (telemetry: StageNeuralAnimationTelemetry) =>
     ipcRenderer.send("stage:neural-telemetry", telemetry),
   requestNeuralLoopback: (kind: "audio2face" | "gesturelsm", bodyJson: string) =>

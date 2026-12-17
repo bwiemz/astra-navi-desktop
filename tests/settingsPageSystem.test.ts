@@ -625,6 +625,8 @@ describe("Settings: shortcuts, the window, updates and Safe Mode", () => {
       pushToTalk: "Ctrl+Alt+F9",
       summonHide: "Ctrl+Alt+F10",
       clickThrough: "",
+      markSelection: "Alt+Shift+M",
+      dismissMarks: "",
     });
     expect((await settings.savedConfig())["hotkeys"]).toMatchObject({ pushToTalk: "Ctrl+Alt+F9" });
     expect(applied).toEqual(["Ctrl+Alt+F9"]);
@@ -642,7 +644,9 @@ describe("Settings: shortcuts, the window, updates and Safe Mode", () => {
     expect(settings.text("hotkey-status")).toBe("Not applied.");
 
     refuse = [];
-    for (const id of ["hotkey-ptt", "hotkey-summon", "hotkey-click"]) settings.fill(id, "");
+    for (const id of ["hotkey-ptt", "hotkey-summon", "hotkey-click", "hotkey-mark"]) {
+      settings.fill(id, "");
+    }
     settings.click("hotkey-save");
     await settings.settle();
     expect(settings.text("hotkey-status")).toBe("All global hotkeys cleared.");
@@ -650,6 +654,8 @@ describe("Settings: shortcuts, the window, updates and Safe Mode", () => {
       pushToTalk: "",
       summonHide: "",
       clickThrough: "",
+      markSelection: "",
+      dismissMarks: "",
     });
   });
 

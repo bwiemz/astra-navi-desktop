@@ -36,6 +36,7 @@ import {
   withExclusiveLockFile,
   type KeyringSecretBackend,
 } from "./encryptedStore.ts";
+import { HELD_FOR_LATER_FILE } from "./heldForLaterFiles.ts";
 import {
   isRecoveryEnvelopeTarget,
   quarantineLockedDataDir,
@@ -47,6 +48,7 @@ import { CLOUD_PROFILE_CARD_SEALED_FILE } from "./cloudProfileCard.ts";
 import { COMMUNITY_PUBLISHER_KEYS_FILE } from "./communityPublisherKeys.ts";
 import { COMPANION_STATE_SEALED_FILE } from "./companionState.ts";
 import { DAILY_RITUALS_SEALED_FILE } from "./dailyRituals.ts";
+import { LESSONS_SEALED_FILE } from "./lessons.ts";
 import { OPEN_LOOPS_SEALED_FILE } from "./openLoops.ts";
 import { MISSION_LEASE_FILENAME } from "./missionLease.ts";
 import { PROACTIVE_RULES_SEALED_FILE } from "./proactiveTuning.ts";
@@ -71,6 +73,7 @@ import {
 } from "./dreaming3Compartments.ts";
 import { SDFT_ADAPTERS_DIR_NAME } from "./sdftEpochManager.ts";
 import { UPDATE_FLOOR_SEALED_FILE } from "./signedRuntimeManifest.ts";
+import { STORIES_SEALED_FILE } from "./storiesStore.ts";
 import { UPDATER_STATE_SEALED_FILE } from "./signedUpdater.ts";
 import { WASM_PLUGIN_KV_FILE_PATTERN } from "./wasmPluginKv.ts";
 import {
@@ -145,9 +148,9 @@ const SEALED_STATE_FILES = ["agenda.enc", "reminders.enc", "missions.enc", "rout
 /**
  * The rest of her sealed state (`SealedDocument`): the conversation in progress, the journal
  * of exchanges not yet written up, the skills she compiled, what waits in the offline outbox,
- * the MCP tool pins (without them a changed server would be pinned afresh, not refused), and
+ * the MCP tool pins (without them a changed server would be pinned afresh, not refused),
  * the record of which skills were imported (`ImportedSkillRecord`: without it an imported
- * skill whose note was lost would be taken for the user's own).
+ * skill whose note was lost would be taken for the user's own), and his practice lessons.
  */
 const SEALED_SESSION_FILES = [
   "conversation.enc",
@@ -161,6 +164,7 @@ const SEALED_SESSION_FILES = [
   OPEN_LOOPS_SEALED_FILE,
   CLOUD_PROFILE_CARD_SEALED_FILE,
   COMMUNITY_PUBLISHER_KEYS_FILE,
+  LESSONS_SEALED_FILE,
 ] as const;
 /**
  * Her settings, sealed whole (`sealedConfig.ts`). An older version's backup has `config.json`
@@ -189,6 +193,8 @@ export const PROFILE_STATE_NAME_PATTERNS: readonly RegExp[] = [
   new RegExp(`^${UPDATE_FLOOR_SEALED_FILE.replaceAll(".", "\\.")}$`),
   new RegExp(`^${WASM_REGISTRY_FLOOR_SEALED_FILE.replaceAll(".", "\\.")}$`),
   new RegExp(`^${WASM_CAPABILITY_LOCKFILE_SEALED_FILE.replaceAll(".", "\\.")}$`),
+  // The shared stories he saved (C1); by pattern, as the named list is held at 36 entries.
+  new RegExp(`^${STORIES_SEALED_FILE.replaceAll(".", "\\.")}$`),
   new RegExp(`^${MEMORY_OS_SEALED_FILE.replaceAll(".", "\\.")}$`),
 ];
 /** True for a name `PROFILE_STATE_NAME_PATTERNS` takes. */
@@ -329,11 +335,13 @@ const KEPT_ACROSS_RESTORE: ReadonlySet<string> = new Set([
 /**
  * The same, for files named after what they hold: each recorded workflow
  * (`workflow-<random>.enc`), and her SSH key for each fleet machine with that machine's
- * confirmed identity (`fleet-<id>.enc`).
+ * confirmed identity (`fleet-<id>.enc`), and the record of repairs she tried on this computer.
  */
 const KEPT_ACROSS_RESTORE_PATTERNS: readonly RegExp[] = [
   /^workflow-[^/\\]+\.enc$/,
   /^fleet-[0-9a-f]{8,40}\.enc$/,
+  // The record of each repair she tried (`selfRepair/journal.ts`): what crashed on this computer.
+  /^repairs(?:-\d{10})?\.enc$/,
 ];
 
 /** True for a sealed file a re-sealed backup carries under its passphrase. */
@@ -347,6 +355,19 @@ export function keptAcrossRestore(name: string): boolean {
     KEPT_ACROSS_RESTORE.has(name) || KEPT_ACROSS_RESTORE_PATTERNS.some((kept) => kept.test(name))
   );
 }
+
+/**
+ * The self-checked files a restore leaves where they are. What she holds for later is the
+ * profile's, not this computer's: it goes with the old profile like her conversations. So do
+ * his practice lessons, which are his own writing: a backup without them takes the ones here
+ * with the old profile (kept whole among the copies, as every state file is, so no note names
+ * the file), and one with them restores them.
+ */
+const KEPT_ON_RESTORE_SELF_CHECKED: ReadonlySet<string> = new Set(
+  [...SELF_CHECKED_SEALED_FILES].filter(
+    (name) => name !== HELD_FOR_LATER_FILE && name !== LESSONS_SEALED_FILE,
+  ),
+);
 
 const SQLITE_SIDECARS = ["her.db-wal", "her.db-shm"] as const;
 
@@ -381,7 +402,7 @@ async function staleStateFiles(
     // The MCP pins stay (see above). Her other self-checked files (`isSelfCheckedSealedFile`:
     // the segments of her reply records) are the profile's, and go like the rest: one that
     // does not open is kept as it is among the copies, unopened (see the restore).
-    if (SELF_CHECKED_SEALED_FILES.has(name)) continue;
+    if (KEPT_ON_RESTORE_SELF_CHECKED.has(name)) continue;
     const full = resolve(realTargetDir, name);
     if (!isInside(full, realTargetDir)) throw new Error(`Unsafe restore path "${name}".`);
     let st: Awaited<ReturnType<typeof lstat>>;
@@ -434,7 +455,7 @@ async function selfCheckedRestoreNotes(
   targetStore: EncryptedStore | undefined,
 ): Promise<string[]> {
   const notes: string[] = [];
-  for (const name of SELF_CHECKED_SEALED_FILES) {
+  for (const name of KEPT_ON_RESTORE_SELF_CHECKED) {
     if (decodedFiles.some((file) => file.name === name)) continue;
     let kept: Buffer | null = null;
     try {

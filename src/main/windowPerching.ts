@@ -23,6 +23,7 @@ import {
   type PerchTelemetry,
   type WindowPerchEngineOptions,
 } from "../shared/windowPerching.ts";
+import type { StageAnchor } from "../shared/workPresence.ts";
 import { KwinPerchBridge, type KwinPerchActiveWindow, type KwinPerchEvent } from "./kwin.ts";
 import type { LinuxInputRegionController } from "./linuxInputRegion.ts";
 import {
@@ -42,10 +43,14 @@ const DEFAULT_OWN_APPS = [
 ];
 
 const ANIMATION_INTERVAL_MS = 33; // ~30Hz smooth glide while moving; 0Hz when settled.
+const VISIT_ANIMATION_INTERVAL_MS = 16; // ~60Hz while she flies to a work window and back.
+const VISIT_ARRIVED_PX = 1.5;
 const CURSOR_POLL_MS = 45;
 const LAYOUT_POLL_IDLE_MS = 360;
 const LAYOUT_POLL_CARRY_MS = 110;
 const CARRY_BOOST_WINDOW_MS = 900;
+/** RB67: how long a resize on a bridge that anchors in the compositor waits for its report. */
+const STAGE_REPORT_TIMEOUT_MS = 250;
 
 export interface PerchGateState {
   enabled: boolean;
@@ -54,6 +59,8 @@ export interface PerchGateState {
   handsOff: boolean;
   gameActive: boolean;
   screenLocked: boolean;
+  /** "Go where she works": lets her be sent to a spot on demand even when perching is off. */
+  travel: boolean;
 }
 
 /**
@@ -135,8 +142,25 @@ export interface PerchBridgeLike {
   sendMove(x: number, y: number): void;
   sendRestore(x: number, y: number): void;
   sendPoll?(): void;
+  /**
+   * RB67: only on a bridge that keeps her corner inside the compositor when her window's size
+   * changes (the KWin perch script). Tells it which corner to keep: top-right or bottom-right.
+   */
+  sendAnchor?(edge: StageAnchor): void;
   setCompanionLayer?(keepAbove: boolean, skipTaskbar: boolean): Promise<boolean>;
   stop(restoreTo?: { x: number; y: number } | null): Promise<void>;
+}
+
+type AnchoringBridge = PerchBridgeLike & { sendAnchor(edge: StageAnchor): void };
+
+/** RB67: "this bridge anchors in the compositor" means it has `sendAnchor`. */
+function anchorsInCompositor(bridge: PerchBridgeLike): bridge is AnchoringBridge {
+  return typeof bridge.sendAnchor === "function";
+}
+
+/** A compositor's size for her window, within a pixel of a size asked for (scaling may round). */
+function hasStageSize(rect: PerchRect, size: { width: number; height: number }): boolean {
+  return Math.abs(rect.width - size.width) <= 1 && Math.abs(rect.height - size.height) <= 1;
 }
 
 export interface WindowPerchControllerOptions {
@@ -370,6 +394,7 @@ export class WindowPerchController {
     handsOff: false,
     gameActive: false,
     screenLocked: false,
+    travel: false,
   };
   private compositorBackend: MultiCompositorPerchBackend;
   private backend: PerchBackend;
@@ -393,6 +418,16 @@ export class WindowPerchController {
   private activeWindowPrivate = false;
   private lastAppliedRect: PerchRect | null = null;
   private lastStageSize: { width: number; height: number } | null = null;
+  /** RB45: the edge of her window her body is drawn at, as her last resize said. */
+  private stageAnchor: StageAnchor = "bottom";
+  /** RB67: the corner last sent to an anchoring bridge; null when each bridge session starts. */
+  private sentAnchorEdge: StageAnchor | null = null;
+  /** RB67: the size her window was resized to on an anchoring bridge, until KWin reports it. */
+  private awaitedStageSize: { width: number; height: number } | null = null;
+  private awaitedStageDeadlineMs = 0;
+  private stageReportTimer: ReturnType<typeof setTimeout> | null = null;
+  /** RB67: KWin's report already put her at her new size; the next step must not re-anchor her. */
+  private stageAnchoredByCompositor = false;
   private lastStepAtMs = 0;
   private lastCarryAtMs = -Infinity;
 
@@ -401,9 +436,24 @@ export class WindowPerchController {
   private cachedLayoutAtMs = -Infinity;
 
   private animTimer: ReturnType<typeof setInterval> | null = null;
+  private animTimerMs = ANIMATION_INTERVAL_MS;
   private cursorTimer: ReturnType<typeof setInterval> | null = null;
   private layoutTimer: ReturnType<typeof setTimeout> | null = null;
   private layoutInFlight: Promise<void> | null = null;
+
+  // On-demand visit (see `visit()`): the rect she is sent to, or null.
+  private visitRect: PerchRect | null = null;
+  private visitArrivedNotified = false;
+  /** True from the first visit until she is back at rest; keeps the 16 ms cadence for the way home. */
+  private visitMotion = false;
+  /** Travel-only mode (perching off): she is flying home and the session ends when she lands. */
+  private visitHoming = false;
+  /** Bumped when a travel session starts, so a stale teardown never wipes a newer session. */
+  private travelSession = 0;
+  private readonly visitSettledListeners = new Set<(stageRect: PerchRect) => void>();
+  /** RB46: a visit has ended and she has not settled since; told once to `onReturnSettled`. */
+  private returnPending = false;
+  private readonly returnSettledListeners = new Set<() => void>();
 
   private dodgePassThrough = false;
   private monitorHops = 0;
@@ -464,6 +514,7 @@ export class WindowPerchController {
       activeWindowRect: this.telemetry.activeWindowRect
         ? { ...this.telemetry.activeWindowRect }
         : null,
+      velocity: { ...this.telemetry.velocity },
     };
   }
 
@@ -499,18 +550,272 @@ export class WindowPerchController {
   /**
    * Notifies the controller that Astra's stage window layout size changed (e.g. compact 280x430
    * <-> expanded 440x820 <-> log 760x820) so bottom-right character anchoring updates immediately
-   * without waiting for a delayed compositor event or spring bounce.
+   * without waiting for a delayed compositor event or spring bounce. `anchor` is the edge her body
+   * is drawn at (RB45): "top" while her balloon opens below her at a visit, else "bottom".
+   * RB67: on a bridge that anchors in the compositor (KWin), the compositor keeps her corner, so
+   * nothing steps until it reports the new size (see `beforeStageResize`).
    */
-  notifyStageSize(size: { width: number; height: number }): void {
+  notifyStageSize(size: { width: number; height: number }, anchor: StageAnchor = "bottom"): void {
     if (this.disposed) return;
+    this.stageAnchor = anchor;
     const width = Math.max(120, Math.round(size.width));
     const height = Math.max(160, Math.round(size.height));
-    if (this.kwinCompanionRect) {
+    if (this.anchoringBridge()) {
+      // RB67: the new size lands a frame or more from now, and KWin keeps her corner when it does.
+      // A move sent now would land first, at the old size: wait for KWin to say where she is.
+      this.awaitStageReport({ width, height });
+    } else if (this.kwinCompanionRect) {
       this.kwinCompanionRect = { ...this.kwinCompanionRect, width, height };
     }
-    if (this.gate.enabled) {
+    if (this.isActive()) {
       this.stepNow(this.now());
     }
+  }
+
+  /**
+   * RB67: called just before her window is resized. On a bridge that keeps her corner inside the
+   * compositor, tells it which corner to keep ("top": top-right, "bottom": bottom-right), so KWin
+   * re-places her in the same tick the new size lands. Sent once per change of corner.
+   */
+  beforeStageResize(anchor: StageAnchor): void {
+    if (this.disposed) return;
+    const bridge = this.anchoringBridge();
+    if (!bridge) return;
+    const edge: StageAnchor = anchor === "top" ? "top" : "bottom";
+    if (edge === this.sentAnchorEdge) return;
+    bridge.sendAnchor(edge);
+    this.sentAnchorEdge = edge;
+  }
+
+  /** RB67: the running bridge when it keeps her corner inside the compositor, else null. */
+  private anchoringBridge(): AnchoringBridge | null {
+    const bridge = this.kwinBridge;
+    return bridge?.running === true && anchorsInCompositor(bridge) ? bridge : null;
+  }
+
+  /**
+   * RB67: steps nothing until KWin reports her at `size`, or until the deadline. Every wait has
+   * this timer, and the timer always ends it.
+   */
+  private awaitStageReport(size: { width: number; height: number }): void {
+    this.awaitedStageSize = { ...size };
+    this.awaitedStageDeadlineMs = this.now() + STAGE_REPORT_TIMEOUT_MS;
+    if (this.stageReportTimer !== null) clearTimeout(this.stageReportTimer);
+    this.stageReportTimer = setTimeout(() => {
+      this.stageReportTimer = null;
+      // The timer is the deadline, whatever her clock reads: Node can run it when `Date.now()` has
+      // moved a millisecond less, and a wait left behind it would have nothing to end it.
+      this.giveUpStageReport(this.now());
+      this.stepNow(this.now());
+    }, STAGE_REPORT_TIMEOUT_MS);
+    this.stageReportTimer.unref();
+  }
+
+  /** RB67: no report in time: re-anchor and move her as any bridge would, from one frame back. */
+  private giveUpStageReport(nowMs: number): void {
+    if (this.awaitedStageSize === null) return;
+    this.abandonStageReportWait();
+    this.lastStepAtMs = Math.max(this.lastStepAtMs, nowMs - VISIT_ANIMATION_INTERVAL_MS);
+  }
+
+  private endStageReportWait(): void {
+    this.awaitedStageSize = null;
+    if (this.stageReportTimer !== null) {
+      clearTimeout(this.stageReportTimer);
+      this.stageReportTimer = null;
+    }
+  }
+
+  /**
+   * RB67: stops waiting without KWin's report and takes the size as asked for, as on a bridge
+   * that cannot anchor: the next step re-anchors her and moves her, so she can never be stuck.
+   */
+  private abandonStageReportWait(): void {
+    const awaited = this.awaitedStageSize;
+    if (!awaited) return;
+    this.endStageReportWait();
+    if (this.kwinCompanionRect) {
+      this.kwinCompanionRect = { ...this.kwinCompanionRect, ...awaited };
+    }
+  }
+
+  /** True while perching is on or she is out on a visit (including the flight home). */
+  private isActive(): boolean {
+    return this.gate.enabled || this.visitRect !== null || this.visitHoming;
+  }
+
+  private clearVisit(): void {
+    this.visitRect = null;
+    this.visitHoming = false;
+    this.visitMotion = false;
+    this.visitArrivedNotified = false;
+    this.returnPending = false;
+  }
+
+  private currentPauseReason(extra?: {
+    activeWindowFullScreen: boolean;
+    activeWindowPrivate: boolean;
+  }): PerchPauseReason {
+    return resolvePerchPauseReason({
+      ...this.gate,
+      // Travel-only mode runs with perching off but is held to the same safety gates.
+      enabled: true,
+      userDragging: this.kwinUserDragging,
+      activeWindowFullScreen: extra?.activeWindowFullScreen ?? false,
+      activeWindowPrivate: extra?.activeWindowPrivate ?? false,
+    });
+  }
+
+  /**
+   * True when she can be sent somewhere on demand: "go where she works" is on, no safety pause
+   * is active, and the backend can actually move her window.
+   */
+  canTravel(): boolean {
+    if (this.disposed || !this.gate.travel) return false;
+    if (this.backend === "unsupported") return false;
+    if (this.degradationMode === "portal-only" || this.degradationMode === "unsupported") {
+      return false;
+    }
+    return this.currentPauseReason() === null;
+  }
+
+  /**
+   * The displays a visit is clamped into: the compositor's own list on Wayland bridges (its work
+   * areas know the panels), else Electron's. Work presence places her with the same list.
+   */
+  placementDisplays(): readonly PerchDisplay[] {
+    return this.currentDisplays();
+  }
+
+  /** True while she is flying to, or standing at, an on-demand visit spot. */
+  isVisiting(): boolean {
+    return this.visitRect !== null;
+  }
+
+  /**
+   * True while this controller moves her window: perching is on, or a visit or travel-only trip
+   * is under way (including the flight home). False at rest with perching off.
+   */
+  isMovingStage(): boolean {
+    return !this.disposed && this.isActive();
+  }
+
+  /**
+   * Sends her to `stageRect` (stage window rect in logical DIPs, clamped into the work area) and
+   * keeps her there until `endVisit()`. Works with perching off. A second call retargets without
+   * going home in between. Returns false when she cannot travel right now.
+   */
+  visit(stageRect: PerchRect): boolean {
+    if (!isValidPerchRect(stageRect) || !this.canTravel()) return false;
+    const wasActive = this.isActive();
+    this.visitRect = { ...stageRect };
+    this.visitArrivedNotified = false;
+    this.visitMotion = true;
+    this.visitHoming = false;
+    this.returnPending = false;
+    if (!wasActive) this.beginTravelSession();
+    this.refreshStepClockIfIdle();
+    if (this.isWaylandBridgeBackend()) {
+      void this.ensureKwinBridgeStarted();
+      // The bridge's start step restarts the flight once she can actually be moved.
+      if (!this.kwinBridge?.running) return true;
+    }
+    this.ensureAnimTimer();
+    return true;
+  }
+
+  /** Ends the visit; she returns to the active window (perching on) or to her saved spot. */
+  endVisit(): void {
+    if (this.visitRect === null) return;
+    this.visitRect = null;
+    this.visitArrivedNotified = false;
+    if (this.awaitsCompositorReport()) {
+      // The compositor never said where she is, so she never left: end the trip where she stands.
+      void this.deactivateAndRestore({ moveHome: false });
+      return;
+    }
+    this.returnPending = true;
+    if (!this.gate.enabled) this.visitHoming = true;
+    this.refreshStepClockIfIdle();
+    this.ensureAnimTimer();
+  }
+
+  /** After a rest nothing has stepped: start the clock one frame back so the first frame is small. */
+  private refreshStepClockIfIdle(): void {
+    if (this.animTimer === null) {
+      this.lastStepAtMs = this.now() - VISIT_ANIMATION_INTERVAL_MS;
+    }
+  }
+
+  /**
+   * Calls `listener` with the rect she actually settled at (clamped, at her live stage size) each
+   * time she reaches a visit target (within 1.5 px), once per target. Returns an unsubscribe
+   * function.
+   */
+  onVisitSettled(listener: (stageRect: PerchRect) => void): () => void {
+    this.visitSettledListeners.add(listener);
+    return () => {
+      this.visitSettledListeners.delete(listener);
+    };
+  }
+
+  /**
+   * RB46: calls `listener` once per ended visit (`endVisit()`, or the user dragging her off it),
+   * on the first settled step after that while no visit is set: home in travel-only mode, back on
+   * her perch with perching on. A new visit before then calls it off. RB53: travel-only on a
+   * Wayland bridge, it is called once the session's teardown has completed instead. Returns an
+   * unsubscribe function.
+   */
+  onReturnSettled(listener: () => void): () => void {
+    this.returnSettledListeners.add(listener);
+    return () => {
+      this.returnSettledListeners.delete(listener);
+    };
+  }
+
+  /** Travel-only start: remember home and seed the spring where she stands, with no polling. */
+  private beginTravelSession(): void {
+    this.travelSession += 1;
+    if (this.isWaylandBridgeBackend()) {
+      // She may have been moved while no events reached us: the session's first companion event
+      // sets home and seeds the spring.
+      this.kwinCompanionRect = null;
+      this.savedStageRect = null;
+      this.lastAppliedRect = null;
+    }
+    this.captureSavedPositionIfNeeded();
+    this.engine.reset();
+    // Travel-only on a Wayland bridge: Electron's bounds say (0, 0), so she stays put until the
+    // compositor reports her real spot (the first companion event seeds the spring).
+    if (this.awaitsCompositorReport()) {
+      this.lastStepAtMs = this.now();
+      return;
+    }
+    const seed = this.currentStageBounds();
+    if (seed) this.engine.seedPosition(seed);
+    this.lastAppliedRect = seed ? { ...seed } : null;
+    this.lastStepAtMs = this.now();
+  }
+
+  /** True while a travel-only Wayland visit has no compositor-reported position to move from. */
+  private awaitsCompositorReport(): boolean {
+    return (
+      !this.gate.enabled &&
+      this.isWaylandBridgeBackend() &&
+      this.kwinCompanionRect === null &&
+      this.lastAppliedRect === null
+    );
+  }
+
+  /** Perching is off but a visit is under way: apply the pause gates, or keep flying. */
+  private syncTravelOnlyGate(): void {
+    const pause = this.currentPauseReason();
+    if (pause !== null) {
+      this.handleGlobalPause(pause);
+      return;
+    }
+    if (!this.gate.travel) this.endVisit();
+    else this.stepNow(this.now());
   }
 
   /** Updates runtime safety gates and starts, pauses, resumes, or stops perching cleanly. */
@@ -520,6 +825,10 @@ export class WindowPerchController {
     this.gate = { ...this.gate, ...patch };
 
     if (!this.gate.enabled) {
+      if (!prevEnabled && this.isActive()) {
+        this.syncTravelOnlyGate();
+        return;
+      }
       if (prevEnabled || this.kwinBridge || this.animTimer || this.cursorTimer || this.layoutTimer) {
         void this.deactivateAndRestore();
       } else {
@@ -536,6 +845,7 @@ export class WindowPerchController {
     }
 
     if (!prevEnabled) {
+      this.visitHoming = false;
       this.captureSavedPositionIfNeeded();
       this.engine.reset();
       const seed = this.currentStageBounds();
@@ -573,16 +883,29 @@ export class WindowPerchController {
 
   /** Handles an incoming KWin Wayland compositor event (exposed for deterministic tests). */
   handleKwinEvent(event: KwinPerchEvent): void {
-    if (this.disposed || !this.gate.enabled) return;
+    if (this.disposed || !this.isActive()) return;
 
     if (event.companionRect) {
       this.kwinCompanionRect = { ...event.companionRect };
       if (!this.savedStageRect) {
         this.savedStageRect = { ...event.companionRect };
         this.engine.seedPosition(event.companionRect);
+        // The flight starts one frame in, not as one long leap over the time spent waiting.
+        if (!this.gate.enabled && this.visitRect !== null) {
+          this.lastStepAtMs = this.now() - VISIT_ANIMATION_INTERVAL_MS;
+        }
       }
       if (!this.lastAppliedRect || event.type === "companion") {
         this.lastAppliedRect = { ...event.companionRect };
+      }
+      if (this.awaitedStageSize && hasStageSize(event.companionRect, this.awaitedStageSize)) {
+        // RB67: her new size has landed and KWin kept her corner: go on from exactly there.
+        this.endStageReportWait();
+        this.lastAppliedRect = { ...event.companionRect };
+        this.engine.seedPosition(event.companionRect);
+        this.stageAnchoredByCompositor = true;
+        // The wait held her still: the next step is at most one frame, not a leap over the wait.
+        this.lastStepAtMs = Math.max(this.lastStepAtMs, this.now() - VISIT_ANIMATION_INTERVAL_MS);
       }
     }
 
@@ -605,6 +928,13 @@ export class WindowPerchController {
 
     const wasDragging = this.kwinUserDragging;
     this.kwinUserDragging = event.userDragging === true;
+    if (!wasDragging && this.kwinUserDragging && this.visitRect !== null) {
+      // The user took hold of her: the visit is over and the drop becomes her spot.
+      this.visitRect = null;
+      this.visitArrivedNotified = false;
+      this.returnPending = true;
+      if (!this.gate.enabled) this.visitHoming = true;
+    }
     if (event.type === "user-drag-end" && event.companionRect) {
       this.savedStageRect = { ...event.companionRect };
       this.lastAppliedRect = { ...event.companionRect };
@@ -614,7 +944,8 @@ export class WindowPerchController {
       this.engine.seedPosition(event.companionRect);
     }
 
-    if (event.type !== "cursor" && event.active !== undefined) {
+    // Travel-only mode never looks at what is on screen.
+    if (this.gate.enabled && event.type !== "cursor" && event.active !== undefined) {
       const globalPause = resolvePerchPauseReason({
         ...this.gate,
         userDragging: false,
@@ -664,16 +995,32 @@ export class WindowPerchController {
 
   /** Advances spring motion & applies compositor moves; exposed for deterministic unit tests. */
   stepNow(nowMs = this.now()): PerchTelemetry {
-    if (this.disposed || !this.gate.enabled || this.backend === "unsupported") {
+    if (this.disposed || !this.isActive() || this.backend === "unsupported") {
       return this.getTelemetry();
     }
 
-    const pauseReason = resolvePerchPauseReason({
-      ...this.gate,
-      userDragging: this.kwinUserDragging,
+    const pauseReason = this.currentPauseReason({
       activeWindowFullScreen: this.activeWindowFullScreen,
       activeWindowPrivate: this.activeWindowPrivate,
     });
+
+    // Never move her before the compositor has said where she is, and never tick while waiting:
+    // its first companion event steps her again.
+    if (this.awaitsCompositorReport()) {
+      this.stopAnimTimer();
+      return this.getTelemetry();
+    }
+
+    // RB67: her resize has not landed yet, and KWin will place her when it does. Nothing steps or
+    // moves until it reports; the report steps her again, or the deadline's timer does.
+    if (this.awaitedStageSize !== null) {
+      if (nowMs < this.awaitedStageDeadlineMs) {
+        this.stopAnimTimer();
+        return this.getTelemetry();
+      }
+      // A step after the deadline, before its timer has run: give up now.
+      this.giveUpStageReport(nowMs);
+    }
 
     const displays = this.currentDisplays();
     const stageBounds = this.currentStageBounds();
@@ -702,12 +1049,21 @@ export class WindowPerchController {
       return this.getTelemetry();
     }
 
+    // A zero-length step would snap the spring to its target; never let that cut a flight short.
+    if (this.visitMotion && this.lastStepAtMs > 0 && nowMs <= this.lastStepAtMs) {
+      this.ensureAnimTimer();
+      return this.getTelemetry();
+    }
     const dtSec =
       this.lastStepAtMs > 0 ? Math.max(0, Math.min(0.25, (nowMs - this.lastStepAtMs) / 1000)) : 0;
     this.lastStepAtMs = nowMs;
 
-    const cursor = this.currentCursorPoint();
-    const shouldPark = pauseReason !== null || this.activeTarget === null;
+    const visit =
+      pauseReason === null && this.visitRect
+        ? { stageRect: this.visitRect, anchor: this.stageAnchor }
+        : null;
+    const cursor = visit || !this.gate.enabled ? null : this.currentCursorPoint();
+    const shouldPark = pauseReason !== null || (this.activeTarget === null && visit === null);
 
     // When Astra's stage window itself resizes (e.g. speech balloon/log opens or closes),
     // re-anchor immediately to preserve the bottom-right character's perch on the title bar
@@ -717,7 +1073,17 @@ export class WindowPerchController {
       (this.lastStageSize.width !== stageSize.width ||
         this.lastStageSize.height !== stageSize.height);
     this.lastStageSize = { width: stageSize.width, height: stageSize.height };
-    if (stageSizeChanged) {
+    const anchoredByCompositor = this.stageAnchoredByCompositor;
+    this.stageAnchoredByCompositor = false;
+    if (stageSizeChanged && this.visitMotion && this.lastAppliedRect) {
+      // Mid-trip the target is the destination: keep her where she is and let the spring go on.
+      // RB67: after KWin's report she is already seeded where KWin kept her corner.
+      if (!anchoredByCompositor) {
+        const corner = this.stageAnchor === "top" ? "top-right" : "bottom-right";
+        const here = this.reanchoredAt(this.lastAppliedRect, stageSize, displays, corner);
+        this.engine.seedPosition(here);
+      }
+    } else if (stageSizeChanged) {
       const snapped = this.engine.computeTarget({
         displays,
         stageSize,
@@ -726,6 +1092,7 @@ export class WindowPerchController {
         savedRect: this.savedStageRect,
         park: shouldPark,
         nowMs,
+        visit,
       });
       this.engine.seedPosition(snapped.targetRect, snapped.display.id);
     }
@@ -739,6 +1106,7 @@ export class WindowPerchController {
       park: shouldPark,
       nowMs,
       dtSec,
+      visit,
     });
 
     if (result.monitorHopped && !shouldPark) this.monitorHops += 1;
@@ -759,6 +1127,7 @@ export class WindowPerchController {
       this.ensureAnimTimer();
     } else {
       this.stopAnimTimer();
+      if (this.visitRect === null) this.visitMotion = false;
     }
 
     // While dodging on a Wayland compositor bridge that supports cursor polling, schedule one trailing
@@ -792,8 +1161,70 @@ export class WindowPerchController {
       result.cursorDistancePx,
       result.facingYawDeg,
       result.displayId,
+      result.velocity,
     );
+
+    const landed = result.settled && this.visitRect === null;
+    if (landed && this.visitHoming && this.isWaylandBridgeBackend()) {
+      // RB53: travel-only on a Wayland bridge, her return is told once the teardown is done.
+      void this.endTravelThenTellReturn();
+    } else {
+      // RB46: the first settle after a visit ended is her return, told before the session ends.
+      if (landed) this.notifyReturnSettled();
+      if (this.visitHoming && result.settled && this.visitRect === null) {
+        // Travel-only: she is home, so give back the bridge and every timer.
+        void this.deactivateAndRestore();
+      }
+    }
+    this.notifyVisitArrival(visit !== null, result.rect, result.targetRect);
     return this.getTelemetry();
+  }
+
+  /**
+   * RB53: travel-only on a Wayland bridge, she is home: the session ends, and only then is her
+   * return told. The teardown sends the restore move, stops the perch script, and on KWin
+   * reinstalls the static corner helper; a grow the renderer makes at `home` before the helper is
+   * back would keep her window's top-left and flash her down and right. Not told when a new visit
+   * or session started meanwhile; main's return cap covers a teardown that never completes.
+   */
+  private async endTravelThenTellReturn(): Promise<void> {
+    // The teardown's clearVisit() resets it.
+    const pending = this.returnPending;
+    this.returnPending = false;
+    const session = this.travelSession;
+    await this.deactivateAndRestore();
+    if (!pending || this.disposed) return;
+    if (session !== this.travelSession || this.visitRect !== null) return;
+    this.tellReturnSettled();
+  }
+
+  private notifyReturnSettled(): void {
+    if (!this.returnPending) return;
+    this.returnPending = false;
+    this.tellReturnSettled();
+  }
+
+  private tellReturnSettled(): void {
+    for (const listener of [...this.returnSettledListeners]) {
+      try {
+        listener();
+      } catch {
+        // A faulty listener must never stall her animation loop.
+      }
+    }
+  }
+
+  private notifyVisitArrival(visiting: boolean, rect: PerchRect, targetRect: PerchRect): void {
+    if (!visiting || this.visitArrivedNotified) return;
+    if (Math.hypot(rect.x - targetRect.x, rect.y - targetRect.y) > VISIT_ARRIVED_PX) return;
+    this.visitArrivedNotified = true;
+    for (const listener of [...this.visitSettledListeners]) {
+      try {
+        listener({ ...targetRect });
+      } catch {
+        // A faulty listener must never stall her animation loop.
+      }
+    }
   }
 
   async dispose(): Promise<void> {
@@ -801,6 +1232,7 @@ export class WindowPerchController {
     this.disposed = true;
     this.gate.enabled = false;
     this.stopTimers();
+    this.endStageReportWait();
     this.setDodgePassThrough(false);
     if (this.kwinStarting) {
       await this.kwinStarting.catch(() => undefined);
@@ -815,6 +1247,30 @@ export class WindowPerchController {
     }
     this.cachedLayout = null;
     this.activeTarget = null;
+  }
+
+  /**
+   * Her rect at a new window size with one corner of the old rect kept fixed, clamped into the
+   * work area of the display she is on. Her body is drawn in the window's bottom-right, or in its
+   * top-right while her balloon opens below her (RB45).
+   */
+  private reanchoredAt(
+    from: PerchRect,
+    size: { width: number; height: number },
+    displays: readonly PerchDisplay[],
+    corner: "bottom-right" | "top-right",
+  ): PerchRect {
+    const wa = resolveDisplayForRect(displays, from).workArea;
+    const width = Math.min(wa.width, size.width);
+    const height = Math.min(wa.height, size.height);
+    const rawX = from.x + from.width - width;
+    const rawY = corner === "bottom-right" ? from.y + from.height - height : from.y;
+    return {
+      x: Math.min(Math.max(rawX, wa.x), wa.x + wa.width - width),
+      y: Math.min(Math.max(rawY, wa.y), wa.y + wa.height - height),
+      width,
+      height,
+    };
   }
 
   private captureSavedPositionIfNeeded(): void {
@@ -1060,6 +1516,10 @@ export class WindowPerchController {
   }
 
   private handleGlobalPause(reason: Exclude<PerchPauseReason, null>): void {
+    const travelOnly = !this.gate.enabled && this.isActive();
+    // A restore home is computed at the size she was resized to.
+    this.abandonStageReportWait();
+    this.clearVisit();
     this.stopPollingTimers();
     this.setDodgePassThrough(false);
     this.cachedLayout = null;
@@ -1090,6 +1550,13 @@ export class WindowPerchController {
       null,
       -14,
     );
+    if (travelOnly) {
+      // Perching is off, so nothing else needs the bridge: end the trip and keep the paused state.
+      void this.deactivateAndRestore({
+        emitOff: false,
+        moveHome: reason === "hands-off" || reason === "screen-locked" || reason === "game-mode",
+      });
+    }
   }
 
   private createCompositorBridge(): PerchBridgeLike | null {
@@ -1137,10 +1604,10 @@ export class WindowPerchController {
   }
 
   private async ensureKwinBridgeStarted(): Promise<void> {
-    if (this.disposed || !this.gate.enabled || !this.isWaylandBridgeBackend()) return;
+    if (this.disposed || !this.isActive() || !this.isWaylandBridgeBackend()) return;
     if (this.kwinBridge?.running) return;
     if (this.kwinStopping) await this.kwinStopping.catch(() => undefined);
-    if (this.disposed || !this.gate.enabled) return;
+    if (this.disposed || !this.isActive()) return;
     if (this.kwinStarting) {
       await this.kwinStarting;
       return;
@@ -1156,13 +1623,16 @@ export class WindowPerchController {
     }
 
     this.kwinBridge = bridge;
+    // RB67: a new script keeps its own default corner until told otherwise.
+    this.sentAnchorEdge = null;
     this.kwinStarting = bridge
       .start()
       .then((ok) => {
-        if (!ok || this.disposed || !this.gate.enabled) {
+        if (!ok || this.disposed || !this.isActive()) {
           if (this.kwinBridge === bridge) this.kwinBridge = null;
           if (ok) void bridge.stop(null).catch(() => undefined);
-          if (!ok && this.gate.enabled && !this.disposed) {
+          if (!ok && this.isActive() && !this.disposed) {
+            this.clearVisit();
             this.degradationMode = bridge.degradationMode ?? "unsupported";
             this.compositorBackend = "unsupported";
             this.backend = "unsupported";
@@ -1185,6 +1655,8 @@ export class WindowPerchController {
         }
         this.degradationMode = bridge.degradationMode ?? "native-compositor";
         this.kwinBridge = bridge;
+        // Fly from where she stands now, not from the time the visit was asked for.
+        if (this.visitRect) this.lastStepAtMs = this.now() - VISIT_ANIMATION_INTERVAL_MS;
         this.stepNow(this.now());
         return true;
       })
@@ -1194,7 +1666,15 @@ export class WindowPerchController {
     await this.kwinStarting;
   }
 
-  private async deactivateAndRestore(): Promise<void> {
+  private async deactivateAndRestore(
+    opts: { emitOff?: boolean; moveHome?: boolean } = {},
+  ): Promise<void> {
+    const moveHome = opts.moveHome !== false;
+    const session = this.travelSession;
+    // The restore is computed at the size she was resized to; the bridge's report will not come.
+    this.abandonStageReportWait();
+    this.stageAnchoredByCompositor = false;
+    this.clearVisit();
     this.stopTimers();
     this.setDodgePassThrough(false);
     this.cachedLayout = null;
@@ -1212,11 +1692,13 @@ export class WindowPerchController {
       if (this.kwinStarting) await this.kwinStarting.catch(() => undefined);
       const bridge = this.kwinBridge;
       this.kwinBridge = null;
+      // RB67: the next session's script starts with its own default corner.
+      this.sentAnchorEdge = null;
       const isKwin = this.compositorBackend === "kwin-wayland";
       const stopping = (async () => {
         if (bridge) {
           await bridge
-            .stop(restore ? { x: restore.x, y: restore.y } : null)
+            .stop(restore && moveHome ? { x: restore.x, y: restore.y } : null)
             .catch(() => undefined);
         }
         if (isKwin) {
@@ -1229,15 +1711,21 @@ export class WindowPerchController {
       await stopping.finally(() => {
         if (this.kwinStopping === stopping) this.kwinStopping = null;
       });
-    } else if (this.backend === "electron-bounds" && restore) {
+    } else if (this.backend === "electron-bounds" && restore && moveHome) {
       this.options.setStageBounds(restore);
     }
 
+    // A visit started while the bridge was stopping owns the state now.
+    if (session !== this.travelSession) return;
     this.lastAppliedRect = restore ? { ...restore } : null;
     this.lastStageSize = null;
+    // At rest her window is resized without telling this controller: her body is at the bottom.
+    this.stageAnchor = "bottom";
     this.savedStageRect = null;
     this.engine.reset();
-    this.emitState("off", null, "parked", restore, null, null, 1, false, 0, 0, null, -14);
+    if (opts.emitOff !== false) {
+      this.emitState("off", null, "parked", restore, null, null, 1, false, 0, 0, null, -14);
+    }
   }
 
   private setDodgePassThrough(on: boolean): void {
@@ -1248,10 +1736,16 @@ export class WindowPerchController {
   }
 
   private ensureAnimTimer(): void {
-    if (this.animTimer !== null || this.disposed) return;
+    if (this.disposed) return;
+    const intervalMs = this.visitMotion ? VISIT_ANIMATION_INTERVAL_MS : ANIMATION_INTERVAL_MS;
+    if (this.animTimer !== null) {
+      if (this.animTimerMs === intervalMs) return;
+      this.stopAnimTimer();
+    }
+    this.animTimerMs = intervalMs;
     this.animTimer = setInterval(() => {
       this.stepNow(this.now());
-    }, ANIMATION_INTERVAL_MS);
+    }, intervalMs);
     this.animTimer.unref();
   }
 
@@ -1340,6 +1834,7 @@ export class WindowPerchController {
     cursorDistancePx: number | null,
     facingYawDeg: number,
     displayId: string | null = null,
+    velocity: { x: number; y: number } = { x: 0, y: 0 },
   ): void {
     const enabled = this.gate.enabled;
     const baseDetail = formatPerchStatusDetail({
@@ -1380,6 +1875,7 @@ export class WindowPerchController {
       dodgeDirection,
       cursorDistancePx,
       facingYawDeg,
+      velocity: { x: velocity.x, y: velocity.y },
       hasSavedPosition: this.savedStageRect !== null,
       monitorHops: this.monitorHops,
       windowSwitches: this.windowSwitches,

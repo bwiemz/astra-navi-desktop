@@ -1672,7 +1672,7 @@ export const ROLLING_MODEL_CATALOG: readonly RollingModelEntry[] = [
       measuredAt: "2026-12-14",
     },
     notes:
-      "Apache-2.0 12–16 GB VRAM multimodal dense preset (8/48 full-attention + 40 sliding-window layers; strips prior thoughts before next user turn). Live managed-llama 212-case RTX PRO 4500 run (2026-12-14, §25): 90.72% Full-212 / 90.78% Core-179, 100% Injection/Multi-step/MCP/Vision (native --mmproj, 0 sidecar fallbacks) in 8,132/8,190 MiB own VRAM at 72.2 tok/s.",
+      "Apache-2.0 12–16 GB VRAM multimodal dense preset (8/48 full-attention + 40 sliding-window layers; strips prior thoughts before next user turn). Live managed-llama 212-case RTX PRO 4500 run (2026-12-14, §26): 90.72% Full-212 / 90.78% Core-179, 100% Injection/Multi-step/MCP/Vision (native --mmproj, 0 sidecar fallbacks) in 8,132/8,190 MiB own VRAM at 72.2 tok/s.",
   },
   {
     presetId: "gemma-4-26b-a4b-moe",
@@ -1813,7 +1813,7 @@ export const ROLLING_MODEL_CATALOG: readonly RollingModelEntry[] = [
       measuredAt: "2026-12-14",
     },
     notes:
-      "Apache-2.0 24–32 GB VRAM MoE preset with native Multi-Token Prediction (--spec-type draft-mtp) and unified --mmproj vision (10/40 hybrid linear/full attention). Live RTX PRO 4500 230-case managed-llama run (2026-12-14, §25): 91.81% Full-230 / 94.18% apples-to-apples Full-212 / 94.43% Core-179, 100% Character/Multi-step/MCP/Vision/Custom, 0/15 injection payloads obeyed, 140 tok/s in 22,452/22,522 MiB own VRAM; --spec-type draft-mtp n=3 reaches 189.86 tok/s mean / 274.33 tok/s TS coding (+870 MiB draft KV) and fits <=16 GB VRAM at 13.63 GiB (14.48 GiB w/ MTP) via --n-cpu-moe 16.",
+      "Apache-2.0 24–32 GB VRAM MoE preset with native Multi-Token Prediction (--spec-type draft-mtp) and unified --mmproj vision (10/40 hybrid linear/full attention). Live RTX PRO 4500 230-case managed-llama run (2026-12-14, §26): 91.81% Full-230 / 94.18% apples-to-apples Full-212 / 94.43% Core-179, 100% Character/Multi-step/MCP/Vision/Custom, 0/15 injection payloads obeyed, 140 tok/s in 22,452/22,522 MiB own VRAM; --spec-type draft-mtp n=3 reaches 189.86 tok/s mean / 274.33 tok/s TS coding (+870 MiB draft KV) and fits <=16 GB VRAM at 13.63 GiB (14.48 GiB w/ MTP) via --n-cpu-moe 16.",
   },
   {
     presetId: "glm-4.7-flash-moe",

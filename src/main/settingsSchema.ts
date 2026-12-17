@@ -118,9 +118,11 @@ export const SettingsPatchSchema = z
     advancedSettings: z.boolean(),
     windowMode: z.enum(["floating", "solid-docked"]),
     lowPowerStage: z.boolean(),
+    stageFullFrameRate: z.boolean(),
     webcamPresence: z.boolean(),
     hologramMode: z.boolean(),
     windowPerching: z.boolean(),
+    goWhereSheWorks: z.boolean(),
     liveSubtitles: z
       .object({
         enabled: z.boolean(),
@@ -129,6 +131,13 @@ export const SettingsPatchSchema = z
         includeMicInCalls: z.boolean(),
         callsTranslateToEnglish: z.boolean(),
         fadeSeconds: z.number().min(2).max(20),
+      })
+      .partial()
+      .strict(),
+    selfRepair: z
+      .object({
+        enabled: z.boolean(),
+        maxAttempts: z.number().int().min(3).max(20),
       })
       .partial()
       .strict(),
@@ -184,9 +193,12 @@ export const SettingsPatchSchema = z
         pushToTalk: z.string().max(40),
         summonHide: z.string().max(40),
         clickThrough: z.string().max(40),
+        markSelection: z.string().max(40),
+        dismissMarks: z.string().max(40),
       })
       .partial()
       .strict(),
+    theseTwo: z.object({ keepAccessibilityOn: z.boolean() }).partial().strict(),
     character: z
       .object({
         userAddress: z.string().max(40),

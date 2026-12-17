@@ -5,10 +5,12 @@ import type {
   PolicyComposerSnapshot,
   TurnXraySnapshot,
 } from "../../../shared/studioTools.ts";
+import { BRAIN_RETRY_WAITING, CODE_FIX_NOT_SENT } from "../../../shared/repairEvents.ts";
 import type { Wave2Snapshot } from "../../../shared/wave2Control.ts";
 import { WORKBENCH_TABS, type WorkbenchBridge, type WorkbenchTab } from "../../../shared/workbench.ts";
 import { renderMemoryPanel } from "../mission-control/memory.ts";
 import { renderMissionsPanel } from "../mission-control/missions.ts";
+import { renderRepairLog, type RepairLogActions } from "../mission-control/repairs.ts";
 import { renderWorkbenchAudioPanel } from "./audioCalibration.ts";
 import { createWorkbenchAvatarPanel } from "./avatarStudio.ts";
 import { renderWorkbenchPolicyPanel } from "./policyComposer.ts";
@@ -87,6 +89,85 @@ window.workbench.onSelectTab((tab) => {
   void refresh();
 });
 
+// Her repair log changed: only its card is drawn again, so nothing he is doing elsewhere on the
+// page is reset. A change during a read is read once more after it.
+let repairsHost: HTMLElement | null = null;
+let readingRepairs = false;
+let repairsChanged = false;
+
+const RESTART_WAITING = "Building her first. This can take a few minutes.";
+
+/** His answer to a code fix of hers: main's sentence on the status line, then the card read again. */
+function answerCodeFix(
+  send: () => Promise<{ ok: boolean; message: string }>,
+  waiting?: string,
+): void {
+  void (async () => {
+    if (waiting !== undefined) setStatus(waiting);
+    try {
+      setStatus((await send()).message);
+    } catch {
+      setStatus(CODE_FIX_NOT_SENT);
+    }
+    await refreshRepairLog();
+  })();
+}
+
+const mc = window.workbench.missionControl;
+
+/**
+ * The card's Retry (G23): her replies back to her brain's server, then the card read again. Her
+ * code fixes' buttons (part 3), the same way; Not now never leaves the page.
+ */
+const repairActions: RepairLogActions = {
+  onCodeFixApply: (jobId, digest) => answerCodeFix(() => mc.applyCodeFix(jobId, digest)),
+  onCodeFixUndo: (jobId) => answerCodeFix(() => mc.undoCodeFix(jobId)),
+  onCodeFixDiscard: (jobId) => answerCodeFix(() => mc.discardCodeFix(jobId)),
+  onCodeFixStop: (jobId) => answerCodeFix(() => mc.stopCodeFix(jobId)),
+  onCodeFixTryAgain: (jobId) => answerCodeFix(() => mc.tryCodeFixAgain(jobId)),
+  onCodeFixRestart: () => answerCodeFix(() => mc.restartAfterCodeFix(), RESTART_WAITING),
+  onRetryBrainServer: (): void => {
+    void (async () => {
+      // Until main answers, which it does by its deadline: still asking, then what came of it.
+      setStatus(BRAIN_RETRY_WAITING);
+      try {
+        const res = await window.workbench.missionControl.retryBrainServer();
+        setStatus(res.message);
+      } catch {
+        setStatus("Her brain's server couldn't be tried again just now. Try again.");
+      }
+      await refreshRepairLog();
+    })();
+  },
+};
+
+async function refreshRepairLog(): Promise<void> {
+  if (readingRepairs || refreshBtn.disabled) {
+    repairsChanged = true;
+    return;
+  }
+  readingRepairs = true;
+  try {
+    const mc = await window.workbench.missionControl.getSnapshot();
+    const { repairs } = mc as MissionControlM4Snapshot;
+    if (lastMc) lastMc = { ...lastMc, repairs };
+    if (repairsHost) renderRepairLog(repairsHost, repairs, repairActions);
+  } catch {
+    // The next change, or Refresh, reads it again.
+  } finally {
+    readingRepairs = false;
+    afterRepairRead();
+  }
+}
+
+function afterRepairRead(): void {
+  if (!repairsChanged) return;
+  repairsChanged = false;
+  void refreshRepairLog();
+}
+
+window.workbench.onRepairsChanged(() => void refreshRepairLog());
+
 function renderAll(): void {
   if (!lastMc || !lastPolicy || !lastXray || !lastAvatar || !lastWave2) return;
 
@@ -115,6 +196,9 @@ function renderAll(): void {
       workflows: lastMc.workflows,
     },
   );
+  repairsHost = document.createElement("div");
+  panelMap.missions.appendChild(repairsHost);
+  renderRepairLog(repairsHost, lastMc.repairs, repairActions);
 
   renderMemoryPanel(panelMap.memory, lastMc.memories, lastMc.episodes, lastMc.thresholds, {
     onUpsertMemory: async (input) => {
@@ -202,6 +286,7 @@ async function refresh(): Promise<void> {
     setStatus(error instanceof Error ? error.message : String(error));
   } finally {
     refreshBtn.disabled = false;
+    afterRepairRead();
   }
 }
 

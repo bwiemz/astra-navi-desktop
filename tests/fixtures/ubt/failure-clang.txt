@@ -1,0 +1,8 @@
+Log started at 11/20/2026 22:50:10 (2026-11-21T03:50:10Z)
+Command line: /opt/UnrealEngine/Engine/Binaries/DotNET/UnrealBuildTool/UnrealBuildTool.dll OrbitEditor Linux Development "-Project=/home/user/Documents/Unreal Projects/Orbit/Orbit.uproject" -WaitMutex
+Building UnrealEditor - OrbitEditor - Linux - Development
+[1/2] Compile [x64] Foo.cpp
+/home/user/Documents/Unreal Projects/Orbit/Source/Orbit/Foo.cpp:12:5: error: use of undeclared identifier 'Bar'
+1 error generated.
+Result: Failed (OtherCompilationError)
+Total execution time: 9.02 seconds

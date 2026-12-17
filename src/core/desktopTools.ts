@@ -54,6 +54,13 @@ import { ShipEars, SHIP_EARS_RATE, trimSilence } from "./shipEars.ts";
 import type { Sight } from "./sight.ts";
 import { describeSomMarks } from "./som.ts";
 import { describeTimeline, type ScreenWatch } from "./watch.ts";
+import {
+  mayHaveMoved,
+  ownWindowRects,
+  presenceWindowExcluded,
+  windowRectOf,
+} from "./workPresenceHost.ts";
+import type { WorkTargetKind, WorkTargetOutcome } from "../shared/workPresence.ts";
 
 /**
  * What she is told when a helper model is not on this computer and its download has not been
@@ -180,6 +187,21 @@ export function createDesktopTools(
   services: DesktopServices,
 ): ChatSessionModelFunctions {
   const { sight, scriptDir, adapter, antiCheatGuard } = services;
+  /** Tells the desktop app which window she is about to act on (geometry only). */
+  const showAt = async (
+    kind: WorkTargetKind,
+    target: WindowDetail,
+  ): Promise<WorkTargetOutcome | null> => {
+    const signal = host.signal();
+    return (
+      (await host.presence?.target(
+        { kind, windowRect: windowRectOf(target) },
+        signal ? { signal } : {},
+      )) ?? null
+    );
+  };
+  /** After a presence wait: Stop was pressed meanwhile, so nothing more is done. */
+  const stopped = (): boolean => host.signal()?.aborted === true;
   const assertDesktopAntiCheat = (
     action: string,
     target?: { app?: string; title?: string } | null,
@@ -363,11 +385,18 @@ export function createDesktopTools(
                         // helper's.
                         forgetListed();
                         let somSeen;
+                        const looked = await showAt("look", chosen);
+                        if (stopped()) return "Nothing was looked at: stopped.";
+                        // She may have stepped aside: the mask is where she is now.
+                        const herNow = mayHaveMoved(looked)
+                          ? await getLayout().catch(() => layout)
+                          : layout;
                         try {
                           somSeen = await sight.lookAtWindowWithSom({
                             window: chosen,
                             desktop: { width: layout.width, height: layout.height },
                             controls,
+                            excludeRects: ownWindowRects(herNow.windows, ownApps, chosen),
                             ...(input.question ? { question: input.question } : {}),
                             signal: host.signal(),
                           });
@@ -661,6 +690,22 @@ export function createDesktopTools(
           }
           const activeWindow = windows.find((window) => window.active) ?? null;
           assertDesktopAntiCheat(`window:${input.action}`, target, activeWindow);
+          const ownApps = services.ownApps ?? ["ai-chan-desktop"];
+          const excluded = presenceWindowExcluded(
+            target,
+            ownApps,
+            services.exclusionPolicy ?? null,
+          );
+          // Never toward a private, banking, excluded or her own window, and no layout query
+          // when nothing could move her.
+          if (host.presence?.canShow() && !excluded) {
+            // The plain window list carries no geometry; the layout does.
+            const placed = (await getLayout().catch(() => null))?.windows.find(
+              (window) => window.id === target.id,
+            );
+            if (placed) await showAt("window", placed);
+            if (stopped()) return "Nothing was done to that window: stopped.";
+          }
           const done = adapter
             ? await adapter.windowManager.act(target.id, input.action)
             : antiCheatGuard

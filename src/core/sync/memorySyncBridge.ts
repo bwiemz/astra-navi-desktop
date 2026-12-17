@@ -1988,6 +1988,10 @@ export class MemorySyncBridge {
     }
     if (isUntrustedOrLocalOnlyMemory(memory)) return "withheld";
     if (this.exclusionPolicy?.isMemoryExcluded(memory)) return "withheld";
+    // The old version an edit keeps is this device's undo history: sent under a fresh id, it
+    // would bring back to a peer the very words that peer may have forgotten.
+    if (memory.setAside?.by === "owner_edit") return "withheld";
+    if (memory.heldForReview === true) return "withheld"; // a guess waiting on his review list
 
     currentIds.add(memory.id);
     const payload = {

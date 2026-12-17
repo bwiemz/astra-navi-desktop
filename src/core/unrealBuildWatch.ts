@@ -46,7 +46,7 @@ export const MAX_UNREAL_LOG_TAIL_BYTES = 2 * 1024 * 1024;
  * Reads at most the trailing `maxBytes` (default 2 MiB) of a UE5 build log so multi-hundred-MB
  * `Saved/Logs/*.log` files never spike memory. When seeking mid-file, skips any partial first line.
  */
-async function readLogTail(
+export async function readLogTail(
   filePath: string,
   maxBytes = MAX_UNREAL_LOG_TAIL_BYTES,
 ): Promise<string> {
@@ -913,7 +913,12 @@ export class UnrealBuildWatcher {
     this.pollTimer.unref();
   }
 
-  /** Inspects `Saved/Logs/` immediately for any newly completed red/green build runs. */
+  /**
+   * Inspects `Saved/Logs/` immediately for any newly completed red/green build runs. Asked while
+   * a check is under way, it has that check look again and waits for it: the builds are delivered
+   * once through `onBuildDetected`, both calls return what that check found, and when it
+   * settles every build written before it was asked has been delivered.
+   */
   async checkNow(): Promise<UnrealWatchedBuildEvent[]> {
     if (!this.running) return [];
     if (this.checking && this.activeCheck) {

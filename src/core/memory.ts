@@ -23,6 +23,12 @@ import {
   readFileNoFollow,
   UnsealedFileRefusedError,
 } from "./encryptedStore.ts";
+import {
+  addressTermsFor,
+  provenanceMark,
+  RELATED_SHARE,
+  sharedWordShare,
+} from "./memoryProvenance.ts";
 import { searchableText, tokenize } from "./memoryText.ts";
 import type { ExclusionPolicy } from "./exclusionPolicy.ts";
 import {
@@ -166,6 +172,7 @@ export const SET_ASIDE_REASONS = [
   "replaced_by_owner",
   "owner_kept_other",
   "actr_decay",
+  "edited",
 ] as const;
 export type SetAsideReason = (typeof SET_ASIDE_REASONS)[number];
 
@@ -190,13 +197,22 @@ function setAsideExpired(memory: Memory, now: Date): boolean {
 
 /** What setting a note aside records (see `MemoryStore.invalidateFact`). */
 export interface SetAsideInput {
-  by: "dreaming" | "review";
+  by: "dreaming" | "review" | "conversation" | "owner_edit";
   how: SetAsideReason;
   /** The note that took its place. */
   causeId: string;
   /** For a merge: what the surviving note took over from this one, given back on restore. */
   gaveCause?: { hits: number; tags: string[] };
 }
+
+/** What `MemoryStore.correct` did, or why it did nothing. */
+export type CorrectionResult =
+  | { outcome: "replaced"; memory: Memory; replacedId: string }
+  | { outcome: "held"; memory: Memory; keptId: string }
+  | {
+      outcome: "refused";
+      reason: "unknown" | "owner_rule" | "untrusted" | "unrelated" | "same";
+    };
 
 /** How the owner settled a flagged note (see `MemoryStore.resolveReview`). */
 export type ReviewDecision =
@@ -312,7 +328,7 @@ const MemorySchema = z.object({
   // imported id, a `url:` tag can be long): the notes file must still load after any pass.
   setAside: z
     .object({
-      by: z.enum(["dreaming", "review"]),
+      by: z.enum(["dreaming", "review", "conversation", "owner_edit"]),
       how: z.enum(SET_ASIDE_REASONS),
       causeId: z.string(),
       at: z.string(),
@@ -323,6 +339,11 @@ const MemorySchema = z.object({
       gaveCause: z.object({ hits: z.number(), tags: z.array(z.string()) }).optional(),
     })
     .optional(),
+  /**
+   * True for a guess saved while it contradicts something the owner told her: invisible to her
+   * (instructions, recall, auto-surfacing) until he settles it through the review list.
+   */
+  heldForReview: z.boolean().optional(),
   /** ISO timestamp of the last proactive surfacing of this memory (enforces 7-day cooldown, `S-5`). */
   proactiveSurfacedAt: z.string().optional(),
 });
@@ -580,6 +601,16 @@ export function isUntrustedOrLocalOnlyMemory(
   );
 }
 
+/** True for a guess held back until the owner settles it against something he told her. */
+export function isHeldForReview(m: Memory): boolean {
+  return m.heldForReview === true;
+}
+
+/** True for a note resting on his own word or pinned by him: a guess may not overwrite it. */
+export function isProtectedNote(m: Memory): boolean {
+  return m.pinned === true || inferProvenanceClass(m) === "owner_direct";
+}
+
 /** True when a memory is active (not invalidated, not quarantined, not untrusted/local-only, and not outside_tainted). */
 export function isActiveMemory(memory: Memory): boolean {
   if (memory.validUntil !== undefined && memory.validUntil !== null) return false;
@@ -799,6 +830,8 @@ export interface SaveInput {
   pinned?: boolean;
   source?: MemorySource;
   provenanceClass?: ProvenanceClass;
+  /** Saved held: invisible to her until the owner settles it (see `holdConflictingGuess`). */
+  heldForReview?: boolean;
   reason?: string;
   sourceExcerpt?: string;
   subject?: string;
@@ -965,6 +998,13 @@ interface LeftoverImport {
   /** How many of them share an id with an existing note (that note is kept as it is). */
   conflicting: number;
   rules: OwnerRule[];
+  edges: BiTemporalEdge[];
+}
+
+/** A set-aside note made current again in memory, with the rows its store copy still needs. */
+interface ReopenedNote {
+  memory: Memory;
+  cause: Memory | undefined;
   edges: BiTemporalEdge[];
 }
 
@@ -1610,7 +1650,11 @@ export class MemoryStore {
     );
   }
 
-  private deleteFactFromStore(ids: readonly string[]): void {
+  /** `reopened`: notes brought back by the same step, written in the deletion's transaction. */
+  private deleteFactFromStore(
+    ids: readonly string[],
+    reopened: readonly ReopenedNote[] = [],
+  ): void {
     if (ids.length === 0) return;
     const db = this.db && this.db.isOpen ? this.db : null;
     if (!db) return;
@@ -1619,7 +1663,9 @@ export class MemoryStore {
     const hasWords = db.hasTable("memory_words");
     const hasTrigrams = db.hasTable("memory_trigrams");
     const hasVectors = db.hasTable("memory_vectors");
+    const graph = reopened.length > 0 ? this.graphDb() : null;
     db.together(() => {
+      if (graph) for (const note of reopened) this.writeReopened(graph, note);
       for (const id of ids) {
         if (hasFacts) db.run("DELETE FROM memory_facts WHERE id = ?", id);
         if (hasEdges) db.run("DELETE FROM memory_edges WHERE fact_id = ?", id);
@@ -1932,6 +1978,25 @@ export class MemoryStore {
           ? tags.filter((t) => t !== "learned")
           : tags;
       existing.tags = [...new Set([...existing.tags, ...nextTags])];
+      // His own words matching her guess make it his: held or not, it becomes a note he told
+      // her (a held one is also released and its question settled).
+      if (
+        existingProv === "agent_inferred" &&
+        input.heldForReview !== true &&
+        provenanceClass === "owner_direct"
+      ) {
+        existing.provenanceClass = "owner_direct";
+        existing.source = "explicit";
+        existing.tags = existing.tags.filter((t) => t !== "learned");
+        if (input.reason) existing.reason = oneLine(input.reason).slice(0, 240);
+        else delete existing.reason;
+        if (existing.heldForReview === true) {
+          delete existing.heldForReview;
+          if (existing.reviewNeeded?.code === "inferred_vs_owner") {
+            this.clearReviewBetween(existing.id, [...existing.reviewNeeded.conflictsWith]);
+          }
+        }
+      }
       if (input.points && input.points.length > 0 && existing.points.length === 0) {
         existing.points = input.points.map((p) => oneLine(p).slice(0, MAX_POINT_CHARS)).filter(Boolean).slice(0, MAX_POINTS);
       }
@@ -1981,6 +2046,7 @@ export class MemoryStore {
       invalidatedByEpisodeId: input.invalidatedByEpisodeId ?? null,
       ...(input.sourceTurnId !== undefined ? { sourceTurnId: input.sourceTurnId } : {}),
       ...(input.pinned !== undefined ? { pinned: input.pinned } : {}),
+      ...(input.heldForReview === true ? { heldForReview: true } : {}),
       ...(input.source ? { source: input.source } : {}),
       ...(cleanReason ? { reason: cleanReason } : {}),
       ...(cleanExcerpt ? { sourceExcerpt: cleanExcerpt } : {}),
@@ -2454,6 +2520,8 @@ export class MemoryStore {
     memory.validUntil = at;
     memory.invalidatedByEpisodeId = options.episodeId ?? null;
     memory.updatedAt = at;
+    // A closed note is not waiting on him; if it comes back it must not come back hidden.
+    delete memory.heldForReview;
 
     const touchedEdges: BiTemporalEdge[] = [];
     for (const edge of this.edges) {
@@ -2490,6 +2558,8 @@ export class MemoryStore {
       });
       db.settle();
     }
+    // Closing this note may leave a held guess with nothing it is waiting on.
+    await this.releaseOrphanedHolds();
     await this.persist();
     return true;
   }
@@ -2729,6 +2799,13 @@ export class MemoryStore {
     const memory = this.memories.find((m) => m.id === id);
     if (!memory?.reviewNeeded) return { resolved: false, setAside: [] };
     const partners = [...memory.reviewNeeded.conflictsWith];
+    // The question "a newer guess disagrees with what you said": whichever note he keeps is his.
+    const aboutAGuess =
+      memory.reviewNeeded.code === "inferred_vs_owner" ||
+      [memory.id, ...partners].some((pid) => {
+        const note = this.memories.find((m) => m.id === pid);
+        return note !== undefined && isHeldForReview(note);
+      });
     if (decision.choice === "edit") {
       // The same words again would settle nothing: the next pass would ask the same question.
       if (oneLine(decision.text) === memory.text) {
@@ -2738,9 +2815,12 @@ export class MemoryStore {
       }
       // Editing releases the note's marks and dismissals (see `update`).
       const updated = await this.update(id, decision.text, { ownerConfirmed: true });
+      await this.releaseOrphanedHolds();
       return { resolved: updated !== null, setAside: [] };
     }
     this.clearReviewBetween(id, partners);
+    // Whatever stays active is no longer held back: he has seen it and decided.
+    delete memory.heldForReview;
     const setAside: string[] = [];
     if (decision.choice === "both") {
       const dismiss = (note: Memory, other: string): void => {
@@ -2751,9 +2831,13 @@ export class MemoryStore {
         if (!partner) continue;
         dismiss(memory, partnerId);
         dismiss(partner, id);
+        delete partner.heldForReview;
       }
       await this.persist();
     } else {
+      // Kept over his word, her guess is his word now: the cap on what she picked up herself,
+      // and with it the forget that takes his set-aside note along, can no longer remove it.
+      if (aboutAGuess) this.adoptAsHis(memory);
       await this.persist();
       const at = new Date().toISOString();
       for (const partnerId of partners) {
@@ -2768,7 +2852,115 @@ export class MemoryStore {
         }
       }
     }
+    await this.releaseOrphanedHolds();
     return { resolved: true, setAside };
+  }
+
+  /** A guess of hers that he chose on the review list becomes a note he told her. */
+  private adoptAsHis(memory: Memory): void {
+    if (inferProvenanceClass(memory) !== "agent_inferred") return;
+    memory.provenanceClass = "owner_direct";
+    memory.source = "explicit";
+    memory.tags = memory.tags.filter((t) => t !== "learned");
+    memory.reason = "You chose this on your review list.";
+    this.syncSingleMemory(memory);
+  }
+
+  /**
+   * The active note he told her (or pinned) that holds the slot `subject` + `field`, if any.
+   * Gathered notes, closed notes, held notes and the like are ignored. A namespace left out, on
+   * either side, matches any: a guess with none is checked against his notes in every namespace.
+   */
+  protectedSlotHolder(subject: string, field: string, namespace?: string): Memory | undefined {
+    const wantSubject = normalizeEntity(subject);
+    const wantField = normalizeField(field);
+    if (!wantSubject || !wantField) return undefined;
+    return this.memories.find(
+      (m) =>
+        isActiveMemory(m) &&
+        !isHeldForReview(m) &&
+        isProtectedNote(m) &&
+        (namespace === undefined || m.namespace === undefined || m.namespace === namespace) &&
+        m.subject === wantSubject &&
+        m.field === wantField,
+    );
+  }
+
+  /**
+   * Saves a guess that contradicts a note he told her, held: she cannot see it until he settles
+   * it. Both notes are put on the review list (`inferred_vs_owner`). The told note is untouched.
+   */
+  async holdConflictingGuess(input: SaveInput, conflictsWithId: string): Promise<Memory> {
+    // Between the save and the review marks the new note is held with no partner on file; a
+    // sweep of orphaned holds must not read that gap as "nothing left to wait for".
+    this.holdsInFlight += 1;
+    try {
+      const { memory, merged } = await this.save({ ...input, heldForReview: true });
+      if (merged && !isHeldForReview(memory)) {
+        // The guess matched a note already on file. His own (or a pinned) note is left as it
+        // is, neither held nor flagged; the caller can tell by the note it gets back.
+        if (isProtectedNote(memory)) return memory;
+        const stored = this.memories.find((m) => m.id === memory.id);
+        if (stored) {
+          stored.heldForReview = true;
+          await this.persist();
+        }
+      }
+      await this.flagForReview([conflictsWithId, memory.id], "inferred_vs_owner");
+      return this.memories.find((m) => m.id === memory.id) ?? memory;
+    } finally {
+      this.holdsInFlight -= 1;
+    }
+  }
+
+  /**
+   * Corrects a note: the old one is closed onto the set-aside list (restorable for
+   * `SET_ASIDE_KEEP_DAYS`) and the new text takes its place. When the old note rests on his word
+   * and the new one is only a guess, the guess is saved held instead and the old note stays.
+   */
+  async correct(
+    oldId: string,
+    input: SaveInput,
+    options: { relatedByMeaning?: boolean; addressTerms?: readonly string[] } = {},
+  ): Promise<CorrectionResult> {
+    this.assertWritable();
+    if (this.rules.some((r) => r.id === oldId)) return { outcome: "refused", reason: "owner_rule" };
+    const old = this.memories.find((m) => m.id === oldId);
+    if (!old || (old.validUntil ?? null) !== null || isHeldForReview(old)) {
+      return { outcome: "refused", reason: "unknown" };
+    }
+    if (isUntrustedOrLocalOnlyMemory(old)) return { outcome: "refused", reason: "untrusted" };
+    if (old.kind !== input.kind) return { outcome: "refused", reason: "unrelated" };
+    if (input.namespace !== undefined && input.namespace !== old.namespace) {
+      return { outcome: "refused", reason: "unrelated" };
+    }
+    if (normalize(oneLine(input.text)) === normalize(old.text)) {
+      return { outcome: "refused", reason: "same" };
+    }
+    const addressTerms = options.addressTerms ?? addressTermsFor("Captain");
+    const related =
+      options.relatedByMeaning === true ||
+      sharedWordShare(old.text, input.text, addressTerms) >= RELATED_SHARE;
+    if (!related) return { outcome: "refused", reason: "unrelated" };
+
+    const inputIsTold = resolveIncomingProvenance(input) === "owner_direct";
+    if (isProtectedNote(old) && !inputIsTold) {
+      const held = await this.holdConflictingGuess(
+        { ...input, namespace: input.namespace ?? old.namespace },
+        oldId,
+      );
+      // A guess that merged into a note of his own is not held: that note already says it.
+      if (!isHeldForReview(held)) return { outcome: "refused", reason: "same" };
+      return { outcome: "held", memory: held, keptId: oldId };
+    }
+    const { memory } = await this.save({ ...input, namespace: input.namespace ?? old.namespace });
+    if (memory.id === oldId) return { outcome: "refused", reason: "same" };
+    const how: SetAsideReason = inputIsTold ? "replaced_by_owner" : "superseded";
+    await this.invalidateFact(oldId, {
+      ownerConfirmed: true,
+      setAside: { by: "conversation", how, causeId: memory.id },
+    });
+    return { outcome: "replaced", memory, replacedId: oldId };
   }
 
   /** Takes `id` and `partners` off each other's review marks; a mark left empty goes. */
@@ -2790,12 +2982,19 @@ export class MemoryStore {
 
   /**
    * A note whose words changed is a new statement: its marks and the owner's "keep both" with
-   * other notes no longer apply, on either side, and the next pass looks at it afresh.
+   * other notes no longer apply, on either side, and the next pass looks at it afresh. A guess
+   * held against it stays held and flagged against it: he settles that against his new words.
    */
   private releaseReviewState(id: string): void {
     const memory = this.memories.find((m) => m.id === id);
     if (!memory) return;
-    if (memory.reviewNeeded) this.clearReviewBetween(id, memory.reviewNeeded.conflictsWith);
+    if (memory.reviewNeeded) {
+      const released = memory.reviewNeeded.conflictsWith.filter((other) => {
+        const partner = this.memories.find((m) => m.id === other);
+        return partner === undefined || !isHeldForReview(partner);
+      });
+      this.clearReviewBetween(id, released);
+    }
     delete memory.reviewDismissed;
     for (const other of this.memories) {
       if (!other.reviewDismissed?.includes(id)) continue;
@@ -2857,12 +3056,26 @@ export class MemoryStore {
     now: Date = new Date(),
   ): Promise<{ restored: boolean; causeId: string | null }> {
     this.assertWritable();
+    const reopened = this.reopenSetAside(id, now);
+    if (!reopened) return { restored: false, causeId: null };
+    const db = this.graphDb();
+    if (db) {
+      db.together(() => this.writeReopened(db, reopened));
+      db.settle();
+    }
+    await this.persist();
+    return { restored: true, causeId: reopened.cause?.id ?? null };
+  }
+
+  /**
+   * `restoreSetAside` in memory only, with no wait: the caller writes the store rows (with
+   * `writeReopened`) and the file. Null when the note is not set aside or its time is over.
+   */
+  private reopenSetAside(id: string, now: Date): ReopenedNote | null {
     const memory = this.memories.find((m) => m.id === id);
     const record = memory?.setAside;
-    if (!memory || !record || (memory.validUntil ?? null) === null) {
-      return { restored: false, causeId: null };
-    }
-    if (setAsideExpired(memory, now)) return { restored: false, causeId: null };
+    if (!memory || !record || (memory.validUntil ?? null) === null) return null;
+    if (setAsideExpired(memory, now)) return null;
     memory.validUntil = null;
     memory.invalidatedByEpisodeId = record.priorInvalidatedByEpisodeId;
     memory.updatedAt = record.priorUpdatedAt;
@@ -2896,20 +3109,16 @@ export class MemoryStore {
         ...new Set([...(memory.reviewDismissed ?? []), ACTR_RESTORED_SENTINEL]),
       ].slice(-64);
     }
+    return { memory, cause, edges: touchedEdges };
+  }
 
-    const db = this.graphDb();
-    if (db) {
-      const hasWords = db.hasTable("memory_words");
-      const hasTrigrams = db.hasTable("memory_trigrams");
-      db.together(() => {
-        this.upsertFactRow(db, memory, hasWords, hasTrigrams);
-        if (cause) this.upsertFactRow(db, cause, hasWords, hasTrigrams);
-        for (const edge of touchedEdges) this.upsertEdgeRow(db, edge);
-      });
-      db.settle();
-    }
-    await this.persist();
-    return { restored: true, causeId: cause?.id ?? null };
+  /** The store rows of a reopened note; inside the caller's transaction. */
+  private writeReopened(db: HerStore, reopened: ReopenedNote): void {
+    const hasWords = db.hasTable("memory_words");
+    const hasTrigrams = db.hasTable("memory_trigrams");
+    this.upsertFactRow(db, reopened.memory, hasWords, hasTrigrams);
+    if (reopened.cause) this.upsertFactRow(db, reopened.cause, hasWords, hasTrigrams);
+    for (const edge of reopened.edges) this.upsertEdgeRow(db, edge);
   }
 
   /**
@@ -3411,7 +3620,15 @@ export class MemoryStore {
         "Blocked updating memory to match ExclusionPolicy.",
       );
     }
-    if (trimmed !== memory.text) this.releaseReviewState(id);
+    if (trimmed !== memory.text) {
+      // Kept as it was, closed, so an edit can be taken back. Inserted directly: `save` would
+      // merge this copy (same words as the note) straight back into the note being edited.
+      const copyId = this.insertEditCopy(memory);
+      await this.invalidateFact(copyId, {
+        setAside: { by: "owner_edit", how: "edited", causeId: id },
+      });
+      this.releaseReviewState(id);
+    }
     memory.text = trimmed;
     if (options.kind) memory.kind = options.kind;
     if (options.points) {
@@ -3419,6 +3636,8 @@ export class MemoryStore {
     }
     memory.source = "user-edited";
     memory.provenanceClass = "owner_direct";
+    // He has decided what this note says; it is no longer held back.
+    delete memory.heldForReview;
     if (options.reason !== undefined) {
       memory.reason = nextReason;
     } else if (!memory.reason) {
@@ -3426,8 +3645,129 @@ export class MemoryStore {
     }
     memory.updatedAt = new Date().toISOString();
     this.syncSingleMemory(memory);
+    // Editing a note he told her can leave a held guess with no note to wait on.
+    await this.releaseOrphanedHolds();
     await this.persist();
     return memory;
+  }
+
+  /** Number of `holdConflictingGuess` calls between saving the guess and marking the review. */
+  private holdsInFlight = 0;
+
+  /**
+   * Adds a copy of `memory` as it stands, under a fresh id, and returns that id. The copy keeps
+   * the note's kind, provenance, tags, namespace, pinned state and dates; it carries none of the
+   * note's review or set-aside state. The caller closes it.
+   */
+  private insertEditCopy(memory: Memory): string {
+    const copy: Memory = {
+      ...structuredClone(memory),
+      id: randomBytes(4).toString("hex"),
+      validUntil: null,
+      invalidatedByEpisodeId: null,
+    };
+    delete copy.reviewNeeded;
+    delete copy.reviewDismissed;
+    delete copy.setAside;
+    delete copy.heldForReview;
+    this.memories.push(copy);
+    this.syncSingleMemory(copy);
+    return copy.id;
+  }
+
+  /**
+   * `ids` and every note, active or closed, that was set aside because of one of them (its
+   * `setAside.causeId`), and so on until nothing new is added.
+   */
+  private withSetAsideHistory(ids: readonly string[]): Set<string> {
+    const all = new Set(ids);
+    let grew = true;
+    while (grew) {
+      grew = false;
+      for (const m of this.memories) {
+        if (all.has(m.id) || m.setAside === undefined || !all.has(m.setAside.causeId)) continue;
+        all.add(m.id);
+        grew = true;
+      }
+    }
+    return all;
+  }
+
+  /**
+   * A held guess waits on the notes it contradicts. A note of his that was closed and replaced
+   * (corrected, merged by dreaming) hands the guess on to its replacement: he still settles it,
+   * now against his current word. When none of them is left (forgotten, or closed with nothing
+   * active in its place), the guess comes back into view; it stays what it was, her reading.
+   */
+  private async releaseOrphanedHolds(): Promise<void> {
+    if (this.holdsInFlight > 0) return;
+    let changed = false;
+    for (const m of this.memories) {
+      if (m.heldForReview !== true) continue;
+      const partners = m.reviewNeeded?.conflictsWith ?? [];
+      let standing = false;
+      for (const pid of partners) {
+        const now = this.standingVersionOf(pid);
+        if (!now || now.id === m.id) continue;
+        standing = true;
+        if (now.id !== pid) {
+          this.repointHold(m, pid, now.id);
+          changed = true;
+        }
+      }
+      if (standing) continue;
+      delete m.heldForReview;
+      delete m.reviewNeeded;
+      this.syncSingleMemory(m);
+      changed = true;
+    }
+    if (changed) await this.persist();
+  }
+
+  /**
+   * The note that stands for `id` now: the note itself while it is current, else the note that
+   * replaced it (its `setAside.causeId`), followed along until a current one that is not itself
+   * held. Undefined when the trail ends at a forgotten note or one closed with no replacement.
+   */
+  private standingVersionOf(id: string): Memory | undefined {
+    const seen = new Set<string>();
+    let note = this.memories.find((m) => m.id === id);
+    if (note && (note.validUntil ?? null) === null) return note;
+    while (note && !seen.has(note.id)) {
+      seen.add(note.id);
+      const causeId = note.setAside?.causeId;
+      note = causeId === undefined ? undefined : this.memories.find((m) => m.id === causeId);
+      if (note && (note.validUntil ?? null) === null) {
+        return isHeldForReview(note) ? undefined : note;
+      }
+    }
+    return undefined;
+  }
+
+  /** Moves a held guess's review link, on both sides, from a closed note to its replacement. */
+  private repointHold(guess: Memory, fromId: string, toId: string): void {
+    if (guess.reviewNeeded) {
+      const moved = guess.reviewNeeded.conflictsWith.map((id) => (id === fromId ? toId : id));
+      guess.reviewNeeded = { ...guess.reviewNeeded, conflictsWith: [...new Set(moved)] };
+    }
+    const from = this.memories.find((m) => m.id === fromId);
+    if (from?.reviewNeeded) {
+      const rest = from.reviewNeeded.conflictsWith.filter((id) => id !== guess.id);
+      if (rest.length === 0) delete from.reviewNeeded;
+      else from.reviewNeeded = { ...from.reviewNeeded, conflictsWith: rest };
+      this.syncSingleMemory(from);
+    }
+    const to = this.memories.find((m) => m.id === toId);
+    if (to) {
+      const prior = to.reviewNeeded;
+      to.reviewNeeded = {
+        code: prior?.code ?? "inferred_vs_owner",
+        conflictsWith: [...new Set([...(prior?.conflictsWith ?? []), guess.id])].slice(0, 16),
+        flaggedAt: prior?.flaggedAt ?? new Date().toISOString(),
+      };
+      this.syncSingleMemory(to);
+    }
+    this.syncSingleMemory(guess);
   }
 
   /** Marks or unmarks a stored note as pinned without rewriting its creation time. */
@@ -3456,12 +3796,14 @@ export class MemoryStore {
         "Owner Rules cannot be forgotten via memory tools.",
       );
     }
-    const before = this.memories.length;
-    this.memories = this.memories.filter((m) => m.id !== id);
-    this.edges = this.edges.filter((e) => e.factId !== id);
-    if (this.memories.length === before) return false;
-    this.deleteFactFromStore([id]);
-    this.dropFromReviews([id]);
+    if (!this.memories.some((m) => m.id === id)) return false;
+    const drop = this.withSetAsideHistory([id]);
+    const dropped = [...drop];
+    this.memories = this.memories.filter((m) => !drop.has(m.id));
+    this.edges = this.edges.filter((e) => e.factId === null || !drop.has(e.factId));
+    this.deleteFactFromStore(dropped);
+    this.dropFromReviews(dropped);
+    await this.releaseOrphanedHolds();
     await this.persist();
     await this.purgeBackups();
     return true;
@@ -3478,14 +3820,16 @@ export class MemoryStore {
         );
       }
     }
-    const drop = new Set(ids);
+    const drop = this.withSetAsideHistory(ids);
     const before = this.memories.length;
     this.memories = this.memories.filter((m) => !drop.has(m.id));
     this.edges = this.edges.filter((e) => e.factId === null || !drop.has(e.factId));
     const removed = before - this.memories.length;
     if (removed > 0) {
-      this.deleteFactFromStore(ids);
-      this.dropFromReviews(ids);
+      const dropped = [...drop];
+      this.deleteFactFromStore(dropped);
+      this.dropFromReviews(dropped);
+      await this.releaseOrphanedHolds();
       await this.persist();
       await this.purgeBackups();
     }
@@ -3623,25 +3967,58 @@ export class MemoryStore {
     this.assertWritable();
     const cutoff = Date.parse(sinceIso);
     if (!Number.isFinite(cutoff)) return [];
-    const removedIds: string[] = [];
-    const kept: Memory[] = [];
-    for (const mem of this.memories) {
-      const createdMs = Date.parse(mem.createdAt);
-      if (Number.isFinite(createdMs) && createdMs >= cutoff) {
-        removedIds.push(mem.id);
-      } else {
-        kept.push(mem);
-      }
-    }
+    const removedIds = this.memories
+      .filter((mem) => {
+        const createdMs = Date.parse(mem.createdAt);
+        return Number.isFinite(createdMs) && createdMs >= cutoff;
+      })
+      .map((mem) => mem.id);
     if (removedIds.length === 0) return [];
     const drop = new Set(removedIds);
-    this.memories = kept;
+    // The restore and the drop happen together, with no wait between them: a save or a forget
+    // made meanwhile is neither lost nor undone, and no write has both notes standing.
+    const reopened = this.restoreSetAsideBy(drop, cutoff);
+    this.memories = this.memories.filter((m) => !drop.has(m.id));
     this.edges = this.edges.filter((e) => e.factId === null || !drop.has(e.factId));
-    this.deleteFactFromStore(removedIds);
+    this.deleteFactFromStore(removedIds, reopened);
     this.dropFromReviews(removedIds);
+    await this.releaseOrphanedHolds();
     await this.persist();
     await this.purgeBackups();
     return removedIds;
+  }
+
+  /**
+   * Before notes made since `cutoff` are taken back: every note that one of them set aside since
+   * then (a correction made in that turn: `setAside.by` "conversation") comes back as it was, and
+   * a guess held against the note being taken back waits on the restored note again. An edit's
+   * kept old version (`owner_edit`) is not brought back: it is history, not a replaced note.
+   * In memory only; returns what came back, for the caller to write with the drop.
+   */
+  private restoreSetAsideBy(drop: ReadonlySet<string>, cutoff: number): ReopenedNote[] {
+    const reopened: ReopenedNote[] = [];
+    const now = new Date();
+    for (const note of [...this.memories]) {
+      const aside = note.setAside;
+      if (!aside || aside.by === "owner_edit" || drop.has(note.id) || !drop.has(aside.causeId)) {
+        continue;
+      }
+      const at = Date.parse(aside.at);
+      if (!Number.isFinite(at) || at < cutoff) continue;
+      const back = this.reopenSetAside(note.id, now);
+      if (!back) continue;
+      reopened.push(back);
+      for (const guess of this.memories) {
+        if (
+          guess.heldForReview === true &&
+          !drop.has(guess.id) &&
+          guess.reviewNeeded?.conflictsWith.includes(aside.causeId) === true
+        ) {
+          this.repointHold(guess, aside.causeId, note.id);
+        }
+      }
+    }
+    return reopened;
   }
 
   /** Search by shared words over active trusted memories only. */
@@ -3656,10 +4033,12 @@ export class MemoryStore {
     const queryTokens = meaningfulTokens(query);
     if (queryTokens.length === 0) return [];
 
-    const docs = this.scoped(namespace).map((memory) => ({
-      memory,
-      tokens: tokenize(searchableText(memory)),
-    }));
+    const docs = this.scoped(namespace)
+      .filter((memory) => !isHeldForReview(memory))
+      .map((memory) => ({
+        memory,
+        tokens: tokenize(searchableText(memory)),
+      }));
     const docCount = docs.length;
     const now = Date.now();
     // How rare each query word is, counted once per search on its first match. Counting it again
@@ -3723,7 +4102,9 @@ export class MemoryStore {
   ): string {
     const nowMs = options.nowMs ?? Date.now();
     const lambda = options.actrLambda ?? ACT_R_DECAY_LAMBDA;
-    const list = this.scoped(namespace).filter((m) => !isUntrustedOrLocalOnlyMemory(m));
+    const list = this.scoped(namespace).filter(
+      (m) => !isUntrustedOrLocalOnlyMemory(m) && !isHeldForReview(m),
+    );
     const byRecent = (a: Memory, b: Memory): number => b.updatedAt.localeCompare(a.updatedAt);
     const byUse = (a: Memory, b: Memory): number => b.hits - a.hits || byRecent(a, b);
     const byActr = (a: Memory, b: Memory): number =>
@@ -3775,7 +4156,8 @@ export class MemoryStore {
     for (const memory of [...pinned, ...always, ...recent]) {
       const pointsSuffix =
         memory.pinned && memory.points.length > 0 ? ` — ${memory.points.join("; ")}` : "";
-      const line = `- [${memory.id}] (${memory.kind}${memory.pinned ? ", pinned" : ""}) ${memory.text}${pointsSuffix}`;
+      const mark = provenanceMark(inferProvenanceClass(memory));
+      const line = `- [${memory.id}] (${memory.kind}, ${mark}${memory.pinned ? ", pinned" : ""}) ${memory.text}${pointsSuffix}`;
       if (used + line.length > maxChars) break;
       lines.push(line);
       used += line.length + 1;
@@ -4001,7 +4383,7 @@ export class MemoryStore {
  * tainted, untrusted, connector/local-only, `outside_tainted`, `imported`, and poisoned notes.
  */
 export function isCleanAutoSurfaceMemory(memory: Memory): boolean {
-  if (!isActiveMemory(memory)) return false;
+  if (!isActiveMemory(memory) || isHeldForReview(memory)) return false;
   const provenance = inferProvenanceClass(memory);
   if (provenance === "outside_tainted" || provenance === "imported") return false;
   if (memory.source === "imported") return false;

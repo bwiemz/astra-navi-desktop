@@ -660,10 +660,10 @@ describe("Phase 4 Cross-Track Integration Wiring", () => {
     await gate.dispose();
     expect(gov.onnxPool.has("voice:stt:moonshine-v2")).toBe(false);
 
-    // 8b. Track 6 mission-lease.enc registered cleanly without exceeding PROFILE_STATE_FILES <= 36
+    // 8b. Track 6 mission-lease.enc registered cleanly without exceeding PROFILE_STATE_FILES <= 37
     expect(MISSION_LEASE_FILENAME).toBe("mission-lease.enc");
     expect(keptAcrossRestore(MISSION_LEASE_FILENAME)).toBe(true);
-    expect(PROFILE_STATE_FILES.length).toBeLessThanOrEqual(36);
+    expect(PROFILE_STATE_FILES.length).toBeLessThanOrEqual(37);
 
     // 8c. Settings ?tab=companion launch URL & Preload Purity (zero runtime imports from ../shared/)
     const settingsIpcSrc = readFileSync(join(REPO_ROOT, "src/main/settingsIpc.ts"), "utf8");

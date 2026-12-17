@@ -12,6 +12,7 @@ import { runDoctor, type DoctorReport } from "../../core/doctorFix.ts";
 import type { EncryptedStore } from "../../core/encryptedStore.ts";
 import type { EpisodicGraph } from "../../core/episodic.ts";
 import { buildMemoryManagerSnapshot, type MemoryManagerSnapshot } from "../../core/learned.ts";
+import type { LessonsStore } from "../../core/lessons.ts";
 import {
   MEMORY_KINDS,
   parseReviewDecision,
@@ -22,9 +23,12 @@ import type { ModelRouter } from "../../core/modelRouter.ts";
 import type { OpenLoopTracker } from "../../core/openLoops.ts";
 import { dataDir, memoryFile, workspaceDir } from "../../core/paths.ts";
 import { importPersonaCardFile } from "../../core/personaCard.ts";
+import type { PracticeRuns } from "../../core/practiceRun.ts";
 import type { Recall } from "../../core/recall.ts";
 import type { ResourceGovernor } from "../../core/resourceGovernor.ts";
 import type { ShownTrace } from "../../core/trace.ts";
+import type { HearingTimeline } from "../hearingTimeline.ts";
+import type { StoriesAccess } from "../storiesIpc.ts";
 import { installCommunityAnpack } from "../../core/workshopPack.ts";
 import type {
   PassiveEpisodeTimelineItem,
@@ -51,13 +55,20 @@ export interface CompanionSoulIpcDeps {
   onMemoryChanged?: () => void;
   episodicGraph?: () => EpisodicGraph | null;
   dailyRituals?: () => DailyRitualsManager | null;
+  /** His saved stories in process (C1): "Forget today" and clear-all reach them too. */
+  stories?: StoriesAccess;
   openLoops?: () => OpenLoopTracker | null;
+  /** Embedded only: the forgets drop his practice attempts here (attached, the daemon does). */
+  lessons?: () => LessonsStore | null;
+  /** Embedded only: the daemon's own practice runs, so a practice still open writes nothing. */
+  practice?: () => PracticeRuns | null;
   isDataLocked?: () => boolean;
   resourceGovernor?: () => ResourceGovernor | null;
   attentionArbiter?: () => AttentionArbiter | null;
   modelRouter?: () => ModelRouter | null;
   traces?: () => ShownTrace[];
   latestTtfaMs?: () => number | null;
+  hearing?: () => Pick<HearingTimeline, "latest" | "recent" | "latestTypedAt"> | null;
   latestAecErleDb?: () => number | null;
   attachedClient?: () => {
     call<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T>;
@@ -532,6 +543,8 @@ export function registerCompanionSoulIpc(deps: CompanionSoulIpcDeps): void {
       assertDataUnlocked("clearing the scrapbook");
       const dr = deps.dailyRituals?.() ?? null;
       if (dr) {
+        // First, as the daemon does, so a scrapbook that fails to clear never keeps the stories.
+        await deps.stories?.calls.clear().catch(() => undefined);
         await dr.clearScrapbook();
         return buildDailyRitualsView();
       }
@@ -551,6 +564,12 @@ export function registerCompanionSoulIpc(deps: CompanionSoulIpcDeps): void {
       assertDataUnlocked("forgetting today's episodes");
       const rec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
       const includeRituals = rec["includeRituals"] === true;
+      // Lessons are not rituals: today's practice attempts go first, whatever `includeRituals`
+      // says and before any step that can throw (D-9). Attached, the daemon's call does it.
+      const now = new Date();
+      const midnight = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+      deps.practice?.()?.forgetOpenRunSince(midnight);
+      await deps.lessons?.()?.forgetLessonAttemptsSince(midnight).catch(() => undefined);
       const graph = deps.episodicGraph?.() ?? null;
       if (graph) {
         const res = graph.forgetToday();
@@ -559,6 +578,7 @@ export function registerCompanionSoulIpc(deps: CompanionSoulIpcDeps): void {
           if (Number.isFinite(sinceMs)) {
             await deps.openLoops?.()?.forgetSince(sinceMs).catch(() => undefined);
             await deps.dailyRituals?.()?.forgetScrapbookSince(sinceMs).catch(() => undefined);
+            await deps.stories?.calls.forgetSince(sinceMs).catch(() => undefined);
           }
         }
         return { deleted: res.deletedCount, sinceIso: res.sinceIso };
@@ -585,6 +605,10 @@ export function registerCompanionSoulIpc(deps: CompanionSoulIpcDeps): void {
       assertDataUnlocked("forgetting recent episodes");
       const rec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
       const includeRituals = rec["includeRituals"] === true;
+      // As in Forget today: the last hour's practice attempts go first, whatever else does.
+      const hourAgo = Date.now() - 60 * 60_000;
+      deps.practice?.()?.forgetOpenRunSince(hourAgo);
+      await deps.lessons?.()?.forgetLessonAttemptsSince(hourAgo).catch(() => undefined);
       const graph = deps.episodicGraph?.() ?? null;
       if (graph) {
         const res = graph.forgetLastHour();
@@ -593,6 +617,7 @@ export function registerCompanionSoulIpc(deps: CompanionSoulIpcDeps): void {
           if (Number.isFinite(sinceMs)) {
             await deps.openLoops?.()?.forgetSince(sinceMs).catch(() => undefined);
             await deps.dailyRituals?.()?.forgetScrapbookSince(sinceMs).catch(() => undefined);
+            await deps.stories?.calls.forgetSince(sinceMs).catch(() => undefined);
           }
         }
         return { deleted: res.deletedCount, sinceIso: res.sinceIso };
@@ -732,21 +757,48 @@ export function registerCompanionSoulIpc(deps: CompanionSoulIpcDeps): void {
       const cascadeCfg = router?.getCascadeConfig() ?? null;
       const cascadeTarget = router?.getEscalationTarget() ?? null;
       const traces = deps.traces?.() ?? [];
-      let ttfaMs: number | null = deps.latestTtfaMs?.() ?? null;
-      if (ttfaMs === null) {
-        for (const trace of traces) {
-          const firstWord = typeof trace.ms.firstWord === "number" ? trace.ms.firstWord : null;
-          const tts = typeof trace.ms.tts === "number" ? trace.ms.tts : null;
-          if (firstWord !== null && tts !== null) {
-            ttfaMs = Math.round(firstWord + tts);
-            break;
-          }
-          if (firstWord !== null) {
-            ttfaMs = Math.round(firstWord);
-            break;
-          }
-        }
-      }
+      const hearing = deps.hearing?.() ?? null;
+      // Newest first, at most 10; the timeline hands them back oldest first.
+      const recentHearing = (hearing?.recent(10) ?? []).slice().reverse();
+      // The latest turn is the newer of the newest typed turn and the newest spoken record (a
+      // fast voice command writes no trace). A typed turn is seen two ways: the newest user trace
+      // (`traces` is newest first; empty when attached), and the time main noted a typed
+      // thinking event, which works in both modes.
+      const latestSpoken = hearing?.latest();
+      const userTrace = traces.find((t) => t.kind === "user");
+      const typedTrace = userTrace?.spoken === false ? userTrace : undefined;
+      const traceTypedAt = typedTrace === undefined ? Number.NaN : Date.parse(typedTrace.at);
+      const typedAt = Math.max(
+        Number.isNaN(traceTypedAt) ? Number.NEGATIVE_INFINITY : traceTypedAt,
+        hearing?.latestTypedAt() ?? Number.NEGATIVE_INFINITY,
+      );
+      const latestTyped =
+        Number.isFinite(typedAt) &&
+        (latestSpoken === undefined || typedAt > latestSpoken.startedAt);
+      // A typed turn has no audio: never show the last spoken number for it.
+      const ttfaMs: number | null = latestTyped ? null : (deps.latestTtfaMs?.() ?? null);
+      const firstTextMs =
+        latestTyped && typedTrace !== undefined && typeof typedTrace.ms.firstWord === "number"
+          ? Math.round(typedTrace.ms.firstWord)
+          : null;
+      // A budget stop shows only while its turn is still the latest turn: a newer typed turn, or a
+      // newer spoken record (a fast voice command writes no trace), hides it.
+      const stoppedTurn = userTrace?.budget;
+      const stoppedIsLatest =
+        userTrace !== undefined &&
+        (latestTyped
+          ? typedTrace === userTrace
+          : userTrace.spoken === true &&
+            (latestSpoken === undefined || Date.parse(userTrace.at) >= latestSpoken.startedAt));
+      const budgetStop =
+        stoppedTurn !== undefined && stoppedIsLatest
+          ? {
+              kind: stoppedTurn.kind,
+              limitMs: stoppedTurn.limitMs,
+              usedMs: stoppedTurn.usedMs,
+              notStarted: stoppedTurn.notStarted,
+            }
+          : null;
       const toMb = (bytes: number | null | undefined): number | null =>
         typeof bytes === "number" && Number.isFinite(bytes) && bytes >= 0
           ? Math.round(bytes / (1024 * 1024))
@@ -759,6 +811,12 @@ export function registerCompanionSoulIpc(deps: CompanionSoulIpcDeps): void {
             : "local";
       return {
         ttfaMs,
+        heardFrom: latestTyped ? undefined : latestSpoken?.heardFrom,
+        latestTyped,
+        ...(deps.attachedClient?.() ? { firstResultUnmeasured: true as const } : {}),
+        recentHearing,
+        firstTextMs,
+        budgetStop,
         vramUsedMb: toMb(govSnap?.allocatedVramBytes),
         vramTotalMb: govSnap && govSnap.totalVramBytes > 0 ? toMb(govSnap.totalVramBytes) : null,
         cpuRamUsedMb: toMb(govSnap?.currentRssBytes),

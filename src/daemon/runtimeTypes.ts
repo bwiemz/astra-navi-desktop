@@ -5,7 +5,7 @@
  */
 import type { Agenda } from "../core/agenda.ts";
 import type { AgendaWatch } from "../core/agendaWatch.ts";
-import type { Brain } from "../core/brain.ts";
+import type { Brain, BrainDeps } from "../core/brain.ts";
 import type { ConfigStore } from "../core/config.ts";
 import type { PhoneRunner } from "../core/phone.ts";
 import type { DataRoutingPolicy } from "../core/dataRoutingPolicy.ts";
@@ -43,12 +43,15 @@ import type {
   StageEmbodimentConfig,
 } from "../shared/ipc.ts";
 import type { DaemonRpcContext } from "./ipcServer.ts";
+import type { SelfRepairOptions } from "./selfRepairSubsystem.ts";
 import type {
   SdftOvernightCandidateEvaluator,
   SdftOvernightTrainerExec,
   SdftOvernightWindowProbe,
 } from "./handlers/evolutionSdftHandlers.ts";
+import type { BuildWatchOverrides } from "./handlers/watchSupervisorHandlers.ts";
 import type { HearingTranscriber } from "./handlers/voiceAudioHandlers.ts";
+import type { WorkPresenceUiBridge } from "./workPresence.ts";
 import type { AstraDaemon } from "./runtime.ts";
 
 export interface DaemonSubsystemContext {
@@ -76,7 +79,7 @@ export interface SubsystemLifecycleHooks {
   rpcHandlers?: Record<string, (params: Record<string, unknown>, ctx: DaemonRpcContext) => Promise<unknown> | unknown>;
 }
 
-export interface DaemonUiBridge {
+export interface DaemonUiBridge extends WorkPresenceUiBridge {
   onBrainEvent?: (event: BrainEvent) => void;
   onEngineStatus?: (status: EngineStatus) => void;
   onDownloadUpdate?: (state: ReturnType<LocalEngine["downloadState"]>) => void;
@@ -100,6 +103,8 @@ export interface DaemonUiBridge {
   onGameEnded?: (game: string, minutes: number) => void;
   onBrowserSearch?: (words: string, stop?: AbortSignal) => Promise<SearchResult[]>;
   onBrowserRead?: (url: string, signal?: AbortSignal) => ReturnType<typeof readWebPage>;
+  /** 8A (win32/darwin): his clipboard's text at copy-then-mark, while his mark key's press runs. */
+  onMarksClipboard?: (want: "hash" | "text") => Promise<string | null>;
   onNeedsHuman?: (message: string) => void;
   onRunSelfCheck?: () => Promise<SelfCheckResult>;
   getTtsMsThisTurn?: () => number;
@@ -133,6 +138,8 @@ export interface AstraDaemonOptions {
   config?: ConfigStore;
   dataDirOverride?: string;
   workspaceDirOverride?: string;
+  turnBudgets?: BrainDeps["turnBudgets"]; // per-turn time limits; off unless given
+  selfRepair?: SelfRepairOptions; // her self-repair host; off unless given (R5)
   /** Where files of the moment go instead of the system's runtime folder (never the data folder). */
   runtimeDirOverride?: string;
   /** Optional dependency overrides for Windows Agent Platform (ODR / Agent Workspace tests). */
@@ -234,6 +241,8 @@ export interface AstraDaemonOptions {
     /** How long without a request before the voice model is freed. */
     idleRestMs?: number;
   };
+  /** Replaces parts of the build watch (tests): its timings and where UnrealBuildTool logs. */
+  buildWatchOverrides?: BuildWatchOverrides;
   /** Replaces parts of her hearing (tests). */
   hearingOverrides?: {
     /** Stands in for the Whisper model: no model file is read, nothing is fetched. */

@@ -13,6 +13,11 @@ import { isStrictLoopbackHost, validateListenerBindHost } from "./listenerSecuri
 import { MAX_MCP_SERVERS, McpServerConfigSchema, type McpServerConfig } from "./mcpClient.ts";
 import { openNoFollow } from "./noFollowOpen.ts";
 import {
+  MAX_VOCABULARY_ENTRIES,
+  VocabularyEntrySchema,
+  type VocabularyEntry,
+} from "./vocabulary.ts";
+import {
   CONFIG_REJECTED_FILE,
   CONFIG_SEALED_FILE,
   getAtConfigPath,
@@ -140,7 +145,7 @@ export const ConfigSchema = z.object({
       /**
        * Local GGUF inference engine preference (`"auto"` promotes managed loopback `llama-server`
        * when both a verified `llama-server` binary and local GGUF exist on disk, falling back to
-       * built-in `node-llama-cpp` otherwise; backed by §23 live 212-case `PROMOTE` gate).
+       * built-in `node-llama-cpp` otherwise; backed by §24 live 212-case `PROMOTE` gate).
        */
       localEngine: z.enum(["auto", "llama-server", "node-llama-cpp"]).optional(),
       /**
@@ -225,6 +230,24 @@ export const ConfigSchema = z.object({
        * setting when speech recognition keeps mishearing her name in your voice.
        */
       otherNames: z.array(z.string().max(40)).max(5).default([]),
+      /**
+       * Words he taught her in Settings: how they are spelled, misheard and said. One entry
+       * that will not do is left out by itself; it must not cost the other voice settings.
+       */
+      vocabulary: z
+        .preprocess(
+          (given) =>
+            Array.isArray(given)
+              ? given
+                  .flatMap((entry) => {
+                    const taken = VocabularyEntrySchema.safeParse(entry);
+                    return taken.success ? [taken.data] : [];
+                  })
+                  .slice(0, MAX_VOCABULARY_ENTRIES)
+              : [],
+          z.array(VocabularyEntrySchema).max(MAX_VOCABULARY_ENTRIES),
+        )
+        .default([]),
       /** With the microphone on, only answer speech that starts with her name. */
       needsName: z.boolean().default(false),
       /** When she speaks her replies: only when you spoke to her, always, or never. */
@@ -327,6 +350,16 @@ export const ConfigSchema = z.object({
       includeMicInCalls: z.boolean().default(false),
       callsTranslateToEnglish: z.boolean().default(false),
       fadeSeconds: z.number().min(2).max(20).default(6),
+    })
+    .prefault({}),
+  /**
+   * Self-repair: the supervisor repairs one of her own parts when it breaks, and tells the
+   * user only after `maxAttempts` tries have failed.
+   */
+  selfRepair: z
+    .object({
+      enabled: z.boolean().default(true),
+      maxAttempts: z.number().int().min(3).max(20).default(10),
     })
     .prefault({}),
   notices: z
@@ -488,6 +521,11 @@ export const ConfigSchema = z.object({
   /** Caps 3D stage FPS and resolution scaling for battery-conscious laptops. */
   lowPowerStage: z.boolean().default(false),
   /**
+   * "Full frame rate on any refresh rate" (G28): average frame pacing for the stage, so a 144 or
+   * 165 Hz display gets the full rate instead of 48 or 55. Off by default; low power wins.
+   */
+  stageFullFrameRate: z.boolean().default(false),
+  /**
    * Opt-in local webcam presence & gentle head-parallax tracking on the real stage.
    * Strictly off by default; frames stay in volatile renderer RAM only (zero disk writes, zero network egress).
    */
@@ -504,6 +542,8 @@ export const ConfigSchema = z.object({
    * Strictly off by default; pauses & restores on Hands-Off, Game Mode, fullscreen, lock, or private windows.
    */
   windowPerching: z.boolean().default(false),
+  /** She flies to the window her tools are working in, and reaches for the control. On by default; off keeps her where she is. */
+  goWhereSheWorks: z.boolean().default(true),
   /** Per-model camera zoom/offset and lighting/outline framing keyed by model hash. */
   avatarFraming: z
     .record(
@@ -519,12 +559,25 @@ export const ConfigSchema = z.object({
         .prefault({}),
     )
     .default({}),
+  /** "These two" (8A): marking two things he selected. Nothing here is ever turned on by her. */
+  theseTwo: z
+    .object({
+      /** Keep the accessibility switch on while she runs, so Firefox selections can be read. Off by default. */
+      keepAccessibilityOn: z.boolean().default(false),
+      /** The one-time line about Chrome's accessibility flag has been said. */
+      chromeNoteShown: z.boolean().default(false),
+    })
+    .prefault({}),
   /** Global desktop shortcuts (Electron Accelerator format, empty = unbound). */
   hotkeys: z
     .object({
       pushToTalk: z.string().max(40).default("CommandOrControl+Shift+Space"),
       summonHide: z.string().max(40).default("Alt+Shift+A"),
       clickThrough: z.string().max(40).default(""),
+      /** "These two" (8A): marks what he selected, A then B. */
+      markSelection: z.string().max(40).default("Alt+Shift+M"),
+      /** "These two": forgets both marks. Unbound unless he picks one. */
+      dismissMarks: z.string().max(40).default(""),
     })
     .prefault({}),
   /** Hardware VRAM budget tier override & host CPU RAM RSS cap tuning (`ResourceGovernor`). */
@@ -1344,6 +1397,9 @@ function checkMcpServers(
   return { ok: true, servers };
 }
 
+/** Said when a config path or call tries to change the words she knows. */
+export const VOCABULARY_SETTINGS_ONLY = "The words she knows are changed only from Settings.";
+
 export interface RemoteConfigBacking {
   update(patch: Partial<Config>): Promise<void>;
 }
@@ -1725,7 +1781,11 @@ export class ConfigStore {
    * schema first; a value it would refuse, or silently drop, is refused with the reason.
    */
   async setAtPath(path: string, value: unknown): Promise<void> {
-    const top = splitConfigPath(path)[0];
+    const parts = splitConfigPath(path);
+    if (parts[0] === "voice" && parts[1] === "vocabulary") {
+      throw new Error(VOCABULARY_SETTINGS_ONLY);
+    }
+    const top = parts[0];
     const candidate = setAtConfigPath(this.current as Record<string, unknown>, path, value);
     const parsed = ConfigSchema.safeParse(candidate);
     if (!parsed.success) {
@@ -1746,7 +1806,26 @@ export class ConfigStore {
     await this.update({ [key]: parsed.data[key] } as Partial<Config>);
   }
 
+  /**
+   * The only way to change the words she knows: `addVocabularyEntry` and
+   * `forgetVocabularyEntry` call it. `update` and `setAtPath` never change the list.
+   */
+  setVocabulary(entries: readonly VocabularyEntry[]): Promise<void> {
+    if (this.remoteBacking !== null) {
+      return Promise.reject(new Error("Change the words she knows through the daemon."));
+    }
+    return this.writePatch({ voice: { ...this.current.voice, vocabulary: [...entries] } });
+  }
+
   update(patch: Partial<Config>): Promise<void> {
+    // Any patch that carries `voice` keeps the stored list, whatever list it holds.
+    if (patch.voice !== undefined) {
+      patch = { ...patch, voice: { ...patch.voice, vocabulary: this.current.voice.vocabulary } };
+    }
+    return this.writePatch(patch);
+  }
+
+  private writePatch(patch: Partial<Config>): Promise<void> {
     if (patch.mcp !== undefined) {
       // The hub drops an entry it cannot use (on load too): one that would be dropped is
       // refused here instead, so Settings or the CLI can say so rather than lose it silently.
