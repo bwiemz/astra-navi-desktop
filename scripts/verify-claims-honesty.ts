@@ -175,15 +175,42 @@ function hasSubstantiveContent(value: string): boolean {
 }
 
 /**
+ * Masks inline backticked code spans (e.g. `` `Proven live:` ``) and double-quoted label
+ * mentions (`"Proven live:"` / `"Not proven:"`) with equal-length spaces so character
+ * offsets stay 1-to-1 with `text` and prose mentions can never masquerade as real fields.
+ */
+export function maskInlineCodeSpans(text: string): string {
+  // 1. Mask multi- and single-backtick inline code spans (preserving exact string length).
+  const withoutBackticks = text.replace(/(`+)([\s\S]*?)\1/g, (match) => " ".repeat(match.length));
+  // 2. Mask quoted field-label prose references like "Proven live:" / "Not proven:".
+  return withoutBackticks.replace(
+    /"\s*(?:Proven\s+live:|Not\s+proven:)\s*"/gi,
+    (match) => " ".repeat(match.length),
+  );
+}
+
+interface DualFieldMatchSpans {
+  readonly provenMatch: RegExpExecArray | null;
+  readonly notProvenMatch: RegExpExecArray | null;
+}
+
+function locateDualFieldMarkers(text: string): DualFieldMatchSpans {
+  const masked = maskInlineCodeSpans(text);
+  const provenRe = /(?:\*\*|__)?\bProven\s+live:(?:\*\*|__)?/i;
+  const notProvenRe = /(?:\*\*|__)?\bNot\s+proven:(?:\*\*|__)?/i;
+  return {
+    provenMatch: provenRe.exec(masked),
+    notProvenMatch: notProvenRe.exec(masked),
+  };
+}
+
+/**
  * Extracts explicit **`Proven live:`** and **`Not proven:`** fields from a claim summary/row.
- * Both markers must appear with substantive non-empty content.
+ * Inline backticked mentions (`` `Proven live:` `` / `` `Not proven:` ``) are masked so prose
+ * descriptions cannot satisfy the gate or truncate subsequent `live_runtime` claims.
  */
 export function extractDualHonestyFields(text: string): DualHonestyFields {
-  const provenRe = /(?:\*\*|__)?Proven\s+live:(?:\*\*|__)?/i;
-  const notProvenRe = /(?:\*\*|__)?Not\s+proven:(?:\*\*|__)?/i;
-
-  const provenMatch = provenRe.exec(text);
-  const notProvenMatch = notProvenRe.exec(text);
+  const { provenMatch, notProvenMatch } = locateDualFieldMarkers(text);
 
   let provenLiveText = "";
   let notProvenText = "";
@@ -329,15 +356,20 @@ export function isSimulatorOnlyCoreModule(relPath: string): boolean {
 
 /**
  * Determines whether a `CLAIMS.md` row positively tags or claims `live_runtime` execution
- * (ignoring occurrences inside the `Not proven:` disclaimer or explicit negations).
+ * (ignoring occurrences inside the real `Not proven:` disclaimer or explicit negations, and
+ * ignoring inline-backticked `` `Not proven:` `` prose mentions).
  */
 export function rowClaimsLiveRuntime(row: ParsedClaimRow): boolean {
   const fields = extractDualHonestyFields(row.summary);
-  const notProvenRe = /(?:\*\*|__)?Not\s+proven:(?:\*\*|__)?/i;
-  const notProvenMatch = notProvenRe.exec(row.summary);
-  const summaryWithoutNotProven = notProvenMatch
-    ? row.summary.slice(0, notProvenMatch.index)
-    : row.summary;
+  const { provenMatch, notProvenMatch } = locateDualFieldMarkers(row.summary);
+
+  let summaryWithoutNotProven = row.summary;
+  if (notProvenMatch) {
+    const npStart = notProvenMatch.index;
+    const npEnd =
+      provenMatch && provenMatch.index > npStart ? provenMatch.index : row.summary.length;
+    summaryWithoutNotProven = `${row.summary.slice(0, npStart)} ${row.summary.slice(npEnd)}`;
+  }
 
   const positiveCorpus = `${row.status}\n${summaryWithoutNotProven}\n${fields.provenLiveText}`;
 
@@ -620,8 +652,7 @@ export async function verifyClaimsHonesty(
           });
         }
 
-        const hasCoreModules = citedSrc.some((p) => p.startsWith("src/core/"));
-        if (hasCoreModules && realIo.length === 0 && blocklisted.length === 0) {
+        if (citedSrc.length > 0 && realIo.length === 0 && blocklisted.length === 0) {
           violations.push({
             code: "LIVE_RUNTIME_IO_EMPTY",
             claimId: row.claimId,

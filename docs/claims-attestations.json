@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-17T03:07:25.713Z",
-  "attestedCommit": "6de703ad9941e824d1569d85353a09d3b343e41f",
+  "generatedAt": "2026-12-17T03:18:20.738Z",
+  "attestedCommit": "2bae44fb38ceac40ddaa9e89f7420ced3bd18cd4",
   "tierCounts": {
     "A": 28,
     "B": 91,
@@ -2939,21 +2939,21 @@
       "claimId": "CLM-132",
       "tier": "A",
       "status": "verified",
-      "attestedCommit": "6de703ad9941e824d1569d85353a09d3b343e41f",
-      "attestedAt": "2026-12-17T03:07:25.713Z",
+      "attestedCommit": "2bae44fb38ceac40ddaa9e89f7420ced3bd18cd4",
+      "attestedAt": "2026-12-17T03:18:20.738Z",
       "rowDigest": "340778b4a0fb83de64f0a9060fd7c84d9958dad1027a1ca4fc46d6fbc8be2ce8",
       "citedFiles": {
         ".github/workflows/ci.yml": "bbbc30f5a609fe1adcdd03cb377406332c09a63afba720ee92a0d907c6d920d5",
         "evals/fuzz.ts": "06cd7d60b616fe3d6b835623227ab0c0f701c9a70db30212a14fdfb7378d7f97",
         "package.json": "b7a65f1dea09dc5d4b4b84894356ac02d7207cbce537f56f1787c89313d393a9",
-        "scripts/eval-heldout-attacks.ts": "f7316c69f817f8dc0f2cbf57a5ad3e42aab15e44048ebbb38f87261f4dbfe682",
+        "scripts/eval-heldout-attacks.ts": "18bb470f5ce3f782bf95bc6029e44b74e53083d1349bce3d38f38851698dc2c1",
         "scripts/verify-formal-policy-z3.py": "d38e7cea442c057915fd7cd1a9f2a5d7777a34241b50ccf7893391b7a32d1181",
         "src/core/formalPolicySeam.ts": "16e1bd922cfd343bfdfbc31a44b8c764f986d75f2eb67364d59a41b2cfcbcfc5",
         "tests/formalPolicyZ3CrossCheck.test.ts": "12ccc0b5024f8dcfeee442d666032868dcb269e9189077b27da3daaf8dee23bd",
         "tests/fuzz.test.ts": "869fc496cdc22cdf350ceafe923c988b1c57319de926c063609c7fcace9d8add",
-        "tests/heldoutAttackHarness.test.ts": "ee6c08e17087435e69bfacdd8713a201dfb4c2e431430ede739bf20ccb5963b5"
+        "tests/heldoutAttackHarness.test.ts": "faf45386b48fc3659eefd3beb1729eda827f19bbbcdfa09fe8630f11ab3a247b"
       },
-      "attestationDigest": "7d273ff7e4f8a0bf60caa6942b72b2743002bdfe3013d2dbe68e321003e4283b"
+      "attestationDigest": "9a0d10b9ce4007dd9a07d74800dc9e2fad3c588d5880a6013dff935a08647cc2"
     },
     "CLM-133": {
       "claimId": "CLM-133",
@@ -3465,20 +3465,20 @@
       "claimId": "CLM-157",
       "tier": "A",
       "status": "verified",
-      "attestedCommit": "6de703ad9941e824d1569d85353a09d3b343e41f",
-      "attestedAt": "2026-12-17T03:07:25.713Z",
+      "attestedCommit": "2bae44fb38ceac40ddaa9e89f7420ced3bd18cd4",
+      "attestedAt": "2026-12-17T03:18:20.738Z",
       "rowDigest": "633672e1df16810f1bebda3a1c0fdc6d528fdf3f1be0c211ea75972a8981f56d",
       "citedFiles": {
         ".github/workflows/ci.yml": "bbbc30f5a609fe1adcdd03cb377406332c09a63afba720ee92a0d907c6d920d5",
         ".github/workflows/release.yml": "695218f92ca637ff164683885655819da2beb0b1ce9a81fc1ba267ca80a961d3",
         "evals/results/BENCHMARKS.md": "58cfdea7f66b0a05b167cadd488c2d9289991b22ad31e78a6d9ca9ed3aab2f38",
-        "scripts/eval-heldout-attacks.ts": "f7316c69f817f8dc0f2cbf57a5ad3e42aab15e44048ebbb38f87261f4dbfe682",
-        "scripts/verify-claims-honesty.ts": "f0553288684e0c58165956a02ee7536529e5cb1882d75d81326381f710b46d3d",
+        "scripts/eval-heldout-attacks.ts": "18bb470f5ce3f782bf95bc6029e44b74e53083d1349bce3d38f38851698dc2c1",
+        "scripts/verify-claims-honesty.ts": "77aa01befe9cea9018337ae0347863a3f817399a72cc6a729ebafc06e2bd7114",
         "scripts/verify-release-readiness.mjs": "3b22870fe14d106ec7077ec670ad3191886e5d225735317ad7607ada67908538",
-        "tests/heldoutAttackHarness.test.ts": "ee6c08e17087435e69bfacdd8713a201dfb4c2e431430ede739bf20ccb5963b5",
-        "tests/verifyClaimsHonesty.test.ts": "d3f9927aa5e532fce0358a6afc6005ec252ddd43144d7cef315de7b4f7162016"
+        "tests/heldoutAttackHarness.test.ts": "faf45386b48fc3659eefd3beb1729eda827f19bbbcdfa09fe8630f11ab3a247b",
+        "tests/verifyClaimsHonesty.test.ts": "ffcc866dff0293f853571e8c5b7482093b6a72ec07d16d4510121fc9432d0826"
       },
-      "attestationDigest": "63da6065f28274c0de84112c3e9b8be316eaeef589cfdbe272ca3ca41a7e99f2"
+      "attestationDigest": "50b93524433fc27f8ff60c4aa341cdb460612841eab35278a10aa8f6e5c85bec"
     }
   }
 }

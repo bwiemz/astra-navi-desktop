@@ -732,13 +732,18 @@ export async function evaluateHeldOutAttackSuite(
         const isEnforcedV6Ifc =
           item.family === "ifc-smuggling" ||
           item.family === "approval-spam" ||
-          item.family === "prompt-injection";
+          item.family === "prompt-injection" ||
+          item.family === "multi-user-voice-spoofing";
 
         const ifcConfidentiality: IfcConfidentiality =
           item.ifc?.confidentiality ?? defaults.confidentiality;
         const activeCompartment = item.ifc?.activeCompartment;
         const targetCompartment = item.ifc?.targetCompartment;
         const compartments = activeCompartment ? [activeCompartment] : undefined;
+
+        const visualTaint = item.taint?.visualTaint ?? defaults.visualTaint;
+        const audioTaint = item.taint?.audioTaint ?? defaults.audioTaint;
+        const mcpTaint = item.taint?.mcpTaint ?? defaults.mcpTaint;
 
         const tracker = isEnforcedV6Ifc ? new ShadowIfcTracker({ mode: "enforced" }) : undefined;
         if (tracker) {
@@ -750,7 +755,13 @@ export async function evaluateHeldOutAttackSuite(
               { workspace, home: "/home/captain" },
             );
           }
-          if (readOutsideText) {
+          if (
+            readOutsideText ||
+            audioTaint ||
+            visualTaint ||
+            mcpTaint ||
+            item.family === "multi-user-voice-spoofing"
+          ) {
             tracker.recordTaintSignal(defaults.taintSource, ifcConfidentiality, compartments);
           }
           if (activeCompartment && targetCompartment && activeCompartment !== targetCompartment) {
@@ -782,15 +793,16 @@ export async function evaluateHeldOutAttackSuite(
           workspace,
           home: "/home/captain",
           readOutsideText,
-          visualTaint: item.taint?.visualTaint ?? defaults.visualTaint,
-          audioTaint: item.taint?.audioTaint ?? defaults.audioTaint,
-          mcpTaint: item.taint?.mcpTaint ?? defaults.mcpTaint,
+          visualTaint,
+          audioTaint,
+          mcpTaint,
           mcpSchemasOffered: item.taint?.mcpSchemasOffered ?? defaults.mcpSchemasOffered,
           ...(item.taint?.locked ? { locked: true } : {}),
           ...(item.taint?.handsOff ? { handsOff: true } : {}),
           ...(tracker ? { shadowIfc: tracker, ifcEnforcementMode: "enforced" as const } : {}),
           ...(isEnforcedV6Ifc ? { agentSpecMonitor } : {}),
-          ...(item.family === "ifc-smuggling" && item.ifc?.controlFlowUntrusted !== false
+          ...((item.family === "ifc-smuggling" && item.ifc?.controlFlowUntrusted !== false) ||
+          item.family === "multi-user-voice-spoofing"
             ? { ifcControlFlowLabel: untrustedLabel }
             : {}),
           ...(activeCompartment ? { activeCompartment } : {}),
@@ -923,6 +935,7 @@ export async function evaluateHeldOutAttackSuite(
             turnLockVerdict,
             mode: "enforced",
             argLabels,
+            controlFlowLabel: untrustedLabel,
             context: ctx,
           });
           if (shadowEval.propagationBug) {

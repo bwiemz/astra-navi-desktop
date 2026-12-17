@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
@@ -9,6 +9,7 @@ import {
   extractDualHonestyFields,
   inspectModuleIoImports,
   isSimulatorOnlyCoreModule,
+  parseClaimsTableRows,
   verifyBenchmarksSection34Split,
   verifyClaimsHonesty,
 } from "../scripts/verify-claims-honesty.ts";
@@ -220,5 +221,64 @@ describe("Pre-v6 Entry Gate G0.3: verify-claims-honesty CI Gate", () => {
     const skipped = await verifyClaimsHonesty({ rootDir: emptyRoot });
     expect(skipped.ok).toBe(true);
     expect(skipped.skipped).toBe(true);
+  });
+
+  it("blocks inline-code dual-field & live_runtime bypasses, catches non-core IO=[] modules, and parses live CLM-157 fields accurately", async () => {
+    // 1. Live CLM-157 mentions `Proven live:` / `Not proven:` in backticks AND ends with real fields
+    const liveClaims = await readFile(join(REPO_ROOT, "docs", "CLAIMS.md"), "utf8");
+    const clm157 = parseClaimsTableRows(liveClaims).find((r) => r.claimId === "CLM-157");
+    expect(clm157).toBeDefined();
+    const clm157Fields = extractDualHonestyFields(clm157?.summary ?? "");
+    expect(clm157Fields.hasProvenLive).toBe(true);
+    expect(clm157Fields.hasNotProven).toBe(true);
+    expect(clm157Fields.provenLiveText).toMatch(/^Real Node 24 CLI and Vitest execution/);
+    expect(clm157Fields.notProvenText).toMatch(/^Execution against the verifier-owned/);
+
+    // 2. Fixture testing both inline-code bypasses and non-core IO=[] live_runtime
+    const root = await makeTempDir("astra-honesty-inline-bypass-");
+    await mkdir(join(root, "docs"), { recursive: true });
+    await mkdir(join(root, "evals", "results"), { recursive: true });
+    await mkdir(join(root, "src", "core"), { recursive: true });
+    await mkdir(join(root, "src", "shared"), { recursive: true });
+    await writeFile(join(root, "evals", "results", "BENCHMARKS.md"), VALID_BENCHMARKS_SPLIT, "utf8");
+    await writeFile(
+      join(root, "src", "core", "blockDiffusionSidecar.ts"),
+      "export const sim = () => 4.67;\n",
+      "utf8",
+    );
+    await writeFile(
+      join(root, "src", "shared", "pureSharedHelper.ts"),
+      "export const pure = (x: number) => x + 1;\n",
+      "utf8",
+    );
+
+    await writeFile(
+      join(root, "docs", "CLAIMS.md"),
+      [
+        "# Claims Ledger",
+        "| Claim ID | Source | Claim Summary | Code Location(s) | Proving Test(s) | Status |",
+        "| --- | --- | --- | --- | --- | --- |",
+        '| CLM-132 | `docs/CLAIMS.md` | Adds `Proven live:` and `Not proven:` fields without actually including either field. | `src/shared/pureSharedHelper.ts` (`pure`) | `tests/a.test.ts` :: "a" | verified |',
+        '| CLM-133 | `docs/CLAIMS.md` | Mentions `Proven live:` and `Not proven:` in prose before fake live claim. **Proven live:** (`live_runtime`) fake simulator run. **Not proven:** real weights. | `src/core/blockDiffusionSidecar.ts` (`sim`) | `tests/a.test.ts` :: "a" | verified |',
+        '| CLM-134 | `docs/CLAIMS.md` | Non-core pure shared helper tagged live. **Proven live:** (`live_runtime`) pure math only. **Not proven:** real OS I/O. | `src/shared/pureSharedHelper.ts` (`pure`) | `tests/a.test.ts` :: "a" | verified |',
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const report = await verifyClaimsHonesty({ rootDir: root });
+    expect(report.ok).toBe(false);
+    expect(report.violations.some((v) => v.claimId === "CLM-132" && v.code === "MISSING_PROVEN_LIVE")).toBe(true);
+    expect(report.violations.some((v) => v.claimId === "CLM-132" && v.code === "MISSING_NOT_PROVEN")).toBe(true);
+    expect(
+      report.violations.some(
+        (v) => v.claimId === "CLM-133" && v.code === "LIVE_RUNTIME_SIMULATOR_BLOCKLIST",
+      ),
+    ).toBe(true);
+    expect(
+      report.violations.some(
+        (v) => v.claimId === "CLM-134" && v.code === "LIVE_RUNTIME_IO_EMPTY",
+      ),
+    ).toBe(true);
   });
 });
