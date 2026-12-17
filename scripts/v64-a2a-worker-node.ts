@@ -8,7 +8,7 @@
  */
 import { createHash, generateKeyPairSync } from "node:crypto";
 import { mkdir } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, relative, resolve } from "node:path";
 import process from "node:process";
 import {
   createPinnedMtlsA2aWorkerServer,
@@ -97,15 +97,29 @@ async function main(): Promise<void> {
     }
 
     if (envelope.skill === "fleet.write_artifact") {
-      const safeName = String(envelope.payload["fileName"] ?? "fleet-artifact.txt")
-        .replace(/[^A-Za-z0-9._-]/g, "_")
-        .slice(0, 64);
+      const rawName = String(envelope.payload["fileName"] ?? "fleet-artifact.txt");
+      const safeName = rawName.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 64);
+      if (!safeName || safeName === "." || safeName === ".." || safeName.includes("..")) {
+        return {
+          ok: false,
+          outputSummary: "",
+          error: "Refused invalid or parent-traversal artifact filename.",
+        };
+      }
+      const outPath = resolve(workDir, safeName);
+      const relOut = relative(workDir, outPath);
+      if (!relOut || relOut === ".." || relOut.startsWith("..") || isAbsolute(relOut)) {
+        return {
+          ok: false,
+          outputSummary: "",
+          error: "Refused artifact output path escaping worker directory.",
+        };
+      }
       const bodyText =
         typeof envelope.payload["content"] === "string"
           ? envelope.payload["content"]
           : `verified-write:${envelope.missionId}:${envelope.stepId}`;
       const outBuf = Buffer.from(bodyText, "utf8");
-      const outPath = join(workDir, safeName);
       await writeFileDurably(outPath, outBuf);
       const sha256 = createHash("sha256").update(outBuf).digest("hex");
       return {

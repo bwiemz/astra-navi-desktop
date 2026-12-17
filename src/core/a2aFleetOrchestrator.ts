@@ -124,12 +124,6 @@ const FORBIDDEN_ISOLATION_KEYS = new Set([
   "tainted",
 ]);
 
-const FORBIDDEN_TAINT_LABELS = new Set<MissionDagTaintLabel>([
-  "owner_vault",
-  "private_memory",
-  "untrusted_external",
-]);
-
 function normalizeKey(raw: string): string {
   return raw.toLowerCase().replace(/[^a-z0-9]/g, "");
 }
@@ -608,11 +602,11 @@ export function sanitizeFleetTaskPayload(
     readonly maxPayloadBytes?: number;
   } = {},
 ): FleetPayloadSanitizeResult {
-  if (options.taintLabel && FORBIDDEN_TAINT_LABELS.has(options.taintLabel)) {
+  if (options.taintLabel !== undefined && options.taintLabel !== "task_scoped_clean") {
     return {
       ok: false,
       code: "TAINTED_PAYLOAD_BLOCKED",
-      reason: `Refused cross-node transmission of "${options.taintLabel}" data: only explicitly declassified task_scoped_clean payloads may leave the local host.`,
+      reason: `Refused cross-node transmission of non-clean taint label "${String(options.taintLabel)}": only explicitly declassified "task_scoped_clean" payloads may leave the local host.`,
     };
   }
   const source = payload ?? {};
@@ -1124,12 +1118,47 @@ export async function createPinnedMtlsA2aWorkerServer(
             sendJson(res, 403, { ok: false, error: isolationCheck.reason });
             return;
           }
-          if (envelope.accessClass === "write_or_destructive" && !envelope.ownerApprovalDigest) {
+          const workerCard = options.getAgentCard();
+          if (envelope.targetNodeId !== workerCard.nodeId) {
             sendJson(res, 403, {
               ok: false,
-              error: "Write or destructive remote step refused without Owner approval digest.",
+              error: `Refused cross-node envelope replay: targetNodeId "${envelope.targetNodeId}" does not match worker "${workerCard.nodeId}".`,
             });
             return;
+          }
+          if (OWNER_ONLY_TOOLS.has(envelope.skill)) {
+            sendJson(res, 403, {
+              ok: false,
+              error: `Refused owner-only privileged tool "${envelope.skill}" over remote A2A.`,
+            });
+            return;
+          }
+          const advertisedCap = workerCard.capabilities.find((c) => c.id === envelope.skill);
+          if (!advertisedCap) {
+            sendJson(res, 403, {
+              ok: false,
+              error: `Skill "${envelope.skill}" is not advertised on worker "${workerCard.nodeId}" Agent Card.`,
+            });
+            return;
+          }
+          const requiresOwnerApproval =
+            envelope.accessClass === "write_or_destructive" ||
+            advertisedCap.accessClass === "write_or_destructive";
+          if (requiresOwnerApproval) {
+            const expectedDigest = hashApprovalCommand(
+              `a2a-fleet:${envelope.missionId}:${envelope.stepId}:${workerCard.nodeId}:${envelope.skill}`,
+            );
+            if (
+              typeof envelope.ownerApprovalDigest !== "string" ||
+              !/^[0-9a-f]{64}$/i.test(envelope.ownerApprovalDigest) ||
+              !fingerprintsEqual(envelope.ownerApprovalDigest, expectedDigest)
+            ) {
+              sendJson(res, 403, {
+                ok: false,
+                error: "Write or destructive remote step refused without valid step-bound Owner approval digest.",
+              });
+              return;
+            }
           }
 
           const abortCtrl = new AbortController();
@@ -1393,6 +1422,8 @@ export class A2aFleetOrchestrator {
   private readonly approvalSecret: Buffer;
   private readonly seenApprovalTokenIds = new Map<string, number>();
   private readonly nodes = new Map<string, InternalEnrolledNode>();
+  private readonly revokedCertPins = new Set<string>();
+  private readonly revokedPublicKeys = new Set<string>();
   private readonly missions = new Map<string, InternalMissionState>();
   private readonly secretCanaries = new Set<string>();
   private localIdentity: LocalFleetIdentity | null;
@@ -1592,6 +1623,17 @@ export class A2aFleetOrchestrator {
         message: "Orchestrator cannot enroll itself as a remote fleet peer.",
       };
     }
+    if (
+      this.revokedCertPins.has(verified.card.pinnedCertSha256.toLowerCase()) ||
+      this.revokedPublicKeys.has(verified.card.signingPublicKeyPem.trim())
+    ) {
+      return {
+        ok: false,
+        code: "REVOKED_KEY_REJECTED",
+        message:
+          "Refused re-enrollment using a previously revoked Ed25519 key or TLS certificate pin. Rotate credentials before re-enrolling.",
+      };
+    }
     const entry: InternalEnrolledNode = {
       card: verified.card,
       cardStatus: "verified",
@@ -1607,7 +1649,11 @@ export class A2aFleetOrchestrator {
     };
   }
 
-  /** Sticky revocation: immediately revokes a fleet peer so no further tasks can be dispatched to it. */
+  /**
+   * Sticky revocation: immediately revokes a fleet peer, records its Ed25519 public key and
+   * TLS cert pin permanently so revoked credentials cannot be re-enrolled, and halts/cancels
+   * any active or waiting mission DAG steps targeting the revoked peer (0 orphans).
+   */
   revokeNode(nodeId: string): A2aFleetActionResult {
     const cleanId = nodeId.trim();
     const entry = this.nodes.get(cleanId);
@@ -1621,6 +1667,47 @@ export class A2aFleetOrchestrator {
     entry.revoked = true;
     entry.cardStatus = "revoked";
     entry.cardError = "Revoked by Owner.";
+    this.revokedCertPins.add(entry.card.pinnedCertSha256.toLowerCase());
+    this.revokedPublicKeys.add(entry.card.signingPublicKeyPem.trim());
+
+    const ledger = this.getLeaseLedger();
+    for (const mission of this.missions.values()) {
+      let missionAffected = false;
+      let hadRunningStepOnPeer = false;
+      for (const step of mission.steps.values()) {
+        if (step.input.targetNodeId !== cleanId) continue;
+        if (
+          step.status === "pending" ||
+          step.status === "ready" ||
+          step.status === "running" ||
+          step.status === "awaiting_owner_approval"
+        ) {
+          if (step.status === "running") {
+            hadRunningStepOnPeer = true;
+          }
+          if (step.approvalId) {
+            ledger?.dismissNotification(step.approvalId, "desktop", this.now());
+          }
+          step.status = "cancelled";
+          step.error = `Peer "${cleanId}" revoked by Owner.`;
+          step.finishedAtMs = this.now();
+          this.cancelDownstreamSteps(
+            mission,
+            step.input.id,
+            `Cancelled because peer "${cleanId}" was revoked by Owner.`,
+          );
+          missionAffected = true;
+        }
+      }
+      if (missionAffected) {
+        if (hadRunningStepOnPeer) {
+          mission.abortController.abort();
+        }
+        void this.reapMissionSubprocesses(mission);
+        this.recomputeMissionStatus(mission);
+      }
+    }
+
     this.touchAndNotify();
     return {
       ok: true,
@@ -2195,6 +2282,17 @@ export class A2aFleetOrchestrator {
         step.input.id,
         `Cancelled because upstream step "${step.input.id}" failed Agent Card verification.`,
       );
+      await this.reapMissionSubprocesses(mission);
+      this.recomputeMissionStatus(mission);
+      this.touchAndNotify();
+      return;
+    }
+
+    if (this.nodes.get(step.input.targetNodeId)?.revoked || mission.abortController.signal.aborted) {
+      step.status = "cancelled";
+      step.error = `Peer "${step.input.targetNodeId}" revoked or mission aborted before dispatch.`;
+      step.finishedAtMs = this.now();
+      this.cancelDownstreamSteps(mission, step.input.id, step.error);
       await this.reapMissionSubprocesses(mission);
       this.recomputeMissionStatus(mission);
       this.touchAndNotify();

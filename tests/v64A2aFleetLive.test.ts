@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, generateKeyPairSync, randomBytes, X509Certificate } from "node:crypto";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { request as httpsRequest } from "node:https";
 import { createServer } from "node:net";
@@ -8,13 +8,21 @@ import { join, resolve } from "node:path";
 import { connect as tlsConnect, type TLSSocket } from "node:tls";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  AAIF_FLEET_EXECUTE_PATH,
   A2aFleetOrchestrator,
+  createPinnedMtlsA2aWorkerServer,
   isAllowedFleetEndpointUrl,
   sanitizeFleetTaskPayload,
+  sendPinnedMtlsA2aRequest,
+  signAaifAgentCard,
+  signFleetExecutionEnvelope,
   verifySignedAaifAgentCard,
 } from "../src/core/a2aFleetOrchestrator.ts";
 import { ConfigStore } from "../src/core/config.ts";
+import { FourDeviceLeaseLedger } from "../src/core/continuity.ts";
+import { certDerSha256 } from "../src/core/lanOffload.ts";
 import type { CrossDeviceApprovalToken } from "../src/core/missionApproval.ts";
+import { generateSelfSignedCertPem } from "../src/core/selfSignedCert.ts";
 import { Station } from "../src/core/station.ts";
 import {
   CONTINUITY_STREAM_PATH,
@@ -969,4 +977,315 @@ describe("Phase v6.4 Track 2: Real Multi-Process Pinned-mTLS AAIF A2A Personal F
     expect((unlockedSnap as { vaultLocked: boolean }).vaultLocked).toBe(false);
     await daemonCtrl.dispose();
   });
+
+  it(
+    "blocks cross-node envelope replay, write-downgrade without Owner approval, unadvertised/OWNER_ONLY_TOOLS skills, sticky-revoked key reuse, non-clean taint labels, and worker path traversal",
+    async () => {
+      // 1. Adversarial Worker Server probes (targetNodeId replay, write-downgrade, OWNER_ONLY_TOOLS)
+      const orch = new A2aFleetOrchestrator();
+      activeOrchestrators.push(orch);
+      const localId = orch.getLocalIdentity();
+
+      const workerSign = generateKeyPairSync("ed25519", {
+        publicKeyEncoding: { type: "spki", format: "pem" },
+        privateKeyEncoding: { type: "pkcs8", format: "pem" },
+      });
+      const workerTls = generateSelfSignedCertPem({
+        commonName: "worker-B",
+        ipAddresses: ["127.0.0.1"],
+        days: 2,
+      });
+      const workerPin = certDerSha256(new X509Certificate(workerTls.certPem).raw).toLowerCase();
+
+      let workerExecutedCount = 0;
+      let workerCard: SignedAaifAgentCard | null = null;
+      const server = await createPinnedMtlsA2aWorkerServer({
+        host: "127.0.0.1",
+        port: 0,
+        tlsKeyPem: workerTls.keyPem,
+        tlsCertPem: workerTls.certPem,
+        getAgentCard: () => {
+          if (!workerCard) throw new Error("uninitialized");
+          return workerCard;
+        },
+        allowedClientCertSha256: [localId.certSha256],
+        trustedClientPublicKeys: { [localId.nodeId]: localId.signingPublicKeyPem },
+        onExecute: async () => {
+          workerExecutedCount += 1;
+          return { ok: true, outputSummary: "executed" };
+        },
+      });
+      try {
+        const now = Date.now();
+        workerCard = signAaifAgentCard(
+          {
+            protocolVersion: "1.0",
+            nodeId: "worker-B",
+            displayName: "Worker B",
+            endpoint: server.url,
+            pinnedCertSha256: workerPin,
+            signingPublicKeyPem: workerSign.publicKey,
+            capabilities: [
+              {
+                id: "fleet.build_probe",
+                name: "Build Probe",
+                description: "Read-only probe",
+                accessClass: "read_only",
+              },
+              {
+                id: "fleet.write_artifact",
+                name: "Write Artifact",
+                description: "Write step requiring Owner approval",
+                accessClass: "write_or_destructive",
+              },
+            ],
+            mcpTools: [],
+            vramTotalMb: 16384,
+            vramFreeMb: 12000,
+            issuedAt: new Date(now - 1_000).toISOString(),
+            expiresAt: new Date(now + 3_600_000).toISOString(),
+          },
+          workerSign.privateKey,
+        );
+
+        const sendAdversarial = (
+          fields: Omit<Parameters<typeof signFleetExecutionEnvelope>[0], "senderNodeId" | "issuedAtMs" | "nonce">,
+        ) => {
+          const env = signFleetExecutionEnvelope(
+            {
+              senderNodeId: localId.nodeId,
+              issuedAtMs: Date.now(),
+              nonce: randomBytes(16).toString("hex"),
+              ...fields,
+            },
+            localId.signingPrivateKeyPem,
+          );
+          return sendPinnedMtlsA2aRequest({
+            endpointUrl: server.url,
+            path: AAIF_FLEET_EXECUTE_PATH,
+            method: "POST",
+            expectedServerCertSha256: workerPin,
+            clientIdentity: {
+              clientCertPem: localId.tlsCertPem,
+              clientKeyPem: localId.tlsKeyPem,
+            },
+            body: env as unknown as Record<string, unknown>,
+          });
+        };
+
+        // 1a. Cross-node replay: envelope signed for worker-A sent to worker-B -> HTTP 403!
+        const crossNode = await sendAdversarial({
+          targetNodeId: "worker-A",
+          missionId: "m1",
+          stepId: "s1",
+          skill: "fleet.build_probe",
+          accessClass: "read_only",
+          payload: { target: "replay" },
+        });
+        expect(crossNode.status).toBe(403);
+
+        // 1b. Write-downgrade: fleet.write_artifact invoked with forged accessClass="read_only" and NO ownerApprovalDigest -> HTTP 403!
+        const writeDowngrade = await sendAdversarial({
+          targetNodeId: "worker-B",
+          missionId: "m1",
+          stepId: "s2",
+          skill: "fleet.write_artifact",
+          accessClass: "read_only",
+          payload: { fileName: "pwn.txt" },
+        });
+        expect(writeDowngrade.status).toBe(403);
+
+        // 1c. Wrong / non-step-bound ownerApprovalDigest -> HTTP 403!
+        const badDigest = await sendAdversarial({
+          targetNodeId: "worker-B",
+          missionId: "m1",
+          stepId: "s2",
+          skill: "fleet.write_artifact",
+          accessClass: "write_or_destructive",
+          ownerApprovalDigest: "a".repeat(64),
+          payload: { fileName: "pwn.txt" },
+        });
+        expect(badDigest.status).toBe(403);
+
+        // 1d. Unadvertised OWNER_ONLY_TOOLS skill ("run_command") -> HTTP 403!
+        const ownerOnly = await sendAdversarial({
+          targetNodeId: "worker-B",
+          missionId: "m1",
+          stepId: "s3",
+          skill: "run_command",
+          accessClass: "read_only",
+          payload: { cmd: "id" },
+        });
+        expect(ownerOnly.status).toBe(403);
+
+        // 1e. Arbitrary unadvertised skill -> HTTP 403!
+        const unadvertised = await sendAdversarial({
+          targetNodeId: "worker-B",
+          missionId: "m1",
+          stepId: "s4",
+          skill: "fleet.secret_backdoor",
+          accessClass: "read_only",
+          payload: {},
+        });
+        expect(unadvertised.status).toBe(403);
+
+        // Zero adversarial requests ever reached onExecute!
+        expect(workerExecutedCount).toBe(0);
+      } finally {
+        await server.close();
+      }
+
+      // 2. Sticky Revocation: blocks re-enrollment of revoked Ed25519 key or TLS pin & halts active/waiting missions
+      const ledger = new FourDeviceLeaseLedger();
+      const stickyOrch = new A2aFleetOrchestrator({ getLeaseLedger: () => ledger });
+      activeOrchestrators.push(stickyOrch);
+
+      const liveWorker = await spawnWorkerNode({
+        nodeId: "worker-sticky-rev",
+        displayName: "Sticky Revoke Target",
+        orchestrator: stickyOrch,
+      });
+      expect(
+        stickyOrch.enrollNode({ card: liveWorker.card, expectedCertSha256: liveWorker.certSha256 }).ok,
+      ).toBe(true);
+
+      // Dispatch a waiting write step + a running long step with a tracked helper subprocess
+      const waitingMission = stickyOrch.dispatchMission({
+        missionId: "m_revoke_wait",
+        title: "Waiting Write Step Revoke Test",
+        nodes: [
+          {
+            id: "w1",
+            title: "Gated write",
+            targetNodeId: "worker-sticky-rev",
+            skill: "fleet.write_artifact",
+            accessClass: "write_or_destructive",
+            taskScopedPayload: { fileName: "revoked.txt", content: "x" },
+          },
+        ],
+      });
+      expect(waitingMission.ok).toBe(true);
+      const waitApprovalId = waitingMission.mission?.steps[0]?.approvalId ?? "";
+      expect(waitApprovalId).toBeTruthy();
+
+      const runningMission = stickyOrch.dispatchMission({
+        missionId: "m_revoke_run",
+        title: "Running Step Revoke Test",
+        nodes: [
+          {
+            id: "r1",
+            title: "Running compute",
+            targetNodeId: "worker-sticky-rev",
+            skill: "fleet.long_running_job",
+            accessClass: "read_only",
+            taskScopedPayload: { durationMs: 15_000 },
+          },
+          {
+            id: "r2",
+            title: "Downstream write",
+            targetNodeId: "worker-sticky-rev",
+            skill: "fleet.write_artifact",
+            dependsOn: ["r1"],
+            accessClass: "write_or_destructive",
+            taskScopedPayload: { fileName: "never.txt", content: "y" },
+          },
+        ],
+      });
+      expect(runningMission.ok).toBe(true);
+      const helperProc = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+        stdio: "ignore",
+      });
+      activeChildren.push(helperProc);
+      const helperPid = helperProc.pid ?? 0;
+      stickyOrch.trackMissionSubprocess("m_revoke_run", helperProc);
+      await liveWorker.waitForStepStarted("r1", 10_000);
+
+      // Revoke the peer! Must cancel BOTH waiting & running missions, dismiss lease, and reap helper!
+      const revRes = stickyOrch.revokeNode("worker-sticky-rev");
+      expect(revRes.ok).toBe(true);
+      expect(ledger.isDismissed(waitApprovalId)).toBe(true);
+
+      const settledWait = await stickyOrch.waitForMissionSettledOrAwaitingApproval("m_revoke_wait", 5_000);
+      expect(settledWait?.status).toBe("cancelled");
+      const settledRun = await stickyOrch.waitForMissionSettledOrAwaitingApproval("m_revoke_run", 5_000);
+      expect(settledRun?.status).toBe("cancelled");
+      expect(settledRun?.steps.find((s) => s.id === "r2")?.status).toBe("cancelled");
+
+      // Wait briefly for helper exit and confirm 0 orphans (ESRCH)
+      await new Promise((r) => setTimeout(r, 350));
+      let helperStillAlive = true;
+      try {
+        process.kill(helperPid, 0);
+      } catch (err) {
+        expect((err as NodeJS.ErrnoException).code).toBe("ESRCH");
+        helperStillAlive = false;
+      }
+      expect(helperStillAlive).toBe(false);
+
+      // Re-enrolling the EXACT same revoked card MUST fail closed (`REVOKED_KEY_REJECTED`)!
+      const reEnrollSame = stickyOrch.enrollNode({ card: liveWorker.card });
+      expect(reEnrollSame.ok).toBe(false);
+      expect(reEnrollSame.code).toBe("REVOKED_KEY_REJECTED");
+
+      // Re-enrolling AFTER rotating BOTH Ed25519 key & TLS cert pin (fresh worker) succeeds!
+      const freshWorker = await spawnWorkerNode({
+        nodeId: "worker-sticky-rev",
+        displayName: "Rotated Credentials Worker",
+        orchestrator: stickyOrch,
+      });
+      const reEnrollRotated = stickyOrch.enrollNode({
+        card: freshWorker.card,
+        expectedCertSha256: freshWorker.certSha256,
+      });
+      expect(reEnrollRotated.ok).toBe(true);
+
+      // 3. sanitizeFleetTaskPayload fails closed on ANY unknown/non-clean taintLabel!
+      const unknownTaint = sanitizeFleetTaskPayload(
+        { msg: "ok" },
+        { taintLabel: "owner_work" as never },
+      );
+      expect(unknownTaint.ok).toBe(false);
+      expect(unknownTaint.code).toBe("TAINTED_PAYLOAD_BLOCKED");
+
+      const emptyTaint = sanitizeFleetTaskPayload({ msg: "ok" }, { taintLabel: "" as never });
+      expect(emptyTaint.ok).toBe(false);
+      expect(emptyTaint.code).toBe("TAINTED_PAYLOAD_BLOCKED");
+
+      expect(sanitizeFleetTaskPayload({ msg: "ok" }, { taintLabel: "task_scoped_clean" }).ok).toBe(true);
+      expect(sanitizeFleetTaskPayload({ msg: "ok" }).ok).toBe(true);
+
+      // 4. Standalone worker rejects ".." and "." artifact filenames fail-closed!
+      const traversalMission = stickyOrch.dispatchMission({
+        missionId: "m_path_trav",
+        title: "Path Traversal Hardening Check",
+        nodes: [
+          {
+            id: "trav-1",
+            title: "Dot-dot artifact name",
+            targetNodeId: "worker-sticky-rev",
+            skill: "fleet.write_artifact",
+            accessClass: "write_or_destructive",
+            taskScopedPayload: { fileName: "..", content: "escape" },
+          },
+        ],
+      });
+      expect(traversalMission.ok).toBe(true);
+      expect(
+        stickyOrch.approveStep(
+          {
+            missionId: "m_path_trav",
+            stepId: "trav-1",
+            allow: true,
+            ownerConfirmed: true,
+            byEndpoint: "desktop",
+          },
+          { trustedLocalOwner: true },
+        ).ok,
+      ).toBe(true);
+      const travResult = await stickyOrch.waitForMissionSettledOrAwaitingApproval("m_path_trav", 10_000);
+      expect(travResult?.status).toBe("failed");
+      expect(travResult?.steps[0]?.error).toMatch(/Refused invalid or parent-traversal/i);
+    },
+    testLimit(45_000),
+  );
 });

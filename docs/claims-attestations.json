@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-17T21:09:18.004Z",
-  "attestedCommit": "51e0815f01749fa4ffaffad5f470829ce31364b1",
+  "generatedAt": "2026-12-17T21:15:23.378Z",
+  "attestedCommit": "5c25ce6af375ba61fb89c5183b68dd1cbd0cab26",
   "tierCounts": {
     "A": 38,
     "B": 92,
@@ -3814,14 +3814,14 @@
       "claimId": "CLM-168",
       "tier": "A",
       "status": "verified",
-      "attestedCommit": "51e0815f01749fa4ffaffad5f470829ce31364b1",
-      "attestedAt": "2026-12-17T21:09:18.004Z",
-      "rowDigest": "a0bf4e2d978edebc7baae05ac4a386b0c24f0fe0c3bc25f372b1c1e30145619b",
+      "attestedCommit": "5c25ce6af375ba61fb89c5183b68dd1cbd0cab26",
+      "attestedAt": "2026-12-17T21:15:23.378Z",
+      "rowDigest": "e980acd5e3f44efe676bf50daead7cb186f9c2c3fa0ea6a561ac3d98f1545570",
       "citedFiles": {
         "formal/attestations/wasm-plugins-v2-formal-attestations.json": "1e2cea57bc9104ea2fcfe356ef307433f87a8b93530b7dd60d502be4611638d7",
         "formal/quint/a2a_trust_transitions.qnt": "560ae1f481204c10011eb49742767bec0be934d66613258c46de2cd3ef65e899",
-        "scripts/v64-a2a-worker-node.ts": "b78de5ca056aedcd6049068bbb9da3ae442c962fffeab1772df0b5c80ca331e8",
-        "src/core/a2aFleetOrchestrator.ts": "13b79cb8dba266a3403dc44fb3a12d7f7c281d6ad405f7576cfcc9b8bb7741e4",
+        "scripts/v64-a2a-worker-node.ts": "54d0664559317c218a419d4e1c83f73b9c64eba66e60e22edbc530898c0b8c6e",
+        "src/core/a2aFleetOrchestrator.ts": "155e48270a8f68fdfae80288c91eea270d92ee63b574b5566c726917fa50a6b7",
         "src/daemon/handlers/a2aFleetHandlers.ts": "993fcc529d852adbc8a09ed3005022e97929bcbc361fe716d0d903b341042f70",
         "src/daemon/handlers/v5RuntimeWiring.ts": "4e31afddbde48e9a9ab24b27fcd05a355b2b81da0479cae47334f3d2f5b43523",
         "src/daemon/runtime.ts": "c476bc91e624e303125c130ca6021f5b5ca5545f3038861c80960d92c9ce5ace",
@@ -3836,9 +3836,9 @@
         "src/shared/workbench.ts": "8879357cf4a8b022d7e444a80d50c917f76d2707c4a1d78e1c6b6107b9d58742",
         "tests/e2e/opaque/v64_a2a_fleet_dag.e2e.ts": "e433cd45c0e9d58103f72957a2f2001bd1de2633a68d0e15695275d049c6ba7e",
         "tests/runtimeWiringContract.test.ts": "4cadb03663fda3b4cebdce212d00dc965ac4b89ba7caf61be33b6fe38a7db09c",
-        "tests/v64A2aFleetLive.test.ts": "03ac44223cd53ad31c491bed58d90046be5d6e4e908c74d5c50079f1ba48b986"
+        "tests/v64A2aFleetLive.test.ts": "705a74cb5136d6a65cd75644a49499d4eb615a12dd4970abd0f78508e38b6bd7"
       },
-      "attestationDigest": "95a14a0e59d9f44ac1b9ff83d23b78bf2ac17a793d0b704c805ed5d1f31f62e7"
+      "attestationDigest": "f414e69301f639baf7edd1fb9b0fd8fcbc08ba213d124a388f9463474c079833"
     }
   }
 }
