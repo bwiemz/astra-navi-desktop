@@ -502,14 +502,18 @@ export const USER_FACING_REGISTRY: readonly UserFacingWiringEntry[] = [
   },
   {
     id: "a2aFleet",
-    status: "planned_v6_4",
-    coreModule: "src/core/a2aDaemon.ts",
-    daemonOrMainModule: "src/core/localApiServer.ts",
-    preloadModule: null,
-    preloadChannel: null,
-    preloadSymbol: null,
-    uiOrCliOrMobileSurface: null,
-    notes: "Pending v6.4: expose A2A Fleet peer trust/dispatch controls in Workbench & Settings Fleet panel.",
+    status: "mounted",
+    coreModule: "src/core/a2aFleetOrchestrator.ts",
+    daemonOrMainModule: "src/daemon/handlers/a2aFleetHandlers.ts",
+    mainIpcModule: "src/main/a2aFleetIpc.ts",
+    preloadModule: "src/preload/workbench.ts",
+    preloadChannel: "a2a-fleet:status",
+    mainChannelConst: "A2A_FLEET_IPC_CHANNELS.status",
+    preloadSymbol: "a2aFleet",
+    uiOrCliOrMobileSurface: "src/renderer/src/workbench/fleetDagPanel.ts",
+    uiBridgeCaller: "src/renderer/src/workbench/main.ts",
+    domAnchors: ["tab-fleet", "panel-fleet"],
+    notes: "Mounted v6.4 Track 2: cross-machine AAIF A2A + MCP Personal Fleet Orchestrator (signed Ed25519 Agent Cards, pre-transmit pinned-mTLS HTTPS, Mission DAG execution, local Owner + Phone/Watch CrossDeviceApprovalToken write gate, 0-orphan crash recovery) -> a2aFleetHandlers + a2aFleetIpc -> preload workbench a2aFleet -> Workbench Personal Fleet DAG tab.",
   },
 ];
 
@@ -683,8 +687,8 @@ describe("Roadmap v6 Runtime Wiring Contract & No-Vaporware CI Gate", () => {
 
     const mounted = USER_FACING_REGISTRY.filter((e) => e.status === "mounted");
     const planned = USER_FACING_REGISTRY.filter((e) => e.status !== "mounted");
-    expect(mounted.length).toBeGreaterThanOrEqual(27);
-    expect(planned.length).toBeGreaterThanOrEqual(1);
+    expect(mounted.length).toBeGreaterThanOrEqual(28);
+    expect(planned.length).toBe(0);
 
     for (const requiredPlanned of [
       "betaTelemetryIpc",

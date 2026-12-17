@@ -17,7 +17,12 @@ import type { MemoryOsStore } from "../../core/memoryOs.ts";
 import type { ResourceGovernor } from "../../core/resourceGovernor.ts";
 import type { ToolSequenceGuard } from "../../core/riskRules.ts";
 import type { HerStore } from "../../core/store.ts";
+import type { StationContinuityHub } from "../../core/stationContinuityWs.ts";
 import type { DaemonRpcHandler } from "../ipcServer.ts";
+import {
+  createA2aFleetHandlers,
+  type A2aFleetController,
+} from "./a2aFleetHandlers.ts";
 import {
   createDreaming3PccHandlers,
   type Dreaming3PccController,
@@ -59,6 +64,7 @@ export interface V5RuntimeWiringDeps {
   readonly getMemoryOs?: () => MemoryOsStore | null;
   readonly getErasureReceiptStore?: () => ErasureReceiptStore | null;
   readonly getLessons?: () => LessonsStore | null;
+  readonly getStationContinuityHub?: () => StationContinuityHub | null;
 }
 
 export interface V5RuntimeHandlers {
@@ -67,6 +73,7 @@ export interface V5RuntimeHandlers {
   readonly dreaming3Pcc: Dreaming3PccController;
   readonly reachyMini: ReachyMiniController;
   readonly projectGraph: ProjectGraphController;
+  readonly a2aFleet: A2aFleetController;
   buildRpcHandlers(): Record<string, DaemonRpcHandler>;
 }
 
@@ -123,18 +130,26 @@ export function createV5RuntimeHandlers(deps: V5RuntimeWiringDeps): V5RuntimeHan
     ...(deps.getErasureReceiptStore ? { getErasureReceiptStore: deps.getErasureReceiptStore } : {}),
     ...(deps.getLessons ? { getLessons: deps.getLessons } : {}),
   });
+  const a2aFleet = createA2aFleetHandlers({
+    config: deps.config,
+    isLocked: deps.isLocked,
+    getStationContinuityHub: deps.getStationContinuityHub,
+    getLeaseLedger: () => deps.getAttentionArbiter()?.getLeaseLedger() ?? null,
+  });
   return {
     roomProtocols,
     worldProactivity,
     dreaming3Pcc,
     reachyMini,
     projectGraph,
+    a2aFleet,
     buildRpcHandlers: () => ({
       ...roomProtocols.buildRpcHandlers(),
       ...worldProactivity.buildRpcHandlers(),
       ...dreaming3Pcc.buildRpcHandlers(),
       ...reachyMini.buildRpcHandlers(),
       ...projectGraph.buildRpcHandlers(),
+      ...a2aFleet.buildRpcHandlers(),
     }),
   };
 }

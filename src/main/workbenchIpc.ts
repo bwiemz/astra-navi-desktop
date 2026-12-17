@@ -20,8 +20,10 @@ import type { PluginTrustVerifier } from "../core/pluginSigning.ts";
 import type { VaultReindexStats } from "../core/vaultRag.ts";
 import type { AttachedDaemonClient } from "../daemon/attachedClient.ts";
 import type { ProjectGraphController } from "../daemon/handlers/projectGraphHandlers.ts";
+import type { A2aFleetController } from "../daemon/handlers/a2aFleetHandlers.ts";
 import type { RoomProtocolsController } from "../daemon/handlers/roomProtocolsHandlers.ts";
 import { WORKBENCH_TABS, type WorkbenchTab } from "../shared/workbench.ts";
+import { createA2aFleetIpc } from "./a2aFleetIpc.ts";
 import { createMissionControlIpc, type MissionControlDeps } from "./missionControlIpc.ts";
 import { createProjectGraphIpc } from "./projectGraphIpc.ts";
 import { createStudioToolsIpc } from "./studioToolsIpc.ts";
@@ -64,6 +66,8 @@ export interface WorkbenchDeps {
   brain(): Brain | null;
   roomProtocols?(): RoomProtocolsController | null;
   projectGraph?(): ProjectGraphController | null;
+  a2aFleet?(): A2aFleetController | null;
+  assertDataUnlocked?(actionLabel: string): void;
   attachedClient?(): AttachedDaemonClient | null;
   /** Her daemon's `repair.list` answer, for Mission Control's Repair log card. */
   repairList?(): Promise<unknown>;
@@ -159,6 +163,13 @@ export function createWorkbenchController(deps: WorkbenchDeps): WorkbenchControl
     attachedClient: deps.attachedClient,
     isAuthorizedSender: fromWorkbenchWindow,
   });
+  const a2aFleetIpc = createA2aFleetIpc({
+    config: deps.config,
+    a2aFleet: deps.a2aFleet,
+    attachedClient: deps.attachedClient,
+    assertDataUnlocked: deps.assertDataUnlocked,
+    isAuthorizedSender: fromWorkbenchWindow,
+  });
 
   function sendTab(win: BrowserWindow, tab: WorkbenchTab): void {
     win.webContents.send("workbench:select-tab", tab);
@@ -213,6 +224,7 @@ export function createWorkbenchController(deps: WorkbenchDeps): WorkbenchControl
     wave2Ipc.registerIpc();
     webMcpIpc.registerIpc();
     projectGraphIpc.registerIpc();
+    a2aFleetIpc.registerIpc();
   }
 
   return {

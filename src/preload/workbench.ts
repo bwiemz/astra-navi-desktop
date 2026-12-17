@@ -54,6 +54,14 @@ import type {
   WebMcpKillSwitchState,
   WebMcpRegisterPageToolsResult,
 } from "../core/webMcpBridge.ts";
+import type {
+  A2aFleetActionResult,
+  A2aFleetApproveStepRequest,
+  A2aFleetDispatchRequest,
+  A2aFleetEnrollRequest,
+  A2aFleetSnapshot,
+  A2aFleetWorkbenchBridge,
+} from "../shared/v64A2aFleetIpc.ts";
 import { WORKBENCH_TABS, type WorkbenchBridge, type WorkbenchTab } from "../shared/workbench.ts";
 
 const VALID_TABS = new Set<string>(WORKBENCH_TABS.map((t) => t.id));
@@ -210,12 +218,27 @@ const projectGraph: ProjectGraphWorkbenchBridge = {
     ipcRenderer.invoke("project-graph:mcp-call", input),
 };
 
+const a2aFleet: A2aFleetWorkbenchBridge = {
+  getStatus: () => ipcRenderer.invoke("a2a-fleet:status") as Promise<A2aFleetSnapshot>,
+  enrollNode: (request: A2aFleetEnrollRequest) =>
+    ipcRenderer.invoke("a2a-fleet:enroll-node", request) as Promise<A2aFleetActionResult>,
+  revokeNode: (nodeId: string) =>
+    ipcRenderer.invoke("a2a-fleet:revoke-node", nodeId) as Promise<A2aFleetActionResult>,
+  dispatchMission: (request: A2aFleetDispatchRequest) =>
+    ipcRenderer.invoke("a2a-fleet:dispatch-mission", request) as Promise<A2aFleetActionResult>,
+  approveStep: (request: A2aFleetApproveStepRequest) =>
+    ipcRenderer.invoke("a2a-fleet:approve-step", request) as Promise<A2aFleetActionResult>,
+  abortMission: (missionId: string, reason?: string) =>
+    ipcRenderer.invoke("a2a-fleet:abort-mission", missionId, reason) as Promise<A2aFleetActionResult>,
+};
+
 const workbench: WorkbenchBridge = {
   missionControl,
   studioTools,
   wave2,
   webMcp,
   projectGraph,
+  a2aFleet,
   onSelectTab: (cb: (tab: WorkbenchTab) => void) => {
     const listener = (_event: Electron.IpcRendererEvent, tab: string): void => {
       if (VALID_TABS.has(tab)) cb(tab as WorkbenchTab);
@@ -236,3 +259,4 @@ contextBridge.exposeInMainWorld("studioTools", studioTools);
 contextBridge.exposeInMainWorld("wave2Control", wave2);
 contextBridge.exposeInMainWorld("webMcpControl", webMcp);
 contextBridge.exposeInMainWorld("projectGraphControl", projectGraph);
+contextBridge.exposeInMainWorld("a2aFleetControl", a2aFleet);

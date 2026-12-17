@@ -17,10 +17,10 @@
     "jvmRequired": false,
     "specsVerified": 4,
     "totalSimulationTraces": 10000,
-    "totalUnitTestsPassed": 6,
+    "totalUnitTestsPassed": 7,
     "totalViolations": 0,
-    "combinedSpecSha256": "9e3c0fe343e3952083369e5080e7283a5248c228731141db0a35fcfc4feccc2e",
-    "combinedTraceDigestSha256": "72f5cca53bc1eed62b8342478f7a1dddb3485237137deb33eddc642435b1db6f",
+    "combinedSpecSha256": "5c110c5d2b42e46d55b1f5d05b5e7794514085418a3e14d5d346b82db013bdd3",
+    "combinedTraceDigestSha256": "2e82cd227eb2b87e217e95ad85b1d5056ec14080e5d146f54ff37110afda436d",
     "specs": [
       {
         "id": "tool_sequence_guard",
@@ -89,13 +89,16 @@
           "replayNonceAlwaysRejected",
           "invalidSignatureAlwaysRejected",
           "handsOffAlwaysBlocksDispatch",
-          "mutatingDispatchRequiresOwnerApproval"
+          "mutatingDispatchRequiresOwnerApproval",
+          "expiredOrForgedCardNeverDispatches",
+          "taintedOrVaultNeverCrossesNode",
+          "disconnectRollbackLeavesZeroOrphans"
         ],
-        "specSha256": "1734df1a3fe200dfcb3c08e8fe69a9b0f958531f32325125ea6c1a9239925cfc",
-        "traceDigestSha256": "7550832e785bd667637e175c02b9d1bd5e6b7b92065165474ea135dc9d7797d2",
+        "specSha256": "560ae1f481204c10011eb49742767bec0be934d66613258c46de2cd3ef65e899",
+        "traceDigestSha256": "47a51447aa4862dea4493b87254851fb39a0bbfae143c898940bfb8ada13585e",
         "samplesRun": 2500,
         "maxSteps": 20,
-        "unitTestsPassed": 1,
+        "unitTestsPassed": 2,
         "violations": 0,
         "ok": true
       }
@@ -129,8 +132,8 @@
       },
       "quintProof": {
         "quintVersion": "0.35.0",
-        "quintSpecSha256": "9e3c0fe343e3952083369e5080e7283a5248c228731141db0a35fcfc4feccc2e",
-        "quintTraceDigestSha256": "72f5cca53bc1eed62b8342478f7a1dddb3485237137deb33eddc642435b1db6f",
+        "quintSpecSha256": "5c110c5d2b42e46d55b1f5d05b5e7794514085418a3e14d5d346b82db013bdd3",
+        "quintTraceDigestSha256": "2e82cd227eb2b87e217e95ad85b1d5056ec14080e5d146f54ff37110afda436d",
         "checkedInvariants": [
           "noUnapprovedTaintedExfil",
           "handsOffAlwaysBlocksEgress",
@@ -148,10 +151,13 @@
           "replayNonceAlwaysRejected",
           "invalidSignatureAlwaysRejected",
           "handsOffAlwaysBlocksDispatch",
-          "mutatingDispatchRequiresOwnerApproval"
+          "mutatingDispatchRequiresOwnerApproval",
+          "expiredOrForgedCardNeverDispatches",
+          "taintedOrVaultNeverCrossesNode",
+          "disconnectRollbackLeavesZeroOrphans"
         ]
       },
-      "proofCommitmentSha256": "af49da0f9d0bb1b90cfb5668b3c8e6d0a8f96a231d443f25c6eed951b53b6dd3"
+      "proofCommitmentSha256": "6cd36ef017de6b2c9ef1eed5c8843533eefde172913c2d8608e52895d2b90f6a"
     },
     {
       "pluginId": "creative-pipeline",
@@ -179,8 +185,8 @@
       },
       "quintProof": {
         "quintVersion": "0.35.0",
-        "quintSpecSha256": "9e3c0fe343e3952083369e5080e7283a5248c228731141db0a35fcfc4feccc2e",
-        "quintTraceDigestSha256": "72f5cca53bc1eed62b8342478f7a1dddb3485237137deb33eddc642435b1db6f",
+        "quintSpecSha256": "5c110c5d2b42e46d55b1f5d05b5e7794514085418a3e14d5d346b82db013bdd3",
+        "quintTraceDigestSha256": "2e82cd227eb2b87e217e95ad85b1d5056ec14080e5d146f54ff37110afda436d",
         "checkedInvariants": [
           "noUnapprovedTaintedExfil",
           "handsOffAlwaysBlocksEgress",
@@ -198,10 +204,13 @@
           "replayNonceAlwaysRejected",
           "invalidSignatureAlwaysRejected",
           "handsOffAlwaysBlocksDispatch",
-          "mutatingDispatchRequiresOwnerApproval"
+          "mutatingDispatchRequiresOwnerApproval",
+          "expiredOrForgedCardNeverDispatches",
+          "taintedOrVaultNeverCrossesNode",
+          "disconnectRollbackLeavesZeroOrphans"
         ]
       },
-      "proofCommitmentSha256": "3d488da45a5fd9e912b8544846af6e21582ee4cf47c6c013c77e710fd766cb0e"
+      "proofCommitmentSha256": "278d62f8fa227967ec4fc32e1c8f3862ac05b12f0194af5698bb83a7970ca3cf"
     },
     {
       "pluginId": "lan-game-copilot",
@@ -230,8 +239,8 @@
       },
       "quintProof": {
         "quintVersion": "0.35.0",
-        "quintSpecSha256": "9e3c0fe343e3952083369e5080e7283a5248c228731141db0a35fcfc4feccc2e",
-        "quintTraceDigestSha256": "72f5cca53bc1eed62b8342478f7a1dddb3485237137deb33eddc642435b1db6f",
+        "quintSpecSha256": "5c110c5d2b42e46d55b1f5d05b5e7794514085418a3e14d5d346b82db013bdd3",
+        "quintTraceDigestSha256": "2e82cd227eb2b87e217e95ad85b1d5056ec14080e5d146f54ff37110afda436d",
         "checkedInvariants": [
           "noUnapprovedTaintedExfil",
           "handsOffAlwaysBlocksEgress",
@@ -249,10 +258,13 @@
           "replayNonceAlwaysRejected",
           "invalidSignatureAlwaysRejected",
           "handsOffAlwaysBlocksDispatch",
-          "mutatingDispatchRequiresOwnerApproval"
+          "mutatingDispatchRequiresOwnerApproval",
+          "expiredOrForgedCardNeverDispatches",
+          "taintedOrVaultNeverCrossesNode",
+          "disconnectRollbackLeavesZeroOrphans"
         ]
       },
-      "proofCommitmentSha256": "202ae31cd6727c36a0a948281a734a8d8adc3be951d89a5ce07980bbc01d47b4"
+      "proofCommitmentSha256": "b80b92811babb3a13f9176acb046b3ad1a7d1fd4b3829a88dc002efa1c735e0c"
     }
   ]
 }

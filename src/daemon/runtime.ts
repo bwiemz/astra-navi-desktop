@@ -322,6 +322,7 @@ import type { RoomProtocolsController } from "./handlers/roomProtocolsHandlers.t
 import type { WorldProactivityController } from "./handlers/worldProactivityHandlers.ts";
 import type { ProjectGraphController } from "./handlers/projectGraphHandlers.ts";
 import type { ReachyMiniController } from "./handlers/reachyMiniHandlers.ts";
+import type { A2aFleetController } from "./handlers/a2aFleetHandlers.ts";
 import {
   createTelemetryAttentionArbiter,
   createV5RuntimeHandlers,
@@ -831,6 +832,7 @@ export class AstraDaemon {
       getMemoryOs: () => this.syncConnectors.getMemoryOsIfUnlocked(),
       getErasureReceiptStore: () => this.syncConnectors.getErasureReceiptStoreIfUnlocked(),
       getLessons: () => this.lessons,
+      getStationContinuityHub: () => this.reach?.station?.continuityHub ?? null,
     });
     this.configRecovery = createConfigRecoveryHandlers({
       config: this.config,
@@ -1524,6 +1526,9 @@ export class AstraDaemon {
   }
   getProjectGraph(): ProjectGraphController {
     return this.v5Handlers.projectGraph;
+  }
+  getA2aFleet(): A2aFleetController {
+    return this.v5Handlers.a2aFleet;
   }
 
   /** Waits up to `timeoutMs` for the background boot hardware probe (if active) so VRAM cards hydrate cleanly. */
@@ -4024,6 +4029,7 @@ export class AstraDaemon {
     this.agendaWatch?.stop();
     await this.v5Handlers.roomProtocols.dispose().catch(() => undefined);
     await this.v5Handlers.reachyMini.dispose().catch(() => undefined);
+    await this.v5Handlers.a2aFleet.dispose().catch(() => undefined);
     void this.sight?.rest();
 
     const closing = (async () => {
