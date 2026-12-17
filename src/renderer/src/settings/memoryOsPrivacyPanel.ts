@@ -7,15 +7,11 @@ import type {
 /**
  * Controller for the Settings *Memory & Privacy* panel (`src/renderer/src/settings/memoryOsPrivacyPanel.ts`).
  *
- * Uses strictly `document.createElement` / `textContent` (`0` `innerHTML`).
+ * Uses strictly `document.createElement` / `textContent` (zero raw HTML string sinks).
  */
 
 export interface MemoryOsPrivacyPanelHandle {
   refreshAll(): Promise<void>;
-}
-
-function byId<T extends HTMLElement>(doc: Document, id: string): T | null {
-  return doc.getElementById(id) as T | null;
 }
 
 export function mountMemoryOsPrivacyPanel(
@@ -23,7 +19,7 @@ export function mountMemoryOsPrivacyPanel(
   options: { doc?: Document; autoLoad?: boolean } = {},
 ): MemoryOsPrivacyPanelHandle | null {
   const doc = options.doc ?? document;
-  const root = byId<HTMLElement>(doc, "memory-os-privacy-root");
+  const root = doc.getElementById("memory-os-privacy-root");
   if (!root || !bridge.memoryOs || !bridge.erasureCascade || !bridge.anlifeBundle) {
     return null;
   }
@@ -32,33 +28,33 @@ export function mountMemoryOsPrivacyPanel(
   const erasureApi = bridge.erasureCascade;
   const anlifeApi = bridge.anlifeBundle;
 
-  const statusText = byId<HTMLElement>(doc, "memos-status-text");
-  const tierCountsEl = byId<HTMLElement>(doc, "memos-tier-counts");
-  const factsListEl = byId<HTMLElement>(doc, "memos-facts-list");
-  const timelineListEl = byId<HTMLElement>(doc, "memos-timeline-list");
-  const refreshBtn = byId<HTMLButtonElement>(doc, "memos-refresh-btn");
-  const addTierEl = byId<HTMLSelectElement>(doc, "memos-add-tier");
-  const addKeyEl = byId<HTMLInputElement>(doc, "memos-add-key");
-  const addValEl = byId<HTMLInputElement>(doc, "memos-add-value");
-  const addSubmitBtn = byId<HTMLButtonElement>(doc, "memos-add-submit");
-  const addFeedbackEl = byId<HTMLElement>(doc, "memos-add-feedback");
-  const timelineQueryEl = byId<HTMLInputElement>(doc, "memos-timeline-query");
-  const timelineSearchBtn = byId<HTMLButtonElement>(doc, "memos-timeline-search");
+  const statusText = doc.getElementById("memos-status-text");
+  const tierCountsEl = doc.getElementById("memos-tier-counts");
+  const factsListEl = doc.getElementById("memos-facts-list");
+  const timelineListEl = doc.getElementById("memos-timeline-list");
+  const refreshBtn = doc.getElementById("memos-refresh-btn") as HTMLButtonElement | null;
+  const addTierEl = doc.getElementById("memos-add-tier") as HTMLSelectElement | null;
+  const addKeyEl = doc.getElementById("memos-add-key") as HTMLInputElement | null;
+  const addValEl = doc.getElementById("memos-add-value") as HTMLInputElement | null;
+  const addSubmitBtn = doc.getElementById("memos-add-submit") as HTMLButtonElement | null;
+  const addFeedbackEl = doc.getElementById("memos-add-feedback");
+  const timelineQueryEl = doc.getElementById("memos-timeline-query") as HTMLInputElement | null;
+  const timelineSearchBtn = doc.getElementById("memos-timeline-search") as HTMLButtonElement | null;
 
-  const erasureQueryEl = byId<HTMLInputElement>(doc, "erasure-target-query");
-  const erasureIdEl = byId<HTMLInputElement>(doc, "erasure-target-id");
-  const erasureCompEl = byId<HTMLInputElement>(doc, "erasure-compartment-id");
-  const erasureReasonEl = byId<HTMLInputElement>(doc, "erasure-reason");
-  const erasureRunBtn = byId<HTMLButtonElement>(doc, "erasure-run-btn");
-  const erasureRefreshBtn = byId<HTMLButtonElement>(doc, "erasure-refresh-receipts-btn");
-  const erasureStatusEl = byId<HTMLElement>(doc, "erasure-status-line");
-  const erasureReceiptListEl = byId<HTMLElement>(doc, "erasure-receipt-list");
+  const erasureQueryEl = doc.getElementById("erasure-target-query") as HTMLInputElement | null;
+  const erasureIdEl = doc.getElementById("erasure-target-id") as HTMLInputElement | null;
+  const erasureCompEl = doc.getElementById("erasure-compartment-id") as HTMLInputElement | null;
+  const erasureReasonEl = doc.getElementById("erasure-reason") as HTMLInputElement | null;
+  const erasureRunBtn = doc.getElementById("erasure-run-btn") as HTMLButtonElement | null;
+  const erasureRefreshBtn = doc.getElementById("erasure-refresh-receipts-btn") as HTMLButtonElement | null;
+  const erasureStatusEl = doc.getElementById("erasure-status-line");
+  const erasureReceiptListEl = doc.getElementById("erasure-receipt-list");
 
-  const anlifePassEl = byId<HTMLInputElement>(doc, "anlife-passphrase");
-  const anlifePathEl = byId<HTMLInputElement>(doc, "anlife-file-path");
-  const anlifeExportBtn = byId<HTMLButtonElement>(doc, "anlife-export-btn");
-  const anlifeImportBtn = byId<HTMLButtonElement>(doc, "anlife-import-btn");
-  const anlifeStatusEl = byId<HTMLElement>(doc, "anlife-status-line");
+  const anlifePassEl = doc.getElementById("anlife-passphrase") as HTMLInputElement | null;
+  const anlifePathEl = doc.getElementById("anlife-file-path") as HTMLInputElement | null;
+  const anlifeExportBtn = doc.getElementById("anlife-export-btn") as HTMLButtonElement | null;
+  const anlifeImportBtn = doc.getElementById("anlife-import-btn") as HTMLButtonElement | null;
+  const anlifeStatusEl = doc.getElementById("anlife-status-line");
 
   const renderTierCard = (label: string, count: number, detail: string, testId: string): HTMLElement => {
     const card = doc.createElement("div");

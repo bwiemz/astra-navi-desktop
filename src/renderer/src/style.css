@@ -3011,8 +3011,8 @@ body[data-balloon-below="true"] .balloon::after {
 }
 
 .mcp-elicit-card {
-  width: min(440px, 94vw);
-  max-height: 88vh;
+  width: min(440px, 94%);
+  max-height: calc(var(--window-height, 100vh) - 32px);
   overflow: auto;
   display: flex;
   flex-direction: column;

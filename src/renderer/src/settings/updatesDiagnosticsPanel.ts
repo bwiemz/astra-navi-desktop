@@ -11,7 +11,7 @@ export interface UpdatesDiagnosticsPanelHandle {
 /**
  * Interactive Settings controller for the *Updates & Diagnostics* panel.
  * Bridges all `betaTelemetryIpc` channels cleanly through `window.aichanSettings.betaDiagnostics`
- * using strictly safe DOM APIs (zero `innerHTML`).
+ * using strictly safe DOM APIs (zero raw HTML string sinks).
  */
 export function mountUpdatesDiagnosticsPanel(
   bridge: Pick<SettingsBridge, "betaDiagnostics">,

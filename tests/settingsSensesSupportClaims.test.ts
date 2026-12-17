@@ -112,6 +112,7 @@ import { ConfigStore } from "../src/core/config.ts";
 import { MemoryStore } from "../src/core/memory.ts";
 import { supportBundlesDir } from "../src/core/paths.ts";
 import { TraceKeeper } from "../src/core/trace.ts";
+import { registerBetaTelemetryIpc } from "../src/main/betaTelemetryIpc.ts";
 import { registerPluginConnectionsIpc } from "../src/main/pluginConnectionsIpc.ts";
 import { createSettingsController } from "../src/main/settingsIpc.ts";
 import { testLimit } from "./helpers/testLimit.ts";
@@ -186,6 +187,15 @@ async function openSettingsPage(): Promise<OpenPage> {
   registerPluginConnectionsIpc({
     plugins: () => null,
     fromSettingsWindow: controller.fromSettingsWindow,
+  });
+  registerBetaTelemetryIpc({
+    fromTrustedWindow: controller.fromSettingsWindow,
+    assertDataUnlocked: () => undefined,
+    signedUpdater: () => null,
+    crashHealthStore: () => null,
+    interruptionTelemetry: () => null,
+    crashDumpsDir: () => join(dataDir, "..", "crash-dumps"),
+    appVersion: () => "0.0.0-test",
   });
 
   await import("../src/preload/settings.ts");

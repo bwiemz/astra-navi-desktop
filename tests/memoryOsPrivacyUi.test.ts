@@ -296,34 +296,64 @@ describe("Memory OS 6-Tier, 7-Surface Erasure & .anlife Settings IPC + UI", () =
     expect(doc.getElementById("memos-count-tier6-vault")?.textContent).toBe("1");
     expect(doc.getElementById("erasure-receipt-list")?.textContent).toContain("SHA-256 Verified");
 
+    const waitFor = async (check: () => boolean, label: string, timeoutMs = 15_000): Promise<void> => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        if (check()) return;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      throw new Error(`Timed out after ${timeoutMs}ms waiting for: ${label}`);
+    };
+
     // Add a fact via UI click
     (doc.getElementById("memos-add-key") as HTMLInputElement).value = "ui.canary";
     (doc.getElementById("memos-add-value") as HTMLInputElement).value = "UI_CANARY_TOKEN_771";
     (doc.getElementById("memos-add-submit") as HTMLButtonElement).click();
-    await new Promise((r) => setTimeout(r, 30));
+    await waitFor(
+      () => Boolean(doc.getElementById("memos-add-feedback")?.textContent?.includes("Saved")),
+      "memos-add-feedback Saved",
+    );
     expect(doc.getElementById("memos-add-feedback")?.textContent).toContain("Saved");
 
     // Erase the newly added UI canary via UI click
     (doc.getElementById("erasure-target-query") as HTMLInputElement).value = "UI_CANARY_TOKEN_771";
     (doc.getElementById("erasure-run-btn") as HTMLButtonElement).click();
-    await new Promise((r) => setTimeout(r, 50));
+    await waitFor(
+      () =>
+        Boolean(
+          doc.getElementById("erasure-status-line")?.textContent?.includes("0/7 surfaces residual"),
+        ),
+      "erasure-status-line 0/7 residual",
+    );
     expect(doc.getElementById("erasure-status-line")?.textContent).toContain(
       "0/7 surfaces residual",
     );
     expect(doc.getElementById("erasure-status-line")?.textContent).toContain("SHA-256 verified");
 
-    // Export .anlife via UI click
+    // Export .anlife via UI click (scrypt KDF can exceed 150ms on slower CI CPUs — poll cleanly)
     const uiBundlePath = join(exportDir, "ui-roundtrip.anlife");
     (doc.getElementById("anlife-passphrase") as HTMLInputElement).value =
       "ui-passphrase-secure-99";
     (doc.getElementById("anlife-file-path") as HTMLInputElement).value = uiBundlePath;
     (doc.getElementById("anlife-export-btn") as HTMLButtonElement).click();
-    await new Promise((r) => setTimeout(r, 150));
+    await waitFor(
+      () =>
+        Boolean(
+          doc.getElementById("anlife-status-line")?.textContent?.includes("Exported astra.companion.v2"),
+        ),
+      "anlife-status-line Exported",
+    );
     expect(doc.getElementById("anlife-status-line")?.textContent).toContain("astra.companion.v2");
 
     // Import .anlife via UI click
     (doc.getElementById("anlife-import-btn") as HTMLButtonElement).click();
-    await new Promise((r) => setTimeout(r, 150));
+    await waitFor(
+      () =>
+        Boolean(
+          doc.getElementById("anlife-status-line")?.textContent?.includes("Imported astra.companion.v2"),
+        ),
+      "anlife-status-line Imported",
+    );
     expect(doc.getElementById("anlife-status-line")?.textContent).toContain("Imported");
   });
 });

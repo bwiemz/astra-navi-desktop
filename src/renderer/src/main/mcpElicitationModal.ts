@@ -10,7 +10,7 @@ import type {
  * (`src/renderer/src/main/mcpElicitationModal.ts`).
  *
  * Security & Accessibility Invariants:
- * 1. Built strictly via `document.createElement` / `textContent` (`0` `innerHTML`).
+ * 1. Built strictly via `document.createElement` / `textContent` (zero raw HTML string sinks).
  * 2. Displays requesting MCP server name + verified non-spoofable origin/URL banner.
  * 3. Renders schema-driven typed inputs (`string`, `number`, `integer`, `boolean`, `enum`)
  *    with strict client-side schema validation (matched on main-side before resolving).
