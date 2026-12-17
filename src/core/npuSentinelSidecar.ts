@@ -396,9 +396,10 @@ export async function provisionNpuSentinelSidecar(
     : defaultName;
   const binaryPath = join(targetDir, fileName);
 
+  const fsPlatform: NodeJS.Platform = process.platform === "win32" ? "win32" : hostPlatform;
   const staged = await stageVerifiedBytesAtomically(binaryPath, downloaded.bytes, expectedBinSha, {
-    mode: hostPlatform === "win32" ? 0o600 : 0o700,
-    platform: hostPlatform,
+    mode: fsPlatform === "win32" ? 0o600 : 0o700,
+    platform: fsPlatform,
   });
   if (!staged.ok) {
     return { ok: false, code: "STAGING_FAILED", reason: staged.reason };
@@ -406,7 +407,7 @@ export async function provisionNpuSentinelSidecar(
 
   const preSpawn = await verifyPinnedBinaryBeforeSpawn(binaryPath, {
     expectedSha256: expectedBinSha,
-    platform: hostPlatform,
+    platform: fsPlatform,
     expectedSizeBytes: downloaded.bytes.byteLength,
   });
   if (!preSpawn.ok) {

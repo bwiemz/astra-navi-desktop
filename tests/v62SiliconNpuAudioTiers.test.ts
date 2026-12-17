@@ -98,6 +98,48 @@ async function startLoopbackServer(
   return { server, port: addr.port, url: `http://127.0.0.1:${addr.port}` };
 }
 
+function buildTestZip(entries: readonly { name: string; data: Buffer }[]): Buffer {
+  const localParts: Buffer[] = [];
+  const centralParts: Buffer[] = [];
+  let offset = 0;
+  for (const entry of entries) {
+    const nameBuf = Buffer.from(entry.name, "utf8");
+    const local = Buffer.alloc(30 + nameBuf.length);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(0, 6);
+    local.writeUInt16LE(0, 8);
+    local.writeUInt32LE(entry.data.length, 18);
+    local.writeUInt32LE(entry.data.length, 22);
+    local.writeUInt16LE(nameBuf.length, 26);
+    nameBuf.copy(local, 30);
+
+    const central = Buffer.alloc(46 + nameBuf.length);
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt16LE((3 << 8) | 20, 4);
+    central.writeUInt16LE(20, 6);
+    central.writeUInt16LE(0, 10);
+    central.writeUInt32LE(entry.data.length, 20);
+    central.writeUInt32LE(entry.data.length, 24);
+    central.writeUInt16LE(nameBuf.length, 28);
+    central.writeUInt32LE((0o100755 << 16) >>> 0, 38);
+    central.writeUInt32LE(offset, 42);
+    nameBuf.copy(central, 46);
+
+    localParts.push(local, entry.data);
+    centralParts.push(central);
+    offset += local.length + entry.data.length;
+  }
+  const centralDir = Buffer.concat(centralParts);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(centralDir.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  return Buffer.concat([...localParts, centralDir, eocd]);
+}
+
 function buildTestTar(entries: readonly { name: string; data: Buffer }[]): Buffer {
   const blocks: Buffer[] = [];
   for (const entry of entries) {
@@ -201,23 +243,33 @@ describe("Phase v6.2 Layer 1 — Blackwell sm_120a ELF/PTX Inspection, Provision
     const pubPem = publicKey.export({ type: "spki", format: "pem" }).toString();
     const privPem = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
 
-    const elfHeader = Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x02, 0x01, 0x01, 0x00]);
-    const oldPluginBytes = Buffer.concat([elfHeader, Buffer.from("\0.nv_fatbin\0sm_89\0", "ascii")]);
-    const oldArchive = gzipSync(
-      buildTestTar([{ name: "cuda_v13/libggml-cuda.so", data: oldPluginBytes }]),
-    );
+    const isWin = process.platform === "win32";
+    const cudaTarget = isWin ? ("win-cuda12" as const) : ("linux-cuda13" as const);
+    const targetPlatform = isWin ? ("win32" as const) : ("linux" as const);
+    const archiveFormat = isWin ? ("zip" as const) : ("tar.gz" as const);
+    const pluginRelPath = isWin ? "cuda_v12/ggml-cuda.dll" : "cuda_v13/libggml-cuda.so";
+    const binHeader = isWin
+      ? Buffer.from([0x4d, 0x5a, 0x90, 0x00, 0x03, 0x00, 0x00, 0x00])
+      : Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x02, 0x01, 0x01, 0x00]);
+    const packPlugin = (bytes: Buffer): Buffer =>
+      isWin
+        ? buildTestZip([{ name: pluginRelPath, data: bytes }])
+        : gzipSync(buildTestTar([{ name: pluginRelPath, data: bytes }]));
+
+    const oldPluginBytes = Buffer.concat([binHeader, Buffer.from("\0.nv_fatbin\0sm_89\0", "ascii")]);
+    const oldArchive = packPlugin(oldPluginBytes);
     const oldManifest = signRuntimeManifest(
       makeManifest([
         {
           kind: "llama-server",
-          id: "llama-gpu-linux-cuda13",
+          id: `llama-gpu-${cudaTarget}`,
           version: "b5600",
-          platform: "linux",
+          platform: targetPlatform,
           arch: "x64",
-          format: "tar.gz",
-          url: "https://github.com/bwiemz/astra-navi-desktop/releases/download/v1.6.2/llama-cuda13-linux-x64.tar.gz",
+          format: archiveFormat,
+          url: `https://github.com/bwiemz/astra-navi-desktop/releases/download/v1.6.2/llama-${cudaTarget}.${archiveFormat}`,
           sha256: computeSha256Hex(oldArchive),
-          extractedBinaryPath: "cuda_v13/libggml-cuda.so",
+          extractedBinaryPath: pluginRelPath,
           extractedBinarySha256: computeSha256Hex(oldPluginBytes),
           osSignaturePolicy: "ed25519-only",
           gpuBackend: "cuda",
@@ -228,8 +280,8 @@ describe("Phase v6.2 Layer 1 — Blackwell sm_120a ELF/PTX Inspection, Provision
 
     const rejected = await provisionLlamaGpuPlugin({
       explicitUserConsent: true,
-      target: "linux-cuda13",
-      platform: "linux",
+      target: cudaTarget,
+      platform: targetPlatform,
       arch: "x64",
       requireBlackwellSm120a: true,
       cuobjdumpBinary: null,
@@ -244,24 +296,22 @@ describe("Phase v6.2 Layer 1 — Blackwell sm_120a ELF/PTX Inspection, Provision
     if (!rejected.ok) expect(rejected.code).toBe("BLACKWELL_SM120A_MISSING");
 
     const sm120Bytes = Buffer.concat([
-      elfHeader,
+      binHeader,
       Buffer.from("\0.nv_fatbin\0sm_120a\0BLACKWELL_NATIVE_FP4\0GGML_TYPE_MXFP4\0", "ascii"),
     ]);
-    const sm120Archive = gzipSync(
-      buildTestTar([{ name: "cuda_v13/libggml-cuda.so", data: sm120Bytes }]),
-    );
+    const sm120Archive = packPlugin(sm120Bytes);
     const sm120Manifest = signRuntimeManifest(
       makeManifest([
         {
           kind: "llama-server",
-          id: "llama-gpu-linux-cuda13",
+          id: `llama-gpu-${cudaTarget}`,
           version: "b5601",
-          platform: "linux",
+          platform: targetPlatform,
           arch: "x64",
-          format: "tar.gz",
-          url: "https://github.com/bwiemz/astra-navi-desktop/releases/download/v1.6.2/llama-cuda13-sm120-linux-x64.tar.gz",
+          format: archiveFormat,
+          url: `https://github.com/bwiemz/astra-navi-desktop/releases/download/v1.6.2/llama-${cudaTarget}-sm120.${archiveFormat}`,
           sha256: computeSha256Hex(sm120Archive),
-          extractedBinaryPath: "cuda_v13/libggml-cuda.so",
+          extractedBinaryPath: pluginRelPath,
           extractedBinarySha256: computeSha256Hex(sm120Bytes),
           osSignaturePolicy: "ed25519-only",
           gpuBackend: "cuda",
@@ -272,8 +322,8 @@ describe("Phase v6.2 Layer 1 — Blackwell sm_120a ELF/PTX Inspection, Provision
 
     const accepted = await provisionLlamaGpuPlugin({
       explicitUserConsent: true,
-      target: "linux-cuda13",
-      platform: "linux",
+      target: cudaTarget,
+      platform: targetPlatform,
       arch: "x64",
       requireBlackwellSm120a: true,
       cuobjdumpBinary: null,
@@ -417,15 +467,16 @@ describe("Phase v6.2 Layer 2 — Real Cross-OS NPU Sidecar Protocol & CPU TQ1_0/
     const pubPem = publicKey.export({ type: "spki", format: "pem" }).toString();
     const privPem = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
 
+    const npuPlatform = process.platform === "win32" ? ("win32" as const) : ("linux" as const);
     const sidecarBytes = Buffer.from("#!/usr/bin/env node\nconsole.log('ok');\n", "utf8");
     const sha = computeSha256Hex(sidecarBytes);
     const manifestV2 = signRuntimeManifest(
       makeManifest([
         {
           kind: "companion",
-          id: "sentinel-openvino-genai-linux-x64",
+          id: `sentinel-openvino-genai-${npuPlatform}-x64`,
           version: "2026.1.0",
-          platform: "linux",
+          platform: npuPlatform,
           arch: "x64",
           format: "binary",
           url: "https://github.com/bwiemz/astra-navi-desktop/releases/download/v1.6.2/astra-sentinel-openvino-genai",
@@ -445,7 +496,7 @@ describe("Phase v6.2 Layer 2 — Real Cross-OS NPU Sidecar Protocol & CPU TQ1_0/
       floorStore,
       cacheDir,
       dataDir,
-      platform: "linux",
+      platform: npuPlatform,
       arch: "x64",
       nowMs: () => NOW_VALID,
     });
@@ -461,7 +512,7 @@ describe("Phase v6.2 Layer 2 — Real Cross-OS NPU Sidecar Protocol & CPU TQ1_0/
       floorStore,
       cacheDir,
       dataDir,
-      platform: "linux",
+      platform: npuPlatform,
       arch: "x64",
       nowMs: () => NOW_VALID,
       fetchImpl: async () => new Response(new Uint8Array(sidecarBytes), { status: 200 }),
@@ -478,9 +529,9 @@ describe("Phase v6.2 Layer 2 — Real Cross-OS NPU Sidecar Protocol & CPU TQ1_0/
         [
           {
             kind: "companion",
-            id: "sentinel-openvino-genai-linux-x64",
+            id: `sentinel-openvino-genai-${npuPlatform}-x64`,
             version: "2025.9.0",
-            platform: "linux",
+            platform: npuPlatform,
             arch: "x64",
             format: "binary",
             url: "https://github.com/bwiemz/astra-navi-desktop/releases/download/v1.6.0/astra-sentinel-openvino-genai",
@@ -500,7 +551,7 @@ describe("Phase v6.2 Layer 2 — Real Cross-OS NPU Sidecar Protocol & CPU TQ1_0/
       floorStore,
       cacheDir,
       dataDir,
-      platform: "linux",
+      platform: npuPlatform,
       arch: "x64",
       nowMs: () => NOW_VALID,
       fetchImpl: async () => new Response(new Uint8Array(sidecarBytes), { status: 200 }),

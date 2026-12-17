@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-17T18:18:27.800Z",
-  "attestedCommit": "d44dadf67c2e80b5b0eb977fdb4df6a8aa199771",
+  "generatedAt": "2026-12-17T18:35:26.522Z",
+  "attestedCommit": "a55f577ce119406ca0b166980041096384bab842",
   "tierCounts": {
     "A": 34,
     "B": 92,
@@ -3674,16 +3674,16 @@
       "claimId": "CLM-164",
       "tier": "A",
       "status": "verified",
-      "attestedCommit": "d44dadf67c2e80b5b0eb977fdb4df6a8aa199771",
-      "attestedAt": "2026-12-17T18:18:27.800Z",
+      "attestedCommit": "a55f577ce119406ca0b166980041096384bab842",
+      "attestedAt": "2026-12-17T18:35:26.522Z",
       "rowDigest": "9dec62b46a222792c4b4487d1fd65087a2d0a0ae2978a34f8abefa1b1a43801e",
       "citedFiles": {
         "evals/results/BENCHMARKS.md": "cce4ba0a7a25326f0811f1d8e2c58cef8c8ce97ba84305f2d9afb27596bacfd9",
         "NOTICE.md": "3b72a33e618ece32ec80b9b077df9fe4446e1eaca3c4364f8bf2fddd5e16c618",
         "src/core/audioRuntimeTiers.ts": "15724248e5d9c1fb1e4752a934c4e4e4d38e9c9d4d5573bf977564a42bc85af4",
         "src/core/gpuQuantSupport.ts": "f729bb131b35000b0684ceec139aa6c376e9d6e2cb6bebbbdb1da52c624ef6ef",
-        "src/core/llamaRuntimeProvisioner.ts": "3d0e3f583955a4f4b2d4c65f7dd1feaa27a8e51d81ab3ca0d50a547366f33d30",
-        "src/core/npuSentinelSidecar.ts": "852b1569726717ac87092a12e77e0aefb4a4b062a09c0d468b0ae8ed182a28ab",
+        "src/core/llamaRuntimeProvisioner.ts": "94d98449bca988734a164eab3def8a0963fe217cbfb999e13474488fb2b38dbb",
+        "src/core/npuSentinelSidecar.ts": "9d7c2a21d9fbf5244232d0e04d500fa4a17ab443f2db2d10dfb0f620875a8ec1",
         "src/core/omniAudioInput.ts": "87787eaa0774546c91d171c943d216e830745de92300e9aca5bbe707798852dc",
         "src/core/sentinelPlane.ts": "69f065d1dfdf22aeeeb6d8ab39aa86e56371c38608c486990d6467b01cd374c7",
         "src/core/talkerReasoner.ts": "5873d93ec014c2984a025fb9c4b422cc08eb94c9921ebb1ca45f953ba0099ede",
@@ -3694,9 +3694,9 @@
         "src/renderer/src/settingsPanels/computeSentinelPanel.ts": "d3c1a85f4978707e7d163896ec7c5035f1ba385f2b747ddba03f812d0bb4230e",
         "tests/e2e/opaque/v62_compute_audio.e2e.ts": "517948cc72a481fff0017e5b5cd708d9e38b94ac38b76a5c2ab8424cb19ba32d",
         "tests/v62ComputeSentinelUi.test.ts": "e10c9b876aec43bc2d7b5a2cedeb664fac07b8fc7533b9c3af8b4b5d39e525e1",
-        "tests/v62SiliconNpuAudioTiers.test.ts": "4dcd7d2a3750530be84421dc11889519aaf437820a2a9234333627632ed0ac06"
+        "tests/v62SiliconNpuAudioTiers.test.ts": "6c5ba261bba320528f5ec21767f83a36d6720d8aa7f68a405af4da43393e797c"
       },
-      "attestationDigest": "12c2e9954ebc8c1f7780d6e320438bb214ff4be1d66c44153557ad45a2117b32"
+      "attestationDigest": "945bbd517771d0fe5a7960261edd78d53d34d310b6235a71cdd6ec13d91be9a0"
     }
   }
 }

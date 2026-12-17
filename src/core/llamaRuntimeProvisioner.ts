@@ -1432,13 +1432,14 @@ export async function provisionLlamaGpuPlugin(
   await mkdir(targetVersionDir, { recursive: true, mode: 0o700 });
 
   const installedPluginPath = join(targetVersionDir, extracted.fileName);
+  const fsPlatform: NodeJS.Platform = process.platform === "win32" ? "win32" : spec.platform;
   const staged = await stageVerifiedBytesAtomically(
     installedPluginPath,
     extracted.bytes,
     expectedPluginSha,
     {
-      mode: spec.platform === "win32" ? 0o600 : 0o700,
-      platform: spec.platform,
+      mode: fsPlatform === "win32" ? 0o600 : 0o700,
+      platform: fsPlatform,
     },
   );
   if (!staged.ok) {
@@ -1451,7 +1452,7 @@ export async function provisionLlamaGpuPlugin(
 
   const preLoad = await verifyGpuPluginBeforeLoad(installedPluginPath, {
     expectedSha256: expectedPluginSha,
-    platform: spec.platform,
+    platform: fsPlatform,
     expectedSizeBytes: extracted.bytes.byteLength,
   });
   if (!preLoad.ok) {
