@@ -10,6 +10,9 @@ import { MIND_VRAM_NODES, MIND_CUSTOM_HF_FORM_NODES, MIND_CUSTOM_AFTER_NODES, MI
 import { MIND_TACTICAL_SYSTEM_NODES } from "./mindSystemPanel.ts";
 import { ONBOARDING_V61_NODES } from "./onboardingV61Panel.ts";
 import { UPDATES_DIAGNOSTICS_NODES } from "./updatesDiagnosticsPanel.ts";
+import { SMART_HOME_MATTER_NODES } from "./smartHomeMatterPanel.ts";
+import { PLUGINS_FORMAL_BADGES_NODES } from "./pluginsFormalBadgePanel.ts";
+import { DREAMING3_COMPARTMENTS_NODES } from "./dreamingCompartmentsPanel.ts";
 
 /**
  * Synchronously mounts all modular Settings panel subtrees into their placeholder slots
@@ -35,4 +38,7 @@ export function mountSettingsPanels(doc: Document = document): void {
   mountPanelSlot(doc, "slot-mind-tactical-system", MIND_TACTICAL_SYSTEM_NODES);
   mountPanelSlot(doc, "slot-onboarding-v61", ONBOARDING_V61_NODES);
   mountPanelSlot(doc, "slot-updates-diagnostics", UPDATES_DIAGNOSTICS_NODES);
+  mountPanelSlot(doc, "slot-smart-home-matter", SMART_HOME_MATTER_NODES);
+  mountPanelSlot(doc, "slot-plugins-formal-badges", PLUGINS_FORMAL_BADGES_NODES);
+  mountPanelSlot(doc, "slot-dreaming3-compartments", DREAMING3_COMPARTMENTS_NODES);
 }

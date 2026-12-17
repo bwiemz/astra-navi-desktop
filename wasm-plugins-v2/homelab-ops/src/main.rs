@@ -11,6 +11,8 @@
 //! - Structured approval-gated `homelab.service_restart` validated against `SAFE_UNIT_RE`
 //!   (`^[a-zA-Z0-9_.@-]{1,64}$`), `is_private_lan_host`, and `handsOff` — ZERO raw shell strings!
 
+mod policy_core;
+
 use std::io::{self, BufRead, Write};
 
 #[derive(Debug, Clone)]
@@ -271,21 +273,13 @@ fn host_call(frame_json: &str, channel: &str) -> Result<JsonVal, String> {
 }
 
 /// Validates `SAFE_UNIT_RE`: `^[a-zA-Z0-9_.@-]{1,64}$` (zero shell metacharacters).
+/// Delegates directly to the Verus-verified pure-Rust functional core (`policy_core.rs`).
 fn is_safe_unit(unit: &str) -> bool {
-    !unit.is_empty()
-        && unit.len() <= 64
-        && unit
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'@' | b'-'))
+    policy_core::is_safe_unit_bytes(unit.as_bytes())
 }
 
 fn is_safe_node_name(node: &str) -> bool {
-    !node.is_empty()
-        && node.len() <= 63
-        && node
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-        && !node.contains("..")
+    policy_core::is_safe_node_name_bytes(node.as_bytes())
 }
 
 fn parse_ipv4(raw: &str) -> Option<[u8; 4]> {
@@ -301,19 +295,7 @@ fn parse_ipv4(raw: &str) -> Option<[u8; 4]> {
 }
 
 fn is_non_metadata_private_ipv4(octets: [u8; 4]) -> bool {
-    let [a, b, _, _] = octets;
-    if a == 0 || a >= 224 {
-        return false;
-    }
-    if a == 169 && b == 254 {
-        return false; // Cloud metadata / link-local strictly blocked!
-    }
-    a == 10
-        || a == 127
-        || (a == 100 && (64..=127).contains(&b))
-        || (a == 172 && (16..=31).contains(&b))
-        || (a == 192 && b == 168)
-        || (a == 198 && (b == 18 || b == 19))
+    policy_core::is_non_metadata_private_ipv4_octets(octets[0], octets[1], octets[2], octets[3])
 }
 
 fn parse_ipv6_groups(raw: &str) -> Option<[u16; 8]> {

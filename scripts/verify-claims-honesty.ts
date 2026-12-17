@@ -36,9 +36,6 @@ export const AUDITED_SIMULATOR_CORE_MODULES: ReadonlySet<string> = new Set([
   "dconstrainCompiler.ts",
   "hostRamKvTiering.ts",
   "reachyMiniSimulator.ts",
-  "matter14Local.ts",
-  "proofCarryingWasi.ts",
-  "dreaming3Compartments.ts",
 ]);
 
 /**
