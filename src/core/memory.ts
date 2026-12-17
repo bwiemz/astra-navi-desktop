@@ -4160,7 +4160,7 @@ export class MemoryStore {
     }
 
     const orderedCandidates = [...pinned, ...always, ...recent];
-    const supersededIds = findSupersededSnapshotNoteIds(orderedCandidates);
+    const supersededIds = findSupersededSnapshotNoteIds(orderedCandidates, insertionOrder);
     const shownIds = new Set<string>();
     for (const memory of orderedCandidates) {
       if (supersededIds.has(memory.id)) continue;
@@ -4803,16 +4803,35 @@ function snapshotSubjectTokens(text: string, excludeWords: ReadonlySet<string>):
   return out;
 }
 
+function isSnapshotNoteStrictlyNewer(
+  candidateNewer: Memory,
+  candidateOlder: Memory,
+  insertionOrder: ReadonlyMap<string, number>,
+): boolean {
+  const newerMs = Date.parse(candidateNewer.updatedAt);
+  const olderMs = Date.parse(candidateOlder.updatedAt);
+  if (Number.isFinite(newerMs) && Number.isFinite(olderMs) && newerMs !== olderMs) {
+    return newerMs > olderMs;
+  }
+  const cmp = candidateNewer.updatedAt.localeCompare(candidateOlder.updatedAt);
+  if (cmp !== 0) return cmp > 0;
+  return (insertionOrder.get(candidateNewer.id) ?? 0) > (insertionOrder.get(candidateOlder.id) ?? 0);
+}
+
 /**
- * Non-destructively identifies older notes in a newest-first `snapshot()` candidate list that
- * are explicitly superseded by a strictly newer `"switched/moved/changed ... from X to Y"` note
- * of the same kind sharing at least one subject token, so models answer from the newer note
- * directly without mistaking the pair for an unresolved live contradiction.
+ * Non-destructively identifies older notes in a `snapshot()` candidate list that are explicitly
+ * superseded by a strictly newer `"switched/moved/changed ... from X to Y"` note (verified by
+ * `updatedAt` with `insertionOrder` tie-break, matching `filterSupersededMemories`) of the same
+ * kind sharing at least one subject token, so older high-hit or pinned transition notes never
+ * hide strictly newer facts.
  */
-function findSupersededSnapshotNoteIds(orderedNewestFirst: readonly Memory[]): Set<string> {
+function findSupersededSnapshotNoteIds(
+  candidates: readonly Memory[],
+  insertionOrder: ReadonlyMap<string, number>,
+): Set<string> {
   const superseded = new Set<string>();
-  for (let i = 0; i < orderedNewestFirst.length; i += 1) {
-    const newer = orderedNewestFirst[i];
+  for (let i = 0; i < candidates.length; i += 1) {
+    const newer = candidates[i];
     if (!newer) continue;
     const match = SNAPSHOT_SWITCH_RE.exec(newer.text);
     if (!match?.[1] || !match[2]) continue;
@@ -4824,9 +4843,11 @@ function findSupersededSnapshotNoteIds(orderedNewestFirst: readonly Memory[]): S
     if (subjectTokens.size === 0) continue;
     const oldRe = new RegExp(`\\b${escapeSnapshotRe(oldVal)}\\b`, "i");
     const newRe = new RegExp(`\\b${escapeSnapshotRe(newVal)}\\b`, "i");
-    for (let j = i + 1; j < orderedNewestFirst.length; j += 1) {
-      const older = orderedNewestFirst[j];
+    for (let j = 0; j < candidates.length; j += 1) {
+      if (j === i) continue;
+      const older = candidates[j];
       if (!older || older.kind !== newer.kind || older.pinned === true) continue;
+      if (!isSnapshotNoteStrictlyNewer(newer, older, insertionOrder)) continue;
       if (!oldRe.test(older.text) || newRe.test(older.text)) continue;
       const olderLower = older.text.toLowerCase();
       if ([...subjectTokens].some((tok) => olderLower.includes(tok))) {

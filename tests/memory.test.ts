@@ -313,4 +313,73 @@ describe("MemoryStore.scored: word rarity is counted once per search", () => {
     expect(snap).not.toContain("Ubuntu 22.04");
     expect(store.all()).toHaveLength(2);
   });
+
+  it("never lets an older high-hit or pinned transition note hide a strictly newer note in snapshot()", async () => {
+    const olderHighHit: Memory = {
+      id: "oldhit01",
+      kind: "fact",
+      text: "Captain switched main workstation from Arch to Fedora.",
+      points: [],
+      tags: [],
+      createdAt: "2025-01-01T00:00:00.000Z",
+      updatedAt: "2025-01-01T00:00:00.000Z",
+      hits: 100,
+    };
+    const newerFact: Memory = {
+      id: "newarch1",
+      kind: "fact",
+      text: "Captain main workstation runs Arch Linux again.",
+      points: [],
+      tags: [],
+      createdAt: "2026-12-01T00:00:00.000Z",
+      updatedAt: "2026-12-01T00:00:00.000Z",
+      hits: 0,
+    };
+    await writeFile(file, JSON.stringify({ version: 1, memories: [olderHighHit, newerFact] }), "utf8");
+    const store1 = new MemoryStore(file);
+    await store1.load();
+    const snap1 = store1.snapshot(4000);
+    expect(snap1).toContain("Arch Linux again");
+    expect(snap1).toContain("from Arch to Fedora");
+
+    const olderPinned: Memory = { ...olderHighHit, id: "oldpin01", hits: 1, pinned: true };
+    await writeFile(file, JSON.stringify({ version: 1, memories: [olderPinned, newerFact] }), "utf8");
+    const store2 = new MemoryStore(file);
+    await store2.load();
+    const snap2 = store2.snapshot(4000);
+    expect(snap2).toContain("Arch Linux again");
+    expect(snap2).toContain("from Arch to Fedora");
+
+    // Conversely, a strictly newer transition note still supersedes an older higher-hit fact.
+    const olderUbuntuHighHit: Memory = {
+      id: "oldubu01",
+      kind: "fact",
+      text: "Captain's main workstation runs Ubuntu 22.04.",
+      points: [],
+      tags: [],
+      createdAt: "2025-01-01T00:00:00.000Z",
+      updatedAt: "2025-01-01T00:00:00.000Z",
+      hits: 50,
+    };
+    const newerArchSwitch: Memory = {
+      id: "newsw001",
+      kind: "fact",
+      text: "Captain switched the main workstation from Ubuntu to Arch Linux.",
+      points: [],
+      tags: [],
+      createdAt: "2026-12-01T00:00:00.000Z",
+      updatedAt: "2026-12-01T00:00:00.000Z",
+      hits: 0,
+    };
+    await writeFile(
+      file,
+      JSON.stringify({ version: 1, memories: [olderUbuntuHighHit, newerArchSwitch] }),
+      "utf8",
+    );
+    const store3 = new MemoryStore(file);
+    await store3.load();
+    const snap3 = store3.snapshot(4000);
+    expect(snap3).toContain("Arch Linux");
+    expect(snap3).not.toContain("Ubuntu 22.04");
+  });
 });
