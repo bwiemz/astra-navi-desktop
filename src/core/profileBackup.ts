@@ -52,6 +52,7 @@ import { LESSONS_SEALED_FILE } from "./lessons.ts";
 import { OPEN_LOOPS_SEALED_FILE } from "./openLoops.ts";
 import { MISSION_LEASE_FILENAME } from "./missionLease.ts";
 import { PROACTIVE_RULES_SEALED_FILE } from "./proactiveTuning.ts";
+import { PROJECT_KNOWLEDGE_GRAPH_SEALED_FILE } from "./projectKnowledgeGraph.ts";
 import { PROJECT_WATCH_LEDGER_SEALED_FILE } from "./projectWatchLedger.ts";
 import { CRASH_HEALTH_SEALED_FILE } from "./crashReport.ts";
 import { ERASURE_RECEIPTS_SEALED_FILE } from "./erasureCascade.ts";
@@ -199,6 +200,7 @@ export const PROFILE_STATE_NAME_PATTERNS: readonly RegExp[] = [
   // The shared stories he saved (C1); by pattern, as the named list is held at 36 entries.
   new RegExp(`^${STORIES_SEALED_FILE.replaceAll(".", "\\.")}$`),
   new RegExp(`^${MEMORY_OS_SEALED_FILE.replaceAll(".", "\\.")}$`),
+  new RegExp(`^${PROJECT_KNOWLEDGE_GRAPH_SEALED_FILE.replaceAll(".", "\\.")}$`),
 ];
 /** True for a name `PROFILE_STATE_NAME_PATTERNS` takes. */
 export function isPatternStateFile(name: string): boolean {

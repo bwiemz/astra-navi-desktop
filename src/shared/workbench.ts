@@ -1,6 +1,7 @@
 import type { MissionControlBridge } from "./missionControl.ts";
 import type { StudioToolsBridge } from "./studioTools.ts";
 import type { WebMcpWorkbenchBridge } from "./v61IfcWebMcpIpc.ts";
+import type { ProjectGraphWorkbenchBridge } from "./v64ProjectGraphIpc.ts";
 import type { Wave2Bridge } from "./wave2Control.ts";
 
 /**
@@ -16,7 +17,8 @@ export type WorkbenchTab =
   | "audio"
   | "avatar"
   | "extensions"
-  | "browser";
+  | "browser"
+  | "project-graph";
 
 export interface WorkbenchTabMeta {
   id: WorkbenchTab;
@@ -33,6 +35,11 @@ export const WORKBENCH_TABS: readonly WorkbenchTabMeta[] = [
   { id: "avatar", label: "Avatar Studio", shortDesc: "Stage framing, lighting & props" },
   { id: "extensions", label: "Extensions & Sync", shortDesc: "Vault RAG, LAN peers & plugins" },
   { id: "browser", label: "Browser Tools", shortDesc: "WebMCP origins, schemas & kill-switch" },
+  {
+    id: "project-graph",
+    label: "Project Timeline & Graph",
+    shortDesc: "Bi-temporal facts, AST symbols & L0-L3 mastery",
+  },
 ];
 
 export interface WorkbenchBridge {
@@ -40,6 +47,7 @@ export interface WorkbenchBridge {
   studioTools: StudioToolsBridge;
   wave2: Wave2Bridge;
   webMcp: WebMcpWorkbenchBridge;
+  projectGraph: ProjectGraphWorkbenchBridge;
   onSelectTab(cb: (tab: WorkbenchTab) => void): () => void;
   /** Her repair log changed: the Repair log card reads it again. Carries nothing. */
   onRepairsChanged(cb: () => void): () => void;

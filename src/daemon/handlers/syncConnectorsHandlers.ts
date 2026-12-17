@@ -52,6 +52,8 @@ import {
   type UniversalClipboardBridge,
   type UniversalClipboardBridgeOptions,
 } from "../../core/universalClipboard.ts";
+import type { LessonsStore } from "../../core/lessons.ts";
+import type { ProjectKnowledgeGraphStore } from "../../core/projectKnowledgeGraph.ts";
 import type { PlatformAdapter } from "../../core/platform/adapter.ts";
 import type { Recall } from "../../core/recall.ts";
 import type { SkillIndexEntry, SkillMdLoader } from "../../core/skillMdLoader.ts";
@@ -129,6 +131,8 @@ export interface SyncConnectorsHandlerDeps {
   getInterruptionTelemetry?: () => InterruptionTelemetryStore | null;
   getHostRamKvTier?: () => HostRamKvTierManager | null;
   getDreaming3Compartments?: () => Dreaming3CompartmentManager | null;
+  getProjectKnowledgeGraph?: () => ProjectKnowledgeGraphStore | null;
+  getLessons?: () => LessonsStore | null;
   getSkillLoader: () => SkillMdLoader | null;
   getImportedSkillRecord: () => ImportedSkillRecord | null;
   getListenersStatus: () => ListenersRuntimeStatus;
@@ -887,6 +891,7 @@ export function createSyncConnectorsHandlers(
   async function executeErasureCascade(input: {
     targetIds?: readonly string[];
     compartmentId?: string;
+    projectId?: string;
     sessionId?: string;
     cassetteId?: string;
     matchTokens?: readonly string[];
@@ -897,6 +902,7 @@ export function createSyncConnectorsHandlers(
     return executeCryptographicErasure({
       targetIds: input.targetIds,
       ...(input.compartmentId ? { compartmentId: input.compartmentId } : {}),
+      ...(input.projectId ? { projectId: input.projectId } : {}),
       ...(input.sessionId ? { sessionId: input.sessionId } : {}),
       ...(input.cassetteId ? { cassetteId: input.cassetteId } : {}),
       matchTokens: input.matchTokens,
@@ -915,6 +921,8 @@ export function createSyncConnectorsHandlers(
         dataDir: deps.dataPath,
         receiptStore: getErasureReceiptStore(),
         dreaming3Compartments: deps.getDreaming3Compartments?.() ?? null,
+        projectKnowledgeGraph: deps.getProjectKnowledgeGraph?.() ?? null,
+        lessonsStore: deps.getLessons?.() ?? null,
       },
     });
   }

@@ -10,9 +10,11 @@ import { writeFileDurably } from "./durableFile.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
 import type { HostRamKvTierManager } from "./hostRamKvTiering.ts";
 import type { InterruptionTelemetryStore } from "./interruptionTelemetry.ts";
+import type { LessonsStore } from "./lessons.ts";
 import type { MemoryStore } from "./memory.ts";
 import { digestErasureIdentifier, type MemoryOsStore } from "./memoryOs.ts";
 import type { PeerStateSyncEngine, SignedErasureTombstone } from "./peerSync.ts";
+import type { ProjectKnowledgeGraphStore } from "./projectKnowledgeGraph.ts";
 import { SealedDocument } from "./sealedFile.ts";
 import { withoutSecrets } from "./secrets.ts";
 import {
@@ -141,6 +143,17 @@ export const ErasureCascadeReceiptSchema = z.object({
         stagingManifestsCleared: z.number().int().min(0),
       })
       .optional(),
+    projectKnowledgeGraph: z
+      .object({
+        executed: z.boolean(),
+        purgedFactNodes: z.number().int().min(0),
+        purgedAstSymbols: z.number().int().min(0),
+        purgedAstEdges: z.number().int().min(0),
+        purgedResolutionEpisodes: z.number().int().min(0),
+        purgedMasteryRecords: z.number().int().min(0),
+        residualRows: z.number().int().min(0),
+      })
+      .optional(),
   }),
   prevReceiptHash: z.string().regex(SHA256_RE).nullable(),
   receiptHash: z.string().regex(SHA256_RE),
@@ -188,11 +201,19 @@ export interface ErasureCascadeSurfaces {
   readonly dreaming3BaseModelSha256?: string;
   /** Whether to retrain remaining clean records after shredding affected compartment adapters (default `false` for full wipe). */
   readonly dreaming3RetrainRemaining?: boolean;
+  /** Optional Phase v6.4 Bi-Temporal Project Knowledge Graph purged atomically across all 7 surfaces. */
+  readonly projectKnowledgeGraph?: Pick<
+    ProjectKnowledgeGraphStore,
+    "purgeProject" | "inspectProjectTextForAudit"
+  > | null;
+  /** Optional LessonsStore whose project-scoped mastery records are purged alongside project erasure. */
+  readonly lessonsStore?: Pick<LessonsStore, "purgeProjectMastery"> | null;
 }
 
 export interface ErasureCascadeRequest {
   readonly targetIds?: readonly string[];
   readonly compartmentId?: string;
+  readonly projectId?: string;
   readonly sessionId?: string;
   readonly cassetteId?: string;
   readonly matchTokens?: readonly string[];
@@ -670,8 +691,12 @@ export async function executeCryptographicErasure(
     ...new Set((request.targetIds ?? []).map((id) => id.trim()).filter(Boolean)),
   ];
   const compartmentId = request.compartmentId?.trim() || undefined;
+  const projectId = request.projectId?.trim() || undefined;
   const matchTokens = [
-    ...new Set((request.matchTokens ?? []).map((t) => t.trim()).filter(Boolean)),
+    ...new Set([
+      ...(request.matchTokens ?? []).map((t) => t.trim()).filter(Boolean),
+      ...(projectId ? [projectId] : []),
+    ]),
   ];
 
   // Expand cascade IDs across Surfaces 2 & 3 first so downstream surfaces purge descendants too.
@@ -679,6 +704,51 @@ export async function executeCryptographicErasure(
   // dangling references, so cross-compartment derived summaries/notes/skills are discovered
   // and purged cleanly even when no `matchTokens` are provided!
   const expandedCascadeIds = new Set<string>(initialTargetIds);
+  if (projectId) expandedCascadeIds.add(projectId);
+
+  // Phase v6.4 Project Knowledge Graph + Mastery purge (runs before downstream cascade so purged
+  // fact/episode IDs also propagate into SQLite, MemoryOs, VCR, logs, and peer tombstones).
+  let projectGraphSurface:
+    | {
+        executed: boolean;
+        purgedFactNodes: number;
+        purgedAstSymbols: number;
+        purgedAstEdges: number;
+        purgedResolutionEpisodes: number;
+        purgedMasteryRecords: number;
+        residualRows: number;
+      }
+    | undefined;
+  if (surfaces.projectKnowledgeGraph && (projectId || matchTokens.length > 0)) {
+    const pgRes = await surfaces.projectKnowledgeGraph.purgeProject(projectId ?? "", {
+      matchTokens,
+    });
+    for (const nid of pgRes.purgedNodeIds) expandedCascadeIds.add(nid);
+    let lessonMasteryPurged = 0;
+    if (surfaces.lessonsStore && projectId) {
+      lessonMasteryPurged = await surfaces.lessonsStore.purgeProjectMastery(projectId);
+    }
+    projectGraphSurface = {
+      executed: true,
+      purgedFactNodes: pgRes.purgedFactNodes,
+      purgedAstSymbols: pgRes.purgedAstSymbols,
+      purgedAstEdges: pgRes.purgedAstEdges,
+      purgedResolutionEpisodes: pgRes.purgedResolutionEpisodes,
+      purgedMasteryRecords: pgRes.purgedMasteryRecords + lessonMasteryPurged,
+      residualRows: pgRes.residualRows,
+    };
+  } else if (surfaces.lessonsStore && projectId) {
+    const lessonMasteryPurged = await surfaces.lessonsStore.purgeProjectMastery(projectId);
+    projectGraphSurface = {
+      executed: true,
+      purgedFactNodes: 0,
+      purgedAstSymbols: 0,
+      purgedAstEdges: 0,
+      purgedResolutionEpisodes: 0,
+      purgedMasteryRecords: lessonMasteryPurged,
+      residualRows: 0,
+    };
+  }
   let preShredDescendants: string[] = [];
   if (surfaces.memoryOs) {
     if (compartmentId) {
@@ -1002,6 +1072,7 @@ export async function executeCryptographicErasure(
       },
       ...(hostRamKvTierSurface ? { hostRamKvTier: hostRamKvTierSurface } : {}),
       ...(dreaming3AdaptersSurface ? { dreaming3Adapters: dreaming3AdaptersSurface } : {}),
+      ...(projectGraphSurface ? { projectKnowledgeGraph: projectGraphSurface } : {}),
     },
     prevReceiptHash,
   };
@@ -1091,6 +1162,10 @@ export async function auditErasureCanaryResiduals(input: {
   readonly directoriesToScan?: readonly { surface: string; dir: string }[];
   readonly memoryOs?: MemoryOsStore | null;
   readonly memoryStore?: MemoryStore | null;
+  readonly projectKnowledgeGraph?: Pick<
+    ProjectKnowledgeGraphStore,
+    "inspectProjectTextForAudit"
+  > | null;
   readonly interruptionTelemetry?: InterruptionTelemetryStore | null;
   readonly crashHealth?: CrashHealthStore | null;
   readonly receiptStore?: ErasureReceiptStore | null;
@@ -1135,6 +1210,18 @@ export async function auditErasureCanaryResiduals(input: {
     scannedSurfaces.push("memoryOs:logical_hypergraph");
     const json = await input.memoryOs.inspectActiveTextForAudit();
     scanBufferForCanaries("memoryOs", "logical_hypergraph", Buffer.from(json, "utf8"), input.canaries, leaks);
+  }
+
+  if (input.projectKnowledgeGraph) {
+    scannedSurfaces.push("projectKnowledgeGraph:logical");
+    const json = await input.projectKnowledgeGraph.inspectProjectTextForAudit();
+    scanBufferForCanaries(
+      "projectKnowledgeGraph",
+      "logical",
+      Buffer.from(json, "utf8"),
+      input.canaries,
+      leaks,
+    );
   }
 
   if (input.memoryStore) {

@@ -80,6 +80,7 @@ export function buildWorkbenchControllerDeps(ctx: {
     recall: () => ctx.getDaemon()?.getRecall() ?? null,
     brain: () => ctx.getDaemon()?.getBrain() ?? null,
     roomProtocols: () => ctx.getDaemon()?.getRoomProtocols() ?? null,
+    projectGraph: () => ctx.getDaemon()?.getProjectGraph() ?? null,
     attachedClient: () => ctx.getAttachedClient(),
     repairList: ctx.readRepairListRpc,
     retryBrainRepair: () => {

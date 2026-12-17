@@ -1,6 +1,16 @@
 import { randomUUID } from "node:crypto";
 import type { EncryptedStore } from "./encryptedStore.ts";
 import { sanitizeCoachText } from "./guidedCoachCore.ts";
+import {
+  advanceSkillMastery,
+  computeLessonMasteryLevel,
+  createSkillMasteryRecord,
+  MASTERY_LEVELS,
+  resetSkillMastery,
+  setManualSkillMastery,
+  type MasteryLevel,
+  type SkillMasteryRecord,
+} from "./lessonFading.ts";
 import { LessonRefusedError, validateOutcomeAtSave, type OutcomeDeps } from "./lessonOutcome.ts";
 import type { Lesson, LessonAttempt, LessonOutcome, LessonStep } from "./lessonTypes.ts";
 import { SealedDocument } from "./sealedFile.ts";
@@ -155,8 +165,54 @@ function parseLesson(raw: unknown): Lesson | null {
   return lesson;
 }
 
+function parseMasteryRecord(raw: unknown): SkillMasteryRecord | null {
+  if (!isRecord(raw)) return null;
+  const {
+    skillId,
+    skillName,
+    projectId,
+    level,
+    successfulSessions,
+    consecutiveCleanRuns,
+    recentErrors,
+    hintEscalations,
+    manualOverride,
+    showFullSolutionOptIn,
+    updatedAt,
+  } = raw;
+  if (typeof skillId !== "string" || skillId.trim() === "" || skillId.length > 128) return null;
+  if (typeof skillName !== "string" || skillName.trim() === "" || skillName.length > 180) return null;
+  if (typeof level !== "string" || !MASTERY_LEVELS.includes(level as MasteryLevel)) return null;
+  if (!isStamp(updatedAt)) return null;
+  if (projectId !== undefined && (typeof projectId !== "string" || projectId.length > 128)) return null;
+  if (
+    manualOverride !== null &&
+    manualOverride !== undefined &&
+    (typeof manualOverride !== "string" || !MASTERY_LEVELS.includes(manualOverride as MasteryLevel))
+  ) {
+    return null;
+  }
+  const intCount = (v: unknown): number =>
+    typeof v === "number" && Number.isInteger(v) && v >= 0 ? v : 0;
+  return {
+    skillId: skillId.trim(),
+    skillName: skillName.trim(),
+    ...(typeof projectId === "string" && projectId.trim() ? { projectId: projectId.trim() } : {}),
+    level: level as MasteryLevel,
+    successfulSessions: intCount(successfulSessions),
+    consecutiveCleanRuns: intCount(consecutiveCleanRuns),
+    recentErrors: intCount(recentErrors),
+    hintEscalations: intCount(hintEscalations),
+    manualOverride: (manualOverride as MasteryLevel | null | undefined) ?? null,
+    showFullSolutionOptIn: showFullSolutionOptIn === true,
+    updatedAt,
+  };
+}
+
 /** The lessons a document holds, or null when the document as a whole cannot be used. */
-function parseDocument(text: string): { lessons: Lesson[]; droppedSome: boolean } | null {
+function parseDocument(
+  text: string,
+): { lessons: Lesson[]; mastery: SkillMasteryRecord[]; droppedSome: boolean } | null {
   let raw: unknown;
   try {
     raw = JSON.parse(text);
@@ -171,7 +227,14 @@ function parseDocument(text: string): { lessons: Lesson[]; droppedSome: boolean 
     if (lesson) lessons.push(lesson);
     else droppedSome = true;
   }
-  return { lessons, droppedSome };
+  const mastery: SkillMasteryRecord[] = [];
+  if (Array.isArray(raw["mastery"])) {
+    for (const entry of raw["mastery"] as unknown[]) {
+      const parsed = parseMasteryRecord(entry);
+      if (parsed) mastery.push(parsed);
+    }
+  }
+  return { lessons, mastery, droppedSome };
 }
 
 /** A bad attempt must never be stored: it would cost the whole lesson on the next load. */
@@ -201,6 +264,7 @@ export class LessonsStore {
   private readonly now: () => number;
   private readonly outcomeDeps: OutcomeDeps;
   private lessons: Lesson[] = [];
+  private masteryRecords: SkillMasteryRecord[] = [];
   private chain: Promise<unknown> = Promise.resolve();
   /** Set once the file has been read; a change made before that reads it first. */
   private loaded = false;
@@ -228,20 +292,24 @@ export class LessonsStore {
     } catch {
       // The sealed copy did not open; `read` has already marked it to be kept aside.
       this.lessons = [];
+      this.masteryRecords = [];
       return;
     }
     if (text === null) {
       this.lessons = [];
+      this.masteryRecords = [];
       return;
     }
     const parsed = parseDocument(text);
     if (!parsed) {
       this.doc.keepAsideOnNextWrite();
       this.lessons = [];
+      this.masteryRecords = [];
       return;
     }
     if (parsed.droppedSome) this.doc.keepAsideOnNextWrite();
     this.lessons = parsed.lessons;
+    this.masteryRecords = parsed.mastery;
   }
 
   list(): Lesson[] {
@@ -366,6 +434,188 @@ export class LessonsStore {
       // Removing a copy that did not open is intended here: he asked to delete them all.
       await this.doc.remove();
       this.lessons = [];
+      this.masteryRecords = [];
+    });
+  }
+
+  /** Returns the derived L0–L3 MasteryLevel for a saved lesson from its recorded attempts. */
+  getLessonMasteryLevel(lessonId: string): MasteryLevel {
+    const found = this.lessons.find((l) => l.id === lessonId);
+    return found ? computeLessonMasteryLevel(found) : "L0";
+  }
+
+  /** Lists persisted per-skill L0–L3 Mastery records (optionally scoped to `projectId`). */
+  listMastery(projectId?: string): SkillMasteryRecord[] {
+    return this.masteryRecords
+      .filter((m) => !projectId || m.projectId === projectId)
+      .map((m) => ({ ...m }));
+  }
+
+  getMastery(skillId: string, projectId?: string): SkillMasteryRecord | null {
+    const found = this.masteryRecords.find(
+      (m) => m.skillId === skillId && (!projectId || m.projectId === projectId),
+    );
+    return found ? { ...found } : null;
+  }
+
+  async upsertMastery(input: {
+    skillId: string;
+    skillName: string;
+    projectId?: string;
+    level?: MasteryLevel;
+    showFullSolutionOptIn?: boolean;
+  }): Promise<SkillMasteryRecord> {
+    return this.serial(async () => {
+      const skillId = sanitizeCoachText(input.skillId, 128);
+      const skillName = sanitizeCoachText(input.skillName, 180) || skillId;
+      const projectId = input.projectId ? sanitizeCoachText(input.projectId, 128) : undefined;
+      if (!skillId) refuse("Give the mastery record a skillId.");
+      const next = structuredClone(this.masteryRecords);
+      const idx = next.findIndex(
+        (m) => m.skillId === skillId && (m.projectId ?? "") === (projectId ?? ""),
+      );
+      const stamp = this.now();
+      const existing = idx >= 0 ? next[idx] : undefined;
+      let record: SkillMasteryRecord;
+      if (existing) {
+        record = {
+          ...existing,
+          skillName,
+          ...(input.level ? { level: input.level, manualOverride: input.level } : {}),
+          ...(input.showFullSolutionOptIn !== undefined
+            ? { showFullSolutionOptIn: input.showFullSolutionOptIn }
+            : {}),
+          updatedAt: stamp,
+        };
+        next[idx] = record;
+      } else {
+        record = createSkillMasteryRecord({
+          skillId,
+          skillName,
+          projectId,
+          level: input.level ?? "L0",
+          showFullSolutionOptIn: input.showFullSolutionOptIn ?? false,
+          nowMs: stamp,
+        });
+        next.push(record);
+      }
+      await this.commit(this.lessons, next);
+      return { ...record };
+    });
+  }
+
+  async recordMasteryOutcome(input: {
+    skillId: string;
+    skillName?: string;
+    projectId?: string;
+    succeeded: boolean;
+    helpEscalated?: boolean;
+    shownFullSolution?: boolean;
+    errorCount?: number;
+  }): Promise<SkillMasteryRecord> {
+    return this.serial(async () => {
+      const skillId = sanitizeCoachText(input.skillId, 128);
+      const projectId = input.projectId ? sanitizeCoachText(input.projectId, 128) : undefined;
+      if (!skillId) refuse("Give the mastery record a skillId.");
+      const next = structuredClone(this.masteryRecords);
+      const idx = next.findIndex(
+        (m) => m.skillId === skillId && (m.projectId ?? "") === (projectId ?? ""),
+      );
+      const stamp = this.now();
+      const existing = idx >= 0 ? next[idx] : undefined;
+      const base =
+        existing ??
+        createSkillMasteryRecord({
+          skillId,
+          skillName: sanitizeCoachText(input.skillName ?? skillId, 180) || skillId,
+          projectId,
+          nowMs: stamp,
+        });
+      const updated = advanceSkillMastery(base, {
+        succeeded: input.succeeded,
+        helpEscalated: input.helpEscalated,
+        shownFullSolution: input.shownFullSolution,
+        errorCount: input.errorCount,
+        nowMs: stamp,
+      });
+      if (idx >= 0) next[idx] = updated;
+      else next.push(updated);
+      await this.commit(this.lessons, next);
+      return { ...updated };
+    });
+  }
+
+  async setMasteryLevel(
+    skillId: string,
+    level: MasteryLevel,
+    projectId?: string,
+  ): Promise<SkillMasteryRecord | null> {
+    if (!MASTERY_LEVELS.includes(level)) {
+      refuse(`Mastery level must be one of ${MASTERY_LEVELS.join(", ")}.`);
+    }
+    return this.serial(async () => {
+      const next = structuredClone(this.masteryRecords);
+      const idx = next.findIndex(
+        (m) => m.skillId === skillId && (!projectId || m.projectId === projectId),
+      );
+      const existing = idx >= 0 ? next[idx] : undefined;
+      if (!existing) return null;
+      const updated = setManualSkillMastery(existing, level, this.now());
+      next[idx] = updated;
+      await this.commit(this.lessons, next);
+      return { ...updated };
+    });
+  }
+
+  async resetMastery(skillId: string, projectId?: string): Promise<SkillMasteryRecord | null> {
+    return this.serial(async () => {
+      const next = structuredClone(this.masteryRecords);
+      const idx = next.findIndex(
+        (m) => m.skillId === skillId && (!projectId || m.projectId === projectId),
+      );
+      const existing = idx >= 0 ? next[idx] : undefined;
+      if (!existing) return null;
+      const updated = resetSkillMastery(existing, this.now());
+      next[idx] = updated;
+      await this.commit(this.lessons, next);
+      return { ...updated };
+    });
+  }
+
+  async setShowFullSolutionOptIn(
+    skillId: string,
+    enabled: boolean,
+    projectId?: string,
+  ): Promise<SkillMasteryRecord | null> {
+    return this.serial(async () => {
+      const next = structuredClone(this.masteryRecords);
+      const idx = next.findIndex(
+        (m) => m.skillId === skillId && (!projectId || m.projectId === projectId),
+      );
+      const existing = idx >= 0 ? next[idx] : undefined;
+      if (!existing) return null;
+      const updated: SkillMasteryRecord = {
+        ...existing,
+        showFullSolutionOptIn: enabled === true,
+        updatedAt: this.now(),
+      };
+      next[idx] = updated;
+      await this.commit(this.lessons, next);
+      return { ...updated };
+    });
+  }
+
+  /** Removes 100% of Mastery records scoped to `projectId` (wired into 7-surface erasure). */
+  async purgeProjectMastery(projectId: string): Promise<number> {
+    return this.serial(async () => {
+      const cleanPid = projectId.trim();
+      if (!cleanPid) return 0;
+      const kept = this.masteryRecords.filter((m) => m.projectId !== cleanPid);
+      const removed = this.masteryRecords.length - kept.length;
+      if (removed > 0) {
+        await this.commit(this.lessons, kept);
+      }
+      return removed;
     });
   }
 
@@ -428,9 +678,17 @@ export class LessonsStore {
   }
 
   /** Writes `next`, and only when that worked makes it the state. */
-  private async commit(next: Lesson[]): Promise<void> {
-    await this.doc.write(JSON.stringify({ version: 1, lessons: next }));
-    this.lessons = next;
+  private async commit(
+    nextLessons: Lesson[],
+    nextMastery: SkillMasteryRecord[] = this.masteryRecords,
+  ): Promise<void> {
+    const payload =
+      nextMastery.length > 0
+        ? { version: 1, lessons: nextLessons, mastery: nextMastery }
+        : { version: 1, lessons: nextLessons };
+    await this.doc.write(JSON.stringify(payload));
+    this.lessons = nextLessons;
+    this.masteryRecords = nextMastery;
   }
 
   /**

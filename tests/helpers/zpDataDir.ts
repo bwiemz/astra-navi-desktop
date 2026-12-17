@@ -774,6 +774,10 @@ export const SEALED_FILES: readonly (readonly [string, string])[] = [
     "project-watch-ledger",
     "her inspectable watched projects, per-target build state, and verified alert retirement ledger",
   ],
+  [
+    "project-knowledge-graph",
+    "her bi-temporal owner_projects knowledge graph, RepoGraph AST symbol cache, resolution episodes, and per-skill L0-L3 mastery state",
+  ],
   ["update-floor", "her monotonic TUF anti-rollback update floor"],
   ["updater-state", "her signed updater channel, staged update, quarantine, and boot-health rollback state"],
   ["crash-health", "her local opt-in sanitized crash ledger and session crash-free health counters"],

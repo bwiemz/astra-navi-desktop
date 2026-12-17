@@ -6,6 +6,15 @@ import {
   type AntiCheatBoundaryGuard,
 } from "./antiCheatGuard.ts";
 import type { ExclusionPolicy } from "./exclusionPolicy.ts";
+import {
+  buildAntiCollapsePromptGuardrail,
+  describeScaffoldingForLevel,
+  evaluateAntiCollapseTurn,
+  type AdaptiveScaffoldingProfile,
+  type AntiCollapseTurnDecision,
+  type HintRung,
+  type MasteryLevel,
+} from "./lessonFading.ts";
 import { forgetListed } from "./operateRules.ts";
 import type { PlatformAdapter } from "./platform/adapter.ts";
 import {
@@ -81,6 +90,11 @@ export interface CoachPractice {
   asking?: "which-part" | "did-it-work";
   /** While "Which part?" is asked: each step's number and title, one button each on the card. */
   parts?: CoachPracticePart[];
+  /** Phase v6.4 Contingent Fading-Scaffolding mastery state (L0–L3). */
+  masteryLevel?: MasteryLevel;
+  scaffolding?: AdaptiveScaffoldingProfile;
+  showFullSolutionEnabled?: boolean;
+  hintRung?: HintRung;
 }
 
 /** One step of a lesson as "Which part?" lists it. */
@@ -542,6 +556,11 @@ interface InternalSession {
   unifiedTarget?: GuidedCoachUnifiedTargetContext;
   bindingId?: string;
   practice?: CoachPractice;
+  /** Phase v6.4 Contingent Fading-Scaffolding & Anti-Collapse state for Practice Mode. */
+  masteryLevel?: MasteryLevel;
+  showFullSolutionEnabled: boolean;
+  hintRungIndex: number;
+  repeatedErrors: number;
   /** Per step index: the newest resolution (or template swap) started, so an older one cannot write. */
   resolveGen: Map<number, number>;
 }
@@ -645,6 +664,7 @@ export class GuidedCoach {
             }))
           : oldParts;
     session.practice = {
+      ...session.practice,
       lessonId,
       name,
       ...(say ? { say } : {}),
@@ -652,7 +672,123 @@ export class GuidedCoach {
       ...(asking ? { asking } : {}),
       ...(parts && parts.length > 0 ? { parts } : {}),
     };
+    if (!say) {
+      delete session.practice.say;
+      delete session.practice.sayNamesFile;
+    }
+    if (!asking) delete session.practice.asking;
+    if (!parts || parts.length === 0) delete session.practice.parts;
     this.emitUpdate(session);
+  }
+
+  /**
+   * Configures the active Practice Mode session's L0–L3 Mastery State and explicit
+   * "Show full solution" opt-in toggle, re-emitting the adaptive scaffolding profile.
+   */
+  setPracticeMasteryState(
+    sessionId: string,
+    state: {
+      masteryLevel: MasteryLevel;
+      showFullSolutionEnabled?: boolean;
+      repeatedErrors?: number;
+      userAskedShowMeHow?: boolean;
+      showHighlightClicked?: boolean;
+    },
+  ): AdaptiveScaffoldingProfile | null {
+    const session = this.findSession(sessionId);
+    if (!session || !session.active || !session.practice) return null;
+    session.masteryLevel = state.masteryLevel;
+    if (state.showFullSolutionEnabled !== undefined) {
+      session.showFullSolutionEnabled = state.showFullSolutionEnabled === true;
+    }
+    if (state.repeatedErrors !== undefined) {
+      session.repeatedErrors = Math.max(0, Math.trunc(state.repeatedErrors));
+    }
+    const profile = describeScaffoldingForLevel(state.masteryLevel, {
+      repeatedErrors: session.repeatedErrors,
+      userAskedShowMeHow: state.userAskedShowMeHow,
+      showHighlightClicked: state.showHighlightClicked,
+    });
+    session.practice = {
+      ...session.practice,
+      masteryLevel: state.masteryLevel,
+      scaffolding: profile,
+      showFullSolutionEnabled: session.showFullSolutionEnabled,
+    };
+    this.emitUpdate(session);
+    return profile;
+  }
+
+  /** Explicitly toggles "Show full solution" opt-in for an active Practice Mode session. */
+  setShowFullSolutionOptIn(sessionId: string, enabled: boolean): boolean {
+    const session = this.findSession(sessionId);
+    if (!session || !session.active || !session.practice) return false;
+    session.showFullSolutionEnabled = enabled === true;
+    session.practice = {
+      ...session.practice,
+      showFullSolutionEnabled: session.showFullSolutionEnabled,
+    };
+    this.emitUpdate(session);
+    return true;
+  }
+
+  /** Builds the deterministic Anti-Collapse prompt guardrail for an active Practice Mode session. */
+  getPracticePromptGuardrail(sessionId?: string): string | null {
+    const session = this.findSession(sessionId);
+    if (!session || !session.active || !session.practice) return null;
+    return buildAntiCollapsePromptGuardrail({
+      skillName: session.practice.name,
+      masteryLevel: session.masteryLevel ?? "L0",
+      currentHintRung: session.hintRungIndex,
+      showFullSolutionEnabled: session.showFullSolutionEnabled,
+    });
+  }
+
+  /**
+   * Evaluates a user turn during active Practice Mode under the deterministic Anti-Collapse policy:
+   * frustrated pushback escalates rung-by-rung (`diagnostic_question -> targeted_clue -> visual_highlight`)
+   * and NEVER dumps the full solution unless `showFullSolutionEnabled === true`.
+   */
+  handlePracticeUserTurn(
+    sessionId: string,
+    userUtterance: string,
+    options: {
+      stepDiagnosticQuestion?: string;
+      stepTargetedClue?: string;
+      stepHighlightLabel?: string;
+      stepFullSolution?: string;
+    } = {},
+  ): AntiCollapseTurnDecision | null {
+    const session = this.findSession(sessionId);
+    if (!session || !session.active || !session.practice) return null;
+    const currentStep = session.steps[session.stepIndex];
+    const template = session.templates[session.stepIndex];
+    const stepTitle = currentStep?.title ?? template?.title ?? template?.label ?? session.task;
+    const stepFullSolution =
+      options.stepFullSolution ?? template?.instruction ?? currentStep?.instruction ?? stepTitle;
+
+    const decision = evaluateAntiCollapseTurn({
+      practiceModeActive: true,
+      userUtterance,
+      masteryLevel: session.masteryLevel ?? "L1",
+      currentHintRung: session.hintRungIndex,
+      showFullSolutionEnabled: session.showFullSolutionEnabled,
+      stepTitle,
+      stepDiagnosticQuestion: options.stepDiagnosticQuestion,
+      stepTargetedClue: options.stepTargetedClue,
+      stepHighlightLabel: options.stepHighlightLabel ?? currentStep?.label,
+      stepFullSolution,
+    });
+
+    session.hintRungIndex = decision.nextHintRung;
+    session.practice = {
+      ...session.practice,
+      say: sanitizeCoachText(decision.responseText, 400),
+      hintRung: decision.rung,
+      showFullSolutionEnabled: session.showFullSolutionEnabled,
+    };
+    this.emitUpdate(session);
+    return decision;
   }
 
   /** Returns the `UnifiedTargetBindingRegistry` synced with highlighted Guided Coach steps. */
@@ -1423,7 +1559,12 @@ export class GuidedCoach {
       getTargetLabel?: (task: string, stepIndex: number) => Promise<string>;
       unifiedTarget?: GuidedCoachUnifiedTargetContext;
       /** Walks a lesson he wrote: anchors only to `resolveWindow`, rings only a name match. */
-      practice?: { lessonId: string; name: string };
+      practice?: {
+        lessonId: string;
+        name: string;
+        masteryLevel?: MasteryLevel;
+        showFullSolutionEnabled?: boolean;
+      };
     } = {},
   ): Promise<GuidedCoachSession> {
     const cleanTask = sanitizeCoachText(task, 200) || "Guided walkthrough";
@@ -1484,6 +1625,10 @@ export class GuidedCoach {
       lastAnchorWindow: initialWindow ? { ...initialWindow } : null,
       resolveWindow: options.resolveWindow,
       getTargetLabel: options.getTargetLabel,
+      showFullSolutionEnabled: options.practice?.showFullSolutionEnabled === true,
+      hintRungIndex: 0,
+      repeatedErrors: 0,
+      ...(options.practice?.masteryLevel ? { masteryLevel: options.practice.masteryLevel } : {}),
       ...(options.unifiedTarget ? { unifiedTarget: { ...options.unifiedTarget } } : {}),
       ...(options.unifiedTarget?.bindingId ? { bindingId: options.unifiedTarget.bindingId } : {}),
       ...(options.practice
@@ -1491,6 +1636,13 @@ export class GuidedCoach {
             practice: {
               lessonId: sanitizeCoachText(options.practice.lessonId, 80),
               name: sanitizeCoachText(options.practice.name, 120),
+              ...(options.practice.masteryLevel
+                ? {
+                    masteryLevel: options.practice.masteryLevel,
+                    scaffolding: describeScaffoldingForLevel(options.practice.masteryLevel),
+                    showFullSolutionEnabled: options.practice.showFullSolutionEnabled === true,
+                  }
+                : {}),
             },
           }
         : {}),
@@ -1555,6 +1707,7 @@ export class GuidedCoach {
       session.completed = true;
     }
     session.stepIndex = nextIdx;
+    session.hintRungIndex = 0;
     const step = await this.resolveStep(session, nextIdx, false);
     this.notify(this.emitUpdate(session), onLast ? "completed" : "next");
     return step;
@@ -1570,6 +1723,7 @@ export class GuidedCoach {
     const prevIdx = Math.max(0, session.stepIndex - 1);
     session.completed = false;
     session.stepIndex = prevIdx;
+    session.hintRungIndex = 0;
     const step = await this.resolveStep(session, prevIdx, false);
     this.notify(this.emitUpdate(session), "prev");
     return step;

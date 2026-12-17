@@ -19,9 +19,11 @@ import type { TraceKeeper } from "../core/trace.ts";
 import type { PluginTrustVerifier } from "../core/pluginSigning.ts";
 import type { VaultReindexStats } from "../core/vaultRag.ts";
 import type { AttachedDaemonClient } from "../daemon/attachedClient.ts";
+import type { ProjectGraphController } from "../daemon/handlers/projectGraphHandlers.ts";
 import type { RoomProtocolsController } from "../daemon/handlers/roomProtocolsHandlers.ts";
 import { WORKBENCH_TABS, type WorkbenchTab } from "../shared/workbench.ts";
 import { createMissionControlIpc, type MissionControlDeps } from "./missionControlIpc.ts";
+import { createProjectGraphIpc } from "./projectGraphIpc.ts";
 import { createStudioToolsIpc } from "./studioToolsIpc.ts";
 import { createWave2Ipc } from "./wave2Ipc.ts";
 import { createWebMcpIpc } from "./webMcpIpc.ts";
@@ -61,6 +63,7 @@ export interface WorkbenchDeps {
   recall(): Recall | null;
   brain(): Brain | null;
   roomProtocols?(): RoomProtocolsController | null;
+  projectGraph?(): ProjectGraphController | null;
   attachedClient?(): AttachedDaemonClient | null;
   /** Her daemon's `repair.list` answer, for Mission Control's Repair log card. */
   repairList?(): Promise<unknown>;
@@ -148,6 +151,14 @@ export function createWorkbenchController(deps: WorkbenchDeps): WorkbenchControl
     exclusionPolicy: deps.exclusionPolicy,
     isAuthorizedSender: fromWorkbenchWindow,
   });
+  const projectGraphIpc = createProjectGraphIpc({
+    config: deps.config,
+    workspaceDir: deps.workspaceDir,
+    encryptedStore: deps.encryptedStore,
+    projectGraph: deps.projectGraph,
+    attachedClient: deps.attachedClient,
+    isAuthorizedSender: fromWorkbenchWindow,
+  });
 
   function sendTab(win: BrowserWindow, tab: WorkbenchTab): void {
     win.webContents.send("workbench:select-tab", tab);
@@ -201,6 +212,7 @@ export function createWorkbenchController(deps: WorkbenchDeps): WorkbenchControl
     studioIpc.registerIpc();
     wave2Ipc.registerIpc();
     webMcpIpc.registerIpc();
+    projectGraphIpc.registerIpc();
   }
 
   return {

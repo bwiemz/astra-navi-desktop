@@ -34,6 +34,23 @@ import type {
   WebMcpWorkbenchBridge,
 } from "../shared/v61IfcWebMcpIpc.ts";
 import type {
+  ProjectGraphEraseRequest,
+  ProjectGraphEraseResponse,
+  ProjectGraphIndexWorkspaceRequest,
+  ProjectGraphMatchFailureRequest,
+  ProjectGraphMcpCallRequest,
+  ProjectGraphPracticeTurnRequest,
+  ProjectGraphQuerySymbolsRequest,
+  ProjectGraphRecordEpisodeRequest,
+  ProjectGraphRecordFactRequest,
+  ProjectGraphResetMasteryRequest,
+  ProjectGraphSetMasteryRequest,
+  ProjectGraphShowFullSolutionRequest,
+  ProjectGraphWorkbenchBridge,
+  ProjectGraphWorkbenchSnapshot,
+} from "../shared/v64ProjectGraphIpc.ts";
+import type { ProjectFactQueryInput } from "../core/projectKnowledgeGraph.ts";
+import type {
   WebMcpKillSwitchState,
   WebMcpRegisterPageToolsResult,
 } from "../core/webMcpBridge.ts";
@@ -164,11 +181,41 @@ const webMcp: WebMcpWorkbenchBridge = {
     }>,
 };
 
+const projectGraph: ProjectGraphWorkbenchBridge = {
+  getSnapshot: (projectId?: string) =>
+    ipcRenderer.invoke("project-graph:snapshot", projectId) as Promise<ProjectGraphWorkbenchSnapshot>,
+  recordFact: (input: ProjectGraphRecordFactRequest) =>
+    ipcRenderer.invoke("project-graph:record-fact", input),
+  queryFacts: (input: ProjectFactQueryInput) =>
+    ipcRenderer.invoke("project-graph:query-facts", input),
+  indexWorkspace: (input: ProjectGraphIndexWorkspaceRequest) =>
+    ipcRenderer.invoke("project-graph:index-workspace", input),
+  querySymbols: (input: ProjectGraphQuerySymbolsRequest) =>
+    ipcRenderer.invoke("project-graph:query-symbols", input),
+  recordEpisode: (input: ProjectGraphRecordEpisodeRequest) =>
+    ipcRenderer.invoke("project-graph:record-episode", input),
+  matchFailure: (input: ProjectGraphMatchFailureRequest) =>
+    ipcRenderer.invoke("project-graph:match-failure", input),
+  setMastery: (input: ProjectGraphSetMasteryRequest) =>
+    ipcRenderer.invoke("project-graph:set-mastery", input),
+  resetMastery: (input: ProjectGraphResetMasteryRequest) =>
+    ipcRenderer.invoke("project-graph:reset-mastery", input),
+  setShowFullSolution: (input: ProjectGraphShowFullSolutionRequest) =>
+    ipcRenderer.invoke("project-graph:set-show-full-solution", input),
+  evaluatePracticeTurn: (input: ProjectGraphPracticeTurnRequest) =>
+    ipcRenderer.invoke("project-graph:evaluate-practice-turn", input),
+  eraseProject: (input: ProjectGraphEraseRequest) =>
+    ipcRenderer.invoke("project-graph:erase-project", input) as Promise<ProjectGraphEraseResponse>,
+  mcpCall: (input: ProjectGraphMcpCallRequest) =>
+    ipcRenderer.invoke("project-graph:mcp-call", input),
+};
+
 const workbench: WorkbenchBridge = {
   missionControl,
   studioTools,
   wave2,
   webMcp,
+  projectGraph,
   onSelectTab: (cb: (tab: WorkbenchTab) => void) => {
     const listener = (_event: Electron.IpcRendererEvent, tab: string): void => {
       if (VALID_TABS.has(tab)) cb(tab as WorkbenchTab);
@@ -188,3 +235,4 @@ contextBridge.exposeInMainWorld("missionControl", missionControl);
 contextBridge.exposeInMainWorld("studioTools", studioTools);
 contextBridge.exposeInMainWorld("wave2Control", wave2);
 contextBridge.exposeInMainWorld("webMcpControl", webMcp);
+contextBridge.exposeInMainWorld("projectGraphControl", projectGraph);
