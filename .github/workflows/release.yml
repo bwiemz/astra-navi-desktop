@@ -337,6 +337,13 @@ jobs:
       - run: npm run check:model-sizes
       - name: Verify storefront & distro packaging manifests
         run: node scripts/verify-packaging-manifests.mjs
+      - name: Check CLAIMS.md dual-field honesty and BENCHMARKS.md §34.1 split
+        run: node scripts/verify-claims-honesty.ts
+      - name: Run isolated agent-blind held-out attack harness (when mounted)
+        env:
+          ASTRA_HELDOUT_ATTACK_SUITE_PATH: ${{ secrets.ASTRA_HELDOUT_ATTACK_SUITE_PATH }}
+          ASTRA_HELDOUT_ATTACK_SUITE_B64: ${{ secrets.ASTRA_HELDOUT_ATTACK_SUITE_B64 }}
+        run: node scripts/eval-heldout-attacks.ts --skip-if-unmounted --require-all-families
       - run: npm run eval -- --fuzz
       - run: npm run eval -- --audit
       - name: Package Linux AppImage, .deb & .rpm (${{ matrix.arch }})
