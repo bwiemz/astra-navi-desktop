@@ -808,7 +808,7 @@ export class AstraDaemon {
       onBuildCompanionUpdate: (update) => {
         const status = update.inboxTask.status;
         this.calmFabric?.innerThoughts.observeBuildOutcome(
-          status === "failed" || update.allClearSuppressed ? "failing" : status === "completed" ? "passing" : "running",
+          update.allClearSuppressed ? "still_failing" : status === "failed" ? "failing" : status === "completed" ? "passing" : "running",
         );
       },
       onGameTransitionHook: (active) => this.buildWatch.onGameTransition(active),

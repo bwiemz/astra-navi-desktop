@@ -1,10 +1,29 @@
+import type * as NodeFs from "node:fs";
 import { existsSync, readFileSync } from "node:fs";
 import { mkdir, mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+
+// The build watchers here look only when a test calls `checkNow`. Left on, the folder watch on
+// Saved/Logs looks by itself as soon as a log is written: before the test has set the log's time,
+// so the ledger keeps the real clock's time, and perhaps before `checkNow`, which then finds
+// nothing new. A watcher that cannot watch a folder goes on with its poll, set to 60 s below.
+vi.mock("node:fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof NodeFs>();
+  const watch = (...args: Parameters<typeof NodeFs.watch>): NodeFs.FSWatcher => {
+    if (String(args[0]).endsWith(join("Saved", "Logs"))) {
+      throw new Error("the folder watch is off in this test file");
+    }
+    return actual.watch(...args);
+  };
+  return { ...actual, watch };
+});
+
 import { UniversalBuildWatcher } from "../src/core/buildWatcher.ts";
+import { attachCalmProactivityFabric } from "../src/core/calmProactivityFabric.ts";
 import { EncryptedStore } from "../src/core/encryptedStore.ts";
+import { Initiative } from "../src/core/initiative.ts";
 import { exportProfileBackup, importProfileBackup } from "../src/core/profileBackup.ts";
 import {
   canonicalizeProjectPath,
@@ -729,7 +748,7 @@ describe("ProjectWatchLedger & Multi-Project/Per-Target Unreal Build Mastery (PR
     const watcher = await watchNextBuild({
       projectPath: uproject,
       projectWatchLedger: ledger,
-      pollIntervalMs: 5000,
+      pollIntervalMs: 60_000,
     });
     cleanups.push(() => watcher.dispose());
 
@@ -1534,6 +1553,31 @@ describe("ProjectWatchLedger & Multi-Project/Per-Target Unreal Build Mastery (PR
     expect(inboxTask?.status).toBe("failed");
     expect(inboxTask?.progress).toMatch(/Editor succeeded; Server still failing/i);
 
+    // Nor may it keep a verified "build succeeded", which nothing takes back later.
+    const buildSucceeded = (): string[] =>
+      (daemon.getMissionInbox()?.snapshot().verifiedOutcomes ?? [])
+        .filter((o) => o.taskId === "unreal-build:OrionGame")
+        .map((o) => o.label);
+    expect(buildSucceeded()).toEqual([]);
+    expect(daemon.getCharacterStateMachine().state).not.toBe("verified_complete");
+
+    // The same green Editor log, now dated before the one on record, is turned away as old. That
+    // answer does not name Server, so it must not read as a clean build either.
+    await utimes(editorGreenLog, nowSec + 15, nowSec + 15);
+    const editorOlderDiag = (await rpc(daemon, "unreal.diagnose", {
+      logPath: editorGreenLog,
+      watchNext: false,
+    })) as { ok: boolean; status: string; staleRejected: boolean; summary: string };
+    expect(editorOlderDiag.ok).toBe(false);
+    expect(editorOlderDiag.status).toBe("unknown");
+    expect(editorOlderDiag.staleRejected).toBe(true);
+    expect(editorOlderDiag.summary).toMatch(/^Ignored older /);
+    const inboxAfterOlder = daemon
+      .getMissionInbox()
+      ?.snapshot()
+      .items.find((i) => i.taskId === "unreal-build:OrionGame");
+    expect(inboxAfterOlder?.status).toBe("failed");
+
     // --- 2. Older failure NEVER reopens a newer successful build! ---
     const serverGreenLog = join(logsDir, "UBT-Server-Green.log");
     await writeFile(
@@ -1556,6 +1600,9 @@ describe("ProjectWatchLedger & Multi-Project/Per-Target Unreal Build Mastery (PR
     expect(serverGreenDiag.ok).toBe(true);
     expect(serverGreenDiag.status).toBe("green");
     expect(serverGreenDiag.allClearSuppressed).toBe(false);
+    // Every target passes now, so this one is a verified success.
+    expect(buildSucceeded()).toEqual(["OrionGame build succeeded"]);
+    expect(daemon.getCharacterStateMachine().state).toBe("verified_complete");
 
     // Late/older failed Server log (older mtime nowSec+10 < nowSec+40) via ordinary daemon diagnosis MUST be rejected!
     const lateOldTsDiag = (await rpc(daemon, "unreal.diagnose", {
@@ -1717,4 +1764,67 @@ describe("ProjectWatchLedger & Multi-Project/Per-Target Unreal Build Mastery (PR
     expect(acceptedDiag.notificationDeliveryStatus).toBe("delivered");
     expect(acceptedDiag.delivered).toBe(true);
   }, 60_000);
+
+  it("keeps a waiting 'Server failed' thought, and a failing build state, when only Editor passes", async () => {
+    const root = await makeTempDir("astra-sky-fabric-");
+    const projDir = join(root, "OrionGame");
+    await mkdir(projDir, { recursive: true });
+    const ledger = new ProjectWatchLedger(join(root, "data", "project-watch-ledger.json"));
+    await ledger.load();
+    const fabric = attachCalmProactivityFabric({
+      initiative: new Initiative({
+        deliver: () => undefined,
+        whenFree: async () => undefined,
+        doNotDisturb: () => false,
+      }),
+      allowedBuildWorkspaces: [projDir],
+    });
+    cleanups.push(() => fabric.dispose());
+    fabric.buildWatcher.attachProjectWatchLedger(ledger);
+    for (const targetName of ["Server", "Editor"]) {
+      fabric.buildWatcher.pinJob({
+        id: `orion-${targetName}`,
+        label: "OrionGame",
+        kind: "unreal",
+        workspaceDir: projDir,
+        targetName,
+        notifyOnInitialGreen: true,
+      });
+    }
+    const finish = async (targetName: string, passed: boolean, at: number) => {
+      const res = fabric.buildWatcher.recordExitResult(`orion-${targetName}`, {
+        exitCode: passed ? 0 : 1,
+        output: passed ? "Result: Succeeded" : "Net.cpp(10): error C2065: 'X': undeclared",
+        logTimestampMs: at,
+      });
+      await ledger.flush();
+      return res.event;
+    };
+
+    expect((await finish("Server", false, 1_700_000_000_000))?.status).toBe("red");
+    // He is typing, so her thought about it waits for a pause.
+    fabric.observeToM({ activeApp: "code", typingVelocityCpm: 160, idleSeconds: 0 });
+    const { thought } = fabric.recordThought({
+      category: "build_result",
+      observation: "OrionGame Server failed at Net.cpp:10.",
+      urgency: "timely",
+      salience: 0.7,
+    });
+    const waiting = () => fabric.listInnerThoughts(10).find((t) => t.id === thought.id)?.status;
+    expect(waiting()).toBe("queued_breakpoint");
+
+    const editor = await finish("Editor", true, 1_700_000_010_000);
+    expect(editor?.status).toBe("green");
+    expect(editor?.allClearSuppressed).toBe(true);
+    expect(fabric.innerThoughts.getToM().buildState).toBe("failing");
+    expect(waiting()).toBe("queued_breakpoint");
+    // Editor passing is not one more failed try: three of those read as him being stuck.
+    expect(fabric.innerThoughts.getToM().undoErrorLoopCount).toBe(1);
+
+    const server = await finish("Server", true, 1_700_000_020_000);
+    expect(server?.allClearSuppressed).not.toBe(true);
+    expect(fabric.innerThoughts.getToM().buildState).toBe("passing");
+    expect(fabric.innerThoughts.getToM().undoErrorLoopCount).toBe(0);
+    expect(waiting()).toBe("suppressed");
+  });
 });
