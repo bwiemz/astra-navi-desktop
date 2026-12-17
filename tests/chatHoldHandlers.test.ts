@@ -368,6 +368,34 @@ describe("chat.send while the daemon holds her work", () => {
     await r.brain.dispose();
   });
 
+  it("negated-cancel chat.send while held releases the hold in the daemon without aborting", async () => {
+    for (const phrase of [
+      "don't stop everything",
+      "do not stop everything",
+      "don't cancel",
+      "wait, don't abort",
+      "never mind, don't stop everything",
+    ]) {
+      const r = await rig(dir);
+      await heldAnswer(r);
+
+      expect(await r.send({ text: phrase, spoken: true }), phrase).toEqual({
+        ok: true,
+        taskId: "default",
+        reply: "",
+        held: "released",
+      });
+      await flush();
+
+      expect(r.prompts[0]?.signal.aborted, phrase).toBe(false);
+      expect(r.holdEvents(), phrase).toEqual([HELD, settled("words")]);
+      expect(r.prompts, phrase).toHaveLength(1);
+      expect(r.sendChat, phrase).not.toHaveBeenCalled();
+      await r.finish();
+      await r.brain.dispose();
+    }
+  });
+
   it("a held chat.send from a desktop that draws cards gives the brain showsCards", async () => {
     const r = await rig(dir);
     await heldAnswer(r);

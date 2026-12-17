@@ -409,4 +409,72 @@ describe("his words settle the hold", () => {
     expect(rig.brain.holdSettleFor("keep going")).toBeNull();
     await rig.brain.dispose();
   });
+
+  it("negated-cancel phrases while held release the hold and let the original calculation finish uninterrupted", async () => {
+    const resumePhrases = [
+      "don't stop everything",
+      "do not stop everything",
+      "don't cancel",
+      "wait, don't abort",
+      "never mind, don't stop everything",
+      "don't stop the calculation",
+      "don't stop that",
+      "no, don't stop",
+      "never mind, keep going",
+      '[Interrupted mid-sentence at word 2; user heard: "Let me"]\ndon\'t stop everything',
+    ];
+    for (const phrase of resumePhrases) {
+      const rig = await scriptedBrain(dir, { holdTimers: fakeHoldTimers() });
+      const ready = deferred();
+      const go = deferred();
+      const calcResults: string[] = [];
+      rig.script.reply = async (prompt, turn) => {
+        if (turn !== 1) {
+          prompt.say("[[happy]] Unexpected second turn.");
+          return;
+        }
+        expect(rig.brain.holdForWords()).toBe("held");
+        ready.resolve();
+        await Promise.race([go.promise, whenAborted(prompt.signal)]);
+        const out = await tool(prompt, TOOLS.calculate)({ expression: "43 * 17" });
+        calcResults.push(out);
+        prompt.say(`[[happy]] 43 times 17 is 731 (${out}).`);
+      };
+      rig.brain.send("What is 43 times 17?", { spoken: true });
+      await ready.promise;
+
+      expect(rig.brain.holdSettleFor(phrase), phrase).toBe("released");
+      expect(rig.brain.send(phrase, { spoken: true }), phrase).toBe(true);
+      expect(holdEvents(rig.events), phrase).toEqual([HELD, settled("words")]);
+      expect(rig.prompts[0]?.signal.aborted, phrase).toBe(false);
+
+      go.resolve();
+      await rig.brain.whenIdle();
+      expect(calcResults, phrase).toEqual(["43 * 17 = 731"]);
+      expect(rig.prompts, phrase).toHaveLength(1);
+      await rig.brain.dispose();
+    }
+  });
+
+  it("genuine edits/redirects during held work still settle as edit and replace the old calculation", async () => {
+    for (const editPhrase of [
+      "actually make it 50 times 17",
+      "change that to port 8081",
+      "stop and calculate 5 plus 5",
+      "don't stop everything, make it 50 times 17",
+    ]) {
+      const rig = await heldRig();
+      rig.brain.send("What is 43 times 17?", { spoken: true });
+      await rig.ready;
+
+      expect(rig.brain.holdSettleFor(editPhrase), editPhrase).toBe("edit");
+      expect(rig.brain.send(editPhrase, { spoken: true }), editPhrase).toBe(true);
+      expect(holdEvents(rig.events), editPhrase).toEqual([HELD, settled("edit")]);
+      expect(rig.prompts[0]?.signal.aborted, editPhrase).toBe(true);
+      await rig.brain.whenIdle();
+      expect(rig.prompts, editPhrase).toHaveLength(2);
+      expect(rig.prompts[1]?.text, editPhrase).toContain(editPhrase);
+      await rig.brain.dispose();
+    }
+  });
 });

@@ -648,4 +648,70 @@ describe("his words end the pause", () => {
     expect(sent.split("\n")).toHaveLength(2);
     expect(ownerWordsOf(sent)).toBe("use the other one");
   });
+
+  it("negated-cancel phrases over paused speech resume speech without discarding or sending to the brain", async () => {
+    for (const phrase of [
+      "don't stop everything",
+      "do not stop everything",
+      "don't cancel",
+      "wait, don't abort",
+      "never mind, don't stop everything",
+    ]) {
+      const v = await standaloneVoice();
+      await speaking(v, "r1");
+      const mark = bargeIn(v);
+      expect(paused(v), phrase).toBe(true);
+
+      v.listener.options.onUtterance(phrase);
+
+      expect(paused(v), phrase).toBe(false);
+      await vi.waitFor(() => expect(spokenSince(v, mark), phrase).toContain(S2), WAIT);
+      expect(unspoken(v), phrase).toEqual([]);
+      expect(v.sentToBrain, phrase).toEqual([]);
+    }
+  });
+
+  it("compound negated-cancel + silence over paused speech silences voice without sending to the brain", async () => {
+    for (const phrase of [
+      "don't stop everything, just be quiet",
+      "don't stop everything, just quiet down",
+      "don't stop everything, just stop talking",
+      "never mind, don't stop, just be quiet",
+      "never mind, don't stop everything, just be quiet",
+      "never mind, don't stop everything, just quiet down",
+      "nevermind, don't stop everything, just stop talking",
+      "Astra, never mind, don't stop everything, just be quiet",
+      "stop reading, keep working",
+    ]) {
+      const v = await standaloneVoice();
+      await speaking(v, "r1");
+      const mark = bargeIn(v);
+      expect(paused(v), phrase).toBe(true);
+
+      v.listener.options.onUtterance(phrase);
+
+      await vi.waitFor(
+        () => expect(v.controller.lastControlReceipt()?.command, phrase).toBe("silence_voice"),
+        WAIT,
+      );
+      expect(paused(v), phrase).toBe(false);
+      expect(unspoken(v), phrase).toEqual(["r1"]);
+      await flush();
+      expect(v.sentToBrain, phrase).toEqual([]);
+      expect(spokenSince(v, mark), phrase).toEqual([]);
+    }
+
+    // Untrusted import's own name still never commands silence (with or without retraction opener).
+    for (const untrustedPhrase of [
+      "Kira, don't stop everything, just be quiet",
+      "Kira, never mind, don't stop everything, just be quiet",
+    ]) {
+      const untrusted = await standaloneVoice({}, { displayName: "Kira Moon", untrusted: true });
+      await speaking(untrusted, "r1");
+      bargeIn(untrusted);
+      untrusted.listener.options.onUtterance(untrustedPhrase);
+      await vi.waitFor(() => expect(untrusted.sentToBrain).toHaveLength(1), WAIT);
+      expect(untrusted.sentToBrain[0], untrustedPhrase).toContain(untrustedPhrase);
+    }
+  });
 });

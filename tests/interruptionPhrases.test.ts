@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   herFullName,
   herShortName,
+  isNegatedCancelPhrase,
   isSpeechPhrase,
   isWorkPhrase,
   opensWithPhrase,
@@ -201,5 +202,68 @@ describe("interruption phrases", () => {
       ).toBe(false);
     }
     expect(opensWithPhrase("stop talking", "", "Astra Navi")).toBe(false);
+  });
+
+  it("negated-cancel and retracted continuation phrases classify as work resume, never edits", () => {
+    const negatedResume = [
+      "don't stop everything",
+      "Don’t stop everything.",
+      "do not stop everything",
+      "don't stop",
+      "do not stop",
+      "don't cancel",
+      "don't cancel everything",
+      "don't abort",
+      "don't abort it",
+      "don't stop the calculation",
+      "don't stop that",
+      "never mind, don't stop",
+      "never mind, don't stop everything",
+      "wait, don't stop",
+      "wait, don't abort",
+      "no, don't stop",
+      "no, wait, don't stop",
+      "Astra, don't stop everything",
+      "don't stop everything, keep going",
+      "don't stop and keep working",
+      "don't cancel, just carry on",
+      "please don't stop everything, thanks",
+    ];
+    for (const words of negatedResume) {
+      expect(isNegatedCancelPhrase(words, "Astra Navi"), words).toBe(true);
+      expect(isWorkPhrase(words, "Astra Navi"), words).toBe(true);
+    }
+
+    for (const words of ["never mind, keep going", "wait, carry on", "no, keep going"]) {
+      expect(isWorkPhrase(words, "Astra Navi"), words).toBe(true);
+      expect(isNegatedCancelPhrase(words, "Astra Navi"), words).toBe(false);
+    }
+
+    const mustNotResume = [
+      "actually make it 50 times 17",
+      "change that to port 8081",
+      "stop and calculate 5 plus 5",
+      "don't stop everything, make it 50 times 17",
+      "don't stop everything, just quiet down",
+      "don't stop everything, just be quiet",
+      "don't stop everything, just stop talking",
+      "don't stop talking",
+      "don't stop the server",
+      "don't cancel the meeting",
+      "don't keep going",
+      "don't stop if it fails",
+      "never mind",
+      "wait",
+      "no",
+      "stop",
+      "stop everything",
+      "wait wait don't stop",
+    ];
+    for (const words of mustNotResume) {
+      expect(isWorkPhrase(words, "Astra Navi"), `isWorkPhrase: ${words}`).toBe(false);
+      expect(isNegatedCancelPhrase(words, "Astra Navi"), `isNegatedCancelPhrase: ${words}`).toBe(
+        false,
+      );
+    }
   });
 });

@@ -139,7 +139,13 @@ import {
 } from "../core/voice/streamingVoiceCascade.ts";
 import { afterWakeName } from "../core/wakeName.ts";
 import type { HearingTimeline } from "./hearingTimeline.ts";
-import { herFullName, isSpeechPhrase, opensWithPhrase } from "../shared/interruptionPhrases.ts";
+import {
+  herFullName,
+  isNegatedCancelPhrase,
+  isSpeechPhrase,
+  isWorkPhrase,
+  opensWithPhrase,
+} from "../shared/interruptionPhrases.ts";
 import type {
   BrainEvent,
   HoldForWordsResult,
@@ -2528,10 +2534,47 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       answeredWithoutBrain(said, "words");
       return "speech-phrase";
     }
+    // Pure continuation / negated-cancel while work is held ("keep going", "don't stop
+    // everything", "wait, don't abort", "never mind, don't stop everything"): release the hold
+    // cleanly and resume paused speech so the original held work finishes uninterrupted instead
+    // of falling through into the edit path. Over paused speech alone (nothing held), a pure
+    // negated-cancel resumes speech rather than discarding it or forwarding it as a prompt.
+    if (
+      !overReadOut &&
+      ((heldNow() && isWorkPhrase(said, herName)) ||
+        (speaker?.paused === true && isNegatedCancelPhrase(said, herName)))
+    ) {
+      clearUtterancePcm();
+      if (speaker?.paused) resumeSpeaking();
+      answeredWithoutBrain(said, "words");
+      return "answered-here";
+    }
     // Whether her voice was out when his words came, read before the pause they end is dropped.
     const voiceWasOut = speakerPlaying || speaker?.paused === true;
+    // #229: a stop with a disqualifying modifier ("stop it if…", "don't stop") is no stop.
+    const disqualifyingControlUtterance = hasDisqualifyingControlModifier(text);
+    const controlWakeNames = [
+      deps.config.value.character.displayName,
+      ...deps.config.value.voice.otherNames,
+    ].filter((name) => name.trim().length > 0);
+    const preClassifiedSilence =
+      !disqualifyingControlUtterance && !/\b(?:mute|unmute)\b/i.test(said)
+        ? classifyControlCommand(said, { wakeNames: controlWakeNames })
+        : null;
+    const isActiveSilenceCommand =
+      preClassifiedSilence?.kind === "silence_voice" &&
+      (voiceWasOut || heldNow()) &&
+      opensWithPhrase(
+        afterWakeName(said, deps.config.value.voice.otherNames, herName) ?? said,
+        preClassifiedSilence.matchedPhrase,
+        herName,
+      );
     // Any other words to her end the pause: what she had still to say is dropped.
-    if (speaker?.paused) stopSpeaking();
+    // For a silence-voice directive ("don't stop everything, just quiet down", "stop talking and
+    // keep going"), preserve the active turn signal so the held work continues quietly.
+    if (speaker?.paused) {
+      stopSpeaking(isActiveSilenceCommand ? { preserveActiveTurn: true } : undefined);
+    }
 
     // Snapshot VAD-trimmed utterance PCM before any await of this turn's own, so a subsequent
     // utterance cannot overwrite or bleed into this turn's vocal tone classification. (The echo
@@ -2554,8 +2597,6 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       pendingPermissionIds.size > 0 || deps.hasPendingApproval?.() === true;
     const timers = resolveFastVoiceTimers();
     const followUps = resolveFastFollowUps();
-    // #229: a stop with a disqualifying modifier ("stop it if…", "don't stop") is no stop.
-    const disqualifyingControlUtterance = hasDisqualifyingControlModifier(text);
     // A bare follow-up ("make that fifteen") parses to nothing. The memory reads it as the command
     // it stands for, so every gate below meets it as that command. Reading changes nothing. Over a
     // read-out it is not read: the words may be hers.
@@ -2678,10 +2719,6 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     // with "stop reading", words she cannot act on go to the brain, and a name that is not hers
     // ("Kira, stop talking" under an untrusted import) commands nothing.
     const isExplicitMuteToggle = parsedFast?.kind === "mute" && /\b(?:mute|unmute)\b/i.test(said);
-    const controlWakeNames = [
-      deps.config.value.character.displayName,
-      ...deps.config.value.voice.otherNames,
-    ].filter((name) => name.trim().length > 0);
     const classified =
       isExplicitMuteToggle || disqualifyingControlUtterance
         ? null
@@ -2689,7 +2726,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     const controlCmd =
       classified?.kind === "silence_voice" &&
       !(
-        voiceWasOut &&
+        (voiceWasOut || heldNow()) &&
         opensWithPhrase(
           afterWakeName(said, deps.config.value.voice.otherNames, herName) ?? said,
           classified.matchedPhrase,

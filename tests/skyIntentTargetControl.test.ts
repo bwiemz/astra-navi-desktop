@@ -1602,5 +1602,41 @@ describe("Deliverable 3: Strict 3-Way Control Separation & InterruptionHold", ()
     expect(
       classifyControlCommand("Lyra, cancel the job only if it fails", { wakeNames: ["Lyra"] }),
     ).toBeNull();
+
+    // Compound negated-cancel + silence_voice directives -> strictly silence_voice (NEVER cancel_task!)
+    for (const phrase of [
+      "don't stop everything, just quiet down",
+      "don't stop everything, just be quiet",
+      "don't stop everything, just stop talking",
+      "do not stop everything, just stop reading",
+      "never mind, don't stop everything, just be quiet",
+      "wait, don't stop, just quiet down",
+      "stop talking, don't stop everything",
+      "be quiet and don't cancel",
+      "Astra, don't stop everything, just quiet down",
+    ]) {
+      const classified = classifyControlCommand(phrase);
+      expect(classified?.kind, `expected silence_voice: ${phrase}`).toBe("silence_voice");
+      expect(classified?.preservePassiveWatch, phrase).toBe(true);
+      expect(classified?.alsoSilenceVoice, phrase).toBe(true);
+    }
+
+    // Retraction opener ("never mind, ") is excluded from matchedPhrase so opensWithPhrase aligns.
+    expect(
+      classifyControlCommand("never mind, don't stop everything, just be quiet")?.matchedPhrase,
+    ).toBe("don't stop everything, just be quiet");
+    expect(
+      classifyControlCommand("nevermind, don't stop everything, just stop talking")?.matchedPhrase,
+    ).toBe("don't stop everything, just stop talking");
+
+    // Negated-cancel + edit or deferred silence STILL returns null!
+    for (const phrase of [
+      "don't stop everything",
+      "don't stop everything, make it 50 times 17",
+      "don't stop everything, just quiet down after this sentence",
+      "stop everything, don't stop",
+    ]) {
+      expect(classifyControlCommand(phrase), `must stay null: ${phrase}`).toBeNull();
+    }
   });
 });
