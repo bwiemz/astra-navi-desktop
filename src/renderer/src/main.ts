@@ -84,6 +84,7 @@ import {
   type EntryInProgress,
 } from "./main/logController.ts";
 import { createPermissionController } from "./main/permissionController.ts";
+import { createTaintProvenanceDrawer } from "./main/taintProvenanceDrawer.ts";
 import {
   wireStageTelemetryAndHud,
   type Phase1StageBridgeHooks,
@@ -164,7 +165,18 @@ const liveOverflowToggle = document.getElementById("live-overflow-toggle") as HT
 const liveOverflowMenu = document.getElementById("live-overflow-menu");
 const liveForgetLast = element<HTMLButtonElement>("live-forget-last");
 const taintContextPill = document.getElementById("taint-context-pill");
+const taintProvenanceToggle = document.getElementById("taint-provenance-toggle") as HTMLButtonElement | null;
+const taintPillLabel = taintContextPill?.querySelector(".taint-pill-label") as HTMLElement | null;
 const taintStartFreshBtn = document.getElementById("taint-start-fresh") as HTMLButtonElement | null;
+const taintProvenanceDrawerEl = document.getElementById("taint-provenance-drawer");
+const taintProvenanceSummary = document.getElementById("taint-provenance-summary");
+const taintProvenanceMode = document.getElementById("taint-provenance-mode");
+const taintProvenanceList = document.getElementById("taint-provenance-list");
+const approvalBudgetCard = document.getElementById("approval-budget-card");
+const approvalBudgetTitle = document.getElementById("approval-budget-title");
+const approvalBudgetDetail = document.getElementById("approval-budget-detail");
+const approvalBudgetFresh = document.getElementById("approval-budget-fresh") as HTMLButtonElement | null;
+const approvalBudgetDismiss = document.getElementById("approval-budget-dismiss") as HTMLButtonElement | null;
 const wakeupCard = document.getElementById("wakeup-card");
 const wakeupTitle = document.getElementById("wakeup-title");
 const wakeupBody = document.getElementById("wakeup-body");
@@ -631,14 +643,29 @@ function closeLiveOverflowMenu(): void {
   liveOverflowToggle?.setAttribute("aria-expanded", "false");
 }
 
+const taintProvenance = createTaintProvenanceDrawer({
+  bridge,
+  pill: taintContextPill,
+  toggleBtn: taintProvenanceToggle,
+  labelEl: taintPillLabel,
+  startFreshBtn: taintStartFreshBtn,
+  drawer: taintProvenanceDrawerEl,
+  summaryEl: taintProvenanceSummary,
+  modeEl: taintProvenanceMode,
+  listEl: taintProvenanceList,
+  onVisibilityChange: (tainted) => {
+    contextTainted = tainted;
+    if (tainted) showBalloon();
+    else if (!liveHasContent() && !logOpen) hideBalloon();
+  },
+  onClearTaint: () => {
+    permissionCtrl.clearApprovalBudgetPaused();
+    void Promise.resolve(bridge.clearContextTaint?.()).catch(() => undefined);
+  },
+});
+
 function setContextTainted(tainted: boolean): void {
-  contextTainted = tainted;
-  document.body.dataset["contextTainted"] = String(tainted);
-  if (taintContextPill) {
-    taintContextPill.hidden = !tainted;
-  }
-  if (tainted) showBalloon();
-  else if (!liveHasContent() && !logOpen) hideBalloon();
+  taintProvenance.setBooleanTainted(tainted);
 }
 
 function renderWakeUpGreeting(): void {
@@ -701,6 +728,7 @@ function liveHasContent(): boolean {
     !activity.hidden ||
     contextTainted ||
     (taintContextPill !== null && !taintContextPill.hidden) ||
+    (approvalBudgetCard !== null && !approvalBudgetCard.hidden) ||
     (wakeupCard !== null && !wakeupCard.hidden) ||
     (liveUndoChips !== null && liveUndoChips.count() > 0) ||
     toolReceiptsHud.count() > 0
@@ -868,6 +896,20 @@ const permissionCtrl = createPermissionController({
   permissionAllow: element("permission-allow"),
   permissionSession,
   permissionDeny: element("permission-deny"),
+  permissionImpactCard: document.getElementById("permission-impact-card"),
+  permissionImpactActionTarget: document.getElementById("permission-impact-action-target"),
+  permissionImpactReversibility: document.getElementById("permission-impact-reversibility"),
+  permissionImpactBlastRadius: document.getElementById("permission-impact-blast-radius"),
+  permissionTrustOnce: document.getElementById("permission-trust-target-once") as HTMLButtonElement | null,
+  approvalBudgetCard,
+  approvalBudgetTitle,
+  approvalBudgetDetail,
+  approvalBudgetFresh,
+  approvalBudgetDismiss,
+  onStartFreshFromBudget: () => {
+    taintProvenance.setBooleanTainted(false);
+    void Promise.resolve(bridge.clearContextTaint?.()).catch(() => undefined);
+  },
   liveScroll,
   logLive,
   askInput,
@@ -1014,11 +1056,6 @@ document.addEventListener("click", (event) => {
 liveForgetLast.addEventListener("click", () => {
   closeLiveOverflowMenu();
   void handleForgetLastTurn(false);
-});
-
-taintStartFreshBtn?.addEventListener("click", () => {
-  setContextTainted(false);
-  void Promise.resolve(bridge.clearContextTaint?.()).catch(() => undefined);
 });
 
 wakeupDismiss?.addEventListener("click", () => {
@@ -1208,6 +1245,7 @@ function sendMessage(text: string): void {
     }
     lastProactiveReplyAt = null;
   }
+  permissionCtrl.clearApprovalBudgetPaused();
   bridge.send(message);
 }
 
@@ -1487,7 +1525,9 @@ function onPresence(presence: Presence): void {
   if (presence.activeGrants !== undefined) {
     grantShield?.setActiveCount(presence.activeGrants);
   }
-  if (presence.contextTainted !== undefined) {
+  if (presence.taintLineage) {
+    taintProvenance.setLineage(presence.taintLineage);
+  } else if (presence.contextTainted !== undefined) {
     setContextTainted(presence.contextTainted);
   }
   attachedToDaemon = presence.attached === true;
@@ -1702,6 +1742,10 @@ function onBrainEvent(event: BrainEvent): void {
       caution.textContent = event.message;
       caution.hidden = false;
       showBalloon();
+      stage?.play("shake");
+      break;
+    case "approval-budget-paused":
+      permissionCtrl.showApprovalBudgetPaused(event.summary);
       stage?.play("shake");
       break;
     case "marks":
@@ -2183,6 +2227,7 @@ async function start(): Promise<void> {
   bridge.onListenRequest((on) => void setVoice(on));
   bridge.onPresence(onPresence);
   bridge.onContextTaintChange?.((tainted) => setContextTainted(tainted));
+  bridge.onTaintLineageChange?.((lineage) => taintProvenance.setLineage(lineage));
   bridge.onForgotten(forgetLog);
   // An editor came or went: each card asks again which of its items can be opened.
   bridge.onIdeClientsChanged(() => refreshDetailCards(document));

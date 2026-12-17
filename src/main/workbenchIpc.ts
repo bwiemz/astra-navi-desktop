@@ -19,10 +19,12 @@ import type { TraceKeeper } from "../core/trace.ts";
 import type { PluginTrustVerifier } from "../core/pluginSigning.ts";
 import type { VaultReindexStats } from "../core/vaultRag.ts";
 import type { AttachedDaemonClient } from "../daemon/attachedClient.ts";
+import type { RoomProtocolsController } from "../daemon/handlers/roomProtocolsHandlers.ts";
 import { WORKBENCH_TABS, type WorkbenchTab } from "../shared/workbench.ts";
 import { createMissionControlIpc, type MissionControlDeps } from "./missionControlIpc.ts";
 import { createStudioToolsIpc } from "./studioToolsIpc.ts";
 import { createWave2Ipc } from "./wave2Ipc.ts";
+import { createWebMcpIpc } from "./webMcpIpc.ts";
 import { attachNavigationGuards, buildHardenedWebPreferences } from "./windowSecurity.ts";
 
 /**
@@ -58,6 +60,7 @@ export interface WorkbenchDeps {
   traces: TraceKeeper;
   recall(): Recall | null;
   brain(): Brain | null;
+  roomProtocols?(): RoomProtocolsController | null;
   attachedClient?(): AttachedDaemonClient | null;
   /** Her daemon's `repair.list` answer, for Mission Control's Repair log card. */
   repairList?(): Promise<unknown>;
@@ -138,6 +141,13 @@ export function createWorkbenchController(deps: WorkbenchDeps): WorkbenchControl
     reindexVault: deps.reindexVault,
     isAuthorizedSender: fromWorkbenchWindow,
   });
+  const webMcpIpc = createWebMcpIpc({
+    config: deps.config,
+    roomProtocols: deps.roomProtocols,
+    attachedClient: deps.attachedClient,
+    exclusionPolicy: deps.exclusionPolicy,
+    isAuthorizedSender: fromWorkbenchWindow,
+  });
 
   function sendTab(win: BrowserWindow, tab: WorkbenchTab): void {
     win.webContents.send("workbench:select-tab", tab);
@@ -190,6 +200,7 @@ export function createWorkbenchController(deps: WorkbenchDeps): WorkbenchControl
     mcIpc.registerIpc();
     studioIpc.registerIpc();
     wave2Ipc.registerIpc();
+    webMcpIpc.registerIpc();
   }
 
   return {

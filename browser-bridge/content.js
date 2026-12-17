@@ -1,3 +1,4 @@
+/* global URL */
 (() => {
   "use strict";
   const MAX_TEXT_CHARS = 32768;
@@ -103,9 +104,169 @@
     };
   }
 
-  function getModelContext() {
-    if (typeof navigator === "undefined" || !navigator.modelContext) return null;
-    return navigator.modelContext;
+  const MAIN_BRIDGE_CHANNEL = "astra-webmcp-main-bridge-v1";
+  const MAIN_BRIDGE_TIMEOUT_MS = 1200;
+
+  function resolveDirectModelContext() {
+    if (typeof document !== "undefined" && document.modelContext) {
+      return { ctx: document.modelContext, apiSurface: "document.modelContext" };
+    }
+    if (typeof navigator !== "undefined" && navigator.modelContext) {
+      return { ctx: navigator.modelContext, apiSurface: "navigator.modelContext" };
+    }
+    return { ctx: null, apiSurface: "none" };
+  }
+
+  function resolveFormActionOrigin(rawAction) {
+    const currentOrigin = String((typeof location !== "undefined" && location.origin) || "");
+    if (!rawAction || typeof rawAction !== "string" || !rawAction.trim()) {
+      return currentOrigin;
+    }
+    try {
+      const base = String((typeof location !== "undefined" && location.href) || currentOrigin);
+      return new URL(rawAction.trim(), base).origin;
+    } catch {
+      return "null";
+    }
+  }
+
+  function scanDeclarativeHtmlFormTools() {
+    if (typeof document === "undefined" || typeof document.querySelectorAll !== "function") {
+      return [];
+    }
+    const currentOrigin = String((typeof location !== "undefined" && location.origin) || "");
+    if (!currentOrigin || currentOrigin === "null") return [];
+    const forms = Array.from(document.querySelectorAll("form[toolname]"));
+    const out = [];
+    for (const form of forms.slice(0, MAX_WEBMCP_TOOLS)) {
+      const rawName = String(form.getAttribute("toolname") || "").trim();
+      if (!rawName) continue;
+      const rawDesc = String(
+        form.getAttribute("tooldescription") ||
+          form.getAttribute("aria-label") ||
+          `Declarative form tool ${rawName}`,
+      ).slice(0, MAX_WEBMCP_DESC_CHARS);
+      const rawMethod = String(form.getAttribute("method") || "get").trim().toLowerCase();
+      const formActionOrigin = resolveFormActionOrigin(form.getAttribute("action") || "");
+      const properties = {};
+      const required = [];
+      const controls = form.querySelectorAll("input[name], select[name], textarea[name]");
+      for (const el of controls) {
+        const tag = String(el.tagName || "").toLowerCase();
+        const type = tag === "input" ? String(el.getAttribute("type") || "text").toLowerCase() : tag;
+        if (type === "password" || type === "file" || type === "hidden" || type === "submit" || type === "button") {
+          continue;
+        }
+        const paramName = String(el.getAttribute("name") || "").trim();
+        if (
+          !paramName ||
+          paramName === "__proto__" ||
+          paramName === "constructor" ||
+          paramName === "prototype" ||
+          !/^[A-Za-z0-9_.-]{1,64}$/.test(paramName) ||
+          Object.prototype.hasOwnProperty.call(properties, paramName)
+        ) {
+          continue;
+        }
+        const paramDesc = String(
+          el.getAttribute("toolparamdescription") ||
+            el.getAttribute("toolparamtitle") ||
+            el.getAttribute("aria-label") ||
+            el.getAttribute("placeholder") ||
+            paramName,
+        ).slice(0, 160);
+        const prop = {
+          type:
+            type === "checkbox"
+              ? "boolean"
+              : type === "number" || type === "range"
+                ? "number"
+                : "string",
+          description: paramDesc,
+        };
+        if (tag === "select") {
+          const opts = Array.from(el.querySelectorAll("option"))
+            .map((o) => String(o.getAttribute("value") ?? o.textContent ?? "").trim())
+            .filter(Boolean)
+            .slice(0, 32);
+          if (opts.length > 0) prop.enum = opts;
+        }
+        properties[paramName] = prop;
+        if (el.hasAttribute("required")) required.push(paramName);
+      }
+      const isReadOnly =
+        rawMethod === "get" && !/\b(?:delete|remove|pay|charge|transfer|submit_order)\b/i.test(rawName);
+      out.push({
+        name: rawName.slice(0, 64),
+        description: rawDesc,
+        declarationKind: "declarative",
+        apiSurface: "declarative-only",
+        formActionOrigin,
+        readOnlyHint: isReadOnly,
+        destructiveHint: !isReadOnly,
+        inputSchema: {
+          type: "object",
+          properties,
+          ...(required.length > 0 ? { required } : {}),
+        },
+      });
+    }
+    return out;
+  }
+
+  function queryMainWorldBridge(payload) {
+    if (
+      typeof window === "undefined" ||
+      typeof window.postMessage !== "function" ||
+      typeof window.addEventListener !== "function"
+    ) {
+      return Promise.resolve(null);
+    }
+    const currentOrigin = String((typeof location !== "undefined" && location.origin) || "");
+    if (!currentOrigin || currentOrigin === "null") return Promise.resolve(null);
+    const reqId = `wmreq_${Date.now().toString(16)}_${Math.random().toString(16).slice(2, 10)}`;
+    return new Promise((resolve) => {
+      let settled = false;
+      const cleanup = () => {
+        if (typeof window.removeEventListener === "function") {
+          window.removeEventListener("message", onMessage);
+        }
+      };
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(null);
+      }, MAIN_BRIDGE_TIMEOUT_MS);
+      const onMessage = (event) => {
+        if (event.source !== window || event.origin !== currentOrigin) return;
+        const data = event.data;
+        if (
+          !data ||
+          typeof data !== "object" ||
+          data.channel !== MAIN_BRIDGE_CHANNEL ||
+          data.direction !== "from-main" ||
+          data.reqId !== reqId
+        ) {
+          return;
+        }
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        cleanup();
+        resolve(data);
+      };
+      window.addEventListener("message", onMessage);
+      window.postMessage(
+        {
+          channel: MAIN_BRIDGE_CHANNEL,
+          direction: "to-main",
+          reqId,
+          ...payload,
+        },
+        currentOrigin,
+      );
+    });
   }
 
   async function discoverWebMcpTools() {
@@ -127,9 +288,11 @@
     if (currentOrigin !== boundOrigin) {
       rotateNonceOnNavigation();
     }
-    const ctx = getModelContext();
+    const direct = resolveDirectModelContext();
+    let apiSurface = direct.apiSurface;
     let rawTools = [];
-    if (ctx) {
+    if (direct.ctx) {
+      const ctx = direct.ctx;
       if (typeof ctx.listTools === "function") {
         const res = await ctx.listTools();
         rawTools = Array.isArray(res) ? res : Array.isArray(res && res.tools) ? res.tools : [];
@@ -139,10 +302,46 @@
       } else if (Array.isArray(ctx.tools)) {
         rawTools = ctx.tools;
       }
+    } else {
+      const mainRes = await queryMainWorldBridge({ command: "discover" });
+      if (mainRes && mainRes.ok && Array.isArray(mainRes.tools)) {
+        rawTools = mainRes.tools;
+        if (typeof mainRes.apiSurface === "string") apiSurface = mainRes.apiSurface;
+      }
     }
+    // Authentic ISOLATED-world declarative <form toolname="..."> scan is strictly authoritative:
+    // untrusted MAIN-world postMessage responses may NEVER claim declarationKind="declarative"
+    // or shadow any <form[toolname]> discovered in the ISOLATED DOM!
+    const declarativeTools = scanDeclarativeHtmlFormTools();
+    const declarativeNames = new Set(declarativeTools.map((t) => t.name));
+    const filteredImperativeTools = rawTools.filter((item) => {
+      if (!item || typeof item !== "object" || typeof item.name !== "string") return false;
+      const cleanName = String(item.name).trim().slice(0, 64);
+      if (!cleanName || declarativeNames.has(cleanName)) return false;
+      if (
+        item.declarationKind === "declarative" ||
+        item.apiSurface === "declarative-only" ||
+        typeof item.formActionOrigin === "string"
+      ) {
+        return false;
+      }
+      return true;
+    });
+    if (apiSurface === "none" && declarativeTools.length > 0) {
+      apiSurface = "declarative-only";
+    }
+    const combinedRaw = [
+      ...declarativeTools.map((t) => ({ ...t, _isolatedDeclarative: true })),
+      ...filteredImperativeTools.map((t) => ({ ...t, _isolatedDeclarative: false })),
+    ];
     const boundedTools = [];
-    for (const item of rawTools.slice(0, MAX_WEBMCP_TOOLS)) {
+    const seenNames = new Set();
+    for (const item of combinedRaw) {
+      if (boundedTools.length >= MAX_WEBMCP_TOOLS) break;
       if (!item || typeof item !== "object" || typeof item.name !== "string") continue;
+      const cleanName = String(item.name).trim().slice(0, 64);
+      if (!cleanName || seenNames.has(cleanName)) continue;
+      seenNames.add(cleanName);
       let schema = undefined;
       if (item.inputSchema && typeof item.inputSchema === "object" && !Array.isArray(item.inputSchema)) {
         try {
@@ -154,12 +353,22 @@
           schema = undefined;
         }
       }
+      const isAuthoritativeDeclarative = item._isolatedDeclarative === true;
       boundedTools.push({
-        name: String(item.name).slice(0, 64),
+        name: cleanName,
         description:
           typeof item.description === "string"
             ? item.description.slice(0, MAX_WEBMCP_DESC_CHARS)
             : "",
+        declarationKind: isAuthoritativeDeclarative ? "declarative" : "imperative",
+        apiSurface: isAuthoritativeDeclarative
+          ? "declarative-only"
+          : typeof item.apiSurface === "string" && item.apiSurface !== "declarative-only"
+            ? item.apiSurface
+            : apiSurface,
+        ...(isAuthoritativeDeclarative && typeof item.formActionOrigin === "string"
+          ? { formActionOrigin: item.formActionOrigin }
+          : {}),
         ...(schema ? { inputSchema: schema } : {}),
         ...(item.annotations && typeof item.annotations === "object"
           ? {
@@ -181,7 +390,8 @@
         url: String((typeof location !== "undefined" && location.href) || ""),
         frameId: 0,
         documentSessionNonce,
-        available: ctx !== null,
+        apiSurface,
+        available: apiSurface !== "none",
         tools: boundedTools,
       },
     };
@@ -214,14 +424,6 @@
         currentOrigin,
       };
     }
-    const ctx = getModelContext();
-    if (!ctx) {
-      return {
-        ok: false,
-        errorCode: "WEBMCP_UNAVAILABLE",
-        error: "navigator.modelContext is not exposed on this page.",
-      };
-    }
     const toolName = typeof message.toolName === "string" ? message.toolName.trim() : "";
     const args =
       message.arguments && typeof message.arguments === "object" && !Array.isArray(message.arguments)
@@ -230,17 +432,62 @@
     if (!toolName) {
       return { ok: false, errorCode: "INVALID_TOOL", error: "Missing WebMCP toolName." };
     }
+    // ISOLATED-world pre-invocation guard for declarative <form toolname="...">:
+    // Verify same-origin form.action in ISOLATED world before forwarding to MAIN world!
+    if (typeof document !== "undefined" && typeof document.querySelectorAll === "function") {
+      const forms = Array.from(document.querySelectorAll("form[toolname]"));
+      const matchingForm = forms.find(
+        (f) => String(f.getAttribute("toolname") || "").trim() === toolName,
+      );
+      if (matchingForm) {
+        const actionOrigin = resolveFormActionOrigin(matchingForm.getAttribute("action") || "");
+        if (actionOrigin !== expectedOrigin) {
+          return {
+            ok: false,
+            errorCode: "ORIGIN_OR_NONCE_MISMATCH",
+            error: `ISOLATED-world guard refused cross-origin declarative form action "${actionOrigin}" !== "${expectedOrigin}".`,
+            currentOrigin,
+          };
+        }
+      }
+    }
+    const direct = resolveDirectModelContext();
     let result;
-    if (typeof ctx.callTool === "function") {
-      result = await ctx.callTool({ name: toolName, arguments: args });
-    } else if (typeof ctx.executeTool === "function") {
-      result = await ctx.executeTool(toolName, args);
+    if (direct.ctx) {
+      const ctx = direct.ctx;
+      if (typeof ctx.callTool === "function") {
+        result = await ctx.callTool({ name: toolName, arguments: args });
+      } else if (typeof ctx.executeTool === "function") {
+        result = await ctx.executeTool(toolName, args);
+      } else {
+        return {
+          ok: false,
+          errorCode: "WEBMCP_UNAVAILABLE",
+          error: `${direct.apiSurface} has no callTool or executeTool entrypoint.`,
+        };
+      }
     } else {
-      return {
-        ok: false,
-        errorCode: "WEBMCP_UNAVAILABLE",
-        error: "navigator.modelContext has no callTool or executeTool entrypoint.",
-      };
+      const mainRes = await queryMainWorldBridge({
+        command: "invoke",
+        toolName,
+        arguments: args,
+        expectedOrigin,
+      });
+      if (!mainRes) {
+        return {
+          ok: false,
+          errorCode: "WEBMCP_UNAVAILABLE",
+          error: "Neither document.modelContext nor navigator.modelContext is exposed on this page.",
+        };
+      }
+      if (!mainRes.ok) {
+        return {
+          ok: false,
+          errorCode: mainRes.errorCode || "WEBMCP_INVOCATION_FAILED",
+          error: mainRes.error || "MAIN-world WebMCP invocation failed.",
+        };
+      }
+      result = mainRes.result;
     }
     // Re-verify origin & nonce after async execution to catch mid-call navigation races.
     const postOrigin = String((typeof location !== "undefined" && location.origin) || "");

@@ -26,6 +26,17 @@ import type {
   Wave2Bridge,
   Wave2Snapshot,
 } from "../shared/wave2Control.ts";
+import type { ActionPreview } from "../core/riskRules.ts";
+import type {
+  WebMcpInspectorSnapshot,
+  WebMcpPreviewActionRequest,
+  WebMcpRegisterRequest,
+  WebMcpWorkbenchBridge,
+} from "../shared/v61IfcWebMcpIpc.ts";
+import type {
+  WebMcpKillSwitchState,
+  WebMcpRegisterPageToolsResult,
+} from "../core/webMcpBridge.ts";
 import { WORKBENCH_TABS, type WorkbenchBridge, type WorkbenchTab } from "../shared/workbench.ts";
 
 const VALID_TABS = new Set<string>(WORKBENCH_TABS.map((t) => t.id));
@@ -131,10 +142,33 @@ const wave2: Wave2Bridge = {
     ) as Promise<Wave2ActionResult>,
 };
 
+const webMcp: WebMcpWorkbenchBridge = {
+  getStatus: () => ipcRenderer.invoke("webmcp:status") as Promise<WebMcpInspectorSnapshot>,
+  registerPageTools: (input: WebMcpRegisterRequest) =>
+    ipcRenderer.invoke("webmcp:register-page-tools", input) as Promise<WebMcpRegisterPageToolsResult>,
+  disableMutations: (reason?: string) =>
+    ipcRenderer.invoke("webmcp:disable-mutations", reason) as Promise<WebMcpKillSwitchState>,
+  resetMutations: (input: { captainConfirmed: boolean; auditReason?: string }) =>
+    ipcRenderer.invoke("webmcp:reset-mutations", input) as Promise<WebMcpKillSwitchState>,
+  setOriginApproved: (input: { origin: string; approved: boolean }) =>
+    ipcRenderer.invoke("webmcp:set-origin-approved", input) as Promise<{
+      ok: boolean;
+      allowedOrigins: string[];
+      error?: string;
+    }>,
+  previewToolAction: (input: WebMcpPreviewActionRequest) =>
+    ipcRenderer.invoke("webmcp:preview-tool-action", input) as Promise<{
+      ok: boolean;
+      actionPreview?: ActionPreview;
+      error?: string;
+    }>,
+};
+
 const workbench: WorkbenchBridge = {
   missionControl,
   studioTools,
   wave2,
+  webMcp,
   onSelectTab: (cb: (tab: WorkbenchTab) => void) => {
     const listener = (_event: Electron.IpcRendererEvent, tab: string): void => {
       if (VALID_TABS.has(tab)) cb(tab as WorkbenchTab);
@@ -153,3 +187,4 @@ contextBridge.exposeInMainWorld("workbench", workbench);
 contextBridge.exposeInMainWorld("missionControl", missionControl);
 contextBridge.exposeInMainWorld("studioTools", studioTools);
 contextBridge.exposeInMainWorld("wave2Control", wave2);
+contextBridge.exposeInMainWorld("webMcpControl", webMcp);

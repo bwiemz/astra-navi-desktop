@@ -3636,6 +3636,8 @@ export class AstraDaemon {
     this.ipcServer?.broadcastEvent("brain:event", event);
     if (
       event.type === "reply-end" ||
+      event.type === "permission" ||
+      event.type === "approval-budget-paused" ||
       (event.type === "status" && event.state === "idle") ||
       event.type === "error"
     ) {

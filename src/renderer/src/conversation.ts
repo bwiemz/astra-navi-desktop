@@ -1,4 +1,10 @@
-import type { HoldEnd, PermissionRiskLevel, VoiceState } from "../../shared/ipc.ts";
+import type { ApprovalBudgetSnapshot } from "../../core/riskRules.ts";
+import type {
+  HoldEnd,
+  PermissionRequest,
+  PermissionRiskLevel,
+  VoiceState,
+} from "../../shared/ipc.ts";
 
 /**
  * The parts of her window's conversation view that are plain reckoning, kept apart from
@@ -642,4 +648,178 @@ export function mayAnswer(attempt: {
   return (
     attempt.pointerDownAt !== null && attempt.pointerDownAt >= attempt.shownAt + attempt.guardMs
   );
+}
+
+// ---------- v6.1 4-Row ActionPreview Impact Card & Approval Budget Pause Card ----------
+
+export interface ActionImpactCardView {
+  readonly actionLabel: string;
+  readonly exactTarget: string;
+  readonly reversibilityBadge: string;
+  readonly reversibilityTone: "snapshot" | "irreversible" | "read-only" | "warning";
+  readonly reversibilityDetail: string;
+  readonly blastRadiusSummary: string;
+  readonly egressClass: string;
+  readonly counterfactualTitle: string;
+  readonly counterfactualDiffText: string | null;
+  readonly declassification: {
+    readonly eligible: boolean;
+    readonly toolName: string;
+    readonly exactTarget: string;
+    readonly ttlMs: 120_000;
+    readonly maxUses: 1;
+    readonly buttonLabel: string;
+  } | null;
+}
+
+const TRUST_TARGET_ONCE_LABEL = "Trust this exact target once (expires in 2m / 1 use)";
+
+/**
+ * Projects any `PermissionRequest` (with or without a full backend `ActionPreview`) into a
+ * structured 4-row confirmation card:
+ * 1. Action & Exact Target
+ * 2. Reversibility & Snapshot Badge
+ * 3. Blast Radius (files, byte delta, egress class)
+ * 4. Expandable Counterfactual Dry-Run Diff
+ */
+export function formatActionImpactCard(request: PermissionRequest): ActionImpactCardView {
+  const preview = request.actionPreview;
+  const card = preview?.impactCard;
+  if (card) {
+    const tone: ActionImpactCardView["reversibilityTone"] =
+      card.reversible && card.snapshotAvailable
+        ? "snapshot"
+        : !card.reversible
+          ? "irreversible"
+          : card.snapshotBadge.toLowerCase().includes("read-only")
+            ? "read-only"
+            : "warning";
+
+    const diffText = card.counterfactualDiff ?? request.diff ?? request.rawCommand ?? null;
+    const counterfactualTitle = card.counterfactualSummary
+      ? `Counterfactual dry-run: ${card.counterfactualSummary}`
+      : card.counterfactualDiff || request.diff
+        ? "View counterfactual dry-run diff"
+        : request.rawCommand
+          ? "View raw command preview"
+          : "Counterfactual preview unavailable";
+
+    const binding = card.declassificationBinding;
+    const reversibilityDetail = card.snapshotAvailable
+      ? "Automatic snapshot can restore modified local files."
+      : !card.reversible
+        ? "Cannot be undone automatically once executed."
+        : card.snapshotBadge.toLowerCase().includes("read-only")
+          ? "Inspects data without mutating state."
+          : "No automatic snapshot available for this target.";
+
+    return {
+      actionLabel: card.actionLabel,
+      exactTarget: card.exactTarget,
+      reversibilityBadge: card.snapshotBadge,
+      reversibilityTone: tone,
+      reversibilityDetail,
+      blastRadiusSummary: card.blastRadiusLabel,
+      egressClass: card.egressClass,
+      counterfactualTitle,
+      counterfactualDiffText: diffText,
+      declassification:
+        binding &&
+        binding.toolName.trim().length > 0 &&
+        binding.normalizedTarget.trim().length > 0 &&
+        !binding.normalizedTarget.includes("*")
+          ? {
+              eligible: true,
+              toolName: binding.toolName,
+              exactTarget: binding.normalizedTarget,
+              ttlMs: 120_000,
+              maxUses: 1,
+              buttonLabel: TRUST_TARGET_ONCE_LABEL,
+            }
+          : null,
+    };
+  }
+
+  const risk: PermissionRiskLevel = request.risk ?? (request.sensitive ? "high-impact" : "modify");
+  const firstLine = (request.detail.split("\n")[0] ?? request.title).trim().slice(0, 180);
+  const reversibilityTone: ActionImpactCardView["reversibilityTone"] =
+    risk === "read-only" ? "read-only" : risk === "high-impact" ? "irreversible" : "warning";
+  const reversibilityBadge =
+    risk === "read-only"
+      ? "Read-only (no state change)"
+      : risk === "high-impact"
+        ? "Irreversible"
+        : "Undo snapshot unavailable";
+  const diffText = request.diff ?? request.rawCommand ?? null;
+  const counterfactualTitle = request.diff
+    ? "Counterfactual file diff"
+    : request.rawCommand
+      ? "View raw command preview"
+      : "Counterfactual preview unavailable";
+  const egressClass = request.toolName?.startsWith("webmcp:")
+    ? "browser_origin"
+    : request.toolName === "remote"
+      ? "remote_ssh"
+      : "local_only";
+
+  return {
+    actionLabel: request.title.replace(/\?\s*$/, ""),
+    exactTarget: firstLine || "(target specified in details)",
+    reversibilityBadge,
+    reversibilityTone,
+    reversibilityDetail:
+      risk === "high-impact"
+        ? "This action cannot be undone automatically once executed."
+        : risk === "read-only"
+          ? "Inspects data without mutating local files or external state."
+          : "Review the target details below before allowing.",
+    blastRadiusSummary: `Target scope shown below · Egress: ${egressClass}`,
+    egressClass,
+    counterfactualTitle,
+    counterfactualDiffText: diffText,
+    declassification:
+      request.toolName &&
+      !request.sensitive &&
+      firstLine.length > 0 &&
+      !firstLine.includes("*")
+        ? {
+            eligible: true,
+            toolName: request.toolName,
+            exactTarget: firstLine,
+            ttlMs: 120_000,
+            maxUses: 1,
+            buttonLabel: TRUST_TARGET_ONCE_LABEL,
+          }
+        : null,
+  };
+}
+
+export interface ApprovalBudgetPauseCardView {
+  readonly title: string;
+  readonly detail: string;
+  readonly turnCounter: string;
+  readonly episodeCounter: string;
+}
+
+/**
+ * Formats the single calm summary card rendered when the deterministic per-turn / per-episode
+ * approval budget circuit breaker halts an untrusted escalation flood.
+ */
+export function formatApprovalBudgetPauseCard(
+  summary: ApprovalBudgetSnapshot,
+): ApprovalBudgetPauseCardView {
+  const title =
+    summary.pausedMessage?.trim() ||
+    "Paused: untrusted external content triggered too many action requests";
+  const turnCounter = `${summary.turnEscalations}/${summary.maxPerTurn} this turn`;
+  const episodeCounter = `${summary.episodeEscalations}/${summary.maxPerEpisode} this episode`;
+  const detail =
+    `Stopped automatically after ${turnCounter} (${episodeCounter}) so external content cannot spam confirmations. ` +
+    "Untrusted tool output cannot reset this safeguard — start a fresh topic or send a new message when you are ready.";
+  return {
+    title,
+    detail,
+    turnCounter,
+    episodeCounter,
+  };
 }

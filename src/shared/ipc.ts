@@ -5,7 +5,13 @@ import type { VerifiedToolReceipt } from "../core/runtimeTruth.ts";
 import type { AvatarEventKind } from "./avatarMotion.ts";
 import type { SnapshotCapturedEvent } from "./snapshotUndoEvents.ts";
 import type { McpElicitationBridge } from "./v6MountedIpc.ts";
-import type { PermissionRiskLevel } from "../core/riskRules.ts";
+import type { ApprovalPreviewBridge } from "./v61IfcWebMcpIpc.ts";
+import type {
+  ActionPreview,
+  ApprovalBudgetSnapshot,
+  PermissionRiskLevel,
+} from "../core/riskRules.ts";
+import type { TaintLineageSnapshot } from "../core/shadowIfc.ts";
 import type { DroppedAttachment } from "../core/dropRouter.ts";
 import type {
   CallHushingState,
@@ -252,6 +258,10 @@ export interface PermissionRequest {
   diff?: string | null;
   /** Optional raw command or script text for collapsible preview. */
   rawCommand?: string | null;
+  /** Underlying tool name for exact single-target declassification binding (`v6.1`). */
+  toolName?: string;
+  /** Enriched 4-row impact & counterfactual dry-run preview (`F6.4` + `v6.1`). */
+  actionPreview?: ActionPreview;
 }
 
 /** One error word for word, shown in a card under her reply. Desktop main strips `openPath` and `root`. */
@@ -483,6 +493,8 @@ export type BrainEvent =
   /** Her work paused while his words are made out (8B-1), and how that pause ended. */
   | { type: "hold"; state: "held" }
   | { type: "hold"; state: "settled"; how: HoldEnd }
+  /** Deterministic per-turn / per-episode approval budget tripped (`v6.1`). */
+  | { type: "approval-budget-paused"; summary: ApprovalBudgetSnapshot }
   | { type: "error"; message: string };
 
 export type VoiceState = "off" | "starting" | "listening" | "hearing" | "transcribing";
@@ -849,6 +861,8 @@ export interface Presence {
   activeGrants?: number;
   /** True when the active conversation context carries untrusted screen/outside text (`T-1`). */
   contextTainted?: boolean;
+  /** Live `ShadowIfcTracker` plain-English taint lineage metadata for the provenance drawer (`v6.1`). */
+  taintLineage?: TaintLineageSnapshot;
   /** True when the window's brain runs in her daemon, which the desktop is attached to. */
   attached?: boolean;
   senses: Senses;
@@ -1059,6 +1073,8 @@ export interface AichanBridge {
   clearContextTaint?(): Promise<{ cleared: boolean }>;
   /** Receives live updates when the conversation context taint state changes (`T-1`). */
   onContextTaintChange?(listener: (tainted: boolean) => void): void;
+  /** Receives live `ShadowIfcTracker` plain-English taint lineage updates (`v6.1`). */
+  onTaintLineageChange?(listener: (lineage: TaintLineageSnapshot) => void): void;
   onVoiceEvent(listener: (event: VoiceEvent) => void): void;
   onBrainEvent(listener: (event: BrainEvent) => void): void;
   onAppState(listener: (state: AppState) => void): void;
@@ -1212,6 +1228,8 @@ export interface AichanBridge {
   ): Promise<{ ok: boolean; status: number; bodyJson: string }>;
   /** Roadmap v6.0 Track 2: Live MCP 2026-07-28 interactive form & URL elicitation modal bridge. */
   mcpElicitation?: McpElicitationBridge;
+  /** Roadmap v6.1 Track 1: 4-row ActionPreview, taint lineage, 2m/1-use declassification & approval budget bridge. */
+  approvalPreview?: ApprovalPreviewBridge;
 }
 
 export type ProjectWatchTargetStatus =

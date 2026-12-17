@@ -225,10 +225,17 @@ export async function runSavedTask(
   /** What the summary he said yes to showed for each step: carried into the result she is handed. */
   const previews = new Map<string, string>();
   const execute = async (): Promise<SavedTaskRunResult> => {
+    // Steps covered by `taskKeys` were already explicitly confirmed by the owner in one batch
+    // prompt above; avoid double-counting them against the anti-spam approval budget while
+    // keeping full `approvalBudget` enforcement whenever no batch confirmation covers the run.
+    const execPolicyContext =
+      taskKeys.length > 0
+        ? (): PolicyContext => ({ ...deps.policyContext(), previewOnly: true })
+        : deps.policyContext;
     // No repair: a patched step would run unseen and re-save the task under a new digest.
     const result = await deps.runner.execute(wf, given, {
       approveStep: approveStepForKeys(taskKeys, deps.fallbackApprove),
-      policyContext: deps.policyContext,
+      policyContext: execPolicyContext,
       onOutsideText: deps.onOutsideText,
       ...(deps.onVisualTaint ? { onVisualTaint: deps.onVisualTaint } : {}),
       ...(deps.dryRun !== undefined ? { dryRun: deps.dryRun } : {}),

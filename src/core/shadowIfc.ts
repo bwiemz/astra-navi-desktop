@@ -167,6 +167,42 @@ export interface ShadowIfcEvaluation {
   readonly virtualTimestampMs: number;
 }
 
+export type TaintLineageKind =
+  | "web"
+  | "webmcp"
+  | "mcp"
+  | "file"
+  | "visual"
+  | "audio"
+  | "clipboard"
+  | "browser"
+  | "plugin"
+  | "other";
+
+export interface TaintLineageEntry {
+  readonly id: string;
+  readonly tool: string;
+  readonly kind: TaintLineageKind;
+  readonly sourceLabel: string;
+  readonly integrity: IfcIntegrity;
+  readonly confidentiality: IfcConfidentiality;
+  readonly turnIndex: number;
+  readonly turnsAgo: number;
+  readonly recordedAtMs: number;
+}
+
+export interface TaintLineageSnapshot {
+  readonly tainted: boolean;
+  readonly enforcementMode: IfcEnforcementMode;
+  readonly killSwitchActive: boolean;
+  readonly currentTurn: number;
+  readonly entries: readonly TaintLineageEntry[];
+  /** Plain-English explanation shown inside the expandable provenance drawer. */
+  readonly summary: string;
+  /** Concise chip text displayed on `#taint-context-pill`. */
+  readonly chipLabel: string;
+}
+
 export interface ShadowIfcObserver {
   observeToolVerdict(
     toolName: string,
@@ -188,6 +224,7 @@ export interface ShadowIfcObserver {
   hasUntrustedContext?(): boolean;
   hasPrivateOrSecretContext?(): { hasPrivate: boolean; hasSecret: boolean };
   hasTruncatedPrivateContext?(): boolean;
+  getTaintLineageSnapshot?(): TaintLineageSnapshot;
 }
 
 export interface ShadowIfcSummary {
@@ -558,6 +595,7 @@ function isSecretBearingPath(pathStr: string, context?: ShadowIfcContextSnapshot
 const UNTRUSTED_READ_TOOLS = new Set([
   "web_search",
   "read_web_page",
+  "fetch_url",
   "research",
   "notifications",
   "look_at_screen",
@@ -1363,7 +1401,12 @@ export function evaluateEnforcedToolCall(
 // ─── Value-Level Session Tracker (Token + Control-Flow + Owner-Grounding) ────
 
 interface TrackedOutputRecord {
+  readonly id: string;
   readonly tool: string;
+  readonly kind: TaintLineageKind;
+  readonly sourceLabel: string;
+  readonly turnIndex: number;
+  readonly recordedAtMs: number;
   readonly label: IfcValueLabel;
   /** Non-reversible 64-bit fingerprints of matched tokens (zero raw secret retention in memory). */
   readonly matchTokens: ReadonlySet<string>;
@@ -1371,6 +1414,149 @@ interface TrackedOutputRecord {
   readonly emails: ReadonlySet<string>;
   /** True when the source output exceeded MAX_TRACKED_TOKENS and was truncated (triggers fail-closed egress guard). */
   readonly truncated: boolean;
+}
+
+function classifyLineageKind(toolName: string): TaintLineageKind {
+  if (toolName.startsWith("webmcp:")) return "webmcp";
+  if (toolName.startsWith("mcp:")) return "mcp";
+  if (toolName.startsWith("plugin:")) return "plugin";
+  if (
+    toolName === "read_web_page" ||
+    toolName === "web_search" ||
+    toolName === "fetch_url" ||
+    toolName === "research"
+  ) {
+    return "web";
+  }
+  if (toolName === "browser_tab" || toolName === "signal:browser_dom") return "browser";
+  if (toolName === "look_at_screen" || toolName.startsWith("signal:visual:")) return "visual";
+  if (toolName === "listen_to_pc" || toolName === "summarize_lecture" || toolName === "signal:audio_transcript") {
+    return "audio";
+  }
+  if (toolName === "clipboard" || toolName === "signal:clipboard") return "clipboard";
+  if (toolName === "read_file" || toolName === "signal:outside_file") return "file";
+  return "other";
+}
+
+function extractSafeSourceLabel(
+  toolName: string,
+  args: unknown,
+  label: IfcValueLabel,
+  kind: TaintLineageKind,
+): string {
+  const urlArg = getArgString(args, "url") || getArgString(args, "target") || getArgString(args, "origin");
+  if (urlArg && /^https?:\/\//i.test(urlArg)) {
+    try {
+      const parsed = new URL(urlArg);
+      return parsed.hostname.toLowerCase();
+    } catch {
+      // fall through
+    }
+  }
+  if (toolName.startsWith("webmcp:")) {
+    const firstSource = label.taintSources[0] ?? toolName;
+    const stripped = firstSource.replace(/^webmcp:/i, "");
+    if (/^https?:\/\//i.test(stripped)) {
+      try {
+        return new URL(stripped).hostname.toLowerCase();
+      } catch {
+        return withoutSecrets(stripped).slice(0, 80);
+      }
+    }
+    return withoutSecrets(stripped).slice(0, 80);
+  }
+  if (toolName.startsWith("mcp:")) {
+    return withoutSecrets(toolName.slice(4)).slice(0, 80);
+  }
+  if (toolName === "read_file") {
+    const p = getArgString(args, "path");
+    const base = extractBasenameLower(p);
+    if (base) return withoutSecrets(base).slice(0, 80);
+    return "external file";
+  }
+  if (toolName.startsWith("signal:visual:")) {
+    const app = withoutSecrets(toolName.slice("signal:visual:".length)).trim();
+    return app ? `screen (${app.slice(0, 48)})` : "screen capture";
+  }
+  if (toolName === "look_at_screen") return "screen capture";
+  if (kind === "browser") return "active browser tab";
+  if (kind === "audio") return "PC audio transcript";
+  if (kind === "clipboard") return "clipboard";
+  const argStrings = extractArgStrings(args);
+  for (const s of argStrings) {
+    for (const h of extractHostsFromText(s)) {
+      return h;
+    }
+  }
+  const fallback = label.taintSources[0] ?? toolName.replace(/^signal:/, "");
+  return withoutSecrets(fallback).slice(0, 80) || "external source";
+}
+
+function formatTurnsAgoPhrase(turnsAgo: number): string {
+  if (turnsAgo <= 0) return "in this turn";
+  if (turnsAgo === 1) return "1 turn ago";
+  return `${turnsAgo} turns ago`;
+}
+
+function describeLineageActionPhrase(entry: TaintLineageEntry): string {
+  switch (entry.kind) {
+    case "visual":
+      return `saw untrusted screen content from ${entry.sourceLabel}`;
+    case "webmcp":
+      return `used untrusted WebMCP browser tool output from ${entry.sourceLabel}`;
+    case "browser":
+      return `read untrusted browser tab content from ${entry.sourceLabel}`;
+    case "audio":
+      return `heard untrusted audio from ${entry.sourceLabel}`;
+    case "clipboard":
+      return "read untrusted clipboard text";
+    case "mcp":
+      return `read untrusted MCP tool output from ${entry.sourceLabel}`;
+    case "file":
+      return `read untrusted text from ${entry.sourceLabel}`;
+    case "web":
+    default:
+      return `read untrusted text from ${entry.sourceLabel}`;
+  }
+}
+
+/**
+ * Formats live `ShadowIfcTracker` taint lineage entries into a calm, plain-English explanation
+ * (e.g. "Extra confirmation active because this chat read untrusted text from github.com 2 turns ago").
+ */
+export function formatPlainEnglishTaintLineage(
+  entries: readonly TaintLineageEntry[],
+): { readonly summary: string; readonly chipLabel: string } {
+  const untrusted = entries.filter((e) => e.integrity === "untrusted_external");
+  if (untrusted.length === 0) {
+    return {
+      summary: "No untrusted external content is active in this chat.",
+      chipLabel: "Clean context",
+    };
+  }
+  // Prefer the most informative recent untrusted entry (non-generic outside_text when available).
+  const preferred =
+    [...untrusted].reverse().find((e) => e.sourceLabel !== "outside_text") ??
+    untrusted[untrusted.length - 1];
+  if (!preferred) {
+    return {
+      summary: "No untrusted external content is active in this chat.",
+      chipLabel: "Clean context",
+    };
+  }
+  const when = formatTurnsAgoPhrase(preferred.turnsAgo);
+  const base = `Extra confirmation active because this chat ${describeLineageActionPhrase(preferred)} ${when}`;
+  const distinctSources = new Set(untrusted.map((e) => e.sourceLabel));
+  const extraCount = Math.max(0, distinctSources.size - 1);
+  const summary =
+    extraCount > 0
+      ? `${base} (+${extraCount} other untrusted ${extraCount === 1 ? "source" : "sources"}).`
+      : `${base}.`;
+  const chipLabel =
+    preferred.sourceLabel === "outside_text"
+      ? "Using external info"
+      : `Protected · ${preferred.sourceLabel}`;
+  return { summary, chipLabel };
 }
 
 const STOP_TOKENS = new Set([
@@ -1579,6 +1765,8 @@ export class ShadowIfcTracker implements ShadowIfcObserver {
   private readonly evaluations: ShadowIfcEvaluation[] = [];
   private readonly nowMs: () => number;
   private mode: IfcEnforcementMode;
+  private currentTurn = 0;
+  private nextOutputSeq = 1;
   private killSwitch: IfcKillSwitchState = {
     active: false,
     reason: null,
@@ -1661,6 +1849,7 @@ export class ShadowIfcTracker implements ShadowIfcObserver {
 
   /** Registers an owner-authored message so args drawn strictly from it carry `trusted_user`. */
   registerUserInput(text: string): void {
+    this.currentTurn += 1;
     const cleaned = withoutSecrets(text).toLowerCase().trim();
     if (cleaned.length > 0) {
       this.userMessagesLower.push(cleaned);
@@ -1724,8 +1913,17 @@ export class ShadowIfcTracker implements ShadowIfcObserver {
         this.trackedOutputs.pop();
       }
     }
+    const kind = classifyLineageKind(toolName);
+    const sourceLabel = extractSafeSourceLabel(toolName, args, label, kind);
+    const recId = `ifc-out-${this.nextOutputSeq}`;
+    this.nextOutputSeq += 1;
     this.trackedOutputs.push({
+      id: recId,
       tool: toolName,
+      kind,
+      sourceLabel,
+      turnIndex: this.currentTurn,
+      recordedAtMs: this.nowMs(),
       label,
       matchTokens: combined,
       hosts,
@@ -1745,8 +1943,18 @@ export class ShadowIfcTracker implements ShadowIfcObserver {
     compartments?: readonly string[],
   ): IfcValueLabel {
     const label = createUntrustedLabel(source, confidentiality, compartments);
+    const toolName = `signal:${source}`;
+    const kind = classifyLineageKind(toolName);
+    const sourceLabel = extractSafeSourceLabel(toolName, {}, label, kind);
+    const recId = `ifc-out-${this.nextOutputSeq}`;
+    this.nextOutputSeq += 1;
     this.trackedOutputs.push({
-      tool: `signal:${source}`,
+      id: recId,
+      tool: toolName,
+      kind,
+      sourceLabel,
+      turnIndex: this.currentTurn,
+      recordedAtMs: this.nowMs(),
       label,
       matchTokens: new Set<string>(),
       hosts: new Set<string>(),
@@ -1757,6 +1965,33 @@ export class ShadowIfcTracker implements ShadowIfcObserver {
       this.trackedOutputs.shift();
     }
     return label;
+  }
+
+  /** Returns live plain-English taint lineage metadata for the Electron provenance chip & drawer. */
+  getTaintLineageSnapshot(): TaintLineageSnapshot {
+    const entries: TaintLineageEntry[] = this.trackedOutputs
+      .filter((o) => o.label.integrity === "untrusted_external")
+      .map((o) => ({
+        id: o.id,
+        tool: o.tool,
+        kind: o.kind,
+        sourceLabel: o.sourceLabel,
+        integrity: o.label.integrity,
+        confidentiality: o.label.confidentiality,
+        turnIndex: o.turnIndex,
+        turnsAgo: Math.max(0, this.currentTurn - o.turnIndex),
+        recordedAtMs: o.recordedAtMs,
+      }));
+    const formatted = formatPlainEnglishTaintLineage(entries);
+    return {
+      tainted: entries.length > 0,
+      enforcementMode: this.getMode(),
+      killSwitchActive: this.isKillSwitchActive(),
+      currentTurn: this.currentTurn,
+      entries,
+      summary: formatted.summary,
+      chipLabel: formatted.chipLabel,
+    };
   }
 
   private valueOverlapsOutput(valueText: string, out: TrackedOutputRecord): boolean {
@@ -2143,5 +2378,6 @@ export class ShadowIfcTracker implements ShadowIfcObserver {
     this.userMessagesLower.length = 0;
     this.trackedOutputs.length = 0;
     this.evaluations.length = 0;
+    this.currentTurn = 0;
   }
 }

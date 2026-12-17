@@ -344,17 +344,21 @@ describe("Phase 4 P4-3b: Zero Value-Import SCCs & Modular riskRules Split", () =
     );
     expect(sharedPeerEdges).toEqual([]);
 
-    // Full 62-symbol export surface & identity parity
+    // Full 77-symbol export surface & identity parity (62 baseline + 15 v6.1 IFC/ApprovalBudget exports)
     const barrelExports = listDeclaredExports(barrelPath);
-    expect(barrelExports.values.length + barrelExports.types.length).toBe(62);
+    expect(barrelExports.values.length + barrelExports.types.length).toBe(77);
     expect(riskRules.SENSITIVE_REASON).toBe(sharedMod.SENSITIVE_REASON);
     expect(riskRules.isSensitivePath).toBe(pathRiskRulesMod.isSensitivePath);
     expect(riskRules.isPlainWebAddress).toBe(pathRiskRulesMod.isPlainWebAddress);
     expect(riskRules.classifyCommand).toBe(shellRiskRulesMod.classifyCommand);
     expect(riskRules.runsOwnCli).toBe(shellRiskRulesMod.runsOwnCli);
     expect(riskRules.ToolSequenceGuard).toBe(sequenceGuardMod.ToolSequenceGuard);
+    expect(riskRules.ApprovalBudgetCircuitBreaker).toBe(
+      sequenceGuardMod.ApprovalBudgetCircuitBreaker,
+    );
     expect(riskRules.sanitizeVisualText).toBe(sequenceGuardMod.sanitizeVisualText);
     expect(riskRules.buildActionPreview).toBe(actionPreviewMod.buildActionPreview);
+    expect(riskRules.SNAPSHOT_READY_BADGE).toBe(actionPreviewMod.SNAPSHOT_READY_BADGE);
   });
 
   it("preserves OWN_INSTALL_ROOT detection in runsOwnCli after moving into src/core/riskRules/", async () => {

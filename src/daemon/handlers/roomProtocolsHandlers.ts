@@ -1,3 +1,4 @@
+import type { Brain } from "../../core/brain.ts";
 import type { ConfigStore } from "../../core/config.ts";
 import type { ExclusionPolicy } from "../../core/exclusionPolicy.ts";
 import {
@@ -7,13 +8,18 @@ import {
 } from "../../core/matter14Local.ts";
 import type { McpHub } from "../../core/mcpClient.ts";
 import { McpElicitationController } from "../../core/mcpElicitation.ts";
+import { isBankingOrFinancialOrigin } from "../../core/operateRules.ts";
 import type { ResourceGovernor } from "../../core/resourceGovernor.ts";
 import type { ToolSequenceGuard } from "../../core/riskRules.ts";
+import type { ShadowIfcTracker } from "../../core/shadowIfc.ts";
 import { evaluateWasi03RuntimeCapability } from "../../core/wasi03Streams.ts";
 import { probeWasmtime } from "../../core/wasmPluginHost.ts";
 import {
+  buildWebMcpActionPreview,
+  canonicalizeExactOrigin,
   WebMcpPolicyBridge,
   type RawWebMcpToolDescriptor,
+  type WebMcpApiSurface,
   type WebMcpSessionBinding,
 } from "../../core/webMcpBridge.ts";
 import {
@@ -38,6 +44,8 @@ import type { DaemonRpcHandler } from "../ipcServer.ts";
 
 export interface RoomProtocolsHandlerDeps {
   readonly config: ConfigStore;
+  readonly getBrain?: () => Brain | null;
+  readonly getShadowIfc?: () => ShadowIfcTracker | undefined;
   readonly getResourceGovernor: () => ResourceGovernor | null;
   readonly getMcpHub: () => McpHub | null;
   readonly getSequenceGuard: () => ToolSequenceGuard;
@@ -84,6 +92,7 @@ export function createRoomProtocolsHandlers(
       webMcpBridge = new WebMcpPolicyBridge({
         allowedOrigins: () => deps.config.value.browser?.allowlist ?? [],
         exclusionPolicy: deps.getExclusionPolicy(),
+        shadowIfc: () => deps.getShadowIfc?.() ?? deps.getBrain?.()?.getShadowIfcTracker(),
         sequenceGuard: deps.getSequenceGuard(),
         isHandsOff: () => deps.config.value.handsOff === true,
       });
@@ -208,19 +217,85 @@ export function createRoomProtocolsHandlers(
       history: getElicitationController().getHistory(),
     }),
 
-    "webmcp.status": () => {
-      const bridge = getWebMcpBridge();
-      return {
-        killSwitch: bridge.getKillSwitchState(),
-        registeredTools: bridge.listRegisteredTools(),
-      };
-    },
+    "webmcp.status": () => getWebMcpBridge().getInspectorSnapshot(),
     "webmcp.registerPageTools": (params) => {
-      const binding = params["binding"] as WebMcpSessionBinding;
+      const rawBinding = params["binding"] as WebMcpSessionBinding;
+      const apiSurface =
+        typeof params["apiSurface"] === "string"
+          ? (params["apiSurface"] as WebMcpApiSurface)
+          : undefined;
+      const binding =
+        rawBinding && typeof rawBinding === "object" && apiSurface && !rawBinding.apiSurface
+          ? { ...rawBinding, apiSurface }
+          : rawBinding;
       const tools = Array.isArray(params["tools"])
         ? (params["tools"] as RawWebMcpToolDescriptor[])
         : [];
       return getWebMcpBridge().registerPageTools(binding, tools);
+    },
+    "webmcp.setOriginApproved": async (params) => {
+      if (deps.config.value.handsOff === true) {
+        return {
+          ok: false,
+          allowedOrigins: [...(deps.config.value.browser?.allowlist ?? [])],
+          error: "Hands-off mode is active; refusing to change WebMCP origin approval.",
+        };
+      }
+      const rawOrigin = typeof params["origin"] === "string" ? params["origin"] : "";
+      const approved = params["approved"] === true;
+      const canonical = canonicalizeExactOrigin(rawOrigin);
+      if (!canonical) {
+        return {
+          ok: false,
+          allowedOrigins: [...(deps.config.value.browser?.allowlist ?? [])],
+          error: `Invalid WebMCP origin "${rawOrigin}". Only http:// or https:// origins are allowed.`,
+        };
+      }
+      if (approved) {
+        const parsed = new URL(canonical);
+        if (isBankingOrFinancialOrigin(parsed.hostname)) {
+          return {
+            ok: false,
+            allowedOrigins: [...(deps.config.value.browser?.allowlist ?? [])],
+            error: `Refused banking/financial origin "${canonical}" for WebMCP.`,
+          };
+        }
+        if (deps.getExclusionPolicy()?.isExcluded({ url: canonical })) {
+          return {
+            ok: false,
+            allowedOrigins: [...(deps.config.value.browser?.allowlist ?? [])],
+            error: `Origin "${canonical}" is blocked by ExclusionPolicy.`,
+          };
+        }
+      }
+      const current = (deps.config.value.browser?.allowlist ?? [])
+        .map((o) => canonicalizeExactOrigin(o) ?? o)
+        .filter((o) => o.length > 0);
+      const nextSet = new Set(current);
+      if (approved) nextSet.add(canonical);
+      else nextSet.delete(canonical);
+      const nextAllowlist = [...nextSet];
+      await deps.config.update({
+        browser: {
+          ...deps.config.value.browser,
+          allowlist: nextAllowlist,
+        },
+      });
+      return { ok: true, allowedOrigins: nextAllowlist };
+    },
+    "webmcp.previewAction": (params) => {
+      const fullName = typeof params["fullName"] === "string" ? params["fullName"].trim() : "";
+      const args =
+        params["args"] && typeof params["args"] === "object" && !Array.isArray(params["args"])
+          ? (params["args"] as Record<string, unknown>)
+          : {};
+      const tool = getWebMcpBridge()
+        .listRegisteredTools()
+        .find((t) => t.fullName === fullName);
+      if (!tool) {
+        return { ok: false, error: `WebMCP tool "${fullName}" is not currently registered.` };
+      }
+      return { ok: true, actionPreview: buildWebMcpActionPreview(tool, args) };
     },
     "webmcp.disableMutations": (params) => {
       const reason =
@@ -234,6 +309,84 @@ export function createRoomProtocolsHandlers(
           ? { auditReason: params["auditReason"] }
           : {}),
       }),
+
+    "ifc.taintLineage": () => {
+      const brain = deps.getBrain?.();
+      if (brain) return brain.getTaintLineageSnapshot();
+      const shadow = deps.getShadowIfc?.();
+      if (shadow) return shadow.getTaintLineageSnapshot();
+      return {
+        tainted: false,
+        enforcementMode: "enforced" as const,
+        killSwitchActive: false,
+        currentTurn: 0,
+        entries: [],
+        summary: "No untrusted external content is active in this chat.",
+        chipLabel: "Using screen info",
+      };
+    },
+    "ifc.declassifyTargetOnce": (params) => {
+      if (deps.config.value.handsOff === true) {
+        return {
+          ok: false,
+          sessionTaintIntact: true as const,
+          error: "Hands-off mode is active; refusing single-target declassification.",
+        };
+      }
+      const brain = deps.getBrain?.();
+      if (!brain) {
+        return { ok: false, sessionTaintIntact: true as const, error: "Brain is not active." };
+      }
+      const toolName = typeof params["toolName"] === "string" ? params["toolName"].trim() : "";
+      const target = typeof params["target"] === "string" ? params["target"].trim() : "";
+      const ttlMs =
+        typeof params["ttlMs"] === "number" && Number.isFinite(params["ttlMs"])
+          ? params["ttlMs"]
+          : undefined;
+      return brain.issueSingleTargetDeclassification({
+        toolName,
+        target,
+        ...(ttlMs !== undefined ? { ttlMs } : {}),
+      });
+    },
+    "ifc.approvalBudgetStatus": () => {
+      const brain = deps.getBrain?.();
+      if (brain) return brain.getApprovalBudgetSnapshot();
+      return {
+        turnEscalations: 0,
+        episodeEscalations: 0,
+        maxPerTurn: 3,
+        maxPerEpisode: 6,
+        tripped: false,
+        trippedScope: null,
+        pausedMessage: null,
+        blockedAttemptsAfterTrip: 0,
+        recentTools: [],
+        tripGeneration: 0,
+      };
+    },
+    "ifc.approvalBudgetReset": (params) => {
+      const fallbackSnap = {
+        turnEscalations: 0,
+        episodeEscalations: 0,
+        maxPerTurn: 3,
+        maxPerEpisode: 6,
+        tripped: false,
+        trippedScope: null,
+        pausedMessage: null,
+        blockedAttemptsAfterTrip: 0,
+        recentTools: [],
+        tripGeneration: 0,
+      };
+      if (deps.config.value.handsOff === true || params["ownerConfirmed"] !== true) {
+        return { ok: false, snapshot: deps.getBrain?.()?.getApprovalBudgetSnapshot() ?? fallbackSnap };
+      }
+      const brain = deps.getBrain?.();
+      if (!brain) {
+        return { ok: false, snapshot: fallbackSnap };
+      }
+      return { ok: true, snapshot: brain.resetApprovalBudgetByOwner() };
+    },
 
     "wasi03.runtimeStatus": async () => {
       const probe = await probeWasmtime();

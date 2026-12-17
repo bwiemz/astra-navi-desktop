@@ -123,6 +123,7 @@ import {
   type UpdateInhibitorKind,
   type UpdateInhibitorLease,
 } from "./signedUpdater.ts";
+import { syncContextTaintAndLineage } from "./approvalPreviewIpc.ts";
 import { registerBetaTelemetryIpc } from "./betaTelemetryIpc.ts";
 import {
   registerMcpElicitationIpc,
@@ -423,6 +424,7 @@ let stageYieldLowPower = false;
 let avatarStudioStageYielded = false;
 let quietOneHourTimer: NodeJS.Timeout | null = null;
 let latestContextTainted = false;
+let latestTaintLineageKey = "";
 let brainDownloading: { label: string; progress: number | null } | null = null;
 let canResize = process.env["XDG_SESSION_TYPE"] !== "wayland";
 let heldCorner: HeldCorner | null = null;
@@ -688,14 +690,15 @@ async function setQuietForOneHour(active: boolean): Promise<void> {
 }
 
 function syncContextTaintFromBrain(): void {
-  const taint = daemon?.getBrain()?.getContextTaintState();
-  if (!taint) return;
-  const next = taint.readOutsideText || taint.visualTaint;
-  if (next !== latestContextTainted) {
-    latestContextTainted = next;
-    sendToWindow("chat:context-taint", next);
-    sendPresence();
-  }
+  syncContextTaintAndLineage({
+    brain: daemon?.getBrain() ?? null,
+    latestContextTainted,
+    latestLineageKey: latestTaintLineageKey,
+    setLatestContextTainted: (t) => { latestContextTainted = t; },
+    setLatestLineageKey: (k) => { latestTaintLineageKey = k; },
+    sendToWindow,
+    sendPresence,
+  });
 }
 
 async function clearContextTaint(): Promise<{ cleared: boolean }> {
@@ -2377,6 +2380,8 @@ async function main(): Promise<void> {
           }
           if (
             event.type === "reply-end" ||
+            event.type === "permission" ||
+            event.type === "approval-budget-paused" ||
             (event.type === "status" && event.state === "idle") ||
             event.type === "error"
           ) {
@@ -2983,6 +2988,8 @@ async function main(): Promise<void> {
     setQuietForOneHour,
     clearContextTaint,
     setHandsOff,
+    sendToWindow,
+    isLocked: () => screenLocked || lockedEncryptionError !== null,
     ...buildDesktopIpcExtraHandlers({
       config,
       getDaemon: () => daemon,

@@ -1201,6 +1201,11 @@ export class NativeBrowserDomClient {
           ? payload["documentSessionNonce"]
           : "",
       url: typeof payload["url"] === "string" ? payload["url"] : url,
+      ...(typeof payload["apiSurface"] === "string"
+        ? {
+            apiSurface: payload["apiSurface"] as WebMcpSessionBinding["apiSurface"],
+          }
+        : {}),
       incognito: false,
     };
     const tools = Array.isArray(payload["tools"])

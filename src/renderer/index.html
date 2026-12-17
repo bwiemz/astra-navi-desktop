@@ -50,9 +50,46 @@
       </button>
       <div id="live" class="live">
         <div id="taint-context-pill" class="taint-context-pill" role="status" aria-live="polite" hidden>
-          <span class="taint-pill-label">Using screen info</span>
+          <button
+            id="taint-provenance-toggle"
+            type="button"
+            class="taint-provenance-toggle"
+            aria-expanded="false"
+            aria-controls="taint-provenance-drawer"
+          >
+            <span class="taint-pill-label">Using screen info</span>
+          </button>
           <span aria-hidden="true">·</span>
           <button id="taint-start-fresh" type="button" class="taint-fresh-btn">Start fresh topic</button>
+        </div>
+        <div
+          id="taint-provenance-drawer"
+          class="taint-provenance-drawer"
+          role="region"
+          aria-label="Taint provenance details"
+          hidden
+        >
+          <p id="taint-provenance-summary" class="taint-provenance-summary"></p>
+          <p id="taint-provenance-mode" class="taint-provenance-mode"></p>
+          <ul id="taint-provenance-list" class="taint-provenance-list"></ul>
+        </div>
+        <div
+          id="approval-budget-card"
+          class="approval-budget-card"
+          role="status"
+          aria-live="polite"
+          hidden
+        >
+          <p id="approval-budget-title" class="approval-budget-title">
+            Paused: untrusted external content triggered too many action requests
+          </p>
+          <p id="approval-budget-detail" class="approval-budget-detail"></p>
+          <div class="approval-budget-actions">
+            <button id="approval-budget-fresh" type="button" class="button button-primary">
+              Start fresh topic
+            </button>
+            <button id="approval-budget-dismiss" type="button" class="button">Dismiss</button>
+          </div>
         </div>
         <div id="wakeup-card" class="wakeup-card" role="status" aria-live="polite" hidden>
           <p id="wakeup-title" class="wakeup-title">Hi! I'm waking up…</p>
@@ -141,6 +178,22 @@
             <span id="permission-risk" class="permission-risk" data-risk="modify">Modify</span>
             <span id="permission-flag" class="permission-flag" hidden>Private data</span>
           </p>
+          <dl id="permission-impact-card" class="permission-impact-card" aria-label="Action impact summary" hidden>
+            <div class="permission-impact-row">
+              <dt>Action &amp; target</dt>
+              <dd id="permission-impact-action-target" class="permission-impact-value"></dd>
+            </div>
+            <div class="permission-impact-row">
+              <dt>Reversibility</dt>
+              <dd>
+                <span id="permission-impact-reversibility" class="permission-impact-badge" data-tone="warning"></span>
+              </dd>
+            </div>
+            <div class="permission-impact-row">
+              <dt>Blast radius</dt>
+              <dd id="permission-impact-blast-radius" class="permission-impact-value"></dd>
+            </div>
+          </dl>
           <pre
             id="permission-detail"
             class="permission-detail"
@@ -149,7 +202,7 @@
           ></pre>
           <p id="permission-detail-more" class="permission-more" hidden></p>
           <details id="permission-preview" class="permission-preview" hidden>
-            <summary id="permission-preview-summary">View diff / raw command</summary>
+            <summary id="permission-preview-summary">View counterfactual diff / raw command</summary>
             <div id="permission-preview-body" class="permission-diff"></div>
           </details>
           <p
@@ -164,6 +217,14 @@
             <button id="permission-deny" type="button" class="button">Don't</button>
             <button id="permission-session" type="button" class="button">
               Allow for this chat
+            </button>
+            <button
+              id="permission-trust-target-once"
+              type="button"
+              class="button permission-trust-once"
+              hidden
+            >
+              Trust this exact target once (expires in 2m / 1 use)
             </button>
             <button id="permission-allow" type="button" class="button button-primary">
               Allow once

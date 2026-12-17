@@ -377,25 +377,37 @@ export const USER_FACING_REGISTRY: readonly UserFacingWiringEntry[] = [
   },
   {
     id: "actionPreview",
-    status: "planned_v6_1",
+    status: "mounted",
     coreModule: "src/core/savedTaskPreview.ts",
     daemonOrMainModule: "src/core/savedTaskRun.ts",
-    preloadModule: null,
-    preloadChannel: null,
-    preloadSymbol: null,
-    uiOrCliOrMobileSurface: null,
-    notes: "Pending v6.1: expose pre-flight saved-task action preview in Workbench/Companion approval cards.",
+    mainIpcModule: "src/main/approvalPreviewIpc.ts",
+    preloadModule: "src/preload/index.ts",
+    preloadChannel: "approvalPreview:declassify-target-once",
+    mainChannelConst: "APPROVAL_PREVIEW_IPC_CHANNELS.declassifyTargetOnce",
+    preloadSymbol: "approvalPreview",
+    uiOrCliOrMobileSurface: "src/renderer/src/main/permissionController.ts",
+    domAnchors: [
+      "permission-impact-card",
+      "permission-trust-target-once",
+      "taint-provenance-drawer",
+      "approval-budget-card",
+    ],
+    notes: "Mounted v6.1 Track 1: 4-row ActionPreview impact & counterfactual diff cards, plain-English IFC provenance drawer, 2m/1-use single-target declassification, and deterministic 3/turn & 6/episode approval budget circuit breaker.",
   },
   {
     id: "webMcp",
-    status: "planned_v6_1",
+    status: "mounted",
     coreModule: "src/core/webMcpBridge.ts",
     daemonOrMainModule: "src/daemon/handlers/roomProtocolsHandlers.ts",
-    preloadModule: null,
-    preloadChannel: null,
-    preloadSymbol: null,
-    uiOrCliOrMobileSurface: null,
-    notes: "Pending v6.1: expose WebMCP policy status & origin approvals through preload into Settings/Workbench.",
+    mainIpcModule: "src/main/webMcpIpc.ts",
+    preloadModule: "src/preload/workbench.ts",
+    preloadChannel: "webmcp:status",
+    mainChannelConst: "WEBMCP_IPC_CHANNELS.status",
+    preloadSymbol: "webMcp",
+    uiOrCliOrMobileSurface: "src/renderer/src/workbench/browserTools.ts",
+    uiBridgeCaller: "src/renderer/src/workbench/main.ts",
+    domAnchors: ["tab-browser", "panel-browser"],
+    notes: "Mounted v6.1 Track 1: Chrome 150+ WebMCP (document.modelContext ?? navigator.modelContext + declarative HTML <form toolname=...>) policy bridge -> webMcpIpc -> preload webMcp -> Workbench Browser Tools inspector.",
   },
   {
     id: "matter",
@@ -463,7 +475,7 @@ const PRODUCTION_ENTRYPOINTS = [
   "src/preload/workbench.ts",
   "src/renderer/src/main.ts",
   "src/renderer/src/settings.ts",
-  "src/renderer/src/workbench.ts",
+  "src/renderer/src/workbench/main.ts",
   "src/cli/index.ts",
 ] as const;
 
@@ -608,7 +620,7 @@ describe("Roadmap v6 Runtime Wiring Contract & No-Vaporware CI Gate", () => {
   const reachableFromUiOrCli = buildReachableValueGraph([
     "src/renderer/src/main.ts",
     "src/renderer/src/settings.ts",
-    "src/renderer/src/workbench.ts",
+    "src/renderer/src/workbench/main.ts",
     "src/cli/index.ts",
   ]);
   const domCorpus = loadRendererDomCorpus();
@@ -619,8 +631,8 @@ describe("Roadmap v6 Runtime Wiring Contract & No-Vaporware CI Gate", () => {
 
     const mounted = USER_FACING_REGISTRY.filter((e) => e.status === "mounted");
     const planned = USER_FACING_REGISTRY.filter((e) => e.status !== "mounted");
-    expect(mounted.length).toBeGreaterThanOrEqual(21);
-    expect(planned.length).toBeGreaterThanOrEqual(7);
+    expect(mounted.length).toBeGreaterThanOrEqual(23);
+    expect(planned.length).toBeGreaterThanOrEqual(5);
 
     for (const requiredPlanned of [
       "betaTelemetryIpc",

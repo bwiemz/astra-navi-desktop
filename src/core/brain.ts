@@ -207,17 +207,21 @@ import {
   type AgentSpecStats,
 } from "./agentSpecMonitor.ts";
 import {
+  formatPlainEnglishTaintLineage,
   resolveEffectiveIfcMode,
   ShadowIfcTracker,
   type IfcEnforcementMode,
   type IfcKillSwitchState,
   type ShadowIfcEvaluation,
   type ShadowIfcSummary,
+  type TaintLineageSnapshot,
 } from "./shadowIfc.ts";
 import type { OfflineCoordinator } from "./offlineCoordinator.ts";
 import type { OpenLoopTracker } from "./openLoops.ts";
 import {
   type ActionPreview,
+  ApprovalBudgetCircuitBreaker,
+  type ApprovalBudgetSnapshot,
   LOCAL_ONLY_RESULT_TOOLS,
   TOOLS,
   type PolicyContext,
@@ -1624,6 +1628,9 @@ export class Brain {
   private readonly shadowIfc: ShadowIfcTracker;
   /** Phase v5.1 `AgentSpec` deterministic runtime monitor (< 1 ms before tool dispatch & reply emission). */
   private readonly agentSpecMonitor = new AgentSpecMonitor();
+  /** Phase v6.1 deterministic per-turn / per-episode approval escalation circuit breaker (3/turn, 6/episode). */
+  private readonly approvalBudget = new ApprovalBudgetCircuitBreaker();
+  private lastEmittedBudgetTripGen = 0;
   /** Phase v5.2 Evidence-Anchored Stance Policy (evaluated by MUSE) & AI Chaperone guard. */
   private readonly evidenceStancePolicy = new EvidenceAnchoredStanceController();
   /** Phase v5.3 Track 1: 2-Tier Counterfactual World Model (Tier-1 CoW authoritative + Tier-2 DOM/A11y/MCP predictor). */
@@ -2743,6 +2750,113 @@ export class Brain {
     return this.agentSpecMonitor;
   }
 
+  /** Returns live deterministic per-turn / per-episode approval budget state (`v6.1`). */
+  getApprovalBudgetSnapshot(): ApprovalBudgetSnapshot {
+    return this.approvalBudget.snapshot();
+  }
+
+  /** Resets the approval budget circuit breaker ONLY on explicit trusted local owner action. */
+  resetApprovalBudgetByOwner(): ApprovalBudgetSnapshot {
+    const res = this.approvalBudget.resetEpisode({ source: "trusted_owner_reset" });
+    this.lastEmittedBudgetTripGen = res.snapshot.tripGeneration;
+    return res.snapshot;
+  }
+
+  /** Returns live `ShadowIfcTracker` plain-English taint lineage metadata (`v6.1`). */
+  getTaintLineageSnapshot(): TaintLineageSnapshot {
+    const base = this.shadowIfc.getTaintLineageSnapshot();
+    const visualActive =
+      this.visualTaint !== null || this.deps.desktop?.sight?.isVisuallyTainted?.() === true;
+    const isTainted = base.tainted || this.readOutsideText || visualActive;
+    if (!isTainted || base.entries.length > 0) {
+      return { ...base, tainted: isTainted };
+    }
+    const fallbackEntries = [
+      {
+        id: "ifc-latch-fallback",
+        tool: visualActive ? "look_at_screen" : "signal:outside_text",
+        kind: (visualActive ? "visual" : "other") as "visual" | "other",
+        sourceLabel: visualActive ? (this.visualTaint?.source ?? "screen capture") : "outside_text",
+        integrity: "untrusted_external" as const,
+        confidentiality: (visualActive ? "private_local" : "public") as "private_local" | "public",
+        turnIndex: base.currentTurn,
+        turnsAgo: 0,
+        recordedAtMs: Date.now(),
+      },
+    ];
+    const formatted = formatPlainEnglishTaintLineage(fallbackEntries);
+    return {
+      ...base,
+      tainted: true,
+      entries: fallbackEntries,
+      summary: formatted.summary,
+      chipLabel: visualActive ? "Using screen info" : formatted.chipLabel,
+    };
+  }
+
+  /**
+   * Issues a 1-click bounded single-target declassification (2m / 1 use) bound strictly to
+   * `(toolName, normalizedTarget)` and optionally resolves the active permission prompt.
+   * Keeps session-wide IFC taint intact for every other tool and target!
+   */
+  issueSingleTargetDeclassification(input: {
+    permissionId?: string;
+    toolName: string;
+    target: string;
+    ttlMs?: number;
+  }): {
+    ok: boolean;
+    grantId?: string;
+    toolName?: string;
+    normalizedTarget?: string;
+    expiresAt?: number;
+    maxInvocations?: 1;
+    sessionTaintIntact: true;
+    error?: string;
+  } {
+    if (!this.capabilityGrants) {
+      return {
+        ok: false,
+        sessionTaintIntact: true,
+        error: "CapabilityGrantStore is unavailable in this session.",
+      };
+    }
+    try {
+      const grant = this.capabilityGrants.issueSingleTargetDeclassification({
+        taskId: this.activeTaskId,
+        principal: this.principal,
+        toolName: input.toolName,
+        target: input.target,
+        captainConfirmed: true,
+        ...(input.ttlMs !== undefined ? { ttlMs: input.ttlMs } : {}),
+        callerOrigin: "pc-local",
+        away: this.turnAway,
+        handsOff: this.deps.config.value.handsOff === true,
+        home: this.deps.environment.home,
+        workspace: this.deps.environment.workspace,
+        ...(this.deps.privateDirs ? { privateDirs: this.deps.privateDirs } : {}),
+      });
+      if (input.permissionId && this.pendingPermissions.has(input.permissionId)) {
+        this.answerPermission(input.permissionId, "allow");
+      }
+      return {
+        ok: true,
+        grantId: grant.grantId,
+        toolName: grant.tools[0] ?? input.toolName,
+        ...(grant.exactTarget ? { normalizedTarget: grant.exactTarget } : {}),
+        expiresAt: grant.expiresAt,
+        maxInvocations: 1,
+        sessionTaintIntact: true,
+      };
+    } catch (error) {
+      return {
+        ok: false,
+        sessionTaintIntact: true,
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
+  }
+
   /** Returns Astra's Phase v5.2 Evidence-Anchored Stance Policy controller (evaluated by MUSE). */
   getEvidenceStancePolicy(): EvidenceAnchoredStanceController {
     return this.evidenceStancePolicy;
@@ -3140,13 +3254,14 @@ export class Brain {
     return this.deps.companionState.forget(options);
   }
 
-  /** Returns live taint state for UI controls (e.g. "Using screen info · Start fresh topic"). */
+  /** Returns live taint state for UI controls (e.g. clickable provenance chip + expandable drawer). */
   getContextTaintState(): {
     readOutsideText: boolean;
     visualTaint: boolean;
     visualTaintSource: string | null;
     taintedExchanges: number;
     totalExchanges: number;
+    lineage: TaintLineageSnapshot;
   } {
     const totalExchanges = splitHistoryExchanges(this.deps.engine.getHistory()).exchanges.length;
     const taintedExchanges =
@@ -3162,6 +3277,7 @@ export class Brain {
       visualTaintSource: this.visualTaint?.source ?? null,
       taintedExchanges,
       totalExchanges,
+      lineage: this.getTaintLineageSnapshot(),
     };
   }
 
@@ -3290,6 +3406,8 @@ export class Brain {
     this.contextPulseTaint = false;
     this.mcpTaint = false;
     this.visualTaint = null;
+    this.approvalBudget.resetEpisode({ source: "trusted_owner_reset" });
+    this.lastEmittedBudgetTripGen = this.approvalBudget.snapshot().tripGeneration;
 
     return {
       cleared: true,
@@ -3335,6 +3453,8 @@ export class Brain {
     // over because the user started a new conversation.
     this.sequenceGuard.clear(CONVERSATION_SEQUENCE_SESSION);
     this.shadowIfc.clear();
+    this.approvalBudget.resetEpisode({ source: "trusted_owner_reset" });
+    this.lastEmittedBudgetTripGen = this.approvalBudget.snapshot().tripGeneration;
     this.evidenceStancePolicy.clear();
     this.sessionReadReceipts = [];
     this.lastStanceEvaluation = null;
@@ -3993,6 +4113,9 @@ export class Brain {
         ? this.queuedWordsOf(message)
         : ownerWordsOf(message.text);
       this.shadowIfc.registerUserInput(vouched);
+      if (!message.correction && !message.emptyRetry && !this.turnAway && !isQueuedTurn(message)) {
+        this.approvalBudget.beginTrustedOwnerTurn({ source: "trusted_owner" });
+      }
       for (const url of vouched.match(/https?:\/\/[^\s<>"')\]]+/gi) ?? []) {
         this.learnAddress(url);
       }
@@ -7985,6 +8108,7 @@ export class Brain {
         shadowIfc: this.shadowIfc,
         ifcEnforcementMode: this.getIfcEnforcementMode(),
         agentSpecMonitor: this.agentSpecMonitor,
+        approvalBudget: this.approvalBudget,
         counterfactualPredictor: this.counterfactualSimulator.tier2Predictor,
         ...(deps.pluginAction ? { pluginAction: deps.pluginAction } : {}),
         ...(mcp
@@ -8128,6 +8252,16 @@ export class Brain {
       signal: () => this.abort?.signal,
       waitWhileHeld: (signal) => this.waitWhileHeld(signal),
       wasSpokenOver: (request) => this.spokenOver.has(request),
+      onApprovalBudgetPaused: (snapshot) => {
+        if (snapshot.tripGeneration > this.lastEmittedBudgetTripGen) {
+          this.lastEmittedBudgetTripGen = snapshot.tripGeneration;
+          deps.emit({ type: "approval-budget-paused", summary: snapshot });
+        }
+        // Automatically halt the active agent turn loop fail-closed.
+        if (this.isBeingWritten(turnStop)) {
+          this.abort?.abort();
+        }
+      },
       ran: (toolName) => {
         // What it returns stays on this computer (a memory, a notification, an agenda entry):
         // from now on every turn of this conversation stays on this machine, whatever model
@@ -8383,6 +8517,7 @@ export class Brain {
       sensitive: boolean;
       rememberable: boolean;
       risk?: PermissionRiskLevel;
+      toolName?: string;
       actionPreview?: ActionPreview;
       /**
        * "Allow for this chat" is offered but not kept here: the caller keeps it where it can
@@ -8436,6 +8571,7 @@ export class Brain {
         ...(request.risk ? { risk: request.risk } : {}),
         ...(request.diff !== undefined ? { diff: request.diff } : {}),
         ...(request.rawCommand !== undefined ? { rawCommand: request.rawCommand } : {}),
+        ...(request.toolName !== undefined ? { toolName: request.toolName } : {}),
         ...(request.actionPreview !== undefined ? { actionPreview: request.actionPreview } : {}),
       } as Extract<BrainEvent, { type: "permission" }>["request"];
       this.deps.emit({

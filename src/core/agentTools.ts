@@ -31,6 +31,7 @@ import {
   assessDryRunCommandSafety,
   type CausalDryRunner,
   computeDryRunWritePreview,
+  enrichActionPreviewWithCounterfactual,
 } from "./dryRun.ts";
 import { renameReplacing } from "./durableFile.ts";
 import type { EpisodicGraph } from "./episodic.ts";
@@ -70,6 +71,8 @@ import {
 } from "./memoryConnectors/index.ts";
 import {
   type ActionPreview,
+  ApprovalBudgetExceededError,
+  type ApprovalBudgetSnapshot,
   buildActionPreview,
   changesSomething,
   commandEffect,
@@ -436,9 +439,12 @@ export interface ToolHost {
       sensitive: boolean;
       rememberable: boolean;
       risk?: PermissionRiskLevel;
+      toolName?: string;
       actionPreview?: ActionPreview;
     },
   ): Promise<boolean>;
+  /** Called when the deterministic per-turn / per-episode approval budget trips so the loop halts cleanly. */
+  onApprovalBudgetPaused?(snapshot: ApprovalBudgetSnapshot): void;
   /** Counts a tool call in the current reply and returns how many there have been. */
   step(): number;
   /** Optional per-reply tool-step ceiling override (defaults to `DEFAULT_MAX_TOOL_STEPS`). */
@@ -957,10 +963,16 @@ function gate<Input>(
           toolName === TOOLS.runCommand || toolName === TOOLS.startMission
             ? String(summary.detail)
             : (summary.rawCommand ?? null);
-        const actionPreview =
+        const baseActionPreview =
           verdict.actionPreview ??
           summary.actionPreview ??
           buildActionPreview(toolName, input, verdict, policySnapshot);
+        const actionPreview = await enrichActionPreviewWithCounterfactual(
+          toolName,
+          input,
+          baseActionPreview,
+          policySnapshot,
+        ).catch(() => baseActionPreview);
         const previewNote = actionPreview.irreversible
           ? `[IRREVERSIBLE: ${actionPreview.actionType}, blastRadius=${actionPreview.blastRadius}] ${actionPreview.summary}`
           : null;
@@ -976,8 +988,13 @@ function gate<Input>(
               .join("\n") || null,
           sensitive: verdict.sensitive,
           risk,
+          toolName,
           actionPreview,
-          ...(summary.diff ? { diff: summary.diff } : {}),
+          ...(summary.diff
+            ? { diff: summary.diff }
+            : actionPreview.impactCard?.counterfactualDiff
+              ? { diff: actionPreview.impactCard.counterfactualDiff }
+              : {}),
           ...(rawCommand ? { rawCommand } : {}),
           // Only an exact, fully spelled-out command is safe to wave through again. A
           // saved file can differ in content next time, and a wildcard can match other files.
@@ -1154,6 +1171,11 @@ function gate<Input>(
       return result;
     } catch (error) {
       finished(false);
+      if (error instanceof ApprovalBudgetExceededError) {
+        audit("refused", "refused", error.message);
+        host.onApprovalBudgetPaused?.(error.snapshot);
+        return `That failed: ${error.message}`;
+      }
       hintOwnCodeFault(host, toolName, error);
       const rawReason = error instanceof Error ? error.message : String(error);
       const isUntrustedExternal =

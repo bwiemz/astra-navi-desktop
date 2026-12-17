@@ -47,6 +47,7 @@ import {
   type StageReachGeometry,
   type StageUiOpenState,
 } from "../shared/workPresence.ts";
+import { registerApprovalPreviewIpc } from "./approvalPreviewIpc.ts";
 import type { VoiceController } from "./voiceControl.ts";
 import { sanitizeExternalOpenUrl } from "./windowSecurity.ts";
 
@@ -60,6 +61,8 @@ export interface DesktopIpcDeps {
   fromMainWindow(event: Electron.IpcMainEvent | Electron.IpcMainInvokeEvent): boolean;
   appState(showNotice: boolean): AppState;
   sendPresence(): void;
+  sendToWindow?(channel: string, payload?: unknown): void;
+  isLocked?(): boolean;
   resetTyped(): void;
   noteTyped(): void;
   brain(): Brain | null;
@@ -198,6 +201,29 @@ export function registerDesktopIpc(deps: DesktopIpcDeps): void {
         });
       }
     }
+  });
+  registerApprovalPreviewIpc({
+    assertMainWindow: (event) => {
+      if (!fromMainWindow(event)) throw new Error("Not allowed from here.");
+    },
+    getBrain: () => deps.brain(),
+    getAttachedClient: () => deps.attachedClient?.() ?? null,
+    isHandsOff: () => config.value.handsOff === true,
+    isLocked: () => deps.isLocked?.() === true,
+    answerPermission: (id, decision) => {
+      const localBrain = deps.brain();
+      if (localBrain) {
+        localBrain.answerPermission(id, decision);
+        return;
+      }
+      const remote = deps.attachedClient?.();
+      if (remote) {
+        void remote.answerPermission(id, decision).catch((error: unknown) => {
+          console.warn("[attached-daemon] permission.answer failed:", error);
+        });
+      }
+    },
+    sendToMainWindow: deps.sendToWindow,
   });
 
   ipcMain.on("voice:listen", (event, on: unknown) => {
