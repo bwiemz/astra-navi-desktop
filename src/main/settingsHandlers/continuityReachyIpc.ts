@@ -311,19 +311,44 @@ export function registerContinuityReachyIpc(deps: ContinuityReachyIpcDeps): void
         typeof req.title === "string" && req.title.trim()
           ? req.title.trim()
           : "4-Device Continuity Lease Check";
-      const issued = getLedger().issueLease({
-        notificationId,
-        category,
-        urgency,
-        title,
-        ...(typeof req.body === "string" ? { body: req.body } : {}),
-      });
-      return {
-        ok: issued.ok,
-        result: { lease: issued.lease, delivered: issued.delivered },
-        status: await readStatus(),
-        ...(!issued.ok ? { error: issued.reason } : {}),
-      };
+      try {
+        const client = deps.attachedClient?.() ?? null;
+        if (client) {
+          const res = await client.call<{
+            ok: boolean;
+            lease: NotificationLease | null;
+            delivered: boolean;
+            reason?: string;
+          }>("continuity.issueLease", {
+            notificationId,
+            category,
+            urgency,
+            title,
+            ...(typeof req.body === "string" ? { body: req.body } : {}),
+          });
+          return {
+            ok: res.ok,
+            result: { lease: res.lease ?? null, delivered: res.delivered === true },
+            status: await readStatus(),
+            ...(!res.ok ? { error: res.reason ?? "Failed to issue lease." } : {}),
+          };
+        }
+        const issued = getLedger().issueLease({
+          notificationId,
+          category,
+          urgency,
+          title,
+          ...(typeof req.body === "string" ? { body: req.body } : {}),
+        });
+        return {
+          ok: issued.ok,
+          result: { lease: issued.lease, delivered: issued.delivered },
+          status: await readStatus(),
+          ...(!issued.ok ? { error: issued.reason } : {}),
+        };
+      } catch (err) {
+        return { ok: false, error: errorText(err), status: await readStatus() };
+      }
     },
   );
 

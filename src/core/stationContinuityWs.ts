@@ -3,7 +3,6 @@ import type { IncomingMessage } from "node:http";
 import type { Duplex } from "node:stream";
 import {
   FourDeviceLeaseLedger,
-  isContinuityEndpoint,
   scrubHandoffText,
   type ContinuityEndpoint,
   type EndpointNotificationPayload,
@@ -52,6 +51,13 @@ export const CONTINUITY_STREAM_PATH = "/api/continuity/stream";
 export const CONTINUITY_WS_PROTOCOL = "astra-continuity-v1";
 export const MAX_CONTINUITY_WS_FRAME_BYTES = 32_768;
 export const PC_ONLY_ACTION_REJECTED_CODE = "PC_ONLY_ACTION_REJECTED" as const;
+export const DESKTOP_ENDPOINT_LOCAL_ONLY_CODE = "DESKTOP_ENDPOINT_LOCAL_ONLY" as const;
+
+export type RemoteContinuityEndpoint = Exclude<ContinuityEndpoint, "desktop">;
+
+export function isRemoteContinuityEndpoint(value: unknown): value is RemoteContinuityEndpoint {
+  return value === "phone" || value === "watch" || value === "room_voice_pe";
+}
 
 export interface QueuedContinuityAction {
   readonly actionId: string;
@@ -590,6 +596,14 @@ export class StationContinuityHub {
       writeUpgradeHttpError(socket, auth.status, auth.body);
       return;
     }
+    if (!isRemoteContinuityEndpoint(auth.endpoint)) {
+      writeUpgradeHttpError(socket, 403, {
+        ok: false,
+        code: DESKTOP_ENDPOINT_LOCAL_ONLY_CODE,
+        error: "Desktop continuity endpoint is strictly local-only.",
+      });
+      return;
+    }
 
     const accept = computeWebSocketAccept(wsKey);
     const headers = [
@@ -695,7 +709,30 @@ export class StationContinuityHub {
     const msgType = typeof msg["type"] === "string" ? msg["type"].trim() : "";
 
     if (msgType === "presence") {
-      const targetEp = isContinuityEndpoint(msg["endpoint"]) ? msg["endpoint"] : client.endpoint;
+      const requestedEp =
+        typeof msg["endpoint"] === "string" ? msg["endpoint"].trim().toLowerCase() : undefined;
+      if (requestedEp === "desktop") {
+        this.sendJsonFrame(client, {
+          type: "error",
+          code: DESKTOP_ENDPOINT_LOCAL_ONLY_CODE,
+          reason: "Remote devices cannot spoof desktop presence or bind to the desktop endpoint.",
+        });
+        return;
+      }
+      if (requestedEp !== undefined && !isRemoteContinuityEndpoint(requestedEp)) {
+        this.sendJsonFrame(client, {
+          type: "error",
+          code: "INVALID_ENDPOINT",
+          reason: 'Remote continuity endpoint must be "phone", "watch", or "room_voice_pe".',
+        });
+        return;
+      }
+      const targetEp: RemoteContinuityEndpoint =
+        requestedEp !== undefined && isRemoteContinuityEndpoint(requestedEp)
+          ? requestedEp
+          : isRemoteContinuityEndpoint(client.endpoint)
+            ? client.endpoint
+            : "phone";
       client.endpoint = targetEp;
       if (typeof msg["roomId"] === "string" && msg["roomId"].trim()) {
         client.roomId = msg["roomId"].trim().slice(0, 64);
@@ -739,7 +776,20 @@ export class StationContinuityHub {
         });
         return;
       }
-      const byEndpoint = isContinuityEndpoint(msg["endpoint"]) ? msg["endpoint"] : client.endpoint;
+      const requestedEp =
+        typeof msg["endpoint"] === "string" ? msg["endpoint"].trim().toLowerCase() : undefined;
+      if (requestedEp === "desktop") {
+        this.sendJsonFrame(client, {
+          type: "error",
+          code: DESKTOP_ENDPOINT_LOCAL_ONLY_CODE,
+          reason: "Remote devices cannot spoof desktop dismissal origin.",
+        });
+        return;
+      }
+      const byEndpoint: ContinuityEndpoint =
+        requestedEp !== undefined && isRemoteContinuityEndpoint(requestedEp)
+          ? requestedEp
+          : client.endpoint;
       const ev = this.leaseLedger.dismissNotification(notificationId, byEndpoint, this.now());
       this.sendJsonFrame(client, {
         type: "dismiss_ack",
@@ -795,6 +845,14 @@ export class StationContinuityHub {
   private handleLedgerEvent(event: NotificationLeaseEvent): void {
     if (event.type === "lease_issued") {
       this.options.onLeaseIssuedBroadcast?.(event.lease, event.payload);
+      // Fail-closed privacy boundary: NEVER transmit tainted, local-only, or desktop-bound
+      // notification leases over any remote paired-device WebSocket!
+      if (
+        event.lease.privacyConstrainedToDesktop ||
+        event.lease.targetEndpoint === "desktop"
+      ) {
+        return;
+      }
       // Single-endpoint exclusive delivery: send ONLY to client(s) representing targetEndpoint!
       let deliveredToRoomSat = false;
       for (const client of this.clients) {
@@ -840,6 +898,7 @@ export class StationContinuityHub {
     }
 
     if (event.type === "lease_revoked") {
+      if (event.endpoint === "desktop") return;
       for (const client of this.clients) {
         if (client.closed || client.endpoint !== event.endpoint) continue;
         this.sendJsonFrame(client, {

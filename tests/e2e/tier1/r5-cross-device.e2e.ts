@@ -1603,16 +1603,30 @@ describe("R5 Cross-Device Unified Computer — Tier 1 (F5.1–F5.4)", () => {
         expect(noSession.status).toBe(401);
         expect(desk.cards()).toHaveLength(1);
 
+        // Supplying a forged approvalToken fails closed with 403 and leaves the card open.
+        const forgedRes = await requestStation<Record<string, unknown>>(handle.port, "/approve", {
+          method: "POST",
+          bearerToken: auth.token,
+          sessionToken: auth.session,
+          expectedServerCertSha256: handle.certSha256 ?? undefined,
+          body: {
+            id: card.id,
+            allow: true,
+            approvalToken: { tokenId: "unread", signature: "invalid" },
+          },
+        });
+        expect(forgedRes.status).toBe(403);
+        expect(desk.cards()).toHaveLength(1);
+
+        // Omitting approvalToken still settles on the signed-in session alone.
         const approveRes = await requestStation<Record<string, unknown>>(handle.port, "/approve", {
           method: "POST",
           bearerToken: auth.token,
           sessionToken: auth.session,
           expectedServerCertSha256: handle.certSha256 ?? undefined,
-          // A field of this name is not read: the session above is the gate.
           body: {
             id: card.id,
             allow: true,
-            approvalToken: { tokenId: "unread", signature: "invalid" },
           },
         });
         expect(approveRes.status).toBe(200);

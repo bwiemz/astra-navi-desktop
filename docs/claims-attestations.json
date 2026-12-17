@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-17T19:54:34.684Z",
-  "attestedCommit": "ded0f7e0498d33be55cf87c33f0d86720a924c2d",
+  "generatedAt": "2026-12-17T20:07:32.749Z",
+  "attestedCommit": "a055f37755fee7bd99d789f4a64363242bddaf7f",
   "tierCounts": {
     "A": 36,
     "B": 92,
@@ -472,20 +472,20 @@
       "claimId": "CLM-19",
       "tier": "B",
       "status": "verified",
-      "attestedCommit": "ded0f7e0498d33be55cf87c33f0d86720a924c2d",
-      "attestedAt": "2026-12-17T19:54:34.684Z",
-      "rowDigest": "eb1ad7398bd5893add9f27f755bd1d517725c913c7ca2bb695a6bff382d2b9da",
+      "attestedCommit": "a055f37755fee7bd99d789f4a64363242bddaf7f",
+      "attestedAt": "2026-12-17T20:04:49.511Z",
+      "rowDigest": "fb23ac83dbfbf0af2ac9090711e0b5b7b9eedc72b970602ff5c9059c504e5ef7",
       "citedFiles": {
         "PRIVACY.md": "5d062de6cf10b0f2f4e7ea38246f55e425cbc2e713418fdef433425f1101cd9b",
         "README.md": "5d8c3bc8f6620ccfb812c052e47d530a7dd0dda30768ae0cff7bafaa3d8432ea",
         "SECURITY.md": "96d5a569b434be05c91111b25f6125aa15b1204904f822cfc9e91afc76041f05",
         "src/core/continuity.ts": "fb3ced4d7e7d8bf65ced1da3c099a6ca996cdc2ee8eefd3251cbdcf56fb581da",
-        "src/core/crossDevice.ts": "c3d4f9d41fd16818e500b67e7167b46c505a3304d79a2c34440a7516e652acb8",
+        "src/core/crossDevice.ts": "23145da2d610ef666bf63b1efea76bc5c417a4842bfb996a913647c9cb8588a9",
         "src/core/missionApproval.ts": "f435f3fd9b175238e4869318286df0741301c418519e3e3759c8bd7f155e7b97",
         "src/core/phone.ts": "3689d61b618bb59130b4e7a002f9d2038ed176810eb0ece390e65cabdaaf9ee4",
         "src/core/phoneTools.ts": "1e7505f3a2831d773ae631a200d3d854faa2388092a3db9d81e017f27b7b4602",
         "src/core/sight.ts": "279f3bfc24887c4d45454291a8978da903136a258550c9b383f75eee21c7a713",
-        "src/core/station.ts": "53434a50bf789e4182ab0508456ba77561b6e124b568917d7bc78759b24df492",
+        "src/core/station.ts": "bd9b810dfb8caf2f372bc862fbbdce895a1029e7740ca041bfec3071e3a23d74",
         "src/core/stationPageScript.ts": "175029e947739febe3dcdd5adcbdb86d73a72062d56b2ebb6f323dc3e07bab5a",
         "src/daemon/runtime.ts": "2496576dae46ad3e5fc2c5c0487adfa4b1e662e72efbbc24faec4554b26b83bb",
         "src/main/index.ts": "cced19e11cc416075e170e43ec045ecd70f84432905303f6d1492635e5c0ce3a",
@@ -493,10 +493,10 @@
         "tests/crossDevice.test.ts": "83ec5e632d8fdfa7a72b608cd97cab12770a151c2a50a26b635d6424e11e2daa",
         "tests/phoneCommandAndCamera.test.ts": "b0eadd25172c0b540d8622641a9db23a16e252bbd0f1888f78ffd9c3728293f2",
         "tests/station.test.ts": "72613ad240a6e4d8d84921c29b4f3f30a4f11d0da0ebef3cad945250fbb4cd82",
-        "tests/stationDaemonPhone.test.ts": "3671a03a9f6fb64655248ef5b8c820ffa792922a9d0e8a9ddc82f10b4962f71d",
+        "tests/stationDaemonPhone.test.ts": "704b89e2decc8124beaa3d7a90e7de1e399f27a5f9e36cf714b7900717e81e9a",
         "tests/stationPageScript.test.ts": "07c6d941b522ed6e376afe328ef5723db44cf94891544127b7e62861b53b5887"
       },
-      "attestationDigest": "e2ecbfb8b39735d57cc78ded658d7e62f6477d0cce0a9f7b021212cdb2c2e643"
+      "attestationDigest": "345cac3438a615cdaabee352d6a0ed5a2f26733d2b4fb323ddb7d53e4085b1df"
     },
     "CLM-20": {
       "claimId": "CLM-20",
@@ -2015,21 +2015,21 @@
       "claimId": "CLM-89",
       "tier": "B",
       "status": "verified",
-      "attestedCommit": "ded0f7e0498d33be55cf87c33f0d86720a924c2d",
-      "attestedAt": "2026-12-17T19:46:48.847Z",
+      "attestedCommit": "a055f37755fee7bd99d789f4a64363242bddaf7f",
+      "attestedAt": "2026-12-17T20:04:49.511Z",
       "rowDigest": "2af53edd9cb397e680e41812a3e4425b7233a186513ea8ff0cbeb0892df5eb60",
       "citedFiles": {
         "README.md": "5d8c3bc8f6620ccfb812c052e47d530a7dd0dda30768ae0cff7bafaa3d8432ea",
         "src/core/ambientPresence.ts": "40e4dc9d77947a663cd9168199e85721b9f1d94a91dcc3ae8e59b0b131ea0c01",
         "src/core/ancs.ts": "029a22c759a22e5f09c7e1439ff361dd8ffd9a401dc08188115cc7ca43d31d5c",
-        "src/core/crossDevice.ts": "c3d4f9d41fd16818e500b67e7167b46c505a3304d79a2c34440a7516e652acb8",
+        "src/core/crossDevice.ts": "23145da2d610ef666bf63b1efea76bc5c417a4842bfb996a913647c9cb8588a9",
         "src/daemon/handlers/ambientContinuityHandlers.ts": "7ebe624b97743ece3c4dc896387554dcc1def40f4328ccc13d89c4f8c449faa6",
         "tests/ancs.test.ts": "622c2ba19a711ab37b7d2e50c656ae0b447da96a2a1517e6670aa7230248d82f",
         "tests/h14CompanionProactivityCharter.test.ts": "93b16301396e921326b2b4053550cf942a3ae29dedfbf0ccd90cd71a627a7476",
         "tests/p6AncsAmbient.test.ts": "4b03b3b189d533f4fe71d27f3bbc1b3609407f9f012ad16b5eafef71d956019b",
         "tests/p6IntegrationWiring.test.ts": "7691050a97e4c23e2735adfeb1d46fd82bffa36571c84c4ce24c174cb0e19b5d"
       },
-      "attestationDigest": "f05b62f8c7f720a600e5dfc6ba13109834997cf569330f4c1ed5000737e65802"
+      "attestationDigest": "1e940ba8f93175a0f96f950e8a7dfe0f5d864b10a78874593ed4b99c49fec338"
     },
     "CLM-90": {
       "claimId": "CLM-90",
@@ -3745,9 +3745,9 @@
       "claimId": "CLM-166",
       "tier": "A",
       "status": "verified",
-      "attestedCommit": "ded0f7e0498d33be55cf87c33f0d86720a924c2d",
-      "attestedAt": "2026-12-17T19:54:34.684Z",
-      "rowDigest": "d08f9b32399756624039e6d1407ffe8eb194ba804d7fd0d8ee823d9e3f169572",
+      "attestedCommit": "a055f37755fee7bd99d789f4a64363242bddaf7f",
+      "attestedAt": "2026-12-17T20:07:32.749Z",
+      "rowDigest": "0380228cf19f86974268f981c62a30fb6dde5d2e58ecf69781c7d9b42c0d00dd",
       "citedFiles": {
         "phone-app/java/app/astranavi/station/ApprovalActionReceiver.java": "f9c490ec410570c573fee0c19b020f6f3f7d5b6aed3ab0363134c5b00b2c8b41",
         "phone-app/java/app/astranavi/station/LiveMissionNotificationHelper.java": "685c0052638dc9c148b2de62011388f73166922dfc4db45f5a321bc9ba0bd30e",
@@ -3755,29 +3755,29 @@
         "phone-app/java/app/astranavi/station/PresenceMonitorService.java": "09776f4af637812d44d1b0d21e228c3550739feeaa087bf7508138afff92711c",
         "src/core/attention.ts": "5e143e1109f32ef494a3895ecfcb393c020a4150af43a1c12e88847d57443568",
         "src/core/continuity.ts": "fb3ced4d7e7d8bf65ced1da3c099a6ca996cdc2ee8eefd3251cbdcf56fb581da",
-        "src/core/crossDevice.ts": "c3d4f9d41fd16818e500b67e7167b46c505a3304d79a2c34440a7516e652acb8",
+        "src/core/crossDevice.ts": "23145da2d610ef666bf63b1efea76bc5c417a4842bfb996a913647c9cb8588a9",
         "src/core/missionApproval.ts": "f435f3fd9b175238e4869318286df0741301c418519e3e3759c8bd7f155e7b97",
         "src/core/reachyMiniAdapter.ts": "5322988779f7c651d1629cdb76cae0bf00499b51e544674b02212a06da83ad21",
-        "src/core/station.ts": "53434a50bf789e4182ab0508456ba77561b6e124b568917d7bc78759b24df492",
-        "src/core/stationContinuityWs.ts": "c4829433bb9482c31c39498e5fafa9b9e4560183ca568771be6fe8fd90db61ee",
+        "src/core/station.ts": "bd9b810dfb8caf2f372bc862fbbdce895a1029e7740ca041bfec3071e3a23d74",
+        "src/core/stationContinuityWs.ts": "785fd93e06bbff170742c70f7d7b38292abaaa282cffea136f596f630d2ae449",
         "src/daemon/bootstrap/companionAndReach.ts": "766065cdd2dada9d8d84a24fb9d10da452cec8571afa0c11b219f21da8b9c601",
         "src/daemon/handlers/reachyMiniHandlers.ts": "6898dd88a2915ea0e74dcd4c355945642261572e468921457afe82c6c0fc46ba",
         "src/main/bootstrap/desktopLifecycleHelpers.ts": "e284d01158a435dacfc00aaa35f5056990c8a5bd8a715c17fc2d353bd5ef3d99",
         "src/main/index.ts": "cced19e11cc416075e170e43ec045ecd70f84432905303f6d1492635e5c0ce3a",
-        "src/main/settingsHandlers/continuityReachyIpc.ts": "443ddd3a99c2d35b5fc10c35dcfa29d7c053165f8a5da6ede587507865278186",
+        "src/main/settingsHandlers/continuityReachyIpc.ts": "965e2ca43d7d82b2c0a29338cb589bdcff2bf07ffe4ce891d571d7bfabce88fe",
         "src/main/settingsIpc.ts": "b3322f3493edbd7c72c35c9424392b0870fdfde6ba6f4a727d1ebe93b8ea3374",
         "src/preload/settings.ts": "2388f3000eb4475b3998fd4d77b0f5c3b2744087c878051cafbae3d58a0ec93f",
         "src/renderer/settings.html": "b288e610ffbb25fd9cf968517fe54f30a2c6425479fb059c751e2f3273e8d903",
         "src/renderer/src/settings/reachyEmbodimentController.ts": "3cb0e4824ad6929f7a261c2382a5431020853e2d6847120020a31de497484b16",
         "src/renderer/src/settingsPanels/reachyEmbodimentPanel.ts": "2b6e98dd9b1658bc47cc746ab656da32f148c822bb17945af57b86d908000316",
-        "tests/e2e/opaque/v63_continuity_reachy.e2e.ts": "a064418ba4a435a85c81f2b14d5a045f4f1ab8810a1bbb466ffb67c99e634ea8",
-        "tests/v63FourDeviceContinuityAndReachy.test.ts": "d8d277ef10a627aaa969d1f3f0038381457331b30623c4377e7fa556f08f862a",
+        "tests/e2e/opaque/v63_continuity_reachy.e2e.ts": "8a8114325733c395fc0481caae56ce320b6497ebe74b42b6d44f3708cd9d1086",
+        "tests/v63FourDeviceContinuityAndReachy.test.ts": "9427be04f105ce233e661aa031b5be45d6fa403acebf33af53e4db8a7ffc1e17",
         "wear-app/java/app/astranavi/watch/WatchActionReceiver.java": "88be2a8b8b43b1708b219156802e2c04a50a5f43a3ebe44333489875578524b8",
         "wear-app/java/app/astranavi/watch/WatchStateStore.java": "4c850b4350488fb7b9d2a668a09569ee21bfd726f0bab0c4f0c526d175af634b",
         "wear-app/java/app/astranavi/watch/WatchStationClient.java": "cadd4c1636f8bbd78eee2cdc0f13631c67765a974da3eb42b169dbdb3667921b",
         "wear-app/java/app/astranavi/watch/WearPhoneRelayClient.java": "ef04105ab20954148d08689b5a660bc0f6d21f179cc392d0cc51e15a5c4780b9"
       },
-      "attestationDigest": "fd89a3a284e9ece453cbd2fdc0656bb705197fad6aa48dba75aa43ffdb35b129"
+      "attestationDigest": "a1ec59d6b9fa1c1597c4fb40a29ab305ed0a1bf9aa4acc4c302c312de5086f67"
     }
   }
 }

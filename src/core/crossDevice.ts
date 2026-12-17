@@ -2231,6 +2231,66 @@ export function registerContinuityAndUxSubsystem(
           snapshot: continuity.continuitySnapshot(),
         });
       },
+      "continuity.issueLease": (params) => {
+        const notificationId =
+          typeof params["notificationId"] === "string" && params["notificationId"].trim()
+            ? params["notificationId"].trim().slice(0, 128)
+            : `lease_${randomBytes(6).toString("base64url")}`;
+        const rawUrgency = params["urgency"];
+        const urgency =
+          rawUrgency === "critical" || rawUrgency === "timely" || rawUrgency === "digestible"
+            ? rawUrgency
+            : "timely";
+        const category =
+          typeof params["category"] === "string" && params["category"].trim()
+            ? params["category"].trim().slice(0, 48)
+            : "system";
+        const title =
+          typeof params["title"] === "string" && params["title"].trim()
+            ? params["title"].trim().slice(0, 160)
+            : "4-Device Continuity Lease Check";
+        const body =
+          typeof params["body"] === "string" ? params["body"].slice(0, 512) : undefined;
+        const rawPrivacy =
+          params["privacy"] && typeof params["privacy"] === "object"
+            ? (params["privacy"] as Record<string, unknown>)
+            : undefined;
+        const issued = continuity.leaseLedger.issueLease({
+          notificationId,
+          category,
+          urgency,
+          title,
+          ...(body !== undefined ? { body } : {}),
+          ...(rawPrivacy
+            ? {
+                privacy: {
+                  ...(typeof rawPrivacy["tainted"] === "boolean"
+                    ? { tainted: rawPrivacy["tainted"] }
+                    : {}),
+                  ...(typeof rawPrivacy["localOnly"] === "boolean"
+                    ? { localOnly: rawPrivacy["localOnly"] }
+                    : {}),
+                  ...(typeof rawPrivacy["sessionReadLocalOnly"] === "boolean"
+                    ? { sessionReadLocalOnly: rawPrivacy["sessionReadLocalOnly"] }
+                    : {}),
+                  ...(typeof rawPrivacy["readOutsideText"] === "boolean"
+                    ? { readOutsideText: rawPrivacy["readOutsideText"] }
+                    : {}),
+                },
+              }
+            : {}),
+        });
+        const stationHub = daemon.getReach()?.station?.continuityHub ?? null;
+        return sanitizeOutboundPayload({
+          ok: issued.ok,
+          lease: issued.lease,
+          delivered: issued.delivered,
+          duplicate: issued.duplicate,
+          dismissed: issued.dismissed,
+          reason: issued.reason,
+          snapshot: stationHub ? stationHub.snapshot() : continuity.continuitySnapshot(),
+        });
+      },
       "continuity.suspend": (params) => {
         const reason =
           typeof params["reason"] === "string" && params["reason"].trim()

@@ -39,7 +39,6 @@ import {
 import {
   evaluateHandoffPrivacy,
   HandoffBlockedError,
-  isContinuityEndpoint,
   redactDataImageUris,
   scrubHandoffText,
   SessionContinuityManager,
@@ -95,6 +94,8 @@ import { isPrivateIpv4 } from "./permissions.ts";
 import {
   CONTINUITY_STREAM_PATH,
   CONTINUITY_WS_PROTOCOL,
+  DESKTOP_ENDPOINT_LOCAL_ONLY_CODE,
+  isRemoteContinuityEndpoint,
   StationContinuityHub,
   type ContinuityUpgradeAuthResult,
   type QueuedContinuityAction,
@@ -3302,6 +3303,24 @@ export class Station {
         reason: PC_ONLY_APPROVAL_REASON,
       });
     }
+    const rawApprovalToken = field(body, "approvalToken");
+    if (rawApprovalToken !== undefined) {
+      const cardCommand = matchingCard?.command ?? id;
+      const tokenCheck = this.continuityHubInstance.verifySuppliedApprovalToken({
+        approvalId: id,
+        command: cardCommand,
+        pcOnly: false,
+        deviceId: device.id,
+        approvalToken: rawApprovalToken,
+      });
+      if (!tokenCheck.ok) {
+        throw new Refusal(403, tokenCheck.error ?? "invalid-approval-token", null, {
+          ok: false,
+          code: tokenCheck.code,
+          reason: tokenCheck.reason,
+        });
+      }
+    }
     this.requireFreshAuth(request, device);
     if (matchingRecovery && this.deps.missionInbox) {
       const result = await this.deps.missionInbox.act(
@@ -5348,7 +5367,18 @@ export class Station {
       )
         .trim()
         .toLowerCase();
-      const endpoint: ContinuityEndpoint = isContinuityEndpoint(rawEndpoint)
+      if (rawEndpoint === "desktop") {
+        return {
+          ok: false,
+          status: 403,
+          body: {
+            ok: false,
+            code: DESKTOP_ENDPOINT_LOCAL_ONLY_CODE,
+            error: "Desktop continuity endpoint is strictly local-only.",
+          },
+        };
+      }
+      const endpoint: ContinuityEndpoint = isRemoteContinuityEndpoint(rawEndpoint)
         ? rawEndpoint
         : "phone";
       const roomId = String(
@@ -5397,8 +5427,14 @@ export class Station {
     const rawEndpoint = String(field(body, "endpoint") ?? "phone")
       .trim()
       .toLowerCase();
-    if (!isContinuityEndpoint(rawEndpoint)) {
-      throw new Refusal(400, "endpoint must be desktop, phone, watch, or room_voice_pe.");
+    if (rawEndpoint === "desktop") {
+      throw new Refusal(403, "Desktop continuity presence is strictly local-only.", null, {
+        ok: false,
+        code: DESKTOP_ENDPOINT_LOCAL_ONLY_CODE,
+      });
+    }
+    if (!isRemoteContinuityEndpoint(rawEndpoint)) {
+      throw new Refusal(400, "endpoint must be phone, watch, or room_voice_pe.");
     }
     const active = field(body, "active") !== false;
     const unlocked = field(body, "unlocked");
@@ -5445,7 +5481,13 @@ export class Station {
     const rawEp = String(field(body, "byEndpoint") ?? field(body, "endpoint") ?? "phone")
       .trim()
       .toLowerCase();
-    const byEndpoint: ContinuityEndpoint = isContinuityEndpoint(rawEp) ? rawEp : "phone";
+    if (rawEp === "desktop") {
+      throw new Refusal(403, "Desktop continuity dismissal is strictly local-only.", null, {
+        ok: false,
+        code: DESKTOP_ENDPOINT_LOCAL_ONLY_CODE,
+      });
+    }
+    const byEndpoint: ContinuityEndpoint = isRemoteContinuityEndpoint(rawEp) ? rawEp : "phone";
     const event = this.continuityHubInstance.leaseLedger.dismissNotification(
       notificationId,
       byEndpoint,
@@ -5510,7 +5552,13 @@ export class Station {
     const rawEp = String(field(body, "endpoint") ?? "phone")
       .trim()
       .toLowerCase();
-    const byEndpoint: ContinuityEndpoint = isContinuityEndpoint(rawEp) ? rawEp : "phone";
+    if (rawEp === "desktop") {
+      throw new Refusal(403, "Desktop continuity endpoint is strictly local-only.", null, {
+        ok: false,
+        code: DESKTOP_ENDPOINT_LOCAL_ONLY_CODE,
+      });
+    }
+    const byEndpoint: ContinuityEndpoint = isRemoteContinuityEndpoint(rawEp) ? rawEp : "phone";
     const result = this.continuityHubInstance.verifyAndExecuteTokenApproval({
       id,
       allow,

@@ -298,6 +298,7 @@ describe("Phase v6.3 Track 2 Dual-Mode E2E: Settings 4-Device Continuity & Embod
         };
         const noEvents = { emitEvent: () => undefined };
         const presenceRpc = requireRpc("continuity.presence");
+        const issueLeaseRpc = requireRpc("continuity.issueLease");
         const dismissRpc = requireRpc("continuity.dismiss");
         const suspendRpc = requireRpc("continuity.suspend");
         const resumeRpc = requireRpc("continuity.resume");
@@ -311,15 +312,15 @@ describe("Phase v6.3 Track 2 Dual-Mode E2E: Settings 4-Device Continuity & Embod
           noEvents,
         );
 
-        const arbiter = daemon.getAttentionArbiter();
-        if (!arbiter) throw new Error("Expected AttentionArbiter to be initialized");
-        const ledger = arbiter.getLeaseLedger();
-        const issued = ledger.issueLease({
-          notificationId: "headless_e2e_alert_1",
-          category: "system",
-          urgency: "timely",
-          title: "Headless E2E Alert",
-        });
+        const issued = (await issueLeaseRpc(
+          {
+            notificationId: "headless_e2e_alert_1",
+            category: "system",
+            urgency: "timely",
+            title: "Headless E2E Alert",
+          },
+          noEvents,
+        )) as { delivered: boolean; lease?: { targetEndpoint: string } | null };
         expect(issued.delivered).toBe(true);
         expect(issued.lease?.targetEndpoint).toBe("desktop");
 

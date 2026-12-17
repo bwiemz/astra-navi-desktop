@@ -26,6 +26,7 @@ import { Station, type PairedDevice } from "../src/core/station.ts";
 import {
   CONTINUITY_STREAM_PATH,
   CONTINUITY_WS_PROTOCOL,
+  DESKTOP_ENDPOINT_LOCAL_ONLY_CODE,
   PC_ONLY_ACTION_REJECTED_CODE,
 } from "../src/core/stationContinuityWs.ts";
 import { encodeWsFrame, WsFrameDecoder } from "../src/core/stationVoiceStream.ts";
@@ -1173,4 +1174,318 @@ describe("Phase v6.3 Track 2: 4-Device Continuity Lease Ledger, Station TLS/WS A
     expect(discRes.status?.reachy.gazeFollowEnabled).toBe(false);
     expect(CONTINUITY_ENDPOINTS).toEqual(["desktop", "phone", "watch", "room_voice_pe"]);
   });
+
+  it(
+    "blocks remote desktop endpoint/presence spoofing over TLS & WS and never transmits tainted or local-only desktop leases over remote WebSockets",
+    async () => {
+      const { station, port, token, session } = await startLiveStation();
+
+      // 1. Direct WS upgrade claiming endpoint=desktop MUST fail closed with HTTP 403!
+      await expect(
+        connectContinuityWsClient({ port, token, session, endpoint: "desktop" }),
+      ).rejects.toThrow(/403/);
+
+      // 2. Connect remote phone WS legitimately and attempt to spoof desktop presence over WS
+      const phoneWs = await connectContinuityWsClient({ port, token, session, endpoint: "phone" });
+      phoneWs.sendJson({
+        type: "presence",
+        endpoint: "phone",
+        active: true,
+        unlocked: true,
+      });
+      await phoneWs.waitFor((m) => m["type"] === "presence_ack" && m["endpoint"] === "phone");
+
+      // Desktop suspends locally -> Phone becomes active endpoint
+      station.leaseLedger.onDesktopSuspend({ reason: "system-suspend" });
+      expect(station.leaseLedger.resolveActiveEndpoint().endpoint).toBe("phone");
+
+      // 3. Remote Phone POSTs /api/continuity/presence trying to override desktop suspend -> HTTP 403!
+      const spoofHttp = await stationHttpCall(port, "/api/continuity/presence", {
+        method: "POST",
+        token,
+        session,
+        body: { endpoint: "desktop", active: true, suspended: false, screenLocked: false },
+      });
+      expect(spoofHttp.status).toBe(403);
+      expect(spoofHttp.json["code"]).toBe(DESKTOP_ENDPOINT_LOCAL_ONLY_CODE);
+      expect(station.leaseLedger.resolveActiveEndpoint().endpoint).toBe("phone");
+
+      // 4. Remote Phone WS sends { type: "presence", endpoint: "desktop", active: true } -> rejected!
+      phoneWs.sendJson({
+        type: "presence",
+        endpoint: "desktop",
+        active: true,
+        suspended: false,
+        screenLocked: false,
+      });
+      const wsErr = await phoneWs.waitFor(
+        (m) => m["type"] === "error" && m["code"] === DESKTOP_ENDPOINT_LOCAL_ONLY_CODE,
+      );
+      expect(wsErr.msg["code"]).toBe(DESKTOP_ENDPOINT_LOCAL_ONLY_CODE);
+      expect(station.leaseLedger.resolveActiveEndpoint().endpoint).toBe("phone");
+
+      // 5. Desktop issues a strictly local-only & tainted lease -> ZERO bytes transmitted over remote WS!
+      const beforeCount = phoneWs.received.length;
+      const secretLease = station.leaseLedger.issueLease({
+        notificationId: "secret_local_only_ws_exfil_probe",
+        category: "security",
+        urgency: "critical",
+        title: "TOP-SECRET-LOCAL-ONLY-TITLE",
+        body: "TOP-SECRET-TAINTED-BODY-CANARY-9999",
+        privacy: { localOnly: true, tainted: true, readOutsideText: true },
+      });
+      expect(secretLease.delivered).toBe(true);
+      expect(secretLease.lease?.targetEndpoint).toBe("desktop");
+      expect(secretLease.lease?.privacyConstrainedToDesktop).toBe(true);
+
+      // Flush socket round-trip with a distinct marker so any queued server frame would arrive first
+      phoneWs.sendJson({ type: "dismiss", notificationId: "flush_ws_roundtrip_marker" });
+      await phoneWs.waitFor(
+        (m) => m["type"] === "dismiss_ack" && m["notificationId"] === "flush_ws_roundtrip_marker",
+        2_000,
+      );
+
+      const receivedAfter = phoneWs.received.slice(beforeCount);
+      const leakedLeaseMsg = receivedAfter.find((e) => e.msg["type"] === "lease_notification");
+      expect(leakedLeaseMsg).toBeUndefined();
+      const serialized = JSON.stringify(receivedAfter);
+      expect(serialized).not.toContain("TOP-SECRET-LOCAL-ONLY-TITLE");
+      expect(serialized).not.toContain("TOP-SECRET-TAINTED-BODY-CANARY-9999");
+
+      // 6. Remote HTTP dismissal cannot spoof desktop origin either
+      const spoofDismiss = await stationHttpCall(port, "/api/continuity/dismiss", {
+        method: "POST",
+        token,
+        session,
+        body: { notificationId: "secret_local_only_ws_exfil_probe", byEndpoint: "desktop" },
+      });
+      expect(spoofDismiss.status).toBe(403);
+      expect(spoofDismiss.json["code"]).toBe(DESKTOP_ENDPOINT_LOCAL_ONLY_CODE);
+    },
+    testLimit(30_000),
+  );
+
+  it(
+    "rejects forged approvalToken fail-closed on legacy POST /approve while preserving valid token and session-only legacy callers",
+    async () => {
+      const clockMs = 1_770_500_000_000;
+      const settled: Array<{ id: string; allow: boolean }> = [];
+      const desk = new ApprovalDesk({
+        showAtPc: async () => new Promise(() => undefined),
+        now: () => new Date(clockMs),
+      });
+
+      const { station, port, deviceId, token, session } = await startLiveStation({
+        now: () => clockMs,
+        approvals: {
+          cards: () => desk.cards(),
+          allCards: () => desk.allCards(),
+          answer: (id, allow, by) => {
+            const ok = desk.answerFromDevice(id, allow, by.name);
+            if (ok) settled.push({ id, allow });
+            return ok;
+          },
+        },
+      });
+
+      const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+      station.registerDeviceApprovalPublicKey(
+        deviceId,
+        publicKey.export({ type: "spki", format: "pem" }).toString(),
+      );
+      const privPem = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+
+      const ac = new AbortController();
+      void desk
+        .ask(
+          {
+            mission: { id: "m-legacy-tok-1", title: "Legacy token test", steps: [] } as never,
+            step: { title: "Run build", where: "here", command: "npm run build" } as never,
+            index: 0,
+            reason: "Run local build",
+            sensitive: false,
+          },
+          ac.signal,
+        )
+        .catch(() => undefined);
+      void desk
+        .ask(
+          {
+            mission: { id: "m-legacy-sess-2", title: "Legacy session test", steps: [] } as never,
+            step: { title: "Run lint", where: "here", command: "npm run lint" } as never,
+            index: 1,
+            reason: "Run local lint",
+            sensitive: false,
+          },
+          ac.signal,
+        )
+        .catch(() => undefined);
+
+      const [card1, card2] = desk.cards();
+      if (!card1 || !card2) throw new Error("Expected two open approval cards");
+
+      // 1. Forged approvalToken on legacy POST /approve MUST fail closed with 403 and keep card open
+      const forgedLegacy = await stationHttpCall(port, "/approve", {
+        method: "POST",
+        token,
+        session,
+        body: {
+          id: card1.id,
+          allow: true,
+          approvalToken: {
+            tokenId: "forged-token-001",
+            approvalId: card1.id,
+            actionDigest: "0".repeat(64),
+            deviceId: "wrong-device",
+            signature: "bogus-signature",
+          },
+        },
+      });
+      expect(forgedLegacy.status).toBe(403);
+      expect(settled).toHaveLength(0);
+      expect(desk.cards()).toHaveLength(2);
+
+      // 2. Valid Ed25519 approvalToken on legacy POST /approve succeeds with 200
+      const validEdToken = mintCrossDeviceApprovalToken({
+        approvalId: card1.id,
+        actionId: card1.id,
+        actionDigest: hashApprovalCommand(card1.command),
+        deviceId,
+        attestationType: "biometric",
+        algorithm: "ed25519",
+        privateKeyPem: privPem,
+        now: clockMs,
+      });
+      const okWithToken = await stationHttpCall(port, "/approve", {
+        method: "POST",
+        token,
+        session,
+        body: { id: card1.id, allow: true, approvalToken: validEdToken },
+      });
+      expect(okWithToken.status).toBe(200);
+      expect(settled).toEqual([{ id: card1.id, allow: true }]);
+
+      // 3. Replaying that consumed token on card2 MUST fail closed with 403
+      const replayedOnCard2 = await stationHttpCall(port, "/approve", {
+        method: "POST",
+        token,
+        session,
+        body: { id: card2.id, allow: true, approvalToken: validEdToken },
+      });
+      expect(replayedOnCard2.status).toBe(403);
+      expect(settled).toHaveLength(1);
+
+      // 4. Legacy caller omitting approvalToken still succeeds on signed-in session alone
+      const legacyNoToken = await stationHttpCall(port, "/approve", {
+        method: "POST",
+        token,
+        session,
+        body: { id: card2.id, allow: true },
+      });
+      expect(legacyNoToken.status).toBe(200);
+      expect(settled).toEqual([
+        { id: card1.id, allow: true },
+        { id: card2.id, allow: true },
+      ]);
+      ac.abort();
+    },
+    testLimit(30_000),
+  );
+
+  it(
+    "forwards settings:continuity-dispatch-test-alert through attachedClient continuity.issueLease RPC in attached daemon mode",
+    async () => {
+      const daemonLedger = new FourDeviceLeaseLedger({ stalenessTtlMs: 30_000 });
+      daemonLedger.recordPresence({ endpoint: "phone", active: true, unlocked: true });
+      daemonLedger.recordPresence({
+        endpoint: "desktop",
+        active: false,
+        screenLocked: true,
+        idleSeconds: 600,
+      });
+
+      const rpcCalls: Array<{ method: string; params: Record<string, unknown> | undefined }> = [];
+      const mockAttachedClient = {
+        call: async <T,>(method: string, params?: Record<string, unknown>): Promise<T> => {
+          rpcCalls.push({ method, params });
+          if (method === "continuity.issueLease") {
+            const issued = daemonLedger.issueLease({
+              notificationId: String(params?.["notificationId"] ?? "test_1"),
+              category: String(params?.["category"] ?? "system"),
+              urgency:
+                params?.["urgency"] === "critical" ||
+                params?.["urgency"] === "timely" ||
+                params?.["urgency"] === "digestible"
+                  ? params["urgency"]
+                  : "timely",
+              title: String(params?.["title"] ?? "Test Alert"),
+            });
+            return {
+              ok: issued.ok,
+              lease: issued.lease,
+              delivered: issued.delivered,
+              reason: issued.reason,
+            } as T;
+          }
+          if (method === "continuity.status") {
+            return { snapshot: { ...daemonLedger.snapshot(), connectedWsClients: 1 } } as T;
+          }
+          if (method === "reachy.status") {
+            return {
+              connected: false,
+              transport: null,
+              estopLatched: false,
+              actuationDisabled: false,
+              limits: { maxTorqueRatio: 0.65, maxJointVelDegPerSec: 90, maxLinearVelMmPerSec: 80 },
+              currentPose: {
+                headXMm: 0,
+                headYMm: 0,
+                headZMm: 0,
+                rollDeg: 0,
+                pitchDeg: 0,
+                yawDeg: 0,
+                bodyYawDeg: 0,
+                leftAntennaDeg: 0,
+                rightAntennaDeg: 0,
+              },
+              motorFramesSent: 0,
+              estopCount: 0,
+              watchdogFaultCount: 0,
+              taintedBlocksCount: 0,
+            } as T;
+          }
+          throw new Error(`Unexpected attachedClient RPC: ${method}`);
+        },
+      };
+
+      registerContinuityReachyIpc({
+        config: { value: { handsOff: false } } as never,
+        attachedClient: () => mockAttachedClient,
+        assertSettingsWindow: () => undefined,
+        assertDataUnlocked: () => undefined,
+      });
+
+      const handler = registeredIpcHandlers.get(CONTINUITY_REACHY_IPC_CHANNELS.dispatchTestAlert);
+      if (!handler) throw new Error("Missing dispatchTestAlert handler");
+      const res = (await handler({} as Electron.IpcMainInvokeEvent, {
+        notificationId: "attached_daemon_lease_01",
+        title: "Attached Mode Lease Check",
+        urgency: "timely",
+      })) as {
+        ok: boolean;
+        result?: { lease: { notificationId: string; targetEndpoint: string } | null; delivered: boolean };
+        status?: { continuity: { activeLeases: Array<{ notificationId: string }> } };
+      };
+
+      expect(res.ok).toBe(true);
+      expect(res.result?.delivered).toBe(true);
+      expect(res.result?.lease?.notificationId).toBe("attached_daemon_lease_01");
+      expect(res.result?.lease?.targetEndpoint).toBe("phone");
+      expect(rpcCalls.some((c) => c.method === "continuity.issueLease")).toBe(true);
+      expect(
+        res.status?.continuity.activeLeases.some((l) => l.notificationId === "attached_daemon_lease_01"),
+      ).toBe(true);
+      expect(daemonLedger.getLease("attached_daemon_lease_01")?.targetEndpoint).toBe("phone");
+    },
+  );
 });
