@@ -1,4 +1,4 @@
-import { cp, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -117,6 +117,179 @@ describe("Phase v6.2 Track 2 — Real Offline Formal Verification (Quint + Verus
     const tamperedCommit = await loadBundledFormalVerificationStatus(tmpRoot);
     expect(tamperedCommit.ok).toBe(false);
     expect(tamperedCommit.failures.some((f) => f.includes("Proof commitment SHA-256 mismatch"))).toBe(true);
+  });
+
+  it("blocks path traversal, absolute paths, symlinks, symlinked parents, and duplicate/missing targets fail-closed", async () => {
+    const outerDir = await mkdtemp(join(tmpdir(), "astra-v62-formal-escape-"));
+    tempDirs.push(outerDir);
+
+    const outsideSecret = join(outerDir, "outside-secret.txt");
+    const outsideBytes = Buffer.from("OUTSIDE_SECRET_MATERIAL", "utf8");
+    await writeFile(outsideSecret, outsideBytes);
+    const outsideHash = computeSha256Hex(outsideBytes);
+
+    const outsideLinkDir = join(outerDir, "outside-dir");
+    await mkdir(outsideLinkDir, { recursive: true });
+    await writeFile(join(outsideLinkDir, "escaped.qnt"), outsideBytes);
+
+    const makeFixtureRoot = async (name: string): Promise<{ root: string; attPath: string }> => {
+      const root = join(outerDir, name);
+      await mkdir(root, { recursive: true });
+      await cp(join(REPO_ROOT, "formal"), join(root, "formal"), { recursive: true });
+      await cp(join(REPO_ROOT, "wasm-plugins-v2"), join(root, "wasm-plugins-v2"), {
+        recursive: true,
+      });
+      await cp(
+        join(REPO_ROOT, "scripts", "verify-formal-policy-z3.py"),
+        join(root, "scripts", "verify-formal-policy-z3.py"),
+      );
+      return { root, attPath: join(root, FORMAL_ATTESTATION_REL_PATH) };
+    };
+
+    type AttShape = {
+      quint: { specs: Array<{ id: string; file: string; specSha256: string }> };
+      plugins: Array<{
+        pluginId: string;
+        version: string;
+        policyCoreRelPath: string;
+        wasmRelPath: string;
+        manifestRelPath: string;
+        wasmSha256: string;
+        manifestSha256: string;
+        formalProof: { proofArtifactSha256: string };
+        quintProof: { quintSpecSha256: string; quintTraceDigestSha256: string };
+        proofCommitmentSha256: string;
+      }>;
+    };
+
+    const recomputeCommitment = (p: AttShape["plugins"][number]): string =>
+      computeSha256Hex(
+        Buffer.from(
+          JSON.stringify({
+            pluginId: p.pluginId,
+            version: p.version,
+            wasmSha256: p.wasmSha256,
+            manifestSha256: p.manifestSha256,
+            verusProofArtifactSha256: p.formalProof.proofArtifactSha256,
+            quintSpecSha256: p.quintProof.quintSpecSha256,
+            quintTraceDigestSha256: p.quintProof.quintTraceDigestSha256,
+          }),
+          "utf8",
+        ),
+      );
+
+    // 1. Parent traversal `../outside-secret.txt` in spec.file AND plugin policyCoreRelPath
+    {
+      const { root, attPath } = await makeFixtureRoot("case-dotdot");
+      const att = JSON.parse(await readFile(attPath, "utf8")) as AttShape;
+      const spec0 = att.quint.specs[0];
+      const plugin0 = att.plugins[0];
+      if (!spec0 || !plugin0) throw new Error("Expected spec and plugin");
+      spec0.file = "../outside-secret.txt";
+      spec0.specSha256 = outsideHash;
+      plugin0.policyCoreRelPath = "../outside-secret.txt";
+      plugin0.formalProof.proofArtifactSha256 = outsideHash;
+      plugin0.proofCommitmentSha256 = recomputeCommitment(plugin0);
+      await writeFile(attPath, JSON.stringify(att, null, 2), "utf8");
+
+      const status = await loadBundledFormalVerificationStatus(root);
+      expect(status.ok).toBe(false);
+      expect(status.failures.some((f) => f.includes("Unsafe Quint spec path"))).toBe(true);
+      expect(status.failures.some((f) => f.includes("Unsafe policy_core.rs path"))).toBe(true);
+
+      const scriptCheck = await verifyCommittedFormalAttestation({ repoRoot: root });
+      expect(scriptCheck.ok).toBe(false);
+      expect(scriptCheck.failures.some((f) => f.includes("unsafe policyCore path"))).toBe(true);
+      expect(scriptCheck.failures.some((f) => f.includes("unsafe spec path"))).toBe(true);
+    }
+
+    // 2. Absolute path outside repoRoot (POSIX absolute path works on all platforms)
+    {
+      const { root, attPath } = await makeFixtureRoot("case-abs");
+      const att = JSON.parse(await readFile(attPath, "utf8")) as AttShape;
+      const plugin0 = att.plugins[0];
+      if (!plugin0) throw new Error("Expected plugin");
+      plugin0.wasmRelPath = process.platform === "win32" ? "/etc/outside-secret.txt" : outsideSecret;
+      plugin0.wasmSha256 = outsideHash;
+      plugin0.proofCommitmentSha256 = recomputeCommitment(plugin0);
+      await writeFile(attPath, JSON.stringify(att, null, 2), "utf8");
+
+      const status = await loadBundledFormalVerificationStatus(root);
+      expect(status.ok).toBe(false);
+      expect(status.failures.some((f) => f.includes("absolute path disallowed"))).toBe(true);
+
+      const scriptCheck = await verifyCommittedFormalAttestation({ repoRoot: root });
+      expect(scriptCheck.ok).toBe(false);
+      expect(scriptCheck.failures.some((f) => f.includes("absolute path disallowed"))).toBe(true);
+    }
+
+    // 3. Direct symlink inside repoRoot pointing outside (POSIX; unprivileged Windows disallows file symlinks)
+    if (process.platform !== "win32") {
+      const { root, attPath } = await makeFixtureRoot("case-symlink");
+      const linkPath = join(root, "formal", "quint", "symlinked.qnt");
+      await symlink(outsideSecret, linkPath);
+      const att = JSON.parse(await readFile(attPath, "utf8")) as AttShape;
+      const spec0 = att.quint.specs[0];
+      if (!spec0) throw new Error("Expected spec");
+      spec0.file = "formal/quint/symlinked.qnt";
+      spec0.specSha256 = outsideHash;
+      await writeFile(attPath, JSON.stringify(att, null, 2), "utf8");
+
+      const status = await loadBundledFormalVerificationStatus(root);
+      expect(status.ok).toBe(false);
+      expect(status.failures.some((f) => f.includes("symlink disallowed"))).toBe(true);
+
+      const scriptCheck = await verifyCommittedFormalAttestation({ repoRoot: root });
+      expect(scriptCheck.ok).toBe(false);
+      expect(scriptCheck.failures.some((f) => f.includes("symlink disallowed"))).toBe(true);
+    }
+
+    // 4. Symlinked parent directory escaping repoRoot (junction works even without admin on Windows!)
+    {
+      const { root, attPath } = await makeFixtureRoot("case-symlink-parent");
+      await symlink(
+        outsideLinkDir,
+        join(root, "formal", "escaped-dir"),
+        process.platform === "win32" ? "junction" : "dir",
+      );
+      const att = JSON.parse(await readFile(attPath, "utf8")) as AttShape;
+      const spec0 = att.quint.specs[0];
+      if (!spec0) throw new Error("Expected spec");
+      spec0.file = "formal/escaped-dir/escaped.qnt";
+      spec0.specSha256 = outsideHash;
+      await writeFile(attPath, JSON.stringify(att, null, 2), "utf8");
+
+      const status = await loadBundledFormalVerificationStatus(root);
+      expect(status.ok).toBe(false);
+      expect(status.failures.some((f) => f.includes("escapes repo root"))).toBe(true);
+
+      const scriptCheck = await verifyCommittedFormalAttestation({ repoRoot: root });
+      expect(scriptCheck.ok).toBe(false);
+      expect(scriptCheck.failures.some((f) => f.includes("escapes repo root"))).toBe(true);
+    }
+
+    // 5. Duplicate pluginId masking missing wasm-plugins-v2 targets & missing Quint spec
+    {
+      const { root, attPath } = await makeFixtureRoot("case-duplicate-plugin");
+      const att = JSON.parse(await readFile(attPath, "utf8")) as AttShape;
+      const first = att.plugins[0];
+      if (!first) throw new Error("Expected plugin");
+      att.plugins = [structuredClone(first), structuredClone(first), structuredClone(first)];
+      att.quint.specs = att.quint.specs.slice(0, 3);
+      await writeFile(attPath, JSON.stringify(att, null, 2), "utf8");
+
+      const status = await loadBundledFormalVerificationStatus(root);
+      expect(status.ok).toBe(false);
+      expect(status.failures.some((f) => f.includes("Duplicate pluginId"))).toBe(true);
+      expect(status.failures.some((f) => f.includes("Missing required wasm-plugins-v2"))).toBe(true);
+      expect(status.failures.some((f) => f.includes("Missing required Quint spec"))).toBe(true);
+
+      const scriptCheck = await verifyCommittedFormalAttestation({ repoRoot: root });
+      expect(scriptCheck.ok).toBe(false);
+      expect(scriptCheck.failures.some((f) => f.includes("duplicate pluginId"))).toBe(true);
+      expect(scriptCheck.failures.some((f) => f.includes("missing required wasm-plugins-v2"))).toBe(true);
+      expect(scriptCheck.failures.some((f) => f.includes("missing required spec"))).toBe(true);
+    }
   });
 
   it("cryptographically binds real Verus + Quint proof digests to real wasm-plugins-v2 component bytes via Ed25519 and rejects forged bundles", async () => {

@@ -100,19 +100,35 @@ def sha256_file(path: Path) -> str:
 
 
 def zeroize_and_unlink(target: Path) -> int:
-    """Overwrites regular file bytes with 0x00, fsyncs, and unlinks (recursively for dirs)."""
+    """Overwrites regular file bytes with 0x00, fsyncs, and unlinks (recursively for dirs).
+
+    Symlinks (including broken symlinks and symlinks to directories) are unlinked directly
+    without following or modifying their targets.
+    """
     total_bytes = 0
+    if target.is_symlink():
+        target.unlink()
+        return 0
     if not target.exists():
         return 0
-    if target.is_dir() and not target.is_symlink():
-        for child in sorted(target.rglob("*"), reverse=True):
-            if child.is_file() and not child.is_symlink():
-                total_bytes += zeroize_and_unlink(child)
-            elif child.is_dir():
-                child.rmdir()
+    if target.is_dir():
+        for root_dir, dirnames, filenames in os.walk(target, topdown=False, followlinks=False):
+            root_path = Path(root_dir)
+            for fname in filenames:
+                child = root_path / fname
+                if child.is_symlink():
+                    child.unlink()
+                elif child.is_file():
+                    total_bytes += zeroize_and_unlink(child)
+            for dname in dirnames:
+                child_dir = root_path / dname
+                if child_dir.is_symlink():
+                    child_dir.unlink()
+                else:
+                    child_dir.rmdir()
         target.rmdir()
         return total_bytes
-    if target.is_file() and not target.is_symlink():
+    if target.is_file():
         size = target.stat().st_size
         if size > 0:
             with target.open("r+b") as fh:
@@ -125,8 +141,6 @@ def zeroize_and_unlink(target: Path) -> int:
                 fh.flush()
                 os.fsync(fh.fileno())
             total_bytes += size
-        target.unlink()
-    elif target.is_symlink():
         target.unlink()
     return total_bytes
 

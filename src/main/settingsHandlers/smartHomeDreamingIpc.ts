@@ -370,6 +370,7 @@ export function registerSmartHomeDreamingIpc(deps: SmartHomeDreamingIpcDeps): vo
     SMART_HOME_DREAMING_IPC_CHANNELS.matterSignalCameraWebRtc,
     async (event, rawReq: unknown): Promise<SmartHomeMatterActionResult<Matter15WebRtcSignalEnvelope>> => {
       assertSettingsWindow(event);
+      assertDataUnlocked("signaling a Matter 1.5.1 camera WebRTC session");
       const req = asRecord(rawReq) as unknown as Matter15WebRtcSignalRequest & {
         captainConfirmed?: boolean;
       };

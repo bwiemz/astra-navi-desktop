@@ -234,4 +234,41 @@ describe("Phase v6.2 Track 2 — Real Pure-Node @matter/main PASE/CASE Protocol 
     await controller.setExperimentalMatterCameras(false);
     expect(controller.status().activeWebRtcSessions).toBe(0);
   });
+
+  it("refuses daemon RPC matter14.signalExperimentalCameraWebRtc and matter14.invokeCommand while vault is locked", async () => {
+    // Build handlers directly with an explicitly locked vault predicate
+    const { createRoomProtocolsHandlers } = await import(
+      "../src/daemon/handlers/roomProtocolsHandlers.ts"
+    );
+    const lockedRpcs = createRoomProtocolsHandlers({
+      config: { value: { handsOff: false } } as never,
+      getEncryptedStore: () => null,
+      isLocked: () => true,
+      getResourceGovernor: () => null,
+      getMcpHub: () => null,
+      getSequenceGuard: () => ({}) as never,
+      getExclusionPolicy: () => undefined,
+    }).buildRpcHandlers();
+
+    const rpcCtx = {
+      clientId: "locked-test",
+      emitEvent: () => undefined,
+    } as unknown as Parameters<NonNullable<(typeof lockedRpcs)[string]>>[1];
+
+    const signalFn = lockedRpcs["matter14.signalExperimentalCameraWebRtc"];
+    const invokeFn = lockedRpcs["matter14.invokeCommand"];
+    if (!signalFn || !invokeFn) {
+      throw new Error("Expected Matter RPC handlers");
+    }
+
+    await expect(
+      signalFn({ nodeId: "porch-cam", action: "solicitOffer", captainConfirmed: true }, rpcCtx),
+    ).rejects.toThrow(/Vault is locked/);
+    await expect(
+      invokeFn(
+        { nodeId: "desk-lamp", cluster: "OnOff", command: "Toggle", captainConfirmed: true },
+        rpcCtx,
+      ),
+    ).rejects.toThrow(/Vault is locked/);
+  });
 });

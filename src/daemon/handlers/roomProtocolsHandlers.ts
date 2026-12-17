@@ -245,6 +245,9 @@ export function createRoomProtocolsHandlers(
       return { experimentalMatterCameras: next, status: getMatterController().status() };
     },
     "matter14.signalExperimentalCameraWebRtc": async (params) => {
+      if (deps.isLocked?.()) {
+        throw new Error("Vault is locked: refusing Matter 1.5.1 camera WebRTC signaling.");
+      }
       const req: Matter15WebRtcSignalRequest = {
         nodeId: typeof params["nodeId"] === "string" ? params["nodeId"] : "",
         action: (typeof params["action"] === "string"
@@ -271,6 +274,9 @@ export function createRoomProtocolsHandlers(
       return getMatterController().readCluster(nodeId, cluster);
     },
     "matter14.invokeCommand": async (params) => {
+      if (deps.isLocked?.()) {
+        throw new Error("Vault is locked: refusing Matter device command invocation.");
+      }
       const nodeId = typeof params["nodeId"] === "string" ? params["nodeId"] : "";
       const cluster =
         typeof params["cluster"] === "number" || typeof params["cluster"] === "string"

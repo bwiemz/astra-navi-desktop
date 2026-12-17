@@ -1,8 +1,10 @@
+import { execFile } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   DREAMING3_ENABLED_BY_DEFAULT,
@@ -15,6 +17,8 @@ import { EncryptedStore } from "../src/core/encryptedStore.ts";
 import { ErasureReceiptStore } from "../src/core/erasureCascade.ts";
 import { createDreaming3PccHandlers } from "../src/daemon/handlers/dreaming3PccHandlers.ts";
 
+const execFileAsync = promisify(execFile);
+const REPO_ROOT = resolve(import.meta.dirname, "..");
 const tempDirs: string[] = [];
 
 afterEach(async () => {
@@ -299,5 +303,101 @@ describe("Phase v6.2 Track 2 — Dreaming 3.0 DurableUn Local Subprocess Runner 
     expect(formal.quintSpecsVerified).toBe(4);
     expect(formal.verusTotalVerifiedItems).toBe(12);
     expect(formal.plugins.length).toBe(3);
+  });
+
+  it("enforces all Decision 1 kill-criterion invariants fail-closed against spoofed receipts", async () => {
+    const validBase: Dreaming3DurableUnAuditReceipt = {
+      schemaVersion: 1,
+      auditedAt: "2026-12-17T17:45:00Z",
+      gpuName: "Test GPU",
+      baseModel: "Qwen3.5-4B",
+      vramBudgetGb: DREAMING3_VRAM_BUDGET_GB,
+      peakVramGb: 8.5,
+      positiveControlLearned: true,
+      bf16PostWipeRecovered: 0,
+      bf16PostWipeTotal: 10,
+      int4PostWipeRecovered: 0,
+      int4PostWipeTotal: 15,
+      compBStyleRetained: true,
+      killCriterionPassed: true,
+      artifactSha256: createHash("sha256").update("spoof-base", "utf8").digest("hex"),
+    };
+
+    const spoofCases: Array<{ readonly name: string; readonly patch: Partial<Dreaming3DurableUnAuditReceipt> }> = [
+      {
+        name: "spoofed vramBudgetGb > 16 GB hiding peakVramGb = 24.5 GB",
+        patch: { vramBudgetGb: 999.0, peakVramGb: 24.5, killCriterionPassed: true },
+      },
+      {
+        name: "positiveControlLearned === false",
+        patch: { positiveControlLearned: false, killCriterionPassed: true },
+      },
+      {
+        name: "vacuous 0/0 BF16 post-wipe probe",
+        patch: { bf16PostWipeTotal: 0, bf16PostWipeRecovered: 0, killCriterionPassed: true },
+      },
+      {
+        name: "vacuous 0/0 INT4 post-wipe probe",
+        patch: { int4PostWipeTotal: 0, int4PostWipeRecovered: 0, killCriterionPassed: true },
+      },
+      {
+        name: "compBStyleRetained === false",
+        patch: { compBStyleRetained: false, killCriterionPassed: true },
+      },
+    ];
+
+    for (const c of spoofCases) {
+      const dir = await makeTempDir("astra-v62-d3-spoof-");
+      const enc = new EncryptedStore({ dataDir: dir, key: randomBytes(32) });
+      const mgr = new Dreaming3CompartmentManager({ dataDir: dir, encryptedStore: enc });
+      await mgr.setEnabled(true, { captainOptIn: true });
+
+      await expect(
+        mgr.recordDurableUnAuditReceipt({ ...validBase, ...c.patch }),
+        c.name,
+      ).rejects.toThrow(/DREAMING3_DURABLEUN_RESIDUAL_DETECTED/);
+      expect(mgr.dreaming3Disabled, c.name).toBe(true);
+      expect(mgr.enabled, c.name).toBe(false);
+      expect(mgr.status().latestDurableUnAudit?.killCriterionPassed, c.name).toBe(false);
+    }
+  });
+
+  it("Python zeroize_and_unlink safely unlinks symlinks to files/dirs and broken symlinks without touching targets", async () => {
+    if (process.platform === "win32") {
+      // Unprivileged Windows CI runners disallow POSIX file symlinks (EPERM); Linux & macOS verify this live.
+      return;
+    }
+    const dir = await makeTempDir("astra-v62-d3-py-symlink-");
+    const externalDir = join(dir, "external-keep");
+    const externalFile = join(dir, "external-secret.txt");
+    const targetDir = join(dir, "wipe-me");
+    await mkdir(externalDir, { recursive: true });
+    await writeFile(join(externalDir, "keep.txt"), "DO_NOT_DELETE", "utf8");
+    await writeFile(externalFile, "DO_NOT_ZEROIZE", "utf8");
+
+    await mkdir(join(targetDir, "nested"), { recursive: true });
+    await writeFile(join(targetDir, "nested", "adapter.bin"), "ADAPTER_PAYLOAD_BYTES", "utf8");
+    await symlink(externalDir, join(targetDir, "link-to-dir"));
+    await symlink(externalFile, join(targetDir, "link-to-file"));
+    await symlink(join(dir, "nonexistent-target"), join(targetDir, "broken-link"));
+
+    const scriptPath = join(REPO_ROOT, "scripts", "dreaming3-qlora-durableun.py");
+    const pyCode = [
+      "import importlib.util, json, sys",
+      "from pathlib import Path",
+      "spec = importlib.util.spec_from_file_location('d3', sys.argv[1])",
+      "mod = importlib.util.module_from_spec(spec)",
+      "spec.loader.exec_module(mod)",
+      "wiped = mod.zeroize_and_unlink(Path(sys.argv[2]))",
+      "print(json.dumps({'wiped': wiped}))",
+    ].join("\n");
+
+    const { stdout } = await execFileAsync("python3", ["-c", pyCode, scriptPath, targetDir]);
+    const parsed = JSON.parse(stdout.trim()) as { wiped: number };
+    expect(parsed.wiped).toBe("ADAPTER_PAYLOAD_BYTES".length);
+    expect(existsSync(targetDir)).toBe(false);
+    // External symlink targets must remain completely untouched
+    expect(await readFile(externalFile, "utf8")).toBe("DO_NOT_ZEROIZE");
+    expect(await readFile(join(externalDir, "keep.txt"), "utf8")).toBe("DO_NOT_DELETE");
   });
 });

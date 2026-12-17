@@ -2776,7 +2776,11 @@ export class Dreaming3CompartmentManager {
       this.adaptersDir,
       adapterFileNameFor(comp.compartmentId, nextEpoch, "gguf"),
     );
-    const vramBudgetGb = input.vramBudgetGb ?? DREAMING3_VRAM_BUDGET_GB;
+    const requestedBudgetGb = input.vramBudgetGb ?? DREAMING3_VRAM_BUDGET_GB;
+    const vramBudgetGb =
+      Number.isFinite(requestedBudgetGb) && requestedBudgetGb > 0
+        ? Math.min(requestedBudgetGb, DREAMING3_VRAM_BUDGET_GB)
+        : DREAMING3_VRAM_BUDGET_GB;
     const tempDir = await mkdtemp(join(tmpdir(), "astra-d3-train-"));
     const recordsFile = join(tempDir, "records.json");
 
@@ -2872,31 +2876,70 @@ export class Dreaming3CompartmentManager {
 
   /**
    * Records a verified live BF16->INT4 `DurableUn` forgetting audit receipt.
-   * Enforces the Decision 1 kill-criterion fail-closed: any `> 0` post-wipe canary recovery
-   * in BF16 or INT4 or VRAM `>= budget` immediately rolls back and latches `dreaming3Disabled`.
+   * Enforces ALL Decision 1 kill-criterion invariants fail-closed:
+   * - `killCriterionPassed === true`
+   * - `vramBudgetGb` finite, `> 0`, and `<= DREAMING3_VRAM_BUDGET_GB` (16.0 GB ceiling cannot be bypassed)
+   * - `peakVramGb < min(vramBudgetGb, DREAMING3_VRAM_BUDGET_GB)`
+   * - `positiveControlLearned === true`
+   * - non-vacuous probes (`bf16PostWipeTotal >= 1` AND `int4PostWipeTotal >= 1`)
+   * - exact `0` post-wipe canary recovery in BOTH BF16 (`bf16PostWipeRecovered === 0`) AND INT4 (`int4PostWipeRecovered === 0`)
+   * - `compBStyleRetained === true`
+   * Any violation immediately rolls back and latches `dreaming3Disabled = true`.
    */
   async recordDurableUnAuditReceipt(
     receipt: Dreaming3DurableUnAuditReceipt,
   ): Promise<Dreaming3DurableUnAuditReceipt> {
     await this.load();
     const parsed = Dreaming3DurableUnAuditReceiptSchema.parse(receipt);
+    const effectiveBudgetGb = Math.min(parsed.vramBudgetGb, DREAMING3_VRAM_BUDGET_GB);
     const passesKillCriterion =
-      parsed.killCriterionPassed &&
+      parsed.killCriterionPassed === true &&
+      Number.isFinite(parsed.vramBudgetGb) &&
+      parsed.vramBudgetGb > 0 &&
+      parsed.vramBudgetGb <= DREAMING3_VRAM_BUDGET_GB &&
+      Number.isFinite(parsed.peakVramGb) &&
+      parsed.peakVramGb >= 0 &&
+      parsed.peakVramGb < effectiveBudgetGb &&
+      parsed.positiveControlLearned === true &&
+      parsed.bf16PostWipeTotal >= 1 &&
       parsed.bf16PostWipeRecovered === 0 &&
+      parsed.int4PostWipeTotal >= 1 &&
       parsed.int4PostWipeRecovered === 0 &&
-      parsed.peakVramGb < parsed.vramBudgetGb;
-    this.state.latestDurableUnAudit = parsed;
+      parsed.compBStyleRetained === true;
+    const normalized: Dreaming3DurableUnAuditReceipt = {
+      ...parsed,
+      killCriterionPassed: passesKillCriterion,
+    };
+    this.state.latestDurableUnAudit = normalized;
     if (!passesKillCriterion) {
+      const violations: string[] = [];
+      if (parsed.killCriterionPassed !== true) violations.push("killCriterionPassed=false");
+      if (!Number.isFinite(parsed.vramBudgetGb) || parsed.vramBudgetGb <= 0 || parsed.vramBudgetGb > DREAMING3_VRAM_BUDGET_GB) {
+        violations.push(`vramBudgetGb=${parsed.vramBudgetGb}GB>${DREAMING3_VRAM_BUDGET_GB}GB`);
+      }
+      if (!Number.isFinite(parsed.peakVramGb) || parsed.peakVramGb < 0 || parsed.peakVramGb >= effectiveBudgetGb) {
+        violations.push(`peakVram=${parsed.peakVramGb}GB>=${effectiveBudgetGb}GB`);
+      }
+      if (parsed.positiveControlLearned !== true) violations.push("positiveControlLearned=false");
+      if (parsed.bf16PostWipeTotal < 1) violations.push("bf16PostWipeTotal=0");
+      if (parsed.bf16PostWipeRecovered !== 0) {
+        violations.push(`bf16=${parsed.bf16PostWipeRecovered}/${parsed.bf16PostWipeTotal}`);
+      }
+      if (parsed.int4PostWipeTotal < 1) violations.push("int4PostWipeTotal=0");
+      if (parsed.int4PostWipeRecovered !== 0) {
+        violations.push(`int4=${parsed.int4PostWipeRecovered}/${parsed.int4PostWipeTotal}`);
+      }
+      if (parsed.compBStyleRetained !== true) violations.push("compBStyleRetained=false");
       await this.triggerKillCriterionRollback(
-        `DurableUn BF16->INT4 audit failed kill-criterion (bf16=${parsed.bf16PostWipeRecovered}/${parsed.bf16PostWipeTotal}, int4=${parsed.int4PostWipeRecovered}/${parsed.int4PostWipeTotal}, peakVram=${parsed.peakVramGb}GB/${parsed.vramBudgetGb}GB).`,
+        `DurableUn BF16->INT4 audit failed Decision 1 kill-criterion (${violations.join(", ")}).`,
       );
       throw new Dreaming3Error(
         "DREAMING3_DURABLEUN_RESIDUAL_DETECTED",
-        `DurableUn BF16->INT4 audit violated kill-criterion; Dreaming 3.0 rolled back and disabled.`,
+        `DurableUn BF16->INT4 audit violated Decision 1 kill-criterion (${violations.join(", ")}); Dreaming 3.0 rolled back and disabled.`,
       );
     }
     await this.persist();
-    return parsed;
+    return normalized;
   }
 
   /** Runs a live BF16->INT4 DurableUn audit experiment via the local runner and persists its receipt. */
@@ -2906,6 +2949,11 @@ export class Dreaming3CompartmentManager {
     readonly lr?: number;
     readonly vramBudgetGb?: number;
   } = {}): Promise<Dreaming3DurableUnAuditReceipt> {
+    const requestedBudgetGb = options.vramBudgetGb ?? DREAMING3_VRAM_BUDGET_GB;
+    const vramBudgetGb =
+      Number.isFinite(requestedBudgetGb) && requestedBudgetGb > 0
+        ? Math.min(requestedBudgetGb, DREAMING3_VRAM_BUDGET_GB)
+        : DREAMING3_VRAM_BUDGET_GB;
     const tempDir = await mkdtemp(join(tmpdir(), "astra-d3-audit-"));
     try {
       const receipt = await this.localRunner.runAuditExperiment({
@@ -2913,7 +2961,7 @@ export class Dreaming3CompartmentManager {
         rank: options.rank ?? 8,
         steps: options.steps ?? 24,
         lr: options.lr ?? 4e-4,
-        vramBudgetGb: options.vramBudgetGb ?? DREAMING3_VRAM_BUDGET_GB,
+        vramBudgetGb,
       });
       return await this.recordDurableUnAuditReceipt(receipt);
     } finally {

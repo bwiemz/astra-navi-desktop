@@ -20,9 +20,9 @@ import { spawnSync } from "node:child_process";
 import console from "node:console";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { existsSync } from "node:fs";
-import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, readFile, realpath, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 
@@ -296,51 +296,224 @@ export async function verifyVerusPlugins(options = {}) {
   };
 }
 
+const SAFE_PLUGIN_ID_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
+const WINDOWS_DRIVE_PREFIX_RE = /^[A-Za-z]:/;
+const EXPECTED_QUINT_SPEC_IDS = [
+  "tool_sequence_guard",
+  "data_routing_policy",
+  "update_floor_store",
+  "a2a_trust_transitions",
+];
+
+async function resolveContainedRepoFile(rootReal, relPath) {
+  if (typeof relPath !== "string" || relPath.length === 0 || relPath.trim() !== relPath) {
+    return { ok: false, reason: "empty or whitespace-padded path" };
+  }
+  if (relPath.includes("\0") || relPath.includes("\\")) {
+    return { ok: false, reason: "forbidden NUL or backslash in path" };
+  }
+  if (isAbsolute(relPath) || relPath.startsWith("/") || WINDOWS_DRIVE_PREFIX_RE.test(relPath)) {
+    return { ok: false, reason: "absolute path disallowed" };
+  }
+  const segments = relPath.split("/");
+  if (segments.some((seg) => seg.length === 0 || seg === "." || seg === "..")) {
+    return { ok: false, reason: "path traversal or empty segment disallowed" };
+  }
+  const candidate = resolve(rootReal, relPath);
+  const lexicalRel = relative(rootReal, candidate);
+  if (
+    lexicalRel.length === 0 ||
+    lexicalRel === ".." ||
+    lexicalRel.startsWith("../") ||
+    lexicalRel.startsWith("..\\") ||
+    isAbsolute(lexicalRel)
+  ) {
+    return { ok: false, reason: "resolved path escapes repo root" };
+  }
+
+  let st;
+  try {
+    st = await lstat(candidate);
+  } catch (err) {
+    if (err && err.code === "ENOENT") {
+      return { ok: false, reason: "missing" };
+    }
+    return { ok: false, reason: `stat error: ${err instanceof Error ? err.message : String(err)}` };
+  }
+  if (st.isSymbolicLink()) {
+    return { ok: false, reason: "symlink disallowed" };
+  }
+  if (!st.isFile()) {
+    return { ok: false, reason: "not a regular file" };
+  }
+
+  let canonical;
+  try {
+    canonical = await realpath(candidate);
+  } catch (err) {
+    return { ok: false, reason: `realpath error: ${err instanceof Error ? err.message : String(err)}` };
+  }
+  const canonicalRel = relative(rootReal, canonical);
+  if (
+    canonicalRel.length === 0 ||
+    canonicalRel === ".." ||
+    canonicalRel.startsWith("../") ||
+    canonicalRel.startsWith("..\\") ||
+    isAbsolute(canonicalRel)
+  ) {
+    return { ok: false, reason: "canonical path escapes repo root via symlinked parent" };
+  }
+  return { ok: true, absPath: canonical };
+}
+
 /**
  * Verifies the committed `formal/attestations/wasm-plugins-v2-formal-attestations.json` against
  * live on-disk `policy_core.rs`, `plugin.wasm`, `manifest.json`, and `formal/quint/*.qnt` hashes.
+ * Fails closed on path traversal, symlinks, missing/duplicate plugin or spec targets,
+ * non-zero violations/errors, or any SHA-256 mismatch.
  */
 export async function verifyCommittedFormalAttestation(options = {}) {
-  const repoRoot = resolve(options.repoRoot ?? REPO_ROOT);
-  const attPath = join(repoRoot, options.attestationRelPath ?? DEFAULT_ATTESTATION_REL_PATH);
-  if (!existsSync(attPath)) {
-    return { ok: false, reason: `Missing formal attestation file: ${DEFAULT_ATTESTATION_REL_PATH}` };
+  const rawRoot = resolve(options.repoRoot ?? REPO_ROOT);
+  const attRelPath = options.attestationRelPath ?? DEFAULT_ATTESTATION_REL_PATH;
+  let rootReal;
+  try {
+    rootReal = await realpath(rawRoot);
+  } catch {
+    return { ok: false, failures: [`Missing repo root: ${rawRoot}`] };
   }
-  const att = JSON.parse(await readFile(attPath, "utf8"));
-  const failures = [];
 
-  for (const plugin of att.plugins ?? []) {
+  const attFile = await resolveContainedRepoFile(rootReal, attRelPath);
+  if (!attFile.ok) {
+    return {
+      ok: false,
+      failures: [
+        attFile.reason === "missing"
+          ? `Missing formal attestation file: ${attRelPath}`
+          : `Unsafe formal attestation file (${attRelPath}): ${attFile.reason}`,
+      ],
+    };
+  }
+
+  let att;
+  try {
+    att = JSON.parse(await readFile(attFile.absPath, "utf8"));
+  } catch (err) {
+    return {
+      ok: false,
+      failures: [`Malformed formal attestation JSON: ${err instanceof Error ? err.message : String(err)}`],
+    };
+  }
+
+  const failures = [];
+  if (att?.quint?.totalViolations !== 0) {
+    failures.push(`quint: non-zero totalViolations (${String(att?.quint?.totalViolations)})`);
+  }
+  if (att?.verus?.totalErrors !== 0) {
+    failures.push(`verus: non-zero totalErrors (${String(att?.verus?.totalErrors)})`);
+  }
+
+  const seenPluginIds = new Set();
+  for (const plugin of Array.isArray(att?.plugins) ? att.plugins : []) {
+    const pid = typeof plugin?.pluginId === "string" ? plugin.pluginId : "";
+    if (!SAFE_PLUGIN_ID_RE.test(pid)) {
+      failures.push(`invalid pluginId slug (${String(plugin?.pluginId)})`);
+    } else if (seenPluginIds.has(pid)) {
+      failures.push(`duplicate pluginId (${pid})`);
+    } else {
+      seenPluginIds.add(pid);
+    }
+
+    if (plugin?.formalProof?.errorCount !== 0) {
+      failures.push(`${pid || "unknown"}: non-zero Verus errorCount (${String(plugin?.formalProof?.errorCount)})`);
+    }
+
     for (const [label, rel, expected] of [
-      ["policyCore", plugin.policyCoreRelPath, plugin.formalProof?.proofArtifactSha256],
-      ["wasm", plugin.wasmRelPath, plugin.wasmSha256],
-      ["manifest", plugin.manifestRelPath, plugin.manifestSha256],
+      ["policyCore", plugin?.policyCoreRelPath, plugin?.formalProof?.proofArtifactSha256],
+      ["wasm", plugin?.wasmRelPath, plugin?.wasmSha256],
+      ["manifest", plugin?.manifestRelPath, plugin?.manifestSha256],
     ]) {
-      const abs = join(repoRoot, String(rel ?? ""));
-      if (!existsSync(abs)) {
-        failures.push(`${plugin.pluginId}: missing ${label} file (${rel})`);
+      const checked = await resolveContainedRepoFile(rootReal, rel);
+      if (!checked.ok) {
+        failures.push(
+          checked.reason === "missing"
+            ? `${pid || "unknown"}: missing ${label} file (${String(rel)})`
+            : `${pid || "unknown"}: unsafe ${label} path (${String(rel)}): ${checked.reason}`,
+        );
         continue;
       }
-      const actual = sha256Hex(await readFile(abs));
+      const actual = sha256Hex(await readFile(checked.absPath));
       if (!constantTimeHexEqual(actual, expected)) {
-        failures.push(`${plugin.pluginId}: ${label} SHA-256 mismatch (disk=${actual.slice(0, 12)} vs att=${String(expected).slice(0, 12)})`);
+        failures.push(
+          `${pid || "unknown"}: ${label} SHA-256 mismatch (disk=${actual.slice(0, 12)} vs att=${String(expected).slice(0, 12)})`,
+        );
       }
+    }
+
+    const expectedCommitment = sha256Hex(
+      JSON.stringify({
+        pluginId: plugin?.pluginId,
+        version: plugin?.version,
+        wasmSha256: plugin?.wasmSha256,
+        manifestSha256: plugin?.manifestSha256,
+        verusProofArtifactSha256: plugin?.formalProof?.proofArtifactSha256,
+        quintSpecSha256: plugin?.quintProof?.quintSpecSha256,
+        quintTraceDigestSha256: plugin?.quintProof?.quintTraceDigestSha256,
+      }),
+    );
+    if (!constantTimeHexEqual(expectedCommitment, plugin?.proofCommitmentSha256)) {
+      failures.push(`${pid || "unknown"}: proofCommitmentSha256 mismatch`);
     }
   }
 
-  for (const spec of att.quint?.specs ?? []) {
-    const abs = join(repoRoot, String(spec.file ?? ""));
-    if (!existsSync(abs)) {
-      failures.push(`quint/${spec.id}: missing spec file (${spec.file})`);
+  for (const target of VERUS_PLUGIN_TARGETS) {
+    if (!seenPluginIds.has(target.pluginId)) {
+      failures.push(`missing required wasm-plugins-v2 target (${target.pluginId})`);
+    }
+  }
+
+  const seenSpecIds = new Set();
+  for (const spec of Array.isArray(att?.quint?.specs) ? att.quint.specs : []) {
+    const sid = typeof spec?.id === "string" ? spec.id : "";
+    if (!sid) {
+      failures.push("quint: missing spec id");
       continue;
     }
-    const actual = sha256Hex(await readFile(abs));
-    if (!constantTimeHexEqual(actual, spec.specSha256)) {
-      failures.push(`quint/${spec.id}: spec SHA-256 mismatch`);
+    if (seenSpecIds.has(sid)) {
+      failures.push(`quint/${sid}: duplicate spec entry`);
+      continue;
+    }
+    seenSpecIds.add(sid);
+    if (spec?.violations !== 0) {
+      failures.push(`quint/${sid}: non-zero violations (${String(spec?.violations)})`);
+    }
+    const checked = await resolveContainedRepoFile(rootReal, spec?.file);
+    if (!checked.ok) {
+      failures.push(
+        checked.reason === "missing"
+          ? `quint/${sid}: missing spec file (${String(spec?.file)})`
+          : `quint/${sid}: unsafe spec path (${String(spec?.file)}): ${checked.reason}`,
+      );
+      continue;
+    }
+    const actual = sha256Hex(await readFile(checked.absPath));
+    if (!constantTimeHexEqual(actual, spec?.specSha256)) {
+      failures.push(`quint/${sid}: spec SHA-256 mismatch`);
+    }
+  }
+
+  for (const expectedSpecId of EXPECTED_QUINT_SPEC_IDS) {
+    if (!seenSpecIds.has(expectedSpecId)) {
+      failures.push(`quint: missing required spec (${expectedSpecId})`);
     }
   }
 
   return {
-    ok: failures.length === 0 && Array.isArray(att.plugins) && att.plugins.length === VERUS_PLUGIN_TARGETS.length,
+    ok:
+      failures.length === 0 &&
+      Array.isArray(att?.plugins) &&
+      att.plugins.length === VERUS_PLUGIN_TARGETS.length &&
+      seenPluginIds.size === VERUS_PLUGIN_TARGETS.length &&
+      seenSpecIds.size === EXPECTED_QUINT_SPEC_IDS.length,
     failures,
     attestation: att,
   };

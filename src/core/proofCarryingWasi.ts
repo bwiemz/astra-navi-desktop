@@ -7,8 +7,8 @@ import {
   verify as cryptoVerify,
 } from "node:crypto";
 import { existsSync } from "node:fs";
-import { readFile } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
+import { lstat, readFile, realpath } from "node:fs/promises";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import {
@@ -1014,6 +1014,98 @@ const CommittedFormalAttestationSchema = z.object({
   ),
 });
 
+const SAFE_FORMAL_PLUGIN_ID_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
+const WINDOWS_DRIVE_PREFIX_RE = /^[A-Za-z]:/;
+
+export const EXPECTED_FORMAL_PLUGIN_IDS = [
+  "homelab-ops",
+  "creative-pipeline",
+  "lan-game-copilot",
+] as const;
+
+export const EXPECTED_FORMAL_QUINT_SPEC_IDS = [
+  "tool_sequence_guard",
+  "data_routing_policy",
+  "update_floor_store",
+  "a2a_trust_transitions",
+] as const;
+
+type ContainedRepoFileResult =
+  | { readonly ok: true; readonly absPath: string }
+  | { readonly ok: false; readonly reason: string };
+
+/**
+ * Resolves a relative attestation path strictly inside canonical `rootReal` (fail-closed):
+ * - Rejects empty paths, NUL bytes, backslashes, Windows drive prefixes, absolute paths,
+ *   leading/trailing slashes, and `.` / `..` segments.
+ * - Rejects any lexical escape via `path.relative`.
+ * - Rejects direct symlinks (`lstat().isSymbolicLink()`) and non-regular files.
+ * - Rejects any symlinked parent directory escaping `rootReal` (`realpath()` containment check).
+ */
+async function resolveContainedRepoFile(
+  rootReal: string,
+  relPath: string,
+): Promise<ContainedRepoFileResult> {
+  if (typeof relPath !== "string" || relPath.length === 0 || relPath.trim() !== relPath) {
+    return { ok: false, reason: "empty or whitespace-padded path" };
+  }
+  if (relPath.includes("\0") || relPath.includes("\\")) {
+    return { ok: false, reason: "forbidden NUL or backslash in path" };
+  }
+  if (isAbsolute(relPath) || relPath.startsWith("/") || WINDOWS_DRIVE_PREFIX_RE.test(relPath)) {
+    return { ok: false, reason: "absolute path disallowed" };
+  }
+  const segments = relPath.split("/");
+  if (segments.some((seg) => seg.length === 0 || seg === "." || seg === "..")) {
+    return { ok: false, reason: "path traversal or empty segment disallowed" };
+  }
+  const candidate = resolve(rootReal, relPath);
+  const lexicalRel = relative(rootReal, candidate);
+  if (
+    lexicalRel.length === 0 ||
+    lexicalRel === ".." ||
+    lexicalRel.startsWith("../") ||
+    lexicalRel.startsWith("..\\") ||
+    isAbsolute(lexicalRel)
+  ) {
+    return { ok: false, reason: "resolved path escapes repo root" };
+  }
+
+  let st: Awaited<ReturnType<typeof lstat>>;
+  try {
+    st = await lstat(candidate);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+      return { ok: false, reason: "missing" };
+    }
+    return { ok: false, reason: `stat error: ${err instanceof Error ? err.message : String(err)}` };
+  }
+  if (st.isSymbolicLink()) {
+    return { ok: false, reason: "symlink disallowed" };
+  }
+  if (!st.isFile()) {
+    return { ok: false, reason: "not a regular file" };
+  }
+
+  let canonical: string;
+  try {
+    canonical = await realpath(candidate);
+  } catch (err) {
+    return { ok: false, reason: `realpath error: ${err instanceof Error ? err.message : String(err)}` };
+  }
+  const canonicalRel = relative(rootReal, canonical);
+  if (
+    canonicalRel.length === 0 ||
+    canonicalRel === ".." ||
+    canonicalRel.startsWith("../") ||
+    canonicalRel.startsWith("..\\") ||
+    isAbsolute(canonicalRel)
+  ) {
+    return { ok: false, reason: "canonical path escapes repo root via symlinked parent" };
+  }
+  return { ok: true, absPath: canonical };
+}
+
 function resolveDefaultFormalVerificationRoot(): string {
   const here = dirname(fileURLToPath(import.meta.url));
   const resourcesPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
@@ -1036,17 +1128,42 @@ function resolveDefaultFormalVerificationRoot(): string {
  * Reads and cryptographically cross-checks the real CI Quint + Verus + Z3 formal verification
  * attestation manifest against on-disk `policy_core.rs`, `plugin.wasm`, `manifest.json`,
  * `formal/quint/*.qnt`, and bundled `plugins/<id>/manifest.sig` files using constant-time SHA-256.
- * Fails closed on any hash drift, missing file, non-zero Verus error, or Quint invariant violation.
+ * Fails closed on any path traversal, symlink escape, missing/duplicate plugin or spec target,
+ * hash drift, missing file, non-zero Verus error, or Quint invariant violation.
  */
 export async function loadBundledFormalVerificationStatus(
   repoRoot?: string,
 ): Promise<FormalVerificationStatusSummary> {
-  const root = repoRoot ? resolve(repoRoot) : resolveDefaultFormalVerificationRoot();
-  const attAbs = join(root, FORMAL_ATTESTATION_REL_PATH);
-  const z3ScriptAbs = join(root, "scripts", "verify-formal-policy-z3.py");
-  const z3PolicySeamPresent = existsSync(z3ScriptAbs);
+  const rawRoot = repoRoot ? resolve(repoRoot) : resolveDefaultFormalVerificationRoot();
+  let rootReal: string;
+  try {
+    rootReal = await realpath(rawRoot);
+  } catch {
+    return {
+      ok: false,
+      attestationPath: FORMAL_ATTESTATION_REL_PATH,
+      scope: "pure_rust_functional_core_only",
+      z3PolicySeamPresent: false,
+      quintVersion: null,
+      quintSpecsVerified: 0,
+      quintSimulationTraces: 0,
+      quintViolations: 0,
+      verusVersion: null,
+      verusTotalVerifiedItems: 0,
+      verusTotalErrors: 0,
+      plugins: [],
+      failures: [`Missing formal attestation root: ${FORMAL_ATTESTATION_REL_PATH}`],
+    };
+  }
 
-  if (!existsSync(attAbs)) {
+  const z3PolicySeamCheck = await resolveContainedRepoFile(
+    rootReal,
+    "scripts/verify-formal-policy-z3.py",
+  );
+  const z3PolicySeamPresent = z3PolicySeamCheck.ok;
+
+  const attCheck = await resolveContainedRepoFile(rootReal, FORMAL_ATTESTATION_REL_PATH);
+  if (!attCheck.ok) {
     return {
       ok: false,
       attestationPath: FORMAL_ATTESTATION_REL_PATH,
@@ -1060,13 +1177,17 @@ export async function loadBundledFormalVerificationStatus(
       verusTotalVerifiedItems: 0,
       verusTotalErrors: 0,
       plugins: [],
-      failures: [`Missing formal attestation manifest: ${FORMAL_ATTESTATION_REL_PATH}`],
+      failures: [
+        attCheck.reason === "missing"
+          ? `Missing formal attestation manifest: ${FORMAL_ATTESTATION_REL_PATH}`
+          : `Unsafe formal attestation manifest (${FORMAL_ATTESTATION_REL_PATH}): ${attCheck.reason}`,
+      ],
     };
   }
 
   let parsedRaw: unknown;
   try {
-    parsedRaw = JSON.parse(await readFile(attAbs, "utf8")) as unknown;
+    parsedRaw = JSON.parse(await readFile(attCheck.absPath, "utf8")) as unknown;
   } catch (err) {
     return {
       ok: false,
@@ -1116,33 +1237,64 @@ export async function loadBundledFormalVerificationStatus(
     failures.push(`Verus reported ${att.verus.totalErrors} proof error(s).`);
   }
 
+  const seenSpecIds = new Set<string>();
   for (const spec of att.quint.specs) {
-    const abs = join(root, spec.file);
-    if (!existsSync(abs)) {
-      failures.push(`Missing Quint spec on disk: ${spec.file}`);
+    if (seenSpecIds.has(spec.id)) {
+      failures.push(`Duplicate Quint spec entry: ${spec.id}`);
       continue;
     }
-    const actual = computeSha256Hex(await readFile(abs));
+    seenSpecIds.add(spec.id);
+    if (spec.violations !== 0) {
+      failures.push(`Quint spec ${spec.id} reported ${spec.violations} violation(s).`);
+    }
+    const specFile = await resolveContainedRepoFile(rootReal, spec.file);
+    if (!specFile.ok) {
+      failures.push(
+        specFile.reason === "missing"
+          ? `Missing Quint spec on disk: ${spec.file}`
+          : `Unsafe Quint spec path (${spec.file}): ${specFile.reason}`,
+      );
+      continue;
+    }
+    const actual = computeSha256Hex(await readFile(specFile.absPath));
     if (!constantTimeSha256Equal(actual, spec.specSha256)) {
       failures.push(`Quint spec SHA-256 drift on ${spec.file}`);
     }
   }
+  for (const expectedSpecId of EXPECTED_FORMAL_QUINT_SPEC_IDS) {
+    if (!seenSpecIds.has(expectedSpecId)) {
+      failures.push(`Missing required Quint spec attestation: ${expectedSpecId}`);
+    }
+  }
 
+  const seenPluginIds = new Set<string>();
   const plugins: PluginFormalVerificationBadge[] = [];
   for (const p of att.plugins) {
     const pluginFailures: string[] = [];
+    if (!SAFE_FORMAL_PLUGIN_ID_RE.test(p.pluginId)) {
+      pluginFailures.push(`Invalid pluginId slug (${p.pluginId})`);
+    } else if (seenPluginIds.has(p.pluginId)) {
+      pluginFailures.push(`Duplicate pluginId attestation (${p.pluginId})`);
+    } else {
+      seenPluginIds.add(p.pluginId);
+    }
+
     const checks: Array<[string, string, string]> = [
       ["policy_core.rs", p.policyCoreRelPath, p.formalProof.proofArtifactSha256],
       ["plugin.wasm", p.wasmRelPath, p.wasmSha256],
       ["manifest.json", p.manifestRelPath, p.manifestSha256],
     ];
     for (const [label, rel, expected] of checks) {
-      const abs = join(root, rel);
-      if (!existsSync(abs)) {
-        pluginFailures.push(`Missing ${label} (${rel})`);
+      const checked = await resolveContainedRepoFile(rootReal, rel);
+      if (!checked.ok) {
+        pluginFailures.push(
+          checked.reason === "missing"
+            ? `Missing ${label} (${rel})`
+            : `Unsafe ${label} path (${rel}): ${checked.reason}`,
+        );
         continue;
       }
-      const actual = computeSha256Hex(await readFile(abs));
+      const actual = computeSha256Hex(await readFile(checked.absPath));
       if (!constantTimeSha256Equal(actual, expected)) {
         pluginFailures.push(`${label} SHA-256 mismatch`);
       }
@@ -1168,8 +1320,10 @@ export async function loadBundledFormalVerificationStatus(
       pluginFailures.push("Proof commitment SHA-256 mismatch");
     }
 
-    const bundledSigPath = join(root, "plugins", p.pluginId, "manifest.sig");
-    const ed25519SignedBundledPlugin = existsSync(bundledSigPath);
+    const bundledSigCheck = SAFE_FORMAL_PLUGIN_ID_RE.test(p.pluginId)
+      ? await resolveContainedRepoFile(rootReal, `plugins/${p.pluginId}/manifest.sig`)
+      : ({ ok: false, reason: "invalid pluginId" } as const);
+    const ed25519SignedBundledPlugin = bundledSigCheck.ok;
 
     if (pluginFailures.length > 0) {
       failures.push(`${p.pluginId}: ${pluginFailures.join("; ")}`);
@@ -1204,8 +1358,17 @@ export async function loadBundledFormalVerificationStatus(
     });
   }
 
+  for (const expectedPluginId of EXPECTED_FORMAL_PLUGIN_IDS) {
+    if (!seenPluginIds.has(expectedPluginId)) {
+      failures.push(`Missing required wasm-plugins-v2 formal attestation: ${expectedPluginId}`);
+    }
+  }
+
   return {
-    ok: failures.length === 0 && plugins.length > 0,
+    ok:
+      failures.length === 0 &&
+      plugins.length === EXPECTED_FORMAL_PLUGIN_IDS.length &&
+      seenPluginIds.size === EXPECTED_FORMAL_PLUGIN_IDS.length,
     attestationPath: FORMAL_ATTESTATION_REL_PATH,
     scope: att.scope,
     z3PolicySeamPresent,
