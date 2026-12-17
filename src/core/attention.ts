@@ -1,4 +1,17 @@
 import {
+  CONTINUITY_ENDPOINTS,
+  FourDeviceLeaseLedger,
+  type ActiveEndpointResolution,
+  type ContinuityEndpoint,
+  type EndpointNotificationPayload,
+  type EndpointPresenceHeartbeat,
+  type FourDeviceContinuitySnapshot,
+  type IssueNotificationLeaseResult,
+  type NotificationDismissalEvent,
+  type NotificationLease,
+  type NotificationLeaseEvent,
+} from "./continuity.ts";
+import {
   buildEpistemicDecisionRecord,
   DEFAULT_EFE_POLICY_SCORER,
   type ContextualInterruptionPolicyEvaluator,
@@ -9,6 +22,20 @@ import {
 import { desktopIdle, type DesktopIdle } from "./idleCheck.ts";
 import type { OsContextEventBus, OsContextSnapshot } from "./osEventBus.ts";
 import type { PlatformAdapter, PlatformAudioStream } from "./platform/adapter.ts";
+
+export {
+  CONTINUITY_ENDPOINTS,
+  FourDeviceLeaseLedger,
+  type ActiveEndpointResolution,
+  type ContinuityEndpoint,
+  type EndpointNotificationPayload,
+  type EndpointPresenceHeartbeat,
+  type FourDeviceContinuitySnapshot,
+  type IssueNotificationLeaseResult,
+  type NotificationDismissalEvent,
+  type NotificationLease,
+  type NotificationLeaseEvent,
+};
 
 /**
  * Cross-Device Attention & Interruption Arbiter (Tier 10 §6.2).
@@ -151,6 +178,14 @@ export interface AttentionRouteDecision {
   item: AttentionItem;
   /** H3 Seam 2: Unified `EpistemicDecisionRecord` scored strictly inside Focus/Game/Budget bounds. */
   epistemicDecision?: EpistemicDecisionRecord;
+  /** Phase v6.3: Single exclusive target endpoint selected across desktop/phone/watch/room_voice_pe. */
+  targetEndpoint?: ContinuityEndpoint;
+  /** Phase v6.3: Exclusive notification delivery lease when routed via `routeWithLease()`. */
+  lease?: NotificationLease | null;
+  /** Phase v6.3: Redacted/minimal endpoint delivery payload when a fresh lease was issued. */
+  leasePayload?: EndpointNotificationPayload | null;
+  /** True when the alert was already leased/dismissed and suppressed as a duplicate (`0` duplicate alerts). */
+  duplicateSuppressed?: boolean;
 }
 
 export interface CategorySuppressionState {
@@ -461,6 +496,12 @@ export interface AttentionArbiterOptions {
    * `"v4_heuristic_fallback"` unless promoted over the v4 heuristic on held-out owner logs.
    */
   interruptionController?: ContextualInterruptionPolicyEvaluator;
+  /** Phase v6.3: Optional shared 4-endpoint (`desktop`/`phone`/`watch`/`room_voice_pe`) notification lease ledger. */
+  leaseLedger?: FourDeviceLeaseLedger;
+  /** Phase v6.3: Presence heartbeat staleness TTL (ms) when creating an internal lease ledger. */
+  presenceStalenessTtlMs?: number;
+  /** Phase v6.3: Exclusive notification delivery lease TTL (ms) when creating an internal lease ledger. */
+  notificationLeaseTtlMs?: number;
 }
 
 interface CategoryRecord {
@@ -559,6 +600,7 @@ export class AttentionArbiter {
   private heldDepth = 0;
   private focusFlushTimer: NodeJS.Timeout | null = null;
   private busUnsubscribe: (() => void) | null = null;
+  private leaseLedger: FourDeviceLeaseLedger;
 
   constructor(options: AttentionArbiterOptions = {}) {
     this.maxDigest = Math.max(1, options.maxDigest ?? MAX_DIGEST_ITEMS);
@@ -597,6 +639,158 @@ export class AttentionArbiter {
     this.onInterruptionRouted = options.onInterruptionRouted;
     this.onCategoryReaction = options.onCategoryReaction;
     this.interruptionController = options.interruptionController ?? null;
+    this.leaseLedger =
+      options.leaseLedger ??
+      new FourDeviceLeaseLedger({
+        now: () => this.now().getTime(),
+        ...(options.presenceStalenessTtlMs !== undefined
+          ? { stalenessTtlMs: options.presenceStalenessTtlMs }
+          : {}),
+        ...(options.notificationLeaseTtlMs !== undefined
+          ? { leaseTtlMs: options.notificationLeaseTtlMs }
+          : {}),
+      });
+  }
+
+  /** Returns the active 4-device notification lease ledger attached to this arbiter. */
+  getLeaseLedger(): FourDeviceLeaseLedger {
+    return this.leaseLedger;
+  }
+
+  /** Attaches a shared `FourDeviceLeaseLedger` (e.g. shared across Daemon, Station, and Settings). */
+  setLeaseLedger(ledger: FourDeviceLeaseLedger): void {
+    this.leaseLedger = ledger;
+  }
+
+  /** Records a 4-endpoint presence heartbeat (`desktop`/`phone`/`watch`/`room_voice_pe`). */
+  recordEndpointPresence(
+    heartbeat: Omit<EndpointPresenceHeartbeat, "lastSeenMs"> & { lastSeenMs?: number },
+  ): ActiveEndpointResolution {
+    return this.leaseLedger.recordPresence(heartbeat);
+  }
+
+  /** Resolves the single highest-priority fresh endpoint across all 4 devices. */
+  resolveTargetEndpoint(nowMs = this.now().getTime()): ActiveEndpointResolution {
+    return this.leaseLedger.resolveActiveEndpoint(nowMs);
+  }
+
+  /** Returns the current 4-device presence, active lease, and dismissal snapshot. */
+  getContinuitySnapshot(nowMs = this.now().getTime()): FourDeviceContinuitySnapshot {
+    return this.leaseLedger.snapshot(nowMs);
+  }
+
+  /** Subscribes to real-time 4-device lease issuance, revocation, presence, and dismissal events. */
+  subscribeLeaseEvents(listener: (event: NotificationLeaseEvent) => void): () => void {
+    return this.leaseLedger.subscribe(listener);
+  }
+
+  /** Dismisses `notificationId` from `byEndpoint` and broadcasts instant revocation to the other 3 endpoints. */
+  dismissNotification(
+    notificationId: string,
+    byEndpoint: ContinuityEndpoint,
+    options?: { category?: string; nowMs?: number },
+  ): NotificationDismissalEvent {
+    const nowMs = options?.nowMs ?? this.now().getTime();
+    if (options?.category) {
+      this.recordCategoryDismissal(options.category, nowMs);
+    }
+    return this.leaseLedger.dismissNotification(notificationId, byEndpoint, nowMs);
+  }
+
+  /** Desktop `powerMonitor` suspend hook: yields desktop presence & revokes/hands off non-private desktop leases cleanly. */
+  onDesktopSuspend(options?: {
+    nowMs?: number;
+    reason?: string;
+    handoffActiveDesktopLeases?: boolean;
+  }): {
+    activeEndpoint: ContinuityEndpoint;
+    revokedDesktopLeaseIds: string[];
+    handedOffLeases: NotificationLease[];
+    epoch: number;
+  } {
+    return this.leaseLedger.onDesktopSuspend({
+      nowMs: options?.nowMs ?? this.now().getTime(),
+      ...(options?.reason ? { reason: options.reason } : {}),
+      ...(options?.handoffActiveDesktopLeases !== undefined
+        ? { handoffActiveDesktopLeases: options.handoffActiveDesktopLeases }
+        : {}),
+    });
+  }
+
+  /** Desktop `powerMonitor` resume hook: reclaims desktop presence cleanly with zero duplicate alerts. */
+  onDesktopResume(options?: { nowMs?: number }): {
+    activeEndpoint: ContinuityEndpoint;
+    epoch: number;
+  } {
+    return this.leaseLedger.onDesktopResume({
+      nowMs: options?.nowMs ?? this.now().getTime(),
+    });
+  }
+
+  /**
+   * Routes an outbound alert through existing focus/gaming/budget/EFE arbitration AND issues
+   * a single exclusive 4-device delivery lease (`desktop` / `phone` / `watch` / `room_voice_pe`)
+   * with fail-closed `evaluateHandoffPrivacy()` and non-prose Watch/Room redaction.
+   */
+  routeWithLease(
+    item: AttentionItem,
+    signals: AttentionSignals,
+    options?: {
+      privacy?: Record<string, unknown>;
+      leaseTtlMs?: number;
+      /** When true, skips writing a fresh desktop heartbeat from `signals` (useful when caller manages heartbeats directly). */
+      skipDesktopSignalSync?: boolean;
+    },
+  ): AttentionRouteDecision {
+    const nowMs = this.now().getTime();
+    if (options?.skipDesktopSignalSync !== true) {
+      this.leaseLedger.recordPresence({
+        endpoint: "desktop",
+        active: !signals.screenLocked && signals.idleSeconds < AWAY_IDLE_SECONDS,
+        screenLocked: signals.screenLocked,
+        idleSeconds: signals.idleSeconds,
+        lastSeenMs: nowMs,
+      });
+    }
+
+    const baseDecision = this.route(item, signals);
+    const shouldDeliverNow =
+      baseDecision.action === "deliver_desktop" ||
+      baseDecision.action === "overlay_non_intrusive" ||
+      baseDecision.action === "route_mobile";
+
+    if (!shouldDeliverNow) {
+      return {
+        ...baseDecision,
+        targetEndpoint: this.leaseLedger.resolveActiveEndpoint(nowMs).endpoint,
+        lease: null,
+        leasePayload: null,
+        duplicateSuppressed: false,
+      };
+    }
+
+    const issued: IssueNotificationLeaseResult = this.leaseLedger.issueLease({
+      notificationId: item.id,
+      category: item.category ?? item.kind,
+      urgency: item.urgency,
+      title: item.plain ?? item.text,
+      body: item.text,
+      ...(options?.privacy ? { privacy: options.privacy } : {}),
+      ...(options?.leaseTtlMs !== undefined ? { leaseTtlMs: options.leaseTtlMs } : {}),
+      nowMs,
+    });
+
+    return {
+      ...baseDecision,
+      notifyMobile:
+        issued.delivered &&
+        issued.lease !== null &&
+        issued.lease.targetEndpoint !== "desktop",
+      targetEndpoint: issued.lease?.targetEndpoint ?? "desktop",
+      lease: issued.lease,
+      leasePayload: issued.payload,
+      duplicateSuppressed: issued.duplicate || issued.dismissed,
+    };
   }
 
   /** Attaches or updates the Phase v5.3 `ProactiveInterruptionController` (strictly inside outer bounds). */

@@ -161,6 +161,7 @@ import type {
 } from "../shared/v6MountedIpc.ts";
 import type { OnboardingShippingBridge } from "../shared/v61OnboardingShippingIpc.ts";
 import type { ComputeAudioBridge } from "../shared/v62ComputeAudioIpc.ts";
+import type { ContinuityReachyBridge } from "../shared/v63ContinuityReachyIpc.ts";
 import type {
   Dreaming3CompartmentsBridge,
   PluginsFormalVerificationBridge,
@@ -1207,6 +1208,52 @@ const bridge: SettingsBridge = {
     status: () =>
       ipcRenderer.invoke("settings:plugins-formal-status") as ReturnType<
         PluginsFormalVerificationBridge["status"]
+      >,
+  },
+  continuityReachy: {
+    status: () =>
+      ipcRenderer.invoke("settings:continuity-reachy-status") as ReturnType<
+        ContinuityReachyBridge["status"]
+      >,
+    recordPresence: (req) =>
+      ipcRenderer.invoke("settings:continuity-record-presence", req) as ReturnType<
+        ContinuityReachyBridge["recordPresence"]
+      >,
+    dispatchTestAlert: (req) =>
+      ipcRenderer.invoke("settings:continuity-dispatch-test-alert", req ?? {}) as ReturnType<
+        ContinuityReachyBridge["dispatchTestAlert"]
+      >,
+    dismissNotification: (req) =>
+      ipcRenderer.invoke("settings:continuity-dismiss-notification", req) as ReturnType<
+        ContinuityReachyBridge["dismissNotification"]
+      >,
+    reachyConnect: (req) =>
+      ipcRenderer.invoke("settings:reachy-connect", req) as ReturnType<
+        ContinuityReachyBridge["reachyConnect"]
+      >,
+    reachyDisconnect: () =>
+      ipcRenderer.invoke("settings:reachy-disconnect") as ReturnType<
+        ContinuityReachyBridge["reachyDisconnect"]
+      >,
+    reachySetPose: (req) =>
+      ipcRenderer.invoke("settings:reachy-set-pose", req) as ReturnType<
+        ContinuityReachyBridge["reachySetPose"]
+      >,
+    reachySetGazeFollow: (req) =>
+      ipcRenderer.invoke("settings:reachy-set-gaze-follow", req) as ReturnType<
+        ContinuityReachyBridge["reachySetGazeFollow"]
+      >,
+    reachySetLimits: (req) =>
+      ipcRenderer.invoke("settings:reachy-set-limits", req) as ReturnType<
+        ContinuityReachyBridge["reachySetLimits"]
+      >,
+    reachyResetSafetyLatch: (req) =>
+      ipcRenderer.invoke("settings:reachy-reset-safety-latch", req) as ReturnType<
+        ContinuityReachyBridge["reachyResetSafetyLatch"]
+      >,
+    reachyEstop: (reason) =>
+      ipcRenderer.invoke("settings:reachy-estop", reason ?? "") as ReturnType<
+        ContinuityReachyBridge["reachyEstop"]
       >,
   },
   householdRooms: {

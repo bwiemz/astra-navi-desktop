@@ -1,6 +1,7 @@
 package app.astranavi.station;
 
 import android.Manifest;
+import android.app.KeyguardManager;
 import android.app.job.JobInfo;
 import android.app.job.JobParameters;
 import android.app.job.JobScheduler;
@@ -310,6 +311,14 @@ public final class PresenceMonitorService extends JobService {
                 CompanionStateStore.refreshOfflineCache(context);
                 AstraStatusWidgetProvider.refreshAll(context);
                 VoiceWidgetProvider.refreshAll(context);
+                postContinuityPresenceHeartbeat(
+                        context,
+                        address,
+                        fingerprint,
+                        token,
+                        "home".equals(acceptedState),
+                        isDeviceUnlocked(context),
+                        deviceName);
                 Log.i(
                         TAG,
                         "Presence reported: state="
@@ -491,6 +500,56 @@ public final class PresenceMonitorService extends JobService {
             return sb.toString();
         } catch (Exception err) {
             return "";
+        }
+    }
+
+    private static boolean isDeviceUnlocked(Context context) {
+        try {
+            KeyguardManager km = context.getSystemService(KeyguardManager.class);
+            return km == null || !km.isKeyguardLocked();
+        } catch (RuntimeException ignored) {
+            return false;
+        }
+    }
+
+    private static void postContinuityPresenceHeartbeat(
+            Context context,
+            String address,
+            String fingerprint,
+            String token,
+            boolean active,
+            boolean unlocked,
+            String deviceName) {
+        if (context == null || address == null || fingerprint == null || token == null || token.isEmpty()) {
+            return;
+        }
+        HttpsURLConnection conn = null;
+        try {
+            byte[] payload =
+                    new JSONObject()
+                            .put("endpoint", "phone")
+                            .put("active", active)
+                            .put("unlocked", unlocked)
+                            .put("deviceName", deviceName)
+                            .toString()
+                            .getBytes(StandardCharsets.UTF_8);
+            conn = PinnedTls.openPinned(address, fingerprint, "/api/continuity/presence");
+            conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
+            conn.setReadTimeout(READ_TIMEOUT_MS);
+            conn.setRequestMethod("POST");
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Authorization", "Bearer " + token);
+            conn.setRequestProperty("Content-Type", "application/json");
+            conn.setRequestProperty("Accept", "application/json");
+            conn.setFixedLengthStreamingMode(payload.length);
+            try (OutputStream out = conn.getOutputStream()) {
+                out.write(payload);
+            }
+            conn.getResponseCode();
+        } catch (Exception ignored) {
+            // Best-effort 4-device lease heartbeat; never fails Home/Away presence job.
+        } finally {
+            if (conn != null) conn.disconnect();
         }
     }
 

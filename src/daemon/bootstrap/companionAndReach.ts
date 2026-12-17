@@ -256,9 +256,13 @@ export async function initializeCompanionAndReach(
 
   const semanticResolver = new SemanticResolver();
 
-  // One ticket book: a ticket the desktop leaves on sleep is the one a phone claims at the
-  // Station, and one a phone leaves is the one `continuity.claim` finds.
-  const continuity = new SessionContinuityManager({ enabled: true });
+  // One ticket book & shared 4-device lease ledger: tickets, presence heartbeats, and
+  // cross-device dismissals stay unified across AttentionArbiter, Station, and continuity.* RPCs.
+  const sharedLedger = deps.getAttentionArbiter()?.getLeaseLedger();
+  const continuity = new SessionContinuityManager({
+    enabled: true,
+    ...(sharedLedger ? { leaseLedger: sharedLedger } : {}),
+  });
   const handoffContinuity = new HandoffContinuityManager({
     continuity,
     getPinnedMission: () => deps.getBoard()?.pinnedView() ?? null,

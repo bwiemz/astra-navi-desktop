@@ -468,14 +468,22 @@ export const USER_FACING_REGISTRY: readonly UserFacingWiringEntry[] = [
   },
   {
     id: "reachyMini",
-    status: "planned_v6_4",
+    status: "mounted",
     coreModule: "src/core/reachyMiniAdapter.ts",
     daemonOrMainModule: "src/daemon/handlers/reachyMiniHandlers.ts",
-    preloadModule: null,
-    preloadChannel: null,
-    preloadSymbol: null,
-    uiOrCliOrMobileSurface: null,
-    notes: "Pending v6.4: connect live Reachy Mini hardware transport and mount embodiment hardware controls.",
+    mainIpcModule: "src/main/settingsHandlers/continuityReachyIpc.ts",
+    preloadModule: "src/preload/settings.ts",
+    preloadChannel: "settings:continuity-reachy-status",
+    mainChannelConst: "CONTINUITY_REACHY_IPC_CHANNELS.status",
+    preloadSymbol: "continuityReachy",
+    uiOrCliOrMobileSurface: "src/renderer/src/settings/reachyEmbodimentController.ts",
+    domAnchors: [
+      "continuity-4device-root",
+      "reachy-embodiment-root",
+      "reachy-estop-btn",
+      "reachy-gaze-follow-toggle",
+    ],
+    notes: "Mounted v6.3 Track 2: Reachy Mini 9-DoF embodiment (offline_sim/usb_serial/pinned_mtls_lan, fail-safe Physical E-Stop even while vault is locked, torque/pose clamps, gaze-follow) + 4-Device Continuity Lease Ledger -> reachyMiniHandlers + continuityReachyIpc -> preload continuityReachy -> Settings Devices & Embodiment panel.",
   },
   {
     id: "a2aFleet",
@@ -622,6 +630,7 @@ function loadRendererDomCorpus(): string {
     "src/renderer/src/settingsPanels/pluginsFormalBadgePanel.ts",
     "src/renderer/src/settingsPanels/dreamingCompartmentsPanel.ts",
     "src/renderer/src/settingsPanels/householdRoomsPanel.ts",
+    "src/renderer/src/settingsPanels/reachyEmbodimentPanel.ts",
   ];
   return files
     .map((rel) => join(ROOT, rel))
@@ -659,8 +668,8 @@ describe("Roadmap v6 Runtime Wiring Contract & No-Vaporware CI Gate", () => {
 
     const mounted = USER_FACING_REGISTRY.filter((e) => e.status === "mounted");
     const planned = USER_FACING_REGISTRY.filter((e) => e.status !== "mounted");
-    expect(mounted.length).toBeGreaterThanOrEqual(26);
-    expect(planned.length).toBeGreaterThanOrEqual(2);
+    expect(mounted.length).toBeGreaterThanOrEqual(27);
+    expect(planned.length).toBeGreaterThanOrEqual(1);
 
     for (const requiredPlanned of [
       "betaTelemetryIpc",

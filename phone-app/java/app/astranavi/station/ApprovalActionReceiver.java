@@ -39,11 +39,14 @@ import org.json.JSONObject;
 public final class ApprovalActionReceiver extends BroadcastReceiver {
     private static final String TAG = "AstraApproval";
     static final String ACTION_RESPOND = "app.astranavi.station.APPROVAL_RESPOND";
+    static final String ACTION_DISMISS_SYNC = "app.astranavi.station.CONTINUITY_DISMISS";
     static final String EXTRA_APPROVAL_ID = "approval_id";
     static final String EXTRA_PROPOSAL_ID = "proposal_id";
     static final String EXTRA_IS_RECOVERY = "is_recovery";
     static final String EXTRA_ALLOW = "allow";
     static final String EXTRA_NOTIFY_ID = "notify_id";
+    static final String EXTRA_APPROVAL_TOKEN_JSON = "approval_token_json";
+    static final String EXTRA_DISMISS_NOTIFICATION_ID = "dismiss_notification_id";
     static final String EXTRA_STEP_UP_NONCE = "step_up_nonce";
     static final String KEY_PENDING_STEP_UP_NONCE = "pending_step_up_nonce";
     static final String KEY_PENDING_STEP_UP_APPROVAL_ID = "pending_step_up_approval_id";
@@ -59,7 +62,13 @@ public final class ApprovalActionReceiver extends BroadcastReceiver {
 
     @Override
     public void onReceive(Context context, Intent intent) {
-        if (intent == null || !ACTION_RESPOND.equals(intent.getAction())) return;
+        if (intent == null) return;
+        final String action = intent.getAction();
+        if (ACTION_DISMISS_SYNC.equals(action)) {
+            handleContinuityDismissSync(context, intent);
+            return;
+        }
+        if (!ACTION_RESPOND.equals(action)) return;
         final String proposalIdExtra = intent.getStringExtra(EXTRA_PROPOSAL_ID);
         final boolean isRecovery =
                 intent.getBooleanExtra(EXTRA_IS_RECOVERY, false)
@@ -79,6 +88,7 @@ public final class ApprovalActionReceiver extends BroadcastReceiver {
         if (!intent.hasExtra(EXTRA_ALLOW)) return;
         final boolean allow = intent.getBooleanExtra(EXTRA_ALLOW, false);
         final int notifyId = intent.getIntExtra(EXTRA_NOTIFY_ID, 0);
+        final String approvalTokenRaw = intent.getStringExtra(EXTRA_APPROVAL_TOKEN_JSON);
 
         final NotificationManager nm = context.getSystemService(NotificationManager.class);
         final SharedPreferences prefs =
@@ -97,8 +107,11 @@ public final class ApprovalActionReceiver extends BroadcastReceiver {
                         () -> {
                             HttpsURLConnection conn = null;
                             try {
+                                JSONObject parsedApprovalToken = parseApprovalTokenObject(approvalTokenRaw);
                                 if (isRecovery) {
                                     conn = PinnedTls.openPinned(address, fingerprint, "/api/mission/inbox/act");
+                                } else if (parsedApprovalToken != null) {
+                                    conn = PinnedTls.openPinned(address, fingerprint, "/api/continuity/approve");
                                 } else {
                                     conn = PinnedTls.openPinned(address, fingerprint, "/approve");
                                 }
@@ -111,7 +124,7 @@ public final class ApprovalActionReceiver extends BroadcastReceiver {
                                 }
                                 conn.setRequestProperty("Content-Type", "application/json");
                                 conn.setRequestProperty("Accept", "application/json");
-                                // The signed-in session above is what the PC checks.
+                                // Signed-in session + optional cryptographic CrossDeviceApprovalToken.
                                 JSONObject bodyJson =
                                         isRecovery
                                                 ? new JSONObject()
@@ -121,6 +134,11 @@ public final class ApprovalActionReceiver extends BroadcastReceiver {
                                                 : new JSONObject()
                                                         .put("id", targetId)
                                                         .put("allow", allow);
+                                if (!isRecovery && parsedApprovalToken != null) {
+                                    bodyJson.put("approvalId", targetId);
+                                    bodyJson.put("endpoint", "phone");
+                                    bodyJson.put("approvalToken", parsedApprovalToken);
+                                }
                                 byte[] payload =
                                         bodyJson.toString().getBytes(StandardCharsets.UTF_8);
                                 conn.setFixedLengthStreamingMode(payload.length);
@@ -165,8 +183,10 @@ public final class ApprovalActionReceiver extends BroadcastReceiver {
                                             context, prefs, nm, targetId, isRecovery, allow, notifyId);
                                 } else if (status == 403) {
                                     String errCode = parseJsonString(respBody, "error");
+                                    String structuredCode = parseJsonString(respBody, "code");
                                     String reason = parseJsonString(respBody, "reason");
-                                    if ("pc-only-approval".equals(errCode)) {
+                                    if ("pc-only-approval".equals(errCode)
+                                            || "PC_ONLY_ACTION_REJECTED".equals(structuredCode)) {
                                         Log.w(
                                                 TAG,
                                                 "PC-only approval blocked remotely id="
@@ -336,6 +356,70 @@ public final class ApprovalActionReceiver extends BroadcastReceiver {
             return sb.toString();
         } catch (Exception ignored) {
             return "";
+        }
+    }
+
+    private void handleContinuityDismissSync(Context context, Intent intent) {
+        final String rawId = intent.getStringExtra(EXTRA_DISMISS_NOTIFICATION_ID);
+        final String notifId = rawId == null ? "" : rawId.trim();
+        final int localNotifyId = intent.getIntExtra(EXTRA_NOTIFY_ID, 0);
+        final NotificationManager nm = context.getSystemService(NotificationManager.class);
+        if (nm != null && localNotifyId != 0) {
+            nm.cancel(localNotifyId);
+        }
+        if (notifId.isEmpty() || !PROPOSAL_ID.matcher(notifId).matches()) return;
+        final SharedPreferences prefs =
+                context.getSharedPreferences(MainActivity.PREFS, Context.MODE_PRIVATE);
+        final String address = prefs.getString(MainActivity.KEY_ADDRESS, null);
+        final String fingerprint = prefs.getString(MainActivity.KEY_FINGERPRINT, null);
+        final String token = TokenVault.getToken(prefs, MainActivity.KEY_ALERT_TOKEN);
+        if (address == null || fingerprint == null || token == null || token.isEmpty()) return;
+
+        final PendingResult pending = goAsync();
+        Thread worker =
+                new Thread(
+                        () -> {
+                            HttpsURLConnection conn = null;
+                            try {
+                                byte[] payload =
+                                        new JSONObject()
+                                                .put("notificationId", notifId)
+                                                .put("byEndpoint", "phone")
+                                                .toString()
+                                                .getBytes(StandardCharsets.UTF_8);
+                                conn = PinnedTls.openPinned(address, fingerprint, "/api/continuity/dismiss");
+                                conn.setRequestMethod("POST");
+                                conn.setDoOutput(true);
+                                conn.setRequestProperty("Authorization", "Bearer " + token);
+                                conn.setRequestProperty("Content-Type", "application/json");
+                                conn.setRequestProperty("Accept", "application/json");
+                                conn.setFixedLengthStreamingMode(payload.length);
+                                try (OutputStream out = conn.getOutputStream()) {
+                                    out.write(payload);
+                                }
+                                conn.getResponseCode();
+                            } catch (Exception ignored) {
+                                // Best-effort dismissal sync when offline.
+                            } finally {
+                                if (conn != null) conn.disconnect();
+                                pending.finish();
+                            }
+                        },
+                        "astra-continuity-dismiss");
+        worker.start();
+    }
+
+    private static JSONObject parseApprovalTokenObject(String rawJson) {
+        if (rawJson == null || rawJson.trim().isEmpty()) return null;
+        try {
+            JSONObject obj = new JSONObject(rawJson.trim());
+            if (obj.optString("tokenId", "").trim().isEmpty()
+                    || obj.optString("signature", "").trim().isEmpty()) {
+                return null;
+            }
+            return obj;
+        } catch (Exception ignored) {
+            return null;
         }
     }
 

@@ -23,6 +23,8 @@ final class WatchStateStore {
     static final String KEY_LAST_PROTOLAYOUT_JSON = "last_protolayout_json";
     static final String KEY_LAST_COMPLICATION_JSON = "last_complication_json";
     static final String KEY_AMBIENT_STATE_JSON = "ambient_state_json";
+    static final String KEY_ACTIVE_ROOM = "watch_active_room";
+    static final String KEY_ACTIVE_ENDPOINT = "watch_active_endpoint";
 
     static final String ACTION_RECOVERY = "recovery";
     static final String ACTION_HANDOFF = "handoff";
@@ -40,6 +42,7 @@ final class WatchStateStore {
         final boolean online;
         final boolean pcOnly;
         final WatchFaceRenderer.Expression expression;
+        final String activeRoomId;
 
         TileGlance(
                 String quickGlanceStatus,
@@ -51,6 +54,30 @@ final class WatchStateStore {
                 boolean online,
                 boolean pcOnly,
                 WatchFaceRenderer.Expression expression) {
+            this(
+                    quickGlanceStatus,
+                    tileLabel,
+                    tileSubtitle,
+                    tileAction,
+                    urgent,
+                    pendingCount,
+                    online,
+                    pcOnly,
+                    expression,
+                    "");
+        }
+
+        TileGlance(
+                String quickGlanceStatus,
+                String tileLabel,
+                String tileSubtitle,
+                String tileAction,
+                boolean urgent,
+                int pendingCount,
+                boolean online,
+                boolean pcOnly,
+                WatchFaceRenderer.Expression expression,
+                String activeRoomId) {
             this.quickGlanceStatus = quickGlanceStatus;
             this.tileLabel = tileLabel;
             this.tileSubtitle = tileSubtitle;
@@ -60,6 +87,7 @@ final class WatchStateStore {
             this.online = online;
             this.pcOnly = pcOnly;
             this.expression = expression;
+            this.activeRoomId = activeRoomId == null ? "" : activeRoomId;
         }
     }
 
@@ -200,6 +228,20 @@ final class WatchStateStore {
                     WatchFaceRenderer.Expression.FOCUSED_MISSION);
         }
 
+        if (state.activeRoomId != null && !state.activeRoomId.isEmpty()) {
+            return new TileGlance(
+                    "Room: " + state.activeRoomId,
+                    "Astra Station",
+                    state.activeRoomId,
+                    ACTION_PTT,
+                    false,
+                    0,
+                    true,
+                    false,
+                    WatchFaceRenderer.Expression.HAPPY_CALM,
+                    state.activeRoomId);
+        }
+
         return new TileGlance(
                 "Ready",
                 "Astra Station",
@@ -209,7 +251,8 @@ final class WatchStateStore {
                 0,
                 true,
                 false,
-                WatchFaceRenderer.Expression.HAPPY_CALM);
+                WatchFaceRenderer.Expression.HAPPY_CALM,
+                "");
     }
 
     static TileGlance saveGlance(
@@ -235,6 +278,10 @@ final class WatchStateStore {
                 .putBoolean(KEY_CACHED_ONLINE, glance.online)
                 .putBoolean(KEY_CACHED_RECOVERY_PC_ONLY, recPcOnly)
                 .putBoolean(KEY_CACHED_APPROVAL_PC_ONLY, appPcOnly)
+                .putString(KEY_ACTIVE_ROOM, state == null ? "" : nonNull(state.activeRoomId, ""))
+                .putString(
+                        KEY_ACTIVE_ENDPOINT,
+                        state == null ? "desktop" : nonNull(state.activeEndpoint, "desktop"))
                 .apply();
         WatchQuickTileService.requestRefresh(context);
         return glance;
@@ -264,6 +311,7 @@ final class WatchStateStore {
                         || p.getBoolean(KEY_CACHED_APPROVAL_PC_ONLY, false);
         WatchFaceRenderer.Expression expr =
                 parseExpression(p.getString(KEY_GLANCE_EXPRESSION, "happy_calm"));
+        String activeRoomId = nonNull(p.getString(KEY_ACTIVE_ROOM, ""), "");
         return new TileGlance(
                 glanceStatus,
                 tileLabel,
@@ -273,7 +321,8 @@ final class WatchStateStore {
                 pending,
                 online,
                 pcOnly,
-                expr);
+                expr,
+                activeRoomId);
     }
 
     private static WatchFaceRenderer.Expression parseExpression(String raw) {

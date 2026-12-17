@@ -125,6 +125,8 @@ import { registerMemoryOsPrivacyIpc } from "./settingsHandlers/memoryOsPrivacyIp
 import { registerSmartHomeDreamingIpc } from "./settingsHandlers/smartHomeDreamingIpc.ts";
 import { registerOnboardingShippingIpc } from "./settingsHandlers/onboardingShippingIpc.ts";
 import { registerComputeAudioIpc } from "./settingsHandlers/computeAudioIpc.ts";
+import { registerContinuityReachyIpc } from "./settingsHandlers/continuityReachyIpc.ts";
+import type { ReachyMiniController } from "../daemon/handlers/reachyMiniHandlers.ts";
 import { registerHouseholdRoomsIpc } from "./settingsHandlers/householdRoomsIpc.ts";
 import { registerMissionRecoveryIpc } from "./settingsHandlers/missionRecoveryIpc.ts";
 import { registerProjectWatchIpc } from "./settingsHandlers/projectWatchIpc.ts";
@@ -371,6 +373,7 @@ export interface SettingsIpcDeps {
   contextPulse?(): SemanticContextPulse | null;
   guidedCoach?(): GuidedCoach | null;
   attentionArbiter?(): AttentionArbiter | null;
+  reachyMini?(): ReachyMiniController | null;
   isFullscreenGameActive?(): boolean;
   acousticClassifierStatus?(): Promise<AcousticClassifierStatusView> | AcousticClassifierStatusView;
   setAcousticClassifierEnabled?(enabled: boolean): Promise<AcousticClassifierStatusView>;
@@ -1797,6 +1800,16 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
     registerComputeAudioIpc({
       deps,
       assertSettingsWindow,
+    });
+
+    registerContinuityReachyIpc({
+      config,
+      assertSettingsWindow,
+      assertDataUnlocked,
+      attentionArbiter: deps.attentionArbiter,
+      reach: deps.reach,
+      reachyMini: deps.reachyMini,
+      attachedClient: deps.attachedClient,
     });
 
     registerHouseholdRoomsIpc({

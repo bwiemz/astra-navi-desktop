@@ -350,3 +350,108 @@ export async function refreshAttachedSnapshotsHelper(deps: {
   deps.sendPresence();
   deps.rebuildTrayMenu();
 }
+
+export interface PowerMonitorLike {
+  on(event: "suspend" | "resume" | "lock-screen" | "unlock-screen", listener: () => void): unknown;
+  removeListener?(
+    event: "suspend" | "resume" | "lock-screen" | "unlock-screen",
+    listener: () => void,
+  ): unknown;
+}
+
+export interface BindPowerMonitorContinuityHandoffDeps {
+  readonly powerMonitor: PowerMonitorLike;
+  readonly getDaemon: () => AstraDaemon | null;
+  readonly getAttachedClient: () => AttachedDaemonClient | null;
+  readonly isAttachedMode: () => boolean;
+  readonly onBeforeEvent?: () => void;
+  readonly onPowerSleepOrLock: (reason: string) => void;
+  readonly onPowerWakeOrUnlock: () => void;
+}
+
+export interface PowerMonitorContinuityDispatchers {
+  readonly onSuspend: () => void;
+  readonly onLockScreen: () => void;
+  readonly onResume: () => void;
+  readonly onUnlockScreen: () => void;
+}
+
+export function createPowerMonitorContinuityDispatchers(
+  deps: Omit<BindPowerMonitorContinuityHandoffDeps, "powerMonitor">,
+): PowerMonitorContinuityDispatchers {
+  const yieldDesktopLease = (reason: string): void => {
+    const arbiter = deps.getDaemon()?.getAttentionArbiter();
+    if (arbiter) {
+      arbiter.onDesktopSuspend({ reason, handoffActiveDesktopLeases: true });
+      return;
+    }
+    const attached = deps.getAttachedClient();
+    if (deps.isAttachedMode() && attached) {
+      void attached
+        .call("continuity.suspend", { reason, handoffActiveDesktopLeases: true })
+        .catch(() => undefined);
+    }
+  };
+
+  const reclaimDesktopLease = (): void => {
+    const arbiter = deps.getDaemon()?.getAttentionArbiter();
+    if (arbiter) {
+      arbiter.onDesktopResume();
+      return;
+    }
+    const attached = deps.getAttachedClient();
+    if (deps.isAttachedMode() && attached) {
+      void attached.call("continuity.resume", {}).catch(() => undefined);
+    }
+  };
+
+  return {
+    onSuspend: (): void => {
+      deps.onBeforeEvent?.();
+      yieldDesktopLease("system-suspend");
+      deps.onPowerSleepOrLock("system-suspend");
+    },
+    onLockScreen: (): void => {
+      deps.onBeforeEvent?.();
+      yieldDesktopLease("screen-locked");
+      deps.onPowerSleepOrLock("screen-locked");
+    },
+    onResume: (): void => {
+      deps.onBeforeEvent?.();
+      reclaimDesktopLease();
+      deps.onPowerWakeOrUnlock();
+    },
+    onUnlockScreen: (): void => {
+      deps.onBeforeEvent?.();
+      reclaimDesktopLease();
+      deps.onPowerWakeOrUnlock();
+    },
+  };
+}
+
+/**
+ * Binds Electron `powerMonitor` suspend/resume & lock/unlock events to the 4-device continuity
+ * lease ledger (`AttentionArbiter` / `FourDeviceLeaseLedger`) so desktop yields its active lease
+ * cleanly on `suspend` (handing off to unlocked Phone/Watch/Room) and reclaims cleanly on `resume`
+ * without duplicate alerts.
+ */
+export function bindPowerMonitorContinuityHandoff(
+  deps: BindPowerMonitorContinuityHandoffDeps,
+): { dispose(): void } {
+  const { onSuspend, onLockScreen, onResume, onUnlockScreen } =
+    createPowerMonitorContinuityDispatchers(deps);
+
+  deps.powerMonitor.on("suspend", onSuspend);
+  deps.powerMonitor.on("lock-screen", onLockScreen);
+  deps.powerMonitor.on("resume", onResume);
+  deps.powerMonitor.on("unlock-screen", onUnlockScreen);
+
+  return {
+    dispose(): void {
+      deps.powerMonitor.removeListener?.("suspend", onSuspend);
+      deps.powerMonitor.removeListener?.("lock-screen", onLockScreen);
+      deps.powerMonitor.removeListener?.("resume", onResume);
+      deps.powerMonitor.removeListener?.("unlock-screen", onUnlockScreen);
+    },
+  };
+}

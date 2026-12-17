@@ -86,6 +86,8 @@ final class WatchStationClient {
         final RecoveryCard pendingRecovery;
         final boolean dndActive;
         final int unreadNotifications;
+        final String activeRoomId;
+        final String activeEndpoint;
 
         CompanionState(
                 boolean online,
@@ -103,6 +105,44 @@ final class WatchStationClient {
                 RecoveryCard pendingRecovery,
                 boolean dndActive,
                 int unreadNotifications) {
+            this(
+                    online,
+                    mood,
+                    expression,
+                    status,
+                    activeMissionTitle,
+                    missionDoneSteps,
+                    missionTotalSteps,
+                    pendingApprovalsCount,
+                    approvalId,
+                    approvalTitle,
+                    approvalPcOnly,
+                    pendingRecoveryCount,
+                    pendingRecovery,
+                    dndActive,
+                    unreadNotifications,
+                    "",
+                    "desktop");
+        }
+
+        CompanionState(
+                boolean online,
+                String mood,
+                String expression,
+                String status,
+                String activeMissionTitle,
+                int missionDoneSteps,
+                int missionTotalSteps,
+                int pendingApprovalsCount,
+                String approvalId,
+                String approvalTitle,
+                boolean approvalPcOnly,
+                int pendingRecoveryCount,
+                RecoveryCard pendingRecovery,
+                boolean dndActive,
+                int unreadNotifications,
+                String activeRoomId,
+                String activeEndpoint) {
             this.online = online;
             this.mood = mood;
             this.expression = expression;
@@ -118,6 +158,8 @@ final class WatchStationClient {
             this.pendingRecovery = pendingRecovery;
             this.dndActive = dndActive;
             this.unreadNotifications = unreadNotifications;
+            this.activeRoomId = activeRoomId == null ? "" : activeRoomId;
+            this.activeEndpoint = activeEndpoint == null || activeEndpoint.isEmpty() ? "desktop" : activeEndpoint;
         }
 
         static CompanionState offline() {
@@ -325,6 +367,16 @@ final class WatchStationClient {
             }
             boolean dnd = json.optBoolean("dndActive", false);
             int unread = Math.max(0, json.optInt("unreadNotifications", 0));
+            String activeRoomId = "";
+            String activeEndpoint = "desktop";
+            JSONObject continuity = json.optJSONObject("continuity");
+            if (continuity != null) {
+                activeEndpoint = continuity.optString("activeEndpoint", "desktop").trim();
+                JSONObject activeRoom = continuity.optJSONObject("activeRoom");
+                if (activeRoom != null && activeRoom.optBoolean("fresh", true)) {
+                    activeRoomId = sanitizeSafeRoomLabel(activeRoom.optString("roomId", ""));
+                }
+            }
             CompanionState cs =
                     new CompanionState(
                             true,
@@ -341,7 +393,9 @@ final class WatchStationClient {
                             pendingRecoveryCount,
                             pendingRecovery,
                             dnd,
-                            unread);
+                            unread,
+                            activeRoomId,
+                            activeEndpoint);
             p.edit()
                     .putString(KEY_LAST_MOOD, mood)
                     .putString(KEY_LAST_STATUS, describeState(cs))
@@ -514,7 +568,8 @@ final class WatchStationClient {
             if (status == 403) {
                 String errBody = readErrorBody(conn);
                 String code = parseField(errBody, "error");
-                if ("pc-only-approval".equals(code)) {
+                String structured = parseField(errBody, "code");
+                if ("pc-only-approval".equals(code) || "PC_ONLY_ACTION_REJECTED".equals(structured)) {
                     return new ApprovalResult(false, 403, "Approve on PC only", "pc-only-approval");
                 }
                 return new ApprovalResult(false, 403, "Forbidden", code);
@@ -528,6 +583,164 @@ final class WatchStationClient {
         } finally {
             if (conn != null) conn.disconnect();
         }
+    }
+
+    /**
+     * Submits a cryptographically signed CrossDeviceApprovalToken to POST /api/continuity/approve
+     * over certificate-pinned TLS. Strictly respects 403 PC_ONLY_ACTION_REJECTED fail-closed.
+     */
+    static ApprovalResult respondApprovalWithToken(
+            Context context, String approvalId, boolean allow, JSONObject approvalToken) {
+        if (approvalId == null || !RECOVERY_PROPOSAL_ID.matcher(approvalId.trim()).matches()) {
+            return new ApprovalResult(false, 400, "Invalid approval id", "invalid-id");
+        }
+        if (approvalToken == null) {
+            return respondApproval(context, approvalId, allow);
+        }
+        String cleanId = approvalId.trim();
+        SharedPreferences p = prefs(context);
+        String address = p.getString(KEY_ADDRESS, null);
+        String fp = p.getString(KEY_FINGERPRINT, null);
+        String token = WatchTokenVault.getToken(p, KEY_TOKEN);
+        String session = WatchTokenVault.getToken(p, KEY_SESSION);
+        if (address == null || fp == null || token == null || token.isEmpty()) {
+            return new ApprovalResult(false, 0, "Watch not paired", "unpaired");
+        }
+        HttpsURLConnection conn = null;
+        try {
+            byte[] payload =
+                    new JSONObject()
+                            .put("approvalId", cleanId)
+                            .put("allow", allow)
+                            .put("endpoint", "watch")
+                            .put("approvalToken", approvalToken)
+                            .toString()
+                            .getBytes(StandardCharsets.UTF_8);
+            conn = WatchPinnedTls.openPinned(address, fp, "/api/continuity/approve");
+            conn.setRequestMethod("POST");
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Authorization", "Bearer " + token);
+            if (session != null && session.matches("^[A-Za-z0-9_-]{40,50}$")) {
+                conn.setRequestProperty("X-Session", session);
+            }
+            conn.setRequestProperty("Content-Type", "application/json");
+            conn.setRequestProperty("Accept", "application/json");
+            conn.setFixedLengthStreamingMode(payload.length);
+            try (OutputStream out = conn.getOutputStream()) {
+                out.write(payload);
+            }
+            int status = conn.getResponseCode();
+            if (status == 401) {
+                WatchTokenVault.clearToken(p, KEY_SESSION);
+                return new ApprovalResult(false, 401, "Sign-in required", "sign-in");
+            }
+            if (status == 403) {
+                String errBody = readErrorBody(conn);
+                String err = parseField(errBody, "error");
+                String code = parseField(errBody, "code");
+                if ("pc-only-approval".equals(err) || "PC_ONLY_ACTION_REJECTED".equals(code)) {
+                    return new ApprovalResult(false, 403, "Approve on PC only", "pc-only-approval");
+                }
+                return new ApprovalResult(false, 403, "Token rejected", code.isEmpty() ? err : code);
+            }
+            if (status >= 200 && status < 300) {
+                return new ApprovalResult(true, status, allow ? "Approved" : "Denied", "");
+            }
+            return new ApprovalResult(false, status, "HTTP " + status, "http-" + status);
+        } catch (Exception err) {
+            return new ApprovalResult(false, 0, err.getMessage(), "network");
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    /**
+     * Broadcasts an instant cross-device notification dismissal from Wear OS via
+     * POST /api/continuity/dismiss so Desktop, Phone, and Room Voice PE clear immediately.
+     */
+    static boolean sendContinuityDismiss(Context context, String notificationId) {
+        if (context == null || notificationId == null) return false;
+        String cleanId = notificationId.trim();
+        if (!RECOVERY_PROPOSAL_ID.matcher(cleanId).matches()) return false;
+        SharedPreferences p = prefs(context);
+        String address = p.getString(KEY_ADDRESS, null);
+        String fp = p.getString(KEY_FINGERPRINT, null);
+        String token = WatchTokenVault.getToken(p, KEY_TOKEN);
+        if (address == null || fp == null || token == null || token.isEmpty()) return false;
+        HttpsURLConnection conn = null;
+        try {
+            byte[] payload =
+                    new JSONObject()
+                            .put("notificationId", cleanId)
+                            .put("byEndpoint", "watch")
+                            .toString()
+                            .getBytes(StandardCharsets.UTF_8);
+            conn = WatchPinnedTls.openPinned(address, fp, "/api/continuity/dismiss");
+            conn.setRequestMethod("POST");
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Authorization", "Bearer " + token);
+            conn.setRequestProperty("Content-Type", "application/json");
+            conn.setRequestProperty("Accept", "application/json");
+            conn.setFixedLengthStreamingMode(payload.length);
+            try (OutputStream out = conn.getOutputStream()) {
+                out.write(payload);
+            }
+            int status = conn.getResponseCode();
+            return status >= 200 && status < 300;
+        } catch (Exception ignored) {
+            return false;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    /** Reports wrist-on Wear OS presence heartbeat to POST /api/continuity/presence. */
+    static boolean sendWatchPresenceHeartbeat(Context context, boolean wristOn) {
+        if (context == null) return false;
+        SharedPreferences p = prefs(context);
+        String address = p.getString(KEY_ADDRESS, null);
+        String fp = p.getString(KEY_FINGERPRINT, null);
+        String token = WatchTokenVault.getToken(p, KEY_TOKEN);
+        if (address == null || fp == null || token == null || token.isEmpty()) return false;
+        HttpsURLConnection conn = null;
+        try {
+            byte[] payload =
+                    new JSONObject()
+                            .put("endpoint", "watch")
+                            .put("active", wristOn)
+                            .put("wristOn", wristOn)
+                            .toString()
+                            .getBytes(StandardCharsets.UTF_8);
+            conn = WatchPinnedTls.openPinned(address, fp, "/api/continuity/presence");
+            conn.setRequestMethod("POST");
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Authorization", "Bearer " + token);
+            conn.setRequestProperty("Content-Type", "application/json");
+            conn.setRequestProperty("Accept", "application/json");
+            conn.setFixedLengthStreamingMode(payload.length);
+            try (OutputStream out = conn.getOutputStream()) {
+                out.write(payload);
+            }
+            int status = conn.getResponseCode();
+            return status >= 200 && status < 300;
+        } catch (Exception ignored) {
+            return false;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    private static String sanitizeSafeRoomLabel(String raw) {
+        if (raw == null || raw.trim().isEmpty()) return "";
+        String trimmed = raw.trim();
+        StringBuilder out = new StringBuilder();
+        for (int i = 0; i < trimmed.length() && out.length() < 24; i++) {
+            char ch = trimmed.charAt(i);
+            if (Character.isLetterOrDigit(ch) || ch == ' ' || ch == '-' || ch == '_') {
+                out.append(ch);
+            }
+        }
+        return out.toString().trim();
     }
 
     static ApprovalResult respondRecovery(Context context, String proposalId, boolean allow) {

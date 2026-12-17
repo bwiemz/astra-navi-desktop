@@ -41,6 +41,7 @@ import type {
 } from "./v6MountedIpc.ts";
 import type { OnboardingShippingBridge } from "./v61OnboardingShippingIpc.ts";
 import type { ComputeAudioBridge } from "./v62ComputeAudioIpc.ts";
+import type { ContinuityReachyBridge } from "./v63ContinuityReachyIpc.ts";
 import type {
   Dreaming3CompartmentsBridge,
   PluginsFormalVerificationBridge,
@@ -1717,6 +1718,8 @@ export interface SettingsBridge {
   pluginsFormalVerification?: PluginsFormalVerificationBridge;
   /** Roadmap v6.3 Track 1: Multi-user Household & Rooms presence, CAM++ speaker test, 4-tier vault & opt-in CC-BY-4.0 diarization. */
   householdRooms?: HouseholdRoomsBridge;
+  /** Roadmap v6.3 Track 2: 4-Device Continuity Lease Ledger & Embodiment (Reachy Mini) controls. */
+  continuityReachy?: ContinuityReachyBridge;
 }
 
 export type PosturePresetId = "companion" | "desktop-helper" | "full-ship-ai";
