@@ -73,9 +73,10 @@ describe("Phase v6.1 Track 1: 4-Row ActionPreview Impact Cards, Provenance Drawe
       { workspace },
     );
 
+    const normalizedTargetFile = targetFile.replace(/\\/g, "/");
     expect(enriched.impactCard).toBeDefined();
     expect(enriched.impactCard?.actionLabel).toBe("Write file");
-    expect(enriched.impactCard?.exactTarget).toBe(targetFile);
+    expect(enriched.impactCard?.exactTarget).toBe(normalizedTargetFile);
     expect(enriched.impactCard?.reversible).toBe(true);
     expect(enriched.impactCard?.snapshotBadge).toBe(SNAPSHOT_READY_BADGE);
     expect(enriched.impactCard?.egressClass).toBe("local_only");
@@ -84,7 +85,7 @@ describe("Phase v6.1 Track 1: 4-Row ActionPreview Impact Cards, Provenance Drawe
     expect(enriched.impactCard?.counterfactualDiff).toContain("+new value");
     expect(enriched.impactCard?.declassificationBinding).toEqual({
       toolName: "write_file",
-      normalizedTarget: targetFile,
+      normalizedTarget: normalizedTargetFile,
     });
 
     // Destructive shell command shows Irreversible badge and zero declassification shortcut.

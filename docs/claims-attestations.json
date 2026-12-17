@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-17T16:18:04.090Z",
-  "attestedCommit": "cf21642e4b6cfd0c56179b6c342e69d01b38cf86",
+  "generatedAt": "2026-12-17T16:40:32.558Z",
+  "attestedCommit": "46a4e46be259eb21e0853830c30a05a7250b2a23",
   "tierCounts": {
     "A": 33,
     "B": 92,
@@ -3641,8 +3641,8 @@
       "claimId": "CLM-163",
       "tier": "A",
       "status": "verified",
-      "attestedCommit": "1cc65c3ad4c284e218e1d5de6f1a8688a2343e79",
-      "attestedAt": "2026-12-17T16:16:49.829Z",
+      "attestedCommit": "46a4e46be259eb21e0853830c30a05a7250b2a23",
+      "attestedAt": "2026-12-17T16:40:32.558Z",
       "rowDigest": "20a80bf25d94062613e78f035c2f80efb310872082fb8491a43aac10d377252c",
       "citedFiles": {
         "browser-bridge/content.js": "5c36dd8902b0633422863e351e895e64afd5d2015eb913a96088ed97be72757d",
@@ -3665,10 +3665,10 @@
         "src/renderer/src/main/taintProvenanceDrawer.ts": "a7c4805ed34847695d54eff9e81422e2798b27f217b5ab8f92693a4d4005884d",
         "src/renderer/src/workbench/browserTools.ts": "92977f7dbcce9f2b544b4e032eae5f9ad3f9b6390b95cdf8df92a04a0270b559",
         "tests/e2e/opaque/v61_ifc_webmcp.e2e.ts": "0e7bc6be388e5d9bcbbdf0996eddfbd37de282e0acf1379096fab8f93e91f89e",
-        "tests/v61IfcUxAndApprovalBudget.test.ts": "908a9d0aa0ea238292e85845f544334dc29e24ae49a2d58a8ad17471078425ba",
+        "tests/v61IfcUxAndApprovalBudget.test.ts": "a59d79b86846d9cc3201d84b10025b5d252f96a7cc8834ab5ba8e66f2925749b",
         "tests/v61WebMcpChrome150.test.ts": "7738fa6c07fb68ab3210dd6813c7a99a93b7d56cffdf5467578a9dee0d30e658"
       },
-      "attestationDigest": "94834f2caddba016bfdb952d6d213ba477f83dd1aeb3534ba38033318ac6659f"
+      "attestationDigest": "5c457dfc68913d55f0a248574336686d09bda456cca827237f55fc2fb15554bf"
     }
   }
 }
