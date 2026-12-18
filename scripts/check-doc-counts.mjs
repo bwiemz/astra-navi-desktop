@@ -49,6 +49,7 @@ const MARKER_RE = /<!-- counts:([A-Za-z0-9_-]+) -->([^<]*)<!-- \/counts -->/g;
 const KNOWN_REPO_DIRS = new Set([
   ".github",
   "assets",
+  "bench",
   "browser-bridge",
   "build",
   "docs",

@@ -170,6 +170,7 @@ import type { OnboardingShippingBridge } from "../shared/v61OnboardingShippingIp
 import type { ComputeAudioBridge } from "../shared/v62ComputeAudioIpc.ts";
 import type { ContinuityReachyBridge } from "../shared/v63ContinuityReachyIpc.ts";
 import type { VrmXrContinuityBridge } from "../shared/v74VrmXrIpc.ts";
+import type { RealtimeReflexBridge } from "../shared/v75RealtimeReflexIpc.ts";
 import type {
   Dreaming3CompartmentsBridge,
   PluginsFormalVerificationBridge,
@@ -1398,6 +1399,28 @@ const bridge: SettingsBridge = {
     testPcOnlyGuard: (req) =>
       ipcRenderer.invoke("settings:vrm-xr-test-pconly", req ?? {}) as ReturnType<
         VrmXrContinuityBridge["testPcOnlyGuard"]
+      >,
+  },
+  realtimeReflex: {
+    status: () =>
+      ipcRenderer.invoke("settings:realtime-reflex-status") as ReturnType<
+        RealtimeReflexBridge["status"]
+      >,
+    configure: (req) =>
+      ipcRenderer.invoke("settings:realtime-reflex-configure", req) as ReturnType<
+        RealtimeReflexBridge["configure"]
+      >,
+    updateParams: (req) =>
+      ipcRenderer.invoke("settings:realtime-reflex-update-params", req) as ReturnType<
+        RealtimeReflexBridge["updateParams"]
+      >,
+    estop: (reason) =>
+      ipcRenderer.invoke("settings:realtime-reflex-estop", reason) as ReturnType<
+        RealtimeReflexBridge["estop"]
+      >,
+    clearEstop: () =>
+      ipcRenderer.invoke("settings:realtime-reflex-clear-estop") as ReturnType<
+        RealtimeReflexBridge["clearEstop"]
       >,
   },
 };

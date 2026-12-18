@@ -18,6 +18,7 @@ import process from "node:process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   auditOptInGroundingModelPins,
+  auditOptInReflexModelPins,
   auditOptInVisualMemoryPins,
   auditOptInVoiceModelPins,
   auditRollingModelCatalog,
@@ -28,6 +29,7 @@ import {
 } from "../src/core/helperModels.ts";
 import {
   OPT_IN_GROUNDING_MODEL_PINS,
+  OPT_IN_REFLEX_MODEL_PINS,
   OPT_IN_VOICE_MODEL_PINS,
 } from "../src/core/hubModelPins.ts";
 import { ROLLING_MODEL_CATALOG } from "../src/core/models.ts";
@@ -55,6 +57,7 @@ export async function checkCatalogPins(options = {}) {
   let catalog = ROLLING_MODEL_CATALOG;
   let optInVoicePins = Object.values(OPT_IN_VOICE_MODEL_PINS);
   let optInGroundingPins = Object.values(OPT_IN_GROUNDING_MODEL_PINS);
+  let optInReflexPins = Object.values(OPT_IN_REFLEX_MODEL_PINS);
   let optInVisualPins = Object.values(OPT_IN_VISUAL_MEMORY_HELPER_SPECS);
   let optInNliPins = Object.values(OPT_IN_NLI_HELPER_SPECS).map((spec) => ({
     key: spec.key,
@@ -84,9 +87,15 @@ export async function checkCatalogPins(options = {}) {
         typeof hubMod.OPT_IN_GROUNDING_MODEL_PINS === "object"
           ? Object.values(hubMod.OPT_IN_GROUNDING_MODEL_PINS)
           : [];
+      optInReflexPins =
+        hubMod.OPT_IN_REFLEX_MODEL_PINS &&
+        typeof hubMod.OPT_IN_REFLEX_MODEL_PINS === "object"
+          ? Object.values(hubMod.OPT_IN_REFLEX_MODEL_PINS)
+          : [];
     } else {
       optInVoicePins = [];
       optInGroundingPins = [];
+      optInReflexPins = [];
     }
     const helperModelsPath = join(root, "src", "core", "helperModels.ts");
     if (existsSync(helperModelsPath)) {
@@ -136,19 +145,25 @@ export async function checkCatalogPins(options = {}) {
     optInGroundingPins.length > 0
       ? auditOptInGroundingModelPins(optInGroundingPins)
       : { ok: true, checkedEntries: 0, pinnedCount: 0, violations: [] };
+  const optInReflexReport =
+    optInReflexPins.length > 0
+      ? auditOptInReflexModelPins(optInReflexPins)
+      : { ok: true, checkedEntries: 0, pinnedCount: 0, violations: [] };
   const combinedViolations = [
     ...report.violations,
     ...optInVoiceReport.violations,
     ...optInVisualReport.violations,
     ...optInNliReport.violations,
     ...optInGroundingReport.violations,
+    ...optInReflexReport.violations,
   ];
   const combinedOk =
     report.ok &&
     optInVoiceReport.ok &&
     optInVisualReport.ok &&
     optInNliReport.ok &&
-    optInGroundingReport.ok;
+    optInGroundingReport.ok &&
+    optInReflexReport.ok;
   return {
     ...report,
     ok: combinedOk,
@@ -157,9 +172,10 @@ export async function checkCatalogPins(options = {}) {
     optInVisualAudit: optInVisualReport,
     optInNliAudit: optInNliReport,
     optInGroundingAudit: optInGroundingReport,
+    optInReflexAudit: optInReflexReport,
     skipped: false,
     detail: combinedOk
-      ? `${report.pinnedCount}/${report.checkedEntries} ROLLING_MODEL_CATALOG entries + ${optInVoiceReport.pinnedCount}/${optInVoiceReport.checkedEntries} opt-in voice pins + ${optInVisualReport.pinnedCount}/${optInVisualReport.checkedEntries} opt-in visual/PII pins + ${optInNliReport.pinnedCount}/${optInNliReport.checkedEntries} opt-in NLI pins + ${optInGroundingReport.pinnedCount}/${optInGroundingReport.checkedEntries} opt-in grounding pins verified against 40-hex SHAs & v7 SPDX ban list`
+      ? `${report.pinnedCount}/${report.checkedEntries} ROLLING_MODEL_CATALOG entries + ${optInVoiceReport.pinnedCount}/${optInVoiceReport.checkedEntries} opt-in voice pins + ${optInVisualReport.pinnedCount}/${optInVisualReport.checkedEntries} opt-in visual/PII pins + ${optInNliReport.pinnedCount}/${optInNliReport.checkedEntries} opt-in NLI pins + ${optInGroundingReport.pinnedCount}/${optInGroundingReport.checkedEntries} opt-in grounding pins + ${optInReflexReport.pinnedCount}/${optInReflexReport.checkedEntries} opt-in reflex pins verified against 40-hex SHAs & v7 SPDX ban list`
       : combinedViolations.map((v) => `[${v.code}] ${v.detail}`).join("; "),
   };
 }

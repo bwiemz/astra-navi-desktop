@@ -92,6 +92,7 @@ import {
 } from "./main/stageBootstrap.ts";
 import { wireStageInteractions } from "./main/stageInteraction.ts";
 import { mountMcpElicitationModal } from "./main/mcpElicitationModal.ts";
+import { mountReflexHudOverlay } from "./main/reflexHudOverlay.ts";
 import { createWebcamPresenceManager } from "./main/webcamPresence.ts";
 
 declare global {
@@ -2314,6 +2315,7 @@ async function start(): Promise<void> {
   wireEmotePopover();
   wireAiReportDialog();
   const mcpElicitationModal = mountMcpElicitationModal(bridge);
+  const reflexHudOverlay = mountReflexHudOverlay(bridge);
   new ResizeObserver(updateLayout).observe(balloon);
   new ResizeObserver(updateLayout).observe(askForm);
   new ResizeObserver(updateLayout).observe(marksRegion);
@@ -2341,6 +2343,7 @@ async function start(): Promise<void> {
     controlsIsland?.unmount();
     controlsIsland = null;
     mcpElicitationModal?.dispose();
+    reflexHudOverlay?.dispose();
     voice.dispose();
   };
   window.addEventListener("pagehide", disposeStageOnUnload);

@@ -1,0 +1,7 @@
+# Independent Cargo configuration for hands/astra-reflex.
+# Kept strictly path-free so release artifacts never embed local home directory paths.
+# For deterministic path-remapped release builds, invoke:
+#   RUSTFLAGS="--remap-path-prefix=$HOME=/workspace" cargo build --release
+
+[net]
+offline = false

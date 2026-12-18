@@ -1,0 +1,121 @@
+/// Astra Navi Desktop — Tier-B Synchronous WASI-0.3 Reflex Micro-Controller Contract.
+///
+/// Pure deterministic reflex guest world (`astra:reflex@0.1.0`) for sub-frame S0/S1
+/// reactive control inside a fail-closed Wasmtime 51+ sandbox:
+///
+/// - ZERO filesystem imports (`--dir` preopens strictly forbidden).
+/// - ZERO network imports (`inherit-network=n`, `allow-ip-name-lookup=n`, `tcp=n`, `udp=n`, `http=n`).
+/// - ZERO HID or OS device imports (guests return a pure `action-intent`; S0/S1 host verifies
+///   `control_epoch`, `safety_flags == 0`, and `pre_commit_roi_hash_matches` before commit).
+/// - ZERO ambient environment, clock, or entropy imports (`inherit-env=n`).
+/// - Bounded per-tick execution: `<= 50_000` fuel units, `<= 4 MiB` linear memory
+///   (`max-memory-size=4194304`, `trap-on-grow-failure=y`), pure synchronous `tick`.
+
+package astra:reflex@0.1.0;
+
+interface types {
+  /// Extracted feature vector for a single declared Region of Interest (ROI).
+  record roi-feature {
+    /// Deterministic ROI identifier (0..31).
+    roi-id: u32,
+    /// Normalized foreground / obstacle occupancy ratio in `[0.0, 1.0]`.
+    occupancy: f32,
+    /// Normalized mean luminance in `[0.0, 1.0]`.
+    luma-mean: f32,
+    /// Normalized target color match ratio in `[0.0, 1.0]`.
+    color-match: f32,
+    /// Mean vertical optical flow in pixels per frame.
+    flow-vy: f32,
+    /// Estimated time-to-collision in milliseconds (`>= 0.0`, or large sentinel when diverging).
+    ttc-ms: f32,
+    /// Top detector class id (`-1` when no object detected in this ROI).
+    detector-class: s32,
+    /// True when a blocking modal/popup/dialog guard triggered on this ROI.
+    modal-alert: bool,
+  }
+
+  /// Structured S0 observation frame passed synchronously into each reflex tick.
+  record observation {
+    /// Monotonic frame sequence number.
+    frame-seq: u64,
+    /// Host `CLOCK_MONOTONIC_RAW` timestamp in nanoseconds.
+    timestamp-ns: u64,
+    /// Pre-commit 64-bit ROI hash used to reject stale commits.
+    roi-hash: u64,
+    /// Tracked player/cursor normalized X coordinate in `[0.0, 1.0]`.
+    player-x: f32,
+    /// Tracked player/cursor normalized Y coordinate in `[0.0, 1.0]`.
+    player-y: f32,
+    /// Kalman lead-predicted target X coordinate `p_x(t + delta_pipe)` in `[0.0, 1.0]`.
+    lead-x: f32,
+    /// Kalman lead-predicted target Y coordinate `p_y(t + delta_pipe)` in `[0.0, 1.0]`.
+    lead-y: f32,
+    /// Minimum time-to-collision across active hazards in milliseconds.
+    min-ttc-ms: f32,
+    /// True when any modal/popup guard is active on the current frame.
+    modal-alert: bool,
+    /// Up to 32 extracted ROI feature vectors.
+    rois: list<roi-feature>,
+  }
+
+  /// Lock-free S2-tunable reflex parameters pushed at 1-3 Hz without pausing S0.
+  record tunable-params {
+    /// Reward/collectible pursuit bias in `[0.0, 1.0]`.
+    coin-bias: f32,
+    /// Spatial safety margin in pixels (`>= 0.0`).
+    safety-margin-px: f32,
+    /// When true, any `modal-alert` emits `abort-modal` immediately.
+    pause-on-popup: bool,
+    /// End-to-end perception-to-action pipeline lead time in milliseconds.
+    lead-time-ms: f32,
+    /// Time-to-collision threshold in milliseconds below which evasion triggers.
+    dodge-threshold-ttc-ms: f32,
+  }
+
+  /// Action DSL opcode emitted by the Tier-B micro-controller.
+  enum action-kind {
+    /// `N` — No-op.
+    noop,
+    /// `L` — Move / steer left.
+    left,
+    /// `R` — Move / steer right.
+    right,
+    /// `U` — Move / steer up.
+    up,
+    /// `D` — Move / steer down.
+    down,
+    /// `J` — Jump / evade impulse.
+    jump,
+    /// `A` — Primary action / interact / attack.
+    attack,
+    /// `C x y` — Click / aim at `(arg-x, arg-y)`.
+    click,
+    /// `H k ms` — Hold key `key-code` for `hold-ms` milliseconds.
+    hold,
+    /// `ABORT_MODAL` — Immediately halt due to modal/popup guard.
+    abort-modal,
+  }
+
+  /// Pure synchronous output intent from `tick`; never performs HID I/O directly.
+  record action-intent {
+    kind: action-kind,
+    arg-x: f32,
+    arg-y: f32,
+    key-code: u32,
+    hold-ms: u32,
+    expected-roi-hash: u64,
+  }
+}
+
+/// Pure synchronous Tier-B reflex controller export.
+interface controller {
+  use types.{observation, tunable-params, action-intent};
+
+  /// Deterministic, side-effect-free reflex step executed within `<= 50_000` fuel.
+  tick: func(obs: observation, params: tunable-params) -> action-intent;
+}
+
+/// Isolated Tier-B reflex world: strictly ZERO FS, ZERO net, ZERO HID imports.
+world reflex-microcontroller {
+  export controller;
+}

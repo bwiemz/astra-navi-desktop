@@ -93,6 +93,7 @@ import { mountMemoryV7Panel } from "./settings/memoryV7Controller.ts";
 import { mountTruthfulnessPanel } from "./settings/truthfulnessController.ts";
 import { mountProactivityPanel } from "./settings/proactivityController.ts";
 import { mountVrmXrContinuityPanel } from "./settings/vrmXrContinuityController.ts";
+import { mountRealtimeReflexPanel } from "./settings/realtimeReflexController.ts";
 import {
   showTacticalOfficer,
   showTacticalOfficerStatus,
@@ -811,6 +812,7 @@ mountSmartTurnPanel(bridge, { autoLoad: true });
 mountMemoryV7Panel(bridge, { autoLoad: true });
 mountTruthfulnessPanel(bridge, { autoLoad: true });
 mountProactivityPanel(bridge, { autoLoad: true });
+mountRealtimeReflexPanel(bridge, { autoLoad: true });
 wireTacticalOfficer(show, save);
 bridge.onWebcamStatus?.(showWebcamStatus);
 bridge.onPerchStatus?.(showPerchStatus);

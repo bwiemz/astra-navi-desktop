@@ -7,6 +7,10 @@ import type { SnapshotCapturedEvent } from "./snapshotUndoEvents.ts";
 import type { McpElicitationBridge } from "./v6MountedIpc.ts";
 import type { ApprovalPreviewBridge } from "./v61IfcWebMcpIpc.ts";
 import type {
+  RealtimeReflexActionResult,
+  ReflexHudOverlayPayload,
+} from "./v75RealtimeReflexIpc.ts";
+import type {
   ActionPreview,
   ApprovalBudgetSnapshot,
   PermissionRiskLevel,
@@ -1232,6 +1236,11 @@ export interface AichanBridge {
   mcpElicitation?: McpElicitationBridge;
   /** Roadmap v6.1 Track 1: 4-row ActionPreview, taint lineage, 2m/1-use declassification & approval budget bridge. */
   approvalPreview?: ApprovalPreviewBridge;
+  /** Phase v7.5 Track 2: Stage Real-Time Reflex HUD latency telemetry overlay & fail-safe E-Stop bridge. */
+  reflexHud?: {
+    onTelemetry(listener: (payload: ReflexHudOverlayPayload) => void): () => void;
+    estop(reason?: string): Promise<RealtimeReflexActionResult>;
+  };
 }
 
 export type ProjectWatchTargetStatus =

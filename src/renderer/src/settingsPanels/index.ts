@@ -21,6 +21,7 @@ import { SMART_TURN_NODES } from "./smartTurnPanel.ts";
 import { TRUTHFULNESS_NODES } from "./truthfulnessPanel.ts";
 import { PROACTIVITY_ADAPTATION_NODES } from "./proactivityPanel.ts";
 import { VRM_XR_CONTINUITY_NODES } from "./vrmXrContinuityPanel.ts";
+import { REALTIME_REFLEX_NODES } from "./realtimeReflexPanel.ts";
 
 /**
  * Synchronously mounts all modular Settings panel subtrees into their placeholder slots
@@ -57,4 +58,5 @@ export function mountSettingsPanels(doc: Document = document): void {
   mountPanelSlot(doc, "slot-smart-turn", SMART_TURN_NODES);
   mountPanelSlot(doc, "slot-truthfulness-calibration", TRUTHFULNESS_NODES);
   mountPanelSlot(doc, "slot-proactivity-adaptation", PROACTIVITY_ADAPTATION_NODES);
+  mountPanelSlot(doc, "slot-realtime-reflex", REALTIME_REFLEX_NODES);
 }

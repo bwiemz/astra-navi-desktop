@@ -1,0 +1,470 @@
+import type { ConfigStore } from "../../core/config.ts";
+import type { GameWatch } from "../../core/gameWatch.ts";
+import {
+  compileVoiceParamPatch,
+  ReflexTunableParamsSchema,
+  resolveAstraReflexBinaryPath,
+  type ReflexTunableParams,
+} from "../../core/reflexCompiler.ts";
+import {
+  MIB,
+  REFLEX_MAX_EXTRA_VRAM_BYTES,
+  type ResourceGovernor,
+} from "../../core/resourceGovernor.ts";
+import { withoutSecrets } from "../../core/secrets.ts";
+import { withoutUnseen } from "../../core/unseen.ts";
+import { NightWatchWatcher } from "../../core/visionSidecar.ts";
+import type {
+  RealtimeReflexActionResult,
+  RealtimeReflexConfigureRequest,
+  RealtimeReflexStatusView,
+  RealtimeReflexUpdateParamsRequest,
+  ReflexHudOverlayPayload,
+  WaylandTakeoverTier,
+} from "../../shared/v75RealtimeReflexIpc.ts";
+import type { DaemonRpcHandler } from "../ipcServer.ts";
+
+/**
+ * Phase v7.5 Track 2 Daemon RPC Controller (`src/daemon/handlers/realtimeReflexHandlers.ts`).
+ *
+ * Strictly zero `"electron"` imports (pure Node daemon layer).
+ * Coordinates:
+ * - Wayland dual-tier physical takeover mode (`zero_priv` default vs opt-in read-only `evdev_opt_in`)
+ * - Active `ExplicitUserIntentLease` summary & `ANTICHEAT_HID_LOCKED` state
+ * - `ResourceGovernor` `"reflex"` slot (`< 1.65 GiB` cap, cooperative Brain deferral, `0 MiB` anti-cheat eviction)
+ * - `NightWatch-0.8B` watcher telemetry (`Interrupt` / `Void` / `Wake`)
+ * - Atomic `TunableParams` hot-swap (`coinBias`, `safetyMarginPx`, `pauseOnPopup`)
+ * - Fail-safe **Emergency Reflex E-Stop** (ALWAYS allowed, even while encrypted vault is locked!)
+ */
+
+export interface RealtimeReflexHandlerDeps {
+  readonly config: ConfigStore;
+  readonly isLocked: () => boolean;
+  readonly getResourceGovernor: () => ResourceGovernor | null;
+  readonly getGameWatch: () => GameWatch | null;
+  /** Optional Track-1 live SHM / AntiCheat / Lease state reader once Track 1 merges. */
+  readonly readSubstrateState?: () => {
+    controlEpoch: number;
+    antiCheatHidLocked: boolean;
+    antiCheatProcess: string | null;
+    leaseActive: boolean;
+    leaseTargetApp: string | null;
+    leaseTargetPid: number | null;
+    captureFps: number;
+  } | null;
+  readonly onEstopTriggered?: (reason: string) => Promise<void> | void;
+  readonly onHudPayloadChanged?: (payload: ReflexHudOverlayPayload) => void;
+}
+
+export interface RealtimeReflexController {
+  getStatus(): Promise<RealtimeReflexStatusView>;
+  configure(req: RealtimeReflexConfigureRequest): Promise<RealtimeReflexActionResult>;
+  updateParams(req: RealtimeReflexUpdateParamsRequest): Promise<RealtimeReflexActionResult>;
+  triggerEstop(reason?: string): Promise<RealtimeReflexActionResult>;
+  clearEstop(): Promise<RealtimeReflexActionResult>;
+  recordTelemetrySample(sample: {
+    activeTier?: RealtimeReflexStatusView["telemetry"]["activeTier"];
+    s0CadenceHz?: number;
+    s1CadenceHz?: number;
+    p2aP50Ms?: number;
+    p2aP95Ms?: number;
+    p2aP99Ms?: number;
+    sampleCount?: number;
+    activeGraphId?: string | null;
+  }): void;
+  getHudPayload(): Promise<ReflexHudOverlayPayload>;
+  releaseLockedCaches(): void;
+  buildRpcHandlers(): Record<string, DaemonRpcHandler>;
+}
+
+function sanitizeWaylandTier(raw: unknown): WaylandTakeoverTier {
+  return raw === "evdev_opt_in" ? "evdev_opt_in" : "zero_priv";
+}
+
+function clampFinite(value: unknown, min: number, max: number, fallback: number): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
+  return Math.max(min, Math.min(max, value));
+}
+
+export function createRealtimeReflexHandlers(
+  deps: RealtimeReflexHandlerDeps,
+): RealtimeReflexController {
+  const nightWatch = new NightWatchWatcher({ cadenceHz: 12 });
+  let estopActive = false;
+  let estopReason: string | null = null;
+  let simulatedAntiCheatLock = false;
+  let simulatedLeaseApp: string | null = null;
+  let controlEpoch = 1;
+  let activeGraphId: string | null = null;
+  let telemetry: RealtimeReflexStatusView["telemetry"] = {
+    activeTier: "idle",
+    s0CadenceHz: 60,
+    s1CadenceHz: 15,
+    p2aP50Ms: 0,
+    p2aP95Ms: 0,
+    p2aP99Ms: 0,
+    sampleCount: 0,
+    nightWatchInterrupts: 0,
+    nightWatchVoids: 0,
+    nightWatchWakes: 0,
+  };
+
+  const readConfigReflex = () => {
+    const cfg = deps.config.value.realtimeReflex;
+    return {
+      waylandTakeoverTier: sanitizeWaylandTier(cfg?.waylandTakeoverTier),
+      hudOverlayEnabled: cfg?.hudOverlayEnabled !== false,
+      s0ReflexEnabled: cfg?.s0ReflexEnabled !== false,
+      s1ActionDslEnabled: cfg?.s1ActionDslEnabled !== false,
+      nightWatchEnabled: cfg?.nightWatchEnabled !== false,
+      tunableParams: ReflexTunableParamsSchema.parse({
+        coinBias: cfg?.coinBias ?? 0.15,
+        safetyMarginPx: cfg?.safetyMarginPx ?? 18,
+        pauseOnPopup: cfg?.pauseOnPopup ?? true,
+        leadTimeMs: cfg?.leadTimeMs ?? 16,
+        dodgeThresholdTtcMs: cfg?.dodgeThresholdTtcMs ?? 240,
+      }),
+    };
+  };
+
+  const getStatus = async (): Promise<RealtimeReflexStatusView> => {
+    const vaultLocked = deps.isLocked();
+    const cfg = readConfigReflex();
+    const gov = deps.getResourceGovernor();
+    const govReflex = gov?.getReflexResourceStatus();
+    const substrate = deps.readSubstrateState?.() ?? null;
+    const nwSnap = nightWatch.snapshot();
+    const nativeReady = resolveAstraReflexBinaryPath() !== null;
+
+    const antiCheatHidLocked =
+      simulatedAntiCheatLock ||
+      substrate?.antiCheatHidLocked === true ||
+      govReflex?.antiCheatHidLocked === true;
+    const rawAntiCheatProcess = simulatedAntiCheatLock
+      ? "protected-anticheat-fixture"
+      : (substrate?.antiCheatProcess ?? null);
+
+    const leaseActive =
+      !estopActive &&
+      !antiCheatHidLocked &&
+      (substrate?.leaseActive === true || simulatedLeaseApp !== null);
+    const rawLeaseApp = substrate?.leaseTargetApp ?? simulatedLeaseApp;
+
+    const effectiveS0Hz =
+      estopActive || antiCheatHidLocked || !cfg.s0ReflexEnabled
+        ? 0
+        : telemetry.s0CadenceHz;
+    const effectiveS1Hz =
+      estopActive || antiCheatHidLocked || !cfg.s1ActionDslEnabled
+        ? 0
+        : telemetry.s1CadenceHz;
+
+    return {
+      vaultLocked,
+      estopActive,
+      estopReason: vaultLocked && estopReason ? "Emergency E-Stop active (details redacted while vault locked)." : estopReason,
+      waylandTakeoverTier: cfg.waylandTakeoverTier,
+      waylandTakeoverExpectedMs:
+        cfg.waylandTakeoverTier === "evdev_opt_in"
+          ? "< 2 ms (opt-in read-only evdev)"
+          : "~6–15 ms (zero-privilege Wayland cursor-divergence + GlobalShortcuts)",
+      hudOverlayEnabled: cfg.hudOverlayEnabled,
+      s0ReflexEnabled: cfg.s0ReflexEnabled && !estopActive,
+      s1ActionDslEnabled: cfg.s1ActionDslEnabled && !estopActive,
+      nightWatchEnabled: cfg.nightWatchEnabled && !estopActive,
+      antiCheatHidLocked,
+      antiCheatLockedProcess: vaultLocked ? null : rawAntiCheatProcess,
+      reflexVramMb: antiCheatHidLocked || estopActive
+        ? 0
+        : Math.round((govReflex?.vramBytes ?? 0) / MIB),
+      reflexMaxVramMb: Math.round(REFLEX_MAX_EXTRA_VRAM_BYTES / MIB),
+      brainPrefillDeferred: govReflex?.brainPrefillDeferred === true,
+      nativeEngineReady: nativeReady,
+      activeGraphId: vaultLocked ? null : activeGraphId,
+      intentLease: {
+        active: leaseActive,
+        targetApp: vaultLocked ? null : rawLeaseApp,
+        targetPid: vaultLocked ? null : (substrate?.leaseTargetPid ?? null),
+        controlEpoch: substrate?.controlEpoch ?? controlEpoch,
+        captureFps: leaseActive ? (substrate?.captureFps ?? 60) : 0,
+        source: leaseActive ? "explicit_owner_intent" : "none",
+      },
+      telemetry: {
+        ...telemetry,
+        activeTier: estopActive || antiCheatHidLocked ? "idle" : telemetry.activeTier,
+        s0CadenceHz: effectiveS0Hz,
+        s1CadenceHz: effectiveS1Hz,
+        nightWatchInterrupts: nwSnap.interruptCount,
+        nightWatchVoids: nwSnap.voidCount,
+        nightWatchWakes: nwSnap.wakeCount,
+      },
+      tunableParams: cfg.tunableParams,
+    };
+  };
+
+  const getHudPayload = async (): Promise<ReflexHudOverlayPayload> => {
+    const st = await getStatus();
+    return {
+      visible: st.hudOverlayEnabled,
+      estopActive: st.estopActive,
+      antiCheatHidLocked: st.antiCheatHidLocked,
+      intentLeaseActive: st.intentLease.active,
+      intentTargetApp: st.intentLease.targetApp,
+      s0CadenceHz: st.telemetry.s0CadenceHz,
+      s1CadenceHz: st.telemetry.s1CadenceHz,
+      p2aP50Ms: st.telemetry.p2aP50Ms,
+      p2aP95Ms: st.telemetry.p2aP95Ms,
+      p2aP99Ms: st.telemetry.p2aP99Ms,
+      waylandTakeoverTier: st.waylandTakeoverTier,
+    };
+  };
+
+  const emitHudUpdate = async (): Promise<void> => {
+    if (!deps.onHudPayloadChanged) return;
+    deps.onHudPayloadChanged(await getHudPayload());
+  };
+
+  const configure = async (
+    req: RealtimeReflexConfigureRequest,
+  ): Promise<RealtimeReflexActionResult> => {
+    if (deps.isLocked()) {
+      return {
+        ok: false,
+        code: "VAULT_LOCKED",
+        message: "Refused configuring Real-Time Reflex settings while encrypted vault is locked.",
+        status: await getStatus(),
+      };
+    }
+
+    const current = readConfigReflex();
+    const nextPatch: Record<string, unknown> = {
+      ...deps.config.value.realtimeReflex,
+    };
+
+    if (req.waylandTakeoverTier !== undefined) {
+      nextPatch["waylandTakeoverTier"] = sanitizeWaylandTier(req.waylandTakeoverTier);
+    }
+    if (typeof req.hudOverlayEnabled === "boolean") {
+      nextPatch["hudOverlayEnabled"] = req.hudOverlayEnabled;
+    }
+    if (typeof req.s0ReflexEnabled === "boolean") {
+      nextPatch["s0ReflexEnabled"] = req.s0ReflexEnabled;
+    }
+    if (typeof req.s1ActionDslEnabled === "boolean") {
+      nextPatch["s1ActionDslEnabled"] = req.s1ActionDslEnabled;
+    }
+    if (typeof req.nightWatchEnabled === "boolean") {
+      nextPatch["nightWatchEnabled"] = req.nightWatchEnabled;
+    }
+    if (typeof req.simulateAntiCheatLock === "boolean") {
+      simulatedAntiCheatLock = req.simulateAntiCheatLock;
+      const gov = deps.getResourceGovernor();
+      const liveSubstrateLocked = deps.readSubstrateState?.()?.antiCheatHidLocked === true;
+      if (simulatedAntiCheatLock) {
+        controlEpoch += 1;
+        simulatedLeaseApp = null;
+        await gov?.evictReflexForAntiCheatLock("ANTICHEAT_HID_LOCKED");
+      } else if (!liveSubstrateLocked && !estopActive) {
+        gov?.clearAntiCheatLock();
+      }
+    }
+    if (req.simulateIntentLeaseApp !== undefined) {
+      const liveSubstrateLocked = deps.readSubstrateState?.()?.antiCheatHidLocked === true;
+      const cleanedApp =
+        req.simulateIntentLeaseApp === null
+          ? ""
+          : withoutUnseen(withoutSecrets(String(req.simulateIntentLeaseApp)).normalize("NFKC"))
+              .trim()
+              .slice(0, 64);
+      const isProtectedAntiCheat =
+        /(?:valorant|vgc|vgtray|easyanticheat|beservice|battleye|cs2|faceit|ricochet|gameguard|xigncode|nprotect|riotclient|escapefromtarko|leagueclient)/i.test(
+          cleanedApp,
+        );
+      if (!cleanedApp || simulatedAntiCheatLock || liveSubstrateLocked || estopActive || isProtectedAntiCheat) {
+        simulatedLeaseApp = null;
+      } else {
+        simulatedLeaseApp = cleanedApp;
+      }
+    }
+
+    await deps.config.update({
+      realtimeReflex: {
+        ...deps.config.value.realtimeReflex,
+        ...(nextPatch as Partial<typeof deps.config.value.realtimeReflex>),
+      },
+    });
+    await emitHudUpdate();
+    const status = await getStatus();
+    return {
+      ok: true,
+      code: "CONFIGURED",
+      message: `Real-Time Reflex updated (Wayland takeover: ${status.waylandTakeoverTier}, HUD: ${status.hudOverlayEnabled ? "on" : "off"}, coinBias: ${current.tunableParams.coinBias.toFixed(2)}).`,
+      status,
+    };
+  };
+
+  const updateParams = async (
+    req: RealtimeReflexUpdateParamsRequest,
+  ): Promise<RealtimeReflexActionResult> => {
+    if (deps.isLocked()) {
+      return {
+        ok: false,
+        code: "VAULT_LOCKED",
+        message: "Refused updating Reflex TunableParams while encrypted vault is locked.",
+        status: await getStatus(),
+      };
+    }
+
+    let next: ReflexTunableParams = readConfigReflex().tunableParams;
+    let detail = "TunableParams updated atomically without pausing System-0.";
+
+    if (typeof req.voiceDirective === "string" && req.voiceDirective.trim().length > 0) {
+      const compiled = compileVoiceParamPatch(req.voiceDirective, next);
+      next = compiled.next;
+      detail = compiled.reason;
+    }
+
+    next = ReflexTunableParamsSchema.parse({
+      coinBias: clampFinite(req.coinBias, 0, 1, next.coinBias),
+      safetyMarginPx: clampFinite(req.safetyMarginPx, 4, 160, next.safetyMarginPx),
+      pauseOnPopup: typeof req.pauseOnPopup === "boolean" ? req.pauseOnPopup : next.pauseOnPopup,
+      leadTimeMs: clampFinite(req.leadTimeMs, 0, 80, next.leadTimeMs),
+      dodgeThresholdTtcMs: clampFinite(
+        req.dodgeThresholdTtcMs,
+        30,
+        500,
+        next.dodgeThresholdTtcMs,
+      ),
+    });
+
+    await deps.config.update({
+      realtimeReflex: {
+        ...deps.config.value.realtimeReflex,
+        coinBias: next.coinBias,
+        safetyMarginPx: next.safetyMarginPx,
+        pauseOnPopup: next.pauseOnPopup,
+        leadTimeMs: next.leadTimeMs,
+        dodgeThresholdTtcMs: next.dodgeThresholdTtcMs,
+      },
+    });
+
+    await emitHudUpdate();
+    return {
+      ok: true,
+      code: "PARAMS_UPDATED",
+      message: detail,
+      status: await getStatus(),
+    };
+  };
+
+  /**
+   * Fail-safe Emergency Reflex E-Stop:
+   * ALWAYS succeeds even when the encrypted vault is locked! Immediately increments `controlEpoch`,
+   * clears any active `ExplicitUserIntentLease`, evicts S0/S1 GPU reflex slots to `0 MiB`, and
+   * notifies the native SHM/reflex engine.
+   */
+  const triggerEstop = async (
+    reason = "owner_emergency_reflex_estop",
+  ): Promise<RealtimeReflexActionResult> => {
+    estopActive = true;
+    controlEpoch += 1;
+    simulatedLeaseApp = null;
+    const safeReason = withoutSecrets(String(reason)).trim().slice(0, 120) || "owner_emergency_reflex_estop";
+    estopReason = safeReason;
+    await deps.getResourceGovernor()?.evictReflexForAntiCheatLock("EMERGENCY_REFLEX_ESTOP");
+    try {
+      await deps.onEstopTriggered?.(safeReason);
+    } catch {
+      // Fail-safe latch stays engaged regardless of downstream callback errors.
+    }
+    await emitHudUpdate();
+    return {
+      ok: true,
+      code: "REFLEX_ESTOP_ENGAGED",
+      message: `Emergency Reflex E-Stop engaged (epoch ${controlEpoch}); all S0/S1 reflex outputs halted and GPU slots evicted to 0 MiB.`,
+      status: await getStatus(),
+    };
+  };
+
+  const clearEstop = async (): Promise<RealtimeReflexActionResult> => {
+    if (deps.isLocked()) {
+      return {
+        ok: false,
+        code: "VAULT_LOCKED",
+        message: "Unlock the encrypted vault before clearing Emergency Reflex E-Stop.",
+        status: await getStatus(),
+      };
+    }
+    estopActive = false;
+    estopReason = null;
+    const liveSubstrateLocked = deps.readSubstrateState?.()?.antiCheatHidLocked === true;
+    if (!simulatedAntiCheatLock && !liveSubstrateLocked) {
+      deps.getResourceGovernor()?.clearAntiCheatLock();
+    }
+    await emitHudUpdate();
+    return {
+      ok: true,
+      code: "REFLEX_ESTOP_CLEARED",
+      message: "Emergency Reflex E-Stop cleared; System-0/1 reflex lane armed.",
+      status: await getStatus(),
+    };
+  };
+
+  const recordTelemetrySample: RealtimeReflexController["recordTelemetrySample"] = (sample) => {
+    if (sample.activeGraphId !== undefined) activeGraphId = sample.activeGraphId;
+    telemetry = {
+      ...telemetry,
+      ...(sample.activeTier !== undefined ? { activeTier: sample.activeTier } : {}),
+      ...(typeof sample.s0CadenceHz === "number" && Number.isFinite(sample.s0CadenceHz)
+        ? { s0CadenceHz: Math.max(0, Math.round(sample.s0CadenceHz)) }
+        : {}),
+      ...(typeof sample.s1CadenceHz === "number" && Number.isFinite(sample.s1CadenceHz)
+        ? { s1CadenceHz: Math.max(0, Math.round(sample.s1CadenceHz)) }
+        : {}),
+      ...(typeof sample.p2aP50Ms === "number" && Number.isFinite(sample.p2aP50Ms)
+        ? { p2aP50Ms: Number(Math.max(0, sample.p2aP50Ms).toFixed(2)) }
+        : {}),
+      ...(typeof sample.p2aP95Ms === "number" && Number.isFinite(sample.p2aP95Ms)
+        ? { p2aP95Ms: Number(Math.max(0, sample.p2aP95Ms).toFixed(2)) }
+        : {}),
+      ...(typeof sample.p2aP99Ms === "number" && Number.isFinite(sample.p2aP99Ms)
+        ? { p2aP99Ms: Number(Math.max(0, sample.p2aP99Ms).toFixed(2)) }
+        : {}),
+      ...(typeof sample.sampleCount === "number" && Number.isFinite(sample.sampleCount)
+        ? { sampleCount: Math.max(0, Math.trunc(sample.sampleCount)) }
+        : {}),
+    };
+    void emitHudUpdate();
+  };
+
+  const releaseLockedCaches = (): void => {
+    simulatedLeaseApp = null;
+    activeGraphId = null;
+  };
+
+  const buildRpcHandlers = (): Record<string, DaemonRpcHandler> => ({
+    "realtimeReflex.status": async () => getStatus(),
+    "realtimeReflex.configure": async (params) =>
+      configure(params as unknown as RealtimeReflexConfigureRequest),
+    "realtimeReflex.updateParams": async (params) =>
+      updateParams(params as unknown as RealtimeReflexUpdateParamsRequest),
+    "realtimeReflex.estop": async (params) => {
+      const reason =
+        typeof params["reason"] === "string" ? params["reason"] : "owner_emergency_reflex_estop";
+      return triggerEstop(reason);
+    },
+    "realtimeReflex.clearEstop": async () => clearEstop(),
+  });
+
+  return {
+    getStatus,
+    configure,
+    updateParams,
+    triggerEstop,
+    clearEstop,
+    recordTelemetrySample,
+    getHudPayload,
+    releaseLockedCaches,
+    buildRpcHandlers,
+  };
+}

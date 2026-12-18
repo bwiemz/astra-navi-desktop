@@ -1,0 +1,35 @@
+[workspace]
+members = ["."]
+resolver = "3"
+
+[package]
+name = "astra-reflex"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+license = "MIT"
+description = "Astra Navi Desktop v7.5 S0/S1 local reflex engine (dynamic ORT C API, NVOF/Kalman kinematics, lock-free Tier-A ReflexGraph, WASI-0.3 Tier-B micro-controller, and ANHF v2 64-byte SHM control plane)"
+
+[lib]
+name = "astra_reflex"
+path = "src/lib.rs"
+
+[[bin]]
+name = "astra-reflex"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"
+libloading = "0.9"
+memmap2 = "0.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+debug = false

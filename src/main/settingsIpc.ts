@@ -160,6 +160,7 @@ import { registerStoriesSettingsIpc, type StoriesAccess } from "./settingsHandle
 import { registerVocabularyIpc } from "./settingsHandlers/vocabularyIpc.ts";
 import { registerTruthfulnessIpc } from "./settingsHandlers/truthfulnessIpc.ts";
 import { registerVrmXrContinuityIpc } from "./settingsHandlers/vrmXrContinuityIpc.ts";
+import { registerRealtimeReflexIpc } from "./settingsHandlers/realtimeReflexIpc.ts";
 import {
   applyExpressiveGpuTtsPatch,
   registerVoiceHardwareIpc,
@@ -1849,6 +1850,25 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       reach: deps.reach,
       isFullscreenGameActive: deps.isFullscreenGameActive,
       getNeuralAnimationStatus: deps.getNeuralAnimationStatus,
+      attachedClient: deps.attachedClient,
+    });
+
+    registerRealtimeReflexIpc({
+      config,
+      assertSettingsWindow,
+      assertTrustedWindow: (event) => {
+        if (fromSettingsWindow(event)) return;
+        const url = event.senderFrame?.url ?? "";
+        if (!url || !url.startsWith(deps.appOrigin)) {
+          throw new Error("Refused reflex HUD E-Stop from untrusted frame.");
+        }
+      },
+      assertDataUnlocked,
+      isDataLocked,
+      resourceGovernor: deps.resourceGovernor,
+      sendToMainWindow: (channel, payload) => {
+        deps.sendToWindow(channel, payload);
+      },
       attachedClient: deps.attachedClient,
     });
 

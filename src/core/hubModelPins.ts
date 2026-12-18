@@ -2020,3 +2020,183 @@ export const OPT_IN_GROUNDING_MODEL_PINS: Readonly<
   "opencua-7b": OPENCUA_7B_PIN,
   "omniparser-icon-detect-v3": OMNIPARSER_ICON_DETECT_V3_SEAM,
 };
+
+// --- Phase v7.5 Track 2: Real-Time Reflex Perception, Watcher & Runtime Pins ---
+
+export type OptInReflexModelPinId =
+  | "rf-detr"
+  | "d-fine-n"
+  | "nightwatch-0.8b"
+  | "smolvlm2-256m"
+  | "smolvlm2-500m"
+  | "pykeio-ort";
+
+export interface OptInReflexModelPin {
+  readonly id: OptInReflexModelPinId;
+  readonly name: string;
+  readonly role: "s0-detector" | "s1-watcher" | "s1-micro-vlm-onnx" | "s0-runtime-crate";
+  readonly spdxLicense: "Apache-2.0" | "MIT OR Apache-2.0";
+  readonly hfRepo?: string;
+  readonly hfRevision?: string;
+  readonly githubRepo?: string;
+  readonly githubRevision?: string;
+  readonly upstreamBaseRepo?: string;
+  readonly upstreamBaseRevision?: string;
+  readonly allowedVariants?: readonly string[];
+  readonly onnxOpset?: number;
+  readonly crateVersion?: string;
+  readonly rustEdition?: "2024";
+  readonly rustMsrv?: string;
+  readonly defaultEnabled: false;
+  readonly optInOnly: true;
+  readonly estimatedVramGb: number;
+  readonly onnxFile: {
+    readonly filePath: string;
+    readonly url?: string;
+    readonly size: number;
+    readonly sha256: string;
+  } | null;
+  readonly notes: string;
+}
+
+/**
+ * Verified Dec 17, 2026 Phase v7.5 System-0 detector pin (`roboflow/rf-detr`, `Apache-2.0`).
+ * Strictly restricted to Apache-2.0 `Nano`, `Small`, `Medium`, `Large`, and `Seg` variants only.
+ */
+export const RF_DETR_PIN: OptInReflexModelPin = {
+  id: "rf-detr",
+  name: "RF-DETR (Nano / Small / Medium / Large / Seg)",
+  role: "s0-detector",
+  spdxLicense: "Apache-2.0",
+  githubRepo: "roboflow/rf-detr",
+  githubRevision: "b2b16ff8c4287f5c7582fa9b4b97c4d9842f45d4",
+  allowedVariants: ["nano", "small", "medium", "large", "seg"],
+  defaultEnabled: false,
+  optInOnly: true,
+  estimatedVramGb: 0.3,
+  onnxFile: null,
+  notes:
+    "Apache-2.0 real-time System-0 object detector (Nano, Small, Medium, Large, and Seg variants strictly).",
+};
+
+/**
+ * Verified Dec 17, 2026 Phase v7.5 System-0 detector pin (`Peterande/D-FINE`, `Apache-2.0`, opset 17).
+ */
+export const D_FINE_PIN: OptInReflexModelPin = {
+  id: "d-fine-n",
+  name: "D-FINE-N (ONNX Opset 17)",
+  role: "s0-detector",
+  spdxLicense: "Apache-2.0",
+  githubRepo: "Peterande/D-FINE",
+  githubRevision: "c09540b2475cc6eff45b1e1322bbb28eea19bb26",
+  allowedVariants: ["n", "s", "m", "l"],
+  onnxOpset: 17,
+  defaultEnabled: false,
+  optInOnly: true,
+  estimatedVramGb: 0.25,
+  onnxFile: null,
+  notes:
+    "Apache-2.0 System-0 detector exported with ONNX opset 17 to preserve FP16 numerical fidelity.",
+};
+
+/**
+ * Verified Dec 17, 2026 Phase v7.5 System-1 watcher pin (`nullptr04/NightWatch-0.8B`, `Apache-2.0`).
+ * Built directly on `Qwen/Qwen3.5-0.8B` (`2fc06364715b967f1860aea9cf38778875588b17`).
+ */
+export const NIGHTWATCH_0_8B_PIN: OptInReflexModelPin = {
+  id: "nightwatch-0.8b",
+  name: "NightWatch-0.8B Watcher (Qwen3.5-0.8B Base)",
+  role: "s1-watcher",
+  spdxLicense: "Apache-2.0",
+  hfRepo: "nullptr04/NightWatch-0.8B",
+  hfRevision: "133f968a6ef17e93e999c219c37c660305e6e89a",
+  githubRepo: "SuJQ0722/NightWatch",
+  githubRevision: "60e47da9f00d6e4186fd9d6fb8348cd449d3c2dc",
+  upstreamBaseRepo: "Qwen/Qwen3.5-0.8B",
+  upstreamBaseRevision: "2fc06364715b967f1860aea9cf38778875588b17",
+  defaultEnabled: false,
+  optInOnly: true,
+  estimatedVramGb: 1.0,
+  onnxFile: null,
+  notes:
+    "Apache-2.0 10-15 Hz proactive desktop watcher executing Interrupt, Void, and Wake decisions on ROI streams.",
+};
+
+/**
+ * Verified Dec 17, 2026 Phase v7.5 ultra-light ONNX micro-VLM fallback (`SmolVLM2-256M`, `Apache-2.0`).
+ */
+export const SMOLVLM2_256M_PIN: OptInReflexModelPin = {
+  id: "smolvlm2-256m",
+  name: "SmolVLM2-256M Video-Instruct (ONNX q4f16)",
+  role: "s1-micro-vlm-onnx",
+  spdxLicense: "Apache-2.0",
+  hfRepo: "HuggingFaceTB/SmolVLM2-256M-Video-Instruct",
+  hfRevision: "9cda5c165b28c68a52e9bb542d2b89f0f6963709",
+  defaultEnabled: false,
+  optInOnly: true,
+  estimatedVramGb: 0.35,
+  onnxFile: {
+    filePath: "onnx/decoder_model_merged_q4f16.onnx",
+    url: "https://huggingface.co/HuggingFaceTB/SmolVLM2-256M-Video-Instruct/resolve/9cda5c165b28c68a52e9bb542d2b89f0f6963709/onnx/decoder_model_merged_q4f16.onnx",
+    size: 77_366_473,
+    sha256: "6c9032242ea8d440e6d53f31e7a1216cf94a98b5b909b1a718d68dc2983c0398",
+  },
+  notes:
+    "Apache-2.0 ultra-light ONNX micro-VLM fallback for constrained 8-12 GB / edge reflex lanes.",
+};
+
+/**
+ * Verified Dec 17, 2026 Phase v7.5 compact ONNX micro-VLM fallback (`SmolVLM2-500M`, `Apache-2.0`).
+ */
+export const SMOLVLM2_500M_PIN: OptInReflexModelPin = {
+  id: "smolvlm2-500m",
+  name: "SmolVLM2-500M Video-Instruct (ONNX q4f16)",
+  role: "s1-micro-vlm-onnx",
+  spdxLicense: "Apache-2.0",
+  hfRepo: "HuggingFaceTB/SmolVLM2-500M-Video-Instruct",
+  hfRevision: "4cde9d208e19519c36917aa170fffc7e381aa0ad",
+  defaultEnabled: false,
+  optInOnly: true,
+  estimatedVramGb: 0.55,
+  onnxFile: {
+    filePath: "onnx/decoder_model_merged_q4f16.onnx",
+    url: "https://huggingface.co/HuggingFaceTB/SmolVLM2-500M-Video-Instruct/resolve/4cde9d208e19519c36917aa170fffc7e381aa0ad/onnx/decoder_model_merged_q4f16.onnx",
+    size: 205_328_508,
+    sha256: "6265f0aa571ad624f67b5f19b79f1562b4bfd4e6db812815c1794172985b3e5e",
+  },
+  notes:
+    "Apache-2.0 compact ONNX micro-VLM fallback for 8-12 GB / edge reflex lanes.",
+};
+
+/**
+ * Verified Dec 17, 2026 Phase v7.5 Rust ONNX Runtime binding pin (`pykeio/ort`, `MIT OR Apache-2.0`).
+ * Independent Cargo workspace (`edition = "2024"`, `rust-version = "1.92"`), isolated from Verus toolchain.
+ */
+export const PYKEIO_ORT_PIN: OptInReflexModelPin = {
+  id: "pykeio-ort",
+  name: "pykeio/ort Rust ONNX Runtime Wrapper (load-dynamic)",
+  role: "s0-runtime-crate",
+  spdxLicense: "MIT OR Apache-2.0",
+  githubRepo: "pykeio/ort",
+  githubRevision: "9e920aa10c875d4bba931978cd2ebd68262f2e2f",
+  crateVersion: "2.0.0-rc.15",
+  rustEdition: "2024",
+  rustMsrv: "1.92",
+  defaultEnabled: false,
+  optInOnly: true,
+  estimatedVramGb: 0,
+  onnxFile: null,
+  notes:
+    "MIT OR Apache-2.0 Rust ONNX Runtime dynamic-binding reference for independent hands/astra-reflex workspace.",
+};
+
+export const OPT_IN_REFLEX_MODEL_PINS: Readonly<
+  Record<OptInReflexModelPinId, OptInReflexModelPin>
+> = {
+  "rf-detr": RF_DETR_PIN,
+  "d-fine-n": D_FINE_PIN,
+  "nightwatch-0.8b": NIGHTWATCH_0_8B_PIN,
+  "smolvlm2-256m": SMOLVLM2_256M_PIN,
+  "smolvlm2-500m": SMOLVLM2_500M_PIN,
+  "pykeio-ort": PYKEIO_ORT_PIN,
+};
