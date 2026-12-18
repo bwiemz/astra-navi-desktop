@@ -90,6 +90,7 @@ import { mountHouseholdRoomsPanel } from "./settings/householdRoomsController.ts
 import { mountReachyEmbodimentPanel } from "./settings/reachyEmbodimentController.ts";
 import { mountSmartTurnPanel } from "./settings/smartTurnController.ts";
 import { mountMemoryV7Panel } from "./settings/memoryV7Controller.ts";
+import { mountTruthfulnessPanel } from "./settings/truthfulnessController.ts";
 import {
   showTacticalOfficer,
   showTacticalOfficerStatus,
@@ -805,6 +806,7 @@ mountHouseholdRoomsPanel(bridge, { autoLoad: true });
 mountReachyEmbodimentPanel(bridge, { autoLoad: true });
 mountSmartTurnPanel(bridge, { autoLoad: true });
 mountMemoryV7Panel(bridge, { autoLoad: true });
+mountTruthfulnessPanel(bridge, { autoLoad: true });
 wireTacticalOfficer(show, save);
 bridge.onWebcamStatus?.(showWebcamStatus);
 bridge.onPerchStatus?.(showPerchStatus);

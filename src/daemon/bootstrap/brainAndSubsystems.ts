@@ -19,6 +19,7 @@ import {
 import type { MemoryStore } from "../../core/memory.ts";
 import { registerMemorySubsystem } from "../../core/memoryExport.ts";
 import type { ModelCallGate } from "../../core/modelCallGate.ts";
+import { createDefaultOnnxSpanVerifier } from "../../core/onnxSpanVerifier.ts";
 import { deckLogFile, historyFile } from "../../core/paths.ts";
 import type { ProviderAdapter } from "../../core/providers/index.ts";
 import { notePlainCopyLeft, plainFileIsHers } from "../../core/sealedSince.ts";
@@ -140,11 +141,14 @@ export function createDaemonBrain(ctx: CreateDaemonBrainContext): Brain {
   const companionState = daemon.getCompanionState();
   const openLoops = daemon.getOpenLoops();
   const ideBridgeServer = daemon.getIdeBridgeServer();
+  const onnxSpanVerifier = daemon.getOnnxSpanVerifier() ?? createDefaultOnnxSpanVerifier();
+  if (onnxSpanVerifier) daemon.setOnnxSpanVerifier(onnxSpanVerifier);
 
   return new Brain({
     config,
     memory,
     recall,
+    ...(onnxSpanVerifier ? { onnxSpanVerifier } : {}),
     ...(connectorManager ? { connectors: connectorManager } : {}),
     ...(skillLoader ? { skillLoader } : {}),
     learner,

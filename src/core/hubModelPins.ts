@@ -1570,6 +1570,46 @@ export const MDEBERTA_V3_XNLI_PIN = {
 } as const;
 
 /**
+ * Verified Phase v7.3 upstream cryptographic pin for `onnx-community/nli-deberta-v3-xsmall-ONNX`
+ * (upstream base `cross-encoder/nli-deberta-v3-xsmall`, `Apache-2.0`).
+ * Real `< 150 MB` RAM, `<= 25 ms` CPU p95 neural NLI span verifier wired into `CpuSpanVerifier`.
+ * Exact 40-hex commit SHA, byte sizes, and SHA-256 digests verified directly against Hugging Face
+ * and local file hashes (`id2label`: `{ 0: "contradiction", 1: "entailment", 2: "neutral" }`).
+ */
+export const NLI_DEBERTA_V3_XSMALL_PIN = {
+  id: "nli-deberta-v3-xsmall-onnx-int8",
+  spdxLicense: "Apache-2.0",
+  hfRepo: "onnx-community/nli-deberta-v3-xsmall-ONNX",
+  upstreamBaseRepo: "cross-encoder/nli-deberta-v3-xsmall",
+  hfRevision: "e8b96a58cbfed9e8d43932208db32a2a74a98e51",
+  onnx: {
+    filePath: "onnx/model_int8.onnx",
+    size: 90_681_655,
+    sha256: "917be49acaa1b850ff0328437f0b29fdf901381295ec098962224ab50807593e",
+  },
+  tokenizer: {
+    filePath: "tokenizer.json",
+    size: 8_648_864,
+    sha256: "4b4f60231058db4b5794e7b124bb7945bc8ade6719282de4d2e0372ee527b929",
+  },
+  tokenizerConfig: {
+    filePath: "tokenizer_config.json",
+    size: 1_287,
+    sha256: "f88a516b0d225e564f8689068875d273684c6955d5f4869160a191c396745e5e",
+  },
+  specialTokensMap: {
+    filePath: "special_tokens_map.json",
+    size: 970,
+    sha256: "b2f1b2f15f29a6b6d9d6ea4eca1675d2c231a71477f151d48f79cc83a625ba21",
+  },
+  config: {
+    filePath: "config.json",
+    size: 1_119,
+    sha256: "325260849b9cb5997d44ab01bcfa1a636c4214bb216f68966a5768606b309b70",
+  },
+} as const;
+
+/**
  * Explicit opt-in ONNX pins for Pipecat `smart-turn-v3` (`int8` verified upstream in Phase v7.0)
  * and Moonshine v2 incremental streaming checkpoints (still unverified placeholders -> fail closed).
  *

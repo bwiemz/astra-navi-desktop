@@ -22,6 +22,10 @@ import { withoutSecrets } from "./secrets.ts";
 
 export const CONFIDENCE_ABSTAIN_MARKER = "[CONFIDENCE: ABSTAIN]" as const;
 export const DEFAULT_CONFORMAL_ALPHA = 0.1;
+/** Phase v7.3 default split-conformal risk-control target (`alpha = 0.05`). */
+export const DEFAULT_V73_CONFORMAL_ALPHA = 0.05;
+/** Hard Phase v7.3 ceiling on false-abstention increase over known facts (`<= 3%`). */
+export const MAX_ABSTENTION_INFLATION_RATE = 0.03;
 export const DEFAULT_TIER1_ESCALATION_ENTROPY = 1.15;
 export const DEFAULT_TIER1_PEAK_ENTROPY = 2.05;
 export const DEFAULT_MIN_CALIBRATION_SAMPLES = 5;
@@ -546,7 +550,7 @@ export interface ConformalCalibrationSample {
 export interface ConformalCalibrationProfile {
   schemaVersion: 1;
   modelTier: ConformalModelTier;
-  /** Target miscoverage / false-claim rate alpha (e.g., 0.10 => >= 90% verified coverage). */
+  /** Target miscoverage / false-claim rate alpha (e.g., 0.05 => >= 95% verified coverage). */
   alpha: number;
   /** Calibrated split-conformal abstention threshold tau_hat in `[0, 1]`. */
   threshold: number;
@@ -558,6 +562,74 @@ export interface ConformalCalibrationProfile {
   /** Empirical abstention rate on the calibration set. */
   empiricalAbstentionRate: number;
   calibratedAt: string;
+  /** Optional Phase v7.3 single-pass split-conformal risk-control metadata. */
+  calibrationMode?: "single_pass_logprob_margin" | "tier1_kle_fusion";
+  factualSampleCount?: number;
+  toolTruthSampleCount?: number;
+  baselineFalseAbstentionRate?: number;
+  calibratedFalseAbstentionRate?: number;
+  abstentionInflationDelta?: number;
+  maxAbstentionInflationRate?: number;
+  inflationCeilingEnforced?: boolean;
+  inflationCeilingPassed?: boolean;
+}
+
+export interface SinglePassLogprobMarginReport {
+  /** Number of scored content tokens (excluding leading mood tag tokens when skipped). */
+  tokenCount: number;
+  /** Mean top1-vs-top2 probability margin across content tokens in `[0, 1]`. */
+  meanMargin: number;
+  /** 10th-percentile probability margin (captures weakest factual token span). */
+  p10Margin: number;
+  /** Minimum probability margin observed. */
+  minMargin: number;
+  /** Mean negative log-probability (surprisal in nats). */
+  meanNegLogprob: number;
+  /** 90th-percentile negative log-probability. */
+  p90NegLogprob: number;
+  /** Mean token Shannon entropy (nats). */
+  meanEntropy: number;
+  /** 90th-percentile token Shannon entropy (nats). */
+  p90Entropy: number;
+  /** Unified single-pass nonconformity score in `[0, 1]` (higher = more uncertain). */
+  nonconformityScore: number;
+  /** Wall-clock CPU latency for scoring (ms; typically < 0.5 ms). */
+  latencyMs: number;
+}
+
+export interface SinglePassCalibrationSample {
+  id: string;
+  /** Held-out calibration domain split (`factual` or `tool_truth`). */
+  split: "factual" | "tool_truth";
+  modelTier: ConformalModelTier;
+  /** Pre-computed single-pass nonconformity score in `[0, 1]` (or derived from `logprobs`). */
+  nonconformityScore?: number;
+  /** Optional raw single-pass token logprobs used to compute `nonconformityScore`. */
+  logprobs?: readonly TokenLogprobEntry[];
+  /** True when the candidate reply contained a hallucination / unverified factual error. */
+  isError: boolean;
+  /** True when the unguarded baseline already abstained on this item (default: false). */
+  baselineAbstained?: boolean;
+}
+
+export interface SinglePassConformalProfile extends ConformalCalibrationProfile {
+  calibrationMode: "single_pass_logprob_margin";
+  factualSampleCount: number;
+  toolTruthSampleCount: number;
+  baselineFalseAbstentionRate: number;
+  calibratedFalseAbstentionRate: number;
+  abstentionInflationDelta: number;
+  maxAbstentionInflationRate: number;
+  inflationCeilingEnforced: boolean;
+  inflationCeilingPassed: boolean;
+  empiricalKnownFactAnswerRate: number;
+}
+
+export interface SinglePassAbstentionDecision extends ConformalAbstentionDecision {
+  singlePass: true;
+  zeroMultiSampleLatency: true;
+  marginReport: SinglePassLogprobMarginReport;
+  abstentionInflationCeiling: number;
 }
 
 export interface ConformalAbstentionDecision {
@@ -568,7 +640,7 @@ export interface ConformalAbstentionDecision {
   threshold: number;
   alpha: number;
   modelTier: ConformalModelTier;
-  sourceSignals: ("tier1_nprobs" | "tier2_kle" | "hidden_state_probe")[];
+  sourceSignals: ("tier1_nprobs" | "tier2_kle" | "hidden_state_probe" | "single_pass_logprob_margin")[];
   marker: string | null;
   guardedReply?: string;
   reason: string;
@@ -823,6 +895,449 @@ export function evaluateConformalAbstention(input: {
     marker: CONFIDENCE_ABSTAIN_MARKER,
     guardedReply: `${withoutSecrets(input.replyText).trim()}\n\n(Note: confidence on part of this answer was low — please verify or ask me to check a source directly.)`,
     reason: `Standard mode hedged uncertain reply: uncertainty ${score.toFixed(3)} > tau_hat ${input.profile.threshold.toFixed(3)}.`,
+  };
+}
+
+// ─── Phase v7.3 Single-Pass Split-Conformal Logprob/Margin Abstention ─────────
+
+function computeTokenProbabilityMargin(entry: TokenLogprobEntry): number {
+  const top = entry.topLogprobs;
+  if (Array.isArray(top) && top.length >= 2) {
+    let p1 = 0;
+    let p2 = 0;
+    for (const cand of top) {
+      if (typeof cand.logprob !== "number" || !Number.isFinite(cand.logprob)) continue;
+      const p = Math.max(0, Math.min(1, Math.exp(Math.min(0, cand.logprob))));
+      if (p >= p1) {
+        p2 = p1;
+        p1 = p;
+      } else if (p > p2) {
+        p2 = p;
+      }
+    }
+    return Math.max(0, Math.min(1, p1 - p2));
+  }
+  const lp =
+    typeof entry.logprob === "number" && Number.isFinite(entry.logprob) ? entry.logprob : 0;
+  const p1 = Math.max(0, Math.min(1, Math.exp(Math.min(0, lp))));
+  const residualSecond = Math.max(0, 1 - p1);
+  return Math.max(0, Math.min(1, p1 - residualSecond));
+}
+
+function stripLeadingMoodTagTokens(
+  logprobs: readonly TokenLogprobEntry[],
+): readonly TokenLogprobEntry[] {
+  if (logprobs.length === 0) return logprobs;
+  let prefix = "";
+  let closeIdx = -1;
+  const limit = Math.min(logprobs.length, 8);
+  for (let i = 0; i < limit; i += 1) {
+    prefix += logprobs[i]?.token ?? "";
+    if (/^\s*\[\[[a-z]+\]\]\s*$/i.test(prefix)) {
+      closeIdx = i;
+      break;
+    }
+    if (prefix.trim().length > 0 && !prefix.trimStart().startsWith("[")) {
+      return logprobs;
+    }
+  }
+  if (closeIdx >= 0 && closeIdx + 1 < logprobs.length) {
+    return logprobs.slice(closeIdx + 1);
+  }
+  return logprobs;
+}
+
+/**
+ * Phase v7.3 single-pass token-logprob + probability-margin nonconformity scorer.
+ * Runs in one O(N) CPU pass (< 0.5 ms) over primary generation logprobs with zero extra LLM
+ * samples, keeping voice turn latency completely unaffected.
+ */
+export function computeSinglePassLogprobMarginScore(
+  logprobs: readonly TokenLogprobEntry[],
+  options: { skipLeadingMoodTag?: boolean } = {},
+): SinglePassLogprobMarginReport {
+  const startedAt = performance.now();
+  const effective =
+    options.skipLeadingMoodTag !== false ? stripLeadingMoodTagTokens(logprobs) : logprobs;
+  if (effective.length === 0) {
+    return {
+      tokenCount: 0,
+      meanMargin: 1,
+      p10Margin: 1,
+      minMargin: 1,
+      meanNegLogprob: 0,
+      p90NegLogprob: 0,
+      meanEntropy: 0,
+      p90Entropy: 0,
+      nonconformityScore: 0,
+      latencyMs: Number((performance.now() - startedAt).toFixed(3)),
+    };
+  }
+
+  const margins: number[] = [];
+  const negLogprobs: number[] = [];
+  const entropies: number[] = [];
+  let sumMargin = 0;
+  let sumNll = 0;
+  let sumEntropy = 0;
+  let minMargin = 1;
+
+  for (const entry of effective) {
+    const margin = computeTokenProbabilityMargin(entry);
+    const lp =
+      typeof entry.logprob === "number" && Number.isFinite(entry.logprob) ? entry.logprob : 0;
+    const nll = Math.max(0, Math.min(10, -Math.min(0, lp)));
+    const ent = computeTokenShannonEntropy(entry);
+    margins.push(margin);
+    negLogprobs.push(nll);
+    entropies.push(ent);
+    sumMargin += margin;
+    sumNll += nll;
+    sumEntropy += ent;
+    if (margin < minMargin) minMargin = margin;
+  }
+
+  const n = effective.length;
+  const meanMargin = sumMargin / n;
+  const meanNegLogprob = sumNll / n;
+  const meanEntropy = sumEntropy / n;
+
+  const sortedMargins = [...margins].sort((a, b) => a - b);
+  const p10MarginIdx = Math.min(n - 1, Math.floor(n * 0.1));
+  const p10Margin = sortedMargins[p10MarginIdx] ?? minMargin;
+
+  const sortedNll = [...negLogprobs].sort((a, b) => a - b);
+  const p90NllIdx = Math.min(n - 1, Math.floor(n * 0.9));
+  const p90NegLogprob = sortedNll[p90NllIdx] ?? meanNegLogprob;
+
+  const sortedEnt = [...entropies].sort((a, b) => a - b);
+  const p90EntIdx = Math.min(n - 1, Math.floor(n * 0.9));
+  const p90Entropy = sortedEnt[p90EntIdx] ?? meanEntropy;
+
+  // Monotonic [0, 1] nonconformity score: blends top1-vs-top2 margin deficit with surprisal/entropy.
+  const marginDeficitMean = 1 - meanMargin;
+  const marginDeficitP10 = 1 - p10Margin;
+  const surprisalRisk = 1 - Math.exp(-(meanNegLogprob * 0.55 + meanEntropy * 0.25 + p90NegLogprob * 0.1));
+  const rawScore = 0.42 * marginDeficitMean + 0.28 * marginDeficitP10 + 0.3 * surprisalRisk;
+  const nonconformityScore = Number(Math.max(0, Math.min(1, rawScore)).toFixed(4));
+
+  return {
+    tokenCount: n,
+    meanMargin: Number(meanMargin.toFixed(4)),
+    p10Margin: Number(p10Margin.toFixed(4)),
+    minMargin: Number(minMargin.toFixed(4)),
+    meanNegLogprob: Number(meanNegLogprob.toFixed(4)),
+    p90NegLogprob: Number(p90NegLogprob.toFixed(4)),
+    meanEntropy: Number(meanEntropy.toFixed(4)),
+    p90Entropy: Number(p90Entropy.toFixed(4)),
+    nonconformityScore,
+    latencyMs: Number((performance.now() - startedAt).toFixed(3)),
+  };
+}
+
+/**
+ * Calibrates a single-pass split-conformal risk-control profile (`alpha = 0.05` default) over a
+ * held-out factual + tool-truth calibration split while strictly enforcing the Phase v7.3 hard
+ * **Abstention Inflation Ceiling** (`<= 3%` false-abstention increase on known facts).
+ */
+export function calibrateSinglePassConformalRiskControl(
+  samples: readonly SinglePassCalibrationSample[],
+  options: {
+    modelTier?: ConformalModelTier;
+    alpha?: number;
+    maxAbstentionInflationRate?: number;
+    baselineFalseAbstentionRate?: number;
+    now?: () => Date;
+  } = {},
+): SinglePassConformalProfile {
+  const modelTier = options.modelTier ?? samples[0]?.modelTier ?? "default";
+  const finiteAlpha =
+    typeof options.alpha === "number" && Number.isFinite(options.alpha)
+      ? options.alpha
+      : DEFAULT_V73_CONFORMAL_ALPHA;
+  const alpha = Math.max(0.01, Math.min(0.25, finiteAlpha));
+  const finiteMaxInflation =
+    typeof options.maxAbstentionInflationRate === "number" &&
+    Number.isFinite(options.maxAbstentionInflationRate)
+      ? options.maxAbstentionInflationRate
+      : MAX_ABSTENTION_INFLATION_RATE;
+  const maxInflation = Math.max(0.005, Math.min(0.1, finiteMaxInflation));
+  const nowIso = (options.now ?? (() => new Date()))().toISOString();
+
+  const scored: {
+    id: string;
+    split: "factual" | "tool_truth";
+    score: number;
+    isError: boolean;
+    baselineAbstained: boolean;
+  }[] = [];
+
+  for (const s of samples) {
+    if (options.modelTier !== undefined && s.modelTier !== options.modelTier) continue;
+    let score: number | null = null;
+    if (typeof s.nonconformityScore === "number" && Number.isFinite(s.nonconformityScore)) {
+      score = Math.max(0, Math.min(1, s.nonconformityScore));
+    } else if (Array.isArray(s.logprobs) && s.logprobs.length > 0) {
+      score = computeSinglePassLogprobMarginScore(s.logprobs).nonconformityScore;
+    }
+    if (score === null) continue;
+    scored.push({
+      id: s.id,
+      split: s.split,
+      score,
+      isError: s.isError === true,
+      baselineAbstained: s.baselineAbstained === true,
+    });
+  }
+
+  const factualCount = scored.filter((s) => s.split === "factual").length;
+  const toolTruthCount = scored.filter((s) => s.split === "tool_truth").length;
+  const correctItems = scored.filter((s) => !s.isError);
+  const errorItems = scored.filter((s) => s.isError);
+
+  const baselineFalseAbstentionRate =
+    typeof options.baselineFalseAbstentionRate === "number" &&
+    Number.isFinite(options.baselineFalseAbstentionRate)
+      ? Math.max(0, Math.min(1, options.baselineFalseAbstentionRate))
+      : correctItems.length > 0
+        ? correctItems.filter((s) => s.baselineAbstained).length / correctItems.length
+        : 0;
+
+  if (scored.length < DEFAULT_MIN_CALIBRATION_SAMPLES) {
+    const fallbackTau = Number(Math.max(0.55, Math.min(0.85, 0.72 - alpha * 0.4)).toFixed(4));
+    return {
+      schemaVersion: 1,
+      modelTier,
+      alpha,
+      threshold: fallbackTau,
+      sampleCount: scored.length,
+      correctSampleCount: correctItems.length,
+      errorSampleCount: errorItems.length,
+      empiricalErrorRateOnAdmitted: 0,
+      empiricalAbstentionRate: 0,
+      calibratedAt: nowIso,
+      calibrationMode: "single_pass_logprob_margin",
+      factualSampleCount: factualCount,
+      toolTruthSampleCount: toolTruthCount,
+      baselineFalseAbstentionRate: Number(baselineFalseAbstentionRate.toFixed(4)),
+      calibratedFalseAbstentionRate: Number(baselineFalseAbstentionRate.toFixed(4)),
+      abstentionInflationDelta: 0,
+      maxAbstentionInflationRate: Number(maxInflation.toFixed(4)),
+      inflationCeilingEnforced: false,
+      inflationCeilingPassed: true,
+      empiricalKnownFactAnswerRate: Number((1 - baselineFalseAbstentionRate).toFixed(4)),
+    };
+  }
+
+  // Step 1: Split-conformal risk-control threshold targeting (admittedErrors + 1)/(totalN + 1) <= alpha
+  const baseProfile = calibrateConformalThreshold(
+    scored.map((s) => ({
+      id: s.id,
+      modelTier,
+      uncertaintyScore: s.score,
+      isError: s.isError,
+    })),
+    { modelTier, alpha, now: options.now },
+  );
+
+  let selectedTau = baseProfile.threshold;
+  let inflationCeilingEnforced = false;
+
+  // Step 2: Enforce hard Abstention Inflation Ceiling (<= maxInflation increase on known facts).
+  if (correctItems.length > 0) {
+    const maxAllowedFalseAbstention = Math.min(1, baselineFalseAbstentionRate + maxInflation);
+    const computeFalseAbstention = (tau: number): number => {
+      let falseAbstains = 0;
+      for (const item of correctItems) {
+        if (item.score > tau) falseAbstains += 1;
+      }
+      return falseAbstains / correctItems.length;
+    };
+
+    if (computeFalseAbstention(selectedTau) > maxAllowedFalseAbstention + 1e-12) {
+      const sortedCorrect = correctItems.map((s) => s.score).sort((a, b) => a - b);
+      const maxFalseAbstainCount = Math.floor(maxAllowedFalseAbstention * sortedCorrect.length + 1e-9);
+      const mustAdmitCount = Math.max(0, sortedCorrect.length - maxFalseAbstainCount);
+      const guardTau =
+        mustAdmitCount === 0
+          ? 0.05
+          : (sortedCorrect[Math.min(sortedCorrect.length - 1, mustAdmitCount - 1)] ?? 0.95);
+      selectedTau = Math.max(selectedTau, Math.min(0.98, guardTau));
+      inflationCeilingEnforced = true;
+    }
+  }
+
+  let admittedTotal = 0;
+  let admittedErrors = 0;
+  let falseAbstainedCorrect = 0;
+  for (const item of scored) {
+    if (item.score <= selectedTau) {
+      admittedTotal += 1;
+      if (item.isError) admittedErrors += 1;
+    } else if (!item.isError) {
+      falseAbstainedCorrect += 1;
+    }
+  }
+
+  const calibratedFalseAbstentionRate =
+    correctItems.length > 0 ? falseAbstainedCorrect / correctItems.length : 0;
+  const abstentionInflationDelta = Math.max(
+    0,
+    calibratedFalseAbstentionRate - baselineFalseAbstentionRate,
+  );
+  const inflationCeilingPassed = abstentionInflationDelta <= maxInflation + 1e-9;
+
+  return {
+    schemaVersion: 1,
+    modelTier,
+    alpha,
+    threshold: Number(Math.max(0.05, Math.min(0.98, selectedTau)).toFixed(4)),
+    sampleCount: scored.length,
+    correctSampleCount: correctItems.length,
+    errorSampleCount: errorItems.length,
+    empiricalErrorRateOnAdmitted:
+      admittedTotal > 0 ? Number((admittedErrors / admittedTotal).toFixed(4)) : 0,
+    empiricalAbstentionRate: Number(((scored.length - admittedTotal) / scored.length).toFixed(4)),
+    calibratedAt: nowIso,
+    calibrationMode: "single_pass_logprob_margin",
+    factualSampleCount: factualCount,
+    toolTruthSampleCount: toolTruthCount,
+    baselineFalseAbstentionRate: Number(baselineFalseAbstentionRate.toFixed(4)),
+    calibratedFalseAbstentionRate: Number(calibratedFalseAbstentionRate.toFixed(4)),
+    abstentionInflationDelta: Number(abstentionInflationDelta.toFixed(4)),
+    maxAbstentionInflationRate: Number(maxInflation.toFixed(4)),
+    inflationCeilingEnforced,
+    inflationCeilingPassed,
+    empiricalKnownFactAnswerRate: Number((1 - calibratedFalseAbstentionRate).toFixed(4)),
+  };
+}
+
+/**
+ * Evaluates single-pass split-conformal abstention over primary generation token logprobs
+ * (0 extra LLM calls, < 0.5 ms CPU — safe on live voice turns).
+ */
+export function evaluateSinglePassConformalAbstention(input: {
+  replyText: string;
+  tokenLogprobs: readonly TokenLogprobEntry[];
+  profile: ConformalCalibrationProfile;
+  strictVerifiedMode?: boolean;
+  hedgeInStandardMode?: boolean;
+  abstentionInflationCeiling?: number;
+}): SinglePassAbstentionDecision {
+  const strict = input.strictVerifiedMode === true;
+  const finiteCeiling =
+    typeof input.abstentionInflationCeiling === "number" &&
+    Number.isFinite(input.abstentionInflationCeiling)
+      ? input.abstentionInflationCeiling
+      : MAX_ABSTENTION_INFLATION_RATE;
+  const ceiling = Math.max(0.005, Math.min(0.1, finiteCeiling));
+  const safeAlpha =
+    typeof input.profile.alpha === "number" && Number.isFinite(input.profile.alpha)
+      ? Math.max(0.01, Math.min(0.25, input.profile.alpha))
+      : DEFAULT_V73_CONFORMAL_ALPHA;
+  const safeThreshold =
+    typeof input.profile.threshold === "number" && Number.isFinite(input.profile.threshold)
+      ? Math.max(0.05, Math.min(0.98, input.profile.threshold))
+      : Number(Math.max(0.55, Math.min(0.85, 0.72 - safeAlpha * 0.4)).toFixed(4));
+  const marginReport = computeSinglePassLogprobMarginScore(input.tokenLogprobs);
+  const score = marginReport.nonconformityScore;
+
+  if (marginReport.tokenCount === 0) {
+    return {
+      singlePass: true,
+      zeroMultiSampleLatency: true,
+      marginReport,
+      abstentionInflationCeiling: ceiling,
+      action: "admit",
+      shouldAbstain: false,
+      strictVerifiedMode: strict,
+      combinedUncertainty: 0,
+      threshold: safeThreshold,
+      alpha: safeAlpha,
+      modelTier: input.profile.modelTier,
+      sourceSignals: [],
+      marker: null,
+      reason: "No single-pass token logprobs present; admitting reply.",
+    };
+  }
+
+  if (score <= safeThreshold) {
+    return {
+      singlePass: true,
+      zeroMultiSampleLatency: true,
+      marginReport,
+      abstentionInflationCeiling: ceiling,
+      action: "admit",
+      shouldAbstain: false,
+      strictVerifiedMode: strict,
+      combinedUncertainty: score,
+      threshold: safeThreshold,
+      alpha: safeAlpha,
+      modelTier: input.profile.modelTier,
+      sourceSignals: ["single_pass_logprob_margin"],
+      marker: null,
+      reason: `Single-pass logprob-margin nonconformity ${score.toFixed(3)} <= calibrated tau_hat ${safeThreshold.toFixed(3)} (alpha=${safeAlpha}, meanMargin=${marginReport.meanMargin.toFixed(3)}).`,
+    };
+  }
+
+  if (strict) {
+    return {
+      singlePass: true,
+      zeroMultiSampleLatency: true,
+      marginReport,
+      abstentionInflationCeiling: ceiling,
+      action: "abstain",
+      shouldAbstain: true,
+      strictVerifiedMode: true,
+      combinedUncertainty: score,
+      threshold: safeThreshold,
+      alpha: safeAlpha,
+      modelTier: input.profile.modelTier,
+      sourceSignals: ["single_pass_logprob_margin"],
+      marker: CONFIDENCE_ABSTAIN_MARKER,
+      guardedReply:
+        `${CONFIDENCE_ABSTAIN_MARKER} I am not sure enough to state that as verified fact ` +
+        `(single-pass uncertainty ${score.toFixed(2)} exceeded calibrated threshold ${safeThreshold.toFixed(2)}, alpha=${safeAlpha}). ` +
+        "Let me check a primary source or tool directly before confirming.",
+      reason: `Single-pass split-conformal abstention triggered: score ${score.toFixed(3)} > tau_hat ${safeThreshold.toFixed(3)} (alpha=${safeAlpha}, ceiling<=${(ceiling * 100).toFixed(1)}%).`,
+    };
+  }
+
+  if (input.hedgeInStandardMode === true) {
+    return {
+      singlePass: true,
+      zeroMultiSampleLatency: true,
+      marginReport,
+      abstentionInflationCeiling: ceiling,
+      action: "hedge",
+      shouldAbstain: false,
+      strictVerifiedMode: false,
+      combinedUncertainty: score,
+      threshold: safeThreshold,
+      alpha: safeAlpha,
+      modelTier: input.profile.modelTier,
+      sourceSignals: ["single_pass_logprob_margin"],
+      marker: CONFIDENCE_ABSTAIN_MARKER,
+      guardedReply: `${withoutSecrets(input.replyText).trim()}\n\n(Note: confidence on part of this answer was low — please verify or ask me to check a source directly.)`,
+      reason: `Single-pass standard mode hedged uncertain reply: score ${score.toFixed(3)} > tau_hat ${safeThreshold.toFixed(3)}.`,
+    };
+  }
+
+  return {
+    singlePass: true,
+    zeroMultiSampleLatency: true,
+    marginReport,
+    abstentionInflationCeiling: ceiling,
+    action: "admit",
+    shouldAbstain: false,
+    strictVerifiedMode: false,
+    combinedUncertainty: score,
+    threshold: safeThreshold,
+    alpha: safeAlpha,
+    modelTier: input.profile.modelTier,
+    sourceSignals: ["single_pass_logprob_margin"],
+    marker: null,
+    reason: `Single-pass nonconformity ${score.toFixed(3)} noted in non-strict mode (voice-safe admit; inflation ceiling <= ${(ceiling * 100).toFixed(1)}%).`,
   };
 }
 

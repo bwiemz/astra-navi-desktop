@@ -99,6 +99,10 @@ import type {
   VoiceStudioPackResultView,
 } from "../shared/nativeVoiceIpc.ts";
 import type {
+  TruthfulnessConfigureRequest,
+  TruthfulnessStatusView,
+} from "../shared/v73TruthfulnessIpc.ts";
+import type {
   PrivateMeshDiscoveryResult,
   PrivateMeshEndpointInput,
   PrivateMeshPairingCreateRequest,
@@ -713,6 +717,12 @@ const bridge: SettingsBridge = {
       ipcRenderer.invoke("voice:smart-turn-status") as Promise<SmartTurnStatusView>,
     configure: (patch: SmartTurnConfigureRequest) =>
       ipcRenderer.invoke("voice:smart-turn-configure", patch) as Promise<SmartTurnStatusView>,
+  },
+  truthfulness: {
+    getStatus: () =>
+      ipcRenderer.invoke("truthfulness:status") as Promise<TruthfulnessStatusView>,
+    configure: (patch: TruthfulnessConfigureRequest) =>
+      ipcRenderer.invoke("truthfulness:configure", patch) as Promise<TruthfulnessStatusView>,
   },
   tailscaleMesh: {
     discover: () =>

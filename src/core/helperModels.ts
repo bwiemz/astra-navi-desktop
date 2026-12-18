@@ -5,6 +5,7 @@ import {
   HUB_MODEL_PINS,
   isOptInVoiceModelPinVerified,
   MDEBERTA_V3_XNLI_PIN,
+  NLI_DEBERTA_V3_XSMALL_PIN,
   OMNIPARSER_ICON_DETECT_V3_SEAM,
   OPENCUA_7B_PIN,
   SMART_TURN_V3_PIN,
@@ -476,9 +477,9 @@ export function describeOptInVoiceHelper(
   };
 }
 
-// --- Phase v7.1 Track 1: Pinned Cross-Lingual NLI Helper Metadata (`MIT`) ---
+// --- Phase v7.1 & v7.3: Pinned CPU NLI Helper Metadata (`MIT` / `Apache-2.0`) ---
 
-export const OPT_IN_NLI_HELPER_KEYS = ["mdebertaV3Xnli"] as const;
+export const OPT_IN_NLI_HELPER_KEYS = ["mdebertaV3Xnli", "nliDebertaV3Xsmall"] as const;
 export type OptInNliHelperKey = (typeof OPT_IN_NLI_HELPER_KEYS)[number];
 
 export interface OptInNliHelperSpec {
@@ -486,7 +487,8 @@ export interface OptInNliHelperSpec {
   readonly pinId: string;
   readonly name: string;
   readonly repo: string;
-  readonly spdxLicense: "MIT";
+  readonly upstreamBaseRepo?: string;
+  readonly spdxLicense: "MIT" | "Apache-2.0";
   readonly revision: string;
   readonly localSubdir: string;
   readonly onnxFile: { readonly filePath: string; readonly size: number; readonly sha256: string };
@@ -495,13 +497,16 @@ export interface OptInNliHelperSpec {
   readonly purpose: string;
   readonly without: string;
   readonly approxBytes: number;
-  readonly hotPathAllowed: false;
+  readonly hotPathAllowed: boolean;
 }
 
 /**
- * Cryptographically pinned cross-lingual NLI helper (`MoritzLaurer/mDeBERTa-v3-base-mnli-xnli`,
- * `MIT`, commit `8adb042d524ecd5c26d3e3ba0e3fbcf7e2d0864c`). Runs strictly on memory writes
- * (`remember` supersession) and idle `SA-4` dreaming — never blocking interactive chat hot paths.
+ * Cryptographically pinned CPU NLI helpers:
+ * - `mdebertaV3Xnli`: `MoritzLaurer/mDeBERTa-v3-base-mnli-xnli` (`MIT`, commit
+ *   `8adb042d524ecd5c26d3e3ba0e3fbcf7e2d0864c`) for memory writes & idle dreaming (`hotPathAllowed: false`).
+ * - `nliDebertaV3Xsmall`: `onnx-community/nli-deberta-v3-xsmall-ONNX` (base
+ *   `cross-encoder/nli-deberta-v3-xsmall`, `Apache-2.0`, commit `e8b96a58cbfed9e8d43932208db32a2a74a98e51`)
+ *   for real `< 150 MB` RAM, `<= 25 ms` CPU p95 `CpuSpanVerifier` span verification (`hotPathAllowed: true`).
  */
 export const OPT_IN_NLI_HELPER_SPECS: Readonly<Record<OptInNliHelperKey, OptInNliHelperSpec>> = {
   mdebertaV3Xnli: {
@@ -524,6 +529,30 @@ export const OPT_IN_NLI_HELPER_SPECS: Readonly<Record<OptInNliHelperKey, OptInNl
       MDEBERTA_V3_XNLI_PIN.tokenizer.size +
       MDEBERTA_V3_XNLI_PIN.config.size,
     hotPathAllowed: false,
+  },
+  nliDebertaV3Xsmall: {
+    key: "nliDebertaV3Xsmall",
+    pinId: NLI_DEBERTA_V3_XSMALL_PIN.id,
+    name: "NLI DeBERTa-v3-xsmall (int8 ONNX)",
+    repo: NLI_DEBERTA_V3_XSMALL_PIN.hfRepo,
+    upstreamBaseRepo: NLI_DEBERTA_V3_XSMALL_PIN.upstreamBaseRepo,
+    spdxLicense: NLI_DEBERTA_V3_XSMALL_PIN.spdxLicense,
+    revision: NLI_DEBERTA_V3_XSMALL_PIN.hfRevision,
+    localSubdir: "nli/nli-deberta-v3-xsmall-onnx",
+    onnxFile: NLI_DEBERTA_V3_XSMALL_PIN.onnx,
+    tokenizerFile: NLI_DEBERTA_V3_XSMALL_PIN.tokenizer,
+    configFile: NLI_DEBERTA_V3_XSMALL_PIN.config,
+    purpose:
+      "verifies reply spans against tool receipts and turn evidence on CPU (< 150 MB RAM, <= 25 ms p95)",
+    without:
+      "she verifies reply spans with deterministic receipt and lexical matching only",
+    approxBytes:
+      NLI_DEBERTA_V3_XSMALL_PIN.onnx.size +
+      NLI_DEBERTA_V3_XSMALL_PIN.tokenizer.size +
+      NLI_DEBERTA_V3_XSMALL_PIN.tokenizerConfig.size +
+      NLI_DEBERTA_V3_XSMALL_PIN.specialTokensMap.size +
+      NLI_DEBERTA_V3_XSMALL_PIN.config.size,
+    hotPathAllowed: true,
   },
 };
 

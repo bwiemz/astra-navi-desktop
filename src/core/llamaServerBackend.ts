@@ -1,10 +1,10 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { createReadStream, existsSync, statSync } from "node:fs";
+import { createReadStream, existsSync, lstatSync, statSync } from "node:fs";
 import { chmod, lstat, mkdir, readdir, rm } from "node:fs/promises";
 import { createServer } from "node:net";
 import { homedir, hostname, totalmem } from "node:os";
-import { basename, join, resolve } from "node:path";
+import { basename, dirname, join, parse, resolve, sep } from "node:path";
 import { performance } from "node:perf_hooks";
 import type { ChatHistoryItem } from "node-llama-cpp";
 import {
@@ -1608,6 +1608,15 @@ export interface ManagedLlamaServerConfig {
   loraBaseModelSha256?: string | null;
   /** Optional LoRA scale override (default standard `1.0` via `--lora`). */
   loraScale?: number | null;
+  /**
+   * Opt-in strictly path-validated `llama-server` GGUF control vector (`--control-vector` /
+   * `--control-vector-scaled`). Disabled (`null`) by default; MUST pass A/B gating before use.
+   */
+  controlVectorPath?: string | null;
+  /** Optional control-vector strength multiplier (`-4..4`, finite; uses `--control-vector-scaled` when != 1). */
+  controlVectorScale?: number | null;
+  /** Optional inclusive positive 1-based layer range `[startLayer, endLayer]` for `--control-vector-layer-range`. */
+  controlVectorLayerRange?: readonly [number, number] | null;
 }
 
 export interface ResolvedManagedLoraSpec {
@@ -1631,6 +1640,9 @@ export const DEFAULT_MANAGED_LLAMA_SERVER_CONFIG: Readonly<ManagedLlamaServerCon
   parallelSlots: 2,
   enableJinja: true,
   enableStaticBasePrefixCache: false,
+  controlVectorPath: null,
+  controlVectorScale: null,
+  controlVectorLayerRange: null,
 };
 
 export interface ManagedLlamaServerStatus {
@@ -1799,6 +1811,12 @@ export interface LlamaServerCapabilities {
   supportsHiddenStateProbe?: boolean;
   /** Probed `--lora` GGUF adapter flag support. */
   supportsLora?: boolean;
+  /** Probed `--control-vector` GGUF steering vector flag support. */
+  supportsControlVector?: boolean;
+  /** Probed `--control-vector-scaled` scaled steering vector flag support. */
+  supportsControlVectorScaled?: boolean;
+  /** Probed `--control-vector-layer-range` steering layer range flag support. */
+  supportsControlVectorLayerRange?: boolean;
   /** Probed `--rpc` multi-GPU RPC flag support. */
   supportsRpc?: boolean;
 }
@@ -1871,6 +1889,9 @@ export function parseLlamaServerHelpOutput(
     supportsSpecDraftNMax: kvSpecCaps.supportsSpecDraftNMax,
     supportsHiddenStateProbe: kvSpecCaps.supportsHiddenStateProbe,
     supportsLora: hasHelpFlag(helpText, "--lora"),
+    supportsControlVector: hasHelpFlag(helpText, "--control-vector"),
+    supportsControlVectorScaled: hasHelpFlag(helpText, "--control-vector-scaled"),
+    supportsControlVectorLayerRange: hasHelpFlag(helpText, "--control-vector-layer-range"),
     supportsRpc: hasHelpFlag(helpText, "--rpc"),
   };
 }
@@ -1904,6 +1925,9 @@ function unprobedFallbackCapabilities(binaryPath: string, mtimeMs: number): Llam
     supportsFlashAttn: false,
     supportsAsymmetricKv: false,
     supportsLora: true,
+    supportsControlVector: false,
+    supportsControlVectorScaled: false,
+    supportsControlVectorLayerRange: false,
     supportsRpc: false,
   };
 }
@@ -2479,6 +2503,91 @@ function stripCliFlagPair(args: string[], flag: string): string[] {
  * `--api-key`, `-ngl`, optional unified `--mmproj` vision projector, strictly opt-in zero-PII
  * static base-prefix `--slot-save-path`, and strictly tunneled `--rpc` (`>= b12658`, loopback-only).
  */
+/**
+ * Walks every path component of `absPath` to verify that neither the target nor any existing
+ * ancestor directory is a symlink (tolerating macOS OS-root `/var`, `/tmp`, `/etc` aliases).
+ * When `requireTargetExists` is true (pre-spawn), the final file must exist and be a regular file.
+ */
+function hasSafeNonSymlinkControlVectorPath(absPath: string, requireTargetExists: boolean): boolean {
+  const normalized = resolve(absPath);
+  const parsed = parse(normalized);
+  const rel = normalized.slice(parsed.root.length);
+  const parts = rel.split(/[\\/]+/).filter(Boolean);
+  if (parts.length === 0) return false;
+
+  let cur = parsed.root;
+  for (let i = 0; i < parts.length; i += 1) {
+    const part = parts[i] ?? "";
+    cur = i === 0 ? `${parsed.root}${part}` : `${cur}${cur.endsWith(sep) ? "" : sep}${part}`;
+    const isFinal = i === parts.length - 1;
+    // macOS standard OS-root symlinks (/var -> /private/var, /tmp -> /private/tmp, /etc -> /private/etc)
+    if (
+      !isFinal &&
+      process.platform === "darwin" &&
+      (cur === "/var" || cur === "/tmp" || cur === "/etc")
+    ) {
+      continue;
+    }
+    try {
+      const st = lstatSync(cur);
+      if (st.isSymbolicLink()) return false;
+      if (isFinal) {
+        if (!st.isFile()) return false;
+      } else if (!st.isDirectory()) {
+        return false;
+      }
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === "ENOENT") {
+        if (requireTargetExists) return false;
+        // Synthetic unit-test paths (not yet on disk): stop once remaining components don't exist,
+        // having already verified every existing ancestor directory above is a real non-symlink dir.
+        return true;
+      }
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Strictly validates a `--control-vector` GGUF path with the same security bar as `draftModelPath`
+ * plus full-ancestor symlink rejection: rejects empty strings, leading `-` (flag injection),
+ * control chars (`< 0x20` / `0x7f`), `..` traversal, relative paths, non-`.gguf` extensions,
+ * symlinks, and any symlinked ancestor directory.
+ */
+export function isSafeControlVectorGgufPath(rawPath: string | null | undefined): rawPath is string {
+  if (!isSafeDraftModelGgufPath(rawPath)) return false;
+  const trimmed = rawPath.trim();
+  if (trimmed.startsWith("\\\\") || trimmed.startsWith("//")) return false;
+  return hasSafeNonSymlinkControlVectorPath(trimmed, false);
+}
+
+/** Validates an inclusive 1-based `--control-vector-layer-range` tuple `[start, end]`. */
+export function validateControlVectorLayerRange(
+  range: readonly [number, number] | null | undefined,
+): [number, number] | null {
+  if (range === undefined || range === null) return null;
+  if (!Array.isArray(range) || range.length !== 2) {
+    throw new Error("Refused llama-server --control-vector-layer-range: expected [startLayer, endLayer].");
+  }
+  const [start, end] = range;
+  if (
+    typeof start !== "number" ||
+    typeof end !== "number" ||
+    !Number.isInteger(start) ||
+    !Number.isInteger(end) ||
+    start < 1 ||
+    end > 512 ||
+    start > end
+  ) {
+    throw new Error(
+      `Refused llama-server --control-vector-layer-range: invalid bounds [${String(start)}, ${String(end)}] (must be integers 1 <= start <= end <= 512).`,
+    );
+  }
+  return [start, end];
+}
+
 export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput): {
   args: string[];
   gpuLayers: string;
@@ -2506,6 +2615,7 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
   ctxCheckpoints: number | null;
   hiddenStateProbeEnabled: boolean;
   activeLoraPath: string | null;
+  activeControlVectorPath: string | null;
   effectiveQuantProfile: EffectiveQuantProfileResolution;
 } {
   const cfg = input.config;
@@ -2739,6 +2849,44 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
     }
   }
 
+  // Phase v7.3 strictly path-validated `--control-vector` / `--control-vector-scaled` /
+  // `--control-vector-layer-range` seam (disabled by default; rejects `..`, `-`, control chars,
+  // relative paths, non-`.gguf`, and symlinks fail-closed).
+  const rawControlVectorPath = cfg.controlVectorPath?.trim() || null;
+  let activeControlVectorPath: string | null = null;
+  if (rawControlVectorPath) {
+    if (!isSafeControlVectorGgufPath(rawControlVectorPath)) {
+      throw new Error(
+        "Refused llama-server --control-vector: path must be an absolute non-symlink .gguf file without '..', leading '-', or control characters.",
+      );
+    }
+    const layerRange = validateControlVectorLayerRange(cfg.controlVectorLayerRange);
+    const rawScale = cfg.controlVectorScale;
+    let validatedScale: number | null = null;
+    if (rawScale !== undefined && rawScale !== null) {
+      if (typeof rawScale !== "number" || !Number.isFinite(rawScale) || rawScale < -4 || rawScale > 4) {
+        throw new Error(
+          `Refused llama-server --control-vector-scaled: invalid scale ${String(rawScale)} (must be finite in [-4, 4]).`,
+        );
+      }
+      validatedScale = rawScale;
+    }
+    const controlVectorSupported = caps === null ? true : caps.supportsControlVector === true;
+    if (controlVectorSupported) {
+      const scaledSupported = caps === null ? true : caps.supportsControlVectorScaled === true;
+      if (validatedScale !== null && Math.abs(validatedScale - 1) > 1e-6 && scaledSupported) {
+        args.push("--control-vector-scaled", rawControlVectorPath, String(validatedScale));
+      } else {
+        args.push("--control-vector", rawControlVectorPath);
+      }
+      const rangeSupported = caps === null ? true : caps.supportsControlVectorLayerRange === true;
+      if (layerRange && rangeSupported) {
+        args.push("--control-vector-layer-range", String(layerRange[0]), String(layerRange[1]));
+      }
+      activeControlVectorPath = rawControlVectorPath;
+    }
+  }
+
   const mmprojPath = cfg.mmprojPath?.trim() || null;
   const unifiedVision = mmprojPath !== null;
   if (mmprojPath) {
@@ -2949,6 +3097,7 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
     ctxCheckpoints,
     hiddenStateProbeEnabled,
     activeLoraPath,
+    activeControlVectorPath,
     effectiveQuantProfile,
   };
 }
@@ -4738,6 +4887,28 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
         this.specAutoDisabledBaseKey = null;
       }
       const effectiveSpecMode = specDisabledForConfig ? ("none" as const) : cfg.speculativeMode;
+      if (cfg.controlVectorPath?.trim()) {
+        const cvPath = cfg.controlVectorPath.trim();
+        if (!isSafeControlVectorGgufPath(cvPath) || !hasSafeNonSymlinkControlVectorPath(cvPath, true)) {
+          throw new Error(
+            "Refused llama-server --control-vector: path must be an existing regular .gguf file with zero symlinks in the target or ancestor directories.",
+          );
+        }
+        const cvStat = await lstat(cvPath).catch(() => null);
+        if (!cvStat || cvStat.isSymbolicLink() || !cvStat.isFile()) {
+          throw new Error(
+            "Refused llama-server --control-vector: target must exist on disk as a regular non-symlink .gguf file.",
+          );
+        }
+        // Extra check on parent dir via async lstat to guard against last-moment swap
+        const parentStat = await lstat(dirname(resolve(cvPath))).catch(() => null);
+        if (!parentStat || parentStat.isSymbolicLink() || !parentStat.isDirectory()) {
+          throw new Error(
+            "Refused llama-server --control-vector: parent directory must be a real non-symlink directory.",
+          );
+        }
+      }
+
       const built = buildManagedLlamaServerArgs({
         config: {
           ...cfg,
@@ -5311,6 +5482,12 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       } else if (input.options.maxParallelFunctionCalls === 1) {
         bodyPayload["parallel_tool_calls"] = false;
       }
+    } else if (
+      !enableThinking &&
+      typeof input.options.grammar === "string" &&
+      input.options.grammar.trim().length > 0
+    ) {
+      bodyPayload["grammar"] = input.options.grammar;
     }
 
     const deadline = this.newStreamDeadline();
@@ -5348,27 +5525,37 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
         !deadline.signal.aborted &&
         /HTTP (?:400|422)\b/i.test(msg) &&
         /\blogprobs?\b|top_logprobs/i.test(msg);
-      if (!canFallbackWithoutLogprobs) {
+      const canFallbackWithoutGrammar =
+        typeof bodyPayload["grammar"] === "string" &&
+        !input.options.signal?.aborted &&
+        !deadline.signal.aborted &&
+        /HTTP (?:400|422)\b/i.test(msg) &&
+        /\bgrammar\b|gbnf|parse/i.test(msg);
+      if (!canFallbackWithoutLogprobs && !canFallbackWithoutGrammar) {
         deadline.dispose();
         cleanupStepSignal();
         throw err;
       }
-      // Graceful fallback if a server build still rejects `logprobs` (e.g. with tools):
-      // drop `logprobs`/`top_logprobs` and retry with SSE streaming so the turn completes.
+      // Graceful fallback if a server build rejects `logprobs` or `grammar`: drop the rejected
+      // field(s) and retry cleanly so the turn always completes.
       const fallbackPayload: Record<string, unknown> = {
         ...bodyPayload,
-        stream: true,
-        return_progress: true,
+        ...(canFallbackWithoutLogprobs ? { stream: true, return_progress: true } : {}),
       };
-      delete fallbackPayload["logprobs"];
-      delete fallbackPayload["top_logprobs"];
-      actualStream = true;
+      if (canFallbackWithoutLogprobs) {
+        delete fallbackPayload["logprobs"];
+        delete fallbackPayload["top_logprobs"];
+        actualStream = true;
+      }
+      if (canFallbackWithoutGrammar) {
+        delete fallbackPayload["grammar"];
+      }
       try {
         res = await this.postChatCompletion(
           conn,
           fallbackPayload,
           stepAbortController.signal,
-          "text/event-stream",
+          actualStream ? "text/event-stream" : "application/json",
           {
             enableThinking,
             slotId: stepSlotId,

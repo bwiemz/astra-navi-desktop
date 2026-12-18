@@ -124,6 +124,7 @@ import { consentRequiredMessage, createModelCallGate, OffMachineRefusedError, ty
 import type { ModelRouter, TaskRoutingContext } from "../core/modelRouter.ts";
 import type { ManagedLlamaServerBackend } from "../core/llamaServerBackend.ts";
 import type { NoticeWatch } from "../core/notices.ts";
+import type { OnnxSpanVerifier, OnnxSpanVerifierStatus } from "../core/onnxSpanVerifier.ts";
 import { hasRoutableNetworkInterface, OfflineCoordinator, type DeferredOutboxJob, type OfflineState } from "../core/offlineCoordinator.ts";
 import { offMachineConsentKey, type EffectiveInferenceLocality } from "../core/openaiBackend.ts";
 import type { PolicyContext } from "../core/permissions.ts";
@@ -410,6 +411,7 @@ export class AstraDaemon {
   private archive: ConversationArchive | null = null;
   private actions: ActionLog | null = null;
   private visionSidecar: LlamaVisionSidecar | null = null;
+  private onnxSpanVerifier: OnnxSpanVerifier | null = null;
   private sight: Sight | null = null;
   private noticeWatch: NoticeWatch | null = null;
   private reach: Reach | null = null;
@@ -984,6 +986,15 @@ export class AstraDaemon {
   }
   getVisionSidecar(): LlamaVisionSidecar | null {
     return this.visionSidecar;
+  }
+  getOnnxSpanVerifier(): OnnxSpanVerifier | null {
+    return this.onnxSpanVerifier;
+  }
+  setOnnxSpanVerifier(verifier: OnnxSpanVerifier | null): void {
+    this.onnxSpanVerifier = verifier;
+  }
+  getOnnxSpanVerifierStatus(): OnnxSpanVerifierStatus | null {
+    return this.onnxSpanVerifier?.getStatus() ?? null;
   }
   getNoticeWatch(): NoticeWatch | null {
     return this.noticeWatch;
@@ -3204,6 +3215,8 @@ export class AstraDaemon {
       }
       await this.visionSidecar?.dispose().catch(() => undefined);
       this.visionSidecar = null;
+      await this.onnxSpanVerifier?.dispose().catch(() => undefined);
+      this.onnxSpanVerifier = null;
       this.visualGrounder = null;
       this.actionTransactionRunner = null;
       await this.cloudCascade.disposeManagedLlamaServer();
