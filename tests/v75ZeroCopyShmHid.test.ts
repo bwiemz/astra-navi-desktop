@@ -1,6 +1,6 @@
 import { ChildProcess, spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -9,6 +9,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { detectUnexpectedSensitiveModal } from "../src/core/actionTransaction.ts";
 import {
   AntiCheatBoundaryGuard,
+  classifyProtectedGame,
   ExplicitUserIntentLeaseManager,
   type ExplicitUserIntentRequest,
 } from "../src/core/antiCheatGuard.ts";
@@ -964,5 +965,256 @@ describe("Phase v7.5 Track 1: Zero-Copy SHM Control Plane (ANHF v2), <2ms Takeov
     expect(macZeroCopy).toContain("options: .listenOnly");
     expect(macZeroCopy).toContain("srcPid != selfPid && userData != astraMagicTag");
     expect(macAx).toContain("eventSourceUserData, value: MacZeroCopySubstrate.astraMagicTag");
+  }, testLimit(30_000));
+
+  it("closes all 6 v7.5 security regressions: GameWatch event-lock retention, punctuated STT halt, 15-char comm/NFKC anti-cheat, portal token hijack, SHM parent-symlink/0666, and ring throw-replay/modal-mask", async () => {
+    const dir = await makeTempDir("astra-v75-reg6-");
+
+    // 1. GameWatch.look() returning null MUST NOT unlock active OS-event anti-cheat PID lock!
+    const ring1 = new ActionCommandRing();
+    const guard1 = new AntiCheatBoundaryGuard({ shmemControlPlane: ring1.controlPlane });
+    const gw = new GameWatch({
+      file: join(dir, "play-log.json"),
+      antiCheatGuard: guard1,
+      shmemControlPlane: ring1.controlPlane,
+      enableLiveOsProcessWatch: false,
+      look: async () => null,
+    });
+    try {
+      const lockRes = gw.handleOsProcessEvent({
+        kind: "spawn",
+        name: "vgc",
+        pid: 4242,
+        source: "linux_proc_watcher",
+      });
+      expect(lockRes.locked).toBe(true);
+      expect(guard1.isVirtualHidLocked()).toBe(true);
+      expect((ring1.controlPlane.safetyFlags() & ShmemSafetyFlags.ANTICHEAT_HID_LOCKED) !== 0).toBe(true);
+
+      await gw.look();
+      expect(guard1.isVirtualHidLocked()).toBe(true);
+      expect((ring1.controlPlane.safetyFlags() & ShmemSafetyFlags.ANTICHEAT_HID_LOCKED) !== 0).toBe(true);
+
+      gw.handleOsProcessEvent({
+        kind: "exit",
+        name: "vgc",
+        pid: 4242,
+        source: "linux_proc_watcher",
+      });
+      expect(guard1.isVirtualHidLocked()).toBe(false);
+      expect(ring1.controlPlane.safetyFlags() & ShmemSafetyFlags.ANTICHEAT_HID_LOCKED).toBe(0);
+    } finally {
+      await gw.stop();
+    }
+
+    // 2. Punctuated & wake-word-prefixed STT utterances halt ACTING_GAME_REFLEX; steering continues!
+    const haltUtterances = [
+      "Stop.",
+      "Stop!",
+      "Pause.",
+      "Hands off!",
+      "Astra, stop!",
+      "Hey Astra, hands off!",
+      "止めて！",
+      "暂停。",
+      "Ｓｔｏｐ！",
+      "stop\u200b!",
+    ];
+    for (const utt of haltUtterances) {
+      const cp = new ShmemControlPlane();
+      cp.setLeaseState(ShmemLeaseState.ACTIVE_GAME_REFLEX, 9001, 120);
+      const res = handleVoiceBargeIn({
+        actingMode: "acting_game_reflex",
+        utterance: utt,
+        shmemControlPlane: cp,
+      });
+      expect(res.explicitHalt, utt).toBe(true);
+      expect(res.reflexContinues, utt).toBe(false);
+      expect(res.latencyMs, utt).toBeLessThan(20);
+      expect(cp.safetyFlags() & ShmemSafetyFlags.TAKEOVER_ABORT, utt).not.toBe(0);
+    }
+    const steerCp = new ShmemControlPlane();
+    steerCp.setLeaseState(ShmemLeaseState.ACTIVE_GAME_REFLEX, 9001, 120);
+    const steerRes = handleVoiceBargeIn({
+      actingMode: "acting_game_reflex",
+      utterance: "Astra, prioritize coins on the right!",
+      shmemControlPlane: steerCp,
+    });
+    expect(steerRes.explicitHalt).toBe(false);
+    expect(steerRes.reflexContinues).toBe(true);
+
+    // 3. Linux 15-char /proc/<pid>/comm truncation & NFKC/unseen anti-cheat + window-title checks
+    const obfuscatedAndTruncated = [
+      "EscapeFromTarko",
+      "LeagueClientUx",
+      "EasyAntiCheatLa",
+      "RiotClientServi",
+      "ＶＡＬＯＲＡＮＴ",
+      "v\u200bgc",
+    ];
+    for (const sample of obfuscatedAndTruncated) {
+      expect(classifyProtectedGame(sample).protected, sample).toBe(true);
+    }
+    const ring3 = new ActionCommandRing();
+    const guard3 = new AntiCheatBoundaryGuard({ shmemControlPlane: ring3.controlPlane });
+    const leaseMgr3 = new ExplicitUserIntentLeaseManager({
+      antiCheatGuard: guard3,
+      shmemControlPlane: ring3.controlPlane,
+    });
+    try {
+      const grant = leaseMgr3.requestLease({
+        utterance: "Help in Blender",
+        provenanceTag: "[OWNER:told]",
+        authSource: "local_console",
+        outsideTextTainted: false,
+        visionTainted: false,
+        mcpTainted: false,
+        targetApp: "blender",
+        targetWindowTitle: "scene.blend",
+        targetPid: 5501,
+      });
+      expect(grant.granted).toBe(true);
+      const focusHit = leaseMgr3.onFocusChanged({ app: "ＶＡＬＯＲＡＮＴ", pid: 5502 });
+      expect(focusHit).toEqual({ released: true, reason: "anticheat_lock" });
+      expect((ring3.controlPlane.safetyFlags() & ShmemSafetyFlags.ANTICHEAT_HID_LOCKED) !== 0).toBe(true);
+
+      // Control chars and unseen obfuscation in targetWindowTitle MUST be blocked!
+      ring3.controlPlane.releaseAntiCheatLock();
+      const ctrlTitle = leaseMgr3.requestLease({
+        utterance: "Help in Firefox",
+        provenanceTag: "[OWNER:told]",
+        authSource: "local_console",
+        outsideTextTainted: false,
+        visionTainted: false,
+        mcpTainted: false,
+        targetApp: "firefox",
+        targetWindowTitle: "Docs\x07Evil",
+      });
+      expect(ctrlTitle.granted).toBe(false);
+      const unseenTitle = leaseMgr3.requestLease({
+        utterance: "Help in Firefox",
+        provenanceTag: "[OWNER:told]",
+        authSource: "local_console",
+        outsideTextTainted: false,
+        visionTainted: false,
+        mcpTainted: false,
+        targetApp: "firefox",
+        targetWindowTitle: "Docs\u200bTitle",
+      });
+      expect(unseenTitle.granted).toBe(false);
+    } finally {
+      leaseMgr3.dispose();
+    }
+
+    // 5 & 6 (TS side). SHM parent-symlink, relative path, 0666 rejection + ring negative epoch + throw no-replay
+    const ring5 = new ActionCommandRing();
+    const realSub = join(dir, "real-sub");
+    const symSub = join(dir, "sym-sub");
+    await mkdir(realSub, { recursive: true });
+    await symlink(realSub, symSub);
+
+    await expect(writeShmemRegionFile("relative-shm.bin", ring5)).rejects.toThrow(ShmemValidationError);
+    await expect(writeShmemRegionFile(join(symSub, "shm.bin"), ring5)).rejects.toThrow(ShmemValidationError);
+    const validShm = join(realSub, "valid.shm");
+    await writeShmemRegionFile(validShm, ring5);
+    await expect(readShmemControlPlaneFile(join(symSub, "valid.shm"))).rejects.toThrow(ShmemValidationError);
+    await expect(readShmemRegionFile(join(symSub, "valid.shm"))).rejects.toThrow(ShmemValidationError);
+
+    if (process.platform !== "win32") {
+      const worldShm = join(realSub, "world.shm");
+      await writeFile(worldShm, ring5.toRegionBytes());
+      await chmod(worldShm, 0o666);
+      await expect(writeShmemRegionFile(worldShm, ring5)).rejects.toThrow(ShmemValidationError);
+      await expect(readShmemControlPlaneFile(worldShm)).rejects.toThrow(ShmemValidationError);
+      await expect(readShmemRegionFile(worldShm)).rejects.toThrow(ShmemValidationError);
+    }
+
+    // Negative / out-of-range uint64 epoch & enqueuedNs rejected fail-closed
+    expect(ring5.enqueue({ opcode: ActionCommandOpcode.KEY_TAP, epoch: -1n }).ok).toBe(false);
+    expect(
+      ring5.enqueue({ opcode: ActionCommandOpcode.KEY_TAP, epoch: 1n << 64n }).ok,
+    ).toBe(false);
+    expect(ring5.enqueue({ opcode: ActionCommandOpcode.KEY_TAP, enqueuedNs: -5n }).ok).toBe(false);
+
+    // Executor throw advances ring_tail so HID command is NEVER replayed!
+    const lease5 = ring5.controlPlane.setLeaseState(ShmemLeaseState.ACTIVE_DESKTOP, 7777, 60);
+    expect(lease5.ok).toBe(true);
+    const enq5 = ring5.enqueue({
+      epoch: lease5.epoch,
+      opcode: ActionCommandOpcode.POINTER_CLICK,
+      xNorm: 0.5,
+      yNorm: 0.5,
+      buttonOrKeycode: 1,
+      aux: 1,
+      targetPid: 7777,
+    });
+    expect(enq5.ok).toBe(true);
+    let execCount = 0;
+    expect(() =>
+      ring5.consumeAndCommit(() => {
+        execCount += 1;
+        throw new Error("simulated HID failure");
+      }),
+    ).toThrow(/simulated HID failure/);
+    const replayReceipt = ring5.consumeAndCommit(() => {
+      execCount += 1;
+    });
+    expect(replayReceipt).toBeNull();
+    expect(execCount).toBe(1);
+
+    // 4, 5 & 6 (Live Rust binary side): portal token hijack/same-token, parent-symlink/0666 shm_attach, MODAL_GUARD_PAUSE preservation
+    if (process.platform === "linux" && existsSync(LINUX_HANDS_BIN)) {
+      const expectedSha256 = await computeFileSha256(LINUX_HANDS_BIN);
+      const supervisor = new NativeSubstrateSupervisor({
+        platform: "linux",
+        binaryPath: LINUX_HANDS_BIN,
+        expectedSha256,
+        allowedRoots: [ROOT],
+      });
+      try {
+        await supervisor.start();
+
+        // Blocker 4: active restore_token CANNOT be overwritten by omitting/empty or identical nextRestoreToken!
+        const initRot = await supervisor.call<Record<string, unknown>>("portal_capture_session", {
+          nextRestoreToken: "token_active_1111",
+          fps: 60,
+        });
+        expect(initRot["restoreTokenRotations"]).toBe(1);
+        await expect(
+          supervisor.call("portal_capture_session", { nextRestoreToken: "token_hijack_2222" }),
+        ).rejects.toThrow(/must be presented/i);
+        await expect(
+          supervisor.call("portal_capture_session", {
+            restoreToken: "",
+            nextRestoreToken: "token_hijack_2222",
+          }),
+        ).rejects.toThrow(/must be presented/i);
+        await expect(
+          supervisor.call("portal_capture_session", {
+            restoreToken: "token_active_1111",
+            nextRestoreToken: "token_active_1111",
+          }),
+        ).rejects.toThrow(/must differ/i);
+
+        // Blocker 5: Rust shm_attach rejects symlinked parent dir AND 0666 world-writable SHM file!
+        await expect(
+          supervisor.call("shm_attach", { path: join(symSub, "valid.shm") }),
+        ).rejects.toThrow(/symlink/i);
+        const rustWorldShm = join(realSub, "rust-world.shm");
+        await writeFile(rustWorldShm, ring5.toRegionBytes());
+        await chmod(rustWorldShm, 0o666);
+        await expect(
+          supervisor.call("shm_attach", { path: rustWorldShm }),
+        ).rejects.toThrow(/world-writable/i);
+
+        // Blocker 6: pushing clean SHM bytes MUST preserve active SAFETY_MODAL_GUARD_PAUSE!
+        await supervisor.call("shm_control", { action: "modal_pause" });
+        await supervisor.pushShmemControlPlane();
+        const afterPush = await supervisor.call<Record<string, unknown>>("shm_status", {});
+        expect(Number(afterPush["safetyFlags"]) & ShmemSafetyFlags.MODAL_GUARD_PAUSE).not.toBe(0);
+      } finally {
+        await supervisor.shutdown();
+      }
+    }
   }, testLimit(30_000));
 });

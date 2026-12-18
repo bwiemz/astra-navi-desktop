@@ -678,7 +678,7 @@ export class GameWatch {
     const other = game !== null && game !== this.playing?.game ? game : null;
     if (other === null) {
       this.arriving = null;
-      if (!this.playing && this.guard.isVirtualHidLocked()) {
+      if (!this.playing && this.eventLockedPids.size === 0 && this.guard.isVirtualHidLocked()) {
         this.guard.exitGame();
       }
     } else if (this.arriving?.game === other) {
@@ -707,7 +707,9 @@ export class GameWatch {
       this.playing = null;
       this.missing = 0;
       const minutes = Math.round((ended.lastSeen.getTime() - ended.since.getTime()) / 60_000);
-      this.guard.exitGame();
+      if (this.eventLockedPids.size === 0) {
+        this.guard.exitGame();
+      }
       this.options.hudRouter?.setGameState(false);
       void this.options.corePinning?.restoreAll().catch(() => undefined);
       void this.save();

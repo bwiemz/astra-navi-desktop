@@ -256,7 +256,7 @@ public final class MacZeroCopySubstrate: @unchecked Sendable {
         if remoteEpoch > controlEpoch {
             controlEpoch = remoteEpoch
         }
-        let critical = safetyFlags & (Self.safetyAntiCheatHidLocked | Self.safetyTakeoverAbort)
+        let critical = safetyFlags & (Self.safetyAntiCheatHidLocked | Self.safetyTakeoverAbort | Self.safetyModalGuardPause)
         let merged = critical | remoteFlags
         safetyFlags = merged
         if (merged & Self.safetyAntiCheatHidLocked) != 0 || remoteLease == Self.leaseLockedAntiCheat {
@@ -264,6 +264,8 @@ public final class MacZeroCopySubstrate: @unchecked Sendable {
             activeCaptureFps = 0
         } else if (merged & Self.safetyTakeoverAbort) != 0 || remoteLease == Self.leaseRevokedTakeover {
             leaseState = Self.leaseRevokedTakeover
+        } else if (merged & Self.safetyModalGuardPause) != 0 {
+            leaseState = Self.leasePausedVoice
         } else if remoteLease <= Self.leaseLockedAntiCheat {
             leaseState = remoteLease
             activeCaptureFps = remoteFps

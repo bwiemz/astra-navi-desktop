@@ -113,27 +113,32 @@ const PROTECTED_GAME_SIGNATURES: readonly {
   label: string;
 }[] = [
   {
-    pattern: /(?:^|[\\/._\-\s])(vgk|vgc|vanguard|valorant|valorant-win64-shipping|leagueclient|league of legends)(?:$|[\\/._\-\s])/i,
+    pattern:
+      /(?:^|[\\/._\-\s])(vgk|vgc|vanguard|valorant[a-z0-9]*|riotclient[a-z0-9]*|leagueclient[a-z0-9]*|league of legends)(?:$|[\\/._\-\s])/i,
     antiCheat: "Riot Vanguard",
     label: "vanguard",
   },
   {
-    pattern: /(?:^|[\\/._\-\s])(easyanticheat|eac|fortnite|r5apex|apex legends|eldenring|elden ring|aces(?:\.exe)?|war thunder|rustclient|deadbydaylight|helldivers2|haloinfinite|lostark|vrchat)(?:$|[\\/._\-\s])/i,
+    pattern:
+      /(?:^|[\\/._\-\s])(easyanticheat[a-z0-9]*|eac|fortnite[a-z0-9]*|r5apex|apex legends|eldenring|elden ring|aces(?:\.exe)?|war thunder|rustclient|deadbydaylight|helldivers2|haloinfinite|lostark|vrchat)(?:$|[\\/._\-\s])/i,
     antiCheat: "Easy Anti-Cheat",
     label: "eac",
   },
   {
-    pattern: /(?:^|[\\/._\-\s])(battleye|beservice|bedaisy|rainbowsix|escapefromtarkov|tslgame|pubg|destiny2|arma3|dayz)(?:$|[\\/._\-\s])/i,
+    pattern:
+      /(?:^|[\\/._\-\s])(battleye|beservice[a-z0-9]*|bedaisy|belauncher|rainbowsix[a-z0-9]*|escapefromtarko(?:v)?|tslgame|pubg|destiny2|arma3|dayz)(?:$|[\\/._\-\s])/i,
     antiCheat: "BattlEye",
     label: "battleye",
   },
   {
-    pattern: /(?:^|[\\/._\-\s])(ricochet|modernwarfare|warzone|cod(?:\.exe)?|bf2042|eaanticheat|javelin|fc24|fc25)(?:$|[\\/._\-\s])/i,
+    pattern:
+      /(?:^|[\\/._\-\s])(ricochet|modernwarfare|warzone|cod(?:\.exe)?|bf2042|eaanticheat[a-z0-9]*|javelin|fc24|fc25)(?:$|[\\/._\-\s])/i,
     antiCheat: "Ricochet / EA Anti-Cheat",
     label: "ricochet-ea",
   },
   {
-    pattern: /(?:^|[\\/._\-\s])(faceit|cs2(?:\.exe)?|counter-strike 2|overwatch|genshinimpact|starrail|mhyprot|gameguard|nprotect|xigncode|denuvo)(?:$|[\\/._\-\s])/i,
+    pattern:
+      /(?:^|[\\/._\-\s])(faceit[a-z0-9]*|cs2(?:\.exe)?|counter-strike(?:\s*2)?|overwatch|genshinimpact|starrail|mhyprot[0-9]*|gameguard|nprotect|xigncode[0-9]*|denuvo)(?:$|[\\/._\-\s])/i,
     antiCheat: "Kernel / Competitive Anti-Cheat",
     label: "competitive-ac",
   },
@@ -163,7 +168,9 @@ export function classifyProtectedGame(nameOrPath: string): {
   antiCheat: string | null;
   matchedRule: string | null;
 } {
-  const clean = nameOrPath.trim();
+  const clean = withoutUnseen(nameOrPath.normalize("NFKC"), { instead: "" })
+    .replace(/\s+/g, " ")
+    .trim();
   if (!clean) return { protected: false, antiCheat: null, matchedRule: null };
   for (const sig of PROTECTED_GAME_SIGNATURES) {
     if (sig.pattern.test(clean)) {
@@ -1306,7 +1313,9 @@ export class ExplicitUserIntentLeaseManager {
     if (
       hasAsciiControlChars(req.utterance ?? "") ||
       hasAsciiControlChars(req.targetApp ?? "") ||
+      hasAsciiControlChars(req.targetWindowTitle ?? "") ||
       hasInvisibleObfuscation(req.targetApp ?? "") ||
+      hasInvisibleObfuscation(req.targetWindowTitle ?? "") ||
       SPOOFED_OR_INJECTED_MARKER_RE.test(normUtterance) ||
       SPOOFED_OR_INJECTED_MARKER_RE.test(normApp) ||
       SPOOFED_OR_INJECTED_MARKER_RE.test(normTitle)
@@ -1449,13 +1458,16 @@ export class ExplicitUserIntentLeaseManager {
   } {
     const lease = this.activeLease();
     if (!lease) return { released: false };
-    if (findProtectedGameTarget(active.app, active.title)) {
+    const normActiveApp = active.app ? normalizeIntentProbe(active.app) : "";
+    const normActiveTitle = active.title ? normalizeIntentProbe(active.title) : "";
+    if (findProtectedGameTarget(active.app, normActiveApp, active.title, normActiveTitle)) {
       this.releaseLease("anticheat_lock");
       return { released: true, reason: "anticheat_lock" };
     }
     if (
-      (active.app && isPrivateAppName(active.app)) ||
-      (active.title && (isPrivateWindowTitle(active.title) || isBankingWindowTitle(active.title)))
+      (normActiveApp && isPrivateAppName(normActiveApp)) ||
+      (normActiveTitle &&
+        (isPrivateWindowTitle(normActiveTitle) || isBankingWindowTitle(normActiveTitle)))
     ) {
       this.releaseLease("modal_guard");
       return { released: true, reason: "modal_guard" };
@@ -1465,9 +1477,8 @@ export class ExplicitUserIntentLeaseManager {
       typeof active.pid === "number" &&
       active.pid > 0 &&
       active.pid !== lease.targetPid;
-    const normActiveApp = active.app ? normalizeIntentProbe(active.app).toLowerCase() : "";
     const appMismatch =
-      normActiveApp.length > 0 && normActiveApp !== lease.targetApp.toLowerCase();
+      normActiveApp.length > 0 && normActiveApp.toLowerCase() !== lease.targetApp.toLowerCase();
     if (pidMismatch || appMismatch) {
       this.releaseLease("focus_exit");
       return { released: true, reason: "focus_exit" };

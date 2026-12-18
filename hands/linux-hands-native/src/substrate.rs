@@ -4,7 +4,7 @@ use std::fs::{File, OpenOptions};
 use std::hint::black_box;
 use std::io::{self, Read, Write};
 #[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 #[cfg(unix)]
 use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::path::Path;
@@ -1759,7 +1759,9 @@ const PROT_READ: i32 = 0x1;
 const PROT_WRITE: i32 = 0x2;
 #[cfg(target_os = "linux")]
 const MAP_SHARED: i32 = 0x01;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const O_NOFOLLOW_FLAG: i32 = 0o100000;
+#[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
 const O_NOFOLLOW_FLAG: i32 = 0o400000;
 #[cfg(target_os = "linux")]
 const O_NONBLOCK_FLAG: i32 = 0o4000;
@@ -1794,6 +1796,7 @@ extern "C" {
     fn munmap(addr: *mut u8, length: usize) -> i32;
     fn close(fd: i32) -> i32;
     fn ioctl(fd: i32, request: u64, ...) -> i32;
+    fn geteuid() -> u32;
 }
 
 pub fn monotonic_raw_ns() -> u64 {
@@ -2182,8 +2185,8 @@ impl ShmemControlPlane {
             self.control_epoch.store(remote_epoch, Ordering::SeqCst);
         }
         // Preserve active critical safety locks fail-closed unless explicitly cleared via RPC.
-        let critical =
-            self.safety_flags.load(Ordering::SeqCst) & (SAFETY_ANTICHEAT_HID_LOCKED | SAFETY_TAKEOVER_ABORT);
+        let critical = self.safety_flags.load(Ordering::SeqCst)
+            & (SAFETY_ANTICHEAT_HID_LOCKED | SAFETY_TAKEOVER_ABORT | SAFETY_MODAL_GUARD_PAUSE);
         let merged = critical | remote_flags;
         self.safety_flags.store(merged, Ordering::SeqCst);
         if (merged & SAFETY_ANTICHEAT_HID_LOCKED) != 0 || remote_lease == LEASE_LOCKED_ANTICHEAT {
@@ -2193,6 +2196,9 @@ impl ShmemControlPlane {
         } else if (merged & SAFETY_TAKEOVER_ABORT) != 0 || remote_lease == LEASE_REVOKED_TAKEOVER {
             self.lease_state
                 .store(LEASE_REVOKED_TAKEOVER, Ordering::SeqCst);
+        } else if (merged & SAFETY_MODAL_GUARD_PAUSE) != 0 {
+            self.lease_state
+                .store(LEASE_PAUSED_VOICE, Ordering::SeqCst);
         } else if remote_lease <= LEASE_LOCKED_ANTICHEAT {
             self.lease_state.store(remote_lease, Ordering::SeqCst);
             self.active_capture_fps.store(remote_fps, Ordering::SeqCst);
@@ -2303,6 +2309,22 @@ impl ShmemMapping {
         {
             return Err("Refused unsafe SHM file path.".to_string());
         }
+        let target_path = Path::new(trimmed);
+        let parent_dir = target_path
+            .parent()
+            .ok_or_else(|| "SHM file path missing parent directory.".to_string())?;
+        let mut walk = std::path::PathBuf::new();
+        for comp in parent_dir.components() {
+            walk.push(comp.as_os_str());
+            let dir_meta = std::fs::symlink_metadata(&walk)
+                .map_err(|e| format!("Failed to inspect SHM ancestor directory: {e}"))?;
+            if dir_meta.file_type().is_symlink() {
+                return Err("Refused SHM file under symlinked ancestor directory.".to_string());
+            }
+            if !dir_meta.is_dir() {
+                return Err("SHM ancestor path component is not a directory.".to_string());
+            }
+        }
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -2314,6 +2336,16 @@ impl ShmemMapping {
             .map_err(|e| format!("Failed to stat SHM file: {e}"))?;
         if !meta.is_file() {
             return Err("SHM target is not a regular file.".to_string());
+        }
+        if (meta.mode() & 0o022) != 0 {
+            return Err(format!(
+                "Refused group/world-writable SHM file (mode {:o}).",
+                meta.mode() & 0o777
+            ));
+        }
+        let my_uid = unsafe { geteuid() };
+        if meta.uid() != my_uid {
+            return Err("Refused SHM file not owned by current user.".to_string());
         }
         if (meta.len() as usize) < SHMEM_CONTROL_PLANE_BYTES {
             return Err(format!(
@@ -2502,21 +2534,39 @@ impl CombinedPortalSessionState {
         if self.consumed_tokens.iter().any(|t| t == next_clean) {
             return Err("Refused replay of previously consumed XDG portal restore_token.".to_string());
         }
-        if let Some(presented) = presented_token {
+        if let Some(current) = self.active_restore_token.clone() {
+            let p_clean = presented_token.map(str::trim).unwrap_or("");
+            if p_clean.is_empty() {
+                return Err(
+                    "Active XDG portal restore_token must be presented to rotate session."
+                        .to_string(),
+                );
+            }
+            if self.consumed_tokens.iter().any(|t| t == p_clean) {
+                return Err(
+                    "Single-use XDG portal restore_token has already been consumed.".to_string(),
+                );
+            }
+            if !constant_time_eq(current.as_bytes(), p_clean.as_bytes()) {
+                return Err(
+                    "Presented XDG portal restore_token does not match active token.".to_string(),
+                );
+            }
+            if constant_time_eq(current.as_bytes(), next_clean.as_bytes()) {
+                return Err(
+                    "Next XDG portal restore_token must differ from the active token.".to_string(),
+                );
+            }
+            self.consumed_tokens.push(current);
+            if self.consumed_tokens.len() > 32 {
+                self.consumed_tokens.remove(0);
+            }
+        } else if let Some(presented) = presented_token {
             let p_clean = presented.trim();
-            if !p_clean.is_empty() {
-                if self.consumed_tokens.iter().any(|t| t == p_clean) {
-                    return Err("Single-use XDG portal restore_token has already been consumed.".to_string());
-                }
-                if let Some(current) = &self.active_restore_token {
-                    if !constant_time_eq(current.as_bytes(), p_clean.as_bytes()) {
-                        return Err("Presented XDG portal restore_token does not match active token.".to_string());
-                    }
-                    self.consumed_tokens.push(current.clone());
-                    if self.consumed_tokens.len() > 32 {
-                        self.consumed_tokens.remove(0);
-                    }
-                }
+            if !p_clean.is_empty() && self.consumed_tokens.iter().any(|t| t == p_clean) {
+                return Err(
+                    "Single-use XDG portal restore_token has already been consumed.".to_string(),
+                );
             }
         }
         self.active_restore_token = Some(next_clean.to_string());
@@ -3210,6 +3260,17 @@ Source Output #47
         assert_eq!(receipt_abort.status, CMD_STATUS_ABORTED_SAFETY);
         assert!(guard.shm.allows_hid().is_err());
 
+        // Modal guard pause MUST survive incoming clean SHM control plane sync!
+        let _ = guard.shm.control().trigger_modal_pause();
+        let clean_cp = ShmemMapping::new_memfd_or_boxed();
+        let synced = guard
+            .shm
+            .control()
+            .apply_bytes(&clean_cp.control().to_bytes())
+            .unwrap();
+        let synced_flags = u32::from_le_bytes(synced[16..20].try_into().unwrap());
+        assert_ne!(synced_flags & SAFETY_MODAL_GUARD_PAUSE, 0);
+
         // Anti-cheat hard lockout refuses lease activation and aborts commands immediately
         let _ = guard.shm.control().trigger_anticheat_lock();
         assert!(guard.shm.control().set_lease(LEASE_ACTIVE_DESKTOP, 4242, 60).is_err());
@@ -3236,6 +3297,20 @@ Source Output #47
         assert!(portal
             .rotate_restore_token(Some("tok-beta-0002"), "tok-alpha-0001")
             .is_err());
+        // Omitting/empty active token or reusing identical token MUST fail closed!
+        assert!(portal
+            .rotate_restore_token(None, "tok-hijack-0004")
+            .is_err());
+        assert!(portal
+            .rotate_restore_token(Some(""), "tok-hijack-0005")
+            .is_err());
+        assert!(portal
+            .rotate_restore_token(Some("tok-beta-0002"), "tok-beta-0002")
+            .is_err());
+        // Active token remains intact and can still rotate cleanly once presented.
+        assert!(portal
+            .rotate_restore_token(Some("tok-beta-0002"), "tok-delta-0006")
+            .is_ok());
 
         assert!(evaluate_video_damage_fast_skip(&[]));
         assert!(evaluate_video_damage_fast_skip(&[DamageRect {
@@ -3255,20 +3330,31 @@ Source Output #47
     #[cfg(target_os = "linux")]
     #[test]
     fn shm_file_attach_rejects_symlinks_and_supports_anhf_v2_serve_frames() {
+        use std::os::unix::fs::PermissionsExt;
         let dir = format!("/tmp/astra-shm-test-{}", std::process::id());
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let target = format!("{dir}/region.shm");
-        let link = format!("{dir}/region-link.shm");
+        let real_sub = format!("{dir}/real");
+        let sym_sub = format!("{dir}/sym");
+        std::fs::create_dir_all(&real_sub).unwrap();
+        std::os::unix::fs::symlink(&real_sub, &sym_sub).unwrap();
+        let target = format!("{real_sub}/region.shm");
+        let target_via_sym_parent = format!("{sym_sub}/region.shm");
+        let link = format!("{real_sub}/region-link.shm");
+        let world_writable = format!("{real_sub}/world.shm");
 
         let mut region = vec![0u8; SHMEM_REGION_BYTES];
         let initial = ShmemMapping::new_memfd_or_boxed();
         region[..SHMEM_CONTROL_PLANE_BYTES].copy_from_slice(&initial.control().to_bytes());
         std::fs::write(&target, &region).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::write(&world_writable, &region).unwrap();
+        std::fs::set_permissions(&world_writable, std::fs::Permissions::from_mode(0o666)).unwrap();
         std::os::unix::fs::symlink(&target, &link).unwrap();
 
-        // Symlink MUST be rejected fail-closed by O_NOFOLLOW!
+        // Direct symlink, symlinked parent dir, and world-writable SHM MUST all fail closed!
         assert!(ShmemMapping::attach_file_nofollow(&link).is_err());
+        assert!(ShmemMapping::attach_file_nofollow(&target_via_sym_parent).is_err());
+        assert!(ShmemMapping::attach_file_nofollow(&world_writable).is_err());
         let attached = ShmemMapping::attach_file_nofollow(&target).expect("attach regular SHM file");
         assert_eq!(attached.control().control_epoch(), 1);
         let _ = attached.control().trigger_anticheat_lock();

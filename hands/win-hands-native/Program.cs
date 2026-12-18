@@ -3308,7 +3308,7 @@ internal static class ShmemControlPlaneV2
         if (unchecked((long)remoteEpoch) > localEpoch)
             Volatile.Write(ref _controlEpoch, unchecked((long)remoteEpoch));
 
-        uint critical = unchecked((uint)Volatile.Read(ref _safetyFlags)) & (SafetyAntiCheatHidLocked | SafetyTakeoverAbort);
+        uint critical = unchecked((uint)Volatile.Read(ref _safetyFlags)) & (SafetyAntiCheatHidLocked | SafetyTakeoverAbort | SafetyModalGuardPause);
         uint merged = critical | remoteFlags;
         Volatile.Write(ref _safetyFlags, unchecked((int)merged));
         if ((merged & SafetyAntiCheatHidLocked) != 0 || remoteLease == LeaseLockedAntiCheat)
@@ -3319,6 +3319,10 @@ internal static class ShmemControlPlaneV2
         else if ((merged & SafetyTakeoverAbort) != 0 || remoteLease == LeaseRevokedTakeover)
         {
             Volatile.Write(ref _leaseState, unchecked((int)LeaseRevokedTakeover));
+        }
+        else if ((merged & SafetyModalGuardPause) != 0)
+        {
+            Volatile.Write(ref _leaseState, unchecked((int)LeasePausedVoice));
         }
         else if (remoteLease <= LeaseLockedAntiCheat)
         {

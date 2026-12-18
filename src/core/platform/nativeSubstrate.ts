@@ -2460,6 +2460,15 @@ export class ActionCommandRing {
       return { ok: false, reason: "Invalid expectedRoiHash." };
     }
 
+    const epoch = cmd.epoch ?? this.controlPlane.controlEpoch();
+    if (typeof epoch !== "bigint" || epoch < 0n || epoch > 0xffff_ffff_ffff_ffffn) {
+      return { ok: false, reason: "Invalid epoch (must be unsigned 64-bit bigint)." };
+    }
+    const enqueuedNs = cmd.enqueuedNs ?? defaultNowNs();
+    if (typeof enqueuedNs !== "bigint" || enqueuedNs < 0n || enqueuedNs > 0xffff_ffff_ffff_ffffn) {
+      return { ok: false, reason: "Invalid enqueuedNs (must be unsigned 64-bit bigint)." };
+    }
+
     const head = Atomics.load(this.u32, CP_U32_RING_HEAD) >>> 0;
     const tail = Atomics.load(this.u32, CP_U32_RING_TAIL) >>> 0;
     const used = (head - tail) >>> 0;
@@ -2471,9 +2480,7 @@ export class ActionCommandRing {
     const slotByteOffset = ACTION_RING_OFFSET + slotIndex * ACTION_SLOT_BYTES;
     const slotU32Offset = slotByteOffset >>> 2;
     const slotU64Offset = slotByteOffset >>> 3;
-    const epoch = cmd.epoch ?? this.controlPlane.controlEpoch();
     const seq = this.nextSeq++;
-    const enqueuedNs = cmd.enqueuedNs ?? defaultNowNs();
 
     Atomics.store(this.u64, slotU64Offset + 0, epoch);
     Atomics.store(this.u64, slotU64Offset + 1, expectedRoiHash);
@@ -2696,7 +2703,17 @@ export class ActionCommandRing {
     }
 
     // All safety, epoch, ROI, modal, and anti-cheat fences passed: dispatch OS HID syscall.
-    executor(decoded);
+    // Advance ring_tail even if executor throws so a failed HID dispatch is NEVER replayed.
+    try {
+      executor(decoded);
+    } catch (err) {
+      finalize(
+        ActionCommandStatus.ABORTED_SAFETY,
+        false,
+        err instanceof Error ? err.message : String(err),
+      );
+      throw err;
+    }
     return finalize(ActionCommandStatus.COMMITTED, true);
   }
 
@@ -2726,10 +2743,60 @@ function assertSafeShmemFilePath(filePath: string): string {
   if (!trimmed || CONTROL_CHARS_RE.test(trimmed) || UNC_OR_DEVICE_PATH_RE.test(trimmed)) {
     throw new ShmemValidationError("INVALID_PATH", "Refused unsafe SHM file path.");
   }
+  if (!isAbsolute(trimmed)) {
+    throw new ShmemValidationError("INVALID_PATH", "SHM file path must be absolute.");
+  }
   if (hasTraversalSegment(trimmed)) {
     throw new ShmemValidationError("INVALID_PATH", "SHM file path must not contain '..' traversal.");
   }
+  const parent = dirname(trimmed);
+  const ancestors: string[] = [];
+  let cur = parent;
+  for (;;) {
+    ancestors.push(cur);
+    const next = dirname(cur);
+    if (next === cur) break;
+    cur = next;
+  }
+  ancestors.reverse();
+  for (const dir of ancestors) {
+    let st: ReturnType<typeof lstatSync>;
+    try {
+      st = lstatSync(dir);
+    } catch {
+      throw new ShmemValidationError("INVALID_PATH", `SHM parent directory unavailable: ${dir}`);
+    }
+    if (st.isSymbolicLink()) {
+      throw new ShmemValidationError(
+        "INVALID_PATH",
+        `Refused SHM file under symlinked ancestor directory: ${dir}`,
+      );
+    }
+    if (!st.isDirectory()) {
+      throw new ShmemValidationError("INVALID_PATH", `SHM ancestor is not a directory: ${dir}`);
+    }
+  }
   return trimmed;
+}
+
+async function assertOwnerOnlyRegularShmemFile(
+  handle: Awaited<ReturnType<typeof openNoFollow>>,
+): Promise<void> {
+  const st = await handle.stat();
+  if (!st.isFile()) {
+    throw new ShmemValidationError("INVALID_PATH", "SHM target is not a regular file.");
+  }
+  if (process.platform !== "win32") {
+    if ((st.mode & 0o022) !== 0) {
+      throw new ShmemValidationError(
+        "INVALID_PATH",
+        `Refused group/world-writable SHM file (mode ${(st.mode & 0o777).toString(8)}).`,
+      );
+    }
+    if (typeof process.getuid === "function" && st.uid !== process.getuid()) {
+      throw new ShmemValidationError("INVALID_PATH", "Refused SHM file not owned by current user.");
+    }
+  }
 }
 
 /**
@@ -2742,12 +2809,10 @@ export async function writeShmemRegionFile(
 ): Promise<void> {
   const safePath = assertSafeShmemFilePath(filePath);
   const data = source instanceof ActionCommandRing ? source.toRegionBytes() : source.toBytes();
-  const handle = await openNoFollow(
-    safePath,
-    fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC,
-    0o600,
-  );
+  const handle = await openNoFollow(safePath, fsConstants.O_WRONLY | fsConstants.O_CREAT, 0o600);
   try {
+    await assertOwnerOnlyRegularShmemFile(handle);
+    await handle.truncate(0);
     let written = 0;
     while (written < data.byteLength) {
       const res = await handle.write(data, written, data.byteLength - written);
@@ -2766,6 +2831,7 @@ export async function readShmemControlPlaneFile(filePath: string): Promise<Shmem
   const safePath = assertSafeShmemFilePath(filePath);
   const handle = await openNoFollow(safePath, fsConstants.O_RDONLY);
   try {
+    await assertOwnerOnlyRegularShmemFile(handle);
     const buf = Buffer.alloc(SHMEM_CONTROL_PLANE_BYTES);
     const { bytesRead } = await handle.read(buf, 0, SHMEM_CONTROL_PLANE_BYTES, 0);
     if (bytesRead < SHMEM_CONTROL_PLANE_BYTES) {
@@ -2787,6 +2853,7 @@ export async function readShmemRegionFile(filePath: string): Promise<ActionComma
   const safePath = assertSafeShmemFilePath(filePath);
   const handle = await openNoFollow(safePath, fsConstants.O_RDONLY);
   try {
+    await assertOwnerOnlyRegularShmemFile(handle);
     const buf = Buffer.alloc(SHMEM_REGION_BYTES);
     let offset = 0;
     while (offset < SHMEM_REGION_BYTES) {

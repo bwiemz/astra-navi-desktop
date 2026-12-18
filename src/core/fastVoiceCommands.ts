@@ -20,6 +20,7 @@ import { TOOLS, toolVerdict, type PolicyContext } from "./permissions.ts";
 import type { ShmemControlPlane } from "./platform/nativeSubstrate.ts";
 import { SealedDocument } from "./sealedFile.ts";
 import type { StandingOrders } from "./standingOrders.ts";
+import { withoutUnseen } from "./unseen.ts";
 import { floatToPcm16le } from "./voice/pcm16.ts";
 
 /**
@@ -421,10 +422,20 @@ export interface VoiceBargeInDecision {
 const EXPLICIT_REFLEX_HALT_RE =
   /^(?:please\s+)?(?:stop|stop\s+that|stop\s+it|pause|pause\s+that|pause\s+it|hands\s*off|freeze|halt|abort|abort\s+that|cancel|cancel\s+that|belay\s+that|止めて|やめて|一時停止|停止|暂停|停下)$/i;
 
+const EXPLICIT_HALT_EDGE_PUNCT_RE = /^[.!?,;:。！？、…—–"'`~()[\]\s]+|[.!?,;:。！？、…—–"'`~()[\]\s]+$/g;
+const EXPLICIT_HALT_WAKE_PREFIX_RE = /^(?:(?:hey|ok(?:ay)?)\s+)?(?:astra|navi)(?:\s*[,!.:;、。]+\s*|\s+)/i;
+
 /** True when a spoken utterance is an explicit halt (*"stop" / "pause" / "hands off"*). */
 export function isExplicitReflexHaltUtterance(utterance: string | undefined): boolean {
   if (!utterance) return false;
-  const clean = utterance.normalize("NFKC").replace(/\s+/g, " ").trim();
+  let clean = withoutUnseen(utterance.normalize("NFKC"), { instead: "" })
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(EXPLICIT_HALT_EDGE_PUNCT_RE, "");
+  if (!clean) return false;
+  clean = clean
+    .replace(EXPLICIT_HALT_WAKE_PREFIX_RE, "")
+    .replace(EXPLICIT_HALT_EDGE_PUNCT_RE, "");
   return clean.length > 0 && EXPLICIT_REFLEX_HALT_RE.test(clean);
 }
 
