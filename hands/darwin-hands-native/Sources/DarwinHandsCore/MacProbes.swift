@@ -147,6 +147,12 @@ public struct CapabilitiesPayload: Codable, Sendable, Equatable {
     public let nativeLayout: Bool
     public let nativeControls: Bool
     public let nativeInput: Bool
+    public let shmemProtocolVersion: Int
+    public let shmemFraming: String
+    public let shmemControlPlaneBytes: Int
+    public let actionRingSlots: Int
+    public let scStreamZeroCopy: Bool
+    public let cgEventTapTakeover: Bool
 
     public init(
         platform: String,
@@ -166,7 +172,13 @@ public struct CapabilitiesPayload: Codable, Sendable, Equatable {
         defaultInputDeviceName: String? = nil,
         nativeLayout: Bool = false,
         nativeControls: Bool = false,
-        nativeInput: Bool = false
+        nativeInput: Bool = false,
+        shmemProtocolVersion: Int = 2,
+        shmemFraming: String = "ANHF/2",
+        shmemControlPlaneBytes: Int = 64,
+        actionRingSlots: Int = 64,
+        scStreamZeroCopy: Bool = true,
+        cgEventTapTakeover: Bool = true
     ) {
         self.platform = platform
         self.backend = backend
@@ -186,6 +198,12 @@ public struct CapabilitiesPayload: Codable, Sendable, Equatable {
         self.nativeLayout = nativeLayout
         self.nativeControls = nativeControls
         self.nativeInput = nativeInput
+        self.shmemProtocolVersion = shmemProtocolVersion
+        self.shmemFraming = shmemFraming
+        self.shmemControlPlaneBytes = shmemControlPlaneBytes
+        self.actionRingSlots = actionRingSlots
+        self.scStreamZeroCopy = scStreamZeroCopy
+        self.cgEventTapTakeover = cgEventTapTakeover
     }
 }
 
@@ -231,9 +249,11 @@ public enum MacProbes {
             microphonePermission: audioInfo.microphonePermission,
             systemAudioPermission: audioInfo.systemAudioPermission,
             defaultInputDeviceName: audioInfo.defaultInputDevice?.name,
-            nativeLayout: true,
-            nativeControls: trusted,
-            nativeInput: true
+            nativeLayout: false,
+            nativeControls: false,
+            nativeInput: false,
+            scStreamZeroCopy: false,
+            cgEventTapTakeover: false
         )
         #endif
     }

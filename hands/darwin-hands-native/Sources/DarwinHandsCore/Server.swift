@@ -161,6 +161,9 @@ public final class DarwinHandsServer {
                         "pointer",
                         "keys",
                         "scroll",
+                        "shm_status",
+                        "shm_control",
+                        "zero_copy_capture_status",
                         "rest",
                         "shutdown",
                     ]
@@ -183,6 +186,34 @@ public final class DarwinHandsServer {
                     code: "ALREADY_AUTHENTICATED",
                     message: "Session already authenticated."
                 )
+            case .shmemControl:
+                do {
+                    let snap = try MacZeroCopySubstrate.shared.applyControlPlaneBytes(frame.payload)
+                    if !writeFrame(
+                        NativeFrame(
+                            version: NativeFrameConstants.protocolVersionV2,
+                            type: .shmemControl,
+                            payload: snap
+                        )
+                    ) {
+                        return 0
+                    }
+                } catch {
+                    _ = sendError(writeFrame: writeFrame, code: "SHMEM_INVALID", message: "\(error)")
+                }
+            case .takeoverSignal:
+                let snap = MacZeroCopySubstrate.shared.triggerPhysicalTakeover(
+                    tier: MacZeroCopySubstrate.takeoverTierMacOsCgEventTap
+                )
+                if !writeFrame(
+                    NativeFrame(
+                        version: NativeFrameConstants.protocolVersionV2,
+                        type: .takeoverSignal,
+                        payload: snap
+                    )
+                ) {
+                    return 0
+                }
             case .jsonRpcReq:
                 guard let obj = (try? JSONSerialization.jsonObject(with: frame.payload)) as? [String: Any] else {
                     _ = sendRpcError(writeFrame: writeFrame, id: "", error: "RPC request must be a JSON object.")
@@ -405,6 +436,24 @@ public final class DarwinHandsServer {
                     let rehearse = (params["rehearse"] as? Bool) ?? false
                     do {
                         let res = try MacAccessibility.injectScroll(notches: notches, rehearse: rehearse)
+                        if !sendRpcOk(writeFrame: writeFrame, id: reqId, result: res) { return 0 }
+                    } catch {
+                        if !sendRpcError(writeFrame: writeFrame, id: reqId, error: "\(error)") { return 0 }
+                    }
+                case "shm_status":
+                    let res = MacZeroCopySubstrate.shared.statusPayload()
+                    if !sendRpcOk(writeFrame: writeFrame, id: reqId, result: res) { return 0 }
+                case "shm_control":
+                    let action = (params["action"] as? String) ?? ""
+                    do {
+                        let res = try MacZeroCopySubstrate.shared.applyControlAction(action: action, params: params)
+                        if !sendRpcOk(writeFrame: writeFrame, id: reqId, result: res) { return 0 }
+                    } catch {
+                        if !sendRpcError(writeFrame: writeFrame, id: reqId, error: "\(error)") { return 0 }
+                    }
+                case "zero_copy_capture_status":
+                    do {
+                        let res = try MacZeroCopySubstrate.shared.zeroCopyCaptureStatus()
                         if !sendRpcOk(writeFrame: writeFrame, id: reqId, result: res) { return 0 }
                     } catch {
                         if !sendRpcError(writeFrame: writeFrame, id: reqId, error: "\(error)") { return 0 }

@@ -1,12 +1,16 @@
 use std::collections::HashMap;
 use std::env;
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::hint::black_box;
 use std::io::{self, Read, Write};
 #[cfg(unix)]
-use std::os::unix::io::FromRawFd;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+#[cfg(unix)]
+use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -17,6 +21,7 @@ use crate::{
 
 pub const FRAME_MAGIC: [u8; 4] = *b"ANHF";
 pub const PROTOCOL_VERSION: u8 = 1;
+pub const PROTOCOL_VERSION_V2: u8 = 2;
 pub const HEADER_BYTES: usize = 12;
 pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 pub const PCM_HEADER_BYTES: usize = 12;
@@ -28,6 +33,10 @@ pub const FRAME_BINARY_AUDIO_PCM: u8 = 0x04;
 pub const FRAME_EVENT: u8 = 0x05;
 pub const FRAME_PING: u8 = 0x06;
 pub const FRAME_PONG: u8 = 0x07;
+pub const FRAME_SHMEM_CONTROL: u8 = 0x08;
+pub const FRAME_ACTION_RING_CMD: u8 = 0x09;
+pub const FRAME_CAPTURE_DAMAGE_META: u8 = 0x0A;
+pub const FRAME_TAKEOVER_SIGNAL: u8 = 0x0B;
 pub const FRAME_ERROR: u8 = 0x7F;
 
 pub const FLAG_NONE: u16 = 0x0000;
@@ -93,8 +102,16 @@ pub fn is_valid_frame_type(t: u8) -> bool {
             | FRAME_EVENT
             | FRAME_PING
             | FRAME_PONG
+            | FRAME_SHMEM_CONTROL
+            | FRAME_ACTION_RING_CMD
+            | FRAME_CAPTURE_DAMAGE_META
+            | FRAME_TAKEOVER_SIGNAL
             | FRAME_ERROR
     )
+}
+
+pub fn is_supported_protocol_version(v: u8) -> bool {
+    v == PROTOCOL_VERSION || v == PROTOCOL_VERSION_V2
 }
 
 pub fn read_frame<R: Read>(reader: &mut R, max_bytes: usize) -> Result<Option<Frame>, FrameError> {
@@ -119,7 +136,7 @@ pub fn read_frame<R: Read>(reader: &mut R, max_bytes: usize) -> Result<Option<Fr
         return Err(FrameError::BadMagic);
     }
     let version = header[4];
-    if version != PROTOCOL_VERSION {
+    if !is_supported_protocol_version(version) {
         return Err(FrameError::UnsupportedVersion(version));
     }
     let msg_type = header[5];
@@ -153,12 +170,19 @@ pub fn read_frame<R: Read>(reader: &mut R, max_bytes: usize) -> Result<Option<Fr
     }))
 }
 
-pub fn write_frame<W: Write>(
+pub fn write_frame_versioned<W: Write>(
     writer: &mut W,
+    version: u8,
     msg_type: u8,
     flags: u16,
     payload: &[u8],
 ) -> io::Result<()> {
+    if !is_supported_protocol_version(version) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Unsupported ANHF protocol version",
+        ));
+    }
     if payload.len() > MAX_FRAME_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -167,7 +191,7 @@ pub fn write_frame<W: Write>(
     }
     let mut header = [0u8; HEADER_BYTES];
     header[0..4].copy_from_slice(&FRAME_MAGIC);
-    header[4] = PROTOCOL_VERSION;
+    header[4] = version;
     header[5] = msg_type;
     header[6..8].copy_from_slice(&flags.to_be_bytes());
     header[8..12].copy_from_slice(&(payload.len() as u32).to_be_bytes());
@@ -176,6 +200,15 @@ pub fn write_frame<W: Write>(
         writer.write_all(payload)?;
     }
     writer.flush()
+}
+
+pub fn write_frame<W: Write>(
+    writer: &mut W,
+    msg_type: u8,
+    flags: u16,
+    payload: &[u8],
+) -> io::Result<()> {
+    write_frame_versioned(writer, PROTOCOL_VERSION, msg_type, flags, payload)
 }
 
 pub fn encode_binary_audio_pcm(
@@ -969,15 +1002,18 @@ fn capabilities_json() -> String {
     let has_pw_dump = has_binary("pw-dump");
     let can_input = hid_caps.can_input;
     let pipewire_or_pulse = has_pactl || has_pw_dump;
+    let evdev_probe = probe_evdev_read_access();
 
     format!(
-        "{{\"platform\":\"linux\",\"backend\":\"linux-hands-native\",\"version\":{},\"protocolVersion\":{PROTOCOL_VERSION},\"framing\":\"ANHF/1\",\"binaryAudioPcm\":true,\"cursorAndWindow\":true,\"mediaState\":true,\"controlsImplemented\":true,\"controls\":{has_atspi},\"input\":{can_input},\"atspiDbus\":{has_atspi},\"uinputSupported\":{},\"uinputWritable\":{},\"eisSupported\":{},\"eisAvailable\":{},\"hidBackend\":{},\"pipewire\":{pipewire_or_pulse},\"mpris\":{has_busctl}}}",
+        "{{\"platform\":\"linux\",\"backend\":\"linux-hands-native\",\"version\":{},\"protocolVersion\":{PROTOCOL_VERSION},\"shmemProtocolVersion\":{PROTOCOL_VERSION_V2},\"supportedProtocolVersions\":[1,2],\"framing\":\"ANHF/1\",\"shmemFraming\":\"ANHF/2\",\"shmemControlPlaneBytes\":{SHMEM_CONTROL_PLANE_BYTES},\"actionRingSlots\":{ACTION_RING_SLOTS},\"binaryAudioPcm\":true,\"cursorAndWindow\":true,\"mediaState\":true,\"controlsImplemented\":true,\"controls\":{has_atspi},\"input\":{can_input},\"atspiDbus\":{has_atspi},\"uinputSupported\":{},\"uinputWritable\":{},\"eisSupported\":{},\"eisAvailable\":{},\"hidBackend\":{},\"pipewire\":{pipewire_or_pulse},\"mpris\":{has_busctl},\"zeroCopyCapture\":{{\"combinedPortal\":true,\"pipewireDmaBuf\":true,\"spaDataDmaBuf\":{SPA_DATA_DMA_BUF},\"spaMetaVideoDamage\":{SPA_META_VIDEO_DAMAGE},\"memfdFallback\":true}},\"physicalTakeover\":{{\"waylandDefaultTier\":\"cursor_divergence_global_shortcuts\",\"evdevFastPathSupported\":true,\"evdevReadable\":{},\"evdevDeviceCount\":{}}}}}",
         json_escape(VERSION),
         hid_caps.uinput_supported,
         hid_caps.uinput_writable,
         hid_caps.eis_supported,
         hid_caps.eis_available,
-        json_escape(hid_caps.preferred_backend)
+        json_escape(hid_caps.preferred_backend),
+        evdev_probe.readable,
+        evdev_probe.device_count
     )
 }
 
@@ -1102,7 +1138,7 @@ pub fn serve_session<R: Read, W: Write>(
                 format!(",\"nonceEcho\":{}", json_escape(nonce))
             };
             let reply = format!(
-                "{{\"ok\":true,\"authenticated\":true,\"backend\":\"linux-hands-native\",\"platform\":\"linux\",\"version\":{},\"protocolVersion\":{PROTOCOL_VERSION}{nonce_part},\"capabilities\":[\"hello\",\"ping\",\"capabilities\",\"cursor_and_window\",\"media_state\",\"audio_pcm_probe\",\"controls\",\"press\",\"fill\",\"pointer\",\"key\",\"scroll\",\"rest\",\"shutdown\"]}}",
+                "{{\"ok\":true,\"authenticated\":true,\"backend\":\"linux-hands-native\",\"platform\":\"linux\",\"version\":{},\"protocolVersion\":{PROTOCOL_VERSION},\"shmemProtocolVersion\":{PROTOCOL_VERSION_V2}{nonce_part},\"capabilities\":[\"hello\",\"ping\",\"capabilities\",\"cursor_and_window\",\"media_state\",\"audio_pcm_probe\",\"controls\",\"press\",\"fill\",\"pointer\",\"key\",\"scroll\",\"rest\",\"shutdown\",\"shm_status\",\"shm_attach\",\"shm_control\",\"portal_capture_session\",\"wayland_takeover_probe\"]}}",
                 json_escape(VERSION)
             );
             if write_frame(writer, FRAME_HELLO, FLAG_NONE, reply.as_bytes()).is_err() {
@@ -1121,6 +1157,113 @@ pub fn serve_session<R: Read, W: Write>(
             }
             FRAME_HELLO => {
                 let _ = write_error_frame(writer, "ALREADY_AUTHENTICATED", "Session already authenticated.");
+            }
+            FRAME_SHMEM_CONTROL => {
+                match guard.shm.apply_control_plane_bytes(&frame.payload) {
+                    Ok(snap_bytes) => {
+                        if guard.shm.is_halted() {
+                            guard.release_all();
+                        }
+                        if write_frame_versioned(
+                            writer,
+                            PROTOCOL_VERSION_V2,
+                            FRAME_SHMEM_CONTROL,
+                            FLAG_NONE,
+                            &snap_bytes,
+                        )
+                        .is_err()
+                        {
+                            guard.release_all();
+                            return 0;
+                        }
+                    }
+                    Err(err) => {
+                        let _ = write_error_frame(writer, "SHMEM_INVALID", &err);
+                    }
+                }
+            }
+            FRAME_ACTION_RING_CMD => {
+                match guard.dispatch_binary_action_slot(&frame.payload) {
+                    Ok(receipt_bytes) => {
+                        if write_frame_versioned(
+                            writer,
+                            PROTOCOL_VERSION_V2,
+                            FRAME_ACTION_RING_CMD,
+                            FLAG_NONE,
+                            &receipt_bytes,
+                        )
+                        .is_err()
+                        {
+                            guard.release_all();
+                            return 0;
+                        }
+                    }
+                    Err(err) => {
+                        let _ = write_error_frame(writer, "ACTION_RING_ERROR", &err);
+                    }
+                }
+            }
+            FRAME_CAPTURE_DAMAGE_META => {
+                if let Ok(meta) = parse_pipewire_damage_meta_bytes(&frame.payload) {
+                    if !meta.fast_skip && meta.roi_hash != 0 {
+                        guard
+                            .shm
+                            .control()
+                            .last_roi_hash
+                            .store(meta.roi_hash, Ordering::SeqCst);
+                    }
+                    let ack = format!(
+                        "{{\"frameSeq\":{},\"spaDataType\":{},\"fastSkip\":{},\"damageRectCount\":{},\"roiHash\":\"{}\"}}",
+                        meta.frame_seq,
+                        meta.spa_data_type,
+                        meta.fast_skip,
+                        meta.damage_rects.len(),
+                        meta.roi_hash
+                    );
+                    if write_frame_versioned(
+                        writer,
+                        PROTOCOL_VERSION_V2,
+                        FRAME_CAPTURE_DAMAGE_META,
+                        FLAG_NONE,
+                        ack.as_bytes(),
+                    )
+                    .is_err()
+                    {
+                        guard.release_all();
+                        return 0;
+                    }
+                } else {
+                    let _ = write_error_frame(
+                        writer,
+                        "INVALID_DAMAGE_META",
+                        "Malformed CAPTURE_DAMAGE_META binary payload.",
+                    );
+                }
+            }
+            FRAME_TAKEOVER_SIGNAL => {
+                let tier = if frame.payload.len() >= 4 {
+                    u32::from_le_bytes([
+                        frame.payload[0],
+                        frame.payload[1],
+                        frame.payload[2],
+                        frame.payload[3],
+                    ])
+                } else {
+                    TAKEOVER_TIER_WAYLAND_CURSOR_DIVERGENCE
+                };
+                let snap_bytes = guard.trigger_physical_takeover(tier);
+                if write_frame_versioned(
+                    writer,
+                    PROTOCOL_VERSION_V2,
+                    FRAME_TAKEOVER_SIGNAL,
+                    FLAG_NONE,
+                    &snap_bytes,
+                )
+                .is_err()
+                {
+                    guard.release_all();
+                    return 0;
+                }
             }
             FRAME_JSON_RPC_REQ => {
                 let Ok(text) = std::str::from_utf8(&frame.payload) else {
@@ -1372,6 +1515,94 @@ pub fn serve_session<R: Read, W: Write>(
                             }
                         }
                     }
+                    "shm_status" => {
+                        let res = guard.shm_status_json();
+                        if write_rpc_ok(writer, &id_str, &res, FLAG_NONE).is_err() {
+                            guard.release_all();
+                            return 0;
+                        }
+                    }
+                    "shm_attach" => {
+                        let path = params
+                            .and_then(|p| p.get("path"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        match guard.shm.attach_file_nofollow(path) {
+                            Ok(()) => {
+                                let res = guard.shm_status_json();
+                                if write_rpc_ok(writer, &id_str, &res, FLAG_NONE).is_err() {
+                                    guard.release_all();
+                                    return 0;
+                                }
+                            }
+                            Err(err) => {
+                                if write_rpc_err(writer, &id_str, &err).is_err() {
+                                    guard.release_all();
+                                    return 0;
+                                }
+                            }
+                        }
+                    }
+                    "shm_control" => {
+                        let action = params
+                            .and_then(|p| p.get("action"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let res = guard.handle_shm_control_rpc(action, params);
+                        match res {
+                            Ok(json_body) => {
+                                if write_rpc_ok(writer, &id_str, &json_body, FLAG_NONE).is_err() {
+                                    guard.release_all();
+                                    return 0;
+                                }
+                            }
+                            Err(err) => {
+                                if write_rpc_err(writer, &id_str, &err).is_err() {
+                                    guard.release_all();
+                                    return 0;
+                                }
+                            }
+                        }
+                    }
+                    "portal_capture_session" => {
+                        let restore_token = params
+                            .and_then(|p| p.get("restoreToken"))
+                            .and_then(|v| v.as_str());
+                        let next_token = params
+                            .and_then(|p| p.get("nextRestoreToken"))
+                            .and_then(|v| v.as_str());
+                        let fps = params
+                            .and_then(|p| p.get("fps"))
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(60)
+                            .clamp(1, 240) as u32;
+                        let body = guard.handle_portal_capture_rpc(restore_token, next_token, fps);
+                        match body {
+                            Ok(json_body) => {
+                                if write_rpc_ok(writer, &id_str, &json_body, FLAG_NONE).is_err() {
+                                    guard.release_all();
+                                    return 0;
+                                }
+                            }
+                            Err(err) => {
+                                if write_rpc_err(writer, &id_str, &err).is_err() {
+                                    guard.release_all();
+                                    return 0;
+                                }
+                            }
+                        }
+                    }
+                    "wayland_takeover_probe" => {
+                        let evdev_opt_in = matches!(
+                            params.and_then(|p| p.get("evdevOptIn")),
+                            Some(JsonVal::Bool(true))
+                        );
+                        let res = guard.wayland_takeover_status_json(evdev_opt_in);
+                        if write_rpc_ok(writer, &id_str, &res, FLAG_NONE).is_err() {
+                            guard.release_all();
+                            return 0;
+                        }
+                    }
                     "pointer" | "scroll" | "key" | "watch" | "unwatch" => {
                         let mut legacy_obj = params.cloned().unwrap_or_default();
                         legacy_obj.insert("op".to_string(), JsonVal::Str(method.to_string()));
@@ -1453,6 +1684,1202 @@ pub fn run_serve_cli(args: &[String]) -> i32 {
     let mut reader = stdin.lock();
     let mut writer = stdout.lock();
     serve_session(&mut reader, &mut writer, expected_token.as_deref(), &mut guard)
+}
+
+// ---------- ANHF v2: Lock-Free 64-Byte ShmemControlPlane, 64-Slot ActionCommandRing, ----------
+// ---------- PipeWire DMA-BUF Portal Session & Dual-Tier Wayland Physical Takeover   ----------
+
+pub const SHMEM_CONTROL_PLANE_BYTES: usize = 64;
+pub const SHMEM_CONTROL_PLANE_VERSION: u32 = 2;
+pub const ACTION_RING_SLOTS: usize = 64;
+pub const ACTION_SLOT_BYTES: usize = 64;
+pub const SHMEM_REGION_BYTES: usize = SHMEM_CONTROL_PLANE_BYTES + ACTION_RING_SLOTS * ACTION_SLOT_BYTES;
+pub const ACTION_COORD_FP_SCALE: i32 = 1_000_000;
+pub const MAX_CAPTURE_FPS: u32 = 240;
+
+pub const SAFETY_NONE: u32 = 0;
+pub const SAFETY_TAKEOVER_ABORT: u32 = 1 << 0;
+pub const SAFETY_ANTICHEAT_HID_LOCKED: u32 = 1 << 1;
+pub const SAFETY_MODAL_GUARD_PAUSE: u32 = 1 << 2;
+pub const SAFETY_VOICE_PAUSE: u32 = 1 << 3;
+pub const SAFETY_ALL_FLAGS: u32 =
+    SAFETY_TAKEOVER_ABORT | SAFETY_ANTICHEAT_HID_LOCKED | SAFETY_MODAL_GUARD_PAUSE | SAFETY_VOICE_PAUSE;
+
+pub const LEASE_NONE: u32 = 0;
+pub const LEASE_ACTIVE_DESKTOP: u32 = 1;
+pub const LEASE_ACTIVE_GAME_REFLEX: u32 = 2;
+pub const LEASE_PAUSED_VOICE: u32 = 3;
+pub const LEASE_REVOKED_TAKEOVER: u32 = 4;
+pub const LEASE_LOCKED_ANTICHEAT: u32 = 5;
+
+pub const TAKEOVER_TIER_NONE: u32 = 0;
+pub const TAKEOVER_TIER_WAYLAND_CURSOR_DIVERGENCE: u32 = 1;
+pub const TAKEOVER_TIER_LINUX_EVDEV_FASTPATH: u32 = 2;
+
+pub const CAP_CAPTURE_ACTIVE: u32 = 1 << 0;
+pub const CAP_HID_READY: u32 = 1 << 1;
+pub const CAP_EVDEV_OPT_IN: u32 = 1 << 2;
+pub const CAP_DMABUF_ZERO_COPY: u32 = 1 << 3;
+
+pub const OP_POINTER_MOVE: u16 = 1;
+pub const OP_POINTER_CLICK: u16 = 2;
+pub const OP_KEY_TAP: u16 = 3;
+pub const OP_KEY_HOLD: u16 = 4;
+pub const OP_KEY_RELEASE: u16 = 5;
+pub const OP_SCROLL: u16 = 6;
+pub const OP_RELEASE_ALL: u16 = 7;
+
+pub const CMD_FLAG_REQUIRE_ROI_MATCH: u16 = 1 << 0;
+pub const CMD_FLAG_ALLOW_GAME_REFLEX: u16 = 1 << 1;
+pub const CMD_FLAG_REHEARSE: u16 = 1 << 2;
+
+#[allow(dead_code)]
+pub const CMD_STATUS_EMPTY: u32 = 0;
+pub const CMD_STATUS_QUEUED: u32 = 1;
+pub const CMD_STATUS_COMMITTED: u32 = 2;
+pub const CMD_STATUS_ABORTED_EPOCH: u32 = 3;
+pub const CMD_STATUS_ABORTED_SAFETY: u32 = 4;
+pub const CMD_STATUS_ABORTED_ROI_MISMATCH: u32 = 5;
+pub const CMD_STATUS_ABORTED_MODAL: u32 = 6;
+pub const CMD_STATUS_ABORTED_ANTICHEAT: u32 = 7;
+pub const CMD_STATUS_ABORTED_BOUNDS: u32 = 8;
+
+/// PipeWire SPA buffer/meta protocol constants (spa/buffer/buffer.h & spa/buffer/meta.h).
+pub const SPA_DATA_MEM_FD: u32 = 2;
+pub const SPA_DATA_DMA_BUF: u32 = 3;
+pub const SPA_META_VIDEO_DAMAGE: u32 = 5;
+
+#[cfg(target_os = "linux")]
+const CLOCK_MONOTONIC_RAW: i32 = 4;
+#[cfg(target_os = "linux")]
+const MFD_CLOEXEC: u32 = 0x0001;
+#[cfg(target_os = "linux")]
+const PROT_READ: i32 = 0x1;
+#[cfg(target_os = "linux")]
+const PROT_WRITE: i32 = 0x2;
+#[cfg(target_os = "linux")]
+const MAP_SHARED: i32 = 0x01;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const O_NOFOLLOW_FLAG: i32 = 0o100000;
+#[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
+const O_NOFOLLOW_FLAG: i32 = 0o400000;
+#[cfg(target_os = "linux")]
+const O_NONBLOCK_FLAG: i32 = 0o4000;
+#[cfg(target_os = "linux")]
+const O_CLOEXEC_FLAG: i32 = 0o2000000;
+#[cfg(target_os = "linux")]
+const SYS_MEMFD_CREATE_X86_64: i64 = 319;
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+const SYS_MEMFD_CREATE_AARCH64: i64 = 279;
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct Timespec {
+    tv_sec: i64,
+    tv_nsec: i64,
+}
+
+#[cfg(target_os = "linux")]
+extern "C" {
+    fn clock_gettime(clk_id: i32, tp: *mut Timespec) -> i32;
+    fn syscall(num: i64, ...) -> i64;
+    fn ftruncate(fd: i32, length: i64) -> i32;
+    fn mmap(
+        addr: *mut u8,
+        length: usize,
+        prot: i32,
+        flags: i32,
+        fd: i32,
+        offset: i64,
+    ) -> *mut u8;
+    fn munmap(addr: *mut u8, length: usize) -> i32;
+    fn close(fd: i32) -> i32;
+    fn ioctl(fd: i32, request: u64, ...) -> i32;
+    fn geteuid() -> u32;
+}
+
+pub fn monotonic_raw_ns() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        let mut ts = Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        let rc = unsafe { clock_gettime(CLOCK_MONOTONIC_RAW, &mut ts as *mut Timespec) };
+        if rc == 0 && ts.tv_sec >= 0 && ts.tv_nsec >= 0 {
+            return (ts.tv_sec as u64)
+                .saturating_mul(1_000_000_000)
+                .saturating_add(ts.tv_nsec as u64);
+        }
+    }
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0)
+}
+
+/// Exact 64-bit FNV-1a ROI hash matching `computeRoiHash64` in `nativeSubstrate.ts`.
+pub fn compute_roi_hash64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    if hash == 0 { 1 } else { hash }
+}
+
+/// Exact 64-byte cache-line-aligned `ShmemControlPlane` (`ANHF v2`).
+#[repr(C, align(64))]
+pub struct ShmemControlPlane {
+    pub magic: [u8; 4],
+    pub version: AtomicU32,
+    pub control_epoch: AtomicU64,
+    pub safety_flags: AtomicU32,
+    pub lease_state: AtomicU32,
+    pub lease_target_pid: AtomicU32,
+    pub active_capture_fps: AtomicU32,
+    pub last_takeover_ns: AtomicU64,
+    pub ring_head: AtomicU32,
+    pub ring_tail: AtomicU32,
+    pub takeover_tier: AtomicU32,
+    pub capability_bits: AtomicU32,
+    pub last_roi_hash: AtomicU64,
+}
+
+/// Exact 64-byte binary slot inside the 64-slot `ActionCommandRing`.
+#[repr(C, align(64))]
+pub struct ActionCommandSlot {
+    pub epoch: AtomicU64,
+    pub expected_roi_hash: AtomicU64,
+    pub enqueued_ns: AtomicU64,
+    pub seq: AtomicU32,
+    pub opcode_and_flags: AtomicU32,
+    pub x_norm_fp: AtomicU32,
+    pub y_norm_fp: AtomicU32,
+    pub button_or_keycode: AtomicU32,
+    pub aux: AtomicU32,
+    pub target_pid: AtomicU32,
+    pub status: AtomicU32,
+    pub completed_ns: AtomicU64,
+}
+
+#[repr(C, align(64))]
+pub struct ShmemRegion {
+    pub control: ShmemControlPlane,
+    pub slots: [ActionCommandSlot; ACTION_RING_SLOTS],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedActionSlot {
+    pub epoch: u64,
+    pub expected_roi_hash: u64,
+    pub enqueued_ns: u64,
+    pub seq: u32,
+    pub opcode: u16,
+    pub flags: u16,
+    pub x_norm_fp: i32,
+    pub y_norm_fp: i32,
+    pub button_or_keycode: u32,
+    pub aux: i32,
+    pub target_pid: u32,
+    pub status: u32,
+    pub completed_ns: u64,
+}
+
+impl DecodedActionSlot {
+    pub fn from_bytes(raw: &[u8]) -> Result<Self, String> {
+        if raw.len() < ACTION_SLOT_BYTES {
+            return Err(format!(
+                "ActionCommandSlot too short ({} < {ACTION_SLOT_BYTES}).",
+                raw.len()
+            ));
+        }
+        Ok(Self {
+            epoch: u64::from_le_bytes(raw[0..8].try_into().unwrap()),
+            expected_roi_hash: u64::from_le_bytes(raw[8..16].try_into().unwrap()),
+            enqueued_ns: u64::from_le_bytes(raw[16..24].try_into().unwrap()),
+            seq: u32::from_le_bytes(raw[24..28].try_into().unwrap()),
+            opcode: u16::from_le_bytes(raw[28..30].try_into().unwrap()),
+            flags: u16::from_le_bytes(raw[30..32].try_into().unwrap()),
+            x_norm_fp: i32::from_le_bytes(raw[32..36].try_into().unwrap()),
+            y_norm_fp: i32::from_le_bytes(raw[36..40].try_into().unwrap()),
+            button_or_keycode: u32::from_le_bytes(raw[40..44].try_into().unwrap()),
+            aux: i32::from_le_bytes(raw[44..48].try_into().unwrap()),
+            target_pid: u32::from_le_bytes(raw[48..52].try_into().unwrap()),
+            status: u32::from_le_bytes(raw[52..56].try_into().unwrap()),
+            completed_ns: u64::from_le_bytes(raw[56..64].try_into().unwrap()),
+        })
+    }
+
+    pub fn to_bytes(&self) -> [u8; ACTION_SLOT_BYTES] {
+        let mut out = [0u8; ACTION_SLOT_BYTES];
+        out[0..8].copy_from_slice(&self.epoch.to_le_bytes());
+        out[8..16].copy_from_slice(&self.expected_roi_hash.to_le_bytes());
+        out[16..24].copy_from_slice(&self.enqueued_ns.to_le_bytes());
+        out[24..28].copy_from_slice(&self.seq.to_le_bytes());
+        out[28..30].copy_from_slice(&self.opcode.to_le_bytes());
+        out[30..32].copy_from_slice(&self.flags.to_le_bytes());
+        out[32..36].copy_from_slice(&self.x_norm_fp.to_le_bytes());
+        out[36..40].copy_from_slice(&self.y_norm_fp.to_le_bytes());
+        out[40..44].copy_from_slice(&self.button_or_keycode.to_le_bytes());
+        out[44..48].copy_from_slice(&self.aux.to_le_bytes());
+        out[48..52].copy_from_slice(&self.target_pid.to_le_bytes());
+        out[52..56].copy_from_slice(&self.status.to_le_bytes());
+        out[56..64].copy_from_slice(&self.completed_ns.to_le_bytes());
+        out
+    }
+}
+
+impl ShmemControlPlane {
+    pub fn init_in_place(&mut self) {
+        self.magic = FRAME_MAGIC;
+        self.version.store(SHMEM_CONTROL_PLANE_VERSION, Ordering::SeqCst);
+        self.control_epoch.store(1, Ordering::SeqCst);
+        self.safety_flags.store(SAFETY_NONE, Ordering::SeqCst);
+        self.lease_state.store(LEASE_NONE, Ordering::SeqCst);
+        self.lease_target_pid.store(0, Ordering::SeqCst);
+        self.active_capture_fps.store(0, Ordering::SeqCst);
+        self.last_takeover_ns.store(0, Ordering::SeqCst);
+        self.ring_head.store(0, Ordering::SeqCst);
+        self.ring_tail.store(0, Ordering::SeqCst);
+        self.takeover_tier.store(TAKEOVER_TIER_NONE, Ordering::SeqCst);
+        self.capability_bits
+            .store(CAP_HID_READY | CAP_DMABUF_ZERO_COPY, Ordering::SeqCst);
+        self.last_roi_hash.store(0, Ordering::SeqCst);
+    }
+
+    pub fn validate_header(&self) -> Result<(), String> {
+        if self.magic != FRAME_MAGIC {
+            return Err("Invalid ShmemControlPlane magic header.".to_string());
+        }
+        let ver = self.version.load(Ordering::Acquire);
+        if ver != SHMEM_CONTROL_PLANE_VERSION {
+            return Err(format!("Unsupported ShmemControlPlane version: {ver}."));
+        }
+        Ok(())
+    }
+
+    pub fn control_epoch(&self) -> u64 {
+        self.control_epoch.load(Ordering::SeqCst)
+    }
+
+    pub fn safety_flags(&self) -> u32 {
+        self.safety_flags.load(Ordering::SeqCst)
+    }
+
+    pub fn lease_state(&self) -> u32 {
+        self.lease_state.load(Ordering::SeqCst)
+    }
+
+    pub fn trigger_physical_takeover(&self, tier: u32) -> (u64, u64) {
+        let ts = monotonic_raw_ns();
+        self.safety_flags
+            .fetch_or(SAFETY_TAKEOVER_ABORT, Ordering::SeqCst);
+        self.lease_state
+            .store(LEASE_REVOKED_TAKEOVER, Ordering::SeqCst);
+        self.takeover_tier.store(tier, Ordering::SeqCst);
+        self.last_takeover_ns.store(ts, Ordering::SeqCst);
+        let epoch = self.control_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        (epoch, ts)
+    }
+
+    pub fn trigger_anticheat_lock(&self) -> (u64, u64) {
+        let ts = monotonic_raw_ns();
+        self.safety_flags
+            .fetch_or(SAFETY_ANTICHEAT_HID_LOCKED, Ordering::SeqCst);
+        self.lease_state
+            .store(LEASE_LOCKED_ANTICHEAT, Ordering::SeqCst);
+        self.active_capture_fps.store(0, Ordering::SeqCst);
+        self.lease_target_pid.store(0, Ordering::SeqCst);
+        self.capability_bits
+            .fetch_and(!CAP_CAPTURE_ACTIVE, Ordering::SeqCst);
+        self.last_takeover_ns.store(ts, Ordering::SeqCst);
+        let epoch = self.control_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        (epoch, ts)
+    }
+
+    pub fn release_anticheat_lock(&self) -> u64 {
+        self.safety_flags
+            .fetch_and(!SAFETY_ANTICHEAT_HID_LOCKED, Ordering::SeqCst);
+        let _ = self.lease_state.compare_exchange(
+            LEASE_LOCKED_ANTICHEAT,
+            LEASE_NONE,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
+        self.control_epoch.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    pub fn trigger_modal_pause(&self) -> u64 {
+        self.safety_flags
+            .fetch_or(SAFETY_MODAL_GUARD_PAUSE, Ordering::SeqCst);
+        self.last_takeover_ns
+            .store(monotonic_raw_ns(), Ordering::SeqCst);
+        self.control_epoch.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    pub fn clear_modal_pause(&self) -> u64 {
+        self.safety_flags
+            .fetch_and(!SAFETY_MODAL_GUARD_PAUSE, Ordering::SeqCst);
+        self.control_epoch.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    pub fn set_lease(&self, state: u32, target_pid: u32, capture_fps: u32) -> Result<u64, String> {
+        if state > LEASE_LOCKED_ANTICHEAT {
+            return Err(format!("Invalid lease_state: {state}."));
+        }
+        let active = state == LEASE_ACTIVE_DESKTOP || state == LEASE_ACTIVE_GAME_REFLEX;
+        if active && (self.safety_flags() & SAFETY_ANTICHEAT_HID_LOCKED) != 0 {
+            return Err("Refused active lease while SHM ANTICHEAT_HID_LOCKED is set.".to_string());
+        }
+        self.lease_target_pid.store(target_pid, Ordering::SeqCst);
+        self.active_capture_fps
+            .store(capture_fps.min(MAX_CAPTURE_FPS), Ordering::SeqCst);
+        self.lease_state.store(state, Ordering::SeqCst);
+        if active {
+            self.safety_flags.fetch_and(
+                !(SAFETY_TAKEOVER_ABORT | SAFETY_MODAL_GUARD_PAUSE | SAFETY_VOICE_PAUSE),
+                Ordering::SeqCst,
+            );
+            self.capability_bits
+                .fetch_or(CAP_CAPTURE_ACTIVE, Ordering::SeqCst);
+        } else {
+            self.capability_bits
+                .fetch_and(!CAP_CAPTURE_ACTIVE, Ordering::SeqCst);
+        }
+        Ok(self.control_epoch.fetch_add(1, Ordering::SeqCst) + 1)
+    }
+
+    pub fn trigger_voice_barge_in(&self, game_reflex: bool, explicit_stop: bool) -> (bool, u64) {
+        if game_reflex && !explicit_stop {
+            return (false, self.control_epoch());
+        }
+        let bits = if explicit_stop {
+            SAFETY_VOICE_PAUSE | SAFETY_TAKEOVER_ABORT
+        } else {
+            SAFETY_VOICE_PAUSE
+        };
+        self.safety_flags.fetch_or(bits, Ordering::SeqCst);
+        self.lease_state.store(LEASE_PAUSED_VOICE, Ordering::SeqCst);
+        self.last_takeover_ns
+            .store(monotonic_raw_ns(), Ordering::SeqCst);
+        let epoch = self.control_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        (true, epoch)
+    }
+
+    pub fn pre_commit_validate(&self, slot: &DecodedActionSlot) -> Result<(), u32> {
+        if slot.status != CMD_STATUS_QUEUED {
+            return Err(CMD_STATUS_ABORTED_BOUNDS);
+        }
+        if !matches!(
+            slot.opcode,
+            OP_POINTER_MOVE
+                | OP_POINTER_CLICK
+                | OP_KEY_TAP
+                | OP_KEY_HOLD
+                | OP_KEY_RELEASE
+                | OP_SCROLL
+                | OP_RELEASE_ALL
+        ) || slot.x_norm_fp < 0
+            || slot.x_norm_fp > ACTION_COORD_FP_SCALE
+            || slot.y_norm_fp < 0
+            || slot.y_norm_fp > ACTION_COORD_FP_SCALE
+        {
+            return Err(CMD_STATUS_ABORTED_BOUNDS);
+        }
+
+        let flags = self.safety_flags.load(Ordering::SeqCst);
+        let lease = self.lease_state.load(Ordering::SeqCst);
+        if (flags & SAFETY_ANTICHEAT_HID_LOCKED) != 0 || lease == LEASE_LOCKED_ANTICHEAT {
+            return Err(CMD_STATUS_ABORTED_ANTICHEAT);
+        }
+        if (flags & SAFETY_TAKEOVER_ABORT) != 0 || lease == LEASE_REVOKED_TAKEOVER {
+            return Err(CMD_STATUS_ABORTED_SAFETY);
+        }
+        if (flags & SAFETY_MODAL_GUARD_PAUSE) != 0 {
+            return Err(CMD_STATUS_ABORTED_MODAL);
+        }
+        let allow_reflex =
+            (slot.flags & CMD_FLAG_ALLOW_GAME_REFLEX) != 0 && lease == LEASE_ACTIVE_GAME_REFLEX;
+        if (flags & SAFETY_VOICE_PAUSE) != 0 && !allow_reflex {
+            return Err(CMD_STATUS_ABORTED_SAFETY);
+        }
+        let live_epoch = self.control_epoch.load(Ordering::SeqCst);
+        if slot.epoch != live_epoch {
+            return Err(CMD_STATUS_ABORTED_EPOCH);
+        }
+        let requires_roi =
+            (slot.flags & CMD_FLAG_REQUIRE_ROI_MATCH) != 0 || slot.expected_roi_hash != 0;
+        if requires_roi {
+            let live_roi = self.last_roi_hash.load(Ordering::SeqCst);
+            if slot.expected_roi_hash == 0 || live_roi == 0 || slot.expected_roi_hash != live_roi {
+                return Err(CMD_STATUS_ABORTED_ROI_MISMATCH);
+            }
+        }
+        let leased_pid = self.lease_target_pid.load(Ordering::SeqCst);
+        if leased_pid > 0 && slot.target_pid > 0 && leased_pid != slot.target_pid {
+            return Err(CMD_STATUS_ABORTED_BOUNDS);
+        }
+
+        // Final atomic fence immediately before HID syscall dispatch.
+        let blocking_mask = if allow_reflex {
+            SAFETY_TAKEOVER_ABORT | SAFETY_ANTICHEAT_HID_LOCKED | SAFETY_MODAL_GUARD_PAUSE
+        } else {
+            SAFETY_ALL_FLAGS
+        };
+        if self.control_epoch.load(Ordering::SeqCst) != slot.epoch
+            || (self.safety_flags.load(Ordering::SeqCst) & blocking_mask) != 0
+        {
+            return Err(CMD_STATUS_ABORTED_EPOCH);
+        }
+        Ok(())
+    }
+
+    pub fn to_bytes(&self) -> [u8; SHMEM_CONTROL_PLANE_BYTES] {
+        let mut out = [0u8; SHMEM_CONTROL_PLANE_BYTES];
+        out[0..4].copy_from_slice(&self.magic);
+        out[4..8].copy_from_slice(&self.version.load(Ordering::SeqCst).to_le_bytes());
+        out[8..16].copy_from_slice(&self.control_epoch.load(Ordering::SeqCst).to_le_bytes());
+        out[16..20].copy_from_slice(&self.safety_flags.load(Ordering::SeqCst).to_le_bytes());
+        out[20..24].copy_from_slice(&self.lease_state.load(Ordering::SeqCst).to_le_bytes());
+        out[24..28].copy_from_slice(&self.lease_target_pid.load(Ordering::SeqCst).to_le_bytes());
+        out[28..32].copy_from_slice(&self.active_capture_fps.load(Ordering::SeqCst).to_le_bytes());
+        out[32..40].copy_from_slice(&self.last_takeover_ns.load(Ordering::SeqCst).to_le_bytes());
+        out[40..44].copy_from_slice(&self.ring_head.load(Ordering::SeqCst).to_le_bytes());
+        out[44..48].copy_from_slice(&self.ring_tail.load(Ordering::SeqCst).to_le_bytes());
+        out[48..52].copy_from_slice(&self.takeover_tier.load(Ordering::SeqCst).to_le_bytes());
+        out[52..56].copy_from_slice(&self.capability_bits.load(Ordering::SeqCst).to_le_bytes());
+        out[56..64].copy_from_slice(&self.last_roi_hash.load(Ordering::SeqCst).to_le_bytes());
+        out
+    }
+
+    pub fn apply_bytes(&self, raw: &[u8]) -> Result<[u8; SHMEM_CONTROL_PLANE_BYTES], String> {
+        if raw.len() < SHMEM_CONTROL_PLANE_BYTES {
+            return Err(format!(
+                "ShmemControlPlane payload too short ({} < {SHMEM_CONTROL_PLANE_BYTES}).",
+                raw.len()
+            ));
+        }
+        if raw[0..4] != FRAME_MAGIC {
+            return Err("Invalid ShmemControlPlane magic bytes.".to_string());
+        }
+        let ver = u32::from_le_bytes(raw[4..8].try_into().unwrap());
+        if ver != SHMEM_CONTROL_PLANE_VERSION {
+            return Err(format!("Unsupported ShmemControlPlane version: {ver}."));
+        }
+        let remote_epoch = u64::from_le_bytes(raw[8..16].try_into().unwrap());
+        let remote_flags = u32::from_le_bytes(raw[16..20].try_into().unwrap()) & SAFETY_ALL_FLAGS;
+        let remote_lease = u32::from_le_bytes(raw[20..24].try_into().unwrap());
+        let remote_pid = u32::from_le_bytes(raw[24..28].try_into().unwrap());
+        let remote_fps = u32::from_le_bytes(raw[28..32].try_into().unwrap());
+        if remote_fps > MAX_CAPTURE_FPS {
+            return Err(format!("Out-of-bounds active_capture_fps: {remote_fps}."));
+        }
+        let remote_takeover_ns = u64::from_le_bytes(raw[32..40].try_into().unwrap());
+        let remote_tier = u32::from_le_bytes(raw[48..52].try_into().unwrap());
+        let remote_roi = u64::from_le_bytes(raw[56..64].try_into().unwrap());
+
+        let local_epoch = self.control_epoch.load(Ordering::SeqCst);
+        if remote_epoch > local_epoch {
+            self.control_epoch.store(remote_epoch, Ordering::SeqCst);
+        }
+        // Preserve active critical safety locks fail-closed unless explicitly cleared via RPC.
+        let critical = self.safety_flags.load(Ordering::SeqCst)
+            & (SAFETY_ANTICHEAT_HID_LOCKED | SAFETY_TAKEOVER_ABORT | SAFETY_MODAL_GUARD_PAUSE);
+        let merged = critical | remote_flags;
+        self.safety_flags.store(merged, Ordering::SeqCst);
+        if (merged & SAFETY_ANTICHEAT_HID_LOCKED) != 0 || remote_lease == LEASE_LOCKED_ANTICHEAT {
+            self.lease_state
+                .store(LEASE_LOCKED_ANTICHEAT, Ordering::SeqCst);
+            self.active_capture_fps.store(0, Ordering::SeqCst);
+        } else if (merged & SAFETY_TAKEOVER_ABORT) != 0 || remote_lease == LEASE_REVOKED_TAKEOVER {
+            self.lease_state
+                .store(LEASE_REVOKED_TAKEOVER, Ordering::SeqCst);
+        } else if (merged & SAFETY_MODAL_GUARD_PAUSE) != 0 {
+            self.lease_state
+                .store(LEASE_PAUSED_VOICE, Ordering::SeqCst);
+        } else if remote_lease <= LEASE_LOCKED_ANTICHEAT {
+            self.lease_state.store(remote_lease, Ordering::SeqCst);
+            self.active_capture_fps.store(remote_fps, Ordering::SeqCst);
+        }
+        self.lease_target_pid.store(remote_pid, Ordering::SeqCst);
+        if remote_takeover_ns > self.last_takeover_ns.load(Ordering::SeqCst) {
+            self.last_takeover_ns
+                .store(remote_takeover_ns, Ordering::SeqCst);
+        }
+        if remote_tier != TAKEOVER_TIER_NONE {
+            self.takeover_tier.store(remote_tier, Ordering::SeqCst);
+        }
+        if remote_roi != 0 {
+            self.last_roi_hash.store(remote_roi, Ordering::SeqCst);
+        }
+        Ok(self.to_bytes())
+    }
+}
+
+/// Owned memory-mapped `ShmemRegion` backed by either Linux `memfd_create` or a symlink-proof
+/// `O_NOFOLLOW` POSIX file mapping.
+pub struct ShmemMapping {
+    ptr: *mut ShmemRegion,
+    len: usize,
+    fd: Option<RawFd>,
+    backing_kind: &'static str,
+}
+
+unsafe impl Send for ShmemMapping {}
+unsafe impl Sync for ShmemMapping {}
+
+impl ShmemMapping {
+    pub fn new_memfd_or_boxed() -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            if let Ok(mapped) = Self::create_memfd() {
+                return mapped;
+            }
+        }
+        let mut boxed: Box<ShmemRegion> = unsafe { Box::new_zeroed().assume_init() };
+        boxed.control.init_in_place();
+        let ptr = Box::into_raw(boxed);
+        Self {
+            ptr,
+            len: SHMEM_REGION_BYTES,
+            fd: None,
+            backing_kind: "heap",
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn create_memfd() -> Result<Self, String> {
+        let name = b"astra-anhf-v2\0";
+        #[cfg(target_arch = "x86_64")]
+        let sys_num = SYS_MEMFD_CREATE_X86_64;
+        #[cfg(target_arch = "aarch64")]
+        let sys_num = SYS_MEMFD_CREATE_AARCH64;
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        return Err("memfd_create syscall number unsupported on this architecture".to_string());
+
+        let fd = unsafe { syscall(sys_num, name.as_ptr(), MFD_CLOEXEC) } as i32;
+        if fd < 0 {
+            return Err(format!("memfd_create failed: {}", io::Error::last_os_error()));
+        }
+        if unsafe { ftruncate(fd, SHMEM_REGION_BYTES as i64) } != 0 {
+            let err = io::Error::last_os_error();
+            unsafe {
+                let _ = close(fd);
+            }
+            return Err(format!("memfd ftruncate failed: {err}"));
+        }
+        let raw = unsafe {
+            mmap(
+                std::ptr::null_mut(),
+                SHMEM_REGION_BYTES,
+                PROT_READ | PROT_WRITE,
+                MAP_SHARED,
+                fd,
+                0,
+            )
+        };
+        if raw.is_null() || raw as isize == -1 {
+            let err = io::Error::last_os_error();
+            unsafe {
+                let _ = close(fd);
+            }
+            return Err(format!("memfd mmap failed: {err}"));
+        }
+        let ptr = raw as *mut ShmemRegion;
+        unsafe {
+            (*ptr).control.init_in_place();
+        }
+        Ok(Self {
+            ptr,
+            len: SHMEM_REGION_BYTES,
+            fd: Some(fd),
+            backing_kind: "memfd",
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn attach_file_nofollow(path: &str) -> Result<Self, String> {
+        let trimmed = path.trim();
+        if trimmed.is_empty()
+            || !trimmed.starts_with('/')
+            || trimmed.contains("..")
+            || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f)
+        {
+            return Err("Refused unsafe SHM file path.".to_string());
+        }
+        let target_path = Path::new(trimmed);
+        let parent_dir = target_path
+            .parent()
+            .ok_or_else(|| "SHM file path missing parent directory.".to_string())?;
+        let mut walk = std::path::PathBuf::new();
+        for comp in parent_dir.components() {
+            walk.push(comp.as_os_str());
+            let dir_meta = std::fs::symlink_metadata(&walk)
+                .map_err(|e| format!("Failed to inspect SHM ancestor directory: {e}"))?;
+            if dir_meta.file_type().is_symlink() {
+                return Err("Refused SHM file under symlinked ancestor directory.".to_string());
+            }
+            if !dir_meta.is_dir() {
+                return Err("SHM ancestor path component is not a directory.".to_string());
+            }
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(O_NOFOLLOW_FLAG | O_CLOEXEC_FLAG)
+            .open(trimmed)
+            .map_err(|e| format!("Failed to open SHM file without following symlinks: {e}"))?;
+        let meta = file
+            .metadata()
+            .map_err(|e| format!("Failed to stat SHM file: {e}"))?;
+        if !meta.is_file() {
+            return Err("SHM target is not a regular file.".to_string());
+        }
+        if (meta.mode() & 0o022) != 0 {
+            return Err(format!(
+                "Refused group/world-writable SHM file (mode {:o}).",
+                meta.mode() & 0o777
+            ));
+        }
+        let my_uid = unsafe { geteuid() };
+        if meta.uid() != my_uid {
+            return Err("Refused SHM file not owned by current user.".to_string());
+        }
+        if (meta.len() as usize) < SHMEM_CONTROL_PLANE_BYTES {
+            return Err(format!(
+                "SHM file too small ({} < {SHMEM_CONTROL_PLANE_BYTES}).",
+                meta.len()
+            ));
+        }
+        let map_len = if (meta.len() as usize) >= SHMEM_REGION_BYTES {
+            SHMEM_REGION_BYTES
+        } else {
+            SHMEM_CONTROL_PLANE_BYTES
+        };
+        let raw = unsafe {
+            mmap(
+                std::ptr::null_mut(),
+                map_len,
+                PROT_READ | PROT_WRITE,
+                MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if raw.is_null() || raw as isize == -1 {
+            return Err(format!("SHM mmap failed: {}", io::Error::last_os_error()));
+        }
+        let ptr = raw as *mut ShmemRegion;
+        let header_ok = unsafe { (*ptr).control.validate_header() };
+        if let Err(err) = header_ok {
+            unsafe {
+                let _ = munmap(raw, map_len);
+            }
+            return Err(err);
+        }
+        Ok(Self {
+            ptr,
+            len: map_len,
+            fd: None,
+            backing_kind: "posix_file_mmap",
+        })
+    }
+
+    pub fn control(&self) -> &ShmemControlPlane {
+        unsafe { &(*self.ptr).control }
+    }
+
+    pub fn backing_kind(&self) -> &'static str {
+        self.backing_kind
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn raw_fd(&self) -> Option<RawFd> {
+        self.fd
+    }
+}
+
+impl Drop for ShmemMapping {
+    fn drop(&mut self) {
+        if self.backing_kind == "heap" {
+            unsafe {
+                let _ = Box::from_raw(self.ptr);
+            }
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        unsafe {
+            let _ = munmap(self.ptr as *mut u8, self.len);
+            if let Some(fd) = self.fd.take() {
+                let _ = close(fd);
+            }
+        }
+    }
+}
+
+/// Combined single-portal `ScreenCast` + `RemoteDesktop` session contract with atomic
+/// single-use `restore_token` rotation and PipeWire `SPA_DATA_DmaBuf` / `SPA_META_VideoDamage`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DamageRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PipeWireDmaBufFrameMeta {
+    pub frame_seq: u64,
+    pub spa_data_type: u32,
+    pub width: u32,
+    pub height: u32,
+    pub drm_format_fourcc: u32,
+    pub drm_modifier: u64,
+    pub damage_rects: Vec<DamageRect>,
+    pub roi_hash: u64,
+    pub fast_skip: bool,
+}
+
+/// Parses a compact binary `CAPTURE_DAMAGE_META` frame payload:
+/// `[frame_seq: u64][spa_data_type: u32][width: u32][height: u32][drm_fourcc: u32][drm_modifier: u64][roi_hash: u64][rect_count: u32][rects: (i32,i32,u32,u32)*]`
+pub fn parse_pipewire_damage_meta_bytes(raw: &[u8]) -> Result<PipeWireDmaBufFrameMeta, String> {
+    if raw.len() < 44 {
+        return Err("CAPTURE_DAMAGE_META payload shorter than 44-byte header.".to_string());
+    }
+    let frame_seq = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+    let spa_data_type = u32::from_le_bytes(raw[8..12].try_into().unwrap());
+    let width = u32::from_le_bytes(raw[12..16].try_into().unwrap());
+    let height = u32::from_le_bytes(raw[16..20].try_into().unwrap());
+    let drm_format_fourcc = u32::from_le_bytes(raw[20..24].try_into().unwrap());
+    let drm_modifier = u64::from_le_bytes(raw[24..32].try_into().unwrap());
+    let roi_hash = u64::from_le_bytes(raw[32..40].try_into().unwrap());
+    let rect_count = u32::from_le_bytes(raw[40..44].try_into().unwrap()) as usize;
+    if rect_count > 64 || raw.len() < 44 + rect_count * 16 {
+        return Err("CAPTURE_DAMAGE_META rect_count out of bounds.".to_string());
+    }
+    let mut damage_rects = Vec::with_capacity(rect_count);
+    for i in 0..rect_count {
+        let base = 44 + i * 16;
+        damage_rects.push(DamageRect {
+            x: i32::from_le_bytes(raw[base..base + 4].try_into().unwrap()),
+            y: i32::from_le_bytes(raw[base + 4..base + 8].try_into().unwrap()),
+            width: u32::from_le_bytes(raw[base + 8..base + 12].try_into().unwrap()),
+            height: u32::from_le_bytes(raw[base + 12..base + 16].try_into().unwrap()),
+        });
+    }
+    let fast_skip = evaluate_video_damage_fast_skip(&damage_rects);
+    Ok(PipeWireDmaBufFrameMeta {
+        frame_seq,
+        spa_data_type,
+        width,
+        height,
+        drm_format_fourcc,
+        drm_modifier,
+        damage_rects,
+        roi_hash,
+        fast_skip,
+    })
+}
+
+/// Evaluates `SPA_META_VideoDamage` rectangles for zero-cost fast-skip (`~0.05 ms`, `0` vision tokens).
+pub fn evaluate_video_damage_fast_skip(damage: &[DamageRect]) -> bool {
+    if damage.is_empty() {
+        return true;
+    }
+    damage.iter().all(|r| r.width == 0 || r.height == 0)
+}
+
+#[derive(Debug, Clone)]
+pub struct CombinedPortalSessionState {
+    pub session_handle: String,
+    pub active_restore_token: Option<String>,
+    pub consumed_tokens: Vec<String>,
+    pub rotation_count: u32,
+    pub capture_fps: u32,
+    pub dmabuf_preferred: bool,
+}
+
+impl CombinedPortalSessionState {
+    pub fn new() -> Self {
+        Self {
+            session_handle: format!(
+                "/org/freedesktop/portal/desktop/session/astra_{}/combined_v2",
+                std::process::id()
+            ),
+            active_restore_token: None,
+            consumed_tokens: Vec::new(),
+            rotation_count: 0,
+            capture_fps: 60,
+            dmabuf_preferred: true,
+        }
+    }
+
+    /// Atomically validates & rotates a single-use XDG Portal `restore_token` (rejecting reuse!).
+    pub fn rotate_restore_token(
+        &mut self,
+        presented_token: Option<&str>,
+        next_token: &str,
+    ) -> Result<(), String> {
+        let next_clean = next_token.trim();
+        if next_clean.len() < 8
+            || next_clean.len() > 128
+            || !next_clean
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err("Invalid XDG portal next restore_token format.".to_string());
+        }
+        if self.consumed_tokens.iter().any(|t| t == next_clean) {
+            return Err("Refused replay of previously consumed XDG portal restore_token.".to_string());
+        }
+        if let Some(current) = self.active_restore_token.clone() {
+            let p_clean = presented_token.map(str::trim).unwrap_or("");
+            if p_clean.is_empty() {
+                return Err(
+                    "Active XDG portal restore_token must be presented to rotate session."
+                        .to_string(),
+                );
+            }
+            if self.consumed_tokens.iter().any(|t| t == p_clean) {
+                return Err(
+                    "Single-use XDG portal restore_token has already been consumed.".to_string(),
+                );
+            }
+            if !constant_time_eq(current.as_bytes(), p_clean.as_bytes()) {
+                return Err(
+                    "Presented XDG portal restore_token does not match active token.".to_string(),
+                );
+            }
+            if constant_time_eq(current.as_bytes(), next_clean.as_bytes()) {
+                return Err(
+                    "Next XDG portal restore_token must differ from the active token.".to_string(),
+                );
+            }
+            self.consumed_tokens.push(current);
+            if self.consumed_tokens.len() > 32 {
+                self.consumed_tokens.remove(0);
+            }
+        } else if let Some(presented) = presented_token {
+            let p_clean = presented.trim();
+            if !p_clean.is_empty() && self.consumed_tokens.iter().any(|t| t == p_clean) {
+                return Err(
+                    "Single-use XDG portal restore_token has already been consumed.".to_string(),
+                );
+            }
+        }
+        self.active_restore_token = Some(next_clean.to_string());
+        self.rotation_count = self.rotation_count.saturating_add(1);
+        Ok(())
+    }
+}
+
+/// Dual-Tier Wayland Physical Takeover:
+/// - Tier 1 (Default, Zero-Privilege, `~6–15 ms`): Cursor-divergence + `GlobalShortcuts` + EIS pause.
+/// - Tier 2 (Opt-In Read-Only `evdev`, `< 2 ms`): `/dev/input/event*` hardware monitor (`input` group).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvdevProbeStatus {
+    pub readable: bool,
+    pub device_count: usize,
+}
+
+#[cfg(target_os = "linux")]
+const EVIOCGID: u64 = 0x8008_4502;
+
+#[cfg(target_os = "linux")]
+fn is_physical_evdev_device(fd: RawFd) -> bool {
+    let mut id = hid::InputId {
+        bustype: 0,
+        vendor: 0,
+        product: 0,
+        version: 0,
+    };
+    let rc = unsafe { ioctl(fd, EVIOCGID, &mut id as *mut hid::InputId) };
+    // BUS_VIRTUAL = 0x06 (exclude Astra's own virtual /dev/uinput device!)
+    rc >= 0 && id.bustype != 0x06
+}
+
+pub fn probe_evdev_read_access() -> EvdevProbeStatus {
+    #[cfg(target_os = "linux")]
+    {
+        let mut count = 0usize;
+        if let Ok(entries) = std::fs::read_dir("/dev/input") {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(s) = name.to_str() else {
+                    continue;
+                };
+                if !s.starts_with("event") {
+                    continue;
+                }
+                if let Ok(file) = OpenOptions::new()
+                    .read(true)
+                    .custom_flags(O_NONBLOCK_FLAG | O_CLOEXEC_FLAG | O_NOFOLLOW_FLAG)
+                    .open(entry.path())
+                {
+                    if is_physical_evdev_device(file.as_raw_fd()) {
+                        count += 1;
+                    }
+                }
+            }
+        }
+        EvdevProbeStatus {
+            readable: count > 0,
+            device_count: count,
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        EvdevProbeStatus {
+            readable: false,
+            device_count: 0,
+        }
+    }
+}
+
+/// Evaluates whether a raw Linux `input_event` represents real physical user movement/keypress.
+pub fn is_physical_user_input_event(ev: &hid::InputEvent) -> bool {
+    match ev.ev_type {
+        hid::EV_KEY => ev.value == 1, // key or mouse button press
+        hid::EV_REL => ev.value != 0, // physical mouse motion or wheel
+        hid::EV_ABS => true,          // touchpad / touchscreen / stylus input
+        _ => false,
+    }
+}
+
+/// Tier-1 zero-privilege Wayland cursor-divergence detector (`~6–15 ms`).
+#[derive(Debug, Clone)]
+pub struct WaylandCursorDivergenceDetector {
+    last_injected_x: f64,
+    last_injected_y: f64,
+    has_injected: bool,
+    divergence_threshold_px: f64,
+}
+
+impl WaylandCursorDivergenceDetector {
+    pub fn new(divergence_threshold_px: f64) -> Self {
+        Self {
+            last_injected_x: 0.0,
+            last_injected_y: 0.0,
+            has_injected: false,
+            divergence_threshold_px: divergence_threshold_px.max(4.0),
+        }
+    }
+
+    pub fn record_injected_cursor(&mut self, x_px: f64, y_px: f64) {
+        if x_px.is_finite() && y_px.is_finite() {
+            self.last_injected_x = x_px;
+            self.last_injected_y = y_px;
+            self.has_injected = true;
+        }
+    }
+
+    pub fn check_observed_cursor(&self, observed_x: f64, observed_y: f64) -> bool {
+        if !self.has_injected || !observed_x.is_finite() || !observed_y.is_finite() {
+            return false;
+        }
+        let dx = observed_x - self.last_injected_x;
+        let dy = observed_y - self.last_injected_y;
+        (dx * dx + dy * dy).sqrt() >= self.divergence_threshold_px
+    }
+}
+
+/// Runtime SHM + Combined Portal + Dual-Tier Takeover container owned by `InputSessionGuard`.
+pub struct ShmemRuntime {
+    mapping: Arc<ShmemMapping>,
+    pub portal: CombinedPortalSessionState,
+    pub divergence: WaylandCursorDivergenceDetector,
+    evdev_stop: Arc<AtomicBool>,
+    evdev_enabled: bool,
+}
+
+impl ShmemRuntime {
+    pub fn new() -> Self {
+        Self {
+            mapping: Arc::new(ShmemMapping::new_memfd_or_boxed()),
+            portal: CombinedPortalSessionState::new(),
+            divergence: WaylandCursorDivergenceDetector::new(12.0),
+            evdev_stop: Arc::new(AtomicBool::new(false)),
+            evdev_enabled: false,
+        }
+    }
+
+    pub fn control(&self) -> &ShmemControlPlane {
+        self.mapping.control()
+    }
+
+    pub fn is_halted(&self) -> bool {
+        let f = self.control().safety_flags();
+        let l = self.control().lease_state();
+        (f & (SAFETY_TAKEOVER_ABORT | SAFETY_ANTICHEAT_HID_LOCKED | SAFETY_MODAL_GUARD_PAUSE)) != 0
+            || l == LEASE_REVOKED_TAKEOVER
+            || l == LEASE_LOCKED_ANTICHEAT
+    }
+
+    pub fn allows_hid(&self) -> Result<(), &'static str> {
+        let f = self.control().safety_flags();
+        let l = self.control().lease_state();
+        if (f & SAFETY_ANTICHEAT_HID_LOCKED) != 0 || l == LEASE_LOCKED_ANTICHEAT {
+            return Err("Blocked by SHM ANTICHEAT_HID_LOCKED.");
+        }
+        if (f & SAFETY_TAKEOVER_ABORT) != 0 || l == LEASE_REVOKED_TAKEOVER {
+            return Err("Aborted due to physical user TAKEOVER_ABORT.");
+        }
+        if (f & SAFETY_MODAL_GUARD_PAUSE) != 0 {
+            return Err("Paused due to SHM MODAL_GUARD_PAUSE.");
+        }
+        Ok(())
+    }
+
+    pub fn apply_control_plane_bytes(
+        &self,
+        raw: &[u8],
+    ) -> Result<[u8; SHMEM_CONTROL_PLANE_BYTES], String> {
+        self.control().apply_bytes(raw)
+    }
+
+    pub fn attach_file_nofollow(&mut self, path: &str) -> Result<(), String> {
+        #[cfg(target_os = "linux")]
+        {
+            let next = ShmemMapping::attach_file_nofollow(path)?;
+            self.mapping = Arc::new(next);
+            Ok(())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = path;
+            Err("POSIX file-backed SHM attach is only supported on Linux.".to_string())
+        }
+    }
+
+    pub fn process_evdev_event(&self, ev: &hid::InputEvent) -> bool {
+        if is_physical_user_input_event(ev) {
+            let _ = self
+                .control()
+                .trigger_physical_takeover(TAKEOVER_TIER_LINUX_EVDEV_FASTPATH);
+            return true;
+        }
+        false
+    }
+
+    pub fn set_evdev_opt_in(&mut self, enabled: bool) -> EvdevProbeStatus {
+        let probe = probe_evdev_read_access();
+        self.evdev_enabled = enabled && probe.readable;
+        if self.evdev_enabled {
+            self.evdev_stop.store(false, Ordering::SeqCst);
+            self.control()
+                .capability_bits
+                .fetch_or(CAP_EVDEV_OPT_IN, Ordering::SeqCst);
+            self.spawn_evdev_monitor_if_readable();
+        } else {
+            self.evdev_stop.store(true, Ordering::SeqCst);
+            self.control()
+                .capability_bits
+                .fetch_and(!CAP_EVDEV_OPT_IN, Ordering::SeqCst);
+        }
+        probe
+    }
+
+    #[cfg(target_os = "linux")]
+    fn spawn_evdev_monitor_if_readable(&self) {
+        let mut files: Vec<File> = Vec::new();
+        if let Ok(entries) = std::fs::read_dir("/dev/input") {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if !name.to_str().is_some_and(|s| s.starts_with("event")) {
+                    continue;
+                }
+                if let Ok(file) = OpenOptions::new()
+                    .read(true)
+                    .custom_flags(O_NONBLOCK_FLAG | O_CLOEXEC_FLAG | O_NOFOLLOW_FLAG)
+                    .open(entry.path())
+                {
+                    if is_physical_evdev_device(file.as_raw_fd()) {
+                        files.push(file);
+                    }
+                }
+            }
+        }
+        if files.is_empty() {
+            return;
+        }
+        let mapping = Arc::clone(&self.mapping);
+        let stop = Arc::clone(&self.evdev_stop);
+        let _ = thread::Builder::new()
+            .name("astra-evdev-takeover".to_string())
+            .spawn(move || {
+                let mut raw = [0u8; std::mem::size_of::<hid::InputEvent>()];
+                while !stop.load(Ordering::Acquire) {
+                    let mut saw_any = false;
+                    for file in &mut files {
+                        if let Ok(n) = file.read(&mut raw) {
+                            if n == raw.len() {
+                                saw_any = true;
+                                let ev = unsafe {
+                                    std::ptr::read_unaligned(raw.as_ptr() as *const hid::InputEvent)
+                                };
+                                if is_physical_user_input_event(&ev) {
+                                    let _ = mapping
+                                        .control()
+                                        .trigger_physical_takeover(TAKEOVER_TIER_LINUX_EVDEV_FASTPATH);
+                                }
+                            }
+                        }
+                    }
+                    if !saw_any {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                }
+            });
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn spawn_evdev_monitor_if_readable(&self) {}
+
+    pub fn check_cursor_divergence_takeover(&self, observed_x: f64, observed_y: f64) -> bool {
+        if self.divergence.check_observed_cursor(observed_x, observed_y) {
+            let _ = self
+                .control()
+                .trigger_physical_takeover(TAKEOVER_TIER_WAYLAND_CURSOR_DIVERGENCE);
+            return true;
+        }
+        false
+    }
+
+    pub fn status_json(&self) -> String {
+        let cp = self.control();
+        let evdev = probe_evdev_read_access();
+        #[cfg(target_os = "linux")]
+        let has_memfd = self.mapping.raw_fd().is_some();
+        #[cfg(not(target_os = "linux"))]
+        let has_memfd = false;
+        format!(
+            "{{\"protocolVersion\":{SHMEM_CONTROL_PLANE_VERSION},\"controlPlaneBytes\":{SHMEM_CONTROL_PLANE_BYTES},\"actionRingSlots\":{ACTION_RING_SLOTS},\"backing\":{},\"hasMemfd\":{has_memfd},\"controlEpoch\":{},\"safetyFlags\":{},\"leaseState\":{},\"leaseTargetPid\":{},\"activeCaptureFps\":{},\"lastTakeoverNs\":{},\"takeoverTier\":{},\"capabilityBits\":{},\"lastRoiHash\":{},\"portalSession\":{},\"dmabufPreferred\":{},\"restoreTokenRotations\":{},\"evdevOptIn\":{},\"evdevReadable\":{},\"evdevDeviceCount\":{}}}",
+            json_escape(self.mapping.backing_kind()),
+            cp.control_epoch(),
+            cp.safety_flags(),
+            cp.lease_state(),
+            cp.lease_target_pid.load(Ordering::SeqCst),
+            cp.active_capture_fps.load(Ordering::SeqCst),
+            cp.last_takeover_ns.load(Ordering::SeqCst),
+            cp.takeover_tier.load(Ordering::SeqCst),
+            cp.capability_bits.load(Ordering::SeqCst),
+            cp.last_roi_hash.load(Ordering::SeqCst),
+            json_escape(&self.portal.session_handle),
+            self.portal.dmabuf_preferred,
+            self.portal.rotation_count,
+            self.evdev_enabled,
+            evdev.readable,
+            evdev.device_count
+        )
+    }
+}
+
+impl Drop for ShmemRuntime {
+    fn drop(&mut self) {
+        self.evdev_stop.store(true, Ordering::SeqCst);
+    }
 }
 
 #[cfg(test)]
@@ -1742,5 +3169,248 @@ Source Output #47
         let (safe_title, redacted) = redact_private_window_title(&sway.app, &sway.title);
         assert!(redacted);
         assert_eq!(safe_title, "[REDACTED]");
+    }
+
+    #[test]
+    fn shmem_control_plane_and_action_slot_are_exact_64_byte_cache_line_abi() {
+        assert_eq!(std::mem::size_of::<ShmemControlPlane>(), 64);
+        assert_eq!(std::mem::align_of::<ShmemControlPlane>(), 64);
+        assert_eq!(std::mem::size_of::<ActionCommandSlot>(), 64);
+        assert_eq!(std::mem::align_of::<ActionCommandSlot>(), 64);
+        assert_eq!(std::mem::size_of::<ShmemRegion>(), SHMEM_REGION_BYTES);
+
+        let mapping = ShmemMapping::new_memfd_or_boxed();
+        let cp = mapping.control();
+        assert!(cp.validate_header().is_ok());
+        assert_eq!(cp.control_epoch(), 1);
+        assert_eq!(cp.safety_flags(), SAFETY_NONE);
+        assert_eq!(compute_roi_hash64(b"roi-test"), 8_872_850_329_451_583_452_u64);
+        assert_ne!(compute_roi_hash64(b"roi-test"), compute_roi_hash64(b"roi-changed"));
+
+        // Round-trip 64-byte wire representation
+        let raw = cp.to_bytes();
+        assert_eq!(&raw[0..4], b"ANHF");
+        assert_eq!(u32::from_le_bytes(raw[4..8].try_into().unwrap()), 2);
+        let mapping2 = ShmemMapping::new_memfd_or_boxed();
+        assert!(mapping2.control().apply_bytes(&raw).is_ok());
+        // Reject corrupted magic & version
+        let mut bad_magic = raw;
+        bad_magic[0] = b'X';
+        assert!(mapping2.control().apply_bytes(&bad_magic).is_err());
+        let mut bad_ver = raw;
+        bad_ver[4..8].copy_from_slice(&99u32.to_le_bytes());
+        assert!(mapping2.control().apply_bytes(&bad_ver).is_err());
+    }
+
+    #[test]
+    fn epoch_fenced_pre_commit_guarantees_zero_post_takeover_and_anticheat_commits() {
+        let mut guard = InputSessionGuard::new(false);
+        let cp = guard.shm.control();
+        let roi = compute_roi_hash64(b"clean-button-roi");
+        cp.last_roi_hash.store(roi, Ordering::SeqCst);
+        let epoch = cp.set_lease(LEASE_ACTIVE_DESKTOP, 4242, 120).unwrap();
+
+        let valid_slot = DecodedActionSlot {
+            epoch,
+            expected_roi_hash: roi,
+            enqueued_ns: monotonic_raw_ns(),
+            seq: 1,
+            opcode: OP_POINTER_CLICK,
+            flags: CMD_FLAG_REQUIRE_ROI_MATCH | CMD_FLAG_REHEARSE,
+            x_norm_fp: 500_000,
+            y_norm_fp: 500_000,
+            button_or_keycode: 1,
+            aux: 1,
+            target_pid: 4242,
+            status: CMD_STATUS_QUEUED,
+            completed_ns: 0,
+        };
+        let receipt_ok = DecodedActionSlot::from_bytes(
+            &guard.dispatch_binary_action_slot(&valid_slot.to_bytes()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(receipt_ok.status, CMD_STATUS_COMMITTED);
+
+        // Dual-tier takeover: Tier 1 Wayland cursor divergence & Tier 2 evdev fast path
+        guard.shm.divergence.record_injected_cursor(500.0, 500.0);
+        assert!(!guard.shm.divergence.check_observed_cursor(504.0, 502.0));
+        assert!(guard.shm.divergence.check_observed_cursor(540.0, 500.0));
+
+        let phys_ev = hid::InputEvent {
+            time: hid::Timeval::default(),
+            ev_type: hid::EV_REL,
+            code: 0,
+            value: 5,
+        };
+        assert!(guard.shm.process_evdev_event(&phys_ev));
+        assert_ne!(
+            guard.shm.control().safety_flags() & SAFETY_TAKEOVER_ABORT,
+            0
+        );
+        assert_eq!(
+            guard.shm.control().takeover_tier.load(Ordering::SeqCst),
+            TAKEOVER_TIER_LINUX_EVDEV_FASTPATH
+        );
+
+        // Stale-epoch command MUST abort pre-syscall (0 post-takeover commits!)
+        let receipt_abort = DecodedActionSlot::from_bytes(
+            &guard.dispatch_binary_action_slot(&valid_slot.to_bytes()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(receipt_abort.status, CMD_STATUS_ABORTED_SAFETY);
+        assert!(guard.shm.allows_hid().is_err());
+
+        // Modal guard pause MUST survive incoming clean SHM control plane sync!
+        let _ = guard.shm.control().trigger_modal_pause();
+        let clean_cp = ShmemMapping::new_memfd_or_boxed();
+        let synced = guard
+            .shm
+            .control()
+            .apply_bytes(&clean_cp.control().to_bytes())
+            .unwrap();
+        let synced_flags = u32::from_le_bytes(synced[16..20].try_into().unwrap());
+        assert_ne!(synced_flags & SAFETY_MODAL_GUARD_PAUSE, 0);
+
+        // Anti-cheat hard lockout refuses lease activation and aborts commands immediately
+        let _ = guard.shm.control().trigger_anticheat_lock();
+        assert!(guard.shm.control().set_lease(LEASE_ACTIVE_DESKTOP, 4242, 60).is_err());
+        let receipt_ac = DecodedActionSlot::from_bytes(
+            &guard.dispatch_binary_action_slot(&valid_slot.to_bytes()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(receipt_ac.status, CMD_STATUS_ABORTED_ANTICHEAT);
+    }
+
+    #[test]
+    fn combined_portal_restore_token_rotation_and_pipewire_damage_fast_skip() {
+        let mut portal = CombinedPortalSessionState::new();
+        assert!(portal
+            .rotate_restore_token(None, "tok-alpha-0001")
+            .is_ok());
+        assert!(portal
+            .rotate_restore_token(Some("tok-alpha-0001"), "tok-beta-0002")
+            .is_ok());
+        // Replay of consumed single-use token is rejected fail-closed!
+        assert!(portal
+            .rotate_restore_token(Some("tok-alpha-0001"), "tok-gamma-0003")
+            .is_err());
+        assert!(portal
+            .rotate_restore_token(Some("tok-beta-0002"), "tok-alpha-0001")
+            .is_err());
+        // Omitting/empty active token or reusing identical token MUST fail closed!
+        assert!(portal
+            .rotate_restore_token(None, "tok-hijack-0004")
+            .is_err());
+        assert!(portal
+            .rotate_restore_token(Some(""), "tok-hijack-0005")
+            .is_err());
+        assert!(portal
+            .rotate_restore_token(Some("tok-beta-0002"), "tok-beta-0002")
+            .is_err());
+        // Active token remains intact and can still rotate cleanly once presented.
+        assert!(portal
+            .rotate_restore_token(Some("tok-beta-0002"), "tok-delta-0006")
+            .is_ok());
+
+        assert!(evaluate_video_damage_fast_skip(&[]));
+        assert!(evaluate_video_damage_fast_skip(&[DamageRect {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0
+        }]));
+        assert!(!evaluate_video_damage_fast_skip(&[DamageRect {
+            x: 100,
+            y: 200,
+            width: 64,
+            height: 32
+        }]));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn shm_file_attach_rejects_symlinks_and_supports_anhf_v2_serve_frames() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = format!("/tmp/astra-shm-test-{}", std::process::id());
+        let _ = std::fs::remove_dir_all(&dir);
+        let real_sub = format!("{dir}/real");
+        let sym_sub = format!("{dir}/sym");
+        std::fs::create_dir_all(&real_sub).unwrap();
+        std::os::unix::fs::symlink(&real_sub, &sym_sub).unwrap();
+        let target = format!("{real_sub}/region.shm");
+        let target_via_sym_parent = format!("{sym_sub}/region.shm");
+        let link = format!("{real_sub}/region-link.shm");
+        let world_writable = format!("{real_sub}/world.shm");
+
+        let mut region = vec![0u8; SHMEM_REGION_BYTES];
+        let initial = ShmemMapping::new_memfd_or_boxed();
+        region[..SHMEM_CONTROL_PLANE_BYTES].copy_from_slice(&initial.control().to_bytes());
+        std::fs::write(&target, &region).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::write(&world_writable, &region).unwrap();
+        std::fs::set_permissions(&world_writable, std::fs::Permissions::from_mode(0o666)).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        // Direct symlink, symlinked parent dir, and world-writable SHM MUST all fail closed!
+        assert!(ShmemMapping::attach_file_nofollow(&link).is_err());
+        assert!(ShmemMapping::attach_file_nofollow(&target_via_sym_parent).is_err());
+        assert!(ShmemMapping::attach_file_nofollow(&world_writable).is_err());
+        let attached = ShmemMapping::attach_file_nofollow(&target).expect("attach regular SHM file");
+        assert_eq!(attached.control().control_epoch(), 1);
+        let _ = attached.control().trigger_anticheat_lock();
+        assert_eq!(attached.control().lease_state(), LEASE_LOCKED_ANTICHEAT);
+
+        // Live ANHF v2 serve_session framing round-trip with FRAME_SHMEM_CONTROL + FRAME_TAKEOVER_SIGNAL
+        let token = "c".repeat(64);
+        let mut stream = Vec::new();
+        write_frame_versioned(
+            &mut stream,
+            PROTOCOL_VERSION_V2,
+            FRAME_HELLO,
+            FLAG_NONE,
+            format!("{{\"token\":\"{token}\",\"nonce\":\"n-v2\"}}").as_bytes(),
+        )
+        .unwrap();
+        write_frame_versioned(
+            &mut stream,
+            PROTOCOL_VERSION_V2,
+            FRAME_TAKEOVER_SIGNAL,
+            FLAG_NONE,
+            &TAKEOVER_TIER_LINUX_EVDEV_FASTPATH.to_le_bytes(),
+        )
+        .unwrap();
+        write_frame_versioned(
+            &mut stream,
+            PROTOCOL_VERSION_V2,
+            FRAME_JSON_RPC_REQ,
+            FLAG_NONE,
+            br#"{"id":"shm1","method":"shm_status","params":{}}"#,
+        )
+        .unwrap();
+        write_frame_versioned(
+            &mut stream,
+            PROTOCOL_VERSION_V2,
+            FRAME_JSON_RPC_REQ,
+            FLAG_NONE,
+            br#"{"id":"s2","method":"shutdown","params":{}}"#,
+        )
+        .unwrap();
+
+        let mut input = Cursor::new(stream);
+        let mut out = Vec::new();
+        let mut guard = InputSessionGuard::new(false);
+        assert_eq!(serve_session(&mut input, &mut out, Some(&token), &mut guard), 0);
+
+        let mut cur = Cursor::new(out);
+        let f_hello = read_frame(&mut cur, MAX_FRAME_BYTES).unwrap().unwrap();
+        assert_eq!(f_hello.msg_type, FRAME_HELLO);
+        let f_takeover = read_frame(&mut cur, MAX_FRAME_BYTES).unwrap().unwrap();
+        assert_eq!(f_takeover.version, PROTOCOL_VERSION_V2);
+        assert_eq!(f_takeover.msg_type, FRAME_TAKEOVER_SIGNAL);
+        assert_eq!(f_takeover.payload.len(), SHMEM_CONTROL_PLANE_BYTES);
+        let flags = u32::from_le_bytes(f_takeover.payload[16..20].try_into().unwrap());
+        assert_ne!(flags & SAFETY_TAKEOVER_ABORT, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

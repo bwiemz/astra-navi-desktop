@@ -237,11 +237,13 @@ export function createShipServices(deps: ShipServicesDeps): CreatedShipServices 
   };
   const reminders = new ReminderStore(remindersFile(dataPath), onReminder, sealedWith);
 
+  const shmemPlane = deps.getPlatformAdapter()?.nativeSubstrate?.controlPlane?.() ?? undefined;
   gameWatch = new GameWatch({
     file: playLogFile(dataPath),
     store: deps.getStore() ?? undefined,
     adapter: deps.getPlatformAdapter() ?? undefined,
     antiCheatGuard: deps.getAntiCheatGuard() ?? undefined,
+    ...(shmemPlane ? { shmemControlPlane: shmemPlane } : {}),
     onStarted: (game) => {
       deps.getOsEventBus()?.setGameState(game);
       deps.getResourceGovernor()?.tier1Sentinel.setGameModeActive(true, game);
