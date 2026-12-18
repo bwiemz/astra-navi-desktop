@@ -736,6 +736,30 @@ export const USER_FACING_REGISTRY: readonly UserFacingWiringEntry[] = [
     ],
     notes: "Mounted v7.4 Track 2: 0-VRAM prosody-coupled VRM 1.0 choreography (|Delta_AV|<=30ms, 0 Hz idle settle, 1-frame Game-Mode fallback, 0 wrist/torso clipping, BYO GestureLSM/BEAT2 >=16GB/<=40W gate) + zero-XR station-client-core + isolated 2D xr-app Glimmer HUD + 5-endpoint xr_hud arbitration & fail-closed pcOnly guard -> stationContinuityWs/station -> vrmXrContinuityIpc -> preload/settings.ts vrmXrContinuity -> Settings Embodiment & XR Continuity panel.",
   },
+  {
+    id: "realtimeReflexV75",
+    status: "mounted",
+    coreModule: "src/core/reflexCompiler.ts",
+    daemonOrMainModule: "src/daemon/handlers/realtimeReflexHandlers.ts",
+    mainIpcModule: "src/main/settingsHandlers/realtimeReflexIpc.ts",
+    preloadModule: "src/preload/settings.ts",
+    preloadChannel: "settings:realtime-reflex-status",
+    mainChannelConst: "REALTIME_REFLEX_IPC_CHANNELS.status",
+    preloadSymbol: "realtimeReflex",
+    uiOrCliOrMobileSurface: "src/renderer/src/settings/realtimeReflexController.ts",
+    domAnchors: [
+      "realtime-reflex-root",
+      "reflex-estop-btn",
+      "reflex-clear-estop-btn",
+      "reflex-wayland-tier",
+      "reflex-intent-lease-badge",
+      "reflex-anticheat-badge",
+      "reflex-hud-overlay-toggle",
+      "reflex-telemetry-line",
+      "reflex-hud-overlay",
+    ],
+    notes: "Mounted v7.5 Track 2: Independent Rust hands/astra-reflex System-0 engine (dynamic ORT/CUDA Graph + NVOF/Kalman + Tier-A ReflexGraph + Tier-B WASI-0.3 50k fuel/4MiB) + System-1 Qwen3.5-0.8B 1-4 tok GBNF Action DSL & NightWatch-0.8B watcher + Brain Reflex Compiler -> realtimeReflexHandlers + realtimeReflexIpc -> preload/settings.ts realtimeReflex & preload/index.ts reflexHud -> Settings Real-Time Reflex & Input panel + Stage HUD latency overlay.",
+  },
 ];
 
 const PRODUCTION_ENTRYPOINTS = [
@@ -876,6 +900,7 @@ function loadRendererDomCorpus(): string {
     "src/renderer/src/settingsPanels/truthfulnessPanel.ts",
     "src/renderer/src/settingsPanels/proactivityPanel.ts",
     "src/renderer/src/settingsPanels/vrmXrContinuityPanel.ts",
+    "src/renderer/src/settingsPanels/realtimeReflexPanel.ts",
     "src/renderer/src/workbench/subWorkerCowDiff.ts",
     "src/renderer/src/workbench/computerUsePanel.ts",
     "src/renderer/src/workbench/visionScopeTaint.ts",
@@ -916,7 +941,7 @@ describe("Roadmap v6 Runtime Wiring Contract & No-Vaporware CI Gate", () => {
 
     const mounted = USER_FACING_REGISTRY.filter((e) => e.status === "mounted");
     const planned = USER_FACING_REGISTRY.filter((e) => e.status !== "mounted");
-    expect(mounted.length).toBeGreaterThanOrEqual(41);
+    expect(mounted.length).toBeGreaterThanOrEqual(45);
     expect(planned.length).toBe(0);
 
     for (const requiredPlanned of [

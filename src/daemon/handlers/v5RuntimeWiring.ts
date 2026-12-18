@@ -49,6 +49,10 @@ import {
   type ReachyMiniController,
 } from "./reachyMiniHandlers.ts";
 import {
+  createRealtimeReflexHandlers,
+  type RealtimeReflexController,
+} from "./realtimeReflexHandlers.ts";
+import {
   createRoomProtocolsHandlers,
   type RoomProtocolsController,
 } from "./roomProtocolsHandlers.ts";
@@ -104,6 +108,7 @@ export interface V5RuntimeHandlers {
   readonly proactivityV7: ProactivityV7Controller;
   readonly subWorkerCow: SubWorkerCowController;
   readonly visionVpi: VisionVpiController;
+  readonly realtimeReflex: RealtimeReflexController;
   buildRpcHandlers(): Record<string, DaemonRpcHandler>;
 }
 
@@ -200,6 +205,12 @@ export function createV5RuntimeHandlers(deps: V5RuntimeWiringDeps): V5RuntimeHan
     getInterruptionTelemetry: deps.getInterruptionTelemetry,
     getAttentionArbiter: deps.getAttentionArbiter,
   });
+  const realtimeReflex = createRealtimeReflexHandlers({
+    config: deps.config,
+    isLocked: deps.isLocked,
+    getResourceGovernor: deps.getResourceGovernor,
+    getGameWatch: deps.getGameWatch,
+  });
   return {
     roomProtocols,
     worldProactivity,
@@ -211,6 +222,7 @@ export function createV5RuntimeHandlers(deps: V5RuntimeWiringDeps): V5RuntimeHan
     proactivityV7,
     subWorkerCow,
     visionVpi,
+    realtimeReflex,
     buildRpcHandlers: () => ({
       ...roomProtocols.buildRpcHandlers(),
       ...worldProactivity.buildRpcHandlers(),
@@ -222,6 +234,7 @@ export function createV5RuntimeHandlers(deps: V5RuntimeWiringDeps): V5RuntimeHan
       ...proactivityV7.buildRpcHandlers(),
       ...subWorkerCow.buildRpcHandlers(),
       ...visionVpi.buildRpcHandlers(),
+      ...realtimeReflex.buildRpcHandlers(),
     }),
   };
 }

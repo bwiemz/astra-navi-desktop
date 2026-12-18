@@ -3346,3 +3346,52 @@ body[data-balloon-below="true"] .balloon::after {
 .permission-trust-once {
   border-color: rgba(56, 189, 248, 0.5);
 }
+
+.reflex-hud-overlay {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  z-index: 45;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-height: calc(var(--window-height, 100vh) * 0.25);
+  padding: 4px 8px;
+  border-radius: 999px;
+  background: rgba(12, 18, 34, 0.88);
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  color: var(--starlight);
+  font-size: 11px;
+  line-height: 1.2;
+  backdrop-filter: blur(8px);
+}
+
+.reflex-hud-overlay[hidden] {
+  display: none;
+}
+
+.reflex-hud-overlay[data-reflex-state="estop"],
+.reflex-hud-overlay[data-reflex-state="anticheat-locked"] {
+  border-color: rgba(244, 63, 94, 0.7);
+  background: rgba(45, 10, 20, 0.92);
+}
+
+.reflex-hud-badge {
+  font-weight: 700;
+}
+
+.reflex-hud-metrics {
+  opacity: 0.9;
+  font-variant-numeric: tabular-nums;
+}
+
+.reflex-hud-estop {
+  border: 1px solid rgba(244, 63, 94, 0.7);
+  background: rgba(244, 63, 94, 0.24);
+  color: #ffe4e6;
+  border-radius: 999px;
+  padding: 2px 7px;
+  font-size: 10px;
+  font-weight: 700;
+  cursor: pointer;
+}

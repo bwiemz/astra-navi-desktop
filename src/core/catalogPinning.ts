@@ -14,6 +14,8 @@
  *   `OpenRecall`, `Alita`, `FLAME`).
  */
 
+import { withoutUnseen } from "./unseen.ts";
+
 export const ALLOWED_DEFAULT_SPDX_LICENSES = [
   "Apache-2.0",
   "MIT",
@@ -64,9 +66,17 @@ export const FORBIDDEN_CATALOG_IDENTIFIERS = [
   "YOLOv8",
   "OmniParser v2",
   "GUI-Actor",
+  "FastVLM",
+  "Moondream 3",
+  "rfdetr[plus]",
+  "YOLOE",
+  "YOLO-World",
+  "Ultralytics",
+  "YOLOv11",
+  "YOLOv12",
 ] as const;
 
-/** Phase v7.0–v7.2 Hard SPDX & Upstream Artifact Ban List (fail-closed in CI and catalog audits). */
+/** Phase v7.0–v7.5 Hard SPDX & Upstream Artifact Ban List (fail-closed in CI and catalog audits). */
 export const V7_HARD_SPDX_BAN_LIST = {
   licenses: [
     "AGPL-3.0",
@@ -86,6 +96,14 @@ export const V7_HARD_SPDX_BAN_LIST = {
     "YOLOv8",
     "OmniParser v2",
     "GUI-Actor",
+    "FastVLM",
+    "Moondream 3",
+    "rfdetr[plus]",
+    "YOLOE",
+    "YOLO-World",
+    "Ultralytics",
+    "YOLOv11",
+    "YOLOv12",
   ],
 } as const;
 
@@ -135,7 +153,7 @@ export interface CatalogPinAuditReport {
 const HEX40_RE = /^[a-f0-9]{40}$/;
 const HEX64_RE = /^[a-f0-9]{64}$/;
 const HF_PINNED_URL_RE =
-  /^https:\/\/huggingface\.co\/([^/]+\/[^/]+)\/resolve\/([a-f0-9]{40})\/([^/]+)$/;
+  /^https:\/\/huggingface\.co\/([^/]+\/[^/]+)\/resolve\/([a-f0-9]{40})\/((?:[^/]+\/)*[^/]+)$/;
 
 const ALLOWED_DEFAULT_SET = new Set<string>(ALLOWED_DEFAULT_SPDX_LICENSES);
 const ALLOWED_ALL_SET = new Set<string>(ALLOWED_SPDX_LICENSES);
@@ -170,6 +188,17 @@ const FORBIDDEN_IDENTIFIER_RES: readonly { label: string; re: RegExp }[] = [
   { label: "YOLOv8", re: /(?<![A-Za-z])YOLOv8(?![A-Za-z0-9])/i },
   { label: "OmniParser v2", re: /(?<![A-Za-z])OmniParser[\s_-]?v?2(?![A-Za-z0-9])/i },
   { label: "GUI-Actor", re: /(?<![A-Za-z])GUI[\s_-]?Actor(?![A-Za-z])/i },
+  { label: "FastVLM", re: /(?<![A-Za-z])Fast[\s_-]?VLM(?![A-Za-z])/i },
+  { label: "Moondream 3", re: /(?<![A-Za-z])Moondream[\s_-]?3(?![A-Za-z0-9])/i },
+  {
+    label: "rfdetr[plus]",
+    re: /(?<![A-Za-z])rf[\s_-]?detr(?:\[plus\]|[\s_-]?(?:plus|atto|femto|pico|xl|2xl))(?![A-Za-z0-9])/i,
+  },
+  { label: "YOLOE", re: /(?<![A-Za-z])YOLOE(?![A-Za-z0-9])/i },
+  { label: "YOLO-World", re: /(?<![A-Za-z])YOLO[\s_-]?World(?![A-Za-z])/i },
+  { label: "Ultralytics", re: /(?<![A-Za-z])Ultralytics(?![A-Za-z])/i },
+  { label: "YOLOv11", re: /(?<![A-Za-z])YOLO[\s_-]?v?11(?![A-Za-z0-9])/i },
+  { label: "YOLOv12", re: /(?<![A-Za-z])YOLO[\s_-]?v?12(?![A-Za-z0-9])/i },
 ];
 
 /** Blocks standalone Llama model families in identity/artifact fields without flagging `managed-llama` in prose notes. */
@@ -762,6 +791,199 @@ export function auditOptInGroundingModelPins(
           code: "invalid_file_sha256",
           detail: `Grounding model "${id}" mmproj "${mm.fileName}" digest/size is invalid.`,
         });
+      }
+    }
+
+    if (entryViolations.length === 0) {
+      pinnedCount += 1;
+    } else {
+      violations.push(...entryViolations);
+    }
+  }
+
+  return {
+    ok: entries.length > 0 && violations.length === 0,
+    checkedEntries: entries.length,
+    pinnedCount,
+    violations,
+  };
+}
+
+export interface OptInReflexPinAuditCandidate {
+  readonly id: string;
+  readonly name: string;
+  readonly role:
+    | "s0-detector"
+    | "s1-watcher"
+    | "s1-micro-vlm-onnx"
+    | "s0-runtime-crate";
+  readonly spdxLicense: string;
+  readonly hfRepo?: string;
+  readonly hfRevision?: string;
+  readonly githubRepo?: string;
+  readonly githubRevision?: string;
+  readonly allowedVariants?: readonly string[];
+  readonly onnxOpset?: number;
+  readonly onnxFile?: {
+    readonly filePath: string;
+    readonly url?: string;
+    readonly size: number;
+    readonly sha256: string;
+  } | null;
+  readonly notes?: string;
+}
+
+const ALLOWED_REFLEX_SPDX_SET = new Set<string>([
+  ...ALLOWED_DEFAULT_SPDX_LICENSES,
+  "MIT OR Apache-2.0",
+]);
+
+/**
+ * Audits Phase v7.5 real-time reflex perception, watcher, micro-VLM, and runtime pins:
+ * - Hard-bans FastVLM (`apple-amlr`), Moondream 3 (`BSL-1.1`), `rfdetr[plus]` (`Atto/Femto/Pico/XL/2XL`,
+ *   `PML-1.0`), `YOLOE` (`AGPL-3.0`), `YOLO-World` (`GPL-3.0`), and Ultralytics `YOLOv8/11/12` (`AGPL-3.0`).
+ * - Enforces permissive OSI SPDX (`Apache-2.0`, `MIT`, `BSD-2-Clause`, `BSD-3-Clause`, `MIT OR Apache-2.0`).
+ * - Enforces exact 40-hex commit SHAs on HF and/or GitHub repos and 64-hex SHA-256 + positive size on ONNX files.
+ */
+export function auditOptInReflexModelPins(
+  entries: readonly OptInReflexPinAuditCandidate[],
+): CatalogPinAuditReport {
+  const violations: CatalogPinViolation[] = [];
+  let pinnedCount = 0;
+
+  for (const entry of entries) {
+    const entryViolations: CatalogPinViolation[] = [];
+    const id = entry.id || "<unknown>";
+    const license = withoutUnseen(entry.spdxLicense.normalize("NFKC")).trim();
+
+    const blockedHit = BLOCKED_LICENSE_RES.find(({ re }) => re.test(license));
+    if (blockedHit) {
+      entryViolations.push({
+        presetId: id,
+        code: "blocked_license",
+        detail: `Reflex pin "${id}" uses hard-blocked license "${license}" (${blockedHit.label}).`,
+      });
+    } else if (!ALLOWED_REFLEX_SPDX_SET.has(license)) {
+      entryViolations.push({
+        presetId: id,
+        code: "disallowed_license",
+        detail: `Reflex pin "${id}" license "${license}" is not in allowed permissive OSI SPDX list.`,
+      });
+    }
+
+    const identity = withoutUnseen(
+      [
+        entry.id,
+        entry.name,
+        entry.hfRepo ?? "",
+        entry.githubRepo ?? "",
+        ...(entry.allowedVariants ?? []),
+        entry.onnxFile?.filePath ?? "",
+        entry.onnxFile?.url ?? "",
+        entry.notes ?? "",
+      ]
+        .join(" ")
+        .normalize("NFKC"),
+    );
+    const cleanNotes = withoutUnseen((entry.notes ?? "").normalize("NFKC"));
+    for (const { label, re } of FORBIDDEN_IDENTIFIER_RES) {
+      if (re.test(identity)) {
+        entryViolations.push({
+          presetId: id,
+          code: "forbidden_identifier",
+          detail: `Reflex pin "${id}" matches hard-blocked identifier "${label}".`,
+        });
+      }
+    }
+    // Explicitly enforce RF-DETR Apache-2.0 variant allowlist: reject rfdetr[plus] variants
+    // (plus, atto, femto, pico, xl, 2xl) even when listed non-adjacently inside `allowedVariants`.
+    if (/(?<![A-Za-z])rf[\s_-]?detr(?![A-Za-z])/i.test(identity)) {
+      const forbiddenRfDetrVariants = new Set(["plus", "atto", "femto", "pico", "xl", "2xl"]);
+      for (const rawVariant of entry.allowedVariants ?? []) {
+        const cleanVariant = withoutUnseen(rawVariant.normalize("NFKC")).trim().toLowerCase();
+        if (forbiddenRfDetrVariants.has(cleanVariant) || cleanVariant.includes("plus")) {
+          entryViolations.push({
+            presetId: id,
+            code: "forbidden_identifier",
+            detail: `Reflex pin "${id}" declares PML-1.0 rfdetr[plus] variant "${rawVariant}" in allowedVariants.`,
+          });
+        }
+      }
+      const onnxRef = withoutUnseen(
+        `${entry.onnxFile?.filePath ?? ""} ${entry.onnxFile?.url ?? ""}`.normalize("NFKC"),
+      ).toLowerCase();
+      if (/(?:^|[/_.-])(?:plus|atto|femto|pico|xl|2xl)(?:[/_.-]|$)/.test(onnxRef)) {
+        entryViolations.push({
+          presetId: id,
+          code: "forbidden_identifier",
+          detail: `Reflex pin "${id}" ONNX artifact references a PML-1.0 rfdetr[plus] variant.`,
+        });
+      }
+    }
+    for (const { label, re } of BLOCKED_LICENSE_RES) {
+      if (re.test(cleanNotes)) {
+        entryViolations.push({
+          presetId: id,
+          code: "blocked_license",
+          detail: `Reflex pin "${id}" notes reference hard-blocked license "${label}".`,
+        });
+      }
+    }
+
+    const hasHfRev = entry.hfRevision !== undefined;
+    const hasGhRev = entry.githubRevision !== undefined;
+    if (!hasHfRev && !hasGhRev) {
+      entryViolations.push({
+        presetId: id,
+        code: "missing_or_invalid_revision_sha",
+        detail: `Reflex pin "${id}" must pin at least one 40-hex HF or GitHub revision SHA.`,
+      });
+    }
+    if (hasHfRev && (!HEX40_RE.test(entry.hfRevision ?? "") || /^0{40}$/.test(entry.hfRevision ?? ""))) {
+      entryViolations.push({
+        presetId: id,
+        code: "missing_or_invalid_revision_sha",
+        detail: `Reflex pin "${id}" must pin a real 40-hex HF revision SHA.`,
+      });
+    }
+    if (
+      hasGhRev &&
+      (!HEX40_RE.test(entry.githubRevision ?? "") || /^0{40}$/.test(entry.githubRevision ?? ""))
+    ) {
+      entryViolations.push({
+        presetId: id,
+        code: "missing_or_invalid_revision_sha",
+        detail: `Reflex pin "${id}" must pin a real 40-hex GitHub revision SHA.`,
+      });
+    }
+
+    if (entry.onnxFile) {
+      if (
+        !HEX64_RE.test(entry.onnxFile.sha256) ||
+        !Number.isInteger(entry.onnxFile.size) ||
+        entry.onnxFile.size <= 0
+      ) {
+        entryViolations.push({
+          presetId: id,
+          code: "invalid_file_sha256",
+          detail: `Reflex pin "${id}" ONNX artifact digest/size is invalid.`,
+        });
+      }
+      if (entry.onnxFile.url) {
+        const parsed = extractHfRepoAndRevision(entry.onnxFile.url);
+        if (!parsed) {
+          entryViolations.push({
+            presetId: id,
+            code: "url_not_commit_pinned",
+            detail: `Reflex pin "${id}" onnxFile.url is not commit-pinned.`,
+          });
+        } else if (entry.hfRevision && parsed.revision !== entry.hfRevision) {
+          entryViolations.push({
+            presetId: id,
+            code: "revision_url_mismatch",
+            detail: `Reflex pin "${id}" onnxFile.url commit (${parsed.revision}) does not match hfRevision (${entry.hfRevision}).`,
+          });
+        }
       }
     }
 

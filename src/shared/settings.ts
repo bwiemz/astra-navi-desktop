@@ -46,6 +46,7 @@ import type { MemoryV7Bridge } from "./v71MemoryIpc.ts";
 import type { ProactivityV7Bridge } from "./v74ProactivityIpc.ts";
 import type { TruthfulnessBridge } from "./v73TruthfulnessIpc.ts";
 import type { VrmXrContinuityBridge } from "./v74VrmXrIpc.ts";
+import type { RealtimeReflexBridge } from "./v75RealtimeReflexIpc.ts";
 import type {
   Dreaming3CompartmentsBridge,
   PluginsFormalVerificationBridge,
@@ -1743,6 +1744,8 @@ export interface SettingsBridge {
   proactivityV7?: ProactivityV7Bridge;
   /** Phase v7.4 Track 2: Prosody-coupled VRM choreography + 5-endpoint Android XR Glimmer HUD continuity & pcOnly guard. */
   vrmXrContinuity?: VrmXrContinuityBridge;
+  /** Phase v7.5 Track 2: Real-Time Reflex & Input (Wayland dual-tier takeover, ExplicitUserIntentLease, Anti-Cheat lock, HUD overlay & fail-safe E-Stop). */
+  realtimeReflex?: RealtimeReflexBridge;
 }
 
 export type PosturePresetId = "companion" | "desktop-helper" | "full-ship-ai";

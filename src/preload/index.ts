@@ -59,6 +59,10 @@ import type {
   SavedTaskActionPreviewInput,
   SavedTaskActionPreviewResult,
 } from "../shared/v61IfcWebMcpIpc.ts";
+import type {
+  RealtimeReflexActionResult,
+  ReflexHudOverlayPayload,
+} from "../shared/v75RealtimeReflexIpc.ts";
 
 const bridge: AichanBridge = {
   ready: () => ipcRenderer.invoke("app:ready") as Promise<AppState>,
@@ -374,6 +378,18 @@ const bridge: AichanBridge = {
         ok: boolean;
         snapshot: ApprovalBudgetSnapshot;
       }>,
+  },
+  reflexHud: {
+    onTelemetry: (listener: (payload: ReflexHudOverlayPayload) => void) => {
+      const handler = (
+        _event: Electron.IpcRendererEvent,
+        payload: ReflexHudOverlayPayload,
+      ): void => listener(payload);
+      ipcRenderer.on("reflex:hud-telemetry", handler);
+      return () => ipcRenderer.off("reflex:hud-telemetry", handler);
+    },
+    estop: (reason?: string) =>
+      ipcRenderer.invoke("reflex:hud-estop", reason) as Promise<RealtimeReflexActionResult>,
   },
 };
 

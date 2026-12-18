@@ -37,6 +37,7 @@ const NON_REPO_DIRS = new Set(["node_modules", "out", "dist", ".git"]);
 const KNOWN_REPO_DIRS = new Set([
   ".github",
   "assets",
+  "bench",
   "browser-bridge",
   "build",
   "docs",

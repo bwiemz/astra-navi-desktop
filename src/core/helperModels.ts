@@ -1,17 +1,24 @@
 import { readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import {
+  D_FINE_PIN,
   GTA1_7B_PIN,
   HUB_MODEL_PINS,
   isOptInVoiceModelPinVerified,
   MDEBERTA_V3_XNLI_PIN,
+  NIGHTWATCH_0_8B_PIN,
   NLI_DEBERTA_V3_XSMALL_PIN,
   OMNIPARSER_ICON_DETECT_V3_SEAM,
   OPENCUA_7B_PIN,
+  PYKEIO_ORT_PIN,
+  RF_DETR_PIN,
   SMART_TURN_V3_PIN,
+  SMOLVLM2_256M_PIN,
+  SMOLVLM2_500M_PIN,
   UI_TARS_1_5_7B_PIN,
   type HubPinnedRepo,
   type OptInGroundingModelPin,
+  type OptInReflexModelPin,
   type OptInVoiceModelId,
 } from "./hubModelPins.ts";
 
@@ -765,4 +772,104 @@ export function optInGroundingHelperOnDisk(
       return false;
     }
   });
+}
+
+// --- Phase v7.5 Track 2: SPDX-Audited Opt-In Real-Time Reflex Helper Metadata ---
+
+export const OPT_IN_REFLEX_HELPER_KEYS = [
+  "rfDetr",
+  "dFineN",
+  "nightWatch08b",
+  "smolVlm2_256m",
+  "smolVlm2_500m",
+  "pykeioOrt",
+] as const;
+export type OptInReflexHelperKey = (typeof OPT_IN_REFLEX_HELPER_KEYS)[number];
+
+export interface OptInReflexHelperSpec {
+  readonly key: OptInReflexHelperKey;
+  readonly pin: OptInReflexModelPin;
+  readonly localSubdir: string;
+  readonly purpose: string;
+  readonly without: string;
+  readonly approxBytes: number;
+  readonly defaultEnabled: false;
+}
+
+/**
+ * Cryptographically pinned Phase v7.5 System-0/System-1 reflex models & runtime contracts.
+ * Kept separate from `HELPER_MODEL_KEYS` so core `HUB_MODEL_PINS` and `check:model-sizes` stay synchronized.
+ */
+export const OPT_IN_REFLEX_HELPER_SPECS: Readonly<
+  Record<OptInReflexHelperKey, OptInReflexHelperSpec>
+> = {
+  rfDetr: {
+    key: "rfDetr",
+    pin: RF_DETR_PIN,
+    localSubdir: "reflex/rf-detr",
+    purpose: "runs Apache-2.0 sub-5ms System-0 object detection (Nano/S/M/L & Seg) with CUDA Graphs",
+    without: "she runs Tier-A declarative ReflexGraph ROI + optical flow + Kalman lead prediction",
+    approxBytes: 118_000_000,
+    defaultEnabled: false,
+  },
+  dFineN: {
+    key: "dFineN",
+    pin: D_FINE_PIN,
+    localSubdir: "reflex/d-fine-n",
+    purpose: "runs Apache-2.0 ONNX opset-17 sub-3ms System-0 detection on GPU or NPU",
+    without: "she uses Tier-A ReflexGraph ROI + optical flow + Kalman lead prediction",
+    approxBytes: 16_000_000,
+    defaultEnabled: false,
+  },
+  nightWatch08b: {
+    key: "nightWatch08b",
+    pin: NIGHTWATCH_0_8B_PIN,
+    localSubdir: "reflex/nightwatch-0.8b",
+    purpose: "runs a 10-15 Hz Qwen3.5-0.8B visual watcher emitting Interrupt, Void, and Wake interventions",
+    without: "she uses deterministic pre-commit ROI hash & local change-gate monitoring",
+    approxBytes: 540_000_000,
+    defaultEnabled: false,
+  },
+  smolVlm2_256m: {
+    key: "smolVlm2_256m",
+    pin: SMOLVLM2_256M_PIN,
+    localSubdir: "reflex/smolvlm2-256m",
+    purpose: "provides an ultra-light Apache-2.0 ONNX micro-VLM reflex fallback on 8-12 GB / edge systems",
+    without: "she uses Qwen3.5-0.8B Action DSL or Tier-A ReflexGraph execution",
+    approxBytes: SMOLVLM2_256M_PIN.onnxFile?.size ?? 77_366_473,
+    defaultEnabled: false,
+  },
+  smolVlm2_500m: {
+    key: "smolVlm2_500m",
+    pin: SMOLVLM2_500M_PIN,
+    localSubdir: "reflex/smolvlm2-500m",
+    purpose: "provides a compact Apache-2.0 ONNX micro-VLM reflex fallback on 8-12 GB / edge systems",
+    without: "she uses Qwen3.5-0.8B Action DSL or Tier-A ReflexGraph execution",
+    approxBytes: SMOLVLM2_500M_PIN.onnxFile?.size ?? 205_328_508,
+    defaultEnabled: false,
+  },
+  pykeioOrt: {
+    key: "pykeioOrt",
+    pin: PYKEIO_ORT_PIN,
+    localSubdir: "reflex/runtime",
+    purpose: "pins the MIT/Apache-2.0 Rust ONNX Runtime dynamic-binding reference for hands/astra-reflex",
+    without: "hands/astra-reflex dynamically loads libonnxruntime via OrtGetApiBase",
+    approxBytes: 1_500_000,
+    defaultEnabled: false,
+  },
+};
+
+/** Checks whether a pinned opt-in reflex ONNX file exists on disk at its exact pinned byte size. */
+export function optInReflexHelperOnDisk(
+  key: OptInReflexHelperKey,
+  modelsRootDir: string,
+): boolean {
+  const spec = OPT_IN_REFLEX_HELPER_SPECS[key];
+  const onnx = spec.pin.onnxFile;
+  if (!onnx) return false;
+  try {
+    return statSync(join(modelsRootDir, ...spec.localSubdir.split("/"), ...onnx.filePath.split("/"))).size === onnx.size;
+  } catch {
+    return false;
+  }
 }

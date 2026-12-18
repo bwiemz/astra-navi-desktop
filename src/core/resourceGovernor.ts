@@ -90,8 +90,22 @@ export type VramBudgetProfileSetting = "auto" | VramBudgetTierId;
 /** Default per-invocation WebAssembly linear memory ceiling (`R-2`, 256 MiB). */
 export const DEFAULT_WASM_MEMORY_CAP_BYTES = 256 * MIB;
 
+/** Phase v7.5 hard ceiling on combined extra GPU VRAM for System-0 + System-1 reflex slots (1.65 GiB). */
+export const REFLEX_MAX_EXTRA_VRAM_BYTES = Math.round(1.65 * GIB);
+/** Default bounded cooperative Brain prefill deferral window during active reflex bursts (ms). */
+export const REFLEX_DEFAULT_BRAIN_DEFERRAL_MS = 1_500;
+export const REFLEX_MAX_BRAIN_DEFERRAL_MS = 5_000;
+
 /** Managed resource slot categories arbitrated by `ResourceGovernor`. */
-export type ResourceSlotKind = "llm" | "vision" | "stage" | "embedder" | "voice" | "onnx" | "wasm";
+export type ResourceSlotKind =
+  | "llm"
+  | "vision"
+  | "stage"
+  | "embedder"
+  | "voice"
+  | "onnx"
+  | "wasm"
+  | "reflex";
 
 /** Stage GPU-yield mode requested when VRAM headroom gets tight. */
 export type StageYieldMode = "none" | "0fps-pause" | "2d-fallback";
@@ -905,8 +919,10 @@ export interface ResourceSlotRegistration {
   evictable?: boolean;
   /** Optional custom idle eviction timeout in ms (0 = never idle-evicted by governor). */
   idleEvictMs?: number;
-  /** Optional callback to unload/dispose this slot under pressure or idle timeout. */
-  onEvict?: (reason: "idle" | "vram-pressure" | "ram-pressure") => Promise<void> | void;
+  /** Optional callback to unload/dispose this slot under pressure, idle timeout, or anti-cheat lock. */
+  onEvict?: (
+    reason: "idle" | "vram-pressure" | "ram-pressure" | "anticheat-lock",
+  ) => Promise<void> | void;
 }
 
 export interface ResourceSlotSnapshot {
@@ -934,7 +950,53 @@ export interface ResourceAllocationRequest {
   allowStageYield?: boolean;
   /** Optional live free VRAM override (bytes) from driver/engine telemetry. */
   freeVramBytes?: number | null;
-  onEvict?: (reason: "idle" | "vram-pressure" | "ram-pressure") => Promise<void> | void;
+  onEvict?: (
+    reason: "idle" | "vram-pressure" | "ram-pressure" | "anticheat-lock",
+  ) => Promise<void> | void;
+}
+
+export interface ReflexSlotArbitrationRequest {
+  /** Stable reflex slot id (defaults to `"reflex"`). */
+  id?: string;
+  /** Human-readable label (e.g. `"System-0 RF-DETR + System-1 Qwen3.5-0.8B DSL"`). */
+  label?: string;
+  /** Requested extra GPU VRAM bytes (capped strictly below `1.65 GiB`). */
+  requestedVramBytes: number;
+  /** Estimated host CPU RAM bytes. */
+  estimatedRamBytes?: number;
+  /** Live free GPU VRAM bytes if already probed, or null to probe via governor. */
+  freeVramBytes?: number | null;
+  /** True when `ANTICHEAT_HID_LOCKED` is set in SHM — forces immediate 0 MiB eviction & refusal. */
+  antiCheatHidLocked?: boolean;
+  /** True during active high-frequency S0/S1 burst so heavy Brain prefills cooperatively defer. */
+  activeBurst?: boolean;
+  /** Duration of cooperative Brain prefill deferral in ms (clamped to `<= 5,000 ms`). */
+  deferBrainPrefillMs?: number;
+  /** Optional disposal callback invoked immediately on anti-cheat lock or VRAM pressure. */
+  onEvict?: (
+    reason: "idle" | "vram-pressure" | "ram-pressure" | "anticheat-lock",
+  ) => Promise<void> | void;
+}
+
+export interface ReflexSlotArbitrationDecision {
+  readonly granted: boolean;
+  readonly device: "gpu" | "cpu" | "denied";
+  readonly tier: VramBudgetTierId;
+  readonly allocatedVramBytes: number;
+  readonly maxExtraVramBytes: number;
+  readonly brainPrefillDeferred: boolean;
+  readonly antiCheatHidLocked: boolean;
+  readonly evictedSlots: readonly string[];
+  readonly reason: string;
+}
+
+export interface ReflexResourceStatusSnapshot {
+  readonly slotActive: boolean;
+  readonly vramBytes: number;
+  readonly maxExtraVramBytes: number;
+  readonly brainPrefillDeferred: boolean;
+  readonly antiCheatHidLocked: boolean;
+  readonly lastAntiCheatEvictAtMs: number | null;
 }
 
 export interface ResourceAllocationDecision {
@@ -1046,6 +1108,8 @@ export interface ResourceGovernorSnapshot {
   sentinelPlane?: SentinelPlaneSnapshot;
   /** Latest hysteresis-debounced thermal/VRAM policy state (`nominal` until snapshots are applied). */
   thermalVramState?: ThermalVramState;
+  /** Phase v7.5 live status for the `< 1.65 GiB` `"reflex"` slot, Brain deferral, and anti-cheat lock. */
+  reflex?: ReflexResourceStatusSnapshot;
 }
 
 export interface ResourceGovernorOptions {
@@ -1099,7 +1163,9 @@ interface InternalSlot {
   evictable: boolean;
   idleEvictMs: number;
   lastUsedAt: number;
-  onEvict?: (reason: "idle" | "vram-pressure" | "ram-pressure") => Promise<void> | void;
+  onEvict?: (
+    reason: "idle" | "vram-pressure" | "ram-pressure" | "anticheat-lock",
+  ) => Promise<void> | void;
 }
 
 /**
@@ -1128,6 +1194,9 @@ export class ResourceGovernor {
   private stageYieldMode: StageYieldMode = "none";
   private stageYieldSavedVramBytes = 0;
   private stageYieldedForSlotId: string | null = null;
+  private antiCheatHidLocked = false;
+  private reflexBrainDeferralUntilMs = 0;
+  private lastAntiCheatEvictAtMs: number | null = null;
   private sweepTimer: NodeJS.Timeout | null = null;
   private readonly sweepIntervalMs: number;
 
@@ -1787,6 +1856,217 @@ export class ResourceGovernor {
     });
   }
 
+  /**
+   * Phase v7.5 `"reflex"` slot arbiter:
+   * - Hard extra VRAM cap: strictly `< 1.65 GiB` (`REFLEX_MAX_EXTRA_VRAM_BYTES`).
+   * - Cooperative Brain prefill deferral during active high-frequency bursts.
+   * - Instant fail-closed `0 MiB` eviction on `ANTICHEAT_HID_LOCKED`.
+   */
+  async arbitrateReflexSlot(
+    req: ReflexSlotArbitrationRequest,
+  ): Promise<ReflexSlotArbitrationDecision> {
+    const profile = this.getTierProfile();
+    const slotId = req.id?.trim() || "reflex";
+    const label = req.label?.trim() || "Real-Time Reflex (S0/S1)";
+
+    if (req.antiCheatHidLocked === true || this.antiCheatHidLocked) {
+      const evicted = await this.evictReflexForAntiCheatLock("ANTICHEAT_HID_LOCKED");
+      return {
+        granted: false,
+        device: "denied",
+        tier: profile.tier,
+        allocatedVramBytes: 0,
+        maxExtraVramBytes: REFLEX_MAX_EXTRA_VRAM_BYTES,
+        brainPrefillDeferred: false,
+        antiCheatHidLocked: true,
+        evictedSlots: evicted.evictedIds,
+        reason:
+          "ANTICHEAT_HID_LOCKED active: reflex and vision GPU slots evicted to 0 MiB VRAM.",
+      };
+    }
+
+    const safeReqVram = Number.isFinite(req.requestedVramBytes)
+      ? Math.max(0, Math.round(req.requestedVramBytes))
+      : 0;
+    const safeRam = Number.isFinite(req.estimatedRamBytes ?? 0)
+      ? Math.max(0, Math.round(req.estimatedRamBytes ?? 256 * MIB))
+      : 256 * MIB;
+
+    if (safeReqVram > REFLEX_MAX_EXTRA_VRAM_BYTES) {
+      return {
+        granted: false,
+        device: "denied",
+        tier: profile.tier,
+        allocatedVramBytes: 0,
+        maxExtraVramBytes: REFLEX_MAX_EXTRA_VRAM_BYTES,
+        brainPrefillDeferred: false,
+        antiCheatHidLocked: false,
+        evictedSlots: [],
+        reason: `Requested reflex VRAM (${(safeReqVram / GIB).toFixed(2)} GiB) exceeds hard 1.65 GiB ceiling.`,
+      };
+    }
+
+    const evictedSlots: string[] = [];
+    let device: "gpu" | "cpu" = safeReqVram > 0 ? "gpu" : "cpu";
+    let grantedVram = safeReqVram;
+
+    if (safeReqVram > 0) {
+      let freeVram = req.freeVramBytes ?? null;
+      if (freeVram === null && this.freeVramProbe) {
+        freeVram = await this.freeVramProbe().catch(() => null);
+      }
+      if (freeVram !== null && freeVram < safeReqVram) {
+        const shortfall = safeReqVram - freeVram;
+        const onnxFreed = await this.onnxPool.evictForVramPressure(shortfall, [slotId]);
+        evictedSlots.push(...onnxFreed.evictedIds);
+        freeVram += onnxFreed.freedBytes;
+      }
+      if (freeVram !== null && freeVram < safeReqVram) {
+        const shortfall = safeReqVram - freeVram;
+        const slotFreed = await this.evictSlotsForPressure("vram", shortfall, 75, [slotId, "llm"]);
+        evictedSlots.push(...slotFreed.evictedIds);
+        freeVram += slotFreed.freedBytes;
+      }
+      if (freeVram !== null && freeVram < safeReqVram) {
+        device = "cpu";
+        grantedVram = 0;
+      }
+    }
+
+    const nowMs = this.now();
+    if (req.activeBurst === true) {
+      const deferMs = Math.max(
+        50,
+        Math.min(
+          REFLEX_MAX_BRAIN_DEFERRAL_MS,
+          Math.round(req.deferBrainPrefillMs ?? REFLEX_DEFAULT_BRAIN_DEFERRAL_MS),
+        ),
+      );
+      this.reflexBrainDeferralUntilMs = Math.max(this.reflexBrainDeferralUntilMs, nowMs + deferMs);
+    }
+
+    this.registerSlot({
+      id: slotId,
+      kind: "reflex",
+      label,
+      vramBytes: grantedVram,
+      ramBytes: safeRam,
+      priority: 75,
+      evictable: true,
+      idleEvictMs: 60_000,
+      onEvict: req.onEvict,
+    });
+
+    const brainPrefillDeferred = this.shouldDeferBrainPrefillForReflex(nowMs);
+    return {
+      granted: true,
+      device,
+      tier: profile.tier,
+      allocatedVramBytes: grantedVram,
+      maxExtraVramBytes: REFLEX_MAX_EXTRA_VRAM_BYTES,
+      brainPrefillDeferred,
+      antiCheatHidLocked: false,
+      evictedSlots,
+      reason:
+        device === "gpu"
+          ? `Granted reflex GPU slot "${slotId}" (${(grantedVram / MIB).toFixed(0)} MiB <= 1.65 GiB cap${brainPrefillDeferred ? ", cooperative Brain prefill deferral active" : ""}).`
+          : `Granted reflex CPU Tier-A slot "${slotId}" (0 MiB VRAM fallback).`,
+    };
+  }
+
+  /**
+   * Returns true while an active S0/S1 burst holds a bounded cooperative Brain prefill deferral window.
+   */
+  shouldDeferBrainPrefillForReflex(nowMs = this.now()): boolean {
+    if (this.antiCheatHidLocked) return false;
+    return nowMs < this.reflexBrainDeferralUntilMs;
+  }
+
+  /**
+   * Immediately evicts every `"reflex"` and `"vision"` GPU slot + GPU ONNX sessions to `0 MiB`
+   * WITHOUT latching `antiCheatHidLocked` (used by ordinary Emergency Reflex E-Stop and vault lock).
+   */
+  async evictReflexSlots(reason = "EMERGENCY_REFLEX_ESTOP"): Promise<{
+    evictedIds: string[];
+    freedVramBytes: number;
+    remainingReflexVramBytes: number;
+  }> {
+    const evictLabel: "idle" | "anticheat-lock" =
+      reason === "ANTICHEAT_HID_LOCKED" ? "anticheat-lock" : "idle";
+    this.reflexBrainDeferralUntilMs = 0;
+
+    const evictedIds: string[] = [];
+    let freedVramBytes = 0;
+
+    const onnxFreed = await this.onnxPool.evictForVramPressure(Number.MAX_SAFE_INTEGER);
+    evictedIds.push(...onnxFreed.evictedIds);
+    freedVramBytes += onnxFreed.freedBytes;
+
+    const toEvict = [...this.slots.values()].filter(
+      (s) => s.kind === "reflex" || s.kind === "vision",
+    );
+    for (const slot of toEvict) {
+      this.slots.delete(slot.id);
+      freedVramBytes += slot.vramBytes;
+      evictedIds.push(slot.id);
+      try {
+        await slot.onEvict?.(evictLabel);
+      } catch {
+        // Best-effort instant eviction.
+      }
+    }
+
+    let remainingReflexVramBytes = 0;
+    for (const s of this.slots.values()) {
+      if (s.kind === "reflex" || s.kind === "vision") {
+        remainingReflexVramBytes += s.vramBytes;
+      }
+    }
+
+    return { evictedIds, freedVramBytes, remainingReflexVramBytes };
+  }
+
+  /**
+   * Immediately evicts every `"reflex"` and `"vision"` GPU slot + GPU ONNX sessions on
+   * `ANTICHEAT_HID_LOCKED` and latches `antiCheatHidLocked = true` so protected anti-cheat
+   * titles observe strictly `0 MiB` reflex/vision VRAM and refuse re-allocation.
+   */
+  async evictReflexForAntiCheatLock(reason = "ANTICHEAT_HID_LOCKED"): Promise<{
+    evictedIds: string[];
+    freedVramBytes: number;
+    remainingReflexVramBytes: number;
+  }> {
+    void reason;
+    this.antiCheatHidLocked = true;
+    this.lastAntiCheatEvictAtMs = this.now();
+    return this.evictReflexSlots("ANTICHEAT_HID_LOCKED");
+  }
+
+  /** Releases the `ANTICHEAT_HID_LOCKED` latch once protected anti-cheat processes exit. */
+  clearAntiCheatLock(): void {
+    this.antiCheatHidLocked = false;
+  }
+
+  /** Returns live telemetry for the Phase v7.5 `"reflex"` slot and anti-cheat eviction latch. */
+  getReflexResourceStatus(nowMs = this.now()): ReflexResourceStatusSnapshot {
+    let slotActive = false;
+    let vramBytes = 0;
+    for (const s of this.slots.values()) {
+      if (s.kind === "reflex") {
+        slotActive = true;
+        vramBytes += s.vramBytes;
+      }
+    }
+    return {
+      slotActive,
+      vramBytes,
+      maxExtraVramBytes: REFLEX_MAX_EXTRA_VRAM_BYTES,
+      brainPrefillDeferred: this.shouldDeferBrainPrefillForReflex(nowMs),
+      antiCheatHidLocked: this.antiCheatHidLocked,
+      lastAntiCheatEvictAtMs: this.lastAntiCheatEvictAtMs,
+    };
+  }
+
   /** Returns the latest hysteresis-debounced thermal & VRAM policy state/directive (`0` idle timers). */
   getThermalVramState(): ThermalVramPolicyDirective {
     return this.thermalPolicy.getDirective();
@@ -1922,6 +2202,7 @@ export class ResourceGovernor {
       onnxPoolMaxRamBytes: this.onnxPool.getMaxRamBytes(),
       sentinelPlane: this.sentinelPlane.snapshot(),
       thermalVramState: this.thermalPolicy.getState(),
+      reflex: this.getReflexResourceStatus(),
     };
   }
 
@@ -2149,6 +2430,9 @@ export class ResourceGovernor {
     this.stageYieldMode = "none";
     this.stageYieldSavedVramBytes = 0;
     this.stageYieldedForSlotId = null;
+    this.antiCheatHidLocked = false;
+    this.reflexBrainDeferralUntilMs = 0;
+    this.lastAntiCheatEvictAtMs = null;
     this.lastThermalSnapshot = null;
     this.thermalPolicy.reset(this.now());
   }

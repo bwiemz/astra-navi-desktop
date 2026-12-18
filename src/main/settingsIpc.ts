@@ -33,6 +33,7 @@ import type { CrashpadSummary } from "../core/crashSummary.ts";
 import type { SemanticContextPulse } from "../core/contextPulse.ts";
 import type { CostAuditLog } from "../core/costAudit.ts";
 import type { GuidedCoach } from "../core/guidedCoach.ts";
+import type { GameWatch } from "../core/gameWatch.ts";
 import type { ManagedLlamaServerBackend } from "../core/llamaServerBackend.ts";
 import type { ModelRouter } from "../core/modelRouter.ts";
 import type { OpenLoopTracker } from "../core/openLoops.ts";
@@ -160,6 +161,10 @@ import { registerStoriesSettingsIpc, type StoriesAccess } from "./settingsHandle
 import { registerVocabularyIpc } from "./settingsHandlers/vocabularyIpc.ts";
 import { registerTruthfulnessIpc } from "./settingsHandlers/truthfulnessIpc.ts";
 import { registerVrmXrContinuityIpc } from "./settingsHandlers/vrmXrContinuityIpc.ts";
+import {
+  registerRealtimeReflexIpc,
+  type RealtimeReflexIpcHandle,
+} from "./settingsHandlers/realtimeReflexIpc.ts";
 import {
   applyExpressiveGpuTtsPatch,
   registerVoiceHardwareIpc,
@@ -351,6 +356,7 @@ export interface SettingsIpcDeps {
   /** Optional fetch override used by `settings:test-inference` (for deterministic testing). */
   probeFetch?: typeof fetch;
   detectGameOnCard?(): Promise<string | null>;
+  gameWatch?(): GameWatch | null;
   resourceGovernor?(): ResourceGovernor | null;
   hydrateHardwareProfile?(): Promise<void>;
   customBrainManager?(): CustomBrainModelManager | null;
@@ -482,6 +488,7 @@ export interface SettingsController {
   setGameModeYield(active: boolean): void;
   notifyHandsOff(active: boolean): void;
   notifyVaultLocked(locked: boolean): void;
+  triggerReflexEstop(reason?: string): Promise<unknown>;
 }
 
 /**
@@ -1287,6 +1294,8 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
     });
   }
 
+  let realtimeReflexHandle: RealtimeReflexIpcHandle | null = null;
+
   function registerSettingsIpc(): void {
     ipcMain.handle("settings:load", async (event): Promise<SettingsView> => {
       assertSettingsWindow(event);
@@ -1852,6 +1861,19 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       attachedClient: deps.attachedClient,
     });
 
+    realtimeReflexHandle = registerRealtimeReflexIpc({
+      config,
+      assertSettingsWindow,
+      assertDataUnlocked,
+      isDataLocked,
+      resourceGovernor: deps.resourceGovernor,
+      gameWatch: deps.gameWatch,
+      sendToMainWindow: (channel, payload) => {
+        deps.sendToWindow(channel, payload);
+      },
+      attachedClient: deps.attachedClient,
+    });
+
     registerHouseholdRoomsIpc({
       config,
       assertSettingsWindow,
@@ -1908,6 +1930,16 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
     },
     notifyVaultLocked: (locked) => {
       connectorsSyncHandle?.notifyVaultLocked(Boolean(locked));
+    },
+    triggerReflexEstop: async (reason) => {
+      if (realtimeReflexHandle) {
+        return realtimeReflexHandle.triggerEstop(reason);
+      }
+      return {
+        ok: true,
+        code: "REFLEX_ESTOP_ENGAGED",
+        message: "Emergency Reflex E-Stop engaged.",
+      };
     },
   };
 }

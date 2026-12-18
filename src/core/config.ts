@@ -1268,6 +1268,21 @@ export const ConfigSchema = z.object({
         .default(""),
     })
     .prefault({}),
+  /** Phase v7.5 Real-Time Reflex & Input settings (Wayland dual-tier takeover, HUD overlay, live TunableParams). */
+  realtimeReflex: z
+    .object({
+      waylandTakeoverTier: z.enum(["zero_priv", "evdev_opt_in"]).default("zero_priv"),
+      hudOverlayEnabled: z.boolean().default(true),
+      s0ReflexEnabled: z.boolean().default(true),
+      s1ActionDslEnabled: z.boolean().default(true),
+      nightWatchEnabled: z.boolean().default(true),
+      coinBias: z.number().finite().min(0).max(1).default(0.15),
+      safetyMarginPx: z.number().finite().min(4).max(160).default(18),
+      pauseOnPopup: z.boolean().default(true),
+      leadTimeMs: z.number().finite().min(0).max(80).default(16),
+      dodgeThresholdTtcMs: z.number().finite().min(30).max(500).default(240),
+    })
+    .prefault({}),
 });
 
 export type Config = z.infer<typeof ConfigSchema>;

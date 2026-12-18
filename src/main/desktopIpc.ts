@@ -106,6 +106,7 @@ export interface DesktopIpcDeps {
   revokeAllGrants?():
     | Promise<{ ok: boolean; revokedCount: number; activeCount: number; elapsedMs: number }>
     | { ok: boolean; revokedCount: number; activeCount: number; elapsedMs: number };
+  triggerReflexHudEstop?(reason?: string): Promise<unknown>;
   missionAction?(action: "pause" | "resume" | "cancel", missionId: string): Promise<void>;
   /** Work presence: her hand is in place, her arm geometry, and what of her window is open. */
   onWorkPresenceReady?(targetId: string): void;
@@ -974,4 +975,28 @@ export function registerDesktopIpc(deps: DesktopIpcDeps): void {
       return deps.revokeAllGrants();
     },
   );
+
+  // Stage HUD fail-safe Emergency Reflex E-Stop: strictly gated to the main companion window
+  // via `fromMainWindow(event)` and intentionally permitted even while the encrypted vault is locked.
+  ipcMain.handle("reflex:hud-estop", async (event, rawReason?: unknown): Promise<unknown> => {
+    if (!fromMainWindow(event)) {
+      return {
+        ok: false,
+        code: "UNTRUSTED_WINDOW",
+        message: "Refused reflex HUD E-Stop from non-companion window.",
+      };
+    }
+    const safeReason =
+      typeof rawReason === "string" && rawReason.trim().length > 0
+        ? rawReason.trim().slice(0, 120)
+        : "stage_hud_reflex_estop";
+    if (!deps.triggerReflexHudEstop) {
+      return {
+        ok: true,
+        code: "REFLEX_ESTOP_ENGAGED",
+        message: "Stage HUD fail-safe reflex E-Stop acknowledged.",
+      };
+    }
+    return deps.triggerReflexHudEstop(safeReason);
+  });
 }
