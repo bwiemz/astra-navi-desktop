@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-18T20:47:10.895Z",
-  "attestedCommit": "fe5c74ee38d28badbaa5befb5cb25e5cef3e4884",
+  "generatedAt": "2026-12-18T21:15:50.273Z",
+  "attestedCommit": "019cf8e974a867b729fb7eb2ef3816485d186454",
   "tierCounts": {
     "A": 52,
     "B": 92,
@@ -4289,8 +4289,8 @@
       "claimId": "CLM-181",
       "tier": "A",
       "status": "verified",
-      "attestedCommit": "61b05ba1a18cb94a6eedbc0ce852113bd3dff2d0",
-      "attestedAt": "2026-12-18T20:33:46.674Z",
+      "attestedCommit": "019cf8e974a867b729fb7eb2ef3816485d186454",
+      "attestedAt": "2026-12-18T21:15:50.273Z",
       "rowDigest": "796169fb49fbd1bef1995542ae93128e47bfbafc26352a356a7d5d4153851bd9",
       "citedFiles": {
         "src/core/attention.ts": "1bd1c24f7cdb59c42e0ef4777a3f6447cedc679331f6f3ba73481b026934d124",
@@ -4317,9 +4317,9 @@
         "tests/e2e/opaque/v74_bandit_proactivity.e2e.ts": "7e7e391879bb3d4af24bfe1594ee83673cf24a1a7406b4a9fe8c3edb1bbf5872",
         "tests/runtimeWiringContract.test.ts": "acc329e54849f04cf8bbcdb42b3d92b48dc7411c12c828a2fd47e50d5e189a1a",
         "tests/v53ProactivityAndAcse.test.ts": "52b6db82356e86b5a209903cc4d501ef7f690597c5471e63b02bd83ac495d97b",
-        "tests/v74BanditProactivity.test.ts": "273cb1b8d56ead3c72f33a66419bca36430855b2a1edbdc5aee6db122b75b25a"
+        "tests/v74BanditProactivity.test.ts": "6bb27f36c67e297e879cba0cc549bdaa68e5a352d1ab08d7febeb92df59762d3"
       },
-      "attestationDigest": "ae3841d54dacf2c0017c137a7132723384f5ad9cef491da72b3b9554c6bb7c44"
+      "attestationDigest": "64eda9152ec356b52f534bafd7816b47012dd56aeed8837e7511cb09539b26fc"
     },
     "CLM-182": {
       "claimId": "CLM-182",
