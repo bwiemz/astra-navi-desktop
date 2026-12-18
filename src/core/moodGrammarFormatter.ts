@@ -251,6 +251,100 @@ function hasThirdPersonVoiceSlip(prose: string, fullContextHasSelfRef = false): 
   );
 }
 
+export interface ShownCardDiagnosticSource {
+  readonly result?: string;
+}
+
+export interface ShownCardDetailSource {
+  readonly text?: string;
+  readonly code?: string;
+}
+
+const SHOWN_DIAGNOSTIC_NOTE_MARKER = "(Shown on his screen word for word";
+const DIAGNOSTIC_CODE_RE = /\b(?:TS\d{4,5}|E\d{4}|C\d{4}|CS\d{4}|LNK\d{4}|PY\d{3,4})\b/g;
+const DIAGNOSTIC_ERROR_BODY_RE =
+  /error(?:\[[A-Z0-9]+\])?\s*(?:[A-Z]{1,4}\d{3,5})?\s*:\s*(.{14,160})$/i;
+const DIAGNOSTIC_COLON_BODY_RE = /:\s+(.{14,160})$/;
+const TRAILING_ERROR_INTRO_RE =
+  /(^|[.!?\n])[\t ]*(?:here(?:'s| is)\s+the\s+(?:exact|raw|full)?\s*error|the\s+(?:exact|raw)\s+error(?:\s+(?:is|reads|says))?|exact\s+error)\s*:\s*$/i;
+
+/**
+ * Extracts raw compiler/diagnostic lines already displayed verbatim on the user's UI card
+ * (`DETAIL_SHOWN_NOTE` or `turnDetail`) so the `< 2 ms` formatter can strip redundant verbatim
+ * echoes while preserving Astra's plain-language explanation.
+ */
+export function extractShownCardDiagnosticLines(
+  tracedCalls: readonly ShownCardDiagnosticSource[],
+  detailItems: readonly ShownCardDetailSource[] = [],
+): string[] {
+  const lines = new Set<string>();
+  for (const item of detailItems) {
+    const t = item.text?.trim();
+    if (t && t.length >= 12) lines.add(t);
+    const c = item.code?.trim();
+    if (c && c.length >= 3) lines.add(`error ${c}: ${t ?? ""}`.trim());
+  }
+  for (const call of tracedCalls) {
+    const res = call.result ?? "";
+    if (!res.includes(SHOWN_DIAGNOSTIC_NOTE_MARKER)) continue;
+    for (const rawLine of res.split(/\r?\n/)) {
+      const trimmed = rawLine.trim();
+      if (
+        !trimmed ||
+        trimmed.startsWith(SHOWN_DIAGNOSTIC_NOTE_MARKER) ||
+        trimmed.startsWith(">") ||
+        /^Exit code \d+/i.test(trimmed)
+      ) {
+        continue;
+      }
+      if (trimmed.length >= 14) lines.add(trimmed);
+    }
+  }
+  return [...lines];
+}
+
+function extractDiagnosticFingerprints(shownLines: readonly string[]): {
+  codes: string[];
+  payloads: string[];
+} {
+  const codes = new Set<string>();
+  const payloads = new Set<string>();
+  for (const line of shownLines) {
+    DIAGNOSTIC_CODE_RE.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = DIAGNOSTIC_CODE_RE.exec(line)) !== null) {
+      if (m[0]) codes.add(m[0].toLowerCase());
+    }
+    const bodyMatch = DIAGNOSTIC_ERROR_BODY_RE.exec(line) ?? DIAGNOSTIC_COLON_BODY_RE.exec(line);
+    const payload = (bodyMatch?.[1] ?? line).trim().replace(/[.]+$/, "");
+    if (payload.length >= 14) {
+      payloads.add(payload.toLowerCase());
+      // Also record the unquoted core phrase (e.g. "property does not exist on type") if present.
+      const unquoted = payload.replace(/['"`][^'"`]{1,40}['"`]/g, " ").replace(/\s+/g, " ").trim();
+      if (unquoted.length >= 16) payloads.add(unquoted.toLowerCase());
+    }
+  }
+  return { codes: [...codes], payloads: [...payloads] };
+}
+
+function textEchoesShownDiagnostic(
+  text: string,
+  fp: { codes: readonly string[]; payloads: readonly string[] },
+): boolean {
+  const lower = text.toLowerCase();
+  for (const code of fp.codes) {
+    if (lower.includes(code)) return true;
+  }
+  for (const payload of fp.payloads) {
+    if (lower.includes(payload)) return true;
+  }
+  const unquotedLower = lower.replace(/['"`][^'"`]{1,40}['"`]/g, " ").replace(/\s+/g, " ");
+  for (const payload of fp.payloads) {
+    if (payload.length >= 16 && unquotedLower.includes(payload)) return true;
+  }
+  return false;
+}
+
 export interface DeterministicVoiceFormatOptions {
   /** `"spoken"` enforces speakable formatting (strips lists/bullets/inline backticks); `"plain"` strips headings/tables/emoji while preserving code blocks. */
   mode?: "spoken" | "plain";
@@ -268,6 +362,8 @@ export interface DeterministicVoiceFormatOptions {
   replyContext?: string;
   /** Preserve leading `[[mood]]` prefix if present (default: false — Brain's MoodStream handles the tag separately). */
   preserveLeadingMoodTag?: boolean;
+  /** Raw diagnostic lines already shown verbatim on a UI card (`DETAIL_SHOWN_NOTE`) so redundant echoes are stripped. */
+  shownDiagnosticLines?: readonly string[];
 }
 
 export interface DeterministicVoiceFormatResult {
@@ -349,27 +445,55 @@ export function formatDeterministicVoiceAndPlainReply(
   }
 
   let slotRepaired = false;
-  let cleaned = segments
-    .map((seg) => {
-      if (seg.kind === "fence") return seg.raw;
-      let prose = stripPlainMarkdownFromProse(seg.raw, stripLists);
-      if (options.characterOverride) {
-        const slotCheck = validateCustomCharacterReplySlots(prose, options.characterOverride);
-        if (slotCheck.repaired) {
-          prose = slotCheck.text;
-          slotRepaired = true;
+  const diagFp =
+    options.shownDiagnosticLines && options.shownDiagnosticLines.length > 0
+      ? extractDiagnosticFingerprints(options.shownDiagnosticLines)
+      : null;
+  const hasProseOutsideFence = segments.some((s) => s.kind === "prose" && s.raw.trim().length > 0);
+  const processedSegs: { kind: "prose" | "fence"; text: string }[] = [];
+  for (const seg of segments) {
+    if (seg.kind === "fence") {
+      if (diagFp && hasProseOutsideFence && textEchoesShownDiagnostic(seg.raw, diagFp)) {
+        // Drop redundant fenced code block that only re-quotes the already-shown diagnostic card,
+        // and trim any immediately preceding "Here's the exact error:" intro sentence.
+        const prev = processedSegs[processedSegs.length - 1];
+        if (prev && prev.kind === "prose") {
+          prev.text = prev.text.replace(TRAILING_ERROR_INTRO_RE, "$1").trimEnd();
         }
+        continue;
       }
-      if (options.speakInThirdPerson === true) {
-        const displayName = options.characterOverride?.displayName?.trim() || "Astra";
-        const fixedVoice = repairThirdPersonVoiceSlips(prose, displayName, options.replyContext);
-        if (fixedVoice !== prose) {
-          prose = fixedVoice;
-          slotRepaired = true;
-        }
+      processedSegs.push({ kind: "fence", text: seg.raw });
+      continue;
+    }
+    let prose = stripPlainMarkdownFromProse(seg.raw, stripLists);
+    if (options.characterOverride) {
+      const slotCheck = validateCustomCharacterReplySlots(prose, options.characterOverride);
+      if (slotCheck.repaired) {
+        prose = slotCheck.text;
+        slotRepaired = true;
       }
-      return prose;
-    })
+    }
+    if (options.speakInThirdPerson === true) {
+      const displayName = options.characterOverride?.displayName?.trim() || "Astra";
+      const fixedVoice = repairThirdPersonVoiceSlips(prose, displayName, options.replyContext);
+      if (fixedVoice !== prose) {
+        prose = fixedVoice;
+        slotRepaired = true;
+      }
+    }
+    if (diagFp && prose.trim().length > 0 && textEchoesShownDiagnostic(prose, diagFp)) {
+      const sents = splitProseSentences(prose);
+      const nonEcho = sents.filter((s) => !textEchoesShownDiagnostic(s, diagFp));
+      if (nonEcho.length > 0) {
+        prose = nonEcho.join(" ").trim();
+      }
+    }
+    if (prose.trim().length > 0) {
+      processedSegs.push({ kind: "prose", text: prose });
+    }
+  }
+  let cleaned = processedSegs
+    .map((s) => s.text)
     .filter((s) => s.trim().length > 0)
     .join("\n\n")
     .trim();

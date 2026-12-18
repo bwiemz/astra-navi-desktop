@@ -62,7 +62,7 @@ import {
   type AiChaperoneEvaluation,
   type StanceEvaluationResult,
 } from "./evidenceStancePolicy.ts";
-import { buildPrefixMoodGbnfGrammar, detectCompactGreetingOrFarewell, formatDeterministicVoiceAndPlainReply, shouldHoldSentenceForFormatRepair } from "./moodGrammarFormatter.ts";
+import { buildPrefixMoodGbnfGrammar, detectCompactGreetingOrFarewell, extractShownCardDiagnosticLines, formatDeterministicVoiceAndPlainReply, shouldHoldSentenceForFormatRepair } from "./moodGrammarFormatter.ts";
 import {
   buildToolReceiptsFromCalls,
   CpuSpanVerifier,
@@ -6158,6 +6158,7 @@ export class Brain {
                 speakInThirdPerson: speakThird,
                 replyContext: this.replyText,
                 userMessage: this.requestOwnWords || effectiveMessageText,
+                shownDiagnosticLines: extractShownCardDiagnosticLines(this.tracedCalls, this.turnDetail),
               });
               if (fmt.changed) { candidateText = fmt.text; spokenSanitized = true; }
             }

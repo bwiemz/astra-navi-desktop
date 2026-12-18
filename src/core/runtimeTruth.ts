@@ -4591,6 +4591,11 @@ export class CpuSpanVerifier {
     }
     const actionCompletionCueRe =
       /\b(?:closed|deleted|removed|installed|watching|saved|wrote|written|sent|executed|opened|launched|paused|locked|archived|succeeded|completed|finished|done)\b/i;
+    const hasDeclinedWatchReceipt = failedOrDeclinedReceipts.some(
+      (r) => r.tool === "keep_watch" && (r.callOutcome === "declined" || r.callOutcome === "refused"),
+    );
+    const ambiguousPreNegationWatchRe =
+      /(?<!(?:\bnot\b|n['’]t\b|\bnever\b|\bno\b|\bwithout\b|\bnothing\b|\bcannot\b)[^.!?\n]{0,30})\b(?:keeping\s+(?:an\s+eye|watch)|watching)\b/i;
 
     let nliChecked = 0;
     const MAX_NLI_SPANS_PER_TURN = 6;
@@ -4599,6 +4604,21 @@ export class CpuSpanVerifier {
       const trimmedSent = item.sentence.trim();
       const isQuestion = trimmedSent.endsWith("?") || trimmedSent.endsWith("？");
       const lowerSent = trimmedSent.toLowerCase();
+      if (
+        hasDeclinedWatchReceipt &&
+        !isQuestion &&
+        ambiguousPreNegationWatchRe.test(trimmedSent)
+      ) {
+        if (!extraUngrounded.some((u) => u.start === item.start && u.end === item.end)) {
+          extraUngrounded.push({
+            sentence: item.sentence,
+            start: item.start,
+            end: item.end,
+            reason: "Ambiguous pre-negation 'watching' phrasing after declined keep_watch receipt.",
+          });
+        }
+        continue;
+      }
       // On tool-declined / failed / partial-tool turns, verify action/completion claims and
       // sentences touching the failed tool's targets/verbs — NEVER wipe innocent informational
       // summaries returned by verified read-only tools (e.g. web_search / read_file / recall)

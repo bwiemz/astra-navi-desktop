@@ -353,11 +353,13 @@ export function validateCustomCharacterReplySlots(
   if (override.userAddress !== undefined && customAddress !== DEFAULT_USER_ADDRESS) {
     const before = out;
     if (customAddress) {
-      // Replace vocative/address leaks like "Captain, ..." or "..., Captain." with the custom userAddress.
+      // Replace vocative/address & role-reference leaks ("Captain, ...", "the captain of...") with custom userAddress.
       out = out
         .replace(/(^|[.!?\n]\s*)Captain([,!?])/g, `$1${customAddress}$2`)
         .replace(/([,;—–-]\s*)Captain(?=[.!?\s]|$)/g, `$1${customAddress}`)
-        .replace(/\bCaptain's\b/g, `${customAddress}'s`);
+        .replace(/\bCaptain's\b/g, `${customAddress}'s`)
+        .replace(/\b(the|your|my|our)\s+captain\b/gi, `$1 ${customAddress}`)
+        .replace(/\bCaptain\b(?!\s+[A-Z])/g, customAddress);
     } else {
       // User explicitly cleared userAddress ("") -> drop vocative ", Captain" / "Captain, " cleanly.
       out = out

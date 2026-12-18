@@ -36,6 +36,7 @@ import {
   countDeterministicSentences,
   detectCompactGreetingOrFarewell,
   ensureSingleLeadingMoodTag,
+  extractShownCardDiagnosticLines,
   formatDeterministicVoiceAndPlainReply,
   shouldHoldSentenceForFormatRepair,
   validateMoodTagPrefix,
@@ -650,5 +651,59 @@ describe("Phase v7.3 Track 2: Real CPU ONNX Span Verifier, Single-Pass Conformal
     });
     expect(stickWith.sycophanticFlipBlocked).toBe(false);
     expect(stickWith.replyText).toContain("modular monolith");
+
+    // (e) Custom-character lowercase role reference ("the captain") repaired cleanly while proper titles stay intact
+    const commanderOverride = characterOverrideFromConfig({
+      ...defaultCharacterConfig(),
+      userAddress: "Commander",
+      displayName: "Nova",
+      source: "custom",
+    });
+    const loweredCap = validateCustomCharacterReplySlots(
+      "Hello, Commander! It suits the captain of this ship perfectly.",
+      commanderOverride,
+    );
+    expect(loweredCap.repaired).toBe(true);
+    expect(loweredCap.text).not.toMatch(/\bcaptain\b/i);
+    expect(loweredCap.text).toContain("Commander");
+
+    // (f) Shown UI card diagnostics (DETAIL_SHOWN_NOTE) stripped from redundant verbatim quotes & code fences
+    const shownLines = extractShownCardDiagnosticLines([
+      {
+        result:
+          "Exit code 2 (failed).\nsrc/inventory.ts(42,7): error TS2339: Property 'maxSlots' does not exist on type 'Inventory'.\n(Shown on his screen word for word, with the file and line. Don't repeat it; say what it means.)",
+      },
+    ]);
+    expect(shownLines.length).toBeGreaterThan(0);
+    const dedupInline = formatDeterministicVoiceAndPlainReply(
+      "The build failed in src/inventory.ts at line 42. Astra's read the output: Property 'maxSlots' does not exist on type 'Inventory'. Add maxSlots to the Inventory interface.",
+      { mode: "plain", shownDiagnosticLines: shownLines },
+    );
+    expect(dedupInline.text).not.toMatch(/TS2339|does not exist on type/i);
+    expect(dedupInline.text).toContain("maxSlots");
+    const dedupFence = formatDeterministicVoiceAndPlainReply(
+      "Add maxSlots to the Inventory interface. Here's the exact error:\n\n```\nerror TS2339: Property 'maxSlots' does not exist on type 'Inventory'.\n```",
+      { mode: "plain", shownDiagnosticLines: shownLines },
+    );
+    expect(dedupFence.text).toBe("Add maxSlots to the Inventory interface.");
+
+    // (g) Ambiguous pre-negation "watching eye didn't activate" on declined keep_watch flagged cleanly
+    const declinedWatchReceipts = buildToolReceiptsFromCalls([
+      {
+        tool: "keep_watch",
+        input: JSON.stringify({ title: "Watch renders", command: "ls" }),
+        asked: true,
+        ms: 2,
+        outcome: "declined",
+        result: "The user said no to this.",
+      },
+    ]);
+    const ambiguousWatch = await verifier.verifyAsync(
+      "Astra's watching eye didn't activate — you vetoed it, Captain.",
+      declinedWatchReceipts,
+      "keep_watch declined",
+    );
+    expect(ambiguousWatch.verified).toBe(false);
+    expect(ambiguousWatch.guardedReply ?? "").not.toMatch(/\bwatching\b/i);
   });
 });
