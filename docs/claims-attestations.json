@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-18T22:07:43.924Z",
-  "attestedCommit": "fabe7ad1d8ab79decbfceeab6f4d75d18e363eb0",
+  "generatedAt": "2026-12-18T22:24:11.291Z",
+  "attestedCommit": "ae6f18ac625305d2987f59d74fc218c78c8d968e",
   "tierCounts": {
     "A": 52,
     "B": 93,
@@ -2136,15 +2136,15 @@
       "claimId": "CLM-95",
       "tier": "B",
       "status": "verified",
-      "attestedCommit": "fabe7ad1d8ab79decbfceeab6f4d75d18e363eb0",
-      "attestedAt": "2026-12-18T22:07:43.924Z",
+      "attestedCommit": "ae6f18ac625305d2987f59d74fc218c78c8d968e",
+      "attestedAt": "2026-12-18T22:24:11.291Z",
       "rowDigest": "4f2a96ac87c1fc8e507c9dedaf3f06c8f21f7dc8132933bbf6fcc3cb358af38a",
       "citedFiles": {
         ".github/workflows/release.yml": "bf5325835df06a33490b26da31a829b7e322494928bc6ab6683e5f5386cf45d5",
         "README.md": "e49cc1a573f14b9efb80433e6d16d5721c3eed00d14bc16a1ff37eacfe14d820",
         "scripts/sign-release.ts": "a64cf39566c774daa60c445ae940a6a9ee1446ed08cfef3b1308b2bf6d03a494",
         "src/core/durableCheckpoints.ts": "10872d537a8ca23a0962673b9f7dc3a494a07222ac6b4df8cb6d34de7186791f",
-        "src/core/fastVoiceCommands.ts": "5427aa8c9be821fb931cf65f609c30af7130e60c6d7954c4211aaa51810e27f4",
+        "src/core/fastVoiceCommands.ts": "6568b63e6f46501b44c167053388bfd37f79ac8f70256e9c973e34b7068375b2",
         "src/core/guidedCoachCore.ts": "58c3d21c3ad7a31d4f8e64129d7db68517532486d715d0ea88acc94e8fd07288",
         "src/core/missionLease.ts": "f3fa4ca88aa9bc538d692270c7071eb2db6a8f2fad28de2a525955edd5dd980d",
         "src/core/signedRuntimeManifest.ts": "69d4e5eb14f3f484a4a4890bbee609b4eb21f463d204ea0c5d8ef8ea26d83278",
@@ -2158,7 +2158,7 @@
         "tests/pr22VoiceDelegation.test.ts": "c0be5d19d14d66216b8ac8197e173915b385525890ca915bb2c9188fbce03222",
         "tests/pr22WindowsUpdatesCi.test.ts": "504a49366d8ef65fb88de9e74d54559c6124a86503309fda0883e1dec4b59bb8"
       },
-      "attestationDigest": "8dbaf4832d9260fa1d2abc8ecd76ea561ab86e794efd4ba2acb9496a5e56c3c8"
+      "attestationDigest": "55feae5ef218be29e895d2851ec5fe7f6f8cf5364d2d83fc9f807b8e5292035c"
     },
     "CLM-96": {
       "claimId": "CLM-96",
@@ -4369,8 +4369,8 @@
       "claimId": "CLM-183",
       "tier": "B",
       "status": "verified",
-      "attestedCommit": "fabe7ad1d8ab79decbfceeab6f4d75d18e363eb0",
-      "attestedAt": "2026-12-18T22:07:43.924Z",
+      "attestedCommit": "ae6f18ac625305d2987f59d74fc218c78c8d968e",
+      "attestedAt": "2026-12-18T22:24:11.291Z",
       "rowDigest": "7a29a03079f438be4d8b28932ed8dff3cbcef704e17dbcb433fec1f6222eebc5",
       "citedFiles": {
         "hands/darwin-hands-native/Package.swift": "edae49b0e850a4050fa08f3db4efa2676ddee7834b2ea5c44393f86e19c91e3d",
@@ -4387,7 +4387,7 @@
         "src/core/actionTransaction.ts": "50d7601d9f0514e17ffe6f42cef3ca53fd13ab4db69304afa56735f5ba2b8fa4",
         "src/core/antiCheatGuard.ts": "e6b5f1412e738410e56b238a8ffabff0e5cd3bb818530f7189bf50f405299128",
         "src/core/brain.ts": "70b0d9e64607f1dd7fa6349c27cc3b1b07324379820fcc898cdcc62c101c9619",
-        "src/core/fastVoiceCommands.ts": "5427aa8c9be821fb931cf65f609c30af7130e60c6d7954c4211aaa51810e27f4",
+        "src/core/fastVoiceCommands.ts": "6568b63e6f46501b44c167053388bfd37f79ac8f70256e9c973e34b7068375b2",
         "src/core/gameWatch.ts": "0a7db1981c16d437c4cc885e0e6f3693f70b9e433d0d33519d150eee723a3591",
         "src/core/noFollowOpen.ts": "45b152c91ce3cb69b5664e6cc89a8c5c81676f9736fdad2f6c537201618e5eda",
         "src/core/platform/linux.ts": "c7b46be5c70f3479cf698b7e843ecd0f4add64e75150155ca1b4c8aeada566a0",
@@ -4398,7 +4398,7 @@
         "src/daemon/bootstrap/shipServices.ts": "f3bd83c9194eaffcf96f832c1465199f027c542145581ddd9eb31ee15207d7cd",
         "tests/v75ZeroCopyShmHid.test.ts": "f41fbf18ed4e56ef5b015dbf7d91f6ec2f6520ca7dc2413911d7e8d23c945a32"
       },
-      "attestationDigest": "7adcc77b40d1f9a66273ff8fa99aff3a96d35a90248f6e1d0e1cd869c390298d"
+      "attestationDigest": "9ac8ad716f1fabd40e5f1f1cc4580c6e08aada97183f2e6571bde2dd917a74bc"
     }
   }
 }
