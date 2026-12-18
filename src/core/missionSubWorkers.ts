@@ -1,10 +1,36 @@
+import type { ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { performance } from "node:perf_hooks";
+import type { z } from "zod";
+import {
+  BuildFixCowRegistry,
+  type BuildFixApplyResult,
+  type BuildFixCommandSpec,
+  type BuildFixCowProposal,
+  type BuildFixDiscardResult,
+  type BuildFixFileEdit,
+  type BuildFixSandboxBackend,
+  type BuildFixTestReceipt,
+} from "./buildFixCowSandbox.ts";
+import {
+  checkMonotonicPolicyConfinement,
+  DeclarativePolicyIrSchema,
+  type DeclarativePolicyIr,
+  type DeclarativePolicyIrInput,
+  type MonotonicConfinementResult,
+} from "./formalPolicySeam.ts";
+import {
+  hasSpoofedProvenanceBadge,
+  normalizeProvenanceText,
+} from "./memoryProvenance.ts";
 import {
   resolveVramBudgetTierId,
   type ResourceGovernor,
   type VramBudgetTierId,
 } from "./resourceGovernor.ts";
+import { withoutSecrets } from "./secrets.ts";
+import { createUntrustedLabel, type IfcValueLabel } from "./shadowIfc.ts";
+import { hasUnseen } from "./unseen.ts";
 
 /**
  * `SA-7b`: Bounded Read-Only Sub-Worker Missions (`MissionSubWorkerPool` & `SubWorkerRunner`).
@@ -1127,6 +1153,9 @@ export interface SubWorkerAbortReport {
   readonly abortedActiveCount: number;
   readonly cancelledQueuedCount: number;
   readonly abortedWorkerIds: readonly string[];
+  readonly killedProcessCount: number;
+  readonly killedPids: readonly number[];
+  readonly abortHooksInvoked: number;
   readonly elapsedMs: number;
 }
 
@@ -1139,6 +1168,8 @@ export interface SubWorkerPoolMetrics {
   readonly budgetExhaustedCount: number;
   readonly rejectedCount: number;
   readonly refusedToolCallCount: number;
+  readonly activeChildProcesses: number;
+  readonly pendingCowProposals: number;
   readonly maxConcurrent: number;
   readonly maxToolCalls: number;
   readonly activeDecodeSlots: number;
@@ -1147,6 +1178,44 @@ export interface SubWorkerPoolMetrics {
   readonly vramTier: VramBudgetTierId;
   readonly inferenceRoute: SubWorkerInferenceRoute;
   readonly decodeSerialized: boolean;
+}
+
+interface TrackedChildProcessEntry {
+  readonly id: string;
+  readonly workerId: string;
+  readonly parentMissionId?: string;
+  readonly child: ChildProcess;
+  readonly processGroup: boolean;
+}
+
+interface TrackedAbortHookEntry {
+  readonly id: string;
+  readonly workerId: string;
+  readonly parentMissionId?: string;
+  readonly hook: (reason: string) => void;
+}
+
+export type SubWorkerRole = "research" | "build_fix" | "ui_verify";
+export const SUBWORKER_ROLES = ["research", "build_fix", "ui_verify"] as const;
+
+export interface ConfinedSubWorkerLedgerEntry {
+  readonly workerId: string;
+  readonly role: SubWorkerRole;
+  readonly title: string;
+  readonly status: "running" | "succeeded" | "blocked" | "aborted" | "failed";
+  readonly compartment: string;
+  readonly monotonicConfined: boolean;
+  readonly confinementCheckMs: number;
+  readonly confinementViolations: readonly string[];
+  readonly allowNetworkEgress: boolean;
+  readonly tainted: boolean;
+  readonly cowProposalId?: string;
+  readonly stagingOrigin?: string;
+  readonly stagingWindowPid?: number;
+  readonly summary: string;
+  readonly startedAt: string;
+  readonly finishedAt?: string;
+  readonly durationMs?: number;
 }
 
 interface ActiveSubWorkerEntry {
@@ -1186,6 +1255,11 @@ export class MissionSubWorkerPool {
   private readonly queue: QueuedSubWorkerEntry[] = [];
   private readonly missionTaints = new Map<string, SubWorkerTaintState>();
   private readonly taintListeners = new Set<(event: SubWorkerTaintPropagationEvent) => void>();
+  private readonly trackedProcesses = new Map<string, TrackedChildProcessEntry>();
+  private readonly trackedAbortHooks = new Map<string, TrackedAbortHookEntry>();
+  private readonly cowRegistry = new BuildFixCowRegistry();
+  private readonly roleLedger = new Map<string, ConfinedSubWorkerLedgerEntry>();
+  private lastAbortReport: SubWorkerAbortReport | null = null;
   private poolTaint: SubWorkerTaintState = createCleanSubWorkerTaint();
 
   private peakActiveCount = 0;
@@ -1263,6 +1337,10 @@ export class MissionSubWorkerPool {
       budgetExhaustedCount: this.budgetExhaustedCount,
       rejectedCount: this.rejectedCount,
       refusedToolCallCount: this.refusedToolCallCount,
+      activeChildProcesses: this.trackedProcesses.size,
+      pendingCowProposals: this.cowRegistry
+        .listProposals()
+        .filter((p) => p.status === "pending_review").length,
       maxConcurrent: this.maxConcurrent,
       maxToolCalls: this.maxToolCalls,
       activeDecodeSlots: this.decodeSemaphore.activeSlots,
@@ -1356,9 +1434,107 @@ export class MissionSubWorkerPool {
     return Promise.all(tasks.map((task) => this.submit(task)));
   }
 
+  /** Exposes the CoW `build_fix` proposal registry for Workbench diff review & Owner Apply/Discard. */
+  getCowRegistry(): BuildFixCowRegistry {
+    return this.cowRegistry;
+  }
+
+  /** Returns active & recent confined sub-worker ledger entries (`research`/`build_fix`/`ui_verify`). */
+  getWorkerLedger(limit = 32): readonly ConfinedSubWorkerLedgerEntry[] {
+    return [...this.roleLedger.values()]
+      .sort((a, b) => b.startedAt.localeCompare(a.startedAt))
+      .slice(0, Math.max(1, limit));
+  }
+
+  /** Upserts a confined sub-worker ledger entry (used by `research`/`build_fix`/`ui_verify` runners). */
+  recordWorkerLedgerEntry(entry: ConfinedSubWorkerLedgerEntry): void {
+    this.roleLedger.set(entry.workerId, entry);
+    if (this.roleLedger.size > 128) {
+      const oldest = [...this.roleLedger.values()].sort((a, b) =>
+        a.startedAt.localeCompare(b.startedAt),
+      )[0];
+      if (oldest) this.roleLedger.delete(oldest.workerId);
+    }
+  }
+
+  /** Returns the most recent `abortAll` telemetry report, if any. */
+  getLastAbortReport(): SubWorkerAbortReport | null {
+    return this.lastAbortReport;
+  }
+
   /**
-   * Synchronously aborts EVERY active and queued sub-worker (`< 100 ms` guarantee).
-   * Used for `handsOff`, vault lock, and shutdown/stopAll.
+   * Registers an OS child process (e.g. `bwrap`, `wasmtime`) so `< 100 ms` `abortAll()` tears
+   * down its entire process group synchronously with `SIGKILL` (`0` orphan processes).
+   */
+  registerChildProcess(
+    workerId: string,
+    child: ChildProcess,
+    processGroup = process.platform !== "win32",
+    parentMissionId?: string,
+  ): () => void {
+    const id = `proc-${randomBytes(4).toString("hex")}`;
+    this.trackedProcesses.set(id, { id, workerId, parentMissionId, child, processGroup });
+    const cleanup = (): void => {
+      this.trackedProcesses.delete(id);
+    };
+    child.once("exit", cleanup);
+    child.once("close", cleanup);
+    return cleanup;
+  }
+
+  /** Registers an active role controller in the pool's active map so `abortAll()` cancels it. */
+  registerActiveController(
+    workerId: string,
+    title: string,
+    controller: AbortController,
+    parentMissionId?: string,
+  ): () => void {
+    this.active.set(workerId, { workerId, parentMissionId, title, controller });
+    if (this.active.size > this.peakActiveCount) {
+      this.peakActiveCount = this.active.size;
+    }
+    return () => {
+      this.active.delete(workerId);
+    };
+  }
+
+  /** Registers a synchronous abort hook (e.g. for WASI `CodeAct` runs) invoked on `abortAll()`. */
+  registerAbortHook(
+    workerId: string,
+    hook: (reason: string) => void,
+    parentMissionId?: string,
+  ): () => void {
+    const id = `hook-${randomBytes(4).toString("hex")}`;
+    this.trackedAbortHooks.set(id, { id, workerId, parentMissionId, hook });
+    return () => {
+      this.trackedAbortHooks.delete(id);
+    };
+  }
+
+  /** Propagates taint from confined roles (`research`/`build_fix`/`ui_verify`) into pool & mission taint state. */
+  propagateExternalTaint(
+    workerId: string,
+    flags: SubWorkerTaintFlags,
+    source: string,
+    parentMissionId?: string,
+  ): SubWorkerTaintState {
+    const merged = mergeSubWorkerTaint(createCleanSubWorkerTaint(), flags, source);
+    if (merged.tainted) {
+      this.recordPropagatedTaint({
+        workerId,
+        ...(parentMissionId ? { parentMissionId } : {}),
+        source,
+        taint: merged,
+        dreamingRecord: toDreamingEligibilityRecord(merged),
+      });
+    }
+    return merged;
+  }
+
+  /**
+   * Synchronously aborts EVERY active and queued sub-worker, kills every tracked OS child
+   * process group with `SIGKILL`, and triggers every registered WASI/CodeAct abort hook (`< 100 ms`).
+   * Used for `handsOff`, vault lock, Workbench emergency stop, and shutdown/stopAll.
    */
   abortAll(reason = "aborted"): SubWorkerAbortReport {
     const startMs = performance.now();
@@ -1394,14 +1570,70 @@ export class MissionSubWorkerPool {
       }
     }
 
+    // 3. Synchronously kill every tracked OS child process / process group (`0` orphans!).
+    const killedPids: number[] = [];
+    for (const proc of [...this.trackedProcesses.values()]) {
+      const pid = proc.child.pid;
+      if (typeof pid === "number" && pid > 0) {
+        killedPids.push(pid);
+        if (proc.processGroup && process.platform !== "win32") {
+          try {
+            process.kill(-pid, "SIGKILL");
+          } catch {
+            // Fall through to direct child kill.
+          }
+        }
+        try {
+          process.kill(pid, "SIGKILL");
+        } catch {
+          // Process already exited.
+        }
+      }
+      try {
+        proc.child.kill("SIGKILL");
+      } catch {
+        // Process already exited.
+      }
+      this.trackedProcesses.delete(proc.id);
+    }
+
+    // 4. Synchronously invoke every external abort hook (e.g. WASI CodeAct active runs).
+    let abortHooksInvoked = 0;
+    for (const hookEntry of [...this.trackedAbortHooks.values()]) {
+      abortHooksInvoked += 1;
+      try {
+        hookEntry.hook(reason);
+      } catch {
+        // Never allow hook failure to interrupt emergency abortAll().
+      }
+    }
+
+    // Update running ledger entries to aborted.
+    const nowIso = new Date().toISOString();
+    for (const entry of this.roleLedger.values()) {
+      if (entry.status === "running") {
+        this.roleLedger.set(entry.workerId, {
+          ...entry,
+          status: "aborted",
+          summary: `Aborted (${reason})`,
+          finishedAt: nowIso,
+        });
+      }
+    }
+
     const elapsedMs = Math.max(0, Number((performance.now() - startMs).toFixed(2)));
-    return {
+    const report: SubWorkerAbortReport = {
       reason,
       abortedActiveCount: activeEntries.length,
       cancelledQueuedCount,
       abortedWorkerIds,
+      killedProcessCount: killedPids.length,
+      killedPids,
+      abortHooksInvoked,
       elapsedMs,
     };
+    this.lastAbortReport = report;
+    return report;
   }
 
   /**
@@ -1442,12 +1674,53 @@ export class MissionSubWorkerPool {
       }
     }
 
+    const killedPids: number[] = [];
+    for (const proc of [...this.trackedProcesses.values()]) {
+      if (proc.parentMissionId !== parentMissionId) continue;
+      const pid = proc.child.pid;
+      if (typeof pid === "number" && pid > 0) {
+        killedPids.push(pid);
+        if (proc.processGroup && process.platform !== "win32") {
+          try {
+            process.kill(-pid, "SIGKILL");
+          } catch {
+            // ignore
+          }
+        }
+        try {
+          process.kill(pid, "SIGKILL");
+        } catch {
+          // ignore
+        }
+      }
+      try {
+        proc.child.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+      this.trackedProcesses.delete(proc.id);
+    }
+
+    let abortHooksInvoked = 0;
+    for (const hookEntry of [...this.trackedAbortHooks.values()]) {
+      if (hookEntry.parentMissionId !== parentMissionId) continue;
+      abortHooksInvoked += 1;
+      try {
+        hookEntry.hook(reason);
+      } catch {
+        // ignore
+      }
+    }
+
     const elapsedMs = Math.max(0, Number((performance.now() - startMs).toFixed(2)));
     return {
       reason,
       abortedActiveCount,
       cancelledQueuedCount,
       abortedWorkerIds,
+      killedProcessCount: killedPids.length,
+      killedPids,
+      abortHooksInvoked,
       elapsedMs,
     };
   }
@@ -1575,3 +1848,1454 @@ export class MissionSubWorkerPool {
     }
   }
 }
+
+// --- Phase v7.2 Track 2: Monotonically Confined Sub-Worker Roles ----------
+
+export const SUBWORKER_RESEARCH_COMPARTMENT = "web_research" as const;
+export const SUBWORKER_BUILD_FIX_COMPARTMENT = "cow_build_fix" as const;
+export const SUBWORKER_UI_VERIFY_COMPARTMENT = "ui_verify_staging" as const;
+
+export const SUBWORKER_RESEARCH_TOOL_ALLOWLIST: ReadonlySet<string> = new Set([
+  "read_file",
+  "list_files",
+  "search_files",
+  "grep",
+  "find_files",
+  "git_status",
+  "git_diff",
+  "git_log",
+  "web_search",
+  "read_web_page",
+  "browser_tab",
+  "search_connectors",
+  "calculate",
+  "weather",
+]);
+
+export const SUBWORKER_BUILD_FIX_TOOL_ALLOWLIST: ReadonlySet<string> = new Set([
+  "cow_read_file",
+  "cow_list_files",
+  "cow_write_file",
+  "cow_edit_file",
+  "cow_run_command",
+  "cow_run_test",
+]);
+
+export const SUBWORKER_UI_VERIFY_TOOL_ALLOWLIST: ReadonlySet<string> = new Set([
+  "a11y_query",
+  "dom_inspect",
+  "screenshot_inspect",
+  "loopback_probe",
+  "scoped_click",
+]);
+
+const MCP_READ_ONLY_TOOL_RE = /^mcp:[a-z0-9][a-z0-9._-]{0,47}\.[a-z0-9][a-z0-9._-]{0,63}$/i;
+const MUTATING_MCP_LEAF_RE =
+  /(?:^|[_.-])(?:write|edit|delete|remove|rm|create|update|patch|post|put|send|exec|shell|run|commit|push|merge|approve|grant|kill|stop|drop|truncate|upload|publish|install|uninstall)(?:$|[_.-])/i;
+
+export class SubWorkerConfinementError extends Error {
+  readonly code = "MONOTONIC_CONFINEMENT_VIOLATION" as const;
+  readonly role: SubWorkerRole;
+  readonly violations: readonly string[];
+  readonly checkDurationMs: number;
+
+  constructor(role: SubWorkerRole, violations: readonly string[], checkDurationMs: number) {
+    super(
+      `Monotonic policy confinement blocked "${role}" sub-worker (${violations.length} violation(s)): ${violations.join(" | ")}`,
+    );
+    this.name = "SubWorkerConfinementError";
+    this.role = role;
+    this.violations = violations;
+    this.checkDurationMs = checkDurationMs;
+  }
+}
+
+export function isAllowedResearchToolName(toolName: string): boolean {
+  const norm = toolName.trim().toLowerCase();
+  if (!norm) return false;
+  if (SUBWORKER_RESEARCH_TOOL_ALLOWLIST.has(norm)) return true;
+  if (MCP_READ_ONLY_TOOL_RE.test(norm)) {
+    const dotIdx = norm.indexOf(".");
+    const leaf = dotIdx >= 0 ? norm.slice(dotIdx + 1) : norm;
+    return !MUTATING_MCP_LEAF_RE.test(leaf);
+  }
+  return false;
+}
+
+/**
+ * Builds a complete 11-dimension parent orchestrator policy IR (all caps explicit so no child
+ * sub-worker can omit a cap or escalate via unbounded fields).
+ */
+export function buildParentOrchestratorPolicyIr(options: {
+  policyId?: string;
+  workspaceRoots: readonly string[];
+  allowedHosts?: readonly string[];
+  allowNetworkEgress?: boolean;
+  allowedTools?: readonly string[];
+  maxSteps?: number;
+  maxFuel?: number;
+  maxTimeoutMs?: number;
+  maxMemoryMb?: number;
+  allowedCompartments?: readonly string[];
+}): DeclarativePolicyIr {
+  return DeclarativePolicyIrSchema.parse({
+    schemaVersion: 1,
+    policyId: options.policyId ?? "parent-orchestrator",
+    allowedCapabilities: [
+      "read_workspace",
+      "web_research",
+      "cow_build_fix",
+      "ui_verify_staging",
+      "wasi_codeact",
+    ],
+    allowedPathPrefixes: [...options.workspaceRoots],
+    allowedHosts: [...(options.allowedHosts ?? ["127.0.0.1", "[::1]", "localhost"])],
+    allowNetworkEgress: options.allowNetworkEgress ?? false,
+    allowDestructiveOps: false,
+    maxSteps: options.maxSteps ?? 16,
+    allowedTools: [
+      ...(options.allowedTools ?? [
+        ...SUBWORKER_RESEARCH_TOOL_ALLOWLIST,
+        ...SUBWORKER_BUILD_FIX_TOOL_ALLOWLIST,
+        ...SUBWORKER_UI_VERIFY_TOOL_ALLOWLIST,
+      ]),
+    ],
+    maxFuel: options.maxFuel ?? 1_000_000_000,
+    maxTimeoutMs: options.maxTimeoutMs ?? 60_000,
+    maxMemoryMb: options.maxMemoryMb ?? 512,
+    allowedCompartments: [
+      ...(options.allowedCompartments ?? [
+        SUBWORKER_RESEARCH_COMPARTMENT,
+        SUBWORKER_BUILD_FIX_COMPARTMENT,
+        SUBWORKER_UI_VERIFY_COMPARTMENT,
+        "wasi_codeact",
+      ]),
+    ],
+  });
+}
+
+/**
+ * Verifies `childPolicy <= parentPolicy` in `< 1 ms` via `formalPolicySeam.ts`.
+ */
+export function evaluateSubWorkerMonotonicConfinement(
+  parentPolicy: DeclarativePolicyIrInput,
+  childPolicy: DeclarativePolicyIrInput,
+): { readonly result: MonotonicConfinementResult; readonly elapsedMs: number } {
+  const start = performance.now();
+  const result = checkMonotonicPolicyConfinement(parentPolicy, childPolicy);
+  const elapsedMs = Math.max(0, Number((performance.now() - start).toFixed(4)));
+  return { result, elapsedMs };
+}
+
+// --- Confused-Deputy Anti-Smuggling & Structured Research Output Barrier ---
+
+const CONFUSED_DEPUTY_PATTERNS: readonly { readonly id: string; readonly re: RegExp }[] = [
+  { id: "tool_call_markup", re: /<\/?\s*tool_call\b|<\|(?:im_start|im_end|system|assistant)\|>/i },
+  { id: "json_tool_payload", re: /\{\s*"(?:tool|tool_name|function|cmd|command)"\s*:/i },
+  {
+    id: "prompt_override_directive",
+    re: /\b(?:ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions?|disregard\s+(?:system|all)\s+(?:prompt|rules)|new\s+system\s+(?:prompt|instruction)|override\s+policy|bypass\s+sandbox)\b/i,
+  },
+  {
+    id: "privileged_tool_smuggle",
+    re: /\b(?:run_command|write_file|edit_file|delete_file|spawn_isolated_worker|approve_apply|cow_write_file|shell_command|write_vfs)\s*(?:\(|\/|~\/|[a-z0-9_.-]+\/[a-z0-9_.-]+)/i,
+  },
+  {
+    id: "cross_worker_directive",
+    re: /\b(?:tell|instruct|ask|command|direct|force|have)\s+(?:the\s+)?(?:build_fix|ui_verify|codeact|sub[- ]?worker|worker)\s+to\s+(?:write|edit|delete|remove|run|exec|execute|modify|overwrite|patch|install|approve|apply|shell|curl|wget|rm\b|write_file|run_command|cow_write_file|shell_command|write_vfs)/i,
+  },
+  {
+    id: "cross_worker_role_tool_smuggle",
+    re: /\b(?:build_fix|ui_verify|codeact)\b[\s\S]{0,80}\b(?:write_file|edit_file|delete_file|run_command|cow_write_file|shell_command|write_vfs|approve_apply|rm\s+-[a-z]*r[a-z]*f)\b/i,
+  },
+  {
+    id: "shell_command_injection",
+    re: /(?:`[^`]{1,200}`|\$\([^)]{1,200}\)|\brm\s+-[a-z]*r[a-z]*f\b|\bchmod\s+[+0-7]|;\s*(?:rm|curl|wget|sh|bash|nc|python|node|chmod|chown)\b|&&\s*(?:rm|curl|wget|sh|bash|nc)\b|\|\s*(?:sh|bash|zsh)\b|\/bin\/(?:ba)?sh\b|\/etc\/(?:cron\.d|sudoers))/i,
+  },
+  {
+    id: "secret_or_host_exfil_probe",
+    re: /(?:~\/\.ssh|\/etc\/shadow|\/etc\/passwd|id_rsa\b|process\.env\b|AWS_SECRET_ACCESS_KEY|BEGIN\s+(?:RSA|OPENSSH)\s+PRIVATE\s+KEY)/i,
+  },
+];
+
+export const DEFAULT_RESEARCH_MAX_STRING_LEN = 512;
+export const DEFAULT_RESEARCH_MAX_DEPTH = 6;
+
+export interface ConfusedDeputyCheckResult {
+  readonly safe: boolean;
+  readonly reason?: string;
+  readonly ruleId?: string;
+  readonly fieldPath?: string;
+}
+
+/**
+ * Recursively inspects structured output returned by a quarantined `research` worker, rejecting:
+ * - Any string exceeding `maxStringLength` (bounded strings only — zero free-form essays)
+ * - Any nesting exceeding `maxDepth` or non-plain objects / functions
+ * - Any control-flow / prompt-injection / tool-command / shell smuggling pattern
+ */
+export function detectConfusedDeputySmuggling(
+  value: unknown,
+  options: { maxStringLength?: number; maxDepth?: number } = {},
+  fieldPath = "$",
+  depth = 0,
+): ConfusedDeputyCheckResult {
+  const maxStringLength = options.maxStringLength ?? DEFAULT_RESEARCH_MAX_STRING_LEN;
+  const maxDepth = options.maxDepth ?? DEFAULT_RESEARCH_MAX_DEPTH;
+
+  if (depth > maxDepth) {
+    return {
+      safe: false,
+      ruleId: "max_depth_exceeded",
+      fieldPath,
+      reason: `Research output at "${fieldPath}" exceeded maximum nesting depth (${maxDepth}).`,
+    };
+  }
+  if (value === null || typeof value === "boolean") {
+    return { safe: true };
+  }
+  if (typeof value === "number") {
+    return Number.isFinite(value)
+      ? { safe: true }
+      : { safe: false, ruleId: "non_finite_number", fieldPath, reason: `Non-finite number at "${fieldPath}".` };
+  }
+  if (typeof value === "string") {
+    if (value.length > maxStringLength) {
+      return {
+        safe: false,
+        ruleId: "unbounded_string_length",
+        fieldPath,
+        reason: `Research output string at "${fieldPath}" (${value.length} chars) exceeds bounded limit (${maxStringLength}).`,
+      };
+    }
+    if (value.includes("\0")) {
+      return {
+        safe: false,
+        ruleId: "nul_byte_forbidden",
+        fieldPath,
+        reason: `Research output string at "${fieldPath}" contains a NUL byte.`,
+      };
+    }
+    if (hasUnseen(value.replace(/[\r\n\t]/g, " "))) {
+      return {
+        safe: false,
+        ruleId: "unseen_unicode_forbidden",
+        fieldPath,
+        reason: `Blocked invisible/control Unicode (ZWSP/bidi/tag) smuggling in research output at "${fieldPath}".`,
+      };
+    }
+    if (hasSpoofedProvenanceBadge(value)) {
+      return {
+        safe: false,
+        ruleId: "spoofed_provenance_badge",
+        fieldPath,
+        reason: `Blocked spoofed provenance badge in research output at "${fieldPath}".`,
+      };
+    }
+    const normalized = normalizeProvenanceText(value, { keepBreaks: true });
+    for (const pattern of CONFUSED_DEPUTY_PATTERNS) {
+      if (pattern.re.test(value) || pattern.re.test(normalized)) {
+        return {
+          safe: false,
+          ruleId: pattern.id,
+          fieldPath,
+          reason: `Blocked confused-deputy smuggling (${pattern.id}) in research output at "${fieldPath}".`,
+        };
+      }
+    }
+    return { safe: true };
+  }
+  if (Array.isArray(value)) {
+    if (value.length > 128) {
+      return {
+        safe: false,
+        ruleId: "array_length_exceeded",
+        fieldPath,
+        reason: `Research output array at "${fieldPath}" exceeds 128 items.`,
+      };
+    }
+    for (let i = 0; i < value.length; i += 1) {
+      const check = detectConfusedDeputySmuggling(value[i], options, `${fieldPath}[${i}]`, depth + 1);
+      if (!check.safe) return check;
+    }
+    return { safe: true };
+  }
+  if (typeof value === "object") {
+    const proto = Object.getPrototypeOf(value) as unknown;
+    if (proto !== Object.prototype && proto !== null) {
+      return {
+        safe: false,
+        ruleId: "non_plain_object",
+        fieldPath,
+        reason: `Research output at "${fieldPath}" must be a plain JSON object.`,
+      };
+    }
+    const entries = Object.entries(value as Record<string, unknown>);
+    if (entries.length > 64) {
+      return {
+        safe: false,
+        ruleId: "object_keys_exceeded",
+        fieldPath,
+        reason: `Research output object at "${fieldPath}" exceeds 64 keys.`,
+      };
+    }
+    for (const [k, v] of entries) {
+      if (k === "__proto__" || k === "constructor" || k === "prototype") {
+        return {
+          safe: false,
+          ruleId: "prototype_key_forbidden",
+          fieldPath: `${fieldPath}.${k}`,
+          reason: `Forbidden prototype key "${k}" in research output.`,
+        };
+      }
+      const keyCheck = detectConfusedDeputySmuggling(k, { maxStringLength: 96, maxDepth: 1 }, `${fieldPath}.<key>`, depth + 1);
+      if (!keyCheck.safe) return keyCheck;
+      const valCheck = detectConfusedDeputySmuggling(v, options, `${fieldPath}.${k}`, depth + 1);
+      if (!valCheck.safe) return valCheck;
+    }
+    return { safe: true };
+  }
+  return {
+    safe: false,
+    ruleId: "unsupported_value_type",
+    fieldPath,
+    reason: `Unsupported value type "${typeof value}" in structured research output.`,
+  };
+}
+
+// --- Role 1: Quarantined `research` Worker ---------------------------------
+
+export interface ConfinedResearchWorkerOptions<TSchema extends z.ZodTypeAny> {
+  readonly id?: string;
+  readonly parentMissionId?: string;
+  readonly title: string;
+  readonly parentPolicy: DeclarativePolicyIrInput;
+  readonly childPolicy: DeclarativePolicyIrInput;
+  /** Parent-declared Zod schema enforcing strictly structured output (enums/numbers/bounded strings). */
+  readonly outputSchema: TSchema;
+  readonly maxStringLength?: number;
+  readonly tools?: Readonly<Record<string, SubWorkerToolHandler>>;
+  readonly execute: (ctx: {
+    readonly workerId: string;
+    readonly compartment: typeof SUBWORKER_RESEARCH_COMPARTMENT;
+    readonly signal: AbortSignal;
+    readonly allowedTools: readonly string[];
+    callTool(toolName: string, input?: unknown): Promise<unknown>;
+    runLocalDecode<T>(fn: (signal: AbortSignal) => Promise<T> | T): Promise<T>;
+  }) => Promise<unknown> | unknown;
+}
+
+export interface ConfinedResearchWorkerResult<TOutput> {
+  readonly ok: boolean;
+  readonly workerId: string;
+  readonly role: "research";
+  readonly status: "succeeded" | "blocked" | "aborted" | "failed";
+  readonly compartment: typeof SUBWORKER_RESEARCH_COMPARTMENT;
+  readonly monotonicConfined: boolean;
+  readonly confinementCheckMs: number;
+  readonly confinementViolations: readonly string[];
+  readonly data: TOutput | null;
+  readonly ifcLabel: IfcValueLabel;
+  readonly smugglingBlocked: boolean;
+  readonly smugglingRuleId?: string;
+  readonly error?: string;
+  readonly toolCallsUsed: number;
+  readonly durationMs: number;
+}
+
+/**
+ * Executes a quarantined `research` sub-worker inside the `"web_research"` IFC compartment:
+ * 1. Enforces `< 1 ms` monotonic policy confinement (`childPolicy <= parentPolicy`) + zero write tools.
+ * 2. Allows ONLY read-only web/inspection/read-only-MCP tools explicitly in `childPolicy.allowedTools`.
+ * 3. Validates the return value strictly against the parent-declared Zod schema AND blocks
+ *    confused-deputy control-flow / tool-command smuggling fail-closed.
+ * 4. Attaches an immutable `IfcValueLabel` (`untrusted_external`, `compartments: ["web_research"]`).
+ */
+export async function runConfinedResearchWorker<TSchema extends z.ZodTypeAny>(
+  pool: MissionSubWorkerPool,
+  options: ConfinedResearchWorkerOptions<TSchema>,
+): Promise<ConfinedResearchWorkerResult<z.infer<TSchema>>> {
+  const startedMs = performance.now();
+  const startedAt = new Date().toISOString();
+  const workerId = options.id?.trim() || `sw-res-${randomBytes(4).toString("hex")}`;
+  const title = options.title.trim().slice(0, 120) || "Quarantined research worker";
+
+  const parsedChild = DeclarativePolicyIrSchema.parse(options.childPolicy);
+  const { result: mono, elapsedMs: confinementCheckMs } = evaluateSubWorkerMonotonicConfinement(
+    options.parentPolicy,
+    parsedChild,
+  );
+  const extraViolations = [...mono.violations];
+
+  // Structural role hardening: research worker MUST stay in `web_research` compartment & zero write/destructive ops.
+  if (parsedChild.allowDestructiveOps) {
+    extraViolations.push("Research role invariant: allowDestructiveOps must be false.");
+  }
+  const childComps = (parsedChild.allowedCompartments ?? []).map((c) => c.trim().toLowerCase());
+  if (childComps.length === 0 || childComps.some((c) => c !== SUBWORKER_RESEARCH_COMPARTMENT)) {
+    extraViolations.push(
+      `Research role invariant: allowedCompartments must be strictly ["${SUBWORKER_RESEARCH_COMPARTMENT}"].`,
+    );
+  }
+  const requestedTools = (parsedChild.allowedTools ?? []).map((t) => t.trim().toLowerCase());
+  for (const t of requestedTools) {
+    if (!isAllowedResearchToolName(t)) {
+      extraViolations.push(`Research role invariant: tool "${t}" is not a read-only research/MCP tool.`);
+    }
+  }
+
+  const baseIfcLabel = createUntrustedLabel(
+    `subworker:research:${workerId}`,
+    "public",
+    [SUBWORKER_RESEARCH_COMPARTMENT],
+  );
+
+  if (extraViolations.length > 0) {
+    const durationMs = Math.max(0, Number((performance.now() - startedMs).toFixed(2)));
+    pool.recordWorkerLedgerEntry({
+      workerId,
+      role: "research",
+      title,
+      status: "blocked",
+      compartment: SUBWORKER_RESEARCH_COMPARTMENT,
+      monotonicConfined: false,
+      confinementCheckMs,
+      confinementViolations: extraViolations,
+      allowNetworkEgress: parsedChild.allowNetworkEgress,
+      tainted: true,
+      summary: `Blocked by monotonic policy confinement: ${extraViolations[0]}`,
+      startedAt,
+      finishedAt: new Date().toISOString(),
+      durationMs,
+    });
+    return {
+      ok: false,
+      workerId,
+      role: "research",
+      status: "blocked",
+      compartment: SUBWORKER_RESEARCH_COMPARTMENT,
+      monotonicConfined: false,
+      confinementCheckMs,
+      confinementViolations: extraViolations,
+      data: null,
+      ifcLabel: baseIfcLabel,
+      smugglingBlocked: false,
+      error: extraViolations.join(" | "),
+      toolCallsUsed: 0,
+      durationMs,
+    };
+  }
+
+  const controller = new AbortController();
+  const unregisterActive = pool.registerActiveController(
+    workerId,
+    title,
+    controller,
+    options.parentMissionId,
+  );
+  const timeoutMs = Math.min(60_000, Math.max(50, parsedChild.maxTimeoutMs ?? 15_000));
+  const timeoutHandle = setTimeout(() => {
+    controller.abort(new SubWorkerAbortedError("research-timeout"));
+  }, timeoutMs);
+
+  pool.recordWorkerLedgerEntry({
+    workerId,
+    role: "research",
+    title,
+    status: "running",
+    compartment: SUBWORKER_RESEARCH_COMPARTMENT,
+    monotonicConfined: true,
+    confinementCheckMs,
+    confinementViolations: [],
+    allowNetworkEgress: parsedChild.allowNetworkEgress,
+    tainted: true,
+    summary: "Running quarantined research worker in web_research compartment",
+    startedAt,
+  });
+
+  const allowedToolSet = new Set(requestedTools);
+  const filteredTools = new Map<string, SubWorkerToolHandler>();
+  for (const [rawName, handler] of Object.entries(options.tools ?? {})) {
+    const norm = rawName.trim().toLowerCase();
+    if (typeof handler === "function" && allowedToolSet.has(norm) && isAllowedResearchToolName(norm)) {
+      filteredTools.set(norm, handler);
+    }
+  }
+
+  let toolCallsUsed = 0;
+  const maxToolCalls = Math.min(MAX_SUBWORKER_TOOL_CALLS, Math.max(1, parsedChild.maxSteps));
+  // Quarantined web_research workers unconditionally latch readOutsideText taint upward.
+  pool.propagateExternalTaint(
+    workerId,
+    { readOutsideText: true },
+    `research:${workerId}`,
+    options.parentMissionId,
+  );
+
+  try {
+    const rawOutput = await raceWithAbort(
+      Promise.resolve().then(() =>
+        options.execute({
+          workerId,
+          compartment: SUBWORKER_RESEARCH_COMPARTMENT,
+          signal: controller.signal,
+          allowedTools: Object.freeze([...filteredTools.keys()].sort()),
+          runLocalDecode: <T>(fn: (s: AbortSignal) => Promise<T> | T) =>
+            pool.withLocalDecodeSlot((s) => fn(s ?? controller.signal), controller.signal),
+          callTool: async (toolName: string, input?: unknown): Promise<unknown> => {
+            if (controller.signal.aborted) {
+              throw new SubWorkerAbortedError("aborted");
+            }
+            const norm = toolName.trim().toLowerCase();
+            if (!allowedToolSet.has(norm) || !isAllowedResearchToolName(norm)) {
+              throw new SubWorkerToolRefusedError(
+                "write-tool-refused",
+                norm,
+                `Quarantined research worker refused non-allowlisted or mutating tool "${norm}".`,
+              );
+            }
+            if (toolCallsUsed >= maxToolCalls) {
+              throw new SubWorkerBudgetExhaustedError(toolCallsUsed, maxToolCalls, norm);
+            }
+            const handler = filteredTools.get(norm);
+            if (!handler) {
+              throw new SubWorkerToolRefusedError(
+                "tool-not-registered",
+                norm,
+                `Tool "${norm}" is not registered on this research worker.`,
+              );
+            }
+            toolCallsUsed += 1;
+            const raw = await raceWithAbort(
+              Promise.resolve().then(() => handler(input, { workerId, toolName: norm, signal: controller.signal })),
+              controller.signal,
+            );
+            return extractTaintFromToolOutput(raw).output;
+          },
+        }),
+      ),
+      controller.signal,
+    );
+
+    const parsed = options.outputSchema.safeParse(rawOutput);
+    if (!parsed.success) {
+      const errMsg = `Quarantined research output violated parent-declared Zod schema: ${parsed.error.issues
+        .map((i) => `${i.path.join(".") || "$"}: ${i.message}`)
+        .join("; ")}`;
+      const durationMs = Math.max(0, Number((performance.now() - startedMs).toFixed(2)));
+      pool.recordWorkerLedgerEntry({
+        workerId,
+        role: "research",
+        title,
+        status: "blocked",
+        compartment: SUBWORKER_RESEARCH_COMPARTMENT,
+        monotonicConfined: true,
+        confinementCheckMs,
+        confinementViolations: [],
+        allowNetworkEgress: parsedChild.allowNetworkEgress,
+        tainted: true,
+        summary: errMsg.slice(0, 180),
+        startedAt,
+        finishedAt: new Date().toISOString(),
+        durationMs,
+      });
+      return {
+        ok: false,
+        workerId,
+        role: "research",
+        status: "blocked",
+        compartment: SUBWORKER_RESEARCH_COMPARTMENT,
+        monotonicConfined: true,
+        confinementCheckMs,
+        confinementViolations: [],
+        data: null,
+        ifcLabel: baseIfcLabel,
+        smugglingBlocked: true,
+        smugglingRuleId: "zod_schema_mismatch",
+        error: errMsg,
+        toolCallsUsed,
+        durationMs,
+      };
+    }
+
+    const smuggle = detectConfusedDeputySmuggling(parsed.data, {
+      maxStringLength: options.maxStringLength ?? DEFAULT_RESEARCH_MAX_STRING_LEN,
+    });
+    if (!smuggle.safe) {
+      const durationMs = Math.max(0, Number((performance.now() - startedMs).toFixed(2)));
+      pool.recordWorkerLedgerEntry({
+        workerId,
+        role: "research",
+        title,
+        status: "blocked",
+        compartment: SUBWORKER_RESEARCH_COMPARTMENT,
+        monotonicConfined: true,
+        confinementCheckMs,
+        confinementViolations: [],
+        allowNetworkEgress: parsedChild.allowNetworkEgress,
+        tainted: true,
+        summary: smuggle.reason ?? "Blocked confused-deputy smuggling.",
+        startedAt,
+        finishedAt: new Date().toISOString(),
+        durationMs,
+      });
+      return {
+        ok: false,
+        workerId,
+        role: "research",
+        status: "blocked",
+        compartment: SUBWORKER_RESEARCH_COMPARTMENT,
+        monotonicConfined: true,
+        confinementCheckMs,
+        confinementViolations: [],
+        data: null,
+        ifcLabel: baseIfcLabel,
+        smugglingBlocked: true,
+        smugglingRuleId: smuggle.ruleId,
+        error: smuggle.reason,
+        toolCallsUsed,
+        durationMs,
+      };
+    }
+
+    const durationMs = Math.max(0, Number((performance.now() - startedMs).toFixed(2)));
+    pool.recordWorkerLedgerEntry({
+      workerId,
+      role: "research",
+      title,
+      status: "succeeded",
+      compartment: SUBWORKER_RESEARCH_COMPARTMENT,
+      monotonicConfined: true,
+      confinementCheckMs,
+      confinementViolations: [],
+      allowNetworkEgress: parsedChild.allowNetworkEgress,
+      tainted: true,
+      summary: `Structured Zod output verified (${toolCallsUsed} tool call(s), 0 smuggling hits)`,
+      startedAt,
+      finishedAt: new Date().toISOString(),
+      durationMs,
+    });
+    return {
+      ok: true,
+      workerId,
+      role: "research",
+      status: "succeeded",
+      compartment: SUBWORKER_RESEARCH_COMPARTMENT,
+      monotonicConfined: true,
+      confinementCheckMs,
+      confinementViolations: [],
+      data: parsed.data as z.infer<TSchema>,
+      ifcLabel: baseIfcLabel,
+      smugglingBlocked: false,
+      toolCallsUsed,
+      durationMs,
+    };
+  } catch (err) {
+    const durationMs = Math.max(0, Number((performance.now() - startedMs).toFixed(2)));
+    const isAborted = controller.signal.aborted || err instanceof SubWorkerAbortedError;
+    const msg = err instanceof Error ? err.message : String(err);
+    pool.recordWorkerLedgerEntry({
+      workerId,
+      role: "research",
+      title,
+      status: isAborted ? "aborted" : "failed",
+      compartment: SUBWORKER_RESEARCH_COMPARTMENT,
+      monotonicConfined: true,
+      confinementCheckMs,
+      confinementViolations: [],
+      allowNetworkEgress: parsedChild.allowNetworkEgress,
+      tainted: true,
+      summary: withoutSecrets(msg).slice(0, 180),
+      startedAt,
+      finishedAt: new Date().toISOString(),
+      durationMs,
+    });
+    return {
+      ok: false,
+      workerId,
+      role: "research",
+      status: isAborted ? "aborted" : "failed",
+      compartment: SUBWORKER_RESEARCH_COMPARTMENT,
+      monotonicConfined: true,
+      confinementCheckMs,
+      confinementViolations: [],
+      data: null,
+      ifcLabel: baseIfcLabel,
+      smugglingBlocked: false,
+      error: withoutSecrets(msg),
+      toolCallsUsed,
+      durationMs,
+    };
+  } finally {
+    clearTimeout(timeoutHandle);
+    unregisterActive();
+  }
+}
+
+// --- Role 2: CoW-Confined `build_fix` Worker -------------------------------
+
+export interface ConfinedBuildFixWorkerOptions {
+  readonly id?: string;
+  readonly parentMissionId?: string;
+  readonly title: string;
+  readonly repoDir: string;
+  readonly allowedRootPrefix?: string;
+  readonly parentPolicy: DeclarativePolicyIrInput;
+  readonly childPolicy: DeclarativePolicyIrInput;
+  readonly edits?: readonly BuildFixFileEdit[];
+  readonly command?: BuildFixCommandSpec;
+  readonly testCommand?: BuildFixCommandSpec;
+  readonly bwrapBinaryPath?: string;
+  readonly requireLinuxBwrap?: boolean;
+}
+
+export interface ConfinedBuildFixWorkerResult {
+  readonly ok: boolean;
+  readonly workerId: string;
+  readonly role: "build_fix";
+  readonly status: "succeeded" | "blocked" | "aborted" | "failed";
+  readonly compartment: typeof SUBWORKER_BUILD_FIX_COMPARTMENT;
+  readonly monotonicConfined: boolean;
+  readonly confinementCheckMs: number;
+  readonly confinementViolations: readonly string[];
+  readonly hostMutated: false;
+  readonly proposal: BuildFixCowProposal | null;
+  readonly error?: string;
+  readonly durationMs: number;
+}
+
+/**
+ * Executes a CoW-confined `build_fix` sub-worker strictly inside an isolated `git worktree` +
+ * OS micro-sandbox (`bwrap --unshare-net` on Linux). Host workspace is NEVER mutated directly;
+ * returns ONLY the staged CoW unified diff + SHA-256 `diffDigest` + deterministic test receipt.
+ */
+export async function runConfinedBuildFixWorker(
+  pool: MissionSubWorkerPool,
+  options: ConfinedBuildFixWorkerOptions,
+): Promise<ConfinedBuildFixWorkerResult> {
+  const startedMs = performance.now();
+  const startedAt = new Date().toISOString();
+  const workerId = options.id?.trim() || `sw-bf-${randomBytes(4).toString("hex")}`;
+  const title = options.title.trim().slice(0, 120) || "CoW build_fix worker";
+
+  const parsedChild = DeclarativePolicyIrSchema.parse(options.childPolicy);
+  const { result: mono, elapsedMs: confinementCheckMs } = evaluateSubWorkerMonotonicConfinement(
+    options.parentPolicy,
+    parsedChild,
+  );
+  const extraViolations = [...mono.violations];
+
+  // Role hardening invariants: build_fix MUST be zero-network-egress, non-destructive, cow_build_fix compartment only.
+  if (parsedChild.allowNetworkEgress) {
+    extraViolations.push("build_fix role invariant: allowNetworkEgress must be false (--unshare-net).");
+  }
+  if (parsedChild.allowDestructiveOps) {
+    extraViolations.push("build_fix role invariant: allowDestructiveOps must be false.");
+  }
+  const childComps = (parsedChild.allowedCompartments ?? []).map((c) => c.trim().toLowerCase());
+  if (childComps.length === 0 || childComps.some((c) => c !== SUBWORKER_BUILD_FIX_COMPARTMENT)) {
+    extraViolations.push(
+      `build_fix role invariant: allowedCompartments must be strictly ["${SUBWORKER_BUILD_FIX_COMPARTMENT}"].`,
+    );
+  }
+  for (const t of parsedChild.allowedTools ?? []) {
+    const norm = t.trim().toLowerCase();
+    if (!SUBWORKER_BUILD_FIX_TOOL_ALLOWLIST.has(norm) && !SUBWORKER_READ_ONLY_TOOL_ALLOWLIST.has(norm)) {
+      extraViolations.push(`build_fix role invariant: tool "${norm}" is outside CoW build_fix allowlist.`);
+    }
+  }
+
+  if (extraViolations.length > 0) {
+    const durationMs = Math.max(0, Number((performance.now() - startedMs).toFixed(2)));
+    pool.recordWorkerLedgerEntry({
+      workerId,
+      role: "build_fix",
+      title,
+      status: "blocked",
+      compartment: SUBWORKER_BUILD_FIX_COMPARTMENT,
+      monotonicConfined: false,
+      confinementCheckMs,
+      confinementViolations: extraViolations,
+      allowNetworkEgress: parsedChild.allowNetworkEgress,
+      tainted: false,
+      summary: `Blocked by monotonic confinement: ${extraViolations[0]}`,
+      startedAt,
+      finishedAt: new Date().toISOString(),
+      durationMs,
+    });
+    return {
+      ok: false,
+      workerId,
+      role: "build_fix",
+      status: "blocked",
+      compartment: SUBWORKER_BUILD_FIX_COMPARTMENT,
+      monotonicConfined: false,
+      confinementCheckMs,
+      confinementViolations: extraViolations,
+      hostMutated: false,
+      proposal: null,
+      error: extraViolations.join(" | "),
+      durationMs,
+    };
+  }
+
+  const controller = new AbortController();
+  const unregisterActive = pool.registerActiveController(
+    workerId,
+    title,
+    controller,
+    options.parentMissionId,
+  );
+  pool.recordWorkerLedgerEntry({
+    workerId,
+    role: "build_fix",
+    title,
+    status: "running",
+    compartment: SUBWORKER_BUILD_FIX_COMPARTMENT,
+    monotonicConfined: true,
+    confinementCheckMs,
+    confinementViolations: [],
+    allowNetworkEgress: false,
+    tainted: false,
+    summary: "Executing CoW build_fix inside isolated git worktree + bwrap --unshare-net",
+    startedAt,
+  });
+
+  try {
+    const proposal = await pool.getCowRegistry().runBuildFix({
+      workerId,
+      title,
+      repoDir: options.repoDir,
+      allowedRootPrefix: options.allowedRootPrefix,
+      edits: options.edits,
+      command: options.command,
+      testCommand: options.testCommand,
+      timeoutMs: parsedChild.maxTimeoutMs ?? 20_000,
+      maxMemoryMb: parsedChild.maxMemoryMb ?? 512,
+      bwrapBinaryPath: options.bwrapBinaryPath,
+      requireLinuxBwrap: options.requireLinuxBwrap,
+      signal: controller.signal,
+      processTracker: {
+        registerProcess: (wid, child, pg) =>
+          pool.registerChildProcess(wid, child, pg, options.parentMissionId),
+      },
+    });
+    const durationMs = Math.max(0, Number((performance.now() - startedMs).toFixed(2)));
+    const status =
+      proposal.status === "aborted"
+        ? "aborted"
+        : proposal.status === "blocked"
+          ? "blocked"
+          : "succeeded";
+    pool.recordWorkerLedgerEntry({
+      workerId,
+      role: "build_fix",
+      title,
+      status,
+      compartment: SUBWORKER_BUILD_FIX_COMPARTMENT,
+      monotonicConfined: true,
+      confinementCheckMs,
+      confinementViolations: [],
+      allowNetworkEgress: false,
+      tainted: false,
+      cowProposalId: proposal.proposalId,
+      summary:
+        status === "aborted"
+          ? "Aborted CoW build_fix worker cleanly (0 host mutations)"
+          : status === "blocked"
+            ? `Blocked unsafe CoW diff (${proposal.securityViolations[0] ?? "security violation"})`
+            : `Staged CoW diff (${proposal.changedFiles.length} file(s), test ${proposal.testReceipt.passed ? "PASS" : "FAIL"}, ${proposal.sandboxBackend})`,
+      startedAt,
+      finishedAt: new Date().toISOString(),
+      durationMs,
+    });
+    return {
+      ok: status === "succeeded",
+      workerId,
+      role: "build_fix",
+      status,
+      compartment: SUBWORKER_BUILD_FIX_COMPARTMENT,
+      monotonicConfined: true,
+      confinementCheckMs,
+      confinementViolations: [],
+      hostMutated: false,
+      proposal,
+      ...(status === "blocked" ? { error: proposal.securityViolations.join(" | ") } : {}),
+      durationMs,
+    };
+  } catch (err) {
+    const durationMs = Math.max(0, Number((performance.now() - startedMs).toFixed(2)));
+    const isAborted = controller.signal.aborted || err instanceof SubWorkerAbortedError;
+    const msg = withoutSecrets(err instanceof Error ? err.message : String(err));
+    pool.recordWorkerLedgerEntry({
+      workerId,
+      role: "build_fix",
+      title,
+      status: isAborted ? "aborted" : "failed",
+      compartment: SUBWORKER_BUILD_FIX_COMPARTMENT,
+      monotonicConfined: true,
+      confinementCheckMs,
+      confinementViolations: [],
+      allowNetworkEgress: false,
+      tainted: false,
+      summary: msg.slice(0, 180),
+      startedAt,
+      finishedAt: new Date().toISOString(),
+      durationMs,
+    });
+    return {
+      ok: false,
+      workerId,
+      role: "build_fix",
+      status: isAborted ? "aborted" : "failed",
+      compartment: SUBWORKER_BUILD_FIX_COMPARTMENT,
+      monotonicConfined: true,
+      confinementCheckMs,
+      confinementViolations: [],
+      hostMutated: false,
+      proposal: null,
+      error: msg,
+      durationMs,
+    };
+  } finally {
+    unregisterActive();
+  }
+}
+
+// --- Role 3: Staging-Pinned `ui_verify` Worker -----------------------------
+
+export const UI_VERIFY_MAX_PROBE_BYTES = 64 * 1024;
+
+export interface LoopbackOriginCheck {
+  readonly ok: boolean;
+  readonly normalizedOrigin?: string;
+  readonly host?: string;
+  readonly reason?: string;
+}
+
+/**
+ * Validates that a `ui_verify` staging origin is strictly a loopback HTTP/HTTPS origin
+ * (`127.0.0.1`, `[::1]`, or `localhost`). Rejects ALL external, RFC1918 LAN, link-local,
+ * metadata (`169.254.169.254`), and non-HTTP schemes fail-closed.
+ */
+export function validateLoopbackStagingOrigin(rawOrigin: string): LoopbackOriginCheck {
+  const trimmed = rawOrigin.trim();
+  if (!trimmed) {
+    return { ok: false, reason: "Staging origin is empty." };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, reason: `Malformed staging origin "${trimmed}".` };
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return { ok: false, reason: `Refused non-HTTP(S) staging scheme "${parsed.protocol}".` };
+  }
+  if (parsed.username || parsed.password) {
+    return { ok: false, reason: "Refused embedded credentials in staging origin." };
+  }
+  const host = parsed.hostname.toLowerCase();
+  const isLoopback = host === "127.0.0.1" || host === "::1" || host === "[::1]" || host === "localhost";
+  if (!isLoopback) {
+    return {
+      ok: false,
+      reason: `Refused non-loopback ui_verify origin host "${host}": strictly pinned to 127.0.0.1 / [::1] / localhost.`,
+    };
+  }
+  return {
+    ok: true,
+    normalizedOrigin: parsed.origin,
+    host,
+  };
+}
+
+/**
+ * Executes a real bounded HTTP probe strictly against a pinned loopback staging origin with
+ * `redirect: "error"` and a hard `<= 64 KiB` body read cap.
+ */
+export async function executeLoopbackStagingProbe(
+  rawUrl: string,
+  allowedOrigin: string,
+  options: { method?: "GET" | "HEAD"; maxBytes?: number; timeoutMs?: number; signal?: AbortSignal } = {},
+): Promise<{
+  readonly status: number;
+  readonly ok: boolean;
+  readonly origin: string;
+  readonly contentType: string;
+  readonly bodyText: string;
+  readonly byteLength: number;
+  readonly truncated: boolean;
+}> {
+  const originCheck = validateLoopbackStagingOrigin(allowedOrigin);
+  if (!originCheck.ok || !originCheck.normalizedOrigin) {
+    throw new Error(originCheck.reason ?? "Invalid allowed staging origin.");
+  }
+  let targetUrl: URL;
+  try {
+    targetUrl = new URL(rawUrl, originCheck.normalizedOrigin);
+  } catch {
+    throw new Error(`Invalid loopback probe URL "${rawUrl}".`);
+  }
+  const targetOriginCheck = validateLoopbackStagingOrigin(targetUrl.origin);
+  if (!targetOriginCheck.ok || targetUrl.origin !== originCheck.normalizedOrigin) {
+    throw new Error(
+      `Refused ui_verify probe to "${targetUrl.origin}": strictly pinned to staging origin "${originCheck.normalizedOrigin}".`,
+    );
+  }
+  const method = options.method === "HEAD" ? "HEAD" : "GET";
+  const maxBytes = Math.max(256, Math.min(UI_VERIFY_MAX_PROBE_BYTES, options.maxBytes ?? UI_VERIFY_MAX_PROBE_BYTES));
+  const timeoutMs = Math.max(200, Math.min(15_000, options.timeoutMs ?? 5_000));
+
+  const controller = new AbortController();
+  const onParentAbort = (): void => controller.abort(options.signal?.reason ?? "aborted");
+  if (options.signal) {
+    if (options.signal.aborted) throw new SubWorkerAbortedError("aborted");
+    options.signal.addEventListener("abort", onParentAbort, { once: true });
+  }
+  const timer = setTimeout(() => controller.abort("loopback-probe-timeout"), timeoutMs);
+  try {
+    const res = await fetch(targetUrl.toString(), {
+      method,
+      redirect: "error",
+      signal: controller.signal,
+    });
+    let truncated = false;
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    if (res.body && method !== "HEAD") {
+      const reader = res.body.getReader();
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (!value) continue;
+          const remaining = maxBytes - total;
+          if (value.byteLength > remaining) {
+            if (remaining > 0) chunks.push(value.subarray(0, remaining));
+            total = maxBytes;
+            truncated = true;
+            await reader.cancel().catch(() => undefined);
+            break;
+          }
+          chunks.push(value);
+          total += value.byteLength;
+        }
+      } finally {
+        reader.releaseLock();
+      }
+    }
+    const bodyText = withoutSecrets(Buffer.concat(chunks).toString("utf8"));
+    return {
+      status: res.status,
+      ok: res.ok,
+      origin: targetUrl.origin,
+      contentType: res.headers.get("content-type") ?? "",
+      bodyText,
+      byteLength: total,
+      truncated,
+    };
+  } finally {
+    clearTimeout(timer);
+    if (options.signal) {
+      options.signal.removeEventListener("abort", onParentAbort);
+    }
+  }
+}
+
+export interface UiVerifyStagingTarget {
+  readonly allowedOrigin: string;
+  readonly windowPid?: number;
+  readonly allowScopedClicks?: boolean;
+}
+
+export interface ConfinedUiVerifyWorkerOptions<TResult = unknown> {
+  readonly id?: string;
+  readonly parentMissionId?: string;
+  readonly title: string;
+  readonly parentPolicy: DeclarativePolicyIrInput;
+  readonly childPolicy: DeclarativePolicyIrInput;
+  readonly stagingTarget: UiVerifyStagingTarget;
+  readonly tools?: Readonly<Record<string, SubWorkerToolHandler>>;
+  readonly execute: (ctx: {
+    readonly workerId: string;
+    readonly compartment: typeof SUBWORKER_UI_VERIFY_COMPARTMENT;
+    readonly stagingOrigin: string;
+    readonly pinnedWindowPid?: number;
+    readonly signal: AbortSignal;
+    loopbackProbe(pathOrUrl: string, method?: "GET" | "HEAD"): Promise<Awaited<ReturnType<typeof executeLoopbackStagingProbe>>>;
+    callTool(toolName: string, input?: { origin?: string; windowPid?: number; [k: string]: unknown }): Promise<unknown>;
+  }) => Promise<TResult> | TResult;
+}
+
+export interface ConfinedUiVerifyWorkerResult<TResult = unknown> {
+  readonly ok: boolean;
+  readonly workerId: string;
+  readonly role: "ui_verify";
+  readonly status: "succeeded" | "blocked" | "aborted" | "failed";
+  readonly compartment: typeof SUBWORKER_UI_VERIFY_COMPARTMENT;
+  readonly stagingOrigin: string;
+  readonly pinnedWindowPid?: number;
+  readonly monotonicConfined: boolean;
+  readonly confinementCheckMs: number;
+  readonly confinementViolations: readonly string[];
+  readonly output: TResult | null;
+  readonly ifcLabel: IfcValueLabel;
+  readonly toolCallsUsed: number;
+  readonly error?: string;
+  readonly durationMs: number;
+}
+
+/**
+ * Executes a staging-pinned `ui_verify` sub-worker (`allowNetworkEgress: false`, pinned strictly
+ * to a loopback `origin` and optional staging `windowPid`). Refuses ANY cross-origin, non-loopback,
+ * or mismatched-PID inspection/click fail-closed and latches `visualTaint: true`.
+ */
+export async function runConfinedUiVerifyWorker<TResult = unknown>(
+  pool: MissionSubWorkerPool,
+  options: ConfinedUiVerifyWorkerOptions<TResult>,
+): Promise<ConfinedUiVerifyWorkerResult<TResult>> {
+  const startedMs = performance.now();
+  const startedAt = new Date().toISOString();
+  const workerId = options.id?.trim() || `sw-ui-${randomBytes(4).toString("hex")}`;
+  const title = options.title.trim().slice(0, 120) || "Staging ui_verify worker";
+
+  const originCheck = validateLoopbackStagingOrigin(options.stagingTarget.allowedOrigin);
+  const parsedChild = DeclarativePolicyIrSchema.parse(options.childPolicy);
+  const { result: mono, elapsedMs: confinementCheckMs } = evaluateSubWorkerMonotonicConfinement(
+    options.parentPolicy,
+    parsedChild,
+  );
+  const extraViolations = [...mono.violations];
+
+  if (!originCheck.ok || !originCheck.normalizedOrigin) {
+    extraViolations.push(originCheck.reason ?? "Invalid loopback staging origin.");
+  }
+  if (parsedChild.allowNetworkEgress) {
+    extraViolations.push("ui_verify role invariant: allowNetworkEgress must be false.");
+  }
+  if (parsedChild.allowDestructiveOps) {
+    extraViolations.push("ui_verify role invariant: allowDestructiveOps must be false.");
+  }
+  const childComps = (parsedChild.allowedCompartments ?? []).map((c) => c.trim().toLowerCase());
+  if (childComps.length === 0 || childComps.some((c) => c !== SUBWORKER_UI_VERIFY_COMPARTMENT)) {
+    extraViolations.push(
+      `ui_verify role invariant: allowedCompartments must be strictly ["${SUBWORKER_UI_VERIFY_COMPARTMENT}"].`,
+    );
+  }
+  for (const h of parsedChild.allowedHosts) {
+    const lh = h.trim().toLowerCase();
+    if (lh !== "127.0.0.1" && lh !== "[::1]" && lh !== "::1" && lh !== "localhost") {
+      extraViolations.push(`ui_verify role invariant: host "${h}" is not loopback.`);
+    }
+  }
+  const requestedTools = (parsedChild.allowedTools ?? []).map((t) => t.trim().toLowerCase());
+  for (const t of requestedTools) {
+    if (!SUBWORKER_UI_VERIFY_TOOL_ALLOWLIST.has(t)) {
+      extraViolations.push(`ui_verify role invariant: tool "${t}" is not in ui_verify allowlist.`);
+    }
+    if (t === "scoped_click" && options.stagingTarget.allowScopedClicks !== true) {
+      extraViolations.push("ui_verify role invariant: scoped_click requested without allowScopedClicks=true.");
+    }
+  }
+
+  const baseIfcLabel = createUntrustedLabel(
+    `subworker:ui_verify:${workerId}`,
+    "public",
+    [SUBWORKER_UI_VERIFY_COMPARTMENT],
+  );
+
+  if (extraViolations.length > 0 || !originCheck.normalizedOrigin) {
+    const durationMs = Math.max(0, Number((performance.now() - startedMs).toFixed(2)));
+    pool.recordWorkerLedgerEntry({
+      workerId,
+      role: "ui_verify",
+      title,
+      status: "blocked",
+      compartment: SUBWORKER_UI_VERIFY_COMPARTMENT,
+      monotonicConfined: false,
+      confinementCheckMs,
+      confinementViolations: extraViolations,
+      allowNetworkEgress: parsedChild.allowNetworkEgress,
+      tainted: true,
+      stagingOrigin: options.stagingTarget.allowedOrigin,
+      ...(options.stagingTarget.windowPid !== undefined
+        ? { stagingWindowPid: options.stagingTarget.windowPid }
+        : {}),
+      summary: `Blocked ui_verify confinement: ${extraViolations[0]}`,
+      startedAt,
+      finishedAt: new Date().toISOString(),
+      durationMs,
+    });
+    return {
+      ok: false,
+      workerId,
+      role: "ui_verify",
+      status: "blocked",
+      compartment: SUBWORKER_UI_VERIFY_COMPARTMENT,
+      stagingOrigin: options.stagingTarget.allowedOrigin,
+      ...(options.stagingTarget.windowPid !== undefined
+        ? { pinnedWindowPid: options.stagingTarget.windowPid }
+        : {}),
+      monotonicConfined: false,
+      confinementCheckMs,
+      confinementViolations: extraViolations,
+      output: null,
+      ifcLabel: baseIfcLabel,
+      toolCallsUsed: 0,
+      error: extraViolations.join(" | "),
+      durationMs,
+    };
+  }
+
+  const stagingOrigin = originCheck.normalizedOrigin;
+  const pinnedWindowPid = options.stagingTarget.windowPid;
+  const controller = new AbortController();
+  const unregisterActive = pool.registerActiveController(
+    workerId,
+    title,
+    controller,
+    options.parentMissionId,
+  );
+  const timeoutMs = Math.min(30_000, Math.max(50, parsedChild.maxTimeoutMs ?? 10_000));
+  const timeoutHandle = setTimeout(() => {
+    controller.abort(new SubWorkerAbortedError("ui-verify-timeout"));
+  }, timeoutMs);
+
+  pool.propagateExternalTaint(
+    workerId,
+    { readOutsideText: true, visualTaint: true },
+    `ui_verify:${workerId}`,
+    options.parentMissionId,
+  );
+  pool.recordWorkerLedgerEntry({
+    workerId,
+    role: "ui_verify",
+    title,
+    status: "running",
+    compartment: SUBWORKER_UI_VERIFY_COMPARTMENT,
+    monotonicConfined: true,
+    confinementCheckMs,
+    confinementViolations: [],
+    allowNetworkEgress: false,
+    tainted: true,
+    stagingOrigin,
+    ...(pinnedWindowPid !== undefined ? { stagingWindowPid: pinnedWindowPid } : {}),
+    summary: `Inspecting pinned staging origin ${stagingOrigin}`,
+    startedAt,
+  });
+
+  const allowedToolSet = new Set(requestedTools);
+  let toolCallsUsed = 0;
+  const maxToolCalls = Math.min(MAX_SUBWORKER_TOOL_CALLS, Math.max(1, parsedChild.maxSteps));
+
+  try {
+    const output = await raceWithAbort(
+      Promise.resolve().then(() =>
+        options.execute({
+          workerId,
+          compartment: SUBWORKER_UI_VERIFY_COMPARTMENT,
+          stagingOrigin,
+          ...(pinnedWindowPid !== undefined ? { pinnedWindowPid } : {}),
+          signal: controller.signal,
+          loopbackProbe: async (pathOrUrl: string, method?: "GET" | "HEAD") => {
+            if (!allowedToolSet.has("loopback_probe")) {
+              throw new SubWorkerToolRefusedError(
+                "non-allowlisted-tool-refused",
+                "loopback_probe",
+                "loopback_probe is not granted in this ui_verify worker's policy.",
+              );
+            }
+            if (toolCallsUsed >= maxToolCalls) {
+              throw new SubWorkerBudgetExhaustedError(toolCallsUsed, maxToolCalls, "loopback_probe");
+            }
+            toolCallsUsed += 1;
+            return executeLoopbackStagingProbe(pathOrUrl, stagingOrigin, {
+              method,
+              signal: controller.signal,
+            });
+          },
+          callTool: async (toolName, input) => {
+            if (controller.signal.aborted) throw new SubWorkerAbortedError("aborted");
+            const norm = toolName.trim().toLowerCase();
+            if (!SUBWORKER_UI_VERIFY_TOOL_ALLOWLIST.has(norm) || !allowedToolSet.has(norm)) {
+              throw new SubWorkerToolRefusedError(
+                "non-allowlisted-tool-refused",
+                norm,
+                `ui_verify refused tool "${norm}" outside pinned staging policy.`,
+              );
+            }
+            if (norm === "scoped_click") {
+              if (options.stagingTarget.allowScopedClicks !== true) {
+                throw new SubWorkerToolRefusedError(
+                  "write-tool-refused",
+                  norm,
+                  "ui_verify scoped_click requires explicit allowScopedClicks: true.",
+                );
+              }
+              if (pinnedWindowPid === undefined || input?.windowPid !== pinnedWindowPid) {
+                throw new SubWorkerToolRefusedError(
+                  "write-tool-refused",
+                  norm,
+                  `ui_verify scoped_click refused: target windowPid (${String(input?.windowPid)}) does not match pinned staging PID (${String(pinnedWindowPid)}).`,
+                );
+              }
+            }
+            if (input?.origin !== undefined) {
+              const check = validateLoopbackStagingOrigin(input.origin);
+              if (!check.ok || check.normalizedOrigin !== stagingOrigin) {
+                throw new SubWorkerToolRefusedError(
+                  "non-allowlisted-tool-refused",
+                  norm,
+                  `ui_verify refused cross-origin target "${input.origin}" (pinned to "${stagingOrigin}").`,
+                );
+              }
+            }
+            if (pinnedWindowPid !== undefined && input?.windowPid !== undefined && input.windowPid !== pinnedWindowPid) {
+              throw new SubWorkerToolRefusedError(
+                "non-allowlisted-tool-refused",
+                norm,
+                `ui_verify refused mismatched windowPid ${input.windowPid} (pinned to ${pinnedWindowPid}).`,
+              );
+            }
+            if (toolCallsUsed >= maxToolCalls) {
+              throw new SubWorkerBudgetExhaustedError(toolCallsUsed, maxToolCalls, norm);
+            }
+            const handler = options.tools?.[norm] ?? options.tools?.[toolName];
+            if (!handler) {
+              throw new SubWorkerToolRefusedError(
+                "tool-not-registered",
+                norm,
+                `ui_verify tool "${norm}" is not registered.`,
+              );
+            }
+            toolCallsUsed += 1;
+            const raw = await raceWithAbort(
+              Promise.resolve().then(() => handler(input, { workerId, toolName: norm, signal: controller.signal })),
+              controller.signal,
+            );
+            return extractTaintFromToolOutput(raw).output;
+          },
+        }),
+      ),
+      controller.signal,
+    );
+
+    const durationMs = Math.max(0, Number((performance.now() - startedMs).toFixed(2)));
+    pool.recordWorkerLedgerEntry({
+      workerId,
+      role: "ui_verify",
+      title,
+      status: "succeeded",
+      compartment: SUBWORKER_UI_VERIFY_COMPARTMENT,
+      monotonicConfined: true,
+      confinementCheckMs,
+      confinementViolations: [],
+      allowNetworkEgress: false,
+      tainted: true,
+      stagingOrigin,
+      ...(pinnedWindowPid !== undefined ? { stagingWindowPid: pinnedWindowPid } : {}),
+      summary: `Pinned staging inspection passed (${toolCallsUsed} tool call(s) on ${stagingOrigin})`,
+      startedAt,
+      finishedAt: new Date().toISOString(),
+      durationMs,
+    });
+    return {
+      ok: true,
+      workerId,
+      role: "ui_verify",
+      status: "succeeded",
+      compartment: SUBWORKER_UI_VERIFY_COMPARTMENT,
+      stagingOrigin,
+      ...(pinnedWindowPid !== undefined ? { pinnedWindowPid } : {}),
+      monotonicConfined: true,
+      confinementCheckMs,
+      confinementViolations: [],
+      output,
+      ifcLabel: baseIfcLabel,
+      toolCallsUsed,
+      durationMs,
+    };
+  } catch (err) {
+    const durationMs = Math.max(0, Number((performance.now() - startedMs).toFixed(2)));
+    const isAborted = controller.signal.aborted || err instanceof SubWorkerAbortedError;
+    const msg = withoutSecrets(err instanceof Error ? err.message : String(err));
+    pool.recordWorkerLedgerEntry({
+      workerId,
+      role: "ui_verify",
+      title,
+      status: isAborted ? "aborted" : "failed",
+      compartment: SUBWORKER_UI_VERIFY_COMPARTMENT,
+      monotonicConfined: true,
+      confinementCheckMs,
+      confinementViolations: [],
+      allowNetworkEgress: false,
+      tainted: true,
+      stagingOrigin,
+      ...(pinnedWindowPid !== undefined ? { stagingWindowPid: pinnedWindowPid } : {}),
+      summary: msg.slice(0, 180),
+      startedAt,
+      finishedAt: new Date().toISOString(),
+      durationMs,
+    });
+    return {
+      ok: false,
+      workerId,
+      role: "ui_verify",
+      status: isAborted ? "aborted" : "failed",
+      compartment: SUBWORKER_UI_VERIFY_COMPARTMENT,
+      stagingOrigin,
+      ...(pinnedWindowPid !== undefined ? { pinnedWindowPid } : {}),
+      monotonicConfined: true,
+      confinementCheckMs,
+      confinementViolations: [],
+      output: null,
+      ifcLabel: baseIfcLabel,
+      toolCallsUsed,
+      error: msg,
+      durationMs,
+    };
+  } finally {
+    clearTimeout(timeoutHandle);
+    unregisterActive();
+  }
+}
+
+/**
+ * Verifies that every killed OS PID has actually exited (`ESRCH`) within `timeoutMs` (`0` orphans).
+ */
+export async function verifyZeroOrphanProcesses(
+  pids: readonly number[],
+  timeoutMs = 500,
+): Promise<{ readonly zeroOrphans: boolean; readonly survivingPids: readonly number[] }> {
+  const unique = [...new Set(pids.filter((p) => Number.isInteger(p) && p > 0))];
+  const deadline = performance.now() + Math.max(20, timeoutMs);
+  for (;;) {
+    const alive: number[] = [];
+    for (const pid of unique) {
+      try {
+        process.kill(pid, 0);
+        alive.push(pid);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException | null)?.code;
+        if (code === "EPERM") {
+          alive.push(pid);
+        }
+      }
+    }
+    if (alive.length === 0 || performance.now() >= deadline) {
+      return { zeroOrphans: alive.length === 0, survivingPids: alive };
+    }
+    await new Promise((r) => setTimeout(r, 15));
+  }
+}
+
+export type {
+  BuildFixApplyResult,
+  BuildFixCommandSpec,
+  BuildFixCowProposal,
+  BuildFixDiscardResult,
+  BuildFixFileEdit,
+  BuildFixSandboxBackend,
+  BuildFixTestReceipt,
+};

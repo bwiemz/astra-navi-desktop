@@ -116,7 +116,7 @@ fn capabilities_json(wasmtime_version: Option<&str>, cpu_features: &str) -> Stri
         None => "null".to_string(),
     };
     format!(
-        "{{\"backend\":\"astra-wasm-host\",\"version\":{},\"protocol\":\"AWHF/1+ndjson\",\"guestProtocol\":\"astra-wasm-v1\",\"wasi02\":true,\"wasi03\":{},\"zeroDirPreopens\":true,\"dualMetering\":true,\"asyncYieldFuelPause\":true,\"maxConcurrentStreams\":{},\"maxStreamQueueItems\":{},\"aotCacheKey\":[\"wasmtimeVersion\",\"cpuFeatures\",\"entrySha256\"],\"rejectsExternalCwasm\":true,\"cpuFeatures\":{},\"wasmtimeVersion\":{}}}",
+        "{{\"backend\":\"astra-wasm-host\",\"version\":{},\"protocol\":\"AWHF/1+ndjson\",\"guestProtocol\":\"astra-wasm-v1\",\"wasi02\":true,\"wasi03\":{},\"codeAct\":true,\"codeActStubs\":[\"vfs.read\",\"vfs.search\",\"mcp.call\",\"a11y.query\",\"http.loopbackProbe\"],\"zeroDirPreopens\":true,\"dualMetering\":true,\"asyncYieldFuelPause\":true,\"maxConcurrentStreams\":{},\"maxStreamQueueItems\":{},\"aotCacheKey\":[\"wasmtimeVersion\",\"cpuFeatures\",\"entrySha256\"],\"rejectsExternalCwasm\":true,\"cpuFeatures\":{},\"wasmtimeVersion\":{}}}",
         json_escape(VERSION),
         wasi03,
         MAX_CONCURRENT_STREAMS,
@@ -381,6 +381,9 @@ fn run_serve_loop(
                 );
             }
             "exec" => {
+                handle_exec_command(Arc::clone(state), parsed);
+            }
+            "codeact_exec" => {
                 handle_exec_command(Arc::clone(state), parsed);
             }
             "host_reply" => {
@@ -1497,6 +1500,64 @@ mod tests {
         assert!(caps.contains("\"maxStreamQueueItems\":64"));
         assert!(caps.contains("\"zeroDirPreopens\":true"));
         assert!(caps.contains("\"rejectsExternalCwasm\":true"));
+        assert!(caps.contains("\"codeAct\":true"));
+        assert!(caps.contains("http.loopbackProbe"));
+    }
+
+    #[test]
+    fn test_live_codeact_wasi03_guest_executes_with_zero_preopens_and_fuel_cap() {
+        let home = env::var("HOME").unwrap_or_default();
+        let candidates = [
+            PathBuf::from(format!("{home}/.local/bin/wasmtime")),
+            PathBuf::from(format!("{home}/.wasmtime/bin/wasmtime")),
+            PathBuf::from("/usr/local/bin/wasmtime"),
+            PathBuf::from("/usr/bin/wasmtime"),
+        ];
+        let Some(wasmtime_bin) = candidates.into_iter().find(|p| p.is_file()) else {
+            return;
+        };
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let codeact_wasm = manifest_dir.join("codeact-guest/codeact_runtime.wasm");
+        if !codeact_wasm.is_file() {
+            return;
+        }
+        let limits = StoreLimits::clamp(&StoreLimitsRequest {
+            fuel: Some(50_000_000),
+            requested_memory_bytes: Some(16 * 1024 * 1024),
+            timeout_ms: Some(5_000),
+            ..StoreLimitsRequest::default()
+        })
+        .unwrap();
+        let args =
+            build_wasmtime_run_args(&codeact_wasm, &limits, WasiTarget::Wasi03, false, 0).unwrap();
+        assert!(!args.iter().any(|a| a.contains("--dir")));
+        assert!(args.iter().any(|a| a == "p3=y"));
+
+        let mut child = Command::new(&wasmtime_bin)
+            .env_clear()
+            .envs(build_scrubbed_child_env())
+            .args(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn wasmtime codeact guest");
+        {
+            let mut stdin = child.stdin.take().unwrap();
+            writeln!(
+                stdin,
+                "{{\"kind\":\"codeact_run\",\"script\":\"let acc = 0; for (let n of params.vals) {{ acc = acc + n; }} return acc;\",\"params\":{{\"vals\":[3,4,5]}}}}"
+            )
+            .unwrap();
+        }
+        let out = child.wait_with_output().expect("wait codeact guest");
+        assert!(
+            out.status.success(),
+            "codeact guest failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("\"result\":12"), "stdout={stdout}");
     }
 
     #[test]

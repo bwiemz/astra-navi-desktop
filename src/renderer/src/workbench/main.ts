@@ -11,6 +11,7 @@ import type { WebMcpInspectorSnapshot } from "../../../shared/v61IfcWebMcpIpc.ts
 import type { ProjectGraphWorkbenchSnapshot } from "../../../shared/v64ProjectGraphIpc.ts";
 import type { A2aFleetSnapshot } from "../../../shared/v64A2aFleetIpc.ts";
 import type { ToolCatalogSnapshotView } from "../../../shared/v70ToolCatalogIpc.ts";
+import type { SubWorkerCowSnapshot } from "../../../shared/v72SubWorkerCowIpc.ts";
 import { WORKBENCH_TABS, type WorkbenchBridge, type WorkbenchTab } from "../../../shared/workbench.ts";
 import { renderMemoryPanel } from "../mission-control/memory.ts";
 import { renderMissionsPanel } from "../mission-control/missions.ts";
@@ -28,6 +29,10 @@ import {
   renderWorkbenchToolCatalogPanel,
   type ToolCatalogUiState,
 } from "./toolCatalogPanel.ts";
+import {
+  renderWorkbenchSubWorkerCowDiffPanel,
+  type SubWorkerCowUiState,
+} from "./subWorkerCowDiff.ts";
 import { renderWorkbenchXrayPanel } from "./turnXray.ts";
 import { renderWorkbenchWave2Panel } from "./wave2Panel.ts";
 
@@ -59,6 +64,7 @@ const panelMap: Record<WorkbenchTab, HTMLElement> = {
   "project-graph": requireEl<HTMLElement>("panel-project-graph"),
   fleet: requireEl<HTMLElement>("panel-fleet"),
   "tool-catalog": requireEl<HTMLElement>("panel-tool-catalog"),
+  subworkers: requireEl<HTMLElement>("panel-subworkers"),
 };
 const navButtons = Array.from(document.querySelectorAll<HTMLButtonElement>(".wb-nav-btn"));
 
@@ -72,7 +78,11 @@ let lastWebMcp: WebMcpInspectorSnapshot | null = null;
 let lastProjectGraph: ProjectGraphWorkbenchSnapshot | null = null;
 let lastA2aFleet: A2aFleetSnapshot | null = null;
 let lastToolCatalog: ToolCatalogSnapshotView | null = null;
+let lastSubWorkerCow: SubWorkerCowSnapshot | null = null;
 const xrayState = { selectedTurnId: null as string | null };
+const subWorkerCowUiState: SubWorkerCowUiState = {
+  scriptDraft: 'let hits = await vfs.search({ query: "Astra" }); return { matchCount: len(hits.matches) };',
+};
 const toolCatalogUiState: ToolCatalogUiState = {
   query: "",
   category: "all",
@@ -119,6 +129,9 @@ function selectTab(next: WorkbenchTab): void {
   }
   if (next === "tool-catalog" && !lastToolCatalog) {
     void refreshToolCatalogOnly();
+  }
+  if (next === "subworkers" && !lastSubWorkerCow) {
+    void refreshSubWorkerCowOnly();
   }
 }
 
@@ -184,6 +197,26 @@ async function refreshToolCatalogOnly(): Promise<void> {
         setStatus,
         refresh: async () => {
           await refreshToolCatalogOnly();
+        },
+      },
+    );
+  } catch (error) {
+    setStatus(error instanceof Error ? error.message : String(error));
+  }
+}
+
+async function refreshSubWorkerCowOnly(): Promise<void> {
+  try {
+    lastSubWorkerCow = await window.workbench.subWorkerCow.getSnapshot();
+    renderWorkbenchSubWorkerCowDiffPanel(
+      panelMap.subworkers,
+      lastSubWorkerCow,
+      subWorkerCowUiState,
+      {
+        subWorkerCow: window.workbench.subWorkerCow,
+        setStatus,
+        refresh: async () => {
+          await refreshSubWorkerCowOnly();
         },
       },
     );
@@ -422,6 +455,20 @@ function renderAll(): void {
       },
     );
   }
+  if (lastSubWorkerCow) {
+    renderWorkbenchSubWorkerCowDiffPanel(
+      panelMap.subworkers,
+      lastSubWorkerCow,
+      subWorkerCowUiState,
+      {
+        subWorkerCow: window.workbench.subWorkerCow,
+        setStatus,
+        refresh: async () => {
+          await refreshSubWorkerCowOnly();
+        },
+      },
+    );
+  }
 }
 
 async function refresh(): Promise<void> {
@@ -437,6 +484,7 @@ async function refresh(): Promise<void> {
       projectGraphRes,
       fleetRes,
       toolCatalogRes,
+      subWorkerCowRes,
     ] = await Promise.allSettled([
       window.workbench.missionControl.getSnapshot(),
       window.workbench.studioTools.getPolicyComposerSnapshot(),
@@ -447,6 +495,7 @@ async function refresh(): Promise<void> {
       window.workbench.projectGraph.getSnapshot(projectGraphUiState.selectedProjectId || undefined),
       window.workbench.a2aFleet.getStatus(),
       window.workbench.toolCatalog.getSnapshot(),
+      window.workbench.subWorkerCow.getSnapshot(),
     ]);
     if (mcRes.status === "fulfilled") lastMc = mcRes.value as MissionControlM4Snapshot;
     if (policyRes.status === "fulfilled") lastPolicy = policyRes.value;
@@ -503,6 +552,21 @@ async function refresh(): Promise<void> {
         },
       );
     }
+    if (subWorkerCowRes.status === "fulfilled") {
+      lastSubWorkerCow = subWorkerCowRes.value;
+      renderWorkbenchSubWorkerCowDiffPanel(
+        panelMap.subworkers,
+        lastSubWorkerCow,
+        subWorkerCowUiState,
+        {
+          subWorkerCow: window.workbench.subWorkerCow,
+          setStatus,
+          refresh: async () => {
+            await refreshSubWorkerCowOnly();
+          },
+        },
+      );
+    }
     renderAll();
     const firstErr = [
       mcRes,
@@ -514,6 +578,7 @@ async function refresh(): Promise<void> {
       projectGraphRes,
       fleetRes,
       toolCatalogRes,
+      subWorkerCowRes,
     ].find((r): r is PromiseRejectedResult => r.status === "rejected");
     if (firstErr) {
       setStatus(

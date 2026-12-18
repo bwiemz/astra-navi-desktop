@@ -1,0 +1,188 @@
+/**
+ * Shared IPC & Workbench Bridge Contract for Phase v7.2 Track 2:
+ * Monotonically Confined Sub-Workers (`research` / CoW `build_fix` / staging `ui_verify`),
+ * Isolated CoW Diff Review & Owner Gate, and Sandboxed WASI-0.3 `CodeAct` Fuel/IFC Audit Log
+ * (`src/shared/v72SubWorkerCowIpc.ts`).
+ */
+
+export const SUBWORKER_COW_IPC_CHANNELS = {
+  snapshot: "subworker-cow:snapshot",
+  dispatch: "subworker-cow:dispatch",
+  approveApply: "subworker-cow:approve-apply",
+  discardWorktree: "subworker-cow:discard-worktree",
+  runCodeAct: "subworker-cow:run-codeact",
+  abortAll: "subworker-cow:abort-all",
+} as const;
+
+export type SubWorkerCowRole = "research" | "build_fix" | "ui_verify";
+
+export interface SubWorkerLedgerView {
+  readonly workerId: string;
+  readonly role: SubWorkerCowRole;
+  readonly title: string;
+  readonly status: "running" | "succeeded" | "blocked" | "aborted" | "failed";
+  readonly compartment: string;
+  readonly monotonicConfined: boolean;
+  readonly confinementCheckMs: number;
+  readonly confinementViolations: readonly string[];
+  readonly allowNetworkEgress: boolean;
+  readonly tainted: boolean;
+  readonly cowProposalId?: string;
+  readonly stagingOrigin?: string;
+  readonly stagingWindowPid?: number;
+  readonly summary: string;
+  readonly startedAt: string;
+  readonly finishedAt?: string;
+  readonly durationMs?: number;
+}
+
+export interface BuildFixTestReceiptView {
+  readonly command: string;
+  readonly args: readonly string[];
+  readonly exitCode: number | null;
+  readonly signal: string | null;
+  readonly passed: boolean;
+  readonly timedOut: boolean;
+  readonly aborted: boolean;
+  readonly durationMs: number;
+  readonly stdoutSha256: string;
+  readonly stderrSha256: string;
+  readonly stdoutExcerpt: string;
+  readonly stderrExcerpt: string;
+  readonly sandboxBackend: string;
+  readonly networkDisabled: true;
+  readonly completedAt: string;
+}
+
+export interface BuildFixProposalView {
+  readonly proposalId: string;
+  readonly workerId: string;
+  readonly title: string;
+  readonly repoRoot: string;
+  readonly baseCommit: string;
+  readonly sandboxBackend: string;
+  readonly changedFiles: readonly string[];
+  readonly unifiedDiff: string;
+  readonly diffDigest: string;
+  readonly truncated: boolean;
+  readonly securityViolations?: readonly string[];
+  readonly testReceipt: BuildFixTestReceiptView;
+  readonly hostMutated: false;
+  readonly status: "pending_review" | "applied" | "discarded" | "aborted" | "blocked";
+  readonly createdAt: string;
+  readonly appliedAt?: string;
+  readonly discardedAt?: string;
+}
+
+export interface CodeActAuditEntryView {
+  readonly callId: number;
+  readonly stub: string;
+  readonly sinkClass: string;
+  readonly decision: "allowed" | "blocked";
+  readonly code: string;
+  readonly reason: string;
+  readonly integrity: string;
+  readonly confidentiality: string;
+  readonly sideEffectExecuted: boolean;
+  readonly durationMs: number;
+  readonly timestampMs: number;
+}
+
+export interface CodeActRunAuditView {
+  readonly runId: string;
+  readonly ok: boolean;
+  readonly status: string;
+  readonly reasonCode: string;
+  readonly error?: string;
+  readonly resultPreview: string;
+  readonly resultIntegrity: string;
+  readonly resultConfidentiality: string;
+  readonly wasmtimeVersion: string | null;
+  readonly executionMode: string;
+  readonly fuelBudget: number;
+  readonly memoryBytesCap: number;
+  readonly opsExecuted: number;
+  readonly hostcallsMade: number;
+  readonly ifcBlockedCount: number;
+  readonly auditLog: readonly CodeActAuditEntryView[];
+  readonly elapsedMs: number;
+  readonly startedAt: string;
+  readonly finishedAt: string;
+}
+
+export interface SubWorkerAbortTelemetryView {
+  readonly reason: string;
+  readonly abortedActiveCount: number;
+  readonly cancelledQueuedCount: number;
+  readonly killedProcessCount: number;
+  readonly abortHooksInvoked: number;
+  readonly elapsedMs: number;
+}
+
+export interface SubWorkerCowSnapshot {
+  readonly handsOff: boolean;
+  readonly vaultLocked: boolean;
+  readonly vramTier: string;
+  readonly maxLocalDecodeSlots: 1 | 2;
+  readonly decodeSerialized: boolean;
+  readonly constrainedVramMaxDecodeSlots: 1;
+  readonly activeWorkers: number;
+  readonly activeChildProcesses: number;
+  readonly pendingCowProposals: number;
+  readonly linuxBwrapAvailable: boolean;
+  readonly wasi03Available: boolean;
+  readonly wasmtimeVersion: string | null;
+  readonly workers: readonly SubWorkerLedgerView[];
+  readonly cowProposals: readonly BuildFixProposalView[];
+  readonly codeActRuns: readonly CodeActRunAuditView[];
+  readonly lastAbort: SubWorkerAbortTelemetryView | null;
+  readonly lastUpdatedAtMs: number;
+}
+
+export interface SubWorkerCowDispatchRequest {
+  readonly role: SubWorkerCowRole;
+  readonly title: string;
+  readonly repoDir?: string;
+  readonly edits?: readonly { readonly relativePath: string; readonly content: string }[];
+  readonly command?: { readonly command: string; readonly args?: readonly string[]; readonly timeoutMs?: number };
+  readonly testCommand?: { readonly command: string; readonly args?: readonly string[]; readonly timeoutMs?: number };
+  readonly stagingOrigin?: string;
+  readonly stagingWindowPid?: number;
+  readonly probePath?: string;
+  readonly researchQuery?: string;
+}
+
+export interface SubWorkerCowApproveApplyRequest {
+  readonly proposalId: string;
+  readonly expectedDiffDigest: string;
+  readonly ownerConfirmed: boolean;
+}
+
+export interface SubWorkerCowCodeActRequest {
+  readonly script: string;
+  readonly params?: Record<string, unknown>;
+  readonly workspaceDir?: string;
+  readonly fuelBudget?: number;
+  readonly memoryMb?: number;
+  readonly timeoutMs?: number;
+  readonly allowedLoopbackOrigins?: readonly string[];
+}
+
+export interface SubWorkerCowActionResult {
+  readonly ok: boolean;
+  readonly code: string;
+  readonly message: string;
+  readonly workerId?: string;
+  readonly proposalId?: string;
+  readonly runId?: string;
+  readonly abortReport?: SubWorkerAbortTelemetryView;
+}
+
+export interface SubWorkerCowWorkbenchBridge {
+  getSnapshot(): Promise<SubWorkerCowSnapshot>;
+  dispatch(request: SubWorkerCowDispatchRequest): Promise<SubWorkerCowActionResult>;
+  approveApply(request: SubWorkerCowApproveApplyRequest): Promise<SubWorkerCowActionResult>;
+  discardWorktree(proposalId: string): Promise<SubWorkerCowActionResult>;
+  runCodeAct(request: SubWorkerCowCodeActRequest): Promise<SubWorkerCowActionResult>;
+  abortAll(reason?: string): Promise<SubWorkerCowActionResult>;
+}
