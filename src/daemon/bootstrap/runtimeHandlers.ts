@@ -370,6 +370,8 @@ export function createDaemonRuntimeHandlers(
     getStationContinuityHub: () => daemon.getReach()?.station?.continuityHub ?? null,
     getCompiledSkills: () => daemon.getCompiledSkills(),
     getScreenTimeline: () => daemon.getScreenTimeline(),
+    getVisionSidecar: () => daemon.getVisionSidecar(),
+    getReach: () => daemon.getReach(),
   });
 
   const configRecovery = createConfigRecoveryHandlers({

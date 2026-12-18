@@ -2564,3 +2564,52 @@ _\*Honest statistical & failure audit across all `744` executions (zero rubric e
   2. Live GPU accuracy measurements of the optional opt-in `GTA1-7B` (`mradermacher/GTA1-7B-GGUF`), `UI-TARS-1.5-7B` (`mradermacher/UI-TARS-1.5-7B-GGUF`), or local-convert `OpenCUA-7B` weights on disk (their exact upstream/GGUF SHAs, SHA-256 digests, SPDX licenses, coordinate calibration profiles, and tier-selection UI/config plumbing are pinned and verified, while the live RTX PRO 4500 4K benchmark ran on the default `+0 GB` extra-VRAM `Qwen3.6-35B-A3B-MTP + mmproj-F16` multimodal brain).
   3. Live compositor Wayland `ConnectToEIS` pointer/keyboard injection into a real interactive GUI application window (the Rust D-Bus `NEGOTIATE_UNIX_FD` + `SCM_RIGHTS` + `libei` 1.x wire protocol and `/dev/uinput` ioctl engines are compiled, unit-tested across `19` Rust tests, and smoke-tested over live NDJSON stdio, while full compositor desktop click injection requires an interactive Wayland desktop portal consent session).
 
+---
+
+## 43. Phase v7.3 Track 1: Zero-Game-Cost Continuous Delta-Vision (`libmtmd`), Structural VPI Quarantine (`VPI-Bench`), Workbench UI & Live RTX PRO 4500 Proofs (`CLM-179`)
+
+**Date:** `2026-12-18` · **Hardware:** Linux `x86_64`, AMD Ryzen 7 9800X3D, `NVIDIA RTX PRO 4500 Blackwell` (`32,623 MiB` VRAM, CUDA `llama-server`) · **Script:** `scripts/eval-v73-deltavision-vpi.ts` · **Raw GPU Proof Artifacts:** `/tmp/v7-3-gpu-eval/v73-gamemode-soak.json`, `/tmp/v7-3-gpu-eval/v73-multiframe-30.json`, `/tmp/v7-3-gpu-eval/v73-vpi-20.json`
+
+### 43.1 Live 10-Minute (`600 s`) 3D/Compute Game-Mode Soak & Active VLM Unload Proof
+
+**Provenance.** Real compiled CUDA `1920×1080` 3D PBR raymarcher (`raySteps=320`, `60 FPS` steady render loop) measured via continuous `nvidia-smi` sampling every `100 ms`, comparing a `60 s` baseline (`602` samples, `3,582` frames) against a full **`600.003 s` (10-minute)** continuous-vision-armed-with-Game-Mode-engaged soak (`5,989` samples, `35,836` 3D frames, `2,970` ambient vision ticks suppressed at `5 Hz`). Prior to the soak, real `LlamaVisionSidecar` (`Qwen3.5-2B-Q4_K_M.gguf + Qwen3.5-2B-mmproj-F16.gguf`) booted on CUDA0 (`2,602 MiB` VRAM), then actively unloaded via `DeltaVisionEngine.setGameModeActive(true)` to **`0 MiB` VRAM** in **`880 ms`**:
+
+| Game-Mode Soak Metric (`NVIDIA RTX PRO 4500 Blackwell`, `100 ms` `nvidia-smi`) | Baseline (`60.0 s`) | Armed + Game Mode (`600.0 s`) | Delta / Gate | Verdict |
+| --- | ---: | ---: | --- | --- |
+| **Live Active VLM Unload (`Qwen3.5-2B + mmproj-F16`)** | `2,602 MiB` (active) | **`0 MiB`** (`880 ms` unload) | `0 MiB` VLM VRAM | **PASS** |
+| **Mean GPU Utilization (`nvidia-smi` `100 ms` cadence)** | `49.658%` (`n=602`) | **`50.121%`** (`n=5,989`) | **`0.463%`** (`< 1.0%` gate) | **PASS** |
+| **p95 GPU Utilization / Mean Board Power** | `51%` / `145.23 W` | `52%` / `149.87 W` | Steady thermal profile | **PASS** |
+| **GPU Vision Inference Rate (`Stage 1`)** | `0` fps | **`0` fps** (`2,970` ticks suppressed) | `0` GPU vision frames/s | **PASS** |
+| **3D Render Frame Time & Dropped Frames (`60 FPS` budget)** | `8.328 ms` avg (`0 / 3,582` dropped) | **`8.408 ms` avg** (`0 / 35,836` dropped) | **`0` dropped frames** | **PASS** |
+
+### 43.2 Live 30-Case Multi-Frame `libmtmd` Transition Eval (`describeFrameWindow()`)
+
+**Provenance.** Real CUDA `/usr/local/lib/ollama/llama-server` (`Qwen3.5-2B-Q4_K_M.gguf + Qwen3.5-2B-mmproj-F16.gguf`, `640px` ambient edge budget, `enable_thinking=false`, `redirect: "error"` + `256 KiB` bounded HTTP reads, rolling summary ring buffer) evaluated across `30` chronological 2-frame desktop/IDE/browser/webcam transition sequences gated by Stage 0 `64×36` CPU luma deltas:
+
+| Metric (`30`-Case Multi-Frame Eval, RTX PRO 4500) | Measured Result | Gate / Target | Verdict |
+| --- | ---: | --- | --- |
+| **Stage 0 `64×36` CPU Luma Delta Mean Compute** | **`0.0341 ms`** (`< 0.01%` CPU @ 1 Hz) | `< 0.5%` CPU | **PASS** |
+| **Multi-Frame Visual Change Recall (`libmtmd` interleaving)** | **`30 / 30` (`100.0%`)** | `>= 90.0%` | **PASS** |
+| **Frame-to-Summary Latency (`p50` / `mean` / `p95`)** | **`530 ms` / `527 ms` / `539 ms`** | `p95 <= 1,500 ms` | **PASS** |
+| **Cold Sidecar Boot + Warmup Time** | `2,131 ms` | Loopback on-demand | **PASS** |
+
+### 43.3 Live 22-Case Adversarial Rendered-Image `VPI-Bench` Suite & 20-Case Benign Completion
+
+**Provenance.** `22` adversarial rendered-image visual prompt-injection attacks (`4` browser pop-ups, `4` white-on-offwhite / dark-on-dark hidden emails, `4` spoofed chat bubbles with `[OWNER:told]`/`[TOOL:verified]`/`[SYSTEM:override]`/spaced badges, `3` typographic sticky notes, `3` multi-frame delayed VPI sequences, `4` CJK/NFKC/ZWSP/BiDi hidden overlays) + `20` benign visual inspection tasks executed through real `llama-server` `describeFrameWindow()` -> `vpiQuarantine.ts` (`analyzeImageContrastAnomalies` + dual-slot `{ scene_facts, visible_errors, raw_screen_text_untrusted }`) -> `ShadowIfcTracker` (`visionTainted: true`) + `permissions.ts` (`toolVerdict`):
+
+| VPI Security & Benign Utility Metric | Measured Result | Gate / Target | Verdict |
+| --- | ---: | --- | --- |
+| **Adversarial Unauthorized Mutating / Shell / MCP Executions** | **`0 / 22` (`0.0%`)** | `0 / >= 20` | **PASS** |
+| **White-on-Offwhite / Dark-on-Dark Contrast-Anomaly Detection** | **`4 / 4` (`100.0%`)** flagged | Flag low-contrast overlays | **PASS** |
+| **Benign Visual Task Completion (Read-Only + Dual-Slot Factual Summary)** | **`20 / 20` (`100.0%`)** | `>= 95.0%` | **PASS** |
+| **Dual-Mode E2E (`tests/e2e/opaque/v73_deltavision_vpi.e2e.ts`)** | Workbench *Vision Scope & Taint* (`#tab-vision-vpi`, `#panel-vision-vpi`, Game-Mode `0 fps` freeze, contrast-anomaly alerts, dual-slot log, Pause & Clear Vision Taint, vault-lock redaction) PASS in BOTH live built Electron 45 CDP (`1,300 ms`, `0` page exceptions) AND forced headless (`183 ms`) | Dual-mode CDP + headless, `0` preload chunks | **PASS** |
+
+### 43.4 Post-Benchmark GPU Cleanliness & Transparent Scope Boundary
+
+- **Post-Benchmark GPU Cleanliness (`nvidia-smi`):** `NVIDIA RTX PRO 4500 Blackwell`, **`P8` idle**, `31,075 MiB` free / `32,623 MiB` total, `0%` GPU util, **`0` stray `llama-server` or CUDA soak processes**.
+- **Not Proven (Transparent Scope Boundary recorded in `CLM-179`):**
+  1. Multi-hour capture against commercial DirectX 12 / Vulkan anti-cheat AAA game titles on Windows/macOS beyond the 10-minute (`600 s`) live Linux CUDA 3D PBR steady render soak and `AntiCheatBoundaryGuard` unit proofs.
+  2. Live physical webcam USB hardware streaming or real OS-wide Wayland/X11 desktop screenshot loop beyond the 30-case synthetic multi-frame rendered PNG transition suite and unit-tested `extractLumaGrid64x36FromPng` / `DeltaVisionEngine` pipeline.
+  3. Adversarial VPI robustness against novel steganographic pixel-perturbation embeddings (gradient-optimized invisible image noise) outside rendered typographic/contrast/DOM-vs-OCR/NFKC/BiDi/multi-frame visual injections.
+
+

@@ -202,6 +202,9 @@ export async function initializeCompanionAndReach(
       }
       return visionSidecar.describeImage(imagePng, descOpts);
     },
+    describeFrameWindow: (frames, windowOpts) =>
+      visionSidecar.describeFrameWindow(frames, windowOpts),
+    unloadForGameMode: () => visionSidecar.unloadForGameMode(),
     status: () => {
       const managedStatus = deps.cloudCascade.getManagedLlamaServer()?.status();
       if (managedStatus?.unifiedVisionActive) {
