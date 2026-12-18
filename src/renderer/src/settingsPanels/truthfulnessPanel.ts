@@ -19,7 +19,7 @@ export const TRUTHFULNESS_NODES: readonly PanelNode[] = [
         "p",
         { class: "note" },
         [
-          "Verifies completion claims locally with pinned nli-deberta-v3-xsmall-ONNX (Apache-2.0, O_NOFOLLOW + SHA-256), single-pass split-conformal abstention (α=0.05, ≤ 3% abstention inflation ceiling), non-receipt anti-sycophancy stance policy, and prefix GBNF mood-tag grammar.",
+          "Verifies completion claims locally with pinned nli-deberta-v3-xsmall-ONNX (Apache-2.0, symlink-safe openNoFollow + SHA-256), single-pass split-conformal abstention (α=0.05, ≤ 3% abstention inflation ceiling), non-receipt anti-sycophancy stance policy, and prefix GBNF mood-tag grammar.",
         ],
       ],
       [

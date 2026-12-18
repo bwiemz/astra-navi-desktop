@@ -15,7 +15,7 @@ import type { OnnxSpanVerifierAdapter } from "./runtimeTruth.ts";
  * zero `@huggingface/transformers` import -> keeps total RAM `< 150 MB` and CPU p95 `<= 25 ms`):
  * - Pinned commit `e8b96a58cbfed9e8d43932208db32a2a74a98e51` (`Apache-2.0` upstream base
  *   `cross-encoder/nli-deberta-v3-xsmall`).
- * - Exact `openNoFollow` (`O_NOFOLLOW`) symlink rejection + regular-file `fstat` + constant-time
+ * - Exact `openNoFollow` symlink rejection + regular-file `fstat` + constant-time
  *   `timingSafeEqual` SHA-256 verification on the ONNX model (`90,681,655` B,
  *   `917be49acaa1b850ff0328437f0b29fdf901381295ec098962224ab50807593e`) and tokenizer/config files
  *   BEFORE loading into ONNX Runtime.
@@ -405,7 +405,7 @@ export class CompactUnigramTokenizer {
     } catch (error) {
       const code = (error as NodeJS.ErrnoException)?.code;
       if (code === "ELOOP") {
-        return { ok: false, reason: `Refused symlink when opening ${filePath} (O_NOFOLLOW).` };
+        return { ok: false, reason: `Refused symlink when opening ${filePath} (ELOOP).` };
       }
       return { ok: false, reason: `Cannot open pinned NLI tokenizer ${filePath} (${code ?? "io-error"}).` };
     }
@@ -871,7 +871,7 @@ function percentile(values: readonly number[], p: number): number | null {
 }
 
 /**
- * Reads a small pinned file with `O_NOFOLLOW` (`openNoFollow`), confirms regular-file `fstat`
+ * Reads a small pinned file via `openNoFollow`, confirms regular-file `fstat`
  * matching `expectedSize`, and verifies its SHA-256 digest in constant time (`timingSafeEqual`).
  */
 async function readAndVerifySmallPinnedFile(
@@ -885,7 +885,7 @@ async function readAndVerifySmallPinnedFile(
   } catch (error) {
     const code = (error as NodeJS.ErrnoException)?.code;
     if (code === "ELOOP") {
-      return { ok: false, reason: `Refused symlink when opening ${filePath} (O_NOFOLLOW).` };
+      return { ok: false, reason: `Refused symlink when opening ${filePath} (ELOOP).` };
     }
     return { ok: false, reason: `Cannot open pinned NLI file ${filePath} (${code ?? "io-error"}).` };
   }
@@ -927,7 +927,7 @@ async function readAndVerifySmallPinnedFile(
 }
 
 /**
- * Verifies the 90.7 MB ONNX weights file in a streaming pass via `O_NOFOLLOW` (`openNoFollow`) +
+ * Verifies the 90.7 MB ONNX weights file in a streaming pass via `openNoFollow` +
  * `timingSafeEqual` SHA-256 without buffering 90 MB into V8 heap RAM (keeping total RSS `< 150 MB`!).
  */
 async function streamVerifyPinnedOnnxFile(
@@ -941,7 +941,7 @@ async function streamVerifyPinnedOnnxFile(
   } catch (error) {
     const code = (error as NodeJS.ErrnoException)?.code;
     if (code === "ELOOP") {
-      return { ok: false, reason: `Refused symlink when opening ${filePath} (O_NOFOLLOW).` };
+      return { ok: false, reason: `Refused symlink when opening ${filePath} (ELOOP).` };
     }
     return { ok: false, reason: `Cannot open pinned NLI ONNX file ${filePath} (${code ?? "io-error"}).` };
   }
@@ -1015,7 +1015,7 @@ function parseLabelIndexMap(configJsonBytes: Buffer): LabelIndexMap {
   return DEFAULT_DEBERTA_V3_XSMALL_LABELS;
 }
 
-/** Verifies every pinned file of `nli-deberta-v3-xsmall-ONNX` on disk with `O_NOFOLLOW` + SHA-256. */
+/** Verifies every pinned file of `nli-deberta-v3-xsmall-ONNX` on disk with `openNoFollow` + SHA-256. */
 export async function verifyNliSpanVerifierFilesOnDisk(
   modelDir: string,
 ): Promise<

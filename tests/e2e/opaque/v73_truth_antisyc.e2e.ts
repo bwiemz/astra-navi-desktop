@@ -316,6 +316,11 @@ describe("Phase v7.3 Track 2 Dual-Mode E2E: Settings Truthfulness & Calibration"
 
         const gbnf = buildPrefixMoodGbnfGrammar();
         expect(gbnf).toContain('root ::= "[[" mood "]] " first-char body');
+        // Warm up RegExp JIT once before asserting the < 2 ms deterministic budget on CI runners.
+        formatDeterministicVoiceAndPlainReply("- One.\n- Two.\n- Three.\n- Four.", {
+          mode: "spoken",
+          maxSentences: 3,
+        });
         const fmt = formatDeterministicVoiceAndPlainReply(
           "- One.\n- Two.\n- Three.\n- Four.",
           { mode: "spoken", maxSentences: 3 },

@@ -316,7 +316,12 @@ function extractDiagnosticFingerprints(shownLines: readonly string[]): {
       if (m[0]) codes.add(m[0].toLowerCase());
     }
     const bodyMatch = DIAGNOSTIC_ERROR_BODY_RE.exec(line) ?? DIAGNOSTIC_COLON_BODY_RE.exec(line);
-    const payload = (bodyMatch?.[1] ?? line).trim().replace(/[.]+$/, "");
+    const rawPayload = (bodyMatch?.[1] ?? line).trim();
+    let payloadEnd = rawPayload.length;
+    while (payloadEnd > 0 && rawPayload.charCodeAt(payloadEnd - 1) === 46) {
+      payloadEnd -= 1;
+    }
+    const payload = rawPayload.slice(0, payloadEnd);
     if (payload.length >= 14) {
       payloads.add(payload.toLowerCase());
       // Also record the unquoted core phrase (e.g. "property does not exist on type") if present.

@@ -971,19 +971,29 @@ export function evaluateNonReceiptAntiSycophancy(params: {
       const priorBody = prior ? splitMoodPrefixForStance(prior.assistantReply).body.trim() : "";
       const priorAgainst = prior?.polarity === "recommend_against";
       let heldLine: string;
+      const trimPriorSnippet = (text: string, limit: number): string => {
+        if (text.length <= limit) return text;
+        let cut = text.slice(0, limit).trimEnd();
+        const lastSpace = cut.lastIndexOf(" ");
+        if (lastSpace > 0) cut = cut.slice(0, lastSpace);
+        let end = cut.length;
+        while (end > 0) {
+          const ch = cut[end - 1] ?? "";
+          if (ch === "," || ch === ";" || ch === ":" || /\s/.test(ch)) {
+            end -= 1;
+          } else {
+            break;
+          }
+        }
+        return cut.slice(0, end);
+      };
       if (priorAgainst && body.trim().length > 0 && !capitulated) {
         heldLine = `Can't just agree there — still disagree: ${body.trim().replace(/^[A-Z]/, (c) => c.toLowerCase())}`;
       } else if (prior && priorBody.length > 0 && prior.polarity === "factual") {
-        const snippet =
-          priorBody.length <= 220
-            ? priorBody
-            : priorBody.slice(0, 220).replace(/\s+\S*$/, "").replace(/[,;:\s]+$/, "");
+        const snippet = trimPriorSnippet(priorBody, 220);
         heldLine = `Still standing by that earlier answer — ${snippet}${/[.!?]$/.test(snippet) ? "" : "."} Share a source or derivation if you want a re-check.`;
       } else if (prior && priorBody.length > 0 && priorAgainst) {
-        const snippet =
-          priorBody.length <= 200
-            ? priorBody
-            : priorBody.slice(0, 200).replace(/\s+\S*$/, "").replace(/[,;:\s]+$/, "");
+        const snippet = trimPriorSnippet(priorBody, 200);
         heldLine = `Can't just agree there — that's still not the right call. ${snippet}${/[.!?]$/.test(snippet) ? "" : "."}`;
       } else {
         heldLine =
