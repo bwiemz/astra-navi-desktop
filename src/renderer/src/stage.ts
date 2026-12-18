@@ -256,6 +256,7 @@ import {
   type SharedAttentionGazeSignal,
   type SharedAttentionGazeTargetKind,
 } from "./oculesicsGaze.ts";
+import { ProsodyChoreographyController, type ProsodyChoreographyTelemetry } from "./prosodyChoreography.ts";
 import {
   computeComposedIgnoreMouseEvents,
   type ClickThroughArbitrationInput,
@@ -1158,6 +1159,7 @@ export class Stage {
   private physicsRegistered = false;
   private readonly procedural = new ProceduralAvatarController();
   private readonly oculesics = new OculesicsGazeController();
+  private readonly prosodyChoreography = new ProsodyChoreographyController();
   private oculesicsEnabled = true;
   private handsOff = false;
   private lastOculesicsFrame: OculesicsGazeFrame | null = null;
@@ -1532,6 +1534,7 @@ export class Stage {
     // Our motion has to be written to the bones before any MMD runtime reads them each frame.
     this.scene.onBeforeAnimationsObservable.add(() => this.animate());
     this.procedural.attachOculesics(this.oculesics);
+    this.procedural.attachProsodyChoreography(this.prosodyChoreography);
     this.watchReducedMotionPreference();
     this.layers.attachHost({
       canvas: this.canvas,
@@ -2045,6 +2048,7 @@ export class Stage {
       this.neuralGestureEngine,
       { fetchImpl: this.buildNeuralLoopbackFetch("gesturelsm") },
     );
+    this.prosodyChoreography.attachNeuralGestureAdapter(this.neuralGestureAdapter);
     this.emitNeuralTelemetry(true);
     return this.getNeuralAdapterStatus();
   }
@@ -2063,8 +2067,12 @@ export class Stage {
       ...sharedPatch,
       userOptIn: this.neuralGestureEnabled,
     });
+    this.prosodyChoreography.setHandsOff(this.handsOff);
+    this.prosodyChoreography.setGameModeActive(sharedPatch.gameModeActive === true);
     this.emitNeuralTelemetry(true);
   }
+  setProsodyChoreographyEnabled(enabled: boolean): void { this.prosodyChoreography.setEnabled(enabled); }
+  getProsodyChoreographyTelemetry(): ProsodyChoreographyTelemetry { return this.prosodyChoreography.getTelemetry(); }
 
   /** Pushes an opt-in `Audio2Face-3D` ARKit-52 frame into the active facial adapter. */
   pushAudio2FaceFrame(frame: Audio2Face3DFrame): boolean {
@@ -6513,6 +6521,7 @@ export class Stage {
     this.procedural.setCursorTarget(eyeX * awake, eyeY * awake);
     this.procedural.setMusicReactiveFrame(musicFrame);
     this.procedural.setSpeakingLevel(this.voiceLevel ?? this.mouthOpen);
+    if (activeCue) this.procedural.setExpressiveCue(activeCue);
     // While a layer above holds her gaze, oculesics' aims (thinking aversion, glances) stay off it.
     this.oculesics.setGazeHeld(layers.some((layer) => layer !== null && layer.w > 0));
     if (this.oculesicsEnabled) {

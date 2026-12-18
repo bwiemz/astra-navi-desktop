@@ -5434,11 +5434,12 @@ export class Station {
       });
     }
     if (!isRemoteContinuityEndpoint(rawEndpoint)) {
-      throw new Refusal(400, "endpoint must be phone, watch, or room_voice_pe.");
+      throw new Refusal(400, "endpoint must be phone, watch, room_voice_pe, or xr_hud.");
     }
     const active = field(body, "active") !== false;
     const unlocked = field(body, "unlocked");
     const wristOn = field(body, "wristOn");
+    const glassesWorn = field(body, "glassesWorn");
     const screenLocked = field(body, "screenLocked");
     const suspended = field(body, "suspended");
     const idleSeconds = field(body, "idleSeconds");
@@ -5452,6 +5453,7 @@ export class Station {
       deviceName: device.name,
       ...(typeof unlocked === "boolean" ? { unlocked } : {}),
       ...(typeof wristOn === "boolean" ? { wristOn } : {}),
+      ...(typeof glassesWorn === "boolean" ? { glassesWorn } : {}),
       ...(typeof screenLocked === "boolean" ? { screenLocked } : {}),
       ...(typeof suspended === "boolean" ? { suspended } : {}),
       ...(typeof idleSeconds === "number" ? { idleSeconds } : {}),
@@ -5511,11 +5513,18 @@ export class Station {
     }
     const rawAtt = field(body, "attestationType");
     const attestationType =
-      rawAtt === "biometric" || rawAtt === "watch_tap" || rawAtt === "pin" ? rawAtt : "biometric";
+      rawAtt === "biometric" || rawAtt === "watch_tap" || rawAtt === "pin" || rawAtt === "xr_tap"
+        ? rawAtt
+        : "biometric";
+    const rawEp = String(field(body, "endpoint") ?? "")
+      .trim()
+      .toLowerCase();
+    const byEndpoint = isRemoteContinuityEndpoint(rawEp) ? rawEp : undefined;
     const result = this.continuityHubInstance.mintApprovalChallenge({
       id,
       deviceId: device.id,
       attestationType,
+      ...(byEndpoint ? { byEndpoint } : {}),
     });
     if (!result.ok) {
       throw new Refusal(result.status, result.error, null, {

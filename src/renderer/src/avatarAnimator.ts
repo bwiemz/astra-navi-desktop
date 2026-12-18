@@ -30,6 +30,10 @@ import {
   type OculesicsGazeFrame,
   type SharedAttentionGazeSignal,
 } from "./oculesicsGaze.ts";
+import type {
+  ProsodyChoreographyController,
+  ProsodyChoreographyFrame,
+} from "./prosodyChoreography.ts";
 
 /**
  * Standalone Procedural Animation, Clip Crossfader & Damped-Spring Look-At Controller.
@@ -349,6 +353,8 @@ export interface AvatarFramePose {
   microBlendshapes: CompanionMicroBlendshapes;
   /** Optional 60 FPS Oculesics frame when an `OculesicsGazeController` is attached. */
   oculesics?: OculesicsGazeFrame;
+  /** Optional Phase v7.4 0-VRAM prosody-coupled VRM choreography frame. */
+  prosodyChoreography?: ProsodyChoreographyFrame;
   /** True when idle-settled with zero active motion (`recommendedRenderHz === 0`). */
   idleSettled?: boolean;
   /** Recommended render rate (`60` active, `0` when settled idle). */
@@ -445,6 +451,7 @@ export class ProceduralAvatarController {
   private touchExpr: { name: string; weight: number; remainingSec: number } | null = null;
   private musicFrame: MusicReactiveFrame | null = null;
   private oculesicsController: OculesicsGazeController | null = null;
+  private prosodyChoreographyController: ProsodyChoreographyController | null = null;
   private neuralFaceAdapter: Audio2Face3DAdapter | null = null;
   private neuralGestureAdapter: StreamingCoSpeechGestureAdapter | null = null;
   private readonly avSyncTracker = new AvSyncClockTracker();
@@ -597,6 +604,7 @@ export class ProceduralAvatarController {
   /** Honors `prefers-reduced-motion` by suppressing dynamic oscillation while preserving gentle static poses. */
   setReducedMotion(reduced: boolean): void {
     this.reducedMotion = reduced;
+    this.prosodyChoreographyController?.setReducedMotion(reduced);
   }
 
   /** Triggers a blink-coupled micro-saccade jump cleanly masked under eye closure. */
@@ -637,6 +645,17 @@ export class ProceduralAvatarController {
     }
   }
 
+  /** Attaches (or detaches) the Phase v7.4 0-VRAM `ProsodyChoreographyController`. */
+  attachProsodyChoreography(controller: ProsodyChoreographyController | null): void {
+    this.prosodyChoreographyController = controller;
+    if (controller) {
+      controller.setReducedMotion(this.reducedMotion);
+      if (this.neuralGestureAdapter) {
+        controller.attachNeuralGestureAdapter(this.neuralGestureAdapter);
+      }
+    }
+  }
+
   /** Convenience helper updating the attached `OculesicsGazeController` turn-taking state. */
   setOculesicsState(state: OculesicsConversationState): void {
     if (!this.oculesicsController) {
@@ -651,6 +670,7 @@ export class ProceduralAvatarController {
       this.oculesicsController = new OculesicsGazeController({ reducedMotion: this.reducedMotion });
     }
     this.oculesicsController.setSharedAttentionTarget(signal);
+    this.prosodyChoreographyController?.setSharedAttentionTarget(signal);
   }
 
   /** Attaches optional `Audio2Face-3D v2.3.1` adapter (0-VRAM heuristic default when unopted). */
@@ -677,6 +697,7 @@ export class ProceduralAvatarController {
   /** Attaches optional `DiffSHEG`/`GestureLSM` upper-body co-speech gesture adapter. */
   attachNeuralGestureAdapter(adapter: StreamingCoSpeechGestureAdapter | null): void {
     this.neuralGestureAdapter = adapter;
+    this.prosodyChoreographyController?.attachNeuralGestureAdapter(adapter);
   }
 
   /** Lazily configures the opt-in `DiffSHEG`/`GestureLSM` upper-body gesture adapter. */
@@ -695,6 +716,7 @@ export class ProceduralAvatarController {
       if (engine) this.neuralGestureAdapter.setEngine(engine);
       this.neuralGestureAdapter.updateEligibility(eligibility);
     }
+    this.prosodyChoreographyController?.attachNeuralGestureAdapter(this.neuralGestureAdapter);
     return this.neuralGestureAdapter;
   }
 
@@ -1028,8 +1050,23 @@ export class ProceduralAvatarController {
       }
     }
 
-    // Layer opt-in DiffSHEG/GestureLSM (or 0-VRAM heuristic) upper-body co-speech bone deltas
-    if (this.neuralGestureAdapter) {
+    // Layer Phase v7.4 0-VRAM prosody-coupled VRM choreography (or opt-in BYO neural seam)
+    let prosodyFrame: ProsodyChoreographyFrame | undefined;
+    if (this.prosodyChoreographyController) {
+      prosodyFrame = this.prosodyChoreographyController.step(dt, {
+        speakingLevel: this.speakingLevel,
+        emphasis: blendedCue.emphasis,
+        seatedBlend,
+        mood: this.companionState.mood,
+        ...(this.lastAudioClockMs !== null ? { audioClockMs: this.lastAudioClockMs } : {}),
+        sharedAttention: this.oculesicsController?.getActiveSharedAttentionTarget() ?? undefined,
+      });
+      for (const [bone, q] of Object.entries(prosodyFrame.boneRotations)) {
+        if (!q) continue;
+        const base = boneRotations[bone];
+        boneRotations[bone] = base ? mulQuat(base, q) : q;
+      }
+    } else if (this.neuralGestureAdapter) {
       const upperPose = this.neuralGestureAdapter.step(dt, {
         speakingLevel: this.speakingLevel,
         seatedBlend,
@@ -1043,7 +1080,11 @@ export class ProceduralAvatarController {
 
     const idleSettled =
       oculesicsFrame !== undefined
-        ? oculesicsFrame.idleSettled && !this.activeClip && !this.gestureKind && this.speakingLevel <= 0.01
+        ? oculesicsFrame.idleSettled &&
+          (prosodyFrame ? prosodyFrame.idleSettled : true) &&
+          !this.activeClip &&
+          !this.gestureKind &&
+          this.speakingLevel <= 0.01
         : undefined;
     const recommendedRenderHz: 0 | 60 | undefined =
       idleSettled !== undefined ? (idleSettled ? 0 : 60) : undefined;
@@ -1093,6 +1134,7 @@ export class ProceduralAvatarController {
       ),
       microBlendshapes: companionMod.microBlendshapes,
       ...(oculesicsFrame ? { oculesics: oculesicsFrame } : {}),
+      ...(prosodyFrame ? { prosodyChoreography: prosodyFrame } : {}),
       ...(idleSettled !== undefined ? { idleSettled } : {}),
       ...(recommendedRenderHz !== undefined ? { recommendedRenderHz } : {}),
       ...(this.lastAudioClockMs !== null ? { avSync: this.avSyncTracker.getTelemetry() } : {}),

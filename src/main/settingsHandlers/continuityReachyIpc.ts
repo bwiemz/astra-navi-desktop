@@ -247,7 +247,7 @@ export function registerContinuityReachyIpc(deps: ContinuityReachyIpcDeps): void
       if (!isContinuityEndpoint(req.endpoint)) {
         return {
           ok: false,
-          error: 'Endpoint must be "desktop", "phone", "watch", or "room_voice_pe".',
+          error: 'Endpoint must be "desktop", "phone", "watch", "room_voice_pe", or "xr_hud".',
           status: await readStatus(),
         };
       }
@@ -265,6 +265,7 @@ export function registerContinuityReachyIpc(deps: ContinuityReachyIpcDeps): void
           active: req.active !== false,
           ...(typeof req.unlocked === "boolean" ? { unlocked: req.unlocked } : {}),
           ...(typeof req.wristOn === "boolean" ? { wristOn: req.wristOn } : {}),
+          ...(typeof req.glassesWorn === "boolean" ? { glassesWorn: req.glassesWorn } : {}),
           ...(typeof req.screenLocked === "boolean" ? { screenLocked: req.screenLocked } : {}),
           ...(typeof req.suspended === "boolean" ? { suspended: req.suspended } : {}),
           ...(typeof req.idleSeconds === "number" ? { idleSeconds: req.idleSeconds } : {}),

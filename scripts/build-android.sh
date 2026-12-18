@@ -169,7 +169,7 @@ code="$(($(date +%s) / 60))"
   --version-code "${code}" --version-name "${name:-0.1.0}" \
   "${out}/res.zip"
 
-mapfile -t sources < <(find "${src}/java" "${out}/gen" -name '*.java')
+mapfile -t sources < <(find "${here}/station-client-core/src/main/java" "${src}/java" "${out}/gen" -name '*.java')
 javac --release 17 -Xlint:all -Werror -classpath "${platform}" -d "${out}/classes" "${sources[@]}"
 
 mapfile -t classes < <(find "${out}/classes" -name '*.class')

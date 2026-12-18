@@ -168,6 +168,7 @@ import type {
 import type { OnboardingShippingBridge } from "../shared/v61OnboardingShippingIpc.ts";
 import type { ComputeAudioBridge } from "../shared/v62ComputeAudioIpc.ts";
 import type { ContinuityReachyBridge } from "../shared/v63ContinuityReachyIpc.ts";
+import type { VrmXrContinuityBridge } from "../shared/v74VrmXrIpc.ts";
 import type {
   Dreaming3CompartmentsBridge,
   PluginsFormalVerificationBridge,
@@ -1360,6 +1361,24 @@ const bridge: SettingsBridge = {
     resolveConflict: (input) =>
       ipcRenderer.invoke("settings:memory-v7-conflict-resolve", input) as ReturnType<
         MemoryV7Bridge["resolveConflict"]
+      >,
+  },
+  vrmXrContinuity: {
+    status: () =>
+      ipcRenderer.invoke("settings:vrm-xr-status") as ReturnType<
+        VrmXrContinuityBridge["status"]
+      >,
+    configure: (req) =>
+      ipcRenderer.invoke("settings:vrm-xr-configure", req) as ReturnType<
+        VrmXrContinuityBridge["configure"]
+      >,
+    recordXrPresence: (req) =>
+      ipcRenderer.invoke("settings:vrm-xr-presence", req) as ReturnType<
+        VrmXrContinuityBridge["recordXrPresence"]
+      >,
+    testPcOnlyGuard: (req) =>
+      ipcRenderer.invoke("settings:vrm-xr-test-pconly", req ?? {}) as ReturnType<
+        VrmXrContinuityBridge["testPcOnlyGuard"]
       >,
   },
 };

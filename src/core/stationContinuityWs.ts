@@ -53,10 +53,51 @@ export const MAX_CONTINUITY_WS_FRAME_BYTES = 32_768;
 export const PC_ONLY_ACTION_REJECTED_CODE = "PC_ONLY_ACTION_REJECTED" as const;
 export const DESKTOP_ENDPOINT_LOCAL_ONLY_CODE = "DESKTOP_ENDPOINT_LOCAL_ONLY" as const;
 
+export const XR_HIGH_IMPACT_PC_ONLY_CATEGORIES = [
+  "shell",
+  "file_write",
+  "credential",
+  "payment",
+] as const;
+
+const XR_HIGH_IMPACT_SHELL_RE =
+  /(?:^|[\s_.:/\\-])(?:shell|bash|sh|zsh|fish|powershell(?:\.exe)?|pwsh|cmd(?:\.exe)?|run_command|exec|eval|spawn|terminal|sudo|doas|rm|rmdir|del|chmod|chown|mkfs|dd|kill|pkill|systemctl|docker|kubectl|ssh|scp|curl|wget)(?:$|[\s_.:/\\-])|[|`;>]|\$\(|&&/;
+const XR_HIGH_IMPACT_FILE_WRITE_RE =
+  /(?:^|[\s_.:/\\-])(?:write_file|writefile|write\s+file|edit_file|editfile|delete_file|deletefile|delete|file_write|file\s+write|save_file|savefile|save\s+file|create_file|createfile|overwrite|truncate|unlink|rmdir|patch_file|apply_patch|fs\.write|fs\.rm|fs\.unlink|tee|mv)(?:$|[\s_.:/\\-])|\bsed\s+-i\b/i;
+const XR_HIGH_IMPACT_CREDENTIAL_RE =
+  /(?:^|[\s_.:/\\-])(?:credentials?|passwords?|passwd|secrets?|api_?key|api\s+key|tokens?|ssh_?key|id_rsa|id_ed25519|keychain|vault|oauth|cookies?|private_?key|private\s+key|bearer|jwt|totp|mfa|2fa|seed\s+phrase|mnemonic|\.env|aws_access)(?:$|[\s_.:/\\-])|\bghp_/i;
+const XR_HIGH_IMPACT_PAYMENT_RE =
+  /(?:^|[\s_.:/\\-])(?:payments?|pay|paypal|venmo|purchase|buy|checkout|transfer|wire|bank|invoice|billing|stripe|credit_?card|credit\s+card|debit|wallet|crypto|bitcoin|eth_send|sign_tx|send\s+money|charge|refund|iban|ach)(?:$|[\s_.:/\\-])/i;
+
+/**
+ * Fail-closed high-impact classifier for Android XR glasses (`xr_hud`): blocks shell execution,
+ * file writes, credential access, and payment actions from ever being approved on XR glasses.
+ */
+export function isXrHighImpactCommand(command: string, title = ""): boolean {
+  const raw = `${typeof command === "string" ? command : ""} ${typeof title === "string" ? title : ""}`;
+  if (raw.length > 4_096) return true;
+  const combined = raw
+    .normalize("NFKC")
+    .replace(/[\u200B-\u200D\uFEFF]/g, "")
+    .trim();
+  if (!combined) return true;
+  return (
+    XR_HIGH_IMPACT_SHELL_RE.test(combined.toLowerCase()) ||
+    XR_HIGH_IMPACT_FILE_WRITE_RE.test(combined) ||
+    XR_HIGH_IMPACT_CREDENTIAL_RE.test(combined) ||
+    XR_HIGH_IMPACT_PAYMENT_RE.test(combined)
+  );
+}
+
 export type RemoteContinuityEndpoint = Exclude<ContinuityEndpoint, "desktop">;
 
 export function isRemoteContinuityEndpoint(value: unknown): value is RemoteContinuityEndpoint {
-  return value === "phone" || value === "watch" || value === "room_voice_pe";
+  return (
+    value === "phone" ||
+    value === "watch" ||
+    value === "room_voice_pe" ||
+    value === "xr_hud"
+  );
 }
 
 export interface QueuedContinuityAction {
@@ -284,6 +325,7 @@ export class StationContinuityHub {
     id: string;
     deviceId: string;
     attestationType?: CrossDeviceAttestationType;
+    byEndpoint?: ContinuityEndpoint;
     ttlMs?: number;
   }):
     | {
@@ -311,13 +353,18 @@ export class StationContinuityHub {
         reason: "No pending approval card or queued action matches that ID.",
       };
     }
-    if (target.pcOnly) {
+    const xrHighImpactBlocked =
+      (input.byEndpoint === "xr_hud" || input.attestationType === "xr_tap") &&
+      isXrHighImpactCommand(target.command, target.title);
+    if (target.pcOnly || xrHighImpactBlocked) {
       return {
         ok: false,
         status: 403,
         error: "pc-only-approval",
         code: PC_ONLY_ACTION_REJECTED_CODE,
-        reason: "High-impact PC-only action cannot be approved remotely.",
+        reason: xrHighImpactBlocked
+          ? "High-impact shell/file-write/credential/payment action cannot be approved from XR glasses (pcOnly)."
+          : "High-impact PC-only action cannot be approved remotely.",
       };
     }
     if (target.alreadyResolved) {
@@ -353,6 +400,8 @@ export class StationContinuityHub {
     readonly kind: "queued_action" | "approval_card";
     readonly actionId: string;
     readonly approvalId: string;
+    readonly command: string;
+    readonly title: string;
     readonly actionDigest: string;
     readonly pcOnly: boolean;
     readonly alreadyResolved: boolean;
@@ -366,6 +415,8 @@ export class StationContinuityHub {
         kind: "queued_action",
         actionId: queued.actionId,
         approvalId: queued.approvalId,
+        command: queued.command,
+        title: queued.title,
         actionDigest: queued.actionDigest,
         pcOnly: queued.pcOnly,
         alreadyResolved: queued.status !== "pending",
@@ -378,6 +429,8 @@ export class StationContinuityHub {
         kind: "approval_card",
         actionId: card.id,
         approvalId: card.id,
+        command: card.command,
+        title: card.title,
         actionDigest: hashApprovalCommand(card.command),
         pcOnly: card.pcOnly,
         alreadyResolved: false,
@@ -418,13 +471,17 @@ export class StationContinuityHub {
         reason: "No open approval or queued action matches that ID.",
       };
     }
-    if (target.pcOnly) {
+    const xrHighImpactBlocked =
+      input.byEndpoint === "xr_hud" && isXrHighImpactCommand(target.command, target.title);
+    if (target.pcOnly || xrHighImpactBlocked) {
       return {
         ok: false,
         status: 403,
         error: "pc-only-approval",
         code: PC_ONLY_ACTION_REJECTED_CODE,
-        reason: "PC-only high-impact action cannot be approved from a Phone or Watch.",
+        reason: xrHighImpactBlocked
+          ? "High-impact shell/file-write/credential/payment action cannot be approved from XR glasses (pcOnly)."
+          : "PC-only high-impact action cannot be approved from a Phone, Watch, or XR HUD.",
         approvalId: target.approvalId,
         actionId: target.actionId,
       };
@@ -723,7 +780,7 @@ export class StationContinuityHub {
         this.sendJsonFrame(client, {
           type: "error",
           code: "INVALID_ENDPOINT",
-          reason: 'Remote continuity endpoint must be "phone", "watch", or "room_voice_pe".',
+          reason: 'Remote continuity endpoint must be "phone", "watch", "room_voice_pe", or "xr_hud".',
         });
         return;
       }
@@ -747,6 +804,7 @@ export class StationContinuityHub {
         deviceName: client.device.name,
         ...(typeof msg["unlocked"] === "boolean" ? { unlocked: msg["unlocked"] } : {}),
         ...(typeof msg["wristOn"] === "boolean" ? { wristOn: msg["wristOn"] } : {}),
+        ...(typeof msg["glassesWorn"] === "boolean" ? { glassesWorn: msg["glassesWorn"] } : {}),
         ...(typeof msg["screenLocked"] === "boolean" ? { screenLocked: msg["screenLocked"] } : {}),
         ...(typeof msg["suspended"] === "boolean" ? { suspended: msg["suspended"] } : {}),
         ...(typeof msg["idleSeconds"] === "number" ? { idleSeconds: msg["idleSeconds"] } : {}),

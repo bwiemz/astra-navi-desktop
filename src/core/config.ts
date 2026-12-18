@@ -1216,7 +1216,10 @@ export const ConfigSchema = z.object({
   stage: z
     .object({
       oculesicsGaze: z.boolean().default(true),
+      prosodyChoreographyEnabled: z.boolean().default(true),
       neuralFaceGesture: z.boolean().default(false),
+      byoGestureBeat2Ack: z.boolean().default(false),
+      xrHudEnabled: z.boolean().default(true),
       audio2faceEndpoint: z
         .string()
         .max(300)

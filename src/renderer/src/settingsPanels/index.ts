@@ -19,6 +19,7 @@ import { HOUSEHOLD_ROOMS_NODES } from "./householdRoomsPanel.ts";
 import { REACHY_EMBODIMENT_NODES } from "./reachyEmbodimentPanel.ts";
 import { SMART_TURN_NODES } from "./smartTurnPanel.ts";
 import { TRUTHFULNESS_NODES } from "./truthfulnessPanel.ts";
+import { VRM_XR_CONTINUITY_NODES } from "./vrmXrContinuityPanel.ts";
 
 /**
  * Synchronously mounts all modular Settings panel subtrees into their placeholder slots
@@ -51,6 +52,7 @@ export function mountSettingsPanels(doc: Document = document): void {
   mountPanelSlot(doc, "slot-dreaming3-compartments", DREAMING3_COMPARTMENTS_NODES);
   mountPanelSlot(doc, "slot-household-rooms", HOUSEHOLD_ROOMS_NODES);
   mountPanelSlot(doc, "slot-continuity-reachy", REACHY_EMBODIMENT_NODES);
+  mountPanelSlot(doc, "slot-vrm-xr-continuity", VRM_XR_CONTINUITY_NODES);
   mountPanelSlot(doc, "slot-smart-turn", SMART_TURN_NODES);
   mountPanelSlot(doc, "slot-truthfulness-calibration", TRUTHFULNESS_NODES);
 }

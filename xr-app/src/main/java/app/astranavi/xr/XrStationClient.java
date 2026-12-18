@@ -1,0 +1,301 @@
+package app.astranavi.xr;
+
+import android.content.SharedPreferences;
+import app.astranavi.core.PinnedTls;
+import app.astranavi.core.PrivateMeshValidator;
+import app.astranavi.core.StationWireHelper;
+import app.astranavi.core.TokenVault;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
+import javax.net.ssl.HttpsURLConnection;
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+
+/**
+ * Pure-Java Station client for the Thin 2D Android XR Glimmer HUD (`xr_hud`).
+ *
+ * <p>Uses {@code station-client-core} exclusively for pre-transmit DER SHA-256 TLS pinning
+ * ({@link PinnedTls}), AndroidKeyStore AES-256-GCM token storage ({@link TokenVault}),
+ * private-mesh validation ({@link PrivateMeshValidator}), and fail-closed {@code pcOnly}
+ * enforcement ({@link XrApprovalGuard} + {@link StationWireHelper}).
+ */
+public final class XrStationClient {
+    public static final String PREFS_NAME = "astra_xr_station";
+    public static final String KEY_ADDRESS = "station_address";
+    public static final String KEY_FINGERPRINT = "station_fingerprint";
+    public static final String KEY_TOKEN = "xr_alert_token";
+    public static final String KEY_SESSION = "xr_session_token";
+
+    public static final class ApprovalCard {
+        public final String approvalId;
+        public final String title;
+        public final String command;
+        public final boolean pcOnly;
+        public final XrApprovalGuard.Decision guardDecision;
+
+        public ApprovalCard(
+                String approvalId,
+                String title,
+                String command,
+                boolean pcOnly,
+                XrApprovalGuard.Decision guardDecision) {
+            this.approvalId = approvalId;
+            this.title = title;
+            this.command = command;
+            this.pcOnly = pcOnly;
+            this.guardDecision = guardDecision;
+        }
+    }
+
+    public static final class HudSnapshot {
+        public final boolean connected;
+        public final String statusPill;
+        public final String liveCaption;
+        public final String activeEndpoint;
+        public final ApprovalCard pendingApproval;
+
+        public HudSnapshot(
+                boolean connected,
+                String statusPill,
+                String liveCaption,
+                String activeEndpoint,
+                ApprovalCard pendingApproval) {
+            this.connected = connected;
+            this.statusPill = statusPill;
+            this.liveCaption = liveCaption;
+            this.activeEndpoint = activeEndpoint;
+            this.pendingApproval = pendingApproval;
+        }
+    }
+
+    public static final class ActionOutcome {
+        public final boolean ok;
+        public final int httpStatus;
+        public final String code;
+        public final String detail;
+
+        public ActionOutcome(boolean ok, int httpStatus, String code, String detail) {
+            this.ok = ok;
+            this.httpStatus = httpStatus;
+            this.code = code;
+            this.detail = detail;
+        }
+    }
+
+    private XrStationClient() {}
+
+    public static boolean storePairedTokens(
+            SharedPreferences prefs, String bearerToken, String sessionToken) {
+        boolean ok = TokenVault.putToken(prefs, KEY_TOKEN, bearerToken, TokenVault.DEFAULT_XR_KEY_ALIAS);
+        if (sessionToken != null && !sessionToken.isEmpty()) {
+            TokenVault.putToken(prefs, KEY_SESSION, sessionToken, TokenVault.DEFAULT_XR_KEY_ALIAS);
+        }
+        return ok;
+    }
+
+    public static String readBearerToken(SharedPreferences prefs) {
+        return TokenVault.getToken(prefs, KEY_TOKEN, TokenVault.DEFAULT_XR_KEY_ALIAS);
+    }
+
+    public static String readSessionToken(SharedPreferences prefs) {
+        return TokenVault.getToken(prefs, KEY_SESSION, TokenVault.DEFAULT_XR_KEY_ALIAS);
+    }
+
+    public static void clearTokens(SharedPreferences prefs) {
+        TokenVault.clearToken(prefs, KEY_TOKEN);
+        TokenVault.clearToken(prefs, KEY_SESSION);
+    }
+
+    /** Sends an `xr_hud` presence heartbeat over pre-transmit pinned TLS. */
+    public static ActionOutcome sendXrPresence(
+            SharedPreferences prefs, boolean active, boolean glassesWorn) {
+        String address = prefs.getString(KEY_ADDRESS, "");
+        String fp = prefs.getString(KEY_FINGERPRINT, "");
+        String bearer = readBearerToken(prefs);
+        String session = readSessionToken(prefs);
+        if (!PrivateMeshValidator.isAllowedPrivateAuthority(address) || bearer == null) {
+            return new ActionOutcome(false, 0, "UNPAIRED", "XR HUD is not paired to a private Station.");
+        }
+        String body = StationWireHelper.buildPresencePayloadJson(
+                StationWireHelper.ENDPOINT_XR_HUD, active, glassesWorn);
+        return postPinnedJson(address, fp, bearer, session, StationWireHelper.PATH_CONTINUITY_PRESENCE, body);
+    }
+
+    /** Fetches current status pill, live caption, and pending approval card over pinned TLS. */
+    public static HudSnapshot fetchHudSnapshot(SharedPreferences prefs) {
+        String address = prefs.getString(KEY_ADDRESS, "");
+        String fp = prefs.getString(KEY_FINGERPRINT, "");
+        String bearer = readBearerToken(prefs);
+        String session = readSessionToken(prefs);
+        if (!PrivateMeshValidator.isAllowedPrivateAuthority(address) || bearer == null) {
+            return new HudSnapshot(false, "Unpaired", "", StationWireHelper.ENDPOINT_XR_HUD, null);
+        }
+        HttpsURLConnection conn = null;
+        try {
+            conn = PinnedTls.openPinned(address, fp, StationWireHelper.PATH_COMPANION_STATE, 5_000, 8_000);
+            conn.setRequestMethod("GET");
+            conn.setRequestProperty("Accept", "application/json");
+            conn.setRequestProperty("Authorization", "Bearer " + bearer);
+            if (session != null && !session.isEmpty()) {
+                conn.setRequestProperty("X-Session", session);
+            }
+            int status = conn.getResponseCode();
+            if (status < 200 || status >= 300) {
+                return new HudSnapshot(false, "HTTP " + status, "", StationWireHelper.ENDPOINT_XR_HUD, null);
+            }
+            String raw = readBody(conn);
+            return parseHudSnapshot(raw);
+        } catch (IOException | GeneralSecurityException | JSONException err) {
+            return new HudSnapshot(false, "Offline", "", StationWireHelper.ENDPOINT_XR_HUD, null);
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    /**
+     * Submits a 1-tap safe approval or denial from XR glasses.
+     * Refuses high-impact `pcOnly` approvals locally fail-closed before touching the network!
+     */
+    public static ActionOutcome submitOneTapApproval(
+            SharedPreferences prefs,
+            ApprovalCard card,
+            boolean allow,
+            JSONObject approvalTokenJson) {
+        if (card == null || card.approvalId == null || card.approvalId.trim().isEmpty()) {
+            return new ActionOutcome(false, 400, "INVALID_CARD", "Missing approval card.");
+        }
+        if (allow) {
+            XrApprovalGuard.Decision check =
+                    XrApprovalGuard.evaluateForXr(card.command, card.title, card.pcOnly);
+            if (!check.allowedOnXr) {
+                return new ActionOutcome(false, 403, check.code, check.reason);
+            }
+        }
+        String address = prefs.getString(KEY_ADDRESS, "");
+        String fp = prefs.getString(KEY_FINGERPRINT, "");
+        String bearer = readBearerToken(prefs);
+        String session = readSessionToken(prefs);
+        if (!PrivateMeshValidator.isAllowedPrivateAuthority(address) || bearer == null) {
+            return new ActionOutcome(false, 0, "UNPAIRED", "XR HUD is not paired.");
+        }
+        try {
+            JSONObject payload = new JSONObject();
+            payload.put("approvalId", card.approvalId);
+            payload.put("allow", allow);
+            payload.put("endpoint", StationWireHelper.ENDPOINT_XR_HUD);
+            if (approvalTokenJson != null) {
+                payload.put("approvalToken", approvalTokenJson);
+            }
+            return postPinnedJson(
+                    address,
+                    fp,
+                    bearer,
+                    session,
+                    StationWireHelper.PATH_CONTINUITY_APPROVE,
+                    payload.toString());
+        } catch (JSONException err) {
+            return new ActionOutcome(false, 400, "JSON_ERROR", "Failed to encode XR approval.");
+        }
+    }
+
+    /** Dismisses an alert from `xr_hud`, triggering immediate cross-device revocation across all 5 endpoints. */
+    public static ActionOutcome dismissNotification(SharedPreferences prefs, String notificationId) {
+        String address = prefs.getString(KEY_ADDRESS, "");
+        String fp = prefs.getString(KEY_FINGERPRINT, "");
+        String bearer = readBearerToken(prefs);
+        String session = readSessionToken(prefs);
+        if (!PrivateMeshValidator.isAllowedPrivateAuthority(address) || bearer == null) {
+            return new ActionOutcome(false, 0, "UNPAIRED", "XR HUD is not paired.");
+        }
+        String body = StationWireHelper.buildDismissPayloadJson(
+                notificationId, StationWireHelper.ENDPOINT_XR_HUD);
+        return postPinnedJson(address, fp, bearer, session, StationWireHelper.PATH_CONTINUITY_DISMISS, body);
+    }
+
+    static HudSnapshot parseHudSnapshot(String rawJson) throws JSONException {
+        JSONObject obj = new JSONObject(rawJson == null || rawJson.isEmpty() ? "{}" : rawJson);
+        String mood = obj.optString("mood", "ready");
+        String caption = obj.optString("caption", obj.optString("lastReply", ""));
+        if (caption.length() > 160) {
+            caption = caption.substring(0, 157) + "...";
+        }
+        String activeEndpoint = StationWireHelper.ENDPOINT_XR_HUD;
+        JSONObject continuity = obj.optJSONObject("continuity");
+        if (continuity != null) {
+            activeEndpoint = continuity.optString("activeEndpoint", StationWireHelper.ENDPOINT_XR_HUD);
+        }
+        ApprovalCard card = null;
+        JSONArray approvals = obj.optJSONArray("pendingApprovals");
+        if (approvals != null && approvals.length() > 0) {
+            JSONObject first = approvals.optJSONObject(0);
+            if (first != null) {
+                String id = first.optString("id", "");
+                String title = first.optString("title", "Pending approval");
+                String command = first.optString("command", "");
+                boolean pcOnly = first.optBoolean("pcOnly", false);
+                XrApprovalGuard.Decision decision =
+                        XrApprovalGuard.evaluateForXr(command, title, pcOnly);
+                card = new ApprovalCard(id, title, command, pcOnly || !decision.allowedOnXr, decision);
+            }
+        }
+        return new HudSnapshot(true, "Astra · " + mood, caption, activeEndpoint, card);
+    }
+
+    private static ActionOutcome postPinnedJson(
+            String address,
+            String fp,
+            String bearer,
+            String session,
+            String path,
+            String jsonBody) {
+        HttpsURLConnection conn = null;
+        try {
+            conn = PinnedTls.openPinned(address, fp, path, 5_000, 8_000);
+            conn.setRequestMethod("POST");
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+            conn.setRequestProperty("Accept", "application/json");
+            conn.setRequestProperty("Authorization", "Bearer " + bearer);
+            if (session != null && !session.isEmpty()) {
+                conn.setRequestProperty("X-Session", session);
+            }
+            byte[] bytes = jsonBody.getBytes(StandardCharsets.UTF_8);
+            try (OutputStream out = conn.getOutputStream()) {
+                out.write(bytes);
+            }
+            int status = conn.getResponseCode();
+            String text = readBody(conn);
+            String code = status >= 200 && status < 300 ? "OK" : "HTTP_" + status;
+            try {
+                JSONObject parsed = new JSONObject(text);
+                if (parsed.has("code")) {
+                    code = parsed.optString("code", code);
+                }
+            } catch (JSONException ignored) {
+                // plain response
+            }
+            return new ActionOutcome(status >= 200 && status < 300, status, code, text);
+        } catch (IOException | GeneralSecurityException err) {
+            return new ActionOutcome(false, 0, "TLS_ERROR", err.getClass().getSimpleName());
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    private static String readBody(HttpsURLConnection conn) throws IOException {
+        InputStream stream = null;
+        try {
+            stream = conn.getInputStream();
+        } catch (IOException err) {
+            stream = conn.getErrorStream();
+        }
+        if (stream == null) return "";
+        try (InputStream in = stream) {
+            return StationWireHelper.readBoundedUtf8(in, StationWireHelper.DEFAULT_MAX_RESPONSE_BYTES);
+        }
+    }
+}

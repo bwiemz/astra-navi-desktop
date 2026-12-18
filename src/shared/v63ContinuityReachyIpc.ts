@@ -27,6 +27,7 @@ export interface ContinuityPresenceUpdateRequest {
   readonly active: boolean;
   readonly unlocked?: boolean;
   readonly wristOn?: boolean;
+  readonly glassesWorn?: boolean;
   readonly screenLocked?: boolean;
   readonly suspended?: boolean;
   readonly idleSeconds?: number;

@@ -99,6 +99,7 @@ export const REACHY_EMBODIMENT_NODES: readonly PanelNode[] = [
                 { id: "continuity-dismiss-endpoint", "aria-label": "Dismissing endpoint" },
                 [
                   ["option", { value: "watch" }, ["Wear OS Watch (watch)"]],
+                  ["option", { value: "xr_hud" }, ["Android XR Glasses HUD (xr_hud)"]],
                   ["option", { value: "phone" }, ["Android Phone (phone)"]],
                   ["option", { value: "desktop" }, ["Desktop (desktop)"]],
                   ["option", { value: "room_voice_pe" }, ["Room Voice PE (room_voice_pe)"]],

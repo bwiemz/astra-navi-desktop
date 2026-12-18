@@ -343,7 +343,7 @@ describe("Phase v6.3 Track 2 Dual-Mode E2E: Settings 4-Device Continuity & Embod
           snapshot: { activeEndpoint: string; endpoints: unknown[] };
         };
         expect(contSnap.snapshot.activeEndpoint).toBe("desktop");
-        expect(contSnap.snapshot.endpoints.length).toBe(4);
+        expect(contSnap.snapshot.endpoints.length).toBe(5);
 
         // Reachy Mini live daemon RPC cycle (offline_sim -> clamps -> pose -> E-Stop -> reset -> disconnect)
         const reachyConnect = requireRpc("reachy.connect");
@@ -480,14 +480,14 @@ describe("Phase v6.3 Track 2 Dual-Mode E2E: Settings 4-Device Continuity & Embod
             const rows = document.querySelectorAll('#continuity-endpoints-list [data-continuity-endpoint]').length;
             const activeBadge = (document.getElementById('continuity-active-endpoint-badge')?.textContent || '').trim();
             const reachyBadge = (document.getElementById('reachy-status-badge')?.textContent || '').trim();
-            return rows === 4 && activeBadge.includes('Active:') && reachyBadge.includes('Dormant')
+            return rows === 5 && activeBadge.includes('Active:') && reachyBadge.includes('Dormant')
               ? { endpointCount: rows, activeBadge, reachyBadge }
               : false;
           })()`,
           15_000,
-          "Initial 4-Device Continuity and Dormant Reachy Mini view",
+          "Initial 5-Device Continuity and Dormant Reachy Mini view",
         );
-        expect(initialView && initialView.endpointCount).toBe(4);
+        expect(initialView && initialView.endpointCount).toBe(5);
         expect(initialView && initialView.reachyBadge).toContain("Dormant");
 
         // 2. Dispatch a test lease & dismiss it from Watch in live Settings UI

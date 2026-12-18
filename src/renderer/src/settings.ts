@@ -91,6 +91,7 @@ import { mountReachyEmbodimentPanel } from "./settings/reachyEmbodimentControlle
 import { mountSmartTurnPanel } from "./settings/smartTurnController.ts";
 import { mountMemoryV7Panel } from "./settings/memoryV7Controller.ts";
 import { mountTruthfulnessPanel } from "./settings/truthfulnessController.ts";
+import { mountVrmXrContinuityPanel } from "./settings/vrmXrContinuityController.ts";
 import {
   showTacticalOfficer,
   showTacticalOfficerStatus,
@@ -804,6 +805,7 @@ mountPluginsFormalBadgePanel(bridge, { autoLoad: true });
 mountDreamingCompartmentsPanel(bridge, { autoLoad: true });
 mountHouseholdRoomsPanel(bridge, { autoLoad: true });
 mountReachyEmbodimentPanel(bridge, { autoLoad: true });
+mountVrmXrContinuityPanel(bridge, { autoLoad: true });
 mountSmartTurnPanel(bridge, { autoLoad: true });
 mountMemoryV7Panel(bridge, { autoLoad: true });
 mountTruthfulnessPanel(bridge, { autoLoad: true });

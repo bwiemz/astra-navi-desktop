@@ -32,7 +32,8 @@ export type SharedAttentionGazeTargetKind =
   | "viewer"
   | "active_window"
   | "text_caret"
-  | "failing_terminal";
+  | "failing_terminal"
+  | "attention_mark";
 
 /**
  * Strictly geometry-and-enum-only gaze hint bridged from `sharedAttention.ts` / `spatialBinding.ts`.
@@ -324,6 +325,14 @@ export class OculesicsGazeController {
     this.wakeFromIdleSettle();
   }
 
+  /** Returns the currently active geometry-only shared-attention glance signal, or `null` when expired/cleared. */
+  getActiveSharedAttentionTarget(): SharedAttentionGazeSignal | null {
+    if (!this.glanceSignal || this.glanceRemainingSec <= 0 || this.handsOff) {
+      return null;
+    }
+    return { ...this.glanceSignal };
+  }
+
   /** Forces wake from 0 Hz idle settle (e.g., on user pointer/voice activity). */
   wakeFromIdleSettle(): void {
     this.calmDurationSec = 0;
@@ -369,7 +378,10 @@ export class OculesicsGazeController {
       browTarget = this.stateElapsedSec < 0.75 ? 0.16 : 0.04;
     } else if (this.state === "thinking") {
       // Cognitive gaze aversion: glance slightly upward & aside (SARAH / InteractAvatar)
-      if (this.glanceSignal && activeTarget === "failing_terminal") {
+      if (
+        this.glanceSignal &&
+        (activeTarget === "failing_terminal" || activeTarget === "attention_mark")
+      ) {
         goalYawDeg = this.glanceSignal.dx * 24;
         goalPitchDeg = this.glanceSignal.dy * 14;
       } else {
@@ -379,7 +391,12 @@ export class OculesicsGazeController {
       }
     } else if (activeTarget !== "viewer" && this.glanceSignal && !this.gazeHeld) {
       // Physical glance toward active window, text caret, or failing build terminal
-      const gain = activeTarget === "failing_terminal" ? 26 : activeTarget === "text_caret" ? 20 : 22;
+      const gain =
+        activeTarget === "failing_terminal" || activeTarget === "attention_mark"
+          ? 26
+          : activeTarget === "text_caret"
+            ? 20
+            : 22;
       goalYawDeg = this.glanceSignal.dx * gain;
       goalPitchDeg = this.glanceSignal.dy * 14;
     } else if (this.state === "listening") {
