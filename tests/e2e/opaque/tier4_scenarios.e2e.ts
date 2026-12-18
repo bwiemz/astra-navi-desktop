@@ -1264,7 +1264,7 @@ describe("Tier 4: End-to-End Real-World Application Scenarios (F01-F19)", () => 
         expect(LAYOUT_VERSION).toBe(7);
         expect(
           Number(store.one<{ user_version: number }>("PRAGMA user_version")?.user_version ?? 0),
-        ).toBe(6);
+        ).toBe(LAYOUT_VERSION);
 
         const memory = new MemoryStore(memPath, store, { encryptedStore: enc });
         await memory.load();
