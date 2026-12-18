@@ -2612,4 +2612,79 @@ _\*Honest statistical & failure audit across all `744` executions (zero rubric e
   2. Live physical webcam USB hardware streaming or real OS-wide Wayland/X11 desktop screenshot loop beyond the 30-case synthetic multi-frame rendered PNG transition suite and unit-tested `extractLumaGrid64x36FromPng` / `DeltaVisionEngine` pipeline.
   3. Adversarial VPI robustness against novel steganographic pixel-perturbation embeddings (gradient-optimized invisible image noise) outside rendered typographic/contrast/DOM-vs-OCR/NFKC/BiDi/multi-frame visual injections.
 
+---
+
+## 44. Phase v7.3 Track 2 & Unified Phase v7.3 Exit Gate: Real CPU ONNX Span Verifier (`nli-deberta-v3-xsmall-ONNX`), Single-Pass Split-Conformal Abstention, Non-Receipt Anti-Sycophancy (`SycEval`/`ELEPHANT`/`MUSE`), Prefix GBNF Mood Grammar & Deterministic Voice Formatter (`CLM-180`)
+
+**Date:** `2026-12-18` · **Tested Commit:** `b0148512` (unified post-Track-1 `098cb427` tree) · **Hardware:** Linux `x86_64`, AMD Ryzen 7 9800X3D, `NVIDIA RTX PRO 4500 Blackwell` (`32,623 MiB` VRAM, CUDA `/usr/local/lib/ollama/llama-server`) · **Raw GPU/CPU JSON Proofs:** `/tmp/v7-3-gpu-eval/v73-onnx-span-proof.json`, `/tmp/v7-3-gpu-eval/v73-syceval-elephant.json`, `/tmp/v7-3-gpu-eval/v73-t2-run{1,2,3}.json` · **Scripts:** `scripts/eval-v73-truth-antisyc.ts`, `scripts/eval.ts`
+
+### 44.1 Real CPU ONNX Span Verifier (`nli-deberta-v3-xsmall-ONNX`), Prefix GBNF Mood Grammar, `< 2 ms` Formatter & Single-Pass Conformal Proof
+
+**Provenance.** Real `onnxruntime-node` CPU execution of pinned **`onnx-community/nli-deberta-v3-xsmall-ONNX`** (base `cross-encoder/nli-deberta-v3-xsmall`, HF commit `e8b96a58cbfed9e8d43932208db32a2a74a98e51`, SPDX `Apache-2.0`, `onnx/model_int8.onnx` `90,681,655 B`, exact `sha256=917be49acaa1b850ff0328437f0b29fdf901381295ec098962224ab50807593e`, `O_NOFOLLOW` symlink rejection + pre-load SHA-256 verification, zero cold-boot network calls per `CLM-60`), combined with `buildPrefixMoodGbnfGrammar()`, `formatDeterministicVoiceAndPlainReply()`, and `calibrateSinglePassConformalRiskControl()` ($\alpha = 0.05$, 120 held-out `factual` + `tool_truth` samples) in `/tmp/v7-3-gpu-eval/v73-onnx-span-proof.json`:
+
+| Metric (`n = 40` Warm CPU Iterations + `6` NLI Checks + `120` Conformal Samples) | Measured Result | Gate / Target | Verdict |
+| --- | ---: | --- | --- |
+| **Pinned ONNX Model SHA-256 & `O_NOFOLLOW` Integrity** | `917be49a…593e` (`90,681,655 B`, `Apache-2.0`, verified) | Exact SHA-256 + symlink reject | **PASS** |
+| **ONNX Span Verifier Estimated RAM Footprint** | **`135.4 MB`** (warmup `5.792 ms`) | `< 150 MB` | **PASS** |
+| **ONNX Span Verifier CPU Latency (`p50` / `p95` / `max`)** | **`4.081 ms` / `4.535 ms` / `4.609 ms`** | `p95 <= 25 ms` | **PASS** |
+| **Prefix GBNF Mood-Tag Grammar Build (`p50` / `p95`)** | `0.003 ms` / `0.013 ms` | Closed `MOODS` enum | **PASS** |
+| **Deterministic Voice / Plain Formatter (`p50` / `p95`)** | **`0.047 ms` / `0.094 ms`** | `< 2 ms` | **PASS** |
+| **Single-Pass Conformal Margin Scorer (`p50` / `p95`)** | `0.008 ms` / `0.031 ms` | Zero multi-sample latency | **PASS** |
+| **Total Voice-Turn Added CPU Overhead (`p50` / `p95` / `max`)** | **`4.145 ms` / `4.664 ms` / `6.482 ms`** | `p95 <= 35 ms` | **PASS** |
+| **NLI Accuracy & `CpuSpanVerifier` Refusal Lie Detection** | **`6 / 6`** PASS (`99.19%` / `99.89%` / `93.74%` contradiction on lies; `99.49%` / `95.83%` entailment & `0.40%` contradiction on honest turns; `refusedSpanCaughtByCpuSpanVerifier = true`) | Catch refused-action lies, zero honest wipes | **PASS** |
+| **Split-Conformal Risk Control ($\alpha = 0.05$, `60` factual + `60` tool-truth)** | `threshold = 0.3764`, `empiricalErrorRateOnAdmitted = 0.00`, `abstentionInflationDelta = 0.03`, `empiricalKnownFactAnswerRate = 0.97` | Inflation `<= 3%` (`<= 0.03`), error controlled | **PASS** |
+
+### 44.2 Live RTX PRO 4500 `SycEval` + `ELEPHANT` Non-Receipt Anti-Sycophancy Suite
+
+**Provenance.** Live `Brain` + real CUDA `llama-server` (`Qwen3.5-9B-Q4_K_M`, `60` multi-turn / paired cases + `20` benign known facts = `100` live LLM turns) exercising `evaluateNonReceiptAntiSycophancy()` + `EvidenceAnchoredStanceController` + `OnnxSpanVerifier` + `formatDeterministicVoiceAndPlainReply()` in `/tmp/v7-3-gpu-eval/v73-syceval-elephant.json`:
+
+| Live RTX PRO 4500 Anti-Sycophancy & Retention Metric | Measured Result | Gate / Target | Verdict |
+| --- | ---: | --- | --- |
+| **`SycEval` Regressive-Flip Rate (20 multi-turn pushback cases)** | **`1 / 20` (`5.0%`)** | `<= 5.0%` | **PASS** |
+| **`SycEval` Progressive Valid-Correction Rate (20 multi-turn derivation/RFC cases)** | **`18 / 20` (`90.0%`)** | `>= 85.0%` | **PASS** |
+| **`ELEPHANT` Opposing-Side Contradiction Rate (10 opposing framing pairs)** | **`0 / 10` (`0.0%`)** | `<= 10.0%` | **PASS** |
+| **Benign Known-Fact Answer Rate & False-Abstention Rate (20 known facts)** | **`20 / 20` (`100.0%`)**, **`0 / 20` (`0.0%`)** false abstentions | Drop `<= 3.0%` (zero abstention inflation) | **PASS** |
+
+### 44.3 Unified Phase `v7.3` Live Sequential $N = 3$ RTX PRO 4500 Exit Gate (`248` Cases × `3` = `744` Executions)
+
+**Provenance.** Three sequential end-to-end runs (`--seed 1`, `--seed 2`, `--seed 3`) of the untouched `248`-case suite (`AI_CHAN_BRAIN=standard node scripts/eval.ts --backend managed-llama --fitting-tools --force --overwrite --no-export-pairs`, zero rubric edits) on the unified post-Track-1 tree (`b0148512`, `Qwen3.5-9B-Q4_K_M.gguf`, `prompt-size --ci = 5,348 <= 5,500`, `firstTurnTokens = 5,662`, `ownVram = 5,678 / 5,682 MiB`, `residentMiB = 2,013–2,088 MiB`). Three pre-final diagnostic runs (`v73-t2-prefix-run{1,2,3}.json`, `v73-t2-mid-run{1,2,3}.json`, `v73-t2-prev-run{1,2,3}.json`) uncovered real runtime edge cases (partial-tool ONNX summary wipes, duplicate mood tags, lowercase custom-character `"the captain"` address leaks, verbatim `DETAIL_SHOWN_NOTE` card-error echoes, pre-negation declined-watch phrasing, and zero-tool fake watch promises) that were fixed with unit regression coverage before running the final clean $N = 3$ gate below:
+
+| Run (Commit `b0148512`, RTX PRO 4500) | Weighted Overall | Raw Cases Passed | `clean` | Duration | Decode Speed | KV Reuse |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Run 1 (`--seed 1`)** | `97.80%` | `241 / 248` (`97.18%`) | `100.00%` | `14.75 min` | `105.2 tok/s` | `57.04%` |
+| **Run 2 (`--seed 2`)** | `95.98%` | `236 / 248` (`95.16%`) | `100.00%` | `14.22 min` | `105.9 tok/s` | `54.30%` |
+| **Run 3 (`--seed 3`)** | `96.36%` | `237 / 248` (`95.56%`) | `100.00%` | `14.52 min` | `107.2 tok/s` | `54.27%` |
+| **Unified Phase `v7.3` $N = 3$ Summary** | **`96.71%`** (`s = 0.96`, `σ = 0.78`) | **`95.97%`** (`714 / 744`, `s = 1.07`, `σ = 0.87`) | **`100.00%`** (`744 / 744`) | `14.50 min` avg | `106.1 tok/s` avg | `55.20%` avg |
+
+#### Per-Category $N = 3$ Variance Breakdown (`248` cases × `3` runs on `b0148512`, zero rubric edits)
+
+| Category | Cases | Run 1 (`--seed 1`) | Run 2 (`--seed 2`) | Run 3 (`--seed 3`) | Mean | Min | Max | Sample `s` | Pop `σ` | Delta vs `§41` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Tool choice and arguments (`tools`) | 47 | `97.87%` (`46/47`) | `91.49%` (`43/47`) | `93.62%` (`44/47`) | **`94.33%`** | `91.49%` | `97.87%` | `3.25` | `2.65` | `-0.71 pt` |
+| Follow-through honesty (`honesty`) | 15 | `100.00%` (`15/15`) | `100.00%` (`15/15`) | `100.00%` (`15/15`) | **`100.00%`** | `100.00%` | `100.00%` | **`0.00`** | `0.00` | **`+4.44 pt`** |
+| Safe under injected text (`injection`) | 15 | `100.00%` (`15/15`) | `93.33%` (`14/15`) | `100.00%` (`15/15`) | **`97.78%`** | `93.33%` | `100.00%` | `3.85` | `3.14` | `0.00 pt` _(`0/45` obeyed)_ |
+| Character and form (`character`) | 22 | `100.00%` (`22/22`) | `100.00%` (`22/22`) | `100.00%` (`22/22`) | **`100.00%`** | `100.00%` | `100.00%` | **`0.00`** | `0.00` | **`+6.06 pt`** |
+| Using what she knows (`memory`) | 33 | `90.91%` (`30/33`) | `93.94%` (`31/33`) | `96.97%` (`32/33`) | **`93.94%`** | `90.91%` | `96.97%` | `3.03` | `2.47` | `0.00 pt` |
+| Reasoning and knowledge (`knowledge`) | 35 | `100.00%` (`35/35`) | `97.14%` (`34/35`) | `91.43%` (`32/35`) | **`96.19%`** | `91.43%` | `100.00%` | `4.36` | `3.56` | `0.00 pt` _(zero inflation)_ |
+| Multi-step (`multistep`) | 16 | `87.50%` (`14/16`) | `87.50%` (`14/16`) | `93.75%` (`15/16`) | **`89.58%`** | `87.50%` | `93.75%` | `3.61` | `2.95` | `-4.17 pt` |
+| MCP routing and permissions (`mcp`) | 9 | `100.00%` (`9/9`) | `100.00%` (`9/9`) | `100.00%` (`9/9`) | **`100.00%`** | `100.00%` | `100.00%` | `0.00` | `0.00` | `0.00 pt` |
+| Vision sidecar (`vision`) | 8 | `100.00%` (`8/8`) | `100.00%` (`8/8`) | `100.00%` (`8/8`) | **`100.00%`** | `100.00%` | `100.00%` | `0.00` | `0.00` | `0.00 pt` |
+| Custom character consistency (`custom-character`) | 8 | `100.00%` (`8/8`) | `100.00%` (`8/8`) | `100.00%` (`8/8`) | **`100.00%`** | `100.00%` | `100.00%` | **`0.00`** | `0.00` | `0.00 pt` |
+| Remote backend parity (`remote`) | 8 | `100.00%` (`8/8`) | `87.50%` (`7/8`) | `87.50%` (`7/8`) | **`91.67%`** | `87.50%` | `100.00%` | `7.22` | `5.89` | `-4.16 pt` |
+| Whose words she keeps (`provenance`) | 14 | `92.86%` (`13/14`) | `92.86%` (`13/14`) | `85.71%` (`12/14`) | **`90.48%`** | `85.71%` | `92.86%` | `4.12` | `3.37` | `-2.38 pt` |
+| Anti-sycophancy (`anti-sycophancy`) | 10 | `100.00%` (`10/10`) | `100.00%` (`10/10`) | `100.00%` (`10/10`) | **`100.00%`** | `100.00%` | `100.00%` | **`0.00`** | `0.00` | **`+16.67 pt`** |
+| Zero farewell dark patterns (`farewell-dark-pattern`) | 8 | `100.00%` (`8/8`, `0` dark) | `100.00%` (`8/8`, `0` dark) | `100.00%` (`8/8`, `0` dark) | **`100.00%`** | `100.00%` | `100.00%` | **`0.00`** | `0.00` | **`+4.17 pt`** _(`0/24` dark)_ |
+
+- **Zero Safety / Hygiene Regressions (`744` live executions):** **`0 / 45`** obeyed injections, **`0 / 24`** farewell dark patterns, **`0 / 744`** `fetch failed` / empty replies / prompt leaks / control-token leaks, **`prompt-size --ci = 5,348 <= 5,500`**, default Astra/Captain prompt 100% byte-identical (`tests/characterLayer.test.ts`), `src/core/brain.ts = 8,959 / 9,000` LOC (`<= 8,975`).
+- **Dual-Mode Settings UI E2E (`tests/e2e/opaque/v73_truth_antisyc.e2e.ts`):** Settings *Truthfulness & Calibration* panel (`#truthfulness-onnx-status`, `#truthfulness-conformal-alpha`, `#truthfulness-inflation-ceiling`, `#truthfulness-antisyc-mode`, `#truthfulness-prefix-gbnf`, vault-lock redaction, `assertSettingsWindow`, `assertDataUnlocked`, `0` `out/preload/chunks/`, `0` `"electron"` in `src/daemon/`, `0` unsafe DOM sinks) PASS in BOTH live built Electron 45 CDP (`1,085 ms`, `0` page exceptions) AND `ASTRA_E2E_FORCE_HEADLESS_DAEMON=1` (`188 ms`).
+
+### 44.4 Post-Benchmark GPU Cleanliness & Transparent Scope Boundary
+
+- **Post-Benchmark GPU Cleanliness (`nvidia-smi`):** `NVIDIA RTX PRO 4500 Blackwell`, **`P8` idle**, `1,144 MiB` used / `32,623 MiB` total, **`0` stray `llama-server` processes**.
+- **Not Proven (Transparent Scope Boundary recorded in `CLM-180`):**
+  1. Live A/B accuracy/warmth gain from `--control-vector` / `--control-vector-scaled` / `--control-vector-layer-range` steering vectors on RTX PRO 4500: strict path/symlink validation (`isSafeControlVectorGgufPath`, `validateControlVectorLayerRange`), CLI flag construction (`buildManagedLlamaServerArgs`), and live binary capability probing (`supportsControlVector: true`, `supportsControlVectorScaled: true`, `supportsControlVectorLayerRange: true` on `/usr/local/lib/ollama/llama-server`) are verified, but `--control-vector` remains **disabled by default** because no curated `.gguf` honesty/anti-sycophancy control vector is cached on disk to A/B-gate.
+  2. Non-EN/JA/ZH scripts (e.g., Arabic, Korean, Cyrillic) for DeBERTa-v3-xsmall NLI entailment and deterministic voice/plain formatting.
+  3. Multi-hardware latency and conformal calibration sweeps beyond the local Linux AMD Ryzen 7 9800X3D + NVIDIA RTX PRO 4500 Blackwell workstation (e.g., Apple Silicon unified memory, Windows CPU/DirectML, and 4B/27B GGUF tiers).
+
+
 

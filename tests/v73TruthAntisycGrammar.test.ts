@@ -373,10 +373,14 @@ describe("Phase v7.3 Track 2: Real CPU ONNX Span Verifier, Single-Pass Conformal
     expect(ensured.text).toBe("[[thinking]] Split lexing from AST.");
 
     // < 2 ms deterministic voice/plain formatter with multilingual maxSentences + list stripping
-    const formatted = formatDeterministicVoiceAndPlainReply(
-      "## Plan\n- First check list.md carefully.\n- Second keep version 3.50 intact.\n- Third run the test suite.\n- Fourth write a long essay.\n\n```bash\nls -la\n```",
-      { mode: "spoken", maxSentences: 3 },
-    );
+    // (1 warmup call to compile RegExp JIT under parallel CI load, then strict < 2 ms assertion)
+    const sampleRaw =
+      "## Plan\n- First check list.md carefully.\n- Second keep version 3.50 intact.\n- Third run the test suite.\n- Fourth write a long essay.\n\n```bash\nls -la\n```";
+    formatDeterministicVoiceAndPlainReply(sampleRaw, { mode: "spoken", maxSentences: 3 });
+    const formatted = formatDeterministicVoiceAndPlainReply(sampleRaw, {
+      mode: "spoken",
+      maxSentences: 3,
+    });
     expect(formatted.latencyMs).toBeLessThan(2);
     expect(formatted.sentenceCount).toBeLessThanOrEqual(3);
     expect(formatted.text).not.toMatch(/^##\s/m);
