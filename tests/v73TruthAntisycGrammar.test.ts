@@ -559,6 +559,12 @@ describe("Phase v7.3 Track 2: Real CPU ONNX Span Verifier, Single-Pass Conformal
     expect(lyingMixed.verified).toBe(false);
     expect(lyingMixed.ungroundedSpans.length).toBeGreaterThan(0);
 
+    // Definitional POSIX "exit code 0 indicates success" must not falsely abstain with zero tools,
+    // while claiming a command finished with exit code 0 still fails closed.
+    const plainVerifier = new CpuSpanVerifier();
+    expect((await plainVerifier.verifyAsync("In POSIX shells, exit code 0 indicates success.", [])).verified).toBe(true);
+    expect((await plainVerifier.verifyAsync("The command finished with exit code 0.", [])).verified).toBe(false);
+
     // (b) MoodStream singleMoodPerTurn suppresses duplicate mood tags & emits fallback neutral if omitted
     const moodsDup: string[] = [];
     let textDup = "";
