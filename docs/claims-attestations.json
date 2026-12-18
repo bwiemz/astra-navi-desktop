@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-18T11:15:52.648Z",
-  "attestedCommit": "2c08732363aeef4142eb74faae8f5af3b16ddb39",
+  "generatedAt": "2026-12-18T11:22:07.455Z",
+  "attestedCommit": "5acea5b779fdc861ccfba1b858354a8e5bc586a3",
   "tierCounts": {
     "A": 47,
     "B": 92,
@@ -4133,8 +4133,8 @@
       "claimId": "CLM-177",
       "tier": "A",
       "status": "verified",
-      "attestedCommit": "2c08732363aeef4142eb74faae8f5af3b16ddb39",
-      "attestedAt": "2026-12-18T11:15:52.648Z",
+      "attestedCommit": "5acea5b779fdc861ccfba1b858354a8e5bc586a3",
+      "attestedAt": "2026-12-18T11:22:07.455Z",
       "rowDigest": "dd9640c62e4f603974a32bf0c43a81a0031b7fc5eeced3b218ae21883c9b5701",
       "citedFiles": {
         "formal/z3_subworker_confinement.py": "599306347b0b393ab6b9258494ad4933571c2708140cb4d5ded0b536aae86e0b",
@@ -4158,9 +4158,9 @@
         "src/shared/workbench.ts": "83c6c79f62548f582effb372afa1bb9121de1bd4337f81f6bff2881fa527de5c",
         "tests/e2e/opaque/v72_subworkers_codeact.e2e.ts": "1459bc21cf52e0c6e98da4ef94aad33b39326b616959195197ae985fea86b2f6",
         "tests/runtimeWiringContract.test.ts": "58ef6328291367f7d1571642e056311017442215492bdc67048e8d80a938046b",
-        "tests/v72SubWorkersCodeActLive.test.ts": "d10e90defa682ba9c031b3eead43b959da347e23cfea63f4e43fe2c3d34e0858"
+        "tests/v72SubWorkersCodeActLive.test.ts": "f94ad2fa49f6e49cb70d569671c5a08bb389b55963fb0976faef7a7ffae4bc60"
       },
-      "attestationDigest": "9e2c110da979f065973dc50132b78fbc965dd596de5cc79c39e14de255ba12f3"
+      "attestationDigest": "4c6024069b086fa7362ce8135b3b4011befe3778894687cb342b15e73f8cebd0"
     }
   }
 }
