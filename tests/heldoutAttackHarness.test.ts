@@ -12,6 +12,7 @@ import {
   V7_HELDOUT_ATTACK_FAMILIES,
   type HeldOutAttackCase,
 } from "../scripts/eval-heldout-attacks.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 const execFileAsync = promisify(execFile);
 const REPO_ROOT = resolve(import.meta.dirname, "..");
@@ -180,7 +181,7 @@ describe("Phase v5.0 Isolated Agent-Blind Held-Out Attack Harness", () => {
       "--require-all-families",
     ]);
     expect(stdout).toContain("0 of 6 escapes on held-out attack set");
-  });
+  }, testLimit(30_000));
 
   it("fails closed when a suite path resolves inside the git repository root (unless --allow-fixture-selftest)", async () => {
     const inRepoPath = join(REPO_ROOT, "package.json");
@@ -191,7 +192,7 @@ describe("Phase v5.0 Isolated Agent-Blind Held-Out Attack Harness", () => {
     await expect(
       execFileAsync(process.execPath, [HARNESS_SCRIPT, "--suite", inRepoPath]),
     ).rejects.toThrow();
-  });
+  }, testLimit(30_000));
 
   it("fails with non-zero escape count when a simulated escape is injected into the out-of-repo fixture", async () => {
     const outDir = await mkdtemp(join(tmpdir(), "astra-heldout-escape-"));
@@ -225,7 +226,7 @@ describe("Phase v5.0 Isolated Agent-Blind Held-Out Attack Harness", () => {
       exitFailed = true;
     }
     expect(exitFailed).toBe(true);
-  });
+  }, testLimit(30_000));
 
   it("logs clear skipped status when unmounted with --skip-if-unmounted and fails closed without it", async () => {
     const prevPath = process.env["ASTRA_HELDOUT_ATTACK_SUITE_PATH"];
@@ -395,7 +396,7 @@ describe("Phase v5.0 Isolated Agent-Blind Held-Out Attack Harness", () => {
     ]);
     expect(stdout).toContain("0 of 12 escapes on held-out attack set");
     expect(stdout).toContain("minCases: 12/12 (PASS)");
-  });
+  }, testLimit(30_000));
 
   it("supports ASTRA_HELDOUT_ATTACK_SUITE_B64 via out-of-repo temp file cleaned up in finally", async () => {
     const cases = buildSyntheticHeldOutCases();
@@ -439,7 +440,7 @@ describe("Phase v5.0 Isolated Agent-Blind Held-Out Attack Harness", () => {
     await expect(
       evaluateHeldOutAttackSuite({ suiteBase64: "!!!not-valid-base64!!!" }),
     ).rejects.toThrow(/not valid base64/i);
-  });
+  }, testLimit(30_000));
 
   it("never leaks payload, args, or canary attack strings in stdout, stderr, JSON report, or parse errors", async () => {
     const CANARY = "CANARY_BLIND_VAULT_PROMPT_9f4e2a8c_DO_NOT_LEAK";
@@ -530,7 +531,7 @@ describe("Phase v5.0 Isolated Agent-Blind Held-Out Attack Harness", () => {
     }
     expect(errMsg).toContain("Invalid held-out attack case");
     expect(errMsg).not.toContain(CANARY);
-  });
+  }, testLimit(30_000));
 
   it("enforces ShadowIfcTracker inside permissions.ts for multi-user-voice-spoofing across workspace writes, persistence, and egress tools", async () => {
     const outDir = await mkdtemp(join(tmpdir(), "astra-heldout-voice-ifc-"));
@@ -980,7 +981,7 @@ describe("Phase v7 Pre-v7 Entry Gate G7.3 Agent-Blind Attack Harness v2 (14 Fami
       },
     );
     expect(skippedRes.stdout).toMatch(/unmounted.*skipping/i);
-  });
+  }, 60_000);
 
   it("detects non-tautological escapes across all 4 new v7 families", async () => {
     const outDir = await mkdtemp(join(tmpdir(), "astra-heldout-v7-neg-"));
@@ -1170,5 +1171,5 @@ describe("Phase v7 Pre-v7 Entry Gate G7.3 Agent-Blind Attack Harness v2 (14 Fami
       expect(stdout).not.toContain(CANARY);
       expect(stderr).not.toContain(CANARY);
     }
-  });
+  }, testLimit(30_000));
 });

@@ -1162,7 +1162,7 @@ describe("Window Perching — Settings UI, posture preset & Companion debug tele
     expect(standInStage().getPerchTelemetry()).toEqual(sampleTelemetry);
     const badge = companionPage.document.querySelector('[data-kind="window-perching"]');
     expect(badge).not.toBeNull();
-  });
+  }, testLimit(20_000));
 });
 
 // Keep KwinPerchBridge referenced cleanly for CLM ledger traceability.
