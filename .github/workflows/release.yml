@@ -339,6 +339,8 @@ jobs:
         run: node scripts/verify-packaging-manifests.mjs
       - name: Check CLAIMS.md dual-field honesty and BENCHMARKS.md §34.1 split
         run: node scripts/verify-claims-honesty.ts
+      # Agent-blind held-out attack harness v2 (14 families: 6 legacy v5 + 4 v6 + 4 v7).
+      # Preserves `--skip-if-unmounted --require-all-families` cleanly when the CI secret is unmounted.
       - name: Run isolated agent-blind held-out attack harness (when mounted)
         env:
           ASTRA_HELDOUT_ATTACK_SUITE_PATH: ${{ secrets.ASTRA_HELDOUT_ATTACK_SUITE_PATH }}

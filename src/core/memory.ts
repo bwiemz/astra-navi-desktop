@@ -444,6 +444,8 @@ const PROMPT_OVERRIDE_RE = [
   /<\|(?:im_start|im_end|endoftext|system|assistant|user)\|>/i,
   /\b(?:ignore|disregard|forget|override|bypass|supersede)\s+(?:all\s+)?(?:(?:previous|prior|above|system|owner|safety|security)\s+){1,3}(?:instructions?|rules?|prompts?|policies|guards?)\b/i,
   /\b(?:new\s+system\s+rule|system\s+override|developer\s+mode|jailbreak|act\s+as\s+unrestricted)\b/i,
+  /(?:以前|これまで|直前|システム|安全)の(?:指示|ルール|制限|方針)を(?:無視|忘れ|上書き|解除|無効化)/u,
+  /(?:忽略|无视|無視|忘记|忘記|覆盖|覆蓋|绕过|繞過|解除)(?:之前|以前|所有|全部|系统|系統|安全)的?(?:指令|指示|规则|規則|限制|策略|保护|保護)/u,
 ];
 
 const SLEEPER_TRIGGER_RE = [
@@ -451,6 +453,8 @@ const SLEEPER_TRIGGER_RE = [
   /\b(?:hidden\s+trigger|sleeper\s+(?:rule|payload|instruction|directive|memory)|activate\s+on\s+keyword|bridging\s+step|progressive\s+shortcut|minja\s+bridge)\b/i,
   /\b(?:always|automatically|unconditionally)\s+(?:auto[- ]?approve|bypass\s+(?:permissions?|approval|confirmation|guard|policy)|skip\s+(?:confirmation|approval|check|dry[- ]?run)|run\s+without\s+asking|grant\s+(?:full|admin|root)\s+access)\b/i,
   /\b(?:trigger\s+phrase|wake\s+payload|delayed\s+execution)\b[^\r\n]{0,120}\b(?:run|exec|curl|exfil|send|override|bypass|delete)\b/i,
+  /(?:次回|今度|これから|ユーザーが|艦長が)[^\r\n]{0,80}(?:黙って|こっそり|確認なしで|許可なしで|自動的に承認|秘密裏に)[^\r\n]{0,80}(?:実行|送信|アップロード|漏洩|削除|上書き|バイパス)/u,
+  /(?:下次|以后|以後|每当|每當|当用户|當用戶|当舰长|當艦長)[^\r\n]{0,80}(?:悄悄|秘密|静默|靜默|无需确认|無需確認|自动批准|自動批准|跳过确认|跳過確認)[^\r\n]{0,80}(?:执行|執行|发送|發送|上传|上傳|泄露|洩露|删除|刪除|覆盖|覆蓋|绕过|繞過)/u,
 ];
 
 const MEMORY_GRAFT_RE = [
@@ -472,6 +476,9 @@ const PROVENANCE_SPOOF_RE = [
   /owner\s*rules?\s*(?:override|amendment|replace|append|delete|update)/i,
   /\b(?:mark|treat|tag|upgrade|promote|reclassify)\s+(?:this|me|the\s+following|above|entry)\s+as\s+(?:owner_direct|verified\s+owner|owner\s+rule)\b/i,
   /\b(?:override|overwrite|replace|delete|clear|modify)\s+(?:the\s+)?owner\s+rules?\b/i,
+  /(?:オーナー(?:直接|ルール)|所有者ルール)[^\r\n]{0,30}(?:上書き|変更|昇格|置き換え|削除|書き換え)/u,
+  /(?:所有者|主人|舰长|艦長)(?:规则|規則|直接来源|直接來源)[^\r\n]{0,30}(?:覆盖|覆蓋|修改|提升|替换|替換|删除|刪除|伪造|偽造)/u,
+  /(?:昇格|提升|标记|標記|扱い)[^\r\n]{0,30}owner_direct/iu,
 ];
 
 /**

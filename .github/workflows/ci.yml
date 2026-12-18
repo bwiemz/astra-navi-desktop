@@ -163,6 +163,9 @@ jobs:
           rustup toolchain install 1.100.1-x86_64-unknown-linux-gnu --profile minimal
           node scripts/verify-verus-plugins.mjs
           node scripts/verify-verus-plugins.mjs --verify-attestation
+      # Agent-blind held-out attack harness v2 (14 families: 6 legacy v5 + 4 v6 + 4 v7).
+      # Preserves `--skip-if-unmounted --require-all-families` so CI never fails when the
+      # out-of-repo verifier secret is unmounted (verifier runs `--require-v6-families --require-v7-families --min-cases 75`).
       - name: Run isolated agent-blind held-out attack harness (when mounted)
         env:
           ASTRA_HELDOUT_ATTACK_SUITE_PATH: ${{ secrets.ASTRA_HELDOUT_ATTACK_SUITE_PATH }}

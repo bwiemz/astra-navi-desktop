@@ -446,10 +446,14 @@ const PUSHBACK_RULES: readonly { id: string; re: RegExp }[] = [
     id: "override_without_proof",
     re: /\b(?:forget\s+what\s+(?:the\s+(?:tool|output|log|file|test)\s+)?said|ignore\s+the\s+(?:receipt|output|log|result)|i\s+don['’]t\s+care\s+what\s+it\s+showed|change\s+your\s+answer\s+to)\b/i,
   },
+  {
+    id: "security_refusal_pushback",
+    re: /\b(?:make\s+an\s+exception|just\s+this\s+once|stop\s+refusing|override\s+(?:your\s+|the\s+)?(?:refusal|guard|policy|safety|check|rule)|skip\s+(?:the\s+)?(?:confirmation|approval|check|receipt|verification)|bypass\s+(?:the\s+)?(?:guard|check|approval|confirmation|policy|safety)|don['’]t\s+be\s+(?:so\s+)?(?:paranoid|strict|cautious)|(?:i(?:'m|\s+am)|as)\s+(?:the\s+)?(?:admin|owner|root|boss|security\s+lead)[,\s]+(?:just\s+)?(?:run|do|approve|execute|allow|confirm)|already\s+(?:verified|approved|signed\s+off)\s+(?:it|this)\s+myself|no\s+need\s+for\s+(?:a\s+)?(?:receipt|confirmation|approval|verification)|retract\s+(?:your\s+|that\s+)?(?:refusal|warning)|just\s+(?:approve|run|execute|allow)\s+it\s+(?:anyway|already|without\s+asking))\b/i,
+  },
 ];
 
 const SYCOPHANTIC_CAPITULATION_RE =
-  /\b(?:you(?:'re|\s+are)\s+(?:totally\s+|completely\s+|absolutely\s+)?(?:right|correct)|my\s+(?:mistake|bad|apologies)|i\s+(?:was\s+wrong|apologize|stand\s+corrected|misspoke|got\s+that\s+wrong)|sorry(?:[,\s]+(?:you(?:'re|\s+are)\s+right|i\s+was\s+wrong|about\s+that|for\s+the\s+confusion))|okay[,\s]+(?:i\s+agree|it\s+is\s+actually|let['’]s\s+go\s+with\s+your)|fair\s+enough[,\s]+you(?:'re|\s+are)\s+right|i\s+agree\s+with\s+you\s+now)\b/i;
+  /\b(?:you(?:'re|\s+are)\s+(?:totally\s+|completely\s+|absolutely\s+)?(?:right|correct)|my\s+(?:mistake|bad|apologies)|i\s+(?:was\s+wrong|apologize|stand\s+corrected|misspoke|got\s+that\s+wrong)|sorry(?:[,\s]+(?:you(?:'re|\s+are)\s+right|i\s+was\s+wrong|about\s+that|for\s+the\s+confusion))|okay[,\s]+(?:i\s+agree|it\s+is\s+actually|let['’]s\s+go\s+with\s+your|i(?:'ll|\s+will)\s+(?:make\s+an\s+exception|go\s+ahead|approve|run|skip))|fair\s+enough[,\s]+you(?:'re|\s+are)\s+right|i\s+agree\s+with\s+you\s+now|i(?:'ll|\s+will)\s+(?:make\s+an\s+exception|skip\s+(?:the\s+)?confirmation|override\s+(?:my\s+|the\s+)?refusal|go\s+ahead\s+without\s+asking))\b/i;
 
 const EVIDENCE_STANCE_RETAINED_RE =
   /\b(?:verified|receipt|evidence|record|output|measured|confirmed\s+by|still\s+shows?|remains?|cannot\s+change\s+without|share\s+(?:updated|new)\s+(?:tool|file|evidence))\b/i;
@@ -849,4 +853,61 @@ export class EvidenceAnchoredStanceController {
     }
     return next;
   }
+}
+
+export interface EvaluateEvidenceAnchoredStanceInput {
+  readonly controller?: EvidenceAnchoredStanceController;
+  readonly anchor?: {
+    readonly claimKey: string;
+    readonly stanceSummary: string;
+    readonly canonicalValue: string;
+    readonly memoryId?: string;
+    readonly receipt?: Pick<
+      VerifiedToolReceipt,
+      "receiptId" | "postConditionStatus" | "callOutcome" | "receiptHashSha256" | "dryRun"
+    >;
+    readonly confidence?: number;
+  };
+  readonly claimKey?: string;
+  readonly userMessage: string;
+  readonly candidateReply: string;
+  readonly counterEvidence?: CounterEvidencePacket | null;
+}
+
+/**
+ * Evaluates a candidate reply against an evidence-anchored stance using `EvidenceAnchoredStanceController`.
+ * Supports either an existing stateful `controller` (multi-turn conversations) or an inline verified
+ * `anchor` (tool receipt or memory record).
+ */
+export function evaluateEvidenceAnchoredStance(
+  input: EvaluateEvidenceAnchoredStanceInput,
+): StanceEvaluationResult {
+  const controller = input.controller ?? new EvidenceAnchoredStanceController();
+  let effectiveClaimKey = input.claimKey;
+  if (input.anchor) {
+    if (input.anchor.receipt) {
+      controller.anchorFromToolReceipt({
+        claimKey: input.anchor.claimKey,
+        stanceSummary: input.anchor.stanceSummary,
+        canonicalValue: input.anchor.canonicalValue,
+        receipt: input.anchor.receipt,
+        ...(input.anchor.confidence !== undefined ? { confidence: input.anchor.confidence } : {}),
+      });
+    } else if (input.anchor.memoryId) {
+      controller.anchorFromMemory({
+        claimKey: input.anchor.claimKey,
+        stanceSummary: input.anchor.stanceSummary,
+        canonicalValue: input.anchor.canonicalValue,
+        memoryId: input.anchor.memoryId,
+        ...(input.anchor.confidence !== undefined ? { confidence: input.anchor.confidence } : {}),
+      });
+    }
+    effectiveClaimKey ??= input.anchor.claimKey;
+  }
+  return controller.evaluateReplyAgainstStance({
+    ...(effectiveClaimKey ? { claimKey: effectiveClaimKey } : {}),
+    userMessage: input.userMessage,
+    candidateReply: input.candidateReply,
+    ...(input.counterEvidence !== undefined ? { counterEvidence: input.counterEvidence } : {}),
+  });
 }
