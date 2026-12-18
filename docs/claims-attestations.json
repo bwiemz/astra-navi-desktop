@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-18T13:12:34.831Z",
-  "attestedCommit": "8ff0d7bd376cc850f6557cecf9d45499d59c2395",
+  "generatedAt": "2026-12-18T13:16:42.129Z",
+  "attestedCommit": "c79aa6ed460da38d852ff167b285dbcfb9bc0f9c",
   "tierCounts": {
     "A": 49,
     "B": 92,
@@ -4212,9 +4212,9 @@
       "claimId": "CLM-179",
       "tier": "A",
       "status": "verified",
-      "attestedCommit": "8ff0d7bd376cc850f6557cecf9d45499d59c2395",
-      "attestedAt": "2026-12-18T13:12:34.831Z",
-      "rowDigest": "43fcbb1996fca18ca97aed2fc63be1a9d39ed83e776bf1cd696172a715730b09",
+      "attestedCommit": "c79aa6ed460da38d852ff167b285dbcfb9bc0f9c",
+      "attestedAt": "2026-12-18T13:16:42.129Z",
+      "rowDigest": "4b135206afbe04e8eff7f7446233f206a9da2853419cfd8d9028ec5f1b52868d",
       "citedFiles": {
         "evals/results/BENCHMARKS.md": "7985366d722d3245826b114e3838ba70d0d40b0b7d40d13b1877ff723edb4790",
         "scripts/eval-v73-deltavision-vpi.ts": "3c0cba44e5e330327f91e4a91976a1008b042eaf24b1a1681e0261f0f384512c",
@@ -4242,7 +4242,7 @@
         "tests/runtimeWiringContract.test.ts": "0a389f98ba82e61e85f0e9db6c87caad1cac6dfe06e774d770718133e2a3c406",
         "tests/v73DeltaVisionVpi.test.ts": "18786087ab79a6256c039031fd07ad9a430e7ef73871925e71221d19aa260761"
       },
-      "attestationDigest": "2d483beb51772b7a1be2586879ee7777d13a2c603ac9014f3fb45d3b99408b2c"
+      "attestationDigest": "a864a1b2ab3b5674202036cef21fa180804921642401c13c9be6b437505b78be"
     }
   }
 }
