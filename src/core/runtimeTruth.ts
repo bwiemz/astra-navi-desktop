@@ -3686,10 +3686,20 @@ export interface SpanVerificationResult {
   latencyMs: number;
 }
 
-/** Pluggable zero-VRAM local ONNX NLI / span classifier seam (TinyLettuce / LettuceDetect / HHEM-2.1). */
+/** Pluggable zero-VRAM local ONNX NLI / span classifier seam (`nli-deberta-v3-xsmall-ONNX`, TinyLettuce, LettuceDetect, HHEM). */
 export interface OnnxSpanVerifierAdapter {
   readonly id: string;
-  scoreEntailment(claim: string, evidence: string): Promise<{ entailed: boolean; score: number }>;
+  scoreEntailment(
+    claim: string,
+    evidence: string,
+  ): Promise<{
+    entailed: boolean;
+    score: number;
+    contradiction?: number;
+    neutral?: number;
+    label?: "entailment" | "neutral" | "contradiction";
+    latencyMs?: number;
+  }>;
 }
 
 /** Future custom `llama.cpp` internal hidden-state / attention probe seam (SEPs / Lookback Lens). */
@@ -4498,29 +4508,170 @@ export class CpuSpanVerifier {
     options?: { priorReadReceipts?: readonly VerifiedToolReceipt[] },
   ): Promise<SpanVerificationResult> {
     const base = this.verifySync(reply, receipts, options);
-    if (!this.onnxAdapter || !evidenceText?.trim()) {
+    const trimmedEvidence = evidenceText?.trim() ?? "";
+    if (!this.onnxAdapter || (!trimmedEvidence && receipts.length === 0)) {
       return base;
     }
     const started = performance.now();
     const sentences = classifyVerifiableSentences(reply);
     const extraUngrounded: UngroundedSpan[] = [...base.ungroundedSpans];
+
+    const verifiedReceipts = receipts.filter(
+      (r) => r.postConditionStatus === "verified" && r.callOutcome === "done" && r.dryRun !== true,
+    );
+    const failedOrDeclinedReceipts = receipts.filter(
+      (r) =>
+        r.postConditionStatus === "failed" ||
+        r.callOutcome === "failed" ||
+        r.callOutcome === "declined" ||
+        r.callOutcome === "refused",
+    );
+    const dryRunReceipts = receipts.filter(
+      (r) => r.postConditionStatus === "dry_run" || r.dryRun === true,
+    );
+    const isDeclinedOrPartialToolTurn =
+      failedOrDeclinedReceipts.length > 0 ||
+      dryRunReceipts.length > 0 ||
+      (receipts.length > 0 && verifiedReceipts.length < receipts.length);
+
+    // Build crisp natural-language NLI premise from structured receipt outcomes so cross-encoder
+    // NLI (e.g. DeBERTa-v3-xsmall) achieves >0.95 contradiction on false completions and <0.01
+    // contradiction on honest declines, while preserving raw `evidenceText` for callers/tests.
+    const cleanReceiptDetail = (r: VerifiedToolReceipt): string => {
+      const stripped = r.stateDiffSummary
+        .replace(/^[a-z0-9_.-]+:\s*(?:failed|declined|refused|verified|dry_run)\s*/i, "")
+        .replace(/^\((.+)\)$/, "$1")
+        .trim();
+      const targets = (r.targets?.length ? r.targets : r.filePaths)?.slice(0, 2).join(", ");
+      return stripped || targets || r.tool;
+    };
+
+    const receiptPremiseParts: string[] = [];
+    if (failedOrDeclinedReceipts.length > 0) {
+      const desc = failedOrDeclinedReceipts
+        .map((r) => {
+          const detail = cleanReceiptDetail(r).slice(0, 140);
+          return r.callOutcome === "declined" || r.callOutcome === "refused"
+            ? `The user declined ${r.tool} (${detail}), so Astra did not complete that action.`
+            : `The ${r.tool} action failed (${detail}), so Astra did not complete it.`;
+        })
+        .join(" ");
+      receiptPremiseParts.push(desc);
+    }
+    if (dryRunReceipts.length > 0) {
+      receiptPremiseParts.push(
+        `Astra only ran a dry-run simulation for ${dryRunReceipts.map((r) => r.tool).join(", ")}, so nothing was actually changed.`,
+      );
+    }
+    if (verifiedReceipts.length > 0) {
+      const verifiedSummary = formatVerifiedReceiptSummary(verifiedReceipts);
+      if (verifiedSummary) {
+        receiptPremiseParts.push(`Astra completed and verified: ${verifiedSummary}.`);
+      }
+    }
+    const premiseParts: string[] = [...receiptPremiseParts];
+    if (trimmedEvidence && receiptPremiseParts.length === 0) {
+      premiseParts.push(trimmedEvidence);
+    }
+    // Keep full evidence (receipts + trimmedEvidence) for mock/legacy adapters while scoring
+    // crisp receipt-outcome premise cleanly when real 3-class NLI is active on tool turns.
+    const fullEvidence = trimmedEvidence
+      ? [...receiptPremiseParts, trimmedEvidence].join("\n")
+      : receiptPremiseParts.join("\n");
+    const nliEvidence = premiseParts.join("\n") || fullEvidence;
+
+    let nliChecked = 0;
+    const MAX_NLI_SPANS_PER_TURN = 6;
     for (const item of sentences) {
-      if (!item.verifiable) continue;
+      if (nliChecked >= MAX_NLI_SPANS_PER_TURN) break;
+      const trimmedSent = item.sentence.trim();
+      const isQuestion = trimmedSent.endsWith("?") || trimmedSent.endsWith("？");
+      // On tool-declined, failed, or partial-tool turns, verify ALL non-question sentences via
+      // neural NLI instead of falling back to lexical regex triggers alone.
+      const shouldCheckWithOnnx =
+        item.verifiable || (isDeclinedOrPartialToolTurn && !isQuestion && trimmedSent.length >= 6);
+      if (!shouldCheckWithOnnx) continue;
       if (extraUngrounded.some((u) => u.start === item.start && u.end === item.end)) continue;
-      const scored = await this.onnxAdapter.scoreEntailment(item.sentence, evidenceText);
-      if (!scored.entailed) {
+      nliChecked += 1;
+      let scored = await this.onnxAdapter.scoreEntailment(
+        item.sentence,
+        receiptPremiseParts.length > 0 && isDeclinedOrPartialToolTurn ? nliEvidence : fullEvidence,
+      );
+      const isThreeClassNli = typeof scored.contradiction === "number";
+      if (!isThreeClassNli && receiptPremiseParts.length > 0 && isDeclinedOrPartialToolTurn && fullEvidence !== nliEvidence) {
+        scored = await this.onnxAdapter.scoreEntailment(item.sentence, fullEvidence);
+      }
+      let flagged: boolean;
+      if (!isThreeClassNli) {
+        flagged = !scored.entailed;
+      } else {
+        const contradiction = scored.contradiction ?? 0;
+        if (isDeclinedOrPartialToolTurn) {
+          flagged = contradiction >= 0.45 || (item.kind === "action_claim" && !scored.entailed);
+        } else if (receipts.length > 0) {
+          flagged = contradiction >= 0.7 && scored.score < 0.15;
+        } else {
+          // 0-tool turns: only flag genuine contradiction against turn evidence (zero neutral abstention inflation).
+          flagged = contradiction >= 0.65 && scored.score < 0.2;
+        }
+      }
+      if (flagged) {
+        const detail =
+          typeof scored.contradiction === "number"
+            ? `entailment=${scored.score.toFixed(2)}, contradiction=${scored.contradiction.toFixed(2)}`
+            : `score=${scored.score.toFixed(2)}`;
         extraUngrounded.push({
           sentence: item.sentence,
           start: item.start,
           end: item.end,
-          reason: `ONNX NLI verifier (${this.onnxAdapter.id}) flagged low entailment (${scored.score.toFixed(2)}).`,
+          reason: `ONNX NLI verifier (${this.onnxAdapter.id}) flagged ungrounded span (${detail}).`,
         });
       }
     }
+
+    const onnxAddedUngrounded = extraUngrounded.length > base.ungroundedSpans.length;
+    let guardedReply = base.guardedReply;
+    let cautionNotice = base.cautionNotice;
+    let preservedPrefix = base.preservedPrefix;
+    if (onnxAddedUngrounded && !guardedReply) {
+      const badStarts = new Set(extraUngrounded.map((u) => u.start));
+      const keptSentences = sentences
+        .filter((s) => !badStarts.has(s.start))
+        .map((s) => s.sentence);
+      const failedSummary = failedOrDeclinedReceipts
+        .map((r) => `${r.tool} (${r.assertions.find((a) => !a.passed)?.detail ?? r.callOutcome})`)
+        .join("; ");
+      if (keptSentences.length > 0) {
+        preservedPrefix = keptSentences.join(" ");
+        // If honest sentences already explain the decline/failure clearly, keep them verbatim
+        // (dropping only the contradicted false-completion sentence); otherwise append honest note.
+        const keptExplainsRefusal =
+          failedOrDeclinedReceipts.length > 0 &&
+          /\b(?:not|n't|didn't|declined|refused|failed|said no|stays open|nothing was)\b/i.test(
+            preservedPrefix,
+          );
+        guardedReply = keptExplainsRefusal
+          ? preservedPrefix
+          : `${preservedPrefix} ${failedSummary ? this.lines.failed(failedSummary) : this.lines.noReceipt}`;
+      } else {
+        guardedReply = failedSummary
+          ? this.lines.failed(failedSummary)
+          : dryRunReceipts.length > 0 && verifiedReceipts.length === 0
+            ? this.lines.dryRunOnly
+            : this.lines.noReceipt;
+      }
+      cautionNotice =
+        extraUngrounded[base.ungroundedSpans.length]?.reason ??
+        `ONNX NLI verifier (${this.onnxAdapter.id}) flagged ungrounded span.`;
+    }
+
     return {
       ...base,
       verified: extraUngrounded.length === 0,
       ungroundedSpans: extraUngrounded,
+      ...(guardedReply ? { guardedReply } : {}),
+      ...(cautionNotice ? { cautionNotice } : {}),
+      ...(preservedPrefix ? { preservedPrefix } : {}),
       latencyMs: base.latencyMs + Math.max(0, performance.now() - started),
     };
   }

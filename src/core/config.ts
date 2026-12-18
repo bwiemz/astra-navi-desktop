@@ -1179,6 +1179,20 @@ export const ConfigSchema = z.object({
     })
     .prefault({}),
   /**
+   * Phase v7.3 Truthfulness, Single-Pass Conformal Calibration, Non-Receipt Anti-Sycophancy &
+   * Prefix GBNF Mood-Tag Grammar controls (`CLM-180`).
+   */
+  truthfulness: z
+    .object({
+      onnxSpanVerifierEnabled: z.boolean().default(true),
+      singlePassAbstentionEnabled: z.boolean().default(true),
+      conformalAlpha: z.number().min(0.01).max(0.25).default(0.05),
+      abstentionInflationCeiling: z.number().min(0.01).max(0.1).default(0.03),
+      antiSycophancyMode: z.enum(["off", "balanced", "strict"]).default("balanced"),
+      prefixMoodGbnfEnabled: z.boolean().default(true),
+    })
+    .prefault({}),
+  /**
    * Opt-in Overnight Self-Distillation Fine-Tuning (SDFT) QLoRA adaptation (`H2.2`):
    * Strictly OFF by default (`enabled: false`); runs ONLY when away, on AC power, idle, no game active,
    * GPU cool, and SA-4 taint-clean, with Ed25519 signing and 1-click atomic rollback.

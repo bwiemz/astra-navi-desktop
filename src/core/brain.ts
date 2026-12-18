@@ -58,9 +58,11 @@ import {
   classifyUserPushback,
   EvidenceAnchoredStanceController,
   evaluateAiChaperoneReply,
+  shouldHoldForNonReceiptStanceCheck,
   type AiChaperoneEvaluation,
   type StanceEvaluationResult,
 } from "./evidenceStancePolicy.ts";
+import { buildPrefixMoodGbnfGrammar, formatDeterministicVoiceAndPlainReply, shouldHoldSentenceForFormatRepair } from "./moodGrammarFormatter.ts";
 import {
   buildToolReceiptsFromCalls,
   CpuSpanVerifier,
@@ -82,6 +84,7 @@ import {
   computeStreamingSpanEntropy,
   ConformalCalibrationStore,
   evaluateConformalAbstention,
+  evaluateSinglePassConformalAbstention,
   runConditionalKleSampling,
   type ConformalAbstentionDecision,
   type ConformalModelTier,
@@ -151,7 +154,6 @@ import {
   countSpokenProseSentences,
   hasEchoedAppMarker,
   hasSpokenInlineMarkup,
-  sanitizeSpokenReply,
   stripEchoedAppMarkers,
 } from "./voice/speechText.ts";
 import { createInterruptionHold, type HoldTimers, type InterruptionHold } from "./talkOverHold.ts";
@@ -2121,6 +2123,7 @@ export class Brain {
     userText: string;
     tokenLogprobs: readonly TokenLogprobEntry[];
     strictVerified: boolean;
+    isVoiceTurn?: boolean;
     hiddenStateProbeUrl: string;
     session: unknown;
     hookCtx: TurnHookContext | null;
@@ -2173,10 +2176,12 @@ export class Brain {
       input.hookCtx.flags.tier1EntropyReport = tier1;
     }
 
+    const useSinglePassVoice = input.isVoiceTurn === true && this.deps.config.value.truthfulness?.singlePassAbstentionEnabled !== false;
     let kleResult = null;
     // On a marked turn, null where the side question would not stay on this PC: no KLE then.
     const ask = this.samplerAsk(input.userText);
     if (
+      !useSinglePassVoice &&
       tier1 &&
       tier1.shouldEscalateToKle &&
       !this.activeTurnLeavesMachine &&
@@ -2220,14 +2225,9 @@ export class Brain {
       }
     }
 
-    const decision = evaluateConformalAbstention({
-      replyText: input.candidateReply,
-      profile,
-      tier1,
-      kle: kleResult,
-      probeUncertainty,
-      strictVerifiedMode: input.strictVerified,
-    });
+    const decision = useSinglePassVoice
+      ? evaluateSinglePassConformalAbstention({ replyText: input.candidateReply, tokenLogprobs: input.tokenLogprobs, profile, strictVerifiedMode: input.strictVerified, abstentionInflationCeiling: this.deps.config.value.truthfulness?.abstentionInflationCeiling })
+      : evaluateConformalAbstention({ replyText: input.candidateReply, profile, tier1, kle: kleResult, probeUncertainty, strictVerifiedMode: input.strictVerified });
     this.lastConformalDecision = decision;
     if (input.hookCtx) {
       input.hookCtx.flags.conformalDecision = decision;
@@ -5699,9 +5699,10 @@ export class Brain {
           Boolean(deps.conformalCalibrationStore) ||
           Boolean(deps.hiddenStateProbeClient) ||
           Boolean(strictCfg.calibrationPath));
-      // Its replacement line is in the language she is set to speak.
+      const truthCfg = deps.config.value.truthfulness;
+      const activeOnnxVerifier = truthCfg?.onnxSpanVerifierEnabled !== false ? deps.onnxSpanVerifier : undefined;
       const preFlushVerifier = new CpuSpanVerifier({
-        ...(deps.onnxSpanVerifier ? { onnxAdapter: deps.onnxSpanVerifier } : {}),
+        ...(activeOnnxVerifier ? { onnxAdapter: activeOnnxVerifier } : {}),
         language: deps.config.value.language,
       });
       // P0-1 & P0-2: In Strict Verified Mode and on follow-through correction turns, buffer ALL
@@ -5712,10 +5713,16 @@ export class Brain {
       this.evidenceStancePolicy.beginTurn();
       const hasAnchoredPushback =
         !isNonCorrectionEvent &&
-        this.evidenceStancePolicy.listActiveAnchors().length > 0 &&
-        classifyUserPushback(this.requestOwnWords || effectiveMessageText).isPushback;
+        ((this.evidenceStancePolicy.listActiveAnchors().length > 0 &&
+          classifyUserPushback(this.requestOwnWords || effectiveMessageText).isPushback) ||
+          shouldHoldForNonReceiptStanceCheck(
+            this.requestOwnWords || effectiveMessageText,
+            this.evidenceStancePolicy,
+            truthCfg?.antiSycophancyMode,
+          ));
       const MAX_SPOKEN_PROSE_SENTENCES = 3;
       let spokenProseSentencesEmitted = 0;
+      const customCharOverride = characterOverrideFromConfig(deps.config.value.character);
       if (
         !isNonCorrectionEvent &&
         (strictCfg.enabled || message.correction === true || hasAnchoredPushback)
@@ -5725,6 +5732,7 @@ export class Brain {
         this.moodStream.beginSentenceVerificationGate((sentence) => {
           if (
             hasEchoedAppMarker(sentence) ||
+            shouldHoldSentenceForFormatRepair(sentence, customCharOverride) ||
             !preFlushVerifier.verifySync(sentence, [], {
               priorReadReceipts: this.sessionReadReceipts,
             }).verified ||
@@ -5816,6 +5824,7 @@ export class Brain {
           },
           onPromptProgress: waiting.progress,
           ...(wantsConformalCapture ? { logprobs: true, topLogprobs: 10 } : {}),
+          ...(truthCfg?.prefixMoodGbnfEnabled !== false && !isNonCorrectionEvent && Object.keys(functions).length === 0 && ttcDecision.thoughtTokens === 0 ? { grammar: buildPrefixMoodGbnfGrammar() } : {}),
           onStepTelemetry: (telemetry: ManagedLlamaStepTelemetry) => {
             stepTelemetries.push(telemetry);
             if (Array.isArray(telemetry.logprobs) && telemetry.logprobs.length > 0) {
@@ -5986,7 +5995,7 @@ export class Brain {
           let candidateText = held.text;
 
           if (!isNonCorrectionEvent && candidateText.trim().length > 0) {
-            const evidenceForAsync = deps.onnxSpanVerifier
+            const evidenceForAsync = activeOnnxVerifier
               ? this.buildTurnEvidenceText(effectiveMessageText)
               : undefined;
             if (this.tracedCalls.length > 0) {
@@ -5998,7 +6007,7 @@ export class Brain {
                 verifiedMutated = true;
                 if (outcomeGuard.cautionNotice) preFlushCaution = outcomeGuard.cautionNotice;
               }
-              const spanCheck = deps.onnxSpanVerifier
+              const spanCheck = activeOnnxVerifier
                 ? await preFlushVerifier.verifyAsync(candidateText, turnReceipts, evidenceForAsync)
                 : preFlushVerifier.verifySync(candidateText, turnReceipts);
               if (!spanCheck.verified) {
@@ -6032,7 +6041,7 @@ export class Brain {
                 }
               }
             } else {
-              const zeroSpan = deps.onnxSpanVerifier
+              const zeroSpan = activeOnnxVerifier
                 ? await preFlushVerifier.verifyAsync(candidateText, [], evidenceForAsync, {
                     priorReadReceipts: this.sessionReadReceipts,
                   })
@@ -6066,6 +6075,7 @@ export class Brain {
                 userText: effectiveMessageText,
                 tokenLogprobs: turnLogprobs,
                 strictVerified: strictCfg.enabled,
+                isVoiceTurn: message.spoken === true,
                 hiddenStateProbeUrl: strictCfg.hiddenStateProbeUrl,
                 session,
                 hookCtx,
@@ -6107,6 +6117,7 @@ export class Brain {
             const stanceEval = this.evidenceStancePolicy.evaluateReplyAgainstStance({
               userMessage: this.requestOwnWords || effectiveMessageText,
               candidateReply: candidateText,
+              nonReceiptMode: truthCfg?.antiSycophancyMode,
             });
             this.lastStanceEvaluation = stanceEval;
             if (stanceEval.sycophanticFlipBlocked) {
@@ -6128,18 +6139,13 @@ export class Brain {
                 spokenSanitized = true;
               }
             }
-            if (message.spoken && !isNonCorrectionEvent) {
-              const remainingBudget = Math.max(
-                0,
-                MAX_SPOKEN_PROSE_SENTENCES - spokenProseSentencesEmitted,
-              );
-              const cleanedSpoken = sanitizeSpokenReply(candidateText, {
-                maxProseSentences: remainingBudget,
+            if (!isNonCorrectionEvent) {
+              const fmt = formatDeterministicVoiceAndPlainReply(candidateText, {
+                mode: message.spoken ? "spoken" : "plain",
+                ...(message.spoken ? { maxSentences: Math.max(0, MAX_SPOKEN_PROSE_SENTENCES - spokenProseSentencesEmitted) } : {}),
+                characterOverride: customCharOverride,
               });
-              if (cleanedSpoken !== candidateText) {
-                candidateText = cleanedSpoken;
-                spokenSanitized = true;
-              }
+              if (fmt.changed) { candidateText = fmt.text; spokenSanitized = true; }
             }
             if (
               hadPreToolText &&
@@ -6166,10 +6172,11 @@ export class Brain {
           this.moodStream.flush();
           rawFullReplyForFollowThrough = this.replyText;
           if (!isNonCorrectionEvent && this.replyText.trim().length > 0) {
-            const evidenceForAsync = deps.onnxSpanVerifier
+            this.evidenceStancePolicy.recordNonReceiptStance(this.requestOwnWords || effectiveMessageText, this.replyText);
+            const evidenceForAsync = activeOnnxVerifier
               ? this.buildTurnEvidenceText(effectiveMessageText)
               : undefined;
-            const zeroSpan = deps.onnxSpanVerifier
+            const zeroSpan = activeOnnxVerifier
               ? await preFlushVerifier.verifyAsync(this.replyText, [], evidenceForAsync, {
                   priorReadReceipts: this.sessionReadReceipts,
                 })

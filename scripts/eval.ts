@@ -223,6 +223,7 @@ import { Hands } from "../src/core/hands.ts";
 import { inferProvenanceClass, isActiveMemory, MemoryStore } from "../src/core/memory.ts";
 import { MissionControl } from "../src/core/missions.ts";
 import { isDownloaded, resolveBrain } from "../src/core/models.ts";
+import { createDefaultOnnxSpanVerifier } from "../src/core/onnxSpanVerifier.ts";
 import type { PlatformAdapter } from "../src/core/platform/adapter.ts";
 import {
   LlamaVisionSidecar,
@@ -1535,9 +1536,11 @@ const world = makeWorld(
 );
 let runIndex = 0;
 
+const defaultOnnxSpanVerifier = createDefaultOnnxSpanVerifier();
 const brain: Brain = new Brain({
   config,
   memory,
+  ...(defaultOnnxSpanVerifier ? { onnxSpanVerifier: defaultOnnxSpanVerifier } : {}),
   recall,
   privateDirs: [dataDir()],
   environment,

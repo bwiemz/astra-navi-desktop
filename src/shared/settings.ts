@@ -43,6 +43,7 @@ import type { OnboardingShippingBridge } from "./v61OnboardingShippingIpc.ts";
 import type { ComputeAudioBridge } from "./v62ComputeAudioIpc.ts";
 import type { ContinuityReachyBridge } from "./v63ContinuityReachyIpc.ts";
 import type { MemoryV7Bridge } from "./v71MemoryIpc.ts";
+import type { TruthfulnessBridge } from "./v73TruthfulnessIpc.ts";
 import type {
   Dreaming3CompartmentsBridge,
   PluginsFormalVerificationBridge,
@@ -1734,6 +1735,8 @@ export interface SettingsBridge {
   };
   /** Phase v7.1 Track 2: Procedural skill compilation (Memp/WASI-0.3) & opt-in visual episodic memory controls. */
   memoryV7?: MemoryV7Bridge;
+  /** Phase v7.3 Track 2: CPU ONNX span verifier, single-pass conformal α, anti-sycophancy stance & prefix GBNF mood grammar. */
+  truthfulness?: TruthfulnessBridge;
 }
 
 export type PosturePresetId = "companion" | "desktop-helper" | "full-ship-ai";

@@ -1150,6 +1150,8 @@ export interface ChatSessionPromptOptions {
   topK?: number;
   tokenBias?: unknown;
   budgets?: unknown;
+  /** Optional `llama.cpp` GBNF grammar string (attached strictly when `tools.length === 0` and thinking is off). */
+  grammar?: string;
   /**
    * The turn's time budget (not `budgets`, the thought-token budget): once it says wrap up, the
    * shared tool loop starts no further tool step and finishes with a tool-free wrap-up.

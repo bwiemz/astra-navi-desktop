@@ -68,6 +68,7 @@ import { type MemoryConnectorManager } from "../core/memoryConnectors/index.ts";
 import type { McpHub } from "../core/mcpClient.ts";
 import type { MissionBoard } from "../core/missionPlan.ts";
 import type { NoticeWatch } from "../core/notices.ts";
+import type { OnnxSpanVerifierStatus } from "../core/onnxSpanVerifier.ts";
 import type { OfflineState } from "../core/offlineCoordinator.ts";
 import { dataDir, resolveBundledRoot, stationDir } from "../core/paths.ts";
 import { type LlamaVisionSidecar } from "../core/visionSidecar.ts";
@@ -157,6 +158,7 @@ import {
 import { registerLessonsIpc } from "./settingsHandlers/lessonsIpc.ts";
 import { registerStoriesSettingsIpc, type StoriesAccess } from "./settingsHandlers/storiesIpc.ts";
 import { registerVocabularyIpc } from "./settingsHandlers/vocabularyIpc.ts";
+import { registerTruthfulnessIpc } from "./settingsHandlers/truthfulnessIpc.ts";
 import {
   applyExpressiveGpuTtsPatch,
   registerVoiceHardwareIpc,
@@ -405,6 +407,7 @@ export interface SettingsIpcDeps {
   configureSmartTurn?(
     patch: SmartTurnConfigureRequest,
   ): Promise<SmartTurnStatusView> | SmartTurnStatusView;
+  onnxSpanVerifierStatus?(): OnnxSpanVerifierStatus | null;
   dataDir?(): string;
   workspaceDir?(): string;
   memoryOs?(): MemoryOsStore | null;
@@ -1563,6 +1566,15 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       expressiveTtsStatus: deps.expressiveTtsStatus,
       smartTurnStatus: deps.smartTurnStatus,
       configureSmartTurn: deps.configureSmartTurn,
+      dataDir: deps.dataDir,
+    });
+
+    registerTruthfulnessIpc({
+      config,
+      assertSettingsWindow,
+      assertDataUnlocked,
+      isDataLocked,
+      onnxSpanVerifierStatus: deps.onnxSpanVerifierStatus,
       dataDir: deps.dataDir,
     });
 

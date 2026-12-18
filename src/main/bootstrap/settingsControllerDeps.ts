@@ -729,6 +729,7 @@ export function buildSettingsControllerDeps(
     expressiveTtsStatus: () => voice.expressiveTtsStatus(),
     smartTurnStatus: () => voice.smartTurnStatus(),
     configureSmartTurn: (patch) => voice.configureSmartTurn(patch),
+    onnxSpanVerifierStatus: () => ctx.getDaemon()?.getOnnxSpanVerifierStatus() ?? null,
     dataDir: () => ctx.getDaemon()?.getDataDir() ?? dataDir(),
     workspaceDir: () => ctx.getDaemon()?.getEnvironment()?.workspace ?? workspaceDir(),
     memoryOs: () => ctx.getDaemon()?.getMemoryOs() ?? null,
