@@ -360,7 +360,12 @@ import {
   characterOverrideFromConfig,
   replaceInternalCaptain,
 } from "./characterLayer.ts";
-import { describeRecalled, filterSupersededMemories, type Recall } from "./recall.ts";
+import {
+  describeRecalled,
+  describeRecalledForTurn,
+  filterSupersededMemories,
+  type Recall,
+} from "./recall.ts";
 import { desktopLayout } from "./desktop.ts";
 import { SCREEN_MARK } from "./watch.ts";
 import { createDesktopTools, type DesktopServices } from "./desktopTools.ts";
@@ -5700,6 +5705,7 @@ export class Brain {
       // OutcomeLedger / CpuSpanVerifier complete. On ordinary-mode 0-tool turns, arm sentence-level
       // pre-emission verification so clean banter streams at each sentence boundary while ANY
       // unverified completion claim escalates into full hold with ZERO leaked UI/TTS tokens.
+      this.evidenceStancePolicy.beginTurn();
       const hasAnchoredPushback =
         !isNonCorrectionEvent &&
         this.evidenceStancePolicy.listActiveAnchors().length > 0 &&
@@ -5946,7 +5952,7 @@ export class Brain {
         if (this.sessionReadReceipts.length > 50) {
           this.sessionReadReceipts = this.sessionReadReceipts.slice(-50);
         }
-        this.evidenceStancePolicy.ingestVerifiedReceipts(turnReceipts);
+        this.evidenceStancePolicy.ingestVerifiedReceipts(turnReceipts, this.tracedCalls);
         (deps.emit as (ev: BrainEvent | ToolReceiptsBrainEvent) => void)({
           type: "tool-receipts",
           receipts: turnReceipts,
@@ -7533,7 +7539,7 @@ export class Brain {
           ? filterSupersededMemories(freshAll, memory.all(), trimmed)
           : freshAll;
         if (fresh.length > 0) {
-          const described = describeRecalled(fresh, userAddress);
+          const described = describeRecalledForTurn(fresh, trimmed, userAddress);
           if (process.env["AI_CHAN_DEBUG"]) {
             console.log(`\n[brain] notes brought back:\n${described}`);
           }

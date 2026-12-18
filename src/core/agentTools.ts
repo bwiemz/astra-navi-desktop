@@ -18,6 +18,10 @@ import {
 } from "./coactRouter.ts";
 import { disclosedKindsForTool, type CostAuditInput } from "./costAudit.ts";
 import {
+  getSharedCrossLingualVerifier,
+  type CrossLingualVerifier,
+} from "./crossLingualVerifier.ts";
+import {
   arrangeWindows,
   CLIPBOARD_QUICK_ACTIONS,
   dispatchClipboardQuickAction,
@@ -51,10 +55,13 @@ import {
   type MemoryStore,
 } from "./memory.ts";
 import {
+  addCrossScriptTransliterationWords,
   addKatakanaRomajiWords,
   addressTermsFor,
   classifyNoteProvenance,
   contentWords,
+  deriveProvenanceEnvelope,
+  normalizeProvenanceText,
   ownerReferencesOldNoteCrossScript,
   provenanceMark,
   RELATED_MEANING,
@@ -62,6 +69,7 @@ import {
   SIMILAR_MEANING,
   SIMILAR_SHARE,
 } from "./memoryProvenance.ts";
+import { mayDisagree } from "./polarity.ts";
 import {
   frameUntrustedConnectorRecords,
   normalizeConnectorKind,
@@ -307,6 +315,8 @@ export interface ToolHost {
   memory: MemoryStore;
   /** Finds memories by meaning. Without it, her recall tool matches on shared words. */
   recall?: Recall;
+  /** Optional Phase v7.1 2-stage cross-script & NLI verifier (`multilingual-e5-small` + `mDeBERTa-v3`). */
+  crossLingualVerifier?: CrossLingualVerifier;
   /** Opt-in local-only untrusted memory connector manager (F18a/F18b). */
   connectors?: MemoryConnectorManager;
   /** Progressive SKILL.md loader (F19b); imported skills are untrusted & never auto-injected. */
@@ -1697,6 +1707,69 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
           const old = replaces ? host.memory.get(replaces) : undefined;
           const address = host.userAddress?.()?.trim() || "Captain";
           const addressTerms = addressTermsFor(address);
+          const offMachine = host.isOffMachineRoute?.() === true;
+          const isTaintedBeforeSave =
+            host.policy().readOutsideText === true || (localOnly !== null && localOnly.length > 0);
+          const ownerMessages = host.ownerWords?.() ?? [];
+          const latestOwnerNorm = normalizeProvenanceText(
+            ownerMessages[ownerMessages.length - 1] ?? host.turnOwnerText?.() ?? "",
+          );
+          const ownerCorrectionCue =
+            /\b(?:actually|instead\s+of|not\s+[a-z0-9]|no[,.]?\s+(?:wait|my|it|that|i\b)|now,?\s+not\b|switched\s+from|moved\s+to|relocated\s+to|changed\s+(?:from|to)|fix\s+that|correct\s+that|update\s+that)\b|じゃなくて|ではなく|違う|直して|修正して|不是|改为|改成|其实/i.test(
+              latestOwnerNorm,
+            );
+          const mangledHexReplaces =
+            unknown !== undefined && /^[0-9a-f]{4,16}$/i.test(unknown.trim());
+          const hasSemanticTopK = typeof host.recall?.closestTopK === "function";
+
+          // Phase v7.1: When `replaces` is omitted or mangled opaque hex on a clean local owner
+          // correction, pre-resolve the implicit candidate note so entailment & provenance treat
+          // unchanged words as inherited from the corrected note instead of downgrading to inferred.
+          const closestTop =
+            offMachine || !host.recall?.closestTopK
+              ? []
+              : await host.recall.closestTopK(input.text, [input.kind], 3);
+          let implicitOld: Memory | undefined;
+          if (
+            old === undefined &&
+            !offMachine &&
+            !isTaintedBeforeSave &&
+            hasSemanticTopK &&
+            (ownerCorrectionCue || mangledHexReplaces)
+          ) {
+            const sameKindActive = host.memory
+              .all()
+              .filter((m) => m.kind === input.kind && isActiveMemory(m) && !isHeldForReview(m));
+            const orderedPool: Memory[] = [];
+            const seenPool = new Set<string>();
+            for (const hit of closestTop) {
+              if (hit.memory.kind === input.kind && !seenPool.has(hit.memory.id)) {
+                seenPool.add(hit.memory.id);
+                orderedPool.push(hit.memory);
+              }
+            }
+            for (const m of sameKindActive) {
+              if (seenPool.has(m.id)) continue;
+              seenPool.add(m.id);
+              orderedPool.push(m);
+            }
+            for (const cand of orderedPool) {
+              const crossRef = ownerReferencesOldNoteCrossScript(
+                cand.text,
+                input.text,
+                ownerMessages,
+                addressTerms,
+              );
+              const polarityDiff = mayDisagree(input.text, cand.text);
+              const wordRel = sharedWordShare(cand.text, input.text, addressTerms) >= 0.45;
+              if (crossRef || polarityDiff || wordRel) {
+                implicitOld = cand;
+                break;
+              }
+            }
+          }
+          const effectiveOld = old ?? implicitOld;
+
           // Write-time entailment (#165): a note with a number the turn never held is refused.
           // One the turn does not otherwise ground is kept, but only as her reading.
           let groundedInTurn = true;
@@ -1706,12 +1779,12 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
             // keeps were told to her before this turn. A note saved after a local-only read
             // replaces nothing, so it borrows nothing.
             const corrected =
-              old !== undefined &&
+              effectiveOld !== undefined &&
               localOnly === null &&
-              isActiveMemory(old) &&
-              !isHeldForReview(old) &&
-              old.kind === input.kind
-                ? old
+              isActiveMemory(effectiveOld) &&
+              !isHeldForReview(effectiveOld) &&
+              effectiveOld.kind === input.kind
+                ? effectiveOld
                 : undefined;
             // Her prompt gives her today's date, and an episode note is asked to carry it.
             const today = host.now?.() ?? new Date();
@@ -1730,12 +1803,10 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
                 return `That failed: write-time memory entailment check rejected this note because it is not grounded in the current turn (${detail}).`;
               }
             }
-            const isTaintedTurn =
-              host.policy().readOutsideText === true || (localOnly !== null && localOnly.length > 0);
             // Only his words can ask: "note" in what a tool said, or in her own reply to a
             // refused note, is not him asking.
             const explicitRememberAsk =
-              !isTaintedTurn &&
+              !isTaintedBeforeSave &&
               /\b(?:remember|note|save\s+(?:this|that))\b|覚え|记住/i.test(
                 host.turnOwnerText?.() ?? "",
               );
@@ -1748,6 +1819,7 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
             const measured = changed.length > 0 ? changed : noteWords;
             const turnWords = contentWords(verbatimEvidence, addressTerms);
             addKatakanaRomajiWords(verbatimEvidence, turnWords);
+            addCrossScriptTransliterationWords(verbatimEvidence, turnWords);
             const wordShare =
               measured.length === 0
                 ? 0
@@ -1796,26 +1868,61 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
           // means, and whether a plain save is about to sit beside a near-copy.
           // On a route that leaves this machine her reply may not carry another saved note's
           // text, so nothing is looked up to compare against: words alone decide the relation.
-          const offMachine = host.isOffMachineRoute?.() === true;
+          const isTaintedTurn = host.policy().readOutsideText === true;
           const closest = offMachine
             ? null
-            : ((await host.recall?.closest(input.text, [input.kind])) ?? null);
-          const ownerMessages = host.ownerWords?.() ?? [];
-          const classified = classifyNoteProvenance({
+            : (closestTop[0] ?? (await host.recall?.closest(input.text, [input.kind])) ?? null);
+          let classified = classifyNoteProvenance({
             noteText: input.text,
             ownerMessages,
             addressTerms,
-            ...(old
+            ...(effectiveOld
               ? {
                   replacing: {
-                    text: old.text,
-                    told: inferProvenanceClass(old) === "owner_direct",
+                    text: effectiveOld.text,
+                    told: inferProvenanceClass(effectiveOld) === "owner_direct",
                   },
                 }
               : {}),
           });
+          // Phase v7.1 Stage B cross-script verifier (`multilingual-e5-small` + `mDeBERTa-v3-xnli`):
+          // Only escalates when Stage A returned `agent_inferred` on a clean local turn with owner speech.
+          const verifier =
+            host.crossLingualVerifier ?? (!offMachine ? getSharedCrossLingualVerifier() : null);
+          if (
+            classified === "agent_inferred" &&
+            !isTaintedTurn &&
+            groundedInTurn &&
+            ownerMessages.length > 0 &&
+            verifier &&
+            (verifier.isE5OnDisk() || verifier.isNliOnDisk())
+          ) {
+            const stageB = await verifier.verifyOwnerProvenance({
+              noteText: input.text,
+              ownerMessages,
+              addressTerms,
+              ...(effectiveOld
+                ? {
+                    replacing: {
+                      text: effectiveOld.text,
+                      told: inferProvenanceClass(effectiveOld) === "owner_direct",
+                    },
+                  }
+                : {}),
+              allowNli: verifier.isNliOnDisk(),
+            });
+            if (stageB.entailed && stageB.keyDetailsValid && !stageB.rejectedPoisonOrSpoof) {
+              classified = stageB.provenanceClass;
+            }
+          }
           // A note this turn does not ground is her reading, whatever his older messages hold.
-          const provenanceClass = groundedInTurn ? classified : "agent_inferred";
+          const provenanceClass = groundedInTurn && !isTaintedTurn ? classified : "agent_inferred";
+          const provenanceEnvelope = deriveProvenanceEnvelope({
+            provenanceClass,
+            source: "explicit",
+            tainted: isTaintedTurn,
+            trust: isTaintedTurn ? "untrusted" : "trusted",
+          });
           const reason =
             provenanceClass === "owner_direct"
               ? "You said this."
@@ -1825,13 +1932,24 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
             text: input.text,
             source: "explicit" as const,
             provenanceClass,
+            provenanceBadgeClass: provenanceEnvelope.badgeClass,
             reason,
           };
 
           if (replaces) {
-            const crossScriptRef =
+            let crossScriptRef =
               old !== undefined &&
               ownerReferencesOldNoteCrossScript(old.text, input.text, ownerMessages, addressTerms);
+            if (!crossScriptRef && old !== undefined && verifier && !offMachine) {
+              const contra = await verifier.verifyContradiction({
+                newText: input.text,
+                existingText: old.text,
+                ownerMessages,
+                addressTerms,
+                allowNli: verifier.isNliOnDisk(),
+              });
+              if (contra.related) crossScriptRef = true;
+            }
             const result = await host.memory.correct(replaces, note, {
               relatedByMeaning:
                 (closest?.memory.id === replaces && closest.score >= RELATED_MEANING) ||
@@ -1849,6 +1967,99 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
               return `Nothing was changed: note ${old.id} has kind "${old.kind}", not "${input.kind}". Call remember again with kind: "${old.kind}" and replaces: "${old.id}".`;
             }
             return describeCorrection(result, address, (id) => host.memory.get(id), offMachine);
+          }
+
+          // Phase v7.1 Target-Free Semantic Supersession:
+          // When `replaces` is omitted or mangled opaque hex, retrieve top-3 active same-kind notes
+          // via `multilingual-e5-small` + slot/cross-script matching and automatically bi-temporally
+          // close superseded notes (`valid_until = now`, `supersededById = newId`) on owner-authorized
+          // contradiction. Strictly blocks `[EXTERNAL:untrusted]` / `[QUOTED:third_party]` (`0.0` authority).
+          if (
+            !offMachine &&
+            !isTaintedTurn &&
+            hasSemanticTopK &&
+            (unknown === undefined || mangledHexReplaces) &&
+            provenanceEnvelope.badgeClass === "owner_told" &&
+            provenanceEnvelope.writeAuthority > 0
+          ) {
+            const sameKindActive = host.memory
+              .all()
+              .filter((m) => m.kind === input.kind && isActiveMemory(m) && !isHeldForReview(m));
+            const seenCandIds = new Set<string>();
+            const supersedeCandidates: Memory[] = [];
+            for (const entry of closestTop) {
+              if (entry.memory.kind === input.kind && !seenCandIds.has(entry.memory.id)) {
+                seenCandIds.add(entry.memory.id);
+                supersedeCandidates.push(entry.memory);
+              }
+            }
+            for (const m of sameKindActive) {
+              if (supersedeCandidates.length >= 3) break;
+              if (seenCandIds.has(m.id)) continue;
+              const wordRel = sharedWordShare(m.text, input.text, addressTerms) >= 0.45;
+              const crossRel = ownerReferencesOldNoteCrossScript(
+                m.text,
+                input.text,
+                ownerMessages,
+                addressTerms,
+              );
+              const polarityRel = mayDisagree(input.text, m.text);
+              if (wordRel || crossRel || polarityRel) {
+                seenCandIds.add(m.id);
+                supersedeCandidates.push(m);
+              }
+            }
+
+            let targetToSupersede: Memory | null = null;
+            for (const cand of supersedeCandidates.slice(0, 3)) {
+              const polarityDiff = mayDisagree(input.text, cand.text);
+              const crossRef = ownerReferencesOldNoteCrossScript(
+                cand.text,
+                input.text,
+                ownerMessages,
+                addressTerms,
+              );
+              const shouldCheckContradiction =
+                unknown !== undefined || ownerCorrectionCue || polarityDiff || crossRef;
+              if (!shouldCheckContradiction) continue;
+
+              let contradicts = polarityDiff || (crossRef && ownerCorrectionCue);
+              if (!contradicts && verifier && (verifier.isE5OnDisk() || verifier.isNliOnDisk())) {
+                const verdict = await verifier.verifyContradiction({
+                  newText: input.text,
+                  existingText: cand.text,
+                  ownerMessages,
+                  addressTerms,
+                  allowNli: verifier.isNliOnDisk(),
+                });
+                contradicts = verdict.related && verdict.contradicts;
+              } else if (
+                !contradicts &&
+                (ownerCorrectionCue || unknown !== undefined) &&
+                sharedWordShare(cand.text, input.text, addressTerms) >= 0.45
+              ) {
+                contradicts = true;
+              }
+              if (contradicts) {
+                targetToSupersede = cand;
+                break;
+              }
+            }
+
+            if (targetToSupersede) {
+              const autoResult = await host.memory.correct(targetToSupersede.id, note, {
+                relatedByMeaning: true,
+                addressTerms,
+              });
+              if (autoResult.outcome === "replaced") {
+                return describeCorrection(
+                  autoResult,
+                  address,
+                  (id) => host.memory.get(id),
+                  offMachine,
+                );
+              }
+            }
           }
 
           const near = offMachine ? null : nearNote(host, input, closest, addressTerms);

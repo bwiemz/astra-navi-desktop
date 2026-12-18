@@ -1538,6 +1538,38 @@ export const SMART_TURN_V3_PIN = {
 } as const;
 
 /**
+ * Verified Phase v7.1 upstream cryptographic pin for `MoritzLaurer/mDeBERTa-v3-base-mnli-xnli` (`MIT`).
+ * Used strictly for write-time supersession & idle STALE dreaming cross-lingual NLI (never chat hot path).
+ * Exact 40-hex commit SHA, byte sizes, and SHA-256 digests verified directly against Hugging Face & local file hashes.
+ */
+export const MDEBERTA_V3_XNLI_PIN = {
+  id: "mdeberta-v3-base-mnli-xnli-int8",
+  spdxLicense: "MIT",
+  hfRepo: "MoritzLaurer/mDeBERTa-v3-base-mnli-xnli",
+  hfRevision: "8adb042d524ecd5c26d3e3ba0e3fbcf7e2d0864c",
+  onnx: {
+    filePath: "onnx/model_quantized.onnx",
+    size: 338_679_133,
+    sha256: "27c39e884c14b03cf46cfc5485971b6db70ff330220d93dfe729c63fde43af0e",
+  },
+  tokenizer: {
+    filePath: "tokenizer.json",
+    size: 16_331_396,
+    sha256: "3aca3ce69a0a35aeb144a52c4f1d41c4246b8785f8f398315cc8fb6b24057810",
+  },
+  spm: {
+    filePath: "spm.model",
+    size: 4_305_025,
+    sha256: "13c8d666d62a7bc4ac8f040aab68e942c861f93303156cc28f5c7e885d86d6e3",
+  },
+  config: {
+    filePath: "config.json",
+    size: 1_066,
+    sha256: "4e4430c95100d613df80fa01276f231931e1b535557cf62fbb3cc50323e50cca",
+  },
+} as const;
+
+/**
  * Explicit opt-in ONNX pins for Pipecat `smart-turn-v3` (`int8` verified upstream in Phase v7.0)
  * and Moonshine v2 incremental streaming checkpoints (still unverified placeholders -> fail closed).
  *

@@ -80,7 +80,7 @@ describe("Phase 2 Bi-Temporal SQLite Knowledge Graph (her.db Layout v5)", () => 
   });
 
   it("migrates a v4 database to Layout v5 preserving hash-chained actions and adding bi-temporal & FTS5 trigram tables", async () => {
-    expect(LAYOUT_VERSION).toBe(6);
+    expect(LAYOUT_VERSION).toBe(7);
     mkdirSync(dirname(dbFile), { recursive: true });
     const v4 = new DatabaseSync(dbFile);
     v4.exec(`
@@ -112,7 +112,7 @@ describe("Phase 2 Bi-Temporal SQLite Knowledge Graph (her.db Layout v5)", () => 
     const store = new HerStore(dbFile);
     try {
       expect(store.one<{ user_version: number }>("PRAGMA user_version")).toEqual({
-        user_version: 6,
+        user_version: 7,
       });
 
       const tables = store

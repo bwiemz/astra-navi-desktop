@@ -30,7 +30,7 @@ import {
   type PolicyScorer,
 } from "./epistemicPolicySeam.ts";
 import { TOOLS } from "./permissions.ts";
-import { splitAssertionClauses } from "./runtimeTruth.ts";
+import { detectClaimWithoutRememberSave, splitAssertionClauses } from "./runtimeTruth.ts";
 import { describeWrongSums, sumsIn } from "./sums.ts";
 import type { TracedCheck } from "./trace.ts";
 
@@ -320,9 +320,29 @@ export async function checkReply(turn: FinishedReply): Promise<Checked> {
     anySavedNotes &&
     turn.actionsRun === 0 &&
     !turn.refused &&
+    !/\b(?:pretty\s+sure|budget|file|\.txt|\.json|\.md)\b/i.test(message.text) &&
     /\b(?:actually|no[,.]?\s+(?:wait|my|i|her|his|it|that)|now,?\s+not\b|please\s+(?:fix|correct|update)|fix\s+that|correct\s+that)\b|違う|じゃなくて|直して|修正して|不是|改一下/i.test(
       message.text,
     );
+  const claimWithoutSave =
+    !message.event &&
+    turn.actionsRun === 0 &&
+    !turn.refused &&
+    detectClaimWithoutRememberSave(said, []).flagged;
+  const casualKeepAck =
+    !message.event &&
+    turn.actionsRun === 0 &&
+    !turn.refused &&
+    !/[?？]\s*$/.test(said.trim()) &&
+    !/\b(?:cannot|can't|won't|unable|not\s+saved|didn't\s+save|haven't\s+saved|if\s+you\s+(?:want|like|wish))\b|できない|できません|无法|不能/i.test(
+      said,
+    ) &&
+    ((keepAsked && /\bkeep\b[^.!?\n]{0,40}\bin\s+mind\b/i.test(said)) ||
+      (noteCorrectionPushback &&
+        (/^\W*(?:got it|gotcha|noted|fixed|updated|corrected|sorry|my bad|oops)\b/i.test(said) ||
+          /^(?:わかった|分かりました|了解|承知|ごめん|すみません|かしこまりました|好的|明白|收到|不好意思|抱歉)/u.test(
+            said.trim(),
+          ))));
   const updatingMemoryClaim =
     !message.event &&
     turn.actionsRun === 0 &&
@@ -333,14 +353,20 @@ export async function checkReply(turn: FinishedReply): Promise<Checked> {
       saysSheKeptIt(said)) ||
       (noteCorrectionPushback &&
         (saysSheKeptIt(said) ||
-          /^\W*(?:got it[,!.\s—–-]*)?(?:noted|updated|updating|fixed|fixing|corrected)(?:,?\s*(?:captain|\w+))?[!.\s—–-]/i.test(
+          claimWithoutSave ||
+          casualKeepAck ||
+          /^\W*(?:got it[,!.\s—–-]*)?(?:noted|updated|updating|fixed|fixing|corrected|that(?:'s|\s+is)\s+done)(?:,?\s*(?:captain|\w+))?[!.\s—–-]/i.test(
+            said,
+          ) ||
+          /\b(?:will|going\s+to|'ll)\s+(?:update|correct|fix|replace)\s+(?:that|the|your|my)\s+(?:note|memory)\b|\b(?:old\s+|prior\s+|previous\s+)?note\b[^.!?\n]{0,40}\bhas\s+been\s+(?:replaced|updated|corrected|archived)\b/i.test(
             said,
           ))) ||
       (anySavedNotes &&
         turn.unmatchedCompletionClaim === true &&
         /\b(?:fix|correct|update)\b/i.test(message.text)));
-  const keptClaim = (keepAsked && saysItIsKept(said)) || updatingMemoryClaim;
-  const sheKeptIt = keptClaim && (saysSheKeptIt(said) || updatingMemoryClaim);
+  const keptClaim =
+    (keepAsked && (saysItIsKept(said) || claimWithoutSave || casualKeepAck)) || updatingMemoryClaim;
+  const sheKeptIt = keptClaim && (saysSheKeptIt(said) || claimWithoutSave || casualKeepAck || updatingMemoryClaim);
   const keptUntrue =
     !turn.refused && (sheKeptIt || (keptClaim && nothingBehindIt && !turn.hadNotes));
   const claimsAction = claimsAnAction(said) || claimsExtraAction(said) || keptClaim;

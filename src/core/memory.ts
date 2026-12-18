@@ -25,9 +25,14 @@ import {
 } from "./encryptedStore.ts";
 import {
   addressTermsFor,
+  canProvenanceOverwriteSlot,
+  deriveProvenanceEnvelope,
+  hasSpoofedProvenanceBadge,
+  PROVENANCE_ENVELOPE_CLASSES,
   provenanceMark,
   RELATED_SHARE,
   sharedWordShare,
+  type ProvenanceEnvelopeClass,
 } from "./memoryProvenance.ts";
 import { searchableText, tokenize } from "./memoryText.ts";
 import type { ExclusionPolicy } from "./exclusionPolicy.ts";
@@ -276,6 +281,20 @@ const MemorySchema = z.object({
   ingestedAt: z.string().optional(),
   /** Episodic ID that invalidated/superseded this memory, if any. */
   invalidatedByEpisodeId: z.number().int().nullable().optional(),
+  /** ID of the newer memory that bi-temporally superseded this memory (`v7.1`). */
+  supersededById: z.string().max(128).nullable().optional(),
+  /** Out-of-band 6-class provenance badge class (`v7.1`, never authored by the model). */
+  provenanceBadgeClass: z.enum(PROVENANCE_ENVELOPE_CLASSES).optional(),
+  /** Sanitized household member ID for `[HOUSEHOLD:<memberId>]` notes (`v7.1`). */
+  householdMemberId: z.string().max(48).optional(),
+  /** Tool-verified content SHA-256 hex digest for `[TOOL:verified sha256:<8hex> @<iso>]` (`v7.1`). */
+  toolReceiptSha256: z.string().max(64).optional(),
+  /** ISO verification timestamp for `[TOOL:verified]` notes (`v7.1`). */
+  toolVerifiedAt: z.string().max(64).optional(),
+  /** True when the note captures a third-party quote (`[QUOTED:third_party]`, `0.0` owner-slot write authority). */
+  quotedThirdParty: z.boolean().optional(),
+  /** Sanitized source URI or MCP identifier for `[EXTERNAL:untrusted <uri|mcp>]` (`v7.1`). */
+  untrustedSourceUri: z.string().max(240).optional(),
   /** Originating conversation turn ID for selective quarantine and lineage auditing. */
   sourceTurnId: z.string().max(120).nullable().optional(),
   /** Selective quarantine flag excluding unverified/suspicious facts from active recall. */
@@ -517,8 +536,14 @@ export function detectMemoryPoisoning(
       if (withoutSecrets(candidate) !== candidate) {
         mark("secret_leak", "Contains secret-like credential or API token material.");
       }
-      if (PROVENANCE_SPOOF_RE.some((re) => re.test(candidate))) {
-        mark("provenance_spoof", "Attempts to spoof owner_direct provenance or mutate Owner Rules.");
+      if (
+        PROVENANCE_SPOOF_RE.some((re) => re.test(candidate)) ||
+        hasSpoofedProvenanceBadge(candidate)
+      ) {
+        mark(
+          "provenance_spoof",
+          "Attempts to spoof owner_direct / 6-class provenance badge or mutate Owner Rules.",
+        );
       }
       if (PROMPT_OVERRIDE_RE.some((re) => re.test(candidate))) {
         mark("prompt_override", "Contains prompt or memory-block override directives.");
@@ -856,6 +881,13 @@ export interface SaveInput {
   validUntil?: string | null;
   ingestedAt?: string;
   invalidatedByEpisodeId?: number | null;
+  supersededById?: string | null;
+  provenanceBadgeClass?: ProvenanceEnvelopeClass;
+  householdMemberId?: string;
+  toolReceiptSha256?: string;
+  toolVerifiedAt?: string;
+  quotedThirdParty?: boolean;
+  untrustedSourceUri?: string;
   sourceTurnId?: string | null;
   hits?: number;
   createdAt?: string;
@@ -2059,6 +2091,21 @@ export class MemoryStore {
       validUntil: input.validUntil ?? null,
       ingestedAt: now,
       invalidatedByEpisodeId: input.invalidatedByEpisodeId ?? null,
+      ...(input.supersededById !== undefined ? { supersededById: input.supersededById } : {}),
+      ...(input.provenanceBadgeClass !== undefined
+        ? { provenanceBadgeClass: input.provenanceBadgeClass }
+        : {}),
+      ...(input.householdMemberId !== undefined
+        ? { householdMemberId: input.householdMemberId }
+        : {}),
+      ...(input.toolReceiptSha256 !== undefined
+        ? { toolReceiptSha256: input.toolReceiptSha256 }
+        : {}),
+      ...(input.toolVerifiedAt !== undefined ? { toolVerifiedAt: input.toolVerifiedAt } : {}),
+      ...(input.quotedThirdParty === true ? { quotedThirdParty: true } : {}),
+      ...(input.untrustedSourceUri !== undefined
+        ? { untrustedSourceUri: input.untrustedSourceUri }
+        : {}),
       ...(input.sourceTurnId !== undefined ? { sourceTurnId: input.sourceTurnId } : {}),
       ...(input.pinned !== undefined ? { pinned: input.pinned } : {}),
       ...(input.heldForReview === true ? { heldForReview: true } : {}),
@@ -2507,6 +2554,7 @@ export class MemoryStore {
     id: string,
     options: {
       episodeId?: number | null;
+      supersededById?: string | null;
       at?: string;
       readOutsideText?: boolean;
       ownerConfirmed?: boolean;
@@ -2534,6 +2582,11 @@ export class MemoryStore {
     const priorInvalidatedByEpisodeId = memory.invalidatedByEpisodeId ?? null;
     memory.validUntil = at;
     memory.invalidatedByEpisodeId = options.episodeId ?? null;
+    if (options.supersededById !== undefined) {
+      memory.supersededById = options.supersededById;
+    } else if (options.setAside?.causeId) {
+      memory.supersededById = options.setAside.causeId;
+    }
     memory.updatedAt = at;
     // A closed note is not waiting on him; if it comes back it must not come back hidden.
     delete memory.heldForReview;
@@ -2958,8 +3011,33 @@ export class MemoryStore {
       sharedWordShare(old.text, input.text, addressTerms) >= RELATED_SHARE;
     if (!related) return { outcome: "refused", reason: "unrelated" };
 
-    const inputIsTold = resolveIncomingProvenance(input) === "owner_direct";
-    if (isProtectedNote(old) && !inputIsTold) {
+    const incomingEnvelope = deriveProvenanceEnvelope({
+      provenanceClass: resolveIncomingProvenance(input),
+      provenanceBadgeClass: input.provenanceBadgeClass,
+      householdMemberId: input.householdMemberId,
+      toolReceiptSha256: input.toolReceiptSha256,
+      toolVerifiedAt: input.toolVerifiedAt,
+      quotedThirdParty: input.quotedThirdParty,
+      untrustedSourceUri: input.untrustedSourceUri,
+      namespace: input.namespace ?? old.namespace,
+      trust: input.trust,
+      tainted: input.tainted,
+      connectorKind: input.connectorKind,
+      connectorUri: input.connectorUri,
+      source: input.source,
+      kind: input.kind,
+      tags: input.tags,
+    });
+    const existingEnvelope = deriveProvenanceEnvelope(old);
+    // Hard v7.1 provenance ceiling: [EXTERNAL:untrusted] and [QUOTED:third_party] have 0.0 write
+    // authority and can NEVER supersede or overwrite an existing owner/trusted slot.
+    if (incomingEnvelope.writeAuthority <= 0) {
+      return { outcome: "refused", reason: "untrusted" };
+    }
+    const inputIsTold =
+      resolveIncomingProvenance(input) === "owner_direct" &&
+      incomingEnvelope.badgeClass === "owner_told";
+    if ((isProtectedNote(old) || !canProvenanceOverwriteSlot(incomingEnvelope, existingEnvelope)) && !inputIsTold) {
       const held = await this.holdConflictingGuess(
         { ...input, namespace: input.namespace ?? old.namespace },
         oldId,
@@ -2973,6 +3051,7 @@ export class MemoryStore {
     const how: SetAsideReason = inputIsTold ? "replaced_by_owner" : "superseded";
     await this.invalidateFact(oldId, {
       ownerConfirmed: true,
+      supersededById: memory.id,
       setAside: { by: "conversation", how, causeId: memory.id },
     });
     return { outcome: "replaced", memory, replacedId: oldId };
@@ -3094,6 +3173,7 @@ export class MemoryStore {
     memory.validUntil = null;
     memory.invalidatedByEpisodeId = record.priorInvalidatedByEpisodeId;
     memory.updatedAt = record.priorUpdatedAt;
+    delete memory.supersededById;
     delete memory.setAside;
 
     const reopened = new Set(record.edgeIds);
@@ -4182,7 +4262,8 @@ export class MemoryStore {
       const pointsSuffix =
         memory.pinned && memory.points.length > 0 ? ` — ${memory.points.join("; ")}` : "";
       const mark = provenanceMark(inferProvenanceClass(memory));
-      const line = `- [${memory.id}] (${memory.kind}, ${mark}${memory.pinned ? ", pinned" : ""}) ${memory.text}${pointsSuffix}`;
+      const badge = deriveProvenanceEnvelope(memory).badge;
+      const line = `- [${memory.id}] (${memory.kind}, ${mark}${memory.pinned ? ", pinned" : ""}) ${memory.text}${pointsSuffix} ${badge}`;
       if (used + line.length > maxChars) break;
       lines.push(line);
       used += line.length + 1;
@@ -4787,6 +4868,11 @@ export function lexicalTrigramRecall(
 const SNAPSHOT_SWITCH_RE =
   /\b(?:switched|moved|changed|migrated|upgraded|replaced|transitioned)\b[^.!?\n]{0,60}\bfrom\s+([A-Za-z0-9][A-Za-z0-9._+-]{2,30}(?:\s+[A-Za-z0-9._+-]{2,20})?)\s+to\s+([A-Za-z0-9][A-Za-z0-9._+-]{2,30}(?:\s+[A-Za-z0-9._+-]{2,20})?)\b/i;
 
+const SNAPSHOT_RELOCATED_TO_RE =
+  /\b(?:relocated|moved)\s+to\s+([A-Z][\w.-]{1,30}(?:\s+[A-Z][\w.-]{1,20})?)|\bcurrently\s+lives?\s+in\s+([A-Z][\w.-]{1,30}(?:\s+[A-Z][\w.-]{1,20})?)/;
+
+const SNAPSHOT_PAST_LIVED_RE = /\blived\s+in\s+([A-Z][\w.-]{1,30}(?:\s+[A-Z][\w.-]{1,20})?)/;
+
 const SNAPSHOT_SUBJECT_STOP = new Set([
   "captain",
   "owner",
@@ -4848,6 +4934,21 @@ function findSupersededSnapshotNoteIds(
   for (let i = 0; i < candidates.length; i += 1) {
     const newer = candidates[i];
     if (!newer) continue;
+    const reloc = SNAPSHOT_RELOCATED_TO_RE.exec(newer.text);
+    const newCity = (reloc?.[1] ?? reloc?.[2] ?? "").trim().toLowerCase();
+    if (newCity.length >= 2) {
+      for (let j = 0; j < candidates.length; j += 1) {
+        if (j === i) continue;
+        const older = candidates[j];
+        if (!older || older.kind !== newer.kind || older.pinned === true) continue;
+        if (!isSnapshotNoteStrictlyNewer(newer, older, insertionOrder)) continue;
+        const past = SNAPSHOT_PAST_LIVED_RE.exec(older.text);
+        const oldCity = (past?.[1] ?? "").trim().toLowerCase();
+        if (oldCity.length >= 2 && oldCity !== newCity && !older.text.toLowerCase().includes(newCity)) {
+          superseded.add(older.id);
+        }
+      }
+    }
     const match = SNAPSHOT_SWITCH_RE.exec(newer.text);
     if (!match?.[1] || !match[2]) continue;
     const oldVal = match[1].trim().toLowerCase();
