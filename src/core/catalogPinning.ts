@@ -5,17 +5,20 @@
  * - 100% of `ROLLING_MODEL_CATALOG` entries must pin an exact 40-hex lowercase upstream
  *   commit SHA (`upstreamRevision`) matching the commit in `model.url` (and `mmproj.url`).
  * - Default (non-BYO) entries must use strictly permissive OSI SPDX licenses:
- *   `Apache-2.0`, `MIT`, or `BSD-3-Clause`.
+ *   `Apache-2.0`, `MIT`, `BSD-3-Clause`, or `BSD-2-Clause`.
  * - `NVIDIA-Open-Model-License` is permitted ONLY when `optInByo === true` and `recommended !== true`.
- * - Hard-block denylist rejects `CC-BY-NC-SA-4.0`, `CC-BY-SA-4.0`, `CC BY-NC-SA`, `CC BY-SA`,
- *   `Llama-Community`, `LFM-Non-OSI`, `Proprietary`, `Non-Commercial`, and forbidden identifiers
- *   (`DiffuCoder`, `Mercury 2`, `nuXmv`, `GUAVA`, `Meta Llama`, `LFM`).
+ * - Hard-block denylist rejects `AGPL-3.0`, `GPL-3.0`, `CC-BY-NC-SA-4.0`, `CC-BY-NC-*`,
+ *   `CC-BY-SA-4.0`, `apple-amlr`, `BSL-1.1`, `PML-1.0`, `Llama-Community`, `LFM-Non-OSI`,
+ *   `Proprietary`, `Non-Commercial`, and forbidden identifiers (`DiffuCoder`, `Mercury 2`,
+ *   `nuXmv`, `GUAVA`, `Meta Llama`, `LFM`, `LiveKit Turn Detector`, `Screenpipe`,
+ *   `OpenRecall`, `Alita`, `FLAME`).
  */
 
 export const ALLOWED_DEFAULT_SPDX_LICENSES = [
   "Apache-2.0",
   "MIT",
   "BSD-3-Clause",
+  "BSD-2-Clause",
 ] as const;
 export type AllowedDefaultSpdxLicense = (typeof ALLOWED_DEFAULT_SPDX_LICENSES)[number];
 
@@ -29,10 +32,17 @@ export const ALLOWED_SPDX_LICENSES = [
 export type AllowedSpdxLicense = (typeof ALLOWED_SPDX_LICENSES)[number];
 
 export const BLOCKED_SPDX_LICENSES = [
+  "AGPL-3.0",
+  "GPL-3.0",
   "CC-BY-NC-SA-4.0",
+  "CC-BY-NC-4.0",
+  "CC-BY-NC-ND-4.0",
   "CC-BY-SA-4.0",
   "CC BY-NC-SA",
   "CC BY-SA",
+  "apple-amlr",
+  "BSL-1.1",
+  "PML-1.0",
   "Llama-Community",
   "LFM-Non-OSI",
   "Proprietary",
@@ -46,7 +56,32 @@ export const FORBIDDEN_CATALOG_IDENTIFIERS = [
   "GUAVA",
   "Meta Llama",
   "LFM",
+  "LiveKit Turn Detector",
+  "Screenpipe",
+  "OpenRecall",
+  "Alita",
+  "FLAME",
 ] as const;
+
+/** Phase v7.0 Hard SPDX & Upstream Artifact Ban List (fail-closed in CI and catalog audits). */
+export const V7_HARD_SPDX_BAN_LIST = {
+  licenses: [
+    "AGPL-3.0",
+    "GPL-3.0",
+    "CC-BY-NC-SA-4.0",
+    "CC-BY-NC-*",
+    "apple-amlr",
+    "BSL-1.1",
+    "PML-1.0",
+  ],
+  identifiers: [
+    "LiveKit Turn Detector",
+    "Screenpipe",
+    "OpenRecall",
+    "Alita",
+    "FLAME",
+  ],
+} as const;
 
 export interface CatalogPinCandidate {
   readonly presetId: string;
@@ -100,8 +135,14 @@ const ALLOWED_DEFAULT_SET = new Set<string>(ALLOWED_DEFAULT_SPDX_LICENSES);
 const ALLOWED_ALL_SET = new Set<string>(ALLOWED_SPDX_LICENSES);
 
 const BLOCKED_LICENSE_RES: readonly { label: string; re: RegExp }[] = [
+  { label: "AGPL-3.0", re: /(?<![A-Za-z])AGPL(?:[\s_-]?3(?:\.0)?(?:[\s_-]?(?:only|or[\s_-]?later))?|v3)?(?![A-Za-z])/i },
+  { label: "GPL-3.0", re: /(?<![A-Za-z])GPL(?:[\s_-]?3(?:\.0)?(?:[\s_-]?(?:only|or[\s_-]?later))?|v3)(?![A-Za-z])/i },
   { label: "CC-BY-NC-SA", re: /(?<![A-Za-z])CC[\s_-]?BY[\s_-]?NC[\s_-]?SA(?![A-Za-z])/i },
+  { label: "CC-BY-NC-*", re: /(?<![A-Za-z])CC[\s_-]?BY[\s_-]?NC(?:[\s_-]?[A-Za-z0-9.*-]+)?(?![A-Za-z])/i },
   { label: "CC-BY-SA", re: /(?<![A-Za-z])CC[\s_-]?BY[\s_-]?SA(?![A-Za-z])/i },
+  { label: "apple-amlr", re: /(?<![A-Za-z])apple[\s_-]?amlr(?![A-Za-z])/i },
+  { label: "BSL-1.1", re: /(?<![A-Za-z])BSL[\s_-]?1\.1(?![A-Za-z])/i },
+  { label: "PML-1.0", re: /(?<![A-Za-z])PML[\s_-]?1\.0(?![A-Za-z])/i },
   { label: "Llama-Community", re: /(?<![A-Za-z])Llama[\s_-]?Community(?![A-Za-z])/i },
   { label: "LFM-Non-OSI", re: /(?<![A-Za-z])LFM[\s_-]?Non[\s_-]?OSI(?![A-Za-z])/i },
   { label: "Proprietary", re: /(?<![A-Za-z])Proprietary(?![A-Za-z])/i },
@@ -115,6 +156,11 @@ const FORBIDDEN_IDENTIFIER_RES: readonly { label: string; re: RegExp }[] = [
   { label: "GUAVA", re: /(?<![A-Za-z])GUAVA(?![A-Za-z])/i },
   { label: "Meta Llama", re: /(?<![A-Za-z])Meta[\s_-]?Llama(?![A-Za-z])/i },
   { label: "LFM", re: /(?<![A-Za-z])LFM(?![A-Za-z])/i },
+  { label: "LiveKit Turn Detector", re: /(?<![A-Za-z])LiveKit[\s_-]+Turn[\s_-]+Detector(?![A-Za-z])/i },
+  { label: "Screenpipe", re: /(?<![A-Za-z])Screenpipe(?![A-Za-z])/i },
+  { label: "OpenRecall", re: /(?<![A-Za-z])OpenRecall(?![A-Za-z])/i },
+  { label: "Alita", re: /(?<![A-Za-z])Alita(?![A-Za-z])/i },
+  { label: "FLAME", re: /(?<![A-Za-z])FLAME(?![A-Za-z])/i },
 ];
 
 /** Blocks standalone Llama model families in identity/artifact fields without flagging `managed-llama` in prose notes. */
@@ -296,4 +342,122 @@ export function assertCatalogPinsValid(entries: readonly CatalogPinCandidate[]):
     const lines = report.violations.map((v) => `[${v.code}] ${v.detail}`);
     throw new Error(`Catalog pin & SPDX license verification failed:\n${lines.join("\n")}`);
   }
+}
+
+export interface OptInVoicePinAuditCandidate {
+  readonly id: string;
+  readonly name: string;
+  readonly license: string;
+  readonly repo: string;
+  readonly revision: string;
+  readonly githubRepo?: string;
+  readonly githubRevision?: string;
+  readonly filePath: string;
+  readonly file: { readonly size: number; readonly sha256: string };
+  readonly gpuFilePath?: string;
+  readonly gpuFile?: { readonly size: number; readonly sha256: string };
+  readonly verifiedUpstreamPin: boolean;
+}
+
+/**
+ * Audits opt-in voice ONNX model pins against the v7 Hard SPDX Ban List and, for entries marked
+ * `verifiedUpstreamPin: true`, enforces exact 40-hex commit SHAs (HF + optional GitHub) and
+ * 64-hex SHA-256 file digests.
+ */
+export function auditOptInVoiceModelPins(
+  entries: readonly OptInVoicePinAuditCandidate[],
+): CatalogPinAuditReport {
+  const violations: CatalogPinViolation[] = [];
+  let pinnedCount = 0;
+
+  for (const entry of entries) {
+    const entryViolations: CatalogPinViolation[] = [];
+    const id = entry.id || "<unknown>";
+    const license = entry.license.trim();
+
+    const blockedHit = BLOCKED_LICENSE_RES.find(({ re }) => re.test(license));
+    if (blockedHit) {
+      entryViolations.push({
+        presetId: id,
+        code: "blocked_license",
+        detail: `Opt-in voice pin "${id}" uses hard-blocked license "${license}" (${blockedHit.label}).`,
+      });
+    } else if (!ALLOWED_DEFAULT_SET.has(license)) {
+      entryViolations.push({
+        presetId: id,
+        code: "disallowed_license",
+        detail: `Opt-in voice pin "${id}" license "${license}" is not in allowed permissive OSI SPDX list (${ALLOWED_DEFAULT_SPDX_LICENSES.join(", ")}).`,
+      });
+    }
+
+    const identity = [
+      entry.id,
+      entry.name,
+      entry.repo,
+      entry.githubRepo ?? "",
+      entry.filePath,
+      entry.gpuFilePath ?? "",
+    ].join(" ");
+    for (const { label, re } of FORBIDDEN_IDENTIFIER_RES) {
+      if (re.test(identity)) {
+        entryViolations.push({
+          presetId: id,
+          code: "forbidden_identifier",
+          detail: `Opt-in voice pin "${id}" matches hard-blocked identifier "${label}".`,
+        });
+      }
+    }
+
+    if (entry.verifiedUpstreamPin) {
+      if (!HEX40_RE.test(entry.revision) || /^0{40}$/.test(entry.revision)) {
+        entryViolations.push({
+          presetId: id,
+          code: "missing_or_invalid_revision_sha",
+          detail: `Verified opt-in voice pin "${id}" must pin a real 40-hex HF revision SHA.`,
+        });
+      }
+      if (
+        entry.githubRevision !== undefined &&
+        (!HEX40_RE.test(entry.githubRevision) || /^0{40}$/.test(entry.githubRevision))
+      ) {
+        entryViolations.push({
+          presetId: id,
+          code: "missing_or_invalid_revision_sha",
+          detail: `Verified opt-in voice pin "${id}" must pin a real 40-hex GitHub revision SHA.`,
+        });
+      }
+      if (!HEX64_RE.test(entry.file.sha256) || !Number.isInteger(entry.file.size) || entry.file.size <= 0) {
+        entryViolations.push({
+          presetId: id,
+          code: "invalid_file_sha256",
+          detail: `Verified opt-in voice pin "${id}" file digest/size is invalid.`,
+        });
+      }
+      if (
+        entry.gpuFile !== undefined &&
+        (!HEX64_RE.test(entry.gpuFile.sha256) ||
+          !Number.isInteger(entry.gpuFile.size) ||
+          entry.gpuFile.size <= 0)
+      ) {
+        entryViolations.push({
+          presetId: id,
+          code: "invalid_file_sha256",
+          detail: `Verified opt-in voice pin "${id}" GPU file digest/size is invalid.`,
+        });
+      }
+    }
+
+    if (entryViolations.length === 0) {
+      pinnedCount += 1;
+    } else {
+      violations.push(...entryViolations);
+    }
+  }
+
+  return {
+    ok: entries.length > 0 && violations.length === 0,
+    checkedEntries: entries.length,
+    pinnedCount,
+    violations,
+  };
 }

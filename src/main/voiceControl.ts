@@ -110,11 +110,17 @@ import type {
   VoiceHoldRelease,
   VoicePlaybackAck,
 } from "../shared/ipc.ts";
+import { join } from "node:path";
+import { SMART_TURN_V3_PIN } from "../core/hubModelPins.ts";
+import { modelsDir } from "../core/paths.ts";
+import { resolveSmartTurnV3ModelPath } from "../core/voice/smartTurnOnnx.ts";
 import type {
   CallHushingSignal,
   CallHushingState,
   ExpressiveGpuTtsConfig,
   ExpressiveGpuTtsStatus,
+  SmartTurnConfigureRequest,
+  SmartTurnStatusView,
 } from "../shared/nativeVoiceIpc.ts";
 import { handleVoiceBrainEvent } from "./voice/brainEventSpeech.ts";
 import {
@@ -488,6 +494,10 @@ export interface VoiceController {
   listener(): Listener | null;
   voiceBackend(): VoiceBackend | null;
   endpointDetector(): SmartTurnV3EndpointDetector | null;
+  /** Live Phase v7.0 Smart Turn v3 ONNX endpointing status and latency telemetry. */
+  smartTurnStatus(): SmartTurnStatusView;
+  /** Applies Smart Turn v3 threshold / hesitation-nod settings live to active detectors. */
+  configureSmartTurn(patch: SmartTurnConfigureRequest): SmartTurnStatusView;
   streamingAsrGate(): MoonshineV2StreamingGate | null;
   /** Active `Aec3EchoCanceller` when Streaming Voice Cascade / software AEC3 is enabled, else `null`. */
   aec3(): Aec3EchoCanceller | null;
@@ -2027,6 +2037,71 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     heldNow: holdState.heldNow,
   });
 
+  function smartTurnStatus(): SmartTurnStatusView {
+    const speechCacheDir = join(modelsDir(), "speech");
+    const onnxOnDisk = resolveSmartTurnV3ModelPath({ cacheDir: speechCacheDir }) !== null;
+    const cascadeTel = activeStreamingCascade?.getSmartTurnTelemetry();
+    const detectorTel = activeEndpointDetector?.getTelemetry();
+    const primary =
+      cascadeTel && (cascadeTel.onnxSessionLoaded || cascadeTel.inferenceCount > (detectorTel?.inferenceCount ?? 0))
+        ? cascadeTel
+        : detectorTel;
+    if (primary) {
+      return {
+        modelId: primary.modelId,
+        revision: primary.revision,
+        spdxLicense: primary.spdxLicense,
+        onnxOnDisk,
+        onnxSessionLoaded: primary.onnxSessionLoaded,
+        activeSource: primary.activeSource,
+        p50CpuMs: primary.p50CpuMs,
+        p95CpuMs: primary.p95CpuMs,
+        lastInferenceMs: primary.lastInferenceMs,
+        inferenceCount: primary.inferenceCount,
+        completeThreshold: primary.completeThreshold,
+        hesitationThreshold: primary.hesitationThreshold,
+        holdNodEnabled: primary.holdNodEnabled,
+        holdNodTriggerMs: primary.holdNodTriggerMs,
+        holdEventsCount: primary.holdEventsCount,
+        commitCount: primary.commitCount,
+        lastDecision: primary.lastDecision,
+        lastProbability: primary.lastProbability,
+      };
+    }
+    return {
+      modelId: SMART_TURN_V3_PIN.hfRepo,
+      revision: SMART_TURN_V3_PIN.hfRevision,
+      spdxLicense: SMART_TURN_V3_PIN.spdxLicense,
+      onnxOnDisk,
+      onnxSessionLoaded: false,
+      activeSource: "prosody-lexical-fallback",
+      p50CpuMs: null,
+      p95CpuMs: null,
+      lastInferenceMs: null,
+      inferenceCount: 0,
+      completeThreshold: deps.config.value.voice.smartTurnThreshold ?? 0.65,
+      hesitationThreshold: 0.4,
+      holdNodEnabled: deps.config.value.voice.smartTurnHoldNod !== false,
+      holdNodTriggerMs: 600,
+      holdEventsCount: 0,
+      commitCount: 0,
+      lastDecision: null,
+      lastProbability: null,
+    };
+  }
+
+  function configureSmartTurn(patch: SmartTurnConfigureRequest): SmartTurnStatusView {
+    if (typeof patch.completeThreshold === "number" && Number.isFinite(patch.completeThreshold)) {
+      activeEndpointDetector?.setCompleteThreshold(patch.completeThreshold);
+      activeStreamingCascade?.setSmartTurnThreshold(patch.completeThreshold);
+    }
+    if (typeof patch.holdNodEnabled === "boolean") {
+      activeEndpointDetector?.setHoldNodEnabled(patch.holdNodEnabled);
+      activeStreamingCascade?.setHoldNodEnabled(patch.holdNodEnabled);
+    }
+    return smartTurnStatus();
+  }
+
   return {
     setListening,
     setMuted,
@@ -2068,6 +2143,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     listener: () => listener,
     voiceBackend: () => voiceBackend,
     endpointDetector: () => activeEndpointDetector,
+    smartTurnStatus,
+    configureSmartTurn,
     streamingAsrGate: () => activeStreamingAsrGate,
     aec3: () => activeAec3,
     speculativePrefetcher: () => activePrefetcher,

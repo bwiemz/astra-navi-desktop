@@ -745,11 +745,16 @@ describe("P4-2 Track 2: Sub-500ms Conversational Voice & #sec-voice Control Cent
         "moonshineV2Streaming",
       ]);
       expect(OPT_IN_VOICE_HELPER_SPECS.smartTurnV3.pinId).toBe("smart-turn-v3-int8");
-      expect(describeOptInVoiceHelper("smartTurnV3").upstreamPinVerified).toBe(false);
+      expect(describeOptInVoiceHelper("smartTurnV3").upstreamPinVerified).toBe(true);
+      expect(isOptInVoiceModelPinVerified("smart-turn-v3-int8")).toBe(true);
+      expect(assertOptInVoiceModelPinDownloadAllowed("smart-turn-v3-int8").revision).toBe(
+        "f766f81d3cfdf7737ac64aad813d91bbfd56bf93",
+      );
 
       for (const pin of Object.values(OPT_IN_VOICE_MODEL_PINS)) {
         expect(pin.optInOnly).toBe(true);
         expect(pin.defaultEnabled).toBe(false);
+        if (pin.id === "smart-turn-v3-int8") continue;
         expect(isOptInVoiceModelPinVerified(pin.id)).toBe(false);
         expect(() => assertOptInVoiceModelPinDownloadAllowed(pin.id)).toThrow(/unverified/i);
       }
@@ -773,7 +778,7 @@ describe("P4-2 Track 2: Sub-500ms Conversational Voice & #sec-voice Control Cent
 
       const placeholderRefused = await loadVerifiedByoVoiceOnnx({
         path: modelPath,
-        expectedSha256: OPT_IN_VOICE_MODEL_PINS["smart-turn-v3-int8"].file.sha256,
+        expectedSha256: OPT_IN_VOICE_MODEL_PINS["moonshine-v2-streaming-small"].file.sha256,
         consentGranted: true,
         allowedRoot: dir,
       });

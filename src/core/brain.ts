@@ -264,6 +264,11 @@ import type { SnapshotUndoManager } from "./snapshotUndo.ts";
 import { stillThinking, type StillThinking } from "./stillThinking.ts";
 import { HINTS, ToolRouter, type CompiledWorkflowRouteDescriptor } from "./toolRouter.ts";
 import {
+  DEFERRED_TOOL_ACTIVATION_THRESHOLD,
+  DEFERRED_TOOL_AUTO_THRESHOLD,
+  DeferredToolCatalog,
+} from "./deferredToolCatalog.ts";
+import {
   describeSavedTaskFailure,
   describeSavedTaskRun,
   describeStoppedRun,
@@ -1632,6 +1637,8 @@ export class Brain {
   private readonly agentSpecMonitor = new AgentSpecMonitor();
   /** Phase v6.1 deterministic per-turn / per-episode approval escalation circuit breaker (3/turn, 6/episode). */
   private readonly approvalBudget = new ApprovalBudgetCircuitBreaker();
+  /** Phase v7.0 2-tier immutable deferred tool catalog (keeps Tier-0 prefix < 2,200 tokens for 45..200+ tools). */
+  private readonly deferredCatalog = new DeferredToolCatalog();
   private lastEmittedBudgetTripGen = 0;
   private activeTurnApprovalBudgetPaused = false;
   /** Phase v5.2 Evidence-Anchored Stance Policy (evaluated by MUSE) & AI Chaperone guard. */
@@ -2746,6 +2753,11 @@ export class Brain {
   /** Returns the live `ShadowIfcTracker` enforcing Value-Level IFC for this conversation. */
   getShadowIfcTracker(): ShadowIfcTracker {
     return this.shadowIfc;
+  }
+
+  /** Returns the live Phase v7.0 2-tier immutable `DeferredToolCatalog` for inspection & search. */
+  getDeferredToolCatalog(): DeferredToolCatalog {
+    return this.deferredCatalog;
   }
 
   /** Returns the live deterministic `AgentSpecMonitor` for this conversation. */
@@ -4878,7 +4890,24 @@ export class Brain {
             };
       const everyTool = deps.lab?.tools ? deps.lab.tools(usual, host) : usual;
       const loopGuard = new ToolLoopGuard({ maxCallsPerTurn: effectiveMaxToolSteps });
-      const fitted = await this.fitting(everyTool, message);
+      const totalToolCount = Object.keys(everyTool).length;
+      if (totalToolCount > 0) {
+        this.deferredCatalog.syncFromFunctions(everyTool, { mcpHub: deps.mcp ?? null });
+      }
+      const deferredMode = deps.config.value.deferredToolCatalog ?? "auto";
+      const useDeferredTier0 =
+        !message.event &&
+        !routedOfferedOverride &&
+        ((deferredMode === "on" && totalToolCount > DEFERRED_TOOL_ACTIVATION_THRESHOLD) ||
+          (deferredMode === "auto" && totalToolCount >= DEFERRED_TOOL_AUTO_THRESHOLD));
+      const fitted = useDeferredTier0
+        ? this.deferredCatalog.buildTier0Functions(everyTool, {
+            host,
+            shadowIfc: this.shadowIfc,
+            sequenceGuard: this.sequenceGuard,
+            loopGuard,
+          }).functions
+        : await this.fitting(everyTool, message);
       const routedTools =
         routedOfferedOverride && !message.event
           ? Object.fromEntries(

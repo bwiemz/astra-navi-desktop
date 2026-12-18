@@ -1,6 +1,28 @@
 import type { ChatSessionModelFunctions } from "node-llama-cpp";
 import type { Embedder } from "./embedder.ts";
 export { SemanticCommandCache, type SemanticCacheLookupResult } from "./semanticCache.ts";
+export {
+  computeLocalQueryVector,
+  computeLocalTdwaVector,
+  computeToolsPrefixSha256,
+  DEFERRED_TOOL_ACTIVATION_THRESHOLD,
+  DEFERRED_TOOL_AUTO_THRESHOLD,
+  DeferredToolCatalog,
+  estimateToolPrefixTokens,
+  INVOKE_TOOL_NAME,
+  MAX_TIER0_PREFIX_TOKENS,
+  serializeToolsPrefixJson,
+  TIER0_CORE_TOOL_NAMES,
+  TOOL_SEARCH_NAME,
+  type DeferredCatalogSnapshot,
+  type DeferredToolCategory,
+  type DeferredToolDescriptor,
+  type DeferredToolSearchHit,
+  type DeferredToolSearchOptions,
+  type IndexedDeferredTool,
+  type InvokeToolSecurityContext,
+  type ToolPolicyBadge,
+} from "./deferredToolCatalog.ts";
 import {
   canonicalizeArgs,
   compileJsonSchemaToGbnf,

@@ -16,7 +16,11 @@ import { existsSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import process from "node:process";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { auditRollingModelCatalog } from "../src/core/catalogPinning.ts";
+import {
+  auditOptInVoiceModelPins,
+  auditRollingModelCatalog,
+} from "../src/core/catalogPinning.ts";
+import { OPT_IN_VOICE_MODEL_PINS } from "../src/core/hubModelPins.ts";
 import { ROLLING_MODEL_CATALOG } from "../src/core/models.ts";
 
 const DEFAULT_REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -40,18 +44,38 @@ export async function checkCatalogPins(options = {}) {
   }
 
   let catalog = ROLLING_MODEL_CATALOG;
+  let optInVoicePins = Object.values(OPT_IN_VOICE_MODEL_PINS);
   if (root !== DEFAULT_REPO_ROOT) {
     const mod = await import(`${pathToFileURL(modelsPath).href}?t=${Date.now()}`);
     catalog = Array.isArray(mod.ROLLING_MODEL_CATALOG) ? mod.ROLLING_MODEL_CATALOG : [];
+    const hubPinsPath = join(root, "src", "core", "hubModelPins.ts");
+    if (existsSync(hubPinsPath)) {
+      const hubMod = await import(`${pathToFileURL(hubPinsPath).href}?t=${Date.now()}`);
+      optInVoicePins =
+        hubMod.OPT_IN_VOICE_MODEL_PINS && typeof hubMod.OPT_IN_VOICE_MODEL_PINS === "object"
+          ? Object.values(hubMod.OPT_IN_VOICE_MODEL_PINS)
+          : [];
+    } else {
+      optInVoicePins = [];
+    }
   }
 
   const report = auditRollingModelCatalog(catalog);
+  const optInVoiceReport =
+    optInVoicePins.length > 0
+      ? auditOptInVoiceModelPins(optInVoicePins)
+      : { ok: true, checkedEntries: 0, pinnedCount: 0, violations: [] };
+  const combinedViolations = [...report.violations, ...optInVoiceReport.violations];
+  const combinedOk = report.ok && optInVoiceReport.ok;
   return {
     ...report,
+    ok: combinedOk,
+    violations: combinedViolations,
+    optInVoiceAudit: optInVoiceReport,
     skipped: false,
-    detail: report.ok
-      ? `${report.pinnedCount}/${report.checkedEntries} ROLLING_MODEL_CATALOG entries pinned to 40-hex upstreamRevision + allowed SPDX license`
-      : report.violations.map((v) => `[${v.code}] ${v.detail}`).join("; "),
+    detail: combinedOk
+      ? `${report.pinnedCount}/${report.checkedEntries} ROLLING_MODEL_CATALOG entries + ${optInVoiceReport.pinnedCount}/${optInVoiceReport.checkedEntries} opt-in voice pins verified against 40-hex SHAs & v7 SPDX ban list`
+      : combinedViolations.map((v) => `[${v.code}] ${v.detail}`).join("; "),
   };
 }
 

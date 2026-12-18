@@ -1838,6 +1838,9 @@ function onVoiceEvent(event: VoiceEvent): void {
     case "addressed":
       userAttention.addressed();
       break;
+    case "hold-nod":
+      stage?.play("nod");
+      break;
     case "heard": {
       setHeard(event.from === undefined ? event.text : `${event.from}: ${event.text}`, event.raw);
       // Her name alone gets no reply, so it waits for none.

@@ -727,6 +727,8 @@ export function buildSettingsControllerDeps(
     callHushingState: () =>
       voice.callHushingState() ?? ctx.getDaemon()?.getCallHushingMonitor()?.getState() ?? null,
     expressiveTtsStatus: () => voice.expressiveTtsStatus(),
+    smartTurnStatus: () => voice.smartTurnStatus(),
+    configureSmartTurn: (patch) => voice.configureSmartTurn(patch),
     dataDir: () => ctx.getDaemon()?.getDataDir() ?? dataDir(),
     workspaceDir: () => ctx.getDaemon()?.getEnvironment()?.workspace ?? workspaceDir(),
     memoryOs: () => ctx.getDaemon()?.getMemoryOs() ?? null,

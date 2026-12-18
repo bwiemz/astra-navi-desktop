@@ -1,7 +1,10 @@
+import { join } from "node:path";
 import { ipcMain } from "electron";
 import type { Config, ConfigStore } from "../../core/config.ts";
+import { SMART_TURN_V3_PIN } from "../../core/hubModelPins.ts";
 import type { MissionBoard } from "../../core/missionPlan.ts";
-import { dataDir as defaultDataDir } from "../../core/paths.ts";
+import { dataDir as defaultDataDir, modelsDir } from "../../core/paths.ts";
+import { resolveSmartTurnV3ModelPath } from "../../core/voice/smartTurnOnnx.ts";
 import { buildPairingUri, encodeQrMatrix, type QrMatrix } from "../../core/qrCode.ts";
 import type { Reach } from "../../core/reach.ts";
 import { whyNotThese, type StationAccount } from "../../core/stationAccount.ts";
@@ -24,6 +27,8 @@ import {
   type MicHotplugState,
   type PipeWireAecStatusView,
   type PipeWireAecToggleRequest,
+  type SmartTurnConfigureRequest,
+  type SmartTurnStatusView,
   type VoiceStudioPackBuildRequest,
   type VoiceStudioPackResultView,
 } from "../../shared/nativeVoiceIpc.ts";
@@ -178,6 +183,12 @@ export interface VoiceHardwareIpcDeps {
   buildVoiceStudioPack?: (req: VoiceStudioPackBuildRequest) => Promise<VoiceStudioPackResultView>;
   /** Optional VO-7 Voice Studio `.anpack` validator override. */
   validateVoiceStudioPack?: (packDir: string) => Promise<VoiceStudioPackResultView>;
+  /** Optional Phase v7.0 live Smart Turn v3 ONNX status provider. */
+  smartTurnStatus?: () => SmartTurnStatusView | null;
+  /** Optional Phase v7.0 live Smart Turn v3 threshold / hold-nod configurator. */
+  configureSmartTurn?: (
+    patch: SmartTurnConfigureRequest,
+  ) => Promise<SmartTurnStatusView> | SmartTurnStatusView;
   /** Optional sealed `dataDir` provider (refuses writing plaintext `.anpack` inside sealed `dataDir`). */
   dataDir?: () => string;
 }
@@ -522,6 +533,80 @@ export function registerVoiceHardwareIpc(deps: VoiceHardwareIpcDeps): void {
           message: msg,
         };
       }
+    },
+  );
+
+  const fallbackSmartTurnStatus = (): SmartTurnStatusView => ({
+    modelId: SMART_TURN_V3_PIN.hfRepo,
+    revision: SMART_TURN_V3_PIN.hfRevision,
+    spdxLicense: SMART_TURN_V3_PIN.spdxLicense,
+    onnxOnDisk: resolveSmartTurnV3ModelPath({ cacheDir: join(modelsDir(), "speech") }) !== null,
+    onnxSessionLoaded: false,
+    activeSource: "prosody-lexical-fallback",
+    p50CpuMs: null,
+    p95CpuMs: null,
+    lastInferenceMs: null,
+    inferenceCount: 0,
+    completeThreshold: config.value.voice.smartTurnThreshold ?? 0.65,
+    hesitationThreshold: 0.4,
+    holdNodEnabled: config.value.voice.smartTurnHoldNod !== false,
+    holdNodTriggerMs: 600,
+    holdEventsCount: 0,
+    commitCount: 0,
+    lastDecision: null,
+    lastProbability: null,
+  });
+
+  ipcMain.handle(
+    NATIVE_VOICE_IPC_CHANNELS.smartTurnStatus,
+    (event): SmartTurnStatusView => {
+      assertSettingsWindow(event);
+      return deps.smartTurnStatus?.() ?? fallbackSmartTurnStatus();
+    },
+  );
+
+  let smartTurnConfigQueue: Promise<unknown> = Promise.resolve();
+
+  ipcMain.handle(
+    NATIVE_VOICE_IPC_CHANNELS.smartTurnConfigure,
+    async (event, raw?: unknown): Promise<SmartTurnStatusView> => {
+      assertSettingsWindow(event);
+      assertDataUnlocked("updating Smart Turn v3 endpointing settings");
+      const rec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+      const patch: SmartTurnConfigureRequest = {};
+      if (typeof rec["completeThreshold"] === "number" && Number.isFinite(rec["completeThreshold"])) {
+        patch.completeThreshold = Number(
+          Math.max(0.35, Math.min(0.95, rec["completeThreshold"])).toFixed(2),
+        );
+      }
+      if (typeof rec["holdNodEnabled"] === "boolean") {
+        patch.holdNodEnabled = rec["holdNodEnabled"];
+      }
+      const run = async (): Promise<SmartTurnStatusView> => {
+        if (patch.completeThreshold !== undefined || patch.holdNodEnabled !== undefined) {
+          await config.update({
+            voice: {
+              ...config.value.voice,
+              ...(patch.completeThreshold !== undefined
+                ? { smartTurnThreshold: patch.completeThreshold }
+                : {}),
+              ...(patch.holdNodEnabled !== undefined
+                ? { smartTurnHoldNod: patch.holdNodEnabled }
+                : {}),
+            },
+          });
+        }
+        if (deps.configureSmartTurn) {
+          return deps.configureSmartTurn(patch);
+        }
+        return deps.smartTurnStatus?.() ?? fallbackSmartTurnStatus();
+      };
+      const next = smartTurnConfigQueue.then(run, run);
+      smartTurnConfigQueue = next.then(
+        () => undefined,
+        () => undefined,
+      );
+      return next;
     },
   );
 }
