@@ -58,6 +58,9 @@ export const SEALED_CONTEXT = {
   costSeen: (seq: number | string): string => `cost:${seq}:seen_summary`,
   costTargets: (seq: number | string): string => `cost:${seq}:disclosed_targets`,
   connectorSetAside: (id: number | string): string => `connector_set_aside:${id}`,
+  memoryOsPayload: (id: number | string): string => `mos:${id}:payload`,
+  entityEdgePayload: (id: number | string): string => `eedge:${id}:payload`,
+  synonymyEdgePayload: (id: number | string): string => `syn:${id}:payload`,
 } as const;
 
 /**
@@ -87,6 +90,9 @@ export const META_TABLES: readonly { table: string; keys: readonly string[] }[] 
   { table: "cost_audit", keys: ["seq"] },
   { table: "dreaming_journal", keys: ["id"] },
   { table: "dreaming_tombstones", keys: ["fingerprint"] },
+  { table: "memory_os_notes", keys: ["id"] },
+  { table: "entity_edges", keys: ["id"] },
+  { table: "synonymy_edges", keys: ["id"] },
 ];
 
 /** The context a row's `meta` is sealed under. */
@@ -113,6 +119,12 @@ export const LOOKUP_COLUMNS: readonly { table: string; column: string; purpose: 
   { table: "sync_peer_copies", column: "origin_node_id", purpose: "sync-node" },
   { table: "sync_peer_copies", column: "record_key", purpose: "sync-key" },
   { table: "dreaming_tombstones", column: "fingerprint", purpose: "dreaming-tombstone" },
+  { table: "memory_os_notes", column: "id", purpose: "mos-note-id" },
+  { table: "entity_edges", column: "source_hash", purpose: "entity-edge-src" },
+  { table: "entity_edges", column: "target_hash", purpose: "entity-edge-dst" },
+  { table: "entity_edges", column: "fact_id", purpose: "entity-edge-fact" },
+  { table: "synonymy_edges", column: "node_a_hash", purpose: "syn-node" },
+  { table: "synonymy_edges", column: "node_b_hash", purpose: "syn-node" },
 ];
 
 function single(
@@ -139,6 +151,9 @@ const TEXT_COLUMNS: readonly TextColumn[] = [
   single("cost_audit", "disclosed_targets", SEALED_CONTEXT.costTargets, "seq"),
   // A connector item that did not open when its id was changed, kept whole in one sealed value.
   single("connector_items_set_aside", "row", SEALED_CONTEXT.connectorSetAside),
+  single("memory_os_notes", "payload", SEALED_CONTEXT.memoryOsPayload),
+  single("entity_edges", "payload", SEALED_CONTEXT.entityEdgePayload),
+  single("synonymy_edges", "payload", SEALED_CONTEXT.synonymyEdgePayload),
   ...META_TABLES.map(({ table, keys }): TextColumn => ({
     table,
     keys,
@@ -156,6 +171,7 @@ interface VectorColumn {
 const VECTOR_COLUMNS: readonly VectorColumn[] = [
   { table: "turns", keys: ["id"], column: "vector" },
   { table: "memory_vectors", keys: ["id", "kind"], column: "vector" },
+  { table: "memory_os_notes", keys: ["id"], column: "vector" },
 ];
 
 const VECTOR_PREFIX = Buffer.from("anv1:", "utf8");

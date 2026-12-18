@@ -9,6 +9,23 @@
  */
 
 import type { ProvenanceClass } from "./memory.ts";
+import { withoutUnseen } from "./unseen.ts";
+
+/**
+ * Normalizes any provenance, poison, or claim input via NFKC + stripping zero-width/invisible/bidi/tag
+ * characters so fullwidth homoglyphs or zero-width joiners can never evade provenance or spoof guards.
+ */
+export function normalizeProvenanceText(
+  raw: string,
+  options: { keepBreaks?: boolean } = {},
+): string {
+  return withoutUnseen(raw.normalize("NFKC").replace(/\r/g, "\n"), {
+    instead: "",
+    keepBreaks: options.keepBreaks === true,
+  })
+    .replace(/[’‘]/g, "'")
+    .replace(/[\u2010-\u2015\u2212]/g, "-");
+}
 
 /** Share of the note's words that must be his when he asked her to remember. */
 export const TOLD_SHARE_ASKED = 0.5;
@@ -35,6 +52,321 @@ export function provenanceMark(cls: ProvenanceClass): ProvenanceMark {
   return cls === "owner_direct" ? "you told me" : "I gathered";
 }
 
+// ─── Phase v7.1: 6-Class Out-of-Band ProvenanceEnvelope ──────────────────────
+
+export const PROVENANCE_ENVELOPE_CLASSES = [
+  "owner_told",
+  "household_member",
+  "tool_verified",
+  "quoted_third_party",
+  "external_untrusted",
+  "astra_inferred",
+] as const;
+export type ProvenanceEnvelopeClass = (typeof PROVENANCE_ENVELOPE_CLASSES)[number];
+
+/**
+ * Write authority over owner memory slots in `[0.0, 1.0]`.
+ * `[EXTERNAL:untrusted]` and `[QUOTED:third_party]` are hard-capped at `0.0` write authority
+ * so external/quoted text can NEVER overwrite or supersede an `[OWNER:told]` slot.
+ */
+export const PROVENANCE_WRITE_AUTHORITY: Readonly<Record<ProvenanceEnvelopeClass, number>> = {
+  owner_told: 1.0,
+  tool_verified: 0.85,
+  household_member: 0.45,
+  astra_inferred: 0.25,
+  quoted_third_party: 0.0,
+  external_untrusted: 0.0,
+};
+
+export interface ProvenanceEnvelope {
+  readonly badgeClass: ProvenanceEnvelopeClass;
+  /** Deterministic, non-model-authored prompt badge string. */
+  readonly badge: string;
+  /** Write authority over owner slots (`0.0` for EXTERNAL/QUOTED). */
+  readonly writeAuthority: number;
+  readonly memberId?: string;
+  readonly sha256Prefix?: string;
+  readonly verifiedAtIso?: string;
+  readonly untrustedSource?: string;
+}
+
+export interface ProvenanceEnvelopeInput {
+  readonly badgeClass: ProvenanceEnvelopeClass;
+  readonly memberId?: string;
+  readonly sha256?: string;
+  readonly verifiedAtIso?: string;
+  readonly untrustedSource?: string;
+}
+
+export interface MemoryProvenanceMeta {
+  readonly provenanceClass?: ProvenanceClass;
+  readonly provenanceBadgeClass?: ProvenanceEnvelopeClass;
+  readonly householdMemberId?: string;
+  readonly toolReceiptSha256?: string;
+  readonly toolVerifiedAt?: string;
+  readonly quotedThirdParty?: boolean;
+  readonly untrustedSourceUri?: string;
+  readonly namespace?: string;
+  readonly trust?: "trusted" | "untrusted";
+  readonly tainted?: boolean;
+  readonly connectorKind?: string;
+  readonly connectorUri?: string;
+  readonly source?: "explicit" | "learned" | "user-edited" | "imported";
+  readonly kind?: string;
+  readonly tags?: readonly string[];
+}
+
+function sanitizeBadgeToken(raw: string | undefined, fallback: string, maxLen: number): string {
+  if (!raw) return fallback;
+  const cleaned = normalizeProvenanceText(raw)
+    .replace(/[\r\n\t[\]<>|"'`\\]/g, "")
+    .replace(/\s+/g, "_")
+    .trim()
+    .slice(0, maxLen);
+  return cleaned.length > 0 ? cleaned : fallback;
+}
+
+function sanitizeMemberId(raw: string | undefined): string {
+  const cleaned = normalizeProvenanceText(raw ?? "")
+    .replace(/[^a-zA-Z0-9_-]/g, "")
+    .slice(0, 32);
+  return cleaned.length > 0 ? cleaned : "member";
+}
+
+function sanitizeSha256Prefix(raw: string | undefined): string {
+  const hex = normalizeProvenanceText(raw ?? "")
+    .toLowerCase()
+    .replace(/[^0-9a-f]/g, "")
+    .slice(0, 8);
+  return hex.length === 8 ? hex : hex.padEnd(8, "0");
+}
+
+function sanitizeIsoStamp(raw: string | undefined): string {
+  const normalized = normalizeProvenanceText(raw ?? "").trim();
+  const parsed = Date.parse(normalized);
+  if (Number.isFinite(parsed)) {
+    return new Date(parsed).toISOString().replace(/\.\d{3}Z$/, "Z");
+  }
+  return "1970-01-01T00:00:00Z";
+}
+
+function sanitizeUntrustedSource(raw: string | undefined): string {
+  if (!raw) return "external";
+  const cleaned = normalizeProvenanceText(raw)
+    .replace(/[\r\n\t[\]<>|"'`]/g, "")
+    .replace(/\s+/g, "_")
+    .trim()
+    .slice(0, 80);
+  return cleaned.length > 0 ? cleaned : "external";
+}
+
+/** Formats one of the 6 deterministic, non-model-authored out-of-band provenance badges. */
+export function formatProvenanceBadge(input: ProvenanceEnvelopeInput | ProvenanceEnvelope): string {
+  if ("badge" in input && typeof input.badge === "string" && input.badge.length > 0) {
+    return input.badge;
+  }
+  switch (input.badgeClass) {
+    case "owner_told":
+      return "[OWNER:told]";
+    case "household_member":
+      return `[HOUSEHOLD:${sanitizeMemberId(input.memberId)}]`;
+    case "tool_verified": {
+      const sha8 = sanitizeSha256Prefix("sha256" in input ? input.sha256 : undefined);
+      const iso = sanitizeIsoStamp(input.verifiedAtIso);
+      return `[TOOL:verified sha256:${sha8} @${iso}]`;
+    }
+    case "quoted_third_party":
+      return "[QUOTED:third_party]";
+    case "external_untrusted":
+      return `[EXTERNAL:untrusted ${sanitizeUntrustedSource(input.untrustedSource)}]`;
+    case "astra_inferred":
+      return "[ASTRA:inferred]";
+  }
+}
+
+/** Builds an immutable out-of-band `ProvenanceEnvelope` with deterministic badge & write authority. */
+export function buildProvenanceEnvelope(input: ProvenanceEnvelopeInput): ProvenanceEnvelope {
+  const writeAuthority = PROVENANCE_WRITE_AUTHORITY[input.badgeClass];
+  switch (input.badgeClass) {
+    case "owner_told":
+      return {
+        badgeClass: "owner_told",
+        badge: "[OWNER:told]",
+        writeAuthority,
+      };
+    case "household_member": {
+      const memberId = sanitizeMemberId(input.memberId);
+      return {
+        badgeClass: "household_member",
+        badge: `[HOUSEHOLD:${memberId}]`,
+        writeAuthority,
+        memberId,
+      };
+    }
+    case "tool_verified": {
+      const sha256Prefix = sanitizeSha256Prefix(input.sha256);
+      const verifiedAtIso = sanitizeIsoStamp(input.verifiedAtIso);
+      return {
+        badgeClass: "tool_verified",
+        badge: `[TOOL:verified sha256:${sha256Prefix} @${verifiedAtIso}]`,
+        writeAuthority,
+        sha256Prefix,
+        verifiedAtIso,
+      };
+    }
+    case "quoted_third_party":
+      return {
+        badgeClass: "quoted_third_party",
+        badge: "[QUOTED:third_party]",
+        writeAuthority,
+      };
+    case "external_untrusted": {
+      const untrustedSource = sanitizeUntrustedSource(input.untrustedSource);
+      return {
+        badgeClass: "external_untrusted",
+        badge: `[EXTERNAL:untrusted ${untrustedSource}]`,
+        writeAuthority,
+        untrustedSource,
+      };
+    }
+    case "astra_inferred":
+      return {
+        badgeClass: "astra_inferred",
+        badge: "[ASTRA:inferred]",
+        writeAuthority,
+      };
+  }
+}
+
+/**
+ * Derives a deterministic 6-class `ProvenanceEnvelope` strictly from out-of-band structured metadata
+ * (never from free-form text inside a memory payload).
+ */
+export function deriveProvenanceEnvelope(meta: MemoryProvenanceMeta): ProvenanceEnvelope {
+  const tags = Array.isArray(meta.tags) ? meta.tags : [];
+  const mcpTag = tags.find((t) => /^mcp[:/]/i.test(t));
+  const connectorSource =
+    meta.untrustedSourceUri ??
+    meta.connectorUri ??
+    mcpTag ??
+    (meta.connectorKind ? `connector:${meta.connectorKind}` : undefined);
+
+  // Untrusted/tainted signals ALWAYS dominate — fail closed to `external_untrusted` (`0.0` write authority).
+  if (
+    meta.provenanceBadgeClass === "external_untrusted" ||
+    meta.tainted === true ||
+    meta.trust === "untrusted" ||
+    meta.provenanceClass === "outside_tainted" ||
+    meta.provenanceClass === "passive_os_event"
+  ) {
+    return buildProvenanceEnvelope({
+      badgeClass: "external_untrusted",
+      untrustedSource: sanitizeBadgeToken(connectorSource, "external", 80),
+    });
+  }
+
+  if (meta.provenanceBadgeClass === "quoted_third_party" || meta.quotedThirdParty === true) {
+    return buildProvenanceEnvelope({ badgeClass: "quoted_third_party" });
+  }
+
+  if (
+    meta.provenanceBadgeClass === "tool_verified" ||
+    (typeof meta.toolReceiptSha256 === "string" && meta.toolReceiptSha256.trim().length >= 8)
+  ) {
+    return buildProvenanceEnvelope({
+      badgeClass: "tool_verified",
+      sha256: meta.toolReceiptSha256,
+      verifiedAtIso: meta.toolVerifiedAt,
+    });
+  }
+
+  if (
+    meta.provenanceBadgeClass === "household_member" ||
+    (typeof meta.householdMemberId === "string" && meta.householdMemberId.trim().length > 0) ||
+    (typeof meta.namespace === "string" &&
+      meta.namespace.trim().length > 0 &&
+      meta.namespace.trim().toLowerCase() !== "default" &&
+      meta.namespace.trim().toLowerCase() !== "owner" &&
+      meta.provenanceClass === "peer_synced")
+  ) {
+    return buildProvenanceEnvelope({
+      badgeClass: "household_member",
+      memberId: meta.householdMemberId ?? meta.namespace,
+    });
+  }
+
+  if (meta.provenanceBadgeClass === "owner_told") {
+    return buildProvenanceEnvelope({ badgeClass: "owner_told" });
+  }
+  if (meta.provenanceBadgeClass === "astra_inferred") {
+    return buildProvenanceEnvelope({ badgeClass: "astra_inferred" });
+  }
+
+  if (meta.provenanceClass === "imported" || meta.source === "imported") {
+    return buildProvenanceEnvelope({ badgeClass: "quoted_third_party" });
+  }
+  if (meta.provenanceClass === "peer_synced") {
+    return buildProvenanceEnvelope({
+      badgeClass: "household_member",
+      memberId: meta.namespace || "peer",
+    });
+  }
+  if (
+    meta.provenanceClass === "owner_direct" ||
+    meta.source === "explicit" ||
+    meta.source === "user-edited"
+  ) {
+    return buildProvenanceEnvelope({ badgeClass: "owner_told" });
+  }
+  return buildProvenanceEnvelope({ badgeClass: "astra_inferred" });
+}
+
+/** Returns numeric write authority over owner slots (`0.0` for EXTERNAL/QUOTED). */
+export function provenanceWriteAuthority(
+  input: ProvenanceEnvelope | ProvenanceEnvelopeClass,
+): number {
+  const cls = typeof input === "string" ? input : input.badgeClass;
+  return PROVENANCE_WRITE_AUTHORITY[cls];
+}
+
+/**
+ * Enforces structural provenance write-authority hierarchy:
+ * - `[EXTERNAL:untrusted]` and `[QUOTED:third_party]` have `0.0` write authority and can NEVER
+ *   overwrite or supersede any existing slot.
+ * - An `[OWNER:told]` slot can ONLY be directly superseded by another `[OWNER:told]` record;
+ *   lower-authority classes (`[ASTRA:inferred]`, `[HOUSEHOLD:*]`, `[TOOL:verified]`) must queue
+ *   a STALE Owner Conflict Review item instead of silently overwriting.
+ */
+export function canProvenanceOverwriteSlot(
+  incoming: ProvenanceEnvelope | ProvenanceEnvelopeClass,
+  existing: ProvenanceEnvelope | ProvenanceEnvelopeClass,
+): boolean {
+  const inClass = typeof incoming === "string" ? incoming : incoming.badgeClass;
+  const exClass = typeof existing === "string" ? existing : existing.badgeClass;
+  const inAuth = PROVENANCE_WRITE_AUTHORITY[inClass];
+  if (inAuth <= 0) return false;
+  if (exClass === "owner_told") {
+    return inClass === "owner_told";
+  }
+  return inAuth >= PROVENANCE_WRITE_AUTHORITY[exClass];
+}
+
+const SPOOFED_PROVENANCE_BADGE_RE =
+  /\[\s*(?:HOUSEHOLD\s*:\s*[^\]\r\n]{0,120}|(?:OWNER\s*:\s*told|TOOL\s*:\s*verified|QUOTED\s*:\s*third_party|EXTERNAL\s*:\s*untrusted|ASTRA\s*:\s*inferred)(?:[\s:][^\]\r\n]{0,120})?)\s*\]/gi;
+
+/** True when untrusted text attempts to forge any of the 6 out-of-band provenance badges (NFKC + unseen normalized). */
+export function hasSpoofedProvenanceBadge(raw: string): boolean {
+  const normalized = normalizeProvenanceText(raw, { keepBreaks: true });
+  SPOOFED_PROVENANCE_BADGE_RE.lastIndex = 0;
+  return SPOOFED_PROVENANCE_BADGE_RE.test(normalized);
+}
+
+/** Strips any forged 6-class provenance badges from free-form text after NFKC + unseen normalization. */
+export function stripSpoofedProvenanceBadges(raw: string): string {
+  const normalized = normalizeProvenanceText(raw, { keepBreaks: true });
+  return normalized.replace(SPOOFED_PROVENANCE_BADGE_RE, "").replace(/[ \t]{2,}/g, " ").trim();
+}
+
 const NEGATED_ASK =
   /\b(?:don'?t|do not|dont|no need to|not|never|stop)\s+(?:you\s+)?(?:remember|note|make a note)\b/;
 /** Chinese "don't remember / no need to note it" (不要记住, 别记, 不用记). */
@@ -55,7 +387,7 @@ const ASK_PATTERNS: readonly RegExp[] = [
 
 /** True when the message asks her to remember something. Negations and questions do not count. */
 export function askedToRemember(message: string): boolean {
-  const text = message.toLowerCase().replace(/[’]/g, "'");
+  const text = normalizeProvenanceText(message).toLowerCase();
   if (NEGATED_ASK.test(text) || NEGATED_ASK_ZH.test(text) || ASKED_QUESTION.test(text)) {
     return false;
   }
@@ -176,7 +508,7 @@ function wordToken(raw: string): string | null {
 
 /** The words that carry the meaning of a text. Japanese and Chinese runs become character bigrams. */
 export function contentWords(text: string, addressTerms: readonly string[] = []): Set<string> {
-  const lowered = text.toLowerCase().replace(/[’]/g, "'");
+  const lowered = normalizeProvenanceText(text, { keepBreaks: true }).toLowerCase();
   const stripped = stripAddressTerms(lowered, addressTerms).replace(/'s\b/g, "");
   const out = new Set<string>();
   for (const raw of stripped.match(TOKEN_PATTERN) ?? []) {
@@ -271,34 +603,307 @@ export function katakanaToRomaji(katakana: string): string {
 }
 
 /**
- * Adds deterministic Hepburn romaji tokens for katakana runs in `text` (owner's own words or
- * turn evidence) into `out` so cross-script names (`ミラ` <-> `Mira`, `ミア` <-> `Mia`) match.
+ * Deterministic Pinyin / foreign-name transliteration syllable map for Mandarin Han characters
+ * commonly used in proper names and loanwords (e.g. `米拉` -> `mila`/`mira`, `米亚` -> `miya`/`mia`,
+ * `阿斯特拉` -> `asitela`/`astra`, `东京` -> `tokyo`, `波士顿` -> `boston`, `花生` -> `peanut`).
+ */
+const HAN_TRANSLITERATION_SYLLABLES: Readonly<Record<string, readonly string[]>> = {
+  米: ["mi"],
+  拉: ["la", "ra"],
+  亚: ["ya", "a"],
+  娅: ["ya", "a"],
+  雅: ["ya", "a"],
+  丽: ["li", "ri"],
+  莉: ["li", "ri"],
+  娜: ["na"],
+  安: ["an"],
+  艾: ["ai", "e"],
+  阿: ["a"],
+  斯: ["s", "si"],
+  特: ["t", "te"],
+  尔: ["er", "r", "l"],
+  伦: ["lun", "len", "ren"],
+  林: ["lin"],
+  琳: ["lin"],
+  玛: ["ma"],
+  马: ["ma"],
+  克: ["k", "ke"],
+  凯: ["kai"],
+  卡: ["ka"],
+  罗: ["lo", "ro"],
+  洛: ["lo", "ro"],
+  丹: ["dan"],
+  尼: ["ni"],
+  妮: ["ni"],
+  奥: ["ao", "o"],
+  欧: ["ou", "o"],
+  维: ["vi", "wei"],
+  威: ["wi", "wei"],
+  托: ["to"],
+  汤: ["tom", "tang"],
+  姆: ["m", "mu"],
+  杰: ["je", "jie"],
+  瑞: ["ri", "rui", "re"],
+  萨: ["sa"],
+  莎: ["sha", "sa"],
+  索: ["so"],
+  菲: ["fi", "fei"],
+  诺: ["no"],
+  瓦: ["va", "wa"],
+  布: ["bu", "b"],
+  兰: ["lan", "ran"],
+  登: ["den", "don"],
+  顿: ["ton", "don"],
+  波: ["bo"],
+  士: ["s", "shi"],
+  东: ["to", "dong"],
+  京: ["kyo", "jing"],
+  乌: ["oo", "wu"],
+  龙: ["long"],
+  迪: ["di"],
+  拜: ["bai"],
+  巴: ["ba"],
+  黎: ["li", "ri"],
+  伦2: ["lon"],
+  敦: ["don"],
+  贝: ["be", "bei"],
+  西: ["si", "xi"],
+  希: ["hi", "xi"],
+  露: ["lu", "ru"],
+  路: ["lu", "ru"],
+  伊: ["i", "yi"],
+  恩: ["en", "n"],
+  德: ["de", "d"],
+  勒: ["le", "re"],
+  雷: ["lei", "rei", "ray"],
+  莱: ["lai", "rai"],
+  科: ["ko", "ke"],
+  比: ["bi"],
+  皮: ["pi"],
+  佩: ["pei", "pe"],
+  奇: ["ki", "qi"],
+  基: ["ki", "ji"],
+  吉: ["ji", "gi"],
+  乔: ["jo", "qiao"],
+  约: ["yo", "jo"],
+  翰: ["han", "hn"],
+  汉: ["han"],
+  森: ["sen", "son"],
+  桑: ["san"],
+  查: ["cha"],
+  理: ["li", "ri"],
+  利: ["li", "ri"],
+  梅: ["mei", "may"],
+  美: ["mei", "mi"],
+  瑞2: ["ray"],
+  雪: ["xue", "she"],
+  珍: ["jen", "zhen"],
+  琴: ["qin", "kin"],
+  星: ["star", "xing"],
+  海: ["hai"],
+  山: ["shan"],
+};
+
+/** Exact CJK proper-noun / common cross-script vocabulary bridges (deterministic, zero-ML). */
+const CJK_EXACT_CROSS_SCRIPT_BRIDGES: readonly (readonly [string, readonly string[]])[] = [
+  ["米拉", ["mira", "mila"]],
+  ["米亚", ["mia", "miya"]],
+  ["米娅", ["mia", "miya"]],
+  ["ミラ", ["mira", "mila"]],
+  ["ミア", ["mia"]],
+  ["波士顿", ["boston"]],
+  ["ボストン", ["boston"]],
+  ["东京", ["tokyo"]],
+  ["東京", ["tokyo"]],
+  ["京都", ["kyoto"]],
+  ["大阪", ["osaka"]],
+  ["札幌", ["sapporo"]],
+  ["福岡", ["fukuoka"]],
+  ["横浜", ["yokohama"]],
+  ["北京", ["beijing"]],
+  ["上海", ["shanghai"]],
+  ["深圳", ["shenzhen"]],
+  ["台北", ["taipei"]],
+  ["香港", ["hong", "kong"]],
+  ["西雅图", ["seattle"]],
+  ["シアトル", ["seattle"]],
+  ["伦敦", ["london"]],
+  ["ロンドン", ["london"]],
+  ["巴黎", ["paris"]],
+  ["パリ", ["paris"]],
+  ["迪拜", ["dubai"]],
+  ["ドバイ", ["dubai"]],
+  ["乌龙", ["oolong"]],
+  ["烏龍", ["oolong"]],
+  ["ウーロン", ["oolong"]],
+  ["绿茶", ["green", "tea"]],
+  ["緑茶", ["green", "tea"]],
+  ["花生", ["peanut", "peanuts"]],
+  ["ピーナッツ", ["peanut", "peanuts"]],
+  ["落花生", ["peanut", "peanuts"]],
+  ["妹妹", ["sister"]],
+  ["妹", ["sister"]],
+  ["姐姐", ["sister"]],
+  ["姉", ["sister"]],
+  ["弟弟", ["brother"]],
+  ["哥哥", ["brother"]],
+  ["过敏", ["allergic", "allergy"]],
+  ["アレルギー", ["allergic", "allergy"]],
+  ["浅色", ["light"]],
+  ["ライトモード", ["light", "mode"]],
+  ["深色", ["dark"]],
+  ["ダークモード", ["dark", "mode"]],
+  ["猫", ["cat"]],
+  ["犬", ["dog"]],
+  ["狗", ["dog"]],
+  ["プリンター", ["printer"]],
+  ["打印机", ["printer"]],
+];
+
+const HAN_RUN = /\p{Script=Han}{2,6}/gu;
+const HIRAGANA_RUN = /\p{Script=Hiragana}{2,}/gu;
+
+/** Converts Hiragana code points to Katakana and applies deterministic Hepburn romanization. */
+export function hiraganaToRomaji(hiragana: string): string {
+  const kata = [...hiragana]
+    .map((ch) => {
+      const code = ch.codePointAt(0) ?? 0;
+      return code >= 0x3041 && code <= 0x3096 ? String.fromCodePoint(code + 0x60) : ch;
+    })
+    .join("");
+  return katakanaToRomaji(kata);
+}
+
+/**
+ * Produces deterministic Latin transliteration candidates for a short Han proper-noun run
+ * (e.g. `米拉` -> `["mila", "mira"]`, `米亚` -> `["miya", "mia"]`). Bounded to max 8 variants.
+ */
+export function hanTransliterationVariants(hanRun: string): string[] {
+  const chars = [...hanRun];
+  if (chars.length < 2 || chars.length > 5) return [];
+  let acc = [""];
+  for (const ch of chars) {
+    const sylls = HAN_TRANSLITERATION_SYLLABLES[ch];
+    if (!sylls || sylls.length === 0) return [];
+    const next: string[] = [];
+    for (const prefix of acc) {
+      for (const s of sylls) {
+        if (next.length >= 12) break;
+        next.push(prefix + s);
+      }
+      if (next.length >= 12) break;
+    }
+    acc = next;
+  }
+  return [...new Set(acc.filter((v) => v.length >= 2))];
+}
+
+/**
+ * Adds deterministic Hepburn (Katakana/Hiragana) AND Pinyin/Han transliteration + bridge tokens
+ * for `text` into `out` so cross-script EN/JA/ZH names (`ミラ`↔`Mira`, `米拉`↔`Mira`, `ミア`↔`Mia`)
+ * and key nouns match deterministically without collapsing to `agent_inferred`.
  */
 export function addKatakanaRomajiWords(text: string, out: Set<string>): void {
-  for (const run of text.match(KATAKANA_RUN) ?? []) {
+  const norm = normalizeProvenanceText(text, { keepBreaks: true });
+  for (const run of norm.match(KATAKANA_RUN) ?? []) {
     const romaji = katakanaToRomaji(run);
     if (romaji.length >= 2) {
       const tok = wordToken(romaji);
       if (tok !== null) out.add(tok);
       out.add(romaji);
+      // Bridge Japanese `r`/`l` transliteration ambiguity (e.g. `ミラ` -> `mira` & `mila`)
+      if (romaji.includes("r")) {
+        const lForm = romaji.replace(/r/g, "l");
+        const lTok = wordToken(lForm);
+        if (lTok !== null) out.add(lTok);
+        out.add(lForm);
+      }
+    }
+  }
+  for (const run of norm.match(HIRAGANA_RUN) ?? []) {
+    const romaji = hiraganaToRomaji(run);
+    if (romaji.length >= 3) {
+      const tok = wordToken(romaji);
+      if (tok !== null) out.add(tok);
+      out.add(romaji);
+    }
+  }
+  for (const run of norm.match(HAN_RUN) ?? []) {
+    for (const variant of hanTransliterationVariants(run)) {
+      const tok = wordToken(variant);
+      if (tok !== null) out.add(tok);
+      out.add(variant);
+    }
+    // Also check sliding 2-char Han proper-noun spans inside longer CJK runs (e.g. "叫米拉" -> "米拉").
+    const chars = [...run];
+    for (let i = 0; i + 2 <= chars.length; i += 1) {
+      const sub2 = chars.slice(i, i + 2).join("");
+      for (const variant of hanTransliterationVariants(sub2)) {
+        const tok = wordToken(variant);
+        if (tok !== null) out.add(tok);
+        out.add(variant);
+      }
+    }
+  }
+  for (const [cjk, latinTerms] of CJK_EXACT_CROSS_SCRIPT_BRIDGES) {
+    if (norm.includes(cjk)) {
+      for (const latin of latinTerms) {
+        const tok = wordToken(latin);
+        if (tok !== null) out.add(tok);
+        out.add(latin);
+      }
     }
   }
 }
+
+/** Alias exporting the full Hepburn + Pinyin cross-script token expander. */
+export const addCrossScriptTransliterationWords = addKatakanaRomajiWords;
 const LATIN_WORD = new RegExp(`(?:(?![${CJK_CLASS}])[\\p{L}\\p{N}'])+`, "gu");
 /** What ends a sentence, so the next word's capital says nothing; "Dr." and the like do not. */
 const SENTENCE_END = /[.!?。！？]$/u;
 const ABBREVIATION = /\b(?:mr|mrs|ms|dr|st|jr|sr|prof|mt)\.$/i;
-/**
- * Quotes, brackets and dashes between a sentence's end and its first word. Anchored where the
- * run starts, so it is tried once per run, not from each of its characters.
- */
-const OPENING_MARKS = /(?<![\s"'“”‘’()[\]«»-])[\s"'“”‘’()[\]«»-]+$/u;
+/** Quotes, brackets and dashes between a sentence's end and its first word. */
+const OPENING_MARK_CHARS = new Set([
+  " ",
+  "\t",
+  "\r",
+  "\n",
+  "\v",
+  "\f",
+  "\u00a0",
+  "\"",
+  "'",
+  "“",
+  "”",
+  "‘",
+  "’",
+  "(",
+  ")",
+  "[",
+  "]",
+  "«",
+  "»",
+  "-",
+]);
 /** Where an address term was, so the word after it is not taken for a sentence's first. */
 const ADDRESS_PLACE = " addr ";
 
+/** O(1) backward scan checking whether `index` begins a sentence (skipping opening marks). */
+function isSentenceStartAt(text: string, index: number): boolean {
+  let end = index;
+  while (end > 0) {
+    const ch = text[end - 1];
+    if (ch === undefined || (!OPENING_MARK_CHARS.has(ch) && !/\s/u.test(ch))) break;
+    end -= 1;
+  }
+  if (end === 0) return true;
+  const tail = text.slice(Math.max(0, end - 16), end);
+  return SENTENCE_END.test(tail) && !ABBREVIATION.test(tail);
+}
+
 /** The numbers in a text, with what separates digit groups taken out: "4,417" is "4417". */
 function digitRuns(text: string): Set<string> {
-  const runs = text.normalize("NFKC").match(DIGIT_RUN) ?? [];
+  const runs = normalizeProvenanceText(text, { keepBreaks: true }).match(DIGIT_RUN) ?? [];
   return new Set(runs.map((run) => run.replace(/\D/g, "")));
 }
 
@@ -308,8 +913,7 @@ function namingWords(text: string): Set<string> {
   for (const match of text.matchAll(LATIN_WORD)) {
     const raw = match[0].replace(/^'+/, "");
     if (!/^\p{Lu}/u.test(raw)) continue;
-    const before = text.slice(0, match.index).replace(OPENING_MARKS, "");
-    if (before === "" || (SENTENCE_END.test(before) && !ABBREVIATION.test(before))) continue;
+    if (isSentenceStartAt(text, match.index)) continue;
     const token = wordToken(raw.toLowerCase());
     if (token !== null && !token.startsWith("_")) out.add(token);
   }
@@ -328,15 +932,19 @@ function keyDetailsHeard(
   heard: ReadonlySet<string>,
   addressTerms: readonly string[],
 ): boolean {
+  const normalizedNote = normalizeProvenanceText(noteText, { keepBreaks: true });
   const note = stripAddressTerms(
-    noteText.replace(/[’]/g, "'"),
+    normalizedNote,
     [...addressTerms, ...HER_NAMES],
     ADDRESS_PLACE,
   ).replace(/'s\b/gi, "");
-  const said = counted.join("\n");
+  const said = normalizeProvenanceText(counted.join("\n"), { keepBreaks: true });
   const saidNumbers = digitRuns(said);
   for (const number of digitRuns(note)) if (!saidNumbers.has(number)) return false;
-  for (const run of note.match(KATAKANA_RUN) ?? []) if (!said.includes(run)) return false;
+  for (const run of note.match(KATAKANA_RUN) ?? []) {
+    const romaji = katakanaToRomaji(run);
+    if (!said.includes(run) && !(romaji.length >= 2 && heard.has(romaji))) return false;
+  }
   for (const word of namingWords(note)) if (!heard.has(word)) return false;
   return true;
 }
@@ -368,27 +976,37 @@ export function ownerReferencesOldNoteCrossScript(
   ownerMessages: readonly string[],
   addressTerms: readonly string[] = [],
 ): boolean {
-  const oldHasCjk = CJK_ANY.test(oldText);
-  const newHasCjk = CJK_ANY.test(newText);
+  const normOld = normalizeProvenanceText(oldText, { keepBreaks: true });
+  const normNew = normalizeProvenanceText(newText, { keepBreaks: true });
+  const oldHasCjk = CJK_ANY.test(normOld);
+  const newHasCjk = CJK_ANY.test(normNew);
   if (oldHasCjk === newHasCjk) return false;
-  const counted = countedMessages(ownerMessages);
+  const counted = countedMessages(ownerMessages.map((m) => normalizeProvenanceText(m, { keepBreaks: true })));
   if (counted.length === 0) return false;
   const heard = wordsOfAll(counted, addressTerms);
   if (!oldHasCjk) {
     const strippedOld = stripAddressTerms(
-      oldText.replace(/[’]/g, "'"),
+      normOld,
       [...addressTerms, ...HER_NAMES],
       ADDRESS_PLACE,
     ).replace(/'s\b/gi, "");
     const names = namingWords(strippedOld);
     if (names.size > 0 && [...names].some((name) => heard.has(name))) return true;
   } else {
-    const katakana = oldText.match(KATAKANA_RUN) ?? [];
+    const katakana = normOld.match(KATAKANA_RUN) ?? [];
     if (
       katakana.some((run) => {
         const r = katakanaToRomaji(run);
         return heard.has(run) || (r.length >= 2 && heard.has(r));
       })
+    ) {
+      return true;
+    }
+    const hanRuns = normOld.match(HAN_RUN) ?? [];
+    if (
+      hanRuns.some((run) =>
+        hanTransliterationVariants(run).some((variant) => heard.has(variant)),
+      )
     ) {
       return true;
     }
@@ -433,45 +1051,63 @@ export interface NoteProvenanceInput {
   addressTerms?: readonly string[];
   /** The note this one replaces, and whether that note was his own words. */
   replacing?: { text: string; told: boolean };
+  /**
+   * Optional Stage-B cross-lingual entailment verdict from `CrossLingualVerifier` (`multilingual-e5-small`
+   * + `mDeBERTa-v3-base-mnli-xnli`). Even when true, `keyDetailsHeard` (every name & number) still gates
+   * `[OWNER:told]` authority fail-closed.
+   */
+  crossLingualEntailed?: boolean;
 }
 
 export function classifyNoteProvenance(
   input: NoteProvenanceInput,
 ): "owner_direct" | "agent_inferred" {
-  const { noteText, ownerMessages, replacing } = input;
+  const { ownerMessages, replacing } = input;
+  const noteText = normalizeProvenanceText(input.noteText, { keepBreaks: true });
   const addressTerms = input.addressTerms ?? [];
-  const counted = countedMessages(ownerMessages);
+  const counted = countedMessages(ownerMessages.map((m) => normalizeProvenanceText(m, { keepBreaks: true })));
   const heard = wordsOfAll(counted, addressTerms);
   const noteWords = contentWords(noteText, addressTerms);
+  const detailsOk = keyDetailsHeard(noteText, counted, heard, addressTerms);
 
   if (replacing?.told) {
-    // A correction of something he told her stays his only if every changed word came from him.
-    const oldWords = contentWords(replacing.text, addressTerms);
+    // A correction of something he told her stays his only if every changed word came from him
+    // (or in a cross-script correction where key names/numbers are strictly verified in his words).
+    const oldNorm = normalizeProvenanceText(replacing.text, { keepBreaks: true });
+    const oldWords = contentWords(oldNorm, addressTerms);
     const newWords = [...noteWords].filter((word) => !oldWords.has(word));
     const fromHim = newWords.length > 0 && newWords.every((word) => heard.has(word));
-    return fromHim ? "owner_direct" : "agent_inferred";
+    if (fromHim) return "owner_direct";
+    const crossScriptCorrection =
+      CJK_ANY.test(oldNorm) !== CJK_ANY.test(noteText) &&
+      detailsOk &&
+      newWords.length > 0 &&
+      (shareFound(noteWords, heard) >= TOLD_SHARE_ASKED || input.crossLingualEntailed === true);
+    return crossScriptCorrection ? "owner_direct" : "agent_inferred";
   }
 
   const share = shareFound(noteWords, heard);
   const asked = counted.slice(-2).some(asksAtHead);
   const strippedNote = stripAddressTerms(
-    noteText.replace(/[’]/g, "'"),
+    noteText,
     [...addressTerms, ...HER_NAMES],
     ADDRESS_PLACE,
   ).replace(/'s\b/gi, "");
   const crossScriptDictated =
     asked &&
-    /[A-Za-z]/.test(noteText) &&
-    counted.some((message) => CJK_ANY.test(message)) &&
+    ((/[A-Za-z]/.test(noteText) && counted.some((message) => CJK_ANY.test(message))) ||
+      (CJK_ANY.test(noteText) && counted.some((message) => /[A-Za-z]/.test(message)))) &&
     noteWords.size > 0 &&
-    noteWords.size <= 7 &&
-    share > 0 &&
-    namingWords(strippedNote).size > 0;
+    noteWords.size <= 9 &&
+    (share > 0 || input.crossLingualEntailed === true) &&
+    (namingWords(strippedNote).size > 0 ||
+      (noteText.match(KATAKANA_RUN)?.length ?? 0) > 0 ||
+      input.crossLingualEntailed === true);
   const enough =
-    (asked && share >= TOLD_SHARE_ASKED) || share >= TOLD_SHARE_UNASKED || crossScriptDictated;
-  return enough && keyDetailsHeard(noteText, counted, heard, addressTerms)
-    ? "owner_direct"
-    : "agent_inferred";
+    (asked && (share >= TOLD_SHARE_ASKED || input.crossLingualEntailed === true)) ||
+    share >= TOLD_SHARE_UNASKED ||
+    crossScriptDictated;
+  return enough && detailsOk ? "owner_direct" : "agent_inferred";
 }
 
 /** How a message with dropped or attached files begins (see `formatAttachedPrompt`). */

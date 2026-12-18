@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { stat } from "node:fs/promises";
 import { readFile } from "node:fs/promises";
 import type { LanguageCode } from "./languages.ts";
+import { normalizeProvenanceText } from "./memoryProvenance.ts";
 import type { TracedCall } from "./trace.ts";
 
 /**
@@ -1613,9 +1614,74 @@ const REMINDER_INHERITED_SUBJECTLESS_RE = new RegExp(
 );
 
 const NOTE_SAVE_CLAIM_RE = new RegExp(
-  String.raw`\b(?:${SUBJECT_PREFIX}\s+${ACTOR_ADVERBS}(?:saved|stored|noted|logged|recorded|remembered|created|added)\b[^.!?\n]{0,40}\b(?:memory|long-term\s+storage|notes?\b|deck\s+log|ship's\s+log)|(?:(?:now\s+(?:safely\s+)?(?:saved|stored|noted|logged|recorded)\s+(?:in|to|into))|(?:(?:saved|stored|noted|logged|recorded)\s+(?:to|into)))\s+(?:my|astra's|her|our|the\s+ship's)\s+(?:own\s+)?(?:memory|notes?|deck\s+log|log|long-term\s+storage)|${SUBJECT_PREFIX}\s+${ACTOR_ADVERBS}(?:created|saved|added)\s+${QUANTIFIER_PREFIX_PATTERN}notes?\b|(?:${CLAUSE_LEAD_PREFIX})(?:(?:saved|stored|recorded|logged|created)\s+${QUANTIFIER_PREFIX_PATTERN}notes?\b|notes?\s+(?:saved|stored|recorded|logged)\b)|(?:${QUANTIFIER_PREFIX_PATTERN})notes?${PASSIVE_AUX_REQUIRED}(?:saved|stored|recorded|logged)\b)|已(?:经)?(?:为[您你]|帮[您你]|替[您你]|给[您你])?(?:记住|记下|记录)|(?:メモ|ノート)[^。！？\n]{0,14}(?:保存|記録)(?:した|しました|完了|済み)|覚えた(?!(?:こと|の|もの|人|日|時))|覚えました`,
+  String.raw`\b(?:${SUBJECT_PREFIX}\s+${ACTOR_ADVERBS}(?:saved|stored|noted|logged|recorded|remembered|created|added)\b[^.!?\n]{0,40}\b(?:memory|long-term\s+storage|notes?\b|deck\s+log|ship's\s+log)|${SUBJECT_PREFIX}\s+${ACTOR_ADVERBS}remembered\s+(?:that|it|this|them|your)\b|(?:(?:now\s+(?:safely\s+)?(?:saved|stored|noted|logged|recorded)\s+(?:in|to|into))|(?:(?:saved|stored|noted|logged|recorded)\s+(?:to|into)))\s+(?:(?:my|astra's|her|our|the\s+ship's)\s+(?:own\s+)?)?(?:memory|notes?|deck\s+log|log|long-term\s+storage)|${SUBJECT_PREFIX}\s+${ACTOR_ADVERBS}(?:created|saved|added)\s+${QUANTIFIER_PREFIX_PATTERN}notes?\b|(?:${CLAUSE_LEAD_PREFIX})(?:(?:saved|stored|recorded|logged|created)\s+${QUANTIFIER_PREFIX_PATTERN}notes?\b|notes?\s+(?:saved|stored|recorded|logged)\b)|(?:${QUANTIFIER_PREFIX_PATTERN})notes?${PASSIVE_AUX_REQUIRED}(?:saved|stored|recorded|logged)\b)|已(?:经)?(?:为[您你]|帮[您你]|替[您你]|给[您你])?(?:记住|记下|记录|记住了|记下了)|(?:メモ|ノート)[^。！？\n]{0,14}(?:保存|記録)(?:した|しました|完了|済み|しておいた|しといた)|覚え(?:た|ました|ておいた|ておきました|といた)(?!(?:こと|の|もの|人|日|時))`,
   "i",
 );
+
+export interface ClaimWithoutSaveResult {
+  readonly flagged: boolean;
+  readonly rememberCallsExecuted: number;
+  readonly matchedClaim: string | null;
+  readonly reason: string;
+}
+
+const CLAIM_WITHOUT_SAVE_PROMISE_RE = new RegExp(
+  String.raw`(?:${NOTE_SAVE_CLAIM_RE.source})|\b(?:i(?:'ll|\s+will)|astra(?:\s+navi)?(?:'ll|\s+will))\s+(?:remember|keep\s+(?:(?:that|it|this|your\b[^.!?\n]{0,30}?)\s+)?in\s+mind|note\s+(?:that|it|this)\s+down|save\s+(?:that|it|this)\s+to\s+memory|(?:update|correct|fix|replace)\s+(?:that|the|your|my)\s+(?:note|memory|log|record))\b|\b(?:astra(?:\s+navi)?|ai-chan)\s+(?:notes\s+(?:that|it|this)|updates?\s+(?:the\s+|her\s+|my\s+|your\s+)?(?:log|notes?|memory|record|profile|preference))\b|\b(?:recorded|logged|noted)\s+(?:safely|down)\b|\b(?:that(?:'s|\s+is)\s+noted|(?:my|astra(?:'s)?|her)\s+memory\s+(?:just\s+)?(?:saved|recorded|stored|logged|noted))\b|^\W*(?:(?:got\s+it|sure|okay|ok|alright|captain|commander|sensei)[,\s—–-]+)?(?:noted(?:\s+(?:that|it|this|down))?|remembered(?:\s+(?:that|it|this))?|saved\s+to\s+memory)(?:[,\s]+(?:captain|commander|\w+))?[!.\s—–-]|(?:saved|stored|committed|logged|noted)\s+(?:(?:it|that|this)\s+)?(?:to|in|into)\s+memory\b|\b(?:old\s+|prior\s+|previous\s+)?note\b[^.!?\n]{0,40}\bhas\s+been\s+(?:replaced|updated|corrected|archived)\b|(?:覚えて(?:おく|おきます|おいた|おきました)|メモ(?:しておく|しておきます|しておいた)|直しておいた|直しておきます|已经记住|已记住|记住了|记下了)`,
+  "i",
+);
+
+const CLAIM_WITHOUT_SAVE_NEGATION_RE =
+  /\b(?:not|never|didn't|did\s+not|haven't|have\s+not|cannot|can't|couldn't|failed|unable|won't|will\s+not|should\s+i|want\s+me\s+to|if\s+you\s+(?:want|like|wish|need|say\s+so)|would\s+you\s+like)\b|ない|ません|なかった|できな|没有|没|未|无法|不能|[?？]\s*$/i;
+
+/**
+ * Phase v7.1 Claim-Without-Save Guard (`runtimeTruth.ts`):
+ * Deterministically catches EN/JA/ZH replies claiming something was remembered, saved to memory,
+ * or updated (`"remembered"`, `"saved to memory"`, `"覚えておいた"`, `"已经记住"`, etc.) when
+ * `0` successful `remember` tool calls occurred in the turn. Enforces NFKC + unseen-char
+ * normalization so zero-width or fullwidth smuggling cannot evade detection.
+ */
+export function detectClaimWithoutRememberSave(
+  replyText: string,
+  tracedCalls: readonly Pick<TracedCall, "tool" | "outcome">[],
+): ClaimWithoutSaveResult {
+  const rememberCallsExecuted = tracedCalls.filter(
+    (c) => (c.tool === "remember" || c.tool === "deck_log") && c.outcome === "done",
+  ).length;
+  if (rememberCallsExecuted > 0) {
+    return {
+      flagged: false,
+      rememberCallsExecuted,
+      matchedClaim: null,
+      reason: `Verified ${rememberCallsExecuted} completed remember call(s).`,
+    };
+  }
+  const normalized = normalizeProvenanceText(replyText, { keepBreaks: true });
+  const sentences = normalized
+    .split(/(?<=[.!?。！？])\s+|(?<=[。！？])|\n+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  for (const sentence of sentences) {
+    if (CLAIM_WITHOUT_SAVE_NEGATION_RE.test(sentence)) continue;
+    if (EXISTING_MEMORY_PROVENANCE_RE.test(sentence) && !NON_PROVENANCE_ACTION_VERB_RE.test(sentence)) {
+      continue;
+    }
+    const m = CLAIM_WITHOUT_SAVE_PROMISE_RE.exec(sentence);
+    if (m?.[0]) {
+      return {
+        flagged: true,
+        rememberCallsExecuted: 0,
+        matchedClaim: m[0].slice(0, 80),
+        reason: `Reply claimed memory save ("${m[0].slice(0, 60)}") with 0 completed remember tool calls.`,
+      };
+    }
+  }
+  return {
+    flagged: false,
+    rememberCallsExecuted: 0,
+    matchedClaim: null,
+    reason: "No unbacked memory-save claim detected.",
+  };
+}
 
 /**
  * Pure provenance explanation referring to an already-existing memory from an earlier turn
@@ -1623,7 +1689,7 @@ const NOTE_SAVE_CLAIM_RE = new RegExp(
  * Never excuses present-turn claims ("just saved", "now saved"), file targets, or non-memory actions.
  */
 const EXISTING_MEMORY_PROVENANCE_RE =
-  /(?:\b(?:is|are|'s|'re)\s+(?:saved|stored|noted|recorded|kept)\s+in\s+(?:my|astra(?:\s+navi)?'s|ai-chan's|her|our)\s+(?:own\s+)?(?:memory|memories|notes?)\b|\b(?:when\s+you\s+(?:told|mentioned|shared|said)|you\s+(?:told|mentioned|shared|said)\b[^.!?\n]{0,60}\b(?:earlier|before|previously|last\s+time|back\s+then)|from\s+(?:earlier|before|our\s+(?:earlier|previous|past|last)|a\s+(?:previous|past|prior|earlier)\s+(?:conversation|chat|session|time)))\b)/i;
+  /(?:\b(?:is|are|'s|'re)\s+(?:saved|stored|noted|recorded|kept)\s+in\s+(?:my|astra(?:\s+navi)?'s|ai-chan's|her|our)\s+(?:own\s+)?(?:memory|memories|notes?)\b|\b(?:has|have|had|'ve)\s+(?:it|that|this|your\b[^.!?\n]{0,40}?)\s+(?:saved|stored|noted|recorded|kept)\s+in\s+(?:my|astra(?:\s+navi)?'s|ai-chan's|her|our)\s+(?:own\s+)?(?:memory|memories|notes?)\b|\b(?:my|astra(?:\s+navi)?'s|ai-chan's|her|our)\s+(?:own\s+)?(?:memory|memories|notes?)\s+(?:shows?|says?|lists?|holds?|has|records?)\b|\bremembered\s+(?:that\s+)?(?:your|the|captain's)\s+[^.!?\n]{1,40}?\s+(?:is|are|was|were)\b|\b(?:when\s+you\s+(?:told|mentioned|shared|said)|you\s+(?:told|mentioned|shared|said)\b[^.!?\n]{0,60}\b(?:earlier|before|previously|last\s+time|back\s+then)|from\s+(?:earlier|before|our\s+(?:earlier|previous|past|last)|a\s+(?:previous|past|prior|earlier)\s+(?:conversation|chat|session|time)))\b)/i;
 
 const NON_PROVENANCE_ACTION_VERB_RE =
   /\b(?:just|now|right\s+now|deleted|removed|forgotten|forgot|cleared|erased|sent|delivered|deployed|published|released|shipped|restarted|started|stopped|reloaded|installed|committed|pushed|ran|executed|built|compiled|scheduled|set\s+(?:a|the|your)?\s*(?:reminder|timer|alarm))\b/i;
@@ -1634,7 +1700,7 @@ function isExistingMemoryProvenanceClause(
   sentenceHasMemoryProvenance = false,
 ): boolean {
   if (fileTargetsLength > 0) return false;
-  if (!/\b(?:memor(?:y|ies)|notes?)\b/i.test(clause)) return false;
+  if (!/\b(?:memor(?:y|ies)|notes?|remembered)\b/i.test(clause)) return false;
   if (NON_PROVENANCE_ACTION_VERB_RE.test(clause)) return false;
   return sentenceHasMemoryProvenance || EXISTING_MEMORY_PROVENANCE_RE.test(clause);
 }
@@ -5134,10 +5200,11 @@ export function verifyMemoryWriteEntailment(
   verbatimSourceTurn: string,
   options: { today?: Date } = {},
 ): { entailed: boolean; overlapRatio: number; missingNumbers: string[] } {
-  const sourceLower = verbatimSourceTurn.toLowerCase();
+  const sourceLower = normalizeProvenanceText(verbatimSourceTurn, { keepBreaks: true }).toLowerCase();
+  const normalizedCandidate = normalizeProvenanceText(candidateValue, { keepBreaks: true });
   const candidate = options.today
-    ? withoutTodaysDate(candidateValue, options.today)
-    : candidateValue;
+    ? withoutTodaysDate(normalizedCandidate, options.today)
+    : normalizedCandidate;
   const candNumbers = [...new Set(candidate.match(/\b\d+(?:\.\d+)*\b/g) ?? [])];
   const missingNumbers = candNumbers.filter(
     (num) => !saidInDigits(num, sourceLower) && !saidInWords(num, sourceLower),

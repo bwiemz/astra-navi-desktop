@@ -2019,6 +2019,8 @@ const RANDOM_ID = {
   connectorItem: { t: "connector-id" } as ColumnRule,
   connectorSetAside: { t: "id", shape: /^sa-[0-9a-f]{16}$/ } as ColumnRule,
   dreamingJournal: { t: "id", shape: /^dj-[0-9a-f]{16}$/ } as ColumnRule,
+  entityEdge: { t: "id", shape: /^ee-[0-9a-f]{12}$/ } as ColumnRule,
+  synonymyEdge: { t: "id", shape: /^sy-[0-9a-f]{12}$/ } as ColumnRule,
 };
 
 /** The markers her program notes in `brought_over`, from the code that writes each. */
@@ -2216,6 +2218,27 @@ export const HER_DB_COLUMNS: Record<string, Record<string, ColumnRule>> = {
     fingerprint: DIGEST,
     meta: meta("dreaming_tombstones", "fingerprint"),
   },
+  memory_os_notes: {
+    id: DIGEST,
+    payload: sealedAs(field("mos", "id", "payload")),
+    vector: VECTOR,
+    meta: meta("memory_os_notes", "id"),
+  },
+  entity_edges: {
+    id: RANDOM_ID.entityEdge,
+    source_hash: DIGEST,
+    target_hash: DIGEST,
+    fact_id: DIGEST,
+    payload: sealedAs(field("eedge", "id", "payload")),
+    meta: meta("entity_edges", "id"),
+  },
+  synonymy_edges: {
+    id: RANDOM_ID.synonymyEdge,
+    node_a_hash: DIGEST,
+    node_b_hash: DIGEST,
+    payload: sealedAs(field("syn", "id", "payload")),
+    meta: meta("synonymy_edges", "id"),
+  },
   sqlite_sequence: { name: { t: "fixed", values: ["screen_timeline"] }, seq: INTEGER },
 };
 
@@ -2346,9 +2369,12 @@ export function dbContextShapes(
     /^connector_set_aside:sa-[0-9a-f]{16}$/,
     /^st:\d+:(?:app|title|url|path)$/,
     /^cost:\d+:(?:seen_summary|disclosed_targets)$/,
+    /^mos:hm1:[0-9a-f]{64}:payload$/,
+    /^eedge:ee-[0-9a-f]{12}:payload$/,
+    /^syn:sy-[0-9a-f]{12}:payload$/,
     /^vector$/,
     new RegExp(
-      `^meta:[a-z_]+:(?:\\d+|w-[0-9a-f]{6}|[0-9a-f]{8}|edge-[0-9a-f]{10}|or-[0-9a-f]{8}|dj-[0-9a-f]{16}|${conn}|hm1:[0-9a-f]{64}|memory)(?:\\|(?:hm1:[0-9a-f]{64}|memory))*$`,
+      `^meta:[a-z_]+:(?:\\d+|w-[0-9a-f]{6}|[0-9a-f]{8}|edge-[0-9a-f]{10}|or-[0-9a-f]{8}|dj-[0-9a-f]{16}|ee-[0-9a-f]{12}|sy-[0-9a-f]{12}|${conn}|hm1:[0-9a-f]{64}|memory)(?:\\|(?:hm1:[0-9a-f]{64}|memory))*$`,
     ),
   ];
 }

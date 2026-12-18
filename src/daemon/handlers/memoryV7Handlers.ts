@@ -12,13 +12,29 @@ import {
 } from "../../core/memoryConnectors/screenTimeline.ts";
 import type { MemoryOsStore } from "../../core/memoryOs.ts";
 import {
+  inferProvenanceClass,
+  isHeldForReview,
+  type MemoryStore,
+} from "../../core/memory.ts";
+import { MemoryDreamer } from "../../core/memoryDreamer.ts";
+import {
+  deriveProvenanceEnvelope,
+  type ProvenanceEnvelopeClass,
+} from "../../core/memoryProvenance.ts";
+import {
   ProceduralSkillStore,
   type ProceduralSkillEntry,
 } from "../../core/proceduralSkillStore.ts";
 import type { CompiledSkillStore } from "../../core/skillCompiler.ts";
+import type { StaleConflictDecision } from "../../core/sleepTimeDreaming.ts";
+import type { HerStore } from "../../core/store.ts";
 import type {
+  MemoryV7ConflictResolveInput,
+  MemoryV7ConflictResolveResult,
   MemoryV7ErasureReceiptView,
   MemoryV7ProceduralSkillView,
+  MemoryV7ProvenanceNoteView,
+  MemoryV7ProvenanceSummaryView,
   MemoryV7SkillActionResult,
   MemoryV7SnapshotView,
   MemoryV7VisualConfigureInput,
@@ -48,6 +64,9 @@ export interface MemoryV7HandlersDeps {
   readonly getCompiledSkills: () => CompiledSkillStore | null;
   readonly getScreenTimeline: () => ScreenTimelineConnector | null;
   readonly getMemoryOs?: () => MemoryOsStore | null;
+  readonly getMemoryStore?: () => MemoryStore | null;
+  readonly getMemoryDreamer?: () => MemoryDreamer | null;
+  readonly getHerStore?: () => HerStore | null;
   readonly getErasureReceiptStore?: () => ErasureReceiptStore | null;
 }
 
@@ -61,6 +80,7 @@ export interface MemoryV7Controller {
   forgetVisualRecent(minutes?: number): Promise<MemoryV7VisualErasureActionResult>;
   forgetVisualApp(app: string): Promise<MemoryV7VisualErasureActionResult>;
   shredVisual(): Promise<MemoryV7VisualErasureActionResult>;
+  resolveConflict(input: MemoryV7ConflictResolveInput): Promise<MemoryV7ConflictResolveResult>;
   releaseLockedCaches(): void;
   buildRpcHandlers(): Record<string, DaemonRpcHandler>;
 }
@@ -97,12 +117,96 @@ export function createMemoryV7Handlers(deps: MemoryV7HandlersDeps): MemoryV7Cont
   let boundEnc: EncryptedStore | null = null;
   let lastReceipt: MemoryV7ErasureReceiptView | null = null;
 
+  const emptyProvenanceSummary = (): MemoryV7ProvenanceSummaryView => ({
+    totalActive: 0,
+    countsByBadgeClass: {
+      owner_told: 0,
+      household_member: 0,
+      tool_verified: 0,
+      quoted_third_party: 0,
+      external_untrusted: 0,
+      astra_inferred: 0,
+    },
+    notes: [],
+    staleConflicts: [],
+    precomputedBriefAvailable: false,
+    sqliteIndexedNotes: 0,
+  });
+
+  const buildProvenanceSummary = (): MemoryV7ProvenanceSummaryView => {
+    const memory = deps.getMemoryStore?.() ?? null;
+    if (!memory) return emptyProvenanceSummary();
+    const exclusion = memory.getExclusionPolicy();
+    const counts: Record<ProvenanceEnvelopeClass, number> = {
+      owner_told: 0,
+      household_member: 0,
+      tool_verified: 0,
+      quoted_third_party: 0,
+      external_untrusted: 0,
+      astra_inferred: 0,
+    };
+    const activeNotes = memory
+      .allHistory()
+      .filter(
+        (m) =>
+          (m.validUntil ?? null) === null &&
+          m.quarantined !== true &&
+          !isHeldForReview(m) &&
+          exclusion?.isMemoryExcluded(m) !== true,
+      )
+      .sort((a, b) => (b.updatedAt || b.createdAt).localeCompare(a.updatedAt || a.createdAt));
+
+    const views: MemoryV7ProvenanceNoteView[] = [];
+    for (const note of activeNotes) {
+      const env = deriveProvenanceEnvelope(note);
+      counts[env.badgeClass] += 1;
+      if (views.length < 60) {
+        views.push({
+          id: note.id,
+          kind: note.kind,
+          text: note.text,
+          badgeClass: env.badgeClass,
+          badge: env.badge,
+          writeAuthority: env.writeAuthority,
+          provenanceClass: inferProvenanceClass(note),
+          updatedAt: note.updatedAt,
+          supersededById: note.supersededById ?? null,
+        });
+      }
+    }
+
+    const dreamer =
+      deps.getMemoryDreamer?.() ??
+      new MemoryDreamer({ memory, ...(deps.getHerStore?.() ? { db: deps.getHerStore() ?? undefined } : {}) });
+    const staleConflicts = dreamer.listStaleConflicts();
+    const precomputedBriefAvailable = Boolean(
+      deps.getMemoryOs?.()?.getPrecomputedCoreBrief() ?? dreamer.getPrecomputedTier1Brief(),
+    );
+    let sqliteIndexedNotes = 0;
+    const db = deps.getHerStore?.() ?? null;
+    if (db?.isOpen && db.hasTable("memory_os_notes")) {
+      const row = db.one<{ c: number }>("SELECT COUNT(*) AS c FROM memory_os_notes");
+      sqliteIndexedNotes = Number(row?.c ?? 0);
+    }
+
+    return {
+      totalActive: activeNotes.length,
+      countsByBadgeClass: counts,
+      notes: views,
+      staleConflicts,
+      precomputedBriefAvailable,
+      sqliteIndexedNotes,
+    };
+  };
+
   const releaseLockedCaches = (): void => {
     if (skillStore) {
       skillStore.close();
       skillStore = null;
     }
     deps.getScreenTimeline()?.clearCache();
+    deps.getMemoryDreamer?.()?.clearVolatileState();
+    deps.getMemoryOs?.()?.clearVolatileCache();
     boundEnc = null;
     lastReceipt = null;
   };
@@ -196,6 +300,7 @@ export function createMemoryV7Handlers(deps: MemoryV7HandlersDeps): MemoryV7Cont
         skills: [],
         visual: defaultVisualView(),
         lastReceipt: null,
+        provenance: emptyProvenanceSummary(),
       };
     }
     const timeline = deps.getScreenTimeline();
@@ -207,6 +312,7 @@ export function createMemoryV7Handlers(deps: MemoryV7HandlersDeps): MemoryV7Cont
       skills: listMergedSkills(store),
       visual,
       lastReceipt,
+      provenance: buildProvenanceSummary(),
     };
   };
 
@@ -423,8 +529,55 @@ export function createMemoryV7Handlers(deps: MemoryV7HandlersDeps): MemoryV7Cont
     }
   };
 
+  const resolveConflict = async (
+    input: MemoryV7ConflictResolveInput,
+  ): Promise<MemoryV7ConflictResolveResult> => {
+    requireUnlockedSkillStore("resolving a STALE owner conflict");
+    const ownerNoteId = input.ownerNoteId.trim();
+    const challengerNoteId = input.challengerNoteId.trim();
+    const decision = input.decision;
+    if (!ownerNoteId || !challengerNoteId) {
+      return { ok: false, error: "Both ownerNoteId and challengerNoteId are required." };
+    }
+    if (decision !== "accept" && decision !== "keep_owner" && decision !== "dismiss") {
+      return { ok: false, error: `Invalid conflict decision "${String(decision)}".` };
+    }
+    const memory = deps.getMemoryStore?.() ?? null;
+    if (!memory) {
+      return { ok: false, error: "Memory store is unavailable." };
+    }
+    try {
+      const dreamer =
+        deps.getMemoryDreamer?.() ??
+        new MemoryDreamer({ memory, ...(deps.getHerStore?.() ? { db: deps.getHerStore() ?? undefined } : {}) });
+      const res = await dreamer.resolveStaleConflict(ownerNoteId, challengerNoteId, decision);
+      return {
+        ok: true,
+        resolved: res.resolved,
+        decision: res.decision,
+        setAsideIds: res.setAsideIds,
+        snapshot: await getSnapshot(),
+      };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  };
+
   const buildRpcHandlers = (): Record<string, DaemonRpcHandler> => ({
     "memoryV7.snapshot": async () => getSnapshot(),
+    "memoryV7.conflict.resolve": async (params) => {
+      const rec = asRecord(params);
+      const rawDecision = rec["decision"];
+      const decision: StaleConflictDecision =
+        rawDecision === "accept" || rawDecision === "keep_owner" || rawDecision === "dismiss"
+          ? rawDecision
+          : ("invalid" as StaleConflictDecision);
+      return resolveConflict({
+        ownerNoteId: typeof rec["ownerNoteId"] === "string" ? rec["ownerNoteId"] : "",
+        challengerNoteId: typeof rec["challengerNoteId"] === "string" ? rec["challengerNoteId"] : "",
+        decision,
+      });
+    },
     "memoryV7.skill.ratify": async (params) => {
       const rec = asRecord(params);
       return ratifySkill({
@@ -482,6 +635,7 @@ export function createMemoryV7Handlers(deps: MemoryV7HandlersDeps): MemoryV7Cont
     forgetVisualRecent,
     forgetVisualApp,
     shredVisual,
+    resolveConflict,
     releaseLockedCaches,
     buildRpcHandlers,
   };

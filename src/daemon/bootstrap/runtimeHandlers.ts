@@ -362,6 +362,7 @@ export function createDaemonRuntimeHandlers(
     getWorkspaceDir: () => daemon.getWorkspaceDir(),
     isLocked: () => daemon.isLocked() || ctx.isScreenLocked(),
     getMemoryStore: () => daemon.getMemoryStore(),
+    getMemoryDreamer: () => daemon.getMemoryDreamer(),
     getHerStore: () => daemon.getStore(),
     getMemoryOs: () => syncConnectors.getMemoryOsIfUnlocked(),
     getErasureReceiptStore: () => syncConnectors.getErasureReceiptStoreIfUnlocked(),

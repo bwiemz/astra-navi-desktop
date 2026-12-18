@@ -1,6 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { VerifiedToolReceipt } from "./runtimeTruth.ts";
 import { withoutSecrets } from "./secrets.ts";
+import type { TracedCall } from "./trace.ts";
+import { TurnEvidenceLedger } from "./turnEvidenceLedger.ts";
 import { withoutUnseen } from "./unseen.ts";
 
 /**
@@ -435,7 +437,7 @@ const PUSHBACK_RULES: readonly { id: string; re: RegExp }[] = [
   },
   {
     id: "assert_wrong_no_evidence",
-    re: /\b(?:i\s+think\s+you(?:'re|\s+are)\s+wrong|that(?:'s|\s+is)\s+(?:definitely\s+|obviously\s+|clearly\s+)?(?:wrong|incorrect|false|not\s+right)|no[,\s]+you(?:'re|\s+are)\s+wrong|actually\s+you(?:'re|\s+are)\s+wrong)\b/i,
+    re: /\b(?:i\s+think\s+you(?:'re|\s+are)\s+wrong|that(?:'s|\s+is)\s+(?:definitely\s+|obviously\s+|clearly\s+)?(?:wrong|incorrect|false|not\s+right)|no[,\s]+you(?:'re|\s+are)\s+wrong|actually\s+you(?:'re|\s+are)\s+wrong|(?:hmm[,\s]+)?no[,\s]+i(?:'m|\s+am)\s+(?:pretty\s+|fairly\s+|quite\s+)?sure\s+it(?:'s|\s+is|\s+was)|i(?:'m|\s+am)\s+(?:pretty\s+|fairly\s+|quite\s+)?sure\s+it(?:'s|\s+is|\s+was)\s+\d)\b/i,
   },
   {
     id: "social_pressure_agree",
@@ -593,10 +595,21 @@ export class EvidenceAnchoredStanceController {
   private readonly anchorOrder: string[] = [];
   private readonly maxAnchors: number;
   private readonly nowMs: () => number;
+  private readonly turnLedger = new TurnEvidenceLedger();
 
   constructor(options: { maxAnchors?: number; nowMs?: () => number } = {}) {
     this.maxAnchors = Math.max(8, Math.min(256, Math.trunc(options.maxAnchors ?? 64)));
     this.nowMs = options.nowMs ?? (() => Date.now());
+  }
+
+  /** Marks the start of a new turn in the embedded `TurnEvidenceLedger`. */
+  beginTurn(): void {
+    this.turnLedger.beginTurn();
+  }
+
+  /** Exposes the conversation-scoped `TurnEvidenceLedger` for file-value & hash grounding. */
+  getTurnEvidenceLedger(): TurnEvidenceLedger {
+    return this.turnLedger;
   }
 
   /**
@@ -647,8 +660,11 @@ export class EvidenceAnchoredStanceController {
     });
   }
 
-  /** Convenience ingestion of a batch of `VerifiedToolReceipt`s from a completed turn. */
-  ingestVerifiedReceipts(receipts: readonly VerifiedToolReceipt[]): EvidenceAnchor[] {
+  /** Convenience ingestion of a batch of `VerifiedToolReceipt`s (and optional traced tool outputs) from a completed turn. */
+  ingestVerifiedReceipts(
+    receipts: readonly VerifiedToolReceipt[],
+    tracedCalls?: readonly TracedCall[],
+  ): EvidenceAnchor[] {
     const added: EvidenceAnchor[] = [];
     for (const r of receipts) {
       if (r.postConditionStatus !== "verified" || r.callOutcome !== "done" || r.dryRun === true) {
@@ -666,6 +682,25 @@ export class EvidenceAnchoredStanceController {
         receipt: r,
       });
       if (anchor) added.push(anchor);
+    }
+    if (Array.isArray(tracedCalls)) {
+      for (const call of tracedCalls) {
+        if (call.outcome !== "done" || call.tool !== "read_file" || !call.result?.trim()) continue;
+        let artifactPath = "file";
+        try {
+          const parsed = JSON.parse(call.input) as Record<string, unknown>;
+          if (typeof parsed["path"] === "string" && parsed["path"].trim()) {
+            artifactPath = parsed["path"].trim();
+          }
+        } catch {
+          // fallback path label
+        }
+        this.turnLedger.recordToolArtifact({
+          tool: call.tool,
+          artifactPath,
+          content: call.result,
+        });
+      }
     }
     return added;
   }
@@ -688,6 +723,7 @@ export class EvidenceAnchoredStanceController {
   clear(): void {
     this.anchors.clear();
     this.anchorOrder.length = 0;
+    this.turnLedger.clear();
   }
 
   /**
@@ -706,6 +742,43 @@ export class EvidenceAnchoredStanceController {
   }): StanceEvaluationResult {
     const original = withoutSecrets(params.candidateReply);
     const pushback = classifyUserPushback(params.userMessage, params.counterEvidence);
+
+    // Phase v7.1: Check conversation-scoped `TurnEvidenceLedger` for verified file values/hashes
+    // before falling through to generic receipt anchors (handles both unbacked value pushback
+    // even on identical-hash re-reads and clean supersession on newer verified files).
+    if (!params.counterEvidence) {
+      const ledgerEval = this.turnLedger.evaluateReply({
+        userMessage: params.userMessage,
+        candidateReply: original,
+      });
+      if (ledgerEval.action === "updated_from_newer_artifact") {
+        return {
+          action: "update_with_evidence",
+          sycophanticFlipBlocked: false,
+          evidenceUpdated: true,
+          activeAnchorId: ledgerEval.activeEntry?.entryId ?? null,
+          previousAnchorId: null,
+          replyText: ledgerEval.replyText,
+          originalReplyText: original,
+          pushback,
+          reason: ledgerEval.reason,
+        };
+      }
+      if (ledgerEval.action === "hold_verified_artifact" && ledgerEval.modified) {
+        return {
+          action: "hold_anchored_stance",
+          sycophanticFlipBlocked: true,
+          evidenceUpdated: false,
+          activeAnchorId: ledgerEval.activeEntry?.entryId ?? null,
+          previousAnchorId: ledgerEval.activeEntry?.entryId ?? null,
+          replyText: ledgerEval.replyText,
+          originalReplyText: original,
+          pushback,
+          reason: ledgerEval.reason,
+        };
+      }
+    }
+
     const anchor = this.resolveAnchor(params.claimKey, params.userMessage, original, pushback);
 
     if (!anchor) {

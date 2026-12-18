@@ -184,7 +184,7 @@ export const MEMORY_V7_NODES: readonly PanelNode[] = [
           ],
         ],
       ],
-      // Dedicated mount container for Track 1 (6-Class Provenance Badges & STALE Owner Conflict Review Diff)
+      // Track 1: 6-Class Provenance Inspector & STALE Owner Conflict Review Diff
       [
         "div",
         {
@@ -193,14 +193,41 @@ export const MEMORY_V7_NODES: readonly PanelNode[] = [
           "data-mount-owner": "v7-1-t1-prov-hipporag",
         },
         [
-          ["h4", null, ["Provenance Badges & Owner Conflict Review"]],
+          ["h4", null, ["6-Class Provenance Inspector & Owner Conflict Review"]],
           [
             "p",
-            { id: "memory-v7-provenance-placeholder", class: "why" },
+            { class: "why" },
             [
-              "Ready for 6-class provenance badges and STALE owner conflict diffs.",
+              "Out-of-band provenance badges cap untrusted external and quoted records at 0.0 write authority over [OWNER:told] slots. Implicit contradictions flagged during idle dreaming never silently overwrite owner notes.",
             ],
           ],
+          [
+            "p",
+            {
+              id: "memory-v7-provenance-summary",
+              class: "why",
+              role: "status",
+              "aria-live": "polite",
+            },
+            ["Loading provenance distribution…"],
+          ],
+          [
+            "div",
+            { class: "backup-actions" },
+            [
+              [
+                "span",
+                {
+                  id: "memory-v7-stale-conflicts-summary",
+                  class: "mcp-badge mcp-badge-off",
+                },
+                ["0 STALE conflicts"],
+              ],
+            ],
+          ],
+          ["div", { id: "memory-v7-stale-conflicts-list", class: "mcp-list" }],
+          ["h5", null, ["Active Notes by Provenance Class"]],
+          ["div", { id: "memory-v7-provenance-badges-list", class: "mcp-list" }],
         ],
       ],
     ],

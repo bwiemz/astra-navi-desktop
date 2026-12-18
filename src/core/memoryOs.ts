@@ -11,9 +11,16 @@ import { dirname, join } from "node:path";
 import { z } from "zod";
 import { writeFileDurably } from "./durableFile.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
+import {
+  DEFAULT_SYNONYMY_COSINE,
+  EncryptedHippoRagSqliteIndex,
+  type AssociativeSearchResult,
+  type SynonymyEdge,
+} from "./hippoRagPpr.ts";
 import { isUntrustedOrLocalOnlyMemory, type Memory, type MemoryStore } from "./memory.ts";
 import { SealedDocument } from "./sealedFile.ts";
 import { withoutSecrets } from "./secrets.ts";
+import type { HerStore } from "./store.ts";
 
 /**
  * Phase v5.1 6-Tier Local Encrypted Memory OS (`MIRIX-2.0` / `A-MEM` / `Graphiti`).
@@ -361,6 +368,8 @@ function deriveCompartmentAesKey(
 export interface MemoryOsStoreOptions {
   /** Sealed store (`EncryptedStore`) for zero-plaintext `memory-os.enc` persistence. */
   readonly encryptedStore?: EncryptedStore | null;
+  /** Optional encrypted `HerStore` SQLite DB backing `memory_os_notes`, `entity_edges`, and `synonymy_edges` (`v7.1`). */
+  readonly db?: HerStore | null;
   /** Plain JSON fallback path used ONLY when `encryptedStore` is omitted (test rigs/scripts). */
   readonly plainFilePath?: string;
   readonly nowMs?: () => number;
@@ -376,6 +385,8 @@ export interface MemoryOsStoreOptions {
  */
 export class MemoryOsStore {
   private readonly enc: EncryptedStore | null;
+  private db: HerStore | null;
+  private sqliteIndex: EncryptedHippoRagSqliteIndex | null;
   private readonly doc: SealedDocument | null;
   private readonly plainFilePath: string | null;
   private readonly nowMs: () => number;
@@ -395,6 +406,10 @@ export class MemoryOsStore {
 
   constructor(options: MemoryOsStoreOptions = {}) {
     this.enc = options.encryptedStore ?? null;
+    this.db = options.db ?? null;
+    this.sqliteIndex = this.db
+      ? new EncryptedHippoRagSqliteIndex(this.db, this.enc ?? this.db.getEncryptedStore())
+      : null;
     this.nowMs = options.nowMs ?? Date.now;
     this.beforeRead = options.beforeRead;
     if (this.enc) {
@@ -404,6 +419,19 @@ export class MemoryOsStore {
       this.plainFilePath = options.plainFilePath ?? null;
       this.doc = null;
     }
+  }
+
+  /** Attaches (or detaches) an encrypted `HerStore` SQLite DB for hot HippoRAG-2 indexing (`v7.1`). */
+  attachHerStore(db: HerStore | null): void {
+    this.db = db;
+    this.sqliteIndex = db
+      ? new EncryptedHippoRagSqliteIndex(db, this.enc ?? db.getEncryptedStore())
+      : null;
+  }
+
+  /** Returns the attached encrypted SQLite HippoRAG-2 associative index, or null when detached. */
+  getSqliteAssociativeIndex(): EncryptedHippoRagSqliteIndex | null {
+    return this.sqliteIndex;
   }
 
   private runSerialized<T>(fn: () => Promise<T>): Promise<T> {
@@ -2600,5 +2628,158 @@ export class MemoryOsStore {
         .filter((f) => !compartmentId || f.compartmentId === compartmentId)
         .map((f) => ({ id: f.id, kind: "fact" as const, text: `${f.key}: ${f.value}` }));
     });
+  }
+
+  /**
+   * Mirrors active Tier 1–3 `MemoryOsStore` hot indexes and optional vectors into the encrypted
+   * `HerStore` SQLite tables (`memory_os_notes`, `entity_edges`, `synonymy_edges`) so associative
+   * HippoRAG-2 retrieval runs in `< 50 ms` p95 with `0` plaintext bytes on disk (`v7.1`).
+   */
+  syncHotIndexToSqlite(
+    vectors?: ReadonlyMap<string, Float32Array>,
+    options: { materializeSynonyms?: boolean; minSynonymCosine?: number } = {},
+  ): Promise<{ notesSynced: number; entityEdgesSynced: number; synonymyEdgesSynced: number }> {
+    return this.runSerialized(async () => {
+      if (!this.sqliteIndex || !this.db?.isOpen) {
+        return { notesSynced: 0, entityEdgesSynced: 0, synonymyEdgesSynced: 0 };
+      }
+      const state = await this.ensureLoadedInternal();
+      const noteEntries = [
+        ...state.semanticNotes.map((n) => ({
+          id: n.id,
+          tier: "semantic" as const,
+          title: n.title,
+          content: n.content,
+          entities: n.keywords,
+          tags: n.tags,
+          provenanceClass: "owner_direct" as const,
+          updatedAt: n.updatedAt,
+          ...(vectors?.get(n.id) ? { vector: vectors.get(n.id) } : {}),
+        })),
+        ...state.episodicEvents
+          .filter((e) => e.supersededAt === null && e.validTo === null)
+          .map((e) => ({
+            id: e.id,
+            tier: "episodic" as const,
+            title: `${e.entity} ${e.attribute}`,
+            content: e.summary || `${e.entity} ${e.attribute}: ${e.value}`,
+            entities: [e.entity, e.attribute, e.value].filter(Boolean),
+            tags: e.tags,
+            provenanceClass: "owner_direct" as const,
+            updatedAt: e.ingestedAt,
+            ...(vectors?.get(e.id) ? { vector: vectors.get(e.id) } : {}),
+          })),
+      ];
+      this.sqliteIndex.upsertNotesBatch(noteEntries);
+
+      const entityEdges = [
+        ...state.episodicEvents
+          .filter((e) => e.supersededAt === null && e.validTo === null)
+          .map((e) => ({
+            sourceEntity: e.entity,
+            relation: e.attribute,
+            targetEntity: e.value,
+            factId: e.id,
+            provenanceClass: "owner_direct" as const,
+            weight: e.confidence,
+            validFrom: e.validFrom,
+            validUntil: e.validTo,
+          })),
+        ...state.semanticNotes.flatMap((n) =>
+          n.links.map((lnk) => ({
+            sourceEntity: n.id,
+            relation: lnk.relation,
+            targetEntity: lnk.targetId,
+            factId: n.id,
+            provenanceClass: "owner_direct" as const,
+            weight: lnk.weight,
+            validFrom: lnk.createdAt,
+            validUntil: null,
+          })),
+        ),
+      ];
+      const writtenEdges = this.sqliteIndex.upsertEntityEdgesBatch(entityEdges);
+      let synCount = 0;
+      if (options.materializeSynonyms === true) {
+        const pairs = this.sqliteIndex.vectorIndex.computeSynonymyPairs({
+          minCosine: options.minSynonymCosine ?? DEFAULT_SYNONYMY_COSINE,
+        });
+        const writtenSyn = this.sqliteIndex.upsertSynonymyEdgesBatch(pairs);
+        synCount = writtenSyn.length;
+      }
+      return {
+        notesSynced: noteEntries.length,
+        entityEdgesSynced: writtenEdges.length,
+        synonymyEdgesSynced: synCount,
+      };
+    });
+  }
+
+  /** Runs `< 50 ms` associative retrieval directly over the encrypted SQLite HippoRAG-2 index. */
+  searchAssociativeSqlite(
+    query: string,
+    queryVector: Float32Array | null,
+    options: { limit?: number } = {},
+  ): AssociativeSearchResult | null {
+    if (!this.sqliteIndex || !this.db?.isOpen) return null;
+    return this.sqliteIndex.searchAssociative(query, queryVector, options);
+  }
+
+  /** Stores a precomputed Tier-1 Core working brief during idle dreaming (`0 ms` interactive read). */
+  upsertPrecomputedCoreBrief(briefText: string, at?: string): Promise<CoreWorkingFact> {
+    return this.runSerialized(async () => {
+      const state = await this.ensureLoadedInternal();
+      const nowIso = toIsoTimestamp(at, this.nowMs());
+      const cleanBrief = withoutSecrets(briefText).trim().slice(0, 3800);
+      const existingIdx = state.coreWorking.facts.findIndex(
+        (f) => f.key === "tier1_precomputed_brief" && f.compartmentId === DEFAULT_COMPARTMENT_ID,
+      );
+      const existing = existingIdx >= 0 ? state.coreWorking.facts[existingIdx] : undefined;
+      const fact: CoreWorkingFact = {
+        id: existing?.id ?? `core-brief-${randomUUID().slice(0, 8)}`,
+        key: "tier1_precomputed_brief",
+        value: cleanBrief,
+        priority: 95,
+        pinned: true,
+        compartmentId: DEFAULT_COMPARTMENT_ID,
+        provenanceParents: existing?.provenanceParents ?? [],
+        createdAt: existing?.createdAt ?? nowIso,
+        updatedAt: nowIso,
+      };
+      if (existingIdx >= 0) {
+        state.coreWorking.facts[existingIdx] = fact;
+      } else {
+        state.coreWorking.facts.push(fact);
+      }
+      await this.persistInternal(state);
+      return fact;
+    });
+  }
+
+  /** Reads the precomputed Tier-1 Core brief (`0 ms` interactive cost once loaded). */
+  getPrecomputedCoreBrief(): string | null {
+    if (!this.state) return null;
+    const found = this.state.coreWorking.facts.find(
+      (f) => f.key === "tier1_precomputed_brief" && f.compartmentId === DEFAULT_COMPARTMENT_ID,
+    );
+    return found?.value ?? null;
+  }
+
+  /** Returns materialized dense synonymy edges from the attached SQLite index. */
+  listSqliteSynonymyEdges(): SynonymyEdge[] {
+    if (!this.sqliteIndex || !this.db?.isOpen) return [];
+    return this.sqliteIndex.listSynonymyEdges();
+  }
+
+  /** Zeroizes hydrated Float32 vectors and drops volatile in-memory state on vault lock cycles. */
+  clearVolatileCache(): void {
+    this.state = null;
+    this.episodicById.clear();
+    this.episodicBySlot.clear();
+    this.episodicByEntity.clear();
+    this.episodicTokenIndex.clear();
+    this.semanticById.clear();
+    this.semanticTokenIndex.clear();
+    this.sqliteIndex?.clear();
   }
 }

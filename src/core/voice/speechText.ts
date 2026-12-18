@@ -13,10 +13,16 @@ import type { UserVocalTone } from "./expressiveAudio.ts";
 const PROSODY_MARKER_RE = /\[(pause\s+\d+(?:ms|s)|sigh|whisper|emphasis|quiet)\]/gi;
 const MOOD_TAG_RE = /\[\[[a-z]{3,12}\]\]/gi;
 
-const ECHOED_APP_MARKER_RE =
-  /\[(?:ship's clock|on screen|your notes|event|voice|from another device)\]/i;
-const ECHOED_APP_MARKER_GLOBAL_RE =
-  /\[(?:ship's clock|on screen|your notes|event|voice|from another device)\]/gi;
+const PROVENANCE_BADGE_ECHO_SOURCE =
+  String.raw`\[(?:OWNER:told|HOUSEHOLD:[A-Za-z0-9_-]{1,32}|TOOL:verified\s+sha256:[0-9a-f]{8}\s+@[^\]\r\n]{4,32}|QUOTED:third_party|EXTERNAL:untrusted\s+[^\]\r\n]{1,80}|ASTRA:inferred)\]`;
+const ECHOED_APP_MARKER_RE = new RegExp(
+  String.raw`\[(?:ship's clock|on screen|your notes|event|voice|from another device)\]|${PROVENANCE_BADGE_ECHO_SOURCE}`,
+  "i",
+);
+const ECHOED_APP_MARKER_GLOBAL_RE = new RegExp(
+  String.raw`\[(?:ship's clock|on screen|your notes|event|voice|from another device)\]|${PROVENANCE_BADGE_ECHO_SOURCE}`,
+  "gi",
+);
 /** Hallucinated trailing next-turn continuation starting with a speaker label + internal app marker. */
 const ECHOED_NEXT_TURN_BLOCK_RE =
   /(?:\r?\n)+\s*(?:(?:captain|user|owner)\s*:?\s*)?\[(?:ship's clock|on screen|your notes|event|voice|from another device)\][\s\S]*$/i;

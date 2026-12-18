@@ -341,8 +341,8 @@ describe("F2.1 Secrets Hardening, EncryptedStore, and At-Rest Store Integration"
     // 2. Re-open with EncryptedStore attached -> auto-migrates and wipes plaintext
     const enc = new EncryptedStore({ dataDir: dir, passphrase: "migration-passphrase-123" });
     const db = new HerStore(dbPath, { encryptedStore: enc });
-    expect(LAYOUT_VERSION).toBe(6);
-    expect(db.one<{ user_version: number }>("PRAGMA user_version")?.user_version).toBe(6);
+    expect(LAYOUT_VERSION).toBe(7);
+    expect(db.one<{ user_version: number }>("PRAGMA user_version")?.user_version).toBe(7);
 
     const encMem = new MemoryStore(memJsonPath, db, { encryptedStore: enc });
     await encMem.load();

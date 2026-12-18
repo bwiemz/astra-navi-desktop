@@ -1347,6 +1347,10 @@ const bridge: SettingsBridge = {
       ipcRenderer.invoke("settings:memory-v7-visual-shred") as ReturnType<
         MemoryV7Bridge["shredVisual"]
       >,
+    resolveConflict: (input) =>
+      ipcRenderer.invoke("settings:memory-v7-conflict-resolve", input) as ReturnType<
+        MemoryV7Bridge["resolveConflict"]
+      >,
   },
 };
 

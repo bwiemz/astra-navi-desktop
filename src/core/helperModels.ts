@@ -3,6 +3,7 @@ import { join } from "node:path";
 import {
   HUB_MODEL_PINS,
   isOptInVoiceModelPinVerified,
+  MDEBERTA_V3_XNLI_PIN,
   SMART_TURN_V3_PIN,
   type HubPinnedRepo,
   type OptInVoiceModelId,
@@ -470,6 +471,70 @@ export function describeOptInVoiceHelper(
   };
 }
 
+// --- Phase v7.1 Track 1: Pinned Cross-Lingual NLI Helper Metadata (`MIT`) ---
+
+export const OPT_IN_NLI_HELPER_KEYS = ["mdebertaV3Xnli"] as const;
+export type OptInNliHelperKey = (typeof OPT_IN_NLI_HELPER_KEYS)[number];
+
+export interface OptInNliHelperSpec {
+  readonly key: OptInNliHelperKey;
+  readonly pinId: string;
+  readonly name: string;
+  readonly repo: string;
+  readonly spdxLicense: "MIT";
+  readonly revision: string;
+  readonly localSubdir: string;
+  readonly onnxFile: { readonly filePath: string; readonly size: number; readonly sha256: string };
+  readonly tokenizerFile: { readonly filePath: string; readonly size: number; readonly sha256: string };
+  readonly configFile: { readonly filePath: string; readonly size: number; readonly sha256: string };
+  readonly purpose: string;
+  readonly without: string;
+  readonly approxBytes: number;
+  readonly hotPathAllowed: false;
+}
+
+/**
+ * Cryptographically pinned cross-lingual NLI helper (`MoritzLaurer/mDeBERTa-v3-base-mnli-xnli`,
+ * `MIT`, commit `8adb042d524ecd5c26d3e3ba0e3fbcf7e2d0864c`). Runs strictly on memory writes
+ * (`remember` supersession) and idle `SA-4` dreaming — never blocking interactive chat hot paths.
+ */
+export const OPT_IN_NLI_HELPER_SPECS: Readonly<Record<OptInNliHelperKey, OptInNliHelperSpec>> = {
+  mdebertaV3Xnli: {
+    key: "mdebertaV3Xnli",
+    pinId: MDEBERTA_V3_XNLI_PIN.id,
+    name: "mDeBERTa-v3-base MNLI-XNLI (int8)",
+    repo: MDEBERTA_V3_XNLI_PIN.hfRepo,
+    spdxLicense: MDEBERTA_V3_XNLI_PIN.spdxLicense,
+    revision: MDEBERTA_V3_XNLI_PIN.hfRevision,
+    localSubdir: "nli/mdeberta-v3-base-mnli-xnli",
+    onnxFile: MDEBERTA_V3_XNLI_PIN.onnx,
+    tokenizerFile: MDEBERTA_V3_XNLI_PIN.tokenizer,
+    configFile: MDEBERTA_V3_XNLI_PIN.config,
+    purpose:
+      "verifies cross-lingual EN/JA/ZH entailment and contradiction during memory writes and idle dreaming",
+    without:
+      "she verifies cross-script memory writes with Hepburn/Pinyin rules and multilingual-e5-small embeddings",
+    approxBytes:
+      MDEBERTA_V3_XNLI_PIN.onnx.size +
+      MDEBERTA_V3_XNLI_PIN.tokenizer.size +
+      MDEBERTA_V3_XNLI_PIN.config.size,
+    hotPathAllowed: false,
+  },
+};
+
+/** Checks whether the pinned NLI ONNX model & tokenizer exist at exact pinned byte sizes on disk. */
+export function optInNliHelperOnDisk(key: OptInNliHelperKey, modelsRootDir: string): boolean {
+  const spec = OPT_IN_NLI_HELPER_SPECS[key];
+  const baseDir = join(modelsRootDir, ...spec.localSubdir.split("/"));
+  const required = [spec.onnxFile, spec.tokenizerFile, spec.configFile];
+  return required.every((f) => {
+    try {
+      return statSync(join(baseDir, ...f.filePath.split("/"))).size === f.size;
+    } catch {
+      return false;
+    }
+  });
+}
 // --- Phase v7.1 Track 2: SPDX-Audited Opt-In Visual Episodic & PII ONNX Helper Metadata ---
 
 export const OPT_IN_VISUAL_MEMORY_HELPER_KEYS = [
