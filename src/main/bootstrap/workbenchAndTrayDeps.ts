@@ -87,6 +87,7 @@ export function buildWorkbenchControllerDeps(ctx: {
     visualGrounder: () => ctx.getDaemon()?.getVisualGrounder() ?? null,
     actionTransactionRunner: () => ctx.getDaemon()?.getActionTransactionRunner() ?? null,
     reach: () => ctx.getDaemon()?.getReach() ?? null,
+    isLocked: () => Boolean(ctx.getLockedEncryptionError?.() || ctx.getDaemon()?.isLocked()),
     assertDataUnlocked: (actionLabel: string) => {
       const err = ctx.getLockedEncryptionError?.();
       if (err) {

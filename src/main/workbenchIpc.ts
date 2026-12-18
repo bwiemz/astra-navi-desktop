@@ -77,6 +77,7 @@ export interface WorkbenchDeps {
   visualGrounder?(): HybridVisualGrounder | null;
   actionTransactionRunner?(): ActionTransactionRunner | null;
   reach?(): Reach | null;
+  isLocked?(): boolean;
   assertDataUnlocked?(actionLabel: string): void;
   attachedClient?(): AttachedDaemonClient | null;
   /** Her daemon's `repair.list` answer, for Mission Control's Repair log card. */
@@ -195,6 +196,7 @@ export function createWorkbenchController(deps: WorkbenchDeps): WorkbenchControl
     visualGrounder: deps.visualGrounder,
     actionTransactionRunner: deps.actionTransactionRunner,
     reach: deps.reach,
+    isLocked: deps.isLocked,
     assertDataUnlocked: deps.assertDataUnlocked,
     isAuthorizedSender: fromWorkbenchWindow,
   });

@@ -180,16 +180,24 @@ const UNEXPECTED_MODAL_TITLE_RE =
 const UNEXPECTED_MODAL_APP_RE =
   /\b(?:polkit|pkexec|pinentry|ssh-askpass|consent\.exe|uac|kwallet|gnome-keyring|keepass|1password|bitwarden|seahorse|credentialuibroker)\b/i;
 
+const INVISIBLE_OR_BIDI_RE = /[\u00AD\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g;
+
+function normalizeModalProbeText(raw: string | null | undefined): string {
+  return (raw ?? "").normalize("NFKC").replace(INVISIBLE_OR_BIDI_RE, "").trim();
+}
+
 /**
  * Detects unexpected high-risk modal/elevation/auth/payment/banking overlays fail-closed.
+ * Normalizes NFKC fullwidth homoglyphs and strips zero-width / bidi characters first so
+ * obfuscated spoofed prompts cannot slip past the modal guard.
  */
 export function detectUnexpectedSensitiveModal(
   window: Pick<WindowBoundsSnapshot, "app" | "title" | "dialog"> | null | undefined,
   a11yAddedText: readonly string[] = [],
 ): { detected: boolean; reason: string } {
   if (window) {
-    const title = (window.title ?? "").trim();
-    const app = (window.app ?? "").trim();
+    const title = normalizeModalProbeText(window.title);
+    const app = normalizeModalProbeText(window.app);
     if (title && isBankingWindowTitle(title)) {
       return {
         detected: true,
@@ -209,7 +217,8 @@ export function detectUnexpectedSensitiveModal(
       };
     }
   }
-  for (const line of a11yAddedText) {
+  for (const rawLine of a11yAddedText) {
+    const line = normalizeModalProbeText(rawLine);
     if (UNEXPECTED_MODAL_TITLE_RE.test(line)) {
       return {
         detected: true,

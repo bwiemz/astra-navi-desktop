@@ -1,9 +1,9 @@
 import { execFile, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { cp, mkdir, mkdtemp, readdir, readFile, rm, stat } from "node:fs/promises";
+import { cp, lstat, mkdir, mkdtemp, readdir, readFile, readlink, realpath, rm, stat } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { basename, dirname, isAbsolute, join, posix, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import type { PolicyContext } from "./permissions.ts";
 import {
   buildRefsCloneContract,
@@ -3148,6 +3148,7 @@ export interface DirectoryTreeManifest {
   readonly fileCount: number;
   readonly totalBytes: number;
   readonly files: Readonly<Record<string, string>>;
+  readonly symlinks?: Readonly<Record<string, string>>;
   readonly treeSha256: string;
 }
 
@@ -3188,6 +3189,7 @@ export async function computeDirectoryTreeManifest(
   const resolvedRoot = resolve(rootDir);
   const maxFiles = Math.max(16, options.maxFiles ?? 2_000);
   const files: Record<string, string> = {};
+  const symlinks: Record<string, string> = {};
   let totalBytes = 0;
   let count = 0;
 
@@ -3199,7 +3201,11 @@ export async function computeDirectoryTreeManifest(
       if (IGNORED_COW_MANIFEST_DIRS.has(entry.name)) continue;
       const full = join(dir, entry.name);
       const rel = relative(resolvedRoot, full).split("\\").join("/");
-      if (entry.isDirectory()) {
+      if (entry.isSymbolicLink()) {
+        const target = await readlink(full).catch(() => "<unreadable>");
+        symlinks[rel] = target;
+        count += 1;
+      } else if (entry.isDirectory()) {
         await walk(full);
       } else if (entry.isFile()) {
         const bytes = await readFile(full);
@@ -3215,11 +3221,15 @@ export async function computeDirectoryTreeManifest(
   for (const rel of Object.keys(files).sort((a, b) => a.localeCompare(b))) {
     hash.update(`${rel}\0${files[rel]}\n`, "utf8");
   }
+  for (const rel of Object.keys(symlinks).sort((a, b) => a.localeCompare(b))) {
+    hash.update(`symlink\0${rel}\0${symlinks[rel]}\n`, "utf8");
+  }
   return {
     rootDir: resolvedRoot,
     fileCount: count,
     totalBytes,
     files,
+    symlinks,
     treeSha256: hash.digest("hex"),
   };
 }
@@ -3341,9 +3351,20 @@ export async function rollbackTransactionalCowCheckpoint(
   options: { keepSnapshot?: boolean } = {},
 ): Promise<TransactionalCowRollbackReceipt> {
   const startedMs = Date.now();
+  const realWorkspaceRoot = await realpath(checkpoint.workspaceDir);
   const currentManifest = await computeDirectoryTreeManifest(checkpoint.workspaceDir);
   let filesRemoved = 0;
   let filesRestored = 0;
+
+  // 0. Remove any symlinks planted or retargeted after the checkpoint (never follow symlinks).
+  const preSymlinks = checkpoint.preManifest.symlinks ?? {};
+  const curSymlinks = currentManifest.symlinks ?? {};
+  for (const [rel, target] of Object.entries(curSymlinks)) {
+    if (!Object.prototype.hasOwnProperty.call(preSymlinks, rel) || preSymlinks[rel] !== target) {
+      await rm(join(checkpoint.workspaceDir, rel), { force: true });
+      filesRemoved += 1;
+    }
+  }
 
   // 1. Remove any files introduced after the checkpoint was taken.
   for (const rel of Object.keys(currentManifest.files)) {
@@ -3353,13 +3374,33 @@ export async function rollbackTransactionalCowCheckpoint(
     }
   }
 
-  // 2. Restore every modified or deleted file from the CoW snapshot.
+  // 2. Restore every modified or deleted file from the CoW snapshot without traversing symlinks.
   for (const [rel, expectedHash] of Object.entries(checkpoint.preManifest.files)) {
     if (currentManifest.files[rel] !== expectedHash) {
       const src = join(checkpoint.snapshotDir, rel);
       const dst = join(checkpoint.workspaceDir, rel);
-      await mkdir(dirname(dst), { recursive: true });
-      await cp(src, dst, { force: true });
+      const parts = rel.split("/").filter(Boolean);
+      let cur = checkpoint.workspaceDir;
+      for (let i = 0; i < parts.length; i += 1) {
+        const part = parts[i];
+        if (!part) continue;
+        cur = join(cur, part);
+        const st = await lstat(cur).catch(() => null);
+        if (st?.isSymbolicLink()) {
+          // Divergent action planted a symlink along this path — unlink it, NEVER follow it!
+          await rm(cur, { force: true });
+        }
+      }
+      const parentDir = dirname(dst);
+      await mkdir(parentDir, { recursive: true });
+      const realParent = await realpath(parentDir);
+      if (
+        realParent !== realWorkspaceRoot &&
+        !realParent.startsWith(`${realWorkspaceRoot}${sep}`)
+      ) {
+        throw new Error(`Refused CoW rollback write outside workspace root: ${rel}`);
+      }
+      await cp(src, dst, { force: true, dereference: false });
       filesRestored += 1;
     }
   }

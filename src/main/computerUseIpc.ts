@@ -58,6 +58,7 @@ export interface ComputerUseIpcDeps {
   readonly visualGrounder?: () => HybridVisualGrounder | null;
   readonly actionTransactionRunner?: () => ActionTransactionRunner | null;
   readonly reach?: () => Reach | null;
+  readonly isLocked?: () => boolean;
   readonly assertDataUnlocked?: (actionLabel: string) => void;
   readonly isAuthorizedSender: (
     event: Electron.IpcMainInvokeEvent | Electron.IpcMainEvent,
@@ -178,12 +179,20 @@ export function createComputerUseIpc(deps: ComputerUseIpcDeps): ComputerUseIpcCo
   };
 
   const getSnapshot = async (probeLiveHands = false): Promise<ComputerUseSnapshotView> => {
+    const locked = deps.isLocked?.() === true;
     const activeGroundingTier: GroundingTierIdView =
       deps.config.value.sight.groundingTier ?? "brain-mmproj-2pass";
-    const nativeHands = await buildNativeHandsView(probeLiveHands);
+    const rawNativeHands = await buildNativeHandsView(locked ? false : probeLiveHands);
+    const nativeHands: NativeLinuxHandsStatusView = locked
+      ? {
+          ...rawNativeHands,
+          nativeBinaryPath: null,
+          summary: "Encrypted data is locked; native hands details are redacted until unlocked.",
+        }
+      : rawNativeHands;
 
     const grounder = deps.visualGrounder?.() ?? null;
-    const recentGrounding = grounder?.getRecentTelemetry() ?? [];
+    const recentGrounding = locked ? [] : (grounder?.getRecentTelemetry() ?? []);
     const twoPassCropRunsCount = recentGrounding.filter((r) => r.passesUsed === 2).length;
 
     const runner = resolveRunner();
@@ -220,18 +229,20 @@ export function createComputerUseIpc(deps: ComputerUseIpcDeps): ComputerUseIpcCo
       actionTransaction: {
         preActBudgetMs: PRE_ACT_GUARD_BUDGET_MS,
         postActBudgetMs: POST_ACT_VERIFY_BUDGET_MS,
-        totalTransactions: txSnap.totalTransactions,
-        succeededCount: txSnap.succeededCount,
-        blockedPreActCount: txSnap.blockedPreActCount,
-        unexpectedModalPauses: txSnap.unexpectedModalPauses,
-        autoZoomRecoveries: txSnap.autoZoomRecoveries,
-        boundsRequeryRecoveries: txSnap.boundsRequeryRecoveries,
-        cowRollbacksTriggered: txSnap.cowRollbacksTriggered,
-        cowRollbacksVerifiedByteIdentical: txSnap.cowRollbacksVerifiedByteIdentical,
-        bbonDisagreementsBlocked: txSnap.bbonDisagreementsBlocked,
-        p95PreActLatencyMs: txSnap.p95PreActLatencyMs,
-        p95PostActLatencyMs: txSnap.p95PostActLatencyMs,
-        recentReceipts: txSnap.recentReceipts.map((r) => ({
+        totalTransactions: locked ? 0 : txSnap.totalTransactions,
+        succeededCount: locked ? 0 : txSnap.succeededCount,
+        blockedPreActCount: locked ? 0 : txSnap.blockedPreActCount,
+        unexpectedModalPauses: locked ? 0 : txSnap.unexpectedModalPauses,
+        autoZoomRecoveries: locked ? 0 : txSnap.autoZoomRecoveries,
+        boundsRequeryRecoveries: locked ? 0 : txSnap.boundsRequeryRecoveries,
+        cowRollbacksTriggered: locked ? 0 : txSnap.cowRollbacksTriggered,
+        cowRollbacksVerifiedByteIdentical: locked ? 0 : txSnap.cowRollbacksVerifiedByteIdentical,
+        bbonDisagreementsBlocked: locked ? 0 : txSnap.bbonDisagreementsBlocked,
+        p95PreActLatencyMs: locked ? 0 : txSnap.p95PreActLatencyMs,
+        p95PostActLatencyMs: locked ? 0 : txSnap.p95PostActLatencyMs,
+        recentReceipts: locked
+          ? []
+          : txSnap.recentReceipts.map((r) => ({
           id: r.id,
           at: r.at,
           actionName: r.actionName,

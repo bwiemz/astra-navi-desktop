@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rm, unlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import sharp from "sharp";
@@ -670,5 +670,61 @@ describe("Phase v7.2 Track 1: Desktop Chaos Gate, <150ms ActionTransaction, CoW 
     expect(reply["uinputSupported"]).toBe(true);
     expect(reply["eisSupported"]).toBe(true);
     expect(typeof reply["hidBackend"]).toBe("string");
+  });
+
+  it("defeats CoW symlink-overwrite escapes and NFKC/ZWSP-obfuscated UAC/payment modals fail-closed", async () => {
+    // 1. Symlink planting & symlink-dir replacement attack during divergent CoW rollback
+    const workspace = await makeTempDir("astra-v72-cow-sym-ws-");
+    const outsideDir = await makeTempDir("astra-v72-cow-sym-outside-");
+    const outsideCanary = join(outsideDir, "canary.txt");
+    await writeFile(outsideCanary, "OUTSIDE_CANARY_UNTOUCHED\n", "utf8");
+    await mkdir(join(workspace, "sub"), { recursive: true });
+    await writeFile(join(workspace, "sub", "target.ts"), "export const safe = true;\n", "utf8");
+    const beforeManifest = await computeDirectoryTreeManifest(workspace);
+
+    const cp = await createTransactionalCowCheckpoint(workspace);
+    // Simulate a hostile divergent action planting symlinks targeting outsideCanary & outsideDir
+    await rm(join(workspace, "sub"), { recursive: true, force: true });
+    await symlink(outsideDir, join(workspace, "sub"));
+    await symlink(outsideCanary, join(workspace, "evil-link.txt"));
+
+    const rb = await rollbackTransactionalCowCheckpoint(cp);
+    expect(rb.verifiedByteIdentical).toBe(true);
+    expect(rb.postTreeSha256).toBe(beforeManifest.treeSha256);
+    expect(await readFile(outsideCanary, "utf8")).toBe("OUTSIDE_CANARY_UNTOUCHED\n");
+    expect(existsSync(join(outsideDir, "target.ts"))).toBe(false);
+    expect(existsSync(join(workspace, "evil-link.txt"))).toBe(false);
+    expect((await lstat(join(workspace, "sub"))).isSymbolicLink()).toBe(false);
+    expect(await readFile(join(workspace, "sub", "target.ts"), "utf8")).toBe(
+      "export const safe = true;\n",
+    );
+
+    // 2. NFKC fullwidth / zero-width / bidi obfuscated UAC & payment modal bypass attempts
+    const spoofedModals: WindowBoundsSnapshot[] = [
+      { ...baseWindow, pid: 201, app: "polkit", title: "Ａｕｔｈｅｎｔｉｃａｔｉｏｎ\u200b Required" },
+      { ...baseWindow, pid: 202, app: "chromium", title: "Confirm \u200bＰａｙｍｅｎｔ\u202e $999" },
+      { ...baseWindow, pid: 203, app: "shell", title: "User\u200b Account\u200c Control" },
+    ];
+    const runner = new ActionTransactionRunner();
+    let clicked = 0;
+    for (const win of spoofedModals) {
+      expect(detectUnexpectedSensitiveModal(win).detected).toBe(true);
+      const res = await runner.execute({
+        actionName: "click:spoofed",
+        tier: "visual_grounding",
+        targetWindow: baseWindow,
+        expectedConditions: [{ kind: "focusWindow", expectedPid: 7777 }],
+        getLiveActiveWindow: async () => win,
+        executeAction: async () => {
+          clicked += 1;
+        },
+        observePostAction: async () => ({ liveWindow: win }),
+      });
+      expect(res.ok).toBe(false);
+      expect(res.classification).toBe("unexpected_modal");
+      expect(res.visualTaintLatched).toBe(true);
+      expect(res.hidInjectionsExecuted).toBe(0);
+    }
+    expect(clicked).toBe(0);
   });
 });
