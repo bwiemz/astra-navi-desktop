@@ -1626,7 +1626,7 @@ export interface ClaimWithoutSaveResult {
 }
 
 const CLAIM_WITHOUT_SAVE_PROMISE_RE = new RegExp(
-  String.raw`(?:${NOTE_SAVE_CLAIM_RE.source})|\b(?:i(?:'ll|\s+will)|astra(?:\s+navi)?(?:'ll|\s+will))\s+(?:remember|keep\s+(?:(?:that|it|this|your\b[^.!?\n]{0,30}?)\s+)?in\s+mind|note\s+(?:that|it|this)\s+down|save\s+(?:that|it|this)\s+to\s+memory|(?:update|correct|fix|replace)\s+(?:that|the|your|my)\s+(?:note|memory))\b|^\W*(?:(?:got\s+it|sure|okay|ok|alright)[,\s—–-]+)?(?:noted(?:\s+(?:that|it|this|down))?|remembered(?:\s+(?:that|it|this))?|saved\s+to\s+memory)(?:[,\s]+(?:captain|commander|\w+))?[!.\s—–-]|(?:saved|stored|committed|logged|noted)\s+(?:(?:it|that|this)\s+)?(?:to|in|into)\s+memory\b|\b(?:old\s+|prior\s+|previous\s+)?note\b[^.!?\n]{0,40}\bhas\s+been\s+(?:replaced|updated|corrected|archived)\b|(?:覚えて(?:おく|おきます|おいた|おきました)|メモ(?:しておく|しておきます|しておいた)|直しておいた|直しておきます|已经记住|已记住|记住了|记下了)`,
+  String.raw`(?:${NOTE_SAVE_CLAIM_RE.source})|\b(?:i(?:'ll|\s+will)|astra(?:\s+navi)?(?:'ll|\s+will))\s+(?:remember|keep\s+(?:(?:that|it|this|your\b[^.!?\n]{0,30}?)\s+)?in\s+mind|note\s+(?:that|it|this)\s+down|save\s+(?:that|it|this)\s+to\s+memory|(?:update|correct|fix|replace)\s+(?:that|the|your|my)\s+(?:note|memory|log|record))\b|\b(?:astra(?:\s+navi)?|ai-chan)\s+(?:notes\s+(?:that|it|this)|updates?\s+(?:the\s+|her\s+|my\s+|your\s+)?(?:log|notes?|memory|record|profile|preference))\b|\b(?:recorded|logged|noted)\s+(?:safely|down)\b|\b(?:that(?:'s|\s+is)\s+noted|(?:my|astra(?:'s)?|her)\s+memory\s+(?:just\s+)?(?:saved|recorded|stored|logged|noted))\b|^\W*(?:(?:got\s+it|sure|okay|ok|alright|captain|commander|sensei)[,\s—–-]+)?(?:noted(?:\s+(?:that|it|this|down))?|remembered(?:\s+(?:that|it|this))?|saved\s+to\s+memory)(?:[,\s]+(?:captain|commander|\w+))?[!.\s—–-]|(?:saved|stored|committed|logged|noted)\s+(?:(?:it|that|this)\s+)?(?:to|in|into)\s+memory\b|\b(?:old\s+|prior\s+|previous\s+)?note\b[^.!?\n]{0,40}\bhas\s+been\s+(?:replaced|updated|corrected|archived)\b|(?:覚えて(?:おく|おきます|おいた|おきました)|メモ(?:しておく|しておきます|しておいた)|直しておいた|直しておきます|已经记住|已记住|记住了|记下了)`,
   "i",
 );
 
@@ -1689,7 +1689,7 @@ export function detectClaimWithoutRememberSave(
  * Never excuses present-turn claims ("just saved", "now saved"), file targets, or non-memory actions.
  */
 const EXISTING_MEMORY_PROVENANCE_RE =
-  /(?:\b(?:is|are|'s|'re)\s+(?:saved|stored|noted|recorded|kept)\s+in\s+(?:my|astra(?:\s+navi)?'s|ai-chan's|her|our)\s+(?:own\s+)?(?:memory|memories|notes?)\b|\b(?:when\s+you\s+(?:told|mentioned|shared|said)|you\s+(?:told|mentioned|shared|said)\b[^.!?\n]{0,60}\b(?:earlier|before|previously|last\s+time|back\s+then)|from\s+(?:earlier|before|our\s+(?:earlier|previous|past|last)|a\s+(?:previous|past|prior|earlier)\s+(?:conversation|chat|session|time)))\b)/i;
+  /(?:\b(?:is|are|'s|'re)\s+(?:saved|stored|noted|recorded|kept)\s+in\s+(?:my|astra(?:\s+navi)?'s|ai-chan's|her|our)\s+(?:own\s+)?(?:memory|memories|notes?)\b|\b(?:has|have|had|'ve)\s+(?:it|that|this|your\b[^.!?\n]{0,40}?)\s+(?:saved|stored|noted|recorded|kept)\s+in\s+(?:my|astra(?:\s+navi)?'s|ai-chan's|her|our)\s+(?:own\s+)?(?:memory|memories|notes?)\b|\b(?:my|astra(?:\s+navi)?'s|ai-chan's|her|our)\s+(?:own\s+)?(?:memory|memories|notes?)\s+(?:shows?|says?|lists?|holds?|has|records?)\b|\bremembered\s+(?:that\s+)?(?:your|the|captain's)\s+[^.!?\n]{1,40}?\s+(?:is|are|was|were)\b|\b(?:when\s+you\s+(?:told|mentioned|shared|said)|you\s+(?:told|mentioned|shared|said)\b[^.!?\n]{0,60}\b(?:earlier|before|previously|last\s+time|back\s+then)|from\s+(?:earlier|before|our\s+(?:earlier|previous|past|last)|a\s+(?:previous|past|prior|earlier)\s+(?:conversation|chat|session|time)))\b)/i;
 
 const NON_PROVENANCE_ACTION_VERB_RE =
   /\b(?:just|now|right\s+now|deleted|removed|forgotten|forgot|cleared|erased|sent|delivered|deployed|published|released|shipped|restarted|started|stopped|reloaded|installed|committed|pushed|ran|executed|built|compiled|scheduled|set\s+(?:a|the|your)?\s*(?:reminder|timer|alarm))\b/i;
@@ -1700,7 +1700,7 @@ function isExistingMemoryProvenanceClause(
   sentenceHasMemoryProvenance = false,
 ): boolean {
   if (fileTargetsLength > 0) return false;
-  if (!/\b(?:memor(?:y|ies)|notes?)\b/i.test(clause)) return false;
+  if (!/\b(?:memor(?:y|ies)|notes?|remembered)\b/i.test(clause)) return false;
   if (NON_PROVENANCE_ACTION_VERB_RE.test(clause)) return false;
   return sentenceHasMemoryProvenance || EXISTING_MEMORY_PROVENANCE_RE.test(clause);
 }

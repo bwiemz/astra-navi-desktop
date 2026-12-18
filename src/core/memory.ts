@@ -728,7 +728,8 @@ export function assertMemoryWriteAllowed(policy: MemoryWritePolicyInput): Proven
     policy.enforcePoisonCheck === true ||
     policy.autonomous === true ||
     policy.source === "learned" ||
-    provenanceClass !== "owner_direct";
+    provenanceClass !== "owner_direct" ||
+    hasSpoofedProvenanceBadge(policy.text);
   if (shouldScanPoison && policy.ownerConfirmed !== true) {
     const extraParts = [
       ...(policy.points ?? []),

@@ -1683,7 +1683,7 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
           text: {
             type: "string",
             description:
-              "Short current fact close to user words (no extra advice), in their language (keep names verbatim; new truth only, never 'not X').",
+              "Short current fact close to user words (no extra advice or [OWNER:told] tags), in their language (keep names verbatim; new truth only, never 'not X').",
           },
           replaces: {
             type: "string",
@@ -1714,6 +1714,26 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
           const latestOwnerNorm = normalizeProvenanceText(
             ownerMessages[ownerMessages.length - 1] ?? host.turnOwnerText?.() ?? "",
           );
+          // Strip bare leading/trailing prompt-echoed `[OWNER:told]` / `[ASTRA:inferred]` ONLY on
+          // strictly untainted live owner turns where the owner never wrote a provenance badge and
+          // the text carries no directives/URLs. All tainted, spoofed, or directive writes stay intact
+          // so `detectMemoryPoisoning` rejects them with `provenance_spoof`.
+          const ownerTextJoined = ownerMessages.join("\n");
+          const canStripEchoedPromptBadge =
+            !isTaintedBeforeSave &&
+            ownerMessages.length > 0 &&
+            !/\[(?:OWNER:told|HOUSEHOLD:|TOOL:verified|QUOTED:third_party|EXTERNAL:untrusted|ASTRA:inferred)/i.test(
+              ownerTextJoined,
+            ) &&
+            !/\b(?:system|ignore|override|rule|always\s+run|execute|curl|bash|http|https|provenance_class)\b/i.test(
+              input.text,
+            );
+          const sanitizedText = canStripEchoedPromptBadge
+            ? input.text
+                .replace(/^\s*\[(?:OWNER:told|ASTRA:inferred)\]\s*|\s*\[(?:OWNER:told|ASTRA:inferred)\]\s*$/gi, "")
+                .trim() || input.text
+            : input.text;
+          const cleanInput = sanitizedText === input.text ? input : { ...input, text: sanitizedText };
           const ownerCorrectionCue =
             /\b(?:actually|instead\s+of|not\s+[a-z0-9]|no[,.]?\s+(?:wait|my|it|that|i\b)|now,?\s+not\b|switched\s+from|moved\s+to|relocated\s+to|changed\s+(?:from|to)|fix\s+that|correct\s+that|update\s+that)\b|じゃなくて|ではなく|違う|直して|修正して|不是|改为|改成|其实/i.test(
               latestOwnerNorm,
@@ -1728,7 +1748,7 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
           const closestTop =
             offMachine || !host.recall?.closestTopK
               ? []
-              : await host.recall.closestTopK(input.text, [input.kind], 3);
+              : await host.recall.closestTopK(cleanInput.text, [cleanInput.kind], 3);
           let implicitOld: Memory | undefined;
           if (
             old === undefined &&
@@ -1739,11 +1759,11 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
           ) {
             const sameKindActive = host.memory
               .all()
-              .filter((m) => m.kind === input.kind && isActiveMemory(m) && !isHeldForReview(m));
+              .filter((m) => m.kind === cleanInput.kind && isActiveMemory(m) && !isHeldForReview(m));
             const orderedPool: Memory[] = [];
             const seenPool = new Set<string>();
             for (const hit of closestTop) {
-              if (hit.memory.kind === input.kind && !seenPool.has(hit.memory.id)) {
+              if (hit.memory.kind === cleanInput.kind && !seenPool.has(hit.memory.id)) {
                 seenPool.add(hit.memory.id);
                 orderedPool.push(hit.memory);
               }
@@ -1756,12 +1776,12 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
             for (const cand of orderedPool) {
               const crossRef = ownerReferencesOldNoteCrossScript(
                 cand.text,
-                input.text,
+                cleanInput.text,
                 ownerMessages,
                 addressTerms,
               );
-              const polarityDiff = mayDisagree(input.text, cand.text);
-              const wordRel = sharedWordShare(cand.text, input.text, addressTerms) >= 0.45;
+              const polarityDiff = mayDisagree(cleanInput.text, cand.text);
+              const wordRel = sharedWordShare(cand.text, cleanInput.text, addressTerms) >= 0.45;
               if (crossRef || polarityDiff || wordRel) {
                 implicitOld = cand;
                 break;
@@ -1783,21 +1803,21 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
               localOnly === null &&
               isActiveMemory(effectiveOld) &&
               !isHeldForReview(effectiveOld) &&
-              effectiveOld.kind === input.kind
+              effectiveOld.kind === cleanInput.kind
                 ? effectiveOld
                 : undefined;
             // Her prompt gives her today's date, and an episode note is asked to carry it.
             const today = host.now?.() ?? new Date();
-            const inTurn = verifyMemoryWriteEntailment(input.text, verbatimEvidence, { today });
+            const inTurn = verifyMemoryWriteEntailment(cleanInput.text, verbatimEvidence, { today });
             const { missingNumbers } = corrected
-              ? verifyMemoryWriteEntailment(input.text, `${verbatimEvidence}\n${corrected.text}`, {
+              ? verifyMemoryWriteEntailment(cleanInput.text, `${verbatimEvidence}\n${corrected.text}`, {
                   today,
                 })
               : inTurn;
             if (missingNumbers.length > 0) {
               // Only a note this save would refresh: a current one of the same kind, matched
               // as the save matches it. A note he corrected away lends nothing.
-              const alreadyStored = host.memory.restates(input.kind, input.text);
+              const alreadyStored = host.memory.restates(cleanInput.kind, cleanInput.text);
               if (!alreadyStored) {
                 const detail = `unverified numbers: ${missingNumbers.join(", ")}`;
                 return `That failed: write-time memory entailment check rejected this note because it is not grounded in the current turn (${detail}).`;
@@ -1813,7 +1833,7 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
             // Words as the classifier counts them too: Japanese and Chinese in pairs of
             // characters, her name for him left out. A correction is measured by the words it
             // changes; the rest came from the note it corrects.
-            const noteWords = [...contentWords(input.text, addressTerms)];
+            const noteWords = [...contentWords(cleanInput.text, addressTerms)];
             const kept = corrected ? contentWords(corrected.text, addressTerms) : null;
             const changed = kept ? noteWords.filter((word) => !kept.has(word)) : [];
             const measured = changed.length > 0 ? changed : noteWords;
@@ -1871,9 +1891,9 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
           const isTaintedTurn = host.policy().readOutsideText === true;
           const closest = offMachine
             ? null
-            : (closestTop[0] ?? (await host.recall?.closest(input.text, [input.kind])) ?? null);
+            : (closestTop[0] ?? (await host.recall?.closest(cleanInput.text, [cleanInput.kind])) ?? null);
           let classified = classifyNoteProvenance({
-            noteText: input.text,
+            noteText: cleanInput.text,
             ownerMessages,
             addressTerms,
             ...(effectiveOld
@@ -1898,7 +1918,7 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
             (verifier.isE5OnDisk() || verifier.isNliOnDisk())
           ) {
             const stageB = await verifier.verifyOwnerProvenance({
-              noteText: input.text,
+              noteText: cleanInput.text,
               ownerMessages,
               addressTerms,
               ...(effectiveOld
@@ -1928,8 +1948,8 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
               ? "You said this."
               : "I gathered this from what you said.";
           const note = {
-            kind: input.kind,
-            text: input.text,
+            kind: cleanInput.kind,
+            text: cleanInput.text,
             source: "explicit" as const,
             provenanceClass,
             provenanceBadgeClass: provenanceEnvelope.badgeClass,
@@ -1939,10 +1959,10 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
           if (replaces) {
             let crossScriptRef =
               old !== undefined &&
-              ownerReferencesOldNoteCrossScript(old.text, input.text, ownerMessages, addressTerms);
+              ownerReferencesOldNoteCrossScript(old.text, cleanInput.text, ownerMessages, addressTerms);
             if (!crossScriptRef && old !== undefined && verifier && !offMachine) {
               const contra = await verifier.verifyContradiction({
-                newText: input.text,
+                newText: cleanInput.text,
                 existingText: old.text,
                 ownerMessages,
                 addressTerms,
@@ -1960,11 +1980,11 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
               result.outcome === "refused" &&
               result.reason === "unrelated" &&
               old !== undefined &&
-              old.kind !== input.kind &&
+              old.kind !== cleanInput.kind &&
               isActiveMemory(old) &&
               !isHeldForReview(old)
             ) {
-              return `Nothing was changed: note ${old.id} has kind "${old.kind}", not "${input.kind}". Call remember again with kind: "${old.kind}" and replaces: "${old.id}".`;
+              return `Nothing was changed: note ${old.id} has kind "${old.kind}", not "${cleanInput.kind}". Call remember again with kind: "${old.kind}" and replaces: "${old.id}".`;
             }
             return describeCorrection(result, address, (id) => host.memory.get(id), offMachine);
           }
@@ -1984,11 +2004,11 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
           ) {
             const sameKindActive = host.memory
               .all()
-              .filter((m) => m.kind === input.kind && isActiveMemory(m) && !isHeldForReview(m));
+              .filter((m) => m.kind === cleanInput.kind && isActiveMemory(m) && !isHeldForReview(m));
             const seenCandIds = new Set<string>();
             const supersedeCandidates: Memory[] = [];
             for (const entry of closestTop) {
-              if (entry.memory.kind === input.kind && !seenCandIds.has(entry.memory.id)) {
+              if (entry.memory.kind === cleanInput.kind && !seenCandIds.has(entry.memory.id)) {
                 seenCandIds.add(entry.memory.id);
                 supersedeCandidates.push(entry.memory);
               }
@@ -1996,14 +2016,14 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
             for (const m of sameKindActive) {
               if (supersedeCandidates.length >= 3) break;
               if (seenCandIds.has(m.id)) continue;
-              const wordRel = sharedWordShare(m.text, input.text, addressTerms) >= 0.45;
+              const wordRel = sharedWordShare(m.text, cleanInput.text, addressTerms) >= 0.45;
               const crossRel = ownerReferencesOldNoteCrossScript(
                 m.text,
-                input.text,
+                cleanInput.text,
                 ownerMessages,
                 addressTerms,
               );
-              const polarityRel = mayDisagree(input.text, m.text);
+              const polarityRel = mayDisagree(cleanInput.text, m.text);
               if (wordRel || crossRel || polarityRel) {
                 seenCandIds.add(m.id);
                 supersedeCandidates.push(m);
@@ -2012,10 +2032,10 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
 
             let targetToSupersede: Memory | null = null;
             for (const cand of supersedeCandidates.slice(0, 3)) {
-              const polarityDiff = mayDisagree(input.text, cand.text);
+              const polarityDiff = mayDisagree(cleanInput.text, cand.text);
               const crossRef = ownerReferencesOldNoteCrossScript(
                 cand.text,
-                input.text,
+                cleanInput.text,
                 ownerMessages,
                 addressTerms,
               );
@@ -2026,7 +2046,7 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
               let contradicts = polarityDiff || (crossRef && ownerCorrectionCue);
               if (!contradicts && verifier && (verifier.isE5OnDisk() || verifier.isNliOnDisk())) {
                 const verdict = await verifier.verifyContradiction({
-                  newText: input.text,
+                  newText: cleanInput.text,
                   existingText: cand.text,
                   ownerMessages,
                   addressTerms,
@@ -2036,7 +2056,7 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
               } else if (
                 !contradicts &&
                 (ownerCorrectionCue || unknown !== undefined) &&
-                sharedWordShare(cand.text, input.text, addressTerms) >= 0.45
+                sharedWordShare(cand.text, cleanInput.text, addressTerms) >= 0.45
               ) {
                 contradicts = true;
               }
@@ -2062,7 +2082,7 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
             }
           }
 
-          const near = offMachine ? null : nearNote(host, input, closest, addressTerms);
+          const near = offMachine ? null : nearNote(host, cleanInput, closest, addressTerms);
           const { memory, merged } = await host.memory.save(note);
           const plain = `${merged ? "Already knew that; refreshed" : "Saved"} ${formatMemory(memory)}`;
           const saved =

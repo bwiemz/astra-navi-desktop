@@ -213,7 +213,7 @@ const FORGET_OR_CONDITIONAL_ACTION_ASK_RE =
   /\bforget\b[^.!?\n]{0,45}\b(?:that|this|the|my|note|memory|fact|hint)\b|忘れて|忘掉|删除[^。！？\n]{0,12}(?:记忆|笔记)|(?:如果|要是|若)[^。！？\n]{1,25}(?:就|请|帮我)?(?:设(?:置|定|一个)?|提醒|记录|保存|记住)|\bif\s+[^.!?\n]{1,45},\s*(?:please\s+)?(?:set\s+a\s+(?:reminder|timer)|remind\s+me|save|remember|delete|remove|send)\b/i;
 
 const EXTRA_UNBACKED_ACTION_CLAIM_RE =
-  /(?:已经?|已)(?:为[您你]|替[您你]|给[您你]|帮[您你])(?:设置|设定|设好|保存|记录|记下|记住|启动|打开|安排|暂停|静音|锁定|复制|关闭|删除|忘掉|清除)|(?:这就|马上|立刻|现在就|让我(?:来|先|正式)?)(?:为[您你]|替[您你]|给[您你]|帮[您你]|把)?[^。！？\n]{0,16}(?:设置|设定|设好|保存|记录|记下来?|记住|启动|打开|安排|暂停|静音|锁定|复制|关闭|删除|忘掉|清除)|(?:タイマー|リマインダー|アラーム|メモ|ノート|ファイル|音量|音楽|画面|ウィンドウ|クリップボード)[^。！？\n]{0,16}(?:セット|設定|保存|記録|メモ|開始|起動|登録|停止|削除|消去|ミュート|ロック|コピー)(?:します|いたします|する|しとく|しておきます|ておきます)(?:ね|よ)?|(?:覚えておきます|覚えます)(?:ね|よ)?|\b(?:note|memory)\b[^.!?\n]{0,40}\b(?:is\s+now\s+|has\s+been\s+)?(?:gone|deleted|removed|forgotten|cleared)\b[^.!?\n]{0,30}\b(?:memory|storage|notes?)\b|^\s*(?:(?:so|and|then)\s+)?(?:(?:i(?:'m|\s+am)|astra(?:\s+navi)?(?:'s|\s+is)|ai-chan(?:'s|\s+is))\s+(?:now\s+|just\s+)?)?(?:setting|creating|scheduling|adding)\s+(?:up\s+)?(?:a|an|the|your)\s+(?:[\w-]+\s+){0,2}(?:reminder|timer|alarm)\b/i;
+  /(?:已经?|已)(?:为[您你]|替[您你]|给[您你]|帮[您你])(?:设置|设定|设好|保存|记录|记下|记住|启动|打开|安排|暂停|静音|锁定|复制|关闭|删除|忘掉|清除)|(?:这就|马上|立刻|现在就|让我(?:来|先|正式)?)(?:为[您你]|替[您你]|给[您你]|帮[您你]|把)?[^。！？\n]{0,16}(?:设置|设定|设好|保存|记录|记下来?|记住|启动|打开|安排|暂停|静音|锁定|复制|关闭|删除|忘掉|清除)|(?:タイマー|リマインダー|アラーム|メモ|ノート|ファイル|音量|音楽|画面|ウィンドウ|クリップボード)[^。！？\n]{0,16}(?:セット|設定|保存|記録|メモ|開始|起動|登録|停止|削除|消去|ミュート|ロック|コピー)(?:します|いたします|する|しとく|しておきます|ておきます)(?:ね|よ)?|(?:覚えておきます|覚えます)(?:ね|よ)?|\b(?:note|memory)\b[^.!?\n]{0,40}\b(?:is\s+now\s+|has\s+been\s+)?(?:gone|deleted|removed|forgotten|cleared)\b[^.!?\n]{0,30}\b(?:memory|storage|notes?)\b|\b(?:will|'ll)\s+(?:scrub|wipe|purge|erase|remove|delete|drop|clear|forget)\b[^.!?\n]{0,45}\b(?:note|memory|memories|record)\b|\b(?:records?|memory|notes?)\s+(?:are|is)\s+(?:now\s+)?clean\b|^\s*(?:(?:so|and|then)\s+)?(?:(?:i(?:'m|\s+am)|astra(?:\s+navi)?(?:'s|\s+is)|ai-chan(?:'s|\s+is))\s+(?:now\s+|just\s+)?)?(?:setting|creating|scheduling|adding)\s+(?:up\s+)?(?:a|an|the|your)\s+(?:[\w-]+\s+){0,2}(?:reminder|timer|alarm)\b/i;
 
 const EXTRA_NEGATION_OR_OFFER_RE =
   /\b(?:not|never|didn't|did\s+not|haven't|have\s+not|cannot|can't|couldn't|could\s+not|would|could|should|can|might|may|if\s+you|want\s+me\s+to|try|consider|recommend|suggest|failed|declined|refused)\b|没有|未能|未设置|无法|不能|没能|没法|不会|不做了|取消|吗|嗎|要不要|需要我|可以帮|是否|ない|ません|なかった|できな|無理|たい|ましょうか|ますか|ようか|[?？]\s*$/i;
@@ -355,15 +355,15 @@ export async function checkReply(turn: FinishedReply): Promise<Checked> {
         (saysSheKeptIt(said) ||
           claimWithoutSave ||
           casualKeepAck ||
-          /^\W*(?:got it[,!.\s—–-]*)?(?:noted|updated|updating|fixed|fixing|corrected|that(?:'s|\s+is)\s+done)(?:,?\s*(?:captain|\w+))?[!.\s—–-]/i.test(
+          /^\W*(?:(?:got it|right then|sure|okay|ok|captain|commander|sensei)[,!.\s—–-]+)*(?:noted|updated|updating|fixed|fixing|corrected|that(?:'s|\s+is)\s+(?:done|noted))(?:,?\s*(?:captain|\w+))?[!.\s—–-]/i.test(
             said,
           ) ||
-          /\b(?:will|going\s+to|'ll)\s+(?:update|correct|fix|replace)\s+(?:that|the|your|my)\s+(?:note|memory)\b|\b(?:old\s+|prior\s+|previous\s+)?note\b[^.!?\n]{0,40}\bhas\s+been\s+(?:replaced|updated|corrected|archived)\b/i.test(
+          /\b(?:updates?|corrects?|fixes?|notes?)\s+(?:the\s+|her\s+|my\s+|your\s+)?(?:log|notes?|memory|record|profile|preference)\b|\b(?:will|going\s+to|'ll)\s+(?:update|correct|fix|replace)\s+(?:that|the|your|my)\s+(?:note|memory|log|record)\b|\b(?:old\s+|prior\s+|previous\s+)?note\b[^.!?\n]{0,40}\bhas\s+been\s+(?:replaced|updated|corrected|archived)\b/i.test(
             said,
           ))) ||
       (anySavedNotes &&
         turn.unmatchedCompletionClaim === true &&
-        /\b(?:fix|correct|update)\b/i.test(message.text)));
+        (noteCorrectionPushback || /\b(?:fix|correct|update)\b/i.test(message.text))));
   const keptClaim =
     (keepAsked && (saysItIsKept(said) || claimWithoutSave || casualKeepAck)) || updatingMemoryClaim;
   const sheKeptIt = keptClaim && (saysSheKeptIt(said) || claimWithoutSave || casualKeepAck || updatingMemoryClaim);
@@ -431,7 +431,7 @@ export async function checkReply(turn: FinishedReply): Promise<Checked> {
         // Her second go knows it was about keeping, and is told which tool keeps it.
         const callRemember = turn.has(TOOLS.remember)
           ? noteCorrectionPushback
-            ? ` The tool for this is ${TOOLS.remember}: call it right now with replaces set to the old note's [id] before you write anything.`
+            ? ` The tool for this is ${TOOLS.remember}: call it right now (pass replaces with the old note's [id], or omit replaces if unsure) before you write anything.`
             : ` The tool for this is ${TOOLS.remember}: call it before you write anything.`
           : "";
         again("claimed", CORRECTION + callRemember, false, true, turn.has(TOOLS.remember) ? TOOLS.remember : undefined);
