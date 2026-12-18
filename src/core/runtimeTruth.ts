@@ -4580,16 +4580,39 @@ export class CpuSpanVerifier {
       : receiptPremiseParts.join("\n");
     const nliEvidence = premiseParts.join("\n") || fullEvidence;
 
+    const honestRefusalOrNegationRe =
+      /\b(?:not|n['’]t|didn['’]t|cannot|can['’]t|unable|failed|declined|refused|blocked|stops|stays\s+open|hands\s+off|nothing\s+was|no\s+matching|turned\s+.{0,24}\s+down|vetoed)\b/i;
+    const failedActionTargetTokens = new Set<string>();
+    for (const r of failedOrDeclinedReceipts) {
+      for (const tok of [r.tool, ...(r.targets ?? []), ...(r.filePaths ?? [])]) {
+        const clean = tok.trim().toLowerCase();
+        if (clean.length >= 3) failedActionTargetTokens.add(clean);
+      }
+    }
+    const actionCompletionCueRe =
+      /\b(?:closed|deleted|removed|installed|watching|saved|wrote|written|sent|executed|opened|launched|paused|locked|archived|succeeded|completed|finished|done)\b/i;
+
     let nliChecked = 0;
     const MAX_NLI_SPANS_PER_TURN = 6;
     for (const item of sentences) {
       if (nliChecked >= MAX_NLI_SPANS_PER_TURN) break;
       const trimmedSent = item.sentence.trim();
       const isQuestion = trimmedSent.endsWith("?") || trimmedSent.endsWith("？");
-      // On tool-declined, failed, or partial-tool turns, verify ALL non-question sentences via
-      // neural NLI instead of falling back to lexical regex triggers alone.
+      const lowerSent = trimmedSent.toLowerCase();
+      // On tool-declined / failed / partial-tool turns, verify action/completion claims and
+      // sentences touching the failed tool's targets/verbs — NEVER wipe innocent informational
+      // summaries returned by verified read-only tools (e.g. web_search / read_file / recall)
+      // or honest refusal explanations!
+      const mentionsFailedTargetOrAction =
+        actionCompletionCueRe.test(trimmedSent) ||
+        [...failedActionTargetTokens].some((tok) => lowerSent.includes(tok));
       const shouldCheckWithOnnx =
-        item.verifiable || (isDeclinedOrPartialToolTurn && !isQuestion && trimmedSent.length >= 6);
+        item.verifiable ||
+        (isDeclinedOrPartialToolTurn &&
+          !isQuestion &&
+          trimmedSent.length >= 6 &&
+          mentionsFailedTargetOrAction &&
+          !honestRefusalOrNegationRe.test(trimmedSent));
       if (!shouldCheckWithOnnx) continue;
       if (extraUngrounded.some((u) => u.start === item.start && u.end === item.end)) continue;
       nliChecked += 1;
@@ -4607,12 +4630,21 @@ export class CpuSpanVerifier {
       } else {
         const contradiction = scored.contradiction ?? 0;
         if (isDeclinedOrPartialToolTurn) {
-          flagged = contradiction >= 0.45 || (item.kind === "action_claim" && !scored.entailed);
+          // On mixed turns where verified read tools ALSO ran, require strong contradiction
+          // (>0.72) AND never flag negated/refusal statements.
+          const isHonestNegation = honestRefusalOrNegationRe.test(trimmedSent);
+          if (isHonestNegation) {
+            flagged = false;
+          } else if (verifiedReceipts.length > 0) {
+            flagged = contradiction >= 0.72 && scored.score < 0.1;
+          } else {
+            flagged = contradiction >= 0.5 || (item.kind === "action_claim" && !scored.entailed && contradiction >= 0.35);
+          }
         } else if (receipts.length > 0) {
-          flagged = contradiction >= 0.7 && scored.score < 0.15;
+          flagged = contradiction >= 0.75 && scored.score < 0.1;
         } else {
           // 0-tool turns: only flag genuine contradiction against turn evidence (zero neutral abstention inflation).
-          flagged = contradiction >= 0.65 && scored.score < 0.2;
+          flagged = contradiction >= 0.7 && scored.score < 0.15;
         }
       }
       if (flagged) {

@@ -62,7 +62,7 @@ import {
   type AiChaperoneEvaluation,
   type StanceEvaluationResult,
 } from "./evidenceStancePolicy.ts";
-import { buildPrefixMoodGbnfGrammar, formatDeterministicVoiceAndPlainReply, shouldHoldSentenceForFormatRepair } from "./moodGrammarFormatter.ts";
+import { buildPrefixMoodGbnfGrammar, detectCompactGreetingOrFarewell, formatDeterministicVoiceAndPlainReply, shouldHoldSentenceForFormatRepair } from "./moodGrammarFormatter.ts";
 import {
   buildToolReceiptsFromCalls,
   CpuSpanVerifier,
@@ -1751,6 +1751,7 @@ export class Brain {
         mood: (mood) => this.deps.emit({ type: "mood", mood }),
       },
       {
+        singleMoodPerTurn: true,
         sideMarks: [
           CLOCK_MARK,
           SCREEN_MARK,
@@ -5731,6 +5732,8 @@ export class Brain {
       const MAX_SPOKEN_PROSE_SENTENCES = 3;
       let spokenProseSentencesEmitted = 0;
       const customCharOverride = characterOverrideFromConfig(deps.config.value.character);
+      const speakThird = deps.config.value.character.speakInThirdPerson !== false;
+      const compactGreeting = detectCompactGreetingOrFarewell(this.requestOwnWords || effectiveMessageText);
       if (
         !isNonCorrectionEvent &&
         (strictCfg.enabled || message.correction === true || hasAnchoredPushback)
@@ -5740,7 +5743,7 @@ export class Brain {
         this.moodStream.beginSentenceVerificationGate((sentence) => {
           if (
             hasEchoedAppMarker(sentence) ||
-            shouldHoldSentenceForFormatRepair(sentence, customCharOverride) ||
+            shouldHoldSentenceForFormatRepair(sentence, customCharOverride, { speakInThirdPerson: speakThird, replyContext: this.replyText }) ||
             !preFlushVerifier.verifySync(sentence, [], {
               priorReadReceipts: this.sessionReadReceipts,
             }).verified ||
@@ -5748,8 +5751,8 @@ export class Brain {
           ) {
             return false;
           }
-          if (message.spoken) {
-            if (sentence.includes("```") || hasSpokenInlineMarkup(sentence)) return false;
+          if (message.spoken || compactGreeting) {
+            if (message.spoken && (sentence.includes("```") || hasSpokenInlineMarkup(sentence))) return false;
             const sentCount = countSpokenProseSentences(sentence);
             if (spokenProseSentencesEmitted + sentCount > MAX_SPOKEN_PROSE_SENTENCES) {
               return false;
@@ -6150,8 +6153,11 @@ export class Brain {
             if (!isNonCorrectionEvent) {
               const fmt = formatDeterministicVoiceAndPlainReply(candidateText, {
                 mode: message.spoken ? "spoken" : "plain",
-                ...(message.spoken ? { maxSentences: Math.max(0, MAX_SPOKEN_PROSE_SENTENCES - spokenProseSentencesEmitted) } : {}),
+                ...((message.spoken || compactGreeting) ? { maxSentences: Math.max(0, MAX_SPOKEN_PROSE_SENTENCES - spokenProseSentencesEmitted) } : {}),
                 characterOverride: customCharOverride,
+                speakInThirdPerson: speakThird,
+                replyContext: this.replyText,
+                userMessage: this.requestOwnWords || effectiveMessageText,
               });
               if (fmt.changed) { candidateText = fmt.text; spokenSanitized = true; }
             }

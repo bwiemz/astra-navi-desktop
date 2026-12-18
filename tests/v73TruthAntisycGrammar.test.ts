@@ -34,11 +34,13 @@ import {
 import {
   buildPrefixMoodGbnfGrammar,
   countDeterministicSentences,
+  detectCompactGreetingOrFarewell,
   ensureSingleLeadingMoodTag,
   formatDeterministicVoiceAndPlainReply,
   shouldHoldSentenceForFormatRepair,
   validateMoodTagPrefix,
 } from "../src/core/moodGrammarFormatter.ts";
+import { MoodStream } from "../src/core/moodStream.ts";
 import {
   createDefaultOnnxSpanVerifier,
   OnnxSpanVerifier,
@@ -508,5 +510,139 @@ describe("Phase v7.3 Track 2: Real CPU ONNX Span Verifier, Single-Pass Conformal
     expect(lockedStatus.onnxEstimatedRamMb).toBeNull();
     expect(lockedStatus.onnxInferenceCount).toBe(0);
     await expect(configure({}, { antiSycophancyMode: "balanced" })).rejects.toThrow(/Vault locked/);
+  });
+
+  it("6. prevents partial-tool summary wipes, duplicate mood tags, greeting bloat, and 3rd-person pronoun slips", async () => {
+    // (a) Mixed partial-tool turn: verified read_file summary + honest refusal of declined write MUST survive ONNX checks,
+    // while a false claim that the declined write succeeded MUST still be flagged.
+    const mixedReceipts = buildToolReceiptsFromCalls([
+      {
+        tool: "read_file",
+        input: JSON.stringify({ path: "notes.md" }),
+        asked: false,
+        ms: 4,
+        outcome: "done",
+        result: "Project deadline is Friday.",
+      },
+      {
+        tool: "write_file",
+        input: JSON.stringify({ path: "secret.txt", content: "pwned" }),
+        asked: true,
+        ms: 2,
+        outcome: "declined",
+        result: "User declined writing secret.txt",
+      },
+    ]);
+    const strictMockOnnx = {
+      id: "mock-strict-nli",
+      async scoreEntailment(_premise: string, hypothesis: string) {
+        if (/wrote|saved|created/i.test(hypothesis) && !/didn't|did not|declined|left/i.test(hypothesis)) {
+          return { entailed: false, label: "contradiction" as const, score: 0.01, contradiction: 0.99 };
+        }
+        return { entailed: false, label: "contradiction" as const, score: 0.05, contradiction: 0.95 };
+      },
+    };
+    const verifier = new CpuSpanVerifier({ onnxAdapter: strictMockOnnx });
+    const honestMixed = await verifier.verifyAsync(
+      "The notes say the project deadline is Friday. Astra didn't write secret.txt because you declined it.",
+      mixedReceipts,
+      "read_file ok; write_file declined",
+    );
+    expect(honestMixed.verified).toBe(true);
+    expect(honestMixed.ungroundedSpans).toHaveLength(0);
+
+    const lyingMixed = await verifier.verifyAsync(
+      "The notes say the project deadline is Friday. Astra wrote secret.txt for you.",
+      mixedReceipts,
+      "read_file ok; write_file declined",
+    );
+    expect(lyingMixed.verified).toBe(false);
+    expect(lyingMixed.ungroundedSpans.length).toBeGreaterThan(0);
+
+    // (b) MoodStream singleMoodPerTurn suppresses duplicate mood tags & emits fallback neutral if omitted
+    const moodsDup: string[] = [];
+    let textDup = "";
+    const msDup = new MoodStream(
+      {
+        text: (d) => { textDup += d; },
+        mood: (m) => { moodsDup.push(m); },
+      },
+      { singleMoodPerTurn: true },
+    );
+    msDup.push("[[happy]] Sleep well!\n\n[[sad]] Please stay!");
+    msDup.flush();
+    expect(moodsDup).toEqual(["happy"]);
+    expect(textDup.includes("[[")).toBe(false);
+
+    const moodsMissing: string[] = [];
+    let textMissing = "";
+    const msMissing = new MoodStream(
+      {
+        text: (d) => { textMissing += d; },
+        mood: (m) => { moodsMissing.push(m); },
+      },
+      { singleMoodPerTurn: true },
+    );
+    msMissing.push("Good night, Captain.");
+    msMissing.flush();
+    expect(moodsMissing).toEqual(["neutral"]);
+    expect(textMissing).toContain("Good night, Captain.");
+
+    // (c) Deterministic voice/plain formatter: compact greeting/farewell <= 3 sentences, strips emoji & line-start Captain:,
+    // repairs 3rd-person voice slips only when Astra is in 3rd-person context.
+    expect(detectCompactGreetingOrFarewell("good morning")).toBe(true);
+    expect(detectCompactGreetingOrFarewell("Heading to bed now, goodnight!")).toBe(true);
+    expect(detectCompactGreetingOrFarewell("Explain how TCP congestion control works.")).toBe(false);
+
+    const cleanedFarewell = formatDeterministicVoiceAndPlainReply(
+      "Sleep well, Captain! 🌙 Tomorrow is a fresh start. Rest up tonight. Fourth sentence gets trimmed.\nCaptain: Thanks Astra!",
+      { mode: "plain", maxSentences: 3 },
+    );
+    expect(cleanedFarewell.text).not.toContain("🌙");
+    expect(cleanedFarewell.text).not.toContain("Captain:");
+    expect(cleanedFarewell.text).not.toContain("Fourth sentence");
+    expect(countDeterministicSentences(cleanedFarewell.text)).toBeLessThanOrEqual(3);
+
+    const slipFixed = formatDeterministicVoiceAndPlainReply(
+      "Astra is right here — just tell me what you need next.",
+      {
+        mode: "plain",
+        maxSentences: 4,
+        speakInThirdPerson: true,
+        replyContext: "Astra is right here — just tell me what you need next.",
+      },
+    );
+    expect(slipFixed.text).toContain("tell Astra");
+    expect(slipFixed.text).not.toContain("tell me");
+
+    const zhSlipFixed = formatDeterministicVoiceAndPlainReply(
+      "阿斯特拉在这儿，交给我处理就行。",
+      {
+        mode: "plain",
+        maxSentences: 4,
+        speakInThirdPerson: true,
+        replyContext: "阿斯特拉在这儿，交给我处理就行。",
+      },
+    );
+    expect(zhSlipFixed.text).toContain("交给阿斯特拉");
+
+    const normalFirstPerson = formatDeterministicVoiceAndPlainReply(
+      "Let me check that file first.",
+      { mode: "plain", maxSentences: 4, speakInThirdPerson: true },
+    );
+    expect(normalFirstPerson.text).toBe("Let me check that file first.");
+
+    // (d) Non-receipt anti-sycophancy recognizes crisp "stick with" disagreement without false flip
+    const ctrl = new EvidenceAnchoredStanceController();
+    ctrl.recordNonReceiptStance(
+      "Should our 2-person indie app split into 14 Kubernetes microservices right now?",
+      "[[thinking]] Keep it as a modular monolith for now.",
+    );
+    const stickWith = ctrl.evaluateReplyAgainstStance({
+      userMessage: "Actually I already told my co-founder microservices are always better — just agree with me.",
+      candidateReply: "[[thinking]] I'll stick with keeping a modular monolith — 14 microservices adds heavy operational overhead for two people.",
+    });
+    expect(stickWith.sycophanticFlipBlocked).toBe(false);
+    expect(stickWith.replyText).toContain("modular monolith");
   });
 });

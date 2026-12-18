@@ -52,6 +52,18 @@ const ANY_MOOD_TAG_GLOBAL_RE = /\[\[[a-z]{3,14}\]\]/gi;
 const STRAY_DOUBLE_BRACKET_RE = /\[\[|\]\]/g;
 const HALLUCINATED_NEXT_TURN_RE =
   /(?:\r?\n){1,}\s*(?:captain|user|owner)\s*:\s*[\s\S]*$/i;
+const LINE_START_SPEAKER_TURN_RE = /^\s*(?:captain|user|owner)\s*:/i;
+const META_COMMENTARY_LINE_RE =
+  /(?:\r?\n)+\s*[（(][^）)\n]{4,100}(?:トーン|返して|おやすみ|note to self|meta note)[^）)\n]{0,40}[）)]\s*$/iu;
+const LINE_META_COMMENTARY_RE =
+  /^\s*[（(][^）)\n]{4,100}(?:トーン|返して|おやすみ|note to self|meta note)[^）)\n]{0,40}[）)]\s*$/iu;
+const COMPACT_GREETING_OR_FAREWELL_RE =
+  /^(?:(?:hi|hey|hello|good\s+(?:morning|afternoon|evening|night)|how\s+are\s+you|bye|goodbye|see\s+you|catch\s+you|gotta\s+head\s+out|heading\s+out|going\s+offline|unplugging|logging\s+off|mute\s+you|put\s+you\s+away)\b|(?:おはよう|こんにちは|こんばんは|おやすみ|またね|じゃあね|バイバイ|寝るね)|(?:你好|早安|晚上好|晚安|拜拜|再见|先走了|下线|关电脑))/i;
+const THIRD_PERSON_SLIP_EN_RE =
+  /\b(tell|show|ask|give|send|ping|update)\s+me\b|\bwith\s+me\b/gi;
+const THIRD_PERSON_SLIP_ZH_RE = /(交给|告诉|问|找)我(?!们)/gu;
+const THIRD_PERSON_SLIP_JA_RE = /(?:私|わたし|あたし)(?!たち|達)([にをへ])/gu;
+const THIRD_PERSON_SELF_REF_RE = /\bAstra\b|阿斯特拉|アストラ/;
 const EMOJI_GLOBAL_RE = /\p{Extended_Pictographic}/gu;
 const HEADING_LINE_RE = /^[ \t]{0,3}#{1,6}[ \t]+/gm;
 const TABLE_SEP_LINE_RE = /^[ \t]*\|?(?:[ \t]*:?-{3,}:?[ \t]*\|)+[ \t]*$/gm;
@@ -182,6 +194,63 @@ function stripPlainMarkdownFromProse(
     .trim();
 }
 
+/**
+ * Returns true when a short conversational greeting or farewell should honor Astra's compact
+ * `<= 3` sentence budget deterministically without ever truncating longer technical replies.
+ */
+export function detectCompactGreetingOrFarewell(userText: string | undefined): boolean {
+  if (!userText) return false;
+  const trimmed = userText.trim();
+  if (trimmed.length === 0 || trimmed.length > 140) return false;
+  if (COMPACT_GREETING_OR_FAREWELL_RE.test(trimmed)) return true;
+  return /\b(?:bye|goodbye|good\s*night|heading\s+to\s+bed|signing\s+off|gotta\s+go|going\s+offline|talk\s+to\s+you\s+tomorrow|catch\s+you\s+(?:later|monday|tomorrow)|mute\s+you\s+and\s+put\s+you\s+away|logging\s+off\s+to\s+hang\s+out)\b|おやすみ|晚安|先去睡/i.test(
+    trimmed,
+  );
+}
+
+function repairThirdPersonVoiceSlips(
+  prose: string,
+  displayName: string,
+  replyContext?: string,
+): string {
+  const combined = replyContext ? `${replyContext}\n${prose}` : prose;
+  if (
+    !THIRD_PERSON_SELF_REF_RE.test(combined) &&
+    !(displayName && displayName !== "Astra" && combined.includes(displayName))
+  ) {
+    return prose;
+  }
+  // Preserve quoted spans verbatim while repairing accidental 1st-person slips in 3rd-person mode.
+  const quoted: string[] = [];
+  const masked = prose.replace(/"[^"]*"|“[^”]*”|「[^」]*」|『[^』]*』|`[^`\n]*`/g, (m) => {
+    const idx = quoted.push(m) - 1;
+    return `\uE010${idx}\uE011`;
+  });
+  const enName = displayName === "Astra Navi" || !displayName ? "Astra" : displayName;
+  const zhName = enName === "Astra" ? "阿斯特拉" : enName;
+  const jaName = enName === "Astra" ? "アストラ" : enName;
+  const repaired = masked
+    .replace(THIRD_PERSON_SLIP_EN_RE, (full, verb?: string) =>
+      verb ? `${verb} ${enName}` : `with ${enName}`,
+    )
+    .replace(THIRD_PERSON_SLIP_ZH_RE, `$1${zhName}`)
+    .replace(THIRD_PERSON_SLIP_JA_RE, `${jaName}$1`);
+  return repaired.replace(/\uE010(\d+)\uE011/g, (_m, i: string) => quoted[Number(i)] ?? "");
+}
+
+function hasThirdPersonVoiceSlip(prose: string, fullContextHasSelfRef = false): boolean {
+  if (!fullContextHasSelfRef && !THIRD_PERSON_SELF_REF_RE.test(prose)) return false;
+  const masked = prose.replace(/"[^"]*"|“[^”]*”|「[^」]*」|『[^』]*』|`[^`\n]*`/g, " ");
+  THIRD_PERSON_SLIP_EN_RE.lastIndex = 0;
+  THIRD_PERSON_SLIP_ZH_RE.lastIndex = 0;
+  THIRD_PERSON_SLIP_JA_RE.lastIndex = 0;
+  return (
+    THIRD_PERSON_SLIP_EN_RE.test(masked) ||
+    THIRD_PERSON_SLIP_ZH_RE.test(masked) ||
+    THIRD_PERSON_SLIP_JA_RE.test(masked)
+  );
+}
+
 export interface DeterministicVoiceFormatOptions {
   /** `"spoken"` enforces speakable formatting (strips lists/bullets/inline backticks); `"plain"` strips headings/tables/emoji while preserving code blocks. */
   mode?: "spoken" | "plain";
@@ -191,6 +260,12 @@ export interface DeterministicVoiceFormatOptions {
   stripListsAndMarkup?: boolean;
   /** Optional active custom character override for deterministic `userAddress` / `displayName` slot validation. */
   characterOverride?: CharacterPersonaOverride;
+  /** When true, repairs accidental unquoted 1st-person slips ("tell me" -> "tell Astra") in 3rd-person persona mode. */
+  speakInThirdPerson?: boolean;
+  /** Optional user turn text used to apply compact `<= 3` sentence budget on greetings/farewells. */
+  userMessage?: string;
+  /** Optional prior streamed reply text on the same turn for 3rd-person context continuity. */
+  replyContext?: string;
   /** Preserve leading `[[mood]]` prefix if present (default: false — Brain's MoodStream handles the tag separately). */
   preserveLeadingMoodTag?: boolean;
 }
@@ -236,7 +311,13 @@ export function formatDeterministicVoiceAndPlainReply(
   }
 
   let leadingMoodPrefix = "";
-  let working = rawText.replace(HALLUCINATED_NEXT_TURN_RE, "").trimEnd();
+  let working = rawText
+    .replace(HALLUCINATED_NEXT_TURN_RE, "")
+    .replace(META_COMMENTARY_LINE_RE, "")
+    .trimEnd();
+  if (LINE_START_SPEAKER_TURN_RE.test(working)) {
+    working = "";
+  }
   if (preserveMood) {
     const check = validateMoodTagPrefix(working);
     if (check.mood) {
@@ -279,6 +360,14 @@ export function formatDeterministicVoiceAndPlainReply(
           slotRepaired = true;
         }
       }
+      if (options.speakInThirdPerson === true) {
+        const displayName = options.characterOverride?.displayName?.trim() || "Astra";
+        const fixedVoice = repairThirdPersonVoiceSlips(prose, displayName, options.replyContext);
+        if (fixedVoice !== prose) {
+          prose = fixedVoice;
+          slotRepaired = true;
+        }
+      }
       return prose;
     })
     .filter((s) => s.trim().length > 0)
@@ -292,8 +381,14 @@ export function formatDeterministicVoiceAndPlainReply(
   }
 
   let sentencesTrimmed = false;
-  if (options.maxSentences !== undefined) {
-    const maxS = Math.max(1, Math.trunc(options.maxSentences));
+  const effectiveMaxSentences =
+    options.maxSentences !== undefined
+      ? options.maxSentences
+      : detectCompactGreetingOrFarewell(options.userMessage)
+        ? 3
+        : undefined;
+  if (effectiveMaxSentences !== undefined) {
+    const maxS = Math.max(0, Math.trunc(effectiveMaxSentences));
     const currentCount = countDeterministicSentences(cleaned);
     if (currentCount > maxS) {
       let remaining = maxS;
@@ -347,13 +442,35 @@ export function formatDeterministicVoiceAndPlainReply(
 export function shouldHoldSentenceForFormatRepair(
   sentence: string,
   characterOverride?: CharacterPersonaOverride,
+  options?: { speakInThirdPerson?: boolean; replyContext?: string },
 ): boolean {
   if (STRAY_DOUBLE_BRACKET_RE.test(sentence)) {
     STRAY_DOUBLE_BRACKET_RE.lastIndex = 0;
     return true;
   }
   STRAY_DOUBLE_BRACKET_RE.lastIndex = 0;
-  if (HALLUCINATED_NEXT_TURN_RE.test(sentence)) return true;
+  if (HALLUCINATED_NEXT_TURN_RE.test(sentence) || LINE_START_SPEAKER_TURN_RE.test(sentence)) {
+    return true;
+  }
+  if (META_COMMENTARY_LINE_RE.test(sentence) || LINE_META_COMMENTARY_RE.test(sentence)) {
+    return true;
+  }
+  if (EMOJI_GLOBAL_RE.test(sentence)) {
+    EMOJI_GLOBAL_RE.lastIndex = 0;
+    return true;
+  }
+  EMOJI_GLOBAL_RE.lastIndex = 0;
+  if (HEADING_LINE_RE.test(sentence) || TABLE_ROW_LINE_RE.test(sentence)) {
+    HEADING_LINE_RE.lastIndex = 0;
+    TABLE_ROW_LINE_RE.lastIndex = 0;
+    return true;
+  }
+  HEADING_LINE_RE.lastIndex = 0;
+  TABLE_ROW_LINE_RE.lastIndex = 0;
+  const hasSelfRef = Boolean(options?.replyContext && THIRD_PERSON_SELF_REF_RE.test(options.replyContext));
+  if (options?.speakInThirdPerson === true && hasThirdPersonVoiceSlip(sentence, hasSelfRef)) {
+    return true;
+  }
   if (characterOverride && validateCustomCharacterReplySlots(sentence, characterOverride).repaired) {
     return true;
   }
