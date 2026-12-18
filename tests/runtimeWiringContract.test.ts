@@ -636,6 +636,21 @@ export const USER_FACING_REGISTRY: readonly UserFacingWiringEntry[] = [
     domAnchors: ["tab-subworkers", "panel-subworkers"],
     notes: "Mounted v7.2 Track 2: 11-dimension monotonic confinement (child <= parent <1ms + Z3 SMT), confined research/CoW bwrap build_fix/staging ui_verify sub-workers, real wasmtime 51+ WASI-0.3 CodeAct runner with value-level IFC sink blocking, and <100ms abortAll -> subWorkerCowHandlers + subWorkerCowIpc -> preload/workbench.ts subWorkerCow -> Workbench Sub-Worker & CoW Diff tab.",
   },
+  {
+    id: "computerUseGroundingV72",
+    status: "mounted",
+    coreModule: "src/core/actionTransaction.ts",
+    daemonOrMainModule: "src/daemon/bootstrap/companionAndReach.ts",
+    mainIpcModule: "src/main/computerUseIpc.ts",
+    preloadModule: "src/preload/workbench.ts",
+    preloadChannel: "computer-use:run-self-test",
+    mainChannelConst: "COMPUTER_USE_IPC_CHANNELS.runSelfTest",
+    preloadSymbol: "computerUse",
+    uiOrCliOrMobileSurface: "src/renderer/src/workbench/computerUsePanel.ts",
+    uiBridgeCaller: "src/renderer/src/workbench/main.ts",
+    domAnchors: ["tab-computer-use", "panel-computer-use", "groundingTier"],
+    notes: "Mounted v7.2 Track 1: Native Rust Linux AT-SPI2 + Wayland ConnectToEIS / uinput (hands/linux-hands-native), 2-pass coarse-to-fine native-DPI 4K visual grounding + SPDX-audited GTA1-7B / UI-TARS-1.5-7B / OpenCUA-7B pins + 0 HiDPI drift, closed-loop <150ms ActionTransaction + CoW rollback -> companionAndReach + computerUseIpc -> preload/workbench.ts computerUse -> Workbench Computer Use & Grounding tab & Settings Senses grounding tier.",
+  },
 ];
 
 const PRODUCTION_ENTRYPOINTS = [
@@ -774,6 +789,7 @@ function loadRendererDomCorpus(): string {
     "src/renderer/src/settingsPanels/smartTurnPanel.ts",
     "src/renderer/src/settingsPanels/memoryV7Panel.ts",
     "src/renderer/src/workbench/subWorkerCowDiff.ts",
+    "src/renderer/src/workbench/computerUsePanel.ts",
   ];
   return files
     .map((rel) => join(ROOT, rel))
