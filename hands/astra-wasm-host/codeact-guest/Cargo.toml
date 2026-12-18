@@ -1,0 +1,19 @@
+[package]
+name = "astra-codeact-guest"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Deterministic zero-network WASI-0.3 CodeAct scripting component with value-level IFC provenance tracking for Astra Navi Desktop"
+
+[[bin]]
+name = "astra-codeact-guest"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

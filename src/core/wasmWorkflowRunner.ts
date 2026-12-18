@@ -15,6 +15,12 @@ import {
   type Wasi03StreamChunk,
   type Wasi03StreamChunkInput,
 } from "./wasi03Streams.ts";
+import {
+  executeWasiCodeAct,
+  killActiveCodeActRuns,
+  type WasiCodeActRunOptions,
+  type WasiCodeActRunResult,
+} from "./wasiCodeAct.ts";
 import type {
   WasmActiveProcessRegistry,
   WasmPluginExecuteOptions,
@@ -869,10 +875,14 @@ export async function killActiveWorkflows(
     return false;
   });
 
+  // Also synchronously terminate active WASI-0.3 CodeAct runs when doing an unfiltered killAll.
+  const codeActKilled =
+    !cleanPlugin && !cleanFp ? killActiveCodeActRuns(reason).killedCount : 0;
+
   if (targets.length === 0) {
     return {
-      matched: 0,
-      killed: 0,
+      matched: codeActKilled,
+      killed: codeActKilled,
       elapsedMs: Date.now() - startedAt,
       runIds: [],
       reason,
@@ -885,8 +895,8 @@ export async function killActiveWorkflows(
   await Promise.allSettled(targets.map((t) => t.settledPromise));
 
   return {
-    matched: targets.length,
-    killed: targets.length,
+    matched: targets.length + codeActKilled,
+    killed: targets.length + codeActKilled,
     elapsedMs: Date.now() - startedAt,
     runIds: targets.map((t) => t.runId),
     reason,
@@ -2173,6 +2183,61 @@ export class WasmWorkflowRunner {
       });
     } finally {
       runOptions.signal?.removeEventListener("abort", onExternalAbort);
+      this.ownActiveRuns.delete(activeHandle);
+      globalActiveWorkflowRuns.delete(activeHandle);
+      resolveSettled();
+    }
+  }
+
+  /**
+   * Executes a deterministic, zero-network, fuel-and-memory-metered WASI-0.3 `CodeAct` script
+   * wired into this runner's `handsOff` / `GameMode` / `< 100 ms` `killActiveWorkflows` lifecycle.
+   */
+  async runCodeActScript(options: WasiCodeActRunOptions): Promise<WasiCodeActRunResult> {
+    if (this.handsOffActive || this.gameModeActive || options.signal?.aborted) {
+      const why = this.handsOffActive
+        ? "handsOff"
+        : this.gameModeActive
+          ? "gameMode"
+          : String(options.signal?.reason ?? "signal");
+      const abortController = new AbortController();
+      abortController.abort(why);
+      return executeWasiCodeAct({ ...options, signal: abortController.signal });
+    }
+    const runController = new AbortController();
+    let resolveSettled: () => void = () => undefined;
+    const settledPromise = new Promise<void>((res) => {
+      resolveSettled = res;
+    });
+    const onExternalAbort = (): void => {
+      if (!runController.signal.aborted) {
+        runController.abort(options.signal?.reason ?? "signal");
+      }
+    };
+    options.signal?.addEventListener("abort", onExternalAbort, { once: true });
+
+    const runId = options.runId ?? `codeact-${randomUUID().slice(0, 8)}`;
+    const activeHandle: ActiveWorkflowRunHandle = {
+      runId,
+      workflowId: "wasi-codeact",
+      pluginIds: new Set(["wasi-codeact"]),
+      publisherFingerprints: new Set(),
+      abort: (reason) => {
+        if (!runController.signal.aborted) runController.abort(reason);
+      },
+      settledPromise,
+    };
+    this.ownActiveRuns.add(activeHandle);
+    globalActiveWorkflowRuns.add(activeHandle);
+
+    try {
+      return await executeWasiCodeAct({
+        ...options,
+        runId,
+        signal: runController.signal,
+      });
+    } finally {
+      options.signal?.removeEventListener("abort", onExternalAbort);
       this.ownActiveRuns.delete(activeHandle);
       globalActiveWorkflowRuns.delete(activeHandle);
       resolveSettled();

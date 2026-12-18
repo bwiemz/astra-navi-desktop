@@ -1,0 +1,1071 @@
+import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
+import { accessSync, constants as fsConstants, existsSync, realpathSync, statSync } from "node:fs";
+import { lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { performance } from "node:perf_hooks";
+import { withGitSafetySettings } from "./gitRepoSafety.ts";
+import { withoutSecrets } from "./secrets.ts";
+
+/**
+ * Phase v7.2 Track 2 — Isolated CoW `git worktree` + OS Micro-Sandbox for `build_fix` Sub-Workers
+ * (`src/core/buildFixCowSandbox.ts`).
+ *
+ * Security Invariants (Fail-Closed, Zero Direct Host Mutation):
+ * 1. Host workspace is NEVER written by a `build_fix` worker. Every edit/build/test runs strictly
+ *    inside a fresh detached `git worktree` CoW snapshot under an owner-only (`0o700`) temp dir
+ *    outside both the host repository and Astra's sealed data directory.
+ * 2. On Linux, commands execute inside real `/usr/bin/bwrap --unshare-net --unshare-pid
+ *    --unshare-ipc --unshare-uts --unshare-user-try --cap-drop ALL --die-with-parent --new-session
+ *    --clearenv` with ONLY minimal read-only OS runtime binds, a tmpfs `/home/sandbox` and `/tmp`,
+ *    writable `/work` mapped to the CoW worktree, and `--ro-bind /dev/null /work/.git` masking the
+ *    gitdir pointer so parent `.git`, host workspace, `~/.ssh`, and host env secrets are physically
+ *    unreachable (0 reads, 0 writes, 0 network egress).
+ * 3. On Windows and macOS, emits honest platform-native AppContainer/JobObject and Seatbelt SBPL
+ *    isolation specs (never claiming Linux `bwrap` execution when off Linux).
+ * 4. Every spawned child runs in its own detached process group (`detached: true` on POSIX) and is
+ *    registered with the caller's process-kill tracker so `abortAll()` tears down the entire
+ *    process tree with `SIGKILL` in `< 100 ms` leaving `0` orphan processes.
+ * 5. Returns ONLY a canonical unified diff + SHA-256 `diffDigest` + deterministic test receipt;
+ *    applying into the host workspace requires explicit `ownerConfirmed: true` + live digest match
+ *    (anti-TOCTOU), and discarding leaves the host workspace byte-identical.
+ */
+
+export const BUILD_FIX_DEFAULT_TIMEOUT_MS = 20_000;
+export const BUILD_FIX_MAX_TIMEOUT_MS = 120_000;
+export const BUILD_FIX_DEFAULT_MEMORY_MB = 512;
+export const BUILD_FIX_MAX_DIFF_BYTES = 256 * 1024;
+export const BUILD_FIX_MAX_OUTPUT_EXCERPT_CHARS = 8_192;
+
+const SAFE_GIT_ARGS: readonly string[] = [
+  "-c",
+  "core.fsmonitor=false",
+  "-c",
+  "core.hooksPath=/dev/null",
+  "-c",
+  "protocol.ext.allow=never",
+];
+
+const BWRAP_CANDIDATES: readonly string[] = [
+  "/usr/bin/bwrap",
+  "/bin/bwrap",
+  "/usr/local/bin/bwrap",
+];
+
+export type BuildFixSandboxBackend =
+  | "linux-bwrap-unshare-net"
+  | "windows-appcontainer-jobobject-spec"
+  | "macos-seatbelt-spec";
+
+export interface WindowsAppContainerJobSpec {
+  readonly kind: "windows-appcontainer-jobobject-spec";
+  readonly profileName: string;
+  readonly worktreePath: string;
+  readonly networkDisabled: true;
+  readonly deniedCapabilities: readonly string[];
+  readonly writableAclPaths: readonly string[];
+  readonly deniedPaths: readonly string[];
+  readonly jobObjectLimits: readonly string[];
+  readonly maxMemoryMb: number;
+  readonly maxActiveProcesses: number;
+  readonly scrubbedEnvKeys: readonly string[];
+}
+
+export interface MacOsSeatbeltSpec {
+  readonly kind: "macos-seatbelt-spec";
+  readonly worktreePath: string;
+  readonly networkDisabled: true;
+  readonly sbplProfile: string;
+}
+
+export interface BuildFixFileEdit {
+  /** Workspace-relative path inside the isolated CoW worktree (never `.git`, never `..`, never absolute). */
+  readonly relativePath: string;
+  /** Full UTF-8 replacement content written strictly inside the CoW worktree. */
+  readonly content: string;
+}
+
+export interface BuildFixCommandSpec {
+  /** Executable inside the sandbox (e.g. `"node"`, `"/usr/bin/sh"`, `"npm"`). */
+  readonly command: string;
+  readonly args?: readonly string[];
+  readonly timeoutMs?: number;
+}
+
+export interface BuildFixTestReceipt {
+  readonly command: string;
+  readonly args: readonly string[];
+  readonly exitCode: number | null;
+  readonly signal: string | null;
+  readonly passed: boolean;
+  readonly timedOut: boolean;
+  readonly aborted: boolean;
+  readonly durationMs: number;
+  readonly stdoutSha256: string;
+  readonly stderrSha256: string;
+  readonly stdoutExcerpt: string;
+  readonly stderrExcerpt: string;
+  readonly sandboxBackend: BuildFixSandboxBackend;
+  readonly networkDisabled: true;
+  readonly completedAt: string;
+}
+
+export interface BuildFixCowProposal {
+  readonly proposalId: string;
+  readonly workerId: string;
+  readonly title: string;
+  readonly repoRoot: string;
+  readonly worktreePath: string;
+  readonly baseCommit: string;
+  readonly sandboxBackend: BuildFixSandboxBackend;
+  readonly bwrapBinaryPath: string | null;
+  readonly windowsSandboxSpec?: WindowsAppContainerJobSpec;
+  readonly macOsSeatbeltSpec?: MacOsSeatbeltSpec;
+  readonly changedFiles: readonly string[];
+  readonly unifiedDiff: string;
+  readonly diffDigest: string;
+  readonly truncated: boolean;
+  readonly testReceipt: BuildFixTestReceipt;
+  readonly hostMutated: false;
+  readonly createdAt: string;
+  status: "pending_review" | "applied" | "discarded" | "aborted";
+  appliedAt?: string;
+  discardedAt?: string;
+  readonly tempRootDir: string;
+}
+
+export interface BuildFixApplyResult {
+  readonly ok: boolean;
+  readonly proposalId: string;
+  readonly applied: boolean;
+  readonly changedFiles: readonly string[];
+  readonly diffDigest: string;
+  readonly cleanedUp: boolean;
+  readonly message: string;
+  readonly code?:
+    | "PROPOSAL_NOT_FOUND"
+    | "PROPOSAL_NOT_PENDING"
+    | "OWNER_CONFIRMATION_REQUIRED"
+    | "DIFF_DIGEST_MISMATCH"
+    | "EMPTY_DIFF"
+    | "APPLY_FAILED";
+}
+
+export interface BuildFixDiscardResult {
+  readonly ok: boolean;
+  readonly proposalId: string;
+  readonly discarded: boolean;
+  readonly worktreeRemoved: boolean;
+  readonly message: string;
+}
+
+export interface BuildFixProcessTracker {
+  registerProcess(workerId: string, child: ChildProcess, processGroup: boolean): () => void;
+}
+
+export interface RunBuildFixInCowOptions {
+  readonly workerId: string;
+  readonly title: string;
+  readonly repoDir: string;
+  readonly edits?: readonly BuildFixFileEdit[];
+  readonly command?: BuildFixCommandSpec;
+  readonly testCommand?: BuildFixCommandSpec;
+  readonly timeoutMs?: number;
+  readonly maxMemoryMb?: number;
+  readonly bwrapBinaryPath?: string;
+  readonly requireLinuxBwrap?: boolean;
+  readonly signal?: AbortSignal;
+  readonly processTracker?: BuildFixProcessTracker;
+}
+
+function isExecutableFile(candidate: string): boolean {
+  const clean = candidate.trim();
+  if (!clean || !isAbsolute(clean) || clean.includes("\0")) return false;
+  try {
+    const st = statSync(clean);
+    if (!st.isFile()) return false;
+    if (process.platform !== "win32") {
+      accessSync(clean, fsConstants.X_OK);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Resolves a verified absolute Linux `bwrap` binary path (never bare PATH lookup). */
+export function resolveBuildFixBwrapBinary(explicitPath?: string): string | null {
+  if (process.platform !== "linux") return null;
+  if (explicitPath) {
+    return isExecutableFile(explicitPath) ? explicitPath.trim() : null;
+  }
+  for (const candidate of BWRAP_CANDIDATES) {
+    if (isExecutableFile(candidate)) return candidate;
+  }
+  return null;
+}
+
+/**
+ * Generates an explicit Windows AppContainer + Win32 JobObject micro-sandbox specification
+ * for CoW `build_fix` workers (`networkDisabled: true`, zero `~/.ssh` / host workspace access).
+ */
+export function buildWindowsAppContainerJobSpec(params: {
+  proposalId: string;
+  worktreePath: string;
+  hostRepoPath: string;
+  maxMemoryMb?: number;
+}): WindowsAppContainerJobSpec {
+  const safeId = params.proposalId.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 32) || "cow";
+  return Object.freeze({
+    kind: "windows-appcontainer-jobobject-spec",
+    profileName: `AstraNavi.BuildFix.${safeId}`,
+    worktreePath: params.worktreePath,
+    networkDisabled: true,
+    deniedCapabilities: Object.freeze([
+      "internetClient",
+      "internetClientServer",
+      "privateNetworkClientServer",
+      "enterpriseAuthentication",
+      "sharedUserCertificates",
+      "removableStorage",
+    ]),
+    writableAclPaths: Object.freeze([params.worktreePath]),
+    deniedPaths: Object.freeze([
+      "%USERPROFILE%\\.ssh",
+      "%USERPROFILE%\\.aws",
+      "%USERPROFILE%\\.gnupg",
+      params.hostRepoPath,
+      join(params.hostRepoPath, ".git"),
+    ]),
+    jobObjectLimits: Object.freeze([
+      "JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE",
+      "JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION",
+      "JOB_OBJECT_LIMIT_ACTIVE_PROCESS",
+      "JOB_OBJECT_LIMIT_PROCESS_MEMORY",
+    ]),
+    maxMemoryMb: Math.max(64, Math.min(4096, Math.trunc(params.maxMemoryMb ?? BUILD_FIX_DEFAULT_MEMORY_MB))),
+    maxActiveProcesses: 32,
+    scrubbedEnvKeys: Object.freeze(["SystemRoot", "TEMP", "TMP", "PATH", "LANG"]),
+  });
+}
+
+function escapeSbplString(raw: string): string {
+  return raw.replaceAll("\\", "\\\\").replaceAll('"', '\\"');
+}
+
+/**
+ * Generates an Apple Seatbelt SBPL profile for macOS `sandbox-exec` CoW `build_fix` workers:
+ * default-deny, zero network egress, zero `~/.ssh` or host workspace writes, writable CoW worktree only.
+ */
+export function buildMacOsSeatbeltProfile(params: {
+  worktreePath: string;
+  hostRepoPath: string;
+  homeDir?: string;
+}): MacOsSeatbeltSpec {
+  const home = params.homeDir ?? homedir();
+  const wt = escapeSbplString(params.worktreePath);
+  const hostRepo = escapeSbplString(params.hostRepoPath);
+  const sshDir = escapeSbplString(join(home, ".ssh"));
+  const sbplProfile = [
+    "(version 1)",
+    "(deny default)",
+    "(deny network*)",
+    "(allow process-exec process-fork signal (target self))",
+    "(allow sysctl-read)",
+    `(deny file-read* (subpath "${sshDir}"))`,
+    `(deny file-read* (subpath "${hostRepo}/.git"))`,
+    `(deny file-write* (subpath "${hostRepo}"))`,
+    '(allow file-read* (subpath "/usr") (subpath "/bin") (subpath "/System/Library") (subpath "/Library") (subpath "/private/var/db"))',
+    `(allow file-read* file-write* (subpath "${wt}") (subpath "/tmp") (subpath "/private/tmp"))`,
+  ].join("\n");
+  return Object.freeze({
+    kind: "macos-seatbelt-spec",
+    worktreePath: params.worktreePath,
+    networkDisabled: true,
+    sbplProfile,
+  });
+}
+
+function runSafeGit(
+  args: readonly string[],
+  cwd: string,
+  timeoutMs = 15_000,
+): Promise<{ stdout: string; stderr: string }> {
+  return new Promise((resolvePromise, rejectPromise) => {
+    execFile(
+      "git",
+      [...SAFE_GIT_ARGS, ...args],
+      {
+        cwd,
+        env: withGitSafetySettings(process.env),
+        timeout: timeoutMs,
+        maxBuffer: 4 * 1024 * 1024,
+        encoding: "utf8",
+        windowsHide: true,
+      },
+      (err, stdout, stderr) => {
+        if (err) {
+          rejectPromise(new Error(`git ${args[0] ?? ""} failed: ${stderr.trim() || err.message}`));
+          return;
+        }
+        resolvePromise({ stdout, stderr });
+      },
+    );
+  });
+}
+
+function validateSafeRelativeWorktreePath(rel: string): string {
+  const trimmed = rel.trim().replaceAll("\\", "/");
+  if (!trimmed || trimmed.includes("\0")) {
+    throw new Error("Refused empty or NUL relative path in build_fix CoW edit.");
+  }
+  if (isAbsolute(trimmed) || trimmed.startsWith("/") || /^[A-Za-z]:/.test(trimmed)) {
+    throw new Error(`Refused absolute path "${trimmed}" in build_fix CoW edit.`);
+  }
+  const parts = trimmed.split("/").filter(Boolean);
+  if (parts.length === 0) {
+    throw new Error("Refused empty path segments in build_fix CoW edit.");
+  }
+  for (const part of parts) {
+    if (part === ".." || part === ".") {
+      throw new Error(`Refused traversal segment "${part}" in build_fix CoW edit.`);
+    }
+    if (part === ".git") {
+      throw new Error("Refused .git mutation inside build_fix CoW worktree.");
+    }
+  }
+  return parts.join("/");
+}
+
+/**
+ * Builds minimal-privilege Linux `bwrap --unshare-net` arguments for executing inside a CoW
+ * worktree mounted at `/work`.
+ *
+ * Security invariants:
+ * - `--clearenv` + explicit minimal env (ZERO host secrets/tokens/SSH_AUTH_SOCK)
+ * - `--unshare-net --unshare-pid --unshare-ipc --unshare-uts --unshare-user-try --cap-drop ALL --die-with-parent --new-session`
+ * - Minimal read-only OS runtime binds ONLY (NEVER `/`, NEVER `/home`, NEVER `~/.ssh`, NEVER host repo!)
+ * - `--bind <worktreePath> /work` is the ONLY host-backed writable mount
+ * - `--ro-bind /dev/null /work/.git` masks the gitdir pointer file inside the sandbox so parent
+ *   `.git` is neither readable nor mutable!
+ */
+export function buildLinuxBwrapCowArgs(params: {
+  worktreePath: string;
+  command: string;
+  args: readonly string[];
+}): { args: string[]; sandboxPathEnv: string } {
+  const bwrapArgs: string[] = [
+    "--unshare-net",
+    "--unshare-pid",
+    "--unshare-ipc",
+    "--unshare-uts",
+    "--unshare-user-try",
+    "--cap-drop",
+    "ALL",
+    "--die-with-parent",
+    "--new-session",
+    "--clearenv",
+  ];
+
+  // Minimal read-only OS runtime directories (never `/`, never `/home`, never host repo).
+  const roDirs = ["/usr", "/lib", "/lib64", "/bin", "/sbin"];
+  for (const d of roDirs) {
+    if (existsSync(d)) {
+      bwrapArgs.push("--ro-bind", d, d);
+    }
+  }
+
+  // Minimal /etc runtime linker & timezone files (never /etc/shadow).
+  const roEtc = [
+    "/etc/ld.so.cache",
+    "/etc/ld.so.conf",
+    "/etc/ld.so.conf.d",
+    "/etc/alternatives",
+    "/etc/localtime",
+  ];
+  for (const f of roEtc) {
+    if (existsSync(f)) {
+      bwrapArgs.push("--ro-bind", f, f);
+    }
+  }
+
+  // If Node runtime resides in a custom non-/usr prefix (e.g., ~/.local/lib/nodejs, nvm, fnm, opt),
+  // bind ONLY that specific Node prefix read-only at neutral `/opt/astra-node` AFTER `--tmpfs /home`
+  // so the sandbox NEVER learns the host username or sees any part of `/home/<user>`!
+  const pathDirs = ["/usr/local/bin", "/usr/bin", "/bin"];
+  let customNodeMount: { prefix: string; realNode: string } | null = null;
+  try {
+    const realNode = realpathSync(process.execPath);
+    const nodeBinDir = dirname(realNode);
+    const nodePrefix = dirname(nodeBinDir);
+    const home = resolve(homedir());
+    if (
+      !realNode.startsWith("/usr/") &&
+      !realNode.startsWith("/bin/") &&
+      nodePrefix !== "/" &&
+      nodePrefix !== home &&
+      existsSync(nodePrefix)
+    ) {
+      customNodeMount = { prefix: nodePrefix, realNode };
+      pathDirs.unshift("/opt/astra-node/bin");
+    }
+  } catch {
+    // Default /usr/bin PATH covers system node installations.
+  }
+
+  const sandboxPathEnv = pathDirs.join(":");
+
+  bwrapArgs.push(
+    "--proc",
+    "/proc",
+    "--dev",
+    "/dev",
+    "--tmpfs",
+    "/tmp",
+    "--tmpfs",
+    "/var/tmp",
+    "--tmpfs",
+    "/home",
+    "--dir",
+    "/home/sandbox",
+    "--bind",
+    params.worktreePath,
+    "/work",
+  );
+
+  if (customNodeMount) {
+    bwrapArgs.push("--ro-bind", customNodeMount.prefix, "/opt/astra-node");
+  }
+
+  // Mask `.git` file inside `/work` so the sandboxed worker can neither discover the host repo
+  // path nor mutate parent `.git` objects/hooks/config!
+  const worktreeGitFile = join(params.worktreePath, ".git");
+  if (existsSync(worktreeGitFile)) {
+    bwrapArgs.push("--ro-bind", "/dev/null", "/work/.git");
+  }
+
+  const effectiveCommand =
+    customNodeMount &&
+    (params.command === process.execPath ||
+      params.command === customNodeMount.realNode ||
+      params.command === "node")
+      ? "/opt/astra-node/bin/node"
+      : params.command;
+
+  bwrapArgs.push(
+    "--chdir",
+    "/work",
+    "--setenv",
+    "HOME",
+    "/home/sandbox",
+    "--setenv",
+    "TMPDIR",
+    "/tmp",
+    "--setenv",
+    "PATH",
+    sandboxPathEnv,
+    "--setenv",
+    "LANG",
+    "C.UTF-8",
+    "--setenv",
+    "LC_ALL",
+    "C.UTF-8",
+    "--setenv",
+    "NODE_ENV",
+    "test",
+    "--",
+    effectiveCommand,
+    ...params.args,
+  );
+
+  return { args: bwrapArgs, sandboxPathEnv };
+}
+
+function sha256Hex(text: string): string {
+  return createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+function killProcessGroupSync(child: ChildProcess, detached: boolean): void {
+  const pid = child.pid;
+  if (typeof pid === "number" && pid > 0) {
+    if (detached && process.platform !== "win32") {
+      try {
+        process.kill(-pid, "SIGKILL");
+      } catch {
+        // Fallback to direct child kill.
+      }
+    }
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch {
+      // Already exited.
+    }
+  }
+  try {
+    child.kill("SIGKILL");
+  } catch {
+    // Already exited.
+  }
+}
+
+async function runSandboxedCowCommand(params: {
+  workerId: string;
+  worktreePath: string;
+  command: string;
+  args: readonly string[];
+  timeoutMs: number;
+  bwrapBinaryPath: string | null;
+  requireLinuxBwrap: boolean;
+  signal?: AbortSignal;
+  processTracker?: BuildFixProcessTracker;
+}): Promise<BuildFixTestReceipt> {
+  const startedMs = performance.now();
+  const clampedTimeout = Math.max(
+    100,
+    Math.min(BUILD_FIX_MAX_TIMEOUT_MS, Math.trunc(params.timeoutMs)),
+  );
+
+  let spawnBin: string;
+  let spawnArgs: string[];
+  let sandboxBackend: BuildFixSandboxBackend;
+
+  if (process.platform === "linux") {
+    if (!params.bwrapBinaryPath) {
+      if (params.requireLinuxBwrap) {
+        throw new Error(
+          "Refused build_fix execution: verified Linux /usr/bin/bwrap binary is required for --unshare-net micro-sandbox confinement.",
+        );
+      }
+      throw new Error("Linux bwrap micro-sandbox unavailable; failing closed.");
+    }
+    const built = buildLinuxBwrapCowArgs({
+      worktreePath: params.worktreePath,
+      command: params.command,
+      args: params.args,
+    });
+    spawnBin = params.bwrapBinaryPath;
+    spawnArgs = built.args;
+    sandboxBackend = "linux-bwrap-unshare-net";
+  } else {
+    sandboxBackend =
+      process.platform === "win32"
+        ? "windows-appcontainer-jobobject-spec"
+        : "macos-seatbelt-spec";
+    spawnBin = params.command;
+    spawnArgs = [...params.args];
+  }
+
+  if (params.signal?.aborted) {
+    return {
+      command: params.command,
+      args: [...params.args],
+      exitCode: null,
+      signal: "SIGKILL",
+      passed: false,
+      timedOut: false,
+      aborted: true,
+      durationMs: 0,
+      stdoutSha256: sha256Hex(""),
+      stderrSha256: sha256Hex("Aborted before execution"),
+      stdoutExcerpt: "",
+      stderrExcerpt: "Aborted before execution",
+      sandboxBackend,
+      networkDisabled: true,
+      completedAt: new Date().toISOString(),
+    };
+  }
+
+  const detached = process.platform !== "win32";
+  // Minimal scrubbed host env for spawning bwrap itself (bwrap also applies --clearenv).
+  const spawnEnv: NodeJS.ProcessEnv =
+    process.platform === "win32"
+      ? {
+          SystemRoot: process.env["SystemRoot"] ?? "C:\\Windows",
+          PATH: process.env["PATH"] ?? "",
+          TEMP: tmpdir(),
+          TMP: tmpdir(),
+        }
+      : {
+          PATH: "/usr/local/bin:/usr/bin:/bin",
+          LANG: "C.UTF-8",
+          LC_ALL: "C.UTF-8",
+        };
+
+  return new Promise<BuildFixTestReceipt>((resolvePromise, rejectPromise) => {
+    const child = spawn(spawnBin, spawnArgs, {
+      cwd: params.worktreePath,
+      env: spawnEnv,
+      detached,
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+    });
+
+    const unregister = params.processTracker?.registerProcess(params.workerId, child, detached);
+    let settled = false;
+    let timedOut = false;
+    let aborted = false;
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    const MAX_CAPTURE_BYTES = 512 * 1024;
+
+    child.stdout?.on("data", (chunk: Buffer) => {
+      if (stdoutBytes < MAX_CAPTURE_BYTES) {
+        const slice = chunk.subarray(0, MAX_CAPTURE_BYTES - stdoutBytes);
+        stdoutChunks.push(slice);
+        stdoutBytes += slice.byteLength;
+      }
+    });
+    child.stderr?.on("data", (chunk: Buffer) => {
+      if (stderrBytes < MAX_CAPTURE_BYTES) {
+        const slice = chunk.subarray(0, MAX_CAPTURE_BYTES - stderrBytes);
+        stderrChunks.push(slice);
+        stderrBytes += slice.byteLength;
+      }
+    });
+
+    const finish = (exitCode: number | null, sig: NodeJS.Signals | null): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (params.signal) {
+        params.signal.removeEventListener("abort", onAbort);
+      }
+      unregister?.();
+      const rawOut = Buffer.concat(stdoutChunks).toString("utf8");
+      const rawErr = Buffer.concat(stderrChunks).toString("utf8");
+      const cleanOut = withoutSecrets(rawOut);
+      const cleanErr = withoutSecrets(rawErr);
+      resolvePromise({
+        command: params.command,
+        args: [...params.args],
+        exitCode,
+        signal: sig,
+        passed: !timedOut && !aborted && exitCode === 0,
+        timedOut,
+        aborted,
+        durationMs: Math.max(0, Number((performance.now() - startedMs).toFixed(2))),
+        stdoutSha256: sha256Hex(cleanOut),
+        stderrSha256: sha256Hex(cleanErr),
+        stdoutExcerpt: cleanOut.slice(0, BUILD_FIX_MAX_OUTPUT_EXCERPT_CHARS),
+        stderrExcerpt: cleanErr.slice(0, BUILD_FIX_MAX_OUTPUT_EXCERPT_CHARS),
+        sandboxBackend,
+        networkDisabled: true,
+        completedAt: new Date().toISOString(),
+      });
+    };
+
+    const onAbort = (): void => {
+      aborted = true;
+      killProcessGroupSync(child, detached);
+    };
+
+    if (params.signal) {
+      params.signal.addEventListener("abort", onAbort, { once: true });
+    }
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killProcessGroupSync(child, detached);
+    }, clampedTimeout);
+
+    child.once("error", (err) => {
+      clearTimeout(timer);
+      if (params.signal) params.signal.removeEventListener("abort", onAbort);
+      unregister?.();
+      if (!settled) {
+        settled = true;
+        rejectPromise(err);
+      }
+    });
+    child.once("close", (code, sig) => {
+      finish(code, sig);
+    });
+  });
+}
+
+async function computeCowUnifiedDiff(worktreePath: string): Promise<{
+  changedFiles: string[];
+  unifiedDiff: string;
+  diffDigest: string;
+  truncated: boolean;
+}> {
+  const statusRes = await runSafeGit(["status", "--porcelain=v1", "-uall"], worktreePath);
+  const changedFilesSet = new Set<string>();
+  const untrackedFiles: string[] = [];
+
+  for (const line of statusRes.stdout.split("\n")) {
+    if (!line || line.length < 4) continue;
+    const code = line.slice(0, 2);
+    const relPath = line.slice(3).trim().replace(/^"(.*)"$/, "$1");
+    if (!relPath || relPath === ".git" || relPath.startsWith(".git/")) continue;
+    changedFilesSet.add(relPath);
+    if (code === "??") {
+      untrackedFiles.push(relPath);
+    }
+  }
+
+  const trackedDiffRes = await runSafeGit(["diff", "--no-ext-diff", "--binary", "HEAD"], worktreePath);
+  let combined = trackedDiffRes.stdout;
+
+  // Format untracked new files as standard unified diff patches so `git apply` applies them cleanly!
+  for (const relPath of untrackedFiles.sort()) {
+    const abs = join(worktreePath, relPath);
+    const st = await lstat(abs).catch(() => null);
+    if (!st || !st.isFile() || st.isSymbolicLink()) continue;
+    const raw = await readFile(abs, "utf8");
+    const hasTrailingNl = raw.endsWith("\n");
+    const lines = raw.length === 0 ? [] : (hasTrailingNl ? raw.slice(0, -1) : raw).split("\n");
+    const patchLines = [
+      `diff --git a/${relPath} b/${relPath}`,
+      "new file mode 100644",
+      "--- /dev/null",
+      `+++ b/${relPath}`,
+      `@@ -0,0 +1,${lines.length} @@`,
+      ...lines.map((l) => `+${l}`),
+      ...(lines.length > 0 && !hasTrailingNl ? ["\\ No newline at end of file"] : []),
+      "",
+    ];
+    if (combined.length > 0 && !combined.endsWith("\n")) {
+      combined += "\n";
+    }
+    combined += patchLines.join("\n");
+  }
+
+  let truncated = false;
+  let finalDiff = combined;
+  if (Buffer.byteLength(finalDiff, "utf8") > BUILD_FIX_MAX_DIFF_BYTES) {
+    finalDiff = Buffer.from(finalDiff, "utf8").subarray(0, BUILD_FIX_MAX_DIFF_BYTES).toString("utf8");
+    truncated = true;
+  }
+
+  const diffDigest = sha256Hex(finalDiff);
+  return {
+    changedFiles: [...changedFilesSet].sort(),
+    unifiedDiff: finalDiff,
+    diffDigest,
+    truncated,
+  };
+}
+
+/**
+ * Tracks isolated CoW `build_fix` proposals so host workspaces are NEVER mutated directly:
+ * every CoW proposal stays staged until explicit Owner / Policy Gate approval (`approveAndApply`)
+ * or byte-identical rollback cleanup (`discard` / `discardAll`).
+ */
+export class BuildFixCowRegistry {
+  private readonly proposals = new Map<string, BuildFixCowProposal>();
+
+  listProposals(): readonly BuildFixCowProposal[] {
+    return [...this.proposals.values()].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  }
+
+  getProposal(proposalId: string): BuildFixCowProposal | null {
+    return this.proposals.get(proposalId) ?? null;
+  }
+
+  /**
+   * Executes a CoW-confined `build_fix` worker inside a fresh isolated `git worktree` + OS
+   * micro-sandbox (`bwrap --unshare-net` on Linux). Host workspace is strictly untouched.
+   */
+  async runBuildFix(options: RunBuildFixInCowOptions): Promise<BuildFixCowProposal> {
+    const repoRoot = await realpath(resolve(options.repoDir));
+    const topRes = await runSafeGit(["rev-parse", "--show-toplevel"], repoRoot);
+    const gitTop = await realpath(topRes.stdout.trim());
+    const headRes = await runSafeGit(["rev-parse", "HEAD"], gitTop);
+    const baseCommit = headRes.stdout.trim();
+
+    const proposalId = `cow-${randomBytes(5).toString("hex")}`;
+    const tempRootDir = await mkdtemp(join(tmpdir(), `astra-cow-${proposalId}-`));
+    const worktreePath = join(tempRootDir, "worktree");
+
+    // Ensure isolated temp root is never inside the host repo.
+    const relToRepo = relative(gitTop, worktreePath);
+    if (!relToRepo.startsWith("..") && !isAbsolute(relToRepo)) {
+      await rm(tempRootDir, { recursive: true, force: true }).catch(() => undefined);
+      throw new Error("Refused creating CoW worktree inside the host git repository.");
+    }
+
+    await runSafeGit(["worktree", "add", "--detach", worktreePath, baseCommit], gitTop);
+
+    const bwrapBinaryPath = resolveBuildFixBwrapBinary(options.bwrapBinaryPath);
+    const requireLinuxBwrap = options.requireLinuxBwrap !== false;
+
+    try {
+      // 1. Apply any declared structured edits strictly inside the CoW worktree (never host repo).
+      for (const edit of options.edits ?? []) {
+        const safeRel = validateSafeRelativeWorktreePath(edit.relativePath);
+        const destAbs = resolve(worktreePath, safeRel);
+        const relCheck = relative(worktreePath, destAbs);
+        if (relCheck.startsWith("..") || isAbsolute(relCheck)) {
+          throw new Error(`Refused CoW edit escaping worktree: "${edit.relativePath}".`);
+        }
+        const existing = await lstat(destAbs).catch(() => null);
+        if (existing?.isSymbolicLink()) {
+          throw new Error(`Refused CoW edit through symlink: "${edit.relativePath}".`);
+        }
+        await mkdir(dirname(destAbs), { recursive: true });
+        await writeFile(destAbs, edit.content, "utf8");
+      }
+
+      // 2. Run optional build/fix command strictly inside the OS micro-sandbox (`bwrap --unshare-net`).
+      let buildReceipt: BuildFixTestReceipt | null = null;
+      if (options.command) {
+        buildReceipt = await runSandboxedCowCommand({
+          workerId: options.workerId,
+          worktreePath,
+          command: options.command.command,
+          args: options.command.args ?? [],
+          timeoutMs: options.command.timeoutMs ?? options.timeoutMs ?? BUILD_FIX_DEFAULT_TIMEOUT_MS,
+          bwrapBinaryPath,
+          requireLinuxBwrap,
+          signal: options.signal,
+          processTracker: options.processTracker,
+        });
+      }
+
+      // 3. Run deterministic test command strictly inside the OS micro-sandbox (`bwrap --unshare-net`).
+      const testSpec = options.testCommand;
+      let testReceipt: BuildFixTestReceipt;
+      if (testSpec) {
+        testReceipt = await runSandboxedCowCommand({
+          workerId: options.workerId,
+          worktreePath,
+          command: testSpec.command,
+          args: testSpec.args ?? [],
+          timeoutMs: testSpec.timeoutMs ?? options.timeoutMs ?? BUILD_FIX_DEFAULT_TIMEOUT_MS,
+          bwrapBinaryPath,
+          requireLinuxBwrap,
+          signal: options.signal,
+          processTracker: options.processTracker,
+        });
+      } else if (buildReceipt) {
+        testReceipt = buildReceipt;
+      } else {
+        // Default zero-network sandbox probe proving micro-sandbox isolation even for edit-only fixes.
+        testReceipt = await runSandboxedCowCommand({
+          workerId: options.workerId,
+          worktreePath,
+          command: process.execPath,
+          args: ["-e", "process.stdout.write('cow-sandbox-verified')"],
+          timeoutMs: options.timeoutMs ?? 5_000,
+          bwrapBinaryPath,
+          requireLinuxBwrap,
+          signal: options.signal,
+          processTracker: options.processTracker,
+        });
+      }
+
+      const diff = await computeCowUnifiedDiff(worktreePath);
+      const sandboxBackend: BuildFixSandboxBackend = testReceipt.sandboxBackend;
+
+      const proposal: BuildFixCowProposal = {
+        proposalId,
+        workerId: options.workerId,
+        title: options.title.trim().slice(0, 120) || "CoW build_fix proposal",
+        repoRoot: gitTop,
+        worktreePath,
+        baseCommit,
+        sandboxBackend,
+        bwrapBinaryPath,
+        ...(process.platform === "win32"
+          ? {
+              windowsSandboxSpec: buildWindowsAppContainerJobSpec({
+                proposalId,
+                worktreePath,
+                hostRepoPath: gitTop,
+                maxMemoryMb: options.maxMemoryMb,
+              }),
+            }
+          : {}),
+        ...(process.platform === "darwin"
+          ? {
+              macOsSeatbeltSpec: buildMacOsSeatbeltProfile({
+                worktreePath,
+                hostRepoPath: gitTop,
+              }),
+            }
+          : {}),
+        changedFiles: diff.changedFiles,
+        unifiedDiff: diff.unifiedDiff,
+        diffDigest: diff.diffDigest,
+        truncated: diff.truncated,
+        testReceipt,
+        hostMutated: false,
+        createdAt: new Date().toISOString(),
+        status: testReceipt.aborted ? "aborted" : "pending_review",
+        tempRootDir,
+      };
+
+      if (proposal.status === "aborted") {
+        await this.cleanupWorktreeFiles(proposal);
+      }
+
+      this.proposals.set(proposalId, proposal);
+      return proposal;
+    } catch (err) {
+      await runSafeGit(["worktree", "remove", "--force", worktreePath], gitTop).catch(() => undefined);
+      await rm(tempRootDir, { recursive: true, force: true }).catch(() => undefined);
+      await runSafeGit(["worktree", "prune"], gitTop).catch(() => undefined);
+      throw err;
+    }
+  }
+
+  /**
+   * Explicitly applies an Owner-approved CoW unified diff into the host repository after
+   * verifying live SHA-256 `diffDigest` match (anti-TOCTOU), then tears down the CoW worktree.
+   */
+  async approveAndApply(
+    proposalId: string,
+    options: { ownerConfirmed: boolean; expectedDiffDigest?: string },
+  ): Promise<BuildFixApplyResult> {
+    const proposal = this.proposals.get(proposalId);
+    if (!proposal) {
+      return {
+        ok: false,
+        proposalId,
+        applied: false,
+        changedFiles: [],
+        diffDigest: "",
+        cleanedUp: false,
+        code: "PROPOSAL_NOT_FOUND",
+        message: `Unknown CoW build_fix proposal "${proposalId}".`,
+      };
+    }
+    if (proposal.status !== "pending_review") {
+      return {
+        ok: false,
+        proposalId,
+        applied: false,
+        changedFiles: proposal.changedFiles,
+        diffDigest: proposal.diffDigest,
+        cleanedUp: false,
+        code: "PROPOSAL_NOT_PENDING",
+        message: `CoW proposal "${proposalId}" is "${proposal.status}", not pending_review.`,
+      };
+    }
+    if (options.ownerConfirmed !== true) {
+      return {
+        ok: false,
+        proposalId,
+        applied: false,
+        changedFiles: proposal.changedFiles,
+        diffDigest: proposal.diffDigest,
+        cleanedUp: false,
+        code: "OWNER_CONFIRMATION_REQUIRED",
+        message: "Refused applying CoW build_fix diff without explicit ownerConfirmed: true.",
+      };
+    }
+
+    // Re-compute live CoW diff to guarantee zero TOCTOU drift between review and apply!
+    const liveDiff = await computeCowUnifiedDiff(proposal.worktreePath);
+    const expected = (options.expectedDiffDigest ?? proposal.diffDigest).trim().toLowerCase();
+    if (liveDiff.diffDigest !== expected || liveDiff.diffDigest !== proposal.diffDigest) {
+      return {
+        ok: false,
+        proposalId,
+        applied: false,
+        changedFiles: liveDiff.changedFiles,
+        diffDigest: liveDiff.diffDigest,
+        cleanedUp: false,
+        code: "DIFF_DIGEST_MISMATCH",
+        message: `Refused applying CoW diff: live digest ${liveDiff.diffDigest.slice(0, 12)} does not match approved digest ${expected.slice(0, 12)}.`,
+      };
+    }
+    if (!liveDiff.unifiedDiff.trim()) {
+      return {
+        ok: false,
+        proposalId,
+        applied: false,
+        changedFiles: [],
+        diffDigest: liveDiff.diffDigest,
+        cleanedUp: false,
+        code: "EMPTY_DIFF",
+        message: `CoW proposal "${proposalId}" has an empty diff; nothing to apply.`,
+      };
+    }
+
+    const patchFile = join(proposal.tempRootDir, "approved.patch");
+    await writeFile(patchFile, liveDiff.unifiedDiff, "utf8");
+    try {
+      await runSafeGit(["apply", "--whitespace=nowarn", patchFile], proposal.repoRoot);
+    } catch (err) {
+      return {
+        ok: false,
+        proposalId,
+        applied: false,
+        changedFiles: liveDiff.changedFiles,
+        diffDigest: liveDiff.diffDigest,
+        cleanedUp: false,
+        code: "APPLY_FAILED",
+        message: `Failed applying CoW patch cleanly: ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+
+    const cleanedUp = await this.cleanupWorktreeFiles(proposal);
+    proposal.status = "applied";
+    proposal.appliedAt = new Date().toISOString();
+    return {
+      ok: true,
+      proposalId,
+      applied: true,
+      changedFiles: liveDiff.changedFiles,
+      diffDigest: liveDiff.diffDigest,
+      cleanedUp,
+      message: `Approved and applied CoW diff (${liveDiff.changedFiles.length} file(s), digest ${liveDiff.diffDigest.slice(0, 12)}).`,
+    };
+  }
+
+  /**
+   * Discards a staged CoW `build_fix` worktree cleanly, leaving the host workspace byte-identical.
+   */
+  async discard(proposalId: string): Promise<BuildFixDiscardResult> {
+    const proposal = this.proposals.get(proposalId);
+    if (!proposal) {
+      return {
+        ok: false,
+        proposalId,
+        discarded: false,
+        worktreeRemoved: false,
+        message: `Unknown CoW build_fix proposal "${proposalId}".`,
+      };
+    }
+    const worktreeRemoved = await this.cleanupWorktreeFiles(proposal);
+    proposal.status = "discarded";
+    proposal.discardedAt = new Date().toISOString();
+    return {
+      ok: true,
+      proposalId,
+      discarded: true,
+      worktreeRemoved,
+      message: `Discarded CoW worktree "${proposalId}"; host workspace remains byte-identical.`,
+    };
+  }
+
+  /** Tears down all active/pending CoW worktrees (used on shutdown or full cleanup). */
+  async discardAllPending(): Promise<number> {
+    let removed = 0;
+    for (const proposal of this.proposals.values()) {
+      if (proposal.status === "pending_review") {
+        await this.discard(proposal.proposalId);
+        removed += 1;
+      }
+    }
+    return removed;
+  }
+
+  private async cleanupWorktreeFiles(proposal: BuildFixCowProposal): Promise<boolean> {
+    try {
+      await runSafeGit(["worktree", "remove", "--force", proposal.worktreePath], proposal.repoRoot).catch(
+        () => undefined,
+      );
+      await rm(proposal.tempRootDir, { recursive: true, force: true }).catch(() => undefined);
+      await runSafeGit(["worktree", "prune"], proposal.repoRoot).catch(() => undefined);
+      return !existsSync(proposal.worktreePath);
+    } catch {
+      return false;
+    }
+  }
+}

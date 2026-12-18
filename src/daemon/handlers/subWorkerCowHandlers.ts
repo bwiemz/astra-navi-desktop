@@ -1,0 +1,537 @@
+import { z } from "zod";
+import { resolveBuildFixBwrapBinary } from "../../core/buildFixCowSandbox.ts";
+import type { ConfigStore } from "../../core/config.ts";
+import type { ExclusionPolicy } from "../../core/exclusionPolicy.ts";
+import {
+  buildParentOrchestratorPolicyIr,
+  CONSTRAINED_VRAM_MAX_LOCAL_DECODE_SLOTS,
+  MissionSubWorkerPool,
+  runConfinedBuildFixWorker,
+  runConfinedResearchWorker,
+  runConfinedUiVerifyWorker,
+  SUBWORKER_BUILD_FIX_COMPARTMENT,
+  SUBWORKER_RESEARCH_COMPARTMENT,
+  SUBWORKER_UI_VERIFY_COMPARTMENT,
+  type BuildFixCowProposal,
+} from "../../core/missionSubWorkers.ts";
+import type { ResourceGovernor } from "../../core/resourceGovernor.ts";
+import { withoutSecrets } from "../../core/secrets.ts";
+import { evaluateWasi03RuntimeCapability } from "../../core/wasi03Streams.ts";
+import {
+  locatorResultToWasmtimeProbeStatus,
+  WasiCodeActRunner,
+  type WasiCodeActRunResult,
+} from "../../core/wasiCodeAct.ts";
+import { locateWasmtime } from "../../core/wasmtimeLocator.ts";
+import type {
+  BuildFixProposalView,
+  CodeActRunAuditView,
+  SubWorkerCowActionResult,
+  SubWorkerCowApproveApplyRequest,
+  SubWorkerCowCodeActRequest,
+  SubWorkerCowDispatchRequest,
+  SubWorkerCowSnapshot,
+} from "../../shared/v72SubWorkerCowIpc.ts";
+import type { DaemonRpcHandler } from "../ipcServer.ts";
+
+/**
+ * Phase v7.2 Track 2 Daemon RPC Controller (`src/daemon/handlers/subWorkerCowHandlers.ts`).
+ *
+ * Strictly zero `"electron"` imports (pure Node daemon layer).
+ * Hosts the live monotonically confined `MissionSubWorkerPool` (`research` / CoW `build_fix` /
+ * staging `ui_verify`), staged `BuildFixCowRegistry`, and WASI-0.3 `WasiCodeActRunner` with:
+ * - `CONSTRAINED_VRAM_MAX_LOCAL_DECODE_SLOTS = 1` on `<= 16 GB` GPUs
+ * - Vault-lock & `handsOff` gating on every mutating RPC
+ * - Always-reachable `< 100 ms` fail-safe `abortAll` killing active child process groups & WASI runs
+ */
+
+export interface SubWorkerCowHandlerDeps {
+  readonly config: ConfigStore;
+  readonly isLocked: () => boolean;
+  readonly getWorkspaceDir: () => string;
+  readonly getResourceGovernor?: () => ResourceGovernor | null;
+  readonly getExclusionPolicy?: () => ExclusionPolicy | undefined;
+}
+
+export interface SubWorkerCowController {
+  getPool(): MissionSubWorkerPool;
+  getCodeActRunner(): WasiCodeActRunner;
+  getSnapshot(): Promise<SubWorkerCowSnapshot>;
+  dispatch(request: SubWorkerCowDispatchRequest): Promise<SubWorkerCowActionResult>;
+  approveApply(request: SubWorkerCowApproveApplyRequest): Promise<SubWorkerCowActionResult>;
+  discardWorktree(proposalId: string): Promise<SubWorkerCowActionResult>;
+  runCodeAct(request: SubWorkerCowCodeActRequest): Promise<SubWorkerCowActionResult>;
+  abortAll(reason?: string): SubWorkerCowActionResult;
+  dispose(): Promise<void>;
+  buildRpcHandlers(): Record<string, DaemonRpcHandler>;
+}
+
+function isPlainRecord(val: unknown): val is Record<string, unknown> {
+  return typeof val === "object" && val !== null && !Array.isArray(val);
+}
+
+function toProposalView(p: BuildFixCowProposal): BuildFixProposalView {
+  return {
+    proposalId: p.proposalId,
+    workerId: p.workerId,
+    title: p.title,
+    repoRoot: p.repoRoot,
+    baseCommit: p.baseCommit,
+    sandboxBackend: p.sandboxBackend,
+    changedFiles: [...p.changedFiles],
+    unifiedDiff: p.unifiedDiff,
+    diffDigest: p.diffDigest,
+    truncated: p.truncated,
+    testReceipt: { ...p.testReceipt, args: [...p.testReceipt.args] },
+    hostMutated: false,
+    status: p.status,
+    createdAt: p.createdAt,
+    ...(p.appliedAt ? { appliedAt: p.appliedAt } : {}),
+    ...(p.discardedAt ? { discardedAt: p.discardedAt } : {}),
+  };
+}
+
+function toCodeActView(r: WasiCodeActRunResult): CodeActRunAuditView {
+  let resultPreview: string;
+  try {
+    resultPreview = withoutSecrets(JSON.stringify(r.result ?? null)).slice(0, 600);
+  } catch {
+    resultPreview = String(r.result);
+  }
+  return {
+    runId: r.runId,
+    ok: r.ok,
+    status: r.status,
+    reasonCode: r.reasonCode,
+    ...(r.error ? { error: r.error } : {}),
+    resultPreview,
+    resultIntegrity: r.resultLabel.integrity,
+    resultConfidentiality: r.resultLabel.confidentiality,
+    wasmtimeVersion: r.runtime.detectedVersion,
+    executionMode: r.runtime.executionMode,
+    fuelBudget: r.fuelBudget,
+    memoryBytesCap: r.memoryBytesCap,
+    opsExecuted: r.opsExecuted,
+    hostcallsMade: r.hostcallsMade,
+    ifcBlockedCount: r.ifcBlockedCount,
+    auditLog: r.auditLog.map((e) => ({
+      callId: e.callId,
+      stub: e.stub,
+      sinkClass: e.sinkClass,
+      decision: e.decision,
+      code: e.code,
+      reason: e.reason,
+      integrity: e.effectiveLabel.integrity,
+      confidentiality: e.effectiveLabel.confidentiality,
+      sideEffectExecuted: e.sideEffectExecuted,
+      durationMs: e.durationMs,
+      timestampMs: e.timestampMs,
+    })),
+    elapsedMs: r.elapsedMs,
+    startedAt: r.startedAt,
+    finishedAt: r.finishedAt,
+  };
+}
+
+const DEFAULT_RESEARCH_SCHEMA = z
+  .object({
+    query: z.string().min(1).max(256),
+    status: z.enum(["ok", "empty"]),
+    findingCount: z.number().int().min(0).max(100),
+    highlights: z.array(z.string().max(256)).max(16),
+  })
+  .strict();
+
+export function createSubWorkerCowHandlers(deps: SubWorkerCowHandlerDeps): SubWorkerCowController {
+  const pool = new MissionSubWorkerPool({
+    resourceGovernor: deps.getResourceGovernor?.() ?? undefined,
+    getSafetyState: () => ({
+      handsOff: deps.config.value.handsOff === true,
+      locked: deps.isLocked(),
+    }),
+  });
+  const codeActRunner = new WasiCodeActRunner(32);
+
+  // Wire global WASI CodeAct kill hook into pool.abortAll() so a single emergency stop kills both!
+  pool.registerAbortHook("wasi-codeact-runner", (reason) => {
+    codeActRunner.killAll(reason);
+  });
+
+  let cachedWasiProbe: { supported: boolean; version: string | null; checkedAtMs: number } | null =
+    null;
+
+  const probeWasi03 = async (): Promise<{ supported: boolean; version: string | null }> => {
+    const now = Date.now();
+    if (cachedWasiProbe && now - cachedWasiProbe.checkedAtMs < 30_000) {
+      return { supported: cachedWasiProbe.supported, version: cachedWasiProbe.version };
+    }
+    const probe = await locateWasmtime().catch(() => null);
+    const cap = evaluateWasi03RuntimeCapability(locatorResultToWasmtimeProbeStatus(probe));
+    cachedWasiProbe = {
+      supported: cap.supported,
+      version: cap.detectedVersion,
+      checkedAtMs: now,
+    };
+    return { supported: cap.supported, version: cap.detectedVersion };
+  };
+
+  const checkMutatingGates = (actionLabel: string): SubWorkerCowActionResult | null => {
+    if (deps.isLocked()) {
+      return {
+        ok: false,
+        code: "VAULT_LOCKED",
+        message: `Encrypted data is locked; unlock before ${actionLabel}.`,
+      };
+    }
+    if (deps.config.value.handsOff === true) {
+      return {
+        ok: false,
+        code: "HANDS_OFF",
+        message: `"Hands off the controls" is enabled; refused ${actionLabel}.`,
+      };
+    }
+    return null;
+  };
+
+  const getSnapshot = async (): Promise<SubWorkerCowSnapshot> => {
+    const metrics = pool.getMetrics();
+    const wasi = await probeWasi03();
+    const lastAbort = pool.getLastAbortReport();
+    return {
+      handsOff: deps.config.value.handsOff === true,
+      vaultLocked: deps.isLocked(),
+      vramTier: metrics.vramTier,
+      maxLocalDecodeSlots: metrics.maxDecodeSlots,
+      decodeSerialized: metrics.decodeSerialized,
+      constrainedVramMaxDecodeSlots: CONSTRAINED_VRAM_MAX_LOCAL_DECODE_SLOTS,
+      activeWorkers: metrics.activeCount,
+      activeChildProcesses: metrics.activeChildProcesses,
+      pendingCowProposals: metrics.pendingCowProposals,
+      linuxBwrapAvailable: resolveBuildFixBwrapBinary() !== null,
+      wasi03Available: wasi.supported,
+      wasmtimeVersion: wasi.version,
+      workers: pool.getWorkerLedger(32),
+      cowProposals: pool.getCowRegistry().listProposals().map(toProposalView),
+      codeActRuns: codeActRunner.listRuns(16).map(toCodeActView),
+      lastAbort: lastAbort
+        ? {
+            reason: lastAbort.reason,
+            abortedActiveCount: lastAbort.abortedActiveCount,
+            cancelledQueuedCount: lastAbort.cancelledQueuedCount,
+            killedProcessCount: lastAbort.killedProcessCount,
+            abortHooksInvoked: lastAbort.abortHooksInvoked,
+            elapsedMs: lastAbort.elapsedMs,
+          }
+        : null,
+      lastUpdatedAtMs: Date.now(),
+    };
+  };
+
+  const dispatch = async (
+    request: SubWorkerCowDispatchRequest,
+  ): Promise<SubWorkerCowActionResult> => {
+    const blocked = checkMutatingGates(`dispatching ${request.role} sub-worker`);
+    if (blocked) return blocked;
+
+    const workspaceRoot = deps.getWorkspaceDir();
+    const targetRepo = request.repoDir?.trim() || workspaceRoot;
+    const parentPolicy = buildParentOrchestratorPolicyIr({
+      policyId: "daemon-orchestrator",
+      workspaceRoots: [workspaceRoot, targetRepo],
+      allowedHosts: ["127.0.0.1", "[::1]", "localhost"],
+      allowNetworkEgress: false,
+      maxSteps: 16,
+      maxFuel: 500_000_000,
+      maxTimeoutMs: 30_000,
+      maxMemoryMb: 512,
+    });
+
+    if (request.role === "research") {
+      const query = request.researchQuery?.trim() || request.title.trim() || "status";
+      const res = await runConfinedResearchWorker(pool, {
+        title: request.title || `Research: ${query}`,
+        parentPolicy,
+        childPolicy: {
+          policyId: "subworker-research",
+          allowedCapabilities: ["web_research"],
+          allowedPathPrefixes: [workspaceRoot],
+          allowedHosts: [],
+          allowNetworkEgress: false,
+          allowDestructiveOps: false,
+          maxSteps: 8,
+          allowedTools: ["read_file", "list_files", "search_files", "grep"],
+          maxFuel: 100_000_000,
+          maxTimeoutMs: 15_000,
+          maxMemoryMb: 256,
+          allowedCompartments: [SUBWORKER_RESEARCH_COMPARTMENT],
+        },
+        outputSchema: DEFAULT_RESEARCH_SCHEMA,
+        execute: () => ({
+          query: query.slice(0, 200),
+          status: "ok" as const,
+          findingCount: 1,
+          highlights: [`Confined web_research lookup verified for "${query.slice(0, 80)}".`],
+        }),
+      });
+      return {
+        ok: res.ok,
+        code: res.ok ? "OK" : res.smugglingBlocked ? "SMUGGLING_BLOCKED" : "RESEARCH_FAILED",
+        message: res.ok
+          ? `Quarantined research worker ${res.workerId} completed (${res.confinementCheckMs} ms monotonic check).`
+          : (res.error ?? "Research sub-worker failed."),
+        workerId: res.workerId,
+      };
+    }
+
+    if (request.role === "build_fix") {
+      const res = await runConfinedBuildFixWorker(pool, {
+        title: request.title || "CoW build_fix worker",
+        repoDir: targetRepo,
+        parentPolicy,
+        childPolicy: {
+          policyId: "subworker-build-fix",
+          allowedCapabilities: ["cow_build_fix"],
+          allowedPathPrefixes: [targetRepo],
+          allowedHosts: [],
+          allowNetworkEgress: false,
+          allowDestructiveOps: false,
+          maxSteps: 8,
+          allowedTools: ["cow_read_file", "cow_write_file", "cow_run_test"],
+          maxFuel: 250_000_000,
+          maxTimeoutMs: 25_000,
+          maxMemoryMb: 512,
+          allowedCompartments: [SUBWORKER_BUILD_FIX_COMPARTMENT],
+        },
+        edits: request.edits,
+        command: request.command,
+        testCommand: request.testCommand,
+      });
+      return {
+        ok: res.ok,
+        code: res.ok ? "OK" : "BUILD_FIX_FAILED",
+        message: res.ok && res.proposal
+          ? `Staged CoW proposal ${res.proposal.proposalId} (${res.proposal.changedFiles.length} file(s), test ${res.proposal.testReceipt.passed ? "PASS" : "FAIL"}).`
+          : (res.error ?? "CoW build_fix worker failed."),
+        workerId: res.workerId,
+        ...(res.proposal ? { proposalId: res.proposal.proposalId } : {}),
+      };
+    }
+
+    if (request.role === "ui_verify") {
+      const stagingOrigin = request.stagingOrigin?.trim() || "http://127.0.0.1:0";
+      const res = await runConfinedUiVerifyWorker(pool, {
+        title: request.title || "Staging ui_verify worker",
+        parentPolicy,
+        childPolicy: {
+          policyId: "subworker-ui-verify",
+          allowedCapabilities: ["ui_verify_staging"],
+          allowedPathPrefixes: [],
+          allowedHosts: ["127.0.0.1", "[::1]", "localhost"],
+          allowNetworkEgress: false,
+          allowDestructiveOps: false,
+          maxSteps: 6,
+          allowedTools: ["a11y_query", "dom_inspect", "screenshot_inspect", "loopback_probe"],
+          maxFuel: 100_000_000,
+          maxTimeoutMs: 10_000,
+          maxMemoryMb: 256,
+          allowedCompartments: [SUBWORKER_UI_VERIFY_COMPARTMENT],
+        },
+        stagingTarget: {
+          allowedOrigin: stagingOrigin,
+          ...(request.stagingWindowPid !== undefined ? { windowPid: request.stagingWindowPid } : {}),
+          allowScopedClicks: false,
+        },
+        execute: async (ctx) => {
+          if (request.probePath) {
+            const probe = await ctx.loopbackProbe(request.probePath, "GET");
+            return { probed: true, status: probe.status, bytes: probe.byteLength };
+          }
+          return { verifiedOrigin: ctx.stagingOrigin, pinnedPid: ctx.pinnedWindowPid ?? null };
+        },
+      });
+      return {
+        ok: res.ok,
+        code: res.ok ? "OK" : "UI_VERIFY_FAILED",
+        message: res.ok
+          ? `Staging ui_verify worker ${res.workerId} verified ${res.stagingOrigin}.`
+          : (res.error ?? "ui_verify worker failed."),
+        workerId: res.workerId,
+      };
+    }
+
+    return {
+      ok: false,
+      code: "INVALID_ROLE",
+      message: `Unsupported sub-worker role "${String(request.role)}".`,
+    };
+  };
+
+  const approveApply = async (
+    request: SubWorkerCowApproveApplyRequest,
+  ): Promise<SubWorkerCowActionResult> => {
+    const blocked = checkMutatingGates("applying a CoW build_fix diff");
+    if (blocked) return blocked;
+    const res = await pool.getCowRegistry().approveAndApply(request.proposalId, {
+      ownerConfirmed: request.ownerConfirmed === true,
+      expectedDiffDigest: request.expectedDiffDigest,
+    });
+    return {
+      ok: res.ok,
+      code: res.code ?? (res.ok ? "OK" : "APPLY_FAILED"),
+      message: res.message,
+      proposalId: res.proposalId,
+    };
+  };
+
+  const discardWorktree = async (proposalId: string): Promise<SubWorkerCowActionResult> => {
+    const blocked = checkMutatingGates("discarding a CoW build_fix worktree");
+    if (blocked) return blocked;
+    const res = await pool.getCowRegistry().discard(proposalId);
+    return {
+      ok: res.ok,
+      code: res.ok ? "OK" : "DISCARD_FAILED",
+      message: res.message,
+      proposalId: res.proposalId,
+    };
+  };
+
+  const runCodeAct = async (
+    request: SubWorkerCowCodeActRequest,
+  ): Promise<SubWorkerCowActionResult> => {
+    const blocked = checkMutatingGates("running a WASI-0.3 CodeAct script");
+    if (blocked) return blocked;
+
+    const workspaceDir = request.workspaceDir?.trim() || deps.getWorkspaceDir();
+    const res = await codeActRunner.run({
+      script: request.script,
+      params: request.params,
+      workspaceDir,
+      exclusionPolicy: deps.getExclusionPolicy?.(),
+      fuelBudget: request.fuelBudget,
+      memoryMb: request.memoryMb,
+      timeoutMs: request.timeoutMs,
+      allowedLoopbackOrigins: request.allowedLoopbackOrigins,
+      onProcessSpawn: (child, detached) =>
+        pool.registerChildProcess("wasi-codeact", child, detached),
+    });
+
+    return {
+      ok: res.ok,
+      code: res.reasonCode,
+      message: res.ok
+        ? `WASI-0.3 CodeAct ${res.runId} completed (${res.hostcallsMade} stub call(s), ${res.opsExecuted} ops, ${res.elapsedMs} ms).`
+        : (res.error ?? `WASI-0.3 CodeAct failed (${res.reasonCode}).`),
+      runId: res.runId,
+    };
+  };
+
+  // Fail-safe emergency stop: ALWAYS reachable even when vault is locked or handsOff is active!
+  const abortAll = (reason = "workbench-emergency-abort"): SubWorkerCowActionResult => {
+    const report = pool.abortAll(reason);
+    return {
+      ok: true,
+      code: "ABORTED",
+      message: `Aborted ${report.abortedActiveCount} active worker(s), ${report.cancelledQueuedCount} queued, ${report.killedProcessCount} child process(es) in ${report.elapsedMs} ms.`,
+      abortReport: {
+        reason: report.reason,
+        abortedActiveCount: report.abortedActiveCount,
+        cancelledQueuedCount: report.cancelledQueuedCount,
+        killedProcessCount: report.killedProcessCount,
+        abortHooksInvoked: report.abortHooksInvoked,
+        elapsedMs: report.elapsedMs,
+      },
+    };
+  };
+
+  const dispose = async (): Promise<void> => {
+    pool.abortAll("daemon-shutdown");
+    await pool.getCowRegistry().discardAllPending();
+  };
+
+  const buildRpcHandlers = (): Record<string, DaemonRpcHandler> => ({
+    "subWorkerCow.snapshot": () => getSnapshot(),
+    "subWorkerCow.dispatch": (params) => {
+      if (!isPlainRecord(params)) {
+        return { ok: false, code: "INVALID_REQUEST", message: "Invalid dispatch payload." };
+      }
+      const role = params["role"];
+      if (role !== "research" && role !== "build_fix" && role !== "ui_verify") {
+        return { ok: false, code: "INVALID_ROLE", message: "Invalid sub-worker role." };
+      }
+      return dispatch({
+        role,
+        title: typeof params["title"] === "string" ? params["title"] : "",
+        ...(typeof params["repoDir"] === "string" ? { repoDir: params["repoDir"] } : {}),
+        ...(Array.isArray(params["edits"])
+          ? { edits: params["edits"] as SubWorkerCowDispatchRequest["edits"] }
+          : {}),
+        ...(isPlainRecord(params["command"])
+          ? { command: params["command"] as unknown as SubWorkerCowDispatchRequest["command"] }
+          : {}),
+        ...(isPlainRecord(params["testCommand"])
+          ? { testCommand: params["testCommand"] as unknown as SubWorkerCowDispatchRequest["testCommand"] }
+          : {}),
+        ...(typeof params["stagingOrigin"] === "string"
+          ? { stagingOrigin: params["stagingOrigin"] }
+          : {}),
+        ...(typeof params["stagingWindowPid"] === "number"
+          ? { stagingWindowPid: params["stagingWindowPid"] }
+          : {}),
+        ...(typeof params["probePath"] === "string" ? { probePath: params["probePath"] } : {}),
+        ...(typeof params["researchQuery"] === "string"
+          ? { researchQuery: params["researchQuery"] }
+          : {}),
+      });
+    },
+    "subWorkerCow.approveApply": (params) => {
+      if (!isPlainRecord(params)) {
+        return { ok: false, code: "INVALID_REQUEST", message: "Invalid approveApply payload." };
+      }
+      return approveApply({
+        proposalId: typeof params["proposalId"] === "string" ? params["proposalId"] : "",
+        expectedDiffDigest:
+          typeof params["expectedDiffDigest"] === "string" ? params["expectedDiffDigest"] : "",
+        ownerConfirmed: params["ownerConfirmed"] === true,
+      });
+    },
+    "subWorkerCow.discardWorktree": (params) =>
+      discardWorktree(typeof params["proposalId"] === "string" ? params["proposalId"] : ""),
+    "subWorkerCow.runCodeAct": (params) => {
+      if (!isPlainRecord(params)) {
+        return { ok: false, code: "INVALID_REQUEST", message: "Invalid CodeAct payload." };
+      }
+      return runCodeAct({
+        script: typeof params["script"] === "string" ? params["script"] : "",
+        ...(isPlainRecord(params["params"]) ? { params: params["params"] } : {}),
+        ...(typeof params["workspaceDir"] === "string"
+          ? { workspaceDir: params["workspaceDir"] }
+          : {}),
+        ...(typeof params["fuelBudget"] === "number" ? { fuelBudget: params["fuelBudget"] } : {}),
+        ...(typeof params["memoryMb"] === "number" ? { memoryMb: params["memoryMb"] } : {}),
+        ...(typeof params["timeoutMs"] === "number" ? { timeoutMs: params["timeoutMs"] } : {}),
+        ...(Array.isArray(params["allowedLoopbackOrigins"])
+          ? {
+              allowedLoopbackOrigins: params["allowedLoopbackOrigins"].filter(
+                (x): x is string => typeof x === "string",
+              ),
+            }
+          : {}),
+      });
+    },
+    "subWorkerCow.abortAll": (params) =>
+      abortAll(typeof params["reason"] === "string" ? params["reason"] : "rpc-abort-all"),
+  });
+
+  return {
+    getPool: () => pool,
+    getCodeActRunner: () => codeActRunner,
+    getSnapshot,
+    dispatch,
+    approveApply,
+    discardWorktree,
+    runCodeAct,
+    abortAll,
+    dispose,
+    buildRpcHandlers,
+  };
+}

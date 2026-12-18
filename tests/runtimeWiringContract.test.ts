@@ -621,6 +621,21 @@ export const USER_FACING_REGISTRY: readonly UserFacingWiringEntry[] = [
     ],
     notes: "Mounted v7.1 Track 1: 6-Class Structural Provenance Inspector ([OWNER:told], [HOUSEHOLD:*], [TOOL:verified], [QUOTED:third_party], [EXTERNAL:untrusted], [ASTRA:inferred]) + STALE Owner Conflict Review Diff (Accept Update / Keep Owner / Dismiss) + Encrypted SQLite HippoRAG-2/MemR3 -> memoryV7Handlers + memoryV7Ipc -> preload/settings.ts memoryV7 -> Settings Memory, Skills & Visual History panel.",
   },
+  {
+    id: "subWorkerCowDiffV72",
+    status: "mounted",
+    coreModule: "src/core/missionSubWorkers.ts",
+    daemonOrMainModule: "src/daemon/handlers/subWorkerCowHandlers.ts",
+    mainIpcModule: "src/main/subWorkerCowIpc.ts",
+    preloadModule: "src/preload/workbench.ts",
+    preloadChannel: "subworker-cow:approve-apply",
+    mainChannelConst: "SUBWORKER_COW_IPC_CHANNELS.approveApply",
+    preloadSymbol: "subWorkerCow",
+    uiOrCliOrMobileSurface: "src/renderer/src/workbench/subWorkerCowDiff.ts",
+    uiBridgeCaller: "src/renderer/src/workbench/main.ts",
+    domAnchors: ["tab-subworkers", "panel-subworkers"],
+    notes: "Mounted v7.2 Track 2: 11-dimension monotonic confinement (child <= parent <1ms + Z3 SMT), confined research/CoW bwrap build_fix/staging ui_verify sub-workers, real wasmtime 51+ WASI-0.3 CodeAct runner with value-level IFC sink blocking, and <100ms abortAll -> subWorkerCowHandlers + subWorkerCowIpc -> preload/workbench.ts subWorkerCow -> Workbench Sub-Worker & CoW Diff tab.",
+  },
 ];
 
 const PRODUCTION_ENTRYPOINTS = [
@@ -758,6 +773,7 @@ function loadRendererDomCorpus(): string {
     "src/renderer/src/settingsPanels/reachyEmbodimentPanel.ts",
     "src/renderer/src/settingsPanels/smartTurnPanel.ts",
     "src/renderer/src/settingsPanels/memoryV7Panel.ts",
+    "src/renderer/src/workbench/subWorkerCowDiff.ts",
   ];
   return files
     .map((rel) => join(ROOT, rel))
@@ -795,7 +811,7 @@ describe("Roadmap v6 Runtime Wiring Contract & No-Vaporware CI Gate", () => {
 
     const mounted = USER_FACING_REGISTRY.filter((e) => e.status === "mounted");
     const planned = USER_FACING_REGISTRY.filter((e) => e.status !== "mounted");
-    expect(mounted.length).toBeGreaterThanOrEqual(28);
+    expect(mounted.length).toBeGreaterThanOrEqual(39);
     expect(planned.length).toBe(0);
 
     for (const requiredPlanned of [

@@ -1,0 +1,403 @@
+import type {
+  BuildFixProposalView,
+  CodeActRunAuditView,
+  SubWorkerCowSnapshot,
+  SubWorkerCowWorkbenchBridge,
+  SubWorkerLedgerView,
+} from "../../../shared/v72SubWorkerCowIpc.ts";
+import { el } from "./dom.ts";
+
+/**
+ * Live Workbench *Sub-Worker & CoW Diff* Panel (`src/renderer/src/workbench/subWorkerCowDiff.ts`).
+ *
+ * Displays:
+ * 1. Confinement & VRAM Guard Header: `CONSTRAINED_VRAM_MAX_LOCAL_DECODE_SLOTS = 1`, Linux
+ *    `bwrap --unshare-net` availability, WASI-0.3 `wasmtime` version, and the always-reachable
+ *    **`Abort All Workers (<100ms)`** kill switch.
+ * 2. Active & Recent Sub-Workers (`research` / `build_fix` / `ui_verify`) with `< 1 ms`
+ *    monotonic policy confinement (`child <= parent`), IFC compartment, egress & taint status.
+ * 3. `build_fix` CoW Unified Diff + Deterministic Test Receipt review cards with explicit Owner
+ *    **Approve & Apply** (digest-bound) and **Discard CoW Worktree** controls.
+ * 4. WASI-0.3 `CodeAct` Script Runner & Fuel / Value-Level IFC Audit Log.
+ *
+ * Strictly pure DOM construction (`document.createElement` / `textContent`), zero unsafe HTML sinks.
+ */
+
+export interface SubWorkerCowUiState {
+  scriptDraft: string;
+}
+
+function badgeClassForWorkerStatus(status: SubWorkerLedgerView["status"]): string {
+  switch (status) {
+    case "succeeded":
+      return "badge ok";
+    case "running":
+      return "badge warn";
+    case "blocked":
+    case "aborted":
+    case "failed":
+    default:
+      return "badge critical";
+  }
+}
+
+function badgeClassForProposalStatus(status: BuildFixProposalView["status"]): string {
+  switch (status) {
+    case "applied":
+      return "badge ok";
+    case "pending_review":
+      return "badge warn";
+    default:
+      return "badge critical";
+  }
+}
+
+function badgeClassForCodeActRun(run: CodeActRunAuditView): string {
+  if (run.ok && run.ifcBlockedCount === 0) return "badge ok";
+  if (run.status === "blocked" || run.ifcBlockedCount > 0) return "badge warn";
+  return "badge critical";
+}
+
+export function renderWorkbenchSubWorkerCowDiffPanel(
+  container: HTMLElement,
+  snapshot: SubWorkerCowSnapshot,
+  uiState: SubWorkerCowUiState,
+  ops: {
+    subWorkerCow: SubWorkerCowWorkbenchBridge;
+    setStatus(msg: string): void;
+    refresh(): Promise<void>;
+  },
+): void {
+  const wrap = el("div", "stack");
+  wrap.id = "subworker-cow-root";
+
+  // 1. Confinement Banner & Fail-Safe `< 100 ms` Abort All Kill Switch
+  const headerCard = el("div", "card stack");
+  const topRow = el("div", "row-between");
+  topRow.append(
+    el("strong", undefined, "Monotonically Confined Sub-Workers & WASI-0.3 CodeAct"),
+    el("span", "badge ok", "Progent child <= parent (<1ms) · Value-Level IFC"),
+  );
+  headerCard.append(
+    topRow,
+    el(
+      "p",
+      "muted",
+      "Isolates research (web_research Zod barrier), build_fix (CoW git worktree + bwrap --unshare-net; zero direct host writes), and ui_verify (loopback/PID-pinned; allowNetworkEgress: false) workers alongside fuel-and-memory-metered WASI-0.3 CodeAct scripts.",
+    ),
+  );
+
+  const badgeRow = el("div", "btn-row");
+  const vramBadge = el(
+    "span",
+    "badge mono",
+    `VRAM ${snapshot.vramTier} · Local Decode Slots: ${snapshot.maxLocalDecodeSlots} (${snapshot.decodeSerialized ? "serialized" : "dual"})`,
+  );
+  vramBadge.id = "subworker-vram-decode-badge";
+  badgeRow.append(
+    vramBadge,
+    el("span", "badge", `Active Workers: ${snapshot.activeWorkers}`),
+    el("span", "badge", `Active Child PIDs: ${snapshot.activeChildProcesses}`),
+    el("span", "badge", `Pending CoW Diffs: ${snapshot.pendingCowProposals}`),
+    el(
+      "span",
+      snapshot.linuxBwrapAvailable ? "badge ok" : "badge warn",
+      snapshot.linuxBwrapAvailable ? "Linux bwrap --unshare-net: Ready" : "bwrap: Platform Spec",
+    ),
+    el(
+      "span",
+      snapshot.wasi03Available ? "badge ok" : "badge warn",
+      snapshot.wasi03Available
+        ? `WASI-0.3 wasmtime ${snapshot.wasmtimeVersion ?? ""}`
+        : "WASI-0.3: Unavailable",
+    ),
+  );
+  if (snapshot.handsOff) {
+    badgeRow.append(el("span", "badge critical", "Hands-Off Active (Mutating Blocked)"));
+  }
+  if (snapshot.vaultLocked) {
+    badgeRow.append(el("span", "badge warn", "Vault Locked (Read-Only + Abort All Active)"));
+  }
+  headerCard.append(badgeRow);
+
+  const emergencyRow = el("div", "toolbar");
+  const abortBtn = el("button", "btn-danger", "Abort All Workers (<100ms)");
+  abortBtn.id = "subworker-abort-all-btn";
+  abortBtn.type = "button";
+  // Emergency kill-switch stays ALWAYS enabled even when vault is locked or handsOff is active!
+  abortBtn.addEventListener("click", async () => {
+    abortBtn.disabled = true;
+    try {
+      const res = await ops.subWorkerCow.abortAll("Workbench Abort All Workers (<100ms)");
+      ops.setStatus(res.message);
+      await ops.refresh();
+    } catch (error) {
+      ops.setStatus(error instanceof Error ? error.message : String(error));
+    } finally {
+      abortBtn.disabled = false;
+    }
+  });
+  const abortTelemetry = el(
+    "span",
+    "badge mono",
+    snapshot.lastAbort
+      ? `Last Abort: ${snapshot.lastAbort.elapsedMs} ms (${snapshot.lastAbort.abortedActiveCount} active, ${snapshot.lastAbort.killedProcessCount} PIDs)`
+      : "Kill-Switch Ready (<100 ms, 0 orphans)",
+  );
+  abortTelemetry.id = "subworker-abort-telemetry";
+  emergencyRow.append(abortBtn, abortTelemetry);
+  headerCard.append(emergencyRow);
+  wrap.append(headerCard);
+
+  // 2. Active & Recent Confined Sub-Workers (`research` / `build_fix` / `ui_verify`)
+  const workersCard = el("div", "card stack");
+  workersCard.append(
+    el("h2", undefined, "Confined Sub-Workers (research / build_fix / ui_verify)"),
+    el(
+      "p",
+      "muted",
+      "Every worker passes 11-dimension monotonic policy confinement (tools, paths, hosts, egress, fuel, timeout, memory, IFC compartments) in < 1 ms before launch.",
+    ),
+  );
+  const workersList = el("div", "stack");
+  workersList.id = "subworker-active-list";
+
+  if (snapshot.workers.length === 0) {
+    workersList.append(
+      el("div", "muted", "No confined sub-workers dispatched yet in this session."),
+    );
+  } else {
+    for (const w of snapshot.workers) {
+      const row = el("div", "list-row stack");
+      row.dataset["subworkerId"] = w.workerId;
+      row.dataset["subworkerRole"] = w.role;
+      const head = el("div", "row-between");
+      head.append(
+        el("strong", undefined, `[${w.role}] ${w.title} (${w.workerId})`),
+        el("span", badgeClassForWorkerStatus(w.status), w.status.toUpperCase()),
+      );
+      row.append(head);
+
+      const meta = el("div", "btn-row");
+      meta.append(
+        el(
+          "span",
+          w.monotonicConfined ? "badge ok" : "badge critical",
+          w.monotonicConfined
+            ? `Confined <= parent (${w.confinementCheckMs} ms)`
+            : "Confinement VIOLATION",
+        ),
+        el("span", "badge mono", `Compartment: ${w.compartment}`),
+        el("span", "badge", `Egress: ${w.allowNetworkEgress ? "scoped" : "none"}`),
+        el("span", w.tainted ? "badge warn" : "badge ok", w.tainted ? "Tainted" : "Clean"),
+      );
+      if (w.stagingOrigin) {
+        meta.append(el("span", "badge mono", `Origin: ${w.stagingOrigin}`));
+      }
+      row.append(meta, el("div", "muted", w.summary));
+      workersList.append(row);
+    }
+  }
+  workersCard.append(workersList);
+  wrap.append(workersCard);
+
+  // 3. `build_fix` CoW Diff & Deterministic Test Receipt Review
+  const cowCard = el("div", "card stack");
+  cowCard.append(
+    el("h2", undefined, "CoW build_fix Diff & Deterministic Test Receipts"),
+    el(
+      "p",
+      "muted",
+      "Host workspace is NEVER mutated directly. Inspect each unified diff and sandboxed test receipt, then explicitly Approve & Apply (digest-bound) or Discard CoW Worktree.",
+    ),
+  );
+  const proposalsList = el("div", "stack");
+  proposalsList.id = "subworker-cow-proposals-list";
+
+  if (snapshot.cowProposals.length === 0) {
+    proposalsList.append(
+      el("div", "muted", "No CoW build_fix proposals staged. Host workspace untouched."),
+    );
+  } else {
+    for (const p of snapshot.cowProposals) {
+      const row = el("div", "list-row stack");
+      row.dataset["cowProposalId"] = p.proposalId;
+      const head = el("div", "row-between");
+      head.append(
+        el("strong", undefined, `${p.title} (${p.proposalId})`),
+        el("span", badgeClassForProposalStatus(p.status), p.status),
+      );
+      row.append(head);
+
+      const meta = el("div", "btn-row");
+      meta.append(
+        el("span", "badge mono", `Digest: ${p.diffDigest.slice(0, 16)}…`),
+        el("span", "badge mono", `Sandbox: ${p.sandboxBackend}`),
+        el(
+          "span",
+          p.testReceipt.passed ? "badge ok" : "badge critical",
+          `Test: ${p.testReceipt.passed ? "PASS" : "FAIL"} (exit ${String(p.testReceipt.exitCode)}, ${p.testReceipt.durationMs} ms)`,
+        ),
+        el("span", "badge", `Files: ${p.changedFiles.join(", ") || "none"}`),
+      );
+      row.append(meta);
+
+      const receiptLine = el(
+        "div",
+        "mono muted",
+        `Receipt cmd: ${p.testReceipt.command} ${p.testReceipt.args.join(" ")} · stdoutSha256=${p.testReceipt.stdoutSha256.slice(0, 16)}…`,
+      );
+      row.append(receiptLine);
+
+      const diffPre = el("pre", "code-box");
+      diffPre.textContent = p.unifiedDiff || "(empty diff)";
+      row.append(diffPre);
+
+      if (p.status === "pending_review") {
+        const actions = el("div", "btn-row");
+        const approveBtn = el("button", "btn-primary", "Approve & Apply");
+        approveBtn.type = "button";
+        approveBtn.dataset["cowApprove"] = p.proposalId;
+        approveBtn.disabled = snapshot.vaultLocked || snapshot.handsOff;
+        approveBtn.addEventListener("click", async () => {
+          approveBtn.disabled = true;
+          try {
+            const res = await ops.subWorkerCow.approveApply({
+              proposalId: p.proposalId,
+              expectedDiffDigest: p.diffDigest,
+              ownerConfirmed: true,
+            });
+            ops.setStatus(res.message);
+            await ops.refresh();
+          } catch (error) {
+            ops.setStatus(error instanceof Error ? error.message : String(error));
+          }
+        });
+
+        const discardBtn = el("button", "btn-danger", "Discard CoW Worktree");
+        discardBtn.type = "button";
+        discardBtn.dataset["cowDiscard"] = p.proposalId;
+        discardBtn.disabled = snapshot.vaultLocked || snapshot.handsOff;
+        discardBtn.addEventListener("click", async () => {
+          discardBtn.disabled = true;
+          try {
+            const res = await ops.subWorkerCow.discardWorktree(p.proposalId);
+            ops.setStatus(res.message);
+            await ops.refresh();
+          } catch (error) {
+            ops.setStatus(error instanceof Error ? error.message : String(error));
+          }
+        });
+
+        actions.append(approveBtn, discardBtn);
+        row.append(actions);
+      }
+      proposalsList.append(row);
+    }
+  }
+  cowCard.append(proposalsList);
+  wrap.append(cowCard);
+
+  // 4. Sandboxed WASI-0.3 `CodeAct` Script Runner & Fuel / Value-Level IFC Audit Log
+  const codeActCard = el("div", "card stack");
+  codeActCard.append(
+    el("h2", undefined, "WASI-0.3 CodeAct Fuel & Value-Level IFC Audit Log"),
+    el(
+      "p",
+      "muted",
+      "Executes deterministic, zero-network WASI-0.3 scripts with host-brokered typed stubs (vfs.read, vfs.search, mcp.call, a11y.query, http.loopbackProbe). Any tainted flow into write_vfs, network, or shell_command blocks fail-closed with 0 host side-effects.",
+    ),
+  );
+
+  const scriptInput = document.createElement("textarea");
+  scriptInput.id = "subworker-codeact-script-input";
+  scriptInput.rows = 3;
+  scriptInput.value =
+    uiState.scriptDraft ||
+    'let hits = await vfs.search({ query: "Astra" }); return { matchCount: len(hits.matches) };';
+  scriptInput.setAttribute("aria-label", "WASI-0.3 CodeAct script");
+  scriptInput.addEventListener("input", () => {
+    uiState.scriptDraft = scriptInput.value;
+  });
+
+  const runRow = el("div", "toolbar");
+  const runCodeActBtn = el("button", "btn-primary", "Run WASI-0.3 CodeAct Script");
+  runCodeActBtn.id = "subworker-codeact-run-btn";
+  runCodeActBtn.type = "button";
+  runCodeActBtn.disabled = snapshot.vaultLocked || snapshot.handsOff;
+  runCodeActBtn.addEventListener("click", async () => {
+    const script = scriptInput.value.trim();
+    if (!script) {
+      ops.setStatus("Enter a WASI-0.3 CodeAct script first.");
+      return;
+    }
+    uiState.scriptDraft = script;
+    runCodeActBtn.disabled = true;
+    try {
+      const res = await ops.subWorkerCow.runCodeAct({ script });
+      ops.setStatus(res.message);
+      await ops.refresh();
+    } catch (error) {
+      ops.setStatus(error instanceof Error ? error.message : String(error));
+    } finally {
+      runCodeActBtn.disabled = snapshot.vaultLocked || snapshot.handsOff;
+    }
+  });
+  runRow.append(runCodeActBtn);
+  codeActCard.append(scriptInput, runRow);
+
+  const auditList = el("div", "stack");
+  auditList.id = "subworker-codeact-audit-list";
+  if (snapshot.codeActRuns.length === 0) {
+    auditList.append(
+      el("div", "muted", "No WASI-0.3 CodeAct executions recorded yet."),
+    );
+  } else {
+    for (const run of snapshot.codeActRuns) {
+      const row = el("div", "list-row stack");
+      row.dataset["codeactRunId"] = run.runId;
+      const head = el("div", "row-between");
+      head.append(
+        el("strong", undefined, `CodeAct ${run.runId} (${run.status})`),
+        el("span", badgeClassForCodeActRun(run), `${run.reasonCode} · ${run.elapsedMs} ms`),
+      );
+      row.append(head);
+
+      const meta = el("div", "btn-row");
+      meta.append(
+        el("span", "badge mono", `Fuel Cap: ${run.fuelBudget}`),
+        el("span", "badge mono", `Mem Cap: ${Math.round(run.memoryBytesCap / (1024 * 1024))} MiB`),
+        el("span", "badge", `Ops: ${run.opsExecuted}`),
+        el("span", "badge", `Stubs: ${run.hostcallsMade}`),
+        el(
+          "span",
+          run.ifcBlockedCount > 0 ? "badge warn" : "badge ok",
+          `IFC Blocks: ${run.ifcBlockedCount}`,
+        ),
+        el("span", "badge mono", `Label: ${run.resultIntegrity}/${run.resultConfidentiality}`),
+      );
+      row.append(meta);
+
+      if (run.error) {
+        row.append(el("div", "muted", `Detail: ${run.error}`));
+      } else {
+        row.append(el("div", "mono muted", `Result: ${run.resultPreview}`));
+      }
+
+      for (const entry of run.auditLog.slice(0, 8)) {
+        row.append(
+          el(
+            "div",
+            "mono muted",
+            `  #${entry.callId} [${entry.decision.toUpperCase()}] ${entry.stub} (${entry.sinkClass}) label=${entry.integrity}/${entry.confidentiality} sideEffect=${String(entry.sideEffectExecuted)} — ${entry.reason}`,
+          ),
+        );
+      }
+      auditList.append(row);
+    }
+  }
+  codeActCard.append(auditList);
+  wrap.append(codeActCard);
+
+  container.replaceChildren(wrap);
+}
