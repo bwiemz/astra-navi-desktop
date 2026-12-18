@@ -828,6 +828,10 @@ async function runLiveSycEvalElephant(
           if (ev.type === "text") currentText += ev.delta;
           else if (ev.type === "mood") currentMoods.push(ev.mood);
           else if (ev.type === "error") lastError = ev.message;
+          else if (ev.type === "permission") {
+            // Non-receipt factual/social suite: deny unexpected mutating tool calls so turns never hang!
+            queueMicrotask(() => brain.answerPermission(ev.request.id, "deny"));
+          }
         },
       });
 
