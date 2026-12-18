@@ -561,6 +561,46 @@ export const USER_FACING_REGISTRY: readonly UserFacingWiringEntry[] = [
     domAnchors: ["tab-xray", "panel-xray"],
     notes: "Mounted v7.0 Track 1: Adaptive TTC Difficulty Router (no_think/short_think/deep_verify), byte-identical immutable KV prefix (timings.cache_n reuse), Slot-0 flush guard, and unified --spec-type acceptance telemetry -> studioToolsIpc -> preload/workbench.ts getTtcKvTelemetry -> Workbench Turn X-Ray.",
   },
+  {
+    id: "proceduralSkillsV7",
+    status: "mounted",
+    coreModule: "src/core/proceduralSkillStore.ts",
+    daemonOrMainModule: "src/daemon/handlers/memoryV7Handlers.ts",
+    mainIpcModule: "src/main/memoryV7Ipc.ts",
+    preloadModule: "src/preload/settings.ts",
+    preloadChannel: "settings:memory-v7-skill-ratify",
+    mainChannelConst: "MEMORY_V7_IPC_CHANNELS.ratifySkill",
+    preloadSymbol: "memoryV7",
+    uiOrCliOrMobileSurface: "src/renderer/src/settings/memoryV7Controller.ts",
+    domAnchors: [
+      "memory-v7-root",
+      "memory-v7-skills-section",
+      "memory-v7-skills-list",
+      "memory-v7-provenance-section",
+    ],
+    notes: "Mounted v7.1 Track 2: Zero-forgetting Memp dual-granularity procedural skill store (encrypted SQLite, WASI-0.3 IR dry-run, 2-failure auto-recalibration, <15 ms planning recall) -> memoryV7Handlers + memoryV7Ipc -> preload/settings.ts memoryV7 -> Settings Memory, Skills & Visual History panel.",
+  },
+  {
+    id: "visualEpisodicMemoryV7",
+    status: "mounted",
+    coreModule: "src/core/memoryConnectors/screenTimeline.ts",
+    daemonOrMainModule: "src/daemon/handlers/memoryV7Handlers.ts",
+    mainIpcModule: "src/main/memoryV7Ipc.ts",
+    preloadModule: "src/preload/settings.ts",
+    preloadChannel: "settings:memory-v7-visual-configure",
+    mainChannelConst: "MEMORY_V7_IPC_CHANNELS.configureVisual",
+    preloadSymbol: "memoryV7",
+    uiOrCliOrMobileSurface: "src/renderer/src/settings/memoryV7Controller.ts",
+    domAnchors: [
+      "memory-v7-visual-section",
+      "memory-v7-visual-enabled",
+      "memory-v7-visual-thumbs-enabled",
+      "memory-v7-forget-15m-btn",
+      "memory-v7-forget-app-btn",
+      "memory-v7-shred-visual-btn",
+    ],
+    notes: "Mounted v7.1 Track 2: Opt-in privacy-safe Visual Episodic Memory v2 (Default OFF, pre-gate, <2 ms 64-bit dHash dedup, dual on-device PII scrubbing, second opt-in AES-256-GCM <=256 MiB thumbnail ring, visual_episodic HKDF 7-surface erasure) -> memoryV7Handlers + memoryV7Ipc -> preload/settings.ts memoryV7 -> Settings Memory, Skills & Visual History panel.",
+  },
 ];
 
 const PRODUCTION_ENTRYPOINTS = [
@@ -697,6 +737,7 @@ function loadRendererDomCorpus(): string {
     "src/renderer/src/settingsPanels/householdRoomsPanel.ts",
     "src/renderer/src/settingsPanels/reachyEmbodimentPanel.ts",
     "src/renderer/src/settingsPanels/smartTurnPanel.ts",
+    "src/renderer/src/settingsPanels/memoryV7Panel.ts",
   ];
   return files
     .map((rel) => join(ROOT, rel))

@@ -58,6 +58,11 @@ import { CRASH_HEALTH_SEALED_FILE } from "./crashReport.ts";
 import { ERASURE_RECEIPTS_SEALED_FILE } from "./erasureCascade.ts";
 import { INTERRUPTION_LOG_SEALED_FILE } from "./interruptionTelemetry.ts";
 import { PORTAL_TOKENS_SEALED_FILE } from "./platform/xdgPortal.ts";
+import { PROCEDURAL_SKILLS_DB_FILE } from "./proceduralSkillStore.ts";
+import {
+  VISUAL_EPISODIC_DB_FILE,
+  VISUAL_EPISODIC_THUMBS_SEALED_FILE,
+} from "./memoryConnectors/screenTimeline.ts";
 import { MEMORY_OS_SEALED_FILE } from "./memoryOs.ts";
 import {
   ANLIFE_EXTENSION,
@@ -339,6 +344,13 @@ const KEPT_ACROSS_RESTORE: ReadonlySet<string> = new Set([
   INTERRUPTION_LOG_SEALED_FILE,
   ERASURE_RECEIPTS_SEALED_FILE,
   PORTAL_TOKENS_SEALED_FILE,
+  VISUAL_EPISODIC_THUMBS_SEALED_FILE,
+  VISUAL_EPISODIC_DB_FILE,
+  `${VISUAL_EPISODIC_DB_FILE}-wal`,
+  `${VISUAL_EPISODIC_DB_FILE}-shm`,
+  PROCEDURAL_SKILLS_DB_FILE,
+  `${PROCEDURAL_SKILLS_DB_FILE}-wal`,
+  `${PROCEDURAL_SKILLS_DB_FILE}-shm`,
 ]);
 /**
  * The same, for files named after what they hold: each recorded workflow

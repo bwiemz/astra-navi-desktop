@@ -13,9 +13,11 @@ import {
 import type { LessonsStore } from "../../core/lessons.ts";
 import type { McpHub } from "../../core/mcpClient.ts";
 import type { MemoryStore } from "../../core/memory.ts";
+import type { ScreenTimelineConnector } from "../../core/memoryConnectors/screenTimeline.ts";
 import type { MemoryOsStore } from "../../core/memoryOs.ts";
 import type { ResourceGovernor } from "../../core/resourceGovernor.ts";
 import type { ToolSequenceGuard } from "../../core/riskRules.ts";
+import type { CompiledSkillStore } from "../../core/skillCompiler.ts";
 import type { HerStore } from "../../core/store.ts";
 import type { StationContinuityHub } from "../../core/stationContinuityWs.ts";
 import type { DaemonRpcHandler } from "../ipcServer.ts";
@@ -27,6 +29,10 @@ import {
   createDreaming3PccHandlers,
   type Dreaming3PccController,
 } from "./dreaming3PccHandlers.ts";
+import {
+  createMemoryV7Handlers,
+  type MemoryV7Controller,
+} from "./memoryV7Handlers.ts";
 import {
   createProjectGraphHandlers,
   type ProjectGraphController,
@@ -65,6 +71,8 @@ export interface V5RuntimeWiringDeps {
   readonly getErasureReceiptStore?: () => ErasureReceiptStore | null;
   readonly getLessons?: () => LessonsStore | null;
   readonly getStationContinuityHub?: () => StationContinuityHub | null;
+  readonly getCompiledSkills?: () => CompiledSkillStore | null;
+  readonly getScreenTimeline?: () => ScreenTimelineConnector | null;
 }
 
 export interface V5RuntimeHandlers {
@@ -74,6 +82,7 @@ export interface V5RuntimeHandlers {
   readonly reachyMini: ReachyMiniController;
   readonly projectGraph: ProjectGraphController;
   readonly a2aFleet: A2aFleetController;
+  readonly memoryV7: MemoryV7Controller;
   buildRpcHandlers(): Record<string, DaemonRpcHandler>;
 }
 
@@ -136,6 +145,16 @@ export function createV5RuntimeHandlers(deps: V5RuntimeWiringDeps): V5RuntimeHan
     getStationContinuityHub: deps.getStationContinuityHub,
     getLeaseLedger: () => deps.getAttentionArbiter()?.getLeaseLedger() ?? null,
   });
+  const memoryV7 = createMemoryV7Handlers({
+    config: deps.config,
+    dataPath: deps.dataPath,
+    getEncryptedStore: deps.getEncryptedStore,
+    isLocked: deps.isLocked,
+    getCompiledSkills: deps.getCompiledSkills ?? (() => null),
+    getScreenTimeline: deps.getScreenTimeline ?? (() => null),
+    ...(deps.getMemoryOs ? { getMemoryOs: deps.getMemoryOs } : {}),
+    ...(deps.getErasureReceiptStore ? { getErasureReceiptStore: deps.getErasureReceiptStore } : {}),
+  });
   return {
     roomProtocols,
     worldProactivity,
@@ -143,6 +162,7 @@ export function createV5RuntimeHandlers(deps: V5RuntimeWiringDeps): V5RuntimeHan
     reachyMini,
     projectGraph,
     a2aFleet,
+    memoryV7,
     buildRpcHandlers: () => ({
       ...roomProtocols.buildRpcHandlers(),
       ...worldProactivity.buildRpcHandlers(),
@@ -150,6 +170,7 @@ export function createV5RuntimeHandlers(deps: V5RuntimeWiringDeps): V5RuntimeHan
       ...reachyMini.buildRpcHandlers(),
       ...projectGraph.buildRpcHandlers(),
       ...a2aFleet.buildRpcHandlers(),
+      ...memoryV7.buildRpcHandlers(),
     }),
   };
 }

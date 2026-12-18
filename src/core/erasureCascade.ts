@@ -44,6 +44,34 @@ import type { HerStore } from "./store.ts";
 /** Sealed erasure cascade receipt ledger inside `dataDir` (registered in `zpDataDir.ts` & `profileBackup.ts`). */
 export const ERASURE_RECEIPTS_SEALED_FILE = "erasure-receipts.enc" as const;
 
+/** Registered dedicated HKDF compartments participating in the 7-surface erasure cascade. */
+export const REGISTERED_HKDF_ERASURE_COMPARTMENTS = ["visual_episodic"] as const;
+export type RegisteredHkdfErasureCompartment = (typeof REGISTERED_HKDF_ERASURE_COMPARTMENTS)[number];
+
+export interface VisualEpisodicSurfaceReport {
+  readonly executed: boolean;
+  readonly scope: "last_minutes" | "app" | "shred_all" | "cascade";
+  readonly compartmentId: string;
+  readonly purgedRows: number;
+  readonly purgedVectors: number;
+  readonly purgedThumbnails: number;
+  readonly hkdfKeyShredded: boolean;
+  readonly vacuumed: boolean;
+  readonly residualRows: number;
+}
+
+export interface VisualEpisodicErasureSurface {
+  shredAll(): Promise<{
+    readonly purgedRows: number;
+    readonly purgedVectors: number;
+    readonly purgedThumbnails: number;
+    readonly hkdfKeyShredded: boolean;
+    readonly vacuumed: boolean;
+    readonly residualRows: number;
+  }>;
+  inspectVisualTextForAudit(): string;
+}
+
 const SHA256_RE = /^[0-9a-f]{64}$/i;
 
 export type CowSnapshotStatusKind =
@@ -154,6 +182,19 @@ export const ErasureCascadeReceiptSchema = z.object({
         residualRows: z.number().int().min(0),
       })
       .optional(),
+    visualEpisodic: z
+      .object({
+        executed: z.boolean(),
+        scope: z.enum(["last_minutes", "app", "shred_all", "cascade"]),
+        compartmentId: z.string().min(1).max(96),
+        purgedRows: z.number().int().min(0),
+        purgedVectors: z.number().int().min(0),
+        purgedThumbnails: z.number().int().min(0),
+        hkdfKeyShredded: z.boolean(),
+        vacuumed: z.boolean(),
+        residualRows: z.number().int().min(0),
+      })
+      .optional(),
   }),
   prevReceiptHash: z.string().regex(SHA256_RE).nullable(),
   receiptHash: z.string().regex(SHA256_RE),
@@ -208,6 +249,10 @@ export interface ErasureCascadeSurfaces {
   > | null;
   /** Optional LessonsStore whose project-scoped mastery records are purged alongside project erasure. */
   readonly lessonsStore?: Pick<LessonsStore, "purgeProjectMastery"> | null;
+  /** Optional Phase v7.1 Opt-In Visual Episodic Memory surface (`visual_episodic` HKDF compartment). */
+  readonly visualEpisodic?: VisualEpisodicErasureSurface | null;
+  /** Pre-computed visual episodic erasure report when invoked directly from `ScreenTimelineConnector`. */
+  readonly visualEpisodicReport?: VisualEpisodicSurfaceReport | null;
 }
 
 export interface ErasureCascadeRequest {
@@ -1017,6 +1062,23 @@ export async function executeCryptographicErasure(
     };
   }
 
+  let visualEpisodicSurface: VisualEpisodicSurfaceReport | undefined =
+    surfaces.visualEpisodicReport ?? undefined;
+  if (!visualEpisodicSurface && surfaces.visualEpisodic && compartmentId === "visual_episodic") {
+    const vRes = await surfaces.visualEpisodic.shredAll();
+    visualEpisodicSurface = {
+      executed: true,
+      scope: "cascade",
+      compartmentId: "visual_episodic",
+      purgedRows: vRes.purgedRows,
+      purgedVectors: vRes.purgedVectors,
+      purgedThumbnails: vRes.purgedThumbnails,
+      hkdfKeyShredded: vRes.hkdfKeyShredded,
+      vacuumed: vRes.vacuumed,
+      residualRows: vRes.residualRows,
+    };
+  }
+
   const prevReceiptHash = surfaces.receiptStore
     ? await surfaces.receiptStore.latestReceiptHash()
     : null;
@@ -1077,6 +1139,7 @@ export async function executeCryptographicErasure(
       ...(hostRamKvTierSurface ? { hostRamKvTier: hostRamKvTierSurface } : {}),
       ...(dreaming3AdaptersSurface ? { dreaming3Adapters: dreaming3AdaptersSurface } : {}),
       ...(projectGraphSurface ? { projectKnowledgeGraph: projectGraphSurface } : {}),
+      ...(visualEpisodicSurface ? { visualEpisodic: visualEpisodicSurface } : {}),
     },
     prevReceiptHash,
   };
@@ -1170,6 +1233,7 @@ export async function auditErasureCanaryResiduals(input: {
     ProjectKnowledgeGraphStore,
     "inspectProjectTextForAudit"
   > | null;
+  readonly visualEpisodic?: Pick<VisualEpisodicErasureSurface, "inspectVisualTextForAudit"> | null;
   readonly interruptionTelemetry?: InterruptionTelemetryStore | null;
   readonly crashHealth?: CrashHealthStore | null;
   readonly receiptStore?: ErasureReceiptStore | null;
@@ -1221,6 +1285,18 @@ export async function auditErasureCanaryResiduals(input: {
     const json = await input.projectKnowledgeGraph.inspectProjectTextForAudit();
     scanBufferForCanaries(
       "projectKnowledgeGraph",
+      "logical",
+      Buffer.from(json, "utf8"),
+      input.canaries,
+      leaks,
+    );
+  }
+
+  if (input.visualEpisodic) {
+    scannedSurfaces.push("visualEpisodic:logical");
+    const json = input.visualEpisodic.inspectVisualTextForAudit();
+    scanBufferForCanaries(
+      "visualEpisodic",
       "logical",
       Buffer.from(json, "utf8"),
       input.canaries,

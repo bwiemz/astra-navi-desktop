@@ -83,6 +83,7 @@ import {
   type WorkTargetReply,
 } from "../shared/workPresence.ts";
 import { registerAgendaIpc } from "./agendaIpc.ts";
+import { registerMemoryV7Ipc } from "./memoryV7Ipc.ts";
 import { syncContextTaintAndLineage } from "./approvalPreviewIpc.ts";
 import { boundedShutdown, relaunchCleanly } from "./codeFixRestart.ts";
 import { registerDesktopIpc } from "./desktopIpc.ts";
@@ -2333,6 +2334,19 @@ async function main(): Promise<void> {
     agenda: () => daemon?.getAgenda() ?? null,
     fromSettingsWindow: settings.fromSettingsWindow,
     settingsView: settings.settingsView,
+  });
+  registerMemoryV7Ipc({
+    config,
+    fromSettingsWindow: settings.fromSettingsWindow,
+    assertDataUnlocked: (label) => {
+      if (lockedEncryptionError || daemon?.isLocked())
+        throw new Error(lockedEncryptionError?.message || `Encrypted storage is locked; unlock before ${label}.`);
+    },
+    isLocked: () => Boolean(lockedEncryptionError || daemon?.isLocked()),
+    getEncryptedStore: () => daemon?.getEncryptedStore() ?? null,
+    getMemoryV7Controller: () => daemon?.getMemoryV7() ?? null,
+    getAttachedClient: () => attachedClient,
+    getDataDir: () => dataDir(),
   });
   const auxIpc = await registerSupplementalIpcAndKwin({
     config,

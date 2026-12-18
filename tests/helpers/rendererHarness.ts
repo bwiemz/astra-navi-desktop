@@ -1109,6 +1109,22 @@ export async function openSettingsPage(options: SettingsPageOptions = {}): Promi
       crashDumpsDir: () => join(dataDir, "..", "crash-dumps"),
       appVersion: () => "0.0.0-test",
     });
+    const { registerMemoryV7Ipc } = await import("../../src/main/memoryV7Ipc.ts");
+    registerMemoryV7Ipc({
+      config,
+      fromSettingsWindow: controller.fromSettingsWindow,
+      assertDataUnlocked: (actionLabel) => {
+        if (lockState?.locked) {
+          throw new Error(
+            lockState.reason || `Her encrypted data is locked; unlock it before ${actionLabel}.`,
+          );
+        }
+      },
+      isLocked: () => Boolean(lockState?.locked || daemon?.isLocked()),
+      getEncryptedStore: () => daemon?.getEncryptedStore() ?? null,
+      getMemoryV7Controller: () => daemon?.getMemoryV7() ?? null,
+      getDataDir: () => dataDir,
+    });
     await options.beforeLoad?.({ ...context, controller });
 
     controller.openSettings();

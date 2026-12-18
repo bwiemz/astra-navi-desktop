@@ -923,6 +923,7 @@ export function createSyncConnectorsHandlers(
         dreaming3Compartments: deps.getDreaming3Compartments?.() ?? null,
         projectKnowledgeGraph: deps.getProjectKnowledgeGraph?.() ?? null,
         lessonsStore: deps.getLessons?.() ?? null,
+        visualEpisodic: deps.getScreenTimeline() ?? null,
       },
     });
   }

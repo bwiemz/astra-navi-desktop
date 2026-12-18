@@ -461,3 +461,116 @@ export function auditOptInVoiceModelPins(
     violations,
   };
 }
+
+export interface OptInVisualMemoryPinAuditCandidate {
+  readonly key: string;
+  readonly name: string;
+  readonly repo: string;
+  readonly upstreamBaseRepo: string;
+  readonly upstreamBaseRevision: string;
+  readonly revision: string;
+  readonly spdxLicense: string;
+  readonly optInByo: boolean;
+  readonly recommended: boolean;
+  readonly onnxFile: {
+    readonly filePath: string;
+    readonly size: number;
+    readonly sha256: string;
+  } | null;
+}
+
+/**
+ * Audits Phase v7.1 opt-in visual episodic & PII ONNX helper specs:
+ * - Enforces exact 40-hex commit SHAs on both ONNX repo and upstream base repo.
+ * - Enforces strictly permissive OSI SPDX (`Apache-2.0`/`MIT`/`BSD-2-Clause`/`BSD-3-Clause`)
+ *   for default/recommended helpers.
+ * - Enforces `NVIDIA-Open-Model-License` ONLY when `optInByo === true && recommended === false`.
+ * - Enforces 64-hex SHA-256 + positive byte size on every pinned ONNX artifact.
+ */
+export function auditOptInVisualMemoryPins(
+  entries: readonly OptInVisualMemoryPinAuditCandidate[],
+): CatalogPinAuditReport {
+  const violations: CatalogPinViolation[] = [];
+  let pinnedCount = 0;
+
+  for (const entry of entries) {
+    const entryViolations: CatalogPinViolation[] = [];
+    const id = entry.key || "<unknown>";
+    const license = entry.spdxLicense.trim();
+
+    const blockedHit = BLOCKED_LICENSE_RES.find(({ re }) => re.test(license));
+    if (blockedHit) {
+      entryViolations.push({
+        presetId: id,
+        code: "blocked_license",
+        detail: `Visual helper "${id}" uses hard-blocked license "${license}" (${blockedHit.label}).`,
+      });
+    } else if (!ALLOWED_ALL_SET.has(license)) {
+      entryViolations.push({
+        presetId: id,
+        code: "disallowed_license",
+        detail: `Visual helper "${id}" license "${license}" is not in allowed SPDX list (${ALLOWED_SPDX_LICENSES.join(", ")}).`,
+      });
+    } else if (!ALLOWED_DEFAULT_SET.has(license)) {
+      if (entry.optInByo !== true || entry.recommended === true) {
+        entryViolations.push({
+          presetId: id,
+          code: "byo_license_not_opt_in",
+          detail: `Visual helper "${id}" uses non-OSI license "${license}" and MUST declare optInByo: true and recommended: false.`,
+        });
+      }
+    }
+
+    const identity = [entry.key, entry.name, entry.repo, entry.upstreamBaseRepo].join(" ");
+    for (const { label, re } of FORBIDDEN_IDENTIFIER_RES) {
+      if (re.test(identity)) {
+        entryViolations.push({
+          presetId: id,
+          code: "forbidden_identifier",
+          detail: `Visual helper "${id}" matches hard-blocked identifier "${label}".`,
+        });
+      }
+    }
+
+    if (!HEX40_RE.test(entry.revision) || /^0{40}$/.test(entry.revision)) {
+      entryViolations.push({
+        presetId: id,
+        code: "missing_or_invalid_revision_sha",
+        detail: `Visual helper "${id}" must pin a real 40-hex HF revision SHA.`,
+      });
+    }
+    if (!HEX40_RE.test(entry.upstreamBaseRevision) || /^0{40}$/.test(entry.upstreamBaseRevision)) {
+      entryViolations.push({
+        presetId: id,
+        code: "missing_or_invalid_revision_sha",
+        detail: `Visual helper "${id}" must pin a real 40-hex upstream base revision SHA.`,
+      });
+    }
+    if (entry.onnxFile !== null) {
+      if (
+        !HEX64_RE.test(entry.onnxFile.sha256) ||
+        !Number.isInteger(entry.onnxFile.size) ||
+        entry.onnxFile.size <= 0
+      ) {
+        entryViolations.push({
+          presetId: id,
+          code: "invalid_file_sha256",
+          detail: `Visual helper "${id}" ONNX file digest/size is invalid.`,
+        });
+      }
+    }
+
+    if (entryViolations.length === 0) {
+      pinnedCount += 1;
+    } else {
+      violations.push(...entryViolations);
+    }
+  }
+
+  return {
+    ok: entries.length > 0 && violations.length === 0,
+    checkedEntries: entries.length,
+    pinnedCount,
+    violations,
+  };
+}

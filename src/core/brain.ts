@@ -258,11 +258,13 @@ import { createSaveTaskTool } from "./savedTaskTools.ts";
 import { SealedDocument } from "./sealedFile.ts";
 import { CACHEABLE_SAFE_TOOLS, type SemanticCommandCache } from "./semanticCache.ts";
 import type { SemanticResolver } from "./semanticBridge.ts";
+import type { ProceduralSkillStore } from "./proceduralSkillStore.ts";
 import type { CompiledSkillStore } from "./skillCompiler.ts";
+import { recallProceduralSkillsForPlanning } from "./skillPlanningHook.ts";
 import type { SkillMdLoader } from "./skillMdLoader.ts";
 import type { SnapshotUndoManager } from "./snapshotUndo.ts";
 import { stillThinking, type StillThinking } from "./stillThinking.ts";
-import { HINTS, ToolRouter, type CompiledWorkflowRouteDescriptor } from "./toolRouter.ts";
+import { HINTS, ToolRouter } from "./toolRouter.ts";
 import {
   DEFERRED_TOOL_ACTIVATION_THRESHOLD,
   DEFERRED_TOOL_AUTO_THRESHOLD,
@@ -508,6 +510,8 @@ export interface BrainDeps {
   dryRunMode?: boolean;
   /** Compiled skill store for selective ToolRouter workflow routing (R4). */
   compiledSkills?: CompiledSkillStore;
+  /** Encrypted SQLite Memp procedural skill store for `< 15 ms` planning recall (v7.1). */
+  proceduralSkills?: ProceduralSkillStore;
   /** Workflow recorder providing ratified deterministic workflows for `workflow:*` tools. */
   workflowRecorder?: WorkflowRecorder | (() => WorkflowRecorder | undefined);
   /** Told when a saved task fails on a step, so a later step can offer to repair it. */
@@ -3790,10 +3794,10 @@ export class Brain {
       (name) => name.startsWith("skill:") || name.startsWith("workflow:"),
     );
     const rec = this.resolveWorkflowRecorder();
-    const compiledSkillDescriptors: CompiledWorkflowRouteDescriptor[] =
-      deps.compiledSkills && (wanted || hasWorkflowTools)
-        ? await deps.compiledSkills.toRouterDescriptors(deps.recall?.embedder ?? null)
-        : [];
+    const { descriptors: compiledSkillDescriptors } = await recallProceduralSkillsForPlanning({
+      query: message.text, compiledSkills: deps.compiledSkills, proceduralSkills: deps.proceduralSkills,
+      embedder: deps.recall?.embedder ?? null, includeCompiledFallback: wanted || hasWorkflowTools,
+    });
     if (rec && (wanted || hasWorkflowTools)) {
       const wfList = await rec.list();
       for (const wf of wfList) {
