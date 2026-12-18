@@ -369,6 +369,11 @@ export class ProceduralSkillStore {
     if (!createIfMissing && !existsSync(this.dbPath)) {
       return null;
     }
+    if (createIfMissing && !this.enc) {
+      throw new Error(
+        "ProceduralSkillStore requires an unlocked EncryptedStore before persisting to disk.",
+      );
+    }
     const dir = dirname(this.dbPath);
     if (!existsSync(dir)) {
       mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -768,8 +773,10 @@ export class ProceduralSkillStore {
         `Cannot ratify outside_tainted procedural skill "${item.entry.slug}".`,
       );
     }
-    if (options.ownerConfirmed === false) {
-      throw new Error(`Explicit owner ratification is required for "${item.entry.slug}".`);
+    if (options.ownerConfirmed !== true) {
+      throw new Error(
+        `Explicit owner ratification (ownerConfirmed: true) is required for "${item.entry.slug}".`,
+      );
     }
     if (item.entry.state !== "proposed") {
       throw new Error(
@@ -1141,7 +1148,20 @@ export class ProceduralSkillStore {
       db.prepare("DELETE FROM procedural_skill_digest_stats WHERE skill_row_key = ?").run(rowKey);
       db.exec("COMMIT;");
       if (Number(res.changes ?? 0) > 0) {
+        db.exec("PRAGMA secure_delete = ON;");
         db.exec("VACUUM;");
+        db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+        if (process.platform !== "win32") {
+          for (const side of [`${this.dbPath}-wal`, `${this.dbPath}-shm`]) {
+            if (existsSync(side)) {
+              try {
+                chmodSync(side, 0o600);
+              } catch {
+                // Best-effort
+              }
+            }
+          }
+        }
         return true;
       }
       return existed;

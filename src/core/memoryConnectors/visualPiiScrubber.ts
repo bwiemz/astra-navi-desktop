@@ -107,9 +107,9 @@ const BEARER_TOKEN_RE = /\b(Bearer\s+)[A-Za-z0-9._~+/=-]{16,512}\b/gi;
 // Credit card candidate: 4 groups or contiguous 13-19 digits separated by single space or dash.
 const CARD_CANDIDATE_RE = /(?<!\d)(?:\d[ -]?){13,19}(?!\d)/g;
 
-// IBAN candidate: 2 uppercase letters + 2 check digits + 11..30 alphanumerics with optional spaces/dashes.
+// IBAN candidate: 2 letters (case-insensitive) + 2 check digits + 11..30 alphanumerics with optional spaces/dashes.
 const IBAN_CANDIDATE_RE =
-  /\b[A-Z]{2}\d{2}(?:[ -]?[A-Z0-9]{4}){2,7}(?:[ -]?[A-Z0-9]{1,4})?\b/g;
+  /\b[A-Z]{2}\d{2}(?:[ -]?[A-Z0-9]{4}){2,7}(?:[ -]?[A-Z0-9]{1,4})?\b/gi;
 
 // Contextual OTP / 2FA / TOTP / verification code.
 const OTP_CONTEXT_RE =
@@ -165,30 +165,37 @@ export async function tryCreateLocalOnnxPiiSession(
     // Strictly lazy import of heavy native ML runtime (`tests/noUnreferencedModules.test.ts`).
     const ort = (await import("onnxruntime-node")) as {
       InferenceSession?: {
-        create(path: string, opts?: Record<string, unknown>): Promise<unknown>;
+        create(
+          path: string,
+          opts?: Record<string, unknown>,
+        ): Promise<{ release?: () => Promise<void> | void }>;
       };
     };
     if (!ort.InferenceSession) return { verified: true, sessionReady: false };
-    await ort.InferenceSession.create(modelPath, {
+    const session = await ort.InferenceSession.create(modelPath, {
       executionProviders: ["cpu"],
       interOpNumThreads: 1,
       intraOpNumThreads: 2,
     });
-    return { verified: true, sessionReady: true };
+    try {
+      return { verified: true, sessionReady: true };
+    } finally {
+      await session?.release?.();
+    }
   } catch {
     return { verified: true, sessionReady: false };
   }
 }
 
 /**
- * Executes Stage 4 Dual On-Device PII Scrubbing synchronously (Layer A) + asynchronously (Layer B).
- * Guarantees `0` unredacted credit cards, IBANs, API keys, JWTs, OTPs, SSNs, or secrets survive.
+ * Executes Stage 4 Layer A deterministic PII scrubbing synchronously.
+ * Normalizes invisible characters, fullwidth/NFKC digits/letters, and Unicode dashes
+ * (`U+2010`–`U+2015`, `U+2212`) before scanning so evasion variants never escape.
  */
-export async function scrubVisualEpisodicPii(
-  rawText: string,
-  options: VisualPiiScrubOptions = {},
-): Promise<VisualPiiScrubResult> {
-  const cleanUnicode = withoutUnseen(rawText);
+export function scrubVisualEpisodicPiiSync(rawText: string): VisualPiiScrubResult {
+  const cleanUnicode = withoutUnseen(rawText)
+    .normalize("NFKC")
+    .replace(/[\u2010-\u2015\u2212]/g, "-");
 
   let jwts = 0;
   let apiKeys = 0;
@@ -225,7 +232,7 @@ export async function scrubVisualEpisodicPii(
     return `${leadWs}[redacted-card]${trailWs}`;
   });
 
-  // 4. ISO 7064 MOD-97-10 validated IBANs
+  // 4. ISO 7064 MOD-97-10 validated IBANs (case-insensitive)
   text = text.replace(IBAN_CANDIDATE_RE, (match) => {
     if (!isValidIban(match)) return match;
     ibans += 1;
@@ -259,7 +266,41 @@ export async function scrubVisualEpisodicPii(
   const secrets = afterSecrets !== text ? 1 : 0;
   text = afterSecrets;
 
-  // 9. Layer B: Optional local CPU ONNX PII span scrubber (e.g., Apache-2.0 GLiNER-PII INT8)
+  const counts: VisualPiiRedactionCounts = {
+    secrets,
+    creditCards,
+    ibans,
+    apiKeys,
+    jwts,
+    otps,
+    ssns,
+    nerSpans,
+  };
+  const totalRedactions =
+    secrets + creditCards + ibans + apiKeys + jwts + otps + ssns + nerSpans;
+
+  return {
+    redactedText: text,
+    totalRedactions,
+    counts,
+    onnxScrubberApplied: false,
+  };
+}
+
+/**
+ * Executes Stage 4 Dual On-Device PII Scrubbing synchronously (Layer A) + asynchronously (Layer B).
+ * Guarantees `0` unredacted credit cards, IBANs, API keys, JWTs, OTPs, SSNs, or secrets survive.
+ */
+export async function scrubVisualEpisodicPii(
+  rawText: string,
+  options: VisualPiiScrubOptions = {},
+): Promise<VisualPiiScrubResult> {
+  const base = scrubVisualEpisodicPiiSync(rawText);
+  let text = base.redactedText;
+  let nerSpans = base.counts.nerSpans;
+
+  // 9. Layer B: Optional local CPU ONNX PII span scrubber (e.g., Apache-2.0 GLiNER-PII INT8).
+  // `onnxScrubberApplied` is set true ONLY when an actual span runner executes inference.
   let onnxScrubberApplied = false;
   if (options.onnxScrubber) {
     const spans = await options.onnxScrubber(text);
@@ -292,25 +333,25 @@ export async function scrubVisualEpisodicPii(
     }
     onnxScrubberApplied = true;
   } else if (options.onnxModelPath && options.onnxModelSha256) {
-    const probe = await tryCreateLocalOnnxPiiSession(
-      options.onnxModelPath,
-      options.onnxModelSha256,
-    );
-    onnxScrubberApplied = probe.sessionReady;
+    // Probe-only verification: verify pinned SHA-256 & ORT loadability cleanly without claiming
+    // span inference executed on `text`.
+    await tryCreateLocalOnnxPiiSession(options.onnxModelPath, options.onnxModelSha256);
+    onnxScrubberApplied = false;
   }
 
   const counts: VisualPiiRedactionCounts = {
-    secrets,
-    creditCards,
-    ibans,
-    apiKeys,
-    jwts,
-    otps,
-    ssns,
+    ...base.counts,
     nerSpans,
   };
   const totalRedactions =
-    secrets + creditCards + ibans + apiKeys + jwts + otps + ssns + nerSpans;
+    counts.secrets +
+    counts.creditCards +
+    counts.ibans +
+    counts.apiKeys +
+    counts.jwts +
+    counts.otps +
+    counts.ssns +
+    counts.nerSpans;
 
   return {
     redactedText: text,

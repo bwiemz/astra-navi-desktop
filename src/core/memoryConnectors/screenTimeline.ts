@@ -38,12 +38,11 @@ import {
   sealText,
   sealVectorBytes,
 } from "../sealedColumns.ts";
-import { withoutSecrets } from "../secrets.ts";
 import type { HerStore } from "../store.ts";
-import { withoutUnseen } from "../unseen.ts";
 import { isPrivate } from "../watch.ts";
 import {
   scrubVisualEpisodicPii,
+  scrubVisualEpisodicPiiSync,
   type VisualPiiOnnxRunner,
   type VisualPiiRedactionCounts,
 } from "./visualPiiScrubber.ts";
@@ -683,6 +682,11 @@ export class ScreenTimelineConnector {
     if (!createIfMissing && !existsSync(this.dbPath)) {
       return null;
     }
+    if (createIfMissing && !this.encryptedStore) {
+      throw new Error(
+        "Visual Episodic Memory persistence requires an unlocked EncryptedStore.",
+      );
+    }
     const dir = dirname(this.dbPath);
     if (!existsSync(dir)) {
       mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -850,6 +854,10 @@ export class ScreenTimelineConnector {
   // ─── Encrypted Thumbnail Ring-Buffer (`visual-episodic-thumbs.enc`) ─────────
 
   private async loadThumbnailRing(): Promise<ThumbnailRingFile> {
+    // Hydrate compartmentEpoch & compartmentSalt from encrypted SQLite before reading thumbnails.
+    if (!this.db && existsSync(this.dbPath)) {
+      this.ensureVisualDb(false);
+    }
     if (this.thumbnailRing) return this.thumbnailRing;
     if (!existsSync(this.thumbsPath)) {
       const salt = this.compartmentSalt ?? randomBytes(32);
@@ -864,18 +872,11 @@ export class ScreenTimelineConnector {
       return this.thumbnailRing;
     }
     try {
-      let jsonText: string;
-      if (this.encryptedStore) {
-        const raw = await this.encryptedStore.readEncrypted(VISUAL_EPISODIC_THUMBS_SEALED_FILE);
-        jsonText = raw.toString("utf8");
-      } else {
-        const fh = await openNoFollow(this.thumbsPath, fsConstants.O_RDONLY);
-        try {
-          jsonText = (await fh.readFile()).toString("utf8");
-        } finally {
-          await fh.close();
-        }
+      if (!this.encryptedStore) {
+        throw new Error("EncryptedStore is required to open visual-episodic-thumbs.enc.");
       }
+      const raw = await this.encryptedStore.readEncrypted(VISUAL_EPISODIC_THUMBS_SEALED_FILE);
+      const jsonText = raw.toString("utf8");
       const parsed = ThumbnailRingFileSchema.parse(JSON.parse(jsonText) as unknown);
       this.thumbnailRing = parsed;
       return parsed;
@@ -894,6 +895,9 @@ export class ScreenTimelineConnector {
   }
 
   private async saveThumbnailRing(ring: ThumbnailRingFile): Promise<void> {
+    if (!this.encryptedStore) {
+      throw new Error("Visual Episodic thumbnail persistence requires an unlocked EncryptedStore.");
+    }
     const dir = dirname(this.thumbsPath);
     if (!existsSync(dir)) {
       mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -903,17 +907,15 @@ export class ScreenTimelineConnector {
       return;
     }
     const payload = JSON.stringify(ring);
-    const bytesToWrite = this.encryptedStore
-      ? Buffer.from(
-          JSON.stringify(
-            this.encryptedStore.seal(
-              Buffer.from(payload, "utf8"),
-              VISUAL_EPISODIC_THUMBS_SEALED_FILE,
-            ),
-          ),
-          "utf8",
-        )
-      : Buffer.from(payload, "utf8");
+    const bytesToWrite = Buffer.from(
+      JSON.stringify(
+        this.encryptedStore.seal(
+          Buffer.from(payload, "utf8"),
+          VISUAL_EPISODIC_THUMBS_SEALED_FILE,
+        ),
+      ),
+      "utf8",
+    );
 
     const tmpPath = tempPathBeside(this.thumbsPath);
     await writeFlushedFile(tmpPath, bytesToWrite, 0o600);
@@ -989,7 +991,12 @@ export class ScreenTimelineConnector {
 
   /** Decrypts a stored thumbnail by ID (returns null if shredded, expired, or key rotated). */
   async readThumbnail(thumbnailId: string): Promise<Buffer | null> {
+    if (!this.encryptedStore) return null;
+    // Hydrate persisted compartment epoch & salt from encrypted SQLite before key derivation.
+    const db = this.ensureVisualDb(false);
+    if (!db || !this.compartmentSalt) return null;
     const ring = await this.loadThumbnailRing();
+    if (ring.epoch !== this.compartmentEpoch) return null;
     const found = ring.entries.find((e) => e.id === thumbnailId);
     if (!found || found.epoch !== this.compartmentEpoch) return null;
     const aad = `${VISUAL_EPISODIC_COMPARTMENT_ID}:${found.epoch}:${found.id}`;
@@ -1378,6 +1385,23 @@ export class ScreenTimelineConnector {
     };
   }
 
+  private vacuumAndTruncateWal(db: DatabaseSync): void {
+    db.exec("PRAGMA secure_delete = ON;");
+    db.exec("VACUUM;");
+    db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+    if (process.platform !== "win32") {
+      for (const side of [this.dbPath, `${this.dbPath}-wal`, `${this.dbPath}-shm`]) {
+        if (existsSync(side)) {
+          try {
+            chmodSync(side, 0o600);
+          } catch {
+            // Best-effort
+          }
+        }
+      }
+    }
+  }
+
   // ─── Stage 5: 1-Click Erasure + Signed `ErasureCascadeReceipt` ──────────────
 
   private async emitVisualErasureReceipt(params: {
@@ -1475,8 +1499,7 @@ export class ScreenTimelineConnector {
           db.exec("ROLLBACK;");
           throw err;
         }
-        db.exec("PRAGMA secure_delete = ON;");
-        db.exec("VACUUM;");
+        this.vacuumAndTruncateWal(db);
         vacuumed = true;
       }
     }
@@ -1582,8 +1605,7 @@ export class ScreenTimelineConnector {
           db.exec("ROLLBACK;");
           throw err;
         }
-        db.exec("PRAGMA secure_delete = ON;");
-        db.exec("VACUUM;");
+        this.vacuumAndTruncateWal(db);
         vacuumed = true;
       }
     }
@@ -1675,8 +1697,7 @@ export class ScreenTimelineConnector {
         db.exec("ROLLBACK;");
         throw err;
       }
-      db.exec("PRAGMA secure_delete = ON;");
-      db.exec("VACUUM;");
+      this.vacuumAndTruncateWal(db);
       vacuumed = true;
     } else {
       this.zeroizeCompartmentKeyAndBumpEpoch();
@@ -1731,12 +1752,19 @@ export class ScreenTimelineConnector {
     });
   }
 
-  /** Zeroizes in-memory HKDF compartment keys, thumbnail ring cache, and closes SQLite on vault lock. */
+  /** Zeroizes all in-memory keys, salts, RAM activity entries, dHash state, thumbnail cache, and closes SQLite on vault lock. */
   clearCache(): void {
     if (this.compartmentKey) {
       this.compartmentKey.fill(0);
       this.compartmentKey = null;
     }
+    if (this.compartmentSalt) {
+      this.compartmentSalt.fill(0);
+      this.compartmentSalt = null;
+    }
+    this.recorded.length = 0;
+    this.lastSeen = null;
+    this.lastFrameDHash = null;
     this.thumbnailRing = null;
     if (this.db) {
       try {
@@ -1786,9 +1814,9 @@ export class ScreenTimelineConnector {
     if (!policy) return false;
     const app = entry.app.trim();
     const title = entry.title.trim();
-    const cleanTitle = withoutSecrets(withoutUnseen(title)).replace(/\s+/g, " ").trim();
-    const cleanUrl = entry.url ? withoutSecrets(withoutUnseen(entry.url)).trim() : "";
-    const cleanPath = entry.path ? withoutSecrets(withoutUnseen(entry.path)).trim() : "";
+    const cleanTitle = scrubVisualEpisodicPiiSync(title).redactedText.replace(/\s+/g, " ").trim();
+    const cleanUrl = entry.url ? scrubVisualEpisodicPiiSync(entry.url).redactedText.trim() : "";
+    const cleanPath = entry.path ? scrubVisualEpisodicPiiSync(entry.path).redactedText.trim() : "";
     if (
       policy.isExcluded({
         app,
@@ -1839,9 +1867,9 @@ export class ScreenTimelineConnector {
       return { persisted: false, recorded: false };
     }
 
-    const cleanTitle = withoutSecrets(withoutUnseen(title)).replace(/\s+/g, " ").trim();
-    const cleanUrl = entry.url ? withoutSecrets(withoutUnseen(entry.url)).trim() : "";
-    const cleanPath = entry.path ? withoutSecrets(withoutUnseen(entry.path)).trim() : "";
+    const cleanTitle = scrubVisualEpisodicPiiSync(title).redactedText.replace(/\s+/g, " ").trim();
+    const cleanUrl = entry.url ? scrubVisualEpisodicPiiSync(entry.url).redactedText.trim() : "";
+    const cleanPath = entry.path ? scrubVisualEpisodicPiiSync(entry.path).redactedText.trim() : "";
     const poison = detectMemoryPoisoning(
       `${app} ${cleanTitle}`,
       [cleanUrl, cleanPath].filter(Boolean),

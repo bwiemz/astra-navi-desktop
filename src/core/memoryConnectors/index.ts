@@ -88,6 +88,7 @@ export {
   isValidIban,
   isValidLuhn,
   scrubVisualEpisodicPii,
+  scrubVisualEpisodicPiiSync,
   tryCreateLocalOnnxPiiSession,
   verifyPinnedOnnxModelFile,
   type VisualPiiOnnxRunner,

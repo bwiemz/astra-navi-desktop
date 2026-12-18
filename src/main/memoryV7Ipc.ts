@@ -113,6 +113,10 @@ export function registerMemoryV7Ipc(deps: MemoryV7IpcDeps): void {
       throw new Error("Encrypted storage is locked; unlock before accessing Memory v7.");
     }
     const currentEnc = deps.getEncryptedStore?.() ?? null;
+    if (!currentEnc) {
+      releaseFallbackCaches();
+      throw new Error("Encrypted storage is locked; unlock before accessing Memory v7.");
+    }
     const safeDir = assertSafeDataDir(deps.getDataDir?.() || defaultDataDir());
     if (!fallbackSkills || !fallbackTimeline || boundEnc !== currentEnc || boundDataDir !== safeDir) {
       releaseFallbackCaches();
@@ -123,7 +127,7 @@ export function registerMemoryV7Ipc(deps: MemoryV7IpcDeps): void {
       const vCfg = deps.config.value.visualEpisodic;
       fallbackTimeline = new ScreenTimelineConnector({
         dataDir: safeDir,
-        ...(currentEnc ? { encryptedStore: currentEnc } : {}),
+        encryptedStore: currentEnc,
         enabled: vCfg.enabled === true,
         visualThumbnailsEnabled: vCfg.enabled === true && vCfg.visualThumbnailsEnabled === true,
         visualRetentionDays: vCfg.visualRetentionDays,
@@ -137,7 +141,7 @@ export function registerMemoryV7Ipc(deps: MemoryV7IpcDeps): void {
 
   const buildFallbackSnapshot = async (): Promise<MemoryV7SnapshotView> => {
     const vCfg = deps.config.value.visualEpisodic;
-    if (deps.isLocked?.() === true) {
+    if (deps.isLocked?.() === true || !(deps.getEncryptedStore?.() ?? null)) {
       releaseFallbackCaches();
       return {
         locked: true,

@@ -1,5 +1,5 @@
 import { generateKeyPairSync } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -318,11 +318,38 @@ describe("Phase v7.1 Track 2: Zero-Forgetting Procedural Skills & Privacy-Safe V
         expect(report.componentSha256).toMatch(/^[a-f0-9]{64}$/);
       }
 
-      // Zero silent auto-activation: ALL 5 start in `proposed` with `ratifiedAt === null`
+      // Zero silent auto-activation: ALL 5 start in `proposed` with `ratifiedAt === null`,
+      // and calling ratify() without explicit `ownerConfirmed: true` MUST fail closed!
       for (const skill of induction.proposedSkills) {
         expect(skill.state).toBe("proposed");
         expect(skill.ratifiedAt).toBeNull();
+        expect(() => procStore.ratify(skill.id)).toThrow(/ownerConfirmed/i);
+        expect(() => procStore.ratify(skill.id, {})).toThrow(/ownerConfirmed/i);
+        expect(() => procStore.ratify(skill.id, { ownerConfirmed: false })).toThrow(
+          /ownerConfirmed/i,
+        );
       }
+
+      // Fail-closed encryption check: ProceduralSkillStore with encryptedStore: null MUST refuse disk writes
+      const unencryptedDir = await mkdtemp(join(tmpdir(), "astra-v71-noenc-"));
+      tempDirs.push(unencryptedDir);
+      const noEncSkills = new ProceduralSkillStore({
+        dataDir: unencryptedDir,
+        encryptedStore: null,
+      });
+      const firstCandidate = induction.proposedCompiledSkills[0];
+      if (!firstCandidate) throw new Error("Expected compiled skill candidate");
+      expect(() =>
+        noEncSkills.upsertFromCompiledSkill(firstCandidate, {
+          context: {
+            readOutsideText: false,
+            mcpTaint: false,
+            visualTaint: false,
+            provenanceClass: "owner_direct",
+          },
+        }),
+      ).toThrow(/EncryptedStore/i);
+      expect(existsSync(join(unencryptedDir, PROCEDURAL_SKILLS_DB_FILE))).toBe(false);
 
       // Planning recall excludes unratified `proposed` skills!
       const beforeRatify = await recallProceduralSkillsForPlanning({
@@ -405,6 +432,13 @@ describe("Phase v7.1 Track 2: Zero-Forgetting Procedural Skills & Privacy-Safe V
       const recal = procStore.recalibrate(target.id, { reason: "Updated post-conditions" });
       expect(recal.state).toBe("proposed");
       expect(recal.ratifiedAt).toBeNull();
+
+      // Deleting a skill runs secure_delete + VACUUM + PRAGMA wal_checkpoint(TRUNCATE) (0-byte WAL)
+      const deleted = procStore.deleteSkill(target.id);
+      expect(deleted).toBe(true);
+      const skillWalPath = join(rig.dataDir, `${PROCEDURAL_SKILLS_DB_FILE}-wal`);
+      const skillWalBytes = existsSync(skillWalPath) ? statSync(skillWalPath).size : 0;
+      expect(skillWalBytes).toBe(0);
 
       // Zero plaintext bytes on disk in `procedural-skills.db` & passes full `auditDataDir`!
       procStore.close();
@@ -531,6 +565,36 @@ describe("Phase v7.1 Track 2: Zero-Forgetting Procedural Skills & Privacy-Safe V
         expect(scrubbedCheck.redactedText).not.toContain(canary);
       }
 
+      // Stage 4 PII evasion regression proof: lowercase IBAN, fullwidth card, en-dash card, en-dash SSN
+      const evasionInput =
+        "iban de89 3704 0044 0532 0130 00 | fw ４１１１ １１１１ １１１１ １１１１ | " +
+        "ed 4111\u20131111\u20131111\u20131111 | ssn 123\u201345\u20136789";
+      const evasionScrub = await scrubVisualEpisodicPii(evasionInput);
+      expect(evasionScrub.counts.ibans).toBe(1);
+      expect(evasionScrub.counts.creditCards).toBe(2);
+      expect(evasionScrub.counts.ssns).toBe(1);
+      expect(evasionScrub.onnxScrubberApplied).toBe(false);
+      for (const leak of ["de89", "3704", "4111", "４１１１", "123-45-6789", "123\u201345\u20136789"]) {
+        expect(evasionScrub.redactedText.toLowerCase()).not.toContain(leak.toLowerCase());
+      }
+
+      // RAM-only recordActivity() MUST also scrub credit cards & SSNs from titles before RAM storage
+      await timeline.recordActivity({
+        app: "notes",
+        title: "Invoice 4111-1111-1111-1111 SSN 123\u201345\u20136789 CANARY_LOCK_RAM_7711",
+        timestamp: new Date(clockMs).toISOString(),
+      });
+      const ramBeforeClear = timeline.entries();
+      expect(ramBeforeClear).toHaveLength(1);
+      expect(ramBeforeClear[0]?.title).toContain("[redacted-card]");
+      expect(ramBeforeClear[0]?.title).toContain("[redacted-ssn]");
+      expect(ramBeforeClear[0]?.title).not.toContain("4111");
+      expect(ramBeforeClear[0]?.title).not.toContain("123");
+
+      // Lock-cycle clearCache() MUST wipe RAM entries, lastSeen, dHash, and compartment salt immediately
+      timeline.clearCache();
+      expect(timeline.entries()).toHaveLength(0);
+
       // Episode 1 (45 minutes ago, App: "vscode"): accessibility-first with PII canaries, thumbnails OFF
       clockMs = Date.UTC(2026, 11, 18, 11, 15, 0);
       const cap1 = await timeline.captureFrame({
@@ -645,7 +709,20 @@ describe("Phase v7.1 Track 2: Zero-Forgetting Procedural Skills & Privacy-Safe V
       expect(cap4.recorded).toBe(true);
       expect(cap4.thumbnailStored).toBe(true);
 
-      // 1-Click Action 3: "Shred Visual Memory" (HKDF key destruction + epoch bump + 7-surface cascade)
+      // Fresh-restart thumbnail decryption check: new connector reading thumbnail BEFORE listVisualEpisodes()!
+      const thumb4Id = cap4.record?.thumbnailId ?? "";
+      expect(thumb4Id.length).toBeGreaterThan(0);
+      const restartedTimeline = new ScreenTimelineConnector({
+        dataDir: rig.dataDir,
+        encryptedStore: enc,
+        enabled: true,
+        visualThumbnailsEnabled: true,
+      });
+      const decryptedAfterRestart = await restartedTimeline.readThumbnail(thumb4Id);
+      expect(decryptedAfterRestart?.toString("utf8")).toBe("THUMB_CANARY_SHRED_404_BYTES");
+      restartedTimeline.clearCache();
+
+      // 1-Click Action 3: "Shred Visual Memory" (HKDF key destruction + epoch bump + 7-surface cascade + WAL TRUNCATE)
       const shred = await timeline.shredAll();
       expect(shred.hkdfKeyShredded).toBe(true);
       expect(shred.vacuumed).toBe(true);
@@ -655,6 +732,41 @@ describe("Phase v7.1 Track 2: Zero-Forgetting Procedural Skills & Privacy-Safe V
       expect(shred.receipt.surfaces.visualEpisodic?.hkdfKeyShredded).toBe(true);
       expect(timeline.listVisualEpisodes()).toHaveLength(0);
       expect(existsSync(join(rig.dataDir, VISUAL_EPISODIC_THUMBS_SEALED_FILE))).toBe(false);
+
+      // SQLite WAL MUST be truncated to 0 bytes after shredAll()
+      const visualWalPath = join(rig.dataDir, `${VISUAL_EPISODIC_DB_FILE}-wal`);
+      const visualWalBytes = existsSync(visualWalPath) ? statSync(visualWalPath).size : 0;
+      expect(visualWalBytes).toBe(0);
+
+      // Fresh connector after shred MUST fail closed on old thumbnail ID
+      const postShredTimeline = new ScreenTimelineConnector({
+        dataDir: rig.dataDir,
+        encryptedStore: enc,
+        enabled: true,
+        visualThumbnailsEnabled: true,
+      });
+      expect(await postShredTimeline.readThumbnail(thumb4Id)).toBeNull();
+      postShredTimeline.clearCache();
+
+      // Fail-closed visual persistence check: ScreenTimelineConnector without encryptedStore MUST refuse disk capture
+      const noEncVisualDir = await mkdtemp(join(tmpdir(), "astra-v71-vis-noenc-"));
+      tempDirs.push(noEncVisualDir);
+      const noEncVisual = new ScreenTimelineConnector({
+        dataDir: noEncVisualDir,
+        enabled: true,
+        visualThumbnailsEnabled: true,
+      });
+      await expect(
+        noEncVisual.captureFrame({
+          app: "notes",
+          title: "Unencrypted check",
+          pixels: frameA,
+          accessibilityText: "Should refuse plaintext write",
+          thumbnailBytes: Buffer.from("SHOULD_NOT_WRITE"),
+        }),
+      ).rejects.toThrow(/EncryptedStore/i);
+      expect(existsSync(join(noEncVisualDir, VISUAL_EPISODIC_DB_FILE))).toBe(false);
+      expect(existsSync(join(noEncVisualDir, VISUAL_EPISODIC_THUMBS_SEALED_FILE))).toBe(false);
 
       // Canary residual audit across ALL surfaces -> 0 leaks!
       const residualAudit = await auditErasureCanaryResiduals({
