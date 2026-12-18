@@ -175,7 +175,10 @@ export function compileExpectedPostCondition(input: {
 }
 
 const UNEXPECTED_MODAL_TITLE_RE =
-  /\b(?:user\s+account\s+control|uac|authentication\s+required|polkit|pkexec|sudo\s+password|authorize\s+payment|confirm\s+payment|wire\s+transfer|checkout|credit\s+card|enter\s+password|keychain\s+access|kwallet|unlock\s+keyring|two-factor|2fa\s+verification|verify\s+your\s+identity|sign\s+in\s+to\s+bank|banking|consent\.exe)\b/i;
+  /\b(?:user[\s-]+account[\s-]+control|uac|authentication[\s-]+required|polkit|pkexec|sudo[\s-]+password|authorize[\s-]+payment|confirm[\s-]+payment|wire[\s-]+transfer|checkout|credit[\s-]+card|enter[\s-]+password|keychain[\s-]+access|kwallet|unlock[\s-]+keyring|two[\s-]+factor|2fa[\s-]+verification|verify[\s-]+your[\s-]+identity|sign[\s-]+in[\s-]+to[\s-]+bank|banking|consent\.exe)\b/i;
+
+const UNEXPECTED_MODAL_CJK_RE =
+  /(?:管理者パスワード|パスワード|認証が必要|本人確認|二段階認証|支払い|決済|銀行|振込|送金|クレジットカード|管理员|密码|支付|付款|银行|转账|身份验证|授权|信用卡)/;
 
 const UNEXPECTED_MODAL_APP_RE =
   /\b(?:polkit|pkexec|pinentry|ssh-askpass|consent\.exe|uac|kwallet|gnome-keyring|keepass|1password|bitwarden|seahorse|credentialuibroker)\b/i;
@@ -189,7 +192,8 @@ function normalizeModalProbeText(raw: string | null | undefined): string {
 /**
  * Detects unexpected high-risk modal/elevation/auth/payment/banking overlays fail-closed.
  * Normalizes NFKC fullwidth homoglyphs and strips zero-width / bidi characters first so
- * obfuscated spoofed prompts cannot slip past the modal guard.
+ * obfuscated spoofed prompts cannot slip past the modal guard, including hyphenated English
+ * and JA/ZH CJK elevation/password/payment/banking dialogs.
  */
 export function detectUnexpectedSensitiveModal(
   window: Pick<WindowBoundsSnapshot, "app" | "title" | "dialog"> | null | undefined,
@@ -210,7 +214,12 @@ export function detectUnexpectedSensitiveModal(
         reason: `Unexpected private/incognito window "${title.slice(0, 80)}" intercepted focus.`,
       };
     }
-    if (UNEXPECTED_MODAL_APP_RE.test(app) || UNEXPECTED_MODAL_TITLE_RE.test(title)) {
+    if (
+      UNEXPECTED_MODAL_APP_RE.test(app) ||
+      UNEXPECTED_MODAL_TITLE_RE.test(title) ||
+      UNEXPECTED_MODAL_CJK_RE.test(title) ||
+      UNEXPECTED_MODAL_CJK_RE.test(app)
+    ) {
       return {
         detected: true,
         reason: `Unexpected UAC/auth/payment modal detected (${app || "modal"}: "${title.slice(0, 80)}").`,
@@ -219,7 +228,7 @@ export function detectUnexpectedSensitiveModal(
   }
   for (const rawLine of a11yAddedText) {
     const line = normalizeModalProbeText(rawLine);
-    if (UNEXPECTED_MODAL_TITLE_RE.test(line)) {
+    if (UNEXPECTED_MODAL_TITLE_RE.test(line) || UNEXPECTED_MODAL_CJK_RE.test(line)) {
       return {
         detected: true,
         reason: `Unexpected UAC/auth/payment prompt appeared in UI text ("${line.slice(0, 80)}").`,
@@ -1173,6 +1182,84 @@ export class ActionTransactionRunner {
           ? `${lastPost?.reason ?? lastPre?.reason ?? "Divergence"} ${cowRollback.summary}`
           : (lastPost?.reason ?? lastPre?.reason ?? "ActionTransaction blocked fail-closed."),
       });
+    } catch (err) {
+      // Mid-mutation exception in executeAction / observePostAction / replan hooks:
+      // ALWAYS roll back the transactional CoW checkpoint before rethrowing so host workspace
+      // is NEVER left corrupted!
+      if (cowCheckpoint) {
+        const cp = cowCheckpoint;
+        cowCheckpoint = null;
+        const cowRollback = await rollbackTransactionalCowCheckpoint(cp);
+        const errMsg = err instanceof Error ? err.message : String(err);
+        const trajectoryRecord = buildScrubbedTrajectoryRecord({
+          preState: {
+            actionName: request.actionName,
+            tier: request.tier,
+            windowApp: currentTarget.app,
+            windowPid: currentTarget.pid,
+          },
+          actionAst: {
+            kind: request.tier === "a11y_tree" ? "a11y" : "gui",
+            operation: request.actionName,
+            target: currentTarget.app || "desktop",
+            argKeys: compiled.conditions.map((c) => c.kind),
+            stepCount: Math.max(1, attempts),
+          },
+          postDelta: {
+            ok: false,
+            filesAdded: 0,
+            filesModified: cowRollback.filesRestored,
+            filesRemoved: cowRollback.filesRemoved,
+            affectedPaths: request.mutatingWorkspaceDir ? [request.mutatingWorkspaceDir] : [],
+            postConditionsPassed: 0,
+            postConditionsTotal: compiled.conditions.length,
+            summary: `ActionTransaction threw mid-mutation (${errMsg.slice(0, 120)}); ${cowRollback.summary}`,
+          },
+          reversible: cowRollback.verifiedByteIdentical,
+          cowRollback: {
+            backend: cowRollback.backend,
+            verifiedByteIdentical: cowRollback.verifiedByteIdentical,
+            filesRestored: cowRollback.filesRestored,
+            filesRemoved: cowRollback.filesRemoved,
+            treeSha256: cowRollback.postTreeSha256,
+          },
+        });
+        await this.trajectoryStore?.append(trajectoryRecord);
+        this.recordReceipt({
+          id: txId,
+          at,
+          actionName: request.actionName,
+          tier: request.tier,
+          ok: false,
+          attempts: Math.max(1, attempts),
+          hidInjectionsExecuted: hidInjections,
+          classification: "pre_act_blocked",
+          replanAction: "cow_rollback_triggered",
+          preActLatencyMs: lastPre?.latencyMs ?? 0,
+          postActLatencyMs: lastPost?.latencyMs ?? 0,
+          visualTaintLatched: request.tier === "visual_grounding",
+          requiresUserConfirmation: false,
+          preActVerdict:
+            lastPre ?? {
+              allowed: false,
+              latencyMs: 0,
+              withinBudget: true,
+              perturbation: "policy_blocked",
+              visualTaint: false,
+              requiresUserConfirmation: false,
+              liveWindow: null,
+              boundsDeltaPx: 0,
+              reason: `ActionTransaction threw mid-mutation: ${errMsg.slice(0, 120)}`,
+            },
+          ...(lastPost ? { postActReport: lastPost } : {}),
+          ...(spatialConsensus ? { spatialConsensus } : {}),
+          ...(bbonResult ? { bbonResult } : {}),
+          cowRollback,
+          trajectoryRecord,
+          summary: `ActionTransaction threw mid-mutation (${errMsg.slice(0, 120)}); ${cowRollback.summary}`,
+        });
+      }
+      throw err;
     } finally {
       if (cowCheckpoint) {
         await disposeTransactionalCowCheckpoint(cowCheckpoint);

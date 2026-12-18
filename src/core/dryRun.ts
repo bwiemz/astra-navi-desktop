@@ -3386,8 +3386,16 @@ export async function rollbackTransactionalCowCheckpoint(
         if (!part) continue;
         cur = join(cur, part);
         const st = await lstat(cur).catch(() => null);
-        if (st?.isSymbolicLink()) {
+        if (!st) continue;
+        const isLeaf = i === parts.length - 1;
+        if (st.isSymbolicLink()) {
           // Divergent action planted a symlink along this path — unlink it, NEVER follow it!
+          await rm(cur, { force: true });
+        } else if (isLeaf && st.isDirectory()) {
+          // Divergent action replaced a pre-existing file with a directory — remove recursively!
+          await rm(cur, { recursive: true, force: true });
+        } else if (!isLeaf && !st.isDirectory()) {
+          // Divergent action replaced an intermediate directory with a regular file — unlink it!
           await rm(cur, { force: true });
         }
       }

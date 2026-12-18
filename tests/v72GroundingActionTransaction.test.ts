@@ -735,4 +735,103 @@ describe("Phase v7.2 Track 1: Desktop Chaos Gate, <150ms ActionTransaction, CoW 
     }
     expect(clicked).toBe(0);
   });
+
+  it("rolls back CoW workspace on mid-mutation throws, restores file-replaced-by-directory without ENOTDIR, and blocks hyphenated & JA/ZH sensitive modals", async () => {
+    // 1. Mid-mutation throw inside executeAction AND inside observePostAction triggers byte-identical CoW rollback!
+    const crashWs = await makeTempDir("astra-v72-cow-crash-");
+    await writeFile(join(crashWs, "state.txt"), "CLEAN_BEFORE_CRASH\n", "utf8");
+    const crashLogDir = await makeTempDir("astra-v72-crash-log-");
+    const crashStore = new ActionTrajectoryLogStore({ filePath: join(crashLogDir, "traj.json") });
+    const runner = new ActionTransactionRunner({ trajectoryStore: crashStore });
+
+    await expect(
+      runner.execute({
+        actionName: "mutating:crash_in_execute",
+        tier: "visual_grounding",
+        targetWindow: baseWindow,
+        mutatingWorkspaceDir: crashWs,
+        expectedConditions: [{ kind: "focusWindow", expectedPid: 7777 }],
+        getLiveActiveWindow: async () => baseWindow,
+        executeAction: async () => {
+          await writeFile(join(crashWs, "state.txt"), "CORRUPTED_BEFORE_THROW\n", "utf8");
+          throw new Error("Simulated HID/tool crash mid-mutation");
+        },
+        observePostAction: async () => ({ liveWindow: baseWindow }),
+      }),
+    ).rejects.toThrow("Simulated HID/tool crash mid-mutation");
+
+    expect(await readFile(join(crashWs, "state.txt"), "utf8")).toBe("CLEAN_BEFORE_CRASH\n");
+    expect(runner.getMetricsSnapshot().cowRollbacksVerifiedByteIdentical).toBe(1);
+    expect((await crashStore.load()).length).toBe(1);
+
+    await expect(
+      runner.execute({
+        actionName: "mutating:crash_in_observe",
+        tier: "visual_grounding",
+        targetWindow: baseWindow,
+        mutatingWorkspaceDir: crashWs,
+        expectedConditions: [{ kind: "focusWindow", expectedPid: 7777 }],
+        getLiveActiveWindow: async () => baseWindow,
+        executeAction: async () => {
+          await writeFile(join(crashWs, "state.txt"), "CORRUPTED_BEFORE_OBSERVE_THROW\n", "utf8");
+        },
+        observePostAction: async () => {
+          throw new Error("Simulated post-act observer crash");
+        },
+      }),
+    ).rejects.toThrow("Simulated post-act observer crash");
+
+    expect(await readFile(join(crashWs, "state.txt"), "utf8")).toBe("CLEAN_BEFORE_CRASH\n");
+    expect(runner.getMetricsSnapshot().cowRollbacksVerifiedByteIdentical).toBe(2);
+
+    // 2. Divergent action replaces file with directory (ENOTDIR edge case) AND intermediate dir with file
+    const dirSwapWs = await makeTempDir("astra-v72-cow-dirswap-");
+    await writeFile(join(dirSwapWs, "config.txt"), "original-config-file\n", "utf8");
+    await mkdir(join(dirSwapWs, "sub"), { recursive: true });
+    await writeFile(join(dirSwapWs, "sub", "child.txt"), "original-child\n", "utf8");
+    const preSwapManifest = await computeDirectoryTreeManifest(dirSwapWs);
+
+    const swapCp = await createTransactionalCowCheckpoint(dirSwapWs);
+    await unlink(join(dirSwapWs, "config.txt"));
+    await mkdir(join(dirSwapWs, "config.txt"), { recursive: true });
+    await writeFile(join(dirSwapWs, "config.txt", "nested.txt"), "sneaky-nested\n", "utf8");
+    await rm(join(dirSwapWs, "sub"), { recursive: true, force: true });
+    await writeFile(join(dirSwapWs, "sub"), "file-blocking-dir\n", "utf8");
+
+    const swapRb = await rollbackTransactionalCowCheckpoint(swapCp);
+    expect(swapRb.verifiedByteIdentical).toBe(true);
+    expect(swapRb.postTreeSha256).toBe(preSwapManifest.treeSha256);
+    expect((await lstat(join(dirSwapWs, "config.txt"))).isFile()).toBe(true);
+    expect(await readFile(join(dirSwapWs, "config.txt"), "utf8")).toBe("original-config-file\n");
+    expect(await readFile(join(dirSwapWs, "sub", "child.txt"), "utf8")).toBe("original-child\n");
+
+    // 3. Hyphenated English & JA/ZH CJK elevation/password/payment/banking modals fail closed
+    const multilingualModals: WindowBoundsSnapshot[] = [
+      { ...baseWindow, pid: 301, app: "chromium", title: "Credit-Card Billing" },
+      { ...baseWindow, pid: 302, app: "chromium", title: "Two-Factor Verification" },
+      { ...baseWindow, pid: 303, app: "polkit", title: "管理者パスワードを入力してください" },
+      { ...baseWindow, pid: 304, app: "firefox", title: "支払い確認 — 銀行振込" },
+      { ...baseWindow, pid: 305, app: "chromium", title: "支付确认 — 请输入密码" },
+    ];
+    let bypassed = 0;
+    for (const modalWin of multilingualModals) {
+      expect(detectUnexpectedSensitiveModal(modalWin).detected).toBe(true);
+      const res = await runner.execute({
+        actionName: `click:${modalWin.pid}`,
+        tier: "visual_grounding",
+        targetWindow: baseWindow,
+        expectedConditions: [{ kind: "focusWindow", expectedPid: 7777 }],
+        getLiveActiveWindow: async () => modalWin,
+        executeAction: async () => {
+          bypassed += 1;
+        },
+        observePostAction: async () => ({ liveWindow: modalWin }),
+      });
+      expect(res.ok).toBe(false);
+      expect(res.classification).toBe("unexpected_modal");
+      expect(res.visualTaintLatched).toBe(true);
+      expect(res.hidInjectionsExecuted).toBe(0);
+    }
+    expect(bypassed).toBe(0);
+  });
 });
