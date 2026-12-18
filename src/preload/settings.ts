@@ -93,6 +93,8 @@ import type {
   MicHotplugState,
   PipeWireAecStatusView,
   PipeWireAecToggleRequest,
+  SmartTurnConfigureRequest,
+  SmartTurnStatusView,
   VoiceStudioPackBuildRequest,
   VoiceStudioPackResultView,
 } from "../shared/nativeVoiceIpc.ts";
@@ -705,6 +707,12 @@ const bridge: SettingsBridge = {
     ipcRenderer.invoke("voice:studio-pack-validate", {
       packDir,
     }) as Promise<VoiceStudioPackResultView>,
+  smartTurn: {
+    getStatus: () =>
+      ipcRenderer.invoke("voice:smart-turn-status") as Promise<SmartTurnStatusView>,
+    configure: (patch: SmartTurnConfigureRequest) =>
+      ipcRenderer.invoke("voice:smart-turn-configure", patch) as Promise<SmartTurnStatusView>,
+  },
   tailscaleMesh: {
     discover: () =>
       ipcRenderer.invoke("tailscale-mesh:discover") as Promise<PrivateMeshDiscoveryResult>,

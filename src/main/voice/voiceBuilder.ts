@@ -34,6 +34,7 @@ import {
   type MoonshineStreamingEvent,
 } from "../../core/voice/listener.ts";
 import { OnnxVoice } from "../../core/voice/onnxVoice.ts";
+import { createSmartTurnV3OnnxSessionLoader } from "../../core/voice/smartTurnOnnx.ts";
 import type { SelfEchoDetector } from "../../core/voice/selfEcho.ts";
 import type { SelfEcho } from "../../core/voice/selfEchoWords.ts";
 import { Speaker } from "../../core/voice/speaker.ts";
@@ -350,9 +351,16 @@ export async function buildDesktopVoiceStack(ctx: VoiceBuilderContext): Promise<
   });
 
   const recogniseLang = LANGUAGES[language].recognise;
+  const smartTurnLoader = createSmartTurnV3OnnxSessionLoader({ cacheDir });
+  const smartTurnCompleteThreshold = voice.smartTurnThreshold ?? 0.65;
+  const smartTurnHoldNod = voice.smartTurnHoldNod !== false;
   const activeEndpointDetector =
     deps.endpointDetector ??
     new SmartTurnV3EndpointDetector({
+      optInOnnx: true,
+      loadOnnxSession: smartTurnLoader,
+      completeThreshold: smartTurnCompleteThreshold,
+      holdNodEnabled: smartTurnHoldNod,
       resourceGovernor: ctx.resolveResourceGovernor,
     });
 
@@ -416,8 +424,13 @@ export async function buildDesktopVoiceStack(ctx: VoiceBuilderContext): Promise<
           ((audio16k) => earsRef?.transcribeWindowIfLoaded(audio16k) ?? Promise.resolve("")),
       },
       smartTurn: {
+        optInOnnx: true,
+        loadOnnxSession: smartTurnLoader,
+        completeThreshold: smartTurnCompleteThreshold,
+        holdNodEnabled: smartTurnHoldNod,
         resourceGovernor: ctx.resolveResourceGovernor,
       },
+      holdNodEnabled: smartTurnHoldNod,
       prefetcher: {
         executors: deps.speculativePrefetchExecutors,
       },
@@ -425,6 +438,14 @@ export async function buildDesktopVoiceStack(ctx: VoiceBuilderContext): Promise<
       language,
       ttsTierOptions: ctx.resolveStreamingTtsTierOptions(),
       onBargeIn: () => ctx.triggerSpeechInterruption(),
+      onHoldHesitation: (ev) => {
+        ctx.sendVoice({
+          type: "hold-nod",
+          silenceMs: ev.silenceMs,
+          probability: ev.completenessProbability,
+          amplitude: ev.cue.amplitude,
+        });
+      },
       nowMs: ctx.nowMs,
     });
     activeStreamingCascade.setHandsOff(deps.config.value.handsOff === true);
@@ -450,6 +471,15 @@ export async function buildDesktopVoiceStack(ctx: VoiceBuilderContext): Promise<
       if (!ctx.isListening()) return;
       void ctx.captureSpatialForTurn();
       ctx.triggerSpeechInterruption(event);
+    },
+    onHoldHesitation: (ev) => {
+      if (!ctx.isListening()) return;
+      ctx.sendVoice({
+        type: "hold-nod",
+        silenceMs: ev.silenceMs,
+        probability: ev.completenessProbability,
+        amplitude: ev.cue.amplitude,
+      });
     },
     onState: (state) => {
       if (ctx.isListening()) ctx.sendVoice({ type: "state", state });

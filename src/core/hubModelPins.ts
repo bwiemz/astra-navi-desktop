@@ -1487,8 +1487,15 @@ export interface OptInVoiceModelPin {
   readonly license: string;
   readonly repo: string;
   readonly revision: string;
+  readonly githubRepo?: string;
+  readonly githubRevision?: string;
   readonly filePath: string;
   readonly file: {
+    readonly size: number;
+    readonly sha256: string;
+  };
+  readonly gpuFilePath?: string;
+  readonly gpuFile?: {
     readonly size: number;
     readonly sha256: string;
   };
@@ -1508,32 +1515,61 @@ export interface OptInVoiceModelPin {
 export const MAX_BYO_VOICE_ONNX_BYTES = 256 * 1024 * 1024;
 
 /**
- * Explicit opt-in ONNX pin scaffolding for Pipecat `smart-turn-v3` (`int8`) semantic endpointing
- * and Moonshine v2 incremental streaming checkpoints.
+ * Verified Phase v7.0 upstream cryptographic pin for `pipecat-ai/smart-turn-v3` (`BSD-2-Clause`).
+ * Commit SHAs, file sizes, and LFS SHA-256 digests verified directly against Hugging Face and GitHub.
+ */
+export const SMART_TURN_V3_PIN = {
+  id: "smart-turn-v3-int8",
+  spdxLicense: "BSD-2-Clause",
+  hfRepo: "pipecat-ai/smart-turn-v3",
+  hfRevision: "f766f81d3cfdf7737ac64aad813d91bbfd56bf93",
+  githubRepo: "pipecat-ai/smart-turn",
+  githubRevision: "4e12f2bbef04e47c348836f57100885f6973a5ae",
+  cpu: {
+    filePath: "smart-turn-v3.2-cpu.onnx",
+    size: 8_679_182,
+    sha256: "2bb026316b14a660486a75b1733cd3fbab8c2fd0314dc9af7be49f8cca967e4f",
+  },
+  gpu: {
+    filePath: "smart-turn-v3.2-gpu.onnx",
+    size: 32_411_198,
+    sha256: "ab8dc64b88713f90b571c15b714bd1330e6c883cad8763dacf65c9376dc539be",
+  },
+} as const;
+
+/**
+ * Explicit opt-in ONNX pins for Pipecat `smart-turn-v3` (`int8` verified upstream in Phase v7.0)
+ * and Moonshine v2 incremental streaming checkpoints (still unverified placeholders -> fail closed).
  *
  * Kept strictly separate from `HUB_MODEL_PINS` (preserving the 6 core transformers.js pins and
- * `npm run check:model-sizes`). Entries remain `verifiedUpstreamPin: false` until replaced with
- * live-verified upstream commit SHAs + SHA-256 digests so remote fetches fail closed by default.
+ * `npm run check:model-sizes`).
  */
 export const OPT_IN_VOICE_MODEL_PINS: Readonly<Record<OptInVoiceModelId, OptInVoiceModelPin>> = {
   "smart-turn-v3-int8": {
     id: "smart-turn-v3-int8",
     name: "Pipecat Smart Turn v3 (ONNX int8)",
     role: "semantic-endpointing",
-    license: "BSD-2-Clause",
-    repo: "pipecat-ai/smart-turn-v3",
-    revision: "0000000000000000000000000000000000000000",
-    filePath: "smart-turn-v3.2-cpu.onnx",
+    license: SMART_TURN_V3_PIN.spdxLicense,
+    repo: SMART_TURN_V3_PIN.hfRepo,
+    revision: SMART_TURN_V3_PIN.hfRevision,
+    githubRepo: SMART_TURN_V3_PIN.githubRepo,
+    githubRevision: SMART_TURN_V3_PIN.githubRevision,
+    filePath: SMART_TURN_V3_PIN.cpu.filePath,
     file: {
-      size: 8_600_000,
-      sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      size: SMART_TURN_V3_PIN.cpu.size,
+      sha256: SMART_TURN_V3_PIN.cpu.sha256,
+    },
+    gpuFilePath: SMART_TURN_V3_PIN.gpu.filePath,
+    gpuFile: {
+      size: SMART_TURN_V3_PIN.gpu.size,
+      sha256: SMART_TURN_V3_PIN.gpu.sha256,
     },
     sampleRate: 16_000,
     maxWindowSeconds: 8,
     defaultEnabled: false,
     optInOnly: true,
     cpuOnly: true,
-    verifiedUpstreamPin: false,
+    verifiedUpstreamPin: true,
   },
   "moonshine-v2-streaming-tiny": {
     id: "moonshine-v2-streaming-tiny",

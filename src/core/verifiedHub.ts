@@ -5,7 +5,12 @@ import { Readable } from "node:stream";
 import { pipeline as streamPipeline } from "node:stream/promises";
 import type { ReadableStream as WebReadableStream } from "node:stream/web";
 import { renameReplacing, tempPathBeside } from "./durableFile.ts";
-import { HUB_MODEL_PINS, type HubPinnedFile, type HubPinnedRepo } from "./hubModelPins.ts";
+import {
+  HUB_MODEL_PINS,
+  SMART_TURN_V3_PIN,
+  type HubPinnedFile,
+  type HubPinnedRepo,
+} from "./hubModelPins.ts";
 import { openNoFollow } from "./noFollowOpen.ts";
 import {
   bytesMatchPin,
@@ -453,4 +458,110 @@ export async function downloadPinnedFiles(
   });
   cache.downloadSwitch = downloadSwitch;
   for (const file of options.files) await cache.ensureFile(options.repo, file);
+}
+
+/**
+ * Verified Phase v7.0 Hugging Face pin registry for opt-in voice ONNX models
+ * (`pipecat-ai/smart-turn-v3`, `BSD-2-Clause`, commit `f766f81d3cfdf7737ac64aad813d91bbfd56bf93`).
+ * Kept distinct from `HUB_MODEL_PINS` so core transformers.js pins stay unchanged.
+ */
+export const OPT_IN_VOICE_HUB_PINS: Readonly<Record<string, HubPinnedRepo>> = {
+  [SMART_TURN_V3_PIN.hfRepo]: {
+    revision: SMART_TURN_V3_PIN.hfRevision,
+    files: {
+      [SMART_TURN_V3_PIN.cpu.filePath]: {
+        size: SMART_TURN_V3_PIN.cpu.size,
+        sha256: SMART_TURN_V3_PIN.cpu.sha256,
+      },
+      [SMART_TURN_V3_PIN.gpu.filePath]: {
+        size: SMART_TURN_V3_PIN.gpu.size,
+        sha256: SMART_TURN_V3_PIN.gpu.sha256,
+      },
+    },
+  },
+};
+
+export type SmartTurnV3Variant = "cpu" | "gpu";
+
+/** Returns the exact commit-pinned Hugging Face resolve URL and SHA-256 metadata for `smart-turn-v3`. */
+export function smartTurnV3ArtifactPin(variant: SmartTurnV3Variant = "cpu"): {
+  repo: string;
+  revision: string;
+  githubRepo: string;
+  githubRevision: string;
+  spdxLicense: string;
+  filePath: string;
+  size: number;
+  sha256: string;
+  url: string;
+} {
+  const artifact = variant === "gpu" ? SMART_TURN_V3_PIN.gpu : SMART_TURN_V3_PIN.cpu;
+  return {
+    repo: SMART_TURN_V3_PIN.hfRepo,
+    revision: SMART_TURN_V3_PIN.hfRevision,
+    githubRepo: SMART_TURN_V3_PIN.githubRepo,
+    githubRevision: SMART_TURN_V3_PIN.githubRevision,
+    spdxLicense: SMART_TURN_V3_PIN.spdxLicense,
+    filePath: artifact.filePath,
+    size: artifact.size,
+    sha256: artifact.sha256,
+    url: `${DEFAULT_REMOTE_HOST}${SMART_TURN_V3_PIN.hfRepo}/resolve/${SMART_TURN_V3_PIN.hfRevision}/${artifact.filePath}`,
+  };
+}
+
+/**
+ * Verifies a local `smart-turn-v3` ONNX weight file fail-closed against its exact pinned SHA-256
+ * using `openNoFollow` (refusing symlinks and corrupted/tampered weights).
+ */
+export async function verifySmartTurnV3LocalFile(
+  filePath: string,
+  variant: SmartTurnV3Variant = "cpu",
+): Promise<
+  | { ok: true; filePath: string; sha256: string; size: number; bytes: Uint8Array }
+  | { ok: false; reason: string }
+> {
+  const pin = smartTurnV3ArtifactPin(variant);
+  let handle: FileHandle;
+  try {
+    handle = await openNoFollow(filePath, fsConstants.O_RDONLY);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    return {
+      ok: false,
+      reason:
+        code === "ELOOP"
+          ? `Refused symlink at smart-turn-v3 weight path (${filePath}).`
+          : `smart-turn-v3 weight file unavailable (${code ?? "open failed"}).`,
+    };
+  }
+  try {
+    const st = await handle.stat();
+    if (!st.isFile()) {
+      return { ok: false, reason: "smart-turn-v3 weight path is not a regular file." };
+    }
+    if (st.size !== pin.size) {
+      return {
+        ok: false,
+        reason: `smart-turn-v3 size mismatch: expected ${pin.size} B, got ${st.size} B.`,
+      };
+    }
+    const raw = await handle.readFile();
+    const check = bytesMatchPin(raw, { sha256: pin.sha256 });
+    if (!check.ok) {
+      raw.fill(0);
+      return {
+        ok: false,
+        reason: `smart-turn-v3 SHA-256 mismatch: expected ${pin.sha256}, got ${check.actual}.`,
+      };
+    }
+    return {
+      ok: true,
+      filePath,
+      sha256: pin.sha256,
+      size: raw.byteLength,
+      bytes: new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength),
+    };
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
 }

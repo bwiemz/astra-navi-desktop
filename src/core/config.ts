@@ -122,6 +122,12 @@ export const ConfigSchema = z.object({
    */
   fittingTools: z.boolean().default(false),
   /**
+   * Phase v7.0 2-tier immutable deferred tool scaling (`tool_search` + `invoke_tool` in `< 2,200`
+   * Tier-0 prefix tokens): `"auto"` engages automatically at `>= 100` tools, `"on"` engages at
+   * `> 45` tools, `"off"` keeps legacy flat routing.
+   */
+  deferredToolCatalog: z.enum(["auto", "on", "off"]).default("auto"),
+  /**
    * Write the record of each reply (what was asked, the tools on offer, each call and its
    * answer, what she said, which checks stepped in) to a file in her data folder. The
    * last few are always kept in memory for the page that shows them; this keeps them
@@ -260,6 +266,10 @@ export const ConfigSchema = z.object({
       omniAudioEar: z.boolean().optional(),
       /** Opt-in full-duplex Talker-Reasoner spoken turn orchestrator (preserves MCP10 & OutcomeLedger; off by default). */
       talkerReasoner: z.boolean().optional(),
+      /** Smart Turn v3 semantic endpointing completion threshold (`0.35..0.95`, default `0.65`). */
+      smartTurnThreshold: z.number().min(0.35).max(0.95).optional(),
+      /** Emit subtle non-interrupting avatar backchannel nods on Smart Turn v3 hesitation holds (`> 600 ms`, default `true`). */
+      smartTurnHoldNod: z.boolean().optional(),
     })
     .prefault({}),
   /** Her hands are off the controls: she can look things up and talk, and change nothing. */

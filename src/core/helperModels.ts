@@ -3,6 +3,7 @@ import { join } from "node:path";
 import {
   HUB_MODEL_PINS,
   isOptInVoiceModelPinVerified,
+  SMART_TURN_V3_PIN,
   type HubPinnedRepo,
   type OptInVoiceModelId,
 } from "./hubModelPins.ts";
@@ -383,6 +384,12 @@ export interface OptInVoiceHelperSpec {
   readonly pinId: OptInVoiceModelId;
   readonly name: string;
   readonly repo: string;
+  readonly spdxLicense: string;
+  readonly revision?: string;
+  readonly githubRepo?: string;
+  readonly githubRevision?: string;
+  readonly cpuFile?: { readonly filePath: string; readonly size: number; readonly sha256: string };
+  readonly gpuFile?: { readonly filePath: string; readonly size: number; readonly sha256: string };
   readonly purpose: string;
   readonly without: string;
   readonly approxBytes: number;
@@ -390,9 +397,9 @@ export interface OptInVoiceHelperSpec {
 }
 
 /**
- * Metadata for optional Phase 4 voice ONNX accelerators (`smart-turn-v3` int8 endpointing and
- * Moonshine v2 streaming). Kept separate from `HELPER_MODEL_KEYS` so core config keys and
- * `HUB_MODEL_PINS` stay strictly synchronized with `npm run check:model-sizes`.
+ * Metadata for optional voice ONNX accelerators (`smart-turn-v3` int8 endpointing — verified
+ * upstream pin in Phase v7.0 — and Moonshine v2 streaming). Kept separate from `HELPER_MODEL_KEYS`
+ * so core config keys and `HUB_MODEL_PINS` stay strictly synchronized with `npm run check:model-sizes`.
  */
 export const OPT_IN_VOICE_HELPER_SPECS: Readonly<Record<OptInVoiceHelperKey, OptInVoiceHelperSpec>> =
   {
@@ -400,10 +407,16 @@ export const OPT_IN_VOICE_HELPER_SPECS: Readonly<Record<OptInVoiceHelperKey, Opt
       key: "smartTurnV3",
       pinId: "smart-turn-v3-int8",
       name: "Pipecat Smart Turn v3 (int8)",
-      repo: "pipecat-ai/smart-turn-v3",
+      repo: SMART_TURN_V3_PIN.hfRepo,
+      spdxLicense: SMART_TURN_V3_PIN.spdxLicense,
+      revision: SMART_TURN_V3_PIN.hfRevision,
+      githubRepo: SMART_TURN_V3_PIN.githubRepo,
+      githubRevision: SMART_TURN_V3_PIN.githubRevision,
+      cpuFile: SMART_TURN_V3_PIN.cpu,
+      gpuFile: SMART_TURN_V3_PIN.gpu,
       purpose: "scores conversational turn completion on 180 ms pauses for sub-500ms voice replies",
       without: "she uses the built-in zero-dependency prosody and lexical endpointing fallback",
-      approxBytes: 8_400_000,
+      approxBytes: SMART_TURN_V3_PIN.cpu.size,
       defaultEnabled: false,
     },
     moonshineV2Streaming: {
@@ -411,6 +424,7 @@ export const OPT_IN_VOICE_HELPER_SPECS: Readonly<Record<OptInVoiceHelperKey, Opt
       pinId: "moonshine-v2-streaming-small",
       name: "Moonshine v2 Streaming Small",
       repo: "UsefulSensors/moonshine-streaming-small",
+      spdxLicense: "MIT",
       purpose: "streams incremental English speech partials in bounded sliding windows",
       without: "she uses Moonshine Base ONNX with bounded sliding-window streaming",
       approxBytes: 98_000_000,

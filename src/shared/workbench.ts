@@ -3,6 +3,7 @@ import type { StudioToolsBridge } from "./studioTools.ts";
 import type { WebMcpWorkbenchBridge } from "./v61IfcWebMcpIpc.ts";
 import type { ProjectGraphWorkbenchBridge } from "./v64ProjectGraphIpc.ts";
 import type { A2aFleetWorkbenchBridge } from "./v64A2aFleetIpc.ts";
+import type { ToolCatalogWorkbenchBridge } from "./v70ToolCatalogIpc.ts";
 import type { Wave2Bridge } from "./wave2Control.ts";
 
 /**
@@ -20,7 +21,8 @@ export type WorkbenchTab =
   | "extensions"
   | "browser"
   | "project-graph"
-  | "fleet";
+  | "fleet"
+  | "tool-catalog";
 
 export interface WorkbenchTabMeta {
   id: WorkbenchTab;
@@ -43,6 +45,11 @@ export const WORKBENCH_TABS: readonly WorkbenchTabMeta[] = [
     shortDesc: "Bi-temporal facts, AST symbols & L0-L3 mastery",
   },
   { id: "fleet", label: "Personal Fleet DAG", shortDesc: "AAIF A2A peers, signed cards & mission DAG" },
+  {
+    id: "tool-catalog",
+    label: "Tool Catalog & Search",
+    shortDesc: "2-tier prefix budget, BM25+TDWA & MCP10",
+  },
 ];
 
 export interface WorkbenchBridge {
@@ -52,6 +59,7 @@ export interface WorkbenchBridge {
   webMcp: WebMcpWorkbenchBridge;
   projectGraph: ProjectGraphWorkbenchBridge;
   a2aFleet: A2aFleetWorkbenchBridge;
+  toolCatalog: ToolCatalogWorkbenchBridge;
   onSelectTab(cb: (tab: WorkbenchTab) => void): () => void;
   /** Her repair log changed: the Repair log card reads it again. Carries nothing. */
   onRepairsChanged(cb: () => void): () => void;

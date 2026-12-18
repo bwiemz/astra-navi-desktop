@@ -5,6 +5,7 @@ import type { ConfigStore } from "../core/config.ts";
 import type { EncryptedStore } from "../core/encryptedStore.ts";
 import type { EpisodicGraph } from "../core/episodic.ts";
 import type { ExclusionPolicy } from "../core/exclusionPolicy.ts";
+import type { McpHub } from "../core/mcpClient.ts";
 import type { McpLockfileStore } from "../core/mcpLockfile.ts";
 import type { MemoryStore } from "../core/memory.ts";
 import type { ApprovalDesk } from "../core/missionApproval.ts";
@@ -27,6 +28,7 @@ import { createA2aFleetIpc } from "./a2aFleetIpc.ts";
 import { createMissionControlIpc, type MissionControlDeps } from "./missionControlIpc.ts";
 import { createProjectGraphIpc } from "./projectGraphIpc.ts";
 import { createStudioToolsIpc } from "./studioToolsIpc.ts";
+import { createToolCatalogIpc } from "./toolCatalogIpc.ts";
 import { createWave2Ipc } from "./wave2Ipc.ts";
 import { createWebMcpIpc } from "./webMcpIpc.ts";
 import { attachNavigationGuards, buildHardenedWebPreferences } from "./windowSecurity.ts";
@@ -64,6 +66,7 @@ export interface WorkbenchDeps {
   traces: TraceKeeper;
   recall(): Recall | null;
   brain(): Brain | null;
+  mcpHub?(): McpHub | null;
   roomProtocols?(): RoomProtocolsController | null;
   projectGraph?(): ProjectGraphController | null;
   a2aFleet?(): A2aFleetController | null;
@@ -170,6 +173,15 @@ export function createWorkbenchController(deps: WorkbenchDeps): WorkbenchControl
     assertDataUnlocked: deps.assertDataUnlocked,
     isAuthorizedSender: fromWorkbenchWindow,
   });
+  const toolCatalogIpc = createToolCatalogIpc({
+    config: deps.config,
+    brain: deps.brain,
+    mcpHub: deps.mcpHub,
+    roomProtocols: deps.roomProtocols,
+    a2aFleet: deps.a2aFleet,
+    assertDataUnlocked: deps.assertDataUnlocked,
+    isAuthorizedSender: fromWorkbenchWindow,
+  });
 
   function sendTab(win: BrowserWindow, tab: WorkbenchTab): void {
     win.webContents.send("workbench:select-tab", tab);
@@ -225,6 +237,7 @@ export function createWorkbenchController(deps: WorkbenchDeps): WorkbenchControl
     webMcpIpc.registerIpc();
     projectGraphIpc.registerIpc();
     a2aFleetIpc.registerIpc();
+    toolCatalogIpc.registerIpc();
   }
 
   return {

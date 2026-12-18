@@ -516,6 +516,40 @@ export const USER_FACING_REGISTRY: readonly UserFacingWiringEntry[] = [
     notes: "Mounted v6.4 Track 2: cross-machine AAIF A2A + MCP Personal Fleet Orchestrator (signed Ed25519 Agent Cards, pre-transmit pinned-mTLS HTTPS, Mission DAG execution, local Owner + Phone/Watch CrossDeviceApprovalToken write gate, 0-orphan crash recovery) -> a2aFleetHandlers + a2aFleetIpc -> preload workbench a2aFleet -> Workbench Personal Fleet DAG tab.",
   },
   {
+    id: "smartTurnV3",
+    status: "mounted",
+    coreModule: "src/core/voice/smartTurnOnnx.ts",
+    daemonOrMainModule: "src/main/voiceControl.ts",
+    mainIpcModule: "src/main/settingsHandlers/voiceHardwareIpc.ts",
+    preloadModule: "src/preload/settings.ts",
+    preloadChannel: "voice:smart-turn-status",
+    mainChannelConst: "NATIVE_VOICE_IPC_CHANNELS.smartTurnStatus",
+    preloadSymbol: "smartTurn",
+    uiOrCliOrMobileSurface: "src/renderer/src/settings/smartTurnController.ts",
+    domAnchors: [
+      "smart-turn-root",
+      "smart-turn-session-badge",
+      "smart-turn-threshold-slider",
+      "smart-turn-hold-nod-toggle",
+    ],
+    notes: "Mounted v7.0 Track 2: pinned pipecat-ai/smart-turn-v3 (BSD-2-Clause, lazy onnxruntime-node Whisper 80-mel log-mel) + hesitation hold (>600 ms) subtle avatar nods -> voiceControl + voiceHardwareIpc -> preload/settings.ts smartTurn -> Settings Voice & Latency card.",
+  },
+  {
+    id: "deferredToolCatalog",
+    status: "mounted",
+    coreModule: "src/core/deferredToolCatalog.ts",
+    daemonOrMainModule: "src/core/brain.ts",
+    mainIpcModule: "src/main/toolCatalogIpc.ts",
+    preloadModule: "src/preload/workbench.ts",
+    preloadChannel: "tool-catalog:snapshot",
+    mainChannelConst: "TOOL_CATALOG_IPC_CHANNELS.snapshot",
+    preloadSymbol: "toolCatalog",
+    uiOrCliOrMobileSurface: "src/renderer/src/workbench/toolCatalogPanel.ts",
+    uiBridgeCaller: "src/renderer/src/workbench/main.ts",
+    domAnchors: ["tab-tool-catalog", "panel-tool-catalog"],
+    notes: "Mounted v7.0 Track 2: 2-tier immutable deferred tool scaling (45 -> 200+ tools in <2,200 Tier-0 prefix tokens, hybrid BM25 + ScaleMCP TDWA, 100% grammarGuard + guarded() + MCP10 + ToolSequenceGuard + ShadowIfcTracker enforcement on invoke_tool) -> brain + toolCatalogIpc -> preload/workbench.ts toolCatalog -> Workbench Tool Catalog & Search tab.",
+  },
+  {
     id: "ttcKvTelemetry",
     status: "mounted",
     coreModule: "src/core/ttcRouter.ts",
@@ -662,6 +696,7 @@ function loadRendererDomCorpus(): string {
     "src/renderer/src/settingsPanels/dreamingCompartmentsPanel.ts",
     "src/renderer/src/settingsPanels/householdRoomsPanel.ts",
     "src/renderer/src/settingsPanels/reachyEmbodimentPanel.ts",
+    "src/renderer/src/settingsPanels/smartTurnPanel.ts",
   ];
   return files
     .map((rel) => join(ROOT, rel))

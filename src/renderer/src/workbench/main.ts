@@ -10,6 +10,7 @@ import type { Wave2Snapshot } from "../../../shared/wave2Control.ts";
 import type { WebMcpInspectorSnapshot } from "../../../shared/v61IfcWebMcpIpc.ts";
 import type { ProjectGraphWorkbenchSnapshot } from "../../../shared/v64ProjectGraphIpc.ts";
 import type { A2aFleetSnapshot } from "../../../shared/v64A2aFleetIpc.ts";
+import type { ToolCatalogSnapshotView } from "../../../shared/v70ToolCatalogIpc.ts";
 import { WORKBENCH_TABS, type WorkbenchBridge, type WorkbenchTab } from "../../../shared/workbench.ts";
 import { renderMemoryPanel } from "../mission-control/memory.ts";
 import { renderMissionsPanel } from "../mission-control/missions.ts";
@@ -23,6 +24,10 @@ import {
   renderWorkbenchProjectTimelineGraphPanel,
   type ProjectTimelineGraphUiState,
 } from "./projectTimelineGraph.ts";
+import {
+  renderWorkbenchToolCatalogPanel,
+  type ToolCatalogUiState,
+} from "./toolCatalogPanel.ts";
 import { renderWorkbenchXrayPanel } from "./turnXray.ts";
 import { renderWorkbenchWave2Panel } from "./wave2Panel.ts";
 
@@ -53,6 +58,7 @@ const panelMap: Record<WorkbenchTab, HTMLElement> = {
   browser: requireEl<HTMLElement>("panel-browser"),
   "project-graph": requireEl<HTMLElement>("panel-project-graph"),
   fleet: requireEl<HTMLElement>("panel-fleet"),
+  "tool-catalog": requireEl<HTMLElement>("panel-tool-catalog"),
 };
 const navButtons = Array.from(document.querySelectorAll<HTMLButtonElement>(".wb-nav-btn"));
 
@@ -65,7 +71,13 @@ let lastWave2: Wave2Snapshot | null = null;
 let lastWebMcp: WebMcpInspectorSnapshot | null = null;
 let lastProjectGraph: ProjectGraphWorkbenchSnapshot | null = null;
 let lastA2aFleet: A2aFleetSnapshot | null = null;
+let lastToolCatalog: ToolCatalogSnapshotView | null = null;
 const xrayState = { selectedTurnId: null as string | null };
+const toolCatalogUiState: ToolCatalogUiState = {
+  query: "",
+  category: "all",
+  lastSearch: null,
+};
 const projectGraphUiState: ProjectTimelineGraphUiState = {
   selectedProjectId: "",
   showSuperseded: true,
@@ -104,6 +116,9 @@ function selectTab(next: WorkbenchTab): void {
   }
   if (next === "fleet" && !lastA2aFleet) {
     void refreshA2aFleetOnly();
+  }
+  if (next === "tool-catalog" && !lastToolCatalog) {
+    void refreshToolCatalogOnly();
   }
 }
 
@@ -152,6 +167,26 @@ async function refreshA2aFleetOnly(): Promise<void> {
         await refreshA2aFleetOnly();
       },
     });
+  } catch (error) {
+    setStatus(error instanceof Error ? error.message : String(error));
+  }
+}
+
+async function refreshToolCatalogOnly(): Promise<void> {
+  try {
+    lastToolCatalog = await window.workbench.toolCatalog.getSnapshot();
+    renderWorkbenchToolCatalogPanel(
+      panelMap["tool-catalog"],
+      lastToolCatalog,
+      toolCatalogUiState,
+      {
+        toolCatalog: window.workbench.toolCatalog,
+        setStatus,
+        refresh: async () => {
+          await refreshToolCatalogOnly();
+        },
+      },
+    );
   } catch (error) {
     setStatus(error instanceof Error ? error.message : String(error));
   }
@@ -373,22 +408,46 @@ function renderAll(): void {
       refresh,
     });
   }
+  if (lastToolCatalog) {
+    renderWorkbenchToolCatalogPanel(
+      panelMap["tool-catalog"],
+      lastToolCatalog,
+      toolCatalogUiState,
+      {
+        toolCatalog: window.workbench.toolCatalog,
+        setStatus,
+        refresh: async () => {
+          await refreshToolCatalogOnly();
+        },
+      },
+    );
+  }
 }
 
 async function refresh(): Promise<void> {
   refreshBtn.disabled = true;
   try {
-    const [mcRes, policyRes, xrayRes, avatarRes, wave2Res, webMcpRes, projectGraphRes, fleetRes] =
-      await Promise.allSettled([
-        window.workbench.missionControl.getSnapshot(),
-        window.workbench.studioTools.getPolicyComposerSnapshot(),
-        window.workbench.studioTools.getTurnXraySnapshot(),
-        window.workbench.studioTools.getAvatarStudioSnapshot(),
-        window.workbench.wave2.getSnapshot(),
-        window.workbench.webMcp.getStatus(),
-        window.workbench.projectGraph.getSnapshot(projectGraphUiState.selectedProjectId || undefined),
-        window.workbench.a2aFleet.getStatus(),
-      ]);
+    const [
+      mcRes,
+      policyRes,
+      xrayRes,
+      avatarRes,
+      wave2Res,
+      webMcpRes,
+      projectGraphRes,
+      fleetRes,
+      toolCatalogRes,
+    ] = await Promise.allSettled([
+      window.workbench.missionControl.getSnapshot(),
+      window.workbench.studioTools.getPolicyComposerSnapshot(),
+      window.workbench.studioTools.getTurnXraySnapshot(),
+      window.workbench.studioTools.getAvatarStudioSnapshot(),
+      window.workbench.wave2.getSnapshot(),
+      window.workbench.webMcp.getStatus(),
+      window.workbench.projectGraph.getSnapshot(projectGraphUiState.selectedProjectId || undefined),
+      window.workbench.a2aFleet.getStatus(),
+      window.workbench.toolCatalog.getSnapshot(),
+    ]);
     if (mcRes.status === "fulfilled") lastMc = mcRes.value as MissionControlM4Snapshot;
     if (policyRes.status === "fulfilled") lastPolicy = policyRes.value;
     if (xrayRes.status === "fulfilled") lastXray = xrayRes.value;
@@ -429,6 +488,21 @@ async function refresh(): Promise<void> {
         },
       });
     }
+    if (toolCatalogRes.status === "fulfilled") {
+      lastToolCatalog = toolCatalogRes.value;
+      renderWorkbenchToolCatalogPanel(
+        panelMap["tool-catalog"],
+        lastToolCatalog,
+        toolCatalogUiState,
+        {
+          toolCatalog: window.workbench.toolCatalog,
+          setStatus,
+          refresh: async () => {
+            await refreshToolCatalogOnly();
+          },
+        },
+      );
+    }
     renderAll();
     const firstErr = [
       mcRes,
@@ -439,6 +513,7 @@ async function refresh(): Promise<void> {
       webMcpRes,
       projectGraphRes,
       fleetRes,
+      toolCatalogRes,
     ].find((r): r is PromiseRejectedResult => r.status === "rejected");
     if (firstErr) {
       setStatus(
