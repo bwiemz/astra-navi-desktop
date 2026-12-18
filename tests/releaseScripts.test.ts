@@ -276,6 +276,21 @@ describe("release asset, legal, community & workflow completeness", () => {
 
   it("extracts bounded per-version release notes (<= 120,000 chars) and wires release-notes.md into release.yml", () => {
     const changelog = readFileSync(join(ROOT, "CHANGELOG.md"), "utf8");
+    const beta4 = extractReleaseNotes({
+      changelogText: changelog,
+      tag: "v1.0.0-beta.4",
+      repo: "bwiemz/astra-navi-desktop",
+    });
+    expect(beta4.matchedSection).toBe("1.0.0-beta.4");
+    expect(beta4.truncated).toBe(false);
+    expect(beta4.notes.length).toBeGreaterThan(200);
+    expect(beta4.notes.length).toBeLessThan(MAX_RELEASE_NOTES_CHARS);
+    expect(beta4.notes).toContain("## [1.0.0-beta.4]");
+    expect(beta4.notes).not.toContain("## [1.0.0-beta.3]");
+    expect(beta4.notes).toContain(
+      "https://github.com/bwiemz/astra-navi-desktop/blob/v1.0.0-beta.4/CHANGELOG.md",
+    );
+
     const beta3 = extractReleaseNotes({
       changelogText: changelog,
       tag: "v1.0.0-beta.3",
@@ -297,7 +312,7 @@ describe("release asset, legal, community & workflow completeness", () => {
       tag: "v9.9.9-nonexistent",
       repo: "bwiemz/astra-navi-desktop",
     });
-    expect(fallback.matchedSection).toBe("1.0.0-beta.3");
+    expect(fallback.matchedSection).toBe("1.0.0-beta.4");
     expect(fallback.notes.length).toBeLessThanOrEqual(MAX_RELEASE_NOTES_CHARS);
 
     // Hard-cap oversized synthetic changelog (200,000 chars) to <= 120,000 chars.
@@ -324,7 +339,7 @@ describe("release asset, legal, community & workflow completeness", () => {
         [
           join(ROOT, "scripts", "extract-release-notes.mjs"),
           "--tag",
-          "v1.0.0-beta.3",
+          "v1.0.0-beta.4",
           "--changelog",
           join(ROOT, "CHANGELOG.md"),
           "--out",
@@ -333,7 +348,7 @@ describe("release asset, legal, community & workflow completeness", () => {
         { cwd: ROOT, encoding: "utf8", timeout: 15_000 },
       );
       const written = readFileSync(outPath, "utf8");
-      expect(written).toBe(beta3.notes);
+      expect(written).toBe(beta4.notes);
 
       const hugePath = join(tmp, "HUGE_CHANGELOG.md");
       const hugeOut = join(tmp, "huge-notes.md");
