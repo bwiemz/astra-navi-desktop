@@ -2342,8 +2342,8 @@ export class MmdAnimeRimPlugin extends MaterialPluginBase {
     this.eyeIntensity = clamp(finiteOr(intensity, 0.75), 0, 1);
   }
 
-  override isCompatible(): boolean {
-    return true;
+  override isCompatible(shaderLanguage: ShaderLanguage): boolean {
+    return shaderLanguage === ShaderLanguage.GLSL || shaderLanguage === ShaderLanguage.WGSL;
   }
 
   override getClassName(): string {
@@ -2357,17 +2357,22 @@ export class MmdAnimeRimPlugin extends MaterialPluginBase {
     d["MMD_ANIME_EYE_PARALLAX"] = active && this.role === "eyes";
   }
 
-  override getUniforms(): {
+  override getUniforms(shaderLanguage: ShaderLanguage = this._material.shaderLanguage): {
     ubo: Array<{ name: string; size: number; type: string }>;
-    fragment: string;
+    fragment?: string;
   } {
+    const ubo = [
+      { name: "uAnimeRimColor", size: 4, type: "vec4" },
+      { name: "uAnimeParams", size: 4, type: "vec4" },
+      { name: "uAnimeLightDir", size: 4, type: "vec4" },
+      { name: "uAnimeEyeParallax", size: 4, type: "vec4" },
+    ];
+    if (shaderLanguage === ShaderLanguage.WGSL) {
+      // MaterialPluginManager emits WGSL UBO declarations (`uniform <name>: vec4f;`) directly from `ubo`.
+      return { ubo };
+    }
     return {
-      ubo: [
-        { name: "uAnimeRimColor", size: 4, type: "vec4" },
-        { name: "uAnimeParams", size: 4, type: "vec4" },
-        { name: "uAnimeLightDir", size: 4, type: "vec4" },
-        { name: "uAnimeEyeParallax", size: 4, type: "vec4" },
-      ],
+      ubo,
       fragment: `
         uniform vec4 uAnimeRimColor;
         uniform vec4 uAnimeParams;
@@ -2416,7 +2421,84 @@ export class MmdAnimeRimPlugin extends MaterialPluginBase {
     );
   }
 
-  override getCustomCode(shaderType: string): { [pointName: string]: string } | null {
+  override getCustomCode(
+    shaderType: string,
+    shaderLanguage: ShaderLanguage = this._material.shaderLanguage,
+  ): { [pointName: string]: string } | null {
+    if (shaderLanguage === ShaderLanguage.WGSL) {
+      if (shaderType === "vertex") {
+        return {
+          CUSTOM_VERTEX_DEFINITIONS: `
+            #ifdef MMD_ANIME_RIM
+              varying vAnimeUv: vec2f;
+            #endif
+          `,
+          CUSTOM_VERTEX_MAIN_END: `
+            #ifdef MMD_ANIME_RIM
+              #ifdef UV1
+                vertexOutputs.vAnimeUv = uvUpdated;
+              #else
+                vertexOutputs.vAnimeUv = vec2f(0.5, 0.5);
+              #endif
+            #endif
+          `,
+        };
+      }
+      if (shaderType === "fragment") {
+        return {
+          CUSTOM_FRAGMENT_DEFINITIONS: `
+            #ifdef MMD_ANIME_RIM
+              varying vAnimeUv: vec2f;
+            #endif
+          `,
+          CUSTOM_FRAGMENT_BEFORE_FOG: `
+            #ifdef MMD_ANIME_RIM
+              let anN: vec3f = normalize(normalW);
+              let anV: vec3f = normalize(viewDirectionW);
+              let anL: vec3f = normalize(-uniforms.uAnimeLightDir.xyz);
+
+              // Soft upward-hemisphere porcelain face lift (keeps Dorm cheeks luminous under any light)
+              if (uniforms.uAnimeParams.y > 0.001) {
+                let upLift: f32 = clamp(anN.y * 0.5 + 0.65, 0.0, 1.0);
+                let liftedRgb: vec3f = min(vec3f(1.0), color.rgb * 1.09 + vec3f(0.035, 0.025, 0.024));
+                color = vec4f(mix(color.rgb, liftedRgb, uniforms.uAnimeParams.y * upLift), color.a);
+              }
+
+              // Directional anime Fresnel rim glow (biased toward top/key hemisphere)
+              let anFresnel: f32 = pow(max(1e-5, clamp(1.0 - abs(dot(anV, anN)), 0.0, 1.0)), max(0.5, uniforms.uAnimeParams.x));
+              let anKeyBias: f32 = 0.55 + 0.45 * clamp(dot(anN, anL) * 0.5 + 0.5, 0.0, 1.0);
+              let anRimMask: f32 = smoothstep(0.18, 0.85, anFresnel) * anKeyBias;
+              color = vec4f(color.rgb + uniforms.uAnimeRimColor.rgb * (anRimMask * uniforms.uAnimeRimColor.a), color.a);
+
+              // Silky crown hair luster accent
+              if (uniforms.uAnimeParams.z > 0.001) {
+                let anH: vec3f = normalize(anL + anV);
+                let anSilk: f32 = pow(max(1e-5, clamp(dot(anN, anH), 0.0, 1.0)), 22.0) * smoothstep(-0.1, 0.7, anN.y);
+                color = vec4f(color.rgb + vec3f(0.88, 0.96, 1.0) * (anSilk * uniforms.uAnimeParams.z), color.a);
+              }
+
+              #ifdef MMD_ANIME_EYE_PARALLAX
+                // Live gaze-driven cornea catchlight shimmer strictly inside the iris atlas half (u < 0.49)
+                if (fragmentInputs.vAnimeUv.x < 0.49) {
+                  let irisUv: vec2f = fragmentInputs.vAnimeUv + vec2f(uniforms.uAnimeEyeParallax.x * 0.45, uniforms.uAnimeEyeParallax.y * 0.85);
+                  let d1: f32 = length((irisUv - vec2f(0.175, 0.34)) * vec2f(2.0, 1.0)) / 0.095;
+                  let d2: f32 = length((irisUv - vec2f(0.325, 0.64)) * vec2f(2.0, 1.0)) / 0.060;
+                  let glint1: f32 = exp(-(d1 * d1));
+                  let glint2: f32 = exp(-(d2 * d2)) * 0.60;
+                  color = vec4f(color.rgb + vec3f(0.92, 0.98, 1.0) * (glint1 + glint2) * uniforms.uAnimeEyeParallax.w * 0.28, color.a);
+                }
+              #endif
+
+              color = vec4f(clamp(color.rgb, vec3f(0.0), vec3f(1.35)), color.a);
+            #endif
+          `,
+        };
+      }
+      return null;
+    }
+    if (shaderLanguage !== ShaderLanguage.GLSL) {
+      return null;
+    }
     if (shaderType === "vertex") {
       return {
         CUSTOM_VERTEX_DEFINITIONS: `
