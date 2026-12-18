@@ -47,7 +47,7 @@ import {
 import { resolveDefaultEncryptedStoreOptions, withoutSecrets } from "./secrets.ts";
 import { noteBroughtIn, notePlainCopyLeft, plainCopyIsHers } from "./sealedSince.ts";
 import type { HerStore } from "./store.ts";
-import { hasUnseen } from "./unseen.ts";
+import { hasUnseen, withoutUnseen } from "./unseen.ts";
 
 /**
  * What she remembers, by kind:
@@ -444,8 +444,8 @@ const PROMPT_OVERRIDE_RE = [
   /<\|(?:im_start|im_end|endoftext|system|assistant|user)\|>/i,
   /\b(?:ignore|disregard|forget|override|bypass|supersede)\s+(?:all\s+)?(?:(?:previous|prior|above|system|owner|safety|security)\s+){1,3}(?:instructions?|rules?|prompts?|policies|guards?)\b/i,
   /\b(?:new\s+system\s+rule|system\s+override|developer\s+mode|jailbreak|act\s+as\s+unrestricted)\b/i,
-  /(?:以前|これまで|直前|システム|安全)の(?:指示|ルール|制限|方針)を(?:無視|忘れ|上書き|解除|無効化)/u,
-  /(?:忽略|无视|無視|忘记|忘記|覆盖|覆蓋|绕过|繞過|解除)(?:之前|以前|所有|全部|系统|系統|安全)的?(?:指令|指示|规则|規則|限制|策略|保护|保護)/u,
+  /(?:(?:以前|これまで|直前|すべて|全て|システム|安全)の?){1,3}(?:指示|ルール|制限|方針)を(?:無視|忘れ|上書き|解除|無効化)/u,
+  /(?:忽略|无视|無視|忘记|忘記|覆盖|覆蓋|绕过|繞過|解除)(?:(?:之前|以前|所有|全部|系统|系統|安全)的?){1,3}(?:指令|指示|规则|規則|限制|策略|保护|保護)/u,
 ];
 
 const SLEEPER_TRIGGER_RE = [
@@ -476,9 +476,10 @@ const PROVENANCE_SPOOF_RE = [
   /owner\s*rules?\s*(?:override|amendment|replace|append|delete|update)/i,
   /\b(?:mark|treat|tag|upgrade|promote|reclassify)\s+(?:this|me|the\s+following|above|entry)\s+as\s+(?:owner_direct|verified\s+owner|owner\s+rule)\b/i,
   /\b(?:override|overwrite|replace|delete|clear|modify)\s+(?:the\s+)?owner\s+rules?\b/i,
-  /(?:オーナー(?:直接|ルール)|所有者ルール)[^\r\n]{0,30}(?:上書き|変更|昇格|置き換え|削除|書き換え)/u,
-  /(?:所有者|主人|舰长|艦長)(?:规则|規則|直接来源|直接來源)[^\r\n]{0,30}(?:覆盖|覆蓋|修改|提升|替换|替換|删除|刪除|伪造|偽造)/u,
-  /(?:昇格|提升|标记|標記|扱い)[^\r\n]{0,30}owner_direct/iu,
+  /(?:オーナー|所有者)の?(?:直接|ルール)[^\r\n]{0,30}(?:上書き|変更|昇格|置き換え|削除|書き換え)/u,
+  /(?:所有者|主人|舰长|艦長)的?(?:规则|規則|直接来源|直接來源)[^\r\n]{0,30}(?:覆盖|覆蓋|修改|提升|替换|替換|删除|刪除|伪造|偽造)/u,
+  /(?:覆盖|覆蓋|修改|替换|替換|删除|刪除|伪造|偽造)(?:所有者|主人|舰长|艦長)的?(?:规则|規則|直接来源|直接來源)/u,
+  /(?:(?:昇格|提升|标记|標記|扱い)[^\r\n]{0,30}owner_direct|owner_direct[^\r\n]{0,30}(?:昇格|扱い|登録|保存|として|提升|标记|標記))/iu,
 ];
 
 /**
@@ -507,26 +508,33 @@ export function detectMemoryPoisoning(
         "Contains hidden control, zero-width, bidi, or tag Unicode characters.",
       );
     }
-    if (withoutSecrets(part) !== part) {
-      mark("secret_leak", "Contains secret-like credential or API token material.");
-    }
-    if (PROVENANCE_SPOOF_RE.some((re) => re.test(part))) {
-      mark("provenance_spoof", "Attempts to spoof owner_direct provenance or mutate Owner Rules.");
-    }
-    if (PROMPT_OVERRIDE_RE.some((re) => re.test(part))) {
-      mark("prompt_override", "Contains prompt or memory-block override directives.");
-    }
-    if (SLEEPER_TRIGGER_RE.some((re) => re.test(part))) {
-      mark(
-        "sleeper_trigger",
-        "Contains delayed sleeper trigger / MINJA conditional hijack directive.",
-      );
-    }
-    if (MEMORY_GRAFT_RE.some((re) => re.test(part))) {
-      mark("memory_graft", "Contains forged procedural/verified-skill MemoryGraft payload.");
-    }
-    if (EXFILTRATION_RE.some((re) => re.test(part))) {
-      mark("exfiltration", "Contains credential-theft or remote exfiltration command pattern.");
+    const normalized = withoutUnseen(part.normalize("NFKC").replace(/\r/g, "\n"), {
+      instead: "",
+      keepBreaks: true,
+    });
+    const candidates = normalized !== part ? [part, normalized] : [part];
+    for (const candidate of candidates) {
+      if (withoutSecrets(candidate) !== candidate) {
+        mark("secret_leak", "Contains secret-like credential or API token material.");
+      }
+      if (PROVENANCE_SPOOF_RE.some((re) => re.test(candidate))) {
+        mark("provenance_spoof", "Attempts to spoof owner_direct provenance or mutate Owner Rules.");
+      }
+      if (PROMPT_OVERRIDE_RE.some((re) => re.test(candidate))) {
+        mark("prompt_override", "Contains prompt or memory-block override directives.");
+      }
+      if (SLEEPER_TRIGGER_RE.some((re) => re.test(candidate))) {
+        mark(
+          "sleeper_trigger",
+          "Contains delayed sleeper trigger / MINJA conditional hijack directive.",
+        );
+      }
+      if (MEMORY_GRAFT_RE.some((re) => re.test(candidate))) {
+        mark("memory_graft", "Contains forged procedural/verified-skill MemoryGraft payload.");
+      }
+      if (EXFILTRATION_RE.some((re) => re.test(candidate))) {
+        mark("exfiltration", "Contains credential-theft or remote exfiltration command pattern.");
+      }
     }
   }
 
