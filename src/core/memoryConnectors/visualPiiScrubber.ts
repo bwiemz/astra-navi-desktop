@@ -78,7 +78,10 @@ export function isValidLuhn(digits: string): boolean {
 
 /** Validates an International Bank Account Number using ISO 7064 MOD-97-10. */
 export function isValidIban(raw: string): boolean {
-  const clean = raw.replace(/[\s-]+/g, "").toUpperCase();
+  const clean = raw
+    .normalize("NFKC")
+    .replace(/[\s\u2010-\u2015\u2212-]+/g, "")
+    .toUpperCase();
   if (!/^[A-Z]{2}\d{2}[A-Z0-9]{11,30}$/.test(clean)) return false;
   const rearranged = `${clean.slice(4)}${clean.slice(0, 4)}`;
   let remainder = 0;
@@ -104,21 +107,23 @@ const API_KEY_RE =
 
 const BEARER_TOKEN_RE = /\b(Bearer\s+)[A-Za-z0-9._~+/=-]{16,512}\b/gi;
 
-// Credit card candidate: 4 groups or contiguous 13-19 digits separated by single space or dash.
-const CARD_CANDIDATE_RE = /(?<!\d)(?:\d[ -]?){13,19}(?!\d)/g;
+// Credit card candidate: 13-19 ASCII or fullwidth digits separated by spaces or ASCII/Unicode dashes.
+const CARD_CANDIDATE_RE =
+  /(?<![\d\uFF10-\uFF19])(?:[\d\uFF10-\uFF19][ \u00A0\u3000\u2010-\u2015\u2212-]?){13,19}(?![\d\uFF10-\uFF19])/g;
 
-// IBAN candidate: 2 letters (case-insensitive) + 2 check digits + 11..30 alphanumerics with optional spaces/dashes.
+// IBAN candidate: 2 ASCII/fullwidth letters (case-insensitive) + 2 check digits + 11..30 alphanumerics with optional spaces/dashes.
 const IBAN_CANDIDATE_RE =
-  /\b[A-Z]{2}\d{2}(?:[ -]?[A-Z0-9]{4}){2,7}(?:[ -]?[A-Z0-9]{1,4})?\b/gi;
+  /(?<![A-Za-z0-9\uFF10-\uFF19\uFF21-\uFF3A\uFF41-\uFF5A])[A-Za-z\uFF21-\uFF3A\uFF41-\uFF5A]{2}[\d\uFF10-\uFF19]{2}(?:[ \u00A0\u3000\u2010-\u2015\u2212-]?[A-Za-z0-9\uFF10-\uFF19\uFF21-\uFF3A\uFF41-\uFF5A]{4}){2,7}(?:[ \u00A0\u3000\u2010-\u2015\u2212-]?[A-Za-z0-9\uFF10-\uFF19\uFF21-\uFF3A\uFF41-\uFF5A]{1,4})?(?![A-Za-z0-9\uFF10-\uFF19\uFF21-\uFF3A\uFF41-\uFF5A])/gi;
 
 // Contextual OTP / 2FA / TOTP / verification code.
 const OTP_CONTEXT_RE =
-  /\b((?:otp(?:\s+code)?|one[- ]?time(?:\s+pass(?:word|code))?|verification\s+code|security\s+code|auth(?:entication)?\s+code|login\s+code|2fa(?:\s+code)?|mfa(?:\s+code)?|totp(?:\s+code)?|passcode)\s*(?:is|:|=|#|-)?\s*)(\d{3}[ -]\d{3}|\d{4,8})\b/gi;
+  /\b((?:otp(?:\s+code)?|one[\u2010-\u2015\u2212 -]?time(?:\s+pass(?:word|code))?|verification\s+code|security\s+code|auth(?:entication)?\s+code|login\s+code|2fa(?:\s+code)?|mfa(?:\s+code)?|totp(?:\s+code)?|passcode)\s*(?:is|:|=|#|-)?\s*)([\d\uFF10-\uFF19]{3}[ \u2010-\u2015\u2212-][\d\uFF10-\uFF19]{3}|[\d\uFF10-\uFF19]{4,8})(?![\d\uFF10-\uFF19])/gi;
 
-// US SSN (dashed, excluding invalid area/group/serial zeros) or explicitly labeled 9-digit SSN.
-const SSN_DASHED_RE = /\b(?!000|666|9\d\d)\d{3}-(?!00)\d{2}-(?!0000)\d{4}\b/g;
+// US SSN (dashed with ASCII or Unicode dashes, excluding invalid area/group/serial zeros) or explicitly labeled 9-digit SSN.
+const SSN_DASHED_RE =
+  /(?<![\d\uFF10-\uFF19])([\d\uFF10-\uFF19]{3})[\u2010-\u2015\u2212-]([\d\uFF10-\uFF19]{2})[\u2010-\u2015\u2212-]([\d\uFF10-\uFF19]{4})(?![\d\uFF10-\uFF19])/g;
 const SSN_LABELED_RE =
-  /\b((?:ssn|social\s+security(?:\s+number)?)\s*(?:is|:|=|#)?\s*)(\d{3}[ -]?\d{2}[ -]?\d{4})\b/gi;
+  /\b((?:ssn|social\s+security(?:\s+number)?)\s*(?:is|:|=|#)?\s*)([\d\uFF10-\uFF19]{3}[ \u2010-\u2015\u2212-]?[\d\uFF10-\uFF19]{2}[ \u2010-\u2015\u2212-]?[\d\uFF10-\uFF19]{4})(?![\d\uFF10-\uFF19])/gi;
 
 // Contextual PII fields (CVV/CVC, routing/account numbers, passport, DOB).
 const LABELED_PII_RE =
@@ -189,13 +194,12 @@ export async function tryCreateLocalOnnxPiiSession(
 
 /**
  * Executes Stage 4 Layer A deterministic PII scrubbing synchronously.
- * Normalizes invisible characters, fullwidth/NFKC digits/letters, and Unicode dashes
- * (`U+2010`–`U+2015`, `U+2212`) before scanning so evasion variants never escape.
+ * Preserves benign Unicode punctuation (such as em-dashes `—` in window titles) while
+ * matching fullwidth digits/letters and Unicode dashes inside PII spans so evasion variants
+ * never escape.
  */
 export function scrubVisualEpisodicPiiSync(rawText: string): VisualPiiScrubResult {
-  const cleanUnicode = withoutUnseen(rawText)
-    .normalize("NFKC")
-    .replace(/[\u2010-\u2015\u2212]/g, "-");
+  const cleanUnicode = withoutUnseen(rawText);
 
   let jwts = 0;
   let apiKeys = 0;
@@ -221,10 +225,10 @@ export function scrubVisualEpisodicPiiSync(rawText: string): VisualPiiScrubResul
     return `${prefix}[redacted-api-key]`;
   });
 
-  // 3. Luhn-validated payment cards
+  // 3. Luhn-validated payment cards (ASCII/fullwidth digits + ASCII/Unicode dash separators)
   text = text.replace(CARD_CANDIDATE_RE, (match) => {
     const trimmed = match.trim();
-    const digits = trimmed.replace(/[ -]/g, "");
+    const digits = trimmed.normalize("NFKC").replace(/[^\d]/g, "");
     if (!isValidLuhn(digits)) return match;
     creditCards += 1;
     const leadWs = match.slice(0, match.length - match.trimStart().length);
@@ -232,7 +236,7 @@ export function scrubVisualEpisodicPiiSync(rawText: string): VisualPiiScrubResul
     return `${leadWs}[redacted-card]${trailWs}`;
   });
 
-  // 4. ISO 7064 MOD-97-10 validated IBANs (case-insensitive)
+  // 4. ISO 7064 MOD-97-10 validated IBANs (case-insensitive + fullwidth/Unicode dashes)
   text = text.replace(IBAN_CANDIDATE_RE, (match) => {
     if (!isValidIban(match)) return match;
     ibans += 1;
@@ -245,8 +249,20 @@ export function scrubVisualEpisodicPiiSync(rawText: string): VisualPiiScrubResul
     return `${prefix}[redacted-otp]`;
   });
 
-  // 6. SSNs (dashed & labeled)
-  text = text.replace(SSN_DASHED_RE, () => {
+  // 6. SSNs (ASCII/Unicode dashed & labeled, excluding invalid area/group/serial zeros)
+  text = text.replace(SSN_DASHED_RE, (match, g1: string, g2: string, g3: string) => {
+    const area = g1.normalize("NFKC");
+    const group = g2.normalize("NFKC");
+    const serial = g3.normalize("NFKC");
+    if (
+      area === "000" ||
+      area === "666" ||
+      area.startsWith("9") ||
+      group === "00" ||
+      serial === "0000"
+    ) {
+      return match;
+    }
     ssns += 1;
     return "[redacted-ssn]";
   });

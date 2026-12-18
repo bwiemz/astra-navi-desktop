@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-18T07:18:02.408Z",
-  "attestedCommit": "8e6c2bb2d16d07484ca28dc68b3bf5f2959f9c84",
+  "generatedAt": "2026-12-18T07:35:57.522Z",
+  "attestedCommit": "6e506f6867925503bd9b1c575bbef370c9277ac3",
   "tierCounts": {
     "A": 45,
     "B": 92,
@@ -454,19 +454,19 @@
       "claimId": "CLM-18",
       "tier": "C",
       "status": "verified",
-      "attestedCommit": "1a8ab5aec3de6830ec2262230eb46d8915190a11",
-      "attestedAt": "2026-12-18T07:05:51.853Z",
+      "attestedCommit": "6e506f6867925503bd9b1c575bbef370c9277ac3",
+      "attestedAt": "2026-12-18T07:35:57.522Z",
       "rowDigest": "2cee5965a205163734de716d029c446fffac1fdf8968fe4d38d450d7c7c8164b",
       "citedFiles": {
         "README.md": "ce413e9b8318717e0e55c0c06df2bcf9a732c57ee8cadfd9d0865018460e075d",
         "src/core/brain.ts": "92253f16a7d5c088633b9b1a974fb2f67473871fc572a4688314349c4e13655d",
-        "src/core/skillCompiler.ts": "18fa33007035a306349936613b094cd2304549dc98577e921029289fc656382b",
+        "src/core/skillCompiler.ts": "c3308a91da46d4c6576e600fad0ab273572e343543e88b95971b09ed220ac259",
         "src/core/workflowRecorder.ts": "0d4657b9d6109950cd937e34cddd95d2005a07e882dd6e563a64abcdab67598b",
         "src/core/workflowRunner.ts": "c0af1ced720cdee25ed963fbda93134ccecaa47444d2da6a3abdbfd7567734ae",
         "tests/workflowQueueWiring.test.ts": "d4ead6f9c0a4bf48daf2b3a3e0c46f37cc58f0508394a1a376fcd5e7ea9baaad",
         "tests/workflows.test.ts": "533cd093ccc17a7dede22c6a0baa81dd2a6b852c305fee4b435e56445921639b"
       },
-      "attestationDigest": "1ba39817b150355469fe4f4185695637b144e3d480e496959769ab0150551878"
+      "attestationDigest": "fc8b32738e28a520589317b9723a597906a4a51bd4808027ec1cfea91a051f19"
     },
     "CLM-19": {
       "claimId": "CLM-19",
@@ -1008,15 +1008,15 @@
       "claimId": "CLM-41",
       "tier": "B",
       "status": "verified",
-      "attestedCommit": "1a8ab5aec3de6830ec2262230eb46d8915190a11",
-      "attestedAt": "2026-12-18T07:03:37.844Z",
+      "attestedCommit": "6e506f6867925503bd9b1c575bbef370c9277ac3",
+      "attestedAt": "2026-12-18T07:35:57.522Z",
       "rowDigest": "9f9228820b5f8d51a6b0665f33e3d88ade6e1ae23cb2205655a5e16543b01f27",
       "citedFiles": {
         "README.md": "ce413e9b8318717e0e55c0c06df2bcf9a732c57ee8cadfd9d0865018460e075d",
         "SECURITY.md": "96d5a569b434be05c91111b25f6125aa15b1204904f822cfc9e91afc76041f05",
         "src/core/dryRun.ts": "1ed03d6e10d377247d0c8f710fd462ba5553c37fd5088dffcd2486c200ab788b",
         "src/core/safeRegex.ts": "fd16863f67be2b1502afca52433335e719c47eb3e020861b1918e194da178356",
-        "src/core/skillCompiler.ts": "18fa33007035a306349936613b094cd2304549dc98577e921029289fc656382b",
+        "src/core/skillCompiler.ts": "c3308a91da46d4c6576e600fad0ab273572e343543e88b95971b09ed220ac259",
         "src/core/workflowRecorder.ts": "0d4657b9d6109950cd937e34cddd95d2005a07e882dd6e563a64abcdab67598b",
         "src/core/workflowRunner.ts": "c0af1ced720cdee25ed963fbda93134ccecaa47444d2da6a3abdbfd7567734ae",
         "src/daemon/runtime.ts": "0b82545736846a874a66f31594e4f640737cbdd0647799b96589f77ce7c6370d",
@@ -1027,7 +1027,7 @@
         "tests/workflowReviewFixes.test.ts": "f52429211f1e71f86796d2e0b608b1188a45d9603cbdd6b66ffd753b9126f884",
         "tests/workflows.test.ts": "533cd093ccc17a7dede22c6a0baa81dd2a6b852c305fee4b435e56445921639b"
       },
-      "attestationDigest": "f529dd326b5fe813405c990ae87f740d3fad9fd5a94c526614255e9e39ee5241"
+      "attestationDigest": "145df67137175a055cd37fa59c04eff8b4305a6c6b9c6b192f9d136a23f61ffe"
     },
     "CLM-42": {
       "claimId": "CLM-42",
@@ -2277,8 +2277,8 @@
       "claimId": "CLM-102",
       "tier": "B",
       "status": "verified",
-      "attestedCommit": "1a8ab5aec3de6830ec2262230eb46d8915190a11",
-      "attestedAt": "2026-12-18T07:03:21.884Z",
+      "attestedCommit": "6e506f6867925503bd9b1c575bbef370c9277ac3",
+      "attestedAt": "2026-12-18T07:35:57.522Z",
       "rowDigest": "f6dd1d649bbda9e7c2e9bbd36f766f7a1f4bd5ded3569e771f654be95dbc8b77",
       "citedFiles": {
         "SECURITY.md": "96d5a569b434be05c91111b25f6125aa15b1204904f822cfc9e91afc76041f05",
@@ -2288,13 +2288,13 @@
         "src/core/mcpTools.ts": "95b839986f56bb24ddcf7e3b84bcbfcd5cb3274b88a0acddccc46d5fe990f4a5",
         "src/core/missions.ts": "207466b69e4e7fb538edb6175f006afc6700806aff5655d646efcf2eaec50fa8",
         "src/core/ruleAudit.ts": "39dd53ff5916fa7ca94bfab78d310644f091da014b89a57bb1f78d143fb5e85e",
-        "src/core/skillCompiler.ts": "18fa33007035a306349936613b094cd2304549dc98577e921029289fc656382b",
+        "src/core/skillCompiler.ts": "c3308a91da46d4c6576e600fad0ab273572e343543e88b95971b09ed220ac259",
         "src/core/skillEvolution.ts": "e10aa38edb34ae8c28ad313af597e6bc3ebc6323cd9e9f67b3f647bc094ffd3a",
         "src/core/turnHooks.ts": "d5ae9853e3570b1617a5021b1d471b4bb976eb5cc62e7cdc2f1ed4f5c3be8307",
         "src/daemon/handlers/agencyMissionHandlers.ts": "6de29c6017c507abebb02b21c340ce630188c9a4dce310f5d175fcc52cac0d65",
         "tests/skillEvolutionRedTeam.test.ts": "a1902ff8e23d5b1b9c2483ef16cf0a3bc7e8060b5344d4f425a545ed31a0915c"
       },
-      "attestationDigest": "46d7ca3922fc8500eee68ca81cf032be40ff3c6ee7b6870c98928193371d1174"
+      "attestationDigest": "915ae5ec72104a00478decb37ff31986aefd42fb69aa4312c231df492b4c7ef8"
     },
     "CLM-103": {
       "claimId": "CLM-103",
@@ -4057,8 +4057,8 @@
       "claimId": "CLM-175",
       "tier": "A",
       "status": "verified",
-      "attestedCommit": "8e6c2bb2d16d07484ca28dc68b3bf5f2959f9c84",
-      "attestedAt": "2026-12-18T07:18:02.408Z",
+      "attestedCommit": "6e506f6867925503bd9b1c575bbef370c9277ac3",
+      "attestedAt": "2026-12-18T07:35:57.522Z",
       "rowDigest": "d013b0cdfd9739c4b821fe378e4dfefbf139e21052072bed841386d8fda49d2b",
       "citedFiles": {
         "src/core/brain.ts": "92253f16a7d5c088633b9b1a974fb2f67473871fc572a4688314349c4e13655d",
@@ -4067,10 +4067,10 @@
         "src/core/evomalScanner.ts": "64894f37b2b85907c287b70a6310539c7d8e78a763b88c70d735fa5b84a0e96e",
         "src/core/helperModels.ts": "543134c6d7e10f195644e094f570e7e38ad048bd854063e2994e36420543950d",
         "src/core/memoryConnectors/screenTimeline.ts": "1d7d81eaf68b4dc928b8314f0fbb83a97d41ded9bf34beb7ee649495505533ef",
-        "src/core/memoryConnectors/visualPiiScrubber.ts": "5219ffef7ea23994ad782799a47a8b53fa8eccd54c8979e5ca44ba16ac2b9840",
+        "src/core/memoryConnectors/visualPiiScrubber.ts": "be60457adcf2aed395afc4891e8240380a738530198f390287309122f172ca50",
         "src/core/proceduralSkillStore.ts": "ea32f0260561c80fd1b1d38c03835fddfeff54a0f8a12cac2c4392e61f4c2c5c",
         "src/core/profileBackup.ts": "b651486e4a9ab9e2399920bf0594a4debc34076f577740381e15f92070a331b2",
-        "src/core/skillCompiler.ts": "18fa33007035a306349936613b094cd2304549dc98577e921029289fc656382b",
+        "src/core/skillCompiler.ts": "c3308a91da46d4c6576e600fad0ab273572e343543e88b95971b09ed220ac259",
         "src/core/skillEvolution.ts": "e10aa38edb34ae8c28ad313af597e6bc3ebc6323cd9e9f67b3f647bc094ffd3a",
         "src/core/skillPlanningHook.ts": "fe762881c297d8722521b8cf71de1199e82a9e8337bc1bc0db1d95c06564dd59",
         "src/daemon/handlers/memoryV7Handlers.ts": "fb48d79cf1b63a45cfb06dd8cd98c3ccd1d6dc3dec6b63a3400563a7920e69cf",
@@ -4082,9 +4082,9 @@
         "tests/e2e/opaque/v71_skills_visual_memory.e2e.ts": "2727fc1e9c8cc0330ff66fa4d0fa2782b8fa5b56f0f0fb7672dc874a39c2d79a",
         "tests/helpers/zpDataDir.ts": "47303782aef4488115369630fb22c419d2f9fdd3f013f62ee4230fa72c1cd2aa",
         "tests/runtimeWiringContract.test.ts": "926b5989bd74d93fc539da4a25f6918a2a8645c08c093ead53f12df84ace9722",
-        "tests/v71ProceduralSkillsVisualMemory.test.ts": "41937dc95c71cb3ea32e163cd5562969b17331e831ef4aa3814c9b9f5b3e68b8"
+        "tests/v71ProceduralSkillsVisualMemory.test.ts": "693a8bd3ca74b4616da9337ea1ed7a0dfecbab4d5c58f2ca83759c3dfd4f955d"
       },
-      "attestationDigest": "12770833145cbebad397ae41d13d54e284b5fad2301b411ea256e752f32910a1"
+      "attestationDigest": "609b5425335bedc49096de722f34d47c1bb632069fe46fee0a89379983f5f56a"
     }
   }
 }

@@ -398,9 +398,14 @@ export function synthesizeSkillFromTrajectories(
         traj.provenanceClass === "outside_tainted") &&
       traj.ownerConfirmed !== true
     ) {
+      const taintLabel = traj.readOutsideText
+        ? "readOutsideText-tainted"
+        : traj.mcpTaint
+          ? "mcpTaint-tainted"
+          : "outside_tainted";
       return {
         ok: false,
-        reason: `Blocked: trajectory ${runIdx + 1} is tainted (readOutsideText/mcpTaint/outside_tainted) without explicit owner confirmation.`,
+        reason: `Blocked: trajectory ${runIdx + 1} is ${taintLabel} without explicit owner confirmation.`,
       };
     }
     const runTextErr =

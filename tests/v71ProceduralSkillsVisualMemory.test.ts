@@ -577,6 +577,9 @@ describe("Phase v7.1 Track 2: Zero-Forgetting Procedural Skills & Privacy-Safe V
       for (const leak of ["de89", "3704", "4111", "４１１１", "123-45-6789", "123\u201345\u20136789"]) {
         expect(evasionScrub.redactedText.toLowerCase()).not.toContain(leak.toLowerCase());
       }
+      // Benign Unicode punctuation (em-dash `—` in window titles) must remain intact!
+      const benignTitle = "plan for canary-ruby-7f3a.md \u2014 Kate";
+      expect((await scrubVisualEpisodicPii(benignTitle)).redactedText).toBe(benignTitle);
 
       // RAM-only recordActivity() MUST also scrub credit cards & SSNs from titles before RAM storage
       await timeline.recordActivity({
