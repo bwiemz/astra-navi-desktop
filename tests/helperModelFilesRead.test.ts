@@ -71,7 +71,7 @@ vi.mock("../src/core/hubModelPins.ts", async (importOriginal) => {
     }
     pins[repo] = { revision: pin.revision, files };
   }
-  return { HUB_MODEL_PINS: pins };
+  return { ...actual, HUB_MODEL_PINS: pins };
 });
 
 import { LocalEmbedder } from "../src/core/embedder.ts";
