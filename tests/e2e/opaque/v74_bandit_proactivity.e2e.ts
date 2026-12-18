@@ -314,7 +314,7 @@ describe("Phase v7.4 Track 1 Dual-Mode E2E: Settings Proactivity & Adaptation (D
             continue;
           }
           const welcome = mod < 4;
-          ts += welcome ? 40 * 60_000 : 3 * 60_000;
+          ts += welcome ? 40 * 60_000 : 25 * 60_000;
           await telemetry.recordInterruption({
             triggerCategory: welcome ? "build_result" : "proactive_checkin",
             foregroundAppCategory: welcome ? "terminal" : "media_creative",

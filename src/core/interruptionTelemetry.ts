@@ -814,6 +814,31 @@ export interface LogInterruptionInput {
   nowMs?: number;
 }
 
+const MAX_VALID_EPOCH_MS = 8_640_000_000_000_000;
+
+function sanitizeEpochMs(candidate: unknown, fallbackFn: () => number): number {
+  if (
+    typeof candidate === "number" &&
+    Number.isFinite(candidate) &&
+    candidate >= 0 &&
+    candidate <= MAX_VALID_EPOCH_MS &&
+    Number.isFinite(new Date(candidate).getTime())
+  ) {
+    return Math.trunc(candidate);
+  }
+  const fb = fallbackFn();
+  if (
+    typeof fb === "number" &&
+    Number.isFinite(fb) &&
+    fb >= 0 &&
+    fb <= MAX_VALID_EPOCH_MS &&
+    Number.isFinite(new Date(fb).getTime())
+  ) {
+    return Math.trunc(fb);
+  }
+  return Date.now();
+}
+
 /**
  * Encrypted local owner interruption & reaction telemetry store (`interruption-log.enc`, Schema v2).
  */
@@ -838,8 +863,24 @@ export class InterruptionTelemetryStore {
     return {
       schemaVersion: INTERRUPTION_LOG_SCHEMA_VERSION,
       events: [],
-      updatedAt: new Date(this.nowMs()).toISOString(),
+      updatedAt: new Date(sanitizeEpochMs(undefined, this.nowMs)).toISOString(),
     };
+  }
+
+  /**
+   * Clears in-memory unsealed telemetry state on vault lock / key rotation so zero decrypted
+   * interruption records remain resident in RAM across lock cycles.
+   */
+  clearCache(): void {
+    this.state = null;
+    this.opQueue = this.opQueue.then(
+      () => {
+        this.state = null;
+      },
+      () => {
+        this.state = null;
+      },
+    );
   }
 
   private runSerialized<T>(fn: () => Promise<T>): Promise<T> {
@@ -920,7 +961,7 @@ export class InterruptionTelemetryStore {
     const validated = InterruptionLogFileSchema.parse({
       schemaVersion: INTERRUPTION_LOG_SCHEMA_VERSION,
       events: next.events,
-      updatedAt: new Date(this.nowMs()).toISOString(),
+      updatedAt: new Date(sanitizeEpochMs(undefined, this.nowMs)).toISOString(),
     });
     this.state = validated;
     await this.doc.write(`${JSON.stringify(validated, null, 2)}\n`);
@@ -937,9 +978,7 @@ export class InterruptionTelemetryStore {
    */
   recordInterruption(input: LogInterruptionInput): Promise<InterruptionEventRecord> {
     assertNoForbiddenEngagementKeys(input, "recordInterruption");
-    const rawNow = input.nowMs ?? this.nowMs();
-    const capturedNow =
-      typeof rawNow === "number" && Number.isFinite(rawNow) && rawNow >= 0 ? rawNow : this.nowMs();
+    const capturedNow = sanitizeEpochMs(input.nowMs, this.nowMs);
     return this.runSerialized(async () => {
       const state = await this.loadInternal();
       const now = capturedNow;
@@ -1107,9 +1146,7 @@ export class InterruptionTelemetryStore {
     nowMs?: number;
   }): Promise<InterruptionEventRecord | null> {
     assertNoForbiddenEngagementKeys(input, "recordReaction");
-    const rawNow = input.nowMs ?? this.nowMs();
-    const capturedNow =
-      typeof rawNow === "number" && Number.isFinite(rawNow) ? rawNow : this.nowMs();
+    const capturedNow = sanitizeEpochMs(input.nowMs, this.nowMs);
     const rawWindow = input.maxWindowMs ?? DEFAULT_REACTION_WINDOW_MS;
     const maxWindowMs = Math.max(
       1_000,
@@ -1130,7 +1167,14 @@ export class InterruptionTelemetryStore {
       let target: InterruptionEventRecord | undefined;
 
       if (input.eventId) {
-        target = state.events.find((e) => e.id === input.eventId);
+        const candidate = state.events.find((e) => e.id === input.eventId);
+        if (
+          candidate &&
+          candidate.userReaction === "pending" &&
+          SURFACED_INTERRUPTION_DECISIONS.has(candidate.decision)
+        ) {
+          target = candidate;
+        }
       } else {
         for (let i = state.events.length - 1; i >= 0; i -= 1) {
           const candidate = state.events[i];

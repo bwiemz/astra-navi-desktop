@@ -606,15 +606,37 @@ function dotProductFinite(weights: readonly number[], features: readonly number[
 }
 
 /**
- * Computes a one-sided anytime-valid normal-mixture / predictable Empirical-Bernstein
- * confidence sequence `[lcb, ucb]` valid uniformly across stopping times `t >= 1` at level
- * `alpha` (default `0.05`).
+ * Default a-priori lower bound for `computeAnytimeValidLcb` when a caller omits `lowerBound`.
+ * Matches `1 / MIN_ACTION_PROPENSITY = 20` so standalone IPS / DR-OPE streams with `p_min = 0.05`
+ * rare lower-tail swings automatically hold strict time-uniform Type-I error `<= alpha`.
+ */
+export const DEFAULT_ANYTIME_LCB_LOWER_BOUND = -20;
+
+const BETTING_KELLY_GRID: readonly { readonly c: number; readonly w: number }[] = [
+  { c: 0.04, w: 0.08 },
+  { c: 0.12, w: 0.12 },
+  { c: 0.28, w: 0.16 },
+  { c: 0.55, w: 0.2 },
+  { c: 0.82, w: 0.22 },
+  { c: 0.99, w: 0.22 },
+];
+
+/**
+ * Computes an exact one-sided anytime-valid lower confidence bound `[lcb, ucb]` valid uniformly
+ * across stopping times `t >= 1` at level `alpha` (default `0.05`) using a lower-bounded
+ * Waudby-Smith–Ramdas / Markov betting supermartingale mixture:
+ *
+ *   M_m(mu0) = sum_g w_g * prod_{i=1}^m (1 - c_g + c_g * (X_i - L) / (mu0 - L))
+ *
+ * For any lower-bounded stream `X_i >= L` (even arbitrarily skewed `p = 0.05` IPS residuals or
+ * heterogeneous contextual means by AM-GM), `M_m(mu0)` is an exact non-negative supermartingale
+ * with `M_0(mu0) = 1` under `H_0: (1/m) sum E[X_i | F_{i-1}] <= mu0`, so Ville's inequality
+ * guarantees `P(exists t >= 1: lcb_t > mu_t) <= alpha` without any sub-Gaussian assumption.
  *
  * When `activeMask` is supplied for paired policy comparison (`pi_cand(x_i) !== pi_v4(x_i)`),
  * agreement steps (`activeMask[i] === false`, where `Delta_i === 0` deterministically before
- * observing outcome `y_i`) have zero conditional variance and are factored out via the exact
- * Law of Total Expectation (`E[Delta] = (m/n) * E[Delta | disagree]`), eliminating artificial
- * zero-inflation variance while preserving strict time-uniform anytime validity.
+ * observing outcome `y_i`) are factored out via the exact Law of Total Expectation
+ * (`E[Delta] = (m/n) * E[Delta | disagree]`), preserving strict time-uniform anytime validity.
  *
  * Fails closed (`valid: false`, `lcb: -Infinity`) on empty, invalid-alpha, or non-finite inputs.
  */
@@ -623,18 +645,18 @@ export function computeAnytimeValidLcb(
   options: {
     alpha?: number;
     priorVariance?: number;
+    lowerBound?: number;
     upperCap?: number | null;
     activeMask?: readonly boolean[];
   } = {},
 ): AnytimeValidConfidenceSequence {
   const alpha = options.alpha ?? DEFAULT_DR_OPE_ALPHA;
   const rho = options.priorVariance ?? 1.5;
+  const hasLowerBound = options.lowerBound !== undefined;
+  const rawLowerBound = options.lowerBound ?? DEFAULT_ANYTIME_LCB_LOWER_BOUND;
+  const hasUpperCap = options.upperCap !== undefined && options.upperCap !== null;
   const upperCap =
-    options.upperCap === null
-      ? null
-      : typeof options.upperCap === "number" && Number.isFinite(options.upperCap)
-        ? options.upperCap
-        : null;
+    options.upperCap === null || options.upperCap === undefined ? null : options.upperCap;
   const invalid = (): AnytimeValidConfidenceSequence => ({
     n: samples.length,
     alpha: Number.isFinite(alpha) ? alpha : DEFAULT_DR_OPE_ALPHA,
@@ -654,7 +676,9 @@ export function computeAnytimeValidLcb(
     alpha >= 0.5 ||
     typeof rho !== "number" ||
     !Number.isFinite(rho) ||
-    rho <= 0
+    rho <= 0 ||
+    (hasLowerBound && (typeof rawLowerBound !== "number" || !Number.isFinite(rawLowerBound))) ||
+    (hasUpperCap && (typeof upperCap !== "number" || !Number.isFinite(upperCap)))
   ) {
     return invalid();
   }
@@ -687,26 +711,90 @@ export function computeAnytimeValidLcb(
   const scale = m / n;
   const rawMean = (activeSamples.reduce((s, v) => s + v, 0) / m) * scale;
 
-  // For one-sided LCB, capping positive values at a fixed constant `upperCap` satisfies
-  // `min(X, c) <= X` pointwise (E[min(X, c)] <= E[X]), preserving strict anytime validity
-  // while preventing huge positive wins from inflating symmetric variance penalties against themselves.
+  // Apply optional pointwise upperCap (`min(X, c) <= X` preserves `E[min(X, c)] <= E[X]`),
+  // track observed extrema, and accumulate predictable squared deviations for diagnostics.
+  const xs = new Array<number>(m);
+  let minObs = Number.POSITIVE_INFINITY;
+  let maxObs = Number.NEGATIVE_INFINITY;
   let runningSum = 0;
   let predictableVarianceSum = 0;
   for (let i = 0; i < m; i += 1) {
     const raw = activeSamples[i];
     if (typeof raw !== "number" || !Number.isFinite(raw)) return invalid();
     const x = upperCap !== null ? Math.min(raw, upperCap) : raw;
+    xs[i] = x;
+    if (x < minObs) minObs = x;
+    if (x > maxObs) maxObs = x;
     const predMean = i === 0 ? 0 : runningSum / i;
     const diff = x - predMean;
     predictableVarianceSum += diff * diff;
     runningSum += x;
   }
 
-  const cappedMean = runningSum / m;
-  const logTerm = Math.log(Math.sqrt(predictableVarianceSum / rho + 1) / alpha);
-  const activeRadius = Math.sqrt(2 * (predictableVarianceSum + rho) * logTerm) / m;
-  const radius = activeRadius * scale;
-  const lcb = (cappedMean - activeRadius) * scale;
+  const lowerBound = Math.min(rawLowerBound, minObs);
+  const logInvAlpha = Math.log(1 / alpha);
+
+  let lcbActive: number;
+  if (maxObs <= lowerBound) {
+    lcbActive = lowerBound;
+  } else {
+    const rejectsNull = (mu0: number): boolean => {
+      const denom = mu0 - lowerBound;
+      if (!(denom > 0)) return true;
+      let maxLog = Number.NEGATIVE_INFINITY;
+      const logTerms = new Array<number>(BETTING_KELLY_GRID.length);
+      for (let g = 0; g < BETTING_KELLY_GRID.length; g += 1) {
+        const entry = BETTING_KELLY_GRID[g];
+        if (!entry) {
+          logTerms[g] = Number.NEGATIVE_INFINITY;
+          continue;
+        }
+        let lw = Math.log(entry.w);
+        for (let i = 0; i < m; i += 1) {
+          const xi = xs[i];
+          if (typeof xi !== "number") {
+            lw = Number.NEGATIVE_INFINITY;
+            break;
+          }
+          const factor = 1 - entry.c + entry.c * ((xi - lowerBound) / denom);
+          if (!(factor > 0)) {
+            lw = Number.NEGATIVE_INFINITY;
+            break;
+          }
+          lw += Math.log(factor);
+        }
+        logTerms[g] = lw;
+        if (lw > maxLog) maxLog = lw;
+      }
+      if (!Number.isFinite(maxLog)) return false;
+      let sumExp = 0;
+      for (let g = 0; g < logTerms.length; g += 1) {
+        const lw = logTerms[g];
+        if (typeof lw === "number" && Number.isFinite(lw)) {
+          sumExp += Math.exp(lw - maxLog);
+        }
+      }
+      if (!(sumExp > 0)) return false;
+      return maxLog + Math.log(sumExp) >= logInvAlpha;
+    };
+
+    // Because each factor `1 - c + c * (X_i - L) / (mu0 - L)` is strictly decreasing in `mu0 > L`,
+    // `M_m(mu0)` is strictly decreasing in `mu0`, so bisection locates the unique exact LCB.
+    let lo = lowerBound;
+    let hi = maxObs;
+    for (let it = 0; it < 44; it += 1) {
+      const mid = 0.5 * (lo + hi);
+      if (rejectsNull(mid)) {
+        lo = mid;
+      } else {
+        hi = mid;
+      }
+    }
+    lcbActive = Math.min(lo, runningSum / m);
+  }
+
+  const lcb = lcbActive * scale;
+  const radius = Math.max(0, rawMean - lcb);
   const ucb = rawMean + radius;
   if (!Number.isFinite(rawMean) || !Number.isFinite(radius) || !Number.isFinite(lcb)) {
     return invalid();
@@ -1257,6 +1345,16 @@ export function evaluateDrOpePairedAgainstBaseline(input: {
   const candidateFis: number[] = [];
   const pairedFiDrops: number[] = [];
   const disagreeMask: boolean[] = [];
+  const stepMeta: {
+    candSurfaced: boolean;
+    baseSurfaced: boolean;
+    pSurf: number;
+    pDef: number;
+    qSurfaceU: number;
+    qDeferU: number;
+    qSurfaceFi: number;
+    missPenalty: number;
+  }[] = [];
 
   let minPropensityObserved = 1.0;
   let maxImportanceWeight = 0;
@@ -1349,18 +1447,75 @@ export function evaluateDrOpePairedAgainstBaseline(input: {
     candidateFis.push(phiCand);
     pairedFiDrops.push(phiBase - phiCand);
     disagreeMask.push(candSurfaced !== baseSurfaced);
+    // In a binary action space {surface, defer}, (loggedSurfaced, p = pi_0(a_i | x_i)) uniquely
+    // recovers both context-conditioned logging probabilities pi_0(surface | x_i) and pi_0(defer | x_i),
+    // which are 100% F_{i-1}-measurable (identical regardless of which arm Nature drew).
+    const pSurf = loggedSurfaced ? p : Math.max(0, 1 - p);
+    const pDef = loggedSurfaced ? Math.max(0, 1 - p) : p;
+    stepMeta.push({
+      candSurfaced,
+      baseSurfaced,
+      pSurf,
+      pDef,
+      qSurfaceU,
+      qDeferU,
+      qSurfaceFi,
+      missPenalty,
+    });
   }
+
+  // Exact worst-case algebraic lower bounds over all feasible (positive-probability) arms on
+  // active disagreement steps: accounts for the exact `1 / pi_0(a | x_i)` IPS tail (up to 20x
+  // whenever `pi_0(a | x_i) = 0.05`) without falsely assuming impossible arms or conflating
+  // greedy (`0.95`) vs explore (`0.05`) propensities.
+  const pFloor = Math.max(MIN_ACTION_PROPENSITY, Math.min(MAX_ACTION_PROPENSITY, minPropensityObserved));
+  let lowerBoundU = Number.POSITIVE_INFINITY;
+  let lowerBoundFi = Number.POSITIVE_INFINITY;
+  for (let i = 0; i < stepMeta.length; i += 1) {
+    if (!disagreeMask[i]) continue;
+    const meta = stepMeta[i];
+    if (!meta) continue;
+    const wSurf = meta.pSurf > 0 ? 1 / Math.max(MIN_ACTION_PROPENSITY, meta.pSurf) : null;
+    const wDef = meta.pDef > 0 ? 1 / Math.max(MIN_ACTION_PROPENSITY, meta.pDef) : null;
+    if (!meta.candSurfaced && meta.baseSurfaced) {
+      if (wSurf !== null) {
+        const uSurfMin = meta.qDeferU - meta.qSurfaceU - wSurf * Math.max(0, 1.0 - meta.qSurfaceU);
+        const fiSurfMin = meta.qSurfaceFi * (1 - wSurf);
+        lowerBoundU = Math.min(lowerBoundU, uSurfMin);
+        lowerBoundFi = Math.min(lowerBoundFi, fiSurfMin);
+      }
+      if (wDef !== null) {
+        const uDefMin = meta.qDeferU - meta.qSurfaceU + wDef * Math.min(0, meta.missPenalty - meta.qDeferU);
+        lowerBoundU = Math.min(lowerBoundU, uDefMin);
+        lowerBoundFi = Math.min(lowerBoundFi, meta.qSurfaceFi);
+      }
+    } else if (meta.candSurfaced && !meta.baseSurfaced) {
+      if (wSurf !== null) {
+        const uSurfMin = meta.qSurfaceU - meta.qDeferU + wSurf * Math.min(0, -2.0 - meta.qSurfaceU);
+        const fiSurfMin = -meta.qSurfaceFi - wSurf * Math.max(0, 1 - meta.qSurfaceFi);
+        lowerBoundU = Math.min(lowerBoundU, uSurfMin);
+        lowerBoundFi = Math.min(lowerBoundFi, fiSurfMin);
+      }
+      if (wDef !== null) {
+        const uDefMin = meta.qSurfaceU - meta.qDeferU - wDef * Math.max(0, 0.15 - meta.qDeferU);
+        lowerBoundU = Math.min(lowerBoundU, uDefMin);
+        lowerBoundFi = Math.min(lowerBoundFi, -meta.qSurfaceFi);
+      }
+    }
+  }
+  if (!Number.isFinite(lowerBoundU)) lowerBoundU = DEFAULT_ANYTIME_LCB_LOWER_BOUND;
+  if (!Number.isFinite(lowerBoundFi)) lowerBoundFi = -(1 / pFloor);
 
   const utilityDeltaCs = computeAnytimeValidLcb(pairedUtilDiffs, {
     alpha,
-    priorVariance: 1.5,
-    upperCap: 1.0,
+    lowerBound: lowerBoundU,
+    upperCap: null,
     activeMask: disagreeMask,
   });
   const falseInterruptionDropCs = computeAnytimeValidLcb(pairedFiDrops, {
     alpha,
-    priorVariance: 1.5,
-    upperCap: 1.0,
+    lowerBound: lowerBoundFi,
+    upperCap: null,
     activeMask: disagreeMask,
   });
 

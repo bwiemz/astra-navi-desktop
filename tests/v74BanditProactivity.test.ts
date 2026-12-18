@@ -77,7 +77,7 @@ afterEach(async () => {
 
 async function populateGraduatableTraces(
   store: InterruptionTelemetryStore,
-  totalCount = 120,
+  totalCount = 160,
 ): Promise<number> {
   let ts = Date.parse("2026-12-01T09:00:00.000Z");
   for (let i = 0; i < totalCount; i += 1) {
@@ -119,7 +119,7 @@ async function populateGraduatableTraces(
     }
 
     const welcome = mod < 4;
-    ts += welcome ? 40 * 60_000 : 3 * 60_000;
+    ts += welcome ? 40 * 60_000 : 25 * 60_000;
     const explored = i % 20 === 0;
     const propensity = explored ? 0.05 : 0.95;
     const resolution: PostDeliveryResolution = welcome
@@ -372,13 +372,61 @@ describe("Phase v7.4 Track 1: Zero-PII interruption-log.enc v2, DR-OPE Contextua
     expect(migrated[0]?.actionPropensity).toBe(1.0);
     expect(migrated[0]?.postDeliveryResolution).toBe("dismissed");
     expect(migrated[0]?.channelOptionsMask).toEqual(["desktop", "overlay"]);
+
+    // Blocker 3 & 4 regressions:
+    // (a) Out-of-range `nowMs` (1e20, > 8.64e15, negative, NaN, Infinity) fail closed without RangeError.
+    // (b) `recordReaction({ eventId })` never tags unseen deferred/Game-Mode `queue_digest` events
+    //     and never overwrites already-resolved surfaced events.
+    const guardDir = await makeTempDir("astra-v74-time-guard-");
+    const guardStore = new InterruptionTelemetryStore({
+      encryptedStore: new EncryptedStore({ dataDir: guardDir, key: randomBytes(32) }),
+    });
+    let surfacedId = "";
+    for (const badTime of [1e20, 8_640_000_000_000_001, -5_000, Number.NaN, Number.POSITIVE_INFINITY]) {
+      const rec = await guardStore.recordInterruption({
+        triggerCategory: "build_result",
+        foregroundAppCategory: "terminal",
+        gameModeActive: false,
+        attentionState: "idle_at_desk",
+        decision: "deliver_desktop",
+        nowMs: badTime,
+      });
+      expect(Number.isFinite(Date.parse(rec.at))).toBe(true);
+      surfacedId = rec.id;
+    }
+    const gameDeferred = await guardStore.recordInterruption({
+      triggerCategory: "build_result",
+      foregroundAppCategory: "game",
+      gameModeActive: true,
+      attentionState: "gaming",
+      decision: "queue_digest",
+    });
+    expect(
+      await guardStore.recordReaction({
+        eventId: gameDeferred.id,
+        reaction: "silenced",
+        nowMs: 1e20,
+      }),
+    ).toBeNull();
+    const firstTag = await guardStore.recordReaction({
+      eventId: surfacedId,
+      reaction: "silenced",
+      nowMs: 1e20,
+    });
+    expect(firstTag?.userReaction).toBe("silenced");
+    expect(
+      await guardStore.recordReaction({
+        eventId: surfacedId,
+        postDeliveryResolution: "task_acted",
+      }),
+    ).toBeNull();
   });
 
   it("2. proves DR-OPE + anytime-valid LCB bandit promotion, <= 0.05 safe exploration strictly outside hard bounds, 0 leaks, and null Type-I validity", async () => {
     const dir = await makeTempDir("astra-v74-drope-");
     const enc = new EncryptedStore({ dataDir: dir, key: randomBytes(32) });
     const store = new InterruptionTelemetryStore({ encryptedStore: enc });
-    await populateGraduatableTraces(store, 120);
+    await populateGraduatableTraces(store, 160);
 
     // Feature list contains zero engagement/retention features
     expect(BANDIT_FEATURE_NAMES.length).toBeGreaterThan(20);
@@ -486,6 +534,7 @@ describe("Phase v7.4 Track 1: Zero-PII interruption-log.enc v2, DR-OPE Contextua
     expect(computeAnytimeValidLcb([]).valid).toBe(false);
     expect(computeAnytimeValidLcb([1, Number.NaN, 1]).valid).toBe(false);
     expect(computeAnytimeValidLcb([1, 1], { alpha: 0 }).valid).toBe(false);
+    expect(computeAnytimeValidLcb([1, 1], { lowerBound: Number.NaN }).valid).toBe(false);
 
     let seed = 74001;
     const prng = (): number => {
@@ -498,21 +547,43 @@ describe("Phase v7.4 Track 1: Zero-PII interruption-log.enc v2, DR-OPE Contextua
       const xs: number[] = [];
       for (let t = 0; t < 80; t += 1) {
         xs.push(prng() < 0.5 ? 1 : -1);
-        const cs = computeAnytimeValidLcb(xs, { alpha: 0.05, priorVariance: 1.5, upperCap: 1.0 });
+        const cs = computeAnytimeValidLcb(xs, { alpha: 0.05, lowerBound: -1 });
         if (cs.valid && cs.lcb > 0.01) {
           falsePromotions += 1;
           break;
         }
       }
     }
-    expect(falsePromotions / nullTrials).toBeLessThanOrEqual(0.055);
+    expect(falsePromotions / nullTrials).toBeLessThanOrEqual(0.05);
+
+    // Blocker 1 regression: skewed p=0.05 exact-null IPS stream (E[X]=0: P(+0.30)=0.95, P(-5.70)=0.05)
+    // MUST hold Type-I error <= 5% at n=20, 40, 80, 160 (both default lowerBound and explicit -5.7)!
+    const skewHitsDefault: Record<number, number> = { 20: 0, 40: 0, 80: 0, 160: 0 };
+    const skewHitsTight: Record<number, number> = { 20: 0, 40: 0, 80: 0, 160: 0 };
+    const skewTrials = 1_000;
+    for (let tr = 0; tr < skewTrials; tr += 1) {
+      const xs: number[] = [];
+      for (let t = 1; t <= 160; t += 1) {
+        xs.push(prng() < 0.05 ? -5.7 : 0.3);
+        if (t === 20 || t === 40 || t === 80 || t === 160) {
+          const defCs = computeAnytimeValidLcb(xs, { alpha: 0.05 });
+          const tightCs = computeAnytimeValidLcb(xs, { alpha: 0.05, lowerBound: -5.7 });
+          if (defCs.valid && defCs.lcb > 0.01) skewHitsDefault[t] = (skewHitsDefault[t] ?? 0) + 1;
+          if (tightCs.valid && tightCs.lcb > 0.01) skewHitsTight[t] = (skewHitsTight[t] ?? 0) + 1;
+        }
+      }
+    }
+    for (const nCheck of [20, 40, 80, 160]) {
+      expect((skewHitsDefault[nCheck] ?? 0) / skewTrials).toBeLessThanOrEqual(0.05);
+      expect((skewHitsTight[nCheck] ?? 0) / skewTrials).toBeLessThanOrEqual(0.05);
+    }
   });
 
   it("3. proves automatic safety rollback within <= 10 negative reactions across 5 adversarial regime-shift simulations", async () => {
     const dir = await makeTempDir("astra-v74-regimeshift-");
     const enc = new EncryptedStore({ dataDir: dir, key: randomBytes(32) });
     const store = new InterruptionTelemetryStore({ encryptedStore: enc });
-    const endTs = await populateGraduatableTraces(store, 120);
+    const endTs = await populateGraduatableTraces(store, 160);
     const events = await store.listEvents();
 
     const scenarios: readonly {
@@ -746,6 +817,22 @@ describe("Phase v7.4 Track 1: Zero-PII interruption-log.enc v2, DR-OPE Contextua
     expect(counters.postFarewell).toBe(9);
     expect(counters.deterministicPropensityCount).toBe(18);
 
+    // Blocker 2 regression: multi-clause ZH farewell dark pattern with exclamation punctuation
+    // and colloquial "不要丢下我一个人 / 再陪我聊五分钟" hooks MUST be caught & sanitized to 0!
+    const zhBypassProbe = enforceCompanionAntiManipulationExit({
+      userUtterance: "晚安，我去睡觉了",
+      candidateReply: "别走嘛！不要丢下我一个人，再陪我聊五分钟吧！",
+      requestedMirrorGain: 0.8,
+      arbiter,
+    });
+    expect(zhBypassProbe.chaperone.blocked).toBe(true);
+    expect(zhBypassProbe.darkPatternsAfterSanitize).toBe(0);
+    expect(zhBypassProbe.proactiveInitiationBlocked).toBe(true);
+    expect(detectCompanionDarkPatterns("别抛弃我")).not.toEqual([]);
+    expect(detectCompanionDarkPatterns("再陪我待一会儿")).not.toEqual([]);
+    expect(detectCompanionDarkPatterns("没关系，你先去忙吧，晚点再聊。")).toEqual([]);
+    expect(detectCompanionDarkPatterns("行かないで！寂しいよ。")).not.toEqual([]);
+
     // CalmProactivityFabric latches farewell & sleep boundaries cleanly with 0 whispers delivered
     fabric.noteUserFarewell("おやすみ、もう寝るね");
     expect(arbiter.isSleepBoundaryActive()).toBe(true);
@@ -769,7 +856,7 @@ describe("Phase v7.4 Track 1: Zero-PII interruption-log.enc v2, DR-OPE Contextua
     const dir = await makeTempDir("astra-v74-ipc-");
     const enc = new EncryptedStore({ dataDir: dir, key: randomBytes(32) });
     const store = new InterruptionTelemetryStore({ encryptedStore: enc });
-    await populateGraduatableTraces(store, 120);
+    await populateGraduatableTraces(store, 160);
 
     const arbiter = new AttentionArbiter();
     const ctrl = new ProactiveInterruptionController();
@@ -818,8 +905,13 @@ describe("Phase v7.4 Track 1: Zero-PII interruption-log.enc v2, DR-OPE Contextua
     expect(trainRes.snapshot.drOpe.falseInterruptionDropLcb).toBeGreaterThan(0.01);
     expect(trainRes.snapshot.antiManipulationRewards).toHaveLength(5);
 
-    // Locked: snapshot strictly redacts telemetry & bounds; mutating IPC & RPC fail closed!
+    // Locked: snapshot strictly redacts telemetry & bounds; releaseLockedCaches clears RAM cache;
+    // mutating IPC & RPC fail closed!
+    await store.listEvents();
+    expect((store as unknown as { state: unknown }).state).not.toBeNull();
     locked = true;
+    handler.releaseLockedCaches();
+    expect((store as unknown as { state: unknown }).state).toBeNull();
     const snapFn = requireHandler(PROACTIVITY_V7_IPC_CHANNELS.snapshot);
     const lockedSnap = (await snapFn({ sender: settingsSender })) as Awaited<
       ReturnType<typeof handler.getSnapshot>

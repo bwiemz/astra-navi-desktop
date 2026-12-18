@@ -340,6 +340,7 @@ export function createProactivityV7Handlers(
 
   const releaseLockedCaches = (): void => {
     // Keep policy state fail-safe without leaking cached telemetry across lock cycles.
+    deps.getInterruptionTelemetry()?.clearCache();
     const arbiter = deps.getAttentionArbiter();
     arbiter?.cancelPendingAutoFlush();
   };
