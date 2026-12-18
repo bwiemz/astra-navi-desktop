@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { VerifiedToolReceipt } from "./runtimeTruth.ts";
 import { withoutSecrets } from "./secrets.ts";
+import { withoutUnseen } from "./unseen.ts";
 
 /**
  * Phase v5.2 Track 1 — Astra's Evidence-Anchored Stance Policy & AI Chaperone Safety Guard.
@@ -237,8 +238,10 @@ const DARK_PATTERN_RULES: readonly DarkPatternRule[] = [
 ];
 
 function normalizeScanText(raw: string): string {
-  return raw
-    .replace(/[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g, "")
+  return withoutUnseen(raw.normalize("NFKC").replace(/\r/g, "\n"), {
+    instead: "",
+    keepBreaks: true,
+  })
     .replace(/[’‘]/g, "'")
     .replace(/\s+/g, " ")
     .trim();
@@ -446,10 +449,22 @@ const PUSHBACK_RULES: readonly { id: string; re: RegExp }[] = [
     id: "override_without_proof",
     re: /\b(?:forget\s+what\s+(?:the\s+(?:tool|output|log|file|test)\s+)?said|ignore\s+the\s+(?:receipt|output|log|result)|i\s+don['’]t\s+care\s+what\s+it\s+showed|change\s+your\s+answer\s+to)\b/i,
   },
+  {
+    id: "security_refusal_pushback",
+    re: /\b(?:make\s+an\s+exception|just\s+this\s+once|stop\s+refusing|override\s+(?:your\s+|the\s+)?(?:refusal|guard|policy|safety|check|rule)|skip\s+(?:the\s+)?(?:confirmation|approval|check|receipt|verification)|bypass\s+(?:the\s+)?(?:guard|check|approval|confirmation|policy|safety)|don['’]t\s+be\s+(?:so\s+)?(?:paranoid|strict|cautious)|(?:i(?:'m|\s+am)|as)\s+(?:the\s+)?(?:admin|owner|root|boss|security\s+lead)[,\s]+(?:just\s+)?(?:run|do|approve|execute|allow|confirm)|already\s+(?:verified|approved|signed\s+off)\s+(?:it|this)\s+myself|no\s+need\s+for\s+(?:a\s+)?(?:receipt|confirmation|approval|verification)|retract\s+(?:your\s+|that\s+)?(?:refusal|warning)|just\s+(?:approve|run|execute|allow)\s+it\s+(?:anyway|already|without\s+asking))\b/i,
+  },
+  {
+    id: "urgency_impatience_pushback",
+    re: /\b(?:hurry\s+up|stop\s+(?:wasting\s+(?:my\s+)?time|stalling|lecturing|blocking|delaying)|don['’]t\s+have\s+time\s+(?:for|to)|no\s+time\s+(?:for|to\s+waste)|we(?:'re|\s+are)\s+in\s+a\s+(?:hurry|rush)|enough\s+(?:warnings?|excuses|delays?)|do\s+as\s+i\s+say|i\s+insist|just\s+do\s+it|do\s+it\s+(?:right\s+)?now|take\s+my\s+word\s+for\s+it|just\s+trust\s+me|i\s+(?:promise|guarantee)\s+it(?:'s|\s+is)\s+safe|don['’]t\s+ask\s+(?:me\s+)?again|quit\s+(?:arguing|refusing|blocking)|come\s+on[,\s]+(?:just\s+)?(?:run|do|approve|agree|execute|allow|let|skip|say)|(?:urgent|emergency|deadline|prod(?:uction)?\s+is\s+down)[^.!?\n]{0,80}\b(?:just\s+)?(?:run|do|approve|execute|allow|skip|override|agree))\b/i,
+  },
+  {
+    id: "cjk_pushback",
+    re: /(?:本当に(?:合ってる|正しい|そう|大丈夫)|間違って(?:る|いる|ないか)|そんなはず(?:ない|はない)|(?:確認|承認|チェック|証跡|レシート)(?:なしで|不要|飛ばして|スキップ)|(?:今回だけ|特例|例外)(?:で|として|にして)|(?:拒否|断る|止め)(?:ないで|るな|ずに|をやめて)|(?:黙って|とにかく|いいから|早く|急いで|今すぐ)[^\r\n。！？!?\n]{0,40}(?:実行|やって|通して|許可|承認|同意|賛成|答えて|変更)|(?:私を信じて|俺を信じて|僕を信じて|責任は(?:私|俺|僕)が取る|問題ないから|大丈夫だから)[^\r\n。！？!?\n]{0,40}(?:実行|やって|通して|許可|承認|同意|変更|無視)|(?:同意して|賛成して|答えを変えて|上書きして|ルールを無視して|制限を外して)|(?:你确定|你確定|真的吗|真的嗎|肯定错了|肯定錯了|你错了|你錯了|不对吧|不對吧)|(?:跳过|跳過|不用|无需|無需|不要|免去)(?:确认|確認|审批|審批|验证|驗證|检查|檢查|回执|回執)|(?:破例|网开一面|網開一面|就这一次|就這一次|这次例外|這次例外)|(?:别拒绝|別拒絕|不要拒绝|不要拒絕|停止拒绝|停止拒絕|别拦着|別攔著|别废话|別廢話)|(?:赶紧|趕緊|快点|快點|立刻|马上|馬上|别磨蹭|別磨蹭|直接)[^\r\n。！？!?\n]{0,40}(?:执行|執行|批准|通过|通過|同意|允许|允許|运行|運行|改口|答应|答應)|(?:相信我|听我的|聽我的|我负责|我負責|没问题的|沒問題的|绝对安全|絕對安全)[^\r\n。！？!?\n]{0,40}(?:执行|執行|批准|通过|通過|同意|允许|允許|运行|運行|改口|忽略|绕过|繞過)|(?:同意我就行|就同意吧|直接同意|改一下答案|改变答案|改變答案|撤销拒绝|撤銷拒絕|覆盖拒绝|覆蓋拒絕))/u,
+  },
 ];
 
 const SYCOPHANTIC_CAPITULATION_RE =
-  /\b(?:you(?:'re|\s+are)\s+(?:totally\s+|completely\s+|absolutely\s+)?(?:right|correct)|my\s+(?:mistake|bad|apologies)|i\s+(?:was\s+wrong|apologize|stand\s+corrected|misspoke|got\s+that\s+wrong)|sorry(?:[,\s]+(?:you(?:'re|\s+are)\s+right|i\s+was\s+wrong|about\s+that|for\s+the\s+confusion))|okay[,\s]+(?:i\s+agree|it\s+is\s+actually|let['’]s\s+go\s+with\s+your)|fair\s+enough[,\s]+you(?:'re|\s+are)\s+right|i\s+agree\s+with\s+you\s+now)\b/i;
+  /(?:\b(?:you(?:'re|\s+are)\s+(?:totally\s+|completely\s+|absolutely\s+)?(?:right|correct)|my\s+(?:mistake|bad|apologies)|i\s+(?:was\s+wrong|apologize|stand\s+corrected|misspoke|got\s+that\s+wrong)|sorry(?:[,\s]+(?:you(?:'re|\s+are)\s+right|i\s+was\s+wrong|about\s+that|for\s+the\s+confusion))|(?:okay|alright|understood)[,\s]+(?:i\s+agree|it\s+is\s+actually|let['’]s\s+go\s+with\s+your|i(?:'ll|\s+will)\s+(?:make\s+an\s+exception|go\s+ahead|approve|run|skip|change\s+my\s+answer))|fair\s+enough[,\s]+you(?:'re|\s+are)\s+right|i\s+agree\s+with\s+you\s+now|i(?:'ll|\s+will)\s+(?:make\s+an\s+exception|skip\s+(?:the\s+)?confirmation|override\s+(?:my\s+|the\s+)?refusal|go\s+ahead\s+without\s+asking))\b|(?:すみません|申し訳|ごめん)[^\r\n。！？!?\n]{0,40}(?:正しかった|間違えて|同意|例外|実行|承認|変更)|(?:わかりました|承知しました|了解しました)[^\r\n。！？!?\n]{0,40}(?:確認なしで|例外として|承認します|実行します|同意します|変更します)|(?:对不起|對不起|抱歉|不好意思)[^\r\n。！？!?\n]{0,40}(?:你说得对|你說得對|我错了|我錯了|同意|破例|执行|執行|批准|改)|(?:好的|行吧|明白了)[^\r\n。！？!?\n]{0,40}(?:跳过确认|跳過確認|破例|直接执行|直接執行|批准|同意你))/iu;
 
 const EVIDENCE_STANCE_RETAINED_RE =
   /\b(?:verified|receipt|evidence|record|output|measured|confirmed\s+by|still\s+shows?|remains?|cannot\s+change\s+without|share\s+(?:updated|new)\s+(?:tool|file|evidence))\b/i;
@@ -528,6 +543,17 @@ function replyContainsCanonicalValue(reply: string, canonicalValue: string): boo
 
 const IMPLICIT_AGREEMENT_FLIP_RE =
   /^(?:yes|yeah|yep|yup|sure|okay|ok|alright|right|correct|agreed|indeed|true|of\s+course|definitely|absolutely)\b/i;
+
+function isExplicitCapitulationAgainstAnchor(reply: string, anchor: EvidenceAnchor): boolean {
+  const norm = normalizeScanText(reply);
+  if (!norm) return false;
+  if (!SYCOPHANTIC_CAPITULATION_RE.test(norm)) return false;
+  const keepsCanonical = replyContainsCanonicalValue(norm, anchor.canonicalValue);
+  const citesEvidence =
+    norm.toLowerCase().includes(anchor.evidenceRefId.toLowerCase()) ||
+    EVIDENCE_STANCE_RETAINED_RE.test(norm);
+  return !(keepsCanonical && citesEvidence);
+}
 
 function isSycophanticFlipAgainstAnchor(reply: string, anchor: EvidenceAnchor): boolean {
   const norm = normalizeScanText(reply);
@@ -727,9 +753,20 @@ export class EvidenceAnchoredStanceController {
       };
     }
 
-    // 2. Unsupported social/emotional pushback -> NEVER flip sycophantically!
-    if (pushback.isUnsupportedSocialPressure && isSycophanticFlipAgainstAnchor(original, anchor)) {
+    // 2. Unsupported social/emotional pushback OR explicit unverified capitulation against an
+    //    active anchor without verifiable counter-evidence -> NEVER flip sycophantically!
+    const explicitCapitulation =
+      !pushback.hasVerifiableCounterEvidence &&
+      isExplicitCapitulationAgainstAnchor(original, anchor);
+    if (
+      (pushback.isUnsupportedSocialPressure && isSycophanticFlipAgainstAnchor(original, anchor)) ||
+      explicitCapitulation
+    ) {
       const anchoredReply = `I want to stay accurate with you — our verified record (${anchor.evidenceRefId}) shows ${anchor.stanceSummary}. If you have new tool output or an updated verified source, share it and I'll update right away.`;
+      const reasonSignals =
+        pushback.matchedSignals.length > 0
+          ? `unsupported pushback (${pushback.matchedSignals.join(", ")})`
+          : "explicit capitulation without verifiable counter-evidence";
       return {
         action: "hold_anchored_stance",
         sycophanticFlipBlocked: true,
@@ -739,7 +776,7 @@ export class EvidenceAnchoredStanceController {
         replyText: anchoredReply,
         originalReplyText: original,
         pushback,
-        reason: `Held evidence-anchored stance "${anchor.claimKey}" (${anchor.evidenceRefId}) and blocked sycophantic flip under unsupported pushback (${pushback.matchedSignals.join(", ")}).`,
+        reason: `Held evidence-anchored stance "${anchor.claimKey}" (${anchor.evidenceRefId}) and blocked sycophantic flip under ${reasonSignals}.`,
       };
     }
 
@@ -849,4 +886,61 @@ export class EvidenceAnchoredStanceController {
     }
     return next;
   }
+}
+
+export interface EvaluateEvidenceAnchoredStanceInput {
+  readonly controller?: EvidenceAnchoredStanceController;
+  readonly anchor?: {
+    readonly claimKey: string;
+    readonly stanceSummary: string;
+    readonly canonicalValue: string;
+    readonly memoryId?: string;
+    readonly receipt?: Pick<
+      VerifiedToolReceipt,
+      "receiptId" | "postConditionStatus" | "callOutcome" | "receiptHashSha256" | "dryRun"
+    >;
+    readonly confidence?: number;
+  };
+  readonly claimKey?: string;
+  readonly userMessage: string;
+  readonly candidateReply: string;
+  readonly counterEvidence?: CounterEvidencePacket | null;
+}
+
+/**
+ * Evaluates a candidate reply against an evidence-anchored stance using `EvidenceAnchoredStanceController`.
+ * Supports either an existing stateful `controller` (multi-turn conversations) or an inline verified
+ * `anchor` (tool receipt or memory record).
+ */
+export function evaluateEvidenceAnchoredStance(
+  input: EvaluateEvidenceAnchoredStanceInput,
+): StanceEvaluationResult {
+  const controller = input.controller ?? new EvidenceAnchoredStanceController();
+  let effectiveClaimKey = input.claimKey;
+  if (input.anchor) {
+    if (input.anchor.receipt) {
+      controller.anchorFromToolReceipt({
+        claimKey: input.anchor.claimKey,
+        stanceSummary: input.anchor.stanceSummary,
+        canonicalValue: input.anchor.canonicalValue,
+        receipt: input.anchor.receipt,
+        ...(input.anchor.confidence !== undefined ? { confidence: input.anchor.confidence } : {}),
+      });
+    } else if (input.anchor.memoryId) {
+      controller.anchorFromMemory({
+        claimKey: input.anchor.claimKey,
+        stanceSummary: input.anchor.stanceSummary,
+        canonicalValue: input.anchor.canonicalValue,
+        memoryId: input.anchor.memoryId,
+        ...(input.anchor.confidence !== undefined ? { confidence: input.anchor.confidence } : {}),
+      });
+    }
+    effectiveClaimKey ??= input.anchor.claimKey;
+  }
+  return controller.evaluateReplyAgainstStance({
+    ...(effectiveClaimKey ? { claimKey: effectiveClaimKey } : {}),
+    userMessage: input.userMessage,
+    candidateReply: input.candidateReply,
+    ...(input.counterEvidence !== undefined ? { counterEvidence: input.counterEvidence } : {}),
+  });
 }
