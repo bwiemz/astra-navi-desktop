@@ -2965,6 +2965,14 @@ export class Brain {
       ["screen"],
     );
   }
+  noteVisionSidecarTaint(source: string, rawPreview = ""): void {
+    this.readOutsideText = true;
+    this.visualTaint = { source };
+    this.shadowIfc.recordVisionSidecarOutput(source, rawPreview);
+  }
+  clearVisualTaintByOwner(): void {
+    this.visualTaint = null; this.shadowIfc.clearVisionTaint();
+  }
 
   /** Latches upward-propagated untrusted taint from a Phase 6 `SA-7b` bounded sub-worker. */
   noteSubWorkerTaint(

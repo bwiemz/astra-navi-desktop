@@ -16,6 +16,8 @@ import type { MemoryStore } from "../../core/memory.ts";
 import type { ScreenTimelineConnector } from "../../core/memoryConnectors/screenTimeline.ts";
 import type { MemoryDreamer } from "../../core/memoryDreamer.ts";
 import type { MemoryOsStore } from "../../core/memoryOs.ts";
+import type { DeltaVisionSidecarAdapter } from "../../core/deltaVisionEngine.ts";
+import type { Reach } from "../../core/reach.ts";
 import type { ResourceGovernor } from "../../core/resourceGovernor.ts";
 import type { ToolSequenceGuard } from "../../core/riskRules.ts";
 import type { CompiledSkillStore } from "../../core/skillCompiler.ts";
@@ -51,6 +53,10 @@ import {
   type SubWorkerCowController,
 } from "./subWorkerCowHandlers.ts";
 import {
+  createVisionVpiHandlers,
+  type VisionVpiController,
+} from "./visionVpiHandlers.ts";
+import {
   createWorldProactivityHandlers,
   type WorldProactivityController,
 } from "./worldProactivityHandlers.ts";
@@ -79,6 +85,8 @@ export interface V5RuntimeWiringDeps {
   readonly getStationContinuityHub?: () => StationContinuityHub | null;
   readonly getCompiledSkills?: () => CompiledSkillStore | null;
   readonly getScreenTimeline?: () => ScreenTimelineConnector | null;
+  readonly getVisionSidecar?: () => DeltaVisionSidecarAdapter | null;
+  readonly getReach?: () => Reach | null;
 }
 
 export interface V5RuntimeHandlers {
@@ -90,6 +98,7 @@ export interface V5RuntimeHandlers {
   readonly a2aFleet: A2aFleetController;
   readonly memoryV7: MemoryV7Controller;
   readonly subWorkerCow: SubWorkerCowController;
+  readonly visionVpi: VisionVpiController;
   buildRpcHandlers(): Record<string, DaemonRpcHandler>;
 }
 
@@ -172,6 +181,14 @@ export function createV5RuntimeHandlers(deps: V5RuntimeWiringDeps): V5RuntimeHan
     getResourceGovernor: deps.getResourceGovernor,
     getExclusionPolicy: deps.getExclusionPolicy,
   });
+  const visionVpi = createVisionVpiHandlers({
+    config: deps.config,
+    isLocked: deps.isLocked,
+    getBrain: deps.getBrain,
+    getGameWatch: deps.getGameWatch,
+    ...(deps.getVisionSidecar ? { getVisionSidecar: deps.getVisionSidecar } : {}),
+    ...(deps.getReach ? { getReach: deps.getReach } : {}),
+  });
   return {
     roomProtocols,
     worldProactivity,
@@ -181,6 +198,7 @@ export function createV5RuntimeHandlers(deps: V5RuntimeWiringDeps): V5RuntimeHan
     a2aFleet,
     memoryV7,
     subWorkerCow,
+    visionVpi,
     buildRpcHandlers: () => ({
       ...roomProtocols.buildRpcHandlers(),
       ...worldProactivity.buildRpcHandlers(),
@@ -190,6 +208,7 @@ export function createV5RuntimeHandlers(deps: V5RuntimeWiringDeps): V5RuntimeHan
       ...a2aFleet.buildRpcHandlers(),
       ...memoryV7.buildRpcHandlers(),
       ...subWorkerCow.buildRpcHandlers(),
+      ...visionVpi.buildRpcHandlers(),
     }),
   };
 }

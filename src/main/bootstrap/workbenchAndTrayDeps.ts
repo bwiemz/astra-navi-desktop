@@ -85,6 +85,7 @@ export function buildWorkbenchControllerDeps(ctx: {
     projectGraph: () => ctx.getDaemon()?.getProjectGraph() ?? null,
     a2aFleet: () => ctx.getDaemon()?.getA2aFleet() ?? null,
     subWorkerCow: () => ctx.getDaemon()?.getSubWorkerCow() ?? null,
+    visionVpi: () => ctx.getDaemon()?.getVisionVpi() ?? null,
     visualGrounder: () => ctx.getDaemon()?.getVisualGrounder() ?? null,
     actionTransactionRunner: () => ctx.getDaemon()?.getActionTransactionRunner() ?? null,
     reach: () => ctx.getDaemon()?.getReach() ?? null,

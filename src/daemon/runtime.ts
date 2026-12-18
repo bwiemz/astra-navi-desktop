@@ -264,6 +264,7 @@ import type { ProjectGraphController } from "./handlers/projectGraphHandlers.ts"
 import type { ReachyMiniController } from "./handlers/reachyMiniHandlers.ts";
 import type { A2aFleetController } from "./handlers/a2aFleetHandlers.ts";
 import type { SubWorkerCowController } from "./handlers/subWorkerCowHandlers.ts";
+import type { VisionVpiController } from "./handlers/visionVpiHandlers.ts";
 import type { V5RuntimeHandlers } from "./handlers/v5RuntimeWiring.ts";
 
 import { settledWithin } from "./abortableWaits.ts";
@@ -782,6 +783,8 @@ export class AstraDaemon {
       this.theseTwo.onLock(); // both marks and a pending copy go (sleep reaches here as a lock)
       this.v5Handlers.memoryV7.releaseLockedCaches();
       this.v5Handlers.subWorkerCow.abortAll("vault-locked");
+      this.v5Handlers.visionVpi.releaseLockedCaches();
+      void this.v5Handlers.visionVpi.pause("vault-locked").catch(() => undefined);
       this.emitClearedGaze(false, true);
       this.missions?.handleVaultLock();
       void killActiveWorkflows("screen-lock").catch(() => undefined);
@@ -796,6 +799,7 @@ export class AstraDaemon {
       this.emitClearedGaze(true, false);
       this.missions?.abortAllSubWorkers("hands-off");
       this.v5Handlers.subWorkerCow.abortAll("hands-off");
+      void this.v5Handlers.visionVpi.pause("hands-off").catch(() => undefined);
       this.buildWatch.onHandsOff(true);
       this.vaultRagIndex = null;
       this.vaultRagRootsKey = "";
@@ -1220,6 +1224,9 @@ export class AstraDaemon {
   }
   getSubWorkerCow(): SubWorkerCowController {
     return this.v5Handlers.subWorkerCow;
+  }
+  getVisionVpi(): VisionVpiController {
+    return this.v5Handlers.visionVpi;
   }
 
   /** Waits up to `timeoutMs` for the background boot hardware probe (if active) so VRAM cards hydrate cleanly. */
@@ -3155,6 +3162,7 @@ export class AstraDaemon {
     await this.v5Handlers.reachyMini.dispose().catch(() => undefined);
     await this.v5Handlers.a2aFleet.dispose().catch(() => undefined);
     await this.v5Handlers.subWorkerCow.dispose().catch(() => undefined);
+    await this.v5Handlers.visionVpi.dispose().catch(() => undefined);
     void this.sight?.rest();
 
     const closing = (async () => {

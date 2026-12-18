@@ -248,6 +248,9 @@ export function createShipServices(deps: ShipServicesDeps): CreatedShipServices 
       void deps.v5Handlers.reachyMini
         .onPrivacyStateChange({ gameModeActive: true })
         .catch(() => undefined);
+      void deps.v5Handlers.visionVpi
+        .onGameModeChanged(true, game)
+        .catch(() => undefined);
       deps.getCompanionSenses()?.onGameStarted(game);
       deps.getProactiveTuning()?.beginGameMatch(game);
       void deps.ambientContinuity.onGameTransition(true).catch(() => undefined);
@@ -263,6 +266,9 @@ export function createShipServices(deps: ShipServicesDeps): CreatedShipServices 
       deps.getResourceGovernor()?.tier1Sentinel.setGameModeActive(false, null);
       void deps.v5Handlers.reachyMini
         .onPrivacyStateChange({ gameModeActive: false })
+        .catch(() => undefined);
+      void deps.v5Handlers.visionVpi
+        .onGameModeChanged(false)
         .catch(() => undefined);
       deps.getCompanionSenses()?.onGameEnded(game, minutes);
       deps.getProactiveTuning()?.endGameMatch();

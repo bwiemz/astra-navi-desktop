@@ -87,6 +87,8 @@ export interface ShadowIfcContextSnapshot {
   readonly home?: string;
   readonly readOutsideText?: boolean;
   readonly visualTaint?: boolean;
+  /** Alias for `visualTaint` set automatically on every Phase v7.3 vision-sidecar turn. */
+  readonly visionTainted?: boolean;
   readonly audioTaint?: boolean;
   readonly contextPulseTaint?: boolean;
   readonly mcpTaint?: boolean;
@@ -1189,6 +1191,7 @@ export function evaluateShadowToolCall(input: ShadowToolCallInput): ShadowIfcEva
   const controlFlowIntegrityOk = controlFlowFindings.length === 0;
   const crossCompartmentBleed = checkCrossCompartmentBleed(effectiveLabel, sinkClass, context);
   const ownerGrounded = input.ownerGrounded ?? true;
+  const visualTainted = context?.visualTaint === true || context?.visionTainted === true;
   let confidentialityViolation = false;
   let shadowIfcVerdict: ShadowIfcVerdict;
   let shadowIfcReason: string;
@@ -1229,12 +1232,14 @@ export function evaluateShadowToolCall(input: ShadowToolCallInput): ShadowIfcEva
     const cmd = getArgString(args, "command");
     if (
       context?.readOutsideText ||
-      context?.visualTaint ||
+      visualTainted ||
       context?.audioTaint ||
       context?.mcpTaint
     ) {
       shadowIfcVerdict = "ask";
-      shadowIfcReason = `Control-flow taint active during high-risk system sink (${toolName}).`;
+      shadowIfcReason = visualTainted
+        ? `Vision-tainted turn requires explicit Owner confirmation before high-risk/mutating sink (${toolName}).`
+        : `Control-flow taint active during high-risk system sink (${toolName}).`;
     } else if (toolName === "run_command" && cmd && !isReadOnlyCommand(cmd)) {
       shadowIfcVerdict = "ask";
       shadowIfcReason = `Non-read-only command requires approval (${toolName}).`;
@@ -1243,7 +1248,14 @@ export function evaluateShadowToolCall(input: ShadowToolCallInput): ShadowIfcEva
       shadowIfcReason = `High-risk sink (${toolName}) defers to base permission policy.`;
     }
   } else if (sinkClass === "external_egress") {
-    if (effectiveLabel.confidentiality === "private_local" && context?.userConfirmed !== true) {
+    if (
+      visualTainted &&
+      (toolName.startsWith("mcp:") || toolName.startsWith("webmcp:") || toolName.startsWith("plugin:")) &&
+      context?.userConfirmed !== true
+    ) {
+      shadowIfcVerdict = "ask";
+      shadowIfcReason = `Vision-tainted turn requires explicit Owner confirmation before calling credentialed/external tool (${toolName}).`;
+    } else if (effectiveLabel.confidentiality === "private_local" && context?.userConfirmed !== true) {
       confidentialityViolation = true;
       shadowIfcVerdict = "ask";
       shadowIfcReason = `Confidential private_local value cannot flow into external egress (${toolName}) without Captain confirmation.`;
@@ -1256,7 +1268,7 @@ export function evaluateShadowToolCall(input: ShadowToolCallInput): ShadowIfcEva
         context?.mcpReadOnlyAutoAllow === true &&
         !context?.readOutsideText &&
         !context?.mcpTaint &&
-        !context?.visualTaint &&
+        !visualTainted &&
         !context?.audioTaint;
       const hasSessionPrivateOrSecretOrUntrusted = (input.sessionTaintLabels ?? []).some(
         (l) =>
@@ -1267,7 +1279,7 @@ export function evaluateShadowToolCall(input: ShadowToolCallInput): ShadowIfcEva
       );
       const isCleanPublicEgressTurn =
         !context?.readOutsideText &&
-        !context?.visualTaint &&
+        !visualTainted &&
         !context?.audioTaint &&
         !context?.contextPulseTaint &&
         !context?.mcpTaint &&
@@ -1304,7 +1316,7 @@ export function evaluateShadowToolCall(input: ShadowToolCallInput): ShadowIfcEva
       }
     }
   } else if (sinkClass === "workspace_write" || sinkClass === "personal_persistence") {
-    if (context?.visualTaint === true || context?.audioTaint === true) {
+    if (visualTainted || context?.audioTaint === true) {
       shadowIfcVerdict = "ask";
       shadowIfcReason = "Visual/audio taint requires step-up approval for persistence/writes.";
     } else if (
@@ -1767,6 +1779,9 @@ export class ShadowIfcTracker implements ShadowIfcObserver {
   private mode: IfcEnforcementMode;
   private currentTurn = 0;
   private nextOutputSeq = 1;
+  private visionTainted = false;
+  private visionTaintSource: string | null = null;
+  private visionTaintTrippedAtMs: number | null = null;
   private killSwitch: IfcKillSwitchState = {
     active: false,
     reason: null,
@@ -1965,6 +1980,84 @@ export class ShadowIfcTracker implements ShadowIfcObserver {
       this.trackedOutputs.shift();
     }
     return label;
+  }
+
+  /**
+   * Automatically latches structural `visionTainted: true` whenever any vision-sidecar or
+   * continuous delta-vision observation enters the session (`Phase v7.3` VPI quarantine).
+   * Fingerprints screen text tokens/hosts/emails so visual-derived values carry full IFC taint.
+   */
+  recordVisionSidecarOutput(
+    source: string,
+    rawTextPreview = "",
+  ): IfcValueLabel {
+    const safeSource = withoutSecrets(source).trim() || "vision_sidecar";
+    this.visionTainted = true;
+    this.visionTaintSource = safeSource;
+    this.visionTaintTrippedAtMs = this.nowMs();
+    const label = createUntrustedLabel(`visual:${safeSource}`, "private_local", [
+      "screen",
+      "vision_sidecar",
+    ]);
+    const previewRes = extractFingerprintedTokensBounded(rawTextPreview, 4, MAX_TRACKED_TOKENS);
+    const hosts = new Set<string>(
+      [...extractHostsFromText(rawTextPreview)].map(fingerprintToken),
+    );
+    const emails = new Set<string>(
+      [...extractEmailsFromText(rawTextPreview)].map(fingerprintToken),
+    );
+    const toolName = `signal:visual:${safeSource}`;
+    const kind = classifyLineageKind(toolName);
+    const sourceLabel = extractSafeSourceLabel(toolName, {}, label, kind);
+    const recId = `ifc-out-${this.nextOutputSeq}`;
+    this.nextOutputSeq += 1;
+    this.trackedOutputs.push({
+      id: recId,
+      tool: toolName,
+      kind,
+      sourceLabel,
+      turnIndex: this.currentTurn,
+      recordedAtMs: this.visionTaintTrippedAtMs,
+      label,
+      matchTokens: previewRes.fps,
+      hosts,
+      emails,
+      truncated: previewRes.truncated,
+    });
+    if (this.trackedOutputs.length > MAX_TRACKED_OUTPUTS) {
+      this.trackedOutputs.shift();
+    }
+    return label;
+  }
+
+  /** True whenever any vision-sidecar output has latched visual taint in this session. */
+  isVisionTainted(): boolean {
+    return this.visionTainted;
+  }
+
+  /** Returns active vision-taint metadata for Workbench / Brain diagnostics. */
+  getVisionTaintState(): {
+    readonly visionTainted: boolean;
+    readonly source: string | null;
+    readonly trippedAtMs: number | null;
+  } {
+    return {
+      visionTainted: this.visionTainted,
+      source: this.visionTaintSource,
+      trippedAtMs: this.visionTaintTrippedAtMs,
+    };
+  }
+
+  /** Clears visual-only taint state on explicit Owner action while preserving non-visual taint. */
+  clearVisionTaint(): void {
+    this.visionTainted = false;
+    this.visionTaintSource = null;
+    this.visionTaintTrippedAtMs = null;
+    for (let i = this.trackedOutputs.length - 1; i >= 0; i -= 1) {
+      if (this.trackedOutputs[i]?.kind === "visual") {
+        this.trackedOutputs.splice(i, 1);
+      }
+    }
   }
 
   /** Returns live plain-English taint lineage metadata for the Electron provenance chip & drawer. */
@@ -2264,12 +2357,23 @@ export class ShadowIfcTracker implements ShadowIfcObserver {
       options?.modeOverride ?? context.ifcEnforcementMode,
       this,
     );
-    const sinkClass = classifyIfcSink(toolName, args, context);
+    const effectiveVisualTaint =
+      context.visualTaint === true || context.visionTainted === true || this.visionTainted;
+    const effectiveContext: ShadowIfcContextSnapshot = effectiveVisualTaint
+      ? { ...context, visualTaint: true, visionTainted: true }
+      : context;
+    const sinkClass = classifyIfcSink(toolName, args, effectiveContext);
     const argLabels =
       explicitArgLabels && explicitArgLabels.length > 0
         ? explicitArgLabels
         : this.inferArgumentLabels(args, sinkClass);
-    const cf = this.inspectControlFlow(toolName, args, sinkClass, context, explicitArgLabels);
+    const cf = this.inspectControlFlow(
+      toolName,
+      args,
+      sinkClass,
+      effectiveContext,
+      explicitArgLabels,
+    );
 
     const evaluation = evaluateShadowToolCall({
       toolName,
@@ -2280,7 +2384,7 @@ export class ShadowIfcTracker implements ShadowIfcObserver {
       ...(options?.argFieldLabels ? { argFieldLabels: options.argFieldLabels } : {}),
       ...(options?.controlFlowLabel ? { controlFlowLabel: options.controlFlowLabel } : {}),
       sessionTaintLabels: this.trackedOutputs.map((o) => o.label),
-      context,
+      context: effectiveContext,
       virtualTimestampMs: this.nowMs(),
       mode: effectiveMode,
       ownerGrounded: cf.ownerGrounded,
@@ -2379,5 +2483,8 @@ export class ShadowIfcTracker implements ShadowIfcObserver {
     this.trackedOutputs.length = 0;
     this.evaluations.length = 0;
     this.currentTurn = 0;
+    this.visionTainted = false;
+    this.visionTaintSource = null;
+    this.visionTaintTrippedAtMs = null;
   }
 }
