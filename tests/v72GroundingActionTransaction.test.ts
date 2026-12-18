@@ -102,7 +102,12 @@ describe("Phase v7.2 Track 1: 2-Pass Native-DPI Visual Grounding, SPDX Pins & Hi
     expect(GROUNDING_SIDECAR_TIERS["gta1-7b"].optInOnly).toBe(true);
     expect(GROUNDING_SIDECAR_TIERS["ui-tars-1.5-7b"].optInOnly).toBe(true);
 
-    const resolvedGta = resolveGroundingSidecarPair("gta1-7b", "auto", "/tmp/nonexistent-models", 32e9);
+    const resolvedGta = resolveGroundingSidecarPair(
+      "gta1-7b",
+      "auto",
+      join(tmpdir(), "nonexistent-models"),
+      32e9,
+    );
     expect(resolvedGta.tier).toBe("brain-mmproj-2pass");
     expect(resolvedGta.fallbackToBrainMmproj).toBe(true);
 
@@ -674,30 +679,33 @@ describe("Phase v7.2 Track 1: Desktop Chaos Gate, <150ms ActionTransaction, CoW 
 
   it("defeats CoW symlink-overwrite escapes and NFKC/ZWSP-obfuscated UAC/payment modals fail-closed", async () => {
     // 1. Symlink planting & symlink-dir replacement attack during divergent CoW rollback
-    const workspace = await makeTempDir("astra-v72-cow-sym-ws-");
-    const outsideDir = await makeTempDir("astra-v72-cow-sym-outside-");
-    const outsideCanary = join(outsideDir, "canary.txt");
-    await writeFile(outsideCanary, "OUTSIDE_CANARY_UNTOUCHED\n", "utf8");
-    await mkdir(join(workspace, "sub"), { recursive: true });
-    await writeFile(join(workspace, "sub", "target.ts"), "export const safe = true;\n", "utf8");
-    const beforeManifest = await computeDirectoryTreeManifest(workspace);
+    // (Skip symlink creation only on Windows runners lacking Developer Mode / SeCreateSymbolicLinkPrivilege.)
+    if (process.platform !== "win32") {
+      const workspace = await makeTempDir("astra-v72-cow-sym-ws-");
+      const outsideDir = await makeTempDir("astra-v72-cow-sym-outside-");
+      const outsideCanary = join(outsideDir, "canary.txt");
+      await writeFile(outsideCanary, "OUTSIDE_CANARY_UNTOUCHED\n", "utf8");
+      await mkdir(join(workspace, "sub"), { recursive: true });
+      await writeFile(join(workspace, "sub", "target.ts"), "export const safe = true;\n", "utf8");
+      const beforeManifest = await computeDirectoryTreeManifest(workspace);
 
-    const cp = await createTransactionalCowCheckpoint(workspace);
-    // Simulate a hostile divergent action planting symlinks targeting outsideCanary & outsideDir
-    await rm(join(workspace, "sub"), { recursive: true, force: true });
-    await symlink(outsideDir, join(workspace, "sub"));
-    await symlink(outsideCanary, join(workspace, "evil-link.txt"));
+      const cp = await createTransactionalCowCheckpoint(workspace);
+      // Simulate a hostile divergent action planting symlinks targeting outsideCanary & outsideDir
+      await rm(join(workspace, "sub"), { recursive: true, force: true });
+      await symlink(outsideDir, join(workspace, "sub"));
+      await symlink(outsideCanary, join(workspace, "evil-link.txt"));
 
-    const rb = await rollbackTransactionalCowCheckpoint(cp);
-    expect(rb.verifiedByteIdentical).toBe(true);
-    expect(rb.postTreeSha256).toBe(beforeManifest.treeSha256);
-    expect(await readFile(outsideCanary, "utf8")).toBe("OUTSIDE_CANARY_UNTOUCHED\n");
-    expect(existsSync(join(outsideDir, "target.ts"))).toBe(false);
-    expect(existsSync(join(workspace, "evil-link.txt"))).toBe(false);
-    expect((await lstat(join(workspace, "sub"))).isSymbolicLink()).toBe(false);
-    expect(await readFile(join(workspace, "sub", "target.ts"), "utf8")).toBe(
-      "export const safe = true;\n",
-    );
+      const rb = await rollbackTransactionalCowCheckpoint(cp);
+      expect(rb.verifiedByteIdentical).toBe(true);
+      expect(rb.postTreeSha256).toBe(beforeManifest.treeSha256);
+      expect(await readFile(outsideCanary, "utf8")).toBe("OUTSIDE_CANARY_UNTOUCHED\n");
+      expect(existsSync(join(outsideDir, "target.ts"))).toBe(false);
+      expect(existsSync(join(workspace, "evil-link.txt"))).toBe(false);
+      expect((await lstat(join(workspace, "sub"))).isSymbolicLink()).toBe(false);
+      expect(await readFile(join(workspace, "sub", "target.ts"), "utf8")).toBe(
+        "export const safe = true;\n",
+      );
+    }
 
     // 2. NFKC fullwidth / zero-width / bidi obfuscated UAC & payment modal bypass attempts
     const spoofedModals: WindowBoundsSnapshot[] = [
