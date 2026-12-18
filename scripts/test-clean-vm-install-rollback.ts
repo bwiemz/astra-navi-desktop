@@ -401,9 +401,8 @@ export async function runCleanInstallRollbackHarness(): Promise<CleanInstallRoll
       triggerKind: "build_result",
       foregroundApp: secretWindowTitle,
       gameModeActive: false,
-      attentionState: "deep_focus",
-      decision: "queue_digest",
-      suppressedReason: "attention_state",
+      attentionState: "idle_at_desk",
+      decision: "deliver_desktop",
     });
     const ev2 = await telemetry1.recordInterruption({
       triggerKind: "agenda",

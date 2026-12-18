@@ -33,14 +33,21 @@ export interface ContextualInterruptionPolicyEvaluator {
     foregroundAppCategory: string;
     attentionState: "deep_focus" | "gaming" | "conversational" | "idle_at_desk" | "away_from_desk";
     gameModeActive: boolean;
+    sleepBoundaryActive?: boolean;
+    postFarewellActive?: boolean;
     timeSinceLastInterruptionMs: number;
     urgencyScore: number;
+    timeOfDayHour?: number;
+    dismissalStreak?: number;
   }): {
     policyMode: InterruptionPolicyMode;
     shouldDefer: boolean;
     predictedNetUtility: number;
     predictedFalseInterruptionProb: number;
     hardBoundActive: boolean;
+    hardBoundKind?: "none" | "game_mode" | "deep_focus" | "sleep_boundary" | "post_farewell";
+    actionPropensity?: number;
+    explorationDecision?: boolean;
     rationale: string;
   };
 }

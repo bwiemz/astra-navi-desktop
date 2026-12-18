@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import type { AttentionArbiter } from "../../core/attention.ts";
 import {
   AsyncAcseCalibrator,
@@ -69,7 +70,9 @@ export function createWorldProactivityHandlers(
 
   const getInterruptionController = (): ProactiveInterruptionController => {
     if (!interruptionController) {
-      interruptionController = new ProactiveInterruptionController();
+      interruptionController = new ProactiveInterruptionController({
+        explorationRng: () => randomBytes(4).readUInt32BE(0) / 4294967296,
+      });
     }
     const arbiter = deps.getAttentionArbiter();
     if (arbiter && arbiter.getInterruptionController() !== interruptionController) {

@@ -196,6 +196,7 @@ export interface BootOsEventBusAndRouterContext {
   getLastFocusCompanyActive: () => boolean;
   setLastFocusCompanyActive: (active: boolean) => void;
   disconnectPreviousCharacterState: () => void;
+  onProactivityLiveReaction?: (reaction: "engaged" | "dismissed" | "silenced") => void;
 }
 
 export interface BootOsEventBusAndRouterResult {
@@ -257,7 +258,10 @@ export async function bootOsEventBusAndRouter(
   });
 
   const interruptionTelemetry = new InterruptionTelemetryStore({ encryptedStore });
-  const attentionArbiter = createTelemetryAttentionArbiter(() => interruptionTelemetry);
+  const attentionArbiter = createTelemetryAttentionArbiter(
+    () => interruptionTelemetry,
+    ctx.onProactivityLiveReaction,
+  );
   const heldForLater = await openHeldForLater({
     dataPath,
     encryptedStore,

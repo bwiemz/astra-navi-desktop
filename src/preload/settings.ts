@@ -102,6 +102,7 @@ import type {
   TruthfulnessConfigureRequest,
   TruthfulnessStatusView,
 } from "../shared/v73TruthfulnessIpc.ts";
+import type { ProactivityV7Bridge } from "../shared/v74ProactivityIpc.ts";
 import type {
   PrivateMeshDiscoveryResult,
   PrivateMeshEndpointInput,
@@ -1360,6 +1361,24 @@ const bridge: SettingsBridge = {
     resolveConflict: (input) =>
       ipcRenderer.invoke("settings:memory-v7-conflict-resolve", input) as ReturnType<
         MemoryV7Bridge["resolveConflict"]
+      >,
+  },
+  proactivityV7: {
+    snapshot: () =>
+      ipcRenderer.invoke("settings:proactivity-v7-snapshot") as ReturnType<
+        ProactivityV7Bridge["snapshot"]
+      >,
+    trainAndEvaluate: () =>
+      ipcRenderer.invoke("settings:proactivity-v7-train") as ReturnType<
+        ProactivityV7Bridge["trainAndEvaluate"]
+      >,
+    resetPolicy: (reason) =>
+      ipcRenderer.invoke("settings:proactivity-v7-reset", reason) as ReturnType<
+        ProactivityV7Bridge["resetPolicy"]
+      >,
+    setExplorationEpsilon: (epsilon) =>
+      ipcRenderer.invoke("settings:proactivity-v7-set-epsilon", epsilon) as ReturnType<
+        ProactivityV7Bridge["setExplorationEpsilon"]
       >,
   },
 };
