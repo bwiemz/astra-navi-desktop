@@ -37,6 +37,10 @@ import {
   type MemoryV7Controller,
 } from "./memoryV7Handlers.ts";
 import {
+  createProactivityV7Handlers,
+  type ProactivityV7Controller,
+} from "./proactivityV7Handlers.ts";
+import {
   createProjectGraphHandlers,
   type ProjectGraphController,
 } from "./projectGraphHandlers.ts";
@@ -97,6 +101,7 @@ export interface V5RuntimeHandlers {
   readonly projectGraph: ProjectGraphController;
   readonly a2aFleet: A2aFleetController;
   readonly memoryV7: MemoryV7Controller;
+  readonly proactivityV7: ProactivityV7Controller;
   readonly subWorkerCow: SubWorkerCowController;
   readonly visionVpi: VisionVpiController;
   buildRpcHandlers(): Record<string, DaemonRpcHandler>;
@@ -189,6 +194,12 @@ export function createV5RuntimeHandlers(deps: V5RuntimeWiringDeps): V5RuntimeHan
     ...(deps.getVisionSidecar ? { getVisionSidecar: deps.getVisionSidecar } : {}),
     ...(deps.getReach ? { getReach: deps.getReach } : {}),
   });
+  const proactivityV7 = createProactivityV7Handlers({
+    isLocked: deps.isLocked,
+    getInterruptionController: () => worldProactivity.getInterruptionController(),
+    getInterruptionTelemetry: deps.getInterruptionTelemetry,
+    getAttentionArbiter: deps.getAttentionArbiter,
+  });
   return {
     roomProtocols,
     worldProactivity,
@@ -197,6 +208,7 @@ export function createV5RuntimeHandlers(deps: V5RuntimeWiringDeps): V5RuntimeHan
     projectGraph,
     a2aFleet,
     memoryV7,
+    proactivityV7,
     subWorkerCow,
     visionVpi,
     buildRpcHandlers: () => ({
@@ -207,15 +219,17 @@ export function createV5RuntimeHandlers(deps: V5RuntimeWiringDeps): V5RuntimeHan
       ...projectGraph.buildRpcHandlers(),
       ...a2aFleet.buildRpcHandlers(),
       ...memoryV7.buildRpcHandlers(),
+      ...proactivityV7.buildRpcHandlers(),
       ...subWorkerCow.buildRpcHandlers(),
       ...visionVpi.buildRpcHandlers(),
     }),
   };
 }
 
-/** Creates the daemon `AttentionArbiter` wired to encrypted PII-scrubbed interruption telemetry. */
+/** Creates the daemon `AttentionArbiter` wired to encrypted Zero-PII Schema v2 interruption telemetry. */
 export function createTelemetryAttentionArbiter(
   getTelemetry: () => InterruptionTelemetryStore | null,
+  onLiveReaction?: (reaction: "engaged" | "dismissed" | "silenced") => void,
 ): AttentionArbiter {
   return new AttentionArbiter({
     onInterruptionRouted: (decision, signals) => {
@@ -228,14 +242,36 @@ export function createTelemetryAttentionArbiter(
           triggerKind: decision.item.category ?? decision.item.kind,
           foregroundApp: signals.activeApp ?? null,
           gameModeActive: signals.gameActive,
+          sleepBoundaryActive:
+            signals.sleepBoundaryActive === true || decision.hardBoundKind === "sleep_boundary",
+          postFarewellActive:
+            signals.postFarewellActive === true || decision.hardBoundKind === "post_farewell",
           attentionState: decision.state,
           decision: loggedDecision,
+          ...(decision.actionPropensity !== undefined
+            ? { actionPropensity: decision.actionPropensity }
+            : {}),
+          ...(decision.explorationDecision !== undefined
+            ? { explorationDecision: decision.explorationDecision }
+            : {}),
+          ...(decision.channelOptionsMask
+            ? { channelOptionsMask: decision.channelOptionsMask }
+            : {}),
           ...(decision.suppressedReason ? { suppressedReason: decision.suppressedReason } : {}),
           ...(decision.epistemicDecision ? { epistemicDecision: decision.epistemicDecision } : {}),
+          ...(typeof decision.item.epistemicValue === "number" &&
+          Number.isFinite(decision.item.epistemicValue)
+            ? { urgencyScore: decision.item.epistemicValue }
+            : {}),
         })
         .catch(() => undefined);
     },
     onCategoryReaction: (category, reaction) => {
+      try {
+        onLiveReaction?.(reaction);
+      } catch {
+        // Isolate live reaction observer failures from routing.
+      }
       const telemetry = getTelemetry();
       if (!telemetry) return;
       void telemetry

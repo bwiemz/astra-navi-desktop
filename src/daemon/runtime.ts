@@ -736,6 +736,9 @@ export class AstraDaemon {
   getMemoryV7() {
     return this.v5Handlers.memoryV7;
   }
+  getProactivityV7() {
+    return this.v5Handlers.proactivityV7;
+  }
   getProceduralSkills() {
     return this.v5Handlers.memoryV7.getProceduralSkillStoreIfUnlocked();
   }
@@ -782,6 +785,7 @@ export class AstraDaemon {
     if (next) {
       this.theseTwo.onLock(); // both marks and a pending copy go (sleep reaches here as a lock)
       this.v5Handlers.memoryV7.releaseLockedCaches();
+      this.v5Handlers.proactivityV7.releaseLockedCaches();
       this.v5Handlers.subWorkerCow.abortAll("vault-locked");
       this.v5Handlers.visionVpi.releaseLockedCaches();
       void this.v5Handlers.visionVpi.pause("vault-locked").catch(() => undefined);
@@ -2298,6 +2302,9 @@ export class AstraDaemon {
       disconnectPreviousCharacterState: () => {
         this.disconnectCharacterState?.();
       },
+      onProactivityLiveReaction: (reaction) => {
+        this.v5Handlers.proactivityV7.recordLiveReaction({ reaction });
+      },
     });
     this.osEventBus = osBoot.osEventBus;
     this.callHushingMonitor = osBoot.callHushingMonitor;
@@ -3279,6 +3286,7 @@ export class AstraDaemon {
       await closingBrain?.dispose().catch(() => undefined);
       await this.pluginLifecycle.dispose();
       this.v5Handlers.memoryV7.releaseLockedCaches();
+      this.v5Handlers.proactivityV7.releaseLockedCaches();
       await this.screenTimeline?.stop().catch(() => undefined);
       this.screenTimeline = null;
       this.connectorManager = null;

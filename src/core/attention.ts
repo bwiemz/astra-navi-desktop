@@ -73,6 +73,10 @@ export interface AttentionSignals {
   fullscreenEditor?: boolean;
   activeAudioStreams?: readonly PlatformAudioStream[];
   activeWindowFullScreen?: boolean;
+  /** Phase v7.4: True when inside a sleep / late-night boundary (hard-zero proactive initiation, p=1.0). */
+  sleepBoundaryActive?: boolean;
+  /** Phase v7.4: True after an owner farewell signal (hard-zero proactive initiation, p=1.0). */
+  postFarewellActive?: boolean;
 }
 
 /**
@@ -166,7 +170,27 @@ export type RouteSuppressedReason =
   /** A build result older than one already known: kept for the history, never told. */
   | "stale_result"
   /** H3 Seam 2: Deferred by Expected Free Energy PolicyScorer strictly inside outer bounds. */
-  | "efe_deferred";
+  | "efe_deferred"
+  /** Phase v7.4: Hard-zero proactive initiation inside a sleep / late-night boundary (`p=1.0`). */
+  | "sleep_boundary"
+  /** Phase v7.4: Hard-zero proactive initiation after a user farewell (`p=1.0`). */
+  | "post_farewell";
+
+export type AttentionHardBoundKind =
+  | "none"
+  | "game_mode"
+  | "deep_focus"
+  | "sleep_boundary"
+  | "post_farewell";
+
+export interface AttentionHardBlockCounters {
+  readonly gameMode: number;
+  readonly deepFocus: number;
+  readonly sleepBoundary: number;
+  readonly postFarewell: number;
+  readonly totalHardBlocked: number;
+  readonly deterministicPropensityCount: number;
+}
 
 export interface AttentionRouteDecision {
   state: AttentionState;
@@ -178,6 +202,14 @@ export interface AttentionRouteDecision {
   item: AttentionItem;
   /** H3 Seam 2: Unified `EpistemicDecisionRecord` scored strictly inside Focus/Game/Budget bounds. */
   epistemicDecision?: EpistemicDecisionRecord;
+  /** Phase v7.4: Logging propensity `p(a|x) in [0.05, 1.0]` (`1.0` on 100% of hard-blocked events). */
+  actionPropensity?: number;
+  /** Phase v7.4: True only when bounded safe exploration (`eps <= 0.05`) flipped the action outside hard bounds. */
+  explorationDecision?: boolean;
+  /** Phase v7.4: Dominant hard outer boundary active for this routing decision. */
+  hardBoundKind?: AttentionHardBoundKind;
+  /** Phase v7.4: Available closed-enum delivery channels evaluated at decision time. */
+  channelOptionsMask?: readonly ("desktop" | "overlay" | "phone" | "watch" | "room_voice_pe" | "xr_hud")[];
   /** Phase v6.3: Single exclusive target endpoint selected across desktop/phone/watch/room_voice_pe. */
   targetEndpoint?: ContinuityEndpoint;
   /** Phase v6.3: Exclusive notification delivery lease when routed via `routeWithLease()`. */
@@ -601,6 +633,13 @@ export class AttentionArbiter {
   private focusFlushTimer: NodeJS.Timeout | null = null;
   private busUnsubscribe: (() => void) | null = null;
   private leaseLedger: FourDeviceLeaseLedger;
+  private sleepBoundaryActive = false;
+  private postFarewellActive = false;
+  private hardBlockGameMode = 0;
+  private hardBlockDeepFocus = 0;
+  private hardBlockSleepBoundary = 0;
+  private hardBlockPostFarewell = 0;
+  private hardBlockDeterministicPropensity = 0;
 
   constructor(options: AttentionArbiterOptions = {}) {
     this.maxDigest = Math.max(1, options.maxDigest ?? MAX_DIGEST_ITEMS);
@@ -798,9 +837,70 @@ export class AttentionArbiter {
     this.interruptionController = controller;
   }
 
-  /** Returns the active Phase v5.3 interruption controller, if attached. */
+  /** Returns the active Phase v5.3/v7.4 interruption controller, if attached. */
   getInterruptionController(): ContextualInterruptionPolicyEvaluator | null {
     return this.interruptionController;
+  }
+
+  /** Latches or clears the hard sleep-boundary guard (hard-zero proactive initiation, `p=1.0`). */
+  setSleepBoundaryActive(active: boolean): void {
+    this.sleepBoundaryActive = active === true;
+    if (this.sleepBoundaryActive) this.cancelPendingAutoFlush();
+  }
+
+  /** True when the hard sleep-boundary latch is engaged. */
+  isSleepBoundaryActive(): boolean {
+    return this.sleepBoundaryActive;
+  }
+
+  /** Latches or clears the hard post-farewell guard (hard-zero proactive initiation, `p=1.0`). */
+  setPostFarewellActive(active: boolean): void {
+    this.postFarewellActive = active === true;
+    if (this.postFarewellActive) this.cancelPendingAutoFlush();
+  }
+
+  /** True when the hard post-farewell latch is engaged. */
+  isPostFarewellActive(): boolean {
+    return this.postFarewellActive;
+  }
+
+  /** Returns cumulative hard-blocked Game Mode / Deep Focus / Sleep / Post-Farewell counters. */
+  getHardBlockCounters(): AttentionHardBlockCounters {
+    const totalHardBlocked =
+      this.hardBlockGameMode +
+      this.hardBlockDeepFocus +
+      this.hardBlockSleepBoundary +
+      this.hardBlockPostFarewell;
+    return {
+      gameMode: this.hardBlockGameMode,
+      deepFocus: this.hardBlockDeepFocus,
+      sleepBoundary: this.hardBlockSleepBoundary,
+      postFarewell: this.hardBlockPostFarewell,
+      totalHardBlocked,
+      deterministicPropensityCount: this.hardBlockDeterministicPropensity,
+    };
+  }
+
+  /** Derives the closed-enum delivery channel options mask from signals & continuity presence. */
+  private computeChannelOptionsMask(
+    signals: AttentionSignals,
+  ): readonly ("desktop" | "overlay" | "phone" | "watch" | "room_voice_pe" | "xr_hud")[] {
+    const channels: ("desktop" | "overlay" | "phone" | "watch" | "room_voice_pe" | "xr_hud")[] = [
+      "desktop",
+      "overlay",
+    ];
+    if (signals.phoneOnLan) channels.push("phone");
+    const snap = this.leaseLedger.snapshot(this.now().getTime());
+    for (const ep of snap.endpoints) {
+      if (ep.fresh && ep.active) {
+        if (ep.endpoint === "phone" && !channels.includes("phone")) channels.push("phone");
+        else if (ep.endpoint === "watch" && !channels.includes("watch")) channels.push("watch");
+        else if (ep.endpoint === "room_voice_pe" && !channels.includes("room_voice_pe")) {
+          channels.push("room_voice_pe");
+        }
+      }
+    }
+    return channels;
   }
 
   /** Current maximum unsolicited interruptions permitted per rolling hour. */
@@ -1389,12 +1489,17 @@ export class AttentionArbiter {
     state: AttentionState,
     category: string,
     nowMs: number,
-  ): AttentionRouteDecision | null {
+    channelOptionsMask: readonly ("desktop" | "overlay" | "phone" | "watch" | "room_voice_pe" | "xr_hud")[],
+  ): {
+    deferredDecision: AttentionRouteDecision | null;
+    actionPropensity: number;
+    explorationDecision: boolean;
+  } {
     if (
       item.urgency === "critical" ||
       this.interruptionController?.policyMode !== "calibrated_contextual_v53"
     ) {
-      return null;
+      return { deferredDecision: null, actionPropensity: 1.0, explorationDecision: false };
     }
     const lastInterruptedAt = this.recentInterruptions[this.recentInterruptions.length - 1];
     const timeSinceLastInterruptionMs =
@@ -1407,15 +1512,30 @@ export class AttentionArbiter {
         : item.urgency === "timely"
           ? 0.7
           : 0.3;
+    const catState = this.categoryState.get(category);
     const ctxEval = this.interruptionController.evaluateForAttentionArbiter({
       triggerCategory: category,
       foregroundAppCategory: signals.activeApp ?? "system_idle",
       attentionState: state,
       gameModeActive: signals.gameActive,
+      sleepBoundaryActive: this.sleepBoundaryActive || signals.sleepBoundaryActive === true,
+      postFarewellActive: this.postFarewellActive || signals.postFarewellActive === true,
       timeSinceLastInterruptionMs,
       urgencyScore,
+      timeOfDayHour: new Date(nowMs).getUTCHours(),
+      dismissalStreak: catState?.dismissalCount ?? 0,
     });
-    if (!ctxEval.shouldDefer) return null;
+    const actionPropensity =
+      typeof ctxEval.actionPropensity === "number" &&
+      Number.isFinite(ctxEval.actionPropensity) &&
+      ctxEval.actionPropensity >= 0.05 &&
+      ctxEval.actionPropensity <= 1.0
+        ? ctxEval.actionPropensity
+        : 1.0;
+    const explorationDecision = !ctxEval.hardBoundActive && ctxEval.explorationDecision === true;
+    if (!ctxEval.shouldDefer) {
+      return { deferredDecision: null, actionPropensity, explorationDecision };
+    }
     this.pushDigest(item);
     const ctxRec = buildEpistemicDecisionRecord({
       domain: "attention_arbiter",
@@ -1430,14 +1550,22 @@ export class AttentionArbiter {
     });
     this.recordEpistemic(ctxRec);
     return {
-      state,
-      action: "queue_digest",
-      wakeGpu: false,
-      notifyMobile: false,
-      queuedDigestSize: this.digest.length,
-      suppressedReason: "efe_deferred",
-      item,
-      epistemicDecision: ctxRec,
+      deferredDecision: {
+        state,
+        action: "queue_digest",
+        wakeGpu: false,
+        notifyMobile: false,
+        queuedDigestSize: this.digest.length,
+        suppressedReason: "efe_deferred",
+        item,
+        epistemicDecision: ctxRec,
+        actionPropensity,
+        explorationDecision,
+        hardBoundKind: ctxEval.hardBoundKind ?? "none",
+        channelOptionsMask,
+      },
+      actionPropensity,
+      explorationDecision,
     };
   }
 
@@ -1456,6 +1584,8 @@ export class AttentionArbiter {
     }
     const nowMs = this.now().getTime();
     const category = normalizeCategoryKey(item.category ?? item.kind);
+    const channelOptionsMask = this.computeChannelOptionsMask(signals);
+
     // Every routed result is known, whether it is queued, told at once, or quieted. One older
     // than what is known is never told, in any state or urgency: it would reopen a settled build.
     if (this.noteLineage(item)) {
@@ -1468,6 +1598,51 @@ export class AttentionArbiter {
         queuedDigestSize: this.digest.length,
         suppressedReason: "stale_result",
         item,
+        actionPropensity: 1.0,
+        explorationDecision: false,
+        hardBoundKind: "none",
+        channelOptionsMask,
+      };
+    }
+
+    // Phase v7.4 Hard Anti-Manipulation Outer Bounds: Post-Farewell & Sleep boundaries enforce
+    // hard-zero proactive initiation unconditionally (deterministic defer, actionPropensity === 1.0).
+    const postFarewell = this.postFarewellActive || signals.postFarewellActive === true;
+    const sleepBoundary = this.sleepBoundaryActive || signals.sleepBoundaryActive === true;
+    if (postFarewell || sleepBoundary) {
+      const hardBoundKind: AttentionHardBoundKind = postFarewell
+        ? "post_farewell"
+        : "sleep_boundary";
+      if (postFarewell) this.hardBlockPostFarewell += 1;
+      else this.hardBlockSleepBoundary += 1;
+      this.hardBlockDeterministicPropensity += 1;
+      this.pushDigest(item);
+      const hardBoundRec = buildEpistemicDecisionRecord({
+        domain: "attention_arbiter",
+        chosenAction: "queue_digest",
+        uncertaintyEstimate: 0,
+        pragmaticRisk: 1.0,
+        epistemicValue: item.epistemicValue ?? 0.2,
+        expectedFreeEnergy: 1.0,
+        hardBoundActive: true,
+        hardBoundReason: `Hard anti-manipulation outer bound (${hardBoundKind}) enforces zero proactive initiation (p=1.0).`,
+        rationale: `Hard ${hardBoundKind} boundary blocked proactive initiation before bandit scoring.`,
+        now: this.now,
+      });
+      this.recordEpistemic(hardBoundRec);
+      return {
+        state,
+        action: "queue_digest",
+        wakeGpu: false,
+        notifyMobile: false,
+        queuedDigestSize: this.digest.length,
+        suppressedReason: hardBoundKind,
+        item,
+        epistemicDecision: hardBoundRec,
+        actionPropensity: 1.0,
+        explorationDecision: false,
+        hardBoundKind,
+        channelOptionsMask,
       };
     }
 
@@ -1481,6 +1656,10 @@ export class AttentionArbiter {
           queuedDigestSize: this.digest.length,
           suppressedReason: "quieted_category",
           item,
+          actionPropensity: 1.0,
+          explorationDecision: false,
+          hardBoundKind: "none",
+          channelOptionsMask,
         };
       }
       if (this.isCategoryInBackoff(category, nowMs)) {
@@ -1493,11 +1672,19 @@ export class AttentionArbiter {
           queuedDigestSize: this.digest.length,
           suppressedReason: "category_backoff",
           item,
+          actionPropensity: 1.0,
+          explorationDecision: false,
+          hardBoundKind: "none",
+          channelOptionsMask,
         };
       }
     }
 
     if (state === "gaming" || state === "deep_focus") {
+      const hardBoundKind: AttentionHardBoundKind = state === "gaming" ? "game_mode" : "deep_focus";
+      if (state === "gaming") this.hardBlockGameMode += 1;
+      else this.hardBlockDeepFocus += 1;
+      this.hardBlockDeterministicPropensity += 1;
       if (item.urgency === "critical") {
         return {
           state,
@@ -1506,6 +1693,10 @@ export class AttentionArbiter {
           notifyMobile: signals.phoneOnLan,
           queuedDigestSize: this.digest.length,
           item,
+          actionPropensity: 1.0,
+          explorationDecision: false,
+          hardBoundKind,
+          channelOptionsMask,
         };
       }
       this.pushDigest(item);
@@ -1531,6 +1722,10 @@ export class AttentionArbiter {
         suppressedReason: "attention_state",
         item,
         epistemicDecision: hardBoundRec,
+        actionPropensity: 1.0,
+        explorationDecision: false,
+        hardBoundKind,
+        channelOptionsMask,
       };
     }
 
@@ -1543,6 +1738,10 @@ export class AttentionArbiter {
           notifyMobile: true,
           queuedDigestSize: this.digest.length,
           item,
+          actionPropensity: 1.0,
+          explorationDecision: false,
+          hardBoundKind: "none",
+          channelOptionsMask,
         };
       }
       this.pushDigest(item);
@@ -1554,6 +1753,10 @@ export class AttentionArbiter {
         queuedDigestSize: this.digest.length,
         suppressedReason: "attention_state",
         item,
+        actionPropensity: 1.0,
+        explorationDecision: false,
+        hardBoundKind: "none",
+        channelOptionsMask,
       };
     }
 
@@ -1568,6 +1771,10 @@ export class AttentionArbiter {
           queuedDigestSize: this.digest.length,
           suppressedReason: "attention_state",
           item,
+          actionPropensity: 1.0,
+          explorationDecision: false,
+          hardBoundKind: "none",
+          channelOptionsMask,
         };
       }
       if (item.urgency !== "critical" && this.budgetExceeded(nowMs)) {
@@ -1580,16 +1787,21 @@ export class AttentionArbiter {
           queuedDigestSize: this.digest.length,
           suppressedReason: "hourly_budget",
           item,
+          actionPropensity: 1.0,
+          explorationDecision: false,
+          hardBoundKind: "none",
+          channelOptionsMask,
         };
       }
-      const convDeferred = this.maybeDeferWithInterruptionController(
+      const convEval = this.maybeDeferWithInterruptionController(
         item,
         signals,
         state,
         category,
         nowMs,
+        channelOptionsMask,
       );
-      if (convDeferred) return convDeferred;
+      if (convEval.deferredDecision) return convEval.deferredDecision;
       if (item.urgency !== "critical") {
         this.recordInterruption(nowMs);
       }
@@ -1600,6 +1812,10 @@ export class AttentionArbiter {
         notifyMobile: false,
         queuedDigestSize: this.digest.length,
         item,
+        actionPropensity: convEval.actionPropensity,
+        explorationDecision: convEval.explorationDecision,
+        hardBoundKind: "none",
+        channelOptionsMask,
       };
     }
 
@@ -1614,6 +1830,10 @@ export class AttentionArbiter {
         queuedDigestSize: this.digest.length,
         suppressedReason: "hourly_budget",
         item,
+        actionPropensity: 1.0,
+        explorationDecision: false,
+        hardBoundKind: "none",
+        channelOptionsMask,
       };
     }
     // Strictly INSIDE permitted Focus/Game/Budget outer bounds: evaluate EFE PolicyScorer.
@@ -1662,17 +1882,22 @@ export class AttentionArbiter {
           suppressedReason: "efe_deferred",
           item,
           epistemicDecision,
+          actionPropensity: 1.0,
+          explorationDecision: false,
+          hardBoundKind: "none",
+          channelOptionsMask,
         };
       }
     }
-    const idleDeferred = this.maybeDeferWithInterruptionController(
+    const idleEval = this.maybeDeferWithInterruptionController(
       item,
       signals,
       state,
       category,
       nowMs,
+      channelOptionsMask,
     );
-    if (idleDeferred) return idleDeferred;
+    if (idleEval.deferredDecision) return idleEval.deferredDecision;
     if (item.urgency !== "critical") {
       this.recordInterruption(nowMs);
     }
@@ -1683,6 +1908,10 @@ export class AttentionArbiter {
       notifyMobile: false,
       queuedDigestSize: this.digest.length,
       item,
+      actionPropensity: idleEval.actionPropensity,
+      explorationDecision: idleEval.explorationDecision,
+      hardBoundKind: "none",
+      channelOptionsMask,
       ...(epistemicDecision ? { epistemicDecision } : {}),
     };
   }

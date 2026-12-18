@@ -1125,6 +1125,19 @@ export async function openSettingsPage(options: SettingsPageOptions = {}): Promi
       getMemoryV7Controller: () => daemon?.getMemoryV7() ?? null,
       getDataDir: () => dataDir,
     });
+    const { registerProactivityV7Ipc } = await import("../../src/main/proactivityV7Ipc.ts");
+    registerProactivityV7Ipc({
+      fromSettingsWindow: controller.fromSettingsWindow,
+      assertDataUnlocked: (actionLabel) => {
+        if (lockState?.locked) {
+          throw new Error(
+            lockState.reason || `Her encrypted data is locked; unlock it before ${actionLabel}.`,
+          );
+        }
+      },
+      isLocked: () => Boolean(lockState?.locked || daemon?.isLocked()),
+      getProactivityV7Controller: () => daemon?.getProactivityV7() ?? null,
+    });
     await options.beforeLoad?.({ ...context, controller });
 
     controller.openSettings();

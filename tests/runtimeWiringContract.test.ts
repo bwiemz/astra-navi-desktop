@@ -689,6 +689,29 @@ export const USER_FACING_REGISTRY: readonly UserFacingWiringEntry[] = [
     domAnchors: ["tab-vision-vpi", "panel-vision-vpi"],
     notes: "Mounted v7.3 Track 1: Two-Stage Change-Gated Continuous Delta-Vision (Stage 0 64x36 CPU luma + OS event triggers, HARD Game-Mode 0 fps + 0 MiB VLM sidecar unload, Stage 1 libmtmd describeFrameWindow 640px/1280px) & Structural VPI-Bench Quarantine (dual-slot schema, NFKC/ZWSP/BiDi & spoofed badge stripping, DOM/a11y vs. OCR contrast-anomaly detector, Brain + ShadowIfcTracker visionTainted latch) -> visionVpiHandlers + visionVpiIpc -> preload/workbench.ts visionVpi -> Workbench Vision Scope & Taint tab.",
   },
+  {
+    id: "banditProactivityV74",
+    status: "mounted",
+    coreModule: "src/core/proactiveInterruptionController.ts",
+    daemonOrMainModule: "src/daemon/handlers/proactivityV7Handlers.ts",
+    mainIpcModule: "src/main/proactivityV7Ipc.ts",
+    preloadModule: "src/preload/settings.ts",
+    preloadChannel: "settings:proactivity-v7-reset",
+    mainChannelConst: "PROACTIVITY_V7_IPC_CHANNELS.resetPolicy",
+    preloadSymbol: "proactivityV7",
+    uiOrCliOrMobileSurface: "src/renderer/src/settings/proactivityController.ts",
+    domAnchors: [
+      "proactivity-adaptation-root",
+      "proactivity-policy-badge",
+      "proactivity-drope-bounds",
+      "proactivity-epsilon-select",
+      "proactivity-hard-blocks",
+      "proactivity-reward-table",
+      "proactivity-evaluate-btn",
+      "proactivity-reset-btn",
+    ],
+    notes: "Mounted v7.4 Track 1: Zero-PII interruption-log.enc Schema v2 (actionPropensity in [0.05,1.0], channelOptionsMask, postDeliveryResolution, p=1.0 on 100% of Game/Focus/Sleep/Farewell), regularized DR-OPE + anytime-valid LCB contextual bandit with eps<=0.05 safe exploration and <=10-reaction automatic rollback, hard anti-manipulation reward invariants (arXiv:2508.19258, mirrorGain<=0.35, EN/JA/ZH farewell dark-pattern guard) -> proactivityV7Handlers + proactivityV7Ipc -> preload/settings.ts proactivityV7 -> Settings Proactivity & Adaptation panel.",
+  },
 ];
 
 const PRODUCTION_ENTRYPOINTS = [
@@ -827,6 +850,7 @@ function loadRendererDomCorpus(): string {
     "src/renderer/src/settingsPanels/smartTurnPanel.ts",
     "src/renderer/src/settingsPanels/memoryV7Panel.ts",
     "src/renderer/src/settingsPanels/truthfulnessPanel.ts",
+    "src/renderer/src/settingsPanels/proactivityPanel.ts",
     "src/renderer/src/workbench/subWorkerCowDiff.ts",
     "src/renderer/src/workbench/computerUsePanel.ts",
     "src/renderer/src/workbench/visionScopeTaint.ts",
