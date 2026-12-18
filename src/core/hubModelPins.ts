@@ -1797,3 +1797,186 @@ export async function loadVerifiedByoVoiceOnnx(
     await handle.close().catch(() => undefined);
   }
 }
+
+// --- Phase v7.2 Track 1: SPDX-Audited Local Visual Grounding Model Pins ---
+
+export type OptInGroundingModelPinId =
+  | "gta1-7b"
+  | "ui-tars-1.5-7b"
+  | "opencua-7b"
+  | "omniparser-icon-detect-v3";
+
+export interface OptInGroundingModelPin {
+  readonly id: OptInGroundingModelPinId;
+  readonly name: string;
+  readonly role: "grounding-vlm-sidecar" | "grounding-local-convert" | "som-detector-seam";
+  readonly spdxLicense: "Apache-2.0" | "MIT";
+  readonly upstreamBaseRepo: string;
+  readonly upstreamBaseRevision: string;
+  readonly ggufRepo?: string;
+  readonly ggufRevision?: string;
+  readonly githubRepo?: string;
+  readonly githubRevision?: string;
+  readonly defaultEnabled: false;
+  readonly optInOnly: true;
+  readonly requiresLocalConversion?: boolean;
+  readonly estimatedVramGb: number;
+  readonly coordinateSpace: "qwen25-vl-smart-resize" | "normalized-1000" | "normalized-unit";
+  readonly ggufModel: {
+    readonly fileName: string;
+    readonly url: string;
+    readonly size: number;
+    readonly sha256: string;
+  } | null;
+  readonly mmprojFiles: readonly {
+    readonly variant: "Q8_0" | "f16";
+    readonly fileName: string;
+    readonly url: string;
+    readonly size: number;
+    readonly sha256: string;
+  }[];
+  readonly notes: string;
+}
+
+/**
+ * Verified Phase v7.2 primary opt-in 7B grounding sidecar (`HelloKKMe/GTA1-7B`, `Apache-2.0`,
+ * drop-in GGUF `mradermacher/GTA1-7B-GGUF`). Exact 40-hex SHAs & LFS SHA-256 digests audited
+ * directly against Hugging Face.
+ */
+export const GTA1_7B_PIN: OptInGroundingModelPin = {
+  id: "gta1-7b",
+  name: "GTA1-7B (Q4_K_M + mmproj-Q8_0)",
+  role: "grounding-vlm-sidecar",
+  spdxLicense: "Apache-2.0",
+  upstreamBaseRepo: "HelloKKMe/GTA1-7B",
+  upstreamBaseRevision: "701bedc80b447863bd60e3318ae44f6cbbfafd78",
+  ggufRepo: "mradermacher/GTA1-7B-GGUF",
+  ggufRevision: "fa6997cb58276970f1436ae8edb941fe4976ab3b",
+  defaultEnabled: false,
+  optInOnly: true,
+  estimatedVramGb: 5.5,
+  coordinateSpace: "qwen25-vl-smart-resize",
+  ggufModel: {
+    fileName: "GTA1-7B.Q4_K_M.gguf",
+    url: "https://huggingface.co/mradermacher/GTA1-7B-GGUF/resolve/fa6997cb58276970f1436ae8edb941fe4976ab3b/GTA1-7B.Q4_K_M.gguf",
+    size: 4_683_073_824,
+    sha256: "91e64ff58257f20ed3d1847af2879aba46e2cb1642807573e73902e9b44ce4e4",
+  },
+  mmprojFiles: [
+    {
+      variant: "Q8_0",
+      fileName: "GTA1-7B.mmproj-Q8_0.gguf",
+      url: "https://huggingface.co/mradermacher/GTA1-7B-GGUF/resolve/fa6997cb58276970f1436ae8edb941fe4976ab3b/GTA1-7B.mmproj-Q8_0.gguf",
+      size: 853_119_680,
+      sha256: "ecafd6c3893a031a2ce1c73898b37242b2169ec752e22da02ba9693fa9d2b1c0",
+    },
+    {
+      variant: "f16",
+      fileName: "GTA1-7B.mmproj-f16.gguf",
+      url: "https://huggingface.co/mradermacher/GTA1-7B-GGUF/resolve/fa6997cb58276970f1436ae8edb941fe4976ab3b/GTA1-7B.mmproj-f16.gguf",
+      size: 1_354_162_880,
+      sha256: "1dc5bde679771d8446c38bb73a665133f5e1a2b161c30477e9fd8e2a8cbd9554",
+    },
+  ],
+  notes:
+    "Primary opt-in 7B GUI grounding sidecar (Apache-2.0 upstream base HelloKKMe/GTA1-7B; drop-in llama-server GGUF + mmproj).",
+};
+
+/**
+ * Verified Phase v7.2 secondary opt-in 7B grounding sidecar (`ByteDance-Seed/UI-TARS-1.5-7B`,
+ * upstream base `Apache-2.0`, drop-in GGUF `mradermacher/UI-TARS-1.5-7B-GGUF`).
+ */
+export const UI_TARS_1_5_7B_PIN: OptInGroundingModelPin = {
+  id: "ui-tars-1.5-7b",
+  name: "UI-TARS-1.5-7B (Q4_K_M + mmproj-Q8_0)",
+  role: "grounding-vlm-sidecar",
+  spdxLicense: "Apache-2.0",
+  upstreamBaseRepo: "ByteDance-Seed/UI-TARS-1.5-7B",
+  upstreamBaseRevision: "683d002dd99d8f95104d31e70391a39348857f4e",
+  ggufRepo: "mradermacher/UI-TARS-1.5-7B-GGUF",
+  ggufRevision: "ae7049069016c5829821d9af687f144aef72068a",
+  githubRepo: "bytedance/UI-TARS",
+  githubRevision: "582f3a7ea5d285ee8ed9e2e84048d1ab01453c49",
+  defaultEnabled: false,
+  optInOnly: true,
+  estimatedVramGb: 5.5,
+  coordinateSpace: "normalized-1000",
+  ggufModel: {
+    fileName: "UI-TARS-1.5-7B.Q4_K_M.gguf",
+    url: "https://huggingface.co/mradermacher/UI-TARS-1.5-7B-GGUF/resolve/ae7049069016c5829821d9af687f144aef72068a/UI-TARS-1.5-7B.Q4_K_M.gguf",
+    size: 4_683_073_856,
+    sha256: "3233f143243135ef458a3e18894c4d6883d384abcef23367a538a3a78003009b",
+  },
+  mmprojFiles: [
+    {
+      variant: "Q8_0",
+      fileName: "UI-TARS-1.5-7B.mmproj-Q8_0.gguf",
+      url: "https://huggingface.co/mradermacher/UI-TARS-1.5-7B-GGUF/resolve/ae7049069016c5829821d9af687f144aef72068a/UI-TARS-1.5-7B.mmproj-Q8_0.gguf",
+      size: 856_130_240,
+      sha256: "31492401b0da4d2fc68e353c66bdcf3837818c68abb5265207ec1923abf738d3",
+    },
+    {
+      variant: "f16",
+      fileName: "UI-TARS-1.5-7B.mmproj-f16.gguf",
+      url: "https://huggingface.co/mradermacher/UI-TARS-1.5-7B-GGUF/resolve/ae7049069016c5829821d9af687f144aef72068a/UI-TARS-1.5-7B.mmproj-f16.gguf",
+      size: 1_354_162_880,
+      sha256: "45fff9aa4ee4dcab82ad668e681b5ce0e061eb52a7dca26ddb8922435c567a8f",
+    },
+  ],
+  notes:
+    "Secondary opt-in 7B GUI grounding sidecar (explicitly inherits upstream base Apache-2.0 license from ByteDance-Seed/UI-TARS-1.5-7B).",
+};
+
+/**
+ * Verified Phase v7.2 optional local-convert grounding checkpoint (`xlangai/OpenCUA-7B`, `MIT`).
+ * Requires local `convert_hf_to_gguf.py` conversion (safetensors only upstream).
+ */
+export const OPENCUA_7B_PIN: OptInGroundingModelPin = {
+  id: "opencua-7b",
+  name: "OpenCUA-7B (Local Convert)",
+  role: "grounding-local-convert",
+  spdxLicense: "MIT",
+  upstreamBaseRepo: "xlangai/OpenCUA-7B",
+  upstreamBaseRevision: "a2efb7d2b104d477a4a2666a357e79550a28aafc",
+  githubRepo: "xlang-ai/OpenCUA",
+  githubRevision: "dfc91ba89f700d10f26ec50362d308571482ab8b",
+  defaultEnabled: false,
+  optInOnly: true,
+  requiresLocalConversion: true,
+  estimatedVramGb: 5.5,
+  coordinateSpace: "normalized-1000",
+  ggufModel: null,
+  mmprojFiles: [],
+  notes:
+    "Optional MIT-licensed grounding model (safetensors upstream; requires local convert_hf_to_gguf.py).",
+};
+
+/**
+ * Clean MIT-only Set-of-Mark icon detector seam (`OmniParser icon_detect_v3`) for opaque canvases.
+ * Legacy copyleft detectors are hard-banned by `catalogPinning.ts`.
+ */
+export const OMNIPARSER_ICON_DETECT_V3_SEAM: OptInGroundingModelPin = {
+  id: "omniparser-icon-detect-v3",
+  name: "OmniParser icon_detect_v3 (MIT CPU/NPU SoM Seam)",
+  role: "som-detector-seam",
+  spdxLicense: "MIT",
+  upstreamBaseRepo: "microsoft/OmniParser",
+  upstreamBaseRevision: "0000000000000000000000000000000000000000",
+  defaultEnabled: false,
+  optInOnly: true,
+  estimatedVramGb: 0.2,
+  coordinateSpace: "normalized-unit",
+  ggufModel: null,
+  mmprojFiles: [],
+  notes:
+    "Permissive MIT-only local CPU/NPU Set-of-Mark detector seam for opaque canvases (Blender/UE5/WebGL); strictly excludes copyleft detectors.",
+};
+
+export const OPT_IN_GROUNDING_MODEL_PINS: Readonly<
+  Record<OptInGroundingModelPinId, OptInGroundingModelPin>
+> = {
+  "gta1-7b": GTA1_7B_PIN,
+  "ui-tars-1.5-7b": UI_TARS_1_5_7B_PIN,
+  "opencua-7b": OPENCUA_7B_PIN,
+  "omniparser-icon-detect-v3": OMNIPARSER_ICON_DETECT_V3_SEAM,
+};

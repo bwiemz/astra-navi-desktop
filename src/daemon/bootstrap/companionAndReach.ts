@@ -1,4 +1,5 @@
 import { join } from "node:path";
+import { ActionTransactionRunner } from "../../core/actionTransaction.ts";
 import type { AgendaWatch } from "../../core/agendaWatch.ts";
 import type { AntiCheatBoundaryGuard } from "../../core/antiCheatGuard.ts";
 import type { AttentionArbiter } from "../../core/attention.ts";
@@ -136,6 +137,7 @@ export interface CompanionAndReachDeps {
 export interface CompanionAndReachBundle {
   visionSidecar: LlamaVisionSidecar;
   visualGrounder: HybridVisualGrounder;
+  actionTransactionRunner: ActionTransactionRunner;
   sight: Sight;
   noticeWatch: NoticeWatch;
   semanticResolver: SemanticResolver;
@@ -225,6 +227,9 @@ export async function initializeCompanionAndReach(
     gpuBusy: () => (deps.getGameWatch()?.current()?.game ?? null) !== null,
     localModelLoaded: () => deps.getEngine()?.isLocalModelLoaded() ?? false,
     freeVramBytes: () => deps.getEngine()?.freeVramBytes() ?? Promise.resolve(null),
+  });
+  const actionTransactionRunner = new ActionTransactionRunner({
+    trajectoryLogPath: join(dataPath, "action-trajectories.json"),
   });
 
   // The picture model is fetched only once the user allows it; until then a look gives the
@@ -586,6 +591,7 @@ export async function initializeCompanionAndReach(
     semanticResolver,
     ...(osEventBus ? { osEventBus } : {}),
     visualGrounder,
+    actionTransactionRunner,
     onNotice: (text, seen) =>
       deps.getInitiative()?.raise({
         kind: "alert",
@@ -686,6 +692,7 @@ export async function initializeCompanionAndReach(
   return {
     visionSidecar,
     visualGrounder,
+    actionTransactionRunner,
     sight,
     noticeWatch,
     semanticResolver,

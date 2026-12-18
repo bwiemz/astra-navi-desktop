@@ -17,6 +17,7 @@ import { dirname, join, resolve } from "node:path";
 import process from "node:process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
+  auditOptInGroundingModelPins,
   auditOptInVisualMemoryPins,
   auditOptInVoiceModelPins,
   auditRollingModelCatalog,
@@ -25,7 +26,10 @@ import {
   OPT_IN_NLI_HELPER_SPECS,
   OPT_IN_VISUAL_MEMORY_HELPER_SPECS,
 } from "../src/core/helperModels.ts";
-import { OPT_IN_VOICE_MODEL_PINS } from "../src/core/hubModelPins.ts";
+import {
+  OPT_IN_GROUNDING_MODEL_PINS,
+  OPT_IN_VOICE_MODEL_PINS,
+} from "../src/core/hubModelPins.ts";
 import { ROLLING_MODEL_CATALOG } from "../src/core/models.ts";
 
 const DEFAULT_REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -50,6 +54,7 @@ export async function checkCatalogPins(options = {}) {
 
   let catalog = ROLLING_MODEL_CATALOG;
   let optInVoicePins = Object.values(OPT_IN_VOICE_MODEL_PINS);
+  let optInGroundingPins = Object.values(OPT_IN_GROUNDING_MODEL_PINS);
   let optInVisualPins = Object.values(OPT_IN_VISUAL_MEMORY_HELPER_SPECS);
   let optInNliPins = Object.values(OPT_IN_NLI_HELPER_SPECS).map((spec) => ({
     key: spec.key,
@@ -74,8 +79,14 @@ export async function checkCatalogPins(options = {}) {
         hubMod.OPT_IN_VOICE_MODEL_PINS && typeof hubMod.OPT_IN_VOICE_MODEL_PINS === "object"
           ? Object.values(hubMod.OPT_IN_VOICE_MODEL_PINS)
           : [];
+      optInGroundingPins =
+        hubMod.OPT_IN_GROUNDING_MODEL_PINS &&
+        typeof hubMod.OPT_IN_GROUNDING_MODEL_PINS === "object"
+          ? Object.values(hubMod.OPT_IN_GROUNDING_MODEL_PINS)
+          : [];
     } else {
       optInVoicePins = [];
+      optInGroundingPins = [];
     }
     const helperModelsPath = join(root, "src", "core", "helperModels.ts");
     if (existsSync(helperModelsPath)) {
@@ -121,13 +132,23 @@ export async function checkCatalogPins(options = {}) {
     optInNliPins.length > 0
       ? auditOptInVisualMemoryPins(optInNliPins)
       : { ok: true, checkedEntries: 0, pinnedCount: 0, violations: [] };
+  const optInGroundingReport =
+    optInGroundingPins.length > 0
+      ? auditOptInGroundingModelPins(optInGroundingPins)
+      : { ok: true, checkedEntries: 0, pinnedCount: 0, violations: [] };
   const combinedViolations = [
     ...report.violations,
     ...optInVoiceReport.violations,
     ...optInVisualReport.violations,
     ...optInNliReport.violations,
+    ...optInGroundingReport.violations,
   ];
-  const combinedOk = report.ok && optInVoiceReport.ok && optInVisualReport.ok && optInNliReport.ok;
+  const combinedOk =
+    report.ok &&
+    optInVoiceReport.ok &&
+    optInVisualReport.ok &&
+    optInNliReport.ok &&
+    optInGroundingReport.ok;
   return {
     ...report,
     ok: combinedOk,
@@ -135,9 +156,10 @@ export async function checkCatalogPins(options = {}) {
     optInVoiceAudit: optInVoiceReport,
     optInVisualAudit: optInVisualReport,
     optInNliAudit: optInNliReport,
+    optInGroundingAudit: optInGroundingReport,
     skipped: false,
     detail: combinedOk
-      ? `${report.pinnedCount}/${report.checkedEntries} ROLLING_MODEL_CATALOG entries + ${optInVoiceReport.pinnedCount}/${optInVoiceReport.checkedEntries} opt-in voice pins + ${optInVisualReport.pinnedCount}/${optInVisualReport.checkedEntries} opt-in visual/PII pins + ${optInNliReport.pinnedCount}/${optInNliReport.checkedEntries} opt-in NLI pins verified against 40-hex SHAs & v7 SPDX ban list`
+      ? `${report.pinnedCount}/${report.checkedEntries} ROLLING_MODEL_CATALOG entries + ${optInVoiceReport.pinnedCount}/${optInVoiceReport.checkedEntries} opt-in voice pins + ${optInVisualReport.pinnedCount}/${optInVisualReport.checkedEntries} opt-in visual/PII pins + ${optInNliReport.pinnedCount}/${optInNliReport.checkedEntries} opt-in NLI pins + ${optInGroundingReport.pinnedCount}/${optInGroundingReport.checkedEntries} opt-in grounding pins verified against 40-hex SHAs & v7 SPDX ban list`
       : combinedViolations.map((v) => `[${v.code}] ${v.detail}`).join("; "),
   };
 }

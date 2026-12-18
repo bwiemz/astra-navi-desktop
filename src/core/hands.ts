@@ -22,20 +22,22 @@ export interface LinuxHandsProbe {
   nativeBin: string | null;
   hasXdotool: boolean;
   hasWtype: boolean;
+  /** True when `/dev/uinput` is writable for native Rust kernel HID injection. */
+  hasUinput?: boolean;
+  /** True when Wayland + D-Bus session bus support native Rust `ConnectToEIS`. */
+  hasWaylandEis?: boolean;
   forcePython?: boolean;
   preferNative?: boolean;
 }
 
 /**
- * Selects between `hands/hands.py` and the compiled `linux-hands` Rust binary.
- * Because `linux-hands-native` currently stubs AT-SPI2 `controls`/`press`/`fill` and
- * lacks `/dev/uinput` support (requiring `xdotool`/`wtype`), `hands.py` is preferred
- * whenever `python3` and `hands.py` are present unless `ASTRA_NAVI_PREFER_NATIVE_HANDS=1`.
+ * Selects between the compiled native Rust `linux-hands` binary (AT-SPI2 D-Bus
+ * `controls`/`press`/`fill` + Wayland `ConnectToEIS` / `/dev/uinput` HID) and the
+ * `hands/hands.py` fallback. Prefers the compiled native Rust binary whenever present
+ * unless `ASTRA_NAVI_FORCE_PYTHON_HANDS=1` (`forcePython: true`).
  */
 export function selectLinuxHandsBackend(probe: LinuxHandsProbe): "python" | "native" {
   if (probe.forcePython) return "python";
-  if (probe.preferNative && probe.nativeBin) return "native";
-  if (probe.hasScript && probe.hasPython) return "python";
   if (probe.nativeBin) return "native";
   return "python";
 }
@@ -74,12 +76,27 @@ export function probeLinuxHandsRuntime(
   python = "python3",
   env: NodeJS.ProcessEnv = process.env,
 ): LinuxHandsProbe {
+  let hasUinput: boolean;
+  try {
+    accessSync("/dev/uinput", constants.W_OK);
+    hasUinput = true;
+  } catch {
+    hasUinput = false;
+  }
+  const hasWayland =
+    Boolean(env["WAYLAND_DISPLAY"]) ||
+    (env["XDG_SESSION_TYPE"] ?? "").toLowerCase() === "wayland";
+  const hasSessionBus =
+    Boolean(env["DBUS_SESSION_BUS_ADDRESS"]) ||
+    (Boolean(env["XDG_RUNTIME_DIR"]) && existsSync(join(env["XDG_RUNTIME_DIR"] ?? "", "bus")));
   return {
     hasPython: commandOnPath(python, env),
     hasScript: Boolean(scriptPath) && existsSync(scriptPath),
     nativeBin: resolveNativeLinuxHandsBinary(dirname(scriptPath)),
     hasXdotool: commandOnPath("xdotool", env),
     hasWtype: commandOnPath("wtype", env),
+    hasUinput,
+    hasWaylandEis: hasWayland && hasSessionBus,
     forcePython: env["ASTRA_NAVI_FORCE_PYTHON_HANDS"] === "1",
     preferNative: env["ASTRA_NAVI_PREFER_NATIVE_HANDS"] === "1",
   };
@@ -173,6 +190,12 @@ export interface HandsAbilities {
   controlsProblem: string;
   /** She can move a pointer and press keys. */
   input: boolean;
+  /** Native Linux Wayland ConnectToEIS portal availability (optional). */
+  eisAvailable?: boolean;
+  /** Native Linux /dev/uinput kernel HID writability (optional). */
+  uinputWritable?: boolean;
+  /** Active HID backend identifier reported by native linux-hands (optional). */
+  hidBackend?: string;
 }
 
 /** The helper answered that the thing cannot be done; the message is written for her. */
@@ -612,17 +635,36 @@ export class Hands {
       const probe = this.probeRuntime();
       const controlsImplemented = answer["controlsImplemented"] === true;
       const controls = controlsImplemented && answer["controls"] === true;
-      const uinputSupported = answer["uinputSupported"] === true;
+      const uinputReady =
+        answer["uinputWritable"] === true ||
+        (answer["uinputSupported"] === true && probe.hasUinput === true);
+      const eisReady =
+        answer["eisAvailable"] === true ||
+        (answer["eisSupported"] === true && probe.hasWaylandEis === true);
       const input =
-        answer["input"] === true && (uinputSupported || probe.hasXdotool || probe.hasWtype);
+        answer["input"] === true &&
+        (uinputReady || eisReady || probe.hasXdotool || probe.hasWtype);
+      const hidBackend =
+        typeof answer["hidBackend"] === "string"
+          ? answer["hidBackend"]
+          : eisReady
+            ? "wayland-eis"
+            : uinputReady
+              ? "uinput"
+              : "x11-wayland-fallback";
       return {
         controls,
         controlsProblem: controls
           ? typeof answer["controlsProblem"] === "string"
             ? answer["controlsProblem"]
             : ""
-          : "Native linux-hands binary does not yet implement AT-SPI2 controls; python3 + hands.py is required for control reading.",
+          : typeof answer["controlsProblem"] === "string" && answer["controlsProblem"].length > 0
+            ? answer["controlsProblem"]
+            : "Native linux-hands AT-SPI2 D-Bus session socket is unavailable.",
         input,
+        eisAvailable: eisReady,
+        uinputWritable: uinputReady,
+        hidBackend,
       };
     }
     return {

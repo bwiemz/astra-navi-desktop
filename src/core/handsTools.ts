@@ -55,6 +55,7 @@ import {
   type PriorityTier,
   type TierTraceEntry,
 } from "./semanticBridge.ts";
+import type { ActionTransactionRunner } from "./actionTransaction.ts";
 import type { Sight, TextSpot } from "./sight.ts";
 import type { HybridVisualGrounder } from "./visualGrounder.ts";
 import type { PresenceRect, WorkTargetKind, WorkTargetOutcome } from "../shared/workPresence.ts";
@@ -83,8 +84,10 @@ export interface HandsServices {
   browserDom?: NativeBrowserDomClient;
   /** Optional PipeWire audio graph bridge. */
   pipeWire?: PipeWireAudioBridge;
-  /** Optional opaque-canvas hybrid visual grounder (`UI-TARS-1.5-7B` -> `Qwen3.5-9B`). */
+  /** Optional opaque-canvas hybrid visual grounder (`GTA1-7B` / `UI-TARS-1.5-7B` / Brain `mmproj` 2-pass). */
   visualGrounder?: HybridVisualGrounder;
+  /** Optional Phase v7.2 closed-loop `< 150 ms` `ActionTransaction` runner + CoW rollback guard. */
+  actionTransactionRunner?: ActionTransactionRunner;
   /** Optional telemetry callback recording which priority tier resolved an action. */
   onTierResolved?: (event: {
     tool: string;
@@ -434,11 +437,79 @@ export function createHandsTools(
             return `Nothing was clicked: ${groundSafety.reason ?? "blocked by desktop safety."}`;
           }
           const button = step.how === "right" ? "right" : "left";
-          assertAntiCheatSafe("click", target, underGrounded);
-          await injector.pointer(grounded.coordinate.normX, grounded.coordinate.normY, {
-            button,
-            clicks: step.how === "double" ? 2 : 1,
-          });
+          const groundedCoord = grounded.coordinate;
+          if (services.actionTransactionRunner) {
+            const readLiveWindow = async () => {
+              if (rehearsing()) {
+                return {
+                  id: target.id,
+                  pid: target.pid,
+                  app: target.app,
+                  title: target.title,
+                  x: target.x,
+                  y: target.y,
+                  width: target.width,
+                  height: target.height,
+                };
+              }
+              const live = await getWindowAt(gx, gy);
+              if (!live) return null;
+              return {
+                id: live.id,
+                pid: live.id === target.id ? target.pid : -1,
+                app: live.app,
+                title: live.title,
+                x: target.x,
+                y: target.y,
+                width: target.width,
+                height: target.height,
+              };
+            };
+            const tx = await services.actionTransactionRunner.execute({
+              actionName: `click:${phrase}`,
+              tier: "visual_grounding",
+              targetWindow: {
+                id: target.id,
+                pid: target.pid,
+                app: target.app,
+                title: target.title,
+                x: target.x,
+                y: target.y,
+                width: target.width,
+                height: target.height,
+              },
+              expectedConditions: [
+                {
+                  kind: "focusWindow",
+                  expectedPid: target.pid,
+                  expectedApp: target.app,
+                },
+              ],
+              antiCheatGuard,
+              handsOff: services.isHandsOff?.() ?? false,
+              getLiveActiveWindow: readLiveWindow,
+              executeAction: async () => {
+                assertAntiCheatSafe("click", target, underGrounded);
+                await injector.pointer(groundedCoord.normX, groundedCoord.normY, {
+                  button,
+                  clicks: step.how === "double" ? 2 : 1,
+                });
+              },
+              observePostAction: async () => ({
+                liveWindow: await readLiveWindow(),
+              }),
+            });
+            if (!tx.ok) {
+              if (tx.visualTaintLatched) host.noteOutsideText();
+              return `Nothing was clicked: ${tx.summary}`;
+            }
+          } else {
+            assertAntiCheatSafe("click", target, underGrounded);
+            await injector.pointer(grounded.coordinate.normX, grounded.coordinate.normY, {
+              button,
+              clicks: step.how === "double" ? 2 : 1,
+            });
+          }
           lastSpots = null;
           return `Clicked "${phrase}" in ${target.app} via visual grounder (${grounded.modelUsed ?? "grounder"})${rehearsing() ? " (rehearsal: nothing was really clicked)" : ""}.${NEXT}`;
         }

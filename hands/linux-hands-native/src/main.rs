@@ -1,4 +1,5 @@
 mod atspi;
+mod hid;
 mod substrate;
 
 use std::collections::HashMap;
@@ -6,7 +7,7 @@ use std::env;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -467,6 +468,7 @@ pub(crate) struct InputSessionGuard {
     injected_live: bool,
     has_xdotool: bool,
     pub(crate) atspi: atspi::AtspiSession,
+    pub(crate) hid: hid::NativeHidSession,
 }
 
 impl InputSessionGuard {
@@ -475,6 +477,7 @@ impl InputSessionGuard {
             injected_live: false,
             has_xdotool,
             atspi: atspi::AtspiSession::new(),
+            hid: hid::NativeHidSession::new(),
         }
     }
 
@@ -484,6 +487,7 @@ impl InputSessionGuard {
 
     pub(crate) fn release_all(&mut self) {
         self.atspi.switch_off();
+        self.hid.release_all();
         if !self.injected_live {
             return;
         }
@@ -577,12 +581,11 @@ pub(crate) fn handle_request(req: &HashMap<String, JsonVal>, guard: &mut InputSe
     let op = req.get("op").and_then(|v| v.as_str()).unwrap_or("");
     let rehearse = matches!(req.get("rehearse"), Some(JsonVal::Bool(true)));
 
-    let has_xdotool = has_binary("xdotool");
-    let has_ydotool = has_binary("ydotool");
-    let has_wtype = has_binary("wtype");
+    let hid_caps = hid::probe_hid_capabilities();
+    let has_xdotool = hid_caps.has_xdotool;
+    let has_wtype = hid_caps.has_wtype;
     let has_atspi = atspi::is_atspi_available();
-    let has_uinput = Path::new("/dev/uinput").exists();
-    let can_input = has_xdotool || has_ydotool || has_wtype || has_uinput;
+    let can_input = hid_caps.can_input;
     if has_xdotool {
         guard.has_xdotool = true;
     }
@@ -595,9 +598,14 @@ pub(crate) fn handle_request(req: &HashMap<String, JsonVal>, guard: &mut InputSe
                 "AT-SPI2 D-Bus session socket is unavailable on this system."
             };
             format!(
-                "{{\"id\":{id_str},\"ok\":true,\"switchOn\":{},\"backend\":\"linux-hands-native\",\"version\":{},\"controlsImplemented\":true,\"controls\":{has_atspi},\"atspiDbus\":{has_atspi},\"controlsProblem\":{},\"input\":{can_input}}}",
+                "{{\"id\":{id_str},\"ok\":true,\"switchOn\":{},\"backend\":\"linux-hands-native\",\"version\":{},\"controlsImplemented\":true,\"controls\":{has_atspi},\"atspiDbus\":{has_atspi},\"uinputSupported\":{},\"uinputWritable\":{},\"eisSupported\":{},\"eisAvailable\":{},\"hidBackend\":{},\"controlsProblem\":{},\"input\":{can_input}}}",
                 guard.atspi.is_switch_on(),
                 json_escape(VERSION),
+                hid_caps.uinput_supported,
+                hid_caps.uinput_writable,
+                hid_caps.eis_supported,
+                hid_caps.eis_available,
+                json_escape(hid_caps.preferred_backend),
                 json_escape(problem)
             )
         }
@@ -723,7 +731,15 @@ pub(crate) fn handle_request(req: &HashMap<String, JsonVal>, guard: &mut InputSe
 
             if rehearse || env::var_os("AI_CHAN_NO_VIRTUAL_INPUT").is_some() {
                 return format!(
-                    "{{\"id\":{id_str},\"ok\":true,\"switchOn\":false,\"rehearsed\":true,\"x\":{x},\"y\":{y}}}"
+                    "{{\"id\":{id_str},\"ok\":true,\"switchOn\":false,\"rehearsed\":true,\"x\":{x},\"y\":{y},\"hidBackend\":{}}}",
+                    json_escape(hid_caps.preferred_backend)
+                );
+            }
+            if let Ok(backend) = guard.hid.pointer(x, y, screen_w, screen_h, button, clicks) {
+                guard.mark_injected();
+                return format!(
+                    "{{\"id\":{id_str},\"ok\":true,\"switchOn\":false,\"pointer\":{}}}",
+                    json_escape(backend)
                 );
             }
             if has_xdotool {
@@ -761,18 +777,27 @@ pub(crate) fn handle_request(req: &HashMap<String, JsonVal>, guard: &mut InputSe
                     }
                 }
                 return format!(
-                    "{{\"id\":{id_str},\"ok\":true,\"switchOn\":false,\"pointer\":\"linux-hands-native\"}}"
+                    "{{\"id\":{id_str},\"ok\":true,\"switchOn\":false,\"pointer\":\"xdotool\"}}"
                 );
             }
             format!(
                 "{{\"id\":{id_str},\"ok\":false,\"error\":{}}}",
-                json_escape("No native virtual input tool (xdotool/ydotool) available on PATH.")
+                json_escape("No native virtual input backend (Wayland EIS, /dev/uinput, or xdotool) available.")
             )
         }
         "scroll" => {
             let notches = req.get("notches").and_then(|v| v.as_i64()).unwrap_or(0);
             if rehearse || env::var_os("AI_CHAN_NO_VIRTUAL_INPUT").is_some() {
                 return format!("{{\"id\":{id_str},\"ok\":true,\"switchOn\":false}}");
+            }
+            if notches != 0 {
+                if let Ok(backend) = guard.hid.scroll(notches) {
+                    guard.mark_injected();
+                    return format!(
+                        "{{\"id\":{id_str},\"ok\":true,\"switchOn\":false,\"hidBackend\":{}}}",
+                        json_escape(backend)
+                    );
+                }
             }
             if has_xdotool && notches != 0 {
                 let btn = if notches > 0 { "5" } else { "4" };
@@ -826,9 +851,16 @@ pub(crate) fn handle_request(req: &HashMap<String, JsonVal>, guard: &mut InputSe
             if rehearse || env::var_os("AI_CHAN_NO_VIRTUAL_INPUT").is_some() {
                 return format!("{{\"id\":{id_str},\"ok\":true,\"switchOn\":false}}");
             }
+            let times = req.get("times").and_then(|v| v.as_i64()).unwrap_or(1).clamp(1, 20);
+            if let Ok(backend) = guard.hid.key(&keys, times) {
+                guard.mark_injected();
+                return format!(
+                    "{{\"id\":{id_str},\"ok\":true,\"switchOn\":false,\"hidBackend\":{}}}",
+                    json_escape(backend)
+                );
+            }
             if has_xdotool {
                 let combo = keys.join("+");
-                let times = req.get("times").and_then(|v| v.as_i64()).unwrap_or(1).clamp(1, 20);
                 guard.mark_injected();
                 for _ in 0..times {
                     if let Err(err) =
@@ -843,7 +875,6 @@ pub(crate) fn handle_request(req: &HashMap<String, JsonVal>, guard: &mut InputSe
                 return format!("{{\"id\":{id_str},\"ok\":true,\"switchOn\":false}}");
             }
             if has_wtype {
-                let times = req.get("times").and_then(|v| v.as_i64()).unwrap_or(1).clamp(1, 20);
                 let wtype_args = build_wtype_args(&keys, times);
                 let wtype_refs: Vec<&str> = wtype_args.iter().map(|s| s.as_str()).collect();
                 guard.mark_injected();
@@ -857,7 +888,7 @@ pub(crate) fn handle_request(req: &HashMap<String, JsonVal>, guard: &mut InputSe
             }
             format!(
                 "{{\"id\":{id_str},\"ok\":false,\"error\":{}}}",
-                json_escape("No native key injector (xdotool/wtype) available on PATH.")
+                json_escape("No native key injector (Wayland EIS, /dev/uinput, xdotool, or wtype) available.")
             )
         }
         "watch" => format!(

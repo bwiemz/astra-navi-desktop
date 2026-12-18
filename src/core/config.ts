@@ -302,6 +302,15 @@ export const ConfigSchema = z.object({
       llamaServerPath: z.string().max(300).default(""),
       /** Optional user-run loopback multimodal server (http://127.0.0.1:<port>) instead of managed spawn. */
       visionEndpoint: z.string().max(240).default(""),
+      /**
+       * Phase v7.2 visual grounding sidecar tier:
+       * - `"brain-mmproj-2pass"` (default, +0 GB VRAM): active multimodal brain + 2-pass native-DPI crop.
+       * - `"gta1-7b"`: SPDX-verified Apache-2.0 GTA1-7B GGUF opt-in specialist (~4.5 GB VRAM).
+       * - `"ui-tars-1.5-7b"`: SPDX-verified Apache-2.0 UI-TARS-1.5-7B GGUF opt-in specialist (~4.7 GB VRAM).
+       */
+      groundingTier: z
+        .enum(["brain-mmproj-2pass", "gta1-7b", "ui-tars-1.5-7b"])
+        .default("brain-mmproj-2pass"),
     })
     .prefault({}),
   hands: z

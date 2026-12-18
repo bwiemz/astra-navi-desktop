@@ -84,6 +84,9 @@ export function buildWorkbenchControllerDeps(ctx: {
     roomProtocols: () => ctx.getDaemon()?.getRoomProtocols() ?? null,
     projectGraph: () => ctx.getDaemon()?.getProjectGraph() ?? null,
     a2aFleet: () => ctx.getDaemon()?.getA2aFleet() ?? null,
+    visualGrounder: () => ctx.getDaemon()?.getVisualGrounder() ?? null,
+    actionTransactionRunner: () => ctx.getDaemon()?.getActionTransactionRunner() ?? null,
+    reach: () => ctx.getDaemon()?.getReach() ?? null,
     assertDataUnlocked: (actionLabel: string) => {
       const err = ctx.getLockedEncryptionError?.();
       if (err) {

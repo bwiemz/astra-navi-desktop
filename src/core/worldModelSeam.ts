@@ -59,9 +59,23 @@ export interface PostDeltaSummary {
 }
 
 /**
- * Secret-scrubbed state-transition tuple logged from dry-run execution:
- * `(preA11yDigest, actionAst, postDelta, reversible)`.
+ * Secret-scrubbed state-transition tuple logged from dry-run and closed-loop `ActionTransaction`
+ * execution: `(preA11yDigest, actionAst, postDelta, reversible)`.
  */
+export type ActionPerturbationKind =
+  | "expected_reached"
+  | "no_op"
+  | "unexpected_modal"
+  | "focus_stolen_or_moved";
+
+export interface TrajectoryCowRollbackSummary {
+  backend: "git_worktree" | "btrfs" | "apfs" | "vss" | "copy";
+  verifiedByteIdentical: boolean;
+  filesRestored: number;
+  filesRemoved: number;
+  treeSha256: string;
+}
+
 export interface ActionTrajectoryRecord {
   schemaVersion: 1;
   id: string;
@@ -74,6 +88,10 @@ export interface ActionTrajectoryRecord {
   reversible: boolean;
   /** Optional prediction delta against a `PredictiveWorldModelAdapter`, when attached. */
   predictedOutcomeMatch?: boolean;
+  /** Optional Phase v7.2 closed-loop perturbation classification on GUI/hybrid divergence. */
+  perturbation?: ActionPerturbationKind;
+  /** Optional Phase v7.2 transactional CoW rollback receipt when divergence triggered restoration. */
+  cowRollback?: TrajectoryCowRollbackSummary;
 }
 
 export interface WorldModelPredictionInput {
@@ -121,6 +139,8 @@ export function buildScrubbedTrajectoryRecord(input: {
   postDelta: PostDeltaSummary;
   reversible?: boolean;
   predictedOutcomeMatch?: boolean;
+  perturbation?: ActionPerturbationKind;
+  cowRollback?: TrajectoryCowRollbackSummary;
   now?: () => Date;
 }): ActionTrajectoryRecord {
   const nowIso = (input.now ?? (() => new Date()))().toISOString();
@@ -162,6 +182,8 @@ export function buildScrubbedTrajectoryRecord(input: {
     ...(input.predictedOutcomeMatch !== undefined
       ? { predictedOutcomeMatch: input.predictedOutcomeMatch }
       : {}),
+    ...(input.perturbation ? { perturbation: input.perturbation } : {}),
+    ...(input.cowRollback ? { cowRollback: input.cowRollback } : {}),
   };
 }
 

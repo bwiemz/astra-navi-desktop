@@ -61,9 +61,12 @@ export const FORBIDDEN_CATALOG_IDENTIFIERS = [
   "OpenRecall",
   "Alita",
   "FLAME",
+  "YOLOv8",
+  "OmniParser v2",
+  "GUI-Actor",
 ] as const;
 
-/** Phase v7.0 Hard SPDX & Upstream Artifact Ban List (fail-closed in CI and catalog audits). */
+/** Phase v7.0–v7.2 Hard SPDX & Upstream Artifact Ban List (fail-closed in CI and catalog audits). */
 export const V7_HARD_SPDX_BAN_LIST = {
   licenses: [
     "AGPL-3.0",
@@ -80,6 +83,9 @@ export const V7_HARD_SPDX_BAN_LIST = {
     "OpenRecall",
     "Alita",
     "FLAME",
+    "YOLOv8",
+    "OmniParser v2",
+    "GUI-Actor",
   ],
 } as const;
 
@@ -161,6 +167,9 @@ const FORBIDDEN_IDENTIFIER_RES: readonly { label: string; re: RegExp }[] = [
   { label: "OpenRecall", re: /(?<![A-Za-z])OpenRecall(?![A-Za-z])/i },
   { label: "Alita", re: /(?<![A-Za-z])Alita(?![A-Za-z])/i },
   { label: "FLAME", re: /(?<![A-Za-z])FLAME(?![A-Za-z])/i },
+  { label: "YOLOv8", re: /(?<![A-Za-z])YOLOv8(?![A-Za-z0-9])/i },
+  { label: "OmniParser v2", re: /(?<![A-Za-z])OmniParser[\s_-]?v?2(?![A-Za-z0-9])/i },
+  { label: "GUI-Actor", re: /(?<![A-Za-z])GUI[\s_-]?Actor(?![A-Za-z])/i },
 ];
 
 /** Blocks standalone Llama model families in identity/artifact fields without flagging `managed-llama` in prose notes. */
@@ -556,6 +565,202 @@ export function auditOptInVisualMemoryPins(
           presetId: id,
           code: "invalid_file_sha256",
           detail: `Visual helper "${id}" ONNX file digest/size is invalid.`,
+        });
+      }
+    }
+
+    if (entryViolations.length === 0) {
+      pinnedCount += 1;
+    } else {
+      violations.push(...entryViolations);
+    }
+  }
+
+  return {
+    ok: entries.length > 0 && violations.length === 0,
+    checkedEntries: entries.length,
+    pinnedCount,
+    violations,
+  };
+}
+
+export interface OptInGroundingPinAuditCandidate {
+  readonly id: string;
+  readonly name: string;
+  readonly role: "grounding-vlm-sidecar" | "grounding-local-convert" | "som-detector-seam";
+  readonly spdxLicense: string;
+  readonly upstreamBaseRepo: string;
+  readonly upstreamBaseRevision: string;
+  readonly ggufRepo?: string;
+  readonly ggufRevision?: string;
+  readonly githubRepo?: string;
+  readonly githubRevision?: string;
+  readonly requiresNonGgufActorHead?: boolean;
+  readonly ggufModel?: {
+    readonly fileName: string;
+    readonly url: string;
+    readonly size: number;
+    readonly sha256: string;
+  } | null;
+  readonly mmprojFiles?: readonly {
+    readonly fileName: string;
+    readonly url: string;
+    readonly size: number;
+    readonly sha256: string;
+  }[];
+  readonly notes?: string;
+}
+
+/**
+ * Audits Phase v7.2 opt-in visual grounding sidecar pins & Set-of-Mark detector seams:
+ * - Hard-bans AGPL-3.0 YOLOv8 / OmniParser v2 and non-GGUF `<ACTOR>` head models (GUI-Actor).
+ * - Enforces permissive OSI SPDX (`Apache-2.0`/`MIT`/`BSD-2-Clause`/`BSD-3-Clause`).
+ * - Enforces exact 40-hex commit SHAs on base/GGUF/GitHub repos and 64-hex SHA-256 digests
+ *   matching commit-pinned Hugging Face resolve URLs for every GGUF & mmproj artifact.
+ * - Permits clean `MIT`-only `OmniParser icon_detect_v3` Set-of-Mark detector seam.
+ */
+export function auditOptInGroundingModelPins(
+  entries: readonly OptInGroundingPinAuditCandidate[],
+): CatalogPinAuditReport {
+  const violations: CatalogPinViolation[] = [];
+  let pinnedCount = 0;
+
+  for (const entry of entries) {
+    const entryViolations: CatalogPinViolation[] = [];
+    const id = entry.id || "<unknown>";
+    const license = entry.spdxLicense.trim();
+
+    const blockedHit = BLOCKED_LICENSE_RES.find(({ re }) => re.test(license));
+    if (blockedHit) {
+      entryViolations.push({
+        presetId: id,
+        code: "blocked_license",
+        detail: `Grounding model "${id}" uses hard-blocked license "${license}" (${blockedHit.label}).`,
+      });
+    } else if (!ALLOWED_DEFAULT_SET.has(license)) {
+      entryViolations.push({
+        presetId: id,
+        code: "disallowed_license",
+        detail: `Grounding model "${id}" license "${license}" is not in permissive OSI SPDX allowlist (${ALLOWED_DEFAULT_SPDX_LICENSES.join(", ")}).`,
+      });
+    }
+
+    if (entry.requiresNonGgufActorHead === true) {
+      entryViolations.push({
+        presetId: id,
+        code: "forbidden_identifier",
+        detail: `Grounding model "${id}" requires a non-GGUF custom <ACTOR> head incompatible with llama-server.`,
+      });
+    }
+
+    const identity = [
+      entry.id,
+      entry.name,
+      entry.upstreamBaseRepo,
+      entry.ggufRepo ?? "",
+      entry.githubRepo ?? "",
+      entry.ggufModel?.fileName ?? "",
+      entry.ggufModel?.url ?? "",
+      ...(entry.mmprojFiles ?? []).flatMap((m) => [m.fileName, m.url]),
+      entry.notes ?? "",
+    ].join(" ");
+    for (const { label, re } of FORBIDDEN_IDENTIFIER_RES) {
+      if (re.test(identity)) {
+        entryViolations.push({
+          presetId: id,
+          code: "forbidden_identifier",
+          detail: `Grounding model "${id}" matches hard-blocked identifier "${label}".`,
+        });
+      }
+    }
+    for (const { label, re } of BLOCKED_LICENSE_RES) {
+      if (re.test(entry.notes ?? "")) {
+        entryViolations.push({
+          presetId: id,
+          code: "blocked_license",
+          detail: `Grounding model "${id}" notes reference hard-blocked license "${label}".`,
+        });
+      }
+    }
+
+    if (entry.role !== "som-detector-seam") {
+      if (!HEX40_RE.test(entry.upstreamBaseRevision) || /^0{40}$/.test(entry.upstreamBaseRevision)) {
+        entryViolations.push({
+          presetId: id,
+          code: "missing_or_invalid_revision_sha",
+          detail: `Grounding model "${id}" must pin a real 40-hex upstreamBaseRevision.`,
+        });
+      }
+    }
+    if (
+      entry.ggufRevision !== undefined &&
+      (!HEX40_RE.test(entry.ggufRevision) || /^0{40}$/.test(entry.ggufRevision))
+    ) {
+      entryViolations.push({
+        presetId: id,
+        code: "missing_or_invalid_revision_sha",
+        detail: `Grounding model "${id}" must pin a real 40-hex ggufRevision.`,
+      });
+    }
+    if (
+      entry.githubRevision !== undefined &&
+      (!HEX40_RE.test(entry.githubRevision) || /^0{40}$/.test(entry.githubRevision))
+    ) {
+      entryViolations.push({
+        presetId: id,
+        code: "missing_or_invalid_revision_sha",
+        detail: `Grounding model "${id}" must pin a real 40-hex githubRevision.`,
+      });
+    }
+
+    if (entry.ggufModel) {
+      const parsed = extractHfRepoAndRevision(entry.ggufModel.url);
+      if (!parsed) {
+        entryViolations.push({
+          presetId: id,
+          code: "url_not_commit_pinned",
+          detail: `Grounding model "${id}" ggufModel.url is not commit-pinned.`,
+        });
+      } else if (entry.ggufRevision && parsed.revision !== entry.ggufRevision) {
+        entryViolations.push({
+          presetId: id,
+          code: "revision_url_mismatch",
+          detail: `Grounding model "${id}" ggufModel.url commit (${parsed.revision}) does not match ggufRevision (${entry.ggufRevision}).`,
+        });
+      }
+      if (
+        !HEX64_RE.test(entry.ggufModel.sha256) ||
+        !Number.isInteger(entry.ggufModel.size) ||
+        entry.ggufModel.size <= 0
+      ) {
+        entryViolations.push({
+          presetId: id,
+          code: "invalid_file_sha256",
+          detail: `Grounding model "${id}" ggufModel digest/size is invalid.`,
+        });
+      }
+    }
+
+    for (const mm of entry.mmprojFiles ?? []) {
+      const parsed = extractHfRepoAndRevision(mm.url);
+      if (!parsed) {
+        entryViolations.push({
+          presetId: id,
+          code: "url_not_commit_pinned",
+          detail: `Grounding model "${id}" mmproj "${mm.fileName}" URL is not commit-pinned.`,
+        });
+      } else if (entry.ggufRevision && parsed.revision !== entry.ggufRevision) {
+        entryViolations.push({
+          presetId: id,
+          code: "mmproj_revision_mismatch",
+          detail: `Grounding model "${id}" mmproj "${mm.fileName}" commit (${parsed.revision}) does not match ggufRevision (${entry.ggufRevision}).`,
+        });
+      }
+      if (!HEX64_RE.test(mm.sha256) || !Number.isInteger(mm.size) || mm.size <= 0) {
+        entryViolations.push({
+          presetId: id,
+          code: "invalid_file_sha256",
+          detail: `Grounding model "${id}" mmproj "${mm.fileName}" digest/size is invalid.`,
         });
       }
     }

@@ -1,5 +1,6 @@
 import { app, BrowserWindow } from "electron";
 import { join } from "node:path";
+import type { ActionTransactionRunner } from "../core/actionTransaction.ts";
 import type { Brain } from "../core/brain.ts";
 import type { ConfigStore } from "../core/config.ts";
 import type { EncryptedStore } from "../core/encryptedStore.ts";
@@ -11,6 +12,7 @@ import type { MemoryStore } from "../core/memory.ts";
 import type { ApprovalDesk } from "../core/missionApproval.ts";
 import type { MissionBoard } from "../core/missionPlan.ts";
 import type { PeerStateSyncEngine } from "../core/peerSync.ts";
+import type { Reach } from "../core/reach.ts";
 import type { Recall } from "../core/recall.ts";
 import type { RepairClock } from "../core/selfRepair/clock.ts";
 import type { CompiledSkillStore } from "../core/skillCompiler.ts";
@@ -19,12 +21,14 @@ import type { MemorySyncBridge } from "../core/sync/memorySyncBridge.ts";
 import type { TraceKeeper } from "../core/trace.ts";
 import type { PluginTrustVerifier } from "../core/pluginSigning.ts";
 import type { VaultReindexStats } from "../core/vaultRag.ts";
+import type { HybridVisualGrounder } from "../core/visualGrounder.ts";
 import type { AttachedDaemonClient } from "../daemon/attachedClient.ts";
 import type { ProjectGraphController } from "../daemon/handlers/projectGraphHandlers.ts";
 import type { A2aFleetController } from "../daemon/handlers/a2aFleetHandlers.ts";
 import type { RoomProtocolsController } from "../daemon/handlers/roomProtocolsHandlers.ts";
 import { WORKBENCH_TABS, type WorkbenchTab } from "../shared/workbench.ts";
 import { createA2aFleetIpc } from "./a2aFleetIpc.ts";
+import { createComputerUseIpc } from "./computerUseIpc.ts";
 import { createMissionControlIpc, type MissionControlDeps } from "./missionControlIpc.ts";
 import { createProjectGraphIpc } from "./projectGraphIpc.ts";
 import { createStudioToolsIpc } from "./studioToolsIpc.ts";
@@ -70,6 +74,9 @@ export interface WorkbenchDeps {
   roomProtocols?(): RoomProtocolsController | null;
   projectGraph?(): ProjectGraphController | null;
   a2aFleet?(): A2aFleetController | null;
+  visualGrounder?(): HybridVisualGrounder | null;
+  actionTransactionRunner?(): ActionTransactionRunner | null;
+  reach?(): Reach | null;
   assertDataUnlocked?(actionLabel: string): void;
   attachedClient?(): AttachedDaemonClient | null;
   /** Her daemon's `repair.list` answer, for Mission Control's Repair log card. */
@@ -182,6 +189,15 @@ export function createWorkbenchController(deps: WorkbenchDeps): WorkbenchControl
     assertDataUnlocked: deps.assertDataUnlocked,
     isAuthorizedSender: fromWorkbenchWindow,
   });
+  const computerUseIpc = createComputerUseIpc({
+    config: deps.config,
+    dataDir: deps.dataDir,
+    visualGrounder: deps.visualGrounder,
+    actionTransactionRunner: deps.actionTransactionRunner,
+    reach: deps.reach,
+    assertDataUnlocked: deps.assertDataUnlocked,
+    isAuthorizedSender: fromWorkbenchWindow,
+  });
 
   function sendTab(win: BrowserWindow, tab: WorkbenchTab): void {
     win.webContents.send("workbench:select-tab", tab);
@@ -238,6 +254,7 @@ export function createWorkbenchController(deps: WorkbenchDeps): WorkbenchControl
     projectGraphIpc.registerIpc();
     a2aFleetIpc.registerIpc();
     toolCatalogIpc.registerIpc();
+    computerUseIpc.registerIpc();
   }
 
   return {

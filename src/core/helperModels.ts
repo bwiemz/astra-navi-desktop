@@ -1,11 +1,16 @@
 import { readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import {
+  GTA1_7B_PIN,
   HUB_MODEL_PINS,
   isOptInVoiceModelPinVerified,
   MDEBERTA_V3_XNLI_PIN,
+  OMNIPARSER_ICON_DETECT_V3_SEAM,
+  OPENCUA_7B_PIN,
   SMART_TURN_V3_PIN,
+  UI_TARS_1_5_7B_PIN,
   type HubPinnedRepo,
+  type OptInGroundingModelPin,
   type OptInVoiceModelId,
 } from "./hubModelPins.ts";
 
@@ -630,3 +635,105 @@ export const OPT_IN_VISUAL_MEMORY_HELPER_SPECS: Readonly<
     onnxFile: null,
   },
 };
+
+// --- Phase v7.2 Track 1: SPDX-Audited Opt-In Visual Grounding Helper Metadata ---
+
+export const OPT_IN_GROUNDING_HELPER_KEYS = [
+  "gta1_7b",
+  "uiTars15_7b",
+  "openCua7b",
+  "omniParserIconDetectV3",
+] as const;
+export type OptInGroundingHelperKey = (typeof OPT_IN_GROUNDING_HELPER_KEYS)[number];
+
+export interface OptInGroundingHelperSpec {
+  readonly key: OptInGroundingHelperKey;
+  readonly pin: OptInGroundingModelPin;
+  readonly localSubdir: string;
+  readonly purpose: string;
+  readonly without: string;
+  readonly approxBytes: number;
+  readonly defaultEnabled: false;
+}
+
+/**
+ * Cryptographically pinned Phase v7.2 visual grounding models (`GTA1-7B`, `UI-TARS-1.5-7B`,
+ * `OpenCUA-7B`, and the `MIT`-only `OmniParser icon_detect_v3` seam). Kept separate from
+ * `HELPER_MODEL_KEYS` so `HUB_MODEL_PINS` and `npm run check:model-sizes` stay synchronized.
+ */
+export const OPT_IN_GROUNDING_HELPER_SPECS: Readonly<
+  Record<OptInGroundingHelperKey, OptInGroundingHelperSpec>
+> = {
+  gta1_7b: {
+    key: "gta1_7b",
+    pin: GTA1_7B_PIN,
+    localSubdir: "grounding",
+    purpose:
+      "grounds small opaque-canvas UI icons and buttons at high accuracy via a dedicated Apache-2.0 7B GGUF sidecar",
+    without:
+      "she reuses the active Qwen3.5/Qwen3-VL Brain mmproj with 2-pass coarse-to-fine native-DPI cropping (+0 GB VRAM)",
+    approxBytes:
+      (GTA1_7B_PIN.ggufModel?.size ?? 0) + (GTA1_7B_PIN.mmprojFiles[0]?.size ?? 0),
+    defaultEnabled: false,
+  },
+  uiTars15_7b: {
+    key: "uiTars15_7b",
+    pin: UI_TARS_1_5_7B_PIN,
+    localSubdir: "grounding",
+    purpose:
+      "provides a secondary Apache-2.0 7B GUI grounding sidecar for dense desktop and web canvas widgets",
+    without:
+      "she reuses the active Qwen3.5/Qwen3-VL Brain mmproj with 2-pass coarse-to-fine native-DPI cropping (+0 GB VRAM)",
+    approxBytes:
+      (UI_TARS_1_5_7B_PIN.ggufModel?.size ?? 0) +
+      (UI_TARS_1_5_7B_PIN.mmprojFiles[0]?.size ?? 0),
+    defaultEnabled: false,
+  },
+  openCua7b: {
+    key: "openCua7b",
+    pin: OPENCUA_7B_PIN,
+    localSubdir: "grounding",
+    purpose:
+      "offers an MIT-licensed 7B computer-use grounder after local convert_hf_to_gguf.py conversion",
+    without: "she uses the active Brain mmproj 2-pass grounder or drop-in GTA1-7B / UI-TARS-1.5-7B GGUFs",
+    approxBytes: 4_700_000_000,
+    defaultEnabled: false,
+  },
+  omniParserIconDetectV3: {
+    key: "omniParserIconDetectV3",
+    pin: OMNIPARSER_ICON_DETECT_V3_SEAM,
+    localSubdir: "grounding/som",
+    purpose:
+      "adds an MIT-only local CPU/NPU Set-of-Mark icon detector seam for opaque Blender/UE5/WebGL canvases",
+    without: "she uses native OS accessibility trees plus 2-pass native-DPI visual grounding",
+    approxBytes: 180_000_000,
+    defaultEnabled: false,
+  },
+};
+
+/** Checks whether a pinned opt-in grounding GGUF + mmproj pair exists at exact pinned sizes on disk. */
+export function optInGroundingHelperOnDisk(
+  key: OptInGroundingHelperKey,
+  modelsRootDir: string,
+): boolean {
+  const spec = OPT_IN_GROUNDING_HELPER_SPECS[key];
+  const gguf = spec.pin.ggufModel;
+  if (!gguf) return false;
+  const dir = join(modelsRootDir, ...spec.localSubdir.split("/"));
+  const modelOk = (() => {
+    try {
+      return statSync(join(dir, gguf.fileName)).size === gguf.size;
+    } catch {
+      return false;
+    }
+  })();
+  if (!modelOk) return false;
+  if (spec.pin.mmprojFiles.length === 0) return true;
+  return spec.pin.mmprojFiles.some((mm) => {
+    try {
+      return statSync(join(dir, mm.fileName)).size === mm.size;
+    } catch {
+      return false;
+    }
+  });
+}

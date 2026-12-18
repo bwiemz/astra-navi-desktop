@@ -88,6 +88,7 @@ export const SettingsPatchSchema = z
     otherNames: z.array(z.string().max(40)).max(5),
     lookWithoutAsking: z.boolean(),
     nativeVision: z.boolean(),
+    groundingTier: z.enum(["brain-mmproj-2pass", "gta1-7b", "ui-tars-1.5-7b"]),
     llamaServerPath: z.string().max(300),
     visionEndpoint: z.string().max(240),
     handsOff: z.boolean(),

@@ -4,6 +4,7 @@ import type { WebMcpWorkbenchBridge } from "./v61IfcWebMcpIpc.ts";
 import type { ProjectGraphWorkbenchBridge } from "./v64ProjectGraphIpc.ts";
 import type { A2aFleetWorkbenchBridge } from "./v64A2aFleetIpc.ts";
 import type { ToolCatalogWorkbenchBridge } from "./v70ToolCatalogIpc.ts";
+import type { ComputerUseWorkbenchBridge } from "./v72ComputerUseIpc.ts";
 import type { Wave2Bridge } from "./wave2Control.ts";
 
 /**
@@ -22,7 +23,8 @@ export type WorkbenchTab =
   | "browser"
   | "project-graph"
   | "fleet"
-  | "tool-catalog";
+  | "tool-catalog"
+  | "computer-use";
 
 export interface WorkbenchTabMeta {
   id: WorkbenchTab;
@@ -50,6 +52,11 @@ export const WORKBENCH_TABS: readonly WorkbenchTabMeta[] = [
     label: "Tool Catalog & Search",
     shortDesc: "2-tier prefix budget, BM25+TDWA & MCP10",
   },
+  {
+    id: "computer-use",
+    label: "Computer Use & Grounding",
+    shortDesc: "2-pass native-DPI, Rust AT-SPI2/EIS & CoW tx",
+  },
 ];
 
 export interface WorkbenchBridge {
@@ -60,6 +67,7 @@ export interface WorkbenchBridge {
   projectGraph: ProjectGraphWorkbenchBridge;
   a2aFleet: A2aFleetWorkbenchBridge;
   toolCatalog: ToolCatalogWorkbenchBridge;
+  computerUse: ComputerUseWorkbenchBridge;
   onSelectTab(cb: (tab: WorkbenchTab) => void): () => void;
   /** Her repair log changed: the Repair log card reads it again. Carries nothing. */
   onRepairsChanged(cb: () => void): () => void;

@@ -773,6 +773,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       patch.lookWithoutAsking !== undefined ||
       patch.watchSkip !== undefined ||
       patch.nativeVision !== undefined ||
+      patch.groundingTier !== undefined ||
       patch.llamaServerPath !== undefined ||
       patch.visionEndpoint !== undefined;
     const nextCharacter = patch.character
@@ -796,6 +797,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
                   }
                 : {}),
               ...(patch.nativeVision !== undefined ? { nativeVision: patch.nativeVision } : {}),
+              ...(patch.groundingTier !== undefined ? { groundingTier: patch.groundingTier } : {}),
               ...(patch.llamaServerPath !== undefined
                 ? { llamaServerPath: patch.llamaServerPath.trim() }
                 : {}),

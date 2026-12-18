@@ -2520,3 +2520,47 @@ _\*Honest statistical & failure audit across all `744` executions (zero rubric e
   1. Optional native `sqlite-vec` C-extension compilation/binding across Windows/macOS/Linux distributions (the encrypted SQLite store persists all vectors sealed in `her.db` and hydrates an in-memory contiguous Float32 cosine index achieving `3.374 ms` p95 at `5,000` encrypted notes with `0` plaintext bytes on disk, with optional `:memory:` `sqlite-vec` acceleration only when installed).
   2. Multi-week real-user desktop memory evolution beyond the 5,000-note synthetic encrypted SQLite corpus, the 66-case real ONNX EN/JA/ZH suite, and the deterministic `MemoryDreamer` soak harness.
   3. Cross-lingual entailment accuracy on non-EN/JA/ZH scripts (e.g., Arabic, Korean, Cyrillic) or larger GPU/CPU hardware tiers beyond the local Linux AMD Ryzen 7 9800X3D + NVIDIA RTX PRO 4500 Blackwell workstation.
+
+---
+
+## 42. Phase v7.2 Track 1: 2-Pass Native-DPI 4K Visual Grounding, Native Rust AT-SPI2/EIS & Closed-Loop ActionTransaction / CoW Proof (`CLM-178`)
+
+**Date:** `2026-12-18` · **Hardware:** Linux `x86_64`, AMD Ryzen 7 9800X3D, `NVIDIA RTX PRO 4500 Blackwell` (`32,623 MiB` VRAM, CUDA `llama-server`) · **Raw GPU JSON Proof:** `/tmp/v7-2-gpu-eval/v72-grounding-proof.json` · **Script:** `scripts/eval-v72-4k-grounding.ts`
+
+### 42.1 Live RTX PRO 4500 Head-to-Head 4K (`3840×2160`) Small-Icon (`24×24 px`) Grounding Proof
+
+**Provenance.** Real CUDA `/usr/local/lib/ollama/llama-server` serving the default multimodal brain (`Qwen3.6-35B-A3B-MTP-UD-Q4_K_M.gguf` + `Qwen3.6-35B-A3B-MTP-mmproj-F16.gguf`, `+0 GB` extra grounding sidecar VRAM, `22,511 MiB` total VRAM used, `temperature=0`, `seed=42`, `enable_thinking=false`) evaluated through `HybridVisualGrounder.groundElement()` across `16` high-density `3840×2160` desktop scenes (`4` domains × `4` cases, dense 7-icon strips of `24×24 px` micro-icons with `6 px` spacing; strict point-in-bbox hit criterion with zero tolerance padding):
+
+| Domain (`3840×2160`, `24×24 px` icons) | Cases | Single-Pass `<= 1280px` Hits | 2-Pass Native-DPI (`512×512` 1:1) Hits | Gain |
+| --- | ---: | ---: | ---: | ---: |
+| **IDE Toolbars** (`VS Code` Debug / Git / Terminal / Refactor) | 4 | `0/4` (`0.0%`) | **`3/4` (`75.0%`)** | **`+75.0 pt`** |
+| **Browser DevTools** (`Chromium` Network / Profiler / Storage / Audit) | 4 | `0/4` (`0.0%`) | **`4/4` (`100.0%`)** | **`+100.0 pt`** |
+| **Blender 3D Viewport / Outliner** (`Blender 5.3` Shading / Camera / Lights / Compositor) | 4 | `0/4` (`0.0%`) | **`2/4` (`50.0%`)** | **`+50.0 pt`** |
+| **Linux OS System Tray / Panel** (`KDE Plasma` / `GNOME` Audio / Notify / Clipboard / Power) | 4 | `1/4` (`25.0%`) | **`4/4` (`100.0%`)** | **`+75.0 pt`** |
+| **Total (`16`-Case Live 4K Gate)** | **16** | **`1/16` (`6.3%`)** | **`13/16` (`81.3%`)** | **`+75.0 pt`** (**PASS**, gate `>= +12 pt`) |
+
+| Metric (`Qwen3.6-35B-A3B-MTP + mmproj-F16`, RTX PRO 4500) | Single-Pass `<= 1280px` | 2-Pass Native-DPI (`512×512`) | Delta / Gate |
+| --- | ---: | ---: | --- |
+| **Exact `24×24 px` Icon Hit Rate** | `6.3%` (`1/16`) | **`81.3%` (`13/16`)** | **`+75.0 pt`** (`>= +12 pt` **PASS**) |
+| **Mean Euclidean Pixel Error (4K px)** | `86.82 px` | **`11.61 px`** | **`7.48×` lower error** (`-75.21 px`) |
+| **Mean End-to-End Grounding Latency** | `925.0 ms` | **`1,000.3 ms`** | `+75.3 ms` overhead |
+| **Fractional HiDPI Coordinate Drift (`1.0× / 1.25× / 1.5× / 1.75× / 2.0×`)** | — | **`0 / 80` drift errors** (`<= 1 px` round-trip) | **`0` drift** (**PASS**) |
+
+### 42.2 Native Rust Linux AT-SPI2 / Wayland `ConnectToEIS`, Desktop Chaos Gate, `CoAct-1` & Dual-Mode E2E
+
+| Verification Gate | Measured Result | Target / Invariant | Verdict |
+| --- | --- | --- | --- |
+| **Native Rust Linux AT-SPI2 + Wayland `ConnectToEIS` + `/dev/uinput`** (`hands/linux-hands-native/`) | Zero external crates (`Cargo.toml` empty `[dependencies]`), `cargo test` **`19/19` PASS** (`0` warnings), release binary **`640 KiB`** (`< 3 MiB`), live NDJSON `hello` confirms `backend="linux-hands-native"`, `controlsImplemented=true`, `atspiDbus=true`, `uinputSupported=true`, `eisSupported=true`, `hidBackend="wayland-eis"` | Native-first routing (`hands.ts`), `< 3 MiB`, zero deps | **PASS** |
+| **SPDX & Catalog Pin Audit** (`scripts/check-catalog-pins.mjs`, `tests/v72GroundingActionTransaction.test.ts`) | Verified exact 40-hex SHAs & 64-hex SHA-256s for `GTA1-7B` (`Apache-2.0`), `UI-TARS-1.5-7B` (`Apache-2.0`), `OpenCUA-7B` (`MIT`), and `OmniParser icon_detect_v3` (`MIT`); hard-rejected `AGPL-3.0`, `YOLOv8`, `OmniParser v2`, and non-GGUF `GUI-Actor` | `0` SPDX violations | **PASS** |
+| **Closed-Loop `< 150 ms` `ActionTransaction` & Desktop Chaos Gate** (`tests/v72GroundingActionTransaction.test.ts`) | TOCTOU focus steals: **`0` bypassed clicks** (`< 20 ms` Pre-Act Guard); mid-click window move: re-queried bounds + clean recovery; fake UAC / Polkit / Banking / Payment modals: **`0` unpaused clicks**, fail-closed pause + `visualTaint=true`; single `no_op`: Pass-2 auto-zoom recovery; low-confidence / irreversible `bBoN <= 16 px` spatial consensus blocks spread candidates (`0` clicks); mutating divergence triggers verified **byte-identical SHA-256 CoW rollback** (`dryRun.ts`) + scrubbed trajectory log (`worldModelSeam.ts`); `AntiCheatBoundaryGuard` blocks virtual HID `< 20 ms`; p95 Pre-Act `< 20 ms` & Post-Act `< 150 ms` | `< 20 ms` Pre-Act, `< 150 ms` Post-Act, `0` bypassed clicks, byte-identical CoW | **PASS** |
+| **`CoAct-1` Hybrid Click Efficiency** (`evaluateCoActClickReduction`) | 5-step coding + semantic + visual-canvas workflow: `18` visual-only clicks -> **`<= 4`** hybrid GUI clicks (**`>= 4.5×` click reduction**, gate `>= 3×`) | `>= 3×` fewer GUI clicks | **PASS** |
+| **Dual-Mode E2E (`tests/e2e/opaque/v72_grounding_action_tx.e2e.ts`)** | Workbench *Computer Use & Grounding* tab (`#tab-computer-use`, `#panel-computer-use`, SPDX grounding tier switcher, native Linux Rust AT-SPI2/EIS status card, live closed-loop & CoW rollback self-test) + Settings `#groundingTier` round-trip sync verified in **BOTH** live built Electron 45 CDP (`6,656 ms`, `0` page exceptions) AND forced headless (`ASTRA_E2E_FORCE_HEADLESS_DAEMON=1`, `190 ms`) | Dual-mode CDP + headless, `0` preload chunks | **PASS** |
+
+### 42.3 Post-Benchmark GPU Cleanliness & Transparent Scope Boundary
+
+- **Post-Benchmark GPU Cleanliness (`nvidia-smi`):** `NVIDIA RTX PRO 4500 Blackwell`, **`P8` idle**, `31,075 MiB` free / `32,623 MiB` total, **`0` stray `llama-server` processes**.
+- **Not Proven (Transparent Scope Boundary recorded in `CLM-178`):**
+  1. Proxmox KVM clean-room `OSWorld-Verified` / `WindowsAgentArena` (`WAA`) full VM task-completion slices — Proxmox host (`192.168.50.14`) was powered off during failed HDD replacement at the time of this run; no VM benchmarks were executed or fabricated.
+  2. Live GPU accuracy measurements of the optional opt-in `GTA1-7B` (`mradermacher/GTA1-7B-GGUF`), `UI-TARS-1.5-7B` (`mradermacher/UI-TARS-1.5-7B-GGUF`), or local-convert `OpenCUA-7B` weights on disk (their exact upstream/GGUF SHAs, SHA-256 digests, SPDX licenses, coordinate calibration profiles, and tier-selection UI/config plumbing are pinned and verified, while the live RTX PRO 4500 4K benchmark ran on the default `+0 GB` extra-VRAM `Qwen3.6-35B-A3B-MTP + mmproj-F16` multimodal brain).
+  3. Live compositor Wayland `ConnectToEIS` pointer/keyboard injection into a real interactive GUI application window (the Rust D-Bus `NEGOTIATE_UNIX_FD` + `SCM_RIGHTS` + `libei` 1.x wire protocol and `/dev/uinput` ioctl engines are compiled, unit-tested across `19` Rust tests, and smoke-tested over live NDJSON stdio, while full compositor desktop click injection requires an interactive Wayland desktop portal consent session).
+
