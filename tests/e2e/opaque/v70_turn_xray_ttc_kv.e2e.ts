@@ -482,16 +482,33 @@ describe("Phase v7.0 Track 1 Dual-Mode E2E — Workbench Turn X-Ray TTC / KV / S
       const wbCdp = await LoopbackCdpClient.connect(wbWs);
 
       try {
+        // Wait for BOTH preload bridge AND ESM `workbench/main.ts` initial `refresh()`/`renderAll()`
+        // (which mounts `#xray-ttc-kv-summary` and attaches `.wb-nav-btn` tab click listeners)
+        // before clicking `#tab-xray`, preventing any pre-hydration click race.
         await wbCdp.waitFor<boolean>(
-          `Boolean(window.workbench && window.workbench.studioTools && typeof window.workbench.studioTools.getTtcKvTelemetry === "function")`,
+          `Boolean(
+            window.workbench &&
+            window.workbench.studioTools &&
+            typeof window.workbench.studioTools.getTtcKvTelemetry === "function" &&
+            document.getElementById("tab-xray") &&
+            document.getElementById("panel-xray") &&
+            document.getElementById("xray-ttc-kv-summary")
+          )`,
           20_000,
-          "workbench.studioTools.getTtcKvTelemetry preload bridge",
+          "workbench renderer hydrated and Turn X-Ray mounted",
         );
 
-        // Select Turn X-Ray tab via real DOM click
+        // Select Turn X-Ray tab via real DOM click (retry inside waitFor if initial selectTab settles concurrently)
         await wbCdp.eval<unknown>(`document.getElementById("tab-xray")?.click()`);
         await wbCdp.waitFor<boolean>(
-          `Boolean(document.getElementById("xray-ttc-kv-summary") && !document.getElementById("panel-xray")?.hidden)`,
+          `(() => {
+            const panel = document.getElementById("panel-xray");
+            if (panel && panel.hidden) {
+              document.getElementById("tab-xray")?.click();
+              return false;
+            }
+            return Boolean(document.getElementById("xray-ttc-kv-summary") && panel && !panel.hidden);
+          })()`,
           15_000,
           "Turn X-Ray TTC/KV summary card visible",
         );

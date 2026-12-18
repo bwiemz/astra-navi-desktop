@@ -35,6 +35,7 @@ import {
 } from "./gpuQuantSupport.ts";
 import { StreamingJsonParamGuard } from "./grammarGuard.ts";
 import {
+  isSafeDraftModelGgufPath,
   negotiateKvCachePlan,
   probeKvAndSpeculativeCapabilities,
   resolveSpeculativeDecodingArgs,
@@ -2612,13 +2613,17 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
       ? cfg.speculativeMode
       : null;
 
+  const safeDraftModelPath = isSafeDraftModelGgufPath(cfg.draftModelPath)
+    ? cfg.draftModelPath.trim()
+    : null;
+
   let baseArgs = buildLlamaCpp10Args({
     modelPath: cfg.modelPath,
     contextSize: effectiveContextSize,
     draftModelPath:
       mtpResolved.enabled || cfg.speculativeMode === "none" || nonMtpExplicitSpecMode !== null
         ? null
-        : (cfg.draftModelPath ?? null),
+        : safeDraftModelPath,
     ...(mtpResolved.enabled
       ? {
           mtpDraftTokens: mtpResolved.mtpDraftTokens,
@@ -2678,7 +2683,7 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
       ? resolveSpeculativeDecodingArgs({
           mode: nonMtpExplicitSpecMode,
           draftTokens: cfg.mtpDraftTokens ?? 3,
-          draftModelPath: cfg.draftModelPath ?? null,
+          draftModelPath: safeDraftModelPath,
           capabilities: caps,
         })
       : null;
@@ -2691,7 +2696,7 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
       ? "draft-mtp,ngram-mod"
       : "draft-mtp"
     : (resolvedSpec?.specTypeString ??
-      (cfg.speculativeMode !== "none" && cfg.draftModelPath?.trim() ? "external_draft" : "none"));
+      (cfg.speculativeMode !== "none" && safeDraftModelPath !== null ? "external_draft" : "none"));
 
   const args: string[] = [
     ...baseArgs,
@@ -4129,6 +4134,8 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
   private slot0FlushGuard: Slot0ThinkingFlushGuard;
   private specAcceptanceTracker = new SpeculativeAcceptanceTracker({ specType: "none" });
   private runningActiveSpecType = "none";
+  private runningBaseKey: string | null = null;
+  private specAutoDisabledBaseKey: string | null = null;
   private lastError: string | null = null;
   private disposeGeneration = 0;
 
@@ -4588,7 +4595,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
     const desiredCpuMoe = normalizeCpuMoeLayers(cfg.cpuMoeLayers, desiredGpuLayers);
     const hostRamBytes =
       this.opts.hostRamBytes ?? this.opts.resourceGovernor?.getSnapshot().systemRamBytes ?? totalmem();
-    const desiredKey = JSON.stringify({
+    const baseDesiredKey = JSON.stringify({
       binaryPath,
       modelPath,
       modelSha256: activeBaseModelSha256,
@@ -4609,6 +4616,10 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       speculativeMode: cfg.speculativeMode ?? null,
       draftModelPath: cfg.draftModelPath ?? null,
       mtpDraftTokens: cfg.mtpDraftTokens ?? 0,
+      ctxCheckpoints: cfg.ctxCheckpoints ?? null,
+      checkpointMinStep: cfg.checkpointMinStep ?? null,
+      thinkingSlotPolicy: cfg.thinkingSlotPolicy ?? "auto",
+      specMinAcceptanceRate: cfg.specMinAcceptanceRate ?? null,
       enableHiddenStateProbe: cfg.enableHiddenStateProbe === true,
       cpuMoeLayers: desiredCpuMoe,
       moeTensorOverride: cfg.moeTensorOverride ?? null,
@@ -4627,6 +4638,13 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
           ? createHash("sha256").update(cfg.staticBasePrefixPrompt, "utf8").digest("hex").slice(0, 16)
           : null,
       slotCacheDir: cfg.slotCacheDir ?? this.opts.slotCacheDir ?? null,
+    });
+    const specDisabledForConfig =
+      this.specAutoDisabledBaseKey === baseDesiredKey ||
+      (this.runningBaseKey === baseDesiredKey && this.specAcceptanceTracker.isDisabled());
+    const desiredKey = JSON.stringify({
+      base: baseDesiredKey,
+      specAutoDisabled: specDisabledForConfig,
     });
 
     if (this.child && this.conn && this.runningKey === desiredKey) {
@@ -4716,14 +4734,15 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
           : await probeLlamaServerBuildNumber(binaryPath);
       }
 
-      const effectiveSpecMode = this.specAcceptanceTracker.isDisabled()
-        ? ("none" as const)
-        : cfg.speculativeMode;
+      if (this.specAutoDisabledBaseKey !== baseDesiredKey) {
+        this.specAutoDisabledBaseKey = null;
+      }
+      const effectiveSpecMode = specDisabledForConfig ? ("none" as const) : cfg.speculativeMode;
       const built = buildManagedLlamaServerArgs({
         config: {
           ...cfg,
           ...(effectiveSpecMode !== undefined ? { speculativeMode: effectiveSpecMode } : {}),
-          ...(this.specAcceptanceTracker.isDisabled() ? { enableMtp: false } : {}),
+          ...(specDisabledForConfig ? { enableMtp: false, draftModelPath: null } : {}),
           modelPath,
           mmprojPath,
           loraPath: resolvedLoraPath,
@@ -4838,6 +4857,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
           staticSlotCacheDir: built.staticBasePrefixCacheActive ? staticSlotCacheDir : null,
         };
         this.conn = conn;
+        this.runningBaseKey = baseDesiredKey;
         this.runningKey = desiredKey;
         this.lastError = loraRejectReason;
         this.registerResourceSlot({
@@ -5183,8 +5203,8 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       requestedThoughtTokens > 0 &&
       conn.modelSupportsThinking;
     const stepSlotId =
-      input.options.preferredSlotId !== undefined && conn.parallelSlots >= 2
-        ? input.options.preferredSlotId
+      input.options.preferredSlotId === 1 && conn.parallelSlots >= 2
+        ? 1
         : this.slot0FlushGuard.selectSlotForStep(enableThinking, conn.parallelSlots);
     const stepStartedAt = performance.now();
     if (input.captureStepMetrics) {
@@ -5219,6 +5239,9 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
           hasActiveTools: input.tools.length > 0,
           predictedPerSecond: timings.predictedPerSecond,
         });
+        if (this.specAcceptanceTracker.isDisabled() && this.runningBaseKey) {
+          this.specAutoDisabledBaseKey = this.runningBaseKey;
+        }
       }
       if (input.captureStepMetrics) {
         input.captureStepMetrics.timings = timings;

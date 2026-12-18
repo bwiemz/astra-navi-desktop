@@ -206,10 +206,10 @@ export function routeTestTimeCompute(input: TtcRouteInput): TtcRouteDecision {
       };
     }
     if (tier === "short_think") {
-      const budget = configuredCap > 0 ? Math.min(256, configuredCap) : 128;
+      const budget = configuredCap > 0 ? Math.min(256, configuredCap) : 0;
       return {
         tier,
-        enableThinking: true,
+        enableThinking: budget > 0,
         thoughtTokens: budget,
         preferredSlotId: slotOverride ?? 0,
         runStatelessVerifier: false,
@@ -219,10 +219,10 @@ export function routeTestTimeCompute(input: TtcRouteInput): TtcRouteDecision {
         reasons,
       };
     }
-    const deepBudget = configuredCap > 0 ? Math.min(512, Math.max(256, configuredCap)) : 256;
+    const deepBudget = configuredCap > 0 ? Math.min(512, Math.max(256, configuredCap)) : 0;
     return {
       tier: "deep_verify",
-      enableThinking: true,
+      enableThinking: deepBudget > 0,
       thoughtTokens: deepBudget,
       preferredSlotId: slotOverride ?? 0,
       runStatelessVerifier: true,
@@ -604,6 +604,95 @@ function medianOf(values: readonly number[]): number | null {
  * slot-0 flush count, TTFT medians, and speculative acceptance metrics across recorded turns
  * for the live Workbench *Turn X-Ray* inspector.
  */
+export interface StepTelemetryAggregateInput {
+  cacheN?: number | null;
+  promptN?: number | null;
+  promptMs?: number | null;
+  predictedN?: number | null;
+  predictedPerSecond?: number | null;
+  kvReuseRatio?: number | null;
+  ttftMs?: number | null;
+  slotId?: number;
+  enableThinking?: boolean;
+  thoughtTokensEmitted?: number;
+  specType?: string;
+  specAcceptanceRate?: number | null;
+  specAutoDisabled?: boolean;
+  slot0Flushed?: boolean;
+}
+
+/** Aggregates per-step backend telemetry into a single TurnTrace `TurnInferenceTelemetry` record. */
+export function aggregateTurnStepTelemetry(input: {
+  ttcDecision: TtcRouteDecision;
+  steps: readonly StepTelemetryAggregateInput[];
+  fallbackTtftMs: number | null;
+  deepVerifierResult: { ran: boolean; pass: boolean; slotId: number } | null;
+}): TurnInferenceTelemetry {
+  const { ttcDecision, steps, fallbackTtftMs, deepVerifierResult } = input;
+  const totalCacheN = steps.reduce(
+    (sum, s) => (typeof s.cacheN === "number" ? sum + s.cacheN : sum),
+    0,
+  );
+  const totalPromptN = steps.reduce(
+    (sum, s) => (typeof s.promptN === "number" ? sum + s.promptN : sum),
+    0,
+  );
+  const hasSrvTokens = steps.some(
+    (s) => typeof s.cacheN === "number" || typeof s.promptN === "number",
+  );
+  const kvReuseRatio =
+    hasSrvTokens && totalCacheN + totalPromptN > 0
+      ? Number((totalCacheN / (totalCacheN + totalPromptN)).toFixed(4))
+      : steps.length > 0 && typeof steps[steps.length - 1]?.kvReuseRatio === "number"
+        ? (steps[steps.length - 1]?.kvReuseRatio ?? null)
+        : null;
+  const firstStep = steps[0];
+  const lastStep = steps[steps.length - 1];
+  const ttftFromStep = typeof firstStep?.ttftMs === "number" ? firstStep.ttftMs : fallbackTtftMs;
+  const predSpeeds = steps
+    .map((s) => s.predictedPerSecond)
+    .filter((v): v is number => typeof v === "number" && Number.isFinite(v) && v > 0);
+  const predictedPerSecond =
+    predSpeeds.length > 0
+      ? Number((predSpeeds.reduce((a, b) => a + b, 0) / predSpeeds.length).toFixed(1))
+      : null;
+  const specRates = steps
+    .map((s) => s.specAcceptanceRate)
+    .filter((v): v is number => typeof v === "number" && Number.isFinite(v));
+  const specAcceptanceRate =
+    specRates.length > 0
+      ? Number((specRates.reduce((a, b) => a + b, 0) / specRates.length).toFixed(4))
+      : null;
+  const thoughtEmitted = steps.reduce((sum, s) => sum + (s.thoughtTokensEmitted ?? 0), 0);
+  return {
+    ttcTier: ttcDecision.tier,
+    ttcReasons: [...ttcDecision.reasons],
+    routingMs: ttcDecision.routingMs,
+    enableThinking: steps.some((s) => s.enableThinking === true) || ttcDecision.enableThinking,
+    thoughtTokens: thoughtEmitted,
+    slotId: lastStep?.slotId ?? ttcDecision.preferredSlotId,
+    slot0Flushed: steps.some((s) => s.slot0Flushed === true),
+    cacheN: hasSrvTokens ? totalCacheN : null,
+    promptN: hasSrvTokens ? totalPromptN : null,
+    kvReuseRatio,
+    ttftMs: ttftFromStep,
+    promptMs: typeof firstStep?.promptMs === "number" ? Math.round(firstStep.promptMs) : null,
+    predictedN: steps.reduce((sum, s) => sum + (s.predictedN ?? 0), 0) || null,
+    predictedPerSecond,
+    specType: lastStep?.specType ?? "none",
+    specAcceptanceRate,
+    specAutoDisabled: steps.some((s) => s.specAutoDisabled === true),
+    ...(deepVerifierResult
+      ? {
+          verifierRan: deepVerifierResult.ran,
+          verifierPassed: deepVerifierResult.pass,
+          verifierSlotId: deepVerifierResult.slotId,
+        }
+      : {}),
+    stepCount: steps.length,
+  };
+}
+
 export function summarizeTurnInferenceTelemetry(
   turns: readonly { spoken?: boolean; inferenceTelemetry?: TurnInferenceTelemetry | null }[],
 ): TurnXrayTtcKvSummary {

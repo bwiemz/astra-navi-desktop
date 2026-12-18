@@ -434,16 +434,19 @@ export function negotiateKvCachePlan(input: KvCacheNegotiationInput): KvCacheNeg
   };
 }
 
-function isSafeDraftModelGgufPath(rawPath: string | null): rawPath is string {
+export function isSafeDraftModelGgufPath(rawPath: string | null | undefined): rawPath is string {
   if (!rawPath) return false;
-  if (rawPath.startsWith("-")) return false;
-  for (let i = 0; i < rawPath.length; i += 1) {
-    const code = rawPath.charCodeAt(i);
+  const trimmed = rawPath.trim();
+  if (!trimmed) return false;
+  if (trimmed.startsWith("-")) return false;
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const code = trimmed.charCodeAt(i);
     if (code < 0x20 || code === 0x7f) return false;
   }
-  const absolute = isAbsolute(rawPath) || /^[a-zA-Z]:[\\/]/.test(rawPath);
+  if (/(?:^|[\\/])\.\.(?:[\\/]|$)/.test(trimmed)) return false;
+  const absolute = isAbsolute(trimmed) || /^[a-zA-Z]:[\\/]/.test(trimmed);
   if (!absolute) return false;
-  if (!/\.gguf$/i.test(rawPath)) return false;
+  if (!/\.gguf$/i.test(trimmed)) return false;
   return true;
 }
 

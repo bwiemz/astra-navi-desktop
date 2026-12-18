@@ -327,6 +327,7 @@ import {
 } from "./turnBudget.ts";
 import { clipForTrace, type TracedCall, type TracedCheck, type TurnTrace } from "./trace.ts";
 import {
+  aggregateTurnStepTelemetry,
   routeTestTimeCompute,
   type TtcRouteDecision,
   type TurnInferenceTelemetry,
@@ -6953,81 +6954,12 @@ export class Brain {
           turnVisualTaint ||
           this.contextPulseTaint ||
           turnMcpTaint;
-        const turnInferenceTelemetry = ((): TurnInferenceTelemetry => {
-          const steps = stepTelemetries;
-          const totalCacheN = steps.reduce(
-            (sum, s) => (typeof s.cacheN === "number" ? sum + s.cacheN : sum),
-            0,
-          );
-          const totalPromptN = steps.reduce(
-            (sum, s) => (typeof s.promptN === "number" ? sum + s.promptN : sum),
-            0,
-          );
-          const hasSrvTokens = steps.some(
-            (s) => typeof s.cacheN === "number" || typeof s.promptN === "number",
-          );
-          const kvReuseRatio =
-            hasSrvTokens && totalCacheN + totalPromptN > 0
-              ? Number((totalCacheN / (totalCacheN + totalPromptN)).toFixed(4))
-              : steps.length > 0 && typeof steps[steps.length - 1]?.kvReuseRatio === "number"
-                ? (steps[steps.length - 1]?.kvReuseRatio ?? null)
-                : null;
-          const firstStep = steps[0];
-          const lastStep = steps[steps.length - 1];
-          const ttftFromStep =
-            typeof firstStep?.ttftMs === "number"
-              ? firstStep.ttftMs
-              : this.firstWordAt !== null
-                ? this.firstWordAt - traceBegan
-                : null;
-          const predSpeeds = steps
-            .map((s) => s.predictedPerSecond)
-            .filter((v): v is number => typeof v === "number" && Number.isFinite(v) && v > 0);
-          const predictedPerSecond =
-            predSpeeds.length > 0
-              ? Number(
-                  (predSpeeds.reduce((a, b) => a + b, 0) / predSpeeds.length).toFixed(1),
-                )
-              : null;
-          const specRates = steps
-            .map((s) => s.specAcceptanceRate)
-            .filter((v): v is number => typeof v === "number" && Number.isFinite(v));
-          const specAcceptanceRate =
-            specRates.length > 0
-              ? Number((specRates.reduce((a, b) => a + b, 0) / specRates.length).toFixed(4))
-              : null;
-          const thoughtEmitted = steps.reduce(
-            (sum, s) => sum + (s.thoughtTokensEmitted ?? 0),
-            0,
-          );
-          return {
-            ttcTier: ttcDecision.tier,
-            ttcReasons: [...ttcDecision.reasons],
-            routingMs: ttcDecision.routingMs,
-            enableThinking: steps.some((s) => s.enableThinking === true) || ttcDecision.enableThinking,
-            thoughtTokens: thoughtEmitted,
-            slotId: lastStep?.slotId ?? ttcDecision.preferredSlotId,
-            slot0Flushed: steps.some((s) => s.slot0Flushed === true),
-            cacheN: hasSrvTokens ? totalCacheN : null,
-            promptN: hasSrvTokens ? totalPromptN : null,
-            kvReuseRatio,
-            ttftMs: ttftFromStep,
-            promptMs: typeof firstStep?.promptMs === "number" ? Math.round(firstStep.promptMs) : null,
-            predictedN: steps.reduce((sum, s) => sum + (s.predictedN ?? 0), 0) || null,
-            predictedPerSecond,
-            specType: lastStep?.specType ?? "none",
-            specAcceptanceRate,
-            specAutoDisabled: steps.some((s) => s.specAutoDisabled === true),
-            ...(deepVerifierResult
-              ? {
-                  verifierRan: deepVerifierResult.ran,
-                  verifierPassed: deepVerifierResult.pass,
-                  verifierSlotId: deepVerifierResult.slotId,
-                }
-              : {}),
-            stepCount: steps.length,
-          };
-        })();
+        const turnInferenceTelemetry = aggregateTurnStepTelemetry({
+          ttcDecision,
+          steps: stepTelemetries,
+          fallbackTtftMs: this.firstWordAt !== null ? this.firstWordAt - traceBegan : null,
+          deepVerifierResult,
+        });
         this.lastTurnInferenceTelemetry = turnInferenceTelemetry;
         try {
           deps.onTrace({

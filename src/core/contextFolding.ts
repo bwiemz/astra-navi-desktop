@@ -1776,14 +1776,15 @@ export class SessionKvPrefixStabilizer<TTool extends KvToolSpecLike = KvToolSpec
       const currentDailySig = currentDailyLines.join("\n");
       const relocatedLines: string[] = [...subDaySplit.relocatedLines];
 
-      // Extract `<memories>...</memories>` so mid-session memory writes relocate onto the active
-      // user turn tail rather than mutating Turn 1's frozen `messages[0]` KV prefix!
+      // Extract `<memories>...</memories>` so mid-session memory writes (including Turn 1 without
+      // `<memories>` -> Turn 2 first `<memories>` write) relocate onto the active user turn tail
+      // rather than mutating Turn 1's frozen `messages[0]` KV prefix!
       const memMatch = /<memories>[\s\S]*?<\/memories>/i.exec(dailySplit.staticPrefix);
       const currentMemBlock = memMatch ? memMatch[0] : null;
-      const currentWithoutMem =
-        currentMemBlock !== null
-          ? dailySplit.staticPrefix.replace(currentMemBlock, "<memories>__FROZEN__</memories>")
-          : dailySplit.staticPrefix;
+      const currentWithoutMem = dailySplit.staticPrefix
+        .replace(/\n?<memories>[\s\S]*?<\/memories>\n?/gi, "\n")
+        .replace(/\n{3,}/g, "\n\n")
+        .trim();
 
       if (input.relocateDailyDateLines === true) {
         staticSystemContent = dailySplit.staticPrefix;
