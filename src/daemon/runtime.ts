@@ -1,42 +1,32 @@
 import { randomBytes } from "node:crypto";
-import { existsSync } from "node:fs";
-import { mkdir, readFile, rm } from "node:fs/promises";
+import { mkdir, rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import { ActionLog } from "../core/actionLog.ts";
+import type { ActionLog } from "../core/actionLog.ts";
 import type { AgentQueueManager } from "../core/agentQueue.ts";
-import { type PluginToolExecutor } from "../core/agentTools.ts";
+import type { PluginToolExecutor } from "../core/agentTools.ts";
 import type { Agenda } from "../core/agenda.ts";
 import type { AgendaWatch } from "../core/agendaWatch.ts";
 import { AntiCheatBoundaryGuard } from "../core/antiCheatGuard.ts";
-import {
-  type AttentionArbiter,
-  deriveAttentionState,
-  signalsFromOsContext,
-} from "../core/attention.ts";
+import type { AttentionArbiter } from "../core/attention.ts";
 import type { BuildWatchSupervisor } from "../core/buildWatchSupervisor.ts";
-import { ConversationArchive } from "../core/archive.ts";
+import type { ConversationArchive } from "../core/archive.ts";
 import type { BackgroundBrowserHands } from "../core/backgroundBrowserHands.ts";
-import { Brain, type TurnModelOverride } from "../core/brain.ts";
+import type { Brain, TurnModelOverride } from "../core/brain.ts";
 import { gameOnCard as cardGameOnCard } from "../core/cardWatch.ts";
-import { CloudProfileCardStore } from "../core/cloudProfileCard.ts";
-import { CommunityPublisherKeyStore, type CommunityPublisherKeyring } from "../core/communityPublisherKeys.ts";
+import type { CloudProfileCardStore } from "../core/cloudProfileCard.ts";
+import type { CommunityPublisherKeyring } from "../core/communityPublisherKeys.ts";
 import { ConfigStore, type Config } from "../core/config.ts";
-import { CompanionStateStore } from "../core/companionState.ts";
+import type { CompanionStateStore } from "../core/companionState.ts";
 import type { SemanticContextPulse } from "../core/contextPulse.ts";
-import { DailyRitualsManager } from "../core/dailyRituals.ts";
-import { InterruptionTelemetryStore } from "../core/interruptionTelemetry.ts";
-import { CustomBrainModelManager, createConfigStoreCustomBrainAdapter } from "../core/customBrainModel.ts";
+import type { DailyRitualsManager } from "../core/dailyRituals.ts";
+import type { InterruptionTelemetryStore } from "../core/interruptionTelemetry.ts";
+import type { CustomBrainModelManager } from "../core/customBrainModel.ts";
 import {
-  benchmarkFirstLaunchHardware,
-  type HardwareProfile,
-} from "../core/hardwareTuner.ts";
-import {
-  createDaemonAuthUnlockController,
   hasSavedUserDataFromSignals,
   shouldPromptRecoveryKey,
 } from "../core/keyRecovery.ts";
-import { ResourceGovernor } from "../core/resourceGovernor.ts";
+import type { ResourceGovernor } from "../core/resourceGovernor.ts";
 import type { ConfigRedactionSource } from "../core/supportBundle.ts";
 import { maskConfigSecrets } from "../core/configSecrets.ts";
 import {
@@ -50,27 +40,21 @@ import {
   establishSealedSince,
   folderWasSealed,
   leftBehindFor,
-  notePlainCopyLeft,
-  plainFileIsHers,
 } from "../core/sealedSince.ts";
 import type { SessionContinuityManager } from "../core/continuity.ts";
 import type { HandoffContinuityManager } from "../core/handoffContinuity.ts";
-import { registerSafetySubsystem, type SafetySubsystemHandle } from "../core/costAudit.ts";
-import {
-  createStationCameraTransport,
-  registerContinuityAndUxSubsystem,
-  type CrossDeviceDispatcher,
-} from "../core/crossDevice.ts";
+import type { SafetySubsystemHandle } from "../core/costAudit.ts";
+import type { CrossDeviceDispatcher } from "../core/crossDevice.ts";
 import { DataRoutingPolicy } from "../core/dataRoutingPolicy.ts";
-import { LocalEmbedder } from "../core/embedder.ts";
-import { type HelperModelKey, type HelperModelStatus, type MayDownloadHelper } from "../core/helperModels.ts";
+import type { LocalEmbedder } from "../core/embedder.ts";
+import type { HelperModelKey, HelperModelStatus, MayDownloadHelper } from "../core/helperModels.ts";
 import {
   dropOldClockTimes,
   EncryptedStore,
   KeyUnavailableError,
   RECOVERY_KEY_PENDING_NOTICE,
 } from "../core/encryptedStore.ts";
-import { LocalEngine } from "../core/engine.ts";
+import type { LocalEngine } from "../core/engine.ts";
 import { detectEnvironment, type EnvironmentFacts } from "../core/environment.ts";
 import { EpisodicGraph } from "../core/episodic.ts";
 import { ExclusionPolicy } from "../core/exclusionPolicy.ts";
@@ -84,20 +68,19 @@ import type {
 import type { DesktopApp } from "../core/apps.ts";
 import { Fleet } from "../core/fleet.ts";
 import type { GameWatch } from "../core/gameWatch.ts";
-import { GuidedCoach } from "../core/guidedCoach.ts";
-import { HybridPipeline } from "../core/hybridPipeline.ts";
+import type { GuidedCoach } from "../core/guidedCoach.ts";
+import type { HybridPipeline } from "../core/hybridPipeline.ts";
 import type { IsolatedWorkspaceManager } from "../core/isolatedWorkspace.ts";
 import type { Initiative } from "../core/initiative.ts";
 import type { TacticalOfficerController } from "../core/tacticalOfficer.ts";
 import type { WindowsAgentPlatformController } from "../core/windowsAgentPlatform/index.ts";
 import { createOffTacticalOfficerStatus, type TacticalOfficerStatus } from "../shared/tacticalOfficer.ts";
 import { createOffWindowsAgentPlatformStatus, type WindowsAgentPlatformStatus } from "../shared/windowsAgentPlatform.ts";
-import { Learner, quietTimeFor, type Learned } from "../core/learner.ts";
-import { LessonsStore } from "../core/lessons.ts";
-import {
-  registerEcosystemSubsystem,
-  type EcosystemSubsystemHandle,
-  type ListenersRuntimeStatus,
+import type { Learner, Learned } from "../core/learner.ts";
+import type { LessonsStore } from "../core/lessons.ts";
+import type {
+  EcosystemSubsystemHandle,
+  ListenersRuntimeStatus,
 } from "../core/localApiServer.ts";
 import { McpHub, type McpPendingDriftReview, type McpServerConfig } from "../core/mcpClient.ts";
 import { freezeDataDir, ProfileQuiesceError } from "../core/dataDirFreeze.ts";
@@ -118,7 +101,6 @@ import type {
   MemoryConnectorManager,
   ScreenTimelineConnector,
 } from "../core/memoryConnectors/index.ts";
-import { registerMemorySubsystem } from "../core/memoryExport.ts";
 import { MemoryDreamer, type DreamingReport } from "../core/memoryDreamer.ts";
 import type { ApprovalDesk } from "../core/missionApproval.ts";
 import {
@@ -138,7 +120,7 @@ import type {
 } from "../core/missionPlan.ts";
 import type { MissionControl } from "../core/missions.ts";
 import { consentRequiredMessage, createModelCallGate, OffMachineRefusedError, type ModelCallGate } from "../core/modelCallGate.ts";
-import { ModelRouter, type TaskRoutingContext } from "../core/modelRouter.ts";
+import type { ModelRouter, TaskRoutingContext } from "../core/modelRouter.ts";
 import type { ManagedLlamaServerBackend } from "../core/llamaServerBackend.ts";
 import type { NoticeWatch } from "../core/notices.ts";
 import { hasRoutableNetworkInterface, OfflineCoordinator, type DeferredOutboxJob, type OfflineState } from "../core/offlineCoordinator.ts";
@@ -146,8 +128,8 @@ import { offMachineConsentKey, type EffectiveInferenceLocality } from "../core/o
 import type { PolicyContext } from "../core/permissions.ts";
 import type { PeerStateSyncEngine } from "../core/peerSync.ts";
 import type { IdeBridgeRedactionConfig, IdeBridgeServer } from "../core/ideBridge.ts";
-import { OpenLoopTracker } from "../core/openLoops.ts";
-import { OsContextEventBus } from "../core/osEventBus.ts";
+import type { OpenLoopTracker } from "../core/openLoops.ts";
+import type { OsContextEventBus } from "../core/osEventBus.ts";
 import type { PracticeRuns } from "../core/practiceRun.ts";
 import type { PluginSandbox } from "../core/pluginSandbox.ts";
 import type { PluginRegistry } from "../core/pluginSdk.ts";
@@ -155,21 +137,14 @@ import type { PluginSandboxPlatformSummary } from "../shared/wasmPluginSandbox.t
 import { killActiveWorkflows } from "../core/wasmWorkflowRunner.ts";
 import { ToolSequenceGuard, type PluginActionTraits } from "../core/riskRules.ts";
 import {
-  actionsFile,
-  archiveFile,
   configFile,
   dataDir,
-  deckLogFile,
   distilledSftFile,
   exportsDir,
   fleetDir,
   herPrivateDirs,
-  historyFile,
-  journalFile,
   memoryFile,
-  modelsDir,
   resolveBundledRoot,
-  routinesFile,
   searchCountFile,
   tracesFile,
   trainingPairsFile,
@@ -177,25 +152,25 @@ import {
 } from "../core/paths.ts";
 import { createPlatformAdapter, type PlatformAdapter } from "../core/platform/adapter.ts";
 import { XdgDesktopPortalAdapter } from "../core/platform/xdgPortal.ts";
-import { type ProviderAdapter } from "../core/providers/index.ts";
+import type { ProviderAdapter } from "../core/providers/index.ts";
 import { sealPreRestoreBackups } from "../core/profileBackup.ts";
 import type { Reach } from "../core/reach.ts";
 import { type AccessibilitySwitch, createAccessibilitySwitch, stopAccessibilitySwitch } from "../core/accessibilitySwitch.ts";
-import { Recall } from "../core/recall.ts";
+import type { Recall } from "../core/recall.ts";
 import type { ReminderStore } from "../core/reminders.ts";
 import type { ResearchDesk } from "../core/research.ts";
-import { RoutineWatch } from "../core/routines.ts";
+import type { RoutineWatch } from "../core/routines.ts";
 import { StartupGuard, type BootStartStatus } from "../core/safeMode.ts";
 import { SearchBudget } from "../core/searchBudget.ts";
 import { resolveDefaultEncryptedStoreOptions } from "../core/secrets.ts";
-import {
+import type {
+  BrowserStepUpRequest,
+  LiveSemanticBridgeStack,
+  McpSemanticBridge,
   SemanticResolver,
-  type BrowserStepUpRequest,
-  type LiveSemanticBridgeStack,
-  type McpSemanticBridge,
 } from "../core/semanticBridge.ts";
 import type { Sight } from "../core/sight.ts";
-import { type MigrationImportReport, type MigrationSourceKind } from "../core/migrationImport.ts";
+import type { MigrationImportReport, MigrationSourceKind } from "../core/migrationImport.ts";
 import { CompiledSkillStore } from "../core/skillCompiler.ts";
 import {
   defaultSkillSearchRoots,
@@ -204,7 +179,7 @@ import {
 } from "../core/skillMdLoader.ts";
 import { dataWasSetAside, openImportedSkillRecordAtStart, type ImportedSkillEntry, type ImportedSkillRecord } from "../core/importedSkillRecord.ts";
 import { ensureLocalCopyKey } from "../core/snapshotVault.ts";
-import { SpatialContextBinder } from "../core/spatialBinding.ts";
+import type { SpatialContextBinder } from "../core/spatialBinding.ts";
 import { excerpt, type StandingOrders } from "../core/standingOrders.ts";
 import { CharacterStateMachine } from "../core/characterState.ts";
 import type { CompanionSenses } from "../core/companionSenses.ts";
@@ -212,134 +187,107 @@ import { MoodStateChannel } from "../core/moodStream.ts";
 import type { ProactiveEmission, ProactiveTuningEngine } from "../core/proactiveTuning.ts";
 import type { SharedAttention } from "../core/sharedAttention.ts";
 import type { CalmProactivityFabricHandle } from "../core/calmProactivityFabric.ts";
-import { SemanticCommandCache } from "../core/semanticCache.ts";
-import {
-  createOutcomeHonestyHook,
-  createSemanticCacheHook,
-  TurnHookPipeline,
-} from "../core/turnHooks.ts";
-import { type DiagnoseRedBuildContext, type UnrealBuildWatcher, type UnrealRedBuildDiagnosis } from "../core/unrealBuildWatch.ts";
+import { TurnHookPipeline } from "../core/turnHooks.ts";
+import type { DiagnoseRedBuildContext, UnrealBuildWatcher, UnrealRedBuildDiagnosis } from "../core/unrealBuildWatch.ts";
 import type { HerStore } from "../core/store.ts";
-import { StoriesStore } from "../core/storiesStore.ts";
-import { StoryOffers, type Stories } from "../core/storyOffers.ts";
+import type { Stories } from "../core/storyOffers.ts";
 import type { MemorySyncBridge } from "../core/sync/memorySyncBridge.ts";
 import type { SyncPairing } from "../core/sync/syncPairing.ts";
-import { TraceKeeper, type TurnTrace } from "../core/trace.ts";
+import { TraceKeeper } from "../core/trace.ts";
 import { TraceFile } from "../core/traceFile.ts";
 import { TrainingSink } from "../core/trainingExport.ts";
-import { hardwareProfileFile, type LeftBehind, openTransientDirs, type TransientDirs } from "../core/transientDirs.ts";
+import { type LeftBehind, openTransientDirs, type TransientDirs } from "../core/transientDirs.ts";
 import { VaultRagIndex, type VaultReindexStats } from "../core/vaultRag.ts";
 import type { LlamaVisionSidecar } from "../core/visionSidecar.ts";
 import type { HybridVisualGrounder } from "../core/visualGrounder.ts";
 import type { DaemonVoiceStatus, ShippedVoice, Speech, SpeechRequest } from "../core/voice/daemonVoice.ts";
 import {
   bridgeNativeMediaStateToCallHushing,
-  CallHushingMonitor,
-  createNativeSubstrateCallProbe,
-  LinuxPactlCallProbe,
+  type CallHushingMonitor,
   type NativeSubstrateMediaStateLike,
 } from "../core/voice/callHushing.ts";
-import { NATIVE_VOICE_IPC_CHANNELS } from "../shared/nativeVoiceIpc.ts";
-import { type HeardAudioFormat } from "../core/voice/heardAudio.ts";
+import type { HeardAudioFormat } from "../core/voice/heardAudio.ts";
 import type { WorkflowRecorder } from "../core/workflowRecorder.ts";
-import { registerWorkspaceWorkflowSubsystem, type WorkflowRunner } from "../core/workflowRunner.ts";
+import type { WorkflowRunner } from "../core/workflowRunner.ts";
 import type { BrainEvent, StageEmbodimentConfig } from "../shared/ipc.ts";
 import {
-  DaemonIpcServer,
-  resolveDaemonSocketPath,
   legacyDaemonTokenFile,
   resolveLocalIpcPrincipal,
+  type DaemonIpcServer,
   type DaemonRpcContext,
   type DaemonRpcHandler,
 } from "./ipcServer.ts";
 import { generateServiceUnit, type ServiceUnitOptions } from "./serviceUnits.ts";
 import { sealLegacyKeysAndState } from "./sealLegacyKeys.ts";
-import { openHeldForLater, type HeldForLater } from "./heldForLaterWiring.ts";
-import { registerSelfRepairSubsystem } from "./selfRepairSubsystem.ts";
+import type { HeldForLater } from "./heldForLaterWiring.ts";
+import type { AgencyMissionController } from "./handlers/agencyMissionHandlers.ts";
 import {
-  createAgencyMissionHandlers,
-  type AgencyMissionController,
-} from "./handlers/agencyMissionHandlers.ts";
-import {
-  createAmbientContinuityController,
   deriveSharedAttentionGazeSignal,
   type AmbientContinuityController,
 } from "./handlers/ambientContinuityHandlers.ts";
 import {
   collectDaemonSubsystemHealth,
   createDreamingAndSdftInterval,
-  createEvolutionSdftController,
   openHerStoreWithAbort,
   type EvolutionSdftController,
 } from "./handlers/evolutionSdftHandlers.ts";
 import type { P6AmbientAndAncsSubsystems } from "../core/ambientPresence.ts";
 import type { AsyncLongBuildTracker } from "../core/unrealBuildWatch.ts";
-import { createBuildWatchHandlers, type BuildWatchHandlers } from "./handlers/buildWatchHandlers.ts";
+import type { BuildWatchHandlers } from "./handlers/buildWatchHandlers.ts";
 import { lessonOutcomeDeps, practiceRunsFor } from "./handlers/lessonsHandlers.ts";
-import {
-  createCloudCascadeHandlers,
-  type CloudCascadeController,
-  type RecallModelStatus,
-} from "./handlers/cloudCascadeHandlers.ts";
-import { TheseTwoWiring } from "./theseTwoWiring.ts";
-import {
-  createWatchSupervisorHandlers,
-  type WatchSupervisorHandlers,
-} from "./handlers/watchSupervisorHandlers.ts";
-import {
-  createChatHoldHandlers,
-  type ChatHoldController,
-  type ChatSendInput,
-  type ChatSendResult,
+import type { CloudCascadeController, RecallModelStatus } from "./handlers/cloudCascadeHandlers.ts";
+import type { TheseTwoWiring } from "./theseTwoWiring.ts";
+import type { WatchSupervisorHandlers } from "./handlers/watchSupervisorHandlers.ts";
+import type {
+  ChatHoldController,
+  ChatSendInput,
+  ChatSendResult,
 } from "./handlers/chatHoldHandlers.ts";
-import {
-  createCompanionHandlers,
-  type CompanionController,
-  type PresenceSnapshot,
-} from "./handlers/companionHandlers.ts";
-import {
-  createConfigRecoveryHandlers,
-  type ConfigRecoveryController,
-} from "./handlers/configRecoveryHandlers.ts";
-import {
-  createPluginLifecycleHandlers,
-  type PluginLifecycleController,
-  type PluginListItem,
-  type PendingPluginApprovalsResult,
+import type { CompanionController, PresenceSnapshot } from "./handlers/companionHandlers.ts";
+import type { ConfigRecoveryController } from "./handlers/configRecoveryHandlers.ts";
+import type {
+  PluginLifecycleController,
+  PluginListItem,
+  PendingPluginApprovalsResult,
 } from "./handlers/pluginLifecycleHandlers.ts";
-import {
-  createSyncConnectorsHandlers,
-  type DreamingStatusSnapshot,
-  type SyncConnectorsController,
-  type SyncStatusSnapshot,
+import type {
+  DreamingStatusSnapshot,
+  SyncConnectorsController,
+  SyncStatusSnapshot,
 } from "./handlers/syncConnectorsHandlers.ts";
-import {
-  createVoiceAudioHandlers,
-  type HearingTranscriber,
-  type VoiceAudioController,
-} from "./handlers/voiceAudioHandlers.ts";
+import type { HearingTranscriber, VoiceAudioController } from "./handlers/voiceAudioHandlers.ts";
 import type { RoomProtocolsController } from "./handlers/roomProtocolsHandlers.ts";
 import type { WorldProactivityController } from "./handlers/worldProactivityHandlers.ts";
 import type { ProjectGraphController } from "./handlers/projectGraphHandlers.ts";
 import type { ReachyMiniController } from "./handlers/reachyMiniHandlers.ts";
 import type { A2aFleetController } from "./handlers/a2aFleetHandlers.ts";
-import {
-  createTelemetryAttentionArbiter,
-  createV5RuntimeHandlers,
-  type V5RuntimeHandlers,
-} from "./handlers/v5RuntimeWiring.ts";
+import type { V5RuntimeHandlers } from "./handlers/v5RuntimeWiring.ts";
 
-import { daemonWorkPresence } from "./workPresence.ts";
 import { settledWithin } from "./abortableWaits.ts";
 import { PointerTakeover } from "./pointerTakeover.ts";
-import { START_GATE_EXEMPT_METHODS, StartGate } from "./startGate.ts";
+import { StartGate } from "./startGate.ts";
 import {
   buildDaemonCoreRpcHandlers,
   scheduleDaemonBackgroundServices,
 } from "./bootstrap/backgroundSchedulers.ts";
+import {
+  bootHybridAndSubsystems,
+  createDaemonBrain,
+  type RegisteredSubsystemEntry,
+} from "./bootstrap/brainAndSubsystems.ts";
 import { initializeBridgeAndWeb } from "./bootstrap/bridgeAndWeb.ts";
 import { dispatchDaemonChat } from "./bootstrap/chatDispatch.ts";
 import { initializeCompanionAndReach } from "./bootstrap/companionAndReach.ts";
+import {
+  bootCompanionMemoryStores,
+  bootHardwareAndEngine,
+} from "./bootstrap/hardwareAndMemoryBoot.ts";
+import {
+  bootOsEventBusAndRouter,
+  buildDefaultListenersStatus,
+  startDaemonIpcServer,
+} from "./bootstrap/ipcAndPlatformBoot.ts";
+import { createDaemonRuntimeHandlers } from "./bootstrap/runtimeHandlers.ts";
 import { createShipServices } from "./bootstrap/shipServices.ts";
 import type {
   DaemonSubsystemContext,
@@ -357,12 +305,7 @@ export type { HearingTranscriber, RecallModelStatus };
 const CONVERSATION_SAVE_WAIT_MS = 3_000;
 const SUBSYSTEM_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 
-interface RegisteredSubsystem {
-  name: string;
-  hooks: SubsystemLifecycleHooks;
-  started: boolean;
-  lastError?: string;
-}
+type RegisteredSubsystem = RegisteredSubsystemEntry;
 
 /**
  * How the app opens her.db (`AstraDaemonOptions.herStoreOpen`): it runs her in its main
@@ -599,336 +542,55 @@ export class AstraDaemon {
       sftFile: distilledSftFile(this.dataPath),
       systemPrompt: () => this.brain?.instructions() ?? "",
     });
-    this.pluginLifecycle = createPluginLifecycleHandlers({
+    const handlers = createDaemonRuntimeHandlers({
+      daemon: this,
+      options: this.options,
       config: this.config,
-      getWorkspaceDir: () => this.getWorkspaceDir(),
-      getHomeDir: () => this.environment?.home ?? homedir(),
-      getPluginsDir: () => this.getPluginsDir(),
-      getPluginSandboxOptions: () => this.options.pluginSandboxOptions,
-      getPluginPolicyContext: () => this.getPluginPolicyContext(),
-      getCostAudit: () => this.safetyHandle?.costAudit ?? undefined,
-      getExclusionPolicy: () => this.memoryStore?.getExclusionPolicy() ?? undefined,
-      getResourceGovernor: () => this.resourceGovernor,
-      getEmbedder: () => this.embedder,
-      getEncryptedStore: () => this.encryptedStore,
-      getCommunityKeyStore: () => this.communityKeyStore,
-      getMcpHub: () => this.mcpHub,
-      getOfflineCoordinator: () => this.offlineCoordinator,
-      getTransientDirs: () => this.transient,
-      getDynamicLoopbackPorts: () => {
-        const ports: number[] = [];
-        const managedLlamaPort = this.cloudCascade.getManagedLlamaServer()?.status().port;
-        if (typeof managedLlamaPort === "number" && managedLlamaPort > 0) {
-          ports.push(managedLlamaPort);
-        }
-        const valveGsiPort = this.tacticalOfficer?.getStatus().sources.valveGsi.port;
-        if (typeof valveGsiPort === "number" && valveGsiPort > 0) {
-          ports.push(valveGsiPort);
-        }
-        return ports;
-      },
-      sequenceGuard: this.sequenceGuard,
-    });
-    this.agencyMission = createAgencyMissionHandlers({
-      config: this.config,
-      getWorkspaceDir: () => this.environment?.workspace ?? this.workspacePath,
-      getHomeDir: () => this.environment?.home ?? homedir(),
-      getPrivateDirs: () => this.herPrivateDirs(),
-      getBrain: () => this.brain,
-      getEngine: () => this.engine,
-      getModelRouter: () => this.modelRouter,
-      getOfflineCoordinator: () => this.offlineCoordinator,
-      getGameWatch: () => this.gameWatch,
-      getAntiCheatGuard: () => this.antiCheatGuard,
-      getMcpHub: () => this.mcpHub,
-      getCompiledSkills: () => this.compiledSkills,
-      getSkillEvolutionController: () => this.evolutionSdft.getSkillEvolutionController(),
-      getSkillDistiller: () => this.evolutionSdft.getSkillDistiller(),
-      getBackgroundBrowserHands: () => this.backgroundBrowserHands,
-      getSemanticBridgeStack: () => this.semanticBridgeStack,
-      getIdeBridgeServer: () => this.ideBridgeServer,
-      getReach: () => this.reach,
-      isPointerTakenOver: () => this.takeover.takenOver,
-      getBoard: () => this.board,
-      getMissions: () => this.missions,
-      getApprovalDesk: () => this.approvalDesk,
-      getMissionInbox: () => this.missionInbox,
-      getAgentQueue: () => this.agentQueue,
-      getGuidedCoach: () => this.guidedCoach,
-      getTacticalOfficer: () => this.tacticalOfficer,
-      getTacticalOfficerStatus: () => this.getTacticalOfficerStatus(),
-      syncTacticalOfficerFromConfig: () => this.syncTacticalOfficerFromConfig(),
-      getWindowsAgentPlatform: () => this.windowsAgentPlatform,
-      getWindowsAgentPlatformStatus: () => this.getWindowsAgentPlatformStatus(),
-      syncWindowsAgentPlatformFromConfig: () => this.syncWindowsAgentPlatformFromConfig(),
-      getIpcServer: () => this.ipcServer,
-      onAskUserStep: this.uiBridge.onAskUserStep,
-      deferRemoteMcpWhileOffline: () => this.deferRemoteMcpWhileOffline(),
-      sendChat: (input) => this.sendChat(input),
+      uiBridge: this.uiBridge,
+      dataPath: this.dataPath,
+      workspacePath: this.workspacePath,
       sequenceGuard: this.sequenceGuard,
       syncingRecoveryIds: this.syncingRecoveryIds,
-    });
-    this.cloudCascade = createCloudCascadeHandlers({
-      config: this.config,
-      dataPath: this.dataPath,
-      fetchImpl: this.options.fetchImpl,
-      offlineProbe: this.options.offlineProbe,
-      networkInterfaces: this.options.networkInterfaces,
-      getEngine: () => this.engine,
-      getEncryptedStore: () => this.encryptedStore,
-      getBrain: () => this.brain,
-      getModelRouter: () => this.modelRouter,
-      getDataRoutingPolicy: () => this.dataRoutingPolicy,
-      getOfflineCoordinator: () => this.offlineCoordinator,
-      getHybridPipeline: () => this.hybridPipeline,
-      getCloudProfileCard: () => this.cloudProfileCard,
-      getCustomBrainManager: () => this.customBrainManager,
-      getResourceGovernor: () => this.resourceGovernor,
-      getGameWatch: () => this.gameWatch,
-      getRecall: () => this.recall,
-      getMcpHub: () => this.mcpHub,
-      getCostAudit: () =>
-        this.safetyHandle?.costAudit ?? this.brain?.getSafetyServices().costAudit ?? null,
-      getIpcServer: () => this.ipcServer,
+      offMachineConsentedTargets: this.offMachineConsentedTargets,
+      unrealBuildWatchers: this.unrealBuildWatchers,
+      getPluginPolicyContext: () => this.getPluginPolicyContext(),
+      getEmbedder: () => this.embedder,
+      getTransientDirs: () => this.transient,
+      herPrivateDirs: () => this.herPrivateDirs(),
+      deferRemoteMcpWhileOffline: () => this.deferRemoteMcpWhileOffline(),
       activeMcpServers: () => this.activeMcpServers(),
       syncWithPairedPeers: () => this.syncWithPairedPeers(),
       syncVaultRagFromConfig: () => this.syncVaultRagFromConfig(),
       syncDreamingTimer: () => this.syncDreamingTimer(),
       syncOfflineTimer: () => this.syncOfflineTimer(),
       showNotice: (text) => this.showNotice(text),
-      onRouteChanged: () => this.uiBridge.onRouteChanged?.(),
-      onError: (source, error) => this.uiBridge.onError?.(source, error),
-      offMachineConsentedTargets: this.offMachineConsentedTargets,
-    });
-    this.syncConnectors = createSyncConnectorsHandlers({
-      config: this.config,
-      dataPath: this.dataPath,
-      getWorkspaceDir: () => this.getWorkspaceDir(),
-      getStore: () => this.store,
-      getMemoryStore: () => this.memoryStore,
-      getEncryptedStore: () => this.encryptedStore,
-      getEpisodicGraph: () => this.episodicGraph,
-      getCompanionState: () => this.companionState,
-      getBrain: () => this.brain,
-      getEngine: () => this.engine,
-      getRecall: () => this.recall,
-      getGameWatch: () => this.gameWatch,
-      getPlatformAdapter: () => this.platformAdapter,
-      getConnectorManager: () => this.connectorManager,
-      getScreenTimeline: () => this.screenTimeline,
-      getMemoryDreamer: () => this.memoryDreamer,
-      getOpenLoops: () => this.openLoops,
-      getInterruptionTelemetry: () => this.interruptionTelemetry,
-      getHostRamKvTier: () => this.cloudCascade.getManagedLlamaServer()?.getHostRamKvTierManager() ?? null,
-      getDreaming3Compartments: () => this.v5Handlers.dreaming3Pcc.getDreaming3Manager(),
-      getProjectKnowledgeGraph: () => this.v5Handlers.projectGraph.getStoreIfUnlocked(),
-      getLessons: () => this.lessons,
-      getSkillLoader: () => this.skillLoader,
       getImportedSkillRecord: () => this.importedSkillRecord,
-      getListenersStatus: () => this.getListenersStatus(),
+      getRoutines: () => this.routines,
       getStopSignal: () => this.untilStopped.signal,
       getLastTurnEndedAtMs: () => this.lastTurnEndedAtMs,
-      syncDreamingTimer: () => this.syncDreamingTimer(),
-      isHandsOff: () => this.config.value.handsOff === true,
-      isVaultLocked: () => this.isLocked(),
-      dreamingProbe: this.options.dreamingProbe,
-      onError: (source, error) => this.uiBridge.onError?.(source, error),
-    });
-    this.companion = createCompanionHandlers({
-      config: this.config,
-      dataPath: this.dataPath,
-      getWorkspaceDir: () => this.getWorkspaceDir(),
-      characterState: this.characterState,
-      unrealBuildWatchers: this.unrealBuildWatchers,
-      offMachineConsentedTargets: this.offMachineConsentedTargets,
-      getBrain: () => this.brain,
-      getEngine: () => this.engine,
-      getArchive: () => this.archive,
-      getHandoffContinuity: () => this.handoffContinuity,
-      getSpatialBinder: () => this.spatialBinder,
-      getMissionInbox: () => this.missionInbox,
-      getSharedAttention: () => this.sharedAttention,
-      getProactiveTuning: () => this.proactiveTuning,
-      getRoutines: () => this.routines,
-      getInitiative: () => this.initiative,
-      getAgenda: () => this.agenda,
-      getReminders: () => this.reminders,
-      getMissions: () => this.missions,
-      getResearch: () => this.research,
-      getBoard: () => this.board,
-      getAgentQueue: () => this.agentQueue,
-      getReach: () => this.reach,
-      getSafeModeBoot: () => this.safeModeBoot,
-      getEffectiveInferenceLocality: () => this.getEffectiveInferenceLocality(),
-      getEpisodicGraph: () => this.episodicGraph,
-      getOpenLoops: () => this.openLoops,
-      getDailyRituals: () => this.dailyRituals,
-      getLessons: () => this.lessons,
-      getPracticeRuns: () => this.getPracticeRuns(),
-      getStories: () => this.getStories(),
-      getIpcServer: () => this.ipcServer,
-      forgetPastExchanges: () => this.forgetPastExchanges(),
-      briefingDayEnd: this.options.briefingDayEnd,
-      formatAgendaBriefing: this.options.formatAgendaBriefing,
-    });
-    this.chatHold = createChatHoldHandlers({
-      getBrain: () => this.brain,
-      getSpatialBinder: () => this.spatialBinder,
-      sendChat: (input, onEvent) => this.sendChat(input, onEvent),
-      handleFastVoiceUtterance: (text, options) => this.handleFastVoiceUtterance(text, options),
-      clearFastFollowUps: () => this.fastFollowUps?.clear(),
-    });
-    this.watchSupervisor = createWatchSupervisorHandlers({
-      dataPath: this.dataPath,
-      getEncryptedStore: () => this.encryptedStore,
-      getInitiative: () => this.initiative,
-      getMissionInbox: () => this.missionInbox,
-      getReach: () => this.reach,
-      getWorkspace: () => this.getWorkspaceDir(),
-      getIdeBridgeServer: () => this.ideBridgeServer,
-      showNotice: (text) => this.showNotice(text),
-      getStories: () => this.getStories(),
-      overrides: this.options.buildWatchOverrides,
-    });
-    this.voiceAudio = createVoiceAudioHandlers({
-      config: this.config,
-      dataPath: this.dataPath,
-      workspacePath: this.workspacePath,
-      getPrivateDirs: () => this.herPrivateDirs(),
-      mayDownloadHelper: this.cloudCascade.mayDownloadHelper,
-      voiceOverrides: this.options.voiceOverrides,
-      hearingOverrides: this.options.hearingOverrides,
-      getBrain: () => this.brain,
-      getFastVoiceTimers: () => this.fastVoiceTimers,
-      getFastFollowUps: () => this.fastFollowUps,
-      getMissionInbox: () => this.missionInbox,
-      getGameWatch: () => this.gameWatch,
-      getBuildWatch: () => this.watchSupervisor.supervisor(),
-      getStandingOrders: () => this.orders,
-      getResourceGovernor: () => this.resourceGovernor,
-      getIpcServer: () => this.ipcServer,
-      setHandsOff: (off) => this.setHandsOff(off),
-      isScreenLocked: () => this.isLocked() || this.screenLocked,
-      onVoiceStopSpeaking: (options) => this.uiBridge.onVoiceStopSpeaking?.(options),
-      onVoiceMuteChanged: (state) => this.uiBridge.onVoiceMuteChanged?.(state),
-    });
-    this.v5Handlers = createV5RuntimeHandlers({
-      config: this.config,
-      dataPath: this.dataPath,
-      getBrain: () => this.brain,
-      getDryRunner: () => this.safetyHandle?.dryRunner ?? this.brain?.getSafetyServices().dryRunner ?? null,
-      getAttentionArbiter: () => this.attentionArbiter,
-      getInterruptionTelemetry: () => this.interruptionTelemetry,
-      getEncryptedStore: () => this.encryptedStore,
-      getResourceGovernor: () => this.resourceGovernor,
-      getMcpHub: () => this.mcpHub,
-      getSequenceGuard: () => this.getSequenceGuard(),
-      getExclusionPolicy: () => this.memoryStore?.getExclusionPolicy() ?? undefined,
-      getGameWatch: () => this.gameWatch,
-      getWorkspaceDir: () => this.getWorkspaceDir(),
-      isLocked: () => this.isLocked() || this.screenLocked,
-      getMemoryStore: () => this.memoryStore,
-      getHerStore: () => this.store,
-      getMemoryOs: () => this.syncConnectors.getMemoryOsIfUnlocked(),
-      getErasureReceiptStore: () => this.syncConnectors.getErasureReceiptStoreIfUnlocked(),
-      getLessons: () => this.lessons,
-      getStationContinuityHub: () => this.reach?.station?.continuityHub ?? null,
-    });
-    this.configRecovery = createConfigRecoveryHandlers({
-      config: this.config,
-      dataPath: this.dataPath,
-      cacheDirOverride: this.options.cacheDirOverride,
-      trustedPublicKeysPem: this.options.pluginSandboxOptions?.trustedPublicKeysPem,
-      getWorkspaceDir: () => this.getWorkspaceDir(),
-      getExportsDir: () => this.getExportsDir(),
-      getIdeBridgeServer: () => this.ideBridgeServer,
+      isScreenLocked: () => this.screenLocked,
       getIdeBridgeRedaction: () => this.ideBridgeRedaction,
-      getEncryptedStore: () => this.encryptedStore,
       isLockedErrorPresent: () => this.lockedError !== null,
-      hasSavedUserData: () => this.hasSavedUserData(),
-      configView: (opts) => this.configView(opts),
-      configGet: (p, opts) => this.configGet(p, opts),
-      configSet: (p, v, opts) => this.configSet(p, v, opts),
-      rejectedConfig: (opts) => this.rejectedConfig(opts),
-      syncRoutingAndOfflineFromConfig: () => this.syncRoutingAndOfflineFromConfig(),
-      syncListenersFromConfig: () => this.syncListenersFromConfig(),
-      syncConnectorsFromConfig: () => this.syncConnectorsFromConfig(),
-      syncAmbientFromConfig: () => {
-        this.ambientContinuity.syncFromConfig();
-      },
-      setHandsOff: (off) => this.setHandsOff(off),
-      getBrain: () => this.brain,
-      getIpcServer: () => this.ipcServer,
       setLegacyLeftBehind: (left) => {
         this.legacyLeftBehind = left;
       },
+      emitBrainEvent: (event) => this.emitBrainEvent(event),
+      getAccessibilitySwitch: () => this.accessibilitySwitch,
     });
-    this.ambientContinuity = createAmbientContinuityController({
-      getConfig: () => this.config.value,
-      getCompanionSenses: () => this.companionSenses,
-      getMissionInbox: () => this.missionInbox,
-      getReach: () => this.reach,
-      getIdeBridgeServer: () => this.ideBridgeServer,
-      isHandsOff: () => this.config.value.handsOff === true,
-      isLocked: () => this.isLocked(),
-      onBuildCompanionUpdate: (update) => {
-        const status = update.inboxTask.status;
-        this.calmFabric?.innerThoughts.observeBuildOutcome(
-          update.allClearSuppressed ? "still_failing" : status === "failed" ? "failing" : status === "completed" ? "passing" : "running",
-        );
-      },
-      onGameTransitionHook: (active) => this.buildWatch.onGameTransition(active),
-    });
-    this.buildWatch = createBuildWatchHandlers({
-      dataPath: this.dataPath, getEncryptedStore: () => this.encryptedStore,
-      isLocked: () => this.isLocked() || this.screenLocked, isHandsOff: () => this.config.value.handsOff === true, isDoNotDisturb: () => this.config.value.doNotDisturb === true,
-      getMissionInbox: () => this.missionInbox, getInitiative: () => this.initiative, getIpcServer: () => this.ipcServer,
-      getSharedAttention: () => this.sharedAttention, getWorkspaceDir: () => this.getWorkspaceDir(), runCompanionDiagnose: (opts) => this.companion.diagnoseUnrealRedBuild(opts),
-      unrealBuildWatchers: this.unrealBuildWatchers, getCalmBuildWatcher: () => this.calmFabric?.buildWatcher ?? null, getLongBuildTracker: () => this.ambientContinuity.getLongBuildTracker(),
-    });
-    this.theseTwo = new TheseTwoWiring({
-      config: this.config,
-      emit: (event) => this.emitBrainEvent(event),
-      onConfigChanged: (path) => this.ipcServer?.broadcastEvent("config:changed", { path }),
-      desktopClipboard: this.uiBridge.onMarksClipboard, // embedded; attached asks who pressed
-      locked: () => this.screenLocked || this.isLocked(),
-      adapter: () => this.platformAdapter,
-      accessibilitySwitch: () => this.accessibilitySwitch,
-      ideBridge: () => this.ideBridgeServer,
-      exclusionPolicy: () => this.memoryStore?.getExclusionPolicy() ?? null,
-      approvedRoots: () => this.getBuildWatch()?.approvedRoots() ?? [],
-    });
-    this.evolutionSdft = createEvolutionSdftController({
-      dataPath: this.dataPath,
-      appRoot: options.appRoot ?? process.cwd(),
-      config: this.config,
-      getEncryptedStore: () => this.encryptedStore,
-      getCompiledSkills: () => this.compiledSkills,
-      getSdftEpochManager: () => this.cloudCascade.getSdftEpochManager(),
-      getEngine: () => this.engine,
-      getGameWatch: () => this.gameWatch,
-      getOsEventBus: () => this.osEventBus,
-      getPlatformAdapter: () => this.platformAdapter,
-      getResourceGovernor: () => this.resourceGovernor,
-      getTraces: () => this.traces,
-      getMemoryDreamer: () => this.memoryDreamer,
-      getCalmFabric: () => this.calmFabric,
-      getMemoryStore: () => this.memoryStore,
-      getScratchDir: () => this.transient?.scratch ?? null,
-      getSystemPrompt: () => this.brain?.instructions() ?? "",
-      isLocked: () => this.isLocked() || this.screenLocked,
-      isConversationActive: () =>
-        this.characterState.state === "thinking" ||
-        this.characterState.state === "working" ||
-        this.characterState.state === "speaking" ||
-        this.characterState.state === "listening",
-      probeOvernightWindow: this.options.sdftOvernightProbe,
-      trainerExec: this.options.sdftTrainerExec,
-      candidateEvaluator: this.options.sdftCandidateEvaluator,
-      yieldManagedLlamaServer: async () => {
-        await this.cloudCascade.getManagedLlamaServer()?.stop();
-      },
-    });
+    this.pluginLifecycle = handlers.pluginLifecycle;
+    this.agencyMission = handlers.agencyMission;
+    this.cloudCascade = handlers.cloudCascade;
+    this.syncConnectors = handlers.syncConnectors;
+    this.companion = handlers.companion;
+    this.chatHold = handlers.chatHold;
+    this.watchSupervisor = handlers.watchSupervisor;
+    this.voiceAudio = handlers.voiceAudio;
+    this.v5Handlers = handlers.v5Handlers;
+    this.configRecovery = handlers.configRecovery;
+    this.ambientContinuity = handlers.ambientContinuity;
+    this.buildWatch = handlers.buildWatch;
+    this.theseTwo = handlers.theseTwo;
+    this.evolutionSdft = handlers.evolutionSdft;
   }
 
   getDataDir(): string {
@@ -1610,67 +1272,21 @@ export class AstraDaemon {
     const localPrincipal = this.options.principal?.trim() || resolveLocalIpcPrincipal();
     await this.ensureIpcServerStarted(localPrincipal);
   }
-  /** A call held for her start is dropped if its caller disconnected while it waited. */
-  private refuseIfCallerLeft(method: string, ctx: DaemonRpcContext | undefined): void {
-    if (ctx?.signal?.aborted) {
-      throw new Error(
-        `The caller of "${method}" left before her start finished, so it did not run.`,
-      );
-    }
-  }
   private async ensureIpcServerStarted(localPrincipal: string): Promise<void> {
     if (this.ipcServer) return;
-    const rawHandlers = this.buildCoreRpcHandlers();
-    const handlers: Record<string, DaemonRpcHandler> = {};
-    for (const [method, fn] of Object.entries(rawHandlers)) {
-      handlers[method] = START_GATE_EXEMPT_METHODS.has(method)
-        ? fn
-        : async (params, ctx) => {
-            if (!this.encryptedStore && this.lockedError) {
-              throw new Error(
-                `Astra Navi data is locked (${this.lockedError.reason}). Unlock via auth.unlockWithPassphrase before calling "${method}".`,
-              );
-            }
-            await this.startGate.pass(method);
-            this.refuseIfCallerLeft(method, ctx);
-            return await fn(params, ctx);
-          };
-    }
-    const server = new DaemonIpcServer({
-      socketPath: this.options.socketPath ?? resolveDaemonSocketPath(this.dataPath),
-      dataDir: this.dataPath,
-      ...(this.options.tokenFile ? { tokenFile: this.options.tokenFile } : {}),
-      principal: localPrincipal,
-      handlers,
-      fallbackHandler: (method) => {
-        if (!this.encryptedStore && this.lockedError) {
-          return () => {
-            throw new Error(
-              `Astra Navi data is locked (${this.lockedError?.reason ?? "locked"}). Unlock via auth.unlockWithPassphrase before calling "${method}".`,
-            );
-          };
-        }
-        const handler = this.getRegisteredRpcHandler(method);
-        if (!handler) return handler;
-        return async (params, ctx) => {
-          await this.startGate.pass(method);
-          this.refuseIfCallerLeft(method, ctx);
-          return await handler(params, ctx);
-        };
+    this.ipcServer = await startDaemonIpcServer({
+      dataPath: this.dataPath,
+      options: this.options,
+      localPrincipal,
+      startGate: this.startGate,
+      buildCoreRpcHandlers: () => this.buildCoreRpcHandlers(),
+      getRegisteredRpcHandler: (method) => this.getRegisteredRpcHandler(method),
+      getEncryptedStore: () => this.encryptedStore,
+      getLockedError: () => this.lockedError,
+      onUnlocked: async (unlockedStore) => {
+        await this.finishBootWithUnlockedStore(unlockedStore);
       },
-      enableBinaryAudioPlane: true,
-      authUnlockController: createDaemonAuthUnlockController({
-        dataDir: this.dataPath,
-        isUnlocked: () => this.encryptedStore !== null,
-        getLockedError: () => this.lockedError,
-        secretBackend: this.options.secretBackend,
-        onUnlocked: async (unlockedStore) => {
-          await this.finishBootWithUnlockedStore(unlockedStore);
-        },
-      }),
     });
-    await server.start();
-    this.ipcServer = server;
   }
   private async finishBootWithUnlockedStore(unlockedStore: EncryptedStore): Promise<void> {
     this.lockedError = null;
@@ -1925,52 +1541,7 @@ export class AstraDaemon {
     if (this.ecosystemHandle) {
       return this.ecosystemHandle.getListenersStatus();
     }
-    const lc = this.config.value.listeners;
-    return {
-      localApi: {
-        enabled: lc.localApi.enabled,
-        running: false,
-        host: lc.localApi.host,
-        port: lc.localApi.port,
-        baseUrl: null,
-        error: null,
-      },
-      mcpServer: {
-        enabled: lc.mcpServer.enabled,
-        running: false,
-        host: lc.mcpServer.host,
-        port: lc.mcpServer.port,
-        baseUrl: null,
-        error: null,
-      },
-      a2a: {
-        enabled: lc.a2a.enabled,
-        running: false,
-        host: lc.a2a.host,
-        port: lc.a2a.port,
-        baseUrl: null,
-        lanOptIn: lc.a2a.lanOptIn,
-        error: null,
-      },
-      wyoming: {
-        enabled: lc.wyoming.enabled,
-        running: false,
-        host: lc.wyoming.host,
-        port: lc.wyoming.port,
-        baseUrl: null,
-        lanOptIn: lc.wyoming.lanOptIn,
-        error: null,
-      },
-      sync: {
-        enabled: lc.sync.enabled,
-        running: false,
-        host: lc.sync.host,
-        port: lc.sync.port,
-        baseUrl: null,
-        lanOptIn: lc.sync.lanOptIn,
-        error: null,
-      },
-    };
+    return buildDefaultListenersStatus(this.config.value);
   }
   resetStoreHandle(): void {
     this.episodicGraph = null;
@@ -2659,246 +2230,90 @@ export class AstraDaemon {
     });
     memory.setExclusionPolicy(exclusionPolicy);
 
-    this.osEventBus = new OsContextEventBus({
-      adapter: this.platformAdapter ?? undefined,
-      exclusionPolicy,
-      isPhoneOnLan: () => (this.reach?.station?.devices().length ?? 0) > 0,
-      inGame: () => this.gameWatch?.current()?.game ?? null,
-      inGameKnown: () => this.gameWatch?.answered() ?? false,
-      ...(this.options.skipBackgroundTimers
-        ? { desktopIdleFn: () => Promise.resolve({ idleMs: 0, signal: "none" as const }) }
-        : {}),
-    });
-    const callProbe = this.platformAdapter?.nativeSubstrate
-      ? createNativeSubstrateCallProbe(this.platformAdapter.nativeSubstrate)
-      : process.platform === "linux"
-        ? new LinuxPactlCallProbe()
-        : undefined;
-    this.callHushingMonitor = new CallHushingMonitor({
-      ...(callProbe ? { probe: callProbe } : {}),
-      onSignal: (signal) => {
-        this.osEventBus?.updateCallHushing(signal);
-        this.ipcServer?.broadcastEvent(NATIVE_VOICE_IPC_CHANNELS.callHushingSignal, signal);
-      },
-    });
-    this.interruptionTelemetry = this.encryptedStore
-      ? new InterruptionTelemetryStore({ encryptedStore: this.encryptedStore })
-      : null;
-    this.attentionArbiter = createTelemetryAttentionArbiter(() => this.interruptionTelemetry);
-    this.heldForLater = await openHeldForLater({
+    const osBoot = await bootOsEventBusAndRouter({
       dataPath: this.dataPath,
-      encryptedStore,
-      arbiter: this.attentionArbiter,
+      options: this.options,
       config: this.config,
-    });
-    this.attentionArbiter.attachOsEventBus(this.osEventBus);
-    this.lastFocusCompanyActive = false;
-    this.osEventBusFocusUnsub = this.osEventBus.subscribe((change) => {
-      const state = deriveAttentionState(
-        this.osEventBus?.toAttentionSignals() ?? signalsFromOsContext(change.snapshot),
-      );
-      const deepFocus = state === "deep_focus";
-      if (deepFocus !== this.lastFocusCompanyActive) {
-        this.lastFocusCompanyActive = deepFocus;
-        this.uiBridge.onFocusCompanyMode?.(deepFocus);
-        this.ipcServer?.broadcastEvent("stage:focus-company", { active: deepFocus });
-      }
-      if (change.snapshot.screenLocked !== change.previous?.screenLocked) {
-        this.setP6Locked(change.snapshot.screenLocked || this.isLocked());
-      }
-      void this.ambientContinuity.onAttentionTransition(state).catch(() => undefined);
-      if (change.snapshot.screenLocked && !change.previous?.screenLocked && this.handoffContinuity) {
-        const pinned = this.board?.pinnedView() ?? null;
-        this.handoffContinuity.onPcLocked({
-          title: pinned ? `Continue: ${pinned.title}` : "Continue with Astra",
-          summary: pinned ? `Pinned mission: ${pinned.title}` : "Desktop session locked.",
-          pinnedMission: pinned,
-          allowMinimalPinnedMissionOnly: pinned !== null,
-        });
-      }
-    });
-    this.episodicOsBusUnsub = this.episodicGraph.attachOsEventBus(this.osEventBus, {
-      enabled: () => this.config.value.passiveEpisodes === true,
+      uiBridge: this.uiBridge,
+      environment: this.environment,
+      encryptedStore,
       exclusionPolicy,
-    });
-
-    this.modelRouter = new ModelRouter({
+      platformAdapter: this.platformAdapter,
+      episodicGraph: this.episodicGraph,
       dataRoutingPolicy: this.dataRoutingPolicy,
-      exclusionPolicy,
       offlineCoordinator: this.offlineCoordinator,
-      cascadeConfig: {
-        enabled: this.config.value.routing.cascadeEnabled || this.config.value.tier10.modelCascade,
-        confidenceThreshold: 0.72,
-        escalateOnMultiStep: true,
-        escalateOnHighImpact: true,
-        escalateOnClaimFlag: true,
-      },
-      userAddress: () => this.config.value.character.userAddress,
-      home: this.environment.home,
-      userName: this.environment.userName,
-      fetchImpl: this.options.fetchImpl,
       modelCallGate: this.modelCallGate,
+      ambientContinuity: this.ambientContinuity,
+      turnHooks: this.turnHooks,
+      characterState: this.characterState,
+      moodChannel: this.moodChannel,
+      getReach: () => this.reach,
+      getGameWatch: () => this.gameWatch,
+      getIpcServer: () => this.ipcServer,
+      getBoard: () => this.board,
+      getHandoffContinuity: () => this.handoffContinuity,
+      isLocked: () => this.isLocked(),
+      setP6Locked: (locked) => this.setP6Locked(locked),
+      clearOffMachineSessionConsent: () => this.clearOffMachineSessionConsent(),
+      getLastFocusCompanyActive: () => this.lastFocusCompanyActive,
+      setLastFocusCompanyActive: (active) => {
+        this.lastFocusCompanyActive = active;
+      },
+      disconnectPreviousCharacterState: () => {
+        this.disconnectCharacterState?.();
+      },
     });
-    // A task bound away from a model, and back, is asked about again: consent is for the
-    // route the user saw when giving it.
-    this.modelRouter.onBindingsChanged(() => this.clearOffMachineSessionConsent());
+    this.osEventBus = osBoot.osEventBus;
+    this.callHushingMonitor = osBoot.callHushingMonitor;
+    this.interruptionTelemetry = osBoot.interruptionTelemetry;
+    this.attentionArbiter = osBoot.attentionArbiter;
+    this.heldForLater = osBoot.heldForLater;
+    this.osEventBusFocusUnsub = osBoot.osEventBusFocusUnsub;
+    this.episodicOsBusUnsub = osBoot.episodicOsBusUnsub;
+    this.modelRouter = osBoot.modelRouter;
+    this.disconnectCharacterState = osBoot.disconnectCharacterState;
 
     const gameOnCard = (): Promise<string | null> =>
       this.platformAdapter
         ? this.platformAdapter.gameDetector.activeFullscreenGame()
         : cardGameOnCard();
 
-    this.turnHooks.register(
-      createOutcomeHonestyHook({
-        characterStateMachine: this.characterState,
-        moodChannel: this.moodChannel,
-      }),
-    );
-    this.disconnectCharacterState?.();
-    this.disconnectCharacterState = this.moodChannel.connectCharacterStateMachine(
-      this.characterState,
-    );
-
-    let cachedHardwareProfile: HardwareProfile | null = null;
-    let cachedTotalVramBytes: number | null = null;
-    const hwProfilePath = hardwareProfileFile({ cacheDir: this.options.cacheDirOverride });
-    try {
-      const hwRaw = JSON.parse(await readFile(hwProfilePath, "utf8")) as {
-        profile?: Partial<HardwareProfile>;
-        totalVramBytes?: unknown;
-      };
-      const candidate =
-        hwRaw.profile && typeof hwRaw.profile === "object"
-          ? hwRaw.profile
-          : (hwRaw as Partial<HardwareProfile>);
-      const vram = candidate.totalVramBytes ?? hwRaw.totalVramBytes;
-      if (typeof vram === "number" && Number.isFinite(vram) && vram > 0) {
-        cachedTotalVramBytes = vram;
-      }
-      if (
-        typeof candidate.totalVramBytes === "number" &&
-        typeof candidate.systemRamBytes === "number" &&
-        typeof candidate.cpuThreads === "number"
-      ) {
-        cachedHardwareProfile = {
-          gpuName: typeof candidate.gpuName === "string" ? candidate.gpuName : null,
-          totalVramBytes: candidate.totalVramBytes,
-          freeVramBytes:
-            typeof candidate.freeVramBytes === "number"
-              ? candidate.freeVramBytes
-              : candidate.totalVramBytes,
-          systemRamBytes: candidate.systemRamBytes,
-          cpuThreads: candidate.cpuThreads,
-          activeGameOrRender: candidate.activeGameOrRender === true,
-          ...(candidate.unifiedMemory !== undefined
-            ? { unifiedMemory: candidate.unifiedMemory }
-            : {}),
-          ...(candidate.platform !== undefined ? { platform: candidate.platform } : {}),
-          ...(candidate.gpuVendor !== undefined ? { gpuVendor: candidate.gpuVendor } : {}),
-          ...(candidate.vulkanFlashAttentionSupported !== undefined
-            ? { vulkanFlashAttentionSupported: candidate.vulkanFlashAttentionSupported }
-            : {}),
-        };
-      }
-    } catch {
-      // Optional hardware profile cache.
-    }
-
-    this.resourceGovernor = new ResourceGovernor({
-      hardwareProfile: cachedHardwareProfile,
-      vramBudgetProfile: () => this.config.value.hardware.vramBudgetProfile,
-      cpuRamCapMb: () => this.config.value.hardware.cpuRamCapMb,
-      freeVramBytes: () => this.engine?.freeVramBytes() ?? Promise.resolve(null),
-      autoStartIdleScheduler: !this.options.skipBackgroundTimers,
-    });
-    this.v5Handlers.reachyMini.syncRuntimeHooks();
-    if (cachedHardwareProfile === null && !this.options.skipBackgroundTimers) {
-      // Auto-hydrate real GPU VRAM & system RAM profile in the background so Control Center
-      // shows the detected VRAM tier immediately rather than 0.0 GiB before first brain turn.
-      const hydrate = benchmarkFirstLaunchHardware(hwProfilePath)
-        .then((res) => {
-          this.resourceGovernor?.setHardwareProfile(res.profile);
-          this.ipcServer?.broadcastEvent("presence:changed", {});
-        })
-        .catch(() => undefined)
-        .finally(() => {
-          if (this.hardwareHydrationPromise === hydrate) {
-            this.hardwareHydrationPromise = null;
-          }
-        });
-      this.hardwareHydrationPromise = hydrate;
-    }
-
-    this.cloudProfileCard = new CloudProfileCardStore(join(this.dataPath, "cloud-profile-card.json"), {
+    const hwBoot = await bootHardwareAndEngine({
+      dataPath: this.dataPath,
+      options: this.options,
+      config: this.config,
+      uiBridge: this.uiBridge,
+      environment: this.environment,
       encryptedStore,
-      exclusionPolicy,
-      dataRoutingPolicy: this.dataRoutingPolicy,
-      home: this.environment.home,
-      userName: this.environment.userName,
-    });
-    await this.cloudProfileCard.load();
-    this.lessons = new LessonsStore(join(this.dataPath, "lessons.json"), { encryptedStore, outcomeDeps: this.lessonChecks() });
-    await this.lessons.load();
-
-    this.communityKeyStore = new CommunityPublisherKeyStore({
-      encryptedStore,
-      isLocked: () => !this.encryptedStore || !this.encryptedStore.getKeyStatus().available,
-    });
-    if (encryptedStore && encryptedStore.getKeyStatus().available) {
-      await this.communityKeyStore.load();
-    }
-
-    this.modelRouter.setResourceGovernor(this.resourceGovernor);
-    this.modelRouter.setCloudProfileCard(this.cloudProfileCard);
-    this.modelRouter.setCostAudit(
-      () => this.safetyHandle?.costAudit ?? this.brain?.getSafetyServices().costAudit ?? null,
-    );
-
-    this.engine = new LocalEngine({
-      modelsDir: modelsDir(this.dataPath),
-      choice:
-        process.env["ASTRA_NAVI_BRAIN"] ??
-        process.env["AI_CHAN_BRAIN"] ??
-        this.config.value.brain,
-      contextSize: this.config.value.contextSize,
-      idleUnloadMs: this.config.value.idleUnloadMinutes * 60_000,
-      // Both read here, after her settings are loaded: nothing can read them sooner, as
-      // they are sealed. (The app once passed these in from a store it had not loaded.)
-      lean: this.config.value.leanMemory,
-      gameOnCard: this.config.value.yieldToGames ? gameOnCard : undefined,
-      hardwareProfile: () =>
-        benchmarkFirstLaunchHardware(hwProfilePath).then((res) => {
-          this.resourceGovernor?.setHardwareProfile(res.profile);
-          return res.profile;
-        }),
-      resourceGovernor: this.resourceGovernor,
-      vramBudgetProfile: this.config.value.hardware.vramBudgetProfile,
-      customBrains: () => this.config.value.customBrain.models,
-      inference: this.config.value.inference,
-      modelRouter: this.modelRouter,
-      isSessionTainted: () => {
-        const t = this.brain?.getContextTaintState();
-        return Boolean(t?.readOutsideText || t?.visualTaint);
-      },
-      modelCallGate: this.modelCallGate,
       exclusionPolicy,
       dataRoutingPolicy: this.dataRoutingPolicy,
       offlineCoordinator: this.offlineCoordinator,
+      modelRouter: this.modelRouter,
+      modelCallGate: this.modelCallGate,
       turnHooks: this.turnHooks,
-      providerConfigs: () => this.config.value.providers,
-      home: this.environment.home,
-      userName: this.environment.userName,
-      fetchImpl: this.options.fetchImpl,
-      onStatus: (status) => this.uiBridge.onEngineStatus?.(status),
-      onDownloadUpdate: (dl) => this.uiBridge.onDownloadUpdate?.(dl),
+      lessonChecks: this.lessonChecks(),
+      v5Handlers: this.v5Handlers,
+      gameOnCard,
+      getEngine: () => this.engine,
+      getResourceGovernor: () => this.resourceGovernor,
+      getEncryptedStore: () => this.encryptedStore,
+      getBrain: () => this.brain,
+      getCostAudit: () =>
+        this.safetyHandle?.costAudit ?? this.brain?.getSafetyServices().costAudit ?? null,
+      getIpcServer: () => this.ipcServer,
+      getHardwareHydrationPromise: () => this.hardwareHydrationPromise,
+      setHardwareHydrationPromise: (p) => {
+        this.hardwareHydrationPromise = p;
+      },
     });
-
-    this.customBrainManager = new CustomBrainModelManager({
-      modelsDir: modelsDir(this.dataPath),
-      config: createConfigStoreCustomBrainAdapter(this.config),
-      resourceGovernor: this.resourceGovernor,
-      fetchImpl: this.options.fetchImpl,
-    });
+    const { cachedTotalVramBytes } = hwBoot;
+    this.resourceGovernor = hwBoot.resourceGovernor;
+    this.v5Handlers.reachyMini.syncRuntimeHooks();
+    this.cloudProfileCard = hwBoot.cloudProfileCard;
+    this.lessons = hwBoot.lessons;
+    this.communityKeyStore = hwBoot.communityKeyStore;
+    this.engine = hwBoot.engine;
+    this.customBrainManager = hwBoot.customBrainManager;
 
     this.registerProvidersFromConfig(this.config.value);
     for (const [taskId, binding] of Object.entries(this.config.value.routing.bindings)) {
@@ -2909,106 +2324,41 @@ export class AstraDaemon {
     this.startShipServices(this.environment.workspace);
 
     const thinker = this.engine;
-    this.routines = new RoutineWatch(routinesFile(this.dataPath), { encryptedStore });
-    await this.routines.load();
-    this.companionState = new CompanionStateStore(join(this.dataPath, "companion-state.json"), {
-      encryptedStore,
-    });
-    await this.companionState.load();
-    this.openLoops = new OpenLoopTracker(join(this.dataPath, "open-loops.json"), {
-      encryptedStore,
-      exclusionPolicy,
-    });
-    await this.openLoops.load();
-    const ritualCfg = this.config.value.dailyRituals;
-    this.dailyRituals = new DailyRitualsManager(join(this.dataPath, "daily-rituals.json"), {
+    const memBoot = await bootCompanionMemoryStores({
+      dataPath: this.dataPath,
+      config: this.config,
+      environment: this.environment,
+      store,
+      memory,
+      episodicGraph: this.episodicGraph,
       encryptedStore,
       exclusionPolicy,
-      deckLogFile: deckLogFile(this.environment.workspace),
-      firstMetAt: () => this.config.value.firstMetAt ?? new Date().toISOString(),
-      userAddress: () => this.config.value.character.userAddress,
-      openLoops: this.openLoops,
-      config: {
-        morningHelloEnabled: ritualCfg.morningHelloEnabled,
-        eodWrapUpEnabled: ritualCfg.eodWrapUpEnabled,
-        milestoneCallbacksEnabled: ritualCfg.milestoneCallbacksEnabled,
-        gameLullBanterEnabled: ritualCfg.gameLullBanterEnabled,
-        morningWindow: {
-          startHour: ritualCfg.morningStartHour,
-          endHour: ritualCfg.morningEndHour,
-        },
-        eodWindow: {
-          startHour: ritualCfg.eodStartHour,
-          endHour: ritualCfg.eodEndHour,
-        },
+      resourceGovernor: this.resourceGovernor,
+      thinker,
+      turnHooks: this.turnHooks,
+      evolutionSdft: this.evolutionSdft,
+      syncConnectors: this.syncConnectors,
+      v5Handlers: this.v5Handlers,
+      onLearned: (learned) => void this.noticeRoutines(learned),
+      onArchiveLoadError: () => {
+        this.episodicGraph = null;
+        this.memoryStore = null;
+        store.close();
+        this.store = null;
+        this.encryptedStore = null;
       },
     });
-    await this.dailyRituals.load();
-    const storiesFile = join(this.dataPath, "stories.json");
-    const storiesStore = new StoriesStore(storiesFile, { encryptedStore, exclusionPolicy });
-    this.stories = { store: storiesStore, offers: new StoryOffers() };
-    await storiesStore.load();
-    // The recall model is fetched only once the user allows it; until then notes are found
-    // by their words, and a copy already on disk is still used.
-    const embedder = new LocalEmbedder(join(modelsDir(this.dataPath), "speech"), {
-      mayDownload: () => this.config.value.helperModels.recall,
-      resourceGovernor: this.resourceGovernor,
-    });
-    this.embedder = embedder;
-    this.recall = new Recall(memory, embedder, store, {
-      episodeProvider: () => this.episodicGraph?.listActive(48, { includeLocalOnly: false }) ?? [],
-    });
-    const semanticCache = new SemanticCommandCache({ embedder });
-    this.turnHooks.register(
-      createSemanticCacheHook(semanticCache, () => !this.config.value.handsOff),
-    );
-    this.turnHooks.register(this.evolutionSdft.createSkillTurnHook());
-    this.learner = new Learner({
-      memory,
-      recall: this.recall,
-      episodic: this.episodicGraph,
-      ask: (instructions, text, signal) =>
-        thinker.effectiveLocality?.().leavesMachine
-          ? Promise.resolve(null)
-          : thinker.sideQuestion(instructions, text, signal),
-      journalFile: journalFile(this.dataPath),
-      encryptedStore,
-      quietMs: quietTimeFor(this.config.value.idleUnloadMinutes * 60_000),
-      userAddress: () => this.config.value.character.userAddress,
-      onLearned: (learned) => void this.noticeRoutines(learned),
-    });
-    await this.learner.load();
-    this.archive = new ConversationArchive(
-      archiveFile(this.dataPath),
-      this.recall.embedder,
-      undefined,
-      store,
-      { encryptedStore },
-    );
-    try {
-      await this.archive.load();
-    } catch (error) {
-      this.episodicGraph = null;
-      this.memoryStore = null;
-      store.close();
-      this.store = null;
-      this.encryptedStore = null;
-      throw error;
-    }
-    this.memoryDreamer = new MemoryDreamer({
-      memory,
-      db: store,
-      episodic: this.episodicGraph,
-      recall: this.recall,
-      archive: this.archive,
-      sleepTimeDistiller: this.evolutionSdft.createLocalSleepTimeDistiller(),
-      openLoops: () => this.openLoops,
-      memoryOs: () => this.syncConnectors.getMemoryOsIfUnlocked(),
-      dreaming3: () => this.v5Handlers.dreaming3Pcc.getDreaming3Manager(),
-      immutableEvaluatorGate: () => this.v5Handlers.dreaming3Pcc.getImmutableEvaluatorGate(),
-    });
-    this.actions = new ActionLog(actionsFile(this.dataPath), undefined, store);
-    await this.actions.load();
+    this.routines = memBoot.routines;
+    this.companionState = memBoot.companionState;
+    this.openLoops = memBoot.openLoops;
+    this.dailyRituals = memBoot.dailyRituals;
+    this.stories = memBoot.stories;
+    this.embedder = memBoot.embedder;
+    this.recall = memBoot.recall;
+    this.learner = memBoot.learner;
+    this.archive = memBoot.archive;
+    this.memoryDreamer = memBoot.memoryDreamer;
+    this.actions = memBoot.actions;
     const companionReach = await initializeCompanionAndReach({
       dataPath: this.dataPath,
       bundledRoot: this.bundledRoot,
@@ -3169,324 +2519,68 @@ export class AstraDaemon {
 
     const localPrincipal = this.options.principal?.trim() || resolveLocalIpcPrincipal();
 
-    this.brain = new Brain({
-      config: this.config,
-      memory,
-      recall: this.recall,
-      ...(this.connectorManager ? { connectors: this.connectorManager } : {}),
-      ...(this.skillLoader ? { skillLoader: this.skillLoader } : {}),
-      learner: this.learner,
-      archive: this.archive,
-      ...(this.episodicGraph ? { episodic: this.episodicGraph } : {}),
-      ...(this.companionState ? { companionState: this.companionState } : {}),
-      ...(this.openLoops ? { openLoops: this.openLoops } : {}),
-      weatherAllowedPlaces: () => this.getWeatherAllowedPlaces(),
-      turnBudgets: this.options.turnBudgets,
-      continueInBackground: this.agencyMission.continueInBackground,
-      actions: this.actions,
-      principal: localPrincipal,
-      privateDirs: this.herPrivateDirs(),
-      pluginRegistry: this.pluginLifecycle.getPluginRegistry() ?? undefined,
-      pluginExecutors: this.pluginLifecycle.getPluginExecutors(),
-      sequenceGuard: this.sequenceGuard,
-      pluginAction: (toolName) => this.pluginActionTraitsFor(toolName),
-      desktop: {
-        sight: this.sight,
-        hands: this.reach.hands,
-        adapter: this.platformAdapter ?? undefined,
-        antiCheatGuard: this.antiCheatGuard ?? undefined,
-        exclusionPolicy,
-        ownApps: [this.appName],
-        scriptDir: join(scratch, "scripts"),
-        ...(this.semanticBridgeStack.pipeWire ? { pipeWire: this.semanticBridgeStack.pipeWire } : {}),
-        ...(this.semanticBridgeStack.editorLsp ? { editorLsp: this.semanticBridgeStack.editorLsp } : {}),
-        ...(this.semanticBridgeStack.browserDom ? { browserDom: this.semanticBridgeStack.browserDom } : {}),
-        ...(this.semanticBridgeStack.kwinTopology
-          ? { kwinTopology: this.semanticBridgeStack.kwinTopology }
-          : {}),
-        ...(this.mcpSemanticBridge ? { mcpBridge: this.mcpSemanticBridge } : {}),
-        ...this.reach.desktopExtras,
-      },
-      isPointerTakenOver: () => this.takeover.takenOver,
-      hands: this.reach.handsServices
-        ? {
-            ...this.reach.handsServices,
-            ...(this.mcpSemanticBridge ? { mcpBridge: this.mcpSemanticBridge } : {}),
-          }
-        : undefined,
-      directHands: {
-        ide: {
-          ...(this.ideBridgeServer ? { ideBridge: this.ideBridgeServer } : {}),
-          ...(this.semanticBridgeStack.editorLsp
-            ? { editorLsp: this.semanticBridgeStack.editorLsp }
-            : {}),
-          workspace: this.environment.workspace,
-          exclusionPolicy,
-        },
-        browser: {
-          ...(this.semanticBridgeStack.browserDom
-            ? { browserDom: this.semanticBridgeStack.browserDom }
-            : {}),
-          hands: this.reach.hands,
-          adapter: this.platformAdapter ?? undefined,
-          antiCheatGuard: this.antiCheatGuard ?? undefined,
-          exclusionPolicy,
-          ownApps: [this.appName],
-          scriptDir: join(scratch, "scripts"),
-        },
-        lecture: {
-          transientDirs: this.transient,
-          baseDir: this.environment.workspace,
-          dataDir: this.dataPath,
-          transcribe: ({ pcm16kMono }) => {
-            if (!this.reach) throw new Error("Local audio transcriber is not initialized.");
-            return this.reach.transcribeAudio(pcm16kMono);
-          },
-        },
-      },
-      phone: hasPhoneLink,
-      cameraTransport: createStationCameraTransport({
-        getStation: () => this.reach?.station ?? null,
-        getSight: () => this.sight,
-        getPolicy: () => ({
-          workspace: this.environment?.workspace ?? process.cwd(),
-          home: this.environment?.home,
-          handsOff: this.config.value.handsOff,
-          sight: this.sight ?? undefined,
-          sequenceGuard: this.sequenceGuard,
-        }),
-        ...(this.options.phoneRunner ? { phoneRunner: this.options.phoneRunner } : {}),
-      }),
-      fleet: this.fleet,
-      mcp: this.mcpHub,
-      screen: this.reach.screen,
-      notices: () =>
-        this.options.brainOverrides?.notices
-          ? this.options.brainOverrides.notices()
-          : this.config.value.notices.read
-            ? this.noticeWatch
-            : null,
+    this.brain = createDaemonBrain({
+      daemon: this,
+      dataPath: this.dataPath,
+      appName: this.appName,
+      scratch,
+      transient: this.transient,
+      localPrincipal,
+      hasPhoneLink,
+      options: this.options,
+      uiBridge: this.uiBridge,
       environment: this.environment,
-      engine: this.engine,
-      historyFile: historyFile(this.dataPath),
+      memory,
       encryptedStore,
-      compiledSkills: this.compiledSkills ?? undefined,
-      workflowRecorder: () => this.workflowRecorder ?? undefined,
-      workflowRunner: () => this.workflowRunner ?? undefined,
-      contextPulse: () => this.contextPulse ?? undefined,
-      marksForTurn: () => this.theseTwo.marksForTurn(), // 8A: that call only, history keeps a stub
-      marksAsHeld: () => this.theseTwo.marksAsHeld(), // when the re-check is slow (3 s)
-      semanticResolver: this.semanticResolver ?? undefined,
-      canPromptOffMachineConsent: this.uiBridge.supportsPermissionPrompts === true,
-      onOffMachineConsentGranted: (targetKey) => {
-        this.offMachineConsentedTargets.add(targetKey);
-      },
-      onOffMachineConsentCleared: () => {
-        this.offMachineConsentedTargets.clear();
-        this.handoffContinuity?.clearThread();
-      },
-      onRouteChanged: () => this.uiBridge.onRouteChanged?.(),
       exclusionPolicy,
-      dataRoutingPolicy: this.dataRoutingPolicy ?? undefined,
-      offlineCoordinator: this.offlineCoordinator ?? undefined,
-      onTrace: (trace) => {
-        const ttsMs = this.uiBridge.getTtsMsThisTurn?.() ?? 0;
-        const enriched: TurnTrace =
-          ttsMs > 0 && trace.ms.tts == null ? { ...trace, ms: { ...trace.ms, tts: ttsMs } } : trace;
-        this.uiBridge.setTraceForTurn?.(enriched);
-        this.traces.add(enriched);
-        if (enriched.away === true && !enriched.withheld) this.awayTraces.add(enriched);
-        if (this.config.value.keepTraces) {
-          this.traceFile.append(enriched);
-          this.trainingSink.record(enriched);
-        }
-        if (this.handoffContinuity) {
-          if (!this.handoffContinuity.isSessionBlocked().blocked && !enriched.withheld && !enriched.away) {
-            if (enriched.kind === "user" && enriched.said.trim()) {
-              this.handoffContinuity.recordThreadTurn({
-                role: "user",
-                source: "desktop",
-                from: this.config.value.character.userAddress.trim() || "Captain",
-                text: enriched.said,
-                at: enriched.at,
-              });
-            }
-            if (enriched.reply.trim()) {
-              this.handoffContinuity.recordThreadTurn({
-                role: "assistant",
-                source: "desktop",
-                from: this.config.value.character.displayName.trim() || "Astra",
-                text: enriched.reply,
-                at: enriched.at,
-              });
-            }
-          }
-        }
-      },
-      emit: (ev) => this.emitBrainEvent(ev),
-      presence: daemonWorkPresence(this.uiBridge, () => this.ipcServer, this.config),
-      lessons: {
-        practice: () => this.getPracticeRuns(),
-        lessons: () => this.getLessons(),
-      },
-      ship:
-        this.reminders && this.missions
-          ? {
-              reminders: this.reminders,
-              missions: this.missions,
-              board: this.board ?? undefined,
-              deckLogFile: deckLogFile(this.environment.workspace),
-              research: this.research,
-              timers: this.fastVoiceTimers ?? undefined,
-              selfCheck: () =>
-                this.uiBridge.onRunSelfCheck
-                  ? this.uiBridge.onRunSelfCheck()
-                  : Promise.resolve({ lines: [], storage: [], freeBytes: null }),
-              orders: this.orders ?? undefined,
-              games: this.gameWatch ?? undefined,
-              buildWatch: this.watchSupervisor.services(),
-              agenda: this.options.brainOverrides?.shipAgenda
-                ? this.options.brainOverrides.shipAgenda().agenda
-                : (this.agenda ?? undefined),
-            }
-          : undefined,
-      web: {
-        search: webSearch,
-        read: webRead,
-      },
+      mcpSemanticBridge: this.mcpSemanticBridge,
+      agencyMission: this.agencyMission,
+      pluginLifecycle: this.pluginLifecycle,
+      watchSupervisor: this.watchSupervisor,
+      theseTwo: this.theseTwo,
+      offMachineConsentedTargets: this.offMachineConsentedTargets,
+      traceFile: this.traceFile,
+      trainingSink: this.trainingSink,
+      herPrivateDirs: () => this.herPrivateDirs(),
+      emitBrainEvent: (ev) => this.emitBrainEvent(ev),
+      webSearch,
+      webRead,
     });
     this.v5Handlers.reachyMini.syncRuntimeHooks();
 
-    const initialVaultRag = this.syncVaultRagFromConfig();
-    // A peer only listed in the Workbench, never paired, is no reason to make an identity: with
-    // none there is no pin, and nothing to sync with it.
-    // An older version's plain identity counts only when it is hers (`sealedSince.ts`); any
-    // other is named, and left where it is.
-    const plainSyncIdentity = join(this.dataPath, "sync-identity.json");
-    const plainSyncIdentityIsHers = plainFileIsHers(encryptedStore, plainSyncIdentity);
-    if (!plainSyncIdentityIsHers && existsSync(plainSyncIdentity)) {
-      notePlainCopyLeft(encryptedStore, plainSyncIdentity);
-    }
-    const shouldAutoInitSync =
-      this.config.value.listeners.sync.enabled ||
-      existsSync(join(this.dataPath, "sync-identity.enc")) ||
-      plainSyncIdentityIsHers;
-    if (shouldAutoInitSync) {
-      this.ensureSyncSubsystem();
-    }
-
-    const localAdapter = this.modelRouter.getProvider("local-llama");
-    if (localAdapter) {
-      this.hybridPipeline = new HybridPipeline({
-        localAdapter,
-        resolveCloudTarget: (taskId) => this.hybridCloudTarget(taskId),
-        dataRoutingPolicy: this.dataRoutingPolicy,
-        exclusionPolicy,
-        offlineCoordinator: this.offlineCoordinator,
-        ...(initialVaultRag
-          ? {
-              vaultRag: initialVaultRag,
-              vaultRoots: this.config.value.wave2.vaultRoots,
-            }
-          : {}),
-        recall: this.recall,
-        readLocalScreen: async () => {
-          if (!this.config.value.sight.withoutAsking || !this.sight) return null;
-          const text = await this.sight.readFrontWindow();
-          return text ? { text } : null;
-        },
-        home: this.environment.home,
-        userName: this.environment.userName,
-      });
-    }
-
-    await this.uiBridge.onReady?.();
-
-    // Auto-wire M2–M6 subsystems unless explicitly registered by a caller/test beforehand.
-    if (!this.subsystems.has("memory")) {
-      registerMemorySubsystem(this, {
-        exclusionPolicy,
-        encryptedStore: this.encryptedStore ?? undefined,
-        ...(this.connectorManager ? { connectorManager: this.connectorManager } : {}),
-        // No fixed Vault index: memory.search then uses Recall's, which follows the approved
-        // folders as they change. A fixed one kept searching folders revoked since boot.
-        syncBridge: () => this.ensureSyncSubsystem().bridge,
-      });
-    }
-    if (!this.subsystems.has("safety")) {
-      this.safetyHandle = registerSafetySubsystem(this);
-    }
-    if (!this.subsystems.has("workspace-workflow")) {
-      registerWorkspaceWorkflowSubsystem(this, {
-        modelCallGate: this.modelCallGate,
-        isSessionLocalOnly: () => this.engine?.isSessionLocalOnly() === true,
-      });
-    }
-    if (!this.subsystems.has("continuity-ux")) {
-      this.spatialBinder = new SpatialContextBinder({
-        adapter: this.platformAdapter ?? undefined,
-        exclusionPolicy: () => this.memoryStore?.getExclusionPolicy() ?? null,
-      });
-      this.guidedCoach = new GuidedCoach({
-        spatialBinder: this.spatialBinder,
-        bindingRegistry: this.sharedAttention?.getUnifiedBindingRegistry(),
-        antiCheatGuard: this.antiCheatGuard,
-        exclusionPolicy: () => this.memoryStore?.getExclusionPolicy() ?? null,
-        platformAdapter: this.platformAdapter ?? undefined,
-        semanticResolver: new SemanticResolver(),
-        isHandsOff: () => this.config.value.handsOff,
-        onHighlight: (payload) => {
-          this.uiBridge.onCoachStep?.(payload);
-          this.ipcServer?.broadcastEvent("coach:step", payload);
-        },
-      });
-      const continuityOsBus = this.osEventBus;
-      registerContinuityAndUxSubsystem(this, {
-        coach: this.guidedCoach,
-        spatialBinder: this.spatialBinder,
-        ...(this.continuity ? { continuity: this.continuity } : {}),
-        ...(this.handoffContinuity ? { handoffContinuity: this.handoffContinuity } : {}),
-        ...(this.attentionArbiter ? { attentionArbiter: this.attentionArbiter } : {}),
-        ...(continuityOsBus
-          ? {
-              getSignals: async () => {
-                await continuityOsBus.pollOnce();
-                return continuityOsBus.toAttentionSignals();
-              },
-            }
-          : {}),
-        ...(this.options.phoneRunner ? { phoneRunner: this.options.phoneRunner } : {}),
-      });
-    }
-    if (!this.subsystems.has("ecosystem")) {
-      this.ecosystemHandle = registerEcosystemSubsystem(this, {
-        pluginSandbox: this.pluginLifecycle.getPluginSandbox() ?? undefined,
-      });
-    }
-    const selfRepair = this.options.selfRepair;
-    if (selfRepair && selfRepair.enabled !== false && !this.subsystems.has("self-repair")) {
-      const caution = (message: string): void => this.emitBrainEvent({ type: "caution", message });
-      registerSelfRepairSubsystem(this, { ...selfRepair, voiceAudio: this.voiceAudio, caution });
-    }
-
-    // From here her voice may be asked for (a listener started below can ask at once).
-    this.voiceAudio.open();
-
-    // Start registered subsystems in order with error isolation.
-    const ctx = this.buildSubsystemContext();
-    for (const sub of this.subsystems.values()) {
-      if (!sub.hooks.start) {
-        sub.started = true;
-        continue;
-      }
-      try {
-        await sub.hooks.start(ctx);
-        sub.started = true;
-      } catch (error) {
-        sub.lastError = error instanceof Error ? error.message : String(error);
-        this.uiBridge.onError?.(`subsystem:${sub.name}`, error);
-      }
-    }
+    await bootHybridAndSubsystems({
+      daemon: this,
+      dataPath: this.dataPath,
+      options: this.options,
+      uiBridge: this.uiBridge,
+      environment: this.environment,
+      encryptedStore,
+      exclusionPolicy,
+      modelCallGate: this.modelCallGate,
+      pluginLifecycle: this.pluginLifecycle,
+      voiceAudio: this.voiceAudio,
+      subsystems: this.subsystems,
+      continuity: this.continuity,
+      syncVaultRagFromConfig: () => this.syncVaultRagFromConfig(),
+      hybridCloudTarget: (taskId) => this.hybridCloudTarget(taskId),
+      emitBrainEvent: (ev) => this.emitBrainEvent(ev),
+      buildSubsystemContext: () => this.buildSubsystemContext(),
+      setHybridPipeline: (pipeline) => {
+        this.hybridPipeline = pipeline;
+      },
+      setSafetyHandle: (handle) => {
+        this.safetyHandle = handle;
+      },
+      setEcosystemHandle: (handle) => {
+        this.ecosystemHandle = handle;
+      },
+      setSpatialBinder: (binder) => {
+        this.spatialBinder = binder;
+      },
+      setGuidedCoach: (coach) => {
+        this.guidedCoach = coach;
+      },
+    });
 
     // The socket opens last: a request over it can start a turn that leaves the machine, and
     // until the safety subsystem has started no cost audit is attached to record it. If the
