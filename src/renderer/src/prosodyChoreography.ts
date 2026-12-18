@@ -712,16 +712,11 @@ export class ProsodyChoreographyController {
       this.setSharedAttentionTarget(input.sharedAttention);
     }
 
-    // Causal AV-sync tracking: schedule visual presentation on the audio clock offset so
-    // causal residual skew stays strictly within `|Δ_AV| <= 30 ms` (`AV_SYNC_MAX_SKEW_MS`).
+    // Honest causal AV-sync tracking: pass the real visual timestamp directly into AvSyncClockTracker
+    // (never pre-clamping away catastrophic desync spikes!).
     if (input.audioClockMs !== undefined && Number.isFinite(input.audioClockMs)) {
       const rawVisualTs = finiteOr(input.visualTimestampMs, input.audioClockMs);
-      const priorOffsetMs = this.avSync.getTelemetry().driftCompensationOffsetMs;
-      const lockedTargetMs = input.audioClockMs + priorOffsetMs;
-      const boundedVisualTs =
-        lockedTargetMs +
-        clamp(rawVisualTs - lockedTargetMs, -(AV_SYNC_MAX_SKEW_MS - 0.25), AV_SYNC_MAX_SKEW_MS - 0.25);
-      this.avSync.recordFrame(input.audioClockMs, boundedVisualTs);
+      this.avSync.recordFrame(input.audioClockMs, rawVisualTs);
     }
 
     // Hard 1-frame Game-Mode / Hands-Off / Disabled fast-path -> 0-VRAM idle immediately!
@@ -841,20 +836,23 @@ export class ProsodyChoreographyController {
         seatedBlend: input.seatedBlend,
       });
       if (neuralPose.source !== "heuristic-zero-vram") {
-        // Still compute clearance report on our bounded prosody guide so zero clipping invariant is tracked.
-        const fallbackSafe = clampUpperBodyPoseForVrm1({}, {
+        // Enforce the exact same 3D FK wrist-to-torso anatomical clearance on BYO neural poses!
+        const clampedNeural = clampUpperBodyPoseForVrm1(neuralPose.smoothedEulerDegrees ?? {}, {
           seatedBlend: input.seatedBlend,
           rigSpec: this.rigSpec,
         });
+        if (clampedNeural.clearance.clipped) {
+          this.clippedFrames += 1;
+        }
         return {
           mode: "byo-neural-opt-in",
           speechAct,
           pointTarget,
           beatEnergy: Number(this.beatSpring.value.toFixed(3)),
           pitchNorm: Number(this.pitchSpring.value.toFixed(3)),
-          boneRotations: neuralPose.boneRotations,
-          eulerDegrees: fallbackSafe.eulerDegrees,
-          clearance: fallbackSafe.clearance,
+          boneRotations: clampedNeural.boneRotations,
+          eulerDegrees: clampedNeural.eulerDegrees,
+          clearance: clampedNeural.clearance,
           avSync: this.avSync.getTelemetry(),
           idleSettled: false,
           recommendedRenderHz: 60,

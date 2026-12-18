@@ -291,8 +291,8 @@ export function registerVrmXrContinuityIpc(deps: VrmXrContinuityIpcDeps): void {
       assertSettingsWindow(event);
       assertDataUnlocked("updating XR HUD continuity presence");
       const req = asRecord(rawReq) as unknown as VrmXrPresenceRequest;
-      const active = req.active !== false;
-      const glassesWorn = req.glassesWorn !== false;
+      const active = req.active === true;
+      const glassesWorn = req.glassesWorn === true;
       try {
         const client = deps.attachedClient?.() ?? null;
         if (client) {

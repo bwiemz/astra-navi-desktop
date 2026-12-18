@@ -30,6 +30,7 @@ import {
   VOICE_WS_CLOSE_PROTOCOL_ERROR,
   WsFrameDecoder,
 } from "./stationVoiceStream.ts";
+import { withoutUnseen } from "./unseen.ts";
 
 /**
  * Phase v6.3 Track 2: Live Station TLS/WebSocket 4-Device Continuity Stream &
@@ -61,28 +62,26 @@ export const XR_HIGH_IMPACT_PC_ONLY_CATEGORIES = [
 ] as const;
 
 const XR_HIGH_IMPACT_SHELL_RE =
-  /(?:^|[\s_.:/\\-])(?:shell|bash|sh|zsh|fish|powershell(?:\.exe)?|pwsh|cmd(?:\.exe)?|run_command|exec|eval|spawn|terminal|sudo|doas|rm|rmdir|del|chmod|chown|mkfs|dd|kill|pkill|systemctl|docker|kubectl|ssh|scp|curl|wget)(?:$|[\s_.:/\\-])|[|`;>]|\$\(|&&/;
+  /(?:^|[\s_.:/\\-])(?:shell|bash|sh|zsh|fish|powershell(?:\.exe)?|pwsh|cmd(?:\.exe)?|run_command|exec|execsync|eval|spawn|spawnsync|child_process|terminal|sudo|doas|rm|rmdir|del|chmod|chown|mkfs|dd|kill|pkill|systemctl|docker|kubectl|ssh|scp|curl|wget|osascript|wscript|cscript|mshta|regedit|schtasks)(?:$|[\s_.:/\\-])|(?:^|[\s_.:/\\-])(?:node|perl|ruby)\s+-e\b|(?:^|[\s_.:/\\-])python3?\s+-c\b|(?:^|[\s_.:/\\-])php\s+-r\b|\bgit\s+push\s+(?:--force|-f)\b|\b(?:npm|yarn|pnpm|cargo)\s+publish\b|[|`;>]|\$\(|&&|シェル|コマンド実行|実行命令|执行命令|运行命令|系统命令|端末|终端/i;
 const XR_HIGH_IMPACT_FILE_WRITE_RE =
-  /(?:^|[\s_.:/\\-])(?:write_file|writefile|write\s+file|edit_file|editfile|delete_file|deletefile|delete|file_write|file\s+write|save_file|savefile|save\s+file|create_file|createfile|overwrite|truncate|unlink|rmdir|patch_file|apply_patch|fs\.write|fs\.rm|fs\.unlink|tee|mv)(?:$|[\s_.:/\\-])|\bsed\s+-i\b/i;
+  /(?:^|[\s_.:/\\-])(?:write_file|writefile|writefilesync|write\s+file|edit_file|editfile|delete_file|deletefile|delete|file_write|file\s+write|save_file|savefile|save\s+file|create_file|createfile|overwrite|truncate|unlink|unlinksync|rmsync|rmdir|patch_file|apply_patch|fs\.write|fs\.rm|fs\.unlink|tee|mv)(?:$|[\s_.:/\\-])|\bsed\s+-i\b|ファイル書|書き込|上書き|ファイル削除|削除|写入文件|寫入文件|修改文件|覆盖文件|删除文件|删除/i;
 const XR_HIGH_IMPACT_CREDENTIAL_RE =
-  /(?:^|[\s_.:/\\-])(?:credentials?|passwords?|passwd|secrets?|api_?key|api\s+key|tokens?|ssh_?key|id_rsa|id_ed25519|keychain|vault|oauth|cookies?|private_?key|private\s+key|bearer|jwt|totp|mfa|2fa|seed\s+phrase|mnemonic|\.env|aws_access)(?:$|[\s_.:/\\-])|\bghp_/i;
+  /(?:^|[\s_.:/\\-])(?:credentials?|passwords?|passwd|secrets?|api_?key|api\s+key|tokens?|ssh_?key|id_rsa|id_ed25519|keychain|vault|oauth|cookies?|private_?key|private\s+key|bearer|jwt|totp|mfa|2fa|seed\s+phrase|mnemonic|\.env|aws_access)(?:$|[\s_.:/\\-])|\bghp_|パスワード|認証情報|秘密鍵|トークン|シークレット|密码|密碼|凭证|憑證|私钥|私鑰|密钥|密鑰|令牌|口令/i;
 const XR_HIGH_IMPACT_PAYMENT_RE =
-  /(?:^|[\s_.:/\\-])(?:payments?|pay|paypal|venmo|purchase|buy|checkout|transfer|wire|bank|invoice|billing|stripe|credit_?card|credit\s+card|debit|wallet|crypto|bitcoin|eth_send|sign_tx|send\s+money|charge|refund|iban|ach)(?:$|[\s_.:/\\-])/i;
+  /(?:^|[\s_.:/\\-])(?:payments?|pay|paypal|venmo|purchase|buy|checkout|transfer|wire|bank|invoice|billing|stripe|credit_?card|credit\s+card|debit|wallet|crypto|bitcoin|eth_send|sign_tx|send\s+money|charge|refund|iban|ach)(?:$|[\s_.:/\\-])|銀行振込|振込|決済|支払|送金|購入|銀行轉帳|银行转账|转账|轉帳|付款|支付|汇款|匯款|购买|購買|刷卡|钱包/i;
 
 /**
  * Fail-closed high-impact classifier for Android XR glasses (`xr_hud`): blocks shell execution,
- * file writes, credential access, and payment actions from ever being approved on XR glasses.
+ * script/publish destructive one-liners, file writes, credential access, and payment actions
+ * across EN/JA/ZH while stripping NFKC homoglyphs and ALL invisible/format/BiDi characters.
  */
 export function isXrHighImpactCommand(command: string, title = ""): boolean {
   const raw = `${typeof command === "string" ? command : ""} ${typeof title === "string" ? title : ""}`;
   if (raw.length > 4_096) return true;
-  const combined = raw
-    .normalize("NFKC")
-    .replace(/[\u200B-\u200D\uFEFF]/g, "")
-    .trim();
+  const combined = withoutUnseen(raw.normalize("NFKC")).trim();
   if (!combined) return true;
   return (
-    XR_HIGH_IMPACT_SHELL_RE.test(combined.toLowerCase()) ||
+    XR_HIGH_IMPACT_SHELL_RE.test(combined) ||
     XR_HIGH_IMPACT_FILE_WRITE_RE.test(combined) ||
     XR_HIGH_IMPACT_CREDENTIAL_RE.test(combined) ||
     XR_HIGH_IMPACT_PAYMENT_RE.test(combined)
@@ -318,8 +317,29 @@ export class StationContinuityHub {
   }
 
   /**
+   * Returns true when `deviceId` is registered on `xr_hud` (either in `leaseLedger` or an active
+   * continuity WS socket) without a separate `phone` or `watch` registration.
+   */
+  isXrOnlyRegisteredDevice(deviceId: string): boolean {
+    if (!deviceId) return false;
+    let seenXr = false;
+    let seenPhoneOrWatch = false;
+    for (const ep of this.leaseLedger.snapshot().endpoints) {
+      if (ep.deviceId !== deviceId) continue;
+      if (ep.endpoint === "xr_hud") seenXr = true;
+      if (ep.endpoint === "phone" || ep.endpoint === "watch") seenPhoneOrWatch = true;
+    }
+    for (const client of this.clients) {
+      if (client.device.id !== deviceId) continue;
+      if (client.endpoint === "xr_hud") seenXr = true;
+      if (client.endpoint === "phone" || client.endpoint === "watch") seenPhoneOrWatch = true;
+    }
+    return seenXr && !seenPhoneOrWatch;
+  }
+
+  /**
    * Mints a bounded-TTL HMAC-SHA256 `CrossDeviceApprovalToken` challenge for an authenticated
-   * owner Phone/Watch device targeting a non-`pcOnly` open approval or queued action.
+   * owner Phone/Watch/XR device targeting a non-`pcOnly` open approval or queued action.
    */
   mintApprovalChallenge(input: {
     id: string;
@@ -353,9 +373,12 @@ export class StationContinuityHub {
         reason: "No pending approval card or queued action matches that ID.",
       };
     }
+    const isXrContext =
+      input.byEndpoint === "xr_hud" ||
+      input.attestationType === "xr_tap" ||
+      this.isXrOnlyRegisteredDevice(input.deviceId);
     const xrHighImpactBlocked =
-      (input.byEndpoint === "xr_hud" || input.attestationType === "xr_tap") &&
-      isXrHighImpactCommand(target.command, target.title);
+      isXrContext && isXrHighImpactCommand(target.command, target.title);
     if (target.pcOnly || xrHighImpactBlocked) {
       return {
         ok: false,
@@ -471,15 +494,26 @@ export class StationContinuityHub {
         reason: "No open approval or queued action matches that ID.",
       };
     }
-    const xrHighImpactBlocked =
-      input.byEndpoint === "xr_hud" && isXrHighImpactCommand(target.command, target.title);
-    if (target.pcOnly || xrHighImpactBlocked) {
+    const rawTokenAttestation =
+      input.approvalToken &&
+      typeof input.approvalToken === "object" &&
+      !Array.isArray(input.approvalToken)
+        ? (input.approvalToken as Record<string, unknown>)["attestationType"]
+        : undefined;
+    const isXrDeviceOnly = this.isXrOnlyRegisteredDevice(input.device.id);
+    const isXrHighImpact = isXrHighImpactCommand(target.command, target.title);
+    const xrHighImpactBlockedPre =
+      isXrHighImpact &&
+      (input.byEndpoint === "xr_hud" ||
+        rawTokenAttestation === "xr_tap" ||
+        isXrDeviceOnly);
+    if (target.pcOnly || xrHighImpactBlockedPre) {
       return {
         ok: false,
         status: 403,
         error: "pc-only-approval",
         code: PC_ONLY_ACTION_REJECTED_CODE,
-        reason: xrHighImpactBlocked
+        reason: xrHighImpactBlockedPre
           ? "High-impact shell/file-write/credential/payment action cannot be approved from XR glasses (pcOnly)."
           : "PC-only high-impact action cannot be approved from a Phone, Watch, or XR HUD.",
         approvalId: target.approvalId,
@@ -508,7 +542,7 @@ export class StationContinuityHub {
       secret: this.approvalSecret,
       ...(publicKeyPem ? { publicKeyPem } : {}),
       seenTokenIds: this.seenTokenIds,
-      consume: true,
+      consume: false,
       now: this.now(),
     });
 
@@ -527,7 +561,24 @@ export class StationContinuityHub {
       };
     }
 
-    const endpoint = input.byEndpoint ?? "phone";
+    if (verified.token.attestationType === "xr_tap" && isXrHighImpact) {
+      return {
+        ok: false,
+        status: 403,
+        error: "pc-only-approval",
+        code: PC_ONLY_ACTION_REJECTED_CODE,
+        reason: "High-impact shell/file-write/credential/payment action cannot be approved with xr_tap attestation (pcOnly).",
+        approvalId: target.approvalId,
+        actionId: target.actionId,
+      };
+    }
+
+    // Consume single-use tokenId ONLY after all authorization & pcOnly checks pass.
+    this.seenTokenIds.set(verified.token.tokenId, verified.token.expiresAt);
+
+    const endpoint =
+      input.byEndpoint ??
+      (verified.token.attestationType === "xr_tap" || isXrDeviceOnly ? "xr_hud" : "phone");
     if (target.kind === "queued_action" && target.action) {
       target.action.status = input.allow ? "approved" : "denied";
       target.action.resolvedByDeviceId = input.device.id;
@@ -581,10 +632,31 @@ export class StationContinuityHub {
   verifySuppliedApprovalToken(input: {
     approvalId: string;
     command: string;
+    title?: string;
     pcOnly: boolean;
     deviceId: string;
     approvalToken: unknown;
   }): ContinuityApprovalExecutionResult {
+    const rawTokenAttestation =
+      input.approvalToken &&
+      typeof input.approvalToken === "object" &&
+      !Array.isArray(input.approvalToken)
+        ? (input.approvalToken as Record<string, unknown>)["attestationType"]
+        : undefined;
+    const isXrHighImpact = isXrHighImpactCommand(input.command, input.title ?? "");
+    if (
+      isXrHighImpact &&
+      (rawTokenAttestation === "xr_tap" || this.isXrOnlyRegisteredDevice(input.deviceId))
+    ) {
+      return {
+        ok: false,
+        status: 403,
+        error: "pc-only-approval",
+        code: PC_ONLY_ACTION_REJECTED_CODE,
+        reason: "High-impact shell/file-write/credential/payment action cannot be approved from XR glasses (pcOnly).",
+        approvalId: input.approvalId,
+      };
+    }
     const publicKeyPem = this.devicePublicKeys.get(input.deviceId);
     const verified = verifyCrossDeviceApprovalTokenDetailed(input.approvalToken, {
       expectedApprovalId: input.approvalId,
@@ -594,7 +666,7 @@ export class StationContinuityHub {
       secret: this.approvalSecret,
       ...(publicKeyPem ? { publicKeyPem } : {}),
       seenTokenIds: this.seenTokenIds,
-      consume: true,
+      consume: false,
       now: this.now(),
     });
     if (!verified.ok) {
@@ -610,6 +682,17 @@ export class StationContinuityHub {
         approvalId: input.approvalId,
       };
     }
+    if (verified.token.attestationType === "xr_tap" && isXrHighImpact) {
+      return {
+        ok: false,
+        status: 403,
+        error: "pc-only-approval",
+        code: PC_ONLY_ACTION_REJECTED_CODE,
+        reason: "High-impact shell/file-write/credential/payment action cannot be approved with xr_tap attestation (pcOnly).",
+        approvalId: input.approvalId,
+      };
+    }
+    this.seenTokenIds.set(verified.token.tokenId, verified.token.expiresAt);
     return {
       ok: true,
       status: 200,

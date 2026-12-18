@@ -1427,6 +1427,8 @@ export interface RetargetedUpperBodyPose {
   modelBackend?: NeuralModelBackend | null;
   inferenceMs?: number | null;
   boneRotations: Partial<Record<UpperBodyGestureBone, QuatTuple>>;
+  /** Smoothed upper-body Euler deltas (degrees) before quaternion conversion for downstream FK clearance clamping. */
+  smoothedEulerDegrees?: Partial<Record<UpperBodyGestureBone, EulerDeltaDeg>>;
   clampedForSeatedPerch: boolean;
 }
 
@@ -1996,12 +1998,20 @@ export class StreamingCoSpeechGestureAdapter {
       const retargeted = retargetSmplxUpperBodyToVrm(this.smoothedBones, {
         seatedBlend: options.seatedBlend,
       });
+      const smoothedEulerDegrees: Partial<Record<UpperBodyGestureBone, EulerDeltaDeg>> = {};
+      for (const bone of UPPER_BODY_GESTURE_BONES) {
+        const entry = this.smoothedBones[bone];
+        if (entry) {
+          smoothedEulerDegrees[bone] = { ...entry };
+        }
+      }
       return {
         source: this.engine,
         inferenceSource: this.latestFrameSource,
         modelBackend: this.lastModelBackend,
         inferenceMs: this.lastInferenceMs,
         boneRotations: retargeted.boneRotations,
+        smoothedEulerDegrees,
         clampedForSeatedPerch: retargeted.clampedForSeatedPerch,
       };
     }
@@ -2016,6 +2026,7 @@ export class StreamingCoSpeechGestureAdapter {
         source: "heuristic-zero-vram",
         inferenceSource: "heuristic-zero-vram",
         boneRotations: {},
+        smoothedEulerDegrees: {},
         clampedForSeatedPerch: false,
       };
     }

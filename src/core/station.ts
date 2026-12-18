@@ -96,6 +96,7 @@ import {
   CONTINUITY_WS_PROTOCOL,
   DESKTOP_ENDPOINT_LOCAL_ONLY_CODE,
   isRemoteContinuityEndpoint,
+  isXrHighImpactCommand,
   StationContinuityHub,
   type ContinuityUpgradeAuthResult,
   type QueuedContinuityAction,
@@ -3296,7 +3297,10 @@ export class Station {
       this.knownPcOnlyApprovalIds.has(id) ||
       this.knownPcOnlyRecoveryIds.has(id) ||
       isPcOnlyApprovalCard(matchingCard) ||
-      this.isPcOnlyRecoveryProposal(matchingRecovery)
+      this.isPcOnlyRecoveryProposal(matchingRecovery) ||
+      (matchingCard &&
+        this.continuityHubInstance.isXrOnlyRegisteredDevice(device.id) &&
+        isXrHighImpactCommand(matchingCard.command, matchingCard.title))
     ) {
       throw new Refusal(403, "pc-only-approval", null, {
         ok: false,
@@ -5558,7 +5562,7 @@ export class Station {
     if (!id || id.length > 128 || allow === null) {
       throw new Refusal(400, "approvalId/actionId and boolean allow are required.");
     }
-    const rawEp = String(field(body, "endpoint") ?? "phone")
+    const rawEp = String(field(body, "endpoint") ?? "")
       .trim()
       .toLowerCase();
     if (rawEp === "desktop") {
@@ -5567,14 +5571,16 @@ export class Station {
         code: DESKTOP_ENDPOINT_LOCAL_ONLY_CODE,
       });
     }
-    const byEndpoint: ContinuityEndpoint = isRemoteContinuityEndpoint(rawEp) ? rawEp : "phone";
+    const byEndpoint: ContinuityEndpoint | undefined = isRemoteContinuityEndpoint(rawEp)
+      ? rawEp
+      : undefined;
     const result = this.continuityHubInstance.verifyAndExecuteTokenApproval({
       id,
       allow,
       approvalToken: field(body, "approvalToken"),
       device: publicView(device),
       isOwner: this.isOwnerDevice(device),
-      byEndpoint,
+      ...(byEndpoint ? { byEndpoint } : {}),
     });
     if (!result.ok) {
       throw new Refusal(result.status, result.error ?? "approval-rejected", null, {

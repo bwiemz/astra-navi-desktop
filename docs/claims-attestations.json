@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-18T20:34:37.523Z",
-  "attestedCommit": "61b05ba1a18cb94a6eedbc0ce852113bd3dff2d0",
+  "generatedAt": "2026-12-18T20:47:10.895Z",
+  "attestedCommit": "fe5c74ee38d28badbaa5befb5cb25e5cef3e4884",
   "tierCounts": {
     "A": 52,
     "B": 92,
@@ -472,8 +472,8 @@
       "claimId": "CLM-19",
       "tier": "B",
       "status": "verified",
-      "attestedCommit": "61b05ba1a18cb94a6eedbc0ce852113bd3dff2d0",
-      "attestedAt": "2026-12-18T20:33:46.674Z",
+      "attestedCommit": "fe5c74ee38d28badbaa5befb5cb25e5cef3e4884",
+      "attestedAt": "2026-12-18T20:46:25.816Z",
       "rowDigest": "55f30697887f3888ddc412bce5e4b160e97e7c8cf745424f3df0e1a6606f0b0e",
       "citedFiles": {
         "PRIVACY.md": "5d062de6cf10b0f2f4e7ea38246f55e425cbc2e713418fdef433425f1101cd9b",
@@ -485,7 +485,7 @@
         "src/core/phone.ts": "3689d61b618bb59130b4e7a002f9d2038ed176810eb0ece390e65cabdaaf9ee4",
         "src/core/phoneTools.ts": "1e7505f3a2831d773ae631a200d3d854faa2388092a3db9d81e017f27b7b4602",
         "src/core/sight.ts": "279f3bfc24887c4d45454291a8978da903136a258550c9b383f75eee21c7a713",
-        "src/core/station.ts": "62bd84e7837391c7244710de34d31c48dad03ca76ac18a195fc502d03aa1bf10",
+        "src/core/station.ts": "3e14fb4032becd8e9e89e14eb286a7423fa0841a6cad6ec9950ed681ffbbbb9e",
         "src/core/stationPageScript.ts": "175029e947739febe3dcdd5adcbdb86d73a72062d56b2ebb6f323dc3e07bab5a",
         "src/daemon/runtime.ts": "91afdcb6ef9d2282669a63ab82f75bf53356086605e8626612ff8dc40c107dac",
         "src/main/index.ts": "2ffc688921e48de5976d058eb1c04d06e0ef49331156e1fd380a156ac0ffa097",
@@ -496,7 +496,7 @@
         "tests/stationDaemonPhone.test.ts": "704b89e2decc8124beaa3d7a90e7de1e399f27a5f9e36cf714b7900717e81e9a",
         "tests/stationPageScript.test.ts": "07c6d941b522ed6e376afe328ef5723db44cf94891544127b7e62861b53b5887"
       },
-      "attestationDigest": "1975ad7f09e2ad1719d8cfca2e01cc6fdee99074c7b4c5b191356c6fccbe4945"
+      "attestationDigest": "6f705b063ab24d723388aae8051ed9ee852805dd04dcef459846e52b79ea6b1f"
     },
     "CLM-20": {
       "claimId": "CLM-20",
@@ -2339,8 +2339,8 @@
       "claimId": "CLM-105",
       "tier": "C",
       "status": "verified",
-      "attestedCommit": "61b05ba1a18cb94a6eedbc0ce852113bd3dff2d0",
-      "attestedAt": "2026-12-18T20:33:46.674Z",
+      "attestedCommit": "fe5c74ee38d28badbaa5befb5cb25e5cef3e4884",
+      "attestedAt": "2026-12-18T20:46:25.816Z",
       "rowDigest": "443a0aaa19bca7276cd37e10a438033af74b520d60466a92640b6af10facaf7c",
       "citedFiles": {
         "PRIVACY.md": "5d062de6cf10b0f2f4e7ea38246f55e425cbc2e713418fdef433425f1101cd9b",
@@ -2348,12 +2348,12 @@
         "src/core/sharedAttention.ts": "b1f3a19085d0b94d2e47374224f6def7c360efdee640e753220bcc338f69e94a",
         "src/core/spatialBinding.ts": "59ba506bc49d13c20a874de4ec085243281a3ceafee973a0596049fdf8773da0",
         "src/renderer/src/avatarAnimator.ts": "3a699f482716e64a03a8a10d10c9eaddda765d451315ca2df64cac4502acc5b5",
-        "src/renderer/src/neuralFaceGestureAdapters.ts": "89929321f6aedd03add2a54aac2c1bdde5f6fed871487a771db43e475e13654c",
+        "src/renderer/src/neuralFaceGestureAdapters.ts": "6a13dbe24636ee185f1d4e56e9d6a4191c509d8412cd00bd3c7cd16284efc83b",
         "src/renderer/src/oculesicsGaze.ts": "52e2014c1fbdb7d5647547df6e58677a3073952afbd183f68ccf402f8248358d",
         "src/renderer/src/stageLayers.ts": "ad2e56b12ab6ea464ba312367c348a20b4ec6c7e383a5b5773c2c54b48982a36",
         "tests/h14EmbodiedGazeNeural.test.ts": "54dde63e08b3dfef1cafb1cee0de1da8beac9787674468fcb84c1a95d921019f"
       },
-      "attestationDigest": "37f9693671dad53b6fb8d405af0a59e9fa8043b2005ef0f826b0487f3e1db6e9"
+      "attestationDigest": "eaa94d36028f22b2ead8d86e06fd83c57a28e038d6456c61fb08d0aecfe55ce0"
     },
     "CLM-106": {
       "claimId": "CLM-106",
@@ -2617,8 +2617,8 @@
       "claimId": "CLM-118",
       "tier": "B",
       "status": "verified",
-      "attestedCommit": "61b05ba1a18cb94a6eedbc0ce852113bd3dff2d0",
-      "attestedAt": "2026-12-18T20:33:46.674Z",
+      "attestedCommit": "fe5c74ee38d28badbaa5befb5cb25e5cef3e4884",
+      "attestedAt": "2026-12-18T20:46:25.816Z",
       "rowDigest": "334dc5713f8556f3f305940d36f99b1a6fba028568071ee5456c842e009958e7",
       "citedFiles": {
         "src/core/config.ts": "3e9082a14957f8dbf07c846757cee6f9688d66c897db30cd15ddbd43579fe6b7",
@@ -2640,7 +2640,7 @@
         "src/preload/index.ts": "516b5b1c8d264a097af89aa18a0e0c550948d4b831f2e3e93c431ab48c43e810",
         "src/preload/settings.ts": "ee3c4edc75f2ff3c898b21846c09a542eff3e3b9cddbb33d77bc70cce5c7806a",
         "src/renderer/src/main.ts": "ee7f4b144998e9b86cfd5dd53bfb42e1a5efb6cc224d55d53c6f9642cc0dc7d8",
-        "src/renderer/src/neuralFaceGestureAdapters.ts": "89929321f6aedd03add2a54aac2c1bdde5f6fed871487a771db43e475e13654c",
+        "src/renderer/src/neuralFaceGestureAdapters.ts": "6a13dbe24636ee185f1d4e56e9d6a4191c509d8412cd00bd3c7cd16284efc83b",
         "src/renderer/src/settings/roadmapV3Panel.ts": "279058ec42d7072dfc3711e98ba97aba92975914587e4b1b8904961ac5d791b8",
         "src/renderer/src/stage.ts": "3d850b19a76494b8e004da4069ae6b0172d4060ce004764c302c45a01727d32b",
         "src/shared/ipc.ts": "eddd4b17eced70fd0239d1b01d4c2a950939e13fd7bddf2b91a54db8d7ee7b77",
@@ -2648,7 +2648,7 @@
         "tests/intVoiceAvatarRuntime.test.ts": "fd90fa60aede90e6b3276754bf232bdf9d2d10a49493288308448105fd176eee",
         "tests/p1NeuralTalkerInterruptionLatency.test.ts": "8c7c43b438767c4a18877da6763d1b355dcba31f22786575ce65807f0da082da"
       },
-      "attestationDigest": "9c478ff4da9a9f58c93bdff915567de9913b49cdbea2848d0cf667b9e3a8ff3e"
+      "attestationDigest": "75add2893d09c7aaecad92105bb670702ecc67211763cca21b3db2666f3a62e5"
     },
     "CLM-119": {
       "claimId": "CLM-119",
@@ -2813,8 +2813,8 @@
       "claimId": "CLM-126",
       "tier": "A",
       "status": "verified",
-      "attestedCommit": "61b05ba1a18cb94a6eedbc0ce852113bd3dff2d0",
-      "attestedAt": "2026-12-18T20:34:37.523Z",
+      "attestedCommit": "fe5c74ee38d28badbaa5befb5cb25e5cef3e4884",
+      "attestedAt": "2026-12-18T20:46:25.816Z",
       "rowDigest": "182024921bb507a150d47baca832b69c7563665766e9fe59d3c5e504baee618c",
       "citedFiles": {
         "evals/results/BENCHMARKS.md": "039104c16ec47bd7cf2fb001d07f56943c61085f38bb4f04812777f874c6b4b5",
@@ -2824,7 +2824,7 @@
         "src/preload/index.ts": "516b5b1c8d264a097af89aa18a0e0c550948d4b831f2e3e93c431ab48c43e810",
         "src/renderer/src/avatarAnimator.ts": "3a699f482716e64a03a8a10d10c9eaddda765d451315ca2df64cac4502acc5b5",
         "src/renderer/src/main.ts": "ee7f4b144998e9b86cfd5dd53bfb42e1a5efb6cc224d55d53c6f9642cc0dc7d8",
-        "src/renderer/src/neuralFaceGestureAdapters.ts": "89929321f6aedd03add2a54aac2c1bdde5f6fed871487a771db43e475e13654c",
+        "src/renderer/src/neuralFaceGestureAdapters.ts": "6a13dbe24636ee185f1d4e56e9d6a4191c509d8412cd00bd3c7cd16284efc83b",
         "src/renderer/src/stage.ts": "3d850b19a76494b8e004da4069ae6b0172d4060ce004764c302c45a01727d32b",
         "src/shared/ipc.ts": "eddd4b17eced70fd0239d1b01d4c2a950939e13fd7bddf2b91a54db8d7ee7b77",
         "tests/intVoiceAvatarRuntime.test.ts": "fd90fa60aede90e6b3276754bf232bdf9d2d10a49493288308448105fd176eee",
@@ -2834,14 +2834,14 @@
         "tests/skyProjectWatchLedger.test.ts": "69ee10ae48cc0941b2f1b401963d653f684d77b9b04a59ebc88da0a0120a3941",
         "tests/skyTiledVisionCowork.test.ts": "44d9d9e2fb687304c91a757d55da897963d1f5691a58380b4d1fb80d06fca9b4"
       },
-      "attestationDigest": "c8f9176f547263b63d296a1135e815b9184415dabf1dca6f1150dc839404c222"
+      "attestationDigest": "6c5a18e80c20240d27400932867dae3c6c0ef6b66645d97eacf4d0f03a0b517a"
     },
     "CLM-127": {
       "claimId": "CLM-127",
       "tier": "B",
       "status": "verified",
-      "attestedCommit": "61b05ba1a18cb94a6eedbc0ce852113bd3dff2d0",
-      "attestedAt": "2026-12-18T20:33:46.674Z",
+      "attestedCommit": "fe5c74ee38d28badbaa5befb5cb25e5cef3e4884",
+      "attestedAt": "2026-12-18T20:46:25.816Z",
       "rowDigest": "56b5e98e1ee700158cf4344d615e797ca246ca7d4f148ca29018d07ac94a8e1c",
       "citedFiles": {
         "scripts/local-neural-avatar-worker.py": "1821bedf08c7f2939db38a922a54694a071dc61f2a8b88721698d9e76171171a",
@@ -2851,13 +2851,13 @@
         "src/core/talkerReasoner.ts": "5873d93ec014c2984a025fb9c4b422cc08eb94c9921ebb1ca45f953ba0099ede",
         "src/daemon/handlers/sightCoworkHandlers.ts": "46da27c7c578170f8a8e342952e2bb220648af4da902151d9ab83c171753bd78",
         "src/main/voiceControl.ts": "f300ad9cd4b1936132d978a8076b832de5d4b0efaeaa424556a7051e88a02aac",
-        "src/renderer/src/neuralFaceGestureAdapters.ts": "89929321f6aedd03add2a54aac2c1bdde5f6fed871487a771db43e475e13654c",
+        "src/renderer/src/neuralFaceGestureAdapters.ts": "6a13dbe24636ee185f1d4e56e9d6a4191c509d8412cd00bd3c7cd16284efc83b",
         "tests/intVoiceAvatarRuntime.test.ts": "fd90fa60aede90e6b3276754bf232bdf9d2d10a49493288308448105fd176eee",
         "tests/p1NeuralTalkerInterruptionLatency.test.ts": "8c7c43b438767c4a18877da6763d1b355dcba31f22786575ce65807f0da082da",
         "tests/skyIntentTargetControl.test.ts": "3aa8ef27cbea726db89e4d9765693d903b6b982401466fd941132e393f0eadd6",
         "tests/skyTiledVisionCowork.test.ts": "44d9d9e2fb687304c91a757d55da897963d1f5691a58380b4d1fb80d06fca9b4"
       },
-      "attestationDigest": "19e6e90f5d428a8b65a068eca5f541ea2d3d9638c2e0152995a15c5c046c31be"
+      "attestationDigest": "577e13716c1b0481b70f61def5f4b7b9da7bc1478a20e97bb1112360238b4058"
     },
     "CLM-128": {
       "claimId": "CLM-128",
@@ -3123,8 +3123,8 @@
       "claimId": "CLM-141",
       "tier": "B",
       "status": "verified",
-      "attestedCommit": "61b05ba1a18cb94a6eedbc0ce852113bd3dff2d0",
-      "attestedAt": "2026-12-18T20:33:46.674Z",
+      "attestedCommit": "fe5c74ee38d28badbaa5befb5cb25e5cef3e4884",
+      "attestedAt": "2026-12-18T20:46:25.816Z",
       "rowDigest": "b0125ad2579c888bcb293b04314d89c15b7e700b83881a8c90eb34ebab1b4967",
       "citedFiles": {
         "scripts/eval-v52-voice-muse.ts": "a2587a8e3c37ea79559337e3e3c56b49d767ce6d42742d245deb345c4337f006",
@@ -3136,13 +3136,13 @@
         "src/core/talkerReasoner.ts": "5873d93ec014c2984a025fb9c4b422cc08eb94c9921ebb1ca45f953ba0099ede",
         "src/main/voiceControl.ts": "f300ad9cd4b1936132d978a8076b832de5d4b0efaeaa424556a7051e88a02aac",
         "src/renderer/src/avatarAnimator.ts": "3a699f482716e64a03a8a10d10c9eaddda765d451315ca2df64cac4502acc5b5",
-        "src/renderer/src/neuralFaceGestureAdapters.ts": "89929321f6aedd03add2a54aac2c1bdde5f6fed871487a771db43e475e13654c",
+        "src/renderer/src/neuralFaceGestureAdapters.ts": "6a13dbe24636ee185f1d4e56e9d6a4191c509d8412cd00bd3c7cd16284efc83b",
         "src/renderer/src/spatialHrtfAudio.ts": "102144fe837bab815ff4f00c6589b2dd4de0dcbffc0deab6cee17c843e5d2e8b",
         "src/renderer/src/voice.ts": "686240d7bb7ba3024336e5ea4595ce7a6ba8200834cd50e3f06afd44b6e532fe",
         "tests/v52SpatialHrtfAvatar.test.ts": "0effa390e1661bc4aaea1375d7385e521384b4e64b1090485364283acc5683b8",
         "tests/v52VoicePresenceBus.test.ts": "e0dbd2b2c4e5a141a5e8d279fd1107b0f960cccc02884348616df71ec38b3a46"
       },
-      "attestationDigest": "2f9fe82e63681b49acd51e6f608edc372745db439f7a46a3b2edcf676630de11"
+      "attestationDigest": "84a624db8caccfc5843204e305840257970bc6b7d05605a31997956eed06590c"
     },
     "CLM-142": {
       "claimId": "CLM-142",
@@ -3776,8 +3776,8 @@
       "claimId": "CLM-167",
       "tier": "A",
       "status": "verified",
-      "attestedCommit": "61b05ba1a18cb94a6eedbc0ce852113bd3dff2d0",
-      "attestedAt": "2026-12-18T20:33:46.674Z",
+      "attestedCommit": "fe5c74ee38d28badbaa5befb5cb25e5cef3e4884",
+      "attestedAt": "2026-12-18T20:47:10.895Z",
       "rowDigest": "1b71c4d46dacdb150cbc0bf07ed7ca0eb98a1b2c76e7961a78624664709e5963",
       "citedFiles": {
         "phone-app/java/app/astranavi/station/ApprovalActionReceiver.java": "f9c490ec410570c573fee0c19b020f6f3f7d5b6aed3ab0363134c5b00b2c8b41",
@@ -3789,8 +3789,8 @@
         "src/core/crossDevice.ts": "07e4d5e8d0fae0940adaa140fe9f1a7a76313cdbbbf72b0d97420015b04b4884",
         "src/core/missionApproval.ts": "4a7e5ca553657bdd6b81639b5bb40d68907b4e7760f6cd37e02b1e16e9b220f6",
         "src/core/reachyMiniAdapter.ts": "5322988779f7c651d1629cdb76cae0bf00499b51e544674b02212a06da83ad21",
-        "src/core/station.ts": "62bd84e7837391c7244710de34d31c48dad03ca76ac18a195fc502d03aa1bf10",
-        "src/core/stationContinuityWs.ts": "e22cccb919ee3adaff68a5c44295879287814bc929256244e0cf4dc4d325b10b",
+        "src/core/station.ts": "3e14fb4032becd8e9e89e14eb286a7423fa0841a6cad6ec9950ed681ffbbbb9e",
+        "src/core/stationContinuityWs.ts": "61393cc824a2dbc20e69b809d8f7e4b0cd37815c4ec3f890c9bcfe4942e49e04",
         "src/daemon/bootstrap/companionAndReach.ts": "7133cee447022c8c47f0382b1589238340fda4195a78b0c331be6047709a32d1",
         "src/daemon/handlers/reachyMiniHandlers.ts": "6898dd88a2915ea0e74dcd4c355945642261572e468921457afe82c6c0fc46ba",
         "src/main/bootstrap/desktopLifecycleHelpers.ts": "227baf44dd16c9d90b39c24c6f3fb65fee20259830d77b44f535dc255afc86b4",
@@ -3808,7 +3808,7 @@
         "wear-app/java/app/astranavi/watch/WatchStationClient.java": "cadd4c1636f8bbd78eee2cdc0f13631c67765a974da3eb42b169dbdb3667921b",
         "wear-app/java/app/astranavi/watch/WearPhoneRelayClient.java": "ef04105ab20954148d08689b5a660bc0f6d21f179cc392d0cc51e15a5c4780b9"
       },
-      "attestationDigest": "ef4f101523867b08e603dd5347b8b94001d921142bedb385f34d6f7b92b8602b"
+      "attestationDigest": "c8b2cbf2946047f033d9e6e76edcda165703e09a079dd10e00c52e8da2208255"
     },
     "CLM-168": {
       "claimId": "CLM-168",
@@ -4325,8 +4325,8 @@
       "claimId": "CLM-182",
       "tier": "A",
       "status": "verified",
-      "attestedCommit": "61b05ba1a18cb94a6eedbc0ce852113bd3dff2d0",
-      "attestedAt": "2026-12-18T20:34:37.523Z",
+      "attestedCommit": "fe5c74ee38d28badbaa5befb5cb25e5cef3e4884",
+      "attestedAt": "2026-12-18T20:47:10.895Z",
       "rowDigest": "ffb5746d74428e70fc3d275c2afb1818e74a79b8afd66d33b2b76f2d77e4fb3c",
       "citedFiles": {
         "evals/results/BENCHMARKS.md": "039104c16ec47bd7cf2fb001d07f56943c61085f38bb4f04812777f874c6b4b5",
@@ -4337,33 +4337,33 @@
         "src/core/continuity.ts": "0c254f2c79344d4bdb03a96f529eb0a2142dddb61b6c1c5436121a2f6c6e758f",
         "src/core/crossDevice.ts": "07e4d5e8d0fae0940adaa140fe9f1a7a76313cdbbbf72b0d97420015b04b4884",
         "src/core/missionApproval.ts": "4a7e5ca553657bdd6b81639b5bb40d68907b4e7760f6cd37e02b1e16e9b220f6",
-        "src/core/station.ts": "62bd84e7837391c7244710de34d31c48dad03ca76ac18a195fc502d03aa1bf10",
-        "src/core/stationContinuityWs.ts": "e22cccb919ee3adaff68a5c44295879287814bc929256244e0cf4dc4d325b10b",
-        "src/main/settingsHandlers/vrmXrContinuityIpc.ts": "67dd9179d4005c124dcb2f84e9d2b74867f5b8d545c7a65a6df85b75675e8b05",
+        "src/core/station.ts": "3e14fb4032becd8e9e89e14eb286a7423fa0841a6cad6ec9950ed681ffbbbb9e",
+        "src/core/stationContinuityWs.ts": "61393cc824a2dbc20e69b809d8f7e4b0cd37815c4ec3f890c9bcfe4942e49e04",
+        "src/main/settingsHandlers/vrmXrContinuityIpc.ts": "b79b99b462292b0e8310d12aa9ed6da5b66d56dd3615fc92b3185dc7755791eb",
         "src/main/settingsIpc.ts": "5e16520403a3afbc3b2af96f16a0365d67d39b3653df48e882c76ac650ea43ea",
         "src/preload/settings.ts": "ee3c4edc75f2ff3c898b21846c09a542eff3e3b9cddbb33d77bc70cce5c7806a",
         "src/renderer/src/avatarAnimator.ts": "3a699f482716e64a03a8a10d10c9eaddda765d451315ca2df64cac4502acc5b5",
-        "src/renderer/src/neuralFaceGestureAdapters.ts": "89929321f6aedd03add2a54aac2c1bdde5f6fed871487a771db43e475e13654c",
+        "src/renderer/src/neuralFaceGestureAdapters.ts": "6a13dbe24636ee185f1d4e56e9d6a4191c509d8412cd00bd3c7cd16284efc83b",
         "src/renderer/src/oculesicsGaze.ts": "52e2014c1fbdb7d5647547df6e58677a3073952afbd183f68ccf402f8248358d",
-        "src/renderer/src/prosodyChoreography.ts": "15c1f5674590400df36cb715f4dd1b820d8fe98d887b66f6a9105af0cc4dcf13",
+        "src/renderer/src/prosodyChoreography.ts": "d0bda663f0e8ea715f7d1fd97356a363e4f6cc1838445d52a619ff08e327f872",
         "src/renderer/src/settings/vrmXrContinuityController.ts": "c3a6dcf3330d68912f3420f3864d930b93647f335817850ba433b7fdb6b7aca0",
         "src/renderer/src/settingsPanels/vrmXrContinuityPanel.ts": "b58ac4fe1433f8cf5a489743a3aac8b42e648966db425a6077171694b2db691f",
         "src/renderer/src/stage.ts": "3d850b19a76494b8e004da4069ae6b0172d4060ce004764c302c45a01727d32b",
         "src/shared/v74VrmXrIpc.ts": "2f03c8bd6336b1a64937ccf11106f70d0eabb178c218c62921c04d532b38e219",
         "station-client-core/src/main/java/app/astranavi/core/PinnedTls.java": "1818d54c4c85d01cc58e35061d7a22116738b0e202db2a5954a8717578675225",
         "station-client-core/src/main/java/app/astranavi/core/PrivateMeshValidator.java": "85989a29617eff91be60361f2b4369581b7081bd62ee733f6a1cfe39aad8cf2e",
-        "station-client-core/src/main/java/app/astranavi/core/StationWireHelper.java": "25d423f923f77d531a6c44f5579175e42cff31f13d0bee49595210b20ffc939b",
+        "station-client-core/src/main/java/app/astranavi/core/StationWireHelper.java": "3ccd380fcc3b574ff7d5b22557b001e5583c4d17812618f2826d90a3454fbbd9",
         "station-client-core/src/main/java/app/astranavi/core/TokenVault.java": "7ba43312e4af4adb6f4f548bc57315703ef35ac2771937433385d537598666e9",
         "tests/e2e/opaque/v74_vrm_xr_hud.e2e.ts": "ab41311d37de30cb047fd976156bfdcebff013256b3d2266c2c0908e2ead89bf",
         "tests/runtimeWiringContract.test.ts": "acc329e54849f04cf8bbcdb42b3d92b48dc7411c12c828a2fd47e50d5e189a1a",
-        "tests/v74VrmXrContinuity.test.ts": "14820098546d0d80e9c3317ce1c74939fb9949ab3a0929698d2de224317f32c1",
+        "tests/v74VrmXrContinuity.test.ts": "69908fa4ae378457a95c1f3a50b6838e2f4cc18f73ccd8e6d4e1251c55e127b1",
         "xr-app/build.gradle.kts": "8ffb465234f75126c55e902a4affb26987715f61e7e5c3ae8e91bdce30c7b305",
         "xr-app/src/main/java/app/astranavi/xr/XrApprovalGuard.java": "12f5e448669841ba75e87fdab3f1a381a07cae40370d5a6568f3b0c4537ce480",
         "xr-app/src/main/java/app/astranavi/xr/XrStationClient.java": "1214be77667ed636cc7baeeb5fee8dc91ace11819d01c83020a52c4e5d705dee",
         "xr-app/src/main/kotlin/app/astranavi/xr/XrGlimmerHudActivity.kt": "04dc91d9cd7ea1c6e1e669c92751968164efff5ac85d2f10e292bf4947b8136c",
         "xr-app/src/main/kotlin/app/astranavi/xr/XrProjectedGlassesHost.kt": "fe29dfde419e5c8281cb721aae8fed4f9d1fce0e1ef8d26e4b6ec066c7be2b53"
       },
-      "attestationDigest": "7c00ebafb2f883d5923d7edc648e370f549698984bdb75e68fb88998d71ceb5c"
+      "attestationDigest": "1fb52346ba7a65bcae1d271fda947ea211d689e9a50824f2ed581003afe64719"
     }
   }
 }

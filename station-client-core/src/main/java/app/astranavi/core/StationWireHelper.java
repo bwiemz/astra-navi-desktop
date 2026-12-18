@@ -34,21 +34,22 @@ public final class StationWireHelper {
 
     private static final Pattern HIGH_IMPACT_SHELL_RE =
             Pattern.compile(
-                    "(?:^|[\\s_.:/\\\\-])(?:shell|bash|sh|zsh|fish|powershell(?:\\.exe)?|pwsh|cmd(?:\\.exe)?|run_command|exec|eval|spawn|terminal|sudo|doas|rm|rmdir|del|chmod|chown|mkfs|dd|kill|pkill|systemctl|docker|kubectl|ssh|scp|curl|wget)(?:$|[\\s_.:/\\\\-])|[|`;>]|\\$\\(|&&",
-                    Pattern.CASE_INSENSITIVE);
+                    "(?:^|[\\s_.:/\\\\-])(?:shell|bash|sh|zsh|fish|powershell(?:\\.exe)?|pwsh|cmd(?:\\.exe)?|run_command|exec|execsync|eval|spawn|spawnsync|child_process|terminal|sudo|doas|rm|rmdir|del|chmod|chown|mkfs|dd|kill|pkill|systemctl|docker|kubectl|ssh|scp|curl|wget|osascript|wscript|cscript|mshta|regedit|schtasks)(?:$|[\\s_.:/\\\\-])|(?:^|[\\s_.:/\\\\-])(?:node|perl|ruby)\\s+-e\\b|(?:^|[\\s_.:/\\\\-])python3?\\s+-c\\b|(?:^|[\\s_.:/\\\\-])php\\s+-r\\b|\\bgit\\s+push\\s+(?:--force|-f)\\b|\\b(?:npm|yarn|pnpm|cargo)\\s+publish\\b|[|`;>]|\\$\\(|&&|シェル|コマンド実行|実行命令|执行命令|运行命令|系统命令|端末|终端",
+                    Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
     private static final Pattern HIGH_IMPACT_FILE_WRITE_RE =
             Pattern.compile(
-                    "(?:^|[\\s_.:/\\\\-])(?:write_file|writefile|write\\s+file|edit_file|editfile|delete_file|deletefile|delete|file_write|file\\s+write|save_file|savefile|save\\s+file|create_file|createfile|overwrite|truncate|unlink|rmdir|patch_file|apply_patch|fs\\.write|fs\\.rm|fs\\.unlink|tee|mv)(?:$|[\\s_.:/\\\\-])|\\bsed\\s+-i\\b",
-                    Pattern.CASE_INSENSITIVE);
+                    "(?:^|[\\s_.:/\\\\-])(?:write_file|writefile|writefilesync|write\\s+file|edit_file|editfile|delete_file|deletefile|delete|file_write|file\\s+write|save_file|savefile|save\\s+file|create_file|createfile|overwrite|truncate|unlink|unlinksync|rmsync|rmdir|patch_file|apply_patch|fs\\.write|fs\\.rm|fs\\.unlink|tee|mv)(?:$|[\\s_.:/\\\\-])|\\bsed\\s+-i\\b|ファイル書|書き込|上書き|ファイル削除|削除|写入文件|寫入文件|修改文件|覆盖文件|删除文件|删除",
+                    Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
     private static final Pattern HIGH_IMPACT_CREDENTIAL_RE =
             Pattern.compile(
-                    "(?:^|[\\s_.:/\\\\-])(?:credentials?|passwords?|passwd|secrets?|api_?key|api\\s+key|tokens?|ssh_?key|id_rsa|id_ed25519|keychain|vault|oauth|cookies?|private_?key|private\\s+key|bearer|jwt|totp|mfa|2fa|seed\\s+phrase|mnemonic|\\.env|aws_access)(?:$|[\\s_.:/\\\\-])|\\bghp_",
-                    Pattern.CASE_INSENSITIVE);
+                    "(?:^|[\\s_.:/\\\\-])(?:credentials?|passwords?|passwd|secrets?|api_?key|api\\s+key|tokens?|ssh_?key|id_rsa|id_ed25519|keychain|vault|oauth|cookies?|private_?key|private\\s+key|bearer|jwt|totp|mfa|2fa|seed\\s+phrase|mnemonic|\\.env|aws_access)(?:$|[\\s_.:/\\\\-])|\\bghp_|パスワード|認証情報|秘密鍵|トークン|シークレット|密码|密碼|凭证|憑證|私钥|私鑰|密钥|密鑰|令牌|口令",
+                    Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
     private static final Pattern HIGH_IMPACT_PAYMENT_RE =
             Pattern.compile(
-                    "(?:^|[\\s_.:/\\\\-])(?:payments?|pay|paypal|venmo|purchase|buy|checkout|transfer|wire|bank|invoice|billing|stripe|credit_?card|credit\\s+card|debit|wallet|crypto|bitcoin|eth_send|sign_tx|send\\s+money|charge|refund|iban|ach)(?:$|[\\s_.:/\\\\-])",
-                    Pattern.CASE_INSENSITIVE);
-    private static final Pattern ZERO_WIDTH_RE = Pattern.compile("[\\u200B-\\u200D\\uFEFF]");
+                    "(?:^|[\\s_.:/\\\\-])(?:payments?|pay|paypal|venmo|purchase|buy|checkout|transfer|wire|bank|invoice|billing|stripe|credit_?card|credit\\s+card|debit|wallet|crypto|bitcoin|eth_send|sign_tx|send\\s+money|charge|refund|iban|ach)(?:$|[\\s_.:/\\\\-])|銀行振込|振込|決済|支払|送金|購入|銀行轉帳|银行转账|转账|轉帳|付款|支付|汇款|匯款|购买|購買|刷卡|钱包",
+                    Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
+    private static final Pattern UNSEEN_INVISIBLE_RE =
+            Pattern.compile("[\\p{Cc}\\p{Cf}\\p{Cs}\\p{Zl}\\p{Zp}\\u034F\\u115F\\u1160\\u17B4\\u17B5\\u2800\\u3164\\uFFA0\\uFFFC\\uFE00-\\uFE0F]");
 
     private StationWireHelper() {}
 
@@ -64,16 +65,18 @@ public final class StationWireHelper {
     /**
      * Fail-closed high-impact action classifier for remote/XR 1-tap approval cards.
      * Returns {@code true} whenever {@code pcOnlyFlag} is set OR the command/title indicates
-     * shell execution, file writes, credential access, or payment/financial transfers.
+     * shell execution, script/publish destructive one-liners, file writes, credential access,
+     * or payment/financial transfers (EN/JA/ZH, stripping NFKC + all Unicode Cc/Cf/BiDi invisibles).
      */
     public static boolean isPcOnlyHighImpactAction(
             String command, String title, boolean pcOnlyFlag) {
         if (pcOnlyFlag) return true;
         String raw = (command == null ? "" : command) + " " + (title == null ? "" : title);
         if (raw.length() > 4096) return true; // Fail closed on oversized input
-        String normalized = ZERO_WIDTH_RE.matcher(Normalizer.normalize(raw, Normalizer.Form.NFKC))
-                .replaceAll("")
-                .trim();
+        String normalized =
+                UNSEEN_INVISIBLE_RE.matcher(Normalizer.normalize(raw, Normalizer.Form.NFKC))
+                        .replaceAll("")
+                        .trim();
         if (normalized.isEmpty()) return true; // Fail closed on empty/unknown action
         return HIGH_IMPACT_SHELL_RE.matcher(normalized).find()
                 || HIGH_IMPACT_FILE_WRITE_RE.matcher(normalized).find()
