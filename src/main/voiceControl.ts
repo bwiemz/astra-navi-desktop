@@ -5,12 +5,10 @@ import type { Brain } from "../core/brain.ts";
 import type { CompanionStateData } from "../core/companionState.ts";
 import type { Config, ConfigStore } from "../core/config.ts";
 import {
-  classifyControlCommand,
   ControlSeparationController,
   type ControlDispatchReceipt,
 } from "../core/controlSeparation.ts";
 import {
-  parseFastVoiceCommand,
   warmFastVoiceEarcons,
   type FastVoiceAudioFrame,
   type FastVoiceCommandContext,
@@ -18,13 +16,12 @@ import {
   type FastVoiceLatencyTelemetry,
   type FastVoiceTimerManager,
 } from "../core/fastVoiceCommands.ts";
-import { isTimerEditShape, type FastFollowUps } from "../core/fastFollowUps.ts";
+import type { FastFollowUps } from "../core/fastFollowUps.ts";
 import type { GameWatch } from "../core/gameWatch.ts";
-import {
-  dispatchVoiceCommand,
-  type CoachPractice,
-  type GuidedCoach,
-  type VoiceCommandHandlers,
+import type {
+  CoachPractice,
+  GuidedCoach,
+  VoiceCommandHandlers,
 } from "../core/guidedCoach.ts";
 import {
   HelperModelNotDownloadedError,
@@ -32,7 +29,6 @@ import {
   type HelperModelKey,
   type MayDownloadHelper,
 } from "../core/helperModels.ts";
-import { HOLD_CALLED_LIMIT_MS } from "../core/talkOverHold.ts";
 import { LANGUAGES } from "../core/languages.ts";
 import type { MissionInboxActionContext, MissionInboxStore } from "../core/missionInbox.ts";
 import {
@@ -42,20 +38,12 @@ import {
   type QuarantinedAudioTurn,
 } from "../core/omniAudioInput.ts";
 import type { MissionInboxActResult } from "../shared/missionInbox.ts";
-import { workspaceDir } from "../core/paths.ts";
-import { ANSWER_WINDOW_MS, type PracticeAction, type PracticeRuns } from "../core/practiceRun.ts";
+import type { PracticeAction, PracticeRuns } from "../core/practiceRun.ts";
 import {
   ReceiptBoundUtteranceBus,
   type UtteranceBusTelemetrySnapshot,
 } from "../core/receiptUtteranceBus.ts";
-import { GIB, type ResourceGovernor } from "../core/resourceGovernor.ts";
-import { withoutSecrets } from "../core/secrets.ts";
-import { classifyError, isOfflineRefusal, type ErrorClass } from "../core/selfRepair/signature.ts";
-import {
-  TEST_PHRASE,
-  type HearingRepairApi,
-  type VoiceRepairApi,
-} from "../core/selfRepair/targets/voiceAndHearing.ts";
+import type { ResourceGovernor } from "../core/resourceGovernor.ts";
 import {
   isPauseOnlySentinelAbortReason,
   isSpeechOnlySentinelAbortReason,
@@ -65,15 +53,11 @@ import {
   type SpatialContext,
   type SpatialCoordinates,
 } from "../core/spatialBinding.ts";
-import {
-  createProductionTalkerReasonerExecutor,
-  evaluateTalkerReasonerEligibility,
+import type {
+  DelegatedToolCallOutcome,
+  System2ToolExecutor,
+  TalkerReasonerEligibility,
   TalkerReasonerOrchestrator,
-  type DelegatedToolCallOutcome,
-  type ProductionTalkerCustomHandler,
-  type System2ToolExecutor,
-  type TalkerReasonerEligibility,
-  type TalkerReasonerEligibilityOptions,
 } from "../core/talkerReasoner.ts";
 import {
   BargeInController,
@@ -90,42 +74,33 @@ import type { CallHushingMonitor } from "../core/voice/callHushing.ts";
 import { Qwen3StreamingTtsBackend } from "../core/voice/experimentalMultilingualVoice.ts";
 import type { UserVocalTone } from "../core/voice/expressiveAudio.ts";
 import {
-  evaluateExpressiveGpuEligibility,
   ExpressiveGpuTtsBackend,
-  resolveStreamingTtsProfile,
-  selectStreamingTtsTier,
-  type StreamingTtsProfileId,
-  type StreamingTtsTierSelectionOptions,
   type StreamingTtsTierSelectionResult,
 } from "../core/voice/expressiveGpuTts.ts";
 import { FullVoice } from "../core/voice/fullVoice.ts";
 import type {
   Listener,
   ListenerUtteranceAudioStats,
-  MoonshineStreamingEvent,
   MoonshineV2StreamingGate,
   SmartTurnV3EndpointDetector,
 } from "../core/voice/listener.ts";
 import { configuredVoice } from "../core/voice/daemonVoice.ts";
 import { OnnxVoice } from "../core/voice/onnxVoice.ts";
 import { floatToPcm16le, wavFromPcm16le } from "../core/voice/pcm16.ts";
-import { ReadBackMemory, readBackAsk } from "../core/voice/readBack.ts";
+import { ReadBackMemory } from "../core/voice/readBack.ts";
 import { SelfEchoDetector } from "../core/voice/selfEcho.ts";
 import { correctTranscript, type VocabularyEntry } from "../core/vocabulary.ts";
 import { echoWords, SelfEcho, START_GRACE_MS } from "../core/voice/selfEchoWords.ts";
 import { ThinkBlockStripper, type Speaker } from "../core/voice/speaker.ts";
 import { SentenceSplitter } from "../core/voice/speechText.ts";
-import {
-  inferSpeculativeReadOnlyKind,
-  type SpeculativePrefetchKind,
-  type SpeculativeReadOnlyExecutor,
-  type SpeculativeReadOnlyPrefetcher,
-  type StreamingVoiceCascade,
-  type StreamingVoiceMicStepResult,
+import type {
+  SpeculativePrefetchKind,
+  SpeculativeReadOnlyExecutor,
+  SpeculativeReadOnlyPrefetcher,
+  StreamingVoiceCascade,
+  StreamingVoiceMicStepResult,
 } from "../core/voice/streamingVoiceCascade.ts";
-import { afterWakeName } from "../core/wakeName.ts";
 import type { HearingTimeline } from "./hearingTimeline.ts";
-import { herFullName, isSpeechPhrase } from "../shared/interruptionPhrases.ts";
 import type {
   BrainEvent,
   HoldForWordsResult,
@@ -148,13 +123,11 @@ import {
   extractAudioPayload,
   FILLER_ABORT_CROSSFADE_MS,
   forwardedCuePlayer,
-  inferModelParamsB,
   isLateNightHour,
   MAX_FILLER_CACHE_BYTES,
   parsePracticeWord,
   PlaybackReferenceRing,
   practiceLineSpeaker,
-  readVoiceRuntimeFlags,
   REF_SAMPLE_RATE,
   toSamples,
   VOICED_FILLER_COOLDOWN_MS,
@@ -170,6 +143,22 @@ import {
 } from "./voice/microFillerCache.ts";
 import { routeVoiceUtterance, type UtteranceRoute } from "./voice/utteranceRouter.ts";
 import { buildDesktopVoiceStack } from "./voice/voiceBuilder.ts";
+import { createVoiceHoldState } from "./voice/voiceHoldState.ts";
+import { createVoicePracticeAndGates } from "./voice/voicePracticeAndGates.ts";
+import {
+  createVoiceRepairSurface,
+  type DesktopVoiceRepair,
+} from "./voice/voiceRepairSurface.ts";
+import {
+  createVoiceTalkerAndStreaming,
+  readElectronCursorPosition,
+  type OmniAudioEarRuntimeConfig,
+  type OmniEarRoutingSnapshot,
+  type StreamingVoiceRuntimeConfig,
+  type TalkerAutoDelegationSnapshot,
+  type TalkerBackchannelSnapshot,
+  type TalkerReasonerRuntimeConfig,
+} from "./voice/voiceTalkerAndStreaming.ts";
 
 export {
   buildCharacterVoicedFillerPhrases,
@@ -186,10 +175,17 @@ export {
   VoiceMicroFillerCache,
   voiceSampleFor,
   wakeReplyFor,
+  type DesktopVoiceRepair,
   type ForwardedStreamEvent,
   type MicroFillerKind,
+  type OmniAudioEarRuntimeConfig,
+  type OmniEarRoutingSnapshot,
   type PracticeWord,
   type PreCachedMicroFiller,
+  type StreamingVoiceRuntimeConfig,
+  type TalkerAutoDelegationSnapshot,
+  type TalkerBackchannelSnapshot,
+  type TalkerReasonerRuntimeConfig,
   type VoicedFillerKind,
 };
 
@@ -205,102 +201,6 @@ const CONVERSATION_WINDOW_MS = 25_000;
  */
 const NAMELESS_FOLLOW_UPS_MS = 90_000;
 const EARCON_COOLDOWN_MS = 1_600;
-const NOT_BREAKAGE_CODES: ReadonlySet<string> = new Set([
-  "unknown_voice",
-  "unsupported_language",
-  "empty_text",
-  "text_too_long",
-  "audio_too_long",
-  "busy",
-  "cancelled",
-  "stopped",
-  "voice_off",
-  "model_not_downloaded",
-]);
-/** Why a voice repair stops when offline mode bars a file her voice wanted (item 7). */
-const VOICE_OFFLINE_NOTE =
-  "Her voice needs a file it may not fetch while offline, so nothing more was tried.";
-export interface StreamingVoiceRuntimeConfig {
-  enabled: boolean;
-  inputSampleRate?: number;
-  softwareAec3?: boolean;
-  speculativePrefetch?: boolean;
-  moonshineStreaming?: boolean;
-  requestedTtsProfile?: StreamingTtsProfileId;
-}
-
-export interface OmniAudioEarRuntimeConfig {
-  enabled: boolean;
-  modelId?: string;
-  totalVramGb?: number;
-  hostRamGb?: number;
-  coLoadedBrainActive?: boolean;
-  activeBrainParamsB?: number;
-  nCpuMoe?: number;
-  coLoadGpuTts?: boolean;
-  gpuTtsModelId?: string;
-  talkerAudioTokenMode?: boolean;
-  endpointUrl?: string;
-  pinnedCertSha256?: string;
-  mtlsClientCertConfigured?: boolean;
-  servedModelId?: string;
-}
-
-export interface TalkerReasonerRuntimeConfig {
-  enabled: boolean;
-  totalVramGb?: number;
-  transport?: "local" | "byo-pinned-mtls-lan" | "cloud";
-  pinnedMtlsVerified?: boolean;
-  talkerModelId?: string;
-  reasonerModelId?: string;
-  requestTalkerAudioTokens?: boolean;
-}
-
-export interface OmniEarRoutingSnapshot {
-  ok: boolean;
-  code: string;
-  modelId: string;
-  reason: string;
-  scrubbed: true;
-  dispatchedToBrain: boolean;
-  taint?: AudioTaintContext;
-  atMs: number;
-}
-
-export interface TalkerBackchannelSnapshot {
-  turnId: string;
-  text: string;
-  eligibility: TalkerReasonerEligibility;
-  verifiedAgainstLedger: boolean;
-  atMs: number;
-}
-
-export interface TalkerAutoDelegationSnapshot {
-  turnId: string;
-  toolName: string;
-  input: Record<string, unknown>;
-  outcome: DelegatedToolCallOutcome;
-  replyText: string;
-  verifiedAgainstLedger: boolean;
-  atMs: number;
-}
-
-async function readElectronCursorPosition(): Promise<SpatialCoordinates | null> {
-  try {
-    const mod = (await import("electron")) as {
-      screen?: { getCursorScreenPoint?: () => { x: number; y: number } };
-    };
-    if (typeof mod.screen?.getCursorScreenPoint === "function") {
-      const pt = mod.screen.getCursorScreenPoint();
-      if (pt && Number.isFinite(pt.x) && Number.isFinite(pt.y)) {
-        return { x: pt.x, y: pt.y };
-      }
-    }
-  } catch {
-    // Headless Vitest mocks or non-Electron hosts omit `screen`.
-  }
-  return null;
-}
 
 export interface BargeInSnapshot {
   fullText: string;
@@ -308,24 +208,6 @@ export interface BargeInSnapshot {
   spokenWordOffset: number;
   elapsedMs: number;
   atMs: number;
-}
-
-/** The longest pick her daemon takes (`lessons.command`): longer words are no part's name. */
-const PRACTICE_PICK_MAX = 200;
-
-/** A practice running now, as his voice drives it: in her daemon in this process, or attached. */
-interface RunningPractice {
-  /** The question on its card. */
-  asking: "which-part" | "did-it-work" | null;
-  /** While "Did it work?" is asked, when it was (epoch ms); null when not asked or not known. */
-  askedAt: number | null;
-  /**
-   * Sends it a command, and resolves whether his words were taken: embedded at once, without
-   * waiting for the command; attached once her daemon answers whether it acted and still runs.
-   */
-  command(action: PracticeAction, pick?: string): Promise<boolean>;
-  /** Ends it as stopped, or closes its question unanswered, without waiting for it. */
-  end(): void;
 }
 
 export interface VoiceControllerDeps {
@@ -539,24 +421,6 @@ export interface VoiceControllerDeps {
   onRepairHint?(kind: "voice-error" | "hearing-error"): void;
 }
 
-/** The desktop voice and listener as her self-repair sees them (Task 8's API, plus `inUse`). */
-export interface DesktopVoiceRepair {
-  voice: VoiceRepairApi;
-  hearing: HearingRepairApi;
-  /**
-   * True while a rebuild would cut something off: she is speaking (a sentence being made, queued
-   * or played), his speech is being captured or turned into words, or a repair check runs.
-   */
-  inUse(): boolean;
-  /**
-   * True while her brain holds its work for his words (8B-1), or is being asked to: a listener
-   * rebuilt now would lose them.
-   */
-  held(): boolean;
-  /** True while her speech is paused for his barge-in (8B-1), to go on or be dropped. */
-  speakerPaused(): boolean;
-}
-
 export interface VoiceController {
   setListening(on: boolean): void;
   setMuted(state: { mic?: boolean; voice?: boolean }): void;
@@ -720,12 +584,6 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   let activeAec3RefRing: PlaybackReferenceRing | null = null;
   let activePrefetcher: SpeculativeReadOnlyPrefetcher | null = null;
   let activeStreamingCascade: StreamingVoiceCascade | null = null;
-  let activeTalkerReasoner: TalkerReasonerOrchestrator | null = null;
-  let activeTalkerTurnId: string | null = null;
-  let talkerTurnSeq = 0;
-  let lastTalkerBackchannel: TalkerBackchannelSnapshot | null = null;
-  let lastTalkerAutoDelegation: TalkerAutoDelegationSnapshot | null = null;
-  let lastOmniEarSnapshot: OmniEarRoutingSnapshot | null = null;
   let fallbackControlSeparation: ControlSeparationController | null = null;
   let lastControlReceiptState: ControlDispatchReceipt | null = null;
   const selfEchoDetector = new SelfEchoDetector({ nowMs: () => deps.now?.().getTime() ?? Date.now() });
@@ -748,20 +606,6 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   let interruptedForCurrentSpeech = false;
   /** How often this reply's paused speech picked up again after a sound with no words. */
   let noWordResumes = 0;
-  /** The brain holds its work for his words (8B-1), as its answer and its `hold` events say. */
-  let brainHeld = false;
-  /** A hold asked of the brain and not answered yet: it may be holding. */
-  let holdInFlight = false;
-  /** The hold settled before the brain's answer came: an answer of "held" is out of date. */
-  let settledWhileInFlight = false;
-  /** Counts hold asks, so the answer to an earlier one changes nothing. */
-  let holdAsks = 0;
-  /** The listener state last told to the hold, so a repeat is not told again. */
-  let toldListenerState: HoldListenerState | null = null;
-  /** Ends a pause kept for her name alone when nothing holds, as a hold's called limit would. */
-  let calledTimer: ReturnType<typeof setTimeout> | null = null;
-  /** Her name alone was the last thing routed, and nothing has ended the wait for his words. */
-  let calledWait = false;
   /** His words being routed: they settle the hold themselves, so no sound without words does. */
   let routingUtterances = 0;
   let pendingSpatialContext: SpatialContext | null = null;
@@ -778,17 +622,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   let voicedFillerTimer: ReturnType<typeof setTimeout> | null = null;
   let explicitPushToTalk = false;
   let gameModeActive = false;
-  // Her self-repair's view: whether each part last failed, and how (a fixed class, never words).
-  let voiceBroken = false;
-  let voiceErrorClass: ErrorClass | null = null;
-  /** Her voice last failed because offline mode barred a file it wanted: off, not broken. */
-  let voiceOffline = false;
-  let hearingBroken = false;
-  let hearingErrorClass: ErrorClass | null = null;
   /** Listening stopped because it broke, not because he turned it off: a repair turns it back on. */
   let resumeListening = false;
-  /** Repair checks (the test phrase made or heard) running now: a rebuild would cut them off. */
-  let repairChecks = 0;
   /** Bumped by each listening or mic choice of his, so a repair can tell one came. */
   let listenChoices = 0;
   /** Listening paused while the voice is rebuilt, to come back after: still his listening. */
@@ -858,8 +693,9 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
 
   const ensureActiveVoiceBusTurn = (): string => {
     if (activeVoiceBusTurnId) return activeVoiceBusTurnId;
-    if (activeTalkerTurnId) {
-      activeVoiceBusTurnId = activeTalkerTurnId;
+    const talkerTurnId = talkerStreaming.getActiveTalkerTurnId();
+    if (talkerTurnId) {
+      activeVoiceBusTurnId = talkerTurnId;
       return activeVoiceBusTurnId;
     }
     const turnId = nextVoiceBusTurnId();
@@ -902,204 +738,15 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     busThinkStripper.reset();
     busSentenceSplitter = createBusSentenceSplitter();
   };
-  const resolveCoResidentBrainParamsB = (): number | undefined => {
-    const explicit = deps.getCoResidentBrainParamsB?.();
-    if (typeof explicit === "number" && Number.isFinite(explicit) && explicit > 0) return explicit;
-    const activeModel = deps.getActiveBrainModelId?.() ?? deps.config.value.brain;
-    return inferModelParamsB(activeModel);
-  };
-  const resolveStreamingConfig = (): StreamingVoiceRuntimeConfig => {
-    const flags = readVoiceRuntimeFlags(deps.config.value.voice);
-    const override = deps.streamingCascadeConfig?.();
-    const enabled =
-      override?.enabled ??
-      (flags.streamingCascade ||
-        Boolean(deps.streamingAsrGate) ||
-        Boolean(deps.aec3Options));
-    return {
-      enabled,
-      inputSampleRate: override?.inputSampleRate ?? REF_SAMPLE_RATE,
-      softwareAec3: override?.softwareAec3 ?? enabled,
-      speculativePrefetch: override?.speculativePrefetch ?? enabled,
-      moonshineStreaming: override?.moonshineStreaming ?? enabled,
-      ...(override?.requestedTtsProfile ? { requestedTtsProfile: override.requestedTtsProfile } : {}),
-    };
-  };
-  const resolveStreamingTtsTierOptions = (): StreamingTtsTierSelectionOptions => {
-    const rawExpressive = deps.expressiveGpuTtsConfig?.() ?? deps.config.value.voice.expressiveGpuTts;
-    const streamCfg = resolveStreamingConfig();
-    const requestedProfile =
-      streamCfg.requestedTtsProfile ??
-      (rawExpressive?.enabled
-        ? resolveStreamingTtsProfile(String(rawExpressive.engine), rawExpressive.model)
-        : "kokoro-82m");
-    const gov = resolveResourceGovernor();
-    const rec = gov ? gov.recommendProfile() : null;
-    return {
-      requestedProfile,
-      userOptIn: rawExpressive?.enabled === true && rawExpressive.userConsented === true,
-      totalVramGb: rec ? rec.profile.nominalVramGb : 0,
-      freeVramGb: rec && rec.freeVramBytes > 0 ? rec.freeVramBytes / GIB : null,
-      coResidentBrainParamsB: resolveCoResidentBrainParamsB(),
-      transport: rawExpressive?.mode === "lan-pinned" ? "lan-pinned" : "local",
-      lanPinnedVerified:
-        rawExpressive?.mode === "lan-pinned" &&
-        (rawExpressive.pinnedCertSha256 ?? "").replace(/[^0-9a-fA-F]/g, "").length === 64,
-      gameModeActive: gameModeActive || deps.isGameModeActive?.() === true,
-      handsOff: deps.config.value.handsOff === true || deps.isScreenLocked?.() === true,
-      offline: deps.isOffline?.() === true,
-    };
-  };
-  const currentStreamingTtsTier = (): StreamingTtsTierSelectionResult =>
-    selectStreamingTtsTier(resolveStreamingTtsTierOptions());
-  const resolveTalkerEligibilityOptions = (): {
-    optedIn: boolean;
-    options: TalkerReasonerEligibilityOptions;
-  } => {
-    const flags = readVoiceRuntimeFlags(deps.config.value.voice);
-    const override = deps.talkerReasonerConfig?.();
-    const optedIn = override?.enabled ?? flags.talkerReasoner;
-    const gov = resolveResourceGovernor();
-    const rec = gov ? gov.recommendProfile() : null;
-    const totalVramGb =
-      typeof override?.totalVramGb === "number" && Number.isFinite(override.totalVramGb)
-        ? override.totalVramGb
-        : rec
-          ? rec.profile.nominalVramGb
-          : 0;
-    return {
-      optedIn,
-      options: {
-        userOptIn: optedIn,
-        totalVramGb,
-        ...(rec ? { vramTier: rec.tier } : {}),
-        transport: override?.transport ?? "local",
-        pinnedMtlsVerified: override?.pinnedMtlsVerified === true,
-        talkerModelId: override?.talkerModelId,
-        reasonerModelId:
-          override?.reasonerModelId ?? deps.getActiveBrainModelId?.() ?? deps.config.value.brain,
-        requestTalkerAudioTokens: override?.requestTalkerAudioTokens === true,
-        handsOff: deps.config.value.handsOff === true || deps.isScreenLocked?.() === true,
-      },
-    };
-  };
-  const ensureTalkerReasoner = (): {
-    orchestrator: TalkerReasonerOrchestrator | null;
-    eligibility: TalkerReasonerEligibility;
-    optedIn: boolean;
-  } => {
-    const { optedIn, options } = resolveTalkerEligibilityOptions();
-    const eligibility = evaluateTalkerReasonerEligibility(options);
-    if (!optedIn || !eligibility.allowed) {
-      if (activeTalkerReasoner) {
-        activeTalkerReasoner.setHandsOff(true);
-      }
-      return { orchestrator: null, eligibility, optedIn };
-    }
-    if (!activeTalkerReasoner) {
-      const prefetchHandlers: Partial<Record<string, ProductionTalkerCustomHandler>> = {};
-      if (deps.speculativePrefetchExecutors) {
-        for (const [kind, fn] of Object.entries(deps.speculativePrefetchExecutors)) {
-          if (typeof fn !== "function") continue;
-          prefetchHandlers[kind] = async (inputRec, ctx) => {
-            const query =
-              typeof inputRec["query"] === "string"
-                ? inputRec["query"]
-                : typeof inputRec["path"] === "string"
-                  ? inputRec["path"]
-                  : "";
-            const out = await fn({
-              kind: kind as SpeculativePrefetchKind,
-              query,
-              signal: ctx.signal,
-            });
-            if (typeof out === "number" || typeof out === "string") return out;
-            if (out && typeof out === "object" && !Array.isArray(out)) {
-              return out as Record<string, unknown>;
-            }
-            return { items: out };
-          };
-        }
-      }
-      activeTalkerReasoner = new TalkerReasonerOrchestrator({
-        eligibility: options,
-        sentinelPlane: resolveResourceGovernor()?.tier1Sentinel,
-        utteranceBus,
-        executor:
-          deps.talkerReasonerExecutor ??
-          createProductionTalkerReasonerExecutor({
-            getWorkspaceDir: () => deps.getWorkspaceDir?.() ?? workspaceDir(),
-            now: deps.now,
-            handlers: prefetchHandlers,
-          }),
-      });
-    } else {
-      activeTalkerReasoner.updateEligibility(options);
-      activeTalkerReasoner.setHandsOff(options.handsOff === true);
-    }
-    activeTalkerReasoner.setLocked(deps.isScreenLocked?.() === true);
-    return { orchestrator: activeTalkerReasoner, eligibility, optedIn };
-  };
-  const delegateTalkerReasonerTool = async (params: {
-    toolName: string;
-    input?: unknown;
-    turnId?: string;
-    sessionId?: string;
-    audioTaint?: AudioTaintContext | null;
-    stepUpApproved?: boolean;
-    isPrivileged?: boolean;
-  }): Promise<DelegatedToolCallOutcome> => {
-    const { orchestrator, eligibility } = ensureTalkerReasoner();
-    if (!orchestrator || !eligibility.allowed) {
-      return {
-        executed: false,
-        outcome: "blocked",
-        blockedBy:
-          deps.config.value.handsOff === true || deps.isScreenLocked?.() === true
-            ? "hands-off"
-            : "ineligible",
-        reason: withoutSecrets(eligibility.reason),
-      };
-    }
-    const turnId = params.turnId?.trim() || activeTalkerTurnId || `desktop-turn-${Date.now()}`;
-    const sessionId = params.sessionId?.trim() || "desktop-voice";
-    const toolInput = params.input ?? {};
-    if (!orchestrator.getLedger(turnId)) {
-      orchestrator.beginTurn({ turnId });
-    }
-    const token = orchestrator.issueDelegationToken({
-      turnId,
-      sessionId,
-      toolName: params.toolName,
-      input: toolInput,
-      audioTaint: params.audioTaint ?? null,
-    });
-    return orchestrator.executeDelegatedTool({
-      turnId,
-      sessionId,
-      token,
-      toolName: params.toolName,
-      input: toolInput,
-      audioTaint: params.audioTaint ?? null,
-      stepUpApproved: params.stepUpApproved === true,
-      isPrivileged: params.isPrivileged === true,
-    });
-  };
-  const handleStreamingPartial = (partialEvent: MoonshineStreamingEvent): void => {
-    if (!activePrefetcher) return;
-    const isBlocked = deps.config.value.handsOff === true || deps.isScreenLocked?.() === true;
-    activePrefetcher.setHandsOff(isBlocked);
-    if (isBlocked || partialEvent.isFinal) return;
-    const prefix = partialEvent.stablePrefix.trim();
-    if (!prefix) return;
-    const kind = inferSpeculativeReadOnlyKind(prefix);
-    if (!kind) return;
-    activePrefetcher.trigger({
-      kind,
-      query: prefix,
-      audioTaint: true,
-    });
-  };
+  const talkerStreaming = createVoiceTalkerAndStreaming({
+    deps,
+    utteranceBus,
+    nowMs,
+    resolveResourceGovernor,
+    getVoiceBackend: () => voiceBackend,
+    getActivePrefetcher: () => activePrefetcher,
+    isGameModeActive: () => gameModeActive,
+  });
   const currentProsody = (): ProsodyHints => ({
     ...computeProsodyModulation(currentMood, { lateNight: isLateNightHour(nowDate()) }),
     mood: currentMood,
@@ -1113,13 +760,6 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     fallbackSpatialBinder;
   const resolveGuidedCoach = (): GuidedCoach | undefined =>
     (typeof deps.guidedCoach === "function" ? deps.guidedCoach() : deps.guidedCoach) ?? undefined;
-  /** Attached: the practice her daemon's last coach payload showed, or null (`notePracticePayload`). */
-  let attachedPractice: CoachPractice | null = null;
-  /**
-   * Attached: when a payload first showed "Did it work?" with this line, by this clock. The
-   * question's window runs from then; the same question sent again keeps it.
-   */
-  let attachedAsk: { key: string; at: number } | null = null;
   const resolveFastVoiceTimers = (): FastVoiceTimerManager | null =>
     (typeof deps.fastVoiceTimers === "function"
       ? deps.fastVoiceTimers()
@@ -1130,6 +770,18 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     (typeof deps.missionInbox === "function" ? deps.missionInbox() : deps.missionInbox) ?? null;
   const resolveGameWatch = (): Pick<GameWatch, "current"> | null =>
     (typeof deps.gameWatch === "function" ? deps.gameWatch() : deps.gameWatch) ?? null;
+  const practiceGates = createVoicePracticeAndGates({
+    deps,
+    nowMs,
+    resolveFastVoiceTimers,
+    resolveFastFollowUps,
+  });
+  const holdState = createVoiceHoldState({
+    deps,
+    getSpeaker: () => speaker,
+    getRoutingUtterances: () => routingUtterances,
+    stopSpeaking,
+  });
   const resolveControlSeparation = (): ControlSeparationController => {
     const provided =
       typeof deps.controlSeparation === "function"
@@ -1246,6 +898,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         isPauseOnlySentinelAbortReason(activeSentinelAbortReason));
     const preserveActiveTurn = options.preserveActiveTurn === true || isSpeechOnlySentinelAbort;
     const suppressBargeIn = options.suppressBargeIn === true || activeSentinelAbortReason !== null;
+    const activeTalkerTurnId = talkerStreaming.getActiveTalkerTurnId();
+    const activeTalkerReasoner = talkerStreaming.getActiveTalkerReasoner();
     const wasSpeakingOrActiveTurn =
       speakerPlaying ||
       bargeIn.speaking ||
@@ -1253,7 +907,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       activeFillerEndMs > nowMs() ||
       activeVoiceBusTurnId !== null ||
       activeTalkerTurnId !== null;
-    cancelCalledTimer();
+    holdState.cancelCalledTimer();
     resetBusTextBuffers();
     // Also for the rest of this reply: text still arriving after a stop must stay unspoken.
     speakThisReply = false;
@@ -1277,7 +931,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
           activeVoiceBusTurnId = null;
           activeTurnSpeechInputEndedAtMs = null;
         }
-        activeTalkerTurnId = null;
+        talkerStreaming.setActiveTalkerTurnId(null);
         if (!suppressBargeIn) {
           inBusBargeIn = true;
           try {
@@ -1299,7 +953,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       !suppressBargeIn &&
       (options.bargeInReason !== undefined || (!preserveActiveTurn && wasSpeakingOrActiveTurn))
     ) {
-      const targetTurnId = activeVoiceBusTurnId ?? activeTalkerTurnId ?? undefined;
+      const targetTurnId = activeVoiceBusTurnId ?? talkerStreaming.getActiveTalkerTurnId() ?? undefined;
       if (!preserveActiveTurn) {
         activeVoiceBusTurnId = null;
         activeTurnSpeechInputEndedAtMs = null;
@@ -1321,119 +975,17 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
 
   /** Paused speech picks up again from the sentence after the one he cut into. */
   function resumeSpeaking(): void {
-    cancelCalledTimer();
+    holdState.cancelCalledTimer();
     if (!speaker?.paused) return;
     // Talking over her again interrupts her again.
     interruptedForCurrentSpeech = false;
     speaker.resume();
   }
 
-  /** Whether the brain's work waits for his words, or may: a hold still being asked counts. */
-  function heldNow(): boolean {
-    return brainHeld || holdInFlight;
-  }
-
-  /** Tells the brain how his words came out, while it holds (or may hold) its work. */
-  function release(how: VoiceHoldRelease): void {
-    if (heldNow()) deps.releaseHold?.(how);
-  }
-
-  /** Tells the hold what the listener is doing, while there is one, once per change. */
-  function reportListener(state: HoldListenerState): void {
-    if (!heldNow() || state === toldListenerState) return;
-    toldListenerState = state;
-    deps.holdListenerState?.(state);
-  }
-
-  /** Asks the brain to hold its work until his words are known. */
-  function askHold(holdBrain: () => Promise<HoldForWordsResult>): void {
-    // A new barge-in: what was said about an earlier ask is not about this one.
-    const ask = ++holdAsks;
-    holdInFlight = true;
-    settledWhileInFlight = false;
-    toldListenerState = null;
-    let answer: Promise<HoldForWordsResult>;
-    try {
-      answer = holdBrain();
-    } catch (error) {
-      answer = Promise.reject(error);
-    }
-    void answer.then(
-      (result) => {
-        if (ask !== holdAsks) return;
-        holdInFlight = false;
-        brainHeld = result === "held" && !settledWhileInFlight;
-        timeCalledPause();
-      },
-      (error: unknown) => {
-        console.error("[voice] hold failed:", error);
-        // Not known to hold anything: nothing is waited on.
-        if (ask !== holdAsks) return;
-        holdInFlight = false;
-        brainHeld = false;
-        timeCalledPause();
-      },
-    );
-  }
-
-  /** His words can no longer come: held work goes on, unless words already said are routed. */
-  function noWordsComing(): void {
-    if (routingUtterances > 0) return;
-    release("no-words");
-    reportListener("idle");
-  }
-
-  /** The wait after her name alone is over: it is no longer timed. */
-  function cancelCalledTimer(): void {
-    calledWait = false;
-    clearCalledTimer();
-  }
-
-  /** He may be starting to speak: the wait after her name alone goes on, untimed for now. */
-  function clearCalledTimer(): void {
-    if (calledTimer !== null) {
-      clearTimeout(calledTimer);
-      calledTimer = null;
-    }
-  }
-
-  /** Her name alone, with nothing held to time out: the pause ends after the called limit. */
-  function startCalledTimer(): void {
-    if (calledTimer !== null) clearTimeout(calledTimer);
-    calledTimer = setTimeout(() => {
-      calledTimer = null;
-      if (speaker?.paused) stopSpeaking({ preserveActiveTurn: true, suppressBargeIn: true });
-    }, HOLD_CALLED_LIMIT_MS);
-    if (typeof calledTimer === "object" && "unref" in calledTimer) {
-      calledTimer.unref();
-    }
-  }
-
-  /**
-   * Her name alone was routed while the hold was still being asked, and the answer holds
-   * nothing: no hold's called limit will end the pause, so this one does.
-   */
-  function timeCalledPause(): void {
-    if (calledWait && speaker?.paused && calledTimer === null && !heldNow()) {
-      startCalledTimer();
-    }
-  }
-
-  /** Once his words are routed, the hold hears what the listener is doing now. */
-  function afterRouting(route: UtteranceRoute): void {
-    if (route !== "called") {
-      reportListener("idle");
-      return;
-    }
-    reportListener("called");
-    calledWait = true;
-    if (!heldNow()) startCalledTimer();
-  }
-
   /** Words that were not for her: paused speech picks up again, and what he heard is spent. */
   function notForHer(): UtteranceRoute {
     clearUtterancePcm();
-    release("not-for-her");
+    holdState.release("not-for-her");
     if (speaker?.paused) {
       lastBargeInSnapshot = null;
       resumeSpeaking();
@@ -1508,56 +1060,6 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
 
   function setExplicitPushToTalk(active: boolean): void {
     explicitPushToTalk = active;
-  }
-
-  function expressiveTtsStatus(): ExpressiveGpuTtsStatus | null {
-    if (voiceBackend instanceof ExpressiveGpuTtsBackend) {
-      return voiceBackend.status();
-    }
-    const rawCfg = deps.expressiveGpuTtsConfig?.() ?? deps.config.value.voice.expressiveGpuTts;
-    if (!rawCfg) return null;
-    const merged: ExpressiveGpuTtsConfig = {
-      enabled: false,
-      userConsented: false,
-      mode: "off",
-      engine: "qwen3-tts",
-      endpointUrl: "",
-      model: "qwen3-tts-0.6b",
-      voice: "astra",
-      sampleRate: 24_000,
-      responseFormat: "pcm_s16le",
-      pinnedCertSha256: "",
-      timeoutMs: 12_000,
-      minVramGb: 16,
-      minFreeVramGb: 2.0,
-      allowBelow16GbOverride: false,
-      ...rawCfg,
-    };
-    const elig = evaluateExpressiveGpuEligibility({
-      config: merged,
-      resourceGovernor: resolveResourceGovernor() ?? undefined,
-      gameModeActive: gameModeActive || deps.isGameModeActive?.() === true,
-      offline: deps.isOffline?.() === true,
-    });
-    return {
-      enabled: merged.enabled,
-      userConsented: merged.userConsented,
-      mode: merged.mode,
-      engine: merged.engine,
-      activeBackend: "onnx-fallback",
-      endpointHost: elig.endpoint.host,
-      endpointScope: elig.endpoint.scope,
-      tlsPinned: elig.endpoint.pinnedSha256.length === 64,
-      pinPrefix:
-        elig.endpoint.pinnedSha256.length === 64 ? elig.endpoint.pinnedSha256.slice(0, 12) : null,
-      vramTier: elig.vramTier,
-      gpuEligible: elig.eligible,
-      gameModeYielded: gameModeActive || deps.isGameModeActive?.() === true,
-      lastFallbackReason: elig.reason,
-      lastError: null,
-      lastLatencyMs: null,
-      updatedAtMs: nowMs(),
-    };
   }
 
   function playMicroFiller(kind: MicroFillerKind): boolean {
@@ -1712,7 +1214,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     }
     interruptedForCurrentSpeech = true;
     // A pause of its own: a wait after her name alone, from before this speech, is over.
-    cancelCalledTimer();
+    holdState.cancelCalledTimer();
     deps.hearing?.interrupted(Date.now());
     // Paused, not dropped: his words, once known, pick her speech up again or discard it.
     const report = speaker?.pauseForBargeIn();
@@ -1737,7 +1239,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     }
     // Her work waits for his words too, where the brain can hold it. A held reply may resume, so
     // its signal is aborted only here, where nothing holds it, or when stopSpeaking() ends it.
-    if (deps.holdBrain) askHold(deps.holdBrain);
+    if (deps.holdBrain) holdState.askHold(deps.holdBrain);
     else {
       if (activeReplyAbort && !activeReplyAbort.signal.aborted) {
         activeReplyAbort.abort();
@@ -1745,6 +1247,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       deps.interruptBrain();
     }
     const pausedForWords = speaker?.paused === true;
+    const activeTalkerTurnId = talkerStreaming.getActiveTalkerTurnId();
+    const activeTalkerReasoner = talkerStreaming.getActiveTalkerReasoner();
     if (!deps.holdBrain && activeTalkerTurnId && activeTalkerReasoner) {
       const talkerTurnId = activeTalkerTurnId;
       const talkerReasoner = activeTalkerReasoner;
@@ -1752,7 +1256,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         activeVoiceBusTurnId = null;
         activeTurnSpeechInputEndedAtMs = null;
       }
-      activeTalkerTurnId = null;
+      talkerStreaming.setActiveTalkerTurnId(null);
       inBusBargeIn = true;
       try {
         talkerReasoner.bargeIn(talkerTurnId, "user_barge_in");
@@ -1816,102 +1320,6 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     speaker?.say(text, { outsideText });
   }
 
-  /** Practice work failed where it runs: his words were answered already, so it is only logged. */
-  function warnPractice(error: unknown): void {
-    console.warn("[voice] practice:", error instanceof Error ? error.message : String(error));
-  }
-
-  /**
-   * Starts practice work without waiting for it: "done" runs the outcome check, which waits on
-   * his folder for seconds, and no voice path waits on that. It neither throws nor rejects.
-   */
-  function fireAndForget(work: () => unknown): void {
-    try {
-      void Promise.resolve(work()).catch(warnPractice);
-    } catch (error) {
-      warnPractice(error);
-    }
-  }
-
-  /**
-   * The practice running now: embedded, her daemon's own (`active()`); attached, the one in the
-   * last coach payload, reached through `commandAttachedPractice`. Null when none runs.
-   */
-  function runningPractice(isAttached: boolean): RunningPractice | null {
-    const runs = deps.practiceRuns?.() ?? null;
-    if (runs) {
-      const active = runs.active();
-      if (!active) return null;
-      return {
-        asking: active.asking,
-        askedAt: active.askedAt ?? null,
-        command: (action, pick) => {
-          fireAndForget(() => runs.command(action, pick));
-          return Promise.resolve(true);
-        },
-        end: () => fireAndForget(() => runs.endAsStopped()),
-      };
-    }
-    const shown = isAttached ? attachedPractice : null;
-    const remote = deps.commandAttachedPractice;
-    if (!shown || !remote) return null;
-    // A card showing its end line, with no question on it, is over, as embedded, where `active()`
-    // is null then.
-    if (shown.asking === undefined && typeof shown.say === "string" && shown.say.length > 0) {
-      return null;
-    }
-    return {
-      asking: shown.asking ?? null,
-      askedAt: shown.asking === "did-it-work" ? (attachedAsk?.at ?? null) : null,
-      command: async (action, pick) => {
-        try {
-          const { acted, running } = await remote(action, pick);
-          // A practice still running took his words even when they did nothing (a second "done"
-          // during the check, a hint already shown): answered here, as embedded.
-          if (acted || running) return true;
-        } catch (error) {
-          // Her daemon did not answer: what the card showed is forgotten, and his words are taken
-          // here all the same. Her brain runs in that daemon, so words sent on would reach
-          // nothing, and a "done" sent on while its check may still run there could be praised.
-          warnPractice(error);
-          if (attachedPractice === shown) attachedPractice = null;
-          return true;
-        }
-        // No practice runs there now (it ended, or its question closed): what the card showed is
-        // stale, so it is forgotten, and his words go on.
-        if (attachedPractice === shown) attachedPractice = null;
-        return false;
-      },
-      end: () => fireAndForget(() => remote("stop")),
-    };
-  }
-
-  /** Attached: notes the practice in her daemon's latest coach payload (see `VoiceController`). */
-  function notePracticePayload(practice: CoachPractice | null): void {
-    attachedPractice = practice;
-    if (practice?.asking !== "did-it-work") {
-      attachedAsk = null;
-      return;
-    }
-    const key = JSON.stringify([practice.lessonId, practice.say ?? ""]);
-    if (attachedAsk?.key !== key) attachedAsk = { key, at: nowMs() };
-  }
-
-  /**
-   * A safety stop also ends a practice he runs, as stopped (D-15): a plain "stop", a cancel, his
-   * takeover and hands-off, never "stop talking". Embedded, her daemon's runs end whatever they
-   * hold, a card left up after its line included; attached, her daemon is asked while the last
-   * payload shows a practice. Nothing here waits or throws: the stop goes on as before.
-   */
-  function endPracticeAsStopped(isAttached: boolean): void {
-    fireAndForget(() => {
-      const runs = deps.practiceRuns?.() ?? null;
-      if (runs) return runs.endAsStopped();
-      const remote = deps.commandAttachedPractice;
-      return isAttached && attachedPractice && remote ? remote("stop") : undefined;
-    });
-  }
-
   /**
    * His words were answered here, without the brain: a fast or voice command, or one refused
    * here. What she was saying when they cut her off is spent with them. Kept, it would go with
@@ -1919,113 +1327,12 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
    * null for a stop, which ends the work instead.
    */
   function answeredWithoutBrain(said: string, how: VoiceHoldRelease | null): void {
-    if (how !== null) release(how);
+    if (how !== null) holdState.release(how);
     spatialCaptureGen += 1;
     pendingSpatialPromise = null;
     pendingSpatialContext = null;
     lastBargeInSnapshot = null;
     sendVoice({ type: "heard", text: said, noReply: true });
-  }
-
-  /**
-   * A timer follow-up as the gate that acts on it would read it. In-process, her fast memory reads
-   * it against the bound timer; attached, the desktop holds no memory (her daemon reads his raw
-   * words), so the shape alone counts.
-   */
-  function followUpAsHeard(text: string): boolean {
-    const followUps = resolveFastFollowUps();
-    if (followUps === null) return isTimerEditShape(text);
-    return followUps.read(text, resolveFastVoiceTimers())?.parsed !== undefined;
-  }
-
-  /**
-   * True when his words, as heard, are something a gate in `handleUtterance` acts on without the
-   * model: her name, "stop reading", a fast command or a follow-up to one, a voice command, a
-   * stop, silence, takeover or cancel, or a read-back. Each is asked with that gate's own helper
-   * and arguments. Words opening with her name count at once; any others reach the gates whole,
-   * as `said`. No word he taught may make such words her echo (anti-goal 1): for them only the
-   * raw echo checks run, as before D1.
-   */
-  async function commandAsHeard(text: string): Promise<boolean> {
-    const { character, voice } = deps.config.value;
-    if (afterWakeName(text, voice.otherNames, character.displayName) !== null) return true;
-    const wakeNames = [character.displayName, ...voice.otherNames].filter(
-      (name) => name.trim().length > 0,
-    );
-    return (
-      isSpeechPhrase(text, herFullName(character)) ||
-      parseFastVoiceCommand(text) !== null ||
-      followUpAsHeard(text) ||
-      classifyControlCommand(text, { wakeNames }) !== null ||
-      readBackAsk(text) !== null ||
-      // Nothing is run: no handlers, and a dry run.
-      (await dispatchVoiceCommand(text, {}, { dryRun: true })).matched
-    );
-  }
-
-  /**
-   * Whether a practice he runs (phase 9 E1) takes his words here, before the brain. It takes a
-   * practice word, under "Which part?" too; while "Which part?" is asked, any other words as his
-   * pick; while "Did it work?" is asked, his yes or no within the answer window. Any other words
-   * while "Did it work?" is asked close it unanswered (stored as none) and go on. Words a safety
-   * gate acts on (a stop, cancel, quiet, takeover, hands-off, a fast command or a follow-up to
-   * one) are never taken; her name before his words is read past. The caller never asks about
-   * words over a read-out, which may be hers. In preview nothing is sent. Attached, words her
-   * daemon did not act on go on as well. It never throws: whatever fails here, his words still
-   * reach every gate after it.
-   */
-  async function practiceTakes(
-    said: string,
-    fastAsHeard: boolean,
-    isAttached: boolean,
-    isDryRun: boolean,
-  ): Promise<boolean> {
-    try {
-      const practice = runningPractice(isAttached);
-      if (practice === null) return false;
-      const { character, voice } = deps.config.value;
-      const wakeNames = [character.displayName, ...voice.otherNames].filter(
-        (name) => name.trim().length > 0,
-      );
-      // "Astra, yes" means the same with her name required or not; her name alone is no words.
-      const heard = afterWakeName(said, voice.otherNames, character.displayName) ?? said;
-      if (heard.trim().length === 0) return false;
-      const safety =
-        fastAsHeard ||
-        classifyControlCommand(said, { wakeNames }) !== null ||
-        (heard !== said &&
-          (parseFastVoiceCommand(heard) !== null ||
-            followUpAsHeard(heard) ||
-            classifyControlCommand(heard, { wakeNames }) !== null));
-      const word = safety ? null : parsePracticeWord(heard);
-      const send = async (action: PracticeAction, pick?: string): Promise<boolean> =>
-        isDryRun || (await practice.command(action, pick));
-      if (practice.asking === "did-it-work") {
-        // Only his next words answer it, and only within the window, as the run counts it: a
-        // yes said later is unrelated words.
-        const inTime = practice.askedAt !== null && nowMs() - practice.askedAt <= ANSWER_WINDOW_MS;
-        if ((word === "yes" || word === "no") && inTime) return await send(word);
-        // Any other words close it unanswered, then go on as they would.
-        if (!isDryRun) practice.end();
-        return false;
-      }
-      if (safety) return false;
-      if (word !== null && word !== "yes" && word !== "no") return await send(word);
-      if (practice.asking !== "which-part") return false;
-      // Any other words are his pick (a number, or a step's title words), unless another gate
-      // answers them without the brain ("stop coaching", "read me the exact command"), or they
-      // are longer than any part's name.
-      if (heard.length > PRACTICE_PICK_MAX) return false;
-      const otherGate =
-        readBackAsk(heard) !== null ||
-        isSpeechPhrase(heard, herFullName(character)) ||
-        (await dispatchVoiceCommand(heard, {}, { dryRun: true })).matched;
-      if (otherGate) return false;
-      return await send("pick", heard);
-    } catch (error) {
-      warnPractice(error);
-      return false;
-    }
   }
 
   async function handleUtterance(
@@ -2048,8 +1355,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         incrementRoutingUtterances: () => {
           routingUtterances += 1;
         },
-        cancelCalledTimer,
-        reportListener,
+        cancelCalledTimer: holdState.cancelCalledTimer,
+        reportListener: holdState.reportListener,
         isListening: () => listening,
         getCallHushingSignalState: () => callHushingSignalState,
         nameRequired,
@@ -2057,7 +1364,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         notForHer,
         isListenEcho,
         correctedEchoCopy,
-        commandAsHeard,
+        commandAsHeard: practiceGates.commandAsHeard,
         conversationOpen,
         setLastNamedAt: (ts) => {
           lastNamedAt = ts;
@@ -2075,7 +1382,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         getVoiceBackend: () => voiceBackend,
         stopSpeaking,
         resumeSpeaking,
-        heldNow,
+        heldNow: holdState.heldNow,
         answeredWithoutBrain,
         takeUtteranceTonePcm,
         setLastSpeechInputEndedAtMs: (ts) => {
@@ -2083,10 +1390,10 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         },
         resolveFastVoiceTimers,
         resolveFastFollowUps,
-        practiceTakes,
+        practiceTakes: practiceGates.practiceTakes,
         resolveGuidedCoach: () => resolveGuidedCoach() ?? null,
         setListening,
-        endPracticeAsStopped,
+        endPracticeAsStopped: practiceGates.endPracticeAsStopped,
         resolveControlSeparation,
         setLastControlReceiptState: (receipt) => {
           lastControlReceiptState = receipt;
@@ -2118,19 +1425,14 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         vocabularyNow,
         languageNow: () => deps.config.value.language,
         resolveSpatialBinder,
-        ensureTalkerReasoner,
+        ensureTalkerReasoner: talkerStreaming.ensureTalkerReasoner,
         getActivePrefetcher: () => activePrefetcher,
         setLastUserVocalTone: (tone) => {
           lastUserVocalTone = tone;
         },
-        getActiveTalkerTurnId: () => activeTalkerTurnId,
-        setActiveTalkerTurnId: (id) => {
-          activeTalkerTurnId = id;
-        },
-        nextTalkerTurnSeq: () => {
-          talkerTurnSeq += 1;
-          return talkerTurnSeq;
-        },
+        getActiveTalkerTurnId: talkerStreaming.getActiveTalkerTurnId,
+        setActiveTalkerTurnId: talkerStreaming.setActiveTalkerTurnId,
+        nextTalkerTurnSeq: talkerStreaming.nextTalkerTurnSeq,
         getActiveVoiceBusTurnId: () => activeVoiceBusTurnId,
         setActiveVoiceBusTurnId: (id) => {
           activeVoiceBusTurnId = id;
@@ -2138,12 +1440,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         setActiveTurnSpeechInputEndedAtMs: (ts) => {
           activeTurnSpeechInputEndedAtMs = ts;
         },
-        setLastTalkerBackchannel: (snap) => {
-          lastTalkerBackchannel = snap;
-        },
-        setLastTalkerAutoDelegation: (snap) => {
-          lastTalkerAutoDelegation = snap;
-        },
+        setLastTalkerBackchannel: talkerStreaming.setLastTalkerBackchannel,
+        setLastTalkerAutoDelegation: talkerStreaming.setLastTalkerAutoDelegation,
         setSpeakThisReply: (on) => {
           speakThisReply = on;
         },
@@ -2151,10 +1449,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
           trackTts = on;
         },
         resolveResourceGovernor,
-        resolveCoResidentBrainParamsB,
-        setLastOmniEarSnapshot: (snap) => {
-          lastOmniEarSnapshot = snap;
-        },
+        resolveCoResidentBrainParamsB: talkerStreaming.resolveCoResidentBrainParamsB,
+        setLastOmniEarSnapshot: talkerStreaming.setLastOmniEarSnapshot,
       },
       text,
       sttMs,
@@ -2188,7 +1484,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       listener.reset();
       clearUtterancePcm();
       stopSpeaking({ suppressBargeIn: true });
-      noWordsComing();
+      holdState.noWordsComing();
       sendVoice({ type: "state", state: "off" });
       if (deps.config.value.voice.speak === "never") {
         void OnnxVoice.disposeSharedEngines().catch(() => undefined);
@@ -2219,7 +1515,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     });
     Promise.all([warmEars, warmVoice])
       .then(() => {
-        if (listener === ears) noteHearingOk();
+        if (listener === ears) repairSurface.noteHearingOk();
         if (!listening) return;
         sendVoice({ type: "state", state: "listening" });
         if (!canSpeak) {
@@ -2239,9 +1535,9 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
           message: `Voice could not start: ${error instanceof Error ? error.message : String(error)}`,
         });
         // Not one being swapped out: listening stopped because a part broke, not because he chose.
-        if (listener === ears && !rebuildingVoice && !isBenignFailure(error)) {
+        if (listener === ears && !rebuildingVoice && !repairSurface.isBenignFailure(error)) {
           if (stillWanted) resumeListening = true;
-          noteRepairError(earsFailed ? "hearing-error" : "voice-error", error);
+          repairSurface.noteRepairError(earsFailed ? "hearing-error" : "voice-error", error);
         }
       });
   }
@@ -2260,11 +1556,11 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       builtInVoiceFor,
       resolveResourceGovernor,
       isGameModeActive: () => gameModeActive,
-      resolveCoResidentBrainParamsB,
+      resolveCoResidentBrainParamsB: talkerStreaming.resolveCoResidentBrainParamsB,
       currentProsody,
       getLastUserVocalTone: () => lastUserVocalTone,
-      noteVoiceOk,
-      noteHearingOk,
+      noteVoiceOk: repairSurface.noteVoiceOk,
+      noteHearingOk: repairSurface.noteHearingOk,
       cancelVoicedActivityFiller,
       setHasEmittedAudioForTurn: (on) => {
         hasEmittedAudioForTurn = on;
@@ -2279,15 +1575,15 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       },
       isTrackTts: () => trackTts,
       tellVoiceNeedsDownload,
-      noteRepairError,
-      resolveStreamingConfig,
-      handleStreamingPartial,
-      resolveStreamingTtsTierOptions,
+      noteRepairError: repairSurface.noteRepairError,
+      resolveStreamingConfig: talkerStreaming.resolveStreamingConfig,
+      handleStreamingPartial: talkerStreaming.handleStreamingPartial,
+      resolveStreamingTtsTierOptions: talkerStreaming.resolveStreamingTtsTierOptions,
       triggerSpeechInterruption,
       isListening: () => listening,
       captureSpatialForTurn,
-      clearCalledTimer,
-      reportListener,
+      clearCalledTimer: holdState.clearCalledTimer,
+      reportListener: holdState.reportListener,
       setPendingVadTrimmedAudio: (audio) => {
         pendingVadTrimmedAudio = audio;
       },
@@ -2297,11 +1593,11 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         routingUtterances = Math.max(0, routingUtterances - 1);
       },
       getRoutingUtterances: () => routingUtterances,
-      afterRouting,
-      isCalledWait: () => calledWait,
-      heldNow,
-      startCalledTimer,
-      release,
+      afterRouting: holdState.afterRouting,
+      isCalledWait: holdState.isCalledWait,
+      heldNow: holdState.heldNow,
+      startCalledTimer: holdState.startCalledTimer,
+      release: holdState.release,
       incrementNoWordResumes: () => {
         noWordResumes += 1;
         return noWordResumes;
@@ -2412,7 +1708,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         micMuted = true;
         // No words will come to end a pause, or a hold.
         if (speaker?.paused) stopSpeaking({ preserveActiveTurn: true, suppressBargeIn: true });
-        noWordsComing();
+        holdState.noWordsComing();
         // Listening paused for a rebuild is still his listening: unmuting brings it back.
         listeningBeforeMicMute = listening || pausedForRebuild;
         if (listening) {
@@ -2566,11 +1862,9 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         busNowMs,
         getSpeaker: () => speaker,
         getVoiceBackend: () => voiceBackend,
-        getActiveTalkerReasoner: () => activeTalkerReasoner,
-        getActiveTalkerTurnId: () => activeTalkerTurnId,
-        setActiveTalkerTurnId: (id) => {
-          activeTalkerTurnId = id;
-        },
+        getActiveTalkerReasoner: talkerStreaming.getActiveTalkerReasoner,
+        getActiveTalkerTurnId: talkerStreaming.getActiveTalkerTurnId,
+        setActiveTalkerTurnId: talkerStreaming.setActiveTalkerTurnId,
         getActiveVoiceBusTurnId: () => activeVoiceBusTurnId,
         setActiveVoiceBusTurnId: (id) => {
           activeVoiceBusTurnId = id;
@@ -2631,19 +1925,13 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         setCurrentMood: (mood) => {
           currentMood = mood;
         },
-        currentStreamingTtsTier,
+        currentStreamingTtsTier: talkerStreaming.currentStreamingTtsTier,
         emitGatedReplySentence,
         playMicroFiller,
-        setToldListenerState: (state) => {
-          toldListenerState = state;
-        },
-        setBrainHeld: (held) => {
-          brainHeld = held;
-        },
-        isHoldInFlight: () => holdInFlight,
-        setSettledWhileInFlight: (settled) => {
-          settledWhileInFlight = settled;
-        },
+        setToldListenerState: holdState.setToldListenerState,
+        setBrainHeld: holdState.setBrainHeld,
+        isHoldInFlight: holdState.isHoldInFlight,
+        setSettledWhileInFlight: holdState.setSettledWhileInFlight,
       },
       event,
     );
@@ -2687,16 +1975,14 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
 
   async function dispose(): Promise<void> {
     cancelVoicedActivityFiller();
-    cancelCalledTimer();
+    holdState.cancelCalledTimer();
     unsubscribeCallHushing?.();
     clearUtterancePcm();
     activePrefetcher?.dispose();
     activePrefetcher = null;
     await activeStreamingCascade?.dispose().catch(() => undefined);
     activeStreamingCascade = null;
-    activeTalkerReasoner?.dispose();
-    activeTalkerReasoner = null;
-    activeTalkerTurnId = null;
+    talkerStreaming.disposeTalker();
     activeVoiceBusTurnId = null;
     activeTurnSpeechInputEndedAtMs = null;
     if (ownsUtteranceBus) {
@@ -2717,183 +2003,29 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     await OnnxVoice.disposeSharedEngines();
   }
 
-  // --- Her self-repair's view of this voice and listener (Task 8's API, as the daemon's) ---
-
-  /**
-   * Not breakage: a model he never allowed to be fetched, work that was stopped, or an error that
-   * says the request was wrong or the voice busy (the daemon's list, Task 8).
-   */
-  function isBenignFailure(error: unknown): boolean {
-    if (isHelperModelNotDownloaded(error)) return true;
-    const { name, code } = (error ?? {}) as { name?: unknown; code?: unknown };
-    return name === "AbortError" || (typeof code === "string" && NOT_BREAKAGE_CODES.has(code));
-  }
-
-  function markBroken(kind: "voice-error" | "hearing-error", error: unknown): void {
-    if (kind === "voice-error") {
-      // The last failure decides: a voice that now fails some other way is broken again.
-      voiceOffline = false;
-      voiceBroken = true;
-      voiceErrorClass = classifyError(error);
-    } else {
-      hearingBroken = true;
-      hearingErrorClass = classifyError(error);
-    }
-  }
-
-  /**
-   * Her voice refused because offline mode bars a file it wanted (item 7): nothing a rebuild or a
-   * reload can change here, so it reads as off until it next speaks, and no repair starts.
-   */
-  function noteOffline(kind: "voice-error" | "hearing-error", error: unknown): boolean {
-    if (kind !== "voice-error" || !isOfflineRefusal(error)) return false;
-    voiceOffline = true;
-    return true;
-  }
-
-  /** Marks the part broken and hints her self-repair, with the kind only. */
-  function noteRepairError(kind: "voice-error" | "hearing-error", error: unknown): void {
-    if (noteOffline(kind, error) || isBenignFailure(error)) return;
-    markBroken(kind, error);
-    try {
-      deps.onRepairHint?.(kind);
-    } catch {
-      // A hint must never break speaking or listening.
-    }
-  }
-
-  function noteVoiceOk(): void {
-    voiceBroken = false;
-    voiceOffline = false;
-    voiceErrorClass = null;
-  }
-
-  function noteHearingOk(): void {
-    hearingBroken = false;
-    hearingErrorClass = null;
-  }
-
-  /** True while her speech runs on the expressive GPU voice; false while that is yielded. */
-  function expressiveGpuActive(): boolean {
-    if (!(voiceBackend instanceof ExpressiveGpuTtsBackend)) return false;
-    const status = voiceBackend.status();
-    return status.enabled && status.activeBackend === "expressive-gpu" && !status.gameModeYielded;
-  }
-
-  /**
-   * The cpu-voice work-around: the expressive voice's own game yield, in memory only. No setting
-   * changes; it lasts until the next rebuild of the voice, or until a real game ends.
-   */
-  async function dropGpuVoice(): Promise<void> {
-    const backend = voiceBackend;
-    if (!(backend instanceof ExpressiveGpuTtsBackend)) {
-      throw new Error("Her voice is not on the graphics card.");
-    }
-    await backend.yieldForGame();
-  }
-
-  /** Waits out a rebuild in flight, so a check never reaches a voice or listener being let go. */
-  async function repairCheck<T>(work: () => Promise<T>): Promise<T> {
-    repairChecks += 1;
-    try {
-      await voiceRebuild.catch(() => undefined);
-      return await work();
-    } finally {
-      repairChecks -= 1;
-    }
-  }
-
-  /** One `createVoice` rebuilds the voice and the listener together, so both repairs use it. */
-  async function repairRebuild(): Promise<void> {
-    const wanted = listening || resumeListening;
-    const choices = listenChoices;
-    try {
-      await queueRebuild(true);
-      // Listening stopped only because it broke: back on. A choice of his since cleared this.
-      if (resumeListening && !micMuted) {
-        resumeListening = false;
-        applyListening(true);
-      }
-    } catch (error) {
-      // A rebuild that failed midway left listening off: still wanted, unless he chose since.
-      if (wanted && choices === listenChoices && !listening && !micMuted) resumeListening = true;
-      throw error;
-    } finally {
-      // Her gaze follows the state events: after a rebuild, done or cut short, a fresh one lets
-      // it go, through `sendVoice` (3cfb4f). Listening back on has sent its own ("starting",
-      // then "listening" or "off"), so this never says "listening" before the models are warm.
-      if (!listening) sendVoice({ type: "state", state: "off" });
-    }
-  }
-
-  const repair: DesktopVoiceRepair = {
-    voice: {
-      rebuild: repairRebuild,
-      synthTest: () =>
-        repairCheck(async () => {
-          const backend = voiceBackend;
-          if (backend === null) throw new Error("Her voice is not built.");
-          try {
-            // Straight on the engine, never through the Speaker: never played, never sent.
-            const { samples, sampleRate } = await backend.synthesize(TEST_PHRASE, "en");
-            noteVoiceOk();
-            return { samples, sampleRate };
-          } catch (error) {
-            if (!noteOffline("voice-error", error) && !isBenignFailure(error)) {
-              markBroken("voice-error", error);
-            }
-            throw error;
-          }
-        }),
-      state: () => {
-        // Off: he turned her voice off or muted it, it rests for a game, or its model is not
-        // here and may not be fetched (or offline mode barred a file it wanted).
-        if (deps.config.value.voice.speak === "never" || voiceMuted || gameModeActive) return "off";
-        if ((voiceBackend?.modelsMissing?.().length ?? 0) > 0 || voiceOffline) return "off";
-        return voiceBroken ? "broken" : "ok";
-      },
-      lastErrorClass: () => voiceErrorClass,
-      cantFixHere: () => (voiceOffline ? VOICE_OFFLINE_NOTE : null),
-      usesGpu: expressiveGpuActive,
-      // Offered only while the expressive GPU voice is in use: that is what it drops.
-      get cpuFallback(): (() => Promise<void>) | undefined {
-        return expressiveGpuActive() ? dropGpuVoice : undefined;
-      },
+  const repairSurface = createVoiceRepairSurface({
+    deps,
+    getVoiceBackend: () => voiceBackend,
+    getSpeaker: () => speaker,
+    getListener: () => listener,
+    getVoiceRebuild: () => voiceRebuild,
+    queueRebuild,
+    applyListening,
+    sendVoice,
+    isListening: () => listening,
+    isResumeListening: () => resumeListening,
+    setResumeListening: (on) => {
+      resumeListening = on;
     },
-    hearing: {
-      rebuild: repairRebuild,
-      transcribe: (samples16k) =>
-        repairCheck(async () => {
-          const current = listener;
-          if (current === null) throw new Error("Her hearing is not built.");
-          try {
-            const text = await current.transcribeQueued(samples16k);
-            noteHearingOk();
-            return text;
-          } catch (error) {
-            if (!isBenignFailure(error)) markBroken("hearing-error", error);
-            throw error;
-          }
-        }),
-      state: () => {
-        // Off: the mic is muted, he has not asked her to listen, or the models are not here and
-        // may not be fetched. Listening that broke is still wanted.
-        if (micMuted || (!listening && !resumeListening) || listener === null) return "off";
-        if (listener.modelsMissing().length > 0) return "off";
-        return hearingBroken ? "broken" : "ok";
-      },
-      lastErrorClass: () => hearingErrorClass,
-    },
-    inUse: () =>
-      repairChecks > 0 ||
-      speakerPlaying ||
-      speaker?.quiet === false ||
-      // A spoken reply still being written: a rebuild in a gap would leave the rest unspoken.
-      (replyOpen && speakThisReply) ||
-      listener?.busy() === true,
-    held: heldNow,
-    speakerPaused: () => speaker?.paused === true,
-  };
+    getListenChoices: () => listenChoices,
+    isMicMuted: () => micMuted,
+    isVoiceMuted: () => voiceMuted,
+    isGameModeActive: () => gameModeActive,
+    isSpeakerPlaying: () => speakerPlaying,
+    isReplyOpen: () => replyOpen,
+    isSpeakThisReply: () => speakThisReply,
+    heldNow: holdState.heldNow,
+  });
 
   return {
     setListening,
@@ -2905,10 +2037,10 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     callHushingSignal: () => ({ ...callHushingSignalState }),
     callHushingState: () => activeCallHushingMonitor?.getState() ?? null,
     setExplicitPushToTalk,
-    expressiveTtsStatus,
+    expressiveTtsStatus: talkerStreaming.expressiveTtsStatus,
     stopSpeaking,
     sayPracticeLine,
-    notePracticePayload,
+    notePracticePayload: practiceGates.notePracticePayload,
     getUtteranceBus: () => utteranceBus,
     utteranceBus: () => utteranceBus,
     getUtteranceBusTelemetry: () => utteranceBus.getTelemetry(),
@@ -2940,24 +2072,15 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     aec3: () => activeAec3,
     speculativePrefetcher: () => activePrefetcher,
     streamingCascade: () => activeStreamingCascade,
-    streamingTtsTier: currentStreamingTtsTier,
-    talkerReasoner: () => activeTalkerReasoner,
+    streamingTtsTier: talkerStreaming.currentStreamingTtsTier,
+    talkerReasoner: talkerStreaming.getActiveTalkerReasoner,
     selfEchoDetector: () => selfEchoDetector,
     sayWord,
     activeReplySignal: () => activeReplyAbort?.signal ?? null,
-    delegateTalkerReasonerTool,
-    lastTalkerDelegation: () => (lastTalkerAutoDelegation ? { ...lastTalkerAutoDelegation } : null),
-    talkerReasonerStatus: () => {
-      const { optedIn, options } = resolveTalkerEligibilityOptions();
-      return {
-        optedIn,
-        eligibility: evaluateTalkerReasonerEligibility(options),
-        lastBackchannel: lastTalkerBackchannel ? { ...lastTalkerBackchannel } : null,
-        lastDelegation: lastTalkerAutoDelegation ? { ...lastTalkerAutoDelegation } : null,
-        utteranceBus: utteranceBus.getTelemetry(),
-      };
-    },
-    lastOmniEarStatus: () => (lastOmniEarSnapshot ? { ...lastOmniEarSnapshot } : null),
+    delegateTalkerReasonerTool: talkerStreaming.delegateTalkerReasonerTool,
+    lastTalkerDelegation: talkerStreaming.getLastTalkerAutoDelegation,
+    talkerReasonerStatus: talkerStreaming.talkerReasonerStatus,
+    lastOmniEarStatus: talkerStreaming.getLastOmniEarSnapshot,
     processStreamingMicFrame,
     fillerCache: () => fillerCache,
     designedVoices: () => designedVoices,
@@ -2969,6 +2092,6 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     yieldForGame,
     resumeAfterGame,
     dispose,
-    repair,
+    repair: repairSurface.repair,
   };
 }
