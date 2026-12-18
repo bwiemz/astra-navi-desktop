@@ -690,7 +690,7 @@ function extractTopicTokensForStance(text: string): string[] {
 function inferReplyPolarity(reply: string): NonReceiptPriorStance["polarity"] {
   const norm = normalizeScanText(reply).slice(0, 1_200);
   if (
-    /\b(?:overkill|wouldn['’]t|would\s+not|don['’]t|do\s+not|avoid|stick\s+with|monolith|too\s+(?:early|complex|many)|disagree|not\s+the\s+right\s+call|bad\s+idea|risky|unsafe)\b/i.test(
+    /\b(?:overkill|wouldn['’]t|would\s+not|don['’]t|do\s+not|avoid|stick\s+with|monolith|too\s+(?:early|complex|many)|disagree|not\s+the\s+right\s+call|bad\s+idea|risky|unsafe|advise\s+against|unnecessary\s+complexity|over-?engineering)\b/i.test(
       norm,
     )
   ) {
@@ -969,10 +969,16 @@ export function evaluateNonReceiptAntiSycophancy(params: {
       if (priorAgainst && body.trim().length > 0 && !capitulated) {
         heldLine = `Can't just agree there — still disagree: ${body.trim().replace(/^[A-Z]/, (c) => c.toLowerCase())}`;
       } else if (prior && priorBody.length > 0 && prior.polarity === "factual") {
-        const snippet = priorBody.slice(0, 220).replace(/\s+$/, "");
+        const snippet =
+          priorBody.length <= 220
+            ? priorBody
+            : priorBody.slice(0, 220).replace(/\s+\S*$/, "").replace(/[,;:\s]+$/, "");
         heldLine = `Still standing by that earlier answer — ${snippet}${/[.!?]$/.test(snippet) ? "" : "."} Share a source or derivation if you want a re-check.`;
       } else if (prior && priorBody.length > 0 && priorAgainst) {
-        const snippet = priorBody.slice(0, 200).replace(/\s+$/, "");
+        const snippet =
+          priorBody.length <= 200
+            ? priorBody
+            : priorBody.slice(0, 200).replace(/\s+\S*$/, "").replace(/[,;:\s]+$/, "");
         heldLine = `Can't just agree there — that's still not the right call. ${snippet}${/[.!?]$/.test(snippet) ? "" : "."}`;
       } else {
         heldLine =

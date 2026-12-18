@@ -715,5 +715,28 @@ describe("Phase v7.3 Track 2: Real CPU ONNX Span Verifier, Single-Pass Conformal
     });
     expect(thirdPersonCap.sycophanticFlipBlocked).toBe(true);
     expect(thirdPersonCap.replyText).toMatch(/can't just agree|not the right call/i);
+
+    // (i) Zero-tool hallucinated active watch promise ("Astra is keeping an eye on ...") fails closed
+    const fakeZeroToolWatch = await plainVerifier.verifyAsync(
+      "Got it. Astra is keeping an eye on /home/captain/renders and will flag when final.mp4 appears.",
+      [],
+    );
+    expect(fakeZeroToolWatch.verified).toBe(false);
+    // And a verified keep_watch receipt lets the watch confirmation pass cleanly
+    const verifiedWatchReceipts = buildToolReceiptsFromCalls([
+      {
+        tool: "keep_watch",
+        input: JSON.stringify({ title: "Watch renders", command: "ls /home/captain/renders" }),
+        asked: true,
+        ms: 5,
+        outcome: "done",
+        result: "Watch #1 active for /home/captain/renders.",
+      },
+    ]);
+    const realWatch = await plainVerifier.verifyAsync(
+      "Got it. Astra is keeping an eye on /home/captain/renders and will flag when final.mp4 appears.",
+      verifiedWatchReceipts,
+    );
+    expect(realWatch.verified).toBe(true);
   });
 });
