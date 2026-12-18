@@ -58,6 +58,8 @@ import type {
   MicHotplugState,
   PipeWireAecStatusView,
   PipeWireAecToggleRequest,
+  SmartTurnConfigureRequest,
+  SmartTurnStatusView,
   VoiceStudioPackBuildRequest,
   VoiceStudioPackResultView,
 } from "./nativeVoiceIpc.ts";
@@ -1720,6 +1722,11 @@ export interface SettingsBridge {
   householdRooms?: HouseholdRoomsBridge;
   /** Roadmap v6.3 Track 2: 4-Device Continuity Lease Ledger & Embodiment (Reachy Mini) controls. */
   continuityReachy?: ContinuityReachyBridge;
+  /** Phase v7.0 Track 2: Smart Turn v3 ONNX audio endpointing status, threshold, and hold-nod controls. */
+  smartTurn?: {
+    getStatus(): Promise<SmartTurnStatusView>;
+    configure(patch: SmartTurnConfigureRequest): Promise<SmartTurnStatusView>;
+  };
 }
 
 export type PosturePresetId = "companion" | "desktop-helper" | "full-ship-ai";

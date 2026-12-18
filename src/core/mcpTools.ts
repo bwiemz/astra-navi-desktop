@@ -1684,3 +1684,42 @@ export function createMcpTools(
 
   return Object.fromEntries(entries) as ChatSessionModelFunctions;
 }
+
+/**
+ * Pure read-only descriptor extraction for `DeferredToolCatalog` and Workbench *Tool Catalog & Search*.
+ * Uses the exact same metadata sanitization, schema normalization, and pinned SHA-256 lookup as `createMcpTools`.
+ */
+export function createDeferredMcpDescriptors(hub: McpHub): Array<{
+  name: string;
+  serverId: string;
+  serverLabel: string;
+  description: string;
+  paramsSchema: McpObjectParamsSchema;
+  readOnly: boolean;
+  schemaSha256: string;
+  tags: string[];
+}> {
+  return hub
+    .listPrefixedTools()
+    .sort((a, b) => a.fullName.localeCompare(b.fullName))
+    .slice(0, MAX_REGISTERED_MCP_TOOLS)
+    .map(({ fullName, serverId, tool }) => {
+      const serverLabel = sanitizeMcpMetadataText(
+        hub.getClient(serverId)?.config.name?.trim() || serverId,
+        64,
+      );
+      const baseDesc =
+        cleanDescription(tool.description, MAX_DESC_CHARS) ||
+        `Call ${tool.name} on MCP server ${serverLabel}.`;
+      return {
+        name: fullName,
+        serverId,
+        serverLabel,
+        description: `[MCP: ${serverLabel}] ${baseDesc}`,
+        paramsSchema: normalizeMcpParamsSchema(tool.inputSchema),
+        readOnly: hub.isReadOnlyTool(fullName),
+        schemaSha256: hub.getPinnedToolSha256(serverId, tool.name) ?? computeMcpToolDigest(tool),
+        tags: [serverId, serverLabel, tool.name],
+      };
+    });
+}

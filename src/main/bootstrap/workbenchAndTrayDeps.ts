@@ -80,6 +80,7 @@ export function buildWorkbenchControllerDeps(ctx: {
     } as never,
     recall: () => ctx.getDaemon()?.getRecall() ?? null,
     brain: () => ctx.getDaemon()?.getBrain() ?? null,
+    mcpHub: () => ctx.getDaemon()?.getMcpHub() ?? null,
     roomProtocols: () => ctx.getDaemon()?.getRoomProtocols() ?? null,
     projectGraph: () => ctx.getDaemon()?.getProjectGraph() ?? null,
     a2aFleet: () => ctx.getDaemon()?.getA2aFleet() ?? null,

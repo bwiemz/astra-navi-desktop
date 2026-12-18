@@ -88,6 +88,7 @@ import { mountPluginsFormalBadgePanel } from "./settings/pluginsFormalBadgeContr
 import { mountDreamingCompartmentsPanel } from "./settings/dreamingCompartmentsController.ts";
 import { mountHouseholdRoomsPanel } from "./settings/householdRoomsController.ts";
 import { mountReachyEmbodimentPanel } from "./settings/reachyEmbodimentController.ts";
+import { mountSmartTurnPanel } from "./settings/smartTurnController.ts";
 import {
   showTacticalOfficer,
   showTacticalOfficerStatus,
@@ -801,6 +802,7 @@ mountPluginsFormalBadgePanel(bridge, { autoLoad: true });
 mountDreamingCompartmentsPanel(bridge, { autoLoad: true });
 mountHouseholdRoomsPanel(bridge, { autoLoad: true });
 mountReachyEmbodimentPanel(bridge, { autoLoad: true });
+mountSmartTurnPanel(bridge, { autoLoad: true });
 wireTacticalOfficer(show, save);
 bridge.onWebcamStatus?.(showWebcamStatus);
 bridge.onPerchStatus?.(showPerchStatus);

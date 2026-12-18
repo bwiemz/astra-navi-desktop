@@ -513,6 +513,8 @@ export type VoiceEvent =
   | { type: "state"; state: VoiceState; forHer?: boolean }
   /** What was just heard began with her name. Carries no text: it only turns her gaze. */
   | { type: "addressed" }
+  /** Subtle non-interrupting avatar backchannel nod on Smart Turn v3 hesitation hold (`> 600 ms`). */
+  | { type: "hold-nod"; silenceMs: number; probability: number; amplitude: number }
   /** What the user was understood to have said. */
   /** `from` names the device, for a message sent from one of the user's other devices. */
   /** `noReply` is true for something heard that she will not answer (her name alone). */

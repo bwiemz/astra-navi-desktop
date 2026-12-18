@@ -62,6 +62,12 @@ import type {
   A2aFleetSnapshot,
   A2aFleetWorkbenchBridge,
 } from "../shared/v64A2aFleetIpc.ts";
+import type {
+  ToolCatalogSearchRequest,
+  ToolCatalogSearchResponse,
+  ToolCatalogSnapshotView,
+  ToolCatalogWorkbenchBridge,
+} from "../shared/v70ToolCatalogIpc.ts";
 import { WORKBENCH_TABS, type WorkbenchBridge, type WorkbenchTab } from "../shared/workbench.ts";
 
 const VALID_TABS = new Set<string>(WORKBENCH_TABS.map((t) => t.id));
@@ -232,6 +238,14 @@ const a2aFleet: A2aFleetWorkbenchBridge = {
     ipcRenderer.invoke("a2a-fleet:abort-mission", missionId, reason) as Promise<A2aFleetActionResult>,
 };
 
+const toolCatalog: ToolCatalogWorkbenchBridge = {
+  getSnapshot: () =>
+    ipcRenderer.invoke("tool-catalog:snapshot") as Promise<ToolCatalogSnapshotView>,
+  search: (request: ToolCatalogSearchRequest) =>
+    ipcRenderer.invoke("tool-catalog:search", request) as Promise<ToolCatalogSearchResponse>,
+  sync: () => ipcRenderer.invoke("tool-catalog:sync") as Promise<ToolCatalogSnapshotView>,
+};
+
 const workbench: WorkbenchBridge = {
   missionControl,
   studioTools,
@@ -239,6 +253,7 @@ const workbench: WorkbenchBridge = {
   webMcp,
   projectGraph,
   a2aFleet,
+  toolCatalog,
   onSelectTab: (cb: (tab: WorkbenchTab) => void) => {
     const listener = (_event: Electron.IpcRendererEvent, tab: string): void => {
       if (VALID_TABS.has(tab)) cb(tab as WorkbenchTab);
@@ -260,3 +275,4 @@ contextBridge.exposeInMainWorld("wave2Control", wave2);
 contextBridge.exposeInMainWorld("webMcpControl", webMcp);
 contextBridge.exposeInMainWorld("projectGraphControl", projectGraph);
 contextBridge.exposeInMainWorld("a2aFleetControl", a2aFleet);
+contextBridge.exposeInMainWorld("toolCatalogControl", toolCatalog);

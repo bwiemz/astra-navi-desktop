@@ -39,7 +39,14 @@ import type { OpenLoopTracker } from "../core/openLoops.ts";
 import type { LessonsStore } from "../core/lessons.ts";
 import type { PracticeRuns } from "../core/practiceRun.ts";
 import type { ProjectWatchLedger } from "../core/projectWatchLedger.ts";
-import { type CallHushingState, type ExpressiveGpuTtsStatus, type MicDevicePreference, type MicHotplugState } from "../shared/nativeVoiceIpc.ts";
+import {
+  type CallHushingState,
+  type ExpressiveGpuTtsStatus,
+  type MicDevicePreference,
+  type MicHotplugState,
+  type SmartTurnConfigureRequest,
+  type SmartTurnStatusView,
+} from "../shared/nativeVoiceIpc.ts";
 import { benchmarkFirstLaunchHardware } from "../core/hardwareTuner.ts";
 import { type HelperModelKey, type HelperModelStatus } from "../core/helperModels.ts";
 import type { Initiative } from "../core/initiative.ts";
@@ -394,6 +401,10 @@ export interface SettingsIpcDeps {
   selectMicDevice?(pref: Partial<MicDevicePreference>): Promise<void> | void;
   callHushingState?(): CallHushingState | null;
   expressiveTtsStatus?(): ExpressiveGpuTtsStatus | null;
+  smartTurnStatus?(): SmartTurnStatusView | null;
+  configureSmartTurn?(
+    patch: SmartTurnConfigureRequest,
+  ): Promise<SmartTurnStatusView> | SmartTurnStatusView;
   dataDir?(): string;
   workspaceDir?(): string;
   memoryOs?(): MemoryOsStore | null;
@@ -1548,6 +1559,8 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       selectMicDevice: deps.selectMicDevice,
       callHushingState: deps.callHushingState,
       expressiveTtsStatus: deps.expressiveTtsStatus,
+      smartTurnStatus: deps.smartTurnStatus,
+      configureSmartTurn: deps.configureSmartTurn,
       dataDir: deps.dataDir,
     });
 

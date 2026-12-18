@@ -20,6 +20,8 @@ export const NATIVE_VOICE_IPC_CHANNELS = {
   liveRoomCalibrationRun: "voice:live-room-calibration-run",
   voiceStudioPackBuild: "voice:studio-pack-build",
   voiceStudioPackValidate: "voice:studio-pack-validate",
+  smartTurnStatus: "voice:smart-turn-status",
+  smartTurnConfigure: "voice:smart-turn-configure",
 } as const;
 
 export type NativeVoiceIpcChannel =
@@ -353,4 +355,34 @@ export interface VoiceStudioPackResultView {
   filesWritten: string[];
   violations: string[];
   message: string;
+}
+
+// --- Phase v7.0: Smart Turn v3 ONNX Audio Endpointing IPC Contracts -------
+
+export interface SmartTurnConfigureRequest {
+  /** Turn-completion sigmoid probability threshold (`0.35..0.95`). */
+  completeThreshold?: number;
+  /** Enable subtle non-interrupting avatar nods on hesitation holds (`> 600 ms`). */
+  holdNodEnabled?: boolean;
+}
+
+export interface SmartTurnStatusView {
+  modelId: string;
+  revision: string;
+  spdxLicense: string;
+  onnxOnDisk: boolean;
+  onnxSessionLoaded: boolean;
+  activeSource: "onnx-int8" | "prosody-lexical-fallback";
+  p50CpuMs: number | null;
+  p95CpuMs: number | null;
+  lastInferenceMs: number | null;
+  inferenceCount: number;
+  completeThreshold: number;
+  hesitationThreshold: number;
+  holdNodEnabled: boolean;
+  holdNodTriggerMs: number;
+  holdEventsCount: number;
+  commitCount: number;
+  lastDecision: "continue" | "commit" | "hold-hesitation" | null;
+  lastProbability: number | null;
 }
