@@ -170,6 +170,7 @@ import type {
   SmartHomeMatterBridge,
 } from "../shared/v62SmartHomeDreamingIpc.ts";
 import type { HouseholdRoomsBridge } from "../shared/v63HouseholdRoomsIpc.ts";
+import type { MemoryV7Bridge } from "../shared/v71MemoryIpc.ts";
 
 const bridge: SettingsBridge = {
   load: () => ipcRenderer.invoke("settings:load") as Promise<SettingsView>,
@@ -1314,6 +1315,38 @@ const bridge: SettingsBridge = {
         enabled,
         ...(licenseOverride !== undefined ? { licenseOverride } : {}),
       }) as ReturnType<HouseholdRoomsBridge["setDiarizationEnabled"]>,
+  },
+  memoryV7: {
+    snapshot: () =>
+      ipcRenderer.invoke("settings:memory-v7-snapshot") as ReturnType<MemoryV7Bridge["snapshot"]>,
+    ratifySkill: (input) =>
+      ipcRenderer.invoke("settings:memory-v7-skill-ratify", input) as ReturnType<
+        MemoryV7Bridge["ratifySkill"]
+      >,
+    revokeSkill: (input) =>
+      ipcRenderer.invoke("settings:memory-v7-skill-revoke", input) as ReturnType<
+        MemoryV7Bridge["revokeSkill"]
+      >,
+    recalibrateSkill: (input) =>
+      ipcRenderer.invoke("settings:memory-v7-skill-recalibrate", input) as ReturnType<
+        MemoryV7Bridge["recalibrateSkill"]
+      >,
+    configureVisual: (input) =>
+      ipcRenderer.invoke("settings:memory-v7-visual-configure", input) as ReturnType<
+        MemoryV7Bridge["configureVisual"]
+      >,
+    forgetVisualRecent: (input) =>
+      ipcRenderer.invoke("settings:memory-v7-visual-forget-recent", input ?? {}) as ReturnType<
+        MemoryV7Bridge["forgetVisualRecent"]
+      >,
+    forgetVisualApp: (input) =>
+      ipcRenderer.invoke("settings:memory-v7-visual-forget-app", input) as ReturnType<
+        MemoryV7Bridge["forgetVisualApp"]
+      >,
+    shredVisual: () =>
+      ipcRenderer.invoke("settings:memory-v7-visual-shred") as ReturnType<
+        MemoryV7Bridge["shredVisual"]
+      >,
   },
 };
 

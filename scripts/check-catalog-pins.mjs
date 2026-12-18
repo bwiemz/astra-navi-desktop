@@ -17,9 +17,11 @@ import { dirname, join, resolve } from "node:path";
 import process from "node:process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
+  auditOptInVisualMemoryPins,
   auditOptInVoiceModelPins,
   auditRollingModelCatalog,
 } from "../src/core/catalogPinning.ts";
+import { OPT_IN_VISUAL_MEMORY_HELPER_SPECS } from "../src/core/helperModels.ts";
 import { OPT_IN_VOICE_MODEL_PINS } from "../src/core/hubModelPins.ts";
 import { ROLLING_MODEL_CATALOG } from "../src/core/models.ts";
 
@@ -45,6 +47,7 @@ export async function checkCatalogPins(options = {}) {
 
   let catalog = ROLLING_MODEL_CATALOG;
   let optInVoicePins = Object.values(OPT_IN_VOICE_MODEL_PINS);
+  let optInVisualPins = Object.values(OPT_IN_VISUAL_MEMORY_HELPER_SPECS);
   if (root !== DEFAULT_REPO_ROOT) {
     const mod = await import(`${pathToFileURL(modelsPath).href}?t=${Date.now()}`);
     catalog = Array.isArray(mod.ROLLING_MODEL_CATALOG) ? mod.ROLLING_MODEL_CATALOG : [];
@@ -58,6 +61,17 @@ export async function checkCatalogPins(options = {}) {
     } else {
       optInVoicePins = [];
     }
+    const helperModelsPath = join(root, "src", "core", "helperModels.ts");
+    if (existsSync(helperModelsPath)) {
+      const helperMod = await import(`${pathToFileURL(helperModelsPath).href}?t=${Date.now()}`);
+      optInVisualPins =
+        helperMod.OPT_IN_VISUAL_MEMORY_HELPER_SPECS &&
+        typeof helperMod.OPT_IN_VISUAL_MEMORY_HELPER_SPECS === "object"
+          ? Object.values(helperMod.OPT_IN_VISUAL_MEMORY_HELPER_SPECS)
+          : [];
+    } else {
+      optInVisualPins = [];
+    }
   }
 
   const report = auditRollingModelCatalog(catalog);
@@ -65,16 +79,25 @@ export async function checkCatalogPins(options = {}) {
     optInVoicePins.length > 0
       ? auditOptInVoiceModelPins(optInVoicePins)
       : { ok: true, checkedEntries: 0, pinnedCount: 0, violations: [] };
-  const combinedViolations = [...report.violations, ...optInVoiceReport.violations];
-  const combinedOk = report.ok && optInVoiceReport.ok;
+  const optInVisualReport =
+    optInVisualPins.length > 0
+      ? auditOptInVisualMemoryPins(optInVisualPins)
+      : { ok: true, checkedEntries: 0, pinnedCount: 0, violations: [] };
+  const combinedViolations = [
+    ...report.violations,
+    ...optInVoiceReport.violations,
+    ...optInVisualReport.violations,
+  ];
+  const combinedOk = report.ok && optInVoiceReport.ok && optInVisualReport.ok;
   return {
     ...report,
     ok: combinedOk,
     violations: combinedViolations,
     optInVoiceAudit: optInVoiceReport,
+    optInVisualAudit: optInVisualReport,
     skipped: false,
     detail: combinedOk
-      ? `${report.pinnedCount}/${report.checkedEntries} ROLLING_MODEL_CATALOG entries + ${optInVoiceReport.pinnedCount}/${optInVoiceReport.checkedEntries} opt-in voice pins verified against 40-hex SHAs & v7 SPDX ban list`
+      ? `${report.pinnedCount}/${report.checkedEntries} ROLLING_MODEL_CATALOG entries + ${optInVoiceReport.pinnedCount}/${optInVoiceReport.checkedEntries} opt-in voice pins + ${optInVisualReport.pinnedCount}/${optInVisualReport.checkedEntries} opt-in visual/PII pins verified against 40-hex SHAs & v7 SPDX ban list`
       : combinedViolations.map((v) => `[${v.code}] ${v.detail}`).join("; "),
   };
 }

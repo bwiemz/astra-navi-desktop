@@ -236,8 +236,9 @@ export async function initializeBridgeAndWeb(
   });
 
   const screenTimelineEnabled = Boolean(
-    config.value.connectors.screenTimeline.enabled &&
-      config.value.connectors.screenTimeline.scopeConfirmed,
+    (config.value.connectors.screenTimeline.enabled &&
+      config.value.connectors.screenTimeline.scopeConfirmed) ||
+      config.value.visualEpisodic.enabled,
   );
   const screenTimeline = new ScreenTimelineConnector({
     dataDir: dataPath,
@@ -246,6 +247,10 @@ export async function initializeBridgeAndWeb(
     encryptedStore,
     exclusionPolicy,
     enabled: screenTimelineEnabled,
+    visualThumbnailsEnabled:
+      config.value.visualEpisodic.enabled && config.value.visualEpisodic.visualThumbnailsEnabled,
+    visualRetentionDays: config.value.visualEpisodic.visualRetentionDays,
+    maxThumbnailRingBytes: config.value.visualEpisodic.maxThumbnailRingMiB * 1024 * 1024,
     // Only consulted while the user has turned the connector on; never during a game.
     observer: {
       readActiveWindow: async () => {

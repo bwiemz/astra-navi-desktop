@@ -367,6 +367,8 @@ export function createDaemonRuntimeHandlers(
     getErasureReceiptStore: () => syncConnectors.getErasureReceiptStoreIfUnlocked(),
     getLessons: () => daemon.getLessons(),
     getStationContinuityHub: () => daemon.getReach()?.station?.continuityHub ?? null,
+    getCompiledSkills: () => daemon.getCompiledSkills(),
+    getScreenTimeline: () => daemon.getScreenTimeline(),
   });
 
   const configRecovery = createConfigRecoveryHandlers({

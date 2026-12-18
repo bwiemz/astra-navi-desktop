@@ -933,6 +933,18 @@ export const ConfigSchema = z.object({
     })
     .prefault({}),
   /**
+   * Phase v7.1 Track 2: Opt-In Privacy-Safe Visual Episodic Memory (`screenTimeline.ts` v2).
+   * Strictly Default OFF (`enabled: false`, `visualThumbnailsEnabled: false`), zero cold-boot writes.
+   */
+  visualEpisodic: z
+    .object({
+      enabled: z.boolean().default(false),
+      visualThumbnailsEnabled: z.boolean().default(false),
+      visualRetentionDays: z.number().int().min(7).max(30).default(7),
+      maxThumbnailRingMiB: z.number().int().min(1).max(256).default(256),
+    })
+    .prefault({}),
+  /**
    * Opt-in SA-8 Read-Only-First Live Personal Connectors (Draft-Only IMAP/JMAP Email,
    * Read-Only CalDAV Calendar, Pinned Read-Only GitHub Triage, Local Obsidian/Markdown VaultRagIndex).
    * Strictly OFF by default (`enabled: false`), local-only, and credentials sealed write-only.

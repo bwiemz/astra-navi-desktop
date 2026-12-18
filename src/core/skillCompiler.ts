@@ -107,13 +107,26 @@ export const CompiledSkillSchema = z.object({
   ratifiedAt: z.string().nullable(),
   driftReason: z.string().nullable(),
   sayings: z.array(z.string().min(1).max(200)).max(16),
+  semanticTrigger: z.string().min(1).max(320).optional(),
   embedding: z.array(z.number()).optional(),
   provenanceClass: z.enum(PROVENANCE_CLASSES).optional(),
   sourceTurnId: z.string().max(120).nullable().optional(),
   dryRunValidation: DryRunValidationReportSchema.nullable().optional(),
   version: z.number().int().min(1).optional(),
   preChecks: z.array(z.record(z.string(), z.unknown())).optional(),
+  postConditions: z.array(z.record(z.string(), z.unknown())).optional(),
   revisions: z.array(SkillRevisionSchema).optional(),
+  successCount: z.number().int().min(0).optional(),
+  failCount: z.number().int().min(0).optional(),
+  digestCounters: z
+    .record(
+      z.string(),
+      z.object({
+        successCount: z.number().int().min(0),
+        failCount: z.number().int().min(0),
+      }),
+    )
+    .optional(),
   wasiTarget: z.enum(["wasi-0.2", "wasi-0.3"]).optional(),
   wasiComponentSha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   generation: z.number().int().min(1).optional(),
@@ -159,6 +172,10 @@ export interface ObservedTrajectory {
   at: string;
   /** True when external untrusted text was observed during this trajectory. */
   readOutsideText?: boolean;
+  /** True when MCP tool results tainted this trajectory (SA-4 MINJA block). */
+  mcpTaint?: boolean;
+  /** True when visual episodic / untrusted screen pixels tainted this trajectory (SA-4 hard ban). */
+  visualTaint?: boolean;
   /** Explicit human owner confirmation overriding a readOutsideText taint latch. */
   ownerConfirmed?: boolean;
   /** Out-of-band provenance class attached to the trajectory. */
@@ -169,6 +186,8 @@ export interface ObservedTrajectory {
 
 export interface SkillWriteContext {
   readOutsideText?: boolean;
+  mcpTaint?: boolean;
+  visualTaint?: boolean;
   ownerConfirmed?: boolean;
   provenanceClass?: ProvenanceClass;
   sourceTurnId?: string;
@@ -258,6 +277,18 @@ function assertUntaintedSkillWrite(
   context: SkillWriteContext | undefined,
   skillProvenance?: ProvenanceClass,
 ): void {
+  if (context?.visualTaint === true) {
+    throw new MemoryContractError(
+      "TAINTED_WRITE_BLOCKED",
+      "SA-4 MINJA hard-ban: visualTaint records can never enter compiled-skill synthesis or promotion.",
+    );
+  }
+  if (context?.mcpTaint === true && context.ownerConfirmed !== true) {
+    throw new MemoryContractError(
+      "TAINTED_WRITE_BLOCKED",
+      "Compiled-skill write blocked: turn is mcpTaint-tainted without explicit owner confirmation.",
+    );
+  }
   if (context?.readOutsideText === true && context.ownerConfirmed !== true) {
     throw new MemoryContractError(
       "TAINTED_WRITE_BLOCKED",
@@ -355,13 +386,26 @@ export function synthesizeSkillFromTrajectories(
   for (let runIdx = 0; runIdx < trajectories.length; runIdx += 1) {
     const traj = trajectories[runIdx];
     if (!traj) continue;
-    if (
-      (traj.readOutsideText === true || traj.provenanceClass === "outside_tainted") &&
-      traj.ownerConfirmed !== true
-    ) {
+    if (traj.visualTaint === true) {
       return {
         ok: false,
-        reason: `Blocked: trajectory ${runIdx + 1} is readOutsideText-tainted without explicit owner confirmation.`,
+        reason: `SA-4 MINJA hard-ban: trajectory ${runIdx + 1} is visualTaint-tainted and cannot compile into a skill.`,
+      };
+    }
+    if (
+      (traj.readOutsideText === true ||
+        traj.mcpTaint === true ||
+        traj.provenanceClass === "outside_tainted") &&
+      traj.ownerConfirmed !== true
+    ) {
+      const taintLabel = traj.readOutsideText
+        ? "readOutsideText-tainted"
+        : traj.mcpTaint
+          ? "mcpTaint-tainted"
+          : "outside_tainted";
+      return {
+        ok: false,
+        reason: `Blocked: trajectory ${runIdx + 1} is ${taintLabel} without explicit owner confirmation.`,
       };
     }
     const runTextErr =
@@ -1111,18 +1155,35 @@ export class CompiledSkillStore {
    */
   async recordExecution(
     id: string,
-    outcome: { ok: boolean; postConditionMet: boolean; reason?: string },
+    outcome: {
+      ok: boolean;
+      postConditionMet: boolean;
+      reason?: string;
+      /** Number of failures on the active digest before `active -> needs_recalibration` (default 1 for legacy callers; pass 2 for Memp v7.1 drift threshold). */
+      driftFailureThreshold?: number;
+    },
   ): Promise<CompiledSkill> {
     const skill = this.skills.find((s) => s.id === id);
     if (!skill) throw new Error(`Unknown compiled skill "${id}".`);
     const nowIso = this.now().toISOString();
+    const digest = computeSkillDigest(skill);
+    skill.digestCounters ??= {};
+    const counter = skill.digestCounters[digest] ?? { successCount: 0, failCount: 0 };
     skill.updatedAt = nowIso;
     if (outcome.ok && outcome.postConditionMet) {
       skill.verifiedRuns += 1;
+      counter.successCount += 1;
     } else {
-      skill.status = "needs_recalibration";
-      skill.driftReason = outcome.reason?.trim() || "Observed post-condition divergence.";
+      counter.failCount += 1;
+      const threshold = Math.max(1, Math.trunc(outcome.driftFailureThreshold ?? 1));
+      if (counter.failCount >= threshold) {
+        skill.status = "needs_recalibration";
+        skill.driftReason = outcome.reason?.trim() || "Observed post-condition divergence.";
+      }
     }
+    skill.digestCounters[digest] = counter;
+    skill.successCount = counter.successCount;
+    skill.failCount = counter.failCount;
     await this.persist();
     return structuredClone(skill);
   }

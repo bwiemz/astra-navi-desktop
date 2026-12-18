@@ -535,3 +535,98 @@ export function optInNliHelperOnDisk(key: OptInNliHelperKey, modelsRootDir: stri
     }
   });
 }
+// --- Phase v7.1 Track 2: SPDX-Audited Opt-In Visual Episodic & PII ONNX Helper Metadata ---
+
+export const OPT_IN_VISUAL_MEMORY_HELPER_KEYS = [
+  "glinerMultiPiiApache",
+  "siglip2BaseVision",
+  "nvidiaGlinerPiiByo",
+] as const;
+export type OptInVisualMemoryHelperKey = (typeof OPT_IN_VISUAL_MEMORY_HELPER_KEYS)[number];
+
+export interface OptInVisualMemoryHelperSpec {
+  readonly key: OptInVisualMemoryHelperKey;
+  readonly name: string;
+  readonly repo: string;
+  readonly upstreamBaseRepo: string;
+  readonly upstreamBaseRevision: string;
+  readonly revision: string;
+  readonly spdxLicense: string;
+  readonly optInByo: boolean;
+  readonly recommended: boolean;
+  readonly defaultEnabled: false;
+  readonly purpose: string;
+  readonly without: string;
+  readonly onnxFile: {
+    readonly filePath: string;
+    readonly size: number;
+    readonly sha256: string;
+  } | null;
+}
+
+/**
+ * Verbatim SPDX-audited metadata for optional Phase v7.1 Visual Episodic Memory ONNX helpers.
+ * - Default CPU ONNX PII scrubber (`onnx-community/gliner_multi_pii-v1`, base `urchade/gliner_multi_pii-v1`)
+ *   and optional visual embedder (`onnx-community/siglip2-base-patch16-224-ONNX`, base `google/siglip2-base-patch16-224`)
+ *   are strictly `Apache-2.0`.
+ * - `nvidia/gliner-PII` uses `NVIDIA-Open-Model-License` and is strictly marked
+ *   `optInByo: true, recommended: false` per `catalogPinning.ts` policy.
+ * - Kept separate from `HELPER_MODEL_KEYS` so `HUB_MODEL_PINS` and `check:model-sizes` stay synchronized.
+ */
+export const OPT_IN_VISUAL_MEMORY_HELPER_SPECS: Readonly<
+  Record<OptInVisualMemoryHelperKey, OptInVisualMemoryHelperSpec>
+> = {
+  glinerMultiPiiApache: {
+    key: "glinerMultiPiiApache",
+    name: "GLiNER Multi-PII v1 (INT8 ONNX)",
+    repo: "onnx-community/gliner_multi_pii-v1",
+    upstreamBaseRepo: "urchade/gliner_multi_pii-v1",
+    upstreamBaseRevision: "1fcf13e85f4eef5394e1fcd406cf2ca9ea82351d",
+    revision: "2e0397a7e8a250d76c37122232b3cbde42c8d629",
+    spdxLicense: "Apache-2.0",
+    optInByo: false,
+    recommended: true,
+    defaultEnabled: false,
+    purpose: "runs secondary local CPU NER PII scrubbing before writing visual episodic history",
+    without: "she runs the built-in deterministic Luhn, IBAN, JWT, API-key, OTP, SSN, and secret scrubbers",
+    onnxFile: {
+      filePath: "onnx/model_int8.onnx",
+      size: 349_120_924,
+      sha256: "3efb3b91aef91ae11cd781126133063a33a2ffd7787ec73057bbd57a9781a7ab",
+    },
+  },
+  siglip2BaseVision: {
+    key: "siglip2BaseVision",
+    name: "SigLIP 2 Base Patch16-224 Vision (INT8 ONNX)",
+    repo: "onnx-community/siglip2-base-patch16-224-ONNX",
+    upstreamBaseRepo: "google/siglip2-base-patch16-224",
+    upstreamBaseRevision: "75de2d55ec2d0b4efc50b3e9ad70dba96a7b2fa2",
+    revision: "dedd1e35000301332db9d8d769b3c0f9d5af72ad",
+    spdxLicense: "Apache-2.0",
+    optInByo: false,
+    recommended: true,
+    defaultEnabled: false,
+    purpose: "computes local Apache-2.0 visual semantic embeddings for opt-in episodic recall",
+    without: "she uses accessibility-first redacted text embeddings with zero raw screenshots",
+    onnxFile: {
+      filePath: "onnx/vision_model_int8.onnx",
+      size: 94_553_333,
+      sha256: "0dd31785a2713f1113ef2272472165c69d580473dae38d7b47568ac587795e70",
+    },
+  },
+  nvidiaGlinerPiiByo: {
+    key: "nvidiaGlinerPiiByo",
+    name: "NVIDIA GLiNER-PII (BYO Opt-In Only)",
+    repo: "nvidia/gliner-PII",
+    upstreamBaseRepo: "nvidia/gliner-PII",
+    upstreamBaseRevision: "bd23e8ef4425fd04e34c5204ab49ffaa706eae79",
+    revision: "bd23e8ef4425fd04e34c5204ab49ffaa706eae79",
+    spdxLicense: "NVIDIA-Open-Model-License",
+    optInByo: true,
+    recommended: false,
+    defaultEnabled: false,
+    purpose: "optional BYO PII NER model under NVIDIA Open Model License (never default/recommended)",
+    without: "she uses the Apache-2.0 GLiNER Multi-PII v1 model and deterministic PII scrubbers",
+    onnxFile: null,
+  },
+};

@@ -732,6 +732,7 @@ type Kind =
   | "pre-restore-copy"
   | "pre-restore-under-data-key"
   | "database"
+  | "aux-database"
   | "wal"
   | "shm"
   | "socket"
@@ -759,6 +760,10 @@ export const SEALED_FILES: readonly (readonly [string, string])[] = [
   ["memory", "her notes, kept beside her.db"],
   ["memory-os", "her 6-tier MIRIX-2.0 / A-MEM / Graphiti encrypted local Memory OS"],
   ["erasure-receipts", "her signed cryptographic erasure cascade receipts and tombstones"],
+  [
+    "visual-episodic-thumbs",
+    "her opt-in AES-256-GCM rolling encrypted visual episodic thumbnail ring-buffer",
+  ],
   ["companion-state", "her local-only affective continuity state (mood, energy, trust tier, and rapport)"],
   ["daily-rituals", "her opt-in daily rituals, celebrated milestones, and local-only shared scrapbook"],
   ["open-loops", "her local-only soft owner open loops"],
@@ -988,6 +993,39 @@ export const DATA_DIR_LAYOUT: readonly Expected[] = [
     match: new RegExp(String.raw`^${ASIDE}her\.db-shm$`),
     kind: "shm",
     reason: "SQLite's index of the write-ahead log: page numbers, nothing of a row.",
+  },
+  // Phase v7.1 encrypted auxiliary SQLite stores (procedural-skills.db & visual-episodic.db).
+  {
+    match: new RegExp(String.raw`^${ASIDE}procedural-skills\.db$`),
+    kind: "aux-database",
+    reason:
+      "Her encrypted Memp dual-granularity procedural skill SQLite database (sealed payloads, sealed vectors, keyed digests, PRAGMA secure_delete = ON).",
+  },
+  {
+    match: new RegExp(String.raw`^${ASIDE}procedural-skills\.db-wal$`),
+    kind: "wal",
+    reason: "SQLite write-ahead log for her encrypted procedural-skills.db database.",
+  },
+  {
+    match: new RegExp(String.raw`^${ASIDE}procedural-skills\.db-shm$`),
+    kind: "shm",
+    reason: "SQLite WAL shared-memory index for her encrypted procedural-skills.db database.",
+  },
+  {
+    match: new RegExp(String.raw`^${ASIDE}visual-episodic\.db$`),
+    kind: "aux-database",
+    reason:
+      "Her opt-in local-only encrypted visual episodic SQLite database (sealed under visual_episodic HKDF compartment key, zero raw screenshots).",
+  },
+  {
+    match: new RegExp(String.raw`^${ASIDE}visual-episodic\.db-wal$`),
+    kind: "wal",
+    reason: "SQLite write-ahead log for her opt-in encrypted visual-episodic.db database.",
+  },
+  {
+    match: new RegExp(String.raw`^${ASIDE}visual-episodic\.db-shm$`),
+    kind: "shm",
+    reason: "SQLite WAL shared-memory index for her opt-in encrypted visual-episodic.db database.",
   },
   // Readable by necessity.
   {
@@ -1444,6 +1482,7 @@ export async function judgeFile(
         }
         break;
       case "database":
+      case "aux-database":
         if (bytes.length > 0 && !bytes.subarray(0, 16).equals(SQLITE_HEADER)) {
           findings.push({ rel, rule: "database", detail: "is not an SQLite database" });
         }
@@ -1588,6 +1627,10 @@ export async function auditDataDir(dataDir: string, options: AuditOptions): Prom
         dataKeys: options.dataKeys,
         connectorIds: [CONNECTOR_ITEM_ID],
       }).problems) {
+        findings.push({ rel, rule: "database", detail: problem });
+      }
+    } else if (entry?.kind === "aux-database") {
+      for (const problem of auditAuxEncryptedDb(full, dirname(full), options.dataKeys)) {
         findings.push({ rel, rule: "database", detail: problem });
       }
     }
@@ -3512,4 +3555,118 @@ export async function readBack(
     disclosed: costAudit.query({ taskId: CANARY.auditTask }).map((e) => e.disclosedTargets),
     auditChain: costAudit.verifyChain().ok,
   };
+}
+
+/**
+ * Audits encrypted auxiliary SQLite stores (`procedural-skills.db`, `visual-episodic.db`):
+ * every sealed text column must open with one of `dataKeys` under its row-bound context,
+ * and every sealed vector blob must open via `openVectorBytes`.
+ */
+function auditAuxEncryptedDb(
+  dbPath: string,
+  dir: string,
+  dataKeys: readonly Buffer[],
+): string[] {
+  const problems: string[] = [];
+  const openers = openersFor(dataKeys, dir);
+  let db: DatabaseSync | null = null;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    const tables = db
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
+      .all() as Array<{ name: string }>;
+    const allowedTables = new Set([
+      "procedural_skills",
+      "procedural_skill_digest_stats",
+      "visual_compartment_meta",
+      "visual_episodes",
+    ]);
+    for (const { name } of tables) {
+      if (!allowedTables.has(name)) {
+        problems.push(`unexpected table "${name}"`);
+        continue;
+      }
+      if (name === "procedural_skills") {
+        const rows = db
+          .prepare("SELECT row_key, payload_enc, vector_enc FROM procedural_skills")
+          .all() as Array<{ row_key: string; payload_enc: string; vector_enc: Uint8Array | null }>;
+        for (const r of rows) {
+          const ctx = `proc_skill:${r.row_key}`;
+          const ok = openers.some((o) => {
+            try {
+              o.openSealedField(r.payload_enc, ctx);
+              return true;
+            } catch {
+              return false;
+            }
+          });
+          if (!ok) problems.push(`procedural_skills.payload_enc failed to open for ${r.row_key}`);
+          if (r.vector_enc instanceof Uint8Array && r.vector_enc.byteLength > 0) {
+            const vecOk = openers.some((o) => openVectorBytes(o, r.vector_enc as Uint8Array) !== null);
+            if (!vecOk) problems.push(`procedural_skills.vector_enc failed to open for ${r.row_key}`);
+          }
+        }
+      } else if (name === "procedural_skill_digest_stats") {
+        const rows = db
+          .prepare("SELECT digest_row_key, stats_enc FROM procedural_skill_digest_stats")
+          .all() as Array<{ digest_row_key: string; stats_enc: string }>;
+        for (const r of rows) {
+          const ctx = `proc_digest:${r.digest_row_key}`;
+          const ok = openers.some((o) => {
+            try {
+              o.openSealedField(r.stats_enc, ctx);
+              return true;
+            } catch {
+              return false;
+            }
+          });
+          if (!ok) problems.push(`procedural_skill_digest_stats.stats_enc failed to open`);
+        }
+      } else if (name === "visual_compartment_meta") {
+        const rows = db
+          .prepare("SELECT meta_enc FROM visual_compartment_meta")
+          .all() as Array<{ meta_enc: string }>;
+        for (const r of rows) {
+          const ok = openers.some((o) => {
+            try {
+              o.openSealedField(r.meta_enc, "visual_compartment_meta");
+              return true;
+            } catch {
+              return false;
+            }
+          });
+          if (!ok) problems.push(`visual_compartment_meta.meta_enc failed to open`);
+        }
+      } else if (name === "visual_episodes") {
+        const rows = db
+          .prepare("SELECT entry_key, payload_enc, vector_enc FROM visual_episodes")
+          .all() as Array<{ entry_key: string; payload_enc: string; vector_enc: Uint8Array | null }>;
+        for (const r of rows) {
+          const ctx = `visual_episode:${r.entry_key}`;
+          const ok = openers.some((o) => {
+            try {
+              o.openSealedField(r.payload_enc, ctx);
+              return true;
+            } catch {
+              return false;
+            }
+          });
+          if (!ok) problems.push(`visual_episodes.payload_enc failed to open for ${r.entry_key}`);
+          if (r.vector_enc instanceof Uint8Array && r.vector_enc.byteLength > 0) {
+            const vecOk = openers.some((o) => openVectorBytes(o, r.vector_enc as Uint8Array) !== null);
+            if (!vecOk) problems.push(`visual_episodes.vector_enc failed to open for ${r.entry_key}`);
+          }
+        }
+      }
+    }
+  } catch (err) {
+    problems.push(`failed to open auxiliary SQLite DB: ${err instanceof Error ? err.message : String(err)}`);
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // Ignore
+    }
+  }
+  return problems;
 }

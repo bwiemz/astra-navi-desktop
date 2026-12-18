@@ -6,6 +6,7 @@ import { DEVICES_BOTTOM_NODES, MACHINES_NODES } from "./devicesPanel.ts";
 import { MCP_BODY_NODES } from "./mcpPanel.ts";
 import { MEMORY_TOP_NODES, MEMORY_BOTTOM_NODES } from "./memoryPanel.ts";
 import { MEMORY_OS_PRIVACY_NODES } from "./memoryOsPrivacyPanel.ts";
+import { MEMORY_V7_NODES } from "./memoryV7Panel.ts";
 import { MIND_VRAM_NODES, MIND_CUSTOM_HF_FORM_NODES, MIND_CUSTOM_AFTER_NODES, MIND_LANGUAGE_NODES } from "./mindPanel.ts";
 import { MIND_TACTICAL_SYSTEM_NODES } from "./mindSystemPanel.ts";
 import { ONBOARDING_V61_NODES } from "./onboardingV61Panel.ts";
@@ -35,6 +36,7 @@ export function mountSettingsPanels(doc: Document = document): void {
   mountPanelSlot(doc, "slot-memory-top", MEMORY_TOP_NODES);
   mountPanelSlot(doc, "slot-memory-bottom", MEMORY_BOTTOM_NODES);
   mountPanelSlot(doc, "slot-memory-os-privacy", MEMORY_OS_PRIVACY_NODES);
+  mountPanelSlot(doc, "slot-memory-v7", MEMORY_V7_NODES);
   mountPanelSlot(doc, "slot-mind-vram", MIND_VRAM_NODES);
   mountPanelSlot(doc, "slot-compute-sentinel", COMPUTE_SENTINEL_NODES);
   mountPanelSlot(doc, "slot-mind-custom-hf-form", MIND_CUSTOM_HF_FORM_NODES);
