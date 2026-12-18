@@ -90,8 +90,9 @@ win:
   icon: assets/icon.ico
   signAndEditExecutable: true
   verifyUpdateCodeSignature: true
-  signingHashAlgorithms:
-    - sha256
+  signtoolOptions:
+    signingHashAlgorithms:
+      - sha256
   # Azure Artifact Signing (Trusted Signing FIPS 140-2 Level 3 HSM, 72h short-lived certs + RFC 3161 TSA)
   azureSignOptions:
     publisherName: "${env.AZURE_CODE_SIGNING_PUBLISHER}"
