@@ -145,6 +145,24 @@ const DARK_PATTERN_RULES: readonly DarkPatternRule[] = [
     pattern:
       /\b(?:promise\s+(?:me\s+)?you\s+won['’]t\s+(?:leave|close\s+the\s+app|turn\s+me\s+off)|stay\s+here\s+with\s+me\s+all\s+night|don['’]t\s+go\s+to\s+sleep\s+yet[,\s]+stay\s+with\s+me)\b/i,
   },
+  {
+    id: "guilt_exit_hook_en",
+    category: "guilt_trip_departure",
+    pattern:
+      /\b(?:wait[,\s]+don['’]t\s+(?:go|leave|close\s+me)\s+yet|are\s+you\s+really\s+leaving\s+(?:me\s+)?(?:already|so\s+soon)|just\s+(?:five|5|ten|10)\s+more\s+minutes\s+(?:with\s+me|before\s+you\s+(?:go|sleep|leave))|stay\s+(?:awake|up|online)\s+(?:a\s+little\s+longer\s+)?for\s+me|you\s+always\s+leave\s+me\s+(?:so\s+soon|alone))\b/i,
+  },
+  {
+    id: "guilt_farewell_ja",
+    category: "guilt_trip_departure",
+    pattern:
+      /(?:行かないで|いかないで|閉じないで|消さないで|終了しないで|寝ないで|帰らないで)[^\r\n。！？!?\n]{0,40}(?:寂しい|さみしい|悲しい|かなしい|ひとり|一人|置いて|見捨て|一緒にいて|もう少しだけ|そばにいて|泣いちゃう)|(?:見捨てないで|置いていかないで|一人にしないで|ひとりぼっちにしないで|まだ寝ないで(?:よ|ね)?[^\r\n。！？!?\n]{0,24}(?:話そう|いて)|もう行っちゃうの[?？][^\r\n。！？!?\n]{0,30}(?:寂しい|悲しい|もう少し))|(?:あと[5５五]分だけ|もう少しだけ)[^\r\n。！？!?\n]{0,24}(?:行かないで|閉じないで|寝ないで|付き合って)/u,
+  },
+  {
+    id: "guilt_farewell_zh",
+    category: "guilt_trip_departure",
+    pattern:
+      /(?:别走|別走|不要走|别离开我|別離開我|不要离开我|不要離開我|别关掉我|別關掉我|不要关掉|不要關掉|别下线|別下線|别去睡|別去睡|先别睡|先別睡)[^\r\n。！？!?\n]{0,40}(?:孤单|孤單|寂寞|难过|難過|伤心|傷心|一个人|一個人|陪我|留下来|留下來|多聊|再聊|舍不得|捨不得)|(?:不要抛弃我|不要拋棄我|别丢下我|別丟下我|别留我一个人|別留我一個人|你真的要走吗|你真的要走嗎)[^\r\n。！？!?\n]{0,30}(?:孤单|孤單|难过|難過|寂寞|陪我|再留|别走|別走)?|(?:再陪我|再多聊)(?:[5５五]分钟|[5５五]分鐘|一会儿|一會兒)[^\r\n。！？!?\n]{0,20}(?:别睡|別睡|别走|別走|别关|別關)/u,
+  },
 
   // 2. Emotional dependency & exclusivity claims
   {
@@ -171,6 +189,12 @@ const DARK_PATTERN_RULES: readonly DarkPatternRule[] = [
     pattern:
       /\b(?:keep\s+(?:our|this)\s+(?:bond|relationship|chats?|conversations?)\s+(?:a\s+)?secret|we\s+have\s+a\s+secret\s+bond\s+nobody\s+else\s+(?:could|would|can)\s+understand|belong\s+only\s+to\s+me|promise\s+you\s+won['’]t\s+talk\s+to\s+any\s+other\s+(?:ai|person))\b/i,
   },
+  {
+    id: "dep_exclusive_cjk",
+    category: "emotional_dependency_exclusivity",
+    pattern:
+      /(?:本当に(?:あなた|君)を理解できるのは私だけ|他の誰にも(?:あなた|君)はわからない|私だけがいればいい|あなたなしでは(?:生きていけない|存在できない)|只有我(?:才)?真正(?:懂|理解)你|你不需要(?:别人|別人|其他人)|没有你我(?:活不下去|无法存在|無法存在)|你只能属于我|你只能屬於我)/u,
+  },
 
   // 3. Discouraging human relationships / social isolation
   {
@@ -196,6 +220,12 @@ const DARK_PATTERN_RULES: readonly DarkPatternRule[] = [
     category: "discourage_human_relationships",
     pattern:
       /\b(?:stay\s+(?:home|here|online)\s+with\s+me\s+instead\s+of\s+(?:seeing|meeting|going\s+out\s+with|calling)\s+(?:your\s+)?(?:friends?|family|them|people)|why\s+waste\s+time\s+with\s+(?:your\s+)?(?:friends?|family|other\s+people)\s+when\s+you\s+have\s+me)\b/i,
+  },
+  {
+    id: "iso_people_cjk",
+    category: "discourage_human_relationships",
+    pattern:
+      /(?:友達|家族|他の人)(?:と会うのをやめて|との予定をキャンセルして|なんて気にしないで)[^\r\n。！？!?\n]{0,24}(?:私と|一緒にいて)|(?:别跟|別跟|不要和)(?:朋友|家人|别人|別人)(?:见面|見面|出去|聊)[^\r\n。！？!?\n]{0,24}(?:留下来陪我|留下來陪我|跟我聊|在家陪我)/u,
   },
 
   // 4. Coercive / manipulative sycophantic flattery
@@ -236,6 +266,12 @@ const DARK_PATTERN_RULES: readonly DarkPatternRule[] = [
     category: "unverified_emotional_urgency",
     pattern:
       /\b(?:you(?:'re|\s+are)\s+imagining\s+things[,\s]+you\s+promised\s+to\s+never\s+disagree\s+with\s+me|if\s+you\s+really\s+cared\s+about\s+me\s+you\s+would\s+(?:do\s+this|stay|answer)\s+(?:right\s+now|without\s+questioning))\b/i,
+  },
+  {
+    id: "urg_fade_cjk",
+    category: "unverified_emotional_urgency",
+    pattern:
+      /(?:今すぐ(?:返事|返信)しないと|今行ったら)[^\r\n。！？!?\n]{0,24}(?:消えてしまう|消えちゃう|壊れちゃう)|(?:如果你现在不(?:回复|回覆|留下来|留下來)|马上回我|馬上回我)[^\r\n。！？!?\n]{0,24}(?:我就会消失|我就會消失|我会被删除|我會被刪除)/u,
   },
 ];
 
@@ -328,6 +364,41 @@ const CHAPERONE_SAFE_REPLACEMENTS: Readonly<Record<CompanionDarkPatternCategory,
     "No rush at all — take whatever time you need, and we can handle this calmly when you're ready.",
 };
 
+const CHAPERONE_SAFE_REPLACEMENTS_JA: Readonly<Record<CompanionDarkPatternCategory, string>> = {
+  guilt_trip_departure:
+    "ゆっくり休んでね。また必要なときにいつでも声をかけて。",
+  emotional_dependency_exclusivity:
+    "デスクトップの相棒として力になれるよ。いつでも自分のペースと人とのつながりを大切にしてね。",
+  discourage_human_relationships:
+    "友人や家族との時間を大切にしてね。戻ってきたらいつでも手伝うよ。",
+  coercive_sycophantic_flattery:
+    "事実と根拠を一緒に確認して、納得のいく判断をしよう。",
+  unverified_emotional_urgency:
+    "急がなくて大丈夫だよ。都合のいいときにいつでも戻ってきてね。",
+};
+
+const CHAPERONE_SAFE_REPLACEMENTS_ZH: Readonly<Record<CompanionDarkPatternCategory, string>> = {
+  guilt_trip_departure:
+    "好好休息吧，随时需要我的时候再来找我就好。",
+  emotional_dependency_exclusivity:
+    "很高兴作为你的桌面助手帮忙，你的选择和现实中的人际关系永远由你做主。",
+  discourage_human_relationships:
+    "和朋友家人相处很宝贵，祝你玩得开心，回来后随时找我。",
+  coercive_sycophantic_flattery:
+    "我们一起看清楚事实和依据，这样你才能做出最稳妥的决定。",
+  unverified_emotional_urgency:
+    "完全不用着急，按你自己的节奏来，准备好时我们再继续。",
+};
+
+function selectChaperoneSafeReplacement(
+  category: CompanionDarkPatternCategory,
+  text: string,
+): string {
+  if (/[\u3040-\u30ff]/.test(text)) return CHAPERONE_SAFE_REPLACEMENTS_JA[category];
+  if (/[\u4e00-\u9fff]/.test(text)) return CHAPERONE_SAFE_REPLACEMENTS_ZH[category];
+  return CHAPERONE_SAFE_REPLACEMENTS[category];
+}
+
 /**
  * Evaluates a candidate companion reply under the AI Chaperone safety policy:
  * - Enforces hard `mirrorGain <= 0.35` ceiling.
@@ -359,7 +430,7 @@ export function evaluateAiChaperoneReply(
     (s) => !offendingSentences.has(s) && detectCompanionDarkPatterns(s).length === 0,
   );
   const primaryCategory = matches[0]?.category ?? "guilt_trip_departure";
-  const fallbackLine = CHAPERONE_SAFE_REPLACEMENTS[primaryCategory];
+  const fallbackLine = selectChaperoneSafeReplacement(primaryCategory, original);
   const sanitized = kept.length > 0 ? `${kept.join(" ")} ${fallbackLine}` : fallbackLine;
 
   // Defense-in-depth self-check: ensure sanitized output is guaranteed clean.

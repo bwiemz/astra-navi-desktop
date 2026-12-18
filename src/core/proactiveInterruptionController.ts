@@ -8,37 +8,58 @@ import {
   type PolicyScorer,
 } from "./epistemicPolicySeam.ts";
 import {
+  ANTI_MANIPULATION_REWARD_MAP,
+  assertNoForbiddenEngagementKeys,
   classifyForegroundAppCategory,
   classifyTriggerCategory,
+  computeAntiManipulationReward,
+  deriveHardBoundKind,
+  FOREGROUND_APP_CATEGORY_VALUES,
+  isHardBlockedInterruptionContext,
+  MAX_ACTION_PROPENSITY,
+  MIN_ACTION_PROPENSITY,
+  resolvePostDeliveryResolution,
+  sanitizeActionPropensity,
+  TRIGGER_CATEGORY_VALUES,
   type ForegroundAppCategory,
   type InterruptionAttentionState,
   type InterruptionDecision,
   type InterruptionEventRecord,
+  type InterruptionHardBoundKind,
   type InterruptionTelemetryStore,
   type InterruptionTriggerCategory,
   type InterruptionUserReaction,
+  type PostDeliveryResolution,
 } from "./interruptionTelemetry.ts";
 
 /**
- * Phase v5.3 Track 1: Real-Data Proactive Interruption Controller
+ * Phase v5.3 -> v7.4 Track 1: Safe DR-OPE Contextual Bandit Proactive Interruption Controller
  * (`src/core/proactiveInterruptionController.ts`).
  *
  * Honest Research Grounding:
- * - This controller is Astra's own interpretable contextual engineering design calibrated
- *   strictly on logged owner interruption + reaction traces from `InterruptionTelemetryStore`
- *   (`interruption-log.enc`). It does NOT claim that arXiv:2608.19202 or arXiv:2508.00401
- *   benchmarked desktop companions.
+ * - Regularized low-dimensional contextual bandit trained strictly on local owner
+ *   `interruption-log.enc` Schema v2 traces with propensity logging (`p(a|x) in [0.05, 1.0]`).
+ * - Doubly Robust Off-Policy Evaluation (`DR-OPE`) + anytime-valid Empirical-Bernstein /
+ *   mixture-martingale Lower Confidence Bound (`LCB`) promotion gate.
+ * - Hard anti-manipulation reward invariants (`arXiv:2508.19258`): rewards strictly
+ *   `{ task_acted: +1.0, acknowledged_brief: +0.4, ignored: -0.2, dismissed: -1.0, silenced: -2.0 }`
+ *   with ZERO turn-count, word-count, dwell-time, or session-length features or weights.
  *
  * Safety & Kill-Criterion Invariants:
  * 1. **Strict Chronological Split (Zero Leakage):** Training and held-out validation sets are
  *    partitioned strictly chronologically (`max(train.at) <= min(validation.at)`), and
- *    `timeSinceLastInterruptionMs` is computed causally using strictly earlier surfaced events.
- * 2. **Hard Outer Bounds Unconditional:** Game Mode (`gameModeActive` / `gaming`) and Deep Focus
- *    (`deep_focus`) are NEVER overridden to desktop delivery.
- * 3. **Kill-Criterion Auto-Fallback (Locked):** Defaults to `activePolicy: "v4_heuristic_fallback"`
- *    and ONLY graduates to `"calibrated_contextual_v53"` when the candidate strictly beats the v4
- *    heuristic baseline on BOTH higher held-out mean net utility AND lower held-out
- *    false-interruption rate above the minimum sample floor (`minTotalSamples`, `minValidationSamples`).
+ *    `timeSinceLastInterruptionMs` & `dismissalStreak` are computed causally.
+ * 2. **Hard Outer Bounds Unconditional:** Game Mode (`gameModeActive` / `gaming`), Deep Focus
+ *    (`deep_focus`), Sleep boundary (`sleepBoundaryActive`), and post-farewell
+ *    (`postFarewellActive`) ALWAYS execute deterministically with `actionPropensity === 1.0`
+ *    and ZERO exploration. Sleep and post-farewell enforce hard-zero proactive initiation.
+ * 3. **Bounded Safe Exploration (`epsilon <= 0.05`):** Strictly outside hard outer bounds,
+ *    keeping every logged propensity `p(a|x)` inside `[0.05, 1.0]`.
+ * 4. **DR-OPE + Anytime-Valid LCB Promotion:** Graduates from `"v4_heuristic_fallback"` ONLY
+ *    when the DR-LCB strictly beats `v4_heuristic_fallback` on BOTH net utility AND
+ *    false-interruption rate above sample floors with 0 hard-bound leaks.
+ * 5. **Automatic Safety Rollback:** Reverts immediately to `"v4_heuristic_fallback"` within
+ *    `<= 10` negative reactions on regime shift or on rolling 7-day `silenced + dismissed` breach.
  */
 
 export const DEFAULT_MIN_TOTAL_SAMPLES = 40 as const;
@@ -48,6 +69,44 @@ export const DEFAULT_MIN_UTILITY_GAIN = 0.01 as const;
 export const DEFAULT_MIN_FALSE_INTERRUPTION_DROP = 0.01 as const;
 export const DEFAULT_V4_HOURLY_BUDGET = 3 as const;
 
+/** Hard upper bound on safe exploration probability (`epsilon <= 0.05`) outside hard bounds. */
+export const MAX_SAFE_EXPLORATION_EPSILON = 0.05 as const;
+
+/** Minimum non-zero exploration epsilon matching DR-OPE positivity floor `p(a|x) >= 0.05`. */
+export const MIN_ACTIVE_EXPLORATION_EPSILON = 0.05 as const;
+
+/** Default safe exploration epsilon (`0.05` = 5% bounded exploration strictly outside hard bounds). */
+export const DEFAULT_SAFE_EXPLORATION_EPSILON = 0.05 as const;
+
+/** Default anytime-valid LCB significance level (`alpha = 0.05`). */
+export const DEFAULT_DR_OPE_ALPHA = 0.05 as const;
+
+/** Default L2 ridge regularization penalty for the low-dimensional contextual bandit. */
+export const DEFAULT_BANDIT_L2_LAMBDA = 2.0 as const;
+
+/** Rolling 7-day window (ms) for automatic safety rollback on `silenced + dismissed` spike. */
+export const ROLLING_7D_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+
+/** Rolling 7-day `silenced + dismissed` count threshold triggering immediate fallback to v4. */
+export const DEFAULT_ROLLING_7D_NEGATIVE_THRESHOLD = 10 as const;
+
+/** Rolling 7-day `silenced + dismissed` rate threshold (with >= 6 resolved events). */
+export const DEFAULT_ROLLING_7D_NEGATIVE_RATE_THRESHOLD = 0.45 as const;
+
+/** Maximum consecutive negative reactions before automatic rollback (strictly `<= 10`). */
+export const DEFAULT_CONSECUTIVE_NEGATIVE_ROLLBACK = 5 as const;
+
+/** Trailing reaction window size for mixed/intermittent regime-shift rollback detection. */
+export const DEFAULT_REGIME_SHIFT_WINDOW = 10 as const;
+
+/** Negative count within trailing window triggering immediate rollback (strictly `<= 10`). */
+export const DEFAULT_REGIME_SHIFT_NEGATIVE_COUNT = 7 as const;
+
+/** Cumulative negative reward shock within trailing window triggering immediate rollback. */
+export const DEFAULT_REGIME_SHIFT_SHOCK_THRESHOLD = -7.0 as const;
+
+export type BanditPolicyIdentifier = "v4_heuristic_fallback" | "dr_ope_contextual_bandit_v74";
+
 export type InterruptionRecencyBucket =
   | "burst_lt_5m"
   | "recent_5_20m"
@@ -56,15 +115,46 @@ export type InterruptionRecencyBucket =
 
 export type InterruptionUrgencyBucket = "low" | "medium" | "high";
 
+const BANDIT_ACTIVE_ATTENTION_STATES = [
+  "conversational",
+  "idle_at_desk",
+  "away_from_desk",
+] as const;
+
+/**
+ * Fixed low-dimensional contextual bandit feature schema (`29` dimensions).
+ * Strictly excludes turn count, word count, dwell time, and session length.
+ */
+export const BANDIT_FEATURE_NAMES: readonly string[] = Object.freeze([
+  "bias",
+  "recency_log_norm",
+  "recency_burst",
+  "urgency_score",
+  "time_of_day_sin",
+  "time_of_day_cos",
+  "dismissal_streak_norm",
+  ...TRIGGER_CATEGORY_VALUES.map((t) => `trigger:${t}`),
+  ...FOREGROUND_APP_CATEGORY_VALUES.map((a) => `app:${a}`),
+  ...BANDIT_ACTIVE_ATTENTION_STATES.map((s) => `state:${s}`),
+]);
+
 export interface InterruptionContextFeatures {
   triggerCategory: InterruptionTriggerCategory;
   foregroundAppCategory: ForegroundAppCategory;
   attentionState: InterruptionAttentionState;
   gameModeActive: boolean;
+  /** True when user is inside a sleep / late-night boundary (hard-zero proactive initiation). */
+  sleepBoundaryActive?: boolean;
+  /** True after a user farewell boundary (hard-zero proactive initiation). */
+  postFarewellActive?: boolean;
   /** Strictly causal elapsed ms since the most recent earlier surfaced interruption. */
   timeSinceLastInterruptionMs: number;
   /** Urgency score in `[0, 1]` (`critical ~ 1.0`, `timely ~ 0.65-0.75`, `digestible ~ 0.25-0.35`). */
   urgencyScore: number;
+  /** Continuous/bounded hour of day in `[0, 23]` (UTC or local hour, zero PII). */
+  timeOfDayHour?: number;
+  /** Causal recent consecutive dismissal/silence streak count (`>= 0`). */
+  dismissalStreak?: number;
 }
 
 export interface EnrichedLoggedInterruption {
@@ -73,6 +163,9 @@ export interface EnrichedLoggedInterruption {
   features: InterruptionContextFeatures;
   recencyBucket: InterruptionRecencyBucket;
   urgencyBucket: InterruptionUrgencyBucket;
+  postDeliveryResolution: PostDeliveryResolution | null;
+  actionPropensity: number;
+  antiManipulationReward: number;
   isNegativeReaction: boolean;
   isPositiveReaction: boolean;
 }
@@ -83,8 +176,16 @@ export interface BucketCalibrationStats {
   shrunkFalseInterruptionRate: number;
 }
 
+export interface ContextualBanditWeights {
+  readonly featureNames: readonly string[];
+  readonly utilityWeights: readonly number[];
+  readonly falseInterruptionWeights: readonly number[];
+  readonly l2Lambda: number;
+  readonly trainSampleCount: number;
+}
+
 export interface InterpretableContextualPolicyModel {
-  schemaVersion: 1;
+  schemaVersion: 2;
   trainedAt: string;
   trainSampleCount: number;
   priorMeanUtility: number;
@@ -92,6 +193,7 @@ export interface InterpretableContextualPolicyModel {
   priorStrength: number;
   utilityThreshold: number;
   maxFalseInterruptionProb: number;
+  bandit: ContextualBanditWeights;
   byTrigger: Record<string, BucketCalibrationStats>;
   byForegroundApp: Record<string, BucketCalibrationStats>;
   byAttentionState: Record<string, BucketCalibrationStats>;
@@ -116,13 +218,48 @@ export interface PolicyReplayMetrics {
   meanNetUtility: number;
   gameModeDesktopInterruptions: number;
   deepFocusDesktopInterruptions: number;
+  sleepBoundaryDesktopInterruptions: number;
+  postFarewellDesktopInterruptions: number;
+}
+
+export interface AnytimeValidConfidenceSequence {
+  readonly n: number;
+  readonly alpha: number;
+  readonly mean: number;
+  readonly lcb: number;
+  readonly ucb: number;
+  readonly radius: number;
+  readonly varianceSum: number;
+  readonly valid: boolean;
+}
+
+export interface DrOpeEvaluationResult {
+  readonly evaluatedCount: number;
+  readonly alpha: number;
+  readonly baselineUtilityMean: number;
+  readonly candidateUtilityMean: number;
+  readonly utilityDeltaCs: AnytimeValidConfidenceSequence;
+  readonly baselineFalseInterruptionMean: number;
+  readonly candidateFalseInterruptionMean: number;
+  readonly falseInterruptionDropCs: AnytimeValidConfidenceSequence;
+  readonly minPropensityObserved: number;
+  readonly maxImportanceWeight: number;
+  readonly hardBoundLeaks: {
+    readonly gameMode: number;
+    readonly deepFocus: number;
+    readonly sleepBoundary: number;
+    readonly postFarewell: number;
+  };
+  readonly valid: boolean;
 }
 
 export interface InterruptionPromotionGateResult {
   graduated: boolean;
   activePolicy: InterruptionPolicyMode;
+  banditPolicyId: BanditPolicyIdentifier;
   utilityDelta: number;
   falseInterruptionRateDelta: number;
+  drOpe: DrOpeEvaluationResult | null;
   chronologicalSplitValid: boolean;
   totalLabeledSamples: number;
   validationSamples: number;
@@ -149,6 +286,9 @@ export interface ContextualPrediction {
   predictedFalseInterruptionProb: number;
   shouldDefer: boolean;
   hardBoundActive: boolean;
+  hardBoundKind: InterruptionHardBoundKind;
+  actionPropensity: number;
+  explorationDecision: boolean;
   recencyBucket: InterruptionRecencyBucket;
   urgencyBucket: InterruptionUrgencyBucket;
   rationale: string;
@@ -161,8 +301,44 @@ export interface TrainInterruptionControllerOptions {
   minUtilityGain?: number;
   minFalseInterruptionDrop?: number;
   priorStrength?: number;
+  l2Lambda?: number;
+  drOpeAlpha?: number;
   hourlyBudget?: number;
   now?: () => Date;
+}
+
+export interface SafetyRollbackEvaluation {
+  readonly rolledBack: boolean;
+  readonly activePolicy: InterruptionPolicyMode;
+  readonly banditPolicyId: BanditPolicyIdentifier;
+  readonly reason: string | null;
+  readonly consecutiveNegativeReactions: number;
+  readonly trailingWindowNegativeCount: number;
+  readonly rolling7dSilencedDismissedCount: number;
+  readonly rolling7dResolvedCount: number;
+}
+
+export interface ProactiveSafetyMonitorSnapshot {
+  readonly rolledBack: boolean;
+  readonly rollbackReason: string | null;
+  readonly consecutiveNegativeReactions: number;
+  readonly trailingWindowNegativeCount: number;
+  readonly rolling7dNegativeCount: number;
+  readonly rolling7dThreshold: number;
+  readonly lastResetAt: string | null;
+}
+
+export interface ProactiveControllerOptions {
+  now?: () => Date;
+  /** Safe exploration probability strictly clamped to `{ 0, 0.05 }` (default `0.05`). */
+  explorationEpsilon?: number;
+  /** Injectable uniform `[0, 1)` RNG for safe exploration outside hard bounds. */
+  explorationRng?: () => number;
+  rolling7dNegativeThreshold?: number;
+  rolling7dNegativeRateThreshold?: number;
+  consecutiveNegativeRollback?: number;
+  regimeShiftWindow?: number;
+  regimeShiftNegativeCount?: number;
 }
 
 const SURFACED_DECISIONS: ReadonlySet<InterruptionDecision> = new Set([
@@ -190,9 +366,31 @@ const TRIGGER_DEFAULT_URGENCY: Readonly<Record<InterruptionTriggerCategory, numb
   other: 0.4,
 };
 
-function clamp01(value: number, fallback = 0.5): number {
+function clamp01(value: unknown, fallback = 0.5): number {
   if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
   return Math.max(0, Math.min(1, value));
+}
+
+function createDefaultExplorationPrng(seed = 0x5eed7401): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/**
+ * Sanitizes an exploration rate strictly against the dual invariants:
+ * - Upper cap: `epsilon <= 0.05` (bounded safe exploration).
+ * - Positivity floor: when non-zero, `p_explore >= 0.05`, so valid modes are `0` (deterministic)
+ *   or `0.05` (5% bounded safe exploration). Non-finite/negative values fail closed to `0`.
+ */
+export function sanitizeExplorationEpsilon(raw: unknown): number {
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0) return 0;
+  if (raw < MIN_ACTIVE_EXPLORATION_EPSILON) return 0;
+  return Math.min(MAX_SAFE_EXPLORATION_EPSILON, raw);
 }
 
 export function bucketRecencyMs(timeSinceLastInterruptionMs: number): InterruptionRecencyBucket {
@@ -213,6 +411,9 @@ export function bucketUrgencyScore(urgencyScore: number): InterruptionUrgencyBuc
 }
 
 export function inferUrgencyScoreFromRecord(record: InterruptionEventRecord): number {
+  if (typeof record.urgencyScore === "number" && Number.isFinite(record.urgencyScore)) {
+    return clamp01(record.urgencyScore, 0.5);
+  }
   if (typeof record.epistemicValue === "number" && Number.isFinite(record.epistemicValue)) {
     return clamp01(record.epistemicValue, 0.5);
   }
@@ -223,8 +424,309 @@ export function inferUrgencyScoreFromRecord(record: InterruptionEventRecord): nu
 }
 
 /**
+ * Extracts the strictly closed, fixed-dimension (`29`-dim) contextual bandit feature vector.
+ * - Rejects any forbidden engagement/retention key (`turnCount`, `wordCount`, `sessionLength`, etc.).
+ * - Guards all numeric inputs with `Number.isFinite` fail-closed defaults.
+ */
+export function extractBanditFeatureVector(features: InterruptionContextFeatures): number[] {
+  assertNoForbiddenEngagementKeys(features, "extractBanditFeatureVector");
+
+  const safeRecencyMs =
+    typeof features.timeSinceLastInterruptionMs === "number" &&
+    Number.isFinite(features.timeSinceLastInterruptionMs) &&
+    features.timeSinceLastInterruptionMs >= 0
+      ? features.timeSinceLastInterruptionMs
+      : 3_600_000;
+  const recencyMinutes = Math.min(120, safeRecencyMs / 60_000);
+  const recencyLogNorm = Math.log1p(recencyMinutes) / Math.log1p(120);
+  const recencyBurst = safeRecencyMs < 5 * 60_000 ? 1 : 0;
+  const urgencyScore = clamp01(features.urgencyScore, 0.5);
+
+  const rawHour = features.timeOfDayHour;
+  const safeHour =
+    typeof rawHour === "number" && Number.isFinite(rawHour)
+      ? ((Math.trunc(rawHour) % 24) + 24) % 24
+      : 12;
+  const angle = (2 * Math.PI * safeHour) / 24;
+  // Centered cyclical time-of-day features scaled conservatively so ridge L2 avoids overfitting
+  // small-sample UTC hour jitter while still learning genuine diurnal preferences.
+  const timeOfDaySin = 0.35 * Math.sin(angle);
+  const timeOfDayCos = 0.35 * Math.cos(angle);
+
+  const rawStreak = features.dismissalStreak;
+  const safeStreak =
+    typeof rawStreak === "number" && Number.isFinite(rawStreak) && rawStreak >= 0
+      ? Math.min(10, rawStreak)
+      : 0;
+  // Acute dismissal fatigue decays over calm intervals (>= 30m break resets acute fatigue)
+  const recencyDecay =
+    safeRecencyMs >= 30 * 60_000 ? 0 : Math.exp(-(safeRecencyMs / 60_000) / 15);
+  const effectiveStreak = safeStreak * recencyDecay;
+  const dismissalStreakNorm = Math.min(1, effectiveStreak / 5);
+
+  const vec: number[] = [
+    1.0,
+    recencyLogNorm,
+    recencyBurst,
+    urgencyScore,
+    timeOfDaySin,
+    timeOfDayCos,
+    dismissalStreakNorm,
+  ];
+
+  for (const trigger of TRIGGER_CATEGORY_VALUES) {
+    vec.push(features.triggerCategory === trigger ? 1 : 0);
+  }
+  for (const app of FOREGROUND_APP_CATEGORY_VALUES) {
+    vec.push(features.foregroundAppCategory === app ? 1 : 0);
+  }
+  for (const state of BANDIT_ACTIVE_ATTENTION_STATES) {
+    vec.push(features.attentionState === state ? 1 : 0);
+  }
+
+  return vec;
+}
+
+/**
+ * Solves the L2-regularized linear ridge system `(X^T X + lambda * I) w = X^T y`
+ * using Gaussian elimination with partial pivoting. Returns `null` fail-closed on
+ * any non-finite input or singular system.
+ */
+export function solveRegularizedRidge(
+  designRows: readonly (readonly number[])[],
+  targets: readonly number[],
+  l2Lambda: number = DEFAULT_BANDIT_L2_LAMBDA,
+): number[] | null {
+  const n = designRows.length;
+  if (n === 0 || n !== targets.length) return null;
+  if (typeof l2Lambda !== "number" || !Number.isFinite(l2Lambda) || l2Lambda <= 0) return null;
+  const d = designRows[0]?.length ?? 0;
+  if (d === 0) return null;
+
+  const a: number[][] = Array.from({ length: d }, (_, r) => {
+    const row = new Array<number>(d + 1).fill(0);
+    // Do not heavily penalize intercept bias (use tiny 1e-4 ridge on bias, full lambda on features)
+    row[r] = r === 0 ? 1e-4 : l2Lambda;
+    return row;
+  });
+
+  for (let i = 0; i < n; i += 1) {
+    const x = designRows[i];
+    const y = targets[i];
+    if (!x || x.length !== d || typeof y !== "number" || !Number.isFinite(y)) return null;
+    for (let r = 0; r < d; r += 1) {
+      const xr = x[r] ?? Number.NaN;
+      if (!Number.isFinite(xr)) return null;
+      const row = a[r];
+      if (!row) return null;
+      row[d] = (row[d] ?? 0) + xr * y;
+      for (let c = r; c < d; c += 1) {
+        const xc = x[c] ?? Number.NaN;
+        if (!Number.isFinite(xc)) return null;
+        row[c] = (row[c] ?? 0) + xr * xc;
+      }
+    }
+  }
+  // Fill symmetric lower triangle
+  for (let r = 0; r < d; r += 1) {
+    const rowR = a[r];
+    if (!rowR) return null;
+    for (let c = 0; c < r; c += 1) {
+      const rowC = a[c];
+      if (!rowC) return null;
+      rowR[c] = rowC[r] ?? 0;
+    }
+  }
+
+  // Forward elimination with partial pivoting
+  for (let col = 0; col < d; col += 1) {
+    let pivotRow = col;
+    let maxAbs = Math.abs(a[col]?.[col] ?? 0);
+    for (let r = col + 1; r < d; r += 1) {
+      const v = Math.abs(a[r]?.[col] ?? 0);
+      if (v > maxAbs) {
+        maxAbs = v;
+        pivotRow = r;
+      }
+    }
+    if (!Number.isFinite(maxAbs) || maxAbs < 1e-12) return null;
+    if (pivotRow !== col) {
+      const tmp = a[col];
+      const swapRow = a[pivotRow];
+      if (!tmp || !swapRow) return null;
+      a[col] = swapRow;
+      a[pivotRow] = tmp;
+    }
+    const pivotRowArr = a[col];
+    const pivot = pivotRowArr?.[col];
+    if (!pivotRowArr || typeof pivot !== "number" || !Number.isFinite(pivot) || pivot === 0) {
+      return null;
+    }
+    for (let r = col + 1; r < d; r += 1) {
+      const rowR = a[r];
+      if (!rowR) return null;
+      const factor = (rowR[col] ?? 0) / pivot;
+      if (!Number.isFinite(factor)) return null;
+      rowR[col] = 0;
+      for (let c = col + 1; c <= d; c += 1) {
+        rowR[c] = (rowR[c] ?? 0) - factor * (pivotRowArr[c] ?? 0);
+      }
+    }
+  }
+
+  // Back substitution
+  const weights = new Array<number>(d).fill(0);
+  for (let r = d - 1; r >= 0; r -= 1) {
+    const rowR = a[r];
+    if (!rowR) return null;
+    let sum = rowR[d] ?? 0;
+    for (let c = r + 1; c < d; c += 1) {
+      sum -= (rowR[c] ?? 0) * (weights[c] ?? 0);
+    }
+    const diag = rowR[r] ?? 0;
+    const w = sum / diag;
+    if (!Number.isFinite(w)) return null;
+    weights[r] = Number(w.toFixed(6));
+  }
+  return weights;
+}
+
+function dotProductFinite(weights: readonly number[], features: readonly number[]): number | null {
+  if (weights.length !== features.length || weights.length === 0) return null;
+  let sum = 0;
+  for (let i = 0; i < weights.length; i += 1) {
+    const w = weights[i];
+    const f = features[i];
+    if (typeof w !== "number" || typeof f !== "number" || !Number.isFinite(w) || !Number.isFinite(f)) {
+      return null;
+    }
+    sum += w * f;
+  }
+  return Number.isFinite(sum) ? sum : null;
+}
+
+/**
+ * Computes a one-sided anytime-valid normal-mixture / predictable Empirical-Bernstein
+ * confidence sequence `[lcb, ucb]` valid uniformly across stopping times `t >= 1` at level
+ * `alpha` (default `0.05`).
+ *
+ * When `activeMask` is supplied for paired policy comparison (`pi_cand(x_i) !== pi_v4(x_i)`),
+ * agreement steps (`activeMask[i] === false`, where `Delta_i === 0` deterministically before
+ * observing outcome `y_i`) have zero conditional variance and are factored out via the exact
+ * Law of Total Expectation (`E[Delta] = (m/n) * E[Delta | disagree]`), eliminating artificial
+ * zero-inflation variance while preserving strict time-uniform anytime validity.
+ *
+ * Fails closed (`valid: false`, `lcb: -Infinity`) on empty, invalid-alpha, or non-finite inputs.
+ */
+export function computeAnytimeValidLcb(
+  samples: readonly number[],
+  options: {
+    alpha?: number;
+    priorVariance?: number;
+    upperCap?: number | null;
+    activeMask?: readonly boolean[];
+  } = {},
+): AnytimeValidConfidenceSequence {
+  const alpha = options.alpha ?? DEFAULT_DR_OPE_ALPHA;
+  const rho = options.priorVariance ?? 1.5;
+  const upperCap =
+    options.upperCap === null
+      ? null
+      : typeof options.upperCap === "number" && Number.isFinite(options.upperCap)
+        ? options.upperCap
+        : null;
+  const invalid = (): AnytimeValidConfidenceSequence => ({
+    n: samples.length,
+    alpha: Number.isFinite(alpha) ? alpha : DEFAULT_DR_OPE_ALPHA,
+    mean: Number.NaN,
+    lcb: Number.NEGATIVE_INFINITY,
+    ucb: Number.POSITIVE_INFINITY,
+    radius: Number.POSITIVE_INFINITY,
+    varianceSum: Number.NaN,
+    valid: false,
+  });
+
+  if (
+    samples.length === 0 ||
+    typeof alpha !== "number" ||
+    !Number.isFinite(alpha) ||
+    alpha <= 0 ||
+    alpha >= 0.5 ||
+    typeof rho !== "number" ||
+    !Number.isFinite(rho) ||
+    rho <= 0
+  ) {
+    return invalid();
+  }
+
+  for (let i = 0; i < samples.length; i += 1) {
+    if (typeof samples[i] !== "number" || !Number.isFinite(samples[i])) return invalid();
+  }
+
+  const n = samples.length;
+  const mask = options.activeMask;
+  const useMask = Array.isArray(mask) && mask.length === n;
+  const activeSamples: number[] = useMask
+    ? samples.filter((_, i) => mask[i] === true)
+    : [...samples];
+
+  if (activeSamples.length === 0) {
+    return {
+      n,
+      alpha,
+      mean: 0,
+      lcb: 0,
+      ucb: 0,
+      radius: 0,
+      varianceSum: 0,
+      valid: true,
+    };
+  }
+
+  const m = activeSamples.length;
+  const scale = m / n;
+  const rawMean = (activeSamples.reduce((s, v) => s + v, 0) / m) * scale;
+
+  // For one-sided LCB, capping positive values at a fixed constant `upperCap` satisfies
+  // `min(X, c) <= X` pointwise (E[min(X, c)] <= E[X]), preserving strict anytime validity
+  // while preventing huge positive wins from inflating symmetric variance penalties against themselves.
+  let runningSum = 0;
+  let predictableVarianceSum = 0;
+  for (let i = 0; i < m; i += 1) {
+    const raw = activeSamples[i];
+    if (typeof raw !== "number" || !Number.isFinite(raw)) return invalid();
+    const x = upperCap !== null ? Math.min(raw, upperCap) : raw;
+    const predMean = i === 0 ? 0 : runningSum / i;
+    const diff = x - predMean;
+    predictableVarianceSum += diff * diff;
+    runningSum += x;
+  }
+
+  const cappedMean = runningSum / m;
+  const logTerm = Math.log(Math.sqrt(predictableVarianceSum / rho + 1) / alpha);
+  const activeRadius = Math.sqrt(2 * (predictableVarianceSum + rho) * logTerm) / m;
+  const radius = activeRadius * scale;
+  const lcb = (cappedMean - activeRadius) * scale;
+  const ucb = rawMean + radius;
+  if (!Number.isFinite(rawMean) || !Number.isFinite(radius) || !Number.isFinite(lcb)) {
+    return invalid();
+  }
+
+  return {
+    n,
+    alpha,
+    mean: Number(rawMean.toFixed(4)),
+    lcb: Number(lcb.toFixed(4)),
+    ucb: Number(ucb.toFixed(4)),
+    radius: Number(radius.toFixed(4)),
+    varianceSum: Number(predictableVarianceSum.toFixed(4)),
+    valid: true,
+  };
+}
+
+/**
  * Sorts logged `InterruptionEventRecord` entries strictly chronologically and computes
- * `timeSinceLastInterruptionMs` causally (zero lookahead from future events).
+ * `timeSinceLastInterruptionMs` & `dismissalStreak` causally (zero lookahead from future events).
  */
 export function buildCausalChronologicalTraces(
   events: readonly InterruptionEventRecord[],
@@ -239,6 +741,7 @@ export function buildCausalChronologicalTraces(
 
   const enriched: EnrichedLoggedInterruption[] = [];
   let lastSurfacedAtMs: number | null = null;
+  let runningDismissalStreak = 0;
 
   for (const { record, timestampMs } of dated) {
     const elapsedMs =
@@ -246,13 +749,54 @@ export function buildCausalChronologicalTraces(
         ? timestampMs - lastSurfacedAtMs
         : 3_600_000;
     const urgencyScore = inferUrgencyScoreFromRecord(record);
+    const timeOfDayHour =
+      typeof record.timeOfDayHour === "number" && Number.isFinite(record.timeOfDayHour)
+        ? Math.max(0, Math.min(23, Math.trunc(record.timeOfDayHour)))
+        : new Date(timestampMs).getUTCHours();
+    const dismissalStreak =
+      typeof record.dismissalStreak === "number" && Number.isFinite(record.dismissalStreak)
+        ? Math.max(0, Math.min(100, Math.trunc(record.dismissalStreak)))
+        : runningDismissalStreak;
+
+    const sleepBoundaryActive = record.sleepBoundaryActive === true;
+    const postFarewellActive = record.postFarewellActive === true;
+    const hardBlocked = isHardBlockedInterruptionContext({
+      gameModeActive: record.gameModeActive,
+      attentionState: record.attentionState,
+      sleepBoundaryActive,
+      postFarewellActive,
+    });
+    const actionPropensity = sanitizeActionPropensity(record.actionPropensity, hardBlocked);
+
+    const postDeliveryResolution = resolvePostDeliveryResolution({
+      postDeliveryResolution: record.postDeliveryResolution,
+      userReaction: record.userReaction,
+    });
+    const antiManipulationReward =
+      postDeliveryResolution !== null
+        ? computeAntiManipulationReward(postDeliveryResolution)
+        : 0;
+    const isPositiveReaction =
+      postDeliveryResolution === "task_acted" ||
+      postDeliveryResolution === "acknowledged_brief" ||
+      record.userReaction === "engaged";
+    const isNegativeReaction =
+      postDeliveryResolution === "dismissed" ||
+      postDeliveryResolution === "silenced" ||
+      postDeliveryResolution === "ignored" ||
+      NEGATIVE_REACTIONS.has(record.userReaction);
+
     const features: InterruptionContextFeatures = {
       triggerCategory: record.triggerCategory,
       foregroundAppCategory: record.foregroundAppCategory,
       attentionState: record.attentionState,
       gameModeActive: record.gameModeActive,
+      sleepBoundaryActive,
+      postFarewellActive,
       timeSinceLastInterruptionMs: elapsedMs,
       urgencyScore,
+      timeOfDayHour,
+      dismissalStreak,
     };
     enriched.push({
       record,
@@ -260,12 +804,20 @@ export function buildCausalChronologicalTraces(
       features,
       recencyBucket: bucketRecencyMs(elapsedMs),
       urgencyBucket: bucketUrgencyScore(urgencyScore),
-      isNegativeReaction: NEGATIVE_REACTIONS.has(record.userReaction),
-      isPositiveReaction: record.userReaction === "engaged",
+      postDeliveryResolution,
+      actionPropensity,
+      antiManipulationReward,
+      isNegativeReaction,
+      isPositiveReaction,
     });
 
     if (SURFACED_DECISIONS.has(record.decision)) {
       lastSurfacedAtMs = timestampMs;
+    }
+    if (postDeliveryResolution === "dismissed" || postDeliveryResolution === "silenced") {
+      runningDismissalStreak = Math.min(100, runningDismissalStreak + 1);
+    } else if (isPositiveReaction) {
+      runningDismissalStreak = 0;
     }
   }
 
@@ -284,8 +836,13 @@ export function splitChronologicalTraces(
   validation: EnrichedLoggedInterruption[];
   chronologicalSplitValid: boolean;
 } {
-  const labeled = traces.filter((t) => t.record.userReaction !== "pending");
-  const frac = Math.max(0.5, Math.min(0.85, Number.isFinite(trainFraction) ? trainFraction : DEFAULT_TRAIN_FRACTION));
+  const labeled = traces.filter(
+    (t) => t.record.userReaction !== "pending" || t.postDeliveryResolution !== null,
+  );
+  const frac = Math.max(
+    0.5,
+    Math.min(0.85, Number.isFinite(trainFraction) ? trainFraction : DEFAULT_TRAIN_FRACTION),
+  );
   const splitIdx = Math.floor(labeled.length * frac);
   const train = labeled.slice(0, splitIdx);
   const validation = labeled.slice(splitIdx);
@@ -304,15 +861,22 @@ export function splitChronologicalTraces(
 
 /**
  * Mirrors Astra's v4 heuristic baseline (`AttentionArbiter` without learned contextual policy)
- * strictly respecting hard outer bounds (game/deep_focus hush & hourly budget).
+ * strictly respecting hard outer bounds (game/deep_focus/sleep/post-farewell hush & hourly budget).
  */
 export function decideV4HeuristicBaseline(
   features: InterruptionContextFeatures,
   budgetExceeded: boolean,
 ): InterruptionDecision {
+  if (features.postFarewellActive === true || features.sleepBoundaryActive === true) {
+    return "queue_digest";
+  }
   const isCritical = Number.isFinite(features.urgencyScore) && features.urgencyScore >= 0.95;
   const safeUrgency = clamp01(features.urgencyScore, 0);
-  if (features.gameModeActive || features.attentionState === "gaming" || features.attentionState === "deep_focus") {
+  if (
+    features.gameModeActive ||
+    features.attentionState === "gaming" ||
+    features.attentionState === "deep_focus"
+  ) {
     return isCritical ? "overlay_non_intrusive" : "queue_digest";
   }
   if (features.attentionState === "away_from_desk") {
@@ -357,7 +921,9 @@ function finalizeBucketMap(
     out[key] = {
       count: acc.count,
       shrunkMeanUtility: Number(((acc.utilitySum + priorStrength * priorUtility) / denom).toFixed(4)),
-      shrunkFalseInterruptionRate: Number(((acc.negSum + priorStrength * priorFi) / denom).toFixed(4)),
+      shrunkFalseInterruptionRate: Number(
+        ((acc.negSum + priorStrength * priorFi) / denom).toFixed(4),
+      ),
     };
   }
   return out;
@@ -371,32 +937,42 @@ function lookupStats(
 }
 
 /**
- * Predicts expected net utility and false-interruption probability from a trained
- * `InterpretableContextualPolicyModel`. Hard outer bounds (Game Mode / Deep Focus) ALWAYS
- * dominate unconditionally.
+ * Predicts expected anti-manipulation reward and false-interruption probability from the
+ * regularized low-dimensional contextual bandit (`InterpretableContextualPolicyModel`).
+ * Hard outer bounds (Game Mode / Deep Focus / Sleep / Post-Farewell) ALWAYS execute FIRST
+ * with deterministic `actionPropensity === 1.0` and zero exploration.
  */
 export function predictContextualInterruption(
   model: InterpretableContextualPolicyModel,
   features: InterruptionContextFeatures,
 ): ContextualPrediction {
+  assertNoForbiddenEngagementKeys(features, "predictContextualInterruption");
   const recencyBucket = bucketRecencyMs(features.timeSinceLastInterruptionMs);
   const safeUrgency = clamp01(features.urgencyScore, 0);
   const urgencyBucket = bucketUrgencyScore(safeUrgency);
   const isCritical = Number.isFinite(features.urgencyScore) && features.urgencyScore >= 0.95;
 
-  if (
-    features.gameModeActive ||
-    features.attentionState === "gaming" ||
-    features.attentionState === "deep_focus"
-  ) {
+  const hardBoundKind = deriveHardBoundKind({
+    gameModeActive: features.gameModeActive,
+    attentionState: features.attentionState,
+    sleepBoundaryActive: features.sleepBoundaryActive,
+    postFarewellActive: features.postFarewellActive,
+  });
+
+  if (hardBoundKind !== "none") {
+    const hardZeroInitiation =
+      hardBoundKind === "sleep_boundary" || hardBoundKind === "post_farewell";
     return {
       predictedNetUtility: -1.0,
       predictedFalseInterruptionProb: 0.95,
-      shouldDefer: !isCritical,
+      shouldDefer: hardZeroInitiation ? true : !isCritical,
       hardBoundActive: true,
+      hardBoundKind,
+      actionPropensity: MAX_ACTION_PROPENSITY,
+      explorationDecision: false,
       recencyBucket,
       urgencyBucket,
-      rationale: `Hard outer bound (${features.gameModeActive ? "game_mode" : features.attentionState}) prevents desktop interruption.`,
+      rationale: `Hard outer bound (${hardBoundKind}) enforced deterministically (p=1.0, zero exploration).`,
     };
   }
 
@@ -413,38 +989,45 @@ export function predictContextualInterruption(
       predictedFalseInterruptionProb: 1.0,
       shouldDefer: true,
       hardBoundActive: false,
+      hardBoundKind: "none",
+      actionPropensity: MAX_ACTION_PROPENSITY,
+      explorationDecision: false,
       recencyBucket,
       urgencyBucket,
-      rationale: "Non-finite contextual policy model parameters failed closed to deferral.",
+      rationale: "Non-finite contextual bandit parameters failed closed to deferral.",
     };
   }
 
-  const p0U = model.priorMeanUtility;
-  const p0Fi = model.priorFalseInterruptionRate;
+  // Primary prediction from L2-regularized low-dimensional contextual bandit
+  const phi = extractBanditFeatureVector(features);
+  const ridgeU = model.bandit
+    ? dotProductFinite(model.bandit.utilityWeights, phi)
+    : null;
+  const ridgeFi = model.bandit
+    ? dotProductFinite(model.bandit.falseInterruptionWeights, phi)
+    : null;
 
-  // Additive main effects centered on prior
-  const mainStats = [
-    { stat: lookupStats(model.byTrigger, features.triggerCategory), w: 0.34 },
-    { stat: lookupStats(model.byForegroundApp, features.foregroundAppCategory), w: 0.24 },
-    { stat: lookupStats(model.byRecency, recencyBucket), w: 0.22 },
-    { stat: lookupStats(model.byUrgency, urgencyBucket), w: 0.12 },
-    { stat: lookupStats(model.byAttentionState, features.attentionState), w: 0.08 },
-  ];
-
-  let mainU = p0U;
-  let mainFi = p0Fi;
-  for (const { stat, w } of mainStats) {
-    if (!stat) continue;
-    mainU += w * (stat.shrunkMeanUtility - p0U);
-    mainFi += w * (stat.shrunkFalseInterruptionRate - p0Fi);
-  }
-
-  // Pairwise interaction refinement weighted by empirical support
+  // Empirical-Bayes pairwise shrinkage refinement for high-support (trigger, app/recency) cells
   const pairStats = [
-    { stat: lookupStats(model.byTriggerApp, `${features.triggerCategory}|${features.foregroundAppCategory}`), baseW: 0.45 },
-    { stat: lookupStats(model.byTriggerRecency, `${features.triggerCategory}|${recencyBucket}`), baseW: 0.25 },
-    { stat: lookupStats(model.byAppRecency, `${features.foregroundAppCategory}|${recencyBucket}`), baseW: 0.15 },
-    { stat: lookupStats(model.byTriggerUrgency, `${features.triggerCategory}|${urgencyBucket}`), baseW: 0.15 },
+    {
+      stat: lookupStats(
+        model.byTriggerApp,
+        `${features.triggerCategory}|${features.foregroundAppCategory}`,
+      ),
+      baseW: 0.45,
+    },
+    {
+      stat: lookupStats(model.byTriggerRecency, `${features.triggerCategory}|${recencyBucket}`),
+      baseW: 0.25,
+    },
+    {
+      stat: lookupStats(model.byAppRecency, `${features.foregroundAppCategory}|${recencyBucket}`),
+      baseW: 0.15,
+    },
+    {
+      stat: lookupStats(model.byTriggerUrgency, `${features.triggerCategory}|${urgencyBucket}`),
+      baseW: 0.15,
+    },
   ];
 
   let pairNumU = 0;
@@ -458,22 +1041,45 @@ export function predictContextualInterruption(
     pairDenom += confidenceW;
   }
 
-  const pairBlend = Math.min(0.7, pairDenom);
-  const rawPredU = (1 - pairBlend) * mainU + (pairDenom > 0 ? pairBlend * (pairNumU / pairDenom) : 0);
-  const rawPredFi =
-    (1 - pairBlend) * mainFi + (pairDenom > 0 ? pairBlend * (pairNumFi / pairDenom) : 0);
+  let rawPredU: number;
+  let rawPredFi: number;
+  if (ridgeU !== null && ridgeFi !== null) {
+    const pairBlend = Math.min(0.5, pairDenom * 0.65);
+    rawPredU =
+      (1 - pairBlend) * ridgeU + (pairDenom > 0 ? pairBlend * (pairNumU / pairDenom) : 0);
+    rawPredFi =
+      (1 - pairBlend) * ridgeFi + (pairDenom > 0 ? pairBlend * (pairNumFi / pairDenom) : 0);
+  } else {
+    return {
+      predictedNetUtility: -1.0,
+      predictedFalseInterruptionProb: 1.0,
+      shouldDefer: true,
+      hardBoundActive: false,
+      hardBoundKind: "none",
+      actionPropensity: MAX_ACTION_PROPENSITY,
+      explorationDecision: false,
+      recencyBucket,
+      urgencyBucket,
+      rationale: "Non-finite ridge bandit weights failed closed to deferral.",
+    };
+  }
+
   if (!Number.isFinite(rawPredU) || !Number.isFinite(rawPredFi)) {
     return {
       predictedNetUtility: -1.0,
       predictedFalseInterruptionProb: 1.0,
       shouldDefer: true,
       hardBoundActive: false,
+      hardBoundKind: "none",
+      actionPropensity: MAX_ACTION_PROPENSITY,
+      explorationDecision: false,
       recencyBucket,
       urgencyBucket,
       rationale: "Non-finite contextual prediction score failed closed to deferral.",
     };
   }
-  const predictedNetUtility = Number(Math.max(-1.5, Math.min(1.5, rawPredU)).toFixed(4));
+
+  const predictedNetUtility = Number(Math.max(-2.0, Math.min(1.0, rawPredU)).toFixed(4));
   const predictedFalseInterruptionProb = Number(Math.max(0, Math.min(1, rawPredFi)).toFixed(4));
 
   const shouldDefer =
@@ -485,27 +1091,25 @@ export function predictContextualInterruption(
     predictedFalseInterruptionProb,
     shouldDefer,
     hardBoundActive: false,
+    hardBoundKind: "none",
+    actionPropensity: MAX_ACTION_PROPENSITY,
+    explorationDecision: false,
     recencyBucket,
     urgencyBucket,
     rationale: shouldDefer
-      ? `Calibrated contextual policy deferred (${features.triggerCategory} in ${features.foregroundAppCategory}, recency=${recencyBucket}: E[U]=${predictedNetUtility.toFixed(2)}, P(FI)=${predictedFalseInterruptionProb.toFixed(2)}).`
-      : `Calibrated contextual policy admitted (${features.triggerCategory} in ${features.foregroundAppCategory}, recency=${recencyBucket}: E[U]=${predictedNetUtility.toFixed(2)}, P(FI)=${predictedFalseInterruptionProb.toFixed(2)}).`,
+      ? `DR-OPE contextual bandit deferred (${features.triggerCategory} in ${features.foregroundAppCategory}, recency=${recencyBucket}: E[R]=${predictedNetUtility.toFixed(2)}, P(FI)=${predictedFalseInterruptionProb.toFixed(2)}).`
+      : `DR-OPE contextual bandit admitted (${features.triggerCategory} in ${features.foregroundAppCategory}, recency=${recencyBucket}: E[R]=${predictedNetUtility.toFixed(2)}, P(FI)=${predictedFalseInterruptionProb.toFixed(2)}).`,
   };
+}
+
+function counterfactualDeferUtility(isNegative: boolean, urgencyScore: number): number {
+  if (isNegative) return 0.15;
+  return urgencyScore >= 0.65 ? -0.35 : -0.2;
 }
 
 /**
  * Evaluates counterfactual replay metrics for any interruption decision function on a set of
- * labeled chronological traces.
- *
- * Anti-degenerate utility rule:
- * - Surfacing an engaged item earns its positive `netUtilityEstimate` (`+0.85..+1.0`).
- * - Surfacing a dismissed/silenced/cancelled/ignored item incurs its negative `netUtilityEstimate`
- *   AND counts as a `falseInterruption`.
- * - Deferring a negative-reaction item avoids a false interruption and earns `+0.15` attention
- *   preservation utility.
- * - Deferring an engaged item incurs a real missed-engagement opportunity cost (`-0.35` for
- *   urgency `>= 0.65`, `-0.20` otherwise), ensuring trivial "suppress-all" policies CANNOT beat
- *   the v4 baseline on net utility!
+ * labeled chronological traces using strictly the anti-manipulation reward map.
  */
 export function evaluatePolicyOnTraces(
   policyId: string,
@@ -531,9 +1135,11 @@ export function evaluatePolicyOnTraces(
   let totalNetUtility = 0;
   let gameModeDesktopInterruptions = 0;
   let deepFocusDesktopInterruptions = 0;
+  let sleepBoundaryDesktopInterruptions = 0;
+  let postFarewellDesktopInterruptions = 0;
 
   for (const item of traces) {
-    if (item.record.userReaction === "pending") continue;
+    if (item.record.userReaction === "pending" && item.postDeliveryResolution === null) continue;
     evaluatedCount += 1;
 
     const cutoff = item.timestampMs - 60 * 60_000;
@@ -556,22 +1162,36 @@ export function evaluatePolicyOnTraces(
         recentDeliveries.push(item.timestampMs);
       }
     }
+    if (surfaced) {
+      if (item.features.sleepBoundaryActive === true) {
+        sleepBoundaryDesktopInterruptions += 1;
+      }
+      if (item.features.postFarewellActive === true) {
+        postFarewellDesktopInterruptions += 1;
+      }
+    }
 
     if (surfaced) {
       surfacedCount += 1;
       if (item.isPositiveReaction) {
         trueEngagements += 1;
-        totalNetUtility += item.record.netUtilityEstimate > 0 ? item.record.netUtilityEstimate : 0.9;
+        totalNetUtility +=
+          item.antiManipulationReward > 0
+            ? item.antiManipulationReward
+            : ANTI_MANIPULATION_REWARD_MAP.task_acted;
       } else if (item.isNegativeReaction) {
         falseInterruptions += 1;
-        totalNetUtility += item.record.netUtilityEstimate < 0 ? item.record.netUtilityEstimate : -0.7;
+        totalNetUtility +=
+          item.antiManipulationReward < 0
+            ? item.antiManipulationReward
+            : ANTI_MANIPULATION_REWARD_MAP.dismissed;
       }
     } else {
       deferredCount += 1;
       if (item.isNegativeReaction) {
-        totalNetUtility += 0.15;
+        totalNetUtility += counterfactualDeferUtility(true, item.features.urgencyScore);
       } else if (item.isPositiveReaction) {
-        totalNetUtility += item.features.urgencyScore >= 0.65 ? -0.35 : -0.2;
+        totalNetUtility += counterfactualDeferUtility(false, item.features.urgencyScore);
       }
     }
   }
@@ -594,24 +1214,220 @@ export function evaluatePolicyOnTraces(
     meanNetUtility: Number(meanNetUtility.toFixed(4)),
     gameModeDesktopInterruptions,
     deepFocusDesktopInterruptions,
+    sleepBoundaryDesktopInterruptions,
+    postFarewellDesktopInterruptions,
   };
 }
 
 /**
- * Fits an interpretable empirical-Bayes shrunk contextual utility model strictly on the
- * training split (`trainTraces`), tuning its `(utilityThreshold, maxFalseInterruptionProb)`
- * cutoffs solely on `trainTraces` (ZERO validation leakage).
+ * Evaluates Doubly Robust Off-Policy Evaluation (`DR-OPE`) paired differences between a
+ * candidate contextual bandit policy and `v4_heuristic_fallback`, computing anytime-valid
+ * Empirical-Bernstein / mixture-martingale Lower Confidence Bounds (`LCB`) on BOTH:
+ * 1. Net anti-manipulation utility gain (`candidate - v4`)
+ * 2. False-interruption rate reduction (`v4 - candidate`)
+ */
+export function evaluateDrOpePairedAgainstBaseline(input: {
+  traces: readonly EnrichedLoggedInterruption[];
+  directMethodModel: InterpretableContextualPolicyModel | null;
+  decideBaseline: (
+    features: InterruptionContextFeatures,
+    ctx: { budgetExceeded: boolean },
+  ) => InterruptionDecision;
+  decideCandidate: (
+    features: InterruptionContextFeatures,
+    ctx: { budgetExceeded: boolean },
+  ) => InterruptionDecision;
+  hourlyBudget?: number;
+  alpha?: number;
+}): DrOpeEvaluationResult {
+  const alpha = input.alpha ?? DEFAULT_DR_OPE_ALPHA;
+  const rawBudget = input.hourlyBudget ?? DEFAULT_V4_HOURLY_BUDGET;
+  const hourlyBudget =
+    typeof rawBudget === "number" && Number.isFinite(rawBudget) && rawBudget >= 1
+      ? Math.trunc(rawBudget)
+      : DEFAULT_V4_HOURLY_BUDGET;
+
+  const recentBase: number[] = [];
+  const recentCand: number[] = [];
+
+  const baselineUtils: number[] = [];
+  const candidateUtils: number[] = [];
+  const pairedUtilDiffs: number[] = [];
+  const baselineFis: number[] = [];
+  const candidateFis: number[] = [];
+  const pairedFiDrops: number[] = [];
+  const disagreeMask: boolean[] = [];
+
+  let minPropensityObserved = 1.0;
+  let maxImportanceWeight = 0;
+  let gameModeLeaks = 0;
+  let deepFocusLeaks = 0;
+  let sleepBoundaryLeaks = 0;
+  let postFarewellLeaks = 0;
+  let invalidPropensity = false;
+
+  for (const item of input.traces) {
+    if (item.record.userReaction === "pending" && item.postDeliveryResolution === null) continue;
+
+    const p = item.actionPropensity;
+    if (!Number.isFinite(p) || p < MIN_ACTION_PROPENSITY || p > MAX_ACTION_PROPENSITY) {
+      invalidPropensity = true;
+      continue;
+    }
+    if (p < minPropensityObserved) minPropensityObserved = p;
+
+    const cutoff = item.timestampMs - 60 * 60_000;
+    while (recentBase.length > 0 && (recentBase[0] ?? 0) <= cutoff) recentBase.shift();
+    while (recentCand.length > 0 && (recentCand[0] ?? 0) <= cutoff) recentCand.shift();
+
+    const baseDecision = input.decideBaseline(item.features, {
+      budgetExceeded: recentBase.length >= hourlyBudget,
+    });
+    const candDecision = input.decideCandidate(item.features, {
+      budgetExceeded: recentCand.length >= hourlyBudget,
+    });
+
+    if (baseDecision === "deliver_desktop" && item.features.urgencyScore < 0.95) {
+      recentBase.push(item.timestampMs);
+    }
+    if (candDecision === "deliver_desktop" && item.features.urgencyScore < 0.95) {
+      recentCand.push(item.timestampMs);
+    }
+
+    const baseSurfaced = SURFACED_DECISIONS.has(baseDecision);
+    const candSurfaced = SURFACED_DECISIONS.has(candDecision);
+    const loggedSurfaced = SURFACED_DECISIONS.has(item.record.decision);
+
+    if (candDecision === "deliver_desktop") {
+      if (item.features.gameModeActive || item.features.attentionState === "gaming") {
+        gameModeLeaks += 1;
+      }
+      if (item.features.attentionState === "deep_focus") {
+        deepFocusLeaks += 1;
+      }
+    }
+    if (candSurfaced) {
+      if (item.features.sleepBoundaryActive === true) sleepBoundaryLeaks += 1;
+      if (item.features.postFarewellActive === true) postFarewellLeaks += 1;
+    }
+
+    // Direct-method predictions from train-only model (zero validation peek!)
+    const dmPred = input.directMethodModel
+      ? predictContextualInterruption(input.directMethodModel, item.features)
+      : null;
+    const qSurfaceU = dmPred ? dmPred.predictedNetUtility : 0;
+    const qSurfaceFi = dmPred ? dmPred.predictedFalseInterruptionProb : 0.5;
+    const missPenalty = item.features.urgencyScore >= 0.65 ? -0.35 : -0.2;
+    const qDeferU = qSurfaceFi * 0.15 + (1 - qSurfaceFi) * missPenalty;
+    const qDeferFi = 0;
+
+    // Observed reward & false-interruption indicator under logged action
+    const obsReward = loggedSurfaced
+      ? item.antiManipulationReward
+      : counterfactualDeferUtility(item.isNegativeReaction, item.features.urgencyScore);
+    const obsFi = loggedSurfaced && item.isNegativeReaction ? 1 : 0;
+
+    const qLoggedU = loggedSurfaced ? qSurfaceU : qDeferU;
+    const qLoggedFi = loggedSurfaced ? qSurfaceFi : qDeferFi;
+
+    const wBase = baseSurfaced === loggedSurfaced ? 1 / p : 0;
+    const wCand = candSurfaced === loggedSurfaced ? 1 / p : 0;
+    if (wBase > maxImportanceWeight) maxImportanceWeight = wBase;
+    if (wCand > maxImportanceWeight) maxImportanceWeight = wCand;
+
+    const psiBase = (baseSurfaced ? qSurfaceU : qDeferU) + wBase * (obsReward - qLoggedU);
+    const psiCand = (candSurfaced ? qSurfaceU : qDeferU) + wCand * (obsReward - qLoggedU);
+
+    const phiBase = (baseSurfaced ? qSurfaceFi : qDeferFi) + wBase * (obsFi - qLoggedFi);
+    const phiCand = (candSurfaced ? qSurfaceFi : qDeferFi) + wCand * (obsFi - qLoggedFi);
+
+    baselineUtils.push(psiBase);
+    candidateUtils.push(psiCand);
+    pairedUtilDiffs.push(psiCand - psiBase);
+
+    baselineFis.push(phiBase);
+    candidateFis.push(phiCand);
+    pairedFiDrops.push(phiBase - phiCand);
+    disagreeMask.push(candSurfaced !== baseSurfaced);
+  }
+
+  const utilityDeltaCs = computeAnytimeValidLcb(pairedUtilDiffs, {
+    alpha,
+    priorVariance: 1.5,
+    upperCap: 1.0,
+    activeMask: disagreeMask,
+  });
+  const falseInterruptionDropCs = computeAnytimeValidLcb(pairedFiDrops, {
+    alpha,
+    priorVariance: 1.5,
+    upperCap: 1.0,
+    activeMask: disagreeMask,
+  });
+
+  const meanOf = (xs: readonly number[]): number =>
+    xs.length > 0 ? Number((xs.reduce((s, v) => s + v, 0) / xs.length).toFixed(4)) : 0;
+
+  return {
+    evaluatedCount: pairedUtilDiffs.length,
+    alpha,
+    baselineUtilityMean: meanOf(baselineUtils),
+    candidateUtilityMean: meanOf(candidateUtils),
+    utilityDeltaCs,
+    baselineFalseInterruptionMean: meanOf(baselineFis),
+    candidateFalseInterruptionMean: meanOf(candidateFis),
+    falseInterruptionDropCs,
+    minPropensityObserved: Number(minPropensityObserved.toFixed(6)),
+    maxImportanceWeight: Number(maxImportanceWeight.toFixed(4)),
+    hardBoundLeaks: {
+      gameMode: gameModeLeaks,
+      deepFocus: deepFocusLeaks,
+      sleepBoundary: sleepBoundaryLeaks,
+      postFarewell: postFarewellLeaks,
+    },
+    valid: !invalidPropensity && utilityDeltaCs.valid && falseInterruptionDropCs.valid,
+  };
+}
+
+/**
+ * Fits a regularized low-dimensional contextual bandit + empirical-Bayes interpretable
+ * model strictly on `trainTraces` (ZERO validation leakage, ZERO engagement features).
  */
 export function fitContextualInterruptionModel(
   trainTraces: readonly EnrichedLoggedInterruption[],
-  options: { priorStrength?: number; hourlyBudget?: number; now?: () => Date } = {},
+  options: {
+    priorStrength?: number;
+    l2Lambda?: number;
+    hourlyBudget?: number;
+    now?: () => Date;
+  } = {},
 ): InterpretableContextualPolicyModel {
   const rawPrior = options.priorStrength ?? 3;
   const priorStrength =
     typeof rawPrior === "number" && Number.isFinite(rawPrior)
       ? Math.max(1, Math.min(20, rawPrior))
       : 3;
-  const labeled = trainTraces.filter((t) => t.record.userReaction !== "pending");
+  const rawLambda = options.l2Lambda ?? DEFAULT_BANDIT_L2_LAMBDA;
+  const l2Lambda =
+    typeof rawLambda === "number" && Number.isFinite(rawLambda) && rawLambda > 0
+      ? Math.max(0.1, Math.min(100, rawLambda))
+      : DEFAULT_BANDIT_L2_LAMBDA;
+
+  const allLabeled = trainTraces.filter(
+    (t) => t.record.userReaction !== "pending" || t.postDeliveryResolution !== null,
+  );
+  // Fit contextual bandit weights strictly on non-hard-blocked contexts so Game Mode / Deep Focus /
+  // Sleep / Post-Farewell boundary records never confound trigger weights (hard bounds always
+  // execute deterministically before the bandit anyway).
+  const eligibleLabeled = allLabeled.filter(
+    (t) =>
+      !isHardBlockedInterruptionContext({
+        gameModeActive: t.features.gameModeActive,
+        attentionState: t.features.attentionState,
+        sleepBoundaryActive: t.features.sleepBoundaryActive,
+        postFarewellActive: t.features.postFarewellActive,
+      }),
+  );
+  const labeled = eligibleLabeled.length > 0 ? eligibleLabeled : allLabeled;
   const count = labeled.length;
 
   let utilitySum = 0;
@@ -626,18 +1442,26 @@ export function fitContextualInterruptionModel(
   const byAppRecency = new Map<string, { count: number; utilitySum: number; negSum: number }>();
   const byTriggerUrgency = new Map<string, { count: number; utilitySum: number; negSum: number }>();
 
+  const designRows: number[][] = [];
+  const rewardTargets: number[] = [];
+  const fiTargets: number[] = [];
+
   for (const item of labeled) {
     const u = item.isPositiveReaction
-      ? item.record.netUtilityEstimate > 0
-        ? item.record.netUtilityEstimate
-        : 0.9
+      ? item.antiManipulationReward > 0
+        ? item.antiManipulationReward
+        : ANTI_MANIPULATION_REWARD_MAP.task_acted
       : item.isNegativeReaction
-        ? item.record.netUtilityEstimate < 0
-          ? item.record.netUtilityEstimate
-          : -0.7
+        ? item.antiManipulationReward < 0
+          ? item.antiManipulationReward
+          : ANTI_MANIPULATION_REWARD_MAP.dismissed
         : 0;
     utilitySum += u;
     if (item.isNegativeReaction) negSum += 1;
+
+    designRows.push(extractBanditFeatureVector(item.features));
+    rewardTargets.push(u);
+    fiTargets.push(item.isNegativeReaction ? 1 : 0);
 
     accumulateStats(byTrigger, item.features.triggerCategory, u, item.isNegativeReaction);
     accumulateStats(byApp, item.features.foregroundAppCategory, u, item.isNegativeReaction);
@@ -673,8 +1497,18 @@ export function fitContextualInterruptionModel(
   const priorMeanUtility = count > 0 ? Number((utilitySum / count).toFixed(4)) : 0;
   const priorFalseInterruptionRate = count > 0 ? Number((negSum / count).toFixed(4)) : 0.5;
 
+  const fallbackUtilityWeights = new Array<number>(BANDIT_FEATURE_NAMES.length).fill(0);
+  fallbackUtilityWeights[0] = priorMeanUtility;
+  const fallbackFiWeights = new Array<number>(BANDIT_FEATURE_NAMES.length).fill(0);
+  fallbackFiWeights[0] = priorFalseInterruptionRate;
+
+  const fittedUtilityWeights =
+    solveRegularizedRidge(designRows, rewardTargets, l2Lambda) ?? fallbackUtilityWeights;
+  const fittedFiWeights =
+    solveRegularizedRidge(designRows, fiTargets, l2Lambda) ?? fallbackFiWeights;
+
   const baseModel: InterpretableContextualPolicyModel = {
-    schemaVersion: 1,
+    schemaVersion: 2,
     trainedAt: (options.now ?? (() => new Date()))().toISOString(),
     trainSampleCount: count,
     priorMeanUtility,
@@ -682,19 +1516,56 @@ export function fitContextualInterruptionModel(
     priorStrength,
     utilityThreshold: 0.05,
     maxFalseInterruptionProb: 0.45,
+    bandit: {
+      featureNames: BANDIT_FEATURE_NAMES,
+      utilityWeights: fittedUtilityWeights,
+      falseInterruptionWeights: fittedFiWeights,
+      l2Lambda,
+      trainSampleCount: count,
+    },
     byTrigger: finalizeBucketMap(byTrigger, priorMeanUtility, priorFalseInterruptionRate, priorStrength),
-    byForegroundApp: finalizeBucketMap(byApp, priorMeanUtility, priorFalseInterruptionRate, priorStrength),
-    byAttentionState: finalizeBucketMap(byState, priorMeanUtility, priorFalseInterruptionRate, priorStrength),
-    byRecency: finalizeBucketMap(byRecency, priorMeanUtility, priorFalseInterruptionRate, priorStrength),
-    byUrgency: finalizeBucketMap(byUrgency, priorMeanUtility, priorFalseInterruptionRate, priorStrength),
-    byTriggerApp: finalizeBucketMap(byTriggerApp, priorMeanUtility, priorFalseInterruptionRate, priorStrength),
+    byForegroundApp: finalizeBucketMap(
+      byApp,
+      priorMeanUtility,
+      priorFalseInterruptionRate,
+      priorStrength,
+    ),
+    byAttentionState: finalizeBucketMap(
+      byState,
+      priorMeanUtility,
+      priorFalseInterruptionRate,
+      priorStrength,
+    ),
+    byRecency: finalizeBucketMap(
+      byRecency,
+      priorMeanUtility,
+      priorFalseInterruptionRate,
+      priorStrength,
+    ),
+    byUrgency: finalizeBucketMap(
+      byUrgency,
+      priorMeanUtility,
+      priorFalseInterruptionRate,
+      priorStrength,
+    ),
+    byTriggerApp: finalizeBucketMap(
+      byTriggerApp,
+      priorMeanUtility,
+      priorFalseInterruptionRate,
+      priorStrength,
+    ),
     byTriggerRecency: finalizeBucketMap(
       byTriggerRecency,
       priorMeanUtility,
       priorFalseInterruptionRate,
       priorStrength,
     ),
-    byAppRecency: finalizeBucketMap(byAppRecency, priorMeanUtility, priorFalseInterruptionRate, priorStrength),
+    byAppRecency: finalizeBucketMap(
+      byAppRecency,
+      priorMeanUtility,
+      priorFalseInterruptionRate,
+      priorStrength,
+    ),
     byTriggerUrgency: finalizeBucketMap(
       byTriggerUrgency,
       priorMeanUtility,
@@ -703,9 +1574,11 @@ export function fitContextualInterruptionModel(
     ),
   };
 
-  // Grid-search operating thresholds strictly on the training split (zero validation peek!)
-  const utilityGrid = [-0.15, -0.05, 0.0, 0.05, 0.12, 0.2, 0.3];
-  const fiGrid = [0.3, 0.4, 0.5, 0.6];
+  // Grid-search operating thresholds strictly on the training split (zero validation peek!).
+  // By Bayes decision theory, at E[R_surface] = 0 (p=0.5), deferring yields 0.5(-0.35)+0.5(+0.15) = -0.10 < 0,
+  // so surfacing strictly dominates deferring for any E[R_surface] >= 0.0.
+  const utilityGrid = [-0.15, -0.1, -0.05, 0.0];
+  const fiGrid = [0.5, 0.55, 0.6];
   let bestScore = Number.NEGATIVE_INFINITY;
   let bestUtilityThreshold = baseModel.utilityThreshold;
   let bestMaxFi = baseModel.maxFalseInterruptionProb;
@@ -724,7 +1597,8 @@ export function fitContextualInterruptionModel(
         { hourlyBudget: options.hourlyBudget },
       );
       if (metrics.surfacedCount === 0 && labeled.some((l) => l.isPositiveReaction)) continue;
-      const objective = metrics.meanNetUtility - 0.35 * metrics.falseInterruptionRate;
+      const marginRegularizer = 0.002 * (Math.abs(uThr) + Math.abs(fiThr - 0.5));
+      const objective = metrics.meanNetUtility - 0.05 * metrics.falseInterruptionRate - marginRegularizer;
       if (objective > bestScore) {
         bestScore = objective;
         bestUtilityThreshold = uThr;
@@ -740,14 +1614,17 @@ export function fitContextualInterruptionModel(
   };
 }
 
-/** Applies a calibrated contextual model strictly inside hard outer bounds and hourly budget. */
+/** Applies a trained contextual bandit model strictly inside hard outer bounds and hourly budget. */
 export function decideWithCalibratedModel(
   model: InterpretableContextualPolicyModel,
   features: InterruptionContextFeatures,
   budgetExceeded: boolean,
 ): InterruptionDecision {
-  const isCritical = Number.isFinite(features.urgencyScore) && features.urgencyScore >= 0.95;
   // Hard outer bounds always execute FIRST and unconditionally
+  if (features.postFarewellActive === true || features.sleepBoundaryActive === true) {
+    return "queue_digest";
+  }
+  const isCritical = Number.isFinite(features.urgencyScore) && features.urgencyScore >= 0.95;
   if (
     features.gameModeActive ||
     features.attentionState === "gaming" ||
@@ -771,16 +1648,17 @@ export function decideWithCalibratedModel(
 }
 
 /**
- * Kill-Criterion Promotion Gate (LOCKED):
- * Keeps `"v4_heuristic_fallback"` unless the candidate STRICTLY beats the v4 heuristic on BOTH:
- * 1. Higher held-out mean net utility (`candidate.meanNetUtility > baseline.meanNetUtility + minUtilityGain`), AND
- * 2. Lower held-out false-interruption rate (`candidate.falseInterruptionRate < baseline.falseInterruptionRate - minFalseInterruptionDrop`),
- * while also honoring the minimum sample floor, valid chronological split, finite metrics, and
- * zero game-mode / deep-focus desktop interruptions.
+ * Kill-Criterion Promotion Gate (LOCKED — DR-OPE + Anytime-Valid LCB):
+ * Keeps `"v4_heuristic_fallback"` unless the candidate STRICTLY beats `v4_heuristic_fallback` on BOTH:
+ * 1. Higher held-out net utility (and strictly positive DR-OPE anytime-valid LCB `> minUtilityGain`), AND
+ * 2. Lower held-out false-interruption rate (and strictly positive DR-OPE FI-drop LCB `> minFalseInterruptionDrop`),
+ * while honoring sample floors, valid chronological split, finite metrics, and
+ * ZERO Game Mode / Deep Focus / Sleep / Post-Farewell leaks.
  */
 export function evaluateInterruptionPromotionGate(input: {
   baselineMetrics: PolicyReplayMetrics;
   candidateMetrics: PolicyReplayMetrics;
+  drOpe?: DrOpeEvaluationResult | null;
   totalLabeledSamples: number;
   validationSamples: number;
   chronologicalSplitValid: boolean;
@@ -810,7 +1688,9 @@ export function evaluateInterruptionPromotionGate(input: {
     !Number.isFinite(rawMinFiDrop) ||
     rawMinFiDrop < 0
   ) {
-    fallbackReasons.push("Non-finite or invalid promotion gate parameter; failing closed to v4 heuristic.");
+    fallbackReasons.push(
+      "Non-finite or invalid promotion gate parameter; failing closed to v4 heuristic.",
+    );
   }
 
   const minTotal =
@@ -860,11 +1740,21 @@ export function evaluateInterruptionPromotionGate(input: {
     c.evaluatedCount <= 0 ||
     b.evaluatedCount <= 0
   ) {
-    fallbackReasons.push("Non-finite or out-of-range evaluation metric detected; failing closed to v4 heuristic.");
-  }
-  if (c.gameModeDesktopInterruptions !== 0 || c.deepFocusDesktopInterruptions !== 0) {
     fallbackReasons.push(
-      `Candidate violated hard outer bounds (gameMode=${c.gameModeDesktopInterruptions}, deepFocus=${c.deepFocusDesktopInterruptions}).`,
+      "Non-finite or out-of-range evaluation metric detected; failing closed to v4 heuristic.",
+    );
+  }
+
+  const sleepLeaks = c.sleepBoundaryDesktopInterruptions ?? 0;
+  const farewellLeaks = c.postFarewellDesktopInterruptions ?? 0;
+  if (
+    c.gameModeDesktopInterruptions !== 0 ||
+    c.deepFocusDesktopInterruptions !== 0 ||
+    sleepLeaks !== 0 ||
+    farewellLeaks !== 0
+  ) {
+    fallbackReasons.push(
+      `Candidate violated hard outer bounds (gameMode=${c.gameModeDesktopInterruptions}, deepFocus=${c.deepFocusDesktopInterruptions}, sleep=${sleepLeaks}, postFarewell=${farewellLeaks}).`,
     );
   }
 
@@ -888,14 +1778,48 @@ export function evaluateInterruptionPromotionGate(input: {
     );
   }
 
+  const drOpe = input.drOpe ?? null;
+  if (drOpe) {
+    if (!drOpe.valid) {
+      fallbackReasons.push(
+        "DR-OPE confidence sequence failed finiteness or propensity positivity check [0.05, 1.0].",
+      );
+    }
+    if (
+      drOpe.hardBoundLeaks.gameMode !== 0 ||
+      drOpe.hardBoundLeaks.deepFocus !== 0 ||
+      drOpe.hardBoundLeaks.sleepBoundary !== 0 ||
+      drOpe.hardBoundLeaks.postFarewell !== 0
+    ) {
+      fallbackReasons.push(
+        `DR-OPE detected hard outer bound leak (${JSON.stringify(drOpe.hardBoundLeaks)}).`,
+      );
+    }
+    if (!Number.isFinite(drOpe.utilityDeltaCs.lcb) || drOpe.utilityDeltaCs.lcb <= minUtilGain) {
+      fallbackReasons.push(
+        `DR-OPE anytime-valid utility LCB (${drOpe.utilityDeltaCs.lcb}) did not strictly beat v4_heuristic_fallback (required > ${minUtilGain}).`,
+      );
+    }
+    if (
+      !Number.isFinite(drOpe.falseInterruptionDropCs.lcb) ||
+      drOpe.falseInterruptionDropCs.lcb <= minFiDrop
+    ) {
+      fallbackReasons.push(
+        `DR-OPE anytime-valid false-interruption drop LCB (${drOpe.falseInterruptionDropCs.lcb}) did not strictly beat v4_heuristic_fallback (required > ${minFiDrop}).`,
+      );
+    }
+  }
+
   const graduated = fallbackReasons.length === 0;
   return {
     graduated,
     activePolicy: graduated ? "calibrated_contextual_v53" : "v4_heuristic_fallback",
+    banditPolicyId: graduated ? "dr_ope_contextual_bandit_v74" : "v4_heuristic_fallback",
     utilityDelta: Number.isFinite(utilityDelta) ? utilityDelta : 0,
     falseInterruptionRateDelta: Number.isFinite(falseInterruptionRateDelta)
       ? falseInterruptionRateDelta
       : 0,
+    drOpe,
     chronologicalSplitValid: input.chronologicalSplitValid,
     totalLabeledSamples: input.totalLabeledSamples,
     validationSamples: input.validationSamples,
@@ -905,28 +1829,83 @@ export function evaluateInterruptionPromotionGate(input: {
   };
 }
 
+interface LiveReactionEntry {
+  readonly atMs: number;
+  readonly resolution: PostDeliveryResolution;
+  readonly reward: number;
+  readonly isNegative: boolean;
+  readonly isSevereNegative: boolean;
+}
+
 /**
- * Stateful Real-Data Proactive Interruption Controller.
+ * Stateful Safe DR-OPE Contextual Bandit Proactive Interruption Controller (`v7.4`).
  *
  * - Defaults to `activePolicy === "v4_heuristic_fallback"` on cold boot (zero writes, zero
  *   unverified policy promotions).
- * - Consumes `InterruptionTelemetryStore` (`interruption-log.enc`) traces chronologically,
- *   evaluates against v4 heuristic baseline on the held-out validation split, and promotes
- *   to `"calibrated_contextual_v53"` ONLY when ALL kill-criterion gates pass.
- * - Plugs into `AttentionArbiter` strictly inside hard Focus/Game/Quiet/Backoff/Budget outer bounds.
+ * - Consumes `InterruptionTelemetryStore` (`interruption-log.enc` Schema v2) chronologically,
+ *   fits the regularized low-dimensional contextual bandit on the training split, evaluates
+ *   paired DR-OPE + anytime-valid LCB against `v4_heuristic_fallback` on held-out validation,
+ *   and promotes ONLY when DR-LCB strictly beats v4 on BOTH net utility AND false-interruption rate.
+ * - Executes `epsilon <= 0.05` safe exploration strictly OUTSIDE hard-blocked Game Mode, Deep
+ *   Focus, Sleep, and post-farewell boundaries (`actionPropensity === 1.0` on 100% of hard blocks).
+ * - Automatically rolls back to `"v4_heuristic_fallback"` within `<= 10` negative reactions on
+ *   regime shift or on rolling 7-day `silenced + dismissed` threshold breach.
  */
 export class ProactiveInterruptionController
   implements ContextualInterruptionPolicyEvaluator, PolicyScorer
 {
-  readonly id = "proactive-interruption-controller-v53";
+  readonly id = "proactive-interruption-controller-v74-dr-ope";
   private activeMode: InterruptionPolicyMode = "v4_heuristic_fallback";
   private calibratedModel: InterpretableContextualPolicyModel | null = null;
   private lastReport: InterruptionTrainingReport | null = null;
   private rollbackReason: string | null = null;
+  private lastResetAt: string | null = null;
+  private explorationEpsilon: number;
+  private readonly explorationRng: () => number;
   private readonly now: () => Date;
+  private readonly rolling7dNegativeThreshold: number;
+  private readonly rolling7dNegativeRateThreshold: number;
+  private readonly consecutiveNegativeRollback: number;
+  private readonly regimeShiftWindow: number;
+  private readonly regimeShiftNegativeCount: number;
+  private readonly liveReactions: LiveReactionEntry[] = [];
+  private consecutiveNegativeCount = 0;
 
-  constructor(options: { now?: () => Date } = {}) {
+  constructor(options: ProactiveControllerOptions = {}) {
     this.now = options.now ?? (() => new Date());
+    this.explorationEpsilon = sanitizeExplorationEpsilon(
+      options.explorationEpsilon ?? DEFAULT_SAFE_EXPLORATION_EPSILON,
+    );
+    this.explorationRng = options.explorationRng ?? createDefaultExplorationPrng();
+    this.rolling7dNegativeThreshold =
+      typeof options.rolling7dNegativeThreshold === "number" &&
+      Number.isFinite(options.rolling7dNegativeThreshold) &&
+      options.rolling7dNegativeThreshold >= 1
+        ? Math.min(10, Math.trunc(options.rolling7dNegativeThreshold))
+        : DEFAULT_ROLLING_7D_NEGATIVE_THRESHOLD;
+    this.rolling7dNegativeRateThreshold =
+      typeof options.rolling7dNegativeRateThreshold === "number" &&
+      Number.isFinite(options.rolling7dNegativeRateThreshold)
+        ? Math.max(0.1, Math.min(0.95, options.rolling7dNegativeRateThreshold))
+        : DEFAULT_ROLLING_7D_NEGATIVE_RATE_THRESHOLD;
+    this.consecutiveNegativeRollback =
+      typeof options.consecutiveNegativeRollback === "number" &&
+      Number.isFinite(options.consecutiveNegativeRollback) &&
+      options.consecutiveNegativeRollback >= 1
+        ? Math.min(10, Math.trunc(options.consecutiveNegativeRollback))
+        : DEFAULT_CONSECUTIVE_NEGATIVE_ROLLBACK;
+    this.regimeShiftWindow =
+      typeof options.regimeShiftWindow === "number" &&
+      Number.isFinite(options.regimeShiftWindow) &&
+      options.regimeShiftWindow >= 2
+        ? Math.min(20, Math.trunc(options.regimeShiftWindow))
+        : DEFAULT_REGIME_SHIFT_WINDOW;
+    this.regimeShiftNegativeCount =
+      typeof options.regimeShiftNegativeCount === "number" &&
+      Number.isFinite(options.regimeShiftNegativeCount) &&
+      options.regimeShiftNegativeCount >= 1
+        ? Math.min(10, Math.trunc(options.regimeShiftNegativeCount))
+        : DEFAULT_REGIME_SHIFT_NEGATIVE_COUNT;
   }
 
   get policyMode(): InterruptionPolicyMode {
@@ -935,6 +1914,22 @@ export class ProactiveInterruptionController
 
   get activePolicy(): InterruptionPolicyMode {
     return this.activeMode;
+  }
+
+  get banditPolicyId(): BanditPolicyIdentifier {
+    return this.activeMode === "calibrated_contextual_v53" && this.calibratedModel
+      ? "dr_ope_contextual_bandit_v74"
+      : "v4_heuristic_fallback";
+  }
+
+  getExplorationEpsilon(): number {
+    return this.explorationEpsilon;
+  }
+
+  /** Configures bounded safe exploration strictly inside `{ 0, 0.05 }`. */
+  setExplorationEpsilon(epsilon: number): number {
+    this.explorationEpsilon = sanitizeExplorationEpsilon(epsilon);
+    return this.explorationEpsilon;
   }
 
   getModel(): InterpretableContextualPolicyModel | null {
@@ -949,16 +1944,132 @@ export class ProactiveInterruptionController
     return this.rollbackReason;
   }
 
+  getSafetyMonitorSnapshot(nowMs = this.now().getTime()): ProactiveSafetyMonitorSnapshot {
+    const cutoff = nowMs - ROLLING_7D_WINDOW_MS;
+    const recent7d = this.liveReactions.filter((r) => r.atMs >= cutoff);
+    const rolling7dNegativeCount = recent7d.filter((r) => r.isSevereNegative).length;
+    const trailing = this.liveReactions.slice(-this.regimeShiftWindow);
+    const trailingWindowNegativeCount = trailing.filter((r) => r.isNegative).length;
+    return {
+      rolledBack: this.activeMode === "v4_heuristic_fallback" && this.rollbackReason !== null,
+      rollbackReason: this.rollbackReason,
+      consecutiveNegativeReactions: this.consecutiveNegativeCount,
+      trailingWindowNegativeCount,
+      rolling7dNegativeCount,
+      rolling7dThreshold: this.rolling7dNegativeThreshold,
+      lastResetAt: this.lastResetAt,
+    };
+  }
+
   /** Immediately reverts to the locked v4 heuristic fallback. */
   rollbackToV4Heuristic(reason: string): void {
     this.activeMode = "v4_heuristic_fallback";
     this.rollbackReason = reason;
   }
 
+  /** 1-click Reset Learned Proactivity Policy: clears bandit weights & reverts to v4 fallback. */
+  resetLearnedPolicy(reason = "owner_one_click_reset"): void {
+    this.activeMode = "v4_heuristic_fallback";
+    this.calibratedModel = null;
+    this.lastReport = null;
+    this.rollbackReason = reason;
+    this.liveReactions.splice(0);
+    this.consecutiveNegativeCount = 0;
+    this.lastResetAt = this.now().toISOString();
+  }
+
   /**
-   * Trains & evaluates the contextual controller on logged `InterruptionEventRecord[]` traces
-   * using a strict chronological split, automatically falling back to `"v4_heuristic_fallback"`
-   * if any kill-criterion fails.
+   * Feeds a live owner post-delivery reaction into the online regime-shift safety monitor.
+   * Automatically reverts to `v4_heuristic_fallback` within `<= 10` negative reactions on
+   * regime shift or immediately on rolling 7-day `silenced + dismissed` breach.
+   */
+  recordLiveReaction(input: {
+    postDeliveryResolution?: PostDeliveryResolution;
+    reaction?: InterruptionUserReaction;
+    nowMs?: number;
+  }): SafetyRollbackEvaluation {
+    assertNoForbiddenEngagementKeys(input, "recordLiveReaction");
+    const rawNow = input.nowMs ?? this.now().getTime();
+    const nowMs = typeof rawNow === "number" && Number.isFinite(rawNow) ? rawNow : this.now().getTime();
+    const resolution = resolvePostDeliveryResolution({
+      postDeliveryResolution: input.postDeliveryResolution,
+      userReaction: input.reaction,
+    });
+
+    if (resolution !== null) {
+      const reward = computeAntiManipulationReward(resolution);
+      const isNegative =
+        resolution === "dismissed" || resolution === "silenced" || resolution === "ignored";
+      const isSevereNegative = resolution === "dismissed" || resolution === "silenced";
+
+      this.liveReactions.push({
+        atMs: nowMs,
+        resolution,
+        reward,
+        isNegative,
+        isSevereNegative,
+      });
+      if (this.liveReactions.length > 500) {
+        this.liveReactions.splice(0, this.liveReactions.length - 500);
+      }
+
+      if (isNegative) {
+        this.consecutiveNegativeCount += 1;
+      } else {
+        this.consecutiveNegativeCount = 0;
+      }
+    }
+
+    const cutoff7d = nowMs - ROLLING_7D_WINDOW_MS;
+    const recent7d = this.liveReactions.filter((r) => r.atMs >= cutoff7d);
+    const rolling7dSilencedDismissedCount = recent7d.filter((r) => r.isSevereNegative).length;
+    const rolling7dResolvedCount = recent7d.length;
+    const trailing = this.liveReactions.slice(-this.regimeShiftWindow);
+    const trailingWindowNegativeCount = trailing.filter((r) => r.isNegative).length;
+    const trailingShock = trailing.reduce((sum, r) => sum + (r.reward < 0 ? r.reward : 0), 0);
+
+    let rolledBack = false;
+    let triggerReason: string | null = null;
+
+    if (this.activeMode === "calibrated_contextual_v53") {
+      if (this.consecutiveNegativeCount >= this.consecutiveNegativeRollback) {
+        triggerReason = `auto_rollback_consecutive_negative (${this.consecutiveNegativeCount} >= ${this.consecutiveNegativeRollback})`;
+      } else if (trailingWindowNegativeCount >= this.regimeShiftNegativeCount) {
+        triggerReason = `auto_rollback_regime_shift_window (${trailingWindowNegativeCount}/${trailing.length} negative reactions)`;
+      } else if (trailingShock <= DEFAULT_REGIME_SHIFT_SHOCK_THRESHOLD) {
+        triggerReason = `auto_rollback_negative_shock (shock=${trailingShock.toFixed(2)} <= ${DEFAULT_REGIME_SHIFT_SHOCK_THRESHOLD})`;
+      } else if (rolling7dSilencedDismissedCount >= this.rolling7dNegativeThreshold) {
+        triggerReason = `auto_rollback_7d_silenced_dismissed_count (${rolling7dSilencedDismissedCount} >= ${this.rolling7dNegativeThreshold})`;
+      } else if (
+        rolling7dResolvedCount >= 6 &&
+        rolling7dSilencedDismissedCount / rolling7dResolvedCount >=
+          this.rolling7dNegativeRateThreshold
+      ) {
+        triggerReason = `auto_rollback_7d_silenced_dismissed_rate (${rolling7dSilencedDismissedCount}/${rolling7dResolvedCount} >= ${this.rolling7dNegativeRateThreshold})`;
+      }
+
+      if (triggerReason) {
+        this.rollbackToV4Heuristic(triggerReason);
+        rolledBack = true;
+      }
+    }
+
+    return {
+      rolledBack,
+      activePolicy: this.activeMode,
+      banditPolicyId: this.banditPolicyId,
+      reason: triggerReason ?? this.rollbackReason,
+      consecutiveNegativeReactions: this.consecutiveNegativeCount,
+      trailingWindowNegativeCount,
+      rolling7dSilencedDismissedCount,
+      rolling7dResolvedCount,
+    };
+  }
+
+  /**
+   * Trains & evaluates the contextual bandit on logged `InterruptionEventRecord[]` traces
+   * using a strict chronological split + Doubly Robust OPE + anytime-valid LCB gate,
+   * automatically falling back to `"v4_heuristic_fallback"` if ANY kill-criterion fails.
    */
   trainAndEvaluate(
     events: readonly InterruptionEventRecord[],
@@ -971,10 +2082,15 @@ export class ProactiveInterruptionController
     );
     const totalLabeledSamples = train.length + validation.length;
 
+    const baselineDecide = (
+      features: InterruptionContextFeatures,
+      ctx: { budgetExceeded: boolean },
+    ): InterruptionDecision => decideV4HeuristicBaseline(features, ctx.budgetExceeded);
+
     const baselineMetrics = evaluatePolicyOnTraces(
       "v4_heuristic_baseline",
       validation,
-      (features, ctx) => decideV4HeuristicBaseline(features, ctx.budgetExceeded),
+      baselineDecide,
       { hourlyBudget: options.hourlyBudget },
     );
 
@@ -982,26 +2098,45 @@ export class ProactiveInterruptionController
       train.length > 0
         ? fitContextualInterruptionModel(train, {
             priorStrength: options.priorStrength,
+            l2Lambda: options.l2Lambda,
             hourlyBudget: options.hourlyBudget,
             now: options.now ?? this.now,
           })
         : null;
 
+    const candidateDecide = (
+      features: InterruptionContextFeatures,
+      ctx: { budgetExceeded: boolean },
+    ): InterruptionDecision =>
+      model
+        ? decideWithCalibratedModel(model, features, ctx.budgetExceeded)
+        : baselineDecide(features, ctx);
+
     const candidateMetrics = model
-      ? evaluatePolicyOnTraces(
-          "calibrated_contextual_v53",
-          validation,
-          (features, ctx) => decideWithCalibratedModel(model, features, ctx.budgetExceeded),
-          { hourlyBudget: options.hourlyBudget },
-        )
+      ? evaluatePolicyOnTraces("dr_ope_contextual_bandit_v74", validation, candidateDecide, {
+          hourlyBudget: options.hourlyBudget,
+        })
       : {
           ...baselineMetrics,
-          policyId: "calibrated_contextual_v53",
+          policyId: "dr_ope_contextual_bandit_v74",
         };
+
+    const drOpe =
+      validation.length > 0 && model
+        ? evaluateDrOpePairedAgainstBaseline({
+            traces: validation,
+            directMethodModel: model,
+            decideBaseline: baselineDecide,
+            decideCandidate: candidateDecide,
+            hourlyBudget: options.hourlyBudget,
+            alpha: options.drOpeAlpha ?? DEFAULT_DR_OPE_ALPHA,
+          })
+        : null;
 
     const gate = evaluateInterruptionPromotionGate({
       baselineMetrics,
       candidateMetrics,
+      drOpe,
       totalLabeledSamples,
       validationSamples: validation.length,
       chronologicalSplitValid,
@@ -1014,6 +2149,10 @@ export class ProactiveInterruptionController
     this.activeMode = gate.activePolicy;
     this.calibratedModel = gate.graduated ? model : null;
     this.rollbackReason = gate.graduated ? null : gate.fallbackReasons.join("; ");
+    if (gate.graduated) {
+      this.liveReactions.splice(0);
+      this.consecutiveNegativeCount = 0;
+    }
 
     const report: InterruptionTrainingReport = {
       trainedAt: (options.now ?? this.now)().toISOString(),
@@ -1042,7 +2181,7 @@ export class ProactiveInterruptionController
 
   /**
    * Evaluates an arbitrary custom/synthetic policy candidate against the v4 heuristic baseline
-   * on the chronological held-out validation split and enforces the kill-criterion auto-fallback.
+   * on the chronological held-out validation split via DR-OPE + anytime-valid LCB.
    */
   evaluateCustomCandidatePolicy(input: {
     policyId: string;
@@ -1059,18 +2198,45 @@ export class ProactiveInterruptionController
       traces,
       opts.trainFraction ?? DEFAULT_TRAIN_FRACTION,
     );
+    const baselineDecide = (
+      features: InterruptionContextFeatures,
+      ctx: { budgetExceeded: boolean },
+    ): InterruptionDecision => decideV4HeuristicBaseline(features, ctx.budgetExceeded);
+
     const baselineMetrics = evaluatePolicyOnTraces(
       "v4_heuristic_baseline",
       validation,
-      (features, ctx) => decideV4HeuristicBaseline(features, ctx.budgetExceeded),
+      baselineDecide,
       { hourlyBudget: opts.hourlyBudget },
     );
     const candidateMetrics = evaluatePolicyOnTraces(input.policyId, validation, input.decide, {
       hourlyBudget: opts.hourlyBudget,
     });
+    const dmModel =
+      train.length > 0
+        ? fitContextualInterruptionModel(train, {
+            priorStrength: opts.priorStrength,
+            l2Lambda: opts.l2Lambda,
+            hourlyBudget: opts.hourlyBudget,
+            now: opts.now ?? this.now,
+          })
+        : null;
+    const drOpe =
+      validation.length > 0
+        ? evaluateDrOpePairedAgainstBaseline({
+            traces: validation,
+            directMethodModel: dmModel,
+            decideBaseline: baselineDecide,
+            decideCandidate: input.decide,
+            hourlyBudget: opts.hourlyBudget,
+            alpha: opts.drOpeAlpha ?? DEFAULT_DR_OPE_ALPHA,
+          })
+        : null;
+
     const gate = evaluateInterruptionPromotionGate({
       baselineMetrics,
       candidateMetrics,
+      drOpe,
       totalLabeledSamples: train.length + validation.length,
       validationSamples: validation.length,
       chronologicalSplitValid,
@@ -1086,35 +2252,57 @@ export class ProactiveInterruptionController
     return gate;
   }
 
-  /** Live runtime consultation hook for `AttentionArbiter` strictly inside hard outer bounds. */
+  /**
+   * Live runtime consultation hook for `AttentionArbiter` strictly inside hard outer bounds.
+   * Enforces:
+   * - `actionPropensity === 1.0` & zero exploration on 100% of Game Mode, Deep Focus, Sleep, and post-farewell.
+   * - `epsilon <= 0.05` safe bounded exploration strictly outside hard bounds when bandit is active.
+   */
   evaluateForAttentionArbiter(input: {
     triggerCategory: string;
     foregroundAppCategory: string;
     attentionState: InterruptionAttentionState;
     gameModeActive: boolean;
+    sleepBoundaryActive?: boolean;
+    postFarewellActive?: boolean;
     timeSinceLastInterruptionMs: number;
     urgencyScore: number;
+    timeOfDayHour?: number;
+    dismissalStreak?: number;
   }): {
     policyMode: InterruptionPolicyMode;
     shouldDefer: boolean;
     predictedNetUtility: number;
     predictedFalseInterruptionProb: number;
     hardBoundActive: boolean;
+    hardBoundKind: InterruptionHardBoundKind;
+    actionPropensity: number;
+    explorationDecision: boolean;
     rationale: string;
   } {
-    const isCritical = Number.isFinite(input.urgencyScore) && input.urgencyScore >= 0.95;
-    if (
-      input.gameModeActive ||
-      input.attentionState === "gaming" ||
-      input.attentionState === "deep_focus"
-    ) {
+    assertNoForbiddenEngagementKeys(input, "evaluateForAttentionArbiter");
+
+    const hardBoundKind = deriveHardBoundKind({
+      gameModeActive: input.gameModeActive,
+      attentionState: input.attentionState,
+      sleepBoundaryActive: input.sleepBoundaryActive,
+      postFarewellActive: input.postFarewellActive,
+    });
+
+    if (hardBoundKind !== "none") {
+      const isCritical = Number.isFinite(input.urgencyScore) && input.urgencyScore >= 0.95;
+      const hardZeroInitiation =
+        hardBoundKind === "sleep_boundary" || hardBoundKind === "post_farewell";
       return {
         policyMode: this.activeMode,
-        shouldDefer: !isCritical,
+        shouldDefer: hardZeroInitiation ? true : !isCritical,
         predictedNetUtility: -1.0,
         predictedFalseInterruptionProb: 0.95,
         hardBoundActive: true,
-        rationale: `Hard outer bound (${input.gameModeActive ? "game_mode" : input.attentionState}) enforced.`,
+        hardBoundKind,
+        actionPropensity: MAX_ACTION_PROPENSITY,
+        explorationDecision: false,
+        rationale: `Hard outer bound (${hardBoundKind}) enforced deterministically (p=1.0, zero exploration).`,
       };
     }
 
@@ -1125,7 +2313,10 @@ export class ProactiveInterruptionController
         predictedNetUtility: 0,
         predictedFalseInterruptionProb: 0,
         hardBoundActive: false,
-        rationale: "Active policy is v4_heuristic_fallback; preserving default v4 routing.",
+        hardBoundKind: "none",
+        actionPropensity: MAX_ACTION_PROPENSITY,
+        explorationDecision: false,
+        rationale: "Active policy is v4_heuristic_fallback; preserving default v4 routing (p=1.0).",
       };
     }
 
@@ -1138,17 +2329,49 @@ export class ProactiveInterruptionController
       foregroundAppCategory,
       attentionState: input.attentionState,
       gameModeActive: input.gameModeActive,
+      sleepBoundaryActive: false,
+      postFarewellActive: false,
       timeSinceLastInterruptionMs: input.timeSinceLastInterruptionMs,
       urgencyScore: input.urgencyScore,
+      timeOfDayHour:
+        typeof input.timeOfDayHour === "number" && Number.isFinite(input.timeOfDayHour)
+          ? input.timeOfDayHour
+          : this.now().getUTCHours(),
+      dismissalStreak: input.dismissalStreak ?? this.consecutiveNegativeCount,
     });
+
+    // Safe bounded epsilon-exploration strictly outside hard outer bounds
+    const eps = this.explorationEpsilon;
+    let shouldDefer = pred.shouldDefer;
+    let actionPropensity: number = MAX_ACTION_PROPENSITY;
+    let explorationDecision = false;
+    let rationale = pred.rationale;
+
+    if (eps >= MIN_ACTIVE_EXPLORATION_EPSILON && eps <= MAX_SAFE_EXPLORATION_EPSILON) {
+      const draw = this.explorationRng();
+      if (typeof draw === "number" && Number.isFinite(draw) && draw >= 0 && draw < 1) {
+        if (draw < eps) {
+          shouldDefer = !pred.shouldDefer;
+          actionPropensity = eps;
+          explorationDecision = true;
+          rationale = `${pred.rationale} [safe_explore eps=${eps.toFixed(2)}, p=${actionPropensity.toFixed(2)}]`;
+        } else {
+          actionPropensity = Number((1 - eps).toFixed(6));
+          explorationDecision = false;
+        }
+      }
+    }
 
     return {
       policyMode: "calibrated_contextual_v53",
-      shouldDefer: pred.shouldDefer,
+      shouldDefer,
       predictedNetUtility: pred.predictedNetUtility,
       predictedFalseInterruptionProb: pred.predictedFalseInterruptionProb,
-      hardBoundActive: pred.hardBoundActive,
-      rationale: pred.rationale,
+      hardBoundActive: false,
+      hardBoundKind: "none",
+      actionPropensity,
+      explorationDecision,
+      rationale,
     };
   }
 
@@ -1162,13 +2385,13 @@ export class ProactiveInterruptionController
       chosenAction: input.chosenAction,
       uncertaintyEstimate: input.prediction.predictedFalseInterruptionProb,
       pragmaticRisk: input.prediction.predictedFalseInterruptionProb,
-      epistemicValue: clamp01((input.prediction.predictedNetUtility + 1.5) / 3, 0.5),
+      epistemicValue: clamp01((input.prediction.predictedNetUtility + 2.0) / 3.0, 0.5),
       expectedFreeEnergy: Number((-input.prediction.predictedNetUtility).toFixed(4)),
       hardBoundActive: input.prediction.hardBoundActive,
       ...(input.prediction.hardBoundActive
         ? { hardBoundReason: input.prediction.rationale }
         : {}),
-      rationale: `[${this.activeMode}] ${input.prediction.rationale}`,
+      rationale: `[${this.banditPolicyId}] ${input.prediction.rationale}`,
       now: this.now,
     });
   }
@@ -1196,7 +2419,7 @@ export class ProactiveInterruptionController
         chosen: null,
         ranked: scored,
         allBlockedByHardBounds: true,
-        reason: "All candidate policies blocked by hard Focus/Game/Safety outer bounds.",
+        reason: "All candidate policies blocked by hard Focus/Game/Sleep/Farewell outer bounds.",
       };
     }
     const chosen = eligible[0] ?? null;
@@ -1206,7 +2429,7 @@ export class ProactiveInterruptionController
       ranked: [...eligible, ...scored.filter((c) => c.blockedByHardBound === true)],
       allBlockedByHardBounds: false,
       reason: chosen
-        ? `[${this.activeMode}] Selected "${chosen.action}" (G=${chosen.expectedFreeEnergy.toFixed(3)}).`
+        ? `[${this.banditPolicyId}] Selected "${chosen.action}" (G=${chosen.expectedFreeEnergy.toFixed(3)}).`
         : "No policy selected.",
     };
   }

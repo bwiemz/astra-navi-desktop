@@ -43,6 +43,7 @@ import type { OnboardingShippingBridge } from "./v61OnboardingShippingIpc.ts";
 import type { ComputeAudioBridge } from "./v62ComputeAudioIpc.ts";
 import type { ContinuityReachyBridge } from "./v63ContinuityReachyIpc.ts";
 import type { MemoryV7Bridge } from "./v71MemoryIpc.ts";
+import type { ProactivityV7Bridge } from "./v74ProactivityIpc.ts";
 import type { TruthfulnessBridge } from "./v73TruthfulnessIpc.ts";
 import type {
   Dreaming3CompartmentsBridge,
@@ -1737,6 +1738,8 @@ export interface SettingsBridge {
   memoryV7?: MemoryV7Bridge;
   /** Phase v7.3 Track 2: CPU ONNX span verifier, single-pass conformal α, anti-sycophancy stance & prefix GBNF mood grammar. */
   truthfulness?: TruthfulnessBridge;
+  /** Phase v7.4 Track 1: Zero-PII interruption-log v2, DR-OPE contextual bandit, anti-manipulation reward transparency & 1-click policy reset. */
+  proactivityV7?: ProactivityV7Bridge;
 }
 
 export type PosturePresetId = "companion" | "desktop-helper" | "full-ship-ai";

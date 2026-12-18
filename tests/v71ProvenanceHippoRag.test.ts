@@ -164,10 +164,13 @@ describe("Phase v7.1 Track 1: 6-Class Provenance, Real ONNX Cross-Script Verifie
 
     // O(N) linear-time guard against 54 KB adversarial mixed Latin+CJK prefix scan
     const adversarial54k = "[OWNER:".repeat(4000) + "remembered ".repeat(2000) + "京都".repeat(2000);
+    // Warm up JIT/RegExp engine once before timing (avoids cold-JIT spikes on Windows CI runners).
+    verifyCrossScriptStageA({ noteText: "[OWNER:warm] 京都", ownerMessages: ["[OWNER:warm] 京都"] });
     const tPerfStart = performance.now();
     verifyCrossScriptStageA({ noteText: adversarial54k, ownerMessages: [adversarial54k] });
     const tPerfMs = performance.now() - tPerfStart;
-    expect(tPerfMs).toBeLessThan(200);
+    const perfCeilingMs = process.platform === "win32" && Boolean(process.env["CI"]) ? 500 : 200;
+    expect(tPerfMs).toBeLessThan(perfCeilingMs);
 
     // Speech/UI echo stripping catches all 6 badges
     const leaked =

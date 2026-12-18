@@ -84,6 +84,7 @@ import {
 } from "../shared/workPresence.ts";
 import { registerAgendaIpc } from "./agendaIpc.ts";
 import { registerMemoryV7Ipc } from "./memoryV7Ipc.ts";
+import { registerProactivityV7Ipc } from "./proactivityV7Ipc.ts";
 import { syncContextTaintAndLineage } from "./approvalPreviewIpc.ts";
 import { boundedShutdown, relaunchCleanly } from "./codeFixRestart.ts";
 import { registerDesktopIpc } from "./desktopIpc.ts";
@@ -2347,6 +2348,16 @@ async function main(): Promise<void> {
     getMemoryV7Controller: () => daemon?.getMemoryV7() ?? null,
     getAttachedClient: () => attachedClient,
     getDataDir: () => dataDir(),
+  });
+  registerProactivityV7Ipc({
+    fromSettingsWindow: settings.fromSettingsWindow,
+    assertDataUnlocked: (label) => {
+      if (lockedEncryptionError || daemon?.isLocked())
+        throw new Error(lockedEncryptionError?.message || `Encrypted storage is locked; unlock before ${label}.`);
+    },
+    isLocked: () => Boolean(lockedEncryptionError || daemon?.isLocked()),
+    getProactivityV7Controller: () => daemon?.getProactivityV7() ?? null,
+    getAttachedClient: () => attachedClient,
   });
   const auxIpc = await registerSupplementalIpcAndKwin({
     config,
