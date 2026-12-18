@@ -47,6 +47,10 @@ import {
   type RoomProtocolsController,
 } from "./roomProtocolsHandlers.ts";
 import {
+  createSubWorkerCowHandlers,
+  type SubWorkerCowController,
+} from "./subWorkerCowHandlers.ts";
+import {
   createWorldProactivityHandlers,
   type WorldProactivityController,
 } from "./worldProactivityHandlers.ts";
@@ -85,6 +89,7 @@ export interface V5RuntimeHandlers {
   readonly projectGraph: ProjectGraphController;
   readonly a2aFleet: A2aFleetController;
   readonly memoryV7: MemoryV7Controller;
+  readonly subWorkerCow: SubWorkerCowController;
   buildRpcHandlers(): Record<string, DaemonRpcHandler>;
 }
 
@@ -160,6 +165,13 @@ export function createV5RuntimeHandlers(deps: V5RuntimeWiringDeps): V5RuntimeHan
     ...(deps.getHerStore ? { getHerStore: deps.getHerStore } : {}),
     ...(deps.getErasureReceiptStore ? { getErasureReceiptStore: deps.getErasureReceiptStore } : {}),
   });
+  const subWorkerCow = createSubWorkerCowHandlers({
+    config: deps.config,
+    isLocked: deps.isLocked,
+    getWorkspaceDir: deps.getWorkspaceDir,
+    getResourceGovernor: deps.getResourceGovernor,
+    getExclusionPolicy: deps.getExclusionPolicy,
+  });
   return {
     roomProtocols,
     worldProactivity,
@@ -168,6 +180,7 @@ export function createV5RuntimeHandlers(deps: V5RuntimeWiringDeps): V5RuntimeHan
     projectGraph,
     a2aFleet,
     memoryV7,
+    subWorkerCow,
     buildRpcHandlers: () => ({
       ...roomProtocols.buildRpcHandlers(),
       ...worldProactivity.buildRpcHandlers(),
@@ -176,6 +189,7 @@ export function createV5RuntimeHandlers(deps: V5RuntimeWiringDeps): V5RuntimeHan
       ...projectGraph.buildRpcHandlers(),
       ...a2aFleet.buildRpcHandlers(),
       ...memoryV7.buildRpcHandlers(),
+      ...subWorkerCow.buildRpcHandlers(),
     }),
   };
 }

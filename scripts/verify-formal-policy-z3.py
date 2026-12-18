@@ -125,6 +125,57 @@ def z3_check_confinement(
     )
     steps_formula = z3.IntVal(int(child["maxSteps"])) <= z3.IntVal(int(parent["maxSteps"]))
 
+    p_tools = parent.get("allowedTools")
+    c_tools = child.get("allowedTools")
+    if p_tools is None:
+        tools_formula = z3.BoolVal(True)
+    elif c_tools is None:
+        tools_formula = z3.BoolVal(False)
+    else:
+        tools_formula = z3.IsSubset(
+            z3_string_set([t.strip().lower() for t in c_tools]),
+            z3_string_set([t.strip().lower() for t in p_tools]),
+        )
+
+    p_fuel = parent.get("maxFuel")
+    c_fuel = child.get("maxFuel")
+    if p_fuel is None:
+        fuel_formula = z3.BoolVal(True)
+    elif c_fuel is None:
+        fuel_formula = z3.BoolVal(False)
+    else:
+        fuel_formula = z3.IntVal(int(c_fuel)) <= z3.IntVal(int(p_fuel))
+
+    p_timeout = parent.get("maxTimeoutMs")
+    c_timeout = child.get("maxTimeoutMs")
+    if p_timeout is None:
+        timeout_formula = z3.BoolVal(True)
+    elif c_timeout is None:
+        timeout_formula = z3.BoolVal(False)
+    else:
+        timeout_formula = z3.IntVal(int(c_timeout)) <= z3.IntVal(int(p_timeout))
+
+    p_mem = parent.get("maxMemoryMb")
+    c_mem = child.get("maxMemoryMb")
+    if p_mem is None:
+        memory_formula = z3.BoolVal(True)
+    elif c_mem is None:
+        memory_formula = z3.BoolVal(False)
+    else:
+        memory_formula = z3.IntVal(int(c_mem)) <= z3.IntVal(int(p_mem))
+
+    p_comps = parent.get("allowedCompartments")
+    c_comps = child.get("allowedCompartments")
+    if p_comps is None:
+        comp_formula = z3.BoolVal(True)
+    elif c_comps is None:
+        comp_formula = z3.BoolVal(False)
+    else:
+        comp_formula = z3.IsSubset(
+            z3_string_set([c.strip().lower() for c in c_comps]),
+            z3_string_set([c.strip().lower() for c in p_comps]),
+        )
+
     combined = z3.And(
         cap_formula,
         path_formula,
@@ -132,6 +183,11 @@ def z3_check_confinement(
         egress_formula,
         destructive_formula,
         steps_formula,
+        tools_formula,
+        fuel_formula,
+        timeout_formula,
+        memory_formula,
+        comp_formula,
     )
 
     confined = z3_is_sat(solver, combined)
@@ -147,6 +203,11 @@ def z3_check_confinement(
             "egress": False,
             "destructive": False,
             "steps": False,
+            "tools": False,
+            "fuel": False,
+            "timeout": False,
+            "memory": False,
+            "compartments": False,
         }
     else:
         dims = {
@@ -156,6 +217,11 @@ def z3_check_confinement(
             "egress": not z3_is_sat(solver, egress_formula),
             "destructive": not z3_is_sat(solver, destructive_formula),
             "steps": not z3_is_sat(solver, steps_formula),
+            "tools": not z3_is_sat(solver, tools_formula),
+            "fuel": not z3_is_sat(solver, fuel_formula),
+            "timeout": not z3_is_sat(solver, timeout_formula),
+            "memory": not z3_is_sat(solver, memory_formula),
+            "compartments": not z3_is_sat(solver, comp_formula),
         }
     return {"confined": confined, "violatedDimensions": dims}
 
@@ -374,6 +440,11 @@ def classify_ts_violations(violations: list[str]) -> dict[str, bool]:
         "egress": any(v.startswith("Network egress escalation:") for v in violations),
         "destructive": any(v.startswith("Destructive operation escalation:") for v in violations),
         "steps": any(v.startswith("Step ceiling escalation:") for v in violations),
+        "tools": any(v.startswith("Tool escalation:") for v in violations),
+        "fuel": any(v.startswith("Fuel cap escalation:") for v in violations),
+        "timeout": any(v.startswith("Timeout cap escalation:") for v in violations),
+        "memory": any(v.startswith("Memory cap escalation:") for v in violations),
+        "compartments": any(v.startswith("Compartment escalation:") for v in violations),
     }
 
 

@@ -37,8 +37,10 @@ function hasPythonZ3() {
 }
 
 const z3Script = join(REPO_ROOT, "scripts", "verify-formal-policy-z3.py");
+const z3SubWorkerScript = join(REPO_ROOT, "formal", "z3_subworker_confinement.py");
 if (hasPythonZ3()) {
   runStep("Z3 SMT cross-check (python3)", "python3", [z3Script]);
+  runStep("Z3 SMT 11D sub-worker confinement theorems (python3)", "python3", [z3SubWorkerScript]);
 } else {
   const uvProbe = spawnSync("uv", ["--version"], { stdio: "ignore" });
   if (uvProbe.status === 0) {
@@ -48,6 +50,13 @@ if (hasPythonZ3()) {
       "z3-solver",
       "python3",
       z3Script,
+    ]);
+    runStep("Z3 SMT 11D sub-worker confinement theorems (uv --with z3-solver)", "uv", [
+      "run",
+      "--with",
+      "z3-solver",
+      "python3",
+      z3SubWorkerScript,
     ]);
   } else {
     console.error(

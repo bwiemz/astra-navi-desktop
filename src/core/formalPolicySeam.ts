@@ -31,6 +31,16 @@ export const DeclarativePolicyIrSchema = z.object({
   allowNetworkEgress: z.boolean().default(false),
   allowDestructiveOps: z.boolean().default(false),
   maxSteps: z.number().int().min(1).max(256).default(14),
+  /** Optional explicit tool allowlist; when set on parent, child must declare a strict subset. */
+  allowedTools: z.array(z.string().min(1).max(96)).max(128).optional(),
+  /** Optional WASI/script fuel budget ceiling (`child <= parent`; omitting when parent caps fails closed). */
+  maxFuel: z.number().int().min(1).max(20_000_000_000).optional(),
+  /** Optional wall-clock timeout ceiling in ms (`child <= parent`; omitting when parent caps fails closed). */
+  maxTimeoutMs: z.number().int().min(1).max(3_600_000).optional(),
+  /** Optional linear/process memory ceiling in MiB (`child <= parent`; omitting when parent caps fails closed). */
+  maxMemoryMb: z.number().int().min(1).max(32_768).optional(),
+  /** Optional IFC compartment allowlist (`child ⊆ parent`; omitting when parent restricts fails closed). */
+  allowedCompartments: z.array(z.string().min(1).max(96)).max(64).optional(),
 });
 
 export type DeclarativePolicyIr = z.infer<typeof DeclarativePolicyIrSchema>;
@@ -63,9 +73,10 @@ function isPathSubset(childPath: string, parentPrefixes: readonly string[]): boo
 }
 
 /**
- * `Progent`-style declarative Policy IR monotonic confinement check:
+ * `Progent`-style declarative Policy IR monotonic confinement check (`< 1 ms`):
  * verifies `child <= parent` across capabilities, filesystem path prefixes, host allowlists,
- * network egress, destructive permissions, and step ceiling. Fails closed on ANY expansion.
+ * network egress, destructive permissions, step ceiling, allowed tools, fuel/timeout/memory caps,
+ * and IFC compartments. Fails closed on ANY expansion or omitted finite parent cap.
  */
 export function checkMonotonicPolicyConfinement(
   parentInput: DeclarativePolicyIrInput,
@@ -113,10 +124,102 @@ export function checkMonotonicPolicyConfinement(
     );
   }
 
+  // Tool allowlist lattice: `undefined` = unrestricted top (backward-compatible), array = explicit closed set.
+  if (parent.allowedTools !== undefined) {
+    if (child.allowedTools === undefined) {
+      violations.push(
+        `Tool escalation: child omits allowedTools while parent "${parent.policyId}" restricts tools.`,
+      );
+    } else {
+      const parentTools = new Set(parent.allowedTools.map((t) => t.trim().toLowerCase()));
+      for (const rawTool of child.allowedTools) {
+        const normTool = rawTool.trim().toLowerCase();
+        if (!parentTools.has(normTool)) {
+          violations.push(
+            `Tool escalation: child requests tool "${normTool}" not granted by parent "${parent.policyId}".`,
+          );
+        }
+      }
+    }
+  }
+
+  // Resource budget lattices (`undefined` = ∞; finite parent cap requires finite child cap <= parent).
+  if (parent.maxFuel !== undefined) {
+    if (child.maxFuel === undefined) {
+      violations.push(
+        `Fuel cap escalation: child omits maxFuel while parent "${parent.policyId}" caps fuel at ${parent.maxFuel}.`,
+      );
+    } else if (child.maxFuel > parent.maxFuel) {
+      violations.push(
+        `Fuel cap escalation: child maxFuel (${child.maxFuel}) exceeds parent maxFuel (${parent.maxFuel}).`,
+      );
+    }
+  }
+
+  if (parent.maxTimeoutMs !== undefined) {
+    if (child.maxTimeoutMs === undefined) {
+      violations.push(
+        `Timeout cap escalation: child omits maxTimeoutMs while parent "${parent.policyId}" caps timeout at ${parent.maxTimeoutMs} ms.`,
+      );
+    } else if (child.maxTimeoutMs > parent.maxTimeoutMs) {
+      violations.push(
+        `Timeout cap escalation: child maxTimeoutMs (${child.maxTimeoutMs}) exceeds parent maxTimeoutMs (${parent.maxTimeoutMs}).`,
+      );
+    }
+  }
+
+  if (parent.maxMemoryMb !== undefined) {
+    if (child.maxMemoryMb === undefined) {
+      violations.push(
+        `Memory cap escalation: child omits maxMemoryMb while parent "${parent.policyId}" caps memory at ${parent.maxMemoryMb} MiB.`,
+      );
+    } else if (child.maxMemoryMb > parent.maxMemoryMb) {
+      violations.push(
+        `Memory cap escalation: child maxMemoryMb (${child.maxMemoryMb}) exceeds parent maxMemoryMb (${parent.maxMemoryMb}).`,
+      );
+    }
+  }
+
+  // IFC compartment lattice: `undefined` = top, array = closed compartment set.
+  if (parent.allowedCompartments !== undefined) {
+    if (child.allowedCompartments === undefined) {
+      violations.push(
+        `Compartment escalation: child omits allowedCompartments while parent "${parent.policyId}" restricts IFC compartments.`,
+      );
+    } else {
+      const parentComps = new Set(parent.allowedCompartments.map((c) => c.trim().toLowerCase()));
+      for (const rawComp of child.allowedCompartments) {
+        const normComp = rawComp.trim().toLowerCase();
+        if (!parentComps.has(normComp)) {
+          violations.push(
+            `Compartment escalation: child requests IFC compartment "${normComp}" outside parent allowlist.`,
+          );
+        }
+      }
+    }
+  }
+
   return {
     confined: violations.length === 0,
     violations,
   };
+}
+
+/**
+ * Throws a structured error when `childInput` violates monotonic confinement (`child <= parent`).
+ */
+export function assertMonotonicPolicyConfinement(
+  parentInput: DeclarativePolicyIrInput,
+  childInput: DeclarativePolicyIrInput,
+): DeclarativePolicyIr {
+  const parsedChild = DeclarativePolicyIrSchema.parse(childInput);
+  const verdict = checkMonotonicPolicyConfinement(parentInput, parsedChild);
+  if (!verdict.confined) {
+    throw new Error(
+      `Monotonic policy confinement failed (${verdict.violations.length} violation(s)): ${verdict.violations.join(" | ")}`,
+    );
+  }
+  return parsedChild;
 }
 
 // ─── Full CTL AST & Constructors ─────────────────────────────────────────────

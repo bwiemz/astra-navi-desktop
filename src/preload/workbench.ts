@@ -70,6 +70,14 @@ import type {
   ToolCatalogWorkbenchBridge,
 } from "../shared/v70ToolCatalogIpc.ts";
 import type {
+  SubWorkerCowActionResult,
+  SubWorkerCowApproveApplyRequest,
+  SubWorkerCowCodeActRequest,
+  SubWorkerCowDispatchRequest,
+  SubWorkerCowSnapshot,
+  SubWorkerCowWorkbenchBridge,
+} from "../shared/v72SubWorkerCowIpc.ts";
+import type {
   ComputerUseMutationResult,
   ComputerUseSnapshotView,
   ComputerUseWorkbenchBridge,
@@ -255,6 +263,21 @@ const toolCatalog: ToolCatalogWorkbenchBridge = {
   sync: () => ipcRenderer.invoke("tool-catalog:sync") as Promise<ToolCatalogSnapshotView>,
 };
 
+const subWorkerCow: SubWorkerCowWorkbenchBridge = {
+  getSnapshot: () =>
+    ipcRenderer.invoke("subworker-cow:snapshot") as Promise<SubWorkerCowSnapshot>,
+  dispatch: (request: SubWorkerCowDispatchRequest) =>
+    ipcRenderer.invoke("subworker-cow:dispatch", request) as Promise<SubWorkerCowActionResult>,
+  approveApply: (request: SubWorkerCowApproveApplyRequest) =>
+    ipcRenderer.invoke("subworker-cow:approve-apply", request) as Promise<SubWorkerCowActionResult>,
+  discardWorktree: (proposalId: string) =>
+    ipcRenderer.invoke("subworker-cow:discard-worktree", proposalId) as Promise<SubWorkerCowActionResult>,
+  runCodeAct: (request: SubWorkerCowCodeActRequest) =>
+    ipcRenderer.invoke("subworker-cow:run-codeact", request) as Promise<SubWorkerCowActionResult>,
+  abortAll: (reason?: string) =>
+    ipcRenderer.invoke("subworker-cow:abort-all", reason) as Promise<SubWorkerCowActionResult>,
+};
+
 const computerUse: ComputerUseWorkbenchBridge = {
   getSnapshot: () =>
     ipcRenderer.invoke("computer-use:snapshot") as Promise<ComputerUseSnapshotView>,
@@ -274,6 +297,7 @@ const workbench: WorkbenchBridge = {
   projectGraph,
   a2aFleet,
   toolCatalog,
+  subWorkerCow,
   computerUse,
   onSelectTab: (cb: (tab: WorkbenchTab) => void) => {
     const listener = (_event: Electron.IpcRendererEvent, tab: string): void => {
@@ -297,4 +321,5 @@ contextBridge.exposeInMainWorld("webMcpControl", webMcp);
 contextBridge.exposeInMainWorld("projectGraphControl", projectGraph);
 contextBridge.exposeInMainWorld("a2aFleetControl", a2aFleet);
 contextBridge.exposeInMainWorld("toolCatalogControl", toolCatalog);
+contextBridge.exposeInMainWorld("subWorkerCowControl", subWorkerCow);
 contextBridge.exposeInMainWorld("computerUseControl", computerUse);

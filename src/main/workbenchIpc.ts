@@ -26,12 +26,14 @@ import type { AttachedDaemonClient } from "../daemon/attachedClient.ts";
 import type { ProjectGraphController } from "../daemon/handlers/projectGraphHandlers.ts";
 import type { A2aFleetController } from "../daemon/handlers/a2aFleetHandlers.ts";
 import type { RoomProtocolsController } from "../daemon/handlers/roomProtocolsHandlers.ts";
+import type { SubWorkerCowController } from "../daemon/handlers/subWorkerCowHandlers.ts";
 import { WORKBENCH_TABS, type WorkbenchTab } from "../shared/workbench.ts";
 import { createA2aFleetIpc } from "./a2aFleetIpc.ts";
 import { createComputerUseIpc } from "./computerUseIpc.ts";
 import { createMissionControlIpc, type MissionControlDeps } from "./missionControlIpc.ts";
 import { createProjectGraphIpc } from "./projectGraphIpc.ts";
 import { createStudioToolsIpc } from "./studioToolsIpc.ts";
+import { createSubWorkerCowIpc } from "./subWorkerCowIpc.ts";
 import { createToolCatalogIpc } from "./toolCatalogIpc.ts";
 import { createWave2Ipc } from "./wave2Ipc.ts";
 import { createWebMcpIpc } from "./webMcpIpc.ts";
@@ -74,6 +76,7 @@ export interface WorkbenchDeps {
   roomProtocols?(): RoomProtocolsController | null;
   projectGraph?(): ProjectGraphController | null;
   a2aFleet?(): A2aFleetController | null;
+  subWorkerCow?(): SubWorkerCowController | null;
   visualGrounder?(): HybridVisualGrounder | null;
   actionTransactionRunner?(): ActionTransactionRunner | null;
   reach?(): Reach | null;
@@ -190,6 +193,13 @@ export function createWorkbenchController(deps: WorkbenchDeps): WorkbenchControl
     assertDataUnlocked: deps.assertDataUnlocked,
     isAuthorizedSender: fromWorkbenchWindow,
   });
+  const subWorkerCowIpc = createSubWorkerCowIpc({
+    config: deps.config,
+    subWorkerCow: deps.subWorkerCow,
+    attachedClient: deps.attachedClient,
+    assertDataUnlocked: deps.assertDataUnlocked,
+    isAuthorizedSender: fromWorkbenchWindow,
+  });
   const computerUseIpc = createComputerUseIpc({
     config: deps.config,
     dataDir: deps.dataDir,
@@ -256,6 +266,7 @@ export function createWorkbenchController(deps: WorkbenchDeps): WorkbenchControl
     projectGraphIpc.registerIpc();
     a2aFleetIpc.registerIpc();
     toolCatalogIpc.registerIpc();
+    subWorkerCowIpc.registerIpc();
     computerUseIpc.registerIpc();
   }
 
