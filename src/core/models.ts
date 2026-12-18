@@ -515,6 +515,8 @@ export interface LlamaCpp10LaunchConfig {
   draftModelPath?: string | null;
   /** Optional native Multi-Token Prediction (`--spec-type draft-mtp --spec-draft-n-max N`). */
   mtpDraftTokens?: number;
+  /** Optional unified upstream `--spec-type` chain for MTP (e.g. `"draft-mtp,ngram-mod"`). */
+  mtpSpecTypeChain?: "draft-mtp" | "draft-mtp,ngram-mod";
   /**
    * KV cache precision for the small MTP draft head. Defaults to `"f16"` (unquantized) when
    * `mtpDraftTokens >= 1` so Q8_0 KV quantization stays on the main sequence without degrading
@@ -766,7 +768,8 @@ export function buildLlamaCpp10Args(cfg: LlamaCpp10LaunchConfig): string[] {
   const mtpActive = typeof cfg.mtpDraftTokens === "number" && cfg.mtpDraftTokens >= 1;
   if (mtpActive) {
     const nMax = Math.min(8, Math.max(1, Math.trunc(cfg.mtpDraftTokens as number)));
-    args.push("--spec-type", "draft-mtp", "--spec-draft-n-max", String(nMax), "-np", "1");
+    const specValue = cfg.mtpSpecTypeChain ?? "draft-mtp";
+    args.push("--spec-type", specValue, "--spec-draft-n-max", String(nMax), "-np", "1");
   } else if (cfg.draftModelPath) {
     args.push("-md", cfg.draftModelPath);
   }

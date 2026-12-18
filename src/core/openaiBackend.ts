@@ -1127,6 +1127,8 @@ export function scrubSerializedJsonArguments(
 
 export interface BeforeModelStepResult {
   systemPrompt?: string;
+  /** Optional step-level directive appended to the current user/turn tail without mutating `messages[0]`. */
+  userTurnTail?: string;
   scrubText?: (text: string) => string;
 }
 

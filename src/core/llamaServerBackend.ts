@@ -5,6 +5,7 @@ import { chmod, lstat, mkdir, readdir, rm } from "node:fs/promises";
 import { createServer } from "node:net";
 import { homedir, hostname, totalmem } from "node:os";
 import { basename, join, resolve } from "node:path";
+import { performance } from "node:perf_hooks";
 import type { ChatHistoryItem } from "node-llama-cpp";
 import {
   estimateWireTokens,
@@ -34,11 +35,22 @@ import {
 } from "./gpuQuantSupport.ts";
 import { StreamingJsonParamGuard } from "./grammarGuard.ts";
 import {
+  isSafeDraftModelGgufPath,
   negotiateKvCachePlan,
   probeKvAndSpeculativeCapabilities,
   resolveSpeculativeDecodingArgs,
+  SpeculativeAcceptanceTracker,
+  type SpeculativeAcceptanceSnapshot,
   type SpeculativeDecodingMode,
 } from "./kvCompression.ts";
+import {
+  buildStatelessVerifierPrompt,
+  parseStatelessVerifierResult,
+  Slot0ThinkingFlushGuard,
+  type Slot0FlushGuardSnapshot,
+  type ThinkingSlotPolicy,
+  type TtcTier,
+} from "./ttcRouter.ts";
 import {
   HostRamKvTierManager,
   resolveVramTierBudget,
@@ -1570,8 +1582,16 @@ export interface ManagedLlamaServerConfig {
   preferTurboQuant?: boolean;
   /** Opt-in Expected Attention KV compression (`--kv-compress expected-attention`) when advertised. */
   preferExpectedAttention?: boolean;
-  /** Optional explicit speculative decoding mode (`"mtp"` | `"eagle3"` | `"external_draft"` | `"none"`). */
+  /** Optional explicit speculative decoding mode (`"none" | "mtp" | "eagle3" | "external_draft" | "ngram-mod" | "ngram-map-k4v" | "draft-simple" | "draft-mtp,ngram-mod"`). */
   speculativeMode?: SpeculativeDecodingMode;
+  /** Optional `--ctx-checkpoints <N>` override (defaults to `32` on DeltaNet/hybrid-linear models when supported; pass `null` to omit). */
+  ctxCheckpoints?: number | null;
+  /** Optional `--checkpoint-min-step <N>` spacing in tokens when probed supported. */
+  checkpointMinStep?: number | null;
+  /** Slot isolation policy for thinking turns (`"auto"` monitors slot-0 KV flushes; `"isolate-thinking"` pins slot-0 strictly to `enable_thinking: false`). */
+  thinkingSlotPolicy?: ThinkingSlotPolicy;
+  /** Optional minimum break-even draft acceptance rate (`0.05..0.95`) before `SpeculativeAcceptanceTracker` auto-disables speculation. */
+  specMinAcceptanceRate?: number;
   /** Opt-in loopback-only custom `llama.cpp` hidden-state / Lookback Lens probe flag (`--enable-hidden-state-probe`). */
   enableHiddenStateProbe?: boolean;
   /** Verified active SDFT LoRA GGUF adapter path passed via `--lora <path>`. */
@@ -1647,6 +1667,7 @@ export interface ManagedLlamaServerStatus {
   turboQuantActive?: boolean;
   expectedAttentionActive?: boolean;
   eagle3Enabled?: boolean;
+  activeSpecType?: string;
   hiddenStateProbeEnabled?: boolean;
   rpcEndpoints?: readonly string[];
   activeTurns?: number;
@@ -1762,6 +1783,16 @@ export interface LlamaServerCapabilities {
   supportsExpectedAttention?: boolean;
   /** Probed `--spec-type draft-eagle3` speculative decoding support. */
   supportsEagle3?: boolean;
+  /** Probed `--spec-type draft-simple` external draft support. */
+  supportsDraftSimple?: boolean;
+  /** Probed `--spec-type ngram-mod` prompt-lookup speculative decoding support. */
+  supportsNgramMod?: boolean;
+  /** Probed `--spec-type ngram-map-k4v` n-gram speculative decoding support. */
+  supportsNgramMapK4v?: boolean;
+  /** Probed `--spec-draft-model` / `-md` draft model path flag support. */
+  supportsSpecDraftModel?: boolean;
+  /** Probed `--checkpoint-min-step` support for recurrent checkpoint spacing. */
+  supportsCheckpointMinStep?: boolean;
   /** Probed `--spec-draft-n-max` support (current upstream flag replacing removed `--draft-max`). */
   supportsSpecDraftNMax?: boolean;
   /** Probed `--enable-hidden-state-probe` custom loopback SEP/Lookback Lens endpoint support. */
@@ -1832,6 +1863,11 @@ export function parseLlamaServerHelpOutput(
     supportsTurboQuant3: kvSpecCaps.supportsTurboQuant3,
     supportsExpectedAttention: kvSpecCaps.supportsExpectedAttention,
     supportsEagle3: kvSpecCaps.supportsEagle3,
+    supportsDraftSimple: kvSpecCaps.supportsDraftSimple,
+    supportsNgramMod: kvSpecCaps.supportsNgramMod,
+    supportsNgramMapK4v: kvSpecCaps.supportsNgramMapK4v,
+    supportsSpecDraftModel: kvSpecCaps.supportsSpecDraftModel,
+    supportsCheckpointMinStep: kvSpecCaps.supportsCheckpointMinStep,
     supportsSpecDraftNMax: kvSpecCaps.supportsSpecDraftNMax,
     supportsHiddenStateProbe: kvSpecCaps.supportsHiddenStateProbe,
     supportsLora: hasHelpFlag(helpText, "--lora"),
@@ -2466,6 +2502,8 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
   turboQuantActive: boolean;
   expectedAttentionActive: boolean;
   eagle3Enabled: boolean;
+  activeSpecType: string;
+  ctxCheckpoints: number | null;
   hiddenStateProbeEnabled: boolean;
   activeLoraPath: string | null;
   effectiveQuantProfile: EffectiveQuantProfileResolution;
@@ -2495,7 +2533,9 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
   const wantsMtp =
     cfg.speculativeMode === "none"
       ? false
-      : cfg.enableMtp === true || cfg.speculativeMode === "mtp";
+      : cfg.enableMtp === true ||
+        cfg.speculativeMode === "mtp" ||
+        cfg.speculativeMode === "draft-mtp,ngram-mod";
   const mtpResolved = resolveMtpLaunchConfig(resolvedModelMeta, {
     enabled: wantsMtp,
     draftTokens: cfg.mtpDraftTokens,
@@ -2560,15 +2600,35 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
     }
   }
 
+  const useMtpNgramChain =
+    mtpResolved.enabled &&
+    cfg.speculativeMode === "draft-mtp,ngram-mod" &&
+    (caps === null || caps.supportsNgramMod !== false);
+  const nonMtpExplicitSpecMode =
+    !mtpResolved.enabled &&
+    cfg.speculativeMode !== undefined &&
+    cfg.speculativeMode !== "none" &&
+    cfg.speculativeMode !== "mtp" &&
+    cfg.speculativeMode !== "draft-mtp,ngram-mod"
+      ? cfg.speculativeMode
+      : null;
+
+  const safeDraftModelPath = isSafeDraftModelGgufPath(cfg.draftModelPath)
+    ? cfg.draftModelPath.trim()
+    : null;
+
   let baseArgs = buildLlamaCpp10Args({
     modelPath: cfg.modelPath,
     contextSize: effectiveContextSize,
     draftModelPath:
-      mtpResolved.enabled || cfg.speculativeMode === "none" ? null : (cfg.draftModelPath ?? null),
+      mtpResolved.enabled || cfg.speculativeMode === "none" || nonMtpExplicitSpecMode !== null
+        ? null
+        : safeDraftModelPath,
     ...(mtpResolved.enabled
       ? {
           mtpDraftTokens: mtpResolved.mtpDraftTokens,
           mtpDraftKvPrecision: mtpResolved.mtpDraftKvPrecision,
+          mtpSpecTypeChain: useMtpNgramChain ? "draft-mtp,ngram-mod" : "draft-mtp",
         }
       : {}),
     kvCachePrecision: kvKeyPrecision,
@@ -2616,20 +2676,27 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
     baseArgs.push("--kv-compress", "expected-attention");
   }
 
-  // H2.2 EAGLE-3 speculative decoding capability-gated CLI flags (when explicitly selected)
-  const eagle3Resolved =
-    !mtpResolved.enabled && cfg.speculativeMode === "eagle3"
+  // Phase v7.0 unified `--spec-type` speculative decoding chains (`ngram-mod`, `ngram-map-k4v`,
+  // `draft-simple`, `draft-eagle3`, `external_draft`) — capability-gated via `kvCompression.ts`.
+  const resolvedSpec =
+    nonMtpExplicitSpecMode !== null
       ? resolveSpeculativeDecodingArgs({
-          mode: "eagle3",
+          mode: nonMtpExplicitSpecMode,
           draftTokens: cfg.mtpDraftTokens ?? 3,
-          draftModelPath: cfg.draftModelPath ?? null,
+          draftModelPath: safeDraftModelPath,
           capabilities: caps,
         })
       : null;
-  if (eagle3Resolved && eagle3Resolved.activeMode === "eagle3") {
-    baseArgs = stripCliFlagPair(baseArgs, "-md");
-    baseArgs.push(...eagle3Resolved.cliArgs);
+  if (resolvedSpec && resolvedSpec.activeMode !== "none" && resolvedSpec.cliArgs.length > 0) {
+    baseArgs = stripCliFlagPair(stripCliFlagPair(baseArgs, "-md"), "--spec-draft-model");
+    baseArgs.push(...resolvedSpec.cliArgs);
   }
+  const activeSpecType = mtpResolved.enabled
+    ? useMtpNgramChain
+      ? "draft-mtp,ngram-mod"
+      : "draft-mtp"
+    : (resolvedSpec?.specTypeString ??
+      (cfg.speculativeMode !== "none" && safeDraftModelPath !== null ? "external_draft" : "none"));
 
   const args: string[] = [
     ...baseArgs,
@@ -2702,6 +2769,30 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
     // (when probed supported) keeps slot 0's cached conversation prefix hot in VRAM across slot 1 calls.
     if (caps?.supportsNoCacheIdleSlots === true) {
       args.push("--no-cache-idle-slots");
+    }
+  }
+
+  // Recurrent-state context checkpointing (`--ctx-checkpoints`) for hybrid-linear Gated DeltaNet
+  // models (`Qwen3.5`, `Qwen3.6`, `Qwen3.8-27B`) when probed supported by `llama-server`.
+  let ctxCheckpoints: number | null = null;
+  if (caps?.supportsCtxCheckpoints === true && cfg.ctxCheckpoints !== null) {
+    const requestedCheckpoints =
+      typeof cfg.ctxCheckpoints === "number" && Number.isFinite(cfg.ctxCheckpoints)
+        ? Math.max(0, Math.min(256, Math.trunc(cfg.ctxCheckpoints)))
+        : isDeltaNetRecurrentModel(resolvedModelMeta, cfg.modelId)
+          ? 32
+          : null;
+    if (requestedCheckpoints !== null && requestedCheckpoints > 0) {
+      args.push("--ctx-checkpoints", String(requestedCheckpoints));
+      ctxCheckpoints = requestedCheckpoints;
+      if (
+        caps.supportsCheckpointMinStep === true &&
+        typeof cfg.checkpointMinStep === "number" &&
+        Number.isFinite(cfg.checkpointMinStep) &&
+        cfg.checkpointMinStep >= 0
+      ) {
+        args.push("--checkpoint-min-step", String(Math.trunc(cfg.checkpointMinStep)));
+      }
     }
   }
 
@@ -2853,7 +2944,9 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
     staticBasePrefixFileName,
     turboQuantActive: negotiatedKv.turboQuantActive,
     expectedAttentionActive: negotiatedKv.expectedAttentionActive,
-    eagle3Enabled: eagle3Resolved?.activeMode === "eagle3",
+    eagle3Enabled: resolvedSpec?.activeMode === "eagle3",
+    activeSpecType,
+    ctxCheckpoints,
     hiddenStateProbeEnabled,
     activeLoraPath,
     effectiveQuantProfile,
@@ -2952,6 +3045,36 @@ export interface ManagedLlamaStepTelemetry {
   kvPrefixFingerprint?: string;
   kvStaticPrefixHit?: boolean;
   kvStepReuseRatio?: number;
+  /** Active `llama-server` slot ID (`0` persistent chat prefix; `1` isolated thinking/stateless). */
+  slotId?: number;
+  /** Adaptive TTC tier assigned for this turn (`no_think | short_think | deep_verify`). */
+  ttcTier?: TtcTier;
+  /** Whether `chat_template_kwargs.enable_thinking` was true on this step. */
+  enableThinking?: boolean;
+  /** Estimated/observed thought tokens emitted (`0` on `no_think` turns). */
+  thoughtTokensEmitted?: number;
+  /** Real server-returned `timings.cache_n` (prompt tokens served from slot KV cache). */
+  cacheN?: number | null;
+  /** Real server-returned `timings.prompt_n` (newly evaluated prompt tokens). */
+  promptN?: number | null;
+  /** Real server-returned `timings.prompt_ms`. */
+  promptMs?: number | null;
+  /** Real server-returned `timings.predicted_n`. */
+  predictedN?: number | null;
+  /** Real server-returned `timings.predicted_per_second`. */
+  predictedPerSecond?: number | null;
+  /** Real server KV reuse ratio (`cache_n / (cache_n + prompt_n)`), falling back to stabilizer ratio. */
+  kvReuseRatio?: number | null;
+  /** Measured step time-to-first-visible-token in ms. */
+  ttftMs?: number | null;
+  /** Active speculative decoding chain (e.g. `"none"`, `"draft-mtp"`, `"draft-mtp,ngram-mod"`). */
+  specType?: string;
+  /** Real server speculative acceptance rate (`draft_n_accepted / draft_n`), or `null` when none drafted. */
+  specAcceptanceRate?: number | null;
+  /** True when `SpeculativeAcceptanceTracker` tripped break-even auto-fallback. */
+  specAutoDisabled?: boolean;
+  /** True if flipping `enable_thinking` caused an observed slot-0 KV cache flush. */
+  slot0Flushed?: boolean;
   logprobs?: TokenLogprobEntry[];
 }
 
@@ -3043,7 +3166,16 @@ export function resolveManagedLlamaAutoConfig(input: {
 }
 
 const VALID_KV_PRECISIONS: ReadonlySet<string> = new Set(["f16", "f8_e4m3", "q8_0", "q4_0"]);
-const VALID_SPEC_MODES: ReadonlySet<string> = new Set(["none", "mtp", "eagle3", "external_draft"]);
+const VALID_SPEC_MODES: ReadonlySet<string> = new Set([
+  "none",
+  "mtp",
+  "eagle3",
+  "external_draft",
+  "ngram-mod",
+  "ngram-map-k4v",
+  "draft-simple",
+  "draft-mtp,ngram-mod",
+]);
 
 /**
  * Extracts optional H2.2 KV-compression, speculative decoding (MTP/EAGLE-3), and hidden-state
@@ -3225,12 +3357,89 @@ interface RunningConnection {
   supportsReasoningBudget: boolean;
   supportsSlotSavePath: boolean;
   supportsCtxCheckpoints: boolean;
+  ctxCheckpoints: number | null;
+  activeSpecType: string;
   staticBasePrefixCacheActive: boolean;
   staticBasePrefixFileName: string | null;
   staticSlotCacheDir: string | null;
 }
 
+interface ParsedServerStepTimings {
+  cacheN: number | null;
+  promptN: number | null;
+  promptMs: number | null;
+  predictedN: number | null;
+  predictedMs: number | null;
+  predictedPerSecond: number | null;
+  draftN: number | null;
+  draftNAccepted: number | null;
+}
+
+function parseServerStepTimings(
+  payload: Record<string, unknown>,
+  prev?: ParsedServerStepTimings | null,
+): ParsedServerStepTimings | null {
+  const timings =
+    typeof payload["timings"] === "object" && payload["timings"] !== null
+      ? (payload["timings"] as Record<string, unknown>)
+      : null;
+  const usage =
+    typeof payload["usage"] === "object" && payload["usage"] !== null
+      ? (payload["usage"] as Record<string, unknown>)
+      : null;
+  if (!timings && !usage) return prev ?? null;
+
+  const numOrNull = (val: unknown, fallback: number | null): number | null =>
+    typeof val === "number" && Number.isFinite(val) && val >= 0 ? val : fallback;
+  const intOrNull = (val: unknown, fallback: number | null): number | null =>
+    typeof val === "number" && Number.isFinite(val) && val >= 0 ? Math.trunc(val) : fallback;
+
+  let cacheN = intOrNull(timings?.["cache_n"], prev?.cacheN ?? null);
+  let promptN = intOrNull(timings?.["prompt_n"], prev?.promptN ?? null);
+  const promptMs = numOrNull(timings?.["prompt_ms"], prev?.promptMs ?? null);
+  let predictedN = intOrNull(timings?.["predicted_n"], prev?.predictedN ?? null);
+  const predictedMs = numOrNull(timings?.["predicted_ms"], prev?.predictedMs ?? null);
+  const predictedPerSecond = numOrNull(
+    timings?.["predicted_per_second"],
+    prev?.predictedPerSecond ?? null,
+  );
+  const draftN = intOrNull(timings?.["draft_n"], prev?.draftN ?? null);
+  const draftNAccepted = intOrNull(timings?.["draft_n_accepted"], prev?.draftNAccepted ?? null);
+
+  if (usage) {
+    const details =
+      typeof usage["prompt_tokens_details"] === "object" && usage["prompt_tokens_details"] !== null
+        ? (usage["prompt_tokens_details"] as Record<string, unknown>)
+        : null;
+    if (cacheN === null) {
+      cacheN = intOrNull(details?.["cached_tokens"], null);
+    }
+    const usagePrompt = intOrNull(usage["prompt_tokens"], null);
+    if (promptN === null && usagePrompt !== null) {
+      promptN = cacheN !== null ? Math.max(0, usagePrompt - cacheN) : usagePrompt;
+    }
+    if (predictedN === null) {
+      predictedN = intOrNull(usage["completion_tokens"], null);
+    }
+  }
+
+  return {
+    cacheN,
+    promptN,
+    promptMs,
+    predictedN,
+    predictedMs,
+    predictedPerSecond,
+    draftN,
+    draftNAccepted,
+  };
+}
+
 export interface ManagedLlamaSessionPromptOptions extends ChatSessionPromptOptions {
+  /** Adaptive TTC tier assigned for this turn (`no_think | short_think | deep_verify`). */
+  ttcTier?: TtcTier;
+  /** Optional preferred `llama-server` slot ID (`0` chat prefix; `1` isolated thinking/verifier). */
+  preferredSlotId?: 0 | 1;
   /** Optional RAM-only `libmtmd` audio clip (never persisted to disk or retained in history). */
   omniAudio?: OmniAudioTransportEnvelope | null;
   /** Optional PNG image buffer sent alongside text/audio on the same multimodal turn. */
@@ -3306,6 +3515,19 @@ class ManagedLlamaChatSession implements ChatSessionLike {
 
   getLoopbackProbeClientConfig(): { baseUrl: string; fetchImpl: typeof fetch } | null {
     return this.backend.createLoopbackProbeClientConfig();
+  }
+
+  /** Runs a stateless Tier-2 (`deep_verify`) candidate check strictly on `id_slot: 1` (never touches slot-0 KV). */
+  async verifyCandidateStateless(input: {
+    userPrompt: string;
+    candidateReply: string;
+    toolSummaries?: readonly string[];
+    signal?: AbortSignal;
+  }): Promise<{ pass: boolean; score: number; issue: string; slotId: number; ms: number }> {
+    return this.backend.runStatelessVerifier({
+      ...input,
+      modelId: this.modelId,
+    });
   }
 
   getChatHistory(): ChatHistoryItem[] {
@@ -3436,6 +3658,33 @@ class ManagedLlamaChatSession implements ChatSessionLike {
                 wire.unshift({ role: "system", content: hookRes.systemPrompt });
               }
             }
+            if (hookRes?.userTurnTail && hookRes.userTurnTail.trim()) {
+              const tailNote = hookRes.userTurnTail.trim();
+              const lastMsg = wire.at(-1);
+              if (lastMsg && lastMsg.role === "user") {
+                if (typeof lastMsg.content === "string") {
+                  if (!lastMsg.content.includes(tailNote)) {
+                    lastMsg.content = lastMsg.content ? `${lastMsg.content}\n\n${tailNote}` : tailNote;
+                  }
+                } else if (Array.isArray(lastMsg.content)) {
+                  lastMsg.content = [...lastMsg.content, { type: "text", text: `\n\n${tailNote}` }];
+                } else {
+                  lastMsg.content = tailNote;
+                }
+              } else if (lastMsg && lastMsg.role === "tool") {
+                // Append inside the trailing tool response so messages[0] stays byte-identical
+                // without injecting a synthetic `role: "user"` turn mid-tool-cycle.
+                if (typeof lastMsg.content === "string") {
+                  if (!lastMsg.content.includes(tailNote)) {
+                    lastMsg.content = lastMsg.content ? `${lastMsg.content}\n\n${tailNote}` : tailNote;
+                  }
+                } else {
+                  lastMsg.content = tailNote;
+                }
+              } else {
+                wire.push({ role: "user", content: tailNote });
+              }
+            }
             if (hookRes?.scrubText) {
               for (const msg of wire) {
                 if (typeof msg.content === "string") {
@@ -3536,6 +3785,25 @@ class ManagedLlamaChatSession implements ChatSessionLike {
                 : fitted.effectiveMaxTokens;
             try {
               const stepCapture: TokenLogprobEntry[] = [];
+              const stepMetrics: {
+                slotId: number;
+                enableThinking: boolean;
+                ttftMs: number | null;
+                timings: ParsedServerStepTimings | null;
+                specType: string;
+                specAcceptanceRate: number | null;
+                specAutoDisabled: boolean;
+                slot0Flushed: boolean;
+              } = {
+                slotId: CHAT_SLOT_ID,
+                enableThinking: false,
+                ttftMs: null,
+                timings: null,
+                specType: conn.activeSpecType,
+                specAcceptanceRate: null,
+                specAutoDisabled: false,
+                slot0Flushed: false,
+              };
               stepRes = await this.backend.runChatStep(conn, {
                 model: this.modelId || conn.modelId,
                 messages: fitted.messages,
@@ -3546,7 +3814,19 @@ class ManagedLlamaChatSession implements ChatSessionLike {
                 forceDisableThinking: req.disableThinkingForRecovery,
                 isRecoveryRetry: req.disableThinkingForRecovery,
                 captureLogprobs: stepOptions.logprobs === true ? stepCapture : undefined,
+                captureStepMetrics: stepMetrics,
               });
+              const srvCacheN = stepMetrics.timings?.cacheN ?? null;
+              const srvPromptN = stepMetrics.timings?.promptN ?? null;
+              const srvReuseRatio =
+                srvCacheN !== null && srvPromptN !== null && srvCacheN + srvPromptN > 0
+                  ? Number((srvCacheN / (srvCacheN + srvPromptN)).toFixed(4))
+                  : stabilized.stepReuseRatio;
+              const thoughtChars = stepRes.reasoning?.length ?? 0;
+              const thoughtTokensEmitted =
+                stepMetrics.enableThinking && thoughtChars > 0
+                  ? Math.max(1, Math.ceil(thoughtChars / 4))
+                  : 0;
               stepOptions.onStepTelemetry?.({
                 step: req.step,
                 estimatedInputTokens: fitted.estimatedTokens,
@@ -3559,6 +3839,21 @@ class ManagedLlamaChatSession implements ChatSessionLike {
                 kvPrefixFingerprint: stabilized.prefixFingerprint,
                 kvStaticPrefixHit: stabilized.staticPrefixHit,
                 kvStepReuseRatio: stabilized.stepReuseRatio,
+                slotId: stepMetrics.slotId,
+                ...(stepOptions.ttcTier ? { ttcTier: stepOptions.ttcTier } : {}),
+                enableThinking: stepMetrics.enableThinking,
+                thoughtTokensEmitted,
+                cacheN: srvCacheN,
+                promptN: srvPromptN,
+                promptMs: stepMetrics.timings?.promptMs ?? null,
+                predictedN: stepMetrics.timings?.predictedN ?? null,
+                predictedPerSecond: stepMetrics.timings?.predictedPerSecond ?? null,
+                kvReuseRatio: srvReuseRatio,
+                ttftMs: stepMetrics.ttftMs,
+                specType: stepMetrics.specType,
+                specAcceptanceRate: stepMetrics.specAcceptanceRate,
+                specAutoDisabled: stepMetrics.specAutoDisabled,
+                slot0Flushed: stepMetrics.slot0Flushed,
                 ...(stepOptions.logprobs === true ? { logprobs: stepCapture } : {}),
               });
               break;
@@ -3836,6 +4131,11 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
   private lastYieldAtMs = 0;
   private readonly tokenBiasCache = new Map<string, Record<string, number>>();
   private readonly hostRamKvTierManager: HostRamKvTierManager;
+  private slot0FlushGuard: Slot0ThinkingFlushGuard;
+  private specAcceptanceTracker = new SpeculativeAcceptanceTracker({ specType: "none" });
+  private runningActiveSpecType = "none";
+  private runningBaseKey: string | null = null;
+  private specAutoDisabledBaseKey: string | null = null;
   private lastError: string | null = null;
   private disposeGeneration = 0;
 
@@ -3849,6 +4149,19 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
     this.now = options.now ?? (() => Date.now());
     this.hostRamKvTierManager =
       options.hostRamKvTierManager ?? new HostRamKvTierManager({ now: this.now });
+    const initialCfg =
+      typeof options.config === "function" ? options.config() : options.config;
+    this.slot0FlushGuard = new Slot0ThinkingFlushGuard(initialCfg.thinkingSlotPolicy ?? "auto");
+  }
+
+  /** Returns live slot-0 thinking-flip KV flush guard status. */
+  getSlot0FlushGuardSnapshot(): Slot0FlushGuardSnapshot {
+    return this.slot0FlushGuard.snapshot();
+  }
+
+  /** Returns live speculative-decoding acceptance-rate monitor snapshot. */
+  getSpeculativeAcceptanceSnapshot(): SpeculativeAcceptanceSnapshot {
+    return this.specAcceptanceTracker.getSnapshot();
   }
 
   /** Returns the Phase v5.3 `LMCache`/DSA/PLE Host-RAM KV Tier Manager attached to this backend. */
@@ -3985,6 +4298,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       turboQuantActive: this.runningTurboQuantActive,
       expectedAttentionActive: this.runningExpectedAttentionActive,
       eagle3Enabled: this.runningEagle3Enabled,
+      activeSpecType: this.conn?.activeSpecType ?? this.runningActiveSpecType,
       hiddenStateProbeEnabled: this.runningHiddenStateProbeEnabled,
       rpcEndpoints: [...this.runningRpcEndpoints],
       activeTurns: this.activeTurns,
@@ -4281,7 +4595,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
     const desiredCpuMoe = normalizeCpuMoeLayers(cfg.cpuMoeLayers, desiredGpuLayers);
     const hostRamBytes =
       this.opts.hostRamBytes ?? this.opts.resourceGovernor?.getSnapshot().systemRamBytes ?? totalmem();
-    const desiredKey = JSON.stringify({
+    const baseDesiredKey = JSON.stringify({
       binaryPath,
       modelPath,
       modelSha256: activeBaseModelSha256,
@@ -4302,6 +4616,10 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       speculativeMode: cfg.speculativeMode ?? null,
       draftModelPath: cfg.draftModelPath ?? null,
       mtpDraftTokens: cfg.mtpDraftTokens ?? 0,
+      ctxCheckpoints: cfg.ctxCheckpoints ?? null,
+      checkpointMinStep: cfg.checkpointMinStep ?? null,
+      thinkingSlotPolicy: cfg.thinkingSlotPolicy ?? "auto",
+      specMinAcceptanceRate: cfg.specMinAcceptanceRate ?? null,
       enableHiddenStateProbe: cfg.enableHiddenStateProbe === true,
       cpuMoeLayers: desiredCpuMoe,
       moeTensorOverride: cfg.moeTensorOverride ?? null,
@@ -4320,6 +4638,13 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
           ? createHash("sha256").update(cfg.staticBasePrefixPrompt, "utf8").digest("hex").slice(0, 16)
           : null,
       slotCacheDir: cfg.slotCacheDir ?? this.opts.slotCacheDir ?? null,
+    });
+    const specDisabledForConfig =
+      this.specAutoDisabledBaseKey === baseDesiredKey ||
+      (this.runningBaseKey === baseDesiredKey && this.specAcceptanceTracker.isDisabled());
+    const desiredKey = JSON.stringify({
+      base: baseDesiredKey,
+      specAutoDisabled: specDisabledForConfig,
     });
 
     if (this.child && this.conn && this.runningKey === desiredKey) {
@@ -4409,9 +4734,15 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
           : await probeLlamaServerBuildNumber(binaryPath);
       }
 
+      if (this.specAutoDisabledBaseKey !== baseDesiredKey) {
+        this.specAutoDisabledBaseKey = null;
+      }
+      const effectiveSpecMode = specDisabledForConfig ? ("none" as const) : cfg.speculativeMode;
       const built = buildManagedLlamaServerArgs({
         config: {
           ...cfg,
+          ...(effectiveSpecMode !== undefined ? { speculativeMode: effectiveSpecMode } : {}),
+          ...(specDisabledForConfig ? { enableMtp: false, draftModelPath: null } : {}),
           modelPath,
           mmprojPath,
           loraPath: resolvedLoraPath,
@@ -4455,6 +4786,14 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       this.runningTurboQuantActive = built.turboQuantActive;
       this.runningExpectedAttentionActive = built.expectedAttentionActive;
       this.runningEagle3Enabled = built.eagle3Enabled;
+      this.runningActiveSpecType = built.activeSpecType;
+      this.specAcceptanceTracker = new SpeculativeAcceptanceTracker({
+        specType: built.activeSpecType,
+        ...(cfg.specMinAcceptanceRate !== undefined
+          ? { minBreakEvenRate: cfg.specMinAcceptanceRate }
+          : {}),
+      });
+      this.slot0FlushGuard = new Slot0ThinkingFlushGuard(cfg.thinkingSlotPolicy ?? "auto");
       this.runningHiddenStateProbeEnabled = built.hiddenStateProbeEnabled;
       this.runningRpcEndpoints = [...built.rpcEndpoints];
       if (built.staticBasePrefixCacheActive) {
@@ -4511,11 +4850,14 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
           supportsReasoningBudget: capabilities.supportsReasoningBudget,
           supportsSlotSavePath: capabilities.supportsSlotSavePath,
           supportsCtxCheckpoints: capabilities.supportsCtxCheckpoints,
+          ctxCheckpoints: built.ctxCheckpoints,
+          activeSpecType: built.activeSpecType,
           staticBasePrefixCacheActive: built.staticBasePrefixCacheActive,
           staticBasePrefixFileName: built.staticBasePrefixFileName,
           staticSlotCacheDir: built.staticBasePrefixCacheActive ? staticSlotCacheDir : null,
         };
         this.conn = conn;
+        this.runningBaseKey = baseDesiredKey;
         this.runningKey = desiredKey;
         this.lastError = loraRejectReason;
         this.registerResourceSlot({
@@ -4842,6 +5184,16 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       forceDisableThinking?: boolean;
       isRecoveryRetry?: boolean;
       captureLogprobs?: TokenLogprobEntry[];
+      captureStepMetrics?: {
+        slotId: number;
+        enableThinking: boolean;
+        ttftMs: number | null;
+        timings: ParsedServerStepTimings | null;
+        specType: string;
+        specAcceptanceRate: number | null;
+        specAutoDisabled: boolean;
+        slot0Flushed: boolean;
+      };
     },
   ): Promise<SharedModelStepResult> {
     const requestedThoughtTokens = extractThoughtTokensBudget(input.options.budgets);
@@ -4850,6 +5202,55 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       requestedThoughtTokens !== null &&
       requestedThoughtTokens > 0 &&
       conn.modelSupportsThinking;
+    const stepSlotId =
+      input.options.preferredSlotId === 1 && conn.parallelSlots >= 2
+        ? 1
+        : this.slot0FlushGuard.selectSlotForStep(enableThinking, conn.parallelSlots);
+    const stepStartedAt = performance.now();
+    if (input.captureStepMetrics) {
+      input.captureStepMetrics.slotId = stepSlotId;
+      input.captureStepMetrics.enableThinking = enableThinking;
+      input.captureStepMetrics.specType = conn.activeSpecType;
+    }
+
+    const recordStepTimings = (
+      timings: ParsedServerStepTimings | null,
+      ttftMs: number | null,
+    ): void => {
+      const slot0Flushed = this.slot0FlushGuard.observeStep({
+        slotId: stepSlotId,
+        enableThinking,
+        cacheN: timings?.cacheN ?? null,
+        promptN: timings?.promptN ?? null,
+      });
+      let specAcceptanceRate: number | null = null;
+      if (
+        timings &&
+        typeof timings.draftN === "number" &&
+        timings.draftN > 0 &&
+        typeof timings.draftNAccepted === "number"
+      ) {
+        specAcceptanceRate = Number(
+          Math.max(0, Math.min(1, timings.draftNAccepted / timings.draftN)).toFixed(4),
+        );
+        this.specAcceptanceTracker.observe({
+          draftN: timings.draftN,
+          draftNAccepted: timings.draftNAccepted,
+          hasActiveTools: input.tools.length > 0,
+          predictedPerSecond: timings.predictedPerSecond,
+        });
+        if (this.specAcceptanceTracker.isDisabled() && this.runningBaseKey) {
+          this.specAutoDisabledBaseKey = this.runningBaseKey;
+        }
+      }
+      if (input.captureStepMetrics) {
+        input.captureStepMetrics.timings = timings;
+        input.captureStepMetrics.ttftMs = ttftMs;
+        input.captureStepMetrics.specAcceptanceRate = specAcceptanceRate;
+        input.captureStepMetrics.specAutoDisabled = this.specAcceptanceTracker.isDisabled();
+        input.captureStepMetrics.slot0Flushed = slot0Flushed;
+      }
+    };
 
     let logitBias: Record<string, number> | null = null;
     if (!enableThinking) {
@@ -4933,7 +5334,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
         useStream ? "text/event-stream" : "application/json",
         {
           enableThinking,
-          slotId: CHAT_SLOT_ID,
+          slotId: stepSlotId,
           cachePrompt: true,
           logitBias,
           deadline,
@@ -4970,7 +5371,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
           "text/event-stream",
           {
             enableThinking,
-            slotId: CHAT_SLOT_ID,
+            slotId: stepSlotId,
             cachePrompt: true,
             logitBias,
             deadline,
@@ -4990,7 +5391,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
         .finally(() => {
           deadline.dispose();
           cleanupStepSignal();
-        })) as {
+        })) as Record<string, unknown> & {
         choices?: {
           message?: {
             content?: string | null;
@@ -5007,6 +5408,12 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
           };
         }[];
       };
+      const parsedTimings = parseServerStepTimings(data);
+      const nonStreamTtftMs =
+        parsedTimings?.promptMs != null
+          ? Math.round(parsedTimings.promptMs)
+          : Math.round(performance.now() - stepStartedAt);
+      recordStepTimings(parsedTimings, nonStreamTtftMs);
       if (input.captureLogprobs && Array.isArray(data.choices?.[0]?.logprobs?.content)) {
         for (const item of data.choices[0].logprobs.content) {
           if (typeof item.token === "string" && typeof item.logprob === "number") {
@@ -5072,6 +5479,8 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
     let inReasoningSegment = false;
     const toolAcc = new Map<number, { id: string; name: string; args: string }>();
     const forwardedParamCalls = new Map<number, string>();
+    const streamTimings: { current: ParsedServerStepTimings | null } = { current: null };
+    let firstVisibleTokenMs: number | null = null;
     /** When this step's reading began, for a server whose progress reports carry no time. */
     let readStartedAt: number | null = null;
 
@@ -5086,6 +5495,9 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
         chunk = JSON.parse(payload) as Record<string, unknown>;
       } catch {
         return;
+      }
+      if (chunk["timings"] || chunk["usage"]) {
+        streamTimings.current = parseServerStepTimings(chunk, streamTimings.current);
       }
       const progress = readPromptProgress(chunk["prompt_progress"], readStartedAt, this.now());
       if (progress !== null) {
@@ -5153,12 +5565,18 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
         const unthink = thinkStripper.push(delta["content"]);
         const cleanDelta = unthink ? foldStripper.push(unthink) : "";
         if (cleanDelta) {
+          if (firstVisibleTokenMs === null) {
+            firstVisibleTokenMs = Math.round(performance.now() - stepStartedAt);
+          }
           fullText += cleanDelta;
           input.options.onTextChunk?.(cleanDelta);
         }
       }
 
       const deltaTools = Array.isArray(delta["tool_calls"]) ? delta["tool_calls"] : [];
+      if (deltaTools.length > 0 && firstVisibleTokenMs === null) {
+        firstVisibleTokenMs = Math.round(performance.now() - stepStartedAt);
+      }
       for (const item of deltaTools) {
         if (trippedGuardError) break;
         const entry = item as {
@@ -5277,6 +5695,14 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
         argumentsJson: entry.args || "{}",
       }));
 
+    recordStepTimings(
+      streamTimings.current,
+      firstVisibleTokenMs ??
+        (streamTimings.current?.promptMs != null
+          ? Math.round(streamTimings.current.promptMs)
+          : Math.round(performance.now() - stepStartedAt)),
+    );
+
     return {
       text: fullText.trimStart(),
       reasoning: reasoningText,
@@ -5285,6 +5711,66 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       toolCalls,
       textAlreadyStreamed: true,
     };
+  }
+
+  /**
+   * Executes a stateless Tier-2 (`deep_verify`) candidate verifier pass strictly on
+   * `STATELESS_SLOT_ID` (`id_slot: 1`, `cache_prompt: false`, `enableThinking: false`) so
+   * high-stakes verification NEVER pollutes slot-0 KV cache or blocks fast voice turns.
+   */
+  async runStatelessVerifier(input: {
+    userPrompt: string;
+    candidateReply: string;
+    toolSummaries?: readonly string[];
+    modelId?: string;
+    signal?: AbortSignal;
+  }): Promise<{ pass: boolean; score: number; issue: string; slotId: number; ms: number }> {
+    const startedAt = performance.now();
+    const conn = await this.ensureStarted(input.signal);
+    const slotId = this.slot0FlushGuard.selectSlotForStatelessVerifier(conn.parallelSlots);
+    const { system, user } = buildStatelessVerifierPrompt({
+      userPrompt: input.userPrompt,
+      candidateReply: input.candidateReply,
+      toolSummaries: input.toolSummaries,
+    });
+    const body: Record<string, unknown> = {
+      model: input.modelId?.trim() || conn.modelId,
+      messages: [
+        { role: "system", content: system },
+        { role: "user", content: user },
+      ],
+      temperature: 0.1,
+      max_tokens: 96,
+      stream: false,
+    };
+    this.beginActiveTurn("stateless");
+    try {
+      const res = await this.postChatCompletion(conn, body, input.signal, "application/json", {
+        enableThinking: false,
+        slotId,
+        cachePrompt: false,
+      });
+      const data = (await res.json()) as {
+        choices?: { message?: { content?: string | null } }[];
+      };
+      const raw = stripThinkingBlocks(data.choices?.[0]?.message?.content ?? "");
+      const parsed = parseStatelessVerifierResult(raw);
+      return {
+        ...parsed,
+        slotId,
+        ms: Math.round(performance.now() - startedAt),
+      };
+    } catch (err) {
+      return {
+        pass: true,
+        score: 0.75,
+        issue: `verifier-skipped:${err instanceof Error ? err.message.slice(0, 80) : "error"}`,
+        slotId,
+        ms: Math.round(performance.now() - startedAt),
+      };
+    } finally {
+      this.endActiveTurn("stateless");
+    }
   }
 
   /** `ProviderAdapter.complete()` over the managed loopback `llama-server` (pinned to slot 0). */

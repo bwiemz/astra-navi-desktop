@@ -17,6 +17,7 @@
  */
 
 import type { HoldEnd } from "../shared/ipc.ts";
+import type { TurnInferenceTelemetry } from "./ttcRouter.ts";
 import type { TurnBudgetKind } from "./turnBudget.ts";
 
 /** How a tool call ended, as the gate recorded it. */
@@ -139,6 +140,8 @@ export interface TurnTrace {
   sourceKind?: string;
   provenanceClass?: string;
   connectorKind?: string;
+  /** Phase v7.0 live TTC tier, slot-0 KV reuse (`timings.cache_n`), TTFT, and speculative acceptance telemetry. */
+  inferenceTelemetry?: TurnInferenceTelemetry;
 }
 
 /** Long inputs and answers are cut to this many characters in a trace. */
