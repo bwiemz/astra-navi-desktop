@@ -139,7 +139,10 @@ describe.runIf(process.platform === "linux")("putting her away leaves nothing ru
     await daemon.start();
     // What her start-up asks her hands (without the background timers, asked here).
     await daemon.getPlatformAdapter()?.abilities?.();
-    const helper = (): string[] => startedSince(before).filter((run) => run.includes("hands.py"));
+    const helper = (): string[] =>
+      startedSince(before).filter(
+        (run) => run.includes("hands.py") || run.includes("linux-hands"),
+      );
     expect(helper()).not.toEqual([]);
 
     await daemon.stop();

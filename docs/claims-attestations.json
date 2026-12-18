@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-18T11:51:01.456Z",
-  "attestedCommit": "6801c4d90e44496910650d16a24551ab51b77bb4",
+  "generatedAt": "2026-12-18T11:54:23.707Z",
+  "attestedCommit": "f35ee13cc07d77ba31072d0204d229ab3a9adf1d",
   "tierCounts": {
     "A": 48,
     "B": 92,
