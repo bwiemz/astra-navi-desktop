@@ -42,6 +42,7 @@ import type {
 import type { OnboardingShippingBridge } from "./v61OnboardingShippingIpc.ts";
 import type { ComputeAudioBridge } from "./v62ComputeAudioIpc.ts";
 import type { ContinuityReachyBridge } from "./v63ContinuityReachyIpc.ts";
+import type { MemoryV7Bridge } from "./v71MemoryIpc.ts";
 import type {
   Dreaming3CompartmentsBridge,
   PluginsFormalVerificationBridge,
@@ -1727,6 +1728,8 @@ export interface SettingsBridge {
     getStatus(): Promise<SmartTurnStatusView>;
     configure(patch: SmartTurnConfigureRequest): Promise<SmartTurnStatusView>;
   };
+  /** Phase v7.1 Track 2: Procedural skill compilation (Memp/WASI-0.3) & opt-in visual episodic memory controls. */
+  memoryV7?: MemoryV7Bridge;
 }
 
 export type PosturePresetId = "companion" | "desktop-helper" | "full-ship-ai";

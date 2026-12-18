@@ -238,6 +238,7 @@ export function createDaemonBrain(ctx: CreateDaemonBrainContext): Brain {
     historyFile: historyFile(dataPath),
     encryptedStore,
     compiledSkills: daemon.getCompiledSkills() ?? undefined,
+    proceduralSkills: daemon.getProceduralSkills() ?? undefined,
     workflowRecorder: () => daemon.getWorkflowRecorder() ?? undefined,
     workflowRunner: () => daemon.getWorkflowRunner() ?? undefined,
     contextPulse: () => daemon.getContextPulse() ?? undefined,

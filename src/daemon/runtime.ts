@@ -727,6 +727,12 @@ export class AstraDaemon {
   getDreaming3Controller() {
     return this.v5Handlers.dreaming3Pcc;
   }
+  getMemoryV7() {
+    return this.v5Handlers.memoryV7;
+  }
+  getProceduralSkills() {
+    return this.v5Handlers.memoryV7.getProceduralSkillStoreIfUnlocked();
+  }
   getStore(): HerStore | null {
     return this.store;
   }
@@ -769,6 +775,7 @@ export class AstraDaemon {
     void this.v5Handlers.reachyMini.onPrivacyStateChange({ screenLocked: next }).catch(() => undefined);
     if (next) {
       this.theseTwo.onLock(); // both marks and a pending copy go (sleep reaches here as a lock)
+      this.v5Handlers.memoryV7.releaseLockedCaches();
       this.emitClearedGaze(false, true);
       this.missions?.handleVaultLock();
       void killActiveWorkflows("screen-lock").catch(() => undefined);
@@ -3236,6 +3243,7 @@ export class AstraDaemon {
       this.semanticResolver = null;
       await closingBrain?.dispose().catch(() => undefined);
       await this.pluginLifecycle.dispose();
+      this.v5Handlers.memoryV7.releaseLockedCaches();
       await this.screenTimeline?.stop().catch(() => undefined);
       this.screenTimeline = null;
       this.connectorManager = null;

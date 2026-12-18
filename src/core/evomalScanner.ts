@@ -162,6 +162,7 @@ export interface EvomalScanReport {
 
 export interface SkillEvolutionTaintState extends SkillWriteContext {
   tainted?: boolean;
+  mcpTaint?: boolean;
   audioTaint?: boolean;
   visualTaint?: boolean;
   contextPulseTaint?: boolean;
@@ -383,6 +384,7 @@ export function parseShellCommandAst(command: string): ShellCommandAst {
 export function isEvolutionContextTainted(context?: SkillEvolutionTaintState): boolean {
   if (!context) return false;
   if (context.tainted === true) return true;
+  if (context.mcpTaint === true) return true;
   if (context.audioTaint === true) return true;
   if (context.visualTaint === true) return true;
   if (context.contextPulseTaint === true) return true;

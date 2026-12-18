@@ -113,6 +113,7 @@ import { MemoryStore } from "../src/core/memory.ts";
 import { supportBundlesDir } from "../src/core/paths.ts";
 import { TraceKeeper } from "../src/core/trace.ts";
 import { registerBetaTelemetryIpc } from "../src/main/betaTelemetryIpc.ts";
+import { registerMemoryV7Ipc } from "../src/main/memoryV7Ipc.ts";
 import { registerPluginConnectionsIpc } from "../src/main/pluginConnectionsIpc.ts";
 import { createSettingsController } from "../src/main/settingsIpc.ts";
 import { testLimit } from "./helpers/testLimit.ts";
@@ -196,6 +197,15 @@ async function openSettingsPage(): Promise<OpenPage> {
     interruptionTelemetry: () => null,
     crashDumpsDir: () => join(dataDir, "..", "crash-dumps"),
     appVersion: () => "0.0.0-test",
+  });
+  registerMemoryV7Ipc({
+    config,
+    fromSettingsWindow: controller.fromSettingsWindow,
+    assertDataUnlocked: () => undefined,
+    isLocked: () => false,
+    getEncryptedStore: () => null,
+    getMemoryV7Controller: () => null,
+    getDataDir: () => dataDir,
   });
 
   await import("../src/preload/settings.ts");
