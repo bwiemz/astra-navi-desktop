@@ -1866,6 +1866,9 @@ export async function openWorkbenchPage(
       traces: daemon.traces,
       recall: () => daemon.getRecall(),
       brain: () => daemon.getBrain(),
+      visualGrounder: () => daemon.getVisualGrounder(),
+      actionTransactionRunner: () => daemon.getActionTransactionRunner(),
+      reach: () => daemon.getReach(),
       ...(await options.deps?.({ config, dataDir, daemon })),
     });
     controller.registerIpc();

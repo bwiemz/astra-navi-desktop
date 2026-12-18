@@ -362,6 +362,7 @@ export function buildSettingsViewSnapshot(
       const ready = Boolean(st?.modelReady && st?.mmprojReady);
       return {
         nativeVision: config.value.sight.nativeVision,
+        groundingTier: config.value.sight.groundingTier ?? "brain-mmproj-2pass",
         llamaServerPath: config.value.sight.llamaServerPath,
         visionEndpoint: config.value.sight.visionEndpoint,
         available: st?.available ?? false,

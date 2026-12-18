@@ -3,6 +3,7 @@ import { mkdir, rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import type { ActionLog } from "../core/actionLog.ts";
+import type { ActionTransactionRunner } from "../core/actionTransaction.ts";
 import type { AgentQueueManager } from "../core/agentQueue.ts";
 import type { PluginToolExecutor } from "../core/agentTools.ts";
 import type { Agenda } from "../core/agenda.ts";
@@ -377,6 +378,7 @@ export class AstraDaemon {
   private backgroundBrowserHands: BackgroundBrowserHands | null = null;
   private contextPulse: SemanticContextPulse | null = null;
   private visualGrounder: HybridVisualGrounder | null = null;
+  private actionTransactionRunner: ActionTransactionRunner | null = null;
   private cloudProfileCard: CloudProfileCardStore | null = null;
   private lessons: LessonsStore | null = null;
   private practiceRuns: PracticeRuns | null = null;
@@ -886,6 +888,9 @@ export class AstraDaemon {
   }
   getVisualGrounder(): HybridVisualGrounder | null {
     return this.visualGrounder;
+  }
+  getActionTransactionRunner(): ActionTransactionRunner | null {
+    return this.actionTransactionRunner;
   }
   getCloudProfileCard(): CloudProfileCardStore | null {
     return this.cloudProfileCard;
@@ -2424,6 +2429,7 @@ export class AstraDaemon {
     });
     this.visionSidecar = companionReach.visionSidecar;
     this.visualGrounder = companionReach.visualGrounder;
+    this.actionTransactionRunner = companionReach.actionTransactionRunner;
     this.sight = companionReach.sight;
     this.noticeWatch = companionReach.noticeWatch;
     this.semanticResolver = companionReach.semanticResolver;
@@ -3191,6 +3197,7 @@ export class AstraDaemon {
       await this.visionSidecar?.dispose().catch(() => undefined);
       this.visionSidecar = null;
       this.visualGrounder = null;
+      this.actionTransactionRunner = null;
       await this.cloudCascade.disposeManagedLlamaServer();
       this.cloudProfileCard = null;
       this.lessons = null;

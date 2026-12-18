@@ -141,6 +141,69 @@ export const SENSES_TOP_NODES: readonly PanelNode[] = [
   [
     "label",
     {
+      "class": "row"
+    },
+    [
+      [
+        "span",
+        {
+          "class": "what"
+        },
+        [
+          "Visual grounding tier (4K native-DPI)"
+        ]
+      ],
+      " ",
+      [
+        "select",
+        {
+          "id": "groundingTier"
+        },
+        [
+          [
+            "option",
+            {
+              "value": "brain-mmproj-2pass"
+            },
+            [
+              "Default: Active Brain mmproj + 2-Pass Native-DPI Crop (+0 GB VRAM)"
+            ]
+          ],
+          [
+            "option",
+            {
+              "value": "gta1-7b"
+            },
+            [
+              "Opt-in: GTA1-7B GGUF Specialist (Apache-2.0, +4.5 GB VRAM)"
+            ]
+          ],
+          [
+            "option",
+            {
+              "value": "ui-tars-1.5-7b"
+            },
+            [
+              "Opt-in: UI-TARS-1.5-7B GGUF Specialist (Apache-2.0, +4.7 GB VRAM)"
+            ]
+          ]
+        ]
+      ],
+      " ",
+      [
+        "span",
+        {
+          "class": "why"
+        },
+        [
+          "Pass 1 locates targets at <= 1280px; Pass 2 zooms 1:1 native monitor DPI around small 4K icons with 0 HiDPI drift."
+        ]
+      ]
+    ]
+  ],
+  [
+    "label",
+    {
       "class": "row advanced-only"
     },
     [

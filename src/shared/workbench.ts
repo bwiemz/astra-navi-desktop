@@ -5,6 +5,7 @@ import type { ProjectGraphWorkbenchBridge } from "./v64ProjectGraphIpc.ts";
 import type { A2aFleetWorkbenchBridge } from "./v64A2aFleetIpc.ts";
 import type { ToolCatalogWorkbenchBridge } from "./v70ToolCatalogIpc.ts";
 import type { SubWorkerCowWorkbenchBridge } from "./v72SubWorkerCowIpc.ts";
+import type { ComputerUseWorkbenchBridge } from "./v72ComputerUseIpc.ts";
 import type { Wave2Bridge } from "./wave2Control.ts";
 
 /**
@@ -24,7 +25,8 @@ export type WorkbenchTab =
   | "project-graph"
   | "fleet"
   | "tool-catalog"
-  | "subworkers";
+  | "subworkers"
+  | "computer-use";
 
 export interface WorkbenchTabMeta {
   id: WorkbenchTab;
@@ -57,6 +59,11 @@ export const WORKBENCH_TABS: readonly WorkbenchTabMeta[] = [
     label: "Sub-Worker & CoW Diff",
     shortDesc: "Confined workers, CoW diffs & WASI CodeAct",
   },
+  {
+    id: "computer-use",
+    label: "Computer Use & Grounding",
+    shortDesc: "2-pass native-DPI, Rust AT-SPI2/EIS & CoW tx",
+  },
 ];
 
 export interface WorkbenchBridge {
@@ -68,6 +75,7 @@ export interface WorkbenchBridge {
   a2aFleet: A2aFleetWorkbenchBridge;
   toolCatalog: ToolCatalogWorkbenchBridge;
   subWorkerCow: SubWorkerCowWorkbenchBridge;
+  computerUse: ComputerUseWorkbenchBridge;
   onSelectTab(cb: (tab: WorkbenchTab) => void): () => void;
   /** Her repair log changed: the Repair log card reads it again. Carries nothing. */
   onRepairsChanged(cb: () => void): () => void;

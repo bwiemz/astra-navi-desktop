@@ -220,7 +220,7 @@ describe("Linux X11/Wayland parity, Hands backend selection & LinuxPlatformAdapt
     expect(tried).toEqual(["spectacle", "import"]);
   });
 
-  it("selects hands.py over linux-hands-native when python3 + script exist, and clamps native stub abilities", async () => {
+  it("prefers compiled Rust linux-hands-native by default and honors forcePython and missing-binary fallbacks", async () => {
     expect(
       selectLinuxHandsBackend({
         hasPython: true,
@@ -228,28 +228,29 @@ describe("Linux X11/Wayland parity, Hands backend selection & LinuxPlatformAdapt
         nativeBin: "/app/hands/linux-hands",
         hasXdotool: false,
         hasWtype: false,
+        hasWaylandEis: true,
+      }),
+    ).toBe("native");
+
+    expect(
+      selectLinuxHandsBackend({
+        hasPython: true,
+        hasScript: true,
+        nativeBin: "/app/hands/linux-hands",
+        hasXdotool: false,
+        hasWtype: false,
+        forcePython: true,
       }),
     ).toBe("python");
 
     expect(
       selectLinuxHandsBackend({
-        hasPython: false,
-        hasScript: true,
-        nativeBin: "/app/hands/linux-hands",
-        hasXdotool: false,
-        hasWtype: false,
-      }),
-    ).toBe("native");
-
-    expect(
-      selectLinuxHandsBackend({
         hasPython: true,
         hasScript: true,
-        nativeBin: "/app/hands/linux-hands",
+        nativeBin: null,
         hasXdotool: false,
         hasWtype: false,
-        preferNative: true,
       }),
-    ).toBe("native");
+    ).toBe("python");
   });
 });

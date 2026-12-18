@@ -21,7 +21,7 @@ import {
  *   Tier 0 `code_cli`         — Bash / Python / Git / package / config / API / SQLite / file ops
  *   Tier 1 `semantic_api`     — OS APIs (D-Bus/KWin/PipeWire), MCP, Editor LSP, Browser DOM
  *   Tier 2 `a11y_tree`        — AT-SPI2 / UIA / AXUIElement gated by Wayland GTK4/Electron resilience
- *   Tier 3 `visual_grounding` — Last-resort pixel grounder (OmniParser-V2 / Qwen3-VL / GTA1 / UI-TARS / local Qwen3.5)
+ *   Tier 3 `visual_grounding` — Last-resort pixel grounder (Qwen3.5/Qwen3-VL 2-pass / GTA1-7B / UI-TARS-1.5-7B / OpenCUA-7B / MIT OmniParser icon_detect_v3)
  *
  * Security & Reliability invariants:
  * - Refuses execution fail-closed when `handsOff`, `locked`, `antiCheatLocked`, or target window
@@ -116,7 +116,7 @@ export interface CoActRoutingRequest {
   scaleFactor?: number;
   /** True when the OS accessibility backend can invoke a semantic press by control ID without pixel coordinates. */
   supportsSemanticPress?: boolean;
-  /** Tier 3: visual grounding available (OmniParser-V2 / Qwen3-VL / GTA1 / UI-TARS / local Qwen3.5). */
+  /** Tier 3: visual grounding available (Qwen3.5/Qwen3-VL 2-pass / GTA1-7B / UI-TARS-1.5-7B / OpenCUA-7B). */
   visualGroundingAvailable?: boolean;
   requiresVisualCanvas?: boolean;
 }
@@ -1121,4 +1121,98 @@ export class CoActHybridRouter {
       ...(!ok && postActionHealth ? { error: postActionHealth.summary } : {}),
     };
   }
+}
+
+// ============================================================================
+// Phase v7.2 Track 1: CoAct-1 Hybrid vs. Visual-Only Click-Reduction Telemetry
+// ============================================================================
+
+export interface CoActWorkflowStepSpec {
+  readonly id: string;
+  readonly request: CoActRoutingRequest;
+  /** Number of GUI pointer/keyboard clicks required if solved in visual-only mode (default `2`). */
+  readonly visualOnlyClicks: number;
+  /** GUI clicks consumed when solved via Tier 2 `a11y_tree` (0 for semantic press, 1 for rect click). */
+  readonly a11yGuiClicks?: number;
+}
+
+export interface CoActClickEfficiencyReport {
+  readonly totalSteps: number;
+  readonly visualOnlyTotalClicks: number;
+  readonly coactHybridTotalClicks: number;
+  readonly clickReductionRatio: number;
+  readonly meetsThreeXReductionGate: boolean;
+  readonly tierBreakdown: Readonly<Record<CoActExecutionTier, number>>;
+  readonly perStep: readonly {
+    readonly id: string;
+    readonly selectedTier: CoActExecutionTier | null;
+    readonly visualOnlyClicks: number;
+    readonly coactGuiClicks: number;
+  }[];
+}
+
+/**
+ * Evaluates a multi-step desktop workflow through `selectCoActExecutionTier()` and compares
+ * actual GUI clicks required under CoAct-1 hybrid routing (`code_cli -> semantic_api -> a11y_tree -> visual_grounding`)
+ * against a visual-only baseline (`>= 3x` fewer GUI clicks).
+ */
+export function evaluateCoActClickReduction(
+  steps: readonly CoActWorkflowStepSpec[],
+): CoActClickEfficiencyReport {
+  const tierBreakdown: Record<CoActExecutionTier, number> = {
+    code_cli: 0,
+    semantic_api: 0,
+    a11y_tree: 0,
+    visual_grounding: 0,
+  };
+  let visualOnlyTotalClicks = 0;
+  let coactHybridTotalClicks = 0;
+  const perStep: {
+    id: string;
+    selectedTier: CoActExecutionTier | null;
+    visualOnlyClicks: number;
+    coactGuiClicks: number;
+  }[] = [];
+
+  for (const step of steps) {
+    const sel = selectCoActExecutionTier(step.request);
+    const visClicks = Math.max(1, Math.round(step.visualOnlyClicks));
+    visualOnlyTotalClicks += visClicks;
+
+    let hybridClicks = 0;
+    if (sel.allowed && sel.selectedTier) {
+      tierBreakdown[sel.selectedTier] += 1;
+      if (sel.selectedTier === "code_cli" || sel.selectedTier === "semantic_api") {
+        hybridClicks = 0;
+      } else if (sel.selectedTier === "a11y_tree") {
+        hybridClicks = step.a11yGuiClicks ?? (step.request.supportsSemanticPress ? 0 : 1);
+      } else {
+        hybridClicks = 1;
+      }
+    }
+    coactHybridTotalClicks += hybridClicks;
+    perStep.push({
+      id: step.id,
+      selectedTier: sel.selectedTier,
+      visualOnlyClicks: visClicks,
+      coactGuiClicks: hybridClicks,
+    });
+  }
+
+  const clickReductionRatio =
+    coactHybridTotalClicks === 0
+      ? visualOnlyTotalClicks > 0
+        ? visualOnlyTotalClicks
+        : 1
+      : Number((visualOnlyTotalClicks / coactHybridTotalClicks).toFixed(2));
+
+  return {
+    totalSteps: steps.length,
+    visualOnlyTotalClicks,
+    coactHybridTotalClicks,
+    clickReductionRatio,
+    meetsThreeXReductionGate: clickReductionRatio >= 3,
+    tierBreakdown,
+    perStep,
+  };
 }

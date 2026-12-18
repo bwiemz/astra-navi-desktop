@@ -80,6 +80,11 @@ export function showCharacterAndVision(view: SettingsView): void {
   const vision = view.vision;
   element<HTMLInputElement>("nativeVision").checked = vision.nativeVision;
 
+  const groundingTierEl = document.getElementById("groundingTier") as HTMLSelectElement | null;
+  if (groundingTierEl && document.activeElement !== groundingTierEl) {
+    groundingTierEl.value = vision.groundingTier ?? "brain-mmproj-2pass";
+  }
+
   const serverPath = element<HTMLInputElement>("llamaServerPath");
   if (document.activeElement !== serverPath) serverPath.value = vision.llamaServerPath;
 
@@ -339,6 +344,14 @@ export function wireCharacterAndVision(
   // Native vision controls
   element<HTMLInputElement>("nativeVision").addEventListener("change", (event) => {
     void save({ nativeVision: (event.target as HTMLInputElement).checked });
+  });
+  const groundingTierSelect = document.getElementById("groundingTier") as HTMLSelectElement | null;
+  groundingTierSelect?.addEventListener("change", (event) => {
+    const tier = (event.target as HTMLSelectElement).value as
+      | "brain-mmproj-2pass"
+      | "gta1-7b"
+      | "ui-tars-1.5-7b";
+    void save({ groundingTier: tier });
   });
   element<HTMLInputElement>("llamaServerPath").addEventListener("change", (event) => {
     void save({ llamaServerPath: (event.target as HTMLInputElement).value.trim() });

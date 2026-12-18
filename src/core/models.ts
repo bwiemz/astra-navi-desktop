@@ -8,6 +8,11 @@ import {
   type AllowedSpdxLicense,
   type CatalogPinAuditReport,
 } from "./catalogPinning.ts";
+import {
+  GTA1_7B_PIN,
+  UI_TARS_1_5_7B_PIN,
+  type OptInGroundingModelPin,
+} from "./hubModelPins.ts";
 
 /**
  * The open-weight language models the assistant can think with. All are Apache-2.0
@@ -1855,6 +1860,120 @@ export const ROLLING_MODEL_CATALOG: readonly RollingModelEntry[] = [
     notes: "MIT-licensed 24–32 GB VRAM (or 12 GB + MoE CPU offload) 30B-A3B MLA MoE preset with native MTP head weights; preserves thinking across tool turns.",
   },
 ];
+
+export type GroundingSidecarTierId = "brain-mmproj-2pass" | "gta1-7b" | "ui-tars-1.5-7b";
+
+export interface GroundingSidecarTierSpec {
+  readonly id: GroundingSidecarTierId;
+  readonly label: string;
+  readonly spdxLicense: "Apache-2.0";
+  readonly extraVramGb: number;
+  readonly optInOnly: boolean;
+  readonly pin: OptInGroundingModelPin | null;
+  readonly summary: string;
+}
+
+export const GROUNDING_SIDECAR_TIERS: Readonly<
+  Record<GroundingSidecarTierId, GroundingSidecarTierSpec>
+> = {
+  "brain-mmproj-2pass": {
+    id: "brain-mmproj-2pass",
+    label: "Default Brain mmproj + 2-Pass Native-DPI (+0 GB VRAM)",
+    spdxLicense: "Apache-2.0",
+    extraVramGb: 0,
+    optInOnly: false,
+    pin: null,
+    summary:
+      "Reuses the active Qwen3.5/Qwen3-VL Brain mmproj with 2-pass coarse-to-fine native-DPI cropping (zero extra VRAM).",
+  },
+  "gta1-7b": {
+    id: "gta1-7b",
+    label: "GTA1-7B Precision Grounder (Opt-In, ~5.5 GB VRAM)",
+    spdxLicense: "Apache-2.0",
+    extraVramGb: 5.5,
+    optInOnly: true,
+    pin: GTA1_7B_PIN,
+    summary:
+      "Primary opt-in Apache-2.0 7B grounding sidecar (HelloKKMe/GTA1-7B Q4_K_M + mmproj-Q8_0) for dense 4K canvases.",
+  },
+  "ui-tars-1.5-7b": {
+    id: "ui-tars-1.5-7b",
+    label: "UI-TARS-1.5-7B Precision Grounder (Opt-In, ~5.5 GB VRAM)",
+    spdxLicense: "Apache-2.0",
+    extraVramGb: 5.5,
+    optInOnly: true,
+    pin: UI_TARS_1_5_7B_PIN,
+    summary:
+      "Secondary opt-in Apache-2.0 7B grounding sidecar (ByteDance-Seed/UI-TARS-1.5-7B Q4_K_M + mmproj-Q8_0).",
+  },
+};
+
+export interface ResolvedGroundingSidecarPair {
+  readonly tier: GroundingSidecarTierId;
+  readonly label: string;
+  readonly spdxLicense: "Apache-2.0";
+  readonly modelPath: string;
+  readonly mmprojPath: string | null;
+  readonly ready: boolean;
+  readonly modelSha256: string | null;
+  readonly mmprojSha256: string | null;
+  readonly extraVramGb: number;
+  readonly fallbackToBrainMmproj: boolean;
+}
+
+/**
+ * Resolves the active Phase v7.2 visual grounding tier (`brain-mmproj-2pass` default, or opt-in
+ * `gta1-7b` / `ui-tars-1.5-7b` under `<modelsDir>/grounding/`), cleanly falling back to the
+ * Brain `mmproj` pair if opt-in 7B GGUF weights are not yet downloaded on disk.
+ */
+export function resolveGroundingSidecarPair(
+  tier: GroundingSidecarTierId,
+  choice: BrainChoice,
+  modelsDir: string,
+  totalVramBytes: number | null,
+): ResolvedGroundingSidecarPair {
+  if (tier === "gta1-7b" || tier === "ui-tars-1.5-7b") {
+    const spec = GROUNDING_SIDECAR_TIERS[tier];
+    const pin = spec.pin;
+    if (pin && pin.ggufModel) {
+      const groundingDir = join(modelsDir, "grounding");
+      const modelPath = join(groundingDir, pin.ggufModel.fileName);
+      const preferredMmproj =
+        pin.mmprojFiles.find((m) => existsSync(join(groundingDir, m.fileName))) ??
+        pin.mmprojFiles[0] ??
+        null;
+      const mmprojPath = preferredMmproj ? join(groundingDir, preferredMmproj.fileName) : null;
+      const ready = existsSync(modelPath) && Boolean(mmprojPath && existsSync(mmprojPath));
+      if (ready) {
+        return {
+          tier,
+          label: spec.label,
+          spdxLicense: spec.spdxLicense,
+          modelPath,
+          mmprojPath,
+          ready: true,
+          modelSha256: pin.ggufModel.sha256,
+          mmprojSha256: preferredMmproj?.sha256 ?? null,
+          extraVramGb: spec.extraVramGb,
+          fallbackToBrainMmproj: false,
+        };
+      }
+    }
+  }
+  const base = resolveVisionSidecarPair(choice, modelsDir, totalVramBytes);
+  return {
+    tier: "brain-mmproj-2pass",
+    label: GROUNDING_SIDECAR_TIERS["brain-mmproj-2pass"].label,
+    spdxLicense: "Apache-2.0",
+    modelPath: base.modelPath,
+    mmprojPath: base.mmprojPath,
+    ready: base.ready,
+    modelSha256: base.modelSha256,
+    mmprojSha256: base.mmprojDownload?.sha256 ?? null,
+    extraVramGb: 0,
+    fallbackToBrainMmproj: tier !== "brain-mmproj-2pass",
+  };
+}
 
 /** Audits every `ROLLING_MODEL_CATALOG` entry for 40-hex commit SHA pins and allowed SPDX licenses. */
 export function auditModelCatalogPins(): CatalogPinAuditReport {

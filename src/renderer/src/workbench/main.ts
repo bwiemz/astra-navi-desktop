@@ -12,6 +12,7 @@ import type { ProjectGraphWorkbenchSnapshot } from "../../../shared/v64ProjectGr
 import type { A2aFleetSnapshot } from "../../../shared/v64A2aFleetIpc.ts";
 import type { ToolCatalogSnapshotView } from "../../../shared/v70ToolCatalogIpc.ts";
 import type { SubWorkerCowSnapshot } from "../../../shared/v72SubWorkerCowIpc.ts";
+import type { ComputerUseSnapshotView } from "../../../shared/v72ComputerUseIpc.ts";
 import { WORKBENCH_TABS, type WorkbenchBridge, type WorkbenchTab } from "../../../shared/workbench.ts";
 import { renderMemoryPanel } from "../mission-control/memory.ts";
 import { renderMissionsPanel } from "../mission-control/missions.ts";
@@ -19,6 +20,7 @@ import { renderRepairLog, type RepairLogActions } from "../mission-control/repai
 import { renderWorkbenchAudioPanel } from "./audioCalibration.ts";
 import { createWorkbenchAvatarPanel } from "./avatarStudio.ts";
 import { renderWorkbenchBrowserToolsPanel } from "./browserTools.ts";
+import { renderWorkbenchComputerUsePanel } from "./computerUsePanel.ts";
 import { renderWorkbenchFleetDagPanel } from "./fleetDagPanel.ts";
 import { renderWorkbenchPolicyPanel } from "./policyComposer.ts";
 import {
@@ -65,6 +67,7 @@ const panelMap: Record<WorkbenchTab, HTMLElement> = {
   fleet: requireEl<HTMLElement>("panel-fleet"),
   "tool-catalog": requireEl<HTMLElement>("panel-tool-catalog"),
   subworkers: requireEl<HTMLElement>("panel-subworkers"),
+  "computer-use": requireEl<HTMLElement>("panel-computer-use"),
 };
 const navButtons = Array.from(document.querySelectorAll<HTMLButtonElement>(".wb-nav-btn"));
 
@@ -79,6 +82,7 @@ let lastProjectGraph: ProjectGraphWorkbenchSnapshot | null = null;
 let lastA2aFleet: A2aFleetSnapshot | null = null;
 let lastToolCatalog: ToolCatalogSnapshotView | null = null;
 let lastSubWorkerCow: SubWorkerCowSnapshot | null = null;
+let lastComputerUse: ComputerUseSnapshotView | null = null;
 const xrayState = { selectedTurnId: null as string | null };
 const subWorkerCowUiState: SubWorkerCowUiState = {
   scriptDraft: 'let hits = await vfs.search({ query: "Astra" }); return { matchCount: len(hits.matches) };',
@@ -132,6 +136,9 @@ function selectTab(next: WorkbenchTab): void {
   }
   if (next === "subworkers" && !lastSubWorkerCow) {
     void refreshSubWorkerCowOnly();
+  }
+  if (next === "computer-use" && !lastComputerUse) {
+    void refreshComputerUseOnly();
   }
 }
 
@@ -220,6 +227,21 @@ async function refreshSubWorkerCowOnly(): Promise<void> {
         },
       },
     );
+  } catch (error) {
+    setStatus(error instanceof Error ? error.message : String(error));
+  }
+}
+
+async function refreshComputerUseOnly(): Promise<void> {
+  try {
+    lastComputerUse = await window.workbench.computerUse.getSnapshot();
+    renderWorkbenchComputerUsePanel(panelMap["computer-use"], lastComputerUse, {
+      computerUse: window.workbench.computerUse,
+      setStatus,
+      refresh: async () => {
+        await refreshComputerUseOnly();
+      },
+    });
   } catch (error) {
     setStatus(error instanceof Error ? error.message : String(error));
   }
@@ -469,6 +491,15 @@ function renderAll(): void {
       },
     );
   }
+  if (lastComputerUse) {
+    renderWorkbenchComputerUsePanel(panelMap["computer-use"], lastComputerUse, {
+      computerUse: window.workbench.computerUse,
+      setStatus,
+      refresh: async () => {
+        await refreshComputerUseOnly();
+      },
+    });
+  }
 }
 
 async function refresh(): Promise<void> {
@@ -485,6 +516,7 @@ async function refresh(): Promise<void> {
       fleetRes,
       toolCatalogRes,
       subWorkerCowRes,
+      computerUseRes,
     ] = await Promise.allSettled([
       window.workbench.missionControl.getSnapshot(),
       window.workbench.studioTools.getPolicyComposerSnapshot(),
@@ -496,6 +528,7 @@ async function refresh(): Promise<void> {
       window.workbench.a2aFleet.getStatus(),
       window.workbench.toolCatalog.getSnapshot(),
       window.workbench.subWorkerCow.getSnapshot(),
+      window.workbench.computerUse.getSnapshot(),
     ]);
     if (mcRes.status === "fulfilled") lastMc = mcRes.value as MissionControlM4Snapshot;
     if (policyRes.status === "fulfilled") lastPolicy = policyRes.value;
@@ -567,6 +600,16 @@ async function refresh(): Promise<void> {
         },
       );
     }
+    if (computerUseRes.status === "fulfilled") {
+      lastComputerUse = computerUseRes.value;
+      renderWorkbenchComputerUsePanel(panelMap["computer-use"], lastComputerUse, {
+        computerUse: window.workbench.computerUse,
+        setStatus,
+        refresh: async () => {
+          await refreshComputerUseOnly();
+        },
+      });
+    }
     renderAll();
     const firstErr = [
       mcRes,
@@ -579,6 +622,7 @@ async function refresh(): Promise<void> {
       fleetRes,
       toolCatalogRes,
       subWorkerCowRes,
+      computerUseRes,
     ].find((r): r is PromiseRejectedResult => r.status === "rejected");
     if (firstErr) {
       setStatus(

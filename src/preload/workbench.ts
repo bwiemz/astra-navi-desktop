@@ -77,6 +77,12 @@ import type {
   SubWorkerCowSnapshot,
   SubWorkerCowWorkbenchBridge,
 } from "../shared/v72SubWorkerCowIpc.ts";
+import type {
+  ComputerUseMutationResult,
+  ComputerUseSnapshotView,
+  ComputerUseWorkbenchBridge,
+  GroundingTierIdView,
+} from "../shared/v72ComputerUseIpc.ts";
 import { WORKBENCH_TABS, type WorkbenchBridge, type WorkbenchTab } from "../shared/workbench.ts";
 
 const VALID_TABS = new Set<string>(WORKBENCH_TABS.map((t) => t.id));
@@ -272,6 +278,17 @@ const subWorkerCow: SubWorkerCowWorkbenchBridge = {
     ipcRenderer.invoke("subworker-cow:abort-all", reason) as Promise<SubWorkerCowActionResult>,
 };
 
+const computerUse: ComputerUseWorkbenchBridge = {
+  getSnapshot: () =>
+    ipcRenderer.invoke("computer-use:snapshot") as Promise<ComputerUseSnapshotView>,
+  setGroundingTier: (tier: GroundingTierIdView) =>
+    ipcRenderer.invoke("computer-use:set-grounding-tier", tier) as Promise<ComputerUseMutationResult>,
+  probeNativeHands: () =>
+    ipcRenderer.invoke("computer-use:probe-native-hands") as Promise<ComputerUseSnapshotView>,
+  runSelfTest: () =>
+    ipcRenderer.invoke("computer-use:run-self-test") as Promise<ComputerUseMutationResult>,
+};
+
 const workbench: WorkbenchBridge = {
   missionControl,
   studioTools,
@@ -281,6 +298,7 @@ const workbench: WorkbenchBridge = {
   a2aFleet,
   toolCatalog,
   subWorkerCow,
+  computerUse,
   onSelectTab: (cb: (tab: WorkbenchTab) => void) => {
     const listener = (_event: Electron.IpcRendererEvent, tab: string): void => {
       if (VALID_TABS.has(tab)) cb(tab as WorkbenchTab);
@@ -304,3 +322,4 @@ contextBridge.exposeInMainWorld("projectGraphControl", projectGraph);
 contextBridge.exposeInMainWorld("a2aFleetControl", a2aFleet);
 contextBridge.exposeInMainWorld("toolCatalogControl", toolCatalog);
 contextBridge.exposeInMainWorld("subWorkerCowControl", subWorkerCow);
+contextBridge.exposeInMainWorld("computerUseControl", computerUse);

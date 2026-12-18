@@ -31,7 +31,9 @@ import { sameOriginRedirectsOnly } from "./sameOriginFetch.ts";
 const DEFAULT_IDLE_UNLOAD_MS = 2 * 60_000;
 const DEFAULT_STARTUP_TIMEOUT_MS = 45_000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 45_000;
-const MAX_IMAGE_EDGE_PX = 1280;
+export const MAX_IMAGE_EDGE_PX = 1280;
+export const NATIVE_DPI_CROP_EDGE_PX = 512;
+export const NATIVE_DPI_WIDE_CROP_EDGE_PX = 768;
 const MAX_VISION_DESC_CHARS = 1800;
 
 export interface VisionDescribeOptions {
@@ -40,6 +42,13 @@ export interface VisionDescribeOptions {
   windowTitle?: string;
   /** Compact summary of Set-of-Mark targets drawn on the image so the model can cross-reference `[N]`. */
   marksHint?: string;
+  /**
+   * When true (Phase v7.2 Pass-2 native-DPI crop grounding), preserves 1:1 native monitor DPI
+   * without resizing/blurring the crop through `MAX_IMAGE_EDGE_PX`.
+   */
+  preserveNativeDpi?: boolean;
+  /** Optional explicit max edge override when downscaling (defaults to `MAX_IMAGE_EDGE_PX = 1280`). */
+  maxEdgePx?: number;
   signal?: AbortSignal;
 }
 
@@ -379,16 +388,72 @@ async function allocateLoopbackPort(): Promise<number> {
   });
 }
 
-async function normalizeImageForVision(imagePng: Buffer): Promise<Buffer> {
+export interface NativeDpiCropRect {
+  readonly left: number;
+  readonly top: number;
+  readonly width: number;
+  readonly height: number;
+}
+
+/**
+ * Extracts a 1:1 native-DPI crop directly from an unscaled high-resolution PNG buffer
+ * (Phase v7.2 Pass-2 fine grounding), avoiding any downscaling blur on small 4K icons.
+ */
+export async function extractNativeDpiCrop(
+  imagePng: Buffer,
+  crop: NativeDpiCropRect,
+): Promise<{
+  png: Buffer;
+  crop: NativeDpiCropRect;
+  sourceSize: { width: number; height: number };
+}> {
+  const sharp = await loadSharp();
+  const img = sharp(imagePng);
+  const meta = await img.metadata();
+  const srcW = Math.max(1, meta.width ?? crop.width);
+  const srcH = Math.max(1, meta.height ?? crop.height);
+  const width = Math.max(1, Math.min(srcW, Math.round(crop.width)));
+  const height = Math.max(1, Math.min(srcH, Math.round(crop.height)));
+  const left = Math.max(0, Math.min(srcW - width, Math.round(crop.left)));
+  const top = Math.max(0, Math.min(srcH - height, Math.round(crop.top)));
+  const png = await sharp(imagePng)
+    .extract({ left, top, width, height })
+    .png({ compressionLevel: 6 })
+    .toBuffer();
+  return {
+    png,
+    crop: { left, top, width, height },
+    sourceSize: { width: srcW, height: srcH },
+  };
+}
+
+/**
+ * Prepares an image PNG for vision inference: downscales coarse full-screen frames to
+ * `maxEdgePx` (`<= 1280px`) while preserving exact 1:1 native DPI when `preserveNativeDpi` is set.
+ */
+export async function normalizeImageForVision(
+  imagePng: Buffer,
+  options?: Pick<VisionDescribeOptions, "preserveNativeDpi" | "maxEdgePx">,
+): Promise<Buffer> {
   try {
     const sharp = await loadSharp();
     const img = sharp(imagePng);
     const meta = await img.metadata();
     const w = meta.width ?? 0;
     const h = meta.height ?? 0;
-    if (w > MAX_IMAGE_EDGE_PX || h > MAX_IMAGE_EDGE_PX) {
+    if (options?.preserveNativeDpi === true) {
+      // Preserve crisp 1:1 native monitor pixels (only guard against absurd >4096 buffers).
+      if (w <= 4096 && h <= 4096) {
+        return imagePng;
+      }
+    }
+    const maxEdge = Math.max(
+      128,
+      Math.min(4096, Math.round(options?.maxEdgePx ?? MAX_IMAGE_EDGE_PX)),
+    );
+    if (w > maxEdge || h > maxEdge) {
       return await img
-        .resize({ width: MAX_IMAGE_EDGE_PX, height: MAX_IMAGE_EDGE_PX, fit: "inside" })
+        .resize({ width: maxEdge, height: maxEdge, fit: "inside" })
         .png({ compressionLevel: 6 })
         .toBuffer();
     }
@@ -1079,7 +1144,10 @@ export class LlamaVisionSidecar implements VisionDescriber {
       this.inFlightRequests += 1;
       let rawContent: unknown;
       try {
-        const normalized = await normalizeImageForVision(imagePng);
+        const normalized = await normalizeImageForVision(imagePng, {
+          preserveNativeDpi: options.preserveNativeDpi,
+          maxEdgePx: options.maxEdgePx,
+        });
         const messages = buildVisionMessages(normalized.toString("base64"), options);
         const timeoutSignal = AbortSignal.timeout(
           this.opts.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,

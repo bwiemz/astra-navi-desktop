@@ -11,7 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::{
-    atspi, find_in_path, handle_request, has_binary, id_json, json_escape, InputSessionGuard,
+    atspi, find_in_path, handle_request, has_binary, hid, id_json, json_escape, InputSessionGuard,
     JsonParser, JsonVal, VERSION,
 };
 
@@ -962,20 +962,22 @@ fn probe_media_state_json(exclude_pids: &[i64]) -> String {
 }
 
 fn capabilities_json() -> String {
-    let has_xdotool = has_binary("xdotool");
-    let has_ydotool = has_binary("ydotool");
-    let has_wtype = has_binary("wtype");
+    let hid_caps = hid::probe_hid_capabilities();
     let has_busctl = has_binary("busctl");
     let has_atspi = atspi::is_atspi_available();
     let has_pactl = has_binary("pactl");
     let has_pw_dump = has_binary("pw-dump");
-    let has_uinput = Path::new("/dev/uinput").exists();
-    let can_input = has_xdotool || has_ydotool || has_wtype || has_uinput;
+    let can_input = hid_caps.can_input;
     let pipewire_or_pulse = has_pactl || has_pw_dump;
 
     format!(
-        "{{\"platform\":\"linux\",\"backend\":\"linux-hands-native\",\"version\":{},\"protocolVersion\":{PROTOCOL_VERSION},\"framing\":\"ANHF/1\",\"binaryAudioPcm\":true,\"cursorAndWindow\":true,\"mediaState\":true,\"controlsImplemented\":true,\"controls\":{has_atspi},\"input\":{can_input},\"atspiDbus\":{has_atspi},\"pipewire\":{pipewire_or_pulse},\"mpris\":{has_busctl}}}",
-        json_escape(VERSION)
+        "{{\"platform\":\"linux\",\"backend\":\"linux-hands-native\",\"version\":{},\"protocolVersion\":{PROTOCOL_VERSION},\"framing\":\"ANHF/1\",\"binaryAudioPcm\":true,\"cursorAndWindow\":true,\"mediaState\":true,\"controlsImplemented\":true,\"controls\":{has_atspi},\"input\":{can_input},\"atspiDbus\":{has_atspi},\"uinputSupported\":{},\"uinputWritable\":{},\"eisSupported\":{},\"eisAvailable\":{},\"hidBackend\":{},\"pipewire\":{pipewire_or_pulse},\"mpris\":{has_busctl}}}",
+        json_escape(VERSION),
+        hid_caps.uinput_supported,
+        hid_caps.uinput_writable,
+        hid_caps.eis_supported,
+        hid_caps.eis_available,
+        json_escape(hid_caps.preferred_backend)
     )
 }
 

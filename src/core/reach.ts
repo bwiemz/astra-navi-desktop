@@ -3,6 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { BrainEvent } from "../shared/ipc.ts";
 import type { MissionInboxSnapshot } from "../shared/missionInbox.ts";
+import type { ActionTransactionRunner } from "./actionTransaction.ts";
 import type { AntiCheatBoundaryGuard } from "./antiCheatGuard.ts";
 import { replaceInternalCaptain } from "./characterLayer.ts";
 import type { ConfigStore } from "./config.ts";
@@ -146,6 +147,8 @@ export interface ReachDeps {
   onDeviceRevoked?: StationDeps["onDeviceRevoked"];
   /** Optional sidecar-backed `HybridVisualGrounder` forwarded into `HandsServices` (`O-4`). */
   visualGrounder?: HybridVisualGrounder;
+  /** Optional Phase v7.2 closed-loop `ActionTransactionRunner` forwarded into `HandsServices`. */
+  actionTransactionRunner?: ActionTransactionRunner;
   /** Optional telemetry callback recording which priority tier resolved a desktop/hands tool call. */
   onTierResolved?: (event: {
     tool: string;
@@ -234,8 +237,15 @@ export class Reach {
       ownApps: this.deps.ownApps,
       ...(this.deps.semanticResolver ? { semanticResolver: this.deps.semanticResolver } : {}),
       ...(this.deps.visualGrounder ? { visualGrounder: this.deps.visualGrounder } : {}),
+      ...(this.deps.actionTransactionRunner
+        ? { actionTransactionRunner: this.deps.actionTransactionRunner }
+        : {}),
       ...(this.deps.onTierResolved ? { onTierResolved: this.deps.onTierResolved } : {}),
     };
+  }
+
+  get actionTransactionRunner(): ActionTransactionRunner | null {
+    return this.deps.actionTransactionRunner ?? null;
   }
 
   /** True when `ShipEars` is active for PC-audio recall (never when leased solely for Live Subtitles). */

@@ -783,8 +783,11 @@ export interface CharacterSettingsView {
 }
 
 /** Local `llama-server` + `mmproj` native vision status shown in Settings. */
+export type GroundingTierSetting = "brain-mmproj-2pass" | "gta1-7b" | "ui-tars-1.5-7b";
+
 export interface VisionSidecarView {
   nativeVision: boolean;
+  groundingTier?: GroundingTierSetting;
   llamaServerPath: string;
   visionEndpoint: string;
   available: boolean;
@@ -930,6 +933,7 @@ export interface SettingsPatch {
   otherNames?: string[];
   lookWithoutAsking?: boolean;
   nativeVision?: boolean;
+  groundingTier?: GroundingTierSetting;
   llamaServerPath?: string;
   visionEndpoint?: string;
   handsOff?: boolean;
