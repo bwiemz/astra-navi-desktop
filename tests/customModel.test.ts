@@ -4,6 +4,10 @@ import { PmxReader } from "babylon-mmd/esm/Loader/Parser/pmxReader.js";
 import { describe, expect, it } from "vitest";
 import { inspectCharacterBundle } from "../src/core/characterBundle.ts";
 import { openLooseModelFolder, readModelInfo } from "../src/core/modelBundle.ts";
+import {
+  classifyMmdAnimeMaterialRole,
+  MmdAnimeShaderController,
+} from "../src/renderer/src/hologramShader.ts";
 
 const MODEL_DIR = join(process.cwd(), "assets", "models", "ai-navigator");
 const PMX_PATH = join(MODEL_DIR, "ai-navigator.pmx");
@@ -89,6 +93,17 @@ const REQUIRED_MORPHS = [
   "照れ",
 ];
 
+const BONUS_V3_MORPHS = [
+  "ヘイロー",
+  "eyeSquintLeft",
+  "eyeSquintRight",
+  "browInnerUp",
+  "mouthSmileLeft",
+  "mouthSmileRight",
+  "cheekPuff",
+  "怒り",
+];
+
 const IK_BONES = ["左足ＩＫ", "右足ＩＫ", "左つま先ＩＫ", "右つま先ＩＫ"];
 
 describe("custom distributable chibi AI navigator model", () => {
@@ -97,8 +112,8 @@ describe("custom distributable chibi AI navigator model", () => {
     const ab = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
     const pmx = await PmxReader.ParseAsync(ab);
 
-    expect(pmx.vertices.length).toBeGreaterThan(3000);
-    expect(pmx.indices.length).toBeGreaterThan(0);
+    expect(pmx.vertices.length).toBeGreaterThan(10000);
+    expect(pmx.indices.length / 3).toBeGreaterThan(20000);
     expect(pmx.indices.length % 3).toBe(0);
     for (let i = 0; i < pmx.indices.length; i += 1) {
       const vertIdx = pmx.indices[i];
@@ -134,9 +149,9 @@ describe("custom distributable chibi AI navigator model", () => {
     expect(pmx.joints.length).toBeGreaterThanOrEqual(18);
 
     const morphByName = new Map(pmx.morphs.map((m) => [m.name, m]));
-    for (const requiredMorph of REQUIRED_MORPHS) {
+    for (const requiredMorph of [...REQUIRED_MORPHS, ...BONUS_V3_MORPHS]) {
       const morph = morphByName.get(requiredMorph);
-      expect(morph).toBeDefined();
+      expect(morph, `missing morph ${requiredMorph}`).toBeDefined();
       expect(morph?.type).toBe(1);
       if (morph && morph.type === 1) {
         expect(morph.indices.length).toBeGreaterThan(0);
@@ -149,7 +164,7 @@ describe("custom distributable chibi AI navigator model", () => {
     const inspection = await inspectCharacterBundle(MODEL_DIR);
     expect(inspection.ok).toBe(true);
     expect(inspection.manifest?.id).toBe("astra-navi-chibi");
-    expect(inspection.manifest?.version).toBe("2.0.0");
+    expect(inspection.manifest?.version).toBe("3.0.0");
     expect(inspection.manifest?.license).toBe("All-Rights-Reserved (Bundled-App Asset License; see LICENSE.txt)");
     expect(inspection.modelInfo?.name).toBe("Astra Navi");
 
@@ -165,5 +180,30 @@ describe("custom distributable chibi AI navigator model", () => {
 
     const missing = await openLooseModelFolder(join(MODEL_DIR, "does-not-exist.pmx"));
     expect(missing).toBeNull();
+  });
+
+  it("classifies MMD anime shader material roles and yields cleanly under Cortana Hologram mode", () => {
+    expect(classifyMmdAnimeMaterialRole("Mat_Face")).toBe("face");
+    expect(classifyMmdAnimeMaterialRole("Mat_Eyes")).toBe("eyes");
+    expect(classifyMmdAnimeMaterialRole("Mat_LashLine")).toBe("lash");
+    expect(classifyMmdAnimeMaterialRole("Mat_Hair")).toBe("hair");
+    expect(classifyMmdAnimeMaterialRole("Mat_Outfit")).toBe("outfit");
+    expect(classifyMmdAnimeMaterialRole("Mat_Holo")).toBe("holo");
+
+    const ctrl = new MmdAnimeShaderController();
+    ctrl.setRimLightScale(1.25);
+    ctrl.updateLighting({
+      lightDir: [0.3, -0.9, 0.8],
+      lightColor: [1.0, 0.9, 0.85],
+      ambientColor: [0.4, 0.42, 0.48],
+    });
+    expect(ctrl.getState().enabled).toBe(true);
+    expect(ctrl.getState().rimLightScale).toBe(1.25);
+    ctrl.setSuppressedByHologram(true);
+    expect(ctrl.getState().enabled).toBe(false);
+    expect(ctrl.getState().suppressedByHologram).toBe(true);
+    ctrl.setSuppressedByHologram(false);
+    expect(ctrl.getState().enabled).toBe(true);
+    ctrl.dispose();
   });
 });

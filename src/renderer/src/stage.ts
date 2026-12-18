@@ -148,9 +148,11 @@ import { getBundledYield2DOptions } from "./bundled2dRig.ts";
 import {
   computeEyeHighlightParallax,
   CortanaHologramController,
+  MmdAnimeShaderController,
   type CortanaHologramOptions,
   type CortanaHologramShaderState,
   type EyeHighlightParallaxResult,
+  type MmdAnimeShaderState,
 } from "./hologramShader.ts";
 import {
   createStageGraphicsEngine,
@@ -1223,6 +1225,7 @@ export class Stage {
   };
   private lastClipLayeredGazeActive = false;
   private readonly cortanaHologram: CortanaHologramController;
+  private readonly mmdAnimeShader = new MmdAnimeShaderController();
   private rig: Rig | null = null;
   private loadToken = 0;
 
@@ -3596,7 +3599,9 @@ export class Stage {
       state.ambientColor[1],
       state.ambientColor[2],
     );
-    this.rig?.vrmRig?.updateLighting(stageLightingToMtoonUniforms(state, this.framing.rimLight));
+    const mtoonLighting = stageLightingToMtoonUniforms(state, this.framing.rimLight);
+    this.rig?.vrmRig?.updateLighting(mtoonLighting);
+    this.mmdAnimeShader.updateLighting(mtoonLighting);
     if (!this.suspended && !this.gpuYieldedTo2D) {
       this.stir();
     }
@@ -3627,6 +3632,7 @@ export class Stage {
       this.sunLight.direction = new Vector3(0.4, -1, 1);
       this.scene.ambientColor = new Color3(0.5, 0.5, 0.5);
       this.rig?.vrmRig?.updateLighting(null);
+      this.mmdAnimeShader.updateLighting(null);
       if (!this.suspended && !this.gpuYieldedTo2D) {
         this.stir();
       }
@@ -3645,6 +3651,7 @@ export class Stage {
     options?: CortanaHologramOptions,
   ): CortanaHologramShaderState {
     const state = this.cortanaHologram.setEnabled(enabled, options);
+    this.mmdAnimeShader.setSuppressedByHologram(enabled);
     if (!this.suspended && !this.gpuYieldedTo2D) {
       this.stir();
     }
@@ -3653,6 +3660,10 @@ export class Stage {
 
   getHologramShaderState(): CortanaHologramShaderState {
     return this.cortanaHologram.getState();
+  }
+
+  getMmdAnimeShaderState(): MmdAnimeShaderState {
+    return this.mmdAnimeShader.getState();
   }
 
   /** Triggers a Cortana beam-in materialization sweep on the active hologram shader (`EM-1B`). */
@@ -5030,6 +5041,7 @@ export class Stage {
   }): void {
     this.rig?.vrmRig?.applyShaderPreset(preset);
     this.rig?.glbRig?.applyShaderPreset(preset);
+    this.mmdAnimeShader.setRimLightScale(this.framing.rimLight);
     for (const mat of this.scene.materials) {
       const mmdMat = mat as unknown as {
         outlineWidth?: number;
@@ -5069,6 +5081,7 @@ export class Stage {
     this.disposeTransientProps();
     this.stopMotionClip();
     this.cortanaHologram.detachRigMaterials();
+    this.mmdAnimeShader.detachRigMaterials();
     this.layers.unregister("canvas-2d-avatar");
     this.loadToken += 1;
     const rig = this.rig;
@@ -5625,6 +5638,9 @@ export class Stage {
         mmdMaterials.push(mat);
       }
     }
+    this.mmdAnimeShader.attachToMaterials(mmdMaterials);
+    this.mmdAnimeShader.setRimLightScale(this.framing.rimLight);
+    this.mmdAnimeShader.setSuppressedByHologram(this.cortanaHologram.isEnabled());
     this.cortanaHologram.attachToMaterials(mmdMaterials);
     this.syncPhysicsPauseState();
     console.info(
@@ -5697,6 +5713,7 @@ export class Stage {
         hologram: this.getHologramTelemetry(),
         hologramWebcamDriver: this.getHologramWebcamDriverStatus(),
         hologramShader: this.getHologramShaderState(),
+        mmdAnimeShader: this.getMmdAnimeShaderState(),
         perch: this.getPerchTelemetry(),
         subtitles: this.getSubtitlesTelemetry(),
         tacticalOfficer: this.getTacticalTelemetry(),
@@ -5929,6 +5946,7 @@ export class Stage {
       rimLight: this.framing.rimLight,
       outlineThickness: this.framing.outlineThickness,
     });
+    this.mmdAnimeShader.setRimLightScale(this.framing.rimLight);
     for (const mat of this.scene.materials) {
       const mmdMat = mat as unknown as { outlineWidth?: number };
       if (typeof mmdMat.outlineWidth === "number") {
@@ -6419,8 +6437,7 @@ export class Stage {
     });
 
     this.cortanaHologram.step(dt);
-    if (rig.vrmRig) {
-      rig.vrmRig.setMaterialTime(t);
+    if (rig.vrmRig || rig.kind === "mmd") {
       computeEyeHighlightParallax(
         this.eyeGaze.x,
         this.eyeGaze.y,
@@ -6429,11 +6446,20 @@ export class Stage {
         0.045,
         this.eyeHighlightParallax,
       );
-      rig.vrmRig.setEyeHighlightParallax(
-        this.eyeHighlightParallax.offsetX,
-        this.eyeHighlightParallax.offsetY,
-        this.eyeHighlightParallax.intensity,
-      );
+      if (rig.vrmRig) {
+        rig.vrmRig.setMaterialTime(t);
+        rig.vrmRig.setEyeHighlightParallax(
+          this.eyeHighlightParallax.offsetX,
+          this.eyeHighlightParallax.offsetY,
+          this.eyeHighlightParallax.intensity,
+        );
+      } else {
+        this.mmdAnimeShader.setEyeHighlightParallax(
+          this.eyeHighlightParallax.offsetX,
+          this.eyeHighlightParallax.offsetY,
+          this.eyeHighlightParallax.intensity,
+        );
+      }
     }
     this.syncPhysicsPauseState();
     const physicsPaused = this.shouldPausePhysics();
@@ -7197,6 +7223,7 @@ export class Stage {
     this.yield2DCachedPortraitDataUrl = null;
     this.yield2DSource = "none";
     this.yield2DManifestName = null;
+    this.mmdAnimeShader.dispose();
     this.cortanaHologram.dispose();
     this.detachGraphicsBackendListeners();
     this.disposeTransientProps();
