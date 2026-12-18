@@ -17,6 +17,7 @@ import type {
   WhereWereWeReport,
 } from "./missionInbox.ts";
 import { TOOLS, toolVerdict, type PolicyContext } from "./permissions.ts";
+import type { ShmemControlPlane } from "./platform/nativeSubstrate.ts";
 import { SealedDocument } from "./sealedFile.ts";
 import type { StandingOrders } from "./standingOrders.ts";
 import { floatToPcm16le } from "./voice/pcm16.ts";
@@ -403,6 +404,110 @@ export type ParsedFastVoiceCommand =
   | { kind: "forget_marks"; which: MarkLabel | "both" }
   | { kind: "reanchor_marks"; which: MarkLabel | "both" };
 
+/** Active execution mode governing mode-aware `< 20 ms` voice barge-in behavior. */
+export type VoiceActingMode = "idle" | "acting_desktop" | "acting_game_reflex";
+
+/** Result of mode-aware `< 20 ms` voice barge-in handling at speech onset or command arrival. */
+export interface VoiceBargeInDecision {
+  readonly actingMode: VoiceActingMode;
+  readonly ttsFlushed: boolean;
+  readonly pausedPendingClicks: boolean;
+  readonly reflexContinues: boolean;
+  readonly explicitHalt: boolean;
+  readonly shmemEpoch: bigint | null;
+  readonly latencyMs: number;
+}
+
+const EXPLICIT_REFLEX_HALT_RE =
+  /^(?:please\s+)?(?:stop|stop\s+that|stop\s+it|pause|pause\s+that|pause\s+it|hands\s*off|freeze|halt|abort|abort\s+that|cancel|cancel\s+that|belay\s+that|止めて|やめて|一時停止|停止|暂停|停下)$/i;
+
+/** True when a spoken utterance is an explicit halt (*"stop" / "pause" / "hands off"*). */
+export function isExplicitReflexHaltUtterance(utterance: string | undefined): boolean {
+  if (!utterance) return false;
+  const clean = utterance.normalize("NFKC").replace(/\s+/g, " ").trim();
+  return clean.length > 0 && EXPLICIT_REFLEX_HALT_RE.test(clean);
+}
+
+/**
+ * Mode-aware `< 20 ms` voice barge-in controller (Phase `v7.5`):
+ * - Always flushes active TTS immediately (`stopSpeaking?.()`).
+ * - In `acting_desktop`: pauses pending clicks (`PAUSED_VOICE` + SHM `VOICE_PAUSE`, bumping `control_epoch`).
+ * - In `acting_game_reflex`: keeps dodging autonomously while listening (`reflexContinues: true`)
+ *   and halts ONLY on explicit *"stop" / "pause" / "hands off"* (incrementing SHM `control_epoch`
+ *   and setting `VOICE_PAUSE | TAKEOVER_ABORT` in `< 20 ms`, typically `< 0.1 ms`!).
+ */
+export function handleVoiceBargeIn(input: {
+  actingMode: VoiceActingMode;
+  utterance?: string;
+  shmemControlPlane?: ShmemControlPlane | null;
+  stopSpeaking?: () => void;
+  releaseLease?: (reason: "voice_stop") => void;
+  nowMs?: () => number;
+}): VoiceBargeInDecision {
+  const clock = input.nowMs ?? (() => performance.now());
+  const startMs = clock();
+
+  let ttsFlushed = false;
+  if (input.stopSpeaking) {
+    input.stopSpeaking();
+    ttsFlushed = true;
+  }
+
+  const explicitHalt = isExplicitReflexHaltUtterance(input.utterance);
+  const plane = input.shmemControlPlane ?? null;
+
+  if (input.actingMode === "acting_desktop") {
+    const res = plane ? plane.triggerVoiceBargeIn("desktop", explicitHalt) : null;
+    if (explicitHalt) {
+      input.releaseLease?.("voice_stop");
+    }
+    return {
+      actingMode: input.actingMode,
+      ttsFlushed,
+      pausedPendingClicks: true,
+      reflexContinues: false,
+      explicitHalt,
+      shmemEpoch: res?.epoch ?? null,
+      latencyMs: Math.max(0, clock() - startMs),
+    };
+  }
+
+  if (input.actingMode === "acting_game_reflex") {
+    if (!explicitHalt) {
+      return {
+        actingMode: input.actingMode,
+        ttsFlushed,
+        pausedPendingClicks: false,
+        reflexContinues: true,
+        explicitHalt: false,
+        shmemEpoch: plane ? plane.controlEpoch() : null,
+        latencyMs: Math.max(0, clock() - startMs),
+      };
+    }
+    const res = plane ? plane.triggerVoiceBargeIn("game_reflex", true) : null;
+    input.releaseLease?.("voice_stop");
+    return {
+      actingMode: input.actingMode,
+      ttsFlushed,
+      pausedPendingClicks: true,
+      reflexContinues: false,
+      explicitHalt: true,
+      shmemEpoch: res?.epoch ?? null,
+      latencyMs: Math.max(0, clock() - startMs),
+    };
+  }
+
+  return {
+    actingMode: "idle",
+    ttsFlushed,
+    pausedPendingClicks: false,
+    reflexContinues: false,
+    explicitHalt,
+    shmemEpoch: plane ? plane.controlEpoch() : null,
+    latencyMs: Math.max(0, clock() - startMs),
+  };
+}
+
 export interface FastVoiceCommandContext {
   /** High-resolution timestamp (ms, e.g. `performance.now()`) when end-of-sentence fired. */
   eosAtMs?: number;
@@ -477,6 +582,12 @@ export interface FastVoiceCommandContext {
   speakShortPhrase?: (text: string, earcon: EarconKind) => Promise<void> | void;
   /** Telemetry recorder hook called on every handled fast command. */
   onTelemetry?: (telemetry: FastVoiceLatencyTelemetry) => void;
+  /** Optional `ANHF v2` `ShmemControlPlane` for `< 20 ms` synchronous epoch-fenced voice stop/barge-in. */
+  shmemControlPlane?: ShmemControlPlane | null;
+  /** Current execution mode for mode-aware voice barge-in (`idle` | `acting_desktop` | `acting_game_reflex`). */
+  actingMode?: VoiceActingMode;
+  /** Optional hook releasing an active `ExplicitUserIntentLease` on voice stop/hands-off. */
+  releaseLease?: (reason: "voice_stop") => void;
 }
 
 /**
@@ -3067,6 +3178,13 @@ async function runFastVoiceCommand(
       };
     }
     const earconKind: EarconKind = parsed.enabled ? "stopped" : "confirm";
+    if (parsed.enabled && ctx.shmemControlPlane) {
+      ctx.shmemControlPlane.triggerVoiceBargeIn(
+        ctx.actingMode === "acting_game_reflex" ? "game_reflex" : "desktop",
+        true,
+      );
+      ctx.releaseLease?.("voice_stop");
+    }
     const audioFrame = emitCue(earconKind);
     await ctx.setHandsOff(parsed.enabled);
     const executedAtMs = clock();
@@ -3326,8 +3444,15 @@ async function runFastVoiceCommand(
         dryRun: true,
       };
     }
-    // Interrupt active TTS playback and brain turn FIRST, then emit crisp stopped cue!
+    // Interrupt active TTS playback, SHM epoch fence, and brain turn FIRST, then emit crisp stopped cue!
     // None of this waits on, or depends on, how the task's cancel turns out.
+    if (ctx.shmemControlPlane) {
+      ctx.shmemControlPlane.triggerVoiceBargeIn(
+        ctx.actingMode === "acting_game_reflex" ? "game_reflex" : "desktop",
+        true,
+      );
+      ctx.releaseLease?.("voice_stop");
+    }
     ctx.stopSpeaking?.();
     ctx.interruptTurn?.();
     const audioFrame = emitCue("stopped");

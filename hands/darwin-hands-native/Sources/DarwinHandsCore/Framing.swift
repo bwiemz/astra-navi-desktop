@@ -8,10 +8,15 @@ import Glibc
 public enum NativeFrameConstants {
     public static let magic: [UInt8] = [0x41, 0x4E, 0x48, 0x46] // "ANHF"
     public static let protocolVersion: UInt8 = 1
+    public static let protocolVersionV2: UInt8 = 2
     public static let headerBytes: Int = 12
     public static let maxFrameBytes: Int = 4 * 1024 * 1024
     public static let pcmHeaderBytes: Int = 12
     public static let helperVersion: String = "1.0.0"
+
+    public static func isSupportedVersion(_ version: UInt8) -> Bool {
+        version == protocolVersion || version == protocolVersionV2
+    }
 
     public static let flagNone: UInt16 = 0x0000
     public static let flagEndOfStream: UInt16 = 0x0001
@@ -31,6 +36,10 @@ public enum NativeFrameType: UInt8, Sendable, Equatable {
     case event = 0x05
     case ping = 0x06
     case pong = 0x07
+    case shmemControl = 0x08
+    case actionRingCmd = 0x09
+    case captureDamageMeta = 0x0A
+    case takeoverSignal = 0x0B
     case error = 0x7F
 }
 
@@ -117,7 +126,7 @@ public func encodeNativeFrame(
     maxFrameBytes: Int = NativeFrameConstants.maxFrameBytes
 ) throws -> Data {
     let cap = min(NativeFrameConstants.maxFrameBytes, max(0, maxFrameBytes))
-    guard frame.version == NativeFrameConstants.protocolVersion else {
+    guard NativeFrameConstants.isSupportedVersion(frame.version) else {
         throw NativeFramingError.unsupportedVersion(frame.version)
     }
     guard frame.payload.count <= cap else {
@@ -154,7 +163,7 @@ public func decodeSingleNativeFrame(
         throw NativeFramingError.badMagic
     }
     let version = bytes[4]
-    guard version == NativeFrameConstants.protocolVersion else {
+    guard NativeFrameConstants.isSupportedVersion(version) else {
         throw NativeFramingError.unsupportedVersion(version)
     }
     guard let frameType = NativeFrameType(rawValue: bytes[5]) else {
@@ -329,7 +338,7 @@ public func readNativeFrameFromFd(
         return .failure(.badMagic)
     }
     let version = bytes[4]
-    guard version == NativeFrameConstants.protocolVersion else {
+    guard NativeFrameConstants.isSupportedVersion(version) else {
         return .failure(.unsupportedVersion(version))
     }
     guard let frameType = NativeFrameType(rawValue: bytes[5]) else {

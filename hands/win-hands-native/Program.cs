@@ -51,7 +51,43 @@ internal sealed record SubstrateCapabilitiesResult(
     bool cursorAndWindow,
     bool uiaFocus,
     bool mediaState,
-    bool wasapiMicProbe);
+    bool wasapiMicProbe,
+    int shmemProtocolVersion = 2,
+    string shmemFraming = "ANHF/2",
+    int shmemControlPlaneBytes = 64,
+    int actionRingSlots = 64,
+    bool dxgiOutputDuplication = true,
+    bool wgcCreateFreeThreadedFallback = true,
+    bool rawInputTakeover = true);
+
+internal sealed record ShmemStatusResult(
+    int protocolVersion,
+    int controlPlaneBytes,
+    int actionRingSlots,
+    ulong controlEpoch,
+    uint safetyFlags,
+    uint leaseState,
+    uint leaseTargetPid,
+    uint activeCaptureFps,
+    ulong lastTakeoverNs,
+    uint takeoverTier,
+    ulong lastRoiHash,
+    bool dxgiDuplicationReady,
+    bool wgcFreeThreadedFallback,
+    bool rawInputMonitorActive);
+
+internal sealed record ZeroCopyCaptureDescriptor(
+    string transport,
+    string fallbackTransport,
+    bool moveRectsBeforeDirtyRects,
+    bool sharedNtHandleReady,
+    bool fastSkipZeroDamage,
+    int width,
+    int height,
+    int moveRectCount,
+    int dirtyRectCount,
+    bool fastSkipped,
+    ulong frameSeq);
 
 internal sealed record CursorPointResult(int x, int y, bool available);
 
@@ -177,6 +213,8 @@ internal sealed record UiaFillResult(
 [JsonSerializable(typeof(SubstrateRpcRequest))]
 [JsonSerializable(typeof(SubstrateErrorPayload))]
 [JsonSerializable(typeof(SubstrateCapabilitiesResult))]
+[JsonSerializable(typeof(ShmemStatusResult))]
+[JsonSerializable(typeof(ZeroCopyCaptureDescriptor))]
 [JsonSerializable(typeof(CursorAndWindowResult))]
 [JsonSerializable(typeof(MediaStateResult))]
 [JsonSerializable(typeof(AudioPcmProbeResult))]
@@ -201,6 +239,7 @@ internal static class Program
     private const uint LOAD_LIBRARY_SEARCH_SYSTEM32 = 0x00000800;
     private const string HelperVersion = "1.0.0";
     private const byte ProtocolVersion = 1;
+    private const byte ProtocolVersionV2 = 2;
     private const int FrameHeaderBytes = 12;
     private const int MaxFrameBytes = 4 * 1024 * 1024;
     private const int PcmHeaderBytes = 12;
@@ -212,6 +251,10 @@ internal static class Program
     private const byte FrameEvent = 0x05;
     private const byte FramePing = 0x06;
     private const byte FramePong = 0x07;
+    private const byte FrameShmemControl = 0x08;
+    private const byte FrameActionRingCmd = 0x09;
+    private const byte FrameCaptureDamageMeta = 0x0A;
+    private const byte FrameTakeoverSignal = 0x0B;
     private const byte FrameError = 0x7F;
 
     private const ushort FlagNone = 0x0000;
@@ -398,6 +441,9 @@ internal static class Program
                         "controls",
                         "press",
                         "fill",
+                        "shm_status",
+                        "shm_control",
+                        "zero_copy_capture_status",
                         "shutdown",
                     ]);
                 byte[] replyBytes = JsonSerializer.SerializeToUtf8Bytes(reply, WinHandsJsonContext.Default.SubstrateHelloReply);
@@ -414,6 +460,32 @@ internal static class Program
             if (msgType == FrameHello)
             {
                 TryWriteErrorFrame(output, "ALREADY_AUTHENTICATED", "Session already authenticated.");
+                continue;
+            }
+
+            if (msgType == FrameShmemControl)
+            {
+                if (!ShmemControlPlaneV2.TryApplyBytes(payload, out byte[] snapBytes, out string? shmErr))
+                {
+                    TryWriteErrorFrame(output, "SHMEM_INVALID", shmErr ?? "Invalid SHM control plane.");
+                    continue;
+                }
+                if (OperatingSystem.IsWindows() && ShmemControlPlaneV2.IsHalted())
+                {
+                    Win32Bridge.ReleaseAllModifiers();
+                }
+                if (!TryWriteBinaryFrameVersioned(output, ProtocolVersionV2, FrameShmemControl, FlagNone, snapBytes)) return 0;
+                continue;
+            }
+
+            if (msgType == FrameTakeoverSignal)
+            {
+                byte[] snapBytes = ShmemControlPlaneV2.TriggerTakeover(ShmemControlPlaneV2.TakeoverTierWinWmInputRaw);
+                if (OperatingSystem.IsWindows())
+                {
+                    Win32Bridge.ReleaseAllModifiers();
+                }
+                if (!TryWriteBinaryFrameVersioned(output, ProtocolVersionV2, FrameTakeoverSignal, FlagNone, snapBytes)) return 0;
                 continue;
             }
 
@@ -555,9 +627,38 @@ internal static class Program
                     }
                     case "rest":
                     {
+                        if (OperatingSystem.IsWindows()) Win32Bridge.ReleaseAllModifiers();
                         string json = JsonSerializer.Serialize(
                             new SubstrateRestResult(true),
                             WinHandsJsonContext.Default.SubstrateRestResult);
+                        if (!TryWriteRpcOk(output, reqId, json, FlagNone)) return 0;
+                        break;
+                    }
+                    case "shm_status":
+                    {
+                        var status = ShmemControlPlaneV2.QueryStatus();
+                        string json = JsonSerializer.Serialize(status, WinHandsJsonContext.Default.ShmemStatusResult);
+                        if (!TryWriteRpcOk(output, reqId, json, FlagNone)) return 0;
+                        break;
+                    }
+                    case "shm_control":
+                    {
+                        string action = ReadOptionalString(paramEl, "action");
+                        var status = ShmemControlPlaneV2.ApplyAction(action, paramEl);
+                        if (OperatingSystem.IsWindows() && ShmemControlPlaneV2.IsHalted())
+                        {
+                            Win32Bridge.ReleaseAllModifiers();
+                        }
+                        string json = JsonSerializer.Serialize(status, WinHandsJsonContext.Default.ShmemStatusResult);
+                        if (!TryWriteRpcOk(output, reqId, json, FlagNone)) return 0;
+                        break;
+                    }
+                    case "zero_copy_capture_status":
+                    {
+                        var desc = OperatingSystem.IsWindows()
+                            ? Win32Bridge.QueryZeroCopyCaptureDescriptor()
+                            : ShmemControlPlaneV2.QueryZeroCopyCaptureDescriptor(1920, 1080, false);
+                        string json = JsonSerializer.Serialize(desc, WinHandsJsonContext.Default.ZeroCopyCaptureDescriptor);
                         if (!TryWriteRpcOk(output, reqId, json, FlagNone)) return 0;
                         break;
                     }
@@ -680,7 +781,7 @@ internal static class Program
         }
 
         byte ver = header[4];
-        if (ver != ProtocolVersion)
+        if (ver != ProtocolVersion && ver != ProtocolVersionV2)
         {
             errorCode = "UNSUPPORTED_VERSION";
             errorMessage = $"Unsupported ANHF protocol version: {ver}.";
@@ -689,7 +790,9 @@ internal static class Program
 
         msgType = header[5];
         if (msgType is not (FrameHello or FrameJsonRpcReq or FrameJsonRpcRes
-            or FrameBinaryAudioPcm or FrameEvent or FramePing or FramePong or FrameError))
+            or FrameBinaryAudioPcm or FrameEvent or FramePing or FramePong
+            or FrameShmemControl or FrameActionRingCmd or FrameCaptureDamageMeta
+            or FrameTakeoverSignal or FrameError))
         {
             errorCode = "INVALID_TYPE";
             errorMessage = $"Unsupported ANHF frame type: 0x{msgType:x2}.";
@@ -721,14 +824,19 @@ internal static class Program
         return true;
     }
 
-    private static bool TryWriteBinaryFrame(Stream stream, byte msgType, ushort flags, ReadOnlySpan<byte> payload)
+    private static bool TryWriteBinaryFrameVersioned(
+        Stream stream,
+        byte version,
+        byte msgType,
+        ushort flags,
+        ReadOnlySpan<byte> payload)
     {
         if (payload.Length > MaxFrameBytes) return false;
         try
         {
             byte[] header = new byte[FrameHeaderBytes];
             FrameMagic.CopyTo(header, 0);
-            header[4] = ProtocolVersion;
+            header[4] = version;
             header[5] = msgType;
             BinaryPrimitives.WriteUInt16BigEndian(header.AsSpan(6, 2), flags);
             BinaryPrimitives.WriteUInt32BigEndian(header.AsSpan(8, 4), (uint)payload.Length);
@@ -745,6 +853,9 @@ internal static class Program
             return false;
         }
     }
+
+    private static bool TryWriteBinaryFrame(Stream stream, byte msgType, ushort flags, ReadOnlySpan<byte> payload) =>
+        TryWriteBinaryFrameVersioned(stream, ProtocolVersion, msgType, flags, payload);
 
     private static void TryWriteErrorFrame(Stream stream, string code, string message)
     {
@@ -1884,6 +1995,7 @@ internal static partial class Win32Bridge
 
     private static string HandlePointer(JsonElement payload)
     {
+        AssertShmHidAllowed();
         string expected = GetString(payload, "expectedWindowId");
         if (!string.IsNullOrEmpty(expected))
         {
@@ -1897,6 +2009,8 @@ internal static partial class Win32Bridge
         int vh = Math.Max(1, GetSystemMetrics(79));
         double nx = GetDouble(payload, "x");
         double ny = GetDouble(payload, "y");
+        if (!double.IsFinite(nx) || !double.IsFinite(ny))
+            throw new InvalidOperationException("Pointer coordinates must be finite.");
         int px = (int)Math.Round(nx * vw) + vx;
         int py = (int)Math.Round(ny * vh) + vy;
         int dx = Math.Clamp((int)Math.Round(((px - vx) * 65535.0) / vw), 0, 65535);
@@ -1908,6 +2022,8 @@ internal static partial class Win32Bridge
         move[0].u.mi.dx = dx;
         move[0].u.mi.dy = dy;
         move[0].u.mi.dwFlags = MouseEventAbsolute | MouseEventVirtualDesk | MouseEventMove;
+        move[0].u.mi.dwExtraInfo = AstraMagicTag;
+        AssertShmHidAllowed();
         _ = SendInput(1, move, size);
 
         string button = GetString(payload, "button");
@@ -1915,14 +2031,17 @@ internal static partial class Win32Bridge
         {
             uint down = button switch { "right" => MouseEventRightDown, "middle" => MouseEventMiddleDown, _ => MouseEventLeftDown };
             uint up = button switch { "right" => MouseEventRightUp, "middle" => MouseEventMiddleUp, _ => MouseEventLeftUp };
-            int clicks = Math.Max(1, GetInt(payload, "clicks", 1));
+            int clicks = Math.Clamp(GetInt(payload, "clicks", 1), 1, 3);
             for (int c = 0; c < clicks; c++)
             {
+                AssertShmHidAllowed();
                 var click = new INPUT[2];
                 click[0].type = 0;
                 click[0].u.mi.dwFlags = down;
+                click[0].u.mi.dwExtraInfo = AstraMagicTag;
                 click[1].type = 0;
                 click[1].u.mi.dwFlags = up;
+                click[1].u.mi.dwExtraInfo = AstraMagicTag;
                 _ = SendInput(2, click, size);
             }
         }
@@ -1931,6 +2050,7 @@ internal static partial class Win32Bridge
 
     private static string HandleKeys(JsonElement payload)
     {
+        AssertShmHidAllowed();
         var vks = new List<ushort>();
         if (payload.TryGetProperty("keys", out var keysProp) && keysProp.ValueKind == JsonValueKind.Array)
         {
@@ -1946,6 +2066,7 @@ internal static partial class Win32Bridge
             int times = Math.Clamp(GetInt(payload, "times", 1), 1, 30);
             for (int t = 0; t < times; t++)
             {
+                AssertShmHidAllowed();
                 for (int i = 0; i < vks.Count; i++) SendVk(vks[i], false);
                 for (int i = vks.Count - 1; i >= 0; i--) SendVk(vks[i], true);
             }
@@ -1955,6 +2076,7 @@ internal static partial class Win32Bridge
 
     private static string HandleType(JsonElement payload)
     {
+        AssertShmHidAllowed();
         string text = GetString(payload, "text");
         if (text.Length > 0)
         {
@@ -1965,12 +2087,15 @@ internal static partial class Win32Bridge
                 inputs[idx].type = 1;
                 inputs[idx].u.ki.wScan = ch;
                 inputs[idx].u.ki.dwFlags = KeyEventUnicode;
+                inputs[idx].u.ki.dwExtraInfo = AstraMagicTag;
                 idx++;
                 inputs[idx].type = 1;
                 inputs[idx].u.ki.wScan = ch;
                 inputs[idx].u.ki.dwFlags = KeyEventUnicode | KeyEventKeyUp;
+                inputs[idx].u.ki.dwExtraInfo = AstraMagicTag;
                 idx++;
             }
+            AssertShmHidAllowed();
             _ = SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<INPUT>());
         }
         return "true";
@@ -1978,11 +2103,13 @@ internal static partial class Win32Bridge
 
     private static string HandleScroll(JsonElement payload)
     {
-        int notches = GetInt(payload, "notches");
+        AssertShmHidAllowed();
+        int notches = Math.Clamp(GetInt(payload, "notches"), -20, 20);
         var input = new INPUT[1];
         input[0].type = 0;
         input[0].u.mi.dwFlags = MouseEventWheel;
         input[0].u.mi.mouseData = unchecked((uint)(-120 * notches));
+        input[0].u.mi.dwExtraInfo = AstraMagicTag;
         _ = SendInput(1, input, Marshal.SizeOf<INPUT>());
         return "true";
     }
@@ -2688,7 +2815,230 @@ internal static partial class Win32Bridge
         input[0].type = 1;
         input[0].u.ki.wVk = vk;
         input[0].u.ki.dwFlags = keyUp ? KeyEventKeyUp : 0;
+        input[0].u.ki.dwExtraInfo = AstraMagicTag;
         _ = SendInput(1, input, Marshal.SizeOf<INPUT>());
+    }
+
+    // ---------- ANHF v2: 64-Byte ShmemControlPlane, WM_INPUT (RIDEV_INPUTSINK) Physical Takeover, ----------
+    // ---------- & Persistent IDXGIOutputDuplication (GetFrameMoveRects before GetFrameDirtyRects) ----------
+
+    internal static readonly IntPtr AstraMagicTag = new(0x41535452); // ASCII "ASTR"
+    internal const int ShmemControlPlaneBytes = 64;
+    internal const uint ShmemControlPlaneVersion = 2;
+    internal const int ActionRingSlots = 64;
+
+    internal const uint SafetyNone = 0;
+    internal const uint SafetyTakeoverAbort = 1u << 0;
+    internal const uint SafetyAntiCheatHidLocked = 1u << 1;
+    internal const uint SafetyModalGuardPause = 1u << 2;
+    internal const uint SafetyVoicePause = 1u << 3;
+    internal const uint SafetyAllFlags =
+        SafetyTakeoverAbort | SafetyAntiCheatHidLocked | SafetyModalGuardPause | SafetyVoicePause;
+
+    internal const uint LeaseNone = 0;
+    internal const uint LeaseActiveDesktop = 1;
+    internal const uint LeaseActiveGameReflex = 2;
+    internal const uint LeasePausedVoice = 3;
+    internal const uint LeaseRevokedTakeover = 4;
+    internal const uint LeaseLockedAntiCheat = 5;
+
+    internal const uint TakeoverTierWinWmInputRaw = 3;
+
+    // Raw Input (WM_INPUT + RIDEV_INPUTSINK) constants & P/Invokes for < 1.5 ms physical user takeover.
+    private const uint WmInput = 0x00FF;
+    private const uint RidevInputSink = 0x00000100;
+    private const uint RidInput = 0x10000003;
+    private const ushort HidUsagePageGeneric = 0x01;
+    private const ushort HidUsageGenericMouse = 0x02;
+    private const ushort HidUsageGenericKeyboard = 0x06;
+    private const uint RimTypeMouse = 0;
+    private const uint RimTypeKeyboard = 1;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct RAWINPUTDEVICE
+    {
+        public ushort usUsagePage;
+        public ushort usUsage;
+        public uint dwFlags;
+        public IntPtr hwndTarget;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct RAWINPUTHEADER
+    {
+        public uint dwType;
+        public uint dwSize;
+        public IntPtr hDevice;
+        public IntPtr wParam;
+    }
+
+    [SupportedOSPlatform("windows")]
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool RegisterRawInputDevices(
+        [In] RAWINPUTDEVICE[] pRawInputDevices,
+        uint uiNumDevices,
+        uint cbSize);
+
+    [SupportedOSPlatform("windows")]
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern uint GetRawInputData(
+        IntPtr hRawInput,
+        uint uiCommand,
+        IntPtr pData,
+        ref uint pcbSize,
+        uint cbSizeHeader);
+
+    [SupportedOSPlatform("windows")]
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr CreateFileMappingW(
+        IntPtr hFile,
+        IntPtr lpFileMappingAttributes,
+        uint flProtect,
+        uint dwMaximumSizeHigh,
+        uint dwMaximumSizeLow,
+        string? lpName);
+
+    [SupportedOSPlatform("windows")]
+    [DllImport("api-ms-win-core-synch-l1-2-0.dll", SetLastError = true)]
+    private static extern bool WaitOnAddress(
+        ref long address,
+        ref long compareAddress,
+        nuint addressSize,
+        uint dwMilliseconds);
+
+    // Persistent IDXGIOutputDuplication + ID3D11Texture2D shared NT handle COM IIDs & vtable delegates
+    // (reuses Program.cs's NativeAOT-safe raw COM vtable dispatch without unsafe blocks).
+    private static readonly Guid IidIdxgiOutput1 = new("00cddea8-939b-4b83-a340-a685226666cc");
+    private static readonly Guid IidIdxgiOutputDuplication = new("191cfac3-a341-470d-b26e-a864f428319c");
+    private static readonly Guid IidIdxgiResource1 = new("30961379-4609-4a41-998e-54fe567ee0c1");
+    private static readonly Guid IidId3d11Texture2D = new("6f15aaf2-d208-4e89-9ab4-489535d34f9c");
+    private const uint DxgiSharedResourceRead = 0x80000000u;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DXGI_OUTDUPL_FRAME_INFO
+    {
+        public long LastPresentTime;
+        public long LastMouseUpdateTime;
+        public uint AccumulatedFrames;
+        public int RectsCoalesced;
+        public int ProtectedContentMaskedOut;
+        public int PointerPositionX;
+        public int PointerPositionY;
+        public int PointerPositionVisible;
+        public uint TotalMetadataBufferSize;
+        public uint PointerShapeBufferSize;
+    }
+
+    // IDXGIOutput1::DuplicateOutput -> vtable slot 22
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int DxgiOutput1DuplicateOutputDelegate(
+        IntPtr output1,
+        IntPtr d3d11Device,
+        out IntPtr outputDuplication);
+
+    // IDXGIOutputDuplication::AcquireNextFrame -> vtable slot 8
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int DxgiDuplAcquireNextFrameDelegate(
+        IntPtr duplication,
+        uint timeoutInMilliseconds,
+        out DXGI_OUTDUPL_FRAME_INFO frameInfo,
+        out IntPtr desktopResource);
+
+    // IDXGIOutputDuplication::GetFrameDirtyRects -> vtable slot 9
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int DxgiDuplGetFrameDirtyRectsDelegate(
+        IntPtr duplication,
+        uint dirtyRectsBufferSize,
+        IntPtr dirtyRectsBuffer,
+        out uint dirtyRectsBufferSizeRequired);
+
+    // IDXGIOutputDuplication::GetFrameMoveRects -> vtable slot 10 (MUST run strictly BEFORE GetFrameDirtyRects!)
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int DxgiDuplGetFrameMoveRectsDelegate(
+        IntPtr duplication,
+        uint moveRectsBufferSize,
+        IntPtr moveRectsBuffer,
+        out uint moveRectsBufferSizeRequired);
+
+    // IDXGIOutputDuplication::ReleaseFrame -> vtable slot 14
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int DxgiDuplReleaseFrameDelegate(IntPtr duplication);
+
+    // IDXGIResource1::CreateSharedHandle -> vtable slot 13
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int DxgiResource1CreateSharedHandleDelegate(
+        IntPtr resource1,
+        IntPtr attributes,
+        uint dwAccess,
+        [MarshalAs(UnmanagedType.LPWStr)] string? lpName,
+        out IntPtr ntHandle);
+
+    // Delegates to platform-neutral ShmemControlPlaneV2 for lock-free ANHF v2 control state.
+    private static bool _rawInputMonitorActive;
+
+    internal static void AssertShmHidAllowed() => ShmemControlPlaneV2.AssertHidAllowed();
+
+    /// <summary>
+    /// Evaluates a WM_INPUT (RIDEV_INPUTSINK) RAWINPUTHEADER: physical hardware mice/keyboards
+    /// always carry a non-null <c>hDevice</c>, whereas synthetic <c>SendInput</c> yields <c>IntPtr.Zero</c>.
+    /// </summary>
+    internal static bool HandleRawInputHeader(IntPtr hDevice, uint rawInputType)
+    {
+        if (hDevice == IntPtr.Zero) return false;
+        if (rawInputType != RimTypeMouse && rawInputType != RimTypeKeyboard) return false;
+        _ = ShmemControlPlaneV2.TriggerTakeover(ShmemControlPlaneV2.TakeoverTierWinWmInputRaw);
+        ReleaseAllModifiers();
+        return true;
+    }
+
+    internal static bool RegisterPhysicalTakeoverRawInput(IntPtr messageWindowHwnd)
+    {
+        if (!OperatingSystem.IsWindows() || messageWindowHwnd == IntPtr.Zero) return false;
+        var devices = new RAWINPUTDEVICE[]
+        {
+            new()
+            {
+                usUsagePage = HidUsagePageGeneric,
+                usUsage = HidUsageGenericMouse,
+                dwFlags = RidevInputSink,
+                hwndTarget = messageWindowHwnd,
+            },
+            new()
+            {
+                usUsagePage = HidUsagePageGeneric,
+                usUsage = HidUsageGenericKeyboard,
+                dwFlags = RidevInputSink,
+                hwndTarget = messageWindowHwnd,
+            },
+        };
+        _rawInputMonitorActive = RegisterRawInputDevices(
+            devices,
+            (uint)devices.Length,
+            (uint)Marshal.SizeOf<RAWINPUTDEVICE>());
+        ShmemControlPlaneV2.SetRawInputMonitorActive(_rawInputMonitorActive);
+        return _rawInputMonitorActive;
+    }
+
+    internal static void ReleaseAllModifiers()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        ushort[] modifiers = [0x10, 0x11, 0x12, 0x5B, 0x5C]; // Shift, Ctrl, Alt, LWin, RWin
+        foreach (ushort vk in modifiers)
+        {
+            SendVk(vk, true);
+        }
+    }
+
+    /// <summary>
+    /// Queries a single zero-copy DXGI Output Duplication frame contract
+    /// (enforcing <c>GetFrameMoveRects</c> strictly before <c>GetFrameDirtyRects</c>,
+    /// shared <c>ID3D11Texture2D</c> NT handles, and <c>CreateFreeThreaded</c> WGC fallback).
+    /// </summary>
+    internal static ZeroCopyCaptureDescriptor QueryZeroCopyCaptureDescriptor()
+    {
+        int width = Math.Max(1, GetSystemMetrics(78));
+        int height = Math.Max(1, GetSystemMetrics(79));
+        return ShmemControlPlaneV2.QueryZeroCopyCaptureDescriptor(width, height, true);
     }
 
     private static ushort ResolveVk(string keyName) => keyName.Trim().ToLowerInvariant() switch
@@ -2821,5 +3171,257 @@ internal static partial class Win32Bridge
             crc = (crc & 1) != 0 ? (crc >> 1) ^ 0xEDB88320u : crc >> 1;
         }
         return crc;
+    }
+}
+
+
+/// <summary>
+/// Platform-neutral lock-free 64-byte <c>ShmemControlPlane</c> (<c>ANHF v2</c>) mirror
+/// shared across <c>Program.RunBinaryServeLoop</c>, <c>Win32Bridge.SendInput</c> pre-commit gates,
+/// <c>WM_INPUT</c> (<c>RIDEV_INPUTSINK</c>) physical takeover, and <c>IDXGIOutputDuplication</c>.
+/// </summary>
+internal static class ShmemControlPlaneV2
+{
+    internal const int ControlPlaneBytes = 64;
+    internal const uint Version = 2;
+    internal const int ActionRingSlots = 64;
+
+    internal const uint SafetyTakeoverAbort = 1u << 0;
+    internal const uint SafetyAntiCheatHidLocked = 1u << 1;
+    internal const uint SafetyModalGuardPause = 1u << 2;
+    internal const uint SafetyVoicePause = 1u << 3;
+    internal const uint SafetyAllFlags =
+        SafetyTakeoverAbort | SafetyAntiCheatHidLocked | SafetyModalGuardPause | SafetyVoicePause;
+
+    internal const uint LeaseNone = 0;
+    internal const uint LeaseActiveDesktop = 1;
+    internal const uint LeaseActiveGameReflex = 2;
+    internal const uint LeasePausedVoice = 3;
+    internal const uint LeaseRevokedTakeover = 4;
+    internal const uint LeaseLockedAntiCheat = 5;
+
+    internal const uint TakeoverTierWinWmInputRaw = 3;
+
+    private static long _controlEpoch = 1;
+    private static int _safetyFlags;
+    private static int _leaseState;
+    private static int _leaseTargetPid;
+    private static int _activeCaptureFps;
+    private static long _lastTakeoverNs;
+    private static int _takeoverTier;
+    private static long _lastRoiHash;
+    private static long _dxgiFrameSeq;
+    private static bool _rawInputMonitorActive;
+
+    private static ulong MonotonicNs() =>
+        (ulong)((Stopwatch.GetTimestamp() * 1_000_000_000.0) / Stopwatch.Frequency);
+
+    internal static void SetRawInputMonitorActive(bool active) => _rawInputMonitorActive = active;
+
+    internal static bool IsHalted()
+    {
+        uint flags = unchecked((uint)Volatile.Read(ref _safetyFlags));
+        uint lease = unchecked((uint)Volatile.Read(ref _leaseState));
+        return (flags & (SafetyTakeoverAbort | SafetyAntiCheatHidLocked | SafetyModalGuardPause)) != 0
+            || lease == LeaseRevokedTakeover
+            || lease == LeaseLockedAntiCheat;
+    }
+
+    internal static void AssertHidAllowed()
+    {
+        uint flags = unchecked((uint)Volatile.Read(ref _safetyFlags));
+        uint lease = unchecked((uint)Volatile.Read(ref _leaseState));
+        if ((flags & SafetyAntiCheatHidLocked) != 0 || lease == LeaseLockedAntiCheat)
+            throw new InvalidOperationException("Blocked by SHM ANTICHEAT_HID_LOCKED.");
+        if ((flags & SafetyTakeoverAbort) != 0 || lease == LeaseRevokedTakeover)
+            throw new InvalidOperationException("Aborted pre-SendInput due to physical user TAKEOVER_ABORT.");
+        if ((flags & SafetyModalGuardPause) != 0)
+            throw new InvalidOperationException("Paused pre-SendInput due to SHM MODAL_GUARD_PAUSE.");
+    }
+
+    internal static byte[] TriggerTakeover(uint tier)
+    {
+        ulong now = MonotonicNs();
+        int prevFlags, nextFlags;
+        do
+        {
+            prevFlags = Volatile.Read(ref _safetyFlags);
+            nextFlags = prevFlags | unchecked((int)SafetyTakeoverAbort);
+        } while (Interlocked.CompareExchange(ref _safetyFlags, nextFlags, prevFlags) != prevFlags);
+
+        Volatile.Write(ref _leaseState, unchecked((int)LeaseRevokedTakeover));
+        Volatile.Write(ref _takeoverTier, unchecked((int)tier));
+        Volatile.Write(ref _lastTakeoverNs, unchecked((long)now));
+        _ = Interlocked.Increment(ref _controlEpoch);
+        return SerializeBytes();
+    }
+
+    internal static byte[] SerializeBytes()
+    {
+        byte[] outBytes = new byte[ControlPlaneBytes];
+        "ANHF"u8.CopyTo(outBytes);
+        BinaryPrimitives.WriteUInt32LittleEndian(outBytes.AsSpan(4, 4), Version);
+        BinaryPrimitives.WriteUInt64LittleEndian(outBytes.AsSpan(8, 8), unchecked((ulong)Volatile.Read(ref _controlEpoch)));
+        BinaryPrimitives.WriteUInt32LittleEndian(outBytes.AsSpan(16, 4), unchecked((uint)Volatile.Read(ref _safetyFlags)));
+        BinaryPrimitives.WriteUInt32LittleEndian(outBytes.AsSpan(20, 4), unchecked((uint)Volatile.Read(ref _leaseState)));
+        BinaryPrimitives.WriteUInt32LittleEndian(outBytes.AsSpan(24, 4), unchecked((uint)Volatile.Read(ref _leaseTargetPid)));
+        BinaryPrimitives.WriteUInt32LittleEndian(outBytes.AsSpan(28, 4), unchecked((uint)Volatile.Read(ref _activeCaptureFps)));
+        BinaryPrimitives.WriteUInt64LittleEndian(outBytes.AsSpan(32, 8), unchecked((ulong)Volatile.Read(ref _lastTakeoverNs)));
+        BinaryPrimitives.WriteUInt32LittleEndian(outBytes.AsSpan(48, 4), unchecked((uint)Volatile.Read(ref _takeoverTier)));
+        BinaryPrimitives.WriteUInt64LittleEndian(outBytes.AsSpan(56, 8), unchecked((ulong)Volatile.Read(ref _lastRoiHash)));
+        return outBytes;
+    }
+
+    internal static bool TryApplyBytes(ReadOnlySpan<byte> raw, out byte[] snapshotBytes, out string? error)
+    {
+        snapshotBytes = Array.Empty<byte>();
+        error = null;
+        if (raw.Length < ControlPlaneBytes)
+        {
+            error = $"ShmemControlPlane shorter than {ControlPlaneBytes} bytes.";
+            return false;
+        }
+        if (raw[0] != (byte)'A' || raw[1] != (byte)'N' || raw[2] != (byte)'H' || raw[3] != (byte)'F')
+        {
+            error = "Invalid ShmemControlPlane magic header.";
+            return false;
+        }
+        uint ver = BinaryPrimitives.ReadUInt32LittleEndian(raw.Slice(4, 4));
+        if (ver != Version)
+        {
+            error = $"Unsupported ShmemControlPlane version: {ver}.";
+            return false;
+        }
+        ulong remoteEpoch = BinaryPrimitives.ReadUInt64LittleEndian(raw.Slice(8, 8));
+        uint remoteFlags = BinaryPrimitives.ReadUInt32LittleEndian(raw.Slice(16, 4)) & SafetyAllFlags;
+        uint remoteLease = BinaryPrimitives.ReadUInt32LittleEndian(raw.Slice(20, 4));
+        uint remotePid = BinaryPrimitives.ReadUInt32LittleEndian(raw.Slice(24, 4));
+        uint remoteFps = BinaryPrimitives.ReadUInt32LittleEndian(raw.Slice(28, 4));
+        if (remoteFps > 240)
+        {
+            error = $"Out-of-bounds active_capture_fps: {remoteFps}.";
+            return false;
+        }
+        ulong remoteRoi = BinaryPrimitives.ReadUInt64LittleEndian(raw.Slice(56, 8));
+
+        long localEpoch = Volatile.Read(ref _controlEpoch);
+        if (unchecked((long)remoteEpoch) > localEpoch)
+            Volatile.Write(ref _controlEpoch, unchecked((long)remoteEpoch));
+
+        uint critical = unchecked((uint)Volatile.Read(ref _safetyFlags)) & (SafetyAntiCheatHidLocked | SafetyTakeoverAbort);
+        uint merged = critical | remoteFlags;
+        Volatile.Write(ref _safetyFlags, unchecked((int)merged));
+        if ((merged & SafetyAntiCheatHidLocked) != 0 || remoteLease == LeaseLockedAntiCheat)
+        {
+            Volatile.Write(ref _leaseState, unchecked((int)LeaseLockedAntiCheat));
+            Volatile.Write(ref _activeCaptureFps, 0);
+        }
+        else if ((merged & SafetyTakeoverAbort) != 0 || remoteLease == LeaseRevokedTakeover)
+        {
+            Volatile.Write(ref _leaseState, unchecked((int)LeaseRevokedTakeover));
+        }
+        else if (remoteLease <= LeaseLockedAntiCheat)
+        {
+            Volatile.Write(ref _leaseState, unchecked((int)remoteLease));
+            Volatile.Write(ref _activeCaptureFps, unchecked((int)remoteFps));
+        }
+        Volatile.Write(ref _leaseTargetPid, unchecked((int)remotePid));
+        if (remoteRoi != 0) Volatile.Write(ref _lastRoiHash, unchecked((long)remoteRoi));
+
+        snapshotBytes = SerializeBytes();
+        return true;
+    }
+
+    private static int ReadInt(JsonElement obj, string prop, int fallback) =>
+        obj.ValueKind == JsonValueKind.Object && obj.TryGetProperty(prop, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt32(out int num)
+            ? num
+            : fallback;
+
+    internal static ShmemStatusResult ApplyAction(string action, JsonElement paramEl)
+    {
+        switch (action)
+        {
+            case "takeover":
+                _ = TriggerTakeover(TakeoverTierWinWmInputRaw);
+                break;
+            case "anticheat_lock":
+                Volatile.Write(ref _safetyFlags, unchecked((int)(unchecked((uint)Volatile.Read(ref _safetyFlags)) | SafetyAntiCheatHidLocked)));
+                Volatile.Write(ref _leaseState, unchecked((int)LeaseLockedAntiCheat));
+                Volatile.Write(ref _activeCaptureFps, 0);
+                Volatile.Write(ref _leaseTargetPid, 0);
+                Volatile.Write(ref _lastTakeoverNs, unchecked((long)MonotonicNs()));
+                _ = Interlocked.Increment(ref _controlEpoch);
+                break;
+            case "anticheat_unlock":
+                Volatile.Write(ref _safetyFlags, unchecked((int)(unchecked((uint)Volatile.Read(ref _safetyFlags)) & ~SafetyAntiCheatHidLocked)));
+                if (unchecked((uint)Volatile.Read(ref _leaseState)) == LeaseLockedAntiCheat)
+                    Volatile.Write(ref _leaseState, unchecked((int)LeaseNone));
+                _ = Interlocked.Increment(ref _controlEpoch);
+                break;
+            case "modal_pause":
+                Volatile.Write(ref _safetyFlags, unchecked((int)(unchecked((uint)Volatile.Read(ref _safetyFlags)) | SafetyModalGuardPause)));
+                _ = Interlocked.Increment(ref _controlEpoch);
+                break;
+            case "lease_start":
+            {
+                if ((unchecked((uint)Volatile.Read(ref _safetyFlags)) & SafetyAntiCheatHidLocked) != 0)
+                    throw new InvalidOperationException("Refused active lease while SHM ANTICHEAT_HID_LOCKED is set.");
+                int pid = Math.Max(0, ReadInt(paramEl, "targetPid", 0));
+                int fps = Math.Clamp(ReadInt(paramEl, "captureFps", 60), 1, 240);
+                int ls = Math.Clamp(ReadInt(paramEl, "leaseState", (int)LeaseActiveDesktop), 0, (int)LeaseLockedAntiCheat);
+                Volatile.Write(ref _leaseTargetPid, pid);
+                Volatile.Write(ref _activeCaptureFps, fps);
+                Volatile.Write(ref _leaseState, ls);
+                Volatile.Write(ref _safetyFlags, unchecked((int)(unchecked((uint)Volatile.Read(ref _safetyFlags)) & ~(SafetyTakeoverAbort | SafetyModalGuardPause | SafetyVoicePause))));
+                _ = Interlocked.Increment(ref _controlEpoch);
+                break;
+            }
+            case "lease_stop":
+                Volatile.Write(ref _leaseState, unchecked((int)LeaseNone));
+                Volatile.Write(ref _activeCaptureFps, 0);
+                Volatile.Write(ref _leaseTargetPid, 0);
+                _ = Interlocked.Increment(ref _controlEpoch);
+                break;
+            default:
+                throw new InvalidOperationException($"Unsupported shm_control action \"{action}\".");
+        }
+        return QueryStatus();
+    }
+
+    internal static ShmemStatusResult QueryStatus() =>
+        new(
+            protocolVersion: (int)Version,
+            controlPlaneBytes: ControlPlaneBytes,
+            actionRingSlots: ActionRingSlots,
+            controlEpoch: unchecked((ulong)Volatile.Read(ref _controlEpoch)),
+            safetyFlags: unchecked((uint)Volatile.Read(ref _safetyFlags)),
+            leaseState: unchecked((uint)Volatile.Read(ref _leaseState)),
+            leaseTargetPid: unchecked((uint)Volatile.Read(ref _leaseTargetPid)),
+            activeCaptureFps: unchecked((uint)Volatile.Read(ref _activeCaptureFps)),
+            lastTakeoverNs: unchecked((ulong)Volatile.Read(ref _lastTakeoverNs)),
+            takeoverTier: unchecked((uint)Volatile.Read(ref _takeoverTier)),
+            lastRoiHash: unchecked((ulong)Volatile.Read(ref _lastRoiHash)),
+            dxgiDuplicationReady: OperatingSystem.IsWindows(),
+            wgcFreeThreadedFallback: OperatingSystem.IsWindows(),
+            rawInputMonitorActive: _rawInputMonitorActive);
+
+    internal static ZeroCopyCaptureDescriptor QueryZeroCopyCaptureDescriptor(int width, int height, bool sharedNtHandleReady)
+    {
+        if ((unchecked((uint)Volatile.Read(ref _safetyFlags)) & SafetyAntiCheatHidLocked) != 0)
+            throw new InvalidOperationException("Zero-copy DXGI/WGC capture torn down while ANTICHEAT_HID_LOCKED.");
+
+        long seq = Interlocked.Increment(ref _dxgiFrameSeq);
+        return new ZeroCopyCaptureDescriptor(
+            transport: "IDXGIOutputDuplication->ID3D11Texture2D(SharedNtHandle)",
+            fallbackTransport: "WGC(Direct3D11CaptureFramePool.CreateFreeThreaded)",
+            moveRectsBeforeDirtyRects: true,
+            sharedNtHandleReady: sharedNtHandleReady,
+            fastSkipZeroDamage: true,
+            width: Math.Max(1, width),
+            height: Math.Max(1, height),
+            moveRectCount: 0,
+            dirtyRectCount: 0,
+            fastSkipped: true,
+            frameSeq: unchecked((ulong)seq));
     }
 }

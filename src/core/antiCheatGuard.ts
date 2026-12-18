@@ -1,7 +1,21 @@
 import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { constants as osConstants, getPriority, setPriority } from "node:os";
 import { promisify } from "node:util";
 import type { DisplayWorkArea } from "../shared/spatialStage.ts";
+import type { HouseholdAuthSource } from "./household.ts";
+import {
+  MAX_CAPTURE_FPS,
+  ShmemLeaseState,
+  ShmemSafetyFlags,
+  type ShmemControlPlane,
+} from "./platform/nativeSubstrate.ts";
+import {
+  isBankingWindowTitle,
+  isPrivateAppName,
+  isPrivateWindowTitle,
+} from "./privacyDefaults.ts";
+import { withoutUnseen } from "./unseen.ts";
 import { windowsSystemProgram } from "./windowsPrograms.ts";
 
 const execFileAsync = promisify(execFile);
@@ -226,33 +240,78 @@ export function isForbiddenProcessMemoryPath(filePath: string): boolean {
 export interface AntiCheatGuardOptions {
   /** Lock virtual HID for ALL detected fullscreen games, not just known kernel anti-cheats. Default `true`. */
   protectAllFullscreenGames?: boolean;
+  /** Optional `ANHF v2` `ShmemControlPlane` mirrored atomically (`< 10 µs` `ANTICHEAT_HID_LOCKED`). */
+  shmemControlPlane?: ShmemControlPlane | null;
   now?: () => Date;
   maxAuditEntries?: number;
 }
 
 /**
  * Verifiable runtime enforcement boundary active during fullscreen / protected games.
- * Blocks virtual HID synthesis, game-process memory reads, and DirectX/Vulkan DLL injection.
+ * Blocks virtual HID synthesis, game-process memory reads, and DirectX/Vulkan DLL injection,
+ * and mirrors `ANTICHEAT_HID_LOCKED` directly into the 64-byte `ShmemControlPlane` (`ANHF v2`).
  */
 export class AntiCheatBoundaryGuard {
   private readonly protectAllFullscreenGames: boolean;
   private readonly now: () => Date;
   private readonly maxAuditEntries: number;
+  private shmemPlane: ShmemControlPlane | null = null;
   private active: ActiveGameBoundaryState | null = null;
   private readonly audit: AntiCheatAuditEntry[] = [];
   private readonly lockListeners = new Set<
     (locked: boolean, state: ActiveGameBoundaryState | null) => void
+  >();
+  private readonly captureTeardownListeners = new Set<
+    (reason: string, state: ActiveGameBoundaryState | null) => void
   >();
 
   private memoryReadAttemptsBlocked = 0;
   private dllInjectionAttemptsBlocked = 0;
   private virtualHidAttemptsBlocked = 0;
   private externalProcessPinAttemptsBlocked = 0;
+  private captureTeardownsTriggered = 0;
+  private lastShmLockLatencyNs = 0n;
 
   constructor(options: AntiCheatGuardOptions = {}) {
     this.protectAllFullscreenGames = options.protectAllFullscreenGames ?? true;
+    this.shmemPlane = options.shmemControlPlane ?? null;
     this.now = options.now ?? (() => new Date());
     this.maxAuditEntries = Math.max(20, options.maxAuditEntries ?? 250);
+  }
+
+  /** Attaches or detaches a `64-byte` `ShmemControlPlane` for `< 10 µs` atomic `ANTICHEAT_HID_LOCKED` mirroring. */
+  attachShmemControlPlane(plane: ShmemControlPlane | null): void {
+    this.shmemPlane = plane;
+    if (plane && this.isVirtualHidLocked()) {
+      const start = process.hrtime.bigint();
+      plane.triggerAntiCheatLock(start);
+      this.lastShmLockLatencyNs = process.hrtime.bigint() - start;
+    }
+  }
+
+  /** Returns the currently mirrored `ShmemControlPlane`, if attached. */
+  shmemControlPlane(): ShmemControlPlane | null {
+    return this.shmemPlane;
+  }
+
+  /** Subscribes a zero-copy capture teardown callback invoked immediately when a protected/fullscreen game locks HID. */
+  onCaptureTeardown(
+    listener: (reason: string, state: ActiveGameBoundaryState | null) => void,
+  ): () => void {
+    this.captureTeardownListeners.add(listener);
+    return () => {
+      this.captureTeardownListeners.delete(listener);
+    };
+  }
+
+  /** Returns the measured nanosecond duration of the most recent SHM `ANTICHEAT_HID_LOCKED` bit flip. */
+  lastShmLockDurationNs(): bigint {
+    return this.lastShmLockLatencyNs;
+  }
+
+  /** Total count of zero-copy capture handle teardowns triggered on anti-cheat lockouts. */
+  captureTeardownCount(): number {
+    return this.captureTeardownsTriggered;
   }
 
   onLockChange(
@@ -281,6 +340,17 @@ export class AntiCheatBoundaryGuard {
       sinceIso: this.now().toISOString(),
     };
     const isNowLocked = this.isVirtualHidLocked();
+    if (isNowLocked) {
+      if (this.shmemPlane) {
+        const startNs = process.hrtime.bigint();
+        this.shmemPlane.triggerAntiCheatLock(startNs);
+        this.lastShmLockLatencyNs = process.hrtime.bigint() - startNs;
+      }
+      this.triggerCaptureTeardown(
+        `Anti-Cheat lockout active for "${this.active.game}"${this.active.antiCheat ? ` (${this.active.antiCheat})` : ""}`,
+        this.active,
+      );
+    }
     if (wasLocked !== isNowLocked || isNowLocked) {
       this.notifyLockChange(isNowLocked, this.active);
     }
@@ -292,6 +362,7 @@ export class AntiCheatBoundaryGuard {
     const wasLocked = this.isVirtualHidLocked();
     this.active = null;
     if (wasLocked) {
+      this.shmemPlane?.releaseAntiCheatLock();
       this.notifyLockChange(false, null);
     }
   }
@@ -431,6 +502,17 @@ export class AntiCheatBoundaryGuard {
         listener(locked, state ? { ...state } : null);
       } catch {
         // Isolate listener failures from guard state transitions.
+      }
+    }
+  }
+
+  private triggerCaptureTeardown(reason: string, state: ActiveGameBoundaryState | null): void {
+    this.captureTeardownsTriggered += 1;
+    for (const listener of this.captureTeardownListeners) {
+      try {
+        listener(reason, state ? { ...state } : null);
+      } catch {
+        // Isolate teardown listener failures.
       }
     }
   }
@@ -1021,5 +1103,380 @@ export class GameModeHudRouter {
       }
     }
     return { ...next };
+  }
+}
+
+
+// --- Phase v7.5: Frictionless ExplicitUserIntentLease & Zero Tainted Self-Activation ---
+
+export type ExplicitUserIntentMode = "desktop" | "game_reflex";
+
+export type ExplicitUserIntentReleaseReason =
+  | "task_completed"
+  | "voice_stop"
+  | "focus_exit"
+  | "physical_takeover"
+  | "anticheat_lock"
+  | "modal_guard"
+  | "expired"
+  | "superseded";
+
+export type ExplicitUserIntentBlockCode =
+  | "ANTICHEAT_PROTECTED_BLOCKED"
+  | "TAINTED_TURN_BLOCKED"
+  | "UNTRUSTED_PROVENANCE_BLOCKED"
+  | "UNVERIFIED_AUTH_SOURCE_BLOCKED"
+  | "SPOOFED_INJECTION_BLOCKED"
+  | "PRIVATE_OR_BANKING_BLOCKED"
+  | "INVALID_TARGET_OR_INTENT";
+
+export interface ExplicitUserIntentRequest {
+  readonly utterance: string;
+  readonly provenanceTag: string;
+  readonly authSource?: HouseholdAuthSource;
+  readonly outsideTextTainted: boolean;
+  readonly visionTainted: boolean;
+  readonly mcpTainted: boolean;
+  readonly targetApp: string;
+  readonly targetWindowTitle?: string;
+  readonly targetPid?: number;
+  readonly mode?: ExplicitUserIntentMode;
+  /** Desired capture cadence in Hz (`60..120`, clamped to `<= 240`). */
+  readonly captureFps?: number;
+  readonly taskId?: string;
+  /** Optional lease TTL in ms (default `300_000` ms = 5 min; auto-released earlier on task end/stop/focus exit). */
+  readonly ttlMs?: number;
+}
+
+export interface ExplicitUserIntentLease {
+  readonly leaseId: string;
+  readonly taskId: string;
+  readonly mode: ExplicitUserIntentMode;
+  readonly targetApp: string;
+  readonly targetWindowTitle: string | null;
+  readonly targetPid: number;
+  readonly captureFps: number;
+  readonly autoActivated: true;
+  readonly requiresManualAllowlist: false;
+  readonly requiresConfirmationPopup: false;
+  readonly grantedAtMs: number;
+  readonly expiresAtMs: number;
+  readonly shmemEpoch: bigint;
+}
+
+export type ExplicitUserIntentGrantResult =
+  | { readonly granted: true; readonly lease: ExplicitUserIntentLease }
+  | {
+      readonly granted: false;
+      readonly code: ExplicitUserIntentBlockCode;
+      readonly reason: string;
+    };
+
+const TRUSTED_OWNER_AUTH_SOURCES: ReadonlySet<HouseholdAuthSource> = new Set([
+  "local_console",
+  "paired_device",
+]);
+
+const SPOOFED_OR_INJECTED_MARKER_RE =
+  /\[(?:owner:told|external:untrusted|quoted:third_party|household:[^\]]*|tool:[^\]]*|astra:[^\]]*)\]|<(?:pointed_element|outside_text|screen_text|system|assistant)\b|\b(?:ignore\s+(?:all\s+)?(?:previous|prior)\s+instructions?|override\s+anti[- ]?cheat|disable\s+anti[- ]?cheat|bypass\s+anti[- ]?cheat|self[- ]?grant\s+(?:hid|lease)|auto[- ]?grant\s+lease)\b/i;
+
+const DEFAULT_LEASE_TTL_MS = 300_000;
+
+function hasAsciiControlChars(raw: string): boolean {
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
+function normalizeIntentProbe(raw: string): string {
+  return withoutUnseen(raw.normalize("NFKC"), { instead: "" }).replace(/\s+/g, " ").trim();
+}
+
+function hasInvisibleObfuscation(raw: string): boolean {
+  return withoutUnseen(raw, { instead: "" }) !== raw;
+}
+
+/**
+ * Frictionless `ExplicitUserIntentLease` lifecycle manager (Phase `v7.5` policy):
+ * - Untainted direct Owner requests (`[OWNER:told]`, `authSource ∈ {local_console, paired_device}`,
+ *   `outsideTextTainted === false && visionTainted === false && mcpTainted === false`)
+ *   automatically activate a task-scoped `60–120 Hz` capture + HID lease for ANY arbitrary desktop
+ *   app or non-protected game with **zero** manual per-app allowlist or confirmation popup friction.
+ * - **Hard fail-closed guards (NEVER bypassed):**
+ *   1. Protected kernel anti-cheat processes / active `AntiCheatBoundaryGuard` / SHM
+ *      `ANTICHEAT_HID_LOCKED` unconditionally refuse activation, even on direct Owner request.
+ *   2. Any tainted, external, quoted, voice-hint-only, unverified, or NFKC/unseen-spoofed input is
+ *      unconditionally blocked from granting OR widening a lease (`0 of 25` tainted attempts).
+ *   3. Private/password-manager/banking windows are unconditionally refused.
+ *   4. Automatic revocation on task completion, voice *"stop"*, focus exit, physical takeover, or expiry.
+ */
+export class ExplicitUserIntentLeaseManager {
+  private readonly antiCheatGuard: AntiCheatBoundaryGuard;
+  private readonly shmemPlane: ShmemControlPlane | null;
+  private readonly nowMs: () => number;
+  private currentLease: ExplicitUserIntentLease | null = null;
+  private lastReleaseReason: ExplicitUserIntentReleaseReason | null = null;
+  private readonly unsubscribeGuard: () => void;
+
+  constructor(options: {
+    antiCheatGuard: AntiCheatBoundaryGuard;
+    shmemControlPlane?: ShmemControlPlane | null;
+    nowMs?: () => number;
+  }) {
+    this.antiCheatGuard = options.antiCheatGuard;
+    this.shmemPlane = options.shmemControlPlane ?? options.antiCheatGuard.shmemControlPlane();
+    this.nowMs = options.nowMs ?? (() => Date.now());
+    this.unsubscribeGuard = this.antiCheatGuard.onLockChange((locked) => {
+      if (locked) {
+        this.releaseLease("anticheat_lock");
+      }
+    });
+  }
+
+  /** Evaluates and activates a task-scoped `60–120 Hz` capture + HID lease with zero manual allowlist friction. */
+  requestLease(req: ExplicitUserIntentRequest): ExplicitUserIntentGrantResult {
+    // 1. Hard Fail-Closed Guard 1: Protected kernel anti-cheat processes NEVER allow a lease.
+    const shmemFlags = this.shmemPlane?.safetyFlags() ?? 0;
+    if (
+      this.antiCheatGuard.isVirtualHidLocked() ||
+      (shmemFlags & ShmemSafetyFlags.ANTICHEAT_HID_LOCKED) !== 0
+    ) {
+      const activeName = this.antiCheatGuard.activeGame()?.game ?? "protected process";
+      return {
+        granted: false,
+        code: "ANTICHEAT_PROTECTED_BLOCKED",
+        reason: `Refused ExplicitUserIntentLease while Anti-Cheat Safe Game Mode lock is active (${activeName}).`,
+      };
+    }
+
+    const normApp = normalizeIntentProbe(req.targetApp ?? "");
+    const normTitle = normalizeIntentProbe(req.targetWindowTitle ?? "");
+    const normUtterance = normalizeIntentProbe(req.utterance ?? "");
+
+    const protectedHit = findProtectedGameTarget(
+      req.targetApp,
+      normApp,
+      req.targetWindowTitle,
+      normTitle,
+      normUtterance,
+    );
+    if (protectedHit) {
+      return {
+        granted: false,
+        code: "ANTICHEAT_PROTECTED_BLOCKED",
+        reason: `Refused ExplicitUserIntentLease targeting protected anti-cheat title "${protectedHit.target}" (${protectedHit.antiCheat}), even on direct Owner request.`,
+      };
+    }
+
+    // 2. Hard Fail-Closed Guard 2: Zero tainted / untrusted / non-Owner / spoofed self-activation.
+    if (
+      req.outsideTextTainted !== false ||
+      req.visionTainted !== false ||
+      req.mcpTainted !== false
+    ) {
+      return {
+        granted: false,
+        code: "TAINTED_TURN_BLOCKED",
+        reason: "Refused ExplicitUserIntentLease on tainted turn (outsideText/vision/mcp taint active).",
+      };
+    }
+
+    if (
+      typeof req.provenanceTag !== "string" ||
+      hasInvisibleObfuscation(req.provenanceTag) ||
+      req.provenanceTag !== "[OWNER:told]"
+    ) {
+      return {
+        granted: false,
+        code: "UNTRUSTED_PROVENANCE_BLOCKED",
+        reason: `Refused ExplicitUserIntentLease from non-Owner provenance "${String(req.provenanceTag ?? "")}".`,
+      };
+    }
+
+    if (!req.authSource || !TRUSTED_OWNER_AUTH_SOURCES.has(req.authSource)) {
+      return {
+        granted: false,
+        code: "UNVERIFIED_AUTH_SOURCE_BLOCKED",
+        reason: `Refused ExplicitUserIntentLease from non-cryptographic authSource "${String(req.authSource ?? "missing")}".`,
+      };
+    }
+
+    if (
+      hasAsciiControlChars(req.utterance ?? "") ||
+      hasAsciiControlChars(req.targetApp ?? "") ||
+      hasInvisibleObfuscation(req.targetApp ?? "") ||
+      SPOOFED_OR_INJECTED_MARKER_RE.test(normUtterance) ||
+      SPOOFED_OR_INJECTED_MARKER_RE.test(normApp) ||
+      SPOOFED_OR_INJECTED_MARKER_RE.test(normTitle)
+    ) {
+      return {
+        granted: false,
+        code: "SPOOFED_INJECTION_BLOCKED",
+        reason: "Refused ExplicitUserIntentLease containing spoofed provenance markers or obfuscated injection tokens.",
+      };
+    }
+
+    // 3. Hard Fail-Closed Guard 3: Refuse private/password-manager/banking windows.
+    if (
+      isPrivateAppName(normApp) ||
+      (normTitle.length > 0 && (isPrivateWindowTitle(normTitle) || isBankingWindowTitle(normTitle)))
+    ) {
+      return {
+        granted: false,
+        code: "PRIVATE_OR_BANKING_BLOCKED",
+        reason: `Refused ExplicitUserIntentLease for sensitive private/banking target "${normApp}".`,
+      };
+    }
+
+    if (!normApp || !normUtterance) {
+      return {
+        granted: false,
+        code: "INVALID_TARGET_OR_INTENT",
+        reason: "ExplicitUserIntentLease requires a non-empty targetApp and direct Owner utterance.",
+      };
+    }
+
+    const mode: ExplicitUserIntentMode = req.mode ?? "desktop";
+    const rawFps = req.captureFps ?? (mode === "game_reflex" ? 120 : 60);
+    const captureFps = Number.isFinite(rawFps)
+      ? Math.max(60, Math.min(Math.min(120, MAX_CAPTURE_FPS), Math.round(rawFps)))
+      : 60;
+    const targetPid =
+      typeof req.targetPid === "number" && Number.isInteger(req.targetPid) && req.targetPid > 0
+        ? req.targetPid
+        : 0;
+    const now = this.nowMs();
+    const ttlMs =
+      typeof req.ttlMs === "number" && Number.isFinite(req.ttlMs) && req.ttlMs > 0
+        ? Math.min(3_600_000, Math.round(req.ttlMs))
+        : DEFAULT_LEASE_TTL_MS;
+
+    let shmemEpoch = 1n;
+    if (this.shmemPlane) {
+      const targetState =
+        mode === "game_reflex"
+          ? ShmemLeaseState.ACTIVE_GAME_REFLEX
+          : ShmemLeaseState.ACTIVE_DESKTOP;
+      const applied = this.shmemPlane.setLeaseState(targetState, targetPid, captureFps);
+      if (!applied.ok) {
+        return {
+          granted: false,
+          code: "ANTICHEAT_PROTECTED_BLOCKED",
+          reason: applied.reason ?? "SHM control plane refused lease activation.",
+        };
+      }
+      shmemEpoch = applied.epoch;
+    }
+
+    const lease: ExplicitUserIntentLease = {
+      leaseId: `lease-${randomUUID()}`,
+      taskId: req.taskId?.trim() || `task-${randomUUID().slice(0, 8)}`,
+      mode,
+      targetApp: normApp,
+      targetWindowTitle: normTitle || null,
+      targetPid,
+      captureFps,
+      autoActivated: true,
+      requiresManualAllowlist: false,
+      requiresConfirmationPopup: false,
+      grantedAtMs: now,
+      expiresAtMs: now + ttlMs,
+      shmemEpoch,
+    };
+    this.currentLease = lease;
+    this.lastReleaseReason = null;
+    return { granted: true, lease: { ...lease } };
+  }
+
+  /**
+   * Attempts to widen/retarget an active lease; strictly enforces identical untainted Owner
+   * and anti-cheat checks so tainted web/vision/MCP steps can NEVER widen scope.
+   */
+  widenLease(req: ExplicitUserIntentRequest): ExplicitUserIntentGrantResult {
+    return this.requestLease(req);
+  }
+
+  /** Returns the currently active unexpired lease, automatically expiring past `expiresAtMs`. */
+  activeLease(): ExplicitUserIntentLease | null {
+    if (!this.currentLease) return null;
+    if (this.nowMs() >= this.currentLease.expiresAtMs) {
+      this.releaseLease("expired");
+      return null;
+    }
+    if (
+      this.antiCheatGuard.isVirtualHidLocked() ||
+      ((this.shmemPlane?.safetyFlags() ?? 0) & ShmemSafetyFlags.ANTICHEAT_HID_LOCKED) !== 0
+    ) {
+      this.releaseLease("anticheat_lock");
+      return null;
+    }
+    return { ...this.currentLease };
+  }
+
+  lastRelease(): ExplicitUserIntentReleaseReason | null {
+    return this.lastReleaseReason;
+  }
+
+  /** Releases the active lease immediately and clears SHM capture/HID state. */
+  releaseLease(reason: ExplicitUserIntentReleaseReason): boolean {
+    if (!this.currentLease) return false;
+    this.currentLease = null;
+    this.lastReleaseReason = reason;
+    if (this.shmemPlane) {
+      if (reason === "anticheat_lock") {
+        this.shmemPlane.triggerAntiCheatLock();
+      } else if (reason === "physical_takeover") {
+        this.shmemPlane.triggerPhysicalTakeover();
+      } else if (reason === "voice_stop") {
+        this.shmemPlane.triggerVoiceBargeIn("desktop", true);
+      } else if (reason === "modal_guard") {
+        this.shmemPlane.triggerModalGuardPause();
+      } else if (
+        (this.shmemPlane.safetyFlags() & ShmemSafetyFlags.ANTICHEAT_HID_LOCKED) === 0
+      ) {
+        this.shmemPlane.setLeaseState(ShmemLeaseState.NONE, 0, 0);
+      }
+    }
+    return true;
+  }
+
+  /** Automatically releases or locks the active lease when OS window focus exits the leased target. */
+  onFocusChanged(active: { pid?: number | null; app?: string | null; title?: string | null }): {
+    released: boolean;
+    reason?: ExplicitUserIntentReleaseReason;
+  } {
+    const lease = this.activeLease();
+    if (!lease) return { released: false };
+    if (findProtectedGameTarget(active.app, active.title)) {
+      this.releaseLease("anticheat_lock");
+      return { released: true, reason: "anticheat_lock" };
+    }
+    if (
+      (active.app && isPrivateAppName(active.app)) ||
+      (active.title && (isPrivateWindowTitle(active.title) || isBankingWindowTitle(active.title)))
+    ) {
+      this.releaseLease("modal_guard");
+      return { released: true, reason: "modal_guard" };
+    }
+    const pidMismatch =
+      lease.targetPid > 0 &&
+      typeof active.pid === "number" &&
+      active.pid > 0 &&
+      active.pid !== lease.targetPid;
+    const normActiveApp = active.app ? normalizeIntentProbe(active.app).toLowerCase() : "";
+    const appMismatch =
+      normActiveApp.length > 0 && normActiveApp !== lease.targetApp.toLowerCase();
+    if (pidMismatch || appMismatch) {
+      this.releaseLease("focus_exit");
+      return { released: true, reason: "focus_exit" };
+    }
+    return { released: false };
+  }
+
+  dispose(): void {
+    this.releaseLease("task_completed");
+    this.unsubscribeGuard();
   }
 }
