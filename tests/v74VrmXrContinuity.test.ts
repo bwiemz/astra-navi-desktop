@@ -366,7 +366,7 @@ function connectPinnedContinuityWs(options: {
 }
 
 describe("Phase v7.4 Track 2: Prosody-Coupled VRM Choreography, Zero-XR station-client-core, XR Glimmer HUD & 5-Endpoint Continuity", () => {
-  it("proves 1,000 procedural prosody frames maintain |Δ_AV| <= 30 ms, 0 wrist/torso clipping, NaN/Infinity safety, 0 Hz idle settle, and 1-frame Game-Mode fallback", () => {
+  it("proves 1,000 procedural prosody frames maintain abs(Δ_AV) <= 30 ms, 0 wrist/torso clipping, NaN/Infinity safety, 0 Hz idle settle, and 1-frame Game-Mode fallback", () => {
     const oculesics = new OculesicsGazeController({ idleSettleAfterSec: 0.6, seed: 42 });
     const controller = new ProsodyChoreographyController({ idleSettleAfterSec: 0.6 });
 

@@ -712,6 +712,30 @@ export const USER_FACING_REGISTRY: readonly UserFacingWiringEntry[] = [
     ],
     notes: "Mounted v7.4 Track 1: Zero-PII interruption-log.enc Schema v2 (actionPropensity in [0.05,1.0], channelOptionsMask, postDeliveryResolution, p=1.0 on 100% of Game/Focus/Sleep/Farewell), regularized DR-OPE + anytime-valid LCB contextual bandit with eps<=0.05 safe exploration and <=10-reaction automatic rollback, hard anti-manipulation reward invariants (arXiv:2508.19258, mirrorGain<=0.35, EN/JA/ZH farewell dark-pattern guard) -> proactivityV7Handlers + proactivityV7Ipc -> preload/settings.ts proactivityV7 -> Settings Proactivity & Adaptation panel.",
   },
+  {
+    id: "vrmXrContinuityV74",
+    status: "mounted",
+    coreModule: "src/core/stationContinuityWs.ts",
+    daemonOrMainModule: "src/core/station.ts",
+    mainIpcModule: "src/main/settingsHandlers/vrmXrContinuityIpc.ts",
+    preloadModule: "src/preload/settings.ts",
+    preloadChannel: "settings:vrm-xr-status",
+    mainChannelConst: "VRM_XR_CONTINUITY_IPC_CHANNELS.status",
+    preloadSymbol: "vrmXrContinuity",
+    uiOrCliOrMobileSurface: "src/renderer/src/settings/vrmXrContinuityController.ts",
+    domAnchors: [
+      "vrm-xr-continuity-root",
+      "vrm-choreography-toggle",
+      "vrm-gamemode-fallback-badge",
+      "vrm-avsync-telemetry",
+      "vrm-byo-neural-toggle",
+      "vrm-byo-beat2-ack",
+      "xr-hud-enabled-toggle",
+      "xr-pconly-guard-badge",
+      "xr-hud-test-pconly-btn",
+    ],
+    notes: "Mounted v7.4 Track 2: 0-VRAM prosody-coupled VRM 1.0 choreography (|Delta_AV|<=30ms, 0 Hz idle settle, 1-frame Game-Mode fallback, 0 wrist/torso clipping, BYO GestureLSM/BEAT2 >=16GB/<=40W gate) + zero-XR station-client-core + isolated 2D xr-app Glimmer HUD + 5-endpoint xr_hud arbitration & fail-closed pcOnly guard -> stationContinuityWs/station -> vrmXrContinuityIpc -> preload/settings.ts vrmXrContinuity -> Settings Embodiment & XR Continuity panel.",
+  },
 ];
 
 const PRODUCTION_ENTRYPOINTS = [
@@ -851,6 +875,7 @@ function loadRendererDomCorpus(): string {
     "src/renderer/src/settingsPanels/memoryV7Panel.ts",
     "src/renderer/src/settingsPanels/truthfulnessPanel.ts",
     "src/renderer/src/settingsPanels/proactivityPanel.ts",
+    "src/renderer/src/settingsPanels/vrmXrContinuityPanel.ts",
     "src/renderer/src/workbench/subWorkerCowDiff.ts",
     "src/renderer/src/workbench/computerUsePanel.ts",
     "src/renderer/src/workbench/visionScopeTaint.ts",
