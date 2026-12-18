@@ -2147,10 +2147,27 @@ export class MemoryDreamer {
     challengerNoteId: string,
     decision: StaleConflictDecision,
   ): Promise<{ resolved: boolean; decision: StaleConflictDecision; setAsideIds: string[] }> {
+    if (!ownerNoteId || !challengerNoteId || ownerNoteId === challengerNoteId) {
+      return { resolved: false, decision, setAsideIds: [] };
+    }
     const owner = this.deps.memory.get(ownerNoteId);
     const challenger = this.deps.memory.get(challengerNoteId);
     if (!owner || !challenger) {
       return { resolved: false, decision, setAsideIds: [] };
+    }
+    const paired =
+      owner.reviewNeeded?.conflictsWith.includes(challengerNoteId) === true ||
+      challenger.reviewNeeded?.conflictsWith.includes(ownerNoteId) === true;
+    if (!paired) {
+      return { resolved: false, decision, setAsideIds: [] };
+    }
+    if (decision === "accept") {
+      if (
+        challenger.quarantined === true ||
+        deriveProvenanceEnvelope(challenger).writeAuthority <= 0
+      ) {
+        return { resolved: false, decision, setAsideIds: [] };
+      }
     }
 
     let result: { resolved: boolean; setAside: string[] };
@@ -2159,7 +2176,8 @@ export class MemoryDreamer {
     } else if (decision === "keep_owner") {
       result = await this.deps.memory.resolveReview(ownerNoteId, { choice: "keep" });
     } else {
-      result = await this.deps.memory.resolveReview(ownerNoteId, { choice: "both" });
+      const targetId = owner.reviewNeeded ? ownerNoteId : challengerNoteId;
+      result = await this.deps.memory.resolveReview(targetId, { choice: "both" });
     }
 
     if (result.setAside.length > 0) {

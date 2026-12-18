@@ -352,7 +352,7 @@ export function canProvenanceOverwriteSlot(
 }
 
 const SPOOFED_PROVENANCE_BADGE_RE =
-  /\[\s*(?:OWNER\s*:\s*told|HOUSEHOLD\s*:\s*[^\]\r\n]{1,48}|TOOL\s*:\s*verified(?:\s+sha256\s*:\s*[0-9a-f]{4,64})?(?:\s*@[^\]\r\n]{1,40})?|QUOTED\s*:\s*third_party|EXTERNAL\s*:\s*untrusted(?:\s+[^\]\r\n]{1,80})?|ASTRA\s*:\s*inferred)\s*\]/gi;
+  /\[\s*(?:HOUSEHOLD\s*:\s*[^\]\r\n]{0,120}|(?:OWNER\s*:\s*told|TOOL\s*:\s*verified|QUOTED\s*:\s*third_party|EXTERNAL\s*:\s*untrusted|ASTRA\s*:\s*inferred)(?:[\s:][^\]\r\n]{0,120})?)\s*\]/gi;
 
 /** True when untrusted text attempts to forge any of the 6 out-of-band provenance badges (NFKC + unseen normalized). */
 export function hasSpoofedProvenanceBadge(raw: string): boolean {
@@ -862,13 +862,44 @@ const LATIN_WORD = new RegExp(`(?:(?![${CJK_CLASS}])[\\p{L}\\p{N}'])+`, "gu");
 /** What ends a sentence, so the next word's capital says nothing; "Dr." and the like do not. */
 const SENTENCE_END = /[.!?。！？]$/u;
 const ABBREVIATION = /\b(?:mr|mrs|ms|dr|st|jr|sr|prof|mt)\.$/i;
-/**
- * Quotes, brackets and dashes between a sentence's end and its first word. Anchored where the
- * run starts, so it is tried once per run, not from each of its characters.
- */
-const OPENING_MARKS = /(?<![\s"'“”‘’()[\]«»-])[\s"'“”‘’()[\]«»-]+$/u;
+/** Quotes, brackets and dashes between a sentence's end and its first word. */
+const OPENING_MARK_CHARS = new Set([
+  " ",
+  "\t",
+  "\r",
+  "\n",
+  "\v",
+  "\f",
+  "\u00a0",
+  "\"",
+  "'",
+  "“",
+  "”",
+  "‘",
+  "’",
+  "(",
+  ")",
+  "[",
+  "]",
+  "«",
+  "»",
+  "-",
+]);
 /** Where an address term was, so the word after it is not taken for a sentence's first. */
 const ADDRESS_PLACE = " addr ";
+
+/** O(1) backward scan checking whether `index` begins a sentence (skipping opening marks). */
+function isSentenceStartAt(text: string, index: number): boolean {
+  let end = index;
+  while (end > 0) {
+    const ch = text[end - 1];
+    if (ch === undefined || (!OPENING_MARK_CHARS.has(ch) && !/\s/u.test(ch))) break;
+    end -= 1;
+  }
+  if (end === 0) return true;
+  const tail = text.slice(Math.max(0, end - 16), end);
+  return SENTENCE_END.test(tail) && !ABBREVIATION.test(tail);
+}
 
 /** The numbers in a text, with what separates digit groups taken out: "4,417" is "4417". */
 function digitRuns(text: string): Set<string> {
@@ -882,8 +913,7 @@ function namingWords(text: string): Set<string> {
   for (const match of text.matchAll(LATIN_WORD)) {
     const raw = match[0].replace(/^'+/, "");
     if (!/^\p{Lu}/u.test(raw)) continue;
-    const before = text.slice(0, match.index).replace(OPENING_MARKS, "");
-    if (before === "" || (SENTENCE_END.test(before) && !ABBREVIATION.test(before))) continue;
+    if (isSentenceStartAt(text, match.index)) continue;
     const token = wordToken(raw.toLowerCase());
     if (token !== null && !token.startsWith("_")) out.add(token);
   }

@@ -104,7 +104,6 @@ const DIGIT_RUN_RE = /\d+(?:[,.\- ]\d+)*/g;
 const KATAKANA_RUN_RE = /[\p{Script=Katakana}\u30fc]{2,}/gu;
 const SENTENCE_END_RE = /[.!?。！？]$/u;
 const ABBREV_RE = /\b(?:mr|mrs|ms|dr|st|jr|sr|prof|mt)\.$/i;
-const OPENING_MARKS_RE = /(?<![\s"'“”‘’()[\]«»-])[\s"'“”‘’()[\]«»-]+$/u;
 
 const EXPLICIT_CORRECTION_RE =
   /\b(?:actually|instead\s+of|not\s+[a-z0-9]|no[,.]?\s+(?:wait|my|it|that|i\b)|now,?\s+not\b|switched\s+from|moved\s+to|relocated\s+to|changed\s+(?:from|to)|fix\s+that|correct\s+that|update\s+that)\b|じゃなくて|ではなく|違う|直して|修正して|不是|改为|改成|其实/i;
@@ -148,6 +147,41 @@ function extractNumbers(text: string): Set<string> {
   return new Set(runs.map((r) => r.replace(/\D/g, "")));
 }
 
+const OPENING_MARK_CHARS = new Set([
+  " ",
+  "\t",
+  "\r",
+  "\n",
+  "\v",
+  "\f",
+  "\u00a0",
+  "\"",
+  "'",
+  "“",
+  "”",
+  "‘",
+  "’",
+  "(",
+  ")",
+  "[",
+  "]",
+  "«",
+  "»",
+  "-",
+]);
+
+function isSentenceStartAt(text: string, index: number): boolean {
+  let end = index;
+  while (end > 0) {
+    const ch = text[end - 1];
+    if (ch === undefined || (!OPENING_MARK_CHARS.has(ch) && !/\s/u.test(ch))) break;
+    end -= 1;
+  }
+  if (end === 0) return true;
+  const tail = text.slice(Math.max(0, end - 16), end);
+  return SENTENCE_END_RE.test(tail) && !ABBREV_RE.test(tail);
+}
+
 function extractMidSentenceCapitalizedNames(
   text: string,
   addressTerms: readonly string[],
@@ -167,8 +201,7 @@ function extractMidSentenceCapitalizedNames(
   for (const m of stripped.matchAll(LATIN_WORD_RE)) {
     const raw = m[0] ?? "";
     if (!/^[A-Z]/.test(raw)) continue;
-    const before = stripped.slice(0, m.index ?? 0).replace(OPENING_MARKS_RE, "");
-    if (before === "" || (SENTENCE_END_RE.test(before) && !ABBREV_RE.test(before))) continue;
+    if (isSentenceStartAt(stripped, m.index ?? 0)) continue;
     const lower = raw.toLowerCase();
     if (lower.length >= 2) out.add(lower);
   }
