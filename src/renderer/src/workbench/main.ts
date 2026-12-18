@@ -13,6 +13,7 @@ import type { A2aFleetSnapshot } from "../../../shared/v64A2aFleetIpc.ts";
 import type { ToolCatalogSnapshotView } from "../../../shared/v70ToolCatalogIpc.ts";
 import type { SubWorkerCowSnapshot } from "../../../shared/v72SubWorkerCowIpc.ts";
 import type { ComputerUseSnapshotView } from "../../../shared/v72ComputerUseIpc.ts";
+import type { VisionVpiSnapshotView } from "../../../shared/v73VisionVpiIpc.ts";
 import { WORKBENCH_TABS, type WorkbenchBridge, type WorkbenchTab } from "../../../shared/workbench.ts";
 import { renderMemoryPanel } from "../mission-control/memory.ts";
 import { renderMissionsPanel } from "../mission-control/missions.ts";
@@ -36,6 +37,7 @@ import {
   type SubWorkerCowUiState,
 } from "./subWorkerCowDiff.ts";
 import { renderWorkbenchXrayPanel } from "./turnXray.ts";
+import { renderWorkbenchVisionScopeTaintPanel } from "./visionScopeTaint.ts";
 import { renderWorkbenchWave2Panel } from "./wave2Panel.ts";
 
 declare global {
@@ -68,6 +70,7 @@ const panelMap: Record<WorkbenchTab, HTMLElement> = {
   "tool-catalog": requireEl<HTMLElement>("panel-tool-catalog"),
   subworkers: requireEl<HTMLElement>("panel-subworkers"),
   "computer-use": requireEl<HTMLElement>("panel-computer-use"),
+  "vision-vpi": requireEl<HTMLElement>("panel-vision-vpi"),
 };
 const navButtons = Array.from(document.querySelectorAll<HTMLButtonElement>(".wb-nav-btn"));
 
@@ -83,6 +86,7 @@ let lastA2aFleet: A2aFleetSnapshot | null = null;
 let lastToolCatalog: ToolCatalogSnapshotView | null = null;
 let lastSubWorkerCow: SubWorkerCowSnapshot | null = null;
 let lastComputerUse: ComputerUseSnapshotView | null = null;
+let lastVisionVpi: VisionVpiSnapshotView | null = null;
 const xrayState = { selectedTurnId: null as string | null };
 const subWorkerCowUiState: SubWorkerCowUiState = {
   scriptDraft: 'let hits = await vfs.search({ query: "Astra" }); return { matchCount: len(hits.matches) };',
@@ -139,6 +143,9 @@ function selectTab(next: WorkbenchTab): void {
   }
   if (next === "computer-use" && !lastComputerUse) {
     void refreshComputerUseOnly();
+  }
+  if (next === "vision-vpi" && !lastVisionVpi) {
+    void refreshVisionVpiOnly();
   }
 }
 
@@ -240,6 +247,21 @@ async function refreshComputerUseOnly(): Promise<void> {
       setStatus,
       refresh: async () => {
         await refreshComputerUseOnly();
+      },
+    });
+  } catch (error) {
+    setStatus(error instanceof Error ? error.message : String(error));
+  }
+}
+
+async function refreshVisionVpiOnly(): Promise<void> {
+  try {
+    lastVisionVpi = await window.workbench.visionVpi.getSnapshot();
+    renderWorkbenchVisionScopeTaintPanel(panelMap["vision-vpi"], lastVisionVpi, {
+      visionVpi: window.workbench.visionVpi,
+      setStatus,
+      refresh: async () => {
+        await refreshVisionVpiOnly();
       },
     });
   } catch (error) {
@@ -500,6 +522,15 @@ function renderAll(): void {
       },
     });
   }
+  if (lastVisionVpi) {
+    renderWorkbenchVisionScopeTaintPanel(panelMap["vision-vpi"], lastVisionVpi, {
+      visionVpi: window.workbench.visionVpi,
+      setStatus,
+      refresh: async () => {
+        await refreshVisionVpiOnly();
+      },
+    });
+  }
 }
 
 async function refresh(): Promise<void> {
@@ -517,6 +548,7 @@ async function refresh(): Promise<void> {
       toolCatalogRes,
       subWorkerCowRes,
       computerUseRes,
+      visionVpiRes,
     ] = await Promise.allSettled([
       window.workbench.missionControl.getSnapshot(),
       window.workbench.studioTools.getPolicyComposerSnapshot(),
@@ -529,6 +561,7 @@ async function refresh(): Promise<void> {
       window.workbench.toolCatalog.getSnapshot(),
       window.workbench.subWorkerCow.getSnapshot(),
       window.workbench.computerUse.getSnapshot(),
+      window.workbench.visionVpi.getSnapshot(),
     ]);
     if (mcRes.status === "fulfilled") lastMc = mcRes.value as MissionControlM4Snapshot;
     if (policyRes.status === "fulfilled") lastPolicy = policyRes.value;
@@ -610,6 +643,16 @@ async function refresh(): Promise<void> {
         },
       });
     }
+    if (visionVpiRes.status === "fulfilled") {
+      lastVisionVpi = visionVpiRes.value;
+      renderWorkbenchVisionScopeTaintPanel(panelMap["vision-vpi"], lastVisionVpi, {
+        visionVpi: window.workbench.visionVpi,
+        setStatus,
+        refresh: async () => {
+          await refreshVisionVpiOnly();
+        },
+      });
+    }
     renderAll();
     const firstErr = [
       mcRes,
@@ -623,6 +666,7 @@ async function refresh(): Promise<void> {
       toolCatalogRes,
       subWorkerCowRes,
       computerUseRes,
+      visionVpiRes,
     ].find((r): r is PromiseRejectedResult => r.status === "rejected");
     if (firstErr) {
       setStatus(

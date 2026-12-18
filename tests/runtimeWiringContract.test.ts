@@ -651,6 +651,21 @@ export const USER_FACING_REGISTRY: readonly UserFacingWiringEntry[] = [
     domAnchors: ["tab-computer-use", "panel-computer-use", "groundingTier"],
     notes: "Mounted v7.2 Track 1: Native Rust Linux AT-SPI2 + Wayland ConnectToEIS / uinput (hands/linux-hands-native), 2-pass coarse-to-fine native-DPI 4K visual grounding + SPDX-audited GTA1-7B / UI-TARS-1.5-7B / OpenCUA-7B pins + 0 HiDPI drift, closed-loop <150ms ActionTransaction + CoW rollback -> companionAndReach + computerUseIpc -> preload/workbench.ts computerUse -> Workbench Computer Use & Grounding tab & Settings Senses grounding tier.",
   },
+  {
+    id: "visionScopeTaintV73",
+    status: "mounted",
+    coreModule: "src/core/deltaVisionEngine.ts",
+    daemonOrMainModule: "src/daemon/handlers/visionVpiHandlers.ts",
+    mainIpcModule: "src/main/visionVpiIpc.ts",
+    preloadModule: "src/preload/workbench.ts",
+    preloadChannel: "vision-vpi:clear-taint",
+    mainChannelConst: "VISION_VPI_IPC_CHANNELS.clearTaint",
+    preloadSymbol: "visionVpi",
+    uiOrCliOrMobileSurface: "src/renderer/src/workbench/visionScopeTaint.ts",
+    uiBridgeCaller: "src/renderer/src/workbench/main.ts",
+    domAnchors: ["tab-vision-vpi", "panel-vision-vpi"],
+    notes: "Mounted v7.3 Track 1: Two-Stage Change-Gated Continuous Delta-Vision (Stage 0 64x36 CPU luma + OS event triggers, HARD Game-Mode 0 fps + 0 MiB VLM sidecar unload, Stage 1 libmtmd describeFrameWindow 640px/1280px) & Structural VPI-Bench Quarantine (dual-slot schema, NFKC/ZWSP/BiDi & spoofed badge stripping, DOM/a11y vs. OCR contrast-anomaly detector, Brain + ShadowIfcTracker visionTainted latch) -> visionVpiHandlers + visionVpiIpc -> preload/workbench.ts visionVpi -> Workbench Vision Scope & Taint tab.",
+  },
 ];
 
 const PRODUCTION_ENTRYPOINTS = [
@@ -790,6 +805,7 @@ function loadRendererDomCorpus(): string {
     "src/renderer/src/settingsPanels/memoryV7Panel.ts",
     "src/renderer/src/workbench/subWorkerCowDiff.ts",
     "src/renderer/src/workbench/computerUsePanel.ts",
+    "src/renderer/src/workbench/visionScopeTaint.ts",
   ];
   return files
     .map((rel) => join(ROOT, rel))
@@ -827,7 +843,7 @@ describe("Roadmap v6 Runtime Wiring Contract & No-Vaporware CI Gate", () => {
 
     const mounted = USER_FACING_REGISTRY.filter((e) => e.status === "mounted");
     const planned = USER_FACING_REGISTRY.filter((e) => e.status !== "mounted");
-    expect(mounted.length).toBeGreaterThanOrEqual(39);
+    expect(mounted.length).toBeGreaterThanOrEqual(41);
     expect(planned.length).toBe(0);
 
     for (const requiredPlanned of [

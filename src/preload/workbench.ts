@@ -83,6 +83,11 @@ import type {
   ComputerUseWorkbenchBridge,
   GroundingTierIdView,
 } from "../shared/v72ComputerUseIpc.ts";
+import type {
+  VisionVpiActionResult,
+  VisionVpiSnapshotView,
+  VisionVpiWorkbenchBridge,
+} from "../shared/v73VisionVpiIpc.ts";
 import { WORKBENCH_TABS, type WorkbenchBridge, type WorkbenchTab } from "../shared/workbench.ts";
 
 const VALID_TABS = new Set<string>(WORKBENCH_TABS.map((t) => t.id));
@@ -289,6 +294,21 @@ const computerUse: ComputerUseWorkbenchBridge = {
     ipcRenderer.invoke("computer-use:run-self-test") as Promise<ComputerUseMutationResult>,
 };
 
+const visionVpi: VisionVpiWorkbenchBridge = {
+  getSnapshot: () =>
+    ipcRenderer.invoke("vision-vpi:snapshot") as Promise<VisionVpiSnapshotView>,
+  setWatching: (enabled: boolean) =>
+    ipcRenderer.invoke("vision-vpi:set-watching", enabled) as Promise<VisionVpiActionResult>,
+  pause: (reason?: string) =>
+    ipcRenderer.invoke("vision-vpi:pause", reason) as Promise<VisionVpiActionResult>,
+  clearTaint: () =>
+    ipcRenderer.invoke("vision-vpi:clear-taint") as Promise<VisionVpiActionResult>,
+  setGameMode: (active: boolean, gameName?: string) =>
+    ipcRenderer.invoke("vision-vpi:set-game-mode", active, gameName) as Promise<VisionVpiActionResult>,
+  runSelfTest: () =>
+    ipcRenderer.invoke("vision-vpi:run-self-test") as Promise<VisionVpiActionResult>,
+};
+
 const workbench: WorkbenchBridge = {
   missionControl,
   studioTools,
@@ -299,6 +319,7 @@ const workbench: WorkbenchBridge = {
   toolCatalog,
   subWorkerCow,
   computerUse,
+  visionVpi,
   onSelectTab: (cb: (tab: WorkbenchTab) => void) => {
     const listener = (_event: Electron.IpcRendererEvent, tab: string): void => {
       if (VALID_TABS.has(tab)) cb(tab as WorkbenchTab);
@@ -323,3 +344,4 @@ contextBridge.exposeInMainWorld("a2aFleetControl", a2aFleet);
 contextBridge.exposeInMainWorld("toolCatalogControl", toolCatalog);
 contextBridge.exposeInMainWorld("subWorkerCowControl", subWorkerCow);
 contextBridge.exposeInMainWorld("computerUseControl", computerUse);
+contextBridge.exposeInMainWorld("visionVpiControl", visionVpi);
