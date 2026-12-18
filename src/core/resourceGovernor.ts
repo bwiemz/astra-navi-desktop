@@ -1983,18 +1983,17 @@ export class ResourceGovernor {
   }
 
   /**
-   * Immediately evicts every `"reflex"` and `"vision"` GPU slot + GPU ONNX sessions on
-   * `ANTICHEAT_HID_LOCKED` so protected anti-cheat titles observe strictly `0 MiB` reflex/vision VRAM.
+   * Immediately evicts every `"reflex"` and `"vision"` GPU slot + GPU ONNX sessions to `0 MiB`
+   * WITHOUT latching `antiCheatHidLocked` (used by ordinary Emergency Reflex E-Stop and vault lock).
    */
-  async evictReflexForAntiCheatLock(reason = "ANTICHEAT_HID_LOCKED"): Promise<{
+  async evictReflexSlots(reason = "EMERGENCY_REFLEX_ESTOP"): Promise<{
     evictedIds: string[];
     freedVramBytes: number;
     remainingReflexVramBytes: number;
   }> {
-    void reason;
-    this.antiCheatHidLocked = true;
+    const evictLabel: "idle" | "anticheat-lock" =
+      reason === "ANTICHEAT_HID_LOCKED" ? "anticheat-lock" : "idle";
     this.reflexBrainDeferralUntilMs = 0;
-    this.lastAntiCheatEvictAtMs = this.now();
 
     const evictedIds: string[] = [];
     let freedVramBytes = 0;
@@ -2011,7 +2010,7 @@ export class ResourceGovernor {
       freedVramBytes += slot.vramBytes;
       evictedIds.push(slot.id);
       try {
-        await slot.onEvict?.("anticheat-lock");
+        await slot.onEvict?.(evictLabel);
       } catch {
         // Best-effort instant eviction.
       }
@@ -2025,6 +2024,22 @@ export class ResourceGovernor {
     }
 
     return { evictedIds, freedVramBytes, remainingReflexVramBytes };
+  }
+
+  /**
+   * Immediately evicts every `"reflex"` and `"vision"` GPU slot + GPU ONNX sessions on
+   * `ANTICHEAT_HID_LOCKED` and latches `antiCheatHidLocked = true` so protected anti-cheat
+   * titles observe strictly `0 MiB` reflex/vision VRAM and refuse re-allocation.
+   */
+  async evictReflexForAntiCheatLock(reason = "ANTICHEAT_HID_LOCKED"): Promise<{
+    evictedIds: string[];
+    freedVramBytes: number;
+    remainingReflexVramBytes: number;
+  }> {
+    void reason;
+    this.antiCheatHidLocked = true;
+    this.lastAntiCheatEvictAtMs = this.now();
+    return this.evictReflexSlots("ANTICHEAT_HID_LOCKED");
   }
 
   /** Releases the `ANTICHEAT_HID_LOCKED` latch once protected anti-cheat processes exit. */

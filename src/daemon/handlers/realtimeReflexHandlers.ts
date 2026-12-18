@@ -413,7 +413,8 @@ export function createRealtimeReflexHandlers(
       const receipt = livePlane.triggerPhysicalTakeover(tier);
       controlEpoch = Number(receipt.epoch);
     }
-    await deps.getResourceGovernor()?.evictReflexForAntiCheatLock("EMERGENCY_REFLEX_ESTOP");
+    // Evict GPU reflex slots to 0 MiB WITHOUT falsely latching antiCheatHidLocked!
+    await deps.getResourceGovernor()?.evictReflexSlots("EMERGENCY_REFLEX_ESTOP");
     try {
       await deps.onEstopTriggered?.(safeReason);
     } catch {
@@ -441,7 +442,6 @@ export function createRealtimeReflexHandlers(
     estopReason = null;
     const liveSubstrateLocked = readLiveTrack1Substrate()?.antiCheatHidLocked === true;
     if (!simulatedAntiCheatLock && !liveSubstrateLocked) {
-      deps.getResourceGovernor()?.clearAntiCheatLock();
       deps.getGameWatch()?.antiCheatGuard().shmemControlPlane()?.clearSafetyFlag(ShmemSafetyFlags.TAKEOVER_ABORT);
     }
     await emitHudUpdate();
@@ -483,6 +483,7 @@ export function createRealtimeReflexHandlers(
   const releaseLockedCaches = (): void => {
     simulatedLeaseApp = null;
     activeGraphId = null;
+    void deps.getResourceGovernor()?.evictReflexSlots("vault-locked").catch(() => undefined);
   };
 
   const buildRpcHandlers = (): Record<string, DaemonRpcHandler> => ({

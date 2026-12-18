@@ -28,7 +28,9 @@ import {
   writeShmemRegionFile,
 } from "../src/core/platform/nativeSubstrate.ts";
 import {
+  assertValidAstraReflexBinaryPath,
   AstraReflexProcessClient,
+  buildScrubbedAstraReflexEnv,
   COLD_START_COMPILE_BUDGET_MS,
   compileVoiceParamPatch,
   ReflexTunableParamsSchema,
@@ -398,6 +400,137 @@ describe("Phase v7.5 Track 2 — Reflex Engine, SPDX Pinning, Action DSL, NightW
       }
       const rt = await readShmemRegionFile(shmPath);
       expect((rt.controlPlane.safetyFlags() & ShmemSafetyFlags.ANTICHEAT_HID_LOCKED) !== 0).toBe(true);
+      await gov.dispose();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("closes all 7 #1141 security regressions: ordinary E-Stop antiCheat flag, rfdetr[plus] variants, scrubbed env/EPIPE, and Rust zero-touch/WASM/ONNX hardening", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "astra-v75-sec-reg-"));
+    try {
+      // Regression 4: Ordinary E-Stop evicts reflex GPU slots to 0 MiB WITHOUT falsely latching antiCheatHidLocked
+      const config = new ConfigStore(join(dir, "config.json"));
+      await config.load();
+      const gov = new ResourceGovernor();
+      await gov.arbitrateReflexSlot({
+        id: "reflex:live",
+        requestedVramBytes: Math.round(0.5 * GIB),
+        freeVramBytes: 16 * GIB,
+      });
+      const ctrl = createRealtimeReflexHandlers({
+        config,
+        isLocked: () => false,
+        getResourceGovernor: () => gov,
+        getGameWatch: () => null,
+      });
+      const estopRes = await ctrl.triggerEstop("ordinary_owner_estop");
+      expect(estopRes.ok).toBe(true);
+      expect(estopRes.status.estopActive).toBe(true);
+      expect(estopRes.status.reflexVramMb).toBe(0);
+      expect(estopRes.status.antiCheatHidLocked).toBe(false);
+      expect(gov.getReflexResourceStatus().antiCheatHidLocked).toBe(false);
+      expect((await ctrl.getHudPayload()).antiCheatHidLocked).toBe(false);
+
+      // Regression 6: auditOptInReflexModelPins rejects non-adjacent rfdetr[plus] variants inside allowedVariants
+      for (const badVar of ["2xl", "xl", "atto", "femto", "pico", "plus", "２ｘｌ"]) {
+        const res = auditOptInReflexModelPins([
+          {
+            id: `rfdetr-bad-${badVar}`,
+            name: "RF-DETR",
+            role: "s0-detector",
+            spdxLicense: "Apache-2.0",
+            hfRevision: "b2b16ff8c4287f5c7582fa9b4b97c4d9842f45d4",
+            allowedVariants: ["nano", "small", badVar],
+          },
+        ]);
+        expect(res.ok, `Expected RF-DETR allowedVariants containing ${badVar} to fail closed`).toBe(false);
+        expect(res.violations.some((v) => v.code === "forbidden_identifier")).toBe(true);
+      }
+
+      // Regression 7a: buildScrubbedAstraReflexEnv strips API keys, ASTRA_HANDS_AUTH_TOKEN, and LD_PRELOAD
+      const scrubbed = buildScrubbedAstraReflexEnv(
+        {
+          PATH: "/usr/bin",
+          HOME: "/tmp/safe-home",
+          OPENAI_API_KEY: "sk-secret-must-not-leak",
+          ASTRA_HANDS_AUTH_TOKEN: "tok-secret-must-not-leak",
+          LD_PRELOAD: "/tmp/evil.so",
+          ANTHROPIC_API_KEY: "sk-ant-secret",
+        },
+        "/usr/lib/libonnxruntime.so",
+      );
+      expect(scrubbed["OPENAI_API_KEY"]).toBeUndefined();
+      expect(scrubbed["ASTRA_HANDS_AUTH_TOKEN"]).toBeUndefined();
+      expect(scrubbed["LD_PRELOAD"]).toBeUndefined();
+      expect(scrubbed["ANTHROPIC_API_KEY"]).toBeUndefined();
+      expect(scrubbed["ORT_DYLIB_PATH"]).toBe("/usr/lib/libonnxruntime.so");
+
+      // Regression 7b: assertValidAstraReflexBinaryPath rejects relative/traversal/missing paths
+      expect(() => assertValidAstraReflexBinaryPath("relative/bin")).toThrow();
+      expect(() => assertValidAstraReflexBinaryPath("/usr/bin/../bin/sh")).toThrow();
+
+      // Regression 7c: early child exit rejects sendCommand cleanly without unhandled EPIPE crash
+      const trueBin = existsSync("/usr/bin/true") ? "/usr/bin/true" : "/bin/true";
+      if (existsSync(trueBin)) {
+        const ephemeral = new AstraReflexProcessClient({ binaryPath: trueBin });
+        await expect(ephemeral.sendCommand({ op: "health" }, 2_000)).rejects.toThrow();
+        await ephemeral.dispose();
+      }
+
+      // Regressions 1, 2, 3 live against compiled Rust release binary (if built)
+      const nativeBin = resolveAstraReflexBinaryPath(REPO_ROOT);
+      if (nativeBin) {
+        const client = new AstraReflexProcessClient({ binaryPath: nativeBin });
+        try {
+          // 1. Component-wrapped WASM binary rejected fail-closed
+          const compHeader = [0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00, 0x0a, 0x01, 0x00];
+          const compResp = await client.sendCommand<{ ok: boolean; error?: string }>({
+            op: "tick_tier_b",
+            wasm_bytes: compHeader,
+          });
+          expect(compResp.ok).toBe(false);
+
+          // 2a. /etc/passwd rejected before ORT opens it
+          const passwdResp = await client.sendCommand<{ ok: boolean; error?: string }>({
+            op: "detect_onnx",
+            mode: "detector",
+            model_path: "/etc/passwd",
+          });
+          expect(passwdResp.ok).toBe(false);
+          expect(String(passwdResp.error ?? "")).not.toContain("Protobuf");
+
+          // 2b. Huge width/height returns clean error instead of SIGABRT
+          const ovfResp = await client.sendCommand<{ ok: boolean; error?: string }>({
+            op: "detect_onnx",
+            mode: "detector",
+            width: 4294967295,
+            height: 4294967295,
+            bpp: 3,
+          });
+          expect(ovfResp.ok).toBe(false);
+
+          // 3. ANTICHEAT_HID_LOCKED blocks tick_tier_b (no outcome) & detect_onnx immediately
+          await client.estop("anticheat_hid_locked");
+          const lockedB = await client.sendCommand<{
+            ok: boolean;
+            result?: { halted?: boolean; outcome?: unknown };
+          }>({ op: "tick_tier_b", ttc_ms: 120 });
+          expect(lockedB.result?.halted).toBe(true);
+          expect(lockedB.result?.outcome).toBeUndefined();
+
+          const lockedOrt = await client.sendCommand<{ ok: boolean; error?: string }>({
+            op: "detect_onnx",
+            mode: "smoke_relu",
+            input: [-1, 2],
+          });
+          expect(lockedOrt.ok).toBe(false);
+          expect(String(lockedOrt.error ?? "")).toContain("ANTICHEAT_HID_LOCKED");
+        } finally {
+          await client.dispose();
+        }
+      }
+
       await gov.dispose();
     } finally {
       await rm(dir, { recursive: true, force: true });

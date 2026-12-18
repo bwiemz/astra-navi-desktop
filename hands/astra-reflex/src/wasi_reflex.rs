@@ -3,9 +3,14 @@
 //! `4 MiB` linear memory ceiling (`trap-on-grow-failure=y`), and `.wasm` -> `.cwasm` AOT precompilation.
 
 use std::env;
+use std::fs::{DirBuilder, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
+
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -15,6 +20,7 @@ use crate::shm::monotonic_raw_ns;
 
 pub const TIER_B_FUEL_LIMIT: u64 = 50_000;
 pub const TIER_B_MAX_MEMORY_BYTES: u64 = 4_194_304; // 4 MiB
+pub const MAX_WASM_MODULE_BYTES: usize = 4 * 1024 * 1024; // 4 MiB hard input cap
 
 #[derive(Debug, Error)]
 pub enum WasiReflexError {
@@ -191,12 +197,27 @@ pub fn probe_wasmtime_health() -> WasmtimeHealthInfo {
     }
 }
 
-/// Parses a core WebAssembly module's Import Section (section id 2) to list all `(module, name)` imports.
+/// Parses a core WebAssembly v1 module's Import Section (section id 2) to list all `(module, name)` imports.
+/// Fail-closed: rejects oversized payloads (`> 4 MiB`), WASM Component Model binaries (`\0asm\x0d...`),
+/// and non-core section IDs (`> 12`).
 pub fn inspect_wasm_imports(wasm: &[u8]) -> Result<Vec<(String, String)>, WasiReflexError> {
+    if wasm.len() > MAX_WASM_MODULE_BYTES {
+        return Err(WasiReflexError::InvalidWasm(format!(
+            "WASM payload exceeds {} byte limit (got {} bytes)",
+            MAX_WASM_MODULE_BYTES,
+            wasm.len()
+        )));
+    }
     if wasm.len() < 8 || &wasm[0..4] != b"\x00asm" {
         return Err(WasiReflexError::InvalidWasm(
             "missing \\0asm magic header".to_string(),
         ));
+    }
+    if wasm[4..8] != [0x01, 0x00, 0x00, 0x00] {
+        return Err(WasiReflexError::InvalidWasm(format!(
+            "unsupported WASM binary version {:?} (only core WebAssembly v1 modules are permitted; component binaries rejected fail-closed)",
+            &wasm[4..8]
+        )));
     }
     let mut pos = 8usize;
     let mut imports = Vec::new();
@@ -204,6 +225,11 @@ pub fn inspect_wasm_imports(wasm: &[u8]) -> Result<Vec<(String, String)>, WasiRe
     while pos < wasm.len() {
         let section_id = wasm[pos];
         pos += 1;
+        if section_id > 12 {
+            return Err(WasiReflexError::InvalidWasm(format!(
+                "unsupported non-core WASM section id 0x{section_id:02x}"
+            )));
+        }
         let sec_len = read_uleb128(wasm, &mut pos)? as usize;
         if pos + sec_len > wasm.len() {
             return Err(WasiReflexError::InvalidWasm(
@@ -434,7 +460,8 @@ impl WasiReflexHost {
         })
     }
 
-    /// Validates zero imports, writes `.wasm`, precompiles to `.cwasm`, and returns a warm handle.
+    /// Validates core v1 header, size cap (`<= 4 MiB`), and zero imports, writes `.wasm` with
+    /// owner-only `0o700`/`0o600` symlink-proof perms, precompiles to `.cwasm`, and returns a warm handle.
     pub fn prepare_controller(&self, wasm_bytes: &[u8]) -> Result<PreparedWasiController, WasiReflexError> {
         enforce_zero_imports(wasm_bytes)?;
         let dir = env::temp_dir().join(format!(
@@ -442,10 +469,24 @@ impl WasiReflexHost {
             std::process::id(),
             monotonic_raw_ns()
         ));
-        std::fs::create_dir_all(&dir)?;
+        let mut dir_builder = DirBuilder::new();
+        #[cfg(unix)]
+        {
+            dir_builder.mode(0o700);
+        }
+        dir_builder.create(&dir)?;
         let wasm_path = dir.join("controller.wasm");
         let cwasm_path = dir.join("controller.cwasm");
-        std::fs::write(&wasm_path, wasm_bytes)?;
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut f = opts.open(&wasm_path)?;
+        f.write_all(wasm_bytes)?;
+        f.flush()?;
+        drop(f);
         self.compile_to_cwasm(&wasm_path, &cwasm_path)?;
         Ok(PreparedWasiController {
             host: WasiReflexHost {
@@ -884,5 +925,33 @@ mod tests {
         assert_eq!(fs_res.trap_kind, Some(WasiTrapKind::ForbiddenImportDenied));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_component_wrapped_imports_and_oversized_wasm_fail_closed() {
+        // 1. Core module importing wasi_snapshot_preview1::path_open wrapped inside a WASM Component (\0asm\x0d\x00\x01\x00, section 0x01)
+        let inner = build_hostile_wasi_import_wasm("wasi_snapshot_preview1", "path_open");
+        let mut comp_wrapped = vec![0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00];
+        push_section(&mut comp_wrapped, 0x01, &inner);
+        assert!(matches!(
+            enforce_zero_imports(&comp_wrapped),
+            Err(WasiReflexError::InvalidWasm(_))
+        ));
+
+        // 2. WASM Component declaring Component Import Section 0x0a
+        let mut comp_import = vec![0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00];
+        push_section(&mut comp_import, 0x0a, &[0x00]);
+        assert!(matches!(
+            enforce_zero_imports(&comp_import),
+            Err(WasiReflexError::InvalidWasm(_))
+        ));
+
+        // 3. Oversized > 4 MiB WASM payload rejected fail-closed
+        let mut huge = vec![0u8; MAX_WASM_MODULE_BYTES + 16];
+        huge[0..8].copy_from_slice(&WASM_HEADER);
+        assert!(matches!(
+            enforce_zero_imports(&huge),
+            Err(WasiReflexError::InvalidWasm(_))
+        ));
     }
 }

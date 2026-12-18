@@ -19,8 +19,8 @@ import type {
  *   `Settings -> Real-Time Reflex & Input`
  *
  * Security invariants:
- * - Every `ipcMain.handle` enforces `assertSettingsWindow(event)` (except the Stage HUD fail-safe
- *   E-Stop channel `reflex:hud-estop`, which explicitly accepts either the Stage or Settings window).
+ * - Every `ipcMain.handle` enforces `assertSettingsWindow(event)` (Stage HUD fail-safe E-Stop
+ *   `reflex:hud-estop` is registered in `src/main/desktopIpc.ts` guarded strictly by `fromMainWindow(event)`).
  * - Every mutating configuration handler (`configure`, `updateParams`, `clearEstop`) enforces
  *   `assertDataUnlocked(...)`.
  * - Fail-safe **Emergency Reflex E-Stop** (`estop` / `reflex:hud-estop`) is ALWAYS permitted even
@@ -43,9 +43,6 @@ export interface RealtimeReflexIpcDeps {
   readonly assertSettingsWindow: (
     event: Electron.IpcMainInvokeEvent | Electron.IpcMainEvent,
   ) => void;
-  readonly assertTrustedWindow?: (
-    event: Electron.IpcMainInvokeEvent | Electron.IpcMainEvent,
-  ) => void;
   readonly assertDataUnlocked: (actionLabel: string) => void;
   readonly isDataLocked?: () => boolean;
   readonly resourceGovernor?: () => ResourceGovernor | null;
@@ -57,13 +54,17 @@ export interface RealtimeReflexIpcDeps {
   readonly fallbackController?: RealtimeReflexController;
 }
 
+export interface RealtimeReflexIpcHandle {
+  readonly triggerEstop: (reason?: string) => Promise<RealtimeReflexActionResult>;
+}
+
 function asRecord(raw: unknown): Record<string, unknown> {
   return raw && typeof raw === "object" && !Array.isArray(raw)
     ? (raw as Record<string, unknown>)
     : {};
 }
 
-export function registerRealtimeReflexIpc(deps: RealtimeReflexIpcDeps): void {
+export function registerRealtimeReflexIpc(deps: RealtimeReflexIpcDeps): RealtimeReflexIpcHandle {
   const { config, assertSettingsWindow, assertDataUnlocked } = deps;
   const localController: RealtimeReflexController =
     deps.fallbackController ??
@@ -226,13 +227,7 @@ export function registerRealtimeReflexIpc(deps: RealtimeReflexIpcDeps): void {
     },
   );
 
-  // Stage HUD fail-safe Emergency E-Stop shortcut (safe even while vault is locked;
-  // rejects untrusted external frames via assertTrustedWindow when supplied).
-  ipcMain.handle(
-    REALTIME_REFLEX_IPC_CHANNELS.hudEstop,
-    async (event, rawReason?: unknown): Promise<RealtimeReflexActionResult> => {
-      deps.assertTrustedWindow?.(event);
-      return runEstop(typeof rawReason === "string" ? rawReason : "stage_hud_reflex_estop");
-    },
-  );
+  return {
+    triggerEstop: (reason?: string) => runEstop(reason ?? "stage_hud_reflex_estop"),
+  };
 }

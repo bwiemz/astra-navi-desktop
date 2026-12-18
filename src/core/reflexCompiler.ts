@@ -1,11 +1,12 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { existsSync, lstatSync } from "node:fs";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { createInterface, type Interface as ReadlineInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
+import { scrubNativeHelperEnv } from "./platform/nativeSubstrate.ts";
 import { withoutUnseen } from "./unseen.ts";
 import {
   parseReflexActionDsl,
@@ -1030,9 +1031,88 @@ export function resolveAstraReflexBinaryPath(repoRoot?: string): string | null {
   return null;
 }
 
+// eslint-disable-next-line no-control-regex
+const REFLEX_BIN_CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/;
+
+/** Minimal allowlist of safe environment keys forwarded to `astra-reflex` after `scrubNativeHelperEnv`. */
+const SAFE_REFLEX_CHILD_ENV_KEYS = [
+  "PATH",
+  "HOME",
+  "USER",
+  "LOGNAME",
+  "TMPDIR",
+  "TMP",
+  "TEMP",
+  "XDG_RUNTIME_DIR",
+  "LANG",
+  "LC_ALL",
+  "CUDA_VISIBLE_DEVICES",
+  "SYSTEMROOT",
+  "SystemRoot",
+  "WINDIR",
+] as const;
+
+export function buildScrubbedAstraReflexEnv(
+  baseEnv: NodeJS.ProcessEnv = process.env,
+  ortLibPath?: string,
+): NodeJS.ProcessEnv {
+  const scrubbed = scrubNativeHelperEnv(baseEnv);
+  const out: NodeJS.ProcessEnv = {};
+  for (const key of SAFE_REFLEX_CHILD_ENV_KEYS) {
+    const val = scrubbed[key];
+    if (typeof val === "string" && !REFLEX_BIN_CONTROL_CHARS_RE.test(val)) {
+      out[key] = val;
+    }
+  }
+  const explicitWasmtime = scrubbed["WASMTIME_BIN"];
+  if (
+    typeof explicitWasmtime === "string" &&
+    explicitWasmtime.trim().length > 0 &&
+    isAbsolute(explicitWasmtime.trim()) &&
+    !REFLEX_BIN_CONTROL_CHARS_RE.test(explicitWasmtime) &&
+    !explicitWasmtime.split(/[\\/]/).includes("..")
+  ) {
+    out["WASMTIME_BIN"] = explicitWasmtime.trim();
+  }
+  if (
+    typeof ortLibPath === "string" &&
+    ortLibPath.trim().length > 0 &&
+    isAbsolute(ortLibPath.trim()) &&
+    !REFLEX_BIN_CONTROL_CHARS_RE.test(ortLibPath) &&
+    !ortLibPath.split(/[\\/]/).includes("..")
+  ) {
+    out["ORT_DYLIB_PATH"] = ortLibPath.trim();
+  }
+  return out;
+}
+
+export function assertValidAstraReflexBinaryPath(binaryPath: string): string {
+  const trimmed = binaryPath.trim();
+  if (!trimmed || REFLEX_BIN_CONTROL_CHARS_RE.test(trimmed)) {
+    throw new Error("Refused invalid astra-reflex binaryPath (empty or control chars).");
+  }
+  if (!isAbsolute(trimmed)) {
+    throw new Error("Refused non-absolute astra-reflex binaryPath.");
+  }
+  if (trimmed.split(/[\\/]/).includes("..")) {
+    throw new Error("Refused astra-reflex binaryPath containing '..' traversal.");
+  }
+  let st: ReturnType<typeof lstatSync>;
+  try {
+    st = lstatSync(trimmed);
+  } catch {
+    throw new Error(`astra-reflex binary not found: ${trimmed}`);
+  }
+  if (st.isSymbolicLink() || !st.isFile()) {
+    throw new Error("Refused astra-reflex binaryPath that is a symlink or not a regular file.");
+  }
+  return trimmed;
+}
+
 /**
  * Persistent NDJSON stdio client driving the native Rust `hands/astra-reflex` binary.
- * Zero shell invocation, bounded request queue, instant `estop()` and clean teardown (`0` orphans).
+ * Zero shell invocation, scrubbed allowlist child env (zero parent API keys / `LD_PRELOAD`),
+ * fail-closed binary validation, clean EPIPE/exit rejection, and clean teardown (`0` orphans).
  */
 export class AstraReflexProcessClient {
   private readonly binaryPath: string;
@@ -1055,22 +1135,39 @@ export class AstraReflexProcessClient {
     return this.child !== null && this.child.exitCode === null;
   }
 
+  private rejectAllWaiters(err: Error): void {
+    while (this.waiters.length > 0) {
+      this.waiters.shift()?.reject(err);
+    }
+  }
+
   start(): void {
     if (this.child && this.child.exitCode === null) return;
+    const safeBinaryPath = assertValidAstraReflexBinaryPath(this.binaryPath);
     const args = ["serve"];
     if (this.shmPath) args.push("--shm", this.shmPath);
-    const env: NodeJS.ProcessEnv = { ...process.env };
-    if (this.ortLibPath) env["ORT_DYLIB_PATH"] = this.ortLibPath;
-    const child = spawn(this.binaryPath, args, {
+    const env = buildScrubbedAstraReflexEnv(process.env, this.ortLibPath);
+    const child = spawn(safeBinaryPath, args, {
       stdio: ["pipe", "pipe", "pipe"],
       shell: false,
       windowsHide: true,
       env,
     });
     this.child = child;
-    if (!child.stdout) {
-      throw new Error("astra-reflex child process started without stdout pipe.");
+    if (!child.stdout || !child.stdin) {
+      throw new Error("astra-reflex child process started without stdio pipes.");
     }
+    // Always attach error handlers on child & stdin so early child exit / EPIPE rejects cleanly
+    // instead of crashing Node with an unhandled stream error event.
+    child.on("error", (err) => {
+      this.rl?.close();
+      this.rl = null;
+      if (this.child === child) this.child = null;
+      this.rejectAllWaiters(err instanceof Error ? err : new Error(String(err)));
+    });
+    child.stdin.on("error", (err) => {
+      this.rejectAllWaiters(err instanceof Error ? err : new Error(String(err)));
+    });
     this.rl = createInterface({ input: child.stdout });
     this.rl.on("line", (line) => {
       const waiter = this.waiters.shift();
@@ -1084,10 +1181,8 @@ export class AstraReflexProcessClient {
     child.once("exit", () => {
       this.rl?.close();
       this.rl = null;
-      this.child = null;
-      while (this.waiters.length > 0) {
-        this.waiters.shift()?.reject(new Error("astra-reflex process exited"));
-      }
+      if (this.child === child) this.child = null;
+      this.rejectAllWaiters(new Error("astra-reflex process exited"));
     });
   }
 
@@ -1098,11 +1193,17 @@ export class AstraReflexProcessClient {
     if (!this.child || this.child.exitCode !== null) {
       this.start();
     }
-    const stdin = this.child?.stdin;
-    if (!stdin) throw new Error("astra-reflex stdin unavailable");
+    const child = this.child;
+    const stdin = child?.stdin;
+    if (!child || !stdin || child.killed || child.exitCode !== null || stdin.destroyed || !stdin.writable) {
+      throw new Error("astra-reflex stdin unavailable");
+    }
 
     return new Promise<T>((resolveResp, rejectResp) => {
+      let settled = false;
       const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
         const idx = this.waiters.findIndex((w) => w.resolve === onResolve);
         if (idx >= 0) this.waiters.splice(idx, 1);
         rejectResp(new Error(`astra-reflex command timed out after ${timeoutMs}ms`));
@@ -1110,15 +1211,31 @@ export class AstraReflexProcessClient {
       timer.unref?.();
 
       const onResolve = (v: Record<string, unknown>): void => {
+        if (settled) return;
+        settled = true;
         clearTimeout(timer);
         resolveResp(v as T);
       };
       const onReject = (err: Error): void => {
+        if (settled) return;
+        settled = true;
         clearTimeout(timer);
         rejectResp(err);
       };
       this.waiters.push({ resolve: onResolve, reject: onReject });
-      stdin.write(`${JSON.stringify(payload)}\n`);
+      try {
+        stdin.write(`${JSON.stringify(payload)}\n`, (writeErr) => {
+          if (writeErr) {
+            const idx = this.waiters.findIndex((w) => w.resolve === onResolve);
+            if (idx >= 0) this.waiters.splice(idx, 1);
+            onReject(writeErr instanceof Error ? writeErr : new Error(String(writeErr)));
+          }
+        });
+      } catch (err) {
+        const idx = this.waiters.findIndex((w) => w.resolve === onResolve);
+        if (idx >= 0) this.waiters.splice(idx, 1);
+        onReject(err instanceof Error ? err : new Error(String(err)));
+      }
     });
   }
 

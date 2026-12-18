@@ -895,6 +895,31 @@ export function auditOptInReflexModelPins(
         });
       }
     }
+    // Explicitly enforce RF-DETR Apache-2.0 variant allowlist: reject rfdetr[plus] variants
+    // (plus, atto, femto, pico, xl, 2xl) even when listed non-adjacently inside `allowedVariants`.
+    if (/(?<![A-Za-z])rf[\s_-]?detr(?![A-Za-z])/i.test(identity)) {
+      const forbiddenRfDetrVariants = new Set(["plus", "atto", "femto", "pico", "xl", "2xl"]);
+      for (const rawVariant of entry.allowedVariants ?? []) {
+        const cleanVariant = withoutUnseen(rawVariant.normalize("NFKC")).trim().toLowerCase();
+        if (forbiddenRfDetrVariants.has(cleanVariant) || cleanVariant.includes("plus")) {
+          entryViolations.push({
+            presetId: id,
+            code: "forbidden_identifier",
+            detail: `Reflex pin "${id}" declares PML-1.0 rfdetr[plus] variant "${rawVariant}" in allowedVariants.`,
+          });
+        }
+      }
+      const onnxRef = withoutUnseen(
+        `${entry.onnxFile?.filePath ?? ""} ${entry.onnxFile?.url ?? ""}`.normalize("NFKC"),
+      ).toLowerCase();
+      if (/(?:^|[/_.-])(?:plus|atto|femto|pico|xl|2xl)(?:[/_.-]|$)/.test(onnxRef)) {
+        entryViolations.push({
+          presetId: id,
+          code: "forbidden_identifier",
+          detail: `Reflex pin "${id}" ONNX artifact references a PML-1.0 rfdetr[plus] variant.`,
+        });
+      }
+    }
     for (const { label, re } of BLOCKED_LICENSE_RES) {
       if (re.test(cleanNotes)) {
         entryViolations.push({

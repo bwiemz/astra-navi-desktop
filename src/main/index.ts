@@ -2310,6 +2310,7 @@ async function main(): Promise<void> {
       sendPresence,
     }),
     openSettings: () => settings.openSettings(),
+    triggerReflexHudEstop: (reason) => settings.triggerReflexEstop(reason),
     importModel,
     importModelFile,
     aiReportContext: () =>

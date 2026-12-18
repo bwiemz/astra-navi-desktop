@@ -5,9 +5,12 @@
 //! - `astra-reflex serve [--shm <path>]`
 //! - `astra-reflex bench-p2a --tier <a|b> --trials <N>`
 
-use std::io::{self, BufRead, Write};
-use std::path::PathBuf;
+use std::io::{self, BufRead, Read, Write};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -30,10 +33,130 @@ use astra_reflex::shm::{
     monotonic_raw_ns,
 };
 use astra_reflex::wasi_reflex::{
-    PreparedWasiController, WasiReflexHost, build_valid_reflex_tick_wasm, probe_wasmtime_health,
+    MAX_WASM_MODULE_BYTES, PreparedWasiController, WasiReflexHost, build_valid_reflex_tick_wasm,
+    probe_wasmtime_health,
 };
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+const MAX_NDJSON_LINE_BYTES: usize = 2 * 1024 * 1024; // 2 MiB max NDJSON line
+const MAX_PIXEL_DIM: usize = 4096;
+const MAX_PIXEL_BUFFER_BYTES: usize = 64 * 1024 * 1024; // 64 MiB max raw frame buffer
+const MAX_ONNX_MODEL_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB max ONNX file
+
+fn validate_pixel_buffer_len(width: usize, height: usize, bpp: usize) -> Result<usize, String> {
+    if width == 0 || height == 0 || width > MAX_PIXEL_DIM || height > MAX_PIXEL_DIM {
+        return Err(format!(
+            "invalid frame dimensions {width}x{height} (must be 1..={MAX_PIXEL_DIM})"
+        ));
+    }
+    if bpp != 3 && bpp != 4 {
+        return Err(format!("unsupported bpp {bpp} (must be 3 or 4)"));
+    }
+    let total = width
+        .checked_mul(height)
+        .and_then(|px| px.checked_mul(bpp))
+        .ok_or_else(|| "frame dimensions overflow pixel buffer size".to_string())?;
+    if total > MAX_PIXEL_BUFFER_BYTES {
+        return Err(format!(
+            "pixel buffer {total} bytes exceeds {MAX_PIXEL_BUFFER_BYTES} byte limit"
+        ));
+    }
+    Ok(total)
+}
+
+fn validate_safe_onnx_model_path(raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("invalid model_path: empty or contains control characters".to_string());
+    }
+    let path = Path::new(trimmed);
+    if !path.is_absolute() {
+        return Err("refused non-absolute ONNX model_path".to_string());
+    }
+    let ext_ok = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("onnx"));
+    if !ext_ok {
+        return Err("refused ONNX model_path without .onnx extension".to_string());
+    }
+    let mut prefix = PathBuf::new();
+    let components: Vec<Component<'_>> = path.components().collect();
+    if components.len() < 2 {
+        return Err("refused invalid ONNX model_path".to_string());
+    }
+    for (idx, comp) in components.iter().enumerate() {
+        if matches!(comp, Component::ParentDir) {
+            return Err("refused ONNX model_path containing '..' traversal".to_string());
+        }
+        prefix.push(comp.as_os_str());
+        if idx > 0 {
+            let meta = std::fs::symlink_metadata(&prefix)
+                .map_err(|e| format!("ONNX model_path component inaccessible: {e}"))?;
+            if meta.file_type().is_symlink() {
+                return Err("refused ONNX model_path traversing or targeting a symlink".to_string());
+            }
+        }
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts
+        .open(path)
+        .map_err(|e| format!("failed to open ONNX model_path safely: {e}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("failed to stat ONNX model_path: {e}"))?;
+    if !meta.is_file() {
+        return Err("refused ONNX model_path that is not a regular file".to_string());
+    }
+    if meta.len() == 0 || meta.len() > MAX_ONNX_MODEL_BYTES {
+        return Err(format!(
+            "refused ONNX model_path size {} bytes (must be 1..={MAX_ONNX_MODEL_BYTES})",
+            meta.len()
+        ));
+    }
+    Ok(path.to_path_buf())
+}
+
+fn read_bounded_ndjson_line<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> io::Result<Option<Result<String, String>>> {
+    let mut buf = Vec::new();
+    let cap = (max_bytes + 1) as u64;
+    let n = reader.take(cap).read_until(b'\n', &mut buf)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > max_bytes {
+        if !buf.ends_with(b"\n") {
+            // Drain remainder of the oversized line in fixed chunks without allocating.
+            loop {
+                let chunk = reader.fill_buf()?;
+                if chunk.is_empty() {
+                    break;
+                }
+                if let Some(nl) = chunk.iter().position(|&b| b == b'\n') {
+                    reader.consume(nl + 1);
+                    break;
+                }
+                let len = chunk.len();
+                reader.consume(len);
+            }
+        }
+        return Ok(Some(Err(format!(
+            "NDJSON request line exceeded {max_bytes} byte limit"
+        ))));
+    }
+    match String::from_utf8(buf) {
+        Ok(s) => Ok(Some(Ok(s))),
+        Err(_) => Ok(Some(Err("NDJSON request line is not valid UTF-8".to_string()))),
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct BenchP2aResult {
@@ -199,8 +322,23 @@ impl ServerContext {
         serde_json::to_value(snap).map_err(|e| e.to_string())
     }
 
+    fn is_anticheat_locked(&self) -> bool {
+        (self.shm.safety_flags() & SAFETY_ANTICHEAT_HID_LOCKED) != 0
+    }
+
     fn op_tick_tier_a(&mut self, params: &Value) -> Result<Value, String> {
         let t0 = monotonic_raw_ns();
+        if self.is_anticheat_locked() {
+            return Ok(json!({
+                "committed": false,
+                "halted": true,
+                "commit_error": "ANTICHEAT_HID_LOCKED: zero-touch lockout active",
+                "effective_action_dsl": ActionDsl::N.to_dsl_string(),
+                "control_epoch": self.shm.current_epoch(),
+                "safety_flags": self.shm.safety_flags(),
+                "latency_ms": (monotonic_raw_ns().saturating_sub(t0)) as f64 / 1_000_000.0,
+            }));
+        }
         self.tick_seq = self.tick_seq.wrapping_add(1);
         let now_ms = params
             .get("now_ms")
@@ -219,13 +357,20 @@ impl ServerContext {
                 .tick_features(&feats, now_ms, expected_hash)
                 .map_err(|e| e.to_string())?
         } else if let Some(pixels_val) = params.get("pixels").and_then(Value::as_array) {
+            let width = params.get("width").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let height = params.get("height").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let bpp = params.get("bpp").and_then(Value::as_u64).unwrap_or(3) as usize;
+            let expected_len = validate_pixel_buffer_len(width, height, bpp)?;
+            if pixels_val.len() > MAX_PIXEL_BUFFER_BYTES || pixels_val.len() < expected_len {
+                return Err(format!(
+                    "invalid pixel array length {} (expected >= {expected_len}, <= {MAX_PIXEL_BUFFER_BYTES})",
+                    pixels_val.len()
+                ));
+            }
             let pixels: Vec<u8> = pixels_val
                 .iter()
                 .map(|v| v.as_u64().unwrap_or(0).min(255) as u8)
                 .collect();
-            let width = params.get("width").and_then(Value::as_u64).unwrap_or(0) as usize;
-            let height = params.get("height").and_then(Value::as_u64).unwrap_or(0) as usize;
-            let bpp = params.get("bpp").and_then(Value::as_u64).unwrap_or(3) as usize;
             let flow_vy = params.get("flow_vy").and_then(Value::as_f64).unwrap_or(0.0) as f32;
             let ttc_ms = params
                 .get("ttc_ms")
@@ -281,7 +426,25 @@ impl ServerContext {
     }
 
     fn op_tick_tier_b(&mut self, params: &Value) -> Result<Value, String> {
+        // Hard zero-touch anti-cheat invariant: NEVER execute wasmtime or compile WASM while locked.
+        if self.is_anticheat_locked() {
+            self.wasi_controller = None;
+            return Ok(json!({
+                "committed": false,
+                "halted": true,
+                "commit_error": "ANTICHEAT_HID_LOCKED: zero-touch lockout forbids Tier-B WASI execution",
+                "control_epoch": self.shm.current_epoch(),
+                "safety_flags": self.shm.safety_flags(),
+            }));
+        }
         if let Some(bytes_arr) = params.get("wasm_bytes").and_then(Value::as_array) {
+            if bytes_arr.len() > MAX_WASM_MODULE_BYTES {
+                return Err(format!(
+                    "wasm_bytes exceeds {} byte limit (got {})",
+                    MAX_WASM_MODULE_BYTES,
+                    bytes_arr.len()
+                ));
+            }
             let wasm: Vec<u8> = bytes_arr
                 .iter()
                 .map(|v| v.as_u64().unwrap_or(0).min(255) as u8)
@@ -349,6 +512,10 @@ impl ServerContext {
     }
 
     fn op_detect_onnx(&mut self, params: &Value) -> Result<Value, String> {
+        // Hard zero-touch anti-cheat invariant: NEVER load or invoke ORT while ANTICHEAT_HID_LOCKED.
+        if self.is_anticheat_locked() {
+            return Err("ANTICHEAT_HID_LOCKED: zero-touch lockout forbids ONNX inference".to_string());
+        }
         let rt = self
             .ort
             .as_ref()
@@ -458,21 +625,28 @@ impl ServerContext {
                 let width = params.get("width").and_then(Value::as_u64).unwrap_or(64) as usize;
                 let height = params.get("height").and_then(Value::as_u64).unwrap_or(48) as usize;
                 let bpp = params.get("bpp").and_then(Value::as_u64).unwrap_or(3) as usize;
-                let pixels: Vec<u8> = params
-                    .get("pixels")
-                    .and_then(Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .map(|v| v.as_u64().unwrap_or(0).min(255) as u8)
-                            .collect()
-                    })
-                    .unwrap_or_else(|| vec![128u8; width * height * bpp]);
+                let expected_len = validate_pixel_buffer_len(width, height, bpp)?;
+                let pixels: Vec<u8> = if let Some(arr) = params.get("pixels").and_then(Value::as_array) {
+                    if arr.len() > MAX_PIXEL_BUFFER_BYTES {
+                        return Err(format!(
+                            "pixels array {} exceeds {} byte limit",
+                            arr.len(),
+                            MAX_PIXEL_BUFFER_BYTES
+                        ));
+                    }
+                    arr.iter()
+                        .map(|v| v.as_u64().unwrap_or(0).min(255) as u8)
+                        .collect()
+                } else {
+                    vec![128u8; expected_len]
+                };
                 let prep = preprocess_detector_frame(arch, &pixels, width, height, bpp)
                     .map_err(|e| e.to_string())?;
 
                 if let Some(model_path) = params.get("model_path").and_then(Value::as_str) {
+                    let safe_model_path = validate_safe_onnx_model_path(model_path)?;
                     let session = rt
-                        .create_session_from_file(std::path::Path::new(model_path), true, 2)
+                        .create_session_from_file(&safe_model_path, true, 2)
                         .map_err(|e| e.to_string())?;
                     let in_name = session
                         .input_names()
@@ -587,6 +761,10 @@ impl ServerContext {
             }
         };
 
+        if (flag & SAFETY_ANTICHEAT_HID_LOCKED) != 0 {
+            // Immediately drop cached WASI controller so zero reflex state persists during anti-cheat lockout.
+            self.wasi_controller = None;
+        }
         let receipt = self.shm.trigger_estop(flag);
         serde_json::to_value(receipt).map_err(|e| e.to_string())
     }
@@ -801,19 +979,26 @@ fn main() {
                 }
             };
             let stdin = io::stdin();
+            let mut reader = io::BufReader::new(stdin.lock());
             let stdout = io::stdout();
             let mut out = io::BufWriter::new(stdout.lock());
-            for line_res in stdin.lock().lines() {
-                let Ok(line) = line_res else {
-                    break;
-                };
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let resp = match serde_json::from_str::<Value>(trimmed) {
-                    Ok(val) => ctx.handle_request(val),
-                    Err(e) => json!({ "id": null, "ok": false, "error": format!("invalid JSON: {e}") }),
+            while let Ok(Some(next)) =
+                read_bounded_ndjson_line(&mut reader, MAX_NDJSON_LINE_BYTES)
+            {
+                let resp = match next {
+                    Ok(line) => {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        match serde_json::from_str::<Value>(trimmed) {
+                            Ok(val) => ctx.handle_request(val),
+                            Err(e) => {
+                                json!({ "id": null, "ok": false, "error": format!("invalid JSON: {e}") })
+                            }
+                        }
+                    }
+                    Err(err_msg) => json!({ "id": null, "ok": false, "error": err_msg }),
                 };
                 if writeln!(out, "{}", resp).is_err() || out.flush().is_err() {
                     break;
@@ -968,5 +1153,78 @@ mod tests {
         assert_eq!(bp["ok"], true);
         assert_eq!(bp["result"]["trials"], 20);
         assert_eq!(bp["result"]["commits_ok"], 20);
+    }
+
+    #[test]
+    fn enforces_model_path_pixel_overflow_bounded_ndjson_and_anticheat_zero_touch() {
+        let mut ctx = ServerContext::new(None).expect("server context");
+
+        // Blocker 2a: /etc/passwd and traversal rejected BEFORE ORT CreateSession
+        for bad_path in ["/etc/passwd", "../../../../../../etc/passwd", "relative.onnx"] {
+            let res = ctx.handle_request(json!({
+                "id": 101,
+                "op": "detect_onnx",
+                "params": { "mode": "detector", "model_path": bad_path }
+            }));
+            assert_eq!(res["ok"], false, "expected {bad_path} to fail closed");
+            let err_str = res["error"].as_str().unwrap_or("");
+            assert!(
+                !err_str.contains("Protobuf"),
+                "ORT should never have opened {bad_path}: {err_str}"
+            );
+        }
+
+        // Blocker 2b: extreme width/height overflow returns clean JSON error instead of SIGABRT
+        let ovf = ctx.handle_request(json!({
+            "id": 102,
+            "op": "detect_onnx",
+            "params": { "mode": "detector", "width": 4294967295u64, "height": 4294967295u64, "bpp": 3 }
+        }));
+        assert_eq!(ovf["ok"], false);
+
+        // Blocker 2c: bounded stdin reader rejects oversized NDJSON line cleanly
+        let big = format!("{}\n{{\"op\":\"health\"}}\n", "a".repeat(256));
+        let mut cursor = io::Cursor::new(big.into_bytes());
+        let first = read_bounded_ndjson_line(&mut cursor, 64).expect("read 1");
+        assert!(matches!(first, Some(Err(_))));
+        let second = read_bounded_ndjson_line(&mut cursor, 64).expect("read 2");
+        assert!(matches!(second, Some(Ok(ref s)) if s.contains("health")));
+
+        // Blocker 3: ANTICHEAT_HID_LOCKED drops wasi_controller and short-circuits tick_tier_a,
+        // tick_tier_b, and detect_onnx with ZERO ORT / ZERO wasmtime execution!
+        let prime = ctx.handle_request(json!({
+            "id": 103,
+            "op": "tick_tier_b",
+            "params": { "ttc_ms": 120.0 }
+        }));
+        assert_eq!(prime["ok"], true);
+        assert!(ctx.wasi_controller.is_some());
+
+        let ac = ctx.handle_request(json!({
+            "id": 104,
+            "op": "estop",
+            "params": { "flag": "anticheat_hid_locked" }
+        }));
+        assert_eq!(ac["ok"], true);
+        assert!(ctx.wasi_controller.is_none(), "wasi_controller must be dropped on anticheat lock");
+
+        let tb_blocked = ctx.handle_request(json!({
+            "id": 105,
+            "op": "tick_tier_b",
+            "params": { "ttc_ms": 120.0 }
+        }));
+        assert_eq!(tb_blocked["ok"], true);
+        assert_eq!(tb_blocked["result"]["committed"], false);
+        assert_eq!(tb_blocked["result"]["halted"], true);
+        assert!(tb_blocked["result"].get("outcome").is_none(), "wasmtime must NOT run while anticheat locked");
+        assert!(ctx.wasi_controller.is_none());
+
+        let ort_blocked = ctx.handle_request(json!({
+            "id": 106,
+            "op": "detect_onnx",
+            "params": { "mode": "smoke_relu", "input": [-1.0, 2.0] }
+        }));
+        assert_eq!(ort_blocked["ok"], false);
+        assert!(ort_blocked["error"].as_str().unwrap_or("").contains("ANTICHEAT_HID_LOCKED"));
     }
 }

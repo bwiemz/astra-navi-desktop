@@ -789,6 +789,7 @@ export class AstraDaemon {
       this.v5Handlers.subWorkerCow.abortAll("vault-locked");
       this.v5Handlers.visionVpi.releaseLockedCaches();
       void this.v5Handlers.visionVpi.pause("vault-locked").catch(() => undefined);
+      this.v5Handlers.realtimeReflex.releaseLockedCaches();
       this.emitClearedGaze(false, true);
       this.missions?.handleVaultLock();
       void killActiveWorkflows("screen-lock").catch(() => undefined);
@@ -3287,6 +3288,7 @@ export class AstraDaemon {
       await this.pluginLifecycle.dispose();
       this.v5Handlers.memoryV7.releaseLockedCaches();
       this.v5Handlers.proactivityV7.releaseLockedCaches();
+      this.v5Handlers.realtimeReflex.releaseLockedCaches();
       await this.screenTimeline?.stop().catch(() => undefined);
       this.screenTimeline = null;
       this.connectorManager = null;
