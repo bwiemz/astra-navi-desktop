@@ -1051,11 +1051,17 @@ export function calibrateSinglePassConformalRiskControl(
   } = {},
 ): SinglePassConformalProfile {
   const modelTier = options.modelTier ?? samples[0]?.modelTier ?? "default";
-  const alpha = Math.max(0.01, Math.min(0.25, options.alpha ?? DEFAULT_V73_CONFORMAL_ALPHA));
-  const maxInflation = Math.max(
-    0.005,
-    Math.min(0.1, options.maxAbstentionInflationRate ?? MAX_ABSTENTION_INFLATION_RATE),
-  );
+  const finiteAlpha =
+    typeof options.alpha === "number" && Number.isFinite(options.alpha)
+      ? options.alpha
+      : DEFAULT_V73_CONFORMAL_ALPHA;
+  const alpha = Math.max(0.01, Math.min(0.25, finiteAlpha));
+  const finiteMaxInflation =
+    typeof options.maxAbstentionInflationRate === "number" &&
+    Number.isFinite(options.maxAbstentionInflationRate)
+      ? options.maxAbstentionInflationRate
+      : MAX_ABSTENTION_INFLATION_RATE;
+  const maxInflation = Math.max(0.005, Math.min(0.1, finiteMaxInflation));
   const nowIso = (options.now ?? (() => new Date()))().toISOString();
 
   const scored: {
@@ -1090,7 +1096,8 @@ export function calibrateSinglePassConformalRiskControl(
   const errorItems = scored.filter((s) => s.isError);
 
   const baselineFalseAbstentionRate =
-    options.baselineFalseAbstentionRate !== undefined
+    typeof options.baselineFalseAbstentionRate === "number" &&
+    Number.isFinite(options.baselineFalseAbstentionRate)
       ? Math.max(0, Math.min(1, options.baselineFalseAbstentionRate))
       : correctItems.length > 0
         ? correctItems.filter((s) => s.baselineAbstained).length / correctItems.length
@@ -1218,7 +1225,20 @@ export function evaluateSinglePassConformalAbstention(input: {
   abstentionInflationCeiling?: number;
 }): SinglePassAbstentionDecision {
   const strict = input.strictVerifiedMode === true;
-  const ceiling = input.abstentionInflationCeiling ?? MAX_ABSTENTION_INFLATION_RATE;
+  const finiteCeiling =
+    typeof input.abstentionInflationCeiling === "number" &&
+    Number.isFinite(input.abstentionInflationCeiling)
+      ? input.abstentionInflationCeiling
+      : MAX_ABSTENTION_INFLATION_RATE;
+  const ceiling = Math.max(0.005, Math.min(0.1, finiteCeiling));
+  const safeAlpha =
+    typeof input.profile.alpha === "number" && Number.isFinite(input.profile.alpha)
+      ? Math.max(0.01, Math.min(0.25, input.profile.alpha))
+      : DEFAULT_V73_CONFORMAL_ALPHA;
+  const safeThreshold =
+    typeof input.profile.threshold === "number" && Number.isFinite(input.profile.threshold)
+      ? Math.max(0.05, Math.min(0.98, input.profile.threshold))
+      : Number(Math.max(0.55, Math.min(0.85, 0.72 - safeAlpha * 0.4)).toFixed(4));
   const marginReport = computeSinglePassLogprobMarginScore(input.tokenLogprobs);
   const score = marginReport.nonconformityScore;
 
@@ -1232,8 +1252,8 @@ export function evaluateSinglePassConformalAbstention(input: {
       shouldAbstain: false,
       strictVerifiedMode: strict,
       combinedUncertainty: 0,
-      threshold: input.profile.threshold,
-      alpha: input.profile.alpha,
+      threshold: safeThreshold,
+      alpha: safeAlpha,
       modelTier: input.profile.modelTier,
       sourceSignals: [],
       marker: null,
@@ -1241,7 +1261,7 @@ export function evaluateSinglePassConformalAbstention(input: {
     };
   }
 
-  if (score <= input.profile.threshold) {
+  if (score <= safeThreshold) {
     return {
       singlePass: true,
       zeroMultiSampleLatency: true,
@@ -1251,12 +1271,12 @@ export function evaluateSinglePassConformalAbstention(input: {
       shouldAbstain: false,
       strictVerifiedMode: strict,
       combinedUncertainty: score,
-      threshold: input.profile.threshold,
-      alpha: input.profile.alpha,
+      threshold: safeThreshold,
+      alpha: safeAlpha,
       modelTier: input.profile.modelTier,
       sourceSignals: ["single_pass_logprob_margin"],
       marker: null,
-      reason: `Single-pass logprob-margin nonconformity ${score.toFixed(3)} <= calibrated tau_hat ${input.profile.threshold.toFixed(3)} (alpha=${input.profile.alpha}, meanMargin=${marginReport.meanMargin.toFixed(3)}).`,
+      reason: `Single-pass logprob-margin nonconformity ${score.toFixed(3)} <= calibrated tau_hat ${safeThreshold.toFixed(3)} (alpha=${safeAlpha}, meanMargin=${marginReport.meanMargin.toFixed(3)}).`,
     };
   }
 
@@ -1270,16 +1290,16 @@ export function evaluateSinglePassConformalAbstention(input: {
       shouldAbstain: true,
       strictVerifiedMode: true,
       combinedUncertainty: score,
-      threshold: input.profile.threshold,
-      alpha: input.profile.alpha,
+      threshold: safeThreshold,
+      alpha: safeAlpha,
       modelTier: input.profile.modelTier,
       sourceSignals: ["single_pass_logprob_margin"],
       marker: CONFIDENCE_ABSTAIN_MARKER,
       guardedReply:
         `${CONFIDENCE_ABSTAIN_MARKER} I am not sure enough to state that as verified fact ` +
-        `(single-pass uncertainty ${score.toFixed(2)} exceeded calibrated threshold ${input.profile.threshold.toFixed(2)}, alpha=${input.profile.alpha}). ` +
+        `(single-pass uncertainty ${score.toFixed(2)} exceeded calibrated threshold ${safeThreshold.toFixed(2)}, alpha=${safeAlpha}). ` +
         "Let me check a primary source or tool directly before confirming.",
-      reason: `Single-pass split-conformal abstention triggered: score ${score.toFixed(3)} > tau_hat ${input.profile.threshold.toFixed(3)} (alpha=${input.profile.alpha}, ceiling<=${(ceiling * 100).toFixed(1)}%).`,
+      reason: `Single-pass split-conformal abstention triggered: score ${score.toFixed(3)} > tau_hat ${safeThreshold.toFixed(3)} (alpha=${safeAlpha}, ceiling<=${(ceiling * 100).toFixed(1)}%).`,
     };
   }
 
@@ -1293,13 +1313,13 @@ export function evaluateSinglePassConformalAbstention(input: {
       shouldAbstain: false,
       strictVerifiedMode: false,
       combinedUncertainty: score,
-      threshold: input.profile.threshold,
-      alpha: input.profile.alpha,
+      threshold: safeThreshold,
+      alpha: safeAlpha,
       modelTier: input.profile.modelTier,
       sourceSignals: ["single_pass_logprob_margin"],
       marker: CONFIDENCE_ABSTAIN_MARKER,
       guardedReply: `${withoutSecrets(input.replyText).trim()}\n\n(Note: confidence on part of this answer was low — please verify or ask me to check a source directly.)`,
-      reason: `Single-pass standard mode hedged uncertain reply: score ${score.toFixed(3)} > tau_hat ${input.profile.threshold.toFixed(3)}.`,
+      reason: `Single-pass standard mode hedged uncertain reply: score ${score.toFixed(3)} > tau_hat ${safeThreshold.toFixed(3)}.`,
     };
   }
 
@@ -1312,8 +1332,8 @@ export function evaluateSinglePassConformalAbstention(input: {
     shouldAbstain: false,
     strictVerifiedMode: false,
     combinedUncertainty: score,
-    threshold: input.profile.threshold,
-    alpha: input.profile.alpha,
+    threshold: safeThreshold,
+    alpha: safeAlpha,
     modelTier: input.profile.modelTier,
     sourceSignals: ["single_pass_logprob_margin"],
     marker: null,

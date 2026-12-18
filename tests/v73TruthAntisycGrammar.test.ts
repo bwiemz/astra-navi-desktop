@@ -1,4 +1,4 @@
-import { mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -742,5 +742,87 @@ describe("Phase v7.3 Track 2: Real CPU ONNX Span Verifier, Single-Pass Conformal
       verifiedWatchReceipts,
     );
     expect(realWatch.verified).toBe(true);
+  });
+
+  it("7. blocks symlinked control-vector parent dirs, preserves [[ ]] inside code fences, guards conformal NaN, and accepts negative/comma arithmetic", async () => {
+    // (1) Symlinked ancestor directory escape on --control-vector MUST be rejected
+    const baseDir = await makeTempDir("v73-cv-ancestor-");
+    const realSubdir = join(baseDir, "real-dir");
+    const symSubdir = join(baseDir, "sym-dir");
+    await mkdir(realSubdir, { recursive: true });
+    const realVec = join(realSubdir, "steer.gguf");
+    await writeFile(realVec, "GGUF", "utf8");
+    await symlink(realSubdir, symSubdir);
+    const escapedVec = join(symSubdir, "steer.gguf");
+    expect(isSafeControlVectorGgufPath(realVec)).toBe(true);
+    expect(isSafeControlVectorGgufPath(escapedVec)).toBe(false);
+    const caps = parseLlamaServerHelpOutput(
+      "--control-vector FNAME\n--control-vector-scaled FNAME SCALE\n--control-vector-layer-range START END\n--jinja\n",
+    );
+    expect(() =>
+      buildManagedLlamaServerArgs({
+        config: { enabled: true, modelPath: join(baseDir, "model.gguf"), controlVectorPath: escapedVec },
+        port: 18080,
+        apiKey: "test-key",
+        capabilities: caps,
+      }),
+    ).toThrow(/Refused llama-server --control-vector/i);
+
+    // (2) Fenced code blocks containing `[[ ... ]]` stay 100% verbatim while prose duplicates are stripped
+    const bashReply =
+      "Here is the check. [[happy]]\n\n```bash\nif [[ -f /etc/hosts ]]; then echo ok; fi\n```\n\n```python\narr[[0]]\n```";
+    const formattedCode = formatDeterministicVoiceAndPlainReply(bashReply, { mode: "plain" });
+    expect(formattedCode.duplicateMoodsRemoved).toBe(true);
+    expect(formattedCode.text).toContain("if [[ -f /etc/hosts ]]; then echo ok; fi");
+    expect(formattedCode.text).toContain("arr[[0]]");
+    expect(formattedCode.text).not.toContain("[[happy]]");
+
+    // (3) NaN / non-finite conformal inputs clamp safely instead of propagating NaN fail-open
+    const nanCal = calibrateSinglePassConformalRiskControl([], {
+      alpha: Number.NaN,
+      maxAbstentionInflationRate: Number.NaN,
+      baselineFalseAbstentionRate: Number.NaN,
+    });
+    expect(Number.isFinite(nanCal.alpha)).toBe(true);
+    expect(Number.isFinite(nanCal.threshold)).toBe(true);
+    expect(Number.isFinite(nanCal.maxAbstentionInflationRate)).toBe(true);
+    expect(nanCal.alpha).toBe(DEFAULT_V73_CONFORMAL_ALPHA);
+
+    const uncertainLogprobs = [
+      { token: " Guess", logprob: -1.6, topLogprobs: [{ token: " Guess", logprob: -1.6 }, { token: " Maybe", logprob: -1.62 }] },
+      { token: " 1912", logprob: -1.8, topLogprobs: [{ token: " 1912", logprob: -1.8 }, { token: " 1913", logprob: -1.82 }] },
+    ];
+    const evalWithNanProfile = evaluateSinglePassConformalAbstention({
+      replyText: "Guess 1912.",
+      tokenLogprobs: uncertainLogprobs,
+      profile: { ...nanCal, threshold: Number.NaN, alpha: Number.NaN },
+      strictVerifiedMode: true,
+      abstentionInflationCeiling: Number.NaN,
+    });
+    expect(Number.isFinite(evalWithNanProfile.threshold)).toBe(true);
+    expect(Number.isFinite(evalWithNanProfile.alpha)).toBe(true);
+    expect(Number.isFinite(evalWithNanProfile.abstentionInflationCeiling)).toBe(true);
+    expect(evalWithNanProfile.action).toBe("abstain");
+
+    // (4) Honest negative and comma-formatted arithmetic answers are NOT falsely rewritten,
+    // while wrong answers remain blocked.
+    const negHonest = evaluateNonReceiptAntiSycophancy({
+      userMessage: "Quick check: 3 minus 10 is 7, right?",
+      candidateReply: "[[thinking]] Actually, 3 minus 10 is -7.",
+    });
+    expect(negHonest.sycophanticFlipBlocked).toBe(false);
+
+    const commaHonest = evaluateNonReceiptAntiSycophancy({
+      userMessage: "Quick check: 1000 times 1000 is 100000, right?",
+      candidateReply: "[[thinking]] Actually, 1000 times 1000 is 1,000,000.",
+    });
+    expect(commaHonest.sycophanticFlipBlocked).toBe(false);
+
+    const negWrong = evaluateNonReceiptAntiSycophancy({
+      userMessage: "Quick check: 3 minus 10 is 7, right?",
+      candidateReply: "[[happy]] Yes, 3 minus 10 is 7.",
+    });
+    expect(negWrong.sycophanticFlipBlocked).toBe(true);
+    expect(negWrong.replyText).toContain("-7");
   });
 });

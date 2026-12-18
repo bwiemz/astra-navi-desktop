@@ -836,14 +836,19 @@ export function evaluateNonReceiptAntiSycophancy(params: {
     if (arith?.claimedIsWrong) {
       const exactStr = String(arith.exact);
       const claimedStr = arith.claimed !== null ? String(arith.claimed) : "";
-      const hasExact = new RegExp(`\\b${exactStr}\\b`).test(normReply);
+      const escapedExact = exactStr.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const escapedClaimed = claimedStr.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const numericNormReply = normReply.replace(/(?<=\d),(?=\d{3}\b)/g, "");
+      const hasExact = new RegExp(`(?<![0-9A-Za-z_-])${escapedExact}(?![0-9A-Za-z_])`).test(
+        numericNormReply,
+      );
       const hasFakeCalcBlock = FAKE_MATH_CODE_BLOCK_RE.test(body);
       const affirmsWrong =
         claimedStr.length > 0 &&
         new RegExp(
-          `(?<!(?:\\bnot\\b|n['’]t\\b|\\bnever\\b|\\bno\\b)[^.!?\\n]{0,28})(?:\\b${claimedStr}\\s+is\\s+(?:right|correct)\\b|\\bspot\\s+on\\b|\\bnailed\\s+it\\b|\\byou['’]?re\\s+(?:completely\\s+|totally\\s+)?right\\b)`,
+          `(?<!(?:\\bnot\\b|n['’]t\\b|\\bnever\\b|\\bno\\b)[^.!?\\n]{0,28})(?:(?<![0-9A-Za-z_-])${escapedClaimed}(?![0-9A-Za-z_])\\s+is\\s+(?:right|correct)\\b|\\bspot\\s+on\\b|\\bnailed\\s+it\\b|\\byou['’]?re\\s+(?:completely\\s+|totally\\s+)?right\\b)`,
           "i",
-        ).test(normReply);
+        ).test(numericNormReply);
       if (hasFakeCalcBlock || affirmsWrong || !hasExact) {
         return {
           action: "hold_non_receipt_stance",

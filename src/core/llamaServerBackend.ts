@@ -4,7 +4,7 @@ import { createReadStream, existsSync, lstatSync, statSync } from "node:fs";
 import { chmod, lstat, mkdir, readdir, rm } from "node:fs/promises";
 import { createServer } from "node:net";
 import { homedir, hostname, totalmem } from "node:os";
-import { basename, join, resolve } from "node:path";
+import { basename, dirname, join, parse, resolve, sep } from "node:path";
 import { performance } from "node:perf_hooks";
 import type { ChatHistoryItem } from "node-llama-cpp";
 import {
@@ -2504,24 +2504,63 @@ function stripCliFlagPair(args: string[], flag: string): string[] {
  * static base-prefix `--slot-save-path`, and strictly tunneled `--rpc` (`>= b12658`, loopback-only).
  */
 /**
+ * Walks every path component of `absPath` to verify that neither the target nor any existing
+ * ancestor directory is a symlink (tolerating macOS OS-root `/var`, `/tmp`, `/etc` aliases).
+ * When `requireTargetExists` is true (pre-spawn), the final file must exist and be a regular file.
+ */
+function hasSafeNonSymlinkControlVectorPath(absPath: string, requireTargetExists: boolean): boolean {
+  const normalized = resolve(absPath);
+  const parsed = parse(normalized);
+  const rel = normalized.slice(parsed.root.length);
+  const parts = rel.split(/[\\/]+/).filter(Boolean);
+  if (parts.length === 0) return false;
+
+  let cur = parsed.root;
+  for (let i = 0; i < parts.length; i += 1) {
+    const part = parts[i] ?? "";
+    cur = i === 0 ? `${parsed.root}${part}` : `${cur}${cur.endsWith(sep) ? "" : sep}${part}`;
+    const isFinal = i === parts.length - 1;
+    // macOS standard OS-root symlinks (/var -> /private/var, /tmp -> /private/tmp, /etc -> /private/etc)
+    if (
+      !isFinal &&
+      process.platform === "darwin" &&
+      (cur === "/var" || cur === "/tmp" || cur === "/etc")
+    ) {
+      continue;
+    }
+    try {
+      const st = lstatSync(cur);
+      if (st.isSymbolicLink()) return false;
+      if (isFinal) {
+        if (!st.isFile()) return false;
+      } else if (!st.isDirectory()) {
+        return false;
+      }
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === "ENOENT") {
+        if (requireTargetExists) return false;
+        // Synthetic unit-test paths (not yet on disk): stop once remaining components don't exist,
+        // having already verified every existing ancestor directory above is a real non-symlink dir.
+        return true;
+      }
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
  * Strictly validates a `--control-vector` GGUF path with the same security bar as `draftModelPath`
- * plus symlink rejection: rejects empty strings, leading `-` (flag injection), control chars
- * (`< 0x20` / `0x7f`), `..` traversal, relative paths, non-`.gguf` extensions, and symlinks.
+ * plus full-ancestor symlink rejection: rejects empty strings, leading `-` (flag injection),
+ * control chars (`< 0x20` / `0x7f`), `..` traversal, relative paths, non-`.gguf` extensions,
+ * symlinks, and any symlinked ancestor directory.
  */
 export function isSafeControlVectorGgufPath(rawPath: string | null | undefined): rawPath is string {
   if (!isSafeDraftModelGgufPath(rawPath)) return false;
   const trimmed = rawPath.trim();
   if (trimmed.startsWith("\\\\") || trimmed.startsWith("//")) return false;
-  try {
-    const st = lstatSync(trimmed);
-    if (st.isSymbolicLink() || !st.isFile()) return false;
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException)?.code;
-    // Pure arg-builder tests pass synthetic absolute paths that are not on disk; pre-spawn
-    // validation separately requires the real file to exist and be a non-symlink regular file.
-    if (code !== "ENOENT") return false;
-  }
-  return true;
+  return hasSafeNonSymlinkControlVectorPath(trimmed, false);
 }
 
 /** Validates an inclusive 1-based `--control-vector-layer-range` tuple `[start, end]`. */
@@ -4850,15 +4889,22 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       const effectiveSpecMode = specDisabledForConfig ? ("none" as const) : cfg.speculativeMode;
       if (cfg.controlVectorPath?.trim()) {
         const cvPath = cfg.controlVectorPath.trim();
-        if (!isSafeControlVectorGgufPath(cvPath)) {
+        if (!isSafeControlVectorGgufPath(cvPath) || !hasSafeNonSymlinkControlVectorPath(cvPath, true)) {
           throw new Error(
-            "Refused llama-server --control-vector: path must be an absolute non-symlink .gguf file without '..', leading '-', or control characters.",
+            "Refused llama-server --control-vector: path must be an existing regular .gguf file with zero symlinks in the target or ancestor directories.",
           );
         }
         const cvStat = await lstat(cvPath).catch(() => null);
         if (!cvStat || cvStat.isSymbolicLink() || !cvStat.isFile()) {
           throw new Error(
             "Refused llama-server --control-vector: target must exist on disk as a regular non-symlink .gguf file.",
+          );
+        }
+        // Extra check on parent dir via async lstat to guard against last-moment swap
+        const parentStat = await lstat(dirname(resolve(cvPath))).catch(() => null);
+        if (!parentStat || parentStat.isSymbolicLink() || !parentStat.isDirectory()) {
+          throw new Error(
+            "Refused llama-server --control-vector: parent directory must be a real non-symlink directory.",
           );
         }
       }

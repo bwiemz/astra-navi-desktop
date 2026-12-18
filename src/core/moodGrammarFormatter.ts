@@ -422,13 +422,8 @@ export function formatDeterministicVoiceAndPlainReply(
     }
   }
 
-  const beforeMoodClean = working;
-  working = working
-    .replace(ANY_MOOD_TAG_GLOBAL_RE, "")
-    .replace(STRAY_DOUBLE_BRACKET_RE, "");
-  const duplicateMoodsRemoved = working !== beforeMoodClean;
-
-  // Preserve fenced code blocks verbatim while formatting outside prose segments.
+  // Preserve fenced code blocks verbatim (including bash `[[ ... ]]` or NumPy `arr[[0]]`)
+  // while stripping stray/duplicate `[[mood]]` tags and markdown strictly inside prose segments.
   const segments: { kind: "prose" | "fence"; raw: string }[] = [];
   let cursor = 0;
   FENCE_RE.lastIndex = 0;
@@ -444,6 +439,7 @@ export function formatDeterministicVoiceAndPlainReply(
     segments.push({ kind: "prose", raw: working.slice(cursor) });
   }
 
+  let duplicateMoodsRemoved = false;
   let slotRepaired = false;
   const diagFp =
     options.shownDiagnosticLines && options.shownDiagnosticLines.length > 0
@@ -465,7 +461,13 @@ export function formatDeterministicVoiceAndPlainReply(
       processedSegs.push({ kind: "fence", text: seg.raw });
       continue;
     }
-    let prose = stripPlainMarkdownFromProse(seg.raw, stripLists);
+    const rawProseCleanedMoods = seg.raw
+      .replace(ANY_MOOD_TAG_GLOBAL_RE, "")
+      .replace(STRAY_DOUBLE_BRACKET_RE, "");
+    if (rawProseCleanedMoods !== seg.raw) {
+      duplicateMoodsRemoved = true;
+    }
+    let prose = stripPlainMarkdownFromProse(rawProseCleanedMoods, stripLists);
     if (options.characterOverride) {
       const slotCheck = validateCustomCharacterReplySlots(prose, options.characterOverride);
       if (slotCheck.repaired) {
