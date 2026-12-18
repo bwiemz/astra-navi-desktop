@@ -289,7 +289,7 @@ describe("Phase v7.2 Track 2 Dual-Mode E2E: Workbench Sub-Worker & CoW Diff + WA
       const xdgCache = join(tmpRoot, "xdg-cache");
       const dataDir = join(tmpRoot, "data");
       const workspaceDir = join(tmpRoot, "workspace");
-      const repoDir = join(tmpRoot, "cow-repo");
+      const repoDir = join(workspaceDir, "cow-repo");
       const daemonSocket = join(tmpRoot, "daemon.sock");
 
       await Promise.all([
@@ -315,12 +315,29 @@ describe("Phase v7.2 Track 2 Dual-Mode E2E: Workbench Sub-Worker & CoW Diff + WA
       if (process.env["ASTRA_E2E_FORCE_HEADLESS_DAEMON"] === "1" || !existsSync(electronBin)) {
         const daemon = new AstraDaemon({
           dataDirOverride: dataDir,
+          workspaceDirOverride: workspaceDir,
           startIpcServer: false,
           skipBackgroundTimers: true,
           encryptionPassphrase: "v72-e2e-headless-passphrase",
         });
         activeDaemon = daemon;
         await daemon.start();
+
+        // 0. Outside-workspace repoDir & workspaceDir escapes MUST fail closed (`WORKSPACE_ESCAPE_BLOCKED`).
+        const escapedRepo = (await daemon.invokeRpc("subWorkerCow.dispatch", {
+          role: "build_fix",
+          title: "Outside workspace repoDir probe",
+          repoDir: tmpRoot,
+        })) as SubWorkerCowActionResult;
+        expect(escapedRepo.ok).toBe(false);
+        expect(escapedRepo.code).toBe("WORKSPACE_ESCAPE_BLOCKED");
+
+        const escapedWs = (await daemon.invokeRpc("subWorkerCow.runCodeAct", {
+          workspaceDir: tmpRoot,
+          script: 'return { ok: true };',
+        })) as SubWorkerCowActionResult;
+        expect(escapedWs.ok).toBe(false);
+        expect(escapedWs.code).toBe("WORKSPACE_ESCAPE_BLOCKED");
 
         // 1. Confined research worker via daemon RPC
         const resDispatch = (await daemon.invokeRpc("subWorkerCow.dispatch", {

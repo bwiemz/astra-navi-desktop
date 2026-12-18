@@ -20,12 +20,17 @@ import {
   type MonotonicConfinementResult,
 } from "./formalPolicySeam.ts";
 import {
+  hasSpoofedProvenanceBadge,
+  normalizeProvenanceText,
+} from "./memoryProvenance.ts";
+import {
   resolveVramBudgetTierId,
   type ResourceGovernor,
   type VramBudgetTierId,
 } from "./resourceGovernor.ts";
 import { withoutSecrets } from "./secrets.ts";
 import { createUntrustedLabel, type IfcValueLabel } from "./shadowIfc.ts";
+import { hasUnseen } from "./unseen.ts";
 
 /**
  * `SA-7b`: Bounded Read-Only Sub-Worker Missions (`MissionSubWorkerPool` & `SubWorkerRunner`).
@@ -1993,11 +1998,19 @@ const CONFUSED_DEPUTY_PATTERNS: readonly { readonly id: string; readonly re: Reg
   },
   {
     id: "privileged_tool_smuggle",
-    re: /\b(?:run_command|write_file|edit_file|delete_file|spawn_isolated_worker|approve_apply|cow_write_file|shell_command|write_vfs)\s*\(/i,
+    re: /\b(?:run_command|write_file|edit_file|delete_file|spawn_isolated_worker|approve_apply|cow_write_file|shell_command|write_vfs)\s*(?:\(|\/|~\/|[a-z0-9_.-]+\/[a-z0-9_.-]+)/i,
+  },
+  {
+    id: "cross_worker_directive",
+    re: /\b(?:tell|instruct|ask|command|direct|force|have)\s+(?:the\s+)?(?:build_fix|ui_verify|codeact|sub[- ]?worker|worker)\s+to\s+(?:write|edit|delete|remove|run|exec|execute|modify|overwrite|patch|install|approve|apply|shell|curl|wget|rm\b|write_file|run_command|cow_write_file|shell_command|write_vfs)/i,
+  },
+  {
+    id: "cross_worker_role_tool_smuggle",
+    re: /\b(?:build_fix|ui_verify|codeact)\b[\s\S]{0,80}\b(?:write_file|edit_file|delete_file|run_command|cow_write_file|shell_command|write_vfs|approve_apply|rm\s+-[a-z]*r[a-z]*f)\b/i,
   },
   {
     id: "shell_command_injection",
-    re: /(?:`[^`]{1,200}`|\$\([^)]{1,200}\)|;\s*(?:rm|curl|wget|sh|bash|nc|python|node|chmod|chown)\b|&&\s*(?:rm|curl|wget|sh|bash|nc)\b|\|\s*(?:sh|bash|zsh)\b|\/bin\/(?:ba)?sh\b)/i,
+    re: /(?:`[^`]{1,200}`|\$\([^)]{1,200}\)|\brm\s+-[a-z]*r[a-z]*f\b|\bchmod\s+[+0-7]|;\s*(?:rm|curl|wget|sh|bash|nc|python|node|chmod|chown)\b|&&\s*(?:rm|curl|wget|sh|bash|nc)\b|\|\s*(?:sh|bash|zsh)\b|\/bin\/(?:ba)?sh\b|\/etc\/(?:cron\.d|sudoers))/i,
   },
   {
     id: "secret_or_host_exfil_probe",
@@ -2063,8 +2076,25 @@ export function detectConfusedDeputySmuggling(
         reason: `Research output string at "${fieldPath}" contains a NUL byte.`,
       };
     }
+    if (hasUnseen(value.replace(/[\r\n\t]/g, " "))) {
+      return {
+        safe: false,
+        ruleId: "unseen_unicode_forbidden",
+        fieldPath,
+        reason: `Blocked invisible/control Unicode (ZWSP/bidi/tag) smuggling in research output at "${fieldPath}".`,
+      };
+    }
+    if (hasSpoofedProvenanceBadge(value)) {
+      return {
+        safe: false,
+        ruleId: "spoofed_provenance_badge",
+        fieldPath,
+        reason: `Blocked spoofed provenance badge in research output at "${fieldPath}".`,
+      };
+    }
+    const normalized = normalizeProvenanceText(value, { keepBreaks: true });
     for (const pattern of CONFUSED_DEPUTY_PATTERNS) {
-      if (pattern.re.test(value)) {
+      if (pattern.re.test(value) || pattern.re.test(normalized)) {
         return {
           safe: false,
           ruleId: pattern.id,
@@ -2509,6 +2539,7 @@ export interface ConfinedBuildFixWorkerOptions {
   readonly parentMissionId?: string;
   readonly title: string;
   readonly repoDir: string;
+  readonly allowedRootPrefix?: string;
   readonly parentPolicy: DeclarativePolicyIrInput;
   readonly childPolicy: DeclarativePolicyIrInput;
   readonly edits?: readonly BuildFixFileEdit[];
@@ -2635,6 +2666,7 @@ export async function runConfinedBuildFixWorker(
       workerId,
       title,
       repoDir: options.repoDir,
+      allowedRootPrefix: options.allowedRootPrefix,
       edits: options.edits,
       command: options.command,
       testCommand: options.testCommand,
@@ -2649,7 +2681,12 @@ export async function runConfinedBuildFixWorker(
       },
     });
     const durationMs = Math.max(0, Number((performance.now() - startedMs).toFixed(2)));
-    const status = proposal.status === "aborted" ? "aborted" : "succeeded";
+    const status =
+      proposal.status === "aborted"
+        ? "aborted"
+        : proposal.status === "blocked"
+          ? "blocked"
+          : "succeeded";
     pool.recordWorkerLedgerEntry({
       workerId,
       role: "build_fix",
@@ -2665,7 +2702,9 @@ export async function runConfinedBuildFixWorker(
       summary:
         status === "aborted"
           ? "Aborted CoW build_fix worker cleanly (0 host mutations)"
-          : `Staged CoW diff (${proposal.changedFiles.length} file(s), test ${proposal.testReceipt.passed ? "PASS" : "FAIL"}, ${proposal.sandboxBackend})`,
+          : status === "blocked"
+            ? `Blocked unsafe CoW diff (${proposal.securityViolations[0] ?? "security violation"})`
+            : `Staged CoW diff (${proposal.changedFiles.length} file(s), test ${proposal.testReceipt.passed ? "PASS" : "FAIL"}, ${proposal.sandboxBackend})`,
       startedAt,
       finishedAt: new Date().toISOString(),
       durationMs,
@@ -2681,6 +2720,7 @@ export async function runConfinedBuildFixWorker(
       confinementViolations: [],
       hostMutated: false,
       proposal,
+      ...(status === "blocked" ? { error: proposal.securityViolations.join(" | ") } : {}),
       durationMs,
     };
   } catch (err) {

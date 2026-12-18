@@ -249,16 +249,22 @@ export function renderWorkbenchSubWorkerCowDiffPanel(
       );
       row.append(receiptLine);
 
+      if (p.securityViolations && p.securityViolations.length > 0) {
+        row.append(
+          el("div", "badge critical", `Security Violations: ${p.securityViolations.join(" | ")}`),
+        );
+      }
+
       const diffPre = el("pre", "code-box");
       diffPre.textContent = p.unifiedDiff || "(empty diff)";
       row.append(diffPre);
 
       if (p.status === "pending_review") {
         const actions = el("div", "btn-row");
-        const approveBtn = el("button", "btn-primary", "Approve & Apply");
+        const approveBtn = el("button", "btn-primary", p.truncated ? "Truncated Diff (Blocked)" : "Approve & Apply");
         approveBtn.type = "button";
         approveBtn.dataset["cowApprove"] = p.proposalId;
-        approveBtn.disabled = snapshot.vaultLocked || snapshot.handsOff;
+        approveBtn.disabled = snapshot.vaultLocked || snapshot.handsOff || p.truncated;
         approveBtn.addEventListener("click", async () => {
           approveBtn.disabled = true;
           try {

@@ -777,6 +777,7 @@ export class AstraDaemon {
     if (next) {
       this.theseTwo.onLock(); // both marks and a pending copy go (sleep reaches here as a lock)
       this.v5Handlers.memoryV7.releaseLockedCaches();
+      this.v5Handlers.subWorkerCow.abortAll("vault-locked");
       this.emitClearedGaze(false, true);
       this.missions?.handleVaultLock();
       void killActiveWorkflows("screen-lock").catch(() => undefined);
@@ -790,6 +791,7 @@ export class AstraDaemon {
     if (off) {
       this.emitClearedGaze(true, false);
       this.missions?.abortAllSubWorkers("hands-off");
+      this.v5Handlers.subWorkerCow.abortAll("hands-off");
       this.buildWatch.onHandsOff(true);
       this.vaultRagIndex = null;
       this.vaultRagRootsKey = "";

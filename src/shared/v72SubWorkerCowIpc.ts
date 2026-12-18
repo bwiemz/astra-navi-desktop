@@ -65,9 +65,10 @@ export interface BuildFixProposalView {
   readonly unifiedDiff: string;
   readonly diffDigest: string;
   readonly truncated: boolean;
+  readonly securityViolations?: readonly string[];
   readonly testReceipt: BuildFixTestReceiptView;
   readonly hostMutated: false;
-  readonly status: "pending_review" | "applied" | "discarded" | "aborted";
+  readonly status: "pending_review" | "applied" | "discarded" | "aborted" | "blocked";
   readonly createdAt: string;
   readonly appliedAt?: string;
   readonly discardedAt?: string;

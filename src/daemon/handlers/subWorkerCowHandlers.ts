@@ -1,7 +1,11 @@
+import { lstat, realpath } from "node:fs/promises";
+import { isAbsolute, relative, resolve } from "node:path";
 import { z } from "zod";
 import { resolveBuildFixBwrapBinary } from "../../core/buildFixCowSandbox.ts";
 import type { ConfigStore } from "../../core/config.ts";
 import type { ExclusionPolicy } from "../../core/exclusionPolicy.ts";
+import { isNetworkPath } from "../../core/pathIdentity.ts";
+import { isPrivatePath, isSensitivePath } from "../../core/riskRules.ts";
 import {
   buildParentOrchestratorPolicyIr,
   CONSTRAINED_VRAM_MAX_LOCAL_DECODE_SLOTS,
@@ -70,6 +74,73 @@ function isPlainRecord(val: unknown): val is Record<string, unknown> {
   return typeof val === "object" && val !== null && !Array.isArray(val);
 }
 
+/**
+ * Strictly confines an optional IPC/RPC caller-supplied directory (`repoDir` or `workspaceDir`)
+ * inside the daemon's configured `workspaceRoot`. Refuses NUL bytes, UNC/network paths, symlinks
+ * escaping the workspace, sensitive/private paths, `ExclusionPolicy` matches, and ANY directory
+ * whose canonical `realpath` escapes `realpath(workspaceRoot)` fail-closed.
+ */
+async function resolveConfinedWorkspaceSubdir(
+  rawRequested: string | undefined,
+  configuredWorkspaceRoot: string,
+  exclusionPolicy: ExclusionPolicy | undefined,
+  label: string,
+): Promise<{ readonly ok: true; readonly dir: string; readonly rootReal: string } | { readonly ok: false; readonly reason: string }> {
+  const rootResolved = resolve(configuredWorkspaceRoot);
+  const rootReal = await realpath(rootResolved).catch(() => rootResolved);
+  const trimmed = rawRequested?.trim();
+  if (!trimmed) {
+    return { ok: true, dir: rootReal, rootReal };
+  }
+  if (trimmed.includes("\0")) {
+    return { ok: false, reason: `Refused ${label}: path contains NUL byte.` };
+  }
+  if (isNetworkPath(trimmed) || isNetworkPath(trimmed, "win32")) {
+    return { ok: false, reason: `Refused ${label}: network/UNC paths are forbidden.` };
+  }
+  const candidate = isAbsolute(trimmed) ? resolve(trimmed) : resolve(rootReal, trimmed);
+  const lexicalRel = relative(rootReal, candidate);
+  if (lexicalRel.startsWith("..") || isAbsolute(lexicalRel)) {
+    return {
+      ok: false,
+      reason: `Refused ${label}: target escapes configured workspace root.`,
+    };
+  }
+  if (exclusionPolicy?.isExcluded({ path: candidate })) {
+    return { ok: false, reason: `Refused ${label}: path is excluded by ExclusionPolicy.` };
+  }
+  const policyCtx = { workspace: rootReal };
+  if (isSensitivePath(candidate) || isPrivatePath(candidate, policyCtx)) {
+    return { ok: false, reason: `Refused ${label}: private or sensitive path is forbidden.` };
+  }
+  const st = await lstat(candidate).catch(() => null);
+  if (!st) {
+    return { ok: false, reason: `Refused ${label}: target directory does not exist inside workspace.` };
+  }
+  if (st.isSymbolicLink()) {
+    return { ok: false, reason: `Refused ${label}: symbolic link targets are forbidden.` };
+  }
+  if (!st.isDirectory()) {
+    return { ok: false, reason: `Refused ${label}: target must be a directory inside workspace.` };
+  }
+  const candidateReal = await realpath(candidate);
+  const realRel = relative(rootReal, candidateReal);
+  if (realRel.startsWith("..") || isAbsolute(realRel)) {
+    return {
+      ok: false,
+      reason: `Refused ${label}: canonical realpath escapes configured workspace root.`,
+    };
+  }
+  if (
+    exclusionPolicy?.isExcluded({ path: candidateReal }) ||
+    isSensitivePath(candidateReal) ||
+    isPrivatePath(candidateReal, policyCtx)
+  ) {
+    return { ok: false, reason: `Refused ${label}: canonical path is sensitive or excluded.` };
+  }
+  return { ok: true, dir: candidateReal, rootReal };
+}
+
 function toProposalView(p: BuildFixCowProposal): BuildFixProposalView {
   return {
     proposalId: p.proposalId,
@@ -82,6 +153,7 @@ function toProposalView(p: BuildFixCowProposal): BuildFixProposalView {
     unifiedDiff: p.unifiedDiff,
     diffDigest: p.diffDigest,
     truncated: p.truncated,
+    ...(p.securityViolations.length > 0 ? { securityViolations: [...p.securityViolations] } : {}),
     testReceipt: { ...p.testReceipt, args: [...p.testReceipt.args] },
     hostMutated: false,
     status: p.status,
@@ -196,10 +268,43 @@ export function createSubWorkerCowHandlers(deps: SubWorkerCowHandlerDeps): SubWo
   const getSnapshot = async (): Promise<SubWorkerCowSnapshot> => {
     const metrics = pool.getMetrics();
     const wasi = await probeWasi03();
+    const locked = deps.isLocked();
     const lastAbort = pool.getLastAbortReport();
+    // Vault-lock privacy invariant: NEVER return plaintext diffs, excerpts, paths, CodeAct
+    // outputs, or worker history while the encrypted vault is locked!
+    if (locked) {
+      return {
+        handsOff: deps.config.value.handsOff === true,
+        vaultLocked: true,
+        vramTier: metrics.vramTier,
+        maxLocalDecodeSlots: metrics.maxDecodeSlots,
+        decodeSerialized: metrics.decodeSerialized,
+        constrainedVramMaxDecodeSlots: CONSTRAINED_VRAM_MAX_LOCAL_DECODE_SLOTS,
+        activeWorkers: metrics.activeCount,
+        activeChildProcesses: metrics.activeChildProcesses,
+        pendingCowProposals: 0,
+        linuxBwrapAvailable: resolveBuildFixBwrapBinary() !== null,
+        wasi03Available: wasi.supported,
+        wasmtimeVersion: wasi.version,
+        workers: [],
+        cowProposals: [],
+        codeActRuns: [],
+        lastAbort: lastAbort
+          ? {
+              reason: "vault-locked",
+              abortedActiveCount: lastAbort.abortedActiveCount,
+              cancelledQueuedCount: lastAbort.cancelledQueuedCount,
+              killedProcessCount: lastAbort.killedProcessCount,
+              abortHooksInvoked: lastAbort.abortHooksInvoked,
+              elapsedMs: lastAbort.elapsedMs,
+            }
+          : null,
+        lastUpdatedAtMs: Date.now(),
+      };
+    }
     return {
       handsOff: deps.config.value.handsOff === true,
-      vaultLocked: deps.isLocked(),
+      vaultLocked: false,
       vramTier: metrics.vramTier,
       maxLocalDecodeSlots: metrics.maxDecodeSlots,
       decodeSerialized: metrics.decodeSerialized,
@@ -233,11 +338,25 @@ export function createSubWorkerCowHandlers(deps: SubWorkerCowHandlerDeps): SubWo
     const blocked = checkMutatingGates(`dispatching ${request.role} sub-worker`);
     if (blocked) return blocked;
 
-    const workspaceRoot = deps.getWorkspaceDir();
-    const targetRepo = request.repoDir?.trim() || workspaceRoot;
+    const configuredWorkspace = deps.getWorkspaceDir();
+    const confinedRepo = await resolveConfinedWorkspaceSubdir(
+      request.repoDir,
+      configuredWorkspace,
+      deps.getExclusionPolicy?.(),
+      "build_fix repoDir",
+    );
+    if (!confinedRepo.ok) {
+      return {
+        ok: false,
+        code: "WORKSPACE_ESCAPE_BLOCKED",
+        message: confinedRepo.reason,
+      };
+    }
+    const workspaceRoot = confinedRepo.rootReal;
+    const targetRepo = confinedRepo.dir;
     const parentPolicy = buildParentOrchestratorPolicyIr({
       policyId: "daemon-orchestrator",
-      workspaceRoots: [workspaceRoot, targetRepo],
+      workspaceRoots: [workspaceRoot],
       allowedHosts: ["127.0.0.1", "[::1]", "localhost"],
       allowNetworkEgress: false,
       maxSteps: 16,
@@ -287,6 +406,7 @@ export function createSubWorkerCowHandlers(deps: SubWorkerCowHandlerDeps): SubWo
       const res = await runConfinedBuildFixWorker(pool, {
         title: request.title || "CoW build_fix worker",
         repoDir: targetRepo,
+        allowedRootPrefix: workspaceRoot,
         parentPolicy,
         childPolicy: {
           policyId: "subworker-build-fix",
@@ -401,7 +521,20 @@ export function createSubWorkerCowHandlers(deps: SubWorkerCowHandlerDeps): SubWo
     const blocked = checkMutatingGates("running a WASI-0.3 CodeAct script");
     if (blocked) return blocked;
 
-    const workspaceDir = request.workspaceDir?.trim() || deps.getWorkspaceDir();
+    const confinedWs = await resolveConfinedWorkspaceSubdir(
+      request.workspaceDir,
+      deps.getWorkspaceDir(),
+      deps.getExclusionPolicy?.(),
+      "CodeAct workspaceDir",
+    );
+    if (!confinedWs.ok) {
+      return {
+        ok: false,
+        code: "WORKSPACE_ESCAPE_BLOCKED",
+        message: confinedWs.reason,
+      };
+    }
+    const workspaceDir = confinedWs.dir;
     const res = await codeActRunner.run({
       script: request.script,
       params: request.params,

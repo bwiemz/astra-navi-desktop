@@ -126,10 +126,11 @@ export interface BuildFixCowProposal {
   readonly unifiedDiff: string;
   readonly diffDigest: string;
   readonly truncated: boolean;
+  readonly securityViolations: readonly string[];
   readonly testReceipt: BuildFixTestReceipt;
   readonly hostMutated: false;
   readonly createdAt: string;
-  status: "pending_review" | "applied" | "discarded" | "aborted";
+  status: "pending_review" | "applied" | "discarded" | "aborted" | "blocked";
   appliedAt?: string;
   discardedAt?: string;
   readonly tempRootDir: string;
@@ -148,6 +149,8 @@ export interface BuildFixApplyResult {
     | "PROPOSAL_NOT_PENDING"
     | "OWNER_CONFIRMATION_REQUIRED"
     | "DIFF_DIGEST_MISMATCH"
+    | "DIFF_TRUNCATED"
+    | "UNSAFE_DIFF_BLOCKED"
     | "EMPTY_DIFF"
     | "APPLY_FAILED";
 }
@@ -168,6 +171,8 @@ export interface RunBuildFixInCowOptions {
   readonly workerId: string;
   readonly title: string;
   readonly repoDir: string;
+  /** Optional workspace boundary: `git rev-parse --show-toplevel` MUST remain inside this root. */
+  readonly allowedRootPrefix?: string;
   readonly edits?: readonly BuildFixFileEdit[];
   readonly command?: BuildFixCommandSpec;
   readonly testCommand?: BuildFixCommandSpec;
@@ -315,6 +320,26 @@ function runSafeGit(
   });
 }
 
+const FORBIDDEN_COW_CONTROL_SEGMENTS: ReadonlySet<string> = new Set([
+  ".git",
+  ".gitmodules",
+  ".gitattributes",
+  ".githooks",
+  ".husky",
+]);
+
+const DIFF_SYMLINK_MODE_RE = /^(?:new file mode|old mode|new mode|deleted file mode)\s+(?:120000|160000)\b/m;
+
+function hasForbiddenControlSegment(relPath: string): string | null {
+  const parts = relPath.trim().replaceAll("\\", "/").split("/").filter(Boolean);
+  for (const part of parts) {
+    if (FORBIDDEN_COW_CONTROL_SEGMENTS.has(part.toLowerCase())) {
+      return part;
+    }
+  }
+  return null;
+}
+
 function validateSafeRelativeWorktreePath(rel: string): string {
   const trimmed = rel.trim().replaceAll("\\", "/");
   if (!trimmed || trimmed.includes("\0")) {
@@ -331,11 +356,50 @@ function validateSafeRelativeWorktreePath(rel: string): string {
     if (part === ".." || part === ".") {
       throw new Error(`Refused traversal segment "${part}" in build_fix CoW edit.`);
     }
-    if (part === ".git") {
-      throw new Error("Refused .git mutation inside build_fix CoW worktree.");
+    if (FORBIDDEN_COW_CONTROL_SEGMENTS.has(part.toLowerCase())) {
+      throw new Error(
+        `Refused forbidden git/hook control path "${part}" inside build_fix CoW worktree.`,
+      );
     }
   }
   return parts.join("/");
+}
+
+/**
+ * Walks every path component from `rootReal` to `safeRel`, refusing ANY symbolic link at
+ * intermediate directories OR leaf target, and refusing any non-directory intermediate node.
+ */
+async function assertNoSymlinkPathInsideRoot(
+  rootReal: string,
+  safeRel: string,
+): Promise<string> {
+  const parts = safeRel.split("/").filter(Boolean);
+  let cursor = rootReal;
+  for (let i = 0; i < parts.length; i += 1) {
+    const seg = parts[i] ?? "";
+    cursor = join(cursor, seg);
+    const st = await lstat(cursor).catch(() => null);
+    if (!st) {
+      // Non-existent suffix is safe once all existing prefix segments have been verified non-symlink.
+      break;
+    }
+    if (st.isSymbolicLink()) {
+      throw new Error(
+        `Refused CoW path traversing symlink component "${seg}" in "${safeRel}".`,
+      );
+    }
+    if (i < parts.length - 1 && !st.isDirectory()) {
+      throw new Error(
+        `Refused CoW path with non-directory parent "${seg}" in "${safeRel}".`,
+      );
+    }
+  }
+  const destAbs = resolve(rootReal, safeRel);
+  const relCheck = relative(rootReal, destAbs);
+  if (relCheck.startsWith("..") || isAbsolute(relCheck)) {
+    throw new Error(`Refused CoW path escaping root: "${safeRel}".`);
+  }
+  return destAbs;
 }
 
 /**
@@ -691,30 +755,92 @@ async function computeCowUnifiedDiff(worktreePath: string): Promise<{
   unifiedDiff: string;
   diffDigest: string;
   truncated: boolean;
+  securityViolations: string[];
 }> {
-  const statusRes = await runSafeGit(["status", "--porcelain=v1", "-uall"], worktreePath);
+  const worktreeReal = await realpath(worktreePath);
+  const statusRes = await runSafeGit(["status", "--porcelain=v1", "-uall", "-z"], worktreePath);
+  const rawModeRes = await runSafeGit(["diff", "--raw", "--no-renames", "HEAD"], worktreePath);
   const changedFilesSet = new Set<string>();
   const untrackedFiles: string[] = [];
+  const securityViolations: string[] = [];
 
-  for (const line of statusRes.stdout.split("\n")) {
-    if (!line || line.length < 4) continue;
-    const code = line.slice(0, 2);
-    const relPath = line.slice(3).trim().replace(/^"(.*)"$/, "$1");
-    if (!relPath || relPath === ".git" || relPath.startsWith(".git/")) continue;
+  for (const rawLine of rawModeRes.stdout.split("\n")) {
+    const trimmed = rawLine.trim();
+    if (!trimmed.startsWith(":")) continue;
+    // Format: :<oldMode> <newMode> <oldSha> <newSha> <status>\t<path>
+    const [metaPart = "", pathPart = ""] = trimmed.split("\t");
+    const tokens = metaPart.slice(1).split(" ");
+    const oldMode = tokens[0] ?? "";
+    const newMode = tokens[1] ?? "";
+    if (oldMode === "120000" || newMode === "120000" || oldMode === "160000" || newMode === "160000") {
+      securityViolations.push(
+        `Refused symlink/gitlink mode (${oldMode}->${newMode}) in CoW diff for "${pathPart || "unknown"}".`,
+      );
+    }
+  }
+
+  const statusEntries = statusRes.stdout.split("\0");
+  for (let i = 0; i < statusEntries.length; i += 1) {
+    const entry = statusEntries[i] ?? "";
+    if (!entry || entry.length < 4) continue;
+    const code = entry.slice(0, 2);
+    const relPath = entry.slice(3);
+    if (code.startsWith("R") || code.startsWith("C")) {
+      const origPath = statusEntries[i + 1] ?? "";
+      i += 1;
+      const origForbidden = hasForbiddenControlSegment(origPath);
+      if (origForbidden) {
+        securityViolations.push(
+          `Refused forbidden git/hook control file mutation "${origPath}" (${origForbidden}).`,
+        );
+      }
+    }
+    if (!relPath || relPath === ".git") continue;
+    const forbiddenSeg = hasForbiddenControlSegment(relPath);
+    if (forbiddenSeg) {
+      securityViolations.push(
+        `Refused forbidden git/hook control file mutation "${relPath}" (${forbiddenSeg}).`,
+      );
+    }
     changedFilesSet.add(relPath);
     if (code === "??") {
       untrackedFiles.push(relPath);
     }
   }
 
+  // Inspect EVERY changed/untracked path in the worktree for symlinks at any segment!
+  for (const relPath of [...changedFilesSet].sort()) {
+    const normalizedRel = relPath.replaceAll("\\", "/");
+    try {
+      const safeRel = validateSafeRelativeWorktreePath(normalizedRel);
+      await assertNoSymlinkPathInsideRoot(worktreeReal, safeRel);
+    } catch (err) {
+      securityViolations.push(
+        err instanceof Error ? err.message : `Unsafe CoW path "${relPath}".`,
+      );
+    }
+  }
+
   const trackedDiffRes = await runSafeGit(["diff", "--no-ext-diff", "--binary", "HEAD"], worktreePath);
   let combined = trackedDiffRes.stdout;
 
+  if (DIFF_SYMLINK_MODE_RE.test(combined)) {
+    securityViolations.push(
+      "Refused CoW unified diff containing symlink (120000) or gitlink (160000) file mode.",
+    );
+  }
+
   // Format untracked new files as standard unified diff patches so `git apply` applies them cleanly!
   for (const relPath of untrackedFiles.sort()) {
+    if (hasForbiddenControlSegment(relPath)) continue;
     const abs = join(worktreePath, relPath);
     const st = await lstat(abs).catch(() => null);
-    if (!st || !st.isFile() || st.isSymbolicLink()) continue;
+    if (!st) continue;
+    if (st.isSymbolicLink()) {
+      securityViolations.push(`Refused untracked symlink "${relPath}" inside CoW worktree.`);
+      continue;
+    }
+    if (!st.isFile()) continue;
     const raw = await readFile(abs, "utf8");
     const hasTrailingNl = raw.endsWith("\n");
     const lines = raw.length === 0 ? [] : (hasTrailingNl ? raw.slice(0, -1) : raw).split("\n");
@@ -747,6 +873,7 @@ async function computeCowUnifiedDiff(worktreePath: string): Promise<{
     unifiedDiff: finalDiff,
     diffDigest,
     truncated,
+    securityViolations: [...new Set(securityViolations)],
   };
 }
 
@@ -774,6 +901,15 @@ export class BuildFixCowRegistry {
     const repoRoot = await realpath(resolve(options.repoDir));
     const topRes = await runSafeGit(["rev-parse", "--show-toplevel"], repoRoot);
     const gitTop = await realpath(topRes.stdout.trim());
+    if (options.allowedRootPrefix) {
+      const allowedReal = await realpath(resolve(options.allowedRootPrefix));
+      const relTop = relative(allowedReal, gitTop);
+      if (relTop.startsWith("..") || isAbsolute(relTop)) {
+        throw new Error(
+          "Refused CoW build_fix: resolved git repository root escapes configured workspace root.",
+        );
+      }
+    }
     const headRes = await runSafeGit(["rev-parse", "HEAD"], gitTop);
     const baseCommit = headRes.stdout.trim();
 
@@ -794,19 +930,25 @@ export class BuildFixCowRegistry {
     const requireLinuxBwrap = options.requireLinuxBwrap !== false;
 
     try {
+      const worktreeReal = await realpath(worktreePath);
       // 1. Apply any declared structured edits strictly inside the CoW worktree (never host repo).
+      // Walks EVERY path component rejecting intermediate & leaf symlinks + verifies realpath(parent).
       for (const edit of options.edits ?? []) {
         const safeRel = validateSafeRelativeWorktreePath(edit.relativePath);
-        const destAbs = resolve(worktreePath, safeRel);
-        const relCheck = relative(worktreePath, destAbs);
-        if (relCheck.startsWith("..") || isAbsolute(relCheck)) {
-          throw new Error(`Refused CoW edit escaping worktree: "${edit.relativePath}".`);
+        const destAbs = await assertNoSymlinkPathInsideRoot(worktreeReal, safeRel);
+        const parentDir = dirname(destAbs);
+        await mkdir(parentDir, { recursive: true });
+        const realParent = await realpath(parentDir);
+        const parentRel = relative(worktreeReal, realParent);
+        if (parentRel.startsWith("..") || isAbsolute(parentRel)) {
+          throw new Error(
+            `Refused CoW edit escaping worktree via parent directory: "${edit.relativePath}".`,
+          );
         }
-        const existing = await lstat(destAbs).catch(() => null);
-        if (existing?.isSymbolicLink()) {
+        const leafStat = await lstat(destAbs).catch(() => null);
+        if (leafStat?.isSymbolicLink()) {
           throw new Error(`Refused CoW edit through symlink: "${edit.relativePath}".`);
         }
-        await mkdir(dirname(destAbs), { recursive: true });
         await writeFile(destAbs, edit.content, "utf8");
       }
 
@@ -892,14 +1034,19 @@ export class BuildFixCowRegistry {
         unifiedDiff: diff.unifiedDiff,
         diffDigest: diff.diffDigest,
         truncated: diff.truncated,
+        securityViolations: diff.securityViolations,
         testReceipt,
         hostMutated: false,
         createdAt: new Date().toISOString(),
-        status: testReceipt.aborted ? "aborted" : "pending_review",
+        status: testReceipt.aborted
+          ? "aborted"
+          : diff.securityViolations.length > 0
+            ? "blocked"
+            : "pending_review",
         tempRootDir,
       };
 
-      if (proposal.status === "aborted") {
+      if (proposal.status === "aborted" || proposal.status === "blocked") {
         await this.cleanupWorktreeFiles(proposal);
       }
 
@@ -934,6 +1081,18 @@ export class BuildFixCowRegistry {
         message: `Unknown CoW build_fix proposal "${proposalId}".`,
       };
     }
+    if (proposal.securityViolations.length > 0 || proposal.status === "blocked") {
+      return {
+        ok: false,
+        proposalId,
+        applied: false,
+        changedFiles: proposal.changedFiles,
+        diffDigest: proposal.diffDigest,
+        cleanedUp: false,
+        code: "UNSAFE_DIFF_BLOCKED",
+        message: `Refused unsafe CoW diff: ${proposal.securityViolations.join(" | ") || "proposal blocked by security invariants."}`,
+      };
+    }
     if (proposal.status !== "pending_review") {
       return {
         ok: false,
@@ -961,6 +1120,32 @@ export class BuildFixCowRegistry {
 
     // Re-compute live CoW diff to guarantee zero TOCTOU drift between review and apply!
     const liveDiff = await computeCowUnifiedDiff(proposal.worktreePath);
+    if (liveDiff.securityViolations.length > 0) {
+      await this.cleanupWorktreeFiles(proposal);
+      proposal.status = "blocked";
+      return {
+        ok: false,
+        proposalId,
+        applied: false,
+        changedFiles: liveDiff.changedFiles,
+        diffDigest: liveDiff.diffDigest,
+        cleanedUp: true,
+        code: "UNSAFE_DIFF_BLOCKED",
+        message: `Refused unsafe CoW diff before apply: ${liveDiff.securityViolations.join(" | ")}`,
+      };
+    }
+    if (proposal.truncated || liveDiff.truncated) {
+      return {
+        ok: false,
+        proposalId,
+        applied: false,
+        changedFiles: liveDiff.changedFiles,
+        diffDigest: liveDiff.diffDigest,
+        cleanedUp: false,
+        code: "DIFF_TRUNCATED",
+        message: `Refused applying truncated CoW diff (> ${BUILD_FIX_MAX_DIFF_BYTES} bytes); apply manually or split the change.`,
+      };
+    }
     const expected = (options.expectedDiffDigest ?? proposal.diffDigest).trim().toLowerCase();
     if (liveDiff.diffDigest !== expected || liveDiff.diffDigest !== proposal.diffDigest) {
       return {
@@ -985,6 +1170,26 @@ export class BuildFixCowRegistry {
         code: "EMPTY_DIFF",
         message: `CoW proposal "${proposalId}" has an empty diff; nothing to apply.`,
       };
+    }
+
+    // Also verify every destination file path inside host repo has zero symlink traversal or control-file target!
+    const hostRepoReal = await realpath(proposal.repoRoot);
+    for (const relPath of liveDiff.changedFiles) {
+      try {
+        const safeRel = validateSafeRelativeWorktreePath(relPath);
+        await assertNoSymlinkPathInsideRoot(hostRepoReal, safeRel);
+      } catch (err) {
+        return {
+          ok: false,
+          proposalId,
+          applied: false,
+          changedFiles: liveDiff.changedFiles,
+          diffDigest: liveDiff.diffDigest,
+          cleanedUp: false,
+          code: "UNSAFE_DIFF_BLOCKED",
+          message: `Refused applying CoW diff onto unsafe host path "${relPath}": ${err instanceof Error ? err.message : String(err)}`,
+        };
+      }
     }
 
     const patchFile = join(proposal.tempRootDir, "approved.patch");
