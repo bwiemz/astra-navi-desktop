@@ -14,6 +14,7 @@ import type { LessonsStore } from "../../core/lessons.ts";
 import type { McpHub } from "../../core/mcpClient.ts";
 import type { MemoryStore } from "../../core/memory.ts";
 import type { ScreenTimelineConnector } from "../../core/memoryConnectors/screenTimeline.ts";
+import type { MemoryDreamer } from "../../core/memoryDreamer.ts";
 import type { MemoryOsStore } from "../../core/memoryOs.ts";
 import type { ResourceGovernor } from "../../core/resourceGovernor.ts";
 import type { ToolSequenceGuard } from "../../core/riskRules.ts";
@@ -66,6 +67,7 @@ export interface V5RuntimeWiringDeps {
   readonly getWorkspaceDir: () => string;
   readonly isLocked: () => boolean;
   readonly getMemoryStore?: () => MemoryStore | null;
+  readonly getMemoryDreamer?: () => MemoryDreamer | null;
   readonly getHerStore?: () => HerStore | null;
   readonly getMemoryOs?: () => MemoryOsStore | null;
   readonly getErasureReceiptStore?: () => ErasureReceiptStore | null;
@@ -153,6 +155,9 @@ export function createV5RuntimeHandlers(deps: V5RuntimeWiringDeps): V5RuntimeHan
     getCompiledSkills: deps.getCompiledSkills ?? (() => null),
     getScreenTimeline: deps.getScreenTimeline ?? (() => null),
     ...(deps.getMemoryOs ? { getMemoryOs: deps.getMemoryOs } : {}),
+    ...(deps.getMemoryStore ? { getMemoryStore: deps.getMemoryStore } : {}),
+    ...(deps.getMemoryDreamer ? { getMemoryDreamer: deps.getMemoryDreamer } : {}),
+    ...(deps.getHerStore ? { getHerStore: deps.getHerStore } : {}),
     ...(deps.getErasureReceiptStore ? { getErasureReceiptStore: deps.getErasureReceiptStore } : {}),
   });
   return {

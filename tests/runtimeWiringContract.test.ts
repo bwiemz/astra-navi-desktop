@@ -601,6 +601,26 @@ export const USER_FACING_REGISTRY: readonly UserFacingWiringEntry[] = [
     ],
     notes: "Mounted v7.1 Track 2: Opt-in privacy-safe Visual Episodic Memory v2 (Default OFF, pre-gate, <2 ms 64-bit dHash dedup, dual on-device PII scrubbing, second opt-in AES-256-GCM <=256 MiB thumbnail ring, visual_episodic HKDF 7-surface erasure) -> memoryV7Handlers + memoryV7Ipc -> preload/settings.ts memoryV7 -> Settings Memory, Skills & Visual History panel.",
   },
+  {
+    id: "provenanceConflictReviewV7",
+    status: "mounted",
+    coreModule: "src/core/memoryProvenance.ts",
+    daemonOrMainModule: "src/daemon/handlers/memoryV7Handlers.ts",
+    mainIpcModule: "src/main/memoryV7Ipc.ts",
+    preloadModule: "src/preload/settings.ts",
+    preloadChannel: "settings:memory-v7-conflict-resolve",
+    mainChannelConst: "MEMORY_V7_IPC_CHANNELS.resolveConflict",
+    preloadSymbol: "memoryV7",
+    uiOrCliOrMobileSurface: "src/renderer/src/settings/memoryV7Controller.ts",
+    domAnchors: [
+      "memory-v7-provenance-section",
+      "memory-v7-provenance-summary",
+      "memory-v7-stale-conflicts-summary",
+      "memory-v7-stale-conflicts-list",
+      "memory-v7-provenance-badges-list",
+    ],
+    notes: "Mounted v7.1 Track 1: 6-Class Structural Provenance Inspector ([OWNER:told], [HOUSEHOLD:*], [TOOL:verified], [QUOTED:third_party], [EXTERNAL:untrusted], [ASTRA:inferred]) + STALE Owner Conflict Review Diff (Accept Update / Keep Owner / Dismiss) + Encrypted SQLite HippoRAG-2/MemR3 -> memoryV7Handlers + memoryV7Ipc -> preload/settings.ts memoryV7 -> Settings Memory, Skills & Visual History panel.",
+  },
 ];
 
 const PRODUCTION_ENTRYPOINTS = [

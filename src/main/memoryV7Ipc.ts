@@ -1,22 +1,37 @@
 import { existsSync, lstatSync, realpathSync } from "node:fs";
-import { basename, isAbsolute, resolve } from "node:path";
+import { basename, isAbsolute, join, resolve } from "node:path";
 import { ipcMain } from "electron";
 import type { ConfigStore } from "../core/config.ts";
 import type { EncryptedStore } from "../core/encryptedStore.ts";
 import { verifyErasureCascadeReceipt } from "../core/erasureCascade.ts";
+import {
+  MemoryStore,
+  inferProvenanceClass,
+  isHeldForReview,
+} from "../core/memory.ts";
 import {
   DEFAULT_VISUAL_RETENTION_DAYS,
   MAX_VISUAL_THUMBNAIL_RING_BYTES,
   ScreenTimelineConnector,
   VISUAL_EPISODIC_COMPARTMENT_ID,
 } from "../core/memoryConnectors/screenTimeline.ts";
+import { MemoryDreamer } from "../core/memoryDreamer.ts";
+import {
+  deriveProvenanceEnvelope,
+  type ProvenanceEnvelopeClass,
+} from "../core/memoryProvenance.ts";
 import { dataDir as defaultDataDir } from "../core/paths.ts";
 import { ProceduralSkillStore } from "../core/proceduralSkillStore.ts";
+import type { StaleConflictDecision } from "../core/sleepTimeDreaming.ts";
+import { HerStore } from "../core/store.ts";
 import type { AttachedDaemonClient } from "../daemon/attachedClient.ts";
 import type { MemoryV7Controller } from "../daemon/handlers/memoryV7Handlers.ts";
 import {
   MEMORY_V7_IPC_CHANNELS,
+  type MemoryV7ConflictResolveResult,
   type MemoryV7ErasureReceiptView,
+  type MemoryV7ProvenanceNoteView,
+  type MemoryV7ProvenanceSummaryView,
   type MemoryV7SkillActionResult,
   type MemoryV7SnapshotView,
   type MemoryV7VisualConfigureInput,
@@ -80,9 +95,28 @@ function assertSafeDataDir(rawDir: string): string {
 export function registerMemoryV7Ipc(deps: MemoryV7IpcDeps): void {
   let fallbackSkills: ProceduralSkillStore | null = null;
   let fallbackTimeline: ScreenTimelineConnector | null = null;
+  let fallbackHerStore: HerStore | null = null;
+  let fallbackMemory: MemoryStore | null = null;
+  let fallbackDreamer: MemoryDreamer | null = null;
   let boundEnc: EncryptedStore | null = null;
   let boundDataDir: string | null = null;
   let lastStandaloneReceipt: MemoryV7ErasureReceiptView | null = null;
+
+  const emptyProvenanceSummary = (): MemoryV7ProvenanceSummaryView => ({
+    totalActive: 0,
+    countsByBadgeClass: {
+      owner_told: 0,
+      household_member: 0,
+      tool_verified: 0,
+      quoted_third_party: 0,
+      external_untrusted: 0,
+      astra_inferred: 0,
+    },
+    notes: [],
+    staleConflicts: [],
+    precomputedBriefAvailable: false,
+    sqliteIndexedNotes: 0,
+  });
 
   const assertSettingsWindow = (event: Electron.IpcMainInvokeEvent): void => {
     if (!deps.fromSettingsWindow(event)) {
@@ -99,15 +133,27 @@ export function registerMemoryV7Ipc(deps: MemoryV7IpcDeps): void {
       fallbackTimeline.clearCache();
       fallbackTimeline = null;
     }
+    if (fallbackDreamer) {
+      fallbackDreamer.clearVolatileState();
+      fallbackDreamer = null;
+    }
+    fallbackMemory = null;
+    if (fallbackHerStore) {
+      fallbackHerStore.close();
+      fallbackHerStore = null;
+    }
     boundEnc = null;
     boundDataDir = null;
     lastStandaloneReceipt = null;
   };
 
-  const resolveStandaloneStores = (): {
+  const resolveStandaloneStores = async (): Promise<{
     skills: ProceduralSkillStore;
     timeline: ScreenTimelineConnector;
-  } => {
+    memory: MemoryStore;
+    dreamer: MemoryDreamer;
+    herStore: HerStore;
+  }> => {
     if (deps.isLocked?.() === true) {
       releaseFallbackCaches();
       throw new Error("Encrypted storage is locked; unlock before accessing Memory v7.");
@@ -118,7 +164,15 @@ export function registerMemoryV7Ipc(deps: MemoryV7IpcDeps): void {
       throw new Error("Encrypted storage is locked; unlock before accessing Memory v7.");
     }
     const safeDir = assertSafeDataDir(deps.getDataDir?.() || defaultDataDir());
-    if (!fallbackSkills || !fallbackTimeline || boundEnc !== currentEnc || boundDataDir !== safeDir) {
+    if (
+      !fallbackSkills ||
+      !fallbackTimeline ||
+      !fallbackHerStore ||
+      !fallbackMemory ||
+      !fallbackDreamer ||
+      boundEnc !== currentEnc ||
+      boundDataDir !== safeDir
+    ) {
       releaseFallbackCaches();
       fallbackSkills = new ProceduralSkillStore({
         dataDir: safeDir,
@@ -133,10 +187,79 @@ export function registerMemoryV7Ipc(deps: MemoryV7IpcDeps): void {
         visualRetentionDays: vCfg.visualRetentionDays,
         maxThumbnailRingBytes: vCfg.maxThumbnailRingMiB * 1024 * 1024,
       });
+      fallbackHerStore = new HerStore(join(safeDir, "her.db"), { encryptedStore: currentEnc });
+      fallbackMemory = new MemoryStore(join(safeDir, "memory.json"), fallbackHerStore, {
+        encryptedStore: currentEnc,
+      });
+      await fallbackMemory.load();
+      fallbackDreamer = new MemoryDreamer({ memory: fallbackMemory, db: fallbackHerStore });
       boundEnc = currentEnc;
       boundDataDir = safeDir;
     }
-    return { skills: fallbackSkills, timeline: fallbackTimeline };
+    return {
+      skills: fallbackSkills,
+      timeline: fallbackTimeline,
+      memory: fallbackMemory,
+      dreamer: fallbackDreamer,
+      herStore: fallbackHerStore,
+    };
+  };
+
+  const buildFallbackProvenance = (
+    memory: MemoryStore,
+    dreamer: MemoryDreamer,
+    herStore: HerStore,
+  ): MemoryV7ProvenanceSummaryView => {
+    const exclusion = memory.getExclusionPolicy();
+    const counts: Record<ProvenanceEnvelopeClass, number> = {
+      owner_told: 0,
+      household_member: 0,
+      tool_verified: 0,
+      quoted_third_party: 0,
+      external_untrusted: 0,
+      astra_inferred: 0,
+    };
+    const active = memory
+      .allHistory()
+      .filter(
+        (m) =>
+          (m.validUntil ?? null) === null &&
+          m.quarantined !== true &&
+          !isHeldForReview(m) &&
+          exclusion?.isMemoryExcluded(m) !== true,
+      )
+      .sort((a, b) => (b.updatedAt || b.createdAt).localeCompare(a.updatedAt || a.createdAt));
+    const notes: MemoryV7ProvenanceNoteView[] = [];
+    for (const note of active) {
+      const env = deriveProvenanceEnvelope(note);
+      counts[env.badgeClass] += 1;
+      if (notes.length < 60) {
+        notes.push({
+          id: note.id,
+          kind: note.kind,
+          text: note.text,
+          badgeClass: env.badgeClass,
+          badge: env.badge,
+          writeAuthority: env.writeAuthority,
+          provenanceClass: inferProvenanceClass(note),
+          updatedAt: note.updatedAt,
+          supersededById: note.supersededById ?? null,
+        });
+      }
+    }
+    let sqliteIndexedNotes = 0;
+    if (herStore.isOpen && herStore.hasTable("memory_os_notes")) {
+      const row = herStore.one<{ c: number }>("SELECT COUNT(*) AS c FROM memory_os_notes");
+      sqliteIndexedNotes = Number(row?.c ?? 0);
+    }
+    return {
+      totalActive: active.length,
+      countsByBadgeClass: counts,
+      notes,
+      staleConflicts: dreamer.listStaleConflicts(),
+      precomputedBriefAvailable: Boolean(dreamer.getPrecomputedTier1Brief()),
+      sqliteIndexedNotes,
+    };
   };
 
   const buildFallbackSnapshot = async (): Promise<MemoryV7SnapshotView> => {
@@ -162,9 +285,10 @@ export function registerMemoryV7Ipc(deps: MemoryV7IpcDeps): void {
           recentApps: [],
         },
         lastReceipt: null,
+        provenance: emptyProvenanceSummary(),
       };
     }
-    const { skills, timeline } = resolveStandaloneStores();
+    const { skills, timeline, memory, dreamer, herStore } = await resolveStandaloneStores();
     const list = skills.list().map((s) => ({
       id: s.id,
       name: s.name,
@@ -188,6 +312,7 @@ export function registerMemoryV7Ipc(deps: MemoryV7IpcDeps): void {
       skills: list,
       visual: await timeline.getVisualStatus(),
       lastReceipt: lastStandaloneReceipt,
+      provenance: buildFallbackProvenance(memory, dreamer, herStore),
     };
   };
 
@@ -226,7 +351,7 @@ export function registerMemoryV7Ipc(deps: MemoryV7IpcDeps): void {
         });
       }
       try {
-        const { skills } = resolveStandaloneStores();
+        const { skills } = await resolveStandaloneStores();
         const updated = skills.ratify(id, {
           ownerConfirmed: true,
           ...(expectedComponentSha256 ? { expectedComponentSha256 } : {}),
@@ -277,7 +402,7 @@ export function registerMemoryV7Ipc(deps: MemoryV7IpcDeps): void {
         });
       }
       try {
-        const { skills } = resolveStandaloneStores();
+        const { skills } = await resolveStandaloneStores();
         const updated = skills.revoke(id, reason);
         return {
           ok: true,
@@ -325,7 +450,7 @@ export function registerMemoryV7Ipc(deps: MemoryV7IpcDeps): void {
         });
       }
       try {
-        const { skills } = resolveStandaloneStores();
+        const { skills } = await resolveStandaloneStores();
         const updated = skills.recalibrate(id, { reason });
         return {
           ok: true,
@@ -398,7 +523,7 @@ export function registerMemoryV7Ipc(deps: MemoryV7IpcDeps): void {
             visualRetentionDays: nextDays,
           },
         });
-        const { timeline } = resolveStandaloneStores();
+        const { timeline } = await resolveStandaloneStores();
         timeline.configureVisualEpisodic({
           enabled: nextEnabled,
           visualThumbnailsEnabled: nextThumbs,
@@ -429,7 +554,7 @@ export function registerMemoryV7Ipc(deps: MemoryV7IpcDeps): void {
         });
       }
       try {
-        const { timeline } = resolveStandaloneStores();
+        const { timeline } = await resolveStandaloneStores();
         const res = await timeline.forgetLastMinutes(minutes);
         const receiptView: MemoryV7ErasureReceiptView = {
           receipt: res.receipt,
@@ -463,7 +588,7 @@ export function registerMemoryV7Ipc(deps: MemoryV7IpcDeps): void {
         return attached.call<MemoryV7VisualErasureActionResult>("memoryV7.visual.forgetApp", { app });
       }
       try {
-        const { timeline } = resolveStandaloneStores();
+        const { timeline } = await resolveStandaloneStores();
         const res = await timeline.forgetApp(app);
         const receiptView: MemoryV7ErasureReceiptView = {
           receipt: res.receipt,
@@ -495,7 +620,7 @@ export function registerMemoryV7Ipc(deps: MemoryV7IpcDeps): void {
         return attached.call<MemoryV7VisualErasureActionResult>("memoryV7.visual.shred", {});
       }
       try {
-        const { timeline } = resolveStandaloneStores();
+        const { timeline } = await resolveStandaloneStores();
         const res = await timeline.shredAll();
         const receiptView: MemoryV7ErasureReceiptView = {
           receipt: res.receipt,
@@ -509,6 +634,48 @@ export function registerMemoryV7Ipc(deps: MemoryV7IpcDeps): void {
         };
         lastStandaloneReceipt = receiptView;
         return { ok: true, result: receiptView, snapshot: await buildFallbackSnapshot() };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    },
+  );
+
+  ipcMain.handle(
+    MEMORY_V7_IPC_CHANNELS.resolveConflict,
+    async (event, rawInput: unknown): Promise<MemoryV7ConflictResolveResult> => {
+      assertSettingsWindow(event);
+      deps.assertDataUnlocked("resolving a STALE owner conflict");
+      const rec = asRecord(rawInput);
+      const ownerNoteId = typeof rec["ownerNoteId"] === "string" ? rec["ownerNoteId"].trim() : "";
+      const challengerNoteId =
+        typeof rec["challengerNoteId"] === "string" ? rec["challengerNoteId"].trim() : "";
+      const rawDecision = rec["decision"];
+      if (rawDecision !== "accept" && rawDecision !== "keep_owner" && rawDecision !== "dismiss") {
+        return { ok: false, error: `Invalid conflict decision "${String(rawDecision)}".` };
+      }
+      const decision: StaleConflictDecision = rawDecision;
+      const ctrl = deps.getMemoryV7Controller?.() ?? null;
+      if (ctrl) {
+        return ctrl.resolveConflict({ ownerNoteId, challengerNoteId, decision });
+      }
+      const attached = deps.getAttachedClient?.() ?? null;
+      if (attached) {
+        return attached.call<MemoryV7ConflictResolveResult>("memoryV7.conflict.resolve", {
+          ownerNoteId,
+          challengerNoteId,
+          decision,
+        });
+      }
+      try {
+        const { dreamer } = await resolveStandaloneStores();
+        const res = await dreamer.resolveStaleConflict(ownerNoteId, challengerNoteId, decision);
+        return {
+          ok: true,
+          resolved: res.resolved,
+          decision: res.decision,
+          setAsideIds: res.setAsideIds,
+          snapshot: await buildFallbackSnapshot(),
+        };
       } catch (err) {
         return { ok: false, error: err instanceof Error ? err.message : String(err) };
       }

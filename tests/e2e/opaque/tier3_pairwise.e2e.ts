@@ -1463,7 +1463,7 @@ describe("Tier 3: Cross-Feature Pairwise Interactions (F01–F19)", () => {
 
     const store = new HerStore(dbPath, { encryptedStore: enc });
     try {
-      expect(LAYOUT_VERSION).toBe(6);
+      expect(LAYOUT_VERSION).toBe(7);
       expect(
         Number(store.one<{ user_version: number }>("PRAGMA user_version")?.user_version ?? 0),
       ).toBe(6);

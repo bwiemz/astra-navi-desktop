@@ -1,7 +1,9 @@
 import type { SettingsBridge } from "../../../shared/settings.ts";
+import type { StaleConflictDecision } from "../../../core/sleepTimeDreaming.ts";
 import type {
   MemoryV7ErasureReceiptView,
   MemoryV7ProceduralSkillView,
+  MemoryV7ProvenanceSummaryView,
   MemoryV7SnapshotView,
   MemoryV7VisualStatusView,
 } from "../../../shared/v71MemoryIpc.ts";
@@ -59,6 +61,157 @@ export function mountMemoryV7Panel(
     "memory-v7-shred-visual-btn",
   ) as HTMLButtonElement | null;
   const receiptEl = doc.getElementById("memory-v7-erasure-receipt");
+
+  const provenanceSummaryEl = doc.getElementById("memory-v7-provenance-summary");
+  const staleConflictsSummaryEl = doc.getElementById("memory-v7-stale-conflicts-summary");
+  const staleConflictsListEl = doc.getElementById("memory-v7-stale-conflicts-list");
+  const provenanceBadgesListEl = doc.getElementById("memory-v7-provenance-badges-list");
+
+  const renderProvenance = (prov: MemoryV7ProvenanceSummaryView | undefined, locked: boolean): void => {
+    const counts = prov?.countsByBadgeClass ?? {
+      owner_told: 0,
+      household_member: 0,
+      tool_verified: 0,
+      quoted_third_party: 0,
+      external_untrusted: 0,
+      astra_inferred: 0,
+    };
+    const conflicts = prov?.staleConflicts ?? [];
+    const notes = prov?.notes ?? [];
+
+    if (provenanceSummaryEl) {
+      if (locked) {
+        provenanceSummaryEl.textContent =
+          "Vault locked — unlock encrypted storage to inspect 6-class provenance badges and STALE owner conflicts.";
+      } else {
+        provenanceSummaryEl.textContent =
+          `Active notes: ${prov?.totalActive ?? 0} · [OWNER:told] ${counts.owner_told} · ` +
+          `[HOUSEHOLD:*] ${counts.household_member} · [TOOL:verified] ${counts.tool_verified} · ` +
+          `[QUOTED:third_party] ${counts.quoted_third_party} · [EXTERNAL:untrusted] ${counts.external_untrusted} · ` +
+          `[ASTRA:inferred] ${counts.astra_inferred} · SQLite indexed: ${prov?.sqliteIndexedNotes ?? 0}`;
+      }
+      provenanceSummaryEl.dataset["ownerTold"] = String(counts.owner_told);
+      provenanceSummaryEl.dataset["externalUntrusted"] = String(counts.external_untrusted);
+      provenanceSummaryEl.dataset["astraInferred"] = String(counts.astra_inferred);
+    }
+
+    if (staleConflictsSummaryEl) {
+      staleConflictsSummaryEl.textContent = `${conflicts.length} STALE conflict(s)`;
+      staleConflictsSummaryEl.classList.toggle("mcp-badge-on", conflicts.length > 0);
+      staleConflictsSummaryEl.classList.toggle("mcp-badge-off", conflicts.length === 0);
+    }
+
+    if (staleConflictsListEl) {
+      if (locked || conflicts.length === 0) {
+        const empty = doc.createElement("p");
+        empty.className = "why";
+        empty.textContent = locked
+          ? "Unlock vault to review STALE owner conflicts."
+          : "No open STALE owner conflicts. Implicit contradictions from dreaming appear here for explicit review.";
+        staleConflictsListEl.replaceChildren(empty);
+      } else {
+        const cards = conflicts.map((item) => {
+          const card = doc.createElement("div");
+          card.className = "mcp-card";
+          card.dataset["ownerNoteId"] = item.ownerNoteId;
+          card.dataset["challengerNoteId"] = item.challengerNoteId;
+          card.dataset["reasonCode"] = item.reasonCode;
+
+          const head = doc.createElement("div");
+          head.className = "mcp-head";
+          const title = doc.createElement("strong");
+          title.textContent = `STALE Conflict (${item.reasonCode}, score ${Math.round(item.contradictionScore * 100)}%)`;
+          const scoreBadge = doc.createElement("span");
+          scoreBadge.className = "mcp-badge mcp-badge-off";
+          scoreBadge.textContent = item.question;
+          head.append(title, scoreBadge);
+
+          const ownerRow = doc.createElement("p");
+          ownerRow.className = "why";
+          ownerRow.dataset["side"] = "owner";
+          ownerRow.textContent = `Current ${item.ownerBadge}: ${item.ownerText}`;
+
+          const challengerRow = doc.createElement("p");
+          challengerRow.className = "why";
+          challengerRow.dataset["side"] = "challenger";
+          challengerRow.textContent = `Challenger ${item.challengerBadge}: ${item.challengerText}`;
+
+          const actions = doc.createElement("div");
+          actions.className = "backup-actions";
+
+          const acceptBtn = doc.createElement("button");
+          acceptBtn.type = "button";
+          acceptBtn.textContent = "Accept Update";
+          acceptBtn.dataset["conflictAction"] = "accept";
+          acceptBtn.addEventListener("click", () => {
+            void handleConflictResolve(item.ownerNoteId, item.challengerNoteId, "accept");
+          });
+
+          const keepBtn = doc.createElement("button");
+          keepBtn.type = "button";
+          keepBtn.className = "quiet";
+          keepBtn.textContent = "Keep Owner";
+          keepBtn.dataset["conflictAction"] = "keep_owner";
+          keepBtn.addEventListener("click", () => {
+            void handleConflictResolve(item.ownerNoteId, item.challengerNoteId, "keep_owner");
+          });
+
+          const dismissBtn = doc.createElement("button");
+          dismissBtn.type = "button";
+          dismissBtn.className = "quiet";
+          dismissBtn.textContent = "Dismiss";
+          dismissBtn.dataset["conflictAction"] = "dismiss";
+          dismissBtn.addEventListener("click", () => {
+            void handleConflictResolve(item.ownerNoteId, item.challengerNoteId, "dismiss");
+          });
+
+          actions.append(acceptBtn, keepBtn, dismissBtn);
+          card.append(head, ownerRow, challengerRow, actions);
+          return card;
+        });
+        staleConflictsListEl.replaceChildren(...cards);
+      }
+    }
+
+    if (provenanceBadgesListEl) {
+      if (locked || notes.length === 0) {
+        const empty = doc.createElement("p");
+        empty.className = "why";
+        empty.textContent = locked
+          ? "Unlock vault to view active memory provenance badges."
+          : "No active memory notes yet.";
+        provenanceBadgesListEl.replaceChildren(empty);
+      } else {
+        const rows = notes.slice(0, 24).map((note) => {
+          const row = doc.createElement("div");
+          row.className = "mcp-card";
+          row.dataset["noteId"] = note.id;
+          row.dataset["badgeClass"] = note.badgeClass;
+
+          const head = doc.createElement("div");
+          head.className = "mcp-head";
+          const badgeEl = doc.createElement("span");
+          badgeEl.className =
+            note.badgeClass === "owner_told" || note.badgeClass === "tool_verified"
+              ? "mcp-badge mcp-badge-on"
+              : "mcp-badge mcp-badge-off";
+          badgeEl.textContent = note.badge;
+          const authEl = doc.createElement("span");
+          authEl.className = "why";
+          authEl.textContent = `${note.kind} · authority ${note.writeAuthority.toFixed(2)}`;
+          head.append(badgeEl, authEl);
+
+          const body = doc.createElement("p");
+          body.className = "why";
+          body.textContent = note.text;
+
+          row.append(head, body);
+          return row;
+        });
+        provenanceBadgesListEl.replaceChildren(...rows);
+      }
+    }
+  };
 
   const renderReceipt = (receiptView: MemoryV7ErasureReceiptView | null): void => {
     if (!receiptEl) return;
@@ -208,10 +361,34 @@ export function mountMemoryV7Panel(
     renderSkills(snap.skills);
     renderVisual(snap.visual);
     renderReceipt(snap.lastReceipt);
+    renderProvenance(snap.provenance, snap.locked);
     if (statusEl) {
+      const conflictCount = snap.provenance?.staleConflicts.length ?? 0;
       statusEl.textContent = snap.locked
-        ? "Encrypted vault is locked — unlock to manage procedural skills and visual history."
-        : `Ready (${snap.skills.length} procedural skill(s), visual episodic ${snap.visual.enabled ? "on" : "off"}).`;
+        ? "Encrypted vault is locked — unlock to manage procedural skills, visual history, and provenance."
+        : `Ready (${snap.skills.length} procedural skill(s), visual episodic ${snap.visual.enabled ? "on" : "off"}, ${conflictCount} STALE conflict(s)).`;
+    }
+  };
+
+  const handleConflictResolve = async (
+    ownerNoteId: string,
+    challengerNoteId: string,
+    decision: StaleConflictDecision,
+  ): Promise<void> => {
+    try {
+      const res = await api.resolveConflict({ ownerNoteId, challengerNoteId, decision });
+      if (!res.ok) {
+        const msg = res.error ?? `Failed to resolve conflict (${decision}).`;
+        if (statusEl) statusEl.textContent = msg;
+        stamp(msg, true);
+        return;
+      }
+      if (res.snapshot) renderSnapshot(res.snapshot);
+      stamp(`Conflict resolved (${decision})`);
+    } catch (err) {
+      const msg = ipcErrorText(err, `Failed to resolve conflict (${decision}).`);
+      if (statusEl) statusEl.textContent = msg;
+      stamp(msg, true);
     }
   };
 

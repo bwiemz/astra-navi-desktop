@@ -1,5 +1,8 @@
 import type { ErasureCascadeReceipt } from "../core/erasureCascade.ts";
+import type { ProvenanceClass } from "../core/memory.ts";
+import type { ProvenanceEnvelopeClass } from "../core/memoryProvenance.ts";
 import type { CompiledSkillStatus } from "../core/skillCompiler.ts";
+import type { StaleConflictDecision, StaleConflictDiffItem } from "../core/sleepTimeDreaming.ts";
 
 /**
  * Shared IPC channels & view contracts for Phase v7.1 Track 2 Settings
@@ -17,6 +20,7 @@ export const MEMORY_V7_IPC_CHANNELS = {
   forgetVisualRecent: "settings:memory-v7-visual-forget-recent",
   forgetVisualApp: "settings:memory-v7-visual-forget-app",
   shredVisual: "settings:memory-v7-visual-shred",
+  resolveConflict: "settings:memory-v7-conflict-resolve",
 } as const;
 
 export interface MemoryV7ProceduralSkillView {
@@ -64,11 +68,48 @@ export interface MemoryV7ErasureReceiptView {
   readonly residualRows: number;
 }
 
+export interface MemoryV7ProvenanceNoteView {
+  readonly id: string;
+  readonly kind: string;
+  readonly text: string;
+  readonly badgeClass: ProvenanceEnvelopeClass;
+  readonly badge: string;
+  readonly writeAuthority: number;
+  readonly provenanceClass: ProvenanceClass;
+  readonly updatedAt: string;
+  readonly supersededById: string | null;
+}
+
+export interface MemoryV7ProvenanceSummaryView {
+  readonly totalActive: number;
+  readonly countsByBadgeClass: Readonly<Record<ProvenanceEnvelopeClass, number>>;
+  readonly notes: readonly MemoryV7ProvenanceNoteView[];
+  readonly staleConflicts: readonly StaleConflictDiffItem[];
+  readonly precomputedBriefAvailable: boolean;
+  readonly sqliteIndexedNotes: number;
+}
+
+export interface MemoryV7ConflictResolveInput {
+  readonly ownerNoteId: string;
+  readonly challengerNoteId: string;
+  readonly decision: StaleConflictDecision;
+}
+
+export interface MemoryV7ConflictResolveResult {
+  readonly ok: boolean;
+  readonly resolved?: boolean;
+  readonly decision?: StaleConflictDecision;
+  readonly setAsideIds?: readonly string[];
+  readonly snapshot?: MemoryV7SnapshotView;
+  readonly error?: string;
+}
+
 export interface MemoryV7SnapshotView {
   readonly locked: boolean;
   readonly skills: readonly MemoryV7ProceduralSkillView[];
   readonly visual: MemoryV7VisualStatusView;
   readonly lastReceipt: MemoryV7ErasureReceiptView | null;
+  readonly provenance: MemoryV7ProvenanceSummaryView;
 }
 
 export interface MemoryV7SkillActionResult {
@@ -107,4 +148,5 @@ export interface MemoryV7Bridge {
   forgetVisualRecent(input?: { minutes?: number }): Promise<MemoryV7VisualErasureActionResult>;
   forgetVisualApp(input: { app: string }): Promise<MemoryV7VisualErasureActionResult>;
   shredVisual(): Promise<MemoryV7VisualErasureActionResult>;
+  resolveConflict(input: MemoryV7ConflictResolveInput): Promise<MemoryV7ConflictResolveResult>;
 }

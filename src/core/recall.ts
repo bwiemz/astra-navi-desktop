@@ -760,9 +760,11 @@ export class Recall {
           .filter((entry) => poolIds.has(entry.memory.id));
         const maxWordScore = wordMatches[0]?.score ?? 0;
         for (const entry of wordMatches) {
+          const wordScore =
+            maxWordScore > 0 ? Math.min(1, entry.score / Math.max(1, maxWordScore)) : 0.5;
           lexicalScores.set(
             entry.memory.id,
-            maxWordScore > 0 ? Math.min(1, entry.score / Math.max(1, maxWordScore)) : 0.5,
+            Math.max(lexicalScores.get(entry.memory.id) ?? 0, wordScore),
           );
         }
       }

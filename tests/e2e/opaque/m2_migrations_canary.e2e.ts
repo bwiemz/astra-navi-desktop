@@ -288,7 +288,7 @@ describe("E2E-M2 F11: Safe DB Migrations, VACUUM & Plaintext Canary", () => {
       expect(LAYOUT_VERSION).toBe(7);
       expect(
         Number(store.one<{ user_version: number }>("PRAGMA user_version")?.user_version ?? 0),
-      ).toBe(6);
+      ).toBe(7);
 
       const memory = new MemoryStore(memPath, store, { encryptedStore: enc });
       await memory.load();
@@ -528,7 +528,7 @@ describe("E2E-M2 F11: Safe DB Migrations, VACUUM & Plaintext Canary", () => {
     try {
       expect(
         Number(store2.one<{ user_version: number }>("PRAGMA user_version")?.user_version ?? 0),
-      ).toBe(6);
+      ).toBe(7);
       const mem2 = new MemoryStore(memPath, store2, { encryptedStore: enc });
       await mem2.load();
       const log2 = new ActionLog(actionsPath, 3000, store2);
@@ -635,7 +635,7 @@ describe("E2E-M2 F11: Safe DB Migrations, VACUUM & Plaintext Canary", () => {
       try {
         expect(
           Number(sNext.one<{ user_version: number }>("PRAGMA user_version")?.user_version ?? 0),
-        ).toBe(6);
+        ).toBe(7);
         const mNext = new MemoryStore(memPath, sNext, { encryptedStore: enc });
         await mNext.load();
         const aNext = new ConversationArchive(arcPath, embedder, 100, sNext, {

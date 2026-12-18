@@ -21,7 +21,10 @@ import {
   auditOptInVoiceModelPins,
   auditRollingModelCatalog,
 } from "../src/core/catalogPinning.ts";
-import { OPT_IN_VISUAL_MEMORY_HELPER_SPECS } from "../src/core/helperModels.ts";
+import {
+  OPT_IN_NLI_HELPER_SPECS,
+  OPT_IN_VISUAL_MEMORY_HELPER_SPECS,
+} from "../src/core/helperModels.ts";
 import { OPT_IN_VOICE_MODEL_PINS } from "../src/core/hubModelPins.ts";
 import { ROLLING_MODEL_CATALOG } from "../src/core/models.ts";
 
@@ -48,6 +51,19 @@ export async function checkCatalogPins(options = {}) {
   let catalog = ROLLING_MODEL_CATALOG;
   let optInVoicePins = Object.values(OPT_IN_VOICE_MODEL_PINS);
   let optInVisualPins = Object.values(OPT_IN_VISUAL_MEMORY_HELPER_SPECS);
+  let optInNliPins = Object.values(OPT_IN_NLI_HELPER_SPECS).map((spec) => ({
+    key: spec.key,
+    name: spec.name,
+    repo: spec.repo,
+    upstreamBaseRepo: spec.repo,
+    upstreamBaseRevision: spec.revision,
+    revision: spec.revision,
+    spdxLicense: spec.spdxLicense,
+    optInByo: false,
+    recommended: true,
+    defaultEnabled: false,
+    onnxFile: spec.onnxFile,
+  }));
   if (root !== DEFAULT_REPO_ROOT) {
     const mod = await import(`${pathToFileURL(modelsPath).href}?t=${Date.now()}`);
     catalog = Array.isArray(mod.ROLLING_MODEL_CATALOG) ? mod.ROLLING_MODEL_CATALOG : [];
@@ -69,8 +85,26 @@ export async function checkCatalogPins(options = {}) {
         typeof helperMod.OPT_IN_VISUAL_MEMORY_HELPER_SPECS === "object"
           ? Object.values(helperMod.OPT_IN_VISUAL_MEMORY_HELPER_SPECS)
           : [];
+      optInNliPins =
+        helperMod.OPT_IN_NLI_HELPER_SPECS &&
+        typeof helperMod.OPT_IN_NLI_HELPER_SPECS === "object"
+          ? Object.values(helperMod.OPT_IN_NLI_HELPER_SPECS).map((spec) => ({
+              key: spec.key,
+              name: spec.name,
+              repo: spec.repo,
+              upstreamBaseRepo: spec.repo,
+              upstreamBaseRevision: spec.revision,
+              revision: spec.revision,
+              spdxLicense: spec.spdxLicense,
+              optInByo: false,
+              recommended: true,
+              defaultEnabled: false,
+              onnxFile: spec.onnxFile,
+            }))
+          : [];
     } else {
       optInVisualPins = [];
+      optInNliPins = [];
     }
   }
 
@@ -83,21 +117,27 @@ export async function checkCatalogPins(options = {}) {
     optInVisualPins.length > 0
       ? auditOptInVisualMemoryPins(optInVisualPins)
       : { ok: true, checkedEntries: 0, pinnedCount: 0, violations: [] };
+  const optInNliReport =
+    optInNliPins.length > 0
+      ? auditOptInVisualMemoryPins(optInNliPins)
+      : { ok: true, checkedEntries: 0, pinnedCount: 0, violations: [] };
   const combinedViolations = [
     ...report.violations,
     ...optInVoiceReport.violations,
     ...optInVisualReport.violations,
+    ...optInNliReport.violations,
   ];
-  const combinedOk = report.ok && optInVoiceReport.ok && optInVisualReport.ok;
+  const combinedOk = report.ok && optInVoiceReport.ok && optInVisualReport.ok && optInNliReport.ok;
   return {
     ...report,
     ok: combinedOk,
     violations: combinedViolations,
     optInVoiceAudit: optInVoiceReport,
     optInVisualAudit: optInVisualReport,
+    optInNliAudit: optInNliReport,
     skipped: false,
     detail: combinedOk
-      ? `${report.pinnedCount}/${report.checkedEntries} ROLLING_MODEL_CATALOG entries + ${optInVoiceReport.pinnedCount}/${optInVoiceReport.checkedEntries} opt-in voice pins + ${optInVisualReport.pinnedCount}/${optInVisualReport.checkedEntries} opt-in visual/PII pins verified against 40-hex SHAs & v7 SPDX ban list`
+      ? `${report.pinnedCount}/${report.checkedEntries} ROLLING_MODEL_CATALOG entries + ${optInVoiceReport.pinnedCount}/${optInVoiceReport.checkedEntries} opt-in voice pins + ${optInVisualReport.pinnedCount}/${optInVisualReport.checkedEntries} opt-in visual/PII pins + ${optInNliReport.pinnedCount}/${optInNliReport.checkedEntries} opt-in NLI pins verified against 40-hex SHAs & v7 SPDX ban list`
       : combinedViolations.map((v) => `[${v.code}] ${v.detail}`).join("; "),
   };
 }
