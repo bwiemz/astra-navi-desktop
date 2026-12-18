@@ -35,13 +35,48 @@ pub const SAFETY_MODAL_GUARD_PAUSE: u32 = 1 << 2;
 /// Safety flag bit 3: voice interrupt pause.
 pub const SAFETY_VOICE_PAUSE: u32 = 1 << 3;
 
-/// Lease states stored in `ShmemControlPlane::lease_state`.
-pub const LEASE_IDLE: u32 = 0;
-pub const LEASE_ARMED: u32 = 1;
-pub const LEASE_ACTIVE: u32 = 2;
-pub const LEASE_REVOKED: u32 = 3;
+/// Lease states stored in `ShmemControlPlane::lease_state` (exact Track 1 `ANHF v2` ABI).
+pub const LEASE_NONE: u32 = 0;
+pub const LEASE_ACTIVE_DESKTOP: u32 = 1;
+pub const LEASE_ACTIVE_GAME_REFLEX: u32 = 2;
+pub const LEASE_PAUSED_VOICE: u32 = 3;
+pub const LEASE_REVOKED_TAKEOVER: u32 = 4;
+pub const LEASE_LOCKED_ANTICHEAT: u32 = 5;
+/// Compatibility aliases for existing call sites.
+pub const LEASE_IDLE: u32 = LEASE_NONE;
+pub const LEASE_ARMED: u32 = LEASE_ACTIVE_DESKTOP;
+pub const LEASE_ACTIVE: u32 = LEASE_ACTIVE_GAME_REFLEX;
+pub const LEASE_REVOKED: u32 = LEASE_REVOKED_TAKEOVER;
 
-/// Action opcodes stored in `ActionCommandSlot::action_code`.
+/// Physical takeover source tiers stored in `ShmemControlPlane::takeover_tier`.
+pub const TAKEOVER_TIER_NONE: u32 = 0;
+pub const TAKEOVER_TIER_WAYLAND_CURSOR_DIVERGENCE: u32 = 1;
+pub const TAKEOVER_TIER_LINUX_EVDEV_FASTPATH: u32 = 2;
+pub const TAKEOVER_TIER_WIN_WM_INPUT_RAW: u32 = 3;
+pub const TAKEOVER_TIER_MACOS_CGEVENTTAP: u32 = 4;
+pub const TAKEOVER_TIER_X11_XI2: u32 = 5;
+
+/// Binary command opcodes stored in `ActionCommandSlot::opcode` (exact Track 1 `ANHF v2` ABI).
+pub const SLOT_OPCODE_POINTER_MOVE: u16 = 1;
+pub const SLOT_OPCODE_POINTER_CLICK: u16 = 2;
+pub const SLOT_OPCODE_KEY_TAP: u16 = 3;
+pub const SLOT_OPCODE_KEY_HOLD: u16 = 4;
+pub const SLOT_OPCODE_KEY_RELEASE: u16 = 5;
+pub const SLOT_OPCODE_SCROLL: u16 = 6;
+pub const SLOT_OPCODE_RELEASE_ALL: u16 = 7;
+
+/// Atomic status values stored in `ActionCommandSlot::status` (exact Track 1 `ANHF v2` ABI).
+pub const SLOT_STATUS_EMPTY: u32 = 0;
+pub const SLOT_STATUS_QUEUED: u32 = 1;
+pub const SLOT_STATUS_COMMITTED: u32 = 2;
+pub const SLOT_STATUS_ABORTED_EPOCH: u32 = 3;
+pub const SLOT_STATUS_ABORTED_SAFETY: u32 = 4;
+pub const SLOT_STATUS_ABORTED_ROI_MISMATCH: u32 = 5;
+pub const SLOT_STATUS_ABORTED_MODAL: u32 = 6;
+pub const SLOT_STATUS_ABORTED_ANTICHEAT: u32 = 7;
+pub const SLOT_STATUS_ABORTED_BOUNDS: u32 = 8;
+
+/// Reflex DSL compact action codes used by Tier-A/Tier-B engines.
 pub const ACTION_CODE_NOOP: u32 = 0;
 pub const ACTION_CODE_LEFT: u32 = 1;
 pub const ACTION_CODE_RIGHT: u32 = 2;
@@ -53,7 +88,8 @@ pub const ACTION_CODE_CLICK: u32 = 7;
 pub const ACTION_CODE_HOLD: u32 = 8;
 pub const ACTION_CODE_ABORT_MODAL: u32 = 9;
 
-/// Exact 64-byte single-cache-line `ANHF v2` control block.
+/// Exact 64-byte single-cache-line `ANHF v2` control block — byte-for-byte identical to
+/// `src/core/platform/nativeSubstrate.ts` and `hands/linux-hands-native/src/substrate.rs`.
 #[repr(C, align(64))]
 pub struct ShmemControlPlane {
     /// Magic header (`*b"ANHF"`), offset 0..4.
@@ -76,47 +112,68 @@ pub struct ShmemControlPlane {
     pub ring_head: AtomicU32,
     /// Consumer read index into `ActionCommandRing` (monotonic counter mod 64), offset 44..48.
     pub ring_tail: AtomicU32,
-    /// Ring capacity (always `64`), offset 48..52.
-    pub ring_capacity: u32,
-    /// Reserved atomic flags for forward-compatible v2 extensions, offset 52..56.
-    pub reserved_flags: AtomicU32,
-    /// `CLOCK_MONOTONIC_RAW` nanosecond timestamp of the latest committed action, offset 56..64.
-    pub last_commit_ns: AtomicU64,
+    /// Physical takeover tier (`TAKEOVER_TIER_*`), offset 48..52.
+    pub takeover_tier: AtomicU32,
+    /// Diagnostic/capability bits (`CAPTURE_ACTIVE | HID_READY | EVDEV_OPT_IN | DMABUF_ZERO_COPY`), offset 52..56.
+    pub capability_bits: AtomicU32,
+    /// Latest pre-commit 64-bit FNV-1a ROI hash, offset 56..64.
+    pub last_roi_hash: AtomicU64,
 }
 
 const _: () = assert!(size_of::<ShmemControlPlane>() == 64);
 const _: () = assert!(align_of::<ShmemControlPlane>() == 64);
+const _: () = assert!(std::mem::offset_of!(ShmemControlPlane, control_epoch) == 8);
+const _: () = assert!(std::mem::offset_of!(ShmemControlPlane, safety_flags) == 16);
+const _: () = assert!(std::mem::offset_of!(ShmemControlPlane, lease_state) == 20);
+const _: () = assert!(std::mem::offset_of!(ShmemControlPlane, last_takeover_ns) == 32);
+const _: () = assert!(std::mem::offset_of!(ShmemControlPlane, ring_head) == 40);
+const _: () = assert!(std::mem::offset_of!(ShmemControlPlane, ring_tail) == 44);
+const _: () = assert!(std::mem::offset_of!(ShmemControlPlane, takeover_tier) == 48);
+const _: () = assert!(std::mem::offset_of!(ShmemControlPlane, capability_bits) == 52);
+const _: () = assert!(std::mem::offset_of!(ShmemControlPlane, last_roi_hash) == 56);
 
-/// Exact 64-byte binary command slot inside `ActionCommandRing`.
+/// Exact 64-byte binary command slot inside `ActionCommandRing` — byte-for-byte identical to
+/// Track 1 `src/core/platform/nativeSubstrate.ts`.
 #[repr(C, align(64))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ActionCommandSlot {
-    /// Control epoch captured when this action was planned.
+    /// Control epoch captured when this action was planned, offset 0..8.
     pub epoch: u64,
-    /// `CLOCK_MONOTONIC_RAW` creation timestamp in nanoseconds.
-    pub created_ns: u64,
-    /// Expected 64-bit pre-commit ROI hash (`0` means unchecked / must still match live hash).
+    /// Expected 64-bit FNV-1a pre-commit ROI hash (`0` means unchecked), offset 8..16.
     pub expected_roi_hash: u64,
-    /// Monotonic command sequence number.
-    pub seq: u64,
-    /// Action DSL opcode (`ACTION_CODE_*`).
-    pub action_code: u32,
-    /// IEEE-754 `f32::to_bits` for click/aim X argument.
-    pub arg_x_bits: u32,
-    /// IEEE-754 `f32::to_bits` for click/aim Y argument.
-    pub arg_y_bits: u32,
-    /// Key code for `HOLD` actions.
-    pub key_code: u32,
-    /// Hold duration in milliseconds for `HOLD` actions.
-    pub hold_ms: u32,
-    /// Slot-level metadata flags.
-    pub flags: u32,
-    /// Padding to exact 64 bytes.
-    pub reserved: [u8; 8],
+    /// `CLOCK_MONOTONIC_RAW` enqueue timestamp in nanoseconds, offset 16..24.
+    pub enqueued_ns: u64,
+    /// Monotonic command sequence number, offset 24..28.
+    pub seq: u32,
+    /// Action opcode (`SLOT_OPCODE_*`), offset 28..30.
+    pub opcode: u16,
+    /// Slot-level metadata flags, offset 30..32.
+    pub flags: u16,
+    /// Fixed-point `[0..1_000_000]` normalized X coordinate, offset 32..36.
+    pub x_norm_fp: i32,
+    /// Fixed-point `[0..1_000_000]` normalized Y coordinate, offset 36..40.
+    pub y_norm_fp: i32,
+    /// Pointer button or OS keycode / reflex action code, offset 40..44.
+    pub button_or_keycode: u32,
+    /// Clicks, scroll notches, or hold duration in ms, offset 44..48.
+    pub aux: i32,
+    /// Target window PID (`0` = any leased PID), offset 48..52.
+    pub target_pid: u32,
+    /// Atomic execution status (`SLOT_STATUS_*`), offset 52..56.
+    pub status: u32,
+    /// `CLOCK_MONOTONIC_RAW` completion timestamp in nanoseconds, offset 56..64.
+    pub completed_ns: u64,
 }
 
 const _: () = assert!(size_of::<ActionCommandSlot>() == 64);
 const _: () = assert!(align_of::<ActionCommandSlot>() == 64);
+const _: () = assert!(std::mem::offset_of!(ActionCommandSlot, expected_roi_hash) == 8);
+const _: () = assert!(std::mem::offset_of!(ActionCommandSlot, enqueued_ns) == 16);
+const _: () = assert!(std::mem::offset_of!(ActionCommandSlot, seq) == 24);
+const _: () = assert!(std::mem::offset_of!(ActionCommandSlot, opcode) == 28);
+const _: () = assert!(std::mem::offset_of!(ActionCommandSlot, x_norm_fp) == 32);
+const _: () = assert!(std::mem::offset_of!(ActionCommandSlot, status) == 52);
+const _: () = assert!(std::mem::offset_of!(ActionCommandSlot, completed_ns) == 56);
 
 /// 64-slot binary action command ring (`4096` bytes).
 #[repr(C, align(64))]
@@ -188,8 +245,9 @@ pub struct ShmStatusSnapshot {
     pub ring_tail: u32,
     pub ring_capacity: u32,
     pub ring_pending: u32,
-    pub reserved_flags: u32,
-    pub last_commit_ns: u64,
+    pub takeover_tier: u32,
+    pub capability_bits: u32,
+    pub last_roi_hash: u64,
     pub monotonic_raw_ns: u64,
 }
 
@@ -401,9 +459,9 @@ impl ShmemChannel {
         layout.control.last_takeover_ns.store(0, Ordering::Release);
         layout.control.ring_head.store(0, Ordering::Release);
         layout.control.ring_tail.store(0, Ordering::Release);
-        layout.control.ring_capacity = ACTION_RING_CAPACITY;
-        layout.control.reserved_flags.store(0, Ordering::Release);
-        layout.control.last_commit_ns.store(0, Ordering::Release);
+        layout.control.takeover_tier.store(TAKEOVER_TIER_NONE, Ordering::Release);
+        layout.control.capability_bits.store(0, Ordering::Release);
+        layout.control.last_roi_hash.store(0, Ordering::Release);
     }
 
     fn validate_layout(mmap: &MmapMut) -> Result<(), ShmError> {
@@ -417,9 +475,6 @@ impl ShmemChannel {
         }
         if layout.control.version != SHM_VERSION {
             return Err(ShmError::UnsupportedVersion(layout.control.version));
-        }
-        if layout.control.ring_capacity != ACTION_RING_CAPACITY {
-            return Err(ShmError::InvalidRingCapacity(layout.control.ring_capacity));
         }
         Ok(())
     }
@@ -465,7 +520,14 @@ impl ShmemChannel {
         let now_ns = monotonic_raw_ns();
         let prev_flags = ctrl.safety_flags.fetch_or(applied, Ordering::AcqRel);
         let new_epoch = ctrl.control_epoch.fetch_add(1, Ordering::AcqRel) + 1;
-        ctrl.lease_state.store(LEASE_REVOKED, Ordering::Release);
+        let target_lease = if (applied & SAFETY_ANTICHEAT_HID_LOCKED) != 0 {
+            ctrl.active_capture_fps.store(0, Ordering::Release);
+            ctrl.lease_target_pid.store(0, Ordering::Release);
+            LEASE_LOCKED_ANTICHEAT
+        } else {
+            LEASE_REVOKED_TAKEOVER
+        };
+        ctrl.lease_state.store(target_lease, Ordering::Release);
         ctrl.last_takeover_ns.store(now_ns, Ordering::Release);
         EStopReceipt {
             flag_applied: applied,
@@ -486,8 +548,14 @@ impl ShmemChannel {
     }
 
     /// Updates lease telemetry (`lease_state`, `lease_target_pid`, `active_capture_fps`).
+    /// Fail-closed: refuses activating a lease while `SAFETY_ANTICHEAT_HID_LOCKED` or `SAFETY_TAKEOVER_ABORT` is raised.
     pub fn update_lease(&self, state: u32, target_pid: u32, capture_fps: u32) {
         let ctrl = self.control();
+        let active_req = state == LEASE_ACTIVE_DESKTOP || state == LEASE_ACTIVE_GAME_REFLEX;
+        let flags = ctrl.safety_flags.load(Ordering::Acquire);
+        if active_req && (flags & (SAFETY_ANTICHEAT_HID_LOCKED | SAFETY_TAKEOVER_ABORT)) != 0 {
+            return;
+        }
         ctrl.lease_target_pid.store(target_pid, Ordering::Release);
         ctrl.active_capture_fps.store(capture_fps, Ordering::Release);
         ctrl.lease_state.store(state, Ordering::Release);
@@ -577,7 +645,7 @@ impl ShmemChannel {
 
         let idx = (tail % ACTION_RING_CAPACITY) as usize;
         // SAFETY: Slot at `idx` was published before `ring_head` advanced with `Release`.
-        let slot = unsafe {
+        let mut slot = unsafe {
             let ring_ptr = (self.mmap.as_ptr() as *const ShmemLayout)
                 .cast::<u8>()
                 .add(size_of::<ShmemControlPlane>())
@@ -587,9 +655,44 @@ impl ShmemChannel {
         // Always consume the slot so stale/aborted commands never block subsequent valid ones.
         ctrl.ring_tail.store(tail.wrapping_add(1), Ordering::Release);
 
-        self.check_commit_gate(slot.epoch, slot.expected_roi_hash, live_roi_hash)?;
-        ctrl.last_commit_ns
-            .store(monotonic_raw_ns(), Ordering::Release);
+        let now_ns = monotonic_raw_ns();
+        let write_slot_receipt = |base_slot: ActionCommandSlot, status: u32, completed_ns: u64| {
+            // SAFETY: Consumer holds ownership of `slots[idx]` to stamp receipt status & timestamp.
+            unsafe {
+                let ring_ptr = (self.mmap.as_ptr() as *mut ShmemLayout)
+                    .cast::<u8>()
+                    .add(size_of::<ShmemControlPlane>())
+                    .cast::<ActionCommandSlot>();
+                let mut updated = base_slot;
+                updated.status = status;
+                updated.completed_ns = completed_ns;
+                std::ptr::write_volatile(ring_ptr.add(idx), updated);
+            }
+        };
+
+        if let Err(reason) = self.check_commit_gate(slot.epoch, slot.expected_roi_hash, live_roi_hash)
+        {
+            let status = match reason {
+                CommitRejectReason::SafetyHalted { flags } => {
+                    if (flags & SAFETY_ANTICHEAT_HID_LOCKED) != 0 {
+                        SLOT_STATUS_ABORTED_ANTICHEAT
+                    } else if (flags & SAFETY_MODAL_GUARD_PAUSE) != 0 {
+                        SLOT_STATUS_ABORTED_MODAL
+                    } else {
+                        SLOT_STATUS_ABORTED_SAFETY
+                    }
+                }
+                CommitRejectReason::EpochMismatch { .. } => SLOT_STATUS_ABORTED_EPOCH,
+                CommitRejectReason::RoiHashMismatch { .. } => SLOT_STATUS_ABORTED_ROI_MISMATCH,
+            };
+            write_slot_receipt(slot, status, now_ns);
+            return Err(reason);
+        }
+
+        slot.status = SLOT_STATUS_COMMITTED;
+        slot.completed_ns = now_ns;
+        write_slot_receipt(slot, SLOT_STATUS_COMMITTED, now_ns);
+        ctrl.last_roi_hash.store(live_roi_hash, Ordering::Release);
         Ok(Some(slot))
     }
 
@@ -603,7 +706,9 @@ impl ShmemChannel {
     ) -> Result<u64, CommitRejectReason> {
         self.check_commit_gate(cmd_epoch, expected_roi_hash, live_roi_hash)?;
         let ts = monotonic_raw_ns();
-        self.control().last_commit_ns.store(ts, Ordering::Release);
+        self.control()
+            .last_roi_hash
+            .store(live_roi_hash, Ordering::Release);
         Ok(ts)
     }
 
@@ -630,10 +735,11 @@ impl ShmemChannel {
             last_takeover_ns: ctrl.last_takeover_ns.load(Ordering::Acquire),
             ring_head: head,
             ring_tail: tail,
-            ring_capacity: ctrl.ring_capacity,
+            ring_capacity: ACTION_RING_CAPACITY,
             ring_pending: head.wrapping_sub(tail),
-            reserved_flags: ctrl.reserved_flags.load(Ordering::Acquire),
-            last_commit_ns: ctrl.last_commit_ns.load(Ordering::Acquire),
+            takeover_tier: ctrl.takeover_tier.load(Ordering::Acquire),
+            capability_bits: ctrl.capability_bits.load(Ordering::Acquire),
+            last_roi_hash: ctrl.last_roi_hash.load(Ordering::Acquire),
             monotonic_raw_ns: monotonic_raw_ns(),
         }
     }
@@ -680,10 +786,12 @@ mod tests {
 
         let slot = ActionCommandSlot {
             epoch,
-            created_ns: monotonic_raw_ns(),
             expected_roi_hash: roi_hash,
+            enqueued_ns: monotonic_raw_ns(),
             seq: 1,
-            action_code: ACTION_CODE_JUMP,
+            opcode: SLOT_OPCODE_KEY_TAP,
+            button_or_keycode: ACTION_CODE_JUMP,
+            status: SLOT_STATUS_QUEUED,
             ..Default::default()
         };
         producer.enqueue_command(slot).expect("enqueue valid slot");
@@ -704,8 +812,10 @@ mod tests {
             .try_commit_next(roi_hash)
             .expect("commit valid")
             .expect("slot present");
-        assert_eq!(committed.action_code, ACTION_CODE_JUMP);
-        assert!(consumer.status_snapshot().last_commit_ns > 0);
+        assert_eq!(committed.button_or_keycode, ACTION_CODE_JUMP);
+        assert_eq!(committed.status, SLOT_STATUS_COMMITTED);
+        assert!(committed.completed_ns > 0);
+        assert_eq!(consumer.status_snapshot().last_roi_hash, roi_hash);
 
         // Enqueue then bump epoch via estop -> consumer must refuse with SafetyHalted.
         producer.enqueue_command(slot).expect("enqueue before estop");

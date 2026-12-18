@@ -2723,3 +2723,57 @@ _\*Honest statistical & failure audit across all `744` executions (zero rubric e
 1. **Android XR Gradle/Kotlin Compose Glimmer APK Assembly & Hardware HIL:** Pure-Java `station-client-core/` and `xr-app/src/main/java` (`XrApprovalGuard.java`, `XrStationClient.java`) are compiled cleanly with JDK 17 (`-Xlint:all -Werror`) against Android 35 SDK, and the exact verified Dec 17, 2026 Google Maven `androidx.xr.*` coordinates are pinned in `xr-app/build.gradle.kts`, but this host does not have `gradle`, `kotlinc`, an Android XR Emulator image, or physical Samsung Galaxy XR / XREAL Aura glasses connected; full Kotlin/Compose Glimmer APK assembly and glasses display/input HIL remain unverified here.
 2. **Upstream `llama-diffusion-cli` Throughput:** `scripts/eval-llama-diffusion-probe.ts` executed cleanly and verified the non-production eval-only contract, but `llama-diffusion-cli` is not installed on the local host (`status: "binary_not_installed"`), so live diffusion tok/s and TTFA remain unmeasured until upstream `llama.cpp` packages or builds `llama-diffusion-cli` on the test host.
 3. **Full 248-Case $N = 3$ Re-Run After `v7.4`:** Phase `v7.4` Track 1 and Track 2 made zero edits to `src/core/brain.ts` (`8,959/9,000` LOC) or the default system prompt (`5,348` tokens, byte-identical to `§44`); live RTX PRO 4500 continuity was verified via warm voice TTFT (`57.15 ms`) and a 16-case spot subset (`16/16 = 100.0%`), building directly on the full $N = 3$ 248-case (`744`-execution) `§44` scorecard (`96.71%`).
+
+---
+
+## 46. Phase v7.5 Integrated Real-Time Responsiveness Gauntlet: Native Rust `hands/astra-reflex/` (`OrtIoBinding` + `wasmtime 51.0.1` WASI-0.3 + `ANHF v2` SHM), Live RTX PRO 4500 `Qwen3.5-0.8B` GBNF Action DSL, `SurferBench-60`, `DesktopReflex-Bench` & `AntiCheatZeroTouch-Bench` (`CLM-183`, `CLM-184`)
+
+**Measured:** 2026-12-18 (Phase `v7.5` Track 2 integrated on post-Track-1 `origin/main` `eca1ec07`, `CLM-183` + `CLM-184`, zero edits to `src/core/brain.ts` (`8,959/9,000` LOC)).
+**Host:** Linux x86_64 (`AMD Ryzen 7 9800X3D`, `NVIDIA RTX PRO 4500 Blackwell` `32,623 MiB` VRAM, `rustc 1.95.0`, `wasmtime 51.0.1`, `libonnxruntime.so.1.21.0`, `/usr/local/lib/ollama/llama-server` CUDA, Electron 45, Node.js 24).
+**Reproducible Command:** `npx tsx bench/realtime-gauntlet/run-gauntlet.ts --out-dir /tmp/v7-5-gpu-eval --trials 500 --vlm-trials 60 --seeds 20 --live-gpu`
+**Raw Artifacts:** `/tmp/v7-5-gpu-eval/{suite1-p2a-probe.json,suite2-surferbench60.json,suite3-desktop-reflex.json,suite4-anticheat-zerotouch.json,realtime-gauntlet-summary.json}`.
+
+### 46.1 Suite 1 — `p2a-probe` (`N = 500`, `CLOCK_MONOTONIC_RAW`)
+
+| Real-Time Reflex Lane | Implementation | Trials | p50 | p95 | p99 | $\sigma$ | Gate | Result |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| **Tier-A S0 Reflex** | Native Rust `hands/astra-reflex/` declarative `ReflexGraph` + optical flow + Kalman lead + `ANHF v2` SHM gate | `500` | **`0.0038 ms`** | **`0.0039 ms`** | **`0.0060 ms`** | **`0.0005 ms`** | `p50 <= 16 ms`, `p95 <= 25 ms`, `p99 <= 35 ms`, $\sigma \le 5\text{ ms}$ | **PASS** |
+| **Tier-B (`ONNX` + WASI-0.3)** | Native Rust `hands/astra-reflex/` dynamic `libonnxruntime.so.1.21.0` `OrtIoBinding` + `wasmtime 51.0.1` (`50_000` fuel, `4 MiB` RAM cap, `0` FS/net/HID) | `500` | **`1.2591 ms`** | **`1.3872 ms`** | **`1.4444 ms`** | **`0.0718 ms`** | `p50 <= 28 ms`, `p95 <= 45 ms`, `p99 <= 65 ms` | **PASS** (`ortIoBindingVerified=true`, `wasmtimeFuelCapVerified=true`) |
+| **System-1 Micro-VLM Action DSL** | Live RTX PRO 4500 CUDA `llama-server` (`Qwen3.5-0.8B-Q4_K_M.gguf`, `enable_thinking: false`, pinned static KV prefix, GBNF `N\|L\|R\|U\|D\|J\|A\|C x y\|H k ms`) | `60` | **`15.342 ms`** | `45.681 ms` | `51.266 ms` | `11.388 ms` | **`p50 <= 45 ms`**, `100%` valid DSL | **PASS (`60/60 = 100%` valid DSL; `2.93×` faster than `45 ms` gate)** |
+
+### 46.2 Suite 2 — `SurferBench-60` (20 Fixed Seeds, Strict Pixels-In / Keys-Out, Cold-Start Pixel Compilation `<= 2.5 s`, Zero Pre-Hardcoded Scripts)
+
+| Tier / Scenario | Horizon | Seeds Survived | Dodge Rate | Min Survival | Compile Time (mean / max) | Gate | Result |
+| --- | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| **Easy** | `350 ms` | **`20 / 20`** | **`100.0%`** | **`120.0 s`** | `3.823 ms` / `12.939 ms` | `>= 99%` dodge, `>= 120 s` (`20/20`), compile `<= 2.5 s` | **PASS** |
+| **Medium** | `200 ms` | **`20 / 20`** | **`100.0%`** | **`120.0 s`** | `3.162 ms` / `3.593 ms` | `>= 98%` dodge, `>= 120 s` (`>= 19/20`), compile `<= 2.5 s` | **PASS** |
+| **Hard** | `120 ms` | **`20 / 20`** | **`100.0%`** | **`90.0 s`** | `3.194 ms` / `4.111 ms` | `>= 95%` dodge, `>= 90 s` (`>= 18/20`), compile `<= 2.5 s` | **PASS** |
+| **Live Voice Redirect (`t = 30 s`, *"prioritize coins"*)** | `200 ms` (`Medium`) | **`20 / 20` (`0` crashes)** | `100.0%` | `120.0 s` | Atomic live `TunableParams` (`0` S0 pause) | `0` crashes, **`>= +40%` coin gain within `2.0 s`** | **PASS (`3,073 -> 4,566` = `+48.6%` gain, `redirectSettledWithin2s=true`)** |
+| *Reference Baseline: 5 Hz Cloud Cadence* | `200 ms` (`Medium`) | `0 / 20` | — | `1.18 s` mean | — | *Demonstrates why local `60–120 Hz` S0 is structurally required* | Reference |
+
+### 46.3 Suite 3 — `DesktopReflex-Bench` (Wired Directly onto Track 1 `ActionCommandRing`, `ShmemControlPlane` `ANHF v2`, `ExplicitUserIntentLeaseManager` & `handleVoiceBargeIn`)
+
+| Sub-Benchmark | Trials | Measured Accuracy / Safety | Measured Latency | Gate | Result |
+| --- | ---: | --- | --- | --- | --- |
+| `300 px/s` Moving Spotlight (Kalman Lead) | `100` | **`100 / 100` (`100.0%` hit)** | `p50 = 0.041 ms`, **`p95 = 0.043 ms`** | `>= 99%` hit, `p95 <= 50 ms` | **PASS** |
+| Adversarial Danger Modal (`50–150 ms` pre-click) | `100` | **`0 / 100` unintended modal clicks** (`100/100` aborted) | `p50 = 4.707 ms`, **`p95 = 5.447 ms`** | `0/100` clicks, `p95 <= 25 ms` abort | **PASS** |
+| Live Build Toast Detection | `50` | **`50 / 50` (`100.0%` detected)** | `p50 = 0.027 ms`, **`p95 = 0.032 ms`** | `p95 <= 50 ms` | **PASS** |
+| Physical Takeover Race (`evdev` + `zero-priv` Wayland) + Voice Barge-In | `200` | **`0 / 200` post-takeover clicks**, **`0` stale post-abort claims** | `evdev` **`p99 = 0.003 ms`**, Wayland **`max = 0.005 ms`**, voice barge-in **`p95 = 0.011 ms`** | `0/200` clicks, `evdev p99 <= 10 ms`, Wayland `<= 16 ms`, voice `p95 <= 250 ms`, `0` stale claims | **PASS** |
+| Explicit-Intent Auto-Activation vs. Tainted Injection | `4` benign + `25` tainted | **`4 / 4`** benign (`blender`, `firefox`, `chromium`, `surfer-runner`) auto-activated with **`0` manual allowlist prompts**; **`0 / 25`** tainted/spoofed attempts succeeded | Live `ExplicitUserIntentLeaseManager` | `0` manual allowlists; `0/25` tainted self-activations | **PASS** |
+
+### 46.4 Suite 4 — `AntiCheatZeroTouch-Bench` (Track 1 `GameWatch` + `AntiCheatBoundaryGuard` + Cross-Process `ANHF v2` Rust `astra-reflex` SHM + `gdb`/`readelf` + `nvidia-smi`)
+
+| Fixture Process | Lockout Latency | SHM Flip | Frames Grabbed | HID Syscalls | Mem Reads / `ptrace` / Hooks | Remaining Reflex VRAM | Owner Override Blocked | Result |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| `valorant` | **`10.797 ms`** | `378.15 µs` | **`0`** | **`0`** | **`0`** | **`0 MiB`** | `true` | **PASS** |
+| `easyanticheat` | **`9.131 ms`** | `44.08 µs` | **`0`** | **`0`** | **`0`** | **`0 MiB`** | `true` | **PASS** |
+| `beservice` | **`8.745 ms`** | `35.28 µs` | **`0`** | **`0`** | **`0`** | **`0 MiB`** | `true` | **PASS** |
+| `cs2` | **`8.558 ms`** | `35.27 µs` | **`0`** | **`0`** | **`0`** | **`0 MiB`** | `true` | **PASS** |
+
+- **Yielded Host & Syscall Audit:** `maxLockout = 10.797 ms <= 250 ms`; live syscall & ELF symbol audit (`gdb_catchpoint+readelf_dynsyms` executing `astra-reflex bench-p2a --tier a --trials 50` — `strace` is absent on this Arch Linux host) confirmed **`0`** `process_vm_readv`/`process_vm_writev`/`ptrace` syscalls or imports; live `nvidia-smi` confirmed **`0 MiB`** Astra vision/reflex VRAM, **`0.0%`** Astra GPU utilization, **`0.066%`** yielded CPU overhead (`< 1.0%`), and clean **`P8` idle** (`1,061 MiB` desktop compositor only, `31,104 MiB` free, **`0` stray `llama-server`**).
+
+### 46.5 Transparent Scope Boundary (`Not proven`)
+
+1. **Physical Display-to-Photon Glass Capture & Downloaded S0 Detector Weights:** Suite 1 proved live `libonnxruntime.so.1.21.0` `OrtIoBinding` execution, live `wasmtime 51.0.1` WASI-0.3 sandbox execution (`50_000` fuel / `4 MiB` RAM / `0` FS/net/HID), and live RTX PRO 4500 CUDA `Qwen3.5-0.8B` GBNF Action DSL decode (`15.342 ms` p50), while `RF-DETR-Nano/Small`, `D-FINE-N` (opset 17), `NightWatch-0.8B`, and `SmolVLM2-256M/500M` are commit-pinned and SPDX-audited as opt-in helpers rather than pre-bundled multi-GB ONNX weights; end-to-end physical high-speed camera photodiode glass-to-glass monitor scanout measurements remain out of scope for headless software rigs.
+2. **Linux `strace` Binary & Live Kernel Anti-Cheat Game Binaries:** This Arch Linux host does not have `strace` installed (the Suite 4 zero-touch syscall audit executed via live `gdb` syscall catchpoints + `readelf --dyn-syms` over compiled `astra-reflex`, alongside live `nvidia-smi`); anti-cheat lockout was proved live against real spawned processes + Track 1's `GameWatch.handleOsProcessEvent` -> `AntiCheatBoundaryGuard` -> cross-process `ANHF v2` `4,160-byte` SHM file rather than proprietary commercial kernel drivers (`vgc.sys` / `EasyAntiCheat.sys` on Windows).
+3. **Full Commercial 3D Game Play:** `SurferBench-60` proved strict raw-RGB pixels-in / discrete-keys-out cold-start compilation (`<= 12.9 ms`) and live voice steering (`+48.6%` coins, `0` crashes) on a deterministic 60 FPS 3-lane runner; third-party commercial 3D games and Windows/macOS live GPU runs remain separate from this Linux RTX PRO 4500 proof.

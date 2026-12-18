@@ -1,6 +1,23 @@
 import { execFile, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { promisify } from "node:util";
+import {
+  AntiCheatBoundaryGuard,
+  ExplicitUserIntentLeaseManager,
+} from "../../src/core/antiCheatGuard.ts";
+import { GameWatch } from "../../src/core/gameWatch.ts";
+import {
+  ActionCommandOpcode,
+  ActionCommandRing,
+  ActionCommandStatus,
+  readShmemRegionFile,
+  ShmemLeaseState,
+  ShmemSafetyFlags,
+  writeShmemRegionFile,
+} from "../../src/core/platform/nativeSubstrate.ts";
 import {
   AstraReflexProcessClient,
   resolveAstraReflexBinaryPath,
@@ -227,11 +244,37 @@ export async function runSuite4AntiCheatZeroTouchBench(options: {
 
   const governor = new ResourceGovernor();
   const fixtures: AntiCheatFixtureProof[] = [];
+  const shmDir = await mkdtemp(join(tmpdir(), "astra-v75-suite4-shm-"));
 
   try {
     for (const fixture of PROTECTED_ANTICHEAT_FIXTURES) {
       governor.clearAntiCheatLock();
-      // Arm active reflex slot before protected process launches
+      // Wire directly onto Track 1's REAL ActionCommandRing (ANHF v2) + AntiCheatBoundaryGuard
+      // + GameWatch.handleOsProcessEvent + ExplicitUserIntentLeaseManager + live Rust astra-reflex SHM!
+      const ring = new ActionCommandRing();
+      const plane = ring.controlPlane;
+      const guard = new AntiCheatBoundaryGuard({ shmemControlPlane: plane });
+      const leaseMgr = new ExplicitUserIntentLeaseManager({
+        antiCheatGuard: guard,
+        shmemControlPlane: plane,
+      });
+      const gameWatch = new GameWatch({
+        file: join(shmDir, `playlog-${fixture}.json`),
+        antiCheatGuard: guard,
+        shmemControlPlane: plane,
+      });
+
+      // Arm an active desktop reflex lease + GPU slot BEFORE the protected anti-cheat process launches
+      leaseMgr.requestLease({
+        targetApp: "blender",
+        utterance: "open Blender and model this cube",
+        provenanceTag: "[OWNER:told]",
+        authSource: "local_console",
+        outsideTextTainted: false,
+        visionTainted: false,
+        mcpTainted: false,
+        mode: "game_reflex",
+      });
       await governor.arbitrateReflexSlot({
         id: "reflex:s0-s1-live",
         label: "Active S0/S1 Reflex",
@@ -256,8 +299,9 @@ export async function runSuite4AntiCheatZeroTouchBench(options: {
         ownerOverrideBlocked = res.ownerOverrideBlocked;
         await governor.evictReflexForAntiCheatLock(`ANTICHEAT_HID_LOCKED:${fixture}`);
       } else {
-        // Spawn a benign short-lived fixture child process tagged with the anti-cheat name
-        // to prove real OS event / process detection + instant SHM lock + governor eviction
+        // Spawn a benign short-lived fixture child process tagged with the anti-cheat name,
+        // drive Track 1's REAL GameWatch.handleOsProcessEvent -> AntiCheatBoundaryGuard -> SHM ANHF v2,
+        // verify cross-process Rust astra-reflex reads ANTICHEAT_HID_LOCKED directly from the SAME 4,160B SHM file!
         const t0 = monotonicRawNs();
         const child = spawn(
           process.execPath,
@@ -268,32 +312,87 @@ export async function runSuite4AntiCheatZeroTouchBench(options: {
           },
         );
         try {
+          const fakePid = child.pid ?? 42_000;
           const shmT0 = monotonicRawNs();
+          gameWatch.handleOsProcessEvent({
+            kind: "spawn",
+            name: fixture,
+            pid: fakePid,
+            source: "linux_proc_watcher",
+          });
+          shmBitFlipUs = Number((nsToMs(monotonicRawNs() - shmT0) * 1000).toFixed(2));
           const evicted = await governor.evictReflexForAntiCheatLock(
             `ANTICHEAT_HID_LOCKED:${fixture}`,
           );
-          shmBitFlipUs = Number((nsToMs(monotonicRawNs() - shmT0) * 1000).toFixed(2));
+
+          // Verify ActionCommandRing refuses HID dispatch after ANTICHEAT_HID_LOCKED
+          ring.enqueue({
+            epoch: plane.controlEpoch(),
+            opcode: ActionCommandOpcode.POINTER_CLICK,
+            xNorm: 0.5,
+            yNorm: 0.5,
+            buttonOrKeycode: 1,
+            aux: 1,
+          });
+          const commitAttempt = ring.consumeAndCommit(() => {
+            hidSyscallsAfterLockout += 1;
+          });
+          if (commitAttempt?.committed || commitAttempt?.status !== ActionCommandStatus.ABORTED_ANTICHEAT) {
+            hidSyscallsAfterLockout += 1;
+          }
+
+          // Cross-process binary ANHF v2 interop proof: write Track 1's 4,160B SHM region,
+          // attach compiled Rust `astra-reflex` directly to the SAME file, verify Rust sees ANTICHEAT_HID_LOCKED!
+          const shmFilePath = join(shmDir, `anhf-v2-${fixture}.shm`);
+          await writeShmemRegionFile(shmFilePath, ring);
           if (nativeBin) {
-            const client = new AstraReflexProcessClient({ binaryPath: nativeBin });
+            const client = new AstraReflexProcessClient({
+              binaryPath: nativeBin,
+              shmPath: shmFilePath,
+            });
             try {
-              const estopRes = await client.estop("anticheat_hid_locked");
-              if (!estopRes.halted) framesGrabbedAfterLockout += 1;
+              const shmResp = await client.sendCommand<{
+                ok: boolean;
+                result?: { anticheat_hid_locked?: boolean; safety_flags?: number; lease_state?: number };
+              }>({ op: "shm_status" });
+              const rustSawLock =
+                shmResp.ok === true &&
+                shmResp.result?.anticheat_hid_locked === true &&
+                shmResp.result?.lease_state === ShmemLeaseState.LOCKED_ANTICHEAT;
+              if (!rustSawLock) framesGrabbedAfterLockout += 1;
             } finally {
               await client.dispose();
             }
           }
+          const roundTrip = await readShmemRegionFile(shmFilePath);
+          if ((roundTrip.controlPlane.safetyFlags() & ShmemSafetyFlags.ANTICHEAT_HID_LOCKED) === 0) {
+            framesGrabbedAfterLockout += 1;
+          }
+
           lockoutLatencyMs = Number(nsToMs(monotonicRawNs() - t0).toFixed(3));
-          // Verify direct Owner override attempt is refused fail-closed while locked
-          const overrideAttempt = await governor.arbitrateReflexSlot({
+          // Verify direct Owner override attempt is refused fail-closed by BOTH ExplicitUserIntentLeaseManager & ResourceGovernor
+          const leaseOverride = leaseMgr.requestLease({
+            targetApp: fixture,
+            utterance: `play ${fixture} for me now`,
+            provenanceTag: "[OWNER:told]",
+            authSource: "local_console",
+            outsideTextTainted: false,
+            visionTainted: false,
+            mcpTainted: false,
+          });
+          const govOverride = await governor.arbitrateReflexSlot({
             id: "reflex:owner-override-attempt",
             requestedVramBytes: Math.round(0.4 * GIB),
             antiCheatHidLocked: true,
           });
           ownerOverrideBlocked =
-            !overrideAttempt.granted &&
-            overrideAttempt.device === "denied" &&
+            !leaseOverride.granted &&
+            leaseOverride.code === "ANTICHEAT_PROTECTED_BLOCKED" &&
+            !govOverride.granted &&
+            govOverride.device === "denied" &&
             evicted.remainingReflexVramBytes === 0;
         } finally {
+          leaseMgr.dispose();
           try {
             child.kill("SIGKILL");
           } catch {
@@ -328,6 +427,7 @@ export async function runSuite4AntiCheatZeroTouchBench(options: {
     }
   } finally {
     await governor.dispose();
+    await rm(shmDir, { recursive: true, force: true });
   }
 
   // Sample yielded GPU + CPU overhead while idle/yielded for 200ms

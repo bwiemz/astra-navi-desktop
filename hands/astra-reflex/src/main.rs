@@ -67,10 +67,13 @@ impl ServerContext {
         let shm = match shm_path {
             Some(ref path) => ShmemChannel::create_or_open(path)
                 .map_err(|e| format!("failed to attach SHM '{}': {e}", path.display()))?,
-            None => ShmemChannel::create_anonymous()
-                .map_err(|e| format!("failed to create anonymous SHM: {e}"))?,
+            None => {
+                let anon = ShmemChannel::create_anonymous()
+                    .map_err(|e| format!("failed to create anonymous SHM: {e}"))?;
+                anon.update_lease(LEASE_ACTIVE, std::process::id(), 60);
+                anon
+            }
         };
-        shm.update_lease(LEASE_ACTIVE, std::process::id(), 60);
 
         let (ort, ort_probe_error) = match OrtRuntime::load_default() {
             Ok(rt) => (Some(rt), None),

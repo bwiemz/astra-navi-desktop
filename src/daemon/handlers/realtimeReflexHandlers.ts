@@ -1,5 +1,11 @@
+import { classifyProtectedGame } from "../../core/antiCheatGuard.ts";
 import type { ConfigStore } from "../../core/config.ts";
 import type { GameWatch } from "../../core/gameWatch.ts";
+import {
+  ShmemLeaseState,
+  ShmemSafetyFlags,
+  ShmemTakeoverTier,
+} from "../../core/platform/nativeSubstrate.ts";
 import {
   compileVoiceParamPatch,
   ReflexTunableParamsSchema,
@@ -127,12 +133,40 @@ export function createRealtimeReflexHandlers(
     };
   };
 
+  const readLiveTrack1Substrate = () => {
+    if (deps.readSubstrateState) return deps.readSubstrateState();
+    const gw = deps.getGameWatch();
+    if (!gw) return null;
+    const guard = gw.antiCheatGuard();
+    const plane = guard.shmemControlPlane();
+    const activeGame = guard.activeGame();
+    const flags = plane?.safetyFlags() ?? 0;
+    const leaseState = plane?.leaseState() ?? ShmemLeaseState.NONE;
+    const locked =
+      guard.isVirtualHidLocked() ||
+      (flags & ShmemSafetyFlags.ANTICHEAT_HID_LOCKED) !== 0 ||
+      leaseState === ShmemLeaseState.LOCKED_ANTICHEAT;
+    const leaseActive =
+      !locked &&
+      (leaseState === ShmemLeaseState.ACTIVE_DESKTOP ||
+        leaseState === ShmemLeaseState.ACTIVE_GAME_REFLEX);
+    return {
+      controlEpoch: plane ? Number(plane.controlEpoch()) : controlEpoch,
+      antiCheatHidLocked: locked,
+      antiCheatProcess: activeGame?.game ?? null,
+      leaseActive,
+      leaseTargetApp: leaseActive ? (activeGame?.game ?? null) : null,
+      leaseTargetPid: plane && plane.leaseTargetPid() > 0 ? plane.leaseTargetPid() : null,
+      captureFps: plane ? plane.activeCaptureFps() : 0,
+    };
+  };
+
   const getStatus = async (): Promise<RealtimeReflexStatusView> => {
     const vaultLocked = deps.isLocked();
     const cfg = readConfigReflex();
     const gov = deps.getResourceGovernor();
     const govReflex = gov?.getReflexResourceStatus();
-    const substrate = deps.readSubstrateState?.() ?? null;
+    const substrate = readLiveTrack1Substrate();
     const nwSnap = nightWatch.snapshot();
     const nativeReady = resolveAstraReflexBinaryPath() !== null;
 
@@ -259,7 +293,7 @@ export function createRealtimeReflexHandlers(
     if (typeof req.simulateAntiCheatLock === "boolean") {
       simulatedAntiCheatLock = req.simulateAntiCheatLock;
       const gov = deps.getResourceGovernor();
-      const liveSubstrateLocked = deps.readSubstrateState?.()?.antiCheatHidLocked === true;
+      const liveSubstrateLocked = readLiveTrack1Substrate()?.antiCheatHidLocked === true;
       if (simulatedAntiCheatLock) {
         controlEpoch += 1;
         simulatedLeaseApp = null;
@@ -269,7 +303,7 @@ export function createRealtimeReflexHandlers(
       }
     }
     if (req.simulateIntentLeaseApp !== undefined) {
-      const liveSubstrateLocked = deps.readSubstrateState?.()?.antiCheatHidLocked === true;
+      const liveSubstrateLocked = readLiveTrack1Substrate()?.antiCheatHidLocked === true;
       const cleanedApp =
         req.simulateIntentLeaseApp === null
           ? ""
@@ -277,9 +311,7 @@ export function createRealtimeReflexHandlers(
               .trim()
               .slice(0, 64);
       const isProtectedAntiCheat =
-        /(?:valorant|vgc|vgtray|easyanticheat|beservice|battleye|cs2|faceit|ricochet|gameguard|xigncode|nprotect|riotclient|escapefromtarko|leagueclient)/i.test(
-          cleanedApp,
-        );
+        cleanedApp.length > 0 && classifyProtectedGame(cleanedApp).protected;
       if (!cleanedApp || simulatedAntiCheatLock || liveSubstrateLocked || estopActive || isProtectedAntiCheat) {
         simulatedLeaseApp = null;
       } else {
@@ -371,6 +403,16 @@ export function createRealtimeReflexHandlers(
     simulatedLeaseApp = null;
     const safeReason = withoutSecrets(String(reason)).trim().slice(0, 120) || "owner_emergency_reflex_estop";
     estopReason = safeReason;
+    // Propagate atomic TAKEOVER_ABORT directly into Track 1's live 64B ShmemControlPlane (ANHF v2)
+    const livePlane = deps.getGameWatch()?.antiCheatGuard().shmemControlPlane();
+    if (livePlane) {
+      const tier =
+        readConfigReflex().waylandTakeoverTier === "evdev_opt_in"
+          ? ShmemTakeoverTier.LINUX_EVDEV_FASTPATH
+          : ShmemTakeoverTier.WAYLAND_CURSOR_DIVERGENCE;
+      const receipt = livePlane.triggerPhysicalTakeover(tier);
+      controlEpoch = Number(receipt.epoch);
+    }
     await deps.getResourceGovernor()?.evictReflexForAntiCheatLock("EMERGENCY_REFLEX_ESTOP");
     try {
       await deps.onEstopTriggered?.(safeReason);
@@ -397,9 +439,10 @@ export function createRealtimeReflexHandlers(
     }
     estopActive = false;
     estopReason = null;
-    const liveSubstrateLocked = deps.readSubstrateState?.()?.antiCheatHidLocked === true;
+    const liveSubstrateLocked = readLiveTrack1Substrate()?.antiCheatHidLocked === true;
     if (!simulatedAntiCheatLock && !liveSubstrateLocked) {
       deps.getResourceGovernor()?.clearAntiCheatLock();
+      deps.getGameWatch()?.antiCheatGuard().shmemControlPlane()?.clearSafetyFlag(ShmemSafetyFlags.TAKEOVER_ABORT);
     }
     await emitHudUpdate();
     return {

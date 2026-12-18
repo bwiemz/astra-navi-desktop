@@ -3,11 +3,13 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
+import { AntiCheatBoundaryGuard } from "../src/core/antiCheatGuard.ts";
 import {
   auditOptInReflexModelPins,
   V7_HARD_SPDX_BAN_LIST,
 } from "../src/core/catalogPinning.ts";
 import { ConfigStore } from "../src/core/config.ts";
+import { GameWatch } from "../src/core/gameWatch.ts";
 import { OPT_IN_REFLEX_HELPER_SPECS } from "../src/core/helperModels.ts";
 import {
   D_FINE_PIN,
@@ -19,9 +21,18 @@ import {
   SMOLVLM2_500M_PIN,
 } from "../src/core/hubModelPins.ts";
 import {
+  ActionCommandRing,
+  readShmemRegionFile,
+  ShmemLeaseState,
+  ShmemSafetyFlags,
+  writeShmemRegionFile,
+} from "../src/core/platform/nativeSubstrate.ts";
+import {
+  AstraReflexProcessClient,
   COLD_START_COMPILE_BUDGET_MS,
   compileVoiceParamPatch,
   ReflexTunableParamsSchema,
+  resolveAstraReflexBinaryPath,
 } from "../src/core/reflexCompiler.ts";
 import {
   GIB,
@@ -107,7 +118,7 @@ describe("Phase v7.5 Track 2 — Reflex Engine, SPDX Pinning, Action DSL, NightW
       {
         id: "spoof-1",
         name: "Ｆａｓｔ\u200bＶＬＭ",
-        role: "s1-micro-vlm",
+        role: "s1-micro-vlm-onnx",
         spdxLicense: "Apache-2.0",
         githubRepo: "org/spoof",
         githubRevision: "b2b16ff8c4287f5c7582fa9b4b97c4d9842f45d4",
@@ -320,8 +331,76 @@ describe("Phase v7.5 Track 2 — Reflex Engine, SPDX Pinning, Action DSL, NightW
     testLimit(60_000),
   );
 
-  it("verifies independent hands/astra-reflex Cargo workspace & wit/astra-reflex.wit exist", () => {
+  it("verifies independent hands/astra-reflex Cargo workspace, wit/astra-reflex.wit & live byte-for-byte Track 1 ANHF v2 SHM interop", async () => {
     expect(existsSync(join(REPO_ROOT, "hands/astra-reflex/Cargo.toml"))).toBe(true);
     expect(existsSync(join(REPO_ROOT, "wit/astra-reflex.wit"))).toBe(true);
+
+    const dir = await mkdtemp(join(tmpdir(), "astra-v75-shm-interop-"));
+    try {
+      const ring = new ActionCommandRing();
+      const plane = ring.controlPlane;
+      const guard = new AntiCheatBoundaryGuard({ shmemControlPlane: plane });
+      const gw = new GameWatch({
+        file: join(dir, "playlog.json"),
+        antiCheatGuard: guard,
+        shmemControlPlane: plane,
+      });
+
+      // Wire RealtimeReflexHandlers directly onto Track 1's live GameWatch/ShmemControlPlane
+      const config = new ConfigStore(join(dir, "config.json"));
+      await config.load();
+      const gov = new ResourceGovernor();
+      const ctrl = createRealtimeReflexHandlers({
+        config,
+        isLocked: () => false,
+        getResourceGovernor: () => gov,
+        getGameWatch: () => gw,
+      });
+
+      // OS spawn event for Valorant -> sets Track 1 SHM ANTICHEAT_HID_LOCKED + LOCKED_ANTICHEAT
+      gw.handleOsProcessEvent({
+        kind: "spawn",
+        name: "valorant",
+        pid: 4242,
+        source: "linux_proc_watcher",
+      });
+      const lockedStatus = await ctrl.getStatus();
+      expect(lockedStatus.antiCheatHidLocked).toBe(true);
+      expect(lockedStatus.telemetry.s0CadenceHz).toBe(0);
+      expect(lockedStatus.reflexVramMb).toBe(0);
+
+      // Write Track 1's 4,160B ANHF v2 region file and verify compiled Rust astra-reflex reads exact same bits!
+      const shmPath = join(dir, "anhf-v2-interop.shm");
+      await writeShmemRegionFile(shmPath, ring);
+      const nativeBin = resolveAstraReflexBinaryPath(REPO_ROOT);
+      if (nativeBin) {
+        const client = new AstraReflexProcessClient({ binaryPath: nativeBin, shmPath });
+        try {
+          const resp = await client.sendCommand<{
+            ok: boolean;
+            result?: {
+              version?: number;
+              anticheat_hid_locked?: boolean;
+              lease_state?: number;
+              safety_flags?: number;
+            };
+          }>({ op: "shm_status" });
+          expect(resp.ok).toBe(true);
+          expect(resp.result?.version).toBe(2);
+          expect(resp.result?.anticheat_hid_locked).toBe(true);
+          expect(resp.result?.lease_state).toBe(ShmemLeaseState.LOCKED_ANTICHEAT);
+          expect((resp.result?.safety_flags ?? 0) & ShmemSafetyFlags.ANTICHEAT_HID_LOCKED).toBe(
+            ShmemSafetyFlags.ANTICHEAT_HID_LOCKED,
+          );
+        } finally {
+          await client.dispose();
+        }
+      }
+      const rt = await readShmemRegionFile(shmPath);
+      expect((rt.controlPlane.safetyFlags() & ShmemSafetyFlags.ANTICHEAT_HID_LOCKED) !== 0).toBe(true);
+      await gov.dispose();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });
