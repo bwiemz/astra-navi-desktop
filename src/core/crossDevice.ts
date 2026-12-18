@@ -2188,7 +2188,7 @@ export function registerContinuityAndUxSubsystem(
         const rawEp = typeof params["endpoint"] === "string" ? params["endpoint"].trim().toLowerCase() : "";
         if (!isContinuityEndpoint(rawEp)) {
           throw new CrossDeviceValidationError(
-            'endpoint must be "desktop", "phone", "watch", or "room_voice_pe".',
+            'endpoint must be "desktop", "phone", "watch", "room_voice_pe", or "xr_hud".',
           );
         }
         const resolved = continuity.recordPresence({
@@ -2196,6 +2196,9 @@ export function registerContinuityAndUxSubsystem(
           active: params["active"] !== false,
           ...(typeof params["unlocked"] === "boolean" ? { unlocked: params["unlocked"] } : {}),
           ...(typeof params["wristOn"] === "boolean" ? { wristOn: params["wristOn"] } : {}),
+          ...(typeof params["glassesWorn"] === "boolean"
+            ? { glassesWorn: params["glassesWorn"] }
+            : {}),
           ...(typeof params["screenLocked"] === "boolean"
             ? { screenLocked: params["screenLocked"] }
             : {}),

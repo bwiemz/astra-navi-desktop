@@ -62,12 +62,14 @@ const KNOWN_REPO_DIRS = new Set([
   "plugins",
   "scripts",
   "src",
+  "station-client-core",
   "tests",
   "train",
   "voice-server",
   "wasm-plugins-v2",
   "wear-app",
   "wit",
+  "xr-app",
 ]);
 
 /** Generated or vendored directories that are never cited as committed paths. */

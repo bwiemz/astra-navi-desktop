@@ -225,7 +225,7 @@ export class ApprovalDesk {
   }
 }
 
-export type CrossDeviceAttestationType = "biometric" | "watch_tap" | "pin";
+export type CrossDeviceAttestationType = "biometric" | "watch_tap" | "pin" | "xr_tap";
 export type CrossDeviceApprovalAlgorithm = "hmac-sha256" | "ed25519";
 
 export type CrossDeviceApprovalVerifyErrorCode =
@@ -294,7 +294,7 @@ export type VerifyCrossDeviceApprovalTokenResult =
 const DEFAULT_APPROVAL_TOKEN_TTL_MS = 5 * 60_000;
 const MAX_APPROVAL_TOKEN_TTL_MS = 15 * 60_000;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
-const ATTESTATION_TYPES: ReadonlySet<string> = new Set(["biometric", "watch_tap", "pin"]);
+const ATTESTATION_TYPES: ReadonlySet<string> = new Set(["biometric", "watch_tap", "pin", "xr_tap"]);
 
 let processApprovalSecret: Buffer | null = null;
 

@@ -45,6 +45,7 @@ import type { ContinuityReachyBridge } from "./v63ContinuityReachyIpc.ts";
 import type { MemoryV7Bridge } from "./v71MemoryIpc.ts";
 import type { ProactivityV7Bridge } from "./v74ProactivityIpc.ts";
 import type { TruthfulnessBridge } from "./v73TruthfulnessIpc.ts";
+import type { VrmXrContinuityBridge } from "./v74VrmXrIpc.ts";
 import type {
   Dreaming3CompartmentsBridge,
   PluginsFormalVerificationBridge,
@@ -1740,6 +1741,8 @@ export interface SettingsBridge {
   truthfulness?: TruthfulnessBridge;
   /** Phase v7.4 Track 1: Zero-PII interruption-log v2, DR-OPE contextual bandit, anti-manipulation reward transparency & 1-click policy reset. */
   proactivityV7?: ProactivityV7Bridge;
+  /** Phase v7.4 Track 2: Prosody-coupled VRM choreography + 5-endpoint Android XR Glimmer HUD continuity & pcOnly guard. */
+  vrmXrContinuity?: VrmXrContinuityBridge;
 }
 
 export type PosturePresetId = "companion" | "desktop-helper" | "full-ship-ai";

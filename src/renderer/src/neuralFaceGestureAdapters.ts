@@ -152,10 +152,17 @@ export interface NeuralAdapterEligibilityOptions {
   inferenceEndpointUrl?: string;
   /** Set true when a verified local ONNX neural session is feeding frames directly. */
   onnxLocalActive?: boolean;
-  /** Phase v5.2: selects opt-in BYO NVIDIA `Audio2Face-3D v3.0` vs v2.3.1 profile. */
-  modelProfile?: "audio2face-3d-regression-v2.3.1" | "audio2face-3d-v3.0-byo";
+  /** Phase v5.2 / v7.4: selects opt-in BYO NVIDIA `Audio2Face-3D v3.0` or BYO `GestureLSM` BEAT2 checkpoint profile. */
+  modelProfile?:
+    | "audio2face-3d-regression-v2.3.1"
+    | "audio2face-3d-v3.0-byo"
+    | "gesturelsm-byo-beat2";
   /** Phase v5.2: explicit user acknowledgment of NVIDIA Open Model License for BYO weights. */
   byoNvidiaLicenseAccepted?: boolean;
+  /** Phase v7.4: set true when using an opt-in BYO local co-speech gesture checkpoint (e.g. GestureLSM / BEAT2). */
+  byoGestureCheckpoint?: boolean;
+  /** Phase v7.4: explicit user acknowledgment of BYO gesture checkpoint & BEAT2 license audit. */
+  byoGestureBeat2LicenseAccepted?: boolean;
   /** Phase v5.2 `ResourceGovernor` projected total VRAM in MiB (`> 14,848 MiB` on `<= 16 GB` GPU trips auto-downgrade). */
   projectedTotalVramMiB?: number;
   /** Phase v5.2 `ResourceGovernor` incremental GPU power draw in watts (`> 40 W` trips auto-downgrade). */
@@ -231,6 +238,27 @@ export const AUDIO2FACE_3D_V3_BYO_PROFILE = Object.freeze({
   minFreeVramGb: 2.0,
   estimatedVramMiB: 1_536,
   estimatedPowerDeltaWatts: 14,
+  maxProjectedVramMiBOn16Gb: NEURAL_AVATAR_16GB_VRAM_CEILING_MIB,
+  maxIncrementalGpuPowerWatts: NEURAL_AVATAR_MAX_POWER_DELTA_WATTS,
+});
+
+/**
+ * Phase v7.4 strictly opt-in BYO `GestureLSM` (BEAT2) local co-speech gesture worker profile.
+ * Never bundled as default; requires `userOptIn: true`, explicit `byoGestureBeat2LicenseAccepted: true`,
+ * `>= 16 GB` GPU, `<= 40 W` power cap, loopback-only sidecar worker, and 1-frame Game-Mode fallback.
+ */
+export const GESTURELSM_BYO_BEAT2_PROFILE = Object.freeze({
+  id: "gesturelsm-byo-beat2" as const,
+  name: "GestureLSM Co-Speech Gesture Worker (Opt-In BYO / BEAT2)",
+  license: "BYO-User-Checkpoint-BEAT2-Audit" as const,
+  optInByo: true as const,
+  bundledDefaultEligible: false as const,
+  defaultEnabled: false as const,
+  optInOnly: true as const,
+  minVramGb: 16,
+  minFreeVramGb: 2.0,
+  estimatedVramMiB: 1_280,
+  estimatedPowerDeltaWatts: 18,
   maxProjectedVramMiBOn16Gb: NEURAL_AVATAR_16GB_VRAM_CEILING_MIB,
   maxIncrementalGpuPowerWatts: NEURAL_AVATAR_MAX_POWER_DELTA_WATTS,
 });
@@ -441,6 +469,17 @@ export function evaluateNeuralAvatarAdapterEligibility(
       mode: "heuristic-zero-vram",
       reason:
         "Audio2Face-3D v3.0 (NVIDIA Open Model License) is strictly opt-in BYO and requires explicit byoNvidiaLicenseAccepted=true; using 0-VRAM heuristics.",
+    };
+  }
+  if (
+    (options.modelProfile === "gesturelsm-byo-beat2" || options.byoGestureCheckpoint === true) &&
+    options.byoGestureBeat2LicenseAccepted !== true
+  ) {
+    return {
+      eligible: false,
+      mode: "heuristic-zero-vram",
+      reason:
+        "BYO GestureLSM/BEAT2 co-speech checkpoint is strictly opt-in and requires explicit byoGestureBeat2LicenseAccepted=true; using 0-VRAM heuristics.",
     };
   }
   // Phase v5.2 ResourceGovernor kill-criterion: fail closed on non-finite/negative or > 40 W power telemetry.
@@ -823,6 +862,62 @@ export function synthesizeDspArkit52Frame(input: DspArkit52Input): Audio2Face3DF
 }
 
 export const LOOPBACK_NEURAL_FETCH_TIMEOUT_MS = 1_500;
+export const MAX_LOOPBACK_NEURAL_RESPONSE_BYTES = 64 * 1024;
+
+/**
+ * Reads a loopback JSON response with a strict hard byte cap (`<= maxBytes`) so a rogue or
+ * misbehaving local sidecar can NEVER exhaust renderer RAM with a chunk-bomb payload.
+ */
+async function readBoundedJsonResponse<T>(
+  response: Response,
+  maxBytes = MAX_LOOPBACK_NEURAL_RESPONSE_BYTES,
+): Promise<T> {
+  const declaredLen = response.headers?.get?.("content-length");
+  if (declaredLen !== null && declaredLen !== undefined) {
+    const parsedLen = Number(declaredLen);
+    if (Number.isFinite(parsedLen) && parsedLen > maxBytes) {
+      try {
+        await response.body?.cancel?.();
+      } catch {
+        // best-effort cancel
+      }
+      throw new Error(`Loopback neural response exceeds ${maxBytes} byte cap.`);
+    }
+  }
+  const body = response.body;
+  if (body && typeof body.getReader === "function") {
+    const reader = body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let totalBytes = 0;
+    let text = "";
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          totalBytes += value.byteLength;
+          if (totalBytes > maxBytes) {
+            await reader.cancel().catch(() => undefined);
+            throw new Error(`Loopback neural response stream exceeded ${maxBytes} byte cap.`);
+          }
+          text += decoder.decode(value, { stream: true });
+        }
+      }
+      text += decoder.decode();
+    } finally {
+      reader.releaseLock();
+    }
+    return JSON.parse(text) as T;
+  }
+  if (typeof response.text === "function") {
+    const text = await response.text();
+    if (new TextEncoder().encode(text).byteLength > maxBytes) {
+      throw new Error(`Loopback neural response text exceeded ${maxBytes} byte cap.`);
+    }
+    return JSON.parse(text) as T;
+  }
+  return (await response.json()) as T;
+}
 
 function parseNeuralWorkerMetadata(raw: unknown): {
   provider?: string;
@@ -905,7 +1000,7 @@ export function createLoopbackAudio2FaceProvider(
       if (!response.ok) {
         throw new Error(`Audio2Face loopback bridge returned HTTP ${response.status}`);
       }
-      const payload = (await response.json()) as Partial<Audio2Face3DFrame>;
+      const payload = await readBoundedJsonResponse<Partial<Audio2Face3DFrame>>(response);
       const t1 = typeof performance !== "undefined" ? performance.now() : Date.now();
       const meta = parseNeuralWorkerMetadata(payload);
       return {
@@ -1332,6 +1427,8 @@ export interface RetargetedUpperBodyPose {
   modelBackend?: NeuralModelBackend | null;
   inferenceMs?: number | null;
   boneRotations: Partial<Record<UpperBodyGestureBone, QuatTuple>>;
+  /** Smoothed upper-body Euler deltas (degrees) before quaternion conversion for downstream FK clearance clamping. */
+  smoothedEulerDegrees?: Partial<Record<UpperBodyGestureBone, EulerDeltaDeg>>;
   clampedForSeatedPerch: boolean;
 }
 
@@ -1439,6 +1536,26 @@ export type CoSpeechGestureInferenceProvider = (
  * Enforces `redirect: "error"` and a bounded abort timeout to prevent loopback redirect bypasses
  * or renderer stalls.
  */
+/** Strictly sanitizes untrusted sidecar/caller upper-body pose deltas (prototype-pollution & NaN safe). */
+function sanitizeUpperBodyBones(
+  raw: unknown,
+): Partial<Record<UpperBodyGestureBone, EulerDeltaDeg>> {
+  const clean: Partial<Record<UpperBodyGestureBone, EulerDeltaDeg>> = {};
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return clean;
+  const obj = raw as Record<string, unknown>;
+  for (const bone of UPPER_BODY_GESTURE_BONES) {
+    if (!Object.prototype.hasOwnProperty.call(obj, bone)) continue;
+    const entry = obj[bone];
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const rec = entry as Record<string, unknown>;
+    const pitchDeg = typeof rec["pitchDeg"] === "number" && Number.isFinite(rec["pitchDeg"]) ? rec["pitchDeg"] : 0;
+    const yawDeg = typeof rec["yawDeg"] === "number" && Number.isFinite(rec["yawDeg"]) ? rec["yawDeg"] : 0;
+    const rollDeg = typeof rec["rollDeg"] === "number" && Number.isFinite(rec["rollDeg"]) ? rec["rollDeg"] : 0;
+    clean[bone] = { pitchDeg, yawDeg, rollDeg };
+  }
+  return clean;
+}
+
 export function createLoopbackCoSpeechGestureProvider(
   endpointUrl: string,
   engine: NeuralGestureEngineId = "gesturelsm",
@@ -1463,12 +1580,12 @@ export function createLoopbackCoSpeechGestureProvider(
       if (!response.ok) {
         throw new Error(`Co-speech gesture loopback bridge returned HTTP ${response.status}`);
       }
-      const payload = (await response.json()) as Partial<NeuralUpperBodyPoseDeltaFrame>;
+      const payload = await readBoundedJsonResponse<Partial<NeuralUpperBodyPoseDeltaFrame>>(response);
       const meta = parseNeuralWorkerMetadata(payload);
       return {
         timestampMs: typeof payload.timestampMs === "number" ? payload.timestampMs : Date.now(),
         engine: payload.engine === "diffsheg" || payload.engine === "gesturelsm" ? payload.engine : engine,
-        bones: payload.bones && typeof payload.bones === "object" ? payload.bones : {},
+        bones: sanitizeUpperBodyBones(payload.bones),
         ...(typeof payload.energy === "number" ? { energy: payload.energy } : {}),
         ...(meta.provider ? { provider: meta.provider } : {}),
         ...(meta.modelBackend ? { modelBackend: meta.modelBackend } : {}),
@@ -1498,9 +1615,12 @@ export function retargetSmplxUpperBodyToVrm(
   for (const bone of UPPER_BODY_GESTURE_BONES) {
     const raw = bones[bone];
     if (!raw) continue;
-    let pitch = clamp(raw.pitchDeg * scale, -45, 45);
-    let yaw = clamp(raw.yawDeg * scale, -45, 45);
-    let roll = clamp(raw.rollDeg * scale, -45, 45);
+    const rawPitch = Number.isFinite(raw.pitchDeg) ? raw.pitchDeg : 0;
+    const rawYaw = Number.isFinite(raw.yawDeg) ? raw.yawDeg : 0;
+    const rawRoll = Number.isFinite(raw.rollDeg) ? raw.rollDeg : 0;
+    let pitch = clamp(rawPitch * scale, -45, 45);
+    let yaw = clamp(rawYaw * scale, -45, 45);
+    let roll = clamp(rawRoll * scale, -45, 45);
 
     if (bone === "spine" || bone === "chest" || bone === "upperChest") {
       pitch = clamp(pitch, -14, 14);
@@ -1654,6 +1774,7 @@ export class StreamingCoSpeechGestureAdapter {
     const elig = this.getEligibility();
     if (!elig.eligible) {
       this.targetBones = {};
+      this.smoothedBones = {};
       this.hasNeuralFrame = false;
       this.latestFrameSource = "heuristic-zero-vram";
       this.clearModelMetadata();
@@ -1702,7 +1823,7 @@ export class StreamingCoSpeechGestureAdapter {
       return false;
     }
     this.engine = frame.engine;
-    this.targetBones = { ...frame.bones };
+    this.targetBones = sanitizeUpperBodyBones(frame.bones);
     this.hasNeuralFrame = true;
     this.latestFrameSource = source ?? this.configuredProviderSource;
     this.latestFrameAtMs = frame.timestampMs || Date.now();
@@ -1877,13 +1998,36 @@ export class StreamingCoSpeechGestureAdapter {
       const retargeted = retargetSmplxUpperBodyToVrm(this.smoothedBones, {
         seatedBlend: options.seatedBlend,
       });
+      const smoothedEulerDegrees: Partial<Record<UpperBodyGestureBone, EulerDeltaDeg>> = {};
+      for (const bone of UPPER_BODY_GESTURE_BONES) {
+        const entry = this.smoothedBones[bone];
+        if (entry) {
+          smoothedEulerDegrees[bone] = { ...entry };
+        }
+      }
       return {
         source: this.engine,
         inferenceSource: this.latestFrameSource,
         modelBackend: this.lastModelBackend,
         inferenceMs: this.lastInferenceMs,
         boneRotations: retargeted.boneRotations,
+        smoothedEulerDegrees,
         clampedForSeatedPerch: retargeted.clampedForSeatedPerch,
+      };
+    }
+
+    // 1-frame Game-Mode / Hands-Off instant fallback: drop immediately to 0-VRAM idle posture
+    if (this.eligibilityOptions.gameModeActive === true || this.eligibilityOptions.handsOff === true) {
+      this.targetBones = {};
+      this.smoothedBones = {};
+      this.hasNeuralFrame = false;
+      this.latestFrameSource = "heuristic-zero-vram";
+      return {
+        source: "heuristic-zero-vram",
+        inferenceSource: "heuristic-zero-vram",
+        boneRotations: {},
+        smoothedEulerDegrees: {},
+        clampedForSeatedPerch: false,
       };
     }
 

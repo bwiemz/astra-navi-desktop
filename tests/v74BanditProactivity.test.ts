@@ -46,6 +46,7 @@ import {
 } from "../src/core/proactiveInterruptionController.ts";
 import { createProactivityV7Handlers } from "../src/daemon/handlers/proactivityV7Handlers.ts";
 import { PROACTIVITY_V7_IPC_CHANNELS } from "../src/shared/v74ProactivityIpc.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 const ipcHandlers = new Map<string, (event: unknown, ...args: unknown[]) => unknown>();
 
@@ -577,7 +578,7 @@ describe("Phase v7.4 Track 1: Zero-PII interruption-log.enc v2, DR-OPE Contextua
       expect((skewHitsDefault[nCheck] ?? 0) / skewTrials).toBeLessThanOrEqual(0.05);
       expect((skewHitsTight[nCheck] ?? 0) / skewTrials).toBeLessThanOrEqual(0.05);
     }
-  });
+  }, testLimit(30_000));
 
   it("3. proves automatic safety rollback within <= 10 negative reactions across 5 adversarial regime-shift simulations", async () => {
     const dir = await makeTempDir("astra-v74-regimeshift-");

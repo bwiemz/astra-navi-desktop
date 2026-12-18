@@ -1348,23 +1348,25 @@ export class SessionContinuityManager {
 // Phase v6.3 Track 2: 4-Endpoint Cross-Device Notification Lease Ledger
 // ---------------------------------------------------------------------------
 
-/** All 4 continuity endpoints arbitrated by the v6.3 notification lease ledger. */
-export const CONTINUITY_ENDPOINTS = ["desktop", "phone", "watch", "room_voice_pe"] as const;
+/** All 5 continuity endpoints arbitrated by the v7.4 notification lease ledger (`desktop` / `phone` / `watch` / `room_voice_pe` / `xr_hud`). */
+export const CONTINUITY_ENDPOINTS = ["desktop", "phone", "watch", "room_voice_pe", "xr_hud"] as const;
 export type ContinuityEndpoint = (typeof CONTINUITY_ENDPOINTS)[number];
 
 /**
  * Canonical presence priority rank (lower wins when multiple endpoints are fresh & eligible):
  *   0: active desktop input
  *   1: unlocked phone
- *   2: wrist-on Wear OS
- *   3: last-heard Wyoming room satellite
+ *   2: worn Android XR glasses HUD (`xr_hud`)
+ *   3: wrist-on Wear OS
+ *   4: last-heard Wyoming room satellite
  */
 export const CONTINUITY_ENDPOINT_PRIORITY: Readonly<Record<ContinuityEndpoint, number>> =
   Object.freeze({
     desktop: 0,
     phone: 1,
-    watch: 2,
-    room_voice_pe: 3,
+    xr_hud: 2,
+    watch: 3,
+    room_voice_pe: 4,
   });
 
 export const DEFAULT_PRESENCE_STALENESS_TTL_MS = 90_000;
@@ -1383,6 +1385,7 @@ export interface EndpointPresenceHeartbeat {
   readonly idleSeconds?: number;
   readonly unlocked?: boolean;
   readonly wristOn?: boolean;
+  readonly glassesWorn?: boolean;
   readonly roomId?: string;
   readonly satelliteId?: string;
   readonly deviceId?: string;
@@ -1402,6 +1405,7 @@ export interface EndpointPresenceView {
   readonly idleSeconds?: number;
   readonly unlocked?: boolean;
   readonly wristOn?: boolean;
+  readonly glassesWorn?: boolean;
   readonly roomId?: string;
   readonly satelliteId?: string;
   readonly deviceId?: string;
@@ -1420,7 +1424,7 @@ export interface ActiveEndpointResolution {
   readonly epoch: number;
 }
 
-export type NotificationLeasePayloadMode = "full" | "card_minimal" | "tone_minimal";
+export type NotificationLeasePayloadMode = "full" | "card_minimal" | "tone_minimal" | "hud_glance";
 
 export interface NotificationLease {
   readonly leaseId: string;
@@ -1540,13 +1544,14 @@ export interface FourDeviceLeaseLedgerOptions {
   readonly now?: () => number;
 }
 
-/** Validates whether an arbitrary value is one of the 4 canonical `ContinuityEndpoint` IDs. */
+/** Validates whether an arbitrary value is one of the 5 canonical `ContinuityEndpoint` IDs. */
 export function isContinuityEndpoint(value: unknown): value is ContinuityEndpoint {
   return (
     value === "desktop" ||
     value === "phone" ||
     value === "watch" ||
-    value === "room_voice_pe"
+    value === "room_voice_pe" ||
+    value === "xr_hud"
   );
 }
 
@@ -1630,6 +1635,26 @@ function buildEndpointNotificationPayload(
       shortCue: label,
       ...(lease.roomId ? { roomId: lease.roomId } : {}),
       ...(lease.satelliteId ? { satelliteId: lease.satelliteId } : {}),
+    };
+  }
+
+  if (lease.targetEndpoint === "xr_hud") {
+    const scrubbedTitle = scrubHandoffString(input.title).trim().slice(0, 120) || "Astra alert";
+    const scrubbedBody =
+      typeof input.body === "string" && input.body.trim().length > 0
+        ? scrubHandoffString(input.body).trim().slice(0, 160)
+        : undefined;
+    return {
+      notificationId: lease.notificationId,
+      leaseId: lease.leaseId,
+      targetEndpoint: "xr_hud",
+      payloadMode: "hud_glance",
+      urgency: input.urgency,
+      category: safeCategory,
+      epoch: lease.epoch,
+      title: scrubbedTitle,
+      ...(scrubbedBody ? { body: scrubbedBody } : {}),
+      proseOmitted: false,
     };
   }
 
@@ -1766,6 +1791,13 @@ export class FourDeviceLeaseLedger {
         eligible = true;
         reason = "unlocked_phone";
       }
+    } else if (endpoint === "xr_hud") {
+      if (hb.glassesWorn !== true) {
+        reason = "xr_glasses_removed";
+      } else {
+        eligible = true;
+        reason = "worn_xr_hud";
+      }
     } else if (endpoint === "watch") {
       if (hb.wristOn !== true) {
         reason = "watch_off_wrist";
@@ -1791,6 +1823,7 @@ export class FourDeviceLeaseLedger {
       ...(hb.idleSeconds !== undefined ? { idleSeconds: hb.idleSeconds } : {}),
       ...(hb.unlocked !== undefined ? { unlocked: hb.unlocked } : {}),
       ...(hb.wristOn !== undefined ? { wristOn: hb.wristOn } : {}),
+      ...(hb.glassesWorn !== undefined ? { glassesWorn: hb.glassesWorn } : {}),
       ...(hb.roomId ? { roomId: hb.roomId } : {}),
       ...(hb.satelliteId ? { satelliteId: hb.satelliteId } : {}),
       ...(hb.deviceId ? { deviceId: hb.deviceId } : {}),
@@ -1835,6 +1868,7 @@ export class FourDeviceLeaseLedger {
         : {}),
       ...(heartbeat.unlocked !== undefined ? { unlocked: heartbeat.unlocked === true } : {}),
       ...(heartbeat.wristOn !== undefined ? { wristOn: heartbeat.wristOn === true } : {}),
+      ...(heartbeat.glassesWorn !== undefined ? { glassesWorn: heartbeat.glassesWorn === true } : {}),
       ...(typeof heartbeat.roomId === "string" && heartbeat.roomId.trim()
         ? { roomId: heartbeat.roomId.trim().slice(0, 64) }
         : {}),
@@ -1993,7 +2027,9 @@ export class FourDeviceLeaseLedger {
         ? "card_minimal"
         : targetEndpoint === "room_voice_pe"
           ? "tone_minimal"
-          : "full";
+          : targetEndpoint === "xr_hud"
+            ? "hud_glance"
+            : "full";
 
     this.epoch += 1;
     const ttlMs = Math.max(1_000, Math.trunc(input.leaseTtlMs ?? this.leaseTtlMs));
@@ -2136,7 +2172,9 @@ export class FourDeviceLeaseLedger {
             ? "card_minimal"
             : resolution.endpoint === "room_voice_pe"
               ? "tone_minimal"
-              : "full";
+              : resolution.endpoint === "xr_hud"
+                ? "hud_glance"
+                : "full";
         const nextLease: NotificationLease = {
           ...lease,
           leaseId: `lease_${randomBytes(10).toString("base64url")}`,

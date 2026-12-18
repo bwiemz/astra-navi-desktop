@@ -50,12 +50,14 @@ const KNOWN_REPO_DIRS = new Set([
   "plugins",
   "scripts",
   "src",
+  "station-client-core",
   "tests",
   "train",
   "voice-server",
   "wasm-plugins-v2",
   "wear-app",
   "wit",
+  "xr-app",
 ]);
 
 /** @param {unknown} value */
@@ -184,7 +186,9 @@ export function classifyClaimTier(row) {
       p.startsWith("plugins/") ||
       p.startsWith("phone-app/") ||
       p.startsWith("ios-app/") ||
-      p.startsWith("wear-app/"),
+      p.startsWith("wear-app/") ||
+      p.startsWith("station-client-core/") ||
+      p.startsWith("xr-app/"),
   );
   if (hasTierBIntegration) return "B";
 

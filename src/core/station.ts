@@ -96,6 +96,7 @@ import {
   CONTINUITY_WS_PROTOCOL,
   DESKTOP_ENDPOINT_LOCAL_ONLY_CODE,
   isRemoteContinuityEndpoint,
+  isXrHighImpactCommand,
   StationContinuityHub,
   type ContinuityUpgradeAuthResult,
   type QueuedContinuityAction,
@@ -3296,7 +3297,10 @@ export class Station {
       this.knownPcOnlyApprovalIds.has(id) ||
       this.knownPcOnlyRecoveryIds.has(id) ||
       isPcOnlyApprovalCard(matchingCard) ||
-      this.isPcOnlyRecoveryProposal(matchingRecovery)
+      this.isPcOnlyRecoveryProposal(matchingRecovery) ||
+      (matchingCard &&
+        this.continuityHubInstance.isXrOnlyRegisteredDevice(device.id) &&
+        isXrHighImpactCommand(matchingCard.command, matchingCard.title))
     ) {
       throw new Refusal(403, "pc-only-approval", null, {
         ok: false,
@@ -5434,11 +5438,12 @@ export class Station {
       });
     }
     if (!isRemoteContinuityEndpoint(rawEndpoint)) {
-      throw new Refusal(400, "endpoint must be phone, watch, or room_voice_pe.");
+      throw new Refusal(400, "endpoint must be phone, watch, room_voice_pe, or xr_hud.");
     }
     const active = field(body, "active") !== false;
     const unlocked = field(body, "unlocked");
     const wristOn = field(body, "wristOn");
+    const glassesWorn = field(body, "glassesWorn");
     const screenLocked = field(body, "screenLocked");
     const suspended = field(body, "suspended");
     const idleSeconds = field(body, "idleSeconds");
@@ -5452,6 +5457,7 @@ export class Station {
       deviceName: device.name,
       ...(typeof unlocked === "boolean" ? { unlocked } : {}),
       ...(typeof wristOn === "boolean" ? { wristOn } : {}),
+      ...(typeof glassesWorn === "boolean" ? { glassesWorn } : {}),
       ...(typeof screenLocked === "boolean" ? { screenLocked } : {}),
       ...(typeof suspended === "boolean" ? { suspended } : {}),
       ...(typeof idleSeconds === "number" ? { idleSeconds } : {}),
@@ -5511,11 +5517,18 @@ export class Station {
     }
     const rawAtt = field(body, "attestationType");
     const attestationType =
-      rawAtt === "biometric" || rawAtt === "watch_tap" || rawAtt === "pin" ? rawAtt : "biometric";
+      rawAtt === "biometric" || rawAtt === "watch_tap" || rawAtt === "pin" || rawAtt === "xr_tap"
+        ? rawAtt
+        : "biometric";
+    const rawEp = String(field(body, "endpoint") ?? "")
+      .trim()
+      .toLowerCase();
+    const byEndpoint = isRemoteContinuityEndpoint(rawEp) ? rawEp : undefined;
     const result = this.continuityHubInstance.mintApprovalChallenge({
       id,
       deviceId: device.id,
       attestationType,
+      ...(byEndpoint ? { byEndpoint } : {}),
     });
     if (!result.ok) {
       throw new Refusal(result.status, result.error, null, {
@@ -5549,7 +5562,7 @@ export class Station {
     if (!id || id.length > 128 || allow === null) {
       throw new Refusal(400, "approvalId/actionId and boolean allow are required.");
     }
-    const rawEp = String(field(body, "endpoint") ?? "phone")
+    const rawEp = String(field(body, "endpoint") ?? "")
       .trim()
       .toLowerCase();
     if (rawEp === "desktop") {
@@ -5558,14 +5571,16 @@ export class Station {
         code: DESKTOP_ENDPOINT_LOCAL_ONLY_CODE,
       });
     }
-    const byEndpoint: ContinuityEndpoint = isRemoteContinuityEndpoint(rawEp) ? rawEp : "phone";
+    const byEndpoint: ContinuityEndpoint | undefined = isRemoteContinuityEndpoint(rawEp)
+      ? rawEp
+      : undefined;
     const result = this.continuityHubInstance.verifyAndExecuteTokenApproval({
       id,
       allow,
       approvalToken: field(body, "approvalToken"),
       device: publicView(device),
       isOwner: this.isOwnerDevice(device),
-      byEndpoint,
+      ...(byEndpoint ? { byEndpoint } : {}),
     });
     if (!result.ok) {
       throw new Refusal(result.status, result.error ?? "approval-rejected", null, {

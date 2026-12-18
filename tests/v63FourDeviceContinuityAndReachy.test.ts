@@ -1172,7 +1172,7 @@ describe("Phase v6.3 Track 2: 4-Device Continuity Lease Ledger, Station TLS/WS A
     expect(discRes.ok).toBe(true);
     expect(discRes.status?.reachy.connected).toBe(false);
     expect(discRes.status?.reachy.gazeFollowEnabled).toBe(false);
-    expect(CONTINUITY_ENDPOINTS).toEqual(["desktop", "phone", "watch", "room_voice_pe"]);
+    expect(CONTINUITY_ENDPOINTS).toEqual(["desktop", "phone", "watch", "room_voice_pe", "xr_hud"]);
   });
 
   it(

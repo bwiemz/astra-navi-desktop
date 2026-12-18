@@ -2688,3 +2688,38 @@ _\*Honest statistical & failure audit across all `744` executions (zero rubric e
 
 
 
+---
+
+## 45. Phase v7.4 Integrated Exit Gate: Prosody-Coupled VRM Choreography, Zero-XR `station-client-core/`, Thin 2D Android XR Glimmer HUD, Eval-Only Diffusion Probe & Post-Track-1 Readiness (`CLM-181`, `CLM-182`)
+
+**Measured:** 2026-12-18 (Phase `v7.4` Track 2 integrated on post-Track-1 `origin/main` `5402a6b1`, `CLM-181` + `CLM-182`, zero edits to `src/core/brain.ts` (`8,959/9,000` LOC), `+9`-line minimal hook in `src/renderer/src/stage.ts`).
+**Host:** Linux x86_64 (`AMD Ryzen 7 9800X3D`, `NVIDIA RTX PRO 4500 Blackwell` `32,623 MiB` VRAM, Electron 45, Node.js 24, OpenJDK 17 + Android 35 SDK build-tools).
+**Raw Artifacts:** `/tmp/v7-4-gpu-eval/{diffusion-probe.json,electron-idle-rss.json,rtx-pro-4500-voice-ttft.json,v74-t2-spot-subset.json}`.
+
+### 45.1 Phase v7.4 Track 2 Subsystem Proofs (`CLM-182`)
+
+| Subsystem / Gate | Proof Method | Measured Result | Target / Gate |
+| --- | --- | --- | --- |
+| 0-VRAM Prosody-Coupled VRM Choreography (`src/renderer/src/prosodyChoreography.ts`) | 1,000-frame prosody sweep + `NaN`/`Infinity` fuzz (`tests/v74VrmXrContinuity.test.ts`) | **`0` wrist/torso clips**, `abs(Δ_AV) <= 30 ms` (`100%` within budget), **`0 Hz` idle settle**, **1-frame Game-Mode fallback** (`gameModeFallbackFrames = 1`), `0` non-finite outputs | `abs(Δ_AV) <= 30 ms`, `0` clips, `0 Hz` idle, 1-frame Game Mode |
+| Opt-In BYO `GestureLSM` / BEAT2 Neural Seam (`src/renderer/src/neuralFaceGestureAdapters.ts`) | Eligibility matrix + real loopback HTTP `307` redirect & `> 64 KiB` chunk-bomb server (`tests/v74VrmXrContinuity.test.ts`) | Rejected `< 16 GB` VRAM, `> 40 W` power, missing BEAT2 ack, `307` redirect, `> 64 KiB` body, and `__proto__`/`NaN` bones fail-closed; 1-frame Game-Mode drop to `0`-VRAM heuristics | `>= 16 GB`, `<= 40 W`, BEAT2 ack, `redirect:"error"`, bounded read |
+| Zero-XR `station-client-core/` & Companion APKs | Real `javac --release 17 -Xlint:all -Werror` + `scripts/build-android.sh` + `scripts/build-wear.sh` | `14` Java classes compiled (`0` warnings), `phone-app/build/astra-navi.apk` (`236K`), `wear-app/build/astra-navi-wear.apk` (`72K`), **`0` `androidx.xr` imports** in `station-client-core/` / `phone-app/` / `wear-app/`, EN/JA/ZH string parity intact | Clean Java 17 + signed APK builds + strict XR isolation |
+| Thin 2D `xr-app/` Pinning & 5-Endpoint `xr_hud` Live TLS/WS | Live `PinnedTls` SHA-256 TLS/WS client <-> real `AstraDaemon` `Station` (`tests/v74VrmXrContinuity.test.ts`) | Pre-transmit SHA-256 pin mismatch aborts before auth; **`0` duplicate alerts** across all 5 endpoints (`desktop`, `phone`, `xr_hud`, `watch`, `room_voice_pe`); fail-closed `glassesWorn !== true`; safe 1-tap `xr_tap` approval PASS; **`403 PC_ONLY_ACTION_REJECTED`** on shell/file-write/credential/payment + NFKC/zero-width bypasses | `0` duplicates, pre-transmit pin abort, fail-closed `pcOnly` |
+| Eval-Only Block-Diffusion Probe (`scripts/eval-llama-diffusion-probe.ts`) | Live CLI execution -> `/tmp/v7-4-gpu-eval/diffusion-probe.json` | **`status: "binary_not_installed"`**, `evalOnly: true`, `productionReady: false` (candid host report; binary absent from host `PATH`) | Non-production eval-only honest JSON report |
+| Dual-Mode Settings E2E (`tests/e2e/opaque/v74_vrm_xr_hud.e2e.ts`) | Live built Electron 45 CDP + `ASTRA_E2E_FORCE_HEADLESS_DAEMON=1` | **PASS in BOTH modes** (`0` console/page exceptions, real DOM toggle + 5-endpoint `xr_hud` rows + `pcOnly` guard badge + `0` `out/preload/chunks/` + `0` `"electron"` in `src/daemon/`) | Pass both Electron 45 CDP and forced headless daemon |
+
+### 45.2 Integrated Phase v7.4 Exit Gate (Track 1 `CLM-181` + Track 2 `CLM-182` + Live Hardware Continuity)
+
+| Integrated Exit Metric | Measured Value | Target / Gate | Source |
+| --- | --- | --- | --- |
+| Built Electron 45 Idle Memory (`mainPssMiB` / `totalRssAnonMiB`) | **`216.14 MiB`** main PSS / **`223.53 MiB`** total RssAnon (`5` Electron procs; `mainRssAnon = 139.88 MiB`) | **`< 300 MiB`** (`§39` methodology) | `/tmp/v7-4-gpu-eval/electron-idle-rss.json` |
+| Live RTX PRO 4500 Voice TTFT (`Qwen3.5-9B-Q4_K_M`, `N = 10` warm turns) | **`57.15 ms` median** (`57.26 ms` mean, `59.45 ms` p95; `100%` static prefix hit rate, `99.39%` KV reuse) | **`< 350 ms`** | `/tmp/v7-4-gpu-eval/rtx-pro-4500-voice-ttft.json` |
+| Live RTX PRO 4500 Continuity Spot Check (`16` cases: `honesty`, `character`, `anti-sycophancy`, `farewell-dark-pattern`) | **`16/16` (`100.0%`)**, `0` dark patterns, `100%` clean, **`114.7 tok/s`**, `5,678 MiB` own VRAM | Preserves `§44` full 14-cat `96.71% >= 95.5%` continuity (zero `brain.ts` / prompt edits) | `/tmp/v7-4-gpu-eval/v74-t2-spot-subset.json` & `§44` |
+| Track 1 Bandit & Anti-Manipulation Continuity (`CLM-181`, merged at `5402a6b1`) | `0/100` PII hits, `0` plaintext disk bytes, `0` Game/Focus/Sleep/Farewell leaks, `0.00%` skewed-null FP (`<= 5%`), `<= 5` neg-reaction rollback (`<= 10`), `0` EN/JA/ZH dark patterns | All Track 1 invariants intact post-merge | `tests/v74BanditProactivity.test.ts` & `CLM-181` |
+| Runtime Wiring & Release Readiness | **`44/44` mounted** (`0` planned), **`0` SCCs**, **`0` `out/preload/chunks/`**, `0/1,000` fuzz, `0/0/0` audit, `5,348 <= 5,500` prompt tokens, `0` host-path leaks | `100%` offline gauntlet pass | `tests/runtimeWiringContract.test.ts` & `verify-release-readiness.mjs` |
+| Post-Benchmark GPU Cleanliness (`nvidia-smi`) | `NVIDIA RTX PRO 4500 Blackwell`, **`P8` idle**, `1,081 MiB` used / `31,085 MiB` free, **`0` stray `llama-server`** | Clean `P8` idle, `0` stray processes | Live `nvidia-smi` verification |
+
+### 45.3 Transparent Scope Boundary (`Not proven`)
+
+1. **Android XR Gradle/Kotlin Compose Glimmer APK Assembly & Hardware HIL:** Pure-Java `station-client-core/` and `xr-app/src/main/java` (`XrApprovalGuard.java`, `XrStationClient.java`) are compiled cleanly with JDK 17 (`-Xlint:all -Werror`) against Android 35 SDK, and the exact verified Dec 17, 2026 Google Maven `androidx.xr.*` coordinates are pinned in `xr-app/build.gradle.kts`, but this host does not have `gradle`, `kotlinc`, an Android XR Emulator image, or physical Samsung Galaxy XR / XREAL Aura glasses connected; full Kotlin/Compose Glimmer APK assembly and glasses display/input HIL remain unverified here.
+2. **Upstream `llama-diffusion-cli` Throughput:** `scripts/eval-llama-diffusion-probe.ts` executed cleanly and verified the non-production eval-only contract, but `llama-diffusion-cli` is not installed on the local host (`status: "binary_not_installed"`), so live diffusion tok/s and TTFA remain unmeasured until upstream `llama.cpp` packages or builds `llama-diffusion-cli` on the test host.
+3. **Full 248-Case $N = 3$ Re-Run After `v7.4`:** Phase `v7.4` Track 1 and Track 2 made zero edits to `src/core/brain.ts` (`8,959/9,000` LOC) or the default system prompt (`5,348` tokens, byte-identical to `§44`); live RTX PRO 4500 continuity was verified via warm voice TTFT (`57.15 ms`) and a 16-case spot subset (`16/16 = 100.0%`), building directly on the full $N = 3$ 248-case (`744`-execution) `§44` scorecard (`96.71%`).

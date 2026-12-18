@@ -159,6 +159,7 @@ import { registerLessonsIpc } from "./settingsHandlers/lessonsIpc.ts";
 import { registerStoriesSettingsIpc, type StoriesAccess } from "./settingsHandlers/storiesIpc.ts";
 import { registerVocabularyIpc } from "./settingsHandlers/vocabularyIpc.ts";
 import { registerTruthfulnessIpc } from "./settingsHandlers/truthfulnessIpc.ts";
+import { registerVrmXrContinuityIpc } from "./settingsHandlers/vrmXrContinuityIpc.ts";
 import {
   applyExpressiveGpuTtsPatch,
   registerVoiceHardwareIpc,
@@ -1836,6 +1837,18 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       attentionArbiter: deps.attentionArbiter,
       reach: deps.reach,
       reachyMini: deps.reachyMini,
+      attachedClient: deps.attachedClient,
+    });
+
+    registerVrmXrContinuityIpc({
+      config,
+      assertSettingsWindow,
+      assertDataUnlocked,
+      isDataLocked,
+      attentionArbiter: deps.attentionArbiter,
+      reach: deps.reach,
+      isFullscreenGameActive: deps.isFullscreenGameActive,
+      getNeuralAnimationStatus: deps.getNeuralAnimationStatus,
       attachedClient: deps.attachedClient,
     });
 
