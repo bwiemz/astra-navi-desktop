@@ -25,7 +25,7 @@ import {
   type TransactionalCowRollbackReceipt,
 } from "./dryRun.ts";
 import type { ControlList } from "./hands.ts";
-import { isBankingWindowTitle, isPrivateWindowTitle } from "./privacyDefaults.ts";
+import { isBankingWindowTitle, isPrivateAppName, isPrivateWindowTitle } from "./privacyDefaults.ts";
 import {
   evaluateSpatialConsensus,
   type GroundedCoordinate,
@@ -212,6 +212,12 @@ export function detectUnexpectedSensitiveModal(
       return {
         detected: true,
         reason: `Unexpected private/incognito window "${title.slice(0, 80)}" intercepted focus.`,
+      };
+    }
+    if (app && isPrivateAppName(app)) {
+      return {
+        detected: true,
+        reason: `Unexpected password manager / private app "${app.slice(0, 80)}" intercepted focus.`,
       };
     }
     if (

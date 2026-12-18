@@ -435,6 +435,8 @@ export class LinuxPlatformAdapter implements PlatformAdapter {
       const sup = this.substrate;
       this.nativeSubstrate = {
         diagnostics: () => sup.diagnostics(),
+        controlPlane: () => sup.controlPlane(),
+        actionRing: () => sup.actionRing(),
         queryMediaState: async () => {
           const res = await sup.withFallback<NativeMediaStateResult>(
             (s) => s.queryMediaState(),

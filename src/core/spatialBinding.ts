@@ -85,6 +85,12 @@ export interface SpatialContextBinderOptions {
   scriptDir?: string;
   maxAgeMs?: number;
   timeoutMs?: number;
+  /** Rolling pointer-dwell history window in ms for deictic "compare these two" (default `2_500`). */
+  dwellWindowMs?: number;
+  /** Minimum dwell hold duration (ms) for a pointer cluster to qualify as an intentional dwell target (default `120`). */
+  minDwellMs?: number;
+  /** Explicitly opt in to legacy Python AT-SPI subprocess fallback (`false` by default — 0 Python forks on hot path!). */
+  allowLegacyPythonProbe?: boolean;
   now?: () => number;
   env?: NodeJS.ProcessEnv;
   runner?: DesktopRunner;
@@ -104,10 +110,56 @@ export interface SpatialContextBinderOptions {
   ocrFallback?: SpatialOcrFallback;
 }
 
+/** Persistent live AT-SPI2 / UIA / AX snapshot streamed from the compiled native helper (`< 20 ms`, 0 Python forks). */
+export interface NativeSpatialStateSnapshot {
+  readonly cursor?: SpatialCoordinates | null;
+  readonly window?: SpatialWindowInfo | null;
+  readonly focusedElement?: SpatialElementInfo | null;
+  readonly elements?: readonly SpatialElementInfo[];
+  readonly capturedAtMs?: number;
+  readonly source?: "linux-atspi-dbus" | "win32-uia" | "darwin-ax" | "native-substrate";
+}
+
+export interface PointerDwellSample {
+  readonly x: number;
+  readonly y: number;
+  readonly timestampMs: number;
+  readonly window?: SpatialWindowInfo | null;
+  readonly element?: SpatialElementInfo | null;
+}
+
+export interface PointerDwellTarget {
+  readonly x: number;
+  readonly y: number;
+  readonly firstSeenMs: number;
+  readonly lastSeenMs: number;
+  readonly dwellDurationMs: number;
+  readonly sampleCount: number;
+  readonly window: SpatialWindowInfo | null;
+  readonly element: SpatialElementInfo | null;
+}
+
+export interface CompareDeicticResolution {
+  readonly matched: boolean;
+  readonly targets: readonly PointerDwellTarget[];
+  readonly promptContext: string;
+}
+
 const DEFAULT_MAX_AGE_MS = 10_000;
-const DEFAULT_PROBE_TIMEOUT_MS = 750;
+/** Hot-path native probe budget (`< 20 ms` persistent native AT-SPI2/UIA/AX state). */
+export const DEFAULT_HOT_PROBE_TIMEOUT_MS = 20;
+const DEFAULT_PROBE_TIMEOUT_MS = DEFAULT_HOT_PROBE_TIMEOUT_MS;
 const MAX_PROBE_TIMEOUT_MS = 800;
 const DEFAULT_MAX_TEXT_CHARS = 256;
+/** Rolling `2.5 s` pointer-dwell buffer window for zero-lag "compare these two" deictic pointing. */
+export const POINTER_DWELL_WINDOW_MS = 2_500;
+const DEFAULT_MIN_DWELL_MS = 120;
+const DWELL_CLUSTER_RADIUS_PX = 28;
+const MAX_DWELL_SAMPLES = 256;
+const MAX_DWELL_TARGETS = 8;
+
+const COMPARE_DEICTIC_RE =
+  /\b(?:compare\s+(?:these\s+two|those\s+two|this\s+and\s+that|them|both)|difference\s+between\s+(?:these|those|this\s+and\s+that)|which\s+(?:one|of\s+these)\s+is)\b|(?:これらを比較|この2つ|この二つ|これとそれ|比较这两个|对比这两个|这两个有什么区别)/i;
 
 const DEFAULT_EXCLUDED_APPS = [
   ...new Set([...CANONICAL_PRIVATE_APPS, "kwalletmanager", "pass"]),
@@ -368,6 +420,11 @@ export function isDeicticUtterance(text: string): boolean {
   return DEICTIC_RE.test(text) || DEICTIC_CJK_RE.test(text);
 }
 
+/** True when a spoken utterance asks to compare two recently pointed targets ("compare these two"). */
+export function isCompareDeicticUtterance(text: string): boolean {
+  return COMPARE_DEICTIC_RE.test(text);
+}
+
 function normalizeBounds(raw: unknown): SpatialBounds | undefined {
   if (typeof raw !== "object" || raw === null) return undefined;
   const b = raw as Record<string, unknown>;
@@ -460,6 +517,10 @@ export class SpatialContextBinder {
   private readonly scriptDir: string;
   private readonly maxAgeMs: number;
   private readonly timeoutMs: number;
+  private readonly dwellWindowMs: number;
+  private readonly minDwellMs: number;
+  private readonly allowLegacyPythonProbe: boolean;
+  private readonly customRunnerProvided: boolean;
   private readonly now: () => number;
   private readonly env: NodeJS.ProcessEnv;
   private readonly runner: DesktopRunner;
@@ -467,6 +528,15 @@ export class SpatialContextBinder {
   private exclusionPolicyProvider?: ExclusionPolicy | (() => ExclusionPolicy | null | undefined);
   private cursorProvider?: SpatialCursorProvider;
   private pushedCursor: { x: number; y: number; capturedAtMs: number } | null = null;
+  private liveNativeSnapshot: {
+    cursor: SpatialCoordinates | null;
+    window: SpatialWindowInfo | null;
+    focusedElement: SpatialElementInfo | null;
+    elements: SpatialElementInfo[];
+    capturedAtMs: number;
+    source: string;
+  } | null = null;
+  private readonly dwellSamples: PointerDwellSample[] = [];
   private readonly getWindowAtFn?: (x: number, y: number) => Promise<SpatialWindowInfo | null>;
   private readonly getElementAtPointFn?: (
     x: number,
@@ -480,7 +550,18 @@ export class SpatialContextBinder {
     this.adapter = options.adapter;
     this.scriptDir = options.scriptDir ?? tmpdir();
     this.maxAgeMs = Math.max(250, options.maxAgeMs ?? DEFAULT_MAX_AGE_MS);
-    this.timeoutMs = Math.max(50, Math.min(MAX_PROBE_TIMEOUT_MS, options.timeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS));
+    this.timeoutMs = Math.max(
+      5,
+      Math.min(MAX_PROBE_TIMEOUT_MS, options.timeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS),
+    );
+    this.dwellWindowMs = Math.max(
+      250,
+      Math.min(10_000, Math.round(options.dwellWindowMs ?? POINTER_DWELL_WINDOW_MS)),
+    );
+    this.minDwellMs = Math.max(0, Math.min(2_000, Math.round(options.minDwellMs ?? DEFAULT_MIN_DWELL_MS)));
+    this.customRunnerProvided = options.runner !== undefined;
+    // Zero Python subprocesses on the default hot path; only explicitly opted-in or custom-runner legacy tests invoke it.
+    this.allowLegacyPythonProbe = options.allowLegacyPythonProbe ?? this.customRunnerProvided;
     this.now = options.now ?? (() => Date.now());
     this.env = options.env ?? process.env;
     this.runner = options.runner ?? defaultRunner;
@@ -500,8 +581,57 @@ export class SpatialContextBinder {
   }
 
   /**
-   * Pushes the latest pointer coordinates from Electron/Wayland IPC into volatile RAM.
-   * Coordinates expire automatically after `maxAgeMs`.
+   * Streams persistent live native AT-SPI2 / UIA / AX state into volatile RAM (`< 1 ms` read,
+   * `0` Python forks). Excludes password/private/banking windows & controls fail-closed on intake.
+   */
+  pushNativeAccessibilitySnapshot(snapshot: NativeSpatialStateSnapshot): void {
+    const capturedAtMs =
+      snapshot.capturedAtMs !== undefined && Number.isFinite(snapshot.capturedAtMs)
+        ? snapshot.capturedAtMs
+        : this.now();
+    const cursor =
+      snapshot.cursor && Number.isFinite(snapshot.cursor.x) && Number.isFinite(snapshot.cursor.y)
+        ? { x: Math.round(snapshot.cursor.x), y: Math.round(snapshot.cursor.y) }
+        : null;
+    const rawWin = snapshot.window ?? null;
+    const excludedWin = rawWin !== null && this.isWindowExcluded(rawWin);
+    const safeWin = excludedWin ? null : this.sanitizeWindow(rawWin);
+    const safeFocused = excludedWin
+      ? null
+      : this.sanitizeElement(snapshot.focusedElement ?? null, safeWin);
+    const safeElements = excludedWin
+      ? []
+      : (snapshot.elements ?? [])
+          .map((el) => this.sanitizeElement(el, safeWin))
+          .filter((el): el is SpatialElementInfo => el !== null);
+
+    this.liveNativeSnapshot = {
+      cursor,
+      window: safeWin,
+      focusedElement: safeFocused,
+      elements: safeElements,
+      capturedAtMs,
+      source: snapshot.source ?? "native-substrate",
+    };
+
+    if (cursor) {
+      this.pushedCursor = { x: cursor.x, y: cursor.y, capturedAtMs };
+      if (!excludedWin) {
+        const hitEl = this.hitTestSnapshotElements(cursor.x, cursor.y, safeElements) ?? safeFocused;
+        this.recordPointerSample({
+          x: cursor.x,
+          y: cursor.y,
+          timestampMs: capturedAtMs,
+          window: safeWin,
+          element: hitEl,
+        });
+      }
+    }
+  }
+
+  /**
+   * Pushes the latest pointer coordinates from Electron/Wayland IPC into volatile RAM
+   * and feeds the `2.5 s` rolling pointer-dwell buffer.
    */
   updateCursorPosition(coords: SpatialCoordinates, capturedAtMs?: number): void {
     if (!Number.isFinite(coords.x) || !Number.isFinite(coords.y)) {
@@ -509,16 +639,190 @@ export class SpatialContextBinder {
     }
     const ts =
       capturedAtMs !== undefined && Number.isFinite(capturedAtMs) ? capturedAtMs : this.now();
+    const rounded = { x: Math.round(coords.x), y: Math.round(coords.y) };
     this.pushedCursor = {
-      x: Math.round(coords.x),
-      y: Math.round(coords.y),
+      x: rounded.x,
+      y: rounded.y,
       capturedAtMs: ts,
+    };
+    this.recordPointerSample({ x: rounded.x, y: rounded.y, timestampMs: ts });
+  }
+
+  /** Records a pointer hover sample into the rolling `2.5 s` dwell ring buffer (fail-closed on private/password targets). */
+  recordPointerSample(sample: PointerDwellSample): void {
+    if (!Number.isFinite(sample.x) || !Number.isFinite(sample.y)) return;
+    const ts = Number.isFinite(sample.timestampMs) ? sample.timestampMs : this.now();
+    const rawWin = sample.window ?? null;
+    if (rawWin && this.isWindowExcluded(rawWin)) return;
+    if (sample.element && isPasswordOrSecureElement(sample.element)) return;
+    if (sample.element && this.isElementExcludedByPolicy(sample.element)) return;
+
+    const safeWin = this.sanitizeWindow(rawWin);
+    const safeEl = this.sanitizeElement(sample.element ?? null, safeWin);
+    this.dwellSamples.push({
+      x: Math.round(sample.x),
+      y: Math.round(sample.y),
+      timestampMs: ts,
+      window: safeWin,
+      element: safeEl,
+    });
+    this.pruneDwellSamples(ts);
+  }
+
+  private pruneDwellSamples(nowMs: number): void {
+    const cutoff = nowMs - this.dwellWindowMs;
+    let drop = 0;
+    while (drop < this.dwellSamples.length && (this.dwellSamples[drop]?.timestampMs ?? 0) < cutoff) {
+      drop += 1;
+    }
+    if (drop > 0) {
+      this.dwellSamples.splice(0, drop);
+    }
+    if (this.dwellSamples.length > MAX_DWELL_SAMPLES) {
+      this.dwellSamples.splice(0, this.dwellSamples.length - MAX_DWELL_SAMPLES);
+    }
+  }
+
+  /**
+   * Returns distinct pointer-dwell targets hovered within the rolling `2.5 s` window
+   * (oldest-to-newest), enabling zero-lag *"compare these two"* deictic resolution.
+   */
+  getRecentDwellTargets(nowMs = this.now()): PointerDwellTarget[] {
+    this.pruneDwellSamples(nowMs);
+    if (this.dwellSamples.length === 0) return [];
+
+    const clusters: {
+      sumX: number;
+      sumY: number;
+      count: number;
+      firstSeenMs: number;
+      lastSeenMs: number;
+      window: SpatialWindowInfo | null;
+      element: SpatialElementInfo | null;
+    }[] = [];
+
+    for (const s of this.dwellSamples) {
+      const prev = clusters[clusters.length - 1];
+      if (prev) {
+        const cx = prev.sumX / prev.count;
+        const cy = prev.sumY / prev.count;
+        const dist = Math.hypot(s.x - cx, s.y - cy);
+        if (dist <= DWELL_CLUSTER_RADIUS_PX) {
+          prev.sumX += s.x;
+          prev.sumY += s.y;
+          prev.count += 1;
+          prev.lastSeenMs = Math.max(prev.lastSeenMs, s.timestampMs);
+          if (s.window) prev.window = s.window;
+          if (s.element) prev.element = s.element;
+          continue;
+        }
+      }
+      clusters.push({
+        sumX: s.x,
+        sumY: s.y,
+        count: 1,
+        firstSeenMs: s.timestampMs,
+        lastSeenMs: s.timestampMs,
+        window: s.window ?? null,
+        element: s.element ?? null,
+      });
+    }
+
+    const targets: PointerDwellTarget[] = [];
+    for (const c of clusters) {
+      const dwellDurationMs = Math.max(0, c.lastSeenMs - c.firstSeenMs);
+      if (dwellDurationMs < this.minDwellMs && c.count < 2) continue;
+      if (c.window && this.isWindowExcluded(c.window)) continue;
+      if (c.element && isPasswordOrSecureElement(c.element)) continue;
+      targets.push({
+        x: Math.round(c.sumX / c.count),
+        y: Math.round(c.sumY / c.count),
+        firstSeenMs: c.firstSeenMs,
+        lastSeenMs: c.lastSeenMs,
+        dwellDurationMs,
+        sampleCount: c.count,
+        window: c.window,
+        element: c.element,
+      });
+    }
+    return targets.slice(-MAX_DWELL_TARGETS);
+  }
+
+  /**
+   * Resolves a deictic multi-target comparison utterance (*"compare these two"*) directly
+   * from the `2.5 s` rolling pointer-dwell buffer in `< 1 ms` with zero subprocess forks.
+   */
+  resolveCompareTargets(utterance: string, nowMs = this.now()): CompareDeicticResolution {
+    if (!isCompareDeicticUtterance(utterance)) {
+      return { matched: false, targets: [], promptContext: "" };
+    }
+    const recent = this.getRecentDwellTargets(nowMs);
+    if (recent.length < 2) {
+      return { matched: false, targets: recent, promptContext: "" };
+    }
+    const pair = recent.slice(-2);
+    const chunks = pair.map((t) =>
+      this.formatForPrompt({
+        coordinates: { x: t.x, y: t.y },
+        x: t.x,
+        y: t.y,
+        window: t.window,
+        element: t.element,
+        platform: this.platform,
+        capturedAtMs: t.lastSeenMs,
+        stale: false,
+        degraded: false,
+        promptContext: "",
+        summary: "",
+      }),
+    );
+    const promptContext = chunks.filter(Boolean).join("\n");
+    return {
+      matched: promptContext.length > 0,
+      targets: pair,
+      promptContext,
     };
   }
 
-  /** Clears cached IPC cursor coordinates from volatile RAM (e.g. on Hands-Off or lock). */
+  /** Clears cached IPC cursor coordinates, live native snapshot, and rolling dwell buffer from volatile RAM. */
   clearCursorPosition(): void {
     this.pushedCursor = null;
+    this.liveNativeSnapshot = null;
+    this.dwellSamples.length = 0;
+  }
+
+  private getFreshNativeSnapshot(): NonNullable<SpatialContextBinder["liveNativeSnapshot"]> | null {
+    if (!this.liveNativeSnapshot) return null;
+    if (this.now() - this.liveNativeSnapshot.capturedAtMs > this.maxAgeMs) {
+      this.liveNativeSnapshot = null;
+      return null;
+    }
+    return this.liveNativeSnapshot;
+  }
+
+  private hitTestSnapshotElements(
+    x: number,
+    y: number,
+    elements: readonly SpatialElementInfo[],
+  ): SpatialElementInfo | null {
+    let best: SpatialElementInfo | null = null;
+    let bestArea = Number.POSITIVE_INFINITY;
+    for (const el of elements) {
+      if (!el.bounds || el.bounds.width <= 0 || el.bounds.height <= 0) continue;
+      if (
+        x >= el.bounds.x &&
+        x <= el.bounds.x + el.bounds.width &&
+        y >= el.bounds.y &&
+        y <= el.bounds.y + el.bounds.height
+      ) {
+        const area = el.bounds.width * el.bounds.height;
+        if (area < bestArea) {
+          bestArea = area;
+          best = el;
+        }
+      }
+    }
+    return best;
   }
 
   /** Attaches or updates the unified `ExclusionPolicy` evaluated before element/OCR probes. */
@@ -598,7 +902,22 @@ export class SpatialContextBinder {
       }
       this.pushedCursor = null;
     }
+    const snap = this.getFreshNativeSnapshot();
+    if (snap?.cursor) {
+      return { x: snap.cursor.x, y: snap.cursor.y };
+    }
+    if (this.adapter?.nativeSubstrate) {
+      try {
+        const nativeCw = await this.adapter.nativeSubstrate.queryCursorAndWindow();
+        if (nativeCw?.cursor.available && Number.isFinite(nativeCw.cursor.x) && Number.isFinite(nativeCw.cursor.y)) {
+          return { x: Math.round(nativeCw.cursor.x), y: Math.round(nativeCw.cursor.y) };
+        }
+      } catch {
+        // fall through
+      }
+    }
     if (this.platform !== "linux") return null;
+    if (!this.allowLegacyPythonProbe) return null;
     const backend = detectLinuxWindowBackend(this.env);
     if (backend === "hyprland") {
       try {
@@ -636,6 +955,25 @@ export class SpatialContextBinder {
   private async probeWindow(x: number, y: number): Promise<SpatialWindowInfo | null> {
     if (this.getWindowAtFn) {
       return await this.getWindowAtFn(x, y);
+    }
+    const snap = this.getFreshNativeSnapshot();
+    if (snap?.window) {
+      return snap.window;
+    }
+    if (this.adapter?.nativeSubstrate) {
+      try {
+        const nativeCw = await this.adapter.nativeSubstrate.queryCursorAndWindow();
+        if (nativeCw?.window) {
+          return {
+            id: nativeCw.window.id ?? `${nativeCw.window.pid ?? 0}`,
+            app: nativeCw.window.app,
+            title: nativeCw.window.title,
+            ...(nativeCw.window.pid !== undefined ? { pid: nativeCw.window.pid } : {}),
+          };
+        }
+      } catch {
+        // fall through
+      }
     }
     if (this.adapter) {
       const hit = await this.adapter.windowManager.windowAt(x, y).catch(() => null);
@@ -699,37 +1037,69 @@ export class SpatialContextBinder {
         return { element: null, degraded: true };
       }
     }
-    if (this.platform === "linux") {
+    // 1. Hot-path persistent live native AT-SPI2 / UIA / AX snapshot (< 1 ms, 0 Python forks!)
+    const snap = this.getFreshNativeSnapshot();
+    if (snap) {
+      const hit = this.hitTestSnapshotElements(x, y, snap.elements) ?? snap.focusedElement;
+      if (hit) {
+        return { element: hit, degraded: false };
+      }
+    }
+    // 2. Persistent native substrate query (< 20 ms, 0 Python forks!)
+    if (this.adapter?.nativeSubstrate) {
       try {
-        const args = [
-          "-I",
-          "-c",
-          ATSPI_POINT_SCRIPT,
-          String(Math.round(x)),
-          String(Math.round(y)),
-          win?.pid !== undefined ? String(win.pid) : "",
-          win?.app ?? "",
-          win?.title ?? "",
-        ];
-        const out = await this.runner("python3", args, this.timeoutMs);
-        const parsed = JSON.parse(out.trim()) as Record<string, unknown> | null;
-        if (parsed && typeof parsed === "object") {
+        const nativeCw = await this.adapter.nativeSubstrate.queryCursorAndWindow();
+        if (nativeCw?.focusedElement) {
+          const isSecure =
+            nativeCw.focusedElement.redacted === true ||
+            isPasswordOrSecureElement({ role: nativeCw.focusedElement.role });
           return {
             element: {
-              role: typeof parsed["role"] === "string" ? parsed["role"] : "unknown",
-              ...(typeof parsed["subrole"] === "string" ? { subrole: parsed["subrole"] } : {}),
-              ...(parsed["password"] === true ? { password: true } : {}),
-              name: typeof parsed["name"] === "string" ? parsed["name"] : "",
-              ...(typeof parsed["value"] === "string" ? { value: parsed["value"] } : {}),
-              ...(normalizeBounds(parsed["bounds"])
-                ? { bounds: normalizeBounds(parsed["bounds"]) }
-                : {}),
+              role: nativeCw.focusedElement.role,
+              name: isSecure ? "" : (nativeCw.focusedElement.name ?? ""),
+              ...(isSecure ? { password: true } : {}),
             },
             degraded: false,
           };
         }
       } catch {
-        // fall through to adapter controls or degraded fallback
+        // fall through to native accessibilityTree controls
+      }
+    }
+    if (this.platform === "linux") {
+      // Only run legacy Python AT-SPI subprocess if explicitly opted-in or custom test runner injected.
+      if (this.allowLegacyPythonProbe) {
+        try {
+          const args = [
+            "-I",
+            "-c",
+            ATSPI_POINT_SCRIPT,
+            String(Math.round(x)),
+            String(Math.round(y)),
+            win?.pid !== undefined ? String(win.pid) : "",
+            win?.app ?? "",
+            win?.title ?? "",
+          ];
+          const out = await this.runner("python3", args, this.timeoutMs);
+          const parsed = JSON.parse(out.trim()) as Record<string, unknown> | null;
+          if (parsed && typeof parsed === "object") {
+            return {
+              element: {
+                role: typeof parsed["role"] === "string" ? parsed["role"] : "unknown",
+                ...(typeof parsed["subrole"] === "string" ? { subrole: parsed["subrole"] } : {}),
+                ...(parsed["password"] === true ? { password: true } : {}),
+                name: typeof parsed["name"] === "string" ? parsed["name"] : "",
+                ...(typeof parsed["value"] === "string" ? { value: parsed["value"] } : {}),
+                ...(normalizeBounds(parsed["bounds"])
+                  ? { bounds: normalizeBounds(parsed["bounds"]) }
+                  : {}),
+              },
+              degraded: false,
+            };
+          }
+        } catch {
+          // fall through to adapter controls or degraded fallback
+        }
       }
       if (this.adapter && win?.pid !== undefined) {
         try {

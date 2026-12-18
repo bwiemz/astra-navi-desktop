@@ -469,6 +469,7 @@ pub(crate) struct InputSessionGuard {
     has_xdotool: bool,
     pub(crate) atspi: atspi::AtspiSession,
     pub(crate) hid: hid::NativeHidSession,
+    pub(crate) shm: substrate::ShmemRuntime,
 }
 
 impl InputSessionGuard {
@@ -478,7 +479,252 @@ impl InputSessionGuard {
             has_xdotool,
             atspi: atspi::AtspiSession::new(),
             hid: hid::NativeHidSession::new(),
+            shm: substrate::ShmemRuntime::new(),
         }
+    }
+
+    pub(crate) fn trigger_physical_takeover(&mut self, tier: u32) -> [u8; substrate::SHMEM_CONTROL_PLANE_BYTES] {
+        let _ = self.shm.control().trigger_physical_takeover(tier);
+        self.release_all();
+        self.shm.control().to_bytes()
+    }
+
+    pub(crate) fn shm_status_json(&self) -> String {
+        self.shm.status_json()
+    }
+
+    pub(crate) fn wayland_takeover_status_json(&mut self, evdev_opt_in: bool) -> String {
+        let probe = self.shm.set_evdev_opt_in(evdev_opt_in);
+        let active_tier = if evdev_opt_in && probe.readable {
+            "evdev_fastpath"
+        } else {
+            "cursor_divergence_global_shortcuts"
+        };
+        format!(
+            "{{\"activeTier\":{},\"waylandDefaultTier\":\"cursor_divergence_global_shortcuts\",\"evdevOptIn\":{},\"evdevReadable\":{},\"evdevDeviceCount\":{},\"controlEpoch\":{}}}",
+            json_escape(active_tier),
+            evdev_opt_in && probe.readable,
+            probe.readable,
+            probe.device_count,
+            self.shm.control().control_epoch()
+        )
+    }
+
+    pub(crate) fn handle_portal_capture_rpc(
+        &mut self,
+        presented_token: Option<&str>,
+        next_token: Option<&str>,
+        fps: u32,
+    ) -> Result<String, String> {
+        if (self.shm.control().safety_flags() & substrate::SAFETY_ANTICHEAT_HID_LOCKED) != 0 {
+            return Err("Refused zero-copy portal capture while SHM ANTICHEAT_HID_LOCKED is set.".to_string());
+        }
+        if let Some(next) = next_token {
+            self.shm.portal.rotate_restore_token(presented_token, next)?;
+        }
+        self.shm.portal.capture_fps = fps.clamp(1, substrate::MAX_CAPTURE_FPS);
+        Ok(format!(
+            "{{\"sessionHandle\":{},\"combinedInterfaces\":[\"org.freedesktop.portal.ScreenCast\",\"org.freedesktop.portal.RemoteDesktop\"],\"spaDataDmaBuf\":{},\"spaDataMemFd\":{},\"spaMetaVideoDamage\":{},\"captureFps\":{},\"restoreTokenRotations\":{},\"hasRestoreToken\":{}}}",
+            json_escape(&self.shm.portal.session_handle),
+            substrate::SPA_DATA_DMA_BUF,
+            substrate::SPA_DATA_MEM_FD,
+            substrate::SPA_META_VIDEO_DAMAGE,
+            self.shm.portal.capture_fps,
+            self.shm.portal.rotation_count,
+            self.shm.portal.active_restore_token.is_some()
+        ))
+    }
+
+    pub(crate) fn handle_shm_control_rpc(
+        &mut self,
+        action: &str,
+        params: Option<&HashMap<String, JsonVal>>,
+    ) -> Result<String, String> {
+        match action {
+            "takeover" => {
+                let tier = params
+                    .and_then(|p| p.get("tier"))
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(substrate::TAKEOVER_TIER_WAYLAND_CURSOR_DIVERGENCE as i64)
+                    .clamp(1, 5) as u32;
+                let _ = self.trigger_physical_takeover(tier);
+                Ok(self.shm.status_json())
+            }
+            "anticheat_lock" => {
+                let _ = self.shm.control().trigger_anticheat_lock();
+                self.release_all();
+                Ok(self.shm.status_json())
+            }
+            "anticheat_unlock" => {
+                let _ = self.shm.control().release_anticheat_lock();
+                Ok(self.shm.status_json())
+            }
+            "modal_pause" => {
+                let _ = self.shm.control().trigger_modal_pause();
+                self.release_all();
+                Ok(self.shm.status_json())
+            }
+            "modal_clear" => {
+                let _ = self.shm.control().clear_modal_pause();
+                Ok(self.shm.status_json())
+            }
+            "voice_pause" => {
+                let game_reflex = matches!(
+                    params.and_then(|p| p.get("gameReflex")),
+                    Some(JsonVal::Bool(true))
+                );
+                let explicit_stop = matches!(
+                    params.and_then(|p| p.get("explicitStop")),
+                    Some(JsonVal::Bool(true))
+                );
+                let (paused, _) = self
+                    .shm
+                    .control()
+                    .trigger_voice_barge_in(game_reflex, explicit_stop);
+                if paused {
+                    self.release_all();
+                }
+                Ok(self.shm.status_json())
+            }
+            "lease_start" => {
+                let state = params
+                    .and_then(|p| p.get("leaseState"))
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(substrate::LEASE_ACTIVE_DESKTOP as i64)
+                    .clamp(0, 5) as u32;
+                let pid = params
+                    .and_then(|p| p.get("targetPid"))
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0)
+                    .max(0) as u32;
+                let fps = params
+                    .and_then(|p| p.get("captureFps"))
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(60)
+                    .clamp(0, substrate::MAX_CAPTURE_FPS as i64) as u32;
+                let _ = self.shm.control().set_lease(state, pid, fps)?;
+                Ok(self.shm.status_json())
+            }
+            "lease_stop" => {
+                let _ = self.shm.control().set_lease(substrate::LEASE_NONE, 0, 0)?;
+                self.release_all();
+                Ok(self.shm.status_json())
+            }
+            "roi_hash" => {
+                let parsed = if let Some(raw_text) = params.and_then(|p| p.get("roiSample")).and_then(|v| v.as_str()) {
+                    substrate::compute_roi_hash64(raw_text.as_bytes())
+                } else {
+                    let hash_str = params
+                        .and_then(|p| p.get("roiHash"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("0");
+                    hash_str
+                        .parse::<u64>()
+                        .map_err(|_| "Invalid uint64 roiHash.".to_string())?
+                };
+                self.shm
+                    .control()
+                    .last_roi_hash
+                    .store(parsed, std::sync::atomic::Ordering::SeqCst);
+                Ok(self.shm.status_json())
+            }
+            "cursor_observe" => {
+                let ox = params
+                    .and_then(|p| p.get("x"))
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0);
+                let oy = params
+                    .and_then(|p| p.get("y"))
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0);
+                if self.shm.check_cursor_divergence_takeover(ox, oy) {
+                    self.release_all();
+                }
+                Ok(self.shm.status_json())
+            }
+            "evdev_event" => {
+                let ev_type = params
+                    .and_then(|p| p.get("evType"))
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0)
+                    .clamp(0, u16::MAX as i64) as u16;
+                let code = params
+                    .and_then(|p| p.get("code"))
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0)
+                    .clamp(0, u16::MAX as i64) as u16;
+                let value = params
+                    .and_then(|p| p.get("value"))
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0)
+                    .clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+                let ev = hid::InputEvent {
+                    time: hid::Timeval::default(),
+                    ev_type,
+                    code,
+                    value,
+                };
+                if self.shm.process_evdev_event(&ev) {
+                    self.release_all();
+                }
+                Ok(self.shm.status_json())
+            }
+            other => Err(format!("Unsupported shm_control action \"{other}\".")),
+        }
+    }
+
+    pub(crate) fn dispatch_binary_action_slot(
+        &mut self,
+        raw: &[u8],
+    ) -> Result<[u8; substrate::ACTION_SLOT_BYTES], String> {
+        let mut slot = substrate::DecodedActionSlot::from_bytes(raw)?;
+        let rehearse = (slot.flags & substrate::CMD_FLAG_REHEARSE) != 0
+            || env::var_os("AI_CHAN_NO_VIRTUAL_INPUT").is_some();
+
+        if let Err(abort_status) = self.shm.control().pre_commit_validate(&slot) {
+            slot.status = abort_status;
+            slot.completed_ns = substrate::monotonic_raw_ns();
+            return Ok(slot.to_bytes());
+        }
+
+        if !rehearse {
+            match slot.opcode {
+                substrate::OP_POINTER_MOVE | substrate::OP_POINTER_CLICK => {
+                    let x_norm = (slot.x_norm_fp as f64) / (substrate::ACTION_COORD_FP_SCALE as f64);
+                    let y_norm = (slot.y_norm_fp as f64) / (substrate::ACTION_COORD_FP_SCALE as f64);
+                    let button = match slot.button_or_keycode {
+                        2 => "right",
+                        3 => "middle",
+                        _ => "left",
+                    };
+                    let clicks = if slot.opcode == substrate::OP_POINTER_CLICK {
+                        slot.aux.clamp(1, 3) as i64
+                    } else {
+                        0
+                    };
+                    self.shm
+                        .divergence
+                        .record_injected_cursor(x_norm * 1920.0, y_norm * 1080.0);
+                    let _ = self.hid.pointer(x_norm, y_norm, 1920.0, 1080.0, button, clicks);
+                    self.mark_injected();
+                }
+                substrate::OP_SCROLL => {
+                    let _ = self.hid.scroll(slot.aux as i64);
+                    self.mark_injected();
+                }
+                substrate::OP_RELEASE_ALL => {
+                    self.release_all();
+                }
+                _ => {
+                    // Key opcodes committed after epoch & safety validation
+                    self.mark_injected();
+                }
+            }
+        }
+
+        slot.status = substrate::CMD_STATUS_COMMITTED;
+        slot.completed_ns = substrate::monotonic_raw_ns();
+        Ok(slot.to_bytes())
     }
 
     fn mark_injected(&mut self) {
@@ -729,6 +975,12 @@ pub(crate) fn handle_request(req: &HashMap<String, JsonVal>, guard: &mut InputSe
                 .unwrap_or(1080)
                 .clamp(1, 16_384) as f64;
 
+            if let Err(reason) = guard.shm.allows_hid() {
+                return format!(
+                    "{{\"id\":{id_str},\"ok\":false,\"switchOn\":false,\"error\":{}}}",
+                    json_escape(reason)
+                );
+            }
             if rehearse || env::var_os("AI_CHAN_NO_VIRTUAL_INPUT").is_some() {
                 return format!(
                     "{{\"id\":{id_str},\"ok\":true,\"switchOn\":false,\"rehearsed\":true,\"x\":{x},\"y\":{y},\"hidBackend\":{}}}",
@@ -786,6 +1038,12 @@ pub(crate) fn handle_request(req: &HashMap<String, JsonVal>, guard: &mut InputSe
             )
         }
         "scroll" => {
+            if let Err(reason) = guard.shm.allows_hid() {
+                return format!(
+                    "{{\"id\":{id_str},\"ok\":false,\"switchOn\":false,\"error\":{}}}",
+                    json_escape(reason)
+                );
+            }
             let notches = req.get("notches").and_then(|v| v.as_i64()).unwrap_or(0);
             if rehearse || env::var_os("AI_CHAN_NO_VIRTUAL_INPUT").is_some() {
                 return format!("{{\"id\":{id_str},\"ok\":true,\"switchOn\":false}}");
@@ -818,6 +1076,12 @@ pub(crate) fn handle_request(req: &HashMap<String, JsonVal>, guard: &mut InputSe
             format!("{{\"id\":{id_str},\"ok\":true,\"switchOn\":false}}")
         }
         "key" => {
+            if let Err(reason) = guard.shm.allows_hid() {
+                return format!(
+                    "{{\"id\":{id_str},\"ok\":false,\"switchOn\":false,\"error\":{}}}",
+                    json_escape(reason)
+                );
+            }
             let raw_keys = match req.get("keys").and_then(|v| v.as_arr()) {
                 Some(arr) => arr,
                 None => {
@@ -896,6 +1160,20 @@ pub(crate) fn handle_request(req: &HashMap<String, JsonVal>, guard: &mut InputSe
             json_escape(WATCH_PATH),
             json_escape(WATCH_INTERFACE)
         ),
+        "shm_status" => format!(
+            "{{\"id\":{id_str},\"ok\":true,\"switchOn\":false,\"shm\":{}}}",
+            guard.shm_status_json()
+        ),
+        "shm_control" => {
+            let action = req.get("action").and_then(|v| v.as_str()).unwrap_or("");
+            match guard.handle_shm_control_rpc(action, Some(req)) {
+                Ok(body) => format!("{{\"id\":{id_str},\"ok\":true,\"switchOn\":false,\"shm\":{body}}}"),
+                Err(err) => format!(
+                    "{{\"id\":{id_str},\"ok\":false,\"switchOn\":false,\"error\":{}}}",
+                    json_escape(&err)
+                ),
+            }
+        }
         "unwatch" | "rest" => {
             guard.release_all();
             format!("{{\"id\":{id_str},\"ok\":true,\"switchOn\":false}}")

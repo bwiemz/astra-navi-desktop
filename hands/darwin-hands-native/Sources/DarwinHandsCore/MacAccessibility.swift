@@ -1029,6 +1029,8 @@ public enum MacAccessibility {
         ) else {
             throw MacAccessibilityError.actionFailed("Failed to create CGEvent mouseMoved.")
         }
+        try MacZeroCopySubstrate.shared.assertHidAllowed()
+        moveEv.setIntegerValueField(.eventSourceUserData, value: MacZeroCopySubstrate.astraMagicTag)
         moveEv.post(tap: .cghidEventTap)
 
         if let btn = button, !btn.isEmpty, clampedClicks > 0 {
@@ -1063,8 +1065,11 @@ public enum MacAccessibility {
                 ) else {
                     throw MacAccessibilityError.actionFailed("Failed to create CGEvent mouse click.")
                 }
+                try MacZeroCopySubstrate.shared.assertHidAllowed()
                 downEv.setIntegerValueField(.mouseEventClickState, value: Int64(clickIdx))
+                downEv.setIntegerValueField(.eventSourceUserData, value: MacZeroCopySubstrate.astraMagicTag)
                 upEv.setIntegerValueField(.mouseEventClickState, value: Int64(clickIdx))
+                upEv.setIntegerValueField(.eventSourceUserData, value: MacZeroCopySubstrate.astraMagicTag)
                 downEv.post(tap: .cghidEventTap)
                 upEv.post(tap: .cghidEventTap)
             }
@@ -1122,8 +1127,11 @@ public enum MacAccessibility {
                     keyUp.keyboardSetUnicodeString(stringLength: buf.count, unicodeString: buf.baseAddress)
                 }
             }
+            try MacZeroCopySubstrate.shared.assertHidAllowed()
             keyDown.flags = flags
             keyUp.flags = flags
+            keyDown.setIntegerValueField(.eventSourceUserData, value: MacZeroCopySubstrate.astraMagicTag)
+            keyUp.setIntegerValueField(.eventSourceUserData, value: MacZeroCopySubstrate.astraMagicTag)
             keyDown.post(tap: .cghidEventTap)
             keyUp.post(tap: .cghidEventTap)
         }
@@ -1152,6 +1160,8 @@ public enum MacAccessibility {
         ) else {
             throw MacAccessibilityError.actionFailed("Failed to create CGEvent scroll wheel event.")
         }
+        try MacZeroCopySubstrate.shared.assertHidAllowed()
+        ev.setIntegerValueField(.eventSourceUserData, value: MacZeroCopySubstrate.astraMagicTag)
         ev.post(tap: .cghidEventTap)
         return MacInputResult(ok: true, rehearsed: false)
         #else
