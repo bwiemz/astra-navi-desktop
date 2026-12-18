@@ -50,6 +50,7 @@ export interface VisionVpiController {
   clearVisionTaint(): Promise<VisionVpiActionResult>;
   onGameModeChanged(active: boolean, gameName?: string): Promise<VisionVpiActionResult>;
   pushOsEventTrigger(trigger: DeltaVisionOsTrigger): boolean;
+  releaseLockedCaches(): void;
   runSelfTest(): Promise<VisionVpiActionResult>;
   dispose(): Promise<void>;
   buildRpcHandlers(): Record<string, DaemonRpcHandler>;
@@ -292,6 +293,7 @@ export function createVisionVpiHandlers(deps: VisionVpiHandlerDeps): VisionVpiCo
     clearVisionTaint,
     onGameModeChanged,
     pushOsEventTrigger: (trigger) => engine.pushOsEventTrigger(trigger),
+    releaseLockedCaches: () => engine.releaseLockedCaches(),
     runSelfTest,
     dispose: () => engine.dispose(),
     buildRpcHandlers,

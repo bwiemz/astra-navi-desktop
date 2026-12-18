@@ -992,10 +992,21 @@ export class DeltaVisionEngine {
     };
   }
 
+  /**
+   * Releases sensitive screen summaries, quarantined OCR/log entries, and transient frame buffers
+   * from RAM when the encrypted vault locks so zero visual excerpts linger in memory while locked.
+   */
+  releaseLockedCaches(): void {
+    this.clearTransientFrameBuffers();
+    this.rollingSummaries.length = 0;
+    this.ledger.clear();
+    this.visionTaintSource = null;
+    this.activeGameName = null;
+  }
+
   async dispose(): Promise<void> {
     this.watchingArmed = false;
     this.paused = false;
-    this.clearTransientFrameBuffers();
-    this.rollingSummaries.length = 0;
+    this.releaseLockedCaches();
   }
 }

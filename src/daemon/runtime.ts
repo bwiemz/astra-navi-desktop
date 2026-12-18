@@ -781,6 +781,7 @@ export class AstraDaemon {
       this.theseTwo.onLock(); // both marks and a pending copy go (sleep reaches here as a lock)
       this.v5Handlers.memoryV7.releaseLockedCaches();
       this.v5Handlers.subWorkerCow.abortAll("vault-locked");
+      this.v5Handlers.visionVpi.releaseLockedCaches();
       void this.v5Handlers.visionVpi.pause("vault-locked").catch(() => undefined);
       this.emitClearedGaze(false, true);
       this.missions?.handleVaultLock();
