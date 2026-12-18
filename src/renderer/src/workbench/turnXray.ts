@@ -1,7 +1,101 @@
-import type { StudioToolsBridge, TurnXrayItem, TurnXraySnapshot } from "../../../shared/studioTools.ts";
+import type {
+  StudioToolsBridge,
+  TurnInferenceTelemetry,
+  TurnXrayItem,
+  TurnXraySnapshot,
+  TurnXrayTtcKvSummary,
+} from "../../../shared/studioTools.ts";
 import { el } from "./dom.ts";
 
-/** Renders the Turn X-Ray waterfall, token meter, and conflict resolver panel. */
+function formatPct(ratio: number | null | undefined): string {
+  if (typeof ratio !== "number" || !Number.isFinite(ratio)) return "—";
+  return `${(ratio * 100).toFixed(1)}%`;
+}
+
+function formatMs(ms: number | null | undefined): string {
+  if (typeof ms !== "number" || !Number.isFinite(ms)) return "—";
+  return `${Math.round(ms)}ms`;
+}
+
+function tierBadgeClass(tier: TurnInferenceTelemetry["ttcTier"]): string {
+  if (tier === "no_think") return "badge ok";
+  if (tier === "short_think") return "badge";
+  return "badge warn";
+}
+
+function renderTtcKvSummaryCard(
+  host: HTMLElement,
+  summary: TurnXrayTtcKvSummary | undefined,
+  handlers: {
+    studio: StudioToolsBridge;
+    setStatus(msg: string): void;
+    refresh(): Promise<void>;
+  },
+): void {
+  const card = el("div", "card stack");
+  card.id = "xray-ttc-kv-summary";
+
+  const head = el("div", "row-between");
+  head.append(el("h2", undefined, "Adaptive TTC, Immutable KV Prefix & Speculative Telemetry"));
+
+  const refreshBtn = el("button", "btn-primary", "Refresh TTC/KV Telemetry");
+  refreshBtn.id = "xray-refresh-ttc-kv";
+  refreshBtn.type = "button";
+  refreshBtn.addEventListener("click", async () => {
+    try {
+      const snap = await handlers.studio.getTtcKvTelemetry();
+      const reuse = formatPct(snap.summary.meanKvReuseRatio);
+      handlers.setStatus(
+        `TTC/KV refreshed: ${snap.summary.totalTurnsWithTelemetry} turn(s), mean KV reuse ${reuse}, spec=${snap.summary.activeSpecType}.`,
+      );
+      await handlers.refresh();
+    } catch (error) {
+      handlers.setStatus(error instanceof Error ? error.message : String(error));
+    }
+  });
+  head.append(refreshBtn);
+  card.append(head);
+
+  if (!summary || summary.totalTurnsWithTelemetry === 0) {
+    card.append(
+      el(
+        "div",
+        "muted",
+        "No live TTC/KV inference telemetry recorded yet. Send a chat or voice turn to populate slot-0 KV reuse, TTC tier, and speculative metrics.",
+      ),
+    );
+    host.append(card);
+    return;
+  }
+
+  const tierLine = el("div", "mono");
+  tierLine.id = "xray-summary-tiers";
+  tierLine.textContent =
+    `TTC Tiers (${summary.totalTurnsWithTelemetry} turns): ` +
+    `no_think=${summary.tierCounts.no_think} · ` +
+    `short_think=${summary.tierCounts.short_think} · ` +
+    `deep_verify=${summary.tierCounts.deep_verify}`;
+
+  const kvLine = el("div", "mono");
+  kvLine.id = "xray-summary-kv";
+  kvLine.textContent =
+    `KV Prefix Reuse: ${formatPct(summary.meanKvReuseRatio)} ` +
+    `(cache_n=${summary.totalCacheTokens}, prompt_n=${summary.totalPromptTokens}) · ` +
+    `slot-0 flushes=${summary.slot0FlushCount}`;
+
+  const perfLine = el("div", "mono");
+  perfLine.id = "xray-summary-perf";
+  perfLine.textContent =
+    `Median TTFT: ${formatMs(summary.medianTtftMs)} ` +
+    `(voice median: ${formatMs(summary.voiceMedianTtftMs)}) · ` +
+    `Speculative: ${summary.activeSpecType} ` +
+    `(accept=${formatPct(summary.meanSpecAcceptanceRate)}, auto-disabled=${summary.specAutoDisabledCount})`;
+
+  card.append(tierLine, kvLine, perfLine);
+  host.append(card);
+}
+
+/** Renders the Turn X-Ray waterfall, TTC/KV/Speculative telemetry, token meter, and conflict resolver panel. */
 export function renderWorkbenchXrayPanel(
   container: HTMLElement,
   xray: TurnXraySnapshot,
@@ -19,6 +113,8 @@ export function renderWorkbenchXrayPanel(
   listCard.append(el("h2", undefined, `Recent Turns (${xray.turns.length})`));
   const detailHost = el("div", "stack");
 
+  renderTtcKvSummaryCard(detailHost, xray.ttcKvSummary, handlers);
+
   if (xray.turns.length === 0) {
     listCard.append(el("p", "muted", "No non-withheld turns recorded yet."));
   } else {
@@ -33,7 +129,17 @@ export function renderWorkbenchXrayPanel(
         el("strong", undefined, `${t.at.slice(11, 19)} · ${t.kind}`),
         el("span", "badge", `${t.wholeMs}ms · ${t.calls.length} calls`),
       );
-      btn.append(line1, el("div", "mono", t.said.slice(0, 68) || "(empty)"));
+      btn.append(line1);
+      if (t.inferenceTelemetry) {
+        const tel = t.inferenceTelemetry;
+        const metaRow = el("div", "row-between mono");
+        metaRow.append(
+          el("span", tierBadgeClass(tel.ttcTier), `${tel.ttcTier} · slot ${tel.slotId}`),
+          el("span", "badge", `KV ${formatPct(tel.kvReuseRatio)} · TTFT ${formatMs(tel.ttftMs)}`),
+        );
+        btn.append(metaRow);
+      }
+      btn.append(el("div", "mono", t.said.slice(0, 68) || "(empty)"));
       btn.addEventListener("click", () => {
         state.selectedTurnId = t.id;
         renderWorkbenchXrayPanel(container, xray, state, handlers);
@@ -104,6 +210,68 @@ function renderTurnDetailCard(host: HTMLElement, turn: TurnXrayItem): void {
     el("div", "mono", `Prompt: ${turn.said}`),
     el("div", "mono", `Reply: ${turn.replyPreview || "(empty)"}`),
   );
+
+  if (turn.inferenceTelemetry) {
+    const tel = turn.inferenceTelemetry;
+    const ttcSection = el("div", "stack");
+    ttcSection.id = "xray-turn-ttc-kv-detail";
+
+    const badgeRow = el("div", "row-between");
+    const tierBadge = el("span", tierBadgeClass(tel.ttcTier), `TTC: ${tel.ttcTier}`);
+    tierBadge.id = "xray-turn-ttc-tier";
+    const slotBadge = el(
+      "span",
+      tel.slot0Flushed ? "badge warn" : "badge ok",
+      `Slot ${tel.slotId}${tel.slot0Flushed ? " (flushed)" : " (warm)"}`,
+    );
+    slotBadge.id = "xray-turn-slot-id";
+    badgeRow.append(tierBadge, slotBadge);
+
+    const kvReuseEl = el("div", "mono");
+    kvReuseEl.id = "xray-turn-kv-reuse";
+    kvReuseEl.textContent =
+      `KV Reuse: ${formatPct(tel.kvReuseRatio)} ` +
+      `(timings.cache_n=${tel.cacheN ?? "—"}, prompt_n=${tel.promptN ?? "—"}) · ` +
+      `TTFT: ${formatMs(tel.ttftMs)} · ` +
+      `Decode: ${tel.predictedPerSecond !== null ? `${tel.predictedPerSecond.toFixed(1)} tok/s` : "—"} · ` +
+      `Thought tokens: ${tel.thoughtTokens}`;
+
+    const specEl = el("div", "mono");
+    specEl.id = "xray-turn-spec-status";
+    specEl.textContent =
+      `Speculative: ${tel.specType} ` +
+      `(acceptance: ${formatPct(tel.specAcceptanceRate)}${tel.specAutoDisabled ? ", auto-fallback DISABLED" : ""})` +
+      (tel.verifierRan
+        ? ` · Slot-${tel.verifierSlotId ?? 1} Verifier: ${tel.verifierPassed ? "PASS" : "FLAGGED"}`
+        : "");
+
+    const kvBar = el("div", "budget-meter");
+    const kvFill = el("div", "budget-fill");
+    const clampedReuse =
+      typeof tel.kvReuseRatio === "number" && Number.isFinite(tel.kvReuseRatio)
+        ? Math.max(0, Math.min(1, tel.kvReuseRatio))
+        : 0;
+    kvFill.style.width = `${Math.round(clampedReuse * 100)}%`;
+    kvBar.append(kvFill);
+
+    ttcSection.append(
+      el("strong", undefined, "TTC Router, KV Cache & Speculative Telemetry"),
+      badgeRow,
+      kvBar,
+      kvReuseEl,
+      specEl,
+    );
+    if (tel.ttcReasons && tel.ttcReasons.length > 0) {
+      ttcSection.append(
+        el(
+          "div",
+          "muted mono",
+          `Route (${tel.routingMs !== undefined ? `${tel.routingMs}ms` : "<1ms"}): ${tel.ttcReasons.join(", ")}`,
+        ),
+      );
+    }
+    card.append(ttcSection);
+  }
 
   const bar = el("div", "waterfall-bar");
   const totalPct = Math.max(1, turn.waterfall.reduce((s, x) => s + x.percent, 0));

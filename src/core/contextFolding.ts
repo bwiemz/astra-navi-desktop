@@ -1431,8 +1431,8 @@ const CORE_ORDER_INDEX = new Map<string, number>(
 
 /** Sub-day per-step/per-turn volatile lines (always relocated out of `messages[0]`). */
 const SUB_DAY_VOLATILE_LINE_PATTERNS: readonly RegExp[] = [
-  /^\s*(?:Current (?:time|date|timestamp)|Timestamp|Now|Clock)\s*:\s*.*$/i,
-  /^\s*\[(?:clock|now|timestamp|turn_state|runtime_state|ephemeral)\b[^\]]*\].*$/i,
+  /^\s*(?:Current (?:time|date|timestamp)|Timestamp|Now|Clock|Active window|Foreground window)\s*:\s*.*$/i,
+  /^\s*\[(?:clock|now|timestamp|turn_state|runtime_state|ephemeral|active_window|screen_state)\b[^\]]*\].*$/i,
 ];
 
 /** Daily date/day-counter lines (constant all day; kept in `messages[0]` on Turn 1 unless midnight rollover or opt-in). */
@@ -1648,6 +1648,8 @@ export class SessionKvPrefixStabilizer<TTool extends KvToolSpecLike = KvToolSpec
   private frozenBaseSystemPrompt: string | null = null;
   private frozenNonDailySystemBody: string | null = null;
   private frozenDailySignature: string | null = null;
+  private frozenMemoriesBlock: string | null = null;
+  private frozenSystemWithoutMemories: string | null = null;
   private lastPinnedTail: string | null = null;
   private lastPrefixFingerprint: string | null = null;
   private lastPromptSerialization: string | null = null;
@@ -1667,6 +1669,8 @@ export class SessionKvPrefixStabilizer<TTool extends KvToolSpecLike = KvToolSpec
     this.frozenBaseSystemPrompt = null;
     this.frozenNonDailySystemBody = null;
     this.frozenDailySignature = null;
+    this.frozenMemoriesBlock = null;
+    this.frozenSystemWithoutMemories = null;
     this.lastPinnedTail = null;
     this.lastPrefixFingerprint = null;
     this.lastPromptSerialization = null;
@@ -1772,6 +1776,15 @@ export class SessionKvPrefixStabilizer<TTool extends KvToolSpecLike = KvToolSpec
       const currentDailySig = currentDailyLines.join("\n");
       const relocatedLines: string[] = [...subDaySplit.relocatedLines];
 
+      // Extract `<memories>...</memories>` so mid-session memory writes relocate onto the active
+      // user turn tail rather than mutating Turn 1's frozen `messages[0]` KV prefix!
+      const memMatch = /<memories>[\s\S]*?<\/memories>/i.exec(dailySplit.staticPrefix);
+      const currentMemBlock = memMatch ? memMatch[0] : null;
+      const currentWithoutMem =
+        currentMemBlock !== null
+          ? dailySplit.staticPrefix.replace(currentMemBlock, "<memories>__FROZEN__</memories>")
+          : dailySplit.staticPrefix;
+
       if (input.relocateDailyDateLines === true) {
         staticSystemContent = dailySplit.staticPrefix;
         relocatedLines.push(...currentDailyLines);
@@ -1780,17 +1793,27 @@ export class SessionKvPrefixStabilizer<TTool extends KvToolSpecLike = KvToolSpec
         this.frozenBaseSystemPrompt = subDaySplit.staticPrefix;
         this.frozenNonDailySystemBody = dailySplit.staticPrefix;
         this.frozenDailySignature = currentDailySig;
+        this.frozenMemoriesBlock = currentMemBlock;
+        this.frozenSystemWithoutMemories = currentWithoutMem;
         staticSystemContent = subDaySplit.staticPrefix;
         firstMsg.content = subDaySplit.staticPrefix;
       } else if (
-        dailySplit.staticPrefix === this.frozenNonDailySystemBody &&
-        currentDailySig !== this.frozenDailySignature
+        this.frozenSystemWithoutMemories !== null &&
+        currentWithoutMem === this.frozenSystemWithoutMemories &&
+        (currentDailySig !== this.frozenDailySignature ||
+          currentMemBlock !== this.frozenMemoriesBlock)
       ) {
-        // Midnight date rollover mid-session: keep Turn 1's exact frozen system prefix byte-identical
-        // and relocate ONLY the updated daily line(s) onto the newest user turn!
+        // Midnight date rollover AND/OR mid-session `<memories>` update: keep Turn 1's exact
+        // frozen `messages[0]` 100% byte-identical and relocate ONLY the changed lines/memories
+        // onto the active user turn tail!
         staticSystemContent = this.frozenBaseSystemPrompt;
         firstMsg.content = this.frozenBaseSystemPrompt;
-        relocatedLines.push(...currentDailyLines);
+        if (currentDailySig !== this.frozenDailySignature) {
+          relocatedLines.push(...currentDailyLines);
+        }
+        if (currentMemBlock !== null && currentMemBlock !== this.frozenMemoriesBlock) {
+          relocatedLines.push(currentMemBlock.replace(/\s*\n\s*/g, " "));
+        }
       } else {
         staticSystemContent = subDaySplit.staticPrefix;
         firstMsg.content = subDaySplit.staticPrefix;

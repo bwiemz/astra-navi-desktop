@@ -515,6 +515,18 @@ export const USER_FACING_REGISTRY: readonly UserFacingWiringEntry[] = [
     domAnchors: ["tab-fleet", "panel-fleet"],
     notes: "Mounted v6.4 Track 2: cross-machine AAIF A2A + MCP Personal Fleet Orchestrator (signed Ed25519 Agent Cards, pre-transmit pinned-mTLS HTTPS, Mission DAG execution, local Owner + Phone/Watch CrossDeviceApprovalToken write gate, 0-orphan crash recovery) -> a2aFleetHandlers + a2aFleetIpc -> preload workbench a2aFleet -> Workbench Personal Fleet DAG tab.",
   },
+  {
+    id: "ttcKvTelemetry",
+    status: "mounted",
+    coreModule: "src/core/ttcRouter.ts",
+    daemonOrMainModule: "src/main/studioToolsIpc.ts",
+    preloadModule: "src/preload/workbench.ts",
+    preloadChannel: "studio:xray-ttc-kv-telemetry",
+    preloadSymbol: "getTtcKvTelemetry",
+    uiOrCliOrMobileSurface: "src/renderer/src/workbench/turnXray.ts",
+    domAnchors: ["tab-xray", "panel-xray"],
+    notes: "Mounted v7.0 Track 1: Adaptive TTC Difficulty Router (no_think/short_think/deep_verify), byte-identical immutable KV prefix (timings.cache_n reuse), Slot-0 flush guard, and unified --spec-type acceptance telemetry -> studioToolsIpc -> preload/workbench.ts getTtcKvTelemetry -> Workbench Turn X-Ray.",
+  },
 ];
 
 const PRODUCTION_ENTRYPOINTS = [

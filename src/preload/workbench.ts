@@ -19,6 +19,7 @@ import type {
   StandingOrderPreviewResult,
   StudioToolsBridge,
   TurnXraySnapshot,
+  TurnXrayTtcKvTelemetrySnapshot,
 } from "../shared/studioTools.ts";
 import type {
   LanPeerPairInput,
@@ -117,6 +118,8 @@ const studioTools: StudioToolsBridge = {
     ipcRenderer.invoke("studio:avatar-update", patch) as Promise<{ ok: boolean; message: string }>,
   getTurnXraySnapshot: (contextLimit?: number) =>
     ipcRenderer.invoke("studio:xray-snapshot", contextLimit) as Promise<TurnXraySnapshot>,
+  getTtcKvTelemetry: () =>
+    ipcRenderer.invoke("studio:xray-ttc-kv-telemetry") as Promise<TurnXrayTtcKvTelemetrySnapshot>,
   resolveMemoryConflict: (keepId: string, dropIds: string[]) =>
     ipcRenderer.invoke("studio:xray-resolve-conflict", keepId, dropIds) as Promise<{
       ok: boolean;

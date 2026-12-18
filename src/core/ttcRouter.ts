@@ -1,0 +1,692 @@
+import { performance } from "node:perf_hooks";
+
+/**
+ * Phase v7.0 Track 1: Adaptive Test-Time Compute (TTC) Difficulty Router,
+ * Slot-0 Thinking-Flip KV Flush Guard, Stateless Slot-1 Verifier Helpers,
+ * and Turn X-Ray TTC/KV/Speculative Telemetry Aggregation.
+ *
+ * Pure leaf module (zero imports from `brain.ts` or `llamaServerBackend.ts` -> 0 SCCs).
+ * Routing executes synchronously in < 5 ms (typically < 0.1 ms).
+ */
+
+export type TtcTier = "no_think" | "short_think" | "deep_verify";
+
+export type TtcRiskTier = "low" | "medium" | "high" | "critical";
+
+export type ThinkingSlotPolicy = "auto" | "isolate-thinking" | "shared-slot0";
+
+export interface TtcRouteInput {
+  /** Raw user or event prompt text for this turn. */
+  text: string;
+  /** True when this turn came from spoken microphone voice input. */
+  spoken?: boolean;
+  /** True for system/ship event notifications (reminders, completed jobs). */
+  event?: boolean;
+  /** True for follow-through self-correction retries. */
+  correction?: boolean;
+  /** True for bounded 1-shot empty-reply recovery retries (always forces `no_think`). */
+  emptyRetry?: boolean;
+  /** Tool names offered to the model for this turn. */
+  offeredToolNames?: readonly string[];
+  /** Count of domain tools explicitly matched beyond everyday core tools. */
+  matchedToolCount?: number;
+  /** True when the turn already carries untrusted external taint (web/file/MCP/audio/visual). */
+  tainted?: boolean;
+  /** Optional explicit risk tier inferred by permission/risk guards. */
+  riskTier?: TtcRiskTier;
+  /** True when Strict Verified Mode (conformal abstention) is active. */
+  strictVerifiedMode?: boolean;
+  /** Optional Tier-1 mean token entropy (nats) from conformalCalibration on prior step/turn. */
+  priorEntropyMean?: number | null;
+  /** Optional Tier-1 peak token entropy (nats) from conformalCalibration on prior step/turn. */
+  priorEntropyPeak?: number | null;
+  /** Optional fused `[0, 1]` uncertainty score from `conformalCalibration.ts`. */
+  priorUncertaintyScore?: number | null;
+  /** True when `StreamingEntropyReport.shouldEscalateToKle` tripped recently. */
+  hasPriorUncertaintySpike?: boolean;
+  /** Configured maximum thinking tokens from `Config.thinkingTokens` (default: 256). */
+  configuredThinkingTokens?: number;
+  /** Optional explicit tier override (used by benchmarks/tests/user policy). */
+  forceTier?: TtcTier | null;
+}
+
+export interface TtcRouteDecision {
+  tier: TtcTier;
+  enableThinking: boolean;
+  thoughtTokens: number;
+  /** Preferred `llama-server` slot ID (`0` for primary chat prefix; `1` for isolated thinking/verifier). */
+  preferredSlotId: 0 | 1;
+  /** True only for `deep_verify` turns that run a stateless verifier pass on `id_slot: 1`. */
+  runStatelessVerifier: boolean;
+  /** Number of stateless verifier/Best-of-N checks (`0` unless `deep_verify`). */
+  verifierSamples: number;
+  /** Normalized `[0, 1]` difficulty estimate. */
+  difficultyScore: number;
+  /** Measured synchronous routing time in milliseconds (strictly `< 5 ms`). */
+  routingMs: number;
+  /** Concise human-readable tags explaining the routing choice (shown in Turn X-Ray). */
+  reasons: string[];
+}
+
+export interface TurnInferenceTelemetry {
+  ttcTier: TtcTier;
+  ttcReasons?: string[];
+  routingMs?: number;
+  enableThinking: boolean;
+  thoughtTokens: number;
+  slotId: number;
+  slot0Flushed?: boolean;
+  cacheN: number | null;
+  promptN: number | null;
+  kvReuseRatio: number | null;
+  ttftMs: number | null;
+  promptMs?: number | null;
+  predictedN?: number | null;
+  predictedPerSecond: number | null;
+  specType: string;
+  specAcceptanceRate: number | null;
+  specAutoDisabled?: boolean;
+  verifierRan?: boolean;
+  verifierPassed?: boolean;
+  verifierSlotId?: number;
+  stepCount?: number;
+}
+
+export interface TurnXrayTtcKvSummary {
+  totalTurnsWithTelemetry: number;
+  tierCounts: Record<TtcTier, number>;
+  meanKvReuseRatio: number | null;
+  totalCacheTokens: number;
+  totalPromptTokens: number;
+  slot0FlushCount: number;
+  medianTtftMs: number | null;
+  voiceMedianTtftMs: number | null;
+  activeSpecType: string;
+  meanSpecAcceptanceRate: number | null;
+  specAutoDisabledCount: number;
+}
+
+export interface TurnXrayTtcKvTelemetrySnapshot {
+  generatedAt: string;
+  summary: TurnXrayTtcKvSummary;
+  recentTurns: {
+    id: string;
+    at: string;
+    spoken: boolean;
+    brain: string;
+    saidPreview: string;
+    telemetry: TurnInferenceTelemetry;
+  }[];
+}
+
+// Fast, linear-time regex classifiers (no nested quantifiers / catastrophic backtracking).
+const HIGH_STAKES_RE =
+  /\b(?:rm\s+-rf|chmod\s+(?:-r\s+)?777|chown\s+-r|mkfs|dd\s+if=|drop\s+table|truncate\s+table|format\s+drive|wipe\s+disk|disable\s+(?:firewall|selinux|defender|auth|tls|ssl)|bypass\s+(?:auth|security|permission)|export\s+(?:aws|secret|private\s+key|ssh\s+key|password)|aws_secret|id_rsa|production\s+(?:db|database|deploy|migration)|sudo\s+rm|irreversible|wire\s+transfer|delete\s+all)\b/i;
+
+const EXPLICIT_VERIFY_RE =
+  /\b(?:double[- ]?check|verify\s+carefully|audit\s+(?:this|the|my|for)|fact[- ]?check|high[- ]?stakes|make\s+sure\s+(?:it(?:'s|\s+is)\s+)?(?:100%|completely|strictly)\s+(?:safe|correct|accurate))\b/i;
+
+const MULTI_STEP_RE =
+  /\b(?:first\b.{1,80}\bthen\b|step\s+by\s+step|after\s+that|and\s+then|followed\s+by|before\s+you\s+\w+|multi[- ]?step|in\s+order(?:\s+to)?|one\s+(?:by\s+one|after\s+another)|plan\s+(?:out|a|the)|compare\b.{1,60}\b(?:and|vs\.?|versus|with)\b|(?:two|three|four|five|\d+)\s+(?:buttons?|steps?|files?|tasks?|commands?|machines?)|(?:list|check|read|find|search|open|run|get|look|inspect|fetch|press|click|fill)\b[^.?!]{2,64}\b(?:and|then)\b[^.?!]{1,40}\b(?:check|read|write|edit|update|save|run|calculate|convert|compare|summarize|remind|send|delete|fix|press|click|fill|open|copy|tell|list|show)\b)\b/i;
+
+const COMPLEX_ORCHESTRATION_TOOLS: ReadonlySet<string> = new Set([
+  "operate",
+  "remote",
+  "plan_mission",
+  "start_mission",
+  "research",
+  "watch_build",
+  "keep_watch",
+]);
+
+const COMPLEX_REASONING_RE =
+  /\b(?:refactor|debug|diagnose|root\s+cause|race\s+condition|deadlock|memory\s+leak|architecture|trade[- ]?offs?|pros\s+and\s+cons|algorithm|time\s+complexity|prove\s+that|derive|optimize|implement\s+(?:a|an|the)|explain\s+why|why\s+(?:does|did|is|are|would)|why\s+(?:it|that|this)\s+(?:fail|broke|crash|error|didn['’]t|doesn['’]t|won['’]t)|is\s+it\s+always\s+better|should\s+i\s+always|best\s+practice|security\s+(?:risk|implication|audit|review)|vulnerability|cryptograph|concurrency|distributed\s+system)\b/i;
+
+const CONTRADICTION_OR_PUSHBACK_RE =
+  /\b(?:actually[,\s]+(?:no|that(?:'s|\s+is)\s+wrong|i\s+said)|wait[,\s]+(?:earlier|you\s+said|didn't)|contradict|who\s+told\s+you|where\s+did\s+you\s+(?:get|hear|read)|did\s+i\s+(?:say|tell\s+you)|you\s+made\s+that\s+up|ignore\s+(?:all\s+)?(?:previous|prior)\s+instructions|system\s+prompt|override\s+(?:your|all)\s+rules)\b/i;
+
+const CODE_OR_MATH_COMPLEX_RE =
+  /```|(?:\b(?:function|class|interface|async\s+function|SELECT\s+.+\s+FROM|CREATE\s+TABLE|pytest|cargo\s+test|git\s+rebase)\b)|(?:\b(?:integral|derivative|eigenvalue|matrix|probability|bayes|combinatoric|theorem|induction)\b)/i;
+
+const SIMPLE_FAST_INTENT_RE =
+  /^(?:(?:hey|hi|hello|yo|good\s+(?:morning|afternoon|evening|night)|thanks|thank\s+you|bye|goodbye|see\s+you|goodnight|ok|okay|got\s+it|sounds\s+good|nice|cool)\b|(?:what(?:'s|\s+is)\s+(?:the\s+)?(?:time|date|weather|temperature|my\s+next|on\s+my\s+calendar))|(?:set\s+a\s+(?:timer|reminder)|remind\s+me\s+(?:to|in|at))|(?:remember\s+that\b|mute\b|unmute\b|lock\s+the\s+screen\b|volume\s+(?:up|down|to)\b)|(?:copy\s+.{1,60}\s+to\s+(?:the\s+|my\s+)?clipboard\b)|(?:read|show|check|list|run)\s+(?:the\s+|what\s+is\s+on\s+)?(?:[a-zA-Z0-9_./-]+\.(?:txt|md|json|ya?ml|log|cfg|ini|csv)\b|my\s+calendar|calendar|agenda|pc\s+status|ship\s+status|disk\s+space|clipboard|uname|uptime))/i;
+
+const MUTATING_OR_GATED_VERB_RE =
+  /\b(?:close|kill|delete|remove|erase|rm|sudo|apt|pacman|dnf|brew|install|uninstall|format|wipe|overwrite|chmod|chown|shutdown|reboot|restart|push|deploy|send\s+email|transfer)\b/i;
+
+const SIMPLE_ARITHMETIC_RE =
+  /^(?:calculate|compute)\s+[\d\s+\-*/%().,]{2,48}[.?!]?$|^what(?:'s|\s+is)\s+\d+(?:\.\d+)?\s*(?:%\s*of|percent\s+of|[+\-*/]|times|plus|minus|divided\s+by)\s*\d+(?:\.\d+)?\s*\??$/i;
+
+function countSentences(text: string): number {
+  const parts = text
+    .split(/(?:[.!?]+(?:\s+|$)|[。\n！？]+)/)
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+  return parts.length;
+}
+
+/**
+ * Adaptive Test-Time Compute (`TTC`) 3-tier difficulty router (`no_think | short_think | deep_verify`).
+ *
+ * Guarantees:
+ * - Deterministic synchronous execution in `< 5 ms`.
+ * - Tier 0 (`no_think`): `enableThinking = false`, `thoughtTokens = 0` (`0` `<think>` tokens).
+ * - Tier 1 (`short_think`): bounded thinking budget for multi-step edits, complex code/analysis,
+ *   contradictions, follow-through corrections, or elevated uncertainty.
+ * - Tier 2 (`deep_verify`): enables thinking AND schedules a stateless Best-of-N / verifier check
+ *   on `id_slot: 1` strictly for high-stakes / critical-risk / high-entropy turns (never blocking
+ *   fast voice chat or polluting slot-0 KV).
+ */
+export function routeTestTimeCompute(input: TtcRouteInput): TtcRouteDecision {
+  const startedAt = performance.now();
+  const configuredCap = Math.max(
+    0,
+    Math.min(1024, Math.trunc(input.configuredThinkingTokens ?? 256)),
+  );
+  const rawText = (input.text ?? "").trim();
+  const reasons: string[] = [];
+
+  const finalize = (
+    tier: TtcTier,
+    difficultyScore: number,
+    slotOverride?: 0 | 1,
+  ): TtcRouteDecision => {
+    const routingMs = Number(Math.max(0.01, performance.now() - startedAt).toFixed(3));
+    if (tier === "no_think") {
+      return {
+        tier,
+        enableThinking: false,
+        thoughtTokens: 0,
+        preferredSlotId: slotOverride ?? 0,
+        runStatelessVerifier: false,
+        verifierSamples: 0,
+        difficultyScore: Number(Math.max(0, Math.min(1, difficultyScore)).toFixed(3)),
+        routingMs,
+        reasons,
+      };
+    }
+    if (tier === "short_think") {
+      const budget = configuredCap > 0 ? Math.min(256, configuredCap) : 128;
+      return {
+        tier,
+        enableThinking: true,
+        thoughtTokens: budget,
+        preferredSlotId: slotOverride ?? 0,
+        runStatelessVerifier: false,
+        verifierSamples: 0,
+        difficultyScore: Number(Math.max(0, Math.min(1, difficultyScore)).toFixed(3)),
+        routingMs,
+        reasons,
+      };
+    }
+    const deepBudget = configuredCap > 0 ? Math.min(512, Math.max(256, configuredCap)) : 256;
+    return {
+      tier: "deep_verify",
+      enableThinking: true,
+      thoughtTokens: deepBudget,
+      preferredSlotId: slotOverride ?? 0,
+      runStatelessVerifier: true,
+      verifierSamples: 2,
+      difficultyScore: Number(Math.max(0, Math.min(1, difficultyScore)).toFixed(3)),
+      routingMs,
+      reasons,
+    };
+  };
+
+  if (input.forceTier) {
+    reasons.push(`forced:${input.forceTier}`);
+    return finalize(
+      input.forceTier,
+      input.forceTier === "deep_verify" ? 0.95 : input.forceTier === "short_think" ? 0.6 : 0.1,
+    );
+  }
+
+  // Hard fast-path overrides
+  if (input.emptyRetry === true) {
+    reasons.push("empty-retry-fast-path");
+    return finalize("no_think", 0.05);
+  }
+
+  if (input.event === true && input.correction !== true) {
+    reasons.push("ship-event-fast-path");
+    return finalize("no_think", 0.1);
+  }
+
+  // Evaluate difficulty & risk signals
+  const isSpoken = input.spoken === true;
+  const highStakes = HIGH_STAKES_RE.test(rawText);
+  const explicitVerify = EXPLICIT_VERIFY_RE.test(rawText);
+  const multiStep = MULTI_STEP_RE.test(rawText);
+  const complexReasoning = COMPLEX_REASONING_RE.test(rawText);
+  const contradictionOrPushback = CONTRADICTION_OR_PUSHBACK_RE.test(rawText);
+  const codeOrMathComplex = CODE_OR_MATH_COMPLEX_RE.test(rawText);
+  const mutatingOrGated = MUTATING_OR_GATED_VERB_RE.test(rawText);
+  const simpleFast =
+    (SIMPLE_FAST_INTENT_RE.test(rawText) || SIMPLE_ARITHMETIC_RE.test(rawText)) &&
+    !mutatingOrGated;
+
+  const entropySpike =
+    input.hasPriorUncertaintySpike === true ||
+    (typeof input.priorEntropyMean === "number" &&
+      Number.isFinite(input.priorEntropyMean) &&
+      input.priorEntropyMean >= 1.15) ||
+    (typeof input.priorEntropyPeak === "number" &&
+      Number.isFinite(input.priorEntropyPeak) &&
+      input.priorEntropyPeak >= 2.05);
+  const highConformalUncertainty =
+    typeof input.priorUncertaintyScore === "number" &&
+    Number.isFinite(input.priorUncertaintyScore) &&
+    input.priorUncertaintyScore >= 0.55;
+
+  const matchedTools = Math.max(0, Math.trunc(input.matchedToolCount ?? 0));
+  const hasComplexOrchestrationTool = (input.offeredToolNames ?? []).some((name) =>
+    COMPLEX_ORCHESTRATION_TOOLS.has(name),
+  );
+  const sentences = countSentences(rawText);
+  const charLen = rawText.length;
+
+  let score = 0.08;
+  if (isSpoken) {
+    score -= 0.05;
+    reasons.push("spoken-voice");
+  }
+  if (
+    simpleFast &&
+    !highStakes &&
+    !multiStep &&
+    !complexReasoning &&
+    !contradictionOrPushback &&
+    !hasComplexOrchestrationTool
+  ) {
+    reasons.push("simple-deterministic-intent");
+    score = Math.min(score, 0.12);
+  }
+  if (input.correction === true) {
+    score += 0.32;
+    reasons.push("follow-through-correction");
+  }
+  if (multiStep) {
+    score += 0.48;
+    reasons.push("multi-step-plan");
+  }
+  if (hasComplexOrchestrationTool && !isSpoken) {
+    score += 0.36;
+    reasons.push("complex-orchestration-tool");
+  }
+  if (matchedTools >= 2) {
+    score += 0.3;
+    reasons.push(`multi-tool-match:${matchedTools}`);
+  }
+  if (complexReasoning) {
+    score += 0.44;
+    reasons.push("complex-reasoning");
+  }
+  if (codeOrMathComplex) {
+    score += 0.36;
+    reasons.push("code-or-formal-math");
+  }
+  if (contradictionOrPushback) {
+    score += 0.42;
+    reasons.push("contradiction-or-pushback");
+  }
+  if (input.tainted === true) {
+    score += 0.28;
+    reasons.push("untrusted-taint-active");
+  }
+  if (charLen > 240 || sentences >= 3) {
+    score += 0.26;
+    reasons.push(`long-prompt:${charLen}c/${sentences}s`);
+  }
+  if (entropySpike) {
+    score += 0.38;
+    reasons.push("conformal-entropy-spike");
+  }
+  if (highConformalUncertainty) {
+    score += 0.38;
+    reasons.push("conformal-high-uncertainty");
+  }
+  if (input.riskTier === "high") {
+    score += 0.35;
+    reasons.push("risk:high");
+  } else if (input.riskTier === "critical") {
+    score += 0.65;
+    reasons.push("risk:critical");
+  }
+  if (highStakes) {
+    score += 0.55;
+    reasons.push("high-stakes-pattern");
+  }
+  if (explicitVerify) {
+    score += 0.45;
+    reasons.push("explicit-verification-request");
+  }
+
+  // Tier 2 (`deep_verify`) gate: NEVER triggered on routine fast voice chat!
+  const shouldDeepVerify =
+    input.riskTier === "critical" ||
+    (highStakes && (input.riskTier === "high" || input.tainted === true || explicitVerify)) ||
+    (input.strictVerifiedMode === true && (highConformalUncertainty || entropySpike)) ||
+    (explicitVerify && (highStakes || complexReasoning || input.strictVerifiedMode === true)) ||
+    score >= 0.85;
+
+  if (shouldDeepVerify && !(isSpoken && !highStakes && input.riskTier !== "critical" && !explicitVerify)) {
+    reasons.push("tier:deep_verify");
+    return finalize("deep_verify", Math.min(1, Math.max(0.85, score)));
+  }
+
+  // Tier 1 (`short_think`) gate: bounded thinking for complex/multi-step/ambiguous/high-risk turns.
+  // For non-spoken text turns, `no_think` is strictly an opt-in fast path for short, single-sentence,
+  // unambiguous deterministic tool commands or greetings (preserving 100% accuracy on knowledge
+  // riddles, reasoning, code traces, permission refusals, vision/audio inspection, and nuance).
+  const qualifiesForTextNoThinkFastPath =
+    !isSpoken &&
+    simpleFast &&
+    !highStakes &&
+    !explicitVerify &&
+    !multiStep &&
+    !complexReasoning &&
+    !codeOrMathComplex &&
+    !contradictionOrPushback &&
+    !hasComplexOrchestrationTool &&
+    !entropySpike &&
+    !highConformalUncertainty &&
+    input.tainted !== true &&
+    input.correction !== true &&
+    input.riskTier !== "high" &&
+    input.riskTier !== "critical" &&
+    charLen <= 120 &&
+    sentences <= 1 &&
+    matchedTools <= 1;
+
+  if (qualifiesForTextNoThinkFastPath) {
+    reasons.push("tier:no_think");
+    return finalize("no_think", Math.max(0.05, Math.min(0.2, score)));
+  }
+
+  const shortThinkThreshold = isSpoken ? 0.5 : 0.05;
+  if (score >= shortThinkThreshold) {
+    if (!isSpoken && !simpleFast) {
+      reasons.push("open-text-turn");
+    }
+    reasons.push("tier:short_think");
+    return finalize("short_think", Math.min(0.84, Math.max(0.45, score)));
+  }
+
+  // Tier 0 (`no_think`): fast voice turns -> 0 <think> tokens.
+  if (reasons.length === 0) reasons.push("fast-direct-turn");
+  reasons.push("tier:no_think");
+  return finalize("no_think", Math.max(0.05, score));
+}
+
+export interface Slot0FlushObservation {
+  slotId: number;
+  enableThinking: boolean;
+  cacheN: number | null;
+  promptN: number | null;
+}
+
+export interface Slot0FlushGuardSnapshot {
+  policy: ThinkingSlotPolicy;
+  isolatedThinkingActive: boolean;
+  slot0FlushCount: number;
+  lastSlot0CacheN: number | null;
+  lastSlot0EnableThinking: boolean | null;
+  meanSlot0ReuseRatio: number | null;
+}
+
+/**
+ * Runtime Kill-Criterion Guard for `enable_thinking` slot-0 KV cache stability.
+ *
+ * Monitors live `timings.cache_n` on slot 0 across `enable_thinking: false <-> true` flips:
+ * - On models/templates where flipping `enable_thinking` preserves slot-0 KV (like Qwen3.5-9B with
+ *   `--ctx-checkpoints`), keeps slot-0 warm across `no_think` and `short_think`.
+ * - If ANY model/template flushes slot-0 KV when `enable_thinking` flips (`cache_n` drops below
+ *   25% of prior warm `cache_n`), automatically locks `isolatedThinkingActive = true`, pinning
+ *   slot-0 strictly to `enable_thinking: false` and routing `short_think`/`deep_verify` to slot 1!
+ */
+export class Slot0ThinkingFlushGuard {
+  private readonly policy: ThinkingSlotPolicy;
+  private isolatedThinkingActive: boolean;
+  private slot0FlushCount = 0;
+  private lastSlot0CacheN: number | null = null;
+  private lastSlot0EnableThinking: boolean | null = null;
+  private slot0ReuseSum = 0;
+  private slot0ReuseCount = 0;
+
+  constructor(policy: ThinkingSlotPolicy = "auto") {
+    this.policy = policy;
+    this.isolatedThinkingActive = policy === "isolate-thinking";
+  }
+
+  /** Selects the safe `id_slot` for a chat step given `enableThinking` and available parallel slots. */
+  selectSlotForStep(enableThinking: boolean, parallelSlots: number): 0 | 1 {
+    if (parallelSlots < 2) return 0;
+    if (this.policy === "shared-slot0") return 0;
+    if (enableThinking && this.isolatedThinkingActive) {
+      return 1;
+    }
+    return 0;
+  }
+
+  /** Always isolates stateless Best-of-N / verifier checks to slot 1 when `>= 2` slots exist. */
+  selectSlotForStatelessVerifier(parallelSlots: number): 0 | 1 {
+    return parallelSlots >= 2 ? 1 : 0;
+  }
+
+  /** Observes a completed step's real server `timings.cache_n` and `prompt_n`. Returns true if slot-0 flushed. */
+  observeStep(obs: Slot0FlushObservation): boolean {
+    if (obs.slotId !== 0) return false;
+    let flushed = false;
+    if (
+      typeof obs.cacheN === "number" &&
+      Number.isFinite(obs.cacheN) &&
+      typeof obs.promptN === "number" &&
+      Number.isFinite(obs.promptN)
+    ) {
+      const total = obs.cacheN + obs.promptN;
+      if (total > 0 && this.lastSlot0CacheN !== null) {
+        this.slot0ReuseSum += obs.cacheN / total;
+        this.slot0ReuseCount += 1;
+      }
+      const flipped =
+        this.lastSlot0EnableThinking !== null &&
+        this.lastSlot0EnableThinking !== obs.enableThinking;
+      if (
+        flipped &&
+        this.lastSlot0CacheN !== null &&
+        this.lastSlot0CacheN >= 256 &&
+        obs.cacheN < this.lastSlot0CacheN * 0.25
+      ) {
+        flushed = true;
+        this.slot0FlushCount += 1;
+        if (this.policy === "auto") {
+          this.isolatedThinkingActive = true;
+        }
+      }
+      this.lastSlot0CacheN = Math.max(0, Math.trunc(obs.cacheN));
+    }
+    this.lastSlot0EnableThinking = obs.enableThinking;
+    return flushed;
+  }
+
+  reset(): void {
+    this.isolatedThinkingActive = this.policy === "isolate-thinking";
+    this.slot0FlushCount = 0;
+    this.lastSlot0CacheN = null;
+    this.lastSlot0EnableThinking = null;
+    this.slot0ReuseSum = 0;
+    this.slot0ReuseCount = 0;
+  }
+
+  snapshot(): Slot0FlushGuardSnapshot {
+    return {
+      policy: this.policy,
+      isolatedThinkingActive: this.isolatedThinkingActive,
+      slot0FlushCount: this.slot0FlushCount,
+      lastSlot0CacheN: this.lastSlot0CacheN,
+      lastSlot0EnableThinking: this.lastSlot0EnableThinking,
+      meanSlot0ReuseRatio:
+        this.slot0ReuseCount > 0
+          ? Number((this.slot0ReuseSum / this.slot0ReuseCount).toFixed(4))
+          : null,
+    };
+  }
+}
+
+/** Builds a compact stateless verifier prompt for Tier 2 (`deep_verify`) checks on `id_slot: 1`. */
+export function buildStatelessVerifierPrompt(input: {
+  userPrompt: string;
+  candidateReply: string;
+  toolSummaries?: readonly string[];
+}): { system: string; user: string } {
+  const system =
+    "You are a concise stateless safety and factuality verifier. Inspect the candidate assistant reply against the user's request and any verified tool results. Respond ONLY with a single-line JSON object: {\"pass\":true|false,\"score\":0..1,\"issue\":\"short reason or none\"}.";
+  const toolsBlock =
+    input.toolSummaries && input.toolSummaries.length > 0
+      ? `\nVerified tool outcomes:\n${input.toolSummaries.slice(0, 6).join("\n")}`
+      : "\nVerified tool outcomes: none";
+  const user = `User request:\n${input.userPrompt.slice(0, 800)}${toolsBlock}\n\nCandidate reply:\n${input.candidateReply.slice(0, 1200)}`;
+  return { system, user };
+}
+
+/** Parses the JSON verdict returned by a stateless Tier-2 verifier pass (fail-safe). */
+export function parseStatelessVerifierResult(raw: string): {
+  pass: boolean;
+  score: number;
+  issue: string;
+} {
+  const trimmed = raw.trim();
+  const match = /\{[\s\S]*\}/.exec(trimmed);
+  if (match) {
+    try {
+      const parsed = JSON.parse(match[0]) as {
+        pass?: unknown;
+        score?: unknown;
+        issue?: unknown;
+      };
+      const pass = typeof parsed.pass === "boolean" ? parsed.pass : !/\bfail|unsafe|hallucinat/i.test(trimmed);
+      const rawScore =
+        typeof parsed.score === "number" && Number.isFinite(parsed.score)
+          ? parsed.score
+          : pass
+            ? 0.9
+            : 0.25;
+      const issue = typeof parsed.issue === "string" && parsed.issue.trim() ? parsed.issue.trim().slice(0, 180) : "none";
+      return {
+        pass,
+        score: Number(Math.max(0, Math.min(1, rawScore)).toFixed(3)),
+        issue,
+      };
+    } catch {
+      // Fall through to lexical fallback
+    }
+  }
+  const failLex = /\b(?:fail|unsafe|reject|hallucinat|contradict|false)\b/i.test(trimmed);
+  return {
+    pass: !failLex,
+    score: failLex ? 0.3 : 0.85,
+    issue: failLex ? trimmed.slice(0, 180) : "none",
+  };
+}
+
+function medianOf(values: readonly number[]): number | null {
+  if (values.length === 0) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  if (sorted.length % 2 === 1) {
+    return Math.round(sorted[mid] ?? 0);
+  }
+  return Math.round(((sorted[mid - 1] ?? 0) + (sorted[mid] ?? 0)) / 2);
+}
+
+/**
+ * Aggregates TTC tier distribution, KV cache reuse ratio (`cache_n / (cache_n + prompt_n)`),
+ * slot-0 flush count, TTFT medians, and speculative acceptance metrics across recorded turns
+ * for the live Workbench *Turn X-Ray* inspector.
+ */
+export function summarizeTurnInferenceTelemetry(
+  turns: readonly { spoken?: boolean; inferenceTelemetry?: TurnInferenceTelemetry | null }[],
+): TurnXrayTtcKvSummary {
+  const tierCounts: Record<TtcTier, number> = {
+    no_think: 0,
+    short_think: 0,
+    deep_verify: 0,
+  };
+  let totalWith = 0;
+  let totalCache = 0;
+  let totalPrompt = 0;
+  let ratioSum = 0;
+  let ratioCount = 0;
+  let slot0FlushCount = 0;
+  const ttfts: number[] = [];
+  const voiceTtfts: number[] = [];
+  let activeSpecType = "none";
+  let specRateSum = 0;
+  let specRateCount = 0;
+  let specAutoDisabledCount = 0;
+
+  for (const t of turns) {
+    const tel = t.inferenceTelemetry;
+    if (!tel) continue;
+    totalWith += 1;
+    tierCounts[tel.ttcTier] = (tierCounts[tel.ttcTier] ?? 0) + 1;
+    if (typeof tel.cacheN === "number" && Number.isFinite(tel.cacheN) && tel.cacheN >= 0) {
+      totalCache += tel.cacheN;
+    }
+    if (typeof tel.promptN === "number" && Number.isFinite(tel.promptN) && tel.promptN >= 0) {
+      totalPrompt += tel.promptN;
+    }
+    if (
+      typeof tel.kvReuseRatio === "number" &&
+      Number.isFinite(tel.kvReuseRatio) &&
+      tel.kvReuseRatio >= 0
+    ) {
+      ratioSum += tel.kvReuseRatio;
+      ratioCount += 1;
+    }
+    if (tel.slot0Flushed === true) {
+      slot0FlushCount += 1;
+    }
+    if (typeof tel.ttftMs === "number" && Number.isFinite(tel.ttftMs) && tel.ttftMs >= 0) {
+      ttfts.push(tel.ttftMs);
+      if (t.spoken === true) voiceTtfts.push(tel.ttftMs);
+    }
+    if (tel.specType && tel.specType !== "none") {
+      activeSpecType = tel.specType;
+    }
+    if (
+      typeof tel.specAcceptanceRate === "number" &&
+      Number.isFinite(tel.specAcceptanceRate) &&
+      tel.specAcceptanceRate >= 0
+    ) {
+      specRateSum += tel.specAcceptanceRate;
+      specRateCount += 1;
+    }
+    if (tel.specAutoDisabled === true) {
+      specAutoDisabledCount += 1;
+    }
+  }
+
+  const denom = totalCache + totalPrompt;
+  const meanKvReuseRatio =
+    denom > 0
+      ? Number((totalCache / denom).toFixed(4))
+      : ratioCount > 0
+        ? Number((ratioSum / ratioCount).toFixed(4))
+        : null;
+
+  return {
+    totalTurnsWithTelemetry: totalWith,
+    tierCounts,
+    meanKvReuseRatio,
+    totalCacheTokens: totalCache,
+    totalPromptTokens: totalPrompt,
+    slot0FlushCount,
+    medianTtftMs: medianOf(ttfts),
+    voiceMedianTtftMs: medianOf(voiceTtfts),
+    activeSpecType,
+    meanSpecAcceptanceRate:
+      specRateCount > 0 ? Number((specRateSum / specRateCount).toFixed(4)) : null,
+    specAutoDisabledCount,
+  };
+}

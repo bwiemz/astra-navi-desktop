@@ -322,6 +322,11 @@ import {
 } from "./turnBudget.ts";
 import { clipForTrace, type TracedCall, type TracedCheck, type TurnTrace } from "./trace.ts";
 import {
+  routeTestTimeCompute,
+  type TtcRouteDecision,
+  type TurnInferenceTelemetry,
+} from "./ttcRouter.ts";
+import {
   applyTurnOutcomeHonesty,
   createConformalCalibrationTurnHook,
   isDeterministicReadOnlyCacheDispatch,
@@ -1660,6 +1665,11 @@ export class Brain {
   private lastConformalDecision: ConformalAbstentionDecision | null = null;
   private lastHiddenStateProbeEval: HiddenStateProbeEvaluation | null = null;
   private lastStepTelemetries: ManagedLlamaStepTelemetry[] = [];
+  private lastTtcDecision: TtcRouteDecision | null = null;
+  private lastTurnEntropyMean: number | null = null;
+  private lastTurnUncertaintyScore: number | null = null;
+  private lastTurnUncertaintySpike = false;
+  private lastTurnInferenceTelemetry: TurnInferenceTelemetry | null = null;
   private readonly coActDecisions: CoActTierSelection[] = [];
   private lastPostActionHealth: PostActionHealthReport | null = null;
   private readonly epistemicDecisions: EpistemicDecisionRecord[] = [];
@@ -1900,6 +1910,16 @@ export class Brain {
   /** Returns the per-step inference telemetry captured on the most recent turn (`onStepTelemetry`). */
   getLastStepTelemetries(): readonly ManagedLlamaStepTelemetry[] {
     return [...this.lastStepTelemetries];
+  }
+
+  /** Returns the most recent Adaptive TTC routing decision. */
+  getLastTtcDecision(): TtcRouteDecision | null {
+    return this.lastTtcDecision;
+  }
+
+  /** Returns the aggregated TTC/KV/Speculative inference telemetry from the most recent turn. */
+  getLastTurnInferenceTelemetry(): TurnInferenceTelemetry | null {
+    return this.lastTurnInferenceTelemetry;
   }
 
   /** Returns recent CoAct-1 execution tier routing decisions made during live turns. */
@@ -3462,6 +3482,11 @@ export class Brain {
     this.sessionReadReceipts = [];
     this.lastStanceEvaluation = null;
     this.lastChaperoneEvaluation = null;
+    this.lastTtcDecision = null;
+    this.lastTurnEntropyMean = null;
+    this.lastTurnUncertaintyScore = null;
+    this.lastTurnUncertaintySpike = false;
+    this.lastTurnInferenceTelemetry = null;
     if (this.deps.mcp && this.deps.mcp.sequenceGuard !== this.sequenceGuard) {
       this.deps.mcp.sequenceGuard.clear();
     }
@@ -5523,13 +5548,12 @@ export class Brain {
           throw error;
         }
         let stepSystem = effectiveSystem;
-        let injectedLedgerDirective = false;
+        let stepUserTurnTail: string | null = null;
         if (ctx.step > 0 && ctx.kind === "prompt" && this.tracedCalls.length > 0) {
           const ledger = OutcomeLedger.fromTracedCalls(this.tracedCalls);
           const summary = ledger.summarize();
-          // Only mutate the system prompt when a risky outcome exists (drafted-only, failed,
-          // unverified, or cancelled); on clean succeeding tool steps keep `wire[0]` untouched
-          // so llama-server preserves its slot-0 KV prefix cache.
+          // Relocate risky-outcome directives into the current user turn tail on local sessions
+          // so `messages[0]` stays 100% byte-identical and slot-0 KV cache is never invalidated.
           if (
             summary.hasDraftedOnly ||
             summary.hasFailures ||
@@ -5537,15 +5561,18 @@ export class Brain {
             summary.cancelled.length > 0
           ) {
             const directive = outcomePromptDirective(ledger);
-            if (directive.length > 0 && !stepSystem.includes(directive)) {
-              stepSystem = `${stepSystem}\n\n${directive}`;
-              injectedLedgerDirective = true;
+            if (directive.length > 0) {
+              if (!targetLeavesMachine) {
+                stepUserTurnTail = directive;
+              } else if (!stepSystem.includes(directive)) {
+                stepSystem = `${stepSystem}\n\n${directive}`;
+              }
             }
           }
         }
         if (!targetLeavesMachine) {
           return {
-            ...(injectedLedgerDirective ? { systemPrompt: stepSystem } : {}),
+            ...(stepUserTurnTail ? { userTurnTail: stepUserTurnTail } : {}),
             ...(marksOff ? { scrubText: marksOff } : {}),
           };
         }
@@ -5678,6 +5705,28 @@ export class Brain {
       }
       const turnLogprobs: TokenLogprobEntry[] = [];
       const stepTelemetries: ManagedLlamaStepTelemetry[] = [];
+      const ttcDecision = routeTestTimeCompute({
+        text: effectiveMessageText,
+        spoken: message.spoken === true,
+        event: message.event === true,
+        correction: message.correction === true,
+        emptyRetry: message.emptyRetry === true,
+        offeredToolNames: Object.keys(functions),
+        matchedToolCount: this.pickedOut.length,
+        tainted:
+          this.readOutsideText ||
+          this.audioTaint ||
+          this.mcpTaint ||
+          this.visualTaint !== null,
+        strictVerifiedMode: strictCfg.enabled,
+        priorEntropyMean: this.lastTurnEntropyMean,
+        priorUncertaintyScore: this.lastTurnUncertaintyScore,
+        hasPriorUncertaintySpike: this.lastTurnUncertaintySpike,
+        configuredThinkingTokens: deps.config.value.thinkingTokens,
+      });
+      this.lastTtcDecision = ttcDecision;
+      const useMonotonicToolPrefix =
+        !message.event && !message.correction && !this.turnAway && !activeLocality?.leavesMachine;
       const promptRun = session.prompt(prompt, {
         ...(bias
           ? {
@@ -5704,17 +5753,17 @@ export class Brain {
         ...(seed === undefined ? {} : { seed }),
         topP: 0.9,
         topK: 40,
-        // Spoken replies should start quickly, so she thinks less before them.
-        // Bounded 1-shot empty-reply recovery skips thinking tokens so output goes straight to text.
+        // Adaptive TTC Router (`no_think` -> 0 thoughtTokens for fast voice & simple tools;
+        // `short_think` / `deep_verify` -> bounded thinking budget).
         budgets: {
-          thoughtTokens: message.emptyRetry
-            ? 0
-            : message.spoken
-              ? Math.min(96, deps.config.value.thinkingTokens)
-              : deps.config.value.thinkingTokens,
+          thoughtTokens: ttcDecision.thoughtTokens,
         },
         ...({
           beforeModelStep,
+          ttcTier: ttcDecision.tier,
+          preferredSlotId: ttcDecision.preferredSlotId,
+          monotonicToolPrefix: useMonotonicToolPrefix,
+          preserveToolsOnWrapUp: true,
           turnTimeBudget: {
             shouldWrapUp: () =>
               budget?.shouldWrapUp() === true ||
@@ -5795,6 +5844,56 @@ export class Brain {
         this.toRepairs((sink) => sink.turnOk());
       }
       this.lastStepTelemetries = [...stepTelemetries];
+      if (turnLogprobs.length > 0) {
+        const turnEntropy = computeStreamingSpanEntropy(turnLogprobs);
+        this.lastTurnEntropyMean = turnEntropy.meanEntropy;
+        this.lastTurnUncertaintyScore = turnEntropy.normalizedUncertainty;
+        this.lastTurnUncertaintySpike = turnEntropy.shouldEscalateToKle;
+      } else {
+        this.lastTurnUncertaintySpike = false;
+      }
+      // Tier-2 (`deep_verify`) stateless verifier pass strictly on `id_slot: 1` (never blocks fast voice
+      // turns or pollutes slot-0 KV cache).
+      let deepVerifierResult: {
+        ran: boolean;
+        pass: boolean;
+        slotId: number;
+      } | null = null;
+      const statelessVerifierSession = session as unknown as {
+        verifyCandidateStateless?: (input: {
+          userPrompt: string;
+          candidateReply: string;
+          toolSummaries?: readonly string[];
+          signal?: AbortSignal;
+        }) => Promise<{ pass: boolean; score: number; issue: string; slotId: number; ms: number }>;
+      };
+      if (
+        !signal.aborted &&
+        ttcDecision.runStatelessVerifier &&
+        !isNonCorrectionEvent &&
+        typeof statelessVerifierSession.verifyCandidateStateless === "function"
+      ) {
+        const candidatePreview = (
+          this.replyText ||
+          (typeof rawPromptReturn === "string" ? rawPromptReturn : "")
+        ).trim();
+        if (candidatePreview.length > 0) {
+          const toolSummaries = this.tracedCalls.map(
+            (c) => `${c.tool} -> ${c.outcome}: ${c.result.slice(0, 140)}`,
+          );
+          const verdict = await statelessVerifierSession.verifyCandidateStateless({
+            userPrompt: effectiveMessageText,
+            candidateReply: candidatePreview,
+            toolSummaries,
+            signal,
+          });
+          deepVerifierResult = {
+            ran: true,
+            pass: verdict.pass,
+            slotId: verdict.slotId,
+          };
+        }
+      }
       // P0-1 & P0-2: Build cryptographically hashed tool receipts (including dryRun status)
       // and run OutcomeLedger + evidence-matched CpuSpanVerifier + Conformal Abstention
       // BEFORE releasing any buffered tokens/moods to UI or TTS!
@@ -6825,6 +6924,82 @@ export class Brain {
           turnVisualTaint ||
           this.contextPulseTaint ||
           turnMcpTaint;
+        const turnInferenceTelemetry = ((): TurnInferenceTelemetry => {
+          const steps = stepTelemetries;
+          const totalCacheN = steps.reduce(
+            (sum, s) => (typeof s.cacheN === "number" ? sum + s.cacheN : sum),
+            0,
+          );
+          const totalPromptN = steps.reduce(
+            (sum, s) => (typeof s.promptN === "number" ? sum + s.promptN : sum),
+            0,
+          );
+          const hasSrvTokens = steps.some(
+            (s) => typeof s.cacheN === "number" || typeof s.promptN === "number",
+          );
+          const kvReuseRatio =
+            hasSrvTokens && totalCacheN + totalPromptN > 0
+              ? Number((totalCacheN / (totalCacheN + totalPromptN)).toFixed(4))
+              : steps.length > 0 && typeof steps[steps.length - 1]?.kvReuseRatio === "number"
+                ? (steps[steps.length - 1]?.kvReuseRatio ?? null)
+                : null;
+          const firstStep = steps[0];
+          const lastStep = steps[steps.length - 1];
+          const ttftFromStep =
+            typeof firstStep?.ttftMs === "number"
+              ? firstStep.ttftMs
+              : this.firstWordAt !== null
+                ? this.firstWordAt - traceBegan
+                : null;
+          const predSpeeds = steps
+            .map((s) => s.predictedPerSecond)
+            .filter((v): v is number => typeof v === "number" && Number.isFinite(v) && v > 0);
+          const predictedPerSecond =
+            predSpeeds.length > 0
+              ? Number(
+                  (predSpeeds.reduce((a, b) => a + b, 0) / predSpeeds.length).toFixed(1),
+                )
+              : null;
+          const specRates = steps
+            .map((s) => s.specAcceptanceRate)
+            .filter((v): v is number => typeof v === "number" && Number.isFinite(v));
+          const specAcceptanceRate =
+            specRates.length > 0
+              ? Number((specRates.reduce((a, b) => a + b, 0) / specRates.length).toFixed(4))
+              : null;
+          const thoughtEmitted = steps.reduce(
+            (sum, s) => sum + (s.thoughtTokensEmitted ?? 0),
+            0,
+          );
+          return {
+            ttcTier: ttcDecision.tier,
+            ttcReasons: [...ttcDecision.reasons],
+            routingMs: ttcDecision.routingMs,
+            enableThinking: steps.some((s) => s.enableThinking === true) || ttcDecision.enableThinking,
+            thoughtTokens: thoughtEmitted,
+            slotId: lastStep?.slotId ?? ttcDecision.preferredSlotId,
+            slot0Flushed: steps.some((s) => s.slot0Flushed === true),
+            cacheN: hasSrvTokens ? totalCacheN : null,
+            promptN: hasSrvTokens ? totalPromptN : null,
+            kvReuseRatio,
+            ttftMs: ttftFromStep,
+            promptMs: typeof firstStep?.promptMs === "number" ? Math.round(firstStep.promptMs) : null,
+            predictedN: steps.reduce((sum, s) => sum + (s.predictedN ?? 0), 0) || null,
+            predictedPerSecond,
+            specType: lastStep?.specType ?? "none",
+            specAcceptanceRate,
+            specAutoDisabled: steps.some((s) => s.specAutoDisabled === true),
+            ...(deepVerifierResult
+              ? {
+                  verifierRan: deepVerifierResult.ran,
+                  verifierPassed: deepVerifierResult.pass,
+                  verifierSlotId: deepVerifierResult.slotId,
+                }
+              : {}),
+            stepCount: steps.length,
+          };
+        })();
+        this.lastTurnInferenceTelemetry = turnInferenceTelemetry;
         try {
           deps.onTrace({
             at: new Date(traceBegan).toISOString(),
@@ -6865,6 +7040,7 @@ export class Brain {
             ...(turnVisualTaint ? { visualTaint: true } : {}),
             ...(this.contextPulseTaint ? { contextPulseTaint: true } : {}),
             ...(turnTainted ? { tainted: true } : {}),
+            inferenceTelemetry: turnInferenceTelemetry,
             ms: {
               whole: Date.now() - traceBegan,
               firstWord: this.firstWordAt === null ? null : this.firstWordAt - traceBegan,
