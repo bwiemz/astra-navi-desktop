@@ -72,6 +72,10 @@ function redactSnapshotForLock(snap: VisionVpiSnapshotView): VisionVpiSnapshotVi
     totalContrastAnomalies: 0,
     recentAnomalies: [],
     quarantinedLog: [],
+    discardedStaleFrames: 0,
+    captureLoopRunning: false,
+    captureLoopCaptures: 0,
+    captureLoopSuppressed: 0,
     lastUpdatedAtMs: Date.now(),
   };
 }
@@ -115,6 +119,10 @@ function fallbackSnapshot(config: ConfigStore, locked: boolean): VisionVpiSnapsh
     totalContrastAnomalies: 0,
     recentAnomalies: [],
     quarantinedLog: [],
+    discardedStaleFrames: 0,
+    captureLoopRunning: false,
+    captureLoopCaptures: 0,
+    captureLoopSuppressed: 0,
     lastUpdatedAtMs: Date.now(),
   };
 }

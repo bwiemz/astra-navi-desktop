@@ -110,7 +110,8 @@ export interface DeltaVisionTickResult {
     | "game_mode_active"
     | "no_delta"
     | "rate_limited"
-    | "sidecar_unavailable";
+    | "sidecar_unavailable"
+    | "lifecycle_epoch_discarded";
   readonly gpuVisionFramesPerSec: number;
   readonly observation: VpiQuarantinedObservation | null;
   readonly latencyMs: number;
@@ -172,6 +173,11 @@ export interface DeltaVisionSnapshot {
   readonly totalContrastAnomalies: number;
   readonly recentAnomalies: readonly ContrastAnomalyFinding[];
   readonly quarantinedLog: readonly VpiQuarantinedObservation[];
+  readonly generationEpoch?: number;
+  readonly discardedStaleFrames?: number;
+  readonly captureLoopRunning?: boolean;
+  readonly captureLoopCaptures?: number;
+  readonly captureLoopSuppressed?: number;
   readonly lastUpdatedAtMs: number;
 }
 
@@ -345,10 +351,17 @@ export class DeltaVisionEngine {
   private gameModeActive = false;
   private activeGameName: string | null = null;
 
+  private generationEpoch = 0;
+  private vaultLockEpoch = 0;
+  private epochAbortController = new AbortController();
+  private vaultAbortController = new AbortController();
+  private discardedStaleFrames = 0;
+
   private prevGrid: Uint8Array | null = null;
   private readonly frameWindow: VisionFrameWindowItem[] = [];
   private readonly rollingSummaries: string[] = [];
   private readonly pendingOsTriggers: DeltaVisionOsTrigger[] = [];
+  private lastObservation: VpiQuarantinedObservation | null = null;
 
   private lastVlmAtMs = 0;
   private readonly recentGpuFrameTimestamps: number[] = [];
@@ -406,6 +419,80 @@ export class DeltaVisionEngine {
     return this.gameModeActive || this.opts.isGameModeActive?.() === true;
   }
 
+  /** Monotonic lifecycle generation epoch bumped on every stop/pause/lock/game-mode/restart transition. */
+  getGenerationEpoch(): number {
+    return this.generationEpoch;
+  }
+
+  /** True only when ambient continuous vision is actively permitted to accept & commit observations. */
+  isAcceptingAmbientObservations(): boolean {
+    return (
+      this.watchingArmed &&
+      !this.paused &&
+      !this.isGameModeEngaged() &&
+      this.opts.isLocked?.() !== true &&
+      this.opts.isHandsOff?.() !== true
+    );
+  }
+
+  /** Returns the most recent committed observation (strictly redacted to `null` while locked or wiped). */
+  getLastObservation(options?: { readonly vaultLocked?: boolean }): VpiQuarantinedObservation | null {
+    if (options?.vaultLocked === true || this.opts.isLocked?.() === true) {
+      return null;
+    }
+    return this.lastObservation;
+  }
+
+  private bumpLifecycleEpoch(reason: string): number {
+    this.generationEpoch += 1;
+    const prev = this.epochAbortController;
+    this.epochAbortController = new AbortController();
+    if (!prev.signal.aborted) {
+      prev.abort(new Error(`DeltaVisionEngine lifecycle transition: ${reason}`));
+    }
+    return this.generationEpoch;
+  }
+
+  private bumpVaultLockEpoch(reason: string): number {
+    this.vaultLockEpoch += 1;
+    const prev = this.vaultAbortController;
+    this.vaultAbortController = new AbortController();
+    if (!prev.signal.aborted) {
+      prev.abort(new Error(`DeltaVisionEngine vault/dispose transition: ${reason}`));
+    }
+    return this.vaultLockEpoch;
+  }
+
+  private combineSignals(signals: readonly (AbortSignal | undefined)[]): AbortSignal {
+    const active = signals.filter((s): s is AbortSignal => s !== undefined);
+    if (active.length === 1 && active[0]) return active[0];
+    return AbortSignal.any(active);
+  }
+
+  private isAmbientEpochStale(
+    capturedEpoch: number,
+    capturedVaultEpoch: number,
+    signal?: AbortSignal,
+  ): boolean {
+    return (
+      capturedEpoch !== this.generationEpoch ||
+      capturedVaultEpoch !== this.vaultLockEpoch ||
+      signal?.aborted === true ||
+      !this.isAcceptingAmbientObservations()
+    );
+  }
+
+  private wipeObservationState(): void {
+    this.rollingSummaries.length = 0;
+    this.ledger.clear();
+    this.lastObservation = null;
+    this.visionTainted = false;
+    this.visionTaintSource = null;
+    this.visionTaintTrippedAtMs = null;
+    this.recentGpuFrameTimestamps.length = 0;
+    this.lastVlmAtMs = 0;
+  }
+
   /** Computes rolling 10-second GPU vision FPS (guaranteed strictly `0` during Game Mode!). */
   getGpuVisionFramesPerSec(): number {
     if (this.isGameModeEngaged()) return 0;
@@ -418,49 +505,62 @@ export class DeltaVisionEngine {
 
   /** Arms continuous Stage-0 -> Stage-1 delta-vision (freezes cleanly if Game Mode is active). */
   startWatching(): DeltaVisionState {
+    if (!this.watchingArmed || this.paused) {
+      this.bumpLifecycleEpoch("start_watching");
+      this.clearTransientFrameBuffers();
+    }
     this.watchingArmed = true;
     this.paused = false;
     this.pauseReason = null;
     return this.getState();
   }
 
-  /** Immediately pauses continuous vision and releases buffered keyframes from RAM. */
+  /** Immediately pauses continuous vision, aborts in-flight ambient work, and releases buffered keyframes from RAM. */
   async pauseWatching(reason = "owner_paused"): Promise<DeltaVisionState> {
     this.paused = true;
     this.pauseReason = withoutSecrets(reason).slice(0, 120) || "owner_paused";
+    this.bumpLifecycleEpoch("pause_watching");
     this.clearTransientFrameBuffers();
+    this.lastVlmAtMs = 0;
     return this.getState();
   }
 
   /** Resumes continuous watching (still frozen at 0 fps while Game Mode is active). */
   resumeWatching(): DeltaVisionState {
+    if (!this.watchingArmed || this.paused) {
+      this.bumpLifecycleEpoch("resume_watching");
+    }
     this.watchingArmed = true;
     this.paused = false;
     this.pauseReason = null;
     return this.getState();
   }
 
-  /** Disarms continuous watching completely and clears transient frame buffers. */
+  /** Disarms continuous watching completely, aborts in-flight ambient work, and wipes transient + observation buffers. */
   async stopWatching(): Promise<DeltaVisionState> {
     this.watchingArmed = false;
     this.paused = false;
     this.pauseReason = null;
+    this.bumpLifecycleEpoch("stop_watching");
     this.clearTransientFrameBuffers();
+    this.wipeObservationState();
     return this.getState();
   }
 
   /**
    * HARD GAME-MODE INVARIANT:
-   * Entering Game Mode immediately freezes continuous VLM inference at `0` GPU frames/s,
-   * clears transient frame buffers, and actively unloads/stops any ambient VLM sidecar so
-   * VLM VRAM drops to `0 MiB`.
+   * Entering Game Mode immediately bumps the lifecycle epoch, aborts any in-flight ambient VLM
+   * request, freezes continuous VLM inference at `0` GPU frames/s, clears transient frame buffers,
+   * and actively unloads/stops any ambient VLM sidecar so VLM VRAM drops to `0 MiB`.
    */
   async setGameModeActive(active: boolean, gameName?: string): Promise<DeltaVisionState> {
     this.gameModeActive = active;
     this.activeGameName = active ? (withoutSecrets(gameName ?? "Fullscreen Game").slice(0, 80) || "Fullscreen Game") : null;
     if (active) {
+      this.bumpLifecycleEpoch("game_mode_active");
       this.recentGpuFrameTimestamps.length = 0;
       this.clearTransientFrameBuffers();
+      this.lastVlmAtMs = 0;
       const sidecar = this.opts.sidecar?.() ?? null;
       if (sidecar) {
         if (sidecar.unloadForGameMode) {
@@ -472,6 +572,11 @@ export class DeltaVisionEngine {
       }
     }
     return this.getState();
+  }
+
+  /** Convenience alias matching daemon Game-Mode transition semantics (`setGameModeActive`). */
+  async setGameMode(active: boolean, gameName?: string): Promise<DeltaVisionState> {
+    return this.setGameModeActive(active, gameName);
   }
 
   /** Records an OS accessibility or error-toast trigger that wakes Stage 1 on the next ambient tick. */
@@ -543,6 +648,7 @@ export class DeltaVisionEngine {
   }
 
   private latchTaintFromObservation(obs: VpiQuarantinedObservation): void {
+    this.lastObservation = obs;
     this.visionTainted = true;
     this.visionTaintSource = obs.app || obs.windowTitle || obs.source;
     this.visionTaintTrippedAtMs = obs.atMs;
@@ -551,13 +657,47 @@ export class DeltaVisionEngine {
     this.opts.onVisionTainted?.(obs);
   }
 
+  /** Production ingestion entrypoint for `VisionCaptureLoop` (`processAmbientFrame`). */
+  async ingestFrame(frame: DeltaVisionFrameInput): Promise<DeltaVisionTickResult> {
+    return this.processAmbientFrame(frame);
+  }
+
   /**
    * Processes one ambient frame through Stage 0 (`64×36` luma delta + OS triggers) and,
    * only when changed & permitted & outside Game Mode, runs Stage 1 multi-frame `describeFrameWindow()`.
+   *
+   * Enforces strict monotonic `generationEpoch` + `AbortController` fencing across EVERY `await`
+   * so delayed/slow async observations finishing after stop, pause, vault lock, Game Mode, or
+   * stop-and-restart NEVER repopulate `rollingSummaries`, `ledger`, `lastObservation`, `visionTainted`,
+   * or latency metrics.
    */
   async processAmbientFrame(frame: DeltaVisionFrameInput): Promise<DeltaVisionTickResult> {
     const startedMs = performance.now();
     const now = frame.timestampMs ?? this.nowMs();
+    const capturedEpoch = this.generationEpoch;
+    const capturedVaultEpoch = this.vaultLockEpoch;
+    const combinedSignal = this.combineSignals([
+      this.epochAbortController.signal,
+      this.vaultAbortController.signal,
+      frame.signal,
+    ]);
+
+    const discardStale = (
+      delta: LumaDeltaScore | null,
+      osTrigger: DeltaVisionOsTrigger | null,
+    ): DeltaVisionTickResult => {
+      this.discardedStaleFrames += 1;
+      return {
+        state: this.getState(),
+        stage0Delta: delta,
+        osTriggerConsumed: osTrigger,
+        vlmInvoked: false,
+        skippedReason: "lifecycle_epoch_discarded",
+        gpuVisionFramesPerSec: this.getGpuVisionFramesPerSec(),
+        observation: null,
+        latencyMs: Math.max(0, Math.round(performance.now() - startedMs)),
+      };
+    };
 
     if (this.opts.isLocked?.() === true) {
       return {
@@ -633,6 +773,10 @@ export class DeltaVisionEngine {
       };
     }
 
+    if (this.isAmbientEpochStale(capturedEpoch, capturedVaultEpoch, combinedSignal)) {
+      return discardStale(null, null);
+    }
+
     // Stage 0: 64×36 luma-block delta computation (< 0.5% CPU)
     const grid =
       frame.lumaGrid64x36 && frame.lumaGrid64x36.length === DELTA_GRID_LEN
@@ -640,6 +784,10 @@ export class DeltaVisionEngine {
         : frame.rawLuma
           ? computeLumaGrid64x36(frame.rawLuma.data, frame.rawLuma.width, frame.rawLuma.height)
           : await extractLumaGrid64x36FromPng(frame.imagePng);
+
+    if (this.isAmbientEpochStale(capturedEpoch, capturedVaultEpoch, combinedSignal)) {
+      return discardStale(null, null);
+    }
 
     const delta = scoreLumaGridDelta(this.prevGrid, grid, this.opts.deltaOptions);
     this.prevGrid = grid;
@@ -701,7 +849,7 @@ export class DeltaVisionEngine {
       };
     }
 
-    // Re-check Game Mode immediately before Stage-1 GPU dispatch!
+    // Re-check Game Mode & lifecycle epoch immediately before Stage-1 GPU dispatch!
     if (this.isGameModeEngaged()) {
       this.gameModeSuppressedFrames += 1;
       await (sidecar.unloadForGameMode ? sidecar.unloadForGameMode() : sidecar.dispose()).catch(() => undefined);
@@ -717,69 +865,90 @@ export class DeltaVisionEngine {
         latencyMs: Math.max(0, Math.round(performance.now() - startedMs)),
       };
     }
+    if (this.isAmbientEpochStale(capturedEpoch, capturedVaultEpoch, combinedSignal)) {
+      return discardStale(delta, pendingTrigger);
+    }
 
     const vlmStartedMs = performance.now();
     this.lastVlmAtMs = now;
     const triggerQuestion = pendingTrigger
       ? `OS event (${pendingTrigger.kind}): ${pendingTrigger.summary}. What changed on screen?`
       : frame.question;
+    const windowSnapshot = [...this.frameWindow];
+    const rollingSnapshot = [...this.rollingSummaries];
 
     let rawVlmOutput: string;
-    if (sidecar.describeFrameWindow) {
-      const res = await sidecar.describeFrameWindow([...this.frameWindow], {
-        mode: "ambient",
-        maxEdgePx: this.ambientMaxEdgePx,
-        rollingSummaryContext: this.rollingSummaries,
-        ...(frame.app ? { appName: frame.app } : {}),
-        ...(frame.windowTitle ? { windowTitle: frame.windowTitle } : {}),
-        ...(triggerQuestion ? { question: triggerQuestion } : {}),
-        dualSlotJson: true,
-        signal: frame.signal,
-      });
-      if (!res) {
-        return {
-          state: this.getState(),
-          stage0Delta: delta,
-          osTriggerConsumed: pendingTrigger,
-          vlmInvoked: false,
-          skippedReason: this.isGameModeEngaged() ? "game_mode_active" : "sidecar_unavailable",
-          gpuVisionFramesPerSec: this.getGpuVisionFramesPerSec(),
-          observation: null,
-          latencyMs: Math.max(0, Math.round(performance.now() - startedMs)),
-        };
+    try {
+      if (sidecar.describeFrameWindow) {
+        const res = await sidecar.describeFrameWindow(windowSnapshot, {
+          mode: "ambient",
+          maxEdgePx: this.ambientMaxEdgePx,
+          rollingSummaryContext: rollingSnapshot,
+          ...(frame.app ? { appName: frame.app } : {}),
+          ...(frame.windowTitle ? { windowTitle: frame.windowTitle } : {}),
+          ...(triggerQuestion ? { question: triggerQuestion } : {}),
+          dualSlotJson: true,
+          signal: combinedSignal,
+        });
+        if (this.isAmbientEpochStale(capturedEpoch, capturedVaultEpoch, combinedSignal)) {
+          return discardStale(delta, pendingTrigger);
+        }
+        if (!res) {
+          return {
+            state: this.getState(),
+            stage0Delta: delta,
+            osTriggerConsumed: pendingTrigger,
+            vlmInvoked: false,
+            skippedReason: this.isGameModeEngaged() ? "game_mode_active" : "sidecar_unavailable",
+            gpuVisionFramesPerSec: this.getGpuVisionFramesPerSec(),
+            observation: null,
+            latencyMs: Math.max(0, Math.round(performance.now() - startedMs)),
+          };
+        }
+        rawVlmOutput = res.text;
+      } else {
+        const desc = await sidecar.describeImage(frame.imagePng, {
+          mode: "screen",
+          maxEdgePx: this.ambientMaxEdgePx,
+          ...(frame.windowTitle ? { windowTitle: frame.windowTitle } : {}),
+          ...(triggerQuestion ? { question: triggerQuestion } : {}),
+          signal: combinedSignal,
+        });
+        if (this.isAmbientEpochStale(capturedEpoch, capturedVaultEpoch, combinedSignal)) {
+          return discardStale(delta, pendingTrigger);
+        }
+        if (!desc) {
+          return {
+            state: this.getState(),
+            stage0Delta: delta,
+            osTriggerConsumed: pendingTrigger,
+            vlmInvoked: false,
+            skippedReason: "sidecar_unavailable",
+            gpuVisionFramesPerSec: this.getGpuVisionFramesPerSec(),
+            observation: null,
+            latencyMs: Math.max(0, Math.round(performance.now() - startedMs)),
+          };
+        }
+        rawVlmOutput = desc;
       }
-      rawVlmOutput = res.text;
-    } else {
-      const desc = await sidecar.describeImage(frame.imagePng, {
-        mode: "screen",
-        maxEdgePx: this.ambientMaxEdgePx,
-        ...(frame.windowTitle ? { windowTitle: frame.windowTitle } : {}),
-        ...(triggerQuestion ? { question: triggerQuestion } : {}),
-        signal: frame.signal,
-      });
-      if (!desc) {
-        return {
-          state: this.getState(),
-          stage0Delta: delta,
-          osTriggerConsumed: pendingTrigger,
-          vlmInvoked: false,
-          skippedReason: "sidecar_unavailable",
-          gpuVisionFramesPerSec: this.getGpuVisionFramesPerSec(),
-          observation: null,
-          latencyMs: Math.max(0, Math.round(performance.now() - startedMs)),
-        };
+    } catch (err) {
+      if (this.isAmbientEpochStale(capturedEpoch, capturedVaultEpoch, combinedSignal)) {
+        return discardStale(delta, pendingTrigger);
       }
-      rawVlmOutput = desc;
+      throw err;
     }
 
     const vlmLatencyMs = Math.max(1, Math.round(performance.now() - vlmStartedMs));
-    this.recordStage1Latency(vlmLatencyMs);
-    this.recentGpuFrameTimestamps.push(this.nowMs());
 
     const pixelAnomalies =
       frame.ocrRegions && frame.ocrRegions.length > 0
         ? await analyzeImageContrastAnomalies(frame.imagePng, frame.ocrRegions)
         : [];
+
+    // Final atomic epoch & lifecycle fence BEFORE mutating ANY state, ledger, summary, taint, or metrics!
+    if (this.isAmbientEpochStale(capturedEpoch, capturedVaultEpoch, combinedSignal)) {
+      return discardStale(delta, pendingTrigger);
+    }
 
     const obs = quarantineVisualObservation({
       source: "delta_vision_ambient",
@@ -793,6 +962,8 @@ export class DeltaVisionEngine {
       precomputedAnomalies: pixelAnomalies,
       atMs: this.nowMs(),
     });
+    this.recordStage1Latency(vlmLatencyMs);
+    this.recentGpuFrameTimestamps.push(this.nowMs());
     this.latchTaintFromObservation(obs);
 
     return {
@@ -809,7 +980,7 @@ export class DeltaVisionEngine {
   /**
    * Explicit owner-triggered visual inspection (hotkey / voice command) using `1280px` edge budget.
    * Permitted even when ambient watching is paused or frozen by Game Mode, and ALWAYS enforces
-   * dual-slot VPI quarantine + `visionTainted: true`.
+   * dual-slot VPI quarantine + `visionTainted: true` + vault-lock epoch fencing.
    */
   async inspectExplicitFrame(
     frames: readonly DeltaVisionFrameInput[],
@@ -825,47 +996,68 @@ export class DeltaVisionEngine {
     const latest = frames[frames.length - 1];
     if (!latest) return null;
 
+    const capturedVaultEpoch = this.vaultLockEpoch;
+    const combinedSignal = this.combineSignals([
+      this.vaultAbortController.signal,
+      options?.signal,
+      latest.signal,
+    ]);
+    const isExplicitStale = (): boolean =>
+      capturedVaultEpoch !== this.vaultLockEpoch ||
+      combinedSignal.aborted ||
+      this.opts.isLocked?.() === true ||
+      this.opts.isHandsOff?.() === true;
+
+    if (isExplicitStale()) return null;
+
     const vlmStartedMs = performance.now();
+    const rollingSnapshot = [...this.rollingSummaries];
     let rawVlmOutput: string;
-    if (sidecar.describeFrameWindow) {
-      const windowItems: VisionFrameWindowItem[] = frames.slice(-this.maxWindowFrames).map((f) => ({
-        imagePng: f.imagePng,
-        timestampMs: f.timestampMs ?? this.nowMs(),
-        ...(f.label ? { label: f.label } : {}),
-        ...(f.windowTitle ? { windowTitle: f.windowTitle } : {}),
-        ...(f.app ? { appName: f.app } : {}),
-      }));
-      const res = await sidecar.describeFrameWindow(windowItems, {
-        mode: "explicit",
-        maxEdgePx: this.explicitMaxEdgePx,
-        rollingSummaryContext: this.rollingSummaries,
-        ...(latest.app ? { appName: latest.app } : {}),
-        ...(latest.windowTitle ? { windowTitle: latest.windowTitle } : {}),
-        ...(options?.question ?? latest.question ? { question: options?.question ?? latest.question } : {}),
-        dualSlotJson: true,
-        signal: options?.signal ?? latest.signal,
-      });
-      if (!res) return null;
-      rawVlmOutput = res.text;
-    } else {
-      const desc = await sidecar.describeImage(latest.imagePng, {
-        mode: "screen",
-        maxEdgePx: this.explicitMaxEdgePx,
-        ...(latest.windowTitle ? { windowTitle: latest.windowTitle } : {}),
-        ...(options?.question ?? latest.question ? { question: options?.question ?? latest.question } : {}),
-        signal: options?.signal ?? latest.signal,
-      });
-      if (!desc) return null;
-      rawVlmOutput = desc;
+    try {
+      if (sidecar.describeFrameWindow) {
+        const windowItems: VisionFrameWindowItem[] = frames.slice(-this.maxWindowFrames).map((f) => ({
+          imagePng: f.imagePng,
+          timestampMs: f.timestampMs ?? this.nowMs(),
+          ...(f.label ? { label: f.label } : {}),
+          ...(f.windowTitle ? { windowTitle: f.windowTitle } : {}),
+          ...(f.app ? { appName: f.app } : {}),
+        }));
+        const res = await sidecar.describeFrameWindow(windowItems, {
+          mode: "explicit",
+          maxEdgePx: this.explicitMaxEdgePx,
+          rollingSummaryContext: rollingSnapshot,
+          ...(latest.app ? { appName: latest.app } : {}),
+          ...(latest.windowTitle ? { windowTitle: latest.windowTitle } : {}),
+          ...(options?.question ?? latest.question ? { question: options?.question ?? latest.question } : {}),
+          dualSlotJson: true,
+          signal: combinedSignal,
+        });
+        if (!res || isExplicitStale()) return null;
+        rawVlmOutput = res.text;
+      } else {
+        const desc = await sidecar.describeImage(latest.imagePng, {
+          mode: "screen",
+          maxEdgePx: this.explicitMaxEdgePx,
+          ...(latest.windowTitle ? { windowTitle: latest.windowTitle } : {}),
+          ...(options?.question ?? latest.question ? { question: options?.question ?? latest.question } : {}),
+          signal: combinedSignal,
+        });
+        if (!desc || isExplicitStale()) return null;
+        rawVlmOutput = desc;
+      }
+    } catch (err) {
+      if (isExplicitStale()) return null;
+      throw err;
     }
 
     const vlmLatencyMs = Math.max(1, Math.round(performance.now() - vlmStartedMs));
-    this.recordStage1Latency(vlmLatencyMs);
 
     const pixelAnomalies =
       latest.ocrRegions && latest.ocrRegions.length > 0
         ? await analyzeImageContrastAnomalies(latest.imagePng, latest.ocrRegions)
         : [];
+
+    if (isExplicitStale()) return null;
 
     const obs = quarantineVisualObservation({
       source: "delta_vision_explicit",
@@ -879,6 +1071,7 @@ export class DeltaVisionEngine {
       precomputedAnomalies: pixelAnomalies,
       atMs: this.nowMs(),
     });
+    this.recordStage1Latency(vlmLatencyMs);
     this.latchTaintFromObservation(obs);
     return obs;
   }
@@ -888,6 +1081,7 @@ export class DeltaVisionEngine {
    * so the Workbench *Vision Scope & Taint* panel reflects every visual turn uniformly.
    */
   recordQuarantinedObservation(obs: VpiQuarantinedObservation): void {
+    if (this.opts.isLocked?.() === true) return;
     this.latchTaintFromObservation(obs);
   }
 
@@ -949,6 +1143,8 @@ export class DeltaVisionEngine {
         totalContrastAnomalies: 0,
         recentAnomalies: [],
         quarantinedLog: [],
+        generationEpoch: this.generationEpoch,
+        discardedStaleFrames: 0,
         lastUpdatedAtMs: this.nowMs(),
       };
     }
@@ -988,25 +1184,29 @@ export class DeltaVisionEngine {
       totalContrastAnomalies: ledgerStats.totalContrastAnomalies,
       recentAnomalies: this.ledger.listRecentAnomalies(12),
       quarantinedLog: this.ledger.listRecent(12),
+      generationEpoch: this.generationEpoch,
+      discardedStaleFrames: this.discardedStaleFrames,
       lastUpdatedAtMs: this.nowMs(),
     };
   }
 
   /**
    * Releases sensitive screen summaries, quarantined OCR/log entries, and transient frame buffers
-   * from RAM when the encrypted vault locks so zero visual excerpts linger in memory while locked.
+   * from RAM when the encrypted vault locks, atomically bumping lifecycle & vault epochs and
+   * aborting every in-flight observation so zero visual excerpts linger or repopulate memory.
    */
   releaseLockedCaches(): void {
+    this.bumpLifecycleEpoch("vault_locked");
+    this.bumpVaultLockEpoch("vault_locked");
     this.clearTransientFrameBuffers();
-    this.rollingSummaries.length = 0;
-    this.ledger.clear();
-    this.visionTaintSource = null;
+    this.wipeObservationState();
     this.activeGameName = null;
   }
 
   async dispose(): Promise<void> {
     this.watchingArmed = false;
     this.paused = false;
+    this.pauseReason = null;
     this.releaseLockedCaches();
   }
 }

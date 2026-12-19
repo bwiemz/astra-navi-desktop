@@ -353,11 +353,113 @@ function normalizeKey(raw: string): string {
   return raw.trim().toLowerCase().replace(/\s+/g, " ");
 }
 
+const STRICT_ISO_TIMESTAMP_RE =
+  /^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?(Z|[+-]\d{2}:\d{2}))?$/i;
+
+function isLeapYear(year: number): boolean {
+  return (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+}
+
+function daysInMonth(year: number, month: number): number {
+  if (month === 2) return isLeapYear(year) ? 29 : 28;
+  if (month === 4 || month === 6 || month === 9 || month === 11) return 30;
+  return 31;
+}
+
+/**
+ * Strictly validates an ISO-8601 date (`YYYY-MM-DD`) or UTC/offset datetime
+ * (`YYYY-MM-DDTHH:mm:ss(.sss)?(Z|±HH:MM)`), rejecting calendar rollovers (e.g. Feb 30) and `NaN`.
+ */
+export function parseStrictIsoTimestamp(
+  raw: string,
+  fieldName: string,
+): { readonly iso: string; readonly ms: number } {
+  if (typeof raw !== "string") {
+    throw new Error(`Invalid ${fieldName}: expected ISO-8601 timestamp string.`);
+  }
+  const trimmed = raw.trim();
+  const m = STRICT_ISO_TIMESTAMP_RE.exec(trimmed);
+  if (!m) {
+    throw new Error(
+      `Invalid ${fieldName} "${trimmed.slice(0, 64)}": expected strict ISO-8601 timestamp.`,
+    );
+  }
+  const year = Number.parseInt(m[1] ?? "", 10);
+  const month = Number.parseInt(m[2] ?? "", 10);
+  const day = Number.parseInt(m[3] ?? "", 10);
+  if (month < 1 || month > 12 || day < 1 || day > daysInMonth(year, month)) {
+    throw new Error(`Invalid calendar date in ${fieldName} "${trimmed.slice(0, 64)}".`);
+  }
+  if (m[4] !== undefined) {
+    const hour = Number.parseInt(m[4], 10);
+    const minute = Number.parseInt(m[5] ?? "", 10);
+    const second = m[6] !== undefined ? Number.parseInt(m[6], 10) : 0;
+    if (hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59) {
+      throw new Error(`Invalid time-of-day in ${fieldName} "${trimmed.slice(0, 64)}".`);
+    }
+    const tz = m[8] ?? "";
+    if (tz !== "Z" && tz !== "z") {
+      const tzH = Number.parseInt(tz.slice(1, 3), 10);
+      const tzM = Number.parseInt(tz.slice(4, 6), 10);
+      if (tzH > 23 || tzM > 59) {
+        throw new Error(`Invalid timezone offset in ${fieldName} "${trimmed.slice(0, 64)}".`);
+      }
+    }
+  }
+  const ms = Date.parse(trimmed);
+  if (!Number.isFinite(ms)) {
+    throw new Error(`Unparseable ${fieldName} "${trimmed.slice(0, 64)}".`);
+  }
+  return { iso: trimmed, ms };
+}
+
+function parseOptionalQueryTimestampMs(
+  raw: string | number | null | undefined,
+  fieldName: string,
+): number | null {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw === "number") {
+    if (!Number.isFinite(raw)) {
+      throw new Error(`Invalid ${fieldName}: expected finite epoch milliseconds.`);
+    }
+    return raw;
+  }
+  if (typeof raw === "string") {
+    if (raw.trim().length === 0) return null;
+    return parseStrictIsoTimestamp(raw, fieldName).ms;
+  }
+  throw new Error(`Invalid ${fieldName}: expected ISO-8601 string or finite epoch milliseconds.`);
+}
+
 function parseTimestampMs(raw: string | number | null | undefined): number | null {
   if (raw === null || raw === undefined) return null;
   if (typeof raw === "number") return Number.isFinite(raw) ? raw : null;
   const parsed = Date.parse(raw);
   return Number.isFinite(parsed) ? parsed : null;
+}
+
+function validateStringListInput(
+  raw: readonly string[] | undefined,
+  fieldName: string,
+  maxItems: number,
+  maxChars: number,
+): string[] {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw)) {
+    throw new Error(`Invalid ${fieldName}: expected string array.`);
+  }
+  if (raw.length > maxItems) {
+    throw new Error(`Invalid ${fieldName}: exceeds maximum length of ${maxItems} items.`);
+  }
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string") {
+      throw new Error(`Invalid ${fieldName}: every entry must be a string.`);
+    }
+    const cleaned = cleanText(item, maxChars);
+    if (cleaned) out.push(cleaned);
+  }
+  return out;
 }
 
 function cleanText(raw: string, maxChars: number): string {
@@ -568,9 +670,15 @@ export class ProjectKnowledgeGraphStore {
   }
 
   /**
-   * Records a bi-temporal project fact (`validFrom`/`validTo` + `ingestedAt`/`source`/`supersededBy`).
-   * Automatically invalidates any previously active fact sharing `(projectId, entity, attribute)`
-   * when its value changes or `supersedesId` is provided, preserving full temporal history.
+   * Records a bi-temporal project fact (`validFrom`/`validTo` + `ingestedAt`/`source`/`supersededBy`)
+   * transactionally:
+   * - Validates all fields, strict ISO-8601 timestamps (`validTo > validFrom`), `supersedesId`,
+   *   and `ProjectFactNodeSchema` BEFORE staging any mutations.
+   * - Maintains non-overlapping chronological half-open intervals `[validFrom, validTo)` per
+   *   `(projectId, entity, attribute)` slot so future-dated facts never prematurely supersede
+   *   currently active facts and historical backfills never displace newer current facts.
+   * - Applies all interval mutations onto a staged clone and commits `this.state` ONLY AFTER
+   *   `persistInternal(stagedState)` succeeds (zero in-memory or on-disk corruption on error).
    */
   async recordFact(input: RecordProjectFactInput): Promise<{
     fact: ProjectFactNode;
@@ -578,7 +686,17 @@ export class ProjectKnowledgeGraphStore {
   }> {
     return this.runSerialized(async () => {
       const state = await this.loadInternal();
-      const projectId = cleanText(input.projectId, 128);
+
+      // ── 1. Validate EVERY input field before touching state or disk ──
+      if (
+        typeof input.projectId !== "string" ||
+        typeof input.entity !== "string" ||
+        typeof input.attribute !== "string" ||
+        typeof input.value !== "string"
+      ) {
+        throw new Error("Project fact requires string projectId, entity, attribute, and value.");
+      }
+      const projectId = ProjectKnowledgeGraphStore.assertSafeProjectId(input.projectId);
       const entity = cleanText(input.entity, 180);
       const attribute = cleanText(input.attribute, 180);
       const value = cleanText(input.value, 4000);
@@ -586,40 +704,86 @@ export class ProjectKnowledgeGraphStore {
         throw new Error("Project fact requires non-empty projectId, entity, attribute, and value.");
       }
 
-      const nowIso = new Date(this.nowMs()).toISOString();
-      const validFrom = input.validFrom ?? nowIso;
-      const explicitValidTo = input.validTo ?? null;
-      const ingestedAt = input.ingestedAt ?? nowIso;
-      const id = input.id?.trim() || `pfact-${randomUUID().slice(0, 12)}`;
+      const nowMs = this.nowMs();
+      const nowIso = new Date(nowMs).toISOString();
 
-      this.ensureProjectMeta(state, projectId, {
-        ...(input.projectName ? { name: input.projectName } : {}),
-        ...(input.branch ? { defaultBranch: input.branch } : {}),
-      });
+      const validFromParsed =
+        input.validFrom !== undefined
+          ? parseStrictIsoTimestamp(input.validFrom, "validFrom")
+          : { iso: nowIso, ms: nowMs };
+      const explicitValidToParsed =
+        input.validTo !== undefined && input.validTo !== null
+          ? parseStrictIsoTimestamp(input.validTo, "validTo")
+          : null;
+      if (explicitValidToParsed !== null && explicitValidToParsed.ms <= validFromParsed.ms) {
+        throw new Error(
+          `Project fact validTo ("${explicitValidToParsed.iso}") must be strictly later than validFrom ("${validFromParsed.iso}").`,
+        );
+      }
+      const ingestedAtParsed =
+        input.ingestedAt !== undefined
+          ? parseStrictIsoTimestamp(input.ingestedAt, "ingestedAt")
+          : { iso: nowIso, ms: nowMs };
 
-      const normEntity = normalizeKey(entity);
-      const normAttr = normalizeKey(attribute);
-      const supersededIds: string[] = [];
+      let id: string;
+      if (input.id !== undefined) {
+        if (typeof input.id !== "string" || input.id.trim().length === 0) {
+          throw new Error("Project fact id, when provided, must be a non-empty string.");
+        }
+        id = input.id.trim();
+        if (state.facts.some((f) => f.id === id)) {
+          throw new Error(`Project fact id "${id.slice(0, 64)}" already exists.`);
+        }
+      } else {
+        id = `pfact-${randomUUID().slice(0, 12)}`;
+      }
 
-      for (const existing of state.facts) {
-        if (existing.projectId !== projectId) continue;
-        if (existing.supersededBy !== null) continue;
-
-        const matchesExplicit = Boolean(input.supersedesId && existing.id === input.supersedesId);
-        const matchesSameSlot =
-          normalizeKey(existing.entity) === normEntity &&
-          normalizeKey(existing.attribute) === normAttr &&
-          normalizeKey(existing.value) !== normalizeKey(value);
-
-        if (matchesExplicit || matchesSameSlot) {
-          existing.validTo = validFrom;
-          existing.supersededBy = id;
-          existing.supersededAt = ingestedAt;
-          supersededIds.push(existing.id);
+      let explicitSupersedesId: string | null = null;
+      if (input.supersedesId !== undefined) {
+        if (typeof input.supersedesId !== "string" || input.supersedesId.trim().length === 0) {
+          throw new Error("Project fact supersedesId, when provided, must be a non-empty string.");
+        }
+        explicitSupersedesId = input.supersedesId.trim();
+        const existingTarget = state.facts.find((f) => f.id === explicitSupersedesId);
+        if (!existingTarget || existingTarget.projectId !== projectId) {
+          throw new Error(
+            `Cannot supersede unknown fact "${explicitSupersedesId.slice(0, 64)}" in project "${projectId}".`,
+          );
+        }
+        const targetValidFromMs = parseTimestampMs(existingTarget.validFrom);
+        if (targetValidFromMs !== null && validFromParsed.ms < targetValidFromMs) {
+          throw new Error(
+            `Cannot supersede fact "${explicitSupersedesId.slice(0, 64)}" with an earlier validFrom ("${validFromParsed.iso}" < "${existingTarget.validFrom}").`,
+          );
         }
       }
 
-      const fact = ProjectFactNodeSchema.parse({
+      const relatedFiles = validateStringListInput(input.relatedFiles, "relatedFiles", 64, 320);
+      const relatedSymbols = validateStringListInput(input.relatedSymbols, "relatedSymbols", 64, 180);
+      const tags = validateStringListInput(input.tags, "tags", 32, 80);
+      const baseProvenanceParents = validateStringListInput(
+        input.provenanceParents,
+        "provenanceParents",
+        64,
+        128,
+      );
+
+      if (input.summary !== undefined && typeof input.summary !== "string") {
+        throw new Error("Project fact summary, when provided, must be a string.");
+      }
+      if (input.branch !== undefined && input.branch !== null && typeof input.branch !== "string") {
+        throw new Error("Project fact branch, when provided, must be a string or null.");
+      }
+      if (
+        input.commitSha !== undefined &&
+        input.commitSha !== null &&
+        typeof input.commitSha !== "string"
+      ) {
+        throw new Error("Project fact commitSha, when provided, must be a string or null.");
+      }
+
+      // Pre-validate candidate schema before allocating staged copy or mutating any slot.
+      const preValidatedBase = ProjectFactNodeSchema.parse({
         id,
         partition: OWNER_PROJECTS_PARTITION,
         projectId,
@@ -628,47 +792,222 @@ export class ProjectKnowledgeGraphStore {
         value,
         summary: cleanText(input.summary ?? `${entity} · ${attribute}: ${value}`, 4000),
         kind: input.kind ?? "architecture_decision",
-        validFrom,
-        validTo: explicitValidTo,
-        explicitValidTo,
-        ingestedAt,
+        validFrom: validFromParsed.iso,
+        validTo: explicitValidToParsed?.iso ?? null,
+        explicitValidTo: explicitValidToParsed?.iso ?? null,
+        ingestedAt: ingestedAtParsed.iso,
         source: input.source ?? "owner_direct",
         supersededBy: null,
         supersededAt: null,
         branch: input.branch ? cleanText(input.branch, 160) : null,
         commitSha: input.commitSha ? cleanText(input.commitSha, 64) : null,
-        relatedFiles: (input.relatedFiles ?? []).map((f) => cleanText(f, 320)).filter(Boolean),
-        relatedSymbols: (input.relatedSymbols ?? []).map((s) => cleanText(s, 180)).filter(Boolean),
-        tags: (input.tags ?? []).map((t) => cleanText(t, 80)).filter(Boolean),
-        provenanceParents: [
-          ...new Set([...(input.provenanceParents ?? []), ...supersededIds]),
-        ].slice(0, 64),
+        relatedFiles,
+        relatedSymbols,
+        tags,
+        provenanceParents: [...new Set(baseProvenanceParents)].slice(0, 64),
       });
 
-      state.facts.push(fact);
-      await this.persistInternal(state);
+      // ── 2. Apply chronological bi-temporal interval updates onto a staged clone ──
+      const stagedState: ProjectKnowledgeGraphState = structuredClone(state);
+      this.ensureProjectMeta(stagedState, projectId, {
+        ...(input.projectName ? { name: input.projectName } : {}),
+        ...(input.branch ? { defaultBranch: input.branch } : {}),
+      });
+
+      const normEntity = normalizeKey(entity);
+      const normAttr = normalizeKey(attribute);
+      const newValidFromMs = validFromParsed.ms;
+      const newIngestedAtMs = ingestedAtParsed.ms;
+      const isFutureFact = newValidFromMs > nowMs;
+
+      const supersededIdSet = new Set<string>();
+      let candidateValidTo: string | null = preValidatedBase.explicitValidTo;
+      const explicitValidToMs: number | null = explicitValidToParsed?.ms ?? null;
+      let candidateSupersededBy: string | null = null;
+      let candidateSupersededAt: string | null = null;
+
+      interface IndexedSlotFact {
+        readonly fact: ProjectFactNode;
+        readonly index: number;
+        readonly validFromMs: number;
+        readonly validToMs: number | null;
+        readonly ingestedAtMs: number;
+      }
+
+      const slotFacts: IndexedSlotFact[] = [];
+      for (let idx = 0; idx < stagedState.facts.length; idx += 1) {
+        const existing = stagedState.facts[idx];
+        if (!existing) continue;
+        if (existing.projectId !== projectId) continue;
+        if (
+          normalizeKey(existing.entity) !== normEntity ||
+          normalizeKey(existing.attribute) !== normAttr
+        ) {
+          continue;
+        }
+        const existingValidFromMs = parseTimestampMs(existing.validFrom) ?? 0;
+        const existingValidToMs = parseTimestampMs(existing.validTo);
+        // Skip already-replaced zero-width tombstones (`validTo <= validFrom`).
+        if (existingValidToMs !== null && existingValidToMs <= existingValidFromMs) {
+          continue;
+        }
+        slotFacts.push({
+          fact: existing,
+          index: idx,
+          validFromMs: existingValidFromMs,
+          validToMs: existingValidToMs,
+          ingestedAtMs: parseTimestampMs(existing.ingestedAt) ?? 0,
+        });
+      }
+
+      slotFacts.sort(
+        (a, b) =>
+          a.validFromMs - b.validFromMs ||
+          a.ingestedAtMs - b.ingestedAtMs ||
+          a.index - b.index,
+      );
+
+      const sameTimestampFacts = slotFacts.filter((s) => s.validFromMs === newValidFromMs);
+      const newerIngestedSameTs = sameTimestampFacts.find((s) => s.ingestedAtMs > newIngestedAtMs);
+
+      if (newerIngestedSameTs) {
+        // Older-ingested record for a timestamp already superseded by a newer ingestion.
+        candidateValidTo = newerIngestedSameTs.fact.validFrom;
+        candidateSupersededBy = newerIngestedSameTs.fact.id;
+        candidateSupersededAt = newerIngestedSameTs.fact.ingestedAt;
+      } else {
+        // Same-timestamp replacement: newer (or equal-ingested later) version replaces older ones.
+        for (const s of sameTimestampFacts) {
+          s.fact.validTo = validFromParsed.iso;
+          s.fact.supersededBy = id;
+          s.fact.supersededAt = ingestedAtParsed.iso;
+          supersededIdSet.add(s.fact.id);
+        }
+
+        // Historical backfill / pre-future insertion: NEVER displace or supersede any strictly newer fact!
+        const nextNewer = slotFacts.find((s) => s.validFromMs > newValidFromMs) ?? null;
+        if (nextNewer) {
+          const nextNewerTruncatesCandidate =
+            explicitValidToMs === null || nextNewer.validFromMs < explicitValidToMs;
+          if (nextNewerTruncatesCandidate) {
+            candidateValidTo = nextNewer.fact.validFrom;
+            if (nextNewer.validFromMs <= nowMs) {
+              candidateSupersededBy = nextNewer.fact.id;
+              candidateSupersededAt =
+                nextNewer.ingestedAtMs >= newIngestedAtMs
+                  ? nextNewer.fact.ingestedAt
+                  : ingestedAtParsed.iso;
+            }
+          }
+        }
+
+        // Reconcile strictly preceding facts whose interval extends past `newValidFromMs`.
+        for (const s of slotFacts) {
+          if (s.validFromMs >= newValidFromMs) continue;
+          const overlapsNewStart = s.validToMs === null || s.validToMs > newValidFromMs;
+          if (!overlapsNewStart) continue;
+
+          s.fact.validTo = validFromParsed.iso;
+          if (!isFutureFact) {
+            s.fact.supersededBy = id;
+            s.fact.supersededAt =
+              s.ingestedAtMs >= newIngestedAtMs ? s.fact.ingestedAt : ingestedAtParsed.iso;
+            supersededIdSet.add(s.fact.id);
+          }
+        }
+      }
+
+      // Apply explicit `supersedesId` (supports cross-slot explicit supersession cleanly).
+      if (explicitSupersedesId) {
+        const explicitTarget = stagedState.facts.find((f) => f.id === explicitSupersedesId);
+        if (explicitTarget && !supersededIdSet.has(explicitTarget.id)) {
+          const targetValidToMs = parseTimestampMs(explicitTarget.validTo);
+          if (targetValidToMs === null || targetValidToMs > newValidFromMs) {
+            explicitTarget.validTo = validFromParsed.iso;
+          }
+          if (!isFutureFact) {
+            explicitTarget.supersededBy = id;
+            explicitTarget.supersededAt = ingestedAtParsed.iso;
+            supersededIdSet.add(explicitTarget.id);
+          }
+        }
+      }
+
+      const supersededIds = [...supersededIdSet];
+      const fact = ProjectFactNodeSchema.parse({
+        ...preValidatedBase,
+        validTo: candidateValidTo,
+        supersededBy: candidateSupersededBy,
+        supersededAt: candidateSupersededAt,
+        provenanceParents: [...new Set([...baseProvenanceParents, ...supersededIds])].slice(0, 64),
+      });
+
+      stagedState.facts.push(fact);
+      // Validate full staged state ceiling (e.g. max 20,000 facts) before persisting.
+      ProjectKnowledgeGraphStateSchema.parse(stagedState);
+
+      // ── 3. Persist staged clone FIRST; commit `this.state` ONLY after persistence succeeds ──
+      await this.persistInternal(stagedState);
+      this.state = stagedState;
       return { fact: structuredClone(fact), supersededIds };
     });
   }
 
   /**
-   * Queries bi-temporal facts with exact point-in-time `(asOfValid, asOfIngested)` time-travel
-   * or active-only filtering (zero stale superseded contradictions).
+   * Queries bi-temporal facts with exact point-in-time `(asOfValid, asOfIngested)` half-open
+   * `[validFrom, validTo)` chronology (defaulting `asOfValid` to `nowMs()` so future-dated facts
+   * never appear active prematurely and superseded/backfilled history never contradicts current facts).
    */
   async queryFacts(query: ProjectFactQueryInput = {}): Promise<ProjectFactNode[]> {
     return this.runSerialized(async () => {
       const state = await this.loadInternal();
       const limit = Math.max(1, Math.min(500, Math.trunc(query.limit ?? 100)));
-      const asOfValidMs = parseTimestampMs(query.asOfValid);
-      const asOfIngestedMs = parseTimestampMs(query.asOfIngested);
+      const nowMs = this.nowMs();
+      const asOfValidMs = parseOptionalQueryTimestampMs(query.asOfValid, "asOfValid");
+      const asOfIngestedMs = parseOptionalQueryTimestampMs(query.asOfIngested, "asOfIngested");
       const includeSuperseded = query.includeSuperseded === true;
+      const effectiveAsOfValidMs = asOfValidMs ?? nowMs;
       const entityNeedle = query.entity ? normalizeKey(query.entity) : "";
       const attrNeedle = query.attribute ? normalizeKey(query.attribute) : "";
       const tokens = query.query ? tokenizeSearch(query.query) : [];
 
+      // When querying at a historical `asOfIngestedMs`, pre-index all facts' ingestion timestamps
+      // and all facts known as of `asOfIngestedMs` by `(projectId, entity, attribute)` so we
+      // reconstruct exact interval bounds and supersession visibility as known at that timestamp.
+      let factIngestedMsById: Map<string, number> | null = null;
+      let slotKnownAtIngest: Map<
+        string,
+        Array<{ readonly id: string; readonly index: number; readonly validFromMs: number; readonly ingestedMs: number }>
+      > | null = null;
+      if (asOfIngestedMs !== null) {
+        factIngestedMsById = new Map();
+        slotKnownAtIngest = new Map();
+        for (let idx = 0; idx < state.facts.length; idx += 1) {
+          const f = state.facts[idx];
+          if (!f) continue;
+          const fIngestedMs = parseTimestampMs(f.ingestedAt) ?? 0;
+          factIngestedMsById.set(f.id, fIngestedMs);
+          if (fIngestedMs > asOfIngestedMs) continue;
+          const slotKey = `${f.projectId}\0${normalizeKey(f.entity)}\0${normalizeKey(f.attribute)}`;
+          let bucket = slotKnownAtIngest.get(slotKey);
+          if (!bucket) {
+            bucket = [];
+            slotKnownAtIngest.set(slotKey, bucket);
+          }
+          bucket.push({
+            id: f.id,
+            index: idx,
+            validFromMs: parseTimestampMs(f.validFrom) ?? 0,
+            ingestedMs: fIngestedMs,
+          });
+        }
+      }
+
       const matches: Array<{ fact: ProjectFactNode; score: number }> = [];
 
-      for (const fact of state.facts) {
+      for (let idx = 0; idx < state.facts.length; idx += 1) {
+        const fact = state.facts[idx];
+        if (!fact) continue;
         if (query.projectId && fact.projectId !== query.projectId) continue;
         if (query.kind && fact.kind !== query.kind) continue;
         if (entityNeedle && !normalizeKey(fact.entity).includes(entityNeedle)) continue;
@@ -682,22 +1021,59 @@ export class ProjectKnowledgeGraphStore {
           continue;
         }
 
-        // Determine whether supersession was known as of `asOfIngestedMs`.
+        // Determine whether supersession & interval bounding were known as of `asOfIngestedMs`
+        // (verifying BOTH `supersededAt <= asOfIngestedMs` AND the superseding fact's own
+        // `ingestedAt <= asOfIngestedMs` so future-ingested superseding facts never leak backward!).
+        const supersederIngestedMs =
+          asOfIngestedMs !== null && fact.supersededBy !== null
+            ? (factIngestedMsById?.get(fact.supersededBy) ?? null)
+            : null;
         const supersededKnown =
           fact.supersededBy !== null &&
           (asOfIngestedMs === null ||
-            (supersededAtMs !== null && supersededAtMs <= asOfIngestedMs));
+            (supersededAtMs !== null &&
+              supersededAtMs <= asOfIngestedMs &&
+              (supersederIngestedMs === null || supersederIngestedMs <= asOfIngestedMs)));
 
-        const effectiveValidToIso = supersededKnown ? fact.validTo : fact.explicitValidTo;
-        const effectiveValidToMs = parseTimestampMs(effectiveValidToIso);
+        let effectiveValidToMs: number | null;
+        if (asOfIngestedMs === null) {
+          effectiveValidToMs = parseTimestampMs(fact.validTo);
+        } else {
+          effectiveValidToMs = parseTimestampMs(fact.explicitValidTo);
+          if (supersededKnown) {
+            const storedValidToMs = parseTimestampMs(fact.validTo);
+            if (
+              storedValidToMs !== null &&
+              (effectiveValidToMs === null || storedValidToMs < effectiveValidToMs)
+            ) {
+              effectiveValidToMs = storedValidToMs;
+            }
+          }
+          const slotKey = `${fact.projectId}\0${normalizeKey(fact.entity)}\0${normalizeKey(fact.attribute)}`;
+          const peers = slotKnownAtIngest?.get(slotKey) ?? [];
+          for (const peer of peers) {
+            if (peer.id === fact.id) continue;
+            if (peer.validFromMs > validFromMs) {
+              if (effectiveValidToMs === null || peer.validFromMs < effectiveValidToMs) {
+                effectiveValidToMs = peer.validFromMs;
+              }
+            } else if (
+              peer.validFromMs === validFromMs &&
+              (peer.ingestedMs > ingestedMs || (peer.ingestedMs === ingestedMs && peer.index > idx))
+            ) {
+              effectiveValidToMs = validFromMs;
+            }
+          }
+        }
 
-        if (asOfValidMs !== null) {
-          if (validFromMs > asOfValidMs) continue;
-          if (effectiveValidToMs !== null && effectiveValidToMs <= asOfValidMs) continue;
+        const enforceValidInterval = !includeSuperseded || asOfValidMs !== null;
+        if (enforceValidInterval) {
+          // Strict half-open interval `[validFrom, validTo)` against `effectiveAsOfValidMs`:
+          // - Future facts (`validFromMs > effectiveAsOfValidMs`) are NEVER returned prematurely.
+          // - Superseded/expired facts (`effectiveValidToMs <= effectiveAsOfValidMs`) are excluded.
+          if (validFromMs > effectiveAsOfValidMs) continue;
+          if (effectiveValidToMs !== null && effectiveValidToMs <= effectiveAsOfValidMs) continue;
           if (!includeSuperseded && supersededKnown && effectiveValidToMs === null) continue;
-        } else if (!includeSuperseded) {
-          if (supersededKnown) continue;
-          if (effectiveValidToMs !== null && effectiveValidToMs <= this.nowMs()) continue;
         }
 
         let score = supersededKnown ? 1 : 10;
@@ -727,6 +1103,9 @@ export class ProjectKnowledgeGraphStore {
 
       matches.sort((a, b) => {
         if (b.score !== a.score) return b.score - a.score;
+        const bMs = parseTimestampMs(b.fact.validFrom) ?? 0;
+        const aMs = parseTimestampMs(a.fact.validFrom) ?? 0;
+        if (bMs !== aMs) return bMs - aMs;
         return b.fact.validFrom.localeCompare(a.fact.validFrom);
       });
 

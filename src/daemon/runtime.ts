@@ -2132,6 +2132,7 @@ export class AstraDaemon {
     this.config.onChange = () => {
       if (this.config.value.handsOff) {
         void this.pauseActiveQueueJobs("hands-off enabled");
+        void this.v5Handlers.visionVpi.pause("hands-off").catch(() => undefined);
       }
       this.syncDreamingTimer();
       const emb = this.getStageEmbodimentConfig();

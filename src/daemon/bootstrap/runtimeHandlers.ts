@@ -370,8 +370,17 @@ export function createDaemonRuntimeHandlers(
     getStationContinuityHub: () => daemon.getReach()?.station?.continuityHub ?? null,
     getCompiledSkills: () => daemon.getCompiledSkills(),
     getScreenTimeline: () => daemon.getScreenTimeline(),
-    getVisionSidecar: () => daemon.getVisionSidecar(),
+    getVisionSidecar: () => options.visionSidecarOverride ?? daemon.getVisionSidecar(),
     getReach: () => daemon.getReach(),
+    getPlatformAdapter: () => daemon.getPlatformAdapter(),
+    getScratchDir: () => ctx.getTransientDirs()?.scratch ?? null,
+    ...(options.activeWindowProbe ? { activeWindowProbe: options.activeWindowProbe } : {}),
+    ...(options.visionCaptureProvider
+      ? { visionCaptureProvider: options.visionCaptureProvider }
+      : {}),
+    ...(options.visionCaptureIntervalMs !== undefined
+      ? { visionCaptureIntervalMs: options.visionCaptureIntervalMs }
+      : {}),
   });
 
   const configRecovery = createConfigRecoveryHandlers({

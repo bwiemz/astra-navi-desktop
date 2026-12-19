@@ -9,6 +9,7 @@ import type { Brain, BrainDeps } from "../core/brain.ts";
 import type { ConfigStore } from "../core/config.ts";
 import type { PhoneRunner } from "../core/phone.ts";
 import type { DataRoutingPolicy } from "../core/dataRoutingPolicy.ts";
+import type { DeltaVisionSidecarAdapter } from "../core/deltaVisionEngine.ts";
 import type { EncryptedStore, KeyringSecretBackend } from "../core/encryptedStore.ts";
 import type { LocalEngine, EngineStatus } from "../core/engine.ts";
 import type { GameWatch } from "../core/gameWatch.ts";
@@ -33,6 +34,7 @@ import type { Recall } from "../core/recall.ts";
 import type { LocalSecretBackendProbe } from "../core/secrets.ts";
 import type { HerStore } from "../core/store.ts";
 import type { TurnTrace } from "../core/trace.ts";
+import type { VisionCaptureProvider } from "../core/visionCaptureLoop.ts";
 import type { KokoroLikeEngine } from "../core/voice/onnxVoice.ts";
 import type { readWebPage, SearchResult } from "../core/web.ts";
 import type { SelfCheckResult } from "../core/selfCheck.ts";
@@ -199,6 +201,12 @@ export interface AstraDaemonOptions {
   sdftCandidateEvaluator?: SdftOvernightCandidateEvaluator;
   /** Replaces the desktop's window list for the screen timeline observer (tests). */
   activeWindowProbe?: () => Promise<ActiveWindowInfo | null>;
+  /** Optional injectable screen capture provider for Continuous Delta-Vision (`VisionCaptureLoop`). */
+  visionCaptureProvider?: VisionCaptureProvider;
+  /** Optional ambient capture interval override in ms (clamped >= 1000ms for <= 1 Hz ambient cadence). */
+  visionCaptureIntervalMs?: number;
+  /** Optional injectable DeltaVisionSidecarAdapter override for deterministic daemon vision tests. */
+  visionSidecarOverride?: DeltaVisionSidecarAdapter;
   /** Explicit closed allowlist of user-configured towns exempt from weather MCP10 egress checks. */
   weatherAllowedPlaces?: readonly string[] | (() => readonly string[]);
   /**
