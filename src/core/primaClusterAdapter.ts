@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
-import { connect as tcpConnect, type AddressInfo } from "node:net";
-import { createServer as createTlsServer, type Server as TlsServer, type TLSSocket } from "node:tls";
+import { connect as tcpConnect } from "node:net";
+import type { TLSSocket } from "node:tls";
 import {
   ClusterJsonFrameDecoder,
   connectPinnedPqcMtlsSocket,
@@ -11,8 +11,7 @@ import {
   type HomeClusterFabricManager,
   type HomeClusterRejectionCode,
 } from "./homeClusterFabric.ts";
-import { certDerSha256, fingerprintsEqual } from "./lanOffload.ts";
-import { assertPqcTlsHandshake, buildPqcTlsServerOptions, PQC_TLS_HYBRID_GROUP } from "./pqcTls.ts";
+import { PQC_TLS_HYBRID_GROUP } from "./pqcTls.ts";
 import { normalizeCertFingerprintSha256 } from "./tailscaleMesh.ts";
 
 /**
@@ -34,12 +33,46 @@ import { normalizeCertFingerprintSha256 } from "./tailscaleMesh.ts";
  */
 
 export const CLUSTER_BACKEND_KINDS = [
+  "llama-server",
+  "rpc-server",
+  "prima.cpp",
+  "mlx-distributed-byo",
+  "exo-external-byo",
   "prima_cpp_prp",
   "llama_cpp_rpc",
   "mlx_distributed_byo",
   "exo_byo",
 ] as const;
 export type ClusterBackendKind = (typeof CLUSTER_BACKEND_KINDS)[number];
+
+export const CONFIGURED_CLUSTER_BACKENDS = [
+  "llama-server",
+  "rpc-server",
+  "prima.cpp",
+  "mlx-distributed-byo",
+  "exo-external-byo",
+] as const;
+export type ConfiguredClusterBackend = (typeof CONFIGURED_CLUSTER_BACKENDS)[number];
+
+/** Normalizes legacy/internal backend IDs onto the canonical production backend enum. */
+export function normalizeClusterBackendKind(kind: ClusterBackendKind): ConfiguredClusterBackend {
+  switch (kind) {
+    case "prima_cpp_prp":
+    case "prima.cpp":
+      return "prima.cpp";
+    case "llama_cpp_rpc":
+    case "rpc-server":
+      return "rpc-server";
+    case "mlx_distributed_byo":
+    case "mlx-distributed-byo":
+      return "mlx-distributed-byo";
+    case "exo_byo":
+    case "exo-external-byo":
+      return "exo-external-byo";
+    case "llama-server":
+      return "llama-server";
+  }
+}
 
 export type ClusterAdapterRejectionCode =
   | HomeClusterRejectionCode
@@ -157,17 +190,21 @@ export function validateClusterBackendConfig(raw: unknown): ClusterBackendValida
     return { ok: false, code: "INVALID_BACKEND", reason: `Unknown cluster backend kind "${String(kind)}".` };
   }
   const typedKind = kind as ClusterBackendKind;
-  const external = typedKind === "mlx_distributed_byo" || typedKind === "exo_byo";
+  const external =
+    typedKind === "mlx_distributed_byo" ||
+    typedKind === "exo_byo" ||
+    typedKind === "mlx-distributed-byo" ||
+    typedKind === "exo-external-byo";
   const spawnKey = SPAWN_OR_BUNDLE_KEYS.find((k) => cfg[k] !== undefined && cfg[k] !== false && cfg[k] !== null);
   if (spawnKey) {
-    if (typedKind === "exo_byo") {
+    if (typedKind === "exo_byo" || typedKind === "exo-external-byo") {
       return {
         ok: false,
         code: spawnKey === "bundled" || spawnKey === "bundle" ? "EXO_BUNDLE_REFUSED" : "LOCAL_PYTHON_SPAWN_REFUSED",
         reason: `Refused exo config key "${spawnKey}": exo is Python and is NEVER bundled or spawned by Astra — point to an external pinned-TLS endpoint you run yourself.`,
       };
     }
-    if (typedKind === "mlx_distributed_byo") {
+    if (typedKind === "mlx_distributed_byo" || typedKind === "mlx-distributed-byo") {
       return {
         ok: false,
         code: "LOCAL_PYTHON_SPAWN_REFUSED",
@@ -177,14 +214,14 @@ export function validateClusterBackendConfig(raw: unknown): ClusterBackendValida
     return {
       ok: false,
       code: "LOCAL_SPAWN_REFUSED",
-      reason: `Refused ${typedKind} config key "${spawnKey}": Astra never spawns cluster workers; run prima.cpp / rpc-server yourself behind its pinned-mTLS terminator.`,
+      reason: `Refused ${typedKind} config key "${spawnKey}": Astra never spawns cluster workers; run prima.cpp / rpc-server / llama-server yourself behind its pinned-mTLS terminator.`,
     };
   }
   const id = typeof cfg["id"] === "string" ? cfg["id"].trim() : "";
   if (!SAFE_ID_RE.test(id)) {
     return { ok: false, code: "INVALID_BACKEND", reason: "Backend id must match [a-zA-Z0-9._-]{1,64}." };
   }
-  const pin = normalizePin(cfg["expectedServerCertSha256"]);
+  const pin = normalizePin(cfg["expectedServerCertSha256"] ?? cfg["certPinSha256"]);
   if (!pin) {
     return {
       ok: false,
@@ -195,14 +232,25 @@ export function validateClusterBackendConfig(raw: unknown): ClusterBackendValida
   let address: string;
   let port: number;
   let endpointUrl: string | null = null;
-  if (external) {
+  if (external && typeof cfg["endpoint"] === "string" && cfg["endpoint"].trim().length > 0) {
+    const parsed = parseByoClusterEndpointUrl(cfg["endpoint"]);
+    if (!parsed.ok) return { ok: false, code: "INVALID_ENDPOINT_URL", reason: parsed.reason };
+    address = parsed.host;
+    port = parsed.port;
+    endpointUrl = parsed.url;
+  } else if (external && cfg["host"] === undefined && cfg["address"] === undefined) {
     const parsed = parseByoClusterEndpointUrl(cfg["endpoint"]);
     if (!parsed.ok) return { ok: false, code: "INVALID_ENDPOINT_URL", reason: parsed.reason };
     address = parsed.host;
     port = parsed.port;
     endpointUrl = parsed.url;
   } else {
-    const addrRaw = typeof cfg["address"] === "string" ? cfg["address"].trim() : "";
+    const addrRaw =
+      typeof cfg["address"] === "string"
+        ? cfg["address"].trim()
+        : typeof cfg["host"] === "string"
+          ? cfg["host"].trim()
+          : "";
     const clean = addrRaw.replace(/^\[(.*)\]$/, "$1").toLowerCase();
     if (!isAllowedHomeClusterAddress(clean, "prima_cpp_lan")) {
       return {
@@ -215,6 +263,9 @@ export function validateClusterBackendConfig(raw: unknown): ClusterBackendValida
     port = Number(cfg["port"]);
     if (!Number.isInteger(port) || port < 1 || port > 65535) {
       return { ok: false, code: "INVALID_PORT", reason: `Refused ${typedKind} "${id}": invalid port.` };
+    }
+    if (external) {
+      endpointUrl = `https://${address.includes(":") ? `[${address}]` : address}:${port}`;
     }
   }
   const label = typeof cfg["label"] === "string" ? cfg["label"].trim().slice(0, 80) : "";
@@ -408,121 +459,6 @@ export function encodeGgmlRpcResponse(payload: Buffer): Buffer {
   out.writeBigUInt64LE(BigInt(payload.length), 0);
   payload.copy(out, 8);
   return out;
-}
-
-export interface GgmlRpcNodeServerOptions {
-  readonly nodeId: string;
-  readonly serverCertPem: string;
-  readonly serverKeyPem: string;
-  readonly allowedClientCertSha256: readonly string[];
-  readonly freeMemBytes?: number;
-  readonly totalMemBytes?: number;
-}
-
-export interface GgmlRpcNodeServerHandle {
-  readonly nodeId: string;
-  readonly host: string;
-  readonly port: number;
-  readonly serverCertSha256: string;
-  getReceivedApplicationBytes(): number;
-  getHandledCommands(): number;
-  close(): Promise<void>;
-}
-
-/**
- * Loopback `rpc-server`-framing endpoint behind a TLS 1.3 `X25519MLKEM768` mTLS terminator (client
- * cert DER SHA-256 allowlist). Stands in for a compiled `llama.cpp` `rpc-server` binary, which is not
- * installed on single-host CI; it answers `HELLO` and `GET_DEVICE_MEMORY` with upstream wire layout.
- */
-export async function startGgmlRpcPinnedNodeServer(options: GgmlRpcNodeServerOptions): Promise<GgmlRpcNodeServerHandle> {
-  const allowed = options.allowedClientCertSha256.map((p) => normalizePin(p)).filter((p): p is string => p !== null);
-  if (allowed.length === 0) throw new ClusterAdapterError("INVALID_CERT_PIN", "rpc node requires a client pin.");
-  let received = 0;
-  let handled = 0;
-  const sockets = new Set<TLSSocket>();
-  const server: TlsServer = createTlsServer(
-    {
-      cert: options.serverCertPem,
-      key: options.serverKeyPem,
-      requestCert: true,
-      rejectUnauthorized: false,
-      ...buildPqcTlsServerOptions(),
-    },
-    (sock) => {
-      sockets.add(sock);
-      sock.once("close", () => sockets.delete(sock));
-      sock.on("error", () => sockets.delete(sock));
-      try {
-        assertPqcTlsHandshake(sock, { role: "server", context: "ggml-rpc node" });
-      } catch {
-        sock.destroy();
-        return;
-      }
-      const cert = sock.getPeerCertificate(true);
-      if (!cert.raw || !allowed.some((p) => fingerprintsEqual(certDerSha256(cert.raw), p))) {
-        sock.destroy();
-        return;
-      }
-      let buf: Buffer<ArrayBufferLike> = Buffer.alloc(0);
-      let helloDone = false;
-      sock.on("data", (chunk: Buffer) => {
-        received += chunk.length;
-        buf = buf.length === 0 ? chunk : Buffer.concat([buf, chunk]);
-        while (buf.length >= 9) {
-          const cmd = buf.readUInt8(0);
-          const size = Number(buf.readBigUInt64LE(1));
-          if (size > GGML_RPC_MAX_PAYLOAD) {
-            sock.destroy();
-            return;
-          }
-          if (buf.length < 9 + size) return;
-          buf = buf.subarray(9 + size);
-          // Upstream rpc-server requires HELLO as the first command.
-          if (!helloDone && cmd !== GGML_RPC_CMD.HELLO) {
-            sock.destroy();
-            return;
-          }
-          handled += 1;
-          if (cmd === GGML_RPC_CMD.HELLO) {
-            helloDone = true;
-            const v = GGML_RPC_PROTO_VERSION;
-            sock.write(encodeGgmlRpcResponse(Buffer.from([v.major, v.minor, v.patch])));
-          } else if (cmd === GGML_RPC_CMD.GET_DEVICE_MEMORY) {
-            const mem = Buffer.alloc(16);
-            mem.writeBigUInt64LE(BigInt(options.freeMemBytes ?? 12 * 1024 ** 3), 0);
-            mem.writeBigUInt64LE(BigInt(options.totalMemBytes ?? 16 * 1024 ** 3), 8);
-            sock.write(encodeGgmlRpcResponse(mem));
-          } else {
-            sock.destroy();
-            return;
-          }
-        }
-      });
-    },
-  );
-  server.unref();
-  await new Promise<void>((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => {
-      server.off("error", reject);
-      resolve();
-    });
-  });
-  const match = /-----BEGIN CERTIFICATE-----([\s\S]*?)-----END CERTIFICATE-----/.exec(options.serverCertPem);
-  const serverCertSha256 = certDerSha256(Buffer.from((match?.[1] ?? "").replace(/\s/g, ""), "base64"));
-  return {
-    nodeId: options.nodeId,
-    host: "127.0.0.1",
-    port: (server.address() as AddressInfo).port,
-    serverCertSha256,
-    getReceivedApplicationBytes: () => received,
-    getHandledCommands: () => handled,
-    close: async () => {
-      for (const s of sockets) s.destroy();
-      sockets.clear();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-    },
-  };
 }
 
 export interface GgmlRpcProbeResult {

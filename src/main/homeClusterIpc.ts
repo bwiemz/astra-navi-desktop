@@ -4,19 +4,21 @@ import type { AttachedDaemonClient } from "../daemon/attachedClient.ts";
 import type { HomeClusterController } from "../daemon/handlers/homeClusterHandlers.ts";
 import {
   HOME_CLUSTER_IPC_CHANNELS,
+  HOME_CLUSTER_LOCAL_ONLY_NOTICE,
   type HomeClusterActionResult,
+  type HomeClusterAddPeerRequest,
   type HomeClusterByoEndpointRequest,
   type HomeClusterSnapshotView,
 } from "../shared/v82HomeClusterIpc.ts";
 
 /**
- * Main-process IPC controller for Roadmap v8 Phase `v8.2` Track 2 Workbench
- * *Home Cluster Topology & Thermal* (`src/main/homeClusterIpc.ts`).
+ * Main-process IPC controller for Workbench *Home Cluster Topology & Thermal*
+ * (`src/main/homeClusterIpc.ts`).
  *
  * Security invariants:
  * - Every `ipcMain.handle` validates `assertWorkbenchWindow(event)` (`isAuthorizedSender(event)`).
  * - Every mutating / probe handler enforces `assertDataUnlocked(...)` fail-closed.
- * - The read-only snapshot is redacted (no nodes, plan, failover, or ring data) whenever locked.
+ * - The read-only snapshot is redacted (no peers, GPU details, or failover data) whenever locked.
  */
 
 export { HOME_CLUSTER_IPC_CHANNELS };
@@ -35,15 +37,26 @@ export interface HomeClusterIpcController {
   getSnapshot(): Promise<HomeClusterSnapshotView>;
 }
 
+const REDACTED_GPU = {
+  gpuName: null,
+  vramFreeMb: 0,
+  vramTotalMb: 0,
+  gpuTempC: null,
+  thermalState: "unknown" as const,
+  source: "unknown" as const,
+  computeBackend: "unknown",
+  probedAtMs: null,
+};
+
 function redact(snap: HomeClusterSnapshotView): HomeClusterSnapshotView {
   return {
     ...snap,
     vaultLocked: true,
-    ringActive: false,
+    mode: "local_only",
+    modeNotice: "Locked — Home Cluster Topology Redacted.",
+    localGpu: REDACTED_GPU,
     nodes: [],
-    halda: null,
     lastFailover: null,
-    lastRing: null,
     checkpoint: { ...snap.checkpoint, turnCount: 0, lastTurnId: null, lastRecoveredTurnId: null },
     lastUpdatedAtMs: Date.now(),
   };
@@ -53,11 +66,12 @@ function fallbackSnapshot(config: ConfigStore, locked: boolean): HomeClusterSnap
   return {
     vaultLocked: locked,
     handsOff: config.value.handsOff === true,
-    ringActive: false,
+    mode: "local_only",
+    modeNotice: locked ? "Locked — Home Cluster Topology Redacted." : HOME_CLUSTER_LOCAL_ONLY_NOTICE,
     requiredGroup: "X25519MLKEM768",
     runtimePqcSupported: false,
+    localGpu: REDACTED_GPU,
     nodes: [],
-    halda: null,
     checkpoint: {
       sealedFile: "cluster-failover.enc",
       persisted: false,
@@ -69,7 +83,6 @@ function fallbackSnapshot(config: ConfigStore, locked: boolean): HomeClusterSnap
       lastFailoverMs: null,
     },
     lastFailover: null,
-    lastRing: null,
     lastUpdatedAtMs: Date.now(),
   };
 }
@@ -127,23 +140,26 @@ export function createHomeClusterIpc(deps: HomeClusterIpcDeps): HomeClusterIpcCo
       assertWorkbenchWindow(event);
       return getSnapshot();
     });
-    ipcMain.handle(HOME_CLUSTER_IPC_CHANNELS.startLoopbackRing, (event) => {
+    ipcMain.handle(HOME_CLUSTER_IPC_CHANNELS.addPeer, (event, raw: unknown) => {
       assertWorkbenchWindow(event);
-      return mutate("starting the loopback home-cluster ring", "homeCluster.startLoopbackRing", {}, (c) => c.startLoopbackRing());
+      const req = asObject(raw) as HomeClusterAddPeerRequest;
+      return mutate("adding a pinned LAN cluster peer", "homeCluster.addPeer", req, (c) => c.addPeer(req));
     });
-    ipcMain.handle(HOME_CLUSTER_IPC_CHANNELS.runRingInference, (event, rawPrompt: unknown) => {
+    ipcMain.handle(HOME_CLUSTER_IPC_CHANNELS.removePeer, (event, rawPeerId: unknown) => {
       assertWorkbenchWindow(event);
-      const prompt = typeof rawPrompt === "string" ? rawPrompt.slice(0, 2_000) : "";
-      return mutate("running home-cluster ring inference", "homeCluster.runRingInference", { prompt }, (c) =>
-        c.runRingInference(prompt || undefined),
+      const peerId = asId(rawPeerId);
+      return mutate("removing a LAN cluster peer", "homeCluster.removePeer", { peerId }, (c) => c.removePeer(peerId));
+    });
+    ipcMain.handle(HOME_CLUSTER_IPC_CHANNELS.probePeer, (event, rawPeerId: unknown) => {
+      assertWorkbenchWindow(event);
+      const peerId = asId(rawPeerId);
+      return mutate("probing a configured LAN cluster peer", "homeCluster.probePeer", { peerId }, (c) =>
+        c.probePeer(peerId),
       );
     });
-    ipcMain.handle(HOME_CLUSTER_IPC_CHANNELS.simulateDropFailover, (event, rawNodeId: unknown) => {
+    ipcMain.handle(HOME_CLUSTER_IPC_CHANNELS.probeLocalGpu, (event) => {
       assertWorkbenchWindow(event);
-      const nodeId = asId(rawNodeId);
-      return mutate("running the cable-pull failover drill", "homeCluster.simulateDropFailover", { nodeId }, (c) =>
-        c.simulateDropFailover(nodeId || undefined),
-      );
+      return mutate("probing local host GPU telemetry", "homeCluster.probeLocalGpu", {}, (c) => c.probeLocalGpu());
     });
     ipcMain.handle(HOME_CLUSTER_IPC_CHANNELS.recordThermalEvent, (event, rawNodeId: unknown) => {
       assertWorkbenchWindow(event);
@@ -168,11 +184,9 @@ export function createHomeClusterIpc(deps: HomeClusterIpcDeps): HomeClusterIpcCo
     });
     ipcMain.handle(HOME_CLUSTER_IPC_CHANNELS.runSelfTest, (event) => {
       assertWorkbenchWindow(event);
-      return mutate("running the home-cluster self-test", "homeCluster.runSelfTest", {}, (c) => c.runSelfTest());
-    });
-    ipcMain.handle(HOME_CLUSTER_IPC_CHANNELS.teardownRing, (event) => {
-      assertWorkbenchWindow(event);
-      return mutate("tearing down the loopback ring", "homeCluster.teardownRing", {}, (c) => c.teardownRing());
+      return mutate("running the home-cluster security policy check", "homeCluster.runSelfTest", {}, (c) =>
+        c.runSelfTest(),
+      );
     });
   };
 

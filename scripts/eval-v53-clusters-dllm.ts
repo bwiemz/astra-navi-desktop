@@ -50,9 +50,9 @@ import {
   HomeClusterFabricManager,
   probeExoTb5RdmaCapability,
   sendPinnedMtlsClusterFrame,
-  startPrimaCppRingNodeServer,
   validateExoTb5ControlPlaneConfig,
 } from "../src/core/homeClusterFabric.ts";
+import { startPrimaCppRingNodeServer } from "../tests/helpers/clusterTestPeers.ts";
 import {
   HostRamKvTierManager,
   resolveVramTierBudget,

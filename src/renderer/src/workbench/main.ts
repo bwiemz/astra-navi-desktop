@@ -102,9 +102,13 @@ let lastHomeCluster: HomeClusterSnapshotView | null = null;
 let lastDurableHtn: DurableHtnSnapshotView | null = null;
 const homeClusterUiState: HomeClusterUiState = {
   lastSelfTestSummary: null,
-  byoKind: "exo_byo",
-  byoEndpoint: "https://192.168.1.40:52415",
-  byoPin: "",
+  peerBackend: "llama-server",
+  peerLabel: "",
+  peerHost: "",
+  peerPort: "8443",
+  peerPin: "",
+  peerRole: "worker",
+  peerModelId: "",
 };
 const xrayState = { selectedTurnId: null as string | null };
 const credentialDisclosureUiState: CredentialDisclosureUiState = {

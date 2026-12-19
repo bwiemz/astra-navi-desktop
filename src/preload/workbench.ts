@@ -103,6 +103,7 @@ import type {
 } from "../shared/v80HardwareAuthSdJwtIpc.ts";
 import type {
   HomeClusterActionResult,
+  HomeClusterAddPeerRequest,
   HomeClusterByoEndpointRequest,
   HomeClusterSnapshotView,
   HomeClusterWorkbenchBridge,
@@ -403,12 +404,14 @@ const credentials: HardwareAuthSdJwtWorkbenchBridge = {
 
 const homeCluster: HomeClusterWorkbenchBridge = {
   getSnapshot: () => ipcRenderer.invoke("home-cluster:snapshot") as Promise<HomeClusterSnapshotView>,
-  startLoopbackRing: () =>
-    ipcRenderer.invoke("home-cluster:start-loopback-ring") as Promise<HomeClusterActionResult>,
-  runRingInference: (prompt?: string) =>
-    ipcRenderer.invoke("home-cluster:run-ring-inference", prompt) as Promise<HomeClusterActionResult>,
-  simulateDropFailover: (nodeId?: string) =>
-    ipcRenderer.invoke("home-cluster:simulate-drop-failover", nodeId) as Promise<HomeClusterActionResult>,
+  addPeer: (request: HomeClusterAddPeerRequest) =>
+    ipcRenderer.invoke("home-cluster:add-peer", request) as Promise<HomeClusterActionResult>,
+  removePeer: (peerId: string) =>
+    ipcRenderer.invoke("home-cluster:remove-peer", peerId) as Promise<HomeClusterActionResult>,
+  probePeer: (peerId: string) =>
+    ipcRenderer.invoke("home-cluster:probe-peer", peerId) as Promise<HomeClusterActionResult>,
+  probeLocalGpu: () =>
+    ipcRenderer.invoke("home-cluster:probe-local-gpu") as Promise<HomeClusterActionResult>,
   recordThermalEvent: (nodeId: string) =>
     ipcRenderer.invoke("home-cluster:record-thermal-event", nodeId) as Promise<HomeClusterActionResult>,
   resetCircuit: (nodeId: string) =>
@@ -416,7 +419,6 @@ const homeCluster: HomeClusterWorkbenchBridge = {
   registerByoEndpoint: (request: HomeClusterByoEndpointRequest) =>
     ipcRenderer.invoke("home-cluster:register-byo-endpoint", request) as Promise<HomeClusterActionResult>,
   runSelfTest: () => ipcRenderer.invoke("home-cluster:run-self-test") as Promise<HomeClusterActionResult>,
-  teardownRing: () => ipcRenderer.invoke("home-cluster:teardown-ring") as Promise<HomeClusterActionResult>,
 };
 
 const durableHtn: DurableHtnWorkbenchBridge = {

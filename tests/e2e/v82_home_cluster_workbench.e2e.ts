@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { X509Certificate } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, rm } from "node:fs/promises";
 import { createServer } from "node:net";
@@ -6,22 +7,31 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { ConfigStore } from "../../src/core/config.ts";
+import { certDerSha256 } from "../../src/core/lanOffload.ts";
+import { generateSelfSignedCertPem } from "../../src/core/selfSignedCert.ts";
 import { AstraDaemon } from "../../src/daemon/runtime.ts";
-import type { HomeClusterActionResult, HomeClusterSnapshotView } from "../../src/shared/v82HomeClusterIpc.ts";
+import {
+  HOME_CLUSTER_LOCAL_ONLY_NOTICE,
+  type HomeClusterActionResult,
+  type HomeClusterSnapshotView,
+} from "../../src/shared/v82HomeClusterIpc.ts";
+import { startOpenAiPinnedPqcTestPeer } from "../helpers/clusterTestPeers.ts";
 import { testLimit } from "../helpers/testLimit.ts";
 import { REPO_ROOT } from "./helpers/contractProbe.ts";
 
 /**
- * Roadmap v8 Phase `v8.2` Track 2 Dual-Mode Live Electron 45 CDP & Headless Daemon E2E Proof
+ * Dual-Mode Live Electron 45 CDP & Headless Daemon E2E Proof for Real Home Cluster Routing
  * (`tests/e2e/v82_home_cluster_workbench.e2e.ts`).
  *
- * Exercises the mounted Workbench *Home Cluster Topology & Thermal* surface end-to-end:
- * - `#tab-home-cluster`, `#panel-home-cluster`, `#home-cluster-root`
- * - `#hc-pqc-badge`, `#hc-start-ring-btn`, `#hc-run-ring-btn`, `#hc-drop-failover-btn`,
- *   `#hc-selftest-btn`, `#hc-byo-exo-bundle-btn`, `#hc-teardown-btn`
- * - Per-node topology cards (`#hc-node-card-*`), DER pin badges (`#hc-node-pin-badge-*`),
- *   VRAM/thermal/failover gauges, circuit-breaker badge (`#hc-node-circuit-*`), Halda plan,
- *   local SQLite failover checkpoint status (`cluster-failover.enc`).
+ * Exercises the REAL Workbench *Home Cluster Topology & Thermal* surface end-to-end:
+ * - Honest local-only boot state (`"Local-only mode — no remote LAN cluster peers configured."`,
+ *   ZERO fake loopback ring buttons!)
+ * - Real local host GPU hardware telemetry refresh (`#hc-probe-local-gpu-btn`)
+ * - Adding a real pinned LAN peer (`#hc-add-peer-form` -> `cluster-failover.enc`), probing it
+ *   over pre-transmit DER SHA-256 pinned TLS 1.3 `X25519MLKEM768` (`#hc-probe-btn-*`),
+ *   circuit-breaker quarantine on `> 2` thermal events/hr (`#hc-thermal-btn-*`), `exo` bundle/spawn
+ *   refusal (`#hc-byo-exo-bundle-btn`), security policy check (`#hc-selftest-btn`), peer removal
+ *   (`#hc-remove-btn-*`), and vault-lock redaction.
  *
  * Supports BOTH:
  * - Mode A: Live built Electron 45 CDP execution on `127.0.0.1`
@@ -29,6 +39,15 @@ import { REPO_ROOT } from "./helpers/contractProbe.ts";
  */
 
 const pause = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+
+function makeTestCert(cn: string): { certPem: string; keyPem: string; sha256: string } {
+  const { certPem, keyPem } = generateSelfSignedCertPem({
+    commonName: cn,
+    ipAddresses: ["127.0.0.1"],
+    days: 2,
+  });
+  return { certPem, keyPem, sha256: certDerSha256(new X509Certificate(certPem).raw) };
+}
 
 async function pickEphemeralLoopbackPort(): Promise<number> {
   return new Promise((resolvePort, rejectPort) => {
@@ -181,10 +200,14 @@ async function waitForCdpTarget(
 }
 
 const activeChildren: ChildProcess[] = [];
+const cleanups: (() => Promise<void> | void)[] = [];
 let activeDaemon: AstraDaemon | null = null;
 let activeTmpRoot: string | null = null;
 
 afterEach(async () => {
+  while (cleanups.length > 0) {
+    await Promise.resolve(cleanups.pop()?.()).catch(() => undefined);
+  }
   if (activeDaemon) {
     await activeDaemon.stop().catch(() => undefined);
     activeDaemon = null;
@@ -219,9 +242,9 @@ afterEach(async () => {
   }
 });
 
-describe("Phase v8.2 Track 2 Dual-Mode E2E: Workbench Home Cluster Topology & Thermal (prima.cpp PRP + rpc-server PQC mTLS + <2s Failover)", () => {
+describe("Phase v8.2 / P1 #5 Dual-Mode E2E: Real Workbench Home Cluster Topology & Thermal", () => {
   it(
-    "[Tier 2][v8.2] exercises Workbench Home Cluster Topology & Thermal, X25519MLKEM768 pinned-mTLS ring, <2s SQLite drop failover, circuit-breaker quarantine, and exo refusal end-to-end",
+    "[Tier 2][v8.2] exercises honest local-only mode, real pinned X25519MLKEM768 LAN peer config/probe/remove, circuit-breaker quarantine, exo refusal, and vault-lock redaction",
     async () => {
       const electronBin = resolve(
         REPO_ROOT,
@@ -242,15 +265,27 @@ describe("Phase v8.2 Track 2 Dual-Mode E2E: Workbench Home Cluster Topology & Th
         readFile(rendererWorkbench, "utf8"),
       ]);
       expect(workbenchPreloadSrc).toContain("home-cluster:snapshot");
-      expect(workbenchPreloadSrc).toContain("home-cluster:start-loopback-ring");
-      expect(workbenchPreloadSrc).toContain("home-cluster:run-ring-inference");
-      expect(workbenchPreloadSrc).toContain("home-cluster:simulate-drop-failover");
+      expect(workbenchPreloadSrc).toContain("home-cluster:add-peer");
+      expect(workbenchPreloadSrc).toContain("home-cluster:remove-peer");
+      expect(workbenchPreloadSrc).toContain("home-cluster:probe-peer");
+      expect(workbenchPreloadSrc).toContain("home-cluster:probe-local-gpu");
       expect(workbenchPreloadSrc).toContain("home-cluster:record-thermal-event");
       expect(workbenchPreloadSrc).toContain("home-cluster:reset-circuit");
       expect(workbenchPreloadSrc).toContain("home-cluster:register-byo-endpoint");
       expect(workbenchPreloadSrc).toContain("home-cluster:run-self-test");
+      expect(workbenchPreloadSrc).not.toContain("home-cluster:start-loopback-ring");
+      expect(workbenchPreloadSrc).not.toContain("home-cluster:simulate-drop-failover");
       expect(workbenchHtml).toContain("tab-home-cluster");
       expect(workbenchHtml).toContain("panel-home-cluster");
+
+      // Test-only pinned PQC-TLS OpenAI-compat peer server (strictly inside tests/).
+      const peerCert = makeTestCert("e2e-pinned-peer");
+      const peerServer = await startOpenAiPinnedPqcTestPeer({
+        serverCertPem: peerCert.certPem,
+        serverKeyPem: peerCert.keyPem,
+        models: ["Qwen3.5-9B-Q4_K_M"],
+      });
+      cleanups.push(() => peerServer.close());
 
       const tmpRoot = join(tmpdir(), `astra-v82-home-cluster-e2e-${Date.now()}-${process.pid}`);
       activeTmpRoot = tmpRoot;
@@ -285,57 +320,60 @@ describe("Phase v8.2 Track 2 Dual-Mode E2E: Workbench Home Cluster Topology & Th
         activeDaemon = daemon;
         await daemon.start();
 
-        // 1. Cold boot: 0 writes before any action
+        // Verify ModelRouter has real ClusterFailoverController attached by daemon boot.
+        expect(daemon.getModelRouter()?.getClusterFailoverController()).toBe(
+          daemon.getHomeCluster().getFailoverController(),
+        );
+
+        // 1. Cold boot: honest local-only mode, 0 cold-boot writes.
         const initial = (await daemon.invokeRpc("homeCluster.snapshot", {})) as HomeClusterSnapshotView;
         expect(initial.vaultLocked).toBe(false);
+        expect(initial.mode).toBe("local_only");
+        expect(initial.modeNotice).toBe(HOME_CLUSTER_LOCAL_ONLY_NOTICE);
         expect(initial.requiredGroup).toBe("X25519MLKEM768");
         expect(initial.runtimePqcSupported).toBe(true);
-        expect(initial.ringActive).toBe(false);
+        expect(initial.nodes).toEqual([]);
         expect(initial.checkpoint.persisted).toBe(false);
 
-        // 2. Start 3-node loopback PRP ring + 1 rpc-server tunnel
-        const started = (await daemon.invokeRpc("homeCluster.startLoopbackRing", {})) as HomeClusterActionResult;
-        expect(started.ok).toBe(true);
-        expect(started.snapshot.ringActive).toBe(true);
-        expect(started.snapshot.nodes).toHaveLength(4);
-        expect(started.snapshot.halda?.ok).toBe(true);
-        expect(started.snapshot.nodes.find((n) => n.backend === "llama_cpp_rpc")?.negotiatedGroup).toBe(
-          "X25519MLKEM768",
-        );
-
-        // 3. Run pipelined-ring pass over X25519MLKEM768 DER-pinned mTLS
-        const ringPass = (await daemon.invokeRpc("homeCluster.runRingInference", {
-          prompt: "Headless E2E ring check",
+        // 2. Add a real pinned LAN peer & probe it over X25519MLKEM768 TLS 1.3.
+        const added = (await daemon.invokeRpc("homeCluster.addPeer", {
+          id: "e2e-peer-1",
+          label: "E2E Pinned Peer",
+          backend: "llama-server",
+          host: peerServer.host,
+          port: peerServer.port,
+          certPinSha256: peerServer.serverCertSha256,
+          role: "primary",
+          modelId: "Qwen3.5-9B-Q4_K_M",
         })) as HomeClusterActionResult;
-        expect(ringPass.ok).toBe(true);
-        expect(ringPass.snapshot.lastRing?.allPqc).toBe(true);
-        expect(ringPass.snapshot.lastRing?.allPinned).toBe(true);
-        expect(ringPass.snapshot.lastRing?.stages).toBe(3);
+        expect(added.ok).toBe(true);
+        expect(added.snapshot.mode).toBe("cluster_configured");
+        expect(added.snapshot.nodes).toHaveLength(1);
+        expect(added.snapshot.checkpoint.persisted).toBe(true);
 
-        // 4. Mid-generation TCP RST cable-pull drill -> < 2.0 s local SQLite failover, 0 corrupted, 0 MCP10 violations
-        const drill = (await daemon.invokeRpc("homeCluster.simulateDropFailover", {
-          nodeId: "prima-node-2",
+        const probed = (await daemon.invokeRpc("homeCluster.probePeer", {
+          peerId: "e2e-peer-1",
         })) as HomeClusterActionResult;
-        expect(drill.ok).toBe(true);
-        expect(drill.snapshot.lastFailover?.executedOn).toBe("local_fallback");
-        expect(drill.snapshot.lastFailover?.withinTarget).toBe(true);
-        expect(drill.snapshot.lastFailover?.corruptedToolCalls).toBe(0);
-        expect(drill.snapshot.lastFailover?.mcp10Violations).toBe(0);
-        expect(drill.snapshot.checkpoint.persisted).toBe(true);
+        expect(probed.ok).toBe(true);
+        expect(probed.snapshot.nodes[0]).toMatchObject({
+          id: "e2e-peer-1",
+          healthy: true,
+          negotiatedGroup: "X25519MLKEM768",
+          tlsProtocol: "TLSv1.3",
+        });
 
-        // 5. Thermal circuit breaker trips on 3rd event in 1 hour (> 2)
-        await daemon.invokeRpc("homeCluster.recordThermalEvent", { nodeId: "prima-node-2" });
+        // 3. Thermal circuit breaker trips on 3rd event in 1 hour (> 2).
+        await daemon.invokeRpc("homeCluster.recordThermalEvent", { nodeId: "e2e-peer-1" });
+        await daemon.invokeRpc("homeCluster.recordThermalEvent", { nodeId: "e2e-peer-1" });
         const tripped = (await daemon.invokeRpc("homeCluster.recordThermalEvent", {
-          nodeId: "prima-node-2",
+          nodeId: "e2e-peer-1",
         })) as HomeClusterActionResult;
         expect(tripped.code).toBe("CIRCUIT_OPENED");
-        expect(tripped.snapshot.nodes.find((n) => n.id === "prima-node-2")?.circuitState).toBe(
-          "quarantined_circuit_open",
-        );
+        expect(tripped.snapshot.nodes[0]?.circuitState).toBe("quarantined_circuit_open");
 
-        // 6. exo bundle/spawn refused fail-closed + security self-test passes
+        // 4. exo bundle/spawn refused fail-closed + security policy check passes.
         const exoRefused = (await daemon.invokeRpc("homeCluster.registerByoEndpoint", {
-          kind: "exo_byo",
+          kind: "exo-external-byo",
           id: "exo-bad",
           bundled: true,
           command: "python3 -m exo",
@@ -349,15 +387,26 @@ describe("Phase v8.2 Track 2 Dual-Mode E2E: Workbench Home Cluster Topology & Th
         expect(selfTest.ok).toBe(true);
         expect(selfTest.code).toBe("SELF_TEST_PASSED");
 
-        // 7. Vault lock redacts cluster topology & refuses probes
+        // 5. Vault lock redacts cluster topology & refuses probes.
         daemon.setP6Locked(true);
         const lockedSnap = (await daemon.invokeRpc("homeCluster.snapshot", {})) as HomeClusterSnapshotView;
         expect(lockedSnap.vaultLocked).toBe(true);
         expect(lockedSnap.nodes).toEqual([]);
         expect(lockedSnap.lastFailover).toBeNull();
-        const lockedProbe = (await daemon.invokeRpc("homeCluster.runSelfTest", {})) as HomeClusterActionResult;
+        const lockedProbe = (await daemon.invokeRpc("homeCluster.probePeer", {
+          peerId: "e2e-peer-1",
+        })) as HomeClusterActionResult;
         expect(lockedProbe.ok).toBe(false);
         expect(lockedProbe.code).toBe("VAULT_LOCKED");
+
+        // Unlock & remove peer -> returns cleanly to local-only mode.
+        daemon.setP6Locked(false);
+        const removed = (await daemon.invokeRpc("homeCluster.removePeer", {
+          peerId: "e2e-peer-1",
+        })) as HomeClusterActionResult;
+        expect(removed.ok).toBe(true);
+        expect(removed.snapshot.mode).toBe("local_only");
+        expect(removed.snapshot.modeNotice).toBe(HOME_CLUSTER_LOCAL_ONLY_NOTICE);
         return;
       }
 
@@ -432,58 +481,57 @@ describe("Phase v8.2 Track 2 Dual-Mode E2E: Workbench Home Cluster Topology & Th
             !document.getElementById('panel-home-cluster').hidden &&
             document.getElementById('home-cluster-root') &&
             document.getElementById('hc-pqc-badge')?.dataset?.requiredGroup === 'X25519MLKEM768' &&
-            document.getElementById('hc-start-ring-btn')
+            document.getElementById('hc-mode-notice')?.textContent === ${JSON.stringify(HOME_CLUSTER_LOCAL_ONLY_NOTICE)} &&
+            !document.getElementById('hc-start-ring-btn') &&
+            !document.getElementById('hc-drop-failover-btn')
           )`,
           15_000,
-          "Home Cluster Topology & Thermal panel rendered",
+          "Honest local-only Home Cluster panel rendered with zero fake loopback buttons",
         );
 
-        // 1. Start 3-node loopback PRP ring + 1 rpc-server node
-        await wbCdp.eval(`document.getElementById('hc-start-ring-btn').click()`);
+        // 1. Add a real pinned LAN peer via the Workbench UI form.
+        await wbCdp.eval(`(() => {
+          const setVal = (id, v) => {
+            const el = document.getElementById(id);
+            el.value = v;
+            el.dispatchEvent(new Event('input', { bubbles: true }));
+          };
+          setVal('hc-peer-label', 'cdp-peer');
+          setVal('hc-peer-host', ${JSON.stringify(peerServer.host)});
+          setVal('hc-peer-port', ${JSON.stringify(String(peerServer.port))});
+          setVal('hc-peer-pin', ${JSON.stringify(peerServer.serverCertSha256)});
+          setVal('hc-peer-model', 'Qwen3.5-9B-Q4_K_M');
+          document.getElementById('hc-add-peer-btn').click();
+        })()`);
         await wbCdp.waitFor<boolean>(
           `Boolean(
-            document.getElementById('hc-node-card-prima-node-1') &&
-            document.getElementById('hc-node-card-prima-node-2') &&
-            document.getElementById('hc-node-card-prima-node-3') &&
-            document.getElementById('hc-node-card-rpc-node-1') &&
-            document.getElementById('hc-halda-plan')?.dataset?.planOk === 'true'
+            document.getElementById('hc-node-card-cdp-peer') &&
+            document.getElementById('hc-checkpoint-status')?.dataset?.persisted === 'true'
           )`,
           15_000,
-          "3 PRP nodes + 1 rpc-server node + valid Halda plan rendered",
+          "Pinned LAN peer persisted and rendered",
         );
 
-        // 2. Run pipelined-ring inference over X25519MLKEM768 DER-pinned mTLS
-        await wbCdp.eval(`document.getElementById('hc-run-ring-btn').click()`);
+        // 2. Probe the configured peer over pinned X25519MLKEM768 TLS 1.3.
+        await wbCdp.eval(`document.getElementById('hc-probe-btn-cdp-peer').click()`);
         await wbCdp.waitFor<boolean>(
-          `document.getElementById('hc-ring-result')?.dataset?.allPqc === 'true' &&
-           document.getElementById('hc-ring-result')?.dataset?.ringOk === 'true'`,
+          `document.getElementById('hc-node-card-cdp-peer')?.dataset?.pqcGroup === 'X25519MLKEM768'`,
           15_000,
-          "Ring inference completed with allPqc=true",
+          "Peer probed cleanly over TLS 1.3 X25519MLKEM768",
         );
 
-        // 3. Cable-pull drill (TCP RST mid-generation) -> <2s SQLite failover, 0 corrupted, 0 MCP10 violations
-        await wbCdp.eval(`document.getElementById('hc-drop-failover-btn').click()`);
+        // 3. Three thermal throttle events open quarantined_circuit_open.
+        for (let i = 0; i < 3; i += 1) {
+          await wbCdp.eval(`document.getElementById('hc-thermal-btn-cdp-peer').click()`);
+          await pause(250);
+        }
         await wbCdp.waitFor<boolean>(
-          `document.getElementById('hc-failover-result')?.dataset?.executedOn === 'local_fallback' &&
-           document.getElementById('hc-failover-result')?.dataset?.withinTarget === 'true' &&
-           document.getElementById('hc-failover-result')?.dataset?.corrupted === '0' &&
-           document.getElementById('hc-failover-result')?.dataset?.mcp10 === '0' &&
-           document.getElementById('hc-checkpoint-status')?.dataset?.persisted === 'true'`,
-          15_000,
-          "Mid-generation TCP RST failover < 2.0 s + sealed SQLite checkpoint confirmed",
-        );
-
-        // 4. Two thermal events on prima-node-2 (3rd total event within 1 hour) open quarantined_circuit_open
-        await wbCdp.eval(`document.getElementById('hc-thermal-btn-prima-node-2').click()`);
-        await pause(250);
-        await wbCdp.eval(`document.getElementById('hc-thermal-btn-prima-node-2').click()`);
-        await wbCdp.waitFor<boolean>(
-          `document.getElementById('hc-node-circuit-prima-node-2')?.dataset?.circuitState === 'quarantined_circuit_open'`,
+          `document.getElementById('hc-node-circuit-cdp-peer')?.dataset?.circuitState === 'quarantined_circuit_open'`,
           15_000,
           "Node circuit breaker transitions to quarantined_circuit_open on >2 events/hr",
         );
 
-        // 5. exo bundle/spawn refusal + security self-test PASS
+        // 4. exo bundle/spawn refusal + security policy self-test PASS.
         await wbCdp.eval(`document.getElementById('hc-byo-exo-bundle-btn').click()`);
         await wbCdp.waitFor<boolean>(
           `document.getElementById('wb-status')?.textContent?.includes('EXO_BUNDLE_REFUSED')`,
@@ -495,15 +543,16 @@ describe("Phase v8.2 Track 2 Dual-Mode E2E: Workbench Home Cluster Topology & Th
         await wbCdp.waitFor<boolean>(
           `document.getElementById('hc-selftest-result')?.textContent?.startsWith('PASS:')`,
           15_000,
-          "Security self-test PASS rendered in UI",
+          "Security policy check PASS rendered in UI",
         );
 
-        // 6. Clean teardown
-        await wbCdp.eval(`document.getElementById('hc-teardown-btn').click()`);
+        // 5. Remove peer -> returns cleanly to honest local-only mode.
+        await wbCdp.eval(`document.getElementById('hc-remove-btn-cdp-peer').click()`);
         await wbCdp.waitFor<boolean>(
-          `!document.getElementById('hc-node-card-prima-node-1')`,
+          `!document.getElementById('hc-node-card-cdp-peer') &&
+           document.getElementById('hc-mode-notice')?.textContent === ${JSON.stringify(HOME_CLUSTER_LOCAL_ONLY_NOTICE)}`,
           10_000,
-          "Loopback ring torn down cleanly",
+          "Peer removed and honest local-only notice restored",
         );
 
         expect(wbCdp.pageExceptions, `Workbench page exceptions: ${stderrLines.join("")}`).toEqual([]);

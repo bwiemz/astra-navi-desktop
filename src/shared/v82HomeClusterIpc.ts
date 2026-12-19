@@ -1,54 +1,66 @@
-import type { NodeCircuitState } from "../core/clusterFailover.ts";
-import type { ClusterBackendKind } from "../core/primaClusterAdapter.ts";
+import type {
+  ConfiguredClusterPeerBackend,
+  ConfiguredClusterPeerRole,
+  NodeCircuitState,
+} from "../core/clusterFailover.ts";
 
 /**
- * Shared IPC contract for Roadmap v8 Phase `v8.2` Track 2 Workbench
- * *Home Cluster Topology & Thermal* (`prima.cpp` PRP / `llama.cpp` `rpc-server` inside
- * `X25519MLKEM768` pinned mTLS + `cluster-failover.enc` circuit-breaker failover).
+ * Shared IPC contract for Workbench *Home Cluster Topology & Thermal* (`src/shared/v82HomeClusterIpc.ts`).
+ *
+ * Strictly real production LAN cluster peer configuration, real local GPU hardware telemetry,
+ * pre-transmit DER SHA-256 pinned `X25519MLKEM768` TLS 1.3 probes, and `cluster-failover.enc`
+ * circuit-breaker/checkpoint inspection — zero fake loopback rings or synthetic token demos.
  */
+
+export const HOME_CLUSTER_LOCAL_ONLY_NOTICE =
+  "Local-only mode — no remote LAN cluster peers configured." as const;
 
 export const HOME_CLUSTER_IPC_CHANNELS = {
   snapshot: "home-cluster:snapshot",
-  startLoopbackRing: "home-cluster:start-loopback-ring",
-  runRingInference: "home-cluster:run-ring-inference",
-  simulateDropFailover: "home-cluster:simulate-drop-failover",
+  addPeer: "home-cluster:add-peer",
+  removePeer: "home-cluster:remove-peer",
+  probePeer: "home-cluster:probe-peer",
+  probeLocalGpu: "home-cluster:probe-local-gpu",
   recordThermalEvent: "home-cluster:record-thermal-event",
   resetCircuit: "home-cluster:reset-circuit",
   registerByoEndpoint: "home-cluster:register-byo-endpoint",
   runSelfTest: "home-cluster:run-self-test",
-  teardownRing: "home-cluster:teardown-ring",
 } as const;
 
-export interface HomeClusterNodeView {
-  readonly id: string;
-  readonly label: string;
-  readonly backend: ClusterBackendKind;
-  readonly address: string;
-  readonly port: number;
-  readonly pinned: boolean;
-  readonly pinSha256Prefix: string | null;
-  readonly negotiatedGroup: string | null;
-  readonly tlsProtocol: string | null;
-  readonly layerRange: readonly [number, number] | null;
+export interface HomeClusterLocalGpuView {
+  readonly gpuName: string | null;
   readonly vramFreeMb: number;
   readonly vramTotalMb: number;
   readonly gpuTempC: number | null;
   readonly thermalState: "nominal" | "throttling" | "unknown";
+  readonly source: "nvml" | "dxgi" | "sysfs" | "metal" | "unknown";
+  readonly computeBackend: string;
+  readonly probedAtMs: number | null;
+}
+
+export interface HomeClusterNodeView {
+  readonly id: string;
+  readonly label: string;
+  readonly backend: ConfiguredClusterPeerBackend;
+  readonly role: ConfiguredClusterPeerRole;
+  readonly host: string;
+  readonly port: number;
+  readonly modelId: string | null;
+  readonly pinned: boolean;
+  readonly pinSha256Prefix: string | null;
+  readonly negotiatedGroup: string | null;
+  readonly tlsProtocol: string | null;
+  readonly vramFreeMb: number | null;
+  readonly vramTotalMb: number | null;
+  readonly models: readonly string[];
   readonly healthy: boolean;
+  readonly lastProbedAtMs: number | null;
+  readonly lastLatencyMs: number | null;
   readonly lastFailureCode: string | null;
   readonly failoversLastHour: number;
   readonly thermalEventsLastHour: number;
   readonly circuitState: NodeCircuitState;
   readonly cooldownRemainingMs: number;
-  readonly simulatedLoopback: boolean;
-}
-
-export interface HomeClusterHaldaView {
-  readonly modelId: string;
-  readonly totalLayers: number;
-  readonly ok: boolean;
-  readonly reason: string;
-  readonly windows: readonly { nodeId: string; layerStart: number; layerEnd: number; layerCount: number }[];
 }
 
 export interface HomeClusterCheckpointView {
@@ -77,26 +89,17 @@ export interface HomeClusterFailoverView {
   readonly circuitState: NodeCircuitState;
 }
 
-export interface HomeClusterRingView {
-  readonly ok: boolean;
-  readonly stages: number;
-  readonly allPqc: boolean;
-  readonly allPinned: boolean;
-  readonly totalLatencyMs: number;
-  readonly failureCode: string | null;
-}
-
 export interface HomeClusterSnapshotView {
   readonly vaultLocked: boolean;
   readonly handsOff: boolean;
-  readonly ringActive: boolean;
+  readonly mode: "local_only" | "cluster_configured";
+  readonly modeNotice: string;
   readonly requiredGroup: "X25519MLKEM768";
   readonly runtimePqcSupported: boolean;
+  readonly localGpu: HomeClusterLocalGpuView;
   readonly nodes: readonly HomeClusterNodeView[];
-  readonly halda: HomeClusterHaldaView | null;
   readonly checkpoint: HomeClusterCheckpointView;
   readonly lastFailover: HomeClusterFailoverView | null;
-  readonly lastRing: HomeClusterRingView | null;
   readonly lastUpdatedAtMs: number;
 }
 
@@ -107,24 +110,38 @@ export interface HomeClusterActionResult {
   readonly snapshot: HomeClusterSnapshotView;
 }
 
+export interface HomeClusterAddPeerRequest {
+  readonly id?: string;
+  readonly label?: string;
+  readonly host?: string;
+  readonly port?: number;
+  readonly certPinSha256?: string;
+  readonly backend?: string;
+  readonly role?: string;
+  readonly modelId?: string;
+  /** Any bundle/spawn key is forwarded verbatim so the core validator refuses it fail-closed. */
+  readonly [key: string]: unknown;
+}
+
 export interface HomeClusterByoEndpointRequest {
   readonly kind?: string;
   readonly id?: string;
   readonly endpoint?: string;
   readonly expectedServerCertSha256?: string;
   readonly label?: string;
-  /** Any bundle/spawn key is forwarded verbatim so the core validator can refuse it fail-closed. */
+  readonly modelId?: string;
+  /** Any bundle/spawn key is forwarded verbatim so the core validator refuses it fail-closed. */
   readonly [key: string]: unknown;
 }
 
 export interface HomeClusterWorkbenchBridge {
   getSnapshot(): Promise<HomeClusterSnapshotView>;
-  startLoopbackRing(): Promise<HomeClusterActionResult>;
-  runRingInference(prompt?: string): Promise<HomeClusterActionResult>;
-  simulateDropFailover(nodeId?: string): Promise<HomeClusterActionResult>;
+  addPeer(request: HomeClusterAddPeerRequest): Promise<HomeClusterActionResult>;
+  removePeer(peerId: string): Promise<HomeClusterActionResult>;
+  probePeer(peerId: string): Promise<HomeClusterActionResult>;
+  probeLocalGpu(): Promise<HomeClusterActionResult>;
   recordThermalEvent(nodeId: string): Promise<HomeClusterActionResult>;
   resetCircuit(nodeId: string): Promise<HomeClusterActionResult>;
   registerByoEndpoint(request: HomeClusterByoEndpointRequest): Promise<HomeClusterActionResult>;
   runSelfTest(): Promise<HomeClusterActionResult>;
-  teardownRing(): Promise<HomeClusterActionResult>;
 }

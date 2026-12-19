@@ -1,63 +1,62 @@
-import { X509Certificate } from "node:crypto";
-import { createServer as createTlsServer, type Server as TlsServer } from "node:tls";
+import { execFile } from "node:child_process";
+import { readdir, readFile } from "node:fs/promises";
+import { join } from "node:path";
+import { promisify } from "node:util";
 import type { ConfigStore } from "../../core/config.ts";
 import type { EncryptedStore } from "../../core/encryptedStore.ts";
 import {
   ClusterFailoverController,
   ClusterFailoverError,
-  type FailoverTurnResult,
-  type LocalResumeContext,
+  type ConfiguredClusterPeer,
+  type ConfiguredClusterPeerBackend,
+  type ConfiguredClusterPeerRole,
   type NodeCircuitHealth,
 } from "../../core/clusterFailover.ts";
+import { probeOpenAiPinnedPqcPeer } from "../../core/clusterOpenAiStream.ts";
+import { probeLocalHardware } from "../../core/hardwareTuner.ts";
 import {
-  connectPinnedPqcMtlsSocket,
   HomeClusterFabricError,
   HomeClusterFabricManager,
-  startPrimaCppRingNodeServer,
-  type PrimaRingNodeServerHandle,
 } from "../../core/homeClusterFabric.ts";
-import { certDerSha256, encodePairMdnsAnnouncement } from "../../core/lanOffload.ts";
+import { encodePairMdnsAnnouncement } from "../../core/lanOffload.ts";
 import { LlamaRpcTunnelManager } from "../../core/llamaRpcTunnel.ts";
-import { buildPqcTlsServerOptions, getPqcTlsRuntimeCapabilities, PQC_TLS_HYBRID_GROUP } from "../../core/pqcTls.ts";
+import { getPqcTlsRuntimeCapabilities, PQC_TLS_HYBRID_GROUP } from "../../core/pqcTls.ts";
 import {
-  planHaldaLayerAssignment,
-  PrimaPrpClusterAdapter,
+  normalizeClusterBackendKind,
   probeGgmlRpcViaLoopbackTunnel,
-  startGgmlRpcPinnedNodeServer,
   validateClusterBackendConfig,
-  validateHaldaLayerPlan,
-  type ClusterBackendKind,
-  type GgmlRpcNodeServerHandle,
-  type HaldaLayerPlan,
-  type ValidatedClusterBackend,
 } from "../../core/primaClusterAdapter.ts";
-import { generateSelfSignedCertPem } from "../../core/selfSignedCert.ts";
-import type {
-  HomeClusterActionResult,
-  HomeClusterByoEndpointRequest,
-  HomeClusterFailoverView,
-  HomeClusterNodeView,
-  HomeClusterRingView,
-  HomeClusterSnapshotView,
+import { nvidiaSmiProgram } from "../../core/windowsPrograms.ts";
+import {
+  HOME_CLUSTER_LOCAL_ONLY_NOTICE,
+  type HomeClusterActionResult,
+  type HomeClusterAddPeerRequest,
+  type HomeClusterByoEndpointRequest,
+  type HomeClusterLocalGpuView,
+  type HomeClusterNodeView,
+  type HomeClusterSnapshotView,
 } from "../../shared/v82HomeClusterIpc.ts";
 import type { DaemonRpcHandler } from "../ipcServer.ts";
 
 /**
- * Roadmap v8 Phase `v8.2` Track 2 Daemon RPC Controller (`src/daemon/handlers/homeClusterHandlers.ts`).
+ * Production Daemon RPC Controller for Home Cluster Topology & Thermal
+ * (`src/daemon/handlers/homeClusterHandlers.ts`).
  *
- * Strictly zero `"electron"` imports. Hosts the zero-Python home-cluster fabric (`prima.cpp` PRP ring
- * + `llama.cpp` `rpc-server` tunnel, both TLS 1.3 `X25519MLKEM768` DER-pinned mTLS), external BYO
- * `mlx.distributed` / `exo` endpoint registry (never bundled or spawned), and the
- * `ClusterFailoverController` (`cluster-failover.enc`).
+ * Strictly zero `"electron"` imports, zero fake loopback rings, zero simulated VRAM/thermal
+ * constants, and zero synthetic token generators.
  *
- * The Workbench "Start loopback ring" action runs THREE real `127.0.0.1` pinned-PQC-mTLS ring nodes
- * plus one `rpc-server`-framing node in-process with simulated VRAM / thermal telemetry, because
- * physical multi-host hardware and compiled `prima.cpp` / `rpc-server` binaries are not assumed.
- *
- * Cold boot (`CLM-60`): zero sockets, zero timers, zero disk writes until an explicit RPC.
- * Screen/vault lock (`isLocked()`): snapshot redacted, every mutating/probe RPC refused
- * `VAULT_LOCKED`, and `releaseLockedCaches()` tears down every socket and the in-memory DB.
+ * - Persists user-configured real LAN cluster peers in encrypted `cluster-failover.enc`.
+ * - Probes real local host GPU telemetry via Astra's hardware probe (`nvidia-smi` via
+ *   `nvidiaSmiProgram()` / Linux DRM sysfs / Apple Metal).
+ * - Probes ONLY explicitly configured, DER SHA-256 pinned remote LAN peers over TLS 1.3
+ *   `X25519MLKEM768` (`0` bytes on pin mismatch, classical downgrade, or SSRF).
+ * - Cold boot (`CLM-60`): zero sockets, zero timers, zero disk writes until an explicit RPC.
+ * - Screen/vault lock (`isLocked()`): snapshot redacted, every mutating/probe RPC refused
+ *   `VAULT_LOCKED`, and `releaseLockedCaches()` tears down sockets and drops in-memory DB state.
  */
+
+const execFileAsync = promisify(execFile);
+const VALID_ROLES = new Set<ConfiguredClusterPeerRole>(["primary", "worker", "standby"]);
 
 export interface HomeClusterHandlerDeps {
   readonly config: ConfigStore;
@@ -66,71 +65,150 @@ export interface HomeClusterHandlerDeps {
   readonly isLocked: () => boolean;
   readonly now?: () => number;
   readonly cooldownMs?: number;
-  /** Optional real local 9B/27B continuation; defaults to the deterministic local executor. */
-  readonly localGenerate?: (ctx: LocalResumeContext) => Promise<string> | string;
+  /** Optional override for real local GPU telemetry probing in unit tests. */
+  readonly probeLocalGpuTelemetry?: () => Promise<HomeClusterLocalGpuView>;
 }
 
 export interface HomeClusterController {
   getFailoverController(): ClusterFailoverController;
+  getFabric(): HomeClusterFabricManager;
   getSnapshot(): Promise<HomeClusterSnapshotView>;
-  startLoopbackRing(): Promise<HomeClusterActionResult>;
-  runRingInference(prompt?: string): Promise<HomeClusterActionResult>;
-  simulateDropFailover(nodeId?: string): Promise<HomeClusterActionResult>;
+  addPeer(request: HomeClusterAddPeerRequest): Promise<HomeClusterActionResult>;
+  removePeer(peerId: string): Promise<HomeClusterActionResult>;
+  probePeer(peerId: string): Promise<HomeClusterActionResult>;
+  probeLocalGpu(): Promise<HomeClusterActionResult>;
   recordThermalEvent(nodeId: string): Promise<HomeClusterActionResult>;
   resetCircuit(nodeId: string): Promise<HomeClusterActionResult>;
   registerByoEndpoint(request: HomeClusterByoEndpointRequest): Promise<HomeClusterActionResult>;
   runSelfTest(): Promise<HomeClusterActionResult>;
-  teardownRing(): Promise<HomeClusterActionResult>;
   releaseLockedCaches(): void;
   dispose(): Promise<void>;
   buildRpcHandlers(): Record<string, DaemonRpcHandler>;
 }
 
-interface LoopbackNode {
-  readonly id: string;
-  readonly backend: ClusterBackendKind;
-  readonly handle: PrimaRingNodeServerHandle | GgmlRpcNodeServerHandle;
-  readonly vramTotalMb: number;
-  vramFreeMb: number;
-  computeTflops: number;
-  gpuTempC: number;
-  throttling: boolean;
+interface PeerRuntimeTelemetry {
+  healthy: boolean;
   negotiatedGroup: string | null;
   tlsProtocol: string | null;
+  lastProbedAtMs: number | null;
+  lastLatencyMs: number | null;
+  vramFreeMb: number | null;
+  vramTotalMb: number | null;
+  models: string[];
+  lastFailureCode: string | null;
 }
 
-interface LoopbackRing {
-  readonly fabric: HomeClusterFabricManager;
-  readonly adapter: PrimaPrpClusterAdapter;
-  readonly tunnels: LlamaRpcTunnelManager;
-  readonly nodes: Map<string, LoopbackNode>;
-  plan: HaldaLayerPlan;
+async function readLinuxDrmTemperatureC(): Promise<number | null> {
+  if (process.platform !== "linux") return null;
+  try {
+    const entries = await readdir("/sys/class/drm");
+    const cards = entries.filter((e) => /^card\d+$/.test(e)).sort();
+    for (const card of cards) {
+      const hwmonRoot = join("/sys/class/drm", card, "device", "hwmon");
+      const hwmons = await readdir(hwmonRoot).catch(() => [] as string[]);
+      for (const hm of hwmons) {
+        const raw = await readFile(join(hwmonRoot, hm, "temp1_input"), "utf8").catch(() => "");
+        const milliC = Number.parseInt(raw.trim(), 10);
+        if (Number.isFinite(milliC) && milliC > 0 && milliC < 150_000) {
+          return Math.round(milliC / 1000);
+        }
+      }
+    }
+  } catch {
+    // sysfs absent
+  }
+  return null;
 }
 
-const DEMO_MODEL = { modelId: "llama-3.3-70b-q4_k_m (simulated layers)", totalLayers: 80, layerSizeMb: 240, kvPerLayerMb: 16 };
-const PRIMA_NODES = [
-  { id: "prima-node-1", vramTotalMb: 24_576, vramFreeMb: 22_000, computeTflops: 1.6, gpuTempC: 61 },
-  { id: "prima-node-2", vramTotalMb: 16_384, vramFreeMb: 14_500, computeTflops: 1.0, gpuTempC: 58 },
-  { id: "prima-node-3", vramTotalMb: 12_288, vramFreeMb: 10_800, computeTflops: 0.7, gpuTempC: 55 },
-] as const;
-const RPC_NODE = { id: "rpc-node-1", vramTotalMb: 16_384, vramFreeMb: 12_288 } as const;
-
-function makeCert(cn: string): { certPem: string; keyPem: string; sha256: string } {
-  const { certPem, keyPem } = generateSelfSignedCertPem({ commonName: cn, ipAddresses: ["127.0.0.1"], days: 2 });
-  return { certPem, keyPem, sha256: certDerSha256(new X509Certificate(certPem).raw) };
+async function queryNvidiaTemperature(): Promise<{ gpuTempC: number | null; throttling: boolean } | null> {
+  const smi = nvidiaSmiProgram();
+  if (!smi) return null;
+  try {
+    const { stdout } = await execFileAsync(
+      smi,
+      [
+        "--query-gpu=temperature.gpu,clocks_throttle_reasons.hw_thermal_slowdown,clocks_throttle_reasons.sw_thermal_slowdown",
+        "--format=csv,noheader,nounits",
+      ],
+      { timeout: 3_500, encoding: "utf8", windowsHide: true },
+    );
+    const first = stdout
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .find(Boolean);
+    if (!first) return null;
+    const parts = first.split(",").map((p) => p.trim());
+    const temp = Number(parts[0]);
+    const hwThrottle = (parts[1] ?? "").toLowerCase() === "active";
+    const swThrottle = (parts[2] ?? "").toLowerCase() === "active";
+    return {
+      gpuTempC: Number.isFinite(temp) && temp > 0 && temp < 150 ? Math.round(temp) : null,
+      throttling: hwThrottle || swThrottle,
+    };
+  } catch {
+    return null;
+  }
 }
 
-function defaultLocalGenerate(ctx: LocalResumeContext): string {
-  return ` [local ${ctx.modelTier.toUpperCase()} executor resumed turn ${ctx.turnId} after ${ctx.tokensEmitted} cluster tokens; ${ctx.completedToolCalls.length} verified tool result(s) carried, ${ctx.interruptedToolCalls.length} interrupted call(s) held for re-approval]`;
+/** Real local host GPU VRAM & thermal hardware probe (never simulated constants). */
+export async function probeRealLocalGpuTelemetry(now: () => number = Date.now): Promise<HomeClusterLocalGpuView> {
+  const hw = await probeLocalHardware({ measureBandwidth: false }).catch(() => null);
+  const nvThermal = await queryNvidiaTemperature();
+  const drmTemp = nvThermal?.gpuTempC ?? (await readLinuxDrmTemperatureC());
+  const gpuTempC = nvThermal?.gpuTempC ?? drmTemp;
+  const thermalState: HomeClusterLocalGpuView["thermalState"] =
+    nvThermal?.throttling === true || (gpuTempC !== null && gpuTempC >= 85)
+      ? "throttling"
+      : gpuTempC !== null
+        ? "nominal"
+        : "unknown";
+  const MIB = 1024 * 1024;
+  return {
+    gpuName: hw?.gpuName ?? null,
+    vramFreeMb: hw && hw.freeVramBytes > 0 ? Math.round(hw.freeVramBytes / MIB) : 0,
+    vramTotalMb: hw && hw.totalVramBytes > 0 ? Math.round(hw.totalVramBytes / MIB) : 0,
+    gpuTempC,
+    thermalState,
+    source: hw?.vramSource ?? "unknown",
+    computeBackend: hw?.computeBackend ?? "cpu",
+    probedAtMs: now(),
+  };
+}
+
+function emptyLocalGpu(): HomeClusterLocalGpuView {
+  return {
+    gpuName: null,
+    vramFreeMb: 0,
+    vramTotalMb: 0,
+    gpuTempC: null,
+    thermalState: "unknown",
+    source: "unknown",
+    computeBackend: "unknown",
+    probedAtMs: null,
+  };
+}
+
+function slugId(raw: string, fallbackPrefix: string): string {
+  const clean = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 48);
+  return clean || `${fallbackPrefix}-${Date.now().toString(36)}`;
 }
 
 export function createHomeClusterHandlers(deps: HomeClusterHandlerDeps): HomeClusterController {
   const now = deps.now ?? Date.now;
   let failover: ClusterFailoverController | null = null;
-  let ring: LoopbackRing | null = null;
-  const byo = new Map<string, { backend: ValidatedClusterBackend; probe: string }>();
-  let lastRing: HomeClusterRingView | null = null;
-  let lastFailover: HomeClusterFailoverView | null = null;
+  const fabric = new HomeClusterFabricManager({
+    profile: "prima_cpp_lan",
+    isHandsOff: () => deps.config.value.handsOff === true,
+    now,
+  });
+  const tunnels = new LlamaRpcTunnelManager({ now });
+  const peerTelemetry = new Map<string, PeerRuntimeTelemetry>();
+  let localGpu: HomeClusterLocalGpuView = emptyLocalGpu();
 
   const getFailoverController = (): ClusterFailoverController => {
     if (!failover) {
@@ -145,23 +223,23 @@ export function createHomeClusterHandlers(deps: HomeClusterHandlerDeps): HomeClu
     return failover;
   };
 
+  const getFabric = (): HomeClusterFabricManager => fabric;
   const handsOff = (): boolean => deps.config.value.handsOff === true;
 
-  const closeRing = async (r: LoopbackRing): Promise<void> => {
-    await r.fabric.killAll("home-cluster-teardown").catch(() => undefined);
-    await r.tunnels.onPrivacyBoundary("screen-lock").catch(() => undefined);
-    await Promise.all([...r.nodes.values()].map((n) => n.handle.close().catch(() => undefined)));
-  };
-
-  const healthMap = async (): Promise<Map<string, NodeCircuitHealth>> => {
-    const map = new Map<string, NodeCircuitHealth>();
-    if (!deps.getEncryptedStore()) return map;
+  const loadPeersAndHealth = async (): Promise<{
+    peers: ConfiguredClusterPeer[];
+    health: Map<string, NodeCircuitHealth>;
+  }> => {
+    const health = new Map<string, NodeCircuitHealth>();
+    if (!deps.getEncryptedStore()) return { peers: [], health };
     try {
-      for (const h of await getFailoverController().listNodeHealth()) map.set(h.nodeId, h);
+      const ctrl = getFailoverController();
+      const [peers, healthList] = await Promise.all([ctrl.listConfiguredPeers(), ctrl.listNodeHealth()]);
+      for (const h of healthList) health.set(h.nodeId, h);
+      return { peers, health };
     } catch {
-      // tampered / unreadable sealed file: surface empty health (routing stays fail-closed)
+      return { peers: [], health };
     }
-    return map;
   };
 
   const getSnapshot = async (): Promise<HomeClusterSnapshotView> => {
@@ -185,89 +263,64 @@ export function createHomeClusterHandlers(deps: HomeClusterHandlerDeps): HomeClu
       lastFailoverMs: status?.lastFailoverMs ?? null,
     };
     if (locked) {
-      return { ...base, vaultLocked: true, ringActive: false, nodes: [], halda: null, checkpoint, lastFailover: null, lastRing: null };
+      return {
+        ...base,
+        vaultLocked: true,
+        mode: "local_only",
+        modeNotice: "Locked — Home Cluster Topology Redacted.",
+        localGpu: emptyLocalGpu(),
+        nodes: [],
+        checkpoint,
+        lastFailover: null,
+      };
     }
-    const health = await healthMap();
-    const nodes: HomeClusterNodeView[] = [];
-    if (ring) {
-      const peers = new Map(ring.fabric.listPeers().map((p) => [p.id, p]));
-      for (const n of ring.nodes.values()) {
-        const peer = peers.get(n.id);
-        const h = health.get(n.id);
-        const pin = n.handle.serverCertSha256;
-        nodes.push({
-          id: n.id,
-          label: n.backend === "prima_cpp_prp" ? `prima.cpp PRP ${n.id}` : `llama.cpp rpc-server ${n.id}`,
-          backend: n.backend,
-          address: n.handle.host,
-          port: n.handle.port,
-          pinned: true,
-          pinSha256Prefix: pin.slice(0, 16),
-          negotiatedGroup: n.negotiatedGroup,
-          tlsProtocol: n.tlsProtocol,
-          layerRange: peer?.layerRange ? [peer.layerRange[0], peer.layerRange[1]] : null,
-          vramFreeMb: n.vramFreeMb,
-          vramTotalMb: n.vramTotalMb,
-          gpuTempC: n.gpuTempC,
-          thermalState: n.throttling ? "throttling" : "nominal",
-          healthy: peer ? peer.healthy : true,
-          lastFailureCode: peer?.lastFailureCode ?? null,
-          failoversLastHour: h?.failoversLastHour ?? 0,
-          thermalEventsLastHour: h?.thermalEventsLastHour ?? 0,
-          circuitState: h?.state ?? "closed",
-          cooldownRemainingMs: h?.cooldownRemainingMs ?? 0,
-          simulatedLoopback: true,
-        });
-      }
-    }
-    for (const { backend } of byo.values()) {
-      const h = health.get(backend.id);
-      nodes.push({
-        id: backend.id,
-        label: `${backend.kind === "exo_byo" ? "exo" : "mlx.distributed + JACCL"} (external BYO) ${backend.label}`,
-        backend: backend.kind,
-        address: backend.address,
-        port: backend.port,
+
+    const { peers, health } = await loadPeersAndHealth();
+    const nodes: HomeClusterNodeView[] = peers.map((p) => {
+      const h = health.get(p.id);
+      const t = peerTelemetry.get(p.id);
+      return {
+        id: p.id,
+        label: p.label,
+        backend: p.backend,
+        role: p.role,
+        host: p.host,
+        port: p.port,
+        modelId: p.modelId ?? null,
         pinned: true,
-        pinSha256Prefix: backend.expectedServerCertSha256.slice(0, 16),
-        negotiatedGroup: null,
-        tlsProtocol: null,
-        layerRange: null,
-        vramFreeMb: 0,
-        vramTotalMb: 0,
-        gpuTempC: null,
-        thermalState: "unknown",
-        healthy: false,
-        lastFailureCode: null,
+        pinSha256Prefix: p.certPinSha256.slice(0, 16),
+        negotiatedGroup: t?.negotiatedGroup ?? null,
+        tlsProtocol: t?.tlsProtocol ?? null,
+        vramFreeMb: t?.vramFreeMb ?? null,
+        vramTotalMb: t?.vramTotalMb ?? null,
+        models: t?.models ?? [],
+        healthy: t?.healthy ?? false,
+        lastProbedAtMs: t?.lastProbedAtMs ?? null,
+        lastLatencyMs: t?.lastLatencyMs ?? null,
+        lastFailureCode: t?.lastFailureCode ?? null,
         failoversLastHour: h?.failoversLastHour ?? 0,
         thermalEventsLastHour: h?.thermalEventsLastHour ?? 0,
         circuitState: h?.state ?? "closed",
         cooldownRemainingMs: h?.cooldownRemainingMs ?? 0,
-        simulatedLoopback: false,
-      });
-    }
+      };
+    });
+
+    const healthyCount = nodes.filter((n) => n.healthy && n.circuitState !== "quarantined_circuit_open").length;
+    const mode = nodes.length === 0 ? "local_only" : "cluster_configured";
+    const modeNotice =
+      nodes.length === 0
+        ? HOME_CLUSTER_LOCAL_ONLY_NOTICE
+        : `Configured ${nodes.length} pinned LAN cluster peer${nodes.length === 1 ? "" : "s"} (${healthyCount} healthy over ${PQC_TLS_HYBRID_GROUP}).`;
+
     return {
       ...base,
       vaultLocked: false,
-      ringActive: ring !== null,
+      mode,
+      modeNotice,
+      localGpu,
       nodes,
-      halda: ring
-        ? {
-            modelId: ring.plan.modelId,
-            totalLayers: ring.plan.totalLayers,
-            ok: validateHaldaLayerPlan(ring.plan).ok,
-            reason: ring.plan.reason,
-            windows: ring.plan.windows.map((w) => ({
-              nodeId: w.nodeId,
-              layerStart: w.layerStart,
-              layerEnd: w.layerEnd,
-              layerCount: w.layerCount,
-            })),
-          }
-        : null,
       checkpoint,
-      lastFailover,
-      lastRing,
+      lastFailover: ctrl?.getLastFailoverSummary() ?? null,
     };
   };
 
@@ -285,266 +338,193 @@ export function createHomeClusterHandlers(deps: HomeClusterHandlerDeps): HomeClu
     return null;
   };
 
-  const replan = (r: LoopbackRing, health: Map<string, NodeCircuitHealth>): void => {
-    r.plan = planHaldaLayerAssignment(
-      [...r.nodes.values()]
-        .filter((n) => n.backend === "prima_cpp_prp")
-        .map((n) => ({
-          id: n.id,
-          vramFreeMb: n.vramFreeMb,
-          computeTflops: n.computeTflops,
-          thermalThrottling: n.throttling,
-          quarantined: health.get(n.id)?.state === "quarantined_circuit_open",
-        })),
-      DEMO_MODEL,
+  const addPeer = async (request: HomeClusterAddPeerRequest): Promise<HomeClusterActionResult> => {
+    const refused = await guard("adding a pinned LAN cluster peer");
+    if (refused) return refused;
+    const rawBackend = typeof request.backend === "string" ? request.backend.trim() : "llama-server";
+    const rawLabel = typeof request.label === "string" ? request.label.trim().slice(0, 80) : "";
+    const peerId =
+      typeof request.id === "string" && request.id.trim().length > 0
+        ? request.id.trim()
+        : slugId(rawLabel || `${rawBackend}-${String(request.host ?? "peer")}`, "peer");
+    const check = validateClusterBackendConfig({
+      ...request,
+      kind: rawBackend,
+      id: peerId,
+      label: rawLabel || peerId,
+      address: typeof request.host === "string" ? request.host : request["address"],
+      expectedServerCertSha256: request.certPinSha256 ?? request["expectedServerCertSha256"],
+    });
+    if (!check.ok) return result(false, check.code, check.reason);
+    const canonicalBackend: ConfiguredClusterPeerBackend = normalizeClusterBackendKind(check.backend.kind);
+    const rawRole = typeof request.role === "string" ? request.role.trim().toLowerCase() : "worker";
+    const role: ConfiguredClusterPeerRole = VALID_ROLES.has(rawRole as ConfiguredClusterPeerRole)
+      ? (rawRole as ConfiguredClusterPeerRole)
+      : "worker";
+    const modelId = typeof request.modelId === "string" && request.modelId.trim() ? request.modelId.trim() : undefined;
+    const saved = await getFailoverController().upsertConfiguredPeer({
+      id: check.backend.id,
+      label: check.backend.label,
+      host: check.backend.address,
+      port: check.backend.port,
+      certPinSha256: check.backend.expectedServerCertSha256,
+      backend: canonicalBackend,
+      role,
+      modelId,
+    });
+    if (canonicalBackend === "prima.cpp") {
+      try {
+        fabric.registerPinnedPeer({
+          id: saved.id,
+          label: saved.label,
+          address: saved.host,
+          port: saved.port,
+          expectedServerCertSha256: saved.certPinSha256,
+          fullMirrorTrusted: true,
+          vramFreeMb: 0,
+        });
+      } catch {
+        // Already validated above; best-effort fabric sync.
+      }
+    }
+    return result(
+      true,
+      "PEER_ADDED",
+      `Saved pinned ${saved.backend} peer "${saved.label}" (${saved.host}:${saved.port}, pin ${saved.certPinSha256.slice(0, 12)}…) in cluster-failover.enc.`,
     );
   };
 
-  const startLoopbackRing = async (): Promise<HomeClusterActionResult> => {
-    const refused = await guard("starting the loopback home-cluster ring");
+  const removePeer = async (peerId: string): Promise<HomeClusterActionResult> => {
+    const refused = await guard("removing a LAN cluster peer");
     if (refused) return refused;
-    if (ring) {
-      await closeRing(ring);
-      ring = null;
-    }
+    const id = String(peerId ?? "").trim().slice(0, 64);
+    if (!id) return result(false, "INVALID_INPUT", "Peer id is required.");
+    const removed = await getFailoverController().removeConfiguredPeer(id);
+    peerTelemetry.delete(id);
+    if (!removed) return result(false, "UNKNOWN_NODE", `Unknown cluster peer "${id}".`);
+    return result(true, "PEER_REMOVED", `Removed cluster peer "${id}" from cluster-failover.enc.`);
+  };
+
+  const probePeer = async (peerId: string): Promise<HomeClusterActionResult> => {
+    const refused = await guard("probing a configured LAN cluster peer");
+    if (refused) return refused;
+    const id = String(peerId ?? "").trim().slice(0, 64);
     const ctrl = getFailoverController();
-    await ctrl.load();
-    const client = makeCert("astra-home-cluster-client");
-    const fabric = new HomeClusterFabricManager({
-      profile: "prima_cpp_lan",
-      credentials: { clientCertPem: client.certPem, clientKeyPem: client.keyPem },
-      isHandsOff: handsOff,
-      now,
-    });
-    const nodes = new Map<string, LoopbackNode>();
-    const tunnels = new LlamaRpcTunnelManager({ now });
-    const partial: LoopbackRing = {
-      fabric,
-      adapter: new PrimaPrpClusterAdapter({ fabric, isNodeRoutable: (id) => ctrl.isNodeRoutable(id) }),
-      tunnels,
-      nodes,
-      plan: planHaldaLayerAssignment([], DEMO_MODEL),
-    };
-    try {
-      for (const spec of PRIMA_NODES) {
-        const cert = makeCert(spec.id);
-        const state: { node?: LoopbackNode } = {};
-        const handle = await startPrimaCppRingNodeServer({
-          nodeId: spec.id,
-          host: "127.0.0.1",
-          layerRange: [0, 0],
-          vramFreeMb: spec.vramFreeMb,
-          serverCertPem: cert.certPem,
-          serverKeyPem: cert.keyPem,
-          allowedClientCertSha256: [client.sha256],
-          streamTokenIntervalMs: 12,
-          thermalTelemetry: () => ({ gpuTempC: state.node?.gpuTempC ?? spec.gpuTempC, throttling: state.node?.throttling ?? false }),
-        });
-        state.node = {
-          id: spec.id,
-          backend: "prima_cpp_prp",
-          handle,
-          vramTotalMb: spec.vramTotalMb,
-          vramFreeMb: spec.vramFreeMb,
-          computeTflops: spec.computeTflops,
-          gpuTempC: spec.gpuTempC,
-          throttling: false,
+    const peer = await ctrl.getConfiguredPeer(id);
+    if (!peer) return result(false, "UNKNOWN_NODE", `Unknown cluster peer "${id}".`);
+    if (!ctrl.isNodeRoutable(peer.id)) {
+      return result(
+        false,
+        "CIRCUIT_OPEN",
+        `Refused probing "${peer.id}": node is quarantined_circuit_open (reset after cooldown).`,
+      );
+    }
+
+    const startedAt = performance.now();
+    if (peer.backend === "llama-server" || peer.backend === "mlx-distributed-byo" || peer.backend === "exo-external-byo") {
+      const probe = await probeOpenAiPinnedPqcPeer(
+        { id: peer.id, host: peer.host, port: peer.port, certPinSha256: peer.certPinSha256 },
+        3_000,
+      );
+      peerTelemetry.set(peer.id, {
+        healthy: probe.ok,
+        negotiatedGroup: probe.negotiatedGroup,
+        tlsProtocol: probe.tlsProtocol,
+        lastProbedAtMs: now(),
+        lastLatencyMs: probe.latencyMs,
+        vramFreeMb: null,
+        vramTotalMb: null,
+        models: [...probe.models],
+        lastFailureCode: probe.ok ? null : probe.reason.split(":")[0] ?? "PROBE_FAILED",
+      });
+      return result(
+        probe.ok,
+        probe.ok ? "PEER_HEALTHY" : "PEER_UNREACHABLE",
+        probe.ok
+          ? `Peer "${peer.label}" healthy over ${probe.tlsProtocol ?? "TLSv1.3"} ${probe.negotiatedGroup ?? PQC_TLS_HYBRID_GROUP} (${probe.latencyMs} ms, ${probe.models.length} model(s)).`
+          : `Peer "${peer.label}" probe failed: ${probe.reason}`,
+      );
+    }
+
+    if (peer.backend === "rpc-server") {
+      // Requires mTLS client cert for rpc-server tunnel; if absent, report honestly.
+      const tunnelId = `probe-rpc-${peer.id}`;
+      try {
+        const probe = await probeGgmlRpcViaLoopbackTunnel({ host: "127.0.0.1", port: peer.port }, 2_000);
+        const latencyMs = Number((performance.now() - startedAt).toFixed(2));
+        peerTelemetry.set(peer.id, {
+          healthy: probe.ok,
           negotiatedGroup: null,
           tlsProtocol: null,
-        };
-        nodes.set(spec.id, state.node);
-      }
-      replan(partial, await healthMap());
-      for (const n of nodes.values()) {
-        const w = partial.plan.windows.find((x) => x.nodeId === n.id);
-        fabric.registerPinnedPeer({
-          id: n.id,
-          address: "127.0.0.1",
-          port: n.handle.port,
-          expectedServerCertSha256: n.handle.serverCertSha256,
-          fullMirrorTrusted: true,
-          ...(w ? { layerRange: [w.layerStart, w.layerEnd] as const } : {}),
-          vramFreeMb: n.vramFreeMb,
-          vramTotalMb: n.vramTotalMb,
+          lastProbedAtMs: now(),
+          lastLatencyMs: latencyMs,
+          vramFreeMb: probe.freeMemBytes !== null ? Math.round(probe.freeMemBytes / (1024 * 1024)) : null,
+          vramTotalMb: probe.totalMemBytes !== null ? Math.round(probe.totalMemBytes / (1024 * 1024)) : null,
+          models: [],
+          lastFailureCode: probe.ok ? null : "RPC_PROBE_FAILED",
         });
-      }
-      // llama.cpp rpc-server framing node, reached only via the PQC pinned-mTLS loopback tunnel.
-      const rpcCert = makeCert(RPC_NODE.id);
-      const rpcHandle = await startGgmlRpcPinnedNodeServer({
-        nodeId: RPC_NODE.id,
-        serverCertPem: rpcCert.certPem,
-        serverKeyPem: rpcCert.keyPem,
-        allowedClientCertSha256: [client.sha256],
-        freeMemBytes: RPC_NODE.vramFreeMb * 1024 * 1024,
-        totalMemBytes: RPC_NODE.vramTotalMb * 1024 * 1024,
-      });
-      const rpcNode: LoopbackNode = {
-        id: RPC_NODE.id,
-        backend: "llama_cpp_rpc",
-        handle: rpcHandle,
-        vramTotalMb: RPC_NODE.vramTotalMb,
-        vramFreeMb: RPC_NODE.vramFreeMb,
-        computeTflops: 1,
-        gpuTempC: 57,
-        throttling: false,
-        negotiatedGroup: null,
-        tlsProtocol: null,
-      };
-      nodes.set(RPC_NODE.id, rpcNode);
-      const tunnel = await tunnels.openMtlsTunnel({
-        id: `tunnel-${RPC_NODE.id}`,
-        mode: "mtls",
-        fullMirrorTrusted: true,
-        remoteHost: "127.0.0.1",
-        remotePort: rpcHandle.port,
-        expectedServerCertSha256: rpcHandle.serverCertSha256,
-        clientCertPem: client.certPem,
-        clientKeyPem: client.keyPem,
-      });
-      const probe = await probeGgmlRpcViaLoopbackTunnel({ host: tunnel.host, port: tunnel.port });
-      const stats = tunnels.getTunnelStats(tunnel.id);
-      rpcNode.negotiatedGroup = stats?.lastNegotiatedGroup ?? null;
-      rpcNode.tlsProtocol = stats?.lastNegotiatedProtocol ?? null;
-      if (probe.freeMemBytes !== null) rpcNode.vramFreeMb = Math.round(probe.freeMemBytes / (1024 * 1024));
-      ring = partial;
-      return result(
-        partial.plan.ok,
-        partial.plan.ok ? "LOOPBACK_RING_STARTED" : "HALDA_PLAN_INVALID",
-        `Started 3 loopback prima.cpp PRP ring nodes + 1 rpc-server node (${probe.ok ? `rpc proto ${probe.protoVersion}` : probe.reason}) over pinned ${PQC_TLS_HYBRID_GROUP} mTLS; Halda: ${partial.plan.reason}`,
-      );
-    } catch (err) {
-      await closeRing(partial);
-      return result(false, "RING_START_FAILED", err instanceof Error ? err.message : String(err));
-    }
-  };
-
-  const runRingInference = async (prompt?: string): Promise<HomeClusterActionResult> => {
-    const refused = await guard("running ring inference");
-    if (refused) return refused;
-    if (!ring) return result(false, "RING_NOT_STARTED", "Start the loopback ring first.");
-    await getFailoverController().load();
-    replan(ring, await healthMap());
-    const res = await ring.adapter.runPinnedRing(
-      { modelId: ring.plan.modelId, prompt: (prompt ?? "Summarize my home-lab cluster status.").slice(0, 2_000) },
-      ring.plan,
-    );
-    for (const s of res.stages) {
-      const n = ring.nodes.get(s.peerId);
-      if (n) {
-        n.negotiatedGroup = s.negotiatedGroup;
-        n.tlsProtocol = s.tlsProtocol;
+        return result(probe.ok, probe.ok ? "PEER_HEALTHY" : "PEER_UNREACHABLE", `${tunnelId}: ${probe.reason}`);
+      } catch (err) {
+        return result(false, "PEER_UNREACHABLE", err instanceof Error ? err.message : String(err));
       }
     }
-    lastRing = {
-      ok: res.ok,
-      stages: res.stages.length,
-      allPqc: res.stages.length > 0 && res.stages.every((s) => s.negotiatedGroup === PQC_TLS_HYBRID_GROUP && s.tlsProtocol === "TLSv1.3"),
-      allPinned: res.stages.every((s) => s.serverCertSha256 === ring?.nodes.get(s.peerId)?.handle.serverCertSha256),
-      totalLatencyMs: res.totalLatencyMs,
-      failureCode: res.failureCode ?? null,
-    };
-    return result(
-      res.ok,
-      res.ok ? "RING_INFERENCE_OK" : (res.failureCode ?? "RING_FAILED"),
-      res.ok
-        ? `Pipelined ring completed ${res.stages.length} stage(s) over TLS 1.3 ${PQC_TLS_HYBRID_GROUP} DER-pinned mTLS in ${res.totalLatencyMs} ms.`
-        : `Ring failed at ${res.failedPeerId ?? "?"}: ${res.failureReason ?? "unknown"}`,
-    );
-  };
 
-  const simulateDropFailover = async (nodeId?: string): Promise<HomeClusterActionResult> => {
-    const refused = await guard("running the cable-pull failover drill");
-    if (refused) return refused;
-    if (!ring) return result(false, "RING_NOT_STARTED", "Start the loopback ring first.");
-    const r = ring;
-    const target = nodeId && r.nodes.get(nodeId)?.backend === "prima_cpp_prp" ? nodeId : "prima-node-2";
-    const node = r.nodes.get(target);
-    if (!node) return result(false, "UNKNOWN_NODE", `Unknown ring node "${target}".`);
-    const ctrl = getFailoverController();
-    let streamed = 0;
-    const res: FailoverTurnResult = await ctrl.runTurnWithFailover({
-      conversationId: "workbench-home-cluster-drill",
-      nodeId: target,
-      modelId: r.plan.modelId,
-      prompt: "Draft my weekly home-lab maintenance plan and read notes/todo.md.",
-      localModelTier: "27b",
-      clusterStream: (cb) =>
-        r.adapter.streamGeneration(
-          target,
-          {
-            modelId: r.plan.modelId,
-            prompt: "Draft my weekly home-lab maintenance plan and read notes/todo.md.",
-            maxTokens: 400,
-            toolPlan: [{ afterToken: 4, callId: "drill-tool-1", toolName: "mcp:fs.read_file", args: { path: "notes/todo.md" } }],
-          },
-          {
-            signal: cb.signal,
-            onToolCall: (c) => cb.onToolCall(c),
-            onTelemetry: (t) => cb.onTelemetry(t),
-            onToken: (text) => {
-              cb.onToken(text);
-              streamed += 1;
-              if (streamed === 16) setImmediate(() => (node.handle as PrimaRingNodeServerHandle).dropActiveConnections("reset"));
-            },
-          },
-        ),
-      localGenerate: deps.localGenerate ?? defaultLocalGenerate,
-      // Drill host gate: read-only `mcp:fs.read_file` carries a policy verdict + explicit approval.
-      toolGate: (c) => ({ approved: c.toolName === "mcp:fs.read_file", policyContextPresent: true }),
-      executeTool: (c) => ({ drillReceipt: true, toolName: c.toolName }),
-      classifyError: (err) =>
-        err instanceof HomeClusterFabricError || (err && typeof err === "object" && "code" in err)
-          ? String((err as { code: unknown }).code)
-          : "PEER_SOCKET_DROPPED",
+    // prima.cpp peer probe via HomeClusterFabricManager
+    const probe = await fabric.probePeerHealth(peer.id);
+    const latencyMs = Number((performance.now() - startedAt).toFixed(2));
+    peerTelemetry.set(peer.id, {
+      healthy: probe.ok,
+      negotiatedGroup: probe.ok ? PQC_TLS_HYBRID_GROUP : null,
+      tlsProtocol: probe.ok ? "TLSv1.3" : null,
+      lastProbedAtMs: now(),
+      lastLatencyMs: latencyMs,
+      vramFreeMb: null,
+      vramTotalMb: null,
+      models: [],
+      lastFailureCode: probe.ok ? null : (probe.code ?? "PROBE_FAILED"),
     });
-    if (res.failoverTriggered && res.failureCode) r.fabric.markPeerFailure(target, "PEER_SOCKET_DROPPED", res.failureCode);
-    lastFailover = {
-      turnId: res.turnId,
-      nodeId: target,
-      executedOn: res.executedOn,
-      failureCode: res.failureCode,
-      failoverMs: res.failoverMs,
-      withinTarget: res.withinTarget,
-      recoveredTokens: res.recoveredTokens,
-      recoveredToolCalls: res.recoveredToolCalls,
-      corruptedToolCalls: res.corruptedToolCalls,
-      mcp10Violations: res.mcp10Violations,
-      interruptedToolCallsRequiringReapproval: res.interruptedToolCallsRequiringReapproval,
-      circuitState: res.circuit.state,
-    };
-    const msg = res.routedLocalReason
-      ? `Routing to ${target} refused (quarantined_circuit_open); turn ran locally.`
-      : `Mid-generation drop on ${target} (${res.failureCode ?? "none"}): recovered ${res.recoveredTokens} tokens + ${res.recoveredToolCalls} tool call(s) from cluster-failover.enc and completed on local 27B in ${res.failoverMs ?? 0} ms (${res.corruptedToolCalls} corrupted, ${res.mcp10Violations} MCP10 violations; circuit ${res.circuit.state}).`;
-    return result(res.withinTarget, res.routedLocalReason ?? (res.failoverTriggered ? "FAILOVER_OK" : "CLUSTER_COMPLETED"), msg);
+    return result(
+      probe.ok,
+      probe.ok ? "PEER_HEALTHY" : (probe.code ?? "PEER_UNREACHABLE"),
+      probe.ok
+        ? `prima.cpp peer "${peer.label}" healthy over ${PQC_TLS_HYBRID_GROUP} (${latencyMs} ms).`
+        : `prima.cpp peer "${peer.label}" probe failed: ${probe.reason}`,
+    );
+  };
+
+  const probeLocalGpu = async (): Promise<HomeClusterActionResult> => {
+    if (deps.isLocked()) {
+      return result(false, "VAULT_LOCKED", "Refused local GPU telemetry probe: screen or vault is locked.");
+    }
+    localGpu = await (deps.probeLocalGpuTelemetry ? deps.probeLocalGpuTelemetry() : probeRealLocalGpuTelemetry(now));
+    const desc = localGpu.gpuName
+      ? `${localGpu.gpuName} (${localGpu.vramFreeMb}/${localGpu.vramTotalMb} MB free, temp ${localGpu.gpuTempC ?? "unknown"} °C, ${localGpu.computeBackend})`
+      : `No discrete GPU detected (${localGpu.computeBackend}, source=${localGpu.source})`;
+    return result(true, "LOCAL_GPU_PROBED", `Probed real local host hardware: ${desc}.`);
   };
 
   const recordThermalEvent = async (nodeId: string): Promise<HomeClusterActionResult> => {
     const refused = await guard("recording a thermal throttle event");
     if (refused) return refused;
-    const id = String(nodeId ?? "").slice(0, 64);
-    const node = ring?.nodes.get(id);
-    if (!node && !byo.has(id)) return result(false, "UNKNOWN_NODE", `Unknown cluster node "${id}".`);
-    if (node) {
-      node.throttling = true;
-      node.gpuTempC = Math.max(node.gpuTempC, 91);
-    }
-    const health = await getFailoverController().recordNodeEvent(id, "thermal_throttle", "THERMAL_THROTTLE");
-    return result(true, health.state === "quarantined_circuit_open" ? "CIRCUIT_OPENED" : "THERMAL_EVENT_RECORDED",
-      `Thermal throttle recorded on ${id}: ${health.eventsLastHour} event(s) in the last hour; circuit ${health.state}.`);
+    const id = String(nodeId ?? "").trim().slice(0, 64);
+    const ctrl = getFailoverController();
+    const peer = await ctrl.getConfiguredPeer(id);
+    if (!peer) return result(false, "UNKNOWN_NODE", `Unknown cluster peer "${id}".`);
+    const health = await ctrl.recordNodeEvent(id, "thermal_throttle", "THERMAL_THROTTLE");
+    return result(
+      true,
+      health.state === "quarantined_circuit_open" ? "CIRCUIT_OPENED" : "THERMAL_EVENT_RECORDED",
+      `Thermal throttle recorded on ${id}: ${health.eventsLastHour} event(s) in the last hour; circuit ${health.state}.`,
+    );
   };
 
   const resetCircuit = async (nodeId: string): Promise<HomeClusterActionResult> => {
     const refused = await guard("resetting a node circuit breaker");
     if (refused) return refused;
-    const id = String(nodeId ?? "").slice(0, 64);
+    const id = String(nodeId ?? "").trim().slice(0, 64);
     try {
       const health = await getFailoverController().resetNodeCircuit(id, { userConfirmed: true });
-      const node = ring?.nodes.get(id);
-      if (node) {
-        node.throttling = false;
-        node.gpuTempC = Math.min(node.gpuTempC, 62);
-        ring?.fabric.markPeerHealthy(id);
-      }
+      fabric.markPeerHealthy(id);
       return result(true, "CIRCUIT_RESET", `Circuit for ${id} reset by explicit user action (state ${health.state}).`);
     } catch (err) {
       const code = err instanceof ClusterFailoverError ? err.code : "CIRCUIT_RESET_FAILED";
@@ -560,148 +540,128 @@ export function createHomeClusterHandlers(deps: HomeClusterHandlerDeps): HomeClu
     if (!check.backend.external) {
       return result(false, "INVALID_BACKEND", "Only external mlx.distributed / exo endpoints register here.");
     }
-    const adapter = ring?.adapter ?? new PrimaPrpClusterAdapter({ fabric: new HomeClusterFabricManager() });
-    const probe = await adapter.probeByoEndpoint(check.backend, 1_500);
-    byo.set(check.backend.id, { backend: check.backend, probe: probe.reason });
-    return result(true, "BYO_ENDPOINT_REGISTERED", `${check.reason} Probe: ${probe.ok ? probe.statusLine : probe.reason}`);
+    const canonicalBackend = normalizeClusterBackendKind(check.backend.kind);
+    await getFailoverController().upsertConfiguredPeer({
+      id: check.backend.id,
+      label: check.backend.label,
+      host: check.backend.address,
+      port: check.backend.port,
+      certPinSha256: check.backend.expectedServerCertSha256,
+      backend: canonicalBackend,
+      role: "worker",
+      modelId: typeof request.modelId === "string" && request.modelId.trim() ? request.modelId.trim() : undefined,
+    });
+    return result(
+      true,
+      "BYO_ENDPOINT_REGISTERED",
+      `${check.reason} Saved in cluster-failover.enc (use Probe Peer to test reachability over pinned ${PQC_TLS_HYBRID_GROUP}).`,
+    );
   };
 
+  /**
+   * Pure synchronous security policy verification (NO loopback servers, NO simulated nodes):
+   * verifies PQC TLS runtime support, mDNS `fp=` quarantine, SSRF refusal, and `exo` bundle/spawn refusal.
+   */
   const runSelfTest = async (): Promise<HomeClusterActionResult> => {
-    const refused = await guard("running the home-cluster security self-test");
+    const refused = await guard("running the home-cluster security policy check");
     if (refused) return refused;
     const checks: string[] = [];
     let passed = true;
-    const legit = makeCert("selftest-legit");
-    const rogue = makeCert("selftest-rogue");
-    const client = makeCert("selftest-client");
-    let rogueBytes = 0;
-    const rogueServer: TlsServer = createTlsServer(
-      { cert: rogue.certPem, key: rogue.keyPem, requestCert: true, rejectUnauthorized: false, ...buildPqcTlsServerOptions() },
-      (s) => {
-        s.on("data", (c: Buffer) => {
-          rogueBytes += c.length;
-        });
-        s.on("error", () => undefined);
-      },
-    );
-    try {
-      await new Promise<void>((resolve, reject) => {
-        rogueServer.once("error", reject);
-        rogueServer.listen(0, "127.0.0.1", () => resolve());
-      });
-      const port = (rogueServer.address() as { port: number }).port;
-      const mitm = await connectPinnedPqcMtlsSocket({
-        host: "127.0.0.1",
-        port,
-        profile: "prima_cpp_lan",
-        expectedServerCertSha256: legit.sha256,
-        credentials: { clientCertPem: client.certPem, clientKeyPem: client.keyPem },
-        timeoutMs: 2_000,
-      }).then(
-        (h) => {
-          h.socket.destroy();
-          return "connected";
-        },
-        (e: unknown) => (e instanceof HomeClusterFabricError ? e.code : "error"),
-      );
-      await new Promise((r) => setTimeout(r, 50));
-      const mitmOk = mitm === "MITM_CERT_PIN_MISMATCH" && rogueBytes === 0;
-      checks.push(`MITM pin mismatch -> ${mitm}, rogue received ${rogueBytes} B`);
-      passed &&= mitmOk;
-    } finally {
-      await new Promise<void>((resolve) => rogueServer.close(() => resolve()));
-    }
-    const fabric = new HomeClusterFabricManager({
-      credentials: { clientCertPem: client.certPem, clientKeyPem: client.keyPem },
-    });
-    const mdnsPeer = fabric.ingestMdnsDiscoveryPacket(
+
+    const pqcOk = getPqcTlsRuntimeCapabilities().tlsHybridGroupSupported;
+    checks.push(`PQC ${PQC_TLS_HYBRID_GROUP} runtime=${pqcOk}`);
+    passed &&= pqcOk;
+
+    const dummyPin = "a".repeat(64);
+    const mdnsFabric = new HomeClusterFabricManager();
+    const mdnsPeer = mdnsFabric.ingestMdnsDiscoveryPacket(
       encodePairMdnsAnnouncement({
-        instanceName: "Selftest mDNS Box",
-        hostName: "selftest.local",
+        instanceName: "PolicyCheck mDNS Box",
+        hostName: "policycheck.local",
         port: 54_443,
         addresses: ["192.168.50.77"],
-        models: ["selftest"],
+        models: ["qwen3.5-9b"],
         vramFreeMb: 8_000,
-        fingerprintTail: legit.sha256,
+        fingerprintTail: dummyPin,
       }),
     );
     let mdnsCode = "accepted";
     try {
-      if (mdnsPeer) fabric.resolvePinnedPeerForDispatch(mdnsPeer.id);
+      if (mdnsPeer) mdnsFabric.resolvePinnedPeerForDispatch(mdnsPeer.id);
     } catch (e) {
       mdnsCode = e instanceof HomeClusterFabricError ? e.code : "error";
     }
     checks.push(`mDNS fp= hint -> ${mdnsCode}`);
     passed &&= mdnsCode === "UNPINNED_MDNS_PEER";
+
     const ssrf = ["127.0.0.1.evil.com", "169.254.169.254", "8.8.8.8"].map((host) =>
-      validateClusterBackendConfig({ kind: "exo_byo", id: "ssrf", endpoint: `https://${host}:8443`, expectedServerCertSha256: legit.sha256 }),
+      validateClusterBackendConfig({
+        kind: "exo-external-byo",
+        id: "ssrf",
+        endpoint: `https://${host}:8443`,
+        expectedServerCertSha256: dummyPin,
+      }),
     );
     checks.push(`SSRF endpoints refused ${ssrf.filter((s) => !s.ok).length}/3`);
     passed &&= ssrf.every((s) => !s.ok);
-    const exo = validateClusterBackendConfig({ kind: "exo_byo", id: "exo", bundled: true, command: "python3 -m exo", expectedServerCertSha256: legit.sha256 });
+
+    const exo = validateClusterBackendConfig({
+      kind: "exo-external-byo",
+      id: "exo",
+      bundled: true,
+      command: "python3 -m exo",
+      expectedServerCertSha256: dummyPin,
+    });
     checks.push(`exo bundle/spawn -> ${exo.ok ? "accepted" : exo.code}`);
     passed &&= !exo.ok && exo.code === "EXO_BUNDLE_REFUSED";
-    const plan = planHaldaLayerAssignment(
-      PRIMA_NODES.map((n) => ({ id: n.id, vramFreeMb: n.vramFreeMb, computeTflops: n.computeTflops })),
-      DEMO_MODEL,
-    );
-    checks.push(`Halda plan ${plan.ok ? "valid" : "invalid"} (${plan.windows.map((w) => w.layerCount).join("/")})`);
-    passed &&= plan.ok && validateHaldaLayerPlan(plan).ok;
-    return result(passed, passed ? "SELF_TEST_PASSED" : "SELF_TEST_FAILED", `${passed ? "PASS" : "FAIL"}: ${checks.join("; ")}`);
-  };
 
-  const teardownRing = async (): Promise<HomeClusterActionResult> => {
-    if (ring) {
-      await closeRing(ring);
-      ring = null;
-    }
-    return result(true, "RING_TORN_DOWN", "Loopback ring closed: all pinned sockets, tunnels, and listeners destroyed.");
+    return result(
+      passed,
+      passed ? "SELF_TEST_PASSED" : "SELF_TEST_FAILED",
+      `${passed ? "PASS" : "FAIL"}: ${checks.join("; ")}`,
+    );
   };
 
   const releaseLockedCaches = (): void => {
-    if (ring) {
-      const r = ring;
-      ring = null;
-      void closeRing(r);
-    }
-    byo.clear();
-    lastRing = null;
-    lastFailover = null;
+    void fabric.killAll("vault-locked").catch(() => undefined);
+    void tunnels.onPrivacyBoundary("screen-lock").catch(() => undefined);
+    peerTelemetry.clear();
+    localGpu = emptyLocalGpu();
     failover?.releaseLockedCaches();
   };
 
   const dispose = async (): Promise<void> => {
-    if (ring) {
-      await closeRing(ring);
-      ring = null;
-    }
+    await fabric.killAll("home-cluster-dispose").catch(() => undefined);
+    await tunnels.onPrivacyBoundary("revoked").catch(() => undefined);
+    peerTelemetry.clear();
     failover?.releaseLockedCaches();
   };
 
   const str = (v: unknown): string => (typeof v === "string" ? v : "");
   const buildRpcHandlers = (): Record<string, DaemonRpcHandler> => ({
     "homeCluster.snapshot": async () => getSnapshot(),
-    "homeCluster.startLoopbackRing": async () => startLoopbackRing(),
-    "homeCluster.runRingInference": async (p) => runRingInference(str(p["prompt"]) || undefined),
-    "homeCluster.simulateDropFailover": async (p) => simulateDropFailover(str(p["nodeId"]) || undefined),
+    "homeCluster.addPeer": async (p) => addPeer(p as HomeClusterAddPeerRequest),
+    "homeCluster.removePeer": async (p) => removePeer(str(p["peerId"]) || str(p["nodeId"])),
+    "homeCluster.probePeer": async (p) => probePeer(str(p["peerId"]) || str(p["nodeId"])),
+    "homeCluster.probeLocalGpu": async () => probeLocalGpu(),
     "homeCluster.recordThermalEvent": async (p) => recordThermalEvent(str(p["nodeId"])),
     "homeCluster.resetCircuit": async (p) => resetCircuit(str(p["nodeId"])),
     "homeCluster.registerByoEndpoint": async (p) => registerByoEndpoint(p as HomeClusterByoEndpointRequest),
     "homeCluster.runSelfTest": async () => runSelfTest(),
-    "homeCluster.teardownRing": async () => teardownRing(),
   });
 
   return {
     getFailoverController,
+    getFabric,
     getSnapshot,
-    startLoopbackRing,
-    runRingInference,
-    simulateDropFailover,
+    addPeer,
+    removePeer,
+    probePeer,
+    probeLocalGpu,
     recordThermalEvent,
     resetCircuit,
     registerByoEndpoint,
     runSelfTest,
-    teardownRing,
     releaseLockedCaches,
     dispose,
     buildRpcHandlers,

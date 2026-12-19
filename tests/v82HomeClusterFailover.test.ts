@@ -18,8 +18,6 @@ import {
   connectPinnedPqcMtlsSocket,
   HomeClusterFabricError,
   HomeClusterFabricManager,
-  startPrimaCppRingNodeServer,
-  type PrimaRingNodeServerHandle,
 } from "../src/core/homeClusterFabric.ts";
 import { certDerSha256, encodePairMdnsAnnouncement } from "../src/core/lanOffload.ts";
 import { LlamaRpcTunnelManager } from "../src/core/llamaRpcTunnel.ts";
@@ -29,12 +27,20 @@ import {
   planHaldaLayerAssignment,
   PrimaPrpClusterAdapter,
   probeGgmlRpcViaLoopbackTunnel,
-  startGgmlRpcPinnedNodeServer,
   validateClusterBackendConfig,
   validateHaldaLayerPlan,
 } from "../src/core/primaClusterAdapter.ts";
 import { generateSelfSignedCertPem } from "../src/core/selfSignedCert.ts";
-import type { HomeClusterSnapshotView } from "../src/shared/v82HomeClusterIpc.ts";
+import {
+  HOME_CLUSTER_LOCAL_ONLY_NOTICE,
+  type HomeClusterSnapshotView,
+} from "../src/shared/v82HomeClusterIpc.ts";
+import {
+  startGgmlRpcPinnedNodeServer,
+  startOpenAiPinnedPqcTestPeer,
+  startPrimaCppRingNodeServer,
+  type PrimaRingNodeServerHandle,
+} from "./helpers/clusterTestPeers.ts";
 import { findCanaries, listFiles, memoryKeyring, textNeedles } from "./helpers/zpDataDir.ts";
 import { testLimit } from "./helpers/testLimit.ts";
 
@@ -659,17 +665,48 @@ describe("Roadmap v8.2 Track 2: zero-Python home-cluster pooling inside X25519ML
         ipcHandlers.get(ch)?.({ sender }, ...args);
 
       await expect(call(HOME_CLUSTER_IPC_CHANNELS.snapshot, { id: 1 })).rejects.toThrow("Not allowed from here.");
-      await expect(call(HOME_CLUSTER_IPC_CHANNELS.startLoopbackRing, { id: 1 })).rejects.toThrow("Not allowed from here.");
+      await expect(call(HOME_CLUSTER_IPC_CHANNELS.addPeer, { id: 1 }, {})).rejects.toThrow("Not allowed from here.");
 
-      const started = (await call(HOME_CLUSTER_IPC_CHANNELS.startLoopbackRing, trusted)) as { ok: boolean; snapshot: HomeClusterSnapshotView };
-      expect(started.ok).toBe(true);
-      expect(started.snapshot.nodes).toHaveLength(4);
-      expect(started.snapshot.nodes.find((n) => n.backend === "llama_cpp_rpc")?.negotiatedGroup).toBe(PQC_TLS_HYBRID_GROUP);
-      expect(started.snapshot.halda?.ok).toBe(true);
-      const drill = (await call(HOME_CLUSTER_IPC_CHANNELS.simulateDropFailover, trusted, "prima-node-2")) as { ok: boolean; snapshot: HomeClusterSnapshotView };
-      expect(drill.ok).toBe(true);
-      expect(drill.snapshot.lastFailover).toMatchObject({ executedOn: "local_fallback", corruptedToolCalls: 0, mcp10Violations: 0, withinTarget: true });
-      expect(drill.snapshot.checkpoint.persisted).toBe(true);
+      const initial = (await call(HOME_CLUSTER_IPC_CHANNELS.snapshot, trusted)) as HomeClusterSnapshotView;
+      expect(initial.mode).toBe("local_only");
+      expect(initial.modeNotice).toBe(HOME_CLUSTER_LOCAL_ONLY_NOTICE);
+      expect(initial.nodes).toEqual([]);
+      expect(initial.checkpoint.persisted).toBe(false);
+
+      const peerCert = makeCert("ipc-pinned-peer");
+      const peerServer = await startOpenAiPinnedPqcTestPeer({
+        serverCertPem: peerCert.certPem,
+        serverKeyPem: peerCert.keyPem,
+        models: ["qwen3.5-9b"],
+      });
+      cleanups.push(() => peerServer.close());
+
+      const added = (await call(HOME_CLUSTER_IPC_CHANNELS.addPeer, trusted, {
+        id: "studio-gpu",
+        label: "Studio GPU",
+        backend: "llama-server",
+        host: peerServer.host,
+        port: peerServer.port,
+        certPinSha256: peerServer.serverCertSha256,
+        role: "primary",
+        modelId: "qwen3.5-9b",
+      })) as { ok: boolean; snapshot: HomeClusterSnapshotView };
+      expect(added.ok).toBe(true);
+      expect(added.snapshot.mode).toBe("cluster_configured");
+      expect(added.snapshot.nodes).toHaveLength(1);
+      expect(added.snapshot.checkpoint.persisted).toBe(true);
+
+      const probed = (await call(HOME_CLUSTER_IPC_CHANNELS.probePeer, trusted, "studio-gpu")) as {
+        ok: boolean;
+        snapshot: HomeClusterSnapshotView;
+      };
+      expect(probed.ok).toBe(true);
+      expect(probed.snapshot.nodes[0]).toMatchObject({
+        id: "studio-gpu",
+        healthy: true,
+        negotiatedGroup: PQC_TLS_HYBRID_GROUP,
+        tlsProtocol: "TLSv1.3",
+      });
 
       locked = true;
       ctrl.releaseLockedCaches();
@@ -677,9 +714,8 @@ describe("Roadmap v8.2 Track 2: zero-Python home-cluster pooling inside X25519ML
       expect(redacted.vaultLocked).toBe(true);
       expect(redacted.nodes).toEqual([]);
       expect(redacted.lastFailover).toBeNull();
-      expect(redacted.halda).toBeNull();
-      await expect(call(HOME_CLUSTER_IPC_CHANNELS.simulateDropFailover, trusted, "prima-node-2")).rejects.toThrow("Locked while");
-      const daemonRefusal = await ctrl.startLoopbackRing();
+      await expect(call(HOME_CLUSTER_IPC_CHANNELS.probePeer, trusted, "studio-gpu")).rejects.toThrow("Locked while");
+      const daemonRefusal = await ctrl.probePeer("studio-gpu");
       expect(daemonRefusal).toMatchObject({ ok: false, code: "VAULT_LOCKED" });
     },
     testLimit(40_000),
