@@ -1,7 +1,10 @@
 package app.astranavi.core;
 
 import java.io.IOException;
+import java.lang.reflect.Method;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.Socket;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
@@ -18,6 +21,7 @@ import javax.net.ssl.SNIHostName;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLParameters;
 import javax.net.ssl.SSLSocket;
+import javax.net.ssl.SSLSocketFactory;
 import javax.net.ssl.TrustManager;
 import javax.net.ssl.X509TrustManager;
 
@@ -76,7 +80,7 @@ public final class PinnedTls {
         HttpsURLConnection conn =
                 (HttpsURLConnection)
                         URI.create("https://" + address + cleanPath).toURL().openConnection();
-        conn.setSSLSocketFactory(ssl.getSocketFactory());
+        conn.setSSLSocketFactory(new Tls13PreferringSocketFactory(ssl.getSocketFactory()));
         conn.setHostnameVerifier(
                 (hostname, session) ->
                         expectedHost.equals(
@@ -149,6 +153,7 @@ public final class PinnedTls {
         SSLSocket socket = (SSLSocket) ssl.getSocketFactory().createSocket();
         try {
             socket.setTcpNoDelay(true);
+            configureTls13AndHybridGroups(socket);
             if (PrivateMeshValidator.isTailscaleMagicDns(expectedHost)) {
                 SSLParameters params = socket.getSSLParameters();
                 params.setServerNames(Collections.singletonList(new SNIHostName(expectedHost)));
@@ -177,6 +182,97 @@ public final class PinnedTls {
                 // best-effort teardown
             }
             throw err;
+        }
+    }
+
+    /**
+     * Configures TLS 1.3 minimum protocol (when offered by the runtime JVM/Conscrypt provider)
+     * and prefers hybrid post-quantum {@code X25519MLKEM768} ahead of classical {@code x25519} /
+     * {@code secp256r1} via reflection so Java 21+/Conscrypt negotiate PQC automatically while
+     * JDK 17 and older Android runtimes connect cleanly over DER-pinned TLS 1.3.
+     */
+    private static void configureTls13AndHybridGroups(SSLSocket socket) {
+        String[] supported = socket.getSupportedProtocols();
+        if (supported != null) {
+            for (String proto : supported) {
+                if ("TLSv1.3".equals(proto)) {
+                    socket.setEnabledProtocols(new String[] {"TLSv1.3"});
+                    break;
+                }
+            }
+        }
+        try {
+            SSLParameters params = socket.getSSLParameters();
+            Method setNamedGroups =
+                    SSLParameters.class.getMethod("setNamedGroups", String[].class);
+            setNamedGroups.invoke(
+                    params,
+                    (Object) new String[] {"X25519MLKEM768", "x25519", "secp256r1"});
+            socket.setSSLParameters(params);
+        } catch (ReflectiveOperationException
+                | IllegalArgumentException
+                | UnsupportedOperationException ignored) {
+            // Runtime JVM / Conscrypt does not expose setNamedGroups or X25519MLKEM768;
+            // continue with provider default TLS 1.3 groups under strict DER SHA-256 pinning.
+        }
+    }
+
+    private static final class Tls13PreferringSocketFactory extends SSLSocketFactory {
+        private final SSLSocketFactory delegate;
+
+        Tls13PreferringSocketFactory(SSLSocketFactory delegate) {
+            this.delegate = delegate;
+        }
+
+        private static Socket configure(Socket s) {
+            if (s instanceof SSLSocket) {
+                configureTls13AndHybridGroups((SSLSocket) s);
+            }
+            return s;
+        }
+
+        @Override
+        public String[] getDefaultCipherSuites() {
+            return delegate.getDefaultCipherSuites();
+        }
+
+        @Override
+        public String[] getSupportedCipherSuites() {
+            return delegate.getSupportedCipherSuites();
+        }
+
+        @Override
+        public Socket createSocket() throws IOException {
+            return configure(delegate.createSocket());
+        }
+
+        @Override
+        public Socket createSocket(Socket s, String host, int port, boolean autoClose)
+                throws IOException {
+            return configure(delegate.createSocket(s, host, port, autoClose));
+        }
+
+        @Override
+        public Socket createSocket(String host, int port) throws IOException {
+            return configure(delegate.createSocket(host, port));
+        }
+
+        @Override
+        public Socket createSocket(
+                String host, int port, InetAddress localHost, int localPort) throws IOException {
+            return configure(delegate.createSocket(host, port, localHost, localPort));
+        }
+
+        @Override
+        public Socket createSocket(InetAddress host, int port) throws IOException {
+            return configure(delegate.createSocket(host, port));
+        }
+
+        @Override
+        public Socket createSocket(
+                InetAddress address, int port, InetAddress localAddress, int localPort)
+                throws IOException {
+            return configure(delegate.createSocket(address, port, localAddress, localPort));
         }
     }
 

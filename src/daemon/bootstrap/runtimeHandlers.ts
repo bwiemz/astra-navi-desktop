@@ -2,6 +2,7 @@ import { homedir } from "node:os";
 import type { AccessibilitySwitch } from "../../core/accessibilitySwitch.ts";
 import type { ConfigStore } from "../../core/config.ts";
 import type { LocalEmbedder } from "../../core/embedder.ts";
+import type { EncryptedStore } from "../../core/encryptedStore.ts";
 import type { IdeBridgeRedactionConfig } from "../../core/ideBridge.ts";
 import type { ImportedSkillRecord } from "../../core/importedSkillRecord.ts";
 import type { McpServerConfig } from "../../core/mcpClient.ts";
@@ -117,6 +118,7 @@ export interface CreateDaemonRuntimeHandlersContext {
   setLegacyLeftBehind: (left: readonly LeftBehind[]) => void;
   emitBrainEvent: (event: BrainEvent) => void;
   getAccessibilitySwitch: () => AccessibilitySwitch | null;
+  onUnlockedStore?: (store: EncryptedStore) => Promise<void>;
 }
 
 export function createDaemonRuntimeHandlers(
@@ -401,6 +403,10 @@ export function createDaemonRuntimeHandlers(
     getEncryptedStore: () => daemon.getEncryptedStore(),
     getMemoryOs: () => syncConnectors.getMemoryOsIfUnlocked(),
     getErasureReceiptStore: () => syncConnectors.getErasureReceiptStoreIfUnlocked(),
+    getReach: () => daemon.getReach(),
+    getKeyring: () => options.keyring,
+    getSecretBackend: () => options.secretBackend,
+    onUnlockedStore: ctx.onUnlockedStore,
     isLockedErrorPresent: ctx.isLockedErrorPresent,
     hasSavedUserData: () => daemon.hasSavedUserData(),
     configView: (opts) => daemon.configView(opts),

@@ -112,6 +112,18 @@ function refuseIfCallerLeft(method: string, ctx: DaemonRpcContext | undefined): 
   }
 }
 
+/**
+ * Sovereign recovery RPCs that MUST remain reachable while the encrypted vault is locked so a user
+ * can inspect status, verify SLIP-0039 shards, and redeem shards to unlock the vault live.
+ * Sensitive key-generation / export RPCs (`slip39Generate`, `anlifeExportHybrid`) stay strictly locked.
+ */
+const LOCKED_VAULT_ALLOWED_METHODS: ReadonlySet<string> = new Set([
+  "sovereignRecovery.status",
+  "sovereignRecovery.slip39VerifyShare",
+  "sovereignRecovery.slip39TestRestore",
+  "sovereignRecovery.slip39RecoverVault",
+]);
+
 export async function startDaemonIpcServer(
   ctx: StartDaemonIpcServerContext,
 ): Promise<DaemonIpcServer> {
@@ -123,6 +135,9 @@ export async function startDaemonIpcServer(
       : async (params, rpcCtx) => {
           const lockedError = ctx.getLockedError();
           if (!ctx.getEncryptedStore() && lockedError) {
+            if (LOCKED_VAULT_ALLOWED_METHODS.has(method)) {
+              return await fn(params, rpcCtx);
+            }
             throw new Error(
               `Astra Navi data is locked (${lockedError.reason}). Unlock via auth.unlockWithPassphrase before calling "${method}".`,
             );

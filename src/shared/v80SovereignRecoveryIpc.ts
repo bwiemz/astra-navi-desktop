@@ -8,6 +8,7 @@ import type {
   Slip39GroupSpec,
   Slip39ShareValidationResult,
 } from "../core/slip39Recovery.ts";
+import type { StationTlsTelemetry } from "../core/station/types.ts";
 
 /**
  * Shared IPC contracts for Phase v8.0 Track 1:
@@ -29,17 +30,38 @@ export interface PqcTransportPolicyEntry {
   readonly preTransmitCertPinning: boolean;
 }
 
+export interface Slip39BackupMetadataView {
+  fingerprintSha256: string;
+  identifier: number;
+  groupThreshold: number;
+  groupCount: number;
+  groups: Array<{
+    label: string;
+    memberThreshold: number;
+    memberCount: number;
+  }>;
+  extendable: boolean;
+  hasPassphrase: boolean;
+  createdAt: string;
+}
+
 export interface SovereignRecoveryStatusView {
   readonly pqcTls: PqcTlsRuntimeCapabilities;
   readonly transports: readonly PqcTransportPolicyEntry[];
+  readonly stationTls: StationTlsTelemetry;
   readonly anlifeSchema: string;
   readonly anlifeCipherSuite: string;
   readonly mlKemCiphertextBytes: number;
   readonly slip39WordlistCount: number;
+  readonly slip39Backup: Slip39BackupMetadataView | null;
   readonly zeroCloudEscrow: true;
   readonly hasEncryptedStore: boolean;
   readonly dataLocked: boolean;
   readonly lastDiagnostic: PqcClientHelloDiagnosticResult | null;
+}
+
+export interface StationStrictPqcRequest {
+  readonly strictPqcOnly: boolean;
 }
 
 export interface PqcDiagnosticRequest {
@@ -53,14 +75,15 @@ export interface Slip39GenerateRequest {
   readonly passphrase?: string;
   readonly iterationExponent?: number;
   readonly extendable?: boolean;
-  readonly secretSource?: "fresh-256bit" | "current-recovery-key";
+  readonly secretSource?: "current-recovery-key";
 }
 
 export type Slip39GenerateActionResult =
   | {
       readonly ok: true;
-      readonly secretSource: "fresh-256bit" | "current-recovery-key";
+      readonly secretSource: "current-recovery-key";
       readonly result: Slip39GenerationResult;
+      readonly backupMetadata: Slip39BackupMetadataView;
     }
   | { readonly ok: false; readonly error: string };
 
@@ -73,6 +96,7 @@ export interface Slip39TestRestoreRequest {
 export type Slip39TestRestoreResult =
   | {
       readonly ok: true;
+      readonly unlocksRealVault: true;
       readonly recoveredBits: number;
       readonly fingerprintSha256: string;
       readonly matchesExpected: boolean | null;
@@ -82,11 +106,35 @@ export type Slip39TestRestoreResult =
       readonly usedGroupsCount: number;
       readonly usedSharesCount: number;
     }
+  | {
+      readonly ok: false;
+      readonly unlocksRealVault: false;
+      readonly errorCode: string;
+      readonly error: string;
+    };
+
+export interface Slip39RecoverVaultRequest {
+  readonly mnemonics: readonly string[];
+  readonly passphrase?: string;
+  readonly newPassphrase?: string;
+}
+
+export type Slip39RecoverVaultResult =
+  | {
+      readonly ok: true;
+      readonly method: "slip39";
+      readonly unlocked: boolean;
+      readonly reboundToKeyring: boolean;
+      readonly passphraseSet: boolean;
+      readonly requiresRelaunch?: boolean;
+    }
   | { readonly ok: false; readonly errorCode: string; readonly error: string };
 
 export interface AnlifeHybridExportRequest {
   readonly passphrase: string;
   readonly outputPath?: string;
+  readonly slip39Mnemonics?: readonly string[];
+  readonly slip39Passphrase?: string;
 }
 
 export type AnlifeHybridExportResult =
@@ -95,8 +143,10 @@ export type AnlifeHybridExportResult =
   | { readonly ok: false; readonly canceled: false; readonly error: string };
 
 export interface AnlifeHybridVerifyRequest {
-  readonly passphrase: string;
+  readonly passphrase?: string;
   readonly inputPath?: string;
+  readonly slip39Mnemonics?: readonly string[];
+  readonly slip39Passphrase?: string;
 }
 
 export type AnlifeHybridVerifyResult =
@@ -118,9 +168,11 @@ export type AnlifeHybridVerifyResult =
 export interface SovereignRecoveryBridge {
   status(): Promise<SovereignRecoveryStatusView>;
   runPqcDiagnostic(req?: PqcDiagnosticRequest): Promise<PqcClientHelloDiagnosticResult>;
+  setStationStrictPqcOnly(req: StationStrictPqcRequest): Promise<SovereignRecoveryStatusView>;
   slip39Generate(req: Slip39GenerateRequest): Promise<Slip39GenerateActionResult>;
   slip39VerifyShare(mnemonic: string): Promise<Slip39ShareValidationResult>;
   slip39TestRestore(req: Slip39TestRestoreRequest): Promise<Slip39TestRestoreResult>;
+  slip39RecoverVault(req: Slip39RecoverVaultRequest): Promise<Slip39RecoverVaultResult>;
   anlifeExportHybrid(req: AnlifeHybridExportRequest): Promise<AnlifeHybridExportResult>;
   anlifeVerifyHybrid(req: AnlifeHybridVerifyRequest): Promise<AnlifeHybridVerifyResult>;
 }

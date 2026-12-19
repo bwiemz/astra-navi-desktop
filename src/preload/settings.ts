@@ -1485,6 +1485,10 @@ const bridge: SettingsBridge = {
       ipcRenderer.invoke("settings:sovereign-recovery-pqc-diagnostic", req ?? {}) as ReturnType<
         SovereignRecoveryBridge["runPqcDiagnostic"]
       >,
+    setStationStrictPqcOnly: (req) =>
+      ipcRenderer.invoke("settings:sovereign-recovery-station-strict-pqc", req) as ReturnType<
+        SovereignRecoveryBridge["setStationStrictPqcOnly"]
+      >,
     slip39Generate: (req) =>
       ipcRenderer.invoke("settings:sovereign-recovery-slip39-generate", req) as ReturnType<
         SovereignRecoveryBridge["slip39Generate"]
@@ -1497,6 +1501,10 @@ const bridge: SettingsBridge = {
     slip39TestRestore: (req) =>
       ipcRenderer.invoke("settings:sovereign-recovery-slip39-test-restore", req) as ReturnType<
         SovereignRecoveryBridge["slip39TestRestore"]
+      >,
+    slip39RecoverVault: (req) =>
+      ipcRenderer.invoke("settings:sovereign-recovery-slip39-recover-vault", req) as ReturnType<
+        SovereignRecoveryBridge["slip39RecoverVault"]
       >,
     anlifeExportHybrid: (req) =>
       ipcRenderer.invoke("settings:sovereign-recovery-anlife-export-hybrid", req) as ReturnType<

@@ -422,7 +422,12 @@ export function registerModularSettingsIpc(ctx: {
     getEncryptedStore: () => deps.encryptedStore?.() ?? null,
     getMemoryOs: () => deps.memoryOs?.() ?? null,
     getErasureReceiptStore: () => deps.erasureReceiptStore?.() ?? null,
+    getReach: () => deps.reach?.() ?? null,
     getDataDir: () => deps.dataDir?.() || dataDir(),
+    encryptionLockState: deps.encryptionLockState,
+    recoverEncryptionAccess: deps.recoverEncryptionAccess,
+    recoveryTargetKeyring: deps.recoveryTargetKeyring,
+    relaunchAfterRestore: deps.relaunchAfterRestore,
     attachedClient: deps.attachedClient,
   });
 
