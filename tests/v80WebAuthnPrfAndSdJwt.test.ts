@@ -186,10 +186,16 @@ describe("Phase v8.0 Track 2: W3C WebAuthn L3 prf + Hardware Presence Auth & RFC
       expect(linuxEaccesProbe.capabilities[0]?.availability).toBe("permission_denied");
       expect(linuxEaccesProbe.capabilities[0]?.detail).toContain("MSFT0101:00");
 
+      let winCmd = "";
       const winProbe = await probeHardwarePresenceCapabilities({
         platform: "win32",
-        runCommand: async () => ({ ok: true, stdout: "TPM_READY\r\n", stderr: "", code: 0 }),
+        processEnv: { SystemRoot: "C:\\Windows" },
+        runCommand: async (cmd) => {
+          winCmd = cmd;
+          return { ok: true, stdout: "TPM_READY\r\n", stderr: "", code: 0 };
+        },
       });
+      expect(winCmd).toBe("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
       expect(winProbe.primaryMode).toBe("hardware_tpm_or_enclave");
       expect(winProbe.hardwareReady).toBe(true);
 

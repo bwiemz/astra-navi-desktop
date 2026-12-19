@@ -14,6 +14,7 @@ import { z } from "zod";
 import type { EncryptedStore } from "./encryptedStore.ts";
 import { SealedDocument } from "./sealedFile.ts";
 import { withoutSecrets } from "./secrets.ts";
+import { windowsSystemProgram } from "./windowsPrograms.ts";
 import {
   AUTH_DATA_FLAG_AT,
   AUTH_DATA_FLAG_BE,
@@ -139,6 +140,7 @@ export interface HardwareProbeEnv {
     args: readonly string[],
     timeoutMs: number,
   ) => Promise<HardwareProbeCommandResult>;
+  readonly processEnv?: NodeJS.ProcessEnv;
   readonly now?: () => Date;
 }
 
@@ -452,16 +454,11 @@ export async function probeHardwarePresenceCapabilities(
       });
     }
   } else if (platform === "win32") {
-    const tpmRes = await runCommand(
-      "powershell.exe",
-      [
-        "-NoProfile",
-        "-NonInteractive",
-        "-Command",
-        "try { $t = Get-Tpm; if ($t.TpmPresent -and $t.TpmReady) { 'TPM_READY' } elseif ($t.TpmPresent) { 'TPM_PRESENT' } else { 'TPM_ABSENT' } } catch { 'TPM_ACCESS_DENIED' }",
-      ],
-      2_500,
-    );
+    let psPath: string | null;
+    try { psPath = windowsSystemProgram("powershell.exe", env.processEnv); } catch { psPath = null; }
+    const tpmRes = psPath
+      ? await runCommand(psPath, ["-NoProfile", "-NonInteractive", "-Command", "try { $t = Get-Tpm; if ($t.TpmPresent -and $t.TpmReady) { 'TPM_READY' } elseif ($t.TpmPresent) { 'TPM_PRESENT' } else { 'TPM_ABSENT' } } catch { 'TPM_ACCESS_DENIED' }"], 2_500)
+      : { ok: false, stdout: "", stderr: "SystemRoot unavailable", code: "ENOENT" };
     const out = tpmRes.stdout.trim();
     capabilities.push(
       out.includes("TPM_READY")

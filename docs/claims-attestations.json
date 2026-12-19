@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-19T09:39:01.366Z",
-  "attestedCommit": "fc689e9a831f1465cc7fb4d6ef73de7a30cef168",
+  "generatedAt": "2026-12-19T09:54:26.263Z",
+  "attestedCommit": "53838c1e40b2d7fb2412400df033e07711bb7c31",
   "tierCounts": {
     "A": 60,
     "B": 96,
@@ -4762,12 +4762,12 @@
       "claimId": "CLM-195",
       "tier": "A",
       "status": "verified",
-      "attestedCommit": "fc689e9a831f1465cc7fb4d6ef73de7a30cef168",
-      "attestedAt": "2026-12-19T09:39:01.366Z",
+      "attestedCommit": "53838c1e40b2d7fb2412400df033e07711bb7c31",
+      "attestedAt": "2026-12-19T09:54:26.263Z",
       "rowDigest": "3b2f81940833737fb6e721f6df426161f50282a6466c847070a0939d755d50f0",
       "citedFiles": {
         "src/core/externalConcierge.ts": "77bb8a3df5616396a5fd1ae79e230b18f386cb7a2f861fca6dc671e669560fbd",
-        "src/core/hardwarePresenceAuth.ts": "8703b3739f430c0f945b6d979372abeeb31215ed3bf365befbd67b8395796991",
+        "src/core/hardwarePresenceAuth.ts": "794c079ba5409bc5e146b6f0da6d32669f323c8ad425ac6b22b90a658ef011cc",
         "src/core/profileBackup.ts": "ccc9c0f8dc91e280f8035f424f941203287c394abb7869cfb2a4dc758117a2dc",
         "src/core/sdJwtConcierge.ts": "6e91eacdbdd2beda5f0948665dd79f6bc8df07738d25d9223c1354362b32f271",
         "src/core/sdJwtCrypto.ts": "be07475c00cb0ad38d1e9e6ec1ff4fa4f6df7c4b18e9f64f8dc4d19ab15a7b8b",
@@ -4792,13 +4792,13 @@
         "tests/runtimeWiringContract.test.ts": "16f2fba3ad95a7fc4bc5e331b2d3f633b2cc5a74011953661f356b00864978ae",
         "tests/uiDomSafety.test.ts": "87015bbdafd3700a2b8319ad0b698849fb91c2d376a4e767e5bf67f53c3fc539",
         "tests/v53ExternalConciergeSdJwt.test.ts": "89072567934f2616145526cc1e15c0420f712a856957b3250b1c79036818998c",
-        "tests/v80WebAuthnPrfAndSdJwt.test.ts": "a5086bdc2bcb85489bbdfdd8d6acd557f6a7a99a7d11fd497fb97ea889edd620",
+        "tests/v80WebAuthnPrfAndSdJwt.test.ts": "f2042e9802f22c9e3d8948fee333178527f663c688bb9337848d0b93ea705c22",
         "tests/wave2Workbench.test.ts": "ff9e2ff14f59671069a0fb60e73ad901a68dc8f856a7361675c117ad321ce620",
         "tests/window.test.ts": "29f5f5a750aa15b9361c73ed256051253229e725c46adff3f1badf8f06e5b4b9",
         "tests/workbenchPageExtensions.test.ts": "ed4069af7acac2c653438a0ea2f8821bfda775a80f016c366fb1016f691f066f",
         "tests/zeroPlaintextDataDir.test.ts": "e24e4d18035f240a4f503670cab04389e39c4a017f97eee0683ca53bb98dbdb2"
       },
-      "attestationDigest": "4a1fd71bc9a26ececce6964896ab581528a198694c41e6d01adc924ad9656888"
+      "attestationDigest": "5d93a706bf343dbc6265bff6c0dc67a8b3abe372d919d852db47ca2bead439f2"
     }
   }
 }
