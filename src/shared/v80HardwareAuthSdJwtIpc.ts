@@ -1,8 +1,10 @@
 import type {
   HardwareAuthAuditEntry,
   HardwarePresenceProbeReport,
+  RealHardwareTransport,
   SupportedCoseAlg,
   WebAuthnAssertionSubmission,
+  WebAuthnChallengeRecord,
   WebAuthnElevationReceipt,
   WebAuthnPrfPurpose,
   WebAuthnRegistrationSubmission,
@@ -23,6 +25,8 @@ import type {
 export const HARDWARE_AUTH_SDJWT_IPC_CHANNELS = {
   snapshot: "hardware-auth-sdjwt:snapshot",
   probeHardware: "hardware-auth-sdjwt:probe-hardware",
+  beginRegistration: "hardware-auth-sdjwt:begin-registration",
+  beginAssertion: "hardware-auth-sdjwt:begin-assertion",
   enrollAuthenticator: "hardware-auth-sdjwt:enroll-authenticator",
   revokeAuthenticator: "hardware-auth-sdjwt:revoke-authenticator",
   setHardwareLock: "hardware-auth-sdjwt:set-hardware-lock",
@@ -38,7 +42,7 @@ export const HARDWARE_AUTH_SDJWT_IPC_CHANNELS = {
 export interface HardwareAuthenticatorView {
   readonly credentialIdB64u: string;
   readonly label: string;
-  readonly transport: "platform_tpm" | "platform_enclave" | "usb_fido2" | "virtual_ctap2";
+  readonly transport: RealHardwareTransport;
   readonly coseAlg: SupportedCoseAlg;
   readonly aaguidHex: string;
   readonly signCount: number;
@@ -68,6 +72,7 @@ export interface HardwareAuthSdJwtSnapshotView {
   readonly vaultLocked: boolean;
   readonly handsOff: boolean;
   readonly hardwareProbe: HardwarePresenceProbeReport;
+  readonly hardwareEnrollmentAvailable: boolean;
   readonly rpId: string;
   readonly origin: string;
   readonly hardwareLockRequired: boolean;
@@ -81,11 +86,23 @@ export interface HardwareAuthSdJwtSnapshotView {
   readonly lastUpdatedAtMs: number;
 }
 
+export interface HardwareAuthBeginRegistrationRequest {
+  readonly expectedOrigin?: string;
+}
+
+export interface HardwareAuthBeginAssertionRequest {
+  readonly purpose?: WebAuthnPrfPurpose;
+  readonly contextId?: string;
+  readonly expectedOrigin?: string;
+}
+
 export interface HardwareAuthEnrollRequest {
   readonly label?: string;
   readonly alg?: SupportedCoseAlg;
   readonly prfSupported?: boolean;
-  /** Optional external WebAuthn L3 browser/platform registration ceremony payload. */
+  /** Optional Linux `/dev/hidraw*` USB FIDO2 token path discovered via `fido2-token -L`. */
+  readonly usbFido2DevicePath?: string;
+  /** Genuine WebAuthn L3 browser/platform registration ceremony payload. */
   readonly externalSubmission?: WebAuthnRegistrationSubmission;
 }
 
@@ -94,7 +111,9 @@ export interface HardwareAuthVerifyPresenceRequest {
   readonly purpose?: WebAuthnPrfPurpose;
   readonly contextId?: string;
   readonly requirePrf?: boolean;
-  /** Optional external WebAuthn L3 browser/platform assertion ceremony payload. */
+  /** Optional Linux `/dev/hidraw*` USB FIDO2 token path for `fido2-assert`. */
+  readonly usbFido2DevicePath?: string;
+  /** Genuine WebAuthn L3 browser/platform assertion ceremony payload. */
   readonly externalSubmission?: WebAuthnAssertionSubmission;
 }
 
@@ -135,6 +154,8 @@ export interface HardwareAuthSdJwtActionResult {
   readonly code: string;
   readonly message: string;
   readonly snapshot: HardwareAuthSdJwtSnapshotView;
+  readonly challenge?: WebAuthnChallengeRecord | null;
+  readonly allowCredentialIds?: readonly string[];
   readonly preview?: SdJwtDisclosurePreview | null;
   readonly presentation?: LastPresentedSdJwtView | null;
   readonly verification?: Rfc9901VerificationResult | null;
@@ -144,6 +165,8 @@ export interface HardwareAuthSdJwtActionResult {
 export interface HardwareAuthSdJwtWorkbenchBridge {
   getSnapshot(): Promise<HardwareAuthSdJwtSnapshotView>;
   probeHardware(): Promise<HardwareAuthSdJwtActionResult>;
+  beginRegistration(request?: HardwareAuthBeginRegistrationRequest): Promise<HardwareAuthSdJwtActionResult>;
+  beginAssertion(request?: HardwareAuthBeginAssertionRequest): Promise<HardwareAuthSdJwtActionResult>;
   enrollAuthenticator(request?: HardwareAuthEnrollRequest): Promise<HardwareAuthSdJwtActionResult>;
   revokeAuthenticator(credentialIdB64u: string): Promise<HardwareAuthSdJwtActionResult>;
   setHardwareLock(required: boolean): Promise<HardwareAuthSdJwtActionResult>;

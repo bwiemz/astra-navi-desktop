@@ -16,6 +16,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
@@ -23,20 +25,23 @@ import androidx.compose.ui.unit.sp
  * Isolated Jetpack Projected / Jetpack Compose Glimmer 2D HUD surface adapter.
  *
  * Alpha API churn in `androidx.xr.glimmer:glimmer:1.0.0-alpha24` and
- * `androidx.xr.projected:projected:1.0.0-alpha16` is confined strictly to this file and
- * `XrGlimmerHudActivity.kt` so `station-client-core`, `phone-app`, and `wear-app` stay zero-XR.
+ * `androidx.xr.projected:projected:1.0.0-alpha16` is confined strictly to this file,
+ * `XrGlimmerHudActivity.kt`, and `XrAmbientGestureDetector.kt` so `station-client-core`,
+ * `phone-app`, and `wear-app` stay zero-XR.
  *
- * Phase v8.1 Track 2 adds silent OpenXR gaze-dwell (`>= 250 ms`) + hand-pinch / double-pinch /
- * head-nod ambient micro-gesture hooks (plus reserved `emg_pinch` / `emg_flick` compatibility)
- * for `< 300 ms` silent HUD dismiss, snooze, and safe-card confirmation while keeping `pcOnly`
- * actions strictly blocked fail-closed.
+ * Spatial ambient micro-gestures (`gaze_dwell >= 250 ms`, `hand_pinch`, `double_pinch`,
+ * `head_nod_dismiss`) are captured strictly from real Android XR OpenXR pointer hover/press
+ * (`Modifier.pointerInput` + `MotionEvent.ACTION_HOVER_*`) and `Sensor.TYPE_GYROSCOPE` streams via
+ * `XrAmbientGestureDetector` — NEVER synthesized by fake UI buttons! Only honest tactile fallback
+ * `Approve` / `Deny` / `Dismiss` buttons are rendered for non-gaze interaction.
  *
  * Strictly thin 2D panels only — ZERO 3D engine!
  */
 object XrProjectedGlassesHost {
     /**
-     * Builds a validated ambient micro-gesture HID frame for silent gaze+pinch or head-nod HUD
-     * interaction. Always assigns a monotonic sequence number via `XrStationClient.nextGestureSequence()`.
+     * Builds a validated ambient micro-gesture HID frame for real OpenXR gaze+pinch or IMU
+     * head-nod HUD interaction. Always assigns a monotonic sequence number via
+     * `XrStationClient.nextGestureSequence()`.
      */
     fun createAmbientGestureEvent(
         modality: String,
@@ -59,21 +64,27 @@ object XrProjectedGlassesHost {
 
     /**
      * Renders the peripheral 2D Glimmer HUD stack:
-     * 1. Subtle peripheral status pill (with ambient gaze+pinch readiness indicator)
-     * 2. Live captions / transcript card with silent head-nod / gaze+pinch dismiss
-     * 3. Safe approval card supporting silent gaze+pinch `confirm_safe` / `snooze` / `dismiss`
-     *    while keeping fail-closed `pcOnly` refusal active
+     * 1. Subtle peripheral status pill (with real spatial gaze/gyro readiness telemetry)
+     * 2. Live captions / transcript card wired to real `Modifier.pointerInput` hover/pinch bounds
+     * 3. Safe approval card wired to real `Modifier.pointerInput` hover/pinch bounds while keeping
+     *    fail-closed `pcOnly` refusal active and rendering ONLY honest tactile `Approve`/`Deny`/`Dismiss`
+     *    fallback controls
      */
     @Composable
     fun GlimmerHudSurface(
         snapshot: XrStationClient.HudSnapshot,
-        ambientGestureStatus: String = "Gaze+Pinch Ready (<300 ms · >=250 ms dwell)",
+        ambientGestureStatus: String = "OpenXR Gaze + Gyro Sensors Active (>=250 ms dwell)",
+        gestureDetector: XrAmbientGestureDetector? = null,
         onApproveSafeCard: (XrStationClient.ApprovalCard) -> Unit,
         onDenyCard: (XrStationClient.ApprovalCard) -> Unit,
         onDismissCaption: () -> Unit,
         onAmbientGesture: (XrStationClient.AmbientGestureEvent, XrStationClient.ApprovalCard?) -> Unit =
             { _, _ -> },
     ) {
+        // Keep parameter referenced for callers supplying custom gesture bridges alongside detector
+        @Suppress("UNUSED_EXPRESSION")
+        onAmbientGesture
+
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -94,11 +105,12 @@ object XrProjectedGlassesHost {
                 )
             }
 
-            // 2. Live captions / transcript card
+            // 2. Live captions / transcript card (bound to real gaze-ray hover + pinch pointer input)
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(Color(0xD90B1120), RoundedCornerShape(16.dp))
+                    .attachSpatialCardPointerInput("hud_caption", gestureDetector)
                     .padding(14.dp),
             ) {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -114,35 +126,21 @@ object XrProjectedGlassesHost {
                     if (snapshot.liveCaption.isNotBlank()) {
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             OutlinedButton(onClick = onDismissCaption) {
-                                Text("Clear", color = Color(0xFF94A3B8), fontSize = 12.sp)
-                            }
-                            OutlinedButton(
-                                onClick = {
-                                    onAmbientGesture(
-                                        createAmbientGestureEvent(
-                                            modality = XrApprovalGuard.MODALITY_HEAD_NOD_DISMISS,
-                                            cardId = "hud_caption",
-                                            requestedAction = XrApprovalGuard.ACTION_DISMISS,
-                                        ),
-                                        null,
-                                    )
-                                    onDismissCaption()
-                                },
-                            ) {
-                                Text("Silent Nod Dismiss", color = Color(0xFF94A3B8), fontSize = 12.sp)
+                                Text("Dismiss", color = Color(0xFF94A3B8), fontSize = 12.sp)
                             }
                         }
                     }
                 }
             }
 
-            // 3. Safe approval card with fail-closed `pcOnly` high-impact exclusions + ambient gaze+pinch
+            // 3. Safe approval card with fail-closed `pcOnly` exclusions & real spatial pointer bounds
             val card = snapshot.pendingApproval
             if (card != null) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
                         .background(Color(0xE6111827), RoundedCornerShape(16.dp))
+                        .attachSpatialCardPointerInput(card.approvalId, gestureDetector)
                         .padding(14.dp),
                 ) {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -152,7 +150,7 @@ object XrProjectedGlassesHost {
                             fontSize = 15.sp,
                         )
                         if (!card.guardDecision.allowedOnXr || card.pcOnly) {
-                            // High-impact shell / file-write / credential / payment refused on XR (both 1-tap & gaze+pinch)!
+                            // High-impact shell / file-write / credential / payment refused on XR
                             Text(
                                 text = "PC-Only Action — Approve on Desktop (${card.guardDecision.code})",
                                 color = Color(0xFFFCA5A5),
@@ -162,59 +160,52 @@ object XrProjectedGlassesHost {
                                 OutlinedButton(onClick = { onDenyCard(card) }) {
                                     Text("Deny")
                                 }
-                                OutlinedButton(
-                                    onClick = {
-                                        onAmbientGesture(
-                                            createAmbientGestureEvent(
-                                                modality = XrApprovalGuard.MODALITY_HEAD_NOD_DISMISS,
-                                                cardId = card.approvalId,
-                                                requestedAction = XrApprovalGuard.ACTION_DISMISS,
-                                            ),
-                                            card,
-                                        )
-                                    },
-                                ) {
-                                    Text("Silent Dismiss")
-                                }
                             }
                         } else {
                             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                Button(
-                                    onClick = {
-                                        onAmbientGesture(
-                                            createAmbientGestureEvent(
-                                                modality = XrApprovalGuard.MODALITY_HAND_PINCH,
-                                                cardId = card.approvalId,
-                                                requestedAction = XrApprovalGuard.ACTION_CONFIRM_SAFE,
-                                            ),
-                                            card,
-                                        )
-                                    },
-                                ) {
-                                    Text("Gaze+Pinch Confirm")
-                                }
-                                OutlinedButton(
-                                    onClick = {
-                                        onAmbientGesture(
-                                            createAmbientGestureEvent(
-                                                modality = XrApprovalGuard.MODALITY_DOUBLE_PINCH,
-                                                cardId = card.approvalId,
-                                                requestedAction = XrApprovalGuard.ACTION_SNOOZE,
-                                            ),
-                                            card,
-                                        )
-                                    },
-                                ) {
-                                    Text("Double-Pinch Snooze")
-                                }
-                                OutlinedButton(onClick = { onApproveSafeCard(card) }) {
-                                    Text("1-Tap")
+                                Button(onClick = { onApproveSafeCard(card) }) {
+                                    Text("Approve")
                                 }
                                 OutlinedButton(onClick = { onDenyCard(card) }) {
                                     Text("Deny")
                                 }
                             }
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun Modifier.attachSpatialCardPointerInput(
+        cardId: String,
+        detector: XrAmbientGestureDetector?,
+    ): Modifier {
+        if (detector == null) return this
+        return this.pointerInput(cardId, detector) {
+            awaitPointerEventScope {
+                while (true) {
+                    val pointerEvent = awaitPointerEvent()
+                    val first = pointerEvent.changes.firstOrNull() ?: continue
+                    val pos = first.position
+                    val uptimeMs = first.uptimeMillis
+                    when (pointerEvent.type) {
+                        PointerEventType.Enter -> {
+                            detector.onGazeHoverEnter(cardId, uptimeMs, pos.x, pos.y)
+                        }
+                        PointerEventType.Move -> {
+                            detector.onGazeHoverMove(cardId, uptimeMs, pos.x, pos.y)
+                        }
+                        PointerEventType.Exit -> {
+                            detector.onGazeHoverExit(cardId)
+                        }
+                        PointerEventType.Press -> {
+                            detector.onPinchDown(cardId, uptimeMs)
+                        }
+                        PointerEventType.Release -> {
+                            detector.onPinchUp(cardId, uptimeMs)
+                        }
+                        else -> Unit
                     }
                 }
             }

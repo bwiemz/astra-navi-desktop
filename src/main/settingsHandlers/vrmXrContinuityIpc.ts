@@ -25,14 +25,10 @@ import {
 } from "../../core/spatialObjectMemory.ts";
 import {
   isXrHighImpactCommand,
-  PC_ONLY_ACTION_REJECTED_CODE,
   XR_HIGH_IMPACT_PC_ONLY_CATEGORIES,
 } from "../../core/stationContinuityWs.ts";
 import {
-  AMBIENT_GESTURE_MODALITIES,
-  AMBIENT_GESTURE_SLA_MS,
   XrAmbientGestureBus,
-  type AmbientGestureModality,
   type XrAmbientGestureBusSnapshot,
 } from "../../core/xrAmbientGestureBus.ts";
 import type { StageNeuralAnimationTelemetry } from "../../shared/ipc.ts";
@@ -44,10 +40,7 @@ import type {
   SpatialObjectUpsertRequest,
   VrmXrContinuityConfigureRequest,
   VrmXrContinuityStatusView,
-  VrmXrPcOnlyTestResult,
   VrmXrPresenceRequest,
-  XrAmbientGestureTestRequest,
-  XrAmbientGestureTestResult,
 } from "../../shared/v74VrmXrIpc.ts";
 
 /**
@@ -67,11 +60,9 @@ export const VRM_XR_CONTINUITY_IPC_CHANNELS = {
   status: "settings:vrm-xr-status",
   configure: "settings:vrm-xr-configure",
   recordXrPresence: "settings:vrm-xr-presence",
-  testPcOnlyGuard: "settings:vrm-xr-test-pconly",
   spatialList: "settings:vrm-xr-spatial-list",
   spatialUpsert: "settings:vrm-xr-spatial-upsert",
   spatialErase: "settings:vrm-xr-spatial-erase",
-  gestureTest: "settings:vrm-xr-gesture-test",
 } as const;
 
 const BYO_MIN_VRAM_GB = 16 as const;
@@ -113,7 +104,6 @@ export function registerVrmXrContinuityIpc(deps: VrmXrContinuityIpcDeps): void {
   let localSpatialStore: SpatialObjectMemoryStore | null = deps.fallbackSpatialStore ?? null;
   let localGestureBus: XrAmbientGestureBus | null = deps.fallbackGestureBus ?? null;
   let simulatedGameMode = false;
-  let localGestureSeq = 0;
 
   const isGameActiveNow = (): boolean =>
     simulatedGameMode ||
@@ -132,19 +122,26 @@ export function registerVrmXrContinuityIpc(deps: VrmXrContinuityIpcDeps): void {
   };
 
   const getGestureBus = (): XrAmbientGestureBus => {
-    const enabled = config.value.stage.xrAmbientGesturesEnabled !== false;
+    const stage = config.value.stage;
+    const enabled = stage.xrAmbientGesturesEnabled !== false;
+    const minDwellMs = stage.xrAmbientMinDwellMs ?? 250;
+    const minConfidence = stage.xrAmbientMinConfidence ?? 0.75;
     const stationBus = deps.reach?.()?.station?.continuityHub?.ambientGestureBus ?? null;
     if (stationBus) {
       stationBus.setEnabled(enabled);
+      stationBus.setThresholds({ minDwellMs, minConfidence });
       return stationBus;
     }
     if (!localGestureBus) {
       localGestureBus = new XrAmbientGestureBus({
         enabled,
+        minDwellMs,
+        minConfidence,
         isHighImpactCommand: isXrHighImpactCommand,
       });
     } else {
       localGestureBus.setEnabled(enabled);
+      localGestureBus.setThresholds({ minDwellMs, minConfidence });
     }
     return localGestureBus;
   };
@@ -415,6 +412,24 @@ export function registerVrmXrContinuityIpc(deps: VrmXrContinuityIpcDeps): void {
         if (typeof req.xrAmbientGesturesEnabled === "boolean") {
           stagePatch.xrAmbientGesturesEnabled = req.xrAmbientGesturesEnabled;
         }
+        if (
+          typeof req.xrAmbientMinDwellMs === "number" &&
+          Number.isFinite(req.xrAmbientMinDwellMs)
+        ) {
+          stagePatch.xrAmbientMinDwellMs = Math.max(
+            250,
+            Math.min(5_000, Math.trunc(req.xrAmbientMinDwellMs)),
+          );
+        }
+        if (
+          typeof req.xrAmbientMinConfidence === "number" &&
+          Number.isFinite(req.xrAmbientMinConfidence)
+        ) {
+          stagePatch.xrAmbientMinConfidence = Math.max(
+            0.5,
+            Math.min(0.99, Math.round(req.xrAmbientMinConfidence * 100) / 100),
+          );
+        }
         if (typeof req.spatialObjectMemoryEnabled === "boolean") {
           stagePatch.spatialObjectMemoryEnabled = req.spatialObjectMemoryEnabled;
         }
@@ -432,6 +447,8 @@ export function registerVrmXrContinuityIpc(deps: VrmXrContinuityIpcDeps): void {
           client &&
           (req.spatialObjectMemoryEnabled !== undefined ||
             req.xrAmbientGesturesEnabled !== undefined ||
+            req.xrAmbientMinDwellMs !== undefined ||
+            req.xrAmbientMinConfidence !== undefined ||
             req.spatialRetentionDays !== undefined ||
             req.simulateGameMode !== undefined)
         ) {
@@ -441,6 +458,12 @@ export function registerVrmXrContinuityIpc(deps: VrmXrContinuityIpcDeps): void {
               : {}),
             ...(req.xrAmbientGesturesEnabled !== undefined
               ? { xrAmbientGesturesEnabled: req.xrAmbientGesturesEnabled }
+              : {}),
+            ...(req.xrAmbientMinDwellMs !== undefined
+              ? { xrAmbientMinDwellMs: req.xrAmbientMinDwellMs }
+              : {}),
+            ...(req.xrAmbientMinConfidence !== undefined
+              ? { xrAmbientMinConfidence: req.xrAmbientMinConfidence }
               : {}),
             ...(req.spatialRetentionDays !== undefined
               ? { spatialRetentionDays: req.spatialRetentionDays }
@@ -454,6 +477,7 @@ export function registerVrmXrContinuityIpc(deps: VrmXrContinuityIpcDeps): void {
           const days = Math.max(1, Math.min(365, Math.trunc(req.spatialRetentionDays)));
           getLocalSpatialStore().setRetentionMs(days * 24 * 60 * 60 * 1_000);
         }
+        getGestureBus();
         return { ok: true, status: await buildStatus() };
       } catch (err) {
         return {
@@ -514,30 +538,6 @@ export function registerVrmXrContinuityIpc(deps: VrmXrContinuityIpcDeps): void {
           status: await buildStatus(),
         };
       }
-    },
-  );
-
-  ipcMain.handle(
-    VRM_XR_CONTINUITY_IPC_CHANNELS.testPcOnlyGuard,
-    async (event, rawReq: unknown): Promise<VrmXrPcOnlyTestResult> => {
-      assertSettingsWindow(event);
-      assertDataUnlocked("verifying XR pcOnly refusal guard");
-      const req = asRecord(rawReq);
-      const command =
-        typeof req["command"] === "string" && req["command"].trim().length > 0
-          ? req["command"].trim().slice(0, 120)
-          : "shell: rm -rf /tmp/build";
-      const blocked = isXrHighImpactCommand(command);
-      return {
-        ok: true,
-        blocked,
-        code: blocked ? PC_ONLY_ACTION_REJECTED_CODE : "XR_SAFE_ONE_TAP_OK",
-        reason: blocked
-          ? "High-impact action refused fail-closed on XR glasses (pcOnly)."
-          : "Low-impact action permitted for 1-tap XR approval.",
-        command,
-        status: await buildStatus(),
-      };
     },
   );
 
@@ -713,82 +713,6 @@ export function registerVrmXrContinuityIpc(deps: VrmXrContinuityIpcDeps): void {
           status: await buildStatus(),
         };
       }
-    },
-  );
-
-  ipcMain.handle(
-    VRM_XR_CONTINUITY_IPC_CHANNELS.gestureTest,
-    async (event, rawReq: unknown): Promise<XrAmbientGestureTestResult> => {
-      assertSettingsWindow(event);
-      assertDataUnlocked("testing XR ambient gaze+pinch micro-gesture bus");
-      const req = asRecord(rawReq) as XrAmbientGestureTestRequest;
-      const client = deps.attachedClient?.() ?? null;
-      if (client) {
-        const res = await client.call<{
-          ok: boolean;
-          accepted: boolean;
-          blocked: boolean;
-          code: string;
-          resolvedAction: "dismiss" | "snooze" | "confirm_safe" | "focus" | "rejected";
-          latencyMs: number;
-          within300MsSla: boolean;
-          reason: string;
-        }>("xrAmbientGestures.test", req as unknown as Record<string, unknown>);
-        return {
-          ok: res.ok === true,
-          accepted: res.accepted === true,
-          blocked: res.blocked === true,
-          code: res.code,
-          resolvedAction: res.resolvedAction,
-          latencyMs: res.latencyMs,
-          within300MsSla: res.within300MsSla,
-          reason: res.reason,
-          status: await buildStatus(),
-        };
-      }
-
-      const bus = getGestureBus();
-      const rawMod = typeof req.modality === "string" ? req.modality : "hand_pinch";
-      const modality: AmbientGestureModality = (
-        AMBIENT_GESTURE_MODALITIES as readonly string[]
-      ).includes(rawMod)
-        ? (rawMod as AmbientGestureModality)
-        : "hand_pinch";
-      const cardId = req.cardId?.trim() || `hud_card_${Date.now()}`;
-      const now = Date.now();
-      localGestureSeq += 1;
-      const evalRes = bus.processGesture({
-        deviceId: "settings_xr_probe",
-        isOwner: true,
-        event: {
-          modality,
-          cardId,
-          requestedAction: req.requestedAction ?? "confirm_safe",
-          dwellMs: req.dwellMs ?? 280,
-          confidence: req.confidence ?? 0.94,
-          sequence: localGestureSeq,
-          clientTimestampMs: now,
-          gazeTargetCardId: cardId,
-        },
-        targetCard: {
-          cardId,
-          kind: "queued_action",
-          title: req.title?.trim() || "XR ambient test card",
-          command: req.command?.trim() || "calendar_snooze_5m",
-          pcOnly: req.pcOnly === true,
-        },
-      });
-      return {
-        ok: true,
-        accepted: evalRes.ok,
-        blocked: !evalRes.ok,
-        code: evalRes.code,
-        resolvedAction: evalRes.ok ? evalRes.resolvedAction : "rejected",
-        latencyMs: evalRes.latencyMs,
-        within300MsSla: evalRes.latencyMs < AMBIENT_GESTURE_SLA_MS,
-        reason: evalRes.reason,
-        status: await buildStatus(),
-      };
     },
   );
 }

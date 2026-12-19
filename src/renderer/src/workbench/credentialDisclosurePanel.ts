@@ -6,6 +6,11 @@ import type {
   SdJwtDisclosurePreview,
   StoredSdJwtCredentialSummary,
 } from "../../../core/sdJwtConcierge.ts";
+import {
+  performBrowserPlatformAssertion,
+  performBrowserPlatformRegistration,
+  probeBrowserPlatformAuthenticator,
+} from "./webAuthnBrowserCeremony.ts";
 
 /**
  * Pure DOM Workbench *Credentials & Presence* inspector (Roadmap v8 Phase `v8.0` Track 2).
@@ -20,6 +25,8 @@ export interface CredentialDisclosureUiState {
   issueHardwareBound: boolean;
   lastPreview: SdJwtDisclosurePreview | null;
   lastSelfTestSummary: string | null;
+  platformAuthenticatorAvailable?: boolean | null;
+  platformProbeStarted?: boolean;
 }
 
 export interface CredentialDisclosurePanelDeps {
@@ -94,6 +101,22 @@ export function renderWorkbenchCredentialDisclosurePanel(
 
   if (!uiState.audience.trim()) uiState.audience = "https://concierge.example";
   if (!uiState.nonce.trim()) uiState.nonce = randomNonce();
+  if (!uiState.platformProbeStarted) {
+    uiState.platformProbeStarted = true;
+    uiState.platformAuthenticatorAvailable = false;
+    void probeBrowserPlatformAuthenticator().then((avail) => {
+      if (uiState.platformAuthenticatorAvailable !== avail) {
+        uiState.platformAuthenticatorAvailable = avail;
+        renderWorkbenchCredentialDisclosurePanel(container, snapshot, uiState, deps);
+      }
+    });
+  }
+  const hasRealPlatformAuthenticator = uiState.platformAuthenticatorAvailable === true;
+  const fido2Cap = snapshot.hardwareProbe.capabilities.find(
+    (c) => c.kind === "fido2" && c.availability === "available",
+  );
+  const hasRealUsbFido2 = Boolean(fido2Cap);
+  const hasPhysicalAuthenticator = hasRealPlatformAuthenticator || hasRealUsbFido2;
 
   // Keep selected credential synchronized with snapshot
   const activeCred =
@@ -191,6 +214,7 @@ export function renderWorkbenchCredentialDisclosurePanel(
     probeBtn.disabled = true;
     void (async () => {
       try {
+        uiState.platformAuthenticatorAvailable = await probeBrowserPlatformAuthenticator();
         const res = await deps.credentials.probeHardware();
         deps.setStatus(res.message);
         renderWorkbenchCredentialDisclosurePanel(container, res.snapshot, uiState, deps);
@@ -202,25 +226,40 @@ export function renderWorkbenchCredentialDisclosurePanel(
     })();
   });
 
-  const enrollBtn = el("button", "btn-primary", "Enroll WebAuthn L3 Key (ES256 + prf)");
+  const enrollBtn = el("button", "btn-primary", "Enroll Hardware Passkey (WebAuthn L3 + prf)");
   enrollBtn.type = "button";
   enrollBtn.id = "hw-enroll-btn";
-  enrollBtn.disabled = snapshot.vaultLocked;
+  enrollBtn.disabled = snapshot.vaultLocked || !hasPhysicalAuthenticator;
   enrollBtn.addEventListener("click", () => {
     enrollBtn.disabled = true;
     void (async () => {
       try {
+        const label = `Hardware Passkey #${snapshot.enrolledCount + 1} (WebAuthn L3)`;
+        if (hasRealPlatformAuthenticator) {
+          const res = await performBrowserPlatformRegistration({
+            credentials: deps.credentials,
+            label,
+            platform: snapshot.hardwareProbe.platform,
+          });
+          if (!res) {
+            deps.setStatus("Hardware passkey enrollment cancelled or unsupported.");
+            return;
+          }
+          deps.setStatus(res.message);
+          renderWorkbenchCredentialDisclosurePanel(container, res.snapshot, uiState, deps);
+          return;
+        }
+        const usbPath = fido2Cap?.devicePaths?.[0];
         const res = await deps.credentials.enrollAuthenticator({
-          label: `WebAuthn L3 Key #${snapshot.enrolledCount + 1} (ES256 + prf)`,
-          alg: -7,
-          prfSupported: true,
+          label,
+          ...(usbPath ? { usbFido2DevicePath: usbPath } : {}),
         });
         deps.setStatus(res.message);
         renderWorkbenchCredentialDisclosurePanel(container, res.snapshot, uiState, deps);
       } catch (error) {
         deps.setStatus(error instanceof Error ? error.message : String(error));
       } finally {
-        enrollBtn.disabled = false;
+        enrollBtn.disabled = snapshot.vaultLocked || !hasPhysicalAuthenticator;
       }
     })();
   });
@@ -232,7 +271,9 @@ export function renderWorkbenchCredentialDisclosurePanel(
   );
   lockToggleBtn.type = "button";
   lockToggleBtn.id = "hw-lock-toggle-btn";
-  lockToggleBtn.disabled = snapshot.vaultLocked || (!snapshot.hardwareLockRequired && snapshot.enrolledCount === 0);
+  lockToggleBtn.disabled =
+    snapshot.vaultLocked ||
+    (!snapshot.hardwareLockRequired && (!hasPhysicalAuthenticator || snapshot.enrolledCount === 0));
   lockToggleBtn.addEventListener("click", () => {
     lockToggleBtn.disabled = true;
     void (async () => {
@@ -258,17 +299,35 @@ export function renderWorkbenchCredentialDisclosurePanel(
       try {
         const contextId = activeCred?.hardwareBound ? activeCred.id : "owner-vault";
         const purpose = activeCred?.hardwareBound ? "sdjwt-holder-binding" : "vault-unlock";
+        const firstAuth = snapshot.authenticators[0];
+        if (firstAuth && firstAuth.transport !== "usb_fido2") {
+          const res = await performBrowserPlatformAssertion({
+            credentials: deps.credentials,
+            purpose,
+            contextId,
+            fallbackCredentialIdB64u: firstAuth.credentialIdB64u,
+          });
+          if (!res) {
+            deps.setStatus("Hardware presence verification cancelled.");
+            return;
+          }
+          deps.setStatus(res.message);
+          renderWorkbenchCredentialDisclosurePanel(container, res.snapshot, uiState, deps);
+          return;
+        }
+        const usbPath = fido2Cap?.devicePaths?.[0];
         const res = await deps.credentials.verifyPresence({
           purpose,
           contextId,
           requirePrf: true,
+          ...(usbPath ? { usbFido2DevicePath: usbPath } : {}),
         });
         deps.setStatus(res.message);
         renderWorkbenchCredentialDisclosurePanel(container, res.snapshot, uiState, deps);
       } catch (error) {
         deps.setStatus(error instanceof Error ? error.message : String(error));
       } finally {
-        verifyPresenceBtn.disabled = false;
+        verifyPresenceBtn.disabled = snapshot.vaultLocked || snapshot.enrolledCount === 0;
       }
     })();
   });
@@ -298,15 +357,19 @@ export function renderWorkbenchCredentialDisclosurePanel(
   const authList = el("div", "wb-stack");
   authList.id = "hw-authenticators-list";
   if (snapshot.authenticators.length === 0) {
-    authList.append(
-      el(
-        "p",
-        "wb-muted",
-        snapshot.vaultLocked
-          ? "Redacted while vault is locked."
+    const emptyMsg = el(
+      "p",
+      "wb-muted",
+      snapshot.vaultLocked
+        ? "Redacted while vault is locked."
+        : !hasPhysicalAuthenticator
+          ? "No physical hardware authenticator available on this system — local passphrase unlock remains active."
           : "No hardware authenticators enrolled yet. Local passphrase fallback remains active until enrolled.",
-      ),
     );
+    if (!snapshot.vaultLocked && !hasPhysicalAuthenticator) {
+      emptyMsg.id = "hw-unavailable-notice";
+    }
+    authList.append(emptyMsg);
   } else {
     for (const auth of snapshot.authenticators) {
       const item = el("div", "wb-card-head");

@@ -12,6 +12,12 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import { z } from "zod";
 import type { EncryptedStore } from "./encryptedStore.ts";
+import {
+  parseFido2TokenListDevicePaths,
+  runFido2CliCommand,
+  runLinuxUsbFido2Assertion,
+  runLinuxUsbFido2Registration,
+} from "./linuxFido2Token.ts";
 import { SealedDocument } from "./sealedFile.ts";
 import { withoutSecrets } from "./secrets.ts";
 import { windowsSystemProgram } from "./windowsPrograms.ts";
@@ -32,13 +38,14 @@ import {
   DEFAULT_WEBAUTHN_RP_ID,
   deriveKeyFromWebAuthnPrf,
   encodeCbor,
+  extractAuthenticatorDataFromAttestationObject,
   parseAuthenticatorData,
   publicKeyPemToCoseKeyBuffer,
+  REAL_HARDWARE_TRANSPORTS,
   sha256Bytes,
-  VirtualCtap2Authenticator,
   type ParsedAuthenticatorData,
+  type RealHardwareTransport,
   type SupportedCoseAlg,
-  type VirtualCtap2Options,
   type WebAuthnAssertionPayload,
   type WebAuthnPrfPurpose,
   type WebAuthnRegistrationPayload,
@@ -63,8 +70,10 @@ export {
   AUTH_DATA_FLAG_UP, AUTH_DATA_FLAG_UV, buildWebAuthnPrfSalt,
   COSE_ALG_EDDSA, COSE_ALG_ES256, COSE_ALG_RS256, coseKeyMapToPublicKey,
   decodeCborItem, DEFAULT_WEBAUTHN_RP_ID, deriveKeyFromWebAuthnPrf, encodeCbor,
-  parseAuthenticatorData, publicKeyPemToCoseKeyBuffer, VirtualCtap2Authenticator,
-  type ParsedAuthenticatorData, type SupportedCoseAlg, type VirtualCtap2Options,
+  extractAuthenticatorDataFromAttestationObject, parseAuthenticatorData,
+  parseFido2TokenListDevicePaths, publicKeyPemToCoseKeyBuffer, REAL_HARDWARE_TRANSPORTS,
+  runLinuxUsbFido2Assertion, runLinuxUsbFido2Registration,
+  type ParsedAuthenticatorData, type RealHardwareTransport, type SupportedCoseAlg,
   type WebAuthnPrfPurpose,
 };
 
@@ -100,6 +109,8 @@ export type HardwarePresenceErrorCode =
   | "WEBAUTHN_SIGN_COUNT_ROLLBACK"
   | "WEBAUTHN_PRF_INVALID_OUTPUT"
   | "WEBAUTHN_PRF_NOT_SUPPORTED"
+  | "VIRTUAL_AUTHENTICATOR_FORBIDDEN"
+  | "HARDWARE_AUTHENTICATOR_UNAVAILABLE"
   | "HARDWARE_LOCK_BYPASS_REFUSED"
   | "HARDWARE_ELEVATION_EXPIRED";
 
@@ -107,6 +118,7 @@ export interface HardwareProbeCapability {
   readonly kind: "tpm2" | "fido2" | "windows_hello" | "secure_enclave";
   readonly availability: HardwareCapabilityAvailability;
   readonly detail: string;
+  readonly devicePaths?: readonly string[];
 }
 
 export interface HardwarePresenceProbeReport {
@@ -139,6 +151,7 @@ export interface HardwareProbeEnv {
     cmd: string,
     args: readonly string[],
     timeoutMs: number,
+    stdin?: string,
   ) => Promise<HardwareProbeCommandResult>;
   readonly processEnv?: NodeJS.ProcessEnv;
   readonly now?: () => Date;
@@ -160,7 +173,7 @@ export interface WebAuthnChallengeRecord {
 export interface EnrolledHardwareAuthenticator {
   readonly credentialIdB64u: string;
   readonly label: string;
-  readonly transport: "platform_tpm" | "platform_enclave" | "usb_fido2" | "virtual_ctap2";
+  readonly transport: RealHardwareTransport;
   readonly coseAlg: SupportedCoseAlg;
   readonly publicKeyPem: string;
   readonly publicKeyCoseB64u: string;
@@ -258,7 +271,7 @@ const MAX_AUDIT_ENTRIES = 48;
 const EnrolledAuthenticatorSchema = z.object({
   credentialIdB64u: z.string().min(8).max(512),
   label: z.string().min(1).max(120),
-  transport: z.enum(["platform_tpm", "platform_enclave", "usb_fido2", "virtual_ctap2"]),
+  transport: z.enum(REAL_HARDWARE_TRANSPORTS),
   coseAlg: z.union([
     z.literal(COSE_ALG_ES256),
     z.literal(COSE_ALG_EDDSA),
@@ -337,7 +350,9 @@ async function defaultRunCommand(
   cmd: string,
   args: readonly string[],
   timeoutMs: number,
+  stdin?: string,
 ): Promise<HardwareProbeCommandResult> {
+  if (stdin !== undefined) return runFido2CliCommand(cmd, args, timeoutMs, stdin);
   try {
     const { stdout, stderr } = await execFileAsync(cmd, [...args], {
       timeout: timeoutMs,
@@ -427,12 +442,14 @@ export async function probeHardwarePresenceCapabilities(
         .split(/\r?\n/)
         .map((l) => l.trim())
         .filter(Boolean);
+      const devicePaths = parseFido2TokenListDevicePaths(fidoRes.stdout);
       capabilities.push(
         lines.length > 0
           ? {
               kind: "fido2",
               availability: "available",
               detail: `Detected ${lines.length} FIDO2/CTAP2 authenticator(s) via fido2-token.`,
+              ...(devicePaths.length > 0 ? { devicePaths } : {}),
             }
           : {
               kind: "fido2",
@@ -594,13 +611,41 @@ export class HardwarePresenceAuthManager {
         { cause: error },
       );
     }
-    const parsed = HardwarePresenceDiskStateSchema.safeParse(parsedJson);
+    // Purge any legacy virtual_ctap2 software entries found on disk so nobody can ever be locked out.
+    let sanitizedJson: unknown = parsedJson;
+    if (parsedJson && typeof parsedJson === "object" && !Array.isArray(parsedJson)) {
+      const rawObj = parsedJson as Record<string, unknown>;
+      if (Array.isArray(rawObj["authenticators"])) {
+        const before = rawObj["authenticators"] as unknown[];
+        const realOnly = before.filter(
+          (entry) =>
+            !(
+              entry &&
+              typeof entry === "object" &&
+              (entry as Record<string, unknown>)["transport"] === "virtual_ctap2"
+            ),
+        );
+        if (realOnly.length !== before.length) {
+          sanitizedJson = {
+            ...rawObj,
+            authenticators: realOnly,
+            hardwareLockRequired:
+              realOnly.length === 0 ? false : rawObj["hardwareLockRequired"] === true,
+          };
+        }
+      }
+    }
+    const parsed = HardwarePresenceDiskStateSchema.safeParse(sanitizedJson);
     if (!parsed.success) {
       throw new Error(
         `Invalid schema in ${HARDWARE_PRESENCE_AUTH_SEALED_FILE}: ${parsed.error.message}`,
       );
     }
-    this.state = parsed.data;
+    this.state = {
+      ...parsed.data,
+      hardwareLockRequired:
+        parsed.data.authenticators.length === 0 ? false : parsed.data.hardwareLockRequired,
+    };
     this.loaded = true;
   }
 
@@ -654,7 +699,9 @@ export class HardwarePresenceAuthManager {
     };
   }
 
-  issueRegistrationChallenge(options: { ttlMs?: number } = {}): WebAuthnChallengeRecord {
+  issueRegistrationChallenge(
+    options: { ttlMs?: number; expectedOrigin?: string } = {},
+  ): WebAuthnChallengeRecord {
     this.pruneRuntimeMaps();
     const ttlMs = Math.max(
       5_000,
@@ -663,13 +710,15 @@ export class HardwarePresenceAuthManager {
         Math.trunc(options.ttlMs ?? WEBAUTHN_CHALLENGE_DEFAULT_TTL_MS),
       ),
     );
+    const expectedOrigin =
+      (options.expectedOrigin ? normalizeOrigin(options.expectedOrigin) : null) ?? this.origin;
     const createdAtMs = this.now().getTime();
     const record: WebAuthnChallengeRecord = {
       challengeId: `reg_${randomUUID()}`,
       challengeB64u: randomBytes(32).toString("base64url"),
       kind: "registration",
       rpId: this.rpId,
-      expectedOrigin: this.origin,
+      expectedOrigin,
       createdAtMs,
       expiresAtMs: createdAtMs + ttlMs,
     };
@@ -681,6 +730,7 @@ export class HardwarePresenceAuthManager {
     purpose: WebAuthnPrfPurpose;
     contextId: string;
     ttlMs?: number;
+    expectedOrigin?: string;
   }): WebAuthnChallengeRecord {
     this.pruneRuntimeMaps();
     const contextId = input.contextId.trim();
@@ -694,13 +744,15 @@ export class HardwarePresenceAuthManager {
         Math.trunc(input.ttlMs ?? WEBAUTHN_CHALLENGE_DEFAULT_TTL_MS),
       ),
     );
+    const expectedOrigin =
+      (input.expectedOrigin ? normalizeOrigin(input.expectedOrigin) : null) ?? this.origin;
     const createdAtMs = this.now().getTime();
     const record: WebAuthnChallengeRecord = {
       challengeId: `auth_${randomUUID()}`,
       challengeB64u: randomBytes(32).toString("base64url"),
       kind: "assertion",
       rpId: this.rpId,
-      expectedOrigin: this.origin,
+      expectedOrigin,
       purpose: input.purpose,
       contextId,
       prfSaltB64u: buildWebAuthnPrfSalt(input.purpose, contextId).toString("base64url"),
@@ -797,10 +849,28 @@ export class HardwarePresenceAuthManager {
     return { ok: true, clientDataBuf };
   }
 
-  async verifyAndEnrollRegistration(
+  async completeRegistration(
     submission: WebAuthnRegistrationSubmission,
   ): Promise<WebAuthnRegistrationResult> {
     await this.ensureLoaded();
+    const rawTransport = (submission as { transport?: unknown }).transport;
+    if (
+      rawTransport === "virtual_ctap2" ||
+      (rawTransport !== "platform_tpm" &&
+        rawTransport !== "platform_enclave" &&
+        rawTransport !== "usb_fido2")
+    ) {
+      return {
+        ok: false,
+        errorCode: "VIRTUAL_AUTHENTICATOR_FORBIDDEN",
+        reason:
+          rawTransport === "virtual_ctap2"
+            ? "Virtual software CTAP2 authenticators are forbidden in production; enroll a real platform TPM/Secure Enclave or USB FIDO2 authenticator."
+            : `Unsupported or missing hardware authenticator transport "${String(rawTransport)}"; only platform_tpm, platform_enclave, or usb_fido2 are permitted.`,
+      };
+    }
+    const transport: RealHardwareTransport = rawTransport;
+
     const taken = this.takeChallenge(submission.challengeId, "registration");
     if (!taken.ok) return { ok: false, errorCode: taken.errorCode, reason: taken.reason };
     const cdCheck = this.validateClientData(
@@ -810,7 +880,28 @@ export class HardwarePresenceAuthManager {
     );
     if (!cdCheck.ok) return { ok: false, errorCode: cdCheck.errorCode, reason: cdCheck.reason };
 
-    const authDataBuf = decodeBase64UrlStrict(submission.authenticatorDataB64u);
+    let authDataBuf = submission.authenticatorDataB64u
+      ? decodeBase64UrlStrict(submission.authenticatorDataB64u)
+      : null;
+    if (!authDataBuf && submission.attestationObjectB64u) {
+      const attBuf = decodeBase64UrlStrict(submission.attestationObjectB64u);
+      if (!attBuf) {
+        return {
+          ok: false,
+          errorCode: "WEBAUTHN_MALFORMED",
+          reason: "Malformed attestationObject base64url.",
+        };
+      }
+      try {
+        authDataBuf = extractAuthenticatorDataFromAttestationObject(attBuf);
+      } catch (error) {
+        return {
+          ok: false,
+          errorCode: "WEBAUTHN_MALFORMED",
+          reason: error instanceof Error ? error.message : String(error),
+        };
+      }
+    }
     if (!authDataBuf) {
       return { ok: false, errorCode: "WEBAUTHN_MALFORMED", reason: "Malformed authenticatorData base64url." };
     }
@@ -859,7 +950,7 @@ export class HardwarePresenceAuthManager {
     const enrolled: EnrolledHardwareAuthenticator = {
       credentialIdB64u,
       label: cleanLabel,
-      transport: submission.transport ?? "virtual_ctap2",
+      transport,
       coseAlg,
       publicKeyPem,
       publicKeyCoseB64u,
@@ -873,13 +964,19 @@ export class HardwarePresenceAuthManager {
       lastUsedAt: null,
     };
     this.state.authenticators = [...this.state.authenticators, enrolled];
-    this.pushAudit("enroll", `Enrolled ${cleanLabel} (alg=${coseAlg}, prf=${enrolled.prfEnabled}).`);
+    this.pushAudit("enroll", `Enrolled ${cleanLabel} (${transport}, alg=${coseAlg}, prf=${enrolled.prfEnabled}).`);
     await this.persist();
     return {
       ok: true,
-      reason: `Enrolled WebAuthn L3 authenticator "${cleanLabel}" (UV=1, prf=${enrolled.prfEnabled}).`,
+      reason: `Enrolled WebAuthn L3 authenticator "${cleanLabel}" (${transport}, UV=1, prf=${enrolled.prfEnabled}).`,
       authenticator: enrolled,
     };
+  }
+
+  async verifyAndEnrollRegistration(
+    submission: WebAuthnRegistrationSubmission,
+  ): Promise<WebAuthnRegistrationResult> {
+    return this.completeRegistration(submission);
   }
 
   async verifyAssertion(

@@ -6,10 +6,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { AstraDaemon } from "../../../src/daemon/runtime.ts";
-import {
-  isXrHighImpactCommand,
-  PC_ONLY_ACTION_REJECTED_CODE,
-} from "../../../src/core/stationContinuityWs.ts";
+import { isXrHighImpactCommand } from "../../../src/core/stationContinuityWs.ts";
 import { testLimit } from "../../helpers/testLimit.ts";
 import { REPO_ROOT } from "../helpers/contractProbe.ts";
 
@@ -258,7 +255,9 @@ describe("Phase v7.4 Track 2 Dual-Mode E2E: Settings Embodiment & XR Continuity"
       expect(preloadSettingsSrc).toContain("settings:vrm-xr-status");
       expect(preloadSettingsSrc).toContain("settings:vrm-xr-configure");
       expect(preloadSettingsSrc).toContain("settings:vrm-xr-presence");
-      expect(preloadSettingsSrc).toContain("settings:vrm-xr-test-pconly");
+      expect(preloadSettingsSrc).toContain("settings:vrm-xr-spatial-erase");
+      expect(preloadSettingsSrc).not.toContain("settings:vrm-xr-test-pconly");
+      expect(preloadSettingsSrc).not.toContain("settings:vrm-xr-gesture-test");
       expect(rendererSettingsHtml).toContain("slot-vrm-xr-continuity");
 
       const tmpRoot = join(tmpdir(), `astra-v74-e2e-${Date.now()}-${process.pid}`);
@@ -482,17 +481,16 @@ describe("Phase v7.4 Track 2 Dual-Mode E2E: Settings Embodiment & XR Continuity"
         );
         expect(String(savedFeedback)).toContain("saved");
 
-        // Click Verify XR pcOnly Refusal Guard -> displays fail-closed PC_ONLY_ACTION_REJECTED!
-        await settingsCdp.eval("document.getElementById('xr-hud-test-pconly-btn').click()");
-        const pcOnlyFeedback = await settingsCdp.waitFor<string | false>(
-          `(() => {
-            const fb = (document.getElementById('xr-hud-action-feedback')?.textContent || '').trim();
-            return fb.includes('${PC_ONLY_ACTION_REJECTED_CODE}') ? fb : false;
-          })()`,
-          10_000,
-          "XR pcOnly refusal verification feedback",
-        );
-        expect(String(pcOnlyFeedback)).toContain(PC_ONLY_ACTION_REJECTED_CODE);
+        // Verify fake demo button is gone and honest XR connection telemetry renders
+        const xrHonestState = await settingsCdp.eval<{
+          hasFakeBtn: boolean;
+          connLine: string;
+        }>(`({
+          hasFakeBtn: Boolean(document.getElementById('xr-hud-test-pconly-btn')),
+          connLine: (document.getElementById('xr-connection-status-line')?.textContent || '').trim()
+        })`);
+        expect(xrHonestState.hasFakeBtn).toBe(false);
+        expect(xrHonestState.connLine).toContain("No XR headset connected — listening on Station continuity WebSocket");
 
         // Verify 1-frame Game-Mode fallback over real IPC bridge
         const gmRes = await settingsCdp.eval<{

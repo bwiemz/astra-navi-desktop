@@ -12,6 +12,7 @@ import type {
   HardwareAuthSdJwtSnapshotView,
 } from "../../src/shared/v80HardwareAuthSdJwtIpc.ts";
 import { testLimit } from "../helpers/testLimit.ts";
+import { VirtualCtap2Authenticator } from "../helpers/virtualCtap2TestHelper.ts";
 import { REPO_ROOT } from "./helpers/contractProbe.ts";
 
 /**
@@ -250,6 +251,8 @@ describe("Phase v8.0 Track 2 Dual-Mode E2E: Workbench Credentials & Presence (We
         readFile(rendererWorkbench, "utf8"),
       ]);
       expect(workbenchPreloadSrc).toContain("hardware-auth-sdjwt:snapshot");
+      expect(workbenchPreloadSrc).toContain("hardware-auth-sdjwt:begin-registration");
+      expect(workbenchPreloadSrc).toContain("hardware-auth-sdjwt:begin-assertion");
       expect(workbenchPreloadSrc).toContain("hardware-auth-sdjwt:enroll-authenticator");
       expect(workbenchPreloadSrc).toContain("hardware-auth-sdjwt:set-hardware-lock");
       expect(workbenchPreloadSrc).toContain("hardware-auth-sdjwt:present-credential");
@@ -299,11 +302,38 @@ describe("Phase v8.0 Track 2 Dual-Mode E2E: Workbench Credentials & Presence (We
         expect(initial.hardwareProbe.passphraseFallbackAvailable).toBe(true);
         expect(initial.hardwareProbe.capabilities.length).toBeGreaterThanOrEqual(1);
 
-        // 2. Enroll WebAuthn L3 ES256 + prf authenticator, enable fail-closed lock, verify UV=1 presence
-        const enrolled = (await daemon.invokeRpc("hardwareAuthSdJwt.enrollAuthenticator", {
-          label: "Headless-E2E-WebAuthn-L3",
+        // 2. Without a physical authenticator, enrollAuthenticator({}) MUST refuse fail-closed (ZERO virtual keypair!)
+        const noHwEnroll = (await daemon.invokeRpc("hardwareAuthSdJwt.enrollAuthenticator", {
+          label: "Should-Refuse-Without-Hardware",
+        })) as HardwareAuthSdJwtActionResult;
+        expect(noHwEnroll.ok).toBe(false);
+        expect(noHwEnroll.code).toBe("HARDWARE_AUTHENTICATOR_UNAVAILABLE");
+        expect(noHwEnroll.message).toContain("No physical hardware authenticator available");
+
+        const lockWithoutHw = (await daemon.invokeRpc("hardwareAuthSdJwt.setHardwareLock", {
+          required: true,
+        })) as HardwareAuthSdJwtActionResult;
+        expect(lockWithoutHw.ok).toBe(false);
+
+        // 2b. Real WebAuthn L3 challenge -> externalSubmission enrollment (test harness strictly in tests/)
+        const beginReg = (await daemon.invokeRpc(
+          "hardwareAuthSdJwt.beginRegistration",
+          {},
+        )) as HardwareAuthSdJwtActionResult;
+        expect(beginReg.ok).toBe(true);
+        expect(beginReg.challenge).toBeDefined();
+        if (!beginReg.challenge) throw new Error("Expected registration challenge");
+
+        const testHarnessAuth = new VirtualCtap2Authenticator({
           alg: -7,
+          transport: "usb_fido2",
+          label: "Headless-E2E-USB-FIDO2",
           prfSupported: true,
+        });
+        const enrolled = (await daemon.invokeRpc("hardwareAuthSdJwt.enrollAuthenticator", {
+          externalSubmission: testHarnessAuth.createRegistration({
+            challenge: beginReg.challenge,
+          }),
         })) as HardwareAuthSdJwtActionResult;
         expect(enrolled.ok).toBe(true);
         expect(enrolled.snapshot.enrolledCount).toBe(1);
@@ -314,10 +344,18 @@ describe("Phase v8.0 Track 2 Dual-Mode E2E: Workbench Credentials & Presence (We
         expect(lockedPolicy.ok).toBe(true);
         expect(lockedPolicy.snapshot.hardwareLockRequired).toBe(true);
 
-        const presence = (await daemon.invokeRpc("hardwareAuthSdJwt.verifyPresence", {
+        const beginAssert = (await daemon.invokeRpc("hardwareAuthSdJwt.beginAssertion", {
           purpose: "vault-unlock",
           contextId: "owner-vault",
+        })) as HardwareAuthSdJwtActionResult;
+        expect(beginAssert.ok).toBe(true);
+        if (!beginAssert.challenge) throw new Error("Expected assertion challenge");
+
+        const presence = (await daemon.invokeRpc("hardwareAuthSdJwt.verifyPresence", {
           requirePrf: true,
+          externalSubmission: testHarnessAuth.createAssertion({
+            challenge: beginAssert.challenge,
+          }),
         })) as HardwareAuthSdJwtActionResult;
         expect(presence.ok).toBe(true);
         expect(presence.receipt?.userVerified).toBe(true);
@@ -466,29 +504,25 @@ describe("Phase v8.0 Track 2 Dual-Mode E2E: Workbench Credentials & Presence (We
           "Credentials & Presence panel rendered",
         );
 
-        // 1. Enroll WebAuthn L3 ES256 + prf authenticator via UI button
-        await wbCdp.eval(`document.getElementById('hw-enroll-btn').click()`);
-        await wbCdp.waitFor<boolean>(
-          `Boolean(document.querySelector('[data-authenticator-id]'))`,
-          10_000,
-          "Enrolled WebAuthn L3 authenticator listed in DOM",
-        );
-
-        // 2. Enable fail-closed hardware lock via UI toggle button
-        await wbCdp.eval(`document.getElementById('hw-lock-toggle-btn').click()`);
-        await wbCdp.waitFor<boolean>(
-          `document.getElementById('hw-lock-badge')?.dataset?.hardwareLock === 'true'`,
-          10_000,
-          "Fail-closed hardware lock badge transitions to true",
-        );
-
-        // 3. Verify UV=1 Presence + PRF HKDF-SHA256 KEK derivation via UI button
-        await wbCdp.eval(`document.getElementById('hw-verify-presence-btn').click()`);
-        await wbCdp.waitFor<boolean>(
-          `document.getElementById('wb-status')?.textContent?.includes('PRF HKDF-SHA256')`,
-          10_000,
-          "UV=1 presence & PRF HKDF-SHA256 status confirmed",
-        );
+        // 1. Verify honest hardware availability state (no fake virtual keypair enrollment!)
+        const hwState = await wbCdp.eval<{
+          enrollDisabled: boolean;
+          lockDisabled: boolean;
+          unavailableNotice: string;
+          enrolledRows: number;
+        }>(`({
+          enrollDisabled: Boolean(document.getElementById('hw-enroll-btn')?.disabled),
+          lockDisabled: Boolean(document.getElementById('hw-lock-toggle-btn')?.disabled),
+          unavailableNotice: document.getElementById('hw-unavailable-notice')?.textContent || '',
+          enrolledRows: document.querySelectorAll('[data-authenticator-id]').length
+        })`);
+        expect(hwState.enrolledRows).toBe(0);
+        if (hwState.enrollDisabled) {
+          expect(hwState.unavailableNotice).toContain(
+            "No physical hardware authenticator available on this system — local passphrase unlock remains active.",
+          );
+          expect(hwState.lockDisabled).toBe(true);
+        }
 
         // 4. Issue 6-claim RFC 9901 SD-JWT credential via UI button & inspect minimal-claim disclosure preview
         await wbCdp.eval(`document.getElementById('sdjwt-issue-sample-btn').click()`);

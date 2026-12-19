@@ -271,6 +271,11 @@ import type { ProjectGraphController } from "./handlers/projectGraphHandlers.ts"
 import type { ReachyMiniController } from "./handlers/reachyMiniHandlers.ts";
 import type { A2aFleetController } from "./handlers/a2aFleetHandlers.ts";
 import type { SubWorkerCowController } from "./handlers/subWorkerCowHandlers.ts";
+import type {
+  HardwareLockPolicyDecision,
+  WebAuthnAssertionResult,
+  WebAuthnAssertionSubmission,
+} from "../core/hardwarePresenceAuth.ts";
 import type { HardwareAuthConciergeController } from "./handlers/hardwareAuthConciergeHandlers.ts";
 import type { SpatialMemoryController } from "./handlers/spatialMemoryHandlers.ts";
 import type { ExecutionEngineRpcController } from "./handlers/executionEngineHandlers.ts";
@@ -1254,6 +1259,26 @@ export class AstraDaemon {
   }
   getHardwareAuthConcierge(): HardwareAuthConciergeController {
     return this.v5Handlers.hardwareAuthConcierge;
+  }
+  evaluateVaultUnlockGate(input: {
+    readonly receiptId?: string;
+    readonly passphraseVerified?: boolean;
+  }): Promise<HardwareLockPolicyDecision> {
+    return this.v5Handlers.hardwareAuthConcierge.evaluateVaultUnlockGate(input);
+  }
+  evaluateHighImpactApprovalGate(input: {
+    readonly approvalId: string;
+    readonly receiptId?: string;
+    readonly method?: "webauthn_uv_proof" | "passphrase_fallback" | "software_prompt";
+    readonly passphraseVerified?: boolean;
+  }): Promise<HardwareLockPolicyDecision> {
+    return this.v5Handlers.hardwareAuthConcierge.evaluateHighImpactApprovalGate(input);
+  }
+  verifyHardwareUnlockAssertion(
+    submission: WebAuthnAssertionSubmission,
+    options?: { readonly requirePrf?: boolean },
+  ): Promise<WebAuthnAssertionResult> {
+    return this.v5Handlers.hardwareAuthConcierge.verifyHardwareUnlockAssertion(submission, options);
   }
   getSpatialMemory(): SpatialMemoryController {
     return this.v5Handlers.spatialMemory;
@@ -2795,6 +2820,8 @@ export class AstraDaemon {
       emitBrainEvent: (ev) => this.emitBrainEvent(ev),
       judgeMissionBoardStep: (step) => this.judgeMissionBoardStep(step),
       runHybridMissionStep: (step, signal) => this.runHybridMissionStep(step, signal),
+      verifyHardwareApprovalGate: (cardId) =>
+        this.v5Handlers.hardwareAuthConcierge.hasActiveHardwareApprovalOrUnlockedPolicy(cardId),
       proposeHybridMissionRecovery: (ctx, signal) => this.proposeHybridMissionRecovery(ctx, signal),
     });
     this.initiative = services.initiative;
