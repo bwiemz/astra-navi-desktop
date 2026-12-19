@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-19T06:06:33.286Z",
-  "attestedCommit": "972d158d69429902a258491c5cb0fbd344b5e2af",
+  "generatedAt": "2026-12-19T06:13:59.156Z",
+  "attestedCommit": "a8dda504685e4ba296719e311acb259f5f3013c3",
   "tierCounts": {
     "A": 56,
     "B": 95,
@@ -4584,14 +4584,15 @@
       "claimId": "CLM-190",
       "tier": "A",
       "status": "verified",
-      "attestedCommit": "972d158d69429902a258491c5cb0fbd344b5e2af",
-      "attestedAt": "2026-12-19T06:06:33.286Z",
-      "rowDigest": "9a2e325c4db646a8569f5152e1aa6f5bbb520c88ecaa688d235878900d0d954d",
+      "attestedCommit": "a8dda504685e4ba296719e311acb259f5f3013c3",
+      "attestedAt": "2026-12-19T06:13:59.156Z",
+      "rowDigest": "a2140c0a18155d02fe4082d06e2fdd5276ad979015a15d7a06f7f1da897ae752",
       "citedFiles": {
         ".github/workflows/ci.yml": "2fe5e014f6ab038a9f1c324240d1f597e5ec0f456ae66b52f575d60f30c409ec",
         ".github/workflows/release.yml": "ee89e433698778315a2ff587a107bb13d8439432fb10644b8ae5dd7089c1f619",
         "electron-builder.yml": "f4a8f6c50336bef5d437b5382bb32af43a7c2129c3096fc8ee25e298d30b97a2",
-        "hands/astra-reflex/bin/astra-reflex": "f5f93172943817badadfe8341521895ee6f20feda862b952edc716ec875a5cd3",
+        "hands/astra-reflex/Cargo.toml": "4da89e47aacf6d191fb68f4178c9b0a6ae445c39037ae7212343406bb32cce0d",
+        "hands/astra-reflex/src/main.rs": "2994bfd2aacd7a0729305b52d26802b0b88b90a4580e5e6f7d0342461a87f249",
         "scripts/check-catalog-pins.mjs": "afc7e6c484d6186f8e55c205ec877787dc0d27419db0aae17ace63b58c6cd7a6",
         "scripts/verify-packaging-manifests.mjs": "201b95c8a5e6a4eeddb242de1ff51277eeea3e25077f74a3c05036809594dc83",
         "src/core/helperModels.ts": "605a36f2d07c011f2e0301ff865b79210381842f1d53e198672f4921f1a478a4",
@@ -4615,7 +4616,7 @@
         "tests/v62MatterProtocolLive.test.ts": "635cb870aa5690511112b4245a8e4135d415cb7934ca8a3cd6bebc65b498c829",
         "tests/zeroPlaintextDataDir.test.ts": "e24e4d18035f240a4f503670cab04389e39c4a017f97eee0683ca53bb98dbdb2"
       },
-      "attestationDigest": "b3fbf19a2564aaa2b41b8b3a9a57b2d09fd5c63b44b3744bf41e8baf28ef8fa9"
+      "attestationDigest": "d856702685e5dc743c064e794caa1a90c81da0de25e92b3ccc02a4ac50e8df25"
     }
   }
 }
