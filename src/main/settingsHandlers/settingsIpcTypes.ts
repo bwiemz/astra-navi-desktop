@@ -76,6 +76,11 @@ import type {
   MicHotplugState,
   SmartTurnConfigureRequest,
   SmartTurnStatusView,
+  DuplexTaskResolveRequest,
+  DuplexTaskResolveResult,
+  DuplexVoiceConfigureRequest,
+  DuplexVoiceProbeResult,
+  DuplexVoiceStatusView,
 } from "../../shared/nativeVoiceIpc.ts";
 import type { AcousticClassifierStatusView } from "../../shared/phase3SettingsIpc.ts";
 import type {
@@ -314,6 +319,14 @@ export interface SettingsIpcDeps {
   configureSmartTurn?(
     patch: SmartTurnConfigureRequest,
   ): Promise<SmartTurnStatusView> | SmartTurnStatusView;
+  duplexVoiceStatus?(): Promise<DuplexVoiceStatusView> | DuplexVoiceStatusView | null;
+  configureDuplexVoice?(
+    patch: DuplexVoiceConfigureRequest,
+  ): Promise<DuplexVoiceStatusView> | DuplexVoiceStatusView;
+  probeDuplexSpeechEndpoint?(endpointUrl?: string): Promise<DuplexVoiceProbeResult>;
+  resolveDuplexTask?(
+    req: DuplexTaskResolveRequest,
+  ): Promise<DuplexTaskResolveResult> | DuplexTaskResolveResult;
   onnxSpanVerifierStatus?(): OnnxSpanVerifierStatus | null;
   dataDir?(): string;
   workspaceDir?(): string;

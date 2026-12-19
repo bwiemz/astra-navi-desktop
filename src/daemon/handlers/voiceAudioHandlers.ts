@@ -16,6 +16,7 @@ import type { GameWatch } from "../../core/gameWatch.ts";
 import type { MayDownloadHelper } from "../../core/helperModels.ts";
 import type { MissionInboxSource, MissionInboxStore } from "../../core/missionInbox.ts";
 import { modelsDir } from "../../core/paths.ts";
+import type { ShmemControlPlane } from "../../core/platform/nativeSubstrate.ts";
 import {
   ReceiptBoundUtteranceBus,
   registerFastVoiceVerifiedReceipts,
@@ -45,6 +46,14 @@ import {
 import type { KokoroLikeEngine } from "../../core/voice/onnxVoice.ts";
 import { hasAudiblePcmSamples } from "../../core/voice/speaker.ts";
 import { floatToPcm16le } from "../../core/voice/pcm16.ts";
+import { ThinkerTalkerDuplexCoordinator } from "../../core/voice/thinkerTalkerDuplex.ts";
+import type {
+  DuplexTaskResolveRequest,
+  DuplexTaskResolveResult,
+  DuplexVoiceConfigureRequest,
+  DuplexVoiceProbeResult,
+  DuplexVoiceStatusView,
+} from "../../shared/nativeVoiceIpc.ts";
 import { classifyError, type ErrorClass } from "../../core/selfRepair/signature.ts";
 import {
   TEST_PHRASE,
@@ -99,6 +108,7 @@ export interface VoiceAudioHandlerDeps {
   getBuildWatch: () => BuildWatchSupervisor | null;
   getStandingOrders: () => StandingOrders | null;
   getResourceGovernor?: () => ResourceGovernor | null;
+  getShmemControlPlane?: () => ShmemControlPlane | null;
   getIpcServer: () => DaemonIpcServer | null;
   setHandsOff?: (off: boolean) => Promise<void> | void;
   isScreenLocked?: () => boolean;
@@ -133,6 +143,11 @@ export interface VoiceAudioController {
   ): Promise<FastVoiceCommandResult>;
   hearSpeech(pcm: Buffer, format: HeardAudioFormat): Promise<{ text: string }>;
   canHearSpeech(): boolean;
+  getDuplexCoordinator(): ThinkerTalkerDuplexCoordinator;
+  getDuplexVoiceStatus(): DuplexVoiceStatusView;
+  configureDuplexVoice(patch: DuplexVoiceConfigureRequest): Promise<DuplexVoiceStatusView>;
+  probeDuplexSpeechEndpoint(endpointUrl?: string): Promise<DuplexVoiceProbeResult>;
+  resolveDuplexTask(req: DuplexTaskResolveRequest): DuplexTaskResolveResult;
   buildRpcHandlers(): Record<string, DaemonRpcHandler>;
   /** What the self-repair supervisor uses to look at, test and rebuild her voice and ears. */
   repair: {
@@ -158,6 +173,15 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
   let voice: Promise<DaemonVoice> | null = null;
   let voiceOpen = false;
   let ears: HearingTranscriber | null = null;
+  const initialDuplexCfg = deps.config.value.voice.duplexVoice;
+  const duplexCoordinator = new ThinkerTalkerDuplexCoordinator({
+    enabled: initialDuplexCfg?.enabled ?? true,
+    speechEndpointUrl: initialDuplexCfg?.speechEndpointUrl ?? "",
+    hibikiMimiByoOptIn: initialDuplexCfg?.hibikiMimiByoOptIn === true,
+    noisyRoomAutoFallback: initialDuplexCfg?.noisyRoomAutoFallback !== false,
+    preferredTalkerMode: initialDuplexCfg?.preferredTalkerMode ?? "auto",
+    getShmemControlPlane: deps.getShmemControlPlane,
+  });
   let hearingTurn: Promise<unknown> = Promise.resolve();
   let waitingToBeHeard = 0;
   const voiceMuteState: { mic: boolean; voice: boolean } = { mic: false, voice: false };
@@ -649,6 +673,7 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
   function beginClose(): { voiceClosed: Promise<void>; earsClosed: Promise<void> } {
     voiceOpen = false;
     activeDaemonVoiceTurnId = null;
+    duplexCoordinator.dispose();
     utteranceBus?.dispose();
     utteranceBus = null;
     boundBusSentinel = null;
@@ -669,10 +694,89 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
     return { voiceClosed, earsClosed };
   }
 
+  function getDuplexVoiceStatus(): DuplexVoiceStatusView {
+    return duplexCoordinator.getStatus();
+  }
+
+  async function configureDuplexVoice(
+    patch: DuplexVoiceConfigureRequest,
+  ): Promise<DuplexVoiceStatusView> {
+    const next = duplexCoordinator.configure(patch);
+    await deps.config.update({
+      voice: {
+        ...deps.config.value.voice,
+        duplexVoice: {
+          enabled: next.enabled,
+          speechEndpointUrl: next.speechEndpointUrl,
+          hibikiMimiByoOptIn: next.hibikiMimiByoOptIn,
+          noisyRoomAutoFallback: next.noisyRoomAutoFallback,
+          preferredTalkerMode: next.preferredTalkerMode,
+        },
+      },
+    });
+    return duplexCoordinator.getStatus();
+  }
+
+  async function probeDuplexSpeechEndpoint(
+    endpointUrl?: string,
+  ): Promise<DuplexVoiceProbeResult> {
+    return duplexCoordinator.probeSpeechEndpoint(endpointUrl);
+  }
+
+  function resolveDuplexTask(req: DuplexTaskResolveRequest): DuplexTaskResolveResult {
+    return duplexCoordinator.resolveTask(req);
+  }
+
   function buildRpcHandlers(): Record<string, DaemonRpcHandler> {
     return {
       "voice.status": () => voiceStatus(),
       "voice.utteranceBus.status": () => getUtteranceBus().getTelemetry(),
+      "voice.duplex.status": () => getDuplexVoiceStatus(),
+      "voice.duplex.configure": async (params) => {
+        if (deps.isScreenLocked?.() === true) {
+          throw new Error("Vault is locked; unlock before changing Full-Duplex Thinker-Talker Voice settings.");
+        }
+        const patch: DuplexVoiceConfigureRequest = {};
+        if (typeof params["enabled"] === "boolean") patch.enabled = params["enabled"];
+        if (typeof params["speechEndpointUrl"] === "string") {
+          patch.speechEndpointUrl = params["speechEndpointUrl"].trim().slice(0, 240);
+        }
+        if (typeof params["hibikiMimiByoOptIn"] === "boolean") {
+          patch.hibikiMimiByoOptIn = params["hibikiMimiByoOptIn"];
+        }
+        if (typeof params["noisyRoomAutoFallback"] === "boolean") {
+          patch.noisyRoomAutoFallback = params["noisyRoomAutoFallback"];
+        }
+        if (
+          params["preferredTalkerMode"] === "auto" ||
+          params["preferredTalkerMode"] === "http-audio-speech" ||
+          params["preferredTalkerMode"] === "apache2-pcm-cascade"
+        ) {
+          patch.preferredTalkerMode = params["preferredTalkerMode"];
+        }
+        return configureDuplexVoice(patch);
+      },
+      "voice.duplex.probe": async (params) => {
+        const endpointUrl =
+          typeof params["endpointUrl"] === "string"
+            ? params["endpointUrl"].trim().slice(0, 240)
+            : undefined;
+        return probeDuplexSpeechEndpoint(endpointUrl);
+      },
+      "voice.duplex.taskResolve": (params) => {
+        if (deps.isScreenLocked?.() === true) {
+          throw new Error("Vault is locked; unlock before invoking voice.duplex.taskResolve.");
+        }
+        const rawAction = params["action"];
+        const action =
+          rawAction === "cancel" || rawAction === "supersede" || rawAction === "keep_reflex"
+            ? rawAction
+            : "keep_reflex";
+        const reason =
+          typeof params["reason"] === "string" ? params["reason"].trim().slice(0, 160) : undefined;
+        const supersedeReflex = params["supersedeReflex"] === true;
+        return resolveDuplexTask({ action, reason, supersedeReflex });
+      },
       "voice.say": async (params, ctx) => {
         const unknown = Object.keys(params).filter((key) => !VOICE_SAY_PARAMS.includes(key));
         if (unknown.length > 0) {
@@ -823,6 +927,11 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
     handleFastVoiceUtterance,
     hearSpeech,
     canHearSpeech,
+    getDuplexCoordinator: () => duplexCoordinator,
+    getDuplexVoiceStatus,
+    configureDuplexVoice,
+    probeDuplexSpeechEndpoint,
+    resolveDuplexTask,
     buildRpcHandlers,
     repair,
   };

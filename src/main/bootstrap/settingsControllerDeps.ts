@@ -729,6 +729,27 @@ export function buildSettingsControllerDeps(
     expressiveTtsStatus: () => voice.expressiveTtsStatus(),
     smartTurnStatus: () => voice.smartTurnStatus(),
     configureSmartTurn: (patch) => voice.configureSmartTurn(patch),
+    duplexVoiceStatus: () => ctx.getDaemon()?.getDuplexVoiceStatus() ?? null,
+    configureDuplexVoice: async (patch) => {
+      const daemon = ctx.getDaemon();
+      if (daemon) return daemon.configureDuplexVoice(patch);
+      throw new Error("Duplex voice daemon is not running.");
+    },
+    probeDuplexSpeechEndpoint: async (endpointUrl) => {
+      const daemon = ctx.getDaemon();
+      if (daemon) return daemon.probeDuplexSpeechEndpoint(endpointUrl);
+      const { probeSpeechEndpointCapabilities } = await import(
+        "../../core/voice/speechEndpointClient.ts"
+      );
+      return probeSpeechEndpointCapabilities({
+        endpointUrl: endpointUrl ?? config.value.voice.duplexVoice?.speechEndpointUrl ?? "",
+      });
+    },
+    resolveDuplexTask: (req) => {
+      const daemon = ctx.getDaemon();
+      if (daemon) return daemon.resolveDuplexTask(req);
+      throw new Error("Duplex voice daemon is not running.");
+    },
     onnxSpanVerifierStatus: () => ctx.getDaemon()?.getOnnxSpanVerifierStatus() ?? null,
     gameWatch: () => ctx.getDaemon()?.getGameWatch() ?? null,
     dataDir: () => ctx.getDaemon()?.getDataDir() ?? dataDir(),

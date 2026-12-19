@@ -270,6 +270,16 @@ export const ConfigSchema = z.object({
       smartTurnThreshold: z.number().min(0.35).max(0.95).optional(),
       /** Emit subtle non-interrupting avatar backchannel nods on Smart Turn v3 hesitation holds (`> 600 ms`, default `true`). */
       smartTurnHoldNod: z.boolean().optional(),
+      /** Phase v8.1 Policy-Split Thinker-Talker full-duplex voice settings (Hibiki/Mimi BYO opt-in default OFF). */
+      duplexVoice: z
+        .object({
+          enabled: z.boolean().default(true),
+          speechEndpointUrl: z.string().max(240).default(""),
+          hibikiMimiByoOptIn: z.boolean().default(false),
+          noisyRoomAutoFallback: z.boolean().default(true),
+          preferredTalkerMode: z.enum(["auto", "http-audio-speech", "apache2-pcm-cascade"]).default("auto"),
+        })
+        .optional(),
     })
     .prefault({}),
   /** Her hands are off the controls: she can look things up and talk, and change nothing. */

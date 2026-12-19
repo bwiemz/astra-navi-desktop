@@ -104,6 +104,14 @@ export function parseLlamaServerHelpOutput(
       hasHelpFlag(helpText, "--mmproj-audio") ||
       /\blibmtmd\b/i.test(helpText) ||
       /\binput_audio\b/i.test(helpText),
+    supportsAudioSpeech:
+      hasHelpFlag(helpText, "--audio-speech") ||
+      hasHelpFlag(helpText, "--tts-model") ||
+      hasHelpFlag(helpText, "--vocoder-model") ||
+      /\/v1\/audio\/speech\b/i.test(helpText),
+    supportsAudioTranscriptions:
+      hasHelpFlag(helpText, "--audio-transcriptions") ||
+      /\/v1\/audio\/transcriptions\b/i.test(helpText),
     supportsCacheTypeK,
     supportsCacheTypeV,
     supportsFlashAttn,
@@ -150,6 +158,8 @@ function unprobedFallbackCapabilities(binaryPath: string, mtimeMs: number): Llam
     supportsSlotSavePath: false,
     supportsCtxCheckpoints: false,
     supportsAudioInput: false,
+    supportsAudioSpeech: false,
+    supportsAudioTranscriptions: false,
     supportsCacheTypeK: false,
     supportsCacheTypeV: false,
     supportsFlashAttn: false,

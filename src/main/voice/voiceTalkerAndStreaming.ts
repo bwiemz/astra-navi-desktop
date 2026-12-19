@@ -32,7 +32,9 @@ import {
   type SpeculativePrefetchKind,
   type SpeculativeReadOnlyPrefetcher,
 } from "../../core/voice/streamingVoiceCascade.ts";
+import { ThinkerTalkerDuplexCoordinator } from "../../core/voice/thinkerTalkerDuplex.ts";
 import type {
+  DuplexVoiceStatusView,
   ExpressiveGpuTtsConfig,
   ExpressiveGpuTtsStatus,
 } from "../../shared/nativeVoiceIpc.ts";
@@ -172,6 +174,8 @@ export interface VoiceTalkerAndStreamingHelpers {
   setLastTalkerAutoDelegation: (snap: TalkerAutoDelegationSnapshot | null) => void;
   getLastOmniEarSnapshot: () => OmniEarRoutingSnapshot | null;
   setLastOmniEarSnapshot: (snap: OmniEarRoutingSnapshot | null) => void;
+  getDuplexCoordinator: () => ThinkerTalkerDuplexCoordinator;
+  duplexVoiceStatus: () => DuplexVoiceStatusView;
   disposeTalker: () => void;
 }
 
@@ -185,6 +189,14 @@ export function createVoiceTalkerAndStreaming(
   let lastTalkerBackchannel: TalkerBackchannelSnapshot | null = null;
   let lastTalkerAutoDelegation: TalkerAutoDelegationSnapshot | null = null;
   let lastOmniEarSnapshot: OmniEarRoutingSnapshot | null = null;
+  const initialDuplexCfg = deps.config.value.voice.duplexVoice;
+  const duplexCoordinator = new ThinkerTalkerDuplexCoordinator({
+    enabled: initialDuplexCfg?.enabled ?? true,
+    speechEndpointUrl: initialDuplexCfg?.speechEndpointUrl ?? "",
+    hibikiMimiByoOptIn: initialDuplexCfg?.hibikiMimiByoOptIn === true,
+    noisyRoomAutoFallback: initialDuplexCfg?.noisyRoomAutoFallback !== false,
+    preferredTalkerMode: initialDuplexCfg?.preferredTalkerMode ?? "auto",
+  });
 
   const resolveCoResidentBrainParamsB = (): number | undefined => {
     const explicit = deps.getCoResidentBrainParamsB?.();
@@ -456,6 +468,7 @@ export function createVoiceTalkerAndStreaming(
   };
 
   const disposeTalker = (): void => {
+    duplexCoordinator.dispose();
     activeTalkerReasoner?.dispose();
     activeTalkerReasoner = null;
     activeTalkerTurnId = null;
@@ -493,6 +506,8 @@ export function createVoiceTalkerAndStreaming(
     setLastOmniEarSnapshot: (snap) => {
       lastOmniEarSnapshot = snap;
     },
+    getDuplexCoordinator: () => duplexCoordinator,
+    duplexVoiceStatus: () => duplexCoordinator.getStatus(),
     disposeTalker,
   };
 }

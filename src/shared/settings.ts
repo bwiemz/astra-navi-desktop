@@ -66,6 +66,11 @@ import type {
   PipeWireAecToggleRequest,
   SmartTurnConfigureRequest,
   SmartTurnStatusView,
+  DuplexTaskResolveRequest,
+  DuplexTaskResolveResult,
+  DuplexVoiceConfigureRequest,
+  DuplexVoiceProbeResult,
+  DuplexVoiceStatusView,
   VoiceStudioPackBuildRequest,
   VoiceStudioPackResultView,
 } from "./nativeVoiceIpc.ts";
@@ -1737,6 +1742,13 @@ export interface SettingsBridge {
   smartTurn?: {
     getStatus(): Promise<SmartTurnStatusView>;
     configure(patch: SmartTurnConfigureRequest): Promise<SmartTurnStatusView>;
+  };
+  /** Phase v8.1 Track 1: Policy-Split Thinker-Talker full-duplex voice, /v1/audio/speech probe & Gander/Shmem controls. */
+  duplexVoice?: {
+    getStatus(): Promise<DuplexVoiceStatusView>;
+    configure(patch: DuplexVoiceConfigureRequest): Promise<DuplexVoiceStatusView>;
+    probeEndpoint(endpointUrl?: string): Promise<DuplexVoiceProbeResult>;
+    resolveTask(req: DuplexTaskResolveRequest): Promise<DuplexTaskResolveResult>;
   };
   /** Phase v7.1 Track 2: Procedural skill compilation (Memp/WASI-0.3) & opt-in visual episodic memory controls. */
   memoryV7?: MemoryV7Bridge;
