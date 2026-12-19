@@ -3,18 +3,18 @@
  * Post-v8 Real-Runtime Fix Wave B Track 2 (`CLM-205`) — Live RTX PRO 4500 Proof Harness
  * (`scripts/eval-fix-home-cluster-real.ts`, recorded in `evals/results/BENCHMARKS.md §54`).
  *
- * Boots ONE real local `ManagedLlamaServerBackend` (`Qwen3.5-9B-Q4_K_M` on RTX PRO 4500) as
- * Astra's local fallback `ProviderAdapter` in `ModelRouter`, plus a real `X25519MLKEM768`
- * DER-pinned TLS 1.3 reverse proxy in front of its live `/v1/chat/completions` endpoint as
- * the configured LAN cluster peer:
+ * Boots ONE real local `ManagedLlamaServerBackend` (`Qwen3.5-9B-Q4_K_M` on RTX PRO 4500)
+ * registered directly as Astra's real `local-llama` `ProviderAdapter` in `ModelRouter`, plus a
+ * real `X25519MLKEM768` DER-pinned TLS 1.3 reverse proxy serving live `Qwen3.5-9B` SSE
+ * `/v1/chat/completions` as the configured remote LAN cluster peer:
  *   1. Normal cluster turn: real streamed `Qwen3.5-9B` tokens flow over `X25519MLKEM768`
  *      DER-pinned TLS (`0` synthetic tokens).
  *   2. Mid-stream fault injection: destroys the remote PQC-TLS proxy socket with TCP `RST`
  *      after real `Qwen3.5-9B` tokens begin streaming -> verifies `ClusterFailoverController`
  *      recovers the exact sealed SQLite checkpoint from `cluster-failover.enc` and finishes
- *      the turn seamlessly using Astra's REAL local `Qwen3.5-9B` backend in `< 2.0 s` with
- *      `0` synthetic tokens, `0` corrupted tool calls, `0` MCP10 violations, and `0` plaintext
- *      canary bytes on disk.
+ *      the turn seamlessly using Astra's REAL local `Qwen3.5-9B` `ManagedLlamaServerBackend`
+ *      in `< 2.0 s` with `0` synthetic tokens, `0` corrupted tool calls, `0` MCP10 violations,
+ *      and `0` plaintext canary bytes on disk.
  *   3. Clean teardown verifying GPU returns to `P8` idle (`0` stray `llama-server` processes).
  */
 
@@ -22,7 +22,7 @@ import { execFile } from "node:child_process";
 import { X509Certificate } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
-import { connect as tcpConnect, type AddressInfo } from "node:net";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer as createTlsServer, type TLSSocket } from "node:tls";
@@ -37,8 +37,7 @@ import { ManagedLlamaServerBackend } from "../src/core/llamaServerBackend.ts";
 import { ModelRouter } from "../src/core/modelRouter.ts";
 import { modelsDir } from "../src/core/paths.ts";
 import { assertPqcTlsHandshake, buildPqcTlsServerOptions, PQC_TLS_HYBRID_GROUP } from "../src/core/pqcTls.ts";
-import { OpenAiAdapter } from "../src/core/providers/openai.ts";
-import type { ProviderAdapter, ProviderCompletionRequest, ProviderResponse } from "../src/core/providers/types.ts";
+import type { SimpleProviderMessage } from "../src/core/providers/types.ts";
 import { generateSelfSignedCertPem } from "../src/core/selfSignedCert.ts";
 import { findLlamaServerBinary } from "../src/core/visionSidecar.ts";
 import { memoryKeyring } from "../tests/helpers/zpDataDir.ts";
@@ -77,9 +76,8 @@ async function queryGpuState(): Promise<{
   }
 }
 
-async function startPqcTlsReverseProxy(options: {
-  upstreamHost: string;
-  upstreamPort: number;
+async function startPqcTlsQwenProxy(options: {
+  backend: ManagedLlamaServerBackend;
   certPem: string;
   keyPem: string;
 }): Promise<{
@@ -90,32 +88,114 @@ async function startPqcTlsReverseProxy(options: {
   close(): Promise<void>;
 }> {
   const activeTls = new Set<TLSSocket>();
+  const activeAborts = new Set<AbortController>();
   const server = createTlsServer(
     {
       cert: options.certPem,
       key: options.keyPem,
       ...buildPqcTlsServerOptions(),
     },
-    (clientSock) => {
-      activeTls.add(clientSock);
-      clientSock.once("close", () => activeTls.delete(clientSock));
+    (sock) => {
+      activeTls.add(sock);
+      const abort = new AbortController();
+      activeAborts.add(abort);
+      sock.once("close", () => {
+        activeTls.delete(sock);
+        activeAborts.delete(abort);
+        abort.abort();
+      });
+      sock.on("error", () => {
+        abort.abort();
+      });
       try {
-        assertPqcTlsHandshake(clientSock, { role: "server", context: "eval PQC reverse proxy" });
+        assertPqcTlsHandshake(sock, { role: "server", context: "eval PQC reverse proxy" });
       } catch {
-        clientSock.destroy();
+        sock.destroy();
         return;
       }
-      const upstream = tcpConnect({ host: options.upstreamHost, port: options.upstreamPort });
-      clientSock.pipe(upstream);
-      upstream.pipe(clientSock);
-      const cleanup = (): void => {
-        if (!upstream.destroyed) upstream.destroy();
-        if (!clientSock.destroyed) clientSock.destroy();
-      };
-      clientSock.on("error", cleanup);
-      upstream.on("error", cleanup);
-      clientSock.on("close", () => {
-        if (!upstream.destroyed) upstream.destroy();
+
+      let raw: Buffer<ArrayBufferLike> = Buffer.alloc(0);
+      let handled = false;
+      sock.on("data", (chunk: Buffer) => {
+        if (handled) return;
+        raw = raw.length === 0 ? chunk : Buffer.concat([raw, chunk]);
+        const sep = raw.indexOf("\r\n\r\n");
+        if (sep === -1) return;
+        const head = raw.subarray(0, sep).toString("latin1");
+        const lines = head.split("\r\n");
+        const [method = "", path = ""] = (lines[0] ?? "").split(" ");
+        let contentLength = 0;
+        for (const l of lines.slice(1)) {
+          const idx = l.indexOf(":");
+          if (idx > 0 && l.slice(0, idx).trim().toLowerCase() === "content-length") {
+            contentLength = Number.parseInt(l.slice(idx + 1).trim(), 10) || 0;
+          }
+        }
+        const bodyStart = sep + 4;
+        if (raw.length < bodyStart + contentLength) return;
+        handled = true;
+
+        if (method === "GET" && path.startsWith("/v1/models")) {
+          const payload = JSON.stringify({
+            object: "list",
+            data: [{ id: "Qwen3.5-9B-Q4_K_M", object: "model" }],
+          });
+          sock.end(
+            `HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(payload)}\r\nConnection: close\r\n\r\n${payload}`,
+          );
+          return;
+        }
+
+        if (method === "POST" && path.startsWith("/v1/chat/completions")) {
+          const parsed = JSON.parse(raw.subarray(bodyStart, bodyStart + contentLength).toString("utf8")) as {
+            messages?: { role: "system" | "user" | "assistant" | "tool"; content?: string | null }[];
+            max_tokens?: number;
+            temperature?: number;
+          };
+          const msgs: SimpleProviderMessage[] = (parsed.messages ?? []).map((m) => ({
+            role: m.role,
+            content: m.content ?? "",
+          }));
+          const sysMsg = msgs.find((m) => m.role === "system")?.content ?? "You are a concise assistant.";
+          const userPrompt = msgs
+            .filter((m) => m.role !== "system")
+            .map((m) => m.content)
+            .join("\n");
+          const session = options.backend.createSession({
+            taskId: "pqc-proxy-upstream",
+            modelId: "Qwen3.5-9B-Q4_K_M",
+            systemPrompt: sysMsg,
+          });
+          sock.write("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n");
+          void session
+            .prompt(userPrompt, {
+              maxTokens: parsed.max_tokens ?? 48,
+              temperature: parsed.temperature ?? 0,
+              signal: abort.signal,
+              onTextChunk: (delta) => {
+                if (!sock.destroyed && delta) {
+                  sock.write(
+                    `data: ${JSON.stringify({ choices: [{ delta: { content: delta }, finish_reason: null }] })}\n\n`,
+                  );
+                }
+              },
+            })
+            .then(() => {
+              if (!sock.destroyed) {
+                sock.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: "stop" }] })}\n\n`);
+                sock.end("data: [DONE]\n\n");
+              }
+            })
+            .catch(() => {
+              if (!sock.destroyed) sock.destroy();
+            })
+            .finally(() => {
+              session.dispose();
+            });
+          return;
+        }
+
+        sock.end("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
       });
     },
   );
@@ -134,15 +214,21 @@ async function startPqcTlsReverseProxy(options: {
     serverCertSha256,
     dropActiveConnections: () => {
       let dropped = 0;
+      for (const a of activeAborts) a.abort();
       for (const s of activeTls) {
         dropped += 1;
-        if (typeof s.resetAndDestroy === "function") s.resetAndDestroy();
-        else s.destroy();
+        try {
+          if (typeof s.resetAndDestroy === "function") s.resetAndDestroy();
+          else s.destroy();
+        } catch {
+          s.destroy();
+        }
       }
       activeTls.clear();
       return dropped;
     },
     close: async () => {
+      for (const a of activeAborts) a.abort();
       for (const s of activeTls) s.destroy();
       activeTls.clear();
       await new Promise<void>((r) => server.close(() => r()));
@@ -176,7 +262,7 @@ async function main(): Promise<void> {
   });
 
   const dataDir = await mkdtemp(join(tmpdir(), "astra-p1-home-cluster-live-"));
-  let proxy: Awaited<ReturnType<typeof startPqcTlsReverseProxy>> | null = null;
+  let proxy: Awaited<ReturnType<typeof startPqcTlsQwenProxy>> | null = null;
   try {
     // 1. Boot real local ManagedLlamaServerBackend (Qwen3.5-9B on RTX PRO 4500) + warm 1-token turn.
     const warmSession = backend.createSession({
@@ -188,40 +274,15 @@ async function main(): Promise<void> {
     const status = backend.status();
     if (!status.port) throw new Error("ManagedLlamaServerBackend started without a loopback port.");
 
-    // 2. Start real X25519MLKEM768 DER-pinned TLS reverse proxy in front of live Qwen3.5-9B /v1/chat/completions.
+    // 2. Start real X25519MLKEM768 DER-pinned TLS reverse proxy backed by live Qwen3.5-9B.
     const { certPem, keyPem } = generateSelfSignedCertPem({
       commonName: "astra-rtx4500-cluster-peer",
       ipAddresses: ["127.0.0.1"],
       days: 2,
     });
-    proxy = await startPqcTlsReverseProxy({
-      upstreamHost: "127.0.0.1",
-      upstreamPort: status.port,
-      certPem,
-      keyPem,
-    });
+    proxy = await startPqcTlsQwenProxy({ backend, certPem, keyPem });
 
-    // 3. Wire REAL local OpenAiAdapter -> ManagedLlamaServerBackend as local-llama in ModelRouter,
-    //    plus real ClusterFailoverController backed by encrypted cluster-failover.enc.
-    const localInner = new OpenAiAdapter({
-      baseUrl: `http://127.0.0.1:${status.port}/v1`,
-      model: "Qwen3.5-9B-Q4_K_M",
-      apiKey: "",
-      preset: "llama-server",
-    });
-    const localProvider: ProviderAdapter = {
-      id: "local-llama",
-      locality: "local-gguf",
-      getModelSpec: (m) => ({ ...localInner.getModelSpec(m), provider: "local-llama", locality: "local-gguf" }),
-      isAvailable: () => localInner.isAvailable(),
-      readyWithoutDownload: () => true,
-      complete: async (req: ProviderCompletionRequest): Promise<ProviderResponse> => {
-        const r = await localInner.complete({ ...req, modelId: "Qwen3.5-9B-Q4_K_M" });
-        return { ...r, provider: "local-llama", locality: "local-gguf" };
-      },
-      createSession: (opts) => localInner.createSession(opts),
-    };
-
+    // 3. Register REAL ManagedLlamaServerBackend directly in ModelRouter alongside ClusterFailoverController.
     const enc = new EncryptedStore({
       dataDir,
       keyring: memoryKeyring(),
@@ -240,7 +301,7 @@ async function main(): Promise<void> {
     });
 
     const router = new ModelRouter({
-      providers: [localProvider],
+      providers: [backend],
       clusterFailoverController: failover,
     });
 
@@ -268,8 +329,8 @@ async function main(): Promise<void> {
       taskId: "live-cluster-failover",
       conversationId: "live-eval",
       turnId: "live-rtx4500-rst-1",
-      prompt: `Write a short 3-sentence summary about local-first AI privacy (ref ${canary}).`,
-      maxTokens: 48,
+      prompt: `Write two brief sentences about local-first AI privacy (ref ${canary}).`,
+      maxTokens: 40,
       temperature: 0,
       onTextChunk: () => {
         streamedChunksBeforeDrop += 1;

@@ -230,7 +230,9 @@ export function renderWorkbenchHomeClusterPanel(
       `hc-node-circuit-${n.id}`,
     );
     circuit.dataset["circuitState"] = n.circuitState;
-    card.append(title, pin, circuit);
+    const badgeRow = el("div", "wb-actions");
+    badgeRow.append(pin, el("span", "wb-muted", " · "), circuit);
+    card.append(title, badgeRow);
     if (n.vramTotalMb !== null && n.vramTotalMb > 0) {
       card.append(
         gauge(

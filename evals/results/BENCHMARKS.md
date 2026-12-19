@@ -2977,3 +2977,19 @@ Live RTX PRO 4500 Blackwell GPU (`32 GiB` VRAM, `Qwen3.5-9B-Q4_K_M`, `/usr/local
 | Unbacked Talker (`voiceBackend: null`, no `/v1/audio/speech`) | `"Unavailable — install a voice backend"` | `audible=false`, **`0` chunks / `0` samples**, `NO_REAL_TTS_BACKEND` | — | Text delivery preserved intact | **PASS** |
 | Post-Eval GPU Cleanliness (`nvidia-smi`) | `NVIDIA RTX PRO 4500 Blackwell` | `30,812 MiB` free / `32,623 MiB` total | — | **`P8` idle (`0` stray `llama-server`)** | **PASS** |
 
+---
+
+## 54. Post-v8 Real-Runtime Fix Wave B Track 2: Real Production Home-Cluster Inference Routing & Local Failover (`CLM-205`, `2026-12-19`)
+
+Live RTX PRO 4500 Blackwell GPU (`32 GiB` VRAM, `Qwen3.5-9B-Q4_K_M`, `/usr/local/lib/ollama/llama-server` `0.4.1-dev`) proof executed via `node scripts/eval-fix-home-cluster-real.ts` with ONE live local `ManagedLlamaServerBackend` registered directly as Astra's `local-llama` `ProviderAdapter` in `ModelRouter`, paired with a live `X25519MLKEM768` DER-pinned TLS 1.3 reverse proxy serving real `Qwen3.5-9B` SSE `/v1/chat/completions` as the configured cluster peer (zero loopback rings or synthetic token generators anywhere in `src/`):
+
+| Live Check (`Qwen3.5-9B-Q4_K_M` on RTX PRO 4500) | Transport / Backend | Exact Measured Output | Result |
+| --- | --- | --- | --- |
+| **Normal Cluster Streaming Turn** (`ModelRouter.dispatchClusterTurnWithFailover`) | `X25519MLKEM768` TLS 1.3 + DER SHA-256 pin (`1aae73ba19d99149…`) | `executedOn: "cluster"`, **`48` real streamed `Qwen3.5-9B` SSE chunks** in **`529.55 ms`**, `0` synthetic tokens (`"Pre-transmit TLS certificate pinning prevents MITM leaks by requiring the client to verify..."`) | **PASS** |
+| **Mid-Stream Socket Drop -> Real Local Failover** (`turnId: live-rtx4500-rst-1`) | Remote PQC-TLS proxy socket destroyed after `6` real streamed tokens -> `ClusterFailoverController` -> `ManagedLlamaServerBackend` (`local-llama`) | `failureCode: "PEER_SOCKET_DROPPED"`, `droppedSockets: 1`, `recoveredFromSealedCheckpoint: true` (`6` tokens recovered), `executedOn: "local_fallback"`, **`failoverMs: 400.53 ms`** (`< 2,000 ms` target), **`0` corrupted tool calls**, **`0` `MCP10` violations**, **`0` synthetic tokens** | **PASS** |
+| **Encrypted SQLite Checkpoint Forensic Scan** (`cluster-failover.enc`) | `node:sqlite` sealed via `EncryptedStore` (AES-256-GCM) | `sealedBytes: 60,315 B`, **`plaintextLeak: false`** (`0` canary bytes `CANARY_LIVE_RTX4500_FAILOVER_9042`, `0` `"SQLite format 3"` header bytes) | **PASS** |
+| **Post-Eval GPU Cleanliness (`nvidia-smi`)** | `NVIDIA RTX PRO 4500 Blackwell` | `1,044 MiB` used / `31,122 MiB` free | **`P8` idle (`0` stray `llama-server`)** | **PASS** |
+
+- **Transparent Scope Boundary (`Not proven`):** Physical multi-host LAN execution across separate PCs over Wi-Fi / 1–10GbE Ethernet (all live proofs ran on a single Linux RTX PRO 4500 workstation via loopback `127.0.0.1` `X25519MLKEM768` DER-pinned TLS 1.3); compiled upstream `prima.cpp` and `llama.cpp` `rpc-server` C++ binaries on separate hosts; and Apple Silicon `mlx.distributed` + `JACCL` TB5 RDMA or external `exo` multi-Mac inference.
+
+
