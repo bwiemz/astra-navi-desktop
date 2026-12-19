@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-19T13:32:59.610Z",
-  "attestedCommit": "3b91165987fd404c3ccf6eaccee33dd1e2cb4d18",
+  "generatedAt": "2026-12-19T13:52:11.896Z",
+  "attestedCommit": "20b35307b92990ceaf786e98d966c4a85fcebc0e",
   "tierCounts": {
     "A": 64,
     "B": 96,
@@ -4918,9 +4918,9 @@
       "claimId": "CLM-199",
       "tier": "A",
       "status": "verified",
-      "attestedCommit": "3b91165987fd404c3ccf6eaccee33dd1e2cb4d18",
-      "attestedAt": "2026-12-19T13:32:59.610Z",
-      "rowDigest": "627cfccd9459442ab50a2dfc4482fed379b9ad8907d56f560f483fac27ef9c95",
+      "attestedCommit": "20b35307b92990ceaf786e98d966c4a85fcebc0e",
+      "attestedAt": "2026-12-19T13:52:11.896Z",
+      "rowDigest": "c23e7d7accdde8917f86217c7dde885deee835efc3e64bcee588f605668632e5",
       "citedFiles": {
         "src/core/clusterFailover.ts": "38e7abaedf41c126edbed82c67aeecfdb276296efa009989ebb6320e3ec07f36",
         "src/core/homeClusterFabric.ts": "f0aa8acaaf764012300887213577a06a69be2515a17afebe3400d76ab313b045",
@@ -4952,7 +4952,7 @@
         "tests/v82HomeClusterFailover.test.ts": "e2f3cf38c1d558e8c9da2c07cc25058785be6371ec9f77634f6dd3156cbd9515",
         "tests/zeroPlaintextDataDir.test.ts": "e24e4d18035f240a4f503670cab04389e39c4a017f97eee0683ca53bb98dbdb2"
       },
-      "attestationDigest": "399ddd73431f24c08ef2b01ed6ef5b69571374cb6da57c97af7a738ad7fd5ba1"
+      "attestationDigest": "e5fbeafc6360a44722f0b5d3e6d2a0b3a96fc1ad3e0ed428efbddf4ce24a3210"
     }
   }
 }
