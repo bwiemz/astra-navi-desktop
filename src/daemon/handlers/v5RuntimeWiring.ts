@@ -3,9 +3,11 @@ import type { Brain } from "../../core/brain.ts";
 import type { ConfigStore } from "../../core/config.ts";
 import type { CausalDryRunner } from "../../core/dryRun.ts";
 import type { EncryptedStore } from "../../core/encryptedStore.ts";
+import type { LocalEngine } from "../../core/engine.ts";
 import type { ErasureReceiptStore } from "../../core/erasureCascade.ts";
 import type { ExclusionPolicy } from "../../core/exclusionPolicy.ts";
 import type { GameWatch } from "../../core/gameWatch.ts";
+import type { ManagedLlamaServerBackend } from "../../core/llamaServerBackend.ts";
 import {
   classifyTriggerCategory,
   type InterruptionTelemetryStore,
@@ -102,6 +104,8 @@ export interface V5RuntimeWiringDeps {
   readonly getSequenceGuard: () => ToolSequenceGuard;
   readonly getExclusionPolicy: () => ExclusionPolicy | undefined;
   readonly getGameWatch: () => GameWatch | null;
+  readonly getEngine?: () => LocalEngine | null;
+  readonly getManagedLlamaServer?: () => ManagedLlamaServerBackend | null;
   readonly getWorkspaceDir: () => string;
   readonly isLocked: () => boolean;
   readonly getMemoryStore?: () => MemoryStore | null;
@@ -273,6 +277,8 @@ export function createV5RuntimeHandlers(deps: V5RuntimeWiringDeps): V5RuntimeHan
     getEncryptedStore: deps.getEncryptedStore,
     isLocked: deps.isLocked,
     getGameWatch: deps.getGameWatch,
+    ...(deps.getEngine ? { getEngine: deps.getEngine } : {}),
+    ...(deps.getManagedLlamaServer ? { getManagedLlamaServer: deps.getManagedLlamaServer } : {}),
   });
   const homeCluster = createHomeClusterHandlers({
     config: deps.config,

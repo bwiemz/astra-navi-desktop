@@ -239,6 +239,7 @@ export function createDaemonBrain(ctx: CreateDaemonBrainContext): Brain {
           : null,
     environment,
     engine,
+    executionEngine: () => daemon.getExecutionEngine().getController(),
     historyFile: historyFile(dataPath),
     encryptedStore,
     compiledSkills: daemon.getCompiledSkills() ?? undefined,

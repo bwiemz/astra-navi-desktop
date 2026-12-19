@@ -28,6 +28,7 @@ import {
   type TurnHookContext,
 } from "../turnHooks.ts";
 import { splitHistoryExchanges } from "./brainHelpers.ts";
+import { tryConsumeBrainSecondThoughtHit } from "./brainExecutionEngine.ts";
 import type {
   BrainTurnRuntime,
   PhaseOutcome,
@@ -564,6 +565,10 @@ export async function runPreRouteAndCachePhase(
     const out = await target.handler(args as never);
     return typeof out === "string" ? out : JSON.stringify(out);
   };
+
+  if (tryConsumeBrainSecondThoughtHit(brain, ctx)) {
+    return { earlyReturn: true };
+  }
 
   const hookPipeline = deps.engine.hooks?.() ?? brain.ownTurnHooks;
   brain.ensureRuntimeTurnHooks(hookPipeline);

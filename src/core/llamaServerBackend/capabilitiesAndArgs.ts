@@ -1,8 +1,15 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { createReadStream, existsSync, lstatSync, statSync } from "node:fs";
+import { createReadStream, lstatSync, statSync } from "node:fs";
 import { createServer } from "node:net";
-import { basename, dirname, join, parse, resolve, sep } from "node:path";
+import { basename, resolve, parse, sep } from "node:path";
+import {
+  DEFAULT_EXECUTION_ENGINE_PROFILE,
+  isExecutionEngineProfileId,
+  resolveExecutionEngine,
+  type ExecutionEngineFallbackCode,
+  type ExecutionEngineProfileId,
+} from "../executionEngineProfile.ts";
 import {
   resolveEffectiveQuantProfile,
   type EffectiveQuantProfileResolution,
@@ -18,6 +25,9 @@ import {
   parseStrictLoopbackRpcEndpoint,
 } from "../llamaRpcTunnel.ts";
 import {
+  negotiateLumineKvPrecision,
+} from "../lumineSecondThought.ts";
+import {
   buildLlamaCpp10Args,
   findCatalogEntry,
   isMoeCpuOffloadAllowedForHostRam,
@@ -26,8 +36,15 @@ import {
   type LlamaCliKvPrecision,
   type LlamaCliSupportedFlags,
 } from "../models.ts";
-import { verifyRwkv7GgufWeights } from "../rwkvRecurrentProfile.ts";
 import { buildLlamaServerEnv } from "../visionSidecar.ts";
+import {
+  executionEngineCapabilitiesFromLlamaCaps,
+  parseExecutionEngineHelpOutput,
+  probeExecutionEngineCapabilities,
+  unprobedExecutionEngineCapabilities,
+  type ExecutionEngineCapabilities,
+  type ExecutionEngineHelpFlags,
+} from "./executionEngineProbe.ts";
 import {
   checkOmniInferenceModelLicense,
   isOmniAudioCapableModel,
@@ -73,6 +90,7 @@ export function parseLlamaServerHelpOutput(
         ? "--moe-cache-size"
         : null;
   const kvSpecCaps = probeKvAndSpeculativeCapabilities(helpText);
+  const eeFlags = parseExecutionEngineHelpOutput(helpText);
   const supportsCacheTypeK = kvSpecCaps.supportsCacheTypeK;
   const supportsCacheTypeV = kvSpecCaps.supportsCacheTypeV;
   const supportsFlashAttn = kvSpecCaps.supportsFlashAttn;
@@ -121,7 +139,7 @@ export function parseLlamaServerHelpOutput(
     supportsExpectedAttention: kvSpecCaps.supportsExpectedAttention,
     supportsEagle3: kvSpecCaps.supportsEagle3,
     supportsDraftSimple: kvSpecCaps.supportsDraftSimple,
-    supportsNgramMod: kvSpecCaps.supportsNgramMod,
+    supportsNgramMod: kvSpecCaps.supportsNgramMod || eeFlags.supportsNgramMod,
     supportsNgramMapK4v: kvSpecCaps.supportsNgramMapK4v,
     supportsSpecDraftModel: kvSpecCaps.supportsSpecDraftModel,
     supportsCheckpointMinStep: kvSpecCaps.supportsCheckpointMinStep,
@@ -132,6 +150,14 @@ export function parseLlamaServerHelpOutput(
     supportsControlVectorScaled: hasHelpFlag(helpText, "--control-vector-scaled"),
     supportsControlVectorLayerRange: hasHelpFlag(helpText, "--control-vector-layer-range"),
     supportsRpc: hasHelpFlag(helpText, "--rpc"),
+    supportsAotWarmup: eeFlags.supportsAotWarmup,
+    supportsGbnf: eeFlags.supportsGbnf,
+    supportsFp8Kv: eeFlags.supportsFp8Kv,
+    supportsMtp: eeFlags.supportsMtp,
+    supportsBlockDiffusion: eeFlags.supportsBlockDiffusion,
+    supportsRwkv7: false,
+    specTypes: eeFlags.specTypes,
+    kvCacheTypes: eeFlags.kvCacheTypes,
   };
 }
 
@@ -428,6 +454,12 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
   activeLoraPath: string | null;
   activeControlVectorPath: string | null;
   effectiveQuantProfile: EffectiveQuantProfileResolution;
+  requestedExecutionEngineProfile: ExecutionEngineProfileId;
+  activeExecutionEngineProfile: ExecutionEngineProfileId;
+  executionEngineFallbackOccurred: boolean;
+  executionEngineFallbackCode: ExecutionEngineFallbackCode;
+  executionEngineFallbackReason: string | null;
+  executionEngineLaunchArgOverrides: string[];
 } {
   const cfg = input.config;
   const licenseCheck = checkOmniInferenceModelLicense(
@@ -481,6 +513,29 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
       ? Math.round(cfg.cacheRamMb)
       : resolveDefaultCacheRamMb(input.hostRamBytes);
   const caps = input.capabilities ?? null;
+  const requestedExecutionEngineProfile: ExecutionEngineProfileId = isExecutionEngineProfileId(
+    cfg.executionEngineProfile,
+  )
+    ? cfg.executionEngineProfile
+    : DEFAULT_EXECUTION_ENGINE_PROFILE;
+  const eeCapsForResolution = caps
+    ? executionEngineCapabilitiesFromLlamaCaps(caps)
+    : {
+        ...unprobedExecutionEngineCapabilities("Default baseline capabilities (unprobed)."),
+        probed: true,
+        supportsGbnf: true,
+        supportsAotWarmup: true,
+        supportsNgramMod: true,
+        supportsSpecDraftNMax: true,
+        kvCacheTypes: ["f16", "q8_0", "q4_0"],
+        specTypes: ["ngram-mod"],
+      };
+  const eeResolution = resolveExecutionEngine({
+    requested: requestedExecutionEngineProfile,
+    capabilities: eeCapsForResolution,
+  });
+  const activeExecutionEngineProfile = eeResolution.active;
+  const executionEngineLaunchArgOverrides: string[] = [];
   const emitCacheRam = caps ? caps.supportsCacheRam : true;
   const supportedFlags: LlamaCliSupportedFlags = {
     cacheRam: emitCacheRam,
@@ -613,12 +668,53 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
     baseArgs = stripCliFlagPair(stripCliFlagPair(baseArgs, "-md"), "--spec-draft-model");
     baseArgs.push(...resolvedSpec.cliArgs);
   }
-  const activeSpecType = mtpResolved.enabled
+  const activeSpecTypeBase = mtpResolved.enabled
     ? useMtpNgramChain
       ? "draft-mtp,ngram-mod"
       : "draft-mtp"
     : (resolvedSpec?.specTypeString ??
       (cfg.speculativeMode !== "none" && safeDraftModelPath !== null ? "external_draft" : "none"));
+  let activeSpecType = activeSpecTypeBase;
+
+  if (activeExecutionEngineProfile === "lumine2-streaming") {
+    const lumineKv = negotiateLumineKvPrecision({
+      supportsFp8Kv: eeCapsForResolution.supportsFp8Kv,
+      kvCacheTypes: eeCapsForResolution.kvCacheTypes,
+      supportsMtp: eeCapsForResolution.supportsMtp,
+      supportsNgramMod: eeCapsForResolution.supportsNgramMod,
+      supportsSpecDraftNMax: eeCapsForResolution.supportsSpecDraftNMax,
+    });
+    if (flashAttention && !negotiatedKv.turboQuantActive && (caps === null || caps.supportsCacheTypeK !== false)) {
+      const targetKv = lumineKv.kvType as LlamaCliKvPrecision;
+      if (kvKeyPrecision !== targetKv || kvValuePrecision !== targetKv || !baseArgs.includes("-ctk")) {
+        baseArgs = stripCliFlagPair(stripCliFlagPair(baseArgs, "-ctk"), "-ctv");
+        baseArgs.push("-ctk", targetKv, "-ctv", targetKv);
+        kvKeyPrecision = targetKv;
+        kvValuePrecision = targetKv;
+      }
+      executionEngineLaunchArgOverrides.push("-ctk", targetKv, "-ctv", targetKv);
+    }
+    if (activeSpecType === "none" && cfg.speculativeMode !== "none") {
+      if (resolvedModelMeta.supportsMtp === true && eeCapsForResolution.supportsMtp) {
+        const specChain = eeCapsForResolution.supportsNgramMod ? "draft-mtp,ngram-mod" : "draft-mtp";
+        baseArgs.push("--spec-type", specChain);
+        executionEngineLaunchArgOverrides.push("--spec-type", specChain);
+        if (eeCapsForResolution.supportsSpecDraftNMax) {
+          baseArgs.push("--spec-draft-n-max", "4");
+          executionEngineLaunchArgOverrides.push("--spec-draft-n-max", "4");
+        }
+        activeSpecType = specChain;
+      } else if (eeCapsForResolution.supportsNgramMod) {
+        baseArgs.push("--spec-type", "ngram-mod");
+        executionEngineLaunchArgOverrides.push("--spec-type", "ngram-mod");
+        if (eeCapsForResolution.supportsSpecDraftNMax) {
+          baseArgs.push("--spec-draft-n-max", "4");
+          executionEngineLaunchArgOverrides.push("--spec-draft-n-max", "4");
+        }
+        activeSpecType = "ngram-mod";
+      }
+    }
+  }
 
   const args: string[] = [
     ...baseArgs,
@@ -710,13 +806,28 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
 
   // Dual-slot isolation (`-np 2` + `--kv-unified` when probed supported and MTP does not force `-np 1`):
   // Slot 0 holds the persistent conversation KV/DeltaNet prefix; Slot 1 handles stateless vision & decide().
-  const effectiveParallelSlots = mtpResolved.enabled
+  // Under `lumine2-streaming`, enforces `parallelSlots >= 2` (when MTP does not force 1) for concurrent
+  // Second Thought idle speculation and emits explicit `--parallel <N>` + `--warmup`.
+  const baseParallelSlots = mtpResolved.enabled
     ? 1
     : typeof cfg.parallelSlots === "number" && cfg.parallelSlots >= 1
       ? Math.min(8, Math.floor(cfg.parallelSlots))
       : 2;
+  const effectiveParallelSlots =
+    activeExecutionEngineProfile === "lumine2-streaming" && !mtpResolved.enabled
+      ? Math.max(2, baseParallelSlots)
+      : baseParallelSlots;
   if (!mtpResolved.enabled) {
-    args.push("-np", String(effectiveParallelSlots));
+    if (activeExecutionEngineProfile === "lumine2-streaming") {
+      args.push("--parallel", String(effectiveParallelSlots));
+      executionEngineLaunchArgOverrides.push("--parallel", String(effectiveParallelSlots));
+    } else {
+      args.push("-np", String(effectiveParallelSlots));
+    }
+  }
+  if (activeExecutionEngineProfile === "lumine2-streaming" && eeCapsForResolution.supportsAotWarmup) {
+    args.push("--warmup");
+    executionEngineLaunchArgOverrides.push("--warmup");
   }
   const kvUnified =
     !mtpResolved.enabled &&
@@ -911,6 +1022,12 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
     activeLoraPath,
     activeControlVectorPath,
     effectiveQuantProfile,
+    requestedExecutionEngineProfile,
+    activeExecutionEngineProfile,
+    executionEngineFallbackOccurred: eeResolution.fallbackOccurred,
+    executionEngineFallbackCode: eeResolution.fallbackCode,
+    executionEngineFallbackReason: eeResolution.fallbackReason,
+    executionEngineLaunchArgOverrides,
   };
 }
 
@@ -984,162 +1101,12 @@ export async function verifyManagedLoraFile(
   return { ok: true, resolvedPath, actualSha256: null };
 }
 
-// ─── Phase v8.2 Track 1: execution-engine capability probe ──────────────────────
-
-/** Help-text flags that would indicate mainline `llama-server` block-diffusion decoding. */
-const BLOCK_DIFFUSION_SERVER_FLAGS = [
-  "--diffusion-steps",
-  "--diffusion-block-length",
-  "--diffusion-algorithm",
-  "--block-diffusion",
-] as const;
-
-export interface ExecutionEngineHelpFlags {
-  readonly supportsBlockDiffusion: boolean;
-  readonly supportsFp8Kv: boolean;
-  readonly supportsMtp: boolean;
-  readonly supportsAotWarmup: boolean;
-  readonly supportsGbnf: boolean;
-  readonly supportsNgramMod: boolean;
-  readonly supportsSpecDraftNMax: boolean;
-  readonly supportsSlotSavePath: boolean;
-  readonly specTypes: readonly string[];
-  readonly kvCacheTypes: readonly string[];
-  /** Speculative drafters that are themselves block-diffusion models (e.g. `draft-dflash`). */
-  readonly blockDiffusionDraftSpecTypes: readonly string[];
-}
-
-function parseHelpList(helpText: string, flagRe: RegExp): string[] {
-  const m = flagRe.exec(helpText);
-  if (!m?.[1]) return [];
-  return m[1]
-    .split(/[,\s]+/)
-    .map((t) => t.trim().toLowerCase())
-    .filter((t) => /^[a-z0-9_.-]{1,32}$/.test(t));
-}
-
-/** Parses `llama-server --help` for the v8.2 execution-engine capability flags. */
-export function parseExecutionEngineHelpOutput(helpText: string): ExecutionEngineHelpFlags {
-  const kvSpec = probeKvAndSpeculativeCapabilities(helpText);
-  const specTypes = parseHelpList(helpText, /--spec-type\s+([a-z0-9_,-]{3,400})/i);
-  const kvCacheTypes = parseHelpList(
-    helpText,
-    /--cache-type-k\s+TYPE[\s\S]{0,120}?allowed values:\s*([a-z0-9_, ]{3,200})/i,
-  );
-  const fp8Names = new Set(["f8_e4m3", "fp8_e4m3", "fp8", "e4m3"]);
-  return {
-    supportsBlockDiffusion: BLOCK_DIFFUSION_SERVER_FLAGS.some((f) => hasHelpFlag(helpText, f)),
-    supportsFp8Kv: kvCacheTypes.some((t) => fp8Names.has(t)),
-    supportsMtp: specTypes.includes("draft-mtp"),
-    supportsAotWarmup: hasHelpFlag(helpText, "--warmup"),
-    supportsGbnf: hasHelpFlag(helpText, "--grammar"),
-    supportsNgramMod: specTypes.includes("ngram-mod") || kvSpec.supportsNgramMod === true,
-    supportsSpecDraftNMax: kvSpec.supportsSpecDraftNMax === true,
-    supportsSlotSavePath: hasHelpFlag(helpText, "--slot-save-path"),
-    specTypes,
-    kvCacheTypes,
-    blockDiffusionDraftSpecTypes: specTypes.filter((t) => /dflash|diffusion/.test(t)),
-  };
-}
-
-export interface ExecutionEngineCapabilities extends ExecutionEngineHelpFlags {
-  readonly probed: boolean;
-  readonly binaryPath: string | null;
-  readonly versionLine: string | null;
-  /** Sibling `llama-diffusion-cli` (example CLI, NOT server decoding) present on disk. */
-  readonly diffusionCliPresent: boolean;
-  readonly supportsRwkv7: boolean;
-  readonly rwkv7Reason: string;
-  readonly rwkv7StateBytes: number | null;
-  readonly blockDiffusionReason: string;
-  readonly probedAtMs: number;
-}
-
-export function unprobedExecutionEngineCapabilities(reason: string): ExecutionEngineCapabilities {
-  return {
-    probed: false,
-    binaryPath: null,
-    versionLine: null,
-    supportsBlockDiffusion: false,
-    supportsFp8Kv: false,
-    supportsMtp: false,
-    supportsAotWarmup: false,
-    supportsGbnf: false,
-    supportsNgramMod: false,
-    supportsSpecDraftNMax: false,
-    supportsSlotSavePath: false,
-    specTypes: [],
-    kvCacheTypes: [],
-    blockDiffusionDraftSpecTypes: [],
-    diffusionCliPresent: false,
-    supportsRwkv7: false,
-    rwkv7Reason: reason,
-    rwkv7StateBytes: null,
-    blockDiffusionReason: reason,
-    probedAtMs: 0,
-  };
-}
-
-/**
- * Probes the installed `llama-server` (`--help` + `--version`, `execFile`, zero shell, bounded
- * timeout) and an optional opt-in RWKV-7 GGUF header. RWKV-7 is reported supported only when the
- * binary probed cleanly AND the configured GGUF header is verified as `rwkv7`; block-diffusion is
- * reported only when the server itself advertises diffusion decoding flags.
- */
-export async function probeExecutionEngineCapabilities(
-  binaryPath: string | null,
-  options?: {
-    readonly execFileImpl?: ExecFileHelpFn;
-    readonly timeoutMs?: number;
-    readonly rwkvModelPath?: string | null;
-    readonly nowMs?: () => number;
-  },
-): Promise<ExecutionEngineCapabilities> {
-  const now = options?.nowMs ?? Date.now;
-  if (!binaryPath) return unprobedExecutionEngineCapabilities("No llama-server binary found.");
-  const timeout = Math.max(250, Math.min(10_000, Math.trunc(options?.timeoutMs ?? HELP_PROBE_DEFAULT_TIMEOUT_MS)));
-  const runner = options?.execFileImpl ?? defaultExecFileHelp;
-  const execOpts = {
-    timeout,
-    maxBuffer: HELP_PROBE_MAX_BUFFER_BYTES,
-    windowsHide: true as const,
-    env: buildLlamaServerEnv(binaryPath, "0"),
-  };
-  let helpText: string;
-  try {
-    const { stdout, stderr } = await runner(binaryPath, ["--help"], execOpts);
-    helpText = `${stdout}\n${stderr}`;
-  } catch {
-    return { ...unprobedExecutionEngineCapabilities("llama-server --help probe failed."), binaryPath };
-  }
-  if (!hasHelpFlag(helpText, "--ctx-size") && !hasHelpFlag(helpText, "--port")) {
-    return { ...unprobedExecutionEngineCapabilities("Binary did not print llama-server help."), binaryPath };
-  }
-  let versionLine: string | null;
-  try {
-    const { stdout, stderr } = await runner(binaryPath, ["--version"], execOpts);
-    versionLine = `${stdout}\n${stderr}`.split(/\r?\n/).find((l) => /version/i.test(l))?.trim().slice(0, 160) ?? null;
-  } catch {
-    versionLine = null;
-  }
-  const flags = parseExecutionEngineHelpOutput(helpText);
-  const exeSuffix = process.platform === "win32" ? ".exe" : "";
-  const diffusionCliPresent = existsSync(join(dirname(binaryPath), `llama-diffusion-cli${exeSuffix}`));
-  const rwkv = await verifyRwkv7GgufWeights(options?.rwkvModelPath ?? null);
-  return {
-    ...flags,
-    probed: true,
-    binaryPath,
-    versionLine,
-    diffusionCliPresent,
-    supportsRwkv7: rwkv.verified,
-    rwkv7Reason: rwkv.reason,
-    rwkv7StateBytes: rwkv.stateBytes,
-    blockDiffusionReason: flags.supportsBlockDiffusion
-      ? "llama-server advertises block-diffusion decoding flags."
-      : `Installed llama-server advertises no block-diffusion decoding flags${
-          diffusionCliPresent ? " (llama-diffusion-cli is an example CLI, not server decoding)" : ""
-        }${flags.blockDiffusionDraftSpecTypes.length > 0 ? `; ${flags.blockDiffusionDraftSpecTypes.join("/")} is a speculative drafter, not Fast-dLLM v2 decoding` : ""}.`,
-    probedAtMs: now(),
-  };
-}
+// Re-export execution-engine capability probe primitives from leaf module (zero SCCs).
+export {
+  executionEngineCapabilitiesFromLlamaCaps,
+  parseExecutionEngineHelpOutput,
+  probeExecutionEngineCapabilities,
+  unprobedExecutionEngineCapabilities,
+  type ExecutionEngineCapabilities,
+  type ExecutionEngineHelpFlags,
+};

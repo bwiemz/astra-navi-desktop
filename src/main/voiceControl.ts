@@ -118,9 +118,15 @@ import { join } from "node:path";
 import { SMART_TURN_V3_PIN } from "../core/hubModelPins.ts";
 import { modelsDir } from "../core/paths.ts";
 import { resolveSmartTurnV3ModelPath } from "../core/voice/smartTurnOnnx.ts";
+import type { ThinkerTalkerDuplexCoordinator } from "../core/voice/thinkerTalkerDuplex.ts";
 import type {
   CallHushingSignal,
   CallHushingState,
+  DuplexTaskResolveRequest,
+  DuplexTaskResolveResult,
+  DuplexVoiceConfigureRequest,
+  DuplexVoiceProbeResult,
+  DuplexVoiceStatusView,
   ExpressiveGpuTtsConfig,
   ExpressiveGpuTtsStatus,
   SmartTurnConfigureRequest,
@@ -502,6 +508,12 @@ export interface VoiceController {
   smartTurnStatus(): SmartTurnStatusView;
   /** Applies Smart Turn v3 threshold / hesitation-nod settings live to active detectors. */
   configureSmartTurn(patch: SmartTurnConfigureRequest): SmartTurnStatusView;
+  /** Live Phase v8.1 Policy-Split Thinker-Talker Full-Duplex coordinator & controls. */
+  duplexVoiceCoordinator(): ThinkerTalkerDuplexCoordinator;
+  duplexVoiceStatus(): DuplexVoiceStatusView;
+  configureDuplexVoice(patch: DuplexVoiceConfigureRequest): DuplexVoiceStatusView;
+  probeDuplexSpeechEndpoint(endpointUrl?: string): Promise<DuplexVoiceProbeResult>;
+  resolveDuplexTask(req: DuplexTaskResolveRequest): DuplexTaskResolveResult;
   streamingAsrGate(): MoonshineV2StreamingGate | null;
   /** Active `Aec3EchoCanceller` when Streaming Voice Cascade / software AEC3 is enabled, else `null`. */
   aec3(): Aec3EchoCanceller | null;
@@ -748,6 +760,9 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     return turnId;
   };
 
+  let duplexExplicitlyConfigured = Boolean(deps.config.value.voice.duplexVoice?.enabled);
+  let inDuplexStop = false;
+
   const emitGatedReplySentence = (sentence: string): void => {
     const clean = sentence.trim();
     if (!clean || !speakThisReply || !speaker || voiceMuted) return;
@@ -761,6 +776,26 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     });
     if (decision.emitted && decision.text) {
       trackPendingAudioTurn(turnId);
+      const duplexStatus = talkerStreaming.duplexVoiceStatus();
+      const useDuplexTalker =
+        duplexStatus.enabled &&
+        duplexStatus.realTtsBackendAvailable &&
+        (duplexExplicitlyConfigured ||
+          deps.config.value.voice.duplexVoice?.enabled === true ||
+          duplexStatus.activeTalkerBackend === "llama-server-audio-speech" ||
+          duplexStatus.activeTalkerBackend === "llama-server-audio-speech-hibiki-mimi");
+      if (useDuplexTalker) {
+        const duplexTurnId = `${turnId}-duplex-${talkerStreaming.nextTalkerTurnSeq()}`;
+        speaker.setActiveTurnId(turnId);
+        void talkerStreaming
+          .getDuplexCoordinator()
+          .streamThinkerToTalker({
+            turnId: duplexTurnId,
+            tokenStream: [decision.text],
+          })
+          .catch(() => undefined);
+        return;
+      }
       speaker.setActiveTurnId(turnId);
       speaker.push(`${decision.text}\n`, { turnId });
     }
@@ -790,6 +825,50 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     nowMs,
     resolveResourceGovernor,
     getVoiceBackend: () => voiceBackend,
+    onStopSpeaker: (reason) => {
+      if (inDuplexStop) return;
+      inDuplexStop = true;
+      try {
+        stopSpeaking({ preserveActiveTurn: false, bargeInReason: reason });
+      } finally {
+        inDuplexStop = false;
+      }
+    },
+    onDuplexPcmChunk: (chunk) => {
+      if (voiceMuted) return;
+      repairSurface.noteVoiceOk();
+      cancelVoicedActivityFiller();
+      hasEmittedAudioForTurn = true;
+      selfEchoDetector.pushPlaybackReference(chunk.samples, chunk.sampleRate);
+      legacyRefRing?.push(chunk.samples, chunk.sampleRate);
+      activeAec3RefRing?.push(chunk.samples, chunk.sampleRate);
+      activeStreamingCascade?.pushPlaybackReference(chunk.samples, chunk.sampleRate, {
+        skipSelfEcho: true,
+      });
+      if (chunk.firstAudibleInChunk) {
+        recordSpeakerAudioOnset({
+          turnId: activeVoiceBusTurnId ?? chunk.turnId,
+          replyId: null,
+          chunkId: chunk.chunkIndex,
+          audioOutAtMs: busNowMs(),
+          sampleRate: chunk.sampleRate,
+          sampleCount: chunk.samples.length,
+          firstAudibleSampleIndex: chunk.audibleSampleIndex,
+          leadingSilenceMs:
+            chunk.audibleSampleIndex > 0 && chunk.sampleRate > 0
+              ? Number(((chunk.audibleSampleIndex / chunk.sampleRate) * 1000).toFixed(2))
+              : 0,
+          text: "",
+          source: "first_audio_frame",
+        });
+      }
+      sendVoice({
+        type: "audio",
+        samples: chunk.samples,
+        sampleRate: chunk.sampleRate,
+        streaming: true,
+      });
+    },
     getActivePrefetcher: () => activePrefetcher,
     isGameModeActive: () => gameModeActive,
   });
@@ -963,6 +1042,14 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     listener?.setGuarded(false);
     // Paused speech goes too; a reply left with words unsaid is reported as not read aloud.
     speaker?.discardRest();
+    if (!inDuplexStop) {
+      inDuplexStop = true;
+      try {
+        talkerStreaming.getDuplexCoordinator().stopSpeechImmediately(options.bargeInReason ?? "stop_speaking");
+      } finally {
+        inDuplexStop = false;
+      }
+    }
     let busBargedIn = false;
     if (!preserveActiveTurn) {
       if (activeReplyAbort && !activeReplyAbort.signal.aborted) {
@@ -1679,6 +1766,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     designedVoices = built.designedVoices;
     fullVoiceReady = built.fullVoiceReady;
     voiceBackend = built.voiceBackend;
+    talkerStreaming.setDuplexVoiceBackend(voiceBackend);
     speaker = built.speaker;
     listener = built.listener;
     activeEndpointDetector = built.endpointDetector;
@@ -2207,6 +2295,16 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     endpointDetector: () => activeEndpointDetector,
     smartTurnStatus,
     configureSmartTurn,
+    duplexVoiceCoordinator: talkerStreaming.getDuplexCoordinator,
+    duplexVoiceStatus: talkerStreaming.duplexVoiceStatus,
+    configureDuplexVoice: (patch) => {
+      if (typeof patch.enabled === "boolean") {
+        duplexExplicitlyConfigured = patch.enabled;
+      }
+      return talkerStreaming.configureDuplexVoice(patch);
+    },
+    probeDuplexSpeechEndpoint: talkerStreaming.probeDuplexSpeechEndpoint,
+    resolveDuplexTask: talkerStreaming.resolveDuplexTask,
     streamingAsrGate: () => activeStreamingAsrGate,
     aec3: () => activeAec3,
     speculativePrefetcher: () => activePrefetcher,

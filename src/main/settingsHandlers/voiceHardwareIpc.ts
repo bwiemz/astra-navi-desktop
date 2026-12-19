@@ -5,6 +5,7 @@ import { SMART_TURN_V3_PIN } from "../../core/hubModelPins.ts";
 import type { MissionBoard } from "../../core/missionPlan.ts";
 import { dataDir as defaultDataDir, modelsDir } from "../../core/paths.ts";
 import { resolveSmartTurnV3ModelPath } from "../../core/voice/smartTurnOnnx.ts";
+import { OsSpeechVoice } from "../../core/voice/osSpeechVoice.ts";
 import { ThinkerTalkerDuplexCoordinator } from "../../core/voice/thinkerTalkerDuplex.ts";
 import { buildPairingUri, encodeQrMatrix, type QrMatrix } from "../../core/qrCode.ts";
 import type { Reach } from "../../core/reach.ts";
@@ -630,12 +631,20 @@ export function registerVoiceHardwareIpc(deps: VoiceHardwareIpcDeps): void {
 
   // --- Phase v8.1 Track 1: Policy-Split Thinker-Talker Full-Duplex Voice ---
   const initialDuplex = config.value.voice.duplexVoice;
+  let cachedFallbackOsVoice: OsSpeechVoice | null | undefined;
   const fallbackDuplex = new ThinkerTalkerDuplexCoordinator({
     enabled: initialDuplex?.enabled ?? true,
+    bargeIn: initialDuplex?.bargeIn !== false,
     speechEndpointUrl: initialDuplex?.speechEndpointUrl ?? "",
     hibikiMimiByoOptIn: initialDuplex?.hibikiMimiByoOptIn === true,
     noisyRoomAutoFallback: initialDuplex?.noisyRoomAutoFallback !== false,
     preferredTalkerMode: initialDuplex?.preferredTalkerMode ?? "auto",
+    getVoiceBackend: () => {
+      if (cachedFallbackOsVoice === undefined) {
+        cachedFallbackOsVoice = OsSpeechVoice.detect();
+      }
+      return cachedFallbackOsVoice;
+    },
   });
 
   ipcMain.handle(
@@ -657,6 +666,7 @@ export function registerVoiceHardwareIpc(deps: VoiceHardwareIpcDeps): void {
       const rec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
       const patch: DuplexVoiceConfigureRequest = {};
       if (typeof rec["enabled"] === "boolean") patch.enabled = rec["enabled"];
+      if (typeof rec["bargeIn"] === "boolean") patch.bargeIn = rec["bargeIn"];
       if (typeof rec["speechEndpointUrl"] === "string") {
         patch.speechEndpointUrl = rec["speechEndpointUrl"].trim().slice(0, 240);
       }
@@ -684,6 +694,7 @@ export function registerVoiceHardwareIpc(deps: VoiceHardwareIpcDeps): void {
             ...config.value.voice,
             duplexVoice: {
               enabled: cur.enabled,
+              bargeIn: cur.bargeInEnabled,
               speechEndpointUrl: cur.speechEndpointUrl,
               hibikiMimiByoOptIn: cur.hibikiMimiByoOptIn,
               noisyRoomAutoFallback: cur.noisyRoomAutoFallback,

@@ -4,6 +4,7 @@ import type { DuplexVoiceProbeResult } from "../../shared/nativeVoiceIpc.ts";
 import { withoutSecrets } from "../secrets.ts";
 import { isPrivateLanHost } from "../workerMesh.ts";
 import type { VoiceBackend } from "./backend.ts";
+import { describeVoiceBackendEngine } from "./osSpeechVoice.ts";
 import { floatToPcm16le } from "./pcm16.ts";
 import { findFirstAudibleSampleIndex } from "./speaker.ts";
 
@@ -16,11 +17,12 @@ import { findFirstAudibleSampleIndex } from "./speaker.ts";
  *    capability probing (`probeSpeechEndpointCapabilities`) and live HTTP PCM streaming
  *    (`streamHttpAudioSpeechPcm`) supporting mainline `llama-server /v1/audio/speech`
  *    (including BYO opt-in `Hibiki`/`Mimi` CC-BY-4.0 endpoints).
- * 2. Real local Apache-2.0 streaming PCM Talker fallback (`Apache20StreamingPcmTalker`):
- *    clause-streamed PCM output wrapping an optional local `VoiceBackend` (`Kokoro-82M` /
- *    `Qwen3-TTS` ONNX) or a deterministic zero-Python 24 kHz harmonic-prosody PCM generator
- *    with exact non-silent PCM onset measurement (`findFirstAudibleSampleIndex`) and
- *    `< 40 ms` instant `AbortController` + audio-buffer drain barge-in cancellation.
+ * 2. Real local Apache-2.0 streaming PCM Talker (`Apache20StreamingPcmTalker`):
+ *    clause-streamed PCM output strictly backed by a real production `VoiceBackend`
+ *    (`Kokoro-82M` ONNX, `ExpressiveGpuTtsBackend`, `FullVoice`, or `OsSpeechVoice` via
+ *    `/usr/bin/espeak-ng` / macOS `say` / Windows SAPI). When no real speech backend is
+ *    attached, returns `{ audible: false, unavailableReason: "NO_REAL_TTS_BACKEND",
+ *    pcmChunksEmitted: 0, totalSamples: 0 }` honestly without emitting synthetic tones.
  */
 
 export const DEFAULT_TALKER_SAMPLE_RATE = 24_000 as const;
@@ -47,12 +49,17 @@ export interface TalkerPcmChunkEvent {
   readonly source: "http-audio-speech" | "apache2-pcm-cascade";
 }
 
+export type TalkerUnavailableReason = "NO_REAL_TTS_BACKEND" | "ABORTED" | "SYNTHESIS_ERROR";
+
 export interface TalkerStreamResult {
   readonly ok: boolean;
+  readonly audible: boolean;
+  readonly unavailableReason: TalkerUnavailableReason | null;
   readonly aborted: boolean;
   readonly source: "http-audio-speech" | "apache2-pcm-cascade";
   readonly sampleRate: number;
   readonly chunkCount: number;
+  readonly pcmChunksEmitted: number;
   readonly totalSamples: number;
   readonly totalBytes: number;
   readonly firstAudibleAtMs: number | null;
@@ -359,10 +366,13 @@ export async function streamHttpAudioSpeechPcm(options: {
   if (!validated.ok) {
     return {
       ok: false,
+      audible: false,
+      unavailableReason: "SYNTHESIS_ERROR",
       aborted: false,
       source: "http-audio-speech",
       sampleRate,
       chunkCount: 0,
+      pcmChunksEmitted: 0,
       totalSamples: 0,
       totalBytes: 0,
       firstAudibleAtMs: null,
@@ -375,10 +385,13 @@ export async function streamHttpAudioSpeechPcm(options: {
   if (options.signal.aborted) {
     return {
       ok: false,
+      audible: false,
+      unavailableReason: "ABORTED",
       aborted: true,
       source: "http-audio-speech",
       sampleRate,
       chunkCount: 0,
+      pcmChunksEmitted: 0,
       totalSamples: 0,
       totalBytes: 0,
       firstAudibleAtMs: null,
@@ -435,10 +448,13 @@ export async function streamHttpAudioSpeechPcm(options: {
       const errText = withoutSecrets((await res.text().catch(() => "")).slice(0, 200));
       return {
         ok: false,
+        audible: false,
+        unavailableReason: options.signal.aborted ? "ABORTED" : "SYNTHESIS_ERROR",
         aborted: options.signal.aborted,
         source: "http-audio-speech",
         sampleRate,
         chunkCount: 0,
+        pcmChunksEmitted: 0,
         totalSamples: 0,
         totalBytes: 0,
         firstAudibleAtMs: null,
@@ -542,12 +558,16 @@ export async function streamHttpAudioSpeechPcm(options: {
     }
 
     const completedAtMs = performance.now();
+    const audible = !options.signal.aborted && totalSamples > 0 && firstAudibleAtMs !== null;
     return {
       ok: !options.signal.aborted && totalSamples > 0,
+      audible,
+      unavailableReason: options.signal.aborted ? "ABORTED" : totalSamples > 0 ? null : "SYNTHESIS_ERROR",
       aborted: options.signal.aborted,
       source: "http-audio-speech",
       sampleRate,
       chunkCount,
+      pcmChunksEmitted: chunkCount,
       totalSamples,
       totalBytes,
       firstAudibleAtMs,
@@ -563,10 +583,13 @@ export async function streamHttpAudioSpeechPcm(options: {
     const aborted = options.signal.aborted || internalAbort.signal.aborted;
     return {
       ok: false,
+      audible: false,
+      unavailableReason: aborted ? "ABORTED" : "SYNTHESIS_ERROR",
       aborted,
       source: "http-audio-speech",
       sampleRate,
       chunkCount,
+      pcmChunksEmitted: chunkCount,
       totalSamples,
       totalBytes,
       firstAudibleAtMs,
@@ -586,73 +609,60 @@ export async function streamHttpAudioSpeechPcm(options: {
   }
 }
 
-const MOOD_BASE_PITCH_HZ: Readonly<Record<string, number>> = {
-  neutral: 210,
-  warm: 222,
-  happy: 242,
-  playful: 252,
-  focused: 198,
-  concerned: 184,
-  tired: 172,
-  proud: 232,
-  calm: 192,
-  excited: 260,
-  gentle: 204,
-};
-
 /**
- * Synthesizes deterministic, non-silent, prosody-shaped 20 ms PCM16/Float32 speech frames
- * (Apache-2.0 zero-Python fallback when no ONNX `VoiceBackend` or `/v1/audio/speech` server is mounted).
- */
-export function synthesizeProsodyPcmFrame(params: {
-  text: string;
-  frameIndex: number;
-  totalFrames: number;
-  sampleRate: number;
-  prosody: ReadOnlyProsodyHint;
-}): Float32Array {
-  const frameSamples = Math.max(160, Math.round((params.sampleRate * PCM_FRAME_DURATION_MS) / 1000));
-  const out = new Float32Array(frameSamples);
-  const baseHz = MOOD_BASE_PITCH_HZ[params.prosody.mood] ?? 210;
-  const charSeed = params.text.charCodeAt(params.frameIndex % Math.max(1, params.text.length)) || 65;
-  const pitchHz = baseHz * (0.94 + ((charSeed % 17) / 17) * 0.14) * (0.92 + params.prosody.tempo * 0.08);
-  const amp = Math.max(0.08, Math.min(0.45, 0.14 + params.prosody.energy * 0.24));
-  const phaseOffset = params.frameIndex * frameSamples;
-
-  for (let i = 0; i < frameSamples; i += 1) {
-    const t = (phaseOffset + i) / params.sampleRate;
-    const attack = params.frameIndex === 0 && i < 24 ? i / 24 : 1;
-    const release =
-      params.frameIndex === params.totalFrames - 1 && i > frameSamples - 24
-        ? (frameSamples - i) / 24
-        : 1;
-    const env = Math.max(0, Math.min(1, attack * release));
-    const fundamental = Math.sin(2 * Math.PI * pitchHz * t);
-    const harmonic2 = 0.35 * Math.sin(2 * Math.PI * pitchHz * 2 * t);
-    const harmonic3 = 0.14 * Math.sin(2 * Math.PI * pitchHz * 3 * t);
-    out[i] = amp * env * (0.65 * fundamental + harmonic2 + harmonic3);
-  }
-  return out;
-}
-
-/**
- * Local Apache-2.0 streaming PCM Talker fallback.
+ * Local Apache-2.0 streaming PCM Talker backed strictly by a real production `VoiceBackend`
+ * (`Kokoro-82M` ONNX, `ExpressiveGpuTtsBackend`, `FullVoice`, or `OsSpeechVoice` via OS TTS).
  *
- * Uses an injected local `VoiceBackend` (`Kokoro-82M` / `Qwen3-TTS`) when provided, or falls back
- * to zero-Python clause-streamed prosody PCM synthesis. Streams chunks through an active audio
- * buffer ring that drains and zeroes immediately (`fill(0)`) on `AbortSignal` (`< 5 ms` barge-in).
+ * NEVER synthesizes synthetic oscillator tones: when no real `VoiceBackend` is attached or
+ * ready, `streamClause()` returns `{ audible: false, unavailableReason: "NO_REAL_TTS_BACKEND",
+ * pcmChunksEmitted: 0, totalSamples: 0 }` so text delivery proceeds cleanly and honestly.
  */
 export class Apache20StreamingPcmTalker {
-  private readonly voiceBackend: VoiceBackend | null;
+  private voiceBackend: VoiceBackend | null;
+  private readonly getVoiceBackendFn: (() => VoiceBackend | null) | null;
   private readonly sampleRate: number;
   private readonly pendingFrames: Float32Array[] = [];
 
-  constructor(options: { voiceBackend?: VoiceBackend | null; sampleRate?: number } = {}) {
+  constructor(
+    options: {
+      voiceBackend?: VoiceBackend | null;
+      getVoiceBackend?: () => VoiceBackend | null;
+      sampleRate?: number;
+    } = {},
+  ) {
     this.voiceBackend = options.voiceBackend ?? null;
+    this.getVoiceBackendFn = options.getVoiceBackend ?? null;
     this.sampleRate = Math.max(
       8_000,
       Math.min(48_000, Math.trunc(options.sampleRate ?? DEFAULT_TALKER_SAMPLE_RATE)),
     );
+  }
+
+  /** Hot-swaps the active real `VoiceBackend` (e.g. when the user changes voice backend in Settings). */
+  setVoiceBackend(backend: VoiceBackend | null): void {
+    this.voiceBackend = backend;
+  }
+
+  /** Returns the currently attached real `VoiceBackend` (or `null` if none is available). */
+  getVoiceBackend(): VoiceBackend | null {
+    if (this.voiceBackend) return this.voiceBackend;
+    try {
+      return this.getVoiceBackendFn?.() ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Returns true only when a real, ready `VoiceBackend` with no missing models is attached. */
+  hasRealBackend(): boolean {
+    const backend = this.getVoiceBackend();
+    if (!backend) return false;
+    return (backend.modelsMissing?.().length ?? 0) === 0;
+  }
+
+  /** Returns the honest human-readable engine label for the active local `VoiceBackend`. */
+  getActiveEngineName(): string {
+    return describeVoiceBackendEngine(this.getVoiceBackend());
   }
 
   /** Immediately zeroes and drains any queued PCM frames (synchronous `< 1 ms` barge-in stop). */
@@ -682,10 +692,34 @@ export class Apache20StreamingPcmTalker {
       this.drainAudioBuffer();
       return {
         ok: false,
+        audible: false,
+        unavailableReason: options.signal.aborted ? "ABORTED" : null,
         aborted: options.signal.aborted,
         source: "apache2-pcm-cascade",
         sampleRate: this.sampleRate,
         chunkCount: 0,
+        pcmChunksEmitted: 0,
+        totalSamples: 0,
+        totalBytes: 0,
+        firstAudibleAtMs: null,
+        firstAudibleSampleIndex: -1,
+        ttfaMs: null,
+        completedAtMs: performance.now(),
+      };
+    }
+
+    const activeBackend = this.getVoiceBackend();
+    if (!activeBackend || (activeBackend.modelsMissing?.().length ?? 0) > 0) {
+      this.drainAudioBuffer();
+      return {
+        ok: false,
+        audible: false,
+        unavailableReason: "NO_REAL_TTS_BACKEND",
+        aborted: false,
+        source: "apache2-pcm-cascade",
+        sampleRate: this.sampleRate,
+        chunkCount: 0,
+        pcmChunksEmitted: 0,
         totalSamples: 0,
         totalBytes: 0,
         firstAudibleAtMs: null,
@@ -740,76 +774,76 @@ export class Apache20StreamingPcmTalker {
       totalBytes += pcm16le.byteLength;
     };
 
+    const waitPacing = async (pacingMs: number): Promise<void> => {
+      if (pacingMs <= 0 || options.signal.aborted) return;
+      await new Promise<void>((resolveWait) => {
+        const t = setTimeout(() => {
+          options.signal.removeEventListener("abort", earlyDone);
+          resolveWait();
+        }, pacingMs);
+        const earlyDone = (): void => {
+          clearTimeout(t);
+          resolveWait();
+        };
+        options.signal.addEventListener("abort", earlyDone, { once: true });
+      });
+    };
+
     try {
-      if (this.voiceBackend) {
-        if (typeof this.voiceBackend.synthesizeStream === "function") {
-          for await (const chunk of this.voiceBackend.synthesizeStream(options.text, "en", {
-            speedScale: options.prosody.tempo,
-            mood: options.prosody.mood,
-          })) {
-            if (options.signal.aborted) {
-              this.drainAudioBuffer();
-              break;
-            }
-            effectiveRate = chunk.sampleRate;
-            emitFrame(chunk.samples, effectiveRate);
-          }
-        } else {
-          const synthesized = await this.voiceBackend.synthesize(options.text, "en");
+      const pacingMs = Math.max(0, Math.min(25, Math.trunc(options.framePacingMs ?? 0)));
+      if (typeof activeBackend.synthesizeStream === "function") {
+        for await (const chunk of activeBackend.synthesizeStream(options.text, "en", {
+          speedScale: options.prosody.tempo,
+          mood: options.prosody.mood,
+        })) {
           if (options.signal.aborted) {
             this.drainAudioBuffer();
-          } else {
-            effectiveRate = synthesized.sampleRate;
-            const chunkLen = Math.max(160, Math.round((effectiveRate * PCM_FRAME_DURATION_MS) / 1000));
-            for (let offset = 0; offset < synthesized.samples.length; offset += chunkLen) {
-              if (options.signal.aborted) break;
-              emitFrame(
-                synthesized.samples.subarray(
-                  offset,
-                  Math.min(synthesized.samples.length, offset + chunkLen),
-                ),
-                effectiveRate,
-              );
-            }
+            break;
+          }
+          effectiveRate = chunk.sampleRate;
+          emitFrame(chunk.samples, effectiveRate);
+          if (pacingMs > 0 && !options.signal.aborted) {
+            await waitPacing(pacingMs);
           }
         }
       } else {
-        const clean = options.text.trim();
-        const totalFrames = Math.max(2, Math.min(24, Math.ceil(clean.length / 8)));
-        const pacingMs = Math.max(0, Math.min(25, Math.trunc(options.framePacingMs ?? 0)));
-        for (let frameIdx = 0; frameIdx < totalFrames; frameIdx += 1) {
-          if (options.signal.aborted) break;
-          const frame = synthesizeProsodyPcmFrame({
-            text: clean,
-            frameIndex: frameIdx,
-            totalFrames,
-            sampleRate: effectiveRate,
-            prosody: options.prosody,
-          });
-          emitFrame(frame, effectiveRate);
-          if (pacingMs > 0 && frameIdx < totalFrames - 1 && !options.signal.aborted) {
-            await new Promise<void>((resolveWait) => {
-              const t = setTimeout(() => {
-                options.signal.removeEventListener("abort", earlyDone);
-                resolveWait();
-              }, pacingMs);
-              const earlyDone = (): void => {
-                clearTimeout(t);
-                resolveWait();
-              };
-              options.signal.addEventListener("abort", earlyDone, { once: true });
-            });
+        const synthesized = await activeBackend.synthesize(options.text, "en");
+        if (options.signal.aborted) {
+          this.drainAudioBuffer();
+        } else {
+          effectiveRate = synthesized.sampleRate;
+          const chunkLen = Math.max(160, Math.round((effectiveRate * PCM_FRAME_DURATION_MS) / 1000));
+          for (let offset = 0; offset < synthesized.samples.length; offset += chunkLen) {
+            if (options.signal.aborted) break;
+            emitFrame(
+              synthesized.samples.subarray(
+                offset,
+                Math.min(synthesized.samples.length, offset + chunkLen),
+              ),
+              effectiveRate,
+            );
+            if (pacingMs > 0 && offset + chunkLen < synthesized.samples.length && !options.signal.aborted) {
+              await waitPacing(pacingMs);
+            }
           }
         }
       }
 
       const completedAtMs = performance.now();
+      const audible = !options.signal.aborted && totalSamples > 0 && firstAudibleAtMs !== null;
       return {
         ok: !options.signal.aborted && totalSamples > 0,
+        audible,
+        unavailableReason: options.signal.aborted
+          ? "ABORTED"
+          : totalSamples > 0
+            ? null
+            : "SYNTHESIS_ERROR",
         aborted: options.signal.aborted,
         source: "apache2-pcm-cascade",
         sampleRate: effectiveRate,
         chunkCount,
+        pcmChunksEmitted: chunkCount,
         totalSamples,
         totalBytes,
         firstAudibleAtMs,
@@ -825,10 +859,13 @@ export class Apache20StreamingPcmTalker {
       const completedAtMs = performance.now();
       return {
         ok: false,
+        audible: false,
+        unavailableReason: options.signal.aborted ? "ABORTED" : "SYNTHESIS_ERROR",
         aborted: options.signal.aborted,
         source: "apache2-pcm-cascade",
         sampleRate: effectiveRate,
         chunkCount,
+        pcmChunksEmitted: chunkCount,
         totalSamples,
         totalBytes,
         firstAudibleAtMs,

@@ -277,6 +277,7 @@ export const ConfigSchema = z.object({
       duplexVoice: z
         .object({
           enabled: z.boolean().default(true),
+          bargeIn: z.boolean().default(true),
           speechEndpointUrl: z.string().max(240).default(""),
           hibikiMimiByoOptIn: z.boolean().default(false),
           noisyRoomAutoFallback: z.boolean().default(true),

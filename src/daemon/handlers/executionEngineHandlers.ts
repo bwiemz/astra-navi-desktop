@@ -1,12 +1,16 @@
+import { buildExecutionEngineRuntimeTelemetry } from "../../core/brain/brainExecutionEngine.ts";
 import type { ConfigStore } from "../../core/config.ts";
 import type { EncryptedStore } from "../../core/encryptedStore.ts";
+import type { LocalEngine } from "../../core/engine.ts";
 import {
   DEFAULT_EXECUTION_ENGINE_PROFILE,
   ExecutionEngineController,
   isExecutionEngineProfileId,
   type ExecutionEngineProfileId,
+  type ExecutionEngineRuntimeTelemetry,
 } from "../../core/executionEngineProfile.ts";
 import type { GameWatch } from "../../core/gameWatch.ts";
+import type { ManagedLlamaServerBackend } from "../../core/llamaServerBackend.ts";
 import { findLlamaServerBinary } from "../../core/visionSidecar.ts";
 import type { DaemonRpcHandler } from "../ipcServer.ts";
 
@@ -26,6 +30,8 @@ export interface ExecutionEngineHandlersDeps {
   readonly getEncryptedStore: () => EncryptedStore | null;
   readonly isLocked: () => boolean;
   readonly getGameWatch: () => GameWatch | null;
+  readonly getEngine?: () => LocalEngine | null;
+  readonly getManagedLlamaServer?: () => ManagedLlamaServerBackend | null;
 }
 
 export interface ExecutionEngineRpcController {
@@ -43,7 +49,7 @@ export function createExecutionEngineHandlers(deps: ExecutionEngineHandlersDeps)
     const v = deps.config.value.inference.executionEngineProfile;
     return isExecutionEngineProfileId(v) ? v : DEFAULT_EXECUTION_ENGINE_PROFILE;
   };
-  const controller = new ExecutionEngineController({
+  const controller: ExecutionEngineController = new ExecutionEngineController({
     dataDir: deps.dataPath,
     getEncryptedStore: deps.getEncryptedStore,
     isLocked: deps.isLocked,
@@ -56,6 +62,15 @@ export function createExecutionEngineHandlers(deps: ExecutionEngineHandlersDeps)
         inference: { ...deps.config.value.inference, executionEngineProfile: profile },
       });
     },
+    onProfileSelected: (profile) => {
+      deps.getEngine?.()?.setExecutionEngineProfile(profile);
+      deps.getManagedLlamaServer?.()?.setExecutionEngineProfile(profile);
+    },
+    getRuntimeTelemetry: (): ExecutionEngineRuntimeTelemetry =>
+      buildExecutionEngineRuntimeTelemetry({
+        controller,
+        managedServerStatus: deps.getManagedLlamaServer?.()?.status() ?? null,
+      }),
   });
 
   const locked = async (error: string): Promise<Record<string, unknown>> => ({

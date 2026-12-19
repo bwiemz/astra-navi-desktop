@@ -44,6 +44,8 @@ import {
   type HeardAudioFormat,
 } from "../../core/voice/heardAudio.ts";
 import type { KokoroLikeEngine } from "../../core/voice/onnxVoice.ts";
+import { OsSpeechVoice } from "../../core/voice/osSpeechVoice.ts";
+import type { VoiceBackend } from "../../core/voice/backend.ts";
 import { hasAudiblePcmSamples } from "../../core/voice/speaker.ts";
 import { floatToPcm16le } from "../../core/voice/pcm16.ts";
 import { ThinkerTalkerDuplexCoordinator } from "../../core/voice/thinkerTalkerDuplex.ts";
@@ -174,12 +176,48 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
   let voiceOpen = false;
   let ears: HearingTranscriber | null = null;
   const initialDuplexCfg = deps.config.value.voice.duplexVoice;
+  let cachedDaemonOsVoice: OsSpeechVoice | null | undefined;
+  let inDuplexDaemonStop = false;
+  const resolveDaemonDuplexBackend = (): VoiceBackend | null => {
+    const liveStatus = builtVoice?.status();
+    if (builtVoice && liveStatus && liveStatus.enabled && liveStatus.onDisk) {
+      const liveVoice = builtVoice;
+      return {
+        label: "Kokoro ONNX",
+        kind: "onnx-cpu",
+        isGpuBacked: false,
+        supports: () => true,
+        warm: () => Promise.resolve(),
+        synthesize: async (sentence, language) => {
+          const spoken = await liveVoice.speak({ text: sentence, language });
+          return { samples: spoken.samples, sampleRate: spoken.sampleRate };
+        },
+        rest: () => Promise.resolve(),
+        dispose: () => Promise.resolve(),
+      };
+    }
+    if (cachedDaemonOsVoice === undefined) {
+      cachedDaemonOsVoice = OsSpeechVoice.detect();
+    }
+    return cachedDaemonOsVoice;
+  };
   const duplexCoordinator = new ThinkerTalkerDuplexCoordinator({
     enabled: initialDuplexCfg?.enabled ?? true,
+    bargeIn: initialDuplexCfg?.bargeIn !== false,
     speechEndpointUrl: initialDuplexCfg?.speechEndpointUrl ?? "",
     hibikiMimiByoOptIn: initialDuplexCfg?.hibikiMimiByoOptIn === true,
     noisyRoomAutoFallback: initialDuplexCfg?.noisyRoomAutoFallback !== false,
     preferredTalkerMode: initialDuplexCfg?.preferredTalkerMode ?? "auto",
+    getVoiceBackend: resolveDaemonDuplexBackend,
+    onStopSpeaker: () => {
+      if (inDuplexDaemonStop) return;
+      inDuplexDaemonStop = true;
+      try {
+        interruptDaemonAudioOnly();
+      } finally {
+        inDuplexDaemonStop = false;
+      }
+    },
     getShmemControlPlane: deps.getShmemControlPlane,
   });
   let hearingTurn: Promise<unknown> = Promise.resolve();
@@ -320,6 +358,14 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
 
   function interruptDaemonAudioOnly(): void {
     activeDaemonVoiceTurnId = null;
+    if (!inDuplexDaemonStop) {
+      inDuplexDaemonStop = true;
+      try {
+        duplexCoordinator.stopSpeechImmediately("daemon_audio_interrupt");
+      } finally {
+        inDuplexDaemonStop = false;
+      }
+    }
     if (voice) {
       void voice.then((built) => built.interrupt()).catch(() => undefined);
     }
@@ -334,6 +380,14 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
         getUtteranceBus().triggerBargeIn(turnId, reason);
       } finally {
         inReflexiveAbort = false;
+      }
+    }
+    if (!inDuplexDaemonStop) {
+      inDuplexDaemonStop = true;
+      try {
+        duplexCoordinator.stopSpeechImmediately(reason);
+      } finally {
+        inDuplexDaemonStop = false;
       }
     }
     if (voice) {
@@ -707,6 +761,7 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
         ...deps.config.value.voice,
         duplexVoice: {
           enabled: next.enabled,
+          bargeIn: next.bargeInEnabled,
           speechEndpointUrl: next.speechEndpointUrl,
           hibikiMimiByoOptIn: next.hibikiMimiByoOptIn,
           noisyRoomAutoFallback: next.noisyRoomAutoFallback,
@@ -738,6 +793,7 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
         }
         const patch: DuplexVoiceConfigureRequest = {};
         if (typeof params["enabled"] === "boolean") patch.enabled = params["enabled"];
+        if (typeof params["bargeIn"] === "boolean") patch.bargeIn = params["bargeIn"];
         if (typeof params["speechEndpointUrl"] === "string") {
           patch.speechEndpointUrl = params["speechEndpointUrl"].trim().slice(0, 240);
         }

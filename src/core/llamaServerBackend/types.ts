@@ -5,6 +5,12 @@ import type {
   LlamaServerFp4Support,
   NvidiaGpuInfo,
 } from "../gpuQuantSupport.ts";
+
+export type ExecutionEngineProfileId =
+  | "speculative-ar-default"
+  | "lumine2-streaming"
+  | "rwkv7-o1-recurrent"
+  | "block-diffusion-optin";
 import type { HostRamKvTierManager } from "../hostRamKvTiering.ts";
 import type { SpeculativeDecodingMode } from "../kvCompression.ts";
 import type { LlamaRpcTunnelManager, LlamaRpcTunnelSpec } from "../llamaRpcTunnel.ts";
@@ -331,6 +337,8 @@ export interface ManagedLlamaServerConfig {
   controlVectorScale?: number | null;
   /** Optional inclusive positive 1-based layer range `[startLayer, endLayer]` for `--control-vector-layer-range`. */
   controlVectorLayerRange?: readonly [number, number] | null;
+  /** Phase v8.2 execution engine profile (`speculative-ar-default | lumine2-streaming | rwkv7-o1-recurrent | block-diffusion-optin`). */
+  executionEngineProfile?: ExecutionEngineProfileId;
 }
 
 export interface ResolvedManagedLoraSpec {
@@ -397,6 +405,15 @@ export interface ManagedLlamaServerStatus {
   hiddenStateProbeEnabled?: boolean;
   rpcEndpoints?: readonly string[];
   activeTurns?: number;
+  requestedExecutionEngineProfile?: ExecutionEngineProfileId;
+  activeExecutionEngineProfile?: ExecutionEngineProfileId;
+  executionEngineFallbackOccurred?: boolean;
+  executionEngineFallbackCode?: string | null;
+  executionEngineFallbackReason?: string | null;
+  executionEngineLaunchArgOverrides?: readonly string[];
+  aotWarmupExecuted?: boolean;
+  aotWarmupMs?: number | null;
+  aotWarmupError?: string | null;
   lastError: string | null;
 }
 
@@ -533,6 +550,15 @@ export interface LlamaServerCapabilities {
   supportsControlVectorLayerRange?: boolean;
   /** Probed `--rpc` multi-GPU RPC flag support. */
   supportsRpc?: boolean;
+  /** Probed Phase v8.2 execution-engine flags (from single `llama-server --help` probe). */
+  supportsAotWarmup?: boolean;
+  supportsGbnf?: boolean;
+  supportsFp8Kv?: boolean;
+  supportsMtp?: boolean;
+  supportsBlockDiffusion?: boolean;
+  supportsRwkv7?: boolean;
+  specTypes?: readonly string[];
+  kvCacheTypes?: readonly string[];
 }
 
 export type ExecFileHelpFn = (
@@ -710,6 +736,15 @@ export interface RunningConnection {
   staticBasePrefixCacheActive: boolean;
   staticBasePrefixFileName: string | null;
   staticSlotCacheDir: string | null;
+  requestedExecutionEngineProfile?: ExecutionEngineProfileId;
+  activeExecutionEngineProfile?: ExecutionEngineProfileId;
+  executionEngineFallbackOccurred?: boolean;
+  executionEngineFallbackCode?: string | null;
+  executionEngineFallbackReason?: string | null;
+  executionEngineLaunchArgOverrides?: readonly string[];
+  aotWarmupExecuted?: boolean;
+  aotWarmupMs?: number | null;
+  aotWarmupError?: string | null;
 }
 
 export interface ParsedServerStepTimings {

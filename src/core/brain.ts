@@ -80,6 +80,12 @@ import type {
   ManagedLlamaStepTelemetry,
   TokenLogprobEntry,
 } from "./llamaServerBackend.ts";
+import type { SecondThoughtCandidate, SpeculationSandbox } from "./lumineSecondThought.ts";
+import {
+  buildBrainLumineActionShortlist,
+  resolveBrainExecutionEngineState,
+  scheduleBrainSecondThoughtSpeculation,
+} from "./brain/brainExecutionEngine.ts";
 import type { ProvenanceClass } from "./memory.ts";
 import { carriesFiles, ownerWordsOf } from "./memoryProvenance.ts";
 import type { MoodStream } from "./moodStream.ts";
@@ -1139,6 +1145,7 @@ export class Brain implements BrainTurnRuntime {
   }
 
   interrupt(): void {
+    resolveBrainExecutionEngineState(this.deps).secondThought?.abortAll("barge-in");
     this.dropWaiting((message) => !message.event || message.continuation === true);
     const corrections = this.backlog.filter((message) => message.correction === true);
     this.backlog = this.backlog.filter((message) => message.correction !== true);
@@ -1511,6 +1518,25 @@ export class Brain implements BrainTurnRuntime {
       },
       deps.config.value.character.userAddress,
     );
+  }
+
+  /** Returns the resolved Phase v8.2 execution engine state active for `Brain` turns. */
+  getExecutionEngineState() {
+    return resolveBrainExecutionEngineState(this.deps);
+  }
+
+  /** Schedules read-only ShadowIfc-isolated Second Thought speculation when `lumine2-streaming` is active. */
+  scheduleSecondThoughtSpeculation(input: {
+    readonly idleMs: number;
+    readonly candidates: readonly SecondThoughtCandidate[];
+    readonly run: (candidate: SecondThoughtCandidate, sandbox: SpeculationSandbox) => Promise<string>;
+  }) {
+    return scheduleBrainSecondThoughtSpeculation(this.deps, input);
+  }
+
+  /** Returns the Lumine 2 4K action shortlist & GBNF grammar when `lumine2-streaming` is active. */
+  getLumineActionShortlist(query: string, k = 48) {
+    return buildBrainLumineActionShortlist(this.deps, query, k);
   }
 
   /**

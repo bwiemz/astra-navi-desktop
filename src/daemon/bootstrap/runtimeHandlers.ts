@@ -366,6 +366,8 @@ export function createDaemonRuntimeHandlers(
     getSequenceGuard: () => daemon.getSequenceGuard(),
     getExclusionPolicy: () => daemon.getMemoryStore()?.getExclusionPolicy() ?? undefined,
     getGameWatch: () => daemon.getGameWatch(),
+    getEngine: () => daemon.getEngine(),
+    getManagedLlamaServer: () => cloudCascade.getManagedLlamaServer(),
     getWorkspaceDir: () => daemon.getWorkspaceDir(),
     isLocked: () => daemon.isLocked() || ctx.isScreenLocked(),
     getMemoryStore: () => daemon.getMemoryStore(),
