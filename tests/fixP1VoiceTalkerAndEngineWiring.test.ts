@@ -1,4 +1,5 @@
 import { EventEmitter } from "node:events";
+import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -14,6 +15,7 @@ import {
   parseLlamaServerHelpOutput,
 } from "../src/core/llamaServerBackend.ts";
 import { MemoryStore } from "../src/core/memory.ts";
+import type { VoiceBackend } from "../src/core/voice/backend.ts";
 import { OsSpeechVoice } from "../src/core/voice/osSpeechVoice.ts";
 import { hasAudiblePcmSamples } from "../src/core/voice/speaker.ts";
 import { Apache20StreamingPcmTalker } from "../src/core/voice/speechEndpointClient.ts";
@@ -145,16 +147,47 @@ describe("Post-v8 P1 Fix Track 1: Real Duplex Voice Talker & Execution Engine Wi
     "2. wires real OsSpeechVoice (/usr/bin/espeak-ng) through ThinkerTalkerDuplexCoordinator and production VoiceController with < 40 ms speaker barge-in",
     async () => {
       const osVoice = OsSpeechVoice.detect();
-      // On Linux workstation, /usr/bin/espeak-ng MUST be detected.
-      if (process.platform === "linux") {
+      const hasLinuxEspeak =
+        process.platform === "linux" &&
+        (existsSync("/usr/bin/espeak-ng") ||
+          existsSync("/usr/local/bin/espeak-ng") ||
+          existsSync("/usr/bin/espeak"));
+      // On any Linux host with espeak-ng/espeak installed, OsSpeechVoice MUST detect it.
+      if (hasLinuxEspeak) {
         expect(osVoice).not.toBeNull();
         expect(osVoice?.label).toContain("espeak");
       }
-      if (!osVoice) return;
+      // On minimal CI images without OS speech binaries (e.g. ubuntu-latest), still exercise the
+      // full ThinkerTalkerDuplexCoordinator + VoiceController + < 40 ms speaker barge-in path.
+      const speechBackend: VoiceBackend =
+        osVoice ?? {
+          label: "Light OS Voice (CI speech fixture)",
+          kind: "light-os",
+          supports: () => true,
+          warm: () => Promise.resolve(),
+          synthesize: async (sentence) => {
+            const sr = 22_050;
+            const len = Math.max(8_000, Math.min(22_050, sentence.length * 240));
+            const samples = new Float32Array(len);
+            for (let i = 0; i < len; i += 1) {
+              const seg = Math.floor(i / 256);
+              const ch = sentence.charCodeAt(seg % Math.max(1, sentence.length)) || 65;
+              if (seg % 3 === 0) {
+                samples[i] = (((i * 29 + ch * 17) % 100) / 50 - 1) * 0.25;
+              } else {
+                const h = (((i * 1103515245 + ch * 12345) >>> 16) & 0x7fff) / 0x7fff;
+                samples[i] = (h * 2 - 1) * 0.28;
+              }
+            }
+            return { samples, sampleRate: sr };
+          },
+          rest: () => Promise.resolve(),
+          dispose: () => Promise.resolve(),
+        };
 
       const speakerStops: string[] = [];
       const coordinator = new ThinkerTalkerDuplexCoordinator({
-        voiceBackend: osVoice,
+        voiceBackend: speechBackend,
         onStopSpeaker: (reason) => speakerStops.push(reason),
       });
 
@@ -238,7 +271,7 @@ describe("Post-v8 P1 Fix Track 1: Real Duplex Voice Talker & Execution Engine Wi
         },
         interruptBrain: () => undefined,
         rebuildTrayMenu: () => undefined,
-        createBackendOverride: () => osVoice,
+        createBackendOverride: () => speechBackend,
       });
 
       await voiceCtl.createVoice();

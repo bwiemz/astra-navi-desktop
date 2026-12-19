@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-19T18:02:33.783Z",
-  "attestedCommit": "0f8af2cb1d6daa7ef2e1e2ac3b146cdf6d8b5e3b",
+  "generatedAt": "2026-12-19T18:20:39.834Z",
+  "attestedCommit": "c407ef2b6d195f5b7f1fe41066a0b3b5fc12a8c2",
   "tierCounts": {
     "A": 69,
     "B": 96,
@@ -5095,8 +5095,8 @@
       "claimId": "CLM-204",
       "tier": "A",
       "status": "verified",
-      "attestedCommit": "0f8af2cb1d6daa7ef2e1e2ac3b146cdf6d8b5e3b",
-      "attestedAt": "2026-12-19T18:02:33.783Z",
+      "attestedCommit": "c407ef2b6d195f5b7f1fe41066a0b3b5fc12a8c2",
+      "attestedAt": "2026-12-19T18:20:39.834Z",
       "rowDigest": "ab8f4d4b5ebacada05c9b6d5530556702d81ea6ccf91ae2070a25dfab4945095",
       "citedFiles": {
         "evals/results/BENCHMARKS.md": "ca74dee19859f6f6cead9944afab60fecd1cf6555978f8da4d3e50f33b2b8e30",
@@ -5135,14 +5135,14 @@
         "src/shared/nativeVoiceIpc.ts": "c8fcc9c5713d23737c24c98f11c15710f45daa356e7a1e24c6f49fa8133ab736",
         "tests/e2e/v81_duplex_voice.e2e.ts": "a77a73284feef003163255c29822d1996591452f079be1fef861f97a64419ba3",
         "tests/e2e/v82_execution_engines.e2e.ts": "8e06f006afe38141fa4bf5123ed1bfc40b29eda1bf74fef2e66d68e0bd7f17e7",
-        "tests/fixP1VoiceTalkerAndEngineWiring.test.ts": "1075d5b1c2e0cb1772e37b9728db8ee40c5858e9db2403bbf01424c49e59fa2d",
+        "tests/fixP1VoiceTalkerAndEngineWiring.test.ts": "904eaad01d01cd20d577e6ca97864c59f49c6f519d03239e430ba108f8356af3",
         "tests/noUnreferencedModules.test.ts": "744d1c9a003484dd41fff07a6c2a7fae2b9e338be550c8f3dc6da1f2fd78f6ee",
         "tests/p4ArchZeroScc.test.ts": "9e39c4d6d18083a389746f37074f01a7b54fc3b65fad1015ae539d2628bd39d7",
         "tests/settingsPageWiring.test.ts": "0dfcfd2810617fbca019b57a5a459e22422d8b6ba948bd17e962b233ebdd0ac7",
         "tests/v81ThinkerTalkerDuplex.test.ts": "731b09d26c2d9a6c892af7f2f4cc5b6ef67ae4bd6f3fa14668fad35dd4edc9a2",
         "tests/v82ExecutionEnginesRwkv.test.ts": "45b269836aa0d89c9d0c9505bcb62c2e5d8ff229d2aafc7274cc27fda01f24c3"
       },
-      "attestationDigest": "74e12257f255eb31f8795486ef27cbe65de75fceb43908ff1658f8f37a12df73"
+      "attestationDigest": "0ab448d17964a52a2bb39b36934763e81680e1b286f17befea9d467a1d665d68"
     }
   }
 }
