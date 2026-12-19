@@ -733,26 +733,45 @@ export function buildSettingsControllerDeps(
     expressiveTtsStatus: () => voice.expressiveTtsStatus(),
     smartTurnStatus: () => voice.smartTurnStatus(),
     configureSmartTurn: (patch) => voice.configureSmartTurn(patch),
-    duplexVoiceStatus: () => ctx.getDaemon()?.getDuplexVoiceStatus() ?? null,
+    duplexVoiceStatus: () => {
+      const daemonStatus = ctx.getDaemon()?.getDuplexVoiceStatus() ?? null;
+      const voiceStatus = voice.duplexVoiceStatus();
+      if (!daemonStatus) return voiceStatus;
+      // Reflect live desktop VoiceController TTS backend engine name when local cascade is active.
+      if (
+        daemonStatus.activeTalkerBackend === "apache2-streaming-pcm-cascade" ||
+        daemonStatus.activeTalkerBackend === "unavailable"
+      ) {
+        return {
+          ...daemonStatus,
+          activeTalkerBackend: voiceStatus.activeTalkerBackend,
+          activeTtsEngineName: voiceStatus.activeTtsEngineName,
+          realTtsBackendAvailable: voiceStatus.realTtsBackendAvailable,
+          unavailableReason: voiceStatus.unavailableReason,
+        };
+      }
+      return daemonStatus;
+    },
     configureDuplexVoice: async (patch) => {
+      voice.configureDuplexVoice(patch);
       const daemon = ctx.getDaemon();
       if (daemon) return daemon.configureDuplexVoice(patch);
-      throw new Error("Duplex voice daemon is not running.");
+      return voice.duplexVoiceStatus();
     },
     probeDuplexSpeechEndpoint: async (endpointUrl) => {
       const daemon = ctx.getDaemon();
-      if (daemon) return daemon.probeDuplexSpeechEndpoint(endpointUrl);
-      const { probeSpeechEndpointCapabilities } = await import(
-        "../../core/voice/speechEndpointClient.ts"
-      );
-      return probeSpeechEndpointCapabilities({
-        endpointUrl: endpointUrl ?? config.value.voice.duplexVoice?.speechEndpointUrl ?? "",
-      });
+      if (daemon) {
+        const probed = await daemon.probeDuplexSpeechEndpoint(endpointUrl);
+        await voice.probeDuplexSpeechEndpoint(endpointUrl).catch(() => undefined);
+        return probed;
+      }
+      return voice.probeDuplexSpeechEndpoint(endpointUrl);
     },
     resolveDuplexTask: (req) => {
+      const voiceRes = voice.resolveDuplexTask(req);
       const daemon = ctx.getDaemon();
       if (daemon) return daemon.resolveDuplexTask(req);
-      throw new Error("Duplex voice daemon is not running.");
+      return voiceRes;
     },
     onnxSpanVerifierStatus: () => ctx.getDaemon()?.getOnnxSpanVerifierStatus() ?? null,
     gameWatch: () => ctx.getDaemon()?.getGameWatch() ?? null,

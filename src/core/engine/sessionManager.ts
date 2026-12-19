@@ -10,6 +10,17 @@ import type {
 import { withToolAwareContextFit } from "../contextFit.ts";
 import { DataRoutingPolicy, DataRoutingPolicyViolationError } from "../dataRoutingPolicy.ts";
 import {
+  DEFAULT_EXECUTION_ENGINE_PROFILE,
+  isExecutionEngineProfileId,
+  resolveExecutionEngine,
+  resolveExecutionEngineLaunchPlan,
+  type ExecutionEngineProfileId,
+} from "../executionEngineProfile.ts";
+import {
+  unprobedExecutionEngineCapabilities,
+  type ExecutionEngineCapabilities,
+} from "../llamaServerBackend/executionEngineProbe.ts";
+import {
   collectOffMachinePrivacySignals,
   ExclusionPolicy,
   findExclusionPolicyViolation,
@@ -77,6 +88,7 @@ export interface SessionManagerHost {
   getDataRoutingPolicy(): DataRoutingPolicy | undefined;
   getActiveTaskId(): string;
   getActiveTaskContext(): TaskRoutingContext;
+  getExecutionEngineProfile?: () => ExecutionEngineProfileId;
   isSessionLocalOnly(): boolean;
   getRouteOverride(): { taskId: string; binding: ModelBinding; token: object } | null;
   setResting(resting: boolean): void;
@@ -299,13 +311,15 @@ export function prepareHistoryForNextUserTurn(
 }
 
 /**
- * Produces a native `llama-server` / `llama.cpp` launch plan for the configured model & hardware
- * profile, including `--spec-type draft-mtp` (Q8_0 main sequence KV + unquantized `f16` MTP draft
- * cache), Vulkan Flash-Attention V-cache guards, hybrid KV sizing, and MoE CPU offloading.
+ * Produces a native `llama-server` / `llama.cpp` launch plan for the configured model, hardware
+ * profile, and active Phase v8.2 `executionEngineProfile` (`speculative-ar-default`,
+ * `lumine2-streaming`, `rwkv7-o1-recurrent`, `block-diffusion-optin`), resolving unsupported
+ * profiles fail-closed to `speculative-ar-default`.
  */
 export function buildLlamaServerLaunchPlan(
   host: SessionManagerHost,
   profile?: HardwareProfile,
+  capabilities?: ExecutionEngineCapabilities | null,
 ): {
   modelPath: string;
   label: string;
@@ -314,8 +328,75 @@ export function buildLlamaServerLaunchPlan(
   computeBackend: ComputeBackend;
   backendFallbackOrder: ComputeBackend[];
   flashAttentionSafe: boolean;
+  requestedExecutionEngineProfile: ExecutionEngineProfileId;
+  activeExecutionEngineProfile: ExecutionEngineProfileId;
+  executionEngineFallbackOccurred: boolean;
+  executionEngineFallbackCode: string | null;
+  executionEngineFallbackReason: string | null;
+  executionEngineLaunchArgOverrides: string[];
 } {
   const options = host.getOptions();
+  const rawRequested =
+    host.getExecutionEngineProfile?.() ??
+    options.getExecutionEngineProfile?.() ??
+    options.executionEngineProfile ??
+    (options.inference as { executionEngineProfile?: unknown } | undefined)?.executionEngineProfile;
+  const requestedExecutionEngineProfile: ExecutionEngineProfileId = isExecutionEngineProfileId(
+    rawRequested,
+  )
+    ? rawRequested
+    : DEFAULT_EXECUTION_ENGINE_PROFILE;
+  const effectiveCaps: ExecutionEngineCapabilities = capabilities ?? {
+    ...unprobedExecutionEngineCapabilities("Baseline launch-plan capabilities."),
+    probed: true,
+    supportsGbnf: true,
+    supportsAotWarmup: true,
+    supportsNgramMod: true,
+    supportsSpecDraftNMax: true,
+    kvCacheTypes: ["f16", "q8_0", "q4_0"],
+    specTypes: ["ngram-mod"],
+  };
+  const eeResolution = resolveExecutionEngine({
+    requested: requestedExecutionEngineProfile,
+    capabilities: effectiveCaps,
+  });
+  const activeExecutionEngineProfile = eeResolution.active;
+  const eePlan = resolveExecutionEngineLaunchPlan(activeExecutionEngineProfile, effectiveCaps);
+
+  const applyExecutionEngineOverrides = (baseArgs: readonly string[]): {
+    args: string[];
+    overrides: string[];
+  } => {
+    const out = [...baseArgs];
+    const overrides: string[] = [];
+    if (activeExecutionEngineProfile === "lumine2-streaming") {
+      if (!out.includes("--parallel") && !out.includes("-np")) {
+        out.push("--parallel", "2");
+        overrides.push("--parallel", "2");
+      }
+      for (let i = 0; i < eePlan.args.length; i += 1) {
+        const flag = eePlan.args[i];
+        if (!flag) continue;
+        if (flag === "--warmup") {
+          if (!out.includes("--warmup")) {
+            out.push("--warmup");
+            overrides.push("--warmup");
+          }
+          continue;
+        }
+        const val = eePlan.args[i + 1];
+        if (val !== undefined && !val.startsWith("-")) {
+          if (!out.includes(flag)) {
+            out.push(flag, val);
+            overrides.push(flag, val);
+          }
+          i += 1;
+        }
+      }
+    }
+    return { args: out, overrides };
+  };
+
   const lastTotalVramBytes = host.getLastTotalVramBytes();
   const resolved = resolveBrain(
     options.choice,
@@ -345,14 +426,21 @@ export function buildLlamaServerLaunchPlan(
       mtpDraftTokens: options.mtp?.draftTokens,
       preferredBackend: options.processorOnly ? "cpu" : options.preferredBackend,
     });
+    const applied = applyExecutionEngineOverrides(plan.cliArgs);
     return {
       modelPath: resolved.path,
       label: resolved.label,
-      args: plan.cliArgs,
+      args: applied.args,
       mtp: plan.mtp,
       computeBackend: plan.backend.selectedBackend,
       backendFallbackOrder: plan.backend.fallbackOrder,
       flashAttentionSafe: plan.backend.flashAttentionSafe,
+      requestedExecutionEngineProfile,
+      activeExecutionEngineProfile,
+      executionEngineFallbackOccurred: eeResolution.fallbackOccurred,
+      executionEngineFallbackCode: eeResolution.fallbackCode,
+      executionEngineFallbackReason: eeResolution.fallbackReason,
+      executionEngineLaunchArgOverrides: applied.overrides,
     };
   }
   const built = buildEngineLlamaCppArgs({
@@ -364,14 +452,21 @@ export function buildLlamaServerLaunchPlan(
     mtpDraftTokens: options.mtp?.draftTokens,
     flashAttentionSafe: backendSel.flashAttentionSafe,
   });
+  const applied = applyExecutionEngineOverrides(built.args);
   return {
     modelPath: resolved.path,
     label: resolved.label,
-    args: built.args,
+    args: applied.args,
     mtp: built.mtp,
     computeBackend: backendSel.selectedBackend,
     backendFallbackOrder: backendSel.fallbackOrder,
     flashAttentionSafe: backendSel.flashAttentionSafe,
+    requestedExecutionEngineProfile,
+    activeExecutionEngineProfile,
+    executionEngineFallbackOccurred: eeResolution.fallbackOccurred,
+    executionEngineFallbackCode: eeResolution.fallbackCode,
+    executionEngineFallbackReason: eeResolution.fallbackReason,
+    executionEngineLaunchArgOverrides: applied.overrides,
   };
 }
 

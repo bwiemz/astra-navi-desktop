@@ -12,7 +12,7 @@ import {
   probeExecutionEngineCapabilities,
   unprobedExecutionEngineCapabilities,
   type ExecutionEngineCapabilities,
-} from "./llamaServerBackend/capabilitiesAndArgs.ts";
+} from "./llamaServerBackend/executionEngineProbe.ts";
 import {
   AotWarmupCoordinator,
   buildChainedMtpDraftParams,
@@ -105,10 +105,18 @@ export interface ProfileGate {
   readonly reason: string;
 }
 
+export type ExecutionEngineFallbackCode =
+  | "NO_MAINLINE_SERVER_SUPPORT"
+  | "RWKV7_UNAVAILABLE"
+  | "LUMINE_CAPABILITIES_MISSING"
+  | "UNPROBED"
+  | null;
+
 export interface ExecutionEngineResolution {
   readonly requested: ExecutionEngineProfileId;
   readonly active: ExecutionEngineProfileId;
   readonly fallbackOccurred: boolean;
+  readonly fallbackCode: ExecutionEngineFallbackCode;
   readonly fallbackReason: string | null;
   readonly gates: readonly ProfileGate[];
   readonly blockDiffusionGraduation: BlockDiffusionGraduationResult;
@@ -167,11 +175,25 @@ export function resolveExecutionEngine(input: ExecutionEngineResolutionInput): E
   ];
   const gate = gates.find((g) => g.profile === input.requested);
   const ok = gate?.selectable === true;
+  let fallbackCode: ExecutionEngineFallbackCode = null;
+  if (!ok) {
+    if (input.requested === "block-diffusion-optin") {
+      fallbackCode = caps.supportsBlockDiffusion ? "LUMINE_CAPABILITIES_MISSING" : "NO_MAINLINE_SERVER_SUPPORT";
+    } else if (input.requested === "rwkv7-o1-recurrent") {
+      fallbackCode = caps.probed ? "RWKV7_UNAVAILABLE" : "UNPROBED";
+    } else if (input.requested === "lumine2-streaming") {
+      fallbackCode = caps.probed ? "LUMINE_CAPABILITIES_MISSING" : "UNPROBED";
+    }
+  }
+  const reasonPrefix = fallbackCode === "NO_MAINLINE_SERVER_SUPPORT" ? "NO_MAINLINE_SERVER_SUPPORT — " : "";
   return {
     requested: input.requested,
     active: ok ? input.requested : DEFAULT_EXECUTION_ENGINE_PROFILE,
     fallbackOccurred: !ok,
-    fallbackReason: ok ? null : `Fell back to speculative-ar-default: ${gate?.reason ?? "unknown profile"}`,
+    fallbackCode,
+    fallbackReason: ok
+      ? null
+      : `${reasonPrefix}Fell back to speculative-ar-default: ${gate?.reason ?? "unknown profile"}`,
     gates,
     blockDiffusionGraduation: graduation,
   };
@@ -227,11 +249,30 @@ export function resolveExecutionEngineLaunchPlan(
 
 // ─── Controller (shared by daemon RPC and Electron-main fallback) ─────────────
 
+export interface ExecutionEngineRuntimeTelemetry {
+  readonly activeRuntimeProfile: ExecutionEngineProfileId;
+  readonly requestedRuntimeProfile: ExecutionEngineProfileId;
+  readonly fallbackOccurred: boolean;
+  readonly fallbackCode: string | null;
+  readonly fallbackReason: string | null;
+  readonly managedServerRunning: boolean;
+  readonly parallelSlots: number | null;
+  readonly aotWarmupExecuted: boolean;
+  readonly aotWarmupMs: number | null;
+  readonly launchArgOverrides: readonly string[];
+  readonly secondThoughtHits: number;
+  readonly secondThoughtMisses: number;
+  readonly secondThoughtBlockedSideEffects: number;
+  readonly secondThoughtCommittedSideEffects: 0;
+  readonly actionShortlistActive: boolean;
+}
+
 export interface ExecutionEngineStatusView {
   readonly vaultLocked: boolean;
   readonly requestedProfile: ExecutionEngineProfileId;
   readonly activeProfile: ExecutionEngineProfileId;
   readonly fallbackOccurred: boolean;
+  readonly fallbackCode?: ExecutionEngineFallbackCode;
   readonly fallbackReason: string | null;
   readonly profiles: readonly ExecutionEngineProfileDescriptor[];
   readonly gates: readonly ProfileGate[];
@@ -239,6 +280,7 @@ export interface ExecutionEngineStatusView {
   readonly launchPlan: ExecutionEngineLaunchPlan;
   readonly blockDiffusionGraduation: BlockDiffusionGraduationResult;
   readonly weightAudit: readonly NextGenEngineAuditEntry[];
+  readonly runtime?: ExecutionEngineRuntimeTelemetry;
   readonly lumine: {
     readonly aotWarmup: AotWarmupSnapshot;
     readonly actionVocabSize: number;
@@ -261,6 +303,11 @@ export interface ExecutionEngineControllerOptions {
   readonly getRwkvModelPath?: () => string | null;
   readonly getRequestedProfile: () => ExecutionEngineProfileId;
   readonly persistRequestedProfile?: (profile: ExecutionEngineProfileId) => Promise<void>;
+  readonly onProfileSelected?: (
+    profile: ExecutionEngineProfileId,
+    resolution: ExecutionEngineResolution,
+  ) => void | Promise<void>;
+  readonly getRuntimeTelemetry?: () => ExecutionEngineRuntimeTelemetry | null;
   readonly probe?: typeof probeExecutionEngineCapabilities;
   readonly blockDiffusionEvidence?: () => Partial<BlockDiffusionMainlineEvidence> | null;
 }
@@ -324,12 +371,14 @@ export class ExecutionEngineController {
   async select(profile: ExecutionEngineProfileId): Promise<ExecutionEngineResolution> {
     if (this.opts.isLocked()) throw new Error("Vault is locked; unlock before changing the execution engine.");
     await this.opts.persistRequestedProfile?.(profile);
-    return resolveExecutionEngine({
+    const resolution = resolveExecutionEngine({
       requested: profile,
       capabilities: this.caps,
       blockDiffusionEvidence: this.opts.blockDiffusionEvidence?.() ?? null,
       weightAudit: this.weightAudit,
     });
+    await this.opts.onProfileSelected?.(profile, resolution);
+    return resolution;
   }
 
   setSecondThoughtEnabled(enabled: boolean): void {
@@ -395,11 +444,13 @@ export class ExecutionEngineController {
     const store = this.syncStore();
     const progression = modelRwkv7StateProgression({ nLayer: 24, nEmbd: 1024, headSize: 64 });
     const caps = vaultLocked ? { ...this.caps, binaryPath: null } : this.caps;
+    const runtimeTelemetry = this.opts.getRuntimeTelemetry?.() ?? null;
     return {
       vaultLocked,
       requestedProfile: res.requested,
       activeProfile: res.active,
       fallbackOccurred: res.fallbackOccurred,
+      fallbackCode: res.fallbackCode,
       fallbackReason: res.fallbackReason,
       profiles: EXECUTION_ENGINE_PROFILES,
       gates: res.gates,
@@ -407,6 +458,7 @@ export class ExecutionEngineController {
       launchPlan: resolveExecutionEngineLaunchPlan(res.active, this.caps),
       blockDiffusionGraduation: res.blockDiffusionGraduation,
       weightAudit: this.weightAudit,
+      ...(runtimeTelemetry ? { runtime: runtimeTelemetry } : {}),
       lumine: {
         aotWarmup: this.aotWarmup.snapshot(),
         actionVocabSize: 4_096,

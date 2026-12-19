@@ -139,8 +139,8 @@ export const SMART_TURN_NODES: readonly PanelNode[] = [
           ],
           [
             "span",
-            { id: "duplex-talker-backend-badge", class: "mcp-badge mcp-badge-on" },
-            ["Talker: Apache-2.0 Streaming PCM Cascade"],
+            { id: "duplex-talker-backend-badge", class: "mcp-badge mcp-badge-off" },
+            ["Talker: Detecting voice backend…"],
           ],
           [
             "span",
@@ -158,6 +158,50 @@ export const SMART_TURN_NODES: readonly PanelNode[] = [
         "div",
         { class: "mcp-card" },
         [
+          [
+            "label",
+            { class: "row switch", for: "duplex-enabled-toggle" },
+            [
+              [
+                "input",
+                {
+                  id: "duplex-enabled-toggle",
+                  type: "checkbox",
+                  checked: "",
+                },
+              ],
+              ["span", { class: "what" }, ["Enable Full-Duplex Thinker-Talker streaming"]],
+              [
+                "span",
+                { class: "why" },
+                [
+                  "Streams policy-cleared speech clauses through Astra's real TTS backend (Kokoro ONNX, OS Voice, or probed /v1/audio/speech) with zero synthetic tone fallbacks.",
+                ],
+              ],
+            ],
+          ],
+          [
+            "label",
+            { class: "row switch", for: "duplex-bargein-toggle" },
+            [
+              [
+                "input",
+                {
+                  id: "duplex-bargein-toggle",
+                  type: "checkbox",
+                  checked: "",
+                },
+              ],
+              ["span", { class: "what" }, ["Instant barge-in & <|turn_eos|> speaker stop (< 40 ms)"]],
+              [
+                "span",
+                { class: "why" },
+                [
+                  "Halts Speaker playback and drains queued PCM audio buffers immediately on user interruption or Realtime-Venus <|turn_eos|>.",
+                ],
+              ],
+            ],
+          ],
           [
             "label",
             { class: "row", for: "duplex-endpoint-input" },

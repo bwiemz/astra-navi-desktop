@@ -4,6 +4,12 @@ import { existsSync } from "node:fs";
 import { lstat } from "node:fs/promises";
 import { totalmem } from "node:os";
 import { basename, dirname, resolve } from "node:path";
+import { performance } from "node:perf_hooks";
+import {
+  DEFAULT_EXECUTION_ENGINE_PROFILE,
+  isExecutionEngineProfileId,
+  type ExecutionEngineProfileId,
+} from "./executionEngineProfile.ts";
 import {
   HostRamKvTierManager,
   resolveVramTierBudget,
@@ -343,6 +349,18 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
   private slot0FlushGuard: Slot0ThinkingFlushGuard;
   private specAcceptanceTracker = new SpeculativeAcceptanceTracker({ specType: "none" });
   private runningActiveSpecType = "none";
+  private runningRequestedExecutionEngineProfile: ExecutionEngineProfileId =
+    DEFAULT_EXECUTION_ENGINE_PROFILE;
+  private runningActiveExecutionEngineProfile: ExecutionEngineProfileId =
+    DEFAULT_EXECUTION_ENGINE_PROFILE;
+  private runningExecutionEngineFallbackOccurred = false;
+  private runningExecutionEngineFallbackCode: string | null = null;
+  private runningExecutionEngineFallbackReason: string | null = null;
+  private runningExecutionEngineLaunchArgOverrides: string[] = [];
+  private runningAotWarmupExecuted = false;
+  private runningAotWarmupMs: number | null = null;
+  private runningAotWarmupError: string | null = null;
+  private executionEngineProfileOverride: ExecutionEngineProfileId | null = null;
   private runningBaseKey: string | null = null;
   private specAutoDisabledBaseKey: string | null = null;
   private lastError: string | null = null;
@@ -449,9 +467,21 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
     this.clearDeferredYieldTimer();
   }
 
+  /** Dynamically updates the active execution-engine profile (triggers clean relaunch on next turn if changed). */
+  setExecutionEngineProfile(profile: ExecutionEngineProfileId | null): void {
+    this.executionEngineProfileOverride =
+      profile && isExecutionEngineProfileId(profile) ? profile : null;
+  }
+
   private currentConfig(): ManagedLlamaServerConfig {
     const raw = typeof this.opts.config === "function" ? this.opts.config() : this.opts.config;
-    return { ...DEFAULT_MANAGED_LLAMA_SERVER_CONFIG, ...raw };
+    return {
+      ...DEFAULT_MANAGED_LLAMA_SERVER_CONFIG,
+      ...raw,
+      ...(this.executionEngineProfileOverride
+        ? { executionEngineProfile: this.executionEngineProfileOverride }
+        : {}),
+    };
   }
 
   /** Returns true when Hands-Off or privacy lock is active across config, hooks, or per-call override. */
@@ -511,6 +541,26 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       hiddenStateProbeEnabled: this.runningHiddenStateProbeEnabled,
       rpcEndpoints: [...this.runningRpcEndpoints],
       activeTurns: this.activeTurns,
+      requestedExecutionEngineProfile:
+        this.conn?.requestedExecutionEngineProfile ??
+        (isExecutionEngineProfileId(cfg.executionEngineProfile)
+          ? cfg.executionEngineProfile
+          : this.runningRequestedExecutionEngineProfile),
+      activeExecutionEngineProfile:
+        this.conn?.activeExecutionEngineProfile ?? this.runningActiveExecutionEngineProfile,
+      executionEngineFallbackOccurred:
+        this.conn?.executionEngineFallbackOccurred ?? this.runningExecutionEngineFallbackOccurred,
+      executionEngineFallbackCode:
+        this.conn?.executionEngineFallbackCode ?? this.runningExecutionEngineFallbackCode,
+      executionEngineFallbackReason:
+        this.conn?.executionEngineFallbackReason ?? this.runningExecutionEngineFallbackReason,
+      executionEngineLaunchArgOverrides: [
+        ...(this.conn?.executionEngineLaunchArgOverrides ??
+          this.runningExecutionEngineLaunchArgOverrides),
+      ],
+      aotWarmupExecuted: this.conn?.aotWarmupExecuted ?? this.runningAotWarmupExecuted,
+      aotWarmupMs: this.conn?.aotWarmupMs ?? this.runningAotWarmupMs,
+      aotWarmupError: this.conn?.aotWarmupError ?? this.runningAotWarmupError,
       lastError: this.lastError,
     };
   }
@@ -853,6 +903,9 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
               .slice(0, 16)
           : null,
       slotCacheDir: cfg.slotCacheDir ?? this.opts.slotCacheDir ?? null,
+      executionEngineProfile: isExecutionEngineProfileId(cfg.executionEngineProfile)
+        ? cfg.executionEngineProfile
+        : DEFAULT_EXECUTION_ENGINE_PROFILE,
     });
     const specDisabledForConfig =
       this.specAutoDisabledBaseKey === baseDesiredKey ||
@@ -1030,6 +1083,15 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       this.runningExpectedAttentionActive = built.expectedAttentionActive;
       this.runningEagle3Enabled = built.eagle3Enabled;
       this.runningActiveSpecType = built.activeSpecType;
+      this.runningRequestedExecutionEngineProfile = built.requestedExecutionEngineProfile;
+      this.runningActiveExecutionEngineProfile = built.activeExecutionEngineProfile;
+      this.runningExecutionEngineFallbackOccurred = built.executionEngineFallbackOccurred;
+      this.runningExecutionEngineFallbackCode = built.executionEngineFallbackCode;
+      this.runningExecutionEngineFallbackReason = built.executionEngineFallbackReason;
+      this.runningExecutionEngineLaunchArgOverrides = [...built.executionEngineLaunchArgOverrides];
+      this.runningAotWarmupExecuted = false;
+      this.runningAotWarmupMs = null;
+      this.runningAotWarmupError = null;
       this.specAcceptanceTracker = new SpeculativeAcceptanceTracker({
         specType: built.activeSpecType,
         ...(cfg.specMinAcceptanceRate !== undefined
@@ -1076,6 +1138,12 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
           throw new Error("Managed llama-server disposed during startup.");
         }
         const modelId = cfg.modelId?.trim() || modelPath;
+        if (
+          built.activeExecutionEngineProfile === "lumine2-streaming" &&
+          !this.isEffectiveHandsOff()
+        ) {
+          await this.runAotWarmupRequest(baseUrl, apiKey, modelId, signal);
+        }
         const conn: RunningConnection = {
           baseUrl,
           port,
@@ -1098,6 +1166,15 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
           staticBasePrefixCacheActive: built.staticBasePrefixCacheActive,
           staticBasePrefixFileName: built.staticBasePrefixFileName,
           staticSlotCacheDir: built.staticBasePrefixCacheActive ? staticSlotCacheDir : null,
+          requestedExecutionEngineProfile: built.requestedExecutionEngineProfile,
+          activeExecutionEngineProfile: built.activeExecutionEngineProfile,
+          executionEngineFallbackOccurred: built.executionEngineFallbackOccurred,
+          executionEngineFallbackCode: built.executionEngineFallbackCode,
+          executionEngineFallbackReason: built.executionEngineFallbackReason,
+          executionEngineLaunchArgOverrides: [...built.executionEngineLaunchArgOverrides],
+          aotWarmupExecuted: this.runningAotWarmupExecuted,
+          aotWarmupMs: this.runningAotWarmupMs,
+          aotWarmupError: this.runningAotWarmupError,
         };
         this.conn = conn;
         this.runningBaseKey = baseDesiredKey;
@@ -1231,6 +1308,57 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       await new Promise((resolveTick) => setTimeout(resolveTick, 100));
     }
     throw new Error("Timed out waiting for managed loopback llama-server /health.");
+  }
+
+  /**
+   * Executes a real 1-token AOT kernel & prefix warmup request right after `llama-server`
+   * becomes healthy under the `lumine2-streaming` execution engine profile.
+   */
+  private async runAotWarmupRequest(
+    baseUrl: string,
+    apiKey: string,
+    modelId: string,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const startedPerf = performance.now();
+    try {
+      const timeoutSig = AbortSignal.timeout(15_000);
+      const reqSignal = signal ? AbortSignal.any([signal, timeoutSig]) : timeoutSig;
+      const res = await this.fetchImpl(`${baseUrl}/v1/chat/completions`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify({
+          model: modelId,
+          messages: [{ role: "user", content: "." }],
+          max_tokens: 1,
+          temperature: 0,
+          stream: false,
+          cache_prompt: true,
+          slot_id: 0,
+          chat_template_kwargs: { enable_thinking: false },
+        }),
+        signal: reqSignal,
+      });
+      await res.text().catch(() => "");
+      this.runningAotWarmupMs = Number((performance.now() - startedPerf).toFixed(2));
+      if (res.ok) {
+        this.runningAotWarmupExecuted = true;
+        this.runningAotWarmupError = null;
+      } else {
+        this.runningAotWarmupExecuted = false;
+        this.runningAotWarmupError = `AOT warmup HTTP ${res.status}`;
+      }
+    } catch (err) {
+      this.runningAotWarmupExecuted = false;
+      this.runningAotWarmupMs = Number((performance.now() - startedPerf).toFixed(2));
+      this.runningAotWarmupError = redactToken(
+        err instanceof Error ? err.message : String(err),
+        apiKey,
+      );
+    }
   }
 
   /** A streamed chat step's limit (see `llamaStreamDeadline.ts`). */

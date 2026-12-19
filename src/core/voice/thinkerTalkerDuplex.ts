@@ -58,6 +58,7 @@ import {
   type ReadOnlyProsodyHint,
   type TalkerPcmChunkEvent,
   type TalkerStreamResult,
+  type TalkerUnavailableReason,
 } from "./speechEndpointClient.ts";
 
 export {
@@ -156,6 +157,8 @@ export interface DuplexTurnExecutionInput {
 export interface DuplexTurnExecutionResult {
   readonly turnId: string;
   readonly ok: boolean;
+  readonly audible: boolean;
+  readonly unavailableReason: TalkerUnavailableReason | null;
   readonly aborted: boolean;
   readonly turnEosCutOff: boolean;
   readonly activeTalkerBackend: DuplexTalkerBackendKind;
@@ -164,6 +167,7 @@ export interface DuplexTurnExecutionResult {
   readonly totalSamples: number;
   readonly totalBytes: number;
   readonly chunkCount: number;
+  readonly pcmChunksEmitted: number;
   readonly strippedControlArtifacts: number;
   readonly spokenText: string;
   readonly prosody: ReadOnlyProsodyHint;
@@ -200,12 +204,16 @@ export interface NoisyRoomEvaluationSample {
 
 export interface ThinkerTalkerDuplexOptions {
   readonly enabled?: boolean;
+  readonly bargeIn?: boolean;
   readonly speechEndpointUrl?: string;
   readonly hibikiMimiByoOptIn?: boolean;
   readonly noisyRoomAutoFallback?: boolean;
   readonly preferredTalkerMode?: DuplexPreferredTalkerMode;
   readonly nativeAudioInputAvailable?: boolean;
   readonly voiceBackend?: VoiceBackend | null;
+  readonly getVoiceBackend?: () => VoiceBackend | null;
+  readonly onStopSpeaker?: (reason: string) => void;
+  readonly onPcmPlayback?: (chunk: TalkerPcmChunkEvent) => void;
   readonly sampleRate?: number;
   readonly shmemControlPlane?: ShmemControlPlane | null;
   readonly getShmemControlPlane?: () => ShmemControlPlane | null;
@@ -226,12 +234,15 @@ function pushBounded(arr: number[], value: number): void {
  */
 export class ThinkerTalkerDuplexCoordinator {
   private enabled: boolean;
+  private bargeInEnabled: boolean;
   private speechEndpointUrl: string;
   private hibikiMimiByoOptIn: boolean;
   private noisyRoomAutoFallback: boolean;
   private preferredTalkerMode: DuplexPreferredTalkerMode;
   private nativeAudioInputAvailable: boolean;
   private readonly talkerFallback: Apache20StreamingPcmTalker;
+  private readonly onStopSpeakerFn: ((reason: string) => void) | null;
+  private readonly onPcmPlaybackFn: ((chunk: TalkerPcmChunkEvent) => void) | null;
   private readonly getShmemControlPlaneFn: () => ShmemControlPlane | null;
   private readonly shadowIfc: ShadowIfcTracker;
   private readonly sequenceGuard: ToolSequenceGuard;
@@ -274,6 +285,7 @@ export class ThinkerTalkerDuplexCoordinator {
 
   constructor(options: ThinkerTalkerDuplexOptions = {}) {
     this.enabled = options.enabled ?? true;
+    this.bargeInEnabled = options.bargeIn !== false;
     const rawEndpoint = (options.speechEndpointUrl ?? "").trim();
     const initialValidated = rawEndpoint ? validateSpeechEndpointUrl(rawEndpoint) : null;
     this.speechEndpointUrl = initialValidated?.ok ? initialValidated.normalizedBaseUrl : "";
@@ -283,13 +295,26 @@ export class ThinkerTalkerDuplexCoordinator {
     this.nativeAudioInputAvailable = options.nativeAudioInputAvailable === true;
     this.talkerFallback = new Apache20StreamingPcmTalker({
       voiceBackend: options.voiceBackend ?? null,
+      getVoiceBackend: options.getVoiceBackend,
       sampleRate: options.sampleRate ?? DEFAULT_TALKER_SAMPLE_RATE,
     });
+    this.onStopSpeakerFn = options.onStopSpeaker ?? null;
+    this.onPcmPlaybackFn = options.onPcmPlayback ?? null;
     const fixedPlane = options.shmemControlPlane ?? null;
     this.getShmemControlPlaneFn = options.getShmemControlPlane ?? (() => fixedPlane);
     this.shadowIfc = options.shadowIfcTracker ?? new ShadowIfcTracker({ mode: "enforced" });
     this.sequenceGuard = options.sequenceGuard ?? new ToolSequenceGuard();
     this.nowMs = options.nowMs ?? (() => Date.now());
+  }
+
+  /** Hot-swaps the active real `VoiceBackend` (e.g. when the user changes voice backend in Settings). */
+  setVoiceBackend(backend: VoiceBackend | null): void {
+    this.talkerFallback.setVoiceBackend(backend);
+  }
+
+  /** Returns the currently active real `VoiceBackend` attached to the local Talker, if any. */
+  getVoiceBackend(): VoiceBackend | null {
+    return this.talkerFallback.getVoiceBackend();
   }
 
   private resolveShmem(): ShmemControlPlane | null {
@@ -520,10 +545,11 @@ export class ThinkerTalkerDuplexCoordinator {
     };
   }
 
-  /** Resolves the currently active Talker backend based on capability probe, opt-in, and config. */
+  /** Resolves the currently active Talker backend based on capability probe, opt-in, and real VoiceBackend availability. */
   resolveActiveTalkerBackend(): DuplexTalkerBackendKind {
+    const hasLocalVoice = this.talkerFallback.hasRealBackend();
     if (this.preferredTalkerMode === "apache2-pcm-cascade") {
-      return "apache2-streaming-pcm-cascade";
+      return hasLocalVoice ? "apache2-streaming-pcm-cascade" : "unavailable";
     }
     const probeOk =
       this.lastProbe !== null &&
@@ -531,7 +557,7 @@ export class ThinkerTalkerDuplexCoordinator {
       this.lastProbe.audioSpeechSupported &&
       this.speechEndpointUrl.trim().length > 0;
     if (!probeOk) {
-      return "apache2-streaming-pcm-cascade";
+      return hasLocalVoice ? "apache2-streaming-pcm-cascade" : "unavailable";
     }
     const hibikiPolicy = evaluateHibikiMimiByoPolicy({
       hibikiMimiByoOptIn: this.hibikiMimiByoOptIn,
@@ -542,6 +568,21 @@ export class ThinkerTalkerDuplexCoordinator {
       return "llama-server-audio-speech-hibiki-mimi";
     }
     return "llama-server-audio-speech";
+  }
+
+  /** Returns the honest human-readable active TTS engine name for Settings UI. */
+  resolveActiveTtsEngineName(): string {
+    const active = this.resolveActiveTalkerBackend();
+    if (active === "llama-server-audio-speech-hibiki-mimi") {
+      return "HTTP /v1/audio/speech (BYO Hibiki/Mimi)";
+    }
+    if (active === "llama-server-audio-speech") {
+      return "HTTP /v1/audio/speech";
+    }
+    if (active === "apache2-streaming-pcm-cascade") {
+      return this.talkerFallback.getActiveEngineName();
+    }
+    return "Unavailable — install a voice backend";
   }
 
   /** Resolves the active audio-input pipeline mode enforcing the noisy-room kill criterion. */
@@ -592,6 +633,9 @@ export class ThinkerTalkerDuplexCoordinator {
   configure(patch: DuplexVoiceConfigureRequest): DuplexVoiceStatusView {
     if (typeof patch.enabled === "boolean") {
       this.enabled = patch.enabled;
+    }
+    if (typeof patch.bargeIn === "boolean") {
+      this.bargeInEnabled = patch.bargeIn;
     }
     if (typeof patch.speechEndpointUrl === "string") {
       const nextUrl = patch.speechEndpointUrl.trim().slice(0, 240);
@@ -694,6 +738,11 @@ export class ThinkerTalkerDuplexCoordinator {
       this.activeTurnAbort = null;
     }
     const drainedFrames = this.talkerFallback.drainAudioBuffer();
+    try {
+      this.onStopSpeakerFn?.(reason);
+    } catch {
+      // Never allow a speaker callback fault to block barge-in abort.
+    }
     const elapsedMs = Number(Math.max(0.01, performance.now() - t0).toFixed(3));
     this.bargeInCount += 1;
     this.lastBargeInStopMs = elapsedMs;
@@ -961,6 +1010,7 @@ export class ThinkerTalkerDuplexCoordinator {
     let bargeInStopMs: number | null = null;
     const spokenSegments: string[] = [];
     let lastError: string | undefined;
+    let unavailableReason: TalkerUnavailableReason | null = null;
 
     const flushSegment = async (rawSegment: string): Promise<void> => {
       if (controller.signal.aborted || this.activeTurnId !== turnId) return;
@@ -979,6 +1029,7 @@ export class ThinkerTalkerDuplexCoordinator {
             firstAudibleAtMs = ev.emittedAtMs;
           }
           input.onPcmChunk?.(ev);
+          this.onPcmPlaybackFn?.(ev);
         };
 
         let res: TalkerStreamResult;
@@ -999,7 +1050,7 @@ export class ThinkerTalkerDuplexCoordinator {
             fetchImpl: input.fetchImpl,
             onPcmChunk: handleChunk,
           });
-          // If live HTTP /v1/audio/speech fails mid-flight (non-abort), gracefully fall back to Apache-2.0 PCM cascade.
+          // If live HTTP /v1/audio/speech fails mid-flight (non-abort), gracefully fall back to real local VoiceBackend.
           if (!res.ok && !res.aborted && !controller.signal.aborted) {
             res = await this.talkerFallback.streamClause({
               turnId,
@@ -1029,6 +1080,7 @@ export class ThinkerTalkerDuplexCoordinator {
         if (res.firstAudibleAtMs !== null && firstAudibleAtMs === null) {
           firstAudibleAtMs = res.firstAudibleAtMs;
         }
+        if (res.unavailableReason && totalSamples === 0) unavailableReason = res.unavailableReason;
         if (res.error) lastError = res.error;
       }
 
@@ -1092,9 +1144,16 @@ export class ThinkerTalkerDuplexCoordinator {
       this.turnsCompleted += 1;
     }
 
+    const audible = totalSamples > 0 && firstAudibleAtMs !== null;
+    const effectiveUnavailableReason: TalkerUnavailableReason | null = audible
+      ? null
+      : unavailableReason ?? (aborted ? "ABORTED" : activeBackend === "unavailable" ? "NO_REAL_TTS_BACKEND" : null);
+
     return {
       turnId,
       ok: (!aborted || turnEosCutOff) && totalSamples > 0,
+      audible,
+      unavailableReason: effectiveUnavailableReason,
       aborted,
       turnEosCutOff,
       activeTalkerBackend: activeBackend,
@@ -1103,6 +1162,7 @@ export class ThinkerTalkerDuplexCoordinator {
       totalSamples,
       totalBytes,
       chunkCount,
+      pcmChunksEmitted: chunkCount,
       strippedControlArtifacts: strippedArtifacts,
       spokenText: spokenSegments.join(" ").trim(),
       prosody: currentProsody,
@@ -1115,9 +1175,15 @@ export class ThinkerTalkerDuplexCoordinator {
     const plane = this.resolveShmem();
     const snap = plane?.snapshot() ?? null;
     const safetyFlags = snap ? snap.safetyFlags : 0;
+    const activeBackend = this.resolveActiveTalkerBackend();
+    const realTtsBackendAvailable = activeBackend !== "unavailable";
     return {
       enabled: this.enabled,
-      activeTalkerBackend: this.resolveActiveTalkerBackend(),
+      bargeInEnabled: this.bargeInEnabled,
+      activeTalkerBackend: activeBackend,
+      activeTtsEngineName: this.resolveActiveTtsEngineName(),
+      realTtsBackendAvailable,
+      unavailableReason: realTtsBackendAvailable ? null : "NO_REAL_TTS_BACKEND",
       preferredTalkerMode: this.preferredTalkerMode,
       inputPipelineMode: this.resolveInputPipelineMode(),
       speechEndpointUrl: this.speechEndpointUrl,

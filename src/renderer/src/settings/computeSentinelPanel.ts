@@ -425,13 +425,25 @@ export function mountExecutionEngineSection(api: ExecutionEngineBridge): { refre
     }
     if (lumineLine) {
       const a = v.lumine.aotWarmup;
+      const rt = v.runtime;
       const validity = v.lumine.lastShortlistValidity;
-      lumineLine.textContent = `Lumine 2: AOT warmup ${a.warmed ? `done (${a.lastWarmupMs ?? 0} ms)` : "idle"} · ${v.lumine.actionVocabSize} action vocab · shortlist GBNF validity ${validity === null ? "not measured" : `${(validity * 100).toFixed(1)}%`} · launch ${v.launchPlan.args.join(" ") || "(defaults)"}.`;
+      const warmedText = rt?.aotWarmupExecuted
+        ? `done (${rt.aotWarmupMs ?? 0} ms)`
+        : a.warmed
+          ? `done (${a.lastWarmupMs ?? 0} ms)`
+          : "idle";
+      const overridesText =
+        rt && rt.launchArgOverrides.length > 0
+          ? rt.launchArgOverrides.join(" ")
+          : v.launchPlan.args.join(" ") || "(defaults)";
+      const rtLabel = rt ? ` · runtime ${PROFILE_LABELS[rt.activeRuntimeProfile] ?? rt.activeRuntimeProfile}` : "";
+      lumineLine.textContent = `Lumine 2: AOT warmup ${warmedText} · ${v.lumine.actionVocabSize} action vocab · shortlist GBNF validity ${validity === null ? "not measured" : `${(validity * 100).toFixed(1)}%`} · launch ${overridesText}${rtLabel}.`;
     }
     const st = v.secondThought;
     if (stToggle) stToggle.checked = st.enabled;
     if (stLine && !note) {
-      stLine.textContent = `Second Thought ${st.enabled ? "on" : "off"} · ${st.hits} hits / ${st.misses} misses · ${st.blockedSideEffects} writes refused · ${st.committedSideEffects} committed side effects.`;
+      const hits = v.runtime ? Math.max(st.hits, v.runtime.secondThoughtHits) : st.hits;
+      stLine.textContent = `Second Thought ${st.enabled ? "on" : "off"} · ${hits} hits / ${st.misses} misses · ${st.blockedSideEffects} writes refused · ${st.committedSideEffects} committed side effects.`;
     }
     const r = v.rwkv.snapshots;
     if (rwkvLine) {
