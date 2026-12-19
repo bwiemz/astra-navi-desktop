@@ -4,6 +4,8 @@ import type { AttachedDaemonClient } from "../daemon/attachedClient.ts";
 import type { HardwareAuthConciergeController } from "../daemon/handlers/hardwareAuthConciergeHandlers.ts";
 import {
   HARDWARE_AUTH_SDJWT_IPC_CHANNELS,
+  type HardwareAuthBeginAssertionRequest,
+  type HardwareAuthBeginRegistrationRequest,
   type HardwareAuthEnrollRequest,
   type HardwareAuthSdJwtActionResult,
   type HardwareAuthSdJwtSnapshotView,
@@ -42,6 +44,8 @@ export interface HardwareAuthConciergeIpcController {
   registerIpc(): void;
   getSnapshot(): Promise<HardwareAuthSdJwtSnapshotView>;
   probeHardware(): Promise<HardwareAuthSdJwtActionResult>;
+  beginRegistration(raw?: unknown): Promise<HardwareAuthSdJwtActionResult>;
+  beginAssertion(raw?: unknown): Promise<HardwareAuthSdJwtActionResult>;
   enrollAuthenticator(raw?: unknown): Promise<HardwareAuthSdJwtActionResult>;
   revokeAuthenticator(rawId: unknown): Promise<HardwareAuthSdJwtActionResult>;
   setHardwareLock(rawRequired: unknown): Promise<HardwareAuthSdJwtActionResult>;
@@ -85,6 +89,7 @@ function fallbackSnapshot(config: ConfigStore, locked: boolean): HardwareAuthSdJ
       capabilities: [],
       summary: "daemon unavailable",
     },
+    hardwareEnrollmentAvailable: false,
     rpId: "astra-navi.local",
     origin: "https://astra-navi.local",
     hardwareLockRequired: false,
@@ -162,6 +167,36 @@ export function createHardwareAuthConciergeIpc(
       return deps.isLocked?.() === true
         ? { ...res, snapshot: redactSnapshotForLock(res.snapshot) }
         : res;
+    }
+    return unavailable();
+  };
+
+  const beginRegistration = async (raw?: unknown): Promise<HardwareAuthSdJwtActionResult> => {
+    assertDataUnlocked("starting WebAuthn L3 hardware registration");
+    const req = asObject(raw) as HardwareAuthBeginRegistrationRequest;
+    const ctrl = deps.hardwareAuthConcierge?.();
+    if (ctrl) return ctrl.beginRegistration(req);
+    const attached = deps.attachedClient?.();
+    if (attached) {
+      return attached.call<HardwareAuthSdJwtActionResult>(
+        "hardwareAuthSdJwt.beginRegistration",
+        req as Record<string, unknown>,
+      );
+    }
+    return unavailable();
+  };
+
+  const beginAssertion = async (raw?: unknown): Promise<HardwareAuthSdJwtActionResult> => {
+    assertDataUnlocked("starting WebAuthn L3 hardware assertion");
+    const req = asObject(raw) as HardwareAuthBeginAssertionRequest;
+    const ctrl = deps.hardwareAuthConcierge?.();
+    if (ctrl) return ctrl.beginAssertion(req);
+    const attached = deps.attachedClient?.();
+    if (attached) {
+      return attached.call<HardwareAuthSdJwtActionResult>(
+        "hardwareAuthSdJwt.beginAssertion",
+        req as Record<string, unknown>,
+      );
     }
     return unavailable();
   };
@@ -322,6 +357,14 @@ export function createHardwareAuthConciergeIpc(
       assertWorkbenchWindow(event);
       return probeHardware();
     });
+    ipcMain.handle(HARDWARE_AUTH_SDJWT_IPC_CHANNELS.beginRegistration, (event, raw?: unknown) => {
+      assertWorkbenchWindow(event);
+      return beginRegistration(raw);
+    });
+    ipcMain.handle(HARDWARE_AUTH_SDJWT_IPC_CHANNELS.beginAssertion, (event, raw?: unknown) => {
+      assertWorkbenchWindow(event);
+      return beginAssertion(raw);
+    });
     ipcMain.handle(HARDWARE_AUTH_SDJWT_IPC_CHANNELS.enrollAuthenticator, (event, raw?: unknown) => {
       assertWorkbenchWindow(event);
       return enrollAuthenticator(raw);
@@ -368,6 +411,8 @@ export function createHardwareAuthConciergeIpc(
     registerIpc,
     getSnapshot,
     probeHardware,
+    beginRegistration,
+    beginAssertion,
     enrollAuthenticator,
     revokeAuthenticator,
     setHardwareLock,

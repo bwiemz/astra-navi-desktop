@@ -361,34 +361,64 @@ describe("Phase v8.1 Track 2 Dual-Mode E2E: Settings Spatial Memory & XR Ambient
         expect(gameBlocked.code).toBe("SPATIAL_GAME_MODE_PAUSED");
         await requireRpc("spatialMemory.configure")({ simulateGameMode: false }, noEvents);
 
-        // 4. XR Ambient Gaze+Pinch safe confirm (< 300 ms) + pcOnly refusal
-        const safeGesture = (await requireRpc("xrAmbientGestures.test")(
-          {
+        // 4. Real XR Ambient Gesture threshold config + live XrAmbientGestureBus evaluation (< 300 ms & pcOnly refusal)
+        await requireRpc("spatialMemory.configure")(
+          { xrAmbientMinDwellMs: 300, xrAmbientMinConfidence: 0.85 },
+          noEvents,
+        );
+        const gestStatus = (await requireRpc("xrAmbientGestures.status")({}, noEvents)) as {
+          xrAmbientGestures: { minDwellMs: number; minConfidence: number };
+        };
+        expect(gestStatus.xrAmbientGestures.minDwellMs).toBe(300);
+        expect(gestStatus.xrAmbientGestures.minConfidence).toBe(0.85);
+
+        const gestureBus = daemon.getSpatialMemory().getAmbientGestureBus();
+        const safeGesture = gestureBus.processGesture({
+          deviceId: "xr_headset_e2e",
+          isOwner: true,
+          event: {
             modality: "hand_pinch",
+            cardId: "card_safe_1",
             requestedAction: "confirm_safe",
-            dwellMs: 280,
+            dwellMs: 320,
             confidence: 0.94,
+            sequence: 1,
+            clientTimestampMs: Date.now(),
+            gazeTargetCardId: "card_safe_1",
+          },
+          targetCard: {
+            cardId: "card_safe_1",
+            kind: "queued_action",
+            title: "Snooze reminder",
             command: "calendar_snooze_5m",
             pcOnly: false,
           },
-          noEvents,
-        )) as { accepted: boolean; within300MsSla: boolean; latencyMs: number };
-        expect(safeGesture.accepted).toBe(true);
-        expect(safeGesture.within300MsSla).toBe(true);
+        });
+        expect(safeGesture.ok).toBe(true);
         expect(safeGesture.latencyMs).toBeLessThan(300);
 
-        const pcOnlyGesture = (await requireRpc("xrAmbientGestures.test")(
-          {
+        const pcOnlyGesture = gestureBus.processGesture({
+          deviceId: "xr_headset_e2e",
+          isOwner: true,
+          event: {
             modality: "hand_pinch",
+            cardId: "card_pc_1",
             requestedAction: "confirm_safe",
-            dwellMs: 290,
+            dwellMs: 320,
             confidence: 0.96,
+            sequence: 2,
+            clientTimestampMs: Date.now(),
+            gazeTargetCardId: "card_pc_1",
+          },
+          targetCard: {
+            cardId: "card_pc_1",
+            kind: "approval_card",
+            title: "Run destructive shell",
             command: "shell: rm -rf /tmp/prod",
             pcOnly: true,
           },
-          noEvents,
-        )) as { blocked: boolean; code: string };
-        expect(pcOnlyGesture.blocked).toBe(true);
+        });
+        expect(pcOnlyGesture.ok).toBe(false);
         expect(pcOnlyGesture.code).toBe("PC_ONLY_ACTION_REJECTED");
 
         // 5. 7-Surface Wipe All -> 0 residual rows + verified receipt
@@ -486,7 +516,19 @@ describe("Phase v8.1 Track 2 Dual-Mode E2E: Settings Spatial Memory & XR Ambient
         );
         expect(gamePauseBadge).toContain("Game-Mode Hard Pause");
 
-        // 2. Toggle Spatial 3D Object Memory ON & store a 3D canary object via real UI controls
+        // Confirm zero fake demo buttons exist in Desktop Settings!
+        const fakeButtonsPresent = await settingsCdp.eval<string[]>(`
+          ['xr-gesture-test-safe-btn', 'xr-gesture-test-pconly-btn', 'xr-hud-test-pconly-btn', 'spatial-add-object-btn']
+            .filter((id) => Boolean(document.getElementById(id)))
+        `);
+        expect(fakeButtonsPresent).toEqual([]);
+
+        const xrConnLine = await settingsCdp.eval<string>(
+          "document.getElementById('xr-connection-status-line')?.textContent || ''",
+        );
+        expect(xrConnLine).toContain("No XR headset connected — listening on Station continuity WebSocket");
+
+        // 2. Toggle Spatial 3D Object Memory ON & ingest a real 3D canary object via live perception API
         await settingsCdp.eval(`(() => {
           const toggle = document.getElementById('spatial-memory-enabled-toggle');
           toggle.checked = true;
@@ -496,10 +538,14 @@ describe("Phase v8.1 Track 2 Dual-Mode E2E: Settings Spatial Memory & XR Ambient
           "(document.getElementById('spatial-memory-summary-line')?.textContent || '').includes('ON (opt-in)')",
         );
 
-        await settingsCdp.eval(`(() => {
-          document.getElementById('spatial-label-input').value = ${JSON.stringify(E2E_CANARY_LABEL)};
-          document.getElementById('spatial-zone-input').value = ${JSON.stringify(E2E_CANARY_ZONE)};
-          document.getElementById('spatial-add-object-btn').click();
+        await settingsCdp.eval(`(async () => {
+          await window.aichanSettings.vrmXrContinuity.upsertSpatialObject({
+            objectLabel: ${JSON.stringify(E2E_CANARY_LABEL)},
+            roomZone: ${JSON.stringify(E2E_CANARY_ZONE)},
+            bbox: { minX: 0.15, minY: 0.72, minZ: -0.45, maxX: 0.25, maxY: 0.84, maxZ: -0.35 },
+            confidence: 0.94,
+          });
+          document.getElementById('xr-hud-refresh-btn').click();
         })()`);
         await settingsCdp.waitFor<boolean>(
           `(document.getElementById('spatial-objects-list')?.textContent || '').includes(${JSON.stringify(E2E_CANARY_LABEL)})`,
@@ -511,25 +557,29 @@ describe("Phase v8.1 Track 2 Dual-Mode E2E: Settings Spatial Memory & XR Ambient
           findCanaries(dataDir, textNeedles([E2E_CANARY_LABEL, E2E_CANARY_ZONE])),
         ).toEqual([]);
 
-        // 3. Test Silent Gaze+Pinch Safe Confirm (< 300 ms SLA) via real UI click
-        await settingsCdp.eval("document.getElementById('xr-gesture-test-safe-btn').click()");
+        // 3. Configure real XR ambient gesture thresholds (`minDwellMs` >= 250 & `minConfidence` 0.50-0.99) via UI inputs
+        await settingsCdp.eval(`(() => {
+          const dwell = document.getElementById('xr-ambient-min-dwell-input');
+          dwell.value = '340';
+          dwell.dispatchEvent(new Event('change', { bubbles: true }));
+        })()`);
         await settingsCdp.waitFor<boolean>(
-          "(document.getElementById('spatial-xr-feedback')?.textContent || '').includes('Silent Gaze+Pinch PASS')",
+          "(document.getElementById('xr-ambient-last-gesture-line')?.textContent || '').includes('dwell >= 340 ms')",
         );
+
+        await settingsCdp.eval(`(() => {
+          const conf = document.getElementById('xr-ambient-min-confidence-input');
+          conf.value = '0.88';
+          conf.dispatchEvent(new Event('change', { bubbles: true }));
+        })()`);
+        await settingsCdp.waitFor<boolean>(
+          "(document.getElementById('xr-ambient-last-gesture-line')?.textContent || '').includes('conf >= 0.88')",
+        );
+
         const latencyBadge = await settingsCdp.eval<string>(
           "document.getElementById('xr-ambient-latency-badge')?.textContent || ''",
         );
         expect(latencyBadge).toContain("< 300 ms SLA");
-
-        // 4. Verify Gaze+Pinch pcOnly Refusal via real UI click
-        await settingsCdp.eval("document.getElementById('xr-gesture-test-pconly-btn').click()");
-        await settingsCdp.waitFor<boolean>(
-          "(document.getElementById('spatial-xr-feedback')?.textContent || '').includes('Gaze+Pinch pcOnly Refusal PASS (PC_ONLY_ACTION_REJECTED)')",
-        );
-        const pcOnlyBadge = await settingsCdp.eval<string>(
-          "document.getElementById('xr-ambient-pconly-blocks')?.textContent || ''",
-        );
-        expect(pcOnlyBadge).toMatch(/pcOnly Blocked: [1-9]\d*/);
 
         // 5. Wipe All via 7-Surface Erasure UI button -> residual=0 & verified=true
         await settingsCdp.eval("document.getElementById('spatial-wipe-all-btn').click()");

@@ -16,7 +16,6 @@ import {
   HARDWARE_PRESENCE_AUTH_SEALED_FILE,
   HardwarePresenceAuthManager,
   probeHardwarePresenceCapabilities,
-  VirtualCtap2Authenticator,
 } from "../src/core/hardwarePresenceAuth.ts";
 import { isPatternStateFile, keptAcrossRestore } from "../src/core/profileBackup.ts";
 import {
@@ -31,6 +30,7 @@ import {
 } from "../src/core/sdJwtConcierge.ts";
 import { createHardwareAuthConciergeHandlers } from "../src/daemon/handlers/hardwareAuthConciergeHandlers.ts";
 import { testLimit } from "./helpers/testLimit.ts";
+import { VirtualCtap2Authenticator } from "./helpers/virtualCtap2TestHelper.ts";
 import { SEALED_NAME } from "./helpers/zpDataDir.ts";
 
 /**

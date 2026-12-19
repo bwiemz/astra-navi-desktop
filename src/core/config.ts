@@ -1258,6 +1258,8 @@ export const ConfigSchema = z.object({
       byoGestureBeat2Ack: z.boolean().default(false),
       xrHudEnabled: z.boolean().default(true),
       xrAmbientGesturesEnabled: z.boolean().default(true),
+      xrAmbientMinDwellMs: z.number().int().min(250).max(5_000).default(250),
+      xrAmbientMinConfidence: z.number().min(0.5).max(0.99).default(0.75),
       spatialObjectMemoryEnabled: z.boolean().default(false),
       audio2faceEndpoint: z
         .string()

@@ -37,7 +37,7 @@ export function mountVrmXrContinuityPanel(
   ) as HTMLInputElement | null;
   const pcOnlyGuardBadge = doc.getElementById("xr-pconly-guard-badge");
   const endpointsSummary = doc.getElementById("xr-endpoints-summary");
-  const testPcOnlyBtn = doc.getElementById("xr-hud-test-pconly-btn") as HTMLButtonElement | null;
+  const xrConnectionStatusLine = doc.getElementById("xr-connection-status-line");
   const actionFeedback = doc.getElementById("xr-hud-action-feedback");
 
   // Phase v8.1 Track 2 controls: Spatial Memory & XR Ambient Gestures
@@ -47,9 +47,7 @@ export function mountVrmXrContinuityPanel(
     "spatial-memory-enabled-toggle",
   ) as HTMLInputElement | null;
   const spatialSummaryLine = doc.getElementById("spatial-memory-summary-line");
-  const spatialLabelInput = doc.getElementById("spatial-label-input") as HTMLInputElement | null;
   const spatialZoneInput = doc.getElementById("spatial-zone-input") as HTMLInputElement | null;
-  const spatialAddBtn = doc.getElementById("spatial-add-object-btn") as HTMLButtonElement | null;
   const spatialEraseZoneBtn = doc.getElementById(
     "spatial-erase-zone-btn",
   ) as HTMLButtonElement | null;
@@ -58,14 +56,15 @@ export function mountVrmXrContinuityPanel(
   const xrAmbientGesturesToggle = doc.getElementById(
     "xr-ambient-gestures-toggle",
   ) as HTMLInputElement | null;
+  const xrAmbientMinDwellInput = doc.getElementById(
+    "xr-ambient-min-dwell-input",
+  ) as HTMLInputElement | null;
+  const xrAmbientMinConfidenceInput = doc.getElementById(
+    "xr-ambient-min-confidence-input",
+  ) as HTMLInputElement | null;
   const xrAmbientLatencyBadge = doc.getElementById("xr-ambient-latency-badge");
   const xrAmbientPcOnlyBlocks = doc.getElementById("xr-ambient-pconly-blocks");
-  const xrGestureSafeBtn = doc.getElementById(
-    "xr-gesture-test-safe-btn",
-  ) as HTMLButtonElement | null;
-  const xrGesturePcOnlyBtn = doc.getElementById(
-    "xr-gesture-test-pconly-btn",
-  ) as HTMLButtonElement | null;
+  const xrAmbientLastGestureLine = doc.getElementById("xr-ambient-last-gesture-line");
   const spatialXrFeedback = doc.getElementById("spatial-xr-feedback");
 
   const renderSpatialObjects = (
@@ -140,6 +139,12 @@ export function mountVrmXrContinuityPanel(
     if (xrAmbientGesturesToggle && gest) {
       xrAmbientGesturesToggle.checked = gest.enabled;
     }
+    if (xrAmbientMinDwellInput && gest) {
+      xrAmbientMinDwellInput.value = String(gest.minDwellMs);
+    }
+    if (xrAmbientMinConfidenceInput && gest) {
+      xrAmbientMinConfidenceInput.value = gest.minConfidence.toFixed(2);
+    }
     if (gameModeBadge) {
       if (vrm.gameModeActive) {
         gameModeBadge.className = "mcp-badge mcp-badge-off";
@@ -196,6 +201,13 @@ export function mountVrmXrContinuityPanel(
       spatialSummaryLine.textContent =
         `${stateLabel} · ${sp.objectCount} objects · zones: ${zoneSummary} · ${sp.sealedFile}`;
     }
+    if (xrConnectionStatusLine) {
+      const xrEp = xr.endpoints.find((ep) => ep.endpoint === "xr_hud");
+      const xrConnected = Boolean(xrEp && (xrEp.fresh || xrEp.active));
+      xrConnectionStatusLine.textContent = xrConnected
+        ? `XR headset connected (active endpoint: ${xr.activeEndpoint} · ${xr.connectedWsClients} Station WS client(s))`
+        : "No XR headset connected — listening on Station continuity WebSocket";
+    }
     if (xrAmbientLatencyBadge && gest) {
       xrAmbientLatencyBadge.className = gest.within300MsSla
         ? "mcp-badge mcp-badge-ok"
@@ -209,6 +221,18 @@ export function mountVrmXrContinuityPanel(
       xrAmbientPcOnlyBlocks.className = "mcp-badge mcp-badge-ok";
       xrAmbientPcOnlyBlocks.textContent =
         `pcOnly Blocked: ${gest.pcOnlyBlockedCount} · Replays Blocked: ${gest.replayBlockedCount}`;
+    }
+    if (xrAmbientLastGestureLine && gest) {
+      const last = gest.recentEvents[gest.recentEvents.length - 1];
+      if (view.vaultLocked) {
+        xrAmbientLastGestureLine.textContent = "Vault locked — recent XR gesture telemetry redacted.";
+      } else if (!last) {
+        xrAmbientLastGestureLine.textContent =
+          `No XR gestures received yet (dwell >= ${gest.minDwellMs} ms, conf >= ${gest.minConfidence.toFixed(2)}) — listening on Station continuity WebSocket.`;
+      } else {
+        xrAmbientLastGestureLine.textContent =
+          `Last XR gesture: ${last.modality} -> ${last.resolvedAction} (${last.code}, ${last.latencyMs.toFixed(1)} ms) · total ${gest.totalAccepted}/${gest.totalReceived} accepted.`;
+      }
     }
     if (endpointsSummary) {
       endpointsSummary.replaceChildren(
@@ -351,45 +375,24 @@ export function mountVrmXrContinuityPanel(
     );
   });
 
-  testPcOnlyBtn?.addEventListener("click", async () => {
-    try {
-      const res = await api.testPcOnlyGuard({ command: "shell: rm -rf /tmp/build" });
-      renderStatus(res.status);
-      if (actionFeedback) {
-        actionFeedback.textContent = res.blocked
-          ? `Verified fail-closed (${res.code}): ${res.reason}`
-          : `Allowed (${res.code}): ${res.reason}`;
-      }
-    } catch (err: unknown) {
-      if (actionFeedback) {
-        actionFeedback.textContent = err instanceof Error ? err.message : String(err);
-      }
-    }
+  xrAmbientMinDwellInput?.addEventListener("change", () => {
+    const parsed = Number(xrAmbientMinDwellInput.value);
+    const clamped = Number.isFinite(parsed) ? Math.max(250, Math.min(5_000, Math.trunc(parsed))) : 250;
+    xrAmbientMinDwellInput.value = String(clamped);
+    void applyConfig({ xrAmbientMinDwellMs: clamped }, undefined, spatialXrFeedback);
   });
 
-  spatialAddBtn?.addEventListener("click", async () => {
-    if (!api.upsertSpatialObject) return;
-    const objectLabel = spatialLabelInput?.value.trim() || "ceramic_mug";
-    const roomZone = spatialZoneInput?.value.trim() || "studio_desk";
-    try {
-      const res = await api.upsertSpatialObject({
-        objectLabel,
-        roomZone,
-        bbox: { minX: 0.15, minY: 0.72, minZ: -0.45, maxX: 0.25, maxY: 0.84, maxZ: -0.35 },
-        confidence: 0.94,
-      });
-      renderStatus(res.status);
-      await refreshSpatialList(res.status);
-      if (spatialXrFeedback) {
-        spatialXrFeedback.textContent = res.ok && res.record
-          ? `Stored 3D object "${res.record.objectLabel}" in ${res.record.roomZone} (encrypted SQLite).`
-          : `Refused (${res.code ?? "ERROR"}): ${res.error ?? "Spatial memory refused write."}`;
-      }
-    } catch (err: unknown) {
-      if (spatialXrFeedback) {
-        spatialXrFeedback.textContent = err instanceof Error ? err.message : String(err);
-      }
-    }
+  xrAmbientMinConfidenceInput?.addEventListener("change", () => {
+    const parsed = Number(xrAmbientMinConfidenceInput.value);
+    const clamped = Number.isFinite(parsed)
+      ? Math.max(0.5, Math.min(0.99, Math.round(parsed * 100) / 100))
+      : 0.75;
+    xrAmbientMinConfidenceInput.value = clamped.toFixed(2);
+    void applyConfig({ xrAmbientMinConfidence: clamped }, undefined, spatialXrFeedback);
+  });
+
+  spatialZoneInput?.addEventListener("change", () => {
+    void refresh();
   });
 
   spatialEraseZoneBtn?.addEventListener("click", async () => {
@@ -427,56 +430,6 @@ export function mountVrmXrContinuityPanel(
         spatialXrFeedback.textContent = res.ok
           ? `7-Surface Wipe complete: ${res.purgedRows} object(s) purged, residual=${res.residualRows}, receipt=${res.receiptId ?? "local"} (verified=${res.receiptVerified}).`
           : `Wipe failed: ${res.error ?? "unknown error"}`;
-      }
-    } catch (err: unknown) {
-      if (spatialXrFeedback) {
-        spatialXrFeedback.textContent = err instanceof Error ? err.message : String(err);
-      }
-    }
-  });
-
-  xrGestureSafeBtn?.addEventListener("click", async () => {
-    if (!api.testAmbientGesture) return;
-    try {
-      const res = await api.testAmbientGesture({
-        modality: "hand_pinch",
-        requestedAction: "confirm_safe",
-        dwellMs: 280,
-        confidence: 0.94,
-        command: "calendar_snooze_5m",
-        title: "Snooze meeting reminder 5m",
-        pcOnly: false,
-      });
-      renderStatus(res.status);
-      if (spatialXrFeedback) {
-        spatialXrFeedback.textContent = res.accepted
-          ? `Silent Gaze+Pinch PASS (${res.resolvedAction}, ${res.latencyMs.toFixed(1)} ms < 300 ms SLA): ${res.reason}`
-          : `Gesture blocked (${res.code}): ${res.reason}`;
-      }
-    } catch (err: unknown) {
-      if (spatialXrFeedback) {
-        spatialXrFeedback.textContent = err instanceof Error ? err.message : String(err);
-      }
-    }
-  });
-
-  xrGesturePcOnlyBtn?.addEventListener("click", async () => {
-    if (!api.testAmbientGesture) return;
-    try {
-      const res = await api.testAmbientGesture({
-        modality: "hand_pinch",
-        requestedAction: "confirm_safe",
-        dwellMs: 290,
-        confidence: 0.96,
-        command: "shell: rm -rf /tmp/prod",
-        title: "Run destructive shell",
-        pcOnly: true,
-      });
-      renderStatus(res.status);
-      if (spatialXrFeedback) {
-        spatialXrFeedback.textContent = res.blocked
-          ? `Gaze+Pinch pcOnly Refusal PASS (${res.code}): ${res.reason}`
-          : `Unexpected allow (${res.code}): ${res.reason}`;
       }
     } catch (err: unknown) {
       if (spatialXrFeedback) {

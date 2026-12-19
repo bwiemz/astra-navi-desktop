@@ -126,8 +126,8 @@ export interface XrAmbientGestureEventView {
 
 export interface XrAmbientGesturesView {
   readonly enabled: boolean;
-  readonly minDwellMs: 250;
-  readonly minConfidence: 0.75;
+  readonly minDwellMs: number;
+  readonly minConfidence: number;
   readonly slaMs: 300;
   readonly supportedModalities: readonly AmbientGestureModality[];
   readonly allowedCardActions: readonly AmbientCardAction[];
@@ -159,6 +159,8 @@ export interface VrmXrContinuityConfigureRequest {
   readonly byoGestureBeat2Ack?: boolean;
   readonly xrHudEnabled?: boolean;
   readonly xrAmbientGesturesEnabled?: boolean;
+  readonly xrAmbientMinDwellMs?: number;
+  readonly xrAmbientMinConfidence?: number;
   readonly spatialObjectMemoryEnabled?: boolean;
   readonly spatialRetentionDays?: number;
   readonly simulateGameMode?: boolean;
@@ -167,15 +169,6 @@ export interface VrmXrContinuityConfigureRequest {
 export interface VrmXrPresenceRequest {
   readonly active: boolean;
   readonly glassesWorn: boolean;
-}
-
-export interface VrmXrPcOnlyTestResult {
-  readonly ok: boolean;
-  readonly blocked: boolean;
-  readonly code: string;
-  readonly reason: string;
-  readonly command: string;
-  readonly status: VrmXrContinuityStatusView;
 }
 
 export interface SpatialObjectListRequest {
@@ -215,29 +208,6 @@ export interface SpatialMemoryEraseResult {
   readonly error?: string;
 }
 
-export interface XrAmbientGestureTestRequest {
-  readonly modality?: AmbientGestureModality;
-  readonly cardId?: string;
-  readonly requestedAction?: string;
-  readonly dwellMs?: number;
-  readonly confidence?: number;
-  readonly command?: string;
-  readonly title?: string;
-  readonly pcOnly?: boolean;
-}
-
-export interface XrAmbientGestureTestResult {
-  readonly ok: boolean;
-  readonly accepted: boolean;
-  readonly blocked: boolean;
-  readonly code: string;
-  readonly resolvedAction: AmbientCardAction | "focus" | "rejected";
-  readonly latencyMs: number;
-  readonly within300MsSla: boolean;
-  readonly reason: string;
-  readonly status: VrmXrContinuityStatusView;
-}
-
 export interface VrmXrContinuityBridge {
   status(): Promise<VrmXrContinuityStatusView>;
   configure(req: VrmXrContinuityConfigureRequest): Promise<{
@@ -252,7 +222,6 @@ export interface VrmXrContinuityBridge {
     readonly status: VrmXrContinuityStatusView;
     readonly error?: string;
   }>;
-  testPcOnlyGuard(req?: { readonly command?: string }): Promise<VrmXrPcOnlyTestResult>;
   listSpatialObjects(req?: SpatialObjectListRequest): Promise<{
     readonly ok: boolean;
     readonly vaultLocked: boolean;
@@ -267,5 +236,4 @@ export interface VrmXrContinuityBridge {
     readonly status: VrmXrContinuityStatusView;
   }>;
   eraseSpatialMemory(req: SpatialMemoryEraseRequest): Promise<SpatialMemoryEraseResult>;
-  testAmbientGesture(req?: XrAmbientGestureTestRequest): Promise<XrAmbientGestureTestResult>;
 }

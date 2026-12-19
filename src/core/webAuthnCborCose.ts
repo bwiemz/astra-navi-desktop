@@ -1,23 +1,24 @@
 import {
-  constants as cryptoConstants,
   createHash,
-  createHmac,
-  createPrivateKey,
   createPublicKey,
-  generateKeyPairSync,
   hkdfSync,
-  randomBytes,
-  sign as cryptoSign,
   type KeyObject,
 } from "node:crypto";
 
 /**
- * RFC 8949 CBOR, RFC 9052 COSE_Key, W3C WebAuthn L3 `authenticatorData` parser,
- * `prf` HKDF-SHA256 KEK derivation, and real `node:crypto` Virtual CTAP2 authenticator
- * (`src/core/webAuthnCborCose.ts`).
+ * RFC 8949 CBOR, RFC 9052 COSE_Key, W3C WebAuthn L3 `authenticatorData` / `attestationObject`
+ * parser, and `prf` HKDF-SHA256 KEK derivation (`src/core/webAuthnCborCose.ts`).
+ *
+ * Production contains ZERO software/virtual CTAP2 authenticators.
  */
 
 export const DEFAULT_WEBAUTHN_RP_ID = "astra-navi.local" as const;
+export const REAL_HARDWARE_TRANSPORTS = [
+  "platform_tpm",
+  "platform_enclave",
+  "usb_fido2",
+] as const;
+export type RealHardwareTransport = (typeof REAL_HARDWARE_TRANSPORTS)[number];
 
 export const AUTH_DATA_FLAG_UP = 0x01 as const;
 export const AUTH_DATA_FLAG_UV = 0x04 as const;
@@ -52,9 +53,10 @@ export interface WebAuthnChallengeDescriptor {
 export interface WebAuthnRegistrationPayload {
   readonly challengeId: string;
   readonly label: string;
-  readonly transport?: "platform_tpm" | "platform_enclave" | "usb_fido2" | "virtual_ctap2";
+  readonly transport: RealHardwareTransport;
   readonly clientDataJSONB64u: string;
   readonly authenticatorDataB64u: string;
+  readonly attestationObjectB64u?: string;
   readonly prfSupported?: boolean;
 }
 
@@ -406,6 +408,25 @@ export function parseAuthenticatorData(raw: Buffer): ParsedAuthenticatorData {
   };
 }
 
+/**
+ * Extracts raw `authData` bytes from a W3C WebAuthn CBOR-encoded `attestationObject`
+ * (`{ fmt, attStmt, authData }`), used when a browser/Electron authenticator supplies
+ * `AuthenticatorAttestationResponse.attestationObject`.
+ */
+export function extractAuthenticatorDataFromAttestationObject(
+  attestationObjectBuf: Buffer,
+): Buffer {
+  const decoded = decodeCborItem(attestationObjectBuf, 0, 0);
+  if (!(decoded.value instanceof Map)) {
+    throw new Error("WebAuthn attestationObject must decode to a CBOR map.");
+  }
+  const authData = decoded.value.get("authData");
+  if (!Buffer.isBuffer(authData) || authData.length < 37) {
+    throw new Error("WebAuthn attestationObject is missing a valid authData byte string.");
+  }
+  return authData;
+}
+
 export function buildWebAuthnPrfSalt(purpose: WebAuthnPrfPurpose, contextId: string): Buffer {
   const cleanCtx = contextId.trim();
   if (!cleanCtx || cleanCtx.includes("\u0000")) {
@@ -442,174 +463,5 @@ export function deriveKeyFromWebAuthnPrf(input: {
     ikmCopy.fill(0);
     saltBuf.fill(0);
     infoBuf.fill(0);
-  }
-}
-
-export interface VirtualCtap2Options {
-  readonly alg?: SupportedCoseAlg;
-  readonly label?: string;
-  readonly aaguidHex?: string;
-  readonly initialSignCount?: number;
-  readonly prfSupported?: boolean;
-  readonly prfSecretSeed?: Buffer;
-}
-
-/**
- * Genuine `node:crypto` CTAP2 / WebAuthn L3 virtual cryptographic authenticator for live
- * cryptographic verification, adversarial replay/relay/UV=0/clone testing, and Workbench self-test.
- */
-export class VirtualCtap2Authenticator {
-  readonly alg: SupportedCoseAlg;
-  readonly label: string;
-  readonly aaguidHex: string;
-  readonly credentialIdB64u: string;
-  readonly prfSupported: boolean;
-  readonly publicKeyPem: string;
-  private readonly privateKeyPem: string;
-  private readonly prfMasterSecret: Buffer;
-  private signCount: number;
-
-  constructor(options: VirtualCtap2Options = {}) {
-    this.alg = options.alg ?? COSE_ALG_ES256;
-    this.label = options.label?.trim() || "Virtual CTAP2 Cryptographic Authenticator";
-    this.aaguidHex =
-      options.aaguidHex && /^[0-9a-f]{32}$/.test(options.aaguidHex)
-        ? options.aaguidHex
-        : "a57a000800004000800000000000f802";
-    this.credentialIdB64u = randomBytes(32).toString("base64url");
-    this.prfSupported = options.prfSupported !== false;
-    this.prfMasterSecret = options.prfSecretSeed
-      ? Buffer.from(options.prfSecretSeed)
-      : randomBytes(32);
-    this.signCount = Math.max(0, Math.trunc(options.initialSignCount ?? 1));
-
-    if (this.alg === COSE_ALG_ES256) {
-      const pair = generateKeyPairSync("ec", { namedCurve: "P-256" });
-      this.publicKeyPem = pair.publicKey.export({ type: "spki", format: "pem" }).toString();
-      this.privateKeyPem = pair.privateKey.export({ type: "pkcs8", format: "pem" }).toString();
-    } else if (this.alg === COSE_ALG_EDDSA) {
-      const pair = generateKeyPairSync("ed25519");
-      this.publicKeyPem = pair.publicKey.export({ type: "spki", format: "pem" }).toString();
-      this.privateKeyPem = pair.privateKey.export({ type: "pkcs8", format: "pem" }).toString();
-    } else {
-      const pair = generateKeyPairSync("rsa", { modulusLength: 2048 });
-      this.publicKeyPem = pair.publicKey.export({ type: "spki", format: "pem" }).toString();
-      this.privateKeyPem = pair.privateKey.export({ type: "pkcs8", format: "pem" }).toString();
-    }
-  }
-
-  get currentSignCount(): number {
-    return this.signCount;
-  }
-
-  createRegistration(input: {
-    challenge: WebAuthnChallengeDescriptor;
-    label?: string;
-    overrideOrigin?: string;
-    overrideRpId?: string;
-    overrideFlags?: number;
-    overrideType?: string;
-    crossOrigin?: boolean;
-  }): WebAuthnRegistrationPayload {
-    const rpId = input.overrideRpId ?? input.challenge.rpId;
-    const origin = input.overrideOrigin ?? input.challenge.expectedOrigin;
-    const flags =
-      input.overrideFlags ?? (AUTH_DATA_FLAG_UP | AUTH_DATA_FLAG_UV | AUTH_DATA_FLAG_AT);
-
-    const rpIdHash = sha256Bytes(rpId);
-    const headerBuf = Buffer.alloc(5);
-    headerBuf.writeUInt8(flags, 0);
-    headerBuf.writeUInt32BE(this.signCount, 1);
-
-    const aaguidBuf = Buffer.from(this.aaguidHex, "hex");
-    const credIdBuf = Buffer.from(this.credentialIdB64u, "base64url");
-    const credIdLenBuf = Buffer.alloc(2);
-    credIdLenBuf.writeUInt16BE(credIdBuf.length, 0);
-    const coseKeyBuf = publicKeyPemToCoseKeyBuffer(this.publicKeyPem, this.alg);
-
-    const authData = Buffer.concat([rpIdHash, headerBuf, aaguidBuf, credIdLenBuf, credIdBuf, coseKeyBuf]);
-    const clientData = JSON.stringify({
-      type: input.overrideType ?? "webauthn.create",
-      challenge: input.challenge.challengeB64u,
-      origin,
-      crossOrigin: input.crossOrigin === true,
-    });
-
-    return {
-      challengeId: input.challenge.challengeId,
-      label: input.label?.trim() || this.label,
-      transport: "virtual_ctap2",
-      clientDataJSONB64u: Buffer.from(clientData, "utf8").toString("base64url"),
-      authenticatorDataB64u: authData.toString("base64url"),
-      prfSupported: this.prfSupported,
-    };
-  }
-
-  createAssertion(input: {
-    challenge: WebAuthnChallengeDescriptor;
-    overrideOrigin?: string;
-    overrideRpId?: string;
-    overrideFlags?: number;
-    overrideSignCount?: number;
-    overrideType?: string;
-    crossOrigin?: boolean;
-    includePrf?: boolean;
-  }): WebAuthnAssertionPayload {
-    const rpId = input.overrideRpId ?? input.challenge.rpId;
-    const origin = input.overrideOrigin ?? input.challenge.expectedOrigin;
-    const flags = input.overrideFlags ?? (AUTH_DATA_FLAG_UP | AUTH_DATA_FLAG_UV);
-    const nextCount =
-      input.overrideSignCount !== undefined ? input.overrideSignCount : this.signCount + 1;
-    if (input.overrideSignCount === undefined) this.signCount = nextCount;
-
-    const rpIdHash = sha256Bytes(rpId);
-    const tail = Buffer.alloc(5);
-    tail.writeUInt8(flags, 0);
-    tail.writeUInt32BE(nextCount >>> 0, 1);
-    const authData = Buffer.concat([rpIdHash, tail]);
-
-    const clientDataStr = JSON.stringify({
-      type: input.overrideType ?? "webauthn.get",
-      challenge: input.challenge.challengeB64u,
-      origin,
-      crossOrigin: input.crossOrigin === true,
-    });
-    const clientDataBuf = Buffer.from(clientDataStr, "utf8");
-    const signedPayload = Buffer.concat([authData, sha256Bytes(clientDataBuf)]);
-
-    const privKey = createPrivateKey(this.privateKeyPem);
-    let sigBuf: Buffer;
-    if (this.alg === COSE_ALG_ES256) {
-      sigBuf = cryptoSign("sha256", signedPayload, { key: privKey, dsaEncoding: "der" });
-    } else if (this.alg === COSE_ALG_EDDSA) {
-      sigBuf = cryptoSign(null, signedPayload, privKey);
-    } else {
-      sigBuf = cryptoSign("sha256", signedPayload, {
-        key: privKey,
-        padding: cryptoConstants.RSA_PKCS1_PADDING,
-      });
-    }
-
-    let prfOutputFirstB64u: string | undefined;
-    if (input.includePrf !== false && this.prfSupported && input.challenge.prfSaltB64u) {
-      const salt = decodeBase64UrlStrict(input.challenge.prfSaltB64u);
-      if (salt) {
-        const prfRaw = createHmac("sha256", this.prfMasterSecret)
-          .update(Buffer.from(this.credentialIdB64u, "base64url"))
-          .update(salt)
-          .digest();
-        prfOutputFirstB64u = prfRaw.toString("base64url");
-        prfRaw.fill(0);
-      }
-    }
-
-    return {
-      challengeId: input.challenge.challengeId,
-      credentialIdB64u: this.credentialIdB64u,
-      clientDataJSONB64u: clientDataBuf.toString("base64url"),
-      authenticatorDataB64u: authData.toString("base64url"),
-      signatureB64u: sigBuf.toString("base64url"),
-      ...(prfOutputFirstB64u ? { prfOutputFirstB64u } : {}),
-    };
   }
 }

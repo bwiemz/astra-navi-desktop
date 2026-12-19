@@ -3,16 +3,16 @@ import type { ConfigStore } from "../../core/config.ts";
 import type { EncryptedStore } from "../../core/encryptedStore.ts";
 import { ExternalConcierge } from "../../core/externalConcierge.ts";
 import {
-  AUTH_DATA_FLAG_UP,
-  COSE_ALG_EDDSA,
-  COSE_ALG_ES256,
   HardwarePresenceAuthManager,
   probeHardwarePresenceCapabilities,
-  VirtualCtap2Authenticator,
+  runLinuxUsbFido2Assertion,
+  runLinuxUsbFido2Registration,
+  type HardwareLockPolicyDecision,
   type HardwarePresenceProbeReport,
   type HardwareProbeEnv,
-  type SupportedCoseAlg,
-  type WebAuthnPrfPurpose,
+  type WebAuthnAssertionResult,
+  type WebAuthnAssertionSubmission,
+  type WebAuthnRegistrationSubmission,
 } from "../../core/hardwarePresenceAuth.ts";
 import {
   auditSdJwtWireLeakage,
@@ -26,6 +26,8 @@ import {
 } from "../../core/sdJwtConcierge.ts";
 import { withoutSecrets } from "../../core/secrets.ts";
 import type {
+  HardwareAuthBeginAssertionRequest,
+  HardwareAuthBeginRegistrationRequest,
   HardwareAuthEnrollRequest,
   HardwareAuthSdJwtActionResult,
   HardwareAuthSdJwtSnapshotView,
@@ -73,10 +75,27 @@ export interface HardwareAuthConciergeController {
   getExternalConcierge(): ExternalConcierge;
   getSnapshot(): Promise<HardwareAuthSdJwtSnapshotView>;
   probeHardware(): Promise<HardwareAuthSdJwtActionResult>;
+  beginRegistration(request?: HardwareAuthBeginRegistrationRequest): Promise<HardwareAuthSdJwtActionResult>;
+  beginAssertion(request?: HardwareAuthBeginAssertionRequest): Promise<HardwareAuthSdJwtActionResult>;
   enrollAuthenticator(request?: HardwareAuthEnrollRequest): Promise<HardwareAuthSdJwtActionResult>;
   revokeAuthenticator(credentialIdB64u: string): Promise<HardwareAuthSdJwtActionResult>;
   setHardwareLock(required: boolean): Promise<HardwareAuthSdJwtActionResult>;
   verifyPresence(request?: HardwareAuthVerifyPresenceRequest): Promise<HardwareAuthSdJwtActionResult>;
+  evaluateVaultUnlockGate(input: {
+    readonly receiptId?: string;
+    readonly passphraseVerified?: boolean;
+  }): Promise<HardwareLockPolicyDecision>;
+  evaluateHighImpactApprovalGate(input: {
+    readonly approvalId: string;
+    readonly receiptId?: string;
+    readonly method?: "webauthn_uv_proof" | "passphrase_fallback" | "software_prompt";
+    readonly passphraseVerified?: boolean;
+  }): Promise<HardwareLockPolicyDecision>;
+  verifyHardwareUnlockAssertion(
+    submission: WebAuthnAssertionSubmission,
+    options?: { readonly requirePrf?: boolean },
+  ): Promise<WebAuthnAssertionResult>;
+  hasActiveHardwareApprovalOrUnlockedPolicy(approvalId: string): Promise<boolean>;
   issueCredential(request?: SdJwtIssueCredentialRequest): Promise<HardwareAuthSdJwtActionResult>;
   previewDisclosure(request: SdJwtPreviewDisclosureRequest): Promise<HardwareAuthSdJwtActionResult>;
   presentCredential(request: SdJwtPresentCredentialRequest): Promise<HardwareAuthSdJwtActionResult>;
@@ -96,18 +115,6 @@ const SAMPLE_6CLAIM_CREDENTIAL: Readonly<Record<string, unknown>> = Object.freez
   membership_tier: "platinum_verified",
 });
 
-function defaultUnprobedReport(now: () => Date): HardwarePresenceProbeReport {
-  return {
-    platform: process.platform,
-    probedAt: now().toISOString(),
-    primaryMode: "passphrase_fallback",
-    passphraseFallbackAvailable: true,
-    hardwareReady: false,
-    capabilities: [],
-    summary: "not_yet_probed (click Probe Hardware or open Credentials tab)",
-  };
-}
-
 export function createHardwareAuthConciergeHandlers(
   deps: HardwareAuthConciergeHandlerDeps,
 ): HardwareAuthConciergeController {
@@ -119,8 +126,6 @@ export function createHardwareAuthConciergeHandlers(
   let lastProbe: HardwarePresenceProbeReport | null = null;
   let lastPresentation: LastPresentedSdJwtView | null = null;
   let lastVerification: Rfc9901VerificationResult | null = null;
-  // In-memory virtual CTAP2 authenticators created in this daemon session for live local proofs.
-  const sessionVirtualAuthenticators = new Map<string, VirtualCtap2Authenticator>();
 
   const getHardwareAuthManager = (): HardwarePresenceAuthManager => {
     if (!hwManager) {
@@ -177,6 +182,7 @@ export function createHardwareAuthConciergeHandlers(
         vaultLocked: true,
         handsOff,
         hardwareProbe: probe,
+        hardwareEnrollmentAvailable: probe.hardwareReady,
         rpId: "astra-navi.local",
         origin: "https://astra-navi.local",
         hardwareLockRequired: false,
@@ -198,6 +204,7 @@ export function createHardwareAuthConciergeHandlers(
       vaultLocked: false,
       handsOff,
       hardwareProbe: probe,
+      hardwareEnrollmentAvailable: probe.hardwareReady,
       rpId: hwSnap.rpId,
       origin: hwSnap.origin,
       hardwareLockRequired: hwSnap.hardwareLockRequired,
@@ -212,29 +219,83 @@ export function createHardwareAuthConciergeHandlers(
     };
   };
 
-  const checkUnlocked = async (actionLabel: string): Promise<HardwareAuthSdJwtActionResult | null> => {
-    if (deps.isLocked()) {
-      return {
-        ok: false,
-        code: "VAULT_LOCKED",
-        message: `Refused ${actionLabel}: encrypted vault is locked.`,
-        snapshot: await getSnapshot(),
-      };
-    }
-    return null;
-  };
+  const actionResult = async (
+    ok: boolean,
+    code: string,
+    message: string,
+    extra: Partial<HardwareAuthSdJwtActionResult> = {},
+  ): Promise<HardwareAuthSdJwtActionResult> => ({
+    ok,
+    code,
+    message,
+    snapshot: await getSnapshot(),
+    ...extra,
+  });
+
+  const checkUnlocked = async (actionLabel: string): Promise<HardwareAuthSdJwtActionResult | null> =>
+    deps.isLocked()
+      ? actionResult(false, "VAULT_LOCKED", `Refused ${actionLabel}: encrypted vault is locked.`)
+      : null;
 
   const probeHardware = async (): Promise<HardwareAuthSdJwtActionResult> => {
-    lastProbe = await probeHardwarePresenceCapabilities({
-      ...deps.hardwareProbeEnv,
-      now,
+    lastProbe = await probeHardwarePresenceCapabilities({ ...deps.hardwareProbeEnv, now });
+    return actionResult(
+      true,
+      "HARDWARE_PROBED",
+      `OS hardware probe completed (${lastProbe.primaryMode}): ${lastProbe.summary}`,
+    );
+  };
+
+  const firstDetectedUsbFido2Path = async (): Promise<string | null> => {
+    const probe = await ensureProbe();
+    return (
+      probe.capabilities.find((c) => c.kind === "fido2" && c.availability === "available")
+        ?.devicePaths?.[0] ?? null
+    );
+  };
+
+  const beginRegistration = async (
+    request: HardwareAuthBeginRegistrationRequest = {},
+  ): Promise<HardwareAuthSdJwtActionResult> => {
+    const lockErr = await checkUnlocked("starting WebAuthn L3 hardware registration");
+    if (lockErr) return lockErr;
+    const challenge = getHardwareAuthManager().issueRegistrationChallenge({
+      ...(request.expectedOrigin ? { expectedOrigin: request.expectedOrigin } : {}),
     });
-    return {
-      ok: true,
-      code: "HARDWARE_PROBED",
-      message: `OS hardware probe completed (${lastProbe.primaryMode}): ${lastProbe.summary}`,
-      snapshot: await getSnapshot(),
-    };
+    return actionResult(
+      true,
+      "REGISTRATION_CHALLENGE_ISSUED",
+      "Issued single-use WebAuthn L3 registration challenge for physical authenticator.",
+      { challenge },
+    );
+  };
+
+  const beginAssertion = async (
+    request: HardwareAuthBeginAssertionRequest = {},
+  ): Promise<HardwareAuthSdJwtActionResult> => {
+    const lockErr = await checkUnlocked("starting WebAuthn L3 hardware assertion");
+    if (lockErr) return lockErr;
+    const mgr = getHardwareAuthManager();
+    const snap = await mgr.getSnapshot();
+    if (snap.enrolledCount === 0) {
+      return actionResult(
+        false,
+        "WEBAUTHN_CREDENTIAL_UNKNOWN",
+        "No physical hardware authenticator is enrolled in this vault.",
+        { challenge: null, allowCredentialIds: [] },
+      );
+    }
+    const challenge = mgr.issueAssertionChallenge({
+      purpose: request.purpose ?? "vault-unlock",
+      contextId: request.contextId?.trim() || "owner-vault",
+      ...(request.expectedOrigin ? { expectedOrigin: request.expectedOrigin } : {}),
+    });
+    return actionResult(
+      true,
+      "ASSERTION_CHALLENGE_ISSUED",
+      "Issued single-use WebAuthn L3 assertion challenge.",
+      { challenge, allowCredentialIds: snap.authenticators.map((a) => a.credentialIdB64u) },
+    );
   };
 
   const enrollAuthenticator = async (
@@ -242,43 +303,41 @@ export function createHardwareAuthConciergeHandlers(
   ): Promise<HardwareAuthSdJwtActionResult> => {
     const lockErr = await checkUnlocked("enrolling WebAuthn L3 authenticator");
     if (lockErr) return lockErr;
-
     const mgr = getHardwareAuthManager();
     if (request.externalSubmission) {
-      const res = await mgr.verifyAndEnrollRegistration(request.externalSubmission);
-      return {
-        ok: res.ok,
-        code: res.ok ? "AUTHENTICATOR_ENROLLED" : (res.errorCode ?? "WEBAUTHN_MALFORMED"),
-        message: res.reason,
-        snapshot: await getSnapshot(),
-      };
+      const res = await mgr.completeRegistration(request.externalSubmission);
+      return actionResult(
+        res.ok,
+        res.ok ? "AUTHENTICATOR_ENROLLED" : (res.errorCode ?? "WEBAUTHN_MALFORMED"),
+        res.reason,
+      );
     }
-
-    const alg: SupportedCoseAlg =
-      request.alg === COSE_ALG_EDDSA || request.alg === COSE_ALG_ES256
-        ? request.alg
-        : COSE_ALG_ES256;
-    const label =
-      withoutSecrets(request.label ?? "Virtual CTAP2 WebAuthn L3 Key (ES256 + prf)")
-        .trim()
-        .slice(0, 120) || "Virtual CTAP2 WebAuthn L3 Key";
-    const virtualAuth = new VirtualCtap2Authenticator({
-      alg,
-      label,
-      prfSupported: request.prfSupported !== false,
-    });
-    const challenge = mgr.issueRegistrationChallenge();
-    const submission = virtualAuth.createRegistration({ challenge, label });
-    const res = await mgr.verifyAndEnrollRegistration(submission);
-    if (res.ok && res.authenticator) {
-      sessionVirtualAuthenticators.set(res.authenticator.credentialIdB64u, virtualAuth);
+    const usbDevicePath = request.usbFido2DevicePath?.trim() || (await firstDetectedUsbFido2Path());
+    if (usbDevicePath) {
+      const challenge = mgr.issueRegistrationChallenge();
+      const label =
+        withoutSecrets(request.label ?? `USB FIDO2 Security Key (${usbDevicePath})`)
+          .trim()
+          .slice(0, 120) || "USB FIDO2 Security Key";
+      const usbRes = await runLinuxUsbFido2Registration({
+        challenge,
+        devicePath: usbDevicePath,
+        label,
+        runCommand: deps.hardwareProbeEnv?.runCommand,
+      });
+      if (!usbRes.ok) return actionResult(false, usbRes.errorCode, usbRes.reason);
+      const enrolled = await mgr.completeRegistration(usbRes.submission);
+      return actionResult(
+        enrolled.ok,
+        enrolled.ok ? "AUTHENTICATOR_ENROLLED" : (enrolled.errorCode ?? "WEBAUTHN_MALFORMED"),
+        enrolled.reason,
+      );
     }
-    return {
-      ok: res.ok,
-      code: res.ok ? "AUTHENTICATOR_ENROLLED" : (res.errorCode ?? "WEBAUTHN_MALFORMED"),
-      message: res.reason,
-      snapshot: await getSnapshot(),
-    };
+    return actionResult(
+      false,
+      "HARDWARE_AUTHENTICATOR_UNAVAILABLE",
+      "No physical hardware authenticator available on this system — local passphrase unlock remains active.",
+    );
   };
 
   const revokeAuthenticator = async (
@@ -286,31 +345,23 @@ export function createHardwareAuthConciergeHandlers(
   ): Promise<HardwareAuthSdJwtActionResult> => {
     const lockErr = await checkUnlocked("revoking WebAuthn authenticator");
     if (lockErr) return lockErr;
-
-    const mgr = getHardwareAuthManager();
-    const res = await mgr.revokeAuthenticator(credentialIdB64u);
-    if (res.ok) {
-      sessionVirtualAuthenticators.delete(credentialIdB64u);
-    }
-    return {
-      ok: res.ok,
-      code: res.ok ? "AUTHENTICATOR_REVOKED" : "WEBAUTHN_CREDENTIAL_UNKNOWN",
-      message: res.reason,
-      snapshot: await getSnapshot(),
-    };
+    const res = await getHardwareAuthManager().revokeAuthenticator(credentialIdB64u);
+    return actionResult(
+      res.ok,
+      res.ok ? "AUTHENTICATOR_REVOKED" : "WEBAUTHN_CREDENTIAL_UNKNOWN",
+      res.reason,
+    );
   };
 
   const setHardwareLock = async (required: boolean): Promise<HardwareAuthSdJwtActionResult> => {
     const lockErr = await checkUnlocked("updating fail-closed hardware lock policy");
     if (lockErr) return lockErr;
-
     const res = await getHardwareAuthManager().setHardwareLockRequired(required === true);
-    return {
-      ok: res.ok,
-      code: res.ok ? "HARDWARE_LOCK_UPDATED" : "HARDWARE_LOCK_REQUIRES_AUTHENTICATOR",
-      message: res.reason,
-      snapshot: await getSnapshot(),
-    };
+    return actionResult(
+      res.ok,
+      res.ok ? "HARDWARE_LOCK_UPDATED" : "HARDWARE_LOCK_REQUIRES_AUTHENTICATOR",
+      res.reason,
+    );
   };
 
   const verifyPresence = async (
@@ -320,51 +371,137 @@ export function createHardwareAuthConciergeHandlers(
     if (lockErr) return lockErr;
 
     const mgr = getHardwareAuthManager();
-    if (request.externalSubmission) {
-      const res = await mgr.verifyAssertion(request.externalSubmission, {
-        requirePrf: request.requirePrf === true,
-      });
+    const formatPresenceResult = async (res: WebAuthnAssertionResult) => {
       res.derivedKey?.fill(0);
-      return {
-        ok: res.ok,
-        code: res.ok ? "PRESENCE_VERIFIED" : (res.errorCode ?? "WEBAUTHN_INVALID_SIGNATURE"),
-        message: res.reason,
-        snapshot: await getSnapshot(),
-        receipt: res.receipt ?? null,
-      };
+      const fp = res.receipt?.prfDerivedKeyFingerprintSha256;
+      return actionResult(
+        res.ok,
+        res.ok ? "PRESENCE_VERIFIED" : (res.errorCode ?? "WEBAUTHN_INVALID_SIGNATURE"),
+        res.ok && fp ? `${res.reason} PRF HKDF-SHA256 KEK fingerprint: ${fp.slice(0, 16)}…` : res.reason,
+        { receipt: res.receipt ?? null },
+      );
+    };
+
+    if (request.externalSubmission) {
+      return formatPresenceResult(
+        await mgr.verifyAssertion(request.externalSubmission, {
+          requirePrf: request.requirePrf === true,
+        }),
+      );
     }
 
     const snap = await mgr.getSnapshot();
-    const targetId =
-      request.credentialIdB64u?.trim() || snap.authenticators[0]?.credentialIdB64u || "";
-    const virtualAuth = targetId ? sessionVirtualAuthenticators.get(targetId) : undefined;
-    if (!virtualAuth) {
-      return {
-        ok: false,
-        code: "WEBAUTHN_CREDENTIAL_UNKNOWN",
-        message:
-          "No active session CTAP2 authenticator found for local verification. Enroll a virtual CTAP2 key or supply an external WebAuthn assertion.",
-        snapshot: await getSnapshot(),
-      };
+    const targetAuth = request.credentialIdB64u?.trim()
+      ? snap.authenticators.find((a) => a.credentialIdB64u === request.credentialIdB64u?.trim())
+      : snap.authenticators[0];
+    const usbDevicePath =
+      targetAuth?.transport === "usb_fido2"
+        ? request.usbFido2DevicePath?.trim() || (await firstDetectedUsbFido2Path())
+        : null;
+
+    if (targetAuth && usbDevicePath) {
+      const challenge = mgr.issueAssertionChallenge({
+        purpose: request.purpose ?? "vault-unlock",
+        contextId: request.contextId?.trim() || "owner-vault",
+      });
+      const usbAssert = await runLinuxUsbFido2Assertion({
+        challenge,
+        credentialIdB64u: targetAuth.credentialIdB64u,
+        devicePath: usbDevicePath,
+        runCommand: deps.hardwareProbeEnv?.runCommand,
+      });
+      if (!usbAssert.ok) return actionResult(false, usbAssert.errorCode, usbAssert.reason);
+      return formatPresenceResult(
+        await mgr.verifyAssertion(usbAssert.submission, {
+          requirePrf: request.requirePrf === true && targetAuth.prfEnabled,
+        }),
+      );
     }
 
-    const purpose: WebAuthnPrfPurpose = request.purpose ?? "vault-unlock";
-    const contextId = request.contextId?.trim() || "owner-vault";
-    const challenge = mgr.issueAssertionChallenge({ purpose, contextId });
-    const submission = virtualAuth.createAssertion({ challenge });
-    const res = await mgr.verifyAssertion(submission, {
-      requirePrf: request.requirePrf !== false && virtualAuth.prfSupported,
+    return actionResult(
+      false,
+      "HARDWARE_AUTHENTICATOR_UNAVAILABLE",
+      "No WebAuthn L3 hardware assertion supplied and no physical USB FIDO2 key detected.",
+    );
+  };
+
+  const evaluateVaultUnlockGate = async (input: {
+    readonly receiptId?: string;
+    readonly passphraseVerified?: boolean;
+  }): Promise<HardwareLockPolicyDecision> => {
+    const mgr = getHardwareAuthManager();
+    if (input.receiptId) {
+      return mgr.evaluateAuthPolicy({
+        action: "vault-unlock",
+        method: "webauthn_uv_proof",
+        receiptId: input.receiptId,
+        expectedContextId: "owner-vault",
+      });
+    }
+    return mgr.evaluateAuthPolicy({
+      action: "vault-unlock",
+      method: "passphrase_fallback",
+      passphraseVerified: input.passphraseVerified === true,
     });
-    res.derivedKey?.fill(0);
-    return {
-      ok: res.ok,
-      code: res.ok ? "PRESENCE_VERIFIED" : (res.errorCode ?? "WEBAUTHN_INVALID_SIGNATURE"),
-      message: res.ok
-        ? `${res.reason} PRF HKDF-SHA256 KEK fingerprint: ${(res.receipt?.prfDerivedKeyFingerprintSha256 ?? "none").slice(0, 16)}…`
-        : res.reason,
-      snapshot: await getSnapshot(),
-      receipt: res.receipt ?? null,
-    };
+  };
+
+  const evaluateHighImpactApprovalGate = async (input: {
+    readonly approvalId: string;
+    readonly receiptId?: string;
+    readonly method?: "webauthn_uv_proof" | "passphrase_fallback" | "software_prompt";
+    readonly passphraseVerified?: boolean;
+  }): Promise<HardwareLockPolicyDecision> => {
+    const mgr = getHardwareAuthManager();
+    if (input.receiptId || input.method === "webauthn_uv_proof") {
+      return mgr.evaluateAuthPolicy({
+        action: "approval-elevation",
+        method: "webauthn_uv_proof",
+        receiptId: input.receiptId,
+        expectedContextId: input.approvalId,
+      });
+    }
+    return mgr.evaluateAuthPolicy({
+      action: "approval-elevation",
+      method: input.method ?? "software_prompt",
+      passphraseVerified: input.passphraseVerified === true,
+    });
+  };
+
+  const verifyHardwareUnlockAssertion = async (
+    submission: WebAuthnAssertionSubmission,
+    options: { readonly requirePrf?: boolean } = {},
+  ): Promise<WebAuthnAssertionResult> => {
+    const mgr = getHardwareAuthManager();
+    return mgr.verifyAssertion(submission, options);
+  };
+
+  const hasActiveHardwareApprovalOrUnlockedPolicy = async (
+    approvalId: string,
+  ): Promise<boolean> => {
+    const mgr = getHardwareAuthManager();
+    const snap = await mgr.getSnapshot();
+    if (!snap.hardwareLockRequired || snap.enrolledCount === 0) return true;
+    const matching = snap.activeElevations.find(
+      (e) =>
+        e.purpose === "approval-elevation" &&
+        e.userVerified &&
+        e.userPresent &&
+        (e.contextId === approvalId || e.contextId === "high-impact-approval"),
+    );
+    if (!matching) {
+      await mgr.evaluateAuthPolicy({
+        action: "approval-elevation",
+        method: "software_prompt",
+      });
+      return false;
+    }
+    const decision = await mgr.evaluateAuthPolicy({
+      action: "approval-elevation",
+      method: "webauthn_uv_proof",
+      receiptId: matching.receiptId,
+      expectedContextId: matching.contextId,
+    });
+    return decision.allowed;
   };
 
   const issueCredential = async (
@@ -521,43 +658,21 @@ export function createHardwareAuthConciergeHandlers(
   };
 
   const runSelfTest = async (): Promise<HardwareAuthSdJwtActionResult> => {
-    const lockErr = await checkUnlocked("running WebAuthn L3 & RFC 9901 SD-JWT self-test");
+    const lockErr = await checkUnlocked("running WebAuthn L3 policy & RFC 9901 SD-JWT self-test");
     if (lockErr) return lockErr;
 
-    // Isolated in-memory verifier & authenticator so self-test mutates zero user state while
-    // running 100% live node:crypto WebAuthn L3 + RFC 9901 SD-JWT proofs.
+    // Isolated in-memory verifier verifying real fail-closed WebAuthn policy (zero virtual
+    // authenticators!) + live node:crypto RFC 9901 SD-JWT selective disclosure proofs.
     const testMgr = new HardwarePresenceAuthManager({ now });
-    const vAuth = new VirtualCtap2Authenticator({ alg: COSE_ALG_ES256, prfSupported: true });
     const regChallenge = testMgr.issueRegistrationChallenge();
-    const regRes = await testMgr.verifyAndEnrollRegistration(
-      vAuth.createRegistration({ challenge: regChallenge }),
-    );
-    await testMgr.setHardwareLockRequired(true);
-
-    // Live UV=1 + prf KEK derivation
-    const authCh1 = testMgr.issueAssertionChallenge({
-      purpose: "vault-unlock",
-      contextId: "selftest-vault",
+    const rejectedVirtual = await testMgr.completeRegistration({
+      challengeId: regChallenge.challengeId,
+      label: "Rejected Software Virtual Key",
+      transport: "virtual_ctap2" as unknown as WebAuthnRegistrationSubmission["transport"],
+      clientDataJSONB64u: "e30",
+      authenticatorDataB64u: "AA",
     });
-    const sub1 = vAuth.createAssertion({ challenge: authCh1 });
-    const okAssert = await testMgr.verifyAssertion(sub1, { requirePrf: true });
-    const kekFp1 = okAssert.receipt?.prfDerivedKeyFingerprintSha256 ?? "";
-    okAssert.derivedKey?.fill(0);
-
-    // Adversarial checks: replay, wrong origin, UV=0, hardware-lock passphrase bypass
-    const replayRes = await testMgr.verifyAssertion(sub1, { requirePrf: true });
-    const uvZeroCh = testMgr.issueAssertionChallenge({
-      purpose: "vault-unlock",
-      contextId: "selftest-vault",
-    });
-    const uvZeroRes = await testMgr.verifyAssertion(
-      vAuth.createAssertion({ challenge: uvZeroCh, overrideFlags: AUTH_DATA_FLAG_UP }),
-    );
-    const bypassRes = await testMgr.evaluateAuthPolicy({
-      action: "vault-unlock",
-      method: "passphrase_fallback",
-      passphraseVerified: true,
-    });
+    const lockWithoutHw = await testMgr.setHardwareLockRequired(true);
 
     // Live RFC 9901 SD-JWT 6-claim minimal disclosure (only membership_tier revealed) + 0 leaks
     const issuerKeys = generateRfc9901KeyPair("ES256");
@@ -600,15 +715,9 @@ export function createHardwareAuthConciergeHandlers(
       : { valid: true, reason: "skip" };
 
     const passed =
-      regRes.ok &&
-      okAssert.ok &&
-      kekFp1.length === 64 &&
-      !replayRes.ok &&
-      replayRes.errorCode === "WEBAUTHN_CHALLENGE_REPLAYED" &&
-      !uvZeroRes.ok &&
-      uvZeroRes.errorCode === "WEBAUTHN_UV_REQUIRED" &&
-      !bypassRes.allowed &&
-      bypassRes.code === "HARDWARE_LOCK_BYPASS_REFUSED" &&
+      !rejectedVirtual.ok &&
+      rejectedVirtual.errorCode === "VIRTUAL_AUTHENTICATOR_FORBIDDEN" &&
+      !lockWithoutHw.ok &&
       built.ok &&
       leakAudit.clean &&
       verified.valid &&
@@ -621,8 +730,8 @@ export function createHardwareAuthConciergeHandlers(
       ok: passed,
       code: passed ? "SELF_TEST_PASSED" : "SELF_TEST_FAILED",
       message: passed
-        ? "Self-test PASS: WebAuthn L3 ES256+prf UV=1 verified, replay/UV=0/passphrase-bypass blocked, and RFC 9901 SD-JWT disclosed 1/6 claims with 0 wire leaks and kb+jwt aud check enforced."
-        : "WebAuthn L3 & RFC 9901 SD-JWT self-test failed.",
+        ? "Self-test PASS: virtual_ctap2 enrollment rejected fail-closed (VIRTUAL_AUTHENTICATOR_FORBIDDEN), hardware lock requires real hardware enrollment, and RFC 9901 SD-JWT disclosed 1/6 claims with 0 wire leaks and kb+jwt aud check enforced."
+        : "Hardware Auth policy & RFC 9901 SD-JWT self-test failed.",
       snapshot: await getSnapshot(),
     };
   };
@@ -632,53 +741,51 @@ export function createHardwareAuthConciergeHandlers(
     sdJwtVault?.releaseLockedCaches();
     lastPresentation = null;
     lastVerification = null;
-    sessionVirtualAuthenticators.clear();
   };
 
   const buildRpcHandlers = (): Record<string, DaemonRpcHandler> => ({
     "hardwareAuthSdJwt.snapshot": async () => getSnapshot(),
     "hardwareAuthSdJwt.probeHardware": async () => probeHardware(),
-    "hardwareAuthSdJwt.enrollAuthenticator": async (params) =>
-      enrollAuthenticator(params as HardwareAuthEnrollRequest),
-    "hardwareAuthSdJwt.revokeAuthenticator": async (params) =>
-      revokeAuthenticator(typeof params["credentialIdB64u"] === "string" ? params["credentialIdB64u"] : ""),
-    "hardwareAuthSdJwt.setHardwareLock": async (params) =>
-      setHardwareLock(params["required"] === true),
-    "hardwareAuthSdJwt.verifyPresence": async (params) =>
-      verifyPresence(params as HardwareAuthVerifyPresenceRequest),
-    "hardwareAuthSdJwt.issueCredential": async (params) =>
-      issueCredential(params as SdJwtIssueCredentialRequest),
-    "hardwareAuthSdJwt.previewDisclosure": async (params) =>
-      previewDisclosure(params as unknown as SdJwtPreviewDisclosureRequest),
-    "hardwareAuthSdJwt.presentCredential": async (params) =>
-      presentCredential(params as unknown as SdJwtPresentCredentialRequest),
-    "hardwareAuthSdJwt.verifyPresentation": async (params) =>
-      verifyPresentation(params as unknown as SdJwtVerifyPresentationRequest),
-    "hardwareAuthSdJwt.deleteCredential": async (params) =>
-      deleteCredential(typeof params["credentialId"] === "string" ? params["credentialId"] : ""),
+    "hardwareAuthSdJwt.beginRegistration": async (p) => beginRegistration(p as HardwareAuthBeginRegistrationRequest),
+    "hardwareAuthSdJwt.beginAssertion": async (p) => beginAssertion(p as HardwareAuthBeginAssertionRequest),
+    "hardwareAuthSdJwt.enrollAuthenticator": async (p) => enrollAuthenticator(p as HardwareAuthEnrollRequest),
+    "hardwareAuthSdJwt.completeRegistration": async (p) => enrollAuthenticator(p as HardwareAuthEnrollRequest),
+    "hardwareAuthSdJwt.revokeAuthenticator": async (p) =>
+      revokeAuthenticator(typeof p["credentialIdB64u"] === "string" ? p["credentialIdB64u"] : ""),
+    "hardwareAuthSdJwt.setHardwareLock": async (p) => setHardwareLock(p["required"] === true),
+    "hardwareAuthSdJwt.verifyPresence": async (p) => verifyPresence(p as HardwareAuthVerifyPresenceRequest),
+    "hardwareAuthSdJwt.evaluateVaultUnlockGate": async (p) =>
+      evaluateVaultUnlockGate({
+        ...(typeof p["receiptId"] === "string" ? { receiptId: p["receiptId"] } : {}),
+        passphraseVerified: p["passphraseVerified"] === true,
+      }),
+    "hardwareAuthSdJwt.evaluateApprovalGate": async (p) =>
+      evaluateHighImpactApprovalGate({
+        approvalId: typeof p["approvalId"] === "string" ? p["approvalId"] : "high-impact-approval",
+        ...(typeof p["receiptId"] === "string" ? { receiptId: p["receiptId"] } : {}),
+        ...(typeof p["method"] === "string"
+          ? { method: p["method"] as "webauthn_uv_proof" | "passphrase_fallback" | "software_prompt" }
+          : {}),
+        passphraseVerified: p["passphraseVerified"] === true,
+      }),
+    "hardwareAuthSdJwt.issueCredential": async (p) => issueCredential(p as SdJwtIssueCredentialRequest),
+    "hardwareAuthSdJwt.previewDisclosure": async (p) =>
+      previewDisclosure(p as unknown as SdJwtPreviewDisclosureRequest),
+    "hardwareAuthSdJwt.presentCredential": async (p) =>
+      presentCredential(p as unknown as SdJwtPresentCredentialRequest),
+    "hardwareAuthSdJwt.verifyPresentation": async (p) =>
+      verifyPresentation(p as unknown as SdJwtVerifyPresentationRequest),
+    "hardwareAuthSdJwt.deleteCredential": async (p) =>
+      deleteCredential(typeof p["credentialId"] === "string" ? p["credentialId"] : ""),
     "hardwareAuthSdJwt.runSelfTest": async () => runSelfTest(),
   });
 
-  // Ensure helper isn't marked unused if someone inspects cold-boot defaults
-  void defaultUnprobedReport;
-
   return {
-    getHardwareAuthManager,
-    getSdJwtVault,
-    getExternalConcierge,
-    getSnapshot,
-    probeHardware,
-    enrollAuthenticator,
-    revokeAuthenticator,
-    setHardwareLock,
-    verifyPresence,
-    issueCredential,
-    previewDisclosure,
-    presentCredential,
-    verifyPresentation,
-    deleteCredential,
-    runSelfTest,
-    releaseLockedCaches,
-    buildRpcHandlers,
+    getHardwareAuthManager, getSdJwtVault, getExternalConcierge, getSnapshot, probeHardware,
+    beginRegistration, beginAssertion, enrollAuthenticator, revokeAuthenticator, setHardwareLock,
+    verifyPresence, evaluateVaultUnlockGate, evaluateHighImpactApprovalGate,
+    verifyHardwareUnlockAssertion, hasActiveHardwareApprovalOrUnlockedPolicy, issueCredential,
+    previewDisclosure, presentCredential, verifyPresentation, deleteCredential, runSelfTest,
+    releaseLockedCaches, buildRpcHandlers,
   };
 }
