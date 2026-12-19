@@ -1,8 +1,6 @@
 import {
-  createCipheriv,
   createDecipheriv,
   createHash,
-  randomBytes,
   randomUUID,
   scryptSync,
   timingSafeEqual,
@@ -11,6 +9,19 @@ import { lstat, mkdir, readFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { z } from "zod";
+import {
+  ANLIFE_LEGACY_CIPHER_SUITE,
+  ANLIFE_PQC_HYBRID_CIPHER_SUITE,
+  AnlifePqcHybridBlockSchema,
+  ML_KEM_768_CIPHERTEXT_BYTES,
+  generateAnlifeHybridKeyPair,
+  openHybridAnlifePayload,
+  sealHybridAnlifePayload,
+  type AnlifeHybridKeyPair,
+  type AnlifeHybridRecipientPrivateKey,
+  type AnlifeHybridRecipientPublicKey,
+  type AnlifePqcHybridBlock,
+} from "./anlifePqcEnvelope.ts";
 import { writeFileDurably } from "./durableFile.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
 import { ErasureReceiptStore } from "./erasureCascade.ts";
@@ -46,6 +57,17 @@ import { PRIVATE_KEY_HEADER_TEST_RE, withoutSecrets } from "./secrets.ts";
  *    - unredacted crash logs (`crash-health.enc`).
  * 4. Destination import re-seals all active compartments under freshly generated local HKDF keys.
  */
+
+export {
+  ANLIFE_LEGACY_CIPHER_SUITE,
+  ANLIFE_PQC_HYBRID_CIPHER_SUITE,
+  ML_KEM_768_CIPHERTEXT_BYTES,
+  generateAnlifeHybridKeyPair,
+  type AnlifeHybridKeyPair,
+  type AnlifeHybridRecipientPrivateKey,
+  type AnlifeHybridRecipientPublicKey,
+  type AnlifePqcHybridBlock,
+};
 
 export const ANLIFE_SCHEMA_VERSION = "astra.companion.v2" as const;
 export const ANLIFE_ENVELOPE_MAGIC = "ASTRANAVI_ANLIFE_V2" as const;
@@ -182,6 +204,9 @@ export const AnlifeEncryptedEnvelopeSchema = z.object({
   schema: z.literal(ANLIFE_SCHEMA_VERSION),
   version: z.literal(2),
   alg: z.literal("aes-256-gcm"),
+  cipherSuite: z
+    .enum([ANLIFE_PQC_HYBRID_CIPHER_SUITE, ANLIFE_LEGACY_CIPHER_SUITE])
+    .optional(),
   kdf: z.literal("scrypt"),
   kdfParams: z.object({
     N: z.number().int().min(2 ** 12).max(2 ** 20),
@@ -195,6 +220,7 @@ export const AnlifeEncryptedEnvelopeSchema = z.object({
   tagB64: z.string().min(16).max(64),
   manifestSha256: z.string().regex(SHA256_HEX_RE),
   ciphertextB64: z.string().min(4),
+  pqcHybrid: AnlifePqcHybridBlockSchema.optional(),
 });
 export type AnlifeEncryptedEnvelope = z.infer<typeof AnlifeEncryptedEnvelopeSchema>;
 
@@ -255,7 +281,9 @@ function assertNoForbiddenCredentials(persona: AnlifePersonaSoul, memoryOs: Anli
 
 export interface ExportAnlifeBundleOptions {
   readonly outputPath: string;
-  readonly passphrase: string;
+  readonly passphrase?: string;
+  readonly recipientPublicKey?: AnlifeHybridRecipientPublicKey;
+  readonly recoveryMasterSecret?: Uint8Array;
   readonly memoryOs: MemoryOsStore;
   readonly personaSoul?: Partial<AnlifePersonaSoul>;
   readonly receiptStore?: ErasureReceiptStore | null;
@@ -271,8 +299,17 @@ export interface AnlifeExportSummary {
   readonly exportedAt: string;
   readonly manifestSha256: string;
   readonly compressedBytes: number;
+  readonly cipherSuite: typeof ANLIFE_PQC_HYBRID_CIPHER_SUITE;
+  readonly pqcHybrid: true;
+  readonly mlKemCiphertextBytes: number;
   readonly counts: AnlifeManifestCounts;
   readonly exclusionsAudit: AnlifeCompanionV2Payload["exclusionsAudit"];
+}
+
+export interface AnlifeVerifyOptions {
+  readonly maxUncompressedBytes?: number;
+  readonly recipientPrivateKey?: AnlifeHybridRecipientPrivateKey;
+  readonly recoveryMasterSecret?: Uint8Array;
 }
 
 export interface AnlifeVerifyResult {
@@ -281,6 +318,9 @@ export interface AnlifeVerifyResult {
   readonly bundleId: string;
   readonly exportedAt: string;
   readonly manifestSha256: string;
+  readonly cipherSuite: typeof ANLIFE_PQC_HYBRID_CIPHER_SUITE | typeof ANLIFE_LEGACY_CIPHER_SUITE;
+  readonly pqcHybrid: boolean;
+  readonly mlKemCiphertextBytes: number;
   readonly counts: AnlifeManifestCounts;
   readonly exclusionsAudit: AnlifeCompanionV2Payload["exclusionsAudit"];
   readonly payload: AnlifeCompanionV2Payload;
@@ -288,7 +328,9 @@ export interface AnlifeVerifyResult {
 
 export interface ImportAnlifeBundleOptions {
   readonly inputPath: string;
-  readonly passphrase: string;
+  readonly passphrase?: string;
+  readonly recipientPrivateKey?: AnlifeHybridRecipientPrivateKey;
+  readonly recoveryMasterSecret?: Uint8Array;
   readonly targetMemoryOs: MemoryOsStore;
   readonly onRestorePersonaSoul?: (persona: AnlifePersonaSoul) => Promise<void> | void;
   readonly maxUncompressedBytes?: number;
@@ -299,6 +341,8 @@ export interface AnlifeImportSummary {
   readonly schema: typeof ANLIFE_SCHEMA_VERSION;
   readonly bundleId: string;
   readonly manifestSha256: string;
+  readonly cipherSuite: typeof ANLIFE_PQC_HYBRID_CIPHER_SUITE | typeof ANLIFE_LEGACY_CIPHER_SUITE;
+  readonly pqcHybrid: boolean;
   readonly importedStats: MemoryOsStats;
   readonly personaRestored: boolean;
   readonly antiResurrectionDigestsCount: number;
@@ -312,7 +356,11 @@ export interface AnlifeImportSummary {
 export async function exportAnlifeBundle(
   options: ExportAnlifeBundleOptions,
 ): Promise<AnlifeExportSummary> {
-  const validPassphrase = requirePassphrase(options.passphrase);
+  const validPassphrase = options.recipientPublicKey
+    ? typeof options.passphrase === "string" && options.passphrase.trim().length > 0
+      ? requirePassphrase(options.passphrase)
+      : undefined
+    : requirePassphrase(options.passphrase);
   if (options.dataDir) {
     await assertExportTargetOutsideDataDir(options.outputPath, options.dataDir);
   }
@@ -449,18 +497,20 @@ export async function exportAnlifeBundle(
   const compressed = gzipSync(plainBytes, { level: 6 });
   plainBytes.fill(0);
 
-  const salt = randomBytes(32);
-  const iv = randomBytes(12);
-  const key = scryptSync(validPassphrase, salt, 32, ANLIFE_DEFAULT_SCRYPT_PARAMS);
-  let ciphertext: Buffer;
-  let tag: Buffer;
+  let sealed: ReturnType<typeof sealHybridAnlifePayload>;
   try {
-    const cipher = createCipheriv("aes-256-gcm", key, iv);
-    cipher.setAAD(buildAnlifeAad(payloadSha256));
-    ciphertext = Buffer.concat([cipher.update(compressed), cipher.final()]);
-    tag = cipher.getAuthTag();
+    sealed = sealHybridAnlifePayload({
+      compressedPayload: compressed,
+      magic: ANLIFE_ENVELOPE_MAGIC,
+      schema: ANLIFE_SCHEMA_VERSION,
+      version: 2,
+      manifestSha256: payloadSha256,
+      ...(validPassphrase ? { passphrase: validPassphrase } : {}),
+      scryptParams: ANLIFE_DEFAULT_SCRYPT_PARAMS,
+      ...(options.recipientPublicKey ? { recipientPublicKey: options.recipientPublicKey } : {}),
+      ...(options.recoveryMasterSecret ? { recoveryMasterSecret: options.recoveryMasterSecret } : {}),
+    });
   } finally {
-    key.fill(0);
     compressed.fill(0);
   }
 
@@ -469,6 +519,7 @@ export async function exportAnlifeBundle(
     schema: ANLIFE_SCHEMA_VERSION,
     version: 2,
     alg: "aes-256-gcm",
+    cipherSuite: sealed.cipherSuite,
     kdf: "scrypt",
     kdfParams: {
       N: ANLIFE_DEFAULT_SCRYPT_PARAMS.N,
@@ -477,11 +528,12 @@ export async function exportAnlifeBundle(
       keyLength: 32,
     },
     compression: "gzip",
-    saltB64: salt.toString("base64"),
-    ivB64: iv.toString("base64"),
-    tagB64: tag.toString("base64"),
+    saltB64: sealed.saltB64,
+    ivB64: sealed.ivB64,
+    tagB64: sealed.tagB64,
     manifestSha256: payloadSha256,
-    ciphertextB64: ciphertext.toString("base64"),
+    ciphertextB64: sealed.ciphertextB64,
+    pqcHybrid: sealed.pqcHybrid,
   });
 
   const envelopeBytes = Buffer.from(`${JSON.stringify(envelope, null, 2)}\n`, "utf8");
@@ -498,6 +550,9 @@ export async function exportAnlifeBundle(
     exportedAt,
     manifestSha256: payloadSha256,
     compressedBytes: envelopeBytes.byteLength,
+    cipherSuite: ANLIFE_PQC_HYBRID_CIPHER_SUITE,
+    pqcHybrid: true,
+    mlKemCiphertextBytes: ML_KEM_768_CIPHERTEXT_BYTES,
     counts,
     exclusionsAudit: fullPayload.exclusionsAudit,
   };
@@ -506,13 +561,18 @@ export async function exportAnlifeBundle(
 /**
  * Verifies, decrypts, decompresses (with bounded gzip-bomb protection), schema-validates,
  * and SHA-256-authenticates a `.anlife` (`astra.companion.v2`) bundle (strictly fail-closed).
+ * Supports hybrid `X25519 + ML-KEM-768` v2 envelopes as well as backward-compatible v1/v2 scrypt envelopes.
  */
 export async function verifyAnlifeBundle(
   inputPath: string,
-  passphrase: string,
-  options: { maxUncompressedBytes?: number } = {},
+  passphrase = "",
+  options: AnlifeVerifyOptions = {},
 ): Promise<AnlifeVerifyResult> {
-  const validPassphrase = requirePassphrase(passphrase);
+  const hasPassphrase = typeof passphrase === "string" && passphrase.trim().length > 0;
+  const validPassphrase =
+    hasPassphrase || (!options.recipientPrivateKey && !options.recoveryMasterSecret)
+      ? requirePassphrase(passphrase)
+      : undefined;
   const st = await lstat(inputPath);
   if (st.isSymbolicLink() || !st.isFile()) {
     throw new Error(`Refused non-regular or symlink .anlife archive: "${inputPath}".`);
@@ -527,14 +587,6 @@ export async function verifyAnlifeBundle(
   const parsedJson = JSON.parse(rawText) as unknown;
   const envelope = AnlifeEncryptedEnvelopeSchema.parse(parsedJson);
 
-  const salt = Buffer.from(envelope.saltB64, "base64");
-  const iv = Buffer.from(envelope.ivB64, "base64");
-  const tag = Buffer.from(envelope.tagB64, "base64");
-  const ciphertext = Buffer.from(envelope.ciphertextB64, "base64");
-  if (salt.length !== 32 || iv.length !== 12 || tag.length !== 16) {
-    throw new Error("Invalid .anlife cryptographic envelope parameter lengths.");
-  }
-
   const maxUncompressed = Math.max(
     1024,
     Math.min(
@@ -543,28 +595,75 @@ export async function verifyAnlifeBundle(
     ),
   );
 
-  const key = scryptSync(validPassphrase, salt, 32, {
-    N: envelope.kdfParams.N,
-    r: envelope.kdfParams.r,
-    p: envelope.kdfParams.p,
-    maxmem: ANLIFE_DEFAULT_SCRYPT_PARAMS.maxmem,
-  });
-
+  const isPqcHybrid = Boolean(envelope.pqcHybrid);
+  const cipherSuite: typeof ANLIFE_PQC_HYBRID_CIPHER_SUITE | typeof ANLIFE_LEGACY_CIPHER_SUITE =
+    isPqcHybrid ? ANLIFE_PQC_HYBRID_CIPHER_SUITE : ANLIFE_LEGACY_CIPHER_SUITE;
   let compressed: Buffer;
-  try {
-    const decipher = createDecipheriv("aes-256-gcm", key, iv);
-    decipher.setAAD(buildAnlifeAad(envelope.manifestSha256));
-    decipher.setAuthTag(tag);
-    compressed = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
-  } catch (err) {
-    throw new Error(
-      `Failed to decrypt or authenticate .anlife archive (wrong passphrase or tampered envelope/AAD): ${
-        err instanceof Error ? err.message : String(err)
-      }`,
-      { cause: err },
-    );
-  } finally {
-    key.fill(0);
+
+  if (envelope.pqcHybrid) {
+    try {
+      compressed = openHybridAnlifePayload({
+        magic: envelope.magic,
+        schema: envelope.schema,
+        version: envelope.version,
+        cipherSuite: envelope.cipherSuite ?? ANLIFE_PQC_HYBRID_CIPHER_SUITE,
+        manifestSha256: envelope.manifestSha256,
+        saltB64: envelope.saltB64,
+        ivB64: envelope.ivB64,
+        tagB64: envelope.tagB64,
+        ciphertextB64: envelope.ciphertextB64,
+        pqcHybrid: envelope.pqcHybrid,
+        scryptParams: {
+          N: envelope.kdfParams.N,
+          r: envelope.kdfParams.r,
+          p: envelope.kdfParams.p,
+          maxmem: ANLIFE_DEFAULT_SCRYPT_PARAMS.maxmem,
+        },
+        ...(validPassphrase ? { passphrase: validPassphrase } : {}),
+        ...(options.recipientPrivateKey ? { recipientPrivateKey: options.recipientPrivateKey } : {}),
+        ...(options.recoveryMasterSecret ? { recoveryMasterSecret: options.recoveryMasterSecret } : {}),
+      });
+    } catch (err) {
+      throw new Error(
+        `Failed to decrypt or authenticate hybrid PQC .anlife archive (wrong key/passphrase or tampered X25519+ML-KEM-768 envelope/AAD): ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+        { cause: err },
+      );
+    }
+  } else {
+    if (envelope.cipherSuite === ANLIFE_PQC_HYBRID_CIPHER_SUITE) {
+      throw new Error("Refused malformed hybrid .anlife archive: missing pqcHybrid KEM block.");
+    }
+    const legacyPass = requirePassphrase(passphrase);
+    const salt = Buffer.from(envelope.saltB64, "base64");
+    const iv = Buffer.from(envelope.ivB64, "base64");
+    const tag = Buffer.from(envelope.tagB64, "base64");
+    const ciphertext = Buffer.from(envelope.ciphertextB64, "base64");
+    if (salt.length !== 32 || iv.length !== 12 || tag.length !== 16) {
+      throw new Error("Invalid .anlife cryptographic envelope parameter lengths.");
+    }
+    const key = scryptSync(legacyPass, salt, 32, {
+      N: envelope.kdfParams.N,
+      r: envelope.kdfParams.r,
+      p: envelope.kdfParams.p,
+      maxmem: ANLIFE_DEFAULT_SCRYPT_PARAMS.maxmem,
+    });
+    try {
+      const decipher = createDecipheriv("aes-256-gcm", key, iv);
+      decipher.setAAD(buildAnlifeAad(envelope.manifestSha256));
+      decipher.setAuthTag(tag);
+      compressed = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+    } catch (err) {
+      throw new Error(
+        `Failed to decrypt or authenticate .anlife archive (wrong passphrase or tampered envelope/AAD): ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+        { cause: err },
+      );
+    } finally {
+      key.fill(0);
+    }
   }
 
   let plainBuf: Buffer;
@@ -623,6 +722,9 @@ export async function verifyAnlifeBundle(
     bundleId: payload.bundleId,
     exportedAt: payload.exportedAt,
     manifestSha256: computedDigest,
+    cipherSuite,
+    pqcHybrid: isPqcHybrid,
+    mlKemCiphertextBytes: isPqcHybrid ? ML_KEM_768_CIPHERTEXT_BYTES : 0,
     counts: payload.manifest.counts,
     exclusionsAudit: payload.exclusionsAudit,
     payload,
@@ -637,10 +739,12 @@ export async function verifyAnlifeBundle(
 export async function importAnlifeBundle(
   options: ImportAnlifeBundleOptions,
 ): Promise<AnlifeImportSummary> {
-  const verified = await verifyAnlifeBundle(options.inputPath, options.passphrase, {
+  const verified = await verifyAnlifeBundle(options.inputPath, options.passphrase ?? "", {
     ...(options.maxUncompressedBytes !== undefined
       ? { maxUncompressedBytes: options.maxUncompressedBytes }
       : {}),
+    ...(options.recipientPrivateKey ? { recipientPrivateKey: options.recipientPrivateKey } : {}),
+    ...(options.recoveryMasterSecret ? { recoveryMasterSecret: options.recoveryMasterSecret } : {}),
   });
 
   const portableSnapshot: MemoryOsPortableExportSnapshot = {
@@ -667,6 +771,8 @@ export async function importAnlifeBundle(
     schema: verified.schema,
     bundleId: verified.bundleId,
     manifestSha256: verified.manifestSha256,
+    cipherSuite: verified.cipherSuite,
+    pqcHybrid: verified.pqcHybrid,
     importedStats,
     personaRestored,
     antiResurrectionDigestsCount:

@@ -156,7 +156,7 @@ export interface SettingsIpcDeps {
   }): Promise<
     | {
         ok: true;
-        method: "recovery-key" | "recovery-envelope" | "passphrase";
+        method: "recovery-key" | "recovery-envelope" | "passphrase" | "slip39";
         reboundToKeyring: boolean;
         passphraseSet?: boolean;
         setAside?: { name: string; why: string }[];

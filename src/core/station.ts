@@ -24,6 +24,7 @@ import type { PinnedMissionView } from "./missionPlan.ts";
 import { MoodStateChannel, type LiveMoodSnapshot } from "./moodStream.ts";
 import type { PostureHint } from "./multimodal.ts";
 import type { CameraBorrowPurpose } from "./phone.ts";
+import { assertPqcTlsHandshake, buildPqcTlsServerOptions } from "./pqcTls.ts";
 import { SealedDocument } from "./sealedFile.ts";
 import { StationAccount } from "./stationAccount.ts";
 import {
@@ -750,20 +751,26 @@ export class Station {
     if (sealed) await rmdir(dir).catch(() => undefined);
 
     const server = createServer(
-      {
+      buildPqcTlsServerOptions({
         cert,
         key,
-        minVersion: "TLSv1.2",
         handshakeTimeout: 10_000,
         requestCert: true,
         rejectUnauthorized: false,
-      },
+      }),
       (request, response) => {
         this.handle(request, response)
           .catch((error: unknown) => answerFailure(request, response, error))
           .catch(() => request.socket.destroy());
       },
     );
+    server.on("secureConnection", (tlsSocket: TLSSocket) => {
+      try {
+        assertPqcTlsHandshake(tlsSocket, { role: "server", context: "Station" });
+      } catch {
+        tlsSocket.destroy();
+      }
+    });
     // A slow or silent caller is hung up on instead of holding a place open.
     server.headersTimeout = 10_000;
     server.requestTimeout = 15_000;
