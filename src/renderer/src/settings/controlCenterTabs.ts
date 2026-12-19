@@ -340,6 +340,11 @@ export function wireControlCenterTabs(options?: {
       options?.onTabChange?.(currentTab);
     }
     if (selectOpts?.focusPanel && currentTab !== "all") {
+      if (typeof window !== "undefined" && typeof window.scrollTo === "function") {
+        window.scrollTo({ top: 0, left: 0, behavior: "auto" });
+      }
+      const mainEl = document.querySelector<HTMLElement>("main");
+      if (mainEl) mainEl.scrollTop = 0;
       const spec = CONTROL_CENTER_TABS.find((t) => t.id === currentTab);
       const firstId = spec?.sections[0];
       if (firstId) {

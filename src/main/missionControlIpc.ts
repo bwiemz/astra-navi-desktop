@@ -22,7 +22,6 @@ import {
   type WorkspaceStatus,
 } from "../core/isolatedWorkspace.ts";
 import { WorkflowSpecSchema } from "../core/workflowRecorder.ts";
-import type { WorkflowRunCheckpoint } from "../core/workflowRunner.ts";
 import { explainWhyRemembered, inferMemorySource } from "../core/learned.ts";
 import type { MemoryKind, MemoryStore } from "../core/memory.ts";
 import type { ApprovalCard, ApprovalDesk } from "../core/missionApproval.ts";
@@ -991,11 +990,6 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
       attachedRuntime?.workflows ??
       getDefaultWorkspaceWorkflowRuntime()?.workflows ??
       null;
-    const resolveTaskRunner = (): NonNullable<WorkspaceWorkflowRuntimeRef["runTask"]> | null =>
-      deps.runTask ??
-      attachedRuntime?.runTask ??
-      getDefaultWorkspaceWorkflowRuntime()?.runTask ??
-      null;
 
     const withRepairs = (
       snapshot: MissionControlM4Snapshot | Promise<MissionControlM4Snapshot>,
@@ -1266,6 +1260,25 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
               return removed
                 ? { ok: true, message: `Removed workflow ${id}.` }
                 : { ok: false, message: `No workflow ${id}.` };
+            }
+            if (sub === "diff" || sub.startsWith("diff:")) {
+              const parts = sub.split(":");
+              const fromVersion = parts[1] !== undefined ? Number(parts[1]) : 1;
+              const toVersion = parts[2] !== undefined ? Number(parts[2]) : 2;
+              if (
+                !Number.isInteger(fromVersion) ||
+                !Number.isInteger(toVersion) ||
+                fromVersion < 1 ||
+                toVersion < 1
+              ) {
+                return { ok: false, message: "Invalid workflow diff versions." };
+              }
+              const diff = await wf.diff(id, fromVersion, toVersion);
+              return {
+                ok: true,
+                message: `Diffed workflow ${id} v${fromVersion}..v${toVersion}.`,
+                result: diff,
+              };
             }
             if (sub === "export") {
               const bundleJson = await wf.exportWorkflow(id);
@@ -1586,179 +1599,6 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
     );
 
     ipcMain.handle(
-      "mc:queue-action",
-      async (
-        event,
-        req: {
-          action: "enqueue" | "pause" | "resume" | "cancel";
-          id?: string;
-          title?: string;
-          task?: string;
-          workflowId?: string;
-          params?: Record<string, unknown>;
-          priority?: number;
-          workspaceId?: string;
-          dryRun?: boolean;
-          approvedStepIds?: string[];
-        },
-      ): Promise<{ ok: boolean; message: string; job?: unknown }> => {
-        if (!fromMissionControlWindow(event)) {
-          return { ok: false, message: "Unauthorized caller." };
-        }
-        const q = resolveQueueMgr();
-        if (!q) return { ok: false, message: "Agent queue unavailable." };
-        try {
-          if (req.action === "enqueue") {
-            const wfRt = resolveWorkflowRt();
-            const workflowId = req.workflowId?.trim();
-            const taskStr = req.task?.trim();
-            if (workflowId && !wfRt) {
-              return {
-                ok: false,
-                message: `Workflow runtime unavailable for "${workflowId}".`,
-              };
-            }
-            const taskRunner = taskStr && !workflowId ? resolveTaskRunner() : null;
-            if (taskStr && !workflowId && !taskRunner) {
-              return {
-                ok: false,
-                message: "Task runner unavailable for queued task.",
-              };
-            }
-            // Step approvals are bound now, to what the steps hold when the job is queued: the
-            // job may run much later, and an edit made meanwhile must not ride on them.
-            const approvedStepIds =
-              workflowId && wfRt && req.approvedStepIds
-                ? wfRt.bindStepApprovals
-                  ? await wfRt.bindStepApprovals(workflowId, req.params, req.approvedStepIds)
-                  : req.approvedStepIds
-                : undefined;
-            // Where an earlier run of this job got to, with what it had read: a resume carries
-            // on from the next step and judges it as the unbroken run would have.
-            let checkpoint: WorkflowRunCheckpoint | undefined;
-            const run =
-              workflowId && wfRt
-                ? async ({
-                    signal,
-                    noteOutsideText,
-                  }: {
-                    signal: AbortSignal;
-                    noteOutsideText: () => void;
-                  }) => {
-                    const res = (await wfRt.run(workflowId, req.params ?? {}, {
-                      ...(req.dryRun !== undefined ? { dryRun: req.dryRun } : {}),
-                      ...(approvedStepIds ? { approvedStepIds } : {}),
-                      signal,
-                      onOutsideText: noteOutsideText,
-                      ...(checkpoint ? { resumeFrom: checkpoint } : {}),
-                      onCheckpoint: (saved) => {
-                        checkpoint = saved;
-                      },
-                    })) as { ok?: boolean; reason?: string };
-                    if (res && res.ok === false) {
-                      throw new Error(res.reason ?? `Workflow "${workflowId}" failed.`);
-                    }
-                    return res;
-                  }
-                : taskStr && taskRunner
-                  ? async ({
-                      job,
-                      signal,
-                      noteOutsideText,
-                    }: {
-                      job: { id: string };
-                      signal: AbortSignal;
-                      noteOutsideText: () => void;
-                    }) =>
-                      // No window control sends a task here: nothing says he typed it (G13 C5).
-                      // A real task box would pass "his" from its own action, with a test.
-                      taskRunner(taskStr, signal, job.id, noteOutsideText, "not-his")
-                  : undefined;
-            const job = await q.enqueue({
-              ...(req.id ? { id: req.id } : {}),
-              title: req.title ?? "",
-              ...(taskStr ? { task: taskStr } : {}),
-              ...(workflowId ? { workflowId } : {}),
-              ...(req.priority !== undefined ? { priority: req.priority } : {}),
-              ...(req.workspaceId ? { workspaceId: req.workspaceId } : {}),
-              // A chat task cannot carry on from where it was stopped: running it again repeats it.
-              ...(!workflowId && taskStr ? { idempotent: false } : {}),
-              ...(run ? { run } : {}),
-            });
-            return { ok: true, message: `Enqueued ${job.id}.`, job };
-          }
-          if (!req.id) return { ok: false, message: "Missing job id." };
-          if (req.action === "pause") {
-            const job = await q.pause(req.id);
-            return { ok: true, message: `Paused ${job.id}.`, job };
-          }
-          if (req.action === "resume") {
-            const job = await q.resume(req.id);
-            const message =
-              job.state === "waiting_approval" && job.note ? job.note : `Resumed ${job.id}.`;
-            return { ok: true, message, job };
-          }
-          if (req.action === "cancel") {
-            const job = await q.cancel(req.id);
-            return { ok: true, message: `Cancelled ${job.id}.`, job };
-          }
-          return { ok: false, message: "Unknown queue action." };
-        } catch (error) {
-          return { ok: false, message: error instanceof Error ? error.message : String(error) };
-        }
-      },
-    );
-
-    ipcMain.handle(
-      "mc:workspace-action",
-      async (
-        event,
-        req: {
-          action: "create" | "watch" | "takeover" | "handback" | "stop";
-          id?: string;
-          name?: string;
-          backend?: string;
-        },
-      ): Promise<{ ok: boolean; message: string; workspace?: unknown }> => {
-        if (!fromMissionControlWindow(event)) {
-          return { ok: false, message: "Unauthorized caller." };
-        }
-        const ws = resolveWorkspaceMgr();
-        if (!ws) return { ok: false, message: "Isolated workspace manager unavailable." };
-        try {
-          if (req.action === "create") {
-            const workspace = await ws.create({
-              ...(req.id ? { id: req.id } : {}),
-              ...(req.name ? { name: req.name } : {}),
-              ...(req.backend ? { backend: req.backend } : {}),
-            });
-            return { ok: true, message: `Created workspace ${workspace.id}.`, workspace };
-          }
-          if (!req.id) return { ok: false, message: "Missing workspace id." };
-          if (req.action === "watch") {
-            const workspace = await ws.watch(req.id);
-            return { ok: true, message: `Watching ${workspace.id}.`, workspace };
-          }
-          if (req.action === "takeover") {
-            const workspace = await ws.takeover(req.id);
-            return { ok: true, message: `Takeover active on ${workspace.id}.`, workspace };
-          }
-          if (req.action === "handback") {
-            const workspace = await ws.handback(req.id);
-            return { ok: true, message: `Handed back ${workspace.id}.`, workspace };
-          }
-          if (req.action === "stop") {
-            const workspace = await ws.stop(req.id);
-            return { ok: true, message: `Stopped ${workspace.id}.`, workspace };
-          }
-          return { ok: false, message: "Unknown workspace action." };
-        } catch (error) {
-          return { ok: false, message: error instanceof Error ? error.message : String(error) };
-        }
-      },
-    );
-
-    ipcMain.handle(
       "mc:workspace-frame",
       async (
         event,
@@ -1803,95 +1643,6 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
         try {
           await ws.sendInput(id, { ...parsedInput.data, source: "user" });
           return { ok: true, message: "Forwarded user takeover input." };
-        } catch (error) {
-          return { ok: false, message: error instanceof Error ? error.message : String(error) };
-        }
-      },
-    );
-
-    ipcMain.handle(
-      "mc:workflow-action",
-      async (
-        event,
-        req: {
-          action: "run" | "cancel" | "diff" | "export" | "import" | "ratify";
-          id?: string;
-          params?: Record<string, unknown>;
-          fromVersion?: number;
-          toVersion?: number;
-          rawOrPath?: string;
-          dryRun?: boolean;
-          approvedStepIds?: string[];
-        },
-      ): Promise<{ ok: boolean; result?: unknown; message: string }> => {
-        if (!fromMissionControlWindow(event)) {
-          return { ok: false, message: "Unauthorized caller." };
-        }
-        const wf = resolveWorkflowRt();
-        if (!wf) return { ok: false, message: "Workflow runner unavailable." };
-        try {
-          if (req.action === "run") {
-            if (!req.id) return { ok: false, message: "Missing workflow id." };
-            const result = (await wf.run(req.id, req.params ?? {}, {
-              ...(req.dryRun !== undefined ? { dryRun: req.dryRun } : {}),
-              ...(req.approvedStepIds ? { approvedStepIds: req.approvedStepIds } : {}),
-            })) as { ok?: boolean; reason?: string } | undefined;
-            try {
-              cachedWorkflowViews = (await wf.list()).map((w) => ({ ...w }));
-            } catch {
-              // ignore refresh failure
-            }
-            const ok = result?.ok !== false;
-            return {
-              ok,
-              result,
-              message: ok
-                ? `Executed workflow ${req.id}.`
-                : (result?.reason ?? `Workflow ${req.id} failed.`),
-            };
-          }
-          if (req.action === "cancel") {
-            if (!req.id) return { ok: false, message: "Missing workflow id." };
-            if (!wf.cancel) return { ok: false, message: "Workflow cancel unavailable." };
-            const { cancelled } = await wf.cancel(req.id);
-            return cancelled.length > 0
-              ? { ok: true, result: cancelled, message: `Cancelled the run of workflow ${req.id}.` }
-              : { ok: false, message: `Workflow ${req.id} is not running.` };
-          }
-          if (req.action === "ratify") {
-            if (!req.id) return { ok: false, message: "Missing workflow id." };
-            if (!wf.ratifyWorkflow) {
-              return { ok: false, message: "Workflow ratification unavailable." };
-            }
-            const spec = await wf.ratifyWorkflow(req.id);
-            try {
-              cachedWorkflowViews = (await wf.list()).map((w) => ({ ...w }));
-            } catch {
-              // ignore refresh failure
-            }
-            return { ok: true, result: spec, message: `Ratified workflow ${req.id}.` };
-          }
-          if (req.action === "diff") {
-            if (!req.id) return { ok: false, message: "Missing workflow id." };
-            const result = await wf.diff(req.id, req.fromVersion ?? 1, req.toVersion ?? 2);
-            return { ok: true, result, message: `Diffed workflow ${req.id}.` };
-          }
-          if (req.action === "export") {
-            if (!req.id) return { ok: false, message: "Missing workflow id." };
-            const bundleJson = await wf.exportWorkflow(req.id);
-            return { ok: true, result: bundleJson, message: `Exported ${req.id}.` };
-          }
-          if (req.action === "import") {
-            if (!req.rawOrPath) return { ok: false, message: "Missing workflow bundle." };
-            const spec = await wf.importWorkflow(req.rawOrPath);
-            try {
-              cachedWorkflowViews = (await wf.list()).map((w) => ({ ...w }));
-            } catch {
-              // ignore refresh failure
-            }
-            return { ok: true, result: spec, message: "Imported workflow bundle." };
-          }
-          return { ok: false, message: "Unknown workflow action." };
         } catch (error) {
           return { ok: false, message: error instanceof Error ? error.message : String(error) };
         }

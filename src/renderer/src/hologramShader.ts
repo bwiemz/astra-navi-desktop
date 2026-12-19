@@ -1546,7 +1546,14 @@ export class CortanaHologramPlugin extends MaterialPluginBase {
   }
 
   override bindForSubMesh(uniformBuffer: UniformBuffer): void {
-    if (!this.enabledFlag) return;
+    if (!this.enabledFlag) {
+      // Keep UBO slots populated even when disabled so Babylon's WebGL2 UBO stays full-sized.
+      uniformBuffer.updateFloat4("uHoloTint", 0, 0, 0, 1);
+      uniformBuffer.updateFloat4("uHoloParams", 2.0, 1.0, 0.0, 0.0);
+      uniformBuffer.updateFloat4("uHoloTime", 0, 0, 0, 0);
+      uniformBuffer.updateFloat4("uHoloFx", 1, 0, 0, 1);
+      return;
+    }
     const opt = this.options;
     uniformBuffer.updateFloat4(
       "uHoloTint",
@@ -2066,6 +2073,7 @@ export class CortanaHologramController {
     for (const mat of materials) {
       if (
         !mat ||
+        mat.getClassName() === "ShaderMaterial" ||
         mat.name.startsWith("room-") ||
         mat.name.includes("cortana-foot-ring") ||
         mat.name.includes("cortana-data-motes")
@@ -2077,6 +2085,8 @@ export class CortanaHologramController {
         try {
           plugin = new CortanaHologramPlugin(mat, this.options);
           this.plugins.set(mat, plugin);
+          // Rebuild material defines & UBO layout when attached after initial render.
+          plugin.markAllDefinesAsDirty();
         } catch {
           continue;
         }
@@ -2293,13 +2303,14 @@ export class MmdAnimeRimPlugin extends MaterialPluginBase {
       "MmdAnimeRimPlugin",
       190,
       {
-        MMD_ANIME_RIM: true,
+        MMD_ANIME_RIM: role !== "holo" && role !== "lash",
         MMD_ANIME_EYE_PARALLAX: role === "eyes",
       },
       true,
       true,
     );
     this.role = role;
+    this.enabledFlag = role !== "holo" && role !== "lash";
     this.rimTint =
       role === "face"
         ? [1.0, 0.92, 0.90]
@@ -2585,7 +2596,9 @@ export class MmdAnimeShaderController {
     for (const mat of materials) {
       if (!mat) continue;
       const role = classifyMmdAnimeMaterialRole(mat.name);
-      if (role === "holo" || role === "lash") continue;
+      // Attach even for `holo`/`lash` so every PMX material shares the same WebGL2 Material UBO
+      // byte layout (prevents GL_INVALID_OPERATION when Cortana Hologram shares an Effect).
+      // MmdAnimeRimPlugin itself bypasses shading for `holo`/`lash` in prepareDefines/bindForSubMesh.
       let plugin = this.plugins.get(mat);
       if (!plugin) {
         try {

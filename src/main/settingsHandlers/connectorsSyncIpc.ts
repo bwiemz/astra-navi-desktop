@@ -250,6 +250,7 @@ export interface ConnectorsSyncIpcDeps {
   settingsView: () => SettingsView;
   connectorsViewNow: () => ConnectorStatusView[];
   syncStatusViewNow: () => SyncSettingsSummaryView;
+  refreshSyncStatus?: () => Promise<SyncSettingsSummaryView | null>;
   memoryStore: () => MemoryStore | null;
   encryptedStore?: () => EncryptedStore | null;
   connectorManager?: () => MemoryConnectorManager | null;
@@ -276,16 +277,16 @@ export interface ConnectorsSyncIpcDeps {
     }
   >;
   syncPairBegin?: () => Promise<PairingCodeInfo>;
-  syncPairCancel?: () => boolean;
+  syncPairCancel?: () => boolean | Promise<boolean>;
   syncPairConfirmIncoming?: (nodeId: string) => Promise<ConfirmIncomingResult>;
-  syncPairRejectIncoming?: (nodeId?: string) => boolean;
+  syncPairRejectIncoming?: (nodeId?: string) => boolean | Promise<boolean>;
   syncPairJoinStart?: (input: {
     endpoint: string;
     code: string;
     label?: string;
   }) => Promise<PendingOutgoingPairing>;
   syncPairJoinConfirm?: (ticket: string) => Promise<PairedDeviceInfo>;
-  syncPairJoinCancel?: (ticket?: string) => boolean;
+  syncPairJoinCancel?: (ticket?: string) => boolean | Promise<boolean>;
   syncRunNow?: () => Promise<SyncRunResultView>;
   syncUnpairPeer?: (peerId: string) => Promise<{ ok: boolean; peerId: string }>;
   revokeDeviceEverywhere?: (
@@ -653,8 +654,9 @@ export function registerConnectorsSyncIpc(deps: ConnectorsSyncIpcDeps): Connecto
       ? "Her data is locked, so E2E sync pairing cannot run until it is unlocked."
       : null;
 
-  ipcMain.handle("settings:sync-status", (event): SyncSettingsSummaryView => {
+  ipcMain.handle("settings:sync-status", async (event): Promise<SyncSettingsSummaryView> => {
     assertSettingsWindow(event);
+    await deps.refreshSyncStatus?.().catch(() => undefined);
     return syncStatusViewNow();
   });
 
@@ -673,6 +675,7 @@ export function registerConnectorsSyncIpc(deps: ConnectorsSyncIpcDeps): Connecto
       }
       try {
         const info = await deps.syncPairBegin();
+        await deps.refreshSyncStatus?.().catch(() => undefined);
         return { ok: true, info, view: settingsView() };
       } catch (error) {
         return { ok: false, error: syncErrorMessage(error) };
@@ -682,10 +685,13 @@ export function registerConnectorsSyncIpc(deps: ConnectorsSyncIpcDeps): Connecto
 
   ipcMain.handle(
     "settings:sync-pair-cancel",
-    (event): { ok: true; cancelled: boolean; view: SettingsView } | { ok: false; error: string } => {
+    async (
+      event,
+    ): Promise<{ ok: true; cancelled: boolean; view: SettingsView } | { ok: false; error: string }> => {
       assertSettingsWindow(event);
       try {
-        const cancelled = deps.syncPairCancel?.() ?? false;
+        const cancelled = (await deps.syncPairCancel?.()) ?? false;
+        await deps.refreshSyncStatus?.().catch(() => undefined);
         return { ok: true, cancelled, view: settingsView() };
       } catch (error) {
         return { ok: false, error: syncErrorMessage(error) };
@@ -714,6 +720,7 @@ export function registerConnectorsSyncIpc(deps: ConnectorsSyncIpcDeps): Connecto
       }
       try {
         const res = await deps.syncPairConfirmIncoming(parsed.data.nodeId);
+        await deps.refreshSyncStatus?.().catch(() => undefined);
         return {
           ok: true,
           status: res.status,
@@ -728,17 +735,18 @@ export function registerConnectorsSyncIpc(deps: ConnectorsSyncIpcDeps): Connecto
 
   ipcMain.handle(
     "settings:sync-pair-reject-incoming",
-    (
+    async (
       event,
       raw: unknown,
-    ): { ok: true; rejected: boolean; view: SettingsView } | { ok: false; error: string } => {
+    ): Promise<{ ok: true; rejected: boolean; view: SettingsView } | { ok: false; error: string }> => {
       assertSettingsWindow(event);
       const parsed = SyncPairIncomingRejectSchema.safeParse(raw ?? {});
       if (!parsed.success) {
         return { ok: false, error: "Invalid pairing rejection request." };
       }
       try {
-        const rejected = deps.syncPairRejectIncoming?.(parsed.data.nodeId) ?? false;
+        const rejected = (await deps.syncPairRejectIncoming?.(parsed.data.nodeId)) ?? false;
+        await deps.refreshSyncStatus?.().catch(() => undefined);
         return { ok: true, rejected, view: settingsView() };
       } catch (error) {
         return { ok: false, error: syncErrorMessage(error) };
@@ -773,6 +781,7 @@ export function registerConnectorsSyncIpc(deps: ConnectorsSyncIpcDeps): Connecto
           code: parsed.data.code,
           ...(parsed.data.label ? { label: parsed.data.label } : {}),
         });
+        await deps.refreshSyncStatus?.().catch(() => undefined);
         return { ok: true, pending, view: settingsView() };
       } catch (error) {
         return { ok: false, error: syncErrorMessage(error) };
@@ -800,6 +809,7 @@ export function registerConnectorsSyncIpc(deps: ConnectorsSyncIpcDeps): Connecto
       }
       try {
         const peer = await deps.syncPairJoinConfirm(parsed.data.ticket);
+        await deps.refreshSyncStatus?.().catch(() => undefined);
         return { ok: true, peer, view: settingsView() };
       } catch (error) {
         return { ok: false, error: syncErrorMessage(error) };
@@ -809,17 +819,18 @@ export function registerConnectorsSyncIpc(deps: ConnectorsSyncIpcDeps): Connecto
 
   ipcMain.handle(
     "settings:sync-pair-join-cancel",
-    (
+    async (
       event,
       raw: unknown,
-    ): { ok: true; cancelled: boolean; view: SettingsView } | { ok: false; error: string } => {
+    ): Promise<{ ok: true; cancelled: boolean; view: SettingsView } | { ok: false; error: string }> => {
       assertSettingsWindow(event);
       const parsed = SyncPairJoinCancelSchema.safeParse(raw ?? {});
       if (!parsed.success) {
         return { ok: false, error: "Invalid cancel pairing request." };
       }
       try {
-        const cancelled = deps.syncPairJoinCancel?.(parsed.data.ticket) ?? false;
+        const cancelled = (await deps.syncPairJoinCancel?.(parsed.data.ticket)) ?? false;
+        await deps.refreshSyncStatus?.().catch(() => undefined);
         return { ok: true, cancelled, view: settingsView() };
       } catch (error) {
         return { ok: false, error: syncErrorMessage(error) };
@@ -843,6 +854,7 @@ export function registerConnectorsSyncIpc(deps: ConnectorsSyncIpcDeps): Connecto
       try {
         const result = await deps.syncRunNow();
         if (result.memoryApplied > 0) deps.onMemoryChanged?.();
+        await deps.refreshSyncStatus?.().catch(() => undefined);
         return { ok: true, result, view: settingsView() };
       } catch (error) {
         return { ok: false, error: syncErrorMessage(error) };
@@ -871,6 +883,7 @@ export function registerConnectorsSyncIpc(deps: ConnectorsSyncIpcDeps): Connecto
         if (!res.ok) {
           return { ok: false, error: `No paired device found with id "${parsed.data.peerId}".` };
         }
+        await deps.refreshSyncStatus?.().catch(() => undefined);
         return { ok: true, peerId: res.peerId, view: settingsView() };
       } catch (error) {
         return { ok: false, error: syncErrorMessage(error) };

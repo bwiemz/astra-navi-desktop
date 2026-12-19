@@ -72,19 +72,31 @@ export function renderAgentQueuePanel(
     prioInput.min = "0";
     prioInput.max = "100";
     prioInput.setAttribute("aria-label", "Job priority");
+    prioInput.title = "Priority (0–100, higher runs first)";
     const addBtn = el("button", "btn-primary", "Add job");
     addBtn.type = "button";
     addBtn.addEventListener("click", () => {
       const title = titleInput.value.trim();
-      if (!title) return;
+      if (!title) {
+        titleInput.setCustomValidity("Enter a job title before adding.");
+        titleInput.reportValidity();
+        return;
+      }
+      titleInput.setCustomValidity("");
       addBtn.disabled = true;
       const prio = Number(prioInput.value);
-      void onEnqueue(title, Number.isFinite(prio) ? prio : 0).finally(() => {
-        titleInput.value = "";
-        addBtn.disabled = false;
-      });
+      void Promise.resolve(onEnqueue(title, Number.isFinite(prio) ? prio : 0))
+        .then(() => {
+          titleInput.value = "";
+        })
+        .finally(() => {
+          addBtn.disabled = false;
+        });
     });
-    form.append(titleInput, prioInput, addBtn);
+    titleInput.addEventListener("input", () => titleInput.setCustomValidity(""));
+    const prioLabel = el("label", "muted");
+    prioLabel.append(el("span", "", "Priority "), prioInput);
+    form.append(titleInput, prioLabel, addBtn);
     card.appendChild(form);
   }
 
@@ -128,7 +140,9 @@ export function renderAgentQueuePanel(
       pauseBtn.type = "button";
       pauseBtn.addEventListener("click", () => {
         pauseBtn.disabled = true;
-        void handlers.onPause(job.id);
+        void Promise.resolve(handlers.onPause(job.id)).finally(() => {
+          pauseBtn.disabled = false;
+        });
       });
       actions.appendChild(pauseBtn);
     }
@@ -142,7 +156,9 @@ export function renderAgentQueuePanel(
       resumeBtn.type = "button";
       resumeBtn.addEventListener("click", () => {
         resumeBtn.disabled = true;
-        void handlers.onResume(job.id);
+        void Promise.resolve(handlers.onResume(job.id)).finally(() => {
+          resumeBtn.disabled = false;
+        });
       });
       actions.appendChild(resumeBtn);
     }
@@ -152,7 +168,9 @@ export function renderAgentQueuePanel(
       cancelBtn.type = "button";
       cancelBtn.addEventListener("click", () => {
         cancelBtn.disabled = true;
-        void handlers.onCancel(job.id);
+        void Promise.resolve(handlers.onCancel(job.id)).finally(() => {
+          cancelBtn.disabled = false;
+        });
       });
       actions.appendChild(cancelBtn);
     }

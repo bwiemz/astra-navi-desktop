@@ -150,6 +150,10 @@ export function renderWorkflowsPanel(
             diffPre.textContent = text || "(no differences)";
             diffPre.hidden = false;
           })
+          .catch((err: unknown) => {
+            diffPre.textContent = `Could not load diff: ${err instanceof Error ? err.message : String(err)}`;
+            diffPre.hidden = false;
+          })
           .finally(() => {
             diffBtn.disabled = false;
           });

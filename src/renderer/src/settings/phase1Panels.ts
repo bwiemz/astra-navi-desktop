@@ -691,18 +691,37 @@ function mountVoiceSectionPanel(
     gpuStatusLine.textContent = backendText;
   };
 
+  let lastMicValue = micSelect.value;
+  micSelect.addEventListener("focus", () => {
+    lastMicValue = micSelect.value;
+  });
   micSelect.addEventListener("change", () => {
     if (!bridge.selectMicDevice) return;
+    const prevValue = lastMicValue;
+    const nextValue = micSelect.value;
     const selectedOpt = micSelect.selectedOptions[0];
+    micSelect.disabled = true;
     void bridge
       .selectMicDevice({
-        preferredDeviceId: micSelect.value || "default",
+        preferredDeviceId: nextValue || "default",
         preferredLabel: selectedOpt?.textContent ?? undefined,
       })
-      .then(() => {
-        roomStatus.textContent = `Selected microphone: ${selectedOpt?.textContent ?? micSelect.value}.`;
+      .then((res) => {
+        if (res && typeof res === "object" && "ok" in res && res.ok === false) {
+          micSelect.value = prevValue;
+          roomStatus.textContent = "Could not select microphone.";
+          return;
+        }
+        lastMicValue = nextValue;
+        roomStatus.textContent = `Selected microphone: ${selectedOpt?.textContent ?? nextValue}.`;
       })
-      .catch(() => undefined);
+      .catch((err: unknown) => {
+        micSelect.value = prevValue;
+        roomStatus.textContent = `Could not select microphone: ${err instanceof Error ? err.message : String(err)}`;
+      })
+      .finally(() => {
+        micSelect.disabled = false;
+      });
   });
 
   const onDraftChange = (): void => {
@@ -950,15 +969,36 @@ function mountAudioCalibrationPanel(bridge: SettingsBridge): void {
     ttsLine.textContent = `Expressive GPU TTS: ${status.activeBackend} (mode=${status.mode}, scope=${status.endpointScope}, tier=${status.vramTier ?? "unknown"}, reason=${status.lastFallbackReason}${pin}${latency})`;
   };
 
+  let lastDevMicValue = micSelect.value;
+  micSelect.addEventListener("focus", () => {
+    lastDevMicValue = micSelect.value;
+  });
   micSelect.addEventListener("change", () => {
     if (!bridge.selectMicDevice) return;
+    const prevValue = lastDevMicValue;
+    const nextValue = micSelect.value;
     const selectedOpt = micSelect.selectedOptions[0];
+    micSelect.disabled = true;
     void bridge
       .selectMicDevice({
-        preferredDeviceId: micSelect.value || "default",
+        preferredDeviceId: nextValue || "default",
         preferredLabel: selectedOpt?.textContent ?? undefined,
       })
-      .catch(() => undefined);
+      .then((res) => {
+        if (res && typeof res === "object" && "ok" in res && res.ok === false) {
+          micSelect.value = prevValue;
+          micLine.textContent = "Microphone selection rejected.";
+          return;
+        }
+        lastDevMicValue = nextValue;
+      })
+      .catch((err: unknown) => {
+        micSelect.value = prevValue;
+        micLine.textContent = `Microphone selection failed: ${err instanceof Error ? err.message : String(err)}`;
+      })
+      .finally(() => {
+        micSelect.disabled = false;
+      });
   });
 
   const refresh = (): void => {

@@ -170,7 +170,11 @@ export function mountUpdatesDiagnosticsPanel(
       if (crashOptInCheckbox) crashOptInCheckbox.checked = status.crashReportsEnabled;
       if (crashHealthSummaryEl) {
         const pct = (status.crashFreeSessionRate * 100).toFixed(1);
-        crashHealthSummaryEl.textContent = `Crash-free sessions: ${pct}% (${status.cleanSessions}/${status.cleanSessions + status.crashedSessions}) · Stored crashes: ${status.storedCrashCount} · Crashpad summaries: ${status.crashpadSummaryCount ?? 0} · Exports: ${status.approvedExportsCount}`;
+        const uncleanLabel =
+          status.crashedSessions === 1
+            ? "1 unclean exit"
+            : `${status.crashedSessions} unclean exits`;
+        crashHealthSummaryEl.textContent = `Crash-free sessions: ${pct}% (${status.cleanSessions}/${status.cleanSessions + status.crashedSessions}, ${uncleanLabel}) · Stored crashes: ${status.storedCrashCount} · Crashpad summaries: ${status.crashpadSummaryCount ?? 0} · Exports: ${status.approvedExportsCount}`;
       }
     } catch (error) {
       if (crashHealthSummaryEl) {

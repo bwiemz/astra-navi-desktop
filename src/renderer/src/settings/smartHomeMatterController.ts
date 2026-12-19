@@ -105,6 +105,7 @@ export function mountSmartHomeMatterPanel(
             readBtn.textContent = "Read State";
             readBtn.addEventListener("click", () => {
               const targetCluster = dev.clusters[0]?.name ?? "OnOff";
+              readBtn.disabled = true;
               void api
                 .readCluster({ nodeId: dev.nodeId, cluster: targetCluster })
                 .then((res) => {
@@ -114,6 +115,14 @@ export function mountSmartHomeMatterPanel(
                       ? `Read ${dev.nodeId}.${targetCluster}: ${JSON.stringify(res.result?.attributes ?? {})}`
                       : `Read failed: ${res.error ?? "unknown error"}`;
                   }
+                })
+                .catch((err: unknown) => {
+                  if (statusLine) {
+                    statusLine.textContent = `Read failed: ${err instanceof Error ? err.message : String(err)}`;
+                  }
+                })
+                .finally(() => {
+                  readBtn.disabled = false;
                 });
             });
 
@@ -122,6 +131,7 @@ export function mountSmartHomeMatterPanel(
             toggleBtn.className = "quiet";
             toggleBtn.textContent = "Toggle On/Off";
             toggleBtn.addEventListener("click", () => {
+              toggleBtn.disabled = true;
               void api
                 .invokeCommand({
                   nodeId: dev.nodeId,
@@ -136,6 +146,14 @@ export function mountSmartHomeMatterPanel(
                       ? `Toggled ${dev.name} (${dev.nodeId}).`
                       : `Toggle refused: ${res.error ?? "unknown error"}`;
                   }
+                })
+                .catch((err: unknown) => {
+                  if (statusLine) {
+                    statusLine.textContent = `Toggle failed: ${err instanceof Error ? err.message : String(err)}`;
+                  }
+                })
+                .finally(() => {
+                  toggleBtn.disabled = false;
                 });
             });
 
@@ -144,14 +162,25 @@ export function mountSmartHomeMatterPanel(
             removeBtn.className = "danger";
             removeBtn.textContent = "Remove";
             removeBtn.addEventListener("click", () => {
-              void api.removeDevice(dev.nodeId).then((res) => {
-                if (res.status) renderState(res.status, res.auditLog ?? auditLog);
-                if (statusLine) {
-                  statusLine.textContent = res.ok
-                    ? `Removed Matter device ${dev.nodeId}.`
-                    : `Remove failed: ${res.error ?? "unknown error"}`;
-                }
-              });
+              removeBtn.disabled = true;
+              void api
+                .removeDevice(dev.nodeId)
+                .then((res) => {
+                  if (res.status) renderState(res.status, res.auditLog ?? auditLog);
+                  if (statusLine) {
+                    statusLine.textContent = res.ok
+                      ? `Removed Matter device ${dev.nodeId}.`
+                      : `Remove failed: ${res.error ?? "unknown error"}`;
+                  }
+                })
+                .catch((err: unknown) => {
+                  if (statusLine) {
+                    statusLine.textContent = `Remove failed: ${err instanceof Error ? err.message : String(err)}`;
+                  }
+                })
+                .finally(() => {
+                  removeBtn.disabled = false;
+                });
             });
 
             actions.append(readBtn, toggleBtn, removeBtn);
@@ -224,39 +253,61 @@ export function mountSmartHomeMatterPanel(
       return;
     }
     if (commissionFeedback) commissionFeedback.textContent = "Commissioning over PASE/CASE...";
-    const res = await api.commissionWithCode({
-      pairingCode,
-      name,
-      ...(host ? { host } : {}),
-      ...(Number.isFinite(portNum) && portNum > 0 ? { port: Math.trunc(portNum) } : {}),
-      capabilityScopes,
-    });
-    if (res.ok) {
-      if (commissionFeedback) {
-        commissionFeedback.textContent = `Commissioned ${res.result?.name ?? name}.`;
+    commissionBtn.disabled = true;
+    try {
+      const res = await api.commissionWithCode({
+        pairingCode,
+        name,
+        ...(host ? { host } : {}),
+        ...(Number.isFinite(portNum) && portNum > 0 ? { port: Math.trunc(portNum) } : {}),
+        capabilityScopes,
+      });
+      if (res.ok) {
+        if (commissionFeedback) {
+          commissionFeedback.textContent = `Commissioned ${res.result?.name ?? name}.`;
+        }
+        if (pairingCodeEl) pairingCodeEl.value = "";
+      } else if (commissionFeedback) {
+        commissionFeedback.textContent = res.error ?? "Commissioning failed.";
       }
-      if (pairingCodeEl) pairingCodeEl.value = "";
-    } else if (commissionFeedback) {
-      commissionFeedback.textContent = res.error ?? "Commissioning failed.";
-    }
-    if (res.status) {
-      renderState(res.status, res.auditLog ?? []);
+      if (res.status) {
+        renderState(res.status, res.auditLog ?? []);
+      }
+    } catch (err: unknown) {
+      if (commissionFeedback) {
+        commissionFeedback.textContent = `Commissioning failed: ${err instanceof Error ? err.message : String(err)}`;
+      }
+    } finally {
+      commissionBtn.disabled = false;
     }
   });
 
   expCamerasToggle?.addEventListener("change", async () => {
     const want = expCamerasToggle.checked;
-    const res = await api.setExperimentalCameras({
-      enabled: want,
-      captainOptIn: want,
-    });
-    if (!res.ok && statusLine) {
-      statusLine.textContent = res.error ?? "Could not update Matter camera setting.";
-    }
-    if (res.status) {
-      renderState(res.status, res.auditLog ?? []);
-    } else {
-      await refresh();
+    expCamerasToggle.disabled = true;
+    try {
+      const res = await api.setExperimentalCameras({
+        enabled: want,
+        captainOptIn: want,
+      });
+      if (!res.ok) {
+        expCamerasToggle.checked = !want;
+        if (statusLine) {
+          statusLine.textContent = res.error ?? "Could not update Matter camera setting.";
+        }
+      }
+      if (res.status) {
+        renderState(res.status, res.auditLog ?? []);
+      } else {
+        await refresh();
+      }
+    } catch (err: unknown) {
+      expCamerasToggle.checked = !want;
+      if (statusLine) {
+        statusLine.textContent = err instanceof Error ? err.message : String(err);
+      }
+    } finally {
+      expCamerasToggle.disabled = false;
     }
   });
 

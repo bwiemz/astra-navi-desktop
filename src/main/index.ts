@@ -789,7 +789,11 @@ function appState(showNotice: boolean): AppState {
     musicReactive: config.value.musicReactive,
     magneticChatState: config.value.magneticChat ?? null,
     windowPerching: config.value.windowPerching,
-    liveSubtitles: config.value.liveSubtitles.enabled,
+    liveSubtitles: (() => {
+      if (!config.value.liveSubtitles.enabled) return false;
+      const st = getEffectiveSubtitlesStatus().state;
+      return st !== "model-missing" && st !== "unavailable";
+    })(),
     clickThrough,
     inferenceBackend:
       daemon?.getEffectiveInferenceLocality() ??
@@ -1600,13 +1604,13 @@ function onEngineStatus(status: EngineStatus): void {
     sendPresence();
   }
   const prevDownloading = brainDownloading !== null;
-  if (status.stage === "downloading") {
+  if (status.stage === "downloading" && !status.paused && !status.error) {
     brainDownloading = {
       label: status.label,
       progress: status.total > 0 ? status.received / status.total : null,
     };
     sendToWindow("app:state", appState(false));
-  } else if (prevDownloading && (status.stage === "ready" || status.stage === "resting")) {
+  } else if (prevDownloading) {
     brainDownloading = null;
     sendToWindow("app:state", appState(false));
   }

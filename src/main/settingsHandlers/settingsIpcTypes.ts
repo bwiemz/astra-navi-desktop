@@ -32,6 +32,7 @@ import type { MemoryOsStore } from "../../core/memoryOs.ts";
 import type { MigrationImportReport, MigrationSourceKind } from "../../core/migrationImport.ts";
 import type { MissionBoard } from "../../core/missionPlan.ts";
 import type { ModelRouter } from "../../core/modelRouter.ts";
+import type { SkillEvolutionAdmissionController } from "../../core/skillEvolution.ts";
 import type { NoticeWatch } from "../../core/notices.ts";
 import type { OfflineState } from "../../core/offlineCoordinator.ts";
 import type { OnnxSpanVerifierStatus } from "../../core/onnxSpanVerifier.ts";
@@ -201,6 +202,7 @@ export interface SettingsIpcDeps {
   onConnectorsChanged?(): Promise<void>;
   dreamingStatus?(): DreamingStatusView;
   memoryDreamer?(): MemoryDreamer | null;
+  skillEvolutionController?(): SkillEvolutionAdmissionController | null;
   onDreamingChanged?(): void;
   runDreamingNow?(): Promise<DreamingReport>;
   offlineState?(): OfflineState | null;
@@ -216,17 +218,18 @@ export interface SettingsIpcDeps {
     skippedOffline: boolean;
   }>;
   syncStatus?(): SyncSettingsSummaryView;
+  refreshSyncStatus?(): Promise<SyncSettingsSummaryView | null>;
   syncPairBegin?(): Promise<PairingCodeInfo>;
-  syncPairCancel?(): boolean;
+  syncPairCancel?(): boolean | Promise<boolean>;
   syncPairConfirmIncoming?(nodeId: string): Promise<ConfirmIncomingResult>;
-  syncPairRejectIncoming?(nodeId?: string): boolean;
+  syncPairRejectIncoming?(nodeId?: string): boolean | Promise<boolean>;
   syncPairJoinStart?(input: {
     endpoint: string;
     code: string;
     label?: string;
   }): Promise<PendingOutgoingPairing>;
   syncPairJoinConfirm?(ticket: string): Promise<PairedDeviceInfo>;
-  syncPairJoinCancel?(ticket?: string): boolean;
+  syncPairJoinCancel?(ticket?: string): boolean | Promise<boolean>;
   syncRunNow?(): Promise<SyncRunResultView>;
   syncUnpairPeer?(peerId: string): Promise<{ ok: boolean; peerId: string }>;
   revokeDeviceEverywhere?(

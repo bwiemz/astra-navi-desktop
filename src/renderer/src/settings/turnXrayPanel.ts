@@ -709,7 +709,7 @@ export function enhanceDoctorStatusPanel(
         .then((report) => {
           renderDoctorReport(report, summaryEl, listEl);
           const fixableCount = report.findings.filter((f) => f.fixable && !f.fixed).length;
-          summaryEl.textContent = `${summaryEl.textContent} (Fix IPC hook not wired yet — ${fixableCount} safe fixable finding(s); run "astra doctor --fix" in terminal or wire settings:doctor-fix.)`;
+          summaryEl.textContent = `${summaryEl.textContent} (Safe auto-fix is unavailable right now — ${fixableCount} fixable finding(s); run "astra doctor --fix" in terminal.)`;
         })
         .catch((err: unknown) => {
           summaryEl.textContent = errorMessage(err, "Doctor diagnostics unavailable right now.");
@@ -721,7 +721,7 @@ export function enhanceDoctorStatusPanel(
     }
 
     summaryEl.textContent =
-      'Doctor Fix IPC hook not wired yet — run "astra doctor --fix" in terminal for fail-closed safe repairs.';
+      'Safe auto-fix is unavailable right now — run "astra doctor --fix" in terminal.';
     fixBtn.disabled = encryptionLocked;
   });
 

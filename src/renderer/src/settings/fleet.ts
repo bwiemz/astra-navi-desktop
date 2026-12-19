@@ -187,6 +187,10 @@ export function wireFleet(onView: (fresh: SettingsView) => void): void {
       });
   });
   element<HTMLButtonElement>("machine-yes").addEventListener("click", () => {
+    const yesBtn = element<HTMLButtonElement>("machine-yes");
+    const noBtn = element<HTMLButtonElement>("machine-no");
+    yesBtn.disabled = true;
+    noBtn.disabled = true;
     bridge
       .addMachine(machineTicket)
       .then((view) => {
@@ -196,7 +200,11 @@ export function wireFleet(onView: (fresh: SettingsView) => void): void {
         resetMachineForm("Added. Now let her key in: use one of the buttons beside it above.");
         onView(view);
       })
-      .catch(() => resetMachineForm("That took too long. Look for the machine again."));
+      .catch(() => resetMachineForm("That took too long. Look for the machine again."))
+      .finally(() => {
+        yesBtn.disabled = false;
+        noBtn.disabled = false;
+      });
   });
   element<HTMLButtonElement>("machine-no").addEventListener("click", () => resetMachineForm());
 }

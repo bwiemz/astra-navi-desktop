@@ -171,9 +171,16 @@ export function renderWorkbenchXrayPanel(
       const btn = el("button", "btn-primary", "Keep First & Drop Stale");
       btn.type = "button";
       btn.addEventListener("click", async () => {
-        const res = await handlers.studio.resolveMemoryConflict(keepId, dropIds);
-        handlers.setStatus(res.message);
-        await handlers.refresh();
+        btn.disabled = true;
+        try {
+          const res = await handlers.studio.resolveMemoryConflict(keepId, dropIds);
+          handlers.setStatus(res.message);
+          await handlers.refresh();
+        } catch (err) {
+          handlers.setStatus(err instanceof Error ? err.message : String(err));
+        } finally {
+          btn.disabled = false;
+        }
       });
       row.append(btn);
     }
@@ -185,9 +192,16 @@ export function renderWorkbenchXrayPanel(
     const btn = el("button", undefined, "Keep A, Remove B");
     btn.type = "button";
     btn.addEventListener("click", async () => {
-      const res = await handlers.studio.resolveMemoryConflict(pair.aId, [pair.bId]);
-      handlers.setStatus(res.message);
-      await handlers.refresh();
+      btn.disabled = true;
+      try {
+        const res = await handlers.studio.resolveMemoryConflict(pair.aId, [pair.bId]);
+        handlers.setStatus(res.message);
+        await handlers.refresh();
+      } catch (err) {
+        handlers.setStatus(err instanceof Error ? err.message : String(err));
+      } finally {
+        btn.disabled = false;
+      }
     });
     row.append(btn);
     auditCard.append(row);

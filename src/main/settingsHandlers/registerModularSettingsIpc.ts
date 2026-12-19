@@ -251,6 +251,7 @@ export function registerModularSettingsIpc(ctx: {
     settingsView,
     connectorsViewNow: () => buildConnectorsStatusView(deps),
     syncStatusViewNow: ctx.syncStatusViewNow,
+    refreshSyncStatus: deps.refreshSyncStatus,
     memoryStore: deps.memoryStore,
     encryptedStore: deps.encryptedStore,
     connectorManager: deps.connectorManager,
@@ -307,6 +308,7 @@ export function registerModularSettingsIpc(ctx: {
     memoryStore: deps.memoryStore,
     mcpHub: deps.mcpHub,
     getNeuralAnimationStatus: deps.getNeuralAnimationStatus,
+    skillEvolutionController: deps.skillEvolutionController,
     attachedClient: deps.attachedClient,
   });
 

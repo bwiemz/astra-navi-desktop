@@ -673,16 +673,40 @@ export function mountAvatarStudioPanel(
   };
 
   openBtn.addEventListener("click", () => {
-    void openStudio(currentMode).catch(() => undefined);
+    openBtn.disabled = true;
+    void openStudio(currentMode)
+      .catch((err: unknown) => {
+        statusLine.textContent = `Could not open Avatar Studio: ${err instanceof Error ? err.message : String(err)}`;
+      })
+      .finally(() => {
+        openBtn.disabled = false;
+      });
   });
 
   closeBtn.addEventListener("click", () => {
-    void closeStudio("avatar-studio-close-btn").catch(() => undefined);
+    closeBtn.disabled = true;
+    void closeStudio("avatar-studio-close-btn")
+      .catch((err: unknown) => {
+        statusLine.textContent = `Could not close Avatar Studio: ${err instanceof Error ? err.message : String(err)}`;
+      })
+      .finally(() => {
+        closeBtn.disabled = false;
+      });
   });
 
   modeSelect.addEventListener("change", () => {
+    const prevMode = currentMode;
     const nextMode: AvatarStudioMode = modeSelect.value === "2d" ? "2d" : "3d";
-    void setMode(nextMode).catch(() => undefined);
+    modeSelect.disabled = true;
+    void setMode(nextMode)
+      .catch((err: unknown) => {
+        currentMode = prevMode;
+        modeSelect.value = prevMode;
+        statusLine.textContent = `Could not switch mode: ${err instanceof Error ? err.message : String(err)}`;
+      })
+      .finally(() => {
+        modeSelect.disabled = false;
+      });
   });
 
   loadSample2dBtn.addEventListener("click", () => {
@@ -698,6 +722,7 @@ export function mountAvatarStudioPanel(
       overrides,
     });
     renderDiagnosticsAndMappings();
+    loadSample2dBtn.disabled = true;
     void viewport
       .load2dRig(bundledRig, createInlineSvg2DAssetLoader(bundledSample.svgByRelPath))
       .then(() => {
@@ -705,7 +730,12 @@ export function mountAvatarStudioPanel(
         statusLine.textContent =
           "Loaded bundled MIT 2D sample rig. Exporting will rasterize every layer to .png (zero .svg).";
       })
-      .catch(() => undefined);
+      .catch((err: unknown) => {
+        statusLine.textContent = `Could not load bundled 2D rig: ${err instanceof Error ? err.message : String(err)}`;
+      })
+      .finally(() => {
+        loadSample2dBtn.disabled = false;
+      });
   });
 
   inspectBtn.addEventListener("click", () => {

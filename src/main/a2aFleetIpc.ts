@@ -48,15 +48,17 @@ function isPlainRecord(val: unknown): val is Record<string, unknown> {
   return typeof val === "object" && val !== null && !Array.isArray(val);
 }
 
-function fallbackSnapshot(config: ConfigStore): A2aFleetSnapshot {
+function unavailableSnapshot(config: ConfigStore): A2aFleetSnapshot {
   return {
-    localNodeId: "astra-fleet-standby",
-    localDisplayName: "Astra Desktop Orchestrator",
+    available: false,
+    unavailableReason: "A2A Fleet orchestrator is unavailable (daemon is not running).",
+    localNodeId: "",
+    localDisplayName: "Unavailable",
     localCertSha256: "",
     localEndpoint: null,
     mtlsPinningRequired: true,
     handsOff: config.value.handsOff === true,
-    vaultLocked: false,
+    vaultLocked: true,
     stationConnectedClients: 0,
     nodes: [],
     missions: [],
@@ -84,7 +86,7 @@ export function createA2aFleetIpc(deps: A2aFleetIpcDeps): A2aFleetIpcController 
     if (attached) {
       return attached.call<A2aFleetSnapshot>("a2aFleet.status", {});
     }
-    return fallbackSnapshot(deps.config);
+    return unavailableSnapshot(deps.config);
   };
 
   const enrollNode = async (rawInput: unknown): Promise<A2aFleetActionResult> => {

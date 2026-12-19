@@ -388,8 +388,15 @@ export function createWorkbenchAvatarPanel(
   const saveBtn = el("button", "btn-primary", "Save Stage Settings");
   saveBtn.type = "button";
   saveBtn.addEventListener("click", async () => {
-    const res = await studio.updateAvatarStudioConfig({ windowMode, lowPowerStage, framing });
-    setStatus(res.message);
+    saveBtn.disabled = true;
+    try {
+      const res = await studio.updateAvatarStudioConfig({ windowMode, lowPowerStage, framing });
+      setStatus(res.message);
+    } catch (err) {
+      setStatus(err instanceof Error ? err.message : String(err));
+    } finally {
+      saveBtn.disabled = false;
+    }
   });
   rightCard.append(controls, saveBtn);
 

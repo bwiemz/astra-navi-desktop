@@ -78,7 +78,10 @@ import {
   type EntryInProgress,
 } from "./main/logController.ts";
 import { createPermissionController } from "./main/permissionController.ts";
-import { createTaintProvenanceDrawer } from "./main/taintProvenanceDrawer.ts";
+import {
+  clearContextTaintSafely,
+  createTaintProvenanceDrawer,
+} from "./main/taintProvenanceDrawer.ts";
 import {
   wireStageTelemetryAndHud,
   type Phase1StageBridgeHooks,
@@ -260,6 +263,7 @@ let webcamResourcePressure = false;
 let hologramShaderEnabled = false;
 let stageLightingMood: StageLightingMood = "studio";
 let liveSubtitlesActive = false;
+let liveSubtitlesError: string | null = null;
 let stageYieldedTo2D = false;
 let stageSuspended = false;
 let controlsIsland: ControlsIslandController | null = null;
@@ -269,6 +273,7 @@ function syncControlsIsland(): void {
     hologramShader: hologramShaderEnabled,
     lightingMood: stageLightingMood,
     liveSubtitles: liveSubtitlesActive,
+    subtitlesError: liveSubtitlesError,
     clickThrough,
     antiCheatActive: webcamPausedReason === "game-mode" || (asleep && asleepFor !== null),
     yieldedTo2D: stageYieldedTo2D,
@@ -583,11 +588,15 @@ const taintProvenance = createTaintProvenanceDrawer({
     if (tainted) showBalloon();
     else if (!liveHasContent() && !logOpen) hideBalloon();
   },
-  onClearTaint: () => {
-    permissionCtrl.clearApprovalBudgetPaused();
-    void Promise.resolve(bridge.clearContextTaint?.()).catch(() => undefined);
-  },
+  onClearTaint: () =>
+    clearContextTaintSafely(bridge, () => permissionCtrl.clearApprovalBudgetPaused()),
 });
+
+function showCaution(message: string): void {
+  caution.textContent = message;
+  caution.hidden = false;
+  showBalloon();
+}
 
 function setContextTainted(tainted: boolean): void {
   taintProvenance.setBooleanTainted(tainted);
@@ -832,8 +841,9 @@ const permissionCtrl = createPermissionController({
   approvalBudgetFresh,
   approvalBudgetDismiss,
   onStartFreshFromBudget: () => {
-    taintProvenance.setBooleanTainted(false);
-    void Promise.resolve(bridge.clearContextTaint?.()).catch(() => undefined);
+    void clearContextTaintSafely(bridge, () => taintProvenance.setBooleanTainted(false)).then((res) => {
+      if (!res.cleared && res.error) showCaution(res.error);
+    });
   },
   liveScroll,
   logLive,
@@ -935,6 +945,7 @@ const relabelDays = (): void => logCtrl.relabelDays();
 let forgettingInProgress = false;
 
 async function handleForgetLastTurn(putInInput: boolean): Promise<void> {
+  if (forgettingInProgress) return;
   forgettingInProgress = true;
   // Reset & close the AI report dialog IMMEDIATELY before awaiting forget IPC so a concurrent
   // Save click during Forget cannot write the forgotten turn's excerpt to disk.
@@ -958,6 +969,8 @@ async function handleForgetLastTurn(putInInput: boolean): Promise<void> {
       askInput.focus();
       askInput.setSelectionRange(askInput.value.length, askInput.value.length);
     }
+  } catch (err) {
+    showCaution(`Couldn't forget last turn: ${err instanceof Error ? err.message : String(err)}`);
   } finally {
     forgettingInProgress = false;
   }
@@ -1323,7 +1336,7 @@ function onBrainEvent(event: BrainEvent): void {
           stage?.play("wave");
           voice.playWakeUpChime();
         }
-        const percent = event.progress === null ? "" : ` ${Math.floor(event.progress * 100)}%`;
+        const percent = event.progress === null ? "" : ` ${Math.round(event.progress * 100)}%`;
         setActivity(`Downloading her brain${percent}. This happens once.`);
         renderWakeUpGreeting();
       } else if (event.stage === "loading") {
@@ -1867,6 +1880,9 @@ async function start(): Promise<void> {
     setLiveSubtitlesActive: (on) => {
       liveSubtitlesActive = on;
     },
+    setLiveSubtitlesError: (err) => {
+      liveSubtitlesError = err;
+    },
     getStageYieldedTo2D: () => stageYieldedTo2D,
     setStageYieldedTo2D: (on) => {
       stageYieldedTo2D = on;
@@ -1891,6 +1907,7 @@ async function start(): Promise<void> {
     syncControlsIsland,
     syncLiveFooterVisibility,
     showBalloon,
+    onError: showCaution,
   });
   phase1Bridge.onStageYield2D?.((req) => {
     stageHudBinder.onStageYield2D(req);

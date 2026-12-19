@@ -161,11 +161,15 @@ export function mountWasmCommunityKeysPanel(bridge: SettingsBridge): void {
           const revokeBtn = el("button", "quiet", "Revoke");
           revokeBtn.type = "button";
           revokeBtn.addEventListener("click", () => {
+            revokeBtn.disabled = true;
             void api
               .revokeKey({ keyId: key.id })
               .then(() => refresh(`Revoked key "${key.label}".`))
               .catch((err: unknown) => {
                 statusLine.textContent = err instanceof Error ? err.message : String(err);
+              })
+              .finally(() => {
+                revokeBtn.disabled = false;
               });
           });
           btns.appendChild(revokeBtn);
@@ -173,11 +177,15 @@ export function mountWasmCommunityKeysPanel(bridge: SettingsBridge): void {
         const removeBtn = el("button", "danger", "Remove");
         removeBtn.type = "button";
         removeBtn.addEventListener("click", () => {
+          removeBtn.disabled = true;
           void api
             .removeKey({ keyId: key.id })
             .then(() => refresh(`Removed key "${key.label}".`))
             .catch((err: unknown) => {
               statusLine.textContent = err instanceof Error ? err.message : String(err);
+            })
+            .finally(() => {
+              removeBtn.disabled = false;
             });
         });
         btns.appendChild(removeBtn);
@@ -205,11 +213,15 @@ export function mountWasmCommunityKeysPanel(bridge: SettingsBridge): void {
         const unpinBtn = el("button", "danger", "Unpin");
         unpinBtn.type = "button";
         unpinBtn.addEventListener("click", () => {
+          unpinBtn.disabled = true;
           void api
             .unpinDevWasm({ pluginId: pin.pluginId })
             .then(() => refresh(`Unpinned dev .wasm "${pin.pluginId}".`))
             .catch((err: unknown) => {
               statusLine.textContent = err instanceof Error ? err.message : String(err);
+            })
+            .finally(() => {
+              unpinBtn.disabled = false;
             });
         });
         li.appendChild(unpinBtn);
@@ -234,6 +246,8 @@ export function mountWasmCommunityKeysPanel(bridge: SettingsBridge): void {
 
   addForm.addEventListener("submit", (event) => {
     event.preventDefault();
+    const submitBtn = addForm.querySelector<HTMLButtonElement>("button[type='submit']");
+    if (submitBtn) submitBtn.disabled = true;
     const allowedPluginIds = pluginsInput.value
       .split(",")
       .map((s) => s.trim())
@@ -252,11 +266,16 @@ export function mountWasmCommunityKeysPanel(bridge: SettingsBridge): void {
       })
       .catch((err: unknown) => {
         statusLine.textContent = err instanceof Error ? err.message : String(err);
+      })
+      .finally(() => {
+        if (submitBtn) submitBtn.disabled = false;
       });
   });
 
   pinForm.addEventListener("submit", (event) => {
     event.preventDefault();
+    const submitBtn = pinForm.querySelector<HTMLButtonElement>("button[type='submit']");
+    if (submitBtn) submitBtn.disabled = true;
     void api
       .pinDevWasm({
         pluginId: pluginIdInput.value.trim(),
@@ -271,6 +290,9 @@ export function mountWasmCommunityKeysPanel(bridge: SettingsBridge): void {
       })
       .catch((err: unknown) => {
         statusLine.textContent = err instanceof Error ? err.message : String(err);
+      })
+      .finally(() => {
+        if (submitBtn) submitBtn.disabled = false;
       });
   });
 
