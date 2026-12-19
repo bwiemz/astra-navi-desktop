@@ -54,6 +54,7 @@ import {
   DEFAULT_TALKER_SAMPLE_RATE,
   probeSpeechEndpointCapabilities,
   streamHttpAudioSpeechPcm,
+  validateSpeechEndpointUrl,
   type ReadOnlyProsodyHint,
   type TalkerPcmChunkEvent,
   type TalkerStreamResult,
@@ -273,7 +274,9 @@ export class ThinkerTalkerDuplexCoordinator {
 
   constructor(options: ThinkerTalkerDuplexOptions = {}) {
     this.enabled = options.enabled ?? true;
-    this.speechEndpointUrl = (options.speechEndpointUrl ?? "").trim();
+    const rawEndpoint = (options.speechEndpointUrl ?? "").trim();
+    const initialValidated = rawEndpoint ? validateSpeechEndpointUrl(rawEndpoint) : null;
+    this.speechEndpointUrl = initialValidated?.ok ? initialValidated.normalizedBaseUrl : "";
     this.hibikiMimiByoOptIn = options.hibikiMimiByoOptIn === true;
     this.noisyRoomAutoFallback = options.noisyRoomAutoFallback !== false;
     this.preferredTalkerMode = options.preferredTalkerMode ?? "auto";
@@ -558,11 +561,25 @@ export class ThinkerTalkerDuplexCoordinator {
     options?: { timeoutMs?: number; fetchImpl?: typeof fetch },
   ): Promise<DuplexVoiceProbeResult> {
     const targetUrl = (endpointUrl ?? this.speechEndpointUrl).trim();
-    if (endpointUrl !== undefined && targetUrl) {
-      this.speechEndpointUrl = targetUrl;
+    const validated = validateSpeechEndpointUrl(targetUrl);
+    if (!validated.ok) {
+      return {
+        endpointUrl: targetUrl,
+        reachable: false,
+        audioSpeechSupported: false,
+        audioTranscriptionsSupported: false,
+        hibikiMimiDetected: false,
+        serverHeader: null,
+        latencyMs: 0,
+        probedAtMs: this.nowMs(),
+        detail: validated.reason,
+      };
+    }
+    if (endpointUrl !== undefined) {
+      this.speechEndpointUrl = validated.normalizedBaseUrl;
     }
     const result = await probeSpeechEndpointCapabilities({
-      endpointUrl: targetUrl,
+      endpointUrl: validated.normalizedBaseUrl,
       timeoutMs: options?.timeoutMs,
       fetchImpl: options?.fetchImpl,
       nowMs: this.nowMs,
@@ -578,9 +595,20 @@ export class ThinkerTalkerDuplexCoordinator {
     }
     if (typeof patch.speechEndpointUrl === "string") {
       const nextUrl = patch.speechEndpointUrl.trim().slice(0, 240);
-      if (nextUrl !== this.speechEndpointUrl) {
-        this.speechEndpointUrl = nextUrl;
-        this.lastProbe = null;
+      if (nextUrl === "") {
+        if (this.speechEndpointUrl !== "") {
+          this.speechEndpointUrl = "";
+          this.lastProbe = null;
+        }
+      } else {
+        const validated = validateSpeechEndpointUrl(nextUrl);
+        if (!validated.ok) {
+          throw new Error(validated.reason);
+        }
+        if (validated.normalizedBaseUrl !== this.speechEndpointUrl) {
+          this.speechEndpointUrl = validated.normalizedBaseUrl;
+          this.lastProbe = null;
+        }
       }
     }
     if (typeof patch.hibikiMimiByoOptIn === "boolean") {

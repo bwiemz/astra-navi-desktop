@@ -757,6 +757,9 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
         return configureDuplexVoice(patch);
       },
       "voice.duplex.probe": async (params) => {
+        if (deps.isScreenLocked?.() === true) {
+          throw new Error("Vault is locked; unlock before probing /v1/audio/speech endpoints.");
+        }
         const endpointUrl =
           typeof params["endpointUrl"] === "string"
             ? params["endpointUrl"].trim().slice(0, 240)

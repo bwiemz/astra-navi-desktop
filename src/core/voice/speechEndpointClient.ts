@@ -1,3 +1,4 @@
+import { isIP } from "node:net";
 import { performance } from "node:perf_hooks";
 import type { DuplexVoiceProbeResult } from "../../shared/nativeVoiceIpc.ts";
 import { withoutSecrets } from "../secrets.ts";
@@ -79,12 +80,10 @@ function stripTrailingSlashes(raw: string): string {
 
 function isLoopbackHostName(host: string): boolean {
   const lower = host.trim().toLowerCase().replace(/^\[|\]$/g, "");
-  return (
-    lower === "127.0.0.1" ||
-    lower === "::1" ||
-    lower === "localhost" ||
-    lower.startsWith("127.")
-  );
+  if (lower === "localhost" || lower === "::1" || lower === "0:0:0:0:0:0:0:1") {
+    return true;
+  }
+  return isIP(lower) === 4 && lower.startsWith("127.");
 }
 
 /**

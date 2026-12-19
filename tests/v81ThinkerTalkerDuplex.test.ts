@@ -178,10 +178,31 @@ describe("Phase v8.1 Track 1: Policy-Split Thinker-Talker Full-Duplex Voice", ()
         res.end(JSON.stringify({ error: { message: "File Not Found" } }));
       });
 
-      // SSRF safety: reject external non-local URLs fail-closed.
+      // SSRF safety: reject external non-local URLs AND public domains starting with `127.` fail-closed.
       expect(validateSpeechEndpointUrl("https://api.example.com").ok).toBe(false);
       expect(validateSpeechEndpointUrl("http://192.168.1.25:8080").ok).toBe(false); // private LAN requires HTTPS
       expect(validateSpeechEndpointUrl("https://192.168.1.25:8443").ok).toBe(true);
+      expect(validateSpeechEndpointUrl("http://127.0.0.1.evil.com:8080").ok).toBe(false);
+      expect(validateSpeechEndpointUrl("http://127.attacker.io:8080").ok).toBe(false);
+      expect(validateSpeechEndpointUrl("http://127.0.0.1.nip.io:8080").ok).toBe(false);
+      expect(validateSpeechEndpointUrl("http://127.0.0.1:8080").ok).toBe(true);
+      expect(validateSpeechEndpointUrl("http://127.0.0.2:8080").ok).toBe(true);
+      expect(validateSpeechEndpointUrl("http://[::1]:8080").ok).toBe(true);
+
+      // Zero HTTP requests & zero Bearer token leak on `127.*` domain-prefix SSRF attempts.
+      let ssrfFetchCalls = 0;
+      const ssrfSpyFetch = (async () => {
+        ssrfFetchCalls += 1;
+        return new Response("unexpected", { status: 200 });
+      }) as unknown as typeof fetch;
+      const ssrfProbe = await probeSpeechEndpointCapabilities({
+        endpointUrl: "http://127.0.0.1.evil.com:8080",
+        authToken: "sk-secret-bearer-token-9999",
+        fetchImpl: ssrfSpyFetch,
+      });
+      expect(ssrfProbe.reachable).toBe(false);
+      expect(ssrfProbe.audioSpeechSupported).toBe(false);
+      expect(ssrfFetchCalls).toBe(0);
 
       // CLI help capability parsing.
       const helpWithSpeech = parseLlamaServerHelpOutput("--ctx-size N --audio-speech --audio-transcriptions");
@@ -267,6 +288,25 @@ describe("Phase v8.1 Track 1: Policy-Split Thinker-Talker Full-Duplex Voice", ()
 
       const directProbe = await probeSpeechEndpointCapabilities({ endpointUrl: liveSpeech.url });
       expect(directProbe.audioSpeechSupported).toBe(true);
+
+      // Rejected URLs MUST NOT corrupt stored speechEndpointUrl via probeSpeechEndpoint or configure.
+      const beforeRejectedUrl = coordinator.getStatus().speechEndpointUrl;
+      const rejectedProbe = await coordinator.probeSpeechEndpoint("https://evil.example.com:443", {
+        fetchImpl: ssrfSpyFetch,
+      });
+      expect(rejectedProbe.reachable).toBe(false);
+      expect(coordinator.getStatus().speechEndpointUrl).toBe(beforeRejectedUrl);
+      const rejectedPrefixProbe = await coordinator.probeSpeechEndpoint(
+        "http://127.0.0.1.nip.io:8080",
+        { fetchImpl: ssrfSpyFetch },
+      );
+      expect(rejectedPrefixProbe.reachable).toBe(false);
+      expect(coordinator.getStatus().speechEndpointUrl).toBe(beforeRejectedUrl);
+      expect(ssrfFetchCalls).toBe(0);
+      expect(() =>
+        coordinator.configure({ speechEndpointUrl: "http://127.attacker.io:8080" }),
+      ).toThrow(/Refused non-local/i);
+      expect(coordinator.getStatus().speechEndpointUrl).toBe(beforeRejectedUrl);
       coordinator.dispose();
     },
     testLimit(20_000),
@@ -540,6 +580,51 @@ describe("Phase v8.1 Track 1: Policy-Split Thinker-Talker Full-Duplex Voice", ()
       expect(resolved.ok).toBe(true);
       expect(resolved.bargeInStopMs).toBeLessThan(40);
       expect(resolved.shmemControlEpoch).toBeGreaterThanOrEqual(1);
+
+      // Vault-locked daemon MUST refuse voice.duplex.probe, configure, and taskResolve fail-closed.
+      await daemon.stop();
+      const lockedDir = await mkdtemp(join(tmpdir(), "astra-v81-duplex-locked-"));
+      tempDirs.push(lockedDir);
+      let isLocked = true;
+      const { createVoiceAudioHandlers } = await import("../src/daemon/handlers/voiceAudioHandlers.ts");
+      const { ConfigStore } = await import("../src/core/config.ts");
+      const lockedCfg = new ConfigStore(join(lockedDir, "config.json"));
+      const lockedVoice = createVoiceAudioHandlers({
+        config: lockedCfg,
+        dataPath: lockedDir,
+        workspacePath: lockedDir,
+        getPrivateDirs: () => [],
+        mayDownloadHelper: () => false,
+        getBrain: () => null,
+        getFastVoiceTimers: () => null,
+        getFastFollowUps: () => null,
+        getMissionInbox: () => null,
+        getGameWatch: () => null,
+        getBuildWatch: () => null,
+        getStandingOrders: () => null,
+        getIpcServer: () => null,
+        isScreenLocked: () => isLocked,
+      });
+      const rpcs = lockedVoice.buildRpcHandlers();
+      const dummyCtx = { emitEvent: () => undefined };
+      await expect(
+        rpcs["voice.duplex.probe"]?.({ endpointUrl: "http://127.0.0.1:8080" }, dummyCtx),
+      ).rejects.toThrow(/Vault is locked/i);
+      await expect(
+        rpcs["voice.duplex.configure"]?.({ hibikiMimiByoOptIn: true }, dummyCtx),
+      ).rejects.toThrow(/Vault is locked/i);
+      expect(() =>
+        rpcs["voice.duplex.taskResolve"]?.({ action: "cancel" }, dummyCtx),
+      ).toThrow(/Vault is locked/i);
+      // Rejected external URL probe must not mutate status even when unlocked.
+      isLocked = false;
+      const badProbe = (await rpcs["voice.duplex.probe"]?.(
+        { endpointUrl: "http://127.0.0.1.evil.com:8080" },
+        dummyCtx,
+      )) as { reachable: boolean };
+      expect(badProbe.reachable).toBe(false);
+      expect(lockedVoice.getDuplexVoiceStatus().speechEndpointUrl).toBe("");
+      lockedVoice.beginClose();
     },
     testLimit(30_000),
   );

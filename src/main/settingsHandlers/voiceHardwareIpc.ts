@@ -706,6 +706,7 @@ export function registerVoiceHardwareIpc(deps: VoiceHardwareIpcDeps): void {
     NATIVE_VOICE_IPC_CHANNELS.duplexVoiceProbe,
     async (event, raw?: unknown): Promise<DuplexVoiceProbeResult> => {
       assertSettingsWindow(event);
+      assertDataUnlocked("probing /v1/audio/speech endpoints");
       const rec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
       const endpointUrl =
         typeof rec["endpointUrl"] === "string"
