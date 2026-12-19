@@ -158,10 +158,9 @@ export function isSensitivePath(path: string): boolean {
   const decoded = decodeFileUriInput(pctDecoded);
   const check = (candidate: string): boolean => {
     const normalized = normalizeForSensitiveMatch(candidate);
-    const patterns = hasWindowsPathSyntax(candidate)
-      ? CASE_INSENSITIVE_SENSITIVE_PATTERNS
-      : SENSITIVE_PATTERNS;
-    return patterns.some((pattern) => pattern.test(normalized));
+    // Match credential/secret patterns case-insensitively across all OSes so case-insensitive
+    // filesystems (macOS APFS, Windows NTFS, SMB/exFAT/WSL mounts) cannot bypass via `.ENV` or `.SSH/ID_RSA`.
+    return CASE_INSENSITIVE_SENSITIVE_PATTERNS.some((pattern) => pattern.test(normalized));
   };
   if (check(path)) return true;
   if (pctDecoded !== path && check(pctDecoded)) return true;
@@ -263,7 +262,10 @@ export function globOverlapsStartupPersistence(
     if (staticPrefix && isStartupPersistencePath(staticPrefix)) return true;
   }
   const caseInsensitive =
-    process.platform === "win32" || hasWindowsPathSyntax(rawGlob) || hasWindowsPathSyntax(decoded);
+    process.platform === "win32" ||
+    process.platform === "darwin" ||
+    hasWindowsPathSyntax(rawGlob) ||
+    hasWindowsPathSyntax(decoded);
   const compiled = compileStartupCheckGlobRegex(expanded, caseInsensitive);
   if (!compiled) return false;
 
@@ -379,11 +381,16 @@ export async function isHiddenHomePath(
   context: PolicyContext,
 ): Promise<boolean> {
   const homeRaw = context.home ?? homedir();
+  const expandedTarget = expandHome(expandWindowsEnvPathPrefix(target), homeRaw);
+  const absTarget =
+    isAbsolute(expandedTarget) || isWindowsNetworkPath(expandedTarget)
+      ? expandedTarget
+      : resolve(context.workspace, expandedTarget);
   const homeCanon = await canonical(homeRaw);
-  const targetCanon = await canonical(target);
+  const targetCanon = await canonical(absTarget);
   const normHome = homeCanon.replace(/\\/g, "/").replace(/(?<!\/)\/+$/, "") || "/";
   const normTarget = targetCanon.replace(/\\/g, "/").replace(/(?<!\/)\/+$/, "") || "/";
-  const caseInsensitive = process.platform === "win32";
+  const caseInsensitive = process.platform === "win32" || process.platform === "darwin";
   const cmpHome = caseInsensitive ? normHome.toLowerCase() : normHome;
   const cmpTarget = caseInsensitive ? normTarget.toLowerCase() : normTarget;
   if (cmpTarget === cmpHome) return false;

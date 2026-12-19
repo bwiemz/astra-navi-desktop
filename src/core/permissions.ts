@@ -2178,7 +2178,10 @@ async function evaluateRuleVerdict(
       if (isPrivatePath(target, effectiveContext)) {
         return { decision: "ask", sensitive: true, reason: SENSITIVE_REASON };
       }
-      if (await isHiddenHomePath(target, effectiveContext)) {
+      if (
+        (await isHiddenHomePath(raw, effectiveContext)) ||
+        (await isHiddenHomePath(target, effectiveContext))
+      ) {
         return { decision: "ask", sensitive: true, reason: HIDDEN_HOME_REASON };
       }
       return { decision: "allow" };
@@ -2233,7 +2236,11 @@ async function evaluateRuleVerdict(
         if (typeof item !== "string" || !item.trim()) continue;
         const target = await resolvePath(item, effectiveContext);
         if (isNetworkPath(target)) return onAnotherMachine();
-        if (isPrivatePath(target, effectiveContext) || (await isHiddenHomePath(target, effectiveContext))) {
+        if (
+          isPrivatePath(target, effectiveContext) ||
+          (await isHiddenHomePath(item, effectiveContext)) ||
+          (await isHiddenHomePath(target, effectiveContext))
+        ) {
           return { decision: "ask", sensitive: true, rememberable: false, reason: SENSITIVE_REASON };
         }
       }
@@ -2244,12 +2251,16 @@ async function evaluateRuleVerdict(
       if (!raw) return { decision: "ask", sensitive: false, reason: "No file path was given." };
       const target = await resolvePath(raw, effectiveContext);
       if (isNetworkPath(target)) return onAnotherMachine();
-      if (isPrivatePath(target, effectiveContext))
+      if (
+        isPrivatePath(target, effectiveContext) ||
+        (await isHiddenHomePath(raw, effectiveContext)) ||
+        (await isHiddenHomePath(target, effectiveContext))
+      )
         return {
           decision: "ask",
           sensitive: true,
           ...(visualTainted ? { rememberable: false } : {}),
-          reason: SENSITIVE_REASON,
+          reason: isPrivatePath(target, effectiveContext) ? SENSITIVE_REASON : HIDDEN_HOME_REASON,
         };
       // Git's own files decide what git runs later, also in her own folder.
       if (isGitControlPath(raw) || (await isInGitControlArea(target))) {
@@ -2361,7 +2372,10 @@ async function evaluateRuleVerdict(
         commandIsExact: (command) => !hasShellExpansion(command),
         localFile: async (path) => {
           const resolved = await resolvePath(path, effectiveContext);
-          const isPrivate = isPrivatePath(resolved, effectiveContext);
+          const isPrivate =
+            isPrivatePath(resolved, effectiveContext) ||
+            (await isHiddenHomePath(path, effectiveContext)) ||
+            (await isHiddenHomePath(resolved, effectiveContext));
           const size = await stat(resolved).then(
             (file) => (file.isFile() ? file.size : null),
             () => null,
@@ -2426,7 +2440,9 @@ async function evaluateRuleVerdict(
         if (target !== null && isNetworkPath(target)) return onAnotherMachine();
         if (
           target !== null &&
-          (isPrivatePath(target, effectiveContext) || (await isHiddenHomePath(target, effectiveContext)))
+          (isPrivatePath(target, effectiveContext) ||
+            (raw ? await isHiddenHomePath(raw, effectiveContext) : false) ||
+            (await isHiddenHomePath(target, effectiveContext)))
         ) {
           return {
             decision: "ask",
@@ -2580,10 +2596,17 @@ async function evaluateRuleVerdict(
       // Looking through the user's own folders is free; anywhere else, or a private
       // corner (keys, browser data), is asked about like reading a file there.
       const home = context.home ?? homedir();
-      const folder = await resolvePath(stringField(input, "folder")?.trim() || home, context);
+      const rawFolder = stringField(input, "folder")?.trim() || home;
+      const folder = await resolvePath(rawFolder, context);
       if (isNetworkPath(folder)) return onAnotherMachine();
       if (isPrivatePath(folder, context)) {
         return { decision: "ask", sensitive: true, reason: SENSITIVE_REASON };
+      }
+      if (
+        (await isHiddenHomePath(rawFolder, context)) ||
+        (await isHiddenHomePath(folder, context))
+      ) {
+        return { decision: "ask", sensitive: true, reason: HIDDEN_HOME_REASON };
       }
       if (isInside(folder, await canonical(home))) return { decision: "allow" };
       return {
@@ -2611,12 +2634,20 @@ async function evaluateRuleVerdict(
       }
       const target = await resolvePath(rawTarget, effectiveContext);
       if (isNetworkPath(target)) return onAnotherMachine();
-      if (isSensitivePath(target) || isPrivatePath(target, effectiveContext)) {
+      if (
+        isSensitivePath(target) ||
+        isPrivatePath(target, effectiveContext) ||
+        (await isHiddenHomePath(rawTarget, effectiveContext)) ||
+        (await isHiddenHomePath(target, effectiveContext))
+      ) {
         return {
           decision: "ask",
           sensitive: true,
           rememberable: false,
-          reason: SENSITIVE_REASON,
+          reason:
+            isSensitivePath(target) || isPrivatePath(target, effectiveContext)
+              ? SENSITIVE_REASON
+              : HIDDEN_HOME_REASON,
         };
       }
       if (isBroadPath(target, home)) {
@@ -3015,12 +3046,19 @@ async function evaluateRuleVerdict(
       }
       const resolvedTarget = target.trim() ? await resolvePath(target, effectiveContext) : "";
       if (resolvedTarget && isNetworkPath(resolvedTarget)) return onAnotherMachine();
-      if (resolvedTarget && isPrivatePath(resolvedTarget, effectiveContext)) {
+      if (
+        resolvedTarget &&
+        (isPrivatePath(resolvedTarget, effectiveContext) ||
+          (await isHiddenHomePath(target, effectiveContext)) ||
+          (await isHiddenHomePath(resolvedTarget, effectiveContext)))
+      ) {
         return {
           decision: "ask",
           sensitive: true,
           ...(visualTainted ? { rememberable: false } : {}),
-          reason: SENSITIVE_REASON,
+          reason: isPrivatePath(resolvedTarget, effectiveContext)
+            ? SENSITIVE_REASON
+            : HIDDEN_HOME_REASON,
         };
       }
       return {
@@ -3061,13 +3099,20 @@ async function evaluateRuleVerdict(
             if (
               isSensitivePath(rawPath) ||
               isPrivatePath(rawPath, effectiveContext) ||
-              isPrivatePath(resolved, effectiveContext)
+              isPrivatePath(resolved, effectiveContext) ||
+              (await isHiddenHomePath(rawPath, effectiveContext)) ||
+              (await isHiddenHomePath(resolved, effectiveContext))
             ) {
               return {
                 decision: "ask",
                 sensitive: true,
                 rememberable: false,
-                reason: SENSITIVE_REASON,
+                reason:
+                  isSensitivePath(rawPath) ||
+                  isPrivatePath(rawPath, effectiveContext) ||
+                  isPrivatePath(resolved, effectiveContext)
+                    ? SENSITIVE_REASON
+                    : HIDDEN_HOME_REASON,
               };
             }
             // Whether the action only reads is not known here; git's own files are asked about.

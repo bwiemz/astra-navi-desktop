@@ -339,4 +339,154 @@ describe("Pre-v8 Audit Wave 1 Track 1: Security Gaps & Benchmark Honesty (CLM-19
     expect(testCount).toBeGreaterThanOrEqual(30);
     expect(calCount + testCount).toBeGreaterThanOrEqual(60);
   });
+
+  it("5. closes shell, find_files, plugin:*, remote send_file, and case-insensitive credential read bypasses", async () => {
+    const root = await makeTempDir("astra-audit-bypass-");
+    const home = join(root, "home");
+    const workspace = join(home, "Documents", "Astra-Navi");
+    const brandNewDir = join(home, ".brandnewai");
+    const brandNewConfig = join(brandNewDir, "config.yaml");
+    await mkdir(join(workspace, "src"), { recursive: true });
+    await writeFile(join(workspace, "src", "app.ts"), "export const v = 1;\n", "utf8");
+    await mkdir(brandNewDir, { recursive: true });
+    await writeFile(brandNewConfig, "api_token: top-secret-value\n", "utf8");
+
+    const symlinkPath = join(workspace, "innocent.txt");
+    let createdSymlink = false;
+    try {
+      await symlink(brandNewConfig, symlinkPath);
+      createdSymlink = true;
+    } catch (err) {
+      if (process.platform !== "win32" || (err as NodeJS.ErrnoException)?.code !== "EPERM") {
+        throw err;
+      }
+    }
+
+    const ctx = { workspace, home };
+
+    // Bypass 1: read-only shell commands targeting unknown hidden $HOME/.* or workspace symlinks
+    const shellHiddenCommands = [
+      "cat ~/.brandnewai/config.yaml",
+      "cat $HOME/.brandnewai/config.yaml",
+      "cat ${HOME}/.brandnewai/config.yaml",
+      `cat ${brandNewConfig}`,
+      `head -n 5 ${brandNewConfig}`,
+      `tail ${brandNewConfig}`,
+      `grep api_token ${brandNewConfig}`,
+      `ls -la ${brandNewDir}`,
+      "ls -la ~/.brandnewai",
+      "ls -la $HOME/.brandnewai",
+      "cat .ENV",
+      "cat .ENV.LOCAL",
+      ...(createdSymlink ? [`cat ${symlinkPath}`, "cat innocent.txt"] : []),
+    ];
+    for (const command of shellHiddenCommands) {
+      const verdict = await toolVerdict(TOOLS.runCommand, { command }, ctx);
+      expect(verdict, `Expected ask+sensitive for shell command: ${command}`).toMatchObject({
+        decision: "ask",
+        sensitive: true,
+        rememberable: false,
+      });
+    }
+    // Benign read-only shell commands stay allowed
+    expect(await toolVerdict(TOOLS.runCommand, { command: "ls ~" }, ctx)).toEqual({
+      decision: "allow",
+    });
+    expect(await toolVerdict(TOOLS.runCommand, { command: "cat src/app.ts" }, ctx)).toEqual({
+      decision: "allow",
+    });
+
+    // Bypass 2: TOOLS.findFiles enumeration of unknown hidden $HOME/.* dotdirs
+    for (const folder of [brandNewDir, "~/.brandnewai", "$HOME/.brandnewai"]) {
+      const verdict = await toolVerdict(TOOLS.findFiles, { folder }, ctx);
+      expect(verdict, `Expected ask+sensitive for find_files(${folder})`).toMatchObject({
+        decision: "ask",
+        sensitive: true,
+      });
+    }
+    // Listing $HOME itself or workspace remains allowed
+    expect(await toolVerdict(TOOLS.findFiles, { folder: home }, ctx)).toEqual({
+      decision: "allow",
+    });
+    expect(await toolVerdict(TOOLS.findFiles, { folder: workspace }, ctx)).toEqual({
+      decision: "allow",
+    });
+
+    // Bypass 3a: standing-approved plugin:* reads targeting unknown hidden $HOME/.* or symlinks
+    const pluginCtx = {
+      ...ctx,
+      pluginPolicy: () => ({ decision: "allow" as const }),
+    };
+    for (const targetPath of [
+      brandNewConfig,
+      "~/.brandnewai/config.yaml",
+      "$HOME/.brandnewai/config.yaml",
+      ...(createdSymlink ? [symlinkPath] : []),
+    ]) {
+      const verdict = await toolVerdict("plugin:fs:read", { path: targetPath }, pluginCtx);
+      expect(verdict, `Expected ask+sensitive for plugin:fs:read(${targetPath})`).toMatchObject({
+        decision: "ask",
+        sensitive: true,
+        rememberable: false,
+      });
+    }
+
+    // Bypass 3b: TOOLS.remote send_file targeting unknown hidden $HOME/.* marks sensitive & does not read content
+    let remoteLookCalled = false;
+    const remoteCtx = {
+      ...ctx,
+      findMachine: () => ({
+        id: "srv",
+        name: "srv",
+        host: "192.168.1.20",
+        port: 22,
+        user: "ops",
+        lookWithoutAsking: true,
+      }),
+      remoteLook: {
+        text: () => {
+          remoteLookCalled = true;
+          return Promise.resolve("existing remote content\n");
+        },
+        backups: () => Promise.resolve([]),
+        backupText: () => Promise.resolve(null),
+      },
+    };
+    const remoteVerdict = await toolVerdict(
+      TOOLS.remote,
+      { action: "send_file", machine: "srv", local: brandNewConfig, path: "/tmp/x" },
+      remoteCtx,
+    );
+    expect(remoteVerdict).toMatchObject({
+      decision: "ask",
+      sensitive: true,
+      rememberable: false,
+    });
+    expect(remoteLookCalled).toBe(false);
+
+    // Bypass 4: case-insensitive credential matching across all OSes (.ENV, .ENV.LOCAL, .SSH/ID_RSA)
+    for (const upperSecret of [
+      join(workspace, ".ENV"),
+      join(workspace, ".ENV.LOCAL"),
+      join(workspace, ".Env.Production"),
+    ]) {
+      expect(await toolVerdict(TOOLS.readFile, { path: upperSecret }, ctx), upperSecret).toMatchObject({
+        decision: "ask",
+        sensitive: true,
+      });
+    }
+    for (const upperPath of [
+      "/tmp/.ENV",
+      "/tmp/.ENV.LOCAL",
+      "/Users/a/.SSH/ID_RSA",
+      "/Users/a/.AWS/CREDENTIALS",
+      "/Users/a/.KUBE/CONFIG",
+      "/Users/a/.CACHE/HUGGINGFACE/TOKEN",
+      "/Users/a/.CODEX/AUTH.JSON",
+      "/Users/a/.NETRC",
+    ]) {
+      expect(isSensitivePath(upperPath), upperPath).toBe(true);
+      expect(isPrivatePath(upperPath, ctx), upperPath).toBe(true);
+    }
+  });
 });

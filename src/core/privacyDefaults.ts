@@ -594,22 +594,22 @@ export function detectSensitiveModalWindow(
  */
 export const CANONICAL_CREDENTIAL_PATH_PATTERNS: readonly RegExp[] = [
   // AI CLI / SDK / model-hub credential directories & token caches
-  /(^|\/)\.cache\/huggingface(\/|$)/,
-  /(^|\/)\.huggingface(\/|$)/,
-  /(^|\/)\.codex(\/|$)/,
-  /(^|\/)\.claude(\/|$)/,
-  /(^|\/)\.gemini(\/|$)/,
-  /(^|\/)\.openai(\/|$)/,
-  /(^|\/)\.anthropic(\/|$)/,
+  /(^|\/)\.cache\/huggingface(\/|$)/i,
+  /(^|\/)\.huggingface(\/|$)/i,
+  /(^|\/)\.codex(\/|$)/i,
+  /(^|\/)\.claude(\/|$)/i,
+  /(^|\/)\.gemini(\/|$)/i,
+  /(^|\/)\.openai(\/|$)/i,
+  /(^|\/)\.anthropic(\/|$)/i,
   // DB, net, package-registry, VCS, cloud & secret-manager dotfiles/dirs
-  /(^|\/)\.(my\.cnf|pgpass|netrc|npmrc|pypirc|git-credentials|vault-token|terraformrc|s3cfg)$/,
-  /(^|\/)\.(boto|rclone|terraform\.d)(\/|$)/,
-  /(^|\/)\.rclone\.conf$/,
-  /(^|\/)\.docker\/config\.json$/,
-  /(^|\/)\.(aws|azure|kube)(\/|$)/,
-  /(^|\/)\.cargo\/credentials[^/]*$/,
+  /(^|\/)\.(my\.cnf|pgpass|netrc|npmrc|pypirc|git-credentials|vault-token|terraformrc|s3cfg)$/i,
+  /(^|\/)\.(boto|rclone|terraform\.d)(\/|$)/i,
+  /(^|\/)\.rclone\.conf$/i,
+  /(^|\/)\.docker\/config\.json$/i,
+  /(^|\/)\.(aws|azure|kube)(\/|$)/i,
+  /(^|\/)\.cargo\/credentials[^/]*$/i,
   /(^|\/)\.config\/(anthropic|gh|glab-cli|gcloud|rclone|hub)(\/|$)/i,
-  /(^|\/)\.local\/share\/keyrings(\/|$)/,
+  /(^|\/)\.local\/share\/keyrings(\/|$)/i,
   // Generic auth/credential/token filenames (excluding HF tokenizer metadata files)
   /(^|\/)auth\.json$/i,
   /(^|\/)credentials\.json$/i,
@@ -617,7 +617,7 @@ export const CANONICAL_CREDENTIAL_PATH_PATTERNS: readonly RegExp[] = [
   /(^|\/)(?!(?:tokenizer(?:_config)?|special_tokens_map|added_tokens)\.json$)[^/]*token[^/]*\.json$/i,
   /(^|\/)huggingface\/token$/i,
   // Keys, certificates, password databases, and environment secret files
-  /(^|\/)\.env(\.[\w.-]+)?$/,
+  /(^|\/)\.env(\.[\w.-]+)?$/i,
   /\.(pem|key|p12|pfx|kdbx)$/i,
 ];
 
