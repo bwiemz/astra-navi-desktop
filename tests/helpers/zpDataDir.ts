@@ -842,6 +842,10 @@ export const SEALED_FILES: readonly (readonly [string, string])[] = [
     "concierge-sdjwt-vault",
     "her encrypted IETF RFC 9901 SD-JWT selective-disclosure credential vault and holder binding keys",
   ],
+  [
+    "spatial-object-memory",
+    "her opt-in local-only encrypted 3D semantic object-memory SQLite store (zero raw video retention)",
+  ],
   ["skill-evolution-ledger", "her local-only Ed25519-signed evolved skill generation ledger"],
   ["skill-evolution-signing-key", "her local-only Ed25519 key for signing evolved skill generations"],
   ["durable-execution", "her durable job queue and workflow execution checkpoints"],

@@ -12,6 +12,7 @@ import {
   executeCryptographicErasure,
   type ErasureCascadeExecutionResult,
   type ErasureCascadeReceipt,
+  type SpatialObjectMemoryErasureSurface,
 } from "../../core/erasureCascade.ts";
 import type { GameWatch } from "../../core/gameWatch.ts";
 import type { HostRamKvTierManager } from "../../core/hostRamKvTiering.ts";
@@ -132,6 +133,7 @@ export interface SyncConnectorsHandlerDeps {
   getHostRamKvTier?: () => HostRamKvTierManager | null;
   getDreaming3Compartments?: () => Dreaming3CompartmentManager | null;
   getProjectKnowledgeGraph?: () => ProjectKnowledgeGraphStore | null;
+  getSpatialObjectMemory?: () => SpatialObjectMemoryErasureSurface | null;
   getLessons?: () => LessonsStore | null;
   getSkillLoader: () => SkillMdLoader | null;
   getImportedSkillRecord: () => ImportedSkillRecord | null;
@@ -924,6 +926,7 @@ export function createSyncConnectorsHandlers(
         projectKnowledgeGraph: deps.getProjectKnowledgeGraph?.() ?? null,
         lessonsStore: deps.getLessons?.() ?? null,
         visualEpisodic: deps.getScreenTimeline() ?? null,
+        spatialObjectMemory: deps.getSpatialObjectMemory?.() ?? null,
       },
     });
   }

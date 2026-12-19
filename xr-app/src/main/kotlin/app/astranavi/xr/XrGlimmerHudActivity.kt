@@ -19,7 +19,9 @@ import java.util.concurrent.Executors
  * - Uses `XrStationClient` -> `station-client-core` (`PinnedTls` SHA-256 + `TokenVault`).
  * - Publishes `xr_hud` presence heartbeats so Station's 5-endpoint lease ledger delivers
  *   alerts exclusively without duplicating across Desktop / Phone / Watch / Room Voice PE.
- * - Enforces fail-closed `XrApprovalGuard` `pcOnly` refusal on high-impact actions.
+ * - Routes OpenXR gaze-dwell (`>= 250 ms`) + hand-pinch / double-pinch / head-nod micro-gestures
+ *   via `XrStationClient.submitAmbientGesture` with fail-closed `XrApprovalGuard` `pcOnly` refusal
+ *   on all shell, file-write, credential, and payment actions.
  */
 class XrGlimmerHudActivity : ComponentActivity() {
     private val ioExecutor = Executors.newSingleThreadExecutor()
@@ -32,6 +34,9 @@ class XrGlimmerHudActivity : ComponentActivity() {
             null,
         ),
     )
+    private var ambientGestureStatus by mutableStateOf(
+        "Gaze+Pinch Ready (<300 ms · >=250 ms dwell)",
+    )
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -43,6 +48,7 @@ class XrGlimmerHudActivity : ComponentActivity() {
         setContent {
             XrProjectedGlassesHost.GlimmerHudSurface(
                 snapshot = hudSnapshot,
+                ambientGestureStatus = ambientGestureStatus,
                 onApproveSafeCard = { card ->
                     ioExecutor.execute {
                         XrStationClient.submitOneTapApproval(prefs, card, true, null)
@@ -63,6 +69,23 @@ class XrGlimmerHudActivity : ComponentActivity() {
                         hudSnapshot.activeEndpoint,
                         hudSnapshot.pendingApproval,
                     )
+                },
+                onAmbientGesture = { event, targetCard ->
+                    ioExecutor.execute {
+                        val startedAt = System.nanoTime()
+                        val outcome = XrStationClient.submitAmbientGesture(prefs, event, targetCard)
+                        val elapsedMs = (System.nanoTime() - startedAt) / 1_000_000L
+                        runOnUiThread {
+                            ambientGestureStatus = if (outcome.ok) {
+                                "Silent ${event.modality} -> ${event.requestedAction} (${elapsedMs} ms)"
+                            } else {
+                                "Blocked (${outcome.code})"
+                            }
+                        }
+                        if (outcome.ok) {
+                            refreshFromStation(prefs)
+                        }
+                    }
                 },
             )
         }

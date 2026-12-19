@@ -1232,6 +1232,8 @@ export const ConfigSchema = z.object({
       neuralFaceGesture: z.boolean().default(false),
       byoGestureBeat2Ack: z.boolean().default(false),
       xrHudEnabled: z.boolean().default(true),
+      xrAmbientGesturesEnabled: z.boolean().default(true),
+      spatialObjectMemoryEnabled: z.boolean().default(false),
       audio2faceEndpoint: z
         .string()
         .max(300)

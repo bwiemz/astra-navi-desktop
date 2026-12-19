@@ -10,6 +10,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
+import java.util.concurrent.atomic.AtomicLong;
 import javax.net.ssl.HttpsURLConnection;
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -22,6 +23,10 @@ import org.json.JSONObject;
  * ({@link PinnedTls}), AndroidKeyStore AES-256-GCM token storage ({@link TokenVault}),
  * private-mesh validation ({@link PrivateMeshValidator}), and fail-closed {@code pcOnly}
  * enforcement ({@link XrApprovalGuard} + {@link StationWireHelper}).
+ *
+ * <p>Phase v8.1 Track 2 adds silent OpenXR gaze-dwell + hand-pinch ambient micro-gesture
+ * dispatch over pinned TLS ({@link #submitAmbientGesture}) with monotonic sequence replay
+ * protection and local fail-closed {@code pcOnly} refusal before touching the wire.
  */
 public final class XrStationClient {
     public static final String PREFS_NAME = "astra_xr_station";
@@ -29,6 +34,39 @@ public final class XrStationClient {
     public static final String KEY_FINGERPRINT = "station_fingerprint";
     public static final String KEY_TOKEN = "xr_alert_token";
     public static final String KEY_SESSION = "xr_session_token";
+    public static final String PATH_CONTINUITY_GESTURE = "/api/continuity/gesture";
+
+    private static final AtomicLong GESTURE_SEQUENCE = new AtomicLong(0L);
+
+    public static final class AmbientGestureEvent {
+        public final String modality;
+        public final String cardId;
+        public final String requestedAction;
+        public final long dwellMs;
+        public final double confidence;
+        public final long sequence;
+        public final long clientTimestampMs;
+        public final String gazeTargetCardId;
+
+        public AmbientGestureEvent(
+                String modality,
+                String cardId,
+                String requestedAction,
+                long dwellMs,
+                double confidence,
+                long sequence,
+                long clientTimestampMs,
+                String gazeTargetCardId) {
+            this.modality = modality;
+            this.cardId = cardId;
+            this.requestedAction = requestedAction;
+            this.dwellMs = dwellMs;
+            this.confidence = confidence;
+            this.sequence = sequence;
+            this.clientTimestampMs = clientTimestampMs;
+            this.gazeTargetCardId = gazeTargetCardId;
+        }
+    }
 
     public static final class ApprovalCard {
         public final String approvalId;
@@ -87,6 +125,10 @@ public final class XrStationClient {
     }
 
     private XrStationClient() {}
+
+    public static long nextGestureSequence() {
+        return GESTURE_SEQUENCE.incrementAndGet();
+    }
 
     public static boolean storePairedTokens(
             SharedPreferences prefs, String bearerToken, String sessionToken) {
@@ -200,6 +242,75 @@ public final class XrStationClient {
         } catch (JSONException err) {
             return new ActionOutcome(false, 400, "JSON_ERROR", "Failed to encode XR approval.");
         }
+    }
+
+    /**
+     * Submits a silent OpenXR gaze-dwell / hand-pinch / double-pinch / head-nod ambient micro-gesture
+     * over pre-transmit pinned TLS. Enforces {@link XrApprovalGuard#evaluateAmbientGesture} locally
+     * fail-closed BEFORE any socket bytes leave the glasses so `pcOnly` / mutating / credential
+     * approvals can NEVER be sent or approved via ambient gesture.
+     */
+    public static ActionOutcome submitAmbientGesture(
+            SharedPreferences prefs, AmbientGestureEvent event, ApprovalCard targetCard) {
+        if (event == null || event.cardId == null || event.cardId.trim().isEmpty()) {
+            return new ActionOutcome(false, 400, "INVALID_GESTURE_EVENT", "Missing gesture cardId.");
+        }
+        if (event.sequence <= 0L) {
+            return new ActionOutcome(
+                    false, 400, "GESTURE_SEQUENCE_REPLAY", "Gesture sequence must be positive and monotonic.");
+        }
+        String cmd = targetCard != null ? targetCard.command : "";
+        String title = targetCard != null ? targetCard.title : "";
+        boolean pcOnly = targetCard != null && targetCard.pcOnly;
+
+        XrApprovalGuard.Decision check =
+                XrApprovalGuard.evaluateAmbientGesture(
+                        event.modality,
+                        event.requestedAction,
+                        event.dwellMs,
+                        event.confidence,
+                        cmd,
+                        title,
+                        pcOnly);
+        if (!check.allowedOnXr) {
+            return new ActionOutcome(false, 403, check.code, check.reason);
+        }
+
+        String address = prefs.getString(KEY_ADDRESS, "");
+        String fp = prefs.getString(KEY_FINGERPRINT, "");
+        String bearer = readBearerToken(prefs);
+        String session = readSessionToken(prefs);
+        if (!PrivateMeshValidator.isAllowedPrivateAuthority(address) || bearer == null) {
+            return new ActionOutcome(false, 0, "UNPAIRED", "XR HUD is not paired.");
+        }
+
+        String body = buildAmbientGesturePayloadJson(event);
+        return postPinnedJson(address, fp, bearer, session, PATH_CONTINUITY_GESTURE, body);
+    }
+
+    /** Encodes a canonical ambient micro-gesture JSON frame matching `src/core/xrAmbientGestureBus.ts`. */
+    public static String buildAmbientGesturePayloadJson(AmbientGestureEvent event) {
+        StringBuilder sb = new StringBuilder(256);
+        sb.append("{\"endpoint\":\"").append(StationWireHelper.ENDPOINT_XR_HUD).append("\",");
+        sb.append("\"gesture\":{");
+        sb.append("\"modality\":\"").append(StationWireHelper.escapeJsonString(event.modality)).append("\",");
+        sb.append("\"cardId\":\"").append(StationWireHelper.escapeJsonString(event.cardId)).append("\",");
+        if (event.requestedAction != null && !event.requestedAction.trim().isEmpty()) {
+            sb.append("\"requestedAction\":\"")
+                    .append(StationWireHelper.escapeJsonString(event.requestedAction.trim()))
+                    .append("\",");
+        }
+        sb.append("\"dwellMs\":").append(event.dwellMs).append(",");
+        sb.append("\"confidence\":").append(event.confidence).append(",");
+        sb.append("\"sequence\":").append(event.sequence).append(",");
+        sb.append("\"clientTimestampMs\":").append(event.clientTimestampMs);
+        if (event.gazeTargetCardId != null && !event.gazeTargetCardId.trim().isEmpty()) {
+            sb.append(",\"gazeTargetCardId\":\"")
+                    .append(StationWireHelper.escapeJsonString(event.gazeTargetCardId.trim()))
+                    .append("\"");
+        }
+        sb.append("}}");
+        return sb.toString();
     }
 
     /** Dismisses an alert from `xr_hud`, triggering immediate cross-device revocation across all 5 endpoints. */

@@ -380,7 +380,11 @@ export function registerModularSettingsIpc(ctx: {
     attentionArbiter: deps.attentionArbiter,
     reach: deps.reach,
     isFullscreenGameActive: deps.isFullscreenGameActive,
+    gameWatch: deps.gameWatch,
     getNeuralAnimationStatus: deps.getNeuralAnimationStatus,
+    getDataDir: () => deps.dataDir?.() || dataDir(),
+    getEncryptedStore: () => deps.encryptedStore?.() ?? null,
+    getErasureReceiptStore: () => deps.erasureReceiptStore?.() ?? null,
     attachedClient: deps.attachedClient,
   });
 

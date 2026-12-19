@@ -1,12 +1,16 @@
 import type { PanelNode } from "./domBuilder.ts";
 
 /**
- * Modular DOM tree for Phase v7.4 Track 2 Settings surface:
- *   `Embodiment & XR Continuity`
+ * Modular DOM tree for Phase v7.4 Track 2 + Phase v8.1 Track 2 Settings surface:
+ *   `Embodiment, Spatial Memory & XR Continuity`
  *   - 0-VRAM Prosody-Coupled Co-Speech VRM Choreography controls + 1-frame Game-Mode fallback
  *     + `|Δ_AV| <= 30 ms` & `0 Hz` idle telemetry + opt-in BYO GestureLSM/BEAT2 gate
  *   - 5-Endpoint Android XR Glimmer HUD continuity status (`desktop | phone | watch | room_voice_pe | xr_hud`)
  *     + fail-closed `pcOnly` high-impact guard indicator
+ *   - OpenXR Gaze/Pinch Ambient Micro-Gesture Bus controls (`< 300 ms` silent dismiss/safe-confirm,
+ *     live latency & `pcOnly` block counters, reserved wrist-sEMG modality tags)
+ *   - Local-Only Encrypted 3D Semantic Object-Memory SQLite store (`spatial-object-memory.enc`,
+ *     Default OFF, Zero-Raw-Video-Retention, Game-Mode Hard Pause, room-zone inspection & 7-surface erasure)
  *
  * Built strictly via `PanelNode` / `document.createElement` (zero unsafe DOM string sinks).
  */
@@ -19,12 +23,12 @@ export const VRM_XR_CONTINUITY_NODES: readonly PanelNode[] = [
       "data-panel": "vrm-xr-continuity",
     },
     [
-      ["h3", null, ["Embodiment & XR Continuity (VRM Prosody + Android XR Glimmer HUD)"]],
+      ["h3", null, ["Embodiment, Spatial Memory & XR Continuity (VRM + OpenXR Gaze/Pinch + 3D Schema)"]],
       [
         "p",
         { class: "note" },
         [
-          "Drives default 0-VRAM VRM 1.0 co-speech beat/emphasis gestures and shared-attention pointing (|Δ_AV| <= 30 ms, 0 Hz idle settle, 1-frame Game-Mode fallback, 0 wrist/torso clipping), plus 5-endpoint Android XR Glimmer HUD continuity via zero-XR station-client-core with strict pcOnly refusal on shell, file-write, credential, and payment approvals.",
+          "Drives 0-VRAM VRM 1.0 co-speech choreography, 5-endpoint Android XR Glimmer HUD continuity over pinned X25519MLKEM768 TLS, silent OpenXR gaze+pinch micro-gestures (< 300 ms, pcOnly fail-closed), and opt-in local-only encrypted 3D semantic object memory (Default OFF, Zero-Raw-Video-Retention, Game-Mode Hard Pause, 7-surface erasure).",
         ],
       ],
       [
@@ -134,6 +138,143 @@ export const VRM_XR_CONTINUITY_NODES: readonly PanelNode[] = [
               [
                 "span",
                 { id: "xr-hud-action-feedback", class: "why", role: "status", "aria-live": "polite" },
+                [],
+              ],
+            ],
+          ],
+        ],
+      ],
+      [
+        "div",
+        { id: "spatial-memory-xr-gestures-root", class: "mcp-card" },
+        [
+          ["strong", null, ["Spatial Memory & XR Ambient Gestures (OpenXR Gaze+Pinch + Encrypted 3D SQLite)"]],
+          [
+            "div",
+            { class: "backup-actions" },
+            [
+              [
+                "span",
+                { id: "spatial-zero-raw-video-badge", class: "mcp-badge mcp-badge-ok" },
+                ["Zero-Raw-Video-Retention: ENFORCED (RAM keyframe zeroized, 0 media blobs)"],
+              ],
+              [
+                "span",
+                { id: "spatial-gamemode-pause-badge", class: "mcp-badge mcp-badge-ok" },
+                ["Game-Mode Hard Pause: ARMED"],
+              ],
+            ],
+          ],
+          [
+            "label",
+            { class: "row switch" },
+            [
+              ["input", { id: "spatial-memory-enabled-toggle", type: "checkbox" }],
+              ["span", { class: "what" }, ["Enable Local-Only Encrypted 3D Semantic Object Memory (Default OFF)"]],
+              [
+                "span",
+                { id: "spatial-memory-summary-line", class: "why" },
+                ["Default OFF · 0 objects stored · spatial-object-memory.enc (0 plaintext bytes on disk)."],
+              ],
+            ],
+          ],
+          [
+            "div",
+            { class: "backup-actions" },
+            [
+              [
+                "input",
+                {
+                  id: "spatial-label-input",
+                  type: "text",
+                  placeholder: "Object label (e.g. ceramic_mug)",
+                  "aria-label": "Spatial object label",
+                },
+                [],
+              ],
+              [
+                "input",
+                {
+                  id: "spatial-zone-input",
+                  type: "text",
+                  placeholder: "Room zone (e.g. studio_desk)",
+                  "aria-label": "Spatial room zone",
+                },
+                [],
+              ],
+              [
+                "button",
+                { id: "spatial-add-object-btn", type: "button", class: "quiet" },
+                ["Store 3D Object"],
+              ],
+              [
+                "button",
+                { id: "spatial-erase-zone-btn", type: "button", class: "quiet" },
+                ["Erase Room Zone"],
+              ],
+              [
+                "button",
+                { id: "spatial-wipe-all-btn", type: "button", class: "quiet" },
+                ["Wipe All (7-Surface Erasure)"],
+              ],
+            ],
+          ],
+          [
+            "div",
+            { id: "spatial-objects-list", class: "mcp-list" },
+            [["p", { class: "why" }, ["Spatial 3D Object Memory is OFF (0 stored objects)."]]],
+          ],
+          [
+            "label",
+            { class: "row switch" },
+            [
+              ["input", { id: "xr-ambient-gestures-toggle", type: "checkbox", checked: "" }],
+              ["span", { class: "what" }, ["Enable OpenXR Gaze-Dwell + Hand-Pinch Silent HUD Gestures (< 300 ms)"]],
+              [
+                "span",
+                { class: "why" },
+                ["Maps gaze_dwell (>= 250 ms) + hand_pinch / double_pinch / head_nod_dismiss (+ reserved emg_pinch / emg_flick) to dismiss, snooze, or confirm_safe only."],
+              ],
+            ],
+          ],
+          [
+            "div",
+            { class: "backup-actions" },
+            [
+              [
+                "span",
+                { id: "xr-ambient-latency-badge", class: "mcp-badge mcp-badge-ok" },
+                ["Gesture Latency: ready (< 300 ms SLA)"],
+              ],
+              [
+                "span",
+                { id: "xr-ambient-pconly-blocks", class: "mcp-badge mcp-badge-ok" },
+                ["pcOnly Blocked: 0 · Replays Blocked: 0"],
+              ],
+            ],
+          ],
+          [
+            "div",
+            { class: "backup-actions" },
+            [
+              [
+                "button",
+                { id: "xr-gesture-test-safe-btn", type: "button", class: "quiet" },
+                ["Test Silent Gaze+Pinch Safe Confirm"],
+              ],
+              [
+                "button",
+                { id: "xr-gesture-test-pconly-btn", type: "button", class: "quiet" },
+                ["Verify Gaze+Pinch pcOnly Refusal"],
+              ],
+              [
+                "span",
+                {
+                  id: "spatial-xr-feedback",
+                  class: "why",
+                  role: "status",
+                  "aria-live": "polite",
+                },
                 [],
               ],
             ],

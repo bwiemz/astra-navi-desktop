@@ -250,6 +250,7 @@ export function createDaemonRuntimeHandlers(
     getHostRamKvTier: () => cloudCascade.getManagedLlamaServer()?.getHostRamKvTierManager() ?? null,
     getDreaming3Compartments: () => v5Handlers.dreaming3Pcc.getDreaming3Manager(),
     getProjectKnowledgeGraph: () => v5Handlers.projectGraph.getStoreIfUnlocked(),
+    getSpatialObjectMemory: () => v5Handlers.spatialMemory.getStoreIfUnlocked(),
     getLessons: () => daemon.getLessons(),
     getSkillLoader: () => daemon.getSkillLoader(),
     getImportedSkillRecord: ctx.getImportedSkillRecord,
