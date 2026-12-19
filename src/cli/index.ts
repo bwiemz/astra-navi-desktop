@@ -76,6 +76,7 @@ import {
   type HelperModelStatus,
 } from "../core/helperModels.ts";
 import { DEFAULT_TURN_BUDGETS } from "../core/turnBudget.ts";
+import { formatChatModelError } from "../daemon/bootstrap/chatDispatch.ts";
 import { AstraDaemon, type RecallModelStatus } from "../daemon/runtime.ts";
 import {
   generateServiceUnit,
@@ -173,6 +174,7 @@ function parseArgs(argv: readonly string[]): ParsedArgs {
           key !== "yes" &&
           key !== "activate" &&
           key !== "delete-files" &&
+          key !== "verbose" &&
           key !== "help"
         ) {
           flags[key] = next;
@@ -3165,6 +3167,13 @@ export async function runCli(
         } catch (error) {
           const msg = error instanceof Error ? error.message : String(error);
           if (!/Off-machine inference consent required/i.test(msg) || !canPromptConsent) {
+            const formatted = formatChatModelError(msg, {
+              hasConfiguredModel: Boolean(modelOverride),
+              ...(modelOverride ? { modelOverride } : {}),
+            });
+            if (formatted !== msg) {
+              throw new Error(formatted, { cause: error });
+            }
             throw error;
           }
           // The model the question is about, as it stood when the message was sent. The

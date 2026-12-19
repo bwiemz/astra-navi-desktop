@@ -348,6 +348,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       contextSize: recommendation.contextSize,
       leanMemory: recommendation.leanMemory,
       reason: recommendation.reason,
+      friendlyReason: recommendation.friendlyReason,
     };
   }
 

@@ -3,6 +3,7 @@ import type { LocalServerDiscoveryResult } from "../../../core/localServerDiscov
 import type { TwoStageOnboardingSnapshot } from "../../../core/twoStageOnboarding.ts";
 import {
   planHonestVoicePreview,
+  type HardwareRecommendationView,
   type HonestVoicePreviewPlan,
   type ModelDownloadStatusView,
   type SettingsPatch,
@@ -384,11 +385,33 @@ export function renderBootstrapList(status: SettingsView["bootstrapStatus"]): vo
   );
 }
 
+function plainEnglishHardwareReason(hw: HardwareRecommendationView): string {
+  if (typeof hw.friendlyReason === "string" && hw.friendlyReason.trim().length > 0) {
+    return hw.friendlyReason.trim();
+  }
+  const tierLabel =
+    hw.recommendedTier === "small"
+      ? "Small"
+      : hw.recommendedTier === "standard"
+        ? "Standard"
+        : hw.recommendedTier === "large"
+          ? "Large"
+          : "Workstation";
+  if (hw.gpuName && hw.totalVramGb > 0) {
+    return `Recommended: ${tierLabel} — sized to run smoothly on your ${hw.gpuName} (${Math.round(hw.totalVramGb)} GB graphics memory).`;
+  }
+  return `Recommended: ${tierLabel} — tuned to run smoothly on your processor (${Math.round(hw.systemRamGb)} GB system memory).`;
+}
+
 export function refreshHardwareWizard(): void {
   const summary = element("wiz-hw-summary");
   const reason = element("wiz-hw-reason");
+  const techDetails = document.getElementById("wiz-hw-tech-details");
+  const techReason = document.getElementById("wiz-hw-tech-reason");
   summary.textContent = "Probing GPU VRAM, memory bandwidth, and system RAM…";
   reason.textContent = "";
+  if (techReason) techReason.textContent = "";
+  if (techDetails) techDetails.hidden = true;
   void bridge
     .hardwareProfile()
     .then((hw) => {
@@ -397,7 +420,24 @@ export function refreshHardwareWizard(): void {
         : "CPU mode (no discrete NVIDIA GPU)";
       const bwLabel = hw.memoryBandwidthGbps !== null ? `, ${hw.memoryBandwidthGbps} GB/s` : "";
       summary.textContent = `Detected: ${gpuLabel}, ${hw.systemRamGb} GB RAM, ${hw.cpuThreads} threads${bwLabel}.`;
-      reason.textContent = hw.reason;
+      reason.textContent = plainEnglishHardwareReason(hw);
+      if (techReason && techDetails) {
+        const specParts: string[] = [];
+        if (hw.reason) specParts.push(hw.reason);
+        const meta: string[] = [];
+        if (typeof hw.quantization === "string" && hw.quantization) {
+          meta.push(`Quantization: ${hw.quantization}`);
+        }
+        if (typeof hw.contextSize === "number" && hw.contextSize > 0) {
+          meta.push(`Context: ${hw.contextSize.toLocaleString()} tokens`);
+        }
+        if (typeof hw.leanMemory === "boolean") {
+          meta.push(`Memory mode: ${hw.leanMemory ? "lean" : "standard"}`);
+        }
+        if (meta.length > 0) specParts.push(meta.join(" · "));
+        techReason.textContent = specParts.join(" — ");
+        techDetails.hidden = techReason.textContent.length === 0;
+      }
       const tierSelect = element<HTMLSelectElement>("wiz-brain-select");
       if ([...tierSelect.options].some((opt) => opt.value === hw.recommendedTier)) {
         tierSelect.value = hw.recommendedTier;
