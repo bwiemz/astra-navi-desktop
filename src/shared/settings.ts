@@ -44,6 +44,7 @@ import type { ComputeAudioBridge } from "./v62ComputeAudioIpc.ts";
 import type { ContinuityReachyBridge } from "./v63ContinuityReachyIpc.ts";
 import type { MemoryV7Bridge } from "./v71MemoryIpc.ts";
 import type { SovereignRecoveryBridge } from "./v80SovereignRecoveryIpc.ts";
+import type { FlourishingBridge } from "./v83FlourishingIpc.ts";
 import type { ProactivityV7Bridge } from "./v74ProactivityIpc.ts";
 import type { TruthfulnessBridge } from "./v73TruthfulnessIpc.ts";
 import type { VrmXrContinuityBridge } from "./v74VrmXrIpc.ts";
@@ -1762,6 +1763,8 @@ export interface SettingsBridge {
   realtimeReflex?: RealtimeReflexBridge;
   /** Phase v8.0 Track 1: Sovereign Recovery & PQC Transport (X25519MLKEM768 TLS 1.3 diagnostic, hybrid .anlife v2, two-level SLIP-0039). */
   sovereignRecovery?: SovereignRecoveryBridge;
+  /** Phase v8.3 Track 2: Strictly Open-Core Well-Being & Boundaries (epistemic-honesty flourishing guard + local encrypted usage-health pacing). */
+  flourishing?: FlourishingBridge;
 }
 
 export type PosturePresetId = "companion" | "desktop-helper" | "full-ship-ai";

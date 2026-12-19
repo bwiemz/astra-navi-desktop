@@ -95,6 +95,7 @@ import { mountProactivityPanel } from "./settings/proactivityController.ts";
 import { mountVrmXrContinuityPanel } from "./settings/vrmXrContinuityController.ts";
 import { mountRealtimeReflexPanel } from "./settings/realtimeReflexController.ts";
 import { mountSovereignRecoveryPanel } from "./settings/sovereignRecoveryPanel.ts";
+import { mountFlourishingPanel } from "./settings/flourishingController.ts";
 import {
   showTacticalOfficer,
   showTacticalOfficerStatus,
@@ -815,6 +816,7 @@ mountTruthfulnessPanel(bridge, { autoLoad: true });
 mountProactivityPanel(bridge, { autoLoad: true });
 mountRealtimeReflexPanel(bridge, { autoLoad: true });
 mountSovereignRecoveryPanel(bridge, { autoLoad: true });
+mountFlourishingPanel(bridge, { autoLoad: true });
 wireTacticalOfficer(show, save);
 bridge.onWebcamStatus?.(showWebcamStatus);
 bridge.onPerchStatus?.(showPerchStatus);

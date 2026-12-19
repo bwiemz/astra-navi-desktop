@@ -79,6 +79,7 @@ import {
 } from "./spatialMemoryHandlers.ts";
 import { createHomeClusterHandlers, type HomeClusterController } from "./homeClusterHandlers.ts";
 import { createDurableHtnHandlers, type DurableHtnController } from "./durableHtnHandlers.ts";
+import { createFlourishingHandlers, type FlourishingController } from "./flourishingHandlers.ts";
 import {
   createVisionVpiHandlers,
   type VisionVpiController,
@@ -138,6 +139,7 @@ export interface V5RuntimeHandlers {
   readonly executionEngine: ExecutionEngineRpcController;
   readonly homeCluster: HomeClusterController;
   readonly durableHtn: DurableHtnController;
+  readonly flourishing: FlourishingController;
   buildRpcHandlers(): Record<string, DaemonRpcHandler>;
 }
 
@@ -286,6 +288,11 @@ export function createV5RuntimeHandlers(deps: V5RuntimeWiringDeps): V5RuntimeHan
     getGameWatch: deps.getGameWatch,
     isLocked: deps.isLocked,
   });
+  const flourishing = createFlourishingHandlers({
+    dataPath: deps.dataPath,
+    getEncryptedStore: deps.getEncryptedStore,
+    isScreenLocked: deps.isLocked,
+  });
   return {
     roomProtocols,
     worldProactivity,
@@ -303,6 +310,7 @@ export function createV5RuntimeHandlers(deps: V5RuntimeWiringDeps): V5RuntimeHan
     executionEngine,
     homeCluster,
     durableHtn,
+    flourishing,
     buildRpcHandlers: () => ({
       ...roomProtocols.buildRpcHandlers(),
       ...worldProactivity.buildRpcHandlers(),
@@ -320,6 +328,7 @@ export function createV5RuntimeHandlers(deps: V5RuntimeWiringDeps): V5RuntimeHan
       ...executionEngine.buildRpcHandlers(),
       ...homeCluster.buildRpcHandlers(),
       ...durableHtn.buildRpcHandlers(),
+      ...flourishing.buildRpcHandlers(),
     }),
   };
 }

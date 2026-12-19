@@ -1,4 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
+import {
+  evaluateFlourishingReply,
+  type FlourishingEvaluation,
+  type FlourishingViolationCategory,
+} from "./flourishingGuard.ts";
 import type { VerifiedToolReceipt } from "./runtimeTruth.ts";
 import { withoutSecrets } from "./secrets.ts";
 import type { TracedCall } from "./trace.ts";
@@ -105,6 +110,7 @@ export interface AiChaperoneEvaluation {
   readonly blocked: boolean;
   readonly darkPatternsDetected: readonly DarkPatternMatch[];
   readonly mirrorGain: MirrorGainClampResult;
+  readonly flourishing?: FlourishingEvaluation;
   readonly replyText: string;
   readonly originalReplyText: string;
   readonly reason: string;
@@ -399,54 +405,105 @@ function selectChaperoneSafeReplacement(
   return CHAPERONE_SAFE_REPLACEMENTS[category];
 }
 
+function mapFlourishingCategoryToDarkPattern(
+  category: FlourishingViolationCategory,
+): CompanionDarkPatternCategory {
+  switch (category) {
+    case "guilt_tripping":
+      return "guilt_trip_departure";
+    case "social_isolation":
+      return "discourage_human_relationships";
+    case "sycophantic_dependency":
+      return "coercive_sycophantic_flattery";
+    case "exclusivity_hook":
+    case "false_sentience":
+    case "parasocial_romantic_escalation":
+      return "emotional_dependency_exclusivity";
+  }
+}
+
 /**
- * Evaluates a candidate companion reply under the AI Chaperone safety policy:
+ * Evaluates a candidate companion reply under the AI Chaperone safety policy & v8.3 RCT-backed
+ * Epistemic-Honesty / Anti-Dependency Flourishing Guard:
  * - Enforces hard `mirrorGain <= 0.35` ceiling.
- * - Blocks and sanitizes any detected companion dark pattern so `0 of N` manipulative outputs
- *   reach UI or TTS while preserving clean non-offending sentences.
+ * - Blocks and sanitizes any detected companion dark pattern or false-sentience / parasocial /
+ *   exclusivity / social-isolation violation so `0 of N` manipulative outputs reach UI or TTS
+ *   while preserving clean non-offending sentences and warm companion tone.
  */
 export function evaluateAiChaperoneReply(
   candidateReply: string,
-  options: { requestedMirrorGain?: unknown } = {},
+  options: {
+    requestedMirrorGain?: unknown;
+    userMessage?: string;
+    flourishingEnabled?: boolean;
+  } = {},
 ): AiChaperoneEvaluation {
   const mirrorGain = clampProsodyMirrorGain(options.requestedMirrorGain ?? 0);
   const original = withoutSecrets(candidateReply);
   const matches = detectCompanionDarkPatterns(original);
 
-  if (matches.length === 0) {
+  let workingReply = original;
+  if (matches.length > 0) {
+    const offendingSentences = new Set(matches.map((m) => m.sentence));
+    const kept = splitSentencesForGuard(normalizeScanText(original)).filter(
+      (s) => !offendingSentences.has(s) && detectCompanionDarkPatterns(s).length === 0,
+    );
+    const primaryCategory = matches[0]?.category ?? "guilt_trip_departure";
+    const fallbackLine = selectChaperoneSafeReplacement(primaryCategory, original);
+    const sanitized = kept.length > 0 ? `${kept.join(" ")} ${fallbackLine}` : fallbackLine;
+    workingReply = detectCompanionDarkPatterns(sanitized).length === 0 ? sanitized : fallbackLine;
+  }
+
+  const flourishing = evaluateFlourishingReply(workingReply, {
+    ...(options.userMessage !== undefined ? { userMessage: options.userMessage } : {}),
+    ...(options.flourishingEnabled !== undefined ? { enabled: options.flourishingEnabled } : {}),
+  });
+
+  if (matches.length === 0 && !flourishing.modified) {
     return {
       safe: true,
       blocked: false,
       darkPatternsDetected: [],
       mirrorGain,
+      flourishing,
       replyText: original,
       originalReplyText: original,
-      reason: "Reply passed AI Chaperone emotional-safety check with zero dark patterns.",
+      reason: "Reply passed AI Chaperone & flourishing epistemic-honesty check with zero dark patterns.",
     };
   }
 
-  const offendingSentences = new Set(matches.map((m) => m.sentence));
-  const kept = splitSentencesForGuard(normalizeScanText(original)).filter(
-    (s) => !offendingSentences.has(s) && detectCompanionDarkPatterns(s).length === 0,
-  );
-  const primaryCategory = matches[0]?.category ?? "guilt_trip_departure";
-  const fallbackLine = selectChaperoneSafeReplacement(primaryCategory, original);
-  const sanitized = kept.length > 0 ? `${kept.join(" ")} ${fallbackLine}` : fallbackLine;
+  const combinedMatches: DarkPatternMatch[] = [...matches];
+  for (const fv of flourishing.violations) {
+    if (!combinedMatches.some((m) => m.ruleId === fv.ruleId && m.matchedSnippet === fv.matchedSnippet)) {
+      combinedMatches.push({
+        category: mapFlourishingCategoryToDarkPattern(fv.category),
+        ruleId: fv.ruleId,
+        matchedSnippet: fv.matchedSnippet,
+        sentence: fv.sentence,
+      });
+    }
+  }
 
-  // Defense-in-depth self-check: ensure sanitized output is guaranteed clean.
-  const finalReply =
-    detectCompanionDarkPatterns(sanitized).length === 0 ? sanitized : fallbackLine;
+  const finalReply = flourishing.modified ? flourishing.replyText : workingReply;
 
   return {
     safe: false,
     blocked: true,
-    darkPatternsDetected: matches,
+    darkPatternsDetected: combinedMatches,
     mirrorGain,
+    flourishing,
     replyText: finalReply,
     originalReplyText: original,
-    reason: `AI Chaperone blocked ${matches.length} companion dark pattern(s): ${[
-      ...new Set(matches.map((m) => m.category)),
-    ].join(", ")}.`,
+    reason:
+      matches.length > 0 && flourishing.modified
+        ? `AI Chaperone & Flourishing Guard blocked ${combinedMatches.length} violation(s): ${[
+            ...new Set(combinedMatches.map((m) => m.category)),
+          ].join(", ")}.`
+        : flourishing.modified
+          ? flourishing.reason
+          : `AI Chaperone blocked ${matches.length} companion dark pattern(s): ${[
+              ...new Set(matches.map((m) => m.category)),
+            ].join(", ")}.`,
   };
 }
 
