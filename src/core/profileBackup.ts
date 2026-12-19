@@ -83,6 +83,8 @@ import {
   MATTER_FABRIC_STATE_SEALED_FILE,
 } from "./matter14Local.ts";
 import { HOUSEHOLD_MEMBER_VAULTS_SEALED_FILE } from "./householdMemoryVault.ts";
+import { HARDWARE_PRESENCE_AUTH_SEALED_FILE } from "./hardwarePresenceAuth.ts";
+import { CONCIERGE_SDJWT_VAULT_SEALED_FILE } from "./sdJwtConcierge.ts";
 import { SDFT_ADAPTERS_DIR_NAME } from "./sdftEpochManager.ts";
 import { UPDATE_FLOOR_SEALED_FILE } from "./signedRuntimeManifest.ts";
 import { STORIES_SEALED_FILE } from "./storiesStore.ts";
@@ -209,6 +211,7 @@ export const PROFILE_STATE_NAME_PATTERNS: readonly RegExp[] = [
   new RegExp(`^${STORIES_SEALED_FILE.replaceAll(".", "\\.")}$`),
   new RegExp(`^${MEMORY_OS_SEALED_FILE.replaceAll(".", "\\.")}$`),
   new RegExp(`^${PROJECT_KNOWLEDGE_GRAPH_SEALED_FILE.replaceAll(".", "\\.")}$`),
+  new RegExp(`^${CONCIERGE_SDJWT_VAULT_SEALED_FILE.replaceAll(".", "\\.")}$`),
 ];
 /** True for a name `PROFILE_STATE_NAME_PATTERNS` takes. */
 export function isPatternStateFile(name: string): boolean {
@@ -341,6 +344,7 @@ const KEPT_ACROSS_RESTORE: ReadonlySet<string> = new Set([
   MATTER_FABRIC_STATE_SEALED_FILE,
   MATTER_FABRIC_KV_SEALED_FILE,
   HOUSEHOLD_MEMBER_VAULTS_SEALED_FILE,
+  HARDWARE_PRESENCE_AUTH_SEALED_FILE,
   "skill-evolution-ledger.enc",
   "skill-evolution-signing-key.enc",
   UPDATER_STATE_SEALED_FILE,

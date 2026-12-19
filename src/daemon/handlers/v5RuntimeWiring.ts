@@ -66,6 +66,10 @@ import {
   type SubWorkerCowController,
 } from "./subWorkerCowHandlers.ts";
 import {
+  createHardwareAuthConciergeHandlers,
+  type HardwareAuthConciergeController,
+} from "./hardwareAuthConciergeHandlers.ts";
+import {
   createVisionVpiHandlers,
   type VisionVpiController,
 } from "./visionVpiHandlers.ts";
@@ -119,6 +123,7 @@ export interface V5RuntimeHandlers {
   readonly subWorkerCow: SubWorkerCowController;
   readonly visionVpi: VisionVpiController;
   readonly realtimeReflex: RealtimeReflexController;
+  readonly hardwareAuthConcierge: HardwareAuthConciergeController;
   buildRpcHandlers(): Record<string, DaemonRpcHandler>;
 }
 
@@ -229,6 +234,12 @@ export function createV5RuntimeHandlers(deps: V5RuntimeWiringDeps): V5RuntimeHan
     getResourceGovernor: deps.getResourceGovernor,
     getGameWatch: deps.getGameWatch,
   });
+  const hardwareAuthConcierge = createHardwareAuthConciergeHandlers({
+    config: deps.config,
+    dataPath: deps.dataPath,
+    getEncryptedStore: deps.getEncryptedStore,
+    isLocked: deps.isLocked,
+  });
   return {
     roomProtocols,
     worldProactivity,
@@ -241,6 +252,7 @@ export function createV5RuntimeHandlers(deps: V5RuntimeWiringDeps): V5RuntimeHan
     subWorkerCow,
     visionVpi,
     realtimeReflex,
+    hardwareAuthConcierge,
     buildRpcHandlers: () => ({
       ...roomProtocols.buildRpcHandlers(),
       ...worldProactivity.buildRpcHandlers(),
@@ -253,6 +265,7 @@ export function createV5RuntimeHandlers(deps: V5RuntimeWiringDeps): V5RuntimeHan
       ...subWorkerCow.buildRpcHandlers(),
       ...visionVpi.buildRpcHandlers(),
       ...realtimeReflex.buildRpcHandlers(),
+      ...hardwareAuthConcierge.buildRpcHandlers(),
     }),
   };
 }

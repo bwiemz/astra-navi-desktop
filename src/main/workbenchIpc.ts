@@ -27,6 +27,7 @@ import type { ProjectGraphController } from "../daemon/handlers/projectGraphHand
 import type { A2aFleetController } from "../daemon/handlers/a2aFleetHandlers.ts";
 import type { RoomProtocolsController } from "../daemon/handlers/roomProtocolsHandlers.ts";
 import type { SubWorkerCowController } from "../daemon/handlers/subWorkerCowHandlers.ts";
+import type { HardwareAuthConciergeController } from "../daemon/handlers/hardwareAuthConciergeHandlers.ts";
 import type { VisionVpiController } from "../daemon/handlers/visionVpiHandlers.ts";
 import { WORKBENCH_TABS, type WorkbenchTab } from "../shared/workbench.ts";
 import { createA2aFleetIpc } from "./a2aFleetIpc.ts";
@@ -36,6 +37,7 @@ import { createProjectGraphIpc } from "./projectGraphIpc.ts";
 import { createStudioToolsIpc } from "./studioToolsIpc.ts";
 import { createSubWorkerCowIpc } from "./subWorkerCowIpc.ts";
 import { createToolCatalogIpc } from "./toolCatalogIpc.ts";
+import { createHardwareAuthConciergeIpc } from "./hardwareAuthConciergeIpc.ts";
 import { createVisionVpiIpc } from "./visionVpiIpc.ts";
 import { createWave2Ipc } from "./wave2Ipc.ts";
 import { createWebMcpIpc } from "./webMcpIpc.ts";
@@ -80,6 +82,7 @@ export interface WorkbenchDeps {
   a2aFleet?(): A2aFleetController | null;
   subWorkerCow?(): SubWorkerCowController | null;
   visionVpi?(): VisionVpiController | null;
+  hardwareAuthConcierge?(): HardwareAuthConciergeController | null;
   visualGrounder?(): HybridVisualGrounder | null;
   actionTransactionRunner?(): ActionTransactionRunner | null;
   reach?(): Reach | null;
@@ -221,6 +224,14 @@ export function createWorkbenchController(deps: WorkbenchDeps): WorkbenchControl
     assertDataUnlocked: deps.assertDataUnlocked,
     isAuthorizedSender: fromWorkbenchWindow,
   });
+  const hardwareAuthConciergeIpc = createHardwareAuthConciergeIpc({
+    config: deps.config,
+    hardwareAuthConcierge: deps.hardwareAuthConcierge,
+    attachedClient: deps.attachedClient,
+    isLocked: deps.isLocked,
+    assertDataUnlocked: deps.assertDataUnlocked,
+    isAuthorizedSender: fromWorkbenchWindow,
+  });
 
   function sendTab(win: BrowserWindow, tab: WorkbenchTab): void {
     win.webContents.send("workbench:select-tab", tab);
@@ -280,6 +291,7 @@ export function createWorkbenchController(deps: WorkbenchDeps): WorkbenchControl
     subWorkerCowIpc.registerIpc();
     computerUseIpc.registerIpc();
     visionVpiIpc.registerIpc();
+    hardwareAuthConciergeIpc.registerIpc();
   }
 
   return {

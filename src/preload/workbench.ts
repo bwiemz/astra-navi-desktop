@@ -88,6 +88,17 @@ import type {
   VisionVpiSnapshotView,
   VisionVpiWorkbenchBridge,
 } from "../shared/v73VisionVpiIpc.ts";
+import type {
+  HardwareAuthEnrollRequest,
+  HardwareAuthSdJwtActionResult,
+  HardwareAuthSdJwtSnapshotView,
+  HardwareAuthSdJwtWorkbenchBridge,
+  HardwareAuthVerifyPresenceRequest,
+  SdJwtIssueCredentialRequest,
+  SdJwtPresentCredentialRequest,
+  SdJwtPreviewDisclosureRequest,
+  SdJwtVerifyPresentationRequest,
+} from "../shared/v80HardwareAuthSdJwtIpc.ts";
 import { WORKBENCH_TABS, type WorkbenchBridge, type WorkbenchTab } from "../shared/workbench.ts";
 
 const VALID_TABS = new Set<string>(WORKBENCH_TABS.map((t) => t.id));
@@ -309,6 +320,60 @@ const visionVpi: VisionVpiWorkbenchBridge = {
     ipcRenderer.invoke("vision-vpi:run-self-test") as Promise<VisionVpiActionResult>,
 };
 
+const credentials: HardwareAuthSdJwtWorkbenchBridge = {
+  getSnapshot: () =>
+    ipcRenderer.invoke("hardware-auth-sdjwt:snapshot") as Promise<HardwareAuthSdJwtSnapshotView>,
+  probeHardware: () =>
+    ipcRenderer.invoke("hardware-auth-sdjwt:probe-hardware") as Promise<HardwareAuthSdJwtActionResult>,
+  enrollAuthenticator: (request?: HardwareAuthEnrollRequest) =>
+    ipcRenderer.invoke(
+      "hardware-auth-sdjwt:enroll-authenticator",
+      request,
+    ) as Promise<HardwareAuthSdJwtActionResult>,
+  revokeAuthenticator: (credentialIdB64u: string) =>
+    ipcRenderer.invoke(
+      "hardware-auth-sdjwt:revoke-authenticator",
+      credentialIdB64u,
+    ) as Promise<HardwareAuthSdJwtActionResult>,
+  setHardwareLock: (required: boolean) =>
+    ipcRenderer.invoke(
+      "hardware-auth-sdjwt:set-hardware-lock",
+      required,
+    ) as Promise<HardwareAuthSdJwtActionResult>,
+  verifyPresence: (request?: HardwareAuthVerifyPresenceRequest) =>
+    ipcRenderer.invoke(
+      "hardware-auth-sdjwt:verify-presence",
+      request,
+    ) as Promise<HardwareAuthSdJwtActionResult>,
+  issueCredential: (request?: SdJwtIssueCredentialRequest) =>
+    ipcRenderer.invoke(
+      "hardware-auth-sdjwt:issue-credential",
+      request,
+    ) as Promise<HardwareAuthSdJwtActionResult>,
+  previewDisclosure: (request: SdJwtPreviewDisclosureRequest) =>
+    ipcRenderer.invoke(
+      "hardware-auth-sdjwt:preview-disclosure",
+      request,
+    ) as Promise<HardwareAuthSdJwtActionResult>,
+  presentCredential: (request: SdJwtPresentCredentialRequest) =>
+    ipcRenderer.invoke(
+      "hardware-auth-sdjwt:present-credential",
+      request,
+    ) as Promise<HardwareAuthSdJwtActionResult>,
+  verifyPresentation: (request: SdJwtVerifyPresentationRequest) =>
+    ipcRenderer.invoke(
+      "hardware-auth-sdjwt:verify-presentation",
+      request,
+    ) as Promise<HardwareAuthSdJwtActionResult>,
+  deleteCredential: (credentialId: string) =>
+    ipcRenderer.invoke(
+      "hardware-auth-sdjwt:delete-credential",
+      credentialId,
+    ) as Promise<HardwareAuthSdJwtActionResult>,
+  runSelfTest: () =>
+    ipcRenderer.invoke("hardware-auth-sdjwt:run-self-test") as Promise<HardwareAuthSdJwtActionResult>,
+};
+
 const workbench: WorkbenchBridge = {
   missionControl,
   studioTools,
@@ -320,6 +385,7 @@ const workbench: WorkbenchBridge = {
   subWorkerCow,
   computerUse,
   visionVpi,
+  credentials,
   onSelectTab: (cb: (tab: WorkbenchTab) => void) => {
     const listener = (_event: Electron.IpcRendererEvent, tab: string): void => {
       if (VALID_TABS.has(tab)) cb(tab as WorkbenchTab);
@@ -345,3 +411,4 @@ contextBridge.exposeInMainWorld("toolCatalogControl", toolCatalog);
 contextBridge.exposeInMainWorld("subWorkerCowControl", subWorkerCow);
 contextBridge.exposeInMainWorld("computerUseControl", computerUse);
 contextBridge.exposeInMainWorld("visionVpiControl", visionVpi);
+contextBridge.exposeInMainWorld("credentialsControl", credentials);

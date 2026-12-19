@@ -7,6 +7,7 @@ import type { ToolCatalogWorkbenchBridge } from "./v70ToolCatalogIpc.ts";
 import type { SubWorkerCowWorkbenchBridge } from "./v72SubWorkerCowIpc.ts";
 import type { ComputerUseWorkbenchBridge } from "./v72ComputerUseIpc.ts";
 import type { VisionVpiWorkbenchBridge } from "./v73VisionVpiIpc.ts";
+import type { HardwareAuthSdJwtWorkbenchBridge } from "./v80HardwareAuthSdJwtIpc.ts";
 import type { Wave2Bridge } from "./wave2Control.ts";
 
 /**
@@ -28,7 +29,8 @@ export type WorkbenchTab =
   | "tool-catalog"
   | "subworkers"
   | "computer-use"
-  | "vision-vpi";
+  | "vision-vpi"
+  | "credentials";
 
 export interface WorkbenchTabMeta {
   id: WorkbenchTab;
@@ -71,6 +73,11 @@ export const WORKBENCH_TABS: readonly WorkbenchTabMeta[] = [
     label: "Vision Scope & Taint",
     shortDesc: "Delta-Vision, Game-Mode 0 fps & VPI quarantine",
   },
+  {
+    id: "credentials",
+    label: "Credentials & Presence",
+    shortDesc: "WebAuthn L3 prf, TPM/FIDO2 & RFC 9901 SD-JWT",
+  },
 ];
 
 export interface WorkbenchBridge {
@@ -84,6 +91,7 @@ export interface WorkbenchBridge {
   subWorkerCow: SubWorkerCowWorkbenchBridge;
   computerUse: ComputerUseWorkbenchBridge;
   visionVpi: VisionVpiWorkbenchBridge;
+  credentials: HardwareAuthSdJwtWorkbenchBridge;
   onSelectTab(cb: (tab: WorkbenchTab) => void): () => void;
   /** Her repair log changed: the Repair log card reads it again. Carries nothing. */
   onRepairsChanged(cb: () => void): () => void;

@@ -264,6 +264,7 @@ import type { ProjectGraphController } from "./handlers/projectGraphHandlers.ts"
 import type { ReachyMiniController } from "./handlers/reachyMiniHandlers.ts";
 import type { A2aFleetController } from "./handlers/a2aFleetHandlers.ts";
 import type { SubWorkerCowController } from "./handlers/subWorkerCowHandlers.ts";
+import type { HardwareAuthConciergeController } from "./handlers/hardwareAuthConciergeHandlers.ts";
 import type { VisionVpiController } from "./handlers/visionVpiHandlers.ts";
 import type { V5RuntimeHandlers } from "./handlers/v5RuntimeWiring.ts";
 
@@ -790,6 +791,7 @@ export class AstraDaemon {
       this.v5Handlers.visionVpi.releaseLockedCaches();
       void this.v5Handlers.visionVpi.pause("vault-locked").catch(() => undefined);
       this.v5Handlers.realtimeReflex.releaseLockedCaches();
+      this.v5Handlers.hardwareAuthConcierge.releaseLockedCaches();
       this.emitClearedGaze(false, true);
       this.missions?.handleVaultLock();
       void killActiveWorkflows("screen-lock").catch(() => undefined);
@@ -1232,6 +1234,9 @@ export class AstraDaemon {
   }
   getVisionVpi(): VisionVpiController {
     return this.v5Handlers.visionVpi;
+  }
+  getHardwareAuthConcierge(): HardwareAuthConciergeController {
+    return this.v5Handlers.hardwareAuthConcierge;
   }
 
   /** Waits up to `timeoutMs` for the background boot hardware probe (if active) so VRAM cards hydrate cleanly. */
