@@ -7,6 +7,7 @@ import { Effect } from "@babylonjs/core/Materials/effect";
 import type { Material } from "@babylonjs/core/Materials/material";
 import type { MaterialDefines } from "@babylonjs/core/Materials/materialDefines";
 import { MaterialPluginBase } from "@babylonjs/core/Materials/materialPluginBase";
+import { ShaderLanguage } from "@babylonjs/core/Materials/shaderLanguage";
 import { ShaderMaterial } from "@babylonjs/core/Materials/shaderMaterial";
 import { StandardMaterial } from "@babylonjs/core/Materials/standardMaterial";
 import type { BaseTexture } from "@babylonjs/core/Materials/Textures/baseTexture";
@@ -513,8 +514,8 @@ fn main(input: FragmentInput) -> @location(0) vec4<f32> {
   col = col + rim * mix(vec3<f32>(1.0), lightCol + gi, mtoon.shadingParams.w);
   if (mtoon.eyeParallax.z > 0.0005) {
     let glintUv = input.uv + mtoon.eyeParallax.xy;
-    let d = length(glintUv - vec2<f32>(0.36, 0.34));
-    let glint = exp(-pow(d / 0.09, 2.0)) * mtoon.eyeParallax.w * 0.45;
+    let d = length(glintUv - vec2<f32>(0.36, 0.34)) / 0.09;
+    let glint = exp(-(d * d)) * mtoon.eyeParallax.w * 0.45;
     col = col + vec3<f32>(glint);
   }
   col = col + mtoon.emissiveColor.rgb;
@@ -561,12 +562,14 @@ fn main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
   if (r > 1.0) { discard; }
   let angle = atan2(p.y, p.x);
   let t = rf.timeAndPhase.x;
-  let outerRing = exp(-pow((r - 0.84) / 0.045, 2.0));
-  let midRing = exp(-pow((r - 0.62) / 0.025, 2.0)) * (0.65 + 0.35 * sin(angle * 12.0 + t * 1.8));
-  let innerCore = smoothstep(0.55, 0.0, r) * 0.32;
+  let outerD = (r - 0.84) / 0.045;
+  let outerRing = exp(-(outerD * outerD));
+  let midD = (r - 0.62) / 0.025;
+  let midRing = exp(-(midD * midD)) * (0.65 + 0.35 * sin(angle * 12.0 + t * 1.8));
+  let innerCore = (1.0 - smoothstep(0.0, 0.55, r)) * 0.32;
   let sweep = 0.72 + 0.28 * sin(angle * 4.0 - t * 2.4);
   let pulse = 0.88 + 0.12 * sin(t * 3.1);
-  let radialFade = smoothstep(1.0, 0.72, r);
+  let radialFade = 1.0 - smoothstep(0.72, 1.0, r);
   let energy = (outerRing * 1.15 * sweep + midRing * 0.78 + innerCore) * pulse * radialFade * rf.tintAndIntensity.w;
   let col = rf.tintAndIntensity.rgb * (1.1 + outerRing * 0.55);
   return vec4<f32>(col, clamp(energy, 0.0, 0.92));
@@ -724,8 +727,8 @@ export class VrmMtoonMaterialPlugin extends MaterialPluginBase {
     this.lightingOverride = lighting;
   }
 
-  override isCompatible(): boolean {
-    return true;
+  override isCompatible(shaderLanguage: ShaderLanguage): boolean {
+    return shaderLanguage === ShaderLanguage.GLSL || shaderLanguage === ShaderLanguage.WGSL;
   }
 
   override getClassName(): string {
@@ -779,23 +782,31 @@ export class VrmMtoonMaterialPlugin extends MaterialPluginBase {
     );
   }
 
-  override getUniforms(): {
+  override getUniforms(shaderLanguage: ShaderLanguage = this._material.shaderLanguage): {
     ubo: Array<{ name: string; size: number; type: string }>;
-    fragment: string;
+    fragment?: string;
   } {
+    const ubo = [
+      { name: "uMtoonShadeColor", size: 4, type: "vec4" },
+      { name: "uMtoonShadingParams", size: 4, type: "vec4" },
+      { name: "uMtoonRimColor", size: 4, type: "vec4" },
+      { name: "uMtoonRimParams", size: 4, type: "vec4" },
+      { name: "uMtoonMatcapColor", size: 4, type: "vec4" },
+      { name: "uMtoonLightDir", size: 4, type: "vec4" },
+      { name: "uMtoonLightColor", size: 4, type: "vec4" },
+      { name: "uMtoonAmbientColor", size: 4, type: "vec4" },
+      { name: "uMtoonUvAnim", size: 4, type: "vec4" },
+      { name: "uMtoonEyeParallax", size: 4, type: "vec4" },
+    ];
+    if (shaderLanguage === ShaderLanguage.WGSL) {
+      // MaterialPluginManager synthesizes WGSL UBO declarations (`uniform <name>: vec4f;`) from `ubo`.
+      return { ubo };
+    }
+    if (shaderLanguage !== ShaderLanguage.GLSL) {
+      return { ubo };
+    }
     return {
-      ubo: [
-        { name: "uMtoonShadeColor", size: 4, type: "vec4" },
-        { name: "uMtoonShadingParams", size: 4, type: "vec4" },
-        { name: "uMtoonRimColor", size: 4, type: "vec4" },
-        { name: "uMtoonRimParams", size: 4, type: "vec4" },
-        { name: "uMtoonMatcapColor", size: 4, type: "vec4" },
-        { name: "uMtoonLightDir", size: 4, type: "vec4" },
-        { name: "uMtoonLightColor", size: 4, type: "vec4" },
-        { name: "uMtoonAmbientColor", size: 4, type: "vec4" },
-        { name: "uMtoonUvAnim", size: 4, type: "vec4" },
-        { name: "uMtoonEyeParallax", size: 4, type: "vec4" },
-      ],
+      ubo,
       fragment: `
         #ifdef VRM_MTOON
           uniform vec4 uMtoonShadeColor;
@@ -916,7 +927,134 @@ export class VrmMtoonMaterialPlugin extends MaterialPluginBase {
     }
   }
 
-  override getCustomCode(shaderType: string): { [pointName: string]: string } | null {
+  override getCustomCode(
+    shaderType: string,
+    shaderLanguage: ShaderLanguage = this._material.shaderLanguage,
+  ): { [pointName: string]: string } | null {
+    if (shaderLanguage === ShaderLanguage.WGSL) {
+      if (shaderType === "vertex") {
+        return {
+          CUSTOM_VERTEX_DEFINITIONS: `
+            #ifdef VRM_MTOON
+              varying vMtoonUV: vec2f;
+            #endif
+          `,
+          CUSTOM_VERTEX_MAIN_END: `
+            #ifdef VRM_MTOON
+              vertexOutputs.vMtoonUV = uvUpdated;
+            #endif
+          `,
+        };
+      }
+      if (shaderType === "fragment") {
+        return {
+          CUSTOM_FRAGMENT_DEFINITIONS: `
+            #ifdef VRM_MTOON
+              varying vMtoonUV: vec2f;
+              #ifdef MTOON_SHADE_TEX
+                var mtoonShadeSamplerSampler: sampler;
+                var mtoonShadeSampler: texture_2d<f32>;
+              #endif
+              #ifdef MTOON_SHIFT_TEX
+                var mtoonShiftSamplerSampler: sampler;
+                var mtoonShiftSampler: texture_2d<f32>;
+              #endif
+              #ifdef MTOON_MATCAP_TEX
+                var mtoonMatcapSamplerSampler: sampler;
+                var mtoonMatcapSampler: texture_2d<f32>;
+              #endif
+              #ifdef MTOON_RIM_TEX
+                var mtoonRimSamplerSampler: sampler;
+                var mtoonRimSampler: texture_2d<f32>;
+              #endif
+              #ifdef MTOON_UV_ANIM_MASK
+                var mtoonUvAnimMaskSamplerSampler: sampler;
+                var mtoonUvAnimMaskSampler: texture_2d<f32>;
+              #endif
+            #endif
+          `,
+          CUSTOM_FRAGMENT_BEFORE_FOG: `
+            #ifdef VRM_MTOON
+              var mtoonUV: vec2f = fragmentInputs.vMtoonUV;
+              #ifdef MTOON_UV_ANIM
+                var mtoonUvMask: f32 = 1.0;
+                #ifdef MTOON_UV_ANIM_MASK
+                  mtoonUvMask = textureSample(mtoonUvAnimMaskSampler, mtoonUvAnimMaskSamplerSampler, fragmentInputs.vMtoonUV).b;
+                #endif
+                let mtoonAng: f32 = uniforms.uMtoonUvAnim.z * mtoonUvMask;
+                let mtoonCos: f32 = cos(mtoonAng);
+                let mtoonSin: f32 = sin(mtoonAng);
+                let mtoonCentered: vec2f = mtoonUV - vec2f(0.5);
+                mtoonUV = vec2f(
+                  mtoonCentered.x * mtoonCos - mtoonCentered.y * mtoonSin,
+                  mtoonCentered.x * mtoonSin + mtoonCentered.y * mtoonCos
+                ) + vec2f(0.5) + uniforms.uMtoonUvAnim.xy * mtoonUvMask;
+              #endif
+
+              let mtoonN: vec3f = normalize(normalW);
+              let mtoonV: vec3f = normalize(viewDirectionW);
+              let mtoonL: vec3f = normalize(-uniforms.uMtoonLightDir.xyz);
+              let mtoonNdotL: f32 = dot(mtoonN, mtoonL);
+              var mtoonShift: f32 = uniforms.uMtoonShadingParams.x;
+              #ifdef MTOON_SHIFT_TEX
+                mtoonShift = mtoonShift + textureSample(mtoonShiftSampler, mtoonShiftSamplerSampler, mtoonUV).r * uniforms.uMtoonRimParams.w;
+              #endif
+              let mtoonToony: f32 = clamp(uniforms.uMtoonShadingParams.y, 0.0, 1.0);
+              let mtoonFeather: f32 = max(0.001, 1.0 - mtoonToony);
+              let mtoonStep: f32 = clamp((mtoonNdotL - (mtoonShift - mtoonFeather)) / (2.0 * mtoonFeather), 0.0, 1.0);
+
+              let mtoonLit: vec3f = baseColor.rgb * diffuseColor;
+              var mtoonShade: vec3f = mtoonLit * uniforms.uMtoonShadeColor.rgb;
+              #ifdef MTOON_SHADE_TEX
+                mtoonShade = textureSample(mtoonShadeSampler, mtoonShadeSamplerSampler, mtoonUV).rgb * uniforms.uMtoonShadeColor.rgb;
+              #endif
+
+              let mtoonLightCol: vec3f = max(uniforms.uMtoonLightColor.rgb, vec3f(0.08));
+              let mtoonGiLuma: f32 = dot(uniforms.uMtoonAmbientColor.rgb, vec3f(0.3333));
+              let mtoonGi: vec3f = mix(uniforms.uMtoonAmbientColor.rgb, vec3f(mtoonGiLuma), uniforms.uMtoonShadingParams.z);
+              var mtoonCol: vec3f = mix(mtoonShade, mtoonLit, mtoonStep) * (mtoonLightCol + mtoonGi * 0.55);
+
+              #ifdef MTOON_MATCAP_TEX
+                let mtoonViewUp: vec3f = normalize(vec3f(scene.view[0][1], scene.view[1][1], scene.view[2][1]));
+                let mtoonViewRight: vec3f = normalize(cross(mtoonViewUp, mtoonV));
+                let mtoonOrthoUp: vec3f = cross(mtoonV, mtoonViewRight);
+                let mtoonMatcapUV: vec2f = clamp(
+                  vec2f(dot(mtoonViewRight, mtoonN), dot(mtoonOrthoUp, mtoonN)) * 0.5 + vec2f(0.5),
+                  vec2f(0.001),
+                  vec2f(0.999)
+                );
+                mtoonCol = mtoonCol + textureSample(mtoonMatcapSampler, mtoonMatcapSamplerSampler, mtoonMatcapUV).rgb * uniforms.uMtoonMatcapColor.rgb;
+              #endif
+
+              let mtoonRimDot: f32 = clamp(1.0 - abs(dot(mtoonV, mtoonN)) + uniforms.uMtoonRimParams.y, 0.0, 1.0);
+              var mtoonRimCol: vec3f = uniforms.uMtoonRimColor.rgb * pow(mtoonRimDot, max(0.01, uniforms.uMtoonRimParams.x)) * uniforms.uMtoonRimParams.z;
+              #ifdef MTOON_RIM_TEX
+                mtoonRimCol = mtoonRimCol * textureSample(mtoonRimSampler, mtoonRimSamplerSampler, mtoonUV).rgb;
+              #endif
+              let mtoonRimLightMix: vec3f = mix(vec3f(1.0), mtoonLightCol + mtoonGi, uniforms.uMtoonShadingParams.w);
+              mtoonCol = mtoonCol + mtoonRimCol * mtoonRimLightMix;
+
+              #ifdef MTOON_EYE_PARALLAX
+                let mtoonEyeUv: vec2f = mtoonUV + uniforms.uMtoonEyeParallax.xy;
+                let mtoonPrimaryDist: f32 = length(mtoonEyeUv - vec2f(0.36, 0.34)) / 0.085;
+                let mtoonGlintPrimary: f32 = exp(-(mtoonPrimaryDist * mtoonPrimaryDist));
+                let mtoonSubDist: f32 = length(mtoonEyeUv - vec2f(0.64, 0.62)) / 0.055;
+                let mtoonGlintSub: f32 = exp(-(mtoonSubDist * mtoonSubDist)) * 0.55;
+                let mtoonEyeFresnel: f32 = 0.65 + 0.35 * clamp(dot(mtoonV, mtoonN), 0.0, 1.0);
+                mtoonCol = mtoonCol + vec3f(0.95, 0.98, 1.0) * (mtoonGlintPrimary + mtoonGlintSub) * uniforms.uMtoonEyeParallax.w * mtoonEyeFresnel * 0.42;
+              #endif
+
+              mtoonCol = mtoonCol + emissiveColor;
+              color = vec4f(clamp(mtoonCol, vec3f(0.0), vec3f(1.5)), color.a);
+            #endif
+          `,
+        };
+      }
+      return null;
+    }
+    if (shaderLanguage !== ShaderLanguage.GLSL) {
+      return null;
+    }
     if (shaderType === "vertex") {
       return {
         CUSTOM_VERTEX_DEFINITIONS: `
@@ -1182,6 +1320,10 @@ export function createSinglePassMtoonShaderMaterial(
   } = {},
 ): ShaderMaterial | StandardMaterial {
   registerHologramShaders();
+  const isWebGpu = scene.getEngine()?.isWebGPU === true;
+  if (isWebGpu) {
+    registerHologramWgslShaders();
+  }
   try {
     const shaderMat = new ShaderMaterial(
       name,
@@ -1215,6 +1357,7 @@ export function createSinglePassMtoonShaderMaterial(
         samplers: ["uBaseTex", "uShadeTex", "uEmissiveTex", "uMatcapTex", "uRimTex"],
         needAlphaBlending: config.alphaMode === "BLEND",
         needAlphaTesting: config.alphaMode === "MASK",
+        ...(isWebGpu ? { shaderLanguage: ShaderLanguage.WGSL } : {}),
       },
     );
     shaderMat.backFaceCulling = !config.doubleSided;
@@ -1347,8 +1490,8 @@ export class CortanaHologramPlugin extends MaterialPluginBase {
     this.beamHeight = Math.max(0.5, finiteOr(beamHeight, 20));
   }
 
-  override isCompatible(): boolean {
-    return true;
+  override isCompatible(shaderLanguage: ShaderLanguage): boolean {
+    return shaderLanguage === ShaderLanguage.GLSL || shaderLanguage === ShaderLanguage.WGSL;
   }
 
   override getClassName(): string {
@@ -1360,17 +1503,25 @@ export class CortanaHologramPlugin extends MaterialPluginBase {
     d["CORTANA_HOLOGRAM"] = this.enabledFlag;
   }
 
-  override getUniforms(): {
+  override getUniforms(shaderLanguage: ShaderLanguage = this._material.shaderLanguage): {
     ubo: Array<{ name: string; size: number; type: string }>;
-    fragment: string;
+    fragment?: string;
   } {
+    const ubo = [
+      { name: "uHoloTint", size: 4, type: "vec4" },
+      { name: "uHoloParams", size: 4, type: "vec4" },
+      { name: "uHoloTime", size: 4, type: "vec4" },
+      { name: "uHoloFx", size: 4, type: "vec4" },
+    ];
+    if (shaderLanguage === ShaderLanguage.WGSL) {
+      // MaterialPluginManager synthesizes WGSL UBO declarations (`uniform <name>: vec4f;`) from `ubo`.
+      return { ubo };
+    }
+    if (shaderLanguage !== ShaderLanguage.GLSL) {
+      return { ubo };
+    }
     return {
-      ubo: [
-        { name: "uHoloTint", size: 4, type: "vec4" },
-        { name: "uHoloParams", size: 4, type: "vec4" },
-        { name: "uHoloTime", size: 4, type: "vec4" },
-        { name: "uHoloFx", size: 4, type: "vec4" },
-      ],
+      ubo,
       fragment: `
         #ifdef CORTANA_HOLOGRAM
           uniform vec4 uHoloTint;
@@ -1409,8 +1560,56 @@ export class CortanaHologramPlugin extends MaterialPluginBase {
     );
   }
 
-  override getCustomCode(shaderType: string): { [pointName: string]: string } | null {
+  override getCustomCode(
+    shaderType: string,
+    shaderLanguage: ShaderLanguage = this._material.shaderLanguage,
+  ): { [pointName: string]: string } | null {
     if (shaderType !== "fragment") return null;
+    if (shaderLanguage === ShaderLanguage.WGSL) {
+      return {
+        CUSTOM_FRAGMENT_BEFORE_FOG: `
+          #ifdef CORTANA_HOLOGRAM
+            let holoNormY: f32 = clamp((fragmentInputs.vPositionW.y - uniforms.uHoloFx.z) / max(0.5, uniforms.uHoloFx.w), 0.0, 1.0);
+            if (uniforms.uHoloFx.x < 0.999) {
+              if (holoNormY > uniforms.uHoloFx.x + 0.06) {
+                discard;
+              }
+            }
+            let holoN: vec3f = normalize(normalW);
+            let holoV: vec3f = normalize(viewDirectionW);
+            let holoFresnel: f32 = pow(clamp(1.0 - abs(dot(holoV, holoN)), 0.0, 1.0), uniforms.uHoloParams.x);
+            let holoScan: f32 = 0.5 + 0.5 * sin(fragmentInputs.vPositionW.y * uniforms.uHoloParams.y - uniforms.uHoloTime.x * uniforms.uHoloParams.z);
+            let holoBand: f32 = mix(0.84, 1.12, smoothstep(0.35, 0.85, holoScan));
+            let holoPulse: f32 = 0.94 + 0.06 * sin(uniforms.uHoloTime.x * 2.4 + fragmentInputs.vPositionW.y * 1.5);
+            let holoLuma: f32 = dot(color.rgb, vec3f(0.299, 0.587, 0.114));
+            let holoBase: vec3f = mix(color.rgb, vec3f(holoLuma) * uniforms.uHoloTint.rgb * 1.35, 0.62);
+            let holoRim: vec3f = uniforms.uHoloTint.rgb * (holoFresnel * uniforms.uHoloParams.w * 1.55);
+            var holoColor: vec3f = (holoBase * holoBand + holoRim) * holoPulse;
+
+            if (uniforms.uHoloFx.x < 0.999) {
+              let beamDelta: f32 = (holoNormY - uniforms.uHoloFx.x) / 0.045;
+              let beamEdge: f32 = exp(-(beamDelta * beamDelta));
+              holoColor = holoColor + uniforms.uHoloTint.rgb * (beamEdge * 1.85);
+            }
+
+            if (uniforms.uHoloFx.y > 0.001) {
+              let glitchBand: f32 = step(0.72, fract(sin(floor(fragmentInputs.vPositionW.y * 18.0) * 12.9898 + floor(uniforms.uHoloTime.x * 24.0) * 78.233) * 43758.5453));
+              let glitchBoost: f32 = glitchBand * uniforms.uHoloFx.y;
+              holoColor = (holoColor + vec3f(glitchBoost * 0.24, 0.0, glitchBoost * 0.36)) * (1.0 - glitchBoost * 0.22);
+            }
+
+            var holoAlpha: f32 = clamp(mix(uniforms.uHoloTint.a, 0.96, holoFresnel * 0.85), 0.15, 0.98);
+            if (uniforms.uHoloFx.x < 0.999) {
+              holoAlpha = holoAlpha * (1.0 - smoothstep(uniforms.uHoloFx.x - 0.02, uniforms.uHoloFx.x + 0.06, holoNormY));
+            }
+            color = vec4f(clamp(holoColor, vec3f(0.0), vec3f(2.0)), color.a * holoAlpha);
+          #endif
+        `,
+      };
+    }
+    if (shaderLanguage !== ShaderLanguage.GLSL) {
+      return null;
+    }
     return {
       CUSTOM_FRAGMENT_BEFORE_FOG: `
         #ifdef CORTANA_HOLOGRAM
@@ -1478,6 +1677,10 @@ export function createHologramFootRing(
   options: ResolvedCortanaHologramOptions,
 ): CortanaFootRingHandle {
   registerHologramShaders();
+  const isWebGpu = scene.getEngine()?.isWebGPU === true;
+  if (isWebGpu) {
+    registerHologramWgslShaders();
+  }
   const radius = Math.max(0.45, Math.min(20, finiteOr(bounds.height, 20) * 0.25));
   const mesh = CreateDisc(name, { radius, tessellation: 48 }, scene);
   mesh.rotation.x = Math.PI / 2;
@@ -1498,6 +1701,7 @@ export function createHologramFootRing(
         attributes: ["position", "uv"],
         uniforms: ["worldViewProjection", "uTime", "uTintColor", "uIntensity"],
         needAlphaBlending: true,
+        ...(isWebGpu ? { shaderLanguage: ShaderLanguage.WGSL } : {}),
       },
     );
     shaderMat.backFaceCulling = false;

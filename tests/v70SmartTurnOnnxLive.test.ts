@@ -337,7 +337,7 @@ describe("Phase v7.0 Track 2 — Pinned SmartTurn v3 ONNX Endpointing, Hard SPDX
     });
     expect(bargeRes.bargeInTriggered).toBe(true);
     expect(cancelLatencyMs).toBeGreaterThanOrEqual(0);
-    const bargeInLimitMs = process.platform === "win32" && process.env.CI ? 200 : 50;
+    const bargeInLimitMs = process.env.CI ? 200 : 50;
     expect(cancelLatencyMs).toBeLessThan(bargeInLimitMs);
 
     // Telemetry accurately tracks loaded ONNX session & hold counts

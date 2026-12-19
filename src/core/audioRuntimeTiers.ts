@@ -671,10 +671,12 @@ export class KyutaiUnmuteMoshiClient {
       });
 
       // 3. Enforce ReceiptBoundUtteranceBus before speaking any completion claim!
-      bus.beginTurn(input.turnId);
+      bus.beginTurn(input.turnId, { speechInputEndedAtMs: t0 });
       const utteranceDecision = bus.emitChunk({
         turnId: input.turnId,
         text: thinkerReply,
+        speechInputEndedAtMs: t0,
+        textDispatchedAtMs: performance.now(),
       });
       const speakableText = utteranceDecision.emitted ? utteranceDecision.text : "";
 
@@ -700,6 +702,20 @@ export class KyutaiUnmuteMoshiClient {
           const ttsJson = (await ttsRes.json()) as { audio_pcm_b64?: string };
           if (typeof ttsJson.audio_pcm_b64 === "string" && ttsJson.audio_pcm_b64.length > 0) {
             ttsPcmBytes = Buffer.from(ttsJson.audio_pcm_b64, "base64");
+            let hasAudibleByte = false;
+            for (let i = 0; i < ttsPcmBytes.length; i += 1) {
+              if ((ttsPcmBytes[i] ?? 0) !== 0) {
+                hasAudibleByte = true;
+                break;
+              }
+            }
+            if (hasAudibleByte) {
+              bus.recordFirstAudioOut(input.turnId, performance.now(), {
+                sampleCount: ttsPcmBytes.length,
+                hasAudibleAudio: true,
+                source: "pcm_synthesized",
+              });
+            }
           }
         } finally {
           clearTimeout(ttsTimer);

@@ -38,7 +38,12 @@ import {
   type SmartTurnV3EndpointDetectorOptions,
   type SmartTurnV3Telemetry,
 } from "./listener.ts";
-import { Speaker, type SpeakerAudioMeta } from "./speaker.ts";
+import {
+  hasAudiblePcmSamples,
+  Speaker,
+  type SpeakerAudioMeta,
+  type SpeakerAudioOnsetEvent,
+} from "./speaker.ts";
 import { SelfEchoDetector, type SelfEchoDetectorOptions } from "./selfEcho.ts";
 
 /**
@@ -489,6 +494,12 @@ export interface StreamingVoiceLatencyReport {
   llmFirstTokenMs: number;
   ttsFirstChunkMs: number;
   totalE2eMs: number;
+  /** Real monotonic timestamp of first audible PCM output (`null` if silent/aborted/failed). */
+  firstAudioOutAtMs: number | null;
+  /** Real first-audible latency from speech input end (`null` if no audible audio played). */
+  firstAudibleLatencyMs: number | null;
+  /** Text dispatch latency from speech input end (separate from audio playback onset). */
+  textDispatchLatencyMs: number | null;
   ttsProfileId: StreamingTtsProfileId;
   bargeInCount: number;
   erleDb: number;
@@ -521,6 +532,43 @@ export interface StreamingVoiceReplyResult {
   ttsFirstChunkMs: number;
   totalReplyMs: number;
   abortedByBargeIn: boolean;
+  /** Optional turn ID associated with this spoken reply. */
+  turnId?: string;
+  speechInputEndedAtMs: number | null;
+  turnCommittedAtMs: number | null;
+  firstLlmTokenAtMs: number | null;
+  textDispatchedAtMs: number | null;
+  /** Real monotonic onset timestamp when the first non-silent PCM audio chunk played (`null` if silent/aborted/failed). */
+  firstAudioOutAtMs: number | null;
+  /** Real first-audible latency (`firstAudioOutAtMs - speechInputEndedAtMs`, or `null` if no audible audio played). */
+  firstAudibleLatencyMs: number | null;
+}
+
+/** Structural hook matching `ReceiptBoundUtteranceBus` without introducing circular imports. */
+export interface StreamingVoiceUtteranceBusSink {
+  recordTurnMilestone?(
+    turnId: string,
+    patch: {
+      speechInputEndedAtMs?: number;
+      turnCommittedAtMs?: number;
+      firstLlmTokenAtMs?: number;
+      verificationReleasedAtMs?: number;
+      textDispatchedAtMs?: number;
+      muted?: boolean;
+    },
+  ): unknown;
+  recordFirstAudioOut?(
+    turnId: string,
+    actualAudioOutMs?: number,
+    meta?: {
+      chunkId?: number;
+      sampleRate?: number;
+      sampleCount?: number;
+      leadingSilenceMs?: number;
+      hasAudibleAudio?: boolean;
+      source?: "first_audio_frame" | "playback_start_ack" | "pcm_synthesized";
+    },
+  ): unknown;
 }
 
 export interface StreamingVoiceCascadeOptions {
@@ -619,8 +667,12 @@ export class StreamingVoiceCascade {
   private lastPrefetchSavedMs = 0;
   private lastLlmFirstTokenMs = 0;
   private lastTtsFirstChunkMs = 0;
+  private lastSpeechInputEndedAtMs: number | null = null;
   private lastTurnCommittedAtMs = 0;
   private lastTotalE2eMs = 0;
+  private lastFirstAudioOutAtMs: number | null = null;
+  private lastFirstAudibleLatencyMs: number | null = null;
+  private lastTextDispatchLatencyMs: number | null = null;
   private bargeInCount = 0;
 
   constructor(options: StreamingVoiceCascadeOptions) {
@@ -856,6 +908,9 @@ export class StreamingVoiceCascade {
       this.silenceMs = 0;
       this.holdNodEmittedForUtterance = false;
     } else if (this.moonshine.isSpeaking) {
+      if (this.silenceMs === 0) {
+        this.lastSpeechInputEndedAtMs = this.nowMs();
+      }
       this.silenceMs += frameMs;
     }
 
@@ -969,8 +1024,13 @@ export class StreamingVoiceCascade {
       ttsBackend?: VoiceBackend;
       tierOverride?: Partial<StreamingTtsTierSelectionOptions>;
       signal?: AbortSignal;
+      turnId?: string;
+      speechInputEndedAtMs?: number;
+      utteranceBus?: StreamingVoiceUtteranceBusSink;
+      muted?: boolean;
       onAbortController?: (controller: AbortController) => void;
       onChunk?: (samples: Float32Array, sampleRate: number, meta?: SpeakerAudioMeta) => void;
+      onFirstAudioFrame?: (event: SpeakerAudioOnsetEvent) => void;
     } = {},
   ): Promise<StreamingVoiceReplyResult> {
     const startedAt = this.nowMs();
@@ -1002,10 +1062,26 @@ export class StreamingVoiceCascade {
     }
 
     this.activeReplyAborted = replyAbort.signal.aborted;
+    const turnId = options.turnId?.trim() || undefined;
+    const speechInputEndedAtMs =
+      typeof options.speechInputEndedAtMs === "number" && Number.isFinite(options.speechInputEndedAtMs)
+        ? options.speechInputEndedAtMs
+        : this.lastSpeechInputEndedAtMs ??
+          (this.lastTurnCommittedAtMs > 0 ? this.lastTurnCommittedAtMs : startedAt);
+    const turnCommittedAtMs = this.lastTurnCommittedAtMs > 0 ? this.lastTurnCommittedAtMs : null;
+    if (turnId && options.utteranceBus) {
+      options.utteranceBus.recordTurnMilestone?.(turnId, {
+        speechInputEndedAtMs,
+        ...(turnCommittedAtMs !== null ? { turnCommittedAtMs } : {}),
+        ...(options.muted === true ? { muted: true } : {}),
+      });
+    }
+
     let rawText = "";
     let sanitizedAll = "";
     let firstTokenAt: number | null = null;
-    let firstChunkAt: number | null = null;
+    let textDispatchedAt: number | null = null;
+    let firstAudibleAudioAt: number | null = null;
     let chunkCount = 0;
     let totalSamples = 0;
 
@@ -1014,10 +1090,10 @@ export class StreamingVoiceCascade {
       backend,
       language: this.language,
       firstClauseFlush: true,
+      audioOnsetNowMs: this.nowMs,
       onAudio: (samples, sampleRate, meta) => {
-        if (this.activeReplyAborted || replyAbort.signal.aborted || this.handsOff) return;
-        if (firstChunkAt === null) {
-          firstChunkAt = this.nowMs();
+        if (this.activeReplyAborted || replyAbort.signal.aborted || this.handsOff || options.muted) {
+          return;
         }
         chunkCount += 1;
         totalSamples += samples.length;
@@ -1029,16 +1105,41 @@ export class StreamingVoiceCascade {
         options.onChunk?.(samples, sampleRate, meta);
         this.onTtsChunk?.(samples, sampleRate, meta);
       },
+      onFirstAudioFrame: (event) => {
+        if (this.activeReplyAborted || replyAbort.signal.aborted || this.handsOff || options.muted) {
+          return;
+        }
+        if (firstAudibleAudioAt === null) {
+          firstAudibleAudioAt = event.audioOutAtMs;
+        }
+        if (turnId && options.utteranceBus) {
+          options.utteranceBus.recordFirstAudioOut?.(turnId, event.audioOutAtMs, {
+            chunkId: event.chunkId,
+            sampleRate: event.sampleRate,
+            sampleCount: event.sampleCount,
+            leadingSilenceMs: event.leadingSilenceMs,
+            hasAudibleAudio: true,
+            source: event.source,
+          });
+        }
+        options.onFirstAudioFrame?.(event);
+      },
       onError: (_msg, err) => {
         synthError = err ?? new Error(_msg);
       },
     });
+    if (turnId) {
+      speaker.setActiveTurnId(turnId);
+    }
     this.activeSpeaker = speaker;
 
     const pushCleanDelta = (delta: string): void => {
       if (!delta || this.activeReplyAborted || replyAbort.signal.aborted || this.handsOff) return;
       if (firstTokenAt === null) {
         firstTokenAt = this.nowMs();
+        if (turnId && options.utteranceBus) {
+          options.utteranceBus.recordTurnMilestone?.(turnId, { firstLlmTokenAtMs: firstTokenAt });
+        }
       }
       rawText += delta;
       const sanitized = ttsTier.selected.supportsParalinguisticTags
@@ -1052,7 +1153,17 @@ export class StreamingVoiceCascade {
           })();
       if (sanitized) {
         sanitizedAll += sanitized;
-        speaker.push(sanitized);
+        if (!options.muted) {
+          if (textDispatchedAt === null) {
+            textDispatchedAt = this.nowMs();
+            if (turnId && options.utteranceBus) {
+              options.utteranceBus.recordTurnMilestone?.(turnId, {
+                textDispatchedAtMs: textDispatchedAt,
+              });
+            }
+          }
+          speaker.push(sanitized, turnId ? { turnId } : undefined);
+        }
       }
     };
 
@@ -1088,7 +1199,7 @@ export class StreamingVoiceCascade {
         }
       }
 
-      if (!this.activeReplyAborted && !replyAbort.signal.aborted && !this.handsOff) {
+      if (!this.activeReplyAborted && !replyAbort.signal.aborted && !this.handsOff && !options.muted) {
         speaker.end();
         // Wait for Speaker's async synthesis queue to drain cleanly (exiting immediately on abort)
         const waitDeadline = this.nowMs() + 15_000;
@@ -1120,15 +1231,30 @@ export class StreamingVoiceCascade {
 
     const finishedAt = this.nowMs();
     const llmFirstTokenMs = firstTokenAt !== null ? Math.max(0, firstTokenAt - startedAt) : 0;
-    const ttsFirstChunkMs = firstChunkAt !== null ? Math.max(0, firstChunkAt - startedAt) : 0;
+    const ttsFirstChunkMs = firstAudibleAudioAt !== null ? Math.max(0, firstAudibleAudioAt - startedAt) : 0;
     const totalReplyMs = Math.max(0, finishedAt - startedAt);
+    const firstAudibleLatencyMs =
+      firstAudibleAudioAt !== null
+        ? Number(Math.max(0, firstAudibleAudioAt - speechInputEndedAtMs).toFixed(2))
+        : null;
+    const textDispatchLatencyMs =
+      textDispatchedAt !== null
+        ? Number(Math.max(0, textDispatchedAt - speechInputEndedAtMs).toFixed(2))
+        : null;
     this.lastLlmFirstTokenMs = llmFirstTokenMs;
     this.lastTtsFirstChunkMs = ttsFirstChunkMs;
-    if (this.lastTurnCommittedAtMs > 0 && firstChunkAt !== null) {
-      this.lastTotalE2eMs = Math.max(0, firstChunkAt - this.lastTurnCommittedAtMs);
+    this.lastFirstAudioOutAtMs = firstAudibleAudioAt;
+    this.lastFirstAudibleLatencyMs = firstAudibleLatencyMs;
+    this.lastTextDispatchLatencyMs = textDispatchLatencyMs;
+    if (firstAudibleAudioAt !== null) {
+      this.lastTotalE2eMs =
+        this.lastTurnCommittedAtMs > 0
+          ? Math.max(0, firstAudibleAudioAt - this.lastTurnCommittedAtMs)
+          : ttsFirstChunkMs;
     } else {
-      this.lastTotalE2eMs = ttsFirstChunkMs;
+      this.lastTotalE2eMs = 0;
     }
+    void hasAudiblePcmSamples;
 
     return {
       spokenText: rawText.trim(),
@@ -1140,6 +1266,13 @@ export class StreamingVoiceCascade {
       ttsFirstChunkMs: Number(ttsFirstChunkMs.toFixed(2)),
       totalReplyMs: Number(totalReplyMs.toFixed(2)),
       abortedByBargeIn: this.activeReplyAborted,
+      ...(turnId ? { turnId } : {}),
+      speechInputEndedAtMs,
+      turnCommittedAtMs,
+      firstLlmTokenAtMs: firstTokenAt,
+      textDispatchedAtMs: textDispatchedAt,
+      firstAudioOutAtMs: firstAudibleAudioAt,
+      firstAudibleLatencyMs,
     };
   }
 
@@ -1181,6 +1314,9 @@ export class StreamingVoiceCascade {
       llmFirstTokenMs: Number(this.lastLlmFirstTokenMs.toFixed(2)),
       ttsFirstChunkMs: Number(this.lastTtsFirstChunkMs.toFixed(2)),
       totalE2eMs: Number(this.lastTotalE2eMs.toFixed(2)),
+      firstAudioOutAtMs: this.lastFirstAudioOutAtMs,
+      firstAudibleLatencyMs: this.lastFirstAudibleLatencyMs,
+      textDispatchLatencyMs: this.lastTextDispatchLatencyMs,
       ttsProfileId: tts.selected.id,
       bargeInCount: this.bargeInCount,
       erleDb: aec.erleDb,

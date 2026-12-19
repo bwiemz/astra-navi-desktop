@@ -1,5 +1,20 @@
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { NullEngine } from "@babylonjs/core/Engines/nullEngine";
+import { ShaderLanguage } from "@babylonjs/core/Materials/shaderLanguage";
+import { StandardMaterial } from "@babylonjs/core/Materials/standardMaterial";
 import { Matrix } from "@babylonjs/core/Maths/math.vector";
+import { Scene } from "@babylonjs/core/scene";
+import {
+  CortanaHologramPlugin,
+  CORTANA_FOOT_RING_FRAGMENT_WGSL,
+  DEFAULT_CORTANA_HOLOGRAM_OPTIONS,
+  registerHologramWgslShaders,
+  resolveMtoonMaterialConfig,
+  VrmMtoonMaterialPlugin,
+  VRM_MTOON_FRAGMENT_WGSL,
+} from "../src/renderer/src/hologramShader.ts";
 import type { DesktopLayout } from "../src/core/desktop.ts";
 import { ExclusionPolicy } from "../src/core/exclusionPolicy.ts";
 import { ActiveWindowDirectionTracker } from "../src/main/activeWindowGaze.ts";
@@ -650,4 +665,159 @@ describe("Hologram Mode — off-axis projection camera, head pose, gaze & Settin
     expect(settingsPage.input("hologramMode").checked).toBe(false);
     expect(holoStatus.dataset["state"]).toBe("off");
   }, testLimit(25_000));
+
+  it("verifies Babylon v9 GLSL + WGSL shader compatibility across VrmMtoonMaterialPlugin and CortanaHologramPlugin with zero GLSL leaks in WGSL", async () => {
+    const engine = new NullEngine();
+    const scene = new Scene(engine);
+    try {
+      const mtoonConfig = resolveMtoonMaterialConfig({
+        name: "Mat_Eye_Iris",
+        pbrMetallicRoughness: { baseColorFactor: [1, 1, 1, 1] },
+        extensions: {
+          VRMC_materials_mtoon: {
+            shadingShiftFactor: -0.1,
+            shadingToonyFactor: 0.88,
+            parametricRimColorFactor: [0.25, 0.75, 1.0],
+          },
+        },
+      });
+
+      const assertNoGlslLeakage = (wgslSource: string, label: string): void => {
+        expect(wgslSource, `${label}: uniform vec`).not.toMatch(/\buniform\s+vec[234]\b/);
+        expect(wgslSource, `${label}: uniform sampler2D`).not.toMatch(/\buniform\s+sampler2D\b/);
+        expect(wgslSource, `${label}: varying vec`).not.toMatch(/\bvarying\s+vec[234]\b/);
+        expect(wgslSource, `${label}: float decl`).not.toMatch(/\bfloat\s+\w+\s*=/);
+        expect(wgslSource, `${label}: GLSL vecN()`).not.toMatch(/\bvec[234]\s*\(/);
+        expect(wgslSource, `${label}: texture2D`).not.toContain("texture2D(");
+        expect(wgslSource, `${label}: gl_FragColor`).not.toContain("gl_FragColor");
+        expect(wgslSource, `${label}: swizzle assign color.rgb`).not.toContain("color.rgb =");
+        expect(wgslSource, `${label}: swizzle assign color.a`).not.toContain("color.a =");
+      };
+
+      // 1. VrmMtoonMaterialPlugin — GLSL & WGSL
+      const mtoonGlslMat = new StandardMaterial("Mtoon_GLSL", scene);
+      Object.defineProperty(mtoonGlslMat, "shaderLanguage", {
+        value: ShaderLanguage.GLSL,
+        configurable: true,
+      });
+      const mtoonGlsl = new VrmMtoonMaterialPlugin(mtoonGlslMat, mtoonConfig);
+
+      expect(mtoonGlsl.isCompatible(ShaderLanguage.GLSL)).toBe(true);
+      expect(mtoonGlsl.isCompatible(ShaderLanguage.WGSL)).toBe(true);
+      expect(mtoonGlsl.isCompatible(99 as ShaderLanguage)).toBe(false);
+
+      const mtoonGlslUniforms = mtoonGlsl.getUniforms(ShaderLanguage.GLSL);
+      expect(mtoonGlslUniforms.ubo).toHaveLength(10);
+      expect(mtoonGlslUniforms.fragment).toContain("uniform vec4 uMtoonShadeColor;");
+      expect(mtoonGlsl.getCustomCode("vertex", ShaderLanguage.GLSL)?.["CUSTOM_VERTEX_DEFINITIONS"]).toContain(
+        "varying vec2 vMtoonUV;",
+      );
+      expect(mtoonGlsl.getCustomCode("fragment", ShaderLanguage.GLSL)?.["CUSTOM_FRAGMENT_BEFORE_FOG"]).toContain(
+        "texture2D(mtoonShadeSampler",
+      );
+
+      const mtoonWgslMat = new StandardMaterial("Mtoon_WGSL", scene);
+      Object.defineProperty(mtoonWgslMat, "shaderLanguage", {
+        value: ShaderLanguage.WGSL,
+        configurable: true,
+      });
+      const mtoonWgsl = new VrmMtoonMaterialPlugin(mtoonWgslMat, mtoonConfig);
+
+      const mtoonWgslUniforms = mtoonWgsl.getUniforms(ShaderLanguage.WGSL);
+      expect(mtoonWgslUniforms.ubo).toHaveLength(10);
+      expect(mtoonWgslUniforms.fragment).toBeUndefined();
+      // Default zero-arg getUniforms() also respects the material's WGSL shaderLanguage!
+      expect(mtoonWgsl.getUniforms().fragment).toBeUndefined();
+
+      const mtoonWgslVert = mtoonWgsl.getCustomCode("vertex", ShaderLanguage.WGSL);
+      const mtoonWgslFrag = mtoonWgsl.getCustomCode("fragment", ShaderLanguage.WGSL);
+      expect(mtoonWgslVert?.["CUSTOM_VERTEX_DEFINITIONS"]).toContain("varying vMtoonUV: vec2f;");
+      expect(mtoonWgslVert?.["CUSTOM_VERTEX_MAIN_END"]).toContain("vertexOutputs.vMtoonUV = uvUpdated;");
+      expect(mtoonWgslFrag?.["CUSTOM_FRAGMENT_DEFINITIONS"]).toContain("var mtoonShadeSampler: texture_2d<f32>;");
+      expect(mtoonWgslFrag?.["CUSTOM_FRAGMENT_BEFORE_FOG"]).toContain("fragmentInputs.vMtoonUV");
+      expect(mtoonWgslFrag?.["CUSTOM_FRAGMENT_BEFORE_FOG"]).toContain("uniforms.uMtoonShadeColor.rgb");
+      expect(mtoonWgslFrag?.["CUSTOM_FRAGMENT_BEFORE_FOG"]).toContain(
+        "textureSample(mtoonShadeSampler, mtoonShadeSamplerSampler, mtoonUV)",
+      );
+      expect(mtoonWgslFrag?.["CUSTOM_FRAGMENT_BEFORE_FOG"]).toContain("scene.view[0][1]");
+      expect(mtoonWgslFrag?.["CUSTOM_FRAGMENT_BEFORE_FOG"]).toContain(
+        "color = vec4f(clamp(mtoonCol, vec3f(0.0), vec3f(1.5)), color.a);",
+      );
+      assertNoGlslLeakage(
+        [
+          mtoonWgslVert?.["CUSTOM_VERTEX_DEFINITIONS"] ?? "",
+          mtoonWgslVert?.["CUSTOM_VERTEX_MAIN_END"] ?? "",
+          mtoonWgslFrag?.["CUSTOM_FRAGMENT_DEFINITIONS"] ?? "",
+          mtoonWgslFrag?.["CUSTOM_FRAGMENT_BEFORE_FOG"] ?? "",
+        ].join("\n"),
+        "VrmMtoonMaterialPlugin(WGSL)",
+      );
+      expect(mtoonWgsl.getCustomCode("vertex", 99 as ShaderLanguage)).toBeNull();
+      expect(mtoonWgsl.getCustomCode("fragment", 99 as ShaderLanguage)).toBeNull();
+
+      // 2. CortanaHologramPlugin — GLSL & WGSL
+      const holoGlslMat = new StandardMaterial("Holo_GLSL", scene);
+      Object.defineProperty(holoGlslMat, "shaderLanguage", {
+        value: ShaderLanguage.GLSL,
+        configurable: true,
+      });
+      const holoGlsl = new CortanaHologramPlugin(holoGlslMat, DEFAULT_CORTANA_HOLOGRAM_OPTIONS);
+      holoGlsl.setEnabled(true);
+
+      expect(holoGlsl.isCompatible(ShaderLanguage.GLSL)).toBe(true);
+      expect(holoGlsl.isCompatible(ShaderLanguage.WGSL)).toBe(true);
+      expect(holoGlsl.isCompatible(99 as ShaderLanguage)).toBe(false);
+
+      const holoGlslUniforms = holoGlsl.getUniforms(ShaderLanguage.GLSL);
+      expect(holoGlslUniforms.ubo).toHaveLength(4);
+      expect(holoGlslUniforms.fragment).toContain("uniform vec4 uHoloTint;");
+      expect(holoGlsl.getCustomCode("fragment", ShaderLanguage.GLSL)?.["CUSTOM_FRAGMENT_BEFORE_FOG"]).toContain(
+        "vec3 holoN = normalize(normalW);",
+      );
+
+      const holoWgslMat = new StandardMaterial("Holo_WGSL", scene);
+      Object.defineProperty(holoWgslMat, "shaderLanguage", {
+        value: ShaderLanguage.WGSL,
+        configurable: true,
+      });
+      const holoWgsl = new CortanaHologramPlugin(holoWgslMat, DEFAULT_CORTANA_HOLOGRAM_OPTIONS);
+      holoWgsl.setEnabled(true);
+
+      const holoWgslUniforms = holoWgsl.getUniforms(ShaderLanguage.WGSL);
+      expect(holoWgslUniforms.ubo).toHaveLength(4);
+      expect(holoWgslUniforms.fragment).toBeUndefined();
+      expect(holoWgsl.getUniforms().fragment).toBeUndefined();
+
+      expect(holoWgsl.getCustomCode("vertex", ShaderLanguage.WGSL)).toBeNull();
+      const holoWgslFrag = holoWgsl.getCustomCode("fragment", ShaderLanguage.WGSL);
+      expect(holoWgslFrag?.["CUSTOM_FRAGMENT_BEFORE_FOG"]).toContain("fragmentInputs.vPositionW.y");
+      expect(holoWgslFrag?.["CUSTOM_FRAGMENT_BEFORE_FOG"]).toContain("uniforms.uHoloTint.rgb");
+      expect(holoWgslFrag?.["CUSTOM_FRAGMENT_BEFORE_FOG"]).toContain("uniforms.uHoloParams.x");
+      expect(holoWgslFrag?.["CUSTOM_FRAGMENT_BEFORE_FOG"]).toContain(
+        "color = vec4f(clamp(holoColor, vec3f(0.0), vec3f(2.0)), color.a * holoAlpha);",
+      );
+      assertNoGlslLeakage(
+        holoWgslFrag?.["CUSTOM_FRAGMENT_BEFORE_FOG"] ?? "",
+        "CortanaHologramPlugin(WGSL)",
+      );
+      expect(holoWgsl.getCustomCode("fragment", 99 as ShaderLanguage)).toBeNull();
+
+      // 3. Standalone WGSL shaders registered cleanly with zero GLSL leaks & valid smoothstep bounds
+      const stageGfxUrl = pathToFileURL(
+        join(import.meta.dirname, "../src/renderer/src/stageGraphicsBackend.ts"),
+      ).href;
+      const stageGfx = (await import(stageGfxUrl)) as {
+        verifyRegisteredStageWgslShaders: () => boolean;
+      };
+      expect(registerHologramWgslShaders()).toBe(true);
+      expect(stageGfx.verifyRegisteredStageWgslShaders()).toBe(true);
+      assertNoGlslLeakage(VRM_MTOON_FRAGMENT_WGSL, "VRM_MTOON_FRAGMENT_WGSL");
+      assertNoGlslLeakage(CORTANA_FOOT_RING_FRAGMENT_WGSL, "CORTANA_FOOT_RING_FRAGMENT_WGSL");
+      expect(CORTANA_FOOT_RING_FRAGMENT_WGSL).not.toContain("smoothstep(0.55, 0.0");
+      expect(CORTANA_FOOT_RING_FRAGMENT_WGSL).not.toContain("smoothstep(1.0, 0.72");
+    } finally {
+      scene.dispose();
+      engine.dispose();
+    }
+  });
 });

@@ -68,9 +68,21 @@ export interface UtteranceChunkInput {
   readonly isBackchannel?: boolean;
   /** Optional explicit receipt IDs cited by this spoken chunk (verified fail-closed). */
   readonly claimedReceiptIds?: readonly string[];
-  /** Optional monotonic clock timestamp (ms) when user speech ended (for mouth-to-ear latency). */
+  /** Optional monotonic clock timestamp (ms) when user speech ended (for first-audible latency). */
   readonly speechInputEndedAtMs?: number;
-  /** Optional monotonic clock timestamp (ms) when first output audio chunk is scheduled/emitted. */
+  /** Optional monotonic clock timestamp (ms) when endpointing committed the user turn. */
+  readonly turnCommittedAtMs?: number;
+  /** Optional monotonic clock timestamp (ms) when the first LLM token arrived for this turn. */
+  readonly firstLlmTokenAtMs?: number;
+  /** Optional monotonic clock timestamp (ms) when truth/receipt verification released this text. */
+  readonly verificationReleasedAtMs?: number;
+  /** Optional monotonic clock timestamp (ms) when verified text was dispatched to TTS (distinct from audio onset!). */
+  readonly textDispatchedAtMs?: number;
+  /**
+   * Optional monotonic clock timestamp (ms) when the first audible PCM frame actually began playback.
+   * NEVER pass a pre-TTS dispatch timestamp here; leave unset on `emitChunk()` and invoke
+   * `recordFirstAudioOut(turnId, actualAudioOutMs)` from the real TTS audio-onset callback!
+   */
   readonly firstAudioOutAtMs?: number;
   /** Optional scheduled audio playback timestamp (ms) for AV sync verification. */
   readonly audioScheduledAtMs?: number;
@@ -82,6 +94,43 @@ export interface UtteranceChunkInput {
   readonly pcmChunk?: Uint8Array | Int16Array | Float32Array;
   /** Optional prosody/affect mirror gain request (strictly clamped to `<= 0.35`). */
   readonly requestedMirrorGain?: unknown;
+}
+
+/** Explicit per-turn latency milestones separating text verification/dispatch from real first-audible audio onset. */
+export interface TurnLatencyMilestones {
+  readonly turnId: string;
+  readonly speechInputEndedAtMs: number | null;
+  readonly turnCommittedAtMs: number | null;
+  readonly firstLlmTokenAtMs: number | null;
+  readonly verificationReleasedAtMs: number | null;
+  readonly textDispatchedAtMs: number | null;
+  /** Monotonic timestamp (ms) when the first non-silent PCM frame began audible playback; `null` until real audio plays. */
+  readonly firstAudioOutAtMs: number | null;
+  /** `textDispatchedAtMs - speechInputEndedAtMs` (text pipeline only; NOT first audible response). */
+  readonly textDispatchLatencyMs: number | null;
+  /** `firstAudioOutAtMs - speechInputEndedAtMs` (`null` if muted, silent, failed, or aborted before first audio). */
+  readonly firstAudibleLatencyMs: number | null;
+  readonly abortedBeforeFirstAudio: boolean;
+  readonly muted: boolean;
+  readonly hasFirstAudioOut: boolean;
+}
+
+export interface TurnLatencyMilestonePatch {
+  readonly speechInputEndedAtMs?: number;
+  readonly turnCommittedAtMs?: number;
+  readonly firstLlmTokenAtMs?: number;
+  readonly verificationReleasedAtMs?: number;
+  readonly textDispatchedAtMs?: number;
+  readonly muted?: boolean;
+}
+
+export interface FirstAudioOutMeta {
+  readonly chunkId?: number;
+  readonly sampleRate?: number;
+  readonly sampleCount?: number;
+  readonly leadingSilenceMs?: number;
+  readonly hasAudibleAudio?: boolean;
+  readonly source?: "first_audio_frame" | "playback_start_ack" | "pcm_synthesized";
 }
 
 export interface UtteranceEmissionDecision {
@@ -96,6 +145,15 @@ export interface UtteranceEmissionDecision {
   readonly unreceiptedClaimsBlocked: number;
   readonly chaperoneBlocked: boolean;
   readonly mirrorGainApplied: number;
+  /** Monotonic timestamp (ms) when verified text was dispatched to TTS; `null` when blocked/aborted. */
+  readonly textDispatchedAtMs: number | null;
+  /** `textDispatchedAtMs - speechInputEndedAtMs` (text dispatch only); `null` when unavailable. */
+  readonly textDispatchLatencyMs: number | null;
+  /** Real first-audible audio onset timestamp (`null` until actual audio plays via `recordFirstAudioOut`). */
+  readonly firstAudioOutAtMs: number | null;
+  /** Real first-audible latency `firstAudioOutAtMs - speechInputEndedAtMs` (`null` until real audio plays). */
+  readonly firstAudibleLatencyMs: number | null;
+  /** Backwards-compatible alias for `firstAudibleLatencyMs` (`null` until real audio plays!). */
   readonly mouthToEarMs: number | null;
   readonly avSyncSkewMs: number | null;
   readonly avSyncWithinBudget: boolean;
@@ -125,6 +183,16 @@ export interface UtteranceBusMetrics {
   readonly mouthToEarP50Ms: number | null;
   readonly mouthToEarP95Ms: number | null;
   readonly mouthToEarMaxMs: number | null;
+  /** Explicit alias for `mouthToEarCount` counting ONLY turns whose real audible audio started. */
+  readonly firstAudibleCount: number;
+  readonly firstAudibleP50Ms: number | null;
+  readonly firstAudibleP95Ms: number | null;
+  readonly firstAudibleMaxMs: number | null;
+  /** Separate text-dispatch metrics (never mixed into first-audible audio onset stats). */
+  readonly textDispatchCount: number;
+  readonly textDispatchP50Ms: number | null;
+  readonly textDispatchP95Ms: number | null;
+  readonly preAudioBargeInCount: number;
   readonly avSyncSamples: number;
   readonly maxAbsAvSyncSkewMs: number | null;
   readonly avSyncWithinBudgetCount: number;
@@ -147,6 +215,15 @@ export interface UtteranceBusTelemetrySnapshot {
   readonly maxLatencyMs: number | null;
   readonly lastLatencyMs: number | null;
   readonly latencyMs: number | null;
+  readonly firstAudibleSamples: number;
+  readonly firstAudibleP50Ms: number | null;
+  readonly firstAudibleP95Ms: number | null;
+  readonly lastFirstAudibleLatencyMs: number | null;
+  readonly textDispatchSamples: number;
+  readonly textDispatchP50Ms: number | null;
+  readonly textDispatchP95Ms: number | null;
+  readonly lastTextDispatchLatencyMs: number | null;
+  readonly preAudioBargeIns: number;
   readonly metrics: UtteranceBusMetrics;
 }
 
@@ -251,6 +328,21 @@ function verifyReceiptIntegrity(receipt: ToolExecutionReceipt): boolean {
   );
 }
 
+function pcmChunkHasAudibleSignal(chunk: Uint8Array | Int16Array | Float32Array): boolean {
+  if (chunk.length === 0) return false;
+  if (chunk instanceof Float32Array) {
+    for (let i = 0; i < chunk.length; i += 1) {
+      const v = chunk[i];
+      if (v !== undefined && Number.isFinite(v) && Math.abs(v) >= 1e-4) return true;
+    }
+    return false;
+  }
+  for (let i = 0; i < chunk.length; i += 1) {
+    if ((chunk[i] ?? 0) !== 0) return true;
+  }
+  return false;
+}
+
 const MAX_RETAINED_TURNS = 64;
 const MAX_METRIC_SAMPLES = 2_048;
 
@@ -263,6 +355,15 @@ interface TurnBusState {
   readonly queuedChunks: UtteranceChunkInput[];
   aborted: boolean;
   abortGeneration: number;
+  muted: boolean;
+  emittedChunkCount: number;
+  speechInputEndedAtMs: number | null;
+  turnCommittedAtMs: number | null;
+  firstLlmTokenAtMs: number | null;
+  verificationReleasedAtMs: number | null;
+  textDispatchedAtMs: number | null;
+  firstAudioOutAtMs: number | null;
+  abortedBeforeFirstAudio: boolean;
 }
 
 /**
@@ -290,6 +391,9 @@ export class ReceiptBoundUtteranceBus {
   private totalBargeInSuccesses = 0;
   private readonly mouthToEarSamplesMs: number[] = [];
   private lastMouthToEarMs: number | null = null;
+  private readonly textDispatchSamplesMs: number[] = [];
+  private lastTextDispatchMs: number | null = null;
+  private preAudioBargeInCount = 0;
   private readonly avSyncAbsSkewSamplesMs: number[] = [];
   private avSyncWithinBudgetCount = 0;
   private maxMirrorGainApplied = 0;
@@ -308,6 +412,10 @@ export class ReceiptBoundUtteranceBus {
         const st = this.turns.get(targetTurn);
         if (st) {
           if (!this.pausingBargeIn) {
+            if (!st.aborted && st.firstAudioOutAtMs === null) {
+              st.abortedBeforeFirstAudio = true;
+              this.preAudioBargeInCount += 1;
+            }
             st.aborted = true;
             st.abortGeneration = generation;
           }
@@ -318,11 +426,11 @@ export class ReceiptBoundUtteranceBus {
     });
   }
 
-  /** Opens/resets a turn on the utterance bus. */
-  beginTurn(turnId: string): void {
+  /** Opens/resets a turn on the utterance bus with optional initial latency milestones. */
+  beginTurn(turnId: string, milestones?: TurnLatencyMilestonePatch): void {
     const clean = turnId.trim() || `turn-${randomUUID().slice(0, 8)}`;
     this.activeTurnId = clean;
-    this.turns.set(clean, {
+    const st: TurnBusState = {
       turnId: clean,
       receipts: [],
       receiptById: new Map(),
@@ -331,8 +439,113 @@ export class ReceiptBoundUtteranceBus {
       queuedChunks: [],
       aborted: false,
       abortGeneration: 0,
-    });
+      muted: milestones?.muted === true,
+      emittedChunkCount: 0,
+      speechInputEndedAtMs: this.finiteOrNull(milestones?.speechInputEndedAtMs),
+      turnCommittedAtMs: this.finiteOrNull(milestones?.turnCommittedAtMs),
+      firstLlmTokenAtMs: this.finiteOrNull(milestones?.firstLlmTokenAtMs),
+      verificationReleasedAtMs: this.finiteOrNull(milestones?.verificationReleasedAtMs),
+      textDispatchedAtMs: this.finiteOrNull(milestones?.textDispatchedAtMs),
+      firstAudioOutAtMs: null,
+      abortedBeforeFirstAudio: false,
+    };
+    this.turns.set(clean, st);
     this.pruneOldTurns();
+  }
+
+  /** Records or updates non-audio pipeline latency milestones for `turnId` (first-write-wins per milestone). */
+  recordTurnMilestone(
+    turnId: string,
+    patch: TurnLatencyMilestonePatch,
+  ): TurnLatencyMilestones | null {
+    const clean = turnId.trim();
+    if (!clean) return null;
+    const st = this.ensureTurn(clean);
+    if (patch.muted === true) {
+      st.muted = true;
+    }
+    if (st.speechInputEndedAtMs === null) {
+      const v = this.finiteOrNull(patch.speechInputEndedAtMs);
+      if (v !== null) st.speechInputEndedAtMs = v;
+    }
+    if (st.turnCommittedAtMs === null) {
+      const v = this.finiteOrNull(patch.turnCommittedAtMs);
+      if (v !== null) st.turnCommittedAtMs = v;
+    }
+    if (st.firstLlmTokenAtMs === null) {
+      const v = this.finiteOrNull(patch.firstLlmTokenAtMs);
+      if (v !== null) st.firstLlmTokenAtMs = v;
+    }
+    if (st.verificationReleasedAtMs === null) {
+      const v = this.finiteOrNull(patch.verificationReleasedAtMs);
+      if (v !== null) st.verificationReleasedAtMs = v;
+    }
+    if (st.textDispatchedAtMs === null) {
+      const v = this.finiteOrNull(patch.textDispatchedAtMs);
+      if (v !== null) st.textDispatchedAtMs = v;
+    }
+    return this.snapshotTurnMilestones(st);
+  }
+
+  /** Marks `turnId` muted so no first-audible-audio timestamp can ever be recorded for it. */
+  markTurnMuted(turnId: string): void {
+    const clean = turnId.trim();
+    if (!clean) return;
+    const st = this.turns.get(clean);
+    if (st) {
+      st.muted = true;
+    }
+  }
+
+  /**
+   * Records the REAL monotonic timestamp when the first non-silent audible PCM frame began
+   * playback for `turnId`. Strictly refuses muted, silent, unemitted, or pre-audio-aborted turns
+   * so `firstAudioOutAtMs` remains `null` whenever no audible audio actually played.
+   */
+  recordFirstAudioOut(
+    turnId: string,
+    actualAudioOutMs?: number,
+    meta?: FirstAudioOutMeta,
+  ): TurnLatencyMilestones | null {
+    const clean = turnId.trim();
+    if (!clean) return null;
+    const st = this.turns.get(clean);
+    if (!st) return null;
+    if (st.aborted || st.muted || st.emittedChunkCount === 0) {
+      return null;
+    }
+    if (meta?.hasAudibleAudio === false) {
+      return null;
+    }
+    if (meta?.sampleCount !== undefined && (!Number.isFinite(meta.sampleCount) || meta.sampleCount <= 0)) {
+      return null;
+    }
+    // First-audible onset is recorded once per spoken turn; never double-count subsequent chunks.
+    if (st.firstAudioOutAtMs !== null) {
+      return this.snapshotTurnMilestones(st);
+    }
+    const ts = this.finiteOrNull(actualAudioOutMs ?? this.nowMs());
+    if (ts === null || ts < 0) return null;
+    st.firstAudioOutAtMs = ts;
+    if (st.speechInputEndedAtMs !== null) {
+      const firstAudibleLatencyMs = Number(Math.max(0, ts - st.speechInputEndedAtMs).toFixed(3));
+      this.recordBounded(this.mouthToEarSamplesMs, firstAudibleLatencyMs);
+      this.lastMouthToEarMs = firstAudibleLatencyMs;
+    }
+    return this.snapshotTurnMilestones(st);
+  }
+
+  /** Returns the full per-turn latency milestone breakdown for `turnId`, or `null` if unknown. */
+  getTurnMilestones(turnId: string): TurnLatencyMilestones | null {
+    const st = this.turns.get(turnId);
+    return st ? this.snapshotTurnMilestones(st) : null;
+  }
+
+  /** Returns the most recent retained per-turn latency milestone snapshots (newest last). */
+  getRecentTurnMilestones(limit = 16): readonly TurnLatencyMilestones[] {
+    const all = [...this.turns.values()].map((st) => this.snapshotTurnMilestones(st));
+    const cap = Math.max(1, Math.trunc(limit));
+    return all.slice(Math.max(0, all.length - cap));
   }
 
   /** Ends a turn cleanly (without counting as a barge-in). */
@@ -529,10 +742,22 @@ export class ReceiptBoundUtteranceBus {
     this.activeTurnId = input.turnId;
 
     const originalText = withoutSecrets(input.text).trim();
-    const tStart = this.nowMs();
 
     if (input.pcmChunk) {
       this.sentinel.ingestAudioFrame(input.pcmChunk);
+    }
+
+    if (st.speechInputEndedAtMs === null) {
+      const v = this.finiteOrNull(input.speechInputEndedAtMs);
+      if (v !== null) st.speechInputEndedAtMs = v;
+    }
+    if (st.turnCommittedAtMs === null) {
+      const v = this.finiteOrNull(input.turnCommittedAtMs);
+      if (v !== null) st.turnCommittedAtMs = v;
+    }
+    if (st.firstLlmTokenAtMs === null) {
+      const v = this.finiteOrNull(input.firstLlmTokenAtMs);
+      if (v !== null) st.firstLlmTokenAtMs = v;
     }
 
     if (st.aborted) {
@@ -548,6 +773,10 @@ export class ReceiptBoundUtteranceBus {
         unreceiptedClaimsBlocked: 0,
         chaperoneBlocked: false,
         mirrorGainApplied: 0,
+        textDispatchedAtMs: null,
+        textDispatchLatencyMs: null,
+        firstAudioOutAtMs: null,
+        firstAudibleLatencyMs: null,
         mouthToEarMs: null,
         avSyncSkewMs: null,
         avSyncWithinBudget: true,
@@ -670,16 +899,57 @@ export class ReceiptBoundUtteranceBus {
       candidateText = chaperone.replyText;
     }
 
-    // 7. Compute mouth-to-ear latency & AV sync skew telemetry.
-    const tOut = input.firstAudioOutAtMs ?? this.nowMs();
-    const mouthToEarMs =
-      typeof input.speechInputEndedAtMs === "number" && Number.isFinite(input.speechInputEndedAtMs)
-        ? Number(Math.max(0, tOut - input.speechInputEndedAtMs).toFixed(3))
-        : Number(Math.max(0, tOut - tStart).toFixed(3));
-    if (typeof input.speechInputEndedAtMs === "number" && Number.isFinite(input.speechInputEndedAtMs)) {
-      this.recordBounded(this.mouthToEarSamplesMs, mouthToEarMs);
-      this.lastMouthToEarMs = mouthToEarMs;
+    const emitted = candidateText.length > 0;
+    if (emitted) {
+      this.totalChunksEmitted += 1;
+      st.emittedChunkCount += 1;
     }
+
+    // 7. Record verified text dispatch timing (SEPARATE from real first-audible audio onset) & AV sync telemetry.
+    // Strict honesty invariant: NEVER stamp `firstAudioOutAtMs` from `this.nowMs()` before real TTS audio plays!
+    let textDispatchedAtMs: number | null = null;
+    let textDispatchLatencyMs: number | null = null;
+    let firstAudioOutAtMs: number | null = st.firstAudioOutAtMs;
+    let firstAudibleLatencyMs: number | null = null;
+
+    if (emitted) {
+      const releasedAt = this.finiteOrNull(input.verificationReleasedAtMs) ?? this.nowMs();
+      if (st.verificationReleasedAtMs === null) {
+        st.verificationReleasedAtMs = releasedAt;
+      }
+      const dispatchedAt = this.finiteOrNull(input.textDispatchedAtMs) ?? this.nowMs();
+      const isFirstDispatch = st.textDispatchedAtMs === null;
+      if (isFirstDispatch) {
+        st.textDispatchedAtMs = dispatchedAt;
+      }
+      textDispatchedAtMs = dispatchedAt;
+      if (st.speechInputEndedAtMs !== null) {
+        textDispatchLatencyMs = Number(Math.max(0, dispatchedAt - st.speechInputEndedAtMs).toFixed(3));
+        if (isFirstDispatch) {
+          this.recordBounded(this.textDispatchSamplesMs, textDispatchLatencyMs);
+          this.lastTextDispatchMs = textDispatchLatencyMs;
+        }
+      }
+
+      // Only honor an explicit caller-provided post-audio `firstAudioOutAtMs` when emitted, unmuted, unaborted,
+      // and (if a PCM buffer was attached) non-silent. Production callers omit `firstAudioOutAtMs` here and
+      // invoke `recordFirstAudioOut()` from the real audio-onset callback.
+      const explicitAudioOut = this.finiteOrNull(input.firstAudioOutAtMs);
+      const pcmAudible = input.pcmChunk ? pcmChunkHasAudibleSignal(input.pcmChunk) : true;
+      if (explicitAudioOut !== null && explicitAudioOut >= 0 && pcmAudible && !st.aborted && !st.muted) {
+        const recorded = this.recordFirstAudioOut(input.turnId, explicitAudioOut, {
+          source: "pcm_synthesized",
+        });
+        firstAudioOutAtMs = recorded?.firstAudioOutAtMs ?? st.firstAudioOutAtMs;
+        firstAudibleLatencyMs = recorded?.firstAudibleLatencyMs ?? null;
+      } else if (st.firstAudioOutAtMs !== null && st.speechInputEndedAtMs !== null) {
+        firstAudibleLatencyMs = Number(
+          Math.max(0, st.firstAudioOutAtMs - st.speechInputEndedAtMs).toFixed(3),
+        );
+      }
+    }
+
+    const mouthToEarMs = firstAudibleLatencyMs;
 
     let avSyncSkewMs: number | null = null;
     let avSyncWithinBudget = true;
@@ -704,11 +974,6 @@ export class ReceiptBoundUtteranceBus {
       }
     }
 
-    const emitted = candidateText.length > 0;
-    if (emitted) {
-      this.totalChunksEmitted += 1;
-    }
-
     const decision: UtteranceEmissionDecision = {
       emitted,
       guarded,
@@ -721,6 +986,10 @@ export class ReceiptBoundUtteranceBus {
       unreceiptedClaimsBlocked,
       chaperoneBlocked,
       mirrorGainApplied,
+      textDispatchedAtMs,
+      textDispatchLatencyMs,
+      firstAudioOutAtMs,
+      firstAudibleLatencyMs,
       mouthToEarMs,
       avSyncSkewMs,
       avSyncWithinBudget,
@@ -759,6 +1028,10 @@ export class ReceiptBoundUtteranceBus {
       droppedQueuedChunks = st.queuedChunks.length;
       st.queuedChunks.length = 0;
       if (options?.preserveTurnForPause !== true) {
+        if (!st.aborted && st.firstAudioOutAtMs === null) {
+          st.abortedBeforeFirstAudio = true;
+          this.preAudioBargeInCount += 1;
+        }
         st.aborted = true;
         if (this.activeTurnId === targetTurnId) {
           this.activeTurnId = null;
@@ -836,6 +1109,15 @@ export class ReceiptBoundUtteranceBus {
       maxLatencyMs: metrics.mouthToEarMaxMs,
       lastLatencyMs: this.lastMouthToEarMs,
       latencyMs: this.lastMouthToEarMs ?? metrics.mouthToEarP50Ms,
+      firstAudibleSamples: metrics.firstAudibleCount,
+      firstAudibleP50Ms: metrics.firstAudibleP50Ms,
+      firstAudibleP95Ms: metrics.firstAudibleP95Ms,
+      lastFirstAudibleLatencyMs: this.lastMouthToEarMs,
+      textDispatchSamples: metrics.textDispatchCount,
+      textDispatchP50Ms: metrics.textDispatchP50Ms,
+      textDispatchP95Ms: metrics.textDispatchP95Ms,
+      lastTextDispatchLatencyMs: this.lastTextDispatchMs,
+      preAudioBargeIns: metrics.preAudioBargeInCount,
       metrics,
     };
   }
@@ -857,6 +1139,8 @@ export class ReceiptBoundUtteranceBus {
       this.mouthToEarSamplesMs.length > 0
         ? Number(Math.max(...this.mouthToEarSamplesMs).toFixed(3))
         : null;
+    const mouthToEarP50Ms = computeLatencyPercentile(this.mouthToEarSamplesMs, 50);
+    const mouthToEarP95Ms = computeLatencyPercentile(this.mouthToEarSamplesMs, 95);
 
     return {
       totalChunksSubmitted: this.totalChunksSubmitted,
@@ -867,9 +1151,17 @@ export class ReceiptBoundUtteranceBus {
       totalBargeInSuccesses: this.totalBargeInSuccesses,
       bargeInSuccessRate,
       mouthToEarCount: this.mouthToEarSamplesMs.length,
-      mouthToEarP50Ms: computeLatencyPercentile(this.mouthToEarSamplesMs, 50),
-      mouthToEarP95Ms: computeLatencyPercentile(this.mouthToEarSamplesMs, 95),
+      mouthToEarP50Ms,
+      mouthToEarP95Ms,
       mouthToEarMaxMs,
+      firstAudibleCount: this.mouthToEarSamplesMs.length,
+      firstAudibleP50Ms: mouthToEarP50Ms,
+      firstAudibleP95Ms: mouthToEarP95Ms,
+      firstAudibleMaxMs: mouthToEarMaxMs,
+      textDispatchCount: this.textDispatchSamplesMs.length,
+      textDispatchP50Ms: computeLatencyPercentile(this.textDispatchSamplesMs, 50),
+      textDispatchP95Ms: computeLatencyPercentile(this.textDispatchSamplesMs, 95),
+      preAudioBargeInCount: this.preAudioBargeInCount,
       avSyncSamples,
       maxAbsAvSyncSkewMs,
       avSyncWithinBudgetCount: this.avSyncWithinBudgetCount,
@@ -885,6 +1177,35 @@ export class ReceiptBoundUtteranceBus {
     this.activeTurnId = null;
   }
 
+  private finiteOrNull(value: number | undefined | null): number | null {
+    return typeof value === "number" && Number.isFinite(value) ? value : null;
+  }
+
+  private snapshotTurnMilestones(st: TurnBusState): TurnLatencyMilestones {
+    const textDispatchLatencyMs =
+      st.speechInputEndedAtMs !== null && st.textDispatchedAtMs !== null
+        ? Number(Math.max(0, st.textDispatchedAtMs - st.speechInputEndedAtMs).toFixed(3))
+        : null;
+    const firstAudibleLatencyMs =
+      st.speechInputEndedAtMs !== null && st.firstAudioOutAtMs !== null
+        ? Number(Math.max(0, st.firstAudioOutAtMs - st.speechInputEndedAtMs).toFixed(3))
+        : null;
+    return Object.freeze({
+      turnId: st.turnId,
+      speechInputEndedAtMs: st.speechInputEndedAtMs,
+      turnCommittedAtMs: st.turnCommittedAtMs,
+      firstLlmTokenAtMs: st.firstLlmTokenAtMs,
+      verificationReleasedAtMs: st.verificationReleasedAtMs,
+      textDispatchedAtMs: st.textDispatchedAtMs,
+      firstAudioOutAtMs: st.firstAudioOutAtMs,
+      textDispatchLatencyMs,
+      firstAudibleLatencyMs,
+      abortedBeforeFirstAudio: st.abortedBeforeFirstAudio,
+      muted: st.muted,
+      hasFirstAudioOut: st.firstAudioOutAtMs !== null,
+    });
+  }
+
   private ensureTurn(turnId: string): TurnBusState {
     let st = this.turns.get(turnId);
     if (!st) {
@@ -897,6 +1218,15 @@ export class ReceiptBoundUtteranceBus {
         queuedChunks: [],
         aborted: false,
         abortGeneration: 0,
+        muted: false,
+        emittedChunkCount: 0,
+        speechInputEndedAtMs: null,
+        turnCommittedAtMs: null,
+        firstLlmTokenAtMs: null,
+        verificationReleasedAtMs: null,
+        textDispatchedAtMs: null,
+        firstAudioOutAtMs: null,
+        abortedBeforeFirstAudio: false,
       };
       this.turns.set(turnId, st);
       this.pruneOldTurns();

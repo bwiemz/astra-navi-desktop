@@ -179,6 +179,7 @@ export interface UtteranceRouterContext {
   nextTalkerTurnSeq: () => number;
   getActiveVoiceBusTurnId: () => string | null;
   setActiveVoiceBusTurnId: (id: string | null) => void;
+  trackPendingAudioTurn: (turnId: string) => void;
   setActiveTurnSpeechInputEndedAtMs: (ts: number | null) => void;
   setLastTalkerBackchannel: (snap: TalkerBackchannelSnapshot) => void;
   setLastTalkerAutoDelegation: (snap: TalkerAutoDelegationSnapshot) => void;
@@ -658,10 +659,11 @@ export async function routeVoiceUtterance(
           turnId: fastTurnId,
           text: reply,
           speechInputEndedAtMs: utteranceEndedAtMs,
-          firstAudioOutAtMs: ctx.busNowMs(),
+          textDispatchedAtMs: ctx.busNowMs(),
         });
         if (decision.emitted && decision.text) {
-          activeSpeaker.say(decision.text);
+          ctx.trackPendingAudioTurn(fastTurnId);
+          activeSpeaker.say(decision.text, { turnId: fastTurnId });
         }
         utteranceBus.finalizeTurn(fastTurnId);
       },
@@ -858,7 +860,7 @@ export async function routeVoiceUtterance(
           text: verifiedReply.replyText,
           ...(claimedReceiptIds ? { claimedReceiptIds } : {}),
           speechInputEndedAtMs: utteranceEndedAtMs,
-          firstAudioOutAtMs: ctx.busNowMs(),
+          textDispatchedAtMs: ctx.busNowMs(),
         });
         const replyText = busDecision.emitted ? busDecision.text : "";
         const delSnap: TalkerAutoDelegationSnapshot = {
@@ -885,7 +887,10 @@ export async function routeVoiceUtterance(
           ctx.setSpeakThisReply(true);
           ctx.setTrackTts(true);
           deps.hearing?.arm();
-          curSpeaker.say(replyText);
+          ctx.trackPendingAudioTurn(turnId);
+          curSpeaker.say(replyText, { turnId });
+        } else if (!canSpeakDelegated) {
+          utteranceBus.markTurnMuted(turnId);
         }
         if (ctx.getActiveTalkerTurnId() === turnId) {
           talkerState.orchestrator.completeTurn(turnId);

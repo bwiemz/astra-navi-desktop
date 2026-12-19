@@ -43,6 +43,7 @@ import {
   type HeardAudioFormat,
 } from "../../core/voice/heardAudio.ts";
 import type { KokoroLikeEngine } from "../../core/voice/onnxVoice.ts";
+import { hasAudiblePcmSamples } from "../../core/voice/speaker.ts";
 import { floatToPcm16le } from "../../core/voice/pcm16.ts";
 import { classifyError, type ErrorClass } from "../../core/selfRepair/signature.ts";
 import {
@@ -383,7 +384,7 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
         turnId,
         text: request.text,
         speechInputEndedAtMs: t0,
-        firstAudioOutAtMs: performance.now(),
+        textDispatchedAtMs: performance.now(),
       });
       if (!decision.emitted || !decision.text) {
         return {
@@ -393,6 +394,14 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
         };
       }
       const spoken = await built.speak({ ...request, text: decision.text });
+      if (!voiceMuteState.voice && hasAudiblePcmSamples(spoken.samples)) {
+        bus.recordFirstAudioOut(turnId, performance.now(), {
+          sampleRate: spoken.sampleRate,
+          sampleCount: spoken.samples.length,
+          hasAudibleAudio: true,
+          source: "pcm_synthesized",
+        });
+      }
       noteVoiceOk(built);
       return spoken;
     } catch (error) {
@@ -505,7 +514,7 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
         turnId,
         text: result.reply,
         speechInputEndedAtMs: t0,
-        firstAudioOutAtMs: performance.now(),
+        textDispatchedAtMs: performance.now(),
       });
       bus.finalizeTurn(turnId);
       if (!decision.emitted) {
