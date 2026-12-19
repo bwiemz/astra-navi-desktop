@@ -283,16 +283,53 @@ export function listedControl(windowId: string, which: number): ListedControl | 
 }
 
 const SOM_TTL_MS = 90_000;
-const somMarksByWindow = new Map<string, { at: number; marks: readonly SomMark[] }>();
+const somMarksByWindow = new Map<
+  string,
+  { at: number; marks: readonly SomMark[]; windowBounds?: ListedRect }
+>();
 
 /** Records numbered Set-of-Mark targets seen in a window so `operate({ which })` can click them. */
 export function rememberSomMarks(
   windowId: string,
   marks: readonly SomMark[],
   nowMs = Date.now(),
+  windowBounds?: ListedRect,
 ): void {
-  somMarksByWindow.set(windowId, { at: nowMs, marks: [...marks] });
+  somMarksByWindow.set(windowId, {
+    at: nowMs,
+    marks: [...marks],
+    ...(windowBounds
+      ? {
+          windowBounds: {
+            x: windowBounds.x,
+            y: windowBounds.y,
+            width: windowBounds.width,
+            height: windowBounds.height,
+          },
+        }
+      : {}),
+  });
   if (somMarksByWindow.size > 20) somMarksByWindow.delete(somMarksByWindow.keys().next().value ?? "");
+}
+
+/** Returns a still-fresh Set-of-Mark target along with the captured window geometry snapshot (if recorded). */
+export function somMarkWithBounds(
+  windowId: string,
+  which: number,
+  nowMs = Date.now(),
+): { mark: SomMark; windowBounds?: ListedRect } | undefined {
+  const entry = somMarksByWindow.get(windowId);
+  if (!entry) return undefined;
+  if (nowMs - entry.at > SOM_TTL_MS) {
+    somMarksByWindow.delete(windowId);
+    return undefined;
+  }
+  const mark = entry.marks.find((m) => m.id === which);
+  if (!mark) return undefined;
+  return {
+    mark,
+    ...(entry.windowBounds ? { windowBounds: entry.windowBounds } : {}),
+  };
 }
 
 /** Returns a still-fresh Set-of-Mark target by 1-based mark number, or undefined if expired/absent. */
@@ -301,13 +338,7 @@ export function somMark(
   which: number,
   nowMs = Date.now(),
 ): SomMark | undefined {
-  const entry = somMarksByWindow.get(windowId);
-  if (!entry) return undefined;
-  if (nowMs - entry.at > SOM_TTL_MS) {
-    somMarksByWindow.delete(windowId);
-    return undefined;
-  }
-  return entry.marks.find((mark) => mark.id === which);
+  return somMarkWithBounds(windowId, which, nowMs)?.mark;
 }
 
 /** The window a call was approved for, kept so the step lands in that window and no other. */
