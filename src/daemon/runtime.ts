@@ -3289,7 +3289,7 @@ export class AstraDaemon {
       await this.pluginLifecycle.dispose();
       this.v5Handlers.memoryV7.releaseLockedCaches();
       this.v5Handlers.proactivityV7.releaseLockedCaches();
-      this.v5Handlers.realtimeReflex.releaseLockedCaches();
+      await this.v5Handlers.realtimeReflex.dispose().catch(() => undefined);
       await this.screenTimeline?.stop().catch(() => undefined);
       this.screenTimeline = null;
       this.connectorManager = null;

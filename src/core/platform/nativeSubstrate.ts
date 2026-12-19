@@ -1,10 +1,25 @@
 import { spawn, type ChildProcess, type StdioOptions } from "node:child_process";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { constants as fsConstants } from "node:fs";
-import { createReadStream, existsSync, lstatSync, realpathSync } from "node:fs";
+import {
+  chmodSync,
+  closeSync,
+  constants as fsConstants,
+  createReadStream,
+  existsSync,
+  fchmodSync,
+  fstatSync,
+  ftruncateSync,
+  lstatSync,
+  mkdirSync,
+  readSync,
+  realpathSync,
+  unlinkSync,
+  writeSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, normalize, resolve, sep } from "node:path";
 import type { Writable } from "node:stream";
-import { openNoFollow } from "../noFollowOpen.ts";
+import { openNoFollow, openNoFollowSync } from "../noFollowOpen.ts";
 import { windowsSystemProgram } from "../windowsPrograms.ts";
 
 // ---------- Unified Binary Framing Protocol (ANHF v1 / v2) ----------
@@ -862,6 +877,13 @@ export interface NativeSubstrateSupervisorOptions {
   onDegraded?: (reason: string) => void;
   /** Optional shared `ActionCommandRing` / `ShmemControlPlane` mirrored with the native helper. */
   actionRing?: ActionCommandRing;
+  /** Optional explicit `0o600` OS shared-memory file path to attach for cross-process Rust `mmap`. */
+  shmFilePath?: string;
+  /**
+   * Automatically create/attach an owner-only `0o600` OS SHM file and call `shm_attach`
+   * when a native helper advertises `"shm_attach"` capability (default `true`).
+   */
+  autoAttachOsShm?: boolean;
 }
 
 interface PendingRpc {
@@ -925,6 +947,8 @@ export class NativeSubstrateSupervisor {
   private readonly onTakeover?: (signal: ShmemControlPlaneSnapshot) => void;
   private readonly onDegraded?: (reason: string) => void;
   private readonly shmRing: ActionCommandRing;
+  private readonly configuredShmFilePath?: string;
+  private readonly autoAttachOsShm: boolean;
 
   private currentState: NativeSubstrateState = "idle";
   private child: ChildProcess | null = null;
@@ -992,6 +1016,11 @@ export class NativeSubstrateSupervisor {
     this.onTakeover = options.onTakeover;
     this.onDegraded = options.onDegraded;
     this.shmRing = options.actionRing ?? new ActionCommandRing();
+    this.configuredShmFilePath = options.shmFilePath;
+    this.autoAttachOsShm = options.autoAttachOsShm !== false;
+    if (this.configuredShmFilePath) {
+      this.shmRing.attachOsShmemFile(this.configuredShmFilePath, { unlinkOnClose: false });
+    }
     this.decoder = new NativeFrameDecoder(this.maxFrameBytes);
   }
 
@@ -1003,6 +1032,27 @@ export class NativeSubstrateSupervisor {
   /** Returns the 64-slot lock-free binary `ActionCommandRing` (`ANHF v2`) bound to this supervisor. */
   actionRing(): ActionCommandRing {
     return this.shmRing;
+  }
+
+  /**
+   * Ensures the supervisor's `ActionCommandRing` / `ShmemControlPlane` is attached to a real
+   * owner-only `0o600` OS shared-memory file for live cross-process Rust `mmap` synchronization.
+   */
+  ensureOsShmFile(filePath?: string): string {
+    const existing = this.shmRing.controlPlane.shmFilePath();
+    if (existing && (!filePath || filePath === existing)) {
+      return existing;
+    }
+    const target = filePath ?? this.configuredShmFilePath;
+    return this.shmRing.ensureOsShmemAttached({
+      ...(target ? { filePath: target, unlinkOnClose: false } : { unlinkOnClose: true }),
+      env: this.baseEnv,
+    });
+  }
+
+  /** Returns the currently attached OS shared-memory file path, if any. */
+  shmFilePath(): string | null {
+    return this.shmRing.controlPlane.shmFilePath();
   }
 
   state(): NativeSubstrateState {
@@ -1462,6 +1512,14 @@ export class NativeSubstrateSupervisor {
         throw new Error("NativeSubstrateSupervisor disposed during handshake.");
       }
       this.currentState = "ready";
+      if (this.autoAttachOsShm && result.capabilities.includes("shm_attach")) {
+        try {
+          const shmPath = this.ensureOsShmFile();
+          await this.call("shm_attach", { path: shmPath }, Math.min(this.requestTimeoutMs, 2_500));
+        } catch {
+          // Graceful fallback when running against minimal mock helpers without real OS mmap.
+        }
+      }
       return result;
     } catch (err) {
       if (this.child === proc) {
@@ -1655,6 +1713,8 @@ export class NativeSubstrateSupervisor {
    * so the native helper atomically mirrors `control_epoch`, `safety_flags`, and lease bounds.
    */
   async pushShmemControlPlane(): Promise<void> {
+    this.shmRing.controlPlane.syncFromOsFile();
+    this.shmRing.controlPlane.syncToOsFile();
     const proc = await this.ensureReadyChild();
     await this.sendFrame(proc, {
       version: NATIVE_PROTOCOL_VERSION_V2,
@@ -1687,6 +1747,7 @@ export class NativeSubstrateSupervisor {
       }
       proc.kill("SIGTERM");
     }
+    this.shmRing.closeOsShmemFile();
   }
 
   /**
@@ -2010,11 +2071,15 @@ export class ShmemControlPlane {
   private readonly bytes: Uint8Array;
   private readonly u32: Uint32Array;
   private readonly u64: BigUint64Array;
+  private osShmFd: number | null = null;
+  private osShmPath: string | null = null;
+  private osShmUnlinkOnClose = false;
+  private readonly osScratch64 = Buffer.allocUnsafe(SHMEM_CONTROL_PLANE_BYTES);
 
   constructor(
     backing?: SharedArrayBuffer,
     byteOffset = 0,
-    options: { initialize?: boolean } = {},
+    options: { initialize?: boolean; shmFilePath?: string; unlinkOnClose?: boolean } = {},
   ) {
     if (!Number.isInteger(byteOffset) || byteOffset < 0 || byteOffset % 8 !== 0) {
       throw new ShmemValidationError(
@@ -2044,6 +2109,307 @@ export class ShmemControlPlane {
     } else {
       this.validateHeader();
     }
+    if (options.shmFilePath) {
+      this.attachOsShmemFile(options.shmFilePath, { unlinkOnClose: options.unlinkOnClose });
+    }
+  }
+
+  /** Returns the attached cross-process OS `0o600` shared-memory file path, if attached. */
+  shmFilePath(): string | null {
+    return this.osShmPath;
+  }
+
+  /** Returns true when synchronized against a real cross-process OS shared-memory file. */
+  isOsShmBacked(): boolean {
+    return this.osShmFd !== null && this.osShmPath !== null;
+  }
+
+  /**
+   * Ensures this control plane is attached to a real owner-only `0o600` cross-process OS
+   * shared-memory file (`XDG_RUNTIME_DIR` / `/dev/shm` on Linux, per-user runtime dir on
+   * macOS/Windows) suitable for concurrent `mmap` by Rust `astra-reflex` & `linux-hands`.
+   */
+  ensureOsShmemAttached(
+    options: {
+      filePath?: string;
+      prefix?: string;
+      unlinkOnClose?: boolean;
+      env?: NodeJS.ProcessEnv;
+    } = {},
+  ): string {
+    if (this.osShmFd !== null && this.osShmPath !== null) {
+      if (!options.filePath || options.filePath === this.osShmPath) {
+        return this.osShmPath;
+      }
+    }
+    const targetPath =
+      options.filePath ?? createDefaultOsShmemFilePath(options.prefix ?? "anhf-v2", options.env);
+    return this.attachOsShmemFile(targetPath, {
+      unlinkOnClose: options.unlinkOnClose ?? options.filePath === undefined,
+    });
+  }
+
+  /**
+   * Attaches this `ShmemControlPlane` to a symlink-proof owner-only `0o600` cross-process OS
+   * shared-memory file (`4,160` bytes) via `openNoFollowSync`. All subsequent reads pull from
+   * the shared OS kernel page cache (`pread`) and all mutations write straight back (`pwrite`
+   * in-place, never truncating an active `mmap`'d region) so concurrent Rust `mmap` processes
+   * observe every epoch / `TAKEOVER_ABORT` / `ANTICHEAT_HID_LOCKED` bit flip immediately.
+   */
+  attachOsShmemFile(filePath: string, options: { unlinkOnClose?: boolean } = {}): string {
+    const safePath = assertSafeShmemFilePath(filePath);
+    if (this.osShmFd !== null && this.osShmPath === safePath) {
+      return safePath;
+    }
+    const fd = openNoFollowSync(safePath, fsConstants.O_RDWR | fsConstants.O_CREAT, 0o600);
+    try {
+      const st = fstatSync(fd);
+      if (!st.isFile()) {
+        throw new ShmemValidationError("INVALID_PATH", "SHM target is not a regular file.");
+      }
+      if (process.platform !== "win32") {
+        if ((st.mode & 0o022) !== 0) {
+          throw new ShmemValidationError(
+            "INVALID_PATH",
+            `Refused group/world-writable SHM file (mode ${(st.mode & 0o777).toString(8)}).`,
+          );
+        }
+        if (typeof process.getuid === "function" && st.uid !== process.getuid()) {
+          throw new ShmemValidationError(
+            "INVALID_PATH",
+            "Refused SHM file not owned by current user.",
+          );
+        }
+        if ((st.mode & 0o077) !== 0) {
+          fchmodSync(fd, 0o600);
+        }
+      }
+
+      if (st.size < SHMEM_CONTROL_PLANE_BYTES) {
+        const initial = Buffer.alloc(SHMEM_REGION_BYTES);
+        this.serializeHeaderInto(initial);
+        let written = 0;
+        while (written < initial.byteLength) {
+          const n = writeSync(fd, initial, written, initial.byteLength - written, written);
+          if (n <= 0) break;
+          written += n;
+        }
+      } else {
+        const probe = Buffer.alloc(SHMEM_CONTROL_PLANE_BYTES);
+        const nRead = readSync(fd, probe, 0, SHMEM_CONTROL_PLANE_BYTES, 0);
+        const allZeroMagic =
+          nRead < 4 || (probe[0] === 0 && probe[1] === 0 && probe[2] === 0 && probe[3] === 0);
+        if (allZeroMagic) {
+          const initial = Buffer.alloc(SHMEM_REGION_BYTES);
+          this.serializeHeaderInto(initial);
+          let written = 0;
+          while (written < initial.byteLength) {
+            const n = writeSync(fd, initial, written, initial.byteLength - written, written);
+            if (n <= 0) break;
+            written += n;
+          }
+        } else {
+          // Validate existing header fail-closed before attaching.
+          const existing = ShmemControlPlane.fromBytes(probe);
+          if (st.size < SHMEM_REGION_BYTES) {
+            ftruncateSync(fd, SHMEM_REGION_BYTES);
+          }
+          const remoteSnap = existing.snapshot();
+          const localEpoch = Atomics.load(this.u64, CP_U64_EPOCH);
+          const localFlags = Atomics.load(this.u32, CP_U32_SAFETY_FLAGS) >>> 0;
+          if (remoteSnap.controlEpoch > localEpoch) {
+            this.applyAuthoritativeHeaderBuffer(probe);
+          } else if (localEpoch > remoteSnap.controlEpoch) {
+            this.serializeHeaderInto(this.osScratch64);
+            writeSync(fd, this.osScratch64, 0, SHMEM_CONTROL_PLANE_BYTES, 0);
+          } else if (remoteSnap.safetyFlags !== localFlags) {
+            const merged = (remoteSnap.safetyFlags | localFlags) & ALL_SHMEM_SAFETY_FLAGS;
+            Atomics.store(this.u32, CP_U32_SAFETY_FLAGS, merged >>> 0);
+            this.serializeHeaderInto(this.osScratch64);
+            writeSync(fd, this.osScratch64, 0, SHMEM_CONTROL_PLANE_BYTES, 0);
+          }
+        }
+      }
+    } catch (err) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore close failure on error path
+      }
+      throw err;
+    }
+
+    this.closeOsShmemFile();
+    this.osShmFd = fd;
+    this.osShmPath = safePath;
+    this.osShmUnlinkOnClose = options.unlinkOnClose === true;
+    return safePath;
+  }
+
+  /** Pulls any newer cross-process Rust `mmap` state from the attached OS SHM file into SAB. */
+  syncFromOsFile(): boolean {
+    const fd = this.osShmFd;
+    if (fd === null) return false;
+    let bytesRead: number;
+    try {
+      bytesRead = readSync(fd, this.osScratch64, 0, SHMEM_CONTROL_PLANE_BYTES, 0);
+    } catch {
+      return false;
+    }
+    if (bytesRead < SHMEM_CONTROL_PLANE_BYTES) return false;
+    if (
+      this.osScratch64[0] !== NATIVE_FRAME_MAGIC[0] ||
+      this.osScratch64[1] !== NATIVE_FRAME_MAGIC[1] ||
+      this.osScratch64[2] !== NATIVE_FRAME_MAGIC[2] ||
+      this.osScratch64[3] !== NATIVE_FRAME_MAGIC[3]
+    ) {
+      return false;
+    }
+    const ver = this.osScratch64.readUInt32LE(4);
+    if (ver !== SHMEM_CONTROL_PLANE_VERSION) return false;
+
+    const remoteEpoch = this.osScratch64.readBigUInt64LE(8);
+    const localEpoch = Atomics.load(this.u64, CP_U64_EPOCH);
+    if (remoteEpoch > localEpoch) {
+      this.applyAuthoritativeHeaderBuffer(this.osScratch64);
+      return true;
+    }
+    if (remoteEpoch === localEpoch) {
+      const remoteFlags = (this.osScratch64.readUInt32LE(16) >>> 0) & ALL_SHMEM_SAFETY_FLAGS;
+      const localFlags = Atomics.load(this.u32, CP_U32_SAFETY_FLAGS) >>> 0;
+      if ((remoteFlags & ~localFlags) !== 0) {
+        Atomics.or(this.u32, CP_U32_SAFETY_FLAGS, remoteFlags);
+      }
+      const remoteHead = this.osScratch64.readUInt32LE(40) >>> 0;
+      const remoteTail = this.osScratch64.readUInt32LE(44) >>> 0;
+      const localHead = Atomics.load(this.u32, CP_U32_RING_HEAD) >>> 0;
+      const localTail = Atomics.load(this.u32, CP_U32_RING_TAIL) >>> 0;
+      if (((remoteHead - localHead) | 0) > 0) {
+        Atomics.store(this.u32, CP_U32_RING_HEAD, remoteHead);
+      }
+      if (((remoteTail - localTail) | 0) > 0) {
+        Atomics.store(this.u32, CP_U32_RING_TAIL, remoteTail);
+      }
+      const remoteTakeoverNs = this.osScratch64.readBigUInt64LE(32);
+      if (remoteTakeoverNs > Atomics.load(this.u64, CP_U64_LAST_TAKEOVER_NS)) {
+        Atomics.store(this.u64, CP_U64_LAST_TAKEOVER_NS, remoteTakeoverNs);
+      }
+      const remoteRoi = this.osScratch64.readBigUInt64LE(56);
+      if (remoteRoi !== 0n && remoteRoi !== Atomics.load(this.u64, CP_U64_LAST_ROI_HASH)) {
+        Atomics.store(this.u64, CP_U64_LAST_ROI_HASH, remoteRoi);
+      }
+      return true;
+    }
+    return false;
+  }
+
+  /** Writes the 64-byte control plane header in-place to the attached OS SHM file (never truncates). */
+  syncToOsFile(): void {
+    const fd = this.osShmFd;
+    if (fd === null) return;
+    this.serializeHeaderInto(this.osScratch64);
+    try {
+      writeSync(fd, this.osScratch64, 0, SHMEM_CONTROL_PLANE_BYTES, 0);
+    } catch {
+      // Best-effort sync if descriptor was closed concurrently during teardown.
+    }
+  }
+
+  /** Writes one 64-byte `ActionCommandRing` slot in-place into the attached OS SHM file. */
+  writeRingSlotToOsFile(slotIndex: number, slotBytes: Uint8Array): void {
+    const fd = this.osShmFd;
+    if (fd === null) return;
+    if (!Number.isInteger(slotIndex) || slotIndex < 0 || slotIndex >= ACTION_RING_SLOTS) return;
+    const offset = ACTION_RING_OFFSET + slotIndex * ACTION_SLOT_BYTES;
+    try {
+      writeSync(fd, slotBytes, 0, Math.min(ACTION_SLOT_BYTES, slotBytes.byteLength), offset);
+    } catch {
+      // ignore closed fd during teardown
+    }
+  }
+
+  /** Reads one 64-byte `ActionCommandRing` slot from the attached OS SHM file into `out`. */
+  readRingSlotFromOsFile(slotIndex: number, out: Uint8Array): boolean {
+    const fd = this.osShmFd;
+    if (fd === null) return false;
+    if (!Number.isInteger(slotIndex) || slotIndex < 0 || slotIndex >= ACTION_RING_SLOTS) return false;
+    const offset = ACTION_RING_OFFSET + slotIndex * ACTION_SLOT_BYTES;
+    try {
+      const n = readSync(fd, out, 0, Math.min(ACTION_SLOT_BYTES, out.byteLength), offset);
+      return n >= ACTION_SLOT_BYTES;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Closes the attached OS SHM descriptor (and unlinks the per-session file when owned). */
+  closeOsShmemFile(): void {
+    const fd = this.osShmFd;
+    const path = this.osShmPath;
+    const shouldUnlink = this.osShmUnlinkOnClose;
+    this.osShmFd = null;
+    this.osShmPath = null;
+    this.osShmUnlinkOnClose = false;
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore double-close
+      }
+    }
+    if (shouldUnlink && path) {
+      try {
+        unlinkSync(path);
+      } catch {
+        // ignore already-removed SHM file
+      }
+    }
+  }
+
+  private applyAuthoritativeHeaderBuffer(buf: Buffer): void {
+    const remoteEpoch = buf.readBigUInt64LE(8);
+    const remoteFlags = (buf.readUInt32LE(16) >>> 0) & ALL_SHMEM_SAFETY_FLAGS;
+    const rawLease = buf.readUInt32LE(20) >>> 0;
+    const leaseState =
+      rawLease <= ShmemLeaseState.LOCKED_ANTICHEAT ? rawLease : ShmemLeaseState.NONE;
+    const targetPid = buf.readUInt32LE(24) >>> 0;
+    const captureFps = Math.min(MAX_CAPTURE_FPS, buf.readUInt32LE(28) >>> 0);
+    const lastTakeoverNs = buf.readBigUInt64LE(32);
+    const ringHead = buf.readUInt32LE(40) >>> 0;
+    const ringTail = buf.readUInt32LE(44) >>> 0;
+    const rawTier = buf.readUInt32LE(48) >>> 0;
+    const takeoverTier =
+      rawTier <= ShmemTakeoverTier.X11_XI2 ? rawTier : ShmemTakeoverTier.NONE;
+    const capBits = buf.readUInt32LE(52) >>> 0;
+    const lastRoiHash = buf.readBigUInt64LE(56);
+
+    Atomics.store(this.u32, CP_U32_SAFETY_FLAGS, remoteFlags);
+    Atomics.store(this.u32, CP_U32_LEASE_STATE, leaseState);
+    Atomics.store(this.u32, CP_U32_LEASE_TARGET_PID, targetPid);
+    Atomics.store(this.u32, CP_U32_CAPTURE_FPS, captureFps);
+    Atomics.store(this.u64, CP_U64_LAST_TAKEOVER_NS, lastTakeoverNs);
+    Atomics.store(this.u32, CP_U32_RING_HEAD, ringHead);
+    Atomics.store(this.u32, CP_U32_RING_TAIL, ringTail);
+    Atomics.store(this.u32, CP_U32_TAKEOVER_TIER, takeoverTier);
+    Atomics.store(this.u32, CP_U32_CAPABILITY_BITS, capBits);
+    Atomics.store(this.u64, CP_U64_LAST_ROI_HASH, lastRoiHash);
+    Atomics.store(this.u64, CP_U64_EPOCH, remoteEpoch);
+  }
+
+  private serializeHeaderInto(out: Buffer): void {
+    out.writeUInt32LE(ANHF_MAGIC_U32, 0);
+    out.writeUInt32LE(Atomics.load(this.u32, CP_U32_VERSION) >>> 0, 4);
+    out.writeBigUInt64LE(Atomics.load(this.u64, CP_U64_EPOCH), 8);
+    out.writeUInt32LE(Atomics.load(this.u32, CP_U32_SAFETY_FLAGS) >>> 0, 16);
+    out.writeUInt32LE(Atomics.load(this.u32, CP_U32_LEASE_STATE) >>> 0, 20);
+    out.writeUInt32LE(Atomics.load(this.u32, CP_U32_LEASE_TARGET_PID) >>> 0, 24);
+    out.writeUInt32LE(Atomics.load(this.u32, CP_U32_CAPTURE_FPS) >>> 0, 28);
+    out.writeBigUInt64LE(Atomics.load(this.u64, CP_U64_LAST_TAKEOVER_NS), 32);
+    out.writeUInt32LE(Atomics.load(this.u32, CP_U32_RING_HEAD) >>> 0, 40);
+    out.writeUInt32LE(Atomics.load(this.u32, CP_U32_RING_TAIL) >>> 0, 44);
+    out.writeUInt32LE(Atomics.load(this.u32, CP_U32_TAKEOVER_TIER) >>> 0, 48);
+    out.writeUInt32LE(Atomics.load(this.u32, CP_U32_CAPABILITY_BITS) >>> 0, 52);
+    out.writeBigUInt64LE(Atomics.load(this.u64, CP_U64_LAST_ROI_HASH), 56);
   }
 
   /** Verifies magic `"ANHF"` and `version === 2` fail-closed. */
@@ -2066,66 +2432,87 @@ export class ShmemControlPlane {
   }
 
   controlEpoch(): bigint {
+    this.syncFromOsFile();
     return Atomics.load(this.u64, CP_U64_EPOCH);
   }
 
   bumpControlEpoch(): bigint {
-    return Atomics.add(this.u64, CP_U64_EPOCH, 1n) + 1n;
+    this.syncFromOsFile();
+    const next = Atomics.add(this.u64, CP_U64_EPOCH, 1n) + 1n;
+    this.syncToOsFile();
+    return next;
   }
 
   safetyFlags(): number {
+    this.syncFromOsFile();
     return Atomics.load(this.u32, CP_U32_SAFETY_FLAGS) >>> 0;
   }
 
   setSafetyFlag(flag: number): number {
     const clean = assertValidUint32(flag, "safetyFlag", ALL_SHMEM_SAFETY_FLAGS);
+    this.syncFromOsFile();
     Atomics.or(this.u32, CP_U32_SAFETY_FLAGS, clean);
-    return this.safetyFlags();
+    this.syncToOsFile();
+    return Atomics.load(this.u32, CP_U32_SAFETY_FLAGS) >>> 0;
   }
 
   clearSafetyFlag(flag: number): number {
     const clean = assertValidUint32(flag, "safetyFlag", ALL_SHMEM_SAFETY_FLAGS);
+    this.syncFromOsFile();
     Atomics.and(this.u32, CP_U32_SAFETY_FLAGS, ~clean >>> 0);
-    return this.safetyFlags();
+    this.syncToOsFile();
+    return Atomics.load(this.u32, CP_U32_SAFETY_FLAGS) >>> 0;
   }
 
   leaseState(): ShmemLeaseStateCode {
+    this.syncFromOsFile();
     return (Atomics.load(this.u32, CP_U32_LEASE_STATE) >>> 0) as ShmemLeaseStateCode;
   }
 
   leaseTargetPid(): number {
+    this.syncFromOsFile();
     return Atomics.load(this.u32, CP_U32_LEASE_TARGET_PID) >>> 0;
   }
 
   activeCaptureFps(): number {
+    this.syncFromOsFile();
     return Atomics.load(this.u32, CP_U32_CAPTURE_FPS) >>> 0;
   }
 
   lastTakeoverNs(): bigint {
+    this.syncFromOsFile();
     return Atomics.load(this.u64, CP_U64_LAST_TAKEOVER_NS);
   }
 
   ringHead(): number {
+    this.syncFromOsFile();
     return Atomics.load(this.u32, CP_U32_RING_HEAD) >>> 0;
   }
 
   ringTail(): number {
+    this.syncFromOsFile();
     return Atomics.load(this.u32, CP_U32_RING_TAIL) >>> 0;
   }
 
   takeoverTier(): ShmemTakeoverTierCode {
+    this.syncFromOsFile();
     return (Atomics.load(this.u32, CP_U32_TAKEOVER_TIER) >>> 0) as ShmemTakeoverTierCode;
   }
 
   capabilityBits(): number {
+    this.syncFromOsFile();
     return Atomics.load(this.u32, CP_U32_CAPABILITY_BITS) >>> 0;
   }
 
   setCapabilityBits(bits: number): void {
-    Atomics.store(this.u32, CP_U32_CAPABILITY_BITS, assertValidUint32(bits, "capabilityBits"));
+    const clean = assertValidUint32(bits, "capabilityBits");
+    this.syncFromOsFile();
+    Atomics.store(this.u32, CP_U32_CAPABILITY_BITS, clean);
+    this.syncToOsFile();
   }
 
   lastRoiHash(): bigint {
+    this.syncFromOsFile();
     return Atomics.load(this.u64, CP_U64_LAST_ROI_HASH);
   }
 
@@ -2133,7 +2520,9 @@ export class ShmemControlPlane {
     if (hash < 0n || hash > 0xffff_ffff_ffff_ffffn) {
       throw new ShmemValidationError("INVALID_VALUE", "ROI hash must fit in uint64.");
     }
+    this.syncFromOsFile();
     Atomics.store(this.u64, CP_U64_LAST_ROI_HASH, hash);
+    this.syncToOsFile();
   }
 
   /** Updates lease state, target PID, and capture FPS; refuses active states while anti-cheat locked. */
@@ -2143,13 +2532,19 @@ export class ShmemControlPlane {
     captureFps?: number,
   ): { ok: boolean; reason?: string; epoch: bigint } {
     assertValidUint32(state, "leaseState", ShmemLeaseState.LOCKED_ANTICHEAT);
+    this.syncFromOsFile();
     const activeRequested =
       state === ShmemLeaseState.ACTIVE_DESKTOP || state === ShmemLeaseState.ACTIVE_GAME_REFLEX;
-    if (activeRequested && (this.safetyFlags() & ShmemSafetyFlags.ANTICHEAT_HID_LOCKED) !== 0) {
+    if (
+      activeRequested &&
+      ((Atomics.load(this.u32, CP_U32_SAFETY_FLAGS) >>> 0) &
+        ShmemSafetyFlags.ANTICHEAT_HID_LOCKED) !==
+        0
+    ) {
       return {
         ok: false,
         reason: "Refused active lease while SHM ANTICHEAT_HID_LOCKED is set.",
-        epoch: this.controlEpoch(),
+        epoch: Atomics.load(this.u64, CP_U64_EPOCH),
       };
     }
     if (targetPid !== undefined) {
@@ -2168,13 +2563,18 @@ export class ShmemControlPlane {
     }
     Atomics.store(this.u32, CP_U32_LEASE_STATE, state);
     if (activeRequested) {
-      this.clearSafetyFlag(
-        ShmemSafetyFlags.TAKEOVER_ABORT |
+      Atomics.and(
+        this.u32,
+        CP_U32_SAFETY_FLAGS,
+        ~(
+          ShmemSafetyFlags.TAKEOVER_ABORT |
           ShmemSafetyFlags.MODAL_GUARD_PAUSE |
-          ShmemSafetyFlags.VOICE_PAUSE,
+          ShmemSafetyFlags.VOICE_PAUSE
+        ) >>> 0,
       );
     }
-    const epoch = this.bumpControlEpoch();
+    const epoch = Atomics.add(this.u64, CP_U64_EPOCH, 1n) + 1n;
+    this.syncToOsFile();
     return { ok: true, epoch };
   }
 
@@ -2188,11 +2588,13 @@ export class ShmemControlPlane {
     nowNs: bigint = defaultNowNs(),
   ): { epoch: bigint; takeoverNs: bigint } {
     assertValidUint32(tier, "takeoverTier", ShmemTakeoverTier.X11_XI2);
+    this.syncFromOsFile();
     Atomics.or(this.u32, CP_U32_SAFETY_FLAGS, ShmemSafetyFlags.TAKEOVER_ABORT);
     Atomics.store(this.u32, CP_U32_LEASE_STATE, ShmemLeaseState.REVOKED_TAKEOVER);
     Atomics.store(this.u32, CP_U32_TAKEOVER_TIER, tier);
     Atomics.store(this.u64, CP_U64_LAST_TAKEOVER_NS, nowNs);
-    const epoch = this.bumpControlEpoch();
+    const epoch = Atomics.add(this.u64, CP_U64_EPOCH, 1n) + 1n;
+    this.syncToOsFile();
     return { epoch, takeoverNs: nowNs };
   }
 
@@ -2202,18 +2604,21 @@ export class ShmemControlPlane {
    * and target PID, clears `CAPTURE_ACTIVE`, and bumps `control_epoch`.
    */
   triggerAntiCheatLock(nowNs: bigint = defaultNowNs()): { epoch: bigint; lockNs: bigint } {
+    this.syncFromOsFile();
     Atomics.or(this.u32, CP_U32_SAFETY_FLAGS, ShmemSafetyFlags.ANTICHEAT_HID_LOCKED);
     Atomics.store(this.u32, CP_U32_LEASE_STATE, ShmemLeaseState.LOCKED_ANTICHEAT);
     Atomics.store(this.u32, CP_U32_CAPTURE_FPS, 0);
     Atomics.store(this.u32, CP_U32_LEASE_TARGET_PID, 0);
     Atomics.and(this.u32, CP_U32_CAPABILITY_BITS, ~ShmemCapabilityBits.CAPTURE_ACTIVE >>> 0);
     Atomics.store(this.u64, CP_U64_LAST_TAKEOVER_NS, nowNs);
-    const epoch = this.bumpControlEpoch();
+    const epoch = Atomics.add(this.u64, CP_U64_EPOCH, 1n) + 1n;
+    this.syncToOsFile();
     return { epoch, lockNs: nowNs };
   }
 
   /** Clears `ANTICHEAT_HID_LOCKED` after the protected game process has exited. */
   releaseAntiCheatLock(): bigint {
+    this.syncFromOsFile();
     Atomics.and(this.u32, CP_U32_SAFETY_FLAGS, ~ShmemSafetyFlags.ANTICHEAT_HID_LOCKED >>> 0);
     Atomics.compareExchange(
       this.u32,
@@ -2221,20 +2626,27 @@ export class ShmemControlPlane {
       ShmemLeaseState.LOCKED_ANTICHEAT,
       ShmemLeaseState.NONE,
     );
-    return this.bumpControlEpoch();
+    const epoch = Atomics.add(this.u64, CP_U64_EPOCH, 1n) + 1n;
+    this.syncToOsFile();
+    return epoch;
   }
 
   /** Pauses pending actions fail-closed on unexpected UAC/password/banking/CJK modal popups. */
   triggerModalGuardPause(nowNs: bigint = defaultNowNs()): { epoch: bigint } {
+    this.syncFromOsFile();
     Atomics.or(this.u32, CP_U32_SAFETY_FLAGS, ShmemSafetyFlags.MODAL_GUARD_PAUSE);
     Atomics.store(this.u64, CP_U64_LAST_TAKEOVER_NS, nowNs);
-    const epoch = this.bumpControlEpoch();
+    const epoch = Atomics.add(this.u64, CP_U64_EPOCH, 1n) + 1n;
+    this.syncToOsFile();
     return { epoch };
   }
 
   clearModalGuardPause(): bigint {
+    this.syncFromOsFile();
     Atomics.and(this.u32, CP_U32_SAFETY_FLAGS, ~ShmemSafetyFlags.MODAL_GUARD_PAUSE >>> 0);
-    return this.bumpControlEpoch();
+    const epoch = Atomics.add(this.u64, CP_U64_EPOCH, 1n) + 1n;
+    this.syncToOsFile();
+    return epoch;
   }
 
   /**
@@ -2249,8 +2661,9 @@ export class ShmemControlPlane {
     explicitStop: boolean,
     nowNs: bigint = defaultNowNs(),
   ): { paused: boolean; halted: boolean; epoch: bigint } {
+    this.syncFromOsFile();
     if (mode === "game_reflex" && !explicitStop) {
-      return { paused: false, halted: false, epoch: this.controlEpoch() };
+      return { paused: false, halted: false, epoch: Atomics.load(this.u64, CP_U64_EPOCH) };
     }
     const flags = explicitStop
       ? ShmemSafetyFlags.VOICE_PAUSE | ShmemSafetyFlags.TAKEOVER_ABORT
@@ -2258,13 +2671,15 @@ export class ShmemControlPlane {
     Atomics.or(this.u32, CP_U32_SAFETY_FLAGS, flags);
     Atomics.store(this.u32, CP_U32_LEASE_STATE, ShmemLeaseState.PAUSED_VOICE);
     Atomics.store(this.u64, CP_U64_LAST_TAKEOVER_NS, nowNs);
-    const epoch = this.bumpControlEpoch();
+    const epoch = Atomics.add(this.u64, CP_U64_EPOCH, 1n) + 1n;
+    this.syncToOsFile();
     return { paused: true, halted: explicitStop, epoch };
   }
 
   /** Mirrors a validated remote `ShmemControlPlaneSnapshot` (monotonically preserving safety locks). */
   applyRemoteSnapshot(remote: ShmemControlPlaneSnapshot): void {
-    const localEpoch = this.controlEpoch();
+    this.syncFromOsFile();
+    const localEpoch = Atomics.load(this.u64, CP_U64_EPOCH);
     const targetEpoch = remote.controlEpoch > localEpoch ? remote.controlEpoch : localEpoch;
     Atomics.store(this.u64, CP_U64_EPOCH, targetEpoch);
     // Safety flags are fail-closed monotonic on remote takeover / anti-cheat lock bits.
@@ -2272,7 +2687,9 @@ export class ShmemControlPlane {
       ShmemSafetyFlags.TAKEOVER_ABORT |
       ShmemSafetyFlags.ANTICHEAT_HID_LOCKED |
       ShmemSafetyFlags.MODAL_GUARD_PAUSE;
-    const mergedFlags = (this.safetyFlags() & criticalMask) | (remote.safetyFlags & ALL_SHMEM_SAFETY_FLAGS);
+    const mergedFlags =
+      ((Atomics.load(this.u32, CP_U32_SAFETY_FLAGS) >>> 0) & criticalMask) |
+      (remote.safetyFlags & ALL_SHMEM_SAFETY_FLAGS);
     Atomics.store(this.u32, CP_U32_SAFETY_FLAGS, mergedFlags >>> 0);
     if (
       (mergedFlags & ShmemSafetyFlags.ANTICHEAT_HID_LOCKED) !== 0 ||
@@ -2294,7 +2711,7 @@ export class ShmemControlPlane {
       );
     }
     Atomics.store(this.u32, CP_U32_LEASE_TARGET_PID, remote.leaseTargetPid >>> 0);
-    if (remote.lastTakeoverNs > this.lastTakeoverNs()) {
+    if (remote.lastTakeoverNs > Atomics.load(this.u64, CP_U64_LAST_TAKEOVER_NS)) {
       Atomics.store(this.u64, CP_U64_LAST_TAKEOVER_NS, remote.lastTakeoverNs);
     }
     if (remote.takeoverTier !== ShmemTakeoverTier.NONE) {
@@ -2303,24 +2720,26 @@ export class ShmemControlPlane {
     if (remote.lastRoiHash !== 0n) {
       Atomics.store(this.u64, CP_U64_LAST_ROI_HASH, remote.lastRoiHash);
     }
+    this.syncToOsFile();
   }
 
   snapshot(): ShmemControlPlaneSnapshot {
+    this.syncFromOsFile();
     this.validateHeader();
     return {
       magic: NATIVE_FRAME_MAGIC_ASCII,
       version: Atomics.load(this.u32, CP_U32_VERSION) >>> 0,
-      controlEpoch: this.controlEpoch(),
-      safetyFlags: this.safetyFlags(),
-      leaseState: this.leaseState(),
-      leaseTargetPid: this.leaseTargetPid(),
-      activeCaptureFps: this.activeCaptureFps(),
-      lastTakeoverNs: this.lastTakeoverNs(),
-      ringHead: this.ringHead(),
-      ringTail: this.ringTail(),
-      takeoverTier: this.takeoverTier(),
-      capabilityBits: this.capabilityBits(),
-      lastRoiHash: this.lastRoiHash(),
+      controlEpoch: Atomics.load(this.u64, CP_U64_EPOCH),
+      safetyFlags: Atomics.load(this.u32, CP_U32_SAFETY_FLAGS) >>> 0,
+      leaseState: (Atomics.load(this.u32, CP_U32_LEASE_STATE) >>> 0) as ShmemLeaseStateCode,
+      leaseTargetPid: Atomics.load(this.u32, CP_U32_LEASE_TARGET_PID) >>> 0,
+      activeCaptureFps: Atomics.load(this.u32, CP_U32_CAPTURE_FPS) >>> 0,
+      lastTakeoverNs: Atomics.load(this.u64, CP_U64_LAST_TAKEOVER_NS),
+      ringHead: Atomics.load(this.u32, CP_U32_RING_HEAD) >>> 0,
+      ringTail: Atomics.load(this.u32, CP_U32_RING_TAIL) >>> 0,
+      takeoverTier: (Atomics.load(this.u32, CP_U32_TAKEOVER_TIER) >>> 0) as ShmemTakeoverTierCode,
+      capabilityBits: Atomics.load(this.u32, CP_U32_CAPABILITY_BITS) >>> 0,
+      lastRoiHash: Atomics.load(this.u64, CP_U64_LAST_ROI_HASH),
     };
   }
 
@@ -2398,7 +2817,10 @@ export class ActionCommandRing {
   private readonly u64: BigUint64Array;
   private nextSeq = 1;
 
-  constructor(backing?: SharedArrayBuffer, options: { initialize?: boolean } = {}) {
+  constructor(
+    backing?: SharedArrayBuffer,
+    options: { initialize?: boolean; shmFilePath?: string; unlinkOnClose?: boolean } = {},
+  ) {
     const sab = backing ?? new SharedArrayBuffer(SHMEM_REGION_BYTES);
     if (sab.byteLength < SHMEM_REGION_BYTES) {
       throw new ShmemValidationError(
@@ -2409,10 +2831,34 @@ export class ActionCommandRing {
     this.buffer = sab;
     this.controlPlane = new ShmemControlPlane(sab, 0, {
       initialize: options.initialize ?? backing === undefined,
+      ...(options.shmFilePath ? { shmFilePath: options.shmFilePath } : {}),
+      ...(options.unlinkOnClose !== undefined ? { unlinkOnClose: options.unlinkOnClose } : {}),
     });
     this.view = new DataView(sab);
     this.u32 = new Uint32Array(sab);
     this.u64 = new BigUint64Array(sab);
+  }
+
+  /** Attaches this ring + control plane to an owner-only `0o600` cross-process OS SHM file. */
+  attachOsShmemFile(filePath: string, options: { unlinkOnClose?: boolean } = {}): string {
+    return this.controlPlane.attachOsShmemFile(filePath, options);
+  }
+
+  /** Ensures this ring + control plane is attached to a real `0o600` cross-process OS SHM file. */
+  ensureOsShmemAttached(
+    options: {
+      filePath?: string;
+      prefix?: string;
+      unlinkOnClose?: boolean;
+      env?: NodeJS.ProcessEnv;
+    } = {},
+  ): string {
+    return this.controlPlane.ensureOsShmemAttached(options);
+  }
+
+  /** Closes the attached OS SHM file (and unlinks it if owned by this ring). */
+  closeOsShmemFile(): void {
+    this.controlPlane.closeOsShmemFile();
   }
 
   pendingCount(): number {
@@ -2469,6 +2915,9 @@ export class ActionCommandRing {
       return { ok: false, reason: "Invalid enqueuedNs (must be unsigned 64-bit bigint)." };
     }
 
+    if (this.controlPlane.isOsShmBacked()) {
+      this.controlPlane.syncFromOsFile();
+    }
     const head = Atomics.load(this.u32, CP_U32_RING_HEAD) >>> 0;
     const tail = Atomics.load(this.u32, CP_U32_RING_TAIL) >>> 0;
     const used = (head - tail) >>> 0;
@@ -2498,6 +2947,13 @@ export class ActionCommandRing {
 
     // Publish slot by advancing ring_head with release semantics.
     Atomics.store(this.u32, CP_U32_RING_HEAD, (head + 1) >>> 0);
+    if (this.controlPlane.isOsShmBacked()) {
+      this.controlPlane.writeRingSlotToOsFile(
+        slotIndex,
+        new Uint8Array(this.buffer, slotByteOffset, ACTION_SLOT_BYTES),
+      );
+      this.controlPlane.syncToOsFile();
+    }
     return { ok: true, slotIndex, seq, epoch };
   }
 
@@ -2510,6 +2966,10 @@ export class ActionCommandRing {
       );
     }
     const base = ACTION_RING_OFFSET + slotIndex * ACTION_SLOT_BYTES;
+    if (this.controlPlane.isOsShmBacked()) {
+      const slotBuf = new Uint8Array(this.buffer, base, ACTION_SLOT_BYTES);
+      this.controlPlane.readRingSlotFromOsFile(slotIndex, slotBuf);
+    }
     const u32Base = base >>> 2;
     const u64Base = base >>> 3;
     const xNormFp = this.view.getInt32(base + 32, true);
@@ -2544,6 +3004,9 @@ export class ActionCommandRing {
     executor: (cmd: DecodedActionCommand) => void,
     hooks: ActionPreCommitHooks = {},
   ): ActionCommitReceipt | null {
+    if (this.controlPlane.isOsShmBacked()) {
+      this.controlPlane.syncFromOsFile();
+    }
     const tail = Atomics.load(this.u32, CP_U32_RING_TAIL) >>> 0;
     const head = Atomics.load(this.u32, CP_U32_RING_HEAD) >>> 0;
     if (tail === head) return null;
@@ -2564,6 +3027,13 @@ export class ActionCommandRing {
       Atomics.store(this.u64, slotU64Offset + 7, doneNs);
       Atomics.store(this.u32, slotU32Offset + 13, status);
       Atomics.store(this.u32, CP_U32_RING_TAIL, (tail + 1) >>> 0);
+      if (this.controlPlane.isOsShmBacked()) {
+        this.controlPlane.writeRingSlotToOsFile(
+          slotIndex,
+          new Uint8Array(this.buffer, slotByteOffset, ACTION_SLOT_BYTES),
+        );
+        this.controlPlane.syncToOsFile();
+      }
       const latencyNs = doneNs >= decoded.enqueuedNs ? doneNs - decoded.enqueuedNs : 0n;
       return {
         committed,
@@ -2738,6 +3208,96 @@ export class ActionCommandRing {
   }
 }
 
+function ensureOwnerOnlyShmemDir(dirPath: string): string {
+  mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+  const st = lstatSync(dirPath);
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    throw new ShmemValidationError(
+      "INVALID_PATH",
+      `Refused SHM runtime directory that is a symlink or non-directory: ${dirPath}`,
+    );
+  }
+  if (process.platform !== "win32") {
+    if (typeof process.getuid === "function" && st.uid !== process.getuid()) {
+      throw new ShmemValidationError(
+        "INVALID_PATH",
+        `Refused SHM runtime directory not owned by current user: ${dirPath}`,
+      );
+    }
+    if ((st.mode & 0o077) !== 0) {
+      chmodSync(dirPath, 0o700);
+    }
+  }
+  assertSafeShmemFilePath(join(dirPath, "probe.shm"));
+  return dirPath;
+}
+
+/**
+ * Resolves a symlink-free, owner-only `0o700` per-user OS shared-memory runtime directory:
+ * - Linux: `$XDG_RUNTIME_DIR/astra-navi` -> `/dev/shm/astra-navi-<uid>` -> `realpath(tmpdir)/astra-navi-shm-<uid>`
+ * - macOS / Windows: per-user `realpath(tmpdir)/astra-navi-shm-<uid>`
+ */
+export function resolveDefaultOsShmemDir(env: NodeJS.ProcessEnv = process.env): string {
+  const uidSuffix =
+    typeof process.getuid === "function" ? String(process.getuid()) : "user";
+  const candidates: string[] = [];
+
+  if (process.platform === "linux") {
+    const xdg = env["XDG_RUNTIME_DIR"]?.trim();
+    if (xdg && isAbsolute(xdg) && !CONTROL_CHARS_RE.test(xdg) && !hasTraversalSegment(xdg)) {
+      try {
+        const st = lstatSync(xdg);
+        if (
+          !st.isSymbolicLink() &&
+          st.isDirectory() &&
+          (typeof process.getuid !== "function" || st.uid === process.getuid()) &&
+          (st.mode & 0o022) === 0
+        ) {
+          candidates.push(join(realpathSync(xdg), "astra-navi"));
+        }
+      } catch {
+        // Fall through to /dev/shm
+      }
+    }
+    try {
+      const shmSt = lstatSync("/dev/shm");
+      if (!shmSt.isSymbolicLink() && shmSt.isDirectory()) {
+        candidates.push(join("/dev/shm", `astra-navi-${uidSuffix}`));
+      }
+    } catch {
+      // Fall through to realpath(tmpdir())
+    }
+  }
+
+  try {
+    candidates.push(join(realpathSync(tmpdir()), `astra-navi-shm-${uidSuffix}`));
+  } catch {
+    candidates.push(join(tmpdir(), `astra-navi-shm-${uidSuffix}`));
+  }
+
+  let lastErr: unknown = null;
+  for (const dir of candidates) {
+    try {
+      return ensureOwnerOnlyShmemDir(dir);
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr instanceof Error
+    ? lastErr
+    : new ShmemValidationError("INVALID_PATH", "Unable to provision owner-only OS SHM directory.");
+}
+
+/** Allocates a unique symlink-free `0o600` OS shared-memory file path in the per-user runtime dir. */
+export function createDefaultOsShmemFilePath(
+  prefix = "anhf-v2",
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  const safePrefix = prefix.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 24) || "anhf-v2";
+  const dir = resolveDefaultOsShmemDir(env);
+  return join(dir, `${safePrefix}-${process.pid}-${randomBytes(8).toString("hex")}.shm`);
+}
+
 function assertSafeShmemFilePath(filePath: string): string {
   const trimmed = filePath.trim();
   if (!trimmed || CONTROL_CHARS_RE.test(trimmed) || UNC_OR_DEVICE_PATH_RE.test(trimmed)) {
@@ -2812,12 +3372,15 @@ export async function writeShmemRegionFile(
   const handle = await openNoFollow(safePath, fsConstants.O_WRONLY | fsConstants.O_CREAT, 0o600);
   try {
     await assertOwnerOnlyRegularShmemFile(handle);
-    await handle.truncate(0);
+    const st = await handle.stat();
     let written = 0;
     while (written < data.byteLength) {
-      const res = await handle.write(data, written, data.byteLength - written);
+      const res = await handle.write(data, written, data.byteLength - written, written);
       if (res.bytesWritten <= 0) break;
       written += res.bytesWritten;
+    }
+    if (st.size > data.byteLength && data.byteLength === SHMEM_REGION_BYTES) {
+      await handle.truncate(data.byteLength);
     }
   } finally {
     await handle.close();

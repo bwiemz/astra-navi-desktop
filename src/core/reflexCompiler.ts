@@ -1016,19 +1016,112 @@ export interface AstraReflexTickResponse {
   readonly p2aMs: number;
 }
 
-/** Resolves the compiled native `hands/astra-reflex` release (or debug) binary if present on disk. */
-export function resolveAstraReflexBinaryPath(repoRoot?: string): string | null {
+/**
+ * Resolves the packaged or locally built native `hands/astra-reflex` binary if present on disk.
+ * Prefers Electron packaged `resourcesPath/hands/astra-reflex/bin/` before dev checkout paths
+ * and rejects symlinks/non-regular files fail-closed.
+ */
+export function resolvePackagedReflexBinaryPath(
+  repoRoot?: string,
+  resourcesPath?: string,
+): string | null {
   const root =
     repoRoot ?? resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
+  const resRoot =
+    resourcesPath ??
+    (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
   const exe = process.platform === "win32" ? "astra-reflex.exe" : "astra-reflex";
-  const candidates = [
+  const candidates: string[] = [];
+  if (typeof resRoot === "string" && resRoot.trim().length > 0) {
+    const resolvedRes = resolve(resRoot);
+    candidates.push(
+      join(resolvedRes, "hands", "astra-reflex", "bin", exe),
+      join(resolvedRes, "hands", "astra-reflex", exe),
+    );
+  }
+  candidates.push(
+    join(root, "hands", "astra-reflex", "bin", exe),
     join(root, "hands", "astra-reflex", "target", "release", exe),
     join(root, "hands", "astra-reflex", "target", "debug", exe),
-  ];
+  );
   for (const candidate of candidates) {
-    if (existsSync(candidate)) return candidate;
+    if (!existsSync(candidate)) continue;
+    try {
+      const st = lstatSync(candidate);
+      if (!st.isSymbolicLink() && st.isFile()) return candidate;
+    } catch {
+      // ignore inaccessible candidate
+    }
   }
   return null;
+}
+
+/** Resolves the compiled native `hands/astra-reflex` binary (packaged or repo build). */
+export function resolveAstraReflexBinaryPath(repoRoot?: string): string | null {
+  return resolvePackagedReflexBinaryPath(repoRoot);
+}
+
+/** Resolves the packaged or workspace `onnxruntime-node` shared library for `astra-reflex`. */
+export function resolvePackagedOrtDylibPath(
+  repoRoot?: string,
+  resourcesPath?: string,
+): string | undefined {
+  const root =
+    repoRoot ?? resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
+  const resRoot =
+    resourcesPath ??
+    (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
+  const arch = process.arch === "arm64" ? "arm64" : "x64";
+  const relCandidates: string[] =
+    process.platform === "win32"
+      ? [join("node_modules", "onnxruntime-node", "bin", "napi-v3", "win32", arch, "onnxruntime.dll")]
+      : process.platform === "darwin"
+        ? [
+            join(
+              "node_modules",
+              "onnxruntime-node",
+              "bin",
+              "napi-v3",
+              "darwin",
+              arch,
+              "libonnxruntime.1.21.0.dylib",
+            ),
+          ]
+        : [
+            join(
+              "node_modules",
+              "onnxruntime-node",
+              "bin",
+              "napi-v3",
+              "linux",
+              arch,
+              "libonnxruntime.so.1.21.0",
+            ),
+            join(
+              "node_modules",
+              "onnxruntime-node",
+              "bin",
+              "napi-v3",
+              "linux",
+              arch,
+              "libonnxruntime.so.1",
+            ),
+          ];
+
+  const bases: string[] = [];
+  if (typeof resRoot === "string" && resRoot.trim().length > 0) {
+    const resolvedRes = resolve(resRoot);
+    bases.push(join(resolvedRes, "app.asar.unpacked"), resolvedRes);
+  }
+  bases.push(root);
+
+  for (const base of bases) {
+    for (const rel of relCandidates) {
+      const full = join(base, rel);
+      if (existsSync(full)) return full;
+    }
+  }
+  return undefined;
 }
 
 // eslint-disable-next-line no-control-regex
@@ -1133,6 +1226,18 @@ export class AstraReflexProcessClient {
 
   isRunning(): boolean {
     return this.child !== null && this.child.exitCode === null;
+  }
+
+  pid(): number | null {
+    return this.child && this.child.exitCode === null ? (this.child.pid ?? null) : null;
+  }
+
+  resolvedBinaryPath(): string {
+    return this.binaryPath;
+  }
+
+  attachedShmPath(): string | null {
+    return this.shmPath ?? null;
   }
 
   private rejectAllWaiters(err: Error): void {
@@ -1241,6 +1346,51 @@ export class AstraReflexProcessClient {
 
   async health(): Promise<Record<string, unknown>> {
     return this.sendCommand<Record<string, unknown>>({ op: "health" });
+  }
+
+  async shmStatus(timeoutMs = 3_000): Promise<{
+    ok: boolean;
+    error?: string;
+    result?: {
+      version?: number;
+      control_epoch?: number;
+      safety_flags?: number;
+      lease_state?: number;
+      anticheat_hid_locked?: boolean;
+      takeover_abort?: boolean;
+      [key: string]: unknown;
+    };
+  }> {
+    return this.sendCommand<{
+      ok: boolean;
+      error?: string;
+      result?: {
+        version?: number;
+        control_epoch?: number;
+        safety_flags?: number;
+        lease_state?: number;
+        anticheat_hid_locked?: boolean;
+        takeover_abort?: boolean;
+        [key: string]: unknown;
+      };
+    }>({ op: "shm_status" }, timeoutMs);
+  }
+
+  async tickTierA(
+    params: Record<string, unknown>,
+    timeoutMs = 3_000,
+  ): Promise<Record<string, unknown>> {
+    return this.sendCommand<Record<string, unknown>>(
+      { op: "tick_tier_a", params },
+      timeoutMs,
+    );
+  }
+
+  async clearEstop(mask?: number): Promise<Record<string, unknown>> {
+    return this.sendCommand<Record<string, unknown>>({
+      op: "estop",
+      params: { clear: true, ...(mask !== undefined ? { mask } : {}) },
+    });
   }
 
   async loadGraph(graph: ReflexGraph): Promise<{ ok: boolean; result?: Record<string, unknown> }> {

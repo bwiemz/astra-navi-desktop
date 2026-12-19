@@ -2,7 +2,12 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { constants as fsConstants, existsSync, lstatSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { OPT_IN_NLI_HELPER_SPECS, optInNliHelperOnDisk } from "./helperModels.ts";
+import {
+  HELPER_MODELS,
+  helperModelOnDisk,
+  OPT_IN_NLI_HELPER_SPECS,
+  optInNliHelperOnDisk,
+} from "./helperModels.ts";
 import { NLI_DEBERTA_V3_XSMALL_PIN } from "./hubModelPins.ts";
 import { openNoFollow } from "./noFollowOpen.ts";
 import type { OnnxSpanVerifierAdapter } from "./runtimeTruth.ts";
@@ -27,11 +32,15 @@ export type NliSpanLabel = "entailment" | "neutral" | "contradiction";
 
 export interface OnnxSpanPairScore {
   readonly entailed: boolean;
-  readonly score: number;
+  readonly available: boolean;
+  readonly skipped: boolean;
+  readonly status: "verified" | "unavailable";
+  readonly skippedReason?: string;
+  readonly score: number | null;
   readonly entailment: number;
   readonly neutral: number;
   readonly contradiction: number;
-  readonly label: NliSpanLabel;
+  readonly label: NliSpanLabel | "unavailable";
   readonly latencyMs: number;
   readonly backend: "onnx" | "unavailable";
 }
@@ -842,11 +851,17 @@ export class CompactUnigramTokenizer {
 export function defaultNliModelsRootDir(): string {
   const fromEnv = process.env["AI_CHAN_MODELS_DIR"]?.trim();
   if (fromEnv) return fromEnv;
+  const dataDirEnv = process.env["ASTRA_NAVI_DATA_DIR"]?.trim();
+  if (dataDirEnv) return join(dataDirEnv, "models");
   return join(homedir(), ".local", "share", "ai-chan", "models");
 }
 
 export function resolveNliSpanVerifierModelDir(modelsRootDir?: string): string {
   const root = modelsRootDir?.trim() || defaultNliModelsRootDir();
+  const helperSpeechDir = join(root, "speech", ...HELPER_MODELS.nliSpanVerifier.repo.split("/"));
+  if (helperModelOnDisk("nliSpanVerifier", join(root, "speech"))) {
+    return helperSpeechDir;
+  }
   return join(root, ...OPT_IN_NLI_HELPER_SPECS.nliDebertaV3Xsmall.localSubdir.split("/"));
 }
 
@@ -1101,6 +1116,7 @@ export class OnnxSpanVerifier implements OnnxSpanVerifierAdapter {
   readonly id = NLI_DEBERTA_V3_XSMALL_PIN.id;
 
   private readonly modelsRootDir: string;
+  private readonly explicitModelDir: boolean;
   private readonly modelDir: string;
   private readonly intraOpNumThreads: number;
   private readonly maxLength: number;
@@ -1125,6 +1141,7 @@ export class OnnxSpanVerifier implements OnnxSpanVerifierAdapter {
 
   constructor(options: OnnxSpanVerifierOptions = {}) {
     this.modelsRootDir = options.modelsRootDir?.trim() || defaultNliModelsRootDir();
+    this.explicitModelDir = Boolean(options.modelDir?.trim());
     this.modelDir = options.modelDir?.trim() || resolveNliSpanVerifierModelDir(this.modelsRootDir);
     this.intraOpNumThreads = Math.max(1, Math.min(8, Math.trunc(options.intraOpNumThreads ?? 2)));
     this.maxLength = Math.max(64, Math.min(384, Math.trunc(options.maxLength ?? 192)));
@@ -1140,11 +1157,20 @@ export class OnnxSpanVerifier implements OnnxSpanVerifierAdapter {
     return this.session !== null && this.tokenizer !== null;
   }
 
+  private resolveActiveModelDir(): string {
+    if (this.explicitModelDir) return this.modelDir;
+    return resolveNliSpanVerifierModelDir(this.modelsRootDir);
+  }
+
   isModelOnDisk(): boolean {
-    if (optInNliHelperOnDisk("nliDebertaV3Xsmall", this.modelsRootDir)) return true;
-    const onnxPath = join(this.modelDir, ...NLI_DEBERTA_V3_XSMALL_PIN.onnx.filePath.split("/"));
-    const tokPath = join(this.modelDir, NLI_DEBERTA_V3_XSMALL_PIN.tokenizer.filePath);
-    const cfgPath = join(this.modelDir, NLI_DEBERTA_V3_XSMALL_PIN.config.filePath);
+    if (!this.explicitModelDir) {
+      if (helperModelOnDisk("nliSpanVerifier", join(this.modelsRootDir, "speech"))) return true;
+      if (optInNliHelperOnDisk("nliDebertaV3Xsmall", this.modelsRootDir)) return true;
+    }
+    const dir = this.resolveActiveModelDir();
+    const onnxPath = join(dir, ...NLI_DEBERTA_V3_XSMALL_PIN.onnx.filePath.split("/"));
+    const tokPath = join(dir, NLI_DEBERTA_V3_XSMALL_PIN.tokenizer.filePath);
+    const cfgPath = join(dir, NLI_DEBERTA_V3_XSMALL_PIN.config.filePath);
     try {
       return (
         existsSync(onnxPath) &&
@@ -1200,10 +1226,12 @@ export class OnnxSpanVerifier implements OnnxSpanVerifierAdapter {
       const rssBefore = process.memoryUsage().rss;
       let onnxPath: string;
       let tok: CompactUnigramTokenizer;
+      const activeDir = this.resolveActiveModelDir();
       if (this.verifySha256) {
-        const verified = await verifyNliSpanVerifierFilesOnDisk(this.modelDir);
+        const verified = await verifyNliSpanVerifierFilesOnDisk(activeDir);
         if (!verified.ok) {
           this.lastError = verified.reason;
+          this.loadPromise = null;
           return false;
         }
         this.pinSha256Verified = true;
@@ -1211,15 +1239,17 @@ export class OnnxSpanVerifier implements OnnxSpanVerifierAdapter {
         onnxPath = verified.onnxPath;
         tok = verified.tokenizer;
       } else {
-        onnxPath = join(this.modelDir, ...NLI_DEBERTA_V3_XSMALL_PIN.onnx.filePath.split("/"));
-        const tokPath = join(this.modelDir, NLI_DEBERTA_V3_XSMALL_PIN.tokenizer.filePath);
+        onnxPath = join(activeDir, ...NLI_DEBERTA_V3_XSMALL_PIN.onnx.filePath.split("/"));
+        const tokPath = join(activeDir, NLI_DEBERTA_V3_XSMALL_PIN.tokenizer.filePath);
         if (!existsSync(onnxPath) || !existsSync(tokPath)) {
-          this.lastError = `ONNX span verifier files missing under ${this.modelDir}`;
+          this.lastError = `ONNX span verifier files missing under ${activeDir}`;
+          this.loadPromise = null;
           return false;
         }
         const tokLoaded = await CompactUnigramTokenizer.loadVerifiedFromFile(tokPath, null, null);
         if (!tokLoaded.ok) {
           this.lastError = tokLoaded.reason;
+          this.loadPromise = null;
           return false;
         }
         tok = tokLoaded.tokenizer;
@@ -1256,12 +1286,16 @@ export class OnnxSpanVerifier implements OnnxSpanVerifierAdapter {
     const cleanClaim = compactTextForNli(claim, 320);
     if (!cleanEvidence || !cleanClaim) {
       return {
-        entailed: true,
-        score: 1,
-        entailment: 1,
+        entailed: false,
+        available: false,
+        skipped: true,
+        status: "unavailable",
+        skippedReason: "Empty evidence or claim text; ONNX span verification skipped.",
+        score: null,
+        entailment: 0,
         neutral: 0,
         contradiction: 0,
-        label: "entailment",
+        label: "unavailable",
         latencyMs: 0,
         backend: "unavailable",
       };
@@ -1270,12 +1304,18 @@ export class OnnxSpanVerifier implements OnnxSpanVerifierAdapter {
     const ready = await this.ensureLoaded();
     if (!ready || !this.session || !this.tokenizer || !this.ortMod) {
       return {
-        entailed: true,
-        score: 0.5,
+        entailed: false,
+        available: false,
+        skipped: true,
+        status: "unavailable",
+        skippedReason:
+          this.lastError ??
+          "ONNX NLI span verifier model is missing or failed verification; fell back to deterministic checks.",
+        score: null,
         entailment: 0,
-        neutral: 1,
+        neutral: 0,
         contradiction: 0,
-        label: "neutral",
+        label: "unavailable",
         latencyMs: 0,
         backend: "unavailable",
       };
@@ -1307,12 +1347,16 @@ export class OnnxSpanVerifier implements OnnxSpanVerifierAdapter {
     const latencyMs = Number(Math.max(0, performance.now() - t0).toFixed(3));
     if (!logitsTensor) {
       return {
-        entailed: true,
-        score: 0.5,
+        entailed: false,
+        available: false,
+        skipped: true,
+        status: "unavailable",
+        skippedReason: "ONNX NLI span verifier produced no output logits tensor.",
+        score: null,
         entailment: 0,
-        neutral: 1,
+        neutral: 0,
         contradiction: 0,
-        label: "neutral",
+        label: "unavailable",
         latencyMs,
         backend: "unavailable",
       };
@@ -1346,6 +1390,9 @@ export class OnnxSpanVerifier implements OnnxSpanVerifierAdapter {
 
     return {
       entailed,
+      available: true,
+      skipped: false,
+      status: "verified",
       score: Number(entailment.toFixed(4)),
       entailment: Number(entailment.toFixed(4)),
       neutral: Number(neutral.toFixed(4)),
@@ -1363,15 +1410,23 @@ export class OnnxSpanVerifier implements OnnxSpanVerifierAdapter {
   ): Promise<{
     entailed: boolean;
     score: number;
+    available?: boolean;
+    skipped?: boolean;
+    status?: "verified" | "unavailable";
+    skippedReason?: string;
     contradiction?: number;
     neutral?: number;
-    label?: NliSpanLabel;
+    label?: NliSpanLabel | "unavailable";
     latencyMs?: number;
   }> {
     const res = await this.scorePair(evidence, claim);
     return {
       entailed: res.entailed,
-      score: res.score,
+      score: res.score ?? 0,
+      available: res.available,
+      skipped: res.skipped,
+      status: res.status,
+      ...(res.skippedReason ? { skippedReason: res.skippedReason } : {}),
       contradiction: res.contradiction,
       neutral: res.neutral,
       label: res.label,

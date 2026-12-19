@@ -1,12 +1,12 @@
 import { mkdir, stat, truncate, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { HELPER_MODELS, type HelperModelKey } from "../../src/core/helperModels.ts";
-import { HUB_MODEL_PINS } from "../../src/core/hubModelPins.ts";
+import { HELPER_HUB_PINS } from "../../src/core/hubModelPins.ts";
 
 /** The only addresses a download of this model may ask for: its pinned files, at its pinned commit. */
 export function pinnedHelperUrls(key: HelperModelKey): string[] {
   const spec = HELPER_MODELS[key];
-  const pin = HUB_MODEL_PINS[spec.repo];
+  const pin = HELPER_HUB_PINS[spec.repo];
   if (!pin) throw new Error(`${spec.repo} is not pinned`);
   return (spec.files ?? []).map(
     (file) => `https://huggingface.co/${spec.repo}/resolve/${pin.revision}/${file}`,
@@ -22,7 +22,7 @@ export function pinnedHelperUrls(key: HelperModelKey): string[] {
  */
 export async function putHelperModelOnDisk(key: HelperModelKey, hubDir: string): Promise<string[]> {
   const spec = HELPER_MODELS[key];
-  const pin = HUB_MODEL_PINS[spec.repo];
+  const pin = HELPER_HUB_PINS[spec.repo];
   if (!pin) throw new Error(`${spec.repo} is not pinned`);
   const paths: string[] = [];
   for (const file of spec.files ?? []) {

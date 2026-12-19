@@ -331,6 +331,19 @@ jobs:
           mkdir -p hands/linux-hands-native/bin
           cp hands/linux-hands-native/target/release/linux-hands hands/linux-hands-native/bin/linux-hands
       - run: npm ci
+      - name: Build & test native Rust astra-reflex engine (${{ matrix.arch }})
+        run: |
+          export RUSTFLAGS="--remap-path-prefix=${PWD}=/astra-src --remap-path-prefix=${HOME}=/astra-home"
+          cargo test --locked --manifest-path hands/astra-reflex/Cargo.toml
+          cargo build --release --locked --manifest-path hands/astra-reflex/Cargo.toml
+          ./hands/astra-reflex/target/release/astra-reflex health
+          if grep -a -F "${HOME}" hands/astra-reflex/target/release/astra-reflex >/dev/null; then
+            echo "Home directory path leaked in astra-reflex binary!" >&2
+            exit 1
+          fi
+          mkdir -p hands/astra-reflex/bin
+          cp hands/astra-reflex/target/release/astra-reflex hands/astra-reflex/bin/astra-reflex
+          chmod 755 hands/astra-reflex/bin/astra-reflex
       # Before `npm run check`: tests/noUnreferencedModules.test.ts asserts `out/main` exists on Linux CI.
       - run: npm run build
       - run: npm run check
@@ -383,6 +396,15 @@ jobs:
           name: win-hands-native-win-arm64
           path: hands/win-hands-native/bin/Release/net9.0/win-arm64/publish
       - run: npm ci
+      - name: Build & test native Rust astra-reflex engine (Windows x64)
+        shell: pwsh
+        run: |
+          $env:RUSTFLAGS = "--remap-path-prefix=$($PWD.Path)=/astra-src --remap-path-prefix=$($env:USERPROFILE)=/astra-home"
+          cargo test --locked --manifest-path hands/astra-reflex/Cargo.toml
+          cargo build --release --locked --manifest-path hands/astra-reflex/Cargo.toml
+          ./hands/astra-reflex/target/release/astra-reflex.exe health
+          New-Item -ItemType Directory -Force -Path hands/astra-reflex/bin | Out-Null
+          Copy-Item -Force hands/astra-reflex/target/release/astra-reflex.exe hands/astra-reflex/bin/astra-reflex.exe
       - run: npm run typecheck
       - run: npm run lint
       - run: npm run check:model-sizes
@@ -478,7 +500,7 @@ jobs:
           CSC_IDENTITY_AUTO_DISCOVERY: "false"
         run: node scripts/package-release.ts --platform win --stage unpacked
 
-      - name: Verify packaged win-hands.exe exists inside Stage 1 unpacked resources
+      - name: Verify packaged win-hands.exe & astra-reflex.exe exist inside Stage 1 unpacked resources
         shell: pwsh
         run: |
           $packagedWinHands = "dist\win-unpacked\resources\hands\win-hands-native\bin\Release\net9.0\win-x64\publish\win-hands.exe"
@@ -486,6 +508,11 @@ jobs:
             throw "Packaged Stage 1 directory is missing required native helper: $packagedWinHands"
           }
           Write-Host "Packaged win-hands.exe confirmed: $packagedWinHands ($((Get-Item $packagedWinHands).Length) bytes)"
+          $packagedReflex = "dist\win-unpacked\resources\hands\astra-reflex\bin\astra-reflex.exe"
+          if (-not (Test-Path $packagedReflex)) {
+            throw "Packaged Stage 1 directory is missing required native reflex engine: $packagedReflex"
+          }
+          Write-Host "Packaged astra-reflex.exe confirmed: $packagedReflex ($((Get-Item $packagedReflex).Length) bytes)"
 
       - name: Sign Stage 1 Windows executables (before installer bundling)
         if: steps.signing_env.outputs.effective_mode != 'unsigned' && steps.signing_env.outputs.effective_mode != 'signpath'
@@ -509,6 +536,8 @@ jobs:
           $stage1Targets = @(
             "hands\win-hands-native\bin\Release\net9.0\win-x64\publish\win-hands.exe",
             "dist\win-unpacked\resources\hands\win-hands-native\bin\Release\net9.0\win-x64\publish\win-hands.exe",
+            "hands\astra-reflex\bin\astra-reflex.exe",
+            "dist\win-unpacked\resources\hands\astra-reflex\bin\astra-reflex.exe",
             "dist\win-unpacked\Astra Navi Desktop.exe"
           )
           & .\scripts\sign-windows.ps1 -Provider $env:EFFECTIVE_PROVIDER -ProfileMode $env:PROFILE_MODE -RequireAllTargets -Targets $stage1Targets
@@ -580,6 +609,8 @@ jobs:
           $allTargets = @(
             "hands\win-hands-native\bin\Release\net9.0\win-x64\publish\win-hands.exe",
             "dist\win-unpacked\resources\hands\win-hands-native\bin\Release\net9.0\win-x64\publish\win-hands.exe",
+            "hands\astra-reflex\bin\astra-reflex.exe",
+            "dist\win-unpacked\resources\hands\astra-reflex\bin\astra-reflex.exe",
             "dist\win-unpacked\Astra Navi Desktop.exe",
             "dist\Astra Navi Desktop Setup*.exe",
             "dist\Astra Navi Desktop*.exe"
@@ -648,6 +679,32 @@ jobs:
           fi
 
       - run: npm ci
+      - name: Build native Rust astra-reflex engine (${{ matrix.arch }})
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          rust_target="aarch64-apple-darwin"
+          if [[ "${TARGET_ARCH}" == "x64" ]]; then
+            rust_target="x86_64-apple-darwin"
+          fi
+          rustup target add "${rust_target}"
+          export RUSTFLAGS="--remap-path-prefix=${PWD}=/astra-src --remap-path-prefix=${HOME}=/astra-home"
+          if [[ "${TARGET_ARCH}" == "arm64" ]]; then
+            cargo test --locked --manifest-path hands/astra-reflex/Cargo.toml
+          fi
+          cargo build --release --locked --target "${rust_target}" --manifest-path hands/astra-reflex/Cargo.toml
+          mkdir -p hands/astra-reflex/bin
+          cp "hands/astra-reflex/target/${rust_target}/release/astra-reflex" hands/astra-reflex/bin/astra-reflex
+          chmod 755 hands/astra-reflex/bin/astra-reflex
+          if grep -a -F "${HOME}" hands/astra-reflex/bin/astra-reflex >/dev/null; then
+            echo "Home directory path leaked in astra-reflex macOS binary!" >&2
+            exit 1
+          fi
+          if [[ "${TARGET_ARCH}" == "arm64" ]]; then
+            ./hands/astra-reflex/bin/astra-reflex health
+          fi
+
       - run: npm run typecheck
       - run: npm run lint
       - run: npm run check:model-sizes
@@ -749,17 +806,23 @@ jobs:
           codesign --force --options runtime --timestamp \
             --entitlements build/entitlements.mac.plist \
             --sign "${resolved_sign_identity}" \
-            hands/darwin-hands-native/bin/darwin-hands
+            hands/darwin-hands-native/bin/darwin-hands \
+            hands/astra-reflex/bin/astra-reflex
           codesign --verify --strict --verbose=2 hands/darwin-hands-native/bin/darwin-hands
+          codesign --verify --strict --verbose=2 hands/astra-reflex/bin/astra-reflex
 
           node scripts/package-release.ts --platform mac --arch "${TARGET_ARCH}" --checksums
 
-          # Deterministically verify deep signature of packaged .app + bundled darwin-hands, Gatekeeper, and stapled .dmg ticket.
+          # Deterministically verify deep signature of packaged .app + bundled darwin-hands & astra-reflex, Gatekeeper, and stapled .dmg ticket.
           app_bundle="$(find dist -maxdepth 2 -name 'Astra Navi Desktop.app' | head -n 1)"
           if [[ -n "${app_bundle}" ]]; then
             bundled_hands="${app_bundle}/Contents/Resources/hands/darwin-hands-native/bin/darwin-hands"
             if [[ -f "${bundled_hands}" ]]; then
               codesign --verify --strict --verbose=2 "${bundled_hands}"
+            fi
+            bundled_reflex="${app_bundle}/Contents/Resources/hands/astra-reflex/bin/astra-reflex"
+            if [[ -f "${bundled_reflex}" ]]; then
+              codesign --verify --strict --verbose=2 "${bundled_reflex}"
             fi
             codesign --verify --deep --strict --verbose=2 "${app_bundle}"
             spctl --assess --type execute --verbose=4 "${app_bundle}"

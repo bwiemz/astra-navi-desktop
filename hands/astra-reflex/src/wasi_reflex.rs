@@ -758,7 +758,16 @@ mod tests {
 
     #[test]
     fn live_wasmtime_51_tier_b_valid_tick_precompiled_warm() {
-        let host = WasiReflexHost::discover().expect("local wasmtime 51.0.1 installed");
+        let host = match WasiReflexHost::discover() {
+            Ok(h) => h,
+            Err(err) => {
+                if env::var("ASTRA_REQUIRE_WASMTIME").as_deref() == Ok("1") {
+                    panic!("local wasmtime 51.x required: {err}");
+                }
+                eprintln!("[wasi_reflex] skipping live wasmtime test (binary absent): {err}");
+                return;
+            }
+        };
         let health = probe_wasmtime_health();
         assert!(health.found);
         assert!(
@@ -801,7 +810,16 @@ mod tests {
 
     #[test]
     fn live_wasmtime_51_infinite_loop_traps_on_50000_fuel_under_0_5ms_exec() {
-        let host = WasiReflexHost::discover().expect("local wasmtime");
+        let host = match WasiReflexHost::discover() {
+            Ok(h) => h,
+            Err(err) => {
+                if env::var("ASTRA_REQUIRE_WASMTIME").as_deref() == Ok("1") {
+                    panic!("local wasmtime required: {err}");
+                }
+                eprintln!("[wasi_reflex] skipping live wasmtime fuel test (binary absent): {err}");
+                return;
+            }
+        };
         let dir = env::temp_dir().join(format!(
             "astra_reflex_fuel_test_{}_{}",
             std::process::id(),
@@ -859,7 +877,16 @@ mod tests {
 
     #[test]
     fn live_wasmtime_51_memory_grow_past_4mib_traps_cleanly() {
-        let host = WasiReflexHost::discover().expect("local wasmtime");
+        let host = match WasiReflexHost::discover() {
+            Ok(h) => h,
+            Err(err) => {
+                if env::var("ASTRA_REQUIRE_WASMTIME").as_deref() == Ok("1") {
+                    panic!("local wasmtime required: {err}");
+                }
+                eprintln!("[wasi_reflex] skipping live wasmtime OOM test (binary absent): {err}");
+                return;
+            }
+        };
         let dir = env::temp_dir().join(format!(
             "astra_reflex_oom_test_{}_{}",
             std::process::id(),
@@ -884,7 +911,7 @@ mod tests {
 
     #[test]
     fn live_wasmtime_51_wasi_fs_and_net_imports_fail_closed() {
-        let host = WasiReflexHost::discover().expect("local wasmtime");
+        let host_opt = WasiReflexHost::discover().ok();
         let dir = env::temp_dir().join(format!(
             "astra_reflex_sandbox_test_{}_{}",
             std::process::id(),
@@ -907,6 +934,13 @@ mod tests {
         ));
 
         // 2. Even executing directly in wasmtime 51.0.1 fails closed with unknown import.
+        let Some(host) = host_opt else {
+            let _ = std::fs::remove_dir_all(&dir);
+            if env::var("ASTRA_REQUIRE_WASMTIME").as_deref() == Ok("1") {
+                panic!("local wasmtime required for live sandbox test");
+            }
+            return;
+        };
         let net_path = dir.join("net.wasm");
         let fs_path = dir.join("fs.wasm");
         std::fs::write(&net_path, &net_bytes).expect("write net");

@@ -298,6 +298,7 @@ describe("Phase v7.5 Track 2 — Reflex Engine, SPDX Pinning, Action DSL, NightW
       expect(estopWhileLocked.status.estopActive).toBe(true);
       expect(estopWhileLocked.status.telemetry.s0CadenceHz).toBe(0);
 
+      await ctrl.dispose();
       await gov.dispose();
     } finally {
       await rm(dir, { recursive: true, force: true });
@@ -400,6 +401,7 @@ describe("Phase v7.5 Track 2 — Reflex Engine, SPDX Pinning, Action DSL, NightW
       }
       const rt = await readShmemRegionFile(shmPath);
       expect((rt.controlPlane.safetyFlags() & ShmemSafetyFlags.ANTICHEAT_HID_LOCKED) !== 0).toBe(true);
+      await ctrl.dispose();
       await gov.dispose();
     } finally {
       await rm(dir, { recursive: true, force: true });
@@ -531,6 +533,7 @@ describe("Phase v7.5 Track 2 — Reflex Engine, SPDX Pinning, Action DSL, NightW
         }
       }
 
+      await ctrl.dispose();
       await gov.dispose();
     } finally {
       await rm(dir, { recursive: true, force: true });

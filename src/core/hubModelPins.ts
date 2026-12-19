@@ -1610,6 +1610,40 @@ export const NLI_DEBERTA_V3_XSMALL_PIN = {
 } as const;
 
 /**
+ * Combined pin registry for every downloadable helper model in `HELPER_MODELS`, preserving
+ * `HUB_MODEL_PINS` at the 6 core transformers.js repos while pinning `nli-deberta-v3-xsmall-ONNX`
+ * with exact commit revision + SHA-256 digests for Settings *Helper Models* downloads.
+ */
+export const HELPER_HUB_PINS: Readonly<Record<string, HubPinnedRepo>> = {
+  ...HUB_MODEL_PINS,
+  [NLI_DEBERTA_V3_XSMALL_PIN.hfRepo]: {
+    revision: NLI_DEBERTA_V3_XSMALL_PIN.hfRevision,
+    files: {
+      [NLI_DEBERTA_V3_XSMALL_PIN.config.filePath]: {
+        size: NLI_DEBERTA_V3_XSMALL_PIN.config.size,
+        sha256: NLI_DEBERTA_V3_XSMALL_PIN.config.sha256,
+      },
+      [NLI_DEBERTA_V3_XSMALL_PIN.tokenizer.filePath]: {
+        size: NLI_DEBERTA_V3_XSMALL_PIN.tokenizer.size,
+        sha256: NLI_DEBERTA_V3_XSMALL_PIN.tokenizer.sha256,
+      },
+      [NLI_DEBERTA_V3_XSMALL_PIN.tokenizerConfig.filePath]: {
+        size: NLI_DEBERTA_V3_XSMALL_PIN.tokenizerConfig.size,
+        sha256: NLI_DEBERTA_V3_XSMALL_PIN.tokenizerConfig.sha256,
+      },
+      [NLI_DEBERTA_V3_XSMALL_PIN.specialTokensMap.filePath]: {
+        size: NLI_DEBERTA_V3_XSMALL_PIN.specialTokensMap.size,
+        sha256: NLI_DEBERTA_V3_XSMALL_PIN.specialTokensMap.sha256,
+      },
+      [NLI_DEBERTA_V3_XSMALL_PIN.onnx.filePath]: {
+        size: NLI_DEBERTA_V3_XSMALL_PIN.onnx.size,
+        sha256: NLI_DEBERTA_V3_XSMALL_PIN.onnx.sha256,
+      },
+    },
+  },
+};
+
+/**
  * Explicit opt-in ONNX pins for Pipecat `smart-turn-v3` (`int8` verified upstream in Phase v7.0)
  * and Moonshine v2 incremental streaming checkpoints (still unverified placeholders -> fail closed).
  *

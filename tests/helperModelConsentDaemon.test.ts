@@ -376,6 +376,7 @@ describe("the user's yes to a helper model, from the daemon and the CLI", () => 
       ["vad", "not-downloaded", 2, false],
       ["kokoro", "not-downloaded", 92, false],
       ["qwenTts", "not-downloaded", 2500, false],
+      ["nliSpanVerifier", "not-downloaded", 99, false],
     ]);
     expect(models.find((model) => model.key === "florence2")?.detail).toBe(
       "Florence-2 is not on this computer and has not been allowed to download, so she reads " +
@@ -406,6 +407,7 @@ describe("the user's yes to a helper model, from the daemon and the CLI", () => 
       vad: true,
       kokoro: false,
       qwenTts: false,
+      nliSpanVerifier: false,
     });
     // The recorder refuses the download; that is said where status is shown.
     await vi.waitFor(
@@ -465,7 +467,7 @@ describe("the user's yes to a helper model, from the daemon and the CLI", () => 
     expect(status.out).toContain(
       "helperModels: recall=not-downloaded florence2=not-downloaded moonshine=on-disk " +
         "whisper=not-downloaded vad=not-downloaded kokoro=not-downloaded " +
-        "qwenTts=not-downloaded (details: astra models helpers)",
+        "qwenTts=not-downloaded nliSpanVerifier=not-downloaded (details: astra models helpers)",
     );
     expect(fetched).toEqual([]);
 
@@ -596,6 +598,7 @@ describe("nothing is sent while no helper model has been allowed", () => {
       vad: false,
       kokoro: false,
       qwenTts: false,
+      nliSpanVerifier: false,
     });
     // And one that had never been asked about any.
     expect(Object.values(ConfigSchema.parse({}).helperModels)).toEqual(
