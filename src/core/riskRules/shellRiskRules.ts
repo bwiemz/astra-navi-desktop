@@ -13,7 +13,14 @@ import { leadsToAnotherMachineSync, realpathOnce } from "../pathIdentity.ts";
 import type { PolicyContext } from "../permissions.ts";
 import { hasShellExpansion } from "../shellSnapshotTargets.ts";
 import { scanShell, type ShellWord } from "../shellWords.ts";
-import { canonical, expandHome, isBroadPath, isPrivatePath } from "./pathRiskRules.ts";
+import {
+  canonical,
+  expandHome,
+  expandWindowsEnvPathPrefix,
+  isBroadPath,
+  isHiddenHomePath,
+  isPrivatePath,
+} from "./pathRiskRules.ts";
 import {
   decodeAnsiCQuoting,
   isWindowsNetworkPath,
@@ -1360,8 +1367,20 @@ export async function classifyCommand(
     return canonical(isAbsolute(expanded) ? expanded : resolve(context.workspace, expanded));
   };
 
+  const expandShellHome = (raw: string): string => {
+    const stripped = decodeFileUriInput(raw.replace(/^["']|["']$/g, ""));
+    return expandHome(expandWindowsEnvPathPrefix(stripped), home);
+  };
+  const isHiddenTarget = async (raw: string, resolved: string | null): Promise<boolean> => {
+    if (resolved !== null && (await isHiddenHomePath(resolved, context))) return true;
+    const expanded = expandShellHome(raw);
+    if (GLOB_CHARACTERS.test(expanded)) return false;
+    return isAbsolute(expanded) && (await isHiddenHomePath(expanded, context));
+  };
+
   let otherAccount = false;
   let deviceFile = false;
+  let hiddenHomeHit = false;
   const workspace = await canonical(context.workspace);
 
   for (const text of variants) {
@@ -1369,6 +1388,7 @@ export async function classifyCommand(
       if (isPrivatePath(expandHome(word, home), context)) return "sensitive";
       const path = await target(word);
       if (path !== null && isPrivatePath(path, context)) return "sensitive";
+      if (!hiddenHomeHit && (await isHiddenTarget(word, path))) hiddenHomeHit = true;
       // "~name" is another account's home folder; the shell works out where that is.
       if (/^~[^/]/.test(word)) otherAccount = true;
     }
@@ -1381,7 +1401,7 @@ export async function classifyCommand(
       candidates.push(dequotedSeg.slice(firstSpace + 1).trim());
     }
     const rootMatches = dequotedSeg.matchAll(
-      /(?:^|\s)((?:[A-Za-z]:(?:[\\/]|[^\s:/])|\\\\|~[\\/]|\/|%(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)%|\$(?:\{env:(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)\}|env:(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)\b))[^\n;|&<>]*)/gi,
+      /(?:^|\s)((?:[A-Za-z]:(?:[\\/]|[^\s:/])|\\\\|~[\\/]|\/|\$(?:HOME|\{HOME\})(?=[\\/]|$)|%(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)%|\$(?:\{env:(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)\}|env:(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)\b))[^\n;|&<>]*)/gi,
     );
     for (const m of rootMatches) {
       if (m[1]) candidates.push(m[1].trim());
@@ -1391,6 +1411,7 @@ export async function classifyCommand(
       if (isPrivatePath(expandHome(cand, home), context)) return "sensitive";
       const path = await target(cand);
       if (path !== null && isPrivatePath(path, context)) return "sensitive";
+      if (!hiddenHomeHit && (await isHiddenTarget(cand, path))) hiddenHomeHit = true;
     }
   }
   for (const tokenList of unwrappedTokenLists) {
@@ -1399,6 +1420,7 @@ export async function classifyCommand(
       if (isPrivatePath(expandHome(tok.value, home), context)) return "sensitive";
       const path = await target(tok.value);
       if (path !== null && isPrivatePath(path, context)) return "sensitive";
+      if (!hiddenHomeHit && (await isHiddenTarget(tok.value, path))) hiddenHomeHit = true;
       if (/^~[^/]/.test(tok.value)) otherAccount = true;
     }
     if (tokenList.length > 1) {
@@ -1409,6 +1431,9 @@ export async function classifyCommand(
         .trim();
       if (joinedTail && isPrivatePath(expandHome(joinedTail, home), context)) {
         return "sensitive";
+      }
+      if (joinedTail && !hiddenHomeHit && (await isHiddenTarget(joinedTail, null))) {
+        hiddenHomeHit = true;
       }
     }
   }
@@ -1467,6 +1492,9 @@ export async function classifyCommand(
       const path = await target(tok.value);
       if (path !== null && isBroadPath(path, home)) return "broad";
     }
+  }
+  if (hiddenHomeHit) {
+    return "sensitive";
   }
   if (await isDangerousCommand(command, home, target)) {
     return "dangerous";
