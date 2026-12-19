@@ -88,6 +88,10 @@ function defaultHitTest(layout: DesktopLayout, x: number, y: number) {
 
 interface E2eHarnessOptions {
   initialWindows?: WindowDetail[];
+  /** Pass `false` to omit `actionTransactionRunner` from `HandsServices` (default `true`). */
+  attachTransactionRunner?: boolean;
+  /** Pass `false` to omit `adapter` from `HandsServices` (exercises clipboard paste `type` path). */
+  attachAdapter?: boolean;
   regroundOnWindowMove?: boolean;
   resolver?: boolean;
   antiCheatGuard?: AntiCheatBoundaryGuard;
@@ -274,11 +278,11 @@ function createHarness(options: E2eHarnessOptions = {}) {
 
   const tools = createHandsTools(host, {
     hands,
-    adapter,
+    ...(options.attachAdapter === false ? {} : { adapter }),
     sight,
     scriptDir: SCRIPTS,
     ownApps: OWN,
-    actionTransactionRunner: runner,
+    ...(options.attachTransactionRunner === false ? {} : { actionTransactionRunner: runner }),
     isHandsOff: () => world.handsOff,
     ...(options.antiCheatGuard ? { antiCheatGuard: options.antiCheatGuard } : {}),
     ...(options.regroundOnWindowMove ? { regroundOnWindowMove: true } : {}),
@@ -1279,5 +1283,224 @@ describe("Wave A Track 1 (CLM-185): Fresh Desktop Geometry & Accurate Action Rec
     expect(scrollBlocked).toMatch(/^Nothing was scrolled:/);
     expect(scrollBlocked).toContain("window movement");
     expect(scrollMoveH.world.scrollCalls).toHaveLength(0);
+  });
+
+  it("8. closes #1155 verifier regressions: CoActHybridRouter sensitive modals & maximized focus-steals, plus operate(type/key) post-act modal pause without external runner", async () => {
+    const router = new CoActHybridRouter();
+    const saveA11y = {
+      window: "Draft.md",
+      controls: [{ n: 1, kind: "button", name: "Save", rect: { x: 120, y: 120, width: 60, height: 24 } }],
+      more: 0,
+      text: [],
+    };
+
+    // 8a. CoActHybridRouter blocks UAC, Polkit, password managers, CJK & NFKC/ZWSP modals pre-act (0 executions)
+    const sensitiveLiveWindows = [
+      { id: "m1", pid: 101, app: "consent.exe", title: "User Account Control", x: 100, y: 100, width: 800, height: 600 },
+      { id: "m2", pid: 102, app: "polkit-kde-authentication-agent-1", title: "Authentication Required", x: 100, y: 100, width: 800, height: 600 },
+      { id: "m3", pid: 103, app: "keepassxc", title: "Vault.kdbx — KeePassXC", x: 100, y: 100, width: 800, height: 600 },
+      { id: "m4", pid: 104, app: "1Password", title: "Unlock 1Password", x: 100, y: 100, width: 800, height: 600 },
+      { id: "m5", pid: 105, app: "polkit-agent", title: "管理者パスワード", x: 100, y: 100, width: 800, height: 600 },
+      { id: "m6", pid: 106, app: "dialog", title: "Ａｕｔｈｅｎｔｉｃａｔｉｏｎ\u200b Required", x: 100, y: 100, width: 800, height: 600 },
+    ];
+    let preBlockedRuns = 0;
+    for (const modalWin of sensitiveLiveWindows) {
+      const res = await router.routeAndExecute({
+        intent: "Click toolbar Save button",
+        targetDescription: "Save",
+        action: "click",
+        a11yList: saveA11y,
+        window: { x: 100, y: 100, width: 800, height: 600 },
+        getLiveWindow: async () => modalWin,
+        executeA11y: async () => {
+          preBlockedRuns += 1;
+          return "clicked";
+        },
+      });
+      expect(res.ok, modalWin.title).toBe(false);
+      expect(res.actionExecuted, modalWin.title).toBe(false);
+      expect(res.outsideTextTainted, modalWin.title).toBe(true);
+    }
+    expect(preBlockedRuns).toBe(0);
+
+    // Also blocks visual_grounding tier in CoActHybridRouter when getLiveWindow returns UAC/Polkit
+    let vgCalls = 0;
+    const vgRouter = new CoActHybridRouter({
+      visualGrounder: {
+        groundElement: async () => {
+          vgCalls += 1;
+          return { grounded: true, coordinate: { x: 200, y: 200, normX: 0.1, normY: 0.2, confidence: 0.9, coordinateSpace: "normalized-1000" }, reason: "ok" };
+        },
+      } as unknown as NonNullable<ConstructorParameters<typeof CoActHybridRouter>[0]>["visualGrounder"],
+    });
+    const vgModal = await vgRouter.routeAndExecute({
+      intent: "Click custom canvas node",
+      action: "click",
+      requiresVisualCanvas: true,
+      safety: { windowApp: "Blender", windowTitle: "Scene.blend" },
+      window: { x: 100, y: 100, width: 800, height: 600 },
+      visualFallback: {
+        imagePng: Buffer.from([0]),
+        imageSize: { width: 800, height: 600 },
+        targetDescription: "canvas node",
+      },
+      getLiveWindow: async () => ({
+        id: "w-uac",
+        pid: 101,
+        app: "consent.exe",
+        title: "User Account Control",
+        x: 100,
+        y: 100,
+        width: 800,
+        height: 600,
+      }),
+    });
+    expect(vgModal.ok).toBe(false);
+    expect(vgModal.actionExecuted).toBe(false);
+    expect(vgModal.outsideTextTainted).toBe(true);
+    expect(vgCalls).toBe(0);
+
+    // Also blocks post-act UAC modal in CoActHybridRouter with actionExecuted=true & outsideTextTainted=true
+    let postActRuns = 0;
+    const postUac = await router.routeAndExecute({
+      intent: "Click toolbar Save button",
+      targetDescription: "Save",
+      action: "click",
+      safety: { windowApp: "TestEditor", windowTitle: "Draft.md" },
+      a11yList: saveA11y,
+      window: { x: 100, y: 100, width: 800, height: 600 },
+      getLiveWindow: async () => ({
+        id: "w-ed",
+        pid: 4242,
+        app: "TestEditor",
+        title: "Draft.md",
+        x: 100,
+        y: 100,
+        width: 800,
+        height: 600,
+      }),
+      executeA11y: async () => {
+        postActRuns += 1;
+        return "clicked";
+      },
+      getLivePostActionWindow: async () => ({
+        id: "w-uac",
+        pid: 101,
+        app: "consent.exe",
+        title: "User Account Control",
+        x: 400,
+        y: 250,
+        width: 500,
+        height: 300,
+      }),
+    });
+    expect(postUac.ok).toBe(false);
+    expect(postUac.actionExecuted).toBe(true);
+    expect(postUac.outsideTextTainted).toBe(true);
+    expect(postUac.focusChangedAfterAction).toBe(true);
+    expect(postUac.error).toContain("Action already executed");
+    expect(postActRuns).toBe(1);
+
+    // 8b. CoActHybridRouter blocks same-size/maximized focus steal (boundsDeltaPx === 0) AND when request.window is omitted
+    let stealRuns = 0;
+    const maximizedSteal = await router.routeAndExecute({
+      intent: "Click toolbar Save button",
+      targetDescription: "Save",
+      action: "click",
+      safety: { windowApp: "TestEditor", windowTitle: "Draft.md" },
+      a11yList: saveA11y,
+      window: { x: 0, y: 0, width: 1920, height: 1080 },
+      getLiveWindow: async () => ({
+        id: "win-terminal",
+        pid: 8888,
+        app: "Konsole",
+        title: "root@workstation",
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+      }),
+      executeA11y: async () => {
+        stealRuns += 1;
+        return "clicked";
+      },
+    });
+    expect(maximizedSteal.ok).toBe(false);
+    expect(maximizedSteal.actionExecuted).toBe(false);
+    expect(maximizedSteal.staleGeometryBlocked).toBe(true);
+
+    const omittedWindowSteal = await router.routeAndExecute({
+      intent: "Click toolbar Save button",
+      targetDescription: "Save",
+      action: "click",
+      supportsSemanticPress: true,
+      safety: { windowApp: "TestEditor", windowId: "w-ed", windowPid: 4242 },
+      a11yList: saveA11y,
+      getLiveWindow: async () => ({
+        id: "win-terminal",
+        pid: 8888,
+        app: "Konsole",
+        title: "root@workstation",
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+      }),
+      executeA11y: async () => {
+        stealRuns += 1;
+        return "clicked";
+      },
+    });
+    expect(omittedWindowSteal.ok).toBe(false);
+    expect(omittedWindowSteal.actionExecuted).toBe(false);
+    expect(omittedWindowSteal.staleGeometryBlocked).toBe(true);
+    expect(stealRuns).toBe(0);
+
+    // 8c. operate(key) & operate(type) WITH services.actionTransactionRunner OMITTED still pause
+    //     fail-closed and call host.noteOutsideText() when UAC appears post-action!
+    const uacModal = makeWindow({
+      id: "{uac-post}",
+      app: "consent.exe",
+      title: "User Account Control",
+      pid: 707,
+      active: true,
+      dialog: true,
+      order: 30,
+      x: 420,
+      y: 260,
+      width: 500,
+      height: 300,
+    });
+
+    const keyNoRunner = createHarness({
+      attachTransactionRunner: false,
+      onKeys: () => {
+        keyNoRunner.world.layout = {
+          ...keyNoRunner.world.layout,
+          windows: [{ ...BASE_KATE, active: false }, uacModal, { ...HERS }],
+        };
+      },
+    });
+    const keyOut = await keyNoRunner.operate({ action: "key", window: "kate", keys: "enter" });
+    expect(keyOut).not.toContain("Nothing was pressed");
+    expect(keyOut).toContain("Pressed enter in org.kde.kate");
+    expect(keyOut).toContain("paused fail-closed");
+    expect(keyNoRunner.world.tainted).toBeGreaterThan(0);
+    expect(keyNoRunner.world.keyCalls).toHaveLength(1);
+
+    const typeNoRunner = createHarness({ attachTransactionRunner: false });
+    const origType = typeNoRunner.adapter.inputInjector.type as ReturnType<typeof vi.fn>;
+    origType.mockImplementationOnce(async () => {
+      typeNoRunner.world.layout = {
+        ...typeNoRunner.world.layout,
+        windows: [{ ...BASE_KATE, active: false }, uacModal, { ...HERS }],
+      };
+    });
+    const typeOut = await typeNoRunner.operate({ action: "type", window: "kate", text: "hello" });
+    expect(typeOut).not.toContain("Nothing was typed");
+    expect(typeOut).toContain("Typed 5 characters into org.kde.kate");
+    expect(typeOut).toContain("paused fail-closed");
+    expect(typeNoRunner.world.tainted).toBeGreaterThan(0);
+    expect(origType).toHaveBeenCalledTimes(1);
   });
 });

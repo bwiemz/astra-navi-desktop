@@ -6,7 +6,7 @@ import {
 import type { WindowDetail } from "./desktop.ts";
 import type { ControlList } from "./hands.ts";
 import { withoutSecrets } from "./learner.ts";
-import { isBankingWindowTitle, isPrivateWindowTitle } from "./privacyDefaults.ts";
+import { detectSensitiveModalWindow, isBankingWindowTitle, isPrivateWindowTitle } from "./privacyDefaults.ts";
 import {
   buildAccessibilityTreeContext,
   type HybridVisualGrounder,
@@ -96,6 +96,8 @@ export interface CoActSafetyContext {
   handsOff?: boolean;
   locked?: boolean;
   antiCheatLocked?: boolean;
+  windowId?: string;
+  windowPid?: number;
   windowTitle?: string;
   windowApp?: string;
 }
@@ -112,7 +114,12 @@ export interface CoActRoutingRequest {
   /** Tier 2: OS accessibility snapshot + Wayland context. */
   a11yList?: ControlList | null;
   wayland?: boolean;
-  window?: Pick<WindowDetail, "x" | "y" | "width" | "height" | "clientX" | "clientY"> | null;
+  window?: (Pick<WindowDetail, "x" | "y" | "width" | "height" | "clientX" | "clientY"> & {
+    id?: string;
+    pid?: number;
+    app?: string;
+    title?: string;
+  }) | null;
   scaleFactor?: number;
   /** True when the OS accessibility backend can invoke a semantic press by control ID without pixel coordinates. */
   supportsSemanticPress?: boolean;
@@ -143,11 +150,18 @@ function checkCoActSafety(safety?: CoActSafetyContext): string | null {
     return "Refused GUI/OS action: protected anti-cheat game boundary is active.";
   }
   const title = safety.windowTitle?.trim() ?? "";
+  const app = safety.windowApp?.trim() ?? "";
   if (title && isPrivateWindowTitle(title)) {
     return `Refused GUI/OS action on private window "${title.slice(0, 80)}".`;
   }
   if (title && isBankingWindowTitle(title)) {
     return `Refused GUI/OS action on banking/financial window "${title.slice(0, 80)}".`;
+  }
+  if (title || app) {
+    const modal = detectSensitiveModalWindow({ app, title });
+    if (modal.detected) {
+      return `Refused GUI/OS action: ${modal.reason}`;
+    }
   }
   return null;
 }
@@ -1096,6 +1110,42 @@ export class CoActHybridRouter {
           actionExecuted: false,
           outsideTextTainted: true,
           error: liveSafety,
+        };
+      }
+      // Verify live window identity (app / id / pid) so same-size or maximized focus steals
+      // (and calls where `request.window` is omitted) can never slip past bounds checks.
+      const expectedId = request.safety?.windowId ?? request.window?.id;
+      const expectedPid = request.safety?.windowPid ?? request.window?.pid;
+      const expectedApp = (request.safety?.windowApp ?? request.window?.app ?? "").trim();
+      const expectedTitle = (request.safety?.windowTitle ?? request.window?.title ?? "").trim();
+      const liveApp = (preLiveWindow.app ?? "").trim();
+      const liveTitle = (preLiveWindow.title ?? "").trim();
+      const idMismatch = Boolean(expectedId && (!preLiveWindow.id || preLiveWindow.id !== expectedId));
+      const pidMismatch =
+        typeof expectedPid === "number" &&
+        expectedPid > 0 &&
+        (typeof preLiveWindow.pid !== "number" ||
+          preLiveWindow.pid <= 0 ||
+          preLiveWindow.pid !== expectedPid);
+      const appMismatch =
+        expectedApp.length > 0 &&
+        (liveApp.length === 0 || liveApp.toLowerCase() !== expectedApp.toLowerCase());
+      const titleMismatch =
+        expectedApp.length === 0 &&
+        expectedId === undefined &&
+        expectedPid === undefined &&
+        expectedTitle.length > 0 &&
+        (liveTitle.length === 0 || liveTitle !== expectedTitle);
+      if (idMismatch || pidMismatch || appMismatch || titleMismatch) {
+        return {
+          ok: false,
+          selection,
+          ...(bbon ? { bbon } : {}),
+          executedTier: null,
+          actionExecuted: false,
+          staleGeometryBlocked: true,
+          outsideTextTainted: selection.outsideTextTainted,
+          error: `Blocked GUI action pre-act: TOCTOU focus steal detected (expected "${expectedApp || expectedId || expectedTitle}", live window is "${liveApp || "unknown"}"${liveTitle ? ` "${liveTitle.slice(0, 80)}"` : ""}).`,
         };
       }
       if (request.window) {

@@ -323,28 +323,6 @@ export function createHandsTools(
   /** After a presence wait: Stop was pressed meanwhile, so the step ends with nothing done. */
   const stopped = (): boolean => host.signal()?.aborted === true;
 
-  /** True while the window is still the one in front: checked right before keys are sent. */
-  const stillInFront = async (target: WindowDetail): Promise<boolean> => {
-    if (antiCheatGuard?.isVirtualHidLocked()) return false;
-    if (findProtectedGameTarget(target.app, target.title)) return false;
-    if (rehearsing()) return true;
-    const layout = await getLayout();
-    const active = layout.windows.find((window) => window.active) ?? null;
-    if (active && detectUnexpectedSensitiveModal(windowToBounds(active)).detected) {
-      host.noteOutsideText();
-      return false;
-    }
-    const safety = assertSafeDesktopDispatch({
-      handsOff: services.isHandsOff?.() ?? false,
-      action: "key",
-      targetWindow: target,
-      actualForeground: active,
-      ownApps,
-      antiCheatGuard,
-    });
-    return safety.allowed;
-  };
-
   /** Brings the window to the front and returns its fresh post-focus geometry & desktop layout. */
   const bringForwardFresh = async (
     target: WindowDetail,
@@ -807,6 +785,94 @@ export function createHandsTools(
       return `${params.formatExecutedLabel(result)}.${focusDesc}${NEXT}`;
     }
     return params.formatNormal(result);
+  };
+
+  /**
+   * Unified fresh-geometry + accurate-receipt wrapper for keyboard actions (`type` / `key`).
+   * ALWAYS runs through `txRunner` (even when `services.actionTransactionRunner` is omitted)
+   * so pre-act and post-act sensitive modals (UAC/Polkit/banking/CJK) always fail closed with
+   * `host.noteOutsideText()`, while preserving legacy focus-steal copy when no external runner
+   * is passed.
+   */
+  const executeGuardedKeyboardAction = async (params: {
+    actionKind: "type" | "key";
+    actionName: string;
+    target: WindowDetail;
+    nothingPrefix: string;
+    legacyFocusStealMessage: string;
+    executedLabel: string;
+    noRetryLabel: string;
+    run: () => Promise<void>;
+  }): Promise<string> => {
+    const tx = await txRunner.execute({
+      actionName: params.actionName,
+      tier: "a11y_tree",
+      targetWindow: windowToBounds(params.target),
+      expectedConditions: [
+        {
+          kind: "focusWindow",
+          expectedPid: params.target.pid,
+          expectedApp: params.target.app,
+          allowBenignFocusTransition: true,
+        },
+      ],
+      clicksPerExecution: 0,
+      antiCheatGuard,
+      handsOff: services.isHandsOff?.() ?? false,
+      boundsTolerancePx: Number.MAX_SAFE_INTEGER,
+      getLiveActiveWindow: async () => {
+        const freshLayout = await getLayout().catch(() => null);
+        const active = freshLayout?.windows.find((w) => w.active) ?? null;
+        return active ? windowToBounds(active) : null;
+      },
+      preActSafetyCheck: (live) => {
+        const safety = assertSafeDesktopDispatch({
+          handsOff: services.isHandsOff?.() ?? false,
+          action: params.actionKind,
+          targetWindow: params.target,
+          actualForeground: { id: live.id ?? "", app: live.app, title: live.title },
+          ownApps,
+          userAddress: host.userAddress?.(),
+          antiCheatGuard,
+        });
+        return safety.allowed
+          ? null
+          : { allowed: false, reason: safety.reason ?? "blocked by desktop safety." };
+      },
+      executeAction: async () => {
+        await params.run();
+      },
+      observePostAction: async () => ({
+        liveWindow: await readLivePostActWindow(params.target),
+      }),
+      onVisualTaint: () => {
+        host.noteOutsideText();
+      },
+    });
+    if (!tx.actionExecuted) {
+      if (
+        !services.actionTransactionRunner &&
+        tx.classification === "focus_stolen_or_moved" &&
+        tx.preActVerdict.perturbation === "focus_stolen_or_moved"
+      ) {
+        return params.legacyFocusStealMessage;
+      }
+      return `${params.nothingPrefix}: ${tx.summary}`;
+    }
+    if (tx.classification === "unexpected_modal") {
+      const modalWin = tx.postActionFocusWindow;
+      const modalDesc = modalWin
+        ? `"${modalWin.title}" (${modalWin.app})`
+        : "a sensitive dialog";
+      return `${params.executedLabel} (1 action executed), then paused fail-closed for review because a sensitive modal appeared (${modalDesc}): ${tx.summary} ${params.noRetryLabel}`;
+    }
+    if (tx.focusChangedAfterClick) {
+      const focusDesc = tx.postActionFocusWindow
+        ? ` Focus moved to "${tx.postActionFocusWindow.title}" (${tx.postActionFocusWindow.app}).`
+        : " Focus moved to another window.";
+      return `${params.executedLabel}.${focusDesc}${NEXT}`;
+    }
+    return `${params.executedLabel}.${NEXT}`;
   };
 
   /** Clicks on words she can see in the window (by Set-of-Mark number or OCR text match). */
@@ -1704,77 +1770,25 @@ export function createHandsTools(
                 await showAt("type", typeTarget);
                 if (stopped()) return TYPE_STOPPED;
                 await wait(120);
-                if (services.actionTransactionRunner && !rehearsing()) {
-                  const typeTx = await services.actionTransactionRunner.execute({
-                    actionName: `type:${text.length}`,
-                    tier: "a11y_tree",
-                    targetWindow: windowToBounds(typeTarget),
-                    expectedConditions: [
-                      {
-                        kind: "focusWindow",
-                        expectedPid: typeTarget.pid,
-                        expectedApp: typeTarget.app,
-                        allowBenignFocusTransition: true,
-                      },
-                    ],
-                    clicksPerExecution: 0,
-                    antiCheatGuard,
-                    handsOff: services.isHandsOff?.() ?? false,
-                    boundsTolerancePx: Number.MAX_SAFE_INTEGER,
-                    getLiveActiveWindow: async () => {
-                      const freshLayout = await getLayout().catch(() => null);
-                      const active = freshLayout?.windows.find((w) => w.active) ?? null;
-                      return active ? windowToBounds(active) : null;
-                    },
-                    preActSafetyCheck: (live) => {
-                      const safety = assertSafeDesktopDispatch({
-                        handsOff: services.isHandsOff?.() ?? false,
-                        action: "type",
-                        targetWindow: typeTarget,
-                        actualForeground: { id: live.id ?? "", app: live.app, title: live.title },
-                        ownApps,
-                        userAddress: host.userAddress?.(),
-                        antiCheatGuard,
-                      });
-                      return safety.allowed
-                        ? null
-                        : { allowed: false, reason: safety.reason ?? "blocked by desktop safety." };
-                    },
-                    executeAction: async () => {
-                      assertAntiCheatSafe("type", typeTarget, activeForeground);
-                      await adapter.inputInjector.type(text);
-                    },
-                    observePostAction: async () => ({
-                      liveWindow: await readLivePostActWindow(typeTarget),
-                    }),
-                    onVisualTaint: () => {
-                      host.noteOutsideText();
-                    },
-                  });
-                  if (!typeTx.actionExecuted) {
-                    return `Nothing was typed: ${typeTx.summary}`;
-                  }
-                  if (typeTx.classification === "unexpected_modal") {
-                    const modalWin = typeTx.postActionFocusWindow;
-                    const modalDesc = modalWin
-                      ? `"${modalWin.title}" (${modalWin.app})`
-                      : "a sensitive dialog";
-                    return `Typed ${text.length} characters into ${typeTarget.app} (1 action executed), then paused fail-closed for review because a sensitive modal appeared (${modalDesc}): ${typeTx.summary} Do not type again.`;
-                  }
-                  if (typeTx.focusChangedAfterClick) {
-                    const focusDesc = typeTx.postActionFocusWindow
-                      ? ` Focus moved to "${typeTx.postActionFocusWindow.title}" (${typeTx.postActionFocusWindow.app}).`
-                      : " Focus moved to another window.";
-                    return `Typed ${text.length} characters into ${typeTarget.app}.${focusDesc}${NEXT}`;
-                  }
-                  return `Typed ${text.length} characters into ${typeTarget.app}.${NEXT}`;
+                if (rehearsing()) {
+                  assertAntiCheatSafe("type", typeTarget, activeForeground);
+                  await adapter.inputInjector.type(text);
+                  return `Typed ${text.length} characters into ${typeTarget.app} (rehearsal: nothing was really typed).${NEXT}`;
                 }
-                if (!(await stillInFront(typeTarget))) {
-                  return "Nothing was typed: another window came to the front just then.";
-                }
-                assertAntiCheatSafe("type", typeTarget, activeForeground);
-                await adapter.inputInjector.type(text);
-                return `Typed ${text.length} characters into ${typeTarget.app}${rehearsing() ? " (rehearsal: nothing was really typed)" : ""}.${NEXT}`;
+                return executeGuardedKeyboardAction({
+                  actionKind: "type",
+                  actionName: `type:${text.length}`,
+                  target: typeTarget,
+                  nothingPrefix: "Nothing was typed",
+                  legacyFocusStealMessage:
+                    "Nothing was typed: another window came to the front just then.",
+                  executedLabel: `Typed ${text.length} characters into ${typeTarget.app}`,
+                  noRetryLabel: "Do not type again.",
+                  run: async () => {
+                    assertAntiCheatSafe("type", typeTarget, activeForeground);
+                    await adapter.inputInjector.type(text);
+                  },
+                });
               }
               // Typed by pasting, which carries any language's letters. What Captain had
               // copied is put back afterwards.
@@ -1790,67 +1804,29 @@ export function createHandsTools(
                   : writeClipboard(clipText);
               const before = await readClipboard().catch(() => null);
               await writePasteClip(text);
-              let pasted = false;
-              let pasteTx: ActionTransactionReceipt | null = null;
               try {
                 await wait(120);
-                // Another window may have come forward in the meantime (a notification,
-                // Captain's own click). The paste goes to the window that was approved or nowhere.
-                if (services.actionTransactionRunner && !rehearsing()) {
-                  pasteTx = await services.actionTransactionRunner.execute({
-                    actionName: `type:${text.length}`,
-                    tier: "a11y_tree",
-                    targetWindow: windowToBounds(typeTarget),
-                    expectedConditions: [
-                      {
-                        kind: "focusWindow",
-                        expectedPid: typeTarget.pid,
-                        expectedApp: typeTarget.app,
-                        allowBenignFocusTransition: true,
-                      },
-                    ],
-                    clicksPerExecution: 0,
-                    antiCheatGuard,
-                    handsOff: services.isHandsOff?.() ?? false,
-                    boundsTolerancePx: Number.MAX_SAFE_INTEGER,
-                    getLiveActiveWindow: async () => {
-                      const freshLayout = await getLayout().catch(() => null);
-                      const active = freshLayout?.windows.find((w) => w.active) ?? null;
-                      return active ? windowToBounds(active) : null;
-                    },
-                    preActSafetyCheck: (live) => {
-                      const safety = assertSafeDesktopDispatch({
-                        handsOff: services.isHandsOff?.() ?? false,
-                        action: "type",
-                        targetWindow: typeTarget,
-                        actualForeground: { id: live.id ?? "", app: live.app, title: live.title },
-                        ownApps,
-                        userAddress: host.userAddress?.(),
-                        antiCheatGuard,
-                      });
-                      return safety.allowed
-                        ? null
-                        : { allowed: false, reason: safety.reason ?? "blocked by desktop safety." };
-                    },
-                    executeAction: async () => {
-                      assertAntiCheatSafe("type", typeTarget, activeForeground);
-                      await injector.keys(["ctrl", "v"]);
-                      pasted = true;
-                      await wait(400);
-                    },
-                    observePostAction: async () => ({
-                      liveWindow: await readLivePostActWindow(typeTarget),
-                    }),
-                    onVisualTaint: () => {
-                      host.noteOutsideText();
-                    },
-                  });
-                } else if (await stillInFront(typeTarget)) {
+                if (rehearsing()) {
                   assertAntiCheatSafe("type", typeTarget, activeForeground);
                   await injector.keys(["ctrl", "v"]);
-                  pasted = true;
                   await wait(400);
+                  return `Typed ${text.length} characters into ${typeTarget.app} (rehearsal: nothing was really typed).${NEXT}`;
                 }
+                return await executeGuardedKeyboardAction({
+                  actionKind: "type",
+                  actionName: `type:${text.length}`,
+                  target: typeTarget,
+                  nothingPrefix: "Nothing was typed",
+                  legacyFocusStealMessage:
+                    "Nothing was typed: another window came to the front just then.",
+                  executedLabel: `Typed ${text.length} characters into ${typeTarget.app}`,
+                  noRetryLabel: "Do not type again.",
+                  run: async () => {
+                    assertAntiCheatSafe("type", typeTarget, activeForeground);
+                    await injector.keys(["ctrl", "v"]);
+                    await wait(400);
+                  },
+                });
               } finally {
                 // An empty reading can also mean a picture was copied, which cannot be put
                 // back this way; writing "" over it would only make sure it is lost.
@@ -1858,28 +1834,6 @@ export function createHandsTools(
                   await writePasteClip(before).catch(() => undefined);
                 }
               }
-              if (pasteTx) {
-                if (!pasteTx.actionExecuted) {
-                  return `Nothing was typed: ${pasteTx.summary}`;
-                }
-                if (pasteTx.classification === "unexpected_modal") {
-                  const modalWin = pasteTx.postActionFocusWindow;
-                  const modalDesc = modalWin
-                    ? `"${modalWin.title}" (${modalWin.app})`
-                    : "a sensitive dialog";
-                  return `Typed ${text.length} characters into ${typeTarget.app} (1 action executed), then paused fail-closed for review because a sensitive modal appeared (${modalDesc}): ${pasteTx.summary} Do not type again.`;
-                }
-                if (pasteTx.focusChangedAfterClick) {
-                  const focusDesc = pasteTx.postActionFocusWindow
-                    ? ` Focus moved to "${pasteTx.postActionFocusWindow.title}" (${pasteTx.postActionFocusWindow.app}).`
-                    : " Focus moved to another window.";
-                  return `Typed ${text.length} characters into ${typeTarget.app}.${focusDesc}${NEXT}`;
-                }
-              }
-              if (!pasted) {
-                return "Nothing was typed: another window came to the front just then.";
-              }
-              return `Typed ${text.length} characters into ${typeTarget.app}${rehearsing() ? " (rehearsal: nothing was really typed)" : ""}.${NEXT}`;
             }
             case "key": {
               const combo = parseKeys(step.keys ?? "");
@@ -1893,78 +1847,26 @@ export function createHandsTools(
               const times = Math.min(30, Math.max(1, step.amount ?? 1));
               await showAt("type", keyTarget);
               if (stopped()) return PRESS_STOPPED;
-              if (services.actionTransactionRunner && !rehearsing()) {
-                const keyTx = await services.actionTransactionRunner.execute({
-                  actionName: `key:${combo.join("+")}`,
-                  tier: "a11y_tree",
-                  targetWindow: windowToBounds(keyTarget),
-                  expectedConditions: [
-                    {
-                      kind: "focusWindow",
-                      expectedPid: keyTarget.pid,
-                      expectedApp: keyTarget.app,
-                      allowBenignFocusTransition: true,
-                    },
-                  ],
-                  clicksPerExecution: 0,
-                  antiCheatGuard,
-                  handsOff: services.isHandsOff?.() ?? false,
-                  boundsTolerancePx: Number.MAX_SAFE_INTEGER,
-                  getLiveActiveWindow: async () => {
-                    const freshLayout = await getLayout().catch(() => null);
-                    const active = freshLayout?.windows.find((w) => w.active) ?? null;
-                    return active ? windowToBounds(active) : null;
-                  },
-                  preActSafetyCheck: (live) => {
-                    const safety = assertSafeDesktopDispatch({
-                      handsOff: services.isHandsOff?.() ?? false,
-                      action: "key",
-                      targetWindow: keyTarget,
-                      actualForeground: { id: live.id ?? "", app: live.app, title: live.title },
-                      ownApps,
-                      userAddress: host.userAddress?.(),
-                      antiCheatGuard,
-                    });
-                    return safety.allowed
-                      ? null
-                      : { allowed: false, reason: safety.reason ?? "blocked by desktop safety." };
-                  },
-                  executeAction: async () => {
-                    assertAntiCheatSafe("key", keyTarget, activeForeground);
-                    await injector.keys(combo, times);
-                  },
-                  observePostAction: async () => ({
-                    liveWindow: await readLivePostActWindow(keyTarget),
-                  }),
-                  onVisualTaint: () => {
-                    host.noteOutsideText();
-                  },
-                });
-                if (!keyTx.actionExecuted) {
-                  return `Nothing was pressed: ${keyTx.summary}`;
-                }
-                const keyLabel = `Pressed ${combo.join("+")}${times > 1 ? ` ${times} times` : ""} in ${keyTarget.app}`;
-                if (keyTx.classification === "unexpected_modal") {
-                  const modalWin = keyTx.postActionFocusWindow;
-                  const modalDesc = modalWin
-                    ? `"${modalWin.title}" (${modalWin.app})`
-                    : "a sensitive dialog";
-                  return `${keyLabel} (1 action executed), then paused fail-closed for review because a sensitive modal appeared (${modalDesc}): ${keyTx.summary} Do not press again.`;
-                }
-                if (keyTx.focusChangedAfterClick) {
-                  const focusDesc = keyTx.postActionFocusWindow
-                    ? ` Focus moved to "${keyTx.postActionFocusWindow.title}" (${keyTx.postActionFocusWindow.app}).`
-                    : " Focus moved to another window.";
-                  return `${keyLabel}.${focusDesc}${NEXT}`;
-                }
-                return `${keyLabel}.${NEXT}`;
+              const keyLabel = `Pressed ${combo.join("+")}${times > 1 ? ` ${times} times` : ""} in ${keyTarget.app}`;
+              if (rehearsing()) {
+                assertAntiCheatSafe("key", keyTarget, activeForeground);
+                await injector.keys(combo, times);
+                return `${keyLabel} (rehearsal: nothing was really pressed).${NEXT}`;
               }
-              if (!(await stillInFront(keyTarget))) {
-                return "Nothing was pressed: another window came to the front just then.";
-              }
-              assertAntiCheatSafe("key", keyTarget, activeForeground);
-              await injector.keys(combo, times);
-              return `Pressed ${combo.join("+")}${times > 1 ? ` ${times} times` : ""} in ${keyTarget.app}${rehearsing() ? " (rehearsal: nothing was really pressed)" : ""}.${NEXT}`;
+              return executeGuardedKeyboardAction({
+                actionKind: "key",
+                actionName: `key:${combo.join("+")}`,
+                target: keyTarget,
+                nothingPrefix: "Nothing was pressed",
+                legacyFocusStealMessage:
+                  "Nothing was pressed: another window came to the front just then.",
+                executedLabel: keyLabel,
+                noRetryLabel: "Do not press again.",
+                run: async () => {
+                  assertAntiCheatSafe("key", keyTarget, activeForeground);
+                  await injector.keys(combo, times);
+                },
+              });
             }
             case "scroll": {
               const focused = await bringForwardFresh(target, layout);

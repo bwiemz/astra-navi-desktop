@@ -25,7 +25,7 @@ import {
   type TransactionalCowRollbackReceipt,
 } from "./dryRun.ts";
 import type { ControlList } from "./hands.ts";
-import { isBankingWindowTitle, isPrivateAppName, isPrivateWindowTitle } from "./privacyDefaults.ts";
+import { detectSensitiveModalWindow } from "./privacyDefaults.ts";
 import {
   evaluateSpatialConsensus,
   type GroundedCoordinate,
@@ -181,74 +181,15 @@ export function compileExpectedPostCondition(input: {
   };
 }
 
-const UNEXPECTED_MODAL_TITLE_RE =
-  /\b(?:user[\s-]+account[\s-]+control|uac|authentication[\s-]+required|polkit|pkexec|sudo[\s-]+password|authorize[\s-]+payment|confirm[\s-]+payment|wire[\s-]+transfer|checkout|credit[\s-]+card|enter[\s-]+password|keychain[\s-]+access|kwallet|unlock[\s-]+keyring|two[\s-]+factor|2fa[\s-]+verification|verify[\s-]+your[\s-]+identity|sign[\s-]+in[\s-]+to[\s-]+bank|banking|consent\.exe)\b/i;
-
-const UNEXPECTED_MODAL_CJK_RE =
-  /(?:管理者パスワード|パスワード|認証が必要|本人確認|二段階認証|支払い|決済|銀行|振込|送金|クレジットカード|管理员|密码|密碼|支付|付款|银行|銀行|转账|轉帳|身份验证|身份驗證|授权|授權|信用卡)/;
-
-const UNEXPECTED_MODAL_APP_RE =
-  /\b(?:polkit|pkexec|kdesu|gksu|pinentry|ssh-askpass|consent\.exe|uac|kwallet|gnome-keyring|keepass|1password|bitwarden|seahorse|credentialuibroker)\b/i;
-
-const INVISIBLE_OR_BIDI_RE = /[\u00AD\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g;
-
-function normalizeModalProbeText(raw: string | null | undefined): string {
-  return (raw ?? "").normalize("NFKC").replace(INVISIBLE_OR_BIDI_RE, "").trim();
-}
-
 /**
  * Detects unexpected high-risk modal/elevation/auth/payment/banking overlays fail-closed.
- * Normalizes NFKC fullwidth homoglyphs and strips zero-width / bidi characters first so
- * obfuscated spoofed prompts cannot slip past the modal guard, including hyphenated English
- * and JA/ZH CJK elevation/password/payment/banking dialogs.
+ * Delegates to the canonical NFKC + zero-width/BiDi-hardened detector in `privacyDefaults.ts`.
  */
 export function detectUnexpectedSensitiveModal(
   window: Pick<WindowBoundsSnapshot, "app" | "title" | "dialog"> | null | undefined,
   a11yAddedText: readonly string[] = [],
 ): { detected: boolean; reason: string } {
-  if (window) {
-    const title = normalizeModalProbeText(window.title);
-    const app = normalizeModalProbeText(window.app);
-    if (title && isBankingWindowTitle(title)) {
-      return {
-        detected: true,
-        reason: `Unexpected banking/financial window "${title.slice(0, 80)}" intercepted focus.`,
-      };
-    }
-    if (title && isPrivateWindowTitle(title)) {
-      return {
-        detected: true,
-        reason: `Unexpected private/incognito window "${title.slice(0, 80)}" intercepted focus.`,
-      };
-    }
-    if (app && isPrivateAppName(app)) {
-      return {
-        detected: true,
-        reason: `Unexpected password manager / private app "${app.slice(0, 80)}" intercepted focus.`,
-      };
-    }
-    if (
-      UNEXPECTED_MODAL_APP_RE.test(app) ||
-      UNEXPECTED_MODAL_TITLE_RE.test(title) ||
-      UNEXPECTED_MODAL_CJK_RE.test(title) ||
-      UNEXPECTED_MODAL_CJK_RE.test(app)
-    ) {
-      return {
-        detected: true,
-        reason: `Unexpected UAC/auth/payment modal detected (${app || "modal"}: "${title.slice(0, 80)}").`,
-      };
-    }
-  }
-  for (const rawLine of a11yAddedText) {
-    const line = normalizeModalProbeText(rawLine);
-    if (UNEXPECTED_MODAL_TITLE_RE.test(line) || UNEXPECTED_MODAL_CJK_RE.test(line)) {
-      return {
-        detected: true,
-        reason: `Unexpected UAC/auth/payment prompt appeared in UI text ("${line.slice(0, 80)}").`,
-      };
-    }
-  }
-  return { detected: false, reason: "" };
+  return detectSensitiveModalWindow(window, a11yAddedText);
 }
 
 /** Computes mean absolute normalized change ratio `[0..1]` between two equal-length ROI pixel/luma buffers. */
