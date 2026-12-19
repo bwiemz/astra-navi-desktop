@@ -834,6 +834,14 @@ export const SEALED_FILES: readonly (readonly [string, string])[] = [
     "household-member-vaults",
     "her cryptographically isolated per-member HKDF household memory partitions, room privacy rules, and tamper-evident wipe receipts",
   ],
+  [
+    "hardware-presence-auth",
+    "her WebAuthn L3 hardware authenticators, fail-closed hardware-lock policy, and presence audit log",
+  ],
+  [
+    "concierge-sdjwt-vault",
+    "her encrypted IETF RFC 9901 SD-JWT selective-disclosure credential vault and holder binding keys",
+  ],
   ["skill-evolution-ledger", "her local-only Ed25519-signed evolved skill generation ledger"],
   ["skill-evolution-signing-key", "her local-only Ed25519 key for signing evolved skill generations"],
   ["durable-execution", "her durable job queue and workflow execution checkpoints"],

@@ -15,7 +15,14 @@ import {
   isForbiddenConciergePiiKey,
 } from "./a2aPolicyEngine.ts";
 import type { PolicyContext } from "./permissions.ts";
+import type { HardwarePresenceAuthManager } from "./hardwarePresenceAuth.ts";
 import { isSensitivePath, safePercentDecode } from "./riskRules.ts";
+import {
+  SdJwtCredentialVault,
+  verifyRfc9901SdJwt,
+  type Rfc9901PresentationBuildResult,
+  type Rfc9901VerificationResult,
+} from "./sdJwtConcierge.ts";
 import { PRIVATE_KEY_HEADER_TEST_RE, withoutSecrets } from "./secrets.ts";
 
 /**
@@ -1351,6 +1358,10 @@ export interface ExternalConciergeOptions {
   policyEngine?: A2aPolicyEngine;
   policyContext?: PolicyContext | (() => PolicyContext);
   nonceRegistry?: SdJwtNonceRegistry;
+  /** Optional Phase v8.0 live RFC 9901 SD-JWT vault replacing the legacy ephemeral stub path. */
+  sdJwtVault?: SdJwtCredentialVault;
+  /** Optional Phase v8.0 WebAuthn L3 hardware presence manager gating hardware-bound kb+jwt signing. */
+  hardwarePresenceAuth?: HardwarePresenceAuthManager;
   now?: () => Date;
 }
 
@@ -1370,6 +1381,8 @@ export class ExternalConcierge {
   readonly nonceRegistry: SdJwtNonceRegistry;
   private readonly now: () => Date;
   private readonly pairwiseSeed: string;
+  private readonly hardwarePresenceAuth?: HardwarePresenceAuthManager;
+  private sdJwtVault: SdJwtCredentialVault | null;
 
   constructor(options: ExternalConciergeOptions = {}) {
     this.enabled = options.externalConciergeEnabled === true;
@@ -1381,6 +1394,19 @@ export class ExternalConcierge {
     this.nonceRegistry = options.nonceRegistry ?? new SdJwtNonceRegistry();
     this.now = options.now ?? (() => new Date());
     this.pairwiseSeed = randomBytes(32).toString("hex");
+    this.hardwarePresenceAuth = options.hardwarePresenceAuth;
+    this.sdJwtVault = options.sdJwtVault ?? null;
+  }
+
+  /** Returns the live RFC 9901 SD-JWT vault backed by `src/core/sdJwtConcierge.ts`. */
+  getSdJwtVault(): SdJwtCredentialVault {
+    if (!this.sdJwtVault) {
+      this.sdJwtVault = new SdJwtCredentialVault({
+        hardwareAuth: () => this.hardwarePresenceAuth ?? null,
+        now: this.now,
+      });
+    }
+    return this.sdJwtVault;
   }
 
   get externalConciergeEnabled(): boolean {
@@ -1589,6 +1615,77 @@ export class ExternalConcierge {
       expectedPurpose: input.expectedPurpose,
       requireKeyBinding: input.requireKeyBinding,
       nonceRegistry: this.nonceRegistry,
+      now: this.now,
+    });
+  }
+
+  /**
+   * Phase v8.0 live RFC 9901 SD-JWT selective disclosure presentation from the encrypted
+   * credential vault (`concierge-sdjwt-vault.enc`), gated by Captain opt-in, `A2aPolicyEngine`
+   * outbound policy screening, zero-leak wire audit, and optional WebAuthn L3 hardware presence.
+   */
+  async presentRfc9901VaultCredential(input: {
+    credentialId: string;
+    revealClaimNames: readonly string[];
+    audience: string;
+    nonce?: string;
+    hardwarePresenceReceiptId?: string;
+    policyContext?: PolicyContext;
+  }): Promise<
+    Rfc9901PresentationBuildResult & {
+      readonly issuerPublicKeyPem?: string;
+      readonly conciergeErrorCode?: ConciergeErrorCode;
+    }
+  > {
+    if (!this.enabled) {
+      return {
+        ok: false,
+        conciergeErrorCode: "EXTERNAL_CONCIERGE_DISABLED",
+        reason:
+          "EXTERNAL_CONCIERGE_DISABLED: External A2A/WebMCP concierge is opt-in only and disabled by default.",
+      };
+    }
+    const ctx =
+      input.policyContext ??
+      (typeof this.policyContext === "function" ? this.policyContext() : this.policyContext);
+    const screened = this.policyEngine.screenConciergePayload({
+      audience: input.audience.trim(),
+      purpose: "rfc9901_selective_disclosure",
+      payload: { revealedFieldCount: input.revealClaimNames.length },
+      policyContext: ctx,
+    });
+    if (!screened.allowed) {
+      return {
+        ok: false,
+        conciergeErrorCode: "EXTERNAL_CONCIERGE_POLICY_BLOCKED",
+        reason: screened.reason,
+      };
+    }
+    const nonce = input.nonce?.trim() || randomBytes(16).toString("base64url");
+    return this.getSdJwtVault().approveAndPresent({
+      credentialId: input.credentialId,
+      revealClaimNames: input.revealClaimNames,
+      audience: input.audience,
+      nonce,
+      hardwarePresenceReceiptId: input.hardwarePresenceReceiptId,
+    });
+  }
+
+  /** Verifies a live RFC 9901 SD-JWT (`dc+sd-jwt` / `vc+sd-jwt` + `kb+jwt`) with replay defense. */
+  verifyRfc9901Presentation(input: {
+    presentation: string;
+    issuerPublicKeyPem: string;
+    expectedAudience: string;
+    expectedNonce: string;
+    expectedIssuer?: string;
+    expectedVct?: string;
+    enforceReplayProtection?: boolean;
+  }): Rfc9901VerificationResult {
+    return verifyRfc9901SdJwt({
+      ...input,
+      ...(input.enforceReplayProtection !== false
+        ? { replayRegistry: this.getSdJwtVault().replayRegistry }
+        : {}),
       now: this.now,
     });
   }

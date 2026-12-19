@@ -14,6 +14,7 @@ import type { ToolCatalogSnapshotView } from "../../../shared/v70ToolCatalogIpc.
 import type { SubWorkerCowSnapshot } from "../../../shared/v72SubWorkerCowIpc.ts";
 import type { ComputerUseSnapshotView } from "../../../shared/v72ComputerUseIpc.ts";
 import type { VisionVpiSnapshotView } from "../../../shared/v73VisionVpiIpc.ts";
+import type { HardwareAuthSdJwtSnapshotView } from "../../../shared/v80HardwareAuthSdJwtIpc.ts";
 import { WORKBENCH_TABS, type WorkbenchBridge, type WorkbenchTab } from "../../../shared/workbench.ts";
 import { renderMemoryPanel } from "../mission-control/memory.ts";
 import { renderMissionsPanel } from "../mission-control/missions.ts";
@@ -22,6 +23,10 @@ import { renderWorkbenchAudioPanel } from "./audioCalibration.ts";
 import { createWorkbenchAvatarPanel } from "./avatarStudio.ts";
 import { renderWorkbenchBrowserToolsPanel } from "./browserTools.ts";
 import { renderWorkbenchComputerUsePanel } from "./computerUsePanel.ts";
+import {
+  renderWorkbenchCredentialDisclosurePanel,
+  type CredentialDisclosureUiState,
+} from "./credentialDisclosurePanel.ts";
 import { renderWorkbenchFleetDagPanel } from "./fleetDagPanel.ts";
 import { renderWorkbenchPolicyPanel } from "./policyComposer.ts";
 import {
@@ -71,6 +76,7 @@ const panelMap: Record<WorkbenchTab, HTMLElement> = {
   subworkers: requireEl<HTMLElement>("panel-subworkers"),
   "computer-use": requireEl<HTMLElement>("panel-computer-use"),
   "vision-vpi": requireEl<HTMLElement>("panel-vision-vpi"),
+  credentials: requireEl<HTMLElement>("panel-credentials"),
 };
 const navButtons = Array.from(document.querySelectorAll<HTMLButtonElement>(".wb-nav-btn"));
 
@@ -87,7 +93,17 @@ let lastToolCatalog: ToolCatalogSnapshotView | null = null;
 let lastSubWorkerCow: SubWorkerCowSnapshot | null = null;
 let lastComputerUse: ComputerUseSnapshotView | null = null;
 let lastVisionVpi: VisionVpiSnapshotView | null = null;
+let lastCredentials: HardwareAuthSdJwtSnapshotView | null = null;
 const xrayState = { selectedTurnId: null as string | null };
+const credentialDisclosureUiState: CredentialDisclosureUiState = {
+  selectedCredentialId: "",
+  selectedClaimsByCred: {},
+  audience: "https://concierge.example",
+  nonce: "",
+  issueHardwareBound: false,
+  lastPreview: null,
+  lastSelfTestSummary: null,
+};
 const subWorkerCowUiState: SubWorkerCowUiState = {
   scriptDraft: 'let hits = await vfs.search({ query: "Astra" }); return { matchCount: len(hits.matches) };',
 };
@@ -146,6 +162,9 @@ function selectTab(next: WorkbenchTab): void {
   }
   if (next === "vision-vpi" && !lastVisionVpi) {
     void refreshVisionVpiOnly();
+  }
+  if (next === "credentials" && !lastCredentials) {
+    void refreshCredentialsOnly();
   }
 }
 
@@ -264,6 +283,26 @@ async function refreshVisionVpiOnly(): Promise<void> {
         await refreshVisionVpiOnly();
       },
     });
+  } catch (error) {
+    setStatus(error instanceof Error ? error.message : String(error));
+  }
+}
+
+async function refreshCredentialsOnly(): Promise<void> {
+  try {
+    lastCredentials = await window.workbench.credentials.getSnapshot();
+    renderWorkbenchCredentialDisclosurePanel(
+      panelMap.credentials,
+      lastCredentials,
+      credentialDisclosureUiState,
+      {
+        credentials: window.workbench.credentials,
+        setStatus,
+        refresh: async () => {
+          await refreshCredentialsOnly();
+        },
+      },
+    );
   } catch (error) {
     setStatus(error instanceof Error ? error.message : String(error));
   }
@@ -549,6 +588,7 @@ async function refresh(): Promise<void> {
       subWorkerCowRes,
       computerUseRes,
       visionVpiRes,
+      credentialsRes,
     ] = await Promise.allSettled([
       window.workbench.missionControl.getSnapshot(),
       window.workbench.studioTools.getPolicyComposerSnapshot(),
@@ -562,6 +602,7 @@ async function refresh(): Promise<void> {
       window.workbench.subWorkerCow.getSnapshot(),
       window.workbench.computerUse.getSnapshot(),
       window.workbench.visionVpi.getSnapshot(),
+      window.workbench.credentials.getSnapshot(),
     ]);
     if (mcRes.status === "fulfilled") lastMc = mcRes.value as MissionControlM4Snapshot;
     if (policyRes.status === "fulfilled") lastPolicy = policyRes.value;
@@ -653,6 +694,21 @@ async function refresh(): Promise<void> {
         },
       });
     }
+    if (credentialsRes.status === "fulfilled") {
+      lastCredentials = credentialsRes.value;
+      renderWorkbenchCredentialDisclosurePanel(
+        panelMap.credentials,
+        lastCredentials,
+        credentialDisclosureUiState,
+        {
+          credentials: window.workbench.credentials,
+          setStatus,
+          refresh: async () => {
+            await refreshCredentialsOnly();
+          },
+        },
+      );
+    }
     renderAll();
     const firstErr = [
       mcRes,
@@ -667,6 +723,7 @@ async function refresh(): Promise<void> {
       subWorkerCowRes,
       computerUseRes,
       visionVpiRes,
+      credentialsRes,
     ].find((r): r is PromiseRejectedResult => r.status === "rejected");
     if (firstErr) {
       setStatus(
