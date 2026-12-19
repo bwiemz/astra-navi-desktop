@@ -2,6 +2,7 @@ import { readlink } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join, parse, posix, resolve, sep } from "node:path";
 import { isPrivateIpv4 } from "../netAddress.ts";
+import { CANONICAL_CREDENTIAL_PATH_PATTERNS } from "../privacyDefaults.ts";
 import { canonicalSync, decodeFileUriInput, safePercentDecode } from "../pathHelpers.ts";
 import {
   canonicalNameSync,
@@ -19,22 +20,23 @@ import { isWindowsNetworkPath } from "./shared.ts";
 
 /** Places that hold passwords, keys, tokens, messages or browser sessions. Touching them always asks. */
 const SENSITIVE_PATTERNS: readonly RegExp[] = [
+  ...CANONICAL_CREDENTIAL_PATH_PATTERNS,
   /(^|\/)\.ssh(\/|$)/,
   /(^|\/)\.gnupg(\/|$)/,
   /(^|\/)\.(aws|azure|kube)(\/|$)/,
   /(^|\/)\.docker\/config\.json$/,
   /(^|\/)\.claude(\/|$)/,
-  /(^|\/)\.config\/(anthropic|gh|gcloud|rclone|fish|discord|Signal|Element|Slack|telegram-desktop|1Password|Bitwarden|keepassxc)(\/|$)/i,
+  /(^|\/)\.config\/(anthropic|gh|glab-cli|gcloud|rclone|fish|discord|Signal|Element|Slack|telegram-desktop|1Password|Bitwarden|keepassxc)(\/|$)/i,
   /(^|\/)\.password-store(\/|$)/,
   /(^|\/)\.config\/(git\/credentials|sops|kwalletrc)(\/|$)/,
   /(^|\/)\.local\/share\/(keyrings|kwalletd|fish|TelegramDesktop)(\/|$)/,
   /(^|\/)\.(mozilla|librewolf|thunderbird|zen)(\/|$)/,
   /(^|\/)\.var\/app(\/|$)/,
   /(^|\/)\.config\/(google-chrome|chromium|BraveSoftware|vivaldi|microsoft-edge|opera)[^/]*(\/|$)/i,
-  /(^|\/)\.(netrc|git-credentials|pgpass|npmrc|pypirc)$/,
+  /(^|\/)\.(netrc|git-credentials|pgpass|npmrc|pypirc|my\.cnf|s3cfg)$/,
   // Token files written by CLIs at sign-in (Vault, Terraform, Cargo, RubyGems, hub).
   /(^|\/)\.(vault-token|terraformrc)$/,
-  /(^|\/)\.(terraform\.d\/credentials\.tfrc\.json|cargo\/credentials(\.toml)?|gem\/credentials|config\/hub)$/,
+  /(^|\/)\.(terraform\.d\/credentials\.tfrc\.json|cargo\/credentials[^/]*|gem\/credentials|config\/hub)$/,
   /(^|\/)\.(bash|zsh|python|node_repl|psql|mysql|sqlite)_history$/,
   /(^|\/)\.env(\.[\w.-]+)?$/,
   /(^|\/)id_(rsa|dsa|ecdsa|ed25519)(\.pub)?$/,
@@ -156,10 +158,9 @@ export function isSensitivePath(path: string): boolean {
   const decoded = decodeFileUriInput(pctDecoded);
   const check = (candidate: string): boolean => {
     const normalized = normalizeForSensitiveMatch(candidate);
-    const patterns = hasWindowsPathSyntax(candidate)
-      ? CASE_INSENSITIVE_SENSITIVE_PATTERNS
-      : SENSITIVE_PATTERNS;
-    return patterns.some((pattern) => pattern.test(normalized));
+    // Match credential/secret patterns case-insensitively across all OSes so case-insensitive
+    // filesystems (macOS APFS, Windows NTFS, SMB/exFAT/WSL mounts) cannot bypass via `.ENV` or `.SSH/ID_RSA`.
+    return CASE_INSENSITIVE_SENSITIVE_PATTERNS.some((pattern) => pattern.test(normalized));
   };
   if (check(path)) return true;
   if (pctDecoded !== path && check(pctDecoded)) return true;
@@ -261,7 +262,10 @@ export function globOverlapsStartupPersistence(
     if (staticPrefix && isStartupPersistencePath(staticPrefix)) return true;
   }
   const caseInsensitive =
-    process.platform === "win32" || hasWindowsPathSyntax(rawGlob) || hasWindowsPathSyntax(decoded);
+    process.platform === "win32" ||
+    process.platform === "darwin" ||
+    hasWindowsPathSyntax(rawGlob) ||
+    hasWindowsPathSyntax(decoded);
   const compiled = compileStartupCheckGlobRegex(expanded, caseInsensitive);
   if (!compiled) return false;
 
@@ -353,6 +357,7 @@ export function isBroadPath(path: string, home: string, host: PathHost = NODE_PA
     return true;
   return (
     [
+      `${homeDir}/.cache`,
       `${homeDir}/.config`,
       `${homeDir}/.local`,
       `${homeDir}/.local/share`,
@@ -362,6 +367,60 @@ export function isBroadPath(path: string, home: string, host: PathHost = NODE_PA
       posixNorm,
     )
   );
+}
+
+/**
+ * Structural default-deny guard for hidden dotfiles and dotdirectories directly under `$HOME`
+ * (`~/.*`, `~/.cache/*`, `~/.config/*`, `~/.local/*`, `~/.somefuturetool/secret.json`, etc.).
+ * Returns `true` for any canonical target under `$HOME` whose first relative segment starts
+ * with `.`, unless the target sits inside the active workspace (when workspace is a strict
+ * subdirectory of `$HOME`) or inside an explicitly allowlisted read directory (`allowedReadDirs`).
+ */
+export async function isHiddenHomePath(
+  target: string,
+  context: PolicyContext,
+): Promise<boolean> {
+  const homeRaw = context.home ?? homedir();
+  const expandedTarget = expandHome(expandWindowsEnvPathPrefix(target), homeRaw);
+  const absTarget =
+    isAbsolute(expandedTarget) || isWindowsNetworkPath(expandedTarget)
+      ? expandedTarget
+      : resolve(context.workspace, expandedTarget);
+  const homeCanon = await canonical(homeRaw);
+  const targetCanon = await canonical(absTarget);
+  const normHome = homeCanon.replace(/\\/g, "/").replace(/(?<!\/)\/+$/, "") || "/";
+  const normTarget = targetCanon.replace(/\\/g, "/").replace(/(?<!\/)\/+$/, "") || "/";
+  const caseInsensitive = process.platform === "win32" || process.platform === "darwin";
+  const cmpHome = caseInsensitive ? normHome.toLowerCase() : normHome;
+  const cmpTarget = caseInsensitive ? normTarget.toLowerCase() : normTarget;
+  if (cmpTarget === cmpHome) return false;
+  const prefix = cmpHome === "/" ? "/" : `${cmpHome}/`;
+  if (!cmpTarget.startsWith(prefix)) return false;
+  const rel = normTarget.slice(normHome === "/" ? 1 : normHome.length + 1);
+  const firstSegment = rel.split("/")[0] ?? "";
+  if (!firstSegment.startsWith(".") || firstSegment === "." || firstSegment === "..") {
+    return false;
+  }
+  const isInsideExplicitDir = async (dirRaw: string): Promise<boolean> => {
+    const dirCanon = await canonical(dirRaw);
+    const normDir = dirCanon.replace(/\\/g, "/").replace(/(?<!\/)\/+$/, "") || "/";
+    const cmpDir = caseInsensitive ? normDir.toLowerCase() : normDir;
+    // Never let a workspace/allowlist equal to `$HOME` (or above `$HOME`) disable dotfile protection.
+    if (cmpDir === cmpHome || cmpHome.startsWith(cmpDir === "/" ? "/" : `${cmpDir}/`)) {
+      return false;
+    }
+    const dirPrefix = cmpDir === "/" ? "/" : `${cmpDir}/`;
+    return cmpTarget === cmpDir || cmpTarget.startsWith(dirPrefix);
+  };
+  if (context.workspace && (await isInsideExplicitDir(context.workspace))) {
+    return false;
+  }
+  for (const allowed of context.allowedReadDirs ?? []) {
+    if (allowed.trim() && (await isInsideExplicitDir(allowed))) {
+      return false;
+    }
+  }
+  return true;
 }
 
 const DARWIN_ROOT_SYSTEM_SYMLINKS: Readonly<Record<string, string>> = {

@@ -286,9 +286,40 @@ function parseHexEscapeCode(
   return { code: Number.parseInt(slice, 16), next: start + digits };
 }
 
+function parseBracedUnicodeEscape(
+  pattern: string,
+  start: number,
+  label: string,
+): { code: number; hexStr: string; next: number } | null {
+  if (pattern[start] !== "{") return null;
+  const m = /^\{([0-9a-fA-F]+)\}/.exec(pattern.slice(start));
+  if (!m) return null;
+  const hexStr = m[1] ?? "";
+  const code = Number.parseInt(hexStr, 16);
+  if (!Number.isFinite(code) || code > 0x10ffff) {
+    throw new Error(
+      `Invalid regular expression in ${label}: out-of-range Unicode escape \\u{${hexStr}}.`,
+    );
+  }
+  return { code, hexStr, next: start + m[0].length };
+}
+
 function makeLiteralIntervals(code: number, flags: ParserFlags): CharInterval[] {
   const base: CharInterval[] = [[code, code]];
   return flags.caseInsensitive ? expandCaseInsensitive(base) : base;
+}
+
+function unicodeCodePointIntervals(code: number, flags: ParserFlags): CharInterval[] {
+  if (code <= 0xffff) {
+    return makeLiteralIntervals(code, flags);
+  }
+  const cp = code - 0x10000;
+  const hi = 0xd800 + (cp >> 10);
+  const lo = 0xdc00 + (cp & 0x3ff);
+  return normalizeIntervals([
+    [hi, hi],
+    [lo, lo],
+  ]);
 }
 
 function readEscape(
@@ -297,13 +328,18 @@ function readEscape(
   flags: ParserFlags,
   label: string,
 ):
-  | { kind: "charset"; intervals: CharInterval[]; next: number }
+  | { kind: "charset"; intervals: CharInterval[]; next: number; implicitRepeat?: RegexQuantifier }
   | { kind: "anchor"; char: "\\b" | "\\B"; next: number } {
   const ch = pattern[pos];
   if (ch === undefined) {
     throw new Error(`Invalid regular expression in ${label}: trailing backslash.`);
   }
-  if ((ch >= "1" && ch <= "9") || ch === "k") {
+  if (ch >= "0" && ch <= "9") {
+    throw new Error(
+      `Unsafe regular expression in ${label}: backreferences and legacy octal escapes are not allowed.`,
+    );
+  }
+  if (ch === "k") {
     throw new Error(`Unsafe regular expression in ${label}: backreferences are not allowed.`);
   }
   if (ch === "b" || ch === "B") {
@@ -323,8 +359,6 @@ function readEscape(
       return { kind: "charset", intervals: [[0x0c, 0x0c]], next: pos + 1 };
     case "v":
       return { kind: "charset", intervals: [[0x0b, 0x0b]], next: pos + 1 };
-    case "0":
-      return { kind: "charset", intervals: [[0x00, 0x00]], next: pos + 1 };
     case "x": {
       const hex = parseHexEscapeCode(pattern, pos + 1, 2);
       if (hex) {
@@ -333,24 +367,39 @@ function readEscape(
       return { kind: "charset", intervals: makeLiteralIntervals(0x78, flags), next: pos + 1 };
     }
     case "u": {
-      // compileSafeRegex compiles without /u or /v flags, so only \uHHHH is a Unicode escape;
-      // \u{...} is an IdentityEscape for 'u' followed by literal/quantifier '{...}'.
+      const braced = parseBracedUnicodeEscape(pattern, pos + 1, label);
+      if (braced) {
+        // Decode \u{H...} accurately AND union with Annex B non-/u literal 'u' so both
+        // (?:a|\u{61})+$ and (?:u|\u{61})+$ are caught as overlapping. When H... is pure
+        // decimal digits, Annex B non-/u also interprets \u{N} as a fixed repeat u{N}.
+        const intervals = unionIntervals(
+          unicodeCodePointIntervals(braced.code, flags),
+          makeLiteralIntervals(0x75, flags),
+        );
+        if (/^\d+$/.test(braced.hexStr)) {
+          const repeatCount = Number.parseInt(braced.hexStr, 10);
+          if (repeatCount > MAX_SAFE_REGEX_FIXED_REPEAT) {
+            throw new Error(
+              `Unsafe regular expression in ${label}: fixed repetition count {${repeatCount}} exceeds maximum of ${MAX_SAFE_REGEX_FIXED_REPEAT}.`,
+            );
+          }
+          return {
+            kind: "charset",
+            intervals,
+            next: braced.next,
+            implicitRepeat: { min: repeatCount, max: repeatCount },
+          };
+        }
+        return { kind: "charset", intervals, next: braced.next };
+      }
       const hex = parseHexEscapeCode(pattern, pos + 1, 4);
       if (hex) {
         return { kind: "charset", intervals: makeLiteralIntervals(hex.code, flags), next: hex.next };
       }
       return { kind: "charset", intervals: makeLiteralIntervals(0x75, flags), next: pos + 1 };
     }
-    case "c": {
-      // Annex B non-/u: \cX is a ControlEscape only when X is ASCII letter [A-Za-z].
-      // Otherwise \c matches literal '\\' + 'c', leaving pattern[pos + 1] unconsumed.
-      const ctrl = pattern[pos + 1];
-      if (ctrl !== undefined && /^[A-Za-z]$/.test(ctrl)) {
-        const code = ctrl.charCodeAt(0) % 32;
-        return { kind: "charset", intervals: [[code, code]], next: pos + 2 };
-      }
-      return { kind: "charset", intervals: [[0x5c, 0x5c], [0x63, 0x63]], next: pos + 1 };
-    }
+    case "c":
+      throw new Error(`Unsafe regular expression in ${label}: control escapes are not allowed.`);
     default:
       return {
         kind: "charset",
@@ -366,7 +415,15 @@ function readCharClassItem(
   label: string,
 ):
   | { kind: "single"; code: number; next: number }
-  | { kind: "set"; intervals: CharInterval[]; next: number } {
+  | {
+      kind: "set";
+      intervals: CharInterval[];
+      next: number;
+      /** Codes that can act as a range start (when appearing on the left of `-`). */
+      rangeEndCodes?: readonly number[];
+      /** Codes that can act as a range end (when appearing on the right of `-`). */
+      rangeStartCodes?: readonly number[];
+    } {
   const ch = pattern[pos];
   if (ch === undefined) {
     throw new Error(`Invalid regular expression in ${label}: unclosed character class.`);
@@ -377,6 +434,11 @@ function readCharClassItem(
   const esc = pattern[pos + 1];
   if (esc === undefined) {
     throw new Error(`Invalid regular expression in ${label}: trailing backslash in character class.`);
+  }
+  if (esc >= "0" && esc <= "9") {
+    throw new Error(
+      `Unsafe regular expression in ${label}: legacy octal escapes are not allowed in character classes.`,
+    );
   }
   if (esc === "d" || esc === "D" || esc === "w" || esc === "W" || esc === "s" || esc === "S") {
     return { kind: "set", intervals: shorthandIntervals(esc), next: pos + 2 };
@@ -394,25 +456,50 @@ function readCharClassItem(
       return { kind: "single", code: 0x0c, next: pos + 2 };
     case "v":
       return { kind: "single", code: 0x0b, next: pos + 2 };
-    case "0":
-      return { kind: "single", code: 0x00, next: pos + 2 };
     case "x": {
       const hex = parseHexEscapeCode(pattern, pos + 2, 2);
       if (hex) return { kind: "single", code: hex.code, next: hex.next };
       return { kind: "single", code: 0x78, next: pos + 2 };
     }
     case "u": {
+      const braced = parseBracedUnicodeEscape(pattern, pos + 2, label);
+      if (braced) {
+        // Decode \u{H...} accurately AND union with Annex B non-/u literal class chars
+        // ('u', '{', hex digits, '}') so BOTH (?:a|[\u{61}])+$ and (?:u|[\u{61}])+$
+        // are rejected fail-closed.
+        const annexBChars: CharInterval[] = [
+          [0x75, 0x75],
+          [0x7b, 0x7b],
+          [0x7d, 0x7d],
+        ];
+        for (let k = 0; k < braced.hexStr.length; k += 1) {
+          const c = braced.hexStr.charCodeAt(k);
+          annexBChars.push([c, c]);
+        }
+        const decoded = unicodeCodePointIntervals(braced.code, {
+          caseInsensitive: false,
+          dotAll: false,
+          multiline: false,
+        });
+        return {
+          kind: "set",
+          intervals: unionIntervals(decoded, annexBChars),
+          next: braced.next,
+          // In Annex B non-/u mode, \u{...} starts with literal 'u' (0x75) and ends with '}' (0x7d),
+          // so [a-\u{7a}] forms range a-u and [\u{61}-\u00ff] forms range }-\u00ff; include both
+          // Annex B and Unicode code-point endpoints so ranges on either side never miss overlap.
+          rangeStartCodes: braced.code <= 0xffff ? [0x75, braced.code] : [0x75],
+          rangeEndCodes: braced.code <= 0xffff ? [0x7d, braced.code] : [0x7d],
+        };
+      }
       const hex = parseHexEscapeCode(pattern, pos + 2, 4);
       if (hex) return { kind: "single", code: hex.code, next: hex.next };
       return { kind: "single", code: 0x75, next: pos + 2 };
     }
-    case "c": {
-      const ctrl = pattern[pos + 2];
-      if (ctrl !== undefined && /^[A-Za-z]$/.test(ctrl)) {
-        return { kind: "single", code: ctrl.charCodeAt(0) % 32, next: pos + 3 };
-      }
-      return { kind: "set", intervals: [[0x5c, 0x5c], [0x63, 0x63]], next: pos + 2 };
-    }
+    case "c":
+      throw new Error(
+        `Unsafe regular expression in ${label}: control escapes are not allowed in character classes.`,
+      );
     default:
       return { kind: "single", code: esc.charCodeAt(0), next: pos + 2 };
   }
@@ -443,19 +530,42 @@ function readCharClass(
       return { intervals, next: i + 1 };
     }
     const item = readCharClassItem(pattern, i, label);
+    const leftCodes =
+      item.kind === "single" ? [item.code] : item.rangeEndCodes;
     if (
-      item.kind === "single" &&
+      leftCodes &&
       pattern[item.next] === "-" &&
       item.next + 1 < pattern.length &&
       pattern[item.next + 1] !== "]"
     ) {
       const endItem = readCharClassItem(pattern, item.next + 1, label);
-      if (endItem.kind === "single") {
+      const rightCodes =
+        endItem.kind === "single" ? [endItem.code] : endItem.rangeStartCodes;
+      if (item.kind === "single" && endItem.kind === "single") {
         const lo = Math.min(item.code, endItem.code);
         const hi = Math.max(item.code, endItem.code);
         raw.push([lo, hi]);
       } else {
-        raw.push([item.code, item.code], [0x2d, 0x2d], ...endItem.intervals);
+        if (item.kind === "single") {
+          raw.push([item.code, item.code]);
+        } else {
+          raw.push(...item.intervals);
+        }
+        raw.push([0x2d, 0x2d]);
+        if (endItem.kind === "single") {
+          raw.push([endItem.code, endItem.code]);
+        } else {
+          raw.push(...endItem.intervals);
+        }
+        if (rightCodes) {
+          for (const lc of leftCodes) {
+            for (const rc of rightCodes) {
+              if (lc <= rc) {
+                raw.push([lc, rc]);
+              }
+            }
+          }
+        }
       }
       i = endItem.next;
     } else {
@@ -600,6 +710,27 @@ function parseGroupBranches(
       const esc = readEscape(pattern, pos + 1, flags, label);
       pos = esc.next;
       if (esc.kind === "charset") {
+        if (esc.implicitRepeat) {
+          state.quantifierCount += 1;
+          if (state.quantifierCount > MAX_SAFE_REGEX_QUANTIFIERS) {
+            throw new Error(
+              `Unsafe regular expression in ${label}: exceeds maximum of ${MAX_SAFE_REGEX_QUANTIFIERS} quantifiers.`,
+            );
+          }
+          atom = {
+            kind: "charset",
+            intervals: esc.intervals,
+            min: esc.implicitRepeat.min,
+            max: esc.implicitRepeat.max,
+          };
+          if (readQuantifier(pattern, pos, label)) {
+            throw new Error(
+              `Unsafe regular expression in ${label}: nested quantifiers are not allowed.`,
+            );
+          }
+          current.push(atom);
+          continue;
+        }
         atom = { kind: "charset", intervals: esc.intervals, min: 1, max: 1 };
       } else {
         atom = { kind: "anchor", char: esc.char, min: 1, max: 1 };
