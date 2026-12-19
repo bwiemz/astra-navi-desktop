@@ -348,6 +348,96 @@ export const COMPUTE_SENTINEL_NODES: readonly PanelNode[] = [
           "aria-label": "3-tier audio runtime catalog and license boundaries",
         },
       ],
+
+      // ── 4. v8.2 Execution Engine (Lumine 2 / Second Thought / RWKV-7 / gated block-diffusion) ──
+      [
+        "div",
+        { id: "execution-engine-root", class: "mcp-group", "data-panel": "execution-engine" },
+        [
+          [
+            "div",
+            { class: "mcp-head" },
+            [
+              ["strong", null, ["Execution Engine"]],
+              ["span", { id: "ee-active-badge", class: "mcp-badge mcp-badge-on", role: "status", "aria-live": "polite" }, ["Active: Speculative AR (default)"]],
+              ["span", { id: "ee-fallback-badge", class: "mcp-badge", role: "status", "aria-live": "polite" }, ["No fallback"]],
+            ],
+          ],
+          [
+            "p",
+            { class: "note" },
+            [
+              "Speculative AR stays the default. Lumine 2, RWKV-7 and block-diffusion are opt-in and only activate when the installed llama-server proves the capability; otherwise Astra falls back and shows why.",
+            ],
+          ],
+          [
+            "label",
+            { class: "row" },
+            [
+              ["span", { class: "what" }, ["Execution engine profile"]],
+              [
+                "select",
+                { id: "ee-profile-select", "aria-label": "Execution engine profile" },
+                [
+                  ["option", { value: "speculative-ar-default" }, ["Speculative AR (default)"]],
+                  ["option", { value: "lumine2-streaming" }, ["Lumine 2 streaming (opt-in)"]],
+                  ["option", { value: "rwkv7-o1-recurrent" }, ["RWKV-7 O(1)-VRAM recurrent (opt-in)"]],
+                  ["option", { value: "block-diffusion-optin" }, ["Block-diffusion (gated)"]],
+                ],
+              ],
+              ["span", { class: "why" }, ["A profile whose gate fails is saved as requested but never activated."]],
+            ],
+          ],
+          [
+            "div",
+            { class: "row" },
+            [
+              ["span", { class: "what" }, ["llama-server capabilities"]],
+              [
+                "div",
+                { class: "backup-actions" },
+                [
+                  ["button", { id: "ee-probe-btn", type: "button", class: "quiet" }, ["Probe llama-server"]],
+                  ["button", { id: "ee-apply-btn", type: "button" }, ["Apply Engine Profile"]],
+                ],
+              ],
+              ["span", { id: "ee-status-line", class: "why", role: "status", "aria-live": "polite" }, ["Not probed yet (zero subprocesses until you click Probe)."]],
+            ],
+          ],
+          ["ul", { id: "ee-caps-list", class: "machines", "aria-label": "Probed llama-server execution capabilities" }],
+          ["ul", { id: "ee-gates-list", class: "machines", "aria-label": "Execution engine graduation gates" }],
+          ["p", { id: "ee-lumine-line", class: "why", role: "status", "aria-live": "polite" }, ["Lumine 2: AOT warmup idle · 4K action shortlist ready."]],
+          [
+            "label",
+            { class: "row switch" },
+            [
+              ["input", { id: "ee-second-thought-toggle", type: "checkbox" }],
+              ["span", { class: "what" }, ["Second Thought idle-window speculation (opt-in)"]],
+              ["span", { class: "why" }, ["Read-only branches only; any write is refused. Aborted on mismatch, barge-in, vault-lock or Game Mode."]],
+            ],
+          ],
+          [
+            "div",
+            { class: "row" },
+            [
+              ["span", { class: "what" }, ["Second Thought isolation"]],
+              ["div", { class: "backup-actions" }, [["button", { id: "ee-second-thought-selftest-btn", type: "button", class: "quiet" }, ["Run Isolation Self-Test"]]]],
+              ["span", { id: "ee-second-thought-line", class: "why", role: "status", "aria-live": "polite" }, ["Second Thought off · 0 committed side effects."]],
+            ],
+          ],
+          [
+            "div",
+            { class: "row" },
+            [
+              ["span", { class: "what" }, ["RWKV-7 encrypted state snapshots"]],
+              ["div", { class: "backup-actions" }, [["button", { id: "ee-rwkv-clear-btn", type: "button", class: "quiet" }, ["Clear Snapshots"]]]],
+              ["span", { id: "ee-rwkv-line", class: "why", role: "status", "aria-live": "polite" }, ["0 snapshots · 0 plaintext bytes on disk."]],
+            ],
+          ],
+          ["ul", { id: "ee-rwkv-snapshots-list", class: "machines", "aria-label": "Encrypted RWKV-7 state snapshots" }],
+          ["ul", { id: "ee-audit-list", class: "machines", "aria-label": "Next-gen engine weight SPDX audit" }],
+        ],
+      ],
     ],
   ],
 ];

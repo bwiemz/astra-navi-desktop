@@ -172,7 +172,7 @@ import type {
   MemoryOsBridge,
 } from "../shared/v6MountedIpc.ts";
 import type { OnboardingShippingBridge } from "../shared/v61OnboardingShippingIpc.ts";
-import type { ComputeAudioBridge } from "../shared/v62ComputeAudioIpc.ts";
+import type { ComputeAudioBridge, ExecutionEngineBridge } from "../shared/v62ComputeAudioIpc.ts";
 import type { ContinuityReachyBridge } from "../shared/v63ContinuityReachyIpc.ts";
 import type { VrmXrContinuityBridge } from "../shared/v74VrmXrIpc.ts";
 import type { RealtimeReflexBridge } from "../shared/v75RealtimeReflexIpc.ts";
@@ -1183,6 +1183,24 @@ const bridge: SettingsBridge = {
       ipcRenderer.invoke("settings:compute-audio-select-tier", req) as ReturnType<
         ComputeAudioBridge["selectAudioTier"]
       >,
+    executionEngine: {
+      status: () =>
+        ipcRenderer.invoke("settings:execution-engine-status") as ReturnType<ExecutionEngineBridge["status"]>,
+      probe: () =>
+        ipcRenderer.invoke("settings:execution-engine-probe") as ReturnType<ExecutionEngineBridge["probe"]>,
+      select: (profile) =>
+        ipcRenderer.invoke("settings:execution-engine-select", { profile }) as ReturnType<
+          ExecutionEngineBridge["select"]
+        >,
+      setSecondThought: (req) =>
+        ipcRenderer.invoke("settings:execution-engine-second-thought", req ?? {}) as ReturnType<
+          ExecutionEngineBridge["setSecondThought"]
+        >,
+      clearRwkvSnapshots: () =>
+        ipcRenderer.invoke("settings:execution-engine-rwkv-clear") as ReturnType<
+          ExecutionEngineBridge["clearRwkvSnapshots"]
+        >,
+    },
   },
   smartHomeMatter: {
     status: () =>

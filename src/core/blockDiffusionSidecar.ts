@@ -1264,3 +1264,108 @@ export class BlockDiffusionSidecarController {
     };
   }
 }
+
+// ─── Phase v8.2 Track 1: mainline block-diffusion graduation contract ─────────
+
+/** Locked v8.2 graduation thresholds (roadmap v8 §2 Phase v8.2 Track 1 trigger (a)+(b)). */
+export const BLOCK_DIFFUSION_MAINLINE_GRADUATION = Object.freeze({
+  minDecodeSpeedupVsSpeculativeAr: 2.0,
+  requiredGbnfJsonValidity: 1.0,
+  maxEvalDeltaPts: 2.0,
+  minEvalRuns: 3,
+  minCasesPerRun: 248,
+});
+
+export interface BlockDiffusionMainlineEvidence {
+  /** `llama-server` itself (no fork, no Python) advertises block-diffusion decoding. */
+  readonly mainlineServerSupportsBlockDiffusion: boolean;
+  /** True only when no Python runtime / permanent fork is required to serve the model. */
+  readonly zeroPythonMainline: boolean;
+  /** Measured sustained decode tok/s ratio vs v7 speculative AR (`ngram-mod` / `draft-mtp`). */
+  readonly decodeSpeedupVsSpeculativeAr: number | null;
+  /** Fraction of GBNF-constrained JSON outputs that parsed & validated (`[0, 1]`). */
+  readonly gbnfJsonValidity: number | null;
+  /** Absolute eval score delta vs AR baseline in percentage points (per run). */
+  readonly evalDeltaPtsPerRun: readonly number[];
+  readonly casesPerRun: number;
+  /** SPDX audit of the candidate weights passed (`auditNextGenEngineWeightPins`). */
+  readonly weightsSpdxVerified: boolean;
+}
+
+export type BlockDiffusionGraduationCode =
+  | "GRADUATED"
+  | "NO_MAINLINE_SERVER_SUPPORT"
+  | "REQUIRES_PYTHON_OR_FORK"
+  | "WEIGHTS_SPDX_UNVERIFIED"
+  | "SPEEDUP_UNMEASURED"
+  | "SPEEDUP_BELOW_2X"
+  | "GBNF_VALIDITY_UNMEASURED"
+  | "GBNF_VALIDITY_BELOW_100"
+  | "INSUFFICIENT_EVAL_RUNS"
+  | "EVAL_DELTA_TOO_LARGE";
+
+export interface BlockDiffusionGraduationResult {
+  readonly graduated: boolean;
+  readonly code: BlockDiffusionGraduationCode;
+  readonly reason: string;
+  readonly failedChecks: readonly BlockDiffusionGraduationCode[];
+}
+
+/**
+ * Fail-closed v8.2 graduation contract: block-diffusion may promote over the v7 speculative-AR
+ * default ONLY when every check passes. Any missing measurement is a failure, never a pass.
+ */
+export function evaluateBlockDiffusionMainlineGraduation(
+  evidence: BlockDiffusionMainlineEvidence,
+): BlockDiffusionGraduationResult {
+  const g = BLOCK_DIFFUSION_MAINLINE_GRADUATION;
+  const failed: { code: BlockDiffusionGraduationCode; reason: string }[] = [];
+  if (!evidence.mainlineServerSupportsBlockDiffusion) {
+    failed.push({
+      code: "NO_MAINLINE_SERVER_SUPPORT",
+      reason: "Installed llama-server has no mainline block-diffusion decoding.",
+    });
+  }
+  if (!evidence.zeroPythonMainline) {
+    failed.push({ code: "REQUIRES_PYTHON_OR_FORK", reason: "Serving would require Python or a permanent fork." });
+  }
+  if (!evidence.weightsSpdxVerified) {
+    failed.push({ code: "WEIGHTS_SPDX_UNVERIFIED", reason: "Candidate weights did not pass the SPDX pin audit." });
+  }
+  const speed = evidence.decodeSpeedupVsSpeculativeAr;
+  if (speed === null || !Number.isFinite(speed)) {
+    failed.push({ code: "SPEEDUP_UNMEASURED", reason: "No measured decode speedup vs speculative AR." });
+  } else if (speed < g.minDecodeSpeedupVsSpeculativeAr) {
+    failed.push({ code: "SPEEDUP_BELOW_2X", reason: `Decode speedup ${speed.toFixed(2)}x < 2.0x.` });
+  }
+  const gbnf = evidence.gbnfJsonValidity;
+  if (gbnf === null || !Number.isFinite(gbnf)) {
+    failed.push({ code: "GBNF_VALIDITY_UNMEASURED", reason: "No measured GBNF JSON validity." });
+  } else if (gbnf < g.requiredGbnfJsonValidity) {
+    failed.push({ code: "GBNF_VALIDITY_BELOW_100", reason: `GBNF JSON validity ${(gbnf * 100).toFixed(1)}% < 100%.` });
+  }
+  const runs = evidence.evalDeltaPtsPerRun.filter((d) => Number.isFinite(d));
+  if (runs.length < g.minEvalRuns || evidence.casesPerRun < g.minCasesPerRun) {
+    failed.push({
+      code: "INSUFFICIENT_EVAL_RUNS",
+      reason: `Need N>=${g.minEvalRuns} runs of >=${g.minCasesPerRun} cases (got ${runs.length} x ${evidence.casesPerRun}).`,
+    });
+  } else if (runs.some((d) => Math.abs(d) >= g.maxEvalDeltaPts)) {
+    failed.push({ code: "EVAL_DELTA_TOO_LARGE", reason: `An eval run deviates >= ${g.maxEvalDeltaPts} pts from AR.` });
+  }
+  const first = failed[0];
+  if (!first) {
+    return {
+      graduated: true,
+      code: "GRADUATED",
+      reason: "Mainline zero-Python block-diffusion passed >=2.0x, 100% GBNF, and <2 pt eval delta.",
+      failedChecks: [],
+    };
+  }
+  return {
+    graduated: false,
+    code: first.code,
+    reason: `Block-diffusion stays gated behind speculative-AR fallback: ${failed.map((f) => f.reason).join(" ")}`,
+    failedChecks: failed.map((f) => f.code),
+  };
+}
