@@ -887,12 +887,17 @@ export class ProjectKnowledgeGraphStore {
         // Historical backfill / pre-future insertion: NEVER displace or supersede any strictly newer fact!
         const nextNewer = slotFacts.find((s) => s.validFromMs > newValidFromMs) ?? null;
         if (nextNewer) {
-          if (explicitValidToMs === null || nextNewer.validFromMs < explicitValidToMs) {
+          const nextNewerTruncatesCandidate =
+            explicitValidToMs === null || nextNewer.validFromMs < explicitValidToMs;
+          if (nextNewerTruncatesCandidate) {
             candidateValidTo = nextNewer.fact.validFrom;
-          }
-          if (nextNewer.validFromMs <= nowMs) {
-            candidateSupersededBy = nextNewer.fact.id;
-            candidateSupersededAt = ingestedAtParsed.iso;
+            if (nextNewer.validFromMs <= nowMs) {
+              candidateSupersededBy = nextNewer.fact.id;
+              candidateSupersededAt =
+                nextNewer.ingestedAtMs >= newIngestedAtMs
+                  ? nextNewer.fact.ingestedAt
+                  : ingestedAtParsed.iso;
+            }
           }
         }
 
@@ -905,7 +910,8 @@ export class ProjectKnowledgeGraphStore {
           s.fact.validTo = validFromParsed.iso;
           if (!isFutureFact) {
             s.fact.supersededBy = id;
-            s.fact.supersededAt = ingestedAtParsed.iso;
+            s.fact.supersededAt =
+              s.ingestedAtMs >= newIngestedAtMs ? s.fact.ingestedAt : ingestedAtParsed.iso;
             supersededIdSet.add(s.fact.id);
           }
         }
@@ -965,19 +971,22 @@ export class ProjectKnowledgeGraphStore {
       const attrNeedle = query.attribute ? normalizeKey(query.attribute) : "";
       const tokens = query.query ? tokenizeSearch(query.query) : [];
 
-      // When querying at a historical `asOfIngestedMs`, pre-index all facts known as of
-      // `asOfIngestedMs` by `(projectId, entity, attribute)` so we reconstruct exact interval
-      // bounds as known at that ingestion timestamp (including future-dated or backfilled slots).
+      // When querying at a historical `asOfIngestedMs`, pre-index all facts' ingestion timestamps
+      // and all facts known as of `asOfIngestedMs` by `(projectId, entity, attribute)` so we
+      // reconstruct exact interval bounds and supersession visibility as known at that timestamp.
+      let factIngestedMsById: Map<string, number> | null = null;
       let slotKnownAtIngest: Map<
         string,
         Array<{ readonly id: string; readonly index: number; readonly validFromMs: number; readonly ingestedMs: number }>
       > | null = null;
       if (asOfIngestedMs !== null) {
+        factIngestedMsById = new Map();
         slotKnownAtIngest = new Map();
         for (let idx = 0; idx < state.facts.length; idx += 1) {
           const f = state.facts[idx];
           if (!f) continue;
           const fIngestedMs = parseTimestampMs(f.ingestedAt) ?? 0;
+          factIngestedMsById.set(f.id, fIngestedMs);
           if (fIngestedMs > asOfIngestedMs) continue;
           const slotKey = `${f.projectId}\0${normalizeKey(f.entity)}\0${normalizeKey(f.attribute)}`;
           let bucket = slotKnownAtIngest.get(slotKey);
@@ -1012,11 +1021,19 @@ export class ProjectKnowledgeGraphStore {
           continue;
         }
 
-        // Determine whether supersession & interval bounding were known as of `asOfIngestedMs`.
+        // Determine whether supersession & interval bounding were known as of `asOfIngestedMs`
+        // (verifying BOTH `supersededAt <= asOfIngestedMs` AND the superseding fact's own
+        // `ingestedAt <= asOfIngestedMs` so future-ingested superseding facts never leak backward!).
+        const supersederIngestedMs =
+          asOfIngestedMs !== null && fact.supersededBy !== null
+            ? (factIngestedMsById?.get(fact.supersededBy) ?? null)
+            : null;
         const supersededKnown =
           fact.supersededBy !== null &&
           (asOfIngestedMs === null ||
-            (supersededAtMs !== null && supersededAtMs <= asOfIngestedMs));
+            (supersededAtMs !== null &&
+              supersededAtMs <= asOfIngestedMs &&
+              (supersederIngestedMs === null || supersederIngestedMs <= asOfIngestedMs)));
 
         let effectiveValidToMs: number | null;
         if (asOfIngestedMs === null) {

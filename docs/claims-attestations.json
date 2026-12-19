@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-19T01:44:43.064Z",
-  "attestedCommit": "83fc11b91a5e7eb998b22b0fa9ce3bc449260b7e",
+  "generatedAt": "2026-12-19T01:54:10.382Z",
+  "attestedCommit": "a63171b682372760e02d0b2a9d3c34f5e89b08c1",
   "tierCounts": {
     "A": 54,
     "B": 94,
@@ -3844,8 +3844,8 @@
       "claimId": "CLM-169",
       "tier": "A",
       "status": "verified",
-      "attestedCommit": "83fc11b91a5e7eb998b22b0fa9ce3bc449260b7e",
-      "attestedAt": "2026-12-19T01:44:43.064Z",
+      "attestedCommit": "a63171b682372760e02d0b2a9d3c34f5e89b08c1",
+      "attestedAt": "2026-12-19T01:54:10.382Z",
       "rowDigest": "5e8e706a201a079c52432ee4cd3ac20180244960edb9b732d7231e6fd1536f90",
       "citedFiles": {
         "evals/results/BENCHMARKS.md": "d4f8a98f09e6a6ebd84e642a679540416e64aa5a18b03a7a1ec0267cc28d5370",
@@ -3857,7 +3857,7 @@
         "src/core/lessonFading.ts": "6852d15a1e24ccd480d120886f3b6a67ec5eaa41cd9e4a0eab458d9184c369ff",
         "src/core/lessons.ts": "f5dd18bd432bf527cdaf371c647e23ebf5d5aed85e4f4ce3712b3b7cb41165a6",
         "src/core/profileBackup.ts": "b651486e4a9ab9e2399920bf0594a4debc34076f577740381e15f92070a331b2",
-        "src/core/projectKnowledgeGraph.ts": "5d3a5b965c647232640ebae63f7a88c0fa5ef4b9af67428ee79f702423a2b64c",
+        "src/core/projectKnowledgeGraph.ts": "f6a275a4f4b26d1e0aa534c8204eab4ca9733473fb81fb7aa747023577510b59",
         "src/core/repoAstGraph.ts": "d73ca73b7ba3218930e59e62ea3e15a32096780917e666e5f60974eaf07fcab9",
         "src/daemon/handlers/projectGraphHandlers.ts": "3ce30c56358c0e8d80de4d40d4c412e2e61cf80a4149640384a9ecd8f416e705",
         "src/daemon/handlers/syncConnectorsHandlers.ts": "89fa8dfafa0b31b6400b71681f96336833c938203cc31d121c3a8d19eb136c00",
@@ -3874,7 +3874,7 @@
         "tests/helpers/zpDataDir.ts": "66a848262c3aaffdb372c750af0ab15d0aa270806070374f515b429834b138ae",
         "tests/v64ProjectGraphAndCopilot.test.ts": "ebfed8a16067ca86659e5c3356f30806ec14ea51c142e2fefc33b9a014a8d52e"
       },
-      "attestationDigest": "4aaa2fdcd6e3f9cfb23c0c821b1e6af6d127e0ebb674c8b2cbda90e473c50da4"
+      "attestationDigest": "3c3eddbc210d78d93926e811ca1e44c47f0aba09872f99684077a18ea2a4ef83"
     },
     "CLM-170": {
       "claimId": "CLM-170",
@@ -4496,22 +4496,22 @@
       "claimId": "CLM-187",
       "tier": "A",
       "status": "verified",
-      "attestedCommit": "83fc11b91a5e7eb998b22b0fa9ce3bc449260b7e",
-      "attestedAt": "2026-12-19T01:44:43.064Z",
-      "rowDigest": "cd8f33771d1ddf2cd59febe02550f9534f583710b3dfc8843c20efcbd98f08b0",
+      "attestedCommit": "a63171b682372760e02d0b2a9d3c34f5e89b08c1",
+      "attestedAt": "2026-12-19T01:54:10.382Z",
+      "rowDigest": "2e050d27a4f8948d7fd52e3c4f876079c2b97383438a93ee624ea0198eaa9ca7",
       "citedFiles": {
         "src/core/deltaVisionEngine.ts": "b803ddf7876fe78e48258eabec114a60410d439e258ab621ff00146ac769cda1",
-        "src/core/projectKnowledgeGraph.ts": "5d3a5b965c647232640ebae63f7a88c0fa5ef4b9af67428ee79f702423a2b64c",
-        "src/core/visionCaptureLoop.ts": "e9667e5bf8e1439f4a65443ef1fe6a741c9552f865fcb152c2f340acda168ebe",
+        "src/core/projectKnowledgeGraph.ts": "f6a275a4f4b26d1e0aa534c8204eab4ca9733473fb81fb7aa747023577510b59",
+        "src/core/visionCaptureLoop.ts": "fa3913d603c207e4472ddaf99bce1ca188742d34137c378d89654fe133e4708b",
         "src/daemon/handlers/projectGraphHandlers.ts": "3ce30c56358c0e8d80de4d40d4c412e2e61cf80a4149640384a9ecd8f416e705",
         "src/daemon/handlers/visionVpiHandlers.ts": "06f5f98f3e461be2b669da4122c54cde55ec2c97722f553951f33ab6ee4b1f37",
         "src/daemon/runtime.ts": "bd1727b0dea0d00af12fec16a2a21e2849bc2535baefec98f149fe4e8c04d5e4",
         "tests/e2e/opaque/v73_deltavision_vpi.e2e.ts": "eea39470d5d55dd854eed995f7a538b5438da7b5b169e4b7a8dd79744028891c",
-        "tests/relP1VisionLifecycleAndProjectChronology.test.ts": "41532e758b62e9c9a2cec9033e911c67f390e5211802e9b4e8e86a47454ecb0a",
+        "tests/relP1VisionLifecycleAndProjectChronology.test.ts": "1e3b55d249ca86e0d324934c8954af5e461d57c16ad6945c71db5b006cafd3e3",
         "tests/v64ProjectGraphAndCopilot.test.ts": "ebfed8a16067ca86659e5c3356f30806ec14ea51c142e2fefc33b9a014a8d52e",
         "tests/v73DeltaVisionVpi.test.ts": "18786087ab79a6256c039031fd07ad9a430e7ef73871925e71221d19aa260761"
       },
-      "attestationDigest": "2ae5068191144bfa61a3797b3ae8877a504b6fce8bb78c015415f9ffeb8d1d74"
+      "attestationDigest": "62807d4336f5cac579b629e7cfd70c34982584afe1db336f461b6b5f8a26152f"
     }
   }
 }

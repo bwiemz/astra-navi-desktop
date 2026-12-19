@@ -297,7 +297,9 @@ export class VisionCaptureLoop {
   private timer: NodeJS.Timeout | null = null;
   private running = false;
   private disposed = false;
-  private inFlight = false;
+  private nextCaptureToken = 0;
+  private activeCaptureToken: number | null = null;
+  private activeCaptureEpoch: number | null = null;
   private generationEpoch = 0;
   private activeAbortController = new AbortController();
 
@@ -331,6 +333,10 @@ export class VisionCaptureLoop {
 
   private bumpEpoch(reason: string): number {
     this.generationEpoch += 1;
+    // Release any abandoned in-flight capture token from the superseded epoch so a slow/hanging
+    // old capture can neither deadlock the restarted epoch nor clobber a new capture's overlap lock.
+    this.activeCaptureToken = null;
+    this.activeCaptureEpoch = null;
     const prev = this.activeAbortController;
     this.activeAbortController = new AbortController();
     if (!prev.signal.aborted) {
@@ -404,7 +410,7 @@ export class VisionCaptureLoop {
     return {
       running: this.isRunning(),
       hasActiveTimer: this.timer !== null,
-      inFlight: this.inFlight,
+      inFlight: this.activeCaptureToken !== null && this.activeCaptureEpoch === this.generationEpoch,
       intervalMs: this.intervalMs,
       generationEpoch: this.generationEpoch,
       ticksAttempted: this.ticksAttempted,
@@ -430,7 +436,7 @@ export class VisionCaptureLoop {
     if (this.disposed) {
       return { captured: false, ingested: false, skippedReason: "disposed", tickResult: null };
     }
-    if (this.inFlight) {
+    if (this.activeCaptureToken !== null && this.activeCaptureEpoch === this.generationEpoch) {
       this.suppressedByOverlap += 1;
       return {
         captured: false,
@@ -481,7 +487,9 @@ export class VisionCaptureLoop {
       this.isGameModeActive() ||
       !this.engine.isAcceptingAmbientObservations();
 
-    this.inFlight = true;
+    const myToken = ++this.nextCaptureToken;
+    this.activeCaptureToken = myToken;
+    this.activeCaptureEpoch = capturedLoopEpoch;
     try {
       const readWin = this.readActiveWindowOverride ?? this.provider.readActiveWindow;
       const activeWin = readWin ? await readWin(signal) : null;
@@ -634,7 +642,10 @@ export class VisionCaptureLoop {
         tickResult: null,
       };
     } finally {
-      this.inFlight = false;
+      if (this.activeCaptureToken === myToken) {
+        this.activeCaptureToken = null;
+        this.activeCaptureEpoch = null;
+      }
     }
   }
 }

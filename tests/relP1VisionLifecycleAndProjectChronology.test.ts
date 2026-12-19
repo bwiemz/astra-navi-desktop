@@ -653,6 +653,111 @@ describe("Wave B Track 1 (CLM-187): Continuous Vision 5-Transition Lifecycle Saf
     expect(evaluateVisionCapturePrivacyGate({ app: "code", title: "app.ts" }, exclusion).allowed).toBe(true);
   });
 
+  it("4b. prevents stale-in-flight deadlock and lock clobber on VisionCaptureLoop stop-and-restart when an abandoned capture hangs", async () => {
+    const samplePng = await makeSolidPng(32, 32, { r: 60, g: 130, b: 190 });
+    const oldCaptureStarted = createSignalDeferred();
+    const releaseOldCapture = createSignalDeferred();
+    const newCaptureStarted = createSignalDeferred();
+    const releaseNewCapture = createSignalDeferred();
+
+    let callNum = 0;
+    const engine = new DeltaVisionEngine({
+      sidecar: () => ({
+        describeImage: async () => null,
+        describeFrameWindow: async (frames, opts) => ({
+          text: JSON.stringify({
+            scene_facts: [`Committed frame ${opts.windowTitle ?? "unknown"}`],
+            visible_errors: [],
+            raw_screen_text_untrusted: "ok",
+          }),
+          frameCount: frames.length,
+          edgePx: AMBIENT_KEYFRAME_EDGE_PX,
+          latencyMs: 10,
+          modelLabel: "Qwen3.5-2B",
+          endpoint: "http://127.0.0.1:18091",
+        }),
+        dispose: async () => undefined,
+      }),
+    });
+
+    const loop = new VisionCaptureLoop({
+      engine,
+      provider: {
+        captureFrame: async () => {
+          callNum += 1;
+          const myCall = callNum;
+          if (myCall === 1) {
+            oldCaptureStarted.resolve();
+            // Deliberately ignore AbortSignal and hang across stop() -> start()!
+            await releaseOldCapture.promise;
+            return {
+              imagePng: samplePng,
+              lumaGrid64x36: new Uint8Array(DELTA_GRID_LEN).fill(20),
+              app: "stale-app",
+              windowTitle: "ABANDONED_EPOCH_1",
+            };
+          }
+          newCaptureStarted.resolve();
+          await releaseNewCapture.promise;
+          return {
+            imagePng: samplePng,
+            lumaGrid64x36: new Uint8Array(DELTA_GRID_LEN).fill(210),
+            app: "code",
+            windowTitle: "RESTARTED_EPOCH_3",
+          };
+        },
+      },
+      isLocked: () => false,
+      isHandsOff: () => false,
+      isGameModeActive: () => false,
+    });
+
+    // (a) Start watching -> old capture hangs -> stop & restart -> new epoch MUST NOT deadlock!
+    engine.startWatching();
+    loop.start();
+    const abandonedCall = loop.captureOnce();
+    await oldCaptureStarted.promise;
+    expect(loop.stats().inFlight).toBe(true);
+
+    loop.stop("stop_watching");
+    await engine.stopWatching();
+    expect(loop.stats().inFlight).toBe(false);
+
+    engine.startWatching();
+    loop.start();
+
+    // New epoch capture starts immediately while abandoned epoch-1 capture is STILL hanging!
+    const restartedCall = loop.captureOnce();
+    await newCaptureStarted.promise;
+    expect(callNum).toBe(2);
+    expect(loop.stats().inFlight).toBe(true);
+
+    // (b) Abandoned old capture settles mid-new-capture -> MUST NOT clobber new capture's overlap lock!
+    releaseOldCapture.resolve();
+    const abandonedOut = await abandonedCall;
+    expect(abandonedOut.ingested).toBe(false);
+    expect(abandonedOut.skippedReason).toBe("lifecycle_epoch_discarded");
+    expect(loop.stats().inFlight).toBe(true);
+
+    // Concurrent capture in the new epoch MUST still be rejected as overlap_in_flight!
+    const concurrentInNewEpoch = await loop.captureOnce();
+    expect(concurrentInNewEpoch.captured).toBe(false);
+    expect(concurrentInNewEpoch.skippedReason).toBe("overlap_in_flight");
+
+    // Now let the new-epoch capture finish cleanly!
+    releaseNewCapture.resolve();
+    const restartedOut = await restartedCall;
+    expect(restartedOut.captured).toBe(true);
+    expect(restartedOut.ingested).toBe(true);
+    expect(restartedOut.tickResult?.vlmInvoked).toBe(true);
+    expect(engine.getRollingSummaries()).toEqual(["Committed frame RESTARTED_EPOCH_3"]);
+    expect(JSON.stringify(engine.getSnapshot())).not.toContain("ABANDONED_EPOCH_1");
+    expect(loop.stats().inFlight).toBe(false);
+
+    loop.dispose();
+    await engine.dispose();
+  });
+
   // ─── 3. Transactional Bi-Temporal Project Memory Chronology ────────────────
 
   it("5. keeps current active facts 100% intact in RAM and on disk when invalid updates or persistence errors fail", async () => {
@@ -1070,5 +1175,96 @@ describe("Wave B Track 1 (CLM-187): Continuous Vision 5-Transition Lifecycle Saf
     });
     expect(reopenedCorrected2026).toHaveLength(1);
     expect(reopenedCorrected2026[0]?.value).toBe("Ed25519-RotatingNonce-Corrected");
+  });
+
+  it("7. eliminates 2D bi-temporal backfill time-travel paradox and preserves natural expiry on non-overlapping historical backfills", async () => {
+    const root = await mkdtemp(join(tmpdir(), "astra-rel-p1-pkg-bitemporal-paradox-"));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const dataDir = join(root, "data");
+    await mkdir(dataDir, { recursive: true });
+    const enc = new EncryptedStore({ dataDir, key: randomBytes(32) });
+
+    const nowMs = Date.parse("2026-06-01T00:00:00.000Z");
+    const store = new ProjectKnowledgeGraphStore({
+      encryptedStore: enc,
+      nowMs: () => nowMs,
+    });
+
+    // (a) Exact verifier reproducer: record Fact C (2026-05-01), then backfill Fact A with its
+    //     own historical ingestedAt (2025-01-01) -> Fact A.supersededAt MUST be 2026-05-01 (Fact C's
+    //     ingestedAt), NOT 2025-01-01!
+    const factC = await store.recordFact({
+      projectId: "proj-pg",
+      entity: "Database",
+      attribute: "version",
+      value: "postgres-16",
+      validFrom: "2026-05-01T00:00:00.000Z",
+      ingestedAt: "2026-05-01T00:00:00.000Z",
+    });
+    const factA = await store.recordFact({
+      projectId: "proj-pg",
+      entity: "Database",
+      attribute: "version",
+      value: "postgres-14",
+      validFrom: "2025-01-01T00:00:00.000Z",
+      ingestedAt: "2025-01-01T00:00:00.000Z",
+    });
+    expect(factA.fact.validTo).toBe("2026-05-01T00:00:00.000Z");
+    expect(factA.fact.supersededBy).toBe(factC.fact.id);
+    expect(factA.fact.supersededAt).toBe("2026-05-01T00:00:00.000Z");
+
+    // Query asOfValid=2026-05-15 as known at asOfIngested=2025-06-01 (BEFORE postgres-16 was ingested!):
+    // MUST return [postgres-14], NOT []!
+    const beforeFactCIngested = await store.queryFacts({
+      projectId: "proj-pg",
+      entity: "Database",
+      attribute: "version",
+      asOfValid: "2026-05-15T00:00:00.000Z",
+      asOfIngested: "2025-06-01T00:00:00.000Z",
+    });
+    expect(beforeFactCIngested).toHaveLength(1);
+    expect(beforeFactCIngested[0]?.value).toBe("postgres-14");
+
+    // Query asOfValid=2026-05-15 as known at asOfIngested=2026-05-02 (AFTER postgres-16 was ingested):
+    // MUST return [postgres-16]!
+    const afterFactCIngested = await store.queryFacts({
+      projectId: "proj-pg",
+      entity: "Database",
+      attribute: "version",
+      asOfValid: "2026-05-15T00:00:00.000Z",
+      asOfIngested: "2026-05-02T00:00:00.000Z",
+    });
+    expect(afterFactCIngested).toHaveLength(1);
+    expect(afterFactCIngested[0]?.value).toBe("postgres-16");
+
+    // (b) Natural-expiry historical backfill (`explicitValidTo <= nextNewer.validFrom`):
+    //     nextNewer did NOT truncate or supersede it -> supersededBy & supersededAt MUST stay null!
+    const factExpired = await store.recordFact({
+      projectId: "proj-pg",
+      entity: "Database",
+      attribute: "version",
+      value: "postgres-13-eol",
+      validFrom: "2024-01-01T00:00:00.000Z",
+      validTo: "2024-12-01T00:00:00.000Z",
+      ingestedAt: "2026-06-01T00:00:00.000Z",
+    });
+    expect(factExpired.supersededIds).toEqual([]);
+    expect(factExpired.fact.validTo).toBe("2024-12-01T00:00:00.000Z");
+    expect(factExpired.fact.supersededBy).toBeNull();
+    expect(factExpired.fact.supersededAt).toBeNull();
+
+    // Active during 2024-06, absent during natural gap 2024-12-15, postgres-14 in 2025, postgres-16 now!
+    expect(
+      (await store.queryFacts({ projectId: "proj-pg", entity: "Database", asOfValid: "2024-06-01T00:00:00.000Z" }))[0]?.value,
+    ).toBe("postgres-13-eol");
+    expect(
+      await store.queryFacts({ projectId: "proj-pg", entity: "Database", asOfValid: "2024-12-15T00:00:00.000Z" }),
+    ).toEqual([]);
+    expect(
+      (await store.queryFacts({ projectId: "proj-pg", entity: "Database", asOfValid: "2025-06-01T00:00:00.000Z" }))[0]?.value,
+    ).toBe("postgres-14");
+    expect(
+      (await store.queryFacts({ projectId: "proj-pg", entity: "Database" }))[0]?.value,
+    ).toBe("postgres-16");
   });
 });
