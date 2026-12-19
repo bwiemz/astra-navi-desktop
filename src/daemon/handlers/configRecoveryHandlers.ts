@@ -1,3 +1,14 @@
+import { randomBytes, timingSafeEqual } from "node:crypto";
+import { join } from "node:path";
+import {
+  ANLIFE_EXTENSION,
+  ANLIFE_PQC_HYBRID_CIPHER_SUITE,
+  ANLIFE_SCHEMA_VERSION,
+  ML_KEM_768_CIPHERTEXT_BYTES,
+  exportAnlifeBundle,
+  openAnlifeStoresForDataDir,
+  verifyAnlifeBundle,
+} from "../../core/anlifeBundle.ts";
 import type { Brain } from "../../core/brain.ts";
 import { ConfigSchema, type Config, type ConfigStore } from "../../core/config.ts";
 import {
@@ -6,12 +17,29 @@ import {
   restoreMaskedSecretArgs,
 } from "../../core/configSecrets.ts";
 import type { EncryptedStore } from "../../core/encryptedStore.ts";
-import { moveLegacyExports } from "../../core/exportFiles.ts";
+import type { ErasureReceiptStore } from "../../core/erasureCascade.ts";
+import { assertExportTargetOutsideDataDir, moveLegacyExports } from "../../core/exportFiles.ts";
 import type { IdeBridgeRedactionConfig, IdeBridgeServer } from "../../core/ideBridge.ts";
-import { shouldPromptRecoveryKey } from "../../core/keyRecovery.ts";
+import { parseRecoveryKey, shouldPromptRecoveryKey } from "../../core/keyRecovery.ts";
+import type { MemoryOsStore } from "../../core/memoryOs.ts";
 import { moveLegacySkills, removeLegacyImportStaging } from "../../core/migrationImport.ts";
 import { skillsDir } from "../../core/paths.ts";
+import {
+  PQC_TLS_HYBRID_GROUP,
+  PQC_TLS_PUBLIC_FALLBACK_GROUPS,
+  getPqcTlsRuntimeCapabilities,
+  runPqcClientHelloDiagnostic,
+  type PqcClientHelloDiagnosticResult,
+} from "../../core/pqcTls.ts";
 import type { RejectedConfig } from "../../core/sealedConfig.ts";
+import {
+  Slip39Error,
+  combineSlip39Shares,
+  generateSlip39Shares,
+  verifySlip39Mnemonic,
+  type Slip39GroupSpec,
+} from "../../core/slip39Recovery.ts";
+import { SLIP39_WORDLIST } from "../../core/slip39Wordlist.ts";
 import type { ConfigRedactionSource } from "../../core/supportBundle.ts";
 import {
   removeLegacyTransientFolders,
@@ -19,6 +47,14 @@ import {
 } from "../../core/transientDirs.ts";
 import { addVocabularyEntry, forgetVocabularyEntry } from "../../core/vocabularyBook.ts";
 import { herFullName } from "../../shared/interruptionPhrases.ts";
+import type {
+  AnlifeHybridExportResult,
+  AnlifeHybridVerifyResult,
+  PqcTransportPolicyEntry,
+  Slip39GenerateActionResult,
+  Slip39TestRestoreResult,
+  SovereignRecoveryStatusView,
+} from "../../shared/v80SovereignRecoveryIpc.ts";
 import type { DaemonIpcServer, DaemonRpcHandler } from "../ipcServer.ts";
 
 export function restoreMaskedConfigPatch(
@@ -160,6 +196,8 @@ export interface ConfigRecoveryHandlerDeps {
   getIdeBridgeServer: () => IdeBridgeServer | null;
   getIdeBridgeRedaction: () => IdeBridgeRedactionConfig | null;
   getEncryptedStore: () => EncryptedStore | null;
+  getMemoryOs?: () => MemoryOsStore | null;
+  getErasureReceiptStore?: () => ErasureReceiptStore | null;
   isLockedErrorPresent: () => boolean;
   hasSavedUserData: () => boolean;
   configView: (options?: { showSecrets?: boolean }) => Config;
@@ -194,6 +232,73 @@ export interface ConfigRecoveryController {
 export function createConfigRecoveryHandlers(
   deps: ConfigRecoveryHandlerDeps,
 ): ConfigRecoveryController {
+  let lastPqcDiagnostic: PqcClientHelloDiagnosticResult | null = null;
+
+  const PQC_TRANSPORT_POLICIES: readonly PqcTransportPolicyEntry[] = Object.freeze([
+    {
+      transport: "Station Companion Server",
+      minVersion: "TLSv1.3",
+      ecdhCurve: PQC_TLS_HYBRID_GROUP,
+      failClosedOnDowngrade: true,
+      preTransmitCertPinning: true,
+    },
+    {
+      transport: "HomeCluster Fabric mTLS",
+      minVersion: "TLSv1.3",
+      ecdhCurve: PQC_TLS_HYBRID_GROUP,
+      failClosedOnDowngrade: true,
+      preTransmitCertPinning: true,
+    },
+    {
+      transport: "AAIF A2A Agent Transport mTLS",
+      minVersion: "TLSv1.3",
+      ecdhCurve: PQC_TLS_HYBRID_GROUP,
+      failClosedOnDowngrade: true,
+      preTransmitCertPinning: true,
+    },
+    {
+      transport: "PAIR LAN Offload mTLS",
+      minVersion: "TLSv1.3",
+      ecdhCurve: PQC_TLS_HYBRID_GROUP,
+      failClosedOnDowngrade: true,
+      preTransmitCertPinning: true,
+    },
+    {
+      transport: "Connectors (Pinned LAN / Public SaaS)",
+      minVersion: "TLSv1.3",
+      ecdhCurve: `${PQC_TLS_HYBRID_GROUP} (pinned) / ${PQC_TLS_PUBLIC_FALLBACK_GROUPS} (public SaaS)`,
+      failClosedOnDowngrade: true,
+      preTransmitCertPinning: true,
+    },
+  ]);
+
+  function sovereignRecoveryStatus(): SovereignRecoveryStatusView {
+    return {
+      pqcTls: getPqcTlsRuntimeCapabilities(),
+      transports: PQC_TRANSPORT_POLICIES,
+      anlifeSchema: ANLIFE_SCHEMA_VERSION,
+      anlifeCipherSuite: ANLIFE_PQC_HYBRID_CIPHER_SUITE,
+      mlKemCiphertextBytes: ML_KEM_768_CIPHERTEXT_BYTES,
+      slip39WordlistCount: SLIP39_WORDLIST.length,
+      zeroCloudEscrow: true,
+      hasEncryptedStore: Boolean(deps.getEncryptedStore()),
+      dataLocked: deps.isLockedErrorPresent(),
+      lastDiagnostic: lastPqcDiagnostic,
+    };
+  }
+
+  function resolveAnlifeStores(): { memoryOs: MemoryOsStore; receiptStore: ErasureReceiptStore } {
+    const existingMem = deps.getMemoryOs?.() ?? null;
+    const existingRec = deps.getErasureReceiptStore?.() ?? null;
+    if (existingMem && existingRec) {
+      return { memoryOs: existingMem, receiptStore: existingRec };
+    }
+    return openAnlifeStoresForDataDir({
+      dataDir: deps.dataPath,
+      encryptedStore: deps.getEncryptedStore(),
+    });
+  }
+
   function getRedactionConfigExtras(): Pick<
     ConfigRedactionSource,
     "ideBridge" | "wasmPlugins" | "station" | "publisherKeys"
@@ -432,6 +537,200 @@ export function createConfigRecoveryHandlers(
           throw new Error('recoveryKey.ack requires "recoveryKey".');
         }
         return { acknowledged: encryptedStore.acknowledgeRecoveryKey(recoveryKey) };
+      },
+      "sovereignRecovery.status": () => sovereignRecoveryStatus(),
+      "sovereignRecovery.pqcDiagnostic": async (params) => {
+        const segmentSizeBytes =
+          typeof params["segmentSizeBytes"] === "number" ? params["segmentSizeBytes"] : undefined;
+        const timeoutMs = typeof params["timeoutMs"] === "number" ? params["timeoutMs"] : undefined;
+        const res = await runPqcClientHelloDiagnostic({
+          ...(segmentSizeBytes !== undefined ? { segmentSizeBytes } : {}),
+          ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+        });
+        lastPqcDiagnostic = res;
+        return res;
+      },
+      "sovereignRecovery.slip39Generate": (params): Slip39GenerateActionResult => {
+        try {
+          const groupThreshold =
+            typeof params["groupThreshold"] === "number" ? Math.trunc(params["groupThreshold"]) : 2;
+          const rawGroups = Array.isArray(params["groups"]) ? params["groups"] : [];
+          const groups: Slip39GroupSpec[] = rawGroups
+            .filter((g): g is Record<string, unknown> => Boolean(g && typeof g === "object"))
+            .map((g, idx) => ({
+              memberThreshold:
+                typeof g["memberThreshold"] === "number" ? Math.trunc(g["memberThreshold"]) : 1,
+              memberCount:
+                typeof g["memberCount"] === "number" ? Math.trunc(g["memberCount"]) : 1,
+              label:
+                typeof g["label"] === "string" && g["label"].trim()
+                  ? g["label"].trim().slice(0, 64)
+                  : `Group ${idx + 1}`,
+            }));
+          if (groups.length === 0) {
+            return { ok: false, error: "Specify at least one SLIP-0039 recovery group." };
+          }
+          const passphrase = typeof params["passphrase"] === "string" ? params["passphrase"] : "";
+          const iterationExponent =
+            typeof params["iterationExponent"] === "number"
+              ? Math.trunc(params["iterationExponent"])
+              : 0;
+          const extendable = params["extendable"] !== false;
+          const secretSource =
+            params["secretSource"] === "current-recovery-key"
+              ? "current-recovery-key"
+              : "fresh-256bit";
+
+          let secretBuf: Buffer;
+          if (secretSource === "current-recovery-key") {
+            const encryptedStore = deps.getEncryptedStore();
+            if (!encryptedStore) {
+              return { ok: false, error: "Encrypted storage must be unlocked to split a recovery key." };
+            }
+            const recoveryKeyStr = encryptedStore.createNewRecoveryKey();
+            secretBuf = parseRecoveryKey(recoveryKeyStr);
+          } else {
+            secretBuf = randomBytes(32);
+          }
+
+          try {
+            const result = generateSlip39Shares({
+              masterSecret: secretBuf,
+              groupThreshold,
+              groups,
+              passphrase,
+              iterationExponent,
+              extendable,
+            });
+            return { ok: true, secretSource, result };
+          } finally {
+            secretBuf.fill(0);
+          }
+        } catch (err: unknown) {
+          return { ok: false, error: err instanceof Error ? err.message : String(err) };
+        }
+      },
+      "sovereignRecovery.slip39VerifyShare": (params) => {
+        const mnemonic = typeof params["mnemonic"] === "string" ? params["mnemonic"] : "";
+        return verifySlip39Mnemonic(mnemonic);
+      },
+      "sovereignRecovery.slip39TestRestore": (params): Slip39TestRestoreResult => {
+        const rawMnemonics = Array.isArray(params["mnemonics"]) ? params["mnemonics"] : [];
+        const mnemonics = rawMnemonics
+          .filter((m): m is string => typeof m === "string")
+          .map((m) => m.trim())
+          .filter(Boolean);
+        const passphrase = typeof params["passphrase"] === "string" ? params["passphrase"] : "";
+        const expectedFp =
+          typeof params["expectedFingerprintSha256"] === "string" &&
+          /^[0-9a-f]{64}$/i.test(params["expectedFingerprintSha256"].trim())
+            ? params["expectedFingerprintSha256"].trim().toLowerCase()
+            : null;
+        try {
+          const combined = combineSlip39Shares(mnemonics, passphrase);
+          const recoveredBits = combined.masterSecret.length * 8;
+          combined.masterSecret.fill(0);
+          const matchesExpected =
+            expectedFp === null
+              ? null
+              : timingSafeEqual(
+                  Buffer.from(combined.fingerprintSha256, "hex"),
+                  Buffer.from(expectedFp, "hex"),
+                );
+          return {
+            ok: true,
+            recoveredBits,
+            fingerprintSha256: combined.fingerprintSha256,
+            matchesExpected,
+            identifier: combined.identifier,
+            groupThreshold: combined.groupThreshold,
+            groupCount: combined.groupCount,
+            usedGroupsCount: combined.usedGroupsCount,
+            usedSharesCount: combined.usedSharesCount,
+          };
+        } catch (err: unknown) {
+          return {
+            ok: false,
+            errorCode: err instanceof Slip39Error ? err.code : "RECOVERY_FAILED",
+            error: err instanceof Error ? err.message : String(err),
+          };
+        }
+      },
+      "sovereignRecovery.anlifeExportHybrid": async (params): Promise<AnlifeHybridExportResult> => {
+        const passphrase = typeof params["passphrase"] === "string" ? params["passphrase"] : "";
+        if (passphrase.trim().length < 8) {
+          return {
+            ok: false,
+            canceled: false,
+            error: "Passphrase must be at least 8 characters for hybrid X25519+ML-KEM-768 .anlife export.",
+          };
+        }
+        const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+        let outputPath =
+          typeof params["outputPath"] === "string" && params["outputPath"].trim()
+            ? params["outputPath"].trim()
+            : join(deps.getExportsDir(), `astra-sovereign-pqc-${stamp}${ANLIFE_EXTENSION}`);
+        if (!outputPath.endsWith(ANLIFE_EXTENSION)) outputPath = `${outputPath}${ANLIFE_EXTENSION}`;
+        try {
+          await assertExportTargetOutsideDataDir(outputPath, deps.dataPath);
+          const { memoryOs, receiptStore } = resolveAnlifeStores();
+          const characterName = deps.config.value.character.displayName?.trim() || "Astra Navi";
+          const summary = await exportAnlifeBundle({
+            outputPath,
+            passphrase,
+            memoryOs,
+            receiptStore,
+            personaSoul: {
+              characterName,
+              userAddress: deps.config.value.character.userAddress?.trim() || "Captain",
+              toneSummary: "Local-first sovereign companion",
+              ownerRules: [],
+            },
+            dataDir: deps.dataPath,
+          });
+          return { ok: true, canceled: false, summary };
+        } catch (err: unknown) {
+          return {
+            ok: false,
+            canceled: false,
+            error: err instanceof Error ? err.message : String(err),
+          };
+        }
+      },
+      "sovereignRecovery.anlifeVerifyHybrid": async (params): Promise<AnlifeHybridVerifyResult> => {
+        const passphrase = typeof params["passphrase"] === "string" ? params["passphrase"] : "";
+        const inputPath = typeof params["inputPath"] === "string" ? params["inputPath"].trim() : "";
+        if (!inputPath) {
+          return { ok: false, canceled: false, error: "Provide the path to a .anlife archive to verify." };
+        }
+        if (passphrase.trim().length < 8) {
+          return {
+            ok: false,
+            canceled: false,
+            error: "Enter the archive passphrase (at least 8 characters) to verify .anlife.",
+          };
+        }
+        try {
+          const verified = await verifyAnlifeBundle(inputPath, passphrase);
+          return {
+            ok: true,
+            canceled: false,
+            schema: verified.schema,
+            bundleId: verified.bundleId,
+            exportedAt: verified.exportedAt,
+            manifestSha256: verified.manifestSha256,
+            cipherSuite: verified.cipherSuite,
+            pqcHybrid: verified.pqcHybrid,
+            mlKemCiphertextBytes: verified.mlKemCiphertextBytes,
+            counts: verified.counts,
+          };
+        } catch (err: unknown) {
+          return {
+            ok: false,
+            canceled: false,
+            error: err instanceof Error ? err.message : String(err),
+          };
+        }
       },
     };
   }

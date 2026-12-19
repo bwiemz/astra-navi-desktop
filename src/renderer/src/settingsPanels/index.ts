@@ -22,6 +22,7 @@ import { TRUTHFULNESS_NODES } from "./truthfulnessPanel.ts";
 import { PROACTIVITY_ADAPTATION_NODES } from "./proactivityPanel.ts";
 import { VRM_XR_CONTINUITY_NODES } from "./vrmXrContinuityPanel.ts";
 import { REALTIME_REFLEX_NODES } from "./realtimeReflexPanel.ts";
+import { SOVEREIGN_RECOVERY_NODES } from "./sovereignRecoveryPanel.ts";
 import {
   MIND_REMOTE_FIELDS_NODES,
   SELF_REPAIR_NODES,
@@ -69,4 +70,5 @@ export function mountSettingsPanels(doc: Document = document): void {
   mountPanelSlot(doc, "slot-self-repair", SELF_REPAIR_NODES);
   mountPanelSlot(doc, "slot-watch-switches", WATCH_SWITCHES_NODES);
   mountPanelSlot(doc, "slot-realtime-reflex", REALTIME_REFLEX_NODES);
+  mountPanelSlot(doc, "slot-sovereign-recovery", SOVEREIGN_RECOVERY_NODES);
 }

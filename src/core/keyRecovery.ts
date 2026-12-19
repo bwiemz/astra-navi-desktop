@@ -38,6 +38,12 @@ import {
   zeroBuffer,
   type LocalSecretBackendProbe,
 } from "./secrets.ts";
+import {
+  combineSlip39Shares,
+  generateSlip39Shares,
+  type Slip39GenerationResult,
+  type Slip39GroupSpec,
+} from "./slip39Recovery.ts";
 import { PRE_RESTORE_BACKUPS_DIR, SNAPSHOTS_DIR } from "./snapshotVault.ts";
 
 export {
@@ -69,6 +75,10 @@ export interface RecoverEncryptedStoreOptions {
   dataDir: string;
   recoveryKey?: string;
   recoveryPassphrase?: string;
+  /** Optional two-level SLIP-0039 Shamir recovery shards reconstructing the 256-bit recovery key. */
+  slip39Shards?: readonly string[];
+  /** Optional SLIP-0039 passphrase paired with `slip39Shards`. */
+  slip39Passphrase?: string;
   keyring?: KeyringSecretBackend;
   secretBackend?: LocalSecretBackendProbe;
   rebindKeyring?: boolean;
@@ -85,7 +95,7 @@ export interface RecoverEncryptedStoreOptions {
 
 export interface RecoverEncryptedStoreResult {
   store: EncryptedStore;
-  method: "recovery-key" | "recovery-envelope" | "passphrase";
+  method: "recovery-key" | "recovery-envelope" | "passphrase" | "slip39";
   reboundToKeyring: boolean;
   rotatedToKeyring: boolean;
   /** The new passphrase now opens the data: she starts with `ASTRA_NAVI_PASSPHRASE` set to it. */
@@ -190,9 +200,12 @@ export async function recoverEncryptedStoreAccess(
     typeof options.recoveryPassphrase === "string" && options.recoveryPassphrase.trim().length > 0
       ? options.recoveryPassphrase
       : null;
+  const cleanSlip39Shards = Array.isArray(options.slip39Shards)
+    ? options.slip39Shards.map((s) => (typeof s === "string" ? s.trim() : "")).filter(Boolean)
+    : [];
 
-  if (!cleanKey && !cleanPassphrase) {
-    throw new Error("Provide a recovery key or recovery passphrase.");
+  if (!cleanKey && !cleanPassphrase && cleanSlip39Shards.length === 0) {
+    throw new Error("Provide a recovery key, recovery passphrase, or SLIP-0039 recovery shards.");
   }
   if (options.newPassphrase !== undefined && options.newPassphrase.trim().length === 0) {
     throw new Error("The new passphrase cannot be empty or only spaces. Nothing was changed.");
@@ -203,7 +216,34 @@ export async function recoverEncryptedStoreAccess(
   let recoveredMasterKey: Buffer | null = null;
   let verifiedStore: EncryptedStore;
 
-  if (cleanKey) {
+  if (cleanSlip39Shards.length > 0) {
+    const combined = combineSlip39Shares(cleanSlip39Shards, options.slip39Passphrase ?? "");
+    const slipKey = combined.masterSecret;
+    if (slipKey.length !== KEY_LENGTH) {
+      slipKey.fill(0);
+      throw new Error(
+        `SLIP-0039 shards recovered a ${slipKey.length * 8}-bit secret; encrypted storage requires a 256-bit (32-byte) key.`,
+      );
+    }
+    const dataKey = openRecoveryKeySlot(resolvedDir, slipKey) ?? slipKey;
+    if (
+      detectExistingCiphertextSync(resolvedDir).length === 0 &&
+      keySlotsStateFor(resolvedDir, dataKey) === "stale"
+    ) {
+      slipKey.fill(0);
+      throw new Error("These SLIP-0039 shards do not belong to the encrypted data in this folder.");
+    }
+    const candidate = new EncryptedStore({
+      dataDir: resolvedDir,
+      key: dataKey,
+      keyFileName: options.keyFileName,
+      secretBackend: options.secretBackend,
+    });
+    candidate.verifyKeyAccess();
+    recoveredMasterKey = dataKey;
+    verifiedStore = candidate;
+    method = "slip39";
+  } else if (cleanKey) {
     const parsedKey = parseRecoveryKey(cleanKey);
     const dataKey = openRecoveryKeySlot(resolvedDir, parsedKey) ?? parsedKey;
     // With no ciphertext to authenticate against, the key check is the only proof of the key.
@@ -859,4 +899,36 @@ export function createDaemonAuthUnlockController(
       }
     },
   };
+}
+
+/**
+ * Splits an `ANRK1-...` recovery key (or raw 32-byte key buffer) into human-readable two-level
+ * SLIP-0039 Shamir recovery shards in volatile RAM (zero cloud escrow, zero plaintext disk writes).
+ */
+export function splitRecoveryKeyToSlip39Shards(options: {
+  readonly recoveryKey: string | Uint8Array;
+  readonly groupThreshold: number;
+  readonly groups: readonly Slip39GroupSpec[];
+  readonly passphrase?: string;
+  readonly iterationExponent?: number;
+  readonly extendable?: boolean;
+}): Slip39GenerationResult {
+  const keyBuf =
+    typeof options.recoveryKey === "string"
+      ? parseRecoveryKey(options.recoveryKey)
+      : Buffer.from(options.recoveryKey);
+  try {
+    return generateSlip39Shares({
+      masterSecret: keyBuf,
+      groupThreshold: options.groupThreshold,
+      groups: options.groups,
+      ...(options.passphrase !== undefined ? { passphrase: options.passphrase } : {}),
+      ...(options.iterationExponent !== undefined
+        ? { iterationExponent: options.iterationExponent }
+        : {}),
+      ...(options.extendable !== undefined ? { extendable: options.extendable } : {}),
+    });
+  } finally {
+    zeroBuffer(keyBuf);
+  }
 }
