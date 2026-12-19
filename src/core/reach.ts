@@ -485,6 +485,7 @@ export class Reach {
     const station = new Station({
       dir: this.deps.stationDir,
       port: this.deps.config.value.devices.stationPort,
+      strictPqcOnly: this.deps.config.value.devices.stationStrictPqcOnly === true,
       encryptedStore: this.deps.encryptedStore ?? null,
       ...this.deps.stationOptions,
       onSay: (text, device, options) => {

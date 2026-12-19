@@ -157,6 +157,8 @@ export interface SettingsIpcDeps {
   recoverEncryptionAccess?(input: {
     recoveryKey?: string;
     recoveryPassphrase?: string;
+    slip39Shards?: readonly string[];
+    slip39Passphrase?: string;
     newPassphrase?: string;
   }): Promise<
     | {

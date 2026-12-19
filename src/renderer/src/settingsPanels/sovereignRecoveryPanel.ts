@@ -48,6 +48,37 @@ export const SOVEREIGN_RECOVERY_NODES: readonly PanelNode[] = [
         },
         ["Loading Post-Quantum TLS & Sovereign Recovery status…"],
       ],
+      [
+        "div",
+        { id: "sovereign-station-tls-card", class: "mcp-card" },
+        [
+          ["strong", null, ["Station Companion TLS 1.3 Compatibility Mode"]],
+          [
+            "p",
+            {
+              id: "sovereign-station-tls-status",
+              class: "why",
+              role: "status",
+              "aria-live": "polite",
+            },
+            ["TLS 1.3 Hybrid PQC Preferred (X25519MLKEM768 + phone-compatible X25519/P-256 fallback)."],
+          ],
+          [
+            "label",
+            { class: "row", for: "sovereign-station-strict-pqc" },
+            [
+              [
+                "span",
+                { class: "what" },
+                [
+                  "Strict PQC-only on Station (X25519MLKEM768 exclusively — warning: older phones/watches/browsers without ML-KEM will not connect)",
+                ],
+              ],
+              ["input", { id: "sovereign-station-strict-pqc", type: "checkbox" }],
+            ],
+          ],
+        ],
+      ],
       ["div", { id: "sovereign-transports-list", class: "mcp-grid" }],
       [
         "div",
@@ -151,13 +182,23 @@ export const SOVEREIGN_RECOVERY_NODES: readonly PanelNode[] = [
         "div",
         { id: "sovereign-slip39-panel", class: "mcp-card" },
         [
-          ["strong", null, ["Two-Level SLIP-0039 Shamir Recovery Shards (Zero Cloud Escrow)"]],
+          ["strong", null, ["Two-Level SLIP-0039 Vault Recovery Shards (Zero Cloud Escrow)"]],
           [
             "p",
             { class: "why" },
             [
-              "Splits a 256-bit sovereign secret across independent custody groups (1,024-word SLIP-0039 wordlist + RS1024 checksum). Any t − 1 shards reveal 0 bits.",
+              "Splits your real encrypted vault recovery key across independent custody groups (1,024-word SLIP-0039 wordlist + RS1024 checksum). Any t − 1 shards reveal 0 bits.",
             ],
+          ],
+          [
+            "p",
+            {
+              id: "sovereign-slip39-backup-status",
+              class: "why",
+              role: "status",
+              "aria-live": "polite",
+            },
+            ["Checking active vault SLIP-0039 recovery backup status…"],
           ],
           [
             "div",
@@ -246,6 +287,22 @@ export const SOVEREIGN_RECOVERY_NODES: readonly PanelNode[] = [
           ],
           [
             "div",
+            { class: "row" },
+            [
+              ["span", { class: "what" }, ["New vault passphrase for recovery (optional, required if no OS keyring)"]],
+              [
+                "input",
+                {
+                  id: "sovereign-slip39-new-passphrase",
+                  type: "password",
+                  autocomplete: "off",
+                  placeholder: "Optional new passphrase to bind after SLIP-0039 vault unlock",
+                },
+              ],
+            ],
+          ],
+          [
+            "div",
             { class: "backup-actions" },
             [
               [
@@ -256,7 +313,12 @@ export const SOVEREIGN_RECOVERY_NODES: readonly PanelNode[] = [
               [
                 "button",
                 { id: "sovereign-slip39-restore-btn", type: "button" },
-                ["Test-Restore Quorum"],
+                ["Test-Restore Against Vault"],
+              ],
+              [
+                "button",
+                { id: "sovereign-slip39-redeem-btn", type: "button" },
+                ["Redeem SLIP-0039 Shards to Unlock / Recover Vault"],
               ],
             ],
           ],

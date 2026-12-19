@@ -290,6 +290,10 @@ export function buildSettingsControllerDeps(
           dataDir: targetDir,
           recoveryKey: input.recoveryKey,
           recoveryPassphrase: input.recoveryPassphrase,
+          ...(input.slip39Shards ? { slip39Shards: input.slip39Shards } : {}),
+          ...(input.slip39Passphrase !== undefined
+            ? { slip39Passphrase: input.slip39Passphrase }
+            : {}),
           ...(input.newPassphrase ? { newPassphrase: input.newPassphrase } : {}),
           ...(resolved.keyring ? { keyring: resolved.keyring } : {}),
           secretBackend: resolved.secretBackend,

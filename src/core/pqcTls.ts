@@ -27,9 +27,18 @@ import { generateSelfSignedCertPem } from "./selfSignedCert.ts";
  */
 
 export const PQC_TLS_HYBRID_GROUP = "X25519MLKEM768" as const;
+export const PQC_TLS_HYBRID_COMPAT_GROUPS = "X25519MLKEM768:X25519:P-256" as const;
 export const PQC_TLS_PUBLIC_FALLBACK_GROUPS = "X25519MLKEM768:X25519:P-256" as const;
 export const PQC_TLS_MIN_VERSION = "TLSv1.3" as const;
 export const PQC_TLS_CLIENT_HELLO_MIN_EXPECTED_BYTES = 1_200;
+
+const TLS_NAMED_GROUP_NAMES: Readonly<Record<number, string>> = Object.freeze({
+  0x11ec: "X25519MLKEM768",
+  0x001d: "X25519",
+  0x0017: "P-256",
+  0x0018: "P-384",
+  0x0019: "P-521",
+});
 
 export type PqcTlsErrorCode =
   | "TLS_VERSION_DOWNGRADE"
@@ -105,6 +114,11 @@ export interface PqcTlsServerOptions {
   readonly ecdhCurve: typeof PQC_TLS_HYBRID_GROUP;
 }
 
+export interface HybridCompatibleTlsServerOptions {
+  readonly minVersion: typeof PQC_TLS_MIN_VERSION;
+  readonly ecdhCurve: typeof PQC_TLS_HYBRID_COMPAT_GROUPS;
+}
+
 export interface PqcTlsClientOptions {
   readonly minVersion: typeof PQC_TLS_MIN_VERSION;
   readonly ecdhCurve: string;
@@ -113,6 +127,8 @@ export interface PqcTlsClientOptions {
 /**
  * Builds canonical fail-closed TLS 1.3 + `X25519MLKEM768` server options.
  * Always overrides `minVersion` and `ecdhCurve` so no caller can silently downgrade a listener.
+ * Use for Astra-to-Astra links (`HomeClusterFabric`, `A2aTransport`, `LanOffload`) and opt-in
+ * strict-PQC `Station` mode.
  */
 export function buildPqcTlsServerOptions<T extends Record<string, unknown> = Record<string, never>>(
   base?: T,
@@ -124,6 +140,109 @@ export function buildPqcTlsServerOptions<T extends Record<string, unknown> = Rec
     minVersion: PQC_TLS_MIN_VERSION,
     ecdhCurve: PQC_TLS_HYBRID_GROUP,
   };
+}
+
+/**
+ * Builds phone/watch/XR/browser-compatible hybrid PQC TLS 1.3 server options for `Station`.
+ * Strictly enforces `minVersion: "TLSv1.3"` and prefers post-quantum hybrid `X25519MLKEM768`
+ * FIRST whenever the client offers it, while seamlessly allowing classical TLS 1.3 (`X25519`,
+ * `P-256`) mobile/browser clients over DER-pinned TLS 1.3.
+ */
+export function buildHybridCompatibleTlsServerOptions<
+  T extends Record<string, unknown> = Record<string, never>,
+>(base?: T): Omit<T, "minVersion" | "maxVersion" | "ecdhCurve"> & HybridCompatibleTlsServerOptions {
+  const cleaned: Record<string, unknown> = base ? { ...base } : {};
+  delete cleaned["maxVersion"];
+  return {
+    ...(cleaned as Omit<T, "minVersion" | "maxVersion" | "ecdhCurve">),
+    minVersion: PQC_TLS_MIN_VERSION,
+    ecdhCurve: PQC_TLS_HYBRID_COMPAT_GROUPS,
+  };
+}
+
+/**
+ * Best-effort RFC 8446 TLS `ClientHello` parser extracting IANA NamedGroup names offered in
+ * `supported_groups` (`0x000a`) and `key_share` (`0x0033`) extensions for honest server-side
+ * TLS 1.3 telemetry (Node's server `TLSSocket.getEphemeralKeyInfo()` returns `null`).
+ */
+export function parseClientHelloOfferedGroups(record: Uint8Array): string[] {
+  if (record.length < 48 || record[0] !== 0x16 || record[5] !== 0x01) return [];
+  const buf = Buffer.isBuffer(record) ? record : Buffer.from(record);
+  const recordLen = buf.readUInt16BE(3);
+  const end = Math.min(buf.length, 5 + recordLen);
+  let off = 9 + 2 + 32; // skip record header (5), handshake header (4), legacy_version (2), random (32)
+  if (off + 1 > end) return [];
+  const sidLen = buf[off++] ?? 0;
+  off += sidLen;
+  if (off + 2 > end) return [];
+  const csLen = buf.readUInt16BE(off);
+  off += 2 + csLen;
+  if (off + 1 > end) return [];
+  const compLen = buf[off++] ?? 0;
+  off += compLen;
+  if (off + 2 > end) return [];
+  const extTotalLen = buf.readUInt16BE(off);
+  off += 2;
+  const extEnd = Math.min(end, off + extTotalLen);
+
+  const offered: string[] = [];
+  const seen = new Set<string>();
+  const addGroup = (id: number): void => {
+    const name = TLS_NAMED_GROUP_NAMES[id];
+    if (name && !seen.has(name)) {
+      seen.add(name);
+      offered.push(name);
+    }
+  };
+
+  while (off + 4 <= extEnd) {
+    const extType = buf.readUInt16BE(off);
+    const extLen = buf.readUInt16BE(off + 2);
+    off += 4;
+    const dataEnd = Math.min(extEnd, off + extLen);
+    if (extType === 0x000a && off + 2 <= dataEnd) {
+      const listLen = buf.readUInt16BE(off);
+      let gOff = off + 2;
+      const gEnd = Math.min(dataEnd, gOff + listLen);
+      while (gOff + 2 <= gEnd) {
+        addGroup(buf.readUInt16BE(gOff));
+        gOff += 2;
+      }
+    } else if (extType === 0x0033 && off + 2 <= dataEnd) {
+      const ksLen = buf.readUInt16BE(off);
+      let kOff = off + 2;
+      const kEnd = Math.min(dataEnd, kOff + ksLen);
+      while (kOff + 4 <= kEnd) {
+        const groupId = buf.readUInt16BE(kOff);
+        const keyLen = buf.readUInt16BE(kOff + 2);
+        addGroup(groupId);
+        kOff += 4 + keyLen;
+      }
+    }
+    off += extLen;
+  }
+  return offered;
+}
+
+/**
+ * Resolves the server-selected TLS 1.3 named group given a client's offered `ClientHello` groups
+ * and the server's preference order (`X25519MLKEM768` first, then `X25519`, then `P-256`).
+ */
+export function resolveServerNegotiatedGroup(
+  offeredGroups: readonly string[] | undefined,
+  strictPqcOnly: boolean,
+): string | null {
+  if (!offeredGroups || offeredGroups.length === 0) {
+    return strictPqcOnly ? PQC_TLS_HYBRID_GROUP : null;
+  }
+  const offeredSet = new Set(offeredGroups);
+  const serverPrefs = strictPqcOnly
+    ? [PQC_TLS_HYBRID_GROUP]
+    : [PQC_TLS_HYBRID_GROUP, "X25519", "P-256"];
+  for (const pref of serverPrefs) {
+    if (offeredSet.has(pref)) return pref;
+  }
+  return offeredGroups[0] ?? null;
 }
 
 /**

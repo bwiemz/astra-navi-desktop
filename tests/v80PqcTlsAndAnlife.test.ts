@@ -347,7 +347,8 @@ describe("Phase v8.0 Track 1 — Hybrid PQC TLS 1.3 (X25519MLKEM768), Hybrid .an
       const root = await mkdtemp(join(tmpdir(), "astra-v80-downgrade-"));
       tempDirs.push(root);
 
-      // (a) Classical-only clients MUST be rejected by Station
+      // (a) Default Station accepts BOTH X25519MLKEM768 and classical TLS 1.3 (X25519 / P-256)
+      // phone/browser clients while rejecting TLSv1.2; opt-in strictPqcOnly Station rejects classical too!
       const stationCert = makeCert("station-reject.local");
       const station = new Station({
         dir: join(root, "station"),
@@ -364,6 +365,61 @@ describe("Phase v8.0 Track 1 — Hybrid PQC TLS 1.3 (X25519MLKEM768), Hybrid .an
       await station.start();
       cleanups.push(() => station.stop());
 
+      // Default Station MUST allow classical TLS 1.3 phone/browser clients (X25519 & P-256)
+      for (const compatCurve of ["X25519", "P-256"]) {
+        const res = await new Promise<{ proto: string | null }>((resolveConn, rejectConn) => {
+          const s = tlsConnect({
+            host: "127.0.0.1",
+            port: station.port,
+            minVersion: "TLSv1.3",
+            ecdhCurve: compatCurve,
+            rejectUnauthorized: false,
+          });
+          s.once("secureConnect", () => {
+            const proto = s.getProtocol();
+            s.destroy();
+            resolveConn({ proto });
+          });
+          s.once("error", rejectConn);
+        });
+        expect(res.proto).toBe("TLSv1.3");
+      }
+      // Default Station MUST STILL reject TLSv1.2 fail-closed
+      await expect(
+        new Promise<void>((resolveConn, rejectConn) => {
+          const s = tlsConnect({
+            host: "127.0.0.1",
+            port: station.port,
+            rejectUnauthorized: false,
+            minVersion: "TLSv1.2",
+            maxVersion: "TLSv1.2",
+            ecdhCurve: "X25519",
+          });
+          s.once("secureConnect", () => {
+            s.destroy();
+            resolveConn();
+          });
+          s.once("error", rejectConn);
+        }),
+      ).rejects.toThrow();
+
+      // Opt-in strictPqcOnly: true Station MUST reject classical-only X25519 / P-256 / TLSv1.2
+      const strictStation = new Station({
+        dir: join(root, "station-strict"),
+        port: 0,
+        strictPqcOnly: true,
+        onSay: () => true,
+        onStop: () => undefined,
+        passwordCost: 1 << 14,
+        localAddresses: () => ["127.0.0.1"],
+        makeCertificate: async (targetDir) => {
+          await writeFile(join(targetDir, "cert.pem"), stationCert.certPem, "utf8");
+          await writeFile(join(targetDir, "key.pem"), stationCert.keyPem, "utf8");
+        },
+      });
+      await strictStation.start();
+      cleanups.push(() => strictStation.stop());
+
       for (const badOpts of [
         { minVersion: "TLSv1.3" as const, ecdhCurve: "X25519" },
         { minVersion: "TLSv1.3" as const, ecdhCurve: "P-256" },
@@ -373,7 +429,7 @@ describe("Phase v8.0 Track 1 — Hybrid PQC TLS 1.3 (X25519MLKEM768), Hybrid .an
           new Promise<void>((resolveConn, rejectConn) => {
             const s = tlsConnect({
               host: "127.0.0.1",
-              port: station.port,
+              port: strictStation.port,
               rejectUnauthorized: false,
               ...badOpts,
             });
@@ -644,6 +700,7 @@ describe("Phase v8.0 Track 1 — Hybrid PQC TLS 1.3 (X25519MLKEM768), Hybrid .an
           if (node.expression.text === "assertPqcTlsHandshake") callsAssertPqc = true;
           if (
             node.expression.text === "buildPqcTlsServerOptions" ||
+            node.expression.text === "buildHybridCompatibleTlsServerOptions" ||
             node.expression.text === "buildPqcTlsClientOptions"
           ) {
             callsBuilder = true;

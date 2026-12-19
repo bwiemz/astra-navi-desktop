@@ -27,7 +27,7 @@ function presetToRequest(preset: string, passphrase: string): Slip39GenerateRequ
       passphrase,
       iterationExponent: 0,
       extendable: true,
-      secretSource: "fresh-256bit",
+      secretSource: "current-recovery-key",
     };
   }
   if (preset === "1of1-single-group-2of3") {
@@ -37,7 +37,7 @@ function presetToRequest(preset: string, passphrase: string): Slip39GenerateRequ
       passphrase,
       iterationExponent: 0,
       extendable: true,
-      secretSource: "fresh-256bit",
+      secretSource: "current-recovery-key",
     };
   }
   return {
@@ -49,7 +49,7 @@ function presetToRequest(preset: string, passphrase: string): Slip39GenerateRequ
     passphrase,
     iterationExponent: 0,
     extendable: true,
-    secretSource: "fresh-256bit",
+    secretSource: "current-recovery-key",
   };
 }
 
@@ -64,6 +64,10 @@ export function mountSovereignRecoveryPanel(
 
   const badgeEl = doc.getElementById("sovereign-pqc-badge");
   const summaryEl = doc.getElementById("sovereign-status-summary");
+  const stationTlsStatusEl = doc.getElementById("sovereign-station-tls-status");
+  const stationStrictPqcEl = doc.getElementById(
+    "sovereign-station-strict-pqc",
+  ) as HTMLInputElement | null;
   const transportsEl = doc.getElementById("sovereign-transports-list");
   const diagBtn = doc.getElementById("sovereign-pqc-diag-btn") as HTMLButtonElement | null;
   const refreshBtn = doc.getElementById("sovereign-refresh-btn") as HTMLButtonElement | null;
@@ -75,6 +79,7 @@ export function mountSovereignRecoveryPanel(
   const anlifeVerifyBtn = doc.getElementById("sovereign-anlife-verify-btn") as HTMLButtonElement | null;
   const anlifeStatusEl = doc.getElementById("sovereign-anlife-status");
 
+  const slipBackupStatusEl = doc.getElementById("sovereign-slip39-backup-status");
   const presetEl = doc.getElementById("sovereign-slip39-preset") as HTMLSelectElement | null;
   const slipPassEl = doc.getElementById("sovereign-slip39-passphrase") as HTMLInputElement | null;
   const genBtn = doc.getElementById("sovereign-slip39-generate-btn") as HTMLButtonElement | null;
@@ -86,8 +91,12 @@ export function mountSovereignRecoveryPanel(
   const restoreInputEl = doc.getElementById(
     "sovereign-slip39-restore-input",
   ) as HTMLTextAreaElement | null;
+  const newPassEl = doc.getElementById(
+    "sovereign-slip39-new-passphrase",
+  ) as HTMLInputElement | null;
   const verifyBtn = doc.getElementById("sovereign-slip39-verify-btn") as HTMLButtonElement | null;
   const restoreBtn = doc.getElementById("sovereign-slip39-restore-btn") as HTMLButtonElement | null;
+  const redeemBtn = doc.getElementById("sovereign-slip39-redeem-btn") as HTMLButtonElement | null;
   const restoreStatusEl = doc.getElementById("sovereign-slip39-restore-status");
 
   let lastGenerated: Slip39GenerationResult | null = null;
@@ -105,6 +114,24 @@ export function mountSovereignRecoveryPanel(
         `Runtime: Node ${view.pqcTls.nodeVersion} (OpenSSL ${view.pqcTls.opensslVersion}) · ` +
         `Archive: ${view.anlifeSchema} (${view.anlifeCipherSuite}, ${view.mlKemCiphertextBytes} B ML-KEM-768 ct) · ` +
         `SLIP-0039: ${view.slip39WordlistCount} words (zero cloud escrow).`;
+    }
+    if (stationStrictPqcEl) {
+      stationStrictPqcEl.checked = view.stationTls.strictPqcOnly === true;
+    }
+    if (stationTlsStatusEl) {
+      const st = view.stationTls;
+      stationTlsStatusEl.textContent =
+        `Mode: ${st.modeLabel} · Curve: ${st.ecdhCurve} · ` +
+        `Live connections: PQC=${st.pqcConnections}, Classical TLS 1.3=${st.classicalTls13Connections}, ` +
+        `Rejected=${st.rejectedConnections}` +
+        (st.lastNegotiatedGroup ? ` · Last negotiated group: ${st.lastNegotiatedGroup}` : "");
+    }
+    if (slipBackupStatusEl) {
+      const b = view.slip39Backup;
+      slipBackupStatusEl.textContent = b
+        ? `Active vault recovery key backed up by ${b.groupThreshold}-of-${b.groupCount} SLIP-0039 shards ` +
+          `(ID #${b.identifier}, fingerprint ${b.fingerprintSha256.slice(0, 16)}…, created ${b.createdAt}, zero secret bytes stored).`
+        : "No SLIP-0039 shard backup recorded for the active vault yet. Generate shards while the vault is unlocked.";
     }
     if (transportsEl) {
       transportsEl.replaceChildren(
@@ -183,6 +210,24 @@ export function mountSovereignRecoveryPanel(
 
   refreshBtn?.addEventListener("click", () => {
     void refreshStatus();
+  });
+
+  stationStrictPqcEl?.addEventListener("change", async () => {
+    const strictPqcOnly = stationStrictPqcEl.checked;
+    if (stationTlsStatusEl) {
+      stationTlsStatusEl.textContent = strictPqcOnly
+        ? "Switching Station to strict PQC-only (X25519MLKEM768)…"
+        : "Switching Station to phone-compatible Hybrid PQC TLS 1.3…";
+    }
+    try {
+      const view = await api.setStationStrictPqcOnly({ strictPqcOnly });
+      renderStatus(view);
+    } catch (err: unknown) {
+      stationStrictPqcEl.checked = !strictPqcOnly;
+      if (stationTlsStatusEl) {
+        stationTlsStatusEl.textContent = err instanceof Error ? err.message : String(err);
+      }
+    }
   });
 
   diagBtn?.addEventListener("click", async () => {
@@ -269,10 +314,16 @@ export function mountSovereignRecoveryPanel(
       }
       lastGenerated = res.result;
       renderGeneratedShards(res.result);
+      if (slipBackupStatusEl) {
+        const b = res.backupMetadata;
+        slipBackupStatusEl.textContent =
+          `Active vault recovery key backed up by ${b.groupThreshold}-of-${b.groupCount} SLIP-0039 shards ` +
+          `(ID #${b.identifier}, fingerprint ${b.fingerprintSha256.slice(0, 16)}…, created ${b.createdAt}, zero secret bytes stored).`;
+      }
       if (genStatusEl) {
         genStatusEl.textContent =
           `Generated ${res.result.groupThreshold}-of-${res.result.groupCount} group SLIP-0039 shards ` +
-          `(${res.result.secretBits}-bit secret, fingerprint ${res.result.masterSecretFingerprintSha256.slice(0, 16)}…, ` +
+          `for active vault recovery key (${res.result.secretBits}-bit secret, fingerprint ${res.result.masterSecretFingerprintSha256.slice(0, 16)}…, ` +
           `zero cloud escrow).`;
       }
     } catch (err: unknown) {
@@ -348,10 +399,50 @@ export function mountSovereignRecoveryPanel(
               ? " (passphrase or secret differs from generated fingerprint)"
               : "";
         restoreStatusEl.textContent =
-          `RESTORE OK — Reconstructed ${res.recoveredBits}-bit master secret from ${res.usedSharesCount} share(s) ` +
+          `RESTORE OK (unlocks real vault: ${res.unlocksRealVault ? "YES" : "NO"}) — Reconstructed ${res.recoveredBits}-bit vault recovery key from ${res.usedSharesCount} share(s) ` +
           `across ${res.usedGroupsCount}/${res.groupCount} group(s), fingerprint ${res.fingerprintSha256.slice(0, 16)}…${matchNote}`;
       } else {
         restoreStatusEl.textContent = `RESTORE REFUSED (${res.errorCode}): ${res.error}`;
+      }
+    } catch (err: unknown) {
+      if (restoreStatusEl) {
+        restoreStatusEl.textContent = err instanceof Error ? err.message : String(err);
+      }
+    }
+  });
+
+  redeemBtn?.addEventListener("click", async () => {
+    const mnemonics = (restoreInputEl?.value ?? "")
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    const passphrase = slipPassEl?.value ?? "";
+    const newPassphrase = newPassEl?.value ?? "";
+    if (mnemonics.length === 0) {
+      if (restoreStatusEl) {
+        restoreStatusEl.textContent = "Paste your SLIP-0039 share mnemonics before redeeming vault access.";
+      }
+      return;
+    }
+    if (restoreStatusEl) {
+      restoreStatusEl.textContent = "Redeeming SLIP-0039 shards to unlock and recover encrypted vault…";
+    }
+    try {
+      const res = await api.slip39RecoverVault({
+        mnemonics,
+        passphrase,
+        ...(newPassphrase.length > 0 ? { newPassphrase } : {}),
+      });
+      if (!restoreStatusEl) return;
+      if (res.ok) {
+        if (newPassEl) newPassEl.value = "";
+        restoreStatusEl.textContent =
+          `VAULT RECOVERED via SLIP-0039 (unlocked: ${res.unlocked ? "YES" : "relaunching"}, ` +
+          `OS keyring rebound: ${res.reboundToKeyring ? "YES" : "NO"}, ` +
+          `new passphrase bound: ${res.passphraseSet ? "YES" : "NO"}).`;
+        void refreshStatus();
+      } else {
+        restoreStatusEl.textContent = `VAULT RECOVERY REFUSED (${res.errorCode}): ${res.error}`;
       }
     } catch (err: unknown) {
       if (restoreStatusEl) {

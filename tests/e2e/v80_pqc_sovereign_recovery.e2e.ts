@@ -299,6 +299,7 @@ describe("Phase v8.0 Track 1 Dual-Mode E2E: Settings Sovereign Recovery & PQC Tr
 
         const statusRes = (await requireRpc("sovereignRecovery.status")({}, noEvents)) as {
           pqcTls: { tlsHybridGroupSupported: boolean; fips203MlKem768Supported: boolean; requiredGroup: string };
+          stationTls: { mode: string; strictPqcOnly: boolean; ecdhCurve: string };
           anlifeCipherSuite: string;
           mlKemCiphertextBytes: number;
           slip39WordlistCount: number;
@@ -307,6 +308,9 @@ describe("Phase v8.0 Track 1 Dual-Mode E2E: Settings Sovereign Recovery & PQC Tr
         expect(statusRes.pqcTls.tlsHybridGroupSupported).toBe(true);
         expect(statusRes.pqcTls.fips203MlKem768Supported).toBe(true);
         expect(statusRes.pqcTls.requiredGroup).toBe("X25519MLKEM768");
+        expect(statusRes.stationTls.mode).toBe("hybrid-compatible");
+        expect(statusRes.stationTls.strictPqcOnly).toBe(false);
+        expect(statusRes.stationTls.ecdhCurve).toBe("X25519MLKEM768:X25519:P-256");
         expect(statusRes.anlifeCipherSuite).toBe("x25519+ml-kem-768+hkdf-sha256+aes-256-gcm");
         expect(statusRes.mlKemCiphertextBytes).toBe(1088);
         expect(statusRes.slip39WordlistCount).toBe(1024);
@@ -389,7 +393,7 @@ describe("Phase v8.0 Track 1 Dual-Mode E2E: Settings Sovereign Recovery & PQC Tr
         expect(failRes.ok).toBe(false);
         expect(failRes.errorCode).toBe("INSUFFICIENT_MEMBERS");
 
-        // Full quorum restores exact fingerprint
+        // Full quorum restores exact fingerprint AND unlocks real vault recovery envelope
         const okRes = (await requireRpc("sovereignRecovery.slip39TestRestore")(
           {
             mnemonics: [s0, s1a, s1b],
@@ -397,8 +401,9 @@ describe("Phase v8.0 Track 1 Dual-Mode E2E: Settings Sovereign Recovery & PQC Tr
             expectedFingerprintSha256: generatedResult?.masterSecretFingerprintSha256,
           },
           noEvents,
-        )) as { ok: boolean; recoveredBits?: number; matchesExpected?: boolean };
+        )) as { ok: boolean; unlocksRealVault?: boolean; recoveredBits?: number; matchesExpected?: boolean };
         expect(okRes.ok).toBe(true);
+        expect(okRes.unlocksRealVault).toBe(true);
         expect(okRes.recoveredBits).toBe(256);
         expect(okRes.matchesExpected).toBe(true);
         return;
@@ -521,6 +526,7 @@ describe("Phase v8.0 Track 1 Dual-Mode E2E: Settings Sovereign Recovery & PQC Tr
         const restoreText = await settingsCdp.eval<string>(
           "document.getElementById('sovereign-slip39-restore-status')?.textContent || ''",
         );
+        expect(restoreText).toContain("unlocks real vault: YES");
         expect(restoreText).toContain("exact fingerprint match!");
 
         // 5. Assert zero console errors and zero uncaught page exceptions

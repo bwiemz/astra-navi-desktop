@@ -437,8 +437,30 @@ export const ConfigSchema = z.object({
       /** Other devices on the home network may talk to her through a page she serves. */
       station: z.boolean().default(false),
       stationPort: z.number().int().min(1024).max(65535).default(47821),
+      /** Opt-in strict X25519MLKEM768-only TLS on Station (default false for phone/browser TLS 1.3 compat). */
+      stationStrictPqcOnly: z.boolean().default(false),
       /** Reminders are also sent to the paired phone (KDE Connect) when one is in reach. */
       pingPhone: z.boolean().default(false),
+    })
+    .prefault({}),
+  /** Non-secret metadata tracking active sovereign recovery shard backups (ZERO secret bytes). */
+  sovereignRecovery: z
+    .object({
+      slip39Backup: z
+        .object({
+          fingerprintSha256: z.string().regex(/^[0-9a-f]{64}$/),
+          identifier: z.number().int().min(0).max(65535),
+          groupThreshold: z.number().int().min(1).max(16),
+          groupCount: z.number().int().min(1).max(16),
+          groups: z
+            .array(z.object({ label: z.string().max(64), memberThreshold: z.number().int().min(1).max(16), memberCount: z.number().int().min(1).max(16) }))
+            .max(16),
+          extendable: z.boolean(),
+          hasPassphrase: z.boolean(),
+          createdAt: z.string().max(64),
+        })
+        .nullable()
+        .default(null),
     })
     .prefault({}),
   /**
