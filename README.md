@@ -2,15 +2,19 @@
 
 **A friendly 3D AI companion and personal assistant that lives on your own computer.**
 
+> **Public Beta:** Astra Navi Desktop is in active public beta (`pre-release`). All downloads on
+> the Releases page are signed beta builds that are still evolving.
+
 Astra Navi talks with you by text or natural voice, remembers what you tell her, helps organize
 files, notes, reminders, and daily tasks, and connects to your phone — all **without an account, a
 subscription, or sending your private life to the cloud**.
 
 [![Watch the Astra Navi Desktop live demo](docs/media/astra-navi-demo.gif)](docs/media/astra-navi-demo.mp4)
 
-*Click the preview above to watch the full HD demo
-([docs/media/astra-navi-demo.mp4](docs/media/astra-navi-demo.mp4)) — recorded live inside Astra
-Navi Desktop running locally on a single PC.*
+*Click the preview above for the full HD video
+([docs/media/astra-navi-demo.mp4](docs/media/astra-navi-demo.mp4)) — showing Guided Setup with the
+Small brain (~2.7 GB, ~4 min download at 100 Mbps), Settings comfort modes, and a finished everyday
+task (saving a grocery list with the ask-first preview card and one-click Undo).*
 
 ---
 
@@ -22,11 +26,11 @@ Navi Desktop running locally on a single PC.*
   character (or drop in your own VRM, MMD, or 2D avatar anytime).
 - **Talk or type naturally:** Chat in a quiet corner window, speak out loud, or interrupt her
   mid-sentence just like talking to a real person.
-- **Helpful with real everyday work:** Summarize notes, check your schedule, set reminders, tidy
-  messy folders, search your files, or walk you through tricky apps step by step with on-screen
+- **Helpful with real everyday work:** Save lists, summarize notes, check your schedule, set
+  reminders, search your files, or walk through unfamiliar apps step by step with on-screen
   **"Show Me How"** hints.
 - **Always asks before changing anything:** Before Astra edits a file or runs an action, she shows
-  a clear plain-English preview card and saves a backup snapshot so you can undo with one click.
+  a clear preview card and saves a backup snapshot so you can undo with one click.
 - **Stays out of your way during games and calls:** Automatic **Game Mode** frees your graphics
   card and quiets notifications while you play, present, or focus.
 - **Works across your devices:** Pair your Android phone or iPhone with a quick QR code so Astra
@@ -38,10 +42,10 @@ Navi Desktop running locally on a single PC.*
 
 You do **not** need programming experience, a terminal, or a developer account to use Astra Navi.
 
-### 1. Download the Installer
+### 1. Download the Beta Installer
 
 Open the [GitHub Releases page](https://github.com/bwiemz/astra-navi-desktop/releases) and download
-the file for your computer:
+the file for your computer (desktop installers are roughly **300–670 MB**):
 
 | Your Computer | File to Download | How to Open |
 | --- | --- | --- |
@@ -55,28 +59,32 @@ the file for your computer:
 Need help with Windows SmartScreen, macOS Gatekeeper, or Linux AppImages? Follow the illustrated
 walkthrough in **[Getting Started](docs/GETTING_STARTED.md)**.
 
-### 2. Follow the 60-Second Setup Wizard
+### 2. Run Guided Setup (Under a Minute to Pick, Plus One-Time Brain Download)
 
-The first time you open Astra Navi, a short 4-step wizard handles everything for you:
+The first time you open Astra Navi, a short 4-step wizard walks you through setup:
 
-1. **Pick Your AI Brain:** Astra checks your computer automatically and recommends a local AI
-   model in plain English. Click **Download & Prepare Brain** (you can pause and resume anytime),
+1. **Pick Your AI Brain:** Astra checks your computer and recommends a local brain size in plain
+   English. Click **Download & Prepare Brain** (pausable and resumable anytime), use **Quick-Start
+   Download** to begin chatting in under a minute while the full brain finishes in the background,
    or connect Ollama or LM Studio if you already use them.
 2. **Choose Character & Voice:** Keep the built-in **Astra Navi** 3D companion or import your own
    avatar, pick your language, and preview voices.
-3. **Optional Hands-Free Voice & Helpers:** Everything extra (wake word, voice recognition, screen
-   description, memory search) stays **Off** until you choose to enable it.
-4. **Safety Check:** Astra verifies your privacy defaults and lets you choose a comfort level:
-   **Companion** (chat & voice only), **Desktop Helper** (+ screen & calendar), or **Full Ship AI**
-   (+ desktop tools and background missions).
+3. **Optional Hands-Free Voice & Helpers:** Extra helpers (wake word, hearing, voice, screen
+   description, memory search) stay **Off** until you choose to enable them.
+4. **Safety & Ready Check:** Astra runs a quick built-in policy audit to verify your local-first
+   privacy defaults before launching.
+
+Right after setup, you can switch comfort modes anytime on the **Settings** page under **Quick
+Posture Presets**: **Companion** (chat & voice only), **Desktop Helper** (+ screen & calendar), or
+**Full Ship AI** (+ desktop tools and background missions).
 
 ### 3. Say Hello!
 
 Click Astra's chat bubble or microphone button and try asking things like:
 
+- *"Save a 3-item grocery list (apples, coffee, oatmeal) to ~/Desktop/grocery-list.txt."*
 - *"Remind me in 20 minutes to stretch and grab water."*
 - *"Remember that I prefer metric units and short checklists."*
-- *"Help me organize the files in my Downloads folder."*
 - *"Check my schedule for today and summarize what's coming up."*
 - *"Show me how to export a PDF without clicking anything for me."*
 
@@ -84,16 +92,18 @@ Click Astra's chat bubble or microphone button and try asking things like:
 
 ## Will It Run on My Computer?
 
-Astra Navi adapts automatically to what you have — even laptops without a gaming graphics card:
+The desktop app installer is **300–670 MB** (~1–1.5 GB installed). Your one-time local brain
+download depends on your computer — even ordinary laptops without a gaming graphics card work:
 
-| Computer Type | Recommended Brain | Experience |
-| --- | --- | --- |
-| **Everyday Laptop or Older PC** (CPU or 8 GB graphics card) | **Small** (~2.7 GB download) | Fast everyday chat, notes, reminders, and quick helpers |
-| **Modern Gaming PC** (12–16 GB graphics card) | **Standard** (~5.7 GB download) | Great balance of speed, memory, and everyday desktop tasks |
-| **High-End PC / Workstation** (24–32+ GB graphics card) | **Large** (~16.6 GB download) | Deep multi-step reasoning, long memory, and coding help |
+| Computer Type | Min RAM | Graphics Card | Free Disk Space | Brain Download & Typical Time (100 Mbps) |
+| --- | --- | --- | --- | --- |
+| **Everyday Laptop / Older PC** | 8 GB *(16 GB rec.)* | Not required *(or 6–8 GB GPU)* | **~6 GB free** | **Small** (~2.7 GB, **~4 min**) |
+| **Modern Gaming PC** | 16 GB | 12–16 GB GPU | **~10 GB free** | **Standard** (~5.7 GB, **~8 min**) |
+| **High-End PC / Workstation** | 32 GB | 24–32+ GB GPU | **~22 GB free** | **Large** (~16.6 GB, **~22 min**) |
 
-Already run an AI server on your computer or home network (like Ollama or LM Studio), or prefer to
-connect your own Claude, ChatGPT, or Gemini key for selected tasks? You can turn those on anytime
+Optional helpers (voice, hearing, screen description, memory search) add up to **~1.2 GB** only if
+you enable them (optional Python voices add ~8.5 GB). Already use Ollama or LM Studio, or want to
+connect your own Claude, ChatGPT, or Gemini key for specific tasks? You can turn those on anytime
 in **Settings** — they stay completely **Off by default**.
 
 ---
@@ -102,12 +112,13 @@ in **Settings** — they stay completely **Off by default**.
 
 - **Your memories belong to you:** Open **Settings → Memory & Files** anytime to read, edit, pin,
   export, or delete anything Astra remembers — including one-click **Forget Last Turn**.
-- **Locked on your drive:** Local notes, chats, and settings stay sealed with AES-256-GCM (`EncryptedStore`, Live (M2))
-  unlocked by your OS keyring or passphrase, with printable recovery options when switching PCs.
+- **Locked on your drive:** Your notes, chats, and settings are encrypted locally on your computer
+  and unlocked by your OS keyring or passphrase, with printable recovery options when switching
+  PCs.
 - **Automatic private zones:** Password managers, private/incognito browser windows, banking
   sites, and sensitive folders are excluded automatically and never sent to any cloud service.
 - **No silent cloud uploads:** If you ever opt into a cloud model, Astra asks your permission
-  first, scrubs passwords and personal details, and displays a clear badge whenever a turn leaves
+  first, scrubs passwords and personal details, and shows a clear badge whenever a turn leaves
   your PC.
 - **Honest answers & healthy boundaries:** Astra checks her own actions before claiming she did
   something, admits when she is unsure, and avoids manipulative or needy companion behavior.
@@ -116,7 +127,7 @@ in **Settings** — they stay completely **Off by default**.
 
 ## Where Astra Navi Runs
 
-| Device | Current Support |
+| Device | Current Beta Support |
 | --- | --- |
 | **Linux** (Wayland & X11) | Full desktop companion, voice, desktop tools, and optional sandboxes |
 | **Windows 11** (64-bit) | Full desktop companion, voice, desktop tools, and backup snapshots |
@@ -132,17 +143,17 @@ WebAssembly plugins run on Windows, macOS, and Linux.
 
 ## Explore Deeper Guides
 
-Want step-by-step help, a full list of features, or the engineering details under the hood? Every
-topic has its own dedicated page:
+Want step-by-step screenshots, a full feature breakdown, or the engineering details under the hood?
+Every topic has its own dedicated page:
 
 | Guide | Best For |
 | --- | --- |
-| **[Getting Started Guide](docs/GETTING_STARTED.md)** | First-time users: installing, setup wizard, voice, phone pairing, backups, and FAQ |
-| **[Full Capabilities Guide](docs/CAPABILITIES.md)** | Exploring everything Astra can do across voice, memory, automation, smart home, and devices |
+| **[Getting Started Guide](docs/GETTING_STARTED.md)** | Illustrated walkthrough: installing, Guided Setup, voice, phone pairing, backups, and FAQ |
+| **[Full Capabilities Guide](docs/CAPABILITIES.md)** | Everything Astra can do across voice, memory, automation, smart home, and devices |
 | **[How It Works & Technical Architecture](docs/HOW_IT_WORKS.md)** | Power users & developers: architecture diagrams, AI engines, GPU benchmarks, cryptography, CLI, and building from source |
-| **[Security Model](SECURITY.md)** | Detailed threat model, permission boundaries, prompt-injection defenses, and sandboxing |
-| **[Privacy Policy](PRIVACY.md)** | Exact file-by-file breakdown of what is stored locally and when anything leaves your PC |
-| **[Verified Claims Ledger](docs/CLAIMS.md)** | Every feature claim mapped to exact source code, proving tests, and honest boundaries |
+| **[Security Model](SECURITY.md)** | Threat model, permission boundaries, prompt-injection defenses, and sandboxing |
+| **[Privacy Policy](PRIVACY.md)** | Exact file-by-file breakdown of local storage and opt-in network behavior |
+| **[Verified Claims Ledger](docs/CLAIMS.md)** | Every feature claim mapped to source code, proving tests, and honest boundaries |
 | **[Live GPU Benchmarks](evals/results/BENCHMARKS.md)** | Measured local model accuracy, speed, safety scores, and VRAM footprints |
 
 ---
@@ -150,9 +161,10 @@ topic has its own dedicated page:
 ## For Developers & Contributors
 
 Astra Navi Desktop is open-source (**MIT license** for code; see [LICENSE](LICENSE) and
-[NOTICE.md](NOTICE.md) for the bundled **Astra Navi** v3.0.0 avatar license). Automated CI checks
+[NOTICE.md](NOTICE.md) for the bundled **Astra Navi** v3.0.0 avatar license). Local storage seals
+user state at rest with AES-256-GCM (`EncryptedStore`, Live (M2)), and offline CI verifies
 **<!-- counts:unit -->973<!-- /counts -->** unit test files and
-**<!-- counts:e2e -->108<!-- /counts -->** end-to-end security and runtime files strictly offline.
+**<!-- counts:e2e -->108<!-- /counts -->** end-to-end security and runtime files.
 
 To run from source, use the `astra` terminal CLI, or contribute code, see
 **[How It Works — Building & Developing from Source](docs/HOW_IT_WORKS.md#5-building-and-developing-from-source)**
