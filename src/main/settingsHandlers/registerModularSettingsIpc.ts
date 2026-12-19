@@ -101,6 +101,10 @@ export function registerModularSettingsIpc(ctx: {
     expressiveTtsStatus: deps.expressiveTtsStatus,
     smartTurnStatus: deps.smartTurnStatus,
     configureSmartTurn: deps.configureSmartTurn,
+    duplexVoiceStatus: deps.duplexVoiceStatus,
+    configureDuplexVoice: deps.configureDuplexVoice,
+    probeDuplexSpeechEndpoint: deps.probeDuplexSpeechEndpoint,
+    resolveDuplexTask: deps.resolveDuplexTask,
     dataDir: deps.dataDir,
   });
 

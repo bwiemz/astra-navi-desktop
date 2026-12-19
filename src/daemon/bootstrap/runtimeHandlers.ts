@@ -323,6 +323,9 @@ export function createDaemonRuntimeHandlers(
     overrides: options.buildWatchOverrides,
   });
 
+  let getReflexShmemControlPlane: () => ReturnType<V5RuntimeHandlers["realtimeReflex"]["getShmemControlPlane"]> | null =
+    () => null;
+
   const voiceAudio = createVoiceAudioHandlers({
     config,
     dataPath,
@@ -339,6 +342,7 @@ export function createDaemonRuntimeHandlers(
     getBuildWatch: () => watchSupervisor.supervisor(),
     getStandingOrders: () => daemon.getStandingOrders(),
     getResourceGovernor: () => daemon.getResourceGovernor(),
+    getShmemControlPlane: () => getReflexShmemControlPlane(),
     getIpcServer: () => daemon.getIpcServer(),
     setHandsOff: (off) => daemon.setHandsOff(off),
     isScreenLocked: () => daemon.isLocked() || ctx.isScreenLocked(),
@@ -383,6 +387,7 @@ export function createDaemonRuntimeHandlers(
       ? { visionCaptureIntervalMs: options.visionCaptureIntervalMs }
       : {}),
   });
+  getReflexShmemControlPlane = () => v5Handlers.realtimeReflex.getShmemControlPlane();
 
   const configRecovery = createConfigRecoveryHandlers({
     config,

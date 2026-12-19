@@ -258,6 +258,13 @@ import type {
   SyncStatusSnapshot,
 } from "./handlers/syncConnectorsHandlers.ts";
 import type { HearingTranscriber, VoiceAudioController } from "./handlers/voiceAudioHandlers.ts";
+import type {
+  DuplexTaskResolveRequest,
+  DuplexTaskResolveResult,
+  DuplexVoiceConfigureRequest,
+  DuplexVoiceProbeResult,
+  DuplexVoiceStatusView,
+} from "../shared/nativeVoiceIpc.ts";
 import type { RoomProtocolsController } from "./handlers/roomProtocolsHandlers.ts";
 import type { WorldProactivityController } from "./handlers/worldProactivityHandlers.ts";
 import type { ProjectGraphController } from "./handlers/projectGraphHandlers.ts";
@@ -2969,6 +2976,18 @@ export class AstraDaemon {
   }
   canHearSpeech(): boolean {
     return this.voiceAudio.canHearSpeech();
+  }
+  getDuplexVoiceStatus(): DuplexVoiceStatusView {
+    return this.voiceAudio.getDuplexVoiceStatus();
+  }
+  async configureDuplexVoice(patch: DuplexVoiceConfigureRequest): Promise<DuplexVoiceStatusView> {
+    return this.voiceAudio.configureDuplexVoice(patch);
+  }
+  async probeDuplexSpeechEndpoint(endpointUrl?: string): Promise<DuplexVoiceProbeResult> {
+    return this.voiceAudio.probeDuplexSpeechEndpoint(endpointUrl);
+  }
+  resolveDuplexTask(req: DuplexTaskResolveRequest): DuplexTaskResolveResult {
+    return this.voiceAudio.resolveDuplexTask(req);
   }
   private readonly mayDownloadHelper: MayDownloadHelper = (key) =>
     this.cloudCascade.mayDownloadHelper(key);

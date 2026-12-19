@@ -112,4 +112,152 @@ export const SMART_TURN_NODES: readonly PanelNode[] = [
       ],
     ],
   ],
+  [
+    "div",
+    {
+      id: "duplex-voice-root",
+      class: "mcp-group",
+      "data-panel": "thinker-talker-duplex-v81",
+    },
+    [
+      ["h3", null, ["Full-Duplex Thinker-Talker Voice (v8.1 Policy-Split)"]],
+      [
+        "p",
+        { class: "note" },
+        [
+          "Policy-split discrete text/tool control plane (ShadowIfc acoustic provenance + MCP10 dual-gate + immutable GBNF) feeding policy-cleared prosody streams to a streaming Talker (< 250 ms TTFA target, < 40 ms Realtime-Venus <|turn_eos|> barge-in) with Gander/Sage ShmemControlPlane 60 Hz reflex interop.",
+        ],
+      ],
+      [
+        "div",
+        { class: "backup-actions" },
+        [
+          [
+            "span",
+            { id: "duplex-speech-probe-badge", class: "mcp-badge mcp-badge-off" },
+            ["/v1/audio/speech: Not Probed"],
+          ],
+          [
+            "span",
+            { id: "duplex-talker-backend-badge", class: "mcp-badge mcp-badge-on" },
+            ["Talker: Apache-2.0 Streaming PCM Cascade"],
+          ],
+          [
+            "span",
+            { id: "duplex-shmem-badge", class: "mcp-badge mcp-badge-off" },
+            ["SHM Reflex Duplex: Standby"],
+          ],
+          [
+            "span",
+            { id: "duplex-latency-badge", class: "mcp-badge mcp-badge-off" },
+            ["TTFA: — ms · Barge-In: — ms"],
+          ],
+        ],
+      ],
+      [
+        "div",
+        { class: "mcp-card" },
+        [
+          [
+            "label",
+            { class: "row", for: "duplex-endpoint-input" },
+            [
+              ["span", { class: "what" }, ["Local /v1/audio/speech endpoint (optional)"]],
+              [
+                "input",
+                {
+                  id: "duplex-endpoint-input",
+                  type: "text",
+                  placeholder: "http://127.0.0.1:8080",
+                  autocomplete: "off",
+                  spellcheck: "false",
+                },
+              ],
+              [
+                "span",
+                { class: "why" },
+                [
+                  "Strictly loopback HTTP or pinned private-LAN HTTPS. When /v1/audio/speech is unavailable, Astra stays on the local Apache-2.0 streaming PCM cascade.",
+                ],
+              ],
+            ],
+          ],
+          [
+            "div",
+            { class: "backup-actions" },
+            [
+              [
+                "button",
+                { id: "duplex-probe-btn", type: "button", class: "quiet" },
+                ["Probe /v1/audio/speech"],
+              ],
+              [
+                "button",
+                { id: "duplex-resolve-keep-btn", type: "button", class: "quiet" },
+                ["Gander: Barge-In (Keep Reflex)"],
+              ],
+              [
+                "button",
+                { id: "duplex-resolve-cancel-btn", type: "button", class: "quiet" },
+                ["Gander: Cancel Speech & Reflex"],
+              ],
+            ],
+          ],
+          [
+            "label",
+            { class: "row switch", for: "duplex-hibiki-optin-toggle" },
+            [
+              [
+                "input",
+                {
+                  id: "duplex-hibiki-optin-toggle",
+                  type: "checkbox",
+                },
+              ],
+              ["span", { class: "what" }, ["BYO Hibiki/Mimi Talker opt-in (CC-BY-4.0, never bundled)"]],
+              [
+                "span",
+                { class: "why" },
+                [
+                  "Default OFF. Enables user-supplied Hibiki/Mimi CC-BY-4.0 weights ONLY when a probed local/pinned-LAN endpoint exposes /v1/audio/speech.",
+                ],
+              ],
+            ],
+          ],
+          [
+            "label",
+            { class: "row switch", for: "duplex-noisy-fallback-toggle" },
+            [
+              [
+                "input",
+                {
+                  id: "duplex-noisy-fallback-toggle",
+                  type: "checkbox",
+                  checked: "",
+                },
+              ],
+              ["span", { class: "what" }, ["Noisy-room auto-fallback kill criterion (> 1.0 pt -> v7 cascade)"]],
+              [
+                "span",
+                { class: "why" },
+                [
+                  "Automatically keeps or reverts to v7 cascaded smart-turn-v3 STT->LLM->TTS whenever native libmtmd audio-in is absent or noisy-room tool error rate degrades > 1.0 pt.",
+                ],
+              ],
+            ],
+          ],
+          [
+            "p",
+            {
+              id: "duplex-status-line",
+              class: "why",
+              role: "status",
+              "aria-live": "polite",
+            },
+            ["Full-Duplex Thinker-Talker Voice ready (Apache-2.0 streaming PCM cascade default)."],
+          ],
+        ],
+      ],
+    ],
+  ],
 ];
