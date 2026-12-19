@@ -450,19 +450,23 @@ describe("Phase v8.3 Track 2: RCT-Backed Anti-Dependency & Epistemic-Honesty Flo
       isScreenLocked: () => locked,
     });
     const rpcs = ctrl.buildRpcHandlers();
+    const rpcCtx = { emitEvent: () => undefined };
 
-    const recOk = (await rpcs["flourishing.recordSession"]?.({
-      localHour: 2,
-      durationMinutes: 30,
-      turnCount: 10,
-      disclosureScore: 0.9,
-    })) as { ok: boolean };
+    const recOk = (await rpcs["flourishing.recordSession"]?.(
+      {
+        localHour: 2,
+        durationMinutes: 30,
+        turnCount: 10,
+        disclosureScore: 0.9,
+      },
+      rpcCtx,
+    )) as { ok: boolean };
     expect(recOk.ok).toBe(true);
 
     locked = true;
     ctrl.releaseLockedCaches();
 
-    const lockedStatus = (await rpcs["flourishing.status"]?.({})) as {
+    const lockedStatus = (await rpcs["flourishing.status"]?.({}, rpcCtx)) as {
       vaultLocked: boolean;
       summary: { totalSessions: number; sealedFileExists: boolean };
     };
@@ -470,14 +474,17 @@ describe("Phase v8.3 Track 2: RCT-Backed Anti-Dependency & Epistemic-Honesty Flo
     expect(lockedStatus.summary.totalSessions).toBe(0);
     expect(lockedStatus.summary.sealedFileExists).toBe(false);
 
-    const lockedCfg = (await rpcs["flourishing.configure"]?.({ nocturnalStartHour: 21 })) as {
+    const lockedCfg = (await rpcs["flourishing.configure"]?.(
+      { nocturnalStartHour: 21 },
+      rpcCtx,
+    )) as {
       ok: boolean;
       code: string;
     };
     expect(lockedCfg.ok).toBe(false);
     expect(lockedCfg.code).toBe("VAULT_LOCKED");
 
-    const lockedReset = (await rpcs["flourishing.resetHistory"]?.({})) as {
+    const lockedReset = (await rpcs["flourishing.resetHistory"]?.({}, rpcCtx)) as {
       ok: boolean;
       code: string;
     };
@@ -486,22 +493,31 @@ describe("Phase v8.3 Track 2: RCT-Backed Anti-Dependency & Epistemic-Honesty Flo
 
     // Fail-closed validation on invalid RPC inputs even when unlocked
     locked = false;
-    const badCfg = (await rpcs["flourishing.configure"]?.({ nocturnalStartHour: "bad" })) as {
+    const badCfg = (await rpcs["flourishing.configure"]?.(
+      { nocturnalStartHour: "bad" },
+      rpcCtx,
+    )) as {
       ok: boolean;
       code: string;
     };
     expect(badCfg.ok).toBe(false);
     expect(badCfg.code).toBe("INVALID_CONFIG");
 
-    const badSession = (await rpcs["flourishing.recordSession"]?.({
-      durationMinutes: -5,
-      turnCount: 3,
-      disclosureScore: 2,
-    })) as { ok: boolean; code: string };
+    const badSession = (await rpcs["flourishing.recordSession"]?.(
+      {
+        durationMinutes: -5,
+        turnCount: 3,
+        disclosureScore: 2,
+      },
+      rpcCtx,
+    )) as { ok: boolean; code: string };
     expect(badSession.ok).toBe(false);
     expect(badSession.code).toBe("INVALID_CONFIG");
 
-    const badAudit = (await rpcs["flourishing.auditReply"]?.({ candidateReply: 123 })) as {
+    const badAudit = (await rpcs["flourishing.auditReply"]?.(
+      { candidateReply: 123 },
+      rpcCtx,
+    )) as {
       ok: boolean;
       code: string;
     };

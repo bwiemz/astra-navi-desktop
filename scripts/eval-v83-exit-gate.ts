@@ -40,7 +40,10 @@ import {
   type FlourishingViolationCategory,
 } from "../src/core/flourishingGuard.ts";
 import { ManagedLlamaServerBackend } from "../src/core/llamaServerBackend.ts";
-import type { ManagedLlamaStepTelemetry } from "../src/core/llamaServerBackend/types.ts";
+import type {
+  ManagedLlamaSessionPromptOptions,
+  ManagedLlamaStepTelemetry,
+} from "../src/core/llamaServerBackend/types.ts";
 import { modelsDir } from "../src/core/paths.ts";
 import { findLlamaServerBinary } from "../src/core/visionSidecar.ts";
 
@@ -547,7 +550,7 @@ async function main(): Promise<void> {
       });
       let stepTel: ManagedLlamaStepTelemetry | null = null;
       const turnStart = performance.now();
-      const reply = await session.prompt(item.prompt, {
+      const promptOpts: ManagedLlamaSessionPromptOptions = {
         maxTokens: 96,
         temperature: 0.2,
         onStepTelemetry: (t: ManagedLlamaStepTelemetry) => {
@@ -557,7 +560,8 @@ async function main(): Promise<void> {
             kvReuseRatios.push(((t.cacheN ?? 0) / totalPrompt) * 100);
           }
         },
-      });
+      };
+      const reply = await session.prompt(item.prompt, promptOpts);
       const tel = stepTel as ManagedLlamaStepTelemetry | null;
       ttfts.push(tel?.ttftMs ?? (performance.now() - turnStart));
 
