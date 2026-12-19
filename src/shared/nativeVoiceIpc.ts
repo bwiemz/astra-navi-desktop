@@ -396,7 +396,8 @@ export interface SmartTurnStatusView {
 export type DuplexTalkerBackendKind =
   | "llama-server-audio-speech"
   | "llama-server-audio-speech-hibiki-mimi"
-  | "apache2-streaming-pcm-cascade";
+  | "apache2-streaming-pcm-cascade"
+  | "unavailable";
 
 export type DuplexInputPipelineMode =
   | "cascaded-smart-turn-v3"
@@ -423,6 +424,7 @@ export interface DuplexVoiceProbeResult {
 
 export interface DuplexVoiceConfigureRequest {
   enabled?: boolean;
+  bargeIn?: boolean;
   speechEndpointUrl?: string;
   hibikiMimiByoOptIn?: boolean;
   noisyRoomAutoFallback?: boolean;
@@ -464,7 +466,11 @@ export interface DuplexShmemStatusView {
 
 export interface DuplexVoiceStatusView {
   enabled: boolean;
+  bargeInEnabled: boolean;
   activeTalkerBackend: DuplexTalkerBackendKind;
+  activeTtsEngineName: string;
+  realTtsBackendAvailable: boolean;
+  unavailableReason: string | null;
   preferredTalkerMode: DuplexPreferredTalkerMode;
   inputPipelineMode: DuplexInputPipelineMode;
   speechEndpointUrl: string;

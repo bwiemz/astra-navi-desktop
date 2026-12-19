@@ -8,8 +8,14 @@ import type {
   TokenBias,
 } from "node-llama-cpp";
 import type { DataRoutingPolicy } from "./dataRoutingPolicy.ts";
+import {
+  DEFAULT_EXECUTION_ENGINE_PROFILE,
+  isExecutionEngineProfileId,
+  type ExecutionEngineProfileId,
+} from "./executionEngineProfile.ts";
 import type { ExclusionPolicy } from "./exclusionPolicy.ts";
-import type { ComputeBackend, HardwareProfile } from "./hardwareTuner.ts";
+import type { HardwareProfile } from "./hardwareTuner.ts";
+import type { ExecutionEngineCapabilities } from "./llamaServerBackend/executionEngineProbe.ts";
 import type { ModelCallGate } from "./modelCallGate.ts";
 import type { ModelBinding, ModelRouter, TaskRoutingContext } from "./modelRouter.ts";
 import {
@@ -19,7 +25,6 @@ import {
   type BrainChoice,
   type ReasoningHistoryRule,
   type ResolvedModel,
-  type resolveMtpLaunchConfig,
 } from "./models.ts";
 import type { OfflineCoordinator } from "./offlineCoordinator.ts";
 import {
@@ -193,6 +198,7 @@ export class LocalEngine {
   private dataRoutingPolicy?: DataRoutingPolicy;
   private offlineCoordinator?: OfflineCoordinator;
   private activeTaskId: string;
+  private executionEngineProfileOverride: ExecutionEngineProfileId | null = null;
   private activeTaskContext: TaskRoutingContext = {};
   /** The context `setActiveTask` was given, before the session lock is added. */
   private activeTaskBaseContext: TaskRoutingContext = {};
@@ -299,6 +305,7 @@ export class LocalEngine {
   private sessionHost(): SessionManagerHost {
     return {
       getOptions: () => this.options,
+      getExecutionEngineProfile: () => this.getExecutionEngineProfile(),
       isDisposed: () => this.disposed,
       getLoaded: () => this.loaded,
       getLastTotalVramBytes: () => this.lastTotalVramBytes,
@@ -1173,21 +1180,32 @@ export class LocalEngine {
     return prepareHistoryForNextUserTurn(this.sessionHost(), options);
   }
 
+  /** Returns the active Phase v8.2 execution engine profile configured on this engine. */
+  getExecutionEngineProfile(): ExecutionEngineProfileId {
+    if (this.executionEngineProfileOverride) return this.executionEngineProfileOverride;
+    const raw =
+      this.options.getExecutionEngineProfile?.() ??
+      this.options.executionEngineProfile ??
+      (this.options.inference as { executionEngineProfile?: unknown } | undefined)
+        ?.executionEngineProfile;
+    return isExecutionEngineProfileId(raw) ? raw : DEFAULT_EXECUTION_ENGINE_PROFILE;
+  }
+
+  /** Updates the live execution engine profile (e.g. from Settings `executionEngine.select`). */
+  setExecutionEngineProfile(profile: ExecutionEngineProfileId | null): void {
+    this.executionEngineProfileOverride =
+      profile && isExecutionEngineProfileId(profile) ? profile : null;
+  }
+
   /**
-   * Produces a native `llama-server` / `llama.cpp` launch plan for the configured model & hardware
-   * profile, including `--spec-type draft-mtp` (Q8_0 main sequence KV + unquantized `f16` MTP draft
-   * cache), Vulkan Flash-Attention V-cache guards, hybrid KV sizing, and MoE CPU offloading.
+   * Produces a native `llama-server` / `llama.cpp` launch plan for the configured model, hardware
+   * profile, and active Phase v8.2 `executionEngineProfile`.
    */
-  buildLlamaServerLaunchPlan(profile?: HardwareProfile): {
-    modelPath: string;
-    label: string;
-    args: string[];
-    mtp: ReturnType<typeof resolveMtpLaunchConfig>;
-    computeBackend: ComputeBackend;
-    backendFallbackOrder: ComputeBackend[];
-    flashAttentionSafe: boolean;
-  } {
-    return buildLlamaServerLaunchPlan(this.sessionHost(), profile);
+  buildLlamaServerLaunchPlan(
+    profile?: HardwareProfile,
+    capabilities?: ExecutionEngineCapabilities | null,
+  ) {
+    return buildLlamaServerLaunchPlan(this.sessionHost(), profile, capabilities);
   }
 
   private async filterHistoryForCloud(

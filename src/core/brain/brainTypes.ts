@@ -12,6 +12,7 @@ import type { LoopbackHttpHealthProbe } from "../coactRouter.ts";
 import type { CompanionStateStore } from "../companionState.ts";
 import type { ConfigStore } from "../config.ts";
 import type { ConformalCalibrationStore } from "../conformalCalibration.ts";
+import type { ExecutionEngineController } from "../executionEngineProfile.ts";
 import type { SemanticContextPulse } from "../contextPulse.ts";
 import type { CostAuditLog } from "../costAudit.ts";
 import type { DataRoutingPolicy } from "../dataRoutingPolicy.ts";
@@ -211,6 +212,8 @@ export interface BrainDeps {
   conformalCalibrationStore?: ConformalCalibrationStore;
   /** Optional custom loopback `llama.cpp` hidden-state probe client (`H2.2`). */
   hiddenStateProbeClient?: LlamaHiddenStateProbeClient | null;
+  /** Optional Phase v8.2 `ExecutionEngineController` wiring profile resolution, Second Thought & Lumine 2 shortlist into live turns. */
+  executionEngine?: ExecutionEngineController | (() => ExecutionEngineController | null);
   /** Optional explicit Strict Verified Mode override (`H2.2`). */
   strictVerifiedMode?: boolean | (() => boolean);
   /** Optional observer notified on every H3 Seam 2 `EpistemicDecisionRecord`. */

@@ -6,8 +6,8 @@ import { createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { OsSpeechVoice } from "../../src/core/voice/osSpeechVoice.ts";
 import { floatToPcm16le } from "../../src/core/voice/pcm16.ts";
-import { synthesizeProsodyPcmFrame } from "../../src/core/voice/speechEndpointClient.ts";
 import { AstraDaemon } from "../../src/daemon/runtime.ts";
 import { testLimit } from "../helpers/testLimit.ts";
 import { REPO_ROOT } from "./helpers/contractProbe.ts";
@@ -240,6 +240,10 @@ afterEach(async () => {
 });
 
 async function startLocalSpeechStubServer(): Promise<string> {
+  const osVoice = OsSpeechVoice.detect();
+  const sampleAudioPromise = osVoice
+    ? osVoice.synthesize("All systems ready.", "en").then((a) => floatToPcm16le(a.samples))
+    : Promise.resolve(floatToPcm16le(new Float32Array(2_400).fill(0.15)));
   const srv = createHttpServer((req, res) => {
     if (req.url === "/v1/models") {
       res.writeHead(200, { "content-type": "application/json", server: "llama-server-hibiki" });
@@ -253,14 +257,7 @@ async function startLocalSpeechStubServer(): Promise<string> {
         return;
       }
       res.writeHead(200, { "content-type": "audio/pcm" });
-      const frame = synthesizeProsodyPcmFrame({
-        text: "All systems ready.",
-        frameIndex: 0,
-        totalFrames: 2,
-        sampleRate: 24_000,
-        prosody: { mood: "warm", tempo: 1.0, energy: 0.7, readOnly: true },
-      });
-      res.end(floatToPcm16le(frame));
+      void sampleAudioPromise.then((pcm) => res.end(pcm));
       return;
     }
     if (req.url === "/v1/audio/transcriptions") {
@@ -322,7 +319,8 @@ describe("Phase v8.1 Track 1 Dual-Mode E2E: Settings Full-Duplex Thinker-Talker 
           AstraDaemon["getDuplexVoiceStatus"]
         >;
         expect(initial.hibikiMimiByoOptIn).toBe(false);
-        expect(initial.activeTalkerBackend).toBe("apache2-streaming-pcm-cascade");
+        expect(["apache2-streaming-pcm-cascade", "unavailable"]).toContain(initial.activeTalkerBackend);
+        expect(initial.activeTtsEngineName.length).toBeGreaterThan(0);
         expect(initial.noisyRoomAutoFallback).toBe(true);
         expect(initial.shmemDuplex.attached).toBe(true);
 
@@ -416,7 +414,9 @@ describe("Phase v8.1 Track 1 Dual-Mode E2E: Settings Full-Duplex Thinker-Talker 
           noisyChecked: Boolean(document.getElementById("duplex-noisy-fallback-toggle")?.checked),
           shmemAttached: document.getElementById("duplex-shmem-badge")?.dataset?.shmemAttached ?? "",
         }))()`);
-        expect(initialDom.backendText).toContain("Apache-2.0 Streaming PCM Cascade");
+        expect(initialDom.backendText).toMatch(
+          /Talker:\s*(Kokoro ONNX|Light OS Voice|Expressive GPU TTS|Full Voice|Unavailable)/i,
+        );
         expect(initialDom.hibikiChecked).toBe(false);
         expect(initialDom.noisyChecked).toBe(true);
 
@@ -436,7 +436,7 @@ describe("Phase v8.1 Track 1 Dual-Mode E2E: Settings Full-Duplex Thinker-Talker 
         const afterProbeBackend = await cdp.eval<string>(
           `document.getElementById("duplex-talker-backend-badge")?.textContent ?? ""`,
         );
-        expect(afterProbeBackend).toContain("llama-server /v1/audio/speech");
+        expect(afterProbeBackend).toContain("HTTP /v1/audio/speech");
 
         // Toggle BYO Hibiki/Mimi CC-BY-4.0 opt-in and verify backend badge switches cleanly.
         await cdp.eval<unknown>(`(() => {

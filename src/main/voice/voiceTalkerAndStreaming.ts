@@ -17,6 +17,8 @@ import {
   type TalkerReasonerEligibilityOptions,
 } from "../../core/talkerReasoner.ts";
 import type { VoiceBackend } from "../../core/voice/backend.ts";
+import { OsSpeechVoice } from "../../core/voice/osSpeechVoice.ts";
+import type { TalkerPcmChunkEvent } from "../../core/voice/speechEndpointClient.ts";
 import {
   evaluateExpressiveGpuEligibility,
   ExpressiveGpuTtsBackend,
@@ -34,6 +36,10 @@ import {
 } from "../../core/voice/streamingVoiceCascade.ts";
 import { ThinkerTalkerDuplexCoordinator } from "../../core/voice/thinkerTalkerDuplex.ts";
 import type {
+  DuplexTaskResolveRequest,
+  DuplexTaskResolveResult,
+  DuplexVoiceConfigureRequest,
+  DuplexVoiceProbeResult,
   DuplexVoiceStatusView,
   ExpressiveGpuTtsConfig,
   ExpressiveGpuTtsStatus,
@@ -129,6 +135,8 @@ export interface VoiceTalkerAndStreamingContext {
   nowMs: () => number;
   resolveResourceGovernor: () => ResourceGovernor | null;
   getVoiceBackend: () => VoiceBackend | null;
+  onStopSpeaker?: (reason: string) => void;
+  onDuplexPcmChunk?: (chunk: TalkerPcmChunkEvent) => void;
   getActivePrefetcher: () => SpeculativeReadOnlyPrefetcher | null;
   isGameModeActive: () => boolean;
 }
@@ -175,7 +183,11 @@ export interface VoiceTalkerAndStreamingHelpers {
   getLastOmniEarSnapshot: () => OmniEarRoutingSnapshot | null;
   setLastOmniEarSnapshot: (snap: OmniEarRoutingSnapshot | null) => void;
   getDuplexCoordinator: () => ThinkerTalkerDuplexCoordinator;
+  setDuplexVoiceBackend: (backend: VoiceBackend | null) => void;
   duplexVoiceStatus: () => DuplexVoiceStatusView;
+  configureDuplexVoice: (patch: DuplexVoiceConfigureRequest) => DuplexVoiceStatusView;
+  probeDuplexSpeechEndpoint: (endpointUrl?: string) => Promise<DuplexVoiceProbeResult>;
+  resolveDuplexTask: (req: DuplexTaskResolveRequest) => DuplexTaskResolveResult;
   disposeTalker: () => void;
 }
 
@@ -190,12 +202,27 @@ export function createVoiceTalkerAndStreaming(
   let lastTalkerAutoDelegation: TalkerAutoDelegationSnapshot | null = null;
   let lastOmniEarSnapshot: OmniEarRoutingSnapshot | null = null;
   const initialDuplexCfg = deps.config.value.voice.duplexVoice;
+  let cachedOsVoice: OsSpeechVoice | null | undefined;
+  const resolveDuplexVoiceBackend = (): VoiceBackend | null => {
+    const primary = ctx.getVoiceBackend();
+    if (primary && (primary.modelsMissing?.().length ?? 0) === 0) {
+      return primary;
+    }
+    if (cachedOsVoice === undefined) {
+      cachedOsVoice = OsSpeechVoice.detect();
+    }
+    return cachedOsVoice;
+  };
   const duplexCoordinator = new ThinkerTalkerDuplexCoordinator({
     enabled: initialDuplexCfg?.enabled ?? true,
+    bargeIn: initialDuplexCfg?.bargeIn !== false,
     speechEndpointUrl: initialDuplexCfg?.speechEndpointUrl ?? "",
     hibikiMimiByoOptIn: initialDuplexCfg?.hibikiMimiByoOptIn === true,
     noisyRoomAutoFallback: initialDuplexCfg?.noisyRoomAutoFallback !== false,
     preferredTalkerMode: initialDuplexCfg?.preferredTalkerMode ?? "auto",
+    getVoiceBackend: resolveDuplexVoiceBackend,
+    onStopSpeaker: ctx.onStopSpeaker,
+    onPcmPlayback: ctx.onDuplexPcmChunk,
   });
 
   const resolveCoResidentBrainParamsB = (): number | undefined => {
@@ -507,7 +534,14 @@ export function createVoiceTalkerAndStreaming(
       lastOmniEarSnapshot = snap;
     },
     getDuplexCoordinator: () => duplexCoordinator,
+    setDuplexVoiceBackend: (backend) => {
+      const ready = backend && (backend.modelsMissing?.().length ?? 0) === 0 ? backend : null;
+      duplexCoordinator.setVoiceBackend(ready);
+    },
     duplexVoiceStatus: () => duplexCoordinator.getStatus(),
+    configureDuplexVoice: (patch) => duplexCoordinator.configure(patch),
+    probeDuplexSpeechEndpoint: (endpointUrl) => duplexCoordinator.probeSpeechEndpoint(endpointUrl),
+    resolveDuplexTask: (req) => duplexCoordinator.resolveTask(req),
     disposeTalker,
   };
 }

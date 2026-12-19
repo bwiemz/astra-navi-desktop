@@ -232,6 +232,7 @@ export async function bootHardwareAndEngine(
     vramBudgetProfile: config.value.hardware.vramBudgetProfile,
     customBrains: () => config.value.customBrain.models,
     inference: config.value.inference,
+    getExecutionEngineProfile: () => config.value.inference.executionEngineProfile,
     modelRouter,
     isSessionTainted: () => {
       const t = ctx.getBrain()?.getContextTaintState();

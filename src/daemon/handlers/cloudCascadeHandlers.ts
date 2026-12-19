@@ -376,6 +376,9 @@ export function createCloudCascadeHandlers(
               enableMtp: cur?.enableMtp === true,
               cpuMoeLayers: cur?.cpuMoeLayers ?? null,
               parallelSlots: cur?.parallelSlots ?? 2,
+              ...(deps.config.value.inference.executionEngineProfile
+                ? { executionEngineProfile: deps.config.value.inference.executionEngineProfile }
+                : {}),
               ...extractExtendedManagedLlamaConfig(
                 cur,
                 (deps.config.value as Record<string, unknown>)["strictVerifiedMode"],

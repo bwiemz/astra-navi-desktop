@@ -11,6 +11,7 @@ import type {
 import type { CpuWeightCheck } from "../cpuWeightGuard.ts";
 import type { CustomBrainModelEntry } from "../customBrainModel.ts";
 import type { DataRoutingPolicy } from "../dataRoutingPolicy.ts";
+import type { ExecutionEngineProfileId } from "../executionEngineProfile.ts";
 import type { ExclusionPolicy } from "../exclusionPolicy.ts";
 import type { ComputeBackend, HardwareProfile } from "../hardwareTuner.ts";
 import type { ModelCallGate } from "../modelCallGate.ts";
@@ -135,6 +136,10 @@ export interface EngineOptions {
   turnHooks?: TurnHookPipeline;
   /** Optional OpenAI-compatible server backend (Ollama, LM Studio, llama-server, LAN PC). Default is local GGUF. */
   inference?: InferenceBackendConfig;
+  /** Optional Phase v8.2 execution-engine profile (`config.inference.executionEngineProfile`). */
+  executionEngineProfile?: ExecutionEngineProfileId;
+  /** Optional live getter for `config.inference.executionEngineProfile`. */
+  getExecutionEngineProfile?: () => ExecutionEngineProfileId | undefined;
   /** Optional native llama.cpp Multi-Token Prediction (`--spec-type draft-mtp`) configuration. */
   mtp?: {
     enabled?: boolean;

@@ -139,6 +139,12 @@ export function mountSmartTurnPanel(
   const backendBadge = document.getElementById("duplex-talker-backend-badge");
   const shmemBadge = document.getElementById("duplex-shmem-badge");
   const latencyBadge = document.getElementById("duplex-latency-badge");
+  const duplexEnabledToggle = document.getElementById(
+    "duplex-enabled-toggle",
+  ) as HTMLInputElement | null;
+  const duplexBargeInToggle = document.getElementById(
+    "duplex-bargein-toggle",
+  ) as HTMLInputElement | null;
   const endpointInput = document.getElementById(
     "duplex-endpoint-input",
   ) as HTMLInputElement | null;
@@ -181,16 +187,20 @@ export function mountSmartTurnPanel(
     }
 
     if (backendBadge) {
-      const label =
-        view.activeTalkerBackend === "llama-server-audio-speech-hibiki-mimi"
-          ? "Talker: /v1/audio/speech (BYO Hibiki/Mimi CC-BY-4.0)"
+      const engineName =
+        view.activeTtsEngineName ||
+        (view.activeTalkerBackend === "llama-server-audio-speech-hibiki-mimi"
+          ? "HTTP /v1/audio/speech (BYO Hibiki/Mimi)"
           : view.activeTalkerBackend === "llama-server-audio-speech"
-            ? "Talker: llama-server /v1/audio/speech"
-            : "Talker: Apache-2.0 Streaming PCM Cascade";
-      backendBadge.textContent = label;
-      backendBadge.classList.add("mcp-badge-on");
-      backendBadge.classList.remove("mcp-badge-off");
+            ? "HTTP /v1/audio/speech"
+            : view.activeTalkerBackend === "unavailable"
+              ? "Unavailable — install a voice backend"
+              : "Kokoro ONNX");
+      backendBadge.textContent = `Talker: ${engineName}`;
+      backendBadge.classList.toggle("mcp-badge-on", view.realTtsBackendAvailable !== false && view.activeTalkerBackend !== "unavailable");
+      backendBadge.classList.toggle("mcp-badge-off", view.realTtsBackendAvailable === false || view.activeTalkerBackend === "unavailable");
       backendBadge.dataset["activeBackend"] = view.activeTalkerBackend;
+      backendBadge.dataset["activeEngineName"] = engineName;
     }
 
     if (shmemBadge) {
@@ -227,6 +237,12 @@ export function mountSmartTurnPanel(
       latencyBadge.textContent = `TTFA p50/p95: ${ttfaTxt} · Barge-In: ${bargeTxt}`;
     }
 
+    if (duplexEnabledToggle) {
+      duplexEnabledToggle.checked = view.enabled;
+    }
+    if (duplexBargeInToggle) {
+      duplexBargeInToggle.checked = view.bargeInEnabled !== false;
+    }
     if (endpointInput && document.activeElement !== endpointInput) {
       endpointInput.value = view.speechEndpointUrl;
     }
@@ -240,11 +256,12 @@ export function mountSmartTurnPanel(
       const fallbackNote = view.noisyRoomFallbackTriggered
         ? ` · fallback active (${view.noisyRoomFallbackReason ?? "noisy room"})`
         : "";
+      const unavailableNote = view.unavailableReason ? ` · ${view.unavailableReason}` : "";
       const probeDetail = view.speechEndpointProbe ? ` · probe: ${view.speechEndpointProbe.detail}` : "";
       duplexStatusLine.textContent =
-        `Input: ${view.inputPipelineMode} · BYO Hibiki/Mimi: ${view.hibikiMimiByoOptIn ? "opt-in ON" : "OFF (default)"} · ` +
+        `Engine: ${view.activeTtsEngineName} · Input: ${view.inputPipelineMode} · BYO Hibiki/Mimi: ${view.hibikiMimiByoOptIn ? "opt-in ON" : "OFF (default)"} · ` +
         `ambient blocked: ${view.ambientToolEscalationsBlocked} · stripped control tags: ${view.strippedControlArtifactsCount} · ` +
-        `noisy delta: ${view.noisyRoomErrorDeltaPt.toFixed(2)} pt${fallbackNote}${probeDetail}`;
+        `noisy delta: ${view.noisyRoomErrorDeltaPt.toFixed(2)} pt${unavailableNote}${fallbackNote}${probeDetail}`;
     }
   };
 
@@ -304,6 +321,12 @@ export function mountSmartTurnPanel(
   };
 
   if (duplexRoot && duplexApi) {
+    duplexEnabledToggle?.addEventListener("change", () => {
+      void saveDuplexConfig({ enabled: duplexEnabledToggle.checked });
+    });
+    duplexBargeInToggle?.addEventListener("change", () => {
+      void saveDuplexConfig({ bargeIn: duplexBargeInToggle.checked });
+    });
     endpointInput?.addEventListener("change", () => {
       void saveDuplexConfig({ speechEndpointUrl: endpointInput.value.trim() });
     });
