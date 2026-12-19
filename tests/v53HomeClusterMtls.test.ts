@@ -8,9 +8,9 @@ import {
   isAllowedHomeClusterAddress,
   probeExoTb5RdmaCapability,
   sendPinnedMtlsClusterFrame,
-  startPrimaCppRingNodeServer,
   validateExoTb5ControlPlaneConfig,
 } from "../src/core/homeClusterFabric.ts";
+import { startPrimaCppRingNodeServer } from "./helpers/clusterTestPeers.ts";
 import { certDerSha256, encodePairMdnsAnnouncement } from "../src/core/lanOffload.ts";
 import { ModelRouter } from "../src/core/modelRouter.ts";
 import { generateSelfSignedCertPem } from "../src/core/selfSignedCert.ts";

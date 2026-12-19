@@ -33,10 +33,8 @@ import {
 } from "../src/core/connectors/connectorTransport.ts";
 import { EncryptedStore } from "../src/core/encryptedStore.ts";
 import { ErasureReceiptStore } from "../src/core/erasureCascade.ts";
-import {
-  sendPinnedMtlsClusterFrame,
-  startPrimaCppRingNodeServer,
-} from "../src/core/homeClusterFabric.ts";
+import { sendPinnedMtlsClusterFrame } from "../src/core/homeClusterFabric.ts";
+import { startPrimaCppRingNodeServer } from "./helpers/clusterTestPeers.ts";
 import {
   recoverEncryptedStoreAccess,
   splitRecoveryKeyToSlip39Shards,

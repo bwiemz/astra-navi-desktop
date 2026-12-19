@@ -2378,6 +2378,8 @@ export class AstraDaemon {
     this.osEventBusFocusUnsub = osBoot.osEventBusFocusUnsub;
     this.episodicOsBusUnsub = osBoot.episodicOsBusUnsub;
     this.modelRouter = osBoot.modelRouter;
+    this.modelRouter.setClusterFailoverController(this.v5Handlers.homeCluster.getFailoverController());
+    this.modelRouter.setHomeClusterFabric(this.v5Handlers.homeCluster.getFabric());
     this.disconnectCharacterState = osBoot.disconnectCharacterState;
 
     const gameOnCard = (): Promise<string | null> =>

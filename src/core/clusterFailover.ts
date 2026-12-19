@@ -71,6 +71,10 @@ CREATE TABLE IF NOT EXISTS node_events (
 CREATE TABLE IF NOT EXISTS node_circuits (
   node_id TEXT PRIMARY KEY, state TEXT NOT NULL, opened_at_ms INTEGER, reason TEXT,
   reset_count INTEGER NOT NULL DEFAULT 0, last_reset_at_ms INTEGER);
+CREATE TABLE IF NOT EXISTS cluster_peers (
+  id TEXT PRIMARY KEY, label TEXT NOT NULL, host TEXT NOT NULL, port INTEGER NOT NULL,
+  cert_pin_sha256 TEXT NOT NULL, backend TEXT NOT NULL, role TEXT NOT NULL,
+  model_id TEXT, created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL);
 `;
 
 /** Deterministic canonical JSON (sorted object keys) used for tool-call integrity hashing. */
@@ -87,6 +91,28 @@ export function canonicalJson(value: unknown): string {
 
 function sha256Hex(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+export type ConfiguredClusterPeerBackend =
+  | "llama-server"
+  | "rpc-server"
+  | "prima.cpp"
+  | "mlx-distributed-byo"
+  | "exo-external-byo";
+
+export type ConfiguredClusterPeerRole = "primary" | "worker" | "standby";
+
+export interface ConfiguredClusterPeer {
+  readonly id: string;
+  readonly label: string;
+  readonly host: string;
+  readonly port: number;
+  readonly certPinSha256: string;
+  readonly backend: ConfiguredClusterPeerBackend;
+  readonly role: ConfiguredClusterPeerRole;
+  readonly modelId?: string;
+  readonly createdAtMs: number;
+  readonly updatedAtMs: number;
 }
 
 export interface NodeCircuitHealth {
@@ -215,6 +241,20 @@ export class ClusterFailoverController {
   private lastCheckpointAtMs: number | null = null;
   private lastRecoveredTurnId: string | null = null;
   private lastFailoverMs: number | null = null;
+  private lastFailoverSummary: {
+    readonly turnId: string;
+    readonly nodeId: string;
+    readonly executedOn: "cluster" | "local_fallback";
+    readonly failureCode: string | null;
+    readonly failoverMs: number | null;
+    readonly withinTarget: boolean;
+    readonly recoveredTokens: number;
+    readonly recoveredToolCalls: number;
+    readonly corruptedToolCalls: number;
+    readonly mcp10Violations: number;
+    readonly interruptedToolCallsRequiringReapproval: number;
+    readonly circuitState: NodeCircuitState;
+  } | null = null;
 
   constructor(options: ClusterFailoverControllerOptions) {
     this.sealedFilePath = join(options.dataDir, CLUSTER_FAILOVER_SEALED_FILE);
@@ -240,6 +280,11 @@ export class ClusterFailoverController {
     this.db = null;
     this.loaded = false;
     this.circuitCache.clear();
+    this.lastFailoverSummary = null;
+  }
+
+  getLastFailoverSummary() {
+    return this.lastFailoverSummary;
   }
 
   private serialized<T>(fn: () => Promise<T>): Promise<T> {
@@ -428,6 +473,104 @@ export class ClusterFailoverController {
     this.circuitCache.set(nodeId, health);
     await this.persistSerialized();
     return health;
+  }
+
+  // ─── Persisted Configured LAN Cluster Peers (sealed in cluster-failover.enc) ─
+
+  private rowToPeer(row: Record<string, string | number | null>): ConfiguredClusterPeer {
+    return {
+      id: String(row["id"]),
+      label: String(row["label"]),
+      host: String(row["host"]),
+      port: Number(row["port"]),
+      certPinSha256: String(row["cert_pin_sha256"]),
+      backend: String(row["backend"]) as ConfiguredClusterPeerBackend,
+      role: String(row["role"]) as ConfiguredClusterPeerRole,
+      ...(typeof row["model_id"] === "string" && row["model_id"].trim() ? { modelId: row["model_id"].trim() } : {}),
+      createdAtMs: Number(row["created_at_ms"]),
+      updatedAtMs: Number(row["updated_at_ms"]),
+    };
+  }
+
+  /** Lists all user-configured pinned LAN cluster peers persisted in `cluster-failover.enc`. */
+  async listConfiguredPeers(): Promise<ConfiguredClusterPeer[]> {
+    await this.load();
+    const db = this.requireDb();
+    const rows = db
+      .prepare("SELECT * FROM cluster_peers ORDER BY created_at_ms ASC, id ASC")
+      .all() as Record<string, string | number | null>[];
+    return rows.map((r) => this.rowToPeer(r));
+  }
+
+  async getConfiguredPeer(peerId: string): Promise<ConfiguredClusterPeer | null> {
+    await this.load();
+    const db = this.requireDb();
+    const row = db
+      .prepare("SELECT * FROM cluster_peers WHERE id = ?")
+      .get(peerId) as Record<string, string | number | null> | undefined;
+    return row ? this.rowToPeer(row) : null;
+  }
+
+  /** Persists a validated pinned LAN cluster peer inside encrypted `cluster-failover.enc`. */
+  async upsertConfiguredPeer(input: {
+    id: string;
+    label: string;
+    host: string;
+    port: number;
+    certPinSha256: string;
+    backend: ConfiguredClusterPeerBackend;
+    role: ConfiguredClusterPeerRole;
+    modelId?: string;
+  }): Promise<ConfiguredClusterPeer> {
+    await this.load();
+    const db = this.requireDb();
+    const ts = this.now();
+    const existing = db.prepare("SELECT created_at_ms FROM cluster_peers WHERE id = ?").get(input.id) as
+      | { created_at_ms: number }
+      | undefined;
+    const createdAt = existing ? Number(existing.created_at_ms) : ts;
+    db.prepare(
+      `INSERT INTO cluster_peers (id, label, host, port, cert_pin_sha256, backend, role, model_id, created_at_ms, updated_at_ms)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         label = excluded.label, host = excluded.host, port = excluded.port,
+         cert_pin_sha256 = excluded.cert_pin_sha256, backend = excluded.backend,
+         role = excluded.role, model_id = excluded.model_id, updated_at_ms = excluded.updated_at_ms`,
+    ).run(
+      input.id.slice(0, 64),
+      input.label.slice(0, 80),
+      input.host.slice(0, 128),
+      Math.trunc(input.port),
+      input.certPinSha256.toLowerCase(),
+      input.backend,
+      input.role,
+      input.modelId ? input.modelId.trim().slice(0, 128) : null,
+      createdAt,
+      ts,
+    );
+    await this.persistSerialized();
+    return {
+      id: input.id.slice(0, 64),
+      label: input.label.slice(0, 80),
+      host: input.host.slice(0, 128),
+      port: Math.trunc(input.port),
+      certPinSha256: input.certPinSha256.toLowerCase(),
+      backend: input.backend,
+      role: input.role,
+      ...(input.modelId?.trim() ? { modelId: input.modelId.trim().slice(0, 128) } : {}),
+      createdAtMs: createdAt,
+      updatedAtMs: ts,
+    };
+  }
+
+  /** Removes a configured peer from `cluster-failover.enc`. */
+  async removeConfiguredPeer(peerId: string): Promise<boolean> {
+    await this.load();
+    const db = this.requireDb();
+    const res = db.prepare("DELETE FROM cluster_peers WHERE id = ?").run(peerId);
+    const removed = Number(res.changes ?? 0) > 0;
+    if (removed) await this.persistSerialized();
+    return removed;
   }
 
   // ─── Checkpoints ───────────────────────────────────────────────────────────
@@ -672,7 +815,7 @@ export class ClusterFailoverController {
       (t) => t.status === "completed" && !(Number(t.policy_context) === 1 && Number(t.caller_approved) === 1),
     ).length;
     const nodeId = String((db.prepare("SELECT node_id FROM turn_checkpoints WHERE turn_id = ?").get(turnId) as { node_id: string }).node_id);
-    return {
+    const res: FailoverTurnResult = {
       turnId,
       executedOn,
       failoverTriggered,
@@ -689,6 +832,23 @@ export class ClusterFailoverController {
       interruptedToolCallsRequiringReapproval: tools.filter((t) => t.status === "interrupted_requires_reapproval").length,
       circuit: this.computeHealth(nodeId),
     };
+    if (failoverTriggered || routedLocalReason !== null) {
+      this.lastFailoverSummary = {
+        turnId: res.turnId,
+        nodeId,
+        executedOn: res.executedOn,
+        failureCode: res.failureCode,
+        failoverMs: res.failoverMs,
+        withinTarget: res.withinTarget,
+        recoveredTokens: res.recoveredTokens,
+        recoveredToolCalls: res.recoveredToolCalls,
+        corruptedToolCalls: res.corruptedToolCalls,
+        mcp10Violations: res.mcp10Violations,
+        interruptedToolCallsRequiringReapproval: res.interruptedToolCallsRequiringReapproval,
+        circuitState: res.circuit.state,
+      };
+    }
+    return res;
   }
 
   private pruneTurns(): void {
