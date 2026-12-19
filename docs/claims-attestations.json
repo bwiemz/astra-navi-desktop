@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-19T12:44:47.355Z",
-  "attestedCommit": "7453a9556a88fc02eeda7ce5db8128ccc26280f8",
+  "generatedAt": "2026-12-19T13:02:55.711Z",
+  "attestedCommit": "c7d90a255989207a512c91f9a8318e01492133c6",
   "tierCounts": {
     "A": 63,
     "B": 96,
@@ -3717,8 +3717,8 @@
       "claimId": "CLM-165",
       "tier": "A",
       "status": "verified",
-      "attestedCommit": "7453a9556a88fc02eeda7ce5db8128ccc26280f8",
-      "attestedAt": "2026-12-19T12:42:10.681Z",
+      "attestedCommit": "c7d90a255989207a512c91f9a8318e01492133c6",
+      "attestedAt": "2026-12-19T13:02:55.711Z",
       "rowDigest": "7681c8eb13f351844e3435cc305ca02228dfb851df56e44fb72107a604ba5afd",
       "citedFiles": {
         "evals/results/BENCHMARKS.md": "c5fc6478684d78021e8bf09ca457003cbe6fe58eb0e28f94a0eacf6192bdb9d2",
@@ -3733,13 +3733,13 @@
         "src/main/settingsHandlers/computeAudioIpc.ts": "78fe4b0399077a2e9489382b6aea3578504492cbafcd4dc9f99d5a3e80f924ed",
         "src/main/settingsIpc.ts": "5bbdc3bfc569a55f96c2cc486808d7299f47e24af2fc9c7deab353b187e15556",
         "src/preload/settings.ts": "80582e5b8609086d61d4228eff39991a040e449cc7b4c3e6c516eb40125f5de1",
-        "src/renderer/src/settings/computeSentinelPanel.ts": "85ebbf672af0e66e6e4b3c79da4f6f0a3416751d29f6d9c2f5d1b9ebdb2f1155",
+        "src/renderer/src/settings/computeSentinelPanel.ts": "11bdd43be2e60f7cb48dce0669c19fd4bcbe5776d2f8161518eb4c654b13e525",
         "src/renderer/src/settingsPanels/computeSentinelPanel.ts": "7ddb9397e417461b6c5b02a7cf03e008836fbe21b0864092e3d6f109a5810766",
         "tests/e2e/opaque/v62_compute_audio.e2e.ts": "517948cc72a481fff0017e5b5cd708d9e38b94ac38b76a5c2ab8424cb19ba32d",
         "tests/v62ComputeSentinelUi.test.ts": "e10c9b876aec43bc2d7b5a2cedeb664fac07b8fc7533b9c3af8b4b5d39e525e1",
         "tests/v62SiliconNpuAudioTiers.test.ts": "6c5ba261bba320528f5ec21767f83a36d6720d8aa7f68a405af4da43393e797c"
       },
-      "attestationDigest": "3f1e5a083c79f881c085b4aa98b3f7906ca64069854cbb5fb29241fc4f64209b"
+      "attestationDigest": "2e411444a9a0bc58d7f893b38564a548d253961ef7009ba3c22e038a7479afc2"
     },
     "CLM-166": {
       "claimId": "CLM-166",
@@ -4886,8 +4886,8 @@
       "claimId": "CLM-198",
       "tier": "A",
       "status": "verified",
-      "attestedCommit": "7453a9556a88fc02eeda7ce5db8128ccc26280f8",
-      "attestedAt": "2026-12-19T12:44:47.355Z",
+      "attestedCommit": "c7d90a255989207a512c91f9a8318e01492133c6",
+      "attestedAt": "2026-12-19T13:02:55.711Z",
       "rowDigest": "f3bc55eb5c2bc3d96114ea9c5d56233b86e0f48cd8e8d95e61d7d647fbe074d2",
       "citedFiles": {
         "evals/results/BENCHMARKS.md": "c5fc6478684d78021e8bf09ca457003cbe6fe58eb0e28f94a0eacf6192bdb9d2",
@@ -4905,14 +4905,14 @@
         "src/main/settingsHandlers/computeAudioIpc.ts": "78fe4b0399077a2e9489382b6aea3578504492cbafcd4dc9f99d5a3e80f924ed",
         "src/main/settingsHandlers/registerModularSettingsIpc.ts": "32b9b5eb3db8b918c7466e96e822f7bc58d94a233f5e65ae47aab79db7d8e88d",
         "src/preload/settings.ts": "80582e5b8609086d61d4228eff39991a040e449cc7b4c3e6c516eb40125f5de1",
-        "src/renderer/src/settings/computeSentinelPanel.ts": "85ebbf672af0e66e6e4b3c79da4f6f0a3416751d29f6d9c2f5d1b9ebdb2f1155",
+        "src/renderer/src/settings/computeSentinelPanel.ts": "11bdd43be2e60f7cb48dce0669c19fd4bcbe5776d2f8161518eb4c654b13e525",
         "src/renderer/src/settingsPanels/computeSentinelPanel.ts": "7ddb9397e417461b6c5b02a7cf03e008836fbe21b0864092e3d6f109a5810766",
         "src/shared/v62ComputeAudioIpc.ts": "c1ab0ca5c6dcafc36763483cd59d5d57c64d71f5ab92eced842246e9a93097d9",
         "tests/e2e/v82_execution_engines.e2e.ts": "8e06f006afe38141fa4bf5123ed1bfc40b29eda1bf74fef2e66d68e0bd7f17e7",
         "tests/helpers/zpDataDir.ts": "e309e30bb917e7cde04227975a6360c9ff28deb1d50268d5ea9944809fa736e0",
         "tests/v82ExecutionEnginesRwkv.test.ts": "45b269836aa0d89c9d0c9505bcb62c2e5d8ff229d2aafc7274cc27fda01f24c3"
       },
-      "attestationDigest": "3175a824f5cd5b087cfae0fce6966bcfdf7eb3a41636554544a882311ebaad95"
+      "attestationDigest": "c637ed493a40d70b6a361d4b1e589c5efc35515fc1bc8e916875c6ada41c02bb"
     }
   }
 }

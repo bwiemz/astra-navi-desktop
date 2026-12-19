@@ -363,19 +363,22 @@ function listItem(title: string, detail: string, ok?: boolean): HTMLLIElement {
 export function mountExecutionEngineSection(api: ExecutionEngineBridge): { refresh(): Promise<void> } | null {
   const root = document.getElementById("execution-engine-root");
   if (!root) return null;
-  const el = (id: string): HTMLElement | null => document.getElementById(id);
-  const activeBadge = el("ee-active-badge");
-  const fallbackBadge = el("ee-fallback-badge");
-  const select = el("ee-profile-select") as HTMLSelectElement | null;
-  const statusLine = el("ee-status-line");
-  const capsList = el("ee-caps-list");
-  const gatesList = el("ee-gates-list");
-  const lumineLine = el("ee-lumine-line");
-  const stToggle = el("ee-second-thought-toggle") as HTMLInputElement | null;
-  const stLine = el("ee-second-thought-line");
-  const rwkvLine = el("ee-rwkv-line");
-  const rwkvList = el("ee-rwkv-snapshots-list");
-  const auditList = el("ee-audit-list");
+  const activeBadge = document.getElementById("ee-active-badge");
+  const fallbackBadge = document.getElementById("ee-fallback-badge");
+  const select = document.getElementById("ee-profile-select") as HTMLSelectElement | null;
+  const probeBtn = document.getElementById("ee-probe-btn");
+  const applyBtn = document.getElementById("ee-apply-btn");
+  const statusLine = document.getElementById("ee-status-line");
+  const capsList = document.getElementById("ee-caps-list");
+  const gatesList = document.getElementById("ee-gates-list");
+  const lumineLine = document.getElementById("ee-lumine-line");
+  const stToggle = document.getElementById("ee-second-thought-toggle") as HTMLInputElement | null;
+  const stSelfTestBtn = document.getElementById("ee-second-thought-selftest-btn");
+  const stLine = document.getElementById("ee-second-thought-line");
+  const rwkvClearBtn = document.getElementById("ee-rwkv-clear-btn");
+  const rwkvLine = document.getElementById("ee-rwkv-line");
+  const rwkvList = document.getElementById("ee-rwkv-snapshots-list");
+  const auditList = document.getElementById("ee-audit-list");
 
   const render = (v: ExecutionEngineStatusView, note?: { text: string; error?: boolean }): void => {
     if (activeBadge) {
@@ -463,11 +466,17 @@ export function mountExecutionEngineSection(api: ExecutionEngineBridge): { refre
       });
   };
 
-  el("ee-probe-btn")?.addEventListener("click", () => {
+  select?.addEventListener("change", () => {
+    if (!statusLine) return;
+    const chosen = PROFILE_LABELS[select.value] ?? select.value;
+    statusLine.textContent = `Selected ${chosen}. Click Apply Engine Profile to evaluate gates and save.`;
+    statusLine.classList.remove("failed");
+  });
+  probeBtn?.addEventListener("click", () => {
     if (statusLine) statusLine.textContent = "Probing installed llama-server…";
     handle(api.probe(), (r) => `Probe complete: ${r.status.capabilities.versionLine ?? "llama-server"} · active ${PROFILE_LABELS[r.status.activeProfile] ?? r.status.activeProfile}.`, "llama-server probe failed.");
   });
-  el("ee-apply-btn")?.addEventListener("click", () => {
+  applyBtn?.addEventListener("click", () => {
     const profile = (select?.value ?? "speculative-ar-default") as ExecutionEngineProfileIdView;
     handle(
       api.select(profile),
@@ -478,7 +487,7 @@ export function mountExecutionEngineSection(api: ExecutionEngineBridge): { refre
   stToggle?.addEventListener("change", () => {
     handle(api.setSecondThought({ enabled: stToggle.checked }), (r) => `Second Thought ${r.status.secondThought.enabled ? "enabled" : "disabled"}.`, "Could not update Second Thought.");
   });
-  el("ee-second-thought-selftest-btn")?.addEventListener("click", () => {
+  stSelfTestBtn?.addEventListener("click", () => {
     void api
       .setSecondThought({ selfTest: true })
       .then((res) => {
@@ -495,7 +504,7 @@ export function mountExecutionEngineSection(api: ExecutionEngineBridge): { refre
       })
       .catch((error: unknown) => stamp(ipcErrorText(error, "Second Thought self-test failed."), true));
   });
-  el("ee-rwkv-clear-btn")?.addEventListener("click", () => {
+  rwkvClearBtn?.addEventListener("click", () => {
     handle(api.clearRwkvSnapshots(), (r) => (r.removed ? "Encrypted RWKV-7 snapshots cleared." : "No RWKV-7 snapshots to clear."), "Could not clear RWKV-7 snapshots.");
   });
 
