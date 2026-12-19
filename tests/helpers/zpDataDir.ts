@@ -850,6 +850,10 @@ export const SEALED_FILES: readonly (readonly [string, string])[] = [
     "rwkv-state-snapshots",
     "her opt-in encrypted RWKV-7 O(1) recurrent-state snapshots (zero plaintext state bytes on disk)",
   ],
+  [
+    "cluster-failover",
+    "her machine-local encrypted SQLite home-cluster turn/tool failover checkpoints and per-node circuit-breaker history",
+  ],
   ["skill-evolution-ledger", "her local-only Ed25519-signed evolved skill generation ledger"],
   ["skill-evolution-signing-key", "her local-only Ed25519 key for signing evolved skill generations"],
   ["durable-execution", "her durable job queue and workflow execution checkpoints"],

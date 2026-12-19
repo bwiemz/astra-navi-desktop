@@ -8,6 +8,7 @@ import type { SubWorkerCowWorkbenchBridge } from "./v72SubWorkerCowIpc.ts";
 import type { ComputerUseWorkbenchBridge } from "./v72ComputerUseIpc.ts";
 import type { VisionVpiWorkbenchBridge } from "./v73VisionVpiIpc.ts";
 import type { HardwareAuthSdJwtWorkbenchBridge } from "./v80HardwareAuthSdJwtIpc.ts";
+import type { HomeClusterWorkbenchBridge } from "./v82HomeClusterIpc.ts";
 import type { Wave2Bridge } from "./wave2Control.ts";
 
 /**
@@ -30,7 +31,8 @@ export type WorkbenchTab =
   | "subworkers"
   | "computer-use"
   | "vision-vpi"
-  | "credentials";
+  | "credentials"
+  | "home-cluster";
 
 export interface WorkbenchTabMeta {
   id: WorkbenchTab;
@@ -78,6 +80,11 @@ export const WORKBENCH_TABS: readonly WorkbenchTabMeta[] = [
     label: "Credentials & Presence",
     shortDesc: "WebAuthn L3 prf, TPM/FIDO2 & RFC 9901 SD-JWT",
   },
+  {
+    id: "home-cluster",
+    label: "Home Cluster Topology & Thermal",
+    shortDesc: "prima.cpp / rpc-server PQC mTLS ring & failover",
+  },
 ];
 
 export interface WorkbenchBridge {
@@ -92,6 +99,7 @@ export interface WorkbenchBridge {
   computerUse: ComputerUseWorkbenchBridge;
   visionVpi: VisionVpiWorkbenchBridge;
   credentials: HardwareAuthSdJwtWorkbenchBridge;
+  homeCluster: HomeClusterWorkbenchBridge;
   onSelectTab(cb: (tab: WorkbenchTab) => void): () => void;
   /** Her repair log changed: the Repair log card reads it again. Carries nothing. */
   onRepairsChanged(cb: () => void): () => void;

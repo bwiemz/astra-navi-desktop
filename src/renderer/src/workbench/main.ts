@@ -15,6 +15,7 @@ import type { SubWorkerCowSnapshot } from "../../../shared/v72SubWorkerCowIpc.ts
 import type { ComputerUseSnapshotView } from "../../../shared/v72ComputerUseIpc.ts";
 import type { VisionVpiSnapshotView } from "../../../shared/v73VisionVpiIpc.ts";
 import type { HardwareAuthSdJwtSnapshotView } from "../../../shared/v80HardwareAuthSdJwtIpc.ts";
+import type { HomeClusterSnapshotView } from "../../../shared/v82HomeClusterIpc.ts";
 import { WORKBENCH_TABS, type WorkbenchBridge, type WorkbenchTab } from "../../../shared/workbench.ts";
 import { renderMemoryPanel } from "../mission-control/memory.ts";
 import { renderMissionsPanel } from "../mission-control/missions.ts";
@@ -28,6 +29,7 @@ import {
   type CredentialDisclosureUiState,
 } from "./credentialDisclosurePanel.ts";
 import { renderWorkbenchFleetDagPanel } from "./fleetDagPanel.ts";
+import { renderWorkbenchHomeClusterPanel, type HomeClusterUiState } from "./homeClusterPanel.ts";
 import { renderWorkbenchPolicyPanel } from "./policyComposer.ts";
 import {
   renderWorkbenchProjectTimelineGraphPanel,
@@ -77,6 +79,7 @@ const panelMap: Record<WorkbenchTab, HTMLElement> = {
   "computer-use": requireEl<HTMLElement>("panel-computer-use"),
   "vision-vpi": requireEl<HTMLElement>("panel-vision-vpi"),
   credentials: requireEl<HTMLElement>("panel-credentials"),
+  "home-cluster": requireEl<HTMLElement>("panel-home-cluster"),
 };
 const navButtons = Array.from(document.querySelectorAll<HTMLButtonElement>(".wb-nav-btn"));
 
@@ -94,6 +97,13 @@ let lastSubWorkerCow: SubWorkerCowSnapshot | null = null;
 let lastComputerUse: ComputerUseSnapshotView | null = null;
 let lastVisionVpi: VisionVpiSnapshotView | null = null;
 let lastCredentials: HardwareAuthSdJwtSnapshotView | null = null;
+let lastHomeCluster: HomeClusterSnapshotView | null = null;
+const homeClusterUiState: HomeClusterUiState = {
+  lastSelfTestSummary: null,
+  byoKind: "exo_byo",
+  byoEndpoint: "https://192.168.1.40:52415",
+  byoPin: "",
+};
 const xrayState = { selectedTurnId: null as string | null };
 const credentialDisclosureUiState: CredentialDisclosureUiState = {
   selectedCredentialId: "",
@@ -165,6 +175,9 @@ function selectTab(next: WorkbenchTab): void {
   }
   if (next === "credentials" && !lastCredentials) {
     void refreshCredentialsOnly();
+  }
+  if (next === "home-cluster" && !lastHomeCluster) {
+    void refreshHomeClusterOnly();
   }
 }
 
@@ -303,6 +316,21 @@ async function refreshCredentialsOnly(): Promise<void> {
         },
       },
     );
+  } catch (error) {
+    setStatus(error instanceof Error ? error.message : String(error));
+  }
+}
+
+async function refreshHomeClusterOnly(): Promise<void> {
+  try {
+    lastHomeCluster = await window.workbench.homeCluster.getSnapshot();
+    renderWorkbenchHomeClusterPanel(panelMap["home-cluster"], lastHomeCluster, homeClusterUiState, {
+      homeCluster: window.workbench.homeCluster,
+      setStatus,
+      refresh: async () => {
+        await refreshHomeClusterOnly();
+      },
+    });
   } catch (error) {
     setStatus(error instanceof Error ? error.message : String(error));
   }
@@ -708,6 +736,9 @@ async function refresh(): Promise<void> {
           },
         },
       );
+    }
+    if (lastHomeCluster || activeTab === "home-cluster") {
+      await refreshHomeClusterOnly();
     }
     renderAll();
     const firstErr = [

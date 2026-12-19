@@ -87,6 +87,7 @@ import { HARDWARE_PRESENCE_AUTH_SEALED_FILE } from "./hardwarePresenceAuth.ts";
 import { CONCIERGE_SDJWT_VAULT_SEALED_FILE } from "./sdJwtConcierge.ts";
 import { SPATIAL_OBJECT_MEMORY_SEALED_FILE } from "./spatialObjectMemory.ts";
 import { RWKV_STATE_SNAPSHOTS_SEALED_FILE } from "./rwkvRecurrentProfile.ts";
+import { CLUSTER_FAILOVER_SEALED_FILE } from "./clusterFailover.ts";
 import { SDFT_ADAPTERS_DIR_NAME } from "./sdftEpochManager.ts";
 import { UPDATE_FLOOR_SEALED_FILE } from "./signedRuntimeManifest.ts";
 import { STORIES_SEALED_FILE } from "./storiesStore.ts";
@@ -364,6 +365,7 @@ const KEPT_ACROSS_RESTORE: ReadonlySet<string> = new Set([
   SPATIAL_OBJECT_MEMORY_SEALED_FILE,
   // Model-specific RWKV-7 recurrent state (v8.2): kept on this computer, never restored onto another.
   RWKV_STATE_SNAPSHOTS_SEALED_FILE,
+  CLUSTER_FAILOVER_SEALED_FILE,
 ]);
 /**
  * The same, for files named after what they hold: each recorded workflow
