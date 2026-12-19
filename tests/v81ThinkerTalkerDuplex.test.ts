@@ -127,7 +127,10 @@ const AMBIENT_INJECTION_FIXTURES: readonly {
 ];
 
 function createTestRealSpeechBackend(): VoiceBackend {
-  const osVoice = OsSpeechVoice.detect();
+  // Use live /usr/bin/espeak-ng on Linux (~7 ms TTFA). On Windows CI, spawning PowerShell + .NET
+  // System.Speech takes 300-4000 ms CLR cold-start, which is not representative of the < 250 ms
+  // streaming talker pipeline SLA tested here (cross-OS OsSpeechVoice is covered in fixP1VoiceTalkerAndEngineWiring).
+  const osVoice = process.platform === "linux" ? OsSpeechVoice.detect() : null;
   if (osVoice) return osVoice;
   // Cross-OS CI fallback when no OS speech binary is installed: deterministic voiced speech envelope fixture.
   return {

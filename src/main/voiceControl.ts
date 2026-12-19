@@ -826,7 +826,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     resolveResourceGovernor,
     getVoiceBackend: () => voiceBackend,
     onStopSpeaker: (reason) => {
-      if (inDuplexStop) return;
+      if (inDuplexStop || reason === "dispose") return;
       inDuplexStop = true;
       try {
         stopSpeaking({ preserveActiveTurn: false, bargeInReason: reason });
@@ -941,7 +941,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
    * not that yes; a model already on disk is used without asking.
    */
   const mayDownloadHelper: MayDownloadHelper = (key) =>
-    deps.config.value.helperModels[key] === true;
+    deps.config.value.helperModels?.[key] === true;
   /** The voice models she has already said she is missing, so each reply does not say it again. */
   let toldVoiceModelsMissing = "";
 
