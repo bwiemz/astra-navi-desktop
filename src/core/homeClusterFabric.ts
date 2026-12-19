@@ -27,6 +27,7 @@ import {
   isWireGuardPrivateIp,
   normalizeCertFingerprintSha256,
 } from "./tailscaleMesh.ts";
+import { assertPqcTlsHandshake, buildPqcTlsClientOptions, buildPqcTlsServerOptions } from "./pqcTls.ts";
 import { isPrivateLanHost, type PrivacyScope } from "./workerMesh.ts";
 
 /**
@@ -79,6 +80,7 @@ export type HomeClusterRejectionCode =
   | "MISSING_MTLS_CREDENTIALS"
   | "UNTRUSTED_PEER_SENSITIVE"
   | "MITM_CERT_PIN_MISMATCH"
+  | "PQC_TLS_DOWNGRADE"
   | "MISSING_SERVER_CERT"
   | "PEER_SOCKET_DROPPED"
   | "PEER_TIMEOUT"
@@ -539,6 +541,7 @@ export async function sendPinnedMtlsClusterFrame(
         }
         return undefined;
       },
+      ...buildPqcTlsClientOptions(),
     });
     options.trackSocket?.(sock, true);
 
@@ -548,6 +551,18 @@ export async function sendPinnedMtlsClusterFrame(
         const err = new HomeClusterFabricError(
           "FABRIC_LOCKED",
           "Cluster socket aborted during handshake by privacy kill-switch.",
+          { peerId: options.peerId, applicationBytesWritten: 0 },
+        );
+        sock.destroy(err);
+        fail(err);
+        return;
+      }
+      try {
+        assertPqcTlsHandshake(sock, { role: "client", context: "HomeCluster peer" });
+      } catch (pqcErr: unknown) {
+        const err = new HomeClusterFabricError(
+          "PQC_TLS_DOWNGRADE",
+          pqcErr instanceof Error ? pqcErr.message : String(pqcErr),
           { peerId: options.peerId, applicationBytesWritten: 0 },
         );
         sock.destroy(err);
@@ -731,10 +746,18 @@ export async function startPrimaCppRingNodeServer(
       ...(options.caCertPem ? { ca: options.caCertPem } : {}),
       requestCert: true,
       rejectUnauthorized: Boolean(options.caCertPem),
+      ...buildPqcTlsServerOptions(),
     },
     (tlsSock: TLSSocket) => {
       activeSockets.add(tlsSock);
       tlsSock.once("close", () => activeSockets.delete(tlsSock));
+
+      try {
+        assertPqcTlsHandshake(tlsSock, { role: "server", context: "HomeCluster server" });
+      } catch {
+        tlsSock.destroy();
+        return;
+      }
 
       const remoteIp = (tlsSock.remoteAddress ?? "").trim().replace(/^::ffff:/i, "");
       if (!remoteIp || !isPrivateLanHost(remoteIp)) {

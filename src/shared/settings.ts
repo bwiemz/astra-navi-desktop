@@ -43,6 +43,7 @@ import type { OnboardingShippingBridge } from "./v61OnboardingShippingIpc.ts";
 import type { ComputeAudioBridge } from "./v62ComputeAudioIpc.ts";
 import type { ContinuityReachyBridge } from "./v63ContinuityReachyIpc.ts";
 import type { MemoryV7Bridge } from "./v71MemoryIpc.ts";
+import type { SovereignRecoveryBridge } from "./v80SovereignRecoveryIpc.ts";
 import type { ProactivityV7Bridge } from "./v74ProactivityIpc.ts";
 import type { TruthfulnessBridge } from "./v73TruthfulnessIpc.ts";
 import type { VrmXrContinuityBridge } from "./v74VrmXrIpc.ts";
@@ -1313,7 +1314,7 @@ export interface SettingsBridge {
   }): Promise<
     | {
         ok: true;
-        method: "recovery-key" | "recovery-envelope" | "passphrase";
+        method: "recovery-key" | "recovery-envelope" | "passphrase" | "slip39";
         reboundToKeyring: boolean;
         /** The new passphrase now opens her data (she is started with it from now on). */
         passphraseSet?: boolean;
@@ -1747,6 +1748,8 @@ export interface SettingsBridge {
   vrmXrContinuity?: VrmXrContinuityBridge;
   /** Phase v7.5 Track 2: Real-Time Reflex & Input (Wayland dual-tier takeover, ExplicitUserIntentLease, Anti-Cheat lock, HUD overlay & fail-safe E-Stop). */
   realtimeReflex?: RealtimeReflexBridge;
+  /** Phase v8.0 Track 1: Sovereign Recovery & PQC Transport (X25519MLKEM768 TLS 1.3 diagnostic, hybrid .anlife v2, two-level SLIP-0039). */
+  sovereignRecovery?: SovereignRecoveryBridge;
 }
 
 export type PosturePresetId = "companion" | "desktop-helper" | "full-ship-ai";

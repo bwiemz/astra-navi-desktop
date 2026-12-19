@@ -6,6 +6,7 @@ import { request as httpsRequest } from "node:https";
 import { isIP, type Socket } from "node:net";
 import { connect as tlsConnect, type TLSSocket } from "node:tls";
 import { isPrivateIpv4, isPublicIp } from "../netAddress.ts";
+import { assertPqcTlsHandshake, buildPqcTlsClientOptions } from "../pqcTls.ts";
 import { withoutSecrets } from "../secrets.ts";
 import { hasUnseen, withoutUnseen } from "../unseen.ts";
 import { parseIpv6Groups } from "../workerMesh.ts";
@@ -619,54 +620,58 @@ export async function pinnedHttpsRequest(
     };
 
     const customCreateConnection = options.createConnection;
+    const isPinnedPeer = resolved.expectedPinSha256 !== null;
     const req = httpsRequest(
-      {
-        hostname: resolved.host,
-        port: resolved.port,
-        path: `${resolved.pathname}${resolved.search}`,
-        method: options.method.toUpperCase(),
-        headers,
-        lookup: resolved.lookup,
-        ...(resolved.servername ? { servername: resolved.servername } : {}),
-        ...(options.caCertPem ? { ca: options.caCertPem } : {}),
-        // When a DER SHA-256 pin is explicitly configured (e.g., private-LAN self-signed cert),
-        // pin verification is strictly enforced pre-transmit on `secureConnect` AND in checkServerIdentity.
-        // When no pin is provided (public CA-signed hosts), standard strict CA verification is required.
-        rejectUnauthorized: resolved.expectedPinSha256 === null || Boolean(options.caCertPem),
-        ...(resolved.expectedPinSha256 !== null
-          ? {
-              checkServerIdentity: (_host: string, cert: { raw?: Buffer }) => {
-                if (!cert.raw || cert.raw.byteLength === 0) {
-                  return new ConnectorSecurityError(
-                    "PIN_MISMATCH",
-                    `Connector peer "${resolved.host}" presented no TLS certificate.`,
-                  );
-                }
-                const actualSha = computeCertDerSha256(cert.raw);
-                if (!certPinsEqual(actualSha, resolved.expectedPinSha256 ?? "")) {
-                  return new ConnectorSecurityError(
-                    "PIN_MISMATCH",
-                    `Connector TLS certificate pin mismatch for "${resolved.host}".`,
-                  );
-                }
-                return undefined;
-              },
-            }
-          : {}),
-        ...(customCreateConnection
-          ? {
-              createConnection: () =>
-                customCreateConnection({
-                  host: resolved.primaryAddress,
-                  port: resolved.port,
-                  servername: resolved.servername,
-                  lookup: resolved.lookup,
-                  addresses: resolved.addresses,
-                }),
-            }
-          : { agent: false }),
-        timeout: timeoutMs,
-      },
+      buildPqcTlsClientOptions(
+        {
+          hostname: resolved.host,
+          port: resolved.port,
+          path: `${resolved.pathname}${resolved.search}`,
+          method: options.method.toUpperCase(),
+          headers,
+          lookup: resolved.lookup,
+          ...(resolved.servername ? { servername: resolved.servername } : {}),
+          ...(options.caCertPem ? { ca: options.caCertPem } : {}),
+          // When a DER SHA-256 pin is explicitly configured (e.g., private-LAN self-signed cert),
+          // pin verification is strictly enforced pre-transmit on `secureConnect` AND in checkServerIdentity.
+          // When no pin is provided (public CA-signed hosts), standard strict CA verification is required.
+          rejectUnauthorized: resolved.expectedPinSha256 === null || Boolean(options.caCertPem),
+          ...(resolved.expectedPinSha256 !== null
+            ? {
+                checkServerIdentity: (_host: string, cert: { raw?: Buffer }) => {
+                  if (!cert.raw || cert.raw.byteLength === 0) {
+                    return new ConnectorSecurityError(
+                      "PIN_MISMATCH",
+                      `Connector peer "${resolved.host}" presented no TLS certificate.`,
+                    );
+                  }
+                  const actualSha = computeCertDerSha256(cert.raw);
+                  if (!certPinsEqual(actualSha, resolved.expectedPinSha256 ?? "")) {
+                    return new ConnectorSecurityError(
+                      "PIN_MISMATCH",
+                      `Connector TLS certificate pin mismatch for "${resolved.host}".`,
+                    );
+                  }
+                  return undefined;
+                },
+              }
+            : {}),
+          ...(customCreateConnection
+            ? {
+                createConnection: () =>
+                  customCreateConnection({
+                    host: resolved.primaryAddress,
+                    port: resolved.port,
+                    servername: resolved.servername,
+                    lookup: resolved.lookup,
+                    addresses: resolved.addresses,
+                  }),
+              }
+            : { agent: false }),
+          timeout: timeoutMs,
+        },
+        { allowPublicClassicalFallback: !isPinnedPeer },
+      ),
       (res: IncomingMessage) => {
         const statusCode = res.statusCode ?? 0;
         if (statusCode >= 300 && statusCode < 400) {
@@ -723,6 +728,11 @@ export async function pinnedHttpsRequest(
     const verifyAndFlush = (tlsSocket: TLSSocket): void => {
       if (settled || requestSent) return;
       try {
+        assertPqcTlsHandshake(tlsSocket, {
+          role: "client",
+          requireHybridGroup: isPinnedPeer,
+          context: isPinnedPeer ? "Connector pinned peer" : "Connector HTTPS",
+        });
         const verified = verifyPeerCertificateAndIp(
           tlsSocket,
           resolved,
@@ -810,19 +820,29 @@ export async function connectPinnedTlsSocket(
       rejectConn(err);
     };
 
-    const socket = tlsConnect({
-      host: resolved.host,
-      port: resolved.port,
-      lookup: resolved.lookup,
-      ...(resolved.servername ? { servername: resolved.servername } : {}),
-      ...(options.caCertPem ? { ca: options.caCertPem } : {}),
-      rejectUnauthorized: resolved.expectedPinSha256 === null || Boolean(options.caCertPem),
-      minVersion: "TLSv1.2",
-      timeout: timeoutMs,
-    });
+    const isPinnedTlsPeer = resolved.expectedPinSha256 !== null;
+    const socket = tlsConnect(
+      buildPqcTlsClientOptions(
+        {
+          host: resolved.host,
+          port: resolved.port,
+          lookup: resolved.lookup,
+          ...(resolved.servername ? { servername: resolved.servername } : {}),
+          ...(options.caCertPem ? { ca: options.caCertPem } : {}),
+          rejectUnauthorized: resolved.expectedPinSha256 === null || Boolean(options.caCertPem),
+          timeout: timeoutMs,
+        },
+        { allowPublicClassicalFallback: !isPinnedTlsPeer },
+      ),
+    );
 
     socket.once("secureConnect", () => {
       try {
+        assertPqcTlsHandshake(socket, {
+          role: "client",
+          requireHybridGroup: isPinnedTlsPeer,
+          context: isPinnedTlsPeer ? "Connector pinned TLS" : "Connector TLS",
+        });
         const verified = verifyPeerCertificateAndIp(socket, resolved, pinnedIpKeys, false);
         if (!settled) {
           settled = true;

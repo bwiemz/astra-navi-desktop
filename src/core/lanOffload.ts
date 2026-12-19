@@ -9,6 +9,7 @@ import { isIP, type AddressInfo } from "node:net";
 import type { TLSSocket } from "node:tls";
 import { hearOutBytesFor, hearOutRequestBody } from "./listenerSecurity.ts";
 import { isPrivateLanIpv4 } from "./mdns.ts";
+import { assertPqcTlsHandshake, buildPqcTlsClientOptions, buildPqcTlsServerOptions } from "./pqcTls.ts";
 import {
   isStrictTailscaleIp,
   isTailscaleMagicDnsHost,
@@ -822,6 +823,14 @@ export class PairMtlsClient {
 
       const verifyAndSend = (tlsSocket: TLSSocket): void => {
         if (settled || requestSent) return;
+        try {
+          assertPqcTlsHandshake(tlsSocket, { role: "client", context: "PAIR LAN offload" });
+        } catch (pqcErr: unknown) {
+          const err = pqcErr instanceof Error ? pqcErr : new Error(String(pqcErr));
+          tlsSocket.destroy(err);
+          fail(err);
+          return;
+        }
         const peerCert = tlsSocket.getPeerCertificate(true);
         if (!peerCert.raw || peerCert.raw.length === 0) {
           const err = new Error("PAIR server did not present a TLS certificate.");
@@ -881,6 +890,7 @@ export class PairMtlsClient {
                 }
               : {}),
           },
+          ...buildPqcTlsClientOptions(),
         },
         (res) => {
           const tlsSocket = res.socket as TLSSocket;
@@ -1171,14 +1181,21 @@ export async function startPairMtlsServer(options: {
   const maxBodyBytes = Math.max(4096, options.maxBodyBytes ?? 256 * 1024);
 
   const server: HttpsServer = createHttpsServer(
-    {
+    buildPqcTlsServerOptions({
       cert: options.serverCertPem,
       key: options.serverKeyPem,
       ...(options.caCertPem ? { ca: options.caCertPem } : {}),
       requestCert: true,
       rejectUnauthorized: Boolean(options.caCertPem),
-    },
+    }),
     (req: IncomingMessage, res: ServerResponse) => {
+      const tlsSocket = req.socket as TLSSocket;
+      try {
+        assertPqcTlsHandshake(tlsSocket, { role: "server", context: "PAIR mTLS server" });
+      } catch {
+        tlsSocket.destroy();
+        return;
+      }
       const remoteIp = (req.socket.remoteAddress ?? "").trim().replace(/^::ffff:/i, "");
       if (!remoteIp || !isPrivateLanHost(remoteIp)) {
         res.writeHead(403, { "content-type": "application/json" });
@@ -1186,7 +1203,6 @@ export async function startPairMtlsServer(options: {
         return;
       }
 
-      const tlsSocket = req.socket as TLSSocket;
       const clientCert = tlsSocket.getPeerCertificate(true);
       if (!clientCert.raw || clientCert.raw.length === 0) {
         res.writeHead(401, { "content-type": "application/json" });

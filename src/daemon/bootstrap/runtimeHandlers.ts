@@ -393,6 +393,8 @@ export function createDaemonRuntimeHandlers(
     getIdeBridgeServer: () => daemon.getIdeBridgeServer(),
     getIdeBridgeRedaction: ctx.getIdeBridgeRedaction,
     getEncryptedStore: () => daemon.getEncryptedStore(),
+    getMemoryOs: () => syncConnectors.getMemoryOsIfUnlocked(),
+    getErasureReceiptStore: () => syncConnectors.getErasureReceiptStoreIfUnlocked(),
     isLockedErrorPresent: ctx.isLockedErrorPresent,
     hasSavedUserData: () => daemon.hasSavedUserData(),
     configView: (opts) => daemon.configView(opts),

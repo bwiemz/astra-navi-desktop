@@ -51,7 +51,7 @@ export interface SecurityGrantsIpcDeps {
   }) => Promise<
     | {
         ok: true;
-        method: "recovery-key" | "recovery-envelope" | "passphrase";
+        method: "recovery-key" | "recovery-envelope" | "passphrase" | "slip39";
         reboundToKeyring: boolean;
         passphraseSet?: boolean;
         setAside?: { name: string; why: string }[];
@@ -119,7 +119,7 @@ export function registerSecurityGrantsIpc(deps: SecurityGrantsIpcDeps): void {
     ): Promise<
       | {
           ok: true;
-          method: "recovery-key" | "recovery-envelope" | "passphrase";
+          method: "recovery-key" | "recovery-envelope" | "passphrase" | "slip39";
           reboundToKeyring: boolean;
           passphraseSet?: boolean;
           status: EncryptionRecoveryStatusView;

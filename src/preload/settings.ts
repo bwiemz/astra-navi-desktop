@@ -171,6 +171,7 @@ import type { ComputeAudioBridge } from "../shared/v62ComputeAudioIpc.ts";
 import type { ContinuityReachyBridge } from "../shared/v63ContinuityReachyIpc.ts";
 import type { VrmXrContinuityBridge } from "../shared/v74VrmXrIpc.ts";
 import type { RealtimeReflexBridge } from "../shared/v75RealtimeReflexIpc.ts";
+import type { SovereignRecoveryBridge } from "../shared/v80SovereignRecoveryIpc.ts";
 import type {
   Dreaming3CompartmentsBridge,
   PluginsFormalVerificationBridge,
@@ -366,7 +367,7 @@ const bridge: SettingsBridge = {
     ipcRenderer.invoke("settings:recover-encryption", input) as Promise<
       | {
           ok: true;
-          method: "recovery-key" | "recovery-envelope" | "passphrase";
+          method: "recovery-key" | "recovery-envelope" | "passphrase" | "slip39";
           reboundToKeyring: boolean;
           passphraseSet?: boolean;
           status: EncryptionRecoveryStatusView;
@@ -1421,6 +1422,37 @@ const bridge: SettingsBridge = {
     clearEstop: () =>
       ipcRenderer.invoke("settings:realtime-reflex-clear-estop") as ReturnType<
         RealtimeReflexBridge["clearEstop"]
+      >,
+  },
+  sovereignRecovery: {
+    status: () =>
+      ipcRenderer.invoke("settings:sovereign-recovery-status") as ReturnType<
+        SovereignRecoveryBridge["status"]
+      >,
+    runPqcDiagnostic: (req) =>
+      ipcRenderer.invoke("settings:sovereign-recovery-pqc-diagnostic", req ?? {}) as ReturnType<
+        SovereignRecoveryBridge["runPqcDiagnostic"]
+      >,
+    slip39Generate: (req) =>
+      ipcRenderer.invoke("settings:sovereign-recovery-slip39-generate", req) as ReturnType<
+        SovereignRecoveryBridge["slip39Generate"]
+      >,
+    slip39VerifyShare: (mnemonic) =>
+      ipcRenderer.invoke(
+        "settings:sovereign-recovery-slip39-verify-share",
+        mnemonic,
+      ) as ReturnType<SovereignRecoveryBridge["slip39VerifyShare"]>,
+    slip39TestRestore: (req) =>
+      ipcRenderer.invoke("settings:sovereign-recovery-slip39-test-restore", req) as ReturnType<
+        SovereignRecoveryBridge["slip39TestRestore"]
+      >,
+    anlifeExportHybrid: (req) =>
+      ipcRenderer.invoke("settings:sovereign-recovery-anlife-export-hybrid", req) as ReturnType<
+        SovereignRecoveryBridge["anlifeExportHybrid"]
+      >,
+    anlifeVerifyHybrid: (req) =>
+      ipcRenderer.invoke("settings:sovereign-recovery-anlife-verify-hybrid", req) as ReturnType<
+        SovereignRecoveryBridge["anlifeVerifyHybrid"]
       >,
   },
 };
