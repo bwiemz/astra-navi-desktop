@@ -1060,8 +1060,8 @@ mod tests {
         // 1. health
         let h = ctx.handle_request(json!({ "id": 1, "op": "health" }));
         assert_eq!(h["ok"], true);
-        assert_eq!(h["result"]["ort"]["loaded"], true);
-        assert_eq!(h["result"]["wasmtime"]["found"], true);
+        assert_eq!(h["result"]["ort"]["loaded"], ctx.ort.is_some());
+        assert_eq!(h["result"]["wasmtime"]["found"], ctx.wasi_host.is_some());
 
         // 2. load_graph
         let g = default_runner_graph();

@@ -1,5 +1,16 @@
 import { existsSync } from "node:fs";
-import { chmod, lstat, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  realpath,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -26,6 +37,7 @@ import {
 } from "../src/core/platform/nativeSubstrate.ts";
 import {
   AstraReflexProcessClient,
+  resolvePackagedOrtDylibPath,
   resolvePackagedReflexBinaryPath,
 } from "../src/core/reflexCompiler.ts";
 import { ResourceGovernor } from "../src/core/resourceGovernor.ts";
@@ -114,22 +126,66 @@ describe("Pre-v8 Audit Wave 1 Track 2 — Headline Product Wiring (CLM-190, zero
       expect(builderYml).toContain("!astra-reflex/Cargo.*");
 
       // 1b. Verify resolvePackagedReflexBinaryPath prefers resourcesPath and rejects symlinks
-      const dir = await mkdtemp(join(tmpdir(), "astra-audit-wiring-g1-"));
+      const dir = await realpath(await mkdtemp(join(tmpdir(), "astra-audit-wiring-g1-")));
       tempDirs.push(dir);
       const fakeResources = join(dir, "resources");
       const fakeBinDir = join(fakeResources, "hands", "astra-reflex", "bin");
       const fakeBin = join(fakeBinDir, process.platform === "win32" ? "astra-reflex.exe" : "astra-reflex");
-      await mkdtemp(join(dir, "scratch-"));
-      await import("node:fs/promises").then(({ mkdir }) => mkdir(fakeBinDir, { recursive: true }));
+      await mkdir(fakeBinDir, { recursive: true });
       await writeFile(fakeBin, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
       expect(resolvePackagedReflexBinaryPath(dir, fakeResources)).toBe(fakeBin);
 
       const symResources = join(dir, "sym-resources");
       const symBinDir = join(symResources, "hands", "astra-reflex", "bin");
-      await import("node:fs/promises").then(({ mkdir }) => mkdir(symBinDir, { recursive: true }));
+      await mkdir(symBinDir, { recursive: true });
       const symBin = join(symBinDir, process.platform === "win32" ? "astra-reflex.exe" : "astra-reflex");
-      await symlink(fakeBin, symBin);
-      expect(resolvePackagedReflexBinaryPath(join(dir, "empty"), symResources)).toBeNull();
+      let symlinkCreated = false;
+      try {
+        await symlink(fakeBin, symBin);
+        symlinkCreated = true;
+      } catch (err) {
+        if (process.platform !== "win32" || (err as NodeJS.ErrnoException)?.code !== "EPERM") {
+          throw err;
+        }
+      }
+      if (symlinkCreated) {
+        expect(resolvePackagedReflexBinaryPath(join(dir, "empty"), symResources)).toBeNull();
+
+        // Symlinked ancestor directory (`hands/astra-reflex/bin -> external-dir`) MUST also fail closed
+        const evilDir = join(dir, "evil-bin-dir");
+        await mkdir(evilDir, { recursive: true });
+        await writeFile(
+          join(evilDir, process.platform === "win32" ? "astra-reflex.exe" : "astra-reflex"),
+          "#!/bin/sh\nexit 0\n",
+          { mode: 0o700 },
+        );
+        const symAncestorRes = join(dir, "sym-ancestor-res");
+        await mkdir(join(symAncestorRes, "hands", "astra-reflex"), { recursive: true });
+        await symlink(evilDir, join(symAncestorRes, "hands", "astra-reflex", "bin"));
+        expect(resolvePackagedReflexBinaryPath(join(dir, "empty"), symAncestorRes)).toBeNull();
+
+        // Symlinked ORT directory/file MUST also fail closed in resolvePackagedOrtDylibPath
+        const evilOrtDir = join(dir, "evil-ort");
+        const arch = process.arch === "arm64" ? "arm64" : "x64";
+        const plat = process.platform === "win32" ? "win32" : process.platform === "darwin" ? "darwin" : "linux";
+        const ortFileName =
+          process.platform === "win32"
+            ? "onnxruntime.dll"
+            : process.platform === "darwin"
+              ? "libonnxruntime.1.21.0.dylib"
+              : "libonnxruntime.so.1.21.0";
+        await mkdir(join(evilOrtDir, arch), { recursive: true });
+        await writeFile(join(evilOrtDir, arch, ortFileName), "fake-dylib");
+        const symOrtRes = join(dir, "sym-ort-res");
+        await mkdir(join(symOrtRes, "node_modules", "onnxruntime-node", "bin", "napi-v3"), {
+          recursive: true,
+        });
+        await symlink(
+          evilOrtDir,
+          join(symOrtRes, "node_modules", "onnxruntime-node", "bin", "napi-v3", plat),
+        );
+        expect(resolvePackagedOrtDylibPath(join(dir, "empty"), symOrtRes)).toBeUndefined();
+      }
 
       // 1c. Live compiled Rust astra-reflex binary via production RealtimeReflexHandlers
       const compiledBin = resolvePackagedReflexBinaryPath(REPO_ROOT);
@@ -222,11 +278,14 @@ describe("Pre-v8 Audit Wave 1 Track 2 — Headline Product Wiring (CLM-190, zero
     "Gap 2: synchronizes real cross-process 0o600 OS SHM file bidirectionally between Node ShmemControlPlane, live Rust astra-reflex, AND live Rust linux-hands",
     async () => {
       const reflexBin = resolvePackagedReflexBinaryPath(REPO_ROOT);
-      const linuxHandsBin = resolveNativeHelperBinary("linux", REPO_ROOT);
+      const linuxHandsBin =
+        process.platform === "linux" ? resolveNativeHelperBinary("linux", REPO_ROOT) : null;
       expect(reflexBin, "Expected compiled hands/astra-reflex binary").toBeTruthy();
-      expect(linuxHandsBin, "Expected compiled hands/linux-hands-native binary").toBeTruthy();
+      if (process.platform === "linux") {
+        expect(linuxHandsBin, "Expected compiled hands/linux-hands-native binary on Linux").toBeTruthy();
+      }
 
-      const dir = await mkdtemp(join(tmpdir(), "astra-audit-wiring-g2-"));
+      const dir = await realpath(await mkdtemp(join(tmpdir(), "astra-audit-wiring-g2-")));
       tempDirs.push(dir);
       const shmPath = join(dir, "cross-proc-anhf-v2.shm");
 
@@ -246,9 +305,19 @@ describe("Pre-v8 Audit Wave 1 Track 2 — Headline Product Wiring (CLM-190, zero
 
       // Security fail-closed: symlinked SHM path and world-writable 0o666 SHM file MUST be rejected
       const symShm = join(dir, "sym.shm");
-      await symlink(shmPath, symShm);
-      const badPlane1 = new ShmemControlPlane();
-      expect(() => badPlane1.attachOsShmemFile(symShm)).toThrow();
+      let symShmCreated = false;
+      try {
+        await symlink(shmPath, symShm);
+        symShmCreated = true;
+      } catch (err) {
+        if (process.platform !== "win32" || (err as NodeJS.ErrnoException)?.code !== "EPERM") {
+          throw err;
+        }
+      }
+      if (symShmCreated) {
+        const badPlane1 = new ShmemControlPlane();
+        expect(() => badPlane1.attachOsShmemFile(symShm)).toThrow();
+      }
 
       if (process.platform !== "win32") {
         const permFile = join(dir, "world-writable.shm");
@@ -258,9 +327,9 @@ describe("Pre-v8 Audit Wave 1 Track 2 — Headline Product Wiring (CLM-190, zero
         expect(() => badPlane2.attachOsShmemFile(permFile)).toThrow();
       }
 
-      // Spawn BOTH live Rust binaries attached concurrently to the exact same OS SHM file!
-      if (!reflexBin || !linuxHandsBin) {
-        throw new Error("Expected both compiled Rust binaries (astra-reflex and linux-hands).");
+      // Spawn live Rust astra-reflex (and on Linux concurrently linux-hands) attached to the exact same OS SHM file!
+      if (!reflexBin) {
+        throw new Error("Expected compiled Rust astra-reflex binary.");
       }
       const reflex = new AstraReflexProcessClient({
         binaryPath: reflexBin,
@@ -268,35 +337,37 @@ describe("Pre-v8 Audit Wave 1 Track 2 — Headline Product Wiring (CLM-190, zero
       });
       closers.push(() => reflex.dispose());
 
-      const linuxHands = new NativeSubstrateSupervisor({
-        binaryPath: linuxHandsBin,
-        shmFilePath: shmPath,
-        autoAttachOsShm: true,
-      });
-      closers.push(async () => {
-        linuxHands.dispose();
-      });
+      let linuxHands: NativeSubstrateSupervisor | null = null;
+      if (linuxHandsBin) {
+        linuxHands = new NativeSubstrateSupervisor({
+          binaryPath: linuxHandsBin,
+          shmFilePath: shmPath,
+          autoAttachOsShm: true,
+        });
+        closers.push(async () => {
+          linuxHands?.dispose();
+        });
 
-      const hello = await linuxHands.start();
-      expect(hello.authenticated).toBe(true);
-      expect(hello.capabilities).toContain("shm_attach");
+        const hello = await linuxHands.start();
+        expect(hello.authenticated).toBe(true);
+        expect(hello.capabilities).toContain("shm_attach");
 
-      // Initial check: both Rust processes mmap'd the exact same POSIX file
-      const lhInit = await linuxHands.call<{
-        backing: string;
-        protocolVersion: number;
-        controlEpoch: number;
-        safetyFlags: number;
-      }>("shm_status", {});
-      expect(lhInit.backing).toBe("posix_file_mmap");
-      expect(lhInit.protocolVersion).toBe(2);
+        const lhInit = await linuxHands.call<{
+          backing: string;
+          protocolVersion: number;
+          controlEpoch: number;
+          safetyFlags: number;
+        }>("shm_status", {});
+        expect(lhInit.backing).toBe("posix_file_mmap");
+        expect(lhInit.protocolVersion).toBe(2);
+      }
 
       const rfInit = await reflex.shmStatus();
       expect(rfInit.ok).toBe(true);
       expect(rfInit.result?.version).toBe(2);
 
-      // Direction A (Node -> BOTH Rust processes):
-      // Node writes TAKEOVER_ABORT + bumps control_epoch -> BOTH live Rust binaries see it immediately!
+      // Direction A (Node -> Rust process(es)):
+      // Node writes TAKEOVER_ABORT + bumps control_epoch -> live Rust binaries see it immediately!
       const takeoverRes = plane.triggerPhysicalTakeover(
         ShmemTakeoverTier.WAYLAND_CURSOR_DIVERGENCE,
         BigInt(123456),
@@ -308,56 +379,67 @@ describe("Pre-v8 Audit Wave 1 Track 2 — Headline Product Wiring (CLM-190, zero
         ((rfAfterTakeover.result?.safety_flags ?? 0) & ShmemSafetyFlags.TAKEOVER_ABORT) !== 0,
       ).toBe(true);
 
-      const lhAfterTakeover = await linuxHands.call<{
-        controlEpoch: number;
-        safetyFlags: number;
-      }>("shm_status", {});
-      expect(lhAfterTakeover.controlEpoch).toBe(epochAfterTakeover);
-      expect((lhAfterTakeover.safetyFlags & ShmemSafetyFlags.TAKEOVER_ABORT) !== 0).toBe(true);
+      if (linuxHands) {
+        const lhAfterTakeover = await linuxHands.call<{
+          controlEpoch: number;
+          safetyFlags: number;
+        }>("shm_status", {});
+        expect(lhAfterTakeover.controlEpoch).toBe(epochAfterTakeover);
+        expect((lhAfterTakeover.safetyFlags & ShmemSafetyFlags.TAKEOVER_ABORT) !== 0).toBe(true);
+      }
 
-      // Direction B (Node -> BOTH Rust processes): ANTICHEAT_HID_LOCKED propagates immediately
+      // Direction B (Node -> Rust process(es)): ANTICHEAT_HID_LOCKED propagates immediately
       const epochAfterAc = Number(plane.triggerAntiCheatLock().epoch);
       const rfAfterAc = await reflex.shmStatus();
       expect(rfAfterAc.result?.control_epoch).toBe(epochAfterAc);
       expect(rfAfterAc.result?.anticheat_hid_locked).toBe(true);
       expect(rfAfterAc.result?.lease_state).toBe(ShmemLeaseState.LOCKED_ANTICHEAT);
 
-      const lhAfterAc = await linuxHands.call<{
-        controlEpoch: number;
-        safetyFlags: number;
-        leaseState: number;
-      }>("shm_status", {});
-      expect(lhAfterAc.controlEpoch).toBe(epochAfterAc);
-      expect((lhAfterAc.safetyFlags & ShmemSafetyFlags.ANTICHEAT_HID_LOCKED) !== 0).toBe(true);
-      expect(lhAfterAc.leaseState).toBe(ShmemLeaseState.LOCKED_ANTICHEAT);
+      if (linuxHands) {
+        const lhAfterAc = await linuxHands.call<{
+          controlEpoch: number;
+          safetyFlags: number;
+          leaseState: number;
+        }>("shm_status", {});
+        expect(lhAfterAc.controlEpoch).toBe(epochAfterAc);
+        expect((lhAfterAc.safetyFlags & ShmemSafetyFlags.ANTICHEAT_HID_LOCKED) !== 0).toBe(true);
+        expect(lhAfterAc.leaseState).toBe(ShmemLeaseState.LOCKED_ANTICHEAT);
+      }
 
-      // Direction C (Rust linux-hands -> Node + Rust astra-reflex):
-      // linux-hands unlocks anti-cheat via its own mmap -> Node & astra-reflex observe it!
-      const lhUnlock = await linuxHands.call<{ controlEpoch: number; safetyFlags: number }>(
-        "shm_control",
-        { action: "anticheat_unlock" },
-      );
-      expect(Number(plane.controlEpoch())).toBe(lhUnlock.controlEpoch);
-      expect((plane.safetyFlags() & ShmemSafetyFlags.ANTICHEAT_HID_LOCKED) === 0).toBe(true);
+      // Direction C (Rust linux-hands -> Node + Rust astra-reflex on Linux; or Node clear on non-Linux):
+      let baselineEpoch: number;
+      if (linuxHands) {
+        const lhUnlock = await linuxHands.call<{ controlEpoch: number; safetyFlags: number }>(
+          "shm_control",
+          { action: "anticheat_unlock" },
+        );
+        expect(Number(plane.controlEpoch())).toBe(lhUnlock.controlEpoch);
+        expect((plane.safetyFlags() & ShmemSafetyFlags.ANTICHEAT_HID_LOCKED) === 0).toBe(true);
+        baselineEpoch = lhUnlock.controlEpoch;
+      } else {
+        baselineEpoch = Number(plane.clearSafetyFlag(ShmemSafetyFlags.ANTICHEAT_HID_LOCKED));
+      }
 
       // Direction D (Rust astra-reflex -> Node + Rust linux-hands):
-      // astra-reflex raises E-Stop/ANTICHEAT_HID_LOCKED in mmap -> Node & linux-hands immediately observe it!
+      // astra-reflex raises E-Stop/ANTICHEAT_HID_LOCKED in mmap -> Node (& linux-hands) immediately observe it!
       await reflex.estop("anticheat_hid_locked");
       const epochFromReflex = Number(plane.controlEpoch());
-      expect(epochFromReflex).toBeGreaterThan(lhUnlock.controlEpoch);
+      expect(epochFromReflex).toBeGreaterThan(baselineEpoch);
       expect((plane.safetyFlags() & ShmemSafetyFlags.ANTICHEAT_HID_LOCKED) !== 0).toBe(true);
 
-      const lhAfterReflexEstop = await linuxHands.call<{
-        controlEpoch: number;
-        safetyFlags: number;
-      }>("shm_status", {});
-      expect(lhAfterReflexEstop.controlEpoch).toBe(epochFromReflex);
-      expect((lhAfterReflexEstop.safetyFlags & ShmemSafetyFlags.ANTICHEAT_HID_LOCKED) !== 0).toBe(true);
+      if (linuxHands) {
+        const lhAfterReflexEstop = await linuxHands.call<{
+          controlEpoch: number;
+          safetyFlags: number;
+        }>("shm_status", {});
+        expect(lhAfterReflexEstop.controlEpoch).toBe(epochFromReflex);
+        expect((lhAfterReflexEstop.safetyFlags & ShmemSafetyFlags.ANTICHEAT_HID_LOCKED) !== 0).toBe(true);
+      }
 
       // Clean shutdown leaves 0 orphans and unlinks owned SHM file
       const reflexPid = reflex.pid();
       await reflex.dispose();
-      await linuxHands.dispose();
+      linuxHands?.dispose();
       plane.closeOsShmemFile();
       if (reflexPid) {
         expect(await waitForProcessExit(reflexPid)).toBe(true);
@@ -414,6 +496,52 @@ describe("Pre-v8 Audit Wave 1 Track 2 — Headline Product Wiring (CLM-190, zero
     expect(tamperedPair.available).toBe(false);
     expect(tamperedPair.skipped).toBe(true);
     expect(tamperedPair.status).toBe("unavailable");
+
+    // 3a-iii. Runtime inference exception inside session.run MUST fail honest without throwing
+    const crashingVerifier = new OnnxSpanVerifier({ modelDir: missingModelDir });
+    const internal = crashingVerifier as unknown as {
+      session: { inputNames: string[]; outputNames: string[]; run: () => Promise<never> };
+      tokenizer: { encodePair: () => { inputIds: BigInt64Array; attentionMask: BigInt64Array; tokenTypeIds: BigInt64Array; dims: [number, number] } };
+      ortMod: { Tensor: new (type: string, data: BigInt64Array, dims: [number, number]) => unknown };
+      ensureLoaded: () => Promise<boolean>;
+    };
+    internal.ensureLoaded = async () => true;
+    internal.tokenizer = {
+      encodePair: () => ({
+        inputIds: new BigInt64Array([1n, 2n]),
+        attentionMask: new BigInt64Array([1n, 1n]),
+        tokenTypeIds: new BigInt64Array([0n, 0n]),
+        dims: [1, 2],
+      }),
+    };
+    internal.ortMod = {
+      Tensor: class {
+        readonly type: string;
+        readonly data: BigInt64Array;
+        readonly dims: [number, number];
+        constructor(type: string, data: BigInt64Array, dims: [number, number]) {
+          this.type = type;
+          this.data = data;
+          this.dims = dims;
+        }
+      },
+    };
+    internal.session = {
+      inputNames: ["input_ids", "attention_mask"],
+      outputNames: ["logits"],
+      run: async () => {
+        throw new Error("Simulated ORT runtime crash");
+      },
+    };
+    const crashedPair = await crashingVerifier.scorePair(
+      "Observed test output: 0 passed, 5 failed.",
+      "All 5 tests passed.",
+    );
+    expect(crashedPair.entailed).toBe(false);
+    expect(crashedPair.available).toBe(false);
+    expect(crashedPair.skipped).toBe(true);
+    expect(crashedPair.status).toBe("unavailable");
+    expect(crashedPair.skippedReason).toContain("Simulated ORT runtime crash");
 
     // 3b. CpuSpanVerifier.verifyAsync handles unavailable ONNX cleanly:
     //     - Does NOT falsely flag grounded claims as contradicted

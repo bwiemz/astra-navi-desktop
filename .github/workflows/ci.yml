@@ -295,10 +295,15 @@ jobs:
       - name: Build, test & smoke-test native Rust astra-reflex engine (Windows)
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           $env:RUSTFLAGS = "--remap-path-prefix=$($PWD.Path)=/astra-src --remap-path-prefix=$($env:USERPROFILE)=/astra-home"
           cargo test --locked --manifest-path hands/astra-reflex/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --release --locked --manifest-path hands/astra-reflex/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ./hands/astra-reflex/target/release/astra-reflex.exe health
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           New-Item -ItemType Directory -Force -Path hands/astra-reflex/bin | Out-Null
           Copy-Item -Force hands/astra-reflex/target/release/astra-reflex.exe hands/astra-reflex/bin/astra-reflex.exe
       - name: Check ROLLING_MODEL_CATALOG revision-SHA and SPDX license pins
@@ -342,8 +347,11 @@ jobs:
       - name: Build native Rust astra-reflex binary the unit tests run
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           $env:RUSTFLAGS = "--remap-path-prefix=$($PWD.Path)=/astra-src --remap-path-prefix=$($env:USERPROFILE)=/astra-home"
           cargo build --release --locked --manifest-path hands/astra-reflex/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           New-Item -ItemType Directory -Force -Path hands/astra-reflex/bin | Out-Null
           Copy-Item -Force hands/astra-reflex/target/release/astra-reflex.exe hands/astra-reflex/bin/astra-reflex.exe
       # The first Windows PowerShell (5.1) started on a fresh runner takes 4-9 s to reach its first

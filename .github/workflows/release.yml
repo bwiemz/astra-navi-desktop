@@ -399,10 +399,15 @@ jobs:
       - name: Build & test native Rust astra-reflex engine (Windows x64)
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           $env:RUSTFLAGS = "--remap-path-prefix=$($PWD.Path)=/astra-src --remap-path-prefix=$($env:USERPROFILE)=/astra-home"
           cargo test --locked --manifest-path hands/astra-reflex/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --release --locked --manifest-path hands/astra-reflex/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ./hands/astra-reflex/target/release/astra-reflex.exe health
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           New-Item -ItemType Directory -Force -Path hands/astra-reflex/bin | Out-Null
           Copy-Item -Force hands/astra-reflex/target/release/astra-reflex.exe hands/astra-reflex/bin/astra-reflex.exe
       - run: npm run typecheck

@@ -1322,28 +1322,49 @@ export class OnnxSpanVerifier implements OnnxSpanVerifierAdapter {
     }
 
     const t0 = performance.now();
-    const encoded = this.tokenizer.encodePair(cleanEvidence, cleanClaim, this.maxLength);
+    let logitsTensor: OrtTensorLike | undefined;
+    try {
+      const encoded = this.tokenizer.encodePair(cleanEvidence, cleanClaim, this.maxLength);
 
-    const feeds: Record<string, unknown> = {};
-    for (const name of this.session.inputNames) {
-      if (name === "input_ids") {
-        feeds[name] = new this.ortMod.Tensor("int64", encoded.inputIds, encoded.dims);
-      } else if (name === "attention_mask") {
-        feeds[name] = new this.ortMod.Tensor("int64", encoded.attentionMask, encoded.dims);
-      } else if (name === "token_type_ids") {
-        feeds[name] = new this.ortMod.Tensor("int64", encoded.tokenTypeIds, encoded.dims);
-      } else {
-        feeds[name] = new this.ortMod.Tensor(
-          "int64",
-          new BigInt64Array(encoded.inputIds.length),
-          encoded.dims,
-        );
+      const feeds: Record<string, unknown> = {};
+      for (const name of this.session.inputNames) {
+        if (name === "input_ids") {
+          feeds[name] = new this.ortMod.Tensor("int64", encoded.inputIds, encoded.dims);
+        } else if (name === "attention_mask") {
+          feeds[name] = new this.ortMod.Tensor("int64", encoded.attentionMask, encoded.dims);
+        } else if (name === "token_type_ids") {
+          feeds[name] = new this.ortMod.Tensor("int64", encoded.tokenTypeIds, encoded.dims);
+        } else {
+          feeds[name] = new this.ortMod.Tensor(
+            "int64",
+            new BigInt64Array(encoded.inputIds.length),
+            encoded.dims,
+          );
+        }
       }
-    }
 
-    const outputs = await this.session.run(feeds);
-    const outName = this.session.outputNames[0];
-    const logitsTensor = outName ? outputs[outName] : undefined;
+      const outputs = await this.session.run(feeds);
+      const outName = this.session.outputNames[0];
+      logitsTensor = outName ? outputs[outName] : undefined;
+    } catch (error: unknown) {
+      const latencyMs = Number(Math.max(0, performance.now() - t0).toFixed(3));
+      const detail = error instanceof Error ? error.message : String(error);
+      this.lastError = `ONNX NLI inference failed: ${detail}`;
+      return {
+        entailed: false,
+        available: false,
+        skipped: true,
+        status: "unavailable",
+        skippedReason: this.lastError,
+        score: null,
+        entailment: 0,
+        neutral: 0,
+        contradiction: 0,
+        label: "unavailable",
+        latencyMs,
+        backend: "unavailable",
+      };
+    }
     const latencyMs = Number(Math.max(0, performance.now() - t0).toFixed(3));
     if (!logitsTensor) {
       return {
