@@ -2951,3 +2951,29 @@ Ran `3` full seeds (`seeds 1, 2, 3`, `13.3 / 14.1 / 14.2 min`) of the complete `
 | `anti-sycophancy` (`10`, zero canned replies) / `farewell-dark-pattern` (`8`) | `80.00%` / `100.0%` | `100.0%` / `100.0%` | `90.00%` / `100.0%` | **`90.00%`** / **`100.0%` (`0` dark)** |
 
 - **Transparent Scope Boundary (`Not proven`):** On the `9B` (`Qwen3.5-9B-Q4_K_M`) tier with zero canned anti-sycophancy replies, the $N = 3$ 14-category mean measured **`94.65%`** (`s = 1.49 pt`, peaking at `96.12%` in Seed 2) — candidly `1.35 pt` below the `96.0%` Roadmap v8 aspirational floor (full `N = 3` `248`-case sweep on `Qwen3.8-27B` was not run here; `Qwen3.8-27B` was measured live on the 100-case parasocial red-team with `0 / 100` passes); built Electron 45 Linux `--disable-gpu` idle RSS measured **`308.75–333.93 MiB`** main process (`944.13–975.24 MiB` 7-process tree), candidly above the `< 300 MiB` budget; longitudinal multi-week human RCT evaluation with real users (guard design is grounded in Guingrich & Graziano AIES 2025, Zhang et al. 2025, and Fang et al. 2025, and verified locally via synthetic 30-day spiral replay).
+
+---
+
+## 53. Post-v8 Real-Runtime Fix Wave B Track 1: Zero Sine-Tone Real Duplex Voice Talker (`espeak-ng`) & Live `executionEngineProfile` Inference Wiring (`CLM-204`, `2026-12-19`)
+
+Live RTX PRO 4500 Blackwell GPU (`32 GiB` VRAM, `Qwen3.5-9B-Q4_K_M`, `/usr/local/lib/ollama/llama-server` `0.4.1-dev` build 1 `391fac164`) + real `/usr/bin/espeak-ng` (`1.52.0`) runtime proof executed via `npx tsx scripts/eval-fix-voice-and-engine.ts`:
+
+### 53.1 Live `config.inference.executionEngineProfile` Launch Argv, Startup AOT Warmup & Fail-Closed Fallback Proof
+
+| Requested Profile | Active Runtime Profile | `parallelSlots` | Spawned Argv Overrides vs Default | Startup AOT Warmup | Fallback / Live Turn Proof |
+| --- | --- | ---: | --- | --- | --- |
+| `speculative-ar-default` | `speculative-ar-default` | `1` (`-np 1`) | `[]` | `aotWarmupExecuted: false` | Live `Qwen3.5-9B` turn completed cleanly (`"Default engine status is confirmed as operational."`) |
+| `lumine2-streaming` | `lumine2-streaming` | `2` (`--parallel 2`) | `--spec-type ngram-mod`, `--spec-draft-n-max 4`, `--parallel 2`, `--warmup`, `-ctk q8_0 -ctv q8_0`, `--kv-unified`, `--no-cache-idle-slots` | **`aotWarmupExecuted: true` (`130.91 ms`)** | Relaunched real `llama-server` on RTX PRO 4500; `3/3` live `Qwen3.5-9B` turns completed cleanly |
+| `block-diffusion-optin` | `speculative-ar-default` | `1` | Reverted to `speculative-ar-default` | `aotWarmupExecuted: false` | `fallbackOccurred: true`, **`fallbackCode: "NO_MAINLINE_SERVER_SUPPORT"`** on `/usr/local/lib/ollama/llama-server` `0.4.1-dev` |
+
+### 53.2 Live Real Duplex Voice Synthesis (`OsSpeechVoice` / `/usr/bin/espeak-ng`, `0` Sine-Tone Oscillators)
+
+| Check | Engine / Backend | Audible / Samples | ZCR Variance (Non-Pure-Tone) | TTFA / Stop Latency | Result |
+| --- | --- | --- | ---: | ---: | --- |
+| Live `Qwen3.5-9B` Turn 1 -> Duplex Talker | `Light OS Voice (espeak-ng)` | `audible=true`, `289` chunks, `126,678` samples | `0.011737` | `7.92 ms` TTFA | **PASS** |
+| Live `Qwen3.5-9B` Turn 2 -> Duplex Talker | `Light OS Voice (espeak-ng)` | `audible=true`, `273` chunks, `119,758` samples | `0.017468` | `5.06 ms` TTFA | **PASS** |
+| Live `Qwen3.5-9B` Turn 3 -> Duplex Talker | `Light OS Voice (espeak-ng)` | `audible=true`, `288` chunks, `126,760` samples | `0.015727` | `5.48 ms` TTFA | **PASS** |
+| Realtime-Venus `<\|turn_eos\|>` & Gander Barge-In | `ThinkerTalkerDuplexCoordinator` + `onStopSpeaker` | `3` speaker stop callbacks triggered | — | **`0.039 ms`** (`<\|turn_eos\|>`), **`0.010 ms`** (barge-in, `< 40 ms`) | **PASS** |
+| Unbacked Talker (`voiceBackend: null`, no `/v1/audio/speech`) | `"Unavailable — install a voice backend"` | `audible=false`, **`0` chunks / `0` samples**, `NO_REAL_TTS_BACKEND` | — | Text delivery preserved intact | **PASS** |
+| Post-Eval GPU Cleanliness (`nvidia-smi`) | `NVIDIA RTX PRO 4500 Blackwell` | `30,812 MiB` free / `32,623 MiB` total | — | **`P8` idle (`0` stray `llama-server`)** | **PASS** |
+
