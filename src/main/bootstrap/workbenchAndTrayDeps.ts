@@ -88,6 +88,7 @@ export function buildWorkbenchControllerDeps(ctx: {
     visionVpi: () => ctx.getDaemon()?.getVisionVpi() ?? null,
     hardwareAuthConcierge: () => ctx.getDaemon()?.getHardwareAuthConcierge() ?? null,
     homeCluster: () => ctx.getDaemon()?.getHomeCluster() ?? null,
+    durableHtn: () => ctx.getDaemon()?.getDurableHtn() ?? null,
     visualGrounder: () => ctx.getDaemon()?.getVisualGrounder() ?? null,
     actionTransactionRunner: () => ctx.getDaemon()?.getActionTransactionRunner() ?? null,
     reach: () => ctx.getDaemon()?.getReach() ?? null,

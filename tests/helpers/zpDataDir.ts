@@ -855,6 +855,10 @@ export const SEALED_FILES: readonly (readonly [string, string])[] = [
     "her machine-local encrypted SQLite home-cluster turn/tool failover checkpoints and per-node circuit-breaker history",
   ],
   [
+    "durable-htn-missions",
+    "her machine-local encrypted SQLite-WAL multi-hour durable HTN mission DAGs, Ed25519 signed envelopes, idempotency keys, and side-effect ledger",
+  ],
+  [
     "usage-health-pacing",
     "her local-only encrypted SQLite nocturnal usage-health pacing, social-bridge nudge, and epistemic-honesty guard audit store (0 outbound bytes, 0 raw message text)",
   ],
