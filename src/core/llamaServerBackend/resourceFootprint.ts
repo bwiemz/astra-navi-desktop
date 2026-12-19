@@ -1,0 +1,514 @@
+import { statSync } from "node:fs";
+import { totalmem } from "node:os";
+import { basename } from "node:path";
+import {
+  estimateHybridKvCacheBreakdown,
+  findCatalogEntry,
+  type BrainModel,
+  type LlamaCliKvPrecision,
+} from "../models.ts";
+import {
+  evaluateQwen3OmniThinkerTierPolicy,
+  GIB,
+  MIB,
+  type Qwen3OmniThinkerTierPolicy,
+} from "../resourceGovernor.ts";
+import {
+  checkOmniInferenceModelLicense,
+  isQwen3OmniThinkerModel,
+  QWEN3_OMNI_AUT_ENCODER_SCRATCH_BYTES,
+  QWEN3_OMNI_THINKER_DEFAULT_WEIGHTS_BYTES,
+  QWEN3_OMNI_THINKER_MMPROJ_BYTES,
+  QWEN3_TTS_06B_GPU_VRAM_BYTES,
+} from "./omniAudio.ts";
+import type {
+  AsymmetricKvEstimate,
+  ManagedLlamaResourceFootprint,
+  ManagedLlamaResourceFootprintInput,
+  ManagedLlamaServerConfig,
+} from "./types.ts";
+
+/**
+ * Computes a safe explicit `--cache-ram <MiB>` ceiling scaled to host RAM so `llama-server`
+ * never silently defaults to `8192 MiB` and thrashes 16 GB PCs:
+ * - `<= 16 GiB` host RAM -> `1024 MiB`
+ * - `<= 32 GiB` host RAM -> `2048 MiB`
+ * - `> 32 GiB` host RAM  -> `4096 MiB`
+ */
+export function resolveDefaultCacheRamMb(hostRamBytes: number = totalmem()): number {
+  const safeBytes = Number.isFinite(hostRamBytes) && hostRamBytes > 0 ? hostRamBytes : 16 * GIB;
+  if (safeBytes <= 16 * GIB) return 1024;
+  if (safeBytes <= 32 * GIB) return 2048;
+  return 4096;
+}
+
+const KV_PRECISION_BYTE_FACTOR: Readonly<Record<LlamaCliKvPrecision, number>> = {
+  f16: 1.0,
+  q8_0: 0.55,
+  f8_e4m3: 0.52,
+  q4_0: 0.3,
+};
+
+function estimateKvBytesForPrecisions(input: {
+  catalogModel: BrainModel | null;
+  modelBytes: number;
+  contextSize: number;
+  keyPrecision: LlamaCliKvPrecision;
+  valuePrecision: LlamaCliKvPrecision;
+  slotMultiplier: number;
+  isQwen3Omni?: boolean;
+}): number {
+  const effectiveCtx = Math.max(512, Math.trunc(input.contextSize || 16_384));
+  if (input.catalogModel) {
+    const kBytes = estimateHybridKvCacheBreakdown(
+      input.catalogModel,
+      effectiveCtx,
+      input.keyPrecision,
+    ).totalBytes;
+    const vBytes = estimateHybridKvCacheBreakdown(
+      input.catalogModel,
+      effectiveCtx,
+      input.valuePrecision,
+    ).totalBytes;
+    return Math.round((kBytes + vBytes) / 2) * input.slotMultiplier;
+  }
+  // Qwen3-Omni-30B-A3B-Thinker uses 48-layer GQA (4 KV heads * 128 dim = 98,304 FP16 B/token).
+  const f16BytesPerToken = input.isQwen3Omni
+    ? 98_304
+    : Math.max(
+        16_384,
+        Math.min(262_144, Math.round((Math.max(input.modelBytes, GIB) / (4 * GIB)) * 49_152)),
+      );
+  const avgPrecisionFactor =
+    (KV_PRECISION_BYTE_FACTOR[input.keyPrecision] + KV_PRECISION_BYTE_FACTOR[input.valuePrecision]) /
+    2;
+  return Math.round(effectiveCtx * f16BytesPerToken * avgPrecisionFactor) * input.slotMultiplier;
+}
+
+/**
+ * Estimates KV cache VRAM in MiB comparing uniform `-ctk q8_0 -ctv q8_0` against
+ * asymmetric `-ctk q8_0 -ctv q4_0` (with `-fa on`) for `64k–128k` missions.
+ */
+export function estimateAsymmetricKvMiB(input: {
+  contextSize: number;
+  modelId?: string;
+  modelPath?: string;
+  modelBytesOverride?: number;
+  parallelSlots?: number;
+  kvUnified?: boolean;
+}): AsymmetricKvEstimate {
+  const catalogModel =
+    (input.modelId ? findCatalogEntry(input.modelId)?.model : null) ??
+    (input.modelPath ? findCatalogEntry(basename(input.modelPath))?.model : null) ??
+    null;
+  const isQwen3Omni = isQwen3OmniThinkerModel(null, input.modelId, input.modelPath);
+  const modelBytes =
+    input.modelBytesOverride ??
+    catalogModel?.sizeBytes ??
+    (isQwen3Omni ? QWEN3_OMNI_THINKER_DEFAULT_WEIGHTS_BYTES : 6 * GIB);
+  const slots = Math.max(1, Math.min(8, Math.floor(input.parallelSlots ?? 1)));
+  const slotMultiplier = input.kvUnified ? 1 : slots;
+  const effectiveCtx = Math.max(512, Math.trunc(input.contextSize));
+
+  const uniformQ8Bytes = estimateKvBytesForPrecisions({
+    catalogModel,
+    modelBytes,
+    contextSize: effectiveCtx,
+    keyPrecision: "q8_0",
+    valuePrecision: "q8_0",
+    slotMultiplier,
+    isQwen3Omni,
+  });
+  const asymBytes = estimateKvBytesForPrecisions({
+    catalogModel,
+    modelBytes,
+    contextSize: effectiveCtx,
+    keyPrecision: "q8_0",
+    valuePrecision: "q4_0",
+    slotMultiplier,
+    isQwen3Omni,
+  });
+
+  const uniformQ8MiB = Number((uniformQ8Bytes / MIB).toFixed(2));
+  const asymmetricQ8K_Q4VMiB = Number((asymBytes / MIB).toFixed(2));
+  const savedMiB = Number(Math.max(0, uniformQ8MiB - asymmetricQ8K_Q4VMiB).toFixed(2));
+  const savingsPct =
+    uniformQ8MiB > 0 ? Number(((savedMiB / uniformQ8MiB) * 100).toFixed(2)) : 0;
+
+  return {
+    contextSize: effectiveCtx,
+    effectiveSlots: slotMultiplier,
+    uniformQ8MiB,
+    asymmetricQ8K_Q4VMiB,
+    savedMiB,
+    savingsPct,
+    keyPrecision: "q8_0",
+    valuePrecision: "q4_0",
+  };
+}
+
+/**
+ * Accurately accounts for managed `llama-server` GPU VRAM and host CPU RAM usage across:
+ * model weights, KV cache (hybrid-aware for catalog models, scaled by parallel slots & MTP),
+ * multimodal projector (`mmproj`) weights + ViT tile scratch + 12.5 Hz AuT audio encoder scratch,
+ * host `--cache-ram`, and MoE expert CPU spill (`--n-cpu-moe` / `-ot ...=CPU`).
+ */
+export function estimateManagedLlamaResourceFootprint(
+  input: ManagedLlamaResourceFootprintInput,
+): ManagedLlamaResourceFootprint {
+  const catalogModel =
+    (input.modelId ? findCatalogEntry(input.modelId)?.model : null) ??
+    findCatalogEntry(basename(input.modelPath))?.model ??
+    null;
+  const isQwen3Omni = isQwen3OmniThinkerModel(catalogModel, input.modelId, input.modelPath);
+
+  let modelBytes = input.modelBytesOverride;
+  if (modelBytes === undefined) {
+    try {
+      modelBytes = statSync(input.modelPath).size;
+    } catch {
+      modelBytes =
+        catalogModel?.sizeBytes ??
+        (isQwen3Omni ? QWEN3_OMNI_THINKER_DEFAULT_WEIGHTS_BYTES : 4 * GIB);
+    }
+  }
+  modelBytes = Math.max(0, Math.round(modelBytes));
+
+  let mmprojWeightsBytes = 0;
+  if (input.mmprojPath) {
+    if (input.mmprojBytesOverride !== undefined) {
+      mmprojWeightsBytes = Math.max(0, Math.round(input.mmprojBytesOverride));
+    } else {
+      try {
+        mmprojWeightsBytes = statSync(input.mmprojPath).size;
+      } catch {
+        mmprojWeightsBytes =
+          catalogModel?.mmproj?.sizeBytes ??
+          (isQwen3Omni ? QWEN3_OMNI_THINKER_MMPROJ_BYTES : 512 * MIB);
+      }
+    }
+  }
+
+  // ViT vision encoder activations / tile compute scratch when multimodal projection is active.
+  const vitScratchBytes = input.mmprojPath
+    ? Math.max(384 * MIB, Math.round(mmprojWeightsBytes * 0.5))
+    : 0;
+
+  // 12.5 Hz AuT audio encoder scratch for Qwen3-Omni Thinker or active libmtmd audio pipelines.
+  const audioEncoderScratchBytes = isQwen3Omni
+    ? QWEN3_OMNI_AUT_ENCODER_SCRATCH_BYTES
+    : input.audioInputActive === true && input.mmprojPath
+      ? 256 * MIB
+      : 0;
+
+  const isCpu = input.gpuLayers === "0";
+  const totalLayers =
+    catalogModel?.attentionLayout?.totalLayers ??
+    (isQwen3Omni ? 48 : modelBytes >= 14 * GIB ? 48 : modelBytes >= 6 * GIB ? 36 : 32);
+
+  // Estimate MoE routed-expert fraction spilled to host CPU RAM when offloading experts.
+  const expertFraction =
+    catalogModel?.totalParamsB &&
+    catalogModel?.activeParamsB &&
+    catalogModel.totalParamsB > catalogModel.activeParamsB
+      ? Math.max(0.55, Math.min(0.85, 1 - catalogModel.activeParamsB / catalogModel.totalParamsB))
+      : isQwen3Omni
+        ? 0.85
+        : 0.78;
+
+  let moeCpuSpillBytes = 0;
+  if (!isCpu) {
+    if (input.moeTensorOverride && /cpu/i.test(input.moeTensorOverride)) {
+      moeCpuSpillBytes = Math.round(modelBytes * expertFraction);
+    } else if (typeof input.cpuMoeLayers === "number" && input.cpuMoeLayers > 0) {
+      const layerFraction = Math.min(1, input.cpuMoeLayers / Math.max(1, totalLayers));
+      moeCpuSpillBytes = Math.round(modelBytes * expertFraction * layerFraction);
+    }
+  }
+
+  let modelWeightsVramBytes: number;
+  let modelWeightsRamBytes: number;
+  if (isCpu) {
+    modelWeightsVramBytes = 0;
+    modelWeightsRamBytes = modelBytes;
+    moeCpuSpillBytes = 0;
+  } else {
+    const parsedNgl = Number.parseInt(input.gpuLayers, 10);
+    const gpuLayerFrac =
+      input.gpuLayers === "99" || !Number.isFinite(parsedNgl) || parsedNgl >= totalLayers
+        ? 1
+        : Math.max(0, Math.min(1, parsedNgl / Math.max(1, totalLayers)));
+    const residentAfterMoeSpill = Math.max(0, modelBytes - moeCpuSpillBytes);
+    modelWeightsVramBytes = Math.round(residentAfterMoeSpill * gpuLayerFrac);
+    modelWeightsRamBytes = Math.max(0, modelBytes - modelWeightsVramBytes);
+  }
+
+  const effectiveSlots = input.mtpEnabled
+    ? 1
+    : Math.max(1, Math.min(8, Math.floor(input.parallelSlots || 1)));
+  const kvSlotMultiplier = input.kvUnified ? 1 : effectiveSlots;
+  const effectiveCtx = Math.max(512, Math.trunc(input.contextSize || 16_384));
+  const baseKvBytes = estimateKvBytesForPrecisions({
+    catalogModel,
+    modelBytes,
+    contextSize: effectiveCtx,
+    keyPrecision: input.kvKeyPrecision,
+    valuePrecision: input.kvValuePrecision,
+    slotMultiplier: kvSlotMultiplier,
+    isQwen3Omni,
+  });
+  const mtpDraftKvBytes = input.mtpEnabled ? 64 * MIB : 0;
+  const kvCacheBytes = baseKvBytes + mtpDraftKvBytes;
+
+  // Host prompt-cache RAM (`--cache-ram <MiB>`) always lives in CPU RAM.
+  const cacheRamBytes = Math.max(0, Math.round(input.cacheRamMb)) * MIB;
+  const runtimeOverheadVramBytes = isCpu ? 0 : 384 * MIB;
+  const runtimeOverheadRamBytes = 256 * MIB;
+
+  const vramBytes = isCpu
+    ? 0
+    : modelWeightsVramBytes +
+      kvCacheBytes +
+      mmprojWeightsBytes +
+      vitScratchBytes +
+      audioEncoderScratchBytes +
+      runtimeOverheadVramBytes;
+  const ramBytes =
+    (isCpu
+      ? modelWeightsRamBytes +
+        kvCacheBytes +
+        mmprojWeightsBytes +
+        vitScratchBytes +
+        audioEncoderScratchBytes
+      : modelWeightsRamBytes) +
+    cacheRamBytes +
+    runtimeOverheadRamBytes;
+
+  return {
+    vramBytes,
+    ramBytes,
+    breakdown: {
+      modelWeightsVramBytes,
+      modelWeightsRamBytes,
+      moeCpuSpillBytes,
+      kvCacheBytes,
+      mmprojWeightsBytes,
+      vitScratchBytes,
+      audioEncoderScratchBytes,
+      cacheRamBytes,
+      runtimeOverheadVramBytes,
+      runtimeOverheadRamBytes,
+    },
+  };
+}
+
+export interface Qwen3OmniThinkerLaunchPlanInput {
+  modelPath?: string;
+  modelId?: string;
+  mmprojPath?: string | null;
+  totalVramBytes: number;
+  hostRamBytes: number;
+  /** Strictly opt-in (`true` required; off by default). */
+  userOptIn?: boolean;
+  /** Context window size in tokens (default `32_768`; `>= 65_536` enables asymmetric KV). */
+  contextSize?: number;
+  /** Optional explicit asymmetric KV toggle (`-ctk q8_0 -ctv q4_0 -fa on`). */
+  asymmetricKv?: boolean;
+  /** Optional decoupled GPU TTS (`Qwen3-TTS-0.6B`) on 32 GB+ tiers (strictly CPU-only on 24 GB). */
+  wantGpuTts?: boolean;
+  /** Talker audio-out request — STRICTLY refused on local `<= 32 GB` Thinker profiles! */
+  enableTalker?: boolean;
+  /** Optional `--n-cpu-moe` override within `6..8` on 24 GB tier. */
+  cpuMoeLayersOverride?: number;
+  /** Optional `--cache-ram` MiB override (defaults to host-RAM-scaled budget). */
+  cacheRamMb?: number;
+  /** Optional weight override for deterministic tests. */
+  modelBytesOverride?: number;
+  mmprojBytesOverride?: number;
+}
+
+export type Qwen3OmniThinkerLaunchPlanResult =
+  | {
+      allowed: true;
+      code: "APPROVED";
+      tier: Qwen3OmniThinkerTierPolicy["tier"];
+      mode: "moe-cpu-spill" | "full-gpu" | "full-gpu-enterprise";
+      nCpuMoe: number;
+      talkerEnabled: false;
+      ttsMode: "cpu-0-vram" | "qwen3-tts-0.6b-gpu";
+      asymmetricKv: boolean;
+      estimatedPeakVramGb: number;
+      footprint: ManagedLlamaResourceFootprint;
+      policy: Qwen3OmniThinkerTierPolicy;
+      launchConfig: Partial<ManagedLlamaServerConfig>;
+      reason: string;
+    }
+  | {
+      allowed: false;
+      code:
+        | "LICENSE_BLOCKED"
+        | "OPT_IN_REQUIRED"
+        | "TALKER_DISABLED_LOCALLY"
+        | "INSUFFICIENT_VRAM"
+        | "INSUFFICIENT_HOST_RAM";
+      tier: Qwen3OmniThinkerTierPolicy["tier"];
+      talkerEnabled: false;
+      recommendedAlternatives: readonly ("gemma-4-e4b-omni" | "vllm-omni")[];
+      policy: Qwen3OmniThinkerTierPolicy | null;
+      reason: string;
+    };
+
+/**
+ * Resolves the opt-in `Qwen3-Omni-30B-A3B-Thinker` launch plan (`VO-8b`):
+ * - Hard-blocks `Qwen2.5-Omni-3B` (non-commercial) & `Gemma 3n` (non-Apache-2.0).
+ * - Strictly opt-in (`userOptIn: true` required) and NEVER enables Talker locally (`<= 32 GB`).
+ * - `<= 16 GB` VRAM: refused locally (recommends `Gemma 4 E4B` swap-in or BYO pinned-mTLS LAN `vLLM-Omni`).
+ * - `24 GB` VRAM: requires `>= 32 GB` host RAM + `--n-cpu-moe 6..8` + 0-VRAM CPU TTS (`~21.5 GiB` peak VRAM).
+ * - `32 GB` VRAM: full GPU (`--n-cpu-moe 0`) + optional `Qwen3-TTS-0.6B` decoupled TTS (`~25.7–26.7 GiB` peak VRAM).
+ */
+export function resolveQwen3OmniThinkerLaunchPlan(
+  input: Qwen3OmniThinkerLaunchPlanInput,
+): Qwen3OmniThinkerLaunchPlanResult {
+  const modelId = input.modelId?.trim() || "Qwen3-Omni-30B-A3B-Thinker";
+  const modelPath = input.modelPath?.trim() || "Qwen3-Omni-30B-A3B-Thinker-Q4_K_M.gguf";
+  const mmprojPath =
+    input.mmprojPath === undefined
+      ? "Qwen3-Omni-30B-A3B-Thinker-mmproj-F16.gguf"
+      : input.mmprojPath;
+
+  const licenseCheck = checkOmniInferenceModelLicense(`${modelId} ${modelPath}`);
+  if (!licenseCheck.allowed) {
+    return {
+      allowed: false,
+      code: "LICENSE_BLOCKED",
+      tier: evaluateQwen3OmniThinkerTierPolicy({
+        totalVramBytes: input.totalVramBytes,
+        systemRamBytes: input.hostRamBytes,
+      }).tier,
+      talkerEnabled: false,
+      recommendedAlternatives: ["gemma-4-e4b-omni", "vllm-omni"],
+      policy: null,
+      reason: licenseCheck.reason,
+    };
+  }
+
+  const policy = evaluateQwen3OmniThinkerTierPolicy({
+    totalVramBytes: input.totalVramBytes,
+    systemRamBytes: input.hostRamBytes,
+    wantGpuTts: input.wantGpuTts,
+  });
+
+  if (input.userOptIn !== true) {
+    return {
+      allowed: false,
+      code: "OPT_IN_REQUIRED",
+      tier: policy.tier,
+      talkerEnabled: false,
+      recommendedAlternatives: policy.recommendedAlternatives,
+      policy,
+      reason:
+        "Qwen3-Omni-30B-A3B-Thinker is strictly opt-in (`userOptIn: true` required) and disabled by default.",
+    };
+  }
+
+  if (input.enableTalker === true) {
+    return {
+      allowed: false,
+      code: "TALKER_DISABLED_LOCALLY",
+      tier: policy.tier,
+      talkerEnabled: false,
+      recommendedAlternatives: ["vllm-omni"],
+      policy,
+      reason:
+        "Refused local Qwen3-Omni Talker: Talker is strictly disabled on <= 32 GB local profiles (use decoupled CPU TTS / optional Qwen3-TTS-0.6B on 32 GB, or BYO Enterprise pinned-mTLS LAN vLLM-Omni on >= 48 GB).",
+    };
+  }
+
+  if (!policy.allowed) {
+    return {
+      allowed: false,
+      code: policy.code === "INSUFFICIENT_HOST_RAM" ? "INSUFFICIENT_HOST_RAM" : "INSUFFICIENT_VRAM",
+      tier: policy.tier,
+      talkerEnabled: false,
+      recommendedAlternatives: policy.recommendedAlternatives,
+      policy,
+      reason: policy.reason,
+    };
+  }
+
+  const is24Gb = policy.tier === "24gb";
+  const nCpuMoe = is24Gb
+    ? Math.max(
+        policy.minNCpuMoe,
+        Math.min(
+          policy.maxNCpuMoe,
+          typeof input.cpuMoeLayersOverride === "number" && Number.isFinite(input.cpuMoeLayersOverride)
+            ? Math.trunc(input.cpuMoeLayersOverride)
+            : policy.recommendedNCpuMoe,
+        ),
+      )
+    : 0;
+
+  const contextSize = Math.max(8_192, Math.trunc(input.contextSize ?? 32_768));
+  const asymmetricKv =
+    input.asymmetricKv !== undefined ? input.asymmetricKv : contextSize >= 65_536;
+  const kvKeyPrecision: LlamaCliKvPrecision = "q8_0";
+  const kvValuePrecision: LlamaCliKvPrecision = asymmetricKv ? "q4_0" : "q8_0";
+  const cacheRamMb =
+    typeof input.cacheRamMb === "number" && Number.isFinite(input.cacheRamMb) && input.cacheRamMb >= 0
+      ? Math.round(input.cacheRamMb)
+      : resolveDefaultCacheRamMb(input.hostRamBytes);
+  const ttsMode: "cpu-0-vram" | "qwen3-tts-0.6b-gpu" =
+    !is24Gb && input.wantGpuTts === true ? "qwen3-tts-0.6b-gpu" : "cpu-0-vram";
+
+  const footprint = estimateManagedLlamaResourceFootprint({
+    modelPath,
+    mmprojPath,
+    modelId,
+    gpuLayers: "99",
+    contextSize,
+    kvKeyPrecision,
+    kvValuePrecision,
+    parallelSlots: 2,
+    kvUnified: true,
+    mtpEnabled: false,
+    cpuMoeLayers: nCpuMoe > 0 ? nCpuMoe : null,
+    cacheRamMb,
+    audioInputActive: true,
+    modelBytesOverride: input.modelBytesOverride ?? QWEN3_OMNI_THINKER_DEFAULT_WEIGHTS_BYTES,
+    mmprojBytesOverride: input.mmprojBytesOverride ?? (mmprojPath ? QWEN3_OMNI_THINKER_MMPROJ_BYTES : 0),
+  });
+
+  const extraTtsVramBytes = ttsMode === "qwen3-tts-0.6b-gpu" ? QWEN3_TTS_06B_GPU_VRAM_BYTES : 0;
+  const estimatedPeakVramGb = Number(((footprint.vramBytes + extraTtsVramBytes) / GIB).toFixed(2));
+
+  return {
+    allowed: true,
+    code: "APPROVED",
+    tier: policy.tier,
+    mode: policy.mode === "refused" ? "full-gpu" : policy.mode,
+    nCpuMoe,
+    talkerEnabled: false,
+    ttsMode,
+    asymmetricKv,
+    estimatedPeakVramGb,
+    footprint,
+    policy,
+    launchConfig: {
+      enabled: true,
+      modelPath,
+      modelId,
+      mmprojPath,
+      contextSize,
+      gpuLayers: "99",
+      flashAttention: true,
+      asymmetricKv,
+      kvCacheKeyPrecision: kvKeyPrecision,
+      kvCacheValuePrecision: kvValuePrecision,
+      cpuMoeLayers: nCpuMoe > 0 ? nCpuMoe : null,
+      cacheRamMb,
+      supportsAudioInput: true,
+    },
+    reason: policy.reason,
+  };
+}

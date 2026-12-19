@@ -37,7 +37,93 @@ const RENDERER_MAIN_MAX_LOC = 2_500;
 const SETTINGS_HTML_MAX_LOC = 1_200;
 const RISK_RULES_BARREL_MAX_LOC = 250;
 const RISK_RULES_MODULE_MAX_LOC = 1_750;
-const BRAIN_MAX_LOC = 9_000;
+/** Ratcheted down from 9_000 -> 1_999 in Pre-v8 Audit Wave 2 Track 3 (`CLM-192`). */
+const BRAIN_MAX_LOC = 1_999;
+const BRAIN_RUN_TURN_MAX_LOC = 250;
+const BRAIN_RUN_TURN_MAX_NESTING = 6;
+const DECOMPOSED_MONOLITH_MAX_LOC = 1_999;
+// Global monolith ratchet (CLM-192): src/** ts/tsx files > 2,000 LOC reduced from 77 -> 69.
+const MAX_SRC_FILES_OVER_2000_LOC = 69;
+
+const DECOMPOSED_CORE_AND_STAGE_MONOLITHS = [
+  { facade: "src/core/brain.ts", dir: "src/core/brain", isRenderer: false },
+  { facade: "src/core/runtimeTruth.ts", dir: "src/core/runtimeTruth", isRenderer: false },
+  { facade: "src/core/llamaServerBackend.ts", dir: "src/core/llamaServerBackend", isRenderer: false },
+  { facade: "src/core/station.ts", dir: "src/core/station", isRenderer: false },
+  { facade: "src/core/workflowRunner.ts", dir: "src/core/workflowRunner", isRenderer: false },
+  { facade: "src/core/memory.ts", dir: "src/core/memory", isRenderer: false },
+  { facade: "src/core/engine.ts", dir: "src/core/engine", isRenderer: false },
+  { facade: "src/renderer/src/stage.ts", dir: "src/renderer/src/stage", isRenderer: true },
+] as const;
+
+const CONTROL_FLOW_SYNTAX_KINDS: ReadonlySet<ts.SyntaxKind> = new Set([
+  ts.SyntaxKind.IfStatement,
+  ts.SyntaxKind.ForStatement,
+  ts.SyntaxKind.ForInStatement,
+  ts.SyntaxKind.ForOfStatement,
+  ts.SyntaxKind.WhileStatement,
+  ts.SyntaxKind.DoStatement,
+  ts.SyntaxKind.SwitchStatement,
+  ts.SyntaxKind.TryStatement,
+  ts.SyntaxKind.CatchClause,
+  ts.SyntaxKind.ConditionalExpression,
+]);
+
+function collectTsAndTsxFiles(dir: string): string[] {
+  const out: string[] = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      out.push(...collectTsAndTsxFiles(full));
+    } else if (
+      (entry.name.endsWith(".ts") || entry.name.endsWith(".tsx")) &&
+      !entry.name.endsWith(".d.ts")
+    ) {
+      out.push(full);
+    }
+  }
+  return out.sort();
+}
+
+function measureMethodAstComplexity(
+  filePath: string,
+  className: string,
+  methodName: string,
+): { found: boolean; lines: number; maxControlFlowDepth: number } {
+  const sourceText = readFileSync(filePath, "utf8");
+  const sf = ts.createSourceFile(filePath, sourceText, ts.ScriptTarget.Latest, true);
+  let found = false;
+  let lines = 0;
+  let maxControlFlowDepth = 0;
+
+  function walkControlFlow(node: ts.Node, depth: number): void {
+    const nextDepth = CONTROL_FLOW_SYNTAX_KINDS.has(node.kind) ? depth + 1 : depth;
+    if (nextDepth > maxControlFlowDepth) maxControlFlowDepth = nextDepth;
+    ts.forEachChild(node, (child) => walkControlFlow(child, nextDepth));
+  }
+
+  function visit(node: ts.Node): void {
+    if (ts.isClassDeclaration(node) && node.name?.text === className) {
+      for (const member of node.members) {
+        if (
+          ts.isMethodDeclaration(member) &&
+          ts.isIdentifier(member.name) &&
+          member.name.text === methodName
+        ) {
+          found = true;
+          const startLine = sf.getLineAndCharacterOfPosition(member.getStart(sf)).line + 1;
+          const endLine = sf.getLineAndCharacterOfPosition(member.getEnd()).line + 1;
+          lines = endLine - startLine + 1;
+          if (member.body) walkControlFlow(member.body, 0);
+        }
+      }
+    }
+    ts.forEachChild(node, visit);
+  }
+
+  visit(sf);
+  return { found, lines, maxControlFlowDepth };
+}
 
 const DECOMPOSED_DAEMON_HANDLERS = [
   "src/daemon/handlers/cloudCascadeHandlers.ts",
@@ -443,6 +529,84 @@ describe("Phase 3 Architecture Boundaries & Static Security Invariants", () => {
         RISK_RULES_MODULE_MAX_LOC,
       );
     }
+  });
+
+  it("enforces Brain.runTurn AST line/nesting ceilings, decomposed monolith caps, zero back-imports, and the global >2,000-LOC ratchet (CLM-192)", () => {
+    // 1. Brain.runTurn AST complexity ratchet (before: 2,532 lines, nesting depth 9 -> <= 250 lines, depth <= 6).
+    const runTurnAst = measureMethodAstComplexity(BRAIN_PATH, "Brain", "runTurn");
+    expect(runTurnAst.found, "Brain.runTurn method must exist in src/core/brain.ts").toBe(true);
+    expect(
+      runTurnAst.lines,
+      `Brain.runTurn has ${runTurnAst.lines} lines (ceiling ${BRAIN_RUN_TURN_MAX_LOC})`,
+    ).toBeLessThanOrEqual(BRAIN_RUN_TURN_MAX_LOC);
+    expect(
+      runTurnAst.maxControlFlowDepth,
+      `Brain.runTurn max AST control-flow nesting depth is ${runTurnAst.maxControlFlowDepth} (ceiling ${BRAIN_RUN_TURN_MAX_NESTING})`,
+    ).toBeLessThanOrEqual(BRAIN_RUN_TURN_MAX_NESTING);
+
+    // 2. Per-file < 2,000 LOC caps on every decomposed monolith facade + <= 1,250 LOC & zero value back-imports on submodules.
+    const backImportViolations: string[] = [];
+    for (const entry of DECOMPOSED_CORE_AND_STAGE_MONOLITHS) {
+      const facadeAbs = join(ROOT, entry.facade);
+      const dirAbs = join(ROOT, entry.dir);
+      const facadeLoc = countLines(facadeAbs);
+      expect(
+        facadeLoc,
+        `${entry.facade} (${facadeLoc} LOC) must stay strictly below 2,000 LOC`,
+      ).toBeLessThanOrEqual(DECOMPOSED_MONOLITH_MAX_LOC);
+
+      const subFiles = collectTsFiles(dirAbs);
+      expect(subFiles.length, `${entry.dir} must hold extracted submodules`).toBeGreaterThanOrEqual(4);
+      const knownSet = entry.isRenderer ? rendererFileSet : backendFileSet;
+      for (const subPath of subFiles) {
+        const rel = relative(ROOT, subPath).split("\\").join("/");
+        const subLoc = countLines(subPath);
+        expect(subLoc, `${rel} should be non-empty`).toBeGreaterThan(20);
+        expect(
+          subLoc,
+          `${rel} (${subLoc} LOC) exceeded decomposed submodule ceiling (${DECOMPOSED_DAEMON_HANDLER_MAX_LOC})`,
+        ).toBeLessThanOrEqual(DECOMPOSED_DAEMON_HANDLER_MAX_LOC);
+        for (const edge of extractRelativeImportEdges(subPath, knownSet)) {
+          if (edge.resolvedTarget === facadeAbs && !edge.typeOnly) {
+            backImportViolations.push(`${rel} has value back-import into ${entry.facade} (${edge.specifier})`);
+          }
+        }
+      }
+    }
+    expect(backImportViolations).toEqual([]);
+
+    // 3. Global > 2,000-LOC monolith count ratchet across ALL of src/**/*.{ts,tsx}.
+    const allSrcFiles = collectTsAndTsxFiles(join(ROOT, "src"));
+    const over2000 = allSrcFiles
+      .map((filePath) => ({
+        rel: relative(ROOT, filePath).split("\\").join("/"),
+        loc: countLines(filePath),
+      }))
+      .filter((entry) => entry.loc > 2_000)
+      .sort((a, b) => b.loc - a.loc);
+    expect(
+      over2000.length,
+      `Global >2,000-LOC file count regressed to ${over2000.length} (ceiling ${MAX_SRC_FILES_OVER_2000_LOC}); largest: ${over2000
+        .slice(0, 5)
+        .map((e) => `${e.rel} (${e.loc})`)
+        .join(", ")}`,
+    ).toBeLessThanOrEqual(MAX_SRC_FILES_OVER_2000_LOC);
+
+    // 4. Zero value-import SCCs across ALL of src/**/*.{ts,tsx} (core, daemon, main, renderer, preload, cli, shared).
+    const allSrcSet = new Set(allSrcFiles);
+    const allAdjacency = new Map<string, string[]>();
+    const allNodes = allSrcFiles.map((f) => relative(ROOT, f).split("\\").join("/"));
+    for (const filePath of allSrcFiles) {
+      const fromRel = relative(ROOT, filePath).split("\\").join("/");
+      const targets = new Set<string>();
+      for (const edge of extractRelativeImportEdges(filePath, allSrcSet)) {
+        if (!edge.typeOnly && edge.resolvedTarget) {
+          targets.add(relative(ROOT, edge.resolvedTarget).split("\\").join("/"));
+        }
+      }
+      allAdjacency.set(fromRel, [...targets]);
+    }
+    expect(findStronglyConnectedComponents(allNodes, allAdjacency)).toEqual([]);
   });
 
   it("enforces assertSettingsWindow/fromSettingsWindow and data-lock guards across all settings IPC handlers", () => {
