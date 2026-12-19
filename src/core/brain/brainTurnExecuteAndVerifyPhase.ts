@@ -529,6 +529,7 @@ export async function verifyAndCommitReplyPhase(
       }
       const chaperoneEval = evaluateAiChaperoneReply(candidateText, {
         requestedMirrorGain: 0,
+        userMessage: brain.requestOwnWords || ctx.effectiveMessageText,
       });
       brain.lastChaperoneEvaluation = chaperoneEval;
       if (chaperoneEval.blocked) {

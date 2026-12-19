@@ -108,6 +108,7 @@ import type {
   TruthfulnessStatusView,
 } from "../shared/v73TruthfulnessIpc.ts";
 import type { ProactivityV7Bridge } from "../shared/v74ProactivityIpc.ts";
+import type { FlourishingBridge } from "../shared/v83FlourishingIpc.ts";
 import type {
   PrivateMeshDiscoveryResult,
   PrivateMeshEndpointInput,
@@ -1504,6 +1505,28 @@ const bridge: SettingsBridge = {
     anlifeVerifyHybrid: (req) =>
       ipcRenderer.invoke("settings:sovereign-recovery-anlife-verify-hybrid", req) as ReturnType<
         SovereignRecoveryBridge["anlifeVerifyHybrid"]
+      >,
+  },
+  flourishing: {
+    status: (windowDays) =>
+      ipcRenderer.invoke("settings:flourishing-status", windowDays) as ReturnType<
+        FlourishingBridge["status"]
+      >,
+    configure: (req) =>
+      ipcRenderer.invoke("settings:flourishing-configure", req) as ReturnType<
+        FlourishingBridge["configure"]
+      >,
+    auditReply: (req) =>
+      ipcRenderer.invoke("settings:flourishing-audit-reply", req) as ReturnType<
+        FlourishingBridge["auditReply"]
+      >,
+    recordSession: (req) =>
+      ipcRenderer.invoke("settings:flourishing-record-session", req) as ReturnType<
+        FlourishingBridge["recordSession"]
+      >,
+    resetHistory: () =>
+      ipcRenderer.invoke("settings:flourishing-reset-history") as ReturnType<
+        FlourishingBridge["resetHistory"]
       >,
   },
 };

@@ -39,6 +39,7 @@ import type { SettingsIpcDeps } from "./settingsIpcTypes.ts";
 import { buildConnectorsStatusView } from "./settingsViewBuilder.ts";
 import { registerSmartHomeDreamingIpc } from "./smartHomeDreamingIpc.ts";
 import { registerSovereignRecoveryIpc } from "./sovereignRecoveryIpc.ts";
+import { registerFlourishingIpc } from "./flourishingIpc.ts";
 import { registerStoriesSettingsIpc } from "./storiesIpc.ts";
 import { registerTruthfulnessIpc } from "./truthfulnessIpc.ts";
 import { registerVocabularyIpc } from "./vocabularyIpc.ts";
@@ -421,6 +422,15 @@ export function registerModularSettingsIpc(ctx: {
     getEncryptedStore: () => deps.encryptedStore?.() ?? null,
     getMemoryOs: () => deps.memoryOs?.() ?? null,
     getErasureReceiptStore: () => deps.erasureReceiptStore?.() ?? null,
+    getDataDir: () => deps.dataDir?.() || dataDir(),
+    attachedClient: deps.attachedClient,
+  });
+
+  registerFlourishingIpc({
+    assertSettingsWindow,
+    assertDataUnlocked,
+    isDataLocked,
+    getEncryptedStore: () => deps.encryptedStore?.() ?? null,
     getDataDir: () => deps.dataDir?.() || dataDir(),
     attachedClient: deps.attachedClient,
   });

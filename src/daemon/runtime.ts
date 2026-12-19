@@ -806,6 +806,7 @@ export class AstraDaemon {
       this.v5Handlers.spatialMemory.releaseLockedCaches();
       this.v5Handlers.executionEngine.releaseLockedCaches();
       this.v5Handlers.homeCluster.releaseLockedCaches();
+      this.v5Handlers.flourishing.releaseLockedCaches();
       this.emitClearedGaze(false, true);
       this.missions?.handleVaultLock();
       void killActiveWorkflows("screen-lock").catch(() => undefined);
@@ -3331,6 +3332,7 @@ export class AstraDaemon {
       this.v5Handlers.proactivityV7.releaseLockedCaches();
       this.v5Handlers.spatialMemory.releaseLockedCaches();
       this.v5Handlers.executionEngine.releaseLockedCaches();
+      this.v5Handlers.flourishing.releaseLockedCaches();
       await this.v5Handlers.homeCluster.dispose().catch(() => undefined);
       await this.v5Handlers.realtimeReflex.dispose().catch(() => undefined);
       await this.screenTimeline?.stop().catch(() => undefined);
