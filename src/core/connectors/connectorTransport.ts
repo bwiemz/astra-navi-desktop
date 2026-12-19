@@ -758,7 +758,7 @@ export async function pinnedHttpsRequest(
 
     req.on("socket", (rawSocket: Socket) => {
       const tlsSocket = rawSocket as TLSSocket;
-      if (tlsSocket.encrypted && tlsSocket.getPeerCertificate(false)?.raw?.byteLength) {
+      if (!tlsSocket.connecting && tlsSocket.encrypted && tlsSocket.getPeerCertificate(false)?.raw?.byteLength) {
         verifyAndFlush(tlsSocket);
       } else {
         tlsSocket.once("secureConnect", () => verifyAndFlush(tlsSocket));

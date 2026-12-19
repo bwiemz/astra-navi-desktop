@@ -151,6 +151,16 @@ export function buildPqcTlsClientOptions<T extends Record<string, unknown> = Rec
  * Extracts negotiated TLS protocol, cipher, and ephemeral key-exchange group from a connected `TLSSocket`.
  */
 export function inspectPqcTlsSocket(socket: TLSSocket): PqcTlsHandshakeInfo {
+  if (socket.destroyed || socket.connecting) {
+    return {
+      protocol: null,
+      groupName: null,
+      groupType: null,
+      cipherName: null,
+      isTls13: false,
+      isPqcHybrid: false,
+    };
+  }
   const protocol = typeof socket.getProtocol === "function" ? socket.getProtocol() : null;
   const cipher = typeof socket.getCipher === "function" ? socket.getCipher() : null;
   const rawEphemeral =

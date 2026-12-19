@@ -1597,8 +1597,11 @@ export class A2aTransport {
       };
       req.once("socket", (socket) => {
         const tlsSocket = socket as TLSSocket;
-        if (tlsSocket.encrypted && tlsSocket.getProtocol()) verifyAndSend(tlsSocket);
-        else tlsSocket.once("secureConnect", () => verifyAndSend(tlsSocket));
+        if (!tlsSocket.connecting && tlsSocket.encrypted && tlsSocket.getPeerCertificate()?.raw?.byteLength) {
+          verifyAndSend(tlsSocket);
+        } else {
+          tlsSocket.once("secureConnect", () => verifyAndSend(tlsSocket));
+        }
       });
       req.on("error", rejectReq);
     });
@@ -1680,7 +1683,7 @@ export class A2aTransport {
       req.on("error", rejectReq);
       req.once("socket", (socket) => {
         const tlsSocket = socket as TLSSocket;
-        if (tlsSocket.encrypted && tlsSocket.getPeerCertificate()?.raw?.byteLength) {
+        if (!tlsSocket.connecting && tlsSocket.encrypted && tlsSocket.getPeerCertificate()?.raw?.byteLength) {
           verifyAndSendPinned(tlsSocket);
         } else {
           tlsSocket.once("secureConnect", () => verifyAndSendPinned(tlsSocket));

@@ -930,7 +930,7 @@ export class PairMtlsClient {
 
       req.on("socket", (rawSocket) => {
         const tlsSocket = rawSocket as TLSSocket;
-        if (tlsSocket.encrypted && tlsSocket.getPeerCertificate(true).raw?.length) {
+        if (!tlsSocket.connecting && tlsSocket.encrypted && tlsSocket.getPeerCertificate(true).raw?.length) {
           verifyAndSend(tlsSocket);
         } else {
           tlsSocket.once("secureConnect", () => verifyAndSend(tlsSocket));
