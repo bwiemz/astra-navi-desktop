@@ -1,3 +1,4 @@
+import { performance } from "node:perf_hooks";
 import type { Gesture } from "../../shared/gestures.ts";
 import {
   audioToFormantVisemes,
@@ -126,6 +127,41 @@ export interface SpeakerAudioMeta {
   sayText?: string;
 }
 
+export interface SpeakerAudioOnsetEvent {
+  readonly turnId: string | null;
+  readonly replyId: string | null;
+  readonly chunkId: number;
+  readonly audioOutAtMs: number;
+  readonly sampleRate: number;
+  readonly sampleCount: number;
+  readonly firstAudibleSampleIndex: number;
+  readonly leadingSilenceMs: number;
+  readonly text: string;
+  readonly source: "first_audio_frame" | "playback_start_ack";
+}
+
+/**
+ * Returns the index of the first finite non-silent PCM sample (`|s| >= threshold`),
+ * or `-1` when the buffer is empty or silent (zero / sub-noise-floor).
+ */
+export function findFirstAudibleSampleIndex(
+  samples: Float32Array,
+  threshold = 1e-4,
+): number {
+  for (let i = 0; i < samples.length; i += 1) {
+    const v = samples[i];
+    if (v !== undefined && Number.isFinite(v) && Math.abs(v) >= threshold) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+/** Returns true when `samples` contains at least one finite non-silent PCM sample. */
+export function hasAudiblePcmSamples(samples: Float32Array, threshold = 1e-4): boolean {
+  return findFirstAudibleSampleIndex(samples, threshold) >= 0;
+}
+
 export interface SpeakerOptions {
   backend: VoiceBackend;
   language: LanguageCode;
@@ -147,8 +183,21 @@ export interface SpeakerOptions {
   getCompanionState?: () => Pick<CompanionStateData, "mood" | "energy"> | null;
   /** Optional local `UserVocalTone` getter modulating delivery empathy. */
   getUserVocalTone?: () => UserVocalTone | undefined;
+  /** Optional monotonic clock in ms for `onFirstAudioFrame` / `onAudioPlaybackStart` (defaults to `performance.now`). */
+  audioOnsetNowMs?: () => number;
   /** Receives finished audio, one clause or sentence at a time, in speaking order, with visemes & cues. */
   onAudio(samples: Float32Array, sampleRate: number, meta?: SpeakerAudioMeta): void;
+  /**
+   * Called once per spoken turn/utterance AFTER TTS synthesis completes and the first non-silent
+   * PCM audio chunk is emitted to audio output (`onAudio`). Never fires for muted, silent, failed,
+   * or pre-audio-aborted turns.
+   */
+  onFirstAudioFrame?(event: SpeakerAudioOnsetEvent): void;
+  /**
+   * Called when audible playback starts (either on renderer `ackChunkPlaybackStart` hardware ACK
+   * or on first non-silent PCM emission when `emitAudioChunk` runs).
+   */
+  onAudioPlaybackStart?(event: SpeakerAudioOnsetEvent): void;
   /** Called when speech is interrupted via barge-in with the heard text and word offset. */
   onBargeIn?(event: {
     fullText: string;
@@ -178,6 +227,10 @@ interface QueuedSpeechItem {
   seq: number;
   /** Set by a tagged `say`; kept on the item so a sentence a pause held back stays tagged. */
   outsideText?: true;
+  /** Optional `ReceiptBoundUtteranceBus` turn ID owning this synthesized speech item. */
+  turnId?: string;
+  /** Per-utterance deduplication key for first-audible-frame callbacks. */
+  utteranceKey: string;
 }
 
 interface PlaybackTimelineEntry {
@@ -187,6 +240,14 @@ interface PlaybackTimelineEntry {
   durationMs: number;
   /** The sentence this audio speaks. */
   item: QueuedSpeechItem;
+  /** True when the emitted PCM chunk contained at least one audible non-silent sample. */
+  hasAudiblePcm: boolean;
+  /** First non-silent sample offset inside the emitted PCM chunk. */
+  firstAudibleSampleIndex: number;
+  /** Leading silence duration (ms) before the first audible sample in this chunk. */
+  leadingSilenceMs: number;
+  sampleRate: number;
+  sampleCount: number;
 }
 
 /** What he heard of her speech when he cut in. */
@@ -262,6 +323,25 @@ export class Speaker {
   private prosodyOverride: ProsodyHints = {};
   private activeUtterance: PlaybackTimelineEntry | null = null;
   private playbackTimeline: PlaybackTimelineEntry[] = [];
+  private currentTurnId: string | null = null;
+  private queuedTurnIdOverride: string | null = null;
+  private utteranceEpoch = 0;
+  private activeUtteranceKey = "utt-0";
+  private readonly reportedFirstAudioKeys = new Set<string>();
+  private readonly reportedPlaybackAckKeys = new Set<string>();
+
+  private audioOnsetNowMs(): number {
+    return this.options.audioOnsetNowMs ? this.options.audioOnsetNowMs() : performance.now();
+  }
+
+  private rememberBoundedKey(set: Set<string>, key: string): void {
+    set.add(key);
+    while (set.size > 128) {
+      const oldest = set.values().next().value;
+      if (oldest === undefined) break;
+      set.delete(oldest);
+    }
+  }
 
   constructor(options: SpeakerOptions) {
     this.options = options;
@@ -324,8 +404,18 @@ export class Speaker {
     return this.canSpeak ? this.options.backend.warm() : Promise.resolve();
   }
 
+  /** Associates subsequent streamed sentences with a `ReceiptBoundUtteranceBus` turn ID. */
+  setActiveTurnId(turnId: string | null): void {
+    const clean = turnId?.trim() || null;
+    if (clean !== this.currentTurnId) {
+      this.currentTurnId = clean;
+      this.utteranceEpoch += 1;
+      this.activeUtteranceKey = clean ? `turn:${clean}` : `utt:${this.utteranceEpoch}`;
+    }
+  }
+
   /** A new reply begins; `reply` names it, or is null when this reply is not spoken. */
-  beginReply(reply: string | null): void {
+  beginReply(reply: string | null, options?: { turnId?: string | null }): void {
     this.currentReply = reply;
     this.markId = reply;
     this.marked = false;
@@ -333,6 +423,15 @@ export class Speaker {
     this.replyTextNoted = false;
     this.replyEnded = false;
     this.cutShort = false;
+    this.utteranceEpoch += 1;
+    if (options && "turnId" in options) {
+      this.currentTurnId = options.turnId?.trim() || null;
+    }
+    this.activeUtteranceKey = this.currentTurnId
+      ? `turn:${this.currentTurnId}`
+      : reply
+        ? `reply:${reply}:${this.utteranceEpoch}`
+        : `utt:${this.utteranceEpoch}`;
   }
 
   /** Records raw visible reply text (including fenced code blocks) when a caller pre-splits sentences. */
@@ -383,16 +482,24 @@ export class Speaker {
   }
 
   /** Adds streamed reply text (stripping `<think>...</think>` blocks before sentence splitting). */
-  push(delta: string): void {
-    const cleanDelta = this.thinkStripper.push(delta);
-    if (!cleanDelta) return;
-    if (this.currentReply !== null && !this.replyTextNoted) this.replyText += cleanDelta;
-    if (this.dualSegmenter && this.options.dualLanguage?.enabled) {
-      const pairs = this.dualSegmenter.push(cleanDelta);
-      this.enqueueDualPairs(pairs, false);
-      return;
+  push(delta: string, options?: { turnId?: string }): void {
+    const prevOverride = this.queuedTurnIdOverride;
+    if (options?.turnId) {
+      this.queuedTurnIdOverride = options.turnId.trim() || null;
     }
-    this.enqueue(this.splitter.push(cleanDelta));
+    try {
+      const cleanDelta = this.thinkStripper.push(delta);
+      if (!cleanDelta) return;
+      if (this.currentReply !== null && !this.replyTextNoted) this.replyText += cleanDelta;
+      if (this.dualSegmenter && this.options.dualLanguage?.enabled) {
+        const pairs = this.dualSegmenter.push(cleanDelta);
+        this.enqueueDualPairs(pairs, false);
+        return;
+      }
+      this.enqueue(this.splitter.push(cleanDelta));
+    } finally {
+      this.queuedTurnIdOverride = prevOverride;
+    }
   }
 
   /** The reply is complete: speak whatever is left. */
@@ -414,10 +521,16 @@ export class Speaker {
   }
 
   /** Speaks one whole piece of text, for example a sample of a newly chosen voice. */
-  say(text: string, options: { outsideText?: boolean } = {}): void {
+  say(text: string, options: { outsideText?: boolean; turnId?: string } = {}): void {
     this.stop();
     // What is said this way belongs to no reply: cutting it short leaves no reply unread.
     this.currentReply = null;
+    this.utteranceEpoch += 1;
+    const prevOverride = this.queuedTurnIdOverride;
+    const prevKey = this.activeUtteranceKey;
+    const cleanTurnId = options.turnId?.trim() || null;
+    this.queuedTurnIdOverride = cleanTurnId;
+    this.activeUtteranceKey = cleanTurnId ? `turn:${cleanTurnId}` : `say:${this.utteranceEpoch}`;
     // Only this call's own push/end queue tagged items; both run synchronously, so a reply
     // streamed later is never tagged.
     this.tagQueued = options.outsideText === true;
@@ -426,6 +539,8 @@ export class Speaker {
       this.end();
     } finally {
       this.tagQueued = false;
+      this.queuedTurnIdOverride = prevOverride;
+      this.activeUtteranceKey = prevKey;
     }
   }
 
@@ -450,12 +565,37 @@ export class Speaker {
   }
 
   /** Locks a queued timeline entry to the renderer's real `AudioContext` `source.start()` ACK. */
-  ackChunkPlaybackStart(chunkId: number, startedAtMs: number, durationMs?: number): void {
+  ackChunkPlaybackStart(
+    chunkId: number,
+    startedAtMs: number,
+    durationMs?: number,
+    options?: { monotonicAtMs?: number; phase?: "scheduled" | "started" },
+  ): void {
     const entry = this.playbackTimeline.find((e) => e.chunkId === chunkId);
     if (!entry) return;
     entry.startedAtMs = startedAtMs;
     if (durationMs !== undefined && Number.isFinite(durationMs) && durationMs > 0) {
       entry.durationMs = durationMs;
+    }
+    if (
+      entry.hasAudiblePcm &&
+      options?.phase !== "scheduled" &&
+      !this.reportedPlaybackAckKeys.has(entry.item.utteranceKey)
+    ) {
+      this.rememberBoundedKey(this.reportedPlaybackAckKeys, entry.item.utteranceKey);
+      const baseMonotonic = options?.monotonicAtMs ?? this.audioOnsetNowMs();
+      this.options.onAudioPlaybackStart?.({
+        turnId: entry.item.turnId ?? null,
+        replyId: this.currentReply,
+        chunkId: entry.chunkId,
+        audioOutAtMs: Number((baseMonotonic + entry.leadingSilenceMs).toFixed(3)),
+        sampleRate: entry.sampleRate,
+        sampleCount: entry.sampleCount,
+        firstAudibleSampleIndex: entry.firstAudibleSampleIndex,
+        leadingSilenceMs: Number(entry.leadingSilenceMs.toFixed(3)),
+        text: entry.text,
+        source: "playback_start_ack",
+      });
     }
   }
 
@@ -585,12 +725,16 @@ export class Speaker {
     if (sentences.length === 0 || !this.canSpeak) return;
     const lang = this.options.language;
     const into = this.kept ?? this.queue;
+    const turnId = this.queuedTurnIdOverride ?? this.currentTurnId ?? undefined;
+    const utteranceKey = turnId ? `turn:${turnId}` : this.activeUtteranceKey;
     for (const sentence of sentences) {
       into.push({
         spokenText: sentence,
         spokenLanguage: lang,
         seq: ++this.lastSeq,
         ...(this.tagQueued ? { outsideText: true as const } : {}),
+        ...(turnId ? { turnId } : {}),
+        utteranceKey,
       });
     }
     this.startWork();
@@ -599,6 +743,8 @@ export class Speaker {
   private enqueueDualPairs(pairs: DualLanguageSubtitlePair[], untaggedFallback: boolean): void {
     if (pairs.length === 0 || !this.canSpeak) return;
     const into = this.kept ?? this.queue;
+    const turnId = this.queuedTurnIdOverride ?? this.currentTurnId ?? undefined;
+    const utteranceKey = turnId ? `turn:${turnId}` : this.activeUtteranceKey;
     for (const pair of pairs) {
       into.push({
         spokenText: pair.spokenText,
@@ -612,6 +758,8 @@ export class Speaker {
           pair.spokenText === pair.subtitleText,
         seq: ++this.lastSeq,
         ...(this.tagQueued ? { outsideText: true as const } : {}),
+        ...(turnId ? { turnId } : {}),
+        utteranceKey,
       });
     }
     this.startWork();
@@ -683,6 +831,12 @@ export class Speaker {
     const scheduledStart = prev
       ? Math.max(now, prev.startedAtMs + prev.durationMs + params.gapMs)
       : now;
+    const firstAudibleIdx = findFirstAudibleSampleIndex(samples);
+    const hasAudiblePcm = firstAudibleIdx >= 0;
+    const leadingSilenceMs = hasAudiblePcm
+      ? (firstAudibleIdx / Math.max(1, sampleRate)) * 1000
+      : 0;
+
     const chunkId = this.nextChunkId++;
     const entry: PlaybackTimelineEntry = {
       chunkId,
@@ -690,12 +844,18 @@ export class Speaker {
       startedAtMs: scheduledStart,
       durationMs,
       item: params.item,
+      hasAudiblePcm,
+      firstAudibleSampleIndex: firstAudibleIdx,
+      leadingSilenceMs,
+      sampleRate,
+      sampleCount: samples.length,
     };
     this.playbackTimeline.push(entry);
     if (this.playbackTimeline.length === 1) {
       this.activeUtterance = entry;
     }
 
+    const generationBeforeOnAudio = this.generation;
     this.options.onAudio(samples, sampleRate, {
       text: chunkText,
       visemes,
@@ -712,6 +872,28 @@ export class Speaker {
       ...(params.subtitleMeta ?? {}),
       ...(params.item.outsideText ? { outsideText: true as const } : {}),
     });
+
+    // If `onAudio` synchronously called `stop()` / cancelled playback, NEVER emit `onFirstAudioFrame`.
+    if (
+      this.generation === generationBeforeOnAudio &&
+      hasAudiblePcm &&
+      !this.reportedFirstAudioKeys.has(params.item.utteranceKey)
+    ) {
+      this.rememberBoundedKey(this.reportedFirstAudioKeys, params.item.utteranceKey);
+      const onsetEvent: SpeakerAudioOnsetEvent = {
+        turnId: params.item.turnId ?? null,
+        replyId: this.currentReply,
+        chunkId,
+        audioOutAtMs: Number((this.audioOnsetNowMs() + leadingSilenceMs).toFixed(3)),
+        sampleRate,
+        sampleCount: samples.length,
+        firstAudibleSampleIndex: firstAudibleIdx,
+        leadingSilenceMs: Number(leadingSilenceMs.toFixed(3)),
+        text: chunkText,
+        source: "first_audio_frame",
+      };
+      this.options.onFirstAudioFrame?.(onsetEvent);
+    }
   }
 
   private async work(): Promise<void> {

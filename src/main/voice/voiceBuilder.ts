@@ -37,7 +37,7 @@ import { OnnxVoice } from "../../core/voice/onnxVoice.ts";
 import { createSmartTurnV3OnnxSessionLoader } from "../../core/voice/smartTurnOnnx.ts";
 import type { SelfEchoDetector } from "../../core/voice/selfEcho.ts";
 import type { SelfEcho } from "../../core/voice/selfEchoWords.ts";
-import { Speaker } from "../../core/voice/speaker.ts";
+import { Speaker, type SpeakerAudioOnsetEvent } from "../../core/voice/speaker.ts";
 import {
   SpeculativeReadOnlyPrefetcher,
   StreamingVoiceCascade,
@@ -66,6 +66,9 @@ export interface VoiceBuilderContext {
   legacyAec: NlmsEchoCanceller | null;
   legacyRefRing: PlaybackReferenceRing | null;
   nowMs: () => number;
+  busNowMs: () => number;
+  isVoiceMuted: () => boolean;
+  onSpeakerAudioOnset: (event: SpeakerAudioOnsetEvent) => void;
   builtInVoiceFor: (voice: Config["voice"]) => string;
   resolveResourceGovernor: () => ResourceGovernor | null;
   isGameModeActive: () => boolean;
@@ -285,6 +288,7 @@ export async function buildDesktopVoiceStack(ctx: VoiceBuilderContext): Promise<
     getCompanionState: deps.companionState,
     getUserVocalTone: ctx.getLastUserVocalTone,
     vocabulary: () => deps.config.value.voice.vocabulary,
+    audioOnsetNowMs: ctx.busNowMs,
     onAudio: (samples, sampleRate, meta) => {
       ctx.noteVoiceOk();
       ctx.cancelVoicedActivityFiller();
@@ -332,6 +336,16 @@ export async function buildDesktopVoiceStack(ctx: VoiceBuilderContext): Promise<
         ...(meta?.isStreamingChunk ? { streaming: true } : {}),
         ...(meta?.gainScale !== undefined ? { gainScale: meta.gainScale } : {}),
       });
+    },
+    onFirstAudioFrame: (event) => {
+      if (!ctx.isVoiceMuted()) {
+        ctx.onSpeakerAudioOnset(event);
+      }
+    },
+    onAudioPlaybackStart: (event) => {
+      if (!ctx.isVoiceMuted()) {
+        ctx.onSpeakerAudioOnset(event);
+      }
     },
     onBargeIn: (report) => {
       ctx.setLastBargeInSnapshot({

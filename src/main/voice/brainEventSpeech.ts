@@ -116,10 +116,17 @@ export function handleVoiceBrainEvent(ctx: BrainEventSpeechContext, event: Brain
         }
         const tNow = ctx.busNowMs();
         const lastSpeechEnd = ctx.getLastSpeechInputEndedAtMs();
-        ctx.setActiveTurnSpeechInputEndedAtMs(
-          lastSpeechEnd !== null && tNow - lastSpeechEnd <= 15_000 ? lastSpeechEnd : tNow,
-        );
+        const speechEndedAt =
+          lastSpeechEnd !== null && tNow - lastSpeechEnd <= 15_000 ? lastSpeechEnd : tNow;
+        ctx.setActiveTurnSpeechInputEndedAtMs(speechEndedAt);
         ctx.setLastSpeechInputEndedAtMs(null);
+        const activeTurnIdForMilestones = ctx.getActiveVoiceBusTurnId();
+        if (activeTurnIdForMilestones) {
+          utteranceBus.recordTurnMilestone(activeTurnIdForMilestones, {
+            speechInputEndedAtMs: speechEndedAt,
+            turnCommittedAtMs: tNow,
+          });
+        }
         const policy = deps.config.value.voice.speak;
         const hushedProactive = ctx.getCallHushingSignalState().active && event.initiated;
         let speakThisReply =
@@ -133,9 +140,14 @@ export function handleVoiceBrainEvent(ctx: BrainEventSpeechContext, event: Brain
           speakThisReply = false;
           ctx.tellVoiceNeedsDownload(missing);
         }
+        if (!speakThisReply && activeTurnIdForMilestones) {
+          utteranceBus.markTurnMuted(activeTurnIdForMilestones);
+        }
         ctx.setSpeakThisReply(speakThisReply);
         ctx.setTrackTts(speakThisReply);
-        speaker?.beginReply(speakThisReply ? (event.reply ?? null) : null);
+        speaker?.beginReply(speakThisReply ? (event.reply ?? null) : null, {
+          turnId: speakThisReply ? activeTurnIdForMilestones : null,
+        });
         readBack.beginReply(event.reply ?? null);
         const window = deps.mainWindow();
         if (event.initiated && !hushedProactive && window && !window.isVisible()) {
@@ -211,6 +223,12 @@ export function handleVoiceBrainEvent(ctx: BrainEventSpeechContext, event: Brain
         if (safeDelta) {
           const visible = busThinkStripper.push(safeDelta);
           if (visible) {
+            const activeTurnId = ctx.getActiveVoiceBusTurnId();
+            if (activeTurnId) {
+              utteranceBus.recordTurnMilestone(activeTurnId, {
+                firstLlmTokenAtMs: ctx.busNowMs(),
+              });
+            }
             speaker?.noteReplyText(visible);
             for (const sentence of busSentenceSplitter.push(visible)) {
               ctx.emitGatedReplySentence(sentence);

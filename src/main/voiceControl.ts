@@ -91,7 +91,11 @@ import { ReadBackMemory } from "../core/voice/readBack.ts";
 import { SelfEchoDetector } from "../core/voice/selfEcho.ts";
 import { correctTranscript, type VocabularyEntry } from "../core/vocabulary.ts";
 import { echoWords, SelfEcho, START_GRACE_MS } from "../core/voice/selfEchoWords.ts";
-import { ThinkBlockStripper, type Speaker } from "../core/voice/speaker.ts";
+import {
+  ThinkBlockStripper,
+  type Speaker,
+  type SpeakerAudioOnsetEvent,
+} from "../core/voice/speaker.ts";
 import { SentenceSplitter } from "../core/voice/speechText.ts";
 import type {
   SpeculativePrefetchKind,
@@ -698,6 +702,36 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   let voiceBusTurnSeq = 0;
   let lastSpeechInputEndedAtMs: number | null = null;
   let activeTurnSpeechInputEndedAtMs: number | null = null;
+  /** Turns whose verified text was handed to TTS and are awaiting first audible PCM playback onset. */
+  const pendingAudioTurnIds = new Set<string>();
+
+  const trackPendingAudioTurn = (turnId: string): void => {
+    pendingAudioTurnIds.add(turnId);
+    while (pendingAudioTurnIds.size > 32) {
+      const oldest = pendingAudioTurnIds.values().next().value;
+      if (!oldest) break;
+      pendingAudioTurnIds.delete(oldest);
+    }
+  };
+
+  const latestPendingAudioTurnId = (): string | null => {
+    let latest: string | null = null;
+    for (const id of pendingAudioTurnIds) latest = id;
+    return latest;
+  };
+
+  const recordSpeakerAudioOnset = (event: SpeakerAudioOnsetEvent): void => {
+    if (voiceMuted || !event.turnId) return;
+    pendingAudioTurnIds.delete(event.turnId);
+    utteranceBus.recordFirstAudioOut(event.turnId, event.audioOutAtMs, {
+      chunkId: event.chunkId,
+      sampleRate: event.sampleRate,
+      sampleCount: event.sampleCount,
+      leadingSilenceMs: event.leadingSilenceMs,
+      hasAudibleAudio: true,
+      source: event.source,
+    });
+  };
 
   const nextVoiceBusTurnId = (): string => `voice-bus-turn-${++voiceBusTurnSeq}`;
 
@@ -716,17 +750,19 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
 
   const emitGatedReplySentence = (sentence: string): void => {
     const clean = sentence.trim();
-    if (!clean || !speakThisReply || !speaker) return;
+    if (!clean || !speakThisReply || !speaker || voiceMuted) return;
     const turnId = ensureActiveVoiceBusTurn();
     const speechEndedAt = activeTurnSpeechInputEndedAtMs ?? busNowMs();
     const decision = utteranceBus.emitChunk({
       turnId,
       text: clean,
       speechInputEndedAtMs: speechEndedAt,
-      firstAudioOutAtMs: busNowMs(),
+      textDispatchedAtMs: busNowMs(),
     });
     if (decision.emitted && decision.text) {
-      speaker.push(`${decision.text}\n`);
+      trackPendingAudioTurn(turnId);
+      speaker.setActiveTurnId(turnId);
+      speaker.push(`${decision.text}\n`, { turnId });
     }
   };
 
@@ -916,7 +952,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       (speakThisReply && speaker !== null && !speaker.quiet) ||
       activeFillerEndMs > nowMs() ||
       activeVoiceBusTurnId !== null ||
-      activeTalkerTurnId !== null;
+      activeTalkerTurnId !== null ||
+      pendingAudioTurnIds.size > 0;
     holdState.cancelCalledTimer();
     resetBusTextBuffers();
     // Also for the rest of this reply: text still arriving after a stop must stay unspoken.
@@ -963,10 +1000,15 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       !suppressBargeIn &&
       (options.bargeInReason !== undefined || (!preserveActiveTurn && wasSpeakingOrActiveTurn))
     ) {
-      const targetTurnId = activeVoiceBusTurnId ?? talkerStreaming.getActiveTalkerTurnId() ?? undefined;
+      const targetTurnId =
+        activeVoiceBusTurnId ??
+        talkerStreaming.getActiveTalkerTurnId() ??
+        latestPendingAudioTurnId() ??
+        undefined;
       if (!preserveActiveTurn) {
         activeVoiceBusTurnId = null;
         activeTurnSpeechInputEndedAtMs = null;
+        pendingAudioTurnIds.clear();
       }
       inBusBargeIn = true;
       try {
@@ -978,7 +1020,10 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       const turnToFinalize = activeVoiceBusTurnId;
       activeVoiceBusTurnId = null;
       activeTurnSpeechInputEndedAtMs = null;
+      pendingAudioTurnIds.delete(turnToFinalize);
       utteranceBus.finalizeTurn(turnToFinalize);
+    } else if (!preserveActiveTurn) {
+      pendingAudioTurnIds.clear();
     }
     silenceNow();
   }
@@ -1179,7 +1224,10 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   function ackPlaybackStart(ack: VoicePlaybackAck): void {
     selfEcho.ack(ack);
     if (ack.chunkId !== undefined) {
-      speaker?.ackChunkPlaybackStart(ack.chunkId, ack.startedAtMs, ack.durationMs);
+      speaker?.ackChunkPlaybackStart(ack.chunkId, ack.startedAtMs, ack.durationMs, {
+        monotonicAtMs: busNowMs(),
+        ...(ack.phase ? { phase: ack.phase } : {}),
+      });
     }
     const turnStart = deps.hearing?.transcriptAt();
     if (ack.chunkId !== undefined && turnStart !== undefined && ack.startedAtMs >= turnStart) {
@@ -1274,10 +1322,12 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         inBusBargeIn = false;
       }
     } else {
-      const targetTurnId = activeVoiceBusTurnId ?? activeTalkerTurnId ?? undefined;
+      const targetTurnId =
+        activeVoiceBusTurnId ?? activeTalkerTurnId ?? latestPendingAudioTurnId() ?? undefined;
       if (!pausedForWords) {
         activeVoiceBusTurnId = null;
         activeTurnSpeechInputEndedAtMs = null;
+        pendingAudioTurnIds.clear();
       }
       inBusBargeIn = true;
       try {
@@ -1447,6 +1497,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         setActiveVoiceBusTurnId: (id) => {
           activeVoiceBusTurnId = id;
         },
+        trackPendingAudioTurn,
         setActiveTurnSpeechInputEndedAtMs: (ts) => {
           activeTurnSpeechInputEndedAtMs = ts;
         },
@@ -1563,6 +1614,9 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       legacyAec: legacyAec ?? null,
       legacyRefRing,
       nowMs,
+      busNowMs,
+      isVoiceMuted: () => voiceMuted,
+      onSpeakerAudioOnset: recordSpeakerAudioOnset,
       builtInVoiceFor,
       resolveResourceGovernor,
       isGameModeActive: () => gameModeActive,
@@ -1678,10 +1732,10 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       await createVoice();
       deps.rebuildTrayMenu();
       // Let the new voice introduce itself, so it can be judged by ear straight away.
-      if (speaker?.canSpeak) {
+      if (speaker?.canSpeak && !voiceMuted) {
         const sampleTurnId = nextVoiceBusTurnId();
         const t0 = busNowMs();
-        utteranceBus.beginTurn(sampleTurnId);
+        utteranceBus.beginTurn(sampleTurnId, { speechInputEndedAtMs: t0 });
         const sampleText = voiceSampleFor(
           deps.config.value.language,
           deps.config.value.character.userAddress,
@@ -1691,10 +1745,11 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
           turnId: sampleTurnId,
           text: sampleText,
           speechInputEndedAtMs: t0,
-          firstAudioOutAtMs: busNowMs(),
+          textDispatchedAtMs: busNowMs(),
         });
         if (decision.emitted && decision.text) {
-          speaker.say(decision.text);
+          trackPendingAudioTurn(sampleTurnId);
+          speaker.say(decision.text, { turnId: sampleTurnId });
         }
         utteranceBus.finalizeTurn(sampleTurnId);
       }
@@ -1705,6 +1760,13 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     if (typeof state.voice === "boolean") {
       voiceMuted = state.voice;
       if (voiceMuted) {
+        if (activeVoiceBusTurnId) {
+          utteranceBus.markTurnMuted(activeVoiceBusTurnId);
+        }
+        for (const pendingId of pendingAudioTurnIds) {
+          utteranceBus.markTurnMuted(pendingId);
+        }
+        pendingAudioTurnIds.clear();
         stopSpeaking({ preserveActiveTurn: true, suppressBargeIn: true });
       }
     }
