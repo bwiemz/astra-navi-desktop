@@ -105,6 +105,15 @@ import type {
   HomeClusterSnapshotView,
   HomeClusterWorkbenchBridge,
 } from "../shared/v82HomeClusterIpc.ts";
+import type {
+  DurableHtnActionResult,
+  DurableHtnCreateMissionRequest,
+  DurableHtnLookaheadPreviewRequest,
+  DurableHtnRecordOutcomeRequest,
+  DurableHtnResolveApprovalRequest,
+  DurableHtnSnapshotView,
+  DurableHtnWorkbenchBridge,
+} from "../shared/v83DurableHtnIpc.ts";
 import { WORKBENCH_TABS, type WorkbenchBridge, type WorkbenchTab } from "../shared/workbench.ts";
 
 const VALID_TABS = new Set<string>(WORKBENCH_TABS.map((t) => t.id));
@@ -398,6 +407,26 @@ const homeCluster: HomeClusterWorkbenchBridge = {
   teardownRing: () => ipcRenderer.invoke("home-cluster:teardown-ring") as Promise<HomeClusterActionResult>,
 };
 
+const durableHtn: DurableHtnWorkbenchBridge = {
+  getSnapshot: () => ipcRenderer.invoke("durable-htn:snapshot") as Promise<DurableHtnSnapshotView>,
+  createMission: (request?: DurableHtnCreateMissionRequest) =>
+    ipcRenderer.invoke("durable-htn:create-mission", request) as Promise<DurableHtnActionResult>,
+  stepMission: (missionId: string) =>
+    ipcRenderer.invoke("durable-htn:step-mission", missionId) as Promise<DurableHtnActionResult>,
+  resolveApproval: (request: DurableHtnResolveApprovalRequest) =>
+    ipcRenderer.invoke("durable-htn:resolve-approval", request) as Promise<DurableHtnActionResult>,
+  reconcileMission: (missionId: string) =>
+    ipcRenderer.invoke("durable-htn:reconcile-mission", missionId) as Promise<DurableHtnActionResult>,
+  runLookaheadPreview: (request?: DurableHtnLookaheadPreviewRequest) =>
+    ipcRenderer.invoke("durable-htn:run-lookahead-preview", request) as Promise<DurableHtnActionResult>,
+  recordLookaheadOutcome: (request: DurableHtnRecordOutcomeRequest) =>
+    ipcRenderer.invoke("durable-htn:record-lookahead-outcome", request) as Promise<DurableHtnActionResult>,
+  resetLookaheadCalibration: () =>
+    ipcRenderer.invoke("durable-htn:reset-lookahead-calibration") as Promise<DurableHtnActionResult>,
+  runChaosSelfTest: () =>
+    ipcRenderer.invoke("durable-htn:run-chaos-self-test") as Promise<DurableHtnActionResult>,
+};
+
 const workbench: WorkbenchBridge = {
   missionControl,
   studioTools,
@@ -411,6 +440,7 @@ const workbench: WorkbenchBridge = {
   visionVpi,
   credentials,
   homeCluster,
+  durableHtn,
   onSelectTab: (cb: (tab: WorkbenchTab) => void) => {
     const listener = (_event: Electron.IpcRendererEvent, tab: string): void => {
       if (VALID_TABS.has(tab)) cb(tab as WorkbenchTab);
@@ -438,3 +468,4 @@ contextBridge.exposeInMainWorld("computerUseControl", computerUse);
 contextBridge.exposeInMainWorld("visionVpiControl", visionVpi);
 contextBridge.exposeInMainWorld("credentialsControl", credentials);
 contextBridge.exposeInMainWorld("homeClusterControl", homeCluster);
+contextBridge.exposeInMainWorld("durableHtnControl", durableHtn);

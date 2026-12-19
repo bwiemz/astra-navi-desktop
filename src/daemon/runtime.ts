@@ -275,6 +275,7 @@ import type { HardwareAuthConciergeController } from "./handlers/hardwareAuthCon
 import type { SpatialMemoryController } from "./handlers/spatialMemoryHandlers.ts";
 import type { ExecutionEngineRpcController } from "./handlers/executionEngineHandlers.ts";
 import type { HomeClusterController } from "./handlers/homeClusterHandlers.ts";
+import type { DurableHtnController } from "./handlers/durableHtnHandlers.ts";
 import type { VisionVpiController } from "./handlers/visionVpiHandlers.ts";
 import type { V5RuntimeHandlers } from "./handlers/v5RuntimeWiring.ts";
 
@@ -806,6 +807,7 @@ export class AstraDaemon {
       this.v5Handlers.spatialMemory.releaseLockedCaches();
       this.v5Handlers.executionEngine.releaseLockedCaches();
       this.v5Handlers.homeCluster.releaseLockedCaches();
+      this.v5Handlers.durableHtn.releaseLockedCaches();
       this.emitClearedGaze(false, true);
       this.missions?.handleVaultLock();
       void killActiveWorkflows("screen-lock").catch(() => undefined);
@@ -1260,6 +1262,9 @@ export class AstraDaemon {
   }
   getHomeCluster(): HomeClusterController {
     return this.v5Handlers.homeCluster;
+  }
+  getDurableHtn(): DurableHtnController {
+    return this.v5Handlers.durableHtn;
   }
 
   /** Waits up to `timeoutMs` for the background boot hardware probe (if active) so VRAM cards hydrate cleanly. */
@@ -3331,6 +3336,7 @@ export class AstraDaemon {
       this.v5Handlers.proactivityV7.releaseLockedCaches();
       this.v5Handlers.spatialMemory.releaseLockedCaches();
       this.v5Handlers.executionEngine.releaseLockedCaches();
+      this.v5Handlers.durableHtn.releaseLockedCaches();
       await this.v5Handlers.homeCluster.dispose().catch(() => undefined);
       await this.v5Handlers.realtimeReflex.dispose().catch(() => undefined);
       await this.screenTimeline?.stop().catch(() => undefined);
