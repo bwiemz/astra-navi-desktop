@@ -20,6 +20,7 @@ import {
   MAX_ENVELOPE_RETRIES_PER_NODE,
   MAX_LEAF_NODE_DURATION_MS,
   MissionEnvelopeError,
+  resolveRealPathWithMissingTail,
   signMissionEnvelope,
   verifyEnvelopeForLeafDispatch,
   verifyMissionEnvelope,
@@ -208,8 +209,30 @@ export function decomposeGoalToHtnDag(input: {
   return nodes;
 }
 
-/** Deterministic ground-truth FS walk + escaping-symlink detector for CoW roots. */
-function inspectWorkspaceRoots(roots: readonly string[]): {
+/** Follows up to 16 symlink hops (even dangling chains) and resolves canonical ancestors. */
+function resolveSymlinkChainFailClosed(fullPath: string): { readonly resolved: string; readonly loopDetected: boolean } {
+  let cursor = fullPath;
+  const seen = new Set<string>();
+  for (let hop = 0; hop < 16; hop += 1) {
+    if (seen.has(cursor)) return { resolved: cursor, loopDetected: true };
+    seen.add(cursor);
+    let lst;
+    try {
+      lst = lstatSync(cursor);
+    } catch {
+      return { resolved: resolveRealPathWithMissingTail(cursor), loopDetected: false };
+    }
+    if (!lst.isSymbolicLink()) {
+      return { resolved: resolveRealPathWithMissingTail(cursor), loopDetected: false };
+    }
+    const rawTarget = readlinkSync(cursor);
+    cursor = resolve(cursor, "..", rawTarget);
+  }
+  return { resolved: cursor, loopDetected: true };
+}
+
+/** Deterministic ground-truth FS walk + sibling-prefix & chained-symlink escape detector. */
+function inspectWorkspaceRoots(envelope: SignedMissionEnvelope): {
   readonly fingerprint: string;
   readonly checkedPaths: number;
   readonly symlinkViolations: string[];
@@ -218,7 +241,7 @@ function inspectWorkspaceRoots(roots: readonly string[]): {
   const symlinkViolations: string[] = [];
   let checkedPaths = 0;
 
-  const walk = (root: string, dir: string, depth: number): void => {
+  const walk = (dir: string, depth: number): void => {
     if (depth > 4 || checkedPaths >= 400 || !existsSync(dir)) return;
     let names: string[];
     try {
@@ -233,15 +256,19 @@ function inspectWorkspaceRoots(roots: readonly string[]): {
       try {
         const lst = lstatSync(full);
         if (lst.isSymbolicLink()) {
-          const resolvedTarget = resolve(dir, readlinkSync(full));
-          entries.push(`L:${full}->${resolvedTarget}`);
-          const relRoot = resolve(root);
-          if (!resolvedTarget.startsWith(relRoot)) {
-            symlinkViolations.push(`Symlink "${full}" points outside CoW root "${relRoot}" -> "${resolvedTarget}"`);
+          const { resolved, loopDetected } = resolveSymlinkChainFailClosed(full);
+          entries.push(`L:${full}->${resolved}`);
+          if (loopDetected) {
+            symlinkViolations.push(`Symlink "${full}" forms a cycle or exceeds max hop depth.`);
+          } else {
+            const bounds = checkPathWithinMissionEnvelope(envelope, resolved);
+            if (!bounds.allowed) {
+              symlinkViolations.push(bounds.reason ?? `Symlink "${full}" escapes signed Mission Envelope -> "${resolved}"`);
+            }
           }
         } else if (lst.isDirectory()) {
           entries.push(`D:${full}`);
-          walk(root, full, depth + 1);
+          walk(full, depth + 1);
         } else {
           entries.push(`F:${full}:${lst.size}:${Math.trunc(lst.mtimeMs)}`);
         }
@@ -250,7 +277,7 @@ function inspectWorkspaceRoots(roots: readonly string[]): {
       }
     }
   };
-  for (const root of roots) walk(root, root, 0);
+  for (const root of envelope.payload.allowedWriteRoots) walk(root, 0);
   return { fingerprint: sha256Hex(entries.join("\n")).slice(0, 24), checkedPaths, symlinkViolations };
 }
 
@@ -563,7 +590,7 @@ export class DurableHtnEngine {
       this.mapEnvelopeError(err);
     }
 
-    const wsInspect = inspectWorkspaceRoots(envelope.payload.allowedWriteRoots);
+    const wsInspect = inspectWorkspaceRoots(envelope);
     if (wsInspect.symlinkViolations.length > 0) {
       return this.suspendForEnvelopeViolation(missionId, nextNode.node_id, wsInspect.symlinkViolations.join("; "));
     }
@@ -747,11 +774,27 @@ export class DurableHtnEngine {
   }
 
   async resolveApproval(missionId: string, nodeId: string, decision: "approve" | "reject"): Promise<DurableHtnMissionView> {
+    if (decision !== "approve" && decision !== "reject") {
+      throw new DurableHtnError("INVALID_MISSION_STATE", "Approval decision must be exact 'approve' or 'reject'.");
+    }
     await this.load();
     const db = this.requireDb();
-    this.parseAndVerifyMissionEnvelope(this.loadMissionRow(missionId));
+    const row = this.loadMissionRow(missionId);
+    this.parseAndVerifyMissionEnvelope(row);
+    if (row.state !== "AWAITING_USER_APPROVAL") {
+      throw new DurableHtnError(
+        "INVALID_MISSION_STATE",
+        `Cannot resolve approval while mission "${missionId}" is in state "${row.state}" (expected AWAITING_USER_APPROVAL).`,
+      );
+    }
     const node = db.prepare("SELECT * FROM dag_nodes WHERE mission_id = ? AND node_id = ?").get(missionId, nodeId) as DagNodeRow | undefined;
     if (!node) throw new DurableHtnError("NODE_NOT_FOUND", `Node "${nodeId}" not found in mission "${missionId}".`);
+    if (node.irreversible_gate !== 1 || node.state !== "awaiting_approval") {
+      throw new DurableHtnError(
+        "INVALID_MISSION_STATE",
+        `Node "${nodeId}" is not parked at an irreversible approval gate (state="${node.state}", gate=${node.irreversible_gate}).`,
+      );
+    }
     const at = this.now();
     if (decision === "approve") {
       db.prepare("UPDATE dag_nodes SET state = 'pending', approval_status = 'approved', approval_reason = 'Approved by user' WHERE mission_id = ? AND node_id = ?").run(missionId, nodeId);
@@ -769,7 +812,7 @@ export class DurableHtnEngine {
     const db = this.requireDb();
     const row = this.loadMissionRow(missionId);
     const envelope = this.parseAndVerifyMissionEnvelope(row);
-    const ws = inspectWorkspaceRoots(envelope.payload.allowedWriteRoots);
+    const ws = inspectWorkspaceRoots(envelope);
     const violations = [...ws.symlinkViolations];
 
     const ledgerRows = db.prepare("SELECT effect_kind, target, status FROM side_effect_ledger WHERE mission_id = ?").all(missionId) as { effect_kind: string; target: string; status: string }[];

@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   runChaosGauntlet20Missions,
   runLookahead40CaseBenchmark,
@@ -452,6 +452,216 @@ describe("Phase v8.3 Track 1: Advisory <800ms WebDreamer/WMA Lookahead, ActionPr
         "utf8",
       );
       expect(handlerSrc).not.toMatch(/from\s+["']electron["']/);
+    },
+    testLimit(20_000),
+  );
+
+  it(
+    "blocks sibling-prefix and chained symlink escapes in reconcileMissionGroundTruth and stepMission",
+    async () => {
+      const rig = await makeTempRig("astra-v83-sym-");
+      const siblingDir = `${rig.cowDir}-secrets`;
+      mkdirSync(siblingDir, { recursive: true });
+      const siblingSecret = join(siblingDir, "vault.key");
+      writeFileSync(siblingSecret, "TOP_SECRET", "utf8");
+
+      const engine = new DurableHtnEngine({ dataDir: rig.dataDir, encryptedStore: rig.enc });
+      await engine.createMission({
+        missionId: "m-sibling-sym",
+        title: "Sibling Prefix Symlink Escape Test",
+        goal: "Detect sibling-prefix symlink escape cleanly",
+        approvedByUser: true,
+        maxDurationMs: 2 * 60 * 60 * 1_000,
+        maxTokens: 100_000,
+        maxLanCalls: 10,
+        maxRetriesPerNode: 2,
+        allowedWriteRoots: [rig.cowDir],
+        nodes: [
+          { nodeId: "n-1", title: "Work", capability: "CodeAct", estimatedDurationMs: 5 * 60_000 },
+        ],
+      });
+
+      // Sibling-prefix symlink: /tmp/.../cow/escape-link -> /tmp/.../cow-secrets/vault.key
+      symlinkSync(siblingSecret, join(rig.cowDir, "escape-link"));
+      const recSibling = await engine.reconcileMissionGroundTruth("m-sibling-sym");
+      expect(recSibling.ok).toBe(false);
+      expect(recSibling.violations.length).toBeGreaterThan(0);
+      expect(recSibling.state).toBe("ENVELOPE_VIOLATION_SUSPENDED");
+
+      // Chained symlink inside a second CoW root: link-a -> link-b -> outside/secret.txt
+      const cow2 = join(rig.root, "cow2");
+      mkdirSync(cow2, { recursive: true });
+      const outsideSecret = join(rig.outsideDir, "chained-secret.txt");
+      writeFileSync(outsideSecret, "CHAIN_SECRET", "utf8");
+      const hopB = join(cow2, "hop-b");
+      const hopA = join(cow2, "hop-a");
+      symlinkSync(outsideSecret, hopB);
+      symlinkSync(hopB, hopA);
+
+      await engine.createMission({
+        missionId: "m-chained-sym",
+        title: "Chained Symlink Escape Test",
+        goal: "Detect multi-hop chained symlink escape cleanly",
+        approvedByUser: true,
+        maxDurationMs: 2 * 60 * 60 * 1_000,
+        maxTokens: 100_000,
+        maxLanCalls: 10,
+        maxRetriesPerNode: 2,
+        allowedWriteRoots: [cow2],
+        nodes: [
+          { nodeId: "n-chain", title: "Chain work", capability: "CodeAct", estimatedDurationMs: 5 * 60_000 },
+        ],
+      });
+
+      const stepChain = await engine.stepMission("m-chained-sym", async () => ({
+        ok: true,
+        summary: "must never execute with escaping symlink chain present",
+      }));
+      expect(stepChain.state).toBe("ENVELOPE_VIOLATION_SUSPENDED");
+      expect(stepChain.outcome).toBe("envelope_violation_suspended");
+    },
+    testLimit(20_000),
+  );
+
+  it(
+    "refuses resolveApproval on ENVELOPE_VIOLATION_SUSPENDED / terminal / non-awaiting_approval nodes and rejects invalid decision fail-closed across engine, RPC, handler, and IPC",
+    async () => {
+      const rig = await makeTempRig("astra-v83-approval-sec-");
+      const engine = new DurableHtnEngine({ dataDir: rig.dataDir, encryptedStore: rig.enc });
+
+      // 1. Trigger Kill Criterion -> ENVELOPE_VIOLATION_SUSPENDED
+      await engine.createMission({
+        missionId: "m-kill-no-resurrect",
+        title: "No Resurrection Test",
+        goal: "Ensure resolveApproval cannot resurrect suspended missions",
+        approvedByUser: true,
+        maxDurationMs: 2 * 60 * 60 * 1_000,
+        maxTokens: 100_000,
+        maxLanCalls: 10,
+        maxRetriesPerNode: 2,
+        allowedWriteRoots: [rig.cowDir],
+        nodes: [
+          { nodeId: "n-bad", title: "Rogue write", capability: "CodeAct", estimatedDurationMs: 5 * 60_000 },
+        ],
+      });
+      const suspended = await engine.stepMission("m-kill-no-resurrect", async (ctx) => {
+        ctx.assertWriteWithinEnvelope(join(rig.outsideDir, "nope.txt"));
+        return { ok: true, summary: "unreachable" };
+      });
+      expect(suspended.state).toBe("ENVELOPE_VIOLATION_SUSPENDED");
+
+      // resolveApproval MUST NOT resurrect suspended mission or reset failed node
+      await expect(
+        engine.resolveApproval("m-kill-no-resurrect", "n-bad", "approve"),
+      ).rejects.toMatchObject({ code: "INVALID_MISSION_STATE" } satisfies Partial<DurableHtnError>);
+      const stillSuspended = await engine.getMission("m-kill-no-resurrect");
+      expect(stillSuspended.state).toBe("ENVELOPE_VIOLATION_SUSPENDED");
+      expect(stillSuspended.nodes[0]?.state).toBe("failed");
+
+      // 2. Non-awaiting_approval node on a parked mission is also refused
+      const config = new ConfigStore(join(rig.root, "config.json"));
+      const ctrl = createDurableHtnHandlers({
+        config,
+        dataPath: rig.dataDir,
+        getEncryptedStore: () => rig.enc,
+        getWorkspaceDir: () => rig.cowDir,
+        isLocked: () => false,
+      });
+      const st = await ctrl.runChaosSelfTest();
+      expect(st.ok).toBe(true);
+      const parkedId = st.missionId ?? "";
+      const parkedMission = st.snapshot.missions.find((m) => m.missionId === parkedId);
+      const gateNodeId = parkedMission?.pendingApprovalNodeId ?? "";
+      expect(parkedMission?.state).toBe("AWAITING_USER_APPROVAL");
+
+      // Refuses non-gate completed node
+      const wrongNodeRes = await ctrl.resolveApproval({
+        missionId: parkedId,
+        nodeId: "selftest-1-cow",
+        decision: "approve",
+      });
+      expect(wrongNodeRes.ok).toBe(false);
+      expect(wrongNodeRes.code).toBe("INVALID_MISSION_STATE");
+
+      // 3. Fail-closed refusal of invalid/missing decision ("deny", undefined) across Engine, Handler, RPC, and Main IPC
+      await expect(
+        engine.resolveApproval(parkedId, gateNodeId, "deny" as unknown as "approve"),
+      ).rejects.toMatchObject({ code: "INVALID_MISSION_STATE" } satisfies Partial<DurableHtnError>);
+
+      const handlerDeny = await ctrl.resolveApproval({
+        missionId: parkedId,
+        nodeId: gateNodeId,
+        decision: "deny" as unknown as "approve",
+      });
+      expect(handlerDeny.ok).toBe(false);
+      expect(handlerDeny.code).toBe("INVALID_INPUT");
+
+      const handlerMissing = await ctrl.resolveApproval({
+        missionId: parkedId,
+        nodeId: gateNodeId,
+      } as unknown as { missionId: string; nodeId: string; decision: "approve" });
+      expect(handlerMissing.ok).toBe(false);
+      expect(handlerMissing.code).toBe("INVALID_INPUT");
+
+      const rpcHandlers = ctrl.buildRpcHandlers();
+      const rpcHandler = rpcHandlers["durableHtn.resolveApproval"];
+      expect(rpcHandler).toBeDefined();
+      const rpcDeny = (await rpcHandler?.(
+        { missionId: parkedId, nodeId: gateNodeId, decision: "deny" },
+        { emitEvent: () => undefined },
+      )) as { ok: boolean; code: string };
+      expect(rpcDeny.ok).toBe(false);
+      expect(rpcDeny.code).toBe("INVALID_INPUT");
+
+      const rpcMissing = (await rpcHandler?.(
+        { missionId: parkedId, nodeId: gateNodeId },
+        { emitEvent: () => undefined },
+      )) as { ok: boolean; code: string };
+      expect(rpcMissing.ok).toBe(false);
+      expect(rpcMissing.code).toBe("INVALID_INPUT");
+
+      // Main IPC layer test with stubbed ipcMain.handle
+      const registeredHandlers = new Map<string, (event: unknown, ...args: unknown[]) => unknown>();
+      vi.doMock("electron", () => ({
+        ipcMain: {
+          handle: (ch: string, fn: (event: unknown, ...args: unknown[]) => unknown) => {
+            registeredHandlers.set(ch, fn);
+          },
+        },
+      }));
+      vi.resetModules();
+      const { createDurableHtnIpc, DURABLE_HTN_IPC_CHANNELS } = await import(
+        "../src/main/durableHtnIpc.ts"
+      );
+      const ipcCtrl = createDurableHtnIpc({
+        config,
+        durableHtn: () => ctrl,
+        isLocked: () => false,
+        assertDataUnlocked: () => undefined,
+        isAuthorizedSender: () => true,
+      });
+      ipcCtrl.registerIpc();
+      const ipcResolve = registeredHandlers.get(DURABLE_HTN_IPC_CHANNELS.resolveApproval);
+      expect(ipcResolve).toBeDefined();
+      const ipcDeny = (await ipcResolve?.({}, { missionId: parkedId, nodeId: gateNodeId, decision: "deny" })) as {
+        ok: boolean;
+        code: string;
+      };
+      expect(ipcDeny.ok).toBe(false);
+      expect(ipcDeny.code).toBe("INVALID_INPUT");
+      const ipcMissing = (await ipcResolve?.({}, { missionId: parkedId, nodeId: gateNodeId })) as {
+        ok: boolean;
+        code: string;
+      };
+      expect(ipcMissing.ok).toBe(false);
+      expect(ipcMissing.code).toBe("INVALID_INPUT");
+      vi.doUnmock("electron");
+
+      // Mission MUST still be parked in AWAITING_USER_APPROVAL after all invalid attempts!
+      const afterSnap = await ctrl.getSnapshot();
+      expect(afterSnap.missions.find((m) => m.missionId === parkedId)?.state).toBe(
+        "AWAITING_USER_APPROVAL",
+      );
     },
     testLimit(20_000),
   );

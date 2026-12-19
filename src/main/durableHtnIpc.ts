@@ -162,13 +162,23 @@ export function createDurableHtnIpc(deps: DurableHtnIpcDeps): DurableHtnIpcContr
         c.stepMission(missionId),
       );
     });
-    ipcMain.handle(DURABLE_HTN_IPC_CHANNELS.resolveApproval, (event, raw: unknown) => {
+    ipcMain.handle(DURABLE_HTN_IPC_CHANNELS.resolveApproval, async (event, raw: unknown) => {
       assertAuthorized(event);
+      deps.assertDataUnlocked?.("resolving an irreversibility suspend gate");
       const obj = asObject(raw);
+      const rawDecision = obj["decision"];
+      if (rawDecision !== "approve" && rawDecision !== "reject") {
+        return {
+          ok: false,
+          code: "INVALID_INPUT",
+          message: "decision must be 'approve' or 'reject'.",
+          snapshot: await getSnapshot(),
+        } satisfies DurableHtnActionResult;
+      }
       const req: DurableHtnResolveApprovalRequest = {
         missionId: asId(obj["missionId"]),
         nodeId: asId(obj["nodeId"]),
-        decision: obj["decision"] === "reject" ? "reject" : "approve",
+        decision: rawDecision,
       };
       return mutate("resolving an irreversibility suspend gate", "durableHtn.resolveApproval", req as unknown as Record<string, unknown>, (c) =>
         c.resolveApproval(req),

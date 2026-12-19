@@ -291,7 +291,16 @@ export function createDurableHtnHandlers(deps: DurableHtnHandlerDeps): DurableHt
     if (deps.isLocked()) return lockedResult();
     const missionId = str(request?.missionId, 128);
     const nodeId = str(request?.nodeId, 128);
-    const decision = request?.decision === "reject" ? "reject" : "approve";
+    const rawDecision: unknown = (request as { decision?: unknown } | undefined)?.decision;
+    if (rawDecision !== "approve" && rawDecision !== "reject") {
+      return {
+        ok: false,
+        code: "INVALID_INPUT",
+        message: "decision must be 'approve' or 'reject'.",
+        snapshot: await getSnapshot(),
+      };
+    }
+    const decision: "approve" | "reject" = rawDecision;
     if (!missionId || !nodeId) {
       return {
         ok: false,
@@ -500,7 +509,7 @@ export function createDurableHtnHandlers(deps: DurableHtnHandlerDeps): DurableHt
       resolveApproval({
         missionId: str(p["missionId"], 128),
         nodeId: str(p["nodeId"], 128),
-        decision: p["decision"] === "reject" ? "reject" : "approve",
+        decision: p["decision"] as "approve" | "reject",
       }),
     "durableHtn.reconcileMission": async (p) => reconcileMission(str(p["missionId"], 128)),
     "durableHtn.runLookaheadPreview": async (p) =>
