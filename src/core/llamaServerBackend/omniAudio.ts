@@ -539,3 +539,68 @@ export function scrubMultimodalAudioParts(parts: readonly OpenAiMultimodalConten
     }
   }
 }
+
+export interface HibikiMimiByoPolicyInput {
+  readonly hibikiMimiByoOptIn: boolean;
+  readonly speechEndpointSupported: boolean;
+  readonly endpointUrl: string;
+}
+
+export interface HibikiMimiByoPolicyDecision {
+  readonly allowed: boolean;
+  readonly bundled: false;
+  readonly spdxWeightsLicense: "CC-BY-4.0";
+  readonly spdxCodeLicense: "MIT OR Apache-2.0";
+  readonly reason: string;
+}
+
+/**
+ * Policy gate for opt-in BYO `Hibiki`/`Mimi` (`arXiv:2502.03382`, `CC-BY-4.0` weights)
+ * Talker streaming via `llama-server /v1/audio/speech` (`v8.1` Track 1).
+ *
+ * Weights are NEVER bundled in core; activation requires explicit `hibikiMimiByoOptIn === true`
+ * AND a verified `/v1/audio/speech` endpoint. Otherwise Astra falls back to the Apache-2.0
+ * streaming PCM Talker cascade.
+ */
+export function evaluateHibikiMimiByoPolicy(
+  input: HibikiMimiByoPolicyInput,
+): HibikiMimiByoPolicyDecision {
+  if (!input.hibikiMimiByoOptIn) {
+    return {
+      allowed: false,
+      bundled: false,
+      spdxWeightsLicense: "CC-BY-4.0",
+      spdxCodeLicense: "MIT OR Apache-2.0",
+      reason:
+        "Hibiki/Mimi CC-BY-4.0 weights are opt-in BYO (default OFF, never bundled). Using Apache-2.0 streaming PCM Talker.",
+    };
+  }
+  if (!input.endpointUrl.trim()) {
+    return {
+      allowed: false,
+      bundled: false,
+      spdxWeightsLicense: "CC-BY-4.0",
+      spdxCodeLicense: "MIT OR Apache-2.0",
+      reason:
+        "Hibiki/Mimi BYO opt-in enabled, but no local/pinned-LAN /v1/audio/speech endpoint URL is configured.",
+    };
+  }
+  if (!input.speechEndpointSupported) {
+    return {
+      allowed: false,
+      bundled: false,
+      spdxWeightsLicense: "CC-BY-4.0",
+      spdxCodeLicense: "MIT OR Apache-2.0",
+      reason:
+        "Configured endpoint does not expose /v1/audio/speech; falling back to Apache-2.0 streaming PCM Talker.",
+    };
+  }
+  return {
+    allowed: true,
+    bundled: false,
+    spdxWeightsLicense: "CC-BY-4.0",
+    spdxCodeLicense: "MIT OR Apache-2.0",
+    reason:
+      "Hibiki/Mimi BYO opt-in active over verified /v1/audio/speech streaming endpoint (weights user-supplied, CC-BY-4.0).",
+  };
+}

@@ -95,6 +95,11 @@ import type {
   PipeWireAecToggleRequest,
   SmartTurnConfigureRequest,
   SmartTurnStatusView,
+  DuplexTaskResolveRequest,
+  DuplexTaskResolveResult,
+  DuplexVoiceConfigureRequest,
+  DuplexVoiceProbeResult,
+  DuplexVoiceStatusView,
   VoiceStudioPackBuildRequest,
   VoiceStudioPackResultView,
 } from "../shared/nativeVoiceIpc.ts";
@@ -721,6 +726,18 @@ const bridge: SettingsBridge = {
       ipcRenderer.invoke("voice:smart-turn-status") as Promise<SmartTurnStatusView>,
     configure: (patch: SmartTurnConfigureRequest) =>
       ipcRenderer.invoke("voice:smart-turn-configure", patch) as Promise<SmartTurnStatusView>,
+  },
+  duplexVoice: {
+    getStatus: () =>
+      ipcRenderer.invoke("voice:duplex-status") as Promise<DuplexVoiceStatusView>,
+    configure: (patch: DuplexVoiceConfigureRequest) =>
+      ipcRenderer.invoke("voice:duplex-configure", patch) as Promise<DuplexVoiceStatusView>,
+    probeEndpoint: (endpointUrl?: string) =>
+      ipcRenderer.invoke("voice:duplex-probe", {
+        ...(endpointUrl !== undefined ? { endpointUrl } : {}),
+      }) as Promise<DuplexVoiceProbeResult>,
+    resolveTask: (req: DuplexTaskResolveRequest) =>
+      ipcRenderer.invoke("voice:duplex-task-resolve", req) as Promise<DuplexTaskResolveResult>,
   },
   truthfulness: {
     getStatus: () =>

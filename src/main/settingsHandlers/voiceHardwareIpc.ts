@@ -5,6 +5,7 @@ import { SMART_TURN_V3_PIN } from "../../core/hubModelPins.ts";
 import type { MissionBoard } from "../../core/missionPlan.ts";
 import { dataDir as defaultDataDir, modelsDir } from "../../core/paths.ts";
 import { resolveSmartTurnV3ModelPath } from "../../core/voice/smartTurnOnnx.ts";
+import { ThinkerTalkerDuplexCoordinator } from "../../core/voice/thinkerTalkerDuplex.ts";
 import { buildPairingUri, encodeQrMatrix, type QrMatrix } from "../../core/qrCode.ts";
 import type { Reach } from "../../core/reach.ts";
 import { whyNotThese, type StationAccount } from "../../core/stationAccount.ts";
@@ -29,6 +30,11 @@ import {
   type PipeWireAecToggleRequest,
   type SmartTurnConfigureRequest,
   type SmartTurnStatusView,
+  type DuplexTaskResolveRequest,
+  type DuplexTaskResolveResult,
+  type DuplexVoiceConfigureRequest,
+  type DuplexVoiceProbeResult,
+  type DuplexVoiceStatusView,
   type VoiceStudioPackBuildRequest,
   type VoiceStudioPackResultView,
 } from "../../shared/nativeVoiceIpc.ts";
@@ -189,6 +195,18 @@ export interface VoiceHardwareIpcDeps {
   configureSmartTurn?: (
     patch: SmartTurnConfigureRequest,
   ) => Promise<SmartTurnStatusView> | SmartTurnStatusView;
+  /** Optional Phase v8.1 live Thinker-Talker full-duplex status provider. */
+  duplexVoiceStatus?: () => Promise<DuplexVoiceStatusView> | DuplexVoiceStatusView | null;
+  /** Optional Phase v8.1 live Thinker-Talker full-duplex configurator. */
+  configureDuplexVoice?: (
+    patch: DuplexVoiceConfigureRequest,
+  ) => Promise<DuplexVoiceStatusView> | DuplexVoiceStatusView;
+  /** Optional Phase v8.1 live `/v1/audio/speech` endpoint probe provider. */
+  probeDuplexSpeechEndpoint?: (endpointUrl?: string) => Promise<DuplexVoiceProbeResult>;
+  /** Optional Phase v8.1 `Gander` `task_resolve` executor over `ShmemControlPlane`. */
+  resolveDuplexTask?: (
+    req: DuplexTaskResolveRequest,
+  ) => Promise<DuplexTaskResolveResult> | DuplexTaskResolveResult;
   /** Optional sealed `dataDir` provider (refuses writing plaintext `.anpack` inside sealed `dataDir`). */
   dataDir?: () => string;
 }
@@ -607,6 +625,124 @@ export function registerVoiceHardwareIpc(deps: VoiceHardwareIpcDeps): void {
         () => undefined,
       );
       return next;
+    },
+  );
+
+  // --- Phase v8.1 Track 1: Policy-Split Thinker-Talker Full-Duplex Voice ---
+  const initialDuplex = config.value.voice.duplexVoice;
+  const fallbackDuplex = new ThinkerTalkerDuplexCoordinator({
+    enabled: initialDuplex?.enabled ?? true,
+    speechEndpointUrl: initialDuplex?.speechEndpointUrl ?? "",
+    hibikiMimiByoOptIn: initialDuplex?.hibikiMimiByoOptIn === true,
+    noisyRoomAutoFallback: initialDuplex?.noisyRoomAutoFallback !== false,
+    preferredTalkerMode: initialDuplex?.preferredTalkerMode ?? "auto",
+  });
+
+  ipcMain.handle(
+    NATIVE_VOICE_IPC_CHANNELS.duplexVoiceStatus,
+    async (event): Promise<DuplexVoiceStatusView> => {
+      assertSettingsWindow(event);
+      const live = await deps.duplexVoiceStatus?.();
+      return live ?? fallbackDuplex.getStatus();
+    },
+  );
+
+  let duplexConfigQueue: Promise<unknown> = Promise.resolve();
+
+  ipcMain.handle(
+    NATIVE_VOICE_IPC_CHANNELS.duplexVoiceConfigure,
+    async (event, raw?: unknown): Promise<DuplexVoiceStatusView> => {
+      assertSettingsWindow(event);
+      assertDataUnlocked("updating Full-Duplex Thinker-Talker Voice settings");
+      const rec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+      const patch: DuplexVoiceConfigureRequest = {};
+      if (typeof rec["enabled"] === "boolean") patch.enabled = rec["enabled"];
+      if (typeof rec["speechEndpointUrl"] === "string") {
+        patch.speechEndpointUrl = rec["speechEndpointUrl"].trim().slice(0, 240);
+      }
+      if (typeof rec["hibikiMimiByoOptIn"] === "boolean") {
+        patch.hibikiMimiByoOptIn = rec["hibikiMimiByoOptIn"];
+      }
+      if (typeof rec["noisyRoomAutoFallback"] === "boolean") {
+        patch.noisyRoomAutoFallback = rec["noisyRoomAutoFallback"];
+      }
+      if (
+        rec["preferredTalkerMode"] === "auto" ||
+        rec["preferredTalkerMode"] === "http-audio-speech" ||
+        rec["preferredTalkerMode"] === "apache2-pcm-cascade"
+      ) {
+        patch.preferredTalkerMode = rec["preferredTalkerMode"];
+      }
+      const run = async (): Promise<DuplexVoiceStatusView> => {
+        fallbackDuplex.configure(patch);
+        if (deps.configureDuplexVoice) {
+          return deps.configureDuplexVoice(patch);
+        }
+        const cur = fallbackDuplex.getStatus();
+        await config.update({
+          voice: {
+            ...config.value.voice,
+            duplexVoice: {
+              enabled: cur.enabled,
+              speechEndpointUrl: cur.speechEndpointUrl,
+              hibikiMimiByoOptIn: cur.hibikiMimiByoOptIn,
+              noisyRoomAutoFallback: cur.noisyRoomAutoFallback,
+              preferredTalkerMode: cur.preferredTalkerMode,
+            },
+          },
+        });
+        return cur;
+      };
+      const next = duplexConfigQueue.then(run, run);
+      duplexConfigQueue = next.then(
+        () => undefined,
+        () => undefined,
+      );
+      return next;
+    },
+  );
+
+  ipcMain.handle(
+    NATIVE_VOICE_IPC_CHANNELS.duplexVoiceProbe,
+    async (event, raw?: unknown): Promise<DuplexVoiceProbeResult> => {
+      assertSettingsWindow(event);
+      assertDataUnlocked("probing /v1/audio/speech endpoints");
+      const rec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+      const endpointUrl =
+        typeof rec["endpointUrl"] === "string"
+          ? rec["endpointUrl"].trim().slice(0, 240)
+          : undefined;
+      if (deps.probeDuplexSpeechEndpoint) {
+        return deps.probeDuplexSpeechEndpoint(endpointUrl);
+      }
+      return fallbackDuplex.probeSpeechEndpoint(endpointUrl);
+    },
+  );
+
+  ipcMain.handle(
+    NATIVE_VOICE_IPC_CHANNELS.duplexVoiceTaskResolve,
+    async (event, raw?: unknown): Promise<DuplexTaskResolveResult> => {
+      assertSettingsWindow(event);
+      assertDataUnlocked("resolving active Full-Duplex voice tasks");
+      const rec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+      const rawAction = rec["action"];
+      const action =
+        rawAction === "cancel" || rawAction === "supersede" || rawAction === "keep_reflex"
+          ? rawAction
+          : "keep_reflex";
+      const req: DuplexTaskResolveRequest = {
+        action,
+        ...(typeof rec["reason"] === "string"
+          ? { reason: rec["reason"].trim().slice(0, 160) }
+          : {}),
+        ...(typeof rec["supersedeReflex"] === "boolean"
+          ? { supersedeReflex: rec["supersedeReflex"] }
+          : {}),
+      };
+      if (deps.resolveDuplexTask) {
+        return deps.resolveDuplexTask(req);
+      }
+      return fallbackDuplex.resolveTask(req);
     },
   );
 }

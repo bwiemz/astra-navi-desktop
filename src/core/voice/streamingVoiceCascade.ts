@@ -45,6 +45,7 @@ import {
   type SpeakerAudioOnsetEvent,
 } from "./speaker.ts";
 import { SelfEchoDetector, type SelfEchoDetectorOptions } from "./selfEcho.ts";
+import type { ThinkerTalkerDuplexCoordinator } from "./thinkerTalkerDuplex.ts";
 
 /**
  * `H1.4b` Streaming Voice Cascade:
@@ -606,6 +607,8 @@ export interface StreamingVoiceCascadeOptions {
   holdNodTriggerMs?: number;
   /** Called with each sentence-incremental TTS chunk as soon as synthesized. */
   onTtsChunk?: (samples: Float32Array, sampleRate: number, meta?: SpeakerAudioMeta) => void;
+  /** Optional Phase v8.1 Policy-Split Thinker-Talker coordinator synchronized on barge-in. */
+  duplexCoordinator?: ThinkerTalkerDuplexCoordinator | null;
   /** Optional high-resolution clock in ms (defaults to `performance.now`). */
   nowMs?: () => number;
 }
@@ -653,6 +656,7 @@ export class StreamingVoiceCascade {
   private playbackRefQueue: Float32Array[] = [];
   private playbackActive = false;
   private activeSpeaker: Speaker | null = null;
+  private duplexCoordinator: ThinkerTalkerDuplexCoordinator | null = null;
   private activeReplyAbort: AbortController | null = null;
   private activeReplyAborted = false;
 
@@ -714,6 +718,7 @@ export class StreamingVoiceCascade {
     this.onBargeIn = options.onBargeIn;
     this.onHoldHesitation = options.onHoldHesitation;
     this.onTtsChunk = options.onTtsChunk;
+    this.duplexCoordinator = options.duplexCoordinator ?? null;
     this.nowMs = options.nowMs ?? (() => performance.now());
   }
 
@@ -814,7 +819,14 @@ export class StreamingVoiceCascade {
     this.activeSpeaker = null;
     this.markPlaybackEnded();
     this.prefetcher.abortAll();
+    if (this.duplexCoordinator) {
+      this.duplexCoordinator.resolveTask({ action: "keep_reflex", reason: "cascade_barge_in" });
+    }
     return hadWork;
+  }
+
+  attachDuplexCoordinator(coordinator: ThinkerTalkerDuplexCoordinator | null): void {
+    this.duplexCoordinator = coordinator;
   }
 
   /**

@@ -491,6 +491,10 @@ export interface LlamaServerCapabilities {
   supportsCtxCheckpoints: boolean;
   /** Probed `libmtmd` audio input support (`--audio-min-tokens` / `--mtmd-audio` / `libmtmd`). */
   supportsAudioInput: boolean;
+  /** Probed `/v1/audio/speech` streaming TTS endpoint capability (`llama-server` mainline / Hibiki-Mimi). */
+  supportsAudioSpeech?: boolean;
+  /** Probed `/v1/audio/transcriptions` speech-to-text endpoint capability. */
+  supportsAudioTranscriptions?: boolean;
   /** Probed `-ctk` / `--cache-type-k` support for Key KV quantization. */
   supportsCacheTypeK?: boolean;
   /** Probed `-ctv` / `--cache-type-v` support for Value KV quantization. */

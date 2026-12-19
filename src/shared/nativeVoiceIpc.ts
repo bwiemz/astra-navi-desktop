@@ -22,6 +22,10 @@ export const NATIVE_VOICE_IPC_CHANNELS = {
   voiceStudioPackValidate: "voice:studio-pack-validate",
   smartTurnStatus: "voice:smart-turn-status",
   smartTurnConfigure: "voice:smart-turn-configure",
+  duplexVoiceStatus: "voice:duplex-status",
+  duplexVoiceConfigure: "voice:duplex-configure",
+  duplexVoiceProbe: "voice:duplex-probe",
+  duplexVoiceTaskResolve: "voice:duplex-task-resolve",
 } as const;
 
 export type NativeVoiceIpcChannel =
@@ -385,4 +389,106 @@ export interface SmartTurnStatusView {
   commitCount: number;
   lastDecision: "continue" | "commit" | "hold-hesitation" | null;
   lastProbability: number | null;
+}
+
+// --- Phase v8.1 Track 1: Policy-Split Thinker-Talker Full-Duplex Voice ---
+
+export type DuplexTalkerBackendKind =
+  | "llama-server-audio-speech"
+  | "llama-server-audio-speech-hibiki-mimi"
+  | "apache2-streaming-pcm-cascade";
+
+export type DuplexInputPipelineMode =
+  | "cascaded-smart-turn-v3"
+  | "native-libmtmd-audio-in";
+
+export type DuplexPreferredTalkerMode =
+  | "auto"
+  | "http-audio-speech"
+  | "apache2-pcm-cascade";
+
+export type GanderTaskResolveAction = "cancel" | "supersede" | "keep_reflex";
+
+export interface DuplexVoiceProbeResult {
+  endpointUrl: string;
+  reachable: boolean;
+  audioSpeechSupported: boolean;
+  audioTranscriptionsSupported: boolean;
+  hibikiMimiDetected: boolean;
+  serverHeader: string | null;
+  latencyMs: number;
+  probedAtMs: number;
+  detail: string;
+}
+
+export interface DuplexVoiceConfigureRequest {
+  enabled?: boolean;
+  speechEndpointUrl?: string;
+  hibikiMimiByoOptIn?: boolean;
+  noisyRoomAutoFallback?: boolean;
+  preferredTalkerMode?: DuplexPreferredTalkerMode;
+}
+
+export interface DuplexTaskResolveRequest {
+  action: GanderTaskResolveAction;
+  reason?: string;
+  supersedeReflex?: boolean;
+}
+
+export interface DuplexTaskResolveResult {
+  ok: boolean;
+  action: GanderTaskResolveAction;
+  speechHalted: boolean;
+  bargeInStopMs: number;
+  reflexPreserved: boolean;
+  reflexHalted: boolean;
+  cancelledAsyncTasks: number;
+  shmemControlEpoch: number;
+  shmemSafetyFlags: number;
+  reason: string;
+}
+
+export interface DuplexShmemStatusView {
+  attached: boolean;
+  controlEpoch: number;
+  safetyFlags: number;
+  leaseState: number;
+  takeoverAbortActive: boolean;
+  antiCheatLocked: boolean;
+  voicePauseActive: boolean;
+  reflexPreservedCount: number;
+  reflexSuppressedCount: number;
+  activeAsyncTasks: number;
+  lastTaskResolveAction: GanderTaskResolveAction | null;
+}
+
+export interface DuplexVoiceStatusView {
+  enabled: boolean;
+  activeTalkerBackend: DuplexTalkerBackendKind;
+  preferredTalkerMode: DuplexPreferredTalkerMode;
+  inputPipelineMode: DuplexInputPipelineMode;
+  speechEndpointUrl: string;
+  speechEndpointProbe: DuplexVoiceProbeResult | null;
+  hibikiMimiByoOptIn: boolean;
+  hibikiMimiLicense: "CC-BY-4.0 (BYO opt-in only, never bundled)";
+  noisyRoomAutoFallback: boolean;
+  noisyRoomMaxErrorDeltaPt: number;
+  noisyRoomErrorDeltaPt: number;
+  noisyRoomFallbackTriggered: boolean;
+  noisyRoomFallbackReason: string | null;
+  ttfaTargetMs: number;
+  bargeInTargetMs: number;
+  ttfaP50Ms: number | null;
+  ttfaP95Ms: number | null;
+  lastTtfaMs: number | null;
+  bargeInP50Ms: number | null;
+  bargeInP95Ms: number | null;
+  lastBargeInStopMs: number | null;
+  turnsCompleted: number;
+  bargeInCount: number;
+  turnEosCutoffCount: number;
+  ambientToolEscalationsBlocked: number;
+  strippedControlArtifactsCount: number;
+  shmemDuplex: DuplexShmemStatusView;
+  updatedAtMs: number;
 }
