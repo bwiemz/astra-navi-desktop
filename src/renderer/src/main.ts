@@ -1,5 +1,4 @@
 import "./style.css";
-import { formatAttachedPrompt } from "../../shared/dropPrompt.ts";
 import type { AiReportCategory } from "../../core/aiReport.ts";
 import type {
   AichanBridge,
@@ -11,7 +10,6 @@ import type {
   PermissionRequest,
   Presence,
   Senses,
-  VoiceEvent,
   VoiceState,
   WebcamPauseReason,
   WindowLayout,
@@ -46,10 +44,6 @@ import {
 } from "./marksPanel.ts";
 import { renderMarkdown } from "./markdown.ts";
 import { ReplyStartTally } from "./replyStartOutcome.ts";
-import {
-  deserializeMagneticChatState,
-  MagneticChatController,
-} from "./magneticChat.ts";
 import type { ControlsIslandController, StageLightingMood } from "./controlsIsland.ts";
 import type {
   LiveUndoChipsController,
@@ -94,6 +88,14 @@ import { wireStageInteractions } from "./main/stageInteraction.ts";
 import { mountMcpElicitationModal } from "./main/mcpElicitationModal.ts";
 import { mountReflexHudOverlay } from "./main/reflexHudOverlay.ts";
 import { createWebcamPresenceManager } from "./main/webcamPresence.ts";
+import {
+  createInputAndDropController,
+  createVoiceUiController,
+} from "./main/inputAndVoiceController.ts";
+import {
+  createMagneticChatPanelController,
+  renderWindowBoxDom,
+} from "./main/windowLayoutHelpers.ts";
 
 declare global {
   interface Window {
@@ -299,9 +301,6 @@ let marksDrawnFrom = "";
 /** What #marks-announce has said of his marks so far (R71): never their text. */
 let marksHeard: MarksHeard = NOTHING_HEARD;
 let lastProactiveReplyAt: number | null = null;
-let magneticChat: MagneticChatController | null = null;
-let magneticDragActive = false;
-let magneticDragPointerId: number | null = null;
 
 // ---------- the part of her page that her window shows ----------
 
@@ -311,30 +310,10 @@ let magneticDragPointerId: number | null = null;
  * What used the window's size uses the box, and its size changes stand in for `resize`.
  */
 const windowBox = new WindowBoxTracker(window);
-/** Her window at most this tall is short: the log's message box steps aside for a question. */
-const SHORT_WINDOW_PX = 760;
 
 /** Writes the box to the page: whether her window is short; in crop mode also its place and size. */
 function renderWindowBox(): void {
-  // In both modes, as `@media (max-height: 760px)` did when the viewport was always her window.
-  if (windowBox.size().height <= SHORT_WINDOW_PX) {
-    document.body.dataset["windowShort"] = "true";
-  } else {
-    delete document.body.dataset["windowShort"];
-  }
-  const { style } = windowBoxElement;
-  if (!windowBox.isCrop()) {
-    for (const name of ["left", "top", "width", "height", "--window-height"]) {
-      style.removeProperty(name);
-    }
-    return;
-  }
-  const box = windowBox.box();
-  style.left = `${box.x}px`;
-  style.top = `${box.y}px`;
-  style.width = `${box.width}px`;
-  style.height = `${box.height}px`;
-  style.setProperty("--window-height", `${box.height}px`);
+  renderWindowBoxDom(windowBox, windowBoxElement);
 }
 // First, so that what runs on a size change finds the box already in its new place.
 windowBox.onSizeChange(renderWindowBox);
@@ -346,68 +325,13 @@ function applyStageCrop(state: StageCropState | null): void {
   renderWindowBox();
 }
 
-/** Her stage, in the window box's coordinates (the magnetic chat's). */
-function currentStageRect(): { x: number; y: number; width: number; height: number } {
-  const rect = canvas.getBoundingClientRect();
-  if (rect.width > 0 && rect.height > 0) {
-    const box = windowBox.box();
-    return {
-      x: Math.round(rect.left - box.x),
-      y: Math.round(rect.top - box.y),
-      width: Math.round(rect.width),
-      height: Math.round(rect.height),
-    };
-  }
-  const size = windowBox.size();
-  const winW = Math.max(280, size.width || 760);
-  const winH = Math.max(430, size.height || 820);
-  return { x: Math.max(0, winW - 280), y: Math.max(0, winH - 430), width: 280, height: 430 };
-}
-
-function currentWorkAreas(): { id: string; x: number; y: number; width: number; height: number }[] {
-  const size = windowBox.size();
-  const width = Math.max(320, size.width || 1280);
-  const height = Math.max(430, size.height || 820);
-  return [{ id: "viewport", x: 0, y: 0, width, height }];
-}
-
-function applyMagneticChatToLogPanel(): void {
-  if (!magneticChat) return;
-  const snap = magneticChat.snapshot();
-  logPanel.dataset["magneticMode"] = snap.mode;
-  logPanel.dataset["magneticEdge"] = snap.snappedEdge ?? "";
-  if (snap.previewEdge) {
-    logPanel.dataset["magneticPreviewEdge"] = snap.previewEdge;
-  } else {
-    delete logPanel.dataset["magneticPreviewEdge"];
-  }
-  if (snap.mode === "detached" || snap.dragging) {
-    logPanel.style.left = `${snap.drawerBounds.x}px`;
-    logPanel.style.top = `${snap.drawerBounds.y}px`;
-    logPanel.style.width = `${snap.drawerBounds.width}px`;
-    logPanel.style.right = "auto";
-    logPanel.style.bottom = "auto";
-  } else {
-    logPanel.style.left = "";
-    logPanel.style.top = "";
-    logPanel.style.width = "";
-    logPanel.style.right = "";
-    logPanel.style.bottom = "";
-  }
-}
-
-function initMagneticChat(rawSaved?: unknown): void {
-  const restored = deserializeMagneticChatState(rawSaved ?? null);
-  const drawerW = logPanel.offsetWidth > 0 ? logPanel.offsetWidth : 340;
-  const drawerH = logPanel.offsetHeight > 0 ? logPanel.offsetHeight : 420;
-  magneticChat = new MagneticChatController({
-    stageBounds: currentStageRect(),
-    drawerSize: { width: drawerW, height: drawerH },
-    workAreas: currentWorkAreas(),
-    restored,
-  });
-  applyMagneticChatToLogPanel();
-}
+const magneticChatPanel = createMagneticChatPanelController({
+  bridge,
+  logPanel,
+  canvas,
+  windowBox,
+});
+const initMagneticChat = (rawSaved?: unknown): void => magneticChatPanel.init(rawSaved);
 
 // ---------- window size: small around her, larger only while something is open ----------
 
@@ -1127,274 +1051,51 @@ function closeLog(): void {
 logToggle.addEventListener("click", () => (logOpen ? closeLog() : openLog()));
 element("log-close").addEventListener("click", closeLog);
 
-const logHead = logPanel.querySelector<HTMLElement>(".log-head");
-logHead?.addEventListener("pointerdown", (event) => {
-  if (event.button !== 0 || (event.target as Element | null)?.closest("button")) return;
-  if (!magneticChat) initMagneticChat();
-  magneticDragActive = true;
-  magneticDragPointerId = event.pointerId;
-  magneticChat?.beginDrag(
-    event.clientX,
-    event.clientY,
-    event.timeStamp || performance.now(),
-  );
-  applyMagneticChatToLogPanel();
-});
-window.addEventListener("pointermove", (event) => {
-  if (!magneticDragActive || !magneticChat) return;
-  if (magneticDragPointerId !== null && event.pointerId !== magneticDragPointerId) return;
-  magneticChat.updateDrag(
-    event.clientX,
-    event.clientY,
-    event.timeStamp || performance.now(),
-    currentStageRect(),
-    currentWorkAreas(),
-  );
-  applyMagneticChatToLogPanel();
-});
-const finishMagneticDrag = (event: PointerEvent): void => {
-  if (!magneticDragActive || !magneticChat) return;
-  if (magneticDragPointerId !== null && event.pointerId !== magneticDragPointerId) return;
-  magneticDragActive = false;
-  magneticDragPointerId = null;
-  magneticChat.endDrag(currentStageRect(), currentWorkAreas());
-  applyMagneticChatToLogPanel();
-  bridge.saveMagneticChatState?.(magneticChat.serialize());
-};
-window.addEventListener("pointerup", finishMagneticDrag);
-window.addEventListener("pointercancel", finishMagneticDrag);
-windowBox.onSizeChange(() => {
-  if (!magneticChat) return;
-  magneticChat.onStageMoved(currentStageRect(), currentWorkAreas());
-  applyMagneticChatToLogPanel();
-});
-
 // ---------- typing to her ----------
 
-const sentBefore: string[] = [];
-let recallIndex = -1;
 /** How many messages this window has sent her. The app counts them as they arrive. */
 let typedSent = 0;
 
-function growInput(): void {
-  askInput.style.height = "auto";
-  askInput.style.height = `${Math.min(askInput.scrollHeight, 116)}px`;
-  askForm.dataset["typing"] = String(askInput.value.trim() !== "");
-  updateLayout();
-}
-
-function openAsk(): void {
-  if (!logOpen) {
-    askForm.hidden = false;
-    grip.hidden = true;
-  }
-  growInput();
-  askInput.focus();
-  updateLayout();
-}
-
-function closeAsk(): void {
-  if (logOpen) return; // in the panel the box is always there
-  askForm.hidden = true;
-  grip.hidden = false;
-  updateLayout();
-}
-
-function renderAttachments(): void {
-  attachmentsContainer.hidden = pendingAttachments.length === 0;
-  attachmentsContainer.replaceChildren(
-    ...pendingAttachments.map((att, idx) => {
-      const chip = document.createElement("span");
-      chip.className = "attachment-chip";
-      chip.title = att.path;
-      const label = document.createElement("span");
-      label.textContent = `${att.kind === "image" ? "Img:" : "Doc:"} ${att.name}`;
-      const rm = document.createElement("button");
-      rm.type = "button";
-      rm.className = "attachment-remove";
-      rm.textContent = "×";
-      rm.setAttribute("aria-label", `Remove ${att.name}`);
-      rm.addEventListener("click", () => {
-        pendingAttachments.splice(idx, 1);
-        renderAttachments();
-      });
-      chip.append(label, rm);
-      return chip;
-    }),
-  );
-  updateLayout();
-}
-
-function sendMessage(text: string): void {
-  const message =
-    pendingAttachments.length > 0 ? formatAttachedPrompt(text, pendingAttachments) : text.trim();
-  if (!message) return;
-  pendingAttachments.length = 0;
-  renderAttachments();
-  if (sentBefore[sentBefore.length - 1] !== message) sentBefore.push(message);
-  if (sentBefore.length > 50) sentBefore.shift();
-  recallIndex = -1;
-  askInput.value = "";
-  growInput();
-  setHeard(null);
-  typedSent += 1;
-  saidWaiting.here.push({ text: message, at: Date.now(), typed: typedSent });
-  if (lastProactiveReplyAt !== null) {
-    const delayMs = Math.max(0, Date.now() - lastProactiveReplyAt);
-    if (delayMs <= 60_000) {
-      bridge.reportProactiveReaction?.("reply", { delayMs });
-    }
+const inputDropCtrl = createInputAndDropController({
+  bridge,
+  askForm,
+  askInput,
+  grip,
+  attachmentsContainer,
+  chips,
+  caution,
+  pendingAttachments,
+  saidWaiting,
+  userAttention,
+  isLogOpen: () => logOpen,
+  isBusy: () => busy,
+  hasPendingPermission: () => permissionQueue.length > 0,
+  getSenses: () => senses,
+  getLastProactiveReplyAt: () => lastProactiveReplyAt,
+  clearLastProactiveReplyAt: () => {
     lastProactiveReplyAt = null;
-  }
-  permissionCtrl.clearApprovalBudgetPaused();
-  bridge.send(message);
-}
-
-askForm.addEventListener("submit", (event) => {
-  event.preventDefault();
-  sendMessage(askInput.value);
+  },
+  setLastTypedAt: (ms) => {
+    lastTypedAt = ms;
+  },
+  nextTypedSent: () => {
+    typedSent += 1;
+    return typedSent;
+  },
+  clearApprovalBudgetPaused: () => permissionCtrl.clearApprovalBudgetPaused(),
+  setHeard,
+  setReply,
+  showBalloon,
+  hideBalloon,
+  openLog,
+  closeLog,
+  answerPermission: (decision, via) => answerPermission(decision, via),
+  updateLayout,
 });
-
-askInput.addEventListener("input", () => {
-  lastTypedAt = performance.now();
-  recallIndex = -1;
-  growInput();
-  userAttention.typed();
-});
-askInput.addEventListener("blur", () => userAttention.typingEnded());
-
-askInput.addEventListener("keydown", (event) => {
-  if (event.key !== "Enter" && event.key !== "Escape") lastTypedAt = performance.now();
-  // Enter sends; Shift+Enter makes a new line. Composing text (Japanese, Chinese) is left alone.
-  if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
-    event.preventDefault();
-    sendMessage(askInput.value);
-    return;
-  }
-  // Up and Down walk back and forth through what was sent before, while the box holds
-  // nothing of its own or something recalled.
-  const recalling = recallIndex !== -1 && askInput.value === sentBefore[recallIndex];
-  if (event.key === "ArrowUp" && (askInput.value === "" || recalling) && sentBefore.length > 0) {
-    event.preventDefault();
-    recallIndex = recallIndex === -1 ? sentBefore.length - 1 : Math.max(0, recallIndex - 1);
-    askInput.value = sentBefore[recallIndex] ?? "";
-    growInput();
-  } else if (event.key === "ArrowDown" && recalling) {
-    event.preventDefault();
-    recallIndex += 1;
-    if (recallIndex >= sentBefore.length) recallIndex = -1;
-    askInput.value = recallIndex === -1 ? "" : (sentBefore[recallIndex] ?? "");
-    growInput();
-  }
-});
-
-/** A suggestion that is sent as it stands, or (ending in a space) put in the box to be finished. */
-function renderChips(): void {
-  const offered = [
-    "How's the ship?",
-    "What's on my screen?",
-    "Summarize my clipboard",
-    "Check my schedule today",
-    "Remind me in 20 minutes to ",
-  ];
-  const machine = senses?.machines[0];
-  if (machine) offered.push(`How is ${machine} doing?`);
-  chips.replaceChildren(
-    ...offered.map((text) => {
-      const chip = document.createElement("button");
-      chip.type = "button";
-      chip.className = "chip";
-      chip.textContent = text.endsWith(" ") ? `${text.trim()}…` : text;
-      chip.addEventListener("click", () => {
-        if (text.endsWith(" ")) {
-          askInput.value = text;
-          growInput();
-          askInput.focus();
-          askInput.setSelectionRange(text.length, text.length);
-        } else {
-          sendMessage(text);
-        }
-      });
-      return chip;
-    }),
-  );
-}
-
-// A file dropped on her window puts its path in the message box, ready to be asked about.
-function carriesFiles(event: DragEvent): boolean {
-  return event.dataTransfer?.types.includes("Files") ?? false;
-}
-window.addEventListener("dragover", (event) => {
-  if (!carriesFiles(event)) return;
-  event.preventDefault();
-  document.body.dataset["dropping"] = "true";
-});
-window.addEventListener("dragleave", (event) => {
-  if (event.relatedTarget === null) delete document.body.dataset["dropping"];
-});
-window.addEventListener("drop", (event) => {
-  delete document.body.dataset["dropping"];
-  if (!carriesFiles(event)) return;
-  event.preventDefault();
-  const paths = [...(event.dataTransfer?.files ?? [])]
-    .map((file) => bridge.pathForFile(file))
-    .filter((path) => path !== "")
-    .slice(0, 8);
-  if (paths.length === 0) return;
-  void bridge.handleDroppedFiles(paths).then((res) => {
-    for (const att of res.attachments) {
-      if (!pendingAttachments.some((existing) => existing.path === att.path) && pendingAttachments.length < 6) {
-        pendingAttachments.push(att);
-      }
-    }
-    renderAttachments();
-    if (res.attachments.length > 0) {
-      openAsk();
-      askInput.focus();
-    }
-    const notices: string[] = [];
-    if (res.avatarsLoaded.length > 0) {
-      notices.push(`Loaded avatar: ${res.avatarsLoaded.join(", ")}.`);
-    }
-    if (res.calendarAdded.length > 0) {
-      notices.push(`Added calendar to agenda: ${res.calendarAdded.join(", ")}.`);
-    }
-    if (res.notes.length > 0) {
-      notices.push(...res.notes);
-    }
-    if (notices.length > 0) {
-      if (busy || permissionQueue.length > 0) {
-        caution.textContent = notices.join(" ");
-        caution.hidden = false;
-        showBalloon();
-      } else {
-        setReply(notices.join("\n\n"));
-      }
-    }
-  });
-});
-
-window.addEventListener("keydown", (event) => {
-  if (event.key.toLowerCase() === "l" && event.ctrlKey && !event.shiftKey && !event.altKey) {
-    event.preventDefault();
-    if (logOpen) closeLog();
-    else openLog();
-    return;
-  }
-  if (event.key !== "Escape") return;
-  // While text is being composed (Japanese, Chinese), Escape belongs to the composing: it
-  // closes the list of candidates, and must not also turn down a question.
-  if (event.isComposing || event.keyCode === 229) return;
-  // One press, one step back. A key held down must not go on to turn down the next
-  // question, or stop the reply that follows the one it was pressed for.
-  if (event.repeat) return;
-  // Escape always means "no" or "less": the question, then her reply, then whatever is open.
-  if (permissionQueue.length > 0) answerPermission("deny", "escape");
-  else if (busy) bridge.interrupt();
-  else if (logOpen) closeLog();
-  else if (!askForm.hidden) closeAsk();
-  else hideBalloon();
-});
+const growInput = (): void => inputDropCtrl.growInput();
+const openAsk = (): void => inputDropCtrl.openAsk();
+const closeAsk = (): void => inputDropCtrl.closeAsk();
+const renderChips = (): void => inputDropCtrl.renderChips();
 
 // ---------- what she is sensing ----------
 
@@ -1783,138 +1484,26 @@ const voice = new VoiceIO({
   isHotplugBlocked: () => ({ handsOff: senses?.handsOff === true }),
 });
 
-const MIC_LABELS: Record<VoiceState, string> = {
-  off: "Talk to her by voice",
-  starting: "Getting voice ready (the first time downloads it)",
-  listening: "Listening. Click to stop",
-  hearing: "Hearing you",
-  transcribing: "Working out what you said",
-};
-
-function setVoiceState(state: VoiceState, forHer = false): void {
-  voiceState = state;
-  micButton.dataset["state"] = state;
-  micButton.title = MIC_LABELS[state];
-  micButton.setAttribute("aria-label", MIC_LABELS[state]);
-  micButton.setAttribute("aria-pressed", String(state !== "off"));
-  // She leans in while someone is speaking to her, and looks at him when it is for her.
-  stage?.setListening(state === "hearing");
-  userAttention.voiceState(state, forHer);
-  updateStatusPill();
-}
-
-/** Switches the microphone to the state asked for, if it is not already there. */
-async function setVoice(on: boolean): Promise<void> {
-  if (on !== (voiceState !== "off")) await toggleVoice();
-}
-
-async function toggleVoice(): Promise<void> {
-  if (voiceState !== "off") {
-    voice.stopMic();
-    voice.stopPlayback();
-    bridge.setListening(false);
-    setVoiceState("off");
-    return;
-  }
-  try {
-    setVoiceState("starting");
-    await voice.startMic();
-    bridge.setListening(true);
-  } catch (error) {
-    setVoiceState("off");
-    const reason = error instanceof Error ? error.message : String(error);
-    setReply(`The microphone could not be opened: ${reason}`, true);
-  }
-}
-
-micButton.addEventListener("click", () => void toggleVoice());
-
-function onVoiceEvent(event: VoiceEvent): void {
-  switch (event.type) {
-    case "state":
-      // The app may switch voice off by itself, for example when it fails to start.
-      if (event.state === "off" && voice.micOn) voice.stopMic();
-      setVoiceState(event.state, event.forHer === true);
-      break;
-    case "addressed":
-      userAttention.addressed();
-      break;
-    case "hold-nod":
-      stage?.play("nod");
-      break;
-    case "heard": {
-      setHeard(event.from === undefined ? event.text : `${event.from}: ${event.text}`, event.raw);
-      // Her name alone gets no reply, so it waits for none.
-      if (event.noReply === true) {
-        stage?.triggerEventReaction("wake-word");
-      } else {
-        const queue = event.from === undefined ? saidWaiting.here : saidWaiting.away;
-        queue.push({
-          text: event.text,
-          at: Date.now(),
-          ...(event.from === undefined ? {} : { from: event.from }),
-          ...(event.raw === undefined ? {} : { raw: event.raw }),
-        });
-        if (queue.length > 24) queue.shift();
-      }
-      stage?.play("perk"); // she was spoken to: a small bounce of attention
-      break;
-    }
-    case "audio": {
-      const whisperTurn =
-        typeof event.gainScale === "number" &&
-        Number.isFinite(event.gainScale) &&
-        event.gainScale > 0 &&
-        event.gainScale <= 0.65;
-      stage?.setWhisperPeek?.(whisperTurn);
-      const scheduled = voice.play(event.samples, event.sampleRate, {
-        ...(event.gainScale !== undefined ? { gainScale: event.gainScale } : {}),
-        ...(event.chunkId !== undefined ? { chunkId: event.chunkId } : {}),
-        ...(event.text ? { text: event.text } : {}),
-        ...(event.streaming ? { streaming: true } : {}),
-      });
-      if (event.samples.length > 0 && typeof stage?.feedNeuralAudioChunk === "function") {
-        void stage.feedNeuralAudioChunk(event.samples, event.sampleRate);
-      }
-      if (event.samples.length > 0 && typeof stage?.feedNeuralSpeechProsody === "function") {
-        let sumSq = 0;
-        const stride = Math.max(1, Math.floor(event.samples.length / 256));
-        let count = 0;
-        for (let i = 0; i < event.samples.length; i += stride) {
-          const s = event.samples[i] ?? 0;
-          sumSq += s * s;
-          count += 1;
-        }
-        const level = count > 0 ? Math.min(1, Math.sqrt(sumSq / count) * 4.2) : 0.4;
-        void stage.feedNeuralSpeechProsody({ speakingLevel: Math.max(0.15, level) });
-      }
-      if (scheduled && ((event.visemes && event.visemes.length > 0) || (event.cues && event.cues.length > 0))) {
-        if (typeof stage?.enqueueVisemeChunk === "function") {
-          stage.enqueueVisemeChunk({
-            startAtSec: scheduled.startAtSec,
-            durationSec: scheduled.durationSec,
-            frames: event.visemes ?? [],
-            cues: event.cues ?? [],
-          });
-        } else if (event.visemes && event.visemes.length > 0) {
-          stage?.setVisemes?.(event.visemes, scheduled.startAtWallMs, event.cues);
-        }
-      }
-      break;
-    }
-    case "stop":
-      voice.stopPlayback();
-      stage?.clearVisemes?.();
-      stage?.setWhisperPeek?.(false);
-      break;
-    case "unspoken":
-      markNotReadAloud(event.reply);
-      break;
-    case "error":
-      setReply(event.message, true);
-      break;
-  }
-}
+const voiceUi = createVoiceUiController({
+  setListening: (on) => bridge.setListening(on),
+  micButton,
+  voice,
+  userAttention,
+  saidWaiting,
+  getStage: () => stage,
+  getVoiceState: () => voiceState,
+  setVoiceStateVar: (state) => {
+    voiceState = state;
+  },
+  updateStatusPill,
+  setHeard,
+  setReply,
+  markNotReadAloud,
+});
+const setVoiceState = voiceUi.setVoiceState;
+const setVoice = (on: boolean): Promise<void> => voiceUi.setVoice(on);
+const toggleVoice = (): Promise<void> => voiceUi.toggleVoice();
+const onVoiceEvent = voiceUi.onVoiceEvent;
 
 const stageInteractions = wireStageInteractions({
   bridge,
@@ -2038,7 +1627,7 @@ async function applyState(state: AppState): Promise<void> {
       });
     }
   }
-  if (state.magneticChatState !== undefined && !magneticDragActive) {
+  if (state.magneticChatState !== undefined && !magneticChatPanel.isDragging()) {
     initMagneticChat(state.magneticChatState);
   }
   syncWebcamPresence();

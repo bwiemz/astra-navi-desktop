@@ -1,0 +1,462 @@
+import { formatAttachedPrompt } from "../../../shared/dropPrompt.ts";
+import type {
+  AichanBridge,
+  DroppedAttachment,
+  Senses,
+  VoiceEvent,
+  VoiceState,
+} from "../../../shared/ipc.ts";
+import type { SaidWaiting } from "../conversation.ts";
+import type { Stage } from "../stage.ts";
+import type { UserAttention } from "../userAttention.ts";
+import type { VoiceIO } from "../voice.ts";
+
+export interface InputAndDropController {
+  growInput(): void;
+  openAsk(): void;
+  closeAsk(): void;
+  renderAttachments(): void;
+  sendMessage(text: string): void;
+  renderChips(): void;
+}
+
+export function createInputAndDropController(ctx: {
+  bridge: AichanBridge;
+  askForm: HTMLFormElement;
+  askInput: HTMLTextAreaElement;
+  grip: HTMLElement;
+  attachmentsContainer: HTMLElement;
+  chips: HTMLElement;
+  caution: HTMLElement;
+  pendingAttachments: DroppedAttachment[];
+  saidWaiting: SaidWaiting;
+  userAttention: UserAttention;
+  isLogOpen: () => boolean;
+  isBusy: () => boolean;
+  hasPendingPermission: () => boolean;
+  getSenses: () => Senses | null;
+  getLastProactiveReplyAt: () => number | null;
+  clearLastProactiveReplyAt: () => void;
+  setLastTypedAt: (ms: number) => void;
+  nextTypedSent: () => number;
+  clearApprovalBudgetPaused: () => void;
+  setHeard: (text: string | null, raw?: string) => void;
+  setReply: (text: string, isError?: boolean) => void;
+  showBalloon: () => void;
+  hideBalloon: () => void;
+  openLog: () => void;
+  closeLog: () => void;
+  answerPermission: (decision: "deny", via: "escape") => void;
+  updateLayout: () => void;
+}): InputAndDropController {
+  const {
+    bridge,
+    askForm,
+    askInput,
+    grip,
+    attachmentsContainer,
+    chips,
+    caution,
+    pendingAttachments,
+    saidWaiting,
+    userAttention,
+  } = ctx;
+  const sentBefore: string[] = [];
+  let recallIndex = -1;
+
+  function growInput(): void {
+    askInput.style.height = "auto";
+    askInput.style.height = `${Math.min(askInput.scrollHeight, 116)}px`;
+    askForm.dataset["typing"] = String(askInput.value.trim() !== "");
+    ctx.updateLayout();
+  }
+
+  function openAsk(): void {
+    if (!ctx.isLogOpen()) {
+      askForm.hidden = false;
+      grip.hidden = true;
+    }
+    growInput();
+    askInput.focus();
+    ctx.updateLayout();
+  }
+
+  function closeAsk(): void {
+    if (ctx.isLogOpen()) return; // in the panel the box is always there
+    askForm.hidden = true;
+    grip.hidden = false;
+    ctx.updateLayout();
+  }
+
+  function renderAttachments(): void {
+    attachmentsContainer.hidden = pendingAttachments.length === 0;
+    attachmentsContainer.replaceChildren(
+      ...pendingAttachments.map((att, idx) => {
+        const chip = document.createElement("span");
+        chip.className = "attachment-chip";
+        chip.title = att.path;
+        const label = document.createElement("span");
+        label.textContent = `${att.kind === "image" ? "Img:" : "Doc:"} ${att.name}`;
+        const rm = document.createElement("button");
+        rm.type = "button";
+        rm.className = "attachment-remove";
+        rm.textContent = "×";
+        rm.setAttribute("aria-label", `Remove ${att.name}`);
+        rm.addEventListener("click", () => {
+          pendingAttachments.splice(idx, 1);
+          renderAttachments();
+        });
+        chip.append(label, rm);
+        return chip;
+      }),
+    );
+    ctx.updateLayout();
+  }
+
+  function sendMessage(text: string): void {
+    const message =
+      pendingAttachments.length > 0 ? formatAttachedPrompt(text, pendingAttachments) : text.trim();
+    if (!message) return;
+    pendingAttachments.length = 0;
+    renderAttachments();
+    if (sentBefore[sentBefore.length - 1] !== message) sentBefore.push(message);
+    if (sentBefore.length > 50) sentBefore.shift();
+    recallIndex = -1;
+    askInput.value = "";
+    growInput();
+    ctx.setHeard(null);
+    const typedSeq = ctx.nextTypedSent();
+    saidWaiting.here.push({ text: message, at: Date.now(), typed: typedSeq });
+    const lastProactive = ctx.getLastProactiveReplyAt();
+    if (lastProactive !== null) {
+      const delayMs = Math.max(0, Date.now() - lastProactive);
+      if (delayMs <= 60_000) {
+        bridge.reportProactiveReaction?.("reply", { delayMs });
+      }
+      ctx.clearLastProactiveReplyAt();
+    }
+    ctx.clearApprovalBudgetPaused();
+    bridge.send(message);
+  }
+
+  askForm.addEventListener("submit", (event) => {
+    event.preventDefault();
+    sendMessage(askInput.value);
+  });
+
+  askInput.addEventListener("input", () => {
+    ctx.setLastTypedAt(performance.now());
+    recallIndex = -1;
+    growInput();
+    userAttention.typed();
+  });
+  askInput.addEventListener("blur", () => userAttention.typingEnded());
+
+  askInput.addEventListener("keydown", (event) => {
+    if (event.key !== "Enter" && event.key !== "Escape") ctx.setLastTypedAt(performance.now());
+    // Enter sends; Shift+Enter makes a new line. Composing text (Japanese, Chinese) is left alone.
+    if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+      event.preventDefault();
+      sendMessage(askInput.value);
+      return;
+    }
+    // Up and Down walk back and forth through what was sent before, while the box holds
+    // nothing of its own or something recalled.
+    const recalling = recallIndex !== -1 && askInput.value === sentBefore[recallIndex];
+    if (event.key === "ArrowUp" && (askInput.value === "" || recalling) && sentBefore.length > 0) {
+      event.preventDefault();
+      recallIndex = recallIndex === -1 ? sentBefore.length - 1 : Math.max(0, recallIndex - 1);
+      askInput.value = sentBefore[recallIndex] ?? "";
+      growInput();
+    } else if (event.key === "ArrowDown" && recalling) {
+      event.preventDefault();
+      recallIndex += 1;
+      if (recallIndex >= sentBefore.length) recallIndex = -1;
+      askInput.value = recallIndex === -1 ? "" : (sentBefore[recallIndex] ?? "");
+      growInput();
+    }
+  });
+
+  /** A suggestion that is sent as it stands, or (ending in a space) put in the box to be finished. */
+  function renderChips(): void {
+    const offered = [
+      "How's the ship?",
+      "What's on my screen?",
+      "Summarize my clipboard",
+      "Check my schedule today",
+      "Remind me in 20 minutes to ",
+    ];
+    const machine = ctx.getSenses()?.machines[0];
+    if (machine) offered.push(`How is ${machine} doing?`);
+    chips.replaceChildren(
+      ...offered.map((text) => {
+        const chip = document.createElement("button");
+        chip.type = "button";
+        chip.className = "chip";
+        chip.textContent = text.endsWith(" ") ? `${text.trim()}…` : text;
+        chip.addEventListener("click", () => {
+          if (text.endsWith(" ")) {
+            askInput.value = text;
+            growInput();
+            askInput.focus();
+            askInput.setSelectionRange(text.length, text.length);
+          } else {
+            sendMessage(text);
+          }
+        });
+        return chip;
+      }),
+    );
+  }
+
+  // A file dropped on her window puts its path in the message box, ready to be asked about.
+  function carriesFiles(event: DragEvent): boolean {
+    return event.dataTransfer?.types.includes("Files") ?? false;
+  }
+  window.addEventListener("dragover", (event) => {
+    if (!carriesFiles(event)) return;
+    event.preventDefault();
+    document.body.dataset["dropping"] = "true";
+  });
+  window.addEventListener("dragleave", (event) => {
+    if (event.relatedTarget === null) delete document.body.dataset["dropping"];
+  });
+  window.addEventListener("drop", (event) => {
+    delete document.body.dataset["dropping"];
+    if (!carriesFiles(event)) return;
+    event.preventDefault();
+    const paths = [...(event.dataTransfer?.files ?? [])]
+      .map((file) => bridge.pathForFile(file))
+      .filter((path) => path !== "")
+      .slice(0, 8);
+    if (paths.length === 0) return;
+    void bridge.handleDroppedFiles(paths).then((res) => {
+      for (const att of res.attachments) {
+        if (
+          !pendingAttachments.some((existing) => existing.path === att.path) &&
+          pendingAttachments.length < 6
+        ) {
+          pendingAttachments.push(att);
+        }
+      }
+      renderAttachments();
+      if (res.attachments.length > 0) {
+        openAsk();
+        askInput.focus();
+      }
+      const notices: string[] = [];
+      if (res.avatarsLoaded.length > 0) {
+        notices.push(`Loaded avatar: ${res.avatarsLoaded.join(", ")}.`);
+      }
+      if (res.calendarAdded.length > 0) {
+        notices.push(`Added calendar to agenda: ${res.calendarAdded.join(", ")}.`);
+      }
+      if (res.notes.length > 0) {
+        notices.push(...res.notes);
+      }
+      if (notices.length > 0) {
+        if (ctx.isBusy() || ctx.hasPendingPermission()) {
+          caution.textContent = notices.join(" ");
+          caution.hidden = false;
+          ctx.showBalloon();
+        } else {
+          ctx.setReply(notices.join("\n\n"));
+        }
+      }
+    });
+  });
+
+  window.addEventListener("keydown", (event) => {
+    if (event.key.toLowerCase() === "l" && event.ctrlKey && !event.shiftKey && !event.altKey) {
+      event.preventDefault();
+      if (ctx.isLogOpen()) ctx.closeLog();
+      else ctx.openLog();
+      return;
+    }
+    if (event.key !== "Escape") return;
+    // While text is being composed (Japanese, Chinese), Escape belongs to the composing: it
+    // closes the list of candidates, and must not also turn down a question.
+    if (event.isComposing || event.keyCode === 229) return;
+    // One press, one step back. A key held down must not go on to turn down the next
+    // question, or stop the reply that follows the one it was pressed for.
+    if (event.repeat) return;
+    // Escape always means "no" or "less": the question, then her reply, then whatever is open.
+    if (ctx.hasPendingPermission()) ctx.answerPermission("deny", "escape");
+    else if (ctx.isBusy()) bridge.interrupt();
+    else if (ctx.isLogOpen()) ctx.closeLog();
+    else if (!askForm.hidden) closeAsk();
+    else ctx.hideBalloon();
+  });
+
+  return {
+    growInput,
+    openAsk,
+    closeAsk,
+    renderAttachments,
+    sendMessage,
+    renderChips,
+  };
+}
+
+const MIC_LABELS: Record<VoiceState, string> = {
+  off: "Talk to her by voice",
+  starting: "Getting voice ready (the first time downloads it)",
+  listening: "Listening. Click to stop",
+  hearing: "Hearing you",
+  transcribing: "Working out what you said",
+};
+
+export interface VoiceUiController {
+  setVoiceState(state: VoiceState, forHer?: boolean): void;
+  setVoice(on: boolean): Promise<void>;
+  toggleVoice(): Promise<void>;
+  onVoiceEvent(event: VoiceEvent): void;
+}
+
+export function createVoiceUiController(ctx: {
+  setListening: (on: boolean) => void;
+  micButton: HTMLButtonElement;
+  voice: VoiceIO;
+  userAttention: UserAttention;
+  saidWaiting: SaidWaiting;
+  getStage: () => Stage | null;
+  getVoiceState: () => VoiceState;
+  setVoiceStateVar: (state: VoiceState) => void;
+  updateStatusPill: () => void;
+  setHeard: (text: string | null, raw?: string) => void;
+  setReply: (text: string, isError?: boolean) => void;
+  markNotReadAloud: (replyId: string) => void;
+}): VoiceUiController {
+  const { setListening, micButton, voice, userAttention, saidWaiting } = ctx;
+
+  function setVoiceState(state: VoiceState, forHer = false): void {
+    ctx.setVoiceStateVar(state);
+    micButton.dataset["state"] = state;
+    micButton.title = MIC_LABELS[state];
+    micButton.setAttribute("aria-label", MIC_LABELS[state]);
+    micButton.setAttribute("aria-pressed", String(state !== "off"));
+    // She leans in while someone is speaking to her, and looks at him when it is for her.
+    ctx.getStage()?.setListening(state === "hearing");
+    userAttention.voiceState(state, forHer);
+    ctx.updateStatusPill();
+  }
+
+  /** Switches the microphone to the state asked for, if it is not already there. */
+  async function setVoice(on: boolean): Promise<void> {
+    if (on !== (ctx.getVoiceState() !== "off")) await toggleVoice();
+  }
+
+  async function toggleVoice(): Promise<void> {
+    if (ctx.getVoiceState() !== "off") {
+      voice.stopMic();
+      voice.stopPlayback();
+      setListening(false);
+      setVoiceState("off");
+      return;
+    }
+    try {
+      setVoiceState("starting");
+      await voice.startMic();
+      setListening(true);
+    } catch (error) {
+      setVoiceState("off");
+      const reason = error instanceof Error ? error.message : String(error);
+      ctx.setReply(`The microphone could not be opened: ${reason}`, true);
+    }
+  }
+
+  micButton.addEventListener("click", () => void toggleVoice());
+
+  function onVoiceEvent(event: VoiceEvent): void {
+    const stage = ctx.getStage();
+    switch (event.type) {
+      case "state":
+        // The app may switch voice off by itself, for example when it fails to start.
+        if (event.state === "off" && voice.micOn) voice.stopMic();
+        setVoiceState(event.state, event.forHer === true);
+        break;
+      case "addressed":
+        userAttention.addressed();
+        break;
+      case "hold-nod":
+        stage?.play("nod");
+        break;
+      case "heard": {
+        ctx.setHeard(event.from === undefined ? event.text : `${event.from}: ${event.text}`, event.raw);
+        // Her name alone gets no reply, so it waits for none.
+        if (event.noReply === true) {
+          stage?.triggerEventReaction("wake-word");
+        } else {
+          const queue = event.from === undefined ? saidWaiting.here : saidWaiting.away;
+          queue.push({
+            text: event.text,
+            at: Date.now(),
+            ...(event.from === undefined ? {} : { from: event.from }),
+            ...(event.raw === undefined ? {} : { raw: event.raw }),
+          });
+          if (queue.length > 24) queue.shift();
+        }
+        stage?.play("perk"); // she was spoken to: a small bounce of attention
+        break;
+      }
+      case "audio": {
+        const whisperTurn =
+          typeof event.gainScale === "number" &&
+          Number.isFinite(event.gainScale) &&
+          event.gainScale > 0 &&
+          event.gainScale <= 0.65;
+        stage?.setWhisperPeek?.(whisperTurn);
+        const scheduled = voice.play(event.samples, event.sampleRate, {
+          ...(event.gainScale !== undefined ? { gainScale: event.gainScale } : {}),
+          ...(event.chunkId !== undefined ? { chunkId: event.chunkId } : {}),
+          ...(event.text ? { text: event.text } : {}),
+          ...(event.streaming ? { streaming: true } : {}),
+        });
+        if (event.samples.length > 0 && typeof stage?.feedNeuralAudioChunk === "function") {
+          void stage.feedNeuralAudioChunk(event.samples, event.sampleRate);
+        }
+        if (event.samples.length > 0 && typeof stage?.feedNeuralSpeechProsody === "function") {
+          let sumSq = 0;
+          const stride = Math.max(1, Math.floor(event.samples.length / 256));
+          let count = 0;
+          for (let i = 0; i < event.samples.length; i += stride) {
+            const s = event.samples[i] ?? 0;
+            sumSq += s * s;
+            count += 1;
+          }
+          const level = count > 0 ? Math.min(1, Math.sqrt(sumSq / count) * 4.2) : 0.4;
+          void stage.feedNeuralSpeechProsody({ speakingLevel: Math.max(0.15, level) });
+        }
+        if (
+          scheduled &&
+          ((event.visemes && event.visemes.length > 0) || (event.cues && event.cues.length > 0))
+        ) {
+          if (typeof stage?.enqueueVisemeChunk === "function") {
+            stage.enqueueVisemeChunk({
+              startAtSec: scheduled.startAtSec,
+              durationSec: scheduled.durationSec,
+              frames: event.visemes ?? [],
+              cues: event.cues ?? [],
+            });
+          } else if (event.visemes && event.visemes.length > 0) {
+            stage?.setVisemes?.(event.visemes, scheduled.startAtWallMs, event.cues);
+          }
+        }
+        break;
+      }
+      case "stop":
+        voice.stopPlayback();
+        stage?.clearVisemes?.();
+        stage?.setWhisperPeek?.(false);
+        break;
+      case "unspoken":
+        ctx.markNotReadAloud(event.reply);
+        break;
+      case "error":
+        ctx.setReply(event.message, true);
+        break;
+    }
+  }
+
+  return { setVoiceState, setVoice, toggleVoice, onVoiceEvent };
+}

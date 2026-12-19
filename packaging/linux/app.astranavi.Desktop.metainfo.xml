@@ -48,6 +48,11 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="1.0.0-beta.5" date="2026-12-18" type="development">
+      <description>
+        <p>Public beta 5 shipping the complete Roadmap v7 (v7.0-v7.5: sub-350ms TTC &amp; immutable KV, live smart-turn-v3 ONNX &amp; 200+ deferred tools, 6-class provenance &amp; encrypted SQLite HippoRAG-2/MemR3, WASI-0.3 Memp skills &amp; opt-in visual episodic memory, 4K 2-pass native-DPI grounding + native Rust Linux AT-SPI2/EIS + bwrap/CoW build_fix &amp; WASI-0.3 CodeAct, Game-Mode zero-cost delta-vision &amp; VPI quarantine, CPU ONNX span verifier &amp; anti-sycophancy, DR-OPE bandit proactivity, prosody VRM + thin 2D Android XR Glimmer HUD, and 60-120 Hz native Rust reflex engine), the Pre-v8 Integration &amp; Reliability Sprint (fresh desktop geometry, ordinary+strict pre-emission streaming truth gate, production vision capture loop, transactional bi-temporal chronology, post-TTS first-audible latency, WebGPU WGSL compatibility, and 120-cycle companion soak), the v3.0.0 Astra Navi chibi avatar with anime rim shader, and Pre-v8 Entry Gates G8.0/G8.2/G8.3.</p>
+      </description>
+    </release>
     <release version="1.0.0-beta.4" date="2026-12-18" type="development">
       <description>
         <p>Public beta 4 shipping the complete Roadmap v6 (v6.0-v6.4: 32/32 mounted desktop controls, zero-approval-fatigue IFC UX &amp; Chrome 150+ WebMCP, real pure-Node Matter 1.4 smart-home control, offline CI Quint + Verus + Z3 formal verification, live RTX PRO 4500 Dreaming 3.0 DurableUn, 4-partition Household vaults, 4-device continuity lease ledger, Bi-Temporal Project Knowledge Graph + RepoGraph AST + fading-scaffolding co-pilot, Cross-Machine AAIF A2A Personal Fleet orchestrator, and §39 N=3 RTX PRO 4500 exit-gate proof) alongside Pre-v7 Entry Gates G7.2-G7.4 (monolith LOC headroom restoration, 14-family agent-blind attack harness v2, and scrubbed local telemetry &amp; clean-host verification).</p>
