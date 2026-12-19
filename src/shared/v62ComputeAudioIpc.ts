@@ -3,6 +3,10 @@ import type {
   AudioRuntimeTierId,
   AudioRuntimeTierSnapshot,
 } from "../core/audioRuntimeTiers.ts";
+import type {
+  ExecutionEngineProfileId,
+  ExecutionEngineStatusView as ExecutionEngineStatusCoreView,
+} from "../core/executionEngineProfile.ts";
 import type { GpuQuantProfile } from "../core/gpuQuantSupport.ts";
 import type {
   NpuSentinelBackendId,
@@ -97,4 +101,42 @@ export interface ComputeAudioBridge {
   setQuantPreference(req: ComputeQuantPreferenceRequest): Promise<ComputeAudioActionResult>;
   setByoLicenseConsent(req: ComputeAudioConsentRequest): Promise<ComputeAudioActionResult>;
   selectAudioTier(req: ComputeAudioSelectTierRequest): Promise<ComputeAudioActionResult>;
+  /** Phase v8.2 Track 1: Settings Compute → Execution Engine. */
+  executionEngine?: ExecutionEngineBridge;
+}
+
+// ─── Phase v8.2 Track 1: Compute → Execution Engine ──────────────────────────
+
+export type ExecutionEngineStatusView = ExecutionEngineStatusCoreView;
+export type ExecutionEngineProfileIdView = ExecutionEngineProfileId;
+
+export interface ExecutionEngineSecondThoughtRequest {
+  readonly enabled?: boolean;
+  readonly selfTest?: boolean;
+}
+
+export interface ExecutionEngineSelfTestView {
+  readonly hitCommitted: boolean;
+  readonly mismatchAborted: boolean;
+  readonly blockedSideEffects: number;
+  readonly readOnlyToolCalls: number;
+  readonly committedSideEffects: 0;
+}
+
+export interface ExecutionEngineActionResult {
+  readonly ok: boolean;
+  readonly code?: string;
+  readonly error?: string;
+  readonly fallbackOccurred?: boolean;
+  readonly removed?: boolean;
+  readonly selfTest?: ExecutionEngineSelfTestView | null;
+  readonly status: ExecutionEngineStatusView;
+}
+
+export interface ExecutionEngineBridge {
+  status(): Promise<ExecutionEngineStatusView>;
+  probe(): Promise<ExecutionEngineActionResult>;
+  select(profile: ExecutionEngineProfileIdView): Promise<ExecutionEngineActionResult>;
+  setSecondThought(req: ExecutionEngineSecondThoughtRequest): Promise<ExecutionEngineActionResult>;
+  clearRwkvSnapshots(): Promise<ExecutionEngineActionResult>;
 }

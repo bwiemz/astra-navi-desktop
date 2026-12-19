@@ -1001,3 +1001,183 @@ export function auditOptInReflexModelPins(
     violations,
   };
 }
+
+// ─── Phase v8.2 Track 1: next-gen execution-engine weight pins ──────────────────
+
+export type NextGenEngineFamily = "rwkv7-recurrent" | "block-diffusion";
+export type NextGenEngineAuditStatus = "verified" | "refused";
+
+export interface NextGenEngineWeightPin {
+  readonly id: string;
+  readonly name: string;
+  readonly family: NextGenEngineFamily;
+  readonly paperRef: string;
+  readonly spdxLicense: string;
+  readonly hfRepo: string;
+  readonly hfRevision: string;
+  /** Optional single GGUF artifact pinned by commit URL + SHA-256 + size. */
+  readonly ggufFile?: {
+    readonly url: string;
+    readonly sha256: string;
+    readonly size: number;
+  } | null;
+  /** Whether a mainline zero-Python `llama-server` can execute these weights. */
+  readonly mainlineLlamaServerRuntime: "supported-arch" | "unsupported";
+  /** Always opt-in: next-gen engines never replace the speculative-AR default by pin alone. */
+  readonly optInOnly: true;
+  readonly notes?: string;
+}
+
+/**
+ * Audited pins (HF API `sha` + `license` tags read 2026-12-19). RWKV-7 G1 weights are Apache-2.0
+ * and the RWKV-7 architecture loads in mainline llama.cpp; Fast-dLLM v2 / LLaDA 2.0 weights are
+ * Apache-2.0 but have no mainline `llama-server` block-diffusion decoding path.
+ */
+export const NEXT_GEN_ENGINE_WEIGHT_PINS: readonly NextGenEngineWeightPin[] = Object.freeze([
+  {
+    id: "rwkv7-g1-upstream",
+    name: "RWKV-7 G1 (BlinkDL upstream .pth weights)",
+    family: "rwkv7-recurrent",
+    paperRef: "arXiv:2503.14456",
+    spdxLicense: "Apache-2.0",
+    hfRepo: "BlinkDL/rwkv7-g1",
+    hfRevision: "c7065857e53a6680ae48cfa0646a9143d02fa126",
+    ggufFile: null,
+    mainlineLlamaServerRuntime: "supported-arch",
+    optInOnly: true,
+    notes: "Upstream checkpoints; convert to GGUF or use a pinned GGUF below.",
+  },
+  {
+    id: "rwkv7-g1-0.4b-gguf-q4km",
+    name: "RWKV-7 G1 0.4B GGUF Q4_K_M (mradermacher)",
+    family: "rwkv7-recurrent",
+    paperRef: "arXiv:2503.14456",
+    spdxLicense: "Apache-2.0",
+    hfRepo: "mradermacher/rwkv7-0.4B-g1-GGUF",
+    hfRevision: "774bf8252e2e7e9ed632c60e2eb185842632a496",
+    ggufFile: {
+      url: "https://huggingface.co/mradermacher/rwkv7-0.4B-g1-GGUF/resolve/774bf8252e2e7e9ed632c60e2eb185842632a496/rwkv7-0.4B-g1.Q4_K_M.gguf",
+      sha256: "8e06ad94afe0e1ee249a1e1add605da3a058d11354632b4b74a7b97015d605fb",
+      size: 300_695_456,
+    },
+    mainlineLlamaServerRuntime: "supported-arch",
+    optInOnly: true,
+    notes: "Opt-in BYO GGUF used for the live BENCHMARKS.md §50 recurrent-state proof.",
+  },
+  {
+    id: "fast-dllm-v2-7b",
+    name: "Fast-dLLM v2 7B",
+    family: "block-diffusion",
+    paperRef: "arXiv:2509.26328",
+    spdxLicense: "Apache-2.0",
+    hfRepo: "Efficient-Large-Model/Fast_dLLM_v2_7B",
+    hfRevision: "0661abf5f9f0ee338970d091052a26c8efa51974",
+    ggufFile: null,
+    mainlineLlamaServerRuntime: "unsupported",
+    optInOnly: true,
+    notes: "Safetensors only; no mainline llama-server block-cached diffusion decoding.",
+  },
+  {
+    id: "llada-2.0-mini",
+    name: "LLaDA 2.0 mini 16B-A1.4B",
+    family: "block-diffusion",
+    paperRef: "arXiv:2512.15745",
+    spdxLicense: "Apache-2.0",
+    hfRepo: "inclusionAI/LLaDA2.0-mini",
+    hfRevision: "dad945cac317da394b390f82c7b40691d8a881ed",
+    ggufFile: null,
+    mainlineLlamaServerRuntime: "unsupported",
+    optInOnly: true,
+    notes: "Safetensors only; BYO LAN SGLang remains the only execution path.",
+  },
+]);
+
+export interface NextGenEngineAuditEntry {
+  readonly id: string;
+  readonly family: NextGenEngineFamily;
+  readonly status: NextGenEngineAuditStatus;
+  readonly spdxLicense: string;
+  readonly runnableOnMainlineLlamaServer: boolean;
+  readonly reasons: readonly string[];
+}
+
+export interface NextGenEngineAuditReport extends CatalogPinAuditReport {
+  readonly entries: readonly NextGenEngineAuditEntry[];
+}
+
+/**
+ * Fail-closed SPDX + pin audit for RWKV-7 / Fast-dLLM v2 / LLaDA 2.0 weights: refuses any
+ * unverified (unpinned / missing SHA), AGPL/GPL, non-commercial, or non-permissive license, and
+ * any entry that is not strictly opt-in.
+ */
+export function auditNextGenEngineWeightPins(
+  entries: readonly NextGenEngineWeightPin[] = NEXT_GEN_ENGINE_WEIGHT_PINS,
+): NextGenEngineAuditReport {
+  const violations: CatalogPinViolation[] = [];
+  const audited: NextGenEngineAuditEntry[] = [];
+  let pinnedCount = 0;
+  for (const entry of entries) {
+    const id = entry.id || "<unknown>";
+    const own: CatalogPinViolation[] = [];
+    const license = withoutUnseen(String(entry.spdxLicense ?? "").normalize("NFKC")).trim();
+    const blocked = BLOCKED_LICENSE_RES.find(({ re }) => re.test(license));
+    if (blocked) {
+      own.push({ presetId: id, code: "blocked_license", detail: `Next-gen pin "${id}" uses hard-blocked license "${license}" (${blocked.label}).` });
+    } else if (!ALLOWED_DEFAULT_SET.has(license)) {
+      own.push({ presetId: id, code: "disallowed_license", detail: `Next-gen pin "${id}" license "${license}" is not permissive OSI SPDX.` });
+    }
+    const identity = withoutUnseen(`${entry.id} ${entry.name} ${entry.hfRepo}`.normalize("NFKC"));
+    const withNotes = `${identity} ${withoutUnseen((entry.notes ?? "").normalize("NFKC"))}`;
+    const identityHits = [
+      ...FORBIDDEN_IDENTIFIER_RES.filter(({ re }) => re.test(withNotes)),
+      ...FORBIDDEN_MODEL_IDENTITY_RES.filter(({ re }) => re.test(identity)),
+    ];
+    for (const { label } of identityHits) {
+      own.push({
+        presetId: id,
+        code: "forbidden_identifier",
+        detail: `Next-gen pin "${id}" matches hard-blocked identifier "${label}".`,
+      });
+    }
+    for (const { label, re } of BLOCKED_LICENSE_RES) {
+      if (re.test(withoutUnseen((entry.notes ?? "").normalize("NFKC")))) {
+        own.push({ presetId: id, code: "blocked_license", detail: `Next-gen pin "${id}" notes reference hard-blocked license "${label}".` });
+      }
+    }
+    if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(entry.hfRepo ?? "") || !HEX40_RE.test(entry.hfRevision ?? "") || /^0{40}$/.test(entry.hfRevision ?? "")) {
+      own.push({ presetId: id, code: "missing_or_invalid_revision_sha", detail: `Next-gen pin "${id}" must pin a real HF repo + 40-hex revision.` });
+    }
+    if (entry.ggufFile) {
+      const parsed = extractHfRepoAndRevision(entry.ggufFile.url);
+      if (!parsed) {
+        own.push({ presetId: id, code: "url_not_commit_pinned", detail: `Next-gen pin "${id}" GGUF URL is not commit-pinned.` });
+      } else if (parsed.revision !== entry.hfRevision || parsed.repo !== entry.hfRepo) {
+        own.push({ presetId: id, code: "revision_url_mismatch", detail: `Next-gen pin "${id}" GGUF URL does not match hfRepo@hfRevision.` });
+      }
+      if (!HEX64_RE.test(entry.ggufFile.sha256) || !Number.isInteger(entry.ggufFile.size) || entry.ggufFile.size <= 0) {
+        own.push({ presetId: id, code: "invalid_file_sha256", detail: `Next-gen pin "${id}" GGUF digest/size is invalid.` });
+      }
+    }
+    if (entry.optInOnly !== true) {
+      own.push({ presetId: id, code: "byo_license_not_opt_in", detail: `Next-gen pin "${id}" must be strictly opt-in.` });
+    }
+    const verified = own.length === 0;
+    if (verified) pinnedCount += 1;
+    else violations.push(...own);
+    audited.push({
+      id,
+      family: entry.family,
+      status: verified ? "verified" : "refused",
+      spdxLicense: license,
+      runnableOnMainlineLlamaServer: verified && entry.mainlineLlamaServerRuntime === "supported-arch",
+      reasons: own.map((v) => v.detail),
+    });
+  }
+  return {
+    ok: entries.length > 0 && violations.length === 0,
+    checkedEntries: entries.length,
+    pinnedCount,
+    violations,
+    entries: audited,
+  };
+}

@@ -846,6 +846,10 @@ export const SEALED_FILES: readonly (readonly [string, string])[] = [
     "spatial-object-memory",
     "her opt-in local-only encrypted 3D semantic object-memory SQLite store (zero raw video retention)",
   ],
+  [
+    "rwkv-state-snapshots",
+    "her opt-in encrypted RWKV-7 O(1) recurrent-state snapshots (zero plaintext state bytes on disk)",
+  ],
   ["skill-evolution-ledger", "her local-only Ed25519-signed evolved skill generation ledger"],
   ["skill-evolution-signing-key", "her local-only Ed25519 key for signing evolved skill generations"],
   ["durable-execution", "her durable job queue and workflow execution checkpoints"],
