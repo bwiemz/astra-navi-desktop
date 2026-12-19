@@ -6,9 +6,6 @@ import { describeSource } from "../core/agenda.ts";
 import { checkBootstrapStatus } from "../core/bootstrap.ts";
 import { gameOnCard as cardGameOnCard } from "../core/cardWatch.ts";
 import { SETTINGS_LOCKED_NOTHING_SAVED, type ConfigStore } from "../core/config.ts";
-import type { HearingTimeline } from "./hearingTimeline.ts";
-import { registerTailscaleMeshIpc } from "./tailscaleMeshIpc.ts";
-import { type WindowsAgentPlatformController } from "../core/windowsAgentPlatform/index.ts";
 import {
   createOffTacticalOfficerStatus,
   type TacticalOfficerStatus,
@@ -19,127 +16,65 @@ import {
 } from "../shared/windowsAgentPlatform.ts";
 import {
   detectExistingCiphertextSync,
-  KeyUnavailableError,
   type EncryptedStore,
+  KeyUnavailableError,
   type KeyringSecretBackend,
 } from "../core/encryptedStore.ts";
-import type { LocalEngine } from "../core/engine.ts";
-import type { EpisodicGraph } from "../core/episodic.ts";
-import type { DailyRitualsManager } from "../core/dailyRituals.ts";
-import type { AttentionArbiter } from "../core/attention.ts";
-import type { CloudProfileCardStore } from "../core/cloudProfileCard.ts";
-import type { CommunityPublisherKeyring } from "../core/communityPublisherKeys.ts";
-import type { CrashpadSummary } from "../core/crashSummary.ts";
-import type { SemanticContextPulse } from "../core/contextPulse.ts";
-import type { CostAuditLog } from "../core/costAudit.ts";
-import type { GuidedCoach } from "../core/guidedCoach.ts";
-import type { GameWatch } from "../core/gameWatch.ts";
-import type { ManagedLlamaServerBackend } from "../core/llamaServerBackend.ts";
-import type { ModelRouter } from "../core/modelRouter.ts";
-import type { OpenLoopTracker } from "../core/openLoops.ts";
-import type { LessonsStore } from "../core/lessons.ts";
-import type { PracticeRuns } from "../core/practiceRun.ts";
-import type { ProjectWatchLedger } from "../core/projectWatchLedger.ts";
-import {
-  type CallHushingState,
-  type ExpressiveGpuTtsStatus,
-  type MicDevicePreference,
-  type MicHotplugState,
-  type SmartTurnConfigureRequest,
-  type SmartTurnStatusView,
-} from "../shared/nativeVoiceIpc.ts";
 import { benchmarkFirstLaunchHardware } from "../core/hardwareTuner.ts";
-import { type HelperModelKey, type HelperModelStatus } from "../core/helperModels.ts";
-import type { Initiative } from "../core/initiative.ts";
 import { ProfileQuiesceError } from "../core/dataDirFreeze.ts";
-import { type LanguageCode } from "../core/languages.ts";
-import type { ListenersRuntimeStatus } from "../core/localApiServer.ts";
 import { type LocalSecretBackendProbe } from "../core/secrets.ts";
-import type {
-  ConfirmIncomingResult,
-  PairedDeviceInfo,
-  PairingCodeInfo,
-  PendingOutgoingPairing,
-} from "../core/sync/syncPairing.ts";
-import { type MemoryStore } from "../core/memory.ts";
-import type { DreamingReport, MemoryDreamer } from "../core/memoryDreamer.ts";
-import { type MigrationImportReport, type MigrationSourceKind } from "../core/migrationImport.ts";
-import { type SkillIndexEntry } from "../core/skillMdLoader.ts";
-import { type MemoryConnectorManager } from "../core/memoryConnectors/index.ts";
-import type { McpHub } from "../core/mcpClient.ts";
-import type { MissionBoard } from "../core/missionPlan.ts";
-import type { NoticeWatch } from "../core/notices.ts";
-import type { OnnxSpanVerifierStatus } from "../core/onnxSpanVerifier.ts";
-import type { OfflineState } from "../core/offlineCoordinator.ts";
-import { dataDir, resolveBundledRoot, stationDir } from "../core/paths.ts";
-import { type LlamaVisionSidecar } from "../core/visionSidecar.ts";
+import { dataDir, stationDir } from "../core/paths.ts";
 import {
   exportProfileBackup,
   importProfileBackup,
   inspectProfileBackup,
   ProfileRestoreRollbackError,
 } from "../core/profileBackup.ts";
-import type { Reach } from "../core/reach.ts";
-import type { Recall } from "../core/recall.ts";
-import type { SearchBudget } from "../core/searchBudget.ts";
-import type { SelfCheckResult } from "../core/selfCheck.ts";
 import { excerpt } from "../core/standingOrders.ts";
 import { StationAccount } from "../core/stationAccount.ts";
-import type { CustomBrainModelManager } from "../core/customBrainModel.ts";
-import type { ResourceGovernor } from "../core/resourceGovernor.ts";
-import type { ConfigRedactionSource } from "../core/supportBundle.ts";
-import { CUSTOM_BRAIN_IPC_CHANNELS, CUSTOM_BRAIN_RPC_METHODS, type CustomBrainDownloadProgressView, type CustomBrainRpcMap, type CustomBrainRpcMethod, type HardwareRecommendProfileResponse } from "../shared/customBrainIpc.ts";
-import { forShow, type TraceKeeper } from "../core/trace.ts";
+import {
+  CUSTOM_BRAIN_IPC_CHANNELS,
+  CUSTOM_BRAIN_RPC_METHODS,
+  type CustomBrainDownloadProgressView,
+  type HardwareRecommendProfileResponse,
+} from "../shared/customBrainIpc.ts";
 import { hardwareProfileFile } from "../core/transientDirs.ts";
-import { type UpdateCheckResult } from "../core/updateCheck.ts";
 import { attachNavigationGuards, buildHardenedWebPreferences } from "./windowSecurity.ts";
 import { windowsSystemProgram } from "../core/windowsPrograms.ts";
-import type { ConversationArchive } from "../core/archive.ts";
-import type { BootstrapStatusView, DreamingStatusView, HardwareRecommendationView, ModelDownloadStatusView, ProfileBackupActionResult, ProfileRestoreActionResult, SettingsPatch, SettingsView, SupportBundleResultView, SyncRunResultView, SyncSettingsSummaryView } from "../shared/settings.ts";
+import type {
+  BootstrapStatusView,
+  HardwareRecommendationView,
+  ModelDownloadStatusView,
+  ProfileBackupActionResult,
+  ProfileRestoreActionResult,
+  SettingsPatch,
+  SettingsView,
+  SupportBundleResultView,
+  SyncSettingsSummaryView,
+} from "../shared/settings.ts";
 import type {
   LiveSubtitlesStatus,
   PerchStatus,
-  StageEmbodimentConfig,
   StageNeuralAnimationTelemetry,
   WebcamPresenceStatus,
 } from "../shared/ipc.ts";
-import type { AcousticClassifierStatusView } from "../shared/phase3SettingsIpc.ts";
 import { setStartAtLogin } from "./loginStart.ts";
 import {
   ProfileBackupPassphraseSchema,
   SettingsPatchSchema,
 } from "./settingsSchema.ts";
 import { exportSupportBundle } from "./settingsHandlers/supportBundleIpc.ts";
-import { registerCloudCascadeIpc, resolveProbeApiKey } from "./settingsHandlers/cloudCascadeIpc.ts";
-import { registerCompanionSoulIpc } from "./settingsHandlers/companionSoulIpc.ts";
-import {
-  registerConnectorsSyncIpc,
-  type ConnectorsSyncIpcHandle,
-} from "./settingsHandlers/connectorsSyncIpc.ts";
+import { resolveProbeApiKey } from "./settingsHandlers/cloudCascadeIpc.ts";
+import { type ConnectorsSyncIpcHandle } from "./settingsHandlers/connectorsSyncIpc.ts";
 import {
   previewVoiceSample,
   registerDiagnosticsUpdatesIpc,
   runBootstrapSettingsTask,
   runSettingsPolicyAudit,
 } from "./settingsHandlers/diagnosticsUpdatesIpc.ts";
-import { registerDreamingIpc } from "./settingsHandlers/dreamingIpc.ts";
-import { registerEvolutionSettingsIpc } from "./settingsHandlers/evolutionSettingsIpc.ts";
-import type {
-  ErasureCascadeExecutionResult,
-  ErasureCascadeReceipt,
-  ErasureReceiptStore,
-} from "../core/erasureCascade.ts";
-import type { MemoryOsStore } from "../core/memoryOs.ts";
-import { registerMemoryOsPrivacyIpc } from "./settingsHandlers/memoryOsPrivacyIpc.ts";
-import { registerSmartHomeDreamingIpc } from "./settingsHandlers/smartHomeDreamingIpc.ts";
-import { registerOnboardingShippingIpc } from "./settingsHandlers/onboardingShippingIpc.ts";
-import { registerComputeAudioIpc } from "./settingsHandlers/computeAudioIpc.ts";
-import { registerContinuityReachyIpc } from "./settingsHandlers/continuityReachyIpc.ts";
-import type { ReachyMiniController } from "../daemon/handlers/reachyMiniHandlers.ts";
-import { registerHouseholdRoomsIpc } from "./settingsHandlers/householdRoomsIpc.ts";
-import { registerMissionRecoveryIpc } from "./settingsHandlers/missionRecoveryIpc.ts";
 import { registerProjectWatchIpc } from "./settingsHandlers/projectWatchIpc.ts";
-import { registerSecurityGrantsIpc } from "./settingsHandlers/securityGrantsIpc.ts";
+import { registerModularSettingsIpc } from "./settingsHandlers/registerModularSettingsIpc.ts";
+import type { SettingsIpcDeps } from "./settingsHandlers/settingsIpcTypes.ts";
 import {
   buildAmbientPresencePatch,
   buildCharacterPatch,
@@ -151,34 +86,20 @@ import {
   validateSettingsPatchEndpoints,
 } from "./settingsHandlers/settingsPatchApplier.ts";
 import {
-  buildConnectorsStatusView,
   buildEncryptionStatusView,
   buildSettingsViewSnapshot,
   buildSyncStatusView,
 } from "./settingsHandlers/settingsViewBuilder.ts";
-import { registerLessonsIpc } from "./settingsHandlers/lessonsIpc.ts";
-import { registerStoriesSettingsIpc, type StoriesAccess } from "./settingsHandlers/storiesIpc.ts";
-import { registerVocabularyIpc } from "./settingsHandlers/vocabularyIpc.ts";
-import { registerTruthfulnessIpc } from "./settingsHandlers/truthfulnessIpc.ts";
-import { registerVrmXrContinuityIpc } from "./settingsHandlers/vrmXrContinuityIpc.ts";
-import {
-  registerRealtimeReflexIpc,
-  type RealtimeReflexIpcHandle,
-} from "./settingsHandlers/realtimeReflexIpc.ts";
-import {
-  applyExpressiveGpuTtsPatch,
-  registerVoiceHardwareIpc,
-} from "./settingsHandlers/voiceHardwareIpc.ts";
-import {
-  registerAvatarStudioIpc,
-  StageContextYieldController,
-} from "./settingsHandlers/avatarStudioIpc.ts";
+import { type RealtimeReflexIpcHandle } from "./settingsHandlers/realtimeReflexIpc.ts";
+import { applyExpressiveGpuTtsPatch } from "./settingsHandlers/voiceHardwareIpc.ts";
+import { StageContextYieldController } from "./settingsHandlers/avatarStudioIpc.ts";
 import {
   attachNativeSurfaceController,
   type NativeSurfaceController,
 } from "./nativeSurfaces.ts";
 
 export { resolveProbeApiKey };
+export type { SettingsIpcDeps };
 
 /**
  * The settings window, its view of how things stand, applying patches from it, and all
@@ -187,248 +108,6 @@ export { resolveProbeApiKey };
  */
 
 const runFile = promisify(execFile);
-
-export interface SettingsIpcDeps {
-  appOrigin: string;
-  config: ConfigStore;
-  engine(): LocalEngine | null;
-  memoryStore(): MemoryStore | null;
-  archive(): ConversationArchive | null;
-  traces: TraceKeeper;
-  noticeWatch(): NoticeWatch | null;
-  initiative(): Initiative | null;
-  reach(): Reach | null;
-  recall?(): Recall | null;
-  /** The user's yes to fetching the recall model; starts the download. */
-  allowRecallModel?(): Promise<void>;
-  /**
-   * Where each helper model stands, as the daemon knows it (downloads running or failed), or
-   * undefined while there is no daemon to ask.
-   */
-  helperModels?(): HelperModelStatus[] | undefined;
-  /** The user's yes to fetching one helper model; saves it and starts the download. */
-  allowHelperModel?(key: HelperModelKey): Promise<void>;
-  mcpHub?(): McpHub | null;
-  visionSidecar?(): LlamaVisionSidecar | null;
-  board?(): MissionBoard | null;
-  searchBudget(): SearchBudget | null;
-  designedVoices(): string[];
-  /** Her saying a word as a WAV data address (Listen). Absent in tests that never hear it. */
-  sayWord?(shown: string, voiceText: string, heardAs: readonly string[]): Promise<string | null>;
-  fullVoiceReady(): boolean;
-  createVoice(): Promise<void>;
-  chooseBrain(choice: string): void;
-  chooseLean(lean: boolean): void;
-  chooseLanguage(language: LanguageCode): void;
-  chooseVoice(engine: "full" | "light", design: string): void;
-  setHandsOff(off: boolean): Promise<void>;
-  forgetConversations(): Promise<void>;
-  showLearned(): Promise<void>;
-  showActions(): Promise<void>;
-  showSelfCheck(): Promise<void>;
-  runSelfCheck?(): Promise<SelfCheckResult>;
-  desktopSessionNotice?(): string | null;
-  recentErrors?(): readonly string[];
-  crashpadSummaries?(): Promise<readonly CrashpadSummary[]> | readonly CrashpadSummary[];
-  safeModeStatus?(): { active: boolean; consecutiveCrashes: number; reason: string | null };
-  clearSafeMode?(): Promise<void>;
-  /** Optional override for Settings "Check for Updates" (defaults to Ed25519 SignedRuntimeManifest verification). */
-  checkSignedUpdates?(): Promise<UpdateCheckResult>;
-  applyHotkeys?(): { failed: string[] };
-  applyStageOptions?(): void;
-  getStageEmbodimentConfig?(): StageEmbodimentConfig;
-  getNeuralAnimationStatus?(): StageNeuralAnimationTelemetry;
-  beforeProfileRestore?(): Promise<void>;
-  relaunchAfterRestore?(): void;
-  encryptedStore?(): EncryptedStore | null;
-  encryptionLockState?(): {
-    locked: boolean;
-    reason: string | null;
-    message: string | null;
-    existingCiphertextFiles: string[];
-    dataDir: string;
-  } | null;
-  retryUnlockEncryption?(): Promise<{ ok: true } | { ok: false; error: string }>;
-  recoverEncryptionAccess?(input: {
-    recoveryKey?: string;
-    recoveryPassphrase?: string;
-    newPassphrase?: string;
-  }): Promise<
-    | {
-        ok: true;
-        method: "recovery-key" | "recovery-envelope" | "passphrase";
-        reboundToKeyring: boolean;
-        passphraseSet?: boolean;
-        setAside?: { name: string; why: string }[];
-      }
-    | { ok: false; error: string }
-  >;
-  quarantineLockedData?(confirmText: string): Promise<
-    | { ok: true; quarantineDir: string | null; movedFiles: string[] }
-    | { ok: false; error: string }
-  >;
-  recoveryTargetKeyring?(): {
-    keyring?: KeyringSecretBackend;
-    secretBackend?: LocalSecretBackendProbe;
-  } | null;
-  showAvatarWindow?(): void;
-  importModel?(): Promise<void>;
-  webcamPresenceStatus?(): WebcamPresenceStatus;
-  windowPerchingStatus?(): PerchStatus;
-  liveSubtitlesStatus?(): LiveSubtitlesStatus;
-  onLiveSubtitlesChanged?(): void;
-  tacticalOfficerStatus?(): TacticalOfficerStatus;
-  onTacticalOfficerChanged?(): Promise<void> | void;
-  windowsAgentPlatform?(): WindowsAgentPlatformController | null;
-  windowsAgentPlatformStatus?(): WindowsAgentPlatformStatus;
-  onWindowsAgentPlatformChanged?(): Promise<void> | void;
-  loadCharacterBundle?(bundlePath: string): Promise<{ name: string }>;
-  onCharacterChanged?(): void;
-  /** Lightweight instruction refresh after memory edits (must NOT interrupt or unload VRAM). */
-  onMemoryChanged?(): void;
-  onCharacterReset?(): Promise<void>;
-  onInferenceChanged?(): Promise<void>;
-  onListenersChanged?(): Promise<void>;
-  listenersStatus?(): ListenersRuntimeStatus;
-  connectorManager?(): MemoryConnectorManager | null;
-  onConnectorsChanged?(): Promise<void>;
-  dreamingStatus?(): DreamingStatusView;
-  memoryDreamer?(): MemoryDreamer | null;
-  onDreamingChanged?(): void;
-  runDreamingNow?(): Promise<DreamingReport>;
-  offlineState?(): OfflineState | null;
-  onOfflineChanged?(): void;
-  onAmbientPresenceChanged?(): Promise<void> | void;
-  /** Self-repair's switch or tries changed: an attached daemon is told (`forwardSelfRepair`). */
-  onSelfRepairChanged?(): Promise<void> | void;
-  checkConnectivity?(): Promise<OfflineState | null>;
-  replayOfflineOutbox?(): Promise<{
-    replayed: number;
-    failed: number;
-    remaining: number;
-    skippedOffline: boolean;
-  }>;
-  syncStatus?(): SyncSettingsSummaryView;
-  syncPairBegin?(): Promise<PairingCodeInfo>;
-  syncPairCancel?(): boolean;
-  syncPairConfirmIncoming?(nodeId: string): Promise<ConfirmIncomingResult>;
-  syncPairRejectIncoming?(nodeId?: string): boolean;
-  syncPairJoinStart?(input: {
-    endpoint: string;
-    code: string;
-    label?: string;
-  }): Promise<PendingOutgoingPairing>;
-  syncPairJoinConfirm?(ticket: string): Promise<PairedDeviceInfo>;
-  syncPairJoinCancel?(ticket?: string): boolean;
-  syncRunNow?(): Promise<SyncRunResultView>;
-  syncUnpairPeer?(peerId: string): Promise<{ ok: boolean; peerId: string }>;
-  revokeDeviceEverywhere?(
-    deviceId: string,
-    opts?: { reason?: string },
-  ): Promise<{
-    ok: boolean;
-    deviceId: string;
-    existed?: boolean;
-    droppedSseStreams?: number;
-    droppedVoiceStreams?: number;
-    elapsedMs?: number;
-    gossipQueued?: boolean;
-  }>;
-  listSkills?(): Promise<SkillIndexEntry[]>;
-  previewMigration?(input: {
-    from: MigrationSourceKind;
-    sourceDir?: string;
-  }): Promise<MigrationImportReport>;
-  applyMigration?(input: {
-    from: MigrationSourceKind;
-    sourceDir?: string;
-    applySoul?: boolean;
-    applyMemories?: boolean;
-    applyMcpServers?: boolean;
-  }): Promise<
-    MigrationImportReport & {
-      appliedSoul: false;
-      soulHeldForReview: boolean;
-      appliedMemories: number;
-      appliedMcpServers: number;
-    }
-  >;
-  /** Optional fetch override used by `settings:test-inference` (for deterministic testing). */
-  probeFetch?: typeof fetch;
-  detectGameOnCard?(): Promise<string | null>;
-  gameWatch?(): GameWatch | null;
-  resourceGovernor?(): ResourceGovernor | null;
-  hydrateHardwareProfile?(): Promise<void>;
-  customBrainManager?(): CustomBrainModelManager | null;
-  customBrainCall?<M extends CustomBrainRpcMethod>(
-    method: M,
-    params: CustomBrainRpcMap[M]["request"],
-    onProgress?: (progress: CustomBrainDownloadProgressView) => void,
-  ): Promise<CustomBrainRpcMap[M]["response"]>;
-  onCustomBrainChanged?(): void;
-  redactionConfigExtras?(): Pick<
-    ConfigRedactionSource,
-    "ideBridge" | "wasmPlugins" | "station" | "publisherKeys"
-  >;
-  episodicGraph?(): EpisodicGraph | null;
-  dailyRituals?(): DailyRitualsManager | null;
-  stories?: StoriesAccess;
-  openLoops?(): OpenLoopTracker | null;
-  lessons?(): LessonsStore | null;
-  practice?(): PracticeRuns | null;
-  projectWatchLedger?(): ProjectWatchLedger | null;
-  cloudProfileCard?(): CloudProfileCardStore | null;
-  communityKeyStore?(): CommunityPublisherKeyring | null;
-  costAudit?(): CostAuditLog | null;
-  isSessionReadLocalOnly?(): boolean;
-  modelRouter?(): ModelRouter | null;
-  managedLlamaServer?(): ManagedLlamaServerBackend | null;
-  /** G23: since when her built-in engine stands in for her brain's server; null when it does not. */
-  builtInEngineHold?(): Promise<{ since: number } | null>;
-  onCascadeChanged?(): Promise<void> | void;
-  contextPulse?(): SemanticContextPulse | null;
-  guidedCoach?(): GuidedCoach | null;
-  attentionArbiter?(): AttentionArbiter | null;
-  reachyMini?(): ReachyMiniController | null;
-  isFullscreenGameActive?(): boolean;
-  acousticClassifierStatus?(): Promise<AcousticClassifierStatusView> | AcousticClassifierStatusView;
-  setAcousticClassifierEnabled?(enabled: boolean): Promise<AcousticClassifierStatusView>;
-  /** Phase 6 (`EM-9`): yields/restores main Stage 3D WebGL/WebGPU context for Avatar Studio. */
-  onAvatarStudioStageYield?(req: { yield: boolean; reason: string }): void;
-  latestTtfaMs?(): number | null;
-  hearing?(): Pick<HearingTimeline, "latest" | "recent" | "latestTypedAt"> | null;
-  latestAecErleDb?(): number | null;
-  approveMissionRecovery?(
-    missionId: string,
-    proposalId: string,
-  ): Promise<{ ok: boolean; reason?: string }>;
-  rejectMissionRecovery?(missionId: string, proposalId: string): Promise<boolean>;
-  attachedClient?(): {
-    call<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T>;
-  } | null;
-  micHotplugState?(): MicHotplugState | null;
-  selectMicDevice?(pref: Partial<MicDevicePreference>): Promise<void> | void;
-  callHushingState?(): CallHushingState | null;
-  expressiveTtsStatus?(): ExpressiveGpuTtsStatus | null;
-  smartTurnStatus?(): SmartTurnStatusView | null;
-  configureSmartTurn?(
-    patch: SmartTurnConfigureRequest,
-  ): Promise<SmartTurnStatusView> | SmartTurnStatusView;
-  onnxSpanVerifierStatus?(): OnnxSpanVerifierStatus | null;
-  dataDir?(): string;
-  workspaceDir?(): string;
-  memoryOs?(): MemoryOsStore | null;
-  erasureReceiptStore?(): ErasureReceiptStore | null;
-  executeDaemonErasureCascade?(params: {
-    targetIds?: readonly string[];
-    matchTokens?: readonly string[];
-    compartmentId?: string;
-    reason: string;
-  }): Promise<ErasureCascadeExecutionResult>;
-  listDaemonErasureReceipts?(): Promise<ErasureCascadeReceipt[]>;
-  sendToWindow(channel: string, payload?: unknown): void;
-  rebuildTrayMenu(): void;
-}
 
 /**
  * Resolves the persisted API key when saving inference settings: if the server URL
@@ -1558,329 +1237,36 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
     };
     const isDataLocked = (): boolean => Boolean(deps.encryptionLockState?.()?.locked);
 
-    registerVoiceHardwareIpc({
-      config,
+    const modularHandles = registerModularSettingsIpc({
+      deps,
       assertSettingsWindow,
+      fromSettingsWindow,
       assertDataUnlocked,
+      isDataLocked,
+      getSettingsWindow: () => settingsWindow,
       settingsView,
-      reach: deps.reach,
-      board: deps.board,
+      encryptionStatusNow,
+      syncStatusViewNow,
+      probeHardwareView,
+      stationAccount,
       getStationAccountAtRest: () => stationAccountAtRest,
       rereadStationAccount,
       clearResetAsked: () => {
         resetAsked = null;
       },
-      micHotplugState: deps.micHotplugState,
-      selectMicDevice: deps.selectMicDevice,
-      callHushingState: deps.callHushingState,
-      expressiveTtsStatus: deps.expressiveTtsStatus,
-      smartTurnStatus: deps.smartTurnStatus,
-      configureSmartTurn: deps.configureSmartTurn,
-      dataDir: deps.dataDir,
-    });
-
-    registerTruthfulnessIpc({
-      config,
-      assertSettingsWindow,
-      assertDataUnlocked,
-      isDataLocked,
-      onnxSpanVerifierStatus: deps.onnxSpanVerifierStatus,
-      dataDir: deps.dataDir,
-    });
-
-    registerVocabularyIpc({
-      config,
-      assertSettingsWindow,
-      isDataLocked,
-      settingsView,
-      attachedClient: deps.attachedClient,
-      sayWord: deps.sayWord,
-    });
-
-    registerLessonsIpc({
-      ...deps,
-      assertSettingsWindow,
-      assertDataUnlocked,
-      getSettingsWindow: () => settingsWindow,
-    });
-
-    registerCompanionSoulIpc({
-      config,
-      assertSettingsWindow,
-      assertDataUnlocked,
-      getSettingsWindow: () => settingsWindow,
-      settingsView,
-      memoryStore: deps.memoryStore,
-      recall: deps.recall,
-      loadCharacterBundle: deps.loadCharacterBundle,
-      onCharacterChanged: deps.onCharacterChanged,
-      onCharacterReset: deps.onCharacterReset,
-      onMemoryChanged: deps.onMemoryChanged,
-      episodicGraph: deps.episodicGraph,
-      dailyRituals: deps.dailyRituals,
-      stories: deps.stories,
-      openLoops: deps.openLoops,
-      lessons: deps.lessons,
-      practice: deps.practice,
-      isDataLocked,
-      resourceGovernor: deps.resourceGovernor,
-      attentionArbiter: deps.attentionArbiter,
-      modelRouter: deps.modelRouter,
-      traces: () => forShow(deps.traces.list()),
-      latestTtfaMs: deps.latestTtfaMs,
-      hearing: deps.hearing,
-      latestAecErleDb: deps.latestAecErleDb,
-      attachedClient: deps.attachedClient,
-      encryptedStore: deps.encryptedStore,
-      dataDir: deps.dataDir,
-      workspaceDir: deps.workspaceDir,
-    });
-
-    const storyDeps = { stories: deps.stories, attachedClient: deps.attachedClient };
-    registerStoriesSettingsIpc({ ...storyDeps, assertSettingsWindow, assertDataUnlocked });
-
-    registerCloudCascadeIpc({
-      config,
-      assertSettingsWindow,
-      assertDataUnlocked,
-      isDataLocked,
-      settingsView,
-      engine: deps.engine,
-      chooseBrain: deps.chooseBrain,
-      allowHelperModel: deps.allowHelperModel,
-      allowRecallModel: deps.allowRecallModel,
-      visionSidecar: deps.visionSidecar,
-      probeFetch: deps.probeFetch,
-      checkConnectivity: deps.checkConnectivity,
-      replayOfflineOutbox: deps.replayOfflineOutbox,
-      resourceGovernor: deps.resourceGovernor,
-      customBrainManager: deps.customBrainManager,
-      customBrainCall: deps.customBrainCall,
-      onCustomBrainChanged: deps.onCustomBrainChanged,
-      cloudProfileCard: deps.cloudProfileCard,
-      costAudit: deps.costAudit,
-      isSessionReadLocalOnly: deps.isSessionReadLocalOnly,
-      modelRouter: deps.modelRouter,
-      managedLlamaServer: deps.managedLlamaServer,
-      builtInEngineHold: deps.builtInEngineHold,
-      onInferenceChanged: deps.onInferenceChanged,
-      onCascadeChanged: deps.onCascadeChanged,
-      attachedClient: deps.attachedClient,
       sendDownloadProgress,
       sendCustomBrainDownloadProgress,
-      rebuildTrayMenu: deps.rebuildTrayMenu,
-    });
-
-    registerMissionRecoveryIpc({
-      config,
-      assertSettingsWindow,
-      assertDataUnlocked,
-      getSettingsWindow: () => settingsWindow,
-      settingsView,
-      board: deps.board,
-      approveMissionRecovery: deps.approveMissionRecovery,
-      rejectMissionRecovery: deps.rejectMissionRecovery,
-      attachedClient: deps.attachedClient,
-      onTacticalOfficerChanged: deps.onTacticalOfficerChanged,
-      windowsAgentPlatform: deps.windowsAgentPlatform,
-      windowsAgentPlatformStatus: deps.windowsAgentPlatformStatus,
-      onWindowsAgentPlatformChanged: deps.onWindowsAgentPlatformChanged,
       sendWindowsAgentStatus,
-      contextPulse: deps.contextPulse,
-      guidedCoach: deps.guidedCoach,
-      isFullscreenGameActive: deps.isFullscreenGameActive,
-      acousticClassifierStatus: deps.acousticClassifierStatus,
-      setAcousticClassifierEnabled: deps.setAcousticClassifierEnabled,
+      avatarStudioStageYield,
     });
-
-    registerSecurityGrantsIpc({
-      config,
-      assertSettingsWindow,
-      assertDataUnlocked,
-      settingsView,
-      encryptionStatusNow,
-      encryptedStore: deps.encryptedStore,
-      encryptionLockState: deps.encryptionLockState,
-      retryUnlockEncryption: deps.retryUnlockEncryption,
-      recoverEncryptionAccess: deps.recoverEncryptionAccess,
-      quarantineLockedData: deps.quarantineLockedData,
-      recoveryTargetKeyring: deps.recoveryTargetKeyring,
-      relaunchAfterRestore: deps.relaunchAfterRestore,
-      onListenersChanged: deps.onListenersChanged,
-      communityKeyStore: deps.communityKeyStore,
-      attachedClient: deps.attachedClient,
-    });
-
-    connectorsSyncHandle = registerConnectorsSyncIpc({
-      config,
-      assertSettingsWindow,
-      assertDataUnlocked,
-      isDataLocked,
-      isHandsOff: () => config.value.handsOff === true,
-      sealedDataDir: () => deps.dataDir?.() || dataDir(),
-      settingsView,
-      connectorsViewNow: () => buildConnectorsStatusView(deps),
-      syncStatusViewNow,
-      memoryStore: deps.memoryStore,
-      encryptedStore: deps.encryptedStore,
-      connectorManager: deps.connectorManager,
-      onConnectorsChanged: deps.onConnectorsChanged,
-      onMemoryChanged: deps.onMemoryChanged,
-      runDreamingNow: deps.runDreamingNow,
-      listSkills: deps.listSkills,
-      previewMigration: deps.previewMigration,
-      applyMigration: deps.applyMigration,
-      syncPairBegin: deps.syncPairBegin,
-      syncPairCancel: deps.syncPairCancel,
-      syncPairConfirmIncoming: deps.syncPairConfirmIncoming,
-      syncPairRejectIncoming: deps.syncPairRejectIncoming,
-      syncPairJoinStart: deps.syncPairJoinStart,
-      syncPairJoinConfirm: deps.syncPairJoinConfirm,
-      syncPairJoinCancel: deps.syncPairJoinCancel,
-      syncRunNow: deps.syncRunNow,
-      syncUnpairPeer: deps.syncUnpairPeer,
-      revokeDeviceEverywhere: deps.revokeDeviceEverywhere,
-    });
-
-    registerDreamingIpc({
-      assertSettingsWindow,
-      assertDataUnlocked,
-      settingsView,
-      memoryDreamer: deps.memoryDreamer,
-      memoryStore: deps.memoryStore,
-      openLoops: deps.openLoops,
-      recall: deps.recall,
-      onMemoryChanged: deps.onMemoryChanged,
-      attachedClient: deps.attachedClient,
-    });
-
-    registerTailscaleMeshIpc({
-      station: () => deps.reach()?.station ?? null,
-      fromTrustedWindow: (event) => fromSettingsWindow(event),
-    });
-
-    registerAvatarStudioIpc({
-      assertSettingsWindow,
-      assertDataUnlocked,
-      dataDir: deps.dataDir,
-      bundledRootDir: () => resolveBundledRoot(app.getAppPath()),
-      stageContextYield: avatarStudioStageYield,
-    });
-
-    registerEvolutionSettingsIpc({
-      config,
-      assertSettingsWindow,
-      assertDataUnlocked,
-      isDataLocked,
-      sealedDataDir: () => deps.dataDir?.() || dataDir(),
-      encryptedStore: deps.encryptedStore,
-      memoryStore: deps.memoryStore,
-      mcpHub: deps.mcpHub,
-      getNeuralAnimationStatus: deps.getNeuralAnimationStatus,
-      attachedClient: deps.attachedClient,
-    });
+    connectorsSyncHandle = modularHandles.connectorsSyncHandle;
+    realtimeReflexHandle = modularHandles.realtimeReflexHandle;
 
     registerProjectWatchIpc({
       ...deps,
       assertSettingsWindow,
       assertDataUnlocked,
       isDataLocked,
-    });
-
-    registerMemoryOsPrivacyIpc({
-      assertSettingsWindow,
-      assertDataUnlocked,
-      config,
-      getSettingsWindow: () => settingsWindow,
-      getMemoryOs: () => deps.memoryOs?.() ?? null,
-      getMemoryStore: () => deps.memoryStore?.() ?? null,
-      getErasureReceiptStore: () => deps.erasureReceiptStore?.() ?? null,
-      getEncryptedStore: () => deps.encryptedStore?.() ?? null,
-      getDataDir: () => deps.dataDir?.() || dataDir(),
-      ...(deps.executeDaemonErasureCascade
-        ? { executeDaemonErasureCascade: deps.executeDaemonErasureCascade }
-        : {}),
-      ...(deps.listDaemonErasureReceipts
-        ? { listDaemonErasureReceipts: deps.listDaemonErasureReceipts }
-        : {}),
-    });
-
-    registerSmartHomeDreamingIpc({
-      config,
-      assertSettingsWindow,
-      assertDataUnlocked,
-      getDataDir: () => deps.dataDir?.() || dataDir(),
-      getEncryptedStore: () => deps.encryptedStore?.() ?? null,
-      getMemoryOs: () => deps.memoryOs?.() ?? null,
-      getMemoryStore: () => deps.memoryStore?.() ?? null,
-      getErasureReceiptStore: () => deps.erasureReceiptStore?.() ?? null,
-      ...(deps.executeDaemonErasureCascade
-        ? { executeDaemonErasureCascade: deps.executeDaemonErasureCascade }
-        : {}),
-      attachedClient: deps.attachedClient,
-    });
-
-    registerOnboardingShippingIpc({
-      deps,
-      assertSettingsWindow,
-      assertDataUnlocked,
-      settingsView,
-      probeHardware: probeHardwareView,
-      stationUsername: () => stationAccount()?.username ?? null,
-      sendToSettingsWindow: (channel, payload) => {
-        if (settingsWindow && !settingsWindow.isDestroyed()) {
-          settingsWindow.webContents.send(channel, payload);
-        }
-      },
-    });
-
-    registerComputeAudioIpc({
-      deps,
-      assertSettingsWindow,
-    });
-
-    registerContinuityReachyIpc({
-      config,
-      assertSettingsWindow,
-      assertDataUnlocked,
-      attentionArbiter: deps.attentionArbiter,
-      reach: deps.reach,
-      reachyMini: deps.reachyMini,
-      attachedClient: deps.attachedClient,
-    });
-
-    registerVrmXrContinuityIpc({
-      config,
-      assertSettingsWindow,
-      assertDataUnlocked,
-      isDataLocked,
-      attentionArbiter: deps.attentionArbiter,
-      reach: deps.reach,
-      isFullscreenGameActive: deps.isFullscreenGameActive,
-      getNeuralAnimationStatus: deps.getNeuralAnimationStatus,
-      attachedClient: deps.attachedClient,
-    });
-
-    realtimeReflexHandle = registerRealtimeReflexIpc({
-      config,
-      assertSettingsWindow,
-      assertDataUnlocked,
-      isDataLocked,
-      resourceGovernor: deps.resourceGovernor,
-      gameWatch: deps.gameWatch,
-      sendToMainWindow: (channel, payload) => {
-        deps.sendToWindow(channel, payload);
-      },
-      attachedClient: deps.attachedClient,
-    });
-
-    registerHouseholdRoomsIpc({
-      config,
-      assertSettingsWindow,
-      assertDataUnlocked,
-      getDataDir: () => deps.dataDir?.() || dataDir(),
-      getEncryptedStore: () => deps.encryptedStore?.() ?? null,
-      attachedClient: deps.attachedClient,
     });
   }
 

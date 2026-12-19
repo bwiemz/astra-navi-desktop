@@ -19,6 +19,8 @@ const RENDERER_MAIN_DIR = join(ROOT, "src", "renderer", "src", "main");
 const SETTINGS_HTML_PATH = join(ROOT, "src", "renderer", "settings.html");
 const RISK_RULES_BARREL_PATH = join(ROOT, "src", "core", "riskRules.ts");
 const RISK_RULES_MODULES_DIR = join(ROOT, "src", "core", "riskRules");
+const BRAIN_PATH = join(ROOT, "src", "core", "brain.ts");
+const CORE_BRAIN_DIR = join(ROOT, "src", "core", "brain");
 
 /**
  * Size ceilings preventing monolith re-bloat.
@@ -35,6 +37,7 @@ const RENDERER_MAIN_MAX_LOC = 2_500;
 const SETTINGS_HTML_MAX_LOC = 1_200;
 const RISK_RULES_BARREL_MAX_LOC = 250;
 const RISK_RULES_MODULE_MAX_LOC = 1_750;
+const BRAIN_MAX_LOC = 9_000;
 
 const DECOMPOSED_DAEMON_HANDLERS = [
   "src/daemon/handlers/cloudCascadeHandlers.ts",
@@ -270,6 +273,7 @@ describe("Phase 3 Architecture Boundaries & Static Security Invariants", () => {
   const mainVoiceFiles = collectTsFiles(MAIN_VOICE_DIR);
   const rendererMainFiles = collectTsFiles(RENDERER_MAIN_DIR);
   const riskRuleModuleFiles = collectTsFiles(RISK_RULES_MODULES_DIR);
+  const coreBrainFiles = collectTsFiles(CORE_BRAIN_DIR);
   const allBackendFiles = [
     ...collectTsFiles(join(ROOT, "src", "core")),
     ...collectTsFiles(join(ROOT, "src", "daemon")),
@@ -350,6 +354,21 @@ describe("Phase 3 Architecture Boundaries & Static Security Invariants", () => {
     expect(violations).toEqual([]);
   });
 
+  it("keeps core/brain submodules isolated with zero value back-imports into brain.ts", () => {
+    expect(coreBrainFiles.length).toBeGreaterThanOrEqual(4);
+
+    const violations: string[] = [];
+    for (const filePath of coreBrainFiles) {
+      const rel = relative(ROOT, filePath).split("\\").join("/");
+      for (const edge of extractRelativeImportEdges(filePath, backendFileSet)) {
+        if (edge.resolvedTarget === BRAIN_PATH && !edge.typeOnly) {
+          violations.push(`${rel} has non-type import of brain.ts (${edge.specifier})`);
+        }
+      }
+    }
+    expect(violations).toEqual([]);
+  });
+
   it("keeps value-import circular dependencies bounded and strictly absent from daemon/main", () => {
     const adjacency = new Map<string, string[]>();
     const relNodes = allBackendFiles.map((f) => relative(ROOT, f).split("\\").join("/"));
@@ -384,6 +403,7 @@ describe("Phase 3 Architecture Boundaries & Static Security Invariants", () => {
     expect(countLines(RENDERER_MAIN_PATH)).toBeLessThanOrEqual(RENDERER_MAIN_MAX_LOC);
     expect(countLines(SETTINGS_HTML_PATH)).toBeLessThanOrEqual(SETTINGS_HTML_MAX_LOC);
     expect(countLines(RISK_RULES_BARREL_PATH)).toBeLessThanOrEqual(RISK_RULES_BARREL_MAX_LOC);
+    expect(countLines(BRAIN_PATH)).toBeLessThanOrEqual(BRAIN_MAX_LOC);
 
     for (const rel of DECOMPOSED_DAEMON_HANDLERS) {
       const loc = countLines(join(ROOT, rel));
@@ -393,7 +413,13 @@ describe("Phase 3 Architecture Boundaries & Static Security Invariants", () => {
       );
     }
 
-    for (const filePath of [...daemonBootstrapFiles, ...mainBootstrapFiles, ...mainVoiceFiles, ...rendererMainFiles]) {
+    for (const filePath of [
+      ...daemonBootstrapFiles,
+      ...mainBootstrapFiles,
+      ...mainVoiceFiles,
+      ...rendererMainFiles,
+      ...coreBrainFiles,
+    ]) {
       const loc = countLines(filePath);
       expect(loc, `${relative(ROOT, filePath)} should be non-empty`).toBeGreaterThan(20);
       expect(loc, `${relative(ROOT, filePath)} exceeded extracted submodule LOC ceiling`).toBeLessThanOrEqual(
