@@ -360,6 +360,8 @@ export function registerModularSettingsIpc(ctx: {
   registerComputeAudioIpc({
     deps,
     assertSettingsWindow,
+    assertDataUnlocked,
+    isDataLocked,
   });
 
   registerContinuityReachyIpc({

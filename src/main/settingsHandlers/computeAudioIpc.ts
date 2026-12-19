@@ -5,6 +5,13 @@ import {
   type AudioRuntimeTierId,
 } from "../../core/audioRuntimeTiers.ts";
 import { LOCAL_BLOCK_DIFFUSION_RETIRED } from "../../core/blockDiffusionSidecar.ts";
+import { dataDir as defaultDataDir } from "../../core/paths.ts";
+import {
+  DEFAULT_EXECUTION_ENGINE_PROFILE,
+  ExecutionEngineController,
+  isExecutionEngineProfileId,
+  type ExecutionEngineProfileId,
+} from "../../core/executionEngineProfile.ts";
 import {
   detectNvidiaGpuCapabilities,
   probeLlamaServerFp4Support,
@@ -29,6 +36,8 @@ import type {
   ComputeQuantPreferenceRequest,
   ComputeSentinelBackendSummaryView,
   ComputeSentinelStatusView,
+  ExecutionEngineActionResult,
+  ExecutionEngineStatusView,
 } from "../../shared/v62ComputeAudioIpc.ts";
 import type { SettingsIpcDeps } from "../settingsIpc.ts";
 
@@ -54,6 +63,15 @@ export const COMPUTE_AUDIO_IPC_CHANNELS = {
   selectAudioTier: "settings:compute-audio-select-tier",
 } as const;
 
+/** Phase v8.2 Track 1: Settings Compute → Execution Engine channels. */
+export const EXECUTION_ENGINE_IPC_CHANNELS = {
+  status: "settings:execution-engine-status",
+  probe: "settings:execution-engine-probe",
+  select: "settings:execution-engine-select",
+  secondThought: "settings:execution-engine-second-thought",
+  clearRwkv: "settings:execution-engine-rwkv-clear",
+} as const;
+
 export interface ComputeAudioIpcDeps {
   readonly deps: SettingsIpcDeps;
   readonly assertSettingsWindow: (
@@ -68,6 +86,11 @@ export interface ComputeAudioIpcDeps {
   readonly probeFp4?: (binaryPath: string | null) => Promise<LlamaServerFp4Support>;
   readonly inspectPluginSm120a?: (pluginPath: string) => Promise<CudaPluginSm120aInspection>;
   readonly promotionAudit?: Fp4PromotionAuditResult;
+  /** v8.2: fail-closed vault guard for Execution Engine mutations. */
+  readonly assertDataUnlocked?: (actionLabel: string) => void;
+  readonly isDataLocked?: () => boolean;
+  /** Optional injected local Execution Engine controller (deterministic tests). */
+  readonly executionEngine?: ExecutionEngineController;
 }
 
 const VALID_QUANT_PREFERENCES = new Set<GpuQuantProfile>(["Q4_K_M", "MXFP4", "NVFP4"]);
@@ -96,6 +119,7 @@ export function registerComputeAudioIpc(ctx: ComputeAudioIpcDeps): void {
   const fallbackSentinel = ctx.sentinelPlane ?? new Tier1SentinelPlane();
   const audioManager = ctx.audioManager ?? new AudioRuntimeTierManager();
   const supportedBackends = buildSupportedBackendsSummary();
+  registerExecutionEngineIpc(ctx);
 
   let preferredQuant: GpuQuantProfile = "Q4_K_M";
   let experimentalFp4OptIn = false;
@@ -315,4 +339,151 @@ export function registerComputeAudioIpc(ctx: ComputeAudioIpcDeps): void {
       };
     },
   );
+}
+
+type AttachedCall = <T>(method: string, params?: Record<string, unknown>) => Promise<T>;
+
+/** Strips host paths and snapshot metadata from any status shown while the vault is locked. */
+function redactExecutionEngineStatus(view: ExecutionEngineStatusView, locked: boolean): ExecutionEngineStatusView {
+  if (!locked) return view;
+  return {
+    ...view,
+    vaultLocked: true,
+    capabilities: { ...view.capabilities, binaryPath: null },
+    rwkv: { ...view.rwkv, snapshots: { ...view.rwkv.snapshots, snapshots: [], snapshotCount: 0, vaultLocked: true } },
+  };
+}
+
+/**
+ * Settings IPC for Phase v8.2 Track 1 *Compute → Execution Engine*. Every handler enforces
+ * `assertSettingsWindow`; every mutation (probe / select / Second Thought / clear snapshots)
+ * enforces `assertDataUnlocked` first. Routes to the attached daemon (`executionEngine.*` RPC)
+ * when present, otherwise to an in-process `ExecutionEngineController`. Status is zero-spawn,
+ * zero-network, zero-write; the capability probe runs only on explicit click.
+ */
+export function registerExecutionEngineIpc(ctx: ComputeAudioIpcDeps): void {
+  const { deps, assertSettingsWindow } = ctx;
+  const isLocked = (): boolean => ctx.isDataLocked?.() === true;
+  const assertUnlocked = (label: string): void => {
+    if (ctx.assertDataUnlocked) ctx.assertDataUnlocked(label);
+    else if (isLocked()) throw new Error(`Vault is locked; unlock before ${label}.`);
+  };
+  let local: ExecutionEngineController | null = ctx.executionEngine ?? null;
+  const controller = (): ExecutionEngineController => {
+    local ??= new ExecutionEngineController({
+      dataDir: deps.dataDir?.() || defaultDataDir(),
+      getEncryptedStore: () => deps.encryptedStore?.() ?? null,
+      isLocked,
+      isGameModeActive: () => deps.gameWatch?.()?.isGamingActive() === true || deps.isFullscreenGameActive?.() === true,
+      resolveBinaryPath: () => findLlamaServerBinary(deps.config.value.inference.managedLlamaServer?.binaryPath),
+      getRwkvModelPath: () => deps.config.value.inference.rwkvModelPath?.trim() || null,
+      getRequestedProfile: (): ExecutionEngineProfileId => {
+        const v = deps.config.value.inference.executionEngineProfile;
+        return isExecutionEngineProfileId(v) ? v : DEFAULT_EXECUTION_ENGINE_PROFILE;
+      },
+      persistRequestedProfile: async (profile) => {
+        await deps.config.update({ inference: { ...deps.config.value.inference, executionEngineProfile: profile } });
+      },
+    });
+    return local;
+  };
+  const attached = (): AttachedCall | null => {
+    const client = deps.attachedClient?.() ?? null;
+    return client ? (method, params) => client.call(method, params) : null;
+  };
+  const viaDaemon = async (
+    method: string,
+    params: Record<string, unknown> | undefined,
+    call: AttachedCall,
+  ): Promise<ExecutionEngineActionResult> => {
+    const res = await call<ExecutionEngineActionResult>(method, params);
+    return { ...res, status: redactExecutionEngineStatus(res.status, isLocked()) };
+  };
+  const statusNow = async (): Promise<ExecutionEngineStatusView> => {
+    const call = attached();
+    const view = call
+      ? await call<ExecutionEngineStatusView>("executionEngine.status")
+      : await controller().status();
+    return redactExecutionEngineStatus(view, isLocked());
+  };
+  const fail = async (error: unknown): Promise<ExecutionEngineActionResult> => ({
+    ok: false,
+    error: error instanceof Error ? error.message : String(error),
+    status: await statusNow(),
+  });
+
+  ipcMain.handle(EXECUTION_ENGINE_IPC_CHANNELS.status, async (event): Promise<ExecutionEngineStatusView> => {
+    assertSettingsWindow(event);
+    return statusNow();
+  });
+
+  ipcMain.handle(EXECUTION_ENGINE_IPC_CHANNELS.probe, async (event): Promise<ExecutionEngineActionResult> => {
+    assertSettingsWindow(event);
+    assertUnlocked("probing llama-server execution-engine capabilities");
+    try {
+      const call = attached();
+      if (call) return await viaDaemon("executionEngine.probe", undefined, call);
+      await controller().probe();
+      return { ok: true, status: await statusNow() };
+    } catch (error) {
+      return fail(error);
+    }
+  });
+
+  ipcMain.handle(
+    EXECUTION_ENGINE_IPC_CHANNELS.select,
+    async (event, rawReq: unknown): Promise<ExecutionEngineActionResult> => {
+      assertSettingsWindow(event);
+      assertUnlocked("changing the execution engine profile");
+      const profile =
+        rawReq && typeof rawReq === "object" ? (rawReq as { profile?: unknown }).profile : rawReq;
+      if (!isExecutionEngineProfileId(profile)) {
+        return { ok: false, code: "INVALID_PROFILE", error: `Unknown execution engine profile "${String(profile)}".`, status: await statusNow() };
+      }
+      try {
+        const call = attached();
+        if (call) return await viaDaemon("executionEngine.select", { profile }, call);
+        const res = await controller().select(profile);
+        return { ok: true, fallbackOccurred: res.fallbackOccurred, status: await statusNow() };
+      } catch (error) {
+        return fail(error);
+      }
+    },
+  );
+
+  ipcMain.handle(
+    EXECUTION_ENGINE_IPC_CHANNELS.secondThought,
+    async (event, rawReq: unknown): Promise<ExecutionEngineActionResult> => {
+      assertSettingsWindow(event);
+      assertUnlocked("changing Second Thought speculation");
+      const req = rawReq && typeof rawReq === "object" ? (rawReq as { enabled?: unknown; selfTest?: unknown }) : {};
+      const params = {
+        ...(typeof req.enabled === "boolean" ? { enabled: req.enabled } : {}),
+        ...(req.selfTest === true ? { selfTest: true } : {}),
+      };
+      try {
+        const call = attached();
+        if (call) return await viaDaemon("executionEngine.secondThought", params, call);
+        const c = controller();
+        if (typeof params.enabled === "boolean") c.setSecondThoughtEnabled(params.enabled);
+        const selfTest = params.selfTest ? await c.runSecondThoughtSelfTest() : null;
+        return { ok: true, selfTest, status: await statusNow() };
+      } catch (error) {
+        return fail(error);
+      }
+    },
+  );
+
+  ipcMain.handle(EXECUTION_ENGINE_IPC_CHANNELS.clearRwkv, async (event): Promise<ExecutionEngineActionResult> => {
+    assertSettingsWindow(event);
+    assertUnlocked("clearing encrypted RWKV-7 state snapshots");
+    try {
+      const call = attached();
+      if (call) return await viaDaemon("executionEngine.rwkvClearSnapshots", undefined, call);
+      const res = await controller().getSnapshotStore().clear();
+      return { ok: true, removed: res.removed, status: await statusNow() };
+    } catch (error) {
+      return fail(error);
+    }
+  });
 }

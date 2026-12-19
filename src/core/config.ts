@@ -154,6 +154,9 @@ export const ConfigSchema = z.object({
        * built-in `node-llama-cpp` otherwise; backed by §24 live 212-case `PROMOTE` gate).
        */
       localEngine: z.enum(["auto", "llama-server", "node-llama-cpp"]).optional(),
+      /** v8.2 Execution Engine profile (gated; falls back to speculative-ar-default) + opt-in RWKV-7 GGUF. */
+      executionEngineProfile: z.enum(["speculative-ar-default", "lumine2-streaming", "rwkv7-o1-recurrent", "block-diffusion-optin"]).optional(),
+      rwkvModelPath: z.string().max(400).optional(),
       /**
        * Managed local loopback `llama-server` backend (`R-7`).
        * Binds strictly to `127.0.0.1` with a per-launch random bearer token and optional `--mmproj`.

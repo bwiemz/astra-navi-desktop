@@ -273,6 +273,7 @@ import type { A2aFleetController } from "./handlers/a2aFleetHandlers.ts";
 import type { SubWorkerCowController } from "./handlers/subWorkerCowHandlers.ts";
 import type { HardwareAuthConciergeController } from "./handlers/hardwareAuthConciergeHandlers.ts";
 import type { SpatialMemoryController } from "./handlers/spatialMemoryHandlers.ts";
+import type { ExecutionEngineRpcController } from "./handlers/executionEngineHandlers.ts";
 import type { HomeClusterController } from "./handlers/homeClusterHandlers.ts";
 import type { VisionVpiController } from "./handlers/visionVpiHandlers.ts";
 import type { V5RuntimeHandlers } from "./handlers/v5RuntimeWiring.ts";
@@ -803,6 +804,7 @@ export class AstraDaemon {
       this.v5Handlers.realtimeReflex.releaseLockedCaches();
       this.v5Handlers.hardwareAuthConcierge.releaseLockedCaches();
       this.v5Handlers.spatialMemory.releaseLockedCaches();
+      this.v5Handlers.executionEngine.releaseLockedCaches();
       this.v5Handlers.homeCluster.releaseLockedCaches();
       this.emitClearedGaze(false, true);
       this.missions?.handleVaultLock();
@@ -1252,6 +1254,9 @@ export class AstraDaemon {
   }
   getSpatialMemory(): SpatialMemoryController {
     return this.v5Handlers.spatialMemory;
+  }
+  getExecutionEngine(): ExecutionEngineRpcController {
+    return this.v5Handlers.executionEngine;
   }
   getHomeCluster(): HomeClusterController {
     return this.v5Handlers.homeCluster;
@@ -3325,6 +3330,7 @@ export class AstraDaemon {
       this.v5Handlers.memoryV7.releaseLockedCaches();
       this.v5Handlers.proactivityV7.releaseLockedCaches();
       this.v5Handlers.spatialMemory.releaseLockedCaches();
+      this.v5Handlers.executionEngine.releaseLockedCaches();
       await this.v5Handlers.homeCluster.dispose().catch(() => undefined);
       await this.v5Handlers.realtimeReflex.dispose().catch(() => undefined);
       await this.screenTimeline?.stop().catch(() => undefined);

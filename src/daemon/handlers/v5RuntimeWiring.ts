@@ -70,6 +70,10 @@ import {
   type HardwareAuthConciergeController,
 } from "./hardwareAuthConciergeHandlers.ts";
 import {
+  createExecutionEngineHandlers,
+  type ExecutionEngineRpcController,
+} from "./executionEngineHandlers.ts";
+import {
   createSpatialMemoryHandlers,
   type SpatialMemoryController,
 } from "./spatialMemoryHandlers.ts";
@@ -130,6 +134,7 @@ export interface V5RuntimeHandlers {
   readonly realtimeReflex: RealtimeReflexController;
   readonly hardwareAuthConcierge: HardwareAuthConciergeController;
   readonly spatialMemory: SpatialMemoryController;
+  readonly executionEngine: ExecutionEngineRpcController;
   readonly homeCluster: HomeClusterController;
   buildRpcHandlers(): Record<string, DaemonRpcHandler>;
 }
@@ -258,6 +263,13 @@ export function createV5RuntimeHandlers(deps: V5RuntimeWiringDeps): V5RuntimeHan
     ...(deps.getMemoryOs ? { getMemoryOs: deps.getMemoryOs } : {}),
     ...(deps.getErasureReceiptStore ? { getErasureReceiptStore: deps.getErasureReceiptStore } : {}),
   });
+  const executionEngine = createExecutionEngineHandlers({
+    config: deps.config,
+    dataPath: deps.dataPath,
+    getEncryptedStore: deps.getEncryptedStore,
+    isLocked: deps.isLocked,
+    getGameWatch: deps.getGameWatch,
+  });
   const homeCluster = createHomeClusterHandlers({
     config: deps.config,
     dataPath: deps.dataPath,
@@ -278,6 +290,7 @@ export function createV5RuntimeHandlers(deps: V5RuntimeWiringDeps): V5RuntimeHan
     realtimeReflex,
     hardwareAuthConcierge,
     spatialMemory,
+    executionEngine,
     homeCluster,
     buildRpcHandlers: () => ({
       ...roomProtocols.buildRpcHandlers(),
@@ -293,6 +306,7 @@ export function createV5RuntimeHandlers(deps: V5RuntimeWiringDeps): V5RuntimeHan
       ...realtimeReflex.buildRpcHandlers(),
       ...hardwareAuthConcierge.buildRpcHandlers(),
       ...spatialMemory.buildRpcHandlers(),
+      ...executionEngine.buildRpcHandlers(),
       ...homeCluster.buildRpcHandlers(),
     }),
   };

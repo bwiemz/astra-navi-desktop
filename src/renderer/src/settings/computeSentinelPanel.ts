@@ -1,7 +1,13 @@
 import type { AudioRuntimeTierId } from "../../../core/audioRuntimeTiers.ts";
 import type { GpuQuantProfile } from "../../../core/gpuQuantSupport.ts";
 import type { SettingsBridge } from "../../../shared/settings.ts";
-import type { ComputeSentinelStatusView } from "../../../shared/v62ComputeAudioIpc.ts";
+import type {
+  ComputeSentinelStatusView,
+  ExecutionEngineActionResult,
+  ExecutionEngineBridge,
+  ExecutionEngineProfileIdView,
+  ExecutionEngineStatusView,
+} from "../../../shared/v62ComputeAudioIpc.ts";
 import { ipcErrorText, stamp } from "./dom.ts";
 
 export interface ComputeSentinelPanelHandle {
@@ -315,9 +321,199 @@ export function mountComputeSentinelPanel(
       });
   });
 
+  const engine = api.executionEngine ? mountExecutionEngineSection(api.executionEngine) : null;
+
   if (options?.autoLoad !== false) {
     void refresh();
+    void engine?.refresh();
   }
 
+  return {
+    refresh: async () => {
+      await refresh();
+      await engine?.refresh();
+    },
+  };
+}
+
+const PROFILE_LABELS: Readonly<Record<string, string>> = {
+  "speculative-ar-default": "Speculative AR (default)",
+  "lumine2-streaming": "Lumine 2 streaming",
+  "rwkv7-o1-recurrent": "RWKV-7 O(1)-VRAM recurrent",
+  "block-diffusion-optin": "Block-diffusion (gated)",
+};
+
+function listItem(title: string, detail: string, ok?: boolean): HTMLLIElement {
+  const li = document.createElement("li");
+  const strong = document.createElement("strong");
+  strong.textContent = title;
+  const meta = document.createElement("span");
+  meta.className = "why";
+  meta.textContent = ` · ${detail}`;
+  li.append(strong, meta);
+  if (ok !== undefined) li.dataset["ok"] = ok ? "true" : "false";
+  return li;
+}
+
+/**
+ * Phase v8.2 Track 1 *Compute → Execution Engine* controller: live capability probe, gated
+ * profile selection with fallback reason, Lumine 2 / Second Thought telemetry, and RWKV-7
+ * encrypted snapshot status/clear. Safe DOM only (`createElement` + `textContent`).
+ */
+export function mountExecutionEngineSection(api: ExecutionEngineBridge): { refresh(): Promise<void> } | null {
+  const root = document.getElementById("execution-engine-root");
+  if (!root) return null;
+  const activeBadge = document.getElementById("ee-active-badge");
+  const fallbackBadge = document.getElementById("ee-fallback-badge");
+  const select = document.getElementById("ee-profile-select") as HTMLSelectElement | null;
+  const probeBtn = document.getElementById("ee-probe-btn");
+  const applyBtn = document.getElementById("ee-apply-btn");
+  const statusLine = document.getElementById("ee-status-line");
+  const capsList = document.getElementById("ee-caps-list");
+  const gatesList = document.getElementById("ee-gates-list");
+  const lumineLine = document.getElementById("ee-lumine-line");
+  const stToggle = document.getElementById("ee-second-thought-toggle") as HTMLInputElement | null;
+  const stSelfTestBtn = document.getElementById("ee-second-thought-selftest-btn");
+  const stLine = document.getElementById("ee-second-thought-line");
+  const rwkvClearBtn = document.getElementById("ee-rwkv-clear-btn");
+  const rwkvLine = document.getElementById("ee-rwkv-line");
+  const rwkvList = document.getElementById("ee-rwkv-snapshots-list");
+  const auditList = document.getElementById("ee-audit-list");
+
+  const render = (v: ExecutionEngineStatusView, note?: { text: string; error?: boolean }): void => {
+    if (activeBadge) {
+      activeBadge.textContent = `Active: ${PROFILE_LABELS[v.activeProfile] ?? v.activeProfile}`;
+      activeBadge.dataset["activeProfile"] = v.activeProfile;
+    }
+    if (fallbackBadge) {
+      fallbackBadge.textContent = v.fallbackOccurred
+        ? `Fallback from ${PROFILE_LABELS[v.requestedProfile] ?? v.requestedProfile}`
+        : "No fallback";
+      fallbackBadge.dataset["fallback"] = v.fallbackOccurred ? "true" : "false";
+      fallbackBadge.classList.toggle("mcp-badge-off", v.fallbackOccurred);
+    }
+    if (select && document.activeElement !== select) select.value = v.requestedProfile;
+    if (statusLine) {
+      const c = v.capabilities;
+      statusLine.textContent = note
+        ? note.text
+        : v.vaultLocked
+          ? "Vault locked: unlock to probe or change the execution engine."
+          : v.fallbackReason ??
+            (c.probed ? `Probed ${c.versionLine ?? "llama-server"}.` : "Not probed yet (zero subprocesses until you click Probe).");
+      statusLine.classList.toggle("failed", Boolean(note?.error));
+    }
+    if (capsList) {
+      const c = v.capabilities;
+      capsList.replaceChildren(
+        listItem("Probe", c.probed ? `${c.versionLine ?? "llama-server"}` : "not probed", c.probed),
+        listItem("Block-diffusion", `${c.supportsBlockDiffusion ? "supported" : "absent"} — ${c.blockDiffusionReason}`, c.supportsBlockDiffusion),
+        listItem("RWKV-7", `${c.supportsRwkv7 ? "verified" : "absent"} — ${c.rwkv7Reason}`, c.supportsRwkv7),
+        listItem("FP8 KV", c.supportsFp8Kv ? "advertised" : `absent (q8_0 fallback; KV types: ${c.kvCacheTypes.join(", ") || "unknown"})`, c.supportsFp8Kv),
+        listItem("MTP (draft-mtp)", c.supportsMtp ? "advertised" : "absent", c.supportsMtp),
+        listItem("AOT warmup (--warmup)", c.supportsAotWarmup ? "advertised" : "absent", c.supportsAotWarmup),
+        listItem("GBNF grammar", c.supportsGbnf ? "advertised" : "absent", c.supportsGbnf),
+      );
+      capsList.dataset["blockDiffusion"] = String(c.supportsBlockDiffusion);
+      capsList.dataset["rwkv7"] = String(c.supportsRwkv7);
+      capsList.dataset["probed"] = String(c.probed);
+    }
+    if (gatesList) {
+      gatesList.replaceChildren(
+        ...v.gates.map((g) => listItem(PROFILE_LABELS[g.profile] ?? g.profile, `${g.selectable ? "selectable" : "gated"} — ${g.reason}`, g.selectable)),
+      );
+    }
+    if (lumineLine) {
+      const a = v.lumine.aotWarmup;
+      const validity = v.lumine.lastShortlistValidity;
+      lumineLine.textContent = `Lumine 2: AOT warmup ${a.warmed ? `done (${a.lastWarmupMs ?? 0} ms)` : "idle"} · ${v.lumine.actionVocabSize} action vocab · shortlist GBNF validity ${validity === null ? "not measured" : `${(validity * 100).toFixed(1)}%`} · launch ${v.launchPlan.args.join(" ") || "(defaults)"}.`;
+    }
+    const st = v.secondThought;
+    if (stToggle) stToggle.checked = st.enabled;
+    if (stLine && !note) {
+      stLine.textContent = `Second Thought ${st.enabled ? "on" : "off"} · ${st.hits} hits / ${st.misses} misses · ${st.blockedSideEffects} writes refused · ${st.committedSideEffects} committed side effects.`;
+    }
+    const r = v.rwkv.snapshots;
+    if (rwkvLine) {
+      rwkvLine.textContent = `${r.snapshotCount} snapshots in ${r.sealedFile} · ${r.plaintextBytesOnDisk} plaintext bytes on disk · O(1) state invariant ${v.rwkv.constantStateInvariant ? "holds" : "violated"}.`;
+      rwkvLine.dataset["snapshotCount"] = String(r.snapshotCount);
+    }
+    if (rwkvList) {
+      rwkvList.replaceChildren(
+        ...r.snapshots.map((m) => listItem(m.label, `${m.tokenCount} tokens · state ${m.stateBytes} B · ${m.modelId}`)),
+      );
+    }
+    if (auditList) {
+      auditList.replaceChildren(
+        ...v.weightAudit.map((e) => listItem(e.id, `${e.status} · ${e.spdxLicense} · ${e.runnableOnMainlineLlamaServer ? "mainline llama-server arch" : "no mainline llama-server runtime"}`, e.status === "verified")),
+      );
+    }
+  };
+
+  const handle = (p: Promise<ExecutionEngineActionResult>, okText: (r: ExecutionEngineActionResult) => string, errText: string): void => {
+    void p
+      .then((res) => {
+        render(res.status, res.ok ? { text: okText(res) } : { text: res.error ?? errText, error: true });
+        stamp(res.ok ? okText(res) : (res.error ?? errText), !res.ok);
+      })
+      .catch((error: unknown) => {
+        const msg = ipcErrorText(error, errText);
+        if (statusLine) {
+          statusLine.textContent = msg;
+          statusLine.classList.add("failed");
+        }
+        stamp(msg, true);
+      });
+  };
+
+  select?.addEventListener("change", () => {
+    if (!statusLine) return;
+    const chosen = PROFILE_LABELS[select.value] ?? select.value;
+    statusLine.textContent = `Selected ${chosen}. Click Apply Engine Profile to evaluate gates and save.`;
+    statusLine.classList.remove("failed");
+  });
+  probeBtn?.addEventListener("click", () => {
+    if (statusLine) statusLine.textContent = "Probing installed llama-server…";
+    handle(api.probe(), (r) => `Probe complete: ${r.status.capabilities.versionLine ?? "llama-server"} · active ${PROFILE_LABELS[r.status.activeProfile] ?? r.status.activeProfile}.`, "llama-server probe failed.");
+  });
+  applyBtn?.addEventListener("click", () => {
+    const profile = (select?.value ?? "speculative-ar-default") as ExecutionEngineProfileIdView;
+    handle(
+      api.select(profile),
+      (r) => (r.status.fallbackOccurred ? r.status.fallbackReason ?? "Fell back to speculative AR." : `Execution engine active: ${PROFILE_LABELS[r.status.activeProfile] ?? r.status.activeProfile}.`),
+      "Could not apply execution engine profile.",
+    );
+  });
+  stToggle?.addEventListener("change", () => {
+    handle(api.setSecondThought({ enabled: stToggle.checked }), (r) => `Second Thought ${r.status.secondThought.enabled ? "enabled" : "disabled"}.`, "Could not update Second Thought.");
+  });
+  stSelfTestBtn?.addEventListener("click", () => {
+    void api
+      .setSecondThought({ selfTest: true })
+      .then((res) => {
+        render(res.status);
+        const t = res.selfTest;
+        const text = t
+          ? `Self-test: hit ${t.hitCommitted ? "committed" : "missed"} · mismatch ${t.mismatchAborted ? "aborted" : "NOT aborted"} · ${t.blockedSideEffects} writes refused · ${t.readOnlyToolCalls} read-only calls · ${t.committedSideEffects} committed side effects.`
+          : (res.error ?? "Self-test unavailable.");
+        if (stLine) {
+          stLine.textContent = text;
+          stLine.classList.toggle("failed", !res.ok);
+        }
+        stamp(text, !res.ok);
+      })
+      .catch((error: unknown) => stamp(ipcErrorText(error, "Second Thought self-test failed."), true));
+  });
+  rwkvClearBtn?.addEventListener("click", () => {
+    handle(api.clearRwkvSnapshots(), (r) => (r.removed ? "Encrypted RWKV-7 snapshots cleared." : "No RWKV-7 snapshots to clear."), "Could not clear RWKV-7 snapshots.");
+  });
+
+  const refresh = async (): Promise<void> => {
+    try {
+      render(await api.status());
+    } catch (error) {
+      if (statusLine) statusLine.textContent = ipcErrorText(error, "Could not load Execution Engine status.");
+    }
+  };
   return { refresh };
 }

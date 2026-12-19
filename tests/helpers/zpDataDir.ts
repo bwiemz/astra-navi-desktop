@@ -847,6 +847,10 @@ export const SEALED_FILES: readonly (readonly [string, string])[] = [
     "her opt-in local-only encrypted 3D semantic object-memory SQLite store (zero raw video retention)",
   ],
   [
+    "rwkv-state-snapshots",
+    "her opt-in encrypted RWKV-7 O(1) recurrent-state snapshots (zero plaintext state bytes on disk)",
+  ],
+  [
     "cluster-failover",
     "her machine-local encrypted SQLite home-cluster turn/tool failover checkpoints and per-node circuit-breaker history",
   ],

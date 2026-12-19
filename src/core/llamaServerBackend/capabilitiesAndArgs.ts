@@ -1,8 +1,8 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { createReadStream, lstatSync, statSync } from "node:fs";
+import { createReadStream, existsSync, lstatSync, statSync } from "node:fs";
 import { createServer } from "node:net";
-import { basename, parse, resolve, sep } from "node:path";
+import { basename, dirname, join, parse, resolve, sep } from "node:path";
 import {
   resolveEffectiveQuantProfile,
   type EffectiveQuantProfileResolution,
@@ -26,6 +26,7 @@ import {
   type LlamaCliKvPrecision,
   type LlamaCliSupportedFlags,
 } from "../models.ts";
+import { verifyRwkv7GgufWeights } from "../rwkvRecurrentProfile.ts";
 import { buildLlamaServerEnv } from "../visionSidecar.ts";
 import {
   checkOmniInferenceModelLicense,
@@ -981,4 +982,164 @@ export async function verifyManagedLoraFile(
     return { ok: true, resolvedPath, actualSha256 };
   }
   return { ok: true, resolvedPath, actualSha256: null };
+}
+
+// ─── Phase v8.2 Track 1: execution-engine capability probe ──────────────────────
+
+/** Help-text flags that would indicate mainline `llama-server` block-diffusion decoding. */
+const BLOCK_DIFFUSION_SERVER_FLAGS = [
+  "--diffusion-steps",
+  "--diffusion-block-length",
+  "--diffusion-algorithm",
+  "--block-diffusion",
+] as const;
+
+export interface ExecutionEngineHelpFlags {
+  readonly supportsBlockDiffusion: boolean;
+  readonly supportsFp8Kv: boolean;
+  readonly supportsMtp: boolean;
+  readonly supportsAotWarmup: boolean;
+  readonly supportsGbnf: boolean;
+  readonly supportsNgramMod: boolean;
+  readonly supportsSpecDraftNMax: boolean;
+  readonly supportsSlotSavePath: boolean;
+  readonly specTypes: readonly string[];
+  readonly kvCacheTypes: readonly string[];
+  /** Speculative drafters that are themselves block-diffusion models (e.g. `draft-dflash`). */
+  readonly blockDiffusionDraftSpecTypes: readonly string[];
+}
+
+function parseHelpList(helpText: string, flagRe: RegExp): string[] {
+  const m = flagRe.exec(helpText);
+  if (!m?.[1]) return [];
+  return m[1]
+    .split(/[,\s]+/)
+    .map((t) => t.trim().toLowerCase())
+    .filter((t) => /^[a-z0-9_.-]{1,32}$/.test(t));
+}
+
+/** Parses `llama-server --help` for the v8.2 execution-engine capability flags. */
+export function parseExecutionEngineHelpOutput(helpText: string): ExecutionEngineHelpFlags {
+  const kvSpec = probeKvAndSpeculativeCapabilities(helpText);
+  const specTypes = parseHelpList(helpText, /--spec-type\s+([a-z0-9_,-]{3,400})/i);
+  const kvCacheTypes = parseHelpList(
+    helpText,
+    /--cache-type-k\s+TYPE[\s\S]{0,120}?allowed values:\s*([a-z0-9_, ]{3,200})/i,
+  );
+  const fp8Names = new Set(["f8_e4m3", "fp8_e4m3", "fp8", "e4m3"]);
+  return {
+    supportsBlockDiffusion: BLOCK_DIFFUSION_SERVER_FLAGS.some((f) => hasHelpFlag(helpText, f)),
+    supportsFp8Kv: kvCacheTypes.some((t) => fp8Names.has(t)),
+    supportsMtp: specTypes.includes("draft-mtp"),
+    supportsAotWarmup: hasHelpFlag(helpText, "--warmup"),
+    supportsGbnf: hasHelpFlag(helpText, "--grammar"),
+    supportsNgramMod: specTypes.includes("ngram-mod") || kvSpec.supportsNgramMod === true,
+    supportsSpecDraftNMax: kvSpec.supportsSpecDraftNMax === true,
+    supportsSlotSavePath: hasHelpFlag(helpText, "--slot-save-path"),
+    specTypes,
+    kvCacheTypes,
+    blockDiffusionDraftSpecTypes: specTypes.filter((t) => /dflash|diffusion/.test(t)),
+  };
+}
+
+export interface ExecutionEngineCapabilities extends ExecutionEngineHelpFlags {
+  readonly probed: boolean;
+  readonly binaryPath: string | null;
+  readonly versionLine: string | null;
+  /** Sibling `llama-diffusion-cli` (example CLI, NOT server decoding) present on disk. */
+  readonly diffusionCliPresent: boolean;
+  readonly supportsRwkv7: boolean;
+  readonly rwkv7Reason: string;
+  readonly rwkv7StateBytes: number | null;
+  readonly blockDiffusionReason: string;
+  readonly probedAtMs: number;
+}
+
+export function unprobedExecutionEngineCapabilities(reason: string): ExecutionEngineCapabilities {
+  return {
+    probed: false,
+    binaryPath: null,
+    versionLine: null,
+    supportsBlockDiffusion: false,
+    supportsFp8Kv: false,
+    supportsMtp: false,
+    supportsAotWarmup: false,
+    supportsGbnf: false,
+    supportsNgramMod: false,
+    supportsSpecDraftNMax: false,
+    supportsSlotSavePath: false,
+    specTypes: [],
+    kvCacheTypes: [],
+    blockDiffusionDraftSpecTypes: [],
+    diffusionCliPresent: false,
+    supportsRwkv7: false,
+    rwkv7Reason: reason,
+    rwkv7StateBytes: null,
+    blockDiffusionReason: reason,
+    probedAtMs: 0,
+  };
+}
+
+/**
+ * Probes the installed `llama-server` (`--help` + `--version`, `execFile`, zero shell, bounded
+ * timeout) and an optional opt-in RWKV-7 GGUF header. RWKV-7 is reported supported only when the
+ * binary probed cleanly AND the configured GGUF header is verified as `rwkv7`; block-diffusion is
+ * reported only when the server itself advertises diffusion decoding flags.
+ */
+export async function probeExecutionEngineCapabilities(
+  binaryPath: string | null,
+  options?: {
+    readonly execFileImpl?: ExecFileHelpFn;
+    readonly timeoutMs?: number;
+    readonly rwkvModelPath?: string | null;
+    readonly nowMs?: () => number;
+  },
+): Promise<ExecutionEngineCapabilities> {
+  const now = options?.nowMs ?? Date.now;
+  if (!binaryPath) return unprobedExecutionEngineCapabilities("No llama-server binary found.");
+  const timeout = Math.max(250, Math.min(10_000, Math.trunc(options?.timeoutMs ?? HELP_PROBE_DEFAULT_TIMEOUT_MS)));
+  const runner = options?.execFileImpl ?? defaultExecFileHelp;
+  const execOpts = {
+    timeout,
+    maxBuffer: HELP_PROBE_MAX_BUFFER_BYTES,
+    windowsHide: true as const,
+    env: buildLlamaServerEnv(binaryPath, "0"),
+  };
+  let helpText: string;
+  try {
+    const { stdout, stderr } = await runner(binaryPath, ["--help"], execOpts);
+    helpText = `${stdout}\n${stderr}`;
+  } catch {
+    return { ...unprobedExecutionEngineCapabilities("llama-server --help probe failed."), binaryPath };
+  }
+  if (!hasHelpFlag(helpText, "--ctx-size") && !hasHelpFlag(helpText, "--port")) {
+    return { ...unprobedExecutionEngineCapabilities("Binary did not print llama-server help."), binaryPath };
+  }
+  let versionLine: string | null;
+  try {
+    const { stdout, stderr } = await runner(binaryPath, ["--version"], execOpts);
+    versionLine = `${stdout}\n${stderr}`.split(/\r?\n/).find((l) => /version/i.test(l))?.trim().slice(0, 160) ?? null;
+  } catch {
+    versionLine = null;
+  }
+  const flags = parseExecutionEngineHelpOutput(helpText);
+  const exeSuffix = process.platform === "win32" ? ".exe" : "";
+  const diffusionCliPresent = existsSync(join(dirname(binaryPath), `llama-diffusion-cli${exeSuffix}`));
+  const rwkv = await verifyRwkv7GgufWeights(options?.rwkvModelPath ?? null);
+  return {
+    ...flags,
+    probed: true,
+    binaryPath,
+    versionLine,
+    diffusionCliPresent,
+    supportsRwkv7: rwkv.verified,
+    rwkv7Reason: rwkv.reason,
+    rwkv7StateBytes: rwkv.stateBytes,
+    blockDiffusionReason: flags.supportsBlockDiffusion
+      ? "llama-server advertises block-diffusion decoding flags."
+      : `Installed llama-server advertises no block-diffusion decoding flags${
+          diffusionCliPresent ? " (llama-diffusion-cli is an example CLI, not server decoding)" : ""
+        }${flags.blockDiffusionDraftSpecTypes.length > 0 ? `; ${flags.blockDiffusionDraftSpecTypes.join("/")} is a speculative drafter, not Fast-dLLM v2 decoding` : ""}.`,
+    probedAtMs: now(),
+  };
 }
