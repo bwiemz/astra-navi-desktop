@@ -247,6 +247,18 @@ export interface RevokeDeviceEverywhereResult {
   readonly hookNotified: boolean;
 }
 
+export interface StationTlsTelemetry {
+  readonly mode: "hybrid-compatible" | "strict-pqc-only";
+  readonly modeLabel: string;
+  readonly strictPqcOnly: boolean;
+  readonly minVersion: "TLSv1.3";
+  readonly ecdhCurve: string;
+  readonly pqcConnections: number;
+  readonly classicalTls13Connections: number;
+  readonly rejectedConnections: number;
+  readonly lastNegotiatedGroup: string | null;
+}
+
 export interface StationSayOptions {
   /** True when the remote turn originated from a Station voice/PTT route (`WhisperInject` audio taint). */
   readonly audioTaint?: boolean;
@@ -393,6 +405,12 @@ export interface StationDeps {
   localAddresses?(): string[];
   /** Advertise `_astranavi._tcp.local` over mDNS while running (default true outside mocked certs). */
   mdns?: boolean;
+  /**
+   * When `true`, Station refuses classical-only TLS 1.3 (`X25519`/`P-256`) phone/watch/browser
+   * clients and requires hybrid `X25519MLKEM768` exclusively. Defaults to `false` (hybrid PQC
+   * preferred first with seamless TLS 1.3 `X25519`/`P-256` fallback for mobile/XR/browser clients).
+   */
+  strictPqcOnly?: boolean;
   /** Optional initial `handsOff` state (blocks remote voice stream upgrades until cleared). */
   handsOff?: boolean;
   /** Optional external `handsOff` predicate evaluated alongside `station.setHandsOff()`. */

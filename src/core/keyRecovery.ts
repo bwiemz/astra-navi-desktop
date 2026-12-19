@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { randomBytes, timingSafeEqual } from "node:crypto";
 import { lstatSync } from "node:fs";
 import {
   chmod,
@@ -41,6 +41,7 @@ import {
 import {
   combineSlip39Shares,
   generateSlip39Shares,
+  Slip39Error,
   type Slip39GenerationResult,
   type Slip39GroupSpec,
 } from "./slip39Recovery.ts";
@@ -930,5 +931,155 @@ export function splitRecoveryKeyToSlip39Shards(options: {
     });
   } finally {
     zeroBuffer(keyBuf);
+  }
+}
+
+export type VerifySlip39VaultResult =
+  | {
+      readonly ok: true;
+      readonly unlocksRealVault: true;
+      readonly recoveredBits: number;
+      readonly fingerprintSha256: string;
+      readonly matchesExpected: boolean | null;
+      readonly identifier: number;
+      readonly groupThreshold: number;
+      readonly groupCount: number;
+      readonly usedGroupsCount: number;
+      readonly usedSharesCount: number;
+    }
+  | {
+      readonly ok: false;
+      readonly unlocksRealVault: false;
+      readonly errorCode: string;
+      readonly error: string;
+    };
+
+/**
+ * Reconstructs the 256-bit recovery secret from two-level SLIP-0039 shards and verifies it
+ * directly against the ACTUAL sealed vault (`key-slots.json` / `recovery-envelope.json` +
+ * ciphertext in `dataDir`). Unconditionally zeroizes both the reconstructed secret and the
+ * unwrapped vault master key in `finally` before returning.
+ */
+export async function verifySlip39ShardsAgainstVault(options: {
+  readonly dataDir: string;
+  readonly mnemonics: readonly string[];
+  readonly passphrase?: string;
+  readonly expectedFingerprintSha256?: string | null;
+  readonly keyFileName?: string;
+  readonly secretBackend?: LocalSecretBackendProbe;
+}): Promise<VerifySlip39VaultResult> {
+  const resolvedDir = resolve(options.dataDir);
+  const cleanMnemonics = options.mnemonics
+    .filter((m): m is string => typeof m === "string")
+    .map((m) => m.trim())
+    .filter(Boolean);
+  const expectedFp =
+    typeof options.expectedFingerprintSha256 === "string" &&
+    /^[0-9a-f]{64}$/i.test(options.expectedFingerprintSha256.trim())
+      ? options.expectedFingerprintSha256.trim().toLowerCase()
+      : null;
+
+  let combined: ReturnType<typeof combineSlip39Shares>;
+  try {
+    combined = combineSlip39Shares(cleanMnemonics, options.passphrase ?? "");
+  } catch (err: unknown) {
+    return {
+      ok: false,
+      unlocksRealVault: false,
+      errorCode: err instanceof Slip39Error ? err.code : "RECOVERY_FAILED",
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+
+  let unwrappedMasterKey: Buffer | null = null;
+  try {
+    const recoveredBits = combined.masterSecret.length * 8;
+    if (combined.masterSecret.length !== KEY_LENGTH) {
+      return {
+        ok: false,
+        unlocksRealVault: false,
+        errorCode: "INVALID_KEY_LENGTH",
+        error: `SLIP-0039 shards recovered a ${recoveredBits}-bit secret; encrypted vault requires a 256-bit recovery key.`,
+      };
+    }
+
+    // 1. Primary sealed vault recovery slot in key-slots.json
+    unwrappedMasterKey = openRecoveryKeySlot(resolvedDir, combined.masterSecret);
+
+    // 2. Fallback: passphrase-sealed recovery-envelope.json if present
+    if (unwrappedMasterKey === null && hasRecoveryEnvelope(resolvedDir)) {
+      try {
+        const envelopeRaw = (
+          await readFileNoFollow(join(resolvedDir, RECOVERY_ENVELOPE_FILE))
+        ).toString("utf8");
+        unwrappedMasterKey = unsealRecoveryEnvelopePayload(
+          envelopeRaw,
+          formatRecoveryKey(combined.masterSecret),
+        );
+      } catch {
+        unwrappedMasterKey = null;
+      }
+    }
+
+    // 3. Fallback: shards split a raw exported master key matching key-slots.json keyCheck
+    if (
+      unwrappedMasterKey === null &&
+      keySlotsStateFor(resolvedDir, combined.masterSecret) === "match"
+    ) {
+      unwrappedMasterKey = Buffer.from(combined.masterSecret);
+    }
+
+    if (unwrappedMasterKey === null) {
+      return {
+        ok: false,
+        unlocksRealVault: false,
+        errorCode: "VAULT_MISMATCH",
+        error: "These shards do not unlock the current vault recovery envelope.",
+      };
+    }
+
+    // Verify the unwrapped master key actually decrypts the vault's sealed files / her.db.
+    try {
+      const candidate = new EncryptedStore({
+        dataDir: resolvedDir,
+        key: unwrappedMasterKey,
+        keyFileName: options.keyFileName,
+        secretBackend: options.secretBackend,
+      });
+      candidate.verifyKeyAccess();
+    } catch {
+      return {
+        ok: false,
+        unlocksRealVault: false,
+        errorCode: "VAULT_MISMATCH",
+        error: "These shards do not unlock the current vault recovery envelope.",
+      };
+    }
+
+    const matchesExpected =
+      expectedFp === null
+        ? null
+        : timingSafeEqual(
+            Buffer.from(combined.fingerprintSha256, "hex"),
+            Buffer.from(expectedFp, "hex"),
+          );
+
+    return {
+      ok: true,
+      unlocksRealVault: true,
+      recoveredBits,
+      fingerprintSha256: combined.fingerprintSha256,
+      matchesExpected,
+      identifier: combined.identifier,
+      groupThreshold: combined.groupThreshold,
+      groupCount: combined.groupCount,
+      usedGroupsCount: combined.usedGroupsCount,
+      usedSharesCount: combined.usedSharesCount,
+    };
+  } finally {
+    zeroBuffer(combined.masterSecret);
+    if (unwrappedMasterKey !== null) {
+      zeroBuffer(unwrappedMasterKey);
+    }
   }
 }

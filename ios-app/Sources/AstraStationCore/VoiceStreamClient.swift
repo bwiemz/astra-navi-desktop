@@ -1,4 +1,5 @@
 import Foundation
+import Security
 
 /// Audio codec negotiated over the pinned `wss://.../api/voice/stream` voice transport.
 public enum VoiceStreamCodec: String, Codable, Equatable, Sendable {
@@ -194,6 +195,7 @@ final class PinnedURLSessionWebSocketTask: VoiceStreamSocketTask, @unchecked Sen
         config.urlCredentialStorage = nil
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.waitsForConnectivity = false
+        config.tlsMinimumSupportedProtocolVersion = .TLSv13
 
         let pinnedSession = URLSession(
             configuration: config,

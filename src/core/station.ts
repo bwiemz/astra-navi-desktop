@@ -24,7 +24,16 @@ import type { PinnedMissionView } from "./missionPlan.ts";
 import { MoodStateChannel, type LiveMoodSnapshot } from "./moodStream.ts";
 import type { PostureHint } from "./multimodal.ts";
 import type { CameraBorrowPurpose } from "./phone.ts";
-import { assertPqcTlsHandshake, buildPqcTlsServerOptions } from "./pqcTls.ts";
+import {
+  assertPqcTlsHandshake,
+  buildHybridCompatibleTlsServerOptions,
+  buildPqcTlsServerOptions,
+  parseClientHelloOfferedGroups,
+  PQC_TLS_HYBRID_COMPAT_GROUPS,
+  PQC_TLS_HYBRID_GROUP,
+  PQC_TLS_MIN_VERSION,
+  resolveServerNegotiatedGroup,
+} from "./pqcTls.ts";
 import { SealedDocument } from "./sealedFile.ts";
 import { StationAccount } from "./stationAccount.ts";
 import {
@@ -200,6 +209,7 @@ import {
   type StationDeps,
   type StationEvent,
   type StationSayOptions,
+  type StationTlsTelemetry,
   type StoredDevice,
   type TakeoverEntry,
   type VoiceTicketEntry,
@@ -244,6 +254,7 @@ export {
   type StationDeps,
   type StationEvent,
   type StationSayOptions,
+  type StationTlsTelemetry,
   type VoiceStreamAudioFrame,
   type VoiceStreamTurnContext,
   type VoiceStreamTurnHandler,
@@ -333,6 +344,12 @@ export class Station {
   private readonly continuityHubInstance: StationContinuityHub;
   /** The paired devices: sealed when there is a store, otherwise `devices.json` in `dir`. */
   private readonly devicesDocument: SealedDocument;
+  private readonly strictPqcOnly: boolean;
+  private readonly clientHelloGroupsBySocket = new WeakMap<object, string[]>();
+  private tlsPqcConnections = 0;
+  private tlsClassical13Connections = 0;
+  private tlsRejectedConnections = 0;
+  private tlsLastNegotiatedGroup: string | null = null;
 
   private readonly approvalsHost: ApprovalsInboxHost;
   private readonly companionHost: CompanionRoutesHost;
@@ -343,6 +360,7 @@ export class Station {
   constructor(deps: StationDeps) {
     this.deps = deps;
     this.handsOffActive = deps.handsOff === true;
+    this.strictPqcOnly = deps.strictPqcOnly === true;
     this.account = new StationAccount({
       dir: deps.dir,
       now: () => this.now(),
@@ -729,6 +747,23 @@ export class Station {
     return this.running ? this.listeningPort : 0;
   }
 
+  /** Live per-connection TLS 1.3 compatibility mode and negotiated key-exchange telemetry. */
+  tlsTelemetry(): StationTlsTelemetry {
+    return {
+      mode: this.strictPqcOnly ? "strict-pqc-only" : "hybrid-compatible",
+      modeLabel: this.strictPqcOnly
+        ? "Strict PQC-only (X25519MLKEM768 exclusively; older phones without ML-KEM cannot connect)"
+        : "TLS 1.3 Hybrid PQC Preferred (X25519MLKEM768 + phone-compatible X25519/P-256 fallback)",
+      strictPqcOnly: this.strictPqcOnly,
+      minVersion: PQC_TLS_MIN_VERSION,
+      ecdhCurve: this.strictPqcOnly ? PQC_TLS_HYBRID_GROUP : PQC_TLS_HYBRID_COMPAT_GROUPS,
+      pqcConnections: this.tlsPqcConnections,
+      classicalTls13Connections: this.tlsClassical13Connections,
+      rejectedConnections: this.tlsRejectedConnections,
+      lastNegotiatedGroup: this.tlsLastNegotiatedGroup,
+    };
+  }
+
   /** Makes the certificate when there is none yet, loads the paired devices, and starts answering. */
   async start(): Promise<void> {
     if (this.server) return;
@@ -751,14 +786,17 @@ export class Station {
     await this.account.load();
     if (sealed) await rmdir(dir).catch(() => undefined);
 
+    const tlsBase = {
+      cert,
+      key,
+      handshakeTimeout: 10_000,
+      requestCert: true,
+      rejectUnauthorized: false,
+    };
     const server = createServer(
-      buildPqcTlsServerOptions({
-        cert,
-        key,
-        handshakeTimeout: 10_000,
-        requestCert: true,
-        rejectUnauthorized: false,
-      }),
+      this.strictPqcOnly
+        ? buildPqcTlsServerOptions(tlsBase)
+        : buildHybridCompatibleTlsServerOptions(tlsBase),
       (request, response) => {
         this.handle(request, response)
           .catch((error: unknown) => answerFailure(request, response, error))
@@ -767,8 +805,32 @@ export class Station {
     );
     server.on("secureConnection", (tlsSocket: TLSSocket) => {
       try {
-        assertPqcTlsHandshake(tlsSocket, { role: "server", context: "Station" });
+        const info = assertPqcTlsHandshake(tlsSocket, {
+          role: "server",
+          requireHybridGroup: this.strictPqcOnly,
+          context: "Station",
+        });
+        const parentSocket = (tlsSocket as unknown as { _parent?: object })._parent;
+        const offeredGroups = parentSocket
+          ? this.clientHelloGroupsBySocket.get(parentSocket)
+          : undefined;
+        const negotiatedGroup =
+          info.groupName ?? resolveServerNegotiatedGroup(offeredGroups, this.strictPqcOnly);
+        if (negotiatedGroup) {
+          this.tlsLastNegotiatedGroup = negotiatedGroup;
+        }
+        if (negotiatedGroup === PQC_TLS_HYBRID_GROUP) {
+          this.tlsPqcConnections += 1;
+        } else {
+          if (this.strictPqcOnly) {
+            this.tlsRejectedConnections += 1;
+            tlsSocket.destroy();
+            return;
+          }
+          this.tlsClassical13Connections += 1;
+        }
       } catch {
+        this.tlsRejectedConnections += 1;
         tlsSocket.destroy();
       }
     });
@@ -857,6 +919,10 @@ export class Station {
       socket.setTimeout(0);
       // 0x16 is how every TLS handshake begins.
       if (first[0] === 0x16) {
+        const offered = parseClientHelloOfferedGroups(first);
+        if (offered.length > 0) {
+          this.clientHelloGroupsBySocket.set(socket, offered);
+        }
         socket.pause();
         socket.unshift(first);
         server.emit("connection", socket);

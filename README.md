@@ -178,7 +178,7 @@ npm run package:dry                  # Print release packaging plan without buil
 ```
 
 Tests require Node.js 24+ and run strictly offline via `tests/setupNetworkGuard.ts` (loopback only,
-isolated temporary home per test file). CI runs **<!-- counts:unit -->969<!-- /counts -->** Vitest
+isolated temporary home per test file). CI runs **<!-- counts:unit -->970<!-- /counts -->** Vitest
 unit files and **<!-- counts:e2e -->108<!-- /counts -->** E2E files on Linux (counts generated from
 disk by `scripts/check-doc-counts.mjs`). See [CONTRIBUTING.md](CONTRIBUTING.md) for architecture
 guidelines and [docs/CAPABILITIES.md](docs/CAPABILITIES.md#6-repository-directory-map) for the full

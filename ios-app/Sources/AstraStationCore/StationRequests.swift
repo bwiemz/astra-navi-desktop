@@ -1,4 +1,5 @@
 import Foundation
+import Security
 
 /// The requests the phone makes of the Station, built in one place. Their shapes are the
 /// ones in `Tests/AstraStationCoreTests/Fixtures/station-outbox-protocol.json`, which the
@@ -332,6 +333,7 @@ public struct StationTransport: Sendable {
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         configuration.waitsForConnectivity = false
         configuration.timeoutIntervalForRequest = StationRequests.timeout
+        configuration.tlsMinimumSupportedProtocolVersion = .TLSv13
         return configuration
     }
 

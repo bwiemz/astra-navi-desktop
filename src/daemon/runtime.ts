@@ -594,6 +594,9 @@ export class AstraDaemon {
       },
       emitBrainEvent: (event) => this.emitBrainEvent(event),
       getAccessibilitySwitch: () => this.accessibilitySwitch,
+      onUnlockedStore: async (unlockedStore) => {
+        await this.finishBootWithUnlockedStore(unlockedStore);
+      },
     });
     this.pluginLifecycle = handlers.pluginLifecycle;
     this.agencyMission = handlers.agencyMission;
