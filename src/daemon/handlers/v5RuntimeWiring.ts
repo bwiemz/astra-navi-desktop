@@ -17,12 +17,17 @@ import type { ScreenTimelineConnector } from "../../core/memoryConnectors/screen
 import type { MemoryDreamer } from "../../core/memoryDreamer.ts";
 import type { MemoryOsStore } from "../../core/memoryOs.ts";
 import type { DeltaVisionSidecarAdapter } from "../../core/deltaVisionEngine.ts";
+import type { PlatformAdapter } from "../../core/platform/adapter.ts";
 import type { Reach } from "../../core/reach.ts";
 import type { ResourceGovernor } from "../../core/resourceGovernor.ts";
 import type { ToolSequenceGuard } from "../../core/riskRules.ts";
 import type { CompiledSkillStore } from "../../core/skillCompiler.ts";
 import type { HerStore } from "../../core/store.ts";
 import type { StationContinuityHub } from "../../core/stationContinuityWs.ts";
+import type {
+  VisionCaptureProvider,
+  VisionCaptureWindowContext,
+} from "../../core/visionCaptureLoop.ts";
 import type { DaemonRpcHandler } from "../ipcServer.ts";
 import {
   createA2aFleetHandlers,
@@ -95,6 +100,11 @@ export interface V5RuntimeWiringDeps {
   readonly getScreenTimeline?: () => ScreenTimelineConnector | null;
   readonly getVisionSidecar?: () => DeltaVisionSidecarAdapter | null;
   readonly getReach?: () => Reach | null;
+  readonly getPlatformAdapter?: () => PlatformAdapter | null;
+  readonly getScratchDir?: () => string | null;
+  readonly activeWindowProbe?: () => Promise<VisionCaptureWindowContext | null>;
+  readonly visionCaptureProvider?: VisionCaptureProvider;
+  readonly visionCaptureIntervalMs?: number;
 }
 
 export interface V5RuntimeHandlers {
@@ -196,8 +206,16 @@ export function createV5RuntimeHandlers(deps: V5RuntimeWiringDeps): V5RuntimeHan
     isLocked: deps.isLocked,
     getBrain: deps.getBrain,
     getGameWatch: deps.getGameWatch,
+    getExclusionPolicy: deps.getExclusionPolicy,
     ...(deps.getVisionSidecar ? { getVisionSidecar: deps.getVisionSidecar } : {}),
     ...(deps.getReach ? { getReach: deps.getReach } : {}),
+    ...(deps.getPlatformAdapter ? { getPlatformAdapter: deps.getPlatformAdapter } : {}),
+    ...(deps.getScratchDir ? { getScratchDir: deps.getScratchDir } : {}),
+    ...(deps.activeWindowProbe ? { activeWindowProbe: deps.activeWindowProbe } : {}),
+    ...(deps.visionCaptureProvider ? { visionCaptureProvider: deps.visionCaptureProvider } : {}),
+    ...(deps.visionCaptureIntervalMs !== undefined
+      ? { visionCaptureIntervalMs: deps.visionCaptureIntervalMs }
+      : {}),
   });
   const proactivityV7 = createProactivityV7Handlers({
     isLocked: deps.isLocked,

@@ -1639,6 +1639,9 @@ export class LlamaVisionSidecar implements VisionDescriber {
               : options.maxEdgePx,
         });
         const messages = buildVisionMessages(normalized.toString("base64"), options);
+        if (options.signal?.aborted) {
+          return null;
+        }
         const timeoutSignal = AbortSignal.timeout(
           this.opts.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
         );
@@ -1792,6 +1795,9 @@ export class LlamaVisionSidecar implements VisionDescriber {
           }),
         );
         const messages = buildFrameWindowMessages(encodedFrames, options);
+        if (options.signal?.aborted) {
+          return null;
+        }
         const timeoutSignal = AbortSignal.timeout(
           this.opts.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
         );

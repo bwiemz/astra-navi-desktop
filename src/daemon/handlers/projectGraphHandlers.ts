@@ -151,12 +151,18 @@ export function createProjectGraphHandlers(deps: ProjectGraphHandlersDeps): Proj
     const pg = requireUnlockedStore("reading project knowledge graph");
     const projects = await pg.listProjects();
     const pid = projectId?.trim() || undefined;
-    const allFacts = await pg.queryFacts({
-      ...(pid ? { projectId: pid } : {}),
-      includeSuperseded: true,
-      limit: 300,
-    });
-    const activeFacts = allFacts.filter((f) => f.supersededBy === null);
+    const [activeFacts, allFacts] = await Promise.all([
+      pg.queryFacts({
+        ...(pid ? { projectId: pid } : {}),
+        includeSuperseded: false,
+        limit: 300,
+      }),
+      pg.queryFacts({
+        ...(pid ? { projectId: pid } : {}),
+        includeSuperseded: true,
+        limit: 300,
+      }),
+    ]);
     const supersededFacts = allFacts.filter((f) => f.supersededBy !== null);
     const resolutionEpisodes = await pg.listResolutionEpisodes({
       ...(pid ? { projectId: pid } : {}),
@@ -224,8 +230,14 @@ export function createProjectGraphHandlers(deps: ProjectGraphHandlersDeps): Proj
           ...(strParam(params, "summary") ? { summary: strParam(params, "summary") } : {}),
           ...(typeof params["kind"] === "string" ? { kind: params["kind"] as ProjectFactKind } : {}),
           ...(strParam(params, "validFrom") ? { validFrom: strParam(params, "validFrom") } : {}),
-          ...(params["validTo"] === null || typeof params["validTo"] === "string"
-            ? { validTo: params["validTo"] }
+          ...(params["validTo"] === null
+            ? { validTo: null }
+            : strParam(params, "validTo")
+              ? { validTo: strParam(params, "validTo") }
+              : {}),
+          ...(strParam(params, "ingestedAt") ? { ingestedAt: strParam(params, "ingestedAt") } : {}),
+          ...(strParam(params, "supersedesId")
+            ? { supersedesId: strParam(params, "supersedesId") }
             : {}),
           ...(typeof params["source"] === "string"
             ? { source: params["source"] as ProjectFactSource }
@@ -237,6 +249,7 @@ export function createProjectGraphHandlers(deps: ProjectGraphHandlersDeps): Proj
           ...(optStrArray(params, "relatedSymbols")
             ? { relatedSymbols: optStrArray(params, "relatedSymbols") }
             : {}),
+          ...(optStrArray(params, "tags") ? { tags: optStrArray(params, "tags") } : {}),
         });
         return { ok: true, fact: res.fact, supersededIds: res.supersededIds };
       } catch (err) {
