@@ -42,6 +42,8 @@ export interface EnvironmentFacts {
   osName: string;
   desktop: string;
   commands: ReadonlySet<ProbedCommand>;
+  /** Optional verified machine hardware specs (RAM/VRAM/GPU/CPU) for pre-emission truth verification. */
+  hardwareSummary?: string;
 }
 
 async function isOnPath(command: string): Promise<boolean> {
