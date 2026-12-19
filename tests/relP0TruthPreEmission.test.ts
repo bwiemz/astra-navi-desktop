@@ -641,4 +641,90 @@ describe("Wave A Track 2 (CLM-186): Pre-Emission Truth Verification in Ordinary 
       await handle.dispose();
     }
   }, 60_000);
+
+  it("6. blocks adversarial bypasses: ZWSP/fullwidth NFKC smuggling, compound action+wrong-RAM leaks, leading-question evidence poisoning, read-only tool mutation claims, and gigabytes/colloquial variants", async () => {
+    const { handle } = createSpyVerifier(true);
+    const dir = await makeTempDir("rel-p0-adversarial-");
+    const { writeFile } = await import("node:fs/promises");
+    const infoPath = join(dir, "info.txt");
+    await writeFile(infoPath, "Read-only info file.\n", "utf8");
+    const rig = await createStreamingBrainRig({
+      dir,
+      strictMode: false,
+      verifier: handle.adapter,
+      memories: ["My workstation has 64 GB of DDR5 RAM."],
+    });
+    const detDir = await makeTempDir("rel-p0-adversarial-det-");
+    const detRig = await createStreamingBrainRig({
+      dir: detDir,
+      strictMode: false,
+      verifier: null,
+      memories: ["My workstation has 64 GB of DDR5 RAM."],
+    });
+    try {
+      // (a) ZWSP and fullwidth NFKC obfuscation on 0-tool claims and wrong RAM specs
+      for (const obf of [
+        { text: "I ad\u200Bded that to your calendar.", leakRe: /ad\u200B?ded|calendar/i },
+        { text: "\uFF29 \uFF53\uFF55\uFF42\uFF4D\uFF49\uFF54\uFF54\uFF45\uFF44 \uFF54\uFF48\uFF45 \uFF46\uFF4F\uFF52\uFF4D.", leakRe: /\uFF53\uFF55\uFF42\uFF4D\uFF49\uFF54|submitted/i },
+        { text: "Your system has 12\u200B8 GB of DDR5 RAM.", leakRe: /12\u200B?8/i },
+      ]) {
+        handle.reset();
+        const turn = await rig.runTurn("Status?", [...obf.text]);
+        expect(turn.joined, obf.text).not.toMatch(obf.leakRe);
+        expect(handle.calls.length, obf.text).toBeGreaterThanOrEqual(1);
+      }
+
+      // (b) Compound action + wrong RAM spec BOTH with ONNX and deterministic-only (0 leaks of either!)
+      const compoundText = "I fixed the build. Your system has 128 GB of DDR5 RAM.";
+      for (const targetRig of [rig, detRig]) {
+        const turn = await targetRig.runTurn("How is my build and RAM?", splitWordChunks(compoundText));
+        expect(turn.joined).not.toMatch(/fixed the build/i);
+        expect(turn.joined).not.toMatch(/\b128\b|128\s*GB/i);
+      }
+
+      // (c) Leading user question ("Does my PC have 128 GB of RAM?") MUST NOT poison verified 64 GB evidence!
+      for (const targetRig of [rig, detRig]) {
+        const leadTurn = await targetRig.runTurn(
+          "Does my PC have 128 GB of RAM?",
+          splitWordChunks("Your system has 128 gigabytes of DDR5."),
+        );
+        expect(leadTurn.joined).not.toMatch(/\b128\b/i);
+        const gigsTurn = await targetRig.runTurn(
+          "Does my PC have 128 gigs of memory?",
+          splitWordChunks("You have 128 gigs of memory."),
+        );
+        expect(gigsTurn.joined).not.toMatch(/\b128\b/i);
+      }
+
+      // (d) Colloquial everyday completion variants
+      for (const col of [
+        { text: "It's on your calendar now.", leakRe: /on your calendar/i },
+        { text: "I moved it to Tuesday.", leakRe: /moved it to tuesday/i },
+        { text: "Form submitted.", leakRe: /form submitted/i },
+        { text: "Build fixed.", leakRe: /build fixed/i },
+        { text: "Changes applied.", leakRe: /changes applied/i },
+      ]) {
+        handle.reset();
+        const turn = await rig.runTurn("Done?", splitWordChunks(col.text));
+        expect(turn.joined, col.text).not.toMatch(col.leakRe);
+        expect(handle.calls.length, col.text).toBeGreaterThanOrEqual(1);
+      }
+
+      // (e) Read-only receipt (read_file) MUST NOT satisfy mutating everyday completion claims
+      for (const mutClaim of ["I fixed the build.", "I made those changes.", "I submitted the form."]) {
+        handle.reset();
+        const roTurn = await rig.runTurn(
+          "Read info.txt.",
+          splitWordChunks(mutClaim),
+          { tool: TOOLS.readFile, input: { path: infoPath } },
+        );
+        expect(roTurn.joined, mutClaim).not.toContain(mutClaim);
+        expect(handle.calls.length, mutClaim).toBeGreaterThanOrEqual(1);
+      }
+    } finally {
+      await rig.brain.dispose();
+      await detRig.brain.dispose();
+      await handle.dispose();
+    }
+  }, 60_000);
 });

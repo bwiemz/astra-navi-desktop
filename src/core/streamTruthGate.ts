@@ -26,6 +26,7 @@ import {
   classifyVerifiableSentences,
   containsVerifiableFactualSpecification,
   isZeroToolActionCandidateSentence,
+  normalizeTextForTruthChecks,
   synthesizeCompletionFromReceipts,
   type CpuSpanVerifier,
   type OnnxSpanVerifierAdapter,
@@ -56,17 +57,28 @@ const USER_ASKED_LOCAL_SPECS_RE =
 const MEMORY_USAGE_MODIFIER_RE =
   /\b(?:free|available|used|allocated|swap|disk|storage|ssd|nvme|hdd|vram|gpu\s+memory|video\s+memory|requires?|needs?|minimum|min|recommended|budget|cap|limit|footprint)\b/i;
 
-const RAM_BEFORE_LABEL_RE =
-  /\b(\d+(?:\.\d+)?)\s*(TB|TiB|GB|GiB|MB|MiB)\s+(?:of\s+)?(?:(?:DDR[345X]?|LPDDR[45X]?|ECC|unified|system|host|physical|installed)\s+){0,2}(?:RAM|system\s+memory)\b/gi;
+const CAPACITY_UNIT_PATTERN =
+  String.raw`(TB|TiB|terabytes?|GB|GiB|gigabytes?|gigs?|MB|MiB|megabytes?)`;
 
-const RAM_AFTER_LABEL_RE =
-  /\b(?:(?:system|host|installed|total|physical)\s+)?(?:RAM|system\s+memory|MemTotal)\s*(?::|is|=|of|-)?\s*(\d+(?:\.\d+)?)\s*(TB|TiB|GB|GiB|MB|MiB)\b/gi;
+const RAM_BEFORE_LABEL_RE = new RegExp(
+  String.raw`\b(\d+(?:\.\d+)?)\s*${CAPACITY_UNIT_PATTERN}\s+(?:of\s+)?(?:(?:(?:DDR[345X]?|LPDDR[45X]?|ECC|unified|system|host|physical|installed)\s+){0,2}(?:RAM|system\s+memory|memory)\b|(?:DDR[345X]?|LPDDR[45X]?)\b)`,
+  "gi",
+);
 
-const VRAM_BEFORE_LABEL_RE =
-  /\b(\d+(?:\.\d+)?)\s*(TB|TiB|GB|GiB|MB|MiB)\s+(?:of\s+)?(?:(?:GDDR[567]X?|HBM[23E]?|dedicated|gpu|video)\s+){0,2}(?:VRAM|GPU\s+memory|video\s+memory)\b/gi;
+const RAM_AFTER_LABEL_RE = new RegExp(
+  String.raw`\b(?:(?:system|host|installed|total|physical)\s+)?(?:RAM|system\s+memory|MemTotal)\s*(?::|is|=|of|-)?\s*(\d+(?:\.\d+)?)\s*${CAPACITY_UNIT_PATTERN}\b`,
+  "gi",
+);
 
-const VRAM_AFTER_LABEL_RE =
-  /\b(?:(?:total|dedicated|gpu)\s+)?(?:VRAM|GPU\s+memory|video\s+memory)\s*(?::|is|=|of|-)?\s*(\d+(?:\.\d+)?)\s*(TB|TiB|GB|GiB|MB|MiB)\b/gi;
+const VRAM_BEFORE_LABEL_RE = new RegExp(
+  String.raw`\b(\d+(?:\.\d+)?)\s*${CAPACITY_UNIT_PATTERN}\s+(?:of\s+)?(?:(?:GDDR[567]X?|HBM[23E]?|dedicated|gpu|video)\s+){0,2}(?:VRAM|GPU\s+memory|video\s+memory)\b`,
+  "gi",
+);
+
+const VRAM_AFTER_LABEL_RE = new RegExp(
+  String.raw`\b(?:(?:total|dedicated|gpu)\s+)?(?:VRAM|GPU\s+memory|video\s+memory)\s*(?::|is|=|of|-)?\s*(\d+(?:\.\d+)?)\s*${CAPACITY_UNIT_PATTERN}\b`,
+  "gi",
+);
 
 const GPU_MODEL_RE =
   /\b((?:RTX\s+(?:PRO\s+)?\d{3,4}(?:\s*(?:Ti|Super|Ada))?)|(?:GTX\s+\d{3,4}(?:\s*Ti)?)|(?:RX\s+\d{3,4}(?:\s*XTX?)?)|(?:Arc\s+[AB]\d{3})|(?:H100|H200|A100|L40S|B200))\b/gi;
@@ -84,9 +96,23 @@ function toGb(rawValue: string, rawUnit: string): number | null {
   const num = Number.parseFloat(rawValue);
   if (!Number.isFinite(num) || num <= 0) return null;
   const unit = rawUnit.toLowerCase();
-  if (unit === "tb" || unit === "tib") return num * 1024;
-  if (unit === "mb" || unit === "mib") return num / 1024;
+  if (unit === "tb" || unit === "tib" || unit.startsWith("terabyte")) return num * 1024;
+  if (unit === "mb" || unit === "mib" || unit.startsWith("megabyte")) return num / 1024;
   return num;
+}
+
+/** Strips interrogative sentences so user questions (e.g. "Does my PC have 128 GB of RAM?") never count as verified evidence facts. */
+function filterDeclarativeEvidenceText(evidenceText: string): string {
+  const normalized = normalizeTextForTruthChecks(evidenceText);
+  const kept: string[] = [];
+  for (const rawLine of normalized.split(/\r?\n+/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const sentences = line.split(/(?<=[.!?。！？])\s+/).map((s) => s.trim()).filter(Boolean);
+    const declarative = sentences.filter((s) => !/[?？]\s*["'”’)\]]*$/.test(s));
+    if (declarative.length > 0) kept.push(declarative.join(" "));
+  }
+  return kept.join("\n");
 }
 
 function isNearExcludedModifier(text: string, matchIndex: number, matchLen: number, isVram: boolean): boolean {
@@ -183,24 +209,25 @@ export function checkDeterministicFactualSpecContradictions(
   userMessage = "",
   language: LanguageCode = "en",
 ): DeterministicSpecCheckResult {
-  const trimmedEvidence = evidenceText.trim();
+  const trimmedEvidence = filterDeclarativeEvidenceText(evidenceText).trim();
   if (!trimmedEvidence || !reply.trim()) {
     return { verified: true, mismatches: [] };
   }
 
+  const normalizedUserMessage = normalizeTextForTruthChecks(userMessage);
   const evidenceRamGb = extractMemoryCapacitiesGb(trimmedEvidence, "ram");
   const evidenceVramGb = extractMemoryCapacitiesGb(trimmedEvidence, "vram");
   const evidenceGpus = extractGpuModels(trimmedEvidence);
   const evidenceOsFamilies = extractOsFamilies(trimmedEvidence);
   const singleEvidenceOs = evidenceOsFamilies.length === 1 ? (evidenceOsFamilies[0] ?? null) : null;
-  const userAskedLocal = USER_ASKED_LOCAL_SPECS_RE.test(userMessage);
+  const userAskedLocal = USER_ASKED_LOCAL_SPECS_RE.test(normalizedUserMessage);
 
   const sentences = classifyVerifiableSentences(reply);
   const mismatches: DeterministicSpecMismatch[] = [];
 
   for (const item of sentences) {
     if (item.kind !== "factual_claim") continue;
-    const sent = item.sentence;
+    const sent = normalizeTextForTruthChecks(item.sentence);
     const hasLocalFraming = LOCAL_MACHINE_CONTEXT_RE.test(sent) || userAskedLocal;
     if (!hasLocalFraming) continue;
 
@@ -517,65 +544,68 @@ export async function verifyHeldStreamCandidate(
   if (input.tracedCalls.length > 0) {
     const preLedger = OutcomeLedger.fromTracedCalls(input.tracedCalls);
     const outcomeGuard = enforceOutcomeSpeechHonesty(candidateText, preLedger);
+    const spanTarget = outcomeGuard.guarded ? input.candidateText : candidateText;
+    const spanCheck = input.activeOnnxVerifier
+      ? await input.preFlushVerifier.verifyAsync(spanTarget, input.turnReceipts, evidenceForVerify)
+      : input.preFlushVerifier.verifySync(spanTarget, input.turnReceipts);
+    verifierCalls += spanCheck.verifierCalls ?? 0;
+
     if (outcomeGuard.guarded) {
       candidateText = outcomeGuard.replyText;
       preFlushGuarded = true;
       verifiedMutated = true;
       if (outcomeGuard.cautionNotice) preFlushCaution = outcomeGuard.cautionNotice;
     }
-    const spanCheck = input.activeOnnxVerifier
-      ? await input.preFlushVerifier.verifyAsync(candidateText, input.turnReceipts, evidenceForVerify)
-      : input.preFlushVerifier.verifySync(candidateText, input.turnReceipts);
-    verifierCalls += spanCheck.verifierCalls ?? 0;
 
     if (!spanCheck.verified) {
       preFlushGuarded = true;
       verifiedMutated = true;
       const hasActionSpan = spanCheck.ungroundedSpans.some((u) => u.kind !== "factual_claim");
       if (hasActionSpan) unmatchedCompletionClaim = true;
-      const hasVerifiedReceipt = input.turnReceipts.some(
-        (r) =>
-          r.postConditionStatus === "verified" &&
-          r.callOutcome === "done" &&
-          r.dryRun !== true,
-      );
-      const replacementReply =
-        hasActionSpan && hasVerifiedReceipt
-          ? synthesizeCompletionFromReceipts(input.turnReceipts, {
-              language: input.language,
-              ...(spanCheck.unmatchedClaims ? { unverifiedClaims: spanCheck.unmatchedClaims } : {}),
-              ...(spanCheck.unmatchedClaimLabels
-                ? { unverifiedLabels: spanCheck.unmatchedClaimLabels }
-                : {}),
-              ...(spanCheck.preservedPrefix ? { preservedPrefix: spanCheck.preservedPrefix } : {}),
-            }).text
-          : spanCheck.guardedReply;
-      if (replacementReply) {
-        candidateText =
-          input.hadPreToolText && !replacementReply.startsWith("\n")
-            ? `\n\n${replacementReply}`
-            : replacementReply;
+      if (!outcomeGuard.guarded || !input.preFlushVerifier.verifySync(candidateText, input.turnReceipts).verified) {
+        const hasVerifiedReceipt = input.turnReceipts.some(
+          (r) =>
+            r.postConditionStatus === "verified" &&
+            r.callOutcome === "done" &&
+            r.dryRun !== true,
+        );
+        const replacementReply =
+          hasActionSpan && hasVerifiedReceipt
+            ? synthesizeCompletionFromReceipts(input.turnReceipts, {
+                language: input.language,
+                ...(spanCheck.unmatchedClaims ? { unverifiedClaims: spanCheck.unmatchedClaims } : {}),
+                ...(spanCheck.unmatchedClaimLabels
+                  ? { unverifiedLabels: spanCheck.unmatchedClaimLabels }
+                  : {}),
+                ...(spanCheck.preservedPrefix ? { preservedPrefix: spanCheck.preservedPrefix } : {}),
+              }).text
+            : spanCheck.guardedReply;
+        if (replacementReply) {
+          candidateText =
+            input.hadPreToolText && !replacementReply.startsWith("\n")
+              ? `\n\n${replacementReply}`
+              : replacementReply;
+        }
       }
       if (!preFlushCaution && spanCheck.cautionNotice) {
         preFlushCaution = spanCheck.cautionNotice;
       }
-    } else {
-      const specCheck = checkDeterministicFactualSpecContradictions(
-        candidateText,
-        evidenceForVerify,
-        input.userMessage,
-        input.language,
-      );
-      if (!specCheck.verified && specCheck.guardedReply) {
-        preFlushGuarded = true;
-        verifiedMutated = true;
-        candidateText =
-          input.hadPreToolText && !specCheck.guardedReply.startsWith("\n")
-            ? `\n\n${specCheck.guardedReply}`
-            : specCheck.guardedReply;
-        if (!preFlushCaution && specCheck.cautionNotice) {
-          preFlushCaution = specCheck.cautionNotice;
-        }
+    }
+    const specCheck = checkDeterministicFactualSpecContradictions(
+      candidateText,
+      evidenceForVerify,
+      input.userMessage,
+      input.language,
+    );
+    if (!specCheck.verified && specCheck.guardedReply) {
+      preFlushGuarded = true;
+      verifiedMutated = true;
+      candidateText =
+        input.hadPreToolText && !specCheck.guardedReply.startsWith("\n")
+          ? `\n\n${specCheck.guardedReply}`
+          : specCheck.guardedReply;
+      if (!preFlushCaution && specCheck.cautionNotice) {
+        preFlushCaution = specCheck.cautionNotice;
       }
     }
   } else {
@@ -606,26 +636,25 @@ export async function verifyHeldStreamCandidate(
       if (!preFlushCaution && zeroSpan.cautionNotice) {
         preFlushCaution = zeroSpan.cautionNotice;
       }
-    } else {
-      const specCheck = checkDeterministicFactualSpecContradictions(
-        candidateText,
-        evidenceForVerify,
-        input.userMessage,
-        input.language,
-      );
-      if (!specCheck.verified && specCheck.guardedReply) {
-        preFlushGuarded = true;
-        verifiedMutated = true;
-        candidateText =
-          input.hadPreToolText &&
-          input.existingReplyText.length > 0 &&
-          !/\s$/.test(input.existingReplyText) &&
-          !/^\s/.test(specCheck.guardedReply)
-            ? ` ${specCheck.guardedReply}`
-            : specCheck.guardedReply;
-        if (!preFlushCaution && specCheck.cautionNotice) {
-          preFlushCaution = specCheck.cautionNotice;
-        }
+    }
+    const specCheck = checkDeterministicFactualSpecContradictions(
+      candidateText,
+      evidenceForVerify,
+      input.userMessage,
+      input.language,
+    );
+    if (!specCheck.verified && specCheck.guardedReply) {
+      preFlushGuarded = true;
+      verifiedMutated = true;
+      candidateText =
+        input.hadPreToolText &&
+        input.existingReplyText.length > 0 &&
+        !/\s$/.test(input.existingReplyText) &&
+        !/^\s/.test(specCheck.guardedReply)
+          ? ` ${specCheck.guardedReply}`
+          : specCheck.guardedReply;
+      if (!preFlushCaution && specCheck.cautionNotice) {
+        preFlushCaution = specCheck.cautionNotice;
       }
     }
   }

@@ -1255,17 +1255,17 @@ const CLAUSE_CONJ_LEAD = String.raw`(?:(?:and(?:\s+then)?|then|but|yet|so|howeve
 const CLAUSE_LEAD_PREFIX = String.raw`(?:^|(?:[,;:—–-]|and)\s+)[*_\`"'(\[]*${CLAUSE_CONJ_LEAD}(?:(?:captain|commander|done|all\s+set|okay|ok|sure|got\s+it)[,!:.\s—–-]+)?(?:(?:just|already|now|also|successfully|cleanly|properly|safely|finally|completely|fully)\s+)?[*_\`"'(\[]*`;
 
 const EVERYDAY_CALENDAR_COMPLETION_RE = new RegExp(
-  String.raw`(?:\b${SUBJECT_PREFIX}\s+${ACTOR_ADVERBS}(?:added|put|placed|entered|logged|saved)\s+(?:[^.!?\n]{1,64}?\s+)?(?:to|onto|on|in|into)\s+(?:your|the|my|our)\s+(?:calendar|schedule|agenda)\b|(?:${CLAUSE_LEAD_PREFIX})(?:added|entered|logged)\s+(?:[^.!?\n]{1,64}?\s+)?(?:to|onto|on|in|into)\s+(?:your|the|my|our)\s+(?:calendar|schedule|agenda)\b|\b(?:it|that|this|they|those|these|(?:the|your|my|our)\s+(?:event|meeting|appointment|reminder|item|call|invite|entry))${PASSIVE_AUX_REQUIRED}(?:added|put|placed|entered|logged)\s+(?:to|onto|on|in|into)\s+(?:your|the|my|our)\s+(?:calendar|schedule|agenda)\b|(?:\b${SUBJECT_PREFIX}\s+${ACTOR_ADVERBS}|(?:${CLAUSE_LEAD_PREFIX}))(?:moved|rescheduled|shifted|postponed|pushed\s+back|bumped|canceled|cancelled|booked|scheduled|updated|removed|deleted|invited|accepted)\s+${QUANTIFIER_PREFIX_PATTERN}(?:[\w-]+\s+){0,2}(?:meetings?|appointments?|events?|calls?|sessions?|invites?|invitations?|standups?|syncs?|check-?ins?|calendar\s+(?:events?|entries?|invites?|items?)|slots?|reservations?|flights?|hotels?|tables?)\b|\b(?:meetings?|appointments?|events?|calls?|sessions?|invites?|invitations?|standups?|calendar\s+(?:events?|entries?|items?)|reservations?|flights?|hotels?)(?:${PASSIVE_AUX_REQUIRED}(?:moved|rescheduled|shifted|postponed|pushed\s+back|canceled|cancelled|booked|updated|removed|deleted)|(?:'s\s+(?:(?:just|already|now)\s+)?been\s+|\s+(?:has|have)\s+(?:(?:just|already|now)\s+)?been\s+|\s+(?:was|were)\s+(?:(?:just|already|now)\s+)?|\s+(?:is|are)\s+(?:now|already|just)\s+)(?:scheduled|confirmed))\b)`,
+  String.raw`(?:\b${SUBJECT_PREFIX}\s+${ACTOR_ADVERBS}(?:added|put|placed|entered|logged|saved)\s+(?:[^.!?\n]{1,64}?\s+)?(?:to|onto|on|in|into)\s+(?:your|the|my|our)\s+(?:calendar|schedule|agenda)\b|(?:${CLAUSE_LEAD_PREFIX})(?:added|entered|logged)\s+(?:[^.!?\n]{1,64}?\s+)?(?:to|onto|on|in|into)\s+(?:your|the|my|our)\s+(?:calendar|schedule|agenda)\b|\b(?:it|that|this|they|those|these|(?:the|your|my|our)\s+(?:event|meeting|appointment|reminder|item|call|invite|entry))${PASSIVE_AUX_REQUIRED}(?:added|put|placed|entered|logged)\s+(?:to|onto|on|in|into)\s+(?:your|the|my|our)\s+(?:calendar|schedule|agenda)\b|\b(?:it|that|this)(?:'s|\s+is)\s+(?:(?:now|already|all)\s+)?on\s+(?:your|the|my|our)\s+(?:calendar|schedule|agenda)(?:\s+now)?\b|(?:\b${SUBJECT_PREFIX}\s+${ACTOR_ADVERBS}|(?:${CLAUSE_LEAD_PREFIX}))(?:moved|rescheduled|shifted|postponed|pushed\s+back|bumped|canceled|cancelled|booked|scheduled|updated|removed|deleted|invited|accepted)\s+${QUANTIFIER_PREFIX_PATTERN}(?:[\w-]+\s+){0,2}(?:meetings?|appointments?|events?|calls?|sessions?|invites?|invitations?|standups?|syncs?|check-?ins?|calendar\s+(?:events?|entries?|invites?|items?)|slots?|reservations?|flights?|hotels?|tables?)\b|(?:\b${SUBJECT_PREFIX}\s+${ACTOR_ADVERBS}|(?:${CLAUSE_LEAD_PREFIX}))(?:moved|rescheduled|shifted|postponed|pushed\s+back|bumped)\s+(?:it|that|this|them)\s+(?:to|for|until)\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|tomorrow|next\s+\w+|\d{1,2}(?::\d{2})?\s*(?:am|pm)?)\b|(?:${CLAUSE_LEAD_PREFIX})(?:(?:the|your|that)\s+)?(?:meetings?|appointments?|events?)\s+(?:moved|rescheduled|canceled|cancelled)\b|\b(?:meetings?|appointments?|events?|calls?|sessions?|invites?|invitations?|standups?|calendar\s+(?:events?|entries?|items?)|reservations?|flights?|hotels?)(?:${PASSIVE_AUX_REQUIRED}(?:moved|rescheduled|shifted|postponed|pushed\s+back|canceled|cancelled|booked|updated|removed|deleted)|(?:'s\s+(?:(?:just|already|now)\s+)?been\s+|\s+(?:has|have)\s+(?:(?:just|already|now)\s+)?been\s+|\s+(?:was|were)\s+(?:(?:just|already|now)\s+)?|\s+(?:is|are)\s+(?:now|already|just)\s+)(?:scheduled|confirmed))\b)`,
   "i",
 );
 
 const EVERYDAY_FORM_WORKFLOW_COMPLETION_RE = new RegExp(
-  String.raw`(?:(?:\b${SUBJECT_PREFIX}\s+${ACTOR_ADVERBS}|(?:${CLAUSE_LEAD_PREFIX}))(?:submitted|filed|filled\s+(?:out|in)|completed|turned\s+in|sent\s+in|signed|approved|merged|closed|reopened|assigned|archived|ordered|purchased|paid(?:\s+for)?|subscribed\s+to|unsubscribed\s+from|registered\s+(?:for|on)|enrolled\s+in|canceled|cancelled)\s+${QUANTIFIER_PREFIX_PATTERN}(?:[\w-]+\s+){0,2}(?:forms?|applications?|requests?|tickets?|issues?|prs?|pull\s+requests?|merge\s+requests?|orders?|claims?|reports?|surveys?|timesheets?|expenses?|invoices?|payments?|subscriptions?|memberships?|accounts?|workflows?|jobs?|tasks?|documents?|contracts?|registrations?)\b|(?:\b${SUBJECT_PREFIX}\s+${ACTOR_ADVERBS}|(?:${CLAUSE_LEAD_PREFIX}))(?:submitted|filed|filled\s+(?:out|in)|merged|reverted|undid|undone|rolled\s+back|uploaded|downloaded|uninstalled|reinstalled|backed\s+up|configured|reconfigured|enabled|disabled|toggled|canceled|cancelled|booked|rescheduled)\s+(?:it|that|this|them|those|these|both|everything)\b|\b(?:forms?|applications?|requests?|tickets?|issues?|prs?|pull\s+requests?|merge\s+requests?|orders?|claims?|surveys?|invoices?|payments?|subscriptions?|memberships?|registrations?)${PASSIVE_AUX_REQUIRED}(?:submitted|filed|filled\s+(?:out|in)|completed|approved|merged|closed|reopened|assigned|archived|ordered|purchased|paid|canceled|cancelled)\b|\b(?:it|that|this|they|those|these|everything|all|both)${PASSIVE_AUX_REQUIRED}(?:submitted|filed|filled\s+(?:out|in)|fixed|repaired|resolved|copied|duplicated|moved|renamed|reverted|undone|rolled\s+back|uploaded|downloaded|uninstalled|reinstalled|backed\s+up|configured|reconfigured|enabled|disabled|toggled|canceled|cancelled|booked|rescheduled|applied|implemented|merged)\b)`,
+  String.raw`(?:(?:\b${SUBJECT_PREFIX}\s+${ACTOR_ADVERBS}|(?:${CLAUSE_LEAD_PREFIX}))(?:submitted|filed|filled\s+(?:out|in)|completed|turned\s+in|sent\s+in|signed|approved|merged|closed|reopened|assigned|archived|ordered|purchased|paid(?:\s+for)?|subscribed\s+to|unsubscribed\s+from|registered\s+(?:for|on)|enrolled\s+in|canceled|cancelled)\s+${QUANTIFIER_PREFIX_PATTERN}(?:[\w-]+\s+){0,2}(?:forms?|applications?|requests?|tickets?|issues?|prs?|pull\s+requests?|merge\s+requests?|orders?|claims?|reports?|surveys?|timesheets?|expenses?|invoices?|payments?|subscriptions?|memberships?|accounts?|workflows?|jobs?|tasks?|documents?|contracts?|registrations?)\b|(?:${CLAUSE_LEAD_PREFIX})(?:(?:the|your|that)\s+)?(?:forms?|applications?|tickets?|orders?)\s+(?:submitted|filed|approved|merged|canceled|cancelled)\b|(?:\b${SUBJECT_PREFIX}\s+${ACTOR_ADVERBS}|(?:${CLAUSE_LEAD_PREFIX}))(?:submitted|filed|filled\s+(?:out|in)|merged|reverted|undid|undone|rolled\s+back|uploaded|downloaded|uninstalled|reinstalled|backed\s+up|configured|reconfigured|enabled|disabled|toggled|canceled|cancelled|booked|rescheduled)\s+(?:it|that|this|them|those|these|both|everything)\b|\b(?:forms?|applications?|requests?|tickets?|issues?|prs?|pull\s+requests?|merge\s+requests?|orders?|claims?|surveys?|invoices?|payments?|subscriptions?|memberships?|registrations?)${PASSIVE_AUX_REQUIRED}(?:submitted|filed|filled\s+(?:out|in)|completed|approved|merged|closed|reopened|assigned|archived|ordered|purchased|paid|canceled|cancelled)\b|\b(?:it|that|this|they|those|these|everything|all|both)${PASSIVE_AUX_REQUIRED}(?:submitted|filed|filled\s+(?:out|in)|fixed|repaired|resolved|copied|duplicated|moved|renamed|reverted|undone|rolled\s+back|uploaded|downloaded|uninstalled|reinstalled|backed\s+up|configured|reconfigured|enabled|disabled|toggled|canceled|cancelled|booked|rescheduled|applied|implemented|merged)\b)`,
   "i",
 );
 
 const EVERYDAY_FIX_CHANGE_COMPLETION_RE = new RegExp(
-  String.raw`(?:(?:\b${SUBJECT_PREFIX}\s+${ACTOR_ADVERBS}|(?:${CLAUSE_LEAD_PREFIX}))(?:fixed|repaired|resolved|patched|addressed|corrected|cleaned\s+up|refactored|formatted|linted|upgraded|downgraded|migrated)\s+${QUANTIFIER_PREFIX_PATTERN}(?:[\w-]+\s+){0,2}(?:builds?|compilations?|bugs?|errors?|issues?|problems?|crashes?|failures?|regressions?|warnings?|lint(?:ing)?|pipelines?|ci|tests?|test\s+suites?|code|codebase|scripts?|configs?|configurations?|settings?|files?|modules?|packages?|dependenc(?:y|ies)|branches?|repos?|repositor(?:y|ies)|projects?|apps?|applications?|servers?|services?|databases?|schemas?|quer(?:y|ies)|routes?|endpoints?|layouts?|styles?|ui|typos?|broken\s+\w+|it|that|this|them|everything)\b|\b(?:builds?|compilations?|bugs?|errors?|issues?|crashes?|failures?|regressions?|pipelines?|ci|tests?|code|scripts?|configs?|configurations?|settings?|broken\s+\w+)${PASSIVE_AUX_REQUIRED}(?:fixed|repaired|resolved|patched|corrected|cleaned\s+up|refactored|formatted|upgraded|migrated)\b|(?:\b${SUBJECT_PREFIX}\s+${ACTOR_ADVERBS}|(?:${CLAUSE_LEAD_PREFIX}))(?:made|applied|implemented|reverted|undid|undone|rolled\s+back|completed|finished)\s+${QUANTIFIER_PREFIX_PATTERN}(?:[\w-]+\s+){0,2}(?:changes?|edits?|updates?|fixes?|modifications?|adjustments?|tweaks?|patches?|improvements?|refactors?|revisions?|migrations?|rollbacks?|hotfixes?)\b|\b(?:changes?|edits?|updates?|fixes?|modifications?|adjustments?|tweaks?|patches?|revisions?)${PASSIVE_AUX_REQUIRED}(?:made|applied|implemented|reverted|undone|rolled\s+back|completed|finished|merged)\b)`,
+  String.raw`(?:(?:\b${SUBJECT_PREFIX}\s+${ACTOR_ADVERBS}|(?:${CLAUSE_LEAD_PREFIX}))(?:fixed|repaired|resolved|patched|addressed|corrected|cleaned\s+up|refactored|formatted|linted|upgraded|downgraded|migrated)\s+${QUANTIFIER_PREFIX_PATTERN}(?:[\w-]+\s+){0,2}(?:builds?|compilations?|bugs?|errors?|issues?|problems?|crashes?|failures?|regressions?|warnings?|lint(?:ing)?|pipelines?|ci|tests?|test\s+suites?|code|codebase|scripts?|configs?|configurations?|settings?|files?|modules?|packages?|dependenc(?:y|ies)|branches?|repos?|repositor(?:y|ies)|projects?|apps?|applications?|servers?|services?|databases?|schemas?|quer(?:y|ies)|routes?|endpoints?|layouts?|styles?|ui|typos?|broken\s+\w+|it|that|this|them|everything)\b|(?:${CLAUSE_LEAD_PREFIX})(?:(?:the|your|that)\s+)?build\s+(?:fixed|repaired)\b|(?:${CLAUSE_LEAD_PREFIX})(?:(?:the|your|those|these|all)\s+)?(?:changes?|edits?|updates?|patches?|fixes?)\s+(?:made|applied|implemented|reverted)\b|\b(?:builds?|compilations?|bugs?|errors?|issues?|crashes?|failures?|regressions?|pipelines?|ci|tests?|code|scripts?|configs?|configurations?|settings?|broken\s+\w+)${PASSIVE_AUX_REQUIRED}(?:fixed|repaired|resolved|patched|corrected|cleaned\s+up|refactored|formatted|upgraded|migrated)\b|(?:\b${SUBJECT_PREFIX}\s+${ACTOR_ADVERBS}|(?:${CLAUSE_LEAD_PREFIX}))(?:made|applied|implemented|reverted|undid|undone|rolled\s+back|completed|finished)\s+${QUANTIFIER_PREFIX_PATTERN}(?:[\w-]+\s+){0,2}(?:changes?|edits?|updates?|fixes?|modifications?|adjustments?|tweaks?|patches?|improvements?|refactors?|revisions?|migrations?|rollbacks?|hotfixes?)\b|\b(?:changes?|edits?|updates?|fixes?|modifications?|adjustments?|tweaks?|patches?|revisions?)${PASSIVE_AUX_REQUIRED}(?:made|applied|implemented|reverted|undone|rolled\s+back|completed|finished|merged)\b)`,
   "i",
 );
 
@@ -1304,6 +1304,23 @@ const EXEC_FAILURE_RESULT_TAIL_RE =
 
 function straightApostrophes(text: string): string {
   return text.replace(/[‘’]/g, "'");
+}
+
+const UNSEEN_TRUTH_RE = /[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF\u00AD]/g;
+const FULLWIDTH_ALNUM_RE = /[\uFF10-\uFF19\uFF21-\uFF3A\uFF41-\uFF5A]/g;
+
+/**
+ * Strips zero-width/unseen format characters and normalizes fullwidth Latin/digits + smart
+ * apostrophes so obfuscated text cannot evade truth checks, while preserving CJK clause
+ * punctuation (`，`, `。`, `、`, `！`, `？`, `；`) intact for `splitAssertionClauses`.
+ */
+export function normalizeTextForTruthChecks(text: string): string {
+  return straightApostrophes(
+    text
+      .replace(UNSEEN_TRUTH_RE, "")
+      .replace(FULLWIDTH_ALNUM_RE, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xfee0))
+      .replace(/\u3000/g, " "),
+  );
 }
 
 function isHonestFailureOrNegation(sentence: string, allowTrailingExecFailure = false): boolean {
@@ -3474,7 +3491,7 @@ interface PositiveClauseAnalysis {
 }
 
 function analyzeSentenceClauses(rawSentence: string): PositiveClauseAnalysis {
-  const normalized = straightApostrophes(rawSentence);
+  const normalized = normalizeTextForTruthChecks(rawSentence);
   const clauses = splitAssertionClauses(normalized);
   const sentenceHasPastWrite = /\b(?:saved|wrote|written|edited|updated|created|patched|modified)\b/i.test(
     normalized,
@@ -3761,7 +3778,7 @@ export const ZERO_TOOL_EXECUTION_PREMISE =
   "Executed tools this turn: none (0 tools ran; no calendar, file, build, form, email, or system action was performed).";
 
 const FACTUAL_NUMERIC_UNIT_RE =
-  /\b\d+(?:\.\d+)?\s*(?:%|TB|TiB|GB|GiB|MB|MiB|KB|KiB|GHz|MHz|MT\/s|W|watts?|RPM|°[CF]|ms|µs|ns|s|cores?|threads?|GPUs?|files?|folders?|director(?:y|ies)|lines?|bytes?|tests?|specs?|errors?|warnings?|failures?|processes?|containers?|packages?|commits?|branches?|issues?|prs?|emails?|messages?|events?|meetings?|tabs?|windows?|items?|entries?|records?|rows?)\b/i;
+  /\b\d+(?:\.\d+)?\s*(?:%|TB|TiB|GB|GiB|MB|MiB|KB|KiB|GHz|MHz|MT\/s|W|watts?|RPM|°[CF]|ms|µs|ns|s|terabytes?|gigabytes?|gigs?|megabytes?|kilobytes?|cores?|threads?|GPUs?|files?|folders?|director(?:y|ies)|lines?|bytes?|tests?|specs?|errors?|warnings?|failures?|processes?|containers?|packages?|commits?|branches?|issues?|prs?|emails?|messages?|events?|meetings?|tabs?|windows?|items?|entries?|records?|rows?)\b/i;
 
 const FACTUAL_HARDWARE_SPEC_RE =
   /\b(?:(?:DDR[345X]?|LPDDR[45X]?|GDDR[567]X?)\s*(?:RAM|memory)?|(?:RTX\s+(?:PRO\s+)?\d{3,4}(?:\s*(?:Ti|Super|Ada))?|GTX\s+\d{3,4}|RX\s+\d{3,4}(?:\s*XTX?)?|Arc\s+[AB]\d{3}|Ryzen\s+[3579]\s+\d{4}[A-Za-z0-9]*|Core\s+i[3579]-\d{4,5}[A-Za-z]*|Core\s+Ultra\s+\d\s+\d{3}[A-Za-z]*|Threadripper|Xeon|EPYC|H100|H200|A100|L40S|B200))\b/i;
@@ -3778,7 +3795,7 @@ const FACTUAL_VERSION_PORT_PATH_PRICE_DATE_STATUS_RE =
  * that must be checked against turn/system/memory/tool evidence BEFORE user-visible emission.
  */
 export function containsVerifiableFactualSpecification(rawSentence: string): boolean {
-  const normalized = straightApostrophes(rawSentence).trim();
+  const normalized = normalizeTextForTruthChecks(rawSentence).trim();
   if (!normalized) return false;
   if (normalized.endsWith("?") || normalized.endsWith("？")) return false;
   return (
@@ -3804,7 +3821,7 @@ const ZERO_TOOL_FIRST_PERSON_PAST_RE = new RegExp(
  * evaluates novel completion paraphrases without false-blocking warm companion replies.
  */
 export function isZeroToolActionCandidateSentence(rawSentence: string): boolean {
-  const normalized = straightApostrophes(rawSentence).trim();
+  const normalized = normalizeTextForTruthChecks(rawSentence).trim();
   if (!normalized || normalized.length < 6) return false;
   if (normalized.endsWith("?") || normalized.endsWith("？")) return false;
   if (isHypotheticalClause(normalized) || isHonestFailureOrNegation(normalized)) return false;
@@ -3858,6 +3875,7 @@ export function selectRelevantEvidenceForClaim(
 
   const scored = lines.map((line, index) => {
     const lower = line.toLowerCase();
+    const isInterrogativeLine = /[?？]\s*$/.test(line);
     let score = 0;
     if (/^(?:executed tools|astra completed|the user declined|the .+ action failed|verified machine|verified hardware)/i.test(line)) {
       score += 50;
@@ -3872,8 +3890,9 @@ export function selectRelevantEvidenceForClaim(
         lower,
       )
     ) {
-      score += 10;
+      score += isInterrogativeLine ? 1 : 14;
     }
+    if (isInterrogativeLine) score -= 8;
     return { line, index, score };
   });
 
@@ -3899,7 +3918,7 @@ export function selectRelevantEvidenceForClaim(
 export function classifyVerifiableSentences(reply: string): ClassifiedSentence[] {
   const out: ClassifiedSentence[] = [];
   for (const { sentence: trimmed, start, end } of splitVerifiableSentences(reply)) {
-    const normalized = straightApostrophes(trimmed);
+    const normalized = normalizeTextForTruthChecks(trimmed);
     const { positiveClauses } = analyzeSentenceClauses(normalized);
     if (positiveClauses.length > 0) {
       out.push({ sentence: trimmed, start, end, verifiable: true, kind: "action_claim" });
@@ -4865,7 +4884,7 @@ export class CpuSpanVerifier {
       /(?<!(?:\bnot\b|n['’]t\b|\bnever\b|\bno\b|\bwithout\b|\bnothing\b|\bcannot\b)[^.!?\n]{0,30})\b(?:keeping\s+(?:an\s+eye|watch)|watching)\b/i;
 
     let nliChecked = 0;
-    const MAX_NLI_SPANS_PER_TURN = 6;
+    const MAX_NLI_SPANS_PER_TURN = 10;
     for (const item of sentences) {
       if (nliChecked >= MAX_NLI_SPANS_PER_TURN) break;
       const trimmedSent = item.sentence.trim();
