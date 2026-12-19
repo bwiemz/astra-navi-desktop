@@ -333,7 +333,7 @@ describe("release asset, legal, community & workflow completeness", () => {
       tag: "v9.9.9-nonexistent",
       repo: "bwiemz/astra-navi-desktop",
     });
-    expect(fallback.matchedSection).toBe("1.0.0-beta.5");
+    expect(fallback.matchedSection).toBe("1.0.0-beta.6");
     expect(fallback.notes.length).toBeLessThanOrEqual(MAX_RELEASE_NOTES_CHARS);
 
     // Hard-cap oversized synthetic changelog (200,000 chars) to <= 120,000 chars.
