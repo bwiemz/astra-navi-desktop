@@ -438,130 +438,144 @@ void main(void) {
 }
 `;
 
-// --- Opt-In WebGPU WGSL Shaders (`EM-1B` WebGPU + WGSL path) ---------------
+// --- Opt-In WebGPU WGSL Shaders (`EM-1B` Babylon v9 `WebGPUShaderProcessorWGSL` path) ---
 
 export const VRM_MTOON_VERTEX_WGSL = `
-struct Uniforms {
-  world: mat4x4<f32>,
-  view: mat4x4<f32>,
-  worldViewProjection: mat4x4<f32>,
-};
-@group(0) @binding(0) var<uniform> uniforms: Uniforms;
-
-struct VertexInput {
-  @location(0) position: vec3<f32>,
-  @location(1) normal: vec3<f32>,
-  @location(2) uv: vec2<f32>,
-};
-
-struct VertexOutput {
-  @builtin(position) clipPos: vec4<f32>,
-  @location(0) worldPos: vec3<f32>,
-  @location(1) worldNormal: vec3<f32>,
-  @location(2) uv: vec2<f32>,
-};
+attribute position: vec3f;
+attribute normal: vec3f;
+attribute uv: vec2f;
+uniform world: mat4x4f;
+uniform view: mat4x4f;
+uniform worldViewProjection: mat4x4f;
+varying vWorldPos: vec3f;
+varying vWorldNormal: vec3f;
+varying vUv: vec2f;
 
 @vertex
-fn main(input: VertexInput) -> VertexOutput {
-  var out: VertexOutput;
-  let wp = uniforms.world * vec4<f32>(input.position, 1.0);
-  out.worldPos = wp.xyz;
-  out.worldNormal = normalize((uniforms.world * vec4<f32>(input.normal, 0.0)).xyz);
-  out.uv = input.uv;
-  out.clipPos = uniforms.worldViewProjection * vec4<f32>(input.position, 1.0);
-  return out;
+fn main(input : VertexInputs) -> FragmentInputs {
+  let wp = uniforms.world * vec4f(vertexInputs.position, 1.0);
+  vertexOutputs.vWorldPos = wp.xyz;
+  vertexOutputs.vWorldNormal = normalize((uniforms.world * vec4f(vertexInputs.normal, 0.0)).xyz);
+  vertexOutputs.vUv = vertexInputs.uv;
+  vertexOutputs.position = uniforms.worldViewProjection * vec4f(vertexInputs.position, 1.0);
 }
 `;
 
 export const VRM_MTOON_FRAGMENT_WGSL = `
-struct MtoonUniforms {
-  cameraPosition: vec4<f32>,
-  baseColor: vec4<f32>,
-  shadeColor: vec4<f32>,
-  shadingParams: vec4<f32>,
-  rimColor: vec4<f32>,
-  rimParams: vec4<f32>,
-  emissiveColor: vec4<f32>,
-  lightDir: vec4<f32>,
-  lightColor: vec4<f32>,
-  ambientColor: vec4<f32>,
-  eyeParallax: vec4<f32>,
-};
-@group(0) @binding(1) var<uniform> mtoon: MtoonUniforms;
-
-struct FragmentInput {
-  @location(0) worldPos: vec3<f32>,
-  @location(1) worldNormal: vec3<f32>,
-  @location(2) uv: vec2<f32>,
-};
+varying vWorldPos: vec3f;
+varying vWorldNormal: vec3f;
+varying vUv: vec2f;
+uniform view: mat4x4f;
+uniform cameraPosition: vec3f;
+uniform uBaseColor: vec3f;
+uniform uAlpha: f32;
+uniform uAlphaCutoff: f32;
+uniform uShadeColor: vec3f;
+uniform uShadingParams: vec4f;
+uniform uRimColor: vec3f;
+uniform uRimParams: vec3f;
+uniform uMatcapColor: vec3f;
+uniform uEmissiveColor: vec3f;
+uniform uLightDir: vec3f;
+uniform uLightColor: vec3f;
+uniform uAmbientColor: vec3f;
+uniform uHasBaseTex: f32;
+uniform uHasShadeTex: f32;
+uniform uHasEmissiveTex: f32;
+uniform uHasMatcapTex: f32;
+uniform uHasRimTex: f32;
+var uBaseTexSampler: sampler;
+var uBaseTex: texture_2d<f32>;
+var uShadeTexSampler: sampler;
+var uShadeTex: texture_2d<f32>;
+var uEmissiveTexSampler: sampler;
+var uEmissiveTex: texture_2d<f32>;
+var uMatcapTexSampler: sampler;
+var uMatcapTex: texture_2d<f32>;
+var uRimTexSampler: sampler;
+var uRimTex: texture_2d<f32>;
 
 @fragment
-fn main(input: FragmentInput) -> @location(0) vec4<f32> {
-  let N = normalize(input.worldNormal);
-  let V = normalize(mtoon.cameraPosition.xyz - input.worldPos);
-  let L = normalize(-mtoon.lightDir.xyz);
-  let ndotl = dot(N, L);
-  let feather = max(0.001, 1.0 - clamp(mtoon.shadingParams.y, 0.0, 1.0));
-  let stepVal = clamp((ndotl - (mtoon.shadingParams.x - feather)) / (2.0 * feather), 0.0, 1.0);
-  let litCol = mtoon.baseColor.rgb;
-  let shadeCol = litCol * mtoon.shadeColor.rgb;
-  let lightCol = max(mtoon.lightColor.rgb, vec3<f32>(0.08));
-  let giLuma = dot(mtoon.ambientColor.rgb, vec3<f32>(0.3333));
-  let gi = mix(mtoon.ambientColor.rgb, vec3<f32>(giLuma), mtoon.shadingParams.z);
-  var col = mix(shadeCol, litCol, stepVal) * (lightCol + gi * 0.55);
-  let rimDot = clamp(1.0 - abs(dot(V, N)) + mtoon.rimParams.y, 0.0, 1.0);
-  let rim = mtoon.rimColor.rgb * pow(rimDot, max(0.01, mtoon.rimParams.x)) * mtoon.rimParams.z;
-  col = col + rim * mix(vec3<f32>(1.0), lightCol + gi, mtoon.shadingParams.w);
-  if (mtoon.eyeParallax.z > 0.0005) {
-    let glintUv = input.uv + mtoon.eyeParallax.xy;
-    let d = length(glintUv - vec2<f32>(0.36, 0.34)) / 0.09;
-    let glint = exp(-(d * d)) * mtoon.eyeParallax.w * 0.45;
-    col = col + vec3<f32>(glint);
+fn main(input : FragmentInputs) -> FragmentOutputs {
+  let uv = fragmentInputs.vUv;
+  let N = normalize(fragmentInputs.vWorldNormal);
+  // Sample textures in uniform control flow BEFORE any non-uniform alpha-test discard
+  // so WebGPU/Tint derivative uniformity analysis passes cleanly without diagnostics disabled.
+  var baseSample = vec4f(1.0, 1.0, 1.0, 1.0);
+  if (uniforms.uHasBaseTex > 0.5) {
+    baseSample = textureSample(uBaseTex, uBaseTexSampler, uv);
   }
-  col = col + mtoon.emissiveColor.rgb;
-  return vec4<f32>(clamp(col, vec3<f32>(0.0), vec3<f32>(1.5)), mtoon.baseColor.a);
+  var shadeTexRgb = vec3f(1.0, 1.0, 1.0);
+  if (uniforms.uHasShadeTex > 0.5) {
+    shadeTexRgb = textureSample(uShadeTex, uShadeTexSampler, uv).rgb;
+  }
+  var matcapRgb = vec3f(0.0, 0.0, 0.0);
+  if (uniforms.uHasMatcapTex > 0.5) {
+    let viewN = normalize((uniforms.view * vec4f(N, 0.0)).xyz);
+    let mcUv = clamp(viewN.xy * 0.5 + vec2f(0.5, 0.5), vec2f(0.001, 0.001), vec2f(0.999, 0.999));
+    matcapRgb = textureSample(uMatcapTex, uMatcapTexSampler, mcUv).rgb * uniforms.uMatcapColor;
+  }
+  var rimMaskRgb = vec3f(1.0, 1.0, 1.0);
+  if (uniforms.uHasRimTex > 0.5) {
+    rimMaskRgb = textureSample(uRimTex, uRimTexSampler, uv).rgb;
+  }
+  var emissiveTexRgb = vec3f(0.0, 0.0, 0.0);
+  if (uniforms.uHasEmissiveTex > 0.5) {
+    emissiveTexRgb = textureSample(uEmissiveTex, uEmissiveTexSampler, uv).rgb;
+  }
+
+  let alpha = baseSample.a * uniforms.uAlpha;
+  if (uniforms.uAlphaCutoff > 0.001 && alpha < uniforms.uAlphaCutoff) {
+    discard;
+  }
+
+  let V = normalize(uniforms.cameraPosition - fragmentInputs.vWorldPos);
+  let L = normalize(-uniforms.uLightDir);
+  let ndotl = dot(N, L);
+  let feather = max(0.001, 1.0 - clamp(uniforms.uShadingParams.y, 0.0, 1.0));
+  let shading = clamp((ndotl - (uniforms.uShadingParams.x - feather)) / (2.0 * feather), 0.0, 1.0);
+  let litCol = baseSample.rgb * uniforms.uBaseColor;
+  let shadeSample = select(litCol, shadeTexRgb, uniforms.uHasShadeTex > 0.5);
+  let shadeCol = shadeSample * uniforms.uShadeColor;
+  let lightCol = max(uniforms.uLightColor, vec3f(0.08, 0.08, 0.08));
+  let giLuma = dot(uniforms.uAmbientColor, vec3f(0.3333, 0.3333, 0.3333));
+  let gi = mix(uniforms.uAmbientColor, vec3f(giLuma, giLuma, giLuma), uniforms.uShadingParams.z);
+  var col = mix(shadeCol, litCol, shading) * (lightCol + gi * 0.55);
+  col = col + matcapRgb;
+  let rimDot = clamp(1.0 - abs(dot(V, N)) + uniforms.uRimParams.y, 0.0, 1.0);
+  let rim = uniforms.uRimColor * pow(rimDot, max(0.01, uniforms.uRimParams.x)) * uniforms.uRimParams.z * rimMaskRgb;
+  col = col + rim * mix(vec3f(1.0, 1.0, 1.0), lightCol + gi, uniforms.uShadingParams.w);
+  col = col + uniforms.uEmissiveColor + emissiveTexRgb;
+  fragmentOutputs.color = vec4f(clamp(col, vec3f(0.0, 0.0, 0.0), vec3f(1.5, 1.5, 1.5)), alpha);
 }
 `;
 
 export const CORTANA_FOOT_RING_VERTEX_WGSL = `
-struct RingUniforms {
-  worldViewProjection: mat4x4<f32>,
-};
-@group(0) @binding(0) var<uniform> ring: RingUniforms;
-
-struct VertexInput {
-  @location(0) position: vec3<f32>,
-  @location(1) uv: vec2<f32>,
-};
-
-struct VertexOutput {
-  @builtin(position) clipPos: vec4<f32>,
-  @location(0) uv: vec2<f32>,
-};
+attribute position: vec3f;
+attribute uv: vec2f;
+uniform worldViewProjection: mat4x4f;
+varying vUv: vec2f;
 
 @vertex
-fn main(input: VertexInput) -> VertexOutput {
-  var out: VertexOutput;
-  out.uv = input.uv;
-  out.clipPos = ring.worldViewProjection * vec4<f32>(input.position, 1.0);
-  return out;
+fn main(input : VertexInputs) -> FragmentInputs {
+  vertexOutputs.vUv = vertexInputs.uv;
+  vertexOutputs.position = uniforms.worldViewProjection * vec4f(vertexInputs.position, 1.0);
 }
 `;
 
 export const CORTANA_FOOT_RING_FRAGMENT_WGSL = `
-struct RingFragUniforms {
-  tintAndIntensity: vec4<f32>,
-  timeAndPhase: vec4<f32>,
-};
-@group(0) @binding(1) var<uniform> rf: RingFragUniforms;
+varying vUv: vec2f;
+uniform uTime: f32;
+uniform uTintColor: vec3f;
+uniform uIntensity: f32;
 
 @fragment
-fn main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
-  let p = uv * 2.0 - vec2<f32>(1.0);
+fn main(input : FragmentInputs) -> FragmentOutputs {
+  let p = fragmentInputs.vUv * 2.0 - vec2f(1.0, 1.0);
   let r = length(p);
   if (r > 1.0) { discard; }
   let angle = atan2(p.y, p.x);
-  let t = rf.timeAndPhase.x;
+  let t = uniforms.uTime;
   let outerD = (r - 0.84) / 0.045;
   let outerRing = exp(-(outerD * outerD));
   let midD = (r - 0.62) / 0.025;
@@ -570,9 +584,9 @@ fn main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
   let sweep = 0.72 + 0.28 * sin(angle * 4.0 - t * 2.4);
   let pulse = 0.88 + 0.12 * sin(t * 3.1);
   let radialFade = 1.0 - smoothstep(0.72, 1.0, r);
-  let energy = (outerRing * 1.15 * sweep + midRing * 0.78 + innerCore) * pulse * radialFade * rf.tintAndIntensity.w;
-  let col = rf.tintAndIntensity.rgb * (1.1 + outerRing * 0.55);
-  return vec4<f32>(col, clamp(energy, 0.0, 0.92));
+  let energy = (outerRing * 1.15 * sweep + midRing * 0.78 + innerCore) * pulse * radialFade * uniforms.uIntensity;
+  let col = uniforms.uTintColor * (1.1 + outerRing * 0.55);
+  fragmentOutputs.color = vec4f(col, clamp(energy, 0.0, 0.92));
 }
 `;
 

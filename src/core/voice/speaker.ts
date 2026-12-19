@@ -855,6 +855,7 @@ export class Speaker {
       this.activeUtterance = entry;
     }
 
+    const generationBeforeOnAudio = this.generation;
     this.options.onAudio(samples, sampleRate, {
       text: chunkText,
       visemes,
@@ -872,7 +873,12 @@ export class Speaker {
       ...(params.item.outsideText ? { outsideText: true as const } : {}),
     });
 
-    if (hasAudiblePcm && !this.reportedFirstAudioKeys.has(params.item.utteranceKey)) {
+    // If `onAudio` synchronously called `stop()` / cancelled playback, NEVER emit `onFirstAudioFrame`.
+    if (
+      this.generation === generationBeforeOnAudio &&
+      hasAudiblePcm &&
+      !this.reportedFirstAudioKeys.has(params.item.utteranceKey)
+    ) {
       this.rememberBoundedKey(this.reportedFirstAudioKeys, params.item.utteranceKey);
       const onsetEvent: SpeakerAudioOnsetEvent = {
         turnId: params.item.turnId ?? null,

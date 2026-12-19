@@ -9,11 +9,13 @@ import { Scene } from "@babylonjs/core/scene";
 import {
   CortanaHologramPlugin,
   CORTANA_FOOT_RING_FRAGMENT_WGSL,
+  CORTANA_FOOT_RING_VERTEX_WGSL,
   DEFAULT_CORTANA_HOLOGRAM_OPTIONS,
   registerHologramWgslShaders,
   resolveMtoonMaterialConfig,
   VrmMtoonMaterialPlugin,
   VRM_MTOON_FRAGMENT_WGSL,
+  VRM_MTOON_VERTEX_WGSL,
 } from "../src/renderer/src/hologramShader.ts";
 import type { DesktopLayout } from "../src/core/desktop.ts";
 import { ExclusionPolicy } from "../src/core/exclusionPolicy.ts";
@@ -811,8 +813,14 @@ describe("Hologram Mode — off-axis projection camera, head pose, gaze & Settin
       };
       expect(registerHologramWgslShaders()).toBe(true);
       expect(stageGfx.verifyRegisteredStageWgslShaders()).toBe(true);
+      assertNoGlslLeakage(VRM_MTOON_VERTEX_WGSL, "VRM_MTOON_VERTEX_WGSL");
       assertNoGlslLeakage(VRM_MTOON_FRAGMENT_WGSL, "VRM_MTOON_FRAGMENT_WGSL");
+      assertNoGlslLeakage(CORTANA_FOOT_RING_VERTEX_WGSL, "CORTANA_FOOT_RING_VERTEX_WGSL");
       assertNoGlslLeakage(CORTANA_FOOT_RING_FRAGMENT_WGSL, "CORTANA_FOOT_RING_FRAGMENT_WGSL");
+      expect(VRM_MTOON_VERTEX_WGSL).toContain("fn main(input : VertexInputs) -> FragmentInputs");
+      expect(VRM_MTOON_FRAGMENT_WGSL).toContain("fn main(input : FragmentInputs) -> FragmentOutputs");
+      expect(CORTANA_FOOT_RING_VERTEX_WGSL).toContain("fn main(input : VertexInputs) -> FragmentInputs");
+      expect(CORTANA_FOOT_RING_FRAGMENT_WGSL).toContain("fn main(input : FragmentInputs) -> FragmentOutputs");
       expect(CORTANA_FOOT_RING_FRAGMENT_WGSL).not.toContain("smoothstep(0.55, 0.0");
       expect(CORTANA_FOOT_RING_FRAGMENT_WGSL).not.toContain("smoothstep(1.0, 0.72");
     } finally {

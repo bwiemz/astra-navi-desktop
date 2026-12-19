@@ -362,7 +362,9 @@ interface TurnBusState {
   firstLlmTokenAtMs: number | null;
   verificationReleasedAtMs: number | null;
   textDispatchedAtMs: number | null;
+  textDispatchSampleRecorded: boolean;
   firstAudioOutAtMs: number | null;
+  firstAudioOutSource: FirstAudioOutMeta["source"] | null;
   abortedBeforeFirstAudio: boolean;
 }
 
@@ -390,6 +392,7 @@ export class ReceiptBoundUtteranceBus {
   private totalBargeInAttempts = 0;
   private totalBargeInSuccesses = 0;
   private readonly mouthToEarSamplesMs: number[] = [];
+  private readonly mouthToEarSampleTurnIds: string[] = [];
   private lastMouthToEarMs: number | null = null;
   private readonly textDispatchSamplesMs: number[] = [];
   private lastTextDispatchMs: number | null = null;
@@ -446,9 +449,12 @@ export class ReceiptBoundUtteranceBus {
       firstLlmTokenAtMs: this.finiteOrNull(milestones?.firstLlmTokenAtMs),
       verificationReleasedAtMs: this.finiteOrNull(milestones?.verificationReleasedAtMs),
       textDispatchedAtMs: this.finiteOrNull(milestones?.textDispatchedAtMs),
+      textDispatchSampleRecorded: false,
       firstAudioOutAtMs: null,
+      firstAudioOutSource: null,
       abortedBeforeFirstAudio: false,
     };
+    this.recordTextDispatchSampleIfReady(st);
     this.turns.set(clean, st);
     this.pruneOldTurns();
   }
@@ -484,6 +490,7 @@ export class ReceiptBoundUtteranceBus {
       const v = this.finiteOrNull(patch.textDispatchedAtMs);
       if (v !== null) st.textDispatchedAtMs = v;
     }
+    this.recordTextDispatchSampleIfReady(st);
     return this.snapshotTurnMilestones(st);
   }
 
@@ -511,7 +518,7 @@ export class ReceiptBoundUtteranceBus {
     if (!clean) return null;
     const st = this.turns.get(clean);
     if (!st) return null;
-    if (st.aborted || st.muted || st.emittedChunkCount === 0) {
+    if (st.aborted || st.muted || (st.emittedChunkCount === 0 && st.textDispatchedAtMs === null)) {
       return null;
     }
     if (meta?.hasAudibleAudio === false) {
@@ -520,16 +527,44 @@ export class ReceiptBoundUtteranceBus {
     if (meta?.sampleCount !== undefined && (!Number.isFinite(meta.sampleCount) || meta.sampleCount <= 0)) {
       return null;
     }
-    // First-audible onset is recorded once per spoken turn; never double-count subsequent chunks.
-    if (st.firstAudioOutAtMs !== null) {
-      return this.snapshotTurnMilestones(st);
-    }
     const ts = this.finiteOrNull(actualAudioOutMs ?? this.nowMs());
     if (ts === null || ts < 0) return null;
+    const source: FirstAudioOutMeta["source"] = meta?.source ?? "first_audio_frame";
+
+    // First-audible onset is recorded once per spoken turn; never double-count subsequent chunks.
+    // A real renderer `playback_start_ack` may refine an earlier `first_audio_frame` in-place
+    // (preserving exact 1-per-turn sample counts while tightening to true playback start).
+    if (st.firstAudioOutAtMs !== null) {
+      if (source === "playback_start_ack" && st.firstAudioOutSource !== "playback_start_ack") {
+        const refinedTs = Math.max(st.firstAudioOutAtMs, ts);
+        st.firstAudioOutAtMs = refinedTs;
+        st.firstAudioOutSource = "playback_start_ack";
+        if (st.speechInputEndedAtMs !== null) {
+          const refinedLatencyMs = Number(Math.max(0, refinedTs - st.speechInputEndedAtMs).toFixed(3));
+          for (let i = this.mouthToEarSampleTurnIds.length - 1; i >= 0; i -= 1) {
+            if (this.mouthToEarSampleTurnIds[i] === st.turnId) {
+              this.mouthToEarSamplesMs[i] = refinedLatencyMs;
+              if (i === this.mouthToEarSamplesMs.length - 1) {
+                this.lastMouthToEarMs = refinedLatencyMs;
+              }
+              break;
+            }
+          }
+        }
+      }
+      return this.snapshotTurnMilestones(st);
+    }
+
     st.firstAudioOutAtMs = ts;
+    st.firstAudioOutSource = source;
     if (st.speechInputEndedAtMs !== null) {
       const firstAudibleLatencyMs = Number(Math.max(0, ts - st.speechInputEndedAtMs).toFixed(3));
-      this.recordBounded(this.mouthToEarSamplesMs, firstAudibleLatencyMs);
+      this.mouthToEarSamplesMs.push(firstAudibleLatencyMs);
+      this.mouthToEarSampleTurnIds.push(st.turnId);
+      if (this.mouthToEarSamplesMs.length > MAX_METRIC_SAMPLES) {
+        this.mouthToEarSamplesMs.shift();
+        this.mouthToEarSampleTurnIds.shift();
+      }
       this.lastMouthToEarMs = firstAudibleLatencyMs;
     }
     return this.snapshotTurnMilestones(st);
@@ -918,17 +953,13 @@ export class ReceiptBoundUtteranceBus {
         st.verificationReleasedAtMs = releasedAt;
       }
       const dispatchedAt = this.finiteOrNull(input.textDispatchedAtMs) ?? this.nowMs();
-      const isFirstDispatch = st.textDispatchedAtMs === null;
-      if (isFirstDispatch) {
+      if (st.textDispatchedAtMs === null) {
         st.textDispatchedAtMs = dispatchedAt;
       }
       textDispatchedAtMs = dispatchedAt;
+      this.recordTextDispatchSampleIfReady(st);
       if (st.speechInputEndedAtMs !== null) {
         textDispatchLatencyMs = Number(Math.max(0, dispatchedAt - st.speechInputEndedAtMs).toFixed(3));
-        if (isFirstDispatch) {
-          this.recordBounded(this.textDispatchSamplesMs, textDispatchLatencyMs);
-          this.lastTextDispatchMs = textDispatchLatencyMs;
-        }
       }
 
       // Only honor an explicit caller-provided post-audio `firstAudioOutAtMs` when emitted, unmuted, unaborted,
@@ -1225,13 +1256,29 @@ export class ReceiptBoundUtteranceBus {
         firstLlmTokenAtMs: null,
         verificationReleasedAtMs: null,
         textDispatchedAtMs: null,
+        textDispatchSampleRecorded: false,
         firstAudioOutAtMs: null,
+        firstAudioOutSource: null,
         abortedBeforeFirstAudio: false,
       };
       this.turns.set(turnId, st);
       this.pruneOldTurns();
     }
     return st;
+  }
+
+  private recordTextDispatchSampleIfReady(st: TurnBusState): void {
+    if (
+      st.textDispatchSampleRecorded ||
+      st.textDispatchedAtMs === null ||
+      st.speechInputEndedAtMs === null
+    ) {
+      return;
+    }
+    const latencyMs = Number(Math.max(0, st.textDispatchedAtMs - st.speechInputEndedAtMs).toFixed(3));
+    this.recordBounded(this.textDispatchSamplesMs, latencyMs);
+    this.lastTextDispatchMs = latencyMs;
+    st.textDispatchSampleRecorded = true;
   }
 
   private pruneOldTurns(): void {

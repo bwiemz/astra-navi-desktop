@@ -202,11 +202,20 @@ const REQUIRED_WGSL_SHADER_KEYS = [
 const GLSL_LEAK_RE =
   /\b(?:uniform\s+vec[234]\b|uniform\s+sampler2D\b|varying\s+vec[234]\b|texture2D\s*\(|gl_FragColor\b)/;
 
-/** Verifies registered standalone WGSL shaders exist and contain zero GLSL leakage. */
+/** Raw hardcoded `@group(` bindings or non-Babylon entry signatures collide with `WebGPUShaderProcessorWGSL`. */
+const RAW_WGSL_PROCESSOR_CONFLICT_RE =
+  /@group\s*\(\s*\d+\s*\)|\bstruct\s+(?:VertexInput|VertexOutput|FragmentInput)\b/;
+
+/** Verifies registered standalone WGSL shaders exist, match Babylon v9 WGSL syntax, and contain zero GLSL leakage. */
 export function verifyRegisteredStageWgslShaders(): boolean {
   for (const key of REQUIRED_WGSL_SHADER_KEYS) {
     const src = ShaderStore.ShadersStoreWGSL[key];
-    if (typeof src !== "string" || src.trim().length === 0 || GLSL_LEAK_RE.test(src)) {
+    if (
+      typeof src !== "string" ||
+      src.trim().length === 0 ||
+      GLSL_LEAK_RE.test(src) ||
+      RAW_WGSL_PROCESSOR_CONFLICT_RE.test(src)
+    ) {
       return false;
     }
   }

@@ -27,10 +27,14 @@ import { createVoiceAudioHandlers } from "../src/daemon/handlers/voiceAudioHandl
 import { createVoiceController } from "../src/main/voiceControl.ts";
 import {
   CortanaHologramPlugin,
+  CORTANA_FOOT_RING_FRAGMENT_WGSL,
+  CORTANA_FOOT_RING_VERTEX_WGSL,
   DEFAULT_CORTANA_HOLOGRAM_OPTIONS,
   registerHologramWgslShaders,
   resolveMtoonMaterialConfig,
   VrmMtoonMaterialPlugin,
+  VRM_MTOON_FRAGMENT_WGSL,
+  VRM_MTOON_VERTEX_WGSL,
 } from "../src/renderer/src/hologramShader.ts";
 
 vi.mock("electron", async () => (await import("./helpers/electronStandIn.ts")).electronStandIn());
@@ -277,6 +281,58 @@ describe("Wave B Track 2 — P1 Accurate First-Audible-Response Voice Measuremen
     expect(bus.getTurnMilestones("turn-muted")?.firstAudioOutAtMs).toBeNull();
     expect(bus.getMetrics().firstAudibleCount).toBe(1);
 
+    // 7. Regression: Speaker.emitAudioChunk MUST NOT fire onFirstAudioFrame when onAudio synchronously calls stop()
+    let syncCancelFirstFired = false;
+    const syncCancelTurnId = "turn-sync-cancel";
+    const syncCancelSpeaker = new Speaker({
+      backend: makeDelayedBackend({ delayMs: 20 }),
+      language: "en",
+      onAudio: () => {
+        syncCancelSpeaker.stop();
+      },
+      onFirstAudioFrame: (ev) => {
+        syncCancelFirstFired = true;
+        if (ev.turnId) bus.recordFirstAudioOut(ev.turnId, ev.audioOutAtMs);
+      },
+      onError: () => undefined,
+    });
+    bus.beginTurn(syncCancelTurnId, { speechInputEndedAtMs: performance.now() });
+    bus.emitChunk({ turnId: syncCancelTurnId, text: "Cancelled synchronously in onAudio." });
+    syncCancelSpeaker.say("Cancelled synchronously in onAudio.", { turnId: syncCancelTurnId });
+    await new Promise<void>((r) => setTimeout(r, 80));
+    expect(syncCancelFirstFired).toBe(false);
+    expect(bus.getTurnMilestones(syncCancelTurnId)?.firstAudioOutAtMs).toBeNull();
+    expect(bus.getMetrics().firstAudibleCount).toBe(1);
+
+    // 8. Regression: Real renderer playback_start_ack refines an earlier first_audio_frame in-place without double-counting
+    const refineTurnId = "turn-ack-refine";
+    const refineT0 = performance.now();
+    bus.beginTurn(refineTurnId, { speechInputEndedAtMs: refineT0 });
+    bus.emitChunk({ turnId: refineTurnId, text: "Ack refinement check.", speechInputEndedAtMs: refineT0 });
+    bus.recordFirstAudioOut(refineTurnId, refineT0 + 130, { source: "first_audio_frame" });
+    expect(bus.getMetrics().firstAudibleCount).toBe(2);
+    expect(bus.getTurnMilestones(refineTurnId)?.firstAudibleLatencyMs).toBeCloseTo(130, 1);
+    bus.recordFirstAudioOut(refineTurnId, refineT0 + 148, { source: "playback_start_ack" });
+    expect(bus.getMetrics().firstAudibleCount).toBe(2); // NEVER double-counted!
+    expect(bus.getTurnMilestones(refineTurnId)?.firstAudibleLatencyMs).toBeCloseTo(148, 1);
+    expect(bus.getTelemetry().lastFirstAudibleLatencyMs).toBeCloseTo(148, 1);
+
+    // 9. Blocked unreceipted emitChunk turn (emittedChunkCount === 0 && textDispatchedAtMs === null) still fails closed
+    const blockBus = new ReceiptBoundUtteranceBus({ unreceiptedPolicy: "block" });
+    try {
+      blockBus.beginTurn("turn-blocked", { speechInputEndedAtMs: performance.now() });
+      const blockedDec = blockBus.emitChunk({
+        turnId: "turn-blocked",
+        text: "I added that to your calendar.",
+      });
+      expect(blockedDec.emitted).toBe(false);
+      expect(blockBus.recordFirstAudioOut("turn-blocked", performance.now())).toBeNull();
+      expect(blockBus.getTurnMilestones("turn-blocked")?.firstAudioOutAtMs).toBeNull();
+      expect(blockBus.getMetrics().firstAudibleCount).toBe(0);
+    } finally {
+      blockBus.dispose();
+    }
+
     bus.dispose();
   });
 
@@ -377,6 +433,29 @@ describe("Wave B Track 2 — P1 Accurate First-Audible-Response Voice Measuremen
       expect(res.firstAudibleLatencyMs ?? 0).toBeGreaterThanOrEqual(110);
       expect(cascade.getLatencyReport().firstAudibleLatencyMs ?? 0).toBeGreaterThanOrEqual(110);
       expect(cascadeBus.getTurnMilestones("cascade-1")?.firstAudibleLatencyMs ?? 0).toBeGreaterThanOrEqual(110);
+
+      // Regression: StreamingVoiceCascade.streamReplyToSpeech with utteranceBus WITHOUT prior emitChunk()
+      // MUST still record both textDispatchedAtMs and real firstAudioOutAtMs on utteranceBus!
+      const directBus = new ReceiptBoundUtteranceBus();
+      try {
+        const tDirectEnd = performance.now();
+        const directRes = await cascade.streamReplyToSpeech(["Hello from streaming cascade!"], {
+          turnId: "cascade-direct-bus",
+          speechInputEndedAtMs: tDirectEnd,
+          utteranceBus: directBus,
+        });
+        expect(directRes.firstAudioOutAtMs).not.toBeNull();
+        expect(directRes.firstAudibleLatencyMs ?? 0).toBeGreaterThanOrEqual(110);
+        const directMilestones = directBus.getTurnMilestones("cascade-direct-bus");
+        expect(directMilestones?.textDispatchedAtMs).not.toBeNull();
+        expect(directMilestones?.firstAudioOutAtMs).not.toBeNull();
+        expect(directMilestones?.firstAudibleLatencyMs ?? 0).toBeGreaterThanOrEqual(110);
+        expect(directBus.getMetrics().firstAudibleCount).toBe(1);
+        expect(directBus.getMetrics().textDispatchCount).toBe(1);
+        expect(directBus.getMetrics().textDispatchP50Ms ?? 999).toBeLessThan(60);
+      } finally {
+        directBus.dispose();
+      }
 
       // Pre-audio abort on StreamingVoiceCascade leaves firstAudioOutAtMs === null
       const abortCtrl = new AbortController();
@@ -532,7 +611,171 @@ describe("Wave B Track 2 — P1 Accurate First-Audible-Response Voice Measuremen
       badLangMat.dispose();
       ubo.dispose();
 
-      // 3. stageGraphicsBackend WebGPU opt-in verifies WGSL shaders cleanly
+      // 3. Process ALL 4 standalone WGSL shaders AND both MaterialPluginBase plugins through
+      // real Babylon v9 `ShaderProcessor.Initialize/Process/Finalize` + `WebGPUShaderProcessorWGSL`!
+      const { WebGPUShaderProcessorWGSL } = (await import(
+        "@babylonjs/core/Engines/WebGPU/webgpuShaderProcessorsWGSL"
+      )) as unknown as {
+        WebGPUShaderProcessorWGSL: new () => unknown;
+      };
+      const { WebGPUShaderProcessingContext } = (await import(
+        "@babylonjs/core/Engines/WebGPU/webgpuShaderProcessingContext"
+      )) as unknown as {
+        WebGPUShaderProcessingContext: new (lang: ShaderLanguage, pureMode: boolean) => {
+          leftOverUniforms: Array<{ name: string; type: string }>;
+          textureNames: string[];
+          samplerNames: string[];
+        };
+      };
+      const shaderProcessor = (await import(
+        "@babylonjs/core/Engines/Processors/shaderProcessor"
+      )) as unknown as {
+        Initialize(opts: Record<string, unknown>): void;
+        Process(
+          source: string,
+          opts: Record<string, unknown>,
+          cb: (migrated: string) => void,
+          eng: NullEngine,
+        ): void;
+        Finalize(
+          vCode: string,
+          fCode: string,
+          opts: Record<string, unknown>,
+        ): { vertexCode: string; fragmentCode: string };
+      };
+
+      const runWgslProcessor = async (
+        vSrc: string,
+        fSrc: string,
+        defines: string[] = [],
+      ): Promise<{
+        vertexCode: string;
+        fragmentCode: string;
+        ctx: {
+          leftOverUniforms: Array<{ name: string; type: string }>;
+          textureNames: string[];
+          samplerNames: string[];
+        };
+      }> => {
+        const processor = new WebGPUShaderProcessorWGSL();
+        const ctx = new WebGPUShaderProcessingContext(ShaderLanguage.WGSL, false);
+        const baseOpts: Record<string, unknown> = {
+          defines,
+          indexParameters: {},
+          isFragment: false,
+          shouldUseHighPrecisionShader: true,
+          supportsUniformBuffers: true,
+          shadersRepository: "",
+          includesShadersStore: ShaderStore.IncludesShadersStoreWGSL,
+          processor,
+          version: "2",
+          platformName: "WEBGPU",
+          processingContext: ctx,
+          isNDCHalfZRange: true,
+          useReverseDepthBuffer: false,
+        };
+        shaderProcessor.Initialize(baseOpts);
+        const vOut = await new Promise<string>((resolve) =>
+          shaderProcessor.Process(vSrc, { ...baseOpts, isFragment: false }, resolve, engine),
+        );
+        const fOut = await new Promise<string>((resolve) =>
+          shaderProcessor.Process(fSrc, { ...baseOpts, isFragment: true }, resolve, engine),
+        );
+        const finalized = shaderProcessor.Finalize(vOut, fOut, baseOpts);
+        return { ...finalized, ctx };
+      };
+
+      const assertValidProcessedWgsl = (
+        label: string,
+        res: { vertexCode: string; fragmentCode: string },
+      ): void => {
+        for (const [stage, code] of [
+          ["vertex", res.vertexCode],
+          ["fragment", res.fragmentCode],
+        ] as const) {
+          expect(code, `${label}:${stage} duplicate @group/@binding`).not.toMatch(
+            /@group\(\d+\)\s*@binding\(\d+\)\s*@group/,
+          );
+          expect(code, `${label}:${stage} stray raw VertexInput`).not.toMatch(/\bstruct\s+VertexInput\b/);
+          expect(code, `${label}:${stage} stray raw FragmentInput`).not.toMatch(
+            /\bstruct\s+FragmentInput\b/,
+          );
+          expect(code, `${label}:${stage} GLSL uniform vec`).not.toMatch(/\buniform\s+vec[234]\b/);
+          expect(code, `${label}:${stage} texture2D`).not.toContain("texture2D(");
+          expect(code, `${label}:${stage} gl_FragColor`).not.toContain("gl_FragColor");
+        }
+        expect(res.vertexCode, `${label}:vertex main`).toMatch(
+          /\bfn\s+main\s*\(\s*input\s*:\s*VertexInputs\s*\)/,
+        );
+        expect(res.fragmentCode, `${label}:fragment main`).toMatch(
+          /\bfn\s+main\s*\(\s*input\s*:\s*FragmentInputs\s*\)/,
+        );
+      };
+
+      // 3a. Standalone Cortana Foot-Ring WGSL pair
+      const ringProcessed = await runWgslProcessor(
+        CORTANA_FOOT_RING_VERTEX_WGSL,
+        CORTANA_FOOT_RING_FRAGMENT_WGSL,
+      );
+      assertValidProcessedWgsl("CORTANA_FOOT_RING", ringProcessed);
+      expect(ringProcessed.ctx.leftOverUniforms.map((u) => u.name)).toEqual([
+        "worldViewProjection",
+        "uTime",
+        "uTintColor",
+        "uIntensity",
+      ]);
+
+      // 3b. Standalone Single-Pass VRM MToon WGSL pair
+      const mtoonProcessed = await runWgslProcessor(VRM_MTOON_VERTEX_WGSL, VRM_MTOON_FRAGMENT_WGSL);
+      assertValidProcessedWgsl("VRM_MTOON", mtoonProcessed);
+      expect(mtoonProcessed.ctx.leftOverUniforms.map((u) => u.name)).toEqual(
+        expect.arrayContaining([
+          "world",
+          "view",
+          "worldViewProjection",
+          "cameraPosition",
+          "uBaseColor",
+          "uAlpha",
+          "uAlphaCutoff",
+          "uShadeColor",
+          "uShadingParams",
+          "uRimColor",
+          "uRimParams",
+          "uMatcapColor",
+          "uEmissiveColor",
+          "uLightDir",
+          "uLightColor",
+          "uAmbientColor",
+        ]),
+      );
+      expect(mtoonProcessed.ctx.textureNames).toEqual(
+        expect.arrayContaining(["uBaseTex", "uShadeTex", "uEmissiveTex", "uMatcapTex", "uRimTex"]),
+      );
+      expect(mtoonProcessed.ctx.samplerNames).toEqual(
+        expect.arrayContaining([
+          "uBaseTexSampler",
+          "uShadeTexSampler",
+          "uEmissiveTexSampler",
+          "uMatcapTexSampler",
+          "uRimTexSampler",
+        ]),
+      );
+
+      // 3c. Both MaterialPluginBase plugins injected into Babylon default WGSL shaders + processed!
+      const pluginProcessed = await runWgslProcessor(injectedVert, injectedFrag, [
+        "#define VRM_MTOON",
+        "#define VRM_MTOON_UV",
+        "#define VRM_MTOON_SHADE_TEX",
+        "#define VRM_MTOON_MATCAP_TEX",
+        "#define VRM_MTOON_RIM_TEX",
+        "#define VRM_MTOON_SHADING_SHIFT_TEX",
+        "#define VRM_MTOON_UV_ANIM",
+        "#define VRM_MTOON_EYE_PARALLAX",
+        "#define CORTANA_HOLOGRAM",
+      ]);
+      assertValidProcessedWgsl("MATERIAL_PLUGINS_COMBINED", pluginProcessed);
+
+      // 4. stageGraphicsBackend WebGPU opt-in verifies WGSL shaders cleanly
       const stageGfxUrl = pathToFileURL(
         join(import.meta.dirname, "../src/renderer/src/stageGraphicsBackend.ts"),
       ).href;
