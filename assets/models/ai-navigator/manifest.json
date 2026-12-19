@@ -1,7 +1,7 @@
 {
   "id": "astra-navi-chibi",
   "name": "Astra Navi (AI Navigator)",
-  "version": "2.0.0",
+  "version": "3.0.0",
   "author": "Astra Navi Contributors",
   "license": "All-Rights-Reserved (Bundled-App Asset License; see LICENSE.txt)",
   "modelEntry": "ai-navigator.pmx",
@@ -16,7 +16,7 @@
     "speed": 1.0
   },
   "shader": {
-    "outlineWidth": 0.055,
+    "outlineWidth": 0.048,
     "toonTint": "#d8e6ff"
   }
 }
