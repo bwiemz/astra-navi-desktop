@@ -581,3 +581,104 @@ export function detectSensitiveModalWindow(
   }
   return { detected: false, reason: "" };
 }
+
+/**
+ * Canonical credential, token, and secret filesystem path patterns shared across
+ * `pathRiskRules.ts` (`isSensitivePath` / `isPrivatePath`), `permissions.ts`,
+ * `dataRoutingPolicy.ts`, and `exclusionPolicy.ts`.
+ *
+ * Covers AI-tool auth caches/stores, DB/package/cloud/git credential files,
+ * keyrings, private keys, and `.env*` secrets while excluding ML tokenizer
+ * metadata (`tokenizer.json`, `tokenizer_config.json`, `special_tokens_map.json`,
+ * `added_tokens.json`).
+ */
+export const CANONICAL_CREDENTIAL_PATH_PATTERNS: readonly RegExp[] = [
+  // AI CLI / SDK / model-hub credential directories & token caches
+  /(^|\/)\.cache\/huggingface(\/|$)/,
+  /(^|\/)\.huggingface(\/|$)/,
+  /(^|\/)\.codex(\/|$)/,
+  /(^|\/)\.claude(\/|$)/,
+  /(^|\/)\.gemini(\/|$)/,
+  /(^|\/)\.openai(\/|$)/,
+  /(^|\/)\.anthropic(\/|$)/,
+  // DB, net, package-registry, VCS, cloud & secret-manager dotfiles/dirs
+  /(^|\/)\.(my\.cnf|pgpass|netrc|npmrc|pypirc|git-credentials|vault-token|terraformrc|s3cfg)$/,
+  /(^|\/)\.(boto|rclone|terraform\.d)(\/|$)/,
+  /(^|\/)\.rclone\.conf$/,
+  /(^|\/)\.docker\/config\.json$/,
+  /(^|\/)\.(aws|azure|kube)(\/|$)/,
+  /(^|\/)\.cargo\/credentials[^/]*$/,
+  /(^|\/)\.config\/(anthropic|gh|glab-cli|gcloud|rclone|hub)(\/|$)/i,
+  /(^|\/)\.local\/share\/keyrings(\/|$)/,
+  // Generic auth/credential/token filenames (excluding HF tokenizer metadata files)
+  /(^|\/)auth\.json$/i,
+  /(^|\/)credentials\.json$/i,
+  /(^|\/)oauth_creds\.json$/i,
+  /(^|\/)(?!(?:tokenizer(?:_config)?|special_tokens_map|added_tokens)\.json$)[^/]*token[^/]*\.json$/i,
+  /(^|\/)huggingface\/token$/i,
+  // Keys, certificates, password databases, and environment secret files
+  /(^|\/)\.env(\.[\w.-]+)?$/,
+  /\.(pem|key|p12|pfx|kdbx)$/i,
+];
+
+/** Canonical secret-directory globs for `ExclusionPolicy` locked default rules. */
+export const CANONICAL_LOCKED_SECRET_DIR_GLOBS: readonly string[] = [
+  "**/.ssh/**",
+  "**/.gnupg/**",
+  "**/.aws/**",
+  "**/.azure/**",
+  "**/.kube/**",
+  "**/.password-store/**",
+  "**/.cache/huggingface/**",
+  "**/.huggingface/**",
+  "**/.codex/**",
+  "**/.claude/**",
+  "**/.gemini/**",
+  "**/.openai/**",
+  "**/.anthropic/**",
+  "**/.terraform.d/**",
+  "**/.rclone/**",
+  "**/.boto/**",
+  "**/.config/gh/**",
+  "**/.config/glab-cli/**",
+  "**/.config/gcloud/**",
+  "**/.config/rclone/**",
+  "**/.local/share/keyrings/**",
+];
+
+/** Canonical secret-file globs for `ExclusionPolicy` locked default rules. */
+export const CANONICAL_LOCKED_SECRET_FILE_GLOBS: readonly string[] = [
+  "**/.env",
+  "**/.env.*",
+  "**/*.pem",
+  "**/*.key",
+  "**/*.p12",
+  "**/*.pfx",
+  "**/*.kdbx",
+  "**/*.age",
+  "**/id_rsa",
+  "**/id_rsa.*",
+  "**/id_ed25519",
+  "**/id_ed25519.*",
+  "**/id_ecdsa",
+  "**/id_ecdsa.*",
+  "**/.my.cnf",
+  "**/.pgpass",
+  "**/.netrc",
+  "**/.npmrc",
+  "**/.pypirc",
+  "**/.git-credentials",
+  "**/.vault-token",
+  "**/.s3cfg",
+  "**/.boto",
+  "**/.rclone.conf",
+  "**/.docker/config.json",
+  "**/.cargo/credentials",
+  "**/.cargo/credentials.*",
+  "**/auth.json",
+  "**/credentials.json",
+  "**/oauth_creds.json",
+  "**/token.json",
+  "**/tokens.json",
+  "**/huggingface/token",
+];

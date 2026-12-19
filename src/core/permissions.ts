@@ -69,6 +69,8 @@ import {
   type ToolSequenceGuard,
   WEB_REASON,
 } from "./riskRules.ts";
+import { isHiddenHomePath } from "./riskRules/pathRiskRules.ts";
+import { HIDDEN_HOME_REASON } from "./riskRules/shared.ts";
 import { isGitControlPath, isInGitControlArea } from "./gitRepoSafety.ts";
 import { isNetworkPath, withLinkMemo } from "./pathIdentity.ts";
 import {
@@ -155,6 +157,7 @@ export {
   type ToolSequenceRole,
   UNDO_UNAVAILABLE_BADGE,
 } from "./riskRules.ts";
+export { isHiddenHomePath } from "./riskRules/pathRiskRules.ts";
 
 /**
  * The rules for what the assistant may do without asking.
@@ -301,6 +304,11 @@ export interface PolicyContext {
    * Reading or writing inside them is treated like any other private place.
    */
   privateDirs?: readonly string[];
+  /**
+   * Explicitly allowlisted directories that are exempt from the structural default-deny
+   * rule for hidden home dotdirs/dotfiles (`~/.*`) on `read_file` (still subject to `isPrivatePath`).
+   */
+  allowedReadDirs?: readonly string[];
   /** The open windows, for the rules about working inside other programs. */
   windows?(): Promise<readonly WindowDetail[]>;
   /** The app's own windows, by program name. She never works her own controls. */
@@ -2170,6 +2178,9 @@ async function evaluateRuleVerdict(
       if (isPrivatePath(target, effectiveContext)) {
         return { decision: "ask", sensitive: true, reason: SENSITIVE_REASON };
       }
+      if (await isHiddenHomePath(target, effectiveContext)) {
+        return { decision: "ask", sensitive: true, reason: HIDDEN_HOME_REASON };
+      }
       return { decision: "allow" };
     }
     case TOOLS.rlmPythonRepl: {
@@ -2222,7 +2233,7 @@ async function evaluateRuleVerdict(
         if (typeof item !== "string" || !item.trim()) continue;
         const target = await resolvePath(item, effectiveContext);
         if (isNetworkPath(target)) return onAnotherMachine();
-        if (isPrivatePath(target, effectiveContext)) {
+        if (isPrivatePath(target, effectiveContext) || (await isHiddenHomePath(target, effectiveContext))) {
           return { decision: "ask", sensitive: true, rememberable: false, reason: SENSITIVE_REASON };
         }
       }
@@ -2413,7 +2424,10 @@ async function evaluateRuleVerdict(
         const raw = stringField(input, "path");
         const target = raw ? await resolvePath(raw, effectiveContext) : null;
         if (target !== null && isNetworkPath(target)) return onAnotherMachine();
-        if (target !== null && isPrivatePath(target, effectiveContext)) {
+        if (
+          target !== null &&
+          (isPrivatePath(target, effectiveContext) || (await isHiddenHomePath(target, effectiveContext)))
+        ) {
           return {
             decision: "ask",
             sensitive: true,

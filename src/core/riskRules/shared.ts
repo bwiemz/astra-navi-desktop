@@ -7,6 +7,8 @@ import { isNetworkPath } from "../pathIdentity.ts";
 
 export const SENSITIVE_REASON =
   "This touches a place where passwords, keys or sign-in data are kept.";
+export const HIDDEN_HOME_REASON =
+  "This file is inside a hidden dotfile or dotdirectory under your home folder, which often holds app credentials, tokens, or private configuration.";
 export const BROAD_REASON =
   "This reaches across folders where passwords, keys or sign-in data are kept.";
 export const OWN_CLI_REASON =
