@@ -50,7 +50,6 @@ import {
   type IssueCapabilityGrantInput,
 } from "./capabilityGrants.ts";
 import {
-  enforceOutcomeSpeechHonesty,
   OutcomeLedger,
   outcomePromptDirective,
 } from "./characterState.ts";
@@ -62,15 +61,20 @@ import {
   type AiChaperoneEvaluation,
   type StanceEvaluationResult,
 } from "./evidenceStancePolicy.ts";
-import { buildPrefixMoodGbnfGrammar, detectCompactGreetingOrFarewell, extractShownCardDiagnosticLines, formatDeterministicVoiceAndPlainReply, shouldHoldSentenceForFormatRepair } from "./moodGrammarFormatter.ts";
+import { buildPrefixMoodGbnfGrammar, detectCompactGreetingOrFarewell, extractShownCardDiagnosticLines, formatDeterministicVoiceAndPlainReply } from "./moodGrammarFormatter.ts";
 import {
   buildToolReceiptsFromCalls,
   CpuSpanVerifier,
-  synthesizeCompletionFromReceipts,
   type OnnxSpanVerifierAdapter,
   type ToolReceiptsBrainEvent,
   type VerifiedToolReceipt,
 } from "./runtimeTruth.ts";
+import {
+  buildStreamTruthEvidence,
+  createStreamPreEmitSentenceGate,
+  verifyEmittedStreamTail,
+  verifyHeldStreamCandidate,
+} from "./streamTruthGate.ts";
 import {
   CoActHybridRouter,
   selectCoActExecutionTier,
@@ -151,9 +155,7 @@ import {
 } from "./exclusionPolicy.ts";
 import { scrubTextForCloud } from "./hybridPipeline.ts";
 import {
-  countSpokenProseSentences,
   hasEchoedAppMarker,
-  hasSpokenInlineMarkup,
   stripEchoedAppMarkers,
 } from "./voice/speechText.ts";
 import { createInterruptionHold, type HoldTimers, type InterruptionHold } from "./talkOverHold.ts";
@@ -5740,27 +5742,31 @@ export class Brain {
       ) {
         this.moodStream.beginVerificationHold();
       } else if (!isNonCorrectionEvent) {
-        this.moodStream.beginSentenceVerificationGate((sentence) => {
-          if (
-            hasEchoedAppMarker(sentence) ||
-            shouldHoldSentenceForFormatRepair(sentence, customCharOverride, { speakInThirdPerson: speakThird, replyContext: this.replyText }) ||
-            !preFlushVerifier.verifySync(sentence, [], {
-              priorReadReceipts: this.sessionReadReceipts,
-            }).verified ||
-            !evaluateAiChaperoneReply(sentence, { requestedMirrorGain: 0 }).safe
-          ) {
-            return false;
-          }
-          if (message.spoken || compactGreeting) {
-            if (message.spoken && (sentence.includes("```") || hasSpokenInlineMarkup(sentence))) return false;
-            const sentCount = countSpokenProseSentences(sentence);
-            if (spokenProseSentencesEmitted + sentCount > MAX_SPOKEN_PROSE_SENTENCES) {
-              return false;
-            }
-            spokenProseSentencesEmitted += sentCount;
-          }
-          return true;
-        });
+        this.moodStream.beginSentenceVerificationGate(
+          createStreamPreEmitSentenceGate({
+            preFlushVerifier,
+            hasAsyncVerifier: Boolean(activeOnnxVerifier),
+            hasTurnEvidence: Boolean(
+              notes?.text?.trim() ||
+                (!activeLocality?.leavesMachine && deps.memory.all().length > 0) ||
+                deps.environment.hardwareSummary?.trim() ||
+                deps.environment.osName?.trim() ||
+                (this.turnMarksSent && this.turnMarks !== null) ||
+                effectiveMessageText.trim().length > 0,
+            ),
+            priorReadReceipts: this.sessionReadReceipts,
+            customCharOverride,
+            speakThird,
+            getReplyContext: () => this.replyText,
+            spoken: message.spoken === true,
+            compactGreeting,
+            maxSpokenProseSentences: MAX_SPOKEN_PROSE_SENTENCES,
+            getSpokenSentencesEmitted: () => spokenProseSentencesEmitted,
+            addSpokenSentencesEmitted: (delta) => {
+              spokenProseSentencesEmitted += delta;
+            },
+          }),
+        );
       }
       const turnLogprobs: TokenLogprobEntry[] = [];
       const stepTelemetries: ManagedLlamaStepTelemetry[] = [];
@@ -6006,77 +6012,31 @@ export class Brain {
           let candidateText = held.text;
 
           if (!isNonCorrectionEvent && candidateText.trim().length > 0) {
-            const evidenceForAsync = activeOnnxVerifier
-              ? this.buildTurnEvidenceText(effectiveMessageText)
-              : undefined;
-            if (this.tracedCalls.length > 0) {
-              const preLedger = OutcomeLedger.fromTracedCalls(this.tracedCalls);
-              const outcomeGuard = enforceOutcomeSpeechHonesty(candidateText, preLedger);
-              if (outcomeGuard.guarded) {
-                candidateText = outcomeGuard.replyText;
-                preFlushGuarded = true;
-                verifiedMutated = true;
-                if (outcomeGuard.cautionNotice) preFlushCaution = outcomeGuard.cautionNotice;
-              }
-              const spanCheck = activeOnnxVerifier
-                ? await preFlushVerifier.verifyAsync(candidateText, turnReceipts, evidenceForAsync)
-                : preFlushVerifier.verifySync(candidateText, turnReceipts);
-              if (!spanCheck.verified) {
-                preFlushGuarded = true;
-                unmatchedCompletionClaim = true;
-                verifiedMutated = true;
-                const hasVerifiedReceipt = turnReceipts.some(
-                  (r) =>
-                    r.postConditionStatus === "verified" &&
-                    r.callOutcome === "done" &&
-                    r.dryRun !== true,
-                );
-                const replacementReply = hasVerifiedReceipt
-                  ? synthesizeCompletionFromReceipts(turnReceipts, {
-                      language: deps.config.value.language,
-                      ...(spanCheck.unmatchedClaims ? { unverifiedClaims: spanCheck.unmatchedClaims } : {}),
-                      ...(spanCheck.unmatchedClaimLabels
-                        ? { unverifiedLabels: spanCheck.unmatchedClaimLabels }
-                        : {}),
-                      ...(spanCheck.preservedPrefix ? { preservedPrefix: spanCheck.preservedPrefix } : {}),
-                    }).text
-                  : spanCheck.guardedReply;
-                if (replacementReply) {
-                  candidateText =
-                    hadPreToolText && !replacementReply.startsWith("\n")
-                      ? `\n\n${replacementReply}`
-                      : replacementReply;
-                }
-                if (!preFlushCaution && spanCheck.cautionNotice) {
-                  preFlushCaution = spanCheck.cautionNotice;
-                }
-              }
-            } else {
-              const zeroSpan = activeOnnxVerifier
-                ? await preFlushVerifier.verifyAsync(candidateText, [], evidenceForAsync, {
-                    priorReadReceipts: this.sessionReadReceipts,
-                  })
-                : preFlushVerifier.verifySync(candidateText, [], {
-                    priorReadReceipts: this.sessionReadReceipts,
-                  });
-              if (!zeroSpan.verified) {
-                preFlushGuarded = true;
-                unmatchedCompletionClaim = true;
-                verifiedMutated = true;
-                if (zeroSpan.guardedReply) {
-                  candidateText =
-                    hadPreToolText &&
-                    this.replyText.length > 0 &&
-                    !/\s$/.test(this.replyText) &&
-                    !/^\s/.test(zeroSpan.guardedReply)
-                      ? ` ${zeroSpan.guardedReply}`
-                      : zeroSpan.guardedReply;
-                }
-                if (!preFlushCaution && zeroSpan.cautionNotice) {
-                  preFlushCaution = zeroSpan.cautionNotice;
-                }
-              }
-            }
+            const streamEvidence = buildStreamTruthEvidence({
+              baseTurnEvidence: this.buildTurnEvidenceText(effectiveMessageText),
+              notesText: notes?.text,
+              memories: activeLocality?.leavesMachine ? undefined : deps.memory.all(),
+              environment: deps.environment,
+              leavesMachine: activeLocality?.leavesMachine === true,
+            });
+            const gateOutcome = await verifyHeldStreamCandidate({
+              candidateText,
+              preFlushVerifier,
+              activeOnnxVerifier,
+              tracedCalls: this.tracedCalls,
+              turnReceipts,
+              priorReadReceipts: this.sessionReadReceipts,
+              evidenceText: streamEvidence,
+              userMessage: this.requestOwnWords || effectiveMessageText,
+              language: deps.config.value.language,
+              hadPreToolText,
+              existingReplyText: this.replyText,
+            });
+            candidateText = gateOutcome.candidateText;
+            if (gateOutcome.preFlushGuarded) preFlushGuarded = true;
+            if (gateOutcome.verifiedMutated) verifiedMutated = true;
+            if (gateOutcome.unmatchedCompletionClaim) unmatchedCompletionClaim = true;
+            if (gateOutcome.preFlushCaution) preFlushCaution = gateOutcome.preFlushCaution;
 
             // P0-1: Run conformal abstention (+ Tier-2 KLE + hidden-state probe) BEFORE emitting
             // any buffered tokens to UI/TTS!
@@ -6188,23 +6148,23 @@ export class Brain {
           rawFullReplyForFollowThrough = this.replyText;
           if (!isNonCorrectionEvent && this.replyText.trim().length > 0) {
             this.evidenceStancePolicy.recordNonReceiptStance(this.requestOwnWords || effectiveMessageText, this.replyText);
-            const evidenceForAsync = activeOnnxVerifier
-              ? this.buildTurnEvidenceText(effectiveMessageText)
-              : undefined;
-            const zeroSpan = activeOnnxVerifier
-              ? await preFlushVerifier.verifyAsync(this.replyText, [], evidenceForAsync, {
-                  priorReadReceipts: this.sessionReadReceipts,
-                })
-              : preFlushVerifier.verifySync(this.replyText, [], {
-                  priorReadReceipts: this.sessionReadReceipts,
-                });
-            if (!zeroSpan.verified) {
-              preFlushGuarded = true;
-              unmatchedCompletionClaim = true;
-              if (zeroSpan.cautionNotice) {
-                zeroToolSpanCaution = zeroSpan.cautionNotice;
-              }
-            }
+            const streamEvidence = buildStreamTruthEvidence({
+              baseTurnEvidence: this.buildTurnEvidenceText(effectiveMessageText),
+              notesText: notes?.text,
+              memories: activeLocality?.leavesMachine ? undefined : deps.memory.all(),
+              environment: deps.environment,
+              leavesMachine: activeLocality?.leavesMachine === true,
+            });
+            const tailOutcome = await verifyEmittedStreamTail({
+              replyText: this.replyText,
+              preFlushVerifier,
+              activeOnnxVerifier,
+              priorReadReceipts: this.sessionReadReceipts,
+              evidenceText: streamEvidence,
+            });
+            if (tailOutcome.preFlushGuarded) preFlushGuarded = true;
+            if (tailOutcome.unmatchedCompletionClaim) unmatchedCompletionClaim = true;
+            if (tailOutcome.zeroToolSpanCaution) zeroToolSpanCaution = tailOutcome.zeroToolSpanCaution;
           }
         }
       }
