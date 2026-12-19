@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-19T07:38:35.200Z",
-  "attestedCommit": "d415dc82c64bb5cc0037c22ddbb76de6de7b5868",
+  "generatedAt": "2026-12-19T07:41:04.120Z",
+  "attestedCommit": "cf0135d5f942e6e3774df780532a5ec7ba364817",
   "tierCounts": {
     "A": 58,
     "B": 96,
@@ -4686,9 +4686,9 @@
       "claimId": "CLM-193",
       "tier": "A",
       "status": "verified",
-      "attestedCommit": "d415dc82c64bb5cc0037c22ddbb76de6de7b5868",
-      "attestedAt": "2026-12-19T07:38:35.200Z",
-      "rowDigest": "250a82ad3b72349490e22b8186b8292f18750ecdcc15e31e1f7ad2d8f03bd7df",
+      "attestedCommit": "cf0135d5f942e6e3774df780532a5ec7ba364817",
+      "attestedAt": "2026-12-19T07:41:04.120Z",
+      "rowDigest": "73faba6d6b1878a8cc3ca18ac74a3db8b1409e2d9431cebcd4aa3e7589ebd7d6",
       "citedFiles": {
         "CHANGELOG.md": "6e9f52510c49453826a9e3bb882869ac879be4d9bf2764aa049dd1be4c08cdc7",
         "docs/CAPABILITIES.md": "0e9bc5e539c70c9b947d1e96c08fc8e64fa63ab9465bc335e6710f291a385207",
@@ -4705,7 +4705,7 @@
         "src/renderer/settings.html": "cada91d943b28d4d0914f6e5e317790cbcd90967cab45ddadc947fdc841a6a80",
         "src/renderer/src/settings/onboarding.ts": "847f38859a11dde8ecb5aa3bdbd5a3dafe51292bafe77615d40d0cb1ec8a38ff",
         "src/shared/settings.ts": "9d8a4b27a2bb2705e1ce483bf7ff54b9855612c439da3fc8ce8336e8ed8c7dcb",
-        "tests/auditDocsAndCliUx.test.ts": "f635ee588ca15f4663461fe432a5bd471f7c9de78dbc69b902459d186a8f0473",
+        "tests/auditDocsAndCliUx.test.ts": "15e03191a47fe410add99fe9cd957caf424a542ce5f8157d66e31c14930de5cf",
         "tests/claimsLedger.test.ts": "6edb2ec551c99a5e30ba2926b407d5f3170d5ff7109cb5386d64420646a2e9f6",
         "tests/customBrainCli.test.ts": "f7b8aca4a2f00377409e0dc34b2e9a2315b567d379149abb47e588b77235a73c",
         "tests/desktopDaemonAttach.test.ts": "7a92fb7b981cbbfa0f88b3281929b59bccc3905893a61c07837a05081936e1f9",
@@ -4715,7 +4715,7 @@
         "tests/settingsPageWizard.test.ts": "dfbb44aad3133564813d90935da519cc468a0d48f92cee58808f9700814ed0b1",
         "tests/settingsWizardAndPostures.test.ts": "345e0ef83aee8ec1475d16a03d6747f98fe498f6dfb0e8f3aa27959fc6776bd1"
       },
-      "attestationDigest": "29114cd13f325fb29bc44a54780cda839fd30c4493c8951bcce5df5c5184d195"
+      "attestationDigest": "7d75f6a8169ae936099280a6fb830dd524532c80d88bbc5ab5fff58f47e82fd2"
     }
   }
 }

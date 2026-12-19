@@ -63,7 +63,7 @@ async function spawnCliSubprocess(
   args: readonly string[],
   dirs: { dataDir: string; homeDir: string; cacheDir: string; runtimeDir: string },
 ): Promise<{ code: number; stdout: string; stderr: string }> {
-  const builtCli = join(ROOT, "out", "cli", "index.mjs");
+  const builtCli = join(ROOT, "out", "cli", "index.js");
   const entry = existsSync(builtCli) ? builtCli : join(ROOT, "src", "cli", "index.ts");
   try {
     const res = await execFileAsync(process.execPath, [entry, ...args], {
