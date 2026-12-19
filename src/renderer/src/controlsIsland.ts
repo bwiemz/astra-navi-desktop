@@ -71,6 +71,7 @@ export interface ControlsIslandState {
   hologramShader: boolean;
   lightingMood: StageLightingMood;
   liveSubtitles: boolean;
+  subtitlesError?: string | null;
   clickThrough: boolean;
   antiCheatActive: boolean;
   yieldedTo2D: boolean;
@@ -130,6 +131,7 @@ export function mountControlsIslandQuickPills(
     hologramShader: options.initialState?.hologramShader === true,
     lightingMood: options.initialState?.lightingMood ?? "studio",
     liveSubtitles: options.initialState?.liveSubtitles === true,
+    subtitlesError: options.initialState?.subtitlesError ?? null,
     clickThrough: options.initialState?.clickThrough === true,
     antiCheatActive: options.initialState?.antiCheatActive === true,
     yieldedTo2D: options.initialState?.yieldedTo2D === true,
@@ -289,13 +291,24 @@ export function mountControlsIslandQuickPills(
     subtitlesBtn.dataset["active"] = String(state.liveSubtitles);
     subtitlesBtn.dataset["blocked"] = String(subtitlesBlockedOn);
     subtitlesBtn.disabled = state.clickThrough;
-    subtitlesBtn.textContent = state.liveSubtitles ? "Subtitles: On" : "Subtitles";
+    const subErr = !state.liveSubtitles ? (state.subtitlesError?.trim() || null) : null;
+    if (state.liveSubtitles) {
+      subtitlesBtn.textContent = "Subtitles: On";
+    } else if (subErr && /model/i.test(subErr)) {
+      subtitlesBtn.textContent = "Subtitles: No model";
+    } else if (subErr) {
+      subtitlesBtn.textContent = "Subtitles: Error";
+    } else {
+      subtitlesBtn.textContent = "Subtitles";
+    }
     if (state.clickThrough) {
       subtitlesBtn.title = "Click-Through Lock active";
     } else if (state.antiCheatActive && !state.liveSubtitles) {
       subtitlesBtn.title = "Live Subtitles paused during Anti-Cheat protected game";
     } else if (state.handsOff && !state.liveSubtitles) {
       subtitlesBtn.title = "Live Subtitles blocked while Hands-Off kill switch is active";
+    } else if (subErr) {
+      subtitlesBtn.title = `Live Subtitles unavailable: ${subErr}`;
     } else {
       subtitlesBtn.title = `Toggle RAM-only Live Subtitles (${state.liveSubtitles ? "On" : "Off"})`;
     }
@@ -310,6 +323,7 @@ export function mountControlsIslandQuickPills(
     return state.hologramShader;
   };
 
+  // Session-only mood state (not persisted to config across reloads).
   const setLightingMood = (mood: StageLightingMood): StageLightingMood => {
     if (state.clickThrough) return state.lightingMood;
     state = { ...state, lightingMood: mood };
@@ -331,7 +345,7 @@ export function mountControlsIslandQuickPills(
       render();
       return state.liveSubtitles;
     }
-    state = { ...state, liveSubtitles: next };
+    state = { ...state, liveSubtitles: next, subtitlesError: null };
     render();
     options.onToggleLiveSubtitles?.(state.liveSubtitles, { ...state });
     return state.liveSubtitles;

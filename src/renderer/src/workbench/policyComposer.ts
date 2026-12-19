@@ -144,24 +144,38 @@ export function renderWorkbenchPolicyPanel(
   const createBtn = el("button", "btn-primary", "Create Standing Order");
   createBtn.type = "button";
   previewBtn.addEventListener("click", async () => {
-    syncTarget();
-    const res = await handlers.studio.previewStandingOrder(draft);
-    previewBox.replaceChildren();
-    if (!res.valid) {
-      previewBox.append(el("span", "badge critical", "Blocked"), el("div", undefined, res.problem ?? ""));
-    } else {
-      previewBox.append(
-        el("span", "badge ok", "Valid Read-Only Rule"),
-        el("div", undefined, `Check: ${res.checkSummary ?? ""}`),
-        el("div", undefined, `Condition: ${res.conditionSummary ?? ""}`),
-      );
+    previewBtn.disabled = true;
+    try {
+      syncTarget();
+      const res = await handlers.studio.previewStandingOrder(draft);
+      previewBox.replaceChildren();
+      if (!res.valid) {
+        previewBox.append(el("span", "badge critical", "Blocked"), el("div", undefined, res.problem ?? ""));
+      } else {
+        previewBox.append(
+          el("span", "badge ok", "Valid Read-Only Rule"),
+          el("div", undefined, `Check: ${res.checkSummary ?? ""}`),
+          el("div", undefined, `Condition: ${res.conditionSummary ?? ""}`),
+        );
+      }
+    } catch (err) {
+      handlers.setStatus(err instanceof Error ? err.message : String(err));
+    } finally {
+      previewBtn.disabled = false;
     }
   });
   createBtn.addEventListener("click", async () => {
-    syncTarget();
-    const res = await handlers.studio.createStandingOrder(draft);
-    handlers.setStatus(res.message);
-    if (res.ok) await handlers.refresh();
+    createBtn.disabled = true;
+    try {
+      syncTarget();
+      const res = await handlers.studio.createStandingOrder(draft);
+      handlers.setStatus(res.message);
+      if (res.ok) await handlers.refresh();
+    } catch (err) {
+      handlers.setStatus(err instanceof Error ? err.message : String(err));
+    } finally {
+      createBtn.disabled = false;
+    }
   });
   actRow.append(previewBtn, createBtn);
   builderCard.append(actRow, previewBox);
@@ -198,9 +212,18 @@ export function renderWorkbenchPolicyPanel(
     chk.type = "checkbox";
     chk.checked = opt.enabled;
     chk.addEventListener("change", async () => {
-      const res = await handlers.studio.setExperimentalFlag(opt.key, chk.checked);
-      handlers.setStatus(res.message);
-      await handlers.refresh();
+      const want = chk.checked;
+      chk.disabled = true;
+      try {
+        const res = await handlers.studio.setExperimentalFlag(opt.key, want);
+        handlers.setStatus(res.message);
+        await handlers.refresh();
+      } catch (err) {
+        chk.checked = !want;
+        handlers.setStatus(err instanceof Error ? err.message : String(err));
+      } finally {
+        chk.disabled = false;
+      }
     });
     right.append(chk);
     top.append(right);

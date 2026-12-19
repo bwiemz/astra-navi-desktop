@@ -74,8 +74,36 @@ export function mountReflexHudOverlay(
     metrics.textContent = `S0 ${payload.s0CadenceHz}Hz · S1 ${payload.s1CadenceHz}Hz · P2A ${p50}/${p95}/${p99}ms`;
   };
 
+  let estopPending = false;
   const onEstopClick = (): void => {
-    void bridge.reflexHud?.estop("stage_hud_estop_click");
+    const estop = bridge.reflexHud?.estop;
+    if (!estop || estopPending) return;
+    estopPending = true;
+    estopBtn.disabled = true;
+    estopBtn.textContent = "Stopping…";
+    void Promise.resolve(estop("stage_hud_estop_click"))
+      .then((res) => {
+        if (!res || res.ok !== true) {
+          badge.textContent = `E-Stop failed: ${res?.message ?? "unknown error"}`;
+          host.dataset["reflexState"] = "estop-error";
+          host.hidden = false;
+        } else {
+          badge.textContent = "E-STOP ACTIVE";
+          host.dataset["reflexState"] = "estop";
+          host.hidden = false;
+        }
+      })
+      .catch((err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        badge.textContent = `E-Stop failed: ${msg}`;
+        host.dataset["reflexState"] = "estop-error";
+        host.hidden = false;
+      })
+      .finally(() => {
+        estopPending = false;
+        estopBtn.disabled = false;
+        estopBtn.textContent = "E-Stop";
+      });
   };
   estopBtn.addEventListener("click", onEstopClick);
 

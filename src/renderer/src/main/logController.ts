@@ -118,6 +118,14 @@ export function createLogController(deps: LogControllerDeps): LogController {
   let liveCard: HTMLElement | null = null;
   let latestTurnNodes: HTMLLIElement[] = [];
   let latestTurnActionsBar: HTMLElement | null = null;
+  let cleanupTurnMenuListeners: (() => void) | null = null;
+
+  function clearTurnMenu(): void {
+    cleanupTurnMenuListeners?.();
+    cleanupTurnMenuListeners = null;
+    latestTurnActionsBar?.remove();
+    latestTurnActionsBar = null;
+  }
   let logPinned = true;
   let logLastTop = 0;
 
@@ -264,8 +272,7 @@ export function createLogController(deps: LogControllerDeps): LogController {
   }
 
   function attachLatestTurnActions(nodes: HTMLLIElement[]): void {
-    latestTurnActionsBar?.remove();
-    latestTurnActionsBar = null;
+    clearTurnMenu();
     latestTurnNodes = nodes;
     const target = [...nodes]
       .reverse()
@@ -286,6 +293,29 @@ export function createLogController(deps: LogControllerDeps): LogController {
     menu.className = "reply-overflow-menu";
     menu.setAttribute("role", "menu");
     menu.hidden = true;
+    const closeMenu = (): void => {
+      if (menu.hidden) return;
+      menu.hidden = true;
+      toggle.setAttribute("aria-expanded", "false");
+    };
+    const onDocClick = (event: MouseEvent): void => {
+      if (menu.hidden) return;
+      const evTarget = event.target as Node | null;
+      if (evTarget && (menu.contains(evTarget) || toggle.contains(evTarget))) return;
+      closeMenu();
+    };
+    const onDocKeydown = (event: KeyboardEvent): void => {
+      if (event.key === "Escape" && !menu.hidden) {
+        event.stopPropagation();
+        closeMenu();
+      }
+    };
+    document.addEventListener("click", onDocClick);
+    document.addEventListener("keydown", onDocKeydown);
+    cleanupTurnMenuListeners = () => {
+      document.removeEventListener("click", onDocClick);
+      document.removeEventListener("keydown", onDocKeydown);
+    };
     toggle.addEventListener("click", (event) => {
       event.stopPropagation();
       const opening = menu.hidden;
@@ -298,8 +328,7 @@ export function createLogController(deps: LogControllerDeps): LogController {
     editResend.setAttribute("role", "menuitem");
     editResend.textContent = "Edit & Resend";
     editResend.addEventListener("click", () => {
-      menu.hidden = true;
-      toggle.setAttribute("aria-expanded", "false");
+      closeMenu();
       void deps.onForgetLastTurn(true);
     });
     const forgetBtn = document.createElement("button");
@@ -308,8 +337,7 @@ export function createLogController(deps: LogControllerDeps): LogController {
     forgetBtn.setAttribute("role", "menuitem");
     forgetBtn.textContent = "Forget Last Turn";
     forgetBtn.addEventListener("click", () => {
-      menu.hidden = true;
-      toggle.setAttribute("aria-expanded", "false");
+      closeMenu();
       void deps.onForgetLastTurn(false);
     });
     menu.append(editResend, forgetBtn);
@@ -400,11 +428,20 @@ export function createLogController(deps: LogControllerDeps): LogController {
     if (historyLoaded) return;
     historyLoaded = true;
     const ticket = historyAsked.begin();
-    let past: PastExchange[] = [];
+    logList.querySelector(".log-history-error")?.remove();
+    let past: PastExchange[];
     try {
       past = await bridge.history();
     } catch (error) {
       console.error(error);
+      if (historyAsked.isLatest(ticket)) {
+        historyLoaded = false;
+        const errItem = logItem("log-history-error");
+        errItem.setAttribute("role", "alert");
+        errItem.textContent = "Couldn't load earlier conversation.";
+        logList.prepend(errItem);
+      }
+      return;
     }
     if (!historyAsked.isLatest(ticket)) return;
     const earlier = past.filter((exchange) => Date.parse(exchange.at) < sessionStartedAt);
@@ -445,7 +482,7 @@ export function createLogController(deps: LogControllerDeps): LogController {
   function resetLogState(): void {
     historyAsked.callOff();
     latestTurnNodes = [];
-    latestTurnActionsBar = null;
+    clearTurnMenu();
     logList.replaceChildren();
     detailsByReply.clear();
     wordlessEntries.clear();
@@ -496,8 +533,27 @@ export function createLogController(deps: LogControllerDeps): LogController {
       const lastSaid = [...logList.querySelectorAll<HTMLElement>(".log-said[data-day]")].at(-1);
       lastDayKey = lastSaid?.dataset["day"] ?? "";
     }
-    latestTurnActionsBar?.remove();
-    latestTurnActionsBar = null;
+    clearTurnMenu();
+    // Re-attach turn actions to the now-latest turn group so subsequent Forget / Edit & Resend works.
+    const prevNodes: HTMLLIElement[] = [];
+    let cursor: Element | null = logList.lastElementChild;
+    while (cursor) {
+      if (
+        cursor.classList.contains("log-day") ||
+        cursor.classList.contains("log-history-error")
+      ) {
+        cursor = cursor.previousElementSibling;
+        continue;
+      }
+      if (cursor instanceof HTMLLIElement) {
+        prevNodes.unshift(cursor);
+      }
+      if (cursor.classList.contains("log-said")) break;
+      cursor = cursor.previousElementSibling;
+    }
+    if (prevNodes.length > 0) {
+      attachLatestTurnActions(prevNodes);
+    }
   }
 
   return {

@@ -135,7 +135,9 @@ export function renderPolicyReplayPanel(
   verifyBtn.type = "button";
   verifyBtn.addEventListener("click", () => {
     verifyBtn.disabled = true;
-    void handlers.onVerifyPolicies();
+    void Promise.resolve(handlers.onVerifyPolicies()).finally(() => {
+      verifyBtn.disabled = false;
+    });
   });
   pActions.appendChild(verifyBtn);
   pHead.appendChild(pActions);
@@ -169,7 +171,10 @@ export function renderPolicyReplayPanel(
       const cancelBtn = el("button", "btn-danger", "Cancel Order");
       cancelBtn.type = "button";
       cancelBtn.addEventListener("click", () => {
-        void handlers.onCancelOrder(order.id);
+        cancelBtn.disabled = true;
+        void Promise.resolve(handlers.onCancelOrder(order.id)).finally(() => {
+          cancelBtn.disabled = false;
+        });
       });
       top.appendChild(cancelBtn);
       row.appendChild(top);
@@ -204,7 +209,10 @@ export function renderPolicyReplayPanel(
         const ratifyBtn = el("button", "btn-ok", "Ratify");
         ratifyBtn.type = "button";
         ratifyBtn.addEventListener("click", () => {
-          void handlers.onSkillAction(skill.id, "ratify");
+          ratifyBtn.disabled = true;
+          void Promise.resolve(handlers.onSkillAction(skill.id, "ratify")).finally(() => {
+            ratifyBtn.disabled = false;
+          });
         });
         right.appendChild(ratifyBtn);
       }
@@ -212,7 +220,10 @@ export function renderPolicyReplayPanel(
         const revokeBtn = el("button", "btn-danger", "Revoke");
         revokeBtn.type = "button";
         revokeBtn.addEventListener("click", () => {
-          void handlers.onSkillAction(skill.id, "revoke");
+          revokeBtn.disabled = true;
+          void Promise.resolve(handlers.onSkillAction(skill.id, "revoke")).finally(() => {
+            revokeBtn.disabled = false;
+          });
         });
         right.appendChild(revokeBtn);
       }

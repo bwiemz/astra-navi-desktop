@@ -230,7 +230,9 @@ export function wireDevices(onView: (fresh: SettingsView) => void): void {
       });
   });
 
-  element<HTMLButtonElement>("pair").addEventListener("click", () => {
+  element<HTMLButtonElement>("pair").addEventListener("click", (event) => {
+    const pairBtn = event.currentTarget as HTMLButtonElement;
+    pairBtn.disabled = true;
     bridge
       .pairDevice()
       .then(({ code, expiresAt, pairingUri, qrMatrix }) => {
@@ -246,7 +248,10 @@ export function wireDevices(onView: (fresh: SettingsView) => void): void {
         caption.title = pairingUri;
         element("pair-qr").hidden = false;
       })
-      .catch(() => stamp("The station is not open.", true));
+      .catch(() => stamp("The station is not open.", true))
+      .finally(() => {
+        pairBtn.disabled = false;
+      });
   });
 
   element<HTMLButtonElement>("pair-firewall-copy").addEventListener("click", () => {

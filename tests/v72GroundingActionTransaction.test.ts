@@ -52,6 +52,7 @@ import {
   type MonitorGeometry,
 } from "../src/core/visualGrounder.ts";
 import { ActionTrajectoryLogStore } from "../src/core/worldModelSeam.ts";
+import { announceHostSkip, hostToolRequired } from "./helpers/hostTools.ts";
 
 const tempDirs: string[] = [];
 
@@ -627,9 +628,18 @@ describe("Phase v7.2 Track 1: Desktop Chaos Gate, <150ms ActionTransaction, CoW 
     expect(efficiency.meetsThreeXReductionGate).toBe(true);
   });
 
-  it("verifies compiled native Rust linux-hands binary reports AT-SPI2 D-Bus + Wayland ConnectToEIS + uinput readiness", async () => {
+  it("verifies compiled native Rust linux-hands binary reports AT-SPI2 D-Bus + Wayland ConnectToEIS + uinput readiness", async (ctx) => {
     if (process.platform !== "linux") return;
     const probe = probeLinuxHandsRuntime(resolve("hands/hands.py"));
+    if (!probe.nativeBin && !hostToolRequired()) {
+      ctx.skip(
+        announceHostSkip(
+          "linux-hands",
+          "hands/linux-hands-native binary not built (build with cargo build --release --offline --manifest-path hands/linux-hands-native/Cargo.toml)",
+        ),
+      );
+      return;
+    }
     expect(probe.nativeBin).toBeTruthy();
     expect(selectLinuxHandsBackend(probe)).toBe("native");
     const nativeBin = probe.nativeBin;

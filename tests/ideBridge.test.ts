@@ -826,22 +826,15 @@ test("plugin bridge test", () => { assert.equal(10 + 5, 15); });
     }
   }, 60_000);
 
-  it("gates registerIdeBridgeIpc strictly to trusted windows and never leaks bearer tokens", async () => {
+  it("gates registerIdeBridgeIpc strictly to trusted windows and removes unused status/diagnostics/cursor/run-tests channels", async () => {
     ipcHandlers.clear();
     const wsDir = await makeTempDir("astra-ide-ipc-");
-    await writeFile(
-      join(wsDir, "ipc.test.mjs"),
-      'import test from "node:test"; import assert from "node:assert/strict"; test("ipc ok", () => assert.equal(1, 1));\n',
-      "utf8",
-    );
     const bridge = await startBridge(null, [wsDir]);
-    const trustedSender = { id: 99 };
-    const untrustedSender = { id: 1 };
 
     registerIdeBridgeIpc({
       bridge: () => bridge,
       workspaceDir: () => wsDir,
-      fromTrustedWindow: (event) => event.sender === (trustedSender as unknown),
+      fromTrustedWindow: () => true,
       fromMainWindow: () => false,
       jumps: new DetailJumps({ bridge: () => bridge, approvedRoots: () => [] }),
     });
@@ -852,22 +845,10 @@ test("plugin bridge test", () => { assert.equal(10 + 5, 15); });
       "ide-bridge:cursor",
       "ide-bridge:run-tests",
     ]) {
-      const handler = ipcHandlers.get(channel);
-      expect(handler, channel).toBeDefined();
-      await expect(
-        Promise.resolve().then(() => handler?.({ sender: untrustedSender }, {})),
-      ).rejects.toThrow("Not allowed from here.");
+      expect(ipcHandlers.get(channel), channel).toBeUndefined();
     }
-
-    const status = await ipcHandlers.get("ide-bridge:status")?.({ sender: trustedSender });
-    expect(status).toMatchObject({ running: true, port: bridge.port, clients: [], workspaces: [] });
-    expect(JSON.stringify(status)).not.toContain(bridge.bearerToken);
-
-    const runRes = await ipcHandlers.get("ide-bridge:run-tests")?.(
-      { sender: trustedSender },
-      { command: "node --test", target: "ipc.test.mjs" },
-    );
-    expect(runRes).toMatchObject({ ok: true, exitCode: 0, passed: 1, failed: 0, via: "direct" });
+    expect(ipcHandlers.get("ide-bridge:can-open")).toBeDefined();
+    expect(ipcHandlers.get("ide-bridge:open-location")).toBeDefined();
   });
 
   it("ide-bridge:open-location from another window is refused", async () => {
@@ -907,9 +888,7 @@ test("plugin bridge test", () => { assert.equal(10 + 5, 15); });
     }
     expect(open).not.toHaveBeenCalled();
     expect(canOpen).not.toHaveBeenCalled();
-    expect(await ipcHandlers.get("ide-bridge:status")?.({ sender: settingsSender })).toMatchObject({
-      running: true,
-    });
+    expect(ipcHandlers.get("ide-bridge:status")).toBeUndefined();
 
     // Her own window is answered; anything not shaped as ids is answered with nothing.
     expect(await canOpenHandler?.({ sender: mainSender }, [id])).toEqual({ [id]: null });

@@ -229,7 +229,13 @@ export function mountMcpElicitationModal(
         if (approveBtn && activePrompt) approveBtn.disabled = false;
         return;
       }
-      advanceQueue();
+      // Main broadcasts `mcpElicitation:resolved` before respond() settles, so
+      // onResolved may already have advanced past this prompt. Only advance if
+      // the prompt we answered is still the active one; otherwise a queued
+      // prompt would be skipped unanswered and time out to cancel.
+      if (activePrompt?.requestId === payload.requestId) {
+        advanceQueue();
+      }
     } catch (error) {
       setError(error instanceof Error ? error.message : "Failed to submit elicitation response.");
       submitting = false;

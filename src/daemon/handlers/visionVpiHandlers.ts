@@ -78,6 +78,8 @@ export function createVisionVpiHandlers(deps: VisionVpiHandlerDeps): VisionVpiCo
     isLocked: () => deps.isLocked(),
     isHandsOff: () => deps.config.value.handsOff === true,
     onVisionTainted: (obs) => {
+      // Synthetic Workbench self-test must inspect engine taint without poisoning the live Brain.
+      if (obs.source === "workbench_vpi_selftest") return;
       const brain = deps.getBrain();
       const source = obs.app || obs.windowTitle || obs.source;
       brain?.noteVisionSidecarTaint(source, obs.dualSlot.raw_screen_text_untrusted);

@@ -80,6 +80,8 @@ export function createMissionHudController(
   let collapsed = false;
   let visible = false;
   let propActive = false;
+  let busyAction: "pause" | "resume" | "cancel" | null = null;
+  let actionError: string | null = null;
   let autoCollapseTimer: ReturnType<typeof setTimeout> | null = null;
 
   const clearTimer = (): void => {
@@ -136,17 +138,25 @@ export function createMissionHudController(
     elements.toggleBtn.setAttribute("aria-expanded", String(!collapsed));
     elements.toggleBtn.textContent = collapsed ? "▸" : "▾";
     elements.toggleBtn.title = collapsed ? "Expand mission controls" : "Collapse mission controls";
-    elements.stepLabel.textContent = summarizeMissionStep(current);
+    elements.stepLabel.textContent = actionError ?? summarizeMissionStep(current);
 
+    const isBusy = busyAction !== null;
     elements.controlsWrap.hidden = collapsed || isCompleted;
     elements.pauseResumeBtn.hidden = isCompleted;
-    elements.pauseResumeBtn.textContent = isPaused ? "Resume" : "Pause";
+    elements.pauseResumeBtn.disabled = isBusy;
+    elements.pauseResumeBtn.textContent =
+      busyAction === "pause" || busyAction === "resume"
+        ? "Working…"
+        : isPaused
+          ? "Resume"
+          : "Pause";
     elements.pauseResumeBtn.setAttribute(
       "aria-label",
       isPaused ? "Resume active mission" : "Pause active mission",
     );
     elements.cancelBtn.hidden = isCompleted;
-    elements.cancelBtn.textContent = "Cancel";
+    elements.cancelBtn.disabled = isBusy;
+    elements.cancelBtn.textContent = busyAction === "cancel" ? "Working…" : "Cancel";
     elements.cancelBtn.setAttribute("aria-label", "Cancel active mission");
 
     emitPropActive(isActiveWork);
@@ -159,21 +169,71 @@ export function createMissionHudController(
   };
 
   const onPauseResumeClick = (): void => {
-    if (!current || current.status === "completed" || current.status === "idle" || current.status === "cancelled") {
+    if (
+      busyAction !== null ||
+      !current ||
+      current.status === "completed" ||
+      current.status === "idle" ||
+      current.status === "cancelled"
+    ) {
       return;
     }
     const action = current.status === "paused" ? "resume" : "pause";
-    void options.onAction?.(action, current.missionId);
+    const maybePromise = options.onAction?.(action, current.missionId);
+    if (maybePromise && typeof (maybePromise as PromiseLike<unknown>).then === "function") {
+      busyAction = action;
+      actionError = null;
+      render();
+      void Promise.resolve(maybePromise)
+        .catch((err: unknown) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          actionError = `Could not ${action}: ${msg}`;
+        })
+        .finally(() => {
+          busyAction = null;
+          render();
+        });
+    }
   };
 
   const onCancelClick = (): void => {
-    if (!current || current.status === "idle" || current.status === "cancelled") return;
+    if (
+      busyAction !== null ||
+      !current ||
+      current.status === "idle" ||
+      current.status === "cancelled"
+    ) {
+      return;
+    }
     const missionId = current.missionId;
+    const maybePromise = options.onAction?.("cancel", missionId);
+    if (maybePromise && typeof (maybePromise as PromiseLike<unknown>).then === "function") {
+      busyAction = "cancel";
+      actionError = null;
+      render();
+      void Promise.resolve(maybePromise)
+        .then(() => {
+          clearTimer();
+          if (current?.missionId === missionId) {
+            current = null;
+            collapsed = false;
+          }
+        })
+        .catch((err: unknown) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          actionError = `Could not cancel: ${msg}`;
+        })
+        .finally(() => {
+          busyAction = null;
+          render();
+        });
+      return;
+    }
     clearTimer();
     current = null;
     collapsed = false;
+    actionError = null;
     render();
-    void options.onAction?.("cancel", missionId);
   };
 
   elements.toggleBtn.addEventListener("click", onToggleClick);
@@ -189,6 +249,7 @@ export function createMissionHudController(
       if (!event || event.status === "idle" || event.status === "cancelled") {
         current = null;
         collapsed = false;
+        actionError = null;
         render();
         return;
       }
@@ -196,6 +257,7 @@ export function createMissionHudController(
         collapsed = false;
       }
       current = { ...event };
+      actionError = null;
       render();
       if (event.status === "completed") {
         autoCollapseTimer = setTimeout(() => {
@@ -412,9 +474,10 @@ export function createLiveUndoChipsController(
 
 export interface StatusPillGrantShieldOptions {
   onRevokeAll: () =>
-    | Promise<{ ok?: boolean; activeCount?: number } | undefined>
-    | { ok?: boolean; activeCount?: number }
+    | Promise<{ ok?: boolean; activeCount?: number; error?: string } | undefined>
+    | { ok?: boolean; activeCount?: number; error?: string }
     | undefined;
+  onError?: (message: string) => void;
 }
 
 export interface StatusPillGrantShieldController {
@@ -435,14 +498,16 @@ export function createStatusPillGrantShield(
 ): StatusPillGrantShieldController {
   let activeCount = 0;
   let busy = false;
+  let lastError: string | null = null;
 
   const render = (): void => {
     const visible = activeCount > 0;
     button.hidden = !visible;
     button.disabled = busy;
     button.dataset["count"] = String(activeCount);
-    const label =
-      activeCount === 1
+    const label = lastError
+      ? `Grant revoke failed (${lastError}) — click to retry`
+      : activeCount === 1
         ? "1 active scoped permission — click to revoke"
         : `${activeCount} active scoped permissions — click to revoke all`;
     button.title = visible ? label : "No active scoped permissions";
@@ -452,16 +517,25 @@ export function createStatusPillGrantShield(
   const onClick = (): void => {
     if (busy || activeCount <= 0) return;
     busy = true;
+    lastError = null;
     render();
     void Promise.resolve(options.onRevokeAll())
       .then((res) => {
+        if (res && typeof res === "object" && res.ok === false) {
+          lastError = res.error ?? "unavailable";
+          options.onError?.(`Couldn't revoke active permissions: ${lastError}`);
+          return;
+        }
         if (res && typeof res === "object" && typeof res.activeCount === "number") {
           activeCount = Math.max(0, Math.trunc(res.activeCount));
         } else {
           activeCount = 0;
         }
       })
-      .catch(() => undefined)
+      .catch((err: unknown) => {
+        lastError = err instanceof Error ? err.message : String(err);
+        options.onError?.(`Couldn't revoke active permissions: ${lastError}`);
+      })
       .finally(() => {
         busy = false;
         render();
@@ -474,6 +548,7 @@ export function createStatusPillGrantShield(
   return {
     setActiveCount(count: number): void {
       activeCount = Number.isFinite(count) ? Math.max(0, Math.trunc(count)) : 0;
+      lastError = null;
       render();
     },
     getActiveCount: () => activeCount,

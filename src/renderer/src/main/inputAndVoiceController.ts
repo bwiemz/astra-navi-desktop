@@ -263,6 +263,11 @@ export function createInputAndDropController(ctx: {
           ctx.setReply(notices.join("\n\n"));
         }
       }
+    }).catch((err: unknown) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      caution.textContent = `Couldn't process dropped files: ${msg}`;
+      caution.hidden = false;
+      ctx.showBalloon();
     });
   });
 

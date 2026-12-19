@@ -344,11 +344,20 @@ export function mountRoadmapV3Panels(
     skillResumeBtn.id = "skill-evolution-resume-btn";
     skillResumeBtn.hidden = true;
     skillResumeBtn.addEventListener("click", () => {
-      if (!bridge.roadmapV3) return;
+      if (!bridge.roadmapV3 || !skillResumeBtn) return;
+      const btn = skillResumeBtn;
+      btn.disabled = true;
       void bridge.roadmapV3
         .resumeSkillEvolution()
         .then((res) => renderSkillEvolutionStatus(res.status))
-        .catch(() => undefined);
+        .catch((err: unknown) => {
+          if (skillEvoStatusEl) {
+            skillEvoStatusEl.textContent = `Could not resume auto-synthesis: ${err instanceof Error ? err.message : String(err)}`;
+          }
+        })
+        .finally(() => {
+          btn.disabled = false;
+        });
     });
     skillActions.append(skillRollbackSelect, skillRollbackBtn, skillResumeBtn);
 

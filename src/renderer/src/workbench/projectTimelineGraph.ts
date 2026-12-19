@@ -98,13 +98,20 @@ export function renderWorkbenchProjectTimelineGraphPanel(
   filterBtn.id = "pg-filter-project-btn";
   filterBtn.type = "button";
   filterBtn.addEventListener("click", async () => {
-    uiState.selectedProjectId = projectInput.value.trim();
-    await ops.refresh(uiState.selectedProjectId || undefined);
-    ops.setStatus(
-      uiState.selectedProjectId
-        ? `Filtered Project Timeline & Graph to ${uiState.selectedProjectId}.`
-        : "Showing all projects in owner_projects.",
-    );
+    filterBtn.disabled = true;
+    try {
+      uiState.selectedProjectId = projectInput.value.trim();
+      await ops.refresh(uiState.selectedProjectId || undefined);
+      ops.setStatus(
+        uiState.selectedProjectId
+          ? `Filtered Project Timeline & Graph to ${uiState.selectedProjectId}.`
+          : "Showing all projects in owner_projects.",
+      );
+    } catch (err) {
+      ops.setStatus(err instanceof Error ? err.message : String(err));
+    } finally {
+      filterBtn.disabled = false;
+    }
   });
 
   const indexBtn = el("button", "btn-primary", "Index Workspace AST");
@@ -251,26 +258,33 @@ export function renderWorkbenchProjectTimelineGraphPanel(
       ops.setStatus("Provide entity, attribute, and value to record a bi-temporal fact.");
       return;
     }
-    const res = await ops.projectGraph.recordFact({
-      projectId: pid,
-      entity,
-      attribute,
-      value,
-      source: "owner_direct",
-    });
-    if (res.ok) {
-      entityInput.value = "";
-      attrInput.value = "";
-      valInput.value = "";
-      const supCount = res.supersededIds?.length ?? 0;
-      ops.setStatus(
-        supCount > 0
-          ? `Recorded fact ${entity}.${attribute} (superseded ${supCount} prior active fact(s)).`
-          : `Recorded active fact ${entity}.${attribute}.`,
-      );
-      await ops.refresh(uiState.selectedProjectId || undefined);
-    } else {
-      ops.setStatus(res.error ?? "Failed to record fact.");
+    addFactBtn.disabled = true;
+    try {
+      const res = await ops.projectGraph.recordFact({
+        projectId: pid,
+        entity,
+        attribute,
+        value,
+        source: "owner_direct",
+      });
+      if (res.ok) {
+        entityInput.value = "";
+        attrInput.value = "";
+        valInput.value = "";
+        const supCount = res.supersededIds?.length ?? 0;
+        ops.setStatus(
+          supCount > 0
+            ? `Recorded fact ${entity}.${attribute} (superseded ${supCount} prior active fact(s)).`
+            : `Recorded active fact ${entity}.${attribute}.`,
+        );
+        await ops.refresh(uiState.selectedProjectId || undefined);
+      } else {
+        ops.setStatus(res.error ?? "Failed to record fact.");
+      }
+    } catch (err) {
+      ops.setStatus(err instanceof Error ? err.message : String(err));
+    } finally {
+      addFactBtn.disabled = snapshot.locked;
     }
   });
   factForm.append(entityInput, attrInput, valInput, addFactBtn);
@@ -343,24 +357,31 @@ export function renderWorkbenchProjectTimelineGraphPanel(
   symBtn.addEventListener("click", async () => {
     const pid = projectInput.value.trim() || activeProjectId;
     const symbolName = symInput.value.trim();
-    const res = await ops.projectGraph.querySymbols({
-      projectId: pid,
-      ...(symbolName ? { symbolName } : {}),
-      direction: "both",
-      depth: 2,
-    });
-    if (res.ok && res.result) {
-      uiState.lastSymbolQueryOutput =
-        res.result.compactContext ||
-        `Matched ${res.result.matchedSymbols.length} symbol(s), ${res.result.callers.length} caller(s), ${res.result.callees.length} callee(s).`;
-      ops.setStatus(
-        `AST query matched ${res.result.matchedSymbols.length} symbol(s) (~${res.result.estimatedTokens} tokens vs ${res.result.fullRepoEstimatedTokens} full-repo).`,
-      );
-    } else {
-      uiState.lastSymbolQueryOutput = res.error ?? "No matching symbols.";
-      ops.setStatus(uiState.lastSymbolQueryOutput);
+    symBtn.disabled = true;
+    try {
+      const res = await ops.projectGraph.querySymbols({
+        projectId: pid,
+        ...(symbolName ? { symbolName } : {}),
+        direction: "both",
+        depth: 2,
+      });
+      if (res.ok && res.result) {
+        uiState.lastSymbolQueryOutput =
+          res.result.compactContext ||
+          `Matched ${res.result.matchedSymbols.length} symbol(s), ${res.result.callers.length} caller(s), ${res.result.callees.length} callee(s).`;
+        ops.setStatus(
+          `AST query matched ${res.result.matchedSymbols.length} symbol(s) (~${res.result.estimatedTokens} tokens vs ${res.result.fullRepoEstimatedTokens} full-repo).`,
+        );
+      } else {
+        uiState.lastSymbolQueryOutput = res.error ?? "No matching symbols.";
+        ops.setStatus(uiState.lastSymbolQueryOutput);
+      }
+      renderWorkbenchProjectTimelineGraphPanel(container, snapshot, uiState, ops);
+    } catch (err) {
+      ops.setStatus(err instanceof Error ? err.message : String(err));
+    } finally {
+      symBtn.disabled = false;
     }
-    renderWorkbenchProjectTimelineGraphPanel(container, snapshot, uiState, ops);
   });
   symBar.append(symInput, symBtn);
   astCard.append(symBar);
@@ -447,16 +468,23 @@ export function renderWorkbenchProjectTimelineGraphPanel(
     }
     const level = levelSelect.value as MasteryLevel;
     const pid = projectInput.value.trim() || undefined;
-    const res = await ops.projectGraph.setMastery({
-      skillId,
-      skillName: skillId,
-      projectId: pid,
-      level,
-    });
-    ops.setStatus(
-      res.ok ? `Updated mastery for ${skillId} to ${level}.` : (res.error ?? "Failed to update mastery."),
-    );
-    await ops.refresh(uiState.selectedProjectId || undefined);
+    saveSkillBtn.disabled = true;
+    try {
+      const res = await ops.projectGraph.setMastery({
+        skillId,
+        skillName: skillId,
+        projectId: pid,
+        level,
+      });
+      ops.setStatus(
+        res.ok ? `Updated mastery for ${skillId} to ${level}.` : (res.error ?? "Failed to update mastery."),
+      );
+      await ops.refresh(uiState.selectedProjectId || undefined);
+    } catch (err) {
+      ops.setStatus(err instanceof Error ? err.message : String(err));
+    } finally {
+      saveSkillBtn.disabled = snapshot.locked;
+    }
   });
   addSkillBar.append(skillIdInput, levelSelect, saveSkillBtn);
   masteryCard.append(addSkillBar);
@@ -489,16 +517,23 @@ export function renderWorkbenchProjectTimelineGraphPanel(
         lvlBtn.dataset["masterySet"] = `${rec.skillId}:${lvl}`;
         lvlBtn.disabled = snapshot.locked;
         lvlBtn.addEventListener("click", async () => {
-          const res = await ops.projectGraph.setMastery({
-            skillId: rec.skillId,
-            skillName: rec.skillName,
-            projectId: rec.projectId,
-            level: lvl,
-          });
-          ops.setStatus(
-            res.ok ? `Set ${rec.skillId} to ${lvl}.` : (res.error ?? "Failed to set mastery."),
-          );
-          await ops.refresh(uiState.selectedProjectId || undefined);
+          lvlBtn.disabled = true;
+          try {
+            const res = await ops.projectGraph.setMastery({
+              skillId: rec.skillId,
+              skillName: rec.skillName,
+              projectId: rec.projectId,
+              level: lvl,
+            });
+            ops.setStatus(
+              res.ok ? `Set ${rec.skillId} to ${lvl}.` : (res.error ?? "Failed to set mastery."),
+            );
+            await ops.refresh(uiState.selectedProjectId || undefined);
+          } catch (err) {
+            ops.setStatus(err instanceof Error ? err.message : String(err));
+          } finally {
+            lvlBtn.disabled = snapshot.locked;
+          }
         });
         controls.append(lvlBtn);
       }
@@ -508,14 +543,21 @@ export function renderWorkbenchProjectTimelineGraphPanel(
       resetBtn.dataset["masteryReset"] = rec.skillId;
       resetBtn.disabled = snapshot.locked;
       resetBtn.addEventListener("click", async () => {
-        const res = await ops.projectGraph.resetMastery({
-          skillId: rec.skillId,
-          projectId: rec.projectId,
-        });
-        ops.setStatus(
-          res.ok ? `Reset ${rec.skillId} mastery to L0.` : (res.error ?? "Failed to reset mastery."),
-        );
-        await ops.refresh(uiState.selectedProjectId || undefined);
+        resetBtn.disabled = true;
+        try {
+          const res = await ops.projectGraph.resetMastery({
+            skillId: rec.skillId,
+            projectId: rec.projectId,
+          });
+          ops.setStatus(
+            res.ok ? `Reset ${rec.skillId} mastery to L0.` : (res.error ?? "Failed to reset mastery."),
+          );
+          await ops.refresh(uiState.selectedProjectId || undefined);
+        } catch (err) {
+          ops.setStatus(err instanceof Error ? err.message : String(err));
+        } finally {
+          resetBtn.disabled = snapshot.locked;
+        }
       });
 
       const fullSolLabel = el("label", "btn-row");
@@ -525,17 +567,27 @@ export function renderWorkbenchProjectTimelineGraphPanel(
       fullSolCb.disabled = snapshot.locked;
       fullSolCb.dataset["showFullSolutionToggle"] = rec.skillId;
       fullSolCb.addEventListener("change", async () => {
-        const res = await ops.projectGraph.setShowFullSolution({
-          skillId: rec.skillId,
-          projectId: rec.projectId,
-          enabled: fullSolCb.checked,
-        });
-        ops.setStatus(
-          res.ok
-            ? `"Show full solution" ${fullSolCb.checked ? "ENABLED" : "DISABLED"} for ${rec.skillId}.`
-            : (res.error ?? "Failed to update opt-in toggle."),
-        );
-        await ops.refresh(uiState.selectedProjectId || undefined);
+        const want = fullSolCb.checked;
+        fullSolCb.disabled = true;
+        try {
+          const res = await ops.projectGraph.setShowFullSolution({
+            skillId: rec.skillId,
+            projectId: rec.projectId,
+            enabled: want,
+          });
+          if (!res.ok) fullSolCb.checked = !want;
+          ops.setStatus(
+            res.ok
+              ? `"Show full solution" ${want ? "ENABLED" : "DISABLED"} for ${rec.skillId}.`
+              : (res.error ?? "Failed to update opt-in toggle."),
+          );
+          await ops.refresh(uiState.selectedProjectId || undefined);
+        } catch (err) {
+          fullSolCb.checked = !want;
+          ops.setStatus(err instanceof Error ? err.message : String(err));
+        } finally {
+          fullSolCb.disabled = snapshot.locked;
+        }
       });
       fullSolLabel.append(fullSolCb, el("span", "muted", "Show full solution"));
 

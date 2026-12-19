@@ -142,6 +142,8 @@ export interface A2aFleetMissionView {
 }
 
 export interface A2aFleetSnapshot {
+  readonly available?: boolean;
+  readonly unavailableReason?: string;
   readonly localNodeId: string;
   readonly localDisplayName: string;
   readonly localCertSha256: string;

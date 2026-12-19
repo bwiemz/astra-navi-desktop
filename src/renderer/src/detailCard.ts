@@ -292,6 +292,24 @@ export function detailCard(
  * one is open does nothing. Saved, the button becomes "Saved.", and so does every other copy of
  * the offer's button in her window (R71).
  */
+interface OpenReviewEntry {
+  el: HTMLElement;
+  close: () => void;
+}
+const openReviewsByOffer = new Map<string, Set<OpenReviewEntry>>();
+
+function pruneDisconnectedReviews(offerId?: string): void {
+  const ids = offerId !== undefined ? [offerId] : [...openReviewsByOffer.keys()];
+  for (const id of ids) {
+    const set = openReviewsByOffer.get(id);
+    if (!set) continue;
+    for (const entry of [...set]) {
+      if (!entry.el.isConnected) set.delete(entry);
+    }
+    if (set.size === 0) openReviewsByOffer.delete(id);
+  }
+}
+
 function offerFoot(card: HTMLElement, offerId: string, deps: DetailCardDeps): HTMLDivElement {
   const foot = document.createElement("div");
   foot.className = "detail-offer";
@@ -299,17 +317,36 @@ function offerFoot(card: HTMLElement, offerId: string, deps: DetailCardDeps): HT
   // The offer's id, never his words: a save from another copy finds this button by it.
   save.dataset["offerId"] = offerId;
   let review: HTMLElement | null = null;
+  let reviewEntry: OpenReviewEntry | null = null;
+  const unregisterReview = (): void => {
+    if (!reviewEntry) return;
+    const set = openReviewsByOffer.get(offerId);
+    if (set) {
+      set.delete(reviewEntry);
+      if (set.size === 0) openReviewsByOffer.delete(offerId);
+    }
+    reviewEntry = null;
+  };
   save.addEventListener("click", () => {
-    if (review !== null) return;
+    if (review !== null && review.isConnected) return;
+    if (review !== null) {
+      review = null;
+      unregisterReview();
+    }
+    pruneDisconnectedReviews();
     const opened = storyCard(offerId, deps, {
       drawn: () => scrollCardTo(card, opened),
       close: (how) => {
         opened.remove();
-        if (review === opened) review = null;
+        if (review === opened) {
+          review = null;
+          unregisterReview();
+        }
         if (how !== "saved") return;
         // A save that answers after Not now still saved: no other review of the offer stays open.
         review?.remove();
         review = null;
+        unregisterReview();
         const saved = document.createElement("span");
         saved.className = "detail-saved";
         saved.setAttribute("role", "status");
@@ -318,7 +355,24 @@ function offerFoot(card: HTMLElement, offerId: string, deps: DetailCardDeps): HT
         markOfferSaved(offerId);
       },
     });
+    opened.dataset["offerId"] = offerId;
     review = opened;
+    reviewEntry = {
+      el: opened,
+      close: () => {
+        if (review === opened) {
+          opened.remove();
+          review = null;
+        }
+        unregisterReview();
+      },
+    };
+    let set = openReviewsByOffer.get(offerId);
+    if (!set) {
+      set = new Set();
+      openReviewsByOffer.set(offerId, set);
+    }
+    set.add(reviewEntry);
     card.append(opened);
   });
   foot.append(save);
@@ -327,9 +381,18 @@ function offerFoot(card: HTMLElement, offerId: string, deps: DetailCardDeps): HT
 
 /**
  * The offer `offerId` was saved from one copy of its card: every other copy's button in her
- * window, in her balloon and her log alike, becomes a disabled "Saved." (R71).
+ * window, in her balloon and her log alike, becomes a disabled "Saved." (R71), and any other
+ * already-open review card for the same offer closes so Save cannot re-submit a taken offer.
  */
 function markOfferSaved(offerId: string): void {
+  pruneDisconnectedReviews();
+  const entries = openReviewsByOffer.get(offerId);
+  if (entries) {
+    for (const entry of [...entries]) entry.close();
+  }
+  for (const reviewEl of document.querySelectorAll<HTMLElement>(".story-review")) {
+    if (reviewEl.dataset["offerId"] === offerId) reviewEl.remove();
+  }
   for (const other of document.querySelectorAll<HTMLButtonElement>(".detail-offer-save")) {
     if (other.dataset["offerId"] !== offerId) continue;
     other.textContent = "Saved.";
