@@ -965,6 +965,30 @@ describe("Phase v8.1 Track 2: OpenXR Gaze/Pinch Ambient Bus & Local-Only Encrypt
           confidence: 0.9,
         },
         {
+          objectLabel: "data:application/octet-stream;base64,SGVsbG8=",
+          roomZone: "desk",
+          bbox: { minX: 0, minY: 0, minZ: 0, maxX: 1, maxY: 1, maxZ: 1 },
+          confidence: 0.9,
+        },
+        {
+          objectLabel: "data:application/octet-stream,rawbytes",
+          roomZone: "desk",
+          bbox: { minX: 0, minY: 0, minZ: 0, maxX: 1, maxY: 1, maxZ: 1 },
+          confidence: 0.9,
+        },
+        {
+          objectLabel: "data:;base64,SGVsbG8=",
+          roomZone: "desk",
+          bbox: { minX: 0, minY: 0, minZ: 0, maxX: 1, maxY: 1, maxZ: 1 },
+          confidence: 0.9,
+        },
+        {
+          objectLabel: "data:;charset=utf-8;base64,SGVsbG8=",
+          roomZone: "desk",
+          bbox: { minX: 0, minY: 0, minZ: 0, maxX: 1, maxY: 1, maxZ: 1 },
+          confidence: 0.9,
+        },
+        {
           objectLabel: "mug",
           roomZone: "desk",
           bbox: { minX: 0, minY: 0, minZ: 0, maxX: 1, maxY: 1, maxZ: 1 },

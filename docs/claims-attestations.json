@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-19T11:33:32.946Z",
-  "attestedCommit": "c1d4c9271c428ed6f12baf48217064551079cbce",
+  "generatedAt": "2026-12-19T11:49:33.446Z",
+  "attestedCommit": "0dbfd6b2ee9fa4910f9b9a3231bb85feea85c2ca",
   "tierCounts": {
     "A": 62,
     "B": 96,
@@ -4840,14 +4840,14 @@
       "claimId": "CLM-197",
       "tier": "A",
       "status": "verified",
-      "attestedCommit": "c1d4c9271c428ed6f12baf48217064551079cbce",
-      "attestedAt": "2026-12-19T11:33:32.946Z",
-      "rowDigest": "09fb9a3c49b7fd40e75db237223158867720627c6e82bf84888d303d4b102170",
+      "attestedCommit": "0dbfd6b2ee9fa4910f9b9a3231bb85feea85c2ca",
+      "attestedAt": "2026-12-19T11:49:33.446Z",
+      "rowDigest": "2f9fe60477783c8df7be4fdea98dc757415caf3c021373636773186ca4e9022e",
       "citedFiles": {
         "src/core/config.ts": "f3d862cba7d1ab0dfbd9bfb83b529a2ea0eb9eb0eceb4511b04fa427224717ee",
         "src/core/erasureCascade.ts": "0309048d3d55daeab5132658d09193f129a4c3191b34478ad699eccb40a794bd",
         "src/core/profileBackup.ts": "f4e870ea04e4d73de1e21f606cd96386d7ba019bf6b3c2a5e2df750e170fdb6d",
-        "src/core/spatialObjectMemory.ts": "402585c641a60a15d975cb1a0edfeebc059e8de306f235cc01fc3cdfd242ff45",
+        "src/core/spatialObjectMemory.ts": "46fd02bda66e97077cc878010472018f3b1302e9999ce6b34f9f2c2b6b982264",
         "src/core/station.ts": "920aa8e3d4032d18c81e0512c39ae6bf7c32bc552eeec73fe4b218ef99e5b08a",
         "src/core/station/handoffAndContinuity.ts": "6bf1e522b9ffefedfce9aff1b732abfb11d1bdacbb30a96a4c4a641836d6ad59",
         "src/core/stationContinuityWs.ts": "c58f7d722468dcfdb46573c7f4644fd20e3fafec9d436323cd649d717b4b372a",
@@ -4873,14 +4873,14 @@
         "tests/runtimeWiringContract.test.ts": "58ac5f18376d8e91dc10f418e8d20c3a451f401e294c1bf8b5b225310d683aaf",
         "tests/uiDomSafety.test.ts": "87015bbdafd3700a2b8319ad0b698849fb91c2d376a4e767e5bf67f53c3fc539",
         "tests/v74VrmXrContinuity.test.ts": "69908fa4ae378457a95c1f3a50b6838e2f4cc18f73ccd8e6d4e1251c55e127b1",
-        "tests/v81XrGazeAnd3dMemory.test.ts": "6ae43243a267ffa8a127ab9ba2fa01dcdfdfa55c4770189da9713dda8a55ad63",
+        "tests/v81XrGazeAnd3dMemory.test.ts": "78b46c628a4f72b8f143c2a19393c256cac2e0afe6e343e367d268c2ca9a65df",
         "tests/zeroPlaintextDataDir.test.ts": "e24e4d18035f240a4f503670cab04389e39c4a017f97eee0683ca53bb98dbdb2",
         "xr-app/src/main/java/app/astranavi/xr/XrApprovalGuard.java": "78fa64bf4bed65197574ccb1fc89b3ead2fdc5672efcb3e9aec5a3eefa163a5a",
         "xr-app/src/main/java/app/astranavi/xr/XrStationClient.java": "d65a3c61353259625982c270d70fda9da0029560f8fd2f969031e573cc375eb3",
         "xr-app/src/main/kotlin/app/astranavi/xr/XrGlimmerHudActivity.kt": "f0c848e76910ea0370bf9b52d1be766d6814f636fc3a6a76a3b8b0001b728845",
         "xr-app/src/main/kotlin/app/astranavi/xr/XrProjectedGlassesHost.kt": "8bff505e56af7bae422897c48ad29ee5f2d3a0b1701ae64446e23588c200c1f3"
       },
-      "attestationDigest": "df5c0f650103d246fdb77c56909329ddd3114619465bd0d0fbd18d4c380e8db4"
+      "attestationDigest": "9dad7fcf1e82ca85d1ff6e95ec4af1f1f955f52f017a8da9e067f6a16e106ab7"
     }
   }
 }

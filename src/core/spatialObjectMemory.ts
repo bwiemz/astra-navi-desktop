@@ -224,7 +224,8 @@ const FORBIDDEN_RAW_MEDIA_KEYS: ReadonlySet<string> = new Set([
   "pointcloudraw",
 ]);
 
-const DATA_MEDIA_URI_RE = /data:(?:image|video|audio|application\/octet-stream)\/[a-z0-9.+-]{1,32}[;,]/i;
+const DATA_MEDIA_URI_RE =
+  /data:(?:(?:image|video|audio)\/[a-z0-9.+-]{1,32}[;,]|application\/octet-stream[;,]|[^,\s]{0,64};base64,)/i;
 const RAW_MEDIA_B64_HEADER_RE = /(?:^|[^A-Za-z0-9+/])(?:\/9j\/4|iVBORw0KGgo|UklGR|R0lGODdh|R0lGODlh|AAAAIGZ0eXA|GkXfo)/;
 const LONG_OPAQUE_B64_RE = /[A-Za-z0-9+/]{128,256}={0,2}/;
 
