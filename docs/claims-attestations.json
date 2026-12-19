@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-19T16:36:00.716Z",
-  "attestedCommit": "3792790aced71a4834fe64592cd2040078361aac",
+  "generatedAt": "2026-12-19T16:46:57.649Z",
+  "attestedCommit": "94500d0869029fa8fd8d2fe20fe28f4b60dd8a42",
   "tierCounts": {
     "A": 67,
     "B": 96,
@@ -5013,9 +5013,9 @@
       "claimId": "CLM-202",
       "tier": "A",
       "status": "verified",
-      "attestedCommit": "3792790aced71a4834fe64592cd2040078361aac",
-      "attestedAt": "2026-12-19T16:36:00.716Z",
-      "rowDigest": "3ab3bcd9aabaa13ea0d2618e866a1fec4185a69f7408319a53bb3d6ee4e83ef0",
+      "attestedCommit": "94500d0869029fa8fd8d2fe20fe28f4b60dd8a42",
+      "attestedAt": "2026-12-19T16:46:57.649Z",
+      "rowDigest": "792c72e33272870e0a9e9bf86d4def5a9b2f091084352a986c96250e1c17b546",
       "citedFiles": {
         "ios-app/Sources/AstraStationCore/StationRequests.swift": "ef654bd08e6b707416da5fc14fea70239c347d763c659661772b96fec7aef484",
         "ios-app/Sources/AstraStationCore/VoiceStreamClient.swift": "4f4b168f3fb3128844bad85fe5a596c91b273b0109e044fbe0c32fe477d1b096",
@@ -5038,11 +5038,11 @@
         "src/shared/v80SovereignRecoveryIpc.ts": "721a6a1ebdf359c80dbe184f1fa13859c298fc10bd410a43e681c14e8c901796",
         "station-client-core/src/main/java/app/astranavi/core/PinnedTls.java": "fe237fdd53334f8e822873a1500c76ed58d6a7ea4e9511bdffd740dbccf6c952",
         "tests/e2e/v80_pqc_sovereign_recovery.e2e.ts": "701587f5128bb718fc23c8fba592f72b4f2badc83d541f3593fddf7e77be1cda",
-        "tests/fixP0RecoveryAndStationTls.test.ts": "d129c51d5d2d66fa784392da8e41db3b533db3301f1a8a42f539c98dd9abf18f",
+        "tests/fixP0RecoveryAndStationTls.test.ts": "95a51c1285cd6a2ad10ce99f94c5c013f98769ccaf549677ef49767a0938ea78",
         "tests/settingsPageWiring.test.ts": "0dfcfd2810617fbca019b57a5a459e22422d8b6ba948bd17e962b233ebdd0ac7",
         "tests/v80PqcTlsAndAnlife.test.ts": "b2f4cc4a51e77b99039f75b7b019c51d0298ee7a10b29050feaf61c3e369072b"
       },
-      "attestationDigest": "5b87b9134946951a74a875cc7a3acf24924eb341f07af87bd65f4325dd7a82f6"
+      "attestationDigest": "9c2ec692875277f8df354466618cfe2d84d5658f90b1b254f7d1d380bca44e85"
     }
   }
 }

@@ -1,10 +1,13 @@
-import { execFileSync, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import { randomBytes, X509Certificate } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { request as httpsRequest } from "node:https";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { connect as tlsConnect, type TLSSocket } from "node:tls";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
 import { afterEach, describe, expect, it } from "vitest";
 import { EncryptedStore } from "../src/core/encryptedStore.ts";
 import { certDerSha256 } from "../src/core/lanOffload.ts";
@@ -54,6 +57,36 @@ function hasBinary(cmd: string): boolean {
   } catch {
     return false;
   }
+}
+
+async function writeAndroidCompileStubs(stubsRoot: string): Promise<string[]> {
+  const contentDir = join(stubsRoot, "android", "content");
+  const netDir = join(stubsRoot, "android", "net");
+  await Promise.all([mkdir(contentDir, { recursive: true }), mkdir(netDir, { recursive: true })]);
+  const files: Array<[string, string]> = [
+    [
+      join(contentDir, "Context.java"),
+      "package android.content;\npublic class Context { public <T> T getSystemService(Class<T> c) { return null; } }\n",
+    ],
+    [
+      join(netDir, "Network.java"),
+      "package android.net;\npublic class Network {}\n",
+    ],
+    [
+      join(netDir, "NetworkCapabilities.java"),
+      "package android.net;\npublic class NetworkCapabilities { public static final int TRANSPORT_VPN = 4; public boolean hasTransport(int t) { return false; } }\n",
+    ],
+    [
+      join(netDir, "ConnectivityManager.java"),
+      "package android.net;\npublic class ConnectivityManager { public Network getActiveNetwork() { return null; } public Network[] getAllNetworks() { return new Network[0]; } public NetworkCapabilities getNetworkCapabilities(Network n) { return null; } }\n",
+    ],
+    [
+      join(netDir, "Uri.java"),
+      "package android.net;\npublic class Uri { public static Uri parse(String s) { return new Uri(); } public String getScheme() { return null; } public String getHost() { return null; } public String getUserInfo() { return null; } public int getPort() { return -1; } public String getPath() { return null; } public String getFragment() { return null; } public String getQueryParameter(String k) { return null; } }\n",
+    ],
+  ];
+  await Promise.all(files.map(([p, src]) => writeFile(p, src, "utf8")));
+  return files.map(([p]) => p);
 }
 
 describe("CLM-202 P0 Live Proofs — Redeemable SLIP-0039 Vault Recovery & Phone-Compatible Station Hybrid PQC TLS 1.3", () => {
@@ -530,11 +563,14 @@ describe("CLM-202 P0 Live Proofs — Redeemable SLIP-0039 Vault Recovery & Phone
       expect(liveTelemetry.lastNegotiatedGroup).toBe("X25519");
 
       // (c) Real external client verification:
-      //     - If host has javac + java, compile & execute real station-client-core PinnedTls.probeReachability!
-      //     - Always run real external OpenSSL s_client (-tls1_3 -groups X25519) if present!
+      //     - Compile & execute REAL JVM station-client-core PinnedTls.probeReachability against live Station!
+      //       Compiles cleanly on any JDK 17+ runner (including Linux CI without Android SDK) via
+      //       minimal compile-only android.* stubs for PrivateMeshValidator's unused Android-only helpers.
       if (hasBinary("javac") && hasBinary("java")) {
         const javaOutDir = join(root, "java-classes");
+        const stubsDir = join(root, "android-stubs");
         await mkdir(javaOutDir, { recursive: true });
+        const stubFiles = await writeAndroidCompileStubs(stubsDir);
         const coreDir = join(
           REPO_ROOT,
           "station-client-core/src/main/java/app/astranavi/core",
@@ -547,34 +583,36 @@ public class ProbePinnedStation {
   public static void main(String[] args) {
     PinnedTls.ProbeResult ok = PinnedTls.probeReachability(args[0], args[1], null);
     PinnedTls.ProbeResult bad = PinnedTls.probeReachability(args[0], "0".repeat(64), null);
-    System.out.println("OK=" + ok.reachable + ":" + ok.tlsPinned + ":" + ok.httpStatus);
+    System.out.println("OK=" + ok.reachable + ":" + ok.tlsPinned + ":" + ok.httpStatus + ":" + ok.detail);
     System.out.println("BAD=" + bad.reachable + ":" + bad.tlsPinned + ":" + bad.httpStatus);
   }
 }
 `,
           "utf8",
         );
-        execFileSync(
+        await execFileAsync(
           "javac",
           [
             "--release",
             "17",
             "-d",
             javaOutDir,
+            ...stubFiles,
             join(coreDir, "PrivateMeshValidator.java"),
             join(coreDir, "PinnedTls.java"),
             probeMain,
           ],
           { encoding: "utf8" },
         );
-        const javaOut = execFileSync(
+        const { stdout: javaOut } = await execFileAsync(
           "java",
           ["-cp", javaOutDir, "ProbePinnedStation", `127.0.0.1:${station.port}`, cert.sha256],
           { encoding: "utf8" },
         );
         expect(javaOut).toContain("OK=true:true:");
         expect(javaOut).toContain("BAD=false:false:0");
-      } else if (hasBinary("openssl")) {
+      }
+      if (hasBinary("openssl")) {
         const opensslOut = await new Promise<string>((resolveCmd, rejectCmd) => {
           const child = spawn(
             "openssl",
