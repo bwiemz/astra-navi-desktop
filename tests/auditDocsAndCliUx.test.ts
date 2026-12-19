@@ -18,6 +18,7 @@ import { DaemonIpcClient } from "../src/daemon/ipcServer.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 import { openSettingsPage, type SettingsPage } from "./helpers/rendererHarness.ts";
 import { useScriptedLocalModel } from "./helpers/scriptedLocalModel.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 vi.mock("electron", async () => (await import("./helpers/electronStandIn.ts")).electronStandIn());
 
@@ -333,7 +334,7 @@ describe("Pre-v8 Audit Track 4: Docs, Setup Wizard Clarity & CLI First-Run UX (C
     const unreachCombined = `${stdout}\n${stderr}`;
     expect(unreachCombined).toContain("Could not reach the configured AI model backend");
     expect(unreachCombined).not.toMatch(/^\s*(?:TypeError:\s*)?fetch failed\s*$/im);
-  }, 30_000);
+  }, testLimit(30_000));
 
   it("4. fixes astra chat 'What time is it?' --dry-run without a model so it never fabricates a Shell command preview", async () => {
     const dirs = await makeIsolatedDirs("astra-audit-dryrun-nomodel-");
@@ -347,7 +348,7 @@ describe("Pre-v8 Audit Track 4: Docs, Setup Wizard Clarity & CLI First-Run UX (C
     expect(combined).toContain("No AI model is running or downloaded yet");
     expect(combined).not.toContain("Shell command:");
     expect(combined).not.toContain("Shell command: What time is it?");
-  }, 30_000);
+  }, testLimit(30_000));
 
   it("5. answers read-only questions normally under --dry-run when a model IS configured while intercepting mutating tool calls as [DRY-RUN]", async () => {
     const dirs = await makeIsolatedDirs("astra-audit-dryrun-model-");
@@ -435,5 +436,5 @@ describe("Pre-v8 Audit Track 4: Docs, Setup Wizard Clarity & CLI First-Run UX (C
     expect(capturedToolResults.length).toBeGreaterThanOrEqual(1);
     expect(capturedToolResults.join("\n")).toContain("[DRY-RUN]");
     expect(readFileSync(targetFile, "utf8")).toBe("ORIGINAL_CONTENT");
-  }, 30_000);
+  }, testLimit(30_000));
 });
