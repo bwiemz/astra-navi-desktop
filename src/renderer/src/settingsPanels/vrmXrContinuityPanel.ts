@@ -131,9 +131,9 @@ export const VRM_XR_CONTINUITY_NODES: readonly PanelNode[] = [
             { class: "backup-actions" },
             [
               [
-                "button",
-                { id: "xr-hud-test-pconly-btn", type: "button", class: "quiet" },
-                ["Verify XR pcOnly Refusal Guard"],
+                "span",
+                { id: "xr-connection-status-line", class: "why", role: "status", "aria-live": "polite" },
+                ["No XR headset connected — listening on Station continuity WebSocket"],
               ],
               [
                 "span",
@@ -185,27 +185,12 @@ export const VRM_XR_CONTINUITY_NODES: readonly PanelNode[] = [
               [
                 "input",
                 {
-                  id: "spatial-label-input",
-                  type: "text",
-                  placeholder: "Object label (e.g. ceramic_mug)",
-                  "aria-label": "Spatial object label",
-                },
-                [],
-              ],
-              [
-                "input",
-                {
                   id: "spatial-zone-input",
                   type: "text",
-                  placeholder: "Room zone (e.g. studio_desk)",
+                  placeholder: "Room zone filter / erase target (e.g. studio_desk)",
                   "aria-label": "Spatial room zone",
                 },
                 [],
-              ],
-              [
-                "button",
-                { id: "spatial-add-object-btn", type: "button", class: "quiet" },
-                ["Store 3D Object"],
               ],
               [
                 "button",
@@ -258,14 +243,51 @@ export const VRM_XR_CONTINUITY_NODES: readonly PanelNode[] = [
             { class: "backup-actions" },
             [
               [
-                "button",
-                { id: "xr-gesture-test-safe-btn", type: "button", class: "quiet" },
-                ["Test Silent Gaze+Pinch Safe Confirm"],
+                "label",
+                { class: "why", for: "xr-ambient-min-dwell-input" },
+                ["Min Gaze Dwell (ms, >= 250):"],
               ],
               [
-                "button",
-                { id: "xr-gesture-test-pconly-btn", type: "button", class: "quiet" },
-                ["Verify Gaze+Pinch pcOnly Refusal"],
+                "input",
+                {
+                  id: "xr-ambient-min-dwell-input",
+                  type: "number",
+                  min: "250",
+                  max: "5000",
+                  step: "10",
+                  value: "250",
+                  "aria-label": "Minimum XR gaze dwell milliseconds",
+                },
+                [],
+              ],
+              [
+                "label",
+                { class: "why", for: "xr-ambient-min-confidence-input" },
+                ["Min Confidence (0.50–0.99):"],
+              ],
+              [
+                "input",
+                {
+                  id: "xr-ambient-min-confidence-input",
+                  type: "number",
+                  min: "0.50",
+                  max: "0.99",
+                  step: "0.01",
+                  value: "0.75",
+                  "aria-label": "Minimum XR gesture confidence",
+                },
+                [],
+              ],
+            ],
+          ],
+          [
+            "div",
+            { class: "backup-actions" },
+            [
+              [
+                "span",
+                { id: "xr-ambient-last-gesture-line", class: "why", role: "status", "aria-live": "polite" },
+                ["No XR gestures received yet — listening on Station continuity WebSocket."],
               ],
               [
                 "span",

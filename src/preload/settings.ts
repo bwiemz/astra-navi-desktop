@@ -1433,10 +1433,6 @@ const bridge: SettingsBridge = {
       ipcRenderer.invoke("settings:vrm-xr-presence", req) as ReturnType<
         VrmXrContinuityBridge["recordXrPresence"]
       >,
-    testPcOnlyGuard: (req) =>
-      ipcRenderer.invoke("settings:vrm-xr-test-pconly", req ?? {}) as ReturnType<
-        VrmXrContinuityBridge["testPcOnlyGuard"]
-      >,
     listSpatialObjects: (req) =>
       ipcRenderer.invoke("settings:vrm-xr-spatial-list", req ?? {}) as ReturnType<
         VrmXrContinuityBridge["listSpatialObjects"]
@@ -1448,10 +1444,6 @@ const bridge: SettingsBridge = {
     eraseSpatialMemory: (req) =>
       ipcRenderer.invoke("settings:vrm-xr-spatial-erase", req) as ReturnType<
         VrmXrContinuityBridge["eraseSpatialMemory"]
-      >,
-    testAmbientGesture: (req) =>
-      ipcRenderer.invoke("settings:vrm-xr-gesture-test", req ?? {}) as ReturnType<
-        VrmXrContinuityBridge["testAmbientGesture"]
       >,
   },
   realtimeReflex: {

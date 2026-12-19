@@ -115,6 +115,7 @@ export interface ShipServicesDeps {
   emitBrainEvent: (event: BrainEvent) => void;
   judgeMissionBoardStep: (step: MissionStep) => Promise<StepVerdict>;
   runHybridMissionStep: (step: MissionStep, signal: AbortSignal) => Promise<StepResult>;
+  verifyHardwareApprovalGate?: (cardId: string) => Promise<boolean>;
   proposeHybridMissionRecovery: (
     ctx: {
       mission: DurableMission;
@@ -404,20 +405,28 @@ export function createShipServices(deps: ShipServicesDeps): CreatedShipServices 
   );
 
   const approvalDesk = new ApprovalDesk({
-    showAtPc: (card, sensitive, signal) => {
+    showAtPc: async (card, sensitive, signal) => {
+      let decision: boolean | null;
       if (uiBridge.onAskUserStep) {
-        return uiBridge.onAskUserStep(card, sensitive, signal);
+        decision = await uiBridge.onAskUserStep(card, sensitive, signal);
+      } else {
+        const ipcServer = deps.getIpcServer();
+        if (ipcServer?.hasReverseRpcClient()) {
+          decision = await ipcServer
+            .callClient<boolean | null>("ui.askPermission", { card, sensitive }, { signal })
+            .then((res) => (typeof res === "boolean" ? res : null))
+            .catch(() => null);
+        } else {
+          decision = await new Promise<boolean | null>((resolve) => {
+            signal.addEventListener("abort", () => resolve(null), { once: true });
+          });
+        }
       }
-      const ipcServer = deps.getIpcServer();
-      if (ipcServer?.hasReverseRpcClient()) {
-        return ipcServer
-          .callClient<boolean | null>("ui.askPermission", { card, sensitive }, { signal })
-          .then((res) => (typeof res === "boolean" ? res : null))
-          .catch(() => null);
+      if (decision === true && sensitive && deps.verifyHardwareApprovalGate) {
+        const hwAllowed = await deps.verifyHardwareApprovalGate(card.id);
+        if (!hwAllowed) return false;
       }
-      return new Promise<boolean | null>((resolve) => {
-        signal.addEventListener("abort", () => resolve(null), { once: true });
-      });
+      return decision;
     },
     offer: (card) => {
       const ipcServer = deps.getIpcServer();

@@ -89,6 +89,8 @@ import type {
   VisionVpiWorkbenchBridge,
 } from "../shared/v73VisionVpiIpc.ts";
 import type {
+  HardwareAuthBeginAssertionRequest,
+  HardwareAuthBeginRegistrationRequest,
   HardwareAuthEnrollRequest,
   HardwareAuthSdJwtActionResult,
   HardwareAuthSdJwtSnapshotView,
@@ -340,6 +342,16 @@ const credentials: HardwareAuthSdJwtWorkbenchBridge = {
     ipcRenderer.invoke("hardware-auth-sdjwt:snapshot") as Promise<HardwareAuthSdJwtSnapshotView>,
   probeHardware: () =>
     ipcRenderer.invoke("hardware-auth-sdjwt:probe-hardware") as Promise<HardwareAuthSdJwtActionResult>,
+  beginRegistration: (request?: HardwareAuthBeginRegistrationRequest) =>
+    ipcRenderer.invoke(
+      "hardware-auth-sdjwt:begin-registration",
+      request,
+    ) as Promise<HardwareAuthSdJwtActionResult>,
+  beginAssertion: (request?: HardwareAuthBeginAssertionRequest) =>
+    ipcRenderer.invoke(
+      "hardware-auth-sdjwt:begin-assertion",
+      request,
+    ) as Promise<HardwareAuthSdJwtActionResult>,
   enrollAuthenticator: (request?: HardwareAuthEnrollRequest) =>
     ipcRenderer.invoke(
       "hardware-auth-sdjwt:enroll-authenticator",

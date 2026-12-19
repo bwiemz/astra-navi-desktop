@@ -25,7 +25,6 @@ import {
   AMBIENT_GESTURE_MODALITIES,
   AMBIENT_GESTURE_SLA_MS,
   XrAmbientGestureBus,
-  type AmbientGestureModality,
   type XrAmbientGestureBusSnapshot,
 } from "../../core/xrAmbientGestureBus.ts";
 import type { DaemonRpcHandler } from "../ipcServer.ts";
@@ -78,7 +77,6 @@ export function createSpatialMemoryHandlers(
   let store: SpatialObjectMemoryStore | null = null;
   let fallbackGestureBus: XrAmbientGestureBus | null = null;
   let simulatedGameMode = false;
-  let localTestSeq = 0;
 
   const isGameActive = (): boolean =>
     simulatedGameMode || deps.getGameWatch()?.isGamingActive() === true;
@@ -102,20 +100,27 @@ export function createSpatialMemoryHandlers(
   };
 
   const getAmbientGestureBus = (): XrAmbientGestureBus => {
-    const enabled = deps.config.value.stage.xrAmbientGesturesEnabled !== false;
+    const stage = deps.config.value.stage;
+    const enabled = stage.xrAmbientGesturesEnabled !== false;
+    const minDwellMs = stage.xrAmbientMinDwellMs ?? 250;
+    const minConfidence = stage.xrAmbientMinConfidence ?? 0.75;
     const stationBus = deps.getStationContinuityHub?.()?.ambientGestureBus ?? null;
     if (stationBus) {
       stationBus.setEnabled(enabled);
+      stationBus.setThresholds({ minDwellMs, minConfidence });
       return stationBus;
     }
     if (!fallbackGestureBus) {
       fallbackGestureBus = new XrAmbientGestureBus({
         enabled,
+        minDwellMs,
+        minConfidence,
         now: nowMs,
         isHighImpactCommand: isXrHighImpactCommand,
       });
     } else {
       fallbackGestureBus.setEnabled(enabled);
+      fallbackGestureBus.setThresholds({ minDwellMs, minConfidence });
     }
     return fallbackGestureBus;
   };
@@ -191,6 +196,24 @@ export function createSpatialMemoryHandlers(
       }
       if (typeof params["xrAmbientGesturesEnabled"] === "boolean") {
         stagePatch.xrAmbientGesturesEnabled = params["xrAmbientGesturesEnabled"];
+      }
+      if (
+        typeof params["xrAmbientMinDwellMs"] === "number" &&
+        Number.isFinite(params["xrAmbientMinDwellMs"])
+      ) {
+        stagePatch.xrAmbientMinDwellMs = Math.max(
+          250,
+          Math.min(5_000, Math.trunc(params["xrAmbientMinDwellMs"])),
+        );
+      }
+      if (
+        typeof params["xrAmbientMinConfidence"] === "number" &&
+        Number.isFinite(params["xrAmbientMinConfidence"])
+      ) {
+        stagePatch.xrAmbientMinConfidence = Math.max(
+          0.5,
+          Math.min(0.99, Math.round(params["xrAmbientMinConfidence"] * 100) / 100),
+        );
       }
       if (Object.keys(stagePatch).length > 0) {
         await deps.config.update({
@@ -356,90 +379,6 @@ export function createSpatialMemoryHandlers(
         supportedModalities: AMBIENT_GESTURE_MODALITIES,
         allowedCardActions: AMBIENT_CARD_ACTIONS,
         slaMs: AMBIENT_GESTURE_SLA_MS,
-      };
-    },
-
-    "xrAmbientGestures.test": async (rawParams) => {
-      if (deps.isLocked()) {
-        return {
-          ok: false,
-          accepted: false,
-          blocked: true,
-          code: "VAULT_LOCKED",
-          resolvedAction: "rejected" as const,
-          latencyMs: 0,
-          within300MsSla: true,
-          reason: "Vault is locked; unlock before testing XR ambient gestures.",
-          ...(await getStatusPayload()),
-        };
-      }
-      const params = asRecord(rawParams);
-      const bus = getAmbientGestureBus();
-      const rawMod = typeof params["modality"] === "string" ? params["modality"].trim() : "hand_pinch";
-      const modality: AmbientGestureModality = (
-        AMBIENT_GESTURE_MODALITIES as readonly string[]
-      ).includes(rawMod)
-        ? (rawMod as AmbientGestureModality)
-        : "hand_pinch";
-      const cardId =
-        typeof params["cardId"] === "string" && params["cardId"].trim()
-          ? params["cardId"].trim().slice(0, 128)
-          : `hud_test_${nowMs()}`;
-      const requestedAction =
-        typeof params["requestedAction"] === "string" && params["requestedAction"].trim()
-          ? params["requestedAction"].trim()
-          : "confirm_safe";
-      const dwellMs =
-        typeof params["dwellMs"] === "number" && Number.isFinite(params["dwellMs"])
-          ? params["dwellMs"]
-          : 280;
-      const confidence =
-        typeof params["confidence"] === "number" && Number.isFinite(params["confidence"])
-          ? params["confidence"]
-          : 0.94;
-      const command =
-        typeof params["command"] === "string" && params["command"].trim()
-          ? params["command"].trim().slice(0, 160)
-          : "calendar_snooze_5m";
-      const title =
-        typeof params["title"] === "string" && params["title"].trim()
-          ? params["title"].trim().slice(0, 120)
-          : "HUD test card";
-      const pcOnly = params["pcOnly"] === true;
-
-      localTestSeq += 1;
-      const evalRes = bus.processGesture({
-        deviceId: "settings_xr_probe",
-        isOwner: true,
-        event: {
-          modality,
-          cardId,
-          requestedAction,
-          dwellMs,
-          confidence,
-          sequence: localTestSeq,
-          clientTimestampMs: nowMs(),
-          gazeTargetCardId: cardId,
-        },
-        targetCard: {
-          cardId,
-          kind: "queued_action",
-          title,
-          command,
-          pcOnly,
-        },
-      });
-
-      return {
-        ok: true,
-        accepted: evalRes.ok,
-        blocked: !evalRes.ok,
-        code: evalRes.code,
-        resolvedAction: evalRes.ok ? evalRes.resolvedAction : ("rejected" as const),
-        latencyMs: evalRes.latencyMs,
-        within300MsSla: evalRes.latencyMs < AMBIENT_GESTURE_SLA_MS,
-        reason: evalRes.reason,
-        ...(await getStatusPayload()),
       };
     },
   });

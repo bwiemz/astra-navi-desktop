@@ -1304,39 +1304,92 @@ describe("Phase v8.1 Track 2: OpenXR Gaze/Pinch Ambient Bus & Local-Only Encrypt
       // Mutating IPCs rejected when vault locked
       const upsertHandler = ipcHandlers.get(VRM_XR_CONTINUITY_IPC_CHANNELS.spatialUpsert);
       const eraseHandler = ipcHandlers.get(VRM_XR_CONTINUITY_IPC_CHANNELS.spatialErase);
-      const gestureHandler = ipcHandlers.get(VRM_XR_CONTINUITY_IPC_CHANNELS.gestureTest);
+      const configureHandler = ipcHandlers.get(VRM_XR_CONTINUITY_IPC_CHANNELS.configure);
       await expect(upsertHandler?.({ sender: trustedSender }, {})).rejects.toThrow(/Vault locked/);
       await expect(eraseHandler?.({ sender: trustedSender }, {})).rejects.toThrow(/Vault locked/);
-      await expect(gestureHandler?.({ sender: trustedSender }, {})).rejects.toThrow(/Vault locked/);
+      await expect(
+        configureHandler?.({ sender: trustedSender }, { xrAmbientMinDwellMs: 320 }),
+      ).rejects.toThrow(/Vault locked/);
 
-      // Unlock -> gestureTest proves safe < 300 ms AND pcOnly refusal!
+      // Unlock -> configure real XR gesture thresholds and verify live bus enforces them!
       locked = false;
-      const safeGest = (await gestureHandler?.(
+      const cfgThresholds = (await configureHandler?.(
         { sender: trustedSender },
-        {
+        { xrAmbientMinDwellMs: 320, xrAmbientMinConfidence: 0.85 },
+      )) as { ok: boolean; status: { xrAmbientGestures: { minDwellMs: number; minConfidence: number } } };
+      expect(cfgThresholds.ok).toBe(true);
+      expect(cfgThresholds.status.xrAmbientGestures.minDwellMs).toBe(320);
+      expect(cfgThresholds.status.xrAmbientGestures.minConfidence).toBe(0.85);
+
+      const lowDwell = gestureBus.processGesture({
+        deviceId: "xr_headset_1",
+        isOwner: true,
+        event: {
           modality: "hand_pinch",
+          cardId: "card_threshold",
           requestedAction: "confirm_safe",
           dwellMs: 280,
           confidence: 0.95,
+          sequence: 1,
+          clientTimestampMs: Date.now(),
+          gazeTargetCardId: "card_threshold",
+        },
+        targetCard: {
+          cardId: "card_threshold",
+          kind: "queued_action",
+          title: "Snooze reminder",
           command: "calendar_snooze_5m",
           pcOnly: false,
         },
-      )) as { accepted: boolean; within300MsSla: boolean; code: string };
-      expect(safeGest.accepted).toBe(true);
-      expect(safeGest.within300MsSla).toBe(true);
+      });
+      expect(lowDwell.ok).toBe(false);
+      expect(lowDwell.code).toBe("INSUFFICIENT_GAZE_DWELL");
 
-      const badGest = (await gestureHandler?.(
-        { sender: trustedSender },
-        {
+      const safeGest = gestureBus.processGesture({
+        deviceId: "xr_headset_1",
+        isOwner: true,
+        event: {
           modality: "hand_pinch",
+          cardId: "card_threshold",
           requestedAction: "confirm_safe",
-          dwellMs: 290,
+          dwellMs: 340,
+          confidence: 0.95,
+          sequence: 2,
+          clientTimestampMs: Date.now(),
+          gazeTargetCardId: "card_threshold",
+        },
+        targetCard: {
+          cardId: "card_threshold",
+          kind: "queued_action",
+          title: "Snooze reminder",
+          command: "calendar_snooze_5m",
+          pcOnly: false,
+        },
+      });
+      expect(safeGest.ok).toBe(true);
+
+      const badGest = gestureBus.processGesture({
+        deviceId: "xr_headset_1",
+        isOwner: true,
+        event: {
+          modality: "hand_pinch",
+          cardId: "card_pconly",
+          requestedAction: "confirm_safe",
+          dwellMs: 340,
           confidence: 0.97,
+          sequence: 3,
+          clientTimestampMs: Date.now(),
+          gazeTargetCardId: "card_pconly",
+        },
+        targetCard: {
+          cardId: "card_pconly",
+          kind: "approval_card",
+          title: "Shell command",
           command: "shell: rm -rf /tmp",
           pcOnly: true,
         },
-      )) as { blocked: boolean; code: string };
-      expect(badGest.blocked).toBe(true);
+      });
+      expect(badGest.ok).toBe(false);
       expect(badGest.code).toBe(PC_ONLY_ACTION_REJECTED_CODE);
 
       spatialStore.close();

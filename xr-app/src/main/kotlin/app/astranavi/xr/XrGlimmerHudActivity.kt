@@ -1,7 +1,11 @@
 package app.astranavi.xr
 
 import android.content.Context
+import android.hardware.Sensor
+import android.hardware.SensorManager
 import android.os.Bundle
+import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -19,12 +23,16 @@ import java.util.concurrent.Executors
  * - Uses `XrStationClient` -> `station-client-core` (`PinnedTls` SHA-256 + `TokenVault`).
  * - Publishes `xr_hud` presence heartbeats so Station's 5-endpoint lease ledger delivers
  *   alerts exclusively without duplicating across Desktop / Phone / Watch / Room Voice PE.
- * - Routes OpenXR gaze-dwell (`>= 250 ms`) + hand-pinch / double-pinch / head-nod micro-gestures
- *   via `XrStationClient.submitAmbientGesture` with fail-closed `XrApprovalGuard` `pcOnly` refusal
- *   on all shell, file-write, credential, and payment actions.
+ * - Routes real Android XR OpenXR pointer hover/pinch (`dispatchGenericMotionEvent`,
+ *   `dispatchKeyEvent`, Compose `Modifier.pointerInput`) and `SensorManager` `TYPE_GYROSCOPE`
+ *   head-nod streams through `XrAmbientGestureDetector` -> `XrStationClient.submitAmbientGesture`
+ *   with fail-closed `XrApprovalGuard` `pcOnly` refusal on all high-impact actions.
  */
 class XrGlimmerHudActivity : ComponentActivity() {
     private val ioExecutor = Executors.newSingleThreadExecutor()
+    private var sensorManager: SensorManager? = null
+    private var gyroscopeSensor: Sensor? = null
+
     private var hudSnapshot by mutableStateOf(
         XrStationClient.HudSnapshot(
             false,
@@ -35,20 +43,34 @@ class XrGlimmerHudActivity : ComponentActivity() {
         ),
     )
     private var ambientGestureStatus by mutableStateOf(
-        "Gaze+Pinch Ready (<300 ms · >=250 ms dwell)",
+        "OpenXR Gaze + Gyro Sensors Ready (>=250 ms dwell)",
     )
+
+    private lateinit var gestureDetector: XrAmbientGestureDetector
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
 
         val prefs = getSharedPreferences(XrStationClient.PREFS_NAME, Context.MODE_PRIVATE)
+        sensorManager = getSystemService(Context.SENSOR_SERVICE) as? SensorManager
+        gyroscopeSensor = sensorManager?.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
+
+        gestureDetector = XrAmbientGestureDetector(
+            activeCardIdProvider = { activeGestureTargetCardId() },
+            onGestureDetected = { event ->
+                val targetCard = hudSnapshot.pendingApproval?.takeIf { it.approvalId == event.cardId }
+                dispatchDetectedAmbientGesture(prefs, event, targetCard)
+            },
+        )
+
         refreshFromStation(prefs)
 
         setContent {
             XrProjectedGlassesHost.GlimmerHudSurface(
                 snapshot = hudSnapshot,
                 ambientGestureStatus = ambientGestureStatus,
+                gestureDetector = gestureDetector,
                 onApproveSafeCard = { card ->
                     ioExecutor.execute {
                         XrStationClient.submitOneTapApproval(prefs, card, true, null)
@@ -62,37 +84,44 @@ class XrGlimmerHudActivity : ComponentActivity() {
                     }
                 },
                 onDismissCaption = {
-                    hudSnapshot = XrStationClient.HudSnapshot(
-                        hudSnapshot.connected,
-                        hudSnapshot.statusPill,
-                        "",
-                        hudSnapshot.activeEndpoint,
-                        hudSnapshot.pendingApproval,
-                    )
+                    clearLiveCaption()
                 },
                 onAmbientGesture = { event, targetCard ->
-                    ioExecutor.execute {
-                        val startedAt = System.nanoTime()
-                        val outcome = XrStationClient.submitAmbientGesture(prefs, event, targetCard)
-                        val elapsedMs = (System.nanoTime() - startedAt) / 1_000_000L
-                        runOnUiThread {
-                            ambientGestureStatus = if (outcome.ok) {
-                                "Silent ${event.modality} -> ${event.requestedAction} (${elapsedMs} ms)"
-                            } else {
-                                "Blocked (${outcome.code})"
-                            }
-                        }
-                        if (outcome.ok) {
-                            refreshFromStation(prefs)
-                        }
-                    }
+                    dispatchDetectedAmbientGesture(prefs, event, targetCard)
                 },
             )
         }
     }
 
+    override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
+        if (::gestureDetector.isInitialized) {
+            gestureDetector.onGenericMotionEvent(ev, activeGestureTargetCardId())
+        }
+        return super.dispatchGenericMotionEvent(ev)
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (::gestureDetector.isInitialized &&
+            gestureDetector.onKeyEvent(event, activeGestureTargetCardId())
+        ) {
+            return true
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
     override fun onResume() {
         super.onResume()
+        val gyro = gyroscopeSensor
+        if (gyro != null && ::gestureDetector.isInitialized) {
+            sensorManager?.registerListener(
+                gestureDetector,
+                gyro,
+                SensorManager.SENSOR_DELAY_GAME,
+            )
+            ambientGestureStatus = "OpenXR Gaze + Gyro Active (>=250 ms dwell)"
+        } else {
+            ambientGestureStatus = "OpenXR Gaze Pointer Active (no gyroscope sensor)"
+        }
         val prefs = getSharedPreferences(XrStationClient.PREFS_NAME, Context.MODE_PRIVATE)
         ioExecutor.execute {
             XrStationClient.sendXrPresence(prefs, true, true)
@@ -101,6 +130,10 @@ class XrGlimmerHudActivity : ComponentActivity() {
     }
 
     override fun onPause() {
+        if (::gestureDetector.isInitialized) {
+            sensorManager?.unregisterListener(gestureDetector)
+            gestureDetector.reset()
+        }
         val prefs = getSharedPreferences(XrStationClient.PREFS_NAME, Context.MODE_PRIVATE)
         ioExecutor.execute {
             XrStationClient.sendXrPresence(prefs, false, false)
@@ -109,8 +142,56 @@ class XrGlimmerHudActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        if (::gestureDetector.isInitialized) {
+            sensorManager?.unregisterListener(gestureDetector)
+            gestureDetector.reset()
+        }
         ioExecutor.shutdownNow()
         super.onDestroy()
+    }
+
+    private fun activeGestureTargetCardId(): String? {
+        val pending = hudSnapshot.pendingApproval
+        if (pending != null && pending.approvalId.isNotBlank()) return pending.approvalId
+        if (hudSnapshot.liveCaption.isNotBlank()) return "hud_caption"
+        return null
+    }
+
+    private fun clearLiveCaption() {
+        hudSnapshot = XrStationClient.HudSnapshot(
+            hudSnapshot.connected,
+            hudSnapshot.statusPill,
+            "",
+            hudSnapshot.activeEndpoint,
+            hudSnapshot.pendingApproval,
+        )
+    }
+
+    private fun dispatchDetectedAmbientGesture(
+        prefs: android.content.SharedPreferences,
+        event: XrStationClient.AmbientGestureEvent,
+        targetCard: XrStationClient.ApprovalCard?,
+    ) {
+        ioExecutor.execute {
+            val startedAt = System.nanoTime()
+            val outcome = XrStationClient.submitAmbientGesture(prefs, event, targetCard)
+            val elapsedMs = (System.nanoTime() - startedAt) / 1_000_000L
+            runOnUiThread {
+                ambientGestureStatus = if (outcome.ok) {
+                    "Sensor ${event.modality} -> ${event.requestedAction.ifBlank { "focus" }} (${elapsedMs} ms)"
+                } else {
+                    "Blocked (${outcome.code})"
+                }
+                if (outcome.ok && event.cardId == "hud_caption" &&
+                    event.requestedAction == XrApprovalGuard.ACTION_DISMISS
+                ) {
+                    clearLiveCaption()
+                }
+            }
+            if (outcome.ok) {
+                refreshFromStation(prefs)
+            }
+        }
     }
 
     private fun refreshFromStation(prefs: android.content.SharedPreferences) {

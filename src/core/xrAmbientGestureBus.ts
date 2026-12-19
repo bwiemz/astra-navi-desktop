@@ -138,8 +138,8 @@ export type AmbientGestureEvaluationResult =
 
 export interface XrAmbientGestureBusSnapshot {
   readonly enabled: boolean;
-  readonly minDwellMs: typeof AMBIENT_GESTURE_MIN_DWELL_MS;
-  readonly minConfidence: typeof AMBIENT_GESTURE_MIN_CONFIDENCE;
+  readonly minDwellMs: number;
+  readonly minConfidence: number;
   readonly slaMs: typeof AMBIENT_GESTURE_SLA_MS;
   readonly supportedModalities: readonly AmbientGestureModality[];
   readonly activeOpenXrModalities: readonly (typeof OPENXR_ACTIVE_GESTURE_MODALITIES)[number][];
@@ -161,6 +161,8 @@ export interface XrAmbientGestureBusSnapshot {
 
 export interface XrAmbientGestureBusOptions {
   readonly enabled?: boolean;
+  readonly minDwellMs?: number;
+  readonly minConfidence?: number;
   readonly debounceWindowMs?: number;
   readonly gazeFocusTtlMs?: number;
   readonly maxEventAgeMs?: number;
@@ -234,6 +236,8 @@ function computeP95(samples: readonly number[]): number | null {
  */
 export class XrAmbientGestureBus {
   private enabled: boolean;
+  private minDwellMs: number;
+  private minConfidence: number;
   private readonly debounceWindowMs: number;
   private readonly gazeFocusTtlMs: number;
   private readonly maxEventAgeMs: number;
@@ -261,6 +265,19 @@ export class XrAmbientGestureBus {
 
   constructor(options: XrAmbientGestureBusOptions = {}) {
     this.enabled = options.enabled !== false;
+    this.minDwellMs = Math.max(
+      AMBIENT_GESTURE_MIN_DWELL_MS,
+      Math.min(5_000, Math.trunc(options.minDwellMs ?? AMBIENT_GESTURE_MIN_DWELL_MS)),
+    );
+    this.minConfidence = Math.max(
+      0.5,
+      Math.min(
+        0.99,
+        typeof options.minConfidence === "number" && Number.isFinite(options.minConfidence)
+          ? Math.round(options.minConfidence * 100) / 100
+          : AMBIENT_GESTURE_MIN_CONFIDENCE,
+      ),
+    );
     this.debounceWindowMs = Math.max(
       0,
       Math.min(5_000, Math.trunc(options.debounceWindowMs ?? DEFAULT_AMBIENT_DEBOUNCE_MS)),
@@ -283,6 +300,18 @@ export class XrAmbientGestureBus {
 
   setEnabled(enabled: boolean): void {
     this.enabled = Boolean(enabled);
+  }
+
+  setThresholds(input: { readonly minDwellMs?: number; readonly minConfidence?: number }): void {
+    if (typeof input.minDwellMs === "number" && Number.isFinite(input.minDwellMs)) {
+      this.minDwellMs = Math.max(
+        AMBIENT_GESTURE_MIN_DWELL_MS,
+        Math.min(5_000, Math.trunc(input.minDwellMs)),
+      );
+    }
+    if (typeof input.minConfidence === "number" && Number.isFinite(input.minConfidence)) {
+      this.minConfidence = Math.max(0.5, Math.min(0.99, Math.round(input.minConfidence * 100) / 100));
+    }
   }
 
   /** Clears per-device sequence/gaze caches without losing monotonic counters if desired, or full reset. */
@@ -486,8 +515,8 @@ export class XrAmbientGestureBus {
       resolvedAction = defaultActionForModality(ev.modality);
     }
 
-    // 4. Strict confidence threshold (`confidence >= 0.75`)
-    if (ev.confidence < AMBIENT_GESTURE_MIN_CONFIDENCE) {
+    // 4. Strict confidence threshold (`confidence >= this.minConfidence`)
+    if (ev.confidence < this.minConfidence) {
       this.totalRejected += 1;
       this.lowConfidenceBlockedCount += 1;
       const latencyMs = computeLatency();
@@ -512,17 +541,17 @@ export class XrAmbientGestureBus {
         cardId: ev.cardId,
         sequence: ev.sequence,
         latencyMs,
-        reason: `Gesture confidence ${ev.confidence.toFixed(2)} is below required ${AMBIENT_GESTURE_MIN_CONFIDENCE.toFixed(2)} threshold.`,
+        reason: `Gesture confidence ${ev.confidence.toFixed(2)} is below required ${this.minConfidence.toFixed(2)} threshold.`,
       };
     }
 
-    // 5. Strict gaze-dwell threshold (`dwellMs >= 250` either directly or via live latched gaze_dwell on the same card)
+    // 5. Strict gaze-dwell threshold (`dwellMs >= this.minDwellMs` either directly or via live latched gaze_dwell on the same card)
     const activeFocus = this.gazeFocusByDevice.get(cleanDeviceId);
     const hasValidLatchedFocus =
       activeFocus !== undefined &&
       activeFocus.cardId === ev.cardId &&
       receivedAtMs - activeFocus.latchedAtMs <= this.gazeFocusTtlMs &&
-      activeFocus.dwellMs >= AMBIENT_GESTURE_MIN_DWELL_MS;
+      activeFocus.dwellMs >= this.minDwellMs;
     const effectiveDwellMs = Math.max(ev.dwellMs, hasValidLatchedFocus ? activeFocus.dwellMs : 0);
 
     if (ev.gazeTargetCardId && ev.gazeTargetCardId !== ev.cardId) {
@@ -542,7 +571,7 @@ export class XrAmbientGestureBus {
       };
     }
 
-    if (effectiveDwellMs < AMBIENT_GESTURE_MIN_DWELL_MS) {
+    if (effectiveDwellMs < this.minDwellMs) {
       this.totalRejected += 1;
       this.lowDwellBlockedCount += 1;
       const latencyMs = computeLatency();
@@ -567,7 +596,7 @@ export class XrAmbientGestureBus {
         cardId: ev.cardId,
         sequence: ev.sequence,
         latencyMs,
-        reason: `Gaze dwell ${Math.round(effectiveDwellMs)} ms is below required ${AMBIENT_GESTURE_MIN_DWELL_MS} ms threshold.`,
+        reason: `Gaze dwell ${Math.round(effectiveDwellMs)} ms is below required ${this.minDwellMs} ms threshold.`,
       };
     }
 
@@ -767,8 +796,8 @@ export class XrAmbientGestureBus {
     const redact = options.redactSensitive === true;
     return {
       enabled: this.enabled,
-      minDwellMs: AMBIENT_GESTURE_MIN_DWELL_MS,
-      minConfidence: AMBIENT_GESTURE_MIN_CONFIDENCE,
+      minDwellMs: this.minDwellMs,
+      minConfidence: this.minConfidence,
       slaMs: AMBIENT_GESTURE_SLA_MS,
       supportedModalities: AMBIENT_GESTURE_MODALITIES,
       activeOpenXrModalities: OPENXR_ACTIVE_GESTURE_MODALITIES,

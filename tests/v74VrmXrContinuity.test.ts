@@ -1172,7 +1172,7 @@ describe("Phase v7.4 Track 2: Prosody-Coupled VRM Choreography, Zero-XR station-
       configHandler?.({ sender: trustedSender }, { prosodyChoreographyEnabled: false }),
     ).rejects.toThrow(/Vault locked/);
 
-    // Unlock vault -> configure + testPcOnlyGuard succeed
+    // Unlock vault -> configure + fail-closed pcOnly command checks succeed
     locked = false;
     const cfgRes = (await configHandler?.(
       { sender: trustedSender },
@@ -1182,14 +1182,7 @@ describe("Phase v7.4 Track 2: Prosody-Coupled VRM Choreography, Zero-XR station-
     expect(cfgRes.status.vrmChoreography.gameModeActive).toBe(true);
     expect(cfgRes.status.vrmChoreography.gameModeFallbackFrames).toBe(1);
 
-    const pcOnlyHandler = ipcHandlers.get(VRM_XR_CONTINUITY_IPC_CHANNELS.testPcOnlyGuard);
-    expect(pcOnlyHandler).toBeDefined();
-    const pcOnlyRes = (await pcOnlyHandler?.(
-      { sender: trustedSender },
-      { command: "write_file /etc/passwd" },
-    )) as { blocked: boolean; code: string };
-    expect(pcOnlyRes.blocked).toBe(true);
-    expect(pcOnlyRes.code).toBe(PC_ONLY_ACTION_REJECTED_CODE);
+    expect(isXrHighImpactCommand("write_file /etc/passwd")).toBe(true);
     expect(isXrHighImpactCommand("calendar_snooze_5m")).toBe(false);
     expect(isXrHighImpactCommand("lights: dim desk lamp")).toBe(false);
     expect(isXrHighImpactCommand("focus: mute notifications 15m")).toBe(false);
