@@ -698,6 +698,52 @@ export async function handleContinuityApprovePostRoute(
   sendJson(response, 200, result);
 }
 
+export async function handleContinuityGesturePostRoute(
+  host: Pick<HandoffContinuityHost, "continuityHub" | "isOwnerDevice">,
+  request: IncomingMessage,
+  response: ServerResponse,
+  device: StoredDevice,
+): Promise<void> {
+  const body = await readJson(request);
+  const rawEp = String(field(body, "endpoint") ?? "xr_hud")
+    .trim()
+    .toLowerCase();
+  if (rawEp === "desktop") {
+    throw new Refusal(403, "Desktop continuity endpoint is strictly local-only.", null, {
+      ok: false,
+      code: DESKTOP_ENDPOINT_LOCAL_ONLY_CODE,
+    });
+  }
+  if (!isRemoteContinuityEndpoint(rawEp)) {
+    throw new Refusal(400, "endpoint must be phone, watch, room_voice_pe, or xr_hud.", null, {
+      ok: false,
+      code: "INVALID_ENDPOINT",
+    });
+  }
+  const endpoint: ContinuityEndpoint = rawEp;
+  const gesturePayload =
+    field(body, "gesture") && typeof field(body, "gesture") === "object"
+      ? field(body, "gesture")
+      : body;
+  const result = host.continuityHub.handleAmbientGesture({
+    device: publicView(device),
+    isOwner: host.isOwnerDevice(device),
+    endpoint,
+    event: gesturePayload,
+  });
+  if (!result.ok) {
+    throw new Refusal(result.status, result.code, null, {
+      ok: false,
+      code: result.code,
+      reason: result.reason,
+      cardId: result.cardId,
+      sequence: result.sequence,
+      pcOnlyBlockedCount: result.pcOnlyBlockedCount,
+    });
+  }
+  sendJson(response, 200, result);
+}
+
 export async function handleVoiceStreamTurn(
   host: Pick<HandoffContinuityHost, "deps" | "broadcast" | "broadcastToTarget">,
   turn: VoiceStreamTurnContext,

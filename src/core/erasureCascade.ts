@@ -45,8 +45,32 @@ import type { HerStore } from "./store.ts";
 export const ERASURE_RECEIPTS_SEALED_FILE = "erasure-receipts.enc" as const;
 
 /** Registered dedicated HKDF compartments participating in the 7-surface erasure cascade. */
-export const REGISTERED_HKDF_ERASURE_COMPARTMENTS = ["visual_episodic"] as const;
+export const REGISTERED_HKDF_ERASURE_COMPARTMENTS = [
+  "visual_episodic",
+  "spatial_object_memory",
+] as const;
 export type RegisteredHkdfErasureCompartment = (typeof REGISTERED_HKDF_ERASURE_COMPARTMENTS)[number];
+
+export interface SpatialObjectMemorySurfaceReport {
+  readonly executed: boolean;
+  readonly purgedRows: number;
+  readonly vacuumed: boolean;
+  readonly resealed: boolean;
+  readonly residualRows: number;
+}
+
+export interface SpatialObjectMemoryErasureSurface {
+  purgeForErasureCascade(options?: {
+    readonly targetIds?: readonly string[];
+    readonly matchTokens?: readonly string[];
+    readonly objectLabels?: readonly string[];
+    readonly roomZones?: readonly string[];
+    readonly sinceMs?: number;
+    readonly untilMs?: number;
+    readonly wipeAll?: boolean;
+  }): Promise<SpatialObjectMemorySurfaceReport>;
+  inspectSpatialTextForAudit(): Promise<string> | string;
+}
 
 export interface VisualEpisodicSurfaceReport {
   readonly executed: boolean;
@@ -195,6 +219,15 @@ export const ErasureCascadeReceiptSchema = z.object({
         residualRows: z.number().int().min(0),
       })
       .optional(),
+    spatialObjectMemory: z
+      .object({
+        executed: z.boolean(),
+        purgedRows: z.number().int().min(0),
+        vacuumed: z.boolean(),
+        resealed: z.boolean(),
+        residualRows: z.number().int().min(0),
+      })
+      .optional(),
   }),
   prevReceiptHash: z.string().regex(SHA256_RE).nullable(),
   receiptHash: z.string().regex(SHA256_RE),
@@ -253,6 +286,8 @@ export interface ErasureCascadeSurfaces {
   readonly visualEpisodic?: VisualEpisodicErasureSurface | null;
   /** Pre-computed visual episodic erasure report when invoked directly from `ScreenTimelineConnector`. */
   readonly visualEpisodicReport?: VisualEpisodicSurfaceReport | null;
+  /** Optional Phase v8.1 Local-Only Encrypted 3D Semantic Object-Memory SQLite surface (`spatial-object-memory.enc`). */
+  readonly spatialObjectMemory?: SpatialObjectMemoryErasureSurface | null;
 }
 
 export interface ErasureCascadeRequest {
@@ -262,6 +297,11 @@ export interface ErasureCascadeRequest {
   readonly sessionId?: string;
   readonly cassetteId?: string;
   readonly matchTokens?: readonly string[];
+  readonly spatialObjectLabels?: readonly string[];
+  readonly spatialRoomZones?: readonly string[];
+  readonly spatialSinceMs?: number;
+  readonly spatialUntilMs?: number;
+  readonly wipeSpatialMemory?: boolean;
   readonly reason: string;
   readonly requestedBy?: "owner" | "policy" | "peer_tombstone";
   readonly surfaces: ErasureCascadeSurfaces;
@@ -1079,6 +1119,28 @@ export async function executeCryptographicErasure(
     };
   }
 
+  let spatialObjectMemorySurface: SpatialObjectMemorySurfaceReport | undefined;
+  const spatialRequested =
+    request.wipeSpatialMemory === true ||
+    compartmentId === "spatial_object_memory" ||
+    (request.spatialObjectLabels?.length ?? 0) > 0 ||
+    (request.spatialRoomZones?.length ?? 0) > 0 ||
+    request.spatialSinceMs !== undefined ||
+    request.spatialUntilMs !== undefined ||
+    allCascadeIds.length > 0 ||
+    allMatchNeedles.length > 0;
+  if (surfaces.spatialObjectMemory && spatialRequested) {
+    spatialObjectMemorySurface = await surfaces.spatialObjectMemory.purgeForErasureCascade({
+      targetIds: allCascadeIds,
+      matchTokens: allMatchNeedles,
+      ...(request.spatialObjectLabels ? { objectLabels: request.spatialObjectLabels } : {}),
+      ...(request.spatialRoomZones ? { roomZones: request.spatialRoomZones } : {}),
+      ...(request.spatialSinceMs !== undefined ? { sinceMs: request.spatialSinceMs } : {}),
+      ...(request.spatialUntilMs !== undefined ? { untilMs: request.spatialUntilMs } : {}),
+      wipeAll: request.wipeSpatialMemory === true || compartmentId === "spatial_object_memory",
+    });
+  }
+
   const prevReceiptHash = surfaces.receiptStore
     ? await surfaces.receiptStore.latestReceiptHash()
     : null;
@@ -1140,6 +1202,7 @@ export async function executeCryptographicErasure(
       ...(dreaming3AdaptersSurface ? { dreaming3Adapters: dreaming3AdaptersSurface } : {}),
       ...(projectGraphSurface ? { projectKnowledgeGraph: projectGraphSurface } : {}),
       ...(visualEpisodicSurface ? { visualEpisodic: visualEpisodicSurface } : {}),
+      ...(spatialObjectMemorySurface ? { spatialObjectMemory: spatialObjectMemorySurface } : {}),
     },
     prevReceiptHash,
   };
@@ -1234,6 +1297,10 @@ export async function auditErasureCanaryResiduals(input: {
     "inspectProjectTextForAudit"
   > | null;
   readonly visualEpisodic?: Pick<VisualEpisodicErasureSurface, "inspectVisualTextForAudit"> | null;
+  readonly spatialObjectMemory?: Pick<
+    SpatialObjectMemoryErasureSurface,
+    "inspectSpatialTextForAudit"
+  > | null;
   readonly interruptionTelemetry?: InterruptionTelemetryStore | null;
   readonly crashHealth?: CrashHealthStore | null;
   readonly receiptStore?: ErasureReceiptStore | null;
@@ -1297,6 +1364,18 @@ export async function auditErasureCanaryResiduals(input: {
     const json = input.visualEpisodic.inspectVisualTextForAudit();
     scanBufferForCanaries(
       "visualEpisodic",
+      "logical",
+      Buffer.from(json, "utf8"),
+      input.canaries,
+      leaks,
+    );
+  }
+
+  if (input.spatialObjectMemory) {
+    scannedSurfaces.push("spatialObjectMemory:logical");
+    const json = await input.spatialObjectMemory.inspectSpatialTextForAudit();
+    scanBufferForCanaries(
+      "spatialObjectMemory",
       "logical",
       Buffer.from(json, "utf8"),
       input.canaries,

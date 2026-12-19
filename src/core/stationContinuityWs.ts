@@ -31,6 +31,12 @@ import {
   WsFrameDecoder,
 } from "./stationVoiceStream.ts";
 import { withoutUnseen } from "./unseen.ts";
+import {
+  XrAmbientGestureBus,
+  type AmbientGestureEvaluationResult,
+  type AmbientTargetCardDescriptor,
+  type XrAmbientGestureBusSnapshot,
+} from "./xrAmbientGestureBus.ts";
 
 /**
  * Phase v6.3 Track 2: Live Station TLS/WebSocket 4-Device Continuity Stream &
@@ -186,6 +192,8 @@ export interface StationContinuityHubOptions {
     lease: NotificationLease,
     payload: EndpointNotificationPayload,
   ) => void;
+  readonly ambientGestureBus?: XrAmbientGestureBus;
+  readonly ambientGesturesEnabled?: boolean;
   readonly now?: () => number;
 }
 
@@ -235,6 +243,7 @@ function writeUpgradeHttpError(
  */
 export class StationContinuityHub {
   readonly leaseLedger: FourDeviceLeaseLedger;
+  readonly ambientGestureBus: XrAmbientGestureBus;
   private readonly approvalSecret: Buffer;
   private readonly now: () => number;
   private readonly options: StationContinuityHubOptions;
@@ -248,6 +257,13 @@ export class StationContinuityHub {
     this.options = options;
     this.now = options.now ?? (() => Date.now());
     this.leaseLedger = options.leaseLedger ?? new FourDeviceLeaseLedger({ now: this.now });
+    this.ambientGestureBus =
+      options.ambientGestureBus ??
+      new XrAmbientGestureBus({
+        enabled: options.ambientGesturesEnabled !== false,
+        now: this.now,
+        isHighImpactCommand: isXrHighImpactCommand,
+      });
     this.approvalSecret =
       options.approvalSecret !== undefined
         ? Buffer.isBuffer(options.approvalSecret)
@@ -702,10 +718,192 @@ export class StationContinuityHub {
     };
   }
 
-  /** Returns the current 4-device continuity snapshot plus connected WS client count. */
+  /**
+   * Evaluates and executes an OpenXR ambient micro-gesture (`gaze_dwell`, `hand_pinch`,
+   * `double_pinch`, `head_nod_dismiss`, or reserved `emg_pinch`/`emg_flick`) from an
+   * authenticated `xr_hud` device over pinned `X25519MLKEM768` TLS.
+   * Strictly enforces `< 300 ms` silent HUD dismiss/snooze/safe-confirm and fail-closed
+   * `403 PC_ONLY_ACTION_REJECTED` on any `pcOnly` or high-impact card.
+   */
+  handleAmbientGesture(input: {
+    device: PairedDevice;
+    isOwner: boolean;
+    endpoint: ContinuityEndpoint;
+    event: unknown;
+  }): AmbientGestureEvaluationResult & {
+    readonly executed: boolean;
+    readonly dismissedAcrossEndpoints?: boolean;
+    readonly approvedSafeCard?: boolean;
+    readonly pcOnlyBlockedCount: number;
+  } {
+    const rawEvent =
+      input.event && typeof input.event === "object" && !Array.isArray(input.event)
+        ? (input.event as Record<string, unknown>)
+        : {};
+    const cardId = typeof rawEvent["cardId"] === "string" ? rawEvent["cardId"].trim() : "";
+
+    if (input.endpoint === "desktop") {
+      return {
+        ok: false,
+        status: 403,
+        code: "AMBIENT_ACTION_FORBIDDEN",
+        cardId,
+        sequence: typeof rawEvent["sequence"] === "number" ? rawEvent["sequence"] : 0,
+        latencyMs: 0,
+        reason: "Remote ambient gestures cannot spoof the local desktop endpoint.",
+        executed: false,
+        pcOnlyBlockedCount: this.ambientGestureBus.snapshot().pcOnlyBlockedCount,
+      };
+    }
+
+    const resolvedTarget = cardId ? this.resolveTargetActionOrCard(cardId) : null;
+    let targetCard: AmbientTargetCardDescriptor | null = null;
+    if (resolvedTarget) {
+      targetCard = {
+        cardId: resolvedTarget.approvalId,
+        kind: resolvedTarget.kind,
+        title: resolvedTarget.title,
+        command: resolvedTarget.command,
+        pcOnly: resolvedTarget.pcOnly,
+        alreadyResolved: resolvedTarget.alreadyResolved,
+      };
+    } else if (cardId) {
+      const snap = this.leaseLedger.snapshot(this.now());
+      const lease = snap.activeLeases.find((l) => l.notificationId === cardId);
+      if (lease) {
+        targetCard = {
+          cardId: lease.notificationId,
+          kind: "notification",
+          title: `HUD ${lease.payloadMode}`,
+          command: "hud_notification_safe_ack",
+          pcOnly: lease.privacyConstrainedToDesktop,
+        };
+      }
+    }
+
+    const evalRes = this.ambientGestureBus.processGesture({
+      deviceId: input.device.id,
+      isOwner: input.isOwner,
+      event: input.event,
+      targetCard,
+      receivedAtMs: this.now(),
+    });
+
+    const pcOnlyBlockedCount = this.ambientGestureBus.snapshot().pcOnlyBlockedCount;
+    if (!evalRes.ok) {
+      return {
+        ...evalRes,
+        executed: false,
+        pcOnlyBlockedCount,
+      };
+    }
+
+    if (evalRes.resolvedAction === "focus") {
+      return {
+        ...evalRes,
+        executed: true,
+        pcOnlyBlockedCount,
+      };
+    }
+
+    if (evalRes.resolvedAction === "dismiss" || evalRes.resolvedAction === "snooze") {
+      this.leaseLedger.dismissNotification(evalRes.cardId, input.endpoint, this.now());
+      return {
+        ...evalRes,
+        executed: true,
+        dismissedAcrossEndpoints: true,
+        pcOnlyBlockedCount,
+      };
+    }
+
+    // `confirm_safe`: defense-in-depth re-verification against `pcOnly` & high-impact commands!
+    if (
+      resolvedTarget &&
+      (resolvedTarget.pcOnly || isXrHighImpactCommand(resolvedTarget.command, resolvedTarget.title))
+    ) {
+      return {
+        ok: false,
+        status: 403,
+        code: PC_ONLY_ACTION_REJECTED_CODE,
+        modality: evalRes.modality,
+        modalityFamily: evalRes.modalityFamily,
+        cardId: evalRes.cardId,
+        sequence: evalRes.sequence,
+        latencyMs: evalRes.latencyMs,
+        reason:
+          "High-impact or pcOnly action refused fail-closed on ambient XR gesture.",
+        executed: false,
+        pcOnlyBlockedCount: pcOnlyBlockedCount + 1,
+      };
+    }
+
+    if (resolvedTarget?.kind === "queued_action" && resolvedTarget.action) {
+      resolvedTarget.action.status = "approved";
+      resolvedTarget.action.resolvedByDeviceId = input.device.id;
+      resolvedTarget.action.resolvedByEndpoint = input.endpoint;
+      resolvedTarget.action.resolvedAtMs = this.now();
+      this.leaseLedger.dismissNotification(
+        resolvedTarget.action.actionId,
+        input.endpoint,
+        this.now(),
+      );
+      return {
+        ...evalRes,
+        executed: true,
+        approvedSafeCard: true,
+        dismissedAcrossEndpoints: true,
+        pcOnlyBlockedCount,
+      };
+    }
+
+    if (resolvedTarget?.kind === "approval_card") {
+      const answered =
+        this.options.externalApprovals?.answerApprovalCard?.(
+          resolvedTarget.approvalId,
+          true,
+          input.device,
+        ) ?? false;
+      if (!answered) {
+        return {
+          ok: false,
+          status: 409,
+          code: "GESTURE_DEBOUNCED",
+          modality: evalRes.modality,
+          modalityFamily: evalRes.modalityFamily,
+          cardId: evalRes.cardId,
+          sequence: evalRes.sequence,
+          latencyMs: evalRes.latencyMs,
+          reason: "Safe approval card was already answered or withdrawn.",
+          executed: false,
+          pcOnlyBlockedCount,
+        };
+      }
+      this.leaseLedger.dismissNotification(resolvedTarget.approvalId, input.endpoint, this.now());
+      return {
+        ...evalRes,
+        executed: true,
+        approvedSafeCard: true,
+        dismissedAcrossEndpoints: true,
+        pcOnlyBlockedCount,
+      };
+    }
+
+    // Active notification safe ack -> dismiss cleanly across endpoints
+    this.leaseLedger.dismissNotification(evalRes.cardId, input.endpoint, this.now());
+    return {
+      ...evalRes,
+      executed: true,
+      approvedSafeCard: true,
+      dismissedAcrossEndpoints: true,
+      pcOnlyBlockedCount,
+    };
+  }
+
+  /** Returns the current 4-device continuity snapshot plus connected WS client count and XR gesture metrics. */
   snapshot(): FourDeviceContinuitySnapshot & {
     readonly connectedWsClients: number;
     readonly pendingQueuedActions: number;
+    readonly ambientGestures: XrAmbientGestureBusSnapshot;
   } {
     const snap = this.leaseLedger.snapshot(this.now());
     const pendingQueuedActions = [...this.queuedActions.values()].filter(
@@ -715,6 +913,7 @@ export class StationContinuityHub {
       ...snap,
       connectedWsClients: this.clients.size,
       pendingQueuedActions,
+      ambientGestures: this.ambientGestureBus.snapshot(),
     };
   }
 
@@ -972,6 +1171,36 @@ export class StationContinuityHub {
         approvalId: result.approvalId ?? targetId,
         ...(result.actionId ? { actionId: result.actionId } : {}),
         allow,
+      });
+      return;
+    }
+
+    if (msgType === "ambient_gesture") {
+      const requestedEp =
+        typeof msg["endpoint"] === "string" ? msg["endpoint"].trim().toLowerCase() : undefined;
+      if (requestedEp === "desktop") {
+        this.sendJsonFrame(client, {
+          type: "ambient_gesture_ack",
+          ok: false,
+          status: 403,
+          code: DESKTOP_ENDPOINT_LOCAL_ONLY_CODE,
+          reason: "Remote devices cannot spoof desktop origin for ambient XR gestures.",
+        });
+        return;
+      }
+      const gesturePayload =
+        msg["gesture"] && typeof msg["gesture"] === "object" && !Array.isArray(msg["gesture"])
+          ? msg["gesture"]
+          : msg;
+      const result = this.handleAmbientGesture({
+        device: client.device,
+        isOwner: client.isOwner,
+        endpoint: client.endpoint,
+        event: gesturePayload,
+      });
+      this.sendJsonFrame(client, {
+        type: "ambient_gesture_ack",
+        ...result,
       });
       return;
     }

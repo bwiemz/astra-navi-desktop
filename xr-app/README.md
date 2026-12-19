@@ -13,7 +13,8 @@ Thin 2D glanceable companion HUD targeting **Samsung Galaxy XR** (headset spatia
   - `androidx.xr.projected:projected:1.0.0-alpha16`
   - `androidx.xr.glimmer:glimmer:1.0.0-alpha24`
 - **Pre-Transmit TLS Pinning & KeyStore Parity**: delegates all network I/O and token storage to `station-client-core` (`PinnedTls`, `TokenVault` with `DEFAULT_XR_KEY_ALIAS`, `PrivateMeshValidator`, `StationWireHelper`).
-- **Fail-Closed `pcOnly` High-Impact Refusal**: `XrApprovalGuard` refuses shell, file-write, credential, payment, and server-flagged `pcOnly` approvals on XR glasses before enabling any 1-tap approve affordance, matching Station's fail-closed `403 PC_ONLY_ACTION_REJECTED` enforcement.
+- **Fail-Closed `pcOnly` High-Impact Refusal**: `XrApprovalGuard` refuses shell, file-write, credential, payment, and server-flagged `pcOnly` approvals on XR glasses before enabling any 1-tap or silent gaze+pinch approve affordance, matching Station's fail-closed `403 PC_ONLY_ACTION_REJECTED` enforcement.
+- **OpenXR Gaze/Pinch Ambient Micro-Gesture Bus (`v8.1` Track 2)**: `XrStationClient.submitAmbientGesture()` + `XrApprovalGuard.evaluateAmbientGesture()` + `XrProjectedGlassesHost.createAmbientGestureEvent()` dispatch silent `gaze_dwell` (`>= 250 ms`), `hand_pinch`, `double_pinch`, `head_nod_dismiss` (plus reserved `emg_pinch` / `emg_flick` wrist-sEMG tags) over pinned TLS (`POST /api/continuity/gesture` & WS `ambient_gesture`) for `< 300 ms` silent HUD dismiss/snooze/safe-confirm with monotonic sequence anti-replay and zero `pcOnly` bypasses.
 
 ## Build & Verification Status
 - Pure-Java core client (`XrStationClient.java`, `XrApprovalGuard.java`, and `station-client-core/`) compiles locally with JDK 17 (`javac --release 17 -Xlint:all -Werror`) against `android-35/android.jar`.

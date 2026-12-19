@@ -70,6 +70,10 @@ import {
   type HardwareAuthConciergeController,
 } from "./hardwareAuthConciergeHandlers.ts";
 import {
+  createSpatialMemoryHandlers,
+  type SpatialMemoryController,
+} from "./spatialMemoryHandlers.ts";
+import {
   createVisionVpiHandlers,
   type VisionVpiController,
 } from "./visionVpiHandlers.ts";
@@ -124,6 +128,7 @@ export interface V5RuntimeHandlers {
   readonly visionVpi: VisionVpiController;
   readonly realtimeReflex: RealtimeReflexController;
   readonly hardwareAuthConcierge: HardwareAuthConciergeController;
+  readonly spatialMemory: SpatialMemoryController;
   buildRpcHandlers(): Record<string, DaemonRpcHandler>;
 }
 
@@ -240,6 +245,17 @@ export function createV5RuntimeHandlers(deps: V5RuntimeWiringDeps): V5RuntimeHan
     getEncryptedStore: deps.getEncryptedStore,
     isLocked: deps.isLocked,
   });
+  const spatialMemory = createSpatialMemoryHandlers({
+    config: deps.config,
+    dataPath: deps.dataPath,
+    getEncryptedStore: deps.getEncryptedStore,
+    isLocked: deps.isLocked,
+    getGameWatch: deps.getGameWatch,
+    ...(deps.getStationContinuityHub ? { getStationContinuityHub: deps.getStationContinuityHub } : {}),
+    ...(deps.getMemoryStore ? { getMemoryStore: deps.getMemoryStore } : {}),
+    ...(deps.getMemoryOs ? { getMemoryOs: deps.getMemoryOs } : {}),
+    ...(deps.getErasureReceiptStore ? { getErasureReceiptStore: deps.getErasureReceiptStore } : {}),
+  });
   return {
     roomProtocols,
     worldProactivity,
@@ -253,6 +269,7 @@ export function createV5RuntimeHandlers(deps: V5RuntimeWiringDeps): V5RuntimeHan
     visionVpi,
     realtimeReflex,
     hardwareAuthConcierge,
+    spatialMemory,
     buildRpcHandlers: () => ({
       ...roomProtocols.buildRpcHandlers(),
       ...worldProactivity.buildRpcHandlers(),
@@ -266,6 +283,7 @@ export function createV5RuntimeHandlers(deps: V5RuntimeWiringDeps): V5RuntimeHan
       ...visionVpi.buildRpcHandlers(),
       ...realtimeReflex.buildRpcHandlers(),
       ...hardwareAuthConcierge.buildRpcHandlers(),
+      ...spatialMemory.buildRpcHandlers(),
     }),
   };
 }

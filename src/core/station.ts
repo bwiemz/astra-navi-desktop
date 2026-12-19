@@ -131,6 +131,7 @@ import {
   handleContinuityApproveChallengePostRoute,
   handleContinuityApprovePostRoute,
   handleContinuityDismissPostRoute,
+  handleContinuityGesturePostRoute,
   handleContinuityPresencePostRoute,
   handleHandoffPendingRoute,
   handleHandoffRoute,
@@ -1493,6 +1494,12 @@ export class Station {
       requireSession(this.authStreamsHost, request, device);
       requireOwnerRoleForHousehold(device, this.deps.household);
       return handleContinuityApprovePostRoute(this.handoffHost, request, response, device);
+    }
+    if (route === "POST /api/continuity/gesture") {
+      const device = authenticateDevice(this.authStreamsHost, request, address);
+      requireSession(this.authStreamsHost, request, device);
+      requireOwnerRoleForHousehold(device, this.deps.household);
+      return handleContinuityGesturePostRoute(this.handoffHost, request, response, device);
     }
     if (route === "GET /api/mission/inbox") {
       const device = authenticateDevice(this.authStreamsHost, request, address);

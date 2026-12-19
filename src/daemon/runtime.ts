@@ -265,6 +265,7 @@ import type { ReachyMiniController } from "./handlers/reachyMiniHandlers.ts";
 import type { A2aFleetController } from "./handlers/a2aFleetHandlers.ts";
 import type { SubWorkerCowController } from "./handlers/subWorkerCowHandlers.ts";
 import type { HardwareAuthConciergeController } from "./handlers/hardwareAuthConciergeHandlers.ts";
+import type { SpatialMemoryController } from "./handlers/spatialMemoryHandlers.ts";
 import type { VisionVpiController } from "./handlers/visionVpiHandlers.ts";
 import type { V5RuntimeHandlers } from "./handlers/v5RuntimeWiring.ts";
 
@@ -787,11 +788,13 @@ export class AstraDaemon {
       this.theseTwo.onLock(); // both marks and a pending copy go (sleep reaches here as a lock)
       this.v5Handlers.memoryV7.releaseLockedCaches();
       this.v5Handlers.proactivityV7.releaseLockedCaches();
+      this.v5Handlers.spatialMemory.releaseLockedCaches();
       this.v5Handlers.subWorkerCow.abortAll("vault-locked");
       this.v5Handlers.visionVpi.releaseLockedCaches();
       void this.v5Handlers.visionVpi.pause("vault-locked").catch(() => undefined);
       this.v5Handlers.realtimeReflex.releaseLockedCaches();
       this.v5Handlers.hardwareAuthConcierge.releaseLockedCaches();
+      this.v5Handlers.spatialMemory.releaseLockedCaches();
       this.emitClearedGaze(false, true);
       this.missions?.handleVaultLock();
       void killActiveWorkflows("screen-lock").catch(() => undefined);
@@ -1237,6 +1240,9 @@ export class AstraDaemon {
   }
   getHardwareAuthConcierge(): HardwareAuthConciergeController {
     return this.v5Handlers.hardwareAuthConcierge;
+  }
+  getSpatialMemory(): SpatialMemoryController {
+    return this.v5Handlers.spatialMemory;
   }
 
   /** Waits up to `timeoutMs` for the background boot hardware probe (if active) so VRAM cards hydrate cleanly. */
@@ -3294,6 +3300,7 @@ export class AstraDaemon {
       await this.pluginLifecycle.dispose();
       this.v5Handlers.memoryV7.releaseLockedCaches();
       this.v5Handlers.proactivityV7.releaseLockedCaches();
+      this.v5Handlers.spatialMemory.releaseLockedCaches();
       await this.v5Handlers.realtimeReflex.dispose().catch(() => undefined);
       await this.screenTimeline?.stop().catch(() => undefined);
       this.screenTimeline = null;

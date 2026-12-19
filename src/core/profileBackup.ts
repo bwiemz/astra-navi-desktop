@@ -85,6 +85,7 @@ import {
 import { HOUSEHOLD_MEMBER_VAULTS_SEALED_FILE } from "./householdMemoryVault.ts";
 import { HARDWARE_PRESENCE_AUTH_SEALED_FILE } from "./hardwarePresenceAuth.ts";
 import { CONCIERGE_SDJWT_VAULT_SEALED_FILE } from "./sdJwtConcierge.ts";
+import { SPATIAL_OBJECT_MEMORY_SEALED_FILE } from "./spatialObjectMemory.ts";
 import { SDFT_ADAPTERS_DIR_NAME } from "./sdftEpochManager.ts";
 import { UPDATE_FLOOR_SEALED_FILE } from "./signedRuntimeManifest.ts";
 import { STORIES_SEALED_FILE } from "./storiesStore.ts";
@@ -359,6 +360,7 @@ const KEPT_ACROSS_RESTORE: ReadonlySet<string> = new Set([
   PROCEDURAL_SKILLS_DB_FILE,
   `${PROCEDURAL_SKILLS_DB_FILE}-wal`,
   `${PROCEDURAL_SKILLS_DB_FILE}-shm`,
+  SPATIAL_OBJECT_MEMORY_SEALED_FILE,
 ]);
 /**
  * The same, for files named after what they hold: each recorded workflow
