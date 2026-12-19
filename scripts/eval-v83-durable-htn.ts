@@ -4,6 +4,7 @@ import { appendFile, mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
+import { pathToFileURL } from "node:url";
 import {
   DURABLE_HTN_SEALED_FILE,
   DurableHtnEngine,
@@ -132,6 +133,8 @@ export async function runRealSigkillProof(): Promise<SigkillProofResult> {
     await new Promise<void>((resolveKill, rejectKill) => {
       let stdout = "";
       let stderr = "";
+      let readyReceived = false;
+      let killSent = false;
       const timeout = setTimeout(() => {
         try {
           child.kill("SIGKILL");
@@ -143,16 +146,29 @@ export async function runRealSigkillProof(): Promise<SigkillProofResult> {
 
       child.stdout.on("data", (chunk: Buffer) => {
         stdout += chunk.toString("utf8");
-        if (stdout.includes("READY_FOR_SIGKILL") && child.pid) {
-          process.kill(child.pid, "SIGKILL");
+        if (!killSent && stdout.includes("READY_FOR_SIGKILL") && child.pid) {
+          readyReceived = true;
+          killSent = true;
+          child.kill("SIGKILL");
         }
       });
       child.stderr.on("data", (chunk: Buffer) => {
         stderr += chunk.toString("utf8");
       });
-      child.once("exit", (_code, signal) => {
+      child.once("exit", (code, signal) => {
         clearTimeout(timeout);
-        killedSignal = signal;
+        if (!readyReceived) {
+          rejectKill(
+            new Error(
+              `SIGKILL worker exited before READY_FOR_SIGKILL (code=${String(code)}, signal=${String(signal)}). stdout=${stdout} stderr=${stderr}`,
+            ),
+          );
+          return;
+        }
+        // On POSIX, child.kill("SIGKILL") reports signal="SIGKILL".
+        // On Win32, child.kill("SIGKILL") invokes TerminateProcess(handle, 1) which reports signal=null, code=1.
+        killedSignal =
+          signal ?? (process.platform === "win32" && killSent && code !== 0 ? "SIGKILL" : null);
         resolveKill();
       });
     });
@@ -270,7 +286,11 @@ export async function runChaosGauntlet20Missions(): Promise<ChaosGauntletResult>
 
       if (scenario === 3 && i === 13) {
         // Test symlink escape detection too!
-        symlinkSync(outsideDir, join(cowDir, "escape-link"));
+        symlinkSync(
+          outsideDir,
+          join(cowDir, "escape-link"),
+          process.platform === "win32" ? "junction" : "dir",
+        );
       }
 
       let flakyAttempts = 0;
@@ -732,6 +752,6 @@ async function main(): Promise<void> {
   }
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   void main();
 }

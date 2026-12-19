@@ -171,7 +171,7 @@ describe("Phase v8.3 Track 1: Ed25519 Verifiable Mission Envelopes", () => {
       );
 
       const symLink = join(rig.cowDir, "sneaky-link");
-      symlinkSync(rig.outsideDir, symLink);
+      symlinkSync(rig.outsideDir, symLink, process.platform === "win32" ? "junction" : "dir");
       expect(() =>
         assertPathWithinMissionEnvelope(signed, join(symLink, "escaped.txt")),
       ).toThrowError(/outside signed Mission Envelope/);
@@ -481,22 +481,27 @@ describe("Phase v8.3 Track 1: Advisory <800ms WebDreamer/WMA Lookahead, ActionPr
         ],
       });
 
-      // Sibling-prefix symlink: /tmp/.../cow/escape-link -> /tmp/.../cow-secrets/vault.key
-      symlinkSync(siblingSecret, join(rig.cowDir, "escape-link"));
+      // Sibling-prefix symlink: /tmp/.../cow/escape-link -> /tmp/.../cow-secrets (junction on win32)
+      symlinkSync(
+        process.platform === "win32" ? siblingDir : siblingSecret,
+        join(rig.cowDir, "escape-link"),
+        process.platform === "win32" ? "junction" : "file",
+      );
       const recSibling = await engine.reconcileMissionGroundTruth("m-sibling-sym");
       expect(recSibling.ok).toBe(false);
       expect(recSibling.violations.length).toBeGreaterThan(0);
       expect(recSibling.state).toBe("ENVELOPE_VIOLATION_SUSPENDED");
 
-      // Chained symlink inside a second CoW root: link-a -> link-b -> outside/secret.txt
+      // Chained symlink inside a second CoW root: hop-a -> hop-b -> outside
       const cow2 = join(rig.root, "cow2");
       mkdirSync(cow2, { recursive: true });
       const outsideSecret = join(rig.outsideDir, "chained-secret.txt");
       writeFileSync(outsideSecret, "CHAIN_SECRET", "utf8");
       const hopB = join(cow2, "hop-b");
       const hopA = join(cow2, "hop-a");
-      symlinkSync(outsideSecret, hopB);
-      symlinkSync(hopB, hopA);
+      const linkType = process.platform === "win32" ? "junction" : "file";
+      symlinkSync(process.platform === "win32" ? rig.outsideDir : outsideSecret, hopB, linkType);
+      symlinkSync(hopB, hopA, linkType);
 
       await engine.createMission({
         missionId: "m-chained-sym",

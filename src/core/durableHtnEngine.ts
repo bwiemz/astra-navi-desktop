@@ -225,7 +225,7 @@ function resolveSymlinkChainFailClosed(fullPath: string): { readonly resolved: s
     if (!lst.isSymbolicLink()) {
       return { resolved: resolveRealPathWithMissingTail(cursor), loopDetected: false };
     }
-    const rawTarget = readlinkSync(cursor);
+    const rawTarget = readlinkSync(cursor).replace(/^\\\\\?\\/, "");
     cursor = resolve(cursor, "..", rawTarget);
   }
   return { resolved: cursor, loopDetected: true };
