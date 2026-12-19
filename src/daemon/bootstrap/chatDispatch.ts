@@ -1,7 +1,6 @@
 import { TurnTicket, type Brain, type TurnModelOverride } from "../../core/brain.ts";
 import type { ConfigStore } from "../../core/config.ts";
 import type { SafetySubsystemHandle } from "../../core/costAudit.ts";
-import { CausalDryRunner } from "../../core/dryRun.ts";
 import type { LocalEngine } from "../../core/engine.ts";
 import type { EnvironmentFacts } from "../../core/environment.ts";
 import type { FastFollowUps } from "../../core/fastFollowUps.ts";
@@ -12,7 +11,6 @@ import {
   offMachineConsentKey,
   type EffectiveInferenceLocality,
 } from "../../core/openaiBackend.ts";
-import { buildActionPreview } from "../../core/permissions.ts";
 import { isQueueTaskId } from "../../core/queueTaskId.ts";
 import type { SpatialContextBinder } from "../../core/spatialBinding.ts";
 import type { BrainEvent } from "../../shared/ipc.ts";
@@ -27,6 +25,38 @@ import {
 import { isValidProviderKind, VALID_PROVIDER_KINDS } from "../handlers/providerChoices.ts";
 import type { DaemonIpcServer } from "../ipcServer.ts";
 import type { DaemonUiBridge } from "../runtimeTypes.ts";
+
+export const NO_MODEL_GUIDANCE =
+  "No AI model is running or downloaded yet. Open Astra Desktop (60-Second Setup) to download a local model, import one with `astra models import-hf <repoId>` or `astra models bind-local <file.gguf>`, or pass `--model <provider:model>` to use a configured backend.";
+
+const UNREACHABLE_OR_MISSING_MODEL_RE =
+  /^(?:TypeError:\s*)?fetch failed\b|ECONNREFUSED|EADDRNOTAVAIL|ENOTFOUND|EHOSTUNREACH|ETIMEDOUT|UND_ERR_CONNECT_TIMEOUT|UND_ERR_SOCKET|socket hang up|no local model is on this machine|the model file .+ does not exist/i;
+
+export function formatChatModelError(
+  rawMessage: string,
+  opts: {
+    hasConfiguredModel: boolean;
+    provider?: string;
+    baseUrl?: string;
+    modelOverride?: string;
+  },
+): string {
+  const trimmed = rawMessage.trim();
+  if (!UNREACHABLE_OR_MISSING_MODEL_RE.test(trimmed)) {
+    return rawMessage;
+  }
+  if (!opts.hasConfiguredModel) {
+    return NO_MODEL_GUIDANCE;
+  }
+  const target = opts.modelOverride
+    ? ` (${opts.modelOverride})`
+    : opts.baseUrl
+      ? ` (${opts.baseUrl})`
+      : opts.provider
+        ? ` (${opts.provider})`
+        : "";
+  return `Could not reach the configured AI model backend${target} (${trimmed}). Make sure the model server is running, open Astra Desktop to download a local model, or pass \`--model <provider:model>\` to use another configured backend.`;
+}
 
 export interface ChatDispatchContext {
   config: ConfigStore;
@@ -163,63 +193,49 @@ export async function dispatchDaemonChat(
       }
     }
 
-    if (dryRun) {
-      const routeBinding = parsedOverride ?? modelRouter?.getExplicitBinding(taskId);
-      const hasBoundNonLocal = Boolean(routeBinding && routeBinding.provider !== "local-llama");
-      const hasRemoteInference =
-        !routeBinding &&
-        ctx.config.value.inference.provider === "openai-compatible" &&
-        ctx.config.value.inference.baseUrl.trim().length > 0;
-      // A one-off model is not bound yet here, so a local override is checked directly.
-      const hasLocalModel = engine
-        ? await (parsedOverride ? engine.hasLocalModel() : engine.isDownloaded())
-        : false;
-      const hasConfiguredModel = hasBoundNonLocal || hasRemoteInference || hasLocalModel;
+    const routeBinding = parsedOverride ?? modelRouter?.getExplicitBinding(taskId);
+    const hasBoundNonLocal = Boolean(routeBinding && routeBinding.provider !== "local-llama");
+    const hasRemoteInference =
+      !routeBinding &&
+      ctx.config.value.inference.provider === "openai-compatible" &&
+      ctx.config.value.inference.baseUrl.trim().length > 0;
+    // A one-off model is not bound yet here, so a local override is checked directly.
+    const hasLocalModel = engine
+      ? await (parsedOverride ? engine.hasLocalModel() : engine.isDownloaded())
+      : false;
+    const hasConfiguredModel = hasBoundNonLocal || hasRemoteInference || hasLocalModel;
 
-      if (!hasConfiguredModel) {
-        const safetyServices = brain.getSafetyServices();
-        const safetyHandle = ctx.getSafetyHandle();
-        const env = ctx.getEnvironment();
-        const dryRunner =
-          safetyHandle?.dryRunner ??
-          safetyServices.dryRunner ??
-          new CausalDryRunner({
-            home: env?.home,
-            privateDirs: ctx.herPrivateDirs(),
-          });
-        const costAudit = safetyHandle?.costAudit ?? safetyServices.costAudit;
-        const ws = ctx.getWorkspaceDir();
-        const preview = buildActionPreview(
-          "run_command",
-          { command: effectiveText },
-          { sensitive: false, reason: "Dry-run preview" },
-          { workspace: ws, home: env?.home },
-        );
-        let simSummary: string;
-        try {
-          const sim = await dryRunner.dryRunSingleCommand(text, ws, "Dry-run chat preview", {
-            isolatedOnly: true,
-          });
-          simSummary = sim.summary;
-        } catch {
-          simSummary = `Dry-run (non-executing): ${preview.summary}`;
-        }
-        const reply = `[DRY-RUN] ${preview.summary}\n${simSummary}`;
-        costAudit?.record({
-          taskId,
-          kind: "dry_run",
-          seenSummary: preview.summary,
-          disclosedDataKinds: ["prompt"],
-          disclosedTargets: ["causal-dry-runner"],
-          dryRun: true,
-        });
-        onEvent?.("brain:event", { type: "text", delta: reply });
-        onEvent?.("brain:event", { type: "done" });
-        const ipcServer = ctx.getIpcServer();
-        ipcServer?.broadcastEvent("brain:event", { type: "text", delta: reply });
-        ipcServer?.broadcastEvent("brain:event", { type: "done" });
-        return { ok: true, taskId, reply, dryRun: true };
-      }
+    if (dryRun && !hasConfiguredModel) {
+      const safetyServices = brain.getSafetyServices();
+      const safetyHandle = ctx.getSafetyHandle();
+      const costAudit = safetyHandle?.costAudit ?? safetyServices.costAudit;
+      const reply = `[DRY-RUN] No AI model is running or downloaded yet, so Astra cannot answer or preview tool actions. Open Astra Desktop (60-Second Setup) to download a local model, import one with \`astra models import-hf <repoId>\` or \`astra models bind-local <file.gguf>\`, or pass \`--model <provider:model>\` to use a configured backend.`;
+      costAudit?.record({
+        taskId,
+        kind: "dry_run",
+        seenSummary: "Dry-run skipped: no AI model configured",
+        disclosedDataKinds: [],
+        disclosedTargets: [],
+        dryRun: true,
+      });
+      onEvent?.("brain:event", { type: "text", delta: reply });
+      onEvent?.("brain:event", { type: "done" });
+      const ipcServer = ctx.getIpcServer();
+      ipcServer?.broadcastEvent("brain:event", { type: "text", delta: reply });
+      ipcServer?.broadcastEvent("brain:event", { type: "done" });
+      return { ok: true, taskId, reply, dryRun: true };
+    }
+
+    const hasStubbedBrain =
+      Object.prototype.hasOwnProperty.call(brain, "send") ||
+      (engine !== null && Object.prototype.hasOwnProperty.call(engine, "nativeLocalSession"));
+    if (
+      !dryRun &&
+      !hasConfiguredModel &&
+      !hasStubbedBrain &&
+      ctx.uiBridge.supportsPermissionPrompts !== true
+    ) {
+      throw new Error(NO_MODEL_GUIDANCE);
     }
 
     const effectiveLoc = parsedOverride
@@ -310,7 +326,17 @@ export async function dispatchDaemonChat(
       ctx.brainEventListeners.delete(listener);
     }
     if (turnError !== null) {
-      throw new Error(turnError);
+      throw new Error(
+        formatChatModelError(turnError, {
+          hasConfiguredModel,
+          provider: routeBinding?.provider ?? ctx.config.value.inference.provider,
+          baseUrl:
+            !routeBinding && ctx.config.value.inference.provider === "openai-compatible"
+              ? ctx.config.value.inference.baseUrl
+              : undefined,
+          modelOverride: params.modelOverride,
+        }),
+      );
     }
     return {
       ok: true,

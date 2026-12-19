@@ -691,6 +691,7 @@ export interface HardwareRecommendationView {
   contextSize: number;
   leanMemory: boolean;
   reason: string;
+  friendlyReason?: string;
 }
 
 export interface PolicyAuditSummaryView {

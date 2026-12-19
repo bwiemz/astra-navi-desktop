@@ -127,34 +127,42 @@ describe("P1-2: Electron attaches to existing headless AstraDaemon (shared runti
 
       // 5. Shared live conversation stream: CLI sends dry-run chat -> desktop observes live brain:event.
       const cliChatRes = (await cli.call("chat.send", {
-        text: "echo shared-from-cli",
+        text: "What time is it?",
         dryRun: true,
       })) as { ok: boolean; reply: string; dryRun?: boolean };
       expect(cliChatRes.ok).toBe(true);
-      expect(cliChatRes.reply).toContain("shared-from-cli");
+      expect(cliChatRes.dryRun).toBe(true);
+      expect(cliChatRes.reply).toContain("[DRY-RUN]");
+      expect(cliChatRes.reply).toContain("No AI model");
+      expect(cliChatRes.reply).not.toContain("Shell command:");
       await waitFor(() =>
         desktopEvents.find(
           (e) =>
             e.event === "brain:event" &&
             typeof (e.params as { delta?: unknown })?.delta === "string" &&
-            ((e.params as { delta: string }).delta).includes("shared-from-cli"),
+            ((e.params as { delta: string }).delta).includes("[DRY-RUN]"),
         ),
       );
 
       // Reverse direction: Desktop sends dry-run chat -> CLI observes live brain:event on the same runtime.
+      const cliEventsBeforeDesktop = cliEvents.length;
       const desktopChatRes = await desktop.client.sendChat({
-        text: "echo shared-from-desktop",
+        text: "Summarize today's notes",
         dryRun: true,
       });
       expect(desktopChatRes.ok).toBe(true);
-      expect(desktopChatRes.reply).toContain("shared-from-desktop");
+      expect(desktopChatRes.dryRun).toBe(true);
+      expect(desktopChatRes.reply).toContain("[DRY-RUN]");
+      expect(desktopChatRes.reply).not.toContain("Shell command:");
       await waitFor(() =>
-        cliEvents.find(
-          (e) =>
-            e.event === "brain:event" &&
-            typeof (e.params as { delta?: unknown })?.delta === "string" &&
-            ((e.params as { delta: string }).delta).includes("shared-from-desktop"),
-        ),
+        cliEvents
+          .slice(cliEventsBeforeDesktop)
+          .find(
+            (e) =>
+              e.event === "brain:event" &&
+              typeof (e.params as { delta?: unknown })?.delta === "string" &&
+              ((e.params as { delta: string }).delta).includes("[DRY-RUN]"),
+          ),
       );
 
       // 6. Shared approvals on the headless daemon: open an approval card -> both CLI and desktop see it,
