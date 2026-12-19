@@ -23,8 +23,7 @@ import { PROACTIVITY_ADAPTATION_NODES } from "./proactivityPanel.ts";
 import { VRM_XR_CONTINUITY_NODES } from "./vrmXrContinuityPanel.ts";
 import { REALTIME_REFLEX_NODES } from "./realtimeReflexPanel.ts";
 import {
-  HELPER_MODELS_NODES,
-  ONBOARDING_STEPS_234_NODES,
+  LISTENERS_BODY_NODES,
   SELF_REPAIR_NODES,
   VOICE_CORE_NODES,
   WATCH_SWITCHES_NODES,
@@ -65,9 +64,8 @@ export function mountSettingsPanels(doc: Document = document): void {
   mountPanelSlot(doc, "slot-smart-turn", SMART_TURN_NODES);
   mountPanelSlot(doc, "slot-truthfulness-calibration", TRUTHFULNESS_NODES);
   mountPanelSlot(doc, "slot-proactivity-adaptation", PROACTIVITY_ADAPTATION_NODES);
-  mountPanelSlot(doc, "slot-onboarding-steps-234", ONBOARDING_STEPS_234_NODES);
   mountPanelSlot(doc, "slot-voice-core", VOICE_CORE_NODES);
-  mountPanelSlot(doc, "slot-helper-models", HELPER_MODELS_NODES);
+  mountPanelSlot(doc, "slot-listeners-body", LISTENERS_BODY_NODES);
   mountPanelSlot(doc, "slot-self-repair", SELF_REPAIR_NODES);
   mountPanelSlot(doc, "slot-watch-switches", WATCH_SWITCHES_NODES);
   mountPanelSlot(doc, "slot-realtime-reflex", REALTIME_REFLEX_NODES);

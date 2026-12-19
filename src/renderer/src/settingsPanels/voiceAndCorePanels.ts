@@ -1,126 +1,5 @@
 import type { PanelNode } from "./domBuilder.ts";
 
-export const ONBOARDING_STEPS_234_NODES: readonly PanelNode[] = [
-  [
-    "div",
-    { id: "wiz-step-2", class: "wiz-step", hidden: "" },
-    [
-      ["h3", null, ["2. Character & Voice"]],
-      [
-        "p",
-        { class: "note" },
-        [
-          "Ships with the built-in ",
-          ["strong", null, ["Astra Navi"]],
-          " 3D navigator. You can also import your own ",
-          ["code", null, [".vrm"]],
-          " / ",
-          ["code", null, [".pmx"]],
-          " / ",
-          ["code", null, [".pmd"]],
-          " model at any time without waiting for brain weights.",
-        ],
-      ],
-      [
-        "div",
-        { class: "row" },
-        [
-          ["span", { class: "what" }, ["Avatar model"]],
-          ["button", { id: "wiz-import-avatar", type: "button" }, ["Import VRM / PMX Avatar…"]],
-          [
-            "span",
-            { class: "why" },
-            [
-              "Supports VRoid Studio ",
-              ["code", null, [".vrm"]],
-              " 1.0 and MMD ",
-              ["code", null, [".pmx"]],
-              " models.",
-            ],
-          ],
-        ],
-      ],
-      [
-        "label",
-        { class: "row" },
-        [
-          ["span", { class: "what" }, ["Language"]],
-          ["select", { id: "wiz-language" }],
-        ],
-      ],
-      [
-        "div",
-        { class: "row" },
-        [
-          ["span", { class: "what" }, ["Voice preset"]],
-          ["select", { id: "wiz-voice" }],
-          ["button", { id: "wiz-voice-preview", type: "button" }, ["Play sample"]],
-          ["span", { id: "wiz-voice-status", class: "why", role: "status" }],
-        ],
-      ],
-    ],
-  ],
-  [
-    "div",
-    { id: "wiz-step-3", class: "wiz-step", hidden: "" },
-    [
-      ["h3", null, ["3. Wake Word & Local Tools"]],
-      [
-        "label",
-        { class: "row switch" },
-        [
-          ["input", { id: "wiz-always-listening", type: "checkbox" }],
-          ["span", { class: "what" }, ['Hands-free wake word ("Astra")']],
-          [
-            "span",
-            { class: "why" },
-            ["Checked on this computer. Her speech models are downloaded only when you allow them below."],
-          ],
-        ],
-      ],
-      [
-        "p",
-        { class: "note" },
-        [
-          "Helper models: each is downloaded from Hugging Face only after you allow that one. Switching a feature on does not download anything, and you can allow them later in Settings.",
-        ],
-      ],
-      ["div", { id: "wiz-helper-models", class: "wiz-services" }],
-      [
-        "p",
-        { id: "wiz-helper-models-note", class: "why", role: "status", "aria-live": "polite" },
-      ],
-      ["div", { id: "wiz-bootstrap-list", class: "wiz-services" }],
-      ["p", { id: "wiz-bootstrap-note", class: "why", role: "status" }],
-    ],
-  ],
-  [
-    "div",
-    { id: "wiz-step-4", class: "wiz-step", hidden: "" },
-    [
-      ["h3", null, ["4. Safety & Ready Check"]],
-      [
-        "p",
-        { class: "note" },
-        [
-          "Local-first defaults: prompts stay on this computer unless you opt into an external/LAN provider, mutating actions ask first, and experimental options stay off until enabled.",
-        ],
-      ],
-      [
-        "div",
-        { class: "row" },
-        [
-          ["span", { class: "what" }, ["Policy audit"]],
-          ["span", { id: "wiz-audit-badge", class: "audit-badge" }, ["Checking…"]],
-          ["button", { id: "wiz-audit-rerun", type: "button", class: "quiet" }, ["Re-check"]],
-        ],
-      ],
-      ["ul", { id: "wiz-audit-findings", class: "why" }],
-      ["p", { id: "wiz-finish-note", class: "why", role: "status", "aria-live": "polite" }],
-    ],
-  ],
-];
-
 export const VOICE_CORE_NODES: readonly PanelNode[] = [
   [
     "label",
@@ -246,16 +125,114 @@ export const VOICE_CORE_NODES: readonly PanelNode[] = [
   ],
 ];
 
-export const HELPER_MODELS_NODES: readonly PanelNode[] = [
+export const LISTENERS_BODY_NODES: readonly PanelNode[] = [
   [
-    "p",
-    { class: "note" },
+    "div",
+    { id: "listener-token-once", class: "banner", role: "status", hidden: "" },
     [
-      "Small models beside her brain: her voice, her ears, describing the screen, finding notes by meaning. Each is downloaded from Hugging Face only after you allow that one here; switching a feature on does not download anything. A model already on this computer is used without asking, and the size shown is what would be downloaded.",
+      ["p", { id: "listener-token-once-label" }],
+      ["code", { id: "listener-token-once-value" }],
+      ["button", { id: "listener-token-once-dismiss", type: "button", class: "quiet" }, ["Hide"]],
     ],
   ],
-  ["div", { id: "helper-models-list", class: "wiz-services" }],
-  ["p", { id: "helper-models-note", class: "why", role: "status", "aria-live": "polite" }],
+  [
+    "label",
+    { class: "row switch" },
+    [
+      ["input", { id: "listener-localapi-enabled", type: "checkbox" }],
+      ["span", { class: "what" }, ["Local API (strictly read-only, loopback-only)"]],
+      ["span", { id: "listener-localapi-status", class: "why" }, ["Off"]],
+    ],
+  ],
+  [
+    "div",
+    { class: "row" },
+    [
+      ["span", { class: "what" }, ["Local API bind"]],
+      ["input", { id: "listener-localapi-host", type: "text", maxlength: "120", value: "127.0.0.1" }],
+      ["input", { id: "listener-localapi-port", type: "number", min: "0", max: "65535", value: "47822" }],
+      ["button", { id: "listener-localapi-gen", type: "button" }, ["Generate token"]],
+      ["button", { id: "listener-localapi-clear", type: "button", class: "danger" }, ["Clear token"]],
+    ],
+  ],
+  [
+    "label",
+    { class: "row switch" },
+    [
+      ["input", { id: "listener-mcp-enabled", type: "checkbox" }],
+      ["span", { class: "what" }, ["MCP Server (read-only, loopback-only)"]],
+      ["span", { id: "listener-mcp-status", class: "why" }, ["Off"]],
+    ],
+  ],
+  [
+    "div",
+    { class: "row" },
+    [
+      ["span", { class: "what" }, ["MCP bind"]],
+      ["input", { id: "listener-mcp-host", type: "text", maxlength: "120", value: "127.0.0.1" }],
+      ["input", { id: "listener-mcp-port", type: "number", min: "0", max: "65535", value: "47823" }],
+      ["button", { id: "listener-mcp-gen", type: "button" }, ["Generate token"]],
+      ["button", { id: "listener-mcp-clear", type: "button", class: "danger" }, ["Clear token"]],
+    ],
+  ],
+  [
+    "label",
+    { class: "row switch" },
+    [
+      ["input", { id: "listener-a2a-enabled", type: "checkbox" }],
+      ["span", { class: "what" }, ["A2A Agent Transport (HTTPS / mTLS)"]],
+      ["span", { id: "listener-a2a-status", class: "why" }, ["Off"]],
+    ],
+  ],
+  [
+    "label",
+    { class: "row switch" },
+    [
+      ["input", { id: "listener-a2a-lan", type: "checkbox" }],
+      ["span", { class: "what" }, ["Allow private LAN connections for A2A"]],
+      ["span", { class: "why" }, ["Required before binding A2A to a private LAN IP."]],
+    ],
+  ],
+  [
+    "div",
+    { class: "row" },
+    [
+      ["span", { class: "what" }, ["A2A bind"]],
+      ["input", { id: "listener-a2a-host", type: "text", maxlength: "120", value: "127.0.0.1" }],
+      ["input", { id: "listener-a2a-port", type: "number", min: "0", max: "65535", value: "47824" }],
+      ["button", { id: "listener-a2a-gen", type: "button" }, ["Generate token"]],
+      ["button", { id: "listener-a2a-clear", type: "button", class: "danger" }, ["Clear token"]],
+    ],
+  ],
+  [
+    "label",
+    { class: "row switch" },
+    [
+      ["input", { id: "listener-wyoming-enabled", type: "checkbox" }],
+      ["span", { class: "what" }, ["Wyoming Voice Bridge (authenticated TCP)"]],
+      ["span", { id: "listener-wyoming-status", class: "why" }, ["Off"]],
+    ],
+  ],
+  [
+    "label",
+    { class: "row switch" },
+    [
+      ["input", { id: "listener-wyoming-lan", type: "checkbox" }],
+      ["span", { class: "what" }, ["Allow private LAN connections for Wyoming"]],
+      ["span", { class: "why" }, ["Required before binding Wyoming to a private LAN IP."]],
+    ],
+  ],
+  [
+    "div",
+    { class: "row" },
+    [
+      ["span", { class: "what" }, ["Wyoming bind"]],
+      ["input", { id: "listener-wyoming-host", type: "text", maxlength: "120", value: "127.0.0.1" }],
+      ["input", { id: "listener-wyoming-port", type: "number", min: "0", max: "65535", value: "10700" }],
+      ["button", { id: "listener-wyoming-gen", type: "button" }, ["Generate token"]],
+      ["button", { id: "listener-wyoming-clear", type: "button", class: "danger" }, ["Clear token"]],
+    ],
+  ],
 ];
 
 export const SELF_REPAIR_NODES: readonly PanelNode[] = [

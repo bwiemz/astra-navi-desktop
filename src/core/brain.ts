@@ -333,7 +333,6 @@ import {
   isLockedHistory,
   isNewerHistoryEnvelope,
   isProvenanceEnvelope,
-  isQueuedTurn,
   keptForFollowUp,
   MARKS_WAIT_MS,
   MAX_AWAY_WAITING,
@@ -364,9 +363,11 @@ import {
   type FittingToolsState,
 } from "./brain/brainPromptAssembly.ts";
 import {
-  createBeforeModelStepHelper,
   createSkillAndWorkflowToolsHelper,
   dispatchClipboardQuickActionHelper,
+} from "./brain/brainSkillDispatchHelpers.ts";
+import {
+  createBeforeModelStepHelper,
   syncPostTurnStateHelper,
   wrapSelectedTurnToolsHelper,
 } from "./brain/brainToolLoopHelpers.ts";
@@ -404,6 +405,11 @@ export {
   TurnTicket,
 };
 export const withoutUnsavedResults = withoutUnsavedResultsHelper;
+
+/** Whether this is a background job's turn (`queue`, or `queue:<job id>`). */
+function isQueuedTurn(message: Pick<QueuedMessage, "taskId">): boolean {
+  return isQueueTaskId(message.taskId);
+}
 export type {
   BrainDeps,
   BrainLab,

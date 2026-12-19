@@ -10,7 +10,6 @@ import { isContextOverflow } from "../contextFit.ts";
 import { DataRoutingPolicyViolationError } from "../dataRoutingPolicy.ts";
 import { OffMachineRefusedError } from "../modelCallGate.ts";
 import { LOCAL_ONLY_RESULT_TOOLS, TOOLS } from "../permissions.ts";
-import { isQueueTaskId } from "../queueTaskId.ts";
 import { brainNeedsGraphicsCard } from "../selfRepair/signature.ts";
 import { isStreamingToolParamGuardError } from "../sharedToolLoop.ts";
 import type { TracedCall } from "../trace.ts";
@@ -422,11 +421,6 @@ export function wordsForRawChecks(
   options: Pick<SendOptions, "heardRaw" | "audioTaint">,
 ): string {
   return options.audioTaint === true || options.heardRaw === undefined ? text : options.heardRaw;
-}
-
-/** Whether this is a background job's turn (`queue`, or `queue:<job id>`). */
-export function isQueuedTurn(message: Pick<QueuedMessage, "taskId">): boolean {
-  return isQueueTaskId(message.taskId);
 }
 
 /** True for built-in tools eligible for monotonically additive prefix pinning (strictly excludes `mcp:*`, `plugin:*`, `skill:*`, `workflow:*`). */

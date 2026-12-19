@@ -233,7 +233,8 @@ export function redactHomePath(targetPath: string | null): string | null {
   const home = homedir();
   if (!home) return targetPath;
   const normTarget = targetPath.replaceAll("\\", "/");
-  const normHome = home.replaceAll("\\", "/").replace(/\/+$/, "");
+  let normHome = home.replaceAll("\\", "/");
+  while (normHome.endsWith("/")) normHome = normHome.slice(0, -1);
   if (normTarget === normHome) return "~";
   if (normTarget.startsWith(`${normHome}/`)) {
     return `~${normTarget.slice(normHome.length)}`;

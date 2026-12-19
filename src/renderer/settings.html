@@ -163,7 +163,66 @@
           </div>
           <div id="slot-onboarding-v61" class="cc-panel-slot"></div>
         </div>
-        <div id="slot-onboarding-steps-234" class="cc-panel-slot"></div>
+
+        <div id="wiz-step-2" class="wiz-step" hidden>
+          <h3>2. Character &amp; Voice</h3>
+          <p class="note">
+            Ships with the built-in <strong>Astra Navi</strong> 3D navigator. You can also import your
+            own <code>.vrm</code> / <code>.pmx</code> / <code>.pmd</code> model at any time without
+            waiting for brain weights.
+          </p>
+          <div class="row">
+            <span class="what">Avatar model</span>
+            <button id="wiz-import-avatar" type="button">Import VRM / PMX Avatar…</button>
+            <span class="why">Supports VRoid Studio <code>.vrm</code> 1.0 and MMD <code>.pmx</code> models.</span>
+          </div>
+          <label class="row">
+            <span class="what">Language</span>
+            <select id="wiz-language"></select>
+          </label>
+          <div class="row">
+            <span class="what">Voice preset</span>
+            <select id="wiz-voice"></select>
+            <button id="wiz-voice-preview" type="button">Play sample</button>
+            <span id="wiz-voice-status" class="why" role="status"></span>
+          </div>
+        </div>
+
+        <div id="wiz-step-3" class="wiz-step" hidden>
+          <h3>3. Wake Word &amp; Local Tools</h3>
+          <label class="row switch">
+            <input id="wiz-always-listening" type="checkbox" />
+            <span class="what">Hands-free wake word ("Astra")</span>
+            <span class="why"
+              >Checked on this computer. Her speech models are downloaded only when you allow them
+              below.</span
+            >
+          </label>
+          <p class="note">
+            Helper models: each is downloaded from Hugging Face only after you allow that one.
+            Switching a feature on does not download anything, and you can allow them later in
+            Settings.
+          </p>
+          <div id="wiz-helper-models" class="wiz-services"></div>
+          <p id="wiz-helper-models-note" class="why" role="status" aria-live="polite"></p>
+          <div id="wiz-bootstrap-list" class="wiz-services"></div>
+          <p id="wiz-bootstrap-note" class="why" role="status"></p>
+        </div>
+
+        <div id="wiz-step-4" class="wiz-step" hidden>
+          <h3>4. Safety &amp; Ready Check</h3>
+          <p class="note">
+            Local-first defaults: prompts stay on this computer unless you opt into an external/LAN
+            provider, mutating actions ask first, and experimental options stay off until enabled.
+          </p>
+          <div class="row">
+            <span class="what">Policy audit</span>
+            <span id="wiz-audit-badge" class="audit-badge">Checking…</span>
+            <button id="wiz-audit-rerun" type="button" class="quiet">Re-check</button>
+          </div>
+          <ul id="wiz-audit-findings" class="why"></ul>
+          <p id="wiz-finish-note" class="why" role="status" aria-live="polite"></p>
+        </div>
 
         <footer class="wizard-foot">
           <div class="wizard-left-actions">
@@ -402,7 +461,14 @@
 
       <section id="sec-helper-models" class="panel">
         <h2>Helper models</h2>
-        <div id="slot-helper-models" class="cc-panel-slot"></div>
+        <p class="note">
+          Small models beside her brain: her voice, her ears, describing the screen, finding notes
+          by meaning. Each is downloaded from Hugging Face only after you allow that one here;
+          switching a feature on does not download anything. A model already on this computer is
+          used without asking, and the size shown is what would be downloaded.
+        </p>
+        <div id="helper-models-list" class="wiz-services"></div>
+        <p id="helper-models-note" class="why" role="status" aria-live="polite"></p>
       </section>
 
       <section id="sec-self-repair" class="panel">
@@ -563,73 +629,7 @@
           MCP HTTP Server are restricted to loopback (<code>127.0.0.1</code> / <code>::1</code>).
           A2A and Wyoming allow private LAN binding only with explicit LAN opt-in.
         </p>
-        <div id="listener-token-once" class="banner" role="status" hidden>
-          <p id="listener-token-once-label"></p>
-          <code id="listener-token-once-value"></code>
-          <button id="listener-token-once-dismiss" type="button" class="quiet">Hide</button>
-        </div>
-
-        <label class="row switch">
-          <input id="listener-localapi-enabled" type="checkbox" />
-          <span class="what">Local API (strictly read-only, loopback-only)</span>
-          <span id="listener-localapi-status" class="why">Off</span>
-        </label>
-        <div class="row">
-          <span class="what">Local API bind</span>
-          <input id="listener-localapi-host" type="text" maxlength="120" value="127.0.0.1" />
-          <input id="listener-localapi-port" type="number" min="0" max="65535" value="47822" />
-          <button id="listener-localapi-gen" type="button">Generate token</button>
-          <button id="listener-localapi-clear" type="button" class="danger">Clear token</button>
-        </div>
-
-        <label class="row switch">
-          <input id="listener-mcp-enabled" type="checkbox" />
-          <span class="what">MCP Server (read-only, loopback-only)</span>
-          <span id="listener-mcp-status" class="why">Off</span>
-        </label>
-        <div class="row">
-          <span class="what">MCP bind</span>
-          <input id="listener-mcp-host" type="text" maxlength="120" value="127.0.0.1" />
-          <input id="listener-mcp-port" type="number" min="0" max="65535" value="47823" />
-          <button id="listener-mcp-gen" type="button">Generate token</button>
-          <button id="listener-mcp-clear" type="button" class="danger">Clear token</button>
-        </div>
-
-        <label class="row switch">
-          <input id="listener-a2a-enabled" type="checkbox" />
-          <span class="what">A2A Agent Transport (HTTPS / mTLS)</span>
-          <span id="listener-a2a-status" class="why">Off</span>
-        </label>
-        <label class="row switch">
-          <input id="listener-a2a-lan" type="checkbox" />
-          <span class="what">Allow private LAN connections for A2A</span>
-          <span class="why">Required before binding A2A to a private LAN IP.</span>
-        </label>
-        <div class="row">
-          <span class="what">A2A bind</span>
-          <input id="listener-a2a-host" type="text" maxlength="120" value="127.0.0.1" />
-          <input id="listener-a2a-port" type="number" min="0" max="65535" value="47824" />
-          <button id="listener-a2a-gen" type="button">Generate token</button>
-          <button id="listener-a2a-clear" type="button" class="danger">Clear token</button>
-        </div>
-
-        <label class="row switch">
-          <input id="listener-wyoming-enabled" type="checkbox" />
-          <span class="what">Wyoming Voice Bridge (authenticated TCP)</span>
-          <span id="listener-wyoming-status" class="why">Off</span>
-        </label>
-        <label class="row switch">
-          <input id="listener-wyoming-lan" type="checkbox" />
-          <span class="what">Allow private LAN connections for Wyoming</span>
-          <span class="why">Required before binding Wyoming to a private LAN IP.</span>
-        </label>
-        <div class="row">
-          <span class="what">Wyoming bind</span>
-          <input id="listener-wyoming-host" type="text" maxlength="120" value="127.0.0.1" />
-          <input id="listener-wyoming-port" type="number" min="0" max="65535" value="10700" />
-          <button id="listener-wyoming-gen" type="button">Generate token</button>
-          <button id="listener-wyoming-clear" type="button" class="danger">Clear token</button>
-        </div>
+        <div id="slot-listeners-body" class="cc-panel-slot"></div>
       </section>
 
       <section id="sec-machines" class="panel advanced-only">
