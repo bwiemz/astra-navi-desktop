@@ -1,232 +1,259 @@
-# Astra Navi Desktop — Full Capabilities, Platform Matrix & Architecture Reference
+# Astra Navi Desktop — Full Capabilities Guide
 
-This reference preserves the complete platform verification matrix, release capability tables,
-deep-dive architecture notes (Pillars R1–R8), backup/restore scope, and repository directory map
-distilled from [README.md](../README.md). Every user-facing, security, and architectural claim is
-mapped to code and proving tests in [docs/CLAIMS.md](CLAIMS.md).
+This guide breaks down **every capability Astra Navi Desktop includes**, what each feature can do
+in everyday life, and where to turn it on. For step-by-step installation, see
+[Getting Started](GETTING_STARTED.md). For system architecture, benchmarks, cryptography, and
+source builds, see [How It Works](HOW_IT_WORKS.md). Every user-facing, security, and architectural
+claim is mapped to exact code and proving tests in [docs/CLAIMS.md](CLAIMS.md).
 
 ---
 
-## 1. Platform Support & Honest Verification Status
+## 1. Conversational Companion, Voice & 3D Presence
+
+### Live 3D Desktop Stage & Custom Avatars
+- **What it does:** Renders an expressive 3D companion right on your desktop with natural
+  breathing, blinking, lip-sync, eye contact, physics, and 0-VRAM prosody-coupled co-speech
+  choreography (`src/renderer/src/stage.ts`, `src/renderer/src/prosodyChoreography.ts`).
+- **What you can customize:** Keep the bundled **Astra Navi** v3.0.0 chibi navigator or drag and
+  drop your own **VRM 1.0** (VRoid Studio), **MMD** (`.pmx`/`.pmd`), or **2D layered sprite**
+  character, plus `.vrma`/`.vmd` motion clips, rim lighting, outline weight, and framing presets.
+- **How to use it:** Hover over Astra for **Emotes**, **Tune**, **Auto-Frame**, **Avatar-Only**,
+  and **Click-Through Lock**, or open **Settings → Companion** / **Workbench → Avatar Studio**.
+
+### Natural Interruptible Full-Duplex Voice
+- **What it does:** Talk hands-free with local wake word (`"Astra"`), local speech recognition
+  (`Moonshine` for fast English, `Whisper` for multilingual), local neural speech (`Kokoro-82M`
+  ONNX, optional `Qwen3-TTS`, or OS speech), acoustic echo cancellation (AEC3), and `smart-turn-v3`
+  turn-taking.
+- **Smart interruptions:** Talk over Astra mid-sentence to pause or steer her without breaking
+  active work (*"Stop talking and keep going"* silences speech while keeping a job running;
+  *"Cancel the job if it fails"* sets a condition instead of aborting early).
+- **How to use it:** Click the **Microphone** icon on the stage or enable hands-free listening in
+  **Settings → Companion → Her voice and ears**.
+
+### Spatial Presence: Hologram Mode, Window Perching & Live Subtitles
+- **Window Perching *(opt-in)*:** Lets Astra perch on top of your active window's title bar, ride
+  along as you drag or resize windows, hop across monitors, and dodge your mouse cursor
+  (`src/main/windowPerching.ts`).
+- **Hologram Mode *(opt-in)*:** Uses strictly RAM-only local webcam head tracking for subtle 3D
+  off-axis parallax and eye contact (`src/shared/hologramCamera.ts`) — zero frames ever leave RAM.
+- **Live Subtitles & Translation *(opt-in)*:** Captions and translates PC audio (for example,
+  Japanese streams, games, or calls) in a click-through transparent bottom overlay strictly in
+  volatile RAM (`src/main/liveSubtitles.ts`).
+- **Point-and-Talk Spatial Binding:** When you point at something and say *"what's this?"* or
+  *"summarize that"*, Astra attaches pointer context only for deictic references (`src/core/spatialBinding.ts`).
+
+### Game Mode & Tactical Officer
+- **Anti-Cheat Safe Game Mode:** Automatically pauses screen watchers, unloads vision models to
+  free VRAM, holds non-urgent alerts, and locks out all virtual mouse/keyboard automation while a
+  fullscreen game runs (`src/core/gameWatch.ts`, `src/core/antiCheatGuard.ts`).
+- **Tactical Officer *(opt-in, strictly read-only)*:** Reads official local game telemetry feeds
+  with zero memory hooks or DLL injection — supporting Elite Dangerous journals, CS2/Dota 2 Valve
+  GSI, sim-racing UDP (Forza, F1, Assetto Corsa), War Thunder, RimWorld, Minecraft, and Factorio.
+
+---
+
+## 2. Private Memory, Knowledge & Connectors
+
+### Encrypted Local Memory You Own
+- **What it does:** Remembers facts, preferences, routines, and project context across chats inside
+  an AES-256-GCM encrypted SQLite store (`EncryptedStore`, `HerStore`, `MemoryStore`,
+  `ConversationArchive`) with `< 50 ms` hybrid lexical + HippoRAG-2/MemR3 retrieval and
+  cross-script EN/JA/ZH entailment (`CLM-175`, `CLM-176`).
+- **6-Class Structural Provenance:** Tracks where every fact came from (`[OWNER:told]` through
+  `[EXTERNAL:untrusted]`) so external web pages or emails can never silently overwrite your rules.
+- **Bi-Temporal Project Timeline & Graph:** Tracks what is true *now* vs. what *used* to be true
+  across coding projects and build targets without stale history displacing current facts.
+- **How to use it:** Open **Settings → Memory & Files** to search, pin, edit, inspect **"Why?"**
+  provenance, export (`astra.memory.v1` JSON-LD / YAML / Markdown), or forget anything permanently.
+
+### Opt-In Memory Connectors & RAM-Only Screen Timeline
+- **Connectors *(all Off by default)*:** Individually connect local exports from `files`, `email`,
+  `chat`, `browserHistory`, `calendar`, or `transcripts` with per-connector scope prompts. All
+  imported content is quarantined as untrusted + `local-only` and purgeable per item or connector.
+- **Screen Timeline *(opt-in, RAM-only)*:** Samples focused app/window titles every 15 seconds in
+  volatile RAM only, skips password managers/incognito/banking windows, pauses in games, and wipes
+  cleanly on stop.
+- **Idle Dreaming *(opt-in, local-only)*:** Runs only when your PC is idle on AC power and cool
+  (`MemoryDreamer`), organizing notes and queuing contradictions for your review — never merging
+  silently. Optional isolated skill/style compartments (**Dreaming 3.0**) support verified
+  7-surface zero-recovery erasure (`CLM-164`).
+
+### Multi-Person Household Isolation *(opt-in)*
+- **4-Partition Privacy Vault (`HouseholdMemoryVault`):** Separates `owner_vault`, per-member
+  HKDF-isolated `member:<id>` partitions, `household_shared`, and RAM-only `guest` sessions with
+  1-click cryptographic member wipe.
+- **Room Presence & Voice Anti-Spoofing:** CPU `CAM++` speaker matching and optional `pyannote`
+  diarization act strictly as low-trust hints (`voice_hint_only`) — a cloned or recorded voice can
+  never unlock the owner's vault or sensitive tools (`CLM-166`).
+
+---
+
+## 3. Desktop Actions, Coaching & Reliable Automation
+
+### 4-Tier Structured Action Routing
+Astra prefers clean, reliable OS interfaces over blind screen clicking (`src/core/semanticBridge.ts`):
+1. **OS APIs** (media controls, audio routing, window managers on KDE/Hyprland/Sway/X11/Windows/macOS)
+2. **App Connectors / MCP / Browser DOM / Chrome 150+ WebMCP / IDE LSP**
+3. **Accessibility Trees** (AT-SPI2 on Linux via Rust `linux-hands`, UIA on Windows via `.NET 9`
+   `win-hands.exe`, AXUIElement on macOS)
+4. **4K 2-Pass Native-DPI Visual Grounding** (screenshots + OCR only as a last resort)
+
+### Ask-First Preview Cards & One-Click Undo
+- **4-Row `ActionPreview` Card:** Every mutating tool shows exact target, reversibility badge
+  (`CoW/APFS/Btrfs/VSS snapshot ready` vs. `Irreversible`), blast radius, and expandable
+  counterfactual dry-run diff before running (`CLM-163`).
+- **Pre-Change Snapshots (`SnapshotUndoManager`):** Automatically captures Btrfs/Snapper, APFS
+  `cp -c`, Windows VSS/ReFS, or sealed journal snapshots before edits so you can undo cleanly.
+- **"Show Me How" Guided Coach (`GuidedCoach`):** Walks you through unfamiliar apps with
+  non-destructive step-by-step highlights without touching your mouse or keyboard.
+
+### Deterministic Zero-AI Workflows
+- **Learn Once, Replay at Zero AI Cost (`WorkflowRecorder` / `WorkflowRunner`):** Turn repeated
+  tasks into pinned `WorkflowSpec` scripts that replay with `0` LLM calls, per-step preview-key
+  approvals, safe non-backtracking regex checks, and isolated dry-runs (`CLM-191`).
+
+### Durable Multi-Hour Missions & Optional Workbench
+- **Durable HTN Missions (`CLM-200`):** Run multi-step background missions backed by SQLite-WAL
+  checkpoints, Ed25519-signed scope envelopes, anti-meltdown loop breakers, and `< 800 ms`
+  **WebDreamer/WMA lookahead** that warns before irreversible external actions.
+- **Optional Power-User Workbench (`src/renderer/workbench.html`):** Consolidates **Missions**,
+  **Memory Graph**, **Policy Composer**, **Turn X-Ray**, **Audio & AEC**, **Avatar Studio**,
+  **Extensions & Sync**, **Browser Tools (WebMCP)**, **Project Timeline**, **Personal Fleet DAG**,
+  **Tool Catalog & Search**, **Sub-Worker CoW Diff**, **Home Cluster**, and **Credentials &
+  Presence** into one clean secondary window whenever you want deep visibility.
+- **Isolated Virtual Workspaces & Sub-Workers:** Confines background research, build-fix, and
+  UI-verify sub-workers inside Linux `xvfb`/`kwin-xwayland` + `bwrap` sandboxes with CoW diff
+  review (`CLM-178`). On Windows, `windows-constrained` offers explicit opt-in Win32 Job Object
+  isolation (clearly labeled as sharing the logon session), while Windows Agent Workspace remains
+  detection-only.
+
+---
+
+## 4. Multi-Model Brains, Execution Engines & Home Cluster
+
+- **Built-In Local Models & Any-Model Per Task (`ModelRouter`):** Run local GGUF (`node-llama-cpp`
+  or unified loopback `llama-server`), Apple Silicon MLX, loopback Ollama/LM Studio, or opt-in
+  cloud models (Claude, GPT, Gemini) per task while keeping one shared encrypted local memory.
+- **Adaptive Execution Engines (`CLM-198`, `CLM-204`):** Live-wired `executionEngineProfile`
+  supports default speculative autoregressive inference (`speculative-ar-default`), `Lumine 2`
+  streaming VLM mode (`lumine2-streaming`), `RWKV-7` constant-memory recurrent snapshots
+  (`rwkv7-o1-recurrent`), and gated opt-in LAN block-diffusion, plus an optional 0-VRAM CPU/NPU
+  Sentinel sidecar (`CLM-165`).
+- **Home-Cluster Pooling & Instant Failover (`CLM-199`, `CLM-205`):** Pool extra PCs on your home
+  LAN strictly inside pre-transmit DER SHA-256 pinned-mTLS `X25519MLKEM768` channels with real
+  streaming inference and automatic `< 2 s` local fallback if a peer disconnects.
+- **Offline Reduced Mode:** Flip `Offline Mode` on (manually or via opt-in `offline.autoDetect`) to
+  run strictly locally and queue remote MCP reconnects cleanly in `offline-outbox.enc`.
+
+---
+
+## 5. Cross-Device Continuity & Smart Home
+
+### Paired Phone, Watch & XR Companions (`Station`)
+- **Direct Local Encrypted Connection:** Pair Android (`phone-app/`), iPhone PWA (`ios-app/`), Wear
+  OS (`wear-app/`), or Android XR (`xr-app/`) over LAN or Tailscale using QR pairing, 64-hex cert
+  pinning, and **phone-compatible Hybrid Post-Quantum TLS 1.3** (`X25519MLKEM768:X25519:P-256`,
+  automatically negotiating post-quantum security where supported while staying compatible with
+  standard mobile TLS 1.3 stacks — `CLM-202`).
+- **4-Device Continuity Lease Ledger (`CLM-167`):** Routes each notification to exactly one active
+  surface (Desktop → Phone → Watch → Room satellite) with zero duplicate alerts, instant dismissal
+  sync, and `powerMonitor` sleep/wake handoff. High-impact PC-only actions stay locked to your PC.
+- **Remote Commands & Phone Camera Borrow:** Trigger owner-verified desktop commands or borrow your
+  phone's camera for a single RAM-only photo inspection (e.g., reading a document or error screen).
+- **Android XR Spatial/Gyro Gestures (`CLM-203`):** Real hover-dwell gaze, pinch detection, and
+  gyroscope nod/shake confirmation in `XrAmbientGestureDetector.kt` (zero fake desktop buttons).
+
+### Local Smart Home (Matter 1.4) & Multi-Room Voice
+- **Pure-Node Matter 1.4 Controller (`CLM-164`):** Commission and control local Matter lights,
+  switches, thermostats, and sensors over PASE/CASE UDP with sealed fabric persistence
+  (`matter-fabric.enc`) and zero cloud hubs (Matter 1.5.1 WebRTC cameras stay behind an explicit
+  experimental RAM-only flag).
+- **Multi-Room Wyoming Voice Satellites:** Optionally connect authenticated Home Assistant Voice PE
+  satellites over your LAN for room-aware spoken help.
+- **E2E Encrypted LAN Memory Sync (`MemorySyncBridge`):** Sync owned memories directly between your
+  own devices with X25519/Ed25519 pairing and tombstone forget propagation (no relay server).
+
+---
+
+## 6. Trust, Truthfulness, Recovery & Well-Being
+
+- **Honest Pre-Emission Truth Verification (`CLM-186`, `CLM-191`):** Verifies tool-completion
+  claims against structured execution receipts before displaying or speaking replies in both
+  ordinary and strict modes, backed by an optional CPU ONNX span verifier, live logprob
+  split-conformal abstention, and zero-canned-reply anti-sycophancy.
+- **Prompt-Injection & Credential Defenses (`SECURITY.md`):** Dual-LLM `QuarantinedReader`, OWASP
+  MCP10 `ToolSequenceGuard`, VPI visual taint latches, `ApprovalBudgetCircuitBreaker` (`3/turn`,
+  `6/episode`), default-deny hidden home dotfile/credential reads, and fail-closed `DataRoutingPolicy`
+  + `HybridPipeline` PII scrubbing.
+- **Hardware Presence Auth & SD-JWT Concierge (`CLM-195`, `CLM-203`):** Real W3C WebAuthn Level 3
+  and Linux USB FIDO2 (`libfido2`) hardware presence checks protect vault unlocks and sensitive
+  approvals, alongside local IETF RFC 9901 SD-JWT selective-disclosure credentials.
+- **Sovereign Post-Quantum Backups & Redeemable SLIP-0039 Recovery (`CLM-194`, `CLM-202`):**
+  Export hybrid post-quantum `.anlife` v2 archives (`X25519 + ML-KEM-768`) and split your real
+  vault unlock key into two-level **SLIP-0039** mnemonic recovery shards verified to restore the
+  actual encrypted vault with zero cloud escrow.
+- **Healthy Companion Boundaries (`CLM-201`):** Open-core flourishing guards and encrypted local
+  usage-health pacing in **Settings → Well-Being & Boundaries** prevent emotionally manipulative,
+  guilt-tripping, or sycophantic behavior while respecting your autonomy.
+
+---
+
+## 7. Open Ecosystem & Sandboxed Extensions
+
+- **Two-Way MCP (`McpHub` & `McpServer`):** Connect external MCP servers with SHA-256 schema pin
+  lockfiles and 12 KiB caps; optionally expose read-only owned memory over loopback Streamable
+  HTTP/SSE (`Off by default`).
+- **Rule-Governed Inter-Person A2A (`A2aTransport`):** Opt-in HTTPS + mTLS + Ed25519 peer
+  coordination (e.g., `free_busy_only` scheduling) with hard local-only path locks.
+- **Strictly Read-Only Local API (`LocalApiServer`):** Opt-in loopback `/v1/` REST + SSE server
+  ([docs/api/openapi.yaml](api/openapi.yaml), [docs/OPEN_SPEC.md](OPEN_SPEC.md)).
+- **Signed Sandboxed Plugins (Off by Default):**
+  - **Native JS plugins (`plugins/`):** Ed25519-signed, host-brokered network, **Linux-only**
+    inside rootless `bwrap` (failing closed on Windows/macOS).
+  - **WebAssembly plugins (`wasm-plugins-v2/`):** Cross-platform **Linux, Windows, and macOS**
+    under Wasmtime (dual WASI 0.2 / WASI 0.3) with zero ambient authority and Verus-verified pure
+    Rust policy cores (`CLM-164`).
+- **User-Initiated Migration & `SKILL.md` Import:** Import OpenClaw/Hermes notes or `SKILL.md`
+  skills into `<workspace>/.agents/skills` under sealed untrusted quarantine until you review them.
+
+---
+
+## 8. Platform Support & Honest Verification Status
 
 | Platform / Surface | Status | Verification Notes |
 | --- | --- | --- |
-| **Linux x86_64** (Wayland + X11; KDE Plasma, GNOME, Hyprland, Sway) | **Supported & Verified Live** | Primary dev/GPU workstation target; `systemd --user` unit, XDG Desktop Portals, AT-SPI2 / `hands.py` + Rust `linux-hands`, Btrfs/Snapper CoW snapshots, rootless `bwrap` native JS plugin sandboxing + cross-platform Wasmtime WASI 0.3 plugins (**Live M4, Off by default**). Full unit and E2E suites run in CI on Linux. |
-| **Windows 11 64-bit** | **Supported & Verified Live (VM)** | Verified live on clean Windows 11 Pro (`10.0.26300`): Task Scheduler / Service XML, user-SID Named Pipe IPC, pure-Node RFC 5280 TLS certs (no `openssl.exe`), VSS snapshots + ReFS Dev Drive CoW contracts, `.NET 9` NativeAOT `win-hands.exe`, cross-platform WASI 0.3 plugins via `wasmtime.exe`. Native JS plugins remain **Linux-only** (`bwrap`) and fail closed on Windows. |
+| **Linux x86_64** (Wayland + X11; KDE Plasma, GNOME, Hyprland, Sway) | **Supported & Verified Live** | Primary dev/GPU workstation target; `systemd --user`, XDG Desktop Portals, AT-SPI2 / `hands.py` + Rust `linux-hands` + `astra-reflex`, Btrfs/Snapper CoW snapshots, rootless `bwrap` native JS plugins + cross-platform Wasmtime WASI 0.3 plugins (**Live M4, Off by default**). Full unit and E2E suites run in CI on Linux. |
+| **Windows 11 64-bit** | **Supported & Verified Live (VM)** | Verified live on clean Windows 11 Pro (`10.0.26300`): Task Scheduler / Service XML, user-SID Named Pipe IPC, pure-Node RFC 5280 TLS certs, VSS snapshots + ReFS Dev Drive CoW contracts, `.NET 9` NativeAOT `win-hands.exe`, cross-platform WASI 0.3 plugins via `wasmtime.exe`. Native JS plugins remain **Linux-only** (`bwrap`) and fail closed on Windows. |
 | **macOS (`darwin`, Tahoe 26.3)** | **Verified Live (VM); Physical Apple Silicon MLX Pending** | Verified live on macOS Tahoe 26.3 (`Darwin 25.3.0`): `launchd` plist, APFS `cp -c` clone snapshots + undo, `/private/etc` + SIP symlink hardening, `UNIX_PATH_MAX` socket normalization, cross-platform WASI 0.3 plugins via Wasmtime. Native JS plugins remain **Linux-only** (`bwrap`) and fail closed on macOS. Physical Apple Silicon MLX GPU benchmarking awaits Apple Silicon hardware. |
-| **Android Station Companion** (`phone-app/`) | **Compiled & Verified Live (API 30 + API 35)** | `app.astranavi.station` APK compiles via `scripts/build-android.sh` with QR + NSD mDNS discovery, 64-hex HTTPS cert pinning, `BiometricPrompt`-guarded sign-in key, scoped `CAMERA` borrow, `AlertPollerService`, and offline outbox; verified live on Android 11 VM & Android 15 emulator. |
-| **iOS Station PWA & SwiftUI Wrapper** (`ios-app/`) | **PWA Live / SwiftUI Sources Built in CI Only** | Installable HTTPS PWA works on iOS Safari today. Native Swift core (`ios-app/Sources/AstraStationCore/`: cert pin, sign-in session, offline outbox) is built by `verify-ios-core` on macOS CI; requests are replayed against a real Station in `tests/iosOutboxProtocol.test.ts`. Full SwiftUI app (`ios-app/Sources/AstraStation/`) needs macOS + Xcode 15+ and has not run on a physical device. |
-| **Wear OS Watch Station** (`wear-app/`) | **Compiled in CI; Not Run on a Watch** | Wear OS APK builds via `scripts/build-wear.sh` (`javac -Werror`, 16 KB `zipalign`, `apksigner verify`): pinned-TLS Station client, AndroidKeyStore-sealed tokens, Tile / Complication / OLED ambient surfaces, haptics, and phone relay refusing PC-only approvals. Source-checked by `tests/androidCompanionSecurity.test.ts`. |
-| **watchOS Watch Station** (`ios-app/Sources/AstraWatchStation/`) | **Sources Only; Never Compiled for watchOS** | SwiftUI watch face, complication widget, WatchKit haptics, and WatchConnectivity relay. Files are `#if os(watchOS)`-guarded; guards are source-checked by `tests/phoneOutboxRefusals.test.ts`. |
-| **Android XR Glimmer HUD** (`xr-app/`) | **Compiled in CI; Not Run on XR Hardware** | Thin 2D Jetpack Compose Glimmer HUD sharing `station-client-core/` with 5-endpoint continuity arbitration and fail-closed `403 PC_ONLY_ACTION_REJECTED` for PC-only actions. |
-| **Steam Workshop** | **Removed in `1.0.0-beta.1`** | Unwired Steam Workshop folder scanner and signed-catalog reader were deleted. `src/core/workshopPack.ts` remains as the data-only `.anpack` auditor and installer for Avatar Studio and Voice Studio packs (never contacts Steam). |
+| **Android Station Companion** (`phone-app/`) | **Compiled & Verified Live (API 30 + API 35)** | `app.astranavi.station` APK compiles via `scripts/build-android.sh` with QR + NSD mDNS discovery, 64-hex HTTPS cert pinning + hybrid PQC TLS 1.3 compatibility, `BiometricPrompt`-guarded sign-in key, scoped `CAMERA` borrow, `AlertPollerService`, and offline outbox; verified live on Android 11 VM & Android 15 emulator. |
+| **iOS Station PWA & SwiftUI Wrapper** (`ios-app/`) | **PWA Live / SwiftUI Sources Built in CI Only** | Installable HTTPS PWA works on iOS Safari today. Native Swift core (`ios-app/Sources/AstraStationCore/`: cert pin, sign-in session, offline outbox) is built by `verify-ios-core` on macOS CI; requests are replayed against a real Station in `tests/iosOutboxProtocol.test.ts`. Full SwiftUI app needs macOS + Xcode 15+ and has not run on a physical device. |
+| **Wear OS Watch Station** (`wear-app/`) | **Compiled in CI; Not Run on a Watch** | Wear OS APK builds via `scripts/build-wear.sh` (`javac -Werror`, 16 KB `zipalign`, `apksigner verify`): pinned-TLS Station client, AndroidKeyStore-sealed tokens, Tile / Complication / OLED ambient surfaces, haptics, and phone relay refusing PC-only approvals. |
+| **watchOS Watch Station** (`ios-app/Sources/AstraWatchStation/`) | **Sources Only; Never Compiled for watchOS** | SwiftUI watch face, complication widget, WatchKit haptics, and WatchConnectivity relay (`#if os(watchOS)`-guarded; source-checked in `tests/phoneOutboxRefusals.test.ts`). |
+| **Android XR Glimmer HUD** (`xr-app/`) | **Compiled in CI; Not Run on XR Hardware** | Thin 2D Jetpack Compose Glimmer HUD sharing `station-client-core/` with real `XrAmbientGestureDetector.kt` hover-dwell/pinch/gyroscope gestures, 5-endpoint continuity arbitration, and fail-closed `403 PC_ONLY_ACTION_REJECTED`. |
+| **Steam Workshop** | **Removed in `1.0.0-beta.1`** | Unwired Steam Workshop scanner was deleted. `src/core/workshopPack.ts` remains as the data-only `.anpack` auditor and installer for Avatar Studio and Voice Studio packs (never contacts Steam). |
 
 ---
 
-## 2. Highlights Across `1.0.0-beta.1` – `1.0.0-beta.5`
+## 9. Profile Backup & Restore Scope (`.anprof` & `.anlife` v2)
 
-All items below are mapped to implementation paths, proving tests, and explicit `Proven live:` /
-`Not proven:` boundaries in [docs/CLAIMS.md](CLAIMS.md) and [CHANGELOG.md](../CHANGELOG.md).
-
-- **Unified 14-Step Tool Loop & Adaptive TTC (`src/core/sharedToolLoop.ts`, `CLM-97`, `CLM-173`):**
-  Single tool loop across `LocalEngine`, `llama-server`, and cloud adapters (`DEFAULT_MAX_TOOL_STEPS = 14`),
-  mandatory tool-free wrap-up, bounded 1-shot empty-reply recovery, `< 5 ms` Adaptive Test-Time
-  Compute (`no_think` / `short_think` / `deep_verify`), immutable `messages[0]` KV prefixes with
-  `--ctx-checkpoints`, capability-probed `--spec-type` speculative decoding, and `smart-turn-v3`
-  ONNX audio endpointing (`CLM-174`).
-- **6-Class Structural Provenance & Encrypted HippoRAG-2/MemR3 (`CLM-175`–`CLM-176`):**
-  Non-model-authored provenance badges (`[OWNER:told]` through `[EXTERNAL:untrusted]`), EN/JA/ZH
-  cross-script ONNX entailment, `< 50 ms` encrypted SQLite HippoRAG-2/MemR3 retrieval, WASI-0.3
-  Memp procedural skill compilation, and opt-in privacy-gated Visual Episodic Memory v2 with signed
-  7-surface erasure receipts.
-- **4K 2-Pass Native-DPI Grounding, Rust AT-SPI2/EIS & `bwrap`/CoW Sub-Workers (`CLM-177`–`CLM-178`):**
-  Coarse-to-fine 4K HiDPI visual grounding, native Rust Linux AT-SPI2 + Wayland EIS + `/dev/uinput`
-  hands, closed-loop `ActionTransaction` with CoW rollback, Z3-proved 11-dimension monotonic
-  sub-worker confinement (`research`, `build_fix`, `ui_verify`), and WASI-0.3 `CodeAct` with IFC
-  taint tracking.
-- **Game-Mode Zero-Cost Delta-Vision, CPU ONNX Span Verifier & Anti-Sycophancy (`CLM-179`–`CLM-180`, `CLM-186`, `CLM-191`):**
-  Change-gated `libmtmd` Delta-Vision with hard Game-Mode 0-FPS freeze and active VLM unload,
-  structural Visual Prompt-Injection quarantine, local CPU ONNX `nli-deberta-v3-xsmall-ONNX`
-  verifier, pre-emission streaming truth gate in ordinary & strict modes, zero-canned-reply
-  anti-sycophancy, and live logprob split-conformal abstention (`BENCHMARKS.md §48`).
-- **Contextual Proactivity Bandit, 0-VRAM VRM Choreography & `60–120 Hz` Rust Reflex (`CLM-181`–`CLM-184`):**
-  Zero-PII `interruption-log.enc` Schema v2 with anytime-valid Waudby-Smith–Ramdas DR-OPE gating
-  and hard anti-manipulation reward invariants, 0-VRAM prosody-coupled VRM 1.0 co-speech
-  choreography, shared `station-client-core/`, and native Rust `hands/astra-reflex/` over lock-free
-  `ANHF v2` SHM with `ExplicitUserIntentLease` and zero-touch anti-cheat lockout.
-- **iPhone ANCS Notifications, Multimodal Audio & Tunneled `llama-rpc` (`CLM-89`–`CLM-96`):**
-  Persistent BlueZ D-Bus ANCS client (`src/core/ancs.ts`, RAM-only, off by default), taint-marked
-  multimodal audio transport (`src/core/omniAudioInput.ts`, loopback `llama-server` only), and
-  loopback-tunneled mTLS/SSH `--rpc` support (`src/core/llamaRpcTunnel.ts`, refusing CVE-2026-137567
-  `llama.cpp < b12658`).
-- **Formal Verification & Dead-Module Gates (`CLM-164`, `tests/noUnreferencedModules.test.ts`):**
-  Offline `Z3`, `Quint`, and `Verus` formal verification (`npm run verify:formal`), `0`-SCC
-  module graph check, and CI dead-module gate ensuring every `src/` module is reachable from a
-  production entrypoint.
-
----
-
-## 3. Core Architecture & Capabilities (Pillars R1–R8)
-
-### R1. One Runtime on Every Device
-- **Headless `AstraDaemon` & OS Service Units (`src/daemon/`):** Runs identically across Linux
-  (`systemd --user`), macOS (`launchd`), Windows (Task Scheduler / Service XML), and mobile
-  companion bridges (`MobileRuntimeAdapter`).
-- **Any Model Per Task Without Losing Memory (`src/core/modelRouter.ts`, `src/core/providers/`):**
-  Bind local GGUF (`node-llama-cpp` / loopback `llama-server`), Apple Silicon MLX, opt-in
-  OpenAI-compatible servers, Anthropic Claude, OpenAI GPT, or Google Gemini per task while sharing
-  the same encrypted local memory. Cloud providers default **Off** with explicit per-model consent
-  (`--consent-remote` / `cloudConsent` per turn or session approval). Single-turn `--model`
-  overrides never sticky-bind a task. Sessions that read local-only data stay on this machine;
-  excluded requests run locally if a model is on disk or fail closed without auto-downloading.
-  Redirects are restricted to the same scheme, host, and port.
-- **Hybrid GPU/Cloud Routing & Offline Reduced Mode (`src/core/dataRoutingPolicy.ts`,
-  `src/core/hybridPipeline.ts`, `src/core/offlineCoordinator.ts`):** **Live (M1 + M5):** Local GPU
-  handles screen reading, Vault/Recall indexing, and quick sorting while `HybridPipeline` scrubs
-  PII/secrets (Luhn cards, SSNs, checksummed IBANs, password/PIN statements) before optional cloud
-  reasoning, never sends saved memories, displays the off-machine badge, and logs every call in
-  `CostAuditLog`. Canonical path locks (`~/finance/**`, `.ssh`, `.gnupg`, `.env*`, hidden home
-  dotfiles/dotdirs, password managers, incognito windows, banking sites) fail closed against cloud
-  dispatch. Manual (`astra offline on`) and default-off `offline.autoDetect` degrade cleanly to
-  local models and lexical recall, queuing remote HTTP MCP reconnects in `offline-outbox.enc`.
-
-### R2. Memory You Own
-- **AES-256-GCM Encrypted At-Rest Storage — Live (M2) (`src/core/encryptedStore.ts`,
-  `src/core/keyRecovery.ts`):** `EncryptedStore` (`AES-256-GCM`) seals `HerStore`, `MemoryStore`,
-  `ConversationArchive`, `ActionLog`, `config.enc`, journal, traces, `CostAuditLog`, reminders,
-  agenda, missions, routines, outbox, compiled skills, exclusions, workflows, Station pairings,
-  fleet SSH keys, and A2A replay nonces using a random data key protected by Electron `safeStorage`
-  / OS keyring or `ASTRA_NAVI_PASSPHRASE` (`ASTRA_NAVI_NO_OS_KEYRING=1` forces passphrase-only).
-  Zero sibling `.memory.key` files; fails closed on locked/missing keyrings; keyed HMAC chains on
-  `ActionLog` and `CostAuditLog`; verified pre-migration backups + SQLite `VACUUM`. Recovery uses
-  one-time `ANRK1-...` recovery keys (`astra recovery-key new|use`, never stored readable) plus
-  confirmed quarantine / Start Fresh.
-- **Unified Exclusions, Opt-In Connectors & RAM-Only Screen Timeline (`src/core/exclusionPolicy.ts`,
-  `src/core/memoryConnectors/`):** **Live (M1 + M5):** Unified password-manager, incognito,
-  banking, and per-app/URL/folder rules across screen watch, notices, memory, recall, routing,
-  outbound listeners, and connectors. `MemoryConnectorManager` (`files`, `email`, `chat`,
-  `browserHistory`, `calendar`, `transcripts`) starts off per connector, enforces per-connector
-  scope prompts (no bulk enable), marks notes untrusted/`imported`/`local-only` (tainting turns on
-  retrieval, never overwriting owner notes), and supports per-connector/per-item purge.
-  `ScreenTimelineConnector` samples focused app/title every 15 s in RAM only, pauses in games,
-  skips private/excluded windows, and wipes on stop.
-- **Provenance, Contextual Episodes, Open Export, E2E Sync & Idle Dreaming (`src/core/episodic.ts`,
-  `src/core/memoryExport.ts`, `src/core/sync/memorySyncBridge.ts`, `src/core/memoryDreamer.ts`):**
-  **Live (M1 + M5):** Inspect/pin/edit/delete memories with *"Why?"* provenance, export/import
-  (`astra.memory.v1` JSON-LD, YAML, Markdown — scrubbing secrets and excluding untrusted/tainted/
-  `local-only` items), pair devices for opt-in E2E LAN sync (`astra sync pair-code|pair`, X25519 +
-  Ed25519 fingerprint confirmation, tombstone forget propagation, sealed `sync-identity.enc`), and
-  run default-off local-only idle `MemoryDreamer` (yields on Game Mode, VRAM pressure, GPU > 72°C,
-  and battery; queues conflicts for owner review; keeps set-aside notes restorable for 30 days).
-
-### R3. Seeing and Acting Without Fighting for the Mouse
-- **4-Tier Priority Routing (`src/core/semanticBridge.ts`):** Always chooses the most structured
-  route first: **1. OS APIs** (MPRIS, PipeWire, KWin/X11/Hyprland/Sway/Win32/JXA) → **2. App
-  Connectors / MCP / Browser DOM / LSP** → **3. Accessibility Tree** (AT-SPI2, UIA, AXUIElement) →
-  **4. Screenshots** last (`LlamaVisionSidecar` + Set-of-Mark OCR).
-- **Isolated Virtual Workspace (`src/core/isolatedWorkspace.ts`,
-  `src/core/workspaceBackendSelect.ts`, `src/core/windowsAgentPlatform/agentWorkspace.ts`):**
-  **Live (M4 + Cross-OS):** Starts on Linux `xvfb` or nested `kwin-xwayland` inside `bwrap`; fails
-  closed on Windows/macOS unless explicitly opting into `windows-constrained` (Win32 Job Object
-  `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, clearly labeled as sharing the logon session). Windows
-  Agent Workspace (`windows-agent-workspace`) is strictly detection-only (`executionSupported: false`).
-- **Workbench & Concurrent Background Agents (`src/core/agentQueue.ts`,
-  `src/renderer/workbench.html`):** **Live (M4 + M5):** Unified Workbench (`Missions`, `Memory
-  Graph`, `Policy Composer`, `Turn X-Ray`, `Audio & AEC`, `Avatar Studio`, `Extensions & Sync`,
-  plus v6/v7 tool, grounding, vision, project graph, and fleet tabs) backed by `AgentQueueManager`
-  with pause, cancel, takeover, and 30-minute default job timeout.
-
-### R4. Learn Once, Then Run as a Script
-- **Deterministic Workflow Recording, Replay & Hardening (`src/core/workflowRecorder.ts`,
-  `src/core/workflowRunner.ts`, `src/core/safeRegex.ts`, `src/core/dryRun.ts`):** **Live (M1 +
-  M4):** Records `WorkflowSpec` scripts, replays with zero AI calls (`llmCalls === 0`), diffs
-  `revisions[]`, signs/verifies `.astraworkflow.json` bundles, enforces per-step preview-key
-  approval before `preCheck` probes, guards `isSensitivePath`/`isPrivatePath`/`handsOff`, rejects
-  ReDoS and octal/backref/control-escape backtracking patterns via `compileSafeRegex`, quarantines
-  imported bundles as `proposed` + `untrusted`, and defaults `dryRunShellPipeline` to
-  `isolatedOnly: true` (fail-closed without `bwrap`).
-
-### R5. Your Devices Act as One Computer
-- **Cross-Device Station, Hand-Off, Remote Commands & Phone Camera Borrow (`src/core/station.ts`,
-  `src/core/continuity.ts`, `src/core/crossDevice.ts`, `src/core/phoneTools.ts`, `phone-app/`,
-  `ios-app/`):** Paired devices reach Station over TLS on LAN/Tailscale (Android pins cert
-  SHA-256), authorize mission approvals with the paired device token + signed-in Station session
-  (credential-touching steps remain PC-only), claim desktop continuity hand-offs, invoke typed
-  owner-only desktop commands (`POST /api/command`, 2-step confirmation for destructive actions),
-  and answer single-use RAM-only `borrow_phone_camera` requests with visual + outside-text taint.
-
-### R6. Trust and Safety
-- **Task-Scoped, Time-Limited Permissions (`src/core/capabilityGrants.ts`,
-  `src/core/permissions.ts`):** Scope grants by task, path globs, tool allowlist, invocation cap,
-  and TTL. Hidden home dotfiles/dotdirs and canonical credential paths default to `{ decision:
-  "ask", sensitive: true }` across file, shell, search, plugin, and remote tools (`CLM-191`).
-- **Dual-LLM Prompt-Injection Isolation (`src/core/quarantinedReader.ts`, `src/core/riskRules.ts`):**
-  Isolates untrusted web/email/OCR/MCP text in `tools: []` schema calls alongside OWASP MCP10
-  `ToolSequenceGuard` and VPI-Bench visual taint latches (see [SECURITY.md](../SECURITY.md)).
-- **Pre-Change Snapshots, Undo, Previews & Cost Audit (`src/core/snapshotUndo.ts`,
-  `src/core/costAudit.ts`, `src/core/dryRun.ts`):** Btrfs/Snapper, APFS `cp -c`, Windows VSS/ReFS,
-  or atomic journal snapshots before mutations; counterfactual 4-row `ActionPreview` cards;
-  HMAC-chained `CostAuditLog`; and `--dry-run` preview mode (simulates model tool calls without
-  executing mutations, and reports honestly when no model is configured).
-
-### R7. Interaction, Presence & Accessibility
-- **Point-and-Talk, Interruptible Voice & Focus-Aware Proactivity (`src/core/spatialBinding.ts`,
-  `src/core/voice/`, `src/core/attention.ts`, `src/core/guidedCoach.ts`):** Pointer context is
-  attached only to deictic spoken references (*"this"*, *"that"*, *"here"* in EN/JA/ZH). Supports
-  NLMS AEC3 barge-in, talking-over-as-edit holds, digest batching during fullscreen/games/meetings,
-  and non-destructive **"Show Me How"** ARIA live-region overlays.
-- **3D Spatial Stage, Hologram Mode, Window Perching, Live Subtitles & Tactical Officer
-  (`src/renderer/src/stage.ts`, `src/shared/hologramCamera.ts`, `src/main/windowPerching.ts`,
-  `src/main/liveSubtitles.ts`, `src/core/gameWatch.ts`, `src/core/antiCheatGuard.ts`):** Multi-monitor
-  docking, VRM 1.0 + MMD v3.0.0 + 2D sprite rigs with WGSL/GLSL anime rim shaders, opt-in RAM-only
-  Kooima Hologram Mode, KWin/X11/Win/macOS Window Perching, local RAM-only Whisper Live Subtitles
-  & Translation, automatic GPU VRAM yield during games, read-only Tactical Officer telemetry
-  (Elite Dangerous, CS2/Dota 2 GSI, Forza/F1/AC UDP, War Thunder, RimWorld, Minecraft, Factorio),
-  and hard virtual-HID lockout in Anti-Cheat Safe Game Mode.
-
-### R8. Open Ecosystem
-- **Inbound & Outbound MCP (`src/core/mcpClient.ts`, `src/core/mcpServer.ts`) & Windows Agent
-  Platform (`src/core/windowsAgentPlatform/`):** **Live (M1 + M3):** Consume external MCP servers
-  (`mcp:<server>.<tool>`) through MCP03 pins, 12 KiB schema caps, and MCP10 `ToolSequenceGuard`;
-  optionally expose read-only owned memory over loopback Streamable HTTP/SSE `McpServer` (Off by
-  default, `>= 32`-char sealed tokens, Host/Origin/scope/rate checks); and opt into Windows 11 ODR
-  manifest registration and built-in Windows Agent Connectors.
-- **Rule-Governed Inter-Person A2A (`src/core/a2aPolicyEngine.ts`, `src/core/a2aTransport.ts`) &
-  Wyoming (`plugins/home-assistant-mqtt/wyoming.ts`):** **Live (M3, Off by default):** HTTPS-only
-  pinned-mTLS + per-peer bearer + Ed25519 + replay-nonce `A2aTransport` with declarative disclosure
-  rules, and pre-authenticated `WyomingBridgeServer` (`lanOptIn`, rate/connection caps, hands-off
-  enforcement) using local Kokoro TTS (English) and Whisper STT only when explicitly allowed.
-- **Strictly Read-Only Local API (`src/core/localApiServer.ts`), Linux-Only `bwrap` Signed Plugins
-  (`src/core/pluginSandbox.ts`, `plugins/`) & User-Initiated Migration/`SKILL.md`
-  (`src/core/migrationImport.ts`, `src/core/skillMdLoader.ts`):** **Live (M3–M5):** Loopback-only,
-  strictly read-only `/v1/` REST + SSE `LocalApiServer` ([docs/api/openapi.yaml](api/openapi.yaml),
-  [docs/OPEN_SPEC.md](OPEN_SPEC.md)); Ed25519-signed bundled plugins (`defaultEnabled: false`,
-  per-plugin approval, host connection broker, **Linux-only** rootless `bwrap` for native JS
-  plugins, cross-OS WASI 0.3 via Wasmtime); and user-initiated-only OpenClaw/Hermes migration with
-  sealed untrusted skill quarantine (`astra skills own <folder> --yes` in a terminal only; imported
-  `SOUL.md` held for review, never auto-applied).
-
----
-
-## 4. Profile Backup & Restore Scope (`.anprof`)
-
-Companion profiles export and atomically restore via mandatory passphrase-encrypted (AES-256-GCM)
-and SHA-256 verified gzipped `*.anprof` bundles (`src/core/profileBackup.ts`,
-`src/core/keyRecovery.ts`):
+Companion profiles export and atomically restore via mandatory passphrase-encrypted AES-256-GCM
+`.anprof` bundles (`src/core/profileBackup.ts`) or hybrid post-quantum `X25519 + ML-KEM-768`
+`.anlife` v2 archives (`src/core/anlifeBundle.ts`):
 
 - **Included (sealed):** Settings (`config.enc`), `her.db`, memories, past and in-progress
   conversations, journal, compiled skills, agenda, reminders, missions, routines, standing orders,
   exclusions, offline outbox, MCP tool pins, issued listener client tokens, and A2A identity/peers.
 - **Excluded (machine-local):** Recorded workflows (`workflow-*.enc`), mission step outputs
-  (`mission-artifact.*.enc`), undo snapshots, Station/fleet keys, downloaded model weights, and
-  sync identity.
+  (`mission-artifact.*.enc`), undo snapshots, Station/fleet keys, downloaded model weights,
+  household member vaults, and sync identity.
 - **Atomic restore:** Stops Astra first, archives the replaced profile sealed in
   `pre-restore-backups/`, and preserves machine-local keys/pairings on the same PC (re-pair devices
   only when restoring onto another computer).
 
 ---
 
-## 5. Cross-Platform Helper Setup & Testing Guarantees
+## 10. Optional Local Helper Setup & Testing Guarantees
 
 ```sh
 npm run setup -- --status       # JSON check of voice, onnx-voice, hands, ocr, launcher, bridge
@@ -248,18 +275,18 @@ npm run install-launcher        # Register desktop app launcher shortcut
 
 ---
 
-## 6. Repository Directory Map
+## 11. Repository Directory Map
 
 | Path | Contents |
 | --- | --- |
 | `src/daemon/` | Headless `AstraDaemon` (`runtime.ts`), authenticated local IPC (`ipcServer.ts`), OS units (`serviceUnits.ts`), modular bootstrap & RPC handlers |
 | `src/cli/` | First-class terminal CLI (`astra`: `index.ts`, `customModels.ts`, `doctor.ts`) attaching to `AstraDaemon` or running standalone |
-| `src/core/` | Core runtime: permissions, capability grants, `QuarantinedReader`, `SnapshotUndoManager`, `CostAuditLog`, `CausalDryRunner`, `ModelRouter`, `DataRoutingPolicy`, `HybridPipeline`, `OfflineCoordinator`, `ExclusionPolicy`, `EncryptedStore`, `EpisodicGraph`, `MemoryDreamer`, `SemanticResolver`, `IsolatedWorkspaceManager`, `AgentQueueManager`, `WorkflowRunner`, `safeRegex.ts`, `CrossDeviceDispatcher`, `SpatialBinding`, `GuidedCoach`, `mcpClient.ts`, opt-in listeners (`mcpServer.ts`, `a2aTransport.ts`, `localApiServer.ts`), `PluginSandbox` (Linux-only `bwrap`), pure-Node TLS, SSH fleet |
+| `src/core/` | Core runtime: permissions, capability grants, `QuarantinedReader`, `SnapshotUndoManager`, `CostAuditLog`, `CausalDryRunner`, `ModelRouter`, `DataRoutingPolicy`, `HybridPipeline`, `OfflineCoordinator`, `ExclusionPolicy`, `EncryptedStore`, `EpisodicGraph`, `MemoryDreamer`, `SemanticResolver`, `IsolatedWorkspaceManager`, `AgentQueueManager`, `WorkflowRunner`, `safeRegex.ts`, `CrossDeviceDispatcher`, `SpatialBinding`, `GuidedCoach`, `mcpClient.ts`, opt-in listeners (`mcpServer.ts`, `a2aTransport.ts`, `localApiServer.ts`), `PluginSandbox` (Linux-only `bwrap`), `WasmPluginHost`, pure-Node TLS, Matter 1.4, Durable HTN, Flourishing Guard, Sovereign Recovery, SSH fleet |
 | `src/core/providers/` | Multi-provider adapters (`localLlama.ts`, `mlx.ts`, `anthropic.ts`, `openai.ts`, `gemini.ts`, `catalog.ts`) |
 | `src/core/memoryConnectors/` | Opt-in local connectors (`files`, `email`, `chat`, `browserHistory`, `calendar`, `transcripts`, RAM-only `screenTimeline`) |
 | `src/core/sync/` | Opt-in E2E encrypted LAN memory sync (`memorySyncBridge.ts`, `syncPairing.ts`) |
 | `src/core/platform/` | `PlatformAdapter` OS backends (`linux.ts`, `xdgPortal.ts`, `windows.ts`, `winSandbox.ts`, `macos.ts`, `safety.ts`) |
-| `src/core/voice/` | Zero-Python `OnnxVoice` (`Kokoro-82M`), optional `FullVoice` (`Qwen3-TTS`), Moonshine/Whisper STT, smart-turn VAD, NLMS AEC, barge-in |
+| `src/core/voice/` | Zero-Python `OnnxVoice` (`Kokoro-82M`), optional `FullVoice` (`Qwen3-TTS`), Moonshine/Whisper STT, smart-turn VAD, NLMS AEC, barge-in, duplex talker |
 | `src/main/` & `src/preload/` | Thin Electron shell, encrypted `astranavi://` model loader, tray, IPC bridges, multi-monitor docking, Workbench host |
 | `src/renderer/` | BabylonJS VRM 1.0 + MMD + 2D Sprite stage (WGSL/GLSL), Settings & 60s Wizard, Workbench |
 | `src/shared/` | Cross-process IPC types, VRM 1.0 parser/spring-bones, 2D sprite schema, avatar motion, spatial stage math |
@@ -267,8 +294,9 @@ npm run install-launcher        # Register desktop app launcher shortcut
 | `plugins/` | Opt-in bundled plugin packs (`coding-companion`, `creative-pipeline`, `home-assistant-mqtt`, `homelab-ops`, `lan-game-copilot`, `local-vault-rag`, `obs-cohost`; `defaultEnabled: false`, Ed25519-signed, Linux-only `bwrap`) |
 | `wasm-plugins-v2/` & `wit/` | Cross-platform WASI 0.3 Rust plugin cores (Verus-verified) & WIT interfaces |
 | `hands/` | Native Rust `linux-hands-native/`, `astra-reflex/`, Linux `hands.py`, and `.NET 9` NativeAOT `win-hands-native/` |
-| `browser-bridge/` & `ide-bridge/` | Read-only WebExtension + native host (`app.astranavi.dom_bridge`) and IDE integration |
+| `browser-bridge/` & `ide-bridge/` | Read-only WebExtension + Chrome 150+ WebMCP bridge (`app.astranavi.dom_bridge`) and IDE integration |
 | `station-client-core/`, `phone-app/`, `ios-app/`, `wear-app/`, `xr-app/` | Shared Station client core + Android, iOS, Wear OS, watchOS, and Android XR companion clients |
-| `docs/` | `CLAIMS.md`, `CAPABILITIES.md`, `ARCHITECTURE_UPGRADE_PLAN.md`, `OPEN_SPEC.md`, `api/openapi.yaml`, `RELEASING.md` |
+| `docs/` | `GETTING_STARTED.md`, `CAPABILITIES.md`, `HOW_IT_WORKS.md`, `CLAIMS.md`, `ARCHITECTURE_UPGRADE_PLAN.md`, `OPEN_SPEC.md`, `WASM_PLUGIN_SDK.md`, `api/openapi.yaml`, `RELEASING.md` |
+| `formal/` | Offline Quint state-machine specs & Verus/Z3 formal verification attestations |
 | `train/` & `evals/` | Local LoRA SFT/embedder trainer (`train/lora.py`), 248-case eval suite, deterministic fuzz gate, `BENCHMARKS.md` |
 | `tests/` | Vitest unit suites + `tests/e2e/` 5-tier opaque-box & adversarial security suites + dead-module CI check |

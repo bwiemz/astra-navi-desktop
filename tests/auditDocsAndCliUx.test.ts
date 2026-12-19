@@ -120,6 +120,20 @@ describe("Pre-v8 Audit Track 4: Docs, Setup Wizard Clarity & CLI First-Run UX (C
     expect(readme).toMatch(/<!-- counts:plugins -->[\d,]+<!-- \/counts -->/);
   });
 
+  it("6. verifies README.md links to Getting Started, How It Works, and live demo media assets", () => {
+    const readme = readFileSync(join(ROOT, "README.md"), "utf8");
+    for (const rel of [
+      "docs/GETTING_STARTED.md",
+      "docs/CAPABILITIES.md",
+      "docs/HOW_IT_WORKS.md",
+      "docs/media/astra-navi-demo.mp4",
+      "docs/media/astra-navi-demo.gif",
+    ]) {
+      expect(existsSync(join(ROOT, rel)), `Expected ${rel} on disk`).toBe(true);
+      expect(readme, `Expected README.md to link ${rel}`).toContain(rel);
+    }
+  });
+
   it("2. keeps hardwareTuner friendlyReason, wizard copy, and astra models recommend free of quant/KV/architecture jargon across 8GB/16GB/24GB/32GB/CPU profiles", async () => {
     const profiles: Array<{ label: string; profile: HardwareProfile }> = [
       {
