@@ -754,6 +754,10 @@ mod tests {
     };
     use std::thread;
 
+    fn canonical_temp_dir() -> PathBuf {
+        std::fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir())
+    }
+
     #[test]
     fn control_plane_is_exact_64_bytes_aligned() {
         assert_eq!(size_of::<ShmemControlPlane>(), 64);
@@ -773,7 +777,7 @@ mod tests {
 
     #[test]
     fn file_backed_mmap_ring_enforces_epoch_safety_and_roi_hash() {
-        let path = std::env::temp_dir().join(format!(
+        let path = canonical_temp_dir().join(format!(
             "astra_reflex_shm_test_{}_{}.bin",
             std::process::id(),
             monotonic_raw_ns()
@@ -919,7 +923,7 @@ mod tests {
             Err(ShmError::UnsafePath(_))
         ));
 
-        let base = std::env::temp_dir().join(format!(
+        let base = canonical_temp_dir().join(format!(
             "astra_reflex_shm_sec_{}_{}",
             std::process::id(),
             monotonic_raw_ns()

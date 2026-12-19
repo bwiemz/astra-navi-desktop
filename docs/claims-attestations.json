@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-19T07:59:35.860Z",
-  "attestedCommit": "92d3b326686488650c604b3eae78a56693021ba6",
+  "generatedAt": "2026-12-19T09:02:06.372Z",
+  "attestedCommit": "c7f57a8dc2df2f40508f4313f41fc5c3fdc72401",
   "tierCounts": {
     "A": 58,
     "B": 96,
@@ -4404,8 +4404,8 @@
       "claimId": "CLM-184",
       "tier": "A",
       "status": "verified",
-      "attestedCommit": "d415dc82c64bb5cc0037c22ddbb76de6de7b5868",
-      "attestedAt": "2026-12-19T07:38:35.200Z",
+      "attestedCommit": "c7f57a8dc2df2f40508f4313f41fc5c3fdc72401",
+      "attestedAt": "2026-12-19T09:02:06.372Z",
       "rowDigest": "88a508da0bce8792524062502962d22a7bdc1317c06a6f3c4eacc0846db4837f",
       "citedFiles": {
         "bench/realtime-gauntlet/metrics.ts": "c8a77b0db74c96318e7f4e94776e690585ea7d0a4c51c0944f1c8250f6ca28fc",
@@ -4421,7 +4421,7 @@
         "hands/astra-reflex/src/main.rs": "2994bfd2aacd7a0729305b52d26802b0b88b90a4580e5e6f7d0342461a87f249",
         "hands/astra-reflex/src/ort_dynamic.rs": "0e14e88121e53b7c2012226158d2946ed0156999af0a5c429f1b252260ce2444",
         "hands/astra-reflex/src/reflex_graph.rs": "b250e23d2690d16d8ba38f244ff229c1941cf86eb2dcb2fd586b883f651eb53c",
-        "hands/astra-reflex/src/shm.rs": "11d0ef9bc50598bcb9fc6ea51815ade94ad177d782c35fd83d8065ba55592ace",
+        "hands/astra-reflex/src/shm.rs": "926e2e71dfe7f35481d75db82a726f2222d853b24cb9615d916eaa7d97f1af50",
         "hands/astra-reflex/src/wasi_reflex.rs": "a2ed4eba8de36f72823a2a78a1e408bf24bb935a7a4e57573f76b9baee385875",
         "scripts/check-catalog-pins.mjs": "afc7e6c484d6186f8e55c205ec877787dc0d27419db0aae17ace63b58c6cd7a6",
         "src/core/brain.ts": "afdcc9acc2abfe800bd751919e0ca53cae8aefae34373219bd0a6b448cf6eb7a",
@@ -4447,7 +4447,7 @@
         "tests/v75RealtimeReflexGauntlet.test.ts": "4e57ad3a08d4697fb5f3192a0d9ac736bfe96534b052dcac215b16a162f084b3",
         "wit/astra-reflex.wit": "af43f3b1cf7838b54447dbe3ba25c7e046f188f71c6f5e795f1108dc08d6b037"
       },
-      "attestationDigest": "ab7875e05d56c5470b842535701fbe8ed423879a18c00c76fe3a48ba05f9e5de"
+      "attestationDigest": "34a91a1267665dcead53745f1836b289f56f920f8d4990584e39945604f8d322"
     },
     "CLM-185": {
       "claimId": "CLM-185",
