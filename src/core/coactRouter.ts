@@ -6,7 +6,7 @@ import {
 import type { WindowDetail } from "./desktop.ts";
 import type { ControlList } from "./hands.ts";
 import { withoutSecrets } from "./learner.ts";
-import { isBankingWindowTitle, isPrivateWindowTitle } from "./privacyDefaults.ts";
+import { detectSensitiveModalWindow, isBankingWindowTitle, isPrivateWindowTitle } from "./privacyDefaults.ts";
 import {
   buildAccessibilityTreeContext,
   type HybridVisualGrounder,
@@ -96,6 +96,8 @@ export interface CoActSafetyContext {
   handsOff?: boolean;
   locked?: boolean;
   antiCheatLocked?: boolean;
+  windowId?: string;
+  windowPid?: number;
   windowTitle?: string;
   windowApp?: string;
 }
@@ -112,7 +114,12 @@ export interface CoActRoutingRequest {
   /** Tier 2: OS accessibility snapshot + Wayland context. */
   a11yList?: ControlList | null;
   wayland?: boolean;
-  window?: Pick<WindowDetail, "x" | "y" | "width" | "height" | "clientX" | "clientY"> | null;
+  window?: (Pick<WindowDetail, "x" | "y" | "width" | "height" | "clientX" | "clientY"> & {
+    id?: string;
+    pid?: number;
+    app?: string;
+    title?: string;
+  }) | null;
   scaleFactor?: number;
   /** True when the OS accessibility backend can invoke a semantic press by control ID without pixel coordinates. */
   supportsSemanticPress?: boolean;
@@ -143,11 +150,18 @@ function checkCoActSafety(safety?: CoActSafetyContext): string | null {
     return "Refused GUI/OS action: protected anti-cheat game boundary is active.";
   }
   const title = safety.windowTitle?.trim() ?? "";
+  const app = safety.windowApp?.trim() ?? "";
   if (title && isPrivateWindowTitle(title)) {
     return `Refused GUI/OS action on private window "${title.slice(0, 80)}".`;
   }
   if (title && isBankingWindowTitle(title)) {
     return `Refused GUI/OS action on banking/financial window "${title.slice(0, 80)}".`;
+  }
+  if (title || app) {
+    const modal = detectSensitiveModalWindow({ app, title });
+    if (modal.detected) {
+      return `Refused GUI/OS action: ${modal.reason}`;
+    }
   }
   return null;
 }
@@ -942,6 +956,17 @@ export interface CoActHybridRouterOptions {
   visualGrounder?: HybridVisualGrounder;
 }
 
+export interface CoActLiveWindowBounds {
+  readonly id?: string;
+  readonly pid?: number;
+  readonly app?: string;
+  readonly title?: string;
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+}
+
 export interface CoActRouteAndExecuteRequest extends CoActRoutingRequest {
   /** Optional Tier-0 programmatic executor. */
   executeCodeCli?: () => Promise<unknown>;
@@ -963,6 +988,15 @@ export interface CoActRouteAndExecuteRequest extends CoActRoutingRequest {
     minConsensusRatio?: number;
     coordinateTolerancePx?: number;
   };
+  /** Optional live window bounds probe run right before GUI execution to prevent stale-coordinate clicks. */
+  getLiveWindow?: () => Promise<CoActLiveWindowBounds | null> | CoActLiveWindowBounds | null;
+  /** Maximum allowed window drift in px before blocking stale coordinates (default `4`). */
+  boundsTolerancePx?: number;
+  /** Optional post-action foreground window probe to record accurate focus-transition receipts. */
+  getLivePostActionWindow?: () =>
+    | Promise<CoActLiveWindowBounds | null>
+    | CoActLiveWindowBounds
+    | null;
   /** Optional post-action service-health & A11y verification. */
   postActionHealth?: PostActionHealthRequest;
 }
@@ -972,6 +1006,15 @@ export interface CoActRouteAndExecuteResult {
   readonly selection: CoActTierSelection;
   readonly bbon?: BbonEvaluationResult;
   readonly executedTier: CoActExecutionTier | null;
+  /** True iff an executor callback actually ran (false when blocked pre-act by safety, bBoN, or stale geometry). */
+  readonly actionExecuted: boolean;
+  /** True when blocked pre-act because live window bounds moved/resized beyond tolerance. */
+  readonly staleGeometryBlocked?: boolean;
+  /** Observed window geometry delta in px when `getLiveWindow` was probed. */
+  readonly boundsDeltaPx?: number;
+  /** True when focus transitioned to a different window after execution. */
+  readonly focusChangedAfterAction?: boolean;
+  readonly postActionFocusWindow?: CoActLiveWindowBounds | null;
   readonly result?: unknown;
   readonly groundingResult?: VisualGroundingResult;
   readonly postActionHealth?: PostActionHealthReport;
@@ -1007,6 +1050,7 @@ export class CoActHybridRouter {
         ok: false,
         selection,
         executedTier: null,
+        actionExecuted: false,
         outsideTextTainted: selection.outsideTextTainted,
         error: selection.blockedReason ?? selection.reason,
       };
@@ -1026,13 +1070,119 @@ export class CoActHybridRouter {
           selection,
           bbon,
           executedTier: null,
+          actionExecuted: false,
           outsideTextTainted: selection.outsideTextTainted,
           error: bbon.reason,
         };
       }
     }
 
+    // Fresh live geometry pre-act check for GUI tiers whenever `getLiveWindow` is supplied.
+    let preLiveWindow: CoActLiveWindowBounds | null | undefined;
+    let boundsDeltaPx: number | undefined;
+    const isGuiTier =
+      selection.selectedTier === "a11y_tree" || selection.selectedTier === "visual_grounding";
+    if (isGuiTier && request.getLiveWindow) {
+      preLiveWindow = await request.getLiveWindow();
+      if (!preLiveWindow) {
+        return {
+          ok: false,
+          selection,
+          ...(bbon ? { bbon } : {}),
+          executedTier: null,
+          actionExecuted: false,
+          staleGeometryBlocked: true,
+          outsideTextTainted: selection.outsideTextTainted,
+          error: "Blocked GUI action pre-act: live target window is no longer available.",
+        };
+      }
+      const liveSafety = checkCoActSafety({
+        ...request.safety,
+        windowTitle: preLiveWindow.title ?? request.safety?.windowTitle,
+        windowApp: preLiveWindow.app ?? request.safety?.windowApp,
+      });
+      if (liveSafety) {
+        return {
+          ok: false,
+          selection,
+          ...(bbon ? { bbon } : {}),
+          executedTier: null,
+          actionExecuted: false,
+          outsideTextTainted: true,
+          error: liveSafety,
+        };
+      }
+      // Verify live window identity (app / id / pid) so same-size or maximized focus steals
+      // (and calls where `request.window` is omitted) can never slip past bounds checks.
+      const expectedId = request.safety?.windowId ?? request.window?.id;
+      const expectedPid = request.safety?.windowPid ?? request.window?.pid;
+      const expectedApp = (request.safety?.windowApp ?? request.window?.app ?? "").trim();
+      const expectedTitle = (request.safety?.windowTitle ?? request.window?.title ?? "").trim();
+      const liveApp = (preLiveWindow.app ?? "").trim();
+      const liveTitle = (preLiveWindow.title ?? "").trim();
+      const idMismatch = Boolean(expectedId && (!preLiveWindow.id || preLiveWindow.id !== expectedId));
+      const pidMismatch =
+        typeof expectedPid === "number" &&
+        expectedPid > 0 &&
+        (typeof preLiveWindow.pid !== "number" ||
+          preLiveWindow.pid <= 0 ||
+          preLiveWindow.pid !== expectedPid);
+      const appMismatch =
+        expectedApp.length > 0 &&
+        (liveApp.length === 0 || liveApp.toLowerCase() !== expectedApp.toLowerCase());
+      const titleMismatch =
+        expectedApp.length === 0 &&
+        expectedId === undefined &&
+        expectedPid === undefined &&
+        expectedTitle.length > 0 &&
+        (liveTitle.length === 0 || liveTitle !== expectedTitle);
+      if (idMismatch || pidMismatch || appMismatch || titleMismatch) {
+        return {
+          ok: false,
+          selection,
+          ...(bbon ? { bbon } : {}),
+          executedTier: null,
+          actionExecuted: false,
+          staleGeometryBlocked: true,
+          outsideTextTainted: selection.outsideTextTainted,
+          error: `Blocked GUI action pre-act: TOCTOU focus steal detected (expected "${expectedApp || expectedId || expectedTitle}", live window is "${liveApp || "unknown"}"${liveTitle ? ` "${liveTitle.slice(0, 80)}"` : ""}).`,
+        };
+      }
+      if (request.window) {
+        const tol = Math.max(0, request.boundsTolerancePx ?? 4);
+        const finite =
+          Number.isFinite(preLiveWindow.x) &&
+          Number.isFinite(preLiveWindow.y) &&
+          Number.isFinite(preLiveWindow.width) &&
+          Number.isFinite(preLiveWindow.height) &&
+          preLiveWindow.width > 0 &&
+          preLiveWindow.height > 0;
+        boundsDeltaPx = finite
+          ? Math.max(
+              Math.abs(request.window.x - preLiveWindow.x),
+              Math.abs(request.window.y - preLiveWindow.y),
+              Math.abs(request.window.width - preLiveWindow.width),
+              Math.abs(request.window.height - preLiveWindow.height),
+            )
+          : Number.MAX_SAFE_INTEGER;
+        if (boundsDeltaPx > tol) {
+          return {
+            ok: false,
+            selection,
+            ...(bbon ? { bbon } : {}),
+            executedTier: null,
+            actionExecuted: false,
+            staleGeometryBlocked: true,
+            boundsDeltaPx,
+            outsideTextTainted: selection.outsideTextTainted,
+            error: `Blocked GUI action pre-act: target window geometry changed by ${boundsDeltaPx}px (> ${tol}px tolerance); re-ground against fresh bounds.`,
+          };
+        }
+      }
+    }
+
     let executedTier: CoActExecutionTier | null = selection.selectedTier;
+    let actionExecuted = false;
     let result: unknown;
     let groundingResult: VisualGroundingResult | undefined;
     let outsideTextTainted = selection.outsideTextTainted;
@@ -1040,14 +1190,17 @@ export class CoActHybridRouter {
     try {
       if (selection.selectedTier === "code_cli" && request.executeCodeCli) {
         result = await request.executeCodeCli();
+        actionExecuted = true;
       } else if (selection.selectedTier === "semantic_api" && request.executeSemanticApi) {
         result = await request.executeSemanticApi();
+        actionExecuted = true;
       } else if (
         selection.selectedTier === "a11y_tree" &&
         request.executeA11y &&
         selection.a11yAssessment
       ) {
         result = await request.executeA11y(selection.a11yAssessment);
+        actionExecuted = true;
       } else if (
         selection.selectedTier === "visual_grounding" &&
         this.visualGrounder &&
@@ -1083,11 +1236,14 @@ export class CoActHybridRouter {
             selection,
             ...(bbon ? { bbon } : {}),
             executedTier,
+            actionExecuted: false,
+            ...(boundsDeltaPx !== undefined ? { boundsDeltaPx } : {}),
             groundingResult: grounded,
             outsideTextTainted: true,
             error: grounded.reason,
           };
         }
+        actionExecuted = true;
       } else {
         // Planning-only dry route (no executor callbacks attached).
         executedTier = selection.selectedTier;
@@ -1098,9 +1254,57 @@ export class CoActHybridRouter {
         selection,
         ...(bbon ? { bbon } : {}),
         executedTier,
+        actionExecuted,
+        ...(boundsDeltaPx !== undefined ? { boundsDeltaPx } : {}),
         outsideTextTainted,
         error: withoutSecrets(err instanceof Error ? err.message : String(err)),
       };
+    }
+
+    let postActionFocusWindow: CoActLiveWindowBounds | null | undefined;
+    let focusChangedAfterAction: boolean | undefined;
+    if (actionExecuted && request.getLivePostActionWindow) {
+      postActionFocusWindow = await request.getLivePostActionWindow();
+      const refId = preLiveWindow?.id;
+      const refPid = preLiveWindow?.pid;
+      const refApp = (preLiveWindow?.app ?? request.safety?.windowApp ?? "").trim().toLowerCase();
+      focusChangedAfterAction =
+        !postActionFocusWindow ||
+        Boolean(refId && postActionFocusWindow.id && postActionFocusWindow.id !== refId) ||
+        Boolean(
+          typeof refPid === "number" &&
+            refPid > 0 &&
+            typeof postActionFocusWindow.pid === "number" &&
+            postActionFocusWindow.pid > 0 &&
+            postActionFocusWindow.pid !== refPid,
+        ) ||
+        Boolean(
+          refApp &&
+            postActionFocusWindow.app &&
+            postActionFocusWindow.app.trim().toLowerCase() !== refApp,
+        );
+      if (postActionFocusWindow) {
+        const postSafety = checkCoActSafety({
+          windowTitle: postActionFocusWindow.title,
+          windowApp: postActionFocusWindow.app,
+        });
+        if (postSafety) {
+          return {
+            ok: false,
+            selection,
+            ...(bbon ? { bbon } : {}),
+            executedTier,
+            actionExecuted: true,
+            ...(boundsDeltaPx !== undefined ? { boundsDeltaPx } : {}),
+            focusChangedAfterAction: true,
+            postActionFocusWindow,
+            ...(result !== undefined ? { result } : {}),
+            ...(groundingResult ? { groundingResult } : {}),
+            outsideTextTainted: true,
+            error: `Action already executed, then paused fail-closed: ${postSafety}`,
+          };
+        }
+      }
     }
 
     let postActionHealth: PostActionHealthReport | undefined;
@@ -1114,6 +1318,10 @@ export class CoActHybridRouter {
       selection,
       ...(bbon ? { bbon } : {}),
       executedTier,
+      actionExecuted,
+      ...(boundsDeltaPx !== undefined ? { boundsDeltaPx } : {}),
+      ...(focusChangedAfterAction !== undefined ? { focusChangedAfterAction } : {}),
+      ...(postActionFocusWindow !== undefined ? { postActionFocusWindow } : {}),
       ...(result !== undefined ? { result } : {}),
       ...(groundingResult ? { groundingResult } : {}),
       ...(postActionHealth ? { postActionHealth } : {}),
