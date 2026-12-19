@@ -5,6 +5,8 @@ hands/win-hands-native/bin/
 hands/win-hands-native/obj/
 hands/linux-hands-native/bin/
 hands/linux-hands-native/target/
+hands/astra-reflex/bin/
+hands/astra-reflex/target/
 hands/astra-wasm-host/target/
 *.log
 *.blend1

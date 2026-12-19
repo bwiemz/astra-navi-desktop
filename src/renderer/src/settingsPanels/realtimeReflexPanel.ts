@@ -67,6 +67,11 @@ export const REALTIME_REFLEX_NODES: readonly PanelNode[] = [
           ],
           [
             "span",
+            { id: "reflex-native-engine-badge", class: "mcp-badge" },
+            ["Native Engine (astra-reflex): Checking…"],
+          ],
+          [
+            "span",
             {
               id: "reflex-telemetry-line",
               class: "why",

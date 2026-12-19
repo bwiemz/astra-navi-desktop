@@ -310,6 +310,7 @@ describe("Helper models in Settings and the setup wizard, page to settings file"
       // Already here: used without asking, so there is nothing to allow.
       ["kokoro", "Kokoro-82M", null],
       ["qwenTts", "Qwen3-TTS", "Allow download (about 2.5 GB from Hugging Face)"],
+      ["nliSpanVerifier", "nli-deberta-v3-xsmall-ONNX", "Allow download (about 99 MB from Hugging Face)"],
     ]);
     expect(rows.find((row) => row.key === "florence2")?.words).toBe(
       "It describes what a picture of the screen shows. Not downloaded, so she reads only the " +
@@ -363,6 +364,7 @@ describe("Helper models in Settings and the setup wizard, page to settings file"
       vad: false,
       kokoro: false,
       qwenTts: false,
+      nliSpanVerifier: false,
     });
 
     // The download was started (the recorder refuses it); the page says how it went.

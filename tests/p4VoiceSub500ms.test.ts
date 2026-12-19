@@ -738,7 +738,7 @@ describe("P4-2 Track 2: Sub-500ms Conversational Voice & #sec-voice Control Cent
 
     it("keeps HUB_MODEL_PINS untouched (6 entries) and fails closed on unverified opt-in voice pins", async () => {
       expect(Object.keys(HUB_MODEL_PINS)).toHaveLength(6);
-      expect(HELPER_MODEL_KEYS).toHaveLength(7);
+      expect(HELPER_MODEL_KEYS).toHaveLength(8);
 
       expect(OPT_IN_VOICE_HELPER_KEYS).toEqual([
         "smartTurnV3",

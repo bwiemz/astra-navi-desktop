@@ -43,6 +43,7 @@ import { orderGuard, orderReader } from "../../core/orderChecks.ts";
 import type { OsContextEventBus } from "../../core/osEventBus.ts";
 import { agendaFile, missionsFile, ordersFile, playLogFile, remindersFile } from "../../core/paths.ts";
 import type { PlatformAdapter } from "../../core/platform/adapter.ts";
+import { ShmemControlPlane } from "../../core/platform/nativeSubstrate.ts";
 import type { ProactiveTuningEngine } from "../../core/proactiveTuning.ts";
 import type { Reach } from "../../core/reach.ts";
 import { ReminderStore } from "../../core/reminders.ts";
@@ -237,16 +238,22 @@ export function createShipServices(deps: ShipServicesDeps): CreatedShipServices 
   };
   const reminders = new ReminderStore(remindersFile(dataPath), onReminder, sealedWith);
 
-  const shmemPlane = deps.getPlatformAdapter()?.nativeSubstrate?.controlPlane?.() ?? undefined;
+  const shmemPlane =
+    deps.getPlatformAdapter()?.nativeSubstrate?.controlPlane?.() ?? new ShmemControlPlane();
   gameWatch = new GameWatch({
     file: playLogFile(dataPath),
     store: deps.getStore() ?? undefined,
     adapter: deps.getPlatformAdapter() ?? undefined,
     antiCheatGuard: deps.getAntiCheatGuard() ?? undefined,
-    ...(shmemPlane ? { shmemControlPlane: shmemPlane } : {}),
+    shmemControlPlane: shmemPlane,
     onStarted: (game) => {
       deps.getOsEventBus()?.setGameState(game);
       deps.getResourceGovernor()?.tier1Sentinel.setGameModeActive(true, game);
+      if (gameWatch?.antiCheatGuard().isVirtualHidLocked()) {
+        void deps.v5Handlers.realtimeReflex
+          .handleAntiCheatLockChanged(true)
+          .catch(() => undefined);
+      }
       void deps.v5Handlers.reachyMini
         .onPrivacyStateChange({ gameModeActive: true })
         .catch(() => undefined);

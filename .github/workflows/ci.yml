@@ -135,6 +135,19 @@ jobs:
           '
 
       - run: npm ci
+      - name: Build, test & smoke-test native Rust astra-reflex engine
+        run: |
+          export RUSTFLAGS="--remap-path-prefix=${PWD}=/astra-src --remap-path-prefix=${HOME}=/astra-home"
+          cargo test --locked --manifest-path hands/astra-reflex/Cargo.toml
+          cargo build --release --locked --manifest-path hands/astra-reflex/Cargo.toml
+          ./hands/astra-reflex/target/release/astra-reflex health
+          if grep -a -F "${HOME}" hands/astra-reflex/target/release/astra-reflex >/dev/null; then
+            echo "Home directory path leaked in astra-reflex binary!" >&2
+            exit 1
+          fi
+          mkdir -p hands/astra-reflex/bin
+          cp hands/astra-reflex/target/release/astra-reflex hands/astra-reflex/bin/astra-reflex
+          chmod 755 hands/astra-reflex/bin/astra-reflex
       # README test/plugin counts must match the repo, and every path docs/CLAIMS.md cites must exist.
       - name: Check doc counts and CLAIMS paths
         run: node scripts/check-doc-counts.mjs
@@ -251,6 +264,14 @@ jobs:
           mkdir -p hands/linux-hands-native/bin
           cp hands/linux-hands-native/target/release/linux-hands hands/linux-hands-native/bin/linux-hands
 
+      - name: Build native Rust astra-reflex binary the unit tests run
+        run: |
+          export RUSTFLAGS="--remap-path-prefix=${PWD}=/astra-src --remap-path-prefix=${HOME}=/astra-home"
+          cargo build --release --locked --manifest-path hands/astra-reflex/Cargo.toml
+          mkdir -p hands/astra-reflex/bin
+          cp hands/astra-reflex/target/release/astra-reflex hands/astra-reflex/bin/astra-reflex
+          chmod 755 hands/astra-reflex/bin/astra-reflex
+
       - run: npm ci
       # Before the tests: tests/noUnreferencedModules.test.ts checks the build output, and in CI on
       # Linux it fails rather than skips without one.
@@ -271,6 +292,20 @@ jobs:
           cache: npm
 
       - run: npm ci
+      - name: Build, test & smoke-test native Rust astra-reflex engine (Windows)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $env:RUSTFLAGS = "--remap-path-prefix=$($PWD.Path)=/astra-src --remap-path-prefix=$($env:USERPROFILE)=/astra-home"
+          cargo test --locked --manifest-path hands/astra-reflex/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release --locked --manifest-path hands/astra-reflex/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./hands/astra-reflex/target/release/astra-reflex.exe health
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force -Path hands/astra-reflex/bin | Out-Null
+          Copy-Item -Force hands/astra-reflex/target/release/astra-reflex.exe hands/astra-reflex/bin/astra-reflex.exe
       - name: Check ROLLING_MODEL_CATALOG revision-SHA and SPDX license pins
         run: node scripts/check-catalog-pins.mjs
       - run: npm run typecheck
@@ -309,6 +344,16 @@ jobs:
       # this one is up to date. That test checks this command matches its own build.
       - name: Build the Rust WASM host the unit tests run
         run: cargo build --offline --features wasi-p3 --manifest-path hands/astra-wasm-host/Cargo.toml --target-dir hands/astra-wasm-host/target/vitest
+      - name: Build native Rust astra-reflex binary the unit tests run
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $env:RUSTFLAGS = "--remap-path-prefix=$($PWD.Path)=/astra-src --remap-path-prefix=$($env:USERPROFILE)=/astra-home"
+          cargo build --release --locked --manifest-path hands/astra-reflex/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force -Path hands/astra-reflex/bin | Out-Null
+          Copy-Item -Force hands/astra-reflex/target/release/astra-reflex.exe hands/astra-reflex/bin/astra-reflex.exe
       # The first Windows PowerShell (5.1) started on a fresh runner takes 4-9 s to reach its first
       # line, and its first Add-Type 2-4 s more; every later one takes about 0.2 s each. The steps
       # above use pwsh 7, so powershell.exe was still cold when the first daemon test on each part

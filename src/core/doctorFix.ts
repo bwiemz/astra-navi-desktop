@@ -15,7 +15,7 @@ import {
 } from "./encryptedStore.ts";
 import type { HardwareProfile } from "./hardwareTuner.ts";
 import { HELPER_MODELS, type HelperModelKey } from "./helperModels.ts";
-import { HUB_MODEL_PINS, type HubPinnedRepo } from "./hubModelPins.ts";
+import { HELPER_HUB_PINS, type HubPinnedRepo } from "./hubModelPins.ts";
 import {
   MCP_LOCKFILE_NAME,
   MCP_PINS_RESET_COMMAND,
@@ -1363,7 +1363,7 @@ async function checkHelperModelPins(
   opts: DoctorOptions,
   helperCacheDir: string,
 ): Promise<DoctorFinding> {
-  const pins = opts.hubPins ?? HUB_MODEL_PINS;
+  const pins = opts.hubPins ? { ...HELPER_HUB_PINS, ...opts.hubPins } : HELPER_HUB_PINS;
   const verifyDigests = opts.verifyHelperDigests !== false;
 
   const rootSt = await lstat(helperCacheDir).catch(() => null);

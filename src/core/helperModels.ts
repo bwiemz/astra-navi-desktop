@@ -3,6 +3,7 @@ import { join } from "node:path";
 import {
   D_FINE_PIN,
   GTA1_7B_PIN,
+  HELPER_HUB_PINS,
   HUB_MODEL_PINS,
   isOptInVoiceModelPinVerified,
   MDEBERTA_V3_XNLI_PIN,
@@ -42,6 +43,7 @@ export const HELPER_MODEL_KEYS = [
   "vad",
   "kokoro",
   "qwenTts",
+  "nliSpanVerifier",
 ] as const;
 export type HelperModelKey = (typeof HELPER_MODEL_KEYS)[number];
 
@@ -66,6 +68,14 @@ export interface HelperModelSpec {
   files: readonly string[] | null;
   /** For a model without pinned files: roughly what its publisher's download weighs. */
   approxBytes?: number;
+  /** Optional explicit commit revision SHA (when surfaced directly on the catalog entry). */
+  revision?: string;
+  /** Optional SPDX license identifier (e.g. `Apache-2.0`). */
+  spdxLicense?: string;
+  /** Optional primary ONNX weight SHA-256 digest. */
+  onnxSha256?: string;
+  /** Optional primary ONNX weight byte length. */
+  onnxBytes?: number;
 }
 
 const TOKENIZER = ["tokenizer.json", "tokenizer_config.json"] as const;
@@ -146,12 +156,36 @@ export const HELPER_MODELS: Readonly<Record<HelperModelKey, HelperModelSpec>> = 
     // Not pinned to a commit or a digest; what its set-up script says it weighs.
     approxBytes: 2_500_000_000,
   },
+  nliSpanVerifier: {
+    repo: NLI_DEBERTA_V3_XSMALL_PIN.hfRepo,
+    name: "nli-deberta-v3-xsmall-ONNX",
+    revision: NLI_DEBERTA_V3_XSMALL_PIN.hfRevision,
+    spdxLicense: NLI_DEBERTA_V3_XSMALL_PIN.spdxLicense,
+    onnxSha256: NLI_DEBERTA_V3_XSMALL_PIN.onnx.sha256,
+    onnxBytes: NLI_DEBERTA_V3_XSMALL_PIN.onnx.size,
+    purpose: "verifies reply spans on CPU against tool receipts and turn evidence",
+    without: "she verifies claims with deterministic receipt and lexical checks only",
+    files: [
+      NLI_DEBERTA_V3_XSMALL_PIN.config.filePath,
+      NLI_DEBERTA_V3_XSMALL_PIN.tokenizer.filePath,
+      NLI_DEBERTA_V3_XSMALL_PIN.tokenizerConfig.filePath,
+      NLI_DEBERTA_V3_XSMALL_PIN.specialTokensMap.filePath,
+      NLI_DEBERTA_V3_XSMALL_PIN.onnx.filePath,
+    ],
+  },
 };
+
+function defaultHelperPins(): Readonly<Record<string, HubPinnedRepo>> {
+  const nliPin = HELPER_HUB_PINS[NLI_DEBERTA_V3_XSMALL_PIN.hfRepo];
+  return nliPin
+    ? { ...HUB_MODEL_PINS, [NLI_DEBERTA_V3_XSMALL_PIN.hfRepo]: nliPin }
+    : HUB_MODEL_PINS;
+}
 
 /** The bytes a download of this model fetches: the pinned sizes of its files, added up. */
 export function helperModelBytes(
   key: HelperModelKey,
-  pins: Readonly<Record<string, HubPinnedRepo>> = HUB_MODEL_PINS,
+  pins: Readonly<Record<string, HubPinnedRepo>> = defaultHelperPins(),
 ): number {
   const spec = HELPER_MODELS[key];
   if (spec.files === null) return spec.approxBytes ?? 0;
@@ -193,7 +227,7 @@ export function helperModelOnDisk(
   key: HelperModelKey,
   cacheDir: string,
   files: readonly string[] | null = HELPER_MODELS[key].files,
-  pins: Readonly<Record<string, HubPinnedRepo>> = HUB_MODEL_PINS,
+  pins: Readonly<Record<string, HubPinnedRepo>> = defaultHelperPins(),
 ): boolean {
   const spec = HELPER_MODELS[key];
   if (files === null) return pythonVoiceModelOnDisk(cacheDir, spec.repo);

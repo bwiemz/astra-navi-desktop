@@ -17,7 +17,7 @@ import {
   type HelperModelKey,
   type MayDownloadHelper,
 } from "../src/core/helperModels.ts";
-import { HUB_MODEL_PINS, type HubPinnedRepo } from "../src/core/hubModelPins.ts";
+import { HELPER_HUB_PINS, type HubPinnedRepo } from "../src/core/hubModelPins.ts";
 import { Sight } from "../src/core/sight.ts";
 import { ClipTranscriber } from "../src/core/transcriber.ts";
 import { FullVoice } from "../src/core/voice/fullVoice.ts";
@@ -189,7 +189,7 @@ describe("what the user is asked about a helper model is what would be downloade
     for (const key of HELPER_MODEL_KEYS) {
       const spec = HELPER_MODELS[key];
       if (spec.files === null) continue;
-      const pin = HUB_MODEL_PINS[spec.repo];
+      const pin = HELPER_HUB_PINS[spec.repo];
       expect(pin, `${spec.repo} is pinned to a commit`).toBeDefined();
       let bytes = 0;
       for (const file of spec.files) {
@@ -209,6 +209,7 @@ describe("what the user is asked about a helper model is what would be downloade
       whisper: 512,
       vad: 2,
       kokoro: 92,
+      nliSpanVerifier: 99,
     });
     expect(helperDownloadQuestion(["florence2"])).toBe(
       "This needs a one-time download of about 360 MB from Hugging Face. Allow it in Settings " +
