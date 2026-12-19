@@ -9,6 +9,13 @@ import { isInside } from "../pathHelpers.ts";
 import type { PolicyContext, RequestSummary } from "../permissions.ts";
 import { analyzeCommandSnapshotTargets } from "../shellSnapshotTargets.ts";
 import { compareText } from "../textDiff.ts";
+import {
+  getSharedWebDreamerLookaheadEngine,
+  type LookaheadRecommendation,
+  type LookaheadRiskLevel,
+  type WebDreamerLookaheadEngine,
+  type WebDreamerLookaheadResult,
+} from "../webDreamerLookahead.ts";
 import { normalizeToolNameForMatching } from "./sequenceGuard.ts";
 import { GIT_BLAST_RE, GIT_DESTRUCTIVE_SOURCE, type CommandRisk } from "./shellRiskRules.ts";
 import { extractUnwrappedTokenLists, normalizeShellForPreview } from "./shellUnwrap.ts";
@@ -46,6 +53,33 @@ export const IRREVERSIBLE_BADGE = "Irreversible";
 export const UNDO_UNAVAILABLE_BADGE = "Undo unavailable";
 export const READ_ONLY_BADGE = "Read-only";
 
+export interface ActionPreviewLookaheadCard {
+  readonly predictionId: string;
+  readonly ran: boolean;
+  readonly bypassed: boolean;
+  readonly bypassReason: string | null;
+  readonly riskLevel: LookaheadRiskLevel;
+  readonly hazardProbability: number;
+  readonly recommendation: LookaheadRecommendation;
+  readonly pruningApplied: boolean;
+  readonly pruningAutoDisabled: boolean;
+  readonly calibrationConfidence: number;
+  readonly rollingBrierScore: number | null;
+  readonly predictedStateDelta: string;
+  readonly predictedConsequences: readonly string[];
+  readonly elapsedMs: number;
+}
+
+export interface ActionPreviewLookaheadOptions {
+  readonly engine?: WebDreamerLookaheadEngine;
+  readonly userIntent?: string;
+  readonly expectedTarget?: string;
+  readonly a11yLabel?: string;
+  readonly a11yRole?: string;
+  readonly pageOrigin?: string;
+  readonly a11yContext?: readonly string[];
+}
+
 export interface ActionPreviewImpactCard {
   /** Row 1: Action & exact normalized target (path, URL origin, or recipient). */
   readonly actionLabel: string;
@@ -63,6 +97,8 @@ export interface ActionPreviewImpactCard {
   /** Row 4: Expandable counterfactual dry-run diff (powered by `dryRun.ts` + `textDiff.ts`). */
   readonly counterfactualDiff: string | null;
   readonly counterfactualSummary: string | null;
+  /** Phase v8.3 advisory `< 800 ms` WebDreamer/WMA lookahead card (external irreversible actions only). */
+  readonly advisoryLookahead?: ActionPreviewLookaheadCard;
   /** Exact bound `(toolName, normalizedTarget)` eligible for 1-click 2m/1-use declassification. */
   readonly declassificationBinding?: {
     readonly toolName: string;
@@ -984,4 +1020,61 @@ export function buildActionPreview(
       egressClass: hasUrlTarget ? "external_network" : "local_only",
     },
   );
+}
+
+/**
+ * Enriches an `ActionPreview` with Phase `v8.3` advisory `< 800 ms` `WebDreamer`/`WMA`
+ * pre-action consequence lookahead strictly for irreversible external web/GUI/MCP actions
+ * (bypassing local code/FS mutations where deterministic CoW sandboxes remain the sole verifier).
+ */
+export function attachAdvisoryLookaheadToPreview(
+  toolName: string,
+  preview: ActionPreview,
+  options: ActionPreviewLookaheadOptions = {},
+): { readonly preview: ActionPreview; readonly lookahead: WebDreamerLookaheadResult } {
+  const engine = options.engine ?? getSharedWebDreamerLookaheadEngine();
+  const lookahead = engine.simulateActionSync({
+    toolName,
+    actionType: preview.actionType,
+    irreversible: preview.irreversible,
+    egressClass: preview.impactCard?.egressClass,
+    userIntent: options.userIntent,
+    target: preview.impactCard?.exactTarget ?? preview.targets[0],
+    expectedTarget: options.expectedTarget,
+    a11yLabel: options.a11yLabel,
+    a11yRole: options.a11yRole,
+    pageOrigin: options.pageOrigin,
+    a11yContext: options.a11yContext,
+    payload: preview.previewPayload,
+  });
+  const card: ActionPreviewLookaheadCard = {
+    predictionId: lookahead.predictionId,
+    ran: lookahead.ran,
+    bypassed: lookahead.bypassed,
+    bypassReason: lookahead.bypassReason,
+    riskLevel: lookahead.riskLevel,
+    hazardProbability: lookahead.hazardProbability,
+    recommendation: lookahead.recommendation,
+    pruningApplied: lookahead.pruningApplied,
+    pruningAutoDisabled: lookahead.pruningAutoDisabled,
+    calibrationConfidence: lookahead.calibrationConfidence,
+    rollingBrierScore: lookahead.rollingBrierScore,
+    predictedStateDelta: lookahead.predictedStateDelta,
+    predictedConsequences: lookahead.predictedConsequences,
+    elapsedMs: lookahead.elapsedMs,
+  };
+  return {
+    lookahead,
+    preview: {
+      ...preview,
+      ...(preview.impactCard
+        ? {
+            impactCard: {
+              ...preview.impactCard,
+              advisoryLookahead: card,
+            },
+          }
+        : {}),
+    },
+  };
 }

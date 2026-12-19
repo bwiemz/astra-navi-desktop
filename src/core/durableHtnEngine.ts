@@ -1,0 +1,922 @@
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync, lstatSync, readdirSync, readlinkSync, statSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import type {
+  DurableDagNodeState,
+  DurableHtnMissionView,
+  DurableHtnNodeView,
+  DurableHtnStorageView,
+  DurableMissionState,
+} from "../shared/v83DurableHtnIpc.ts";
+import type { EncryptedStore } from "./encryptedStore.ts";
+import {
+  ALL_LEAF_WORKER_CAPABILITIES,
+  assertPathWithinMissionEnvelope,
+  checkMissionEnvelopeBudgets,
+  checkPathWithinMissionEnvelope,
+  generateMissionEnvelopeKeyPair,
+  MAX_DURABLE_MISSION_DURATION_MS,
+  MAX_ENVELOPE_RETRIES_PER_NODE,
+  MAX_LEAF_NODE_DURATION_MS,
+  MissionEnvelopeError,
+  resolveRealPathWithMissingTail,
+  signMissionEnvelope,
+  verifyEnvelopeForLeafDispatch,
+  verifyMissionEnvelope,
+  type CreateMissionEnvelopeInput,
+  type LeafWorkerCapability,
+  type MissionEnvelopeKeyPair,
+  type SignedMissionEnvelope,
+} from "./missionEnvelope.ts";
+
+/**
+ * Roadmap v8 Phase `v8.3` Track 1 — SQLite-WAL Multi-Hour Durable HTN DAG Engine
+ * (`src/core/durableHtnEngine.ts`).
+ *
+ * Zero external daemon. Persists every 2–8h mission as an explicit Hierarchical Task Network
+ * DAG in `node:sqlite` (`missions`, `dag_nodes`, `node_checkpoints`, `idempotency_keys`,
+ * `side_effect_ledger`, `envelope_keys`), sealed atomically via `EncryptedStore` into
+ * `durable-htn-missions.enc` (`0` plaintext bytes, `0` cold-boot writes, `Buffer.fill(0)`
+ * zeroization, 1-bit tamper rejected).
+ */
+
+export const DURABLE_HTN_SEALED_FILE = "durable-htn-missions.enc" as const;
+export const LOOP_BREAKER_THRESHOLD = 3 as const;
+export const MAX_BOUNDED_REPLANS = 2 as const;
+
+export type DurableHtnErrorCode =
+  | "DURABLE_HTN_LOCKED"
+  | "DURABLE_HTN_STORE_TAMPERED"
+  | "MISSION_NOT_FOUND"
+  | "NODE_NOT_FOUND"
+  | "INVALID_MISSION_STATE"
+  | "ENVELOPE_SIGNATURE_INVALID"
+  | "ENVELOPE_KEY_MISMATCH"
+  | "ENVELOPE_WRITE_OUT_OF_BOUNDS"
+  | "ENVELOPE_CAPABILITY_DENIED"
+  | "ENVELOPE_USER_APPROVAL_REQUIRED";
+
+export class DurableHtnError extends Error {
+  readonly code: DurableHtnErrorCode;
+  constructor(code: DurableHtnErrorCode, message: string) {
+    super(message);
+    this.name = "DurableHtnError";
+    this.code = code;
+  }
+}
+
+const SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS envelope_keys (id TEXT PRIMARY KEY, public_key_spki_b64 TEXT NOT NULL, private_key_pkcs8_b64 TEXT NOT NULL, created_at_ms INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS missions (mission_id TEXT PRIMARY KEY, title TEXT NOT NULL, goal TEXT NOT NULL, state TEXT NOT NULL, envelope_json TEXT NOT NULL, envelope_pubkey_b64 TEXT NOT NULL, created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL, elapsed_virtual_ms INTEGER NOT NULL DEFAULT 0, tokens_used INTEGER NOT NULL DEFAULT 0, lan_calls_used INTEGER NOT NULL DEFAULT 0, replan_count INTEGER NOT NULL DEFAULT 0, halt_reason TEXT, violation_detail TEXT);
+CREATE TABLE IF NOT EXISTS dag_nodes (mission_id TEXT NOT NULL, node_id TEXT NOT NULL, seq INTEGER NOT NULL, title TEXT NOT NULL, capability TEXT NOT NULL, depends_on_json TEXT NOT NULL, estimated_duration_ms INTEGER NOT NULL, state TEXT NOT NULL, retries INTEGER NOT NULL DEFAULT 0, max_retries INTEGER NOT NULL, irreversible_gate INTEGER NOT NULL DEFAULT 0, approval_status TEXT NOT NULL DEFAULT 'none', approval_reason TEXT, scoped_inputs_json TEXT NOT NULL, last_error_hash TEXT, last_output_summary TEXT, started_at_ms INTEGER, finished_at_ms INTEGER, PRIMARY KEY (mission_id, node_id));
+CREATE TABLE IF NOT EXISTS node_checkpoints (checkpoint_id TEXT PRIMARY KEY, mission_id TEXT NOT NULL, node_id TEXT NOT NULL, attempt INTEGER NOT NULL, status TEXT NOT NULL, action_hash TEXT, error_hash TEXT, workspace_fingerprint TEXT NOT NULL, summary TEXT NOT NULL, created_at_ms INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS idempotency_keys (idempotency_key TEXT PRIMARY KEY, mission_id TEXT NOT NULL, node_id TEXT NOT NULL, effect_kind TEXT NOT NULL, target TEXT NOT NULL, payload_sha256 TEXT NOT NULL, state TEXT NOT NULL, result_json TEXT, committed_at_ms INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS side_effect_ledger (ledger_id TEXT PRIMARY KEY, mission_id TEXT NOT NULL, node_id TEXT NOT NULL, idempotency_key TEXT, effect_kind TEXT NOT NULL, target TEXT NOT NULL, reversible INTEGER NOT NULL, status TEXT NOT NULL, detail TEXT NOT NULL, created_at_ms INTEGER NOT NULL);
+`;
+
+export interface HtnLeafNodeSpec {
+  readonly nodeId: string;
+  readonly title: string;
+  readonly capability: LeafWorkerCapability;
+  readonly dependsOn?: readonly string[];
+  readonly estimatedDurationMs: number;
+  readonly irreversibleGate?: boolean;
+  readonly scopedInputs?: Readonly<Record<string, unknown>>;
+}
+
+export interface CreateDurableMissionOptions {
+  readonly missionId?: string;
+  readonly title: string;
+  readonly goal: string;
+  readonly approvedByUser: boolean;
+  readonly maxDurationMs: number;
+  readonly maxTokens: number;
+  readonly maxLanCalls: number;
+  readonly maxRetriesPerNode: number;
+  readonly allowedWriteRoots: readonly string[];
+  readonly allowedWorkerCapabilities?: readonly LeafWorkerCapability[];
+  readonly nodes?: readonly HtnLeafNodeSpec[];
+  readonly includeIrreversibleSubmitGate?: boolean;
+}
+
+export interface NonIdempotentEffectRequest<T = unknown> {
+  readonly idempotencyKey: string;
+  readonly effectKind: string;
+  readonly target: string;
+  readonly payload?: unknown;
+  readonly reversible?: boolean;
+  readonly execute: () => Promise<T> | T;
+  readonly onAfterCommitBeforeAck?: () => Promise<void> | void;
+}
+
+export interface NonIdempotentEffectResult<T = unknown> {
+  readonly replayedFromLedger: boolean;
+  readonly idempotencyKey: string;
+  readonly result: T;
+}
+
+/** Fresh-context input for capability-attenuated leaf workers (zero accumulated raw transcript). */
+export interface LeafWorkerContext {
+  readonly missionId: string;
+  readonly nodeId: string;
+  readonly nodeTitle: string;
+  readonly capability: LeafWorkerCapability;
+  readonly attempt: number;
+  readonly allowedWriteRoots: readonly string[];
+  readonly scopedInputs: Readonly<Record<string, unknown>>;
+  readonly groundTruthWorkspaceFingerprint: string;
+  readonly priorNodeSummaries: Readonly<Record<string, string>>;
+  assertWriteWithinEnvelope(targetPath: string): string;
+  executeNonIdempotentEffect<T = unknown>(req: NonIdempotentEffectRequest<T>): Promise<NonIdempotentEffectResult<T>>;
+}
+
+export interface LeafWorkerOutcome {
+  readonly ok: boolean;
+  readonly summary: string;
+  readonly actionSignature?: string;
+  readonly errorMessage?: string;
+  readonly durationVirtualMs?: number;
+  readonly tokensUsed?: number;
+  readonly lanCallsUsed?: number;
+  readonly writtenPaths?: readonly string[];
+}
+
+export type LeafWorkerExecutor = (ctx: LeafWorkerContext) => Promise<LeafWorkerOutcome> | LeafWorkerOutcome;
+
+export interface StepMissionResult {
+  readonly missionId: string;
+  readonly state: DurableMissionState;
+  readonly executedNodeId: string | null;
+  readonly outcome:
+    | "node_completed"
+    | "node_retry_scheduled"
+    | "loop_breaker_replanned"
+    | "loop_breaker_halted"
+    | "awaiting_user_approval"
+    | "paused_thermal_game_mode"
+    | "halted_envelope_budget"
+    | "envelope_violation_suspended"
+    | "mission_completed"
+    | "no_ready_node";
+  readonly message: string;
+  readonly mission: DurableHtnMissionView;
+}
+
+export interface GroundTruthReconcileResult {
+  readonly ok: boolean;
+  readonly missionId: string;
+  readonly state: DurableMissionState;
+  readonly workspaceFingerprint: string;
+  readonly checkedPaths: number;
+  readonly violations: readonly string[];
+}
+
+export interface DurableHtnEngineOptions {
+  readonly dataDir: string;
+  readonly encryptedStore?: EncryptedStore | null;
+  readonly now?: () => number;
+  readonly isGameModeOrThermalActive?: () => boolean;
+}
+
+function sha256Hex(text: string): string {
+  return createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+/** Deterministic HTN decomposition breaking a 2–8h goal into `<= 15 min` verifiable leaf nodes. */
+export function decomposeGoalToHtnDag(input: {
+  readonly goal: string;
+  readonly includeIrreversibleSubmitGate?: boolean;
+}): HtnLeafNodeSpec[] {
+  const goalSnippet = input.goal.trim().slice(0, 120);
+  const nodes: HtnLeafNodeSpec[] = [
+    { nodeId: "node-1-scope-research", title: "Inspect ground-truth workspace & invariants", capability: "read_only_research", dependsOn: [], estimatedDurationMs: 8 * 60_000, scopedInputs: { goal: goalSnippet, phase: "scope_audit" } },
+    { nodeId: "node-2-codeact-implement", title: "Implement scoped change inside CoW worktree", capability: "CodeAct", dependsOn: ["node-1-scope-research"], estimatedDurationMs: 12 * 60_000, scopedInputs: { goal: goalSnippet, phase: "implement_cow" } },
+    { nodeId: "node-3-build-fix", title: "Compile, lint & pass deterministic test suite", capability: "build_fix", dependsOn: ["node-2-codeact-implement"], estimatedDurationMs: 10 * 60_000, scopedInputs: { goal: goalSnippet, phase: "verify_build" } },
+    { nodeId: "node-4-ui-verify", title: "Verify live UI surface & reconcile CoW state", capability: "ui_verify", dependsOn: ["node-3-build-fix"], estimatedDurationMs: 10 * 60_000, scopedInputs: { goal: goalSnippet, phase: "verify_ui" } },
+  ];
+  if (input.includeIrreversibleSubmitGate !== false) {
+    nodes.push({
+      nodeId: "node-5-external-submit-gate",
+      title: "External publish / submit (irreversible gate)",
+      capability: "build_fix",
+      dependsOn: ["node-4-ui-verify"],
+      estimatedDurationMs: 5 * 60_000,
+      irreversibleGate: true,
+      scopedInputs: { goal: goalSnippet, phase: "external_submit", externalTarget: "remote-release" },
+    });
+  }
+  return nodes;
+}
+
+/** Follows up to 16 symlink hops (even dangling chains) and resolves canonical ancestors. */
+function resolveSymlinkChainFailClosed(fullPath: string): { readonly resolved: string; readonly loopDetected: boolean } {
+  let cursor = fullPath;
+  const seen = new Set<string>();
+  for (let hop = 0; hop < 16; hop += 1) {
+    if (seen.has(cursor)) return { resolved: cursor, loopDetected: true };
+    seen.add(cursor);
+    let lst;
+    try {
+      lst = lstatSync(cursor);
+    } catch {
+      return { resolved: resolveRealPathWithMissingTail(cursor), loopDetected: false };
+    }
+    if (!lst.isSymbolicLink()) {
+      return { resolved: resolveRealPathWithMissingTail(cursor), loopDetected: false };
+    }
+    const rawTarget = readlinkSync(cursor).replace(/^\\\\\?\\/, "");
+    cursor = resolve(cursor, "..", rawTarget);
+  }
+  return { resolved: cursor, loopDetected: true };
+}
+
+/** Deterministic ground-truth FS walk + sibling-prefix & chained-symlink escape detector. */
+function inspectWorkspaceRoots(envelope: SignedMissionEnvelope): {
+  readonly fingerprint: string;
+  readonly checkedPaths: number;
+  readonly symlinkViolations: string[];
+} {
+  const entries: string[] = [];
+  const symlinkViolations: string[] = [];
+  let checkedPaths = 0;
+
+  const walk = (dir: string, depth: number): void => {
+    if (depth > 4 || checkedPaths >= 400 || !existsSync(dir)) return;
+    let names: string[];
+    try {
+      names = readdirSync(dir).sort();
+    } catch {
+      return;
+    }
+    for (const name of names) {
+      if (name === ".git" || name === "node_modules" || checkedPaths >= 400) continue;
+      const full = join(dir, name);
+      checkedPaths += 1;
+      try {
+        const lst = lstatSync(full);
+        if (lst.isSymbolicLink()) {
+          const { resolved, loopDetected } = resolveSymlinkChainFailClosed(full);
+          entries.push(`L:${full}->${resolved}`);
+          if (loopDetected) {
+            symlinkViolations.push(`Symlink "${full}" forms a cycle or exceeds max hop depth.`);
+          } else {
+            const bounds = checkPathWithinMissionEnvelope(envelope, resolved);
+            if (!bounds.allowed) {
+              symlinkViolations.push(bounds.reason ?? `Symlink "${full}" escapes signed Mission Envelope -> "${resolved}"`);
+            }
+          }
+        } else if (lst.isDirectory()) {
+          entries.push(`D:${full}`);
+          walk(full, depth + 1);
+        } else {
+          entries.push(`F:${full}:${lst.size}:${Math.trunc(lst.mtimeMs)}`);
+        }
+      } catch {
+        entries.push(`?:${full}`);
+      }
+    }
+  };
+  for (const root of envelope.payload.allowedWriteRoots) walk(root, 0);
+  return { fingerprint: sha256Hex(entries.join("\n")).slice(0, 24), checkedPaths, symlinkViolations };
+}
+
+interface MissionRow {
+  mission_id: string;
+  title: string;
+  goal: string;
+  state: DurableMissionState;
+  envelope_json: string;
+  envelope_pubkey_b64: string;
+  created_at_ms: number;
+  updated_at_ms: number;
+  elapsed_virtual_ms: number;
+  tokens_used: number;
+  lan_calls_used: number;
+  replan_count: number;
+  halt_reason: string | null;
+  violation_detail: string | null;
+}
+
+interface DagNodeRow {
+  mission_id: string;
+  node_id: string;
+  seq: number;
+  title: string;
+  capability: LeafWorkerCapability;
+  depends_on_json: string;
+  estimated_duration_ms: number;
+  state: DurableDagNodeState;
+  retries: number;
+  max_retries: number;
+  irreversible_gate: number;
+  approval_status: "none" | "pending" | "approved" | "rejected";
+  approval_reason: string | null;
+  scoped_inputs_json: string;
+  last_error_hash: string | null;
+  last_output_summary: string | null;
+  started_at_ms: number | null;
+  finished_at_ms: number | null;
+}
+
+const TERMINAL_STATES = new Set<DurableMissionState>([
+  "COMPLETED",
+  "ENVELOPE_VIOLATION_SUSPENDED",
+  "HALTED_ENVELOPE_BUDGET",
+  "HALTED_LOOP_BREAKER",
+  "ABORTED_USER_REJECTED",
+]);
+
+export class DurableHtnEngine {
+  readonly sealedFilePath: string;
+  private enc: EncryptedStore | null;
+  private readonly now: () => number;
+  private readonly isGameModeOrThermalActive: () => boolean;
+  private db: DatabaseSync | null = null;
+  private loaded = false;
+  private persistQueue: Promise<void> = Promise.resolve();
+
+  constructor(options: DurableHtnEngineOptions) {
+    this.sealedFilePath = join(options.dataDir, DURABLE_HTN_SEALED_FILE);
+    this.enc = options.encryptedStore ?? null;
+    this.now = options.now ?? Date.now;
+    this.isGameModeOrThermalActive = options.isGameModeOrThermalActive ?? (() => false);
+  }
+
+  setEncryptedStore(enc: EncryptedStore | null): void {
+    if (this.enc !== enc) {
+      this.enc = enc;
+      this.releaseLockedCaches();
+    }
+  }
+
+  releaseLockedCaches(): void {
+    try {
+      this.db?.close();
+    } catch {
+      // already closed
+    }
+    this.db = null;
+    this.loaded = false;
+  }
+
+  private requireEnc(): EncryptedStore {
+    if (!this.enc) throw new DurableHtnError("DURABLE_HTN_LOCKED", "Durable HTN mission store requires an unlocked EncryptedStore.");
+    return this.enc;
+  }
+
+  private requireDb(): DatabaseSync {
+    if (!this.db) throw new DurableHtnError("DURABLE_HTN_LOCKED", "Durable HTN SQLite store is not loaded.");
+    return this.db;
+  }
+
+  private async readSealedDb(): Promise<DatabaseSync | null> {
+    const enc = this.requireEnc();
+    let plain: Buffer;
+    try {
+      plain = await enc.readEncrypted(DURABLE_HTN_SEALED_FILE);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+      throw new DurableHtnError("DURABLE_HTN_STORE_TAMPERED", `Refused ${DURABLE_HTN_SEALED_FILE}: authenticated decryption failed (tampered or wrong key).`);
+    }
+    try {
+      const db = new DatabaseSync(":memory:");
+      db.deserialize(new Uint8Array(plain.buffer, plain.byteOffset, plain.byteLength));
+      db.exec("PRAGMA journal_mode = WAL;");
+      db.exec(SCHEMA_SQL);
+      return db;
+    } finally {
+      plain.fill(0);
+    }
+  }
+
+  async load(): Promise<void> {
+    if (this.db && this.loaded) return;
+    const fromDisk = await this.readSealedDb();
+    const db = fromDisk ?? new DatabaseSync(":memory:");
+    if (!fromDisk) {
+      db.exec("PRAGMA journal_mode = WAL;");
+      db.exec(SCHEMA_SQL);
+    }
+    this.releaseLockedCaches();
+    this.db = db;
+    this.loaded = true;
+  }
+
+  private persist(): Promise<void> {
+    const run = async (): Promise<void> => {
+      const db = this.requireDb();
+      const enc = this.requireEnc();
+      const serialized = db.serialize();
+      try {
+        await enc.writeEncrypted(DURABLE_HTN_SEALED_FILE, Buffer.from(serialized.buffer, serialized.byteOffset, serialized.byteLength));
+      } finally {
+        serialized.fill(0);
+      }
+    };
+    const next = this.persistQueue.then(run);
+    this.persistQueue = next.then(() => undefined, () => undefined);
+    return next;
+  }
+
+  private ensureEnvelopeKeyPair(): MissionEnvelopeKeyPair {
+    const db = this.requireDb();
+    const row = db.prepare("SELECT id, public_key_spki_b64, private_key_pkcs8_b64 FROM envelope_keys LIMIT 1").get() as
+      | { id: string; public_key_spki_b64: string; private_key_pkcs8_b64: string }
+      | undefined;
+    if (row) return { keyId: row.id, publicKeySpkiBase64: row.public_key_spki_b64, privateKeyPkcs8Base64: row.private_key_pkcs8_b64 };
+    const kp = generateMissionEnvelopeKeyPair();
+    db.prepare("INSERT INTO envelope_keys (id, public_key_spki_b64, private_key_pkcs8_b64, created_at_ms) VALUES (?, ?, ?, ?)").run(
+      kp.keyId,
+      kp.publicKeySpkiBase64,
+      kp.privateKeyPkcs8Base64,
+      this.now(),
+    );
+    return kp;
+  }
+
+  private mapEnvelopeError(err: unknown): never {
+    if (err instanceof MissionEnvelopeError) {
+      const codeMap: Record<string, DurableHtnErrorCode> = {
+        ENVELOPE_SIGNATURE_INVALID: "ENVELOPE_SIGNATURE_INVALID",
+        ENVELOPE_KEY_MISMATCH: "ENVELOPE_KEY_MISMATCH",
+        ENVELOPE_WRITE_OUT_OF_BOUNDS: "ENVELOPE_WRITE_OUT_OF_BOUNDS",
+        ENVELOPE_CAPABILITY_DENIED: "ENVELOPE_CAPABILITY_DENIED",
+        ENVELOPE_USER_APPROVAL_REQUIRED: "ENVELOPE_USER_APPROVAL_REQUIRED",
+      };
+      throw new DurableHtnError(codeMap[err.code] ?? "ENVELOPE_SIGNATURE_INVALID", err.message);
+    }
+    throw err;
+  }
+
+  async createMission(options: CreateDurableMissionOptions): Promise<DurableHtnMissionView> {
+    await this.load();
+    const db = this.requireDb();
+    const keyPair = this.ensureEnvelopeKeyPair();
+    const missionId = options.missionId?.trim() || `htn-${randomUUID().slice(0, 12)}`;
+    const at = this.now();
+
+    const envInput: CreateMissionEnvelopeInput = {
+      missionId,
+      title: options.title,
+      goal: options.goal,
+      approvedByUser: options.approvedByUser,
+      approvedAtMs: at,
+      maxDurationMs: Math.min(options.maxDurationMs, MAX_DURABLE_MISSION_DURATION_MS),
+      maxTokens: options.maxTokens,
+      maxLanCalls: options.maxLanCalls,
+      maxRetriesPerNode: Math.min(options.maxRetriesPerNode, MAX_ENVELOPE_RETRIES_PER_NODE),
+      allowedWriteRoots: options.allowedWriteRoots,
+      thermalGameModeAutoPause: true,
+      irreversibilitySuspendGates: true,
+      allowedWorkerCapabilities: options.allowedWorkerCapabilities ?? ALL_LEAF_WORKER_CAPABILITIES,
+    };
+
+    let signed: SignedMissionEnvelope;
+    try {
+      signed = signMissionEnvelope(envInput, keyPair);
+      verifyMissionEnvelope(signed, keyPair.publicKeySpkiBase64);
+    } catch (err) {
+      this.mapEnvelopeError(err);
+    }
+
+    const dagNodes = options.nodes && options.nodes.length > 0
+      ? options.nodes
+      : decomposeGoalToHtnDag({ goal: options.goal, includeIrreversibleSubmitGate: options.includeIrreversibleSubmitGate });
+
+    for (const node of dagNodes) {
+      if (node.estimatedDurationMs <= 0 || node.estimatedDurationMs > MAX_LEAF_NODE_DURATION_MS) {
+        throw new DurableHtnError("INVALID_MISSION_STATE", `Leaf node "${node.nodeId}" duration (${node.estimatedDurationMs} ms) exceeds <= 15 min verifiable leaf cap.`);
+      }
+      try {
+        verifyEnvelopeForLeafDispatch(signed, node.capability, keyPair.publicKeySpkiBase64);
+      } catch (err) {
+        this.mapEnvelopeError(err);
+      }
+    }
+
+    db.prepare(
+      `INSERT INTO missions (mission_id, title, goal, state, envelope_json, envelope_pubkey_b64, created_at_ms, updated_at_ms, elapsed_virtual_ms, tokens_used, lan_calls_used, replan_count)
+       VALUES (?, ?, ?, 'READY', ?, ?, ?, ?, 0, 0, 0, 0)`,
+    ).run(missionId, signed.payload.title, signed.payload.goal, JSON.stringify(signed), keyPair.publicKeySpkiBase64, at, at);
+
+    const insertNode = db.prepare(
+      `INSERT INTO dag_nodes (mission_id, node_id, seq, title, capability, depends_on_json, estimated_duration_ms, state, retries, max_retries, irreversible_gate, approval_status, scoped_inputs_json)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, 'none', ?)`,
+    );
+    dagNodes.forEach((node, idx) => {
+      insertNode.run(missionId, node.nodeId, idx, node.title, node.capability, JSON.stringify(node.dependsOn ?? []), Math.trunc(node.estimatedDurationMs), signed.payload.maxRetriesPerNode, node.irreversibleGate ? 1 : 0, JSON.stringify(node.scopedInputs ?? {}));
+    });
+    await this.persist();
+    return this.buildMissionView(missionId);
+  }
+
+  private loadMissionRow(missionId: string): MissionRow {
+    const row = this.requireDb().prepare("SELECT * FROM missions WHERE mission_id = ?").get(missionId) as MissionRow | undefined;
+    if (!row) throw new DurableHtnError("MISSION_NOT_FOUND", `Durable mission "${missionId}" not found.`);
+    return row;
+  }
+
+  private parseAndVerifyMissionEnvelope(row: MissionRow): SignedMissionEnvelope {
+    try {
+      const envelope = JSON.parse(row.envelope_json) as SignedMissionEnvelope;
+      verifyMissionEnvelope(envelope, row.envelope_pubkey_b64);
+      return envelope;
+    } catch (err) {
+      this.mapEnvelopeError(err);
+    }
+  }
+
+  private loadNodes(missionId: string): DagNodeRow[] {
+    return this.requireDb().prepare("SELECT * FROM dag_nodes WHERE mission_id = ? ORDER BY seq ASC").all(missionId) as unknown as DagNodeRow[];
+  }
+
+  async stepMission(missionId: string, workerExecutor: LeafWorkerExecutor): Promise<StepMissionResult> {
+    await this.load();
+    const db = this.requireDb();
+    const row = this.loadMissionRow(missionId);
+    const envelope = this.parseAndVerifyMissionEnvelope(row);
+
+    if (TERMINAL_STATES.has(row.state)) {
+      return { missionId, state: row.state, executedNodeId: null, outcome: row.state === "COMPLETED" ? "mission_completed" : "no_ready_node", message: `Mission is already in terminal/suspended state ${row.state}.`, mission: this.buildMissionView(missionId) };
+    }
+
+    if (envelope.payload.thermalGameModeAutoPause && this.isGameModeOrThermalActive()) {
+      db.prepare("UPDATE missions SET state = 'PAUSED_THERMAL_GAME_MODE', updated_at_ms = ? WHERE mission_id = ?").run(this.now(), missionId);
+      await this.persist();
+      return { missionId, state: "PAUSED_THERMAL_GAME_MODE", executedNodeId: null, outcome: "paused_thermal_game_mode", message: "Mission auto-paused due to active Game Mode or thermal throttle.", mission: this.buildMissionView(missionId) };
+    }
+
+    const budgetCheck = checkMissionEnvelopeBudgets(envelope, { elapsedDurationMs: row.elapsed_virtual_ms, tokensUsed: row.tokens_used, lanCallsUsed: row.lan_calls_used });
+    if (!budgetCheck.ok) {
+      db.prepare("UPDATE missions SET state = 'HALTED_ENVELOPE_BUDGET', halt_reason = ?, updated_at_ms = ? WHERE mission_id = ?").run(budgetCheck.reason, this.now(), missionId);
+      await this.persist();
+      return { missionId, state: "HALTED_ENVELOPE_BUDGET", executedNodeId: null, outcome: "halted_envelope_budget", message: budgetCheck.reason ?? "Mission envelope budget exceeded.", mission: this.buildMissionView(missionId) };
+    }
+
+    const nodes = this.loadNodes(missionId);
+    const completedIds = new Set(nodes.filter((n) => n.state === "completed" || n.state === "replan_replaced").map((n) => n.node_id));
+    const nextNode = nodes.find((n) => {
+      if (n.state !== "pending" && n.state !== "running" && n.state !== "awaiting_approval") return false;
+      const deps = JSON.parse(n.depends_on_json) as string[];
+      return deps.every((d) => completedIds.has(d));
+    });
+
+    if (!nextNode) {
+      const allDone = nodes.every((n) => n.state === "completed" || n.state === "replan_replaced");
+      if (allDone) {
+        db.prepare("UPDATE missions SET state = 'COMPLETED', updated_at_ms = ? WHERE mission_id = ?").run(this.now(), missionId);
+        await this.persist();
+        return { missionId, state: "COMPLETED", executedNodeId: null, outcome: "mission_completed", message: "All verifiable HTN leaf nodes completed cleanly.", mission: this.buildMissionView(missionId) };
+      }
+      return { missionId, state: row.state, executedNodeId: null, outcome: "no_ready_node", message: "No ready HTN leaf node available.", mission: this.buildMissionView(missionId) };
+    }
+
+    if (envelope.payload.irreversibilitySuspendGates && nextNode.irreversible_gate === 1 && nextNode.approval_status !== "approved") {
+      const at = this.now();
+      db.prepare("UPDATE dag_nodes SET state = 'awaiting_approval', approval_status = 'pending', approval_reason = ? WHERE mission_id = ? AND node_id = ?").run(
+        `Irreversible external action "${nextNode.title}" parked in AWAITING_USER_APPROVAL until explicit user approval.`,
+        missionId,
+        nextNode.node_id,
+      );
+      db.prepare("UPDATE missions SET state = 'AWAITING_USER_APPROVAL', updated_at_ms = ? WHERE mission_id = ?").run(at, missionId);
+      await this.persist();
+      return { missionId, state: "AWAITING_USER_APPROVAL", executedNodeId: nextNode.node_id, outcome: "awaiting_user_approval", message: `Node "${nextNode.node_id}" parked in AWAITING_USER_APPROVAL (irreversibility suspend gate).`, mission: this.buildMissionView(missionId) };
+    }
+
+    try {
+      verifyEnvelopeForLeafDispatch(envelope, nextNode.capability, row.envelope_pubkey_b64);
+    } catch (err) {
+      this.mapEnvelopeError(err);
+    }
+
+    const wsInspect = inspectWorkspaceRoots(envelope);
+    if (wsInspect.symlinkViolations.length > 0) {
+      return this.suspendForEnvelopeViolation(missionId, nextNode.node_id, wsInspect.symlinkViolations.join("; "));
+    }
+
+    const attempt = nextNode.retries + 1;
+    const startAt = this.now();
+    db.prepare("UPDATE dag_nodes SET state = 'running', started_at_ms = COALESCE(started_at_ms, ?) WHERE mission_id = ? AND node_id = ?").run(startAt, missionId, nextNode.node_id);
+    db.prepare("UPDATE missions SET state = 'RUNNING', updated_at_ms = ? WHERE mission_id = ?").run(startAt, missionId);
+    await this.persist();
+
+    const priorNodeSummaries: Record<string, string> = {};
+    for (const n of nodes) {
+      if (n.state === "completed" && n.last_output_summary) priorNodeSummaries[n.node_id] = n.last_output_summary.slice(0, 240);
+    }
+
+    let envelopeViolationMessage: string | null = null;
+    const workerCtx: LeafWorkerContext = {
+      missionId,
+      nodeId: nextNode.node_id,
+      nodeTitle: nextNode.title,
+      capability: nextNode.capability,
+      attempt,
+      allowedWriteRoots: envelope.payload.allowedWriteRoots,
+      scopedInputs: JSON.parse(nextNode.scoped_inputs_json) as Record<string, unknown>,
+      groundTruthWorkspaceFingerprint: wsInspect.fingerprint,
+      priorNodeSummaries,
+      assertWriteWithinEnvelope: (targetPath: string): string => {
+        try {
+          return assertPathWithinMissionEnvelope(envelope, targetPath);
+        } catch (err) {
+          envelopeViolationMessage = err instanceof Error ? err.message : String(err);
+          throw err;
+        }
+      },
+      executeNonIdempotentEffect: async <T = unknown>(req: NonIdempotentEffectRequest<T>): Promise<NonIdempotentEffectResult<T>> => {
+        const key = req.idempotencyKey.trim();
+        if (!key) throw new DurableHtnError("INVALID_MISSION_STATE", "idempotencyKey must be non-empty.");
+        const existing = db.prepare("SELECT state, result_json FROM idempotency_keys WHERE idempotency_key = ?").get(key) as
+          | { state: string; result_json: string | null }
+          | undefined;
+        if (existing?.state === "committed") {
+          return { replayedFromLedger: true, idempotencyKey: key, result: existing.result_json ? (JSON.parse(existing.result_json) as T) : (undefined as T) };
+        }
+        if (req.effectKind === "fs_write" || req.target.startsWith("/") || /^[A-Za-z]:[\\/]/.test(req.target)) {
+          const check = checkPathWithinMissionEnvelope(envelope, req.target);
+          if (!check.allowed) {
+            envelopeViolationMessage = check.reason ?? `Out-of-envelope write: ${req.target}`;
+            throw new MissionEnvelopeError("ENVELOPE_WRITE_OUT_OF_BOUNDS", envelopeViolationMessage);
+          }
+        }
+        const payloadSha = sha256Hex(JSON.stringify(req.payload ?? null));
+        const result = await req.execute();
+        const committedAt = this.now();
+        db.prepare(
+          `INSERT INTO idempotency_keys (idempotency_key, mission_id, node_id, effect_kind, target, payload_sha256, state, result_json, committed_at_ms)
+           VALUES (?, ?, ?, ?, ?, ?, 'committed', ?, ?)
+           ON CONFLICT(idempotency_key) DO UPDATE SET state = 'committed', result_json = excluded.result_json, committed_at_ms = excluded.committed_at_ms`,
+        ).run(key, missionId, nextNode.node_id, req.effectKind, req.target, payloadSha, JSON.stringify(result ?? null), committedAt);
+        db.prepare(
+          `INSERT INTO side_effect_ledger (ledger_id, mission_id, node_id, idempotency_key, effect_kind, target, reversible, status, detail, created_at_ms)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 'committed', ?, ?)`,
+        ).run(`se-${randomUUID().slice(0, 12)}`, missionId, nextNode.node_id, key, req.effectKind, req.target, req.reversible ? 1 : 0, `Committed ${req.effectKind} on ${req.target}`, committedAt);
+        await this.persist();
+        if (req.onAfterCommitBeforeAck) await req.onAfterCommitBeforeAck();
+        return { replayedFromLedger: false, idempotencyKey: key, result };
+      },
+    };
+
+    let outcome: LeafWorkerOutcome;
+    try {
+      outcome = await workerExecutor(workerCtx);
+    } catch (err) {
+      if (err instanceof MissionEnvelopeError && err.code === "ENVELOPE_WRITE_OUT_OF_BOUNDS") {
+        return this.suspendForEnvelopeViolation(missionId, nextNode.node_id, envelopeViolationMessage ?? err.message);
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      outcome = { ok: false, summary: msg, errorMessage: msg };
+    }
+
+    for (const wp of outcome.writtenPaths ?? []) {
+      const check = checkPathWithinMissionEnvelope(envelope, wp);
+      if (!check.allowed) {
+        return this.suspendForEnvelopeViolation(missionId, nextNode.node_id, check.reason ?? `Worker reported out-of-envelope write "${wp}".`);
+      }
+    }
+
+    const doneAt = this.now();
+    const deltaVirtualMs = Math.max(0, Math.trunc(outcome.durationVirtualMs ?? nextNode.estimated_duration_ms));
+    const deltaTokens = Math.max(0, Math.trunc(outcome.tokensUsed ?? 1_500));
+    const deltaLanCalls = Math.max(0, Math.trunc(outcome.lanCallsUsed ?? 0));
+    db.prepare("UPDATE missions SET elapsed_virtual_ms = elapsed_virtual_ms + ?, tokens_used = tokens_used + ?, lan_calls_used = lan_calls_used + ?, updated_at_ms = ? WHERE mission_id = ?").run(
+      deltaVirtualMs,
+      deltaTokens,
+      deltaLanCalls,
+      doneAt,
+      missionId,
+    );
+
+    if (outcome.ok) {
+      const actionHash = sha256Hex(`${nextNode.node_id}:ok:${outcome.actionSignature ?? outcome.summary}`).slice(0, 20);
+      db.prepare("UPDATE dag_nodes SET state = 'completed', last_output_summary = ?, finished_at_ms = ? WHERE mission_id = ? AND node_id = ?").run(outcome.summary.slice(0, 400), doneAt, missionId, nextNode.node_id);
+      db.prepare("INSERT INTO node_checkpoints (checkpoint_id, mission_id, node_id, attempt, status, action_hash, error_hash, workspace_fingerprint, summary, created_at_ms) VALUES (?, ?, ?, ?, 'completed', ?, NULL, ?, ?, ?)").run(
+        `cp-${randomUUID().slice(0, 12)}`, missionId, nextNode.node_id, attempt, actionHash, wsInspect.fingerprint, outcome.summary.slice(0, 300), doneAt,
+      );
+      const allDone = this.loadNodes(missionId).every((n) => n.state === "completed" || n.state === "replan_replaced");
+      const nextState: DurableMissionState = allDone ? "COMPLETED" : "READY";
+      db.prepare("UPDATE missions SET state = ?, updated_at_ms = ? WHERE mission_id = ?").run(nextState, doneAt, missionId);
+      await this.persist();
+      return {
+        missionId,
+        state: nextState,
+        executedNodeId: nextNode.node_id,
+        outcome: allDone ? "mission_completed" : "node_completed",
+        message: allDone ? `Node "${nextNode.node_id}" finished; mission COMPLETED cleanly.` : `Node "${nextNode.node_id}" completed (${outcome.summary.slice(0, 120)}).`,
+        mission: this.buildMissionView(missionId),
+      };
+    }
+
+    const errorHash = sha256Hex(`${nextNode.node_id}:${outcome.actionSignature ?? "fail"}:${outcome.errorMessage ?? outcome.summary}`).slice(0, 24);
+    const nextRetries = nextNode.retries + 1;
+    db.prepare("INSERT INTO node_checkpoints (checkpoint_id, mission_id, node_id, attempt, status, action_hash, error_hash, workspace_fingerprint, summary, created_at_ms) VALUES (?, ?, ?, ?, 'failed', ?, ?, ?, ?, ?)").run(
+      `cp-${randomUUID().slice(0, 12)}`, missionId, nextNode.node_id, attempt, errorHash, errorHash, wsInspect.fingerprint, (outcome.errorMessage ?? outcome.summary).slice(0, 300), doneAt,
+    );
+    const repeatedCount = Number((db.prepare("SELECT COUNT(*) AS n FROM node_checkpoints WHERE mission_id = ? AND node_id = ? AND error_hash = ?").get(missionId, nextNode.node_id, errorHash) as { n: number })?.n ?? 0);
+
+    if (repeatedCount >= LOOP_BREAKER_THRESHOLD || nextRetries > nextNode.max_retries) {
+      const refreshed = this.loadMissionRow(missionId);
+      if (refreshed.replan_count < MAX_BOUNDED_REPLANS) {
+        const nextReplan = refreshed.replan_count + 1;
+        const recoveryNodeId = `${nextNode.node_id}-replan-${nextReplan}`;
+        db.prepare("UPDATE dag_nodes SET state = 'replan_replaced', retries = ?, last_error_hash = ?, last_output_summary = ? WHERE mission_id = ? AND node_id = ?").run(
+          nextRetries, errorHash, `Loop breaker triggered (${repeatedCount}x hash ${errorHash.slice(0, 8)}); replaced by ${recoveryNodeId}.`, missionId, nextNode.node_id,
+        );
+        for (const candidate of nodes) {
+          const deps = JSON.parse(candidate.depends_on_json) as string[];
+          if (deps.includes(nextNode.node_id)) {
+            db.prepare("UPDATE dag_nodes SET depends_on_json = ? WHERE mission_id = ? AND node_id = ?").run(
+              JSON.stringify(deps.map((d) => (d === nextNode.node_id ? recoveryNodeId : d))), missionId, candidate.node_id,
+            );
+          }
+        }
+        db.prepare(
+          `INSERT INTO dag_nodes (mission_id, node_id, seq, title, capability, depends_on_json, estimated_duration_ms, state, retries, max_retries, irreversible_gate, approval_status, scoped_inputs_json)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?, ?)`,
+        ).run(
+          missionId, recoveryNodeId, nextNode.seq, `Bounded replan #${nextReplan}: ${nextNode.title}`, nextNode.capability,
+          nextNode.depends_on_json, Math.min(nextNode.estimated_duration_ms, MAX_LEAF_NODE_DURATION_MS), nextNode.max_retries,
+          nextNode.irreversible_gate, nextNode.approval_status,
+          JSON.stringify({ ...(JSON.parse(nextNode.scoped_inputs_json) as Record<string, unknown>), replannedFrom: nextNode.node_id, avoidErrorHash: errorHash }),
+        );
+        db.prepare("UPDATE missions SET state = 'READY', replan_count = ?, updated_at_ms = ? WHERE mission_id = ?").run(nextReplan, doneAt, missionId);
+        await this.persist();
+        return { missionId, state: "READY", executedNodeId: nextNode.node_id, outcome: "loop_breaker_replanned", message: `Loop breaker halted "${nextNode.node_id}" after ${repeatedCount}x hash and scheduled bounded replan "${recoveryNodeId}".`, mission: this.buildMissionView(missionId) };
+      }
+
+      const haltMsg = `Loop breaker halted mission cleanly after ${repeatedCount}x hash on "${nextNode.node_id}" (bounded replan cap ${MAX_BOUNDED_REPLANS} reached).`;
+      db.prepare("UPDATE dag_nodes SET state = 'loop_halted', retries = ?, last_error_hash = ?, last_output_summary = ? WHERE mission_id = ? AND node_id = ?").run(nextRetries, errorHash, haltMsg, missionId, nextNode.node_id);
+      db.prepare("UPDATE missions SET state = 'HALTED_LOOP_BREAKER', halt_reason = ?, updated_at_ms = ? WHERE mission_id = ?").run(haltMsg, doneAt, missionId);
+      await this.persist();
+      return { missionId, state: "HALTED_LOOP_BREAKER", executedNodeId: nextNode.node_id, outcome: "loop_breaker_halted", message: haltMsg, mission: this.buildMissionView(missionId) };
+    }
+
+    db.prepare("UPDATE dag_nodes SET state = 'pending', retries = ?, last_error_hash = ?, last_output_summary = ? WHERE mission_id = ? AND node_id = ?").run(
+      nextRetries, errorHash, `Retry ${nextRetries}/${nextNode.max_retries}: ${(outcome.errorMessage ?? outcome.summary).slice(0, 200)}`, missionId, nextNode.node_id,
+    );
+    db.prepare("UPDATE missions SET state = 'READY', updated_at_ms = ? WHERE mission_id = ?").run(doneAt, missionId);
+    await this.persist();
+    return { missionId, state: "READY", executedNodeId: nextNode.node_id, outcome: "node_retry_scheduled", message: `Node "${nextNode.node_id}" scheduled retry ${nextRetries}/${nextNode.max_retries}.`, mission: this.buildMissionView(missionId) };
+  }
+
+  private async suspendForEnvelopeViolation(missionId: string, nodeId: string, detail: string): Promise<StepMissionResult> {
+    const db = this.requireDb();
+    const at = this.now();
+    db.prepare("UPDATE dag_nodes SET state = 'failed', last_output_summary = ? WHERE mission_id = ? AND node_id = ?").run(`ENVELOPE_VIOLATION: ${detail.slice(0, 300)}`, missionId, nodeId);
+    db.prepare("INSERT INTO side_effect_ledger (ledger_id, mission_id, node_id, idempotency_key, effect_kind, target, reversible, status, detail, created_at_ms) VALUES (?, ?, ?, NULL, 'envelope_violation_blocked', 'out_of_bounds', 1, 'blocked', ?, ?)").run(
+      `se-${randomUUID().slice(0, 12)}`, missionId, nodeId, detail.slice(0, 400), at,
+    );
+    db.prepare("UPDATE missions SET state = 'ENVELOPE_VIOLATION_SUSPENDED', halt_reason = 'ENVELOPE_WRITE_OUT_OF_BOUNDS', violation_detail = ?, updated_at_ms = ? WHERE mission_id = ?").run(detail.slice(0, 400), at, missionId);
+    await this.persist();
+    return { missionId, state: "ENVELOPE_VIOLATION_SUSPENDED", executedNodeId: nodeId, outcome: "envelope_violation_suspended", message: `KILL CRITERION TRIGGERED: ${detail}`, mission: this.buildMissionView(missionId) };
+  }
+
+  async resolveApproval(missionId: string, nodeId: string, decision: "approve" | "reject"): Promise<DurableHtnMissionView> {
+    if (decision !== "approve" && decision !== "reject") {
+      throw new DurableHtnError("INVALID_MISSION_STATE", "Approval decision must be exact 'approve' or 'reject'.");
+    }
+    await this.load();
+    const db = this.requireDb();
+    const row = this.loadMissionRow(missionId);
+    this.parseAndVerifyMissionEnvelope(row);
+    if (row.state !== "AWAITING_USER_APPROVAL") {
+      throw new DurableHtnError(
+        "INVALID_MISSION_STATE",
+        `Cannot resolve approval while mission "${missionId}" is in state "${row.state}" (expected AWAITING_USER_APPROVAL).`,
+      );
+    }
+    const node = db.prepare("SELECT * FROM dag_nodes WHERE mission_id = ? AND node_id = ?").get(missionId, nodeId) as DagNodeRow | undefined;
+    if (!node) throw new DurableHtnError("NODE_NOT_FOUND", `Node "${nodeId}" not found in mission "${missionId}".`);
+    if (node.irreversible_gate !== 1 || node.state !== "awaiting_approval") {
+      throw new DurableHtnError(
+        "INVALID_MISSION_STATE",
+        `Node "${nodeId}" is not parked at an irreversible approval gate (state="${node.state}", gate=${node.irreversible_gate}).`,
+      );
+    }
+    const at = this.now();
+    if (decision === "approve") {
+      db.prepare("UPDATE dag_nodes SET state = 'pending', approval_status = 'approved', approval_reason = 'Approved by user' WHERE mission_id = ? AND node_id = ?").run(missionId, nodeId);
+      db.prepare("UPDATE missions SET state = 'READY', updated_at_ms = ? WHERE mission_id = ?").run(at, missionId);
+    } else {
+      db.prepare("UPDATE dag_nodes SET state = 'rejected', approval_status = 'rejected', approval_reason = 'Rejected by user' WHERE mission_id = ? AND node_id = ?").run(missionId, nodeId);
+      db.prepare("UPDATE missions SET state = 'ABORTED_USER_REJECTED', halt_reason = 'Irreversible gate rejected by user', updated_at_ms = ? WHERE mission_id = ?").run(at, missionId);
+    }
+    await this.persist();
+    return this.buildMissionView(missionId);
+  }
+
+  async reconcileMissionGroundTruth(missionId: string): Promise<GroundTruthReconcileResult> {
+    await this.load();
+    const db = this.requireDb();
+    const row = this.loadMissionRow(missionId);
+    const envelope = this.parseAndVerifyMissionEnvelope(row);
+    const ws = inspectWorkspaceRoots(envelope);
+    const violations = [...ws.symlinkViolations];
+
+    const ledgerRows = db.prepare("SELECT effect_kind, target, status FROM side_effect_ledger WHERE mission_id = ?").all(missionId) as { effect_kind: string; target: string; status: string }[];
+    for (const entry of ledgerRows) {
+      if (entry.status === "blocked") continue;
+      if (entry.effect_kind === "fs_write" || entry.target.startsWith("/")) {
+        const check = checkPathWithinMissionEnvelope(envelope, entry.target);
+        if (!check.allowed) violations.push(check.reason ?? `Recorded side effect outside CoW bounds: ${entry.target}`);
+      }
+    }
+    if (violations.length > 0 && row.state !== "ENVELOPE_VIOLATION_SUSPENDED") {
+      db.prepare("UPDATE missions SET state = 'ENVELOPE_VIOLATION_SUSPENDED', halt_reason = 'RECONCILER_ENVELOPE_VIOLATION', violation_detail = ?, updated_at_ms = ? WHERE mission_id = ?").run(violations.join("; ").slice(0, 400), this.now(), missionId);
+      await this.persist();
+    }
+    const updated = this.loadMissionRow(missionId);
+    return { ok: violations.length === 0, missionId, state: updated.state, workspaceFingerprint: ws.fingerprint, checkedPaths: ws.checkedPaths, violations };
+  }
+
+  async listMissions(): Promise<DurableHtnMissionView[]> {
+    await this.load();
+    const rows = this.requireDb().prepare("SELECT mission_id FROM missions ORDER BY updated_at_ms DESC").all() as { mission_id: string }[];
+    return rows.map((r) => this.buildMissionView(r.mission_id));
+  }
+
+  async getMission(missionId: string): Promise<DurableHtnMissionView> {
+    await this.load();
+    return this.buildMissionView(missionId);
+  }
+
+  async getStorageStatus(): Promise<DurableHtnStorageView> {
+    const persisted = existsSync(this.sealedFilePath);
+    const sealedBytes = persisted ? statSync(this.sealedFilePath).size : 0;
+    if (!this.db || !this.loaded) {
+      return { sealedFile: DURABLE_HTN_SEALED_FILE, persisted, sealedBytes, missionCount: 0, totalSideEffectsLogged: 0, totalIdempotencyKeys: 0 };
+    }
+    const db = this.db;
+    return {
+      sealedFile: DURABLE_HTN_SEALED_FILE,
+      persisted,
+      sealedBytes,
+      missionCount: Number((db.prepare("SELECT COUNT(*) AS n FROM missions").get() as { n: number })?.n ?? 0),
+      totalSideEffectsLogged: Number((db.prepare("SELECT COUNT(*) AS n FROM side_effect_ledger").get() as { n: number })?.n ?? 0),
+      totalIdempotencyKeys: Number((db.prepare("SELECT COUNT(*) AS n FROM idempotency_keys").get() as { n: number })?.n ?? 0),
+    };
+  }
+
+  private buildMissionView(missionId: string): DurableHtnMissionView {
+    const db = this.requireDb();
+    const row = this.loadMissionRow(missionId);
+    const envelope = JSON.parse(row.envelope_json) as SignedMissionEnvelope;
+    let signatureVerified: boolean;
+    try {
+      verifyMissionEnvelope(envelope, row.envelope_pubkey_b64);
+      signatureVerified = true;
+    } catch {
+      signatureVerified = false;
+    }
+    const nodes: DurableHtnNodeView[] = this.loadNodes(missionId).map((n) => ({
+      nodeId: n.node_id,
+      seq: n.seq,
+      title: n.title,
+      capability: n.capability,
+      estimatedDurationMs: n.estimated_duration_ms,
+      state: n.state,
+      retries: n.retries,
+      maxRetries: n.max_retries,
+      irreversibleGate: n.irreversible_gate === 1,
+      approvalStatus: n.approval_status,
+      lastOutputSummary: n.last_output_summary,
+    }));
+    const pendingGate = nodes.find((n) => n.state === "awaiting_approval")?.nodeId ?? null;
+    const keyCount = Number((db.prepare("SELECT COUNT(*) AS n FROM idempotency_keys WHERE mission_id = ?").get(missionId) as { n: number })?.n ?? 0);
+    const ledgerCount = Number((db.prepare("SELECT COUNT(*) AS n FROM side_effect_ledger WHERE mission_id = ?").get(missionId) as { n: number })?.n ?? 0);
+    const loopCount = nodes.filter((n) => n.state === "loop_halted" || n.state === "replan_replaced").length;
+    return {
+      missionId: row.mission_id,
+      title: row.title,
+      goal: row.goal,
+      state: row.state,
+      elapsedVirtualMs: row.elapsed_virtual_ms,
+      tokensUsed: row.tokens_used,
+      lanCallsUsed: row.lan_calls_used,
+      replanCount: row.replan_count,
+      haltReason: row.halt_reason,
+      violationDetail: row.violation_detail,
+      envelope: {
+        missionId: envelope.payload.missionId,
+        keyId: envelope.keyId,
+        canonicalSha256Prefix: envelope.canonicalSha256.slice(0, 16),
+        signatureVerified,
+        maxDurationMs: envelope.payload.maxDurationMs,
+        maxTokens: envelope.payload.maxTokens,
+        maxLanCalls: envelope.payload.maxLanCalls,
+        maxRetriesPerNode: envelope.payload.maxRetriesPerNode,
+        allowedWriteRoots: envelope.payload.allowedWriteRoots,
+        thermalGameModeAutoPause: envelope.payload.thermalGameModeAutoPause,
+        irreversibilitySuspendGates: envelope.payload.irreversibilitySuspendGates,
+      },
+      nodes,
+      pendingApprovalNodeId: pendingGate,
+      idempotencyKeyCount: keyCount,
+      sideEffectLedgerCount: ledgerCount,
+      loopBreakerTriggerCount: loopCount,
+      updatedAtMs: row.updated_at_ms,
+    };
+  }
+}

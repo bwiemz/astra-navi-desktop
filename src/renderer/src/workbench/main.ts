@@ -16,6 +16,7 @@ import type { ComputerUseSnapshotView } from "../../../shared/v72ComputerUseIpc.
 import type { VisionVpiSnapshotView } from "../../../shared/v73VisionVpiIpc.ts";
 import type { HardwareAuthSdJwtSnapshotView } from "../../../shared/v80HardwareAuthSdJwtIpc.ts";
 import type { HomeClusterSnapshotView } from "../../../shared/v82HomeClusterIpc.ts";
+import type { DurableHtnSnapshotView } from "../../../shared/v83DurableHtnIpc.ts";
 import { WORKBENCH_TABS, type WorkbenchBridge, type WorkbenchTab } from "../../../shared/workbench.ts";
 import { renderMemoryPanel } from "../mission-control/memory.ts";
 import { renderMissionsPanel } from "../mission-control/missions.ts";
@@ -98,6 +99,7 @@ let lastComputerUse: ComputerUseSnapshotView | null = null;
 let lastVisionVpi: VisionVpiSnapshotView | null = null;
 let lastCredentials: HardwareAuthSdJwtSnapshotView | null = null;
 let lastHomeCluster: HomeClusterSnapshotView | null = null;
+let lastDurableHtn: DurableHtnSnapshotView | null = null;
 const homeClusterUiState: HomeClusterUiState = {
   lastSelfTestSummary: null,
   byoKind: "exo_byo",
@@ -453,6 +455,15 @@ function renderAll(): void {
       agentQueue: lastMc.agentQueue,
       workspaces: lastMc.workspaces,
       workflows: lastMc.workflows,
+      durableHtn: lastDurableHtn,
+      durableHtnActions: {
+        bridge: window.workbench.durableHtn,
+        setStatus,
+        refresh: async () => {
+          lastDurableHtn = await window.workbench.durableHtn.getSnapshot();
+          renderAll();
+        },
+      },
     },
   );
   repairsHost = document.createElement("div");
@@ -617,6 +628,7 @@ async function refresh(): Promise<void> {
       computerUseRes,
       visionVpiRes,
       credentialsRes,
+      durableHtnRes,
     ] = await Promise.allSettled([
       window.workbench.missionControl.getSnapshot(),
       window.workbench.studioTools.getPolicyComposerSnapshot(),
@@ -631,7 +643,9 @@ async function refresh(): Promise<void> {
       window.workbench.computerUse.getSnapshot(),
       window.workbench.visionVpi.getSnapshot(),
       window.workbench.credentials.getSnapshot(),
+      window.workbench.durableHtn.getSnapshot(),
     ]);
+    if (durableHtnRes.status === "fulfilled") lastDurableHtn = durableHtnRes.value;
     if (mcRes.status === "fulfilled") lastMc = mcRes.value as MissionControlM4Snapshot;
     if (policyRes.status === "fulfilled") lastPolicy = policyRes.value;
     if (xrayRes.status === "fulfilled") lastXray = xrayRes.value;

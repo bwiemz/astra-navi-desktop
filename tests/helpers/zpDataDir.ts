@@ -854,6 +854,10 @@ export const SEALED_FILES: readonly (readonly [string, string])[] = [
     "cluster-failover",
     "her machine-local encrypted SQLite home-cluster turn/tool failover checkpoints and per-node circuit-breaker history",
   ],
+  [
+    "durable-htn-missions",
+    "her machine-local encrypted SQLite-WAL multi-hour durable HTN mission DAGs, Ed25519 signed envelopes, idempotency keys, and side-effect ledger",
+  ],
   ["skill-evolution-ledger", "her local-only Ed25519-signed evolved skill generation ledger"],
   ["skill-evolution-signing-key", "her local-only Ed25519 key for signing evolved skill generations"],
   ["durable-execution", "her durable job queue and workflow execution checkpoints"],
