@@ -73,6 +73,7 @@ import {
   createSpatialMemoryHandlers,
   type SpatialMemoryController,
 } from "./spatialMemoryHandlers.ts";
+import { createHomeClusterHandlers, type HomeClusterController } from "./homeClusterHandlers.ts";
 import {
   createVisionVpiHandlers,
   type VisionVpiController,
@@ -129,6 +130,7 @@ export interface V5RuntimeHandlers {
   readonly realtimeReflex: RealtimeReflexController;
   readonly hardwareAuthConcierge: HardwareAuthConciergeController;
   readonly spatialMemory: SpatialMemoryController;
+  readonly homeCluster: HomeClusterController;
   buildRpcHandlers(): Record<string, DaemonRpcHandler>;
 }
 
@@ -256,6 +258,12 @@ export function createV5RuntimeHandlers(deps: V5RuntimeWiringDeps): V5RuntimeHan
     ...(deps.getMemoryOs ? { getMemoryOs: deps.getMemoryOs } : {}),
     ...(deps.getErasureReceiptStore ? { getErasureReceiptStore: deps.getErasureReceiptStore } : {}),
   });
+  const homeCluster = createHomeClusterHandlers({
+    config: deps.config,
+    dataPath: deps.dataPath,
+    getEncryptedStore: deps.getEncryptedStore,
+    isLocked: deps.isLocked,
+  });
   return {
     roomProtocols,
     worldProactivity,
@@ -270,6 +278,7 @@ export function createV5RuntimeHandlers(deps: V5RuntimeWiringDeps): V5RuntimeHan
     realtimeReflex,
     hardwareAuthConcierge,
     spatialMemory,
+    homeCluster,
     buildRpcHandlers: () => ({
       ...roomProtocols.buildRpcHandlers(),
       ...worldProactivity.buildRpcHandlers(),
@@ -284,6 +293,7 @@ export function createV5RuntimeHandlers(deps: V5RuntimeWiringDeps): V5RuntimeHan
       ...realtimeReflex.buildRpcHandlers(),
       ...hardwareAuthConcierge.buildRpcHandlers(),
       ...spatialMemory.buildRpcHandlers(),
+      ...homeCluster.buildRpcHandlers(),
     }),
   };
 }

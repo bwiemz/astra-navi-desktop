@@ -99,6 +99,12 @@ import type {
   SdJwtPreviewDisclosureRequest,
   SdJwtVerifyPresentationRequest,
 } from "../shared/v80HardwareAuthSdJwtIpc.ts";
+import type {
+  HomeClusterActionResult,
+  HomeClusterByoEndpointRequest,
+  HomeClusterSnapshotView,
+  HomeClusterWorkbenchBridge,
+} from "../shared/v82HomeClusterIpc.ts";
 import { WORKBENCH_TABS, type WorkbenchBridge, type WorkbenchTab } from "../shared/workbench.ts";
 
 const VALID_TABS = new Set<string>(WORKBENCH_TABS.map((t) => t.id));
@@ -374,6 +380,24 @@ const credentials: HardwareAuthSdJwtWorkbenchBridge = {
     ipcRenderer.invoke("hardware-auth-sdjwt:run-self-test") as Promise<HardwareAuthSdJwtActionResult>,
 };
 
+const homeCluster: HomeClusterWorkbenchBridge = {
+  getSnapshot: () => ipcRenderer.invoke("home-cluster:snapshot") as Promise<HomeClusterSnapshotView>,
+  startLoopbackRing: () =>
+    ipcRenderer.invoke("home-cluster:start-loopback-ring") as Promise<HomeClusterActionResult>,
+  runRingInference: (prompt?: string) =>
+    ipcRenderer.invoke("home-cluster:run-ring-inference", prompt) as Promise<HomeClusterActionResult>,
+  simulateDropFailover: (nodeId?: string) =>
+    ipcRenderer.invoke("home-cluster:simulate-drop-failover", nodeId) as Promise<HomeClusterActionResult>,
+  recordThermalEvent: (nodeId: string) =>
+    ipcRenderer.invoke("home-cluster:record-thermal-event", nodeId) as Promise<HomeClusterActionResult>,
+  resetCircuit: (nodeId: string) =>
+    ipcRenderer.invoke("home-cluster:reset-circuit", nodeId) as Promise<HomeClusterActionResult>,
+  registerByoEndpoint: (request: HomeClusterByoEndpointRequest) =>
+    ipcRenderer.invoke("home-cluster:register-byo-endpoint", request) as Promise<HomeClusterActionResult>,
+  runSelfTest: () => ipcRenderer.invoke("home-cluster:run-self-test") as Promise<HomeClusterActionResult>,
+  teardownRing: () => ipcRenderer.invoke("home-cluster:teardown-ring") as Promise<HomeClusterActionResult>,
+};
+
 const workbench: WorkbenchBridge = {
   missionControl,
   studioTools,
@@ -386,6 +410,7 @@ const workbench: WorkbenchBridge = {
   computerUse,
   visionVpi,
   credentials,
+  homeCluster,
   onSelectTab: (cb: (tab: WorkbenchTab) => void) => {
     const listener = (_event: Electron.IpcRendererEvent, tab: string): void => {
       if (VALID_TABS.has(tab)) cb(tab as WorkbenchTab);
@@ -412,3 +437,4 @@ contextBridge.exposeInMainWorld("subWorkerCowControl", subWorkerCow);
 contextBridge.exposeInMainWorld("computerUseControl", computerUse);
 contextBridge.exposeInMainWorld("visionVpiControl", visionVpi);
 contextBridge.exposeInMainWorld("credentialsControl", credentials);
+contextBridge.exposeInMainWorld("homeClusterControl", homeCluster);

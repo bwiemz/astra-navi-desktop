@@ -27,7 +27,12 @@ import {
   isWireGuardPrivateIp,
   normalizeCertFingerprintSha256,
 } from "./tailscaleMesh.ts";
-import { assertPqcTlsHandshake, buildPqcTlsClientOptions, buildPqcTlsServerOptions } from "./pqcTls.ts";
+import {
+  assertPqcTlsHandshake,
+  buildPqcTlsClientOptions,
+  buildPqcTlsServerOptions,
+  type PqcTlsHandshakeInfo,
+} from "./pqcTls.ts";
 import { isPrivateLanHost, type PrivacyScope } from "./workerMesh.ts";
 
 /**
@@ -674,6 +679,193 @@ export async function sendPinnedMtlsClusterFrame(
   });
 }
 
+// ─── Verified Pinned PQC mTLS Socket Primitive (v8.2 streaming / BYO probes) ──
+
+export interface PinnedPqcSocketOptions {
+  readonly host: string;
+  readonly port: number;
+  readonly profile: HomeClusterTransportProfile;
+  readonly expectedServerCertSha256: string;
+  /** mTLS client credentials (mandatory for cluster peers; optional only for external BYO endpoints). */
+  readonly credentials?: HomeClusterMtlsCredentials;
+  readonly allowWithoutClientCert?: boolean;
+  readonly timeoutMs?: number;
+  readonly peerId?: string;
+  readonly isAborted?: () => boolean;
+}
+
+export interface PinnedPqcSocketHandle {
+  readonly socket: TLSSocket;
+  readonly serverCertSha256: string;
+  readonly handshake: PqcTlsHandshakeInfo;
+  readonly connectLatencyMs: number;
+}
+
+/**
+ * Opens a TLS 1.3 `X25519MLKEM768` socket and resolves ONLY after the peer DER SHA-256 pin and the
+ * hybrid PQC group are verified on `secureConnect`. Callers write application bytes strictly after
+ * resolution, so a MITM / classical-downgrade / unpinned peer receives exactly `0` application bytes.
+ */
+export async function connectPinnedPqcMtlsSocket(
+  options: PinnedPqcSocketOptions,
+): Promise<PinnedPqcSocketHandle> {
+  const reject0 = (code: HomeClusterRejectionCode, message: string): never => {
+    throw new HomeClusterFabricError(code, message, { peerId: options.peerId, applicationBytesWritten: 0 });
+  };
+  if (options.isAborted?.()) reject0("FABRIC_LOCKED", "Cluster socket aborted before open.");
+  const cleanHost = options.host.trim().replace(/^\[(.*)\]$/, "$1").toLowerCase();
+  if (!isAllowedHomeClusterAddress(cleanHost, options.profile)) {
+    reject0("DISALLOWED_HOST", `Refused non-local cluster peer "${options.host}".`);
+  }
+  if (!Number.isInteger(options.port) || options.port < 1 || options.port > 65535) {
+    reject0("INVALID_PORT", `Invalid cluster peer port ${String(options.port)}.`);
+  }
+  const expectedPin = normalizePin(options.expectedServerCertSha256);
+  if (!expectedPin) reject0("INVALID_CERT_PIN", "Pinned PQC socket requires a 64-hex DER SHA-256 pin.");
+  const pin = expectedPin as string;
+  if (!options.allowWithoutClientCert || options.credentials) {
+    assertValidMtlsCredentials(options.credentials);
+  }
+  const creds = options.credentials;
+  const timeoutMs = Math.max(250, Math.trunc(options.timeoutMs ?? DEFAULT_CLUSTER_TIMEOUT_MS));
+  const startedAt = performance.now();
+
+  return new Promise<PinnedPqcSocketHandle>((resolve, reject) => {
+    let settled = false;
+    const sock = tlsConnect({
+      host: cleanHost,
+      port: options.port,
+      ...(creds ? { cert: creds.clientCertPem, key: creds.clientKeyPem } : {}),
+      ...(creds?.caCertPem ? { ca: creds.caCertPem } : {}),
+      rejectUnauthorized: Boolean(creds?.caCertPem),
+      checkServerIdentity: (_hostname, cert) => {
+        if (!cert.raw || cert.raw.length === 0) {
+          return new HomeClusterFabricError("MISSING_SERVER_CERT", "Peer presented no certificate.", {
+            peerId: options.peerId,
+          });
+        }
+        return fingerprintsEqual(certDerSha256(cert.raw), pin)
+          ? undefined
+          : new HomeClusterFabricError("MITM_CERT_PIN_MISMATCH", "Peer certificate pin mismatch.", {
+              peerId: options.peerId,
+            });
+      },
+      ...buildPqcTlsClientOptions(),
+    });
+    const fail = (err: HomeClusterFabricError): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      sock.destroy();
+      reject(err);
+    };
+    const timer = setTimeout(() => {
+      fail(new HomeClusterFabricError("PEER_TIMEOUT", `Peer "${options.peerId ?? cleanHost}" handshake timed out.`, {
+        peerId: options.peerId,
+      }));
+    }, timeoutMs);
+    timer.unref?.();
+
+    sock.once("secureConnect", () => {
+      if (settled) return;
+      if (options.isAborted?.()) {
+        fail(new HomeClusterFabricError("FABRIC_LOCKED", "Aborted during handshake.", { peerId: options.peerId }));
+        return;
+      }
+      let handshake: PqcTlsHandshakeInfo;
+      try {
+        handshake = assertPqcTlsHandshake(sock, { role: "client", context: "HomeCluster pinned peer" });
+      } catch (pqcErr: unknown) {
+        fail(new HomeClusterFabricError("PQC_TLS_DOWNGRADE", pqcErr instanceof Error ? pqcErr.message : String(pqcErr), {
+          peerId: options.peerId,
+        }));
+        return;
+      }
+      const peerCert = sock.getPeerCertificate(true);
+      if (!peerCert.raw || peerCert.raw.length === 0) {
+        fail(new HomeClusterFabricError("MISSING_SERVER_CERT", "Peer presented no certificate.", { peerId: options.peerId }));
+        return;
+      }
+      const actualSha = certDerSha256(peerCert.raw);
+      if (!fingerprintsEqual(actualSha, pin)) {
+        fail(new HomeClusterFabricError("MITM_CERT_PIN_MISMATCH", "Peer certificate pin mismatch on secureConnect.", {
+          peerId: options.peerId,
+        }));
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      // Keep the (now no-op) error listener so a late socket error can never crash the process.
+      resolve({
+        socket: sock,
+        serverCertSha256: actualSha,
+        handshake,
+        connectLatencyMs: Number((performance.now() - startedAt).toFixed(2)),
+      });
+    });
+    sock.on("error", (err: NodeJS.ErrnoException) => {
+      if (err instanceof HomeClusterFabricError) {
+        fail(err);
+        return;
+      }
+      // Pre-`secureConnect` TLS negotiation failures (no shared X25519MLKEM768 group, TLS < 1.3)
+      // are downgrade refusals; transport errors (ECONNREFUSED/RESET) are plain drops.
+      const tlsFailure = String(err.code ?? "").startsWith("ERR_SSL") || /alert|handshake|protocol version|key share/i.test(err.message);
+      fail(new HomeClusterFabricError(
+        tlsFailure ? "PQC_TLS_DOWNGRADE" : "PEER_SOCKET_DROPPED",
+        `Pinned PQC handshake failed: ${err.message}`,
+        { peerId: options.peerId },
+      ));
+    });
+    sock.once("close", () => {
+      fail(new HomeClusterFabricError("PEER_SOCKET_DROPPED", "Peer closed during handshake.", { peerId: options.peerId }));
+    });
+  });
+}
+
+/** Encodes one 4-byte big-endian length-prefixed JSON cluster frame. */
+export function encodeClusterJsonFrame(obj: Record<string, unknown>): Buffer {
+  const body = Buffer.from(JSON.stringify(obj), "utf8");
+  if (body.length > MAX_CLUSTER_FRAME_BYTES) {
+    throw new HomeClusterFabricError("PEER_PROTOCOL_ERROR", "Cluster frame exceeds 1 MiB cap.");
+  }
+  const out = Buffer.allocUnsafe(4 + body.length);
+  out.writeUInt32BE(body.length, 0);
+  body.copy(out, 4);
+  return out;
+}
+
+/**
+ * Incremental decoder for length-prefixed JSON frames. Partial frames are buffered and NEVER parsed,
+ * so a socket destroyed mid-frame can never surface a truncated (corrupted) tool call.
+ */
+export class ClusterJsonFrameDecoder {
+  private buf: Buffer<ArrayBufferLike> = Buffer.alloc(0);
+
+  push(chunk: Buffer): Record<string, unknown>[] {
+    this.buf = this.buf.length === 0 ? chunk : Buffer.concat([this.buf, chunk]);
+    const frames: Record<string, unknown>[] = [];
+    while (this.buf.length >= 4) {
+      const len = this.buf.readUInt32BE(0);
+      if (len === 0 || len > MAX_CLUSTER_FRAME_BYTES) {
+        throw new HomeClusterFabricError("PEER_PROTOCOL_ERROR", `Invalid cluster frame length ${len}.`);
+      }
+      if (this.buf.length < 4 + len) break;
+      const parsed = JSON.parse(this.buf.subarray(4, 4 + len).toString("utf8")) as unknown;
+      this.buf = this.buf.subarray(4 + len);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new HomeClusterFabricError("PEER_PROTOCOL_ERROR", "Expected JSON object cluster frame.");
+      }
+      frames.push(parsed as Record<string, unknown>);
+    }
+    return frames;
+  }
+
+  pendingBytes(): number {
+    return this.buf.length;
+  }
+}
+
 // ─── Live Loopback / LAN `Prima.cpp` mTLS Ring Node Server ────────────────────
 
 export interface PrimaRingNodeServerOptions {
@@ -698,6 +890,10 @@ export interface PrimaRingNodeServerOptions {
   }) => Promise<{ outputText: string; hiddenStateDigest?: string }> | { outputText: string; hiddenStateDigest?: string };
   /** Fault injection hook for live failover testing (`drop_mid_request` destroys socket after receiving request frame). */
   readonly faultInjection?: () => "none" | "drop_mid_request" | "drop_partial_frame";
+  /** v8.2: per-token pacing for `generate_stream` frames (default `15 ms`). */
+  readonly streamTokenIntervalMs?: number;
+  /** v8.2: simulated/loopback node GPU thermal telemetry attached to streamed `telemetry` frames. */
+  readonly thermalTelemetry?: () => { gpuTempC: number; throttling: boolean };
 }
 
 export interface PrimaRingNodeServerHandle {
@@ -708,6 +904,10 @@ export interface PrimaRingNodeServerHandle {
   readonly serverCertSha256: string;
   getReceivedApplicationBytes(): number;
   getCompletedStages(): number;
+  /** v8.2: number of `generate_stream` token frames written so far. */
+  getStreamedTokens(): number;
+  /** v8.2: live fault injection — destroys (or TCP-RSTs) every active socket mid-generation. */
+  dropActiveConnections(mode?: "destroy" | "reset"): number;
   close(): Promise<void>;
 }
 
@@ -737,6 +937,7 @@ export async function startPrimaCppRingNodeServer(
 
   let receivedAppBytes = 0;
   let completedStages = 0;
+  let streamedTokens = 0;
   const activeSockets = new Set<TLSSocket>();
 
   const server: TlsServer = createTlsServer(
@@ -895,6 +1096,13 @@ export async function startPrimaCppRingNodeServer(
           return;
         }
 
+        if (msgType === "generate_stream") {
+          streamGenerationFrames(tlsSock, reqObj, options, sendFrame, () => {
+            streamedTokens += 1;
+          });
+          return;
+        }
+
         sendFrame({ type: "ring_error", error: `Unknown Prima.cpp frame type "${msgType}".` });
       });
 
@@ -929,6 +1137,21 @@ export async function startPrimaCppRingNodeServer(
     serverCertSha256,
     getReceivedApplicationBytes: () => receivedAppBytes,
     getCompletedStages: () => completedStages,
+    getStreamedTokens: () => streamedTokens,
+    dropActiveConnections: (mode = "destroy") => {
+      let dropped = 0;
+      for (const s of activeSockets) {
+        dropped += 1;
+        try {
+          if (mode === "reset" && typeof s.resetAndDestroy === "function") s.resetAndDestroy();
+          else s.destroy();
+        } catch {
+          s.destroy();
+        }
+      }
+      activeSockets.clear();
+      return dropped;
+    },
     close: async () => {
       for (const s of activeSockets) {
         try {
@@ -944,6 +1167,56 @@ export async function startPrimaCppRingNodeServer(
 }
 
 // ─── HomeClusterFabricManager (Implements DistributedInferenceFabric) ─────────
+
+/**
+ * v8.2 `generate_stream` frame pump: emits paced `token` frames, any requested `tool_call` frames
+ * (`toolPlan: [{ afterToken, toolName, args }]`), periodic `telemetry` frames, then `done`.
+ */
+function streamGenerationFrames(
+  sock: TLSSocket,
+  req: Record<string, unknown>,
+  options: PrimaRingNodeServerOptions,
+  sendFrame: (obj: Record<string, unknown>) => void,
+  onToken: () => void,
+): void {
+  const requestId = typeof req["requestId"] === "string" ? req["requestId"] : randomUUID();
+  const prompt = typeof req["prompt"] === "string" ? req["prompt"] : "";
+  const maxTokens = Math.max(1, Math.min(4_096, Math.trunc(Number(req["maxTokens"] ?? 32)) || 32));
+  const rawPlan = Array.isArray(req["toolPlan"]) ? (req["toolPlan"] as unknown[]) : [];
+  const toolPlan = rawPlan
+    .filter((p): p is Record<string, unknown> => Boolean(p) && typeof p === "object")
+    .map((p, i) => ({
+      afterToken: Math.trunc(Number(p["afterToken"] ?? 0)),
+      callId: typeof p["callId"] === "string" ? p["callId"] : `${requestId}-tool-${i}`,
+      toolName: typeof p["toolName"] === "string" ? p["toolName"] : "",
+      args: p["args"] && typeof p["args"] === "object" ? p["args"] : {},
+    }));
+  const intervalMs = Math.max(1, Math.trunc(options.streamTokenIntervalMs ?? 15));
+  const seed = createHash("sha256").update(`${options.nodeId}|${prompt}`, "utf8").digest("hex");
+  let index = 0;
+  const tick = (): void => {
+    if (sock.destroyed) return;
+    for (const call of toolPlan) {
+      if (call.afterToken === index) {
+        sendFrame({ type: "tool_call", requestId, callId: call.callId, toolName: call.toolName, args: call.args });
+      }
+    }
+    if (index >= maxTokens) {
+      sendFrame({ type: "done", requestId, nodeId: options.nodeId, tokens: index });
+      return;
+    }
+    if (options.thermalTelemetry && index % 8 === 0) {
+      sendFrame({ type: "telemetry", requestId, nodeId: options.nodeId, ...options.thermalTelemetry() });
+    }
+    const word = `tok${seed.slice(index % 56, (index % 56) + 6)}`;
+    sendFrame({ type: "token", requestId, index, text: index === 0 ? word : ` ${word}` });
+    onToken();
+    index += 1;
+    const t = setTimeout(tick, intervalMs);
+    t.unref?.();
+  };
+  tick();
+}
 
 export interface HomeClusterFabricManagerOptions {
   readonly fabricId?: string;
@@ -1160,6 +1433,50 @@ export class HomeClusterFabricManager implements DistributedInferenceFabric {
   getPeer(peerId: string): HomeClusterPeerConfig | undefined {
     const p = this.peers.get(peerId);
     return p ? { ...p } : undefined;
+  }
+
+  /**
+   * v8.2: resolves a peer for a pinned PQC dispatch (stream / ring stage), enforcing the same
+   * fail-closed Hands-Off / kill-switch / unpinned-mDNS / sensitive-trust / mTLS-credential gates
+   * as `dispatchPrimaRingInference` BEFORE any socket opens.
+   */
+  resolvePinnedPeerForDispatch(
+    peerId: string,
+    options?: { sensitive?: boolean; handsOff?: boolean },
+  ): { peer: HomeClusterPeerConfig; pin: string; credentials: HomeClusterMtlsCredentials } {
+    const peer = this.peers.get(peerId);
+    if (!peer) {
+      throw new HomeClusterFabricError("NO_HEALTHY_PEERS", `Unknown cluster peer "${peerId}".`, { peerId });
+    }
+    const pin = this.assertPeerPinnedAndEligible(peer, options);
+    assertValidMtlsCredentials(this.credentials);
+    return { peer: { ...peer }, pin, credentials: this.credentials as HomeClusterMtlsCredentials };
+  }
+
+  /** v8.2: records a peer failure (drop / timeout / thermal) and marks it unhealthy. */
+  markPeerFailure(peerId: string, code: HomeClusterRejectionCode, reason: string): void {
+    const peer = this.peers.get(peerId);
+    if (!peer) return;
+    this.peers.set(peerId, {
+      ...peer,
+      healthy: false,
+      lastProbedAtMs: this.now(),
+      lastFailureCode: code,
+      lastFailureReason: reason,
+    });
+  }
+
+  /** v8.2: marks a peer healthy again after an explicit pinned re-probe or circuit reset. */
+  markPeerHealthy(peerId: string): void {
+    const peer = this.peers.get(peerId);
+    if (!peer) return;
+    this.peers.set(peerId, { ...peer, healthy: true, lastFailureCode: undefined, lastFailureReason: undefined });
+  }
+
+  /** v8.2: lets external pinned streams join the instant `< 100 ms` privacy kill-switch set. */
+  trackExternalSocket(sock: TLSSocket, active: boolean): void {
+    if (active) this.activeSockets.add(sock);
+    else this.activeSockets.delete(sock);
   }
 
   listPeers(): HomeClusterPeerConfig[] {
