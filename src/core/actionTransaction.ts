@@ -25,7 +25,7 @@ import {
   type TransactionalCowRollbackReceipt,
 } from "./dryRun.ts";
 import type { ControlList } from "./hands.ts";
-import { isBankingWindowTitle, isPrivateAppName, isPrivateWindowTitle } from "./privacyDefaults.ts";
+import { detectSensitiveModalWindow } from "./privacyDefaults.ts";
 import {
   evaluateSpatialConsensus,
   type GroundedCoordinate,
@@ -82,6 +82,13 @@ export type ExpectedPostCondition =
       readonly expectedPid?: number;
       readonly expectedApp?: string;
       readonly titleContains?: string;
+      /**
+       * When true, a post-action focus shift to a non-sensitive window (e.g. clicking a
+       * button opened a dialog/tab/app) is recorded as a benign focus transition with
+       * `focusChangedAfterClick: true` instead of failing or retrying, while sensitive
+       * modals (UAC/polkit/sudo/password/banking/payment/CJK) STILL fail closed.
+       */
+      readonly allowBenignFocusTransition?: boolean;
     }
   | {
       readonly kind: "a11yDelta";
@@ -174,74 +181,15 @@ export function compileExpectedPostCondition(input: {
   };
 }
 
-const UNEXPECTED_MODAL_TITLE_RE =
-  /\b(?:user[\s-]+account[\s-]+control|uac|authentication[\s-]+required|polkit|pkexec|sudo[\s-]+password|authorize[\s-]+payment|confirm[\s-]+payment|wire[\s-]+transfer|checkout|credit[\s-]+card|enter[\s-]+password|keychain[\s-]+access|kwallet|unlock[\s-]+keyring|two[\s-]+factor|2fa[\s-]+verification|verify[\s-]+your[\s-]+identity|sign[\s-]+in[\s-]+to[\s-]+bank|banking|consent\.exe)\b/i;
-
-const UNEXPECTED_MODAL_CJK_RE =
-  /(?:管理者パスワード|パスワード|認証が必要|本人確認|二段階認証|支払い|決済|銀行|振込|送金|クレジットカード|管理员|密码|支付|付款|银行|转账|身份验证|授权|信用卡)/;
-
-const UNEXPECTED_MODAL_APP_RE =
-  /\b(?:polkit|pkexec|pinentry|ssh-askpass|consent\.exe|uac|kwallet|gnome-keyring|keepass|1password|bitwarden|seahorse|credentialuibroker)\b/i;
-
-const INVISIBLE_OR_BIDI_RE = /[\u00AD\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g;
-
-function normalizeModalProbeText(raw: string | null | undefined): string {
-  return (raw ?? "").normalize("NFKC").replace(INVISIBLE_OR_BIDI_RE, "").trim();
-}
-
 /**
  * Detects unexpected high-risk modal/elevation/auth/payment/banking overlays fail-closed.
- * Normalizes NFKC fullwidth homoglyphs and strips zero-width / bidi characters first so
- * obfuscated spoofed prompts cannot slip past the modal guard, including hyphenated English
- * and JA/ZH CJK elevation/password/payment/banking dialogs.
+ * Delegates to the canonical NFKC + zero-width/BiDi-hardened detector in `privacyDefaults.ts`.
  */
 export function detectUnexpectedSensitiveModal(
   window: Pick<WindowBoundsSnapshot, "app" | "title" | "dialog"> | null | undefined,
   a11yAddedText: readonly string[] = [],
 ): { detected: boolean; reason: string } {
-  if (window) {
-    const title = normalizeModalProbeText(window.title);
-    const app = normalizeModalProbeText(window.app);
-    if (title && isBankingWindowTitle(title)) {
-      return {
-        detected: true,
-        reason: `Unexpected banking/financial window "${title.slice(0, 80)}" intercepted focus.`,
-      };
-    }
-    if (title && isPrivateWindowTitle(title)) {
-      return {
-        detected: true,
-        reason: `Unexpected private/incognito window "${title.slice(0, 80)}" intercepted focus.`,
-      };
-    }
-    if (app && isPrivateAppName(app)) {
-      return {
-        detected: true,
-        reason: `Unexpected password manager / private app "${app.slice(0, 80)}" intercepted focus.`,
-      };
-    }
-    if (
-      UNEXPECTED_MODAL_APP_RE.test(app) ||
-      UNEXPECTED_MODAL_TITLE_RE.test(title) ||
-      UNEXPECTED_MODAL_CJK_RE.test(title) ||
-      UNEXPECTED_MODAL_CJK_RE.test(app)
-    ) {
-      return {
-        detected: true,
-        reason: `Unexpected UAC/auth/payment modal detected (${app || "modal"}: "${title.slice(0, 80)}").`,
-      };
-    }
-  }
-  for (const rawLine of a11yAddedText) {
-    const line = normalizeModalProbeText(rawLine);
-    if (UNEXPECTED_MODAL_TITLE_RE.test(line) || UNEXPECTED_MODAL_CJK_RE.test(line)) {
-      return {
-        detected: true,
-        reason: `Unexpected UAC/auth/payment prompt appeared in UI text ("${line.slice(0, 80)}").`,
-      };
-    }
-  }
-  return { detected: false, reason: "" };
+  return detectSensitiveModalWindow(window, a11yAddedText);
 }
 
 /** Computes mean absolute normalized change ratio `[0..1]` between two equal-length ROI pixel/luma buffers. */
@@ -269,6 +217,13 @@ export interface PreActGuardInput {
   readonly locked?: boolean;
   /** Maximum allowed window drift in px before classifying as moved (default `4`). */
   readonly boundsTolerancePx?: number;
+  /**
+   * Optional additional pre-act safety hook (e.g. `assertSafeDesktopDispatch` checking
+   * `ownApps` / `forbidden` windows) evaluated right before allowing execution.
+   */
+  readonly preActSafetyCheck?: (
+    live: WindowBoundsSnapshot,
+  ) => { allowed: boolean; reason: string; visualTaint?: boolean } | null;
 }
 
 export interface PreActGuardVerdict {
@@ -288,6 +243,20 @@ function windowBoundsMoved(
   live: WindowBoundsSnapshot,
   tolerancePx: number,
 ): { moved: boolean; deltaPx: number } {
+  if (
+    !Number.isFinite(expected.x) ||
+    !Number.isFinite(expected.y) ||
+    !Number.isFinite(expected.width) ||
+    !Number.isFinite(expected.height) ||
+    !Number.isFinite(live.x) ||
+    !Number.isFinite(live.y) ||
+    !Number.isFinite(live.width) ||
+    !Number.isFinite(live.height) ||
+    live.width <= 0 ||
+    live.height <= 0
+  ) {
+    return { moved: true, deltaPx: Number.MAX_SAFE_INTEGER };
+  }
   const dx = Math.abs(expected.x - live.x);
   const dy = Math.abs(expected.y - live.y);
   const dw = Math.abs(expected.width - live.width);
@@ -431,6 +400,21 @@ export async function runPreActGuard(input: PreActGuardInput): Promise<PreActGua
     });
   }
 
+  if (input.preActSafetyCheck) {
+    const extra = input.preActSafetyCheck(live);
+    if (extra && !extra.allowed) {
+      return finish({
+        allowed: false,
+        perturbation: extra.visualTaint ? "unexpected_modal" : "policy_blocked",
+        visualTaint: extra.visualTaint === true,
+        requiresUserConfirmation: extra.visualTaint === true,
+        liveWindow: live,
+        boundsDeltaPx: deltaPx,
+        reason: extra.reason,
+      });
+    }
+  }
+
   return finish({
     allowed: true,
     perturbation: "ok",
@@ -460,6 +444,10 @@ export interface PostActPerturbationReport {
   readonly withinBudget: boolean;
   readonly visualTaint: boolean;
   readonly requiresUserConfirmation: boolean;
+  /** True when foreground focus moved to a different window/dialog/app after the action executed. */
+  readonly focusChangedAfterAction: boolean;
+  /** Live foreground window observed post-action (when available). */
+  readonly postActionFocusWindow?: WindowBoundsSnapshot | null;
   readonly a11yDelta?: A11yStateDelta;
   readonly roiChangeRatio?: number;
   readonly healthReport?: PostActionHealthReport;
@@ -475,12 +463,40 @@ export async function evaluatePostActPerturbation(
   obs: PostActObservation,
 ): Promise<PostActPerturbationReport> {
   const t0 = performance.now();
+  const focusCond = compiled.conditions.find(
+    (c): c is Extract<ExpectedPostCondition, { kind: "focusWindow" }> => c.kind === "focusWindow",
+  );
+  const targetPid = focusCond?.expectedPid ?? obs.expectedWindow.pid;
+  const expectedApp = (focusCond?.expectedApp ?? obs.expectedWindow.app).trim().toLowerCase();
+  const pidChanged = obs.liveWindow
+    ? targetPid > 0 && obs.liveWindow.pid > 0 && obs.liveWindow.pid !== targetPid
+    : true;
+  const appChanged = obs.liveWindow
+    ? expectedApp.length > 0 &&
+      obs.liveWindow.app.trim().length > 0 &&
+      obs.liveWindow.app.trim().toLowerCase() !== expectedApp
+    : true;
+  const idChanged = obs.liveWindow
+    ? Boolean(obs.expectedWindow.id && obs.liveWindow.id && obs.expectedWindow.id !== obs.liveWindow.id)
+    : true;
+  const focusChanged = !obs.liveWindow || pidChanged || appChanged || idChanged;
+  const allowBenignTransition = focusCond?.allowBenignFocusTransition === true;
+
   const finish = (
-    report: Omit<PostActPerturbationReport, "latencyMs" | "withinBudget">,
+    report: Omit<
+      PostActPerturbationReport,
+      "latencyMs" | "withinBudget" | "focusChangedAfterAction" | "postActionFocusWindow"
+    > & {
+      focusChangedAfterAction?: boolean;
+      postActionFocusWindow?: WindowBoundsSnapshot | null;
+    },
   ): PostActPerturbationReport => {
     const latencyMs = Number(Math.max(0, performance.now() - t0).toFixed(3));
     return {
       ...report,
+      focusChangedAfterAction: report.focusChangedAfterAction ?? focusChanged,
+      postActionFocusWindow:
+        report.postActionFocusWindow !== undefined ? report.postActionFocusWindow : obs.liveWindow,
       latencyMs,
       withinBudget: latencyMs < POST_ACT_VERIFY_BUDGET_MS,
     };
@@ -503,23 +519,17 @@ export async function evaluatePostActPerturbation(
       classification: "unexpected_modal",
       visualTaint: true,
       requiresUserConfirmation: true,
+      focusChangedAfterAction: focusChanged || Boolean(obs.liveWindow?.dialog),
       ...(a11yDelta ? { a11yDelta } : {}),
       reason: modal.reason,
     });
   }
 
-  // 2. Check for focus steal or mid-action window move (unless focusWindow explicitly expects a different PID/app).
-  const focusCond = compiled.conditions.find(
-    (c): c is Extract<ExpectedPostCondition, { kind: "focusWindow" }> => c.kind === "focusWindow",
-  );
+  // 2. Check for focus steal or mid-action window move (unless focusWindow allows benign focus transitions).
   if (obs.liveWindow) {
-    const targetPid = focusCond?.expectedPid ?? obs.expectedWindow.pid;
-    const pidChanged = targetPid > 0 && obs.liveWindow.pid > 0 && obs.liveWindow.pid !== targetPid;
     const tol = Math.max(0, obs.boundsTolerancePx ?? 8);
-    const moved =
-      !focusCond &&
-      windowBoundsMoved(obs.expectedWindow, obs.liveWindow, tol).moved;
-    if (pidChanged || moved) {
+    const moved = !focusCond && windowBoundsMoved(obs.expectedWindow, obs.liveWindow, tol).moved;
+    if ((pidChanged || moved) && !allowBenignTransition) {
       return finish({
         classification: "focus_stolen_or_moved",
         visualTaint: false,
@@ -538,6 +548,22 @@ export async function evaluatePostActPerturbation(
 
   for (const cond of compiled.conditions) {
     if (cond.kind === "focusWindow") {
+      if (cond.allowBenignFocusTransition === true) {
+        if (
+          !focusChanged &&
+          obs.liveWindow &&
+          cond.titleContains &&
+          !obs.liveWindow.title.toLowerCase().includes(cond.titleContains.toLowerCase())
+        ) {
+          return finish({
+            classification: "no_op",
+            visualTaint: false,
+            requiresUserConfirmation: false,
+            reason: `Window title "${obs.liveWindow.title}" did not transition to include "${cond.titleContains}".`,
+          });
+        }
+        continue;
+      }
       if (!obs.liveWindow) {
         return finish({
           classification: "focus_stolen_or_moved",
@@ -665,6 +691,13 @@ export async function evaluatePostActPerturbation(
     }
   }
 
+  const reachedReason =
+    focusChanged && allowBenignTransition
+      ? obs.liveWindow
+        ? `Action executed; focus transitioned to benign window "${obs.liveWindow.title}" (${obs.liveWindow.app}, pid ${obs.liveWindow.pid}).`
+        : "Action executed; focus left the original window."
+      : `All ${compiled.conditions.length} compiled post-condition(s) verified cleanly.`;
+
   return finish({
     classification: "expected_reached",
     visualTaint: false,
@@ -672,7 +705,7 @@ export async function evaluatePostActPerturbation(
     ...(a11yDelta ? { a11yDelta } : {}),
     ...(roiChangeRatio !== undefined ? { roiChangeRatio } : {}),
     ...(healthReport ? { healthReport } : {}),
-    reason: `All ${compiled.conditions.length} compiled post-condition(s) verified cleanly.`,
+    reason: reachedReason,
   });
 }
 
@@ -708,6 +741,12 @@ export interface ActionTransactionRequest {
   readonly handsOff?: boolean;
   readonly locked?: boolean;
   readonly boundsTolerancePx?: number;
+  /** Optional extra safety check (e.g. `assertSafeDesktopDispatch`) run in Pre-Act Guard. */
+  readonly preActSafetyCheck?: (
+    live: WindowBoundsSnapshot,
+  ) => { allowed: boolean; reason: string; visualTaint?: boolean } | null;
+  /** Pointer clicks executed per `executeAction` invocation (defaults to `1` for click/visual actions, `0` otherwise). */
+  readonly clicksPerExecution?: number;
   /** Live active-window probe run right before HID injection (`< 20 ms`). */
   readonly getLiveActiveWindow: () =>
     | Promise<WindowBoundsSnapshot | null>
@@ -742,7 +781,15 @@ export interface ActionTransactionReceipt {
   readonly tier: CoActExecutionTier;
   readonly ok: boolean;
   readonly attempts: number;
+  /** True iff the underlying action actually executed (false when blocked pre-act). */
+  readonly actionExecuted: boolean;
+  /** Exact number of pointer clicks executed (0 when blocked pre-act or non-click action). */
+  readonly executedClicks: number;
   readonly hidInjectionsExecuted: number;
+  /** True when foreground focus moved to a different window/dialog/app after the action executed. */
+  readonly focusChangedAfterClick: boolean;
+  /** Live foreground window observed after action execution (when post-act observation ran). */
+  readonly postActionFocusWindow?: WindowBoundsSnapshot | null;
   readonly classification: ActionPerturbationKind | "pre_act_blocked" | "bbon_disagreed";
   readonly replanAction: ReplanOutcomeKind;
   readonly preActLatencyMs: number;
@@ -878,6 +925,7 @@ export class ActionTransactionRunner {
           handsOff: request.handsOff,
           locked: request.locked,
           boundsTolerancePx: request.boundsTolerancePx,
+          preActSafetyCheck: request.preActSafetyCheck,
         });
         return this.recordReceipt({
           id: txId,
@@ -886,7 +934,10 @@ export class ActionTransactionRunner {
           tier: request.tier,
           ok: false,
           attempts: 0,
+          actionExecuted: false,
+          executedClicks: 0,
           hidInjectionsExecuted: 0,
+          focusChangedAfterClick: false,
           classification: "bbon_disagreed",
           replanAction: "bbon_consensus_rejected",
           preActLatencyMs: preDummy.latencyMs,
@@ -920,6 +971,7 @@ export class ActionTransactionRunner {
           handsOff: request.handsOff,
           locked: request.locked,
           boundsTolerancePx: request.boundsTolerancePx,
+          preActSafetyCheck: request.preActSafetyCheck,
         });
         return this.recordReceipt({
           id: txId,
@@ -928,7 +980,10 @@ export class ActionTransactionRunner {
           tier: request.tier,
           ok: false,
           attempts: 0,
+          actionExecuted: false,
+          executedClicks: 0,
           hidInjectionsExecuted: 0,
+          focusChangedAfterClick: false,
           classification: "bbon_disagreed",
           replanAction: "bbon_consensus_rejected",
           preActLatencyMs: preDummy.latencyMs,
@@ -950,9 +1005,19 @@ export class ActionTransactionRunner {
       });
     }
 
+    const clicksPerExecution =
+      typeof request.clicksPerExecution === "number" && Number.isFinite(request.clicksPerExecution)
+        ? Math.max(0, Math.trunc(request.clicksPerExecution))
+        : request.actionName.toLowerCase().includes("click") ||
+            request.tier === "visual_grounding"
+          ? 1
+          : 0;
+
     let currentTarget = request.targetWindow;
     let attempts = 0;
     let hidInjections = 0;
+    let actionExecuted = false;
+    let executedClicks = 0;
     let usedAutoZoom = false;
     let usedBoundsRequery = false;
     let lastPre: PreActGuardVerdict | null = null;
@@ -969,6 +1034,7 @@ export class ActionTransactionRunner {
           handsOff: request.handsOff,
           locked: request.locked,
           boundsTolerancePx: request.boundsTolerancePx,
+          preActSafetyCheck: request.preActSafetyCheck,
         });
         lastPre = pre;
 
@@ -1010,6 +1076,8 @@ export class ActionTransactionRunner {
           replanReason: replanMode,
           activeWindow: pre.liveWindow ?? currentTarget,
         });
+        actionExecuted = true;
+        executedClicks += clicksPerExecution;
 
         // Stage 2: Post-Act Quiescence & Perturbation Detector (< 150 ms)
         const obs = await request.observePostAction({
@@ -1028,6 +1096,11 @@ export class ActionTransactionRunner {
             await disposeTransactionalCowCheckpoint(cowCheckpoint);
             cowCheckpoint = null;
           }
+          const focusNote = post.focusChangedAfterAction
+            ? post.postActionFocusWindow
+              ? `; focus moved to "${post.postActionFocusWindow.title}" (${post.postActionFocusWindow.app})`
+              : "; focus left original window"
+            : "";
           return this.recordReceipt({
             id: txId,
             at,
@@ -1035,7 +1108,13 @@ export class ActionTransactionRunner {
             tier: request.tier,
             ok: true,
             attempts,
+            actionExecuted,
+            executedClicks,
             hidInjectionsExecuted: hidInjections,
+            focusChangedAfterClick: post.focusChangedAfterAction,
+            ...(post.postActionFocusWindow !== undefined
+              ? { postActionFocusWindow: post.postActionFocusWindow }
+              : {}),
             classification: "expected_reached",
             replanAction,
             preActLatencyMs: pre.latencyMs,
@@ -1046,7 +1125,7 @@ export class ActionTransactionRunner {
             postActReport: post,
             ...(spatialConsensus ? { spatialConsensus } : {}),
             ...(bbonResult ? { bbonResult } : {}),
-            summary: `ActionTransaction "${request.actionName}" succeeded (${attempts} attempt(s), pre=${pre.latencyMs}ms, post=${post.latencyMs}ms).`,
+            summary: `ActionTransaction "${request.actionName}" succeeded (${attempts} attempt(s), executedClicks=${executedClicks}, pre=${pre.latencyMs}ms, post=${post.latencyMs}ms${focusNote}).`,
           });
         }
 
@@ -1063,20 +1142,9 @@ export class ActionTransactionRunner {
           continue;
         }
 
-        if (
-          post.classification === "focus_stolen_or_moved" &&
-          !usedBoundsRequery &&
-          request.onRequeryBounds
-        ) {
-          const refreshed = await request.onRequeryBounds();
-          if (refreshed && refreshed.pid === currentTarget.pid) {
-            currentTarget = refreshed;
-            usedBoundsRequery = true;
-            replanAction = "requeried_bounds_retry";
-            continue;
-          }
-        }
-
+        // Never blindly re-execute/duplicate-click after an action already executed and
+        // focus shifted; pre-act bounds requery already handles window movement safely
+        // before any HID injection lands.
         break;
       }
 
@@ -1153,6 +1221,17 @@ export class ActionTransactionRunner {
       });
       await this.trajectoryStore?.append(trajectoryRecord);
 
+      const baseFailureReason =
+        lastPost?.reason ?? lastPre?.reason ?? "ActionTransaction blocked fail-closed.";
+      const executedPrefix = actionExecuted
+        ? executedClicks > 0
+          ? `${executedClicks} click(s) already executed before post-action halt: `
+          : "Action already executed before post-action halt: "
+        : "";
+      const summaryText = cowRollback
+        ? `${executedPrefix}${baseFailureReason} ${cowRollback.summary}`
+        : `${executedPrefix}${baseFailureReason}`;
+
       return this.recordReceipt({
         id: txId,
         at,
@@ -1160,7 +1239,13 @@ export class ActionTransactionRunner {
         tier: request.tier,
         ok: false,
         attempts,
+        actionExecuted,
+        executedClicks,
         hidInjectionsExecuted: hidInjections,
+        focusChangedAfterClick: lastPost?.focusChangedAfterAction === true,
+        ...(lastPost && lastPost.postActionFocusWindow !== undefined
+          ? { postActionFocusWindow: lastPost.postActionFocusWindow }
+          : {}),
         classification: finalClassification,
         replanAction,
         preActLatencyMs: lastPre?.latencyMs ?? 0,
@@ -1184,9 +1269,7 @@ export class ActionTransactionRunner {
         ...(bbonResult ? { bbonResult } : {}),
         ...(cowRollback ? { cowRollback } : {}),
         trajectoryRecord,
-        summary: cowRollback
-          ? `${lastPost?.reason ?? lastPre?.reason ?? "Divergence"} ${cowRollback.summary}`
-          : (lastPost?.reason ?? lastPre?.reason ?? "ActionTransaction blocked fail-closed."),
+        summary: summaryText,
       });
     } catch (err) {
       // Mid-mutation exception in executeAction / observePostAction / replan hooks:
@@ -1238,7 +1321,13 @@ export class ActionTransactionRunner {
           tier: request.tier,
           ok: false,
           attempts: Math.max(1, attempts),
+          actionExecuted,
+          executedClicks,
           hidInjectionsExecuted: hidInjections,
+          focusChangedAfterClick: lastPost?.focusChangedAfterAction === true,
+          ...(lastPost && lastPost.postActionFocusWindow !== undefined
+            ? { postActionFocusWindow: lastPost.postActionFocusWindow }
+            : {}),
           classification: "pre_act_blocked",
           replanAction: "cow_rollback_triggered",
           preActLatencyMs: lastPre?.latencyMs ?? 0,

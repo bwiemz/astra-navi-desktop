@@ -512,3 +512,72 @@ export function isBankingUrl(rawUrl: string): boolean {
   const host = extractHostnameFromUrlLike(rawUrl);
   return host !== null && isBankingHostname(host);
 }
+
+const SENSITIVE_MODAL_TITLE_RE =
+  /\b(?:user[\s-]+account[\s-]+control|uac|authentication[\s-]+required|polkit|pkexec|sudo[\s-]+password|authorize[\s-]+payment|confirm[\s-]+payment|wire[\s-]+transfer|checkout|credit[\s-]+card|enter[\s-]+password|keychain[\s-]+access|kwallet|unlock[\s-]+keyring|two[\s-]+factor|2fa[\s-]+verification|verify[\s-]+your[\s-]+identity|sign[\s-]+in[\s-]+to[\s-]+bank|banking|consent\.exe)\b/i;
+
+const SENSITIVE_MODAL_CJK_RE =
+  /(?:管理者パスワード|パスワード|認証が必要|本人確認|二段階認証|支払い|決済|銀行|振込|送金|クレジットカード|管理员|密码|密碼|支付|付款|银行|銀行|转账|轉帳|身份验证|身份驗證|授权|授權|信用卡)/;
+
+const SENSITIVE_MODAL_APP_RE =
+  /\b(?:polkit|pkexec|kdesu|gksu|pinentry|ssh-askpass|consent\.exe|uac|kwallet|gnome-keyring|keepass|1password|bitwarden|seahorse|credentialuibroker)\b/i;
+
+const SENSITIVE_MODAL_INVISIBLE_OR_BIDI_RE = /[\u00AD\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g;
+
+function normalizeSensitiveModalText(raw: string | null | undefined): string {
+  return (raw ?? "").normalize("NFKC").replace(SENSITIVE_MODAL_INVISIBLE_OR_BIDI_RE, "").trim();
+}
+
+/**
+ * Canonical fail-closed detector for unexpected UAC / Polkit / sudo / password-manager /
+ * private / banking / payment / EN+JA+ZH CJK modals (NFKC & zero-width/BiDi hardened).
+ * Shared by `actionTransaction.ts` and `coactRouter.ts` with zero circular imports.
+ */
+export function detectSensitiveModalWindow(
+  window: { readonly app?: string | null; readonly title?: string | null; readonly dialog?: boolean } | null | undefined,
+  extraTextLines: readonly string[] = [],
+): { detected: boolean; reason: string } {
+  if (window) {
+    const title = normalizeSensitiveModalText(window.title);
+    const app = normalizeSensitiveModalText(window.app);
+    if (title && isBankingWindowTitle(title)) {
+      return {
+        detected: true,
+        reason: `Unexpected banking/financial window "${title.slice(0, 80)}" intercepted focus.`,
+      };
+    }
+    if (title && isPrivateWindowTitle(title)) {
+      return {
+        detected: true,
+        reason: `Unexpected private/incognito window "${title.slice(0, 80)}" intercepted focus.`,
+      };
+    }
+    if (app && isPrivateAppName(app)) {
+      return {
+        detected: true,
+        reason: `Unexpected password manager / private app "${app.slice(0, 80)}" intercepted focus.`,
+      };
+    }
+    if (
+      SENSITIVE_MODAL_APP_RE.test(app) ||
+      SENSITIVE_MODAL_TITLE_RE.test(title) ||
+      SENSITIVE_MODAL_CJK_RE.test(title) ||
+      SENSITIVE_MODAL_CJK_RE.test(app)
+    ) {
+      return {
+        detected: true,
+        reason: `Unexpected UAC/auth/payment modal detected (${app || "modal"}: "${title.slice(0, 80)}").`,
+      };
+    }
+  }
+  for (const rawLine of extraTextLines) {
+    const line = normalizeSensitiveModalText(rawLine);
+    if (SENSITIVE_MODAL_TITLE_RE.test(line) || SENSITIVE_MODAL_CJK_RE.test(line)) {
+      return {
+        detected: true,
+        reason: `Unexpected UAC/auth/payment prompt appeared in UI text ("${line.slice(0, 80)}").`,
+      };
+    }
+  }
+  return { detected: false, reason: "" };
+}

@@ -403,7 +403,12 @@ export function createDesktopTools(
                         } finally {
                           tripVisualTaintIfNeeded("window_som", chosen.app, chosen.title);
                         }
-                        rememberSomMarks(chosen.id, somSeen.marks);
+                        rememberSomMarks(chosen.id, somSeen.marks, Date.now(), {
+                          x: chosen.x,
+                          y: chosen.y,
+                          width: chosen.width,
+                          height: chosen.height,
+                        });
                         const targetsText = describeSomMarks(somSeen.marks);
                         const cleanDesc = somSeen.description
                           ? sanitizeVisualText(somSeen.description, 1200)

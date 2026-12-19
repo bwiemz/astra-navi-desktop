@@ -81,7 +81,10 @@ export interface ActionTransactionReceiptView {
   tier: string;
   ok: boolean;
   attempts: number;
+  actionExecuted?: boolean;
+  executedClicks?: number;
   hidInjectionsExecuted: number;
+  focusChangedAfterClick?: boolean;
   classification: string;
   replanAction: string;
   preActLatencyMs: number;
