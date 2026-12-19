@@ -5,6 +5,28 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.0.0-beta.6] - 2026-12-19
+
+Sixth public beta delivering the complete **Roadmap v8 (`v8.0`–`v8.3`, `CLM-194`–`CLM-201`, `BENCHMARKS.md §49`–`§52`)**, all **Post-v8 Real-Runtime & Security Closures (`PRs #343`–`#347`, `CLM-202`–`CLM-205`, `§53`–`§54`)**, and the **Beginner-Friendly Onboarding, Illustrated Guides & Live Demo Overhaul (`PR #348` + Guided Setup polish)**.
+
+### Added
+
+- **Roadmap `v8.0`–`v8.3` (`CLM-194`–`CLM-201`, `§49`–`§52`):**
+  - Hybrid Post-Quantum TLS 1.3 (`X25519MLKEM768`), hybrid `.anlife` v2 (`X25519 + ML-KEM-768`), two-level `SLIP-0039` recovery shards, W3C WebAuthn Level 3 + Linux USB FIDO2 hardware presence auth, and IETF RFC 9901 SD-JWT concierge.
+  - Policy-split Thinker–Talker full-duplex voice, OpenXR ambient micro-gestures & encrypted 3D semantic object memory, next-gen execution engine profiles (`speculative-ar-default`, `lumine2-streaming`, `rwkv7-o1-recurrent`, gated `block-diffusion-optin`), pinned-mTLS Home-Cluster inference pooling with `< 2 s` SQLite circuit-breaker local failover, SQLite-WAL multi-hour Durable HTN Missions with Ed25519 envelopes & `< 800 ms` WebDreamer lookahead, and open-core RCT-backed flourishing & Well-Being Boundaries guards.
+- **Beginner-Friendly Documentation & Live Demo (`README.md`, `docs/GETTING_STARTED.md`, `docs/CAPABILITIES.md`, `docs/HOW_IT_WORKS.md`, `docs/media/`):**
+  - Rewrites `README.md` in plain English with a clear Public Beta notice, RAM/disk/installer/download-time requirements, a live recorded demo video ending on a finished everyday task, an illustrated step-by-step Getting Started guide, an upgraded Capabilities breakdown, and a dedicated technical How It Works guide.
+
+### Fixed
+
+- **Post-v8 Real-Runtime Wiring & Security Fixes (`PRs #343`–`#347`, `CLM-202`–`CLM-205`):**
+  - **Redeemable `SLIP-0039` Vault Shards (`#343`):** Seals and redeems the actual vault data key through `recovery-envelope.json` rather than splitting a throwaway random secret.
+  - **Phone-Compatible Station Hybrid PQC TLS 1.3 (`#343`):** Defaults Station TLS to `X25519MLKEM768:X25519:P-256` (with opt-in strict PQC-only toggle) and aligns Android/iOS TLS 1.3 clients so phones connect cleanly without breakage.
+  - **Real Hardware Auth & Real XR Spatial/Gyro Gestures (`#344`):** Removes `VirtualCtap2Authenticator` from production code, wires real WebAuthn L3 / USB FIDO2 gates into vault & approval flows, and replaces desktop gesture buttons with real Android XR hover-dwell/pinch/gyroscope detection (`XrAmbientGestureDetector.kt`).
+  - **Real Duplex Talker & Live `executionEngineProfile` Wiring (`#345`, `§53`):** Replaces sine-tone synthesis with real TTS (`VoiceBackend` / `OsSpeechVoice` / `Speaker`) and wires `config.inference.executionEngineProfile` live into `LocalEngine`, `ManagedLlamaServerBackend`, and `Brain`.
+  - **Real PQC-TLS Home-Cluster Streaming & Local Failover (`#347`, `§54`):** Removes fake in-process loopback cluster rings and synthetic token emitters, routing real pinned-mTLS OpenAI-compat SSE streams with verified `< 2.0 s` local failover.
+  - **Guided Setup Clarity:** Replaces raw second counts (`~1326s`) and internal labels in the Setup Wizard with plain-English minute estimates and clearer labels (`Astra Navi Guided Setup`, `Quick-Start Download & Local Servers`, `Find Ollama / LM Studio`).
+
 ## [1.0.0-beta.5] - 2026-12-19
 
 Fifth public beta delivering the complete **Roadmap v7 (`v7.0`–`v7.5`, `45/45` mounted desktop controls, `0` unmounted islands, `CLM-173`–`CLM-184`, `BENCHMARKS.md §40`–`§46`)**, the **Pre-v8 Integration & Reliability Sprint (PRs `#325`–`#328`, `CLM-185`–`CLM-188`, `§47`)**, the **Astra Navi v3.0.0 Chibi Avatar & Anime Rim Shader (PR `#320`)**, **Pre-v8 Entry Gates `G8.0`, `G8.2`, and `G8.3` (PR `#329`, `CLM-189`)**, and all **Pre-v8 Audit Wave 1 & Wave 2 Closures (PRs `#330`–`#332` + Track 4, `CLM-190`–`CLM-193`, `§48`)**.

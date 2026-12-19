@@ -122,6 +122,9 @@ describe("Pre-v8 Audit Track 4: Docs, Setup Wizard Clarity & CLI First-Run UX (C
 
   it("6. verifies README.md links to Getting Started, How It Works, and live demo media assets", () => {
     const readme = readFileSync(join(ROOT, "README.md"), "utf8");
+    expect(readme).toMatch(/\bbeta\b/i);
+    expect(readme).toMatch(/Min RAM/i);
+    expect(readme).toMatch(/Free Disk Space/i);
     for (const rel of [
       "docs/GETTING_STARTED.md",
       "docs/CAPABILITIES.md",
@@ -131,6 +134,17 @@ describe("Pre-v8 Audit Track 4: Docs, Setup Wizard Clarity & CLI First-Run UX (C
     ]) {
       expect(existsSync(join(ROOT, rel)), `Expected ${rel} on disk`).toBe(true);
       expect(readme, `Expected README.md to link ${rel}`).toContain(rel);
+    }
+
+    const gettingStarted = readFileSync(join(ROOT, "docs", "GETTING_STARTED.md"), "utf8");
+    for (const img of [
+      "guide-wizard.png",
+      "guide-settings-postures.png",
+      "guide-ask-permission.png",
+      "guide-task-done.png",
+    ]) {
+      expect(existsSync(join(ROOT, "docs", "media", img)), `Expected docs/media/${img}`).toBe(true);
+      expect(gettingStarted, `Expected GETTING_STARTED.md to embed ${img}`).toContain(`media/${img}`);
     }
   });
 

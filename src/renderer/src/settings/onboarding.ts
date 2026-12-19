@@ -24,6 +24,13 @@ let activePreviewAudio: HTMLAudioElement | null = null;
 let latestDownloadStatus: ModelDownloadStatusView | null = null;
 let latestTwoStageSnapshot: TwoStageOnboardingSnapshot | null = null;
 
+function formatEtaHuman(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds <= 0) return "a moment";
+  if (seconds < 90) return `~${Math.round(seconds)} sec`;
+  const mins = Math.max(1, Math.round(seconds / 60));
+  return `~${mins} min`;
+}
+
 function renderHardwareFitBadge(fit: HardwareFitAssessment): void {
   const badge = document.getElementById("wiz-hw-fit-badge");
   const detail = document.getElementById("wiz-hw-fit-detail");
@@ -38,7 +45,17 @@ function renderHardwareFitBadge(fit: HardwareFitAssessment): void {
           : "mcp-badge mcp-badge-off";
   }
   if (detail) {
-    detail.textContent = `${fit.detail} Stage 1 (~${Math.round(fit.stage1SizeBytes / 1e6)} MB 0.8B) ~${fit.estimatedStage1SecondsAt100Mbps}s @ 100 Mbps; Stage 2 primary ~${fit.estimatedStage2SecondsAt100Mbps}s in background.`;
+    const stage1Eta = formatEtaHuman(fit.estimatedStage1SecondsAt100Mbps);
+    const stage2Eta = formatEtaHuman(fit.estimatedStage2SecondsAt100Mbps);
+    const fitLine =
+      fit.tier === "fits-vram"
+        ? `${fit.modelLabel} fits cleanly on your graphics card.`
+        : fit.tier === "partial-ram-offload"
+          ? fit.estimatedGpuLayerPercent > 0
+            ? `${fit.modelLabel} shares your graphics card and system memory.`
+            : `${fit.modelLabel} runs on your processor using ${Math.round(fit.systemRamGb)} GB of system memory (no gaming graphics card needed).`
+          : `Your computer has limited memory for ${fit.modelLabel} — try Small or connect Ollama / LM Studio.`;
+    detail.textContent = `${fitLine} One-time download takes ${stage2Eta} on a typical 100 Mbps connection (or start chatting in ${stage1Eta} with Quick-Start while your full brain downloads in the background).`;
   }
 }
 
@@ -94,7 +111,7 @@ function renderTwoStageProgress(snapshot: TwoStageOnboardingSnapshot): void {
       ? "Resume Two-Stage Warmup"
       : snapshot.state === "complete"
         ? "Two-Stage Ready"
-        : "Start <90s Two-Stage Warmup";
+        : "Start Quick-Start Download";
   }
   if (pauseBtn) {
     pauseBtn.disabled = !running && !paused;

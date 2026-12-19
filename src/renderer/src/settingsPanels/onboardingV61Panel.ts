@@ -21,7 +21,7 @@ export const ONBOARDING_V61_NODES: readonly PanelNode[] = [
         "div",
         { class: "mcp-head" },
         [
-          ["strong", null, ["Hardware Fit & Instant Warmup (< 90s)"]],
+          ["strong", null, ["Quick-Start Download & Local Servers"]],
           [
             "span",
             {
@@ -48,7 +48,7 @@ export const ONBOARDING_V61_NODES: readonly PanelNode[] = [
         "div",
         { class: "row" },
         [
-          ["span", { class: "what" }, ["Local servers (127.0.0.1)"]],
+          ["span", { class: "what" }, ["Existing local AI apps"]],
           [
             "div",
             { class: "backup-actions" },
@@ -60,7 +60,7 @@ export const ONBOARDING_V61_NODES: readonly PanelNode[] = [
                   type: "button",
                   class: "quiet",
                 },
-                ["Scan 127.0.0.1 Local Servers"],
+                ["Find Ollama / LM Studio"],
               ],
             ],
           ],
@@ -73,7 +73,7 @@ export const ONBOARDING_V61_NODES: readonly PanelNode[] = [
               "aria-live": "polite",
             },
             [
-              "Read-only loopback scan (Ollama 11434, LM Studio 1234, llama-server 8080). Never auto-binds without your click.",
+              "Checks your own computer for Ollama, LM Studio, or llama-server. Nothing connects until you click it.",
             ],
           ],
         ],
@@ -90,7 +90,7 @@ export const ONBOARDING_V61_NODES: readonly PanelNode[] = [
         "div",
         { class: "row" },
         [
-          ["span", { class: "what" }, ["Two-Stage Warmup"]],
+          ["span", { class: "what" }, ["Quick-Start Download"]],
           [
             "div",
             { class: "backup-actions" },
@@ -101,7 +101,7 @@ export const ONBOARDING_V61_NODES: readonly PanelNode[] = [
                   id: "wiz-two-stage-start-btn",
                   type: "button",
                 },
-                ["Start <90s Two-Stage Warmup"],
+                ["Start Quick-Start Download"],
               ],
               [
                 "button",

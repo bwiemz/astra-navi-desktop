@@ -1,9 +1,12 @@
 # Getting Started with Astra Navi Desktop
 
-Welcome! This step-by-step guide is written for **everyone** — no coding, command line, or AI
-experience needed. By the end of this page, you will have Astra Navi installed, talking with you on
-your desktop, and optionally paired with your phone.
+Welcome! This illustrated, step-by-step guide is written for **everyone** — no coding, command
+line, or AI experience needed. By the end of this page, you will have Astra Navi installed, talking
+with you on your desktop, and optionally paired with your phone.
 
+> **Public Beta Notice:** Astra Navi Desktop is currently in active public beta (`pre-release`).
+> Releases on GitHub are signed beta builds that are regularly improved.
+>
 > **Looking for deeper feature breakdowns or technical details?**
 > - See **[Full Capabilities](CAPABILITIES.md)** for everything Astra can do.
 > - See **[How It Works](HOW_IT_WORKS.md)** for architecture, benchmarks, security internals, and CLI
@@ -11,10 +14,26 @@ your desktop, and optionally paired with your phone.
 
 ---
 
+## Before You Start: Space, Memory & Download Time
+
+The desktop app installer is roughly **300–670 MB** (~1–1.5 GB installed). On first run, Astra
+downloads one local AI brain tailored to your computer:
+
+| Computer Type | Min RAM | Graphics Card | Free Disk Space | Brain Download & Typical Time (100 Mbps) |
+| --- | --- | --- | --- | --- |
+| **Everyday Laptop / Older PC** | 8 GB *(16 GB rec.)* | Not required *(or 6–8 GB GPU)* | **~6 GB free** | **Small** (~2.7 GB, **~4 min**) |
+| **Modern Gaming PC** | 16 GB | 12–16 GB GPU | **~10 GB free** | **Standard** (~5.7 GB, **~8 min**) |
+| **High-End PC / Workstation** | 32 GB | 24–32+ GB GPU | **~22 GB free** | **Large** (~16.6 GB, **~22 min**) |
+
+Optional helpers (local voice, hearing, screen description, memory search) add up to **~1.2 GB**
+total only if you turn them on later. Downloads can be paused and resumed at any time.
+
+---
+
 ## Step 1: Download and Install Astra Navi
 
-Go to the [Astra Navi Releases page](https://github.com/bwiemz/astra-navi-desktop/releases), click
-the latest release, scroll to **Assets**, and download the file for your computer.
+Go to the [Astra Navi Releases page](https://github.com/bwiemz/astra-navi-desktop/releases), open
+the latest beta release, scroll to **Assets**, and download the file for your computer.
 
 ### Windows 11 (64-bit)
 
@@ -52,24 +71,24 @@ Pick whichever format matches your system:
 
 ---
 
-## Step 2: Walk Through the 60-Second Setup Wizard
+## Step 2: Walk Through Guided Setup
 
-When Astra Navi opens for the first time, the **60-Second Setup Wizard** guides you through four
-quick screens:
+When Astra Navi opens for the first time, the 4-step **Guided Setup** wizard takes under a minute
+to pick your preferences (plus your one-time brain download):
+
+![Astra Navi Guided Setup Step 1 showing Small brain recommendation and ~4 min download time](media/guide-wizard.png)
 
 ### 1. Hardware & Brain
 
-- Astra automatically checks your graphics card, system memory, and free disk space.
-- You'll see a plain-English recommendation — for example, **Small** for everyday laptops,
-  **Standard** for most gaming PCs, or **Large** for high-end workstations — along with a green
-  **"Fits 100% in VRAM"** badge when it fits smoothly on your graphics card.
-- Click **Download & Prepare Brain**. Downloads run directly from Hugging Face with a live
-  progress bar, speed, time remaining, and **Pause / Resume** buttons.
-- **Want to start chatting in under 90 seconds?** Click **Start <90s Two-Stage Warmup** to fetch a
-  tiny starter brain (~500 MB) first so you can talk immediately while your full brain finishes in
-  the background.
-- **Already use Ollama or LM Studio?** Click **Scan 127.0.0.1 Local Servers** to detect local
-  models already on your computer with one click.
+- Astra automatically checks your graphics card, system memory, and free disk space, then suggests
+  a brain tier in plain English (**Small**, **Standard**, or **Large**) along with the expected
+  download time on a typical 100 Mbps connection.
+- Click **Download & Prepare Brain** (you can **Pause** and **Resume** anytime).
+- **Want to start chatting in under a minute?** Click **Start Quick-Start Download** to fetch a
+  small ~500 MB starter brain (~43 sec at 100 Mbps) so you can chat right away while your full
+  brain finishes downloading in the background.
+- **Already use Ollama or LM Studio?** Click **Find Ollama / LM Studio** to connect local models
+  already on your computer.
 
 > **Tip:** You can click **Preview 3D Avatar** right away while your brain downloads!
 
@@ -91,8 +110,8 @@ Every optional helper starts **Off** so nothing downloads behind your back:
 
 ### 4. Safety & Ready Check
 
-- Astra runs a built-in safety check and confirms all local-first defaults (`PASS — 0 critical, 0
-  warnings`).
+- Astra runs a quick built-in policy audit (`PASS — 0 critical, 0 warnings`) to confirm your
+  local-first defaults before launching.
 - Click **Finish & Launch** to meet Astra on your desktop!
 
 ---
@@ -114,39 +133,46 @@ Every optional helper starts **Off** so nothing downloads behind your back:
 
 | What You Want | Example Prompt |
 | --- | --- |
+| **Save a quick list** | *"Save a 3-item grocery list (apples, coffee, oatmeal) to ~/Desktop/grocery-list.txt."* |
 | **Remember a preference** | *"Remember that I'm vegetarian and prefer Celsius temperatures."* |
 | **Quick reminder** | *"Remind me in 30 minutes to take the laundry out."* |
-| **Summarize & organize** | *"Summarize the text on my clipboard into 3 bullet points."* |
-| **Safe file help** | *"Organize my Downloads folder into Documents, Images, and Installers."* |
+| **Summarize text** | *"Summarize the text on my clipboard into 3 bullet points."* |
 | **Guided learning** | *"Show me how to turn on Dark Mode — guide me step by step, don't click for me."* |
 | **Screen question** | *"What's on my screen right now? Explain this error message in plain English."* |
 
-### Understanding the Permission Card
+### Understanding the Ask-First Permission Card & One-Click Undo
 
 Whenever Astra wants to create, edit, or delete a file — or run a system action — she pauses and
-shows a **4-row preview card**:
+shows a **4-row preview card** before changing anything:
+
+![Ask-First 4-row safety preview card before saving grocery-list.txt](media/guide-ask-permission.png)
 
 1. **Action & target:** Exactly what she wants to change and where.
 2. **Reversibility:** Whether an instant backup snapshot is ready (so you can click **Undo**).
-3. **Blast radius:** How many files are affected and confirmation that nothing is sent online.
+3. **Blast radius:** How many files are affected and confirmation that nothing leaves your PC.
 4. **Preview diff:** Expand to inspect the exact lines before clicking **Allow once** or **Don't**.
 
-Nothing changes on your computer until you say yes.
+Once you click **Allow once**, Astra completes the task and gives you a one-click **Undo** button
+right above the chat box:
+
+![Finished everyday task showing confirmation checkmark, Astra's reply, and Undo grocery-list.txt button](media/guide-task-done.png)
 
 ---
 
-## Step 4: Pick Your Comfort Level (Quick Posture Presets)
+## Step 4: Pick Your Comfort Level on the Settings Page
 
 Open **Ship's Settings** anytime (from the system tray icon or Settings button). Near the top, pick
-the comfort level that fits how you want to use Astra:
+a **Quick Posture Preset** that matches how much help you want:
+
+![Ship's Settings showing Companion, Desktop Helper, and Full Ship AI Quick Posture Presets](media/guide-settings-postures.png)
 
 - **Companion *(default)*:** Chat, voice, memory, and tools only when you ask. Background screen
   and audio watchers stay completely off.
 - **Desktop Helper:** Adds opt-in screen context, PC audio awareness, and calendar help.
 - **Full Ship AI:** Unlocks desktop automation hands, proactive alerts, and advanced tools.
 
-You can switch between these presets in one click at any time — or flip the **Advanced** switch in
-the top-right corner if you ever want fine-grained controls.
+You can switch presets in one click at any time — or flip the **Advanced** switch in the top-right
+corner if you ever want fine-grained controls.
 
 ### Playing Games or Giving a Presentation?
 
