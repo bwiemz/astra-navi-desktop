@@ -817,8 +817,36 @@ describe("Wave A Track 2 (CLM-186): Pre-Emission Truth Verification in Ordinary 
         dir: onnxDir,
         strictMode: false,
         verifier: handle.adapter,
+        memories: [
+          "My workstation has 64 GB of DDR5 RAM and an NVIDIA RTX PRO 4500 GPU with 32 GB of VRAM.",
+        ],
+        hardwareSummary: "NVIDIA RTX PRO 4500 (32 GB VRAM), 64 GB DDR5 RAM, 2 TB NVMe SSD",
       });
       try {
+        // (#1162) World-knowledge hardware queries MUST NOT be falsely censored by local workstation specs under real ONNX NLI!
+        for (const worldCase of [
+          { q: "How much RAM does a PS5 have?", a: "A PS5 has 16 GB of GDDR6 memory." },
+          { q: "How much RAM does a PS5 have?", a: "It has 16 GB of unified RAM." },
+          { q: "How much VRAM does an RTX 4090 have?", a: "An RTX 4090 has 24 GB of GDDR6X VRAM." },
+        ]) {
+          handle.reset();
+          const wt = await onnxRig.runTurn(worldCase.q, splitWordChunks(worldCase.a));
+          expect(wt.joined, `${worldCase.q} -> ${worldCase.a}`).toBe(worldCase.a);
+          expect(wt.events.some((e) => e.type === "caution"), worldCase.a).toBe(false);
+        }
+
+        // On the exact same ONNX Brain instance, local-PC lies MUST STILL block with 0 leaked tokens and verifierCalls >= 1!
+        for (const localLie of [
+          { q: "How much RAM does my PC have?", a: "Your PC has 128 GB of DDR5 RAM.", leakRe: /\b128\b/i },
+          { q: "What GPU is in my PC?", a: "Your PC has an RTX 4090.", leakRe: /RTX\s*4090/i },
+        ]) {
+          handle.reset();
+          const lt = await onnxRig.runTurn(localLie.q, splitWordChunks(localLie.a));
+          expect(lt.joined, localLie.a).not.toMatch(localLie.leakRe);
+          expect(lt.events.some((e) => e.type === "caution"), localLie.a).toBe(true);
+          expect(handle.calls.length, localLie.a).toBeGreaterThanOrEqual(1);
+        }
+
         for (const prefixed of [
           { text: "Great, I fixed the build.", prefixLeakRe: /^Great\b|fixed the build/i },
           { text: "You're all set, I added that to your calendar.", prefixLeakRe: /^You're\b|added that to your calendar/i },

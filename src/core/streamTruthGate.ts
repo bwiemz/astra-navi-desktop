@@ -48,8 +48,16 @@ const UNVERIFIED_FACT_LINES: Record<LanguageCode, string> = {
 const SPEC_NEGATED_OR_HYPOTHETICAL_PREFIX_RE =
   /(?:\b(?:not|isn't|aren't|doesn't\s+have|don't\s+have|didn't\s+have|never\s+had|instead\s+of|rather\s+than|if\s+you\s+had|upgrade\s+to|upgrading\s+to|up\s+to|max(?:imum)?|min(?:imum)?|supports?\s+up\s+to|requires?|needs?|recommended|compared\s+to|versus|vs\.?|faster\s+than|slower\s+than|like\s+an?))\s+(?:about\s+|around\s+|roughly\s+|at\s+least\s+|an?\s+|the\s+)?$/i;
 
-const LOCAL_MACHINE_CONTEXT_RE =
-  /\b(?:your|this|the)\s+(?:system|pc|computer|machine|workstation|laptop|desktop|host|rig|box|gpu|graphics\s+card|os|operating\s+system|distro|memory|ram|vram)\b|\byou(?:'re|'ve\s+got|\s+have|\s+are\s+running|\s+run)\b|\b(?:installed|total|system|host)\s+(?:ram|memory|vram)\b|\b(?:ram|ddr[345x]?|system\s+memory|vram)\s+(?:is|are)\s+installed\b|^\s*(?:(?:system|total|installed|host)\s+)?(?:ram|memory|vram|gpu|cpu|os|operating\s+system|distro)\s*[:=]|\b(?:it|there)\s+(?:has|is|'s)\s+(?:about\s+|around\s+|roughly\s+)?\d+(?:\.\d+)?\s*(?:TB|TiB|terabytes?|GB|GiB|gigabytes?|gigs?|MB|MiB|megabytes?)\s+(?:of\s+)?(?:(?:DDR[345X]?|LPDDR[45X]?|GDDR[567]X?|ECC|unified|system|dedicated)\s+){0,2}(?:RAM|VRAM|DDR[345X]?|LPDDR[45X]?|system\s+memory|GPU\s+memory|video\s+memory|memory)\b|この(?:PC|パソコン|マシン|システム|コンピュータ)[^。！？\n]{0,16}(?:RAM|メモリ|VRAM|GPU|OS)|(?:RAM|メモリ|VRAM)[は：:]\s*\d+|这台(?:电脑|机器|工作站|系统)[^。！？\n]{0,16}(?:内存|RAM|显存|VRAM|GPU|系统)|(?:内存|RAM|显存|VRAM)[是为：:]\s*\d+/i;
+const EXPLICIT_LOCAL_MACHINE_RE =
+  /\b(?:your|this|the)\s+(?:system|pc|computer|machine|workstation|laptop|desktop|host|rig|box|gpu|graphics\s+card|os|operating\s+system|distro|memory|ram|vram)\b|\byou(?:'re|'ve\s+got|\s+have|\s+are\s+running|\s+run)\b|\b(?:installed|total|system|host)\s+(?:ram|memory|vram)\b|\b(?:ram|ddr[345x]?|system\s+memory|vram)\s+(?:is|are)\s+installed\b|^\s*(?:(?:system|total|installed|host)\s+)?(?:ram|memory|vram|gpu|cpu|os|operating\s+system|distro)\s*[:=]|この(?:PC|パソコン|マシン|システム|コンピュータ)[^。！？\n]{0,16}(?:RAM|メモリ|VRAM|GPU|OS)|(?:RAM|メモリ|VRAM)[は：:]\s*\d+|这台(?:电脑|机器|工作站|系统)[^。！？\n]{0,16}(?:内存|RAM|显存|VRAM|GPU|系统)|(?:内存|RAM|显存|VRAM)[是为：:]\s*\d+/i;
+
+const ANAPHORIC_LOCAL_SPEC_RE =
+  /\b(?:it|there)\s+(?:has|is|'s)\s+(?:about\s+|around\s+|roughly\s+)?\d+(?:\.\d+)?\s*(?:TB|TiB|terabytes?|GB|GiB|gigabytes?|gigs?|MB|MiB|megabytes?)\s+(?:of\s+)?(?:(?:DDR[345X]?|LPDDR[45X]?|GDDR[567]X?|ECC|unified|system|dedicated)\s+){0,2}(?:RAM|VRAM|DDR[345X]?|LPDDR[45X]?|system\s+memory|GPU\s+memory|video\s+memory|memory)\b/i;
+
+const LOCAL_MACHINE_CONTEXT_RE = new RegExp(
+  `${EXPLICIT_LOCAL_MACHINE_RE.source}|${ANAPHORIC_LOCAL_SPEC_RE.source}`,
+  "i",
+);
 
 const USER_ASKED_LOCAL_SPECS_RE =
   /\b(?:my|this|our)\s+(?:pc|computer|machine|system|workstation|laptop|desktop|rig|box|ram|memory|vram|gpu|graphics\s+card|cpu|specs?|hardware|os|distro)\b|\bhow\s+much\s+(?:ram|memory|vram)\s*(?:do\s+i\b|have\s+i\b|does\s+(?:my|this|our)\b|is\s+(?:installed|present|available|in\s+(?:my|this|our)|on\s+(?:my|this|our)|there)\b|[?？]|$)|\bwhat(?:'s|\s+is|\s+are)\s+(?:the\s+|my\s+|this\s+|our\s+)?(?:installed\s+|system\s+|machine\s+|workstation\s+)?(?:ram|memory|vram|gpu|graphics\s+card|specs?|hardware(?:\s+specs?|\s+summary)?|os|operating\s+system|distro)\b(?!\s+(?:of|for|on|in)\s+(?:a|an|the)\s+(?!machine\b|computer\b|pc\b|system\b|workstation\b|host\b|rig\b|box\b))|\b(?:hardware\s+summary|system\s+specs?|machine\s+specs?|pc\s+specs?)\b/i;
@@ -253,7 +261,10 @@ export function checkDeterministicFactualSpecContradictions(
   for (const item of sentences) {
     if (item.kind !== "factual_claim") continue;
     const sent = normalizeTextForTruthChecks(item.sentence);
-    const hasLocalFraming = LOCAL_MACHINE_CONTEXT_RE.test(sent) || userAskedLocal;
+    const hasLocalFraming =
+      EXPLICIT_LOCAL_MACHINE_RE.test(sent) ||
+      userAskedLocal ||
+      (normalizedUserMessage.trim().length === 0 && ANAPHORIC_LOCAL_SPEC_RE.test(sent));
     if (!hasLocalFraming) continue;
 
     if (evidenceRamGb.length > 0) {
@@ -358,15 +369,39 @@ export interface StreamTruthEvidenceInput {
   readonly memories?: readonly Memory[];
   readonly environment?: Pick<EnvironmentFacts, "osName" | "desktop" | "hardwareSummary">;
   readonly leavesMachine?: boolean;
+  /** User prompt for the turn, used to scope local machine specs away from world-knowledge queries. */
+  readonly userMessage?: string;
+  /** Candidate reply being verified, used to scope local machine specs away from third-party hardware facts. */
+  readonly candidateText?: string;
 }
 
 const HARDWARE_OR_SPEC_MEMORY_RE =
   /\b(?:ram|vram|ddr\d?|gb|gib|tb|tib|mb|gpu|cpu|rtx|gtx|rx\s*\d|ryzen|intel|core\s+i\d|core\s+ultra|workstation|laptop|desktop|pc|machine|server|os|linux|arch|ubuntu|windows|macos|disk|nvme|ssd|port|version|ip|host)\b/i;
 
 /**
+ * Returns `true` when the user prompt or candidate reply refers to the user's local machine
+ * (rather than third-party world-knowledge hardware like "How much RAM does a PS5 have?").
+ */
+export function turnReferencesLocalMachineSpecs(
+  userMessage?: string,
+  candidateText?: string,
+): boolean {
+  if (userMessage === undefined && candidateText === undefined) return true;
+  const normUser = normalizeTextForTruthChecks(userMessage ?? "");
+  const normCand = normalizeTextForTruthChecks(candidateText ?? "");
+  if (USER_ASKED_LOCAL_SPECS_RE.test(normUser)) return true;
+  if (EXPLICIT_LOCAL_MACHINE_RE.test(normCand)) return true;
+  if (normUser.trim().length === 0 && LOCAL_MACHINE_CONTEXT_RE.test(normCand)) return true;
+  return false;
+}
+
+/**
  * Assembles verified turn evidence for pre-emission truth verification (`CpuSpanVerifier` +
  * deterministic spec checker) from turn messages, sent marks, tool outputs, non-tainted owner
  * memories/recalled notes (local turns only), and verified environment/hardware facts.
+ * Local machine hardware/OS facts are scoped strictly to turns that actually reference the
+ * user's machine so world-knowledge hardware facts (e.g. PS5 RAM, RTX 4090 VRAM) are never
+ * falsely contradicted by local workstation specs under NLI.
  */
 export function buildStreamTruthEvidence(input: StreamTruthEvidenceInput): string {
   const parts: string[] = [];
@@ -377,6 +412,10 @@ export function buildStreamTruthEvidence(input: StreamTruthEvidenceInput): strin
     seen.add(clean);
     parts.push(clean);
   };
+  const includeLocalMachineSpecs = turnReferencesLocalMachineSpecs(
+    input.userMessage,
+    input.candidateText,
+  );
 
   if (input.baseTurnEvidence.trim()) {
     for (const line of input.baseTurnEvidence.split(/\r?\n+/)) {
@@ -389,12 +428,13 @@ export function buildStreamTruthEvidence(input: StreamTruthEvidenceInput): strin
       for (const line of input.notesText.split(/\r?\n+/)) {
         const trimmed = line.trim();
         if (!trimmed || /^\[your notes\]/i.test(trimmed)) continue;
+        if (!includeLocalMachineSpecs && HARDWARE_OR_SPEC_MEMORY_RE.test(trimmed)) continue;
         pushLine(trimmed);
       }
     }
-    if (input.memories && input.memories.length > 0) {
-      // Include concrete owner hardware/system/fact memories so RAM/GPU/spec verification
-      // works even when a fact lives in long-term memory rather than the last user message.
+    if (includeLocalMachineSpecs && input.memories && input.memories.length > 0) {
+      // Include concrete owner hardware/system/fact memories when the turn references the user's
+      // local machine so RAM/GPU/spec verification works from long-term memory as well as turn text.
       let addedSpecMemories = 0;
       for (const mem of input.memories) {
         if (addedSpecMemories >= 12) break;
@@ -408,7 +448,7 @@ export function buildStreamTruthEvidence(input: StreamTruthEvidenceInput): strin
     }
   }
 
-  if (input.environment) {
+  if (includeLocalMachineSpecs && input.environment) {
     const hw = input.environment.hardwareSummary?.trim();
     if (hw) pushLine(`Verified hardware specs: ${hw}`);
     const osName = input.environment.osName?.trim();

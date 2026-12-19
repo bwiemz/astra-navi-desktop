@@ -6018,6 +6018,8 @@ export class Brain {
               memories: activeLocality?.leavesMachine ? undefined : deps.memory.all(),
               environment: deps.environment,
               leavesMachine: activeLocality?.leavesMachine === true,
+              userMessage: this.requestOwnWords || effectiveMessageText,
+              candidateText: `${held.escalatedSentencePrefix ?? ""}${candidateText}`,
             });
             const gateOutcome = await verifyHeldStreamCandidate({
               candidateText,
@@ -6155,6 +6157,8 @@ export class Brain {
               memories: activeLocality?.leavesMachine ? undefined : deps.memory.all(),
               environment: deps.environment,
               leavesMachine: activeLocality?.leavesMachine === true,
+              userMessage: this.requestOwnWords || effectiveMessageText,
+              candidateText: this.replyText,
             });
             const tailOutcome = await verifyEmittedStreamTail({
               replyText: this.replyText,
