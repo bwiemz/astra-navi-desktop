@@ -125,112 +125,78 @@ export const VOICE_CORE_NODES: readonly PanelNode[] = [
   ],
 ];
 
-export const LISTENERS_BODY_NODES: readonly PanelNode[] = [
+export const MIND_REMOTE_FIELDS_NODES: readonly PanelNode[] = [
   [
-    "div",
-    { id: "listener-token-once", class: "banner", role: "status", hidden: "" },
+    "label",
+    { class: "row" },
     [
-      ["p", { id: "listener-token-once-label" }],
-      ["code", { id: "listener-token-once-value" }],
-      ["button", { id: "listener-token-once-dismiss", type: "button", class: "quiet" }, ["Hide"]],
+      ["span", { class: "what" }, ["Server URL"]],
+      [
+        "input",
+        {
+          id: "inf-baseUrl",
+          type: "url",
+          maxlength: "300",
+          placeholder: "http://127.0.0.1:11434/v1 or http://192.168.1.50:11434/v1",
+          autocomplete: "off",
+        },
+      ],
+      [
+        "span",
+        { class: "why" },
+        [
+          "Point at Ollama, LM Studio, or llama-server locally or on a more powerful PC on your LAN. If prompts leave this machine, a badge is shown in the companion window.",
+        ],
+      ],
     ],
   ],
   [
     "label",
-    { class: "row switch" },
+    { class: "row" },
     [
-      ["input", { id: "listener-localapi-enabled", type: "checkbox" }],
-      ["span", { class: "what" }, ["Local API (strictly read-only, loopback-only)"]],
-      ["span", { id: "listener-localapi-status", class: "why" }, ["Off"]],
+      ["span", { class: "what" }, ["Model name"]],
+      [
+        "input",
+        {
+          id: "inf-model",
+          type: "text",
+          maxlength: "200",
+          placeholder: "qwen3.5:9b",
+          autocomplete: "off",
+        },
+      ],
+      ["select", { id: "inf-discovered-models", hidden: "", "aria-label": "Discovered models" }],
+    ],
+  ],
+  [
+    "label",
+    { class: "row" },
+    [
+      ["span", { class: "what" }, ["API key (optional)"]],
+      [
+        "input",
+        {
+          id: "inf-apiKey",
+          type: "password",
+          maxlength: "400",
+          placeholder: "Leave blank for local Ollama / LM Studio",
+          autocomplete: "off",
+        },
+      ],
+      ["span", { id: "inf-apiKey-note", class: "why" }],
     ],
   ],
   [
     "div",
     { class: "row" },
     [
-      ["span", { class: "what" }, ["Local API bind"]],
-      ["input", { id: "listener-localapi-host", type: "text", maxlength: "120", value: "127.0.0.1" }],
-      ["input", { id: "listener-localapi-port", type: "number", min: "0", max: "65535", value: "47822" }],
-      ["button", { id: "listener-localapi-gen", type: "button" }, ["Generate token"]],
-      ["button", { id: "listener-localapi-clear", type: "button", class: "danger" }, ["Clear token"]],
-    ],
-  ],
-  [
-    "label",
-    { class: "row switch" },
-    [
-      ["input", { id: "listener-mcp-enabled", type: "checkbox" }],
-      ["span", { class: "what" }, ["MCP Server (read-only, loopback-only)"]],
-      ["span", { id: "listener-mcp-status", class: "why" }, ["Off"]],
-    ],
-  ],
-  [
-    "div",
-    { class: "row" },
-    [
-      ["span", { class: "what" }, ["MCP bind"]],
-      ["input", { id: "listener-mcp-host", type: "text", maxlength: "120", value: "127.0.0.1" }],
-      ["input", { id: "listener-mcp-port", type: "number", min: "0", max: "65535", value: "47823" }],
-      ["button", { id: "listener-mcp-gen", type: "button" }, ["Generate token"]],
-      ["button", { id: "listener-mcp-clear", type: "button", class: "danger" }, ["Clear token"]],
-    ],
-  ],
-  [
-    "label",
-    { class: "row switch" },
-    [
-      ["input", { id: "listener-a2a-enabled", type: "checkbox" }],
-      ["span", { class: "what" }, ["A2A Agent Transport (HTTPS / mTLS)"]],
-      ["span", { id: "listener-a2a-status", class: "why" }, ["Off"]],
-    ],
-  ],
-  [
-    "label",
-    { class: "row switch" },
-    [
-      ["input", { id: "listener-a2a-lan", type: "checkbox" }],
-      ["span", { class: "what" }, ["Allow private LAN connections for A2A"]],
-      ["span", { class: "why" }, ["Required before binding A2A to a private LAN IP."]],
-    ],
-  ],
-  [
-    "div",
-    { class: "row" },
-    [
-      ["span", { class: "what" }, ["A2A bind"]],
-      ["input", { id: "listener-a2a-host", type: "text", maxlength: "120", value: "127.0.0.1" }],
-      ["input", { id: "listener-a2a-port", type: "number", min: "0", max: "65535", value: "47824" }],
-      ["button", { id: "listener-a2a-gen", type: "button" }, ["Generate token"]],
-      ["button", { id: "listener-a2a-clear", type: "button", class: "danger" }, ["Clear token"]],
-    ],
-  ],
-  [
-    "label",
-    { class: "row switch" },
-    [
-      ["input", { id: "listener-wyoming-enabled", type: "checkbox" }],
-      ["span", { class: "what" }, ["Wyoming Voice Bridge (authenticated TCP)"]],
-      ["span", { id: "listener-wyoming-status", class: "why" }, ["Off"]],
-    ],
-  ],
-  [
-    "label",
-    { class: "row switch" },
-    [
-      ["input", { id: "listener-wyoming-lan", type: "checkbox" }],
-      ["span", { class: "what" }, ["Allow private LAN connections for Wyoming"]],
-      ["span", { class: "why" }, ["Required before binding Wyoming to a private LAN IP."]],
-    ],
-  ],
-  [
-    "div",
-    { class: "row" },
-    [
-      ["span", { class: "what" }, ["Wyoming bind"]],
-      ["input", { id: "listener-wyoming-host", type: "text", maxlength: "120", value: "127.0.0.1" }],
-      ["input", { id: "listener-wyoming-port", type: "number", min: "0", max: "65535", value: "10700" }],
-      ["button", { id: "listener-wyoming-gen", type: "button" }, ["Generate token"]],
-      ["button", { id: "listener-wyoming-clear", type: "button", class: "danger" }, ["Clear token"]],
+      ["span", { class: "what" }, ["Connection"]],
+      [
+        "div",
+        { class: "backup-actions" },
+        [["button", { id: "inf-test", type: "button", class: "quiet" }, ["Test & List Models"]]],
+      ],
+      ["span", { id: "inf-test-status", class: "why", role: "status", "aria-live": "polite" }],
     ],
   ],
 ];
