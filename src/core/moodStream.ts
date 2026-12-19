@@ -387,6 +387,7 @@ export class MoodStream {
   private sentenceVerifier: PreEmitSentenceVerifier | null = null;
   private sentenceBuf = "";
   private currentSentencePrefix = "";
+  private escalatedSentencePrefix = "";
   private sentenceHoldActive = false;
   private sentencePendingMoods: Mood[] = [];
   private sentencePendingPostures: PostureHint[] = [];
@@ -533,7 +534,7 @@ export class MoodStream {
    * verification buffer WITHOUT invoking `sink.text` or `sink.mood`, returning the exact
    * candidate text and moods for post-generation verification before any UI/TTS emission.
    */
-  drainHeld(): { text: string; moods: Mood[] } {
+  drainHeld(): { text: string; moods: Mood[]; escalatedSentencePrefix?: string } {
     this.drain(true);
     if (!this.muted) this.send(this.unsure);
     this.releaseWatched();
@@ -547,7 +548,11 @@ export class MoodStream {
     this.afterThought = false;
     this.inlineBuf = "";
     this.trimNextSpace = false;
-    return { text: this.bufferedText, moods: [...this.bufferedMoods] };
+    return {
+      text: this.bufferedText,
+      moods: [...this.bufferedMoods],
+      ...(this.escalatedSentencePrefix ? { escalatedSentencePrefix: this.escalatedSentencePrefix } : {}),
+    };
   }
 
   /**
@@ -632,6 +637,7 @@ export class MoodStream {
     this.sentenceVerifier = null;
     this.sentenceBuf = "";
     this.currentSentencePrefix = "";
+    this.escalatedSentencePrefix = "";
     this.sentenceHoldActive = false;
     this.sentencePendingMoods = [];
     this.sentencePendingPostures = [];
@@ -917,9 +923,13 @@ export class MoodStream {
     this.bufferedMoods.push(...this.sentencePendingMoods);
     this.bufferedPostures.push(...this.sentencePendingPostures);
     this.bufferedCharacterStates.push(...this.sentencePendingCharacterStates);
+    if (this.currentSentencePrefix) {
+      this.escalatedSentencePrefix = this.currentSentencePrefix;
+    }
     this.sentenceVerifier = null;
     this.sentenceBuf = "";
     this.currentSentencePrefix = "";
+    this.escalatedSentencePrefix ||= "";
     this.sentenceHoldActive = false;
     this.sentencePendingMoods = [];
     this.sentencePendingPostures = [];

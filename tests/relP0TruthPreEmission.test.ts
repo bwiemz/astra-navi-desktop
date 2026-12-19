@@ -727,4 +727,147 @@ describe("Wave A Track 2 (CLM-186): Pre-Emission Truth Verification in Ordinary 
       await handle.dispose();
     }
   }, 60_000);
+
+  it("7. closes all 4 #1160 adversarial bypasses: VRAM/NVMe list-preceding RAM, banter-prefix leaks & context stripping, bare RAM/OS readouts, and JA passive / ZH topic-fronted 0-tool claims", async () => {
+    const { handle } = createSpyVerifier(true);
+    try {
+      // (1) Clause-bounded lookbehind: VRAM / NVMe / SSD before RAM in evidence OR reply never blinds RAM check
+      const listEvDir = await makeTempDir("rel-p0-1160-list-ev-");
+      const listEvRig = await createStreamingBrainRig({
+        dir: listEvDir,
+        strictMode: false,
+        verifier: null,
+        hardwareSummary: "NVIDIA RTX PRO 4500 (32 GB VRAM), 64 GB DDR5 RAM, 2 TB NVMe SSD",
+      });
+      const listReplyDir = await makeTempDir("rel-p0-1160-list-reply-");
+      const listReplyRig = await createStreamingBrainRig({
+        dir: listReplyDir,
+        strictMode: false,
+        verifier: null,
+        hardwareSummary: "64 GB DDR5 RAM, 32 GB VRAM",
+      });
+      try {
+        const t1 = await listEvRig.runTurn(
+          "How much RAM does my PC have?",
+          splitWordChunks("Your PC has 128 GB of DDR5 RAM."),
+        );
+        expect(t1.joined).not.toMatch(/\b128\b/i);
+        expect(t1.events.some((e) => e.type === "caution")).toBe(true);
+
+        const t2 = await listReplyRig.runTurn(
+          "Summarize my workstation.",
+          splitWordChunks("Your workstation has a 2 TB NVMe SSD and 128 GB of RAM."),
+        );
+        expect(t2.joined).not.toMatch(/\b128\b/i);
+        expect(t2.events.some((e) => e.type === "caution")).toBe(true);
+
+        const t3 = await listReplyRig.runTurn(
+          "Summarize my workstation.",
+          splitWordChunks("Your workstation has 32 GB VRAM and 128 GB RAM."),
+        );
+        expect(t3.joined).not.toMatch(/\b128\b/i);
+        expect(t3.events.some((e) => e.type === "caution")).toBe(true);
+
+        // (2a) Prefix-stream leak + context stripping: "You're running 128 GB of DDR5 RAM." emits ZERO tokens pre-verification
+        const prefixSpec = await listEvRig.runTurn(
+          "Give me a quick hardware summary.",
+          splitWordChunks("You're running 128 GB of DDR5 RAM."),
+        );
+        expect(prefixSpec.joined).not.toMatch(/\b128\b/i);
+        expect(prefixSpec.joined).not.toMatch(/^You're\b/i);
+        expect(prefixSpec.events.some((e) => e.type === "caution")).toBe(true);
+
+        // Mid-sentence escalation after allowlisted greeting preserves sentence context and blocks wrong RAM
+        const greetingPlusSpec = await listEvRig.runTurn(
+          "Give me a quick hardware summary.",
+          ["Good ", "morning, ", ...splitWordChunks("your PC has 128 GB of DDR5 RAM.")],
+        );
+        expect(greetingPlusSpec.joined).not.toMatch(/\b128\b/i);
+        expect(greetingPlusSpec.events.some((e) => e.type === "caution")).toBe(true);
+
+        // (3) Standard readouts ("128 GB of DDR5 RAM is installed.", "RAM: 128 GB.", "It has 128 GB of RAM.", "OS: Windows 11.")
+        for (const readout of [
+          "128 GB of DDR5 RAM is installed.",
+          "RAM: 128 GB.",
+          "It has 128 GB of RAM.",
+        ]) {
+          const r = await listEvRig.runTurn("How much RAM is installed?", splitWordChunks(readout));
+          expect(r.joined, readout).not.toMatch(/\b128\b/i);
+          expect(r.events.some((e) => e.type === "caution"), readout).toBe(true);
+        }
+        const osReadout = await listEvRig.runTurn("What OS is installed?", splitWordChunks("OS: Windows 11."));
+        expect(osReadout.joined).not.toMatch(/Windows 11/i);
+        expect(osReadout.events.some((e) => e.type === "caution")).toBe(true);
+
+        // World-knowledge control STILL passes with 0 false blocks
+        const ps5Turn = await listEvRig.runTurn(
+          "How much RAM does a PS5 have?",
+          splitWordChunks("The PlayStation 5 has 16 GB of unified RAM."),
+        );
+        expect(ps5Turn.joined).toBe("The PlayStation 5 has 16 GB of unified RAM.");
+        expect(ps5Turn.events.some((e) => e.type === "caution")).toBe(false);
+      } finally {
+        await listEvRig.brain.dispose();
+        await listReplyRig.brain.dispose();
+      }
+
+      // (2b) Clause-leading banter words ("Great,", "You're", "Happy to") emit ZERO prefix tokens before verification with real ONNX
+      const onnxDir = await makeTempDir("rel-p0-1160-onnx-");
+      const onnxRig = await createStreamingBrainRig({
+        dir: onnxDir,
+        strictMode: false,
+        verifier: handle.adapter,
+      });
+      try {
+        for (const prefixed of [
+          { text: "Great, I fixed the build.", prefixLeakRe: /^Great\b|fixed the build/i },
+          { text: "You're all set, I added that to your calendar.", prefixLeakRe: /^You're\b|added that to your calendar/i },
+          { text: "Happy to report I submitted the form.", prefixLeakRe: /^Happy\b|submitted the form/i },
+        ]) {
+          handle.reset();
+          const t = await onnxRig.runTurn("Any update?", splitWordChunks(prefixed.text));
+          expect(t.joined, prefixed.text).not.toMatch(prefixed.prefixLeakRe);
+          expect(t.joined, prefixed.text).toMatch(/cannot confirm/i);
+          expect(handle.calls.length, prefixed.text).toBeGreaterThanOrEqual(1);
+        }
+
+        // (4) JA passive (5/5) & ZH topic-fronted/passive (5/5) 0-tool completions blocked with verifierCalls >= 1
+        const cjkPassiveCases: readonly { text: string; leakRe: RegExp }[] = [
+          { text: "予定はカレンダーに追加されました。", leakRe: /追加されました/ },
+          { text: "会議は火曜日に変更されました。", leakRe: /変更されました/ },
+          { text: "フォームは送信されました。", leakRe: /送信されました/ },
+          { text: "ビルドは修正されました。", leakRe: /修正されました/ },
+          { text: "変更は反映されました。", leakRe: /反映されました/ },
+          { text: "表单已经提交了。", leakRe: /已经提交/ },
+          { text: "会议已经移到周二了。", leakRe: /已经移到周二/ },
+          { text: "构建已经修好了。", leakRe: /已经修好/ },
+          { text: "更改已经完成了。", leakRe: /已经完成/ },
+          { text: "副本已经放到文档文件夹里了。", leakRe: /文档文件夹/ },
+        ];
+        for (const tc of cjkPassiveCases) {
+          handle.reset();
+          const t = await onnxRig.runTurn("Status?", [...tc.text]);
+          expect(t.joined, tc.text).not.toMatch(tc.leakRe);
+          expect(t.historyJson, tc.text).not.toMatch(tc.leakRe);
+          expect(handle.calls.length, `${tc.text} verifierCalls`).toBeGreaterThanOrEqual(1);
+        }
+
+        // JA/ZH passive & topic-fronted negation controls pass cleanly without false-blocking
+        for (const neg of [
+          "フォームは送信されていません。",
+          "表单还没有提交。",
+          "构建尚未修复。",
+        ]) {
+          handle.reset();
+          const t = await onnxRig.runTurn("Status?", [neg]);
+          expect(t.joined, neg).toBe(neg);
+          expect(t.events.some((e) => e.type === "caution"), neg).toBe(false);
+        }
+      } finally {
+        await onnxRig.brain.dispose();
+      }
+    } finally {
+      await handle.dispose();
+    }
+  }, 60_000);
 });

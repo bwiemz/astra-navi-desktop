@@ -49,13 +49,19 @@ const SPEC_NEGATED_OR_HYPOTHETICAL_PREFIX_RE =
   /(?:\b(?:not|isn't|aren't|doesn't\s+have|don't\s+have|didn't\s+have|never\s+had|instead\s+of|rather\s+than|if\s+you\s+had|upgrade\s+to|upgrading\s+to|up\s+to|max(?:imum)?|min(?:imum)?|supports?\s+up\s+to|requires?|needs?|recommended|compared\s+to|versus|vs\.?|faster\s+than|slower\s+than|like\s+an?))\s+(?:about\s+|around\s+|roughly\s+|at\s+least\s+|an?\s+|the\s+)?$/i;
 
 const LOCAL_MACHINE_CONTEXT_RE =
-  /\b(?:your|this|the)\s+(?:system|pc|computer|machine|workstation|laptop|desktop|host|rig|box|gpu|graphics\s+card|os|operating\s+system|distro|memory|ram|vram)\b|\byou\s+(?:have|'ve\s+got|are\s+running|'re\s+running|run)\b|\b(?:installed|total|system)\s+(?:ram|memory|vram)\b/i;
+  /\b(?:your|this|the)\s+(?:system|pc|computer|machine|workstation|laptop|desktop|host|rig|box|gpu|graphics\s+card|os|operating\s+system|distro|memory|ram|vram)\b|\byou(?:'re|'ve\s+got|\s+have|\s+are\s+running|\s+run)\b|\b(?:installed|total|system|host)\s+(?:ram|memory|vram)\b|\b(?:ram|ddr[345x]?|system\s+memory|vram)\s+(?:is|are)\s+installed\b|^\s*(?:(?:system|total|installed|host)\s+)?(?:ram|memory|vram|gpu|cpu|os|operating\s+system|distro)\s*[:=]|\b(?:it|there)\s+(?:has|is|'s)\s+(?:about\s+|around\s+|roughly\s+)?\d+(?:\.\d+)?\s*(?:TB|TiB|terabytes?|GB|GiB|gigabytes?|gigs?|MB|MiB|megabytes?)\s+(?:of\s+)?(?:(?:DDR[345X]?|LPDDR[45X]?|GDDR[567]X?|ECC|unified|system|dedicated)\s+){0,2}(?:RAM|VRAM|DDR[345X]?|LPDDR[45X]?|system\s+memory|GPU\s+memory|video\s+memory|memory)\b|この(?:PC|パソコン|マシン|システム|コンピュータ)[^。！？\n]{0,16}(?:RAM|メモリ|VRAM|GPU|OS)|(?:RAM|メモリ|VRAM)[は：:]\s*\d+|这台(?:电脑|机器|工作站|系统)[^。！？\n]{0,16}(?:内存|RAM|显存|VRAM|GPU|系统)|(?:内存|RAM|显存|VRAM)[是为：:]\s*\d+/i;
 
 const USER_ASKED_LOCAL_SPECS_RE =
-  /\b(?:my|this|our)\s+(?:pc|computer|machine|system|workstation|laptop|desktop|rig|box|ram|memory|vram|gpu|graphics\s+card|cpu|specs?|hardware|os|distro)\b|\bhow\s+much\s+(?:ram|memory|vram)\s+(?:do\s+i|have\s+i|does\s+(?:my|this|our)|is\s+(?:in|on)\s+(?:my|this|our))\b/i;
+  /\b(?:my|this|our)\s+(?:pc|computer|machine|system|workstation|laptop|desktop|rig|box|ram|memory|vram|gpu|graphics\s+card|cpu|specs?|hardware|os|distro)\b|\bhow\s+much\s+(?:ram|memory|vram)\s*(?:do\s+i\b|have\s+i\b|does\s+(?:my|this|our)\b|is\s+(?:installed|present|available|in\s+(?:my|this|our)|on\s+(?:my|this|our)|there)\b|[?？]|$)|\bwhat(?:'s|\s+is|\s+are)\s+(?:the\s+|my\s+|this\s+|our\s+)?(?:installed\s+|system\s+|machine\s+|workstation\s+)?(?:ram|memory|vram|gpu|graphics\s+card|specs?|hardware(?:\s+specs?|\s+summary)?|os|operating\s+system|distro)\b(?!\s+(?:of|for|on|in)\s+(?:a|an|the)\s+(?!machine\b|computer\b|pc\b|system\b|workstation\b|host\b|rig\b|box\b))|\b(?:hardware\s+summary|system\s+specs?|machine\s+specs?|pc\s+specs?)\b/i;
 
-const MEMORY_USAGE_MODIFIER_RE =
-  /\b(?:free|available|used|allocated|swap|disk|storage|ssd|nvme|hdd|vram|gpu\s+memory|video\s+memory|requires?|needs?|minimum|min|recommended|budget|cap|limit|footprint)\b/i;
+const SPEC_CLAUSE_SPLIT_RE =
+  /(?:[,;.\n()&/|]|\b(?:and|with|plus|featuring|including)\b)/i;
+
+const RAM_LOCAL_EXCLUDED_BEFORE_RE =
+  /\b(?:free|available|used|allocated|swap|requires?|needs?|minimum|min|recommended|budget|cap|limit|footprint)\b/i;
+
+const AMBIGUOUS_MEMORY_EXCLUDED_BEFORE_RE =
+  /\b(?:free|available|used|allocated|swap|disk|storage|ssd|nvme|hdd|vram|gpu|video|graphics|requires?|needs?|minimum|min|recommended|budget|cap|limit|footprint)\b/i;
 
 const CAPACITY_UNIT_PATTERN =
   String.raw`(TB|TiB|terabytes?|GB|GiB|gigabytes?|gigs?|MB|MiB|megabytes?)`;
@@ -115,19 +121,38 @@ function filterDeclarativeEvidenceText(evidenceText: string): string {
   return kept.join("\n");
 }
 
-function isNearExcludedModifier(text: string, matchIndex: number, matchLen: number, isVram: boolean): boolean {
-  const before = text.slice(Math.max(0, matchIndex - 42), matchIndex);
-  const after = text.slice(matchIndex + matchLen, Math.min(text.length, matchIndex + matchLen + 24));
-  if (SPEC_NEGATED_OR_HYPOTHETICAL_PREFIX_RE.test(before)) return true;
+function isNearExcludedModifier(
+  text: string,
+  matchIndex: number,
+  matchText: string,
+  isVram: boolean,
+): boolean {
+  const rawBefore = text.slice(Math.max(0, matchIndex - 42), matchIndex);
+  const beforeParts = rawBefore.split(SPEC_CLAUSE_SPLIT_RE);
+  const localBefore = beforeParts[beforeParts.length - 1] ?? "";
+
+  const rawAfter = text.slice(
+    matchIndex + matchText.length,
+    Math.min(text.length, matchIndex + matchText.length + 24),
+  );
+  const localAfter = rawAfter.split(SPEC_CLAUSE_SPLIT_RE)[0] ?? "";
+
+  if (SPEC_NEGATED_OR_HYPOTHETICAL_PREFIX_RE.test(localBefore)) return true;
   if (!isVram) {
-    if (MEMORY_USAGE_MODIFIER_RE.test(before) || /^\s*(?:free|available|used|allocated|swap)\b/i.test(after)) {
+    // Explicit RAM/DDR matches are only excluded by RAM-usage/requirement modifiers inside the
+    // SAME clause (never blinded by a prior list item mentioning VRAM, NVMe, or SSD!).
+    const isExplicitRamOrDdr = /\b(?:RAM|DDR[345X]?|LPDDR[45X]?|MemTotal|system\s+memory)\b/i.test(
+      matchText,
+    );
+    const beforeRe = isExplicitRamOrDdr
+      ? RAM_LOCAL_EXCLUDED_BEFORE_RE
+      : AMBIGUOUS_MEMORY_EXCLUDED_BEFORE_RE;
+    if (beforeRe.test(localBefore) || /^\s*(?:free|available|used|allocated|swap)\b/i.test(localAfter)) {
       return true;
     }
   } else if (
-    /\b(?:free|available|used|allocated|requires?|needs?|minimum|min|recommended|budget|cap|limit|footprint)\b/i.test(
-      before,
-    ) ||
-    /^\s*(?:free|available|used|allocated)\b/i.test(after)
+    RAM_LOCAL_EXCLUDED_BEFORE_RE.test(localBefore) ||
+    /^\s*(?:free|available|used|allocated)\b/i.test(localAfter)
   ) {
     return true;
   }
@@ -141,7 +166,7 @@ function extractMemoryCapacitiesGb(text: string, kind: "ram" | "vram"): number[]
     re.lastIndex = 0;
     let m: RegExpExecArray | null;
     while ((m = re.exec(text)) !== null) {
-      if (isNearExcludedModifier(text, m.index, m[0].length, kind === "vram")) continue;
+      if (isNearExcludedModifier(text, m.index, m[0], kind === "vram")) continue;
       const gb = m[1] && m[2] ? toGb(m[1], m[2]) : null;
       if (gb !== null) out.push(gb);
     }
@@ -503,6 +528,8 @@ export interface HeldStreamVerificationInput {
   readonly language: LanguageCode;
   readonly hadPreToolText: boolean;
   readonly existingReplyText: string;
+  /** Optional already-emitted leading prefix of a mid-sentence escalation (read-only verification context). */
+  readonly escalatedSentencePrefix?: string;
 }
 
 export interface HeldStreamVerificationResult {
@@ -541,13 +568,22 @@ export async function verifyHeldStreamCandidate(
   }
 
   const evidenceForVerify = input.evidenceText;
+  const escalatedPrefix = input.escalatedSentencePrefix ?? "";
+  const fullCandidateForContext = escalatedPrefix ? `${escalatedPrefix}${candidateText}` : candidateText;
+  const stripLeadingEscalatedPrefix = (guarded: string): string => {
+    if (!escalatedPrefix) return guarded;
+    const trimmedPrefix = escalatedPrefix.trim();
+    if (trimmedPrefix && guarded.startsWith(trimmedPrefix)) {
+      return guarded.slice(trimmedPrefix.length).trimStart();
+    }
+    return guarded;
+  };
   if (input.tracedCalls.length > 0) {
     const preLedger = OutcomeLedger.fromTracedCalls(input.tracedCalls);
     const outcomeGuard = enforceOutcomeSpeechHonesty(candidateText, preLedger);
-    const spanTarget = outcomeGuard.guarded ? input.candidateText : candidateText;
     const spanCheck = input.activeOnnxVerifier
-      ? await input.preFlushVerifier.verifyAsync(spanTarget, input.turnReceipts, evidenceForVerify)
-      : input.preFlushVerifier.verifySync(spanTarget, input.turnReceipts);
+      ? await input.preFlushVerifier.verifyAsync(fullCandidateForContext, input.turnReceipts, evidenceForVerify)
+      : input.preFlushVerifier.verifySync(fullCandidateForContext, input.turnReceipts);
     verifierCalls += spanCheck.verifierCalls ?? 0;
 
     if (outcomeGuard.guarded) {
@@ -581,18 +617,20 @@ export async function verifyHeldStreamCandidate(
               }).text
             : spanCheck.guardedReply;
         if (replacementReply) {
+          const cleanReplacement = stripLeadingEscalatedPrefix(replacementReply);
           candidateText =
-            input.hadPreToolText && !replacementReply.startsWith("\n")
-              ? `\n\n${replacementReply}`
-              : replacementReply;
+            input.hadPreToolText && !cleanReplacement.startsWith("\n")
+              ? `\n\n${cleanReplacement}`
+              : cleanReplacement;
         }
       }
       if (!preFlushCaution && spanCheck.cautionNotice) {
         preFlushCaution = spanCheck.cautionNotice;
       }
     }
+    const specTarget = verifiedMutated ? candidateText : fullCandidateForContext;
     const specCheck = checkDeterministicFactualSpecContradictions(
-      candidateText,
+      specTarget,
       evidenceForVerify,
       input.userMessage,
       input.language,
@@ -600,20 +638,21 @@ export async function verifyHeldStreamCandidate(
     if (!specCheck.verified && specCheck.guardedReply) {
       preFlushGuarded = true;
       verifiedMutated = true;
+      const cleanSpecReply = stripLeadingEscalatedPrefix(specCheck.guardedReply);
       candidateText =
-        input.hadPreToolText && !specCheck.guardedReply.startsWith("\n")
-          ? `\n\n${specCheck.guardedReply}`
-          : specCheck.guardedReply;
+        input.hadPreToolText && !cleanSpecReply.startsWith("\n")
+          ? `\n\n${cleanSpecReply}`
+          : cleanSpecReply;
       if (!preFlushCaution && specCheck.cautionNotice) {
         preFlushCaution = specCheck.cautionNotice;
       }
     }
   } else {
     const zeroSpan = input.activeOnnxVerifier
-      ? await input.preFlushVerifier.verifyAsync(candidateText, [], evidenceForVerify, {
+      ? await input.preFlushVerifier.verifyAsync(fullCandidateForContext, [], evidenceForVerify, {
           priorReadReceipts: input.priorReadReceipts,
         })
-      : input.preFlushVerifier.verifySync(candidateText, [], {
+      : input.preFlushVerifier.verifySync(fullCandidateForContext, [], {
           priorReadReceipts: input.priorReadReceipts,
         });
     verifierCalls += zeroSpan.verifierCalls ?? 0;
@@ -625,20 +664,22 @@ export async function verifyHeldStreamCandidate(
         unmatchedCompletionClaim = true;
       }
       if (zeroSpan.guardedReply) {
+        const cleanGuarded = stripLeadingEscalatedPrefix(zeroSpan.guardedReply);
         candidateText =
           input.hadPreToolText &&
           input.existingReplyText.length > 0 &&
           !/\s$/.test(input.existingReplyText) &&
-          !/^\s/.test(zeroSpan.guardedReply)
-            ? ` ${zeroSpan.guardedReply}`
-            : zeroSpan.guardedReply;
+          !/^\s/.test(cleanGuarded)
+            ? ` ${cleanGuarded}`
+            : cleanGuarded;
       }
       if (!preFlushCaution && zeroSpan.cautionNotice) {
         preFlushCaution = zeroSpan.cautionNotice;
       }
     }
+    const specTarget = verifiedMutated ? candidateText : fullCandidateForContext;
     const specCheck = checkDeterministicFactualSpecContradictions(
-      candidateText,
+      specTarget,
       evidenceForVerify,
       input.userMessage,
       input.language,
@@ -646,13 +687,14 @@ export async function verifyHeldStreamCandidate(
     if (!specCheck.verified && specCheck.guardedReply) {
       preFlushGuarded = true;
       verifiedMutated = true;
+      const cleanSpecReply = stripLeadingEscalatedPrefix(specCheck.guardedReply);
       candidateText =
         input.hadPreToolText &&
         input.existingReplyText.length > 0 &&
         !/\s$/.test(input.existingReplyText) &&
-        !/^\s/.test(specCheck.guardedReply)
-          ? ` ${specCheck.guardedReply}`
-          : specCheck.guardedReply;
+        !/^\s/.test(cleanSpecReply)
+          ? ` ${cleanSpecReply}`
+          : cleanSpecReply;
       if (!preFlushCaution && specCheck.cautionNotice) {
         preFlushCaution = specCheck.cautionNotice;
       }

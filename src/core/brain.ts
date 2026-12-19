@@ -6031,6 +6031,7 @@ export class Brain {
               language: deps.config.value.language,
               hadPreToolText,
               existingReplyText: this.replyText,
+              ...(held.escalatedSentencePrefix ? { escalatedSentencePrefix: held.escalatedSentencePrefix } : {}),
             });
             candidateText = gateOutcome.candidateText;
             if (gateOutcome.preFlushGuarded) preFlushGuarded = true;
