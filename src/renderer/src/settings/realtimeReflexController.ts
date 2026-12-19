@@ -27,6 +27,7 @@ export function mountRealtimeReflexPanel(
   const refreshBtn = doc.getElementById("reflex-refresh-btn") as HTMLButtonElement | null;
   const leaseBadge = doc.getElementById("reflex-intent-lease-badge");
   const antiCheatBadge = doc.getElementById("reflex-anticheat-badge");
+  const nativeEngineBadge = doc.getElementById("reflex-native-engine-badge");
   const telemetryLine = doc.getElementById("reflex-telemetry-line");
   const waylandSelect = doc.getElementById("reflex-wayland-tier") as HTMLSelectElement | null;
   const waylandNote = doc.getElementById("reflex-wayland-note");
@@ -92,6 +93,32 @@ export function mountRealtimeReflexPanel(
       } else {
         antiCheatBadge.className = "mcp-badge mcp-badge-ok";
         antiCheatBadge.textContent = `Anti-Cheat Guard: Clear · VRAM ${view.reflexVramMb}/${view.reflexMaxVramMb} MiB`;
+      }
+    }
+
+    if (nativeEngineBadge) {
+      const eng = view.nativeEngine;
+      if (!eng) {
+        nativeEngineBadge.className = view.nativeEngineReady ? "mcp-badge mcp-badge-ok" : "mcp-badge";
+        nativeEngineBadge.textContent = view.nativeEngineReady
+          ? "Native Engine (astra-reflex): Ready"
+          : "Native Engine (astra-reflex): Binary not installed";
+      } else if (!eng.binaryFound) {
+        nativeEngineBadge.className = "mcp-badge mcp-badge-off";
+        nativeEngineBadge.textContent = "Native Engine (astra-reflex): Binary missing";
+      } else if (eng.running) {
+        nativeEngineBadge.className = "mcp-badge mcp-badge-ok";
+        const pidPart = eng.pid !== null ? ` PID ${eng.pid}` : "";
+        const ortPart = eng.ortLoaded
+          ? ` · ORT ${eng.ortVersion ?? "loaded"}${eng.cudaGraphSupported ? " (CUDA)" : " (CPU)"}`
+          : " · ORT fallback";
+        const shmPart = eng.shmBacking === "os_shm_file" ? " · OS SHM" : " · SAB";
+        nativeEngineBadge.textContent = `Native Engine (astra-reflex): Running${pidPart}${ortPart}${shmPart}`;
+      } else {
+        nativeEngineBadge.className = "mcp-badge";
+        const shmPart = eng.shmBacking === "os_shm_file" ? " · OS SHM" : "";
+        const errPart = eng.lastError ? ` (${eng.lastError})` : "";
+        nativeEngineBadge.textContent = `Native Engine (astra-reflex): Standby${shmPart}${errPart}`;
       }
     }
 

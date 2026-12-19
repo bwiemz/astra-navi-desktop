@@ -467,6 +467,8 @@ export const ConfigSchema = z.object({
       kokoro: z.boolean().default(false),
       /** Qwen3-TTS, which the optional Python voice downloads itself the first time it speaks. */
       qwenTts: z.boolean().default(false),
+      /** nli-deberta-v3-xsmall-ONNX, which verifies reply spans on CPU against live turn evidence. */
+      nliSpanVerifier: z.boolean().default(false),
     })
     .prefault({}),
   /** While on, she only speaks first about things you asked for (reminders, jobs you started). */

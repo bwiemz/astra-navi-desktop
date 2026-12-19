@@ -1,15 +1,19 @@
+import { basename } from "node:path";
 import { classifyProtectedGame } from "../../core/antiCheatGuard.ts";
 import type { ConfigStore } from "../../core/config.ts";
 import type { GameWatch } from "../../core/gameWatch.ts";
 import {
+  ShmemControlPlane,
   ShmemLeaseState,
   ShmemSafetyFlags,
   ShmemTakeoverTier,
 } from "../../core/platform/nativeSubstrate.ts";
 import {
+  AstraReflexProcessClient,
   compileVoiceParamPatch,
   ReflexTunableParamsSchema,
-  resolveAstraReflexBinaryPath,
+  resolvePackagedOrtDylibPath,
+  resolvePackagedReflexBinaryPath,
   type ReflexTunableParams,
 } from "../../core/reflexCompiler.ts";
 import {
@@ -60,6 +64,10 @@ export interface RealtimeReflexHandlerDeps {
   } | null;
   readonly onEstopTriggered?: (reason: string) => Promise<void> | void;
   readonly onHudPayloadChanged?: (payload: ReflexHudOverlayPayload) => void;
+  /** Optional explicit override path for the compiled `astra-reflex` binary. */
+  readonly reflexBinaryPath?: string | null;
+  /** Optional explicit override path for `libonnxruntime` forwarded to `astra-reflex`. */
+  readonly ortLibPath?: string;
 }
 
 export interface RealtimeReflexController {
@@ -68,6 +76,10 @@ export interface RealtimeReflexController {
   updateParams(req: RealtimeReflexUpdateParamsRequest): Promise<RealtimeReflexActionResult>;
   triggerEstop(reason?: string): Promise<RealtimeReflexActionResult>;
   clearEstop(): Promise<RealtimeReflexActionResult>;
+  ensureNativeEngineRunning(): Promise<{ ok: boolean; pid: number | null; error?: string }>;
+  tickTierA(params: Record<string, unknown>): Promise<Record<string, unknown>>;
+  handleAntiCheatLockChanged(locked: boolean): Promise<void>;
+  getShmemControlPlane(): ShmemControlPlane;
   recordTelemetrySample(sample: {
     activeTier?: RealtimeReflexStatusView["telemetry"]["activeTier"];
     s0CadenceHz?: number;
@@ -80,6 +92,7 @@ export interface RealtimeReflexController {
   }): void;
   getHudPayload(): Promise<ReflexHudOverlayPayload>;
   releaseLockedCaches(): void;
+  dispose(): Promise<void>;
   buildRpcHandlers(): Record<string, DaemonRpcHandler>;
 }
 
@@ -102,6 +115,16 @@ export function createRealtimeReflexHandlers(
   let simulatedLeaseApp: string | null = null;
   let controlEpoch = 1;
   let activeGraphId: string | null = null;
+  let managedClient: AstraReflexProcessClient | null = null;
+  let ownedShmPlane: ShmemControlPlane | null = null;
+  let engineHealth = {
+    ortLoaded: false,
+    ortVersion: null as string | null,
+    cudaGraphSupported: false,
+    shmAttached: false,
+    lastError: null as string | null,
+  };
+  const recentP2aSamplesMs: number[] = [];
   let telemetry: RealtimeReflexStatusView["telemetry"] = {
     activeTier: "idle",
     s0CadenceHz: 60,
@@ -113,6 +136,108 @@ export function createRealtimeReflexHandlers(
     nightWatchInterrupts: 0,
     nightWatchVoids: 0,
     nightWatchWakes: 0,
+  };
+
+  const resolveBinary = (): string | null =>
+    deps.reflexBinaryPath !== undefined
+      ? deps.reflexBinaryPath
+      : resolvePackagedReflexBinaryPath();
+
+  const resolveLiveControlPlane = (): ShmemControlPlane => {
+    const gwPlane = deps.getGameWatch()?.antiCheatGuard().shmemControlPlane();
+    if (gwPlane) return gwPlane;
+    ownedShmPlane ??= new ShmemControlPlane();
+    return ownedShmPlane;
+  };
+
+  const stopNativeEngine = async (): Promise<void> => {
+    const client = managedClient;
+    managedClient = null;
+    engineHealth.shmAttached = false;
+    telemetry = { ...telemetry, activeTier: "idle" };
+    if (client) {
+      await client.dispose().catch(() => undefined);
+    }
+  };
+
+  const startNativeEngine = async (): Promise<{
+    ok: boolean;
+    pid: number | null;
+    error?: string;
+  }> => {
+    if (deps.isLocked()) {
+      await stopNativeEngine();
+      return { ok: false, pid: null, error: "Encrypted vault is locked." };
+    }
+    const cfg = readConfigReflex();
+    const substrate = readLiveTrack1Substrate();
+    const locked = simulatedAntiCheatLock || substrate?.antiCheatHidLocked === true;
+    if (estopActive || locked || !cfg.s0ReflexEnabled) {
+      await stopNativeEngine();
+      return {
+        ok: false,
+        pid: null,
+        error: locked
+          ? "ANTICHEAT_HID_LOCKED: zero-touch lockout forbids launching astra-reflex."
+          : estopActive
+            ? "Emergency Reflex E-Stop is engaged."
+            : "System-0 reflex engine is disabled.",
+      };
+    }
+
+    const binPath = resolveBinary();
+    if (!binPath) {
+      engineHealth.lastError = "Compiled astra-reflex binary not found.";
+      return { ok: false, pid: null, error: engineHealth.lastError };
+    }
+
+    const plane = resolveLiveControlPlane();
+    const shmPath = plane.ensureOsShmemAttached({ prefix: "astra-reflex" });
+    if (
+      managedClient &&
+      managedClient.isRunning() &&
+      managedClient.resolvedBinaryPath() === binPath &&
+      managedClient.attachedShmPath() === shmPath
+    ) {
+      return { ok: true, pid: managedClient.pid() };
+    }
+
+    await stopNativeEngine();
+    const ortLibPath = deps.ortLibPath ?? resolvePackagedOrtDylibPath();
+    const client = new AstraReflexProcessClient({
+      binaryPath: binPath,
+      shmPath,
+      ...(ortLibPath ? { ortLibPath } : {}),
+    });
+    managedClient = client;
+
+    try {
+      const resp = await client.health();
+      const res = (resp["result"] ?? {}) as Record<string, unknown>;
+      const ort = (res["ort"] ?? {}) as Record<string, unknown>;
+      const shm = (res["shm"] ?? {}) as Record<string, unknown>;
+      engineHealth = {
+        ortLoaded: ort["loaded"] === true,
+        ortVersion: typeof ort["ort_version"] === "string" ? ort["ort_version"] : null,
+        cudaGraphSupported: ort["cuda_ep_available"] === true,
+        shmAttached: shm["version"] === 2,
+        lastError: null,
+      };
+      if (typeof res["graph_loaded"] === "string") {
+        activeGraphId = res["graph_loaded"];
+      }
+      await client.updateParams(cfg.tunableParams).catch(() => undefined);
+      return { ok: true, pid: client.pid() };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      engineHealth = {
+        ...engineHealth,
+        shmAttached: false,
+        lastError: withoutSecrets(msg).slice(0, 180),
+      };
+      await stopNativeEngine();
+      return { ok: false, pid: null, error: engineHealth.lastError ?? msg };
+    }
   };
 
   const readConfigReflex = () => {
@@ -168,12 +293,17 @@ export function createRealtimeReflexHandlers(
     const govReflex = gov?.getReflexResourceStatus();
     const substrate = readLiveTrack1Substrate();
     const nwSnap = nightWatch.snapshot();
-    const nativeReady = resolveAstraReflexBinaryPath() !== null;
+    const resolvedBin = resolveBinary();
+    const nativeReady = resolvedBin !== null;
+    const livePlane = deps.getGameWatch()?.antiCheatGuard().shmemControlPlane() ?? ownedShmPlane;
 
     const antiCheatHidLocked =
       simulatedAntiCheatLock ||
       substrate?.antiCheatHidLocked === true ||
       govReflex?.antiCheatHidLocked === true;
+    if ((antiCheatHidLocked || estopActive || vaultLocked) && managedClient?.isRunning()) {
+      await stopNativeEngine();
+    }
     const rawAntiCheatProcess = simulatedAntiCheatLock
       ? "protected-anticheat-fixture"
       : (substrate?.antiCheatProcess ?? null);
@@ -192,6 +322,7 @@ export function createRealtimeReflexHandlers(
       estopActive || antiCheatHidLocked || !cfg.s1ActionDslEnabled
         ? 0
         : telemetry.s1CadenceHz;
+    const isRunning = managedClient?.isRunning() === true;
 
     return {
       vaultLocked,
@@ -214,6 +345,18 @@ export function createRealtimeReflexHandlers(
       reflexMaxVramMb: Math.round(REFLEX_MAX_EXTRA_VRAM_BYTES / MIB),
       brainPrefillDeferred: govReflex?.brainPrefillDeferred === true,
       nativeEngineReady: nativeReady,
+      nativeEngine: {
+        binaryFound: nativeReady,
+        binaryName: vaultLocked || !resolvedBin ? null : basename(resolvedBin),
+        running: isRunning,
+        pid: vaultLocked || !isRunning ? null : (managedClient?.pid() ?? null),
+        ortLoaded: engineHealth.ortLoaded,
+        ortVersion: engineHealth.ortVersion,
+        cudaGraphSupported: engineHealth.cudaGraphSupported,
+        shmAttached: isRunning && engineHealth.shmAttached,
+        shmBacking: livePlane?.isOsShmBacked() ? "os_shm_file" : "in_process_sab",
+        lastError: vaultLocked ? null : engineHealth.lastError,
+      },
       activeGraphId: vaultLocked ? null : activeGraphId,
       intentLease: {
         active: leaseActive,
@@ -294,11 +437,22 @@ export function createRealtimeReflexHandlers(
       simulatedAntiCheatLock = req.simulateAntiCheatLock;
       const gov = deps.getResourceGovernor();
       const liveSubstrateLocked = readLiveTrack1Substrate()?.antiCheatHidLocked === true;
+      const livePlane = deps.getGameWatch()?.antiCheatGuard().shmemControlPlane() ?? ownedShmPlane;
       if (simulatedAntiCheatLock) {
         controlEpoch += 1;
         simulatedLeaseApp = null;
+        if (managedClient?.isRunning()) {
+          await managedClient.estop("anticheat_hid_locked").catch(() => undefined);
+        }
+        if (livePlane) {
+          controlEpoch = Number(livePlane.triggerAntiCheatLock().epoch);
+        }
+        await stopNativeEngine();
         await gov?.evictReflexForAntiCheatLock("ANTICHEAT_HID_LOCKED");
       } else if (!liveSubstrateLocked && !estopActive) {
+        if (livePlane && (livePlane.safetyFlags() & ShmemSafetyFlags.ANTICHEAT_HID_LOCKED) !== 0) {
+          controlEpoch = Number(livePlane.releaseAntiCheatLock());
+        }
         gov?.clearAntiCheatLock();
       }
     }
@@ -314,6 +468,11 @@ export function createRealtimeReflexHandlers(
         cleanedApp.length > 0 && classifyProtectedGame(cleanedApp).protected;
       if (!cleanedApp || simulatedAntiCheatLock || liveSubstrateLocked || estopActive || isProtectedAntiCheat) {
         simulatedLeaseApp = null;
+        const livePlane = deps.getGameWatch()?.antiCheatGuard().shmemControlPlane() ?? ownedShmPlane;
+        if (livePlane && !simulatedAntiCheatLock && !liveSubstrateLocked && !estopActive) {
+          controlEpoch = Number(livePlane.setLeaseState(ShmemLeaseState.NONE, 0, 0).epoch);
+        }
+        await stopNativeEngine();
       } else {
         simulatedLeaseApp = cleanedApp;
       }
@@ -325,6 +484,25 @@ export function createRealtimeReflexHandlers(
         ...(nextPatch as Partial<typeof deps.config.value.realtimeReflex>),
       },
     });
+
+    const updatedCfg = readConfigReflex();
+    if (!updatedCfg.s0ReflexEnabled) {
+      await stopNativeEngine();
+    } else if (
+      req.simulateIntentLeaseApp !== undefined &&
+      simulatedLeaseApp !== null &&
+      !estopActive &&
+      !simulatedAntiCheatLock &&
+      readLiveTrack1Substrate()?.antiCheatHidLocked !== true
+    ) {
+      const plane = resolveLiveControlPlane();
+      const leaseRes = plane.setLeaseState(ShmemLeaseState.ACTIVE_GAME_REFLEX, process.pid, 60);
+      controlEpoch = Number(leaseRes.epoch);
+      if (resolveBinary() !== null) {
+        await startNativeEngine();
+      }
+    }
+
     await emitHudUpdate();
     const status = await getStatus();
     return {
@@ -380,6 +558,10 @@ export function createRealtimeReflexHandlers(
       },
     });
 
+    if (managedClient?.isRunning()) {
+      await managedClient.updateParams(next).catch(() => undefined);
+    }
+
     await emitHudUpdate();
     return {
       ok: true,
@@ -403,8 +585,12 @@ export function createRealtimeReflexHandlers(
     simulatedLeaseApp = null;
     const safeReason = withoutSecrets(String(reason)).trim().slice(0, 120) || "owner_emergency_reflex_estop";
     estopReason = safeReason;
-    // Propagate atomic TAKEOVER_ABORT directly into Track 1's live 64B ShmemControlPlane (ANHF v2)
-    const livePlane = deps.getGameWatch()?.antiCheatGuard().shmemControlPlane();
+    // Propagate atomic TAKEOVER_ABORT into the running Rust astra-reflex engine & live OS SHM plane,
+    // then tear down the reflex child process cleanly (0 orphans).
+    if (managedClient?.isRunning()) {
+      await managedClient.estop("takeover_abort").catch(() => undefined);
+    }
+    const livePlane = deps.getGameWatch()?.antiCheatGuard().shmemControlPlane() ?? ownedShmPlane;
     if (livePlane) {
       const tier =
         readConfigReflex().waylandTakeoverTier === "evdev_opt_in"
@@ -413,6 +599,7 @@ export function createRealtimeReflexHandlers(
       const receipt = livePlane.triggerPhysicalTakeover(tier);
       controlEpoch = Number(receipt.epoch);
     }
+    await stopNativeEngine();
     // Evict GPU reflex slots to 0 MiB WITHOUT falsely latching antiCheatHidLocked!
     await deps.getResourceGovernor()?.evictReflexSlots("EMERGENCY_REFLEX_ESTOP");
     try {
@@ -442,7 +629,8 @@ export function createRealtimeReflexHandlers(
     estopReason = null;
     const liveSubstrateLocked = readLiveTrack1Substrate()?.antiCheatHidLocked === true;
     if (!simulatedAntiCheatLock && !liveSubstrateLocked) {
-      deps.getGameWatch()?.antiCheatGuard().shmemControlPlane()?.clearSafetyFlag(ShmemSafetyFlags.TAKEOVER_ABORT);
+      const livePlane = deps.getGameWatch()?.antiCheatGuard().shmemControlPlane() ?? ownedShmPlane;
+      livePlane?.clearSafetyFlag(ShmemSafetyFlags.TAKEOVER_ABORT);
     }
     await emitHudUpdate();
     return {
@@ -480,10 +668,62 @@ export function createRealtimeReflexHandlers(
     void emitHudUpdate();
   };
 
+  const tickTierA = async (
+    params: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> => {
+    const started = await startNativeEngine();
+    if (!started.ok || !managedClient) {
+      return {
+        ok: false,
+        error: started.error ?? "Native astra-reflex engine is unavailable.",
+      };
+    }
+    const resp = await managedClient.tickTierA(params);
+    const result = (resp["result"] ?? {}) as Record<string, unknown>;
+    const latency = typeof result["latency_ms"] === "number" ? result["latency_ms"] : null;
+    if (latency !== null && Number.isFinite(latency)) {
+      recentP2aSamplesMs.push(latency);
+      if (recentP2aSamplesMs.length > 256) recentP2aSamplesMs.shift();
+      const sorted = [...recentP2aSamplesMs].sort((a, b) => a - b);
+      const pick = (p: number) => sorted[Math.min(sorted.length - 1, Math.round((sorted.length - 1) * p))] ?? 0;
+      recordTelemetrySample({
+        activeTier: "tier_a_graph",
+        p2aP50Ms: pick(0.5),
+        p2aP95Ms: pick(0.95),
+        p2aP99Ms: pick(0.99),
+        sampleCount: recentP2aSamplesMs.length,
+      });
+    }
+    return resp;
+  };
+
+  const handleAntiCheatLockChanged = async (locked: boolean): Promise<void> => {
+    if (locked) {
+      simulatedLeaseApp = null;
+      if (managedClient?.isRunning()) {
+        await managedClient.estop("anticheat_hid_locked").catch(() => undefined);
+      }
+      await stopNativeEngine();
+      await deps.getResourceGovernor()?.evictReflexForAntiCheatLock("ANTICHEAT_HID_LOCKED");
+    }
+    await emitHudUpdate();
+  };
+
   const releaseLockedCaches = (): void => {
     simulatedLeaseApp = null;
     activeGraphId = null;
+    void stopNativeEngine().catch(() => undefined);
     void deps.getResourceGovernor()?.evictReflexSlots("vault-locked").catch(() => undefined);
+  };
+
+  const dispose = async (): Promise<void> => {
+    simulatedLeaseApp = null;
+    activeGraphId = null;
+    await stopNativeEngine();
+    deps.getGameWatch()?.antiCheatGuard().shmemControlPlane()?.closeOsShmemFile();
+    ownedShmPlane?.closeOsShmemFile();
+    ownedShmPlane = null;
+    await deps.getResourceGovernor()?.evictReflexSlots("daemon-stop").catch(() => undefined);
   };
 
   const buildRpcHandlers = (): Record<string, DaemonRpcHandler> => ({
@@ -498,6 +738,8 @@ export function createRealtimeReflexHandlers(
       return triggerEstop(reason);
     },
     "realtimeReflex.clearEstop": async () => clearEstop(),
+    "realtimeReflex.ensureEngine": async () => startNativeEngine(),
+    "realtimeReflex.tickTierA": async (params) => tickTierA(params),
   });
 
   return {
@@ -506,9 +748,14 @@ export function createRealtimeReflexHandlers(
     updateParams,
     triggerEstop,
     clearEstop,
+    ensureNativeEngineRunning: startNativeEngine,
+    tickTierA,
+    handleAntiCheatLockChanged,
+    getShmemControlPlane: resolveLiveControlPlane,
     recordTelemetrySample,
     getHudPayload,
     releaseLockedCaches,
+    dispose,
     buildRpcHandlers,
   };
 }

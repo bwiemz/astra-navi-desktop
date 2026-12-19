@@ -3960,21 +3960,31 @@ export interface SpanVerificationResult {
   preservedPrefix?: string;
   /** Number of async ONNX/NLI verifier calls actually executed during `verifyAsync`. */
   verifierCalls?: number;
+  /** False when the ONNX verifier was absent, unavailable, or skipped (fell back to deterministic checks). */
+  onnxAvailable?: boolean;
+  /** Human-readable reason when ONNX verification was unavailable or skipped. */
+  onnxSkippedReason?: string;
   latencyMs: number;
 }
 
 /** Pluggable zero-VRAM local ONNX NLI / span classifier seam (`nli-deberta-v3-xsmall-ONNX`, TinyLettuce, LettuceDetect, HHEM). */
 export interface OnnxSpanVerifierAdapter {
   readonly id: string;
+  /** Optional fast-path disk probe so `verifyAsync` can fail honest immediately when model weights are absent. */
+  isModelOnDisk?: () => boolean;
   scoreEntailment(
     claim: string,
     evidence: string,
   ): Promise<{
     entailed: boolean;
     score: number;
+    available?: boolean;
+    skipped?: boolean;
+    status?: "verified" | "unavailable";
+    skippedReason?: string;
     contradiction?: number;
     neutral?: number;
-    label?: "entailment" | "neutral" | "contradiction";
+    label?: "entailment" | "neutral" | "contradiction" | "unavailable";
     latencyMs?: number;
   }>;
 }
@@ -4795,7 +4805,21 @@ export class CpuSpanVerifier {
     const base = this.verifySync(reply, receipts, options);
     const trimmedEvidence = evidenceText?.trim() ?? "";
     if (!this.onnxAdapter) {
-      return { ...base, verifierCalls: 0 };
+      return {
+        ...base,
+        verifierCalls: 0,
+        onnxAvailable: false,
+        onnxSkippedReason: "No ONNX NLI span verifier configured.",
+      };
+    }
+    if (typeof this.onnxAdapter.isModelOnDisk === "function" && !this.onnxAdapter.isModelOnDisk()) {
+      return {
+        ...base,
+        verifierCalls: 0,
+        onnxAvailable: false,
+        onnxSkippedReason:
+          "ONNX NLI span verifier model is not installed on disk; fell back to deterministic verification.",
+      };
     }
     const started = performance.now();
     const sentences = classifyVerifiableSentences(reply);
@@ -4885,6 +4909,8 @@ export class CpuSpanVerifier {
       /(?<!(?:\bnot\b|n['’]t\b|\bnever\b|\bno\b|\bwithout\b|\bnothing\b|\bcannot\b)[^.!?\n]{0,30})\b(?:keeping\s+(?:an\s+eye|watch)|watching)\b/i;
 
     let nliChecked = 0;
+    let onnxAvailable = true;
+    let onnxSkippedReason: string | undefined;
     const MAX_NLI_SPANS_PER_TURN = 10;
     for (const item of sentences) {
       if (nliChecked >= MAX_NLI_SPANS_PER_TURN) break;
@@ -4947,6 +4973,21 @@ export class CpuSpanVerifier {
 
       nliChecked += 1;
       let scored = await this.onnxAdapter.scoreEntailment(item.sentence, premiseForSentence);
+      const isUnavailable =
+        scored.available === false ||
+        scored.skipped === true ||
+        scored.status === "unavailable";
+      if (isUnavailable) {
+        nliChecked = Math.max(0, nliChecked - 1);
+        onnxAvailable = false;
+        onnxSkippedReason ??=
+          scored.skippedReason ??
+          "ONNX NLI span verifier unavailable; fell back to deterministic verification.";
+        if (!scored.skippedReason?.startsWith("Empty evidence")) {
+          break;
+        }
+        continue;
+      }
       const isThreeClassNli = typeof scored.contradiction === "number";
       if (
         !isThreeClassNli &&
@@ -4955,6 +4996,18 @@ export class CpuSpanVerifier {
         fullEvidence !== nliEvidence
       ) {
         scored = await this.onnxAdapter.scoreEntailment(item.sentence, fullEvidence);
+        if (
+          scored.available === false ||
+          scored.skipped === true ||
+          scored.status === "unavailable"
+        ) {
+          nliChecked = Math.max(0, nliChecked - 1);
+          onnxAvailable = false;
+          onnxSkippedReason ??=
+            scored.skippedReason ??
+            "ONNX NLI span verifier unavailable; fell back to deterministic verification.";
+          break;
+        }
       }
       if (alreadyFlagged) continue;
 
@@ -5052,6 +5105,8 @@ export class CpuSpanVerifier {
       verified: extraUngrounded.length === 0,
       ungroundedSpans: extraUngrounded,
       verifierCalls: nliChecked,
+      onnxAvailable,
+      ...(onnxSkippedReason ? { onnxSkippedReason } : {}),
       ...(guardedReply ? { guardedReply } : {}),
       ...(cautionNotice ? { cautionNotice } : {}),
       ...(preservedPrefix ? { preservedPrefix } : {}),

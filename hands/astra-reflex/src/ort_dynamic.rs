@@ -585,17 +585,41 @@ pub fn resolve_ort_dylib_candidates() -> Vec<PathBuf> {
         }
     }
 
-    let rel_suffixes = [
+    let rel_suffixes: &[&str] = &[
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         "node_modules/onnxruntime-node/bin/napi-v3/linux/x64/libonnxruntime.so.1.21.0",
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         "node_modules/onnxruntime-node/bin/napi-v3/linux/x64/libonnxruntime.so.1",
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        "app.asar.unpacked/node_modules/onnxruntime-node/bin/napi-v3/linux/x64/libonnxruntime.so.1.21.0",
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        "node_modules/onnxruntime-node/bin/napi-v3/linux/arm64/libonnxruntime.so.1.21.0",
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        "node_modules/onnxruntime-node/bin/napi-v3/linux/arm64/libonnxruntime.so.1",
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        "app.asar.unpacked/node_modules/onnxruntime-node/bin/napi-v3/linux/arm64/libonnxruntime.so.1.21.0",
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         "node_modules/onnxruntime-node/bin/napi-v3/darwin/arm64/libonnxruntime.1.21.0.dylib",
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        "app.asar.unpacked/node_modules/onnxruntime-node/bin/napi-v3/darwin/arm64/libonnxruntime.1.21.0.dylib",
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
         "node_modules/onnxruntime-node/bin/napi-v3/darwin/x64/libonnxruntime.1.21.0.dylib",
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        "app.asar.unpacked/node_modules/onnxruntime-node/bin/napi-v3/darwin/x64/libonnxruntime.1.21.0.dylib",
+        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+        "node_modules/onnxruntime-node/bin/napi-v3/win32/x64/onnxruntime.dll",
+        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+        "app.asar.unpacked/node_modules/onnxruntime-node/bin/napi-v3/win32/x64/onnxruntime.dll",
+        #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+        "node_modules/onnxruntime-node/bin/napi-v3/win32/arm64/onnxruntime.dll",
+        #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+        "app.asar.unpacked/node_modules/onnxruntime-node/bin/napi-v3/win32/arm64/onnxruntime.dll",
     ];
 
     // Relative to current working directory (including `../../node_modules/...` when inside `hands/astra-reflex`).
     if let Ok(cwd) = std::env::current_dir() {
         for ancestor in cwd.ancestors().take(4) {
-            for rel in &rel_suffixes {
+            for rel in rel_suffixes {
                 out.push(ancestor.join(rel));
             }
         }
@@ -604,16 +628,28 @@ pub fn resolve_ort_dylib_candidates() -> Vec<PathBuf> {
     // Relative to executable location (handles `hands/astra-reflex/target/release/astra-reflex`).
     if let Ok(exe) = std::env::current_exe() {
         for ancestor in exe.ancestors().skip(1).take(6) {
-            for rel in &rel_suffixes {
+            for rel in rel_suffixes {
                 out.push(ancestor.join(rel));
             }
         }
     }
 
     // Standard dynamic loader names as final fallback.
-    out.push(PathBuf::from("libonnxruntime.so.1.21.0"));
-    out.push(PathBuf::from("libonnxruntime.so.1"));
-    out.push(PathBuf::from("libonnxruntime.so"));
+    #[cfg(target_os = "linux")]
+    {
+        out.push(PathBuf::from("libonnxruntime.so.1.21.0"));
+        out.push(PathBuf::from("libonnxruntime.so.1"));
+        out.push(PathBuf::from("libonnxruntime.so"));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        out.push(PathBuf::from("libonnxruntime.1.21.0.dylib"));
+        out.push(PathBuf::from("libonnxruntime.dylib"));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        out.push(PathBuf::from("onnxruntime.dll"));
+    }
 
     // Deduplicate while preserving order.
     let mut dedup = Vec::with_capacity(out.len());
@@ -1978,7 +2014,16 @@ mod tests {
 
     #[test]
     fn live_ort_dynamic_load_and_iobinding_relu_and_add() {
-        let rt = OrtRuntime::load_default().expect("dlopen local libonnxruntime.so.1.21.0");
+        let rt = match OrtRuntime::load_default() {
+            Ok(rt) => rt,
+            Err(err) => {
+                if std::env::var("ASTRA_REQUIRE_ORT").as_deref() == Ok("1") {
+                    panic!("dlopen local libonnxruntime failed: {err}");
+                }
+                eprintln!("[ort_dynamic] skipping live ORT dylib test (libonnxruntime unavailable): {err}");
+                return;
+            }
+        };
         assert!(rt.api_version() >= 17 && rt.api_version() <= 24);
         assert!(
             rt.available_providers()

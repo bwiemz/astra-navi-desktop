@@ -46,6 +46,21 @@ export interface RealtimeReflexTunableParamsView {
   readonly dodgeThresholdTtcMs: number;
 }
 
+export interface RealtimeReflexNativeEngineStatus {
+  readonly binaryFound: boolean;
+  /** Basename only when unlocked (`"astra-reflex"` / `"astra-reflex.exe"`), `null` when absent or vault locked. */
+  readonly binaryName: string | null;
+  readonly running: boolean;
+  /** Live process PID when running & unlocked; redacted to `null` when vault is locked. */
+  readonly pid: number | null;
+  readonly ortLoaded: boolean;
+  readonly ortVersion: string | null;
+  readonly cudaGraphSupported: boolean;
+  readonly shmAttached: boolean;
+  readonly shmBacking: "os_shm_file" | "in_process_sab";
+  readonly lastError: string | null;
+}
+
 export interface RealtimeReflexStatusView {
   readonly vaultLocked: boolean;
   readonly estopActive: boolean;
@@ -63,6 +78,7 @@ export interface RealtimeReflexStatusView {
   readonly reflexMaxVramMb: number;
   readonly brainPrefillDeferred: boolean;
   readonly nativeEngineReady: boolean;
+  readonly nativeEngine: RealtimeReflexNativeEngineStatus;
   readonly activeGraphId: string | null;
   readonly intentLease: RealtimeReflexLeaseSummary;
   readonly telemetry: RealtimeReflexLatencyTelemetry;

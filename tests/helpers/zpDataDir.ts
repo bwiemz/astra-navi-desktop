@@ -827,6 +827,10 @@ export const SEALED_FILES: readonly (readonly [string, string])[] = [
     "her local-only Matter 1.4 smart-home commissioned device registry, capability scopes, and opt-in experimental camera flag",
   ],
   [
+    "matter-fabric-kv",
+    "her encrypted @matter/main fabric operational credentials, CASE keys, and commissioned peer storage across restarts",
+  ],
+  [
     "household-member-vaults",
     "her cryptographically isolated per-member HKDF household memory partitions, room privacy rules, and tamper-evident wipe receipts",
   ],
