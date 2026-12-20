@@ -69,6 +69,7 @@ export interface BrainEventSpeechContext {
   setCurrentMood: (mood: Mood) => void;
   currentStreamingTtsTier: () => StreamingTtsTierSelectionResult;
   emitGatedReplySentence: (sentence: string) => void;
+  beginDuplexSpeechTurn?: (turnId: string) => void;
   playMicroFiller: (kind: MicroFillerKind) => boolean;
   setToldListenerState: (state: HoldListenerState | null) => void;
   setBrainHeld: (held: boolean) => void;
@@ -122,6 +123,7 @@ export function handleVoiceBrainEvent(ctx: BrainEventSpeechContext, event: Brain
         ctx.setLastSpeechInputEndedAtMs(null);
         const activeTurnIdForMilestones = ctx.getActiveVoiceBusTurnId();
         if (activeTurnIdForMilestones) {
+          ctx.beginDuplexSpeechTurn?.(activeTurnIdForMilestones);
           utteranceBus.recordTurnMilestone(activeTurnIdForMilestones, {
             speechInputEndedAtMs: speechEndedAt,
             turnCommittedAtMs: tNow,

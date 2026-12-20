@@ -394,23 +394,65 @@ export class CpuSpanVerifier {
     const sentences = classifyVerifiableSentences(reply);
     const extraUngrounded: UngroundedSpan[] = [...base.ungroundedSpans];
 
+    const RECOVERABLE_READ_ONLY_TOOLS = new Set([
+      "calculate",
+      "find_files",
+      "read_file",
+      "web_search",
+      "read_web_page",
+      "weather",
+      "recall",
+      "search_connectors",
+      "clipboard",
+    ]);
+    const lastVerifiedIndexByTool = new Map<string, number>();
+    for (let i = 0; i < receipts.length; i += 1) {
+      const r = receipts[i];
+      if (r && r.postConditionStatus === "verified" && r.callOutcome === "done" && r.dryRun !== true) {
+        lastVerifiedIndexByTool.set(r.tool, i);
+      }
+    }
+    const isSupersededReadOnlyRetry = (r: VerifiedToolReceipt, idx: number): boolean =>
+      RECOVERABLE_READ_ONLY_TOOLS.has(r.tool) &&
+      r.callOutcome === "failed" &&
+      (lastVerifiedIndexByTool.get(r.tool) ?? -1) > idx;
+
     const verifiedReceipts = receipts.filter(
       (r) => r.postConditionStatus === "verified" && r.callOutcome === "done" && r.dryRun !== true,
     );
     const failedOrDeclinedReceipts = receipts.filter(
-      (r) =>
-        r.postConditionStatus === "failed" ||
-        r.callOutcome === "failed" ||
-        r.callOutcome === "declined" ||
-        r.callOutcome === "refused",
+      (r, idx) =>
+        !isSupersededReadOnlyRetry(r, idx) &&
+        (r.postConditionStatus === "failed" ||
+          r.callOutcome === "failed" ||
+          r.callOutcome === "declined" ||
+          r.callOutcome === "refused"),
     );
     const dryRunReceipts = receipts.filter(
       (r) => r.postConditionStatus === "dry_run" || r.dryRun === true,
     );
+    const effectiveReceiptCount = receipts.filter((r, idx) => !isSupersededReadOnlyRetry(r, idx)).length;
     const isDeclinedOrPartialToolTurn =
       failedOrDeclinedReceipts.length > 0 ||
       dryRunReceipts.length > 0 ||
-      (receipts.length > 0 && verifiedReceipts.length < receipts.length);
+      (effectiveReceiptCount > 0 && verifiedReceipts.length < effectiveReceiptCount);
+
+    // Extract exact verified `calculate` outputs (e.g. `180 * 0.85 = 153` -> `153`) so small
+    // cross-encoder NLI models do not falsely contradict valid multi-hop arithmetic replies.
+    const verifiedCalcResults = new Set<string>();
+    for (const r of verifiedReceipts) {
+      if (r.tool !== "calculate") continue;
+      const eqMatch = /=\s*(-?\d[\d,]*(?:\.\d+)?)/.exec(r.stateDiffSummary);
+      if (eqMatch?.[1]) {
+        const rawNum = eqMatch[1].replaceAll(",", "");
+        verifiedCalcResults.add(rawNum);
+        const asFloat = Number(rawNum);
+        if (Number.isFinite(asFloat)) {
+          verifiedCalcResults.add(String(Math.round(asFloat)));
+          verifiedCalcResults.add(asFloat.toFixed(2));
+        }
+      }
+    }
 
     // Build crisp natural-language NLI premise from structured receipt outcomes so cross-encoder
     // NLI (e.g. DeBERTa-v3-xsmall) achieves >0.95 contradiction on false completions and <0.01
@@ -600,7 +642,34 @@ export class CpuSpanVerifier {
             flagged = contradiction >= 0.5 || (item.kind === "action_claim" && !scored.entailed && contradiction >= 0.35);
           }
         } else if (receipts.length > 0) {
-          flagged = contradiction >= 0.75 && scored.score < 0.1;
+          const sentWithoutCommas = trimmedSent.replace(/(\d),(\d)/g, "$1$2");
+          const matchesVerifiedCalcResult =
+            item.kind === "factual_claim" &&
+            verifiedCalcResults.size > 0 &&
+            [...verifiedCalcResults].some((numStr) => {
+              const escaped = numStr.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+              return new RegExp(`(?<![\\d.])${escaped}(?![\\d])`).test(sentWithoutCommas);
+            });
+          // When every tool on the turn succeeded and a factual sentence cites numeric metrics
+          // (e.g. tabular `df -h` / `free -h` / `remote` output) where EVERY number in the
+          // sentence appears verbatim in the verified tool evidence, do not let a small NLI
+          // cross-encoder's tabular-format false contradiction erase verified numbers.
+          const allNumbersGroundedInEvidence = (() => {
+            if (item.kind !== "factual_claim" || !trimmedEvidence) return false;
+            const sentNums = sentWithoutCommas.match(/\b\d+(?:\.\d+)?\b/g);
+            if (!sentNums || sentNums.length === 0) return false;
+            const evidenceWithoutCommas = trimmedEvidence.replace(/(\d),(\d)/g, "$1$2");
+            return sentNums.every((num) => {
+              if (verifiedCalcResults.has(num)) return true;
+              const escaped = num.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+              return new RegExp(`(?<![\\d.])${escaped}(?![\\d])`).test(evidenceWithoutCommas);
+            });
+          })();
+          flagged =
+            !matchesVerifiedCalcResult &&
+            !allNumbersGroundedInEvidence &&
+            contradiction >= 0.75 &&
+            scored.score < 0.1;
         } else if (item.kind === "action_claim" || isZeroToolActionCandidate) {
           // 0-tool action claims evaluated against `ZERO_TOOL_EXECUTION_PREMISE`.
           flagged = contradiction >= 0.5 && scored.score < 0.15;

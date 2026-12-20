@@ -459,6 +459,21 @@ describe("Phase v8.1 Track 1 Dual-Mode E2E: Settings Full-Duplex Thinker-Talker 
           "Gander keep_reflex status confirmation",
         );
 
+        // Verify live desktop duplexVoice IPC reports enabled full-duplex state + < 40 ms barge-in telemetry.
+        const desktopStatus = await cdp.eval<{
+          enabled: boolean;
+          bargeInEnabled: boolean;
+          bargeInCount: number;
+          bargeInP95Ms: number | null;
+          activeTtsEngineName: string;
+        }>(`window.aichanSettings.duplexVoice.getStatus()`);
+        expect(desktopStatus.enabled).toBe(true);
+        expect(desktopStatus.bargeInEnabled).toBe(true);
+        expect(desktopStatus.bargeInCount).toBeGreaterThanOrEqual(1);
+        expect(desktopStatus.bargeInP95Ms).not.toBeNull();
+        expect(desktopStatus.bargeInP95Ms ?? 999).toBeLessThan(40);
+        expect(desktopStatus.activeTtsEngineName).not.toMatch(/sine|oscillator/i);
+
         expect(cdp.consoleErrors).toEqual([]);
         expect(cdp.pageExceptions).toEqual([]);
       } finally {

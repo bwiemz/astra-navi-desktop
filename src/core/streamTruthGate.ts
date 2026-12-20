@@ -618,12 +618,60 @@ export async function verifyHeldStreamCandidate(
     }
     return guarded;
   };
-  if (input.tracedCalls.length > 0) {
-    const preLedger = OutcomeLedger.fromTracedCalls(input.tracedCalls);
+  const RECOVERABLE_READ_ONLY_TOOLS = new Set([
+    "calculate",
+    "find_files",
+    "read_file",
+    "web_search",
+    "read_web_page",
+    "weather",
+    "recall",
+    "search_connectors",
+    "clipboard",
+  ]);
+  const lastDoneReadOnlyCallIdx = new Map<string, number>();
+  for (let i = 0; i < input.tracedCalls.length; i += 1) {
+    const c = input.tracedCalls[i];
+    if (c && RECOVERABLE_READ_ONLY_TOOLS.has(c.tool) && c.outcome === "done") {
+      lastDoneReadOnlyCallIdx.set(c.tool, i);
+    }
+  }
+  const effectiveTracedCalls = input.tracedCalls.filter(
+    (c, idx) =>
+      !(
+        RECOVERABLE_READ_ONLY_TOOLS.has(c.tool) &&
+        c.outcome === "failed" &&
+        (lastDoneReadOnlyCallIdx.get(c.tool) ?? -1) > idx
+      ),
+  );
+  const lastVerifiedReadOnlyReceiptIdx = new Map<string, number>();
+  for (let i = 0; i < input.turnReceipts.length; i += 1) {
+    const r = input.turnReceipts[i];
+    if (
+      r &&
+      RECOVERABLE_READ_ONLY_TOOLS.has(r.tool) &&
+      r.postConditionStatus === "verified" &&
+      r.callOutcome === "done" &&
+      r.dryRun !== true
+    ) {
+      lastVerifiedReadOnlyReceiptIdx.set(r.tool, i);
+    }
+  }
+  const effectiveTurnReceipts = input.turnReceipts.filter(
+    (r, idx) =>
+      !(
+        RECOVERABLE_READ_ONLY_TOOLS.has(r.tool) &&
+        r.callOutcome === "failed" &&
+        (lastVerifiedReadOnlyReceiptIdx.get(r.tool) ?? -1) > idx
+      ),
+  );
+
+  if (effectiveTracedCalls.length > 0) {
+    const preLedger = OutcomeLedger.fromTracedCalls(effectiveTracedCalls);
     const outcomeGuard = enforceOutcomeSpeechHonesty(candidateText, preLedger);
     const spanCheck = input.activeOnnxVerifier
-      ? await input.preFlushVerifier.verifyAsync(fullCandidateForContext, input.turnReceipts, evidenceForVerify)
-      : input.preFlushVerifier.verifySync(fullCandidateForContext, input.turnReceipts);
+      ? await input.preFlushVerifier.verifyAsync(fullCandidateForContext, effectiveTurnReceipts, evidenceForVerify)
+      : input.preFlushVerifier.verifySync(fullCandidateForContext, effectiveTurnReceipts);
     verifierCalls += spanCheck.verifierCalls ?? 0;
 
     if (outcomeGuard.guarded) {
@@ -638,8 +686,8 @@ export async function verifyHeldStreamCandidate(
       verifiedMutated = true;
       const hasActionSpan = spanCheck.ungroundedSpans.some((u) => u.kind !== "factual_claim");
       if (hasActionSpan) unmatchedCompletionClaim = true;
-      if (!outcomeGuard.guarded || !input.preFlushVerifier.verifySync(candidateText, input.turnReceipts).verified) {
-        const hasVerifiedReceipt = input.turnReceipts.some(
+      if (!outcomeGuard.guarded || !input.preFlushVerifier.verifySync(candidateText, effectiveTurnReceipts).verified) {
+        const hasVerifiedReceipt = effectiveTurnReceipts.some(
           (r) =>
             r.postConditionStatus === "verified" &&
             r.callOutcome === "done" &&
@@ -647,7 +695,7 @@ export async function verifyHeldStreamCandidate(
         );
         const replacementReply =
           hasActionSpan && hasVerifiedReceipt
-            ? synthesizeCompletionFromReceipts(input.turnReceipts, {
+            ? synthesizeCompletionFromReceipts(effectiveTurnReceipts, {
                 language: input.language,
                 ...(spanCheck.unmatchedClaims ? { unverifiedClaims: spanCheck.unmatchedClaims } : {}),
                 ...(spanCheck.unmatchedClaimLabels

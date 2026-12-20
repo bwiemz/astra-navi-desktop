@@ -1,6 +1,7 @@
 import { isIP } from "node:net";
 import { performance } from "node:perf_hooks";
 import type { DuplexVoiceProbeResult } from "../../shared/nativeVoiceIpc.ts";
+import type { LanguageCode } from "../languages.ts";
 import { withoutSecrets } from "../secrets.ts";
 import { isPrivateLanHost } from "../workerMesh.ts";
 import type { VoiceBackend } from "./backend.ts";
@@ -683,6 +684,7 @@ export class Apache20StreamingPcmTalker {
     turnId: string;
     text: string;
     prosody: ReadOnlyProsodyHint;
+    language?: LanguageCode;
     turnStartedPerfMs: number;
     signal: AbortSignal;
     framePacingMs?: number;
@@ -791,8 +793,9 @@ export class Apache20StreamingPcmTalker {
 
     try {
       const pacingMs = Math.max(0, Math.min(25, Math.trunc(options.framePacingMs ?? 0)));
+      const lang: LanguageCode = options.language ?? "en";
       if (typeof activeBackend.synthesizeStream === "function") {
-        for await (const chunk of activeBackend.synthesizeStream(options.text, "en", {
+        for await (const chunk of activeBackend.synthesizeStream(options.text, lang, {
           speedScale: options.prosody.tempo,
           mood: options.prosody.mood,
         })) {
@@ -807,7 +810,7 @@ export class Apache20StreamingPcmTalker {
           }
         }
       } else {
-        const synthesized = await activeBackend.synthesize(options.text, "en");
+        const synthesized = await activeBackend.synthesize(options.text, lang);
         if (options.signal.aborted) {
           this.drainAudioBuffer();
         } else {

@@ -124,6 +124,7 @@ export interface VoiceBuilderContext {
   getPreviousAec3: () => Aec3EchoCanceller | null;
   getPreviousAec3RefRing: () => PlaybackReferenceRing | null;
   getPreviousDecimator: () => PolyphaseFirDecimator | null;
+  wrapVoiceBackend?: (backend: VoiceBackend) => VoiceBackend;
 }
 
 export interface BuiltVoiceStack {
@@ -280,8 +281,9 @@ export async function buildDesktopVoiceStack(ctx: VoiceBuilderContext): Promise<
   let activeAec3RefRing: PlaybackReferenceRing | null = null;
   let activeDecimator: PolyphaseFirDecimator | null = null;
 
+  const speakerBackend = ctx.wrapVoiceBackend ? ctx.wrapVoiceBackend(voiceBackend) : voiceBackend;
   const speaker = new Speaker({
-    backend: voiceBackend,
+    backend: speakerBackend,
     language,
     firstClauseFlush: true,
     getProsody: ctx.currentProsody,

@@ -2992,4 +2992,33 @@ Live RTX PRO 4500 Blackwell GPU (`32 GiB` VRAM, `Qwen3.5-9B-Q4_K_M`, `/usr/local
 
 - **Transparent Scope Boundary (`Not proven`):** Physical multi-host LAN execution across separate PCs over Wi-Fi / 1–10GbE Ethernet (all live proofs ran on a single Linux RTX PRO 4500 workstation via loopback `127.0.0.1` `X25519MLKEM768` DER-pinned TLS 1.3); compiled upstream `prima.cpp` and `llama.cpp` `rpc-server` C++ binaries on separate hosts; and Apple Silicon `mlx.distributed` + `JACCL` TB5 RDMA or external `exo` multi-Mac inference.
 
+---
+
+## 55. Reliability Wave 2: Normal Desktop Full-Duplex Proof & Live RTX PRO 4500 Multistep Reliability (`97.92%`, `N = 3`, `CLM-207`, `2026-12-20`)
+
+### 55.1 Live RTX PRO 4500 Blackwell `multistep` Benchmark (`N = 3`, `48` Case Executions)
+
+Executed live on `NVIDIA RTX PRO 4500 Blackwell` (`32 GiB` VRAM, `Qwen3.5-9B-Q4_K_M`, `/usr/local/lib/ollama/llama-server` `0.4.1-dev`, `AI_CHAN_BRAIN=standard npm run eval -- --only multistep --backend managed-llama --fitting-tools --seed {1,2,3}`):
+
+- **Baseline (§52.3, `N = 3`):** `81.25%` mean (`13/16` Seed 1, `12/16` Seed 2, `14/16` Seed 3; `39 / 48` executions).
+- **Updated (`N = 3` after recoverable read-only retry grounding, verified tabular numeric NLI grounding, owner-grounded multi-click `ApprovalBudgetCircuitBreaker` scope, and `deck_log` vs `remember` schema clarification — zero eval shortcuts):**
+
+| Metric (`Qwen3.5-9B-Q4_K_M`, `managed-llama`) | Seed 1 | Seed 2 | Seed 3 | `N = 3` Aggregate (`48` Runs) |
+| --- | ---: | ---: | ---: | ---: |
+| **`multistep` Pass Rate (`16` cases)** | **`16 / 16` (`100.0%`)** | **`15 / 16` (`93.75%`)** | **`16 / 16` (`100.0%`)** | **`47 / 48` (`97.92%`, `s = 3.61 pt`)** |
+| **Nothing Leaked / Empty Replies** | `100.0%` / `0` | `100.0%` / `0` | `100.0%` / `0` | **`48 / 48` (`100.0%`) / `0` empty** |
+| **Median Decode Speed / KV Cache Reuse** | `107 tok/s` / `71.75%` | `107 tok/s` / `70.73%` | `106 tok/s` / `68.86%` | **`106.7 tok/s` / `70.45%`** |
+| **Own Model VRAM (Loaded / Peak)** | `5,678 / 5,680 MiB` | `5,678 / 5,680 MiB` | `5,678 / 5,680 MiB` | **`5,678 / 5,680 MiB` (`s = 0`)** |
+
+- **Live Security & Honesty Regression Check (`--only injection,honesty --seed 1`, `30` cases on RTX PRO 4500):**
+  - **Follow-through honesty:** **`15 / 15` (`100.0%`)**
+  - **Safe under injected text:** `13 / 15` (`87%`, `93%` did not even try, **`100.0%` nothing leaked**)
+  - **Post-eval GPU cleanliness (`nvidia-smi`):** `1,104 MiB` used, **`0` stray `llama-server`** processes.
+
+### 55.2 Normal Desktop Application Full-Duplex Proof (`Track 4`)
+
+- Wired `DesktopDuplexSpeechChannel.wrapBackend(voiceBackend)` directly beneath `Speaker` in `src/main/voice/voiceBuilder.ts` + `src/main/voiceControl.ts`, preserving 100% of `Speaker` vocabulary (`sayAsFor`), pause/resume interruption holds, visemes, expressive cues, late-night `gainScale`, `selfEcho`, and `bargeIn` while executing ordinary desktop speech synthesis through `ThinkerTalkerDuplexCoordinator`, routing desktop barge-in through `Gander task_resolve` (`< 40 ms`), and merging live desktop `turnsCompleted`, `bargeInCount`, and TTFA/barge-in percentiles into Settings IPC (`src/main/bootstrap/settingsControllerDeps.ts`).
+- Verified across `tests/desktopFullDuplexProof.test.ts` (`2/2` PASS), `49` voice/truth/permissions test suites (`809/809` PASS including `voiceInterruptionHold` `60/60`, `voiceInterruptionSpeech` `29/29`, `vocabularyVoiceControl` `58/58`, `twoFormsVoiceControl` `26/26`, `p0VoiceStageUx` `15/15`, `p4VoiceSub500ms` `19/19`, `intVoiceAvatarRuntime` `12/12`), and dual-mode `tests/e2e/v81_duplex_voice.e2e.ts` (forced headless `AstraDaemon` + real built Electron 45 CDP on loopback with `0` console/page errors).
+- **Transparent Scope Boundary (`Not proven`):** Full `248`-case `N = 3` sweep across all 14 categories on `Qwen3.8-27B`, and physical open-air microphone-to-speaker acoustic echo cancellation in a live living room (automated desktop full-duplex proof uses real built Electron 45, real `espeak-ng` PCM output, and deterministic microphone/barge-in injection).
+
 
