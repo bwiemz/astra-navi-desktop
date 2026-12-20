@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-20T00:27:27.162Z",
-  "attestedCommit": "e6eac8e7620c4affd99d7451d6fe2f1a8fc36844",
+  "generatedAt": "2026-12-20T01:00:07.358Z",
+  "attestedCommit": "792dbcf154ec6883403d0d098ddcc715514dc7e0",
   "tierCounts": {
     "A": 70,
     "B": 96,
@@ -2275,8 +2275,8 @@
       "claimId": "CLM-102",
       "tier": "B",
       "status": "verified",
-      "attestedCommit": "6e506f6867925503bd9b1c575bbef370c9277ac3",
-      "attestedAt": "2026-12-18T07:35:57.522Z",
+      "attestedCommit": "792dbcf154ec6883403d0d098ddcc715514dc7e0",
+      "attestedAt": "2026-12-20T01:00:07.358Z",
       "rowDigest": "f6dd1d649bbda9e7c2e9bbd36f766f7a1f4bd5ded3569e771f654be95dbc8b77",
       "citedFiles": {
         "SECURITY.md": "96d5a569b434be05c91111b25f6125aa15b1204904f822cfc9e91afc76041f05",
@@ -2290,9 +2290,9 @@
         "src/core/skillEvolution.ts": "e10aa38edb34ae8c28ad313af597e6bc3ebc6323cd9e9f67b3f647bc094ffd3a",
         "src/core/turnHooks.ts": "d5ae9853e3570b1617a5021b1d471b4bb976eb5cc62e7cdc2f1ed4f5c3be8307",
         "src/daemon/handlers/agencyMissionHandlers.ts": "6de29c6017c507abebb02b21c340ce630188c9a4dce310f5d175fcc52cac0d65",
-        "tests/skillEvolutionRedTeam.test.ts": "a1902ff8e23d5b1b9c2483ef16cf0a3bc7e8060b5344d4f425a545ed31a0915c"
+        "tests/skillEvolutionRedTeam.test.ts": "328395022e8939d57c2877312e6c3f5d938e96ed263df468a97cada45a5d38a9"
       },
-      "attestationDigest": "915ae5ec72104a00478decb37ff31986aefd42fb69aa4312c231df492b4c7ef8"
+      "attestationDigest": "0c83f71b1969947ff2870491da65d1ad19a57cd35120a55f06127bd445f926f5"
     },
     "CLM-103": {
       "claimId": "CLM-103",
