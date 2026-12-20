@@ -292,6 +292,9 @@ export function createV5RuntimeHandlers(deps: V5RuntimeWiringDeps): V5RuntimeHan
     getEncryptedStore: deps.getEncryptedStore,
     getWorkspaceDir: deps.getWorkspaceDir,
     getGameWatch: deps.getGameWatch,
+    getExclusionPolicy: deps.getExclusionPolicy,
+    getSubWorkerPool: () => subWorkerCow.getPool(),
+    getCodeActRunner: () => subWorkerCow.getCodeActRunner(),
     isLocked: deps.isLocked,
   });
   const flourishing = createFlourishingHandlers({

@@ -1,4 +1,8 @@
 import type { ConfigStore } from "../../core/config.ts";
+import {
+  persistPrivacyChoicesPatch,
+  readPersistedPrivacyChoices,
+} from "../../core/privacyLifecycle.ts";
 import type { LocalEngine } from "../../core/engine.ts";
 import type {
   TiledChangeOptions,
@@ -321,7 +325,31 @@ export function createSightCoworkHandlers(
         typeof params["sessionId"] === "string" && params["sessionId"].trim()
           ? params["sessionId"].trim()
           : undefined;
-      const scope = parseScope(params["scope"]);
+      const parsedScope = parseScope(params["scope"]);
+      const hasExplicitScopeParam =
+        params["scope"] !== undefined &&
+        params["scope"] !== null &&
+        typeof params["scope"] === "object" &&
+        !Array.isArray(params["scope"]);
+      const persistedScope = readPersistedPrivacyChoices(deps.config).coWorkingScope;
+      const scope: CoWorkingPermittedScope =
+        hasExplicitScopeParam
+          ? parsedScope
+          : persistedScope
+            ? {
+                ...(persistedScope.apps ? { apps: [...persistedScope.apps] } : {}),
+                ...(persistedScope.titleIncludes
+                  ? { titleIncludes: [...persistedScope.titleIncludes] }
+                  : {}),
+                ...(persistedScope.ownApps ? { ownApps: [...persistedScope.ownApps] } : {}),
+                ...(persistedScope.permittedRegion
+                  ? { permittedRegion: { ...persistedScope.permittedRegion } }
+                  : {}),
+                ...(persistedScope.excludeRects
+                  ? { excludeRects: persistedScope.excludeRects.map((r) => ({ ...r })) }
+                  : {}),
+              }
+            : parsedScope;
       const tiled = parseTiledOptions(params["tiled"]);
       const targetPid =
         typeof params["pid"] === "number" && Number.isInteger(params["pid"]) && params["pid"] > 0
@@ -368,6 +396,19 @@ export function createSightCoworkHandlers(
         },
       );
 
+      await persistPrivacyChoicesPatch(deps.config, {
+        coWorkingStopped: false,
+        coWorkingScope: {
+          ...(scope.apps ? { apps: [...scope.apps] } : {}),
+          ...(scope.titleIncludes ? { titleIncludes: [...scope.titleIncludes] } : {}),
+          ...(scope.ownApps ? { ownApps: [...scope.ownApps] } : {}),
+          ...(scope.permittedRegion ? { permittedRegion: { ...scope.permittedRegion } } : {}),
+          ...(scope.excludeRects
+            ? { excludeRects: scope.excludeRects.map((r) => ({ ...r })) }
+            : {}),
+        },
+      }).catch(() => undefined);
+
       return {
         ok: true,
         status,
@@ -378,6 +419,9 @@ export function createSightCoworkHandlers(
     "sight.cowork.stop": async (params) => {
       const sight = getSight();
       recentObservations.length = 0;
+      await persistPrivacyChoicesPatch(deps.config, {
+        coWorkingStopped: true,
+      }).catch(() => undefined);
       if (!sight) {
         return { ok: true, telemetry: null };
       }
@@ -430,6 +474,13 @@ export function createSightCoworkHandlers(
       const rects = parseVisualRectList(params["excludeRects"]);
       const controller = ensureConfiguredController(sight);
       controller.setExcludeRects(rects);
+      const existingScope = readPersistedPrivacyChoices(deps.config).coWorkingScope ?? {};
+      await persistPrivacyChoicesPatch(deps.config, {
+        coWorkingScope: {
+          ...existingScope,
+          excludeRects: rects.map((r) => ({ ...r })),
+        },
+      }).catch(() => undefined);
       return {
         ok: true,
         status: sight.getCoWorkingStatus(),

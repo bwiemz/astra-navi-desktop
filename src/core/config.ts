@@ -12,6 +12,7 @@ import { LANGUAGE_CODES } from "./languages.ts";
 import { isStrictLoopbackHost, validateListenerBindHost } from "./listenerSecurity.ts";
 import { MAX_MCP_SERVERS, McpServerConfigSchema, type McpServerConfig } from "./mcpClient.ts";
 import { openNoFollow } from "./noFollowOpen.ts";
+import { privacyChoicesSchema } from "./privacyLifecycle.ts";
 import {
   MAX_VOCABULARY_ENTRIES,
   VocabularyEntrySchema,
@@ -288,6 +289,8 @@ export const ConfigSchema = z.object({
     .prefault({}),
   /** Her hands are off the controls: she can look things up and talk, and change nothing. */
   handsOff: z.boolean().default(false),
+  /** Explicit user privacy choices persisted across vault lock/unlock, Game Mode, Hands-Off, and daemon restarts. */
+  privacyChoices: privacyChoicesSchema.optional(),
   /**
    * Phase v5.1 Value-Level Information Flow Control (`CaMeL`/`FIDES`) enforcement mode.
    * - `"enforced"` (default): active dual-lattice control-flow integrity + confidentiality enforcement.

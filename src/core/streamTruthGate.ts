@@ -34,6 +34,10 @@ import {
 } from "./runtimeTruth.ts";
 import type { TracedCall } from "./trace.ts";
 import {
+  globalUnifiedActionVerificationAudit,
+  sanitizeVerifiedReceiptsFailClosed,
+} from "./unifiedActionVerification.ts";
+import {
   countSpokenProseSentences,
   hasEchoedAppMarker,
   hasSpokenInlineMarkup,
@@ -618,6 +622,7 @@ export async function verifyHeldStreamCandidate(
     }
     return guarded;
   };
+  const sanitizedReceipts = sanitizeVerifiedReceiptsFailClosed(input.turnReceipts);
   const RECOVERABLE_READ_ONLY_TOOLS = new Set([
     "calculate",
     "find_files",
@@ -645,8 +650,8 @@ export async function verifyHeldStreamCandidate(
       ),
   );
   const lastVerifiedReadOnlyReceiptIdx = new Map<string, number>();
-  for (let i = 0; i < input.turnReceipts.length; i += 1) {
-    const r = input.turnReceipts[i];
+  for (let i = 0; i < sanitizedReceipts.receipts.length; i += 1) {
+    const r = sanitizedReceipts.receipts[i];
     if (
       r &&
       RECOVERABLE_READ_ONLY_TOOLS.has(r.tool) &&
@@ -657,7 +662,7 @@ export async function verifyHeldStreamCandidate(
       lastVerifiedReadOnlyReceiptIdx.set(r.tool, i);
     }
   }
-  const effectiveTurnReceipts = input.turnReceipts.filter(
+  const effectiveTurnReceipts = sanitizedReceipts.receipts.filter(
     (r, idx) =>
       !(
         RECOVERABLE_READ_ONLY_TOOLS.has(r.tool) &&
@@ -687,12 +692,7 @@ export async function verifyHeldStreamCandidate(
       const hasActionSpan = spanCheck.ungroundedSpans.some((u) => u.kind !== "factual_claim");
       if (hasActionSpan) unmatchedCompletionClaim = true;
       if (!outcomeGuard.guarded || !input.preFlushVerifier.verifySync(candidateText, effectiveTurnReceipts).verified) {
-        const hasVerifiedReceipt = effectiveTurnReceipts.some(
-          (r) =>
-            r.postConditionStatus === "verified" &&
-            r.callOutcome === "done" &&
-            r.dryRun !== true,
-        );
+        const hasVerifiedReceipt = sanitizedReceipts.verifiedReceipts.length > 0;
         const replacementReply =
           hasActionSpan && hasVerifiedReceipt
             ? synthesizeCompletionFromReceipts(effectiveTurnReceipts, {
@@ -789,6 +789,16 @@ export async function verifyHeldStreamCandidate(
     }
   }
 
+  globalUnifiedActionVerificationAudit.record({
+    surface: "chat",
+    verified: !preFlushGuarded,
+    guarded: preFlushGuarded,
+    blocked: false,
+    zeroToolFalseClaim: preFlushGuarded && sanitizedReceipts.verifiedReceipts.length === 0,
+    mismatchedReceiptClaim: preFlushGuarded && sanitizedReceipts.verifiedReceipts.length > 0,
+    tamperedReceiptsRejected: sanitizedReceipts.tamperedCount,
+  });
+
   return {
     candidateText,
     preFlushGuarded,
@@ -833,6 +843,15 @@ export async function verifyEmittedStreamTail(input: {
         priorReadReceipts: input.priorReadReceipts,
       });
   if (!zeroSpan.verified) {
+    globalUnifiedActionVerificationAudit.record({
+      surface: "chat",
+      verified: false,
+      guarded: true,
+      blocked: false,
+      zeroToolFalseClaim: true,
+      mismatchedReceiptClaim: false,
+      tamperedReceiptsRejected: 0,
+    });
     return {
       preFlushGuarded: true,
       unmatchedCompletionClaim: zeroSpan.ungroundedSpans.some((u) => u.kind !== "factual_claim"),
@@ -840,6 +859,15 @@ export async function verifyEmittedStreamTail(input: {
       verifierCalls: zeroSpan.verifierCalls ?? 0,
     };
   }
+  globalUnifiedActionVerificationAudit.record({
+    surface: "chat",
+    verified: true,
+    guarded: false,
+    blocked: false,
+    zeroToolFalseClaim: false,
+    mismatchedReceiptClaim: false,
+    tamperedReceiptsRejected: 0,
+  });
   return {
     preFlushGuarded: false,
     unmatchedCompletionClaim: false,

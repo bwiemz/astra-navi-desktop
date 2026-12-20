@@ -1,6 +1,10 @@
 import { AgentSpecMonitor } from "../../core/agentSpecMonitor.ts";
 import type { Brain } from "../../core/brain.ts";
 import type { ConfigStore } from "../../core/config.ts";
+import {
+  persistPrivacyChoicesPatch,
+  readPersistedPrivacyChoices,
+} from "../../core/privacyLifecycle.ts";
 import type { GameWatch } from "../../core/gameWatch.ts";
 import type { HomeClusterMtlsCredentials } from "../../core/homeClusterFabric.ts";
 import {
@@ -57,6 +61,7 @@ export interface ReachyMiniController {
   getSimulator(): ReachyMiniSimulator | null;
   isActive(): boolean;
   syncRuntimeHooks(): void;
+  hydratePrivacyChoices(): void;
   onPrivacyStateChange(patch: Partial<ReachyPrivacyFlags>): Promise<void>;
   dispose(): Promise<void>;
   buildRpcHandlers(): Record<string, DaemonRpcHandler>;
@@ -93,6 +98,9 @@ export function createReachyMiniHandlers(deps: ReachyMiniHandlerDeps): ReachyMin
     return gameActive || sentinelGame;
   };
 
+  let persistedPrivacyShutter =
+    readPersistedPrivacyChoices(deps.config).reachyPrivacyShutter === true;
+
   const getAdapter = (): ReachyMiniCompanionAdapter => {
     if (!adapter) {
       adapter = new ReachyMiniCompanionAdapter({
@@ -106,6 +114,9 @@ export function createReachyMiniHandlers(deps: ReachyMiniHandlerDeps): ReachyMin
         isGameModeActive,
         isScreenLocked: () => deps.isScreenLocked(),
       });
+      if (persistedPrivacyShutter) {
+        void adapter.syncPrivacyState({ privacyShutter: true }).catch(() => undefined);
+      }
     }
     adapter.syncRuntimeHooks();
     return adapter;
@@ -115,7 +126,7 @@ export function createReachyMiniHandlers(deps: ReachyMiniHandlerDeps): ReachyMin
     const privacyFlags: ReachyPrivacyFlags = {
       gameModeActive: isGameModeActive(),
       handsOff: deps.config.value.handsOff === true,
-      privacyShutter: false,
+      privacyShutter: persistedPrivacyShutter,
       screenLocked: deps.isScreenLocked(),
     };
     const anyPrivacy =
@@ -159,9 +170,26 @@ export function createReachyMiniHandlers(deps: ReachyMiniHandlerDeps): ReachyMin
     adapter?.syncRuntimeHooks();
   };
 
+  const hydratePrivacyChoices = (): void => {
+    persistedPrivacyShutter =
+      readPersistedPrivacyChoices(deps.config).reachyPrivacyShutter === true;
+    if (adapter && persistedPrivacyShutter) {
+      void adapter.syncPrivacyState({ privacyShutter: true }).catch(() => undefined);
+    }
+  };
+
   const onPrivacyStateChange = async (patch: Partial<ReachyPrivacyFlags>): Promise<void> => {
+    if (typeof patch.privacyShutter === "boolean") {
+      persistedPrivacyShutter = patch.privacyShutter;
+      await persistPrivacyChoicesPatch(deps.config, {
+        reachyPrivacyShutter: patch.privacyShutter,
+      }).catch(() => undefined);
+    }
     if (!adapter) return;
-    await adapter.syncPrivacyState(patch);
+    await adapter.syncPrivacyState({
+      ...patch,
+      privacyShutter: persistedPrivacyShutter,
+    });
   };
 
   const dispose = async (): Promise<void> => {
@@ -369,7 +397,7 @@ export function createReachyMiniHandlers(deps: ReachyMiniHandlerDeps): ReachyMin
 
     "reachy.syncPrivacy": async (params) => {
       const ctrl = getAdapter();
-      return ctrl.syncPrivacyState({
+      const patch: Partial<ReachyPrivacyFlags> = {
         ...(typeof params["gameModeActive"] === "boolean"
           ? { gameModeActive: params["gameModeActive"] }
           : {}),
@@ -380,6 +408,16 @@ export function createReachyMiniHandlers(deps: ReachyMiniHandlerDeps): ReachyMin
         ...(typeof params["screenLocked"] === "boolean"
           ? { screenLocked: params["screenLocked"] }
           : {}),
+      };
+      if (typeof patch.privacyShutter === "boolean") {
+        persistedPrivacyShutter = patch.privacyShutter;
+        await persistPrivacyChoicesPatch(deps.config, {
+          reachyPrivacyShutter: patch.privacyShutter,
+        }).catch(() => undefined);
+      }
+      return ctrl.syncPrivacyState({
+        ...patch,
+        privacyShutter: persistedPrivacyShutter,
       });
     },
 
@@ -442,6 +480,7 @@ export function createReachyMiniHandlers(deps: ReachyMiniHandlerDeps): ReachyMin
     getSimulator: () => simulator,
     isActive,
     syncRuntimeHooks,
+    hydratePrivacyChoices,
     onPrivacyStateChange,
     dispose,
     buildRpcHandlers,

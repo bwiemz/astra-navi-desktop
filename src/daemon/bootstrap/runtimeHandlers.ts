@@ -454,6 +454,7 @@ export function createDaemonRuntimeHandlers(
 
   const buildWatch = createBuildWatchHandlers({
     dataPath,
+    config,
     getEncryptedStore: () => daemon.getEncryptedStore(),
     isLocked: () => daemon.isLocked() || ctx.isScreenLocked(),
     isHandsOff: () => config.value.handsOff === true,

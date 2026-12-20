@@ -1,22 +1,23 @@
-import { join } from "node:path";
 import type { ConfigStore } from "../../core/config.ts";
 import {
   DURABLE_HTN_SEALED_FILE,
   DurableHtnEngine,
   DurableHtnError,
-  type LeafWorkerContext,
-  type LeafWorkerOutcome,
 } from "../../core/durableHtnEngine.ts";
+import { createRealHtnLeafExecutor } from "../../core/durableHtnWorkers.ts";
 import type { EncryptedStore } from "../../core/encryptedStore.ts";
+import type { ExclusionPolicy } from "../../core/exclusionPolicy.ts";
 import type { GameWatch } from "../../core/gameWatch.ts";
 import {
   MAX_DURABLE_MISSION_DURATION_MS,
   MAX_ENVELOPE_RETRIES_PER_NODE,
 } from "../../core/missionEnvelope.ts";
+import type { MissionSubWorkerPool } from "../../core/missionSubWorkers.ts";
 import {
   attachAdvisoryLookaheadToPreview,
   buildActionPreview,
 } from "../../core/riskRules/actionPreview.ts";
+import type { WasiCodeActRunner } from "../../core/wasiCodeAct.ts";
 import { WebDreamerLookaheadEngine } from "../../core/webDreamerLookahead.ts";
 import type {
   DurableHtnActionResult,
@@ -46,6 +47,9 @@ export interface DurableHtnHandlerDeps {
   readonly getEncryptedStore: () => EncryptedStore | null;
   readonly getWorkspaceDir: () => string;
   readonly getGameWatch?: () => GameWatch | null;
+  readonly getExclusionPolicy?: () => ExclusionPolicy | undefined;
+  readonly getSubWorkerPool?: () => MissionSubWorkerPool | null;
+  readonly getCodeActRunner?: () => WasiCodeActRunner | null;
   readonly isLocked: () => boolean;
   readonly now?: () => number;
 }
@@ -70,45 +74,15 @@ function str(val: unknown, maxLen = 240): string {
   return typeof val === "string" ? val.trim().slice(0, maxLen) : "";
 }
 
-function defaultLeafExecutor(ctx: LeafWorkerContext): Promise<LeafWorkerOutcome> {
-  return (async (): Promise<LeafWorkerOutcome> => {
-    const allowedRoot = ctx.allowedWriteRoots[0] ?? ".";
-    const phase = typeof ctx.scopedInputs["phase"] === "string" ? ctx.scopedInputs["phase"] : ctx.capability;
-    if (ctx.capability === "CodeAct" || ctx.capability === "build_fix") {
-      const targetArtifact = join(allowedRoot, `.astra-htn-${ctx.nodeId}.checkpoint`);
-      ctx.assertWriteWithinEnvelope(targetArtifact);
-      const effect = await ctx.executeNonIdempotentEffect({
-        idempotencyKey: `${ctx.missionId}:${ctx.nodeId}:effect`,
-        effectKind: phase === "external_submit" ? "external_submit" : "cow_milestone",
-        target: phase === "external_submit" ? "remote-release" : targetArtifact,
-        payload: { missionId: ctx.missionId, nodeId: ctx.nodeId, phase, fingerprint: ctx.groundTruthWorkspaceFingerprint },
-        reversible: phase !== "external_submit",
-        execute: () => ({ ok: true, committedPhase: phase }),
-      });
-      return {
-        ok: true,
-        summary: `Fresh ${ctx.capability} worker finished "${ctx.nodeTitle}" (replayed=${String(effect.replayedFromLedger)}, ws=${ctx.groundTruthWorkspaceFingerprint.slice(0, 10)}).`,
-        actionSignature: `${ctx.capability}:${phase}`,
-        durationVirtualMs: 10 * 60_000,
-        tokensUsed: 3_200,
-        lanCallsUsed: phase === "external_submit" ? 1 : 0,
-      };
-    }
-    return {
-      ok: true,
-      summary: `Fresh ${ctx.capability} worker verified "${ctx.nodeTitle}" (ws=${ctx.groundTruthWorkspaceFingerprint.slice(0, 10)}).`,
-      actionSignature: `${ctx.capability}:${phase}`,
-      durationVirtualMs: 8 * 60_000,
-      tokensUsed: 1_800,
-      lanCallsUsed: 0,
-    };
-  })();
-}
-
 export function createDurableHtnHandlers(deps: DurableHtnHandlerDeps): DurableHtnController {
   const now = deps.now ?? Date.now;
   let engine: DurableHtnEngine | null = null;
   const lookahead = new WebDreamerLookaheadEngine({ now });
+  const realLeafExecutor = createRealHtnLeafExecutor({
+    ...(deps.getExclusionPolicy ? { getExclusionPolicy: deps.getExclusionPolicy } : {}),
+    ...(deps.getSubWorkerPool ? { getSubWorkerPool: deps.getSubWorkerPool } : {}),
+    ...(deps.getCodeActRunner ? { getCodeActRunner: deps.getCodeActRunner } : {}),
+  });
   let lastLookaheadPreview: DurableHtnLookaheadPreviewView | null = null;
   let lastSelfTestSummary: string | null = null;
 
@@ -272,7 +246,7 @@ export function createDurableHtnHandlers(deps: DurableHtnHandlerDeps): DurableHt
     }
     try {
       const eng = getEngine();
-      const res = await eng.stepMission(id, defaultLeafExecutor);
+      const res = await eng.stepMission(id, realLeafExecutor);
       return {
         ok: true,
         code: res.outcome.toUpperCase(),
@@ -470,8 +444,8 @@ export function createDurableHtnHandlers(deps: DurableHtnHandlerDeps): DurableHt
           },
         ],
       });
-      const step1 = await eng.stepMission(created.missionId, defaultLeafExecutor);
-      const step2 = await eng.stepMission(created.missionId, defaultLeafExecutor);
+      const step1 = await eng.stepMission(created.missionId, realLeafExecutor);
+      const step2 = await eng.stepMission(created.missionId, realLeafExecutor);
       const rec = await eng.reconcileMissionGroundTruth(created.missionId);
       const lhRes = await runLookaheadPreview({
         toolName: "send_email",
