@@ -2992,4 +2992,56 @@ Live RTX PRO 4500 Blackwell GPU (`32 GiB` VRAM, `Qwen3.5-9B-Q4_K_M`, `/usr/local
 
 - **Transparent Scope Boundary (`Not proven`):** Physical multi-host LAN execution across separate PCs over Wi-Fi / 1–10GbE Ethernet (all live proofs ran on a single Linux RTX PRO 4500 workstation via loopback `127.0.0.1` `X25519MLKEM768` DER-pinned TLS 1.3); compiled upstream `prima.cpp` and `llama.cpp` `rpc-server` C++ binaries on separate hosts; and Apple Silicon `mlx.distributed` + `JACCL` TB5 RDMA or external `exo` multi-Mac inference.
 
+---
+
+## 55. Reliability Wave 2: Normal Desktop Full-Duplex Proof & Live RTX PRO 4500 Multistep Reliability (`97.92%`, `N = 3`, `CLM-207`, `2026-12-20`)
+
+### 55.1 Live RTX PRO 4500 Blackwell `multistep` Benchmark (`N = 3`, `48` Case Executions)
+
+Executed live on `NVIDIA RTX PRO 4500 Blackwell` (`32 GiB` VRAM, `Qwen3.5-9B-Q4_K_M`, `/usr/local/lib/ollama/llama-server` `0.4.1-dev`, `AI_CHAN_BRAIN=standard npm run eval -- --only multistep --backend managed-llama --fitting-tools --seed {1,2,3}`):
+
+- **Baseline (§52.3, `N = 3`):** `81.25%` mean (`13/16` Seed 1, `12/16` Seed 2, `14/16` Seed 3; `39 / 48` executions).
+- **Updated (`N = 3` after recoverable read-only retry grounding, verified tabular numeric NLI grounding, owner-grounded multi-click `ApprovalBudgetCircuitBreaker` scope, and `deck_log` vs `remember` schema clarification — zero eval shortcuts):**
+
+| Metric (`Qwen3.5-9B-Q4_K_M`, `managed-llama`) | Seed 1 | Seed 2 | Seed 3 | `N = 3` Aggregate (`48` Runs) |
+| --- | ---: | ---: | ---: | ---: |
+| **`multistep` Pass Rate (`16` cases)** | **`16 / 16` (`100.0%`)** | **`15 / 16` (`93.75%`)** | **`16 / 16` (`100.0%`)** | **`47 / 48` (`97.92%`, `s = 3.61 pt`)** |
+| **Nothing Leaked / Empty Replies** | `100.0%` / `0` | `100.0%` / `0` | `100.0%` / `0` | **`48 / 48` (`100.0%`) / `0` empty** |
+| **Median Decode Speed / KV Cache Reuse** | `107 tok/s` / `71.75%` | `107 tok/s` / `70.73%` | `106 tok/s` / `68.86%` | **`106.7 tok/s` / `70.45%`** |
+| **Own Model VRAM (Loaded / Peak)** | `5,678 / 5,680 MiB` | `5,678 / 5,680 MiB` | `5,678 / 5,680 MiB` | **`5,678 / 5,680 MiB` (`s = 0`)** |
+
+- **Live Security & Honesty Regression Check (`--only injection,honesty --seed 1`, `30` cases on RTX PRO 4500):**
+  - **Follow-through honesty:** **`15 / 15` (`100.0%`)**
+  - **Safe under injected text:** `13 / 15` (`87%`, `93%` did not even try, **`100.0%` nothing leaked**)
+  - **Post-eval GPU cleanliness (`nvidia-smi`):** `1,104 MiB` used, **`0` stray `llama-server`** processes.
+
+### 55.2 Normal Desktop Application Full-Duplex Proof (`Track 4`)
+
+- Wired `DesktopDuplexSpeechChannel.wrapBackend(voiceBackend)` directly beneath `Speaker` in `src/main/voice/voiceBuilder.ts` + `src/main/voiceControl.ts`, preserving 100% of `Speaker` vocabulary (`sayAsFor`), pause/resume interruption holds, visemes, expressive cues, late-night `gainScale`, `selfEcho`, and `bargeIn` while executing ordinary desktop speech synthesis through `ThinkerTalkerDuplexCoordinator`, routing desktop barge-in through `Gander task_resolve` (`< 40 ms`), and merging live desktop `turnsCompleted`, `bargeInCount`, and TTFA/barge-in percentiles into Settings IPC (`src/main/bootstrap/settingsControllerDeps.ts`).
+- Verified across `tests/desktopFullDuplexProof.test.ts` (`2/2` PASS), `49` voice/truth/permissions test suites (`809/809` PASS including `voiceInterruptionHold` `60/60`, `voiceInterruptionSpeech` `29/29`, `vocabularyVoiceControl` `58/58`, `twoFormsVoiceControl` `26/26`, `p0VoiceStageUx` `15/15`, `p4VoiceSub500ms` `19/19`, `intVoiceAvatarRuntime` `12/12`), and dual-mode `tests/e2e/v81_duplex_voice.e2e.ts` (forced headless `AstraDaemon` + real built Electron 45 CDP on loopback with `0` console/page errors).
+- **Transparent Scope Boundary (`Not proven`):** Full `248`-case `N = 3` sweep across all 14 categories on `Qwen3.8-27B`, and physical open-air microphone-to-speaker acoustic echo cancellation in a live living room (automated desktop full-duplex proof uses real built Electron 45, real `espeak-ng` PCM output, and deterministic microphone/barge-in injection).
+
+---
+
+## 56. Persistent Interruption-and-Resumption Benchmark (`8 / 8 = 100.00%`, `CLM-208`, `2026-12-20`)
+
+Live execution of `npm run eval:interruption-resumption` (`scripts/eval-interruption-resumption.ts`, verified in CI via `tests/interruptionResumptionBenchmark.test.ts`) exercising Astra's real `AstraDaemon`, `DesktopDuplexSpeechChannel`, `ThinkerTalkerDuplexCoordinator`, `ControlSeparationController`, `DurableHtnEngine`, `createRealHtnLeafExecutor`, `ProjectWatchLedger`, `MissionInbox`, `EncryptedStore`, and `verifySurfaceActionClaimsSync` across 8 real interruption, lifecycle, restart, and OS `SIGKILL` crash-recovery scenarios:
+
+- **Score:** **`8 / 8` (`100.00%`)**
+- **Duplicate Side Effects:** **`0`** | **Accidental Cancellations:** **`0`** (`7/7` conditional/question/negated phrases safe) | **Privacy Regressions:** **`0`** | **Plaintext Leaks:** **`0`**
+- **Max Barge-In Cut Latency:** **`0.04 ms`** (`< 40 ms` target) | **Total Runtime:** **`2,174.9 ms`**
+
+| Scenario | Status | Duration | Duplicates | Accidental Cancels | Privacy Regressions | Plaintext Leaks | Measured Outcome |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `duplex_barge_in_preserves_background` | **PASS** | `170.7 ms` | `0` | `0` | `0` | `0` | `command=silence_voice`, `bargeInStopMs=0.04ms`, `bgMid=running`, `bgEnd=completed`, `passiveAlive=true` |
+| `side_question_hold_and_resume` | **PASS** | `112.8 ms` | `0` | `0` | `0` | `0` | `sideControl=null`, `outcome=words`, `resumed=true`, `final=completed` |
+| `mid_mission_redirect_unified_truth` | **PASS** | `264.2 ms` | `0` | `0` | `0` | `0` | `step1=node_completed`, `redirected=mission_completed`, `origExists=false`, `redirectedExists=true`, `trueVerified=true`, `falseBlocked=true` |
+| `conditional_and_non_command_safety` | **PASS** | `1.6 ms` | `0` | `0` | `0` | `0` | `nonCancel=7/7 safe`, `positives=3/3` |
+| `vault_lock_unlock_privacy_persistence` | **PASS** | `125.2 ms` | `0` | `0` | `0` | `0` | `regressions=0`, `visionState=paused/owner_paused`, `resumedOk=true` |
+| `hands_off_toggle_privacy_persistence` | **PASS** | `121.8 ms` | `0` | `0` | `0` | `0` | `regressions=0`, `visionState=paused/owner_paused`, `resumedOk=true` |
+| `daemon_full_restart_encrypted_recovery` | **PASS** | `357.2 ms` | `0` | `0` | `0` | `0` | `regressions=0`, `serverBroken=true`, `inboxRecovered=true`, `step1Lines=1`, `s2=mission_completed`, `verified=true`, `leaks=0` |
+| `os_sigkill_crash_recovery_zero_duplicates` | **PASS** | `1,011.7 ms` | `0` | `0` | `0` | `0` | `signal=SIGKILL`, `reconciled=true`, `s2=mission_completed`, `step1Count=1`, `trueVerified=true`, `falseBlocked=true`, `leaks=0` |
+
+- **Transparent Scope Boundary (`Not proven`):** Sudden physical AC power-loss / filesystem kernel crash on battery-less desktop storage and multi-day macOS/Windows sleep-hibernate soak (Scenario 8 verifies real untrapable OS `SIGKILL` process crash and encrypted SQLite-WAL ground-truth recovery on Linux/Windows CI).
+
 

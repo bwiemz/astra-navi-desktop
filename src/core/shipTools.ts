@@ -904,7 +904,7 @@ export function createShipTools(host: ToolHost, services: ShipServices): ChatSes
 
     [TOOLS.deckLog]: defineChatSessionFunction({
       description:
-        "Add one line to the Deck Log, the record of what you and the user got done. Write it when something worth remembering was finished, in one plain sentence.",
+        "Add one line to the Deck Log journal of milestones finished together. This is separate from long-term memory: call remember too whenever the user asks you to remember a fact.",
       params: { type: "object", properties: { entry: { type: "string" } }, required: ["entry"] },
       handler: guarded<{ entry: string }>(
         host,

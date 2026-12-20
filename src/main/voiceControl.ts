@@ -133,6 +133,7 @@ import type {
   SmartTurnStatusView,
 } from "../shared/nativeVoiceIpc.ts";
 import { handleVoiceBrainEvent } from "./voice/brainEventSpeech.ts";
+import { DesktopDuplexSpeechChannel } from "./voice/desktopDuplexBridge.ts";
 import {
   buildCharacterVoicedFillerPhrases,
   computeProsodyModulation,
@@ -511,6 +512,7 @@ export interface VoiceController {
   /** Live Phase v8.1 Policy-Split Thinker-Talker Full-Duplex coordinator & controls. */
   duplexVoiceCoordinator(): ThinkerTalkerDuplexCoordinator;
   duplexVoiceStatus(): DuplexVoiceStatusView;
+  desktopDuplexChannel(): DesktopDuplexSpeechChannel;
   configureDuplexVoice(patch: DuplexVoiceConfigureRequest): DuplexVoiceStatusView;
   probeDuplexSpeechEndpoint(endpointUrl?: string): Promise<DuplexVoiceProbeResult>;
   resolveDuplexTask(req: DuplexTaskResolveRequest): DuplexTaskResolveResult;
@@ -760,7 +762,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     return turnId;
   };
 
-  let duplexExplicitlyConfigured = Boolean(deps.config.value.voice.duplexVoice?.enabled);
+  let duplexExplicitlyConfigured = deps.config.value.voice.duplexVoice?.enabled !== false;
   let inDuplexStop = false;
 
   const emitGatedReplySentence = (sentence: string): void => {
@@ -776,26 +778,6 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     });
     if (decision.emitted && decision.text) {
       trackPendingAudioTurn(turnId);
-      const duplexStatus = talkerStreaming.duplexVoiceStatus();
-      const useDuplexTalker =
-        duplexStatus.enabled &&
-        duplexStatus.realTtsBackendAvailable &&
-        (duplexExplicitlyConfigured ||
-          deps.config.value.voice.duplexVoice?.enabled === true ||
-          duplexStatus.activeTalkerBackend === "llama-server-audio-speech" ||
-          duplexStatus.activeTalkerBackend === "llama-server-audio-speech-hibiki-mimi");
-      if (useDuplexTalker) {
-        const duplexTurnId = `${turnId}-duplex-${talkerStreaming.nextTalkerTurnSeq()}`;
-        speaker.setActiveTurnId(turnId);
-        void talkerStreaming
-          .getDuplexCoordinator()
-          .streamThinkerToTalker({
-            turnId: duplexTurnId,
-            tokenStream: [decision.text],
-          })
-          .catch(() => undefined);
-        return;
-      }
       speaker.setActiveTurnId(turnId);
       speaker.push(`${decision.text}\n`, { turnId });
     }
@@ -847,7 +829,11 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       });
       if (chunk.firstAudibleInChunk) {
         recordSpeakerAudioOnset({
-          turnId: activeVoiceBusTurnId ?? chunk.turnId,
+          turnId:
+            desktopDuplexChannel.activeTurnId() ??
+            latestPendingAudioTurnId() ??
+            activeVoiceBusTurnId ??
+            chunk.turnId,
           replyId: null,
           chunkId: chunk.chunkIndex,
           audioOutAtMs: busNowMs(),
@@ -871,6 +857,13 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     },
     getActivePrefetcher: () => activePrefetcher,
     isGameModeActive: () => gameModeActive,
+  });
+  const desktopDuplexChannel = new DesktopDuplexSpeechChannel({
+    getCoordinator: talkerStreaming.getDuplexCoordinator,
+    isDuplexEnabled: () =>
+      duplexExplicitlyConfigured || deps.config.value.voice.duplexVoice?.enabled !== false,
+    getActiveTurnId: () => activeVoiceBusTurnId ?? latestPendingAudioTurnId(),
+    isSpeakerQuiet: () => !speaker || speaker.quiet,
   });
   const currentProsody = (): ProsodyHints => ({
     ...computeProsodyModulation(currentMood, { lateNight: isLateNightHour(nowDate()) }),
@@ -1045,7 +1038,11 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     if (!inDuplexStop) {
       inDuplexStop = true;
       try {
-        talkerStreaming.getDuplexCoordinator().stopSpeechImmediately(options.bargeInReason ?? "stop_speaking");
+        desktopDuplexChannel.interrupt(
+          options.bargeInReason ?? "stop_speaking",
+          preserveActiveTurn ? "keep_reflex" : "cancel",
+          { skipTaskResolve: suppressBargeIn },
+        );
       } finally {
         inDuplexStop = false;
       }
@@ -1348,9 +1345,21 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     const activelySpeaking =
       speakerPlaying ||
       bargeIn.speaking ||
+      desktopDuplexChannel.isActive() ||
       (speakThisReply && speaker !== null && !speaker.quiet && !speaker.paused) ||
       activeFillerEndMs > nowMs();
     if (!activelySpeaking) return;
+    if (desktopDuplexChannel.isActive() && !inDuplexStop) {
+      inDuplexStop = true;
+      try {
+        desktopDuplexChannel.interrupt(
+          deps.holdBrain ? "desktop_user_barge_in_hold" : "desktop_user_barge_in",
+          deps.holdBrain ? "keep_reflex" : "supersede",
+        );
+      } finally {
+        inDuplexStop = false;
+      }
+    }
     // Permit interrupting active replies (both proactive/initiated AND long replies answering
     // the user whose follow-up window expired while she was still speaking!).
     const answeringUserRightNow = !replyWasInitiated && (speakerPlaying || bargeIn.speaking || speakThisReply);
@@ -1489,7 +1498,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     speechEndAt?: number,
     speechStartAt?: number,
   ): Promise<UtteranceRoute> {
-    return routeVoiceUtterance(
+    const route = await routeVoiceUtterance(
       {
         deps,
         selfEcho,
@@ -1606,6 +1615,10 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       speechEndAt,
       speechStartAt,
     );
+    if (route === "to-brain" || route === "answered-here") {
+      desktopDuplexChannel.recordDesktopUserTranscript(text, activeVoiceBusTurnId ?? undefined);
+    }
+    return route;
   }
 
   /** His choice: listening on or off. A repair never undoes it. */
@@ -1762,6 +1775,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       getPreviousAec3: () => activeAec3,
       getPreviousAec3RefRing: () => activeAec3RefRing,
       getPreviousDecimator: () => activeDecimator,
+      wrapVoiceBackend: (backend) => desktopDuplexChannel.wrapBackend(backend),
     });
     designedVoices = built.designedVoices;
     fullVoiceReady = built.fullVoiceReady;
@@ -2087,6 +2101,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         },
         currentStreamingTtsTier: talkerStreaming.currentStreamingTtsTier,
         emitGatedReplySentence,
+        beginDuplexSpeechTurn: (turnId) => desktopDuplexChannel.beginReplyTurn(turnId),
         playMicroFiller,
         setToldListenerState: holdState.setToldListenerState,
         setBrainHeld: holdState.setBrainHeld,
@@ -2142,6 +2157,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     activePrefetcher = null;
     await activeStreamingCascade?.dispose().catch(() => undefined);
     activeStreamingCascade = null;
+    desktopDuplexChannel.dispose();
     talkerStreaming.disposeTalker();
     activeVoiceBusTurnId = null;
     activeTurnSpeechInputEndedAtMs = null;
@@ -2297,6 +2313,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     configureSmartTurn,
     duplexVoiceCoordinator: talkerStreaming.getDuplexCoordinator,
     duplexVoiceStatus: talkerStreaming.duplexVoiceStatus,
+    desktopDuplexChannel: () => desktopDuplexChannel,
     configureDuplexVoice: (patch) => {
       if (typeof patch.enabled === "boolean") {
         duplexExplicitlyConfigured = patch.enabled;

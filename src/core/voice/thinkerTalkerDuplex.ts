@@ -34,6 +34,7 @@ import {
   type ShadowIfcVerdict,
 } from "../shadowIfc.ts";
 import type { VoiceBackend } from "./backend.ts";
+import type { LanguageCode } from "../languages.ts";
 import {
   classifyAmbientSpeakerRisk,
   computeLatencyPercentile,
@@ -146,9 +147,11 @@ export interface DuplexTurnExecutionInput {
   readonly turnId?: string;
   readonly tokenStream: AsyncIterable<string> | Iterable<string>;
   readonly intake?: DiscreteAudioIntakeRecord;
+  readonly language?: LanguageCode;
   readonly model?: string;
   readonly voice?: string;
   readonly framePacingMs?: number;
+  readonly suppressDefaultPlaybackCallback?: boolean;
   readonly fetchImpl?: typeof fetch;
   readonly onPolicyClearedChunk?: (chunk: PolicyClearedTalkerChunk) => void;
   readonly onPcmChunk?: (chunk: TalkerPcmChunkEvent) => void;
@@ -1029,7 +1032,9 @@ export class ThinkerTalkerDuplexCoordinator {
             firstAudibleAtMs = ev.emittedAtMs;
           }
           input.onPcmChunk?.(ev);
-          this.onPcmPlaybackFn?.(ev);
+          if (input.suppressDefaultPlaybackCallback !== true) {
+            this.onPcmPlaybackFn?.(ev);
+          }
         };
 
         let res: TalkerStreamResult;
@@ -1056,6 +1061,7 @@ export class ThinkerTalkerDuplexCoordinator {
               turnId,
               text: sanitized.text,
               prosody: sanitized.prosody,
+              ...(input.language ? { language: input.language } : {}),
               turnStartedPerfMs,
               signal: controller.signal,
               framePacingMs: input.framePacingMs,
@@ -1067,6 +1073,7 @@ export class ThinkerTalkerDuplexCoordinator {
             turnId,
             text: sanitized.text,
             prosody: sanitized.prosody,
+            ...(input.language ? { language: input.language } : {}),
             turnStartedPerfMs,
             signal: controller.signal,
             framePacingMs: input.framePacingMs,

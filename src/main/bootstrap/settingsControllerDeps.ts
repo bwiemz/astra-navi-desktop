@@ -889,20 +889,47 @@ export function buildSettingsControllerDeps(
       const daemonStatus = ctx.getDaemon()?.getDuplexVoiceStatus() ?? null;
       const voiceStatus = voice.duplexVoiceStatus();
       if (!daemonStatus) return voiceStatus;
-      // Reflect live desktop VoiceController TTS backend engine name when local cascade is active.
-      if (
+      const useVoiceBackend =
         daemonStatus.activeTalkerBackend === "apache2-streaming-pcm-cascade" ||
-        daemonStatus.activeTalkerBackend === "unavailable"
-      ) {
-        return {
-          ...daemonStatus,
-          activeTalkerBackend: voiceStatus.activeTalkerBackend,
-          activeTtsEngineName: voiceStatus.activeTtsEngineName,
-          realTtsBackendAvailable: voiceStatus.realTtsBackendAvailable,
-          unavailableReason: voiceStatus.unavailableReason,
-        };
-      }
-      return daemonStatus;
+        daemonStatus.activeTalkerBackend === "unavailable";
+      const voiceHasTurns = voiceStatus.turnsCompleted > 0 || voiceStatus.bargeInCount > 0;
+      return {
+        ...daemonStatus,
+        enabled: daemonStatus.enabled || voiceStatus.enabled,
+        ...(useVoiceBackend
+          ? {
+              activeTalkerBackend: voiceStatus.activeTalkerBackend,
+              activeTtsEngineName: voiceStatus.activeTtsEngineName,
+              realTtsBackendAvailable: voiceStatus.realTtsBackendAvailable,
+              unavailableReason: voiceStatus.unavailableReason,
+            }
+          : {}),
+        turnsCompleted: Math.max(daemonStatus.turnsCompleted, voiceStatus.turnsCompleted),
+        bargeInCount: Math.max(daemonStatus.bargeInCount, voiceStatus.bargeInCount),
+        turnEosCutoffCount: Math.max(
+          daemonStatus.turnEosCutoffCount,
+          voiceStatus.turnEosCutoffCount,
+        ),
+        ambientToolEscalationsBlocked: Math.max(
+          daemonStatus.ambientToolEscalationsBlocked,
+          voiceStatus.ambientToolEscalationsBlocked,
+        ),
+        strippedControlArtifactsCount: Math.max(
+          daemonStatus.strippedControlArtifactsCount,
+          voiceStatus.strippedControlArtifactsCount,
+        ),
+        ...(voiceHasTurns
+          ? {
+              ttfaP50Ms: voiceStatus.ttfaP50Ms ?? daemonStatus.ttfaP50Ms,
+              ttfaP95Ms: voiceStatus.ttfaP95Ms ?? daemonStatus.ttfaP95Ms,
+              lastTtfaMs: voiceStatus.lastTtfaMs ?? daemonStatus.lastTtfaMs,
+              bargeInP50Ms: voiceStatus.bargeInP50Ms ?? daemonStatus.bargeInP50Ms,
+              bargeInP95Ms: voiceStatus.bargeInP95Ms ?? daemonStatus.bargeInP95Ms,
+              lastBargeInStopMs: voiceStatus.lastBargeInStopMs ?? daemonStatus.lastBargeInStopMs,
+            }
+          : {}),
+        updatedAtMs: Math.max(daemonStatus.updatedAtMs, voiceStatus.updatedAtMs),
+      };
     },
     configureDuplexVoice: async (patch) => {
       voice.configureDuplexVoice(patch);

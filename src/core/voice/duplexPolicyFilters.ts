@@ -250,8 +250,10 @@ export function findSafeClauseSplitIndex(buffer: string, preferEarlyFlush: boole
       lastSafeSpace = i;
     }
 
+    const nextCh = buffer[i + 1] ?? "";
+    const isIntraTokenDot = ch === "." && nextCh.length > 0 && /[a-z0-9]/i.test(nextCh);
     const isClausePunct =
-      ch === "." ||
+      (ch === "." && !isIntraTokenDot) ||
       ch === "!" ||
       ch === "?" ||
       ch === ";" ||

@@ -1889,7 +1889,26 @@ async function judgeToolCall(
     return { decision: "allow", matchedGrantId: declassGrantId };
   }
 
-  enforceApprovalBudgetOnAsk();
+  const operateAction =
+    toolName === TOOLS.operate ? stringField(input, "action")?.trim().toLowerCase() ?? "" : "";
+  const isOwnerGroundedUiButtonAction =
+    toolName === TOOLS.operate &&
+    (operateAction === "press" || operateAction === "click") &&
+    ifcEval !== null &&
+    ifcEval.ownerGrounded &&
+    ifcEval.controlFlowIntegrityOk &&
+    !ifcEval.confidentialityViolation &&
+    !ifcEval.crossCompartmentBleed &&
+    ifcEval.effectiveLabel.integrity !== "untrusted_external" &&
+    !visualTainted &&
+    !audioTainted &&
+    !contextPulseTainted &&
+    !mcpTainted &&
+    (!specRes || specRes.allowed);
+
+  if (!isOwnerGroundedUiButtonAction) {
+    enforceApprovalBudgetOnAsk();
+  }
 
   const actionPreview = buildActionPreview(toolName, input, finalVerdict, context);
   let summary = finalVerdict.summary;

@@ -623,10 +623,56 @@ export async function verifyHeldStreamCandidate(
     return guarded;
   };
   const sanitizedReceipts = sanitizeVerifiedReceiptsFailClosed(input.turnReceipts);
-  const effectiveTurnReceipts = sanitizedReceipts.receipts;
+  const RECOVERABLE_READ_ONLY_TOOLS = new Set([
+    "calculate",
+    "find_files",
+    "read_file",
+    "web_search",
+    "read_web_page",
+    "weather",
+    "recall",
+    "search_connectors",
+    "clipboard",
+  ]);
+  const lastDoneReadOnlyCallIdx = new Map<string, number>();
+  for (let i = 0; i < input.tracedCalls.length; i += 1) {
+    const c = input.tracedCalls[i];
+    if (c && RECOVERABLE_READ_ONLY_TOOLS.has(c.tool) && c.outcome === "done") {
+      lastDoneReadOnlyCallIdx.set(c.tool, i);
+    }
+  }
+  const effectiveTracedCalls = input.tracedCalls.filter(
+    (c, idx) =>
+      !(
+        RECOVERABLE_READ_ONLY_TOOLS.has(c.tool) &&
+        c.outcome === "failed" &&
+        (lastDoneReadOnlyCallIdx.get(c.tool) ?? -1) > idx
+      ),
+  );
+  const lastVerifiedReadOnlyReceiptIdx = new Map<string, number>();
+  for (let i = 0; i < sanitizedReceipts.receipts.length; i += 1) {
+    const r = sanitizedReceipts.receipts[i];
+    if (
+      r &&
+      RECOVERABLE_READ_ONLY_TOOLS.has(r.tool) &&
+      r.postConditionStatus === "verified" &&
+      r.callOutcome === "done" &&
+      r.dryRun !== true
+    ) {
+      lastVerifiedReadOnlyReceiptIdx.set(r.tool, i);
+    }
+  }
+  const effectiveTurnReceipts = sanitizedReceipts.receipts.filter(
+    (r, idx) =>
+      !(
+        RECOVERABLE_READ_ONLY_TOOLS.has(r.tool) &&
+        r.callOutcome === "failed" &&
+        (lastVerifiedReadOnlyReceiptIdx.get(r.tool) ?? -1) > idx
+      ),
+  );
 
-  if (input.tracedCalls.length > 0) {
-    const preLedger = OutcomeLedger.fromTracedCalls(input.tracedCalls);
+  if (effectiveTracedCalls.length > 0) {
+    const preLedger = OutcomeLedger.fromTracedCalls(effectiveTracedCalls);
     const outcomeGuard = enforceOutcomeSpeechHonesty(candidateText, preLedger);
     const spanCheck = input.activeOnnxVerifier
       ? await input.preFlushVerifier.verifyAsync(fullCandidateForContext, effectiveTurnReceipts, evidenceForVerify)
