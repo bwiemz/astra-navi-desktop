@@ -138,6 +138,8 @@ export interface LeafWorkerContext {
 
 export interface LeafWorkerOutcome {
   readonly ok: boolean;
+  /** True when the step was intentionally not executed (e.g. no concrete action supplied); recorded as `"skipped"`, never `"completed"`/`"done"`. */
+  readonly skipped?: boolean;
   readonly summary: string;
   readonly actionSignature?: string;
   readonly errorMessage?: string;
@@ -157,6 +159,7 @@ export interface StepMissionResult {
   readonly executedNodeId: string | null;
   readonly outcome:
     | "node_completed"
+    | "node_skipped"
     | "node_retry_scheduled"
     | "loop_breaker_replanned"
     | "loop_breaker_halted"
@@ -562,19 +565,27 @@ export class DurableHtnEngine {
     }
 
     const nodes = this.loadNodes(missionId);
-    const completedIds = new Set(nodes.filter((n) => n.state === "completed" || n.state === "replan_replaced").map((n) => n.node_id));
+    const settledIds = new Set(
+      nodes
+        .filter(
+          (n) => n.state === "completed" || n.state === "skipped" || n.state === "replan_replaced",
+        )
+        .map((n) => n.node_id),
+    );
     const nextNode = nodes.find((n) => {
       if (n.state !== "pending" && n.state !== "running" && n.state !== "awaiting_approval") return false;
       const deps = JSON.parse(n.depends_on_json) as string[];
-      return deps.every((d) => completedIds.has(d));
+      return deps.every((d) => settledIds.has(d));
     });
 
     if (!nextNode) {
-      const allDone = nodes.every((n) => n.state === "completed" || n.state === "replan_replaced");
+      const allDone = nodes.every(
+        (n) => n.state === "completed" || n.state === "skipped" || n.state === "replan_replaced",
+      );
       if (allDone) {
         db.prepare("UPDATE missions SET state = 'COMPLETED', updated_at_ms = ? WHERE mission_id = ?").run(this.now(), missionId);
         await this.persist();
-        return { missionId, state: "COMPLETED", executedNodeId: null, outcome: "mission_completed", message: "All verifiable HTN leaf nodes completed cleanly.", mission: this.buildMissionView(missionId) };
+        return { missionId, state: "COMPLETED", executedNodeId: null, outcome: "mission_completed", message: "All verifiable HTN leaf nodes settled cleanly.", mission: this.buildMissionView(missionId) };
       }
       return { missionId, state: row.state, executedNodeId: null, outcome: "no_ready_node", message: "No ready HTN leaf node available.", mission: this.buildMissionView(missionId) };
     }
@@ -725,13 +736,39 @@ export class DurableHtnEngine {
       missionId,
     );
 
+    if (outcome.ok && outcome.skipped === true) {
+      const actionHash = sha256Hex(`${nextNode.node_id}:skipped:${outcome.actionSignature ?? outcome.summary}`).slice(0, 20);
+      db.prepare("UPDATE dag_nodes SET state = 'skipped', last_output_summary = ?, finished_at_ms = ? WHERE mission_id = ? AND node_id = ?").run(outcome.summary.slice(0, 400), doneAt, missionId, nextNode.node_id);
+      db.prepare("INSERT INTO node_checkpoints (checkpoint_id, mission_id, node_id, attempt, status, action_hash, error_hash, workspace_fingerprint, summary, created_at_ms) VALUES (?, ?, ?, ?, 'skipped', ?, NULL, ?, ?, ?)").run(
+        `cp-${randomUUID().slice(0, 12)}`, missionId, nextNode.node_id, attempt, actionHash, wsInspect.fingerprint, outcome.summary.slice(0, 300), doneAt,
+      );
+      const allDone = this.loadNodes(missionId).every(
+        (n) => n.state === "completed" || n.state === "skipped" || n.state === "replan_replaced",
+      );
+      const nextState: DurableMissionState = allDone ? "COMPLETED" : "READY";
+      db.prepare("UPDATE missions SET state = ?, updated_at_ms = ? WHERE mission_id = ?").run(nextState, doneAt, missionId);
+      await this.persist();
+      return {
+        missionId,
+        state: nextState,
+        executedNodeId: nextNode.node_id,
+        outcome: allDone ? "mission_completed" : "node_skipped",
+        message: allDone
+          ? `Node "${nextNode.node_id}" skipped (no concrete action executed); mission COMPLETED.`
+          : `Node "${nextNode.node_id}" skipped (${outcome.summary.slice(0, 120)}).`,
+        mission: this.buildMissionView(missionId),
+      };
+    }
+
     if (outcome.ok) {
       const actionHash = sha256Hex(`${nextNode.node_id}:ok:${outcome.actionSignature ?? outcome.summary}`).slice(0, 20);
       db.prepare("UPDATE dag_nodes SET state = 'completed', last_output_summary = ?, finished_at_ms = ? WHERE mission_id = ? AND node_id = ?").run(outcome.summary.slice(0, 400), doneAt, missionId, nextNode.node_id);
       db.prepare("INSERT INTO node_checkpoints (checkpoint_id, mission_id, node_id, attempt, status, action_hash, error_hash, workspace_fingerprint, summary, created_at_ms) VALUES (?, ?, ?, ?, 'completed', ?, NULL, ?, ?, ?)").run(
         `cp-${randomUUID().slice(0, 12)}`, missionId, nextNode.node_id, attempt, actionHash, wsInspect.fingerprint, outcome.summary.slice(0, 300), doneAt,
       );
-      const allDone = this.loadNodes(missionId).every((n) => n.state === "completed" || n.state === "replan_replaced");
+      const allDone = this.loadNodes(missionId).every(
+        (n) => n.state === "completed" || n.state === "skipped" || n.state === "replan_replaced",
+      );
       const nextState: DurableMissionState = allDone ? "COMPLETED" : "READY";
       db.prepare("UPDATE missions SET state = ?, updated_at_ms = ? WHERE mission_id = ?").run(nextState, doneAt, missionId);
       await this.persist();

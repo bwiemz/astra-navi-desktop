@@ -748,11 +748,24 @@ export function createRealHtnLeafExecutor(deps: RealHtnLeafExecutorDeps = {}) {
       }
     }
 
-    // 3d. Real atomic envelope-checked workspace checkpoint artifact write + disk stat verification
-    const artifactRel =
-      asString(ctx.scopedInputs["artifactPath"], 240) ?? `.astra-htn-${ctx.nodeId}.checkpoint.json`;
+    // 3d. Explicit artifact write ONLY when `artifactPath` was actually requested by the mission spec.
+    const explicitArtifactRel = asString(ctx.scopedInputs["artifactPath"], 240);
+    if (!explicitArtifactRel) {
+      const elapsedMs = performance.now() - started;
+      return {
+        ok: true,
+        skipped: true,
+        summary: `Skipped "${ctx.nodeTitle}" (${ctx.capability}): no executable script, edits, command, missionStep, or artifactPath was supplied.`,
+        actionSignature: `${ctx.capability}:${phase}:skipped`,
+        durationVirtualMs: Math.max(1, Math.round(elapsedMs)),
+        tokensUsed: 0,
+        lanCallsUsed: 0,
+        verifiedReceipts: [],
+      };
+    }
+
     const targetArtifact = ctx.assertWriteWithinEnvelope(
-      isAbsolute(artifactRel) ? artifactRel : join(allowedRoot, artifactRel),
+      isAbsolute(explicitArtifactRel) ? explicitArtifactRel : join(allowedRoot, explicitArtifactRel),
     );
     const effect = await ctx.executeNonIdempotentEffect({
       idempotencyKey: `${ctx.missionId}:${ctx.nodeId}:artifact`,

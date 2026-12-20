@@ -16,8 +16,9 @@ import {
   restoreMaskedSecretArgs,
 } from "../../core/configSecrets.ts";
 import {
+  hasActiveSlip39KeySlot,
   keySlotsStateFor,
-  openRecoveryKeySlot,
+  openSlip39KeySlot,
   type EncryptedStore,
   type KeyringSecretBackend,
 } from "../../core/encryptedStore.ts";
@@ -25,7 +26,6 @@ import type { ErasureReceiptStore } from "../../core/erasureCascade.ts";
 import { assertExportTargetOutsideDataDir, moveLegacyExports } from "../../core/exportFiles.ts";
 import type { IdeBridgeRedactionConfig, IdeBridgeServer } from "../../core/ideBridge.ts";
 import {
-  parseRecoveryKey,
   recoverEncryptedStoreAccess,
   shouldPromptRecoveryKey,
   verifySlip39ShardsAgainstVault,
@@ -317,7 +317,10 @@ export function createConfigRecoveryHandlers(
 
   function sovereignRecoveryStatus(): SovereignRecoveryStatusView {
     const stationTls = buildStationTlsTelemetry();
-    const slip39Backup = deps.config.value.sovereignRecovery?.slip39Backup ?? null;
+    const configuredBackup = deps.config.value.sovereignRecovery?.slip39Backup ?? null;
+    const backupValid = configuredBackup
+      ? hasActiveSlip39KeySlot(deps.dataPath, configuredBackup.fingerprintSha256)
+      : false;
     return {
       pqcTls: getPqcTlsRuntimeCapabilities(),
       transports: buildTransportPolicies(stationTls),
@@ -326,7 +329,9 @@ export function createConfigRecoveryHandlers(
       anlifeCipherSuite: ANLIFE_PQC_HYBRID_CIPHER_SUITE,
       mlKemCiphertextBytes: ML_KEM_768_CIPHERTEXT_BYTES,
       slip39WordlistCount: SLIP39_WORDLIST.length,
-      slip39Backup,
+      slip39Backup: backupValid ? configuredBackup : null,
+      slip39BackupValid: backupValid,
+      slip39BackupStale: Boolean(configuredBackup && !backupValid),
       zeroCloudEscrow: true,
       hasEncryptedStore: Boolean(deps.getEncryptedStore()),
       dataLocked: deps.isLockedErrorPresent(),
@@ -660,16 +665,15 @@ export function createConfigRecoveryHandlers(
               : 0;
           const extendable = params["extendable"] !== false;
 
-          const recoveryKeyStr = encryptedStore.createNewRecoveryKey();
-          const secretBuf = parseRecoveryKey(recoveryKeyStr);
+          const secretBuf = encryptedStore.createSlip39RecoverySecret();
           let verifiedMaster: Buffer | null = null;
           try {
-            verifiedMaster = openRecoveryKeySlot(deps.dataPath, secretBuf);
+            verifiedMaster = openSlip39KeySlot(deps.dataPath, secretBuf);
             if (!verifiedMaster || keySlotsStateFor(deps.dataPath, verifiedMaster) !== "match") {
               return {
                 ok: false,
                 error:
-                  "Failed to verify sealed vault recovery slot on disk before generating SLIP-0039 shards.",
+                  "Failed to verify sealed vault SLIP-0039 recovery slot on disk before generating shards.",
               };
             }
             const result = generateSlip39Shares({

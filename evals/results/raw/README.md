@@ -1,0 +1,13 @@
+# Raw Benchmark Artifacts (`evals/results/raw/`)
+
+This directory commits sanitized, per-case and per-scenario **raw JSON benchmark outputs** directly into git so any reviewer can audit individual runs, tool calls, failures, timings, and replies without relying solely on summary tables in `evals/results/BENCHMARKS.md`.
+
+All files in this directory are scrubbed of host home paths (`<HOME>`) and local OS usernames (`<user>`) before committing.
+
+| File | Benchmark / Suite | Scope |
+| --- | --- | --- |
+| `qwen35-9b-multistep-live-raw.json` | `Qwen3.5-9B` (`standard`, local RTX PRO 4500) | Live 16-case `multistep` subset (`--only multistep --seed 1 --fitting-tools`) with full per-case `runs[]`, `calls[]`, `replies[]`, and timings. |
+| `qwen35-9b-standard-full-raw.json` | `Qwen3.5-9B` (`standard`, local RTX PRO 4500) | Full 226-case live suite raw JSON (`prov-full-standard`) with per-case `runs[]`, `calls[]`, `failures[]`, and `replies[]`. |
+| `qwen35-4b-small-full-raw.json` | `Qwen3.5-4B` (`small`, local RTX PRO 4500) | Full 226-case live suite raw JSON (`prov-full-small`) with per-case `runs[]`, `calls[]`, `failures[]`, and `replies[]`. |
+| `qwen35-27b-large-full-raw.json` | `Qwen3.5-27B` (`large`, local RTX PRO 4500) | Full 212-case live suite raw JSON (`rescored-2026-12-04-large`) with per-case `runs[]`, `calls[]`, `failures[]`, and `replies[]`. |
+| `interruption-resumption-latest.json` | `npm run eval:interruption-resumption` | Live 8-scenario persistent interruption, privacy-lifecycle, daemon-restart, and OS `SIGKILL` crash-recovery raw JSON. |

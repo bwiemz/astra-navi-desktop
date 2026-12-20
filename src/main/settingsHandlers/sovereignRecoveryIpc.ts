@@ -11,15 +11,15 @@ import {
 } from "../../core/anlifeBundle.ts";
 import type { ConfigStore } from "../../core/config.ts";
 import {
+  hasActiveSlip39KeySlot,
   keySlotsStateFor,
-  openRecoveryKeySlot,
+  openSlip39KeySlot,
   type EncryptedStore,
   type KeyringSecretBackend,
 } from "../../core/encryptedStore.ts";
 import type { ErasureReceiptStore } from "../../core/erasureCascade.ts";
 import { assertExportTargetOutsideDataDir } from "../../core/exportFiles.ts";
 import {
-  parseRecoveryKey,
   recoverEncryptedStoreAccess,
   verifySlip39ShardsAgainstVault,
 } from "../../core/keyRecovery.ts";
@@ -191,6 +191,10 @@ export function registerSovereignRecoveryIpc(deps: SovereignRecoveryIpcDeps): vo
 
   const buildLocalStatus = (): SovereignRecoveryStatusView => {
     const stationTls = buildStationTlsTelemetry(deps.config, deps.getReach?.() ?? null);
+    const configuredBackup = deps.config.value.sovereignRecovery?.slip39Backup ?? null;
+    const backupValid = configuredBackup
+      ? hasActiveSlip39KeySlot(resolveDataDir(), configuredBackup.fingerprintSha256)
+      : false;
     return {
       pqcTls: getPqcTlsRuntimeCapabilities(),
       transports: buildTransportPolicies(stationTls),
@@ -199,7 +203,9 @@ export function registerSovereignRecoveryIpc(deps: SovereignRecoveryIpcDeps): vo
       anlifeCipherSuite: ANLIFE_PQC_HYBRID_CIPHER_SUITE,
       mlKemCiphertextBytes: ML_KEM_768_CIPHERTEXT_BYTES,
       slip39WordlistCount: SLIP39_WORDLIST.length,
-      slip39Backup: deps.config.value.sovereignRecovery?.slip39Backup ?? null,
+      slip39Backup: backupValid ? configuredBackup : null,
+      slip39BackupValid: backupValid,
+      slip39BackupStale: Boolean(configuredBackup && !backupValid),
       zeroCloudEscrow: true,
       hasEncryptedStore: Boolean(deps.getEncryptedStore?.()),
       dataLocked: deps.isDataLocked?.() === true,
@@ -355,15 +361,15 @@ export function registerSovereignRecoveryIpc(deps: SovereignRecoveryIpcDeps): vo
         const extendable = req["extendable"] !== false;
 
         const currentDataDir = resolveDataDir();
-        const secretBuf = parseRecoveryKey(enc.createNewRecoveryKey());
+        const secretBuf = enc.createSlip39RecoverySecret();
         let verifiedMaster: Buffer | null = null;
         try {
-          verifiedMaster = openRecoveryKeySlot(currentDataDir, secretBuf);
+          verifiedMaster = openSlip39KeySlot(currentDataDir, secretBuf);
           if (!verifiedMaster || keySlotsStateFor(currentDataDir, verifiedMaster) !== "match") {
             return {
               ok: false,
               error:
-                "Failed to verify sealed vault recovery slot on disk before generating SLIP-0039 shards.",
+                "Failed to verify sealed vault SLIP-0039 recovery slot on disk before generating shards.",
             };
           }
           const result = generateSlip39Shares({
