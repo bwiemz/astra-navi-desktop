@@ -10,6 +10,10 @@ import type {
   DurableMissionState,
 } from "../shared/v83DurableHtnIpc.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
+import {
+  decomposeNaturalLanguageGoal,
+  type GoalDecompositionPlan,
+} from "./goalMissionDecomposer.ts";
 import type { VerifiedToolReceipt } from "./runtimeTruth.ts";
 import {
   buildMissionVerifiedToolReceipt,
@@ -193,31 +197,16 @@ function sha256Hex(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
 }
 
-/** Deterministic HTN decomposition breaking a 2–8h goal into `<= 15 min` verifiable leaf nodes. */
+/** Goal-driven HTN decomposition breaking a natural-language objective into executable, verifiable `<= 15 min` leaf nodes. */
 export function decomposeGoalToHtnDag(input: {
   readonly goal: string;
+  readonly workspaceRoots?: readonly string[];
   readonly includeIrreversibleSubmitGate?: boolean;
 }): HtnLeafNodeSpec[] {
-  const goalSnippet = input.goal.trim().slice(0, 120);
-  const nodes: HtnLeafNodeSpec[] = [
-    { nodeId: "node-1-scope-research", title: "Inspect ground-truth workspace & invariants", capability: "read_only_research", dependsOn: [], estimatedDurationMs: 8 * 60_000, scopedInputs: { goal: goalSnippet, phase: "scope_audit" } },
-    { nodeId: "node-2-codeact-implement", title: "Implement scoped change inside CoW worktree", capability: "CodeAct", dependsOn: ["node-1-scope-research"], estimatedDurationMs: 12 * 60_000, scopedInputs: { goal: goalSnippet, phase: "implement_cow" } },
-    { nodeId: "node-3-build-fix", title: "Compile, lint & pass deterministic test suite", capability: "build_fix", dependsOn: ["node-2-codeact-implement"], estimatedDurationMs: 10 * 60_000, scopedInputs: { goal: goalSnippet, phase: "verify_build" } },
-    { nodeId: "node-4-ui-verify", title: "Verify live UI surface & reconcile CoW state", capability: "ui_verify", dependsOn: ["node-3-build-fix"], estimatedDurationMs: 10 * 60_000, scopedInputs: { goal: goalSnippet, phase: "verify_ui" } },
-  ];
-  if (input.includeIrreversibleSubmitGate !== false) {
-    nodes.push({
-      nodeId: "node-5-external-submit-gate",
-      title: "External publish / submit (irreversible gate)",
-      capability: "build_fix",
-      dependsOn: ["node-4-ui-verify"],
-      estimatedDurationMs: 5 * 60_000,
-      irreversibleGate: true,
-      scopedInputs: { goal: goalSnippet, phase: "external_submit", externalTarget: "remote-release" },
-    });
-  }
-  return nodes;
+  return decomposeNaturalLanguageGoal(input).nodes;
 }
+
+export { decomposeNaturalLanguageGoal, type GoalDecompositionPlan };
 
 /** Follows up to 16 symlink hops (even dangling chains) and resolves canonical ancestors. */
 function resolveSymlinkChainFailClosed(fullPath: string): { readonly resolved: string; readonly loopDetected: boolean } {
@@ -492,7 +481,11 @@ export class DurableHtnEngine {
 
     const dagNodes = options.nodes && options.nodes.length > 0
       ? options.nodes
-      : decomposeGoalToHtnDag({ goal: options.goal, includeIrreversibleSubmitGate: options.includeIrreversibleSubmitGate });
+      : decomposeGoalToHtnDag({
+          goal: options.goal,
+          workspaceRoots: options.allowedWriteRoots,
+          includeIrreversibleSubmitGate: options.includeIrreversibleSubmitGate,
+        });
 
     for (const node of dagNodes) {
       if (node.estimatedDurationMs <= 0 || node.estimatedDurationMs > MAX_LEAF_NODE_DURATION_MS) {

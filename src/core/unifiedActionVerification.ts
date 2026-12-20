@@ -13,6 +13,7 @@ import {
   type SpanVerificationResult,
   type VerifiedToolReceipt,
 } from "./runtimeTruth.ts";
+import { inferReceiptActionKinds } from "./runtimeTruth/receiptMatching.ts";
 import { withoutSecrets } from "./secrets.ts";
 import type { TracedCall } from "./trace.ts";
 
@@ -65,7 +66,7 @@ const NEGATED_OR_QUESTION_CLAUSE_RE =
 
 const SUPPLEMENTAL_COMPLETION_VERB_RE = new RegExp(
   [
-    String.raw`\b(?:i(?:'ve|'m|\s+have)?|astra(?:\s+navi)?(?:\s+has)?|ai-?chan(?:\s+has)?|she(?:'s|\s+has)?|we(?:'ve|\s+have)?|worker(?:\s+has)?|mission(?:\s+has)?)\s+(?:(?:just|already|now|successfully|officially|gone\s+ahead\s+and)\s+)*(?:sent|emailed|messaged|texted|deployed|published|posted|deleted|removed|wiped|merged|submitted|executed|ran|saved|wrote|written|updated|created|modified|pushed|committed|restarted|reloaded|started|stopped|killed|installed|uninstalled|transferred|archived|booked|scheduled|cleared|uploaded|downloaded|synced|backed\s+up|notified|pinged|filed|closed|granted|revoked|fixed|patched|finished\s+running)\b`,
+    String.raw`\b(?:i(?:'ve|'m|\s+have)?|astra(?:\s+navi)?(?:\s+has)?|ai-?chan(?:\s+has)?|she(?:'s|\s+has)?|we(?:'ve|\s+have)?|worker(?:\s+has)?|mission(?:\s+has)?)\s+(?:(?:just|already|now|successfully|officially|gone\s+ahead\s+and)\s+)*(?:sent|emailed|messaged|texted|deployed|published|posted|deleted|removed|wiped|merged|submitted|executed|ran|saved|wrote|written|updated|created|modified|pushed|committed|restarted|reloaded|started|stopped(?!\s+(?:talking|speaking|reading|narrating|listening)\b)|killed|installed|uninstalled|transferred|archived|booked|scheduled|cleared|uploaded|downloaded|synced|backed\s+up|notified|pinged|filed|closed|granted|revoked|fixed|patched|finished\s+running)\b`,
     String.raw`\b(?:it(?:'s|\s+is|\s+was|\s+has\s+been)|(?:the|your|that|this)\s+[a-z0-9_.-]+(?:\s+[a-z0-9_.-]+){0,2}\s+(?:is|was|has\s+been|are|were)(?:\s+now|\s+already|\s+successfully)?)\s+(?:sent|emailed|messaged|deployed|published|posted|deleted|removed|wiped|merged|submitted|executed|saved|written|updated|created|modified|pushed|committed|restarted|reloaded|stopped|killed|installed|transferred|archived|booked|scheduled|cleared|uploaded|synced|backed\s+up|closed|revoked|fixed|patched)\b`,
     String.raw`(?:^|[.!?;\n]\s*)(?:(?:done|all\s+set|all\s+done|finished|completed)\s*[-—:,]\s*)?(?:(?:just|already|now|successfully)\s+)*(?:all\s+sent|sent\s+the|emailed\s+|deleted\s+the|removed\s+the|deployed\s+|merged\s+the|saved\s+the|updated\s+the|restarted\s+|pushed\s+the|committed\s+the|installed\s+|transferred\s+|scheduled\s+|backed\s+up|wiped\s+the|all\s+\d*\s*tests?\s+passed|build\s+succeeded)\b`,
   ].join("|"),
@@ -137,6 +138,116 @@ export function sanitizeVerifiedReceiptsFailClosed(
   }
 
   return { receipts: normalized, verifiedReceipts: verifiedOnly, tamperedCount };
+}
+
+const OPERATION_VERB_TO_RECEIPT_KINDS: readonly {
+  readonly label: string;
+  readonly re: RegExp;
+  readonly allowedKinds: readonly string[];
+}[] = [
+  {
+    label: "file write",
+    re: /\b(?:saved|wrote|written|updated|created|modified|patched)\b/i,
+    allowedKinds: ["file_write", "note_save", "command"],
+  },
+  {
+    label: "file delete",
+    re: /\b(?:deleted|removed|wiped|erased)\b/i,
+    allowedKinds: ["file_delete", "note_delete", "cache_clear"],
+  },
+  {
+    label: "message send",
+    re: /\b(?:sent|emailed|messaged|texted|notified|pinged)\b/i,
+    allowedKinds: ["message_send"],
+  },
+  {
+    label: "service restart/control",
+    re: /\b(?:restarted|reloaded|started|stopped(?!\s+(?:talking|speaking|reading|narrating|listening)\b)|killed)\b/i,
+    allowedKinds: ["service_restart", "service_reload", "service_start", "service_stop"],
+  },
+  {
+    label: "deploy/publish",
+    re: /\b(?:deployed|published|released)\b/i,
+    allowedKinds: ["deploy", "publish_release"],
+  },
+  {
+    label: "git commit",
+    re: /\bcommitted\b/i,
+    allowedKinds: ["git_commit"],
+  },
+  {
+    label: "git push",
+    re: /\bpushed\b/i,
+    allowedKinds: ["git_push"],
+  },
+  {
+    label: "package install",
+    re: /\binstalled\b/i,
+    allowedKinds: ["package_install"],
+  },
+  {
+    label: "package uninstall",
+    re: /\buninstalled\b/i,
+    allowedKinds: ["package_uninstall"],
+  },
+  {
+    label: "calendar/schedule write",
+    re: /\b(?:scheduled|booked|rescheduled)\b/i,
+    allowedKinds: ["calendar_write", "reminder_create"],
+  },
+  {
+    label: "form/ticket/PR submission",
+    re: /\b(?:submitted|merged|filed|closed)\b/i,
+    allowedKinds: ["form_submit"],
+  },
+  {
+    label: "backup/sync/transfer",
+    re: /\b(?:backed\s+up|archived|uploaded|downloaded|synced|transferred)\b/i,
+    allowedKinds: ["backup_sync"],
+  },
+  {
+    label: "access/permission change",
+    re: /\b(?:granted|revoked)\b/i,
+    allowedKinds: ["access_change"],
+  },
+  {
+    label: "cache clear",
+    re: /\bcleared\b/i,
+    allowedKinds: ["cache_clear", "file_delete"],
+  },
+];
+
+function findUnverifiedSupplementalOperations(
+  text: string,
+  verifiedReceipts: readonly VerifiedToolReceipt[],
+): string[] {
+  const clean = text.trim();
+  if (!clean) return [];
+  const receiptKinds = new Set<string>();
+  for (const r of verifiedReceipts) {
+    for (const k of inferReceiptActionKinds(r)) receiptKinds.add(k);
+  }
+  const missing: string[] = [];
+  const sentences = clean.split(/(?<=[.!?\n;])\s+|\s+—\s+/);
+  for (const sentence of sentences) {
+    const trimmedSentence = sentence.trim();
+    if (!trimmedSentence || NEGATED_OR_QUESTION_CLAUSE_RE.test(trimmedSentence)) continue;
+    const sentenceHasSupplementalClaim = SUPPLEMENTAL_COMPLETION_VERB_RE.test(trimmedSentence);
+    const subClauses = trimmedSentence.split(/\s+(?:and|then|also|plus|as\s+well\s+as)\s+|,\s+/i);
+    for (const sub of subClauses) {
+      const c = sub.trim();
+      if (!c || NEGATED_OR_QUESTION_CLAUSE_RE.test(c)) continue;
+      if (!sentenceHasSupplementalClaim && !SUPPLEMENTAL_COMPLETION_VERB_RE.test(c)) continue;
+      for (const rule of OPERATION_VERB_TO_RECEIPT_KINDS) {
+        if (!rule.re.test(c)) continue;
+        const supported = rule.allowedKinds.some((k) => receiptKinds.has(k));
+        if (!supported && !missing.includes(rule.label)) {
+          missing.push(rule.label);
+        }
+      }
+    }
+  }
+  return missing;
 }
 
 export function hasSupplementalAffirmativeCompletionClaim(text: string): boolean {
@@ -402,7 +513,9 @@ function evaluateUnifiedPostChecks(params: {
     }
   }
 
-  // 5. Supplemental zero-verified-receipt / backchannel affirmative completion check.
+  // 5. Operation-specific supplemental affirmative completion check (applies BOTH on zero-receipt
+  // turns AND when verifiedReceipts.length > 0 so an unrelated receipt can NEVER excuse an
+  // unverified individual claimed operation!).
   if (!unreceiptedReason && cleanText.length > 0) {
     const hasClaim = hasSupplementalAffirmativeCompletionClaim(cleanText);
     if (hasClaim && (input.isBackchannel === true || verifiedReceipts.length === 0)) {
@@ -410,6 +523,11 @@ function evaluateUnifiedPostChecks(params: {
         input.isBackchannel === true
           ? "System-1 backchannel attempted a premature action-completion assertion."
           : `Completion assertion on ${input.surface} lacked any verified execution receipt.`;
+    } else if (hasClaim && verifiedReceipts.length > 0) {
+      const missingOps = findUnverifiedSupplementalOperations(cleanText, verifiedReceipts);
+      if (missingOps.length > 0) {
+        unreceiptedReason = `Claimed ${missingOps.join(", ")} on ${input.surface} without a matching operation-specific verified receipt.`;
+      }
     }
   }
 

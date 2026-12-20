@@ -70,7 +70,8 @@ export interface BrainEventSpeechContext {
   currentStreamingTtsTier: () => StreamingTtsTierSelectionResult;
   emitGatedReplySentence: (sentence: string) => void;
   beginDuplexSpeechTurn?: (turnId: string) => void;
-  pushDuplexTokenDelta?: (delta: string) => void;
+  hasActiveVerifiedIncrementalSpeech?: () => boolean;
+  pushVerifiedIncrementalSpeech?: (delta: string) => void;
   endDuplexSpeechTurn?: () => void;
   playMicroFiller: (kind: MicroFillerKind) => boolean;
   setToldListenerState: (state: HoldListenerState | null) => void;
@@ -125,7 +126,6 @@ export function handleVoiceBrainEvent(ctx: BrainEventSpeechContext, event: Brain
         ctx.setLastSpeechInputEndedAtMs(null);
         const activeTurnIdForMilestones = ctx.getActiveVoiceBusTurnId();
         if (activeTurnIdForMilestones) {
-          ctx.beginDuplexSpeechTurn?.(activeTurnIdForMilestones);
           utteranceBus.recordTurnMilestone(activeTurnIdForMilestones, {
             speechInputEndedAtMs: speechEndedAt,
             turnCommittedAtMs: tNow,
@@ -149,6 +149,9 @@ export function handleVoiceBrainEvent(ctx: BrainEventSpeechContext, event: Brain
         }
         ctx.setSpeakThisReply(speakThisReply);
         ctx.setTrackTts(speakThisReply);
+        if (speakThisReply && activeTurnIdForMilestones) {
+          ctx.beginDuplexSpeechTurn?.(activeTurnIdForMilestones);
+        }
         speaker?.beginReply(speakThisReply ? (event.reply ?? null) : null, {
           turnId: speakThisReply ? activeTurnIdForMilestones : null,
         });
@@ -234,9 +237,12 @@ export function handleVoiceBrainEvent(ctx: BrainEventSpeechContext, event: Brain
               });
             }
             speaker?.noteReplyText(visible);
-            ctx.pushDuplexTokenDelta?.(visible);
-            for (const sentence of busSentenceSplitter.push(visible)) {
-              ctx.emitGatedReplySentence(sentence);
+            if (ctx.hasActiveVerifiedIncrementalSpeech?.()) {
+              ctx.pushVerifiedIncrementalSpeech?.(visible);
+            } else {
+              for (const sentence of busSentenceSplitter.push(visible)) {
+                ctx.emitGatedReplySentence(sentence);
+              }
             }
           }
         }
@@ -246,6 +252,7 @@ export function handleVoiceBrainEvent(ctx: BrainEventSpeechContext, event: Brain
     case "reply-end":
       if (ctx.getSpeakThisReply()) {
         ctx.flushBusPendingReplyText();
+        ctx.endDuplexSpeechTurn?.();
         if (speaker?.writtenLineDue()) {
           speaker.pushWrittenOutLine(
             writtenOutLineFor(
@@ -258,9 +265,9 @@ export function handleVoiceBrainEvent(ctx: BrainEventSpeechContext, event: Brain
         speaker?.end();
       } else {
         ctx.resetBusTextBuffers();
+        ctx.endDuplexSpeechTurn?.();
       }
       speaker?.endReply();
-      ctx.endDuplexSpeechTurn?.();
       readBack.endReply();
       break;
     case "detail":

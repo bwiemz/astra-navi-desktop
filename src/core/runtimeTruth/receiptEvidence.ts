@@ -132,8 +132,44 @@ const GIT_PUSH_CMD_RE = /\bgit\s+(?:-[^\n|;&]*\s+)?push\b/i;
 const PACKAGE_INSTALL_CMD_RE =
   /\b(?:npm\s+(?:i|install|ci)|pnpm\s+(?:i|install|add)|yarn\s+(?:install|add)|bun\s+(?:i|install|add)|pip3?\s+install|uv\s+(?:pip\s+install|add)|cargo\s+(?:install|add)|apt(?:-get)?\s+install|brew\s+install|dnf\s+install|pacman\s+-S|choco\s+install|winget\s+install)\b/i;
 
+const PACKAGE_UNINSTALL_CMD_RE =
+  /\b(?:npm\s+(?:uninstall|remove|rm)|pnpm\s+(?:remove|uninstall)|yarn\s+remove|bun\s+remove|pip3?\s+uninstall|cargo\s+uninstall|apt(?:-get)?\s+(?:remove|purge)|brew\s+uninstall|dnf\s+remove|pacman\s+-R|choco\s+uninstall|winget\s+uninstall)\b/i;
+
+const PUBLISH_RELEASE_CMD_RE =
+  /\b(?:npm\s+publish|pnpm\s+publish|yarn\s+publish|cargo\s+publish|twine\s+upload|gh\s+release\s+create|docker\s+push|podman\s+push)\b/i;
+
+const FORM_SUBMIT_CMD_RE =
+  /\b(?:gh\s+(?:pr\s+(?:create|merge|close|approve)|issue\s+(?:create|close)))\b/i;
+
+const BACKUP_SYNC_CMD_RE =
+  /\b(?:rsync|scp|rclone|tar\s+[^\n]*-[a-zA-Z]*c|pg_dump|mysqldump|aws\s+s3\s+(?:cp|sync)|gsutil\s+(?:cp|rsync))\b/i;
+
+const ACCESS_CHANGE_CMD_RE =
+  /\b(?:chmod|chown|setfacl|usermod|passwd|gh\s+auth|ssh-keygen|revoke)\b/i;
+
+const CACHE_CLEAR_CMD_RE =
+  /\b(?:redis-cli\s+flush(?:all|db)|npm\s+cache\s+clean|pnpm\s+store\s+prune|cargo\s+clean|systemd-resolve\s+--flush-caches|resolvectl\s+flush-caches)\b/i;
+
 const SEND_TOOL_NAME_RE =
-  /(?:^|[_.:-])(?:send|deliver|dispatch|email|mail|post|submit)(?:$|[_.:-])/i;
+  /(?:^|[_.:-])(?:send|deliver|dispatch|email|mail|post)(?:$|[_.:-])/i;
+
+const FORM_SUBMIT_TOOL_NAME_RE =
+  /(?:^|[_.:-])(?:submit|submit_form|file_ticket|create_issue|close_issue|merge_pr|merge_pull_request|approve_pr|create_pr)(?:$|[_.:-])/i;
+
+const CALENDAR_TOOL_NAME_RE =
+  /(?:^|[_.:-])(?:calendar|caldav|schedule|meeting|appointment|event)(?:$|[_.:-])/i;
+
+const BACKUP_SYNC_TOOL_NAME_RE =
+  /(?:^|[_.:-])(?:backup|archive|upload|download|sync|transfer|profile_backup)(?:$|[_.:-])/i;
+
+const ACCESS_CHANGE_TOOL_NAME_RE =
+  /(?:^|[_.:-])(?:grant|revoke|rotate|lock_screen|permissions|access|token_revoke)(?:$|[_.:-])/i;
+
+const CACHE_CLEAR_TOOL_NAME_RE =
+  /(?:^|[_.:-])(?:clear_cache|flush_cache|wipe_cache|clear_history|clear_clipboard)(?:$|[_.:-])/i;
+
+const PACKAGE_UNINSTALL_TOOL_NAME_RE =
+  /(?:^|[_.:-])(?:uninstall|remove_package|package_uninstall)(?:$|[_.:-])/i;
 
 const DEPLOY_TOOL_NAME_RE = /(?:^|[_.:-])(?:deploy|publish|release)(?:$|[_.:-])/i;
 
@@ -382,9 +418,15 @@ export function classifyReceiptEvidence(
       if (FILE_WRITE_CMD_RE.test(cmd)) kinds.add("file_write");
       if (FILE_DELETE_CMD_RE.test(cmd)) kinds.add("file_delete");
       if (DEPLOY_CMD_RE.test(cmd)) kinds.add("deploy");
+      if (PUBLISH_RELEASE_CMD_RE.test(cmd)) kinds.add("publish_release");
       if (GIT_COMMIT_CMD_RE.test(cmd)) kinds.add("git_commit");
       if (GIT_PUSH_CMD_RE.test(cmd)) kinds.add("git_push");
       if (PACKAGE_INSTALL_CMD_RE.test(cmd)) kinds.add("package_install");
+      if (PACKAGE_UNINSTALL_CMD_RE.test(cmd)) kinds.add("package_uninstall");
+      if (FORM_SUBMIT_CMD_RE.test(cmd)) kinds.add("form_submit");
+      if (BACKUP_SYNC_CMD_RE.test(cmd)) kinds.add("backup_sync");
+      if (ACCESS_CHANGE_CMD_RE.test(cmd)) kinds.add("access_change");
+      if (CACHE_CLEAR_CMD_RE.test(cmd)) kinds.add("cache_clear");
       if (/\b(?:send|curl\s+-X\s+POST)\b/i.test(cmd)) {
         kinds.add("message_send");
       }
@@ -413,9 +455,13 @@ export function classifyReceiptEvidence(
   } else if (
     lowerTool === "set_reminder" ||
     lowerTool === "reminders" ||
-    lowerTool === "agenda"
+    lowerTool === "agenda" ||
+    CALENDAR_TOOL_NAME_RE.test(lowerTool)
   ) {
     kinds.add("reminder_create");
+    if (lowerTool === "agenda" || CALENDAR_TOOL_NAME_RE.test(lowerTool)) {
+      kinds.add("calendar_write");
+    }
   } else if (lowerTool === "remember" || lowerTool === "deck_log") {
     kinds.add("note_save");
   } else if (lowerTool === "forget") {
@@ -429,6 +475,7 @@ export function classifyReceiptEvidence(
     kinds.add("other");
   } else if (DEPLOY_TOOL_NAME_RE.test(lowerTool)) {
     kinds.add("deploy");
+    kinds.add("publish_release");
     kinds.add("command");
   } else if (GIT_COMMIT_TOOL_NAME_RE.test(lowerTool)) {
     kinds.add("git_commit");
@@ -436,6 +483,16 @@ export function classifyReceiptEvidence(
     kinds.add("git_push");
   } else if (PACKAGE_INSTALL_TOOL_NAME_RE.test(lowerTool)) {
     kinds.add("package_install");
+  } else if (PACKAGE_UNINSTALL_TOOL_NAME_RE.test(lowerTool)) {
+    kinds.add("package_uninstall");
+  } else if (FORM_SUBMIT_TOOL_NAME_RE.test(lowerTool)) {
+    kinds.add("form_submit");
+  } else if (BACKUP_SYNC_TOOL_NAME_RE.test(lowerTool)) {
+    kinds.add("backup_sync");
+  } else if (ACCESS_CHANGE_TOOL_NAME_RE.test(lowerTool)) {
+    kinds.add("access_change");
+  } else if (CACHE_CLEAR_TOOL_NAME_RE.test(lowerTool)) {
+    kinds.add("cache_clear");
   } else if (lowerTool === "phone" || SEND_TOOL_NAME_RE.test(lowerTool)) {
     isSendTool = true;
     kinds.add("message_send");
