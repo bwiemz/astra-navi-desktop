@@ -66,7 +66,7 @@ const NEGATED_OR_QUESTION_CLAUSE_RE =
 
 const SUPPLEMENTAL_COMPLETION_VERB_RE = new RegExp(
   [
-    String.raw`\b(?:i(?:'ve|'m|\s+have)?|astra(?:\s+navi)?(?:\s+has)?|ai-?chan(?:\s+has)?|she(?:'s|\s+has)?|we(?:'ve|\s+have)?|worker(?:\s+has)?|mission(?:\s+has)?)\s+(?:(?:just|already|now|successfully|officially|gone\s+ahead\s+and)\s+)*(?:sent|emailed|messaged|texted|deployed|published|posted|deleted|removed|wiped|merged|submitted|executed|ran|saved|wrote|written|updated|created|modified|pushed|committed|restarted|reloaded|started|stopped|killed|installed|uninstalled|transferred|archived|booked|scheduled|cleared|uploaded|downloaded|synced|backed\s+up|notified|pinged|filed|closed|granted|revoked|fixed|patched|finished\s+running)\b`,
+    String.raw`\b(?:i(?:'ve|'m|\s+have)?|astra(?:\s+navi)?(?:\s+has)?|ai-?chan(?:\s+has)?|she(?:'s|\s+has)?|we(?:'ve|\s+have)?|worker(?:\s+has)?|mission(?:\s+has)?)\s+(?:(?:just|already|now|successfully|officially|gone\s+ahead\s+and)\s+)*(?:sent|emailed|messaged|texted|deployed|published|posted|deleted|removed|wiped|merged|submitted|executed|ran|saved|wrote|written|updated|created|modified|pushed|committed|restarted|reloaded|started|stopped(?!\s+(?:talking|speaking|reading|narrating|listening)\b)|killed|installed|uninstalled|transferred|archived|booked|scheduled|cleared|uploaded|downloaded|synced|backed\s+up|notified|pinged|filed|closed|granted|revoked|fixed|patched|finished\s+running)\b`,
     String.raw`\b(?:it(?:'s|\s+is|\s+was|\s+has\s+been)|(?:the|your|that|this)\s+[a-z0-9_.-]+(?:\s+[a-z0-9_.-]+){0,2}\s+(?:is|was|has\s+been|are|were)(?:\s+now|\s+already|\s+successfully)?)\s+(?:sent|emailed|messaged|deployed|published|posted|deleted|removed|wiped|merged|submitted|executed|saved|written|updated|created|modified|pushed|committed|restarted|reloaded|stopped|killed|installed|transferred|archived|booked|scheduled|cleared|uploaded|synced|backed\s+up|closed|revoked|fixed|patched)\b`,
     String.raw`(?:^|[.!?;\n]\s*)(?:(?:done|all\s+set|all\s+done|finished|completed)\s*[-—:,]\s*)?(?:(?:just|already|now|successfully)\s+)*(?:all\s+sent|sent\s+the|emailed\s+|deleted\s+the|removed\s+the|deployed\s+|merged\s+the|saved\s+the|updated\s+the|restarted\s+|pushed\s+the|committed\s+the|installed\s+|transferred\s+|scheduled\s+|backed\s+up|wiped\s+the|all\s+\d*\s*tests?\s+passed|build\s+succeeded)\b`,
   ].join("|"),
@@ -162,7 +162,7 @@ const OPERATION_VERB_TO_RECEIPT_KINDS: readonly {
   },
   {
     label: "service restart/control",
-    re: /\b(?:restarted|reloaded|started|stopped|killed)\b/i,
+    re: /\b(?:restarted|reloaded|started|stopped(?!\s+(?:talking|speaking|reading|narrating|listening)\b)|killed)\b/i,
     allowedKinds: ["service_restart", "service_reload", "service_start", "service_stop"],
   },
   {

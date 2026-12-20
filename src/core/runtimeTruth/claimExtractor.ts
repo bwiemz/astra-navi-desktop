@@ -880,7 +880,7 @@ function extractDirectClauseCompletionClaims(
     addSpecificOpClaim(
       "access_change",
       new RegExp(
-        `${actorLead}(?:(?:granted|revoked|rotated)\\s+[^.!?;\\n]{0,40}\\b(?:access|permission|permissions|token|key|api\\s+key|secret|role|credential|credentials)\\b|locked\\s+(?:the|your)\\s+screen\\b)|\\b(?:the|your|that)\\s+(?:access|permission|token|key|api\\s+key|secret|screen)\\s+(?:is|was|has\\s+been)\\s+(?:granted|revoked|rotated|locked)\\b`,
+        `${actorLead}(?:(?:granted|revoked|rotated)\\s+[^.!?;\\n]{0,40}\\b(?:access|permission|permissions|token|key|api\\s+key|secret|role|credential|credentials)\\b|locked\\s+(?:the|your)\\s+screen\\b)|(?<!\\b(?:while|when|if|because|since)\\s+)\\b(?:the|your|that)\\s+(?:access|permission|token|key|api\\s+key|secret|screen)\\s+(?:is\\s+now|was|has\\s+been)\\s+(?:granted|revoked|rotated|locked)\\b`,
         "i",
       ),
       ["access_change"],
