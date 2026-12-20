@@ -10,6 +10,11 @@ import type {
   DurableMissionState,
 } from "../shared/v83DurableHtnIpc.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
+import type { VerifiedToolReceipt } from "./runtimeTruth.ts";
+import {
+  buildMissionVerifiedToolReceipt,
+  verifySurfaceActionClaimsSync,
+} from "./unifiedActionVerification.ts";
 import {
   ALL_LEAF_WORKER_CAPABILITIES,
   assertPathWithinMissionEnvelope,
@@ -140,6 +145,8 @@ export interface LeafWorkerOutcome {
   readonly tokensUsed?: number;
   readonly lanCallsUsed?: number;
   readonly writtenPaths?: readonly string[];
+  /** Real SHA-256-sealed execution receipts verified via `unifiedActionVerification.ts`. */
+  readonly verifiedReceipts?: readonly VerifiedToolReceipt[];
 }
 
 export type LeafWorkerExecutor = (ctx: LeafWorkerContext) => Promise<LeafWorkerOutcome> | LeafWorkerOutcome;
@@ -674,6 +681,35 @@ export class DurableHtnEngine {
       const check = checkPathWithinMissionEnvelope(envelope, wp);
       if (!check.allowed) {
         return this.suspendForEnvelopeViolation(missionId, nextNode.node_id, check.reason ?? `Worker reported out-of-envelope write "${wp}".`);
+      }
+    }
+
+    // Unified Action Verification (`surface: "mission"`): verify leaf completion claims against
+    // real execution receipts whenever receipts are supplied or leaf execution failed.
+    if (outcome.verifiedReceipts !== undefined || !outcome.ok) {
+      const leafReceipts =
+        outcome.verifiedReceipts && outcome.verifiedReceipts.length > 0
+          ? outcome.verifiedReceipts
+          : !outcome.ok
+            ? [
+                buildMissionVerifiedToolReceipt({
+                  tool: nextNode.capability,
+                  input: JSON.stringify({ missionId, nodeId: nextNode.node_id }),
+                  result: outcome.errorMessage ?? outcome.summary,
+                  outcome: "failed",
+                }),
+              ]
+            : [];
+      const verification = verifySurfaceActionClaimsSync({
+        surface: "mission",
+        text: outcome.summary,
+        receipts: leafReceipts,
+      });
+      if (!verification.verified && verification.text) {
+        outcome = {
+          ...outcome,
+          summary: verification.text,
+        };
       }
     }
 

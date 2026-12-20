@@ -3,6 +3,7 @@ import { isAbsolute, relative, resolve } from "node:path";
 import { z } from "zod";
 import { resolveBuildFixBwrapBinary } from "../../core/buildFixCowSandbox.ts";
 import type { ConfigStore } from "../../core/config.ts";
+import { executeConfinedWorkspaceResearch } from "../../core/durableHtnWorkers.ts";
 import type { ExclusionPolicy } from "../../core/exclusionPolicy.ts";
 import { isNetworkPath } from "../../core/pathIdentity.ts";
 import { isPrivatePath, isSensitivePath } from "../../core/riskRules.ts";
@@ -385,12 +386,21 @@ export function createSubWorkerCowHandlers(deps: SubWorkerCowHandlerDeps): SubWo
           allowedCompartments: [SUBWORKER_RESEARCH_COMPARTMENT],
         },
         outputSchema: DEFAULT_RESEARCH_SCHEMA,
-        execute: () => ({
-          query: query.slice(0, 200),
-          status: "ok" as const,
-          findingCount: 1,
-          highlights: [`Confined web_research lookup verified for "${query.slice(0, 80)}".`],
-        }),
+        execute: async (wCtx) => {
+          const inspected = await executeConfinedWorkspaceResearch({
+            workspaceRoot,
+            targetDir: targetRepo,
+            query,
+            exclusionPolicy: deps.getExclusionPolicy?.(),
+            signal: wCtx.signal,
+          });
+          return {
+            query: inspected.query.slice(0, 200),
+            status: "ok" as const,
+            findingCount: inspected.matches.length,
+            highlights: [...inspected.highlights].slice(0, 5),
+          };
+        },
       });
       return {
         ok: res.ok,
@@ -462,8 +472,14 @@ export function createSubWorkerCowHandlers(deps: SubWorkerCowHandlerDeps): SubWo
           allowScopedClicks: false,
         },
         execute: async (ctx) => {
-          if (request.probePath) {
-            const probe = await ctx.loopbackProbe(request.probePath, "GET");
+          const effectiveProbePath =
+            request.probePath ??
+            (!stagingOrigin.endsWith(":0") ? "/" : undefined);
+          if (effectiveProbePath) {
+            const probe = await ctx.loopbackProbe(effectiveProbePath, "GET");
+            if (probe.status < 200 || probe.status >= 400) {
+              throw new Error(`Staging UI probe ${effectiveProbePath} returned HTTP ${probe.status}.`);
+            }
             return { probed: true, status: probe.status, bytes: probe.byteLength };
           }
           return { verifiedOrigin: ctx.stagingOrigin, pinnedPid: ctx.pinnedWindowPid ?? null };

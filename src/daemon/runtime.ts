@@ -120,6 +120,10 @@ import type {
   StepVerdict,
 } from "../core/missionPlan.ts";
 import type { MissionControl } from "../core/missions.ts";
+import {
+  persistPrivacyChoicesPatch,
+  readPersistedPrivacyChoices,
+} from "../core/privacyLifecycle.ts";
 import { consentRequiredMessage, createModelCallGate, OffMachineRefusedError, type ModelCallGate } from "../core/modelCallGate.ts";
 import type { ModelRouter, TaskRoutingContext } from "../core/modelRouter.ts";
 import type { ManagedLlamaServerBackend } from "../core/llamaServerBackend.ts";
@@ -802,14 +806,15 @@ export class AstraDaemon {
     this.screenLocked = next;
     this.ambientContinuity.setLocked(next);
     void this.v5Handlers.reachyMini.onPrivacyStateChange({ screenLocked: next }).catch(() => undefined);
+    void this.v5Handlers.visionVpi.onLockChanged(next).catch(() => undefined);
     if (next) {
+      this.offMachineConsentedTargets.clear();
       this.theseTwo.onLock(); // both marks and a pending copy go (sleep reaches here as a lock)
       this.v5Handlers.memoryV7.releaseLockedCaches();
       this.v5Handlers.proactivityV7.releaseLockedCaches();
       this.v5Handlers.spatialMemory.releaseLockedCaches();
       this.v5Handlers.subWorkerCow.abortAll("vault-locked");
       this.v5Handlers.visionVpi.releaseLockedCaches();
-      void this.v5Handlers.visionVpi.pause("vault-locked").catch(() => undefined);
       this.v5Handlers.realtimeReflex.releaseLockedCaches();
       this.v5Handlers.hardwareAuthConcierge.releaseLockedCaches();
       this.v5Handlers.spatialMemory.releaseLockedCaches();
@@ -822,22 +827,49 @@ export class AstraDaemon {
       void killActiveWorkflows("screen-lock").catch(() => undefined);
       this.vaultRagIndex = null;
       this.vaultRagRootsKey = "";
+    } else if (readPersistedPrivacyChoices(this.config).sessionLocalOnlyLocked) {
+      this.engine?.markSessionLocalOnly({ cloudOnly: false });
     }
   }
   killSyncHandsOff(off: boolean): void {
     this.ambientContinuity.setHandsOff(off);
     void this.v5Handlers.reachyMini.onPrivacyStateChange({ handsOff: off }).catch(() => undefined);
+    void this.v5Handlers.visionVpi.onHandsOffChanged(off).catch(() => undefined);
     if (off) {
+      this.offMachineConsentedTargets.clear();
       this.emitClearedGaze(true, false);
       this.missions?.abortAllSubWorkers("hands-off");
       this.v5Handlers.subWorkerCow.abortAll("hands-off");
-      void this.v5Handlers.visionVpi.pause("hands-off").catch(() => undefined);
       this.buildWatch.onHandsOff(true);
       this.vaultRagIndex = null;
       this.vaultRagRootsKey = "";
     } else {
       this.buildWatch.onHandsOff(false);
+      if (readPersistedPrivacyChoices(this.config).sessionLocalOnlyLocked) {
+        this.engine?.markSessionLocalOnly({ cloudOnly: false });
+      }
     }
+  }
+  async setSessionLocalOnlyLocked(locked: boolean): Promise<void> {
+    const next = Boolean(locked);
+    await persistPrivacyChoicesPatch(this.config, {
+      sessionLocalOnlyLocked: next,
+    });
+    if (next) {
+      this.offMachineConsentedTargets.clear();
+      this.engine?.markSessionLocalOnly({ cloudOnly: false });
+    } else {
+      this.engine?.clearSessionLocalOnly();
+    }
+  }
+  isSessionLocalOnlyLocked(): boolean {
+    return (
+      readPersistedPrivacyChoices(this.config).sessionLocalOnlyLocked === true ||
+      this.engine?.isSessionLocalOnly() === true
+    );
+  }
+  getBuildWatchHandlers(): BuildWatchHandlers {
+    return this.buildWatch;
   }
   getCalmProactivityFabric(): CalmProactivityFabricHandle | null {
     return this.calmFabric;
@@ -2179,6 +2211,10 @@ export class AstraDaemon {
         `Her settings (${CONFIG_SEALED_FILE}) could not be opened, though her data is unlocked. Nothing was changed. Restore a profile backup, or move ${CONFIG_SEALED_FILE} out of the data folder to start on the built-in settings.`,
       );
     }
+    // Hydrate persisted explicit user privacy choices now that sealed config.enc is loaded.
+    this.v5Handlers.visionVpi.hydratePrivacyChoices();
+    this.v5Handlers.reachyMini.hydratePrivacyChoices();
+    this.buildWatch.hydratePrivacyChoices();
     // (A readable copy of the settings that an older version's restore left under
     // pre-restore-backups is sealed further down with everything else there:
     // `sealPreRestoreBackups`.)
@@ -2194,7 +2230,12 @@ export class AstraDaemon {
     this.config.onChange = () => {
       if (this.config.value.handsOff) {
         void this.pauseActiveQueueJobs("hands-off enabled");
-        void this.v5Handlers.visionVpi.pause("hands-off").catch(() => undefined);
+        void this.v5Handlers.visionVpi.onHandsOffChanged(true).catch(() => undefined);
+      } else {
+        void this.v5Handlers.visionVpi.onHandsOffChanged(false).catch(() => undefined);
+      }
+      if (readPersistedPrivacyChoices(this.config).sessionLocalOnlyLocked) {
+        this.engine?.markSessionLocalOnly({ cloudOnly: false });
       }
       this.syncDreamingTimer();
       const emb = this.getStageEmbodimentConfig();
@@ -2422,6 +2463,9 @@ export class AstraDaemon {
     this.lessons = hwBoot.lessons;
     this.communityKeyStore = hwBoot.communityKeyStore;
     this.engine = hwBoot.engine;
+    if (readPersistedPrivacyChoices(this.config).sessionLocalOnlyLocked) {
+      this.engine.markSessionLocalOnly({ cloudOnly: false });
+    }
     this.customBrainManager = hwBoot.customBrainManager;
 
     this.registerProvidersFromConfig(this.config.value);
@@ -2536,6 +2580,9 @@ export class AstraDaemon {
     this.reach = companionReach.reach;
     await this.ambientContinuity.reconcilePersistedBuildTasks();
     await this.buildWatch.start();
+    if (this.buildWatch.isOwnerPaused()) {
+      this.calmFabric?.buildWatcher.pause();
+    }
     await this.watchSupervisor.start();
 
     this.searchBudget = new SearchBudget(

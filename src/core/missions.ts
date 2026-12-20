@@ -32,6 +32,7 @@ import type {
   WorktreeMergeResult,
 } from "./missionWorktree.ts";
 import type { ResourceGovernor, VramBudgetTierId } from "./resourceGovernor.ts";
+import type { VerifiedToolReceipt } from "./runtimeTruth.ts";
 import { isReadOnlyCommand, runCommand, type CommandResult } from "./shell.ts";
 import { analyzeCommandSnapshotTargets } from "./shellSnapshotTargets.ts";
 import type { ObservedStep, ObservedTrajectory } from "./skillCompiler.ts";
@@ -40,6 +41,10 @@ import type {
   PostMissionSkillDistiller,
 } from "./skillEvolution.ts";
 import type { SnapshotUndoManager } from "./snapshotUndo.ts";
+import {
+  buildMissionVerifiedToolReceipt,
+  verifySurfaceActionClaimsSync,
+} from "./unifiedActionVerification.ts";
 
 export interface MissionWorktreeSummary {
   worktreePath: string;
@@ -73,6 +78,16 @@ export interface Mission {
   deduplicated?: boolean;
   /** Optional refusal code when blocked by the execution-time Multi-PC lease guard. */
   leaseBlockCode?: string;
+  /** Real SHA-256-sealed execution receipts captured for unified mission action verification. */
+  verifiedReceipts?: VerifiedToolReceipt[];
+  /** Unified action-verification summary (never emits unreceipted completion claims). */
+  verifiedSummary?: string;
+  /** Unified action-verification verdict across Chat, Voice, and Autonomous Missions. */
+  actionVerification?: {
+    verified: boolean;
+    guarded: boolean;
+    reason: string | null;
+  };
 }
 
 export interface MissionSafetyState {
@@ -585,11 +600,40 @@ export class MissionControl {
     const finish = (
       state: Mission["state"],
       output: string,
-      opts?: { suppressOnFinished?: boolean },
+      opts?: { suppressOnFinished?: boolean; executedCommand?: boolean },
     ): Mission => {
       mission.state = stopper.signal.aborted ? "stopped" : state;
       mission.finishedAt = new Date().toISOString();
       mission.output = output.slice(-1500);
+      const receipts: VerifiedToolReceipt[] = [];
+      if (opts?.executedCommand) {
+        receipts.push(
+          buildMissionVerifiedToolReceipt({
+            tool: "run_command",
+            input: JSON.stringify({ command, cwd: execCwd }),
+            result: mission.output,
+            outcome:
+              mission.state === "succeeded"
+                ? "done"
+                : mission.state === "stopped"
+                  ? "refused"
+                  : "failed",
+            timestamp: mission.finishedAt,
+          }),
+        );
+      }
+      const verification = verifySurfaceActionClaimsSync({
+        surface: "mission",
+        text: mission.output,
+        receipts,
+      });
+      mission.verifiedReceipts = receipts;
+      mission.verifiedSummary = verification.text;
+      mission.actionVerification = {
+        verified: verification.verified,
+        guarded: verification.guarded,
+        reason: verification.reason,
+      };
       this.stoppers.delete(mission.id);
       this.trim();
       const snapshot = this.cloneMission(mission);
@@ -836,7 +880,7 @@ export class MissionControl {
         })
         .catch(() => undefined);
     }
-    return finish(ok ? "succeeded" : "failed", result?.output ?? "");
+    return finish(ok ? "succeeded" : "failed", result?.output ?? "", { executedCommand: true });
   }
 
   /** Inspects the diffstat and unified diff of a mission's isolated worktree. */

@@ -1,7 +1,6 @@
-import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
+import { randomUUID, timingSafeEqual } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import {
-  enforceOutcomeSpeechHonesty,
   OutcomeLedger,
   type ToolOutcomeRecord,
 } from "./characterState.ts";
@@ -24,6 +23,10 @@ import {
   type ReflexiveAbortReceipt,
 } from "./sentinelPlane.ts";
 import type { TracedCall } from "./trace.ts";
+import {
+  verifySurfaceActionClaimsSync,
+  verifyVerifiedToolReceiptSha256,
+} from "./unifiedActionVerification.ts";
 
 /**
  * Phase v5.2 Track 1 — `ReceiptBoundUtteranceBus` (`src/core/receiptUtteranceBus.ts`).
@@ -277,36 +280,6 @@ export function computeLatencyPercentile(samples: readonly number[], percentile:
   return Number(val.toFixed(3));
 }
 
-const NEGATED_OR_QUESTION_CLAUSE_RE =
-  /\b(?:haven['’]t|hasn['’]t|didn['’]t|did\s+not|have\s+not|has\s+not|not\s+yet|never|cannot\s+confirm|can['’]t\s+confirm|no\s+tool|without|before|want\s+me\s+to|should\s+i|shall\s+i|would\s+you\s+like\s+me\s+to|can\s+i|ready\s+to|checking|looking\s+into|verifying)\b|\?\s*$/i;
-
-const EXTENDED_COMPLETION_VERB_RE = new RegExp(
-  [
-    // Explicit 1st/3rd person completion verbs (broad coverage beyond basic verbs)
-    String.raw`\b(?:i(?:'ve|'m|\s+have)?|astra(?:\s+navi)?(?:\s+has)?|ai-?chan(?:\s+has)?|she(?:'s|\s+has)?|we(?:'ve|\s+have)?)\s+(?:(?:just|already|now|successfully|officially|gone\s+ahead\s+and)\s+)*(?:sent|emailed|messaged|texted|deployed|published|posted|deleted|removed|wiped|merged|submitted|executed|ran|saved|wrote|written|updated|created|modified|pushed|committed|restarted|reloaded|started|stopped|killed|installed|uninstalled|transferred|archived|booked|scheduled|cleared|uploaded|downloaded|synced|backed\s+up|notified|pinged|filed|closed|granted|revoked|fixed|patched|finished\s+running)\b`,
-    // Passive / object-subject completion assertions
-    String.raw`\b(?:it(?:'s|\s+is|\s+was|\s+has\s+been)|(?:the|your|that|this)\s+[a-z0-9_.-]+(?:\s+[a-z0-9_.-]+){0,2}\s+(?:is|was|has\s+been|are|were)(?:\s+now|\s+already|\s+successfully)?)\s+(?:sent|emailed|messaged|deployed|published|posted|deleted|removed|wiped|merged|submitted|executed|saved|written|updated|created|modified|pushed|committed|restarted|reloaded|stopped|killed|installed|transferred|archived|booked|scheduled|cleared|uploaded|synced|backed\s+up|closed|revoked|fixed|patched)\b`,
-    // Subject-agnostic / bare completion lead-ins
-    String.raw`(?:^|[.!?;\n]\s*)(?:(?:done|all\s+set|all\s+done|finished|completed)\s*[-—:,]\s*)?(?:(?:just|already|now|successfully)\s+)*(?:all\s+sent|sent\s+the|emailed\s+|deleted\s+the|removed\s+the|deployed\s+|merged\s+the|saved\s+the|updated\s+the|restarted\s+|pushed\s+the|committed\s+the|installed\s+|transferred\s+|scheduled\s+|backed\s+up|wiped\s+the|all\s+\d*\s*tests?\s+passed|build\s+succeeded)\b`,
-  ].join("|"),
-  "i",
-);
-
-const INLINE_RECEIPT_TOKEN_RE = /\b(?:rcpt_[a-z0-9_-]{3,48}|sha256:[0-9a-f]{8,64})\b/gi;
-
-function hasSupplementalAffirmativeCompletionClaim(text: string): boolean {
-  const clean = text.trim();
-  if (!clean) return false;
-  const clauses = clean.split(/(?<=[.!?\n;])\s+|\s+—\s+/);
-  for (const clause of clauses) {
-    const c = clause.trim();
-    if (!c) continue;
-    if (NEGATED_OR_QUESTION_CLAUSE_RE.test(c)) continue;
-    if (EXTENDED_COMPLETION_VERB_RE.test(c)) return true;
-  }
-  return false;
-}
-
 function constantTimeSha256Equals(a: string, b: string): boolean {
   if (!/^[0-9a-f]{64}$/i.test(a) || !/^[0-9a-f]{64}$/i.test(b)) return false;
   const bufA = Buffer.from(a.toLowerCase(), "hex");
@@ -317,15 +290,10 @@ function constantTimeSha256Equals(a: string, b: string): boolean {
 function verifyReceiptIntegrity(receipt: ToolExecutionReceipt): boolean {
   if (!receipt || receipt.outcome !== "verified") return false;
   const v = receipt.verifiedToolReceipt;
-  if (!v || v.postConditionStatus !== "verified" || v.callOutcome !== "done" || v.dryRun === true) {
+  if (!verifyVerifiedToolReceiptSha256(v)) {
     return false;
   }
-  const { receiptHashSha256: recordedHash, ...base } = v;
-  const expectedHash = createHash("sha256").update(JSON.stringify(base)).digest("hex");
-  return (
-    constantTimeSha256Equals(recordedHash, expectedHash) &&
-    constantTimeSha256Equals(receipt.receiptHashSha256, expectedHash)
-  );
+  return constantTimeSha256Equals(receipt.receiptHashSha256, v.receiptHashSha256);
 }
 
 function pcmChunkHasAudibleSignal(chunk: Uint8Array | Int16Array | Float32Array): boolean {
@@ -819,9 +787,9 @@ export class ReceiptBoundUtteranceBus {
       };
     }
 
-    // Gather verified receipts with cryptographic integrity check.
-    // Pass ONLY integrity-verified receipts (plus explicitly non-verified failed/dry_run/unverified receipts)
-    // to CpuSpanVerifier; any receipt claiming verified without a valid SHA-256 hash is stripped/failed!
+    // Delegate receipt integrity, claimed/inline receipt validation, clause-level runtimeTruth
+    // (`CpuSpanVerifier`), OutcomeLedger honesty, and zero-receipt completion gating through the
+    // single shared Unified Action Verification engine (`surface: "voice"`).
     const verifiedReceipts = st.receipts.filter(verifyReceiptIntegrity);
     const verifiedToolReceipts: VerifiedToolReceipt[] = st.receipts.map((r) => {
       if (verifyReceiptIntegrity(r)) return r.verifiedToolReceipt;
@@ -834,75 +802,40 @@ export class ReceiptBoundUtteranceBus {
       }
       return r.verifiedToolReceipt;
     });
-    const matchedReceiptIds = new Set<string>();
-    let unreceiptedReason: string | null = null;
-
-    // 1. Validate any explicit `claimedReceiptIds` fail-closed.
-    if (input.claimedReceiptIds && input.claimedReceiptIds.length > 0) {
-      for (const rawId of input.claimedReceiptIds) {
-        const cleanId = rawId.trim();
-        const found = st.receiptById.get(cleanId) ?? st.receiptByHash.get(cleanId);
-        if (!found || !verifyReceiptIntegrity(found)) {
-          unreceiptedReason = `Unverified or unknown claimed receipt ID "${cleanId}".`;
-          break;
-        }
-        matchedReceiptIds.add(found.receiptId);
-      }
+    const extraAllowedTokens = new Map<string, VerifiedToolReceipt>();
+    for (const [tok, rec] of st.receiptById.entries()) {
+      if (verifyReceiptIntegrity(rec)) extraAllowedTokens.set(tok, rec.verifiedToolReceipt);
+    }
+    for (const [tok, rec] of st.receiptByHash.entries()) {
+      if (verifyReceiptIntegrity(rec)) extraAllowedTokens.set(tok, rec.verifiedToolReceipt);
     }
 
-    // 2. Validate any inline receipt references mentioned inside spoken text (`rcpt_...`, `sha256:...`).
-    if (!unreceiptedReason && originalText.length > 0) {
-      INLINE_RECEIPT_TOKEN_RE.lastIndex = 0;
-      let m: RegExpExecArray | null;
-      while ((m = INLINE_RECEIPT_TOKEN_RE.exec(originalText)) !== null) {
-        const tok = m[0];
-        const found = st.receiptById.get(tok) ?? st.receiptByHash.get(tok);
-        if (!found || !verifyReceiptIntegrity(found)) {
-          unreceiptedReason = `Spoken chunk cited fabricated or unverified receipt "${tok}".`;
-          break;
-        }
-        matchedReceiptIds.add(found.receiptId);
+    const unified = verifySurfaceActionClaimsSync({
+      surface: "voice",
+      text: originalText,
+      receipts: verifiedToolReceipts,
+      outcomeLedger: st.ledger,
+      ...(input.claimedReceiptIds ? { claimedReceiptIds: input.claimedReceiptIds } : {}),
+      extraAllowedReceiptTokens: extraAllowedTokens,
+      isBackchannel: input.isBackchannel === true,
+      unreceiptedPolicy: this.unreceiptedPolicy,
+      verifier: this.verifier,
+    });
+
+    const matchedReceiptIds = new Set<string>(unified.matchedReceiptIds);
+    for (const r of verifiedReceipts) {
+      if (unified.matchedReceiptIds.includes(r.verifiedToolReceipt.receiptId)) {
+        matchedReceiptIds.add(r.receiptId);
       }
     }
-
-    // 3. Clause-level runtimeTruth `CpuSpanVerifier` check against turn `VerifiedToolReceipt[]`.
+    const unreceiptedReason = unified.reason;
     let candidateText = originalText;
     let guarded = false;
     let unreceiptedClaimsBlocked = 0;
 
-    if (!unreceiptedReason && candidateText.length > 0) {
-      const spanCheck = this.verifier.verifySync(candidateText, verifiedToolReceipts);
-      if (!spanCheck.verified) {
-        unreceiptedReason =
-          spanCheck.cautionNotice ??
-          spanCheck.ungroundedSpans[0]?.reason ??
-          "Unreceipted completion claim blocked by CpuSpanVerifier.";
-      }
-    }
-
-    // 4. OutcomeLedger honesty check (draft-only / refused / failed / empty ledger).
-    if (!unreceiptedReason && candidateText.length > 0) {
-      const outcomeCheck = enforceOutcomeSpeechHonesty(candidateText, st.ledger);
-      if (outcomeCheck.guarded) {
-        unreceiptedReason =
-          outcomeCheck.cautionNotice ?? "Unreceipted completion claim blocked by OutcomeLedger.";
-      }
-    }
-
-    // 5. Supplemental affirmative completion check when zero verified receipts exist (or backchannel).
-    if (!unreceiptedReason && candidateText.length > 0) {
-      const hasClaim = hasSupplementalAffirmativeCompletionClaim(candidateText);
-      if (hasClaim && (input.isBackchannel === true || verifiedReceipts.length === 0)) {
-        unreceiptedReason =
-          input.isBackchannel === true
-            ? "System-1 backchannel attempted a premature action-completion assertion."
-            : "Spoken completion assertion lacked any verified ToolExecutionReceipt for this turn.";
-      }
-    }
-
     if (unreceiptedReason) {
       guarded = true;
-      unreceiptedClaimsBlocked = 1;
+      unreceiptedClaimsBlocked = unified.unmatchedClaimsCount;
       this.totalUnreceiptedBlocked += 1;
       if (this.unreceiptedPolicy === "block") {
         candidateText = "";
@@ -910,7 +843,8 @@ export class ReceiptBoundUtteranceBus {
         candidateText =
           input.isBackchannel === true
             ? "On it — let me check and verify that first."
-            : "I can't confirm that action is complete yet — there is no matching verified execution receipt for this turn.";
+            : unified.text ||
+              "I can't confirm that action is complete yet — there is no matching verified execution receipt for this turn.";
       }
     } else if (verifiedReceipts.length > 0) {
       for (const r of verifiedReceipts) {

@@ -1,4 +1,8 @@
 import { loadSharp } from "./lazySharp.ts";
+import {
+  classifyTransientSuspensionReason,
+  type TransientPrivacySuspension,
+} from "./privacyLifecycle.ts";
 import { withoutSecrets } from "./secrets.ts";
 import {
   AMBIENT_KEYFRAME_EDGE_PX,
@@ -348,6 +352,9 @@ export class DeltaVisionEngine {
   private watchingArmed = false;
   private paused = false;
   private pauseReason: string | null = null;
+  private ownerPaused = false;
+  private ownerPauseReason: string | null = null;
+  private readonly systemSuspensions = new Set<TransientPrivacySuspension>();
   private gameModeActive = false;
   private activeGameName: string | null = null;
 
@@ -410,9 +417,41 @@ export class DeltaVisionEngine {
   /** Effective live continuous vision state (`idle` | `watching` | `paused` | `game_mode_frozen_0fps`). */
   getState(): DeltaVisionState {
     if (this.isGameModeEngaged()) return "game_mode_frozen_0fps";
-    if (this.paused) return "paused";
-    if (this.watchingArmed) return "watching";
+    if (this.ownerPaused || this.paused || this.systemSuspensions.size > 0) return "paused";
+    if (this.watchingArmed) {
+      if (this.opts.isLocked?.() === true || this.opts.isHandsOff?.() === true) return "paused";
+      return "watching";
+    }
     return "idle";
+  }
+
+  isOwnerPaused(): boolean {
+    return this.ownerPaused;
+  }
+
+  getOwnerPauseReason(): string | null {
+    return this.ownerPauseReason;
+  }
+
+  /** Hydrates an explicit persisted user privacy choice on daemon startup without starting capture. */
+  hydratePrivacyChoice(choice: {
+    readonly state: "stopped" | "owner_paused" | "watching";
+    readonly pauseReason?: string | null;
+  }): void {
+    if (choice.state === "owner_paused") {
+      const reason = withoutSecrets(choice.pauseReason ?? "owner_paused").trim().slice(0, 120) || "owner_paused";
+      this.watchingArmed = false;
+      this.ownerPaused = true;
+      this.ownerPauseReason = reason;
+      this.paused = true;
+      this.pauseReason = reason;
+    } else if (choice.state === "stopped") {
+      this.watchingArmed = false;
+      this.ownerPaused = false;
+      this.ownerPauseReason = null;
+      this.paused = this.systemSuspensions.size > 0;
+      this.pauseReason = this.paused ? this.pauseReason : null;
+    }
   }
 
   private isGameModeEngaged(): boolean {
@@ -428,7 +467,9 @@ export class DeltaVisionEngine {
   isAcceptingAmbientObservations(): boolean {
     return (
       this.watchingArmed &&
+      !this.ownerPaused &&
       !this.paused &&
+      this.systemSuspensions.size === 0 &&
       !this.isGameModeEngaged() &&
       this.opts.isLocked?.() !== true &&
       this.opts.isHandsOff?.() !== true
@@ -505,42 +546,80 @@ export class DeltaVisionEngine {
 
   /** Arms continuous Stage-0 -> Stage-1 delta-vision (freezes cleanly if Game Mode is active). */
   startWatching(): DeltaVisionState {
-    if (!this.watchingArmed || this.paused) {
+    if (!this.watchingArmed || this.paused || this.ownerPaused) {
       this.bumpLifecycleEpoch("start_watching");
       this.clearTransientFrameBuffers();
     }
     this.watchingArmed = true;
-    this.paused = false;
-    this.pauseReason = null;
+    this.ownerPaused = false;
+    this.ownerPauseReason = null;
+    this.paused = this.systemSuspensions.size > 0;
+    if (!this.paused) this.pauseReason = null;
     return this.getState();
   }
 
   /** Immediately pauses continuous vision, aborts in-flight ambient work, and releases buffered keyframes from RAM. */
   async pauseWatching(reason = "owner_paused"): Promise<DeltaVisionState> {
-    this.paused = true;
-    this.pauseReason = withoutSecrets(reason).slice(0, 120) || "owner_paused";
+    const cleanReason = withoutSecrets(reason).slice(0, 120) || "owner_paused";
+    const transient = classifyTransientSuspensionReason(cleanReason);
+    if (transient) {
+      this.systemSuspensions.add(transient);
+      this.paused = true;
+      if (!this.ownerPaused) {
+        this.pauseReason = cleanReason;
+      }
+    } else {
+      this.ownerPaused = true;
+      this.ownerPauseReason = cleanReason;
+      this.paused = true;
+      this.pauseReason = cleanReason;
+    }
     this.bumpLifecycleEpoch("pause_watching");
     this.clearTransientFrameBuffers();
     this.lastVlmAtMs = 0;
     return this.getState();
   }
 
+  /**
+   * Releases ONLY a single transient system suspension (`vault_lock`, `hands_off`, `game_mode`,
+   * `selftest`) without ever clearing an explicit user `ownerPaused` or `stopped` privacy choice.
+   */
+  releaseSystemSuspension(kind: TransientPrivacySuspension): DeltaVisionState {
+    this.systemSuspensions.delete(kind);
+    if (this.ownerPaused) {
+      this.paused = true;
+      this.pauseReason = this.ownerPauseReason ?? "owner_paused";
+    } else if (this.systemSuspensions.size > 0) {
+      this.paused = true;
+      const first = [...this.systemSuspensions][0];
+      this.pauseReason = first === "vault_lock" ? "vault-locked" : first === "hands_off" ? "hands-off" : first ?? "paused";
+    } else {
+      this.paused = false;
+      this.pauseReason = null;
+    }
+    return this.getState();
+  }
+
   /** Resumes continuous watching (still frozen at 0 fps while Game Mode is active). */
   resumeWatching(): DeltaVisionState {
-    if (!this.watchingArmed || this.paused) {
+    if (!this.watchingArmed || this.paused || this.ownerPaused) {
       this.bumpLifecycleEpoch("resume_watching");
     }
     this.watchingArmed = true;
-    this.paused = false;
-    this.pauseReason = null;
+    this.ownerPaused = false;
+    this.ownerPauseReason = null;
+    this.paused = this.systemSuspensions.size > 0;
+    if (!this.paused) this.pauseReason = null;
     return this.getState();
   }
 
   /** Disarms continuous watching completely, aborts in-flight ambient work, and wipes transient + observation buffers. */
   async stopWatching(): Promise<DeltaVisionState> {
     this.watchingArmed = false;
-    this.paused = false;
-    this.pauseReason = null;
+    this.ownerPaused = false;
+    this.ownerPauseReason = null;
+    this.paused = this.systemSuspensions.size > 0;
+    if (!this.paused) this.pauseReason = null;
     this.bumpLifecycleEpoch("stop_watching");
     this.clearTransientFrameBuffers();
     this.wipeObservationState();

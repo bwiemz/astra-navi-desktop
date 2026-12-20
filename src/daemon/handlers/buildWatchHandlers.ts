@@ -1,6 +1,11 @@
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import type { UniversalBuildWatcher } from "../../core/buildWatcher.ts";
+import type { ConfigStore } from "../../core/config.ts";
+import {
+  persistPrivacyChoicesPatch,
+  readPersistedPrivacyChoices,
+} from "../../core/privacyLifecycle.ts";
 import type { EncryptedStore } from "../../core/encryptedStore.ts";
 import type { Initiative } from "../../core/initiative.ts";
 import type { MissionInboxStore } from "../../core/missionInbox.ts";
@@ -42,6 +47,7 @@ export type DaemonUnrealDiagnoseOptions = Omit<
 
 export interface BuildWatchHandlersDeps {
   dataPath: string;
+  config?: ConfigStore;
   getEncryptedStore: () => EncryptedStore | null;
   isLocked: () => boolean;
   isHandsOff: () => boolean;
@@ -65,6 +71,9 @@ export interface BuildWatchHandlers {
   diagnoseUnrealRedBuild(options?: DaemonUnrealDiagnoseOptions): Promise<UnrealRedBuildDiagnosis>;
   onGameTransition(active: boolean): Promise<ProjectWatchGameSummary | null>;
   onHandsOff(off: boolean): void;
+  setOwnerPaused(paused: boolean): Promise<void>;
+  isOwnerPaused(): boolean;
+  hydratePrivacyChoices(): void;
   stop(): Promise<void>;
   buildRpcHandlers(): Record<string, DaemonRpcHandler>;
 }
@@ -474,12 +483,35 @@ export function createBuildWatchHandlers(deps: BuildWatchHandlersDeps): BuildWat
     return summary;
   };
 
+  let ownerPaused = readPersistedPrivacyChoices(deps.config).buildWatchOwnerPaused === true;
+
+  const hydratePrivacyChoices = (): void => {
+    ownerPaused = readPersistedPrivacyChoices(deps.config).buildWatchOwnerPaused === true;
+    if (ownerPaused) {
+      deps.getCalmBuildWatcher()?.pause();
+    }
+  };
+
+  const setOwnerPaused = async (paused: boolean): Promise<void> => {
+    ownerPaused = Boolean(paused);
+    await persistPrivacyChoicesPatch(deps.config, {
+      buildWatchOwnerPaused: ownerPaused,
+    }).catch(() => undefined);
+    if (ownerPaused) {
+      for (const watcher of deps.unrealBuildWatchers.values()) watcher.dispose();
+      deps.unrealBuildWatchers.clear();
+      deps.getCalmBuildWatcher()?.pause();
+    } else if (!deps.isHandsOff() && !deps.isLocked()) {
+      deps.getCalmBuildWatcher()?.resume();
+    }
+  };
+
   const onHandsOff = (off: boolean): void => {
     if (off) {
       for (const watcher of deps.unrealBuildWatchers.values()) watcher.dispose();
       deps.unrealBuildWatchers.clear();
       deps.getCalmBuildWatcher()?.pause();
-    } else {
+    } else if (!ownerPaused && !deps.isLocked()) {
       deps.getCalmBuildWatcher()?.resume();
     }
   };
@@ -1081,6 +1113,9 @@ export function createBuildWatchHandlers(deps: BuildWatchHandlersDeps): BuildWat
     diagnoseUnrealRedBuild,
     onGameTransition,
     onHandsOff,
+    setOwnerPaused,
+    isOwnerPaused: () => ownerPaused,
+    hydratePrivacyChoices,
     stop,
     buildRpcHandlers,
   };
