@@ -54,6 +54,7 @@ import { Sight } from "../../core/sight.ts";
 import { tidyDeviceName } from "../../core/station.ts";
 import type { MemorySyncBridge } from "../../core/sync/memorySyncBridge.ts";
 import { forShow, type TraceKeeper } from "../../core/trace.ts";
+import { createPhoneDuplexVoiceSynthesizer } from "../../core/voice/phoneDuplexBridge.ts";
 import { LlamaVisionSidecar, type VisionDescriber } from "../../core/visionSidecar.ts";
 import {
   createSidecarVisualGrounder,
@@ -619,7 +620,15 @@ export async function initializeCompanionAndReach(
       uiBridge.onAwayStop?.();
       deps.getBrain()?.interrupt();
       uiBridge.onVoiceStopSpeaking?.();
+      deps.voiceAudio.getDuplexCoordinator().resolveTask({
+        action: "keep_reflex",
+        reason: "phone-away-stop",
+      });
     },
+    synthesizeVoiceReply: createPhoneDuplexVoiceSynthesizer({
+      getCoordinator: () => deps.voiceAudio.getDuplexCoordinator(),
+      getLanguage: () => config.value.language,
+    }),
     onStationChanged: () => uiBridge.onPresenceChanged?.(),
     continuity,
     handoffContinuity,

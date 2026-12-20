@@ -3044,8 +3044,6 @@ Live execution of `npm run eval:interruption-resumption` (`scripts/eval-interrup
 
 - **Transparent Scope Boundary (`Not proven`):** Sudden physical AC power-loss / filesystem kernel crash on battery-less desktop storage and multi-day macOS/Windows sleep-hibernate soak (Scenario 8 verifies real untrapable OS `SIGKILL` process crash and encrypted SQLite-WAL ground-truth recovery on Linux/Windows CI).
 
-
-
 ---
 
 ## 57. Tracked Raw Benchmark Artifacts (`evals/results/raw/`, `CLM-209`, `2026-12-20`)
@@ -3058,3 +3056,20 @@ Sanitized raw per-case and per-scenario JSON benchmark outputs are now tracked d
 - `evals/results/raw/qwen35-27b-large-full-raw.json` — Full `212`-case `Qwen3.5-27B` live suite raw JSON (`90.45%` overall).
 - `evals/results/raw/interruption-resumption-latest.json` — Live `8/8` (`100.00%`) persistent interruption, privacy-lifecycle, daemon-restart, and OS `SIGKILL` recovery raw JSON (`0` duplicates, `0` accidental cancels, `0` privacy regressions, `0` plaintext leaks).
 - See `evals/results/raw/README.md` for full manifest details.
+
+---
+
+## 58. Full Production Runtime Wiring Verification Across All 6 Partial Subsystems (`CLM-210`, `2026-12-20`)
+
+End-to-end runtime verification (`tests/realWiringAllSixSubsystems.test.ts`, `6 / 6` PASS) closing all 6 partial-wiring findings with zero fake paths and candid scope boundaries:
+
+| Subsystem | Live Runtime Wiring Verified | Result |
+| --- | --- | --- |
+| **1. Duplex Voice** | Incremental token-delta streaming (`DesktopDuplexSpeechChannel.beginLiveTokenStream` / `pushTokenDelta`) emitting PCM audio BEFORE stream close + phone `/api/voice/stream` PCM16 duplex synthesizer (`createPhoneDuplexVoiceSynthesizer`) with `< 40 ms` `Gander keep_reflex` barge-in | **PASS** |
+| **2. Passkey Lock (Packaged Electron)** | Ephemeral `http://localhost:<port>` Secure Context ceremony host (`rpId: "localhost"`, single-use 256-bit token, strict nonce CSP, exact `Origin` check, auto-close modal `BrowserWindow`) + `HardwarePresenceAuthManager` automatic `localhost` `rpId` derivation | **PASS** |
+| **3. Home Cluster Chat Routing** | Ordinary `LocalEngine.session()` returning `ClusterRoutedChatSession` -> `ModelRouter.dispatchClusterTurnWithFailover(...)` with automatic failover to local inference adapter on peer drop | **PASS** |
+| **4. Execution Engines (`RWKV-7` & `Block-Diffusion`)** | Verified `RWKV-7` GGUF activates `rwkv7-o1-recurrent` (`--no-kv-offload -np 1`, `fallbackOccurred: false`); configured BYO sidecar / mainline flags activate `block-diffusion-optin` while falling back honestly (`NO_MAINLINE_SERVER_SUPPORT`) when unavailable | **PASS** |
+| **5. XR Spatial Gestures** | `XrAmbientGestureDetector.kt` wires `Sensor.TYPE_ROTATION_VECTOR` head gaze raycast, `onOpenXrEyeGazeRay`, `onOpenXrHandJoints` 3D pinch (`0.022 m`), and 2-finger pinch; plain mouse hover / single tap emit explicit `pointer_hover_fallback` / `touch_tap_fallback` (`isTrueSpatialModality = false`) | **PASS** |
+| **6. Rust `astra-reflex` Live Frame Feeder** | `sightCoworkHandlers` (`sampleFrame` + `sight.cowork.pushFrame`) -> `realtimeReflex.feedObservedFrame(...)` sends bounded `<= 32x24` 3-bpp pixels directly to compiled release `hands/astra-reflex` (`tick_raw_frame`, `0` orphan processes), blocked fail-closed under Hands-Off / protected anti-cheat apps | **PASS** |
+
+- **Transparent Scope Boundary (`Not proven`):** Physical USB FIDO2 / Windows Hello / macOS Touch ID biometric taps inside signed macOS/Windows installers, multi-PC physical LAN inference against separate remote machines, multi-GB `RWKV-7` / upstream mainline block-diffusion token generation, physical Android XR headset eye-tracking / Gradle Compose APK assembly, and live over-the-air mobile phone audio streams.

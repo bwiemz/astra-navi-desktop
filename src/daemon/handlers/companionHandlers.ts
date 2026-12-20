@@ -74,6 +74,7 @@ import {
 import { installCommunityAnpack } from "../../core/workshopPack.ts";
 import type { DaemonIpcServer, DaemonRpcHandler } from "../ipcServer.ts";
 import { createSightCoworkHandlers } from "./sightCoworkHandlers.ts";
+import type { RealtimeReflexController } from "./realtimeReflexHandlers.ts";
 import { createStoriesCalls, storiesHandlers } from "./storiesHandlers.ts";
 
 const execFileAsync = promisify(execFile);
@@ -138,6 +139,7 @@ export interface CompanionHandlerDeps {
   getBoard: () => MissionBoard | null;
   getAgentQueue: () => AgentQueueManager | null;
   getReach: () => Reach | null;
+  getRealtimeReflex?: () => RealtimeReflexController | null;
   getSafeModeBoot: () => BootStartStatus;
   getEffectiveInferenceLocality: () => EffectiveInferenceLocality;
   getEpisodicGraph: () => EpisodicGraph | null;
@@ -1383,6 +1385,7 @@ export function createCompanionHandlers(deps: CompanionHandlerDeps): CompanionCo
         getReach: deps.getReach,
         getEngine: deps.getEngine,
         getSharedAttention: deps.getSharedAttention,
+        ...(deps.getRealtimeReflex ? { getRealtimeReflex: deps.getRealtimeReflex } : {}),
         isLocked: isDaemonLocked,
       }),
       ...storiesHandlers(storyCalls),

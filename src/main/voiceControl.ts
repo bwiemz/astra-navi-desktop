@@ -2102,6 +2102,12 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         currentStreamingTtsTier: talkerStreaming.currentStreamingTtsTier,
         emitGatedReplySentence,
         beginDuplexSpeechTurn: (turnId) => desktopDuplexChannel.beginReplyTurn(turnId),
+        pushDuplexTokenDelta: (delta) => {
+          desktopDuplexChannel.pushTokenDelta(delta);
+        },
+        endDuplexSpeechTurn: () => {
+          void desktopDuplexChannel.endLiveTokenStream();
+        },
         playMicroFiller,
         setToldListenerState: holdState.setToldListenerState,
         setBrainHeld: holdState.setBrainHeld,

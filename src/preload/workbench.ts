@@ -373,6 +373,20 @@ const credentials: HardwareAuthSdJwtWorkbenchBridge = {
       "hardware-auth-sdjwt:begin-assertion",
       request,
     ) as Promise<HardwareAuthSdJwtActionResult>,
+  runPackagedRegistration: (request?: { readonly label?: string; readonly platform?: string }) =>
+    ipcRenderer.invoke(
+      "hardware-auth-sdjwt:run-packaged-registration",
+      request,
+    ) as Promise<HardwareAuthSdJwtActionResult>,
+  runPackagedAssertion: (request?: {
+    readonly purpose?: "vault-unlock" | "approval-elevation" | "voice-elevation" | "sdjwt-holder-binding";
+    readonly contextId?: string;
+    readonly fallbackCredentialIdB64u?: string;
+  }) =>
+    ipcRenderer.invoke(
+      "hardware-auth-sdjwt:run-packaged-assertion",
+      request,
+    ) as Promise<HardwareAuthSdJwtActionResult>,
   enrollAuthenticator: (request?: HardwareAuthEnrollRequest) =>
     ipcRenderer.invoke(
       "hardware-auth-sdjwt:enroll-authenticator",

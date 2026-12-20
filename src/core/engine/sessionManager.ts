@@ -7,6 +7,7 @@ import type {
   Token,
   TokenBias,
 } from "node-llama-cpp";
+import { ClusterRoutedChatSession } from "../clusterChatSession.ts";
 import { withToolAwareContextFit } from "../contextFit.ts";
 import { DataRoutingPolicy, DataRoutingPolicyViolationError } from "../dataRoutingPolicy.ts";
 import {
@@ -810,6 +811,42 @@ export async function openChatSession(
       return nextRemote;
     }
     return existingRemote;
+  }
+  // Route ordinary chat turns through configured pinned-PQC-TLS Home Cluster LAN peers when
+  // available, allowed by privacy/local-only state, and not pinned to a non-local provider.
+  const clusterController = modelRouter?.getClusterFailoverController() ?? null;
+  if (
+    modelRouter &&
+    clusterController &&
+    !heldBackHere &&
+    !host.isSessionLocalOnly() &&
+    options.isSessionTainted?.() !== true
+  ) {
+    try {
+      const configuredPeers = await clusterController.listConfiguredPeers();
+      const healthyPeer = configuredPeers.find((peer) => clusterController.isNodeRoutable(peer.id));
+      if (healthyPeer) {
+        const clusterSession = new ClusterRoutedChatSession({
+          modelRouter,
+          taskId: activeTaskId,
+          systemPrompt,
+          peerId: healthyPeer.id,
+          ...(healthyPeer.modelId ? { modelId: healthyPeer.modelId } : {}),
+          sessionReadLocalOnly: () => host.isSessionLocalOnly(),
+        });
+        const history = host.getHistoryRef();
+        if (history.length > 0) {
+          clusterSession.setChatHistory([{ type: "system", text: systemPrompt }, ...history]);
+        }
+        options.onStatus({
+          stage: "ready",
+          label: `${healthyPeer.modelId || healthyPeer.label} (home-cluster)`,
+        });
+        return clusterSession;
+      }
+    } catch {
+      // Fail open to local engine when cluster store is locked or unavailable.
+    }
   }
   return host.nativeLocalSession(systemPrompt, { download: !heldBackHere });
 }

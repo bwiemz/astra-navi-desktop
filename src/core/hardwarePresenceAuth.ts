@@ -712,12 +712,21 @@ export class HardwarePresenceAuthManager {
     );
     const expectedOrigin =
       (options.expectedOrigin ? normalizeOrigin(options.expectedOrigin) : null) ?? this.origin;
+    let rpId = this.rpId;
+    if (options.expectedOrigin) {
+      try {
+        const parsedHost = new URL(expectedOrigin).hostname.toLowerCase();
+        if (parsedHost === "localhost") rpId = "localhost";
+      } catch {
+        // Keep default rpId.
+      }
+    }
     const createdAtMs = this.now().getTime();
     const record: WebAuthnChallengeRecord = {
       challengeId: `reg_${randomUUID()}`,
       challengeB64u: randomBytes(32).toString("base64url"),
       kind: "registration",
-      rpId: this.rpId,
+      rpId,
       expectedOrigin,
       createdAtMs,
       expiresAtMs: createdAtMs + ttlMs,
@@ -746,12 +755,21 @@ export class HardwarePresenceAuthManager {
     );
     const expectedOrigin =
       (input.expectedOrigin ? normalizeOrigin(input.expectedOrigin) : null) ?? this.origin;
+    let rpId = this.rpId;
+    if (input.expectedOrigin) {
+      try {
+        const parsedHost = new URL(expectedOrigin).hostname.toLowerCase();
+        if (parsedHost === "localhost") rpId = "localhost";
+      } catch {
+        // Keep default rpId.
+      }
+    }
     const createdAtMs = this.now().getTime();
     const record: WebAuthnChallengeRecord = {
       challengeId: `auth_${randomUUID()}`,
       challengeB64u: randomBytes(32).toString("base64url"),
       kind: "assertion",
-      rpId: this.rpId,
+      rpId,
       expectedOrigin,
       purpose: input.purpose,
       contextId,

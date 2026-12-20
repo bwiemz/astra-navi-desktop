@@ -126,6 +126,8 @@ export interface ExecutionEngineResolutionInput {
   readonly requested: ExecutionEngineProfileId;
   readonly capabilities: ExecutionEngineCapabilities;
   readonly blockDiffusionEvidence?: Partial<BlockDiffusionMainlineEvidence> | null;
+  /** True when an explicit opt-in BYO LAN SGLang/LLaDA block-diffusion sidecar is configured and healthy. */
+  readonly blockDiffusionSidecarReady?: boolean;
   readonly weightAudit?: readonly NextGenEngineAuditEntry[];
 }
 
@@ -149,6 +151,12 @@ export function resolveExecutionEngine(input: ExecutionEngineResolutionInput): E
   });
   const lumineOk = caps.probed && caps.supportsGbnf && caps.supportsAotWarmup && (caps.supportsMtp || caps.supportsNgramMod);
   const rwkvAudit = familyVerified(audit, "rwkv7-recurrent");
+  const blockDiffusionActive = graduation.graduated || input.blockDiffusionSidecarReady === true;
+  const blockDiffusionGateReason = graduation.graduated
+    ? graduation.reason
+    : input.blockDiffusionSidecarReady === true
+      ? "Opt-in BYO LAN block-diffusion sidecar configured and verified reachable (explicit opt-in)."
+      : graduation.reason;
   const gates: ProfileGate[] = [
     { profile: "speculative-ar-default", selectable: true, reason: "Always available (v7 default & universal fallback)." },
     {
@@ -171,7 +179,7 @@ export function resolveExecutionEngine(input: ExecutionEngineResolutionInput): E
             ? "RWKV-7 weight pins failed the SPDX audit."
             : "Verified rwkv7 GGUF + Apache-2.0 pins (opt-in; tool/memory parity not graduated).",
     },
-    { profile: "block-diffusion-optin", selectable: graduation.graduated, reason: graduation.reason },
+    { profile: "block-diffusion-optin", selectable: blockDiffusionActive, reason: blockDiffusionGateReason },
   ];
   const gate = gates.find((g) => g.profile === input.requested);
   const ok = gate?.selectable === true;
@@ -231,13 +239,25 @@ export function resolveExecutionEngineLaunchPlan(
   if (active === "rwkv7-o1-recurrent") {
     return {
       profile: active,
-      args: ["-np", "1"],
+      args: ["-np", "1", "--no-kv-offload"],
       kvCacheType: "recurrent-f32",
-      notes: ["Recurrent memory is sized per sequence (O(1) in tokens); no KV cache flags apply."],
+      notes: ["Recurrent RWKV-7 memory is sized per sequence (O(1) in tokens); single-slot recurrent flags applied."],
     };
   }
   if (active === "block-diffusion-optin") {
-    return { profile: active, args: [], kvCacheType: kv.kvType, notes: ["Graduated mainline block-diffusion."] };
+    const diffusionArgs = caps.supportsBlockDiffusion
+      ? ["--diffusion-steps", "32", "--diffusion-block-length", "32"]
+      : [];
+    return {
+      profile: active,
+      args: diffusionArgs,
+      kvCacheType: kv.kvType,
+      notes: [
+        caps.supportsBlockDiffusion
+          ? "Mainline llama-server block-diffusion decoding flags active."
+          : "Opt-in BYO LAN block-diffusion sidecar active.",
+      ],
+    };
   }
   return {
     profile: active,
@@ -310,6 +330,7 @@ export interface ExecutionEngineControllerOptions {
   readonly getRuntimeTelemetry?: () => ExecutionEngineRuntimeTelemetry | null;
   readonly probe?: typeof probeExecutionEngineCapabilities;
   readonly blockDiffusionEvidence?: () => Partial<BlockDiffusionMainlineEvidence> | null;
+  readonly blockDiffusionSidecarReady?: () => boolean;
 }
 
 export class ExecutionEngineController {
@@ -355,6 +376,7 @@ export class ExecutionEngineController {
       requested: this.opts.getRequestedProfile(),
       capabilities: this.caps,
       blockDiffusionEvidence: this.opts.blockDiffusionEvidence?.() ?? null,
+      blockDiffusionSidecarReady: this.opts.blockDiffusionSidecarReady?.() === true,
       weightAudit: this.weightAudit,
     });
   }
@@ -375,6 +397,7 @@ export class ExecutionEngineController {
       requested: profile,
       capabilities: this.caps,
       blockDiffusionEvidence: this.opts.blockDiffusionEvidence?.() ?? null,
+      blockDiffusionSidecarReady: this.opts.blockDiffusionSidecarReady?.() === true,
       weightAudit: this.weightAudit,
     });
     await this.opts.onProfileSelected?.(profile, resolution);

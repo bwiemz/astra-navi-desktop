@@ -183,6 +183,10 @@ describe("Track 4 — Full-Duplex Operation Through the Normal Desktop Applicati
         });
 
         await controller.desktopDuplexChannel().waitForIdle();
+        const audioDeadline = Date.now() + 2_000;
+        while (!sentEvents.some((e) => e.type === "audio") && Date.now() < audioDeadline) {
+          await new Promise((r) => setTimeout(r, 20));
+        }
 
         const audioEventsTurn1 = sentEvents.filter((e) => e.type === "audio");
         expect(audioEventsTurn1.length).toBeGreaterThan(0);

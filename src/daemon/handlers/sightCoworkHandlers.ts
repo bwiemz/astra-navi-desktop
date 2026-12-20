@@ -21,6 +21,7 @@ import type {
   Sight,
 } from "../../core/sight.ts";
 import type { DaemonRpcHandler } from "../ipcServer.ts";
+import type { RealtimeReflexController } from "./realtimeReflexHandlers.ts";
 
 const MAX_RPC_FRAME_PIXELS = 1920 * 1080;
 const MAX_RECENT_OBSERVATIONS = 20;
@@ -31,6 +32,7 @@ export interface SightCoworkHandlerDeps {
   getReach: () => Reach | null;
   getEngine: () => LocalEngine | null;
   getSharedAttention: () => SharedAttention | null;
+  getRealtimeReflex?: () => RealtimeReflexController | null;
   isLocked: () => boolean;
 }
 
@@ -363,10 +365,29 @@ export function createSightCoworkHandlers(
           ...(maxFrames !== undefined ? { maxFrames } : {}),
           scope,
           ...(tiled ? { tiled } : {}),
-          sampleFrame: sight.createProductionCoWorkingFrameSampler({
-            getWindowMeta: () => getAuthoritativeForegroundWindowMeta(),
-            getPermittedRegion: () => sight.getCoWorkingStatus().scope.permittedRegion,
-          }),
+          sampleFrame: async (signal, ctx) => {
+            const sampler = sight.createProductionCoWorkingFrameSampler({
+              getWindowMeta: () => getAuthoritativeForegroundWindowMeta(),
+              getPermittedRegion: () => sight.getCoWorkingStatus().scope.permittedRegion,
+            });
+            const sampled = await sampler(signal, ctx);
+            const rawFrame =
+              sampled && "frame" in sampled ? sampled.frame : sampled;
+            if (rawFrame && !deps.isLocked() && deps.config.value.handsOff !== true) {
+              void deps
+                .getRealtimeReflex?.()
+                ?.feedObservedFrame({
+                  width: rawFrame.width,
+                  height: rawFrame.height,
+                  luma: rawFrame.luma,
+                  atMs: rawFrame.atMs,
+                  ...(rawFrame.app ? { app: rawFrame.app } : {}),
+                  ...(rawFrame.title ? { title: rawFrame.title } : {}),
+                })
+                .catch(() => undefined);
+            }
+            return sampled;
+          },
           readAccessibility: async ({ frame }) => {
             const hands = deps.getReach()?.handsServices.hands;
             if (!hands || !targetPid) return null;
@@ -531,6 +552,20 @@ export function createSightCoworkHandlers(
         };
         const controller = ensureConfiguredController(sight);
         const outcome = await controller.evaluateFrame(frame);
+        let reflexFeed: { dispatched: boolean; reason?: string; sampleCount: number } | undefined;
+        const reflex = deps.getRealtimeReflex?.() ?? null;
+        if (reflex && !outcome.suppressed && outcome.captured) {
+          reflexFeed = await reflex
+            .feedObservedFrame({
+              width: frame.width,
+              height: frame.height,
+              luma: frame.luma,
+              atMs: frame.atMs,
+              ...(frame.app ? { app: frame.app } : {}),
+              ...(frame.title ? { title: frame.title } : {}),
+            })
+            .catch(() => undefined);
+        }
         return {
           ok: true,
           outcome: {
@@ -539,6 +574,7 @@ export function createSightCoworkHandlers(
               ? { observation: sanitizeObservation(outcome.observation) }
               : {}),
           },
+          ...(reflexFeed ? { reflexFeed } : {}),
           telemetry: sight.getCoWorkingTelemetry(),
         };
       } finally {
