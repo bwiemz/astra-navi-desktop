@@ -60,8 +60,16 @@ export async function performBrowserPlatformRegistration(input: {
   readonly label: string;
   readonly platform: string;
 }): Promise<HardwareAuthSdJwtActionResult | null> {
-  if (typeof navigator === "undefined" || !navigator.credentials?.create) return null;
   const origin = currentHttpOrigin();
+  // Packaged Electron windows load via `file://`, where Chromium rejects WebAuthn with SecurityError.
+  // Route through the ephemeral `http://localhost:<port>` Secure Context ceremony host in main.
+  if (!origin && typeof input.credentials.runPackagedRegistration === "function") {
+    return input.credentials.runPackagedRegistration({
+      label: input.label,
+      platform: input.platform,
+    });
+  }
+  if (typeof navigator === "undefined" || !navigator.credentials?.create) return null;
   const begin = await input.credentials.beginRegistration(origin ? { expectedOrigin: origin } : {});
   if (!begin.ok || !begin.challenge) return begin;
 
@@ -114,8 +122,15 @@ export async function performBrowserPlatformAssertion(input: {
   readonly contextId: string;
   readonly fallbackCredentialIdB64u: string;
 }): Promise<HardwareAuthSdJwtActionResult | null> {
-  if (typeof navigator === "undefined" || !navigator.credentials?.get) return null;
   const origin = currentHttpOrigin();
+  if (!origin && typeof input.credentials.runPackagedAssertion === "function") {
+    return input.credentials.runPackagedAssertion({
+      purpose: input.purpose,
+      contextId: input.contextId,
+      fallbackCredentialIdB64u: input.fallbackCredentialIdB64u,
+    });
+  }
+  if (typeof navigator === "undefined" || !navigator.credentials?.get) return null;
   const begin = await input.credentials.beginAssertion({
     purpose: input.purpose,
     contextId: input.contextId,

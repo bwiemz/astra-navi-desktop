@@ -141,6 +141,7 @@ export function unprobedExecutionEngineCapabilities(reason: string): ExecutionEn
  */
 export function executionEngineCapabilitiesFromLlamaCaps(
   caps: LlamaServerCapabilities | null | undefined,
+  options?: { readonly rwkvVerified?: boolean; readonly rwkvReason?: string; readonly rwkvStateBytes?: number | null },
 ): ExecutionEngineCapabilities {
   if (!caps || !caps.probed) {
     return unprobedExecutionEngineCapabilities("llama-server capabilities not probed yet.");
@@ -161,7 +162,7 @@ export function executionEngineCapabilitiesFromLlamaCaps(
           ...(caps.supportsDraftSimple ? ["draft-simple"] : []),
         ];
   const supportsBlockDiffusion = caps.supportsBlockDiffusion === true;
-  const supportsRwkv7 = caps.supportsRwkv7 === true;
+  const supportsRwkv7 = caps.supportsRwkv7 === true || options?.rwkvVerified === true;
   return {
     probed: true,
     binaryPath: caps.binaryPath || null,
@@ -179,10 +180,12 @@ export function executionEngineCapabilitiesFromLlamaCaps(
     blockDiffusionDraftSpecTypes: specTypes.filter((t) => /dflash|diffusion/.test(t)),
     diffusionCliPresent: false,
     supportsRwkv7,
-    rwkv7Reason: supportsRwkv7
-      ? "Verified RWKV-7 GGUF weights available."
-      : "No verified RWKV-7 GGUF configured on this server.",
-    rwkv7StateBytes: null,
+    rwkv7Reason:
+      options?.rwkvReason ??
+      (supportsRwkv7
+        ? "Verified RWKV-7 GGUF weights available."
+        : "No verified RWKV-7 GGUF configured on this server."),
+    rwkv7StateBytes: options?.rwkvStateBytes ?? null,
     blockDiffusionReason: supportsBlockDiffusion
       ? "llama-server advertises block-diffusion decoding flags."
       : "NO_MAINLINE_SERVER_SUPPORT: installed llama-server advertises no block-diffusion decoding flags.",

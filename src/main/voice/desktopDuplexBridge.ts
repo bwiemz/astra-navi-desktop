@@ -75,6 +75,54 @@ class AsyncPcmChunkQueue implements AsyncIterable<TalkerPcmChunkEvent> {
   }
 }
 
+interface AsyncStringWaiter {
+  resolve: (value: IteratorResult<string>) => void;
+}
+
+class AsyncTokenDeltaQueue implements AsyncIterable<string> {
+  private readonly buffer: string[] = [];
+  private readonly waiters: AsyncStringWaiter[] = [];
+  private closed = false;
+
+  push(delta: string): void {
+    if (this.closed || !delta) return;
+    const waiter = this.waiters.shift();
+    if (waiter) {
+      waiter.resolve({ value: delta, done: false });
+      return;
+    }
+    this.buffer.push(delta);
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    while (this.waiters.length > 0) {
+      const waiter = this.waiters.shift();
+      waiter?.resolve({ value: undefined, done: true });
+    }
+  }
+
+  [Symbol.asyncIterator](): AsyncIterator<string> {
+    return {
+      next: (): Promise<IteratorResult<string>> => {
+        if (this.buffer.length > 0) {
+          const item = this.buffer.shift();
+          if (item !== undefined) {
+            return Promise.resolve({ value: item, done: false });
+          }
+        }
+        if (this.closed) {
+          return Promise.resolve({ value: undefined, done: true });
+        }
+        return new Promise<IteratorResult<string>>((resolve) => {
+          this.waiters.push({ resolve });
+        });
+      },
+    };
+  }
+}
+
 export interface DesktopDuplexSpeechChannelOptions {
   readonly getCoordinator: () => ThinkerTalkerDuplexCoordinator;
   readonly isDuplexEnabled?: () => boolean;
@@ -93,6 +141,10 @@ export class DesktopDuplexSpeechChannel {
   private currentReplySpokenSegments: string[] = [];
   private lastResolveResult: DuplexTaskResolveResult | null = null;
   private lastCompletedResult: DuplexTurnExecutionResult | null = null;
+  private activeTokenQueue: AsyncTokenDeltaQueue | null = null;
+  private activeTokenStreamPromise: Promise<DuplexTurnExecutionResult> | null = null;
+  private liveTokenStreamingTurns = 0;
+  private incrementalDeltasFed = 0;
 
   constructor(opts: DesktopDuplexSpeechChannelOptions) {
     this.opts = opts;
@@ -102,6 +154,87 @@ export class DesktopDuplexSpeechChannel {
   beginReplyTurn(turnId: string): void {
     this.currentReplyTurnId = turnId;
     this.currentReplySpokenSegments = [];
+  }
+
+  /**
+   * Opens a true incremental LLM-token-to-Talker duplex stream for `turnId`.
+   * Raw LLM token deltas fed via `pushTokenDelta(...)` stream straight into
+   * `ThinkerTalkerDuplexCoordinator.streamThinkerToTalker(...)` so sub-sentence clauses begin
+   * synthesizing before a full sentence or reply completes.
+   */
+  beginLiveTokenStream(options: {
+    readonly turnId: string;
+    readonly language?: LanguageCode;
+    readonly onPcmChunk?: (chunk: TalkerPcmChunkEvent) => void;
+    readonly suppressDefaultPlaybackCallback?: boolean;
+  }): boolean {
+    const coordinator = this.opts.getCoordinator();
+    const status = coordinator.getStatus();
+    if ((this.opts.isDuplexEnabled && !this.opts.isDuplexEnabled()) || !status.enabled || !status.realTtsBackendAvailable) {
+      return false;
+    }
+    this.endLiveTokenStream();
+    this.currentReplyTurnId = options.turnId;
+    this.currentReplySpokenSegments = [];
+    const queue = new AsyncTokenDeltaQueue();
+    this.activeTokenQueue = queue;
+    this.liveTokenStreamingTurns += 1;
+    this.synthesisGeneration += 1;
+    this.activeSyntheses += 1;
+    const execPromise = coordinator
+      .streamThinkerToTalker({
+        turnId: options.turnId,
+        tokenStream: queue,
+        ...(options.language ? { language: options.language } : {}),
+        ...(options.onPcmChunk ? { onPcmChunk: options.onPcmChunk } : {}),
+        ...(options.suppressDefaultPlaybackCallback !== undefined
+          ? { suppressDefaultPlaybackCallback: options.suppressDefaultPlaybackCallback }
+          : {}),
+      })
+      .then((res) => {
+        this.recordCompletedClause(res);
+        return res;
+      })
+      .finally(() => {
+        this.inFlightPromises.delete(execPromise);
+        this.activeSyntheses = Math.max(0, this.activeSyntheses - 1);
+        if (this.activeTokenQueue === queue) {
+          this.activeTokenQueue = null;
+        }
+        if (this.activeTokenStreamPromise === execPromise) {
+          this.activeTokenStreamPromise = null;
+        }
+      });
+    this.activeTokenStreamPromise = execPromise;
+    this.inFlightPromises.add(execPromise);
+    return true;
+  }
+
+  /** Feeds a single raw LLM token delta into the active incremental duplex stream. */
+  pushTokenDelta(delta: string): boolean {
+    if (!this.activeTokenQueue || !delta) return false;
+    this.incrementalDeltasFed += 1;
+    this.activeTokenQueue.push(delta);
+    return true;
+  }
+
+  /** Closes the active incremental token delta stream so the final trailing clause flushes. */
+  endLiveTokenStream(): Promise<DuplexTurnExecutionResult | null> {
+    const queue = this.activeTokenQueue;
+    const promise = this.activeTokenStreamPromise;
+    this.activeTokenQueue = null;
+    queue?.close();
+    return promise ? promise.catch(() => null) : Promise.resolve(null);
+  }
+
+  getIncrementalStreamingTelemetry(): {
+    readonly liveTokenStreamingTurns: number;
+    readonly incrementalDeltasFed: number;
+  } {
+    return {
+      liveTokenStreamingTurns: this.liveTokenStreamingTurns,
+      incrementalDeltasFed: this.incrementalDeltasFed,
+    };
   }
 
   isActive(): boolean {
@@ -164,6 +297,9 @@ export class DesktopDuplexSpeechChannel {
     options?: { readonly skipTaskResolve?: boolean },
   ): DuplexTaskResolveResult | null {
     this.interruptedAtGeneration = this.synthesisGeneration;
+    const queue = this.activeTokenQueue;
+    this.activeTokenQueue = null;
+    queue?.close();
     if (options?.skipTaskResolve) {
       this.opts.getCoordinator().stopSpeechImmediately(reason);
       return null;

@@ -290,6 +290,7 @@ export function createDaemonRuntimeHandlers(
     getBoard: () => daemon.getMissionBoard(),
     getAgentQueue: () => daemon.getAgentQueue(),
     getReach: () => daemon.getReach(),
+    getRealtimeReflex: () => getRealtimeReflexController(),
     getSafeModeBoot: () => daemon.getSafeModeStatus(),
     getEffectiveInferenceLocality: () => daemon.getEffectiveInferenceLocality(),
     getEpisodicGraph: () => daemon.getEpisodicGraph(),
@@ -327,6 +328,7 @@ export function createDaemonRuntimeHandlers(
 
   let getReflexShmemControlPlane: () => ReturnType<V5RuntimeHandlers["realtimeReflex"]["getShmemControlPlane"]> | null =
     () => null;
+  let getRealtimeReflexController: () => V5RuntimeHandlers["realtimeReflex"] | null = () => null;
 
   const voiceAudio = createVoiceAudioHandlers({
     config,
@@ -392,6 +394,7 @@ export function createDaemonRuntimeHandlers(
       : {}),
   });
   getReflexShmemControlPlane = () => v5Handlers.realtimeReflex.getShmemControlPlane();
+  getRealtimeReflexController = () => v5Handlers.realtimeReflex;
 
   const configRecovery = createConfigRecoveryHandlers({
     config,

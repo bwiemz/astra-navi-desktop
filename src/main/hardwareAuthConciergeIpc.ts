@@ -1,5 +1,7 @@
-import { ipcMain } from "electron";
+import { randomBytes } from "node:crypto";
+import { BrowserWindow, ipcMain } from "electron";
 import type { ConfigStore } from "../core/config.ts";
+import { runElectronPackagedWebAuthnCeremony } from "./webAuthnCeremonyHost.ts";
 import type { AttachedDaemonClient } from "../daemon/attachedClient.ts";
 import type { HardwareAuthConciergeController } from "../daemon/handlers/hardwareAuthConciergeHandlers.ts";
 import {
@@ -46,6 +48,8 @@ export interface HardwareAuthConciergeIpcController {
   probeHardware(): Promise<HardwareAuthSdJwtActionResult>;
   beginRegistration(raw?: unknown): Promise<HardwareAuthSdJwtActionResult>;
   beginAssertion(raw?: unknown): Promise<HardwareAuthSdJwtActionResult>;
+  runPackagedRegistration(raw?: unknown, parentWindow?: BrowserWindow | null): Promise<HardwareAuthSdJwtActionResult>;
+  runPackagedAssertion(raw?: unknown, parentWindow?: BrowserWindow | null): Promise<HardwareAuthSdJwtActionResult>;
   enrollAuthenticator(raw?: unknown): Promise<HardwareAuthSdJwtActionResult>;
   revokeAuthenticator(rawId: unknown): Promise<HardwareAuthSdJwtActionResult>;
   setHardwareLock(rawRequired: unknown): Promise<HardwareAuthSdJwtActionResult>;
@@ -345,6 +349,107 @@ export function createHardwareAuthConciergeIpc(
     return unavailable();
   };
 
+  const runPackagedRegistration = async (
+    raw?: unknown,
+    parentWindow?: BrowserWindow | null,
+  ): Promise<HardwareAuthSdJwtActionResult> => {
+    assertDataUnlocked("enrolling a hardware passkey in the packaged app");
+    const req = asObject(raw);
+    const label = typeof req["label"] === "string" && req["label"].trim() ? req["label"].trim().slice(0, 80) : "Platform Passkey";
+    const platform = typeof req["platform"] === "string" ? req["platform"] : process.platform;
+    let challengeId = "";
+    const outcome = await runElectronPackagedWebAuthnCeremony({
+      parentWindow,
+      buildPayload: async ({ origin, rpId }) => {
+        const begin = await beginRegistration({ expectedOrigin: origin, rpId });
+        if (!begin.ok || !begin.challenge) return null;
+        challengeId = begin.challenge.challengeId;
+        return {
+          mode: "register",
+          challengeB64u: begin.challenge.challengeB64u,
+          rpId: begin.challenge.rpId,
+          rpName: "Astra Navi",
+          userIdB64u: randomBytes(16).toString("base64url"),
+          userName: "astra-owner",
+          userDisplayName: "Astra Navi Owner",
+          prfSaltB64u: randomBytes(32).toString("base64url"),
+          label,
+        };
+      },
+    });
+    if (!outcome.ok || outcome.mode !== "register") {
+      return {
+        ok: false,
+        code: !outcome.ok && outcome.cancelled ? "CEREMONY_CANCELLED" : "CEREMONY_FAILED",
+        message: !outcome.ok ? outcome.error : "Unexpected ceremony outcome.",
+        snapshot: await getSnapshot(),
+      };
+    }
+    return enrollAuthenticator({
+      externalSubmission: {
+        challengeId,
+        label,
+        transport: platform === "darwin" ? "platform_enclave" : "platform_tpm",
+        clientDataJSONB64u: outcome.clientDataJSONB64u,
+        authenticatorDataB64u: outcome.authenticatorDataB64u,
+        attestationObjectB64u: outcome.attestationObjectB64u,
+        prfSupported: outcome.prfSupported,
+      },
+    });
+  };
+
+  const runPackagedAssertion = async (
+    raw?: unknown,
+    parentWindow?: BrowserWindow | null,
+  ): Promise<HardwareAuthSdJwtActionResult> => {
+    const req = asObject(raw);
+    const purpose =
+      req["purpose"] === "vault-unlock" ||
+      req["purpose"] === "approval-elevation" ||
+      req["purpose"] === "voice-elevation" ||
+      req["purpose"] === "sdjwt-holder-binding"
+        ? req["purpose"]
+        : "vault-unlock";
+    const contextId = typeof req["contextId"] === "string" && req["contextId"].trim() ? req["contextId"].trim() : "packaged-app";
+    const fallbackCredentialIdB64u =
+      typeof req["fallbackCredentialIdB64u"] === "string" ? req["fallbackCredentialIdB64u"] : "";
+    let challengeId = "";
+    const outcome = await runElectronPackagedWebAuthnCeremony({
+      parentWindow,
+      buildPayload: async ({ origin, rpId }) => {
+        const begin = await beginAssertion({ purpose, contextId, expectedOrigin: origin, rpId });
+        if (!begin.ok || !begin.challenge) return null;
+        challengeId = begin.challenge.challengeId;
+        return {
+          mode: "assert",
+          challengeB64u: begin.challenge.challengeB64u,
+          rpId: begin.challenge.rpId,
+          allowCredentialIds: begin.allowCredentialIds ?? (fallbackCredentialIdB64u ? [fallbackCredentialIdB64u] : []),
+          ...(begin.challenge.prfSaltB64u ? { prfSaltB64u: begin.challenge.prfSaltB64u } : {}),
+        };
+      },
+    });
+    if (!outcome.ok || outcome.mode !== "assert") {
+      return {
+        ok: false,
+        code: !outcome.ok && outcome.cancelled ? "CEREMONY_CANCELLED" : "CEREMONY_FAILED",
+        message: !outcome.ok ? outcome.error : "Unexpected ceremony outcome.",
+        snapshot: await getSnapshot(),
+      };
+    }
+    return verifyPresence({
+      requirePrf: Boolean(outcome.prfOutputFirstB64u),
+      externalSubmission: {
+        challengeId,
+        credentialIdB64u: outcome.credentialIdB64u,
+        clientDataJSONB64u: outcome.clientDataJSONB64u,
+        authenticatorDataB64u: outcome.authenticatorDataB64u,
+        signatureB64u: outcome.signatureB64u,
+        ...(outcome.prfOutputFirstB64u ? { prfOutputFirstB64u: outcome.prfOutputFirstB64u } : {}),
+      },
+    });
+  };
+
   const registerIpc = (): void => {
     if (registered) return;
     registered = true;
@@ -364,6 +469,14 @@ export function createHardwareAuthConciergeIpc(
     ipcMain.handle(HARDWARE_AUTH_SDJWT_IPC_CHANNELS.beginAssertion, (event, raw?: unknown) => {
       assertWorkbenchWindow(event);
       return beginAssertion(raw);
+    });
+    ipcMain.handle(HARDWARE_AUTH_SDJWT_IPC_CHANNELS.runPackagedRegistration, (event, raw?: unknown) => {
+      assertWorkbenchWindow(event);
+      return runPackagedRegistration(raw, BrowserWindow.fromWebContents(event.sender));
+    });
+    ipcMain.handle(HARDWARE_AUTH_SDJWT_IPC_CHANNELS.runPackagedAssertion, (event, raw?: unknown) => {
+      assertWorkbenchWindow(event);
+      return runPackagedAssertion(raw, BrowserWindow.fromWebContents(event.sender));
     });
     ipcMain.handle(HARDWARE_AUTH_SDJWT_IPC_CHANNELS.enrollAuthenticator, (event, raw?: unknown) => {
       assertWorkbenchWindow(event);
@@ -413,6 +526,8 @@ export function createHardwareAuthConciergeIpc(
     probeHardware,
     beginRegistration,
     beginAssertion,
+    runPackagedRegistration,
+    runPackagedAssertion,
     enrollAuthenticator,
     revokeAuthenticator,
     setHardwareLock,

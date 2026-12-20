@@ -27,6 +27,8 @@ export const HARDWARE_AUTH_SDJWT_IPC_CHANNELS = {
   probeHardware: "hardware-auth-sdjwt:probe-hardware",
   beginRegistration: "hardware-auth-sdjwt:begin-registration",
   beginAssertion: "hardware-auth-sdjwt:begin-assertion",
+  runPackagedRegistration: "hardware-auth-sdjwt:run-packaged-registration",
+  runPackagedAssertion: "hardware-auth-sdjwt:run-packaged-assertion",
   enrollAuthenticator: "hardware-auth-sdjwt:enroll-authenticator",
   revokeAuthenticator: "hardware-auth-sdjwt:revoke-authenticator",
   setHardwareLock: "hardware-auth-sdjwt:set-hardware-lock",
@@ -167,6 +169,15 @@ export interface HardwareAuthSdJwtWorkbenchBridge {
   probeHardware(): Promise<HardwareAuthSdJwtActionResult>;
   beginRegistration(request?: HardwareAuthBeginRegistrationRequest): Promise<HardwareAuthSdJwtActionResult>;
   beginAssertion(request?: HardwareAuthBeginAssertionRequest): Promise<HardwareAuthSdJwtActionResult>;
+  runPackagedRegistration?(request?: {
+    readonly label?: string;
+    readonly platform?: string;
+  }): Promise<HardwareAuthSdJwtActionResult>;
+  runPackagedAssertion?(request?: {
+    readonly purpose?: WebAuthnPrfPurpose;
+    readonly contextId?: string;
+    readonly fallbackCredentialIdB64u?: string;
+  }): Promise<HardwareAuthSdJwtActionResult>;
   enrollAuthenticator(request?: HardwareAuthEnrollRequest): Promise<HardwareAuthSdJwtActionResult>;
   revokeAuthenticator(credentialIdB64u: string): Promise<HardwareAuthSdJwtActionResult>;
   setHardwareLock(required: boolean): Promise<HardwareAuthSdJwtActionResult>;

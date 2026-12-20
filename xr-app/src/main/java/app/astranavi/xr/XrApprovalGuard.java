@@ -19,6 +19,9 @@ public final class XrApprovalGuard {
     public static final String MODALITY_HAND_PINCH = "hand_pinch";
     public static final String MODALITY_DOUBLE_PINCH = "double_pinch";
     public static final String MODALITY_HEAD_NOD_DISMISS = "head_nod_dismiss";
+    /** Explicit non-XR pointer/touch fallbacks (NEVER masqueraded as XR gaze or 3D hand pinch). */
+    public static final String MODALITY_POINTER_HOVER_FALLBACK = "pointer_hover_fallback";
+    public static final String MODALITY_TOUCH_TAP_FALLBACK = "touch_tap_fallback";
     /** Reserved future wrist-sEMG modalities for v10 HID compatibility. */
     public static final String MODALITY_EMG_PINCH = "emg_pinch";
     public static final String MODALITY_EMG_FLICK = "emg_flick";
@@ -41,7 +44,7 @@ public final class XrApprovalGuard {
 
     private XrApprovalGuard() {}
 
-    public static boolean isSupportedAmbientModality(String modality) {
+    public static boolean isTrueSpatialModality(String modality) {
         if (modality == null) return false;
         String m = modality.trim().toLowerCase(Locale.ROOT);
         return MODALITY_GAZE_DWELL.equals(m)
@@ -50,6 +53,14 @@ public final class XrApprovalGuard {
                 || MODALITY_HEAD_NOD_DISMISS.equals(m)
                 || MODALITY_EMG_PINCH.equals(m)
                 || MODALITY_EMG_FLICK.equals(m);
+    }
+
+    public static boolean isSupportedAmbientModality(String modality) {
+        if (modality == null) return false;
+        String m = modality.trim().toLowerCase(Locale.ROOT);
+        return isTrueSpatialModality(m)
+                || MODALITY_POINTER_HOVER_FALLBACK.equals(m)
+                || MODALITY_TOUCH_TAP_FALLBACK.equals(m);
     }
 
     public static boolean isAllowedAmbientAction(String action) {
@@ -125,7 +136,7 @@ public final class XrApprovalGuard {
         String effectiveAction = normAction;
         if (effectiveAction.isEmpty()) {
             String m = modality.trim().toLowerCase(Locale.ROOT);
-            if (MODALITY_HAND_PINCH.equals(m) || MODALITY_EMG_PINCH.equals(m)) {
+            if (MODALITY_HAND_PINCH.equals(m) || MODALITY_EMG_PINCH.equals(m) || MODALITY_TOUCH_TAP_FALLBACK.equals(m)) {
                 effectiveAction = ACTION_CONFIRM_SAFE;
             } else if (MODALITY_DOUBLE_PINCH.equals(m) || MODALITY_EMG_FLICK.equals(m)) {
                 effectiveAction = ACTION_SNOOZE;
@@ -134,8 +145,12 @@ public final class XrApprovalGuard {
             } else {
                 return new Decision(
                         true,
-                        "GAZE_FOCUS_LATCHED",
-                        "Gaze dwell meets >= 250 ms focus threshold.");
+                        MODALITY_POINTER_HOVER_FALLBACK.equals(m)
+                                ? "POINTER_HOVER_FALLBACK_LATCHED"
+                                : "GAZE_FOCUS_LATCHED",
+                        MODALITY_POINTER_HOVER_FALLBACK.equals(m)
+                                ? "Pointer hover fallback dwell meets >= 250 ms threshold."
+                                : "Gaze dwell meets >= 250 ms focus threshold.");
             }
         }
         if (ACTION_CONFIRM_SAFE.equals(effectiveAction)) {

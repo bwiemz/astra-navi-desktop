@@ -70,6 +70,8 @@ export interface BrainEventSpeechContext {
   currentStreamingTtsTier: () => StreamingTtsTierSelectionResult;
   emitGatedReplySentence: (sentence: string) => void;
   beginDuplexSpeechTurn?: (turnId: string) => void;
+  pushDuplexTokenDelta?: (delta: string) => void;
+  endDuplexSpeechTurn?: () => void;
   playMicroFiller: (kind: MicroFillerKind) => boolean;
   setToldListenerState: (state: HoldListenerState | null) => void;
   setBrainHeld: (held: boolean) => void;
@@ -232,6 +234,7 @@ export function handleVoiceBrainEvent(ctx: BrainEventSpeechContext, event: Brain
               });
             }
             speaker?.noteReplyText(visible);
+            ctx.pushDuplexTokenDelta?.(visible);
             for (const sentence of busSentenceSplitter.push(visible)) {
               ctx.emitGatedReplySentence(sentence);
             }
@@ -257,6 +260,7 @@ export function handleVoiceBrainEvent(ctx: BrainEventSpeechContext, event: Brain
         ctx.resetBusTextBuffers();
       }
       speaker?.endReply();
+      ctx.endDuplexSpeechTurn?.();
       readBack.endReply();
       break;
     case "detail":

@@ -70,6 +70,22 @@ export interface RealtimeReflexHandlerDeps {
   readonly ortLibPath?: string;
 }
 
+export interface ObservedReflexFrame {
+  readonly width: number;
+  readonly height: number;
+  readonly luma: Uint8Array;
+  readonly atMs: number;
+  readonly app?: string;
+  readonly title?: string;
+}
+
+export interface FeedObservedFrameResult {
+  readonly dispatched: boolean;
+  readonly reason?: string;
+  readonly sampleCount: number;
+  readonly latencyMs?: number;
+}
+
 export interface RealtimeReflexController {
   getStatus(): Promise<RealtimeReflexStatusView>;
   configure(req: RealtimeReflexConfigureRequest): Promise<RealtimeReflexActionResult>;
@@ -78,6 +94,8 @@ export interface RealtimeReflexController {
   clearEstop(): Promise<RealtimeReflexActionResult>;
   ensureNativeEngineRunning(): Promise<{ ok: boolean; pid: number | null; error?: string }>;
   tickTierA(params: Record<string, unknown>): Promise<Record<string, unknown>>;
+  /** Feeds a live captured desktop/co-working frame into the native `astra-reflex` engine. */
+  feedObservedFrame(frame: ObservedReflexFrame): Promise<FeedObservedFrameResult>;
   handleAntiCheatLockChanged(locked: boolean): Promise<void>;
   getShmemControlPlane(): ShmemControlPlane;
   recordTelemetrySample(sample: {
@@ -697,6 +715,91 @@ export function createRealtimeReflexHandlers(
     return resp;
   };
 
+  let prevFrameMeanLuma: number | null = null;
+
+  const feedObservedFrame = async (
+    frame: ObservedReflexFrame,
+  ): Promise<FeedObservedFrameResult> => {
+    if (deps.isLocked()) {
+      return { dispatched: false, reason: "vault_locked", sampleCount: recentP2aSamplesMs.length };
+    }
+    if (deps.config.value.handsOff === true) {
+      return { dispatched: false, reason: "hands_off", sampleCount: recentP2aSamplesMs.length };
+    }
+    const cfg = readConfigReflex();
+    if (!cfg.s0ReflexEnabled || estopActive) {
+      return {
+        dispatched: false,
+        reason: estopActive ? "estop_active" : "s0_reflex_disabled",
+        sampleCount: recentP2aSamplesMs.length,
+      };
+    }
+    const substrate = readLiveTrack1Substrate();
+    if (
+      simulatedAntiCheatLock ||
+      substrate?.antiCheatHidLocked === true ||
+      (frame.app && classifyProtectedGame(frame.app).protected)
+    ) {
+      return {
+        dispatched: false,
+        reason: "anticheat_hid_locked",
+        sampleCount: recentP2aSamplesMs.length,
+      };
+    }
+    if (frame.width <= 0 || frame.height <= 0 || frame.luma.length < frame.width * frame.height) {
+      return { dispatched: false, reason: "invalid_frame", sampleCount: recentP2aSamplesMs.length };
+    }
+
+    // Downsample live captured luma into a bounded 3-bpp pixel buffer for native Rust `tick_raw_frame`.
+    const maxW = 32;
+    const maxH = 24;
+    const outW = Math.min(frame.width, maxW);
+    const outH = Math.min(frame.height, maxH);
+    const pixels: number[] = new Array(outW * outH * 3);
+    let sumLuma = 0;
+    let p = 0;
+    for (let y = 0; y < outH; y += 1) {
+      const sy = Math.min(frame.height - 1, Math.floor((y * frame.height) / outH));
+      for (let x = 0; x < outW; x += 1) {
+        const sx = Math.min(frame.width - 1, Math.floor((x * frame.width) / outW));
+        const lum = frame.luma[sy * frame.width + sx] ?? 0;
+        sumLuma += lum;
+        pixels[p] = lum;
+        pixels[p + 1] = lum;
+        pixels[p + 2] = lum;
+        p += 3;
+      }
+    }
+    const meanLuma = outW * outH > 0 ? sumLuma / (outW * outH) : 0;
+    const motionDelta = prevFrameMeanLuma === null ? 0 : Math.abs(meanLuma - prevFrameMeanLuma);
+    prevFrameMeanLuma = meanLuma;
+
+    const resp = await tickTierA({
+      pixels,
+      width: outW,
+      height: outH,
+      bpp: 3,
+      flow_vy: Number(motionDelta.toFixed(2)),
+      ttc_ms: 10_000,
+      modal_alert: false,
+      now_ms: Math.max(0, Math.trunc(frame.atMs)),
+    });
+    if (resp["ok"] === false) {
+      return {
+        dispatched: false,
+        reason: typeof resp["error"] === "string" ? resp["error"] : "tick_failed",
+        sampleCount: recentP2aSamplesMs.length,
+      };
+    }
+    const result = (resp["result"] ?? {}) as Record<string, unknown>;
+    const latencyMs = typeof result["latency_ms"] === "number" ? result["latency_ms"] : undefined;
+    return {
+      dispatched: true,
+      sampleCount: recentP2aSamplesMs.length,
+      ...(latencyMs !== undefined ? { latencyMs } : {}),
+    };
+  };
+
   const handleAntiCheatLockChanged = async (locked: boolean): Promise<void> => {
     if (locked) {
       simulatedLeaseApp = null;
@@ -750,6 +853,7 @@ export function createRealtimeReflexHandlers(
     clearEstop,
     ensureNativeEngineRunning: startNativeEngine,
     tickTierA,
+    feedObservedFrame,
     handleAntiCheatLockChanged,
     getShmemControlPlane: resolveLiveControlPlane,
     recordTelemetrySample,
