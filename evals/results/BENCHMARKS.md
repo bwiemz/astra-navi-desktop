@@ -2994,7 +2994,7 @@ Live RTX PRO 4500 Blackwell GPU (`32 GiB` VRAM, `Qwen3.5-9B-Q4_K_M`, `/usr/local
 
 ---
 
-## 55. Reliability Wave 2: Normal Desktop Full-Duplex Proof & Live RTX PRO 4500 Multistep Reliability (`97.92%`, `N = 3`, `CLM-207`, `2026-12-20`)
+## 55. Reliability Wave 2: Normal Desktop Full-Duplex Proof & Live RTX PRO 4500 Multistep Reliability (`97.92%`, `N = 3`, `CLM-206`, `2026-12-20`)
 
 ### 55.1 Live RTX PRO 4500 Blackwell `multistep` Benchmark (`N = 3`, `48` Case Executions)
 
