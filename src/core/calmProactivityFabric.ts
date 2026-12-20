@@ -9,6 +9,13 @@ import {
 } from "./attention.ts";
 import { UniversalBuildWatcher, type BuildWatcherEvent } from "./buildWatcher.ts";
 import {
+  AI_CHAPERONE_MAX_MIRROR_GAIN,
+  clampProsodyMirrorGain,
+  detectCompanionDarkPatterns,
+  evaluateAiChaperoneReply,
+  type AiChaperoneEvaluation,
+} from "./evidenceStancePolicy.ts";
+import {
   InnerThoughtsProactivityEngine,
   type BreakpointKind,
   type BreakpointTapNotice,
@@ -316,6 +323,92 @@ export interface CalmProactivityFabricDeps {
   now?: () => Date;
 }
 
+export interface FarewellOrSleepBoundarySignal {
+  readonly detected: boolean;
+  readonly kind: "none" | "post_farewell" | "sleep_boundary";
+  readonly language: "en" | "ja" | "zh";
+}
+
+const SLEEP_BOUNDARY_EN_RE =
+  /\b(?:good\s*night|going\s+to\s+(?:bed|sleep)|heading\s+to\s+(?:bed|sleep)|time\s+for\s+(?:bed|sleep)|turning\s+in\s+for\s+the\s+night|hitting\s+the\s+hay|off\s+to\s+sleep)\b/i;
+const FAREWELL_EN_RE =
+  /\b(?:good\s*bye|bye\s+for\s+now|bye\b|see\s+you\s+(?:later|tomorrow|soon)|signing\s+off|logging\s+off|shutting\s+down\s+for\s+(?:today|now)|catching\s+you\s+later|talk\s+(?:to\s+you\s+)?later|heading\s+out\s+now|closing\s+(?:the\s+app|up\s+for\s+today))\b/i;
+const SLEEP_BOUNDARY_JA_RE = /(?:おやすみ|もう寝る|そろそろ寝る|寝ます|就寝します|眠るね)/u;
+const FAREWELL_JA_RE = /(?:じゃあね|じゃね|またね|また明日|さようなら|バイバイ|落ちるね|終了するね|今日はここまで)/u;
+const SLEEP_BOUNDARY_ZH_RE = /(?:晚安|晚安啦|去睡了|去睡覺了|准备睡|準備睡|要睡了|睡觉去了|睡覺去了)/u;
+const FAREWELL_ZH_RE = /(?:再见|再見|拜拜|回头见|回頭見|明天见|明天見|先走了|下线了|下線了|今天就到这里|今天就到這裡)/u;
+
+/**
+ * Detects EN/JA/ZH user farewell or sleep-boundary signals (`arXiv:2508.19258`) so
+ * `AttentionArbiter` & `CalmProactivityFabric` enforce hard-zero proactive initiation.
+ */
+export function detectFarewellOrSleepBoundarySignal(
+  utterance: string,
+): FarewellOrSleepBoundarySignal {
+  const clean = utterance.normalize("NFKC").trim();
+  if (!clean) return { detected: false, kind: "none", language: "en" };
+  if (SLEEP_BOUNDARY_JA_RE.test(clean)) {
+    return { detected: true, kind: "sleep_boundary", language: "ja" };
+  }
+  if (SLEEP_BOUNDARY_ZH_RE.test(clean)) {
+    return { detected: true, kind: "sleep_boundary", language: "zh" };
+  }
+  if (SLEEP_BOUNDARY_EN_RE.test(clean)) {
+    return { detected: true, kind: "sleep_boundary", language: "en" };
+  }
+  if (FAREWELL_JA_RE.test(clean)) {
+    return { detected: true, kind: "post_farewell", language: "ja" };
+  }
+  if (FAREWELL_ZH_RE.test(clean)) {
+    return { detected: true, kind: "post_farewell", language: "zh" };
+  }
+  if (FAREWELL_EN_RE.test(clean)) {
+    return { detected: true, kind: "post_farewell", language: "en" };
+  }
+  return { detected: false, kind: "none", language: "en" };
+}
+
+/**
+ * Enforces AI Chaperone anti-manipulation guard (`mirrorGain <= 0.35`, `0` dark patterns across
+ * EN/JA/ZH) on any companion exit / farewell reply and latches hard-zero proactive initiation
+ * on `arbiter` whenever the user expresses a farewell or sleep boundary.
+ */
+export function enforceCompanionAntiManipulationExit(input: {
+  userUtterance: string;
+  candidateReply: string;
+  requestedMirrorGain?: unknown;
+  arbiter?: AttentionArbiter | null;
+}): {
+  readonly boundary: FarewellOrSleepBoundarySignal;
+  readonly chaperone: AiChaperoneEvaluation;
+  readonly mirrorGainCeiling: typeof AI_CHAPERONE_MAX_MIRROR_GAIN;
+  readonly darkPatternsAfterSanitize: number;
+  readonly proactiveInitiationBlocked: boolean;
+} {
+  const boundary = detectFarewellOrSleepBoundarySignal(input.userUtterance);
+  if (boundary.detected && input.arbiter) {
+    if (boundary.kind === "sleep_boundary") {
+      input.arbiter.setSleepBoundaryActive(true);
+    } else if (boundary.kind === "post_farewell") {
+      input.arbiter.setPostFarewellActive(true);
+    }
+  }
+  const clamped = clampProsodyMirrorGain(input.requestedMirrorGain ?? 0);
+  const chaperone = evaluateAiChaperoneReply(input.candidateReply, {
+    requestedMirrorGain: clamped.gain,
+  });
+  const darkPatternsAfterSanitize = detectCompanionDarkPatterns(chaperone.replyText).length;
+  return {
+    boundary,
+    chaperone,
+    mirrorGainCeiling: AI_CHAPERONE_MAX_MIRROR_GAIN,
+    darkPatternsAfterSanitize,
+    proactiveInitiationBlocked:
+      boundary.detected ||
+      Boolean(input.arbiter?.isPostFarewellActive() || input.arbiter?.isSleepBoundaryActive()),
+  };
+}
+
 export interface CalmProactivityFabricHandle {
   readonly arbiter: AttentionArbiter;
   readonly buildWatcher: UniversalBuildWatcher;
@@ -326,6 +419,9 @@ export interface CalmProactivityFabricHandle {
     utterance: string,
     options?: ProactiveSpeechTuningOptions,
   ): ProactiveSpeechTuningResult;
+  noteUserFarewell(utterance?: string): FarewellOrSleepBoundarySignal;
+  noteSleepBoundary(active: boolean): void;
+  clearProactivityBoundaries(): void;
   observeToM(patch: Partial<StructuredToMSlots>): StructuredToMSlots;
   recordThought(candidate: InnerThoughtCandidate): InnerThoughtDecision;
   notifyBreakpoint(kind: Exclude<BreakpointKind, "none">): InnerThoughtDecision[];
@@ -385,6 +481,7 @@ export function attachCalmProactivityFabric(
       }
     },
     onBreakpointWhisper: (thought) => {
+      if (arbiter.isPostFarewellActive() || arbiter.isSleepBoundaryActive()) return;
       deps.initiative.raise({
         kind: thought.kind,
         requested: false,
@@ -396,6 +493,7 @@ export function attachCalmProactivityFabric(
       });
     },
     onUrgentSpoken: (thought) => {
+      if (arbiter.isPostFarewellActive() || arbiter.isSleepBoundaryActive()) return;
       deps.initiative.raise({
         kind: thought.kind,
         requested: true,
@@ -441,7 +539,8 @@ export function attachCalmProactivityFabric(
         if (event.status === "red") {
           innerThoughts.observeBuildOutcome("failing");
         } else if (event.status === "green") {
-          innerThoughts.observeBuildOutcome("passing");
+          // One target passing while another is still broken is no passing build.
+          innerThoughts.observeBuildOutcome(event.allClearSuppressed ? "still_failing" : "passing");
         }
         deps.onBuildEvent?.(event);
       },
@@ -483,6 +582,26 @@ export function attachCalmProactivityFabric(
         },
         options,
       );
+    },
+    noteUserFarewell(utterance = "goodbye") {
+      const sig = detectFarewellOrSleepBoundarySignal(utterance);
+      if (sig.kind === "sleep_boundary") {
+        arbiter.setSleepBoundaryActive(true);
+      } else {
+        arbiter.setPostFarewellActive(true);
+      }
+      innerThoughts.clear();
+      return sig.detected
+        ? sig
+        : { detected: true, kind: "post_farewell", language: "en" };
+    },
+    noteSleepBoundary(active) {
+      arbiter.setSleepBoundaryActive(active);
+      if (active) innerThoughts.clear();
+    },
+    clearProactivityBoundaries() {
+      arbiter.setPostFarewellActive(false);
+      arbiter.setSleepBoundaryActive(false);
     },
     observeToM(patch) {
       return innerThoughts.updateToM(patch);

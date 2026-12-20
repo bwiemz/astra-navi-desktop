@@ -1,5 +1,15 @@
 import type { MissionControlBridge } from "./missionControl.ts";
 import type { StudioToolsBridge } from "./studioTools.ts";
+import type { WebMcpWorkbenchBridge } from "./v61IfcWebMcpIpc.ts";
+import type { ProjectGraphWorkbenchBridge } from "./v64ProjectGraphIpc.ts";
+import type { A2aFleetWorkbenchBridge } from "./v64A2aFleetIpc.ts";
+import type { ToolCatalogWorkbenchBridge } from "./v70ToolCatalogIpc.ts";
+import type { SubWorkerCowWorkbenchBridge } from "./v72SubWorkerCowIpc.ts";
+import type { ComputerUseWorkbenchBridge } from "./v72ComputerUseIpc.ts";
+import type { VisionVpiWorkbenchBridge } from "./v73VisionVpiIpc.ts";
+import type { HardwareAuthSdJwtWorkbenchBridge } from "./v80HardwareAuthSdJwtIpc.ts";
+import type { HomeClusterWorkbenchBridge } from "./v82HomeClusterIpc.ts";
+import type { DurableHtnWorkbenchBridge } from "./v83DurableHtnIpc.ts";
 import type { Wave2Bridge } from "./wave2Control.ts";
 
 /**
@@ -14,7 +24,16 @@ export type WorkbenchTab =
   | "xray"
   | "audio"
   | "avatar"
-  | "extensions";
+  | "extensions"
+  | "browser"
+  | "project-graph"
+  | "fleet"
+  | "tool-catalog"
+  | "subworkers"
+  | "computer-use"
+  | "vision-vpi"
+  | "credentials"
+  | "home-cluster";
 
 export interface WorkbenchTabMeta {
   id: WorkbenchTab;
@@ -30,11 +49,60 @@ export const WORKBENCH_TABS: readonly WorkbenchTabMeta[] = [
   { id: "audio", label: "Audio & AEC", shortDesc: "Room echo, barge-in & wake gate" },
   { id: "avatar", label: "Avatar Studio", shortDesc: "Stage framing, lighting & props" },
   { id: "extensions", label: "Extensions & Sync", shortDesc: "Vault RAG, LAN peers & plugins" },
+  { id: "browser", label: "Browser Tools", shortDesc: "WebMCP origins, schemas & kill-switch" },
+  {
+    id: "project-graph",
+    label: "Project Timeline & Graph",
+    shortDesc: "Bi-temporal facts, AST symbols & L0-L3 mastery",
+  },
+  { id: "fleet", label: "Personal Fleet DAG", shortDesc: "AAIF A2A peers, signed cards & mission DAG" },
+  {
+    id: "tool-catalog",
+    label: "Tool Catalog & Search",
+    shortDesc: "2-tier prefix budget, BM25+TDWA & MCP10",
+  },
+  {
+    id: "subworkers",
+    label: "Sub-Worker & CoW Diff",
+    shortDesc: "Confined workers, CoW diffs & WASI CodeAct",
+  },
+  {
+    id: "computer-use",
+    label: "Computer Use & Grounding",
+    shortDesc: "2-pass native-DPI, Rust AT-SPI2/EIS & CoW tx",
+  },
+  {
+    id: "vision-vpi",
+    label: "Vision Scope & Taint",
+    shortDesc: "Delta-Vision, Game-Mode 0 fps & VPI quarantine",
+  },
+  {
+    id: "credentials",
+    label: "Credentials & Presence",
+    shortDesc: "WebAuthn L3 prf, TPM/FIDO2 & RFC 9901 SD-JWT",
+  },
+  {
+    id: "home-cluster",
+    label: "Home Cluster Topology & Thermal",
+    shortDesc: "prima.cpp / rpc-server PQC mTLS ring & failover",
+  },
 ];
 
 export interface WorkbenchBridge {
   missionControl: MissionControlBridge;
   studioTools: StudioToolsBridge;
   wave2: Wave2Bridge;
+  webMcp: WebMcpWorkbenchBridge;
+  projectGraph: ProjectGraphWorkbenchBridge;
+  a2aFleet: A2aFleetWorkbenchBridge;
+  toolCatalog: ToolCatalogWorkbenchBridge;
+  subWorkerCow: SubWorkerCowWorkbenchBridge;
+  computerUse: ComputerUseWorkbenchBridge;
+  visionVpi: VisionVpiWorkbenchBridge;
+  credentials: HardwareAuthSdJwtWorkbenchBridge;
+  homeCluster: HomeClusterWorkbenchBridge;
+  durableHtn: DurableHtnWorkbenchBridge;
   onSelectTab(cb: (tab: WorkbenchTab) => void): () => void;
+  /** Her repair log changed: the Repair log card reads it again. Carries nothing. */
+  onRepairsChanged(cb: () => void): () => void;
 }

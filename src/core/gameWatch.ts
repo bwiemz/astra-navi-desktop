@@ -1,6 +1,8 @@
 import { withoutUnseen } from "./unseen.ts";
+import { readdirSync, readFileSync } from "node:fs";
 import { mkdir, readFile, rm } from "node:fs/promises";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
+import { performance } from "node:perf_hooks";
 import { z } from "zod";
 import {
   AntiCheatBoundaryGuard,
@@ -14,6 +16,7 @@ import { gameOnCard } from "./cardWatch.ts";
 import { assertDataDirWritable } from "./dataDirFreeze.ts";
 import { writeFileDurably } from "./durableFile.ts";
 import type { PlatformAdapter } from "./platform/adapter.ts";
+import type { ShmemControlPlane } from "./platform/nativeSubstrate.ts";
 import {
   isWellFormedJson,
   metaText,
@@ -61,8 +64,176 @@ const FileSchema = z.object({
   open: z.unknown().optional(),
 });
 
-/** How often the card is asked. Never more often: each look starts a small program. */
+/** How often the GPU card is polled for play-log tracking. */
 export const LOOK_EVERY_MS = 30_000;
+/** Hard Phase `v7.5` upper bound for OS-event anti-cheat lockout (ms). */
+export const OS_PROCESS_LOCKOUT_BUDGET_MS = 250;
+/** Default rapid Linux `/proc/<pid>/comm` scan interval (zero memory reads; <= 250 ms lockout). */
+export const DEFAULT_LINUX_PROC_SCAN_MS = 50;
+
+export type OsProcessEventSourceKind =
+  | "linux_proc_watcher"
+  | "linux_proc_connector"
+  | "win_etw_wmi"
+  | "macos_nsworkspace"
+  | "injected_hook";
+
+export interface OsProcessEvent {
+  readonly kind: "spawn" | "exit";
+  readonly name: string;
+  readonly pid: number;
+  readonly source: OsProcessEventSourceKind;
+  readonly spawnedAtMs?: number;
+  readonly detectedAtMs?: number;
+}
+
+export interface OsProcessEventSource {
+  start(onEvent: (event: OsProcessEvent) => void): void;
+  stop(): void;
+}
+
+export interface OsProcessMonitorSpec {
+  readonly platform: NodeJS.Platform;
+  readonly primaryMechanism: string;
+  readonly fallbackMechanism: string;
+  readonly budgetMs: number;
+  readonly zeroMemoryReads: true;
+  readonly zeroKernelDrivers: true;
+}
+
+/** Returns the platform-specific OS process-creation event hook contract (`<= 250 ms` lockout). */
+export function buildOsProcessMonitorSpec(
+  platform: NodeJS.Platform = process.platform,
+): OsProcessMonitorSpec {
+  if (platform === "win32") {
+    return {
+      platform,
+      primaryMechanism: "ETW Microsoft-Windows-Kernel-Process (ProcessStart/ProcessStop)",
+      fallbackMechanism: "WMI Win32_ProcessStartTrace / Win32_ProcessStopTrace",
+      budgetMs: OS_PROCESS_LOCKOUT_BUDGET_MS,
+      zeroMemoryReads: true,
+      zeroKernelDrivers: true,
+    };
+  }
+  if (platform === "darwin") {
+    return {
+      platform,
+      primaryMechanism: "NSWorkspace.didLaunchApplicationNotification / didTerminateApplicationNotification",
+      fallbackMechanism: "kqueue EVFILT_PROC NOTE_EXIT + runningApplications delta",
+      budgetMs: OS_PROCESS_LOCKOUT_BUDGET_MS,
+      zeroMemoryReads: true,
+      zeroKernelDrivers: true,
+    };
+  }
+  return {
+    platform,
+    primaryMechanism: "Linux /proc/<pid>/comm rapid event watcher (50 ms) + netlink CN_IDX_PROC PROC_EVENT_EXEC",
+    fallbackMechanism: "Linux /proc/<pid>/comm directory diff (read-only process names, 0 /mem reads)",
+    budgetMs: OS_PROCESS_LOCKOUT_BUDGET_MS,
+    zeroMemoryReads: true,
+    zeroKernelDrivers: true,
+  };
+}
+
+/**
+ * Rapid event-driven Linux `/proc/<pid>/comm` watcher detecting protected anti-cheat process
+ * creation in `<= 250 ms` (typically `20–60 ms`).
+ *
+ * Strictly Anti-Cheat Safe: reads ONLY numeric `/proc/<pid>/comm` process names — NEVER
+ * touches `/proc/<pid>/mem`, `/maps`, `/pagemap`, `/environ`, or `ptrace`.
+ */
+export class LinuxProcRapidWatcher implements OsProcessEventSource {
+  private readonly procRoot: string;
+  private readonly scanIntervalMs: number;
+  private readonly nowMs: () => number;
+  private timer: NodeJS.Timeout | null = null;
+  private readonly seenProtected = new Map<number, string>();
+  private onEvent: ((event: OsProcessEvent) => void) | null = null;
+
+  constructor(
+    options: {
+      procRoot?: string;
+      scanIntervalMs?: number;
+      nowMs?: () => number;
+    } = {},
+  ) {
+    this.procRoot = options.procRoot ?? "/proc";
+    this.scanIntervalMs = Math.max(10, Math.min(125, Math.round(options.scanIntervalMs ?? DEFAULT_LINUX_PROC_SCAN_MS)));
+    this.nowMs = options.nowMs ?? (() => performance.now());
+  }
+
+  start(onEvent: (event: OsProcessEvent) => void): void {
+    this.onEvent = onEvent;
+    if (this.timer) return;
+    this.scanOnce();
+    this.timer = setInterval(() => this.scanOnce(), this.scanIntervalMs);
+    this.timer.unref();
+  }
+
+  stop(): void {
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+    this.seenProtected.clear();
+    this.onEvent = null;
+  }
+
+  /** Performs one read-only `/proc/<pid>/comm` sweep and emits spawn/exit deltas for protected processes. */
+  scanOnce(): void {
+    const listener = this.onEvent;
+    if (!listener) return;
+    let entries: string[];
+    try {
+      entries = readdirSync(this.procRoot);
+    } catch {
+      return;
+    }
+
+    const currentProtected = new Map<number, string>();
+    for (const entry of entries) {
+      if (!/^\d+$/.test(entry)) continue;
+      const pid = Number.parseInt(entry, 10);
+      if (!Number.isSafeInteger(pid) || pid <= 0) continue;
+      let comm: string;
+      try {
+        comm = readFileSync(join(this.procRoot, entry, "comm"), "utf8").trim();
+      } catch {
+        continue;
+      }
+      if (!comm) continue;
+      if (classifyProtectedGame(comm).protected) {
+        currentProtected.set(pid, comm);
+      }
+    }
+
+    const detectedAtMs = this.nowMs();
+    for (const [pid, name] of currentProtected) {
+      if (!this.seenProtected.has(pid)) {
+        this.seenProtected.set(pid, name);
+        listener({
+          kind: "spawn",
+          name,
+          pid,
+          source: "linux_proc_watcher",
+          detectedAtMs,
+        });
+      }
+    }
+    for (const [pid, name] of [...this.seenProtected.entries()]) {
+      if (!currentProtected.has(pid)) {
+        this.seenProtected.delete(pid);
+        listener({
+          kind: "exit",
+          name,
+          pid,
+          source: "linux_proc_watcher",
+          detectedAtMs,
+        });
+      }
+    }
+  }
+}
 /** How many looks in a row make a game started, or ended. */
 const LOOKS_TO_BELIEVE = 2;
 const KEEP_MS = 60 * 24 * 60 * 60 * 1000;
@@ -147,6 +318,18 @@ export interface GameWatchOptions {
   adapter?: PlatformAdapter;
   /** Optional shared Anti-Cheat Safe Game Mode boundary guard (created automatically if omitted). */
   antiCheatGuard?: AntiCheatBoundaryGuard;
+  /** Optional `ANHF v2` `ShmemControlPlane` mirrored atomically on anti-cheat lockout. */
+  shmemControlPlane?: ShmemControlPlane | null;
+  /** Optional OS process-creation event source (ETW/WMI, Linux proc watcher, macOS NSWorkspace). */
+  processEventSource?: OsProcessEventSource | null;
+  /** Enable live Linux `/proc/<pid>/comm` rapid watcher (`<= 250 ms` lockout). Defaults to `true` on Linux when `look` is not mocked. */
+  enableLiveOsProcessWatch?: boolean;
+  /** Custom `/proc` root for deterministic filesystem watcher tests (defaults to `"/proc"`). */
+  procRoot?: string;
+  /** Custom Linux rapid scan cadence in ms (default `50` ms, clamped `10..125` ms). */
+  linuxProcScanMs?: number;
+  /** Fired immediately when an OS process event locks out a protected anti-cheat process. */
+  onAntiCheatProcessLockout?: (event: OsProcessEvent & { lockoutMs: number }) => void;
   /** Optional Monitor-2 / Mobile Station HUD router shifted automatically while a game runs. */
   hudRouter?: GameModeHudRouter;
   /** Optional opt-in Core-0 background helper affinity/priority pinning controller. */
@@ -179,17 +362,78 @@ export class GameWatch {
   private missing = 0;
   private timer: NodeJS.Timeout | null = null;
   private looking = false;
+  private detectorAnswered = false;
   /** The next look is the first since she started. */
   private firstLook = false;
   /** Goes up at every stop, so a look that was under way then knows it is not wanted. */
   private runs = 0;
   private writeChain: Promise<void> = Promise.resolve();
   private readonly lanFailoverListeners = new Set<GameModeLanFailoverListener>();
+  private processWatcher: OsProcessEventSource | null = null;
+  private readonly eventLockedPids = new Map<number, string>();
+  private lastAntiCheatLockoutMs: number | null = null;
 
   constructor(options: GameWatchOptions) {
     this.options = options;
     this.guard =
-      options.antiCheatGuard ?? new AntiCheatBoundaryGuard({ now: options.now });
+      options.antiCheatGuard ??
+      new AntiCheatBoundaryGuard({
+        now: options.now,
+        shmemControlPlane: options.shmemControlPlane,
+      });
+    if (options.shmemControlPlane) {
+      this.guard.attachShmemControlPlane(options.shmemControlPlane);
+    }
+  }
+
+  /** Returns the platform OS process-event monitoring specification for `<= 250 ms` anti-cheat lockouts. */
+  processMonitorSpec(): OsProcessMonitorSpec {
+    return buildOsProcessMonitorSpec(process.platform);
+  }
+
+  /** Returns the most recently measured OS-event anti-cheat lockout latency in ms, or `null`. */
+  lastOsEventLockoutMs(): number | null {
+    return this.lastAntiCheatLockoutMs;
+  }
+
+  /**
+   * Handles a live or injected OS process spawn/exit event (`<= 250 ms` fail-closed path):
+   * immediately locks virtual HID + flips SHM `ANTICHEAT_HID_LOCKED` (`< 10 µs`) and tears
+   * down capture handles on ANY protected kernel anti-cheat process spawn, without waiting
+   * for the `30,000 ms` GPU polling loop!
+   */
+  handleOsProcessEvent(event: OsProcessEvent): { locked: boolean; lockoutMs: number } {
+    const startMs = performance.now();
+    const detectedAtMs = event.detectedAtMs ?? startMs;
+    const spawnedAtMs = event.spawnedAtMs ?? detectedAtMs;
+    const cleanName = cleanGameName(event.name);
+    if (event.kind === "spawn") {
+      if (classifyProtectedGame(event.name).protected || classifyProtectedGame(cleanName).protected) {
+        this.eventLockedPids.set(event.pid, cleanName);
+        this.guard.enterGame(cleanName, { fullscreen: true, pid: event.pid });
+        const lockoutMs = Math.max(0, performance.now() - spawnedAtMs);
+        this.lastAntiCheatLockoutMs = lockoutMs;
+        if (this.options.onAntiCheatProcessLockout) {
+          this.tell(() =>
+            this.options.onAntiCheatProcessLockout?.({
+              ...event,
+              name: cleanName,
+              detectedAtMs,
+              lockoutMs,
+            }),
+          );
+        }
+        return { locked: true, lockoutMs };
+      }
+      return { locked: this.guard.isVirtualHidLocked(), lockoutMs: 0 };
+    }
+
+    // kind === "exit"
+    this.eventLockedPids.delete(event.pid);
+    if (this.eventLockedPids.size === 0 && !this.playing && !this.arriving) {
+      this.guard.exitGame();
+    }
+    return { locked: this.guard.isVirtualHidLocked(), lockoutMs: 0 };
   }
 
   /** Subscribes to fullscreen game LAN GPU failover transitions alongside VRAM yield. */
@@ -258,6 +502,23 @@ export class GameWatch {
     // A game already running when she starts is believed at the first look: waiting
     // for a second would leave a minute in which she might speak up over it.
     this.firstLook = true;
+    const enableLiveWatcher =
+      this.options.enableLiveOsProcessWatch ??
+      (this.options.look === undefined && process.platform === "linux");
+    if (this.options.processEventSource) {
+      this.processWatcher = this.options.processEventSource;
+      this.processWatcher.start((ev) => {
+        this.handleOsProcessEvent(ev);
+      });
+    } else if (enableLiveWatcher) {
+      this.processWatcher = new LinuxProcRapidWatcher({
+        procRoot: this.options.procRoot,
+        scanIntervalMs: this.options.linuxProcScanMs,
+      });
+      this.processWatcher.start((ev) => {
+        this.handleOsProcessEvent(ev);
+      });
+    }
     void this.look();
   }
 
@@ -265,6 +526,11 @@ export class GameWatch {
   async stop(): Promise<void> {
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
+    if (this.processWatcher) {
+      this.processWatcher.stop();
+      this.processWatcher = null;
+    }
+    this.eventLockedPids.clear();
     this.runs += 1;
     const wasPlaying = this.playing;
     if (this.playing) {
@@ -373,6 +639,11 @@ export class GameWatch {
     return this.sessions;
   }
 
+  /** True when the latest finished look's detector answered; false before any look or after one that failed. */
+  answered(): boolean {
+    return this.detectorAnswered;
+  }
+
   /** One look at the card. Public so that tests can drive it; the app uses the timer. */
   async look(): Promise<void> {
     if (this.looking) return;
@@ -385,9 +656,17 @@ export class GameWatch {
         (adapter
           ? (): Promise<string | null> => adapter.gameDetector.activeFullscreenGame()
           : gameOnCard);
-      const found = await detect().catch(() => null);
+      let found: string | null = null;
+      let didAnswer = false;
+      try {
+        found = await detect();
+        didAnswer = true;
+      } catch {
+        // A detector that fails is read as "no game", but not as an answer.
+      }
       // Stopped while the card was being asked: the answer is for nobody.
       if (run !== this.runs) return;
+      this.detectorAnswered = didAnswer;
       this.take(found === null ? null : cleanGameName(found), this.now());
     } finally {
       this.looking = false;
@@ -399,7 +678,7 @@ export class GameWatch {
     const other = game !== null && game !== this.playing?.game ? game : null;
     if (other === null) {
       this.arriving = null;
-      if (!this.playing && this.guard.isVirtualHidLocked()) {
+      if (!this.playing && this.eventLockedPids.size === 0 && this.guard.isVirtualHidLocked()) {
         this.guard.exitGame();
       }
     } else if (this.arriving?.game === other) {
@@ -428,7 +707,9 @@ export class GameWatch {
       this.playing = null;
       this.missing = 0;
       const minutes = Math.round((ended.lastSeen.getTime() - ended.since.getTime()) / 60_000);
-      this.guard.exitGame();
+      if (this.eventLockedPids.size === 0) {
+        this.guard.exitGame();
+      }
       this.options.hudRouter?.setGameState(false);
       void this.options.corePinning?.restoreAll().catch(() => undefined);
       void this.save();

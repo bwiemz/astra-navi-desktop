@@ -8,6 +8,7 @@ import {
   collectConfigRedactionLists,
   collectMcpEnvSecrets,
   collectMcpRedactionLists,
+  FORBIDDEN_BUNDLE_FIELDS,
   formatSupportBundleJson,
   redactSupportText,
   scrubCredentialTokens,
@@ -268,6 +269,19 @@ describe("redacted support bundle", () => {
     expect(() =>
       assertSupportBundleSafe(JSON.stringify({ err: "ghp_123456789012345678901234" })),
     ).toThrow(/unredacted API token/);
+  });
+
+  it("stories are never in a support bundle", () => {
+    for (const key of ["stories", "stories.enc"]) {
+      expect(FORBIDDEN_BUNDLE_FIELDS).toContain(key);
+      expect(() =>
+        assertSupportBundleSafe(
+          JSON.stringify({
+            nested: { [key]: [{ goal: "the inventory build", fix: "his words" }] },
+          }),
+        ),
+      ).toThrow(`forbidden field "${key}"`);
+    }
   });
 
   it("collectConfigRedactionLists scrubs what a user connected a plugin to (tokens, passwords, URLs)", () => {

@@ -709,18 +709,17 @@ describe("R1 Runtime — Tier 1 Feature Coverage (F1.1–F1.5)", () => {
           hasXdotool: true,
           hasWtype: false,
         }),
-      ).toBe("python");
+      ).toBe("native");
 
       expect(
         handsMod.selectLinuxHandsBackend({
           hasPython: true,
           hasScript: true,
-          nativeBin: "/tmp/linux-hands",
+          nativeBin: null,
           hasXdotool: true,
           hasWtype: false,
-          preferNative: true,
         }),
-      ).toBe("native");
+      ).toBe("python");
 
       expect(
         handsMod.selectLinuxHandsBackend({

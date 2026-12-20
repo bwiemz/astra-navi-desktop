@@ -56,14 +56,47 @@ export {
 export { CalendarConnector, type CalendarConnectorOptions } from "./calendar.ts";
 export { TranscriptConnector, type TranscriptConnectorOptions } from "./transcripts.ts";
 export {
+  computeDHash64,
+  computeTextFrameHash64,
+  DEFAULT_VISUAL_RETENTION_DAYS,
+  DHASH_DEDUP_HAMMING_THRESHOLD,
+  formatDHash64Hex,
+  hammingDistance64,
+  MAX_SINGLE_VISUAL_THUMBNAIL_BYTES,
+  MAX_VISUAL_RETENTION_DAYS,
+  MAX_VISUAL_THUMBNAIL_RING_BYTES,
+  MIN_VISUAL_RETENTION_DAYS,
   SCREEN_TIMELINE_INTERVAL_MS,
   ScreenTimelineConnector,
+  VISUAL_EPISODIC_COMPARTMENT_ID,
+  VISUAL_EPISODIC_DB_FILE,
+  VISUAL_EPISODIC_THUMBS_SEALED_FILE,
   type ActiveWindowInfo,
   type ObserveOutcome,
   type ScreenTimelineConnectorOptions,
   type ScreenTimelineEntry,
   type ScreenTimelineObserver,
+  type VisualCaptureResult,
+  type VisualEpisodicFrameInput,
+  type VisualEpisodicRecord,
+  type VisualEpisodicStatus,
+  type VisualErasureResult,
+  type VisualPixelBuffer,
+  type VisualPreGateVerdict,
 } from "./screenTimeline.ts";
+export {
+  isValidIban,
+  isValidLuhn,
+  scrubVisualEpisodicPii,
+  scrubVisualEpisodicPiiSync,
+  tryCreateLocalOnnxPiiSession,
+  verifyPinnedOnnxModelFile,
+  type VisualPiiOnnxRunner,
+  type VisualPiiOnnxSpan,
+  type VisualPiiRedactionCounts,
+  type VisualPiiScrubOptions,
+  type VisualPiiScrubResult,
+} from "./visualPiiScrubber.ts";
 export { registerMemorySubsystem, type MemorySubsystemDeps } from "../memoryExport.ts";
 
 /** What a purge removed. */

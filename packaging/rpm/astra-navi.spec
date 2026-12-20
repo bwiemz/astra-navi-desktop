@@ -2,7 +2,7 @@
 # Canonical App ID: app.astranavi.Desktop
 # Privacy posture: Local-first on-device inference & encrypted local memory; zero telemetry by default.
 
-%global upstream_version 1.0.0-beta.2
+%global upstream_version 1.0.0-beta.6
 %global app_id app.astranavi.Desktop
 %global debug_package %{nil}
 %global __brp_strip %{nil}
@@ -14,7 +14,7 @@
 %endif
 
 Name:           astra-navi-desktop
-Version:        1.0.0~beta.2
+Version:        1.0.0~beta.6
 Release:        1%{?dist}
 Summary:        Local-first AI desktop companion with 3D VRM/MMD avatar
 
@@ -95,6 +95,18 @@ appstream-util validate-relax --nonet %{buildroot}%{_metainfodir}/%{app_id}.meta
 %{_datadir}/icons/hicolor/256x256/apps/%{app_id}.png
 
 %changelog
+* Sat Dec 19 2026 Astra Navi Contributors <maintainers@astranavi.app> - 1.0.0~beta.6-1
+- Astra Navi Desktop 1.0.0-beta.6 (Roadmap v8.0-v8.3 complete, redeemable SLIP-0039 vault recovery, phone-compatible hybrid PQC TLS 1.3, real WebAuthn/FIDO2 hardware auth, real duplex TTS & executionEngineProfile wiring, real PQC-TLS Home-Cluster streaming with <2s local failover, and beginner-friendly Guided Setup + illustrated docs)
+
+* Fri Dec 18 2026 Astra Navi Contributors <maintainers@astranavi.app> - 1.0.0~beta.5-1
+- Astra Navi Desktop 1.0.0-beta.5 (Roadmap v7.0-v7.5 complete with sub-350ms TTC/KV, smart-turn-v3 ONNX & 200+ deferred tools, 6-class provenance & HippoRAG-2/MemR3, WASI-0.3 Memp skills & visual episodic memory, 4K 2-pass grounding + Rust AT-SPI2/EIS + CoW build_fix & CodeAct, Game-Mode delta-vision & VPI quarantine, CPU ONNX span verifier, DR-OPE bandit proactivity, prosody VRM + thin 2D Android XR Glimmer HUD, 60-120 Hz reflex engine, Pre-v8 Reliability Sprint, v3.0.0 Astra Navi chibi avatar + anime rim shader, and Pre-v8 Entry Gates G8.0/G8.2/G8.3)
+
+* Fri Dec 18 2026 Astra Navi Contributors <maintainers@astranavi.app> - 1.0.0~beta.4-1
+- Astra Navi Desktop 1.0.0-beta.4 (Roadmap v6.0-v6.4 complete with 32/32 mounted desktop controls, real @matter/main smart-home, CI Quint+Verus+Z3 formal verification, Dreaming 3.0 DurableUn, Household 4-partition vaults, 4-device continuity, Bi-Temporal Project Graph + RepoGraph AST + Fading Co-Pilot, AAIF A2A Personal Fleet, §39 N=3 RTX PRO 4500 proof, and Pre-v7 Entry Gates G7.2-G7.4)
+
+* Wed Dec 16 2026 Astra Navi Contributors <maintainers@astranavi.app> - 1.0.0~beta.3-1
+- Astra Navi Desktop 1.0.0-beta.3 (unified main/next, Audit Findings #1-#4 + #289/#292 fixes, dual-field CLAIMS honesty CI gate, agent-blind held-out attack harness, fresh N=3 248-case GPU baseline)
+
 * Tue Dec 15 2026 Astra Navi Contributors <maintainers@astranavi.app> - 1.0.0~beta.2-1
 - Astra Navi Desktop 1.0.0-beta.2 (Skydive co-working, pre-emission truth verification, GPU neural animation, durable SDFT, hardened release signing)
 

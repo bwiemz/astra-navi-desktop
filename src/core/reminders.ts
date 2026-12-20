@@ -131,7 +131,12 @@ export type Settled = { due: Date } | { problem: string };
  * in her head. When they roughly agree, the one that looks like what a person says
  * wins; when they do not, nothing is set and she is told to choose.
  */
-export function settleWhen(when: WhenInput & { daily?: boolean }, now: Date): Settled {
+export function settleWhen(
+  when: WhenInput & { daily?: boolean },
+  now: Date,
+  /** The tool her problem text tells her to call again; `move` must never name set_reminder. */
+  tool: "set_reminder" | "move" = "set_reminder",
+): Settled {
   const byMinutes = fromMinutes(when, now);
   const byClock = fromClock(when, now);
   if (!byMinutes && !byClock) {
@@ -144,8 +149,13 @@ export function settleWhen(when: WhenInput & { daily?: boolean }, now: Date): Se
   // A daily reminder is for a time of day, so the clock time is the one that was meant.
   if (when.daily === true) return { due: byClock };
   if (Math.abs(byMinutes.getTime() - byClock.getTime()) > sameMomentMs(when.in_minutes ?? 0)) {
+    // From a move, "call set_reminder again" would make a second reminder and leave the old one.
+    const [done, again] =
+      tool === "move"
+        ? ["moved", "Call reminders again with the same move id and"]
+        : ["set", "Call set_reminder again with"];
     return {
-      problem: `Nothing was set: in_minutes (${when.in_minutes}, which is ${stamp(byMinutes)}) and at (${stamp(byClock)}) are different times. Call set_reminder again with only the one Captain actually said: for "in N minutes" leave at empty; for a clock time or a date set in_minutes to 0.`,
+      problem: `Nothing was ${done}: in_minutes (${when.in_minutes}, which is ${stamp(byMinutes)}) and at (${stamp(byClock)}) are different times. ${again} only the one Captain actually said: for "in N minutes" leave at empty; for a clock time or a date set in_minutes to 0.`,
     };
   }
   // People say "in 20 minutes" and "at half past five": round numbers. The other value
@@ -170,6 +180,10 @@ export class ReminderStore {
   /** With an `EncryptedStore` the reminders are kept sealed, as `reminders.enc`. */
   private readonly sealed: SealedDocument | null;
   private readonly onDue: (reminder: Reminder, lateByMs: number) => void;
+  /** The store's one clock, in ms: firing, the timer, `createdAt` and moves all read it. */
+  private readonly nowMs: () => number;
+  /** Saves one payload; by default the file, sealed or plain. */
+  private readonly write: (payload: string) => Promise<void>;
   private reminders: Reminder[] = [];
   private timer: NodeJS.Timeout | null = null;
   private writeChain: Promise<void> = Promise.resolve();
@@ -178,11 +192,25 @@ export class ReminderStore {
   constructor(
     file: string,
     onDue: (reminder: Reminder, lateByMs: number) => void,
-    options: { encryptedStore?: EncryptedStore } = {},
+    options: {
+      encryptedStore?: EncryptedStore;
+      /** The clock, as `Date.now` reads it (the default). */
+      now?: () => number;
+      /** The save seam, for tests; nothing in src passes it. */
+      write?: (payload: string) => Promise<void>;
+    } = {},
   ) {
     this.file = file;
     this.sealed = options.encryptedStore ? new SealedDocument(file, options.encryptedStore) : null;
     this.onDue = onDue;
+    // Read Date.now at each call, not once here, so a clock faked after construction still counts.
+    this.nowMs = options.now ?? (() => Date.now());
+    this.write = options.write ?? ((payload) => this.writeFile(payload));
+  }
+
+  /** The store's clock, for a caller that settles a time against it. */
+  now(): Date {
+    return new Date(this.nowMs());
   }
 
   /** Loads saved reminders and starts watching the clock. */
@@ -228,14 +256,14 @@ export class ReminderStore {
   }
 
   async add(text: string, due: Date, daily = false): Promise<Reminder> {
-    const trimmed = text.replace(/\s+/g, " ").trim();
+    const trimmed = tidyText(text);
     if (!trimmed) throw new Error("A reminder needs to say what it is for.");
     const reminder: Reminder = {
       id: randomBytes(3).toString("hex"),
-      text: trimmed.slice(0, 300),
+      text: trimmed,
       dueAt: due.toISOString(),
       daily,
-      createdAt: new Date().toISOString(),
+      createdAt: this.now().toISOString(),
     };
     this.reminders.push(reminder);
     try {
@@ -258,9 +286,49 @@ export class ReminderStore {
     return true;
   }
 
+  /**
+   * Moves a reminder to a new time, new words, or both. It keeps its id, `createdAt` and
+   * whether it repeats; blank words keep the old words. Not saved means not moved.
+   */
+  async reschedule(
+    id: string,
+    change: { due?: Date; text?: string },
+  ): Promise<{ ok: true; reminder: Reminder } | { ok: false; reason: "not-found" | "not-saved" }> {
+    // A one-off that has fired is gone from the list, so it is not found, never re-added.
+    const reminder = this.reminders.find((other) => other.id === id);
+    if (!reminder) return { ok: false, reason: "not-found" };
+    const before = { dueAt: reminder.dueAt, text: reminder.text };
+    const after = {
+      dueAt: change.due ? change.due.toISOString() : reminder.dueAt,
+      text: tidyText(change.text ?? "") || reminder.text,
+    };
+    reminder.dueAt = after.dueAt;
+    reminder.text = after.text;
+    try {
+      await this.persist();
+    } catch {
+      // fire() may have delivered it while the write was out: a one-off is then gone and a
+      // daily one has moved on to tomorrow. Put the old values back only if it is untouched.
+      const still = this.reminders.find((other) => other.id === id);
+      if (still && still.dueAt === after.dueAt && still.text === after.text) {
+        still.dueAt = before.dueAt;
+        still.text = before.text;
+      }
+      this.schedule();
+      // The disk may now hold neither; save what is kept. Queued before returning, so the
+      // caller's flush() waits for it.
+      void this.persist().catch((error: unknown) =>
+        console.warn("[reminders] could not save:", error),
+      );
+      return { ok: false, reason: "not-saved" };
+    }
+    this.schedule();
+    return { ok: true, reminder: { ...reminder } };
+  }
+
   /** Delivers everything that is due, then waits for the next one. */
   private fire(): void {
-    const now = Date.now();
+    const now = this.nowMs();
     const due = this.reminders.filter((reminder) => Date.parse(reminder.dueAt) <= now);
     for (const reminder of due) {
       const dueAt = Date.parse(reminder.dueAt);
@@ -298,22 +366,28 @@ export class ReminderStore {
       return soonest === null || at < soonest ? at : soonest;
     }, null);
     if (next === null) return;
-    const wait = Math.max(0, Math.min(next - Date.now(), CHECK_EVERY_MS));
+    const wait = Math.max(0, Math.min(next - this.nowMs(), CHECK_EVERY_MS));
     this.timer = setTimeout(() => this.fire(), wait);
   }
 
+  /** Saves the list as it is now, after any save already under way, whether or not that failed. */
   private persist(): Promise<void> {
     const payload = JSON.stringify({ version: 1, reminders: this.reminders }, null, 2);
-    this.writeChain = this.writeChain
-      .catch(() => undefined)
-      .then(async () => {
-        if (this.sealed) {
-          await this.sealed.write(payload);
-          return;
-        }
-        await mkdir(dirname(this.file), { recursive: true });
-        await writeFileDurably(this.file, payload);
-      });
+    this.writeChain = this.writeChain.catch(() => undefined).then(() => this.write(payload));
     return this.writeChain;
   }
+
+  private async writeFile(payload: string): Promise<void> {
+    if (this.sealed) {
+      await this.sealed.write(payload);
+      return;
+    }
+    await mkdir(dirname(this.file), { recursive: true });
+    await writeFileDurably(this.file, payload);
+  }
+}
+
+/** Words as a reminder keeps them: one line, at most 300 characters; "" when there are none. */
+function tidyText(text: string): string {
+  return text.replace(/\s+/g, " ").trim().slice(0, 300);
 }

@@ -20,6 +20,12 @@ export const NATIVE_VOICE_IPC_CHANNELS = {
   liveRoomCalibrationRun: "voice:live-room-calibration-run",
   voiceStudioPackBuild: "voice:studio-pack-build",
   voiceStudioPackValidate: "voice:studio-pack-validate",
+  smartTurnStatus: "voice:smart-turn-status",
+  smartTurnConfigure: "voice:smart-turn-configure",
+  duplexVoiceStatus: "voice:duplex-status",
+  duplexVoiceConfigure: "voice:duplex-configure",
+  duplexVoiceProbe: "voice:duplex-probe",
+  duplexVoiceTaskResolve: "voice:duplex-task-resolve",
 } as const;
 
 export type NativeVoiceIpcChannel =
@@ -353,4 +359,142 @@ export interface VoiceStudioPackResultView {
   filesWritten: string[];
   violations: string[];
   message: string;
+}
+
+// --- Phase v7.0: Smart Turn v3 ONNX Audio Endpointing IPC Contracts -------
+
+export interface SmartTurnConfigureRequest {
+  /** Turn-completion sigmoid probability threshold (`0.35..0.95`). */
+  completeThreshold?: number;
+  /** Enable subtle non-interrupting avatar nods on hesitation holds (`> 600 ms`). */
+  holdNodEnabled?: boolean;
+}
+
+export interface SmartTurnStatusView {
+  modelId: string;
+  revision: string;
+  spdxLicense: string;
+  onnxOnDisk: boolean;
+  onnxSessionLoaded: boolean;
+  activeSource: "onnx-int8" | "prosody-lexical-fallback";
+  p50CpuMs: number | null;
+  p95CpuMs: number | null;
+  lastInferenceMs: number | null;
+  inferenceCount: number;
+  completeThreshold: number;
+  hesitationThreshold: number;
+  holdNodEnabled: boolean;
+  holdNodTriggerMs: number;
+  holdEventsCount: number;
+  commitCount: number;
+  lastDecision: "continue" | "commit" | "hold-hesitation" | null;
+  lastProbability: number | null;
+}
+
+// --- Phase v8.1 Track 1: Policy-Split Thinker-Talker Full-Duplex Voice ---
+
+export type DuplexTalkerBackendKind =
+  | "llama-server-audio-speech"
+  | "llama-server-audio-speech-hibiki-mimi"
+  | "apache2-streaming-pcm-cascade"
+  | "unavailable";
+
+export type DuplexInputPipelineMode =
+  | "cascaded-smart-turn-v3"
+  | "native-libmtmd-audio-in";
+
+export type DuplexPreferredTalkerMode =
+  | "auto"
+  | "http-audio-speech"
+  | "apache2-pcm-cascade";
+
+export type GanderTaskResolveAction = "cancel" | "supersede" | "keep_reflex";
+
+export interface DuplexVoiceProbeResult {
+  endpointUrl: string;
+  reachable: boolean;
+  audioSpeechSupported: boolean;
+  audioTranscriptionsSupported: boolean;
+  hibikiMimiDetected: boolean;
+  serverHeader: string | null;
+  latencyMs: number;
+  probedAtMs: number;
+  detail: string;
+}
+
+export interface DuplexVoiceConfigureRequest {
+  enabled?: boolean;
+  bargeIn?: boolean;
+  speechEndpointUrl?: string;
+  hibikiMimiByoOptIn?: boolean;
+  noisyRoomAutoFallback?: boolean;
+  preferredTalkerMode?: DuplexPreferredTalkerMode;
+}
+
+export interface DuplexTaskResolveRequest {
+  action: GanderTaskResolveAction;
+  reason?: string;
+  supersedeReflex?: boolean;
+}
+
+export interface DuplexTaskResolveResult {
+  ok: boolean;
+  action: GanderTaskResolveAction;
+  speechHalted: boolean;
+  bargeInStopMs: number;
+  reflexPreserved: boolean;
+  reflexHalted: boolean;
+  cancelledAsyncTasks: number;
+  shmemControlEpoch: number;
+  shmemSafetyFlags: number;
+  reason: string;
+}
+
+export interface DuplexShmemStatusView {
+  attached: boolean;
+  controlEpoch: number;
+  safetyFlags: number;
+  leaseState: number;
+  takeoverAbortActive: boolean;
+  antiCheatLocked: boolean;
+  voicePauseActive: boolean;
+  reflexPreservedCount: number;
+  reflexSuppressedCount: number;
+  activeAsyncTasks: number;
+  lastTaskResolveAction: GanderTaskResolveAction | null;
+}
+
+export interface DuplexVoiceStatusView {
+  enabled: boolean;
+  bargeInEnabled: boolean;
+  activeTalkerBackend: DuplexTalkerBackendKind;
+  activeTtsEngineName: string;
+  realTtsBackendAvailable: boolean;
+  unavailableReason: string | null;
+  preferredTalkerMode: DuplexPreferredTalkerMode;
+  inputPipelineMode: DuplexInputPipelineMode;
+  speechEndpointUrl: string;
+  speechEndpointProbe: DuplexVoiceProbeResult | null;
+  hibikiMimiByoOptIn: boolean;
+  hibikiMimiLicense: "CC-BY-4.0 (BYO opt-in only, never bundled)";
+  noisyRoomAutoFallback: boolean;
+  noisyRoomMaxErrorDeltaPt: number;
+  noisyRoomErrorDeltaPt: number;
+  noisyRoomFallbackTriggered: boolean;
+  noisyRoomFallbackReason: string | null;
+  ttfaTargetMs: number;
+  bargeInTargetMs: number;
+  ttfaP50Ms: number | null;
+  ttfaP95Ms: number | null;
+  lastTtfaMs: number | null;
+  bargeInP50Ms: number | null;
+  bargeInP95Ms: number | null;
+  lastBargeInStopMs: number | null;
+  turnsCompleted: number;
+  bargeInCount: number;
+  turnEosCutoffCount: number;
+  ambientToolEscalationsBlocked: number;
+  strippedControlArtifactsCount: number;
+  shmemDuplex: DuplexShmemStatusView;
+  updatedAtMs: number;
 }

@@ -8,6 +8,7 @@ import {
   redactAmbientHaSecrets,
 } from "./ambientPresence.ts";
 import { redactCommunityKeysForSupportBundle } from "./communityPublisherKeys.ts";
+import type { CrashpadSummary } from "./crashSummary.ts";
 import type { SelfCheckResult } from "./selfCheck.ts";
 import {
   redactWasmKvTelemetry,
@@ -60,6 +61,8 @@ export interface SupportBundleInput {
   communityKeys?: Parameters<typeof redactCommunityKeysForSupportBundle>[0];
   /** Optional T-3 WASM plugin KV telemetry (redacted to aggregate counts & bytes only). */
   wasmKvTelemetry?: Parameters<typeof redactWasmKvTelemetry>[0];
+  /** Optional local zero-PII Crashpad summaries (every field re-scrubbed before inclusion). */
+  crashpadSummaries?: readonly CrashpadSummary[];
 }
 
 export interface RedactedSupportBundle {
@@ -88,6 +91,7 @@ export interface RedactedSupportBundle {
   recentErrors: string[];
   communityKeys?: RedactedCommunityKeysSupportView;
   wasmKvTelemetry?: RedactedWasmKvTelemetry;
+  crashpadSummaries?: CrashpadSummary[];
   redactionsApplied: number;
 }
 
@@ -151,6 +155,9 @@ export const FORBIDDEN_BUNDLE_FIELDS = [
   "open_loops",
   "scrapbook",
   "sharedScrapbook",
+  // C1 shared stories: his words and the errors they were about, sealed in stories.enc.
+  "stories",
+  "stories.enc",
   // Passive episodes & episodic graph / context pulse (strictly local-only).
   "passiveEpisodes",
   "passive_episodes",
@@ -163,6 +170,9 @@ export const FORBIDDEN_BUNDLE_FIELDS = [
   "staticBio",
   "tonePreferences",
   "displayPreferences",
+  // Phase 9 E1 practice lessons and their attempts (sealed at rest, never exported in diagnostics).
+  "lessons",
+  "lessons.enc",
   // T-3 WASM KV/WS tokens, O-1 IDE bridge tokens, T-6b publisher keys & dev pins, R-5 Tailscale/mesh identifiers.
   "wasmKv",
   "wasmPluginKv",
@@ -1583,6 +1593,19 @@ export function buildRedactedSupportBundle(input: SupportBundleInput): RedactedS
       : {}),
     ...(input.wasmKvTelemetry !== undefined
       ? { wasmKvTelemetry: redactWasmKvTelemetry(input.wasmKvTelemetry) }
+      : {}),
+    ...(input.crashpadSummaries !== undefined && input.crashpadSummaries.length > 0
+      ? {
+          crashpadSummaries: input.crashpadSummaries.slice(-20).map((s) => ({
+            dumpId: scrub(s.dumpId),
+            crashedModule: scrub(s.crashedModule),
+            version: scrub(s.version),
+            exceptionCode: scrub(s.exceptionCode),
+            topFrames: s.topFrames.slice(0, 16).map((f) => scrub(f)),
+            timestampIso: s.timestampIso,
+            scrubbed: true as const,
+          })),
+        }
       : {}),
     redactionsApplied,
   };

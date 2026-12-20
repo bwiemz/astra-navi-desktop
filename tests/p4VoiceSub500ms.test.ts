@@ -581,6 +581,132 @@ describe("P4-2 Track 2: Sub-500ms Conversational Voice & #sec-voice Control Cent
       await listener.dispose();
     });
 
+    it("the listener passes when his speech ended to onUtterance", async () => {
+      const stamp = 1_800_000_000_000;
+      const nowSpy = vi.spyOn(Date, "now").mockReturnValue(stamp);
+      const heard: Array<{ speechEndAt?: number; calledAt: number }> = [];
+      const gate = new MoonshineV2StreamingGate({
+        tier: "small",
+        hopMs: 96,
+        windowMs: 2_000,
+        autoFlushOnSilence: false,
+        decodeWindow: async () => "what time is it?",
+      });
+      const detector = new SmartTurnV3EndpointDetector({ pauseTriggerMs: 180, maxHoldMs: 1_400 });
+      const evaluate = detector.evaluate.bind(detector);
+      let committedSilenceMs = -1;
+      detector.evaluate = async (input) => {
+        const decision = await evaluate(input);
+        if (decision.decision === "commit") committedSilenceMs = input.silenceMs;
+        // The detector took 300 ms: that time must not be taken off his speech end.
+        nowSpy.mockReturnValue(stamp + 300);
+        return decision;
+      };
+      const listener = new Listener({
+        cacheDir: tmpdir(),
+        language: null,
+        endpointDetector: detector,
+        streamingAsrGate: gate,
+        onState: () => undefined,
+        onSpeechStart: () => undefined,
+        onUtterance: (_text, _sttMs, _speaker, _stats, meta) =>
+          heard.push({ ...meta, calledAt: Date.now() }),
+        onError: (msg) => {
+          throw new Error(msg);
+        },
+      });
+      const internal = listener as unknown as {
+        models: Promise<unknown>;
+        loadedModels: unknown;
+        vadState: unknown;
+      };
+      let speechMode = true;
+      const stubModels = {
+        vad: async () => ({
+          output: { data: new Float32Array([speechMode ? 0.92 : 0.02]) },
+          stateN: internal.vadState,
+        }),
+        transcribe: async () => ({ text: "what time is it?" }),
+      };
+      internal.models = Promise.resolve(stubModels);
+      internal.loadedModels = stubModels;
+
+      listener.feed(makeTonePcm(0.416, 16_000, 240, 175, 0.25, 0.12));
+      await vi.waitFor(() => {
+        expect(gate.latestText).toBe("what time is it?");
+      });
+      speechMode = false;
+      listener.feed(new Float32Array(7 * 512));
+
+      await vi.waitFor(() => {
+        expect(heard).toHaveLength(1);
+      });
+      // The commit time minus the trailing silence that had to pass before it.
+      expect(committedSilenceMs).toBeGreaterThan(0);
+      expect(heard[0]?.speechEndAt).toBe(stamp - committedSilenceMs);
+      expect(heard[0]?.speechEndAt).toBeLessThanOrEqual(heard[0]?.calledAt ?? 0);
+      await listener.dispose();
+    });
+
+    it("the utterance meta carries when his speech began", async () => {
+      const startStamp = 1_800_000_000_000;
+      const endStamp = startStamp + 4_000;
+      const nowSpy = vi.spyOn(Date, "now").mockReturnValue(startStamp);
+      const heard: Array<{ speechStartAt?: number; speechEndAt?: number }> = [];
+      const gate = new MoonshineV2StreamingGate({
+        tier: "small",
+        hopMs: 96,
+        windowMs: 2_000,
+        autoFlushOnSilence: false,
+        decodeWindow: async () => "what time is it?",
+      });
+      const detector = new SmartTurnV3EndpointDetector({ pauseTriggerMs: 180, maxHoldMs: 1_400 });
+      const listener = new Listener({
+        cacheDir: tmpdir(),
+        language: null,
+        endpointDetector: detector,
+        streamingAsrGate: gate,
+        onState: () => undefined,
+        onSpeechStart: () => undefined,
+        onUtterance: (_text, _sttMs, _speaker, _stats, meta) => heard.push({ ...meta }),
+        onError: (msg) => {
+          throw new Error(msg);
+        },
+      });
+      const internal = listener as unknown as {
+        models: Promise<unknown>;
+        loadedModels: unknown;
+        vadState: unknown;
+      };
+      let speechMode = true;
+      const stubModels = {
+        vad: async () => ({
+          output: { data: new Float32Array([speechMode ? 0.92 : 0.02]) },
+          stateN: internal.vadState,
+        }),
+        transcribe: async () => ({ text: "what time is it?" }),
+      };
+      internal.models = Promise.resolve(stubModels);
+      internal.loadedModels = stubModels;
+
+      // The clock reads startStamp while the first voiced frame is detected.
+      listener.feed(makeTonePcm(0.416, 16_000, 240, 175, 0.25, 0.12));
+      await vi.waitFor(() => {
+        expect(gate.latestText).toBe("what time is it?");
+      });
+      // Seconds later the silence arrives: the clock has moved on.
+      nowSpy.mockReturnValue(endStamp);
+      speechMode = false;
+      listener.feed(new Float32Array(7 * 512));
+
+      await vi.waitFor(() => {
+        expect(heard).toHaveLength(1);
+      });
+      expect(heard[0]?.speechStartAt).toBe(startStamp);
+      expect(heard[0]?.speechStartAt).toBeLessThanOrEqual(heard[0]?.speechEndAt ?? 0);
+      await listener.dispose();
+    });
+
     it("registers OnnxVoice Kokoro-82M session in ResourceGovernor.onnxPool and evicts cleanly after 5-min idle", async () => {
       const gov = new ResourceGovernor();
       let engineDisposed = false;
@@ -612,18 +738,23 @@ describe("P4-2 Track 2: Sub-500ms Conversational Voice & #sec-voice Control Cent
 
     it("keeps HUB_MODEL_PINS untouched (6 entries) and fails closed on unverified opt-in voice pins", async () => {
       expect(Object.keys(HUB_MODEL_PINS)).toHaveLength(6);
-      expect(HELPER_MODEL_KEYS).toHaveLength(7);
+      expect(HELPER_MODEL_KEYS).toHaveLength(8);
 
       expect(OPT_IN_VOICE_HELPER_KEYS).toEqual([
         "smartTurnV3",
         "moonshineV2Streaming",
       ]);
       expect(OPT_IN_VOICE_HELPER_SPECS.smartTurnV3.pinId).toBe("smart-turn-v3-int8");
-      expect(describeOptInVoiceHelper("smartTurnV3").upstreamPinVerified).toBe(false);
+      expect(describeOptInVoiceHelper("smartTurnV3").upstreamPinVerified).toBe(true);
+      expect(isOptInVoiceModelPinVerified("smart-turn-v3-int8")).toBe(true);
+      expect(assertOptInVoiceModelPinDownloadAllowed("smart-turn-v3-int8").revision).toBe(
+        "f766f81d3cfdf7737ac64aad813d91bbfd56bf93",
+      );
 
       for (const pin of Object.values(OPT_IN_VOICE_MODEL_PINS)) {
         expect(pin.optInOnly).toBe(true);
         expect(pin.defaultEnabled).toBe(false);
+        if (pin.id === "smart-turn-v3-int8") continue;
         expect(isOptInVoiceModelPinVerified(pin.id)).toBe(false);
         expect(() => assertOptInVoiceModelPinDownloadAllowed(pin.id)).toThrow(/unverified/i);
       }
@@ -647,7 +778,7 @@ describe("P4-2 Track 2: Sub-500ms Conversational Voice & #sec-voice Control Cent
 
       const placeholderRefused = await loadVerifiedByoVoiceOnnx({
         path: modelPath,
-        expectedSha256: OPT_IN_VOICE_MODEL_PINS["smart-turn-v3-int8"].file.sha256,
+        expectedSha256: OPT_IN_VOICE_MODEL_PINS["moonshine-v2-streaming-small"].file.sha256,
         consentGranted: true,
         allowedRoot: dir,
       });
@@ -745,7 +876,11 @@ describe("P4-2 Track 2: Sub-500ms Conversational Voice & #sec-voice Control Cent
           onMicAudio: (samples: Float32Array) => void;
           onSpeakingChange: (speaking: boolean) => void;
           onLevel: (level: number) => void;
-          onPlaybackScheduled?: (ack: { chunkId?: number; text?: string }) => void;
+          onPlaybackScheduled?: (ack: {
+            chunkId?: number;
+            text?: string;
+            phase?: string;
+          }) => void;
         }) => VoiceIOLike;
       }
       const { VoiceIO } = await importRenderer<VoiceModule>("src/renderer/src/voice.ts");
@@ -838,7 +973,7 @@ describe("P4-2 Track 2: Sub-500ms Conversational Voice & #sec-voice Control Cent
         target["AudioContext"] = MockAudioContext;
         target["AudioWorkletNode"] = MockWorkletNode;
 
-        const scheduledAcks: { chunkId?: number; text?: string }[] = [];
+        const scheduledAcks: { chunkId?: number; text?: string; phase?: string }[] = [];
         const levels: number[] = [];
         const speakingChanges: boolean[] = [];
 
@@ -885,6 +1020,9 @@ describe("P4-2 Track 2: Sub-500ms Conversational Voice & #sec-voice Control Cent
 
         expect(levels.some((v) => v > 0)).toBe(true);
         expect(scheduledAcks.some((a) => a.chunkId === 42 && a.text === "Ready.")).toBe(true);
+        // The hearing record tells the two apart by this field; it was dropped once on the way.
+        expect(scheduledAcks.some((a) => a.chunkId === 42 && a.phase === "scheduled")).toBe(true);
+        expect(scheduledAcks.some((a) => a.chunkId === 42 && a.phase === "started")).toBe(true);
         expect(speakingChanges.at(-1)).toBe(false);
 
         voice.stopPlayback(25);

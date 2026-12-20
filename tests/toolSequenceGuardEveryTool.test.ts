@@ -152,6 +152,8 @@ const EVERY_TOOL: Record<ToolName, Row> = {
   // visual-taint latch's, which is stricter than this guard.
   [TOOLS.writeFile]: { call: { path: "notes.txt", content: "x" }, role: "neutral" },
   [TOOLS.remember]: { call: { text: "likes tea" }, role: "neutral" },
+  [TOOLS.saveTask]: { call: { name: "x" }, role: "neutral" },
+  [TOOLS.lessonPractice]: { call: { name: "x" }, role: "neutral" },
   [TOOLS.recall]: { call: { query: "tea" }, role: "neutral" },
   [TOOLS.forget]: { call: { id: "m1" }, role: "neutral" },
   [TOOLS.findApps]: { call: { query: "editor" }, role: "neutral" },
@@ -159,6 +161,8 @@ const EVERY_TOOL: Record<ToolName, Row> = {
   [TOOLS.shipStatus]: { call: {}, role: "neutral" },
   [TOOLS.setReminder]: { call: { text: "tea", when: "in 5 minutes" }, role: "neutral" },
   [TOOLS.reminders]: { call: { action: "list" }, role: "neutral" },
+  // It reads the project's build logs and git branch name on this computer, and sends nothing.
+  [TOOLS.watchBuild]: { call: { project: "Orbit" }, role: "neutral" },
   [TOOLS.planMission]: { call: { goal: "tidy the downloads folder" }, role: "neutral" },
   [TOOLS.missions]: { call: { action: "list" }, role: "neutral" },
   [TOOLS.deckLog]: { call: { text: "made tea" }, role: "neutral" },
@@ -170,6 +174,12 @@ const EVERY_TOOL: Record<ToolName, Row> = {
   [TOOLS.lockScreen]: { call: {}, role: "neutral" },
   [TOOLS.selfCheck]: { call: {}, role: "neutral" },
   [TOOLS.tidyStorage]: { call: {}, role: "neutral" },
+  // G24: a retry or a stop of a repair reads nothing private and sends nothing out.
+  [TOOLS.repairPart]: {
+    call: { action: "stop", part: "Voice (background service)" },
+    role: "neutral",
+    also: [[{ action: "retry", part: "Brain" }, "neutral"]],
+  },
   [TOOLS.operate]: { call: { action: "controls", window: "Editor" }, role: "neutral" },
   [TOOLS.borrowPhoneCamera]: { call: { purpose: "read a label" }, role: "neutral" },
   [TOOLS.activateSkill]: { call: { action: "list" }, role: "neutral" },

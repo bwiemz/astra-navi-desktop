@@ -138,6 +138,12 @@ export interface MoodStreamOptions {
    * its own. A line of hers that starts this way is not shown.
    */
   sideMarks?: readonly string[];
+  /**
+   * When true, enforces Astra's single leading mood invariant per turn: drops any duplicate
+   * mid-reply `[[mood]]` emission and emits a fallback `"neutral"` mood before the first text
+   * chunk if the model omitted its leading tag.
+   */
+  singleMoodPerTurn?: boolean;
 }
 
 export interface MoodStreamSink {
@@ -381,13 +387,17 @@ export class MoodStream {
   private sentenceVerifier: PreEmitSentenceVerifier | null = null;
   private sentenceBuf = "";
   private currentSentencePrefix = "";
+  private escalatedSentencePrefix = "";
   private sentenceHoldActive = false;
   private sentencePendingMoods: Mood[] = [];
   private sentencePendingPostures: PostureHint[] = [];
   private sentencePendingCharacterStates: CharacterStateFrame[] = [];
+  private readonly singleMoodPerTurn: boolean;
+  private turnMoodEmitted = false;
 
   constructor(sink: MoodStreamSink, options: MoodStreamOptions = {}) {
     this.sink = sink;
+    this.singleMoodPerTurn = options.singleMoodPerTurn === true;
     const rawMarks = (options.sideMarks ?? []).filter((mark) => mark.length > 0);
     // Always include internal wire `[session context]` marker so relocated dynamic KV tails
     // can never leak to users even when callers omit explicit sideMarks.
@@ -524,7 +534,7 @@ export class MoodStream {
    * verification buffer WITHOUT invoking `sink.text` or `sink.mood`, returning the exact
    * candidate text and moods for post-generation verification before any UI/TTS emission.
    */
-  drainHeld(): { text: string; moods: Mood[] } {
+  drainHeld(): { text: string; moods: Mood[]; escalatedSentencePrefix?: string } {
     this.drain(true);
     if (!this.muted) this.send(this.unsure);
     this.releaseWatched();
@@ -538,7 +548,11 @@ export class MoodStream {
     this.afterThought = false;
     this.inlineBuf = "";
     this.trimNextSpace = false;
-    return { text: this.bufferedText, moods: [...this.bufferedMoods] };
+    return {
+      text: this.bufferedText,
+      moods: [...this.bufferedMoods],
+      ...(this.escalatedSentencePrefix ? { escalatedSentencePrefix: this.escalatedSentencePrefix } : {}),
+    };
   }
 
   /**
@@ -572,7 +586,13 @@ export class MoodStream {
     this.bufferedCharacterStates = [];
 
     for (const mood of moodsToEmit) {
+      if (this.singleMoodPerTurn && this.turnMoodEmitted) continue;
       this.sink.mood(mood);
+      this.turnMoodEmitted = true;
+    }
+    if (this.singleMoodPerTurn && !this.turnMoodEmitted && finalText.trim().length > 0) {
+      this.sink.mood("neutral");
+      this.turnMoodEmitted = true;
     }
     for (const posture of posturesToEmit) {
       this.sink.posture?.(posture);
@@ -607,6 +627,7 @@ export class MoodStream {
     this.watched = "";
     this.lineStart = "";
     this.emittedAnything = false;
+    this.turnMoodEmitted = false;
     this.atLineStart = true;
     this.droppingLine = false;
     this.afterThought = false;
@@ -616,6 +637,7 @@ export class MoodStream {
     this.sentenceVerifier = null;
     this.sentenceBuf = "";
     this.currentSentencePrefix = "";
+    this.escalatedSentencePrefix = "";
     this.sentenceHoldActive = false;
     this.sentencePendingMoods = [];
     this.sentencePendingPostures = [];
@@ -869,10 +891,21 @@ export class MoodStream {
     this.stripInline(text, false);
   }
 
+  private ensureFallbackMoodBeforeText(text: string): void {
+    if (this.singleMoodPerTurn && !this.turnMoodEmitted && text.trim().length > 0) {
+      this.sink.mood("neutral");
+      this.turnMoodEmitted = true;
+    }
+  }
+
   private flushPendingSentenceMeta(): void {
     if (this.sentencePendingMoods.length > 0) {
       const moods = this.sentencePendingMoods.splice(0);
-      for (const mood of moods) this.sink.mood(mood);
+      for (const mood of moods) {
+        if (this.singleMoodPerTurn && this.turnMoodEmitted) continue;
+        this.sink.mood(mood);
+        this.turnMoodEmitted = true;
+      }
     }
     if (this.sentencePendingPostures.length > 0) {
       const postures = this.sentencePendingPostures.splice(0);
@@ -890,9 +923,13 @@ export class MoodStream {
     this.bufferedMoods.push(...this.sentencePendingMoods);
     this.bufferedPostures.push(...this.sentencePendingPostures);
     this.bufferedCharacterStates.push(...this.sentencePendingCharacterStates);
+    if (this.currentSentencePrefix) {
+      this.escalatedSentencePrefix = this.currentSentencePrefix;
+    }
     this.sentenceVerifier = null;
     this.sentenceBuf = "";
     this.currentSentencePrefix = "";
+    this.escalatedSentencePrefix ||= "";
     this.sentenceHoldActive = false;
     this.sentencePendingMoods = [];
     this.sentencePendingPostures = [];
@@ -938,6 +975,7 @@ export class MoodStream {
           this.sentenceBuf = this.sentenceBuf.slice(safeAdvance.emittedLen);
           this.advanceSentencePrefix(safeChunk);
           this.flushPendingSentenceMeta();
+          this.ensureFallbackMoodBeforeText(safeChunk);
           this.emittedAnything = true;
           this.sink.text(safeChunk);
         }
@@ -950,6 +988,7 @@ export class MoodStream {
             this.sentenceBuf = "";
             this.advanceSentencePrefix(tail);
             this.flushPendingSentenceMeta();
+            this.ensureFallbackMoodBeforeText(tail);
             this.emittedAnything = true;
             this.sink.text(tail);
           }
@@ -970,6 +1009,7 @@ export class MoodStream {
       this.currentSentencePrefix = "";
       this.sentenceHoldActive = false;
       this.flushPendingSentenceMeta();
+      this.ensureFallbackMoodBeforeText(segment);
       this.emittedAnything = true;
       this.sink.text(segment);
     }
@@ -1044,6 +1084,7 @@ export class MoodStream {
       this.drainSentenceGate(false);
       return;
     }
+    this.ensureFallbackMoodBeforeText(out);
     this.emittedAnything = true;
     this.lastEmittedChar = out[out.length - 1] ?? "";
     this.sink.text(out);
@@ -1086,12 +1127,20 @@ export class MoodStream {
           : Object.hasOwn(MOOD_ALIASES, name)
             ? (MOOD_ALIASES[name] ?? "neutral")
             : "neutral";
-        if (this.holdingForVerification) {
-          this.bufferedMoods.push(resolvedMood);
-        } else if (this.sentenceVerifier !== null && (!this.emittedAnything || this.sentenceBuf.length > 0)) {
-          this.sentencePendingMoods.push(resolvedMood);
-        } else {
-          this.sink.mood(resolvedMood);
+        const alreadyHasTurnMood =
+          this.singleMoodPerTurn &&
+          (this.turnMoodEmitted ||
+            this.bufferedMoods.length > 0 ||
+            this.sentencePendingMoods.length > 0);
+        if (!alreadyHasTurnMood) {
+          if (this.holdingForVerification) {
+            this.bufferedMoods.push(resolvedMood);
+          } else if (this.sentenceVerifier !== null && (!this.emittedAnything || this.sentenceBuf.length > 0)) {
+            this.sentencePendingMoods.push(resolvedMood);
+          } else {
+            this.sink.mood(resolvedMood);
+            this.turnMoodEmitted = true;
+          }
         }
         // Drop the tag and the single space or newline that usually follows it.
         this.held = this.held.slice(close + 2).replace(/^[ \t]?\r?\n?/, "");

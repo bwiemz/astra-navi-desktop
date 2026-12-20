@@ -182,7 +182,7 @@ describe("EM1 Opaque-Box E2E Harness Smoke Suite", () => {
 
     const storeMod = await probeContractTarget(CONTRACT_TARGETS.store);
     expect(typeof storeMod["HerStore"]).toBe("function");
-    expect(storeMod["LAYOUT_VERSION"]).toBe(6);
+    expect(storeMod["LAYOUT_VERSION"]).toBe(7);
 
     await expect(
       probeTargetModule("src/core/__e2e_nonexistent_contract__.ts", "NonexistentContract", [

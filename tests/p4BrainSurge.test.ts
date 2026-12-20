@@ -331,7 +331,9 @@ describe("P4-1 (1): Recency-safe formatting & constraint preference surfacing", 
       await localBrain.whenIdle();
       const prompt = localRig.calls[0]?.text ?? "";
       expect(prompt).toContain("[your notes]");
-      expect(prompt).toContain("- (preference) Captain wants any steps given as a numbered list, never as a paragraph.");
+      expect(prompt).toContain(
+        "- (saved preference — apply in your reply) Captain wants any steps given as a numbered list, never as a paragraph.",
+      );
       expect(prompt).not.toContain("Mira");
       expect(prompt).not.toContain("TAINTED_PREF");
       expect(prompt).not.toContain("IMPORTED_PREF");

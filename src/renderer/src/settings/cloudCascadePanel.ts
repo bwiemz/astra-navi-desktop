@@ -507,7 +507,13 @@ export function mountCloudCascadePanel(
       llamaVramEnvelope.textContent = `VRAM Envelope: ${formatVramGb(totalVramGb)} (${vramTierLabel}) — Below 24 GB workstation envelope; keep off or use standard local brain to protect VRAM headroom.`;
     }
 
-    if (llamaStatus?.running) {
+    if (llamaStatus?.standIn) {
+      // G23: her built-in engine answers while this server won't start; named, never the server.
+      llamaBadge.className = "p3-badge p3-badge-warn";
+      llamaBadge.textContent = "Built-in engine · standing in";
+      llamaStatusLine.className = "p3-status";
+      llamaStatusLine.textContent = `${llamaStatus.standIn.line} To try the server again, use Retry on Mission Control's Repair log.`;
+    } else if (llamaStatus?.running) {
       llamaBadge.className = "p3-badge p3-badge-ok";
       llamaBadge.textContent = `Running · 127.0.0.1:${llamaStatus.port ?? "?"}`;
       llamaStatusLine.className = "p3-status p3-status-ok";

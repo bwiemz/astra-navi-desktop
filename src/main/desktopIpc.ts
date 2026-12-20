@@ -15,6 +15,7 @@ import type { Brain } from "../core/brain.ts";
 import type { ConfigStore } from "../core/config.ts";
 import type { AttachedDaemonClient } from "../daemon/attachedClient.ts";
 import { classifyDroppedPath, deriveCalendarNameFromPath, inspectDroppedFile } from "../core/dropRouter.ts";
+import { drawnSideOf, type StageDrawnSide } from "../shared/stageCrop.ts";
 import type { ExclusionPolicy } from "../core/exclusionPolicy.ts";
 import type { Initiative } from "../core/initiative.ts";
 import type { QuarantinedReader } from "../core/quarantinedReader.ts";
@@ -39,12 +40,20 @@ import type {
 } from "../shared/ipc.ts";
 import { detectMotionClipFormat } from "../shared/avatarMotion.ts";
 import { clampModelFraming } from "../shared/spatialStage.ts";
+import {
+  parseStageReachGeometry,
+  parseStageUiOpenState,
+  type StageAnchor,
+  type StageReachGeometry,
+  type StageUiOpenState,
+} from "../shared/workPresence.ts";
+import { registerApprovalPreviewIpc } from "./approvalPreviewIpc.ts";
 import type { VoiceController } from "./voiceControl.ts";
 import { sanitizeExternalOpenUrl } from "./windowSecurity.ts";
 
 /**
  * What her own desktop window may ask of the main process. Only messages coming from
- * `mainWindow.webContents` are accepted, channel by channel.
+ * the stage page's contents are accepted, channel by channel.
  */
 
 export interface DesktopIpcDeps {
@@ -52,6 +61,8 @@ export interface DesktopIpcDeps {
   fromMainWindow(event: Electron.IpcMainEvent | Electron.IpcMainInvokeEvent): boolean;
   appState(showNotice: boolean): AppState;
   sendPresence(): void;
+  sendToWindow?(channel: string, payload?: unknown): void;
+  isLocked?(): boolean;
   resetTyped(): void;
   noteTyped(): void;
   brain(): Brain | null;
@@ -69,12 +80,14 @@ export interface DesktopIpcDeps {
     path?: string;
   }): void;
   onMicHotplugState?(state: MicHotplugState): void;
+  /** Forgets the fast voice memory ("make that fifteen"): he has typed the brain a turn. */
+  clearFastFollowUps?(): void;
   attachedClient?(): AttachedDaemonClient | null;
   workspaceDir?: string;
   privateDirs?: readonly string[];
   voice: VoiceController;
   interruptBrain(): void;
-  resizeWindow(layout: WindowLayout): void;
+  resizeWindow(layout: WindowLayout, anchor?: StageAnchor, drawn?: StageDrawnSide): void;
   setClickThrough?(on: boolean): void;
   setSilhouettePassThrough?(passThrough: boolean): void;
   setQuietForOneHour?(active: boolean): Promise<void> | void;
@@ -93,7 +106,12 @@ export interface DesktopIpcDeps {
   revokeAllGrants?():
     | Promise<{ ok: boolean; revokedCount: number; activeCount: number; elapsedMs: number }>
     | { ok: boolean; revokedCount: number; activeCount: number; elapsedMs: number };
+  triggerReflexHudEstop?(reason?: string): Promise<unknown>;
   missionAction?(action: "pause" | "resume" | "cancel", missionId: string): Promise<void>;
+  /** Work presence: her hand is in place, her arm geometry, and what of her window is open. */
+  onWorkPresenceReady?(targetId: string): void;
+  onReachGeometry?(geometry: StageReachGeometry): void;
+  onUiOpenState?(state: StageUiOpenState): void;
   openSettings(): void;
   importModel(): Promise<void>;
   importModelFile?(
@@ -108,6 +126,18 @@ export interface DesktopIpcDeps {
     mcpEnvSecrets?: readonly string[];
     credentialSecrets?: readonly string[];
   };
+}
+
+/**
+ * Single sanctioned `shell.openExternal` entrypoint for main-process IPC handlers.
+ * Always validates `url` through `sanitizeExternalOpenUrl` (blocking non-HTTPS/HTTP,
+ * credentials, loopback, link-local, and RFC-1918 targets) before invoking Electron.
+ */
+export async function openSanitizedExternalUrl(url: unknown): Promise<string | null> {
+  const safeUrl = sanitizeExternalOpenUrl(url);
+  if (!safeUrl) return null;
+  await shell.openExternal(safeUrl);
+  return safeUrl;
 }
 
 export function registerDesktopIpc(deps: DesktopIpcDeps): void {
@@ -138,12 +168,15 @@ export function registerDesktopIpc(deps: DesktopIpcDeps): void {
     const bounded = text.slice(0, 20_000);
     const localBrain = deps.brain();
     if (localBrain) {
-      localBrain.send(bounded);
+      // A preview is not his turn, so it leaves the memory. Attached, the daemon clears its own.
+      if (deps.clearFastFollowUps && !localBrain.isDryRunMode()) deps.clearFastFollowUps();
+      // The window draws the detail card under her reply (8B-3b).
+      localBrain.send(bounded, { showsCards: true });
       return;
     }
     const remote = deps.attachedClient?.();
     if (remote) {
-      void remote.sendChat({ text: bounded }).catch((error: unknown) => {
+      void remote.sendChat({ text: bounded, showsCards: true }).catch((error: unknown) => {
         console.warn("[attached-daemon] chat.send failed:", error);
       });
     }
@@ -169,6 +202,29 @@ export function registerDesktopIpc(deps: DesktopIpcDeps): void {
         });
       }
     }
+  });
+  registerApprovalPreviewIpc({
+    assertMainWindow: (event) => {
+      if (!fromMainWindow(event)) throw new Error("Not allowed from here.");
+    },
+    getBrain: () => deps.brain(),
+    getAttachedClient: () => deps.attachedClient?.() ?? null,
+    isHandsOff: () => config.value.handsOff === true,
+    isLocked: () => deps.isLocked?.() === true,
+    answerPermission: (id, decision) => {
+      const localBrain = deps.brain();
+      if (localBrain) {
+        localBrain.answerPermission(id, decision);
+        return;
+      }
+      const remote = deps.attachedClient?.();
+      if (remote) {
+        void remote.answerPermission(id, decision).catch((error: unknown) => {
+          console.warn("[attached-daemon] permission.answer failed:", error);
+        });
+      }
+    },
+    sendToMainWindow: deps.sendToWindow,
   });
 
   ipcMain.on("voice:listen", (event, on: unknown) => {
@@ -201,18 +257,28 @@ export function registerDesktopIpc(deps: DesktopIpcDeps): void {
         ? Math.trunc(rec["chunkId"])
         : undefined;
     const text = typeof rec["text"] === "string" ? rec["text"].slice(0, 500) : undefined;
+    const phase =
+      rec["phase"] === "scheduled" || rec["phase"] === "started" ? rec["phase"] : undefined;
     deps.voice.ackPlaybackStart({
       ...(chunkId !== undefined ? { chunkId } : {}),
       ...(text !== undefined ? { text } : {}),
+      ...(phase !== undefined ? { phase } : {}),
       startedAtMs,
       durationMs,
     });
   });
+  ipcMain.on("voice:playback-stopped", (event, raw: unknown) => {
+    if (!fromMainWindow(event) || typeof raw !== "object" || raw === null) return;
+    const at = (raw as Record<string, unknown>)["at"];
+    if (typeof at !== "number" || !Number.isFinite(at)) return;
+    deps.voice.playbackStopped(at);
+  });
 
-  ipcMain.on("window:layout", (event, layout: unknown) => {
+  ipcMain.on("window:layout", (event, layout: unknown, anchor: unknown, drawn: unknown) => {
     if (!fromMainWindow(event)) return;
     if (layout === "compact" || layout === "balloon" || layout === "log") {
-      deps.resizeWindow(layout);
+      // RB45: the corner her window keeps; anything but exactly "top" is the usual bottom.
+      deps.resizeWindow(layout, anchor === "top" ? "top" : "bottom", drawnSideOf(drawn));
     }
   });
   // The conversation log: the latest exchanges of earlier sessions, when those are kept.
@@ -427,6 +493,23 @@ export function registerDesktopIpc(deps: DesktopIpcDeps): void {
     void Promise.resolve(deps.setLiveSubtitlesEnabled?.(enabled)).catch((error: unknown) =>
       console.warn("[stage] live-subtitles update failed:", error),
     );
+  });
+  // Work presence: geometry and booleans only; anything that does not parse is dropped.
+  ipcMain.on("stage:work-presence-ready", (event, raw: unknown) => {
+    if (!fromMainWindow(event) || typeof raw !== "object" || raw === null) return;
+    const { targetId } = raw as { targetId?: unknown };
+    if (typeof targetId !== "string" || targetId.length === 0 || targetId.length > 64) return;
+    deps.onWorkPresenceReady?.(targetId);
+  });
+  ipcMain.on("stage:reach-geometry", (event, raw: unknown) => {
+    if (!fromMainWindow(event)) return;
+    const geometry = parseStageReachGeometry(raw);
+    if (geometry) deps.onReachGeometry?.(geometry);
+  });
+  ipcMain.on("stage:ui-open-state", (event, raw: unknown) => {
+    if (!fromMainWindow(event)) return;
+    const state = parseStageUiOpenState(raw);
+    if (state) deps.onUiOpenState?.(state);
   });
   ipcMain.handle("chat:clear-context-taint", async (event): Promise<{ cleared: boolean }> => {
     if (!fromMainWindow(event)) throw new Error("Not allowed from here.");
@@ -892,4 +975,28 @@ export function registerDesktopIpc(deps: DesktopIpcDeps): void {
       return deps.revokeAllGrants();
     },
   );
+
+  // Stage HUD fail-safe Emergency Reflex E-Stop: strictly gated to the main companion window
+  // via `fromMainWindow(event)` and intentionally permitted even while the encrypted vault is locked.
+  ipcMain.handle("reflex:hud-estop", async (event, rawReason?: unknown): Promise<unknown> => {
+    if (!fromMainWindow(event)) {
+      return {
+        ok: false,
+        code: "UNTRUSTED_WINDOW",
+        message: "Refused reflex HUD E-Stop from non-companion window.",
+      };
+    }
+    const safeReason =
+      typeof rawReason === "string" && rawReason.trim().length > 0
+        ? rawReason.trim().slice(0, 120)
+        : "stage_hud_reflex_estop";
+    if (!deps.triggerReflexHudEstop) {
+      return {
+        ok: true,
+        code: "REFLEX_ESTOP_ENGAGED",
+        message: "Stage HUD fail-safe reflex E-Stop acknowledged.",
+      };
+    }
+    return deps.triggerReflexHudEstop(safeReason);
+  });
 }

@@ -9,6 +9,7 @@ import {
   type RequestSummary,
   stringField,
   TOOLS,
+  watchFor,
 } from "./permissions.ts";
 import { describeCheck, describeCondition } from "./standingOrders.ts";
 
@@ -101,6 +102,17 @@ export function describeRequest(
         detail: `${stringField(input, "query") ?? ""}${stringField(input, "where") === "conversations" ? " (in past conversations)" : ""}`,
         note: null,
       };
+    case TOOLS.repairPart:
+      return stringField(input, "action") === "retry"
+        ? {
+            title:
+              (stringField(input, "part") ?? "").trim().toLowerCase() === "brain"
+                ? "Try her own brain again?"
+                : "Try repairing this again?",
+            detail: stringField(input, "part") ?? "",
+            note: null,
+          }
+        : { title: "Stop this repair?", detail: stringField(input, "part") ?? "", note: null };
     case TOOLS.tidyStorage:
       return {
         title: "Delete what she keeps but does not use?",
@@ -186,14 +198,37 @@ export function describeRequest(
         note: `For ${when}${record["daily"] === true ? ", repeating every day" : ""}.`,
       };
     }
-    case TOOLS.reminders:
+    case TOOLS.reminders: {
+      // A call with both cancel and move is a cancel: the handler does that first.
+      const moveId = (stringField(input, "move") ?? "").trim();
+      if (moveId !== "" && (stringField(input, "cancel") ?? "").trim() === "") {
+        const record = (typeof input === "object" && input !== null ? input : {}) as Record<
+          string,
+          unknown
+        >;
+        const minutes = record["in_minutes"];
+        // An empty at beside in_minutes 0 (local models send every field) names no time.
+        const when =
+          typeof minutes === "number" && minutes > 0
+            ? `in ${minutes} minutes`
+            : `at ${stringField(input, "at")?.trim() || "an unstated time"}`;
+        const words = (stringField(input, "text") ?? "").trim();
+        return {
+          title: "Move this reminder?",
+          detail: moveId,
+          note: `New time: ${when}.${words !== "" ? ` New words: ${words}` : ""}`,
+        };
+      }
       return {
         title: (stringField(input, "cancel") ?? "").startsWith("w-")
           ? "Cancel this standing order?"
-          : "Cancel this reminder?",
+          : (stringField(input, "cancel") ?? "").startsWith("cmt-")
+            ? "Cancel this build watch?"
+            : "Cancel this reminder?",
         detail: stringField(input, "cancel") ?? "",
         note: null,
       };
+    }
     case TOOLS.keepWatch: {
       const order = orderFor(input);
       return {
@@ -208,6 +243,14 @@ export function describeRequest(
         note: null,
       };
     }
+    case TOOLS.watchBuild:
+      return {
+        title: "Watch a build",
+        // The project's name only: its folder is the user's business, and kept sealed.
+        detail:
+          watchFor(input)?.projectName ?? (stringField(input, "project") || "the Unreal project"),
+        note: null,
+      };
     case TOOLS.missions:
       if (missionToResume(input) !== null) {
         return {

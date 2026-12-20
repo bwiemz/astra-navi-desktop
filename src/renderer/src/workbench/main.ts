@@ -5,14 +5,47 @@ import type {
   PolicyComposerSnapshot,
   TurnXraySnapshot,
 } from "../../../shared/studioTools.ts";
+import { BRAIN_RETRY_WAITING, CODE_FIX_NOT_SENT } from "../../../shared/repairEvents.ts";
 import type { Wave2Snapshot } from "../../../shared/wave2Control.ts";
+import type { WebMcpInspectorSnapshot } from "../../../shared/v61IfcWebMcpIpc.ts";
+import type { ProjectGraphWorkbenchSnapshot } from "../../../shared/v64ProjectGraphIpc.ts";
+import type { A2aFleetSnapshot } from "../../../shared/v64A2aFleetIpc.ts";
+import type { ToolCatalogSnapshotView } from "../../../shared/v70ToolCatalogIpc.ts";
+import type { SubWorkerCowSnapshot } from "../../../shared/v72SubWorkerCowIpc.ts";
+import type { ComputerUseSnapshotView } from "../../../shared/v72ComputerUseIpc.ts";
+import type { VisionVpiSnapshotView } from "../../../shared/v73VisionVpiIpc.ts";
+import type { HardwareAuthSdJwtSnapshotView } from "../../../shared/v80HardwareAuthSdJwtIpc.ts";
+import type { HomeClusterSnapshotView } from "../../../shared/v82HomeClusterIpc.ts";
+import type { DurableHtnSnapshotView } from "../../../shared/v83DurableHtnIpc.ts";
 import { WORKBENCH_TABS, type WorkbenchBridge, type WorkbenchTab } from "../../../shared/workbench.ts";
 import { renderMemoryPanel } from "../mission-control/memory.ts";
 import { renderMissionsPanel } from "../mission-control/missions.ts";
+import { renderRepairLog, type RepairLogActions } from "../mission-control/repairs.ts";
 import { renderWorkbenchAudioPanel } from "./audioCalibration.ts";
 import { createWorkbenchAvatarPanel } from "./avatarStudio.ts";
+import { renderWorkbenchBrowserToolsPanel } from "./browserTools.ts";
+import { renderWorkbenchComputerUsePanel } from "./computerUsePanel.ts";
+import {
+  renderWorkbenchCredentialDisclosurePanel,
+  type CredentialDisclosureUiState,
+} from "./credentialDisclosurePanel.ts";
+import { renderWorkbenchFleetDagPanel } from "./fleetDagPanel.ts";
+import { renderWorkbenchHomeClusterPanel, type HomeClusterUiState } from "./homeClusterPanel.ts";
 import { renderWorkbenchPolicyPanel } from "./policyComposer.ts";
+import {
+  renderWorkbenchProjectTimelineGraphPanel,
+  type ProjectTimelineGraphUiState,
+} from "./projectTimelineGraph.ts";
+import {
+  renderWorkbenchToolCatalogPanel,
+  type ToolCatalogUiState,
+} from "./toolCatalogPanel.ts";
+import {
+  renderWorkbenchSubWorkerCowDiffPanel,
+  type SubWorkerCowUiState,
+} from "./subWorkerCowDiff.ts";
 import { renderWorkbenchXrayPanel } from "./turnXray.ts";
+import { renderWorkbenchVisionScopeTaintPanel } from "./visionScopeTaint.ts";
 import { renderWorkbenchWave2Panel } from "./wave2Panel.ts";
 
 declare global {
@@ -39,6 +72,15 @@ const panelMap: Record<WorkbenchTab, HTMLElement> = {
   audio: requireEl<HTMLElement>("panel-audio"),
   avatar: requireEl<HTMLElement>("panel-avatar"),
   extensions: requireEl<HTMLElement>("panel-extensions"),
+  browser: requireEl<HTMLElement>("panel-browser"),
+  "project-graph": requireEl<HTMLElement>("panel-project-graph"),
+  fleet: requireEl<HTMLElement>("panel-fleet"),
+  "tool-catalog": requireEl<HTMLElement>("panel-tool-catalog"),
+  subworkers: requireEl<HTMLElement>("panel-subworkers"),
+  "computer-use": requireEl<HTMLElement>("panel-computer-use"),
+  "vision-vpi": requireEl<HTMLElement>("panel-vision-vpi"),
+  credentials: requireEl<HTMLElement>("panel-credentials"),
+  "home-cluster": requireEl<HTMLElement>("panel-home-cluster"),
 };
 const navButtons = Array.from(document.querySelectorAll<HTMLButtonElement>(".wb-nav-btn"));
 
@@ -48,7 +90,50 @@ let lastPolicy: PolicyComposerSnapshot | null = null;
 let lastXray: TurnXraySnapshot | null = null;
 let lastAvatar: AvatarStudioSnapshot | null = null;
 let lastWave2: Wave2Snapshot | null = null;
+let lastWebMcp: WebMcpInspectorSnapshot | null = null;
+let lastProjectGraph: ProjectGraphWorkbenchSnapshot | null = null;
+let lastA2aFleet: A2aFleetSnapshot | null = null;
+let lastToolCatalog: ToolCatalogSnapshotView | null = null;
+let lastSubWorkerCow: SubWorkerCowSnapshot | null = null;
+let lastComputerUse: ComputerUseSnapshotView | null = null;
+let lastVisionVpi: VisionVpiSnapshotView | null = null;
+let lastCredentials: HardwareAuthSdJwtSnapshotView | null = null;
+let lastHomeCluster: HomeClusterSnapshotView | null = null;
+let lastDurableHtn: DurableHtnSnapshotView | null = null;
+const homeClusterUiState: HomeClusterUiState = {
+  lastSelfTestSummary: null,
+  peerBackend: "llama-server",
+  peerLabel: "",
+  peerHost: "",
+  peerPort: "8443",
+  peerPin: "",
+  peerRole: "worker",
+  peerModelId: "",
+};
 const xrayState = { selectedTurnId: null as string | null };
+const credentialDisclosureUiState: CredentialDisclosureUiState = {
+  selectedCredentialId: "",
+  selectedClaimsByCred: {},
+  audience: "https://concierge.example",
+  nonce: "",
+  issueHardwareBound: false,
+  lastPreview: null,
+  lastSelfTestSummary: null,
+};
+const subWorkerCowUiState: SubWorkerCowUiState = {
+  scriptDraft: 'let hits = await vfs.search({ query: "Astra" }); return { matchCount: len(hits.matches) };',
+};
+const toolCatalogUiState: ToolCatalogUiState = {
+  query: "",
+  category: "all",
+  lastSearch: null,
+};
+const projectGraphUiState: ProjectTimelineGraphUiState = {
+  selectedProjectId: "",
+  showSuperseded: true,
+  lastSymbolQueryOutput: null,
+  lastEraseReceipt: null,
+};
 
 const setStatus = (msg: string): void => {
   statusEl.textContent = msg;
@@ -73,6 +158,188 @@ function selectTab(next: WorkbenchTab): void {
     panelMap[key].hidden = key !== next;
   });
   avatarPanel.setActive(next === "avatar");
+  if (next === "browser" && !lastWebMcp) {
+    void refreshWebMcpOnly();
+  }
+  if (next === "project-graph" && !lastProjectGraph) {
+    void refreshProjectGraphOnly();
+  }
+  if (next === "fleet" && !lastA2aFleet) {
+    void refreshA2aFleetOnly();
+  }
+  if (next === "tool-catalog" && !lastToolCatalog) {
+    void refreshToolCatalogOnly();
+  }
+  if (next === "subworkers" && !lastSubWorkerCow) {
+    void refreshSubWorkerCowOnly();
+  }
+  if (next === "computer-use" && !lastComputerUse) {
+    void refreshComputerUseOnly();
+  }
+  if (next === "vision-vpi" && !lastVisionVpi) {
+    void refreshVisionVpiOnly();
+  }
+  if (next === "credentials" && !lastCredentials) {
+    void refreshCredentialsOnly();
+  }
+  if (next === "home-cluster" && !lastHomeCluster) {
+    void refreshHomeClusterOnly();
+  }
+}
+
+async function refreshProjectGraphOnly(projectId?: string): Promise<void> {
+  try {
+    lastProjectGraph = await window.workbench.projectGraph.getSnapshot(projectId);
+    renderWorkbenchProjectTimelineGraphPanel(
+      panelMap["project-graph"],
+      lastProjectGraph,
+      projectGraphUiState,
+      {
+        projectGraph: window.workbench.projectGraph,
+        setStatus,
+        refresh: async (nextPid?: string) => {
+          await refreshProjectGraphOnly(nextPid);
+        },
+      },
+    );
+  } catch (error) {
+    setStatus(error instanceof Error ? error.message : String(error));
+  }
+}
+
+async function refreshWebMcpOnly(): Promise<void> {
+  try {
+    lastWebMcp = await window.workbench.webMcp.getStatus();
+    renderWorkbenchBrowserToolsPanel(panelMap.browser, lastWebMcp, {
+      webMcp: window.workbench.webMcp,
+      setStatus,
+      refresh: async () => {
+        await refreshWebMcpOnly();
+      },
+    });
+  } catch (error) {
+    setStatus(error instanceof Error ? error.message : String(error));
+  }
+}
+
+async function refreshA2aFleetOnly(): Promise<void> {
+  try {
+    lastA2aFleet = await window.workbench.a2aFleet.getStatus();
+    renderWorkbenchFleetDagPanel(panelMap.fleet, lastA2aFleet, {
+      a2aFleet: window.workbench.a2aFleet,
+      setStatus,
+      refresh: async () => {
+        await refreshA2aFleetOnly();
+      },
+    });
+  } catch (error) {
+    setStatus(error instanceof Error ? error.message : String(error));
+  }
+}
+
+async function refreshToolCatalogOnly(): Promise<void> {
+  try {
+    lastToolCatalog = await window.workbench.toolCatalog.getSnapshot();
+    renderWorkbenchToolCatalogPanel(
+      panelMap["tool-catalog"],
+      lastToolCatalog,
+      toolCatalogUiState,
+      {
+        toolCatalog: window.workbench.toolCatalog,
+        setStatus,
+        refresh: async () => {
+          await refreshToolCatalogOnly();
+        },
+      },
+    );
+  } catch (error) {
+    setStatus(error instanceof Error ? error.message : String(error));
+  }
+}
+
+async function refreshSubWorkerCowOnly(): Promise<void> {
+  try {
+    lastSubWorkerCow = await window.workbench.subWorkerCow.getSnapshot();
+    renderWorkbenchSubWorkerCowDiffPanel(
+      panelMap.subworkers,
+      lastSubWorkerCow,
+      subWorkerCowUiState,
+      {
+        subWorkerCow: window.workbench.subWorkerCow,
+        setStatus,
+        refresh: async () => {
+          await refreshSubWorkerCowOnly();
+        },
+      },
+    );
+  } catch (error) {
+    setStatus(error instanceof Error ? error.message : String(error));
+  }
+}
+
+async function refreshComputerUseOnly(): Promise<void> {
+  try {
+    lastComputerUse = await window.workbench.computerUse.getSnapshot();
+    renderWorkbenchComputerUsePanel(panelMap["computer-use"], lastComputerUse, {
+      computerUse: window.workbench.computerUse,
+      setStatus,
+      refresh: async () => {
+        await refreshComputerUseOnly();
+      },
+    });
+  } catch (error) {
+    setStatus(error instanceof Error ? error.message : String(error));
+  }
+}
+
+async function refreshVisionVpiOnly(): Promise<void> {
+  try {
+    lastVisionVpi = await window.workbench.visionVpi.getSnapshot();
+    renderWorkbenchVisionScopeTaintPanel(panelMap["vision-vpi"], lastVisionVpi, {
+      visionVpi: window.workbench.visionVpi,
+      setStatus,
+      refresh: async () => {
+        await refreshVisionVpiOnly();
+      },
+    });
+  } catch (error) {
+    setStatus(error instanceof Error ? error.message : String(error));
+  }
+}
+
+async function refreshCredentialsOnly(): Promise<void> {
+  try {
+    lastCredentials = await window.workbench.credentials.getSnapshot();
+    renderWorkbenchCredentialDisclosurePanel(
+      panelMap.credentials,
+      lastCredentials,
+      credentialDisclosureUiState,
+      {
+        credentials: window.workbench.credentials,
+        setStatus,
+        refresh: async () => {
+          await refreshCredentialsOnly();
+        },
+      },
+    );
+  } catch (error) {
+    setStatus(error instanceof Error ? error.message : String(error));
+  }
+}
+
+async function refreshHomeClusterOnly(): Promise<void> {
+  try {
+    lastHomeCluster = await window.workbench.homeCluster.getSnapshot();
+    renderWorkbenchHomeClusterPanel(panelMap["home-cluster"], lastHomeCluster, homeClusterUiState, {
+      homeCluster: window.workbench.homeCluster,
+      setStatus,
+      refresh: async () => {
+        await refreshHomeClusterOnly();
+      },
+    });
+  } catch (error) {
+    setStatus(error instanceof Error ? error.message : String(error));
+  }
 }
 
 for (const btn of navButtons) {
@@ -86,6 +353,85 @@ window.workbench.onSelectTab((tab) => {
   selectTab(tab);
   void refresh();
 });
+
+// Her repair log changed: only its card is drawn again, so nothing he is doing elsewhere on the
+// page is reset. A change during a read is read once more after it.
+let repairsHost: HTMLElement | null = null;
+let readingRepairs = false;
+let repairsChanged = false;
+
+const RESTART_WAITING = "Building her first. This can take a few minutes.";
+
+/** His answer to a code fix of hers: main's sentence on the status line, then the card read again. */
+function answerCodeFix(
+  send: () => Promise<{ ok: boolean; message: string }>,
+  waiting?: string,
+): void {
+  void (async () => {
+    if (waiting !== undefined) setStatus(waiting);
+    try {
+      setStatus((await send()).message);
+    } catch {
+      setStatus(CODE_FIX_NOT_SENT);
+    }
+    await refreshRepairLog();
+  })();
+}
+
+const mc = window.workbench.missionControl;
+
+/**
+ * The card's Retry (G23): her replies back to her brain's server, then the card read again. Her
+ * code fixes' buttons (part 3), the same way; Not now never leaves the page.
+ */
+const repairActions: RepairLogActions = {
+  onCodeFixApply: (jobId, digest) => answerCodeFix(() => mc.applyCodeFix(jobId, digest)),
+  onCodeFixUndo: (jobId) => answerCodeFix(() => mc.undoCodeFix(jobId)),
+  onCodeFixDiscard: (jobId) => answerCodeFix(() => mc.discardCodeFix(jobId)),
+  onCodeFixStop: (jobId) => answerCodeFix(() => mc.stopCodeFix(jobId)),
+  onCodeFixTryAgain: (jobId) => answerCodeFix(() => mc.tryCodeFixAgain(jobId)),
+  onCodeFixRestart: () => answerCodeFix(() => mc.restartAfterCodeFix(), RESTART_WAITING),
+  onRetryBrainServer: (): void => {
+    void (async () => {
+      // Until main answers, which it does by its deadline: still asking, then what came of it.
+      setStatus(BRAIN_RETRY_WAITING);
+      try {
+        const res = await window.workbench.missionControl.retryBrainServer();
+        setStatus(res.message);
+      } catch {
+        setStatus("Her brain's server couldn't be tried again just now. Try again.");
+      }
+      await refreshRepairLog();
+    })();
+  },
+};
+
+async function refreshRepairLog(): Promise<void> {
+  if (readingRepairs || refreshBtn.disabled) {
+    repairsChanged = true;
+    return;
+  }
+  readingRepairs = true;
+  try {
+    const mc = await window.workbench.missionControl.getSnapshot();
+    const { repairs } = mc as MissionControlM4Snapshot;
+    if (lastMc) lastMc = { ...lastMc, repairs };
+    if (repairsHost) renderRepairLog(repairsHost, repairs, repairActions);
+  } catch {
+    // The next change, or Refresh, reads it again.
+  } finally {
+    readingRepairs = false;
+    afterRepairRead();
+  }
+}
+
+function afterRepairRead(): void {
+  if (!repairsChanged) return;
+  repairsChanged = false;
+  void refreshRepairLog();
+}
+
+window.workbench.onRepairsChanged(() => void refreshRepairLog());
 
 function renderAll(): void {
   if (!lastMc || !lastPolicy || !lastXray || !lastAvatar || !lastWave2) return;
@@ -113,8 +459,20 @@ function renderAll(): void {
       agentQueue: lastMc.agentQueue,
       workspaces: lastMc.workspaces,
       workflows: lastMc.workflows,
+      durableHtn: lastDurableHtn,
+      durableHtnActions: {
+        bridge: window.workbench.durableHtn,
+        setStatus,
+        refresh: async () => {
+          lastDurableHtn = await window.workbench.durableHtn.getSnapshot();
+          renderAll();
+        },
+      },
     },
   );
+  repairsHost = document.createElement("div");
+  panelMap.missions.appendChild(repairsHost);
+  renderRepairLog(repairsHost, lastMc.repairs, repairActions);
 
   renderMemoryPanel(panelMap.memory, lastMc.memories, lastMc.episodes, lastMc.thresholds, {
     onUpsertMemory: async (input) => {
@@ -180,28 +538,252 @@ function renderAll(): void {
     setStatus,
     refresh,
   });
+
+  if (lastWebMcp) {
+    renderWorkbenchBrowserToolsPanel(panelMap.browser, lastWebMcp, {
+      webMcp: window.workbench.webMcp,
+      setStatus,
+      refresh,
+    });
+  }
+  if (lastProjectGraph) {
+    renderWorkbenchProjectTimelineGraphPanel(
+      panelMap["project-graph"],
+      lastProjectGraph,
+      projectGraphUiState,
+      {
+        projectGraph: window.workbench.projectGraph,
+        setStatus,
+        refresh: async (nextPid?: string) => {
+          await refreshProjectGraphOnly(nextPid);
+        },
+      },
+    );
+  }
+  if (lastA2aFleet) {
+    renderWorkbenchFleetDagPanel(panelMap.fleet, lastA2aFleet, {
+      a2aFleet: window.workbench.a2aFleet,
+      setStatus,
+      refresh,
+    });
+  }
+  if (lastToolCatalog) {
+    renderWorkbenchToolCatalogPanel(
+      panelMap["tool-catalog"],
+      lastToolCatalog,
+      toolCatalogUiState,
+      {
+        toolCatalog: window.workbench.toolCatalog,
+        setStatus,
+        refresh: async () => {
+          await refreshToolCatalogOnly();
+        },
+      },
+    );
+  }
+  if (lastSubWorkerCow) {
+    renderWorkbenchSubWorkerCowDiffPanel(
+      panelMap.subworkers,
+      lastSubWorkerCow,
+      subWorkerCowUiState,
+      {
+        subWorkerCow: window.workbench.subWorkerCow,
+        setStatus,
+        refresh: async () => {
+          await refreshSubWorkerCowOnly();
+        },
+      },
+    );
+  }
+  if (lastComputerUse) {
+    renderWorkbenchComputerUsePanel(panelMap["computer-use"], lastComputerUse, {
+      computerUse: window.workbench.computerUse,
+      setStatus,
+      refresh: async () => {
+        await refreshComputerUseOnly();
+      },
+    });
+  }
+  if (lastVisionVpi) {
+    renderWorkbenchVisionScopeTaintPanel(panelMap["vision-vpi"], lastVisionVpi, {
+      visionVpi: window.workbench.visionVpi,
+      setStatus,
+      refresh: async () => {
+        await refreshVisionVpiOnly();
+      },
+    });
+  }
 }
 
 async function refresh(): Promise<void> {
   refreshBtn.disabled = true;
   try {
-    const [mc, policy, xray, avatar, wave2] = await Promise.all([
+    const [
+      mcRes,
+      policyRes,
+      xrayRes,
+      avatarRes,
+      wave2Res,
+      webMcpRes,
+      projectGraphRes,
+      fleetRes,
+      toolCatalogRes,
+      subWorkerCowRes,
+      computerUseRes,
+      visionVpiRes,
+      credentialsRes,
+      durableHtnRes,
+    ] = await Promise.allSettled([
       window.workbench.missionControl.getSnapshot(),
       window.workbench.studioTools.getPolicyComposerSnapshot(),
       window.workbench.studioTools.getTurnXraySnapshot(),
       window.workbench.studioTools.getAvatarStudioSnapshot(),
       window.workbench.wave2.getSnapshot(),
+      window.workbench.webMcp.getStatus(),
+      window.workbench.projectGraph.getSnapshot(projectGraphUiState.selectedProjectId || undefined),
+      window.workbench.a2aFleet.getStatus(),
+      window.workbench.toolCatalog.getSnapshot(),
+      window.workbench.subWorkerCow.getSnapshot(),
+      window.workbench.computerUse.getSnapshot(),
+      window.workbench.visionVpi.getSnapshot(),
+      window.workbench.credentials.getSnapshot(),
+      window.workbench.durableHtn.getSnapshot(),
     ]);
-    lastMc = mc as MissionControlM4Snapshot;
-    lastPolicy = policy;
-    lastXray = xray;
-    lastAvatar = avatar;
-    lastWave2 = wave2;
+    if (durableHtnRes.status === "fulfilled") lastDurableHtn = durableHtnRes.value;
+    if (mcRes.status === "fulfilled") lastMc = mcRes.value as MissionControlM4Snapshot;
+    if (policyRes.status === "fulfilled") lastPolicy = policyRes.value;
+    if (xrayRes.status === "fulfilled") lastXray = xrayRes.value;
+    if (avatarRes.status === "fulfilled") lastAvatar = avatarRes.value;
+    if (wave2Res.status === "fulfilled") lastWave2 = wave2Res.value;
+    if (webMcpRes.status === "fulfilled") {
+      lastWebMcp = webMcpRes.value;
+      renderWorkbenchBrowserToolsPanel(panelMap.browser, lastWebMcp, {
+        webMcp: window.workbench.webMcp,
+        setStatus,
+        refresh: async () => {
+          await refreshWebMcpOnly();
+        },
+      });
+    }
+    if (projectGraphRes.status === "fulfilled") {
+      lastProjectGraph = projectGraphRes.value;
+      renderWorkbenchProjectTimelineGraphPanel(
+        panelMap["project-graph"],
+        lastProjectGraph,
+        projectGraphUiState,
+        {
+          projectGraph: window.workbench.projectGraph,
+          setStatus,
+          refresh: async (nextPid?: string) => {
+            await refreshProjectGraphOnly(nextPid);
+          },
+        },
+      );
+    }
+    if (fleetRes.status === "fulfilled") {
+      lastA2aFleet = fleetRes.value;
+      renderWorkbenchFleetDagPanel(panelMap.fleet, lastA2aFleet, {
+        a2aFleet: window.workbench.a2aFleet,
+        setStatus,
+        refresh: async () => {
+          await refreshA2aFleetOnly();
+        },
+      });
+    }
+    if (toolCatalogRes.status === "fulfilled") {
+      lastToolCatalog = toolCatalogRes.value;
+      renderWorkbenchToolCatalogPanel(
+        panelMap["tool-catalog"],
+        lastToolCatalog,
+        toolCatalogUiState,
+        {
+          toolCatalog: window.workbench.toolCatalog,
+          setStatus,
+          refresh: async () => {
+            await refreshToolCatalogOnly();
+          },
+        },
+      );
+    }
+    if (subWorkerCowRes.status === "fulfilled") {
+      lastSubWorkerCow = subWorkerCowRes.value;
+      renderWorkbenchSubWorkerCowDiffPanel(
+        panelMap.subworkers,
+        lastSubWorkerCow,
+        subWorkerCowUiState,
+        {
+          subWorkerCow: window.workbench.subWorkerCow,
+          setStatus,
+          refresh: async () => {
+            await refreshSubWorkerCowOnly();
+          },
+        },
+      );
+    }
+    if (computerUseRes.status === "fulfilled") {
+      lastComputerUse = computerUseRes.value;
+      renderWorkbenchComputerUsePanel(panelMap["computer-use"], lastComputerUse, {
+        computerUse: window.workbench.computerUse,
+        setStatus,
+        refresh: async () => {
+          await refreshComputerUseOnly();
+        },
+      });
+    }
+    if (visionVpiRes.status === "fulfilled") {
+      lastVisionVpi = visionVpiRes.value;
+      renderWorkbenchVisionScopeTaintPanel(panelMap["vision-vpi"], lastVisionVpi, {
+        visionVpi: window.workbench.visionVpi,
+        setStatus,
+        refresh: async () => {
+          await refreshVisionVpiOnly();
+        },
+      });
+    }
+    if (credentialsRes.status === "fulfilled") {
+      lastCredentials = credentialsRes.value;
+      renderWorkbenchCredentialDisclosurePanel(
+        panelMap.credentials,
+        lastCredentials,
+        credentialDisclosureUiState,
+        {
+          credentials: window.workbench.credentials,
+          setStatus,
+          refresh: async () => {
+            await refreshCredentialsOnly();
+          },
+        },
+      );
+    }
+    if (lastHomeCluster || activeTab === "home-cluster") {
+      await refreshHomeClusterOnly();
+    }
     renderAll();
+    const firstErr = [
+      mcRes,
+      policyRes,
+      xrayRes,
+      avatarRes,
+      wave2Res,
+      webMcpRes,
+      projectGraphRes,
+      fleetRes,
+      toolCatalogRes,
+      subWorkerCowRes,
+      computerUseRes,
+      visionVpiRes,
+      credentialsRes,
+    ].find((r): r is PromiseRejectedResult => r.status === "rejected");
+    if (firstErr) {
+      setStatus(
+        firstErr.reason instanceof Error ? firstErr.reason.message : String(firstErr.reason),
+      );
+    }
   } catch (error) {
     setStatus(error instanceof Error ? error.message : String(error));
   } finally {
     refreshBtn.disabled = false;
+    afterRepairRead();
   }
 }
 

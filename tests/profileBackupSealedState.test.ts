@@ -9,6 +9,8 @@ import { OfflineCoordinator } from "../src/core/offlineCoordinator.ts";
 import { historyFile, journalFile } from "../src/core/paths.ts";
 import { exportProfileBackup, importProfileBackup } from "../src/core/profileBackup.ts";
 import { SealedDocument } from "../src/core/sealedFile.ts";
+import { errorSignature } from "../src/core/stories.ts";
+import { STORIES_SEALED_FILE, StoriesStore } from "../src/core/storiesStore.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 
 const PROBE = { platform: "linux" as const, safeStorageAvailable: true, hasSecretService: true };
@@ -186,6 +188,77 @@ describe("Profile backup carries her conversation, journal, skills, outbox and M
     ]) {
       expect(existsSync(join(dirB, name))).toBe(false);
     }
+    expect((await readdir(dirB)).filter((name) => name.includes(".unopened-"))).toEqual([]);
+  }, 60_000);
+
+  it("a backup carries stories.enc and a restore brings it back", async () => {
+    const root = await mkdtemp(join(tmpdir(), "astra-sealed-backup-"));
+    dirs.push(root);
+    const dirA = join(root, "machine-a");
+    const dirB = join(root, "machine-b");
+    const project = join(root, "work", "ResonantHorizon");
+    await mkdir(dirA, { recursive: true });
+    await mkdir(dirB, { recursive: true });
+    const keyringA = memoryKeyring();
+    const keyringB = memoryKeyring();
+    await (await boot(dirA, keyringA)).stop();
+
+    const storiesA = new StoriesStore(join(dirA, "stories.json"), {
+      encryptedStore: encryptedStore(dirA, keyringA),
+    });
+    await storiesA.load();
+    const item = {
+      code: "C2065",
+      file: "Inventory.cpp",
+      text: "'FInventorySlot': undeclared identifier",
+    };
+    const signature = errorSignature(item) ?? "";
+    const saved = await storiesA.add(
+      {
+        goal: "the ResonantHorizon Editor build",
+        items: [item],
+        redForMs: 40 * 60_000,
+        failedRuns: 2,
+        steps: [{ at: AT, outcome: "passed", branch: "feat/ui" }],
+        evidence: {
+          project: "ResonantHorizon",
+          target: "Editor",
+          branch: "feat/ui",
+          run: "run-7",
+          passedAt: AT,
+        },
+        match: { root: project, target: "Editor", signatures: [signature] },
+      },
+      { fix: "forward-declared FInventorySlot" },
+    );
+    if (!saved.ok) throw new Error(saved.reason);
+    await storiesA.flush();
+    expect(existsSync(join(dirA, STORIES_SEALED_FILE))).toBe(true);
+
+    const archive = join(root, "profile.anprof");
+    const summary = await exportProfileBackup(dirA, archive, {
+      passphrase: PASSPHRASE,
+      encryptedStore: encryptedStore(dirA, keyringA),
+    });
+    expect(summary.files.map((f) => f.name)).toContain(STORIES_SEALED_FILE);
+
+    // Machine B: another keyring; the restore re-seals it with B's key.
+    const encB = encryptedStore(dirB, keyringB);
+    encB.verifyKeyAccess();
+    const restored = await importProfileBackup(archive, dirB, {
+      passphrase: PASSPHRASE,
+      targetEncryptedStore: encB,
+    });
+    expect(restored.restoredFiles).toContain(STORIES_SEALED_FILE);
+
+    const storiesB = new StoriesStore(join(dirB, "stories.json"), {
+      encryptedStore: encryptedStore(dirB, keyringB),
+    });
+    await storiesB.load();
+    expect(storiesB.canRead()).toBe(true);
+    expect(storiesB.get(saved.id)?.fix).toBe("forward-declared FInventorySlot");
+    expect(storiesB.match({ root: project, target: "Editor", signature })).toBe(saved.id);
+    expect(existsSync(join(dirB, "stories.json"))).toBe(false);
     expect((await readdir(dirB)).filter((name) => name.includes(".unopened-"))).toEqual([]);
   }, 60_000);
 

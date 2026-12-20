@@ -10,6 +10,8 @@ import type {
   CoachOverlayStepState,
   CustomBrainDebugTelemetry,
   DropFilesResult,
+  IdeCanOpenAnswer,
+  IdeOpenAnswer,
   LiveSubtitlesTelemetry,
   MagneticChatStatePayload,
   ModelFraming,
@@ -24,6 +26,8 @@ import type {
   StageEmbodimentConfig,
   StageNeuralAnimationTelemetry,
   StagePresenceEnums,
+  StoryDraftAnswer,
+  StorySaveResult,
   TacticalOfficerStatus,
   VoiceEvent,
   VoicePlaybackAck,
@@ -35,13 +39,37 @@ import type {
   MicDevicePreference,
   MicHotplugState,
 } from "../shared/nativeVoiceIpc.ts";
+import type { StageCropState } from "../shared/stageCrop.ts";
+import type {
+  StageReachGeometry,
+  StageUiOpenState,
+  StageWorkPresence,
+} from "../shared/workPresence.ts";
+import type { ApprovalBudgetSnapshot } from "../core/riskRules.ts";
+import type { TaintLineageSnapshot } from "../core/shadowIfc.ts";
+import type {
+  McpElicitationDecisionPayload,
+  McpElicitationPendingPrompt,
+  McpElicitationResolvedEvent,
+  McpElicitationRespondResult,
+} from "../shared/v6MountedIpc.ts";
+import type {
+  DeclassifyTargetOnceRequest,
+  DeclassifyTargetOnceResult,
+  SavedTaskActionPreviewInput,
+  SavedTaskActionPreviewResult,
+} from "../shared/v61IfcWebMcpIpc.ts";
+import type {
+  RealtimeReflexActionResult,
+  ReflexHudOverlayPayload,
+} from "../shared/v75RealtimeReflexIpc.ts";
 
 const bridge: AichanBridge = {
   ready: () => ipcRenderer.invoke("app:ready") as Promise<AppState>,
   send: (text) => ipcRenderer.send("chat:send", text),
   interrupt: () => ipcRenderer.send("chat:interrupt"),
   answerPermission: (id, decision) => ipcRenderer.send("permission:answer", id, decision),
-  setLayout: (layout) => ipcRenderer.send("window:layout", layout),
+  setLayout: (layout, anchor, drawn) => ipcRenderer.send("window:layout", layout, anchor, drawn),
   history: () => ipcRenderer.invoke("chat:history") as Promise<PastExchange[]>,
   copyText: (text) => ipcRenderer.send("clipboard:copy", text),
   openSettings: () => ipcRenderer.send("ui:open-settings"),
@@ -74,6 +102,7 @@ const bridge: AichanBridge = {
   sendAudio: (samples) => ipcRenderer.send("voice:audio", samples),
   setSpeaking: (speaking) => ipcRenderer.send("voice:speaking", speaking),
   reportPlaybackAck: (ack: VoicePlaybackAck) => ipcRenderer.send("voice:playback-ack", ack),
+  reportPlaybackStopped: (s: { at: number }) => ipcRenderer.send("voice:playback-stopped", s),
   setSilhouettePassThrough: (passThrough: boolean) =>
     ipcRenderer.send("window:silhouette-pass-through", passThrough),
   setQuietForOneHour: (active: boolean) => ipcRenderer.send("stage:quiet-1h", active),
@@ -81,6 +110,12 @@ const bridge: AichanBridge = {
     ipcRenderer.invoke("chat:clear-context-taint") as Promise<{ cleared: boolean }>,
   onContextTaintChange: (listener) => {
     ipcRenderer.on("chat:context-taint", (_event, tainted: boolean) => listener(tainted));
+  },
+  onTaintLineageChange: (listener) => {
+    const handler = (_event: Electron.IpcRendererEvent, lineage: TaintLineageSnapshot): void =>
+      listener(lineage);
+    ipcRenderer.on("chat:context-taint-lineage", handler);
+    return () => ipcRenderer.off("chat:context-taint-lineage", handler);
   },
   onVoiceEvent: (listener) => {
     ipcRenderer.on("voice:event", (_event, payload: VoiceEvent) => listener(payload));
@@ -152,6 +187,8 @@ const bridge: AichanBridge = {
     );
   },
   coachAction: (action) => ipcRenderer.send("coach:action", action),
+  coachPractice: (action, pick) =>
+    ipcRenderer.send("coach:practice", { action, ...(pick === undefined ? {} : { pick }) }),
   onCoachStep: (listener) => {
     ipcRenderer.on("coach:step", (_event, step: CoachOverlayStepState | null) => listener(step));
   },
@@ -159,6 +196,9 @@ const bridge: AichanBridge = {
     ipcRenderer.on("stage:desktop-cursor-dir", (_event, dir: { dx: number; dy: number }) =>
       listener(dir),
     );
+  },
+  onStageCrop: (listener) => {
+    ipcRenderer.on("stage:crop", (_event, state: StageCropState) => listener(state));
   },
   onMusicSpectrum: (listener) => {
     ipcRenderer.on("stage:music-spectrum", (_event, bins: ArrayLike<number>) => listener(bins));
@@ -249,6 +289,14 @@ const bridge: AichanBridge = {
       (_event, payload: { activeCount: number; reason?: string }) => listener(payload),
     );
   },
+  onWorkPresence: (listener) => {
+    ipcRenderer.on("stage:work-presence", (_event, msg: StageWorkPresence) => listener(msg));
+  },
+  reportWorkPresenceReady: (targetId: string) =>
+    ipcRenderer.send("stage:work-presence-ready", { targetId }),
+  reportReachGeometry: (geometry: StageReachGeometry) =>
+    ipcRenderer.send("stage:reach-geometry", geometry),
+  reportUiOpenState: (state: StageUiOpenState) => ipcRenderer.send("stage:ui-open-state", state),
   onPeripheralCue: (listener) => {
     ipcRenderer.on("stage:peripheral-cue", (_event, cue: PeripheralCueSignal) => listener(cue));
   },
@@ -262,6 +310,24 @@ const bridge: AichanBridge = {
       listener(cfg),
     );
   },
+  ideCanOpen: (ids) => ipcRenderer.invoke("ide-bridge:can-open", ids) as Promise<IdeCanOpenAnswer>,
+  ideOpenLocation: (id) =>
+    ipcRenderer.invoke("ide-bridge:open-location", id) as Promise<IdeOpenAnswer>,
+  marksForget: (which) => ipcRenderer.invoke("marks:forget", which) as Promise<void>,
+  marksReanchor: (label, accept) =>
+    ipcRenderer.invoke("marks:reanchor", label, accept) as Promise<void>,
+  onIdeClientsChanged: (listener) => {
+    const heard = (): void => listener();
+    ipcRenderer.on("ide-bridge:clients-changed", heard);
+    return () => ipcRenderer.off("ide-bridge:clients-changed", heard);
+  },
+  storyDraft: (offerId) =>
+    ipcRenderer.invoke("stories:draft", offerId) as Promise<StoryDraftAnswer>,
+  storySave: (offerId, his) =>
+    ipcRenderer.invoke("stories:save", offerId, his) as Promise<StorySaveResult>,
+  storyLine: (id) => ipcRenderer.invoke("stories:line", id) as Promise<{ text: string } | null>,
+  storyCallbacksOff: (id) =>
+    ipcRenderer.invoke("stories:callbacks-off", id) as Promise<{ ok: boolean }>,
   reportNeuralTelemetry: (telemetry: StageNeuralAnimationTelemetry) =>
     ipcRenderer.send("stage:neural-telemetry", telemetry),
   requestNeuralLoopback: (kind: "audio2face" | "gesturelsm", bodyJson: string) =>
@@ -270,6 +336,61 @@ const bridge: AichanBridge = {
       status: number;
       bodyJson: string;
     }>,
+  mcpElicitation: {
+    pending: () =>
+      ipcRenderer.invoke("mcpElicitation:pending") as Promise<McpElicitationPendingPrompt[]>,
+    respond: (payload: McpElicitationDecisionPayload) =>
+      ipcRenderer.invoke("mcpElicitation:respond", payload) as Promise<McpElicitationRespondResult>,
+    onPrompt: (listener: (prompt: McpElicitationPendingPrompt) => void) => {
+      const handler = (
+        _event: Electron.IpcRendererEvent,
+        prompt: McpElicitationPendingPrompt,
+      ): void => listener(prompt);
+      ipcRenderer.on("mcpElicitation:prompt", handler);
+      return () => ipcRenderer.off("mcpElicitation:prompt", handler);
+    },
+    onResolved: (listener: (event: McpElicitationResolvedEvent) => void) => {
+      const handler = (
+        _event: Electron.IpcRendererEvent,
+        ev: McpElicitationResolvedEvent,
+      ): void => listener(ev);
+      ipcRenderer.on("mcpElicitation:resolved", handler);
+      return () => ipcRenderer.off("mcpElicitation:resolved", handler);
+    },
+  },
+  approvalPreview: {
+    getTaintLineage: () =>
+      ipcRenderer.invoke("approvalPreview:taint-lineage") as Promise<TaintLineageSnapshot>,
+    declassifyTargetOnce: (input: DeclassifyTargetOnceRequest) =>
+      ipcRenderer.invoke(
+        "approvalPreview:declassify-target-once",
+        input,
+      ) as Promise<DeclassifyTargetOnceResult>,
+    previewSavedTask: (input: SavedTaskActionPreviewInput) =>
+      ipcRenderer.invoke(
+        "approvalPreview:preview-saved-task",
+        input,
+      ) as Promise<SavedTaskActionPreviewResult>,
+    getApprovalBudget: () =>
+      ipcRenderer.invoke("approvalPreview:budget-status") as Promise<ApprovalBudgetSnapshot>,
+    resetApprovalBudget: () =>
+      ipcRenderer.invoke("approvalPreview:budget-reset") as Promise<{
+        ok: boolean;
+        snapshot: ApprovalBudgetSnapshot;
+      }>,
+  },
+  reflexHud: {
+    onTelemetry: (listener: (payload: ReflexHudOverlayPayload) => void) => {
+      const handler = (
+        _event: Electron.IpcRendererEvent,
+        payload: ReflexHudOverlayPayload,
+      ): void => listener(payload);
+      ipcRenderer.on("reflex:hud-telemetry", handler);
+      return () => ipcRenderer.off("reflex:hud-telemetry", handler);
+    },
+    estop: (reason?: string) =>
+      ipcRenderer.invoke("reflex:hud-estop", reason) as Promise<RealtimeReflexActionResult>,
+  },
 };
 
 contextBridge.exposeInMainWorld("aichan", bridge);

@@ -4,9 +4,20 @@ import type { Memory, MemoryKind } from "../core/memory.ts";
 import type { RuleAuditFinding, RuleAuditSeverity } from "../core/ruleAudit.ts";
 import type { TellWhen } from "../core/standingOrders.ts";
 import type { CallGate, CallOutcome, TurnTrace } from "../core/trace.ts";
+import type {
+  TurnInferenceTelemetry,
+  TurnXrayTtcKvSummary,
+  TurnXrayTtcKvTelemetrySnapshot,
+} from "../core/ttcRouter.ts";
 import type { RoomCalibrationReport, WakeCalibrationSample } from "../core/voice/aec.ts";
 
-export type { RoomCalibrationReport, WakeCalibrationSample };
+export type {
+  RoomCalibrationReport,
+  TurnInferenceTelemetry,
+  TurnXrayTtcKvSummary,
+  TurnXrayTtcKvTelemetrySnapshot,
+  WakeCalibrationSample,
+};
 
 export interface RoomCalibrationRequest {
   mode: "live" | "synthetic";
@@ -105,6 +116,8 @@ export interface TurnXrayItem {
   firstWordMs: number | null;
   wholeMs: number;
   tokenBudget: TurnTokenBudget;
+  /** Phase v7.0 live TTC tier, slot-0 KV cache reuse (`timings.cache_n`), TTFT, and speculative metrics. */
+  inferenceTelemetry?: TurnInferenceTelemetry;
 }
 
 export interface MemoryProvenanceEntry {
@@ -136,6 +149,8 @@ export interface TurnXraySnapshot {
   memories: MemoryProvenanceEntry[];
   contradictions: ContradictionPrompt[];
   nearDuplicates: MemorySimilarityPair[];
+  /** Aggregated Phase v7.0 TTC tier distribution, KV reuse ratio, TTFT, and speculative stats. */
+  ttcKvSummary?: TurnXrayTtcKvSummary;
 }
 
 export interface ExperimentalOptionMeta {
@@ -201,6 +216,7 @@ export interface StudioToolsBridge {
     patch: AvatarStudioConfigPatch,
   ): Promise<{ ok: boolean; message: string }>;
   getTurnXraySnapshot(contextLimit?: number): Promise<TurnXraySnapshot>;
+  getTtcKvTelemetry(): Promise<TurnXrayTtcKvTelemetrySnapshot>;
   resolveMemoryConflict(
     keepId: string,
     dropIds: string[],

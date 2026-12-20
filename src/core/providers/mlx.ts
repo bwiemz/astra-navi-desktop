@@ -133,6 +133,14 @@ class MlxChatSession implements ChatSessionLike {
         maxParallelFunctionCalls: options.maxParallelFunctionCalls,
         maxTokens: options.maxTokens,
         signal: options.signal,
+        ...(options.turnTimeBudget
+          ? {
+              shouldWrapUp: () => options.turnTimeBudget?.shouldWrapUp() === true,
+              ...(options.turnTimeBudget.wrapUpPrompt
+                ? { wrapUpPrompt: () => options.turnTimeBudget?.wrapUpPrompt?.() }
+                : {}),
+            }
+          : {}),
         onTextChunk: options.onTextChunk,
         modelResponseParts,
         resolveToolName: (wireName) => nameMap.wireToReal.get(wireName) ?? wireName,

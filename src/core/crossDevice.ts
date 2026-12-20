@@ -6,9 +6,11 @@ import { takeAwayMessage } from "./awayMessage.ts";
 import type { CapabilityGrantStore } from "./capabilityGrants.ts";
 import {
   derivePresence,
+  isContinuityEndpoint,
   redactDataImageUris,
   sanitizeHandoff,
   SessionContinuityManager,
+  type ContinuityEndpoint,
   type HandoffTicket,
 } from "./continuity.ts";
 import { DataRoutingPolicy } from "./dataRoutingPolicy.ts";
@@ -295,6 +297,12 @@ const DEFAULT_ALLOWED_COMMANDS: ReadonlySet<string> = new Set([
   "coach_stop",
 ]);
 
+/**
+ * While he practises a lesson only the PC drives the coach (its overlay buttons, his voice and
+ * `coach.action`); the station's, the phone's and the daemon's coach calls are refused (D-14).
+ */
+const PRACTICE_RUNNING = "A practice is running on the PC.";
+
 const DESTRUCTIVE_COMMANDS: ReadonlySet<string> = new Set([
   "mission_stop",
   "workflow_run",
@@ -437,7 +445,7 @@ const CROSS_DEVICE_PRIVATE_READ_COMMANDS: ReadonlySet<string> = new Set([
   "episodic_search",
 ]);
 
-const CROSS_DEVICE_EGRESS_COMMANDS: ReadonlySet<string> = new Set([
+export const CROSS_DEVICE_EGRESS_COMMANDS: ReadonlySet<string> = new Set([
   "export",
   "export_memory",
   "export_render",
@@ -1446,6 +1454,8 @@ export function createDaemonCommandHandlers(
     if (!accepted) {
       throw new Error("She already has a few messages waiting. Give her a moment.");
     }
+    // His phone turn reached the brain: a "make that fifteen" after it is not about her timer.
+    if (!brain.isDryRunMode()) daemon.getFastFollowUps()?.clear();
     return {
       accepted: true,
       queued: true,
@@ -1847,6 +1857,7 @@ export function createDaemonCommandHandlers(
     coach_start: async (params) => {
       const coach = deps.coach ?? daemon.getGuidedCoach();
       if (!coach) throw new CrossDevicePolicyError("Guided coach is not initialized.");
+      if (coach.isPracticeActive()) throw new CrossDevicePolicyError(PRACTICE_RUNNING);
       const task =
         typeof params["task"] === "string" && params["task"].trim()
           ? params["task"].trim().slice(0, 200)
@@ -1858,6 +1869,7 @@ export function createDaemonCommandHandlers(
     coach_next: async (params) => {
       const coach = deps.coach ?? daemon.getGuidedCoach();
       if (!coach) throw new CrossDevicePolicyError("Guided coach is not initialized.");
+      if (coach.isPracticeActive()) throw new CrossDevicePolicyError(PRACTICE_RUNNING);
       const sessionId =
         typeof params["sessionId"] === "string" && params["sessionId"].trim()
           ? params["sessionId"].trim()
@@ -1869,6 +1881,7 @@ export function createDaemonCommandHandlers(
     coach_stop: async (params) => {
       const coach = deps.coach ?? daemon.getGuidedCoach();
       if (!coach) throw new CrossDevicePolicyError("Guided coach is not initialized.");
+      if (coach.isPracticeActive()) throw new CrossDevicePolicyError(PRACTICE_RUNNING);
       const sessionId =
         typeof params["sessionId"] === "string" && params["sessionId"].trim()
           ? params["sessionId"].trim()
@@ -2145,35 +2158,186 @@ export function registerContinuityAndUxSubsystem(
           idleSeconds: typeof params["idleSeconds"] === "number" ? params["idleSeconds"] : 0,
           phoneOnLan: (daemon.getReach()?.station?.devices().length ?? 0) > 0,
         });
-        const flushed = daemon.getInitiative()?.flushAttentionDigest("While you were away:") ?? {
-          count: 0,
-          summary: "",
-          items: [],
-        };
+        if (params["screenLocked"] !== true) {
+          continuity.leaseLedger.onDesktopResume();
+        }
+        // A wake is no sure reading that he is back (the lock screen may still be up): items
+        // restored after a restart are left to the arbiter's gated return flush (G44 §5a), and a
+        // digest holding one waits with it. One with only live items is told here, as before.
+        const initiative = daemon.getInitiative();
+        const flushed =
+          initiative && initiative.attentionArbiter?.holdsRestored() !== true
+            ? initiative.flushAttentionDigest("While you were away:")
+            : { count: 0, summary: "", items: [] };
         return sanitizeOutboundPayload({
           ok: true,
           presence,
           activeTickets: continuity.activeTickets().length,
           flushedDigestCount: flushed.count,
+          continuity: continuity.continuitySnapshot(),
+        });
+      },
+      "continuity.status": () => {
+        const stationHub = daemon.getReach()?.station?.continuityHub ?? null;
+        return sanitizeOutboundPayload({
+          ok: true,
+          snapshot: stationHub ? stationHub.snapshot() : continuity.continuitySnapshot(),
+        });
+      },
+      "continuity.presence": (params) => {
+        const rawEp = typeof params["endpoint"] === "string" ? params["endpoint"].trim().toLowerCase() : "";
+        if (!isContinuityEndpoint(rawEp)) {
+          throw new CrossDeviceValidationError(
+            'endpoint must be "desktop", "phone", "watch", "room_voice_pe", or "xr_hud".',
+          );
+        }
+        const resolved = continuity.recordPresence({
+          endpoint: rawEp,
+          active: params["active"] !== false,
+          ...(typeof params["unlocked"] === "boolean" ? { unlocked: params["unlocked"] } : {}),
+          ...(typeof params["wristOn"] === "boolean" ? { wristOn: params["wristOn"] } : {}),
+          ...(typeof params["glassesWorn"] === "boolean"
+            ? { glassesWorn: params["glassesWorn"] }
+            : {}),
+          ...(typeof params["screenLocked"] === "boolean"
+            ? { screenLocked: params["screenLocked"] }
+            : {}),
+          ...(typeof params["suspended"] === "boolean" ? { suspended: params["suspended"] } : {}),
+          ...(typeof params["idleSeconds"] === "number" ? { idleSeconds: params["idleSeconds"] } : {}),
+          ...(typeof params["roomId"] === "string" ? { roomId: params["roomId"] } : {}),
+          ...(typeof params["satelliteId"] === "string" ? { satelliteId: params["satelliteId"] } : {}),
+          ...(typeof params["deviceId"] === "string" ? { deviceId: params["deviceId"] } : {}),
+        });
+        return sanitizeOutboundPayload({
+          ok: true,
+          activeEndpoint: resolved.endpoint,
+          reason: resolved.reason,
+          epoch: resolved.epoch,
+          snapshot: continuity.continuitySnapshot(),
+        });
+      },
+      "continuity.dismiss": (params) => {
+        const notificationId =
+          typeof params["notificationId"] === "string" ? params["notificationId"].trim() : "";
+        if (!notificationId || notificationId.length > 128) {
+          throw new CrossDeviceValidationError("notificationId is required.");
+        }
+        const rawEp =
+          typeof params["byEndpoint"] === "string"
+            ? params["byEndpoint"].trim().toLowerCase()
+            : "desktop";
+        const byEndpoint: ContinuityEndpoint = isContinuityEndpoint(rawEp) ? rawEp : "desktop";
+        const event = continuity.dismissNotification(notificationId, byEndpoint);
+        return sanitizeOutboundPayload({
+          ok: true,
+          event,
+          snapshot: continuity.continuitySnapshot(),
+        });
+      },
+      "continuity.issueLease": (params) => {
+        const notificationId =
+          typeof params["notificationId"] === "string" && params["notificationId"].trim()
+            ? params["notificationId"].trim().slice(0, 128)
+            : `lease_${randomBytes(6).toString("base64url")}`;
+        const rawUrgency = params["urgency"];
+        const urgency =
+          rawUrgency === "critical" || rawUrgency === "timely" || rawUrgency === "digestible"
+            ? rawUrgency
+            : "timely";
+        const category =
+          typeof params["category"] === "string" && params["category"].trim()
+            ? params["category"].trim().slice(0, 48)
+            : "system";
+        const title =
+          typeof params["title"] === "string" && params["title"].trim()
+            ? params["title"].trim().slice(0, 160)
+            : "4-Device Continuity Lease Check";
+        const body =
+          typeof params["body"] === "string" ? params["body"].slice(0, 512) : undefined;
+        const rawPrivacy =
+          params["privacy"] && typeof params["privacy"] === "object"
+            ? (params["privacy"] as Record<string, unknown>)
+            : undefined;
+        const issued = continuity.leaseLedger.issueLease({
+          notificationId,
+          category,
+          urgency,
+          title,
+          ...(body !== undefined ? { body } : {}),
+          ...(rawPrivacy
+            ? {
+                privacy: {
+                  ...(typeof rawPrivacy["tainted"] === "boolean"
+                    ? { tainted: rawPrivacy["tainted"] }
+                    : {}),
+                  ...(typeof rawPrivacy["localOnly"] === "boolean"
+                    ? { localOnly: rawPrivacy["localOnly"] }
+                    : {}),
+                  ...(typeof rawPrivacy["sessionReadLocalOnly"] === "boolean"
+                    ? { sessionReadLocalOnly: rawPrivacy["sessionReadLocalOnly"] }
+                    : {}),
+                  ...(typeof rawPrivacy["readOutsideText"] === "boolean"
+                    ? { readOutsideText: rawPrivacy["readOutsideText"] }
+                    : {}),
+                },
+              }
+            : {}),
+        });
+        const stationHub = daemon.getReach()?.station?.continuityHub ?? null;
+        return sanitizeOutboundPayload({
+          ok: issued.ok,
+          lease: issued.lease,
+          delivered: issued.delivered,
+          duplicate: issued.duplicate,
+          dismissed: issued.dismissed,
+          reason: issued.reason,
+          snapshot: stationHub ? stationHub.snapshot() : continuity.continuitySnapshot(),
+        });
+      },
+      "continuity.suspend": (params) => {
+        const reason =
+          typeof params["reason"] === "string" && params["reason"].trim()
+            ? params["reason"].trim().slice(0, 64)
+            : "system-suspend";
+        const result = continuity.leaseLedger.onDesktopSuspend({
+          reason,
+          handoffActiveDesktopLeases: params["handoffActiveDesktopLeases"] !== false,
+        });
+        return sanitizeOutboundPayload({
+          ok: true,
+          ...result,
+          snapshot: continuity.continuitySnapshot(),
+        });
+      },
+      "continuity.resume": () => {
+        const result = continuity.leaseLedger.onDesktopResume();
+        return sanitizeOutboundPayload({
+          ok: true,
+          ...result,
+          snapshot: continuity.continuitySnapshot(),
         });
       },
       "coach.start": async (params) => {
+        if (coach.isPracticeActive()) throw new CrossDevicePolicyError(PRACTICE_RUNNING);
         const task = typeof params["task"] === "string" ? params["task"] : "Guided walkthrough";
         return coach.start(task);
       },
       "coach.nextStep": async (params) => {
+        if (coach.isPracticeActive()) throw new CrossDevicePolicyError(PRACTICE_RUNNING);
         const sessionId =
           typeof params["sessionId"] === "string" ? params["sessionId"] : undefined;
         const step = await coach.nextStep(sessionId);
         return { step, currentStep: step };
       },
       "coach.prevStep": async (params) => {
+        if (coach.isPracticeActive()) throw new CrossDevicePolicyError(PRACTICE_RUNNING);
         const sessionId =
           typeof params["sessionId"] === "string" ? params["sessionId"] : undefined;
         const step = await coach.prevStep(sessionId);
         return { step, currentStep: step };
       },
       "coach.stop": async (params) => {
+        if (coach.isPracticeActive()) throw new CrossDevicePolicyError(PRACTICE_RUNNING);
         const sessionId =
           typeof params["sessionId"] === "string" ? params["sessionId"] : undefined;
         const session = await coach.stop(sessionId);

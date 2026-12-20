@@ -5,10 +5,11 @@
  */
 import type { Agenda } from "../core/agenda.ts";
 import type { AgendaWatch } from "../core/agendaWatch.ts";
-import type { Brain } from "../core/brain.ts";
+import type { Brain, BrainDeps } from "../core/brain.ts";
 import type { ConfigStore } from "../core/config.ts";
 import type { PhoneRunner } from "../core/phone.ts";
 import type { DataRoutingPolicy } from "../core/dataRoutingPolicy.ts";
+import type { DeltaVisionSidecarAdapter } from "../core/deltaVisionEngine.ts";
 import type { EncryptedStore, KeyringSecretBackend } from "../core/encryptedStore.ts";
 import type { LocalEngine, EngineStatus } from "../core/engine.ts";
 import type { GameWatch } from "../core/gameWatch.ts";
@@ -33,6 +34,7 @@ import type { Recall } from "../core/recall.ts";
 import type { LocalSecretBackendProbe } from "../core/secrets.ts";
 import type { HerStore } from "../core/store.ts";
 import type { TurnTrace } from "../core/trace.ts";
+import type { VisionCaptureProvider } from "../core/visionCaptureLoop.ts";
 import type { KokoroLikeEngine } from "../core/voice/onnxVoice.ts";
 import type { readWebPage, SearchResult } from "../core/web.ts";
 import type { SelfCheckResult } from "../core/selfCheck.ts";
@@ -43,12 +45,15 @@ import type {
   StageEmbodimentConfig,
 } from "../shared/ipc.ts";
 import type { DaemonRpcContext } from "./ipcServer.ts";
+import type { SelfRepairOptions } from "./selfRepairSubsystem.ts";
 import type {
   SdftOvernightCandidateEvaluator,
   SdftOvernightTrainerExec,
   SdftOvernightWindowProbe,
 } from "./handlers/evolutionSdftHandlers.ts";
+import type { BuildWatchOverrides } from "./handlers/watchSupervisorHandlers.ts";
 import type { HearingTranscriber } from "./handlers/voiceAudioHandlers.ts";
+import type { WorkPresenceUiBridge } from "./workPresence.ts";
 import type { AstraDaemon } from "./runtime.ts";
 
 export interface DaemonSubsystemContext {
@@ -76,7 +81,7 @@ export interface SubsystemLifecycleHooks {
   rpcHandlers?: Record<string, (params: Record<string, unknown>, ctx: DaemonRpcContext) => Promise<unknown> | unknown>;
 }
 
-export interface DaemonUiBridge {
+export interface DaemonUiBridge extends WorkPresenceUiBridge {
   onBrainEvent?: (event: BrainEvent) => void;
   onEngineStatus?: (status: EngineStatus) => void;
   onDownloadUpdate?: (state: ReturnType<LocalEngine["downloadState"]>) => void;
@@ -89,13 +94,19 @@ export interface DaemonUiBridge {
   onFullscreenGameStarted?: (game: string) => void;
   onFullscreenGameEnded?: (game: string) => void;
   onVoiceSpeak?: (text: string, fromDevice: string) => void;
-  onVoiceStopSpeaking?: () => void;
+  onVoiceStopSpeaking?: (options?: {
+    preserveActiveTurn?: boolean;
+    bargeInReason?: string;
+    suppressBargeIn?: boolean;
+  }) => void;
   onVoiceMuteChanged?: (state: { mic: boolean; voice: boolean }) => void;
   onAwayStop?: () => void;
   onDeliverAlertFallback?: (options: { plain: string }) => void;
   onGameEnded?: (game: string, minutes: number) => void;
   onBrowserSearch?: (words: string, stop?: AbortSignal) => Promise<SearchResult[]>;
   onBrowserRead?: (url: string, signal?: AbortSignal) => ReturnType<typeof readWebPage>;
+  /** 8A (win32/darwin): his clipboard's text at copy-then-mark, while his mark key's press runs. */
+  onMarksClipboard?: (want: "hash" | "text") => Promise<string | null>;
   onNeedsHuman?: (message: string) => void;
   onRunSelfCheck?: () => Promise<SelfCheckResult>;
   getTtsMsThisTurn?: () => number;
@@ -129,6 +140,8 @@ export interface AstraDaemonOptions {
   config?: ConfigStore;
   dataDirOverride?: string;
   workspaceDirOverride?: string;
+  turnBudgets?: BrainDeps["turnBudgets"]; // per-turn time limits; off unless given
+  selfRepair?: SelfRepairOptions; // her self-repair host; off unless given (R5)
   /** Where files of the moment go instead of the system's runtime folder (never the data folder). */
   runtimeDirOverride?: string;
   /** Optional dependency overrides for Windows Agent Platform (ODR / Agent Workspace tests). */
@@ -188,6 +201,12 @@ export interface AstraDaemonOptions {
   sdftCandidateEvaluator?: SdftOvernightCandidateEvaluator;
   /** Replaces the desktop's window list for the screen timeline observer (tests). */
   activeWindowProbe?: () => Promise<ActiveWindowInfo | null>;
+  /** Optional injectable screen capture provider for Continuous Delta-Vision (`VisionCaptureLoop`). */
+  visionCaptureProvider?: VisionCaptureProvider;
+  /** Optional ambient capture interval override in ms (clamped >= 1000ms for <= 1 Hz ambient cadence). */
+  visionCaptureIntervalMs?: number;
+  /** Optional injectable DeltaVisionSidecarAdapter override for deterministic daemon vision tests. */
+  visionSidecarOverride?: DeltaVisionSidecarAdapter;
   /** Explicit closed allowlist of user-configured towns exempt from weather MCP10 egress checks. */
   weatherAllowedPlaces?: readonly string[] | (() => readonly string[]);
   /**
@@ -230,6 +249,8 @@ export interface AstraDaemonOptions {
     /** How long without a request before the voice model is freed. */
     idleRestMs?: number;
   };
+  /** Replaces parts of the build watch (tests): its timings and where UnrealBuildTool logs. */
+  buildWatchOverrides?: BuildWatchOverrides;
   /** Replaces parts of her hearing (tests). */
   hearingOverrides?: {
     /** Stands in for the Whisper model: no model file is read, nothing is fetched. */

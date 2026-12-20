@@ -35,6 +35,23 @@ The assistant runs on the user's computer using open-weight models downloaded fr
 | Describing pictures | Florence-2 base (ONNX build by onnx-community) & Qwen3.5 `mmproj` | MIT / Apache-2.0 |
 | Screen OCR (setup)  | PaddleOCR v4 ONNX detection & recognition weights          | Apache-2.0      |
 
+## Optional Bring-Your-Own (BYO) Third-Party Weights & Sidecars (Disabled by Default)
+
+Default **Astra Navi Desktop** installations remain **100% Apache-2.0 / MIT / BSD-3-Clause** (plus `OFL-1.1` bundled typography and the default bundled character asset license above). The following optional third-party runtimes and model weights are **never bundled or enabled by default**, require explicit user opt-in and license consent in **Settings → Compute & Sentinel**, and run only when supplied or connected by the user:
+
+### Optional BYO `NVIDIA Open Model License` (`Audio2Face-3D-v3.0`)
+- **NVIDIA Audio2Face-3D** (`NVIDIA/Audio2Face-3D`): SDK code is licensed under **MIT**; training scripts are licensed under **Apache-2.0**; pre-trained `Audio2Face-3D-v3.0` facial animation weights are licensed under the **NVIDIA Open Model License** (`NVIDIA-Open-Model-License`). Used strictly as an opt-in BYO local/LAN sidecar driving VRM 1.0 ARKit 52 blendshapes after explicit user license consent.
+
+### Optional BYO `CC-BY-4.0` Weights (`Kyutai Unmute/Moshi`, `WeSpeaker` / `pyannote`)
+- **Kyutai Unmute / Moshi (`kyutai-labs/moshi`, `kyutai-labs/unmute`)**: Rust `moshi-server` (`candle`) runtime code is licensed under **Apache-2.0** / **MIT**; Kyutai Unmute/Moshi STT and TTS model weights are licensed under **Creative Commons Attribution 4.0 International (`CC-BY-4.0`)** (Attribution: Kyutai Labs). Strictly opt-in on **Linux / WSL2 only** after explicit `CC-BY-4.0` consent; always decoupled so Astra's `llama-server` Thinker preserves GBNF tool calls, OWASP MCP10, and *WhisperInject* taint isolation.
+- **Speaker Attribution & Optional Diarization (`sherpa-onnx` / `WeSpeaker` `CAM++` + Opt-In `pyannote`)**: CPU-only `CAM++` speaker attribution pins `k2-fsa/sherpa-onnx` (`0dc98a4e00cfdc3a69ab8ef27b3bb6aa8c96cc33`, **Apache-2.0**), `wenet-e2e/wespeaker` (`9fecd6cb4f47475d01761d87c826298dff4ef18c`, **Apache-2.0**), and `Wespeaker/wespeaker-voxceleb-campplus` (`acf623ad8ca746e50baa432255cf8fc57c669c45`, **Apache-2.0**) with a zero-VRAM 192-D calibrated 80-bin log-Mel Fbank CPU fallback when ONNX weights are not installed. Optional overlapping multi-speaker diarization targets `pyannote/pyannote-audio` (`8edacbbfe59c081a444ea86af2c3bf70ba4a8e1d`, **MIT**) and opt-in `pyannote/speaker-diarization-community-1` (`3533c8cf8e369892e6b79ff1bf80f7b0286a54ee`, **CC-BY-4.0**, Attribution: pyannoteAI / Hervé Bredin), strictly disabled by default until explicit `CC-BY-4.0` consent acceptance. Non-commercial (`CC-BY-NC-*`) and share-alike (`CC-BY-SA-*`) weights remain permanently hard-blocked.
+
+### Optional Cross-OS Zero-VRAM NPU Sentinel Sidecars (Opt-In Signed Downloads, `0 MB` Installer Bloat)
+- **ONNX Runtime GenAI** (`v0.20+`, **MIT**) — optional signed sidecar for Windows ARM64 QNN / DirectML NPU and macOS Apple Neural Engine.
+- **OpenVINO GenAI** (`2026.x`, **Apache-2.0**) — optional signed sidecar for Windows/Linux x64 Intel Core Ultra NPU.
+- **LiteRT-LM** (**Apache-2.0**) — optional signed edge/cross-platform sidecar.
+- **Mainline `llama.cpp` CPU Ternary (`TQ1_0` / `TQ2_0`)** (**MIT**) — universal `--n-gpu-layers 0` CPU fallback with zero second fork required.
+
 ## Commercial & Redistributed Software Licenses & Protocol Specifications
 
 All direct production npm packages, native helpers, and optional runtimes redistributed or invoked by **Astra Navi Desktop** use permissive open-source licenses or open technical standards compatible with commercial distribution (`npm notice`, `OFL-1.1` font attribution):
@@ -48,6 +65,7 @@ All direct production npm packages, native helpers, and optional runtimes redist
 | Model Context Protocol (MCP `2026-07-28`) JSON-RPC 2.0 | Pure-TS two-way stdio & Streamable HTTP/SSE client (`mcpClient.ts`) and loopback server (`mcpServer.ts`, **planned M3**) | MIT (original implementation; Linux Foundation / Agentic AI Foundation spec) |
 | Agent-to-Agent (A2A `v1.0`) & OpenAPI `3.1` | Pure-TS Agent Card, policy engine, Ed25519/mTLS transport (`a2a*.ts`), and Local Developer API (`localApiServer.ts`, `docs/api/openapi.yaml`) (**planned M3**) | MIT (original implementation; open specs) |
 | `@fontsource/m-plus-rounded-1c` | Bundled UI typography (`SIL Open Font License 1.1`) | OFL-1.1 |
+| `@fontsource/chakra-petch` | Bundled UI typography for headings and buttons (`SIL Open Font License 1.1`) | OFL-1.1 |
 | `node-llama-cpp` | Local GGUF LLM inference bindings & GBNF grammar engine (`llama.cpp`) | MIT |
 | `@huggingface/transformers` | Local embeddings, STT, and vision pipelines | Apache-2.0 |
 | `kokoro-js` | Built-in zero-Python ONNX neural TTS | Apache-2.0 |

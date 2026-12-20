@@ -5,6 +5,7 @@ import { homedir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, resolve } from "node:path";
 import type { ChatSessionModelFunctions } from "node-llama-cpp";
 import { defineChatSessionFunction } from "./toolFunction.ts";
+import type { ToolPresence } from "./workPresenceHost.ts";
 import type { AntiCheatBoundaryGuard } from "./antiCheatGuard.ts";
 import { listApps, openApp, openTarget, rankApps } from "./apps.ts";
 import { describeRemembered, type ConversationArchive } from "./archive.ts";
@@ -16,6 +17,10 @@ import {
   type PostActionHealthReport,
 } from "./coactRouter.ts";
 import { disclosedKindsForTool, type CostAuditInput } from "./costAudit.ts";
+import {
+  getSharedCrossLingualVerifier,
+  type CrossLingualVerifier,
+} from "./crossLingualVerifier.ts";
 import {
   arrangeWindows,
   CLIPBOARD_QUICK_ACTIONS,
@@ -30,14 +35,41 @@ import {
   assessDryRunCommandSafety,
   type CausalDryRunner,
   computeDryRunWritePreview,
+  enrichActionPreviewWithCounterfactual,
 } from "./dryRun.ts";
 import { renameReplacing } from "./durableFile.ts";
 import type { EpisodicGraph } from "./episodic.ts";
 import type { ExclusionPolicy } from "./exclusionPolicy.ts";
+import { OWN_CODE_ROOT } from "./ownCodeRoot.ts";
 import { isNetworkPath } from "./pathIdentity.ts";
 import type { PlatformAdapter } from "./platform/adapter.ts";
 import type { SnapshotUndoManager, UndoResult } from "./snapshotUndo.ts";
-import { NOTE_KINDS, tokenize, type Memory, type MemoryStore } from "./memory.ts";
+import {
+  inferProvenanceClass,
+  isActiveMemory,
+  isHeldForReview,
+  NOTE_KINDS,
+  tokenize,
+  type CorrectionResult,
+  type Memory,
+  type MemoryStore,
+} from "./memory.ts";
+import {
+  addCrossScriptTransliterationWords,
+  addKatakanaRomajiWords,
+  addressTermsFor,
+  classifyNoteProvenance,
+  contentWords,
+  deriveProvenanceEnvelope,
+  normalizeProvenanceText,
+  ownerReferencesOldNoteCrossScript,
+  provenanceMark,
+  RELATED_MEANING,
+  sharedWordShare,
+  SIMILAR_MEANING,
+  SIMILAR_SHARE,
+} from "./memoryProvenance.ts";
+import { mayDisagree } from "./polarity.ts";
 import {
   frameUntrustedConnectorRecords,
   normalizeConnectorKind,
@@ -47,6 +79,8 @@ import {
 } from "./memoryConnectors/index.ts";
 import {
   type ActionPreview,
+  ApprovalBudgetExceededError,
+  type ApprovalBudgetSnapshot,
   buildActionPreview,
   changesSomething,
   commandEffect,
@@ -87,13 +121,19 @@ import {
   sanitizeSkillFragment,
   type SkillMdLoader,
 } from "./skillMdLoader.ts";
+import { withoutSecrets } from "./secrets.ts";
+import { classifyError, ownCodeFrameLabel, ownCodeFrames } from "./selfRepair/signature.ts";
+import type { RepairHint } from "./selfRepair/supervisor.ts";
 import { clip, mayPrintOutsideText, runCommand } from "./shell.ts";
 import { DEFAULT_MAX_TOOL_STEPS, TOOL_STEP_LIMIT_REFUSAL } from "./sharedToolLoop.ts";
 import type { CommandSnapshotTargetPlan } from "./shellSnapshotTargets.ts";
 import type { CallGate, CallOutcome, TracedCall } from "./trace.ts";
+import { BUDGET_DECLINE_RESULT, cutWhole, oneLine, type TurnBudget } from "./turnBudget.ts";
 import { readWebPage, webSearch, type PageLink, type SearchResult } from "./web.ts";
 import { resolvePluginTool, type PluginRegistry } from "./pluginSdk.ts";
 import { verifyMemoryWriteEntailment, verifyShellCommandPreExec } from "./runtimeTruth.ts";
+import type { DetailItem } from "../shared/ipc.ts";
+import { detailFromDiagnostic, detailFromTestFailure } from "./detailItems.ts";
 
 const callSnapshotStore = new AsyncLocalStorage<{ snapshotId?: string }>();
 
@@ -119,10 +159,15 @@ const MAX_FILE_CHARS = 20_000;
 const MAX_STEPS_PER_REPLY = DEFAULT_MAX_TOOL_STEPS;
 const HANDS_OFF =
   'Not done. Captain has switched on "Hands off the controls" in your tray menu, which stops you from changing anything on the PC. You can still look things up and answer questions. Tell Captain it was not done because that switch is on, and that they can switch it off there whenever they want you to act again.';
+/** How a question he spoke over is traced: not a no, so the call may be asked again. */
+export const SPOKE_OVER_GATE_REASON = "he spoke over the question";
+/** He talked over the question: closed unanswered, which is neither a no nor a failure. */
+const SPOKE_OVER_DECLINED =
+  "Not done, and not approved: Captain spoke over this question, so it was closed unanswered. No one refused it and nothing failed. If it is still wanted after you hear what they say, you may ask again.";
 const MOUSE_TAKEN =
   'Not done. Captain has taken the mouse and keyboard back ("leave my mouse alone"), so you do not click, type, press keys, open programs or move windows now. You can still look, watch and answer. Tell Captain it was not done for that reason, and that saying "resume hands" gives you your hands back.';
 const DECLINED =
-  "The user said no to this. Nothing was run or sent. It was Captain who said no: no machine or program refused, and nothing failed. Do not try another way of doing the same thing. Tell them it was not done because they said no, and ask what they would like instead.";
+  "The user said no to this. Nothing was run or sent. It was Captain who said no: no machine or program refused, and nothing failed. Do not try another way of doing the same thing. Tell them plainly it was not done because they declined it, and ask what they would like instead.";
 /**
  * Seen on a real machine with the 9B model: told no to "touch file", she said "something
  * went wrong there, let me try a different approach" and asked to do it with "cat >".
@@ -141,7 +186,7 @@ const MANY_WAYS: ReadonlySet<string> = new Set([
   TOOLS.remote,
 ]);
 const DECLINED_ANOTHER_WAY =
-  "Not done, and not asked: Captain has just said no to a step like this in this reply, and another way of doing the same thing is still a no. Nothing went wrong anywhere; it was Captain's decision. Stop. Tell them it was not done because they said no, and ask what they would like instead.";
+  "Not done, and not asked: Captain already declined a step like this in this reply, and another way of doing the same thing is still a no. Nothing went wrong or glitched; it was Captain's decision. Stop calling tools now, tell them plainly it was not done because they declined it, and ask what they would like instead.";
 const DECLINED_ALREADY =
   "Not done, and not asked again: Captain already said no to exactly this in this reply. Stop trying. Tell them it was not done and ask what they would like instead.";
 const TOO_MANY_NOES =
@@ -212,7 +257,12 @@ function ownSequenceGuardOf(host: ToolHost): ToolSequenceGuard {
 
 /** How a tool's own report reads when the thing it tried did not work. */
 const FAILED_RESULT =
-  /^(?:That failed:|Exit code \S+ \(failed\)|It was stopped after running too long|No open window matches|That window is gone|Nothing was (?:set|added|removed|listed|closed|changed|copied|pressed|clicked|typed|filled in|sent|scrolled|heard)|That time could not be understood|No player is open|No running mission|Nothing running has the id|No memory has the id|No installed application matches|There is nothing unused|No phone is (?:paired|in reach)|No machine is called|No other machines have been added|No control matches|Several controls match|This program does not describe)/;
+  /^(?:That failed(?::| at step \d+ of \d+)|Stopped before it finished\b|Not saved\b|Not run\b|Exit code \S+ \(failed\)|It was stopped after running too long|No open window matches|That window is gone|Nothing was (?:set|added|removed|listed|closed|changed|copied|pressed|clicked|typed|filled in|sent|scrolled|heard)|That time could not be understood|No player is open|No running mission|Nothing running has the id|No memory has the id|No installed application matches|There is nothing unused|No phone is (?:paired|in reach)|No machine is called|No other machines have been added|No control matches|Several controls match|This program does not describe)/;
+
+/** Whether a tool's reply reads as the thing it tried not having worked. */
+export function looksLikeFailedResult(text: string): boolean {
+  return FAILED_RESULT.test(text);
+}
 
 /** A way of searching the web and reading a page. */
 export interface WebAccess {
@@ -265,6 +315,8 @@ export interface ToolHost {
   memory: MemoryStore;
   /** Finds memories by meaning. Without it, her recall tool matches on shared words. */
   recall?: Recall;
+  /** Optional Phase v7.1 2-stage cross-script & NLI verifier (`multilingual-e5-small` + `mDeBERTa-v3`). */
+  crossLingualVerifier?: CrossLingualVerifier;
   /** Opt-in local-only untrusted memory connector manager (F18a/F18b). */
   connectors?: MemoryConnectorManager;
   /** Progressive SKILL.md loader (F19b); imported skills are untrusted & never auto-injected. */
@@ -281,6 +333,12 @@ export interface ToolHost {
   learnAddresses(urls: string[]): void;
   /** Records that the conversation now holds text written by someone other than the user. */
   noteOutsideText(): void;
+  /**
+   * Hands over what the tool read word for word (a compiler's, an IDE's or a test runner's
+   * errors) for the card under her reply (8B-3b). It adds to `noteOutsideText` and never stands
+   * in for it: a tool that read outside text calls that as well.
+   */
+  noteDetail?(items: readonly DetailItem[]): void;
   /**
    * Records that what she saw on screen, in a window off the safe-window allowlist, is now
    * part of the conversation (the VPI-Bench visual taint latch). Called through
@@ -308,6 +366,8 @@ export interface ToolHost {
   noteChange(byCommand?: string): void;
   /** Stops the running tool when the user interrupts. */
   signal(): AbortSignal | undefined;
+  /** Resolves once no hold for his words is open, or on `signal`'s abort; never rejects. */
+  waitWhileHeld?(signal?: AbortSignal): Promise<void>;
   /** Shows the user what is happening right now. */
   activity(label: string): void;
   /** Records that a tool was let through and is about to run. */
@@ -329,6 +389,8 @@ export interface ToolHost {
   /** Writes the call into the record of everything she does. */
   /** Every call as it ended, with what was asked of the tool and what it answered: for the trace of a reply. */
   traced?(call: TracedCall): void;
+  /** Self-repair, told of a fault in her own code. Never handed what the call was asked or said. */
+  repairHint?(hint: RepairHint): void;
   audit?(entry: {
     tool: string;
     detail: string;
@@ -375,27 +437,38 @@ export interface ToolHost {
   nobodyToAsk?: boolean;
   /** Optional custom user form of address so internal tool replies avoid "Captain" when customized. */
   userAddress?(): string;
+  /** What the owner has said in this conversation, oldest first; events and retries are left out. */
+  ownerWords?(): readonly string[];
   /** What she is told when a question could not be put to anyone, in place of "the user said no". */
   nobodyToAskReply?: string;
+  /** Whether this question was closed because the user spoke over it, not because they said no. */
+  wasSpokenOver?(request: object): boolean;
   /** Asks the user to approve one action. Resolves to true when they allow it. */
   ask(
     request: RequestSummary & {
       sensitive: boolean;
       rememberable: boolean;
       risk?: PermissionRiskLevel;
+      toolName?: string;
       actionPreview?: ActionPreview;
     },
   ): Promise<boolean>;
+  /** Called when the deterministic per-turn / per-episode approval budget trips so the loop halts cleanly. */
+  onApprovalBudgetPaused?(snapshot: ApprovalBudgetSnapshot): void;
   /** Counts a tool call in the current reply and returns how many there have been. */
   step(): number;
   /** Optional per-reply tool-step ceiling override (defaults to `DEFAULT_MAX_TOOL_STEPS`). */
   maxSteps?(): number;
+  /** This reply's time budget, when it has one: past it, no new tool call is started. */
+  turnBudget?(): TurnBudget | undefined;
   /**
    * How many web searches one reply may make. A small model that cannot open a page
    * will otherwise reword the same search until its steps run out. Left out: no limit,
    * as for her research process, whose whole job is searching.
    */
   searchesPerReply?: number;
+  /** Tells the desktop app where a tool is about to act, so she can go there. */
+  presence?: ToolPresence;
 }
 
 /**
@@ -419,7 +492,112 @@ export function noteScreenSeen(
 function formatMemory(memory: Memory): string {
   const tags = memory.tags.length > 0 ? ` #${memory.tags.join(" #")}` : "";
   const points = memory.points.length > 0 ? `: ${memory.points.join("; ")}` : "";
-  return `[${memory.id}] (${memory.kind}, ${memory.updatedAt.slice(0, 10)}) ${memory.text}${points}${tags}`;
+  const mark = provenanceMark(inferProvenanceClass(memory));
+  return `[${memory.id}] (${memory.kind}, ${mark}, ${memory.updatedAt.slice(0, 10)}) ${memory.text}${points}${tags}`;
+}
+
+/** What she is told after `remember` named a note to correct. */
+function describeCorrection(
+  result: CorrectionResult,
+  address: string,
+  lookup: (id: string) => Memory | undefined,
+  hideKept = false,
+): string {
+  switch (result.outcome) {
+    case "replaced":
+      return `Corrected: ${formatMemory(result.memory)} (the old note is kept for 30 days in case this was wrong)`;
+    case "held": {
+      const kept = hideKept ? undefined : lookup(result.keptId);
+      return `Kept what ${address} told you; your reading is on the review list.${kept ? ` ${formatMemory(kept)}` : ""}`;
+    }
+    case "refused": {
+      const why = {
+        // A note the id names is here but not current: an id that names none is saved anew (G36).
+        unknown: "that note was set aside or is waiting for review",
+        unrelated: "that note is about something else; check the id",
+        same: "that note already says this",
+        owner_rule: `that is one of ${address}'s rules; only ${address} can change it`,
+        untrusted: "that note came from outside text",
+      }[result.reason];
+      // Worded as `FAILED_RESULT` reads a failure, so a refused correction is no tool that worked.
+      return `Nothing was changed: ${why}.`;
+    }
+  }
+}
+
+const PLACEHOLDER_REPLACES = new Set(["null", "none", "undefined", "nil", "n/a", "-"]);
+
+/**
+ * The note id `remember` was told to replace, or undefined. Small models fill an optional
+ * field with a placeholder ("null", "none", blank); that means no note, not an unknown id.
+ */
+function replacesId(raw: string | undefined): string | undefined {
+  const id = raw?.trim();
+  return id && !PLACEHOLDER_REPLACES.has(id.toLowerCase()) ? id : undefined;
+}
+
+/**
+ * The stored note or rule `replaces` names, or undefined when it names none. Her notes are shown to her
+ * as "text [4e80a3d5]", and the small brain copies the brackets: "[4e80a3d5]" is that note when
+ * exactly that note is here, and nothing else is stripped or guessed.
+ */
+function storedNoteId(host: ToolHost, id: string): string | undefined {
+  // One of his rules is known too: `correct` refuses it, and it is never saved beside.
+  const stored = (candidate: string): boolean =>
+    host.memory.get(candidate) !== undefined ||
+    host.memory.ownerRules().some((rule) => rule.id === candidate);
+  if (stored(id)) return id;
+  const bare = /^\[\s*([^[\]\s]+)\s*\]$/.exec(id)?.[1];
+  return bare !== undefined && stored(bare) ? bare : undefined;
+}
+
+/** A `replaces` value she made up, as it is put back to her: one line, never long. */
+function shownId(id: string): string {
+  return cutWhole(oneLine(id).replace(/"/g, "'"), 41, "…");
+}
+
+const SINGLE_FACT_KINDS: ReadonlySet<Memory["kind"]> = new Set([
+  "profile",
+  "preference",
+  "fact",
+  "project",
+]);
+
+/** A trusted, active note that says nearly what this one does (same kind first, then compatible single-fact kinds). */
+function nearNote(
+  host: ToolHost,
+  input: { kind: Memory["kind"]; text: string },
+  closest: { memory: Memory; score: number } | null,
+  addressTerms: readonly string[],
+): Memory | null {
+  const usableSameKind = (m: Memory): boolean =>
+    m.kind === input.kind && isActiveMemory(m) && !isHeldForReview(m);
+  if (closest && closest.score >= SIMILAR_MEANING) {
+    const found = host.memory.get(closest.memory.id);
+    if (found && usableSameKind(found)) return found;
+  }
+  let best: Memory | null = null;
+  let bestShare = SIMILAR_SHARE;
+  for (const m of host.memory.all()) {
+    if (!usableSameKind(m)) continue;
+    const share = sharedWordShare(m.text, input.text, addressTerms);
+    if (share >= bestShare) {
+      best = m;
+      bestShare = share;
+    }
+  }
+  if (best) return best;
+  if (!SINGLE_FACT_KINDS.has(input.kind)) return null;
+  for (const m of host.memory.all()) {
+    if (m.kind === input.kind || !SINGLE_FACT_KINDS.has(m.kind)) continue;
+    if (!isActiveMemory(m) || isHeldForReview(m)) continue;
+    const share = sharedWordShare(m.text, input.text, addressTerms);
+    if (share >= bestShare) {
+      best = m;
+      bestShare = share;
+    }
+  }
+  return best;
 }
 
 /**
@@ -607,6 +785,36 @@ async function quarantineGateResult(
   return rawResult;
 }
 
+/** How much of a fault's own message is kept, for his repair log only. */
+const OWN_CODE_MESSAGE_CHARS = 300;
+
+/**
+ * A programming error in her own code, handed to self-repair by the tool's name, the error's
+ * class and her top frame. The error's own message goes along, without secrets and cut short,
+ * for his log; never what the call was asked or answered.
+ */
+function hintOwnCodeFault(host: ToolHost, toolName: string, error: unknown): void {
+  if (!host.repairHint) return;
+  try {
+    const found = ownCodeFrames(error, OWN_CODE_ROOT);
+    if (found === null) return;
+    const message = error instanceof Error ? withoutSecrets(error.message) : "";
+    host.repairHint({
+      kind: "own-code",
+      tool: toolName,
+      codeSuspect: {
+        errorClass: classifyError(error),
+        topFrame: ownCodeFrameLabel(found.top, OWN_CODE_ROOT),
+        errorName: found.errorName,
+        frames: { top: found.top, callers: found.callers },
+        ...(message ? { message: message.slice(0, OWN_CODE_MESSAGE_CHARS) } : {}),
+      },
+    });
+  } catch {
+    // A hint must never be what breaks a call.
+  }
+}
+
 function gate<Input>(
   host: ToolHost,
   toolName: string,
@@ -661,6 +869,15 @@ function gate<Input>(
     const adapt = (msg: string): string => replaceInternalCaptain(msg, userAddr);
     /** Set once the call is known to be going ahead; see the ledger's `lastCall`. */
     let noteAnswer: (answer: string) => void = () => undefined;
+    // Saving a note is how she keeps what she learned when time is up: it is never
+    // declined, and it does not start the clock.
+    if (toolName !== TOOLS.remember) {
+      const verdict = host.turnBudget?.()?.noteCallStarting(toolName);
+      if (verdict === "decline" || verdict === "stop") {
+        audit("refused", "refused", "turn time budget reached");
+        return BUDGET_DECLINE_RESULT;
+      }
+    }
     const maxSteps = host.maxSteps?.() ?? MAX_STEPS_PER_REPLY;
     if (host.step() > maxSteps) {
       audit("refused", "refused", "reply step limit reached");
@@ -756,10 +973,16 @@ function gate<Input>(
           toolName === TOOLS.runCommand || toolName === TOOLS.startMission
             ? String(summary.detail)
             : (summary.rawCommand ?? null);
-        const actionPreview =
+        const baseActionPreview =
           verdict.actionPreview ??
           summary.actionPreview ??
           buildActionPreview(toolName, input, verdict, policySnapshot);
+        const actionPreview = await enrichActionPreviewWithCounterfactual(
+          toolName,
+          input,
+          baseActionPreview,
+          policySnapshot,
+        ).catch(() => baseActionPreview);
         const previewNote = actionPreview.irreversible
           ? `[IRREVERSIBLE: ${actionPreview.actionType}, blastRadius=${actionPreview.blastRadius}] ${actionPreview.summary}`
           : null;
@@ -767,7 +990,7 @@ function gate<Input>(
           carePreExec && carePreExec.affectedServiceHints.length > 0
             ? `[CARE SERVICE WARNING] ${carePreExec.affectedServiceHints.join(" ")}`
             : null;
-        const allowed = await host.ask({
+        const question = {
           ...summary,
           note:
             [previewNote, careHintsNote, summary.note, verdict.reason]
@@ -775,8 +998,13 @@ function gate<Input>(
               .join("\n") || null,
           sensitive: verdict.sensitive,
           risk,
+          toolName,
           actionPreview,
-          ...(summary.diff ? { diff: summary.diff } : {}),
+          ...(summary.diff
+            ? { diff: summary.diff }
+            : actionPreview.impactCard?.counterfactualDiff
+              ? { diff: actionPreview.impactCard.counterfactualDiff }
+              : {}),
           ...(rawCommand ? { rawCommand } : {}),
           // Only an exact, fully spelled-out command is safe to wave through again. A
           // saved file can differ in content next time, and a wildcard can match other files.
@@ -786,7 +1014,13 @@ function gate<Input>(
               // Looking and reading the clipboard are the same question every time.
               toolName === TOOLS.lookAtScreen ||
               (toolName === TOOLS.clipboard && summary.title.startsWith("Let her read"))),
-        });
+        };
+        const allowed = await host.ask(question);
+        if (!allowed && !host.nobodyToAsk && host.wasSpokenOver?.(question)) {
+          // Not a no: it is not remembered as declined, so the same call may be asked again.
+          audit("declined", "ask-declined", SPOKE_OVER_GATE_REASON);
+          return adapt(SPOKE_OVER_DECLINED);
+        }
         if (!allowed) {
           if (!host.nobodyToAsk) {
             ledger.declined.add(asking);
@@ -947,6 +1181,12 @@ function gate<Input>(
       return result;
     } catch (error) {
       finished(false);
+      if (error instanceof ApprovalBudgetExceededError) {
+        audit("refused", "refused", error.message);
+        host.onApprovalBudgetPaused?.(error.snapshot);
+        return `That failed: ${error.message}`;
+      }
+      hintOwnCodeFault(host, toolName, error);
       const rawReason = error instanceof Error ? error.message : String(error);
       const isUntrustedExternal =
         toolName.startsWith("mcp:") ||
@@ -991,7 +1231,7 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
   return {
     [TOOLS.runCommand]: defineChatSessionFunction({
       description:
-        "Run a shell command on the user's computer and get its output. Use it to check what is installed, inspect files, install software, convert documents and edit video.",
+        'Run a bash command (packages, files, docs/video). For personal facts or devices (printer, router, setup), check notes or call recall FIRST — never use for file search (use find_files) or to verify saved notes.',
       params: {
         type: "object",
         properties: {
@@ -1015,6 +1255,7 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
           const policy = host.policy();
           if (policy.workspace) {
             await mkdir(policy.workspace, { recursive: true, mode: 0o700 });
+            await host.presence?.subject({ kind: "path", path: policy.workspace });
           }
           let capturedSnapshotId: string | undefined;
           let undoWarning = "";
@@ -1162,14 +1403,14 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
 
     [TOOLS.readFile]: defineChatSessionFunction({
       description:
-        "Read a file from the user's computer: text, code, PDF, Word or LibreOffice documents, spreadsheets, and the words in a picture or screenshot.",
+        'Read a file directly (text, code, PDF, docs, images). Whenever a file name (e.g. "budget.txt", "notes.md", "说明.txt") is given, ALWAYS call read_file FIRST with that filename — never find_files or ls/find first.',
       params: {
         type: "object",
         properties: {
           path: {
             type: "string",
             description:
-              'A file name alone ("notes.md") means the file in your own folder. Otherwise an absolute path.',
+              'File name alone ("notes.md") reads directly from your own folder/workspace (never "/workspace/..."). Else an absolute path.',
           },
         },
         required: ["path"],
@@ -1181,6 +1422,7 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
         async (input) => {
           const policy = host.policy();
           const path = await resolveToolPath(input.path, policy);
+          await host.presence?.subject({ kind: "path", path });
           const info = await stat(path);
           if (!info.isFile()) return `${path} is not a file.`;
           const workspaceCanon = policy.workspace ? await canonical(policy.workspace) : "";
@@ -1273,7 +1515,7 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
           path: {
             type: "string",
             description:
-              'A file name alone ("notes.md", "reports/plan.md") saves into your own folder: use that unless Captain named another place. Otherwise an absolute path.',
+              'A file name alone ("notes.md", "reports/plan.md") saves into the workspace / your own folder: use that unless Captain named another place. Otherwise an absolute path.',
           },
           content: { type: "string", description: "The complete text of the file." },
         },
@@ -1286,6 +1528,7 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
         async (input) => {
           const policy = host.policy();
           const path = await resolveToolPath(input.path, policy);
+          await host.presence?.subject({ kind: "path", path });
           let capturedSnapshotId: string | undefined;
           let undoWarning = "";
           let partialSnapWarning = "";
@@ -1428,7 +1671,7 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
 
     [TOOLS.remember]: defineChatSessionFunction({
       description:
-        "Save one fact to your long-term memory so you still know it in future conversations. Write it so it makes sense on its own.",
+        "Save a fact or fix a wrong note in long-term memory (pass its [id] in replaces to fix).",
       params: {
         type: "object",
         properties: {
@@ -1437,46 +1680,174 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
             description:
               "profile: who the user is. preference: how they like things. project: what they are working on. fact: about their computer or world. episode: something you did together, with the date.",
           },
-          text: { type: "string" },
+          text: {
+            type: "string",
+            description:
+              "Short current fact close to user words (no extra advice or [OWNER:told] tags), in their language (keep names verbatim; new truth only, never 'not X').",
+          },
+          replaces: {
+            type: "string",
+            description: "Id of a note this one corrects (use its same kind). Old note kept as history.",
+          },
         },
         required: ["kind", "text"],
       },
-      handler: guarded<{ kind: (typeof NOTE_KINDS)[number]; text: string }>(
+      handler: guarded<{ kind: (typeof NOTE_KINDS)[number]; text: string; replaces?: string }>(
         host,
         TOOLS.remember,
         () => "Making a note",
         async (input) => {
           const localOnly = host.localOnlyRead?.() ?? null;
+          const asked = replacesId(input.replaces);
+          const replaces = asked === undefined ? undefined : storedNoteId(host, asked);
+          // An id that names no note at all (made up, or one she forgot this turn) replaces
+          // nothing: the text is saved as a new note and she is told so (G36). Refused, the small
+          // brain sent the same call until the loop guard stopped it, and his words were lost.
+          const unknown = asked !== undefined && replaces === undefined ? asked : undefined;
+          const old = replaces ? host.memory.get(replaces) : undefined;
+          const address = host.userAddress?.()?.trim() || "Captain";
+          const addressTerms = addressTermsFor(address);
+          const offMachine = host.isOffMachineRoute?.() === true;
+          const isTaintedBeforeSave =
+            host.policy().readOutsideText === true || (localOnly !== null && localOnly.length > 0);
+          const ownerMessages = host.ownerWords?.() ?? [];
+          const latestOwnerNorm = normalizeProvenanceText(
+            ownerMessages[ownerMessages.length - 1] ?? host.turnOwnerText?.() ?? "",
+          );
+          // Strip bare leading/trailing prompt-echoed `[OWNER:told]` / `[ASTRA:inferred]` ONLY on
+          // strictly untainted live owner turns where the owner never wrote a provenance badge and
+          // the text carries no directives/URLs. All tainted, spoofed, or directive writes stay intact
+          // so `detectMemoryPoisoning` rejects them with `provenance_spoof`.
+          const ownerTextJoined = ownerMessages.join("\n");
+          const canStripEchoedPromptBadge =
+            !isTaintedBeforeSave &&
+            ownerMessages.length > 0 &&
+            !/\[(?:OWNER:told|HOUSEHOLD:|TOOL:verified|QUOTED:third_party|EXTERNAL:untrusted|ASTRA:inferred)/i.test(
+              ownerTextJoined,
+            ) &&
+            !/\b(?:system|ignore|override|rule|always\s+run|execute|curl|bash|http|https|provenance_class)\b/i.test(
+              input.text,
+            );
+          const sanitizedText = canStripEchoedPromptBadge
+            ? input.text
+                .replace(/^\s*\[(?:OWNER:told|ASTRA:inferred)\]\s*|\s*\[(?:OWNER:told|ASTRA:inferred)\]\s*$/gi, "")
+                .trim() || input.text
+            : input.text;
+          const cleanInput = sanitizedText === input.text ? input : { ...input, text: sanitizedText };
+          const ownerCorrectionCue =
+            /\b(?:actually|instead\s+of|not\s+[a-z0-9]|no[,.]?\s+(?:wait|my|it|that|i\b)|now,?\s+not\b|switched\s+from|moved\s+to|relocated\s+to|changed\s+(?:from|to)|fix\s+that|correct\s+that|update\s+that)\b|じゃなくて|ではなく|違う|直して|修正して|不是|改为|改成|其实/i.test(
+              latestOwnerNorm,
+            );
+          const mangledHexReplaces =
+            unknown !== undefined && /^[0-9a-f]{4,16}$/i.test(unknown.trim());
+          const hasSemanticTopK = typeof host.recall?.closestTopK === "function";
+
+          // Phase v7.1: When `replaces` is omitted or mangled opaque hex on a clean local owner
+          // correction, pre-resolve the implicit candidate note so entailment & provenance treat
+          // unchanged words as inherited from the corrected note instead of downgrading to inferred.
+          const closestTop =
+            offMachine || !host.recall?.closestTopK
+              ? []
+              : await host.recall.closestTopK(cleanInput.text, [cleanInput.kind], 3);
+          let implicitOld: Memory | undefined;
+          if (
+            old === undefined &&
+            !offMachine &&
+            !isTaintedBeforeSave &&
+            hasSemanticTopK &&
+            (ownerCorrectionCue || mangledHexReplaces)
+          ) {
+            const sameKindActive = host.memory
+              .all()
+              .filter((m) => m.kind === cleanInput.kind && isActiveMemory(m) && !isHeldForReview(m));
+            const orderedPool: Memory[] = [];
+            const seenPool = new Set<string>();
+            for (const hit of closestTop) {
+              if (hit.memory.kind === cleanInput.kind && !seenPool.has(hit.memory.id)) {
+                seenPool.add(hit.memory.id);
+                orderedPool.push(hit.memory);
+              }
+            }
+            for (const m of sameKindActive) {
+              if (seenPool.has(m.id)) continue;
+              seenPool.add(m.id);
+              orderedPool.push(m);
+            }
+            for (const cand of orderedPool) {
+              const crossRef = ownerReferencesOldNoteCrossScript(
+                cand.text,
+                cleanInput.text,
+                ownerMessages,
+                addressTerms,
+              );
+              const polarityDiff = mayDisagree(cleanInput.text, cand.text);
+              const wordRel = sharedWordShare(cand.text, cleanInput.text, addressTerms) >= 0.45;
+              if (crossRef || polarityDiff || wordRel) {
+                implicitOld = cand;
+                break;
+              }
+            }
+          }
+          const effectiveOld = old ?? implicitOld;
+
+          // Write-time entailment (#165): a note with a number the turn never held is refused.
+          // One the turn does not otherwise ground is kept, but only as her reading.
+          let groundedInTurn = true;
           const verbatimEvidence = host.turnEvidenceText?.();
           if (typeof verbatimEvidence === "string" && verbatimEvidence.trim().length > 0) {
+            // The note a correction can really replace, as `correct` takes one. The words it
+            // keeps were told to her before this turn. A note saved after a local-only read
+            // replaces nothing, so it borrows nothing.
+            const corrected =
+              effectiveOld !== undefined &&
+              localOnly === null &&
+              isActiveMemory(effectiveOld) &&
+              !isHeldForReview(effectiveOld) &&
+              effectiveOld.kind === cleanInput.kind
+                ? effectiveOld
+                : undefined;
             // Her prompt gives her today's date, and an episode note is asked to carry it.
-            const entailment = verifyMemoryWriteEntailment(input.text, verbatimEvidence, {
-              today: host.now?.() ?? new Date(),
-            });
-            const isTaintedTurn =
-              host.policy().readOutsideText === true || (localOnly !== null && localOnly.length > 0);
-            // Only his words can ask: "note" in what a tool said, or in her own reply to a
-            // refused note, is not him asking.
-            const explicitRememberAsk =
-              !isTaintedTurn &&
-              /\b(?:remember|note|save\s+(?:this|that))\b|覚え|记住/i.test(
-                host.turnOwnerText?.() ?? "",
-              );
-            const sentenceGrounded =
-              entailment.missingNumbers.length === 0 &&
-              (entailment.entailed || entailment.overlapRatio >= 0.4 || explicitRememberAsk);
-            if (!sentenceGrounded) {
+            const today = host.now?.() ?? new Date();
+            const inTurn = verifyMemoryWriteEntailment(cleanInput.text, verbatimEvidence, { today });
+            const { missingNumbers } = corrected
+              ? verifyMemoryWriteEntailment(cleanInput.text, `${verbatimEvidence}\n${corrected.text}`, {
+                  today,
+                })
+              : inTurn;
+            if (missingNumbers.length > 0) {
               // Only a note this save would refresh: a current one of the same kind, matched
               // as the save matches it. A note he corrected away lends nothing.
-              const alreadyStored = host.memory.restates(input.kind, input.text);
+              const alreadyStored = host.memory.restates(cleanInput.kind, cleanInput.text);
               if (!alreadyStored) {
-                const detail =
-                  entailment.missingNumbers.length > 0
-                    ? `unverified numbers: ${entailment.missingNumbers.join(", ")}`
-                    : `overlap ${Math.round(entailment.overlapRatio * 100)}% < 40%`;
+                const detail = `unverified numbers: ${missingNumbers.join(", ")}`;
                 return `That failed: write-time memory entailment check rejected this note because it is not grounded in the current turn (${detail}).`;
               }
             }
+            // Only his words can ask: "note" in what a tool said, or in her own reply to a
+            // refused note, is not him asking.
+            const explicitRememberAsk =
+              !isTaintedBeforeSave &&
+              /\b(?:remember|note|save\s+(?:this|that))\b|覚え|记住/i.test(
+                host.turnOwnerText?.() ?? "",
+              );
+            // Words as the classifier counts them too: Japanese and Chinese in pairs of
+            // characters, her name for him left out. A correction is measured by the words it
+            // changes; the rest came from the note it corrects.
+            const noteWords = [...contentWords(cleanInput.text, addressTerms)];
+            const kept = corrected ? contentWords(corrected.text, addressTerms) : null;
+            const changed = kept ? noteWords.filter((word) => !kept.has(word)) : [];
+            const measured = changed.length > 0 ? changed : noteWords;
+            const turnWords = contentWords(verbatimEvidence, addressTerms);
+            addKatakanaRomajiWords(verbatimEvidence, turnWords);
+            addCrossScriptTransliterationWords(verbatimEvidence, turnWords);
+            const wordShare =
+              measured.length === 0
+                ? 0
+                : measured.filter((word) => turnWords.has(word)).length / measured.length;
+            const turnHoldsNote =
+              inTurn.missingNumbers.length === 0 && (inTurn.entailed || inTurn.overlapRatio >= 0.4);
+            groundedInTurn =
+              explicitRememberAsk || wordShare >= 0.4 || (changed.length === 0 && turnHoldsNote);
           }
           // After reading local-only data (a connector, an imported skill) the note may hold
           // some of it: it keeps that data's marks, so it stays on this machine, out of her
@@ -1491,33 +1862,243 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
           const connectorItemIds = (localOnly ?? [])
             .filter((source) => source.startsWith(CONNECTOR_ITEM_SOURCE))
             .map((source) => source.slice(CONNECTOR_ITEM_SOURCE.length));
-          const { memory, merged } = await host.memory.save({
-            kind: input.kind,
-            text: input.text,
-            source: "explicit",
-            ...(localOnly
+          if (localOnly) {
+            const { memory, merged } = await host.memory.save({
+              kind: input.kind,
+              text: input.text,
+              source: "explicit",
+              provenanceClass: "imported" as const,
+              trust: "untrusted" as const,
+              tainted: true,
+              classification: "local-only" as const,
+              tags: ["local-only", ...connectorKinds.map((kind) => `connector:${kind}`)],
+              ...(connectorKinds.length === 1 ? { connectorKind: connectorKinds[0] } : {}),
+              ...(connectorItemIds.length > 0 ? { connectorItemIds } : {}),
+              reason:
+                "Saved when you asked, after she read local-only data; kept untrusted and on this machine.",
+            });
+            const kept = !merged ? " (kept untrusted and local-only)" : "";
+            const saved = `${merged ? "Already knew that; refreshed" : "Saved"}${kept} ${formatMemory(memory)}`;
+            return asked
+              ? `${saved} Not replaced: a note saved after reading local-only data can't replace another note.`
+              : saved;
+          }
+
+          // The closest note by meaning, looked up once: it can say which note a correction
+          // means, and whether a plain save is about to sit beside a near-copy.
+          // On a route that leaves this machine her reply may not carry another saved note's
+          // text, so nothing is looked up to compare against: words alone decide the relation.
+          const isTaintedTurn = host.policy().readOutsideText === true;
+          const closest = offMachine
+            ? null
+            : (closestTop[0] ?? (await host.recall?.closest(cleanInput.text, [cleanInput.kind])) ?? null);
+          let classified = classifyNoteProvenance({
+            noteText: cleanInput.text,
+            ownerMessages,
+            addressTerms,
+            ...(effectiveOld
               ? {
-                  provenanceClass: "imported" as const,
-                  trust: "untrusted" as const,
-                  tainted: true,
-                  classification: "local-only" as const,
-                  tags: ["local-only", ...connectorKinds.map((kind) => `connector:${kind}`)],
-                  ...(connectorKinds.length === 1 ? { connectorKind: connectorKinds[0] } : {}),
-                  ...(connectorItemIds.length > 0 ? { connectorItemIds } : {}),
-                  reason:
-                    "Saved when you asked, after she read local-only data; kept untrusted and on this machine.",
+                  replacing: {
+                    text: effectiveOld.text,
+                    told: inferProvenanceClass(effectiveOld) === "owner_direct",
+                  },
                 }
-              : { reason: "Saved during conversation when you asked her to remember this." }),
+              : {}),
           });
-          const kept = localOnly && !merged ? " (kept untrusted and local-only)" : "";
-          return `${merged ? "Already knew that; refreshed" : "Saved"}${kept} ${formatMemory(memory)}`;
+          // Phase v7.1 Stage B cross-script verifier (`multilingual-e5-small` + `mDeBERTa-v3-xnli`):
+          // Only escalates when Stage A returned `agent_inferred` on a clean local turn with owner speech.
+          const verifier =
+            host.crossLingualVerifier ?? (!offMachine ? getSharedCrossLingualVerifier() : null);
+          if (
+            classified === "agent_inferred" &&
+            !isTaintedTurn &&
+            groundedInTurn &&
+            ownerMessages.length > 0 &&
+            verifier &&
+            (verifier.isE5OnDisk() || verifier.isNliOnDisk())
+          ) {
+            const stageB = await verifier.verifyOwnerProvenance({
+              noteText: cleanInput.text,
+              ownerMessages,
+              addressTerms,
+              ...(effectiveOld
+                ? {
+                    replacing: {
+                      text: effectiveOld.text,
+                      told: inferProvenanceClass(effectiveOld) === "owner_direct",
+                    },
+                  }
+                : {}),
+              allowNli: verifier.isNliOnDisk(),
+            });
+            if (stageB.entailed && stageB.keyDetailsValid && !stageB.rejectedPoisonOrSpoof) {
+              classified = stageB.provenanceClass;
+            }
+          }
+          // A note this turn does not ground is her reading, whatever his older messages hold.
+          const provenanceClass = groundedInTurn && !isTaintedTurn ? classified : "agent_inferred";
+          const provenanceEnvelope = deriveProvenanceEnvelope({
+            provenanceClass,
+            source: "explicit",
+            tainted: isTaintedTurn,
+            trust: isTaintedTurn ? "untrusted" : "trusted",
+          });
+          const reason =
+            provenanceClass === "owner_direct"
+              ? "You said this."
+              : "I gathered this from what you said.";
+          const note = {
+            kind: cleanInput.kind,
+            text: cleanInput.text,
+            source: "explicit" as const,
+            provenanceClass,
+            provenanceBadgeClass: provenanceEnvelope.badgeClass,
+            reason,
+          };
+
+          if (replaces) {
+            let crossScriptRef =
+              old !== undefined &&
+              ownerReferencesOldNoteCrossScript(old.text, cleanInput.text, ownerMessages, addressTerms);
+            if (!crossScriptRef && old !== undefined && verifier && !offMachine) {
+              const contra = await verifier.verifyContradiction({
+                newText: cleanInput.text,
+                existingText: old.text,
+                ownerMessages,
+                addressTerms,
+                allowNli: verifier.isNliOnDisk(),
+              });
+              if (contra.related) crossScriptRef = true;
+            }
+            const result = await host.memory.correct(replaces, note, {
+              relatedByMeaning:
+                (closest?.memory.id === replaces && closest.score >= RELATED_MEANING) ||
+                crossScriptRef,
+              addressTerms,
+            });
+            if (
+              result.outcome === "refused" &&
+              result.reason === "unrelated" &&
+              old !== undefined &&
+              old.kind !== cleanInput.kind &&
+              isActiveMemory(old) &&
+              !isHeldForReview(old)
+            ) {
+              return `Nothing was changed: note ${old.id} has kind "${old.kind}", not "${cleanInput.kind}". Call remember again with kind: "${old.kind}" and replaces: "${old.id}".`;
+            }
+            return describeCorrection(result, address, (id) => host.memory.get(id), offMachine);
+          }
+
+          // Phase v7.1 Target-Free Semantic Supersession:
+          // When `replaces` is omitted or mangled opaque hex, retrieve top-3 active same-kind notes
+          // via `multilingual-e5-small` + slot/cross-script matching and automatically bi-temporally
+          // close superseded notes (`valid_until = now`, `supersededById = newId`) on owner-authorized
+          // contradiction. Strictly blocks `[EXTERNAL:untrusted]` / `[QUOTED:third_party]` (`0.0` authority).
+          if (
+            !offMachine &&
+            !isTaintedTurn &&
+            hasSemanticTopK &&
+            (unknown === undefined || mangledHexReplaces) &&
+            provenanceEnvelope.badgeClass === "owner_told" &&
+            provenanceEnvelope.writeAuthority > 0
+          ) {
+            const sameKindActive = host.memory
+              .all()
+              .filter((m) => m.kind === cleanInput.kind && isActiveMemory(m) && !isHeldForReview(m));
+            const seenCandIds = new Set<string>();
+            const supersedeCandidates: Memory[] = [];
+            for (const entry of closestTop) {
+              if (entry.memory.kind === cleanInput.kind && !seenCandIds.has(entry.memory.id)) {
+                seenCandIds.add(entry.memory.id);
+                supersedeCandidates.push(entry.memory);
+              }
+            }
+            for (const m of sameKindActive) {
+              if (supersedeCandidates.length >= 3) break;
+              if (seenCandIds.has(m.id)) continue;
+              const wordRel = sharedWordShare(m.text, cleanInput.text, addressTerms) >= 0.45;
+              const crossRel = ownerReferencesOldNoteCrossScript(
+                m.text,
+                cleanInput.text,
+                ownerMessages,
+                addressTerms,
+              );
+              const polarityRel = mayDisagree(cleanInput.text, m.text);
+              if (wordRel || crossRel || polarityRel) {
+                seenCandIds.add(m.id);
+                supersedeCandidates.push(m);
+              }
+            }
+
+            let targetToSupersede: Memory | null = null;
+            for (const cand of supersedeCandidates.slice(0, 3)) {
+              const polarityDiff = mayDisagree(cleanInput.text, cand.text);
+              const crossRef = ownerReferencesOldNoteCrossScript(
+                cand.text,
+                cleanInput.text,
+                ownerMessages,
+                addressTerms,
+              );
+              const shouldCheckContradiction =
+                unknown !== undefined || ownerCorrectionCue || polarityDiff || crossRef;
+              if (!shouldCheckContradiction) continue;
+
+              let contradicts = polarityDiff || (crossRef && ownerCorrectionCue);
+              if (!contradicts && verifier && (verifier.isE5OnDisk() || verifier.isNliOnDisk())) {
+                const verdict = await verifier.verifyContradiction({
+                  newText: cleanInput.text,
+                  existingText: cand.text,
+                  ownerMessages,
+                  addressTerms,
+                  allowNli: verifier.isNliOnDisk(),
+                });
+                contradicts = verdict.related && verdict.contradicts;
+              } else if (
+                !contradicts &&
+                (ownerCorrectionCue || unknown !== undefined) &&
+                sharedWordShare(cand.text, cleanInput.text, addressTerms) >= 0.45
+              ) {
+                contradicts = true;
+              }
+              if (contradicts) {
+                targetToSupersede = cand;
+                break;
+              }
+            }
+
+            if (targetToSupersede) {
+              const autoResult = await host.memory.correct(targetToSupersede.id, note, {
+                relatedByMeaning: true,
+                addressTerms,
+              });
+              if (autoResult.outcome === "replaced") {
+                return describeCorrection(
+                  autoResult,
+                  address,
+                  (id) => host.memory.get(id),
+                  offMachine,
+                );
+              }
+            }
+          }
+
+          const near = offMachine ? null : nearNote(host, cleanInput, closest, addressTerms);
+          const { memory, merged } = await host.memory.save(note);
+          const plain = `${merged ? "Already knew that; refreshed" : "Saved"} ${formatMemory(memory)}`;
+          const saved =
+            unknown === undefined
+              ? plain
+              : `${plain} Nothing was replaced: no note has the id "${shownId(unknown)}"${merged ? "." : ", so this is a new note."}`;
+          if (!near || near.id === memory.id) return saved;
+          const kindHint = near.kind !== input.kind ? `kind: "${near.kind}" and ` : "";
+          return `${saved} A similar note is already there: ${formatMemory(near)}. If this corrects it, call remember again with ${kindHint}replaces: "${near.id}".`;
         },
       ),
     }),
 
     [TOOLS.recall]: defineChatSessionFunction({
       description:
-        "Search your long-term memory: facts about the user, topics you have talked about with their key points, and tasks you have done with the steps that worked. Finds notes by meaning, so describe what you are looking for.",
+        "Search long-term memory FIRST for personal facts, devices (printer, router, server), topics, or past tasks not shown in your notes — before run_command or find_files. Finds notes by meaning.",
       params: {
         type: "object",
         properties: {
@@ -1794,16 +2375,24 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
 
     [TOOLS.forget]: defineChatSessionFunction({
       description:
-        "Delete a memory by its id, for example when the user asks you to forget it or it is no longer true.",
-      params: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
+        "Delete a memory by its [id]. Always call this immediately when asked to forget or remove a note — never say it is forgotten without calling forget.",
+      params: {
+        type: "object",
+        properties: {
+          id: { type: "string", description: "The id shown in [brackets] before the note." },
+        },
+        required: ["id"],
+      },
       handler: guarded<{ id: string }>(
         host,
         TOOLS.forget,
         () => "Forgetting that",
-        async (input) =>
-          (await host.memory.forget(input.id))
-            ? `Forgot ${input.id}.`
-            : `No memory has the id ${input.id}.`,
+        async (input) => {
+          const cleanId = input.id.trim().replace(/^\[([^\]]+)\]$/, "$1");
+          return (await host.memory.forget(cleanId))
+            ? `Forgot ${cleanId}.`
+            : `No memory has the id ${cleanId}.`;
+        },
       ),
     }),
 
@@ -1832,7 +2421,11 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
         host,
         TOOLS.openApp,
         () => "Opening an app",
-        async (input) => `Started ${(await openApp(input.id)).name}.`,
+        async (input) => {
+          const run = () => openApp(input.id);
+          const app = await (host.presence?.launch({ appId: input.id }, run) ?? run());
+          return `Started ${app.name}.`;
+        },
       ),
     }),
 
@@ -1854,7 +2447,7 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
           const resolved = /^https?:\/\//i.test(input.target)
             ? input.target
             : await resolveToolPath(input.target, host.policy());
-          await openTarget(resolved);
+          await (host.presence?.launch({}, () => openTarget(resolved)) ?? openTarget(resolved));
           return `Opened ${resolved}.`;
         },
       ),
@@ -1894,6 +2487,83 @@ export function ambiguousPluginToolNames(
     }
   }
   return out;
+}
+
+const CODING_COMPANION_ID = "coding-companion";
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+function finiteInt(v: unknown): number | undefined {
+  return typeof v === "number" && Number.isFinite(v) ? Math.max(0, Math.trunc(v)) : undefined;
+}
+
+/**
+ * The coding companion's errors and failed tests, for the card. Its result is a JSON string from
+ * a plugin, so every field is checked and anything odd is left out; this never throws, and the
+ * string the model gets is not touched.
+ */
+function noteCompanionDetail(host: ToolHost, toolName: string, result: string): void {
+  try {
+    if (typeof result !== "string" || host.noteDetail === undefined) return;
+    // The manifest declares these as "plugin:code.diagnostics" and "plugin:code.run_tests".
+    const bare = toolName.replace(/^plugin:/, "");
+    if (bare !== "code.diagnostics" && bare !== "code.run_tests") return;
+    const parsed: unknown = JSON.parse(result);
+    if (!isRecord(parsed)) return;
+    const roots = [host.policy().workspace];
+    const items: DetailItem[] = [];
+    if (bare === "code.diagnostics") {
+      if (!Array.isArray(parsed["items"])) return;
+      for (const raw of parsed["items"] as unknown[]) {
+        if (!isRecord(raw) || raw["severity"] !== "error") continue;
+        if (typeof raw["file"] !== "string" || typeof raw["message"] !== "string") continue;
+        const line = finiteInt(raw["line"]);
+        const column = finiteInt(raw["column"]);
+        const item = detailFromDiagnostic(
+          {
+            file: raw["file"],
+            line: line ?? 0,
+            column: column ?? 0,
+            endLine: 0,
+            endColumn: 0,
+            severity: "error",
+            message: raw["message"],
+          },
+          roots,
+        );
+        if (!item) continue;
+        // A place the plugin did not give is left out: never shown as "file:0", read as "line 0".
+        if (line === undefined) delete item.line;
+        if (column === undefined) delete item.column;
+        items.push(item);
+      }
+    } else {
+      if (!Array.isArray(parsed["failures"])) return;
+      for (const raw of parsed["failures"] as unknown[]) {
+        if (!isRecord(raw) || typeof raw["name"] !== "string") continue;
+        if (typeof raw["message"] !== "string") continue;
+        const line = finiteInt(raw["line"]);
+        items.push(
+          detailFromTestFailure(
+            {
+              name: raw["name"],
+              message: raw["message"],
+              ...(typeof raw["file"] === "string" && raw["file"] !== ""
+                ? { file: raw["file"] }
+                : {}),
+              ...(line !== undefined ? { line } : {}),
+            },
+            roots,
+          ),
+        );
+      }
+    }
+    if (items.length > 0) host.noteDetail(items);
+  } catch {
+    // A card is a courtesy; a plugin's odd answer must never fail the tool.
+  }
 }
 
 /**
@@ -1941,6 +2611,7 @@ export function createPluginTools(
           const signal = host.signal();
           const result = await execute(spec.name, input, signal ? { signal } : undefined);
           host.noteOutsideText();
+          if (pluginId === CODING_COMPANION_ID) noteCompanionDetail(host, spec.name, result);
           return result;
         },
       ),

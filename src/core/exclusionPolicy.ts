@@ -15,6 +15,8 @@ import { writeFileDurablySync } from "./durableFile.ts";
 import { readFileNoFollowSync, type EncryptedStore } from "./encryptedStore.ts";
 import {
   CANONICAL_BANKING_DOMAINS,
+  CANONICAL_LOCKED_SECRET_DIR_GLOBS,
+  CANONICAL_LOCKED_SECRET_FILE_GLOBS,
   CANONICAL_PRIVATE_APPS,
   CANONICAL_PRIVATE_WINDOW_TITLE_PATTERNS,
   isBankingHostname,
@@ -97,13 +99,7 @@ export const LOCKED_DEFAULT_EXCLUSION_RULES: readonly ExclusionRule[] = [
     id: "locked-default-secret-dirs",
     apps: [],
     urls: [],
-    paths: [
-      "**/.ssh/**",
-      "**/.gnupg/**",
-      "**/.aws/**",
-      "**/.kube/**",
-      "**/.password-store/**",
-    ],
+    paths: [...CANONICAL_LOCKED_SECRET_DIR_GLOBS],
     reason: "OS and user credential directories are permanently excluded.",
     locked: true,
     createdAt: "1970-01-01T00:00:00.000Z",
@@ -112,22 +108,7 @@ export const LOCKED_DEFAULT_EXCLUSION_RULES: readonly ExclusionRule[] = [
     id: "locked-default-secret-files",
     apps: [],
     urls: [],
-    paths: [
-      "**/.env",
-      "**/.env.*",
-      "**/*.pem",
-      "**/*.key",
-      "**/*.p12",
-      "**/*.pfx",
-      "**/*.kdbx",
-      "**/*.age",
-      "**/id_rsa",
-      "**/id_rsa.*",
-      "**/id_ed25519",
-      "**/id_ed25519.*",
-      "**/id_ecdsa",
-      "**/id_ecdsa.*",
-    ],
+    paths: [...CANONICAL_LOCKED_SECRET_FILE_GLOBS],
     reason: "Private keys, certificates, keychains, and .env files are permanently excluded.",
     locked: true,
     createdAt: "1970-01-01T00:00:00.000Z",
@@ -1766,6 +1747,7 @@ export class ExclusionPolicy {
   private readonly customRules: ExclusionRule[] = [];
   private readonly compiledPathRegexes = new Map<string, RegExp[]>();
   private readonly compiledUrlRegexes = new Map<string, RegExp[]>();
+  private readonly changeListeners = new Set<() => void>();
 
   constructor(options: ExclusionPolicyOptions = {}) {
     this.home = options.home ?? homedir();
@@ -1992,6 +1974,27 @@ export class ExclusionPolicy {
     return regexes;
   }
 
+  /**
+   * Called after a rule is added or removed, so what is on show can be checked again at once (8A
+   * hides a shown mark, M4). Returns the call that stops it. A listener that throws is skipped.
+   */
+  onChange(listener: () => void): () => void {
+    this.changeListeners.add(listener);
+    return () => {
+      this.changeListeners.delete(listener);
+    };
+  }
+
+  private changed(): void {
+    for (const listener of [...this.changeListeners]) {
+      try {
+        listener();
+      } catch {
+        // A listener's own fault must not undo or hide the rule change.
+      }
+    }
+  }
+
   listRules(): ExclusionRule[] {
     return [
       ...LOCKED_DEFAULT_EXCLUSION_RULES.map(cloneRule),
@@ -2028,6 +2031,8 @@ export class ExclusionPolicy {
     } else {
       this.customRules.push(rule);
     }
+    // In force from here, even if saving it fails below.
+    this.changed();
     this.persist();
     return cloneRule(rule);
   }
@@ -2041,6 +2046,7 @@ export class ExclusionPolicy {
     if (filtered.length === before) return false;
     this.customRules.length = 0;
     this.customRules.push(...filtered);
+    this.changed();
     this.persist();
     return true;
   }
@@ -2732,8 +2738,33 @@ export const SECRET_SAMPLE_PATHS: readonly string[] = [
   "~/.gnupg/private-keys-v1.d/key.key",
   "~/.aws/credentials",
   "~/.aws/config",
+  "~/.azure/accessTokens.json",
   "~/.kube/config",
   "~/.password-store/site.gpg",
+  "~/.cache/huggingface/token",
+  "~/.huggingface/token",
+  "~/.codex/auth.json",
+  "~/.claude/credentials.json",
+  "~/.gemini/oauth_creds.json",
+  "~/.openai/token.json",
+  "~/.anthropic/auth.json",
+  "~/.my.cnf",
+  "~/.pgpass",
+  "~/.netrc",
+  "~/.npmrc",
+  "~/.pypirc",
+  "~/.docker/config.json",
+  "~/.git-credentials",
+  "~/.config/gh/hosts.yml",
+  "~/.config/glab-cli/config.yml",
+  "~/.config/gcloud/credentials.db",
+  "~/.terraform.d/credentials.tfrc.json",
+  "~/.cargo/credentials.toml",
+  "~/.vault-token",
+  "~/.s3cfg",
+  "~/.boto",
+  "~/.rclone/rclone.conf",
+  "~/.local/share/keyrings/login.keyring",
   "~/.env",
   "~/.env.local",
   "~/project/.env",

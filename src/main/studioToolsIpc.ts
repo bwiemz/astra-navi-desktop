@@ -11,6 +11,7 @@ import {
   type StandingOrders,
 } from "../core/standingOrders.ts";
 import type { TraceKeeper } from "../core/trace.ts";
+import { summarizeTurnInferenceTelemetry } from "../core/ttcRouter.ts";
 import { evaluateRoomCalibration, generateCalibrationTone } from "../core/voice/aec.ts";
 import {
   buildTurnTokenBudget,
@@ -26,6 +27,7 @@ import {
   type StandingOrderDraft,
   type StandingOrderPreviewResult,
   type TurnXraySnapshot,
+  type TurnXrayTtcKvTelemetrySnapshot,
   type WakeCalibrationSample,
 } from "../shared/studioTools.ts";
 
@@ -122,7 +124,9 @@ export function buildTurnXraySnapshot(
     firstWordMs: trace.ms.firstWord,
     wholeMs: trace.ms.whole,
     tokenBudget: buildTurnTokenBudget(trace.tokens, safeLimit),
+    ...(trace.inferenceTelemetry ? { inferenceTelemetry: trace.inferenceTelemetry } : {}),
   }));
+  const ttcKvSummary = summarizeTurnInferenceTelemetry(turns);
 
   const rawMemories = deps.memoryStore()?.all() ?? [];
   const memories = rawMemories.map((m) => {
@@ -155,6 +159,38 @@ export function buildTurnXraySnapshot(
     memories,
     contradictions,
     nearDuplicates,
+    ttcKvSummary,
+  };
+}
+
+/** Builds a focused TTC / KV-Prefix / Speculative Decoding telemetry snapshot for Workbench Turn X-Ray. */
+export function buildTurnXrayTtcKvTelemetrySnapshot(
+  deps: Pick<StudioToolsSnapshotDeps, "traces">,
+  now = new Date(),
+): TurnXrayTtcKvTelemetrySnapshot {
+  const recentTraces = deps.traces
+    .list()
+    .filter((t) => !t.withheld)
+    .slice(-60)
+    .reverse();
+  const recentTurns = recentTraces
+    .map((trace, idx) =>
+      trace.inferenceTelemetry
+        ? {
+            id: `${trace.at}#${idx}`,
+            at: trace.at,
+            spoken: trace.spoken,
+            brain: trace.brain,
+            saidPreview: trace.said.slice(0, 120),
+            telemetry: trace.inferenceTelemetry,
+          }
+        : null,
+    )
+    .filter((item): item is NonNullable<typeof item> => item !== null);
+  return {
+    generatedAt: now.toISOString(),
+    summary: summarizeTurnInferenceTelemetry(recentTraces),
+    recentTurns,
   };
 }
 
@@ -321,6 +357,16 @@ export function createStudioToolsIpc(deps: StudioToolsDeps): StudioToolsIpcContr
           throw new Error("Unauthorized IPC sender for Turn X-Ray.");
         }
         return buildTurnXraySnapshot(deps, contextLimit);
+      },
+    );
+
+    ipcMain.handle(
+      "studio:xray-ttc-kv-telemetry",
+      (event): TurnXrayTtcKvTelemetrySnapshot => {
+        if (!fromStudioToolsWindow(event)) {
+          throw new Error("Unauthorized IPC sender for Turn X-Ray TTC/KV Telemetry.");
+        }
+        return buildTurnXrayTtcKvTelemetrySnapshot(deps);
       },
     );
 

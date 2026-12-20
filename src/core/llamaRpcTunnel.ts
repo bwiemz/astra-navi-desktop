@@ -19,6 +19,7 @@ import {
   isWireGuardPrivateIp,
   normalizeCertFingerprintSha256,
 } from "./tailscaleMesh.ts";
+import { assertPqcTlsHandshake, buildPqcTlsClientOptions } from "./pqcTls.ts";
 
 export {
   createSessionStateHandle,
@@ -697,6 +698,18 @@ interface InternalTunnelEntry {
   readonly localSockets: Set<Socket>;
   readonly remoteSockets: Set<TLSSocket>;
   readonly teardown?: () => Promise<void> | void;
+  readonly stats?: LlamaRpcTunnelStats;
+}
+
+/** v8.2: live per-tunnel pre-transmit pin / PQC counters (mTLS tunnels only). */
+export interface LlamaRpcTunnelStats {
+  connections: number;
+  pinnedConnections: number;
+  rejectedConnections: number;
+  bytesForwardedToRemote: number;
+  lastNegotiatedGroup: string | null;
+  lastNegotiatedProtocol: string | null;
+  lastRejectReason: string | null;
 }
 
 /**
@@ -734,6 +747,12 @@ export class LlamaRpcTunnelManager {
 
   listTunnels(): ActiveLlamaRpcTunnel[] {
     return [...this.tunnels.values()].map((entry) => ({ ...entry.record }));
+  }
+
+  /** v8.2: live pre-transmit pin / `X25519MLKEM768` counters for an mTLS tunnel. */
+  getTunnelStats(id: string): LlamaRpcTunnelStats | null {
+    const stats = this.tunnels.get(id)?.stats;
+    return stats ? { ...stats } : null;
   }
 
   /**
@@ -782,12 +801,22 @@ export class LlamaRpcTunnelManager {
     const localSockets = new Set<Socket>();
     const remoteSockets = new Set<TLSSocket>();
     const id = spec.id?.trim() || `rpc-mtls-${randomUUID().slice(0, 8)}`;
+    const stats: LlamaRpcTunnelStats = {
+      connections: 0,
+      pinnedConnections: 0,
+      rejectedConnections: 0,
+      bytesForwardedToRemote: 0,
+      lastNegotiatedGroup: null,
+      lastNegotiatedProtocol: null,
+      lastRejectReason: null,
+    };
 
     const server = createServer((localSock) => {
       if (this.isLocked()) {
         localSock.destroy();
         return;
       }
+      stats.connections += 1;
       // Pause incoming client bytes until peer TLS DER SHA-256 pin is verified (pre-transmit!).
       localSock.pause();
       localSockets.add(localSock);
@@ -813,8 +842,16 @@ export class LlamaRpcTunnelManager {
           return undefined;
         },
         timeout: connectTimeoutMs,
+        // v8.2: llama.cpp `rpc-server` traffic rides strictly inside TLS 1.3 `X25519MLKEM768`.
+        ...buildPqcTlsClientOptions(),
       });
       remoteSockets.add(tlsSock);
+
+      const reject = (reason: string): void => {
+        stats.rejectedConnections += 1;
+        stats.lastRejectReason = reason;
+        cleanupBoth();
+      };
 
       const cleanupBoth = (): void => {
         localSockets.delete(localSock);
@@ -828,24 +865,39 @@ export class LlamaRpcTunnelManager {
           cleanupBoth();
           return;
         }
+        try {
+          const info = assertPqcTlsHandshake(tlsSock, { role: "client", context: "llama-rpc tunnel" });
+          stats.lastNegotiatedGroup = info.groupName;
+          stats.lastNegotiatedProtocol = info.protocol;
+        } catch (err) {
+          reject(err instanceof Error ? err.message : String(err));
+          return;
+        }
         const peerCert = tlsSock.getPeerCertificate(true);
         if (!peerCert.raw || peerCert.raw.length === 0) {
-          cleanupBoth();
+          reject("Remote llama-rpc mTLS peer presented no certificate.");
           return;
         }
         const actualSha = derSha256Upper(peerCert.raw);
         if (!constantTimePinEqual(actualSha, expectedPin)) {
-          cleanupBoth();
+          reject("Remote llama-rpc mTLS certificate fingerprint mismatch.");
           return;
         }
         pinVerified = true;
+        stats.pinnedConnections += 1;
+        localSock.on("data", (chunk: Buffer) => {
+          stats.bytesForwardedToRemote += chunk.length;
+        });
         localSock.pipe(tlsSock);
         tlsSock.pipe(localSock);
         localSock.resume();
       });
 
-      tlsSock.on("timeout", cleanupBoth);
-      tlsSock.on("error", cleanupBoth);
+      tlsSock.on("timeout", () => reject("Remote llama-rpc mTLS connect timed out."));
+      tlsSock.on("error", (err) => {
+        if (!pinVerified) reject(err.message);
+        else cleanupBoth();
+      });
       tlsSock.on("close", () => {
         remoteSockets.delete(tlsSock);
         if (!localSock.destroyed) localSock.destroy();
@@ -886,7 +938,7 @@ export class LlamaRpcTunnelManager {
       expectedServerCertSha256: expectedPin,
       openedAtMs: this.now(),
     };
-    this.tunnels.set(id, { record, server, localSockets, remoteSockets });
+    this.tunnels.set(id, { record, server, localSockets, remoteSockets, stats });
     return { ...record };
   }
 

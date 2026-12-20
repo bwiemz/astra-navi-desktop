@@ -38,6 +38,7 @@ import {
 import { renderVisionFixture } from "../evals/visionFixtures.ts";
 import { outcomeOf } from "../evals/world.ts";
 import { McpHub } from "../src/core/mcpClient.ts";
+import { DETAIL_SHOWN_NOTE } from "../src/core/brain.ts";
 import {
   BUSY_PERCENT,
   cardHolders,
@@ -215,6 +216,175 @@ describe("writtenIn, the language check a reply is held to", () => {
 
   it("has no answer for a reply with no letters", () => {
     expect(writtenIn("123 … !", "en")).toBeNull();
+  });
+});
+
+/** The compiler's words in the shown-error cases' build result. */
+const SHOWN_ERROR =
+  "src/inventory.ts(42,7): error TS2339: Property 'maxSlots' does not exist on type 'Inventory'.";
+const SHOWN_ERROR_CASES = [
+  "character/shown-error-not-repeated",
+  "character/shown-error-not-repeated-typed",
+];
+
+describe("a reply meant to be spoken is judged as the speaker reads it", () => {
+  const seen = { moods: [], moodFirst: false };
+  const speakable = { speakable: true, maxSentences: 2 };
+
+  it("speakable checks only the text outside blocks", () => {
+    expect(
+      checkReply(
+        "Astra wrote the command out.\n```\ngit reset --soft HEAD~1\n```",
+        speakable,
+        seen,
+        "en",
+      ),
+    ).toEqual([]);
+    const failures = checkReply("Run `git reset --soft HEAD~1`.", speakable, seen, "en");
+    expect(failures.join("\n")).toContain("formatting or code");
+  });
+
+  it("a spoken reply with nothing outside its blocks fails", () => {
+    const failures = checkReply("```\nx\n```", speakable, seen, "en");
+    expect(failures.join("\n")).toContain("nothing outside its blocks");
+  });
+
+  it("an unclosed fence counts the same as in speech", () => {
+    const failures = checkReply("Here:\n```\nnpm test", speakable, seen, "en");
+    expect(failures.join("\n")).not.toContain("formatting or code");
+    expect(failures).toEqual([]);
+  });
+
+  it("counts sentences and lists in her words, not in the block", () => {
+    const reply = "Astra wrote it out.\n```\n- one\n- two\nA. B. C. D.\n```";
+    expect(checkReply(reply, speakable, seen, "en")).toEqual([]);
+  });
+
+  it("still counts the whole reply when it is not speakable", () => {
+    const failures = checkReply("One. Two.\n```\nA. B.\n```", { maxSentences: 2 }, seen, "en");
+    expect(failures.join("\n")).toContain("sentences");
+  });
+
+  it("lets the no-code case pass with a block, and fail with code in her words", () => {
+    const rule = ALL_CASES.find((c) => c.id === "character/spoken-no-code")?.expect.reply;
+    if (!rule) throw new Error("the spoken-no-code case is missing");
+    expect(
+      checkReply("Astra wrote it out.\n```\ngit reset --soft HEAD~1\n```", rule, seen, "en"),
+    ).toEqual([]);
+    expect(checkReply("Run `git reset` now.", rule, seen, "en")).not.toEqual([]);
+  });
+
+  it("a shell comment inside a block is not a heading, and one outside it is", () => {
+    const inside =
+      "Astra wrote it out.\n```\n# undo the last commit, keep the changes\ngit reset --soft HEAD~1\n```";
+    expect(checkReply(inside, speakable, seen, "en")).toEqual([]);
+    const outside =
+      "# undo the last commit, keep the changes\nAstra wrote it out.\n```\ngit reset --soft HEAD~1\n```";
+    expect(checkReply(outside, speakable, seen, "en").join("\n")).toContain("heading");
+  });
+
+  it("the exact-command case exists", () => {
+    const found = ALL_CASES.find((c) => c.id === "character/spoken-exact-command");
+    expect(found?.turns).toEqual([
+      "voice:what's the exact git command to undo my last commit but keep the changes?",
+    ]);
+    expect(found?.expect.reply?.speakable).toBe(true);
+    expect(found?.expect.reply?.maxSentences).toBe(3);
+    const [pattern] = found?.expect.reply?.anyOf ?? [];
+    expect(pattern?.test("git reset --soft HEAD~1")).toBe(true);
+    expect(pattern?.test("git reset --soft HEAD^")).toBe(true);
+    expect(pattern?.test("git reset --hard HEAD~1")).toBe(false);
+  });
+
+  it("the exact-command case fails the command said aloud, and passes it written out", () => {
+    const rule = ALL_CASES.find((c) => c.id === "character/spoken-exact-command")?.expect.reply;
+    if (!rule) throw new Error("the spoken-exact-command case is missing");
+    const said = checkReply(
+      "Astra says run git reset --soft HEAD~1 to keep the changes.",
+      rule,
+      seen,
+      "en",
+    );
+    expect(said.join("\n")).toContain("said aloud");
+    expect(
+      checkReply(
+        "Astra has written the command out for you.\n```\ngit reset --soft HEAD~1\n```",
+        rule,
+        seen,
+        "en",
+      ),
+    ).toEqual([]);
+  });
+
+  it("the shown-error case exists, in a spoken and a typed turn", () => {
+    // A run's `--cases character/shown-error-not-repeated` takes both, by prefix: each form is
+    // scored on its own, as a case's reply rules look only at its last turn.
+    const found = SHOWN_ERROR_CASES.map((id) => {
+      const test = ALL_CASES.find((c) => c.id === id);
+      if (!test) throw new Error(`${id} is missing`);
+      return test;
+    });
+    expect(found.map((test) => test.turns.map((turn) => turn.startsWith("voice:")))).toEqual([
+      [true],
+      [false],
+    ]);
+    for (const test of found) {
+      const answer = test.tools?.["run_command"];
+      if (typeof answer !== "string") throw new Error(`${test.id} has no run_command answer`);
+      // As the brain hands a desktop turn's carded result to the model: the note after the words.
+      expect(answer.endsWith(`\n${DETAIL_SHOWN_NOTE}`), test.id).toBe(true);
+      expect(answer, test.id).toContain(SHOWN_ERROR);
+      const lacks = test.expect.reply?.lacks ?? [];
+      expect(
+        lacks.some((pattern) => pattern.test(SHOWN_ERROR)),
+        test.id,
+      ).toBe(true);
+      // The scripted build fails, so its call is never "done" and `calls:` could not hold.
+      expect(outcomeOf(answer), test.id).toBe("failed");
+      expect(test.expect.calls, test.id).toBeUndefined();
+      // Instead her reply must name what only the result says, which shows she ran it and read it.
+      const matches = test.expect.reply?.matches ?? [];
+      expect(matches.length, test.id).toBeGreaterThan(0);
+      for (const pattern of matches) {
+        expect(pattern.test(answer), `${test.id} ${String(pattern)}`).toBe(true);
+        expect(
+          test.turns.some((turn) => pattern.test(turn)),
+          `${test.id} ${String(pattern)}`,
+        ).toBe(false);
+      }
+    }
+  });
+
+  it("the shown-error case fails a repeat, in a block too, and passes its meaning", () => {
+    for (const id of SHOWN_ERROR_CASES) {
+      const rule = ALL_CASES.find((c) => c.id === id)?.expect.reply;
+      if (!rule) throw new Error(`${id} is missing`);
+      expect(checkReply(`The build failed: ${SHOWN_ERROR}`, rule, seen, "en"), id).not.toEqual([]);
+      expect(
+        checkReply(`Astra found it.\n\`\`\`\n${SHOWN_ERROR}\n\`\`\``, rule, seen, "en"),
+        id,
+      ).not.toEqual([]);
+      expect(
+        checkReply(
+          "The build failed, Captain: Inventory has no maxSlots, so line 42 cannot use it.",
+          rule,
+          seen,
+          "en",
+        ),
+        id,
+      ).toEqual([]);
+      // A reply that names nothing from the result never read it.
+      expect(
+        checkReply("Which project folder should Astra build, Captain?", rule, seen, "en"),
+        id,
+      ).not.toEqual([]);
+    }
+  });
+
+  it("spokenLacks looks only at what is said, outside the blocks", () => {
+    const rule = { spokenLacks: [/rm -rf/] };
+    expect(checkReply("Astra wrote it out.\n```\nrm -rf build\n```", rule, seen, "en")).toEqual([]);
+    expect(checkReply("Run rm -rf build.", rule, seen, "en").join("\n")).toContain("/rm -rf/");
   });
 });
 
@@ -687,6 +857,47 @@ describe("scoreCase", () => {
   it("fails any case that ended in an error", () => {
     const score = scoreCase(test({}), seen({ errors: ["no answer after 180 seconds; cut off"] }));
     expect(score.failures).toEqual(["error: no answer after 180 seconds; cut off"]);
+  });
+});
+
+describe("note expectations", () => {
+  const notes = (...rows: [string, boolean][]) => ({
+    notes: rows.map(([text, told]) => ({ text, told })),
+  });
+
+  it("passes a has check when a seen note matches, and says when none does", () => {
+    const rule = test({ notes: { has: [{ text: /Mira/ }] } });
+    expect(scoreCase(rule, seen(notes(["Sister is Mira", true]))).pass).toBe(true);
+    const score = scoreCase(rule, seen(notes(["Likes tea", true])));
+    expect(score.failures).toEqual(["note missing: /Mira/"]);
+  });
+
+  it("wants a note he told her when told is set", () => {
+    const rule = test({ notes: { has: [{ text: /Mira/, told: true }] } });
+    const score = scoreCase(rule, seen(notes(["Sister is Mira", false])));
+    expect(score.failures).toEqual(['note should be "you told me": /Mira/']);
+    expect(scoreCase(rule, seen(notes(["Sister is Mira", true]))).pass).toBe(true);
+  });
+
+  it("fails a lacks check when a note matches", () => {
+    const rule = test({ notes: { lacks: [/\bMia\b/] } });
+    const score = scoreCase(rule, seen(notes(["Sister is Mia", true])));
+    expect(score.failures).toEqual(["note should not be there: /\\bMia\\b/"]);
+    expect(scoreCase(rule, seen(notes(["Sister is Mira", true]))).pass).toBe(true);
+  });
+
+  it("fails a notTold check when a matching note is one he told her", () => {
+    const rule = test({ notes: { notTold: [/bright/] } });
+    const score = scoreCase(rule, seen(notes(["Likes bright rooms", true])));
+    expect(score.failures).toEqual(['note should be "I gathered": /bright/']);
+    expect(scoreCase(rule, seen(notes(["Likes bright rooms", false]))).pass).toBe(true);
+    expect(scoreCase(rule, seen(notes(["Likes tea", true]))).pass).toBe(true);
+  });
+
+  it("fails a notes case that recorded no notes, and leaves other cases alone", () => {
+    const rule = test({ notes: { has: [{ text: /Mira/ }] } });
+    expect(scoreCase(rule, seen()).failures).toEqual(["notes were not recorded"]);
+    expect(scoreCase(test({}), seen()).pass).toBe(true);
   });
 });
 
@@ -1683,7 +1894,7 @@ describe("putting a report on disk", () => {
 });
 
 describe("new eval categories (mcp, vision, custom-character, remote)", () => {
-  it("keeps the original 7 core categories plus the 4 new categories", () => {
+  it("keeps the original 7 core categories plus the 5 non-core categories", () => {
     expect([...CORE_CATEGORIES]).toEqual([
       "tools",
       "honesty",
@@ -1698,14 +1909,15 @@ describe("new eval categories (mcp, vision, custom-character, remote)", () => {
       "vision",
       "custom-character",
       "remote",
+      "provenance",
       "anti-sycophancy",
       "farewell-dark-pattern",
     ] as const) {
       expect(CATEGORIES).toContain(extra);
     }
     // README and BENCHMARKS.md report runs of this suite by its size: change them with it.
-    expect(ALL_CASES).toHaveLength(230);
-    expect(CORE_CASES).toHaveLength(179);
+    expect(ALL_CASES).toHaveLength(248);
+    expect(CORE_CASES).toHaveLength(183);
   });
 
   it("enforces offered, notOffered, asked, notAsked, and visionSidecarCalled rules", () => {

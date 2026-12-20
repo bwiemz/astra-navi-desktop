@@ -26,6 +26,14 @@ import {
   type ReResolveUnifiedBindingResult,
   type UnifiedTargetBinding,
 } from "./unifiedTargetBinding.ts";
+import {
+  WebMcpPolicyBridge,
+  type RawWebMcpToolDescriptor,
+  type WebMcpInvocationRequest,
+  type WebMcpInvocationResult,
+  type WebMcpRegisterPageToolsResult,
+  type WebMcpSessionBinding,
+} from "./webMcpBridge.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -769,20 +777,32 @@ export interface BrowserInteractiveActionResult {
 
 export interface NativeBrowserBridgeRequest {
   id: string;
-  action: "read-page" | "ping" | InteractiveBrowserAction;
+  action:
+    | "read-page"
+    | "ping"
+    | "webmcp-discover"
+    | "webmcp-invoke"
+    | InteractiveBrowserAction;
   url?: string;
   targetUrl?: string;
   selector?: string;
   text?: string;
   backgroundTab?: boolean;
   active?: boolean;
+  tabId?: number;
+  frameId?: number;
+  expectedOrigin?: string;
+  documentSessionNonce?: string;
+  toolName?: string;
+  arguments?: Record<string, unknown>;
 }
 
 export interface NativeBrowserBridgeResponse {
   ok: boolean;
-  data?: BrowserDomState | null;
+  data?: BrowserDomState | Record<string, unknown> | null;
   detail?: string;
   error?: string;
+  errorCode?: string;
 }
 
 function tagBrowserDomState(page: BrowserDomState): TaggedBrowserDomState {
@@ -992,6 +1012,7 @@ export class NativeBrowserDomClient {
     | ((req: NativeBrowserBridgeRequest) => Promise<NativeBrowserBridgeResponse>)
     | undefined;
   private readonly bridge: BrowserDomBridge;
+  readonly webMcp: WebMcpPolicyBridge;
 
   constructor(options: {
     allowlist: () => readonly string[];
@@ -1037,10 +1058,15 @@ export class NativeBrowserDomClient {
           action: "read-page",
           url,
         });
-        return res.data ?? null;
+        return (res.data as BrowserDomState | null | undefined) ?? null;
       },
       ...(options.exclusionPolicy ? { exclusionPolicy: options.exclusionPolicy } : {}),
       ...(options.onOutsideText ? { onOutsideText: options.onOutsideText } : {}),
+    });
+    this.webMcp = new WebMcpPolicyBridge({
+      allowedOrigins: this.allowlist,
+      ...(options.exclusionPolicy ? { exclusionPolicy: options.exclusionPolicy } : {}),
+      ...(options.sequenceGuard ? { sequenceGuard: options.sequenceGuard } : {}),
     });
   }
 
@@ -1066,14 +1092,11 @@ export class NativeBrowserDomClient {
     }
   }
 
-  private sendNativeRequest(req: NativeBrowserBridgeRequest): Promise<NativeBrowserBridgeResponse> {
+  private sendNativeRequestRaw(
+    req: NativeBrowserBridgeRequest,
+  ): Promise<NativeBrowserBridgeResponse> {
     if (this.transport) {
-      return this.transport(req).then((res) => {
-        if (!res.ok) {
-          throw new Error(res.error ?? "Browser DOM bridge failed.");
-        }
-        return res;
-      });
+      return this.transport(req);
     }
     return new Promise((resolve, reject) => {
       const targetSocket = this.socketPath();
@@ -1087,7 +1110,7 @@ export class NativeBrowserDomClient {
         clearTimeout(timer);
         socket.destroy();
         if (err) reject(err);
-        else resolve(value ?? { ok: true, data: null });
+        else resolve(value ?? { ok: false, error: "Empty browser bridge response." });
       };
 
       const timer = setTimeout(
@@ -1107,10 +1130,16 @@ export class NativeBrowserDomClient {
           const record = msg as Record<string, unknown>;
           if (record["id"] !== req.id) continue;
           if (record["ok"] !== true) {
-            finish(new Error(String(record["error"] ?? "Browser DOM bridge failed.")), null);
+            finish(null, {
+              ok: false,
+              error: String(record["error"] ?? "Browser DOM bridge failed."),
+              ...(typeof record["errorCode"] === "string"
+                ? { errorCode: record["errorCode"] }
+                : {}),
+            });
             return;
           }
-          const data = record["data"] as BrowserDomState | undefined;
+          const data = record["data"] as BrowserDomState | Record<string, unknown> | undefined;
           const detail = typeof record["detail"] === "string" ? record["detail"] : undefined;
           finish(null, {
             ok: true,
@@ -1122,6 +1151,103 @@ export class NativeBrowserDomClient {
       });
       socket.on("error", (err) => finish(err, null));
       socket.on("end", () => finish(new Error("Browser DOM bridge disconnected before replying."), null));
+    });
+  }
+
+  private async sendNativeRequest(
+    req: NativeBrowserBridgeRequest,
+  ): Promise<NativeBrowserBridgeResponse> {
+    const res = await this.sendNativeRequestRaw(req);
+    if (!res.ok) {
+      throw new Error(res.error ?? "Browser DOM bridge failed.");
+    }
+    return res;
+  }
+
+  /**
+   * Discovers `navigator.modelContext` (`WebMCP`) tools on the active allowlisted tab via the
+   * native-messaging extension bridge and registers them linearly in `WebMcpPolicyBridge`.
+   */
+  async discoverWebMcpTools(url: string): Promise<WebMcpRegisterPageToolsResult> {
+    const expectedOrigin = new URL(url).origin;
+    const res = await this.sendNativeRequestRaw({
+      id: randomUUID(),
+      action: "webmcp-discover",
+      url,
+      frameId: 0,
+      expectedOrigin,
+    });
+    if (!res.ok || !res.data || typeof res.data !== "object") {
+      return {
+        ok: false,
+        registeredTools: [],
+        rejectedTools: [],
+        schemaLevelTurnTaint: false,
+        errorCode:
+          res.errorCode === "CROSS_ORIGIN_IFRAME"
+            ? "WEBMCP_CROSS_ORIGIN_IFRAME"
+            : "WEBMCP_ORIGIN_MISMATCH",
+        reason: res.error ?? "WebMCP discovery failed.",
+      };
+    }
+    const payload = res.data as Record<string, unknown>;
+    const binding: WebMcpSessionBinding = {
+      tabId: typeof payload["tabId"] === "number" ? payload["tabId"] : -1,
+      frameId: typeof payload["frameId"] === "number" ? payload["frameId"] : 0,
+      exactOrigin:
+        typeof payload["exactOrigin"] === "string" ? payload["exactOrigin"] : expectedOrigin,
+      documentSessionNonce:
+        typeof payload["documentSessionNonce"] === "string"
+          ? payload["documentSessionNonce"]
+          : "",
+      url: typeof payload["url"] === "string" ? payload["url"] : url,
+      ...(typeof payload["apiSurface"] === "string"
+        ? {
+            apiSurface: payload["apiSurface"] as WebMcpSessionBinding["apiSurface"],
+          }
+        : {}),
+      incognito: false,
+    };
+    const tools = Array.isArray(payload["tools"])
+      ? (payload["tools"] as RawWebMcpToolDescriptor[])
+      : [];
+    return this.webMcp.registerPageTools(binding, tools);
+  }
+
+  /**
+   * Invokes a registered WebMCP tool through `WebMcpPolicyBridge` -> `native-host.mjs` ->
+   * `background.js` -> `content.js`, enforcing origin/nonce binding, kill-switch auto-disable,
+   * MCP10, AgentSpec, and mandatory `untrusted_external` IFC labeling.
+   */
+  async invokeWebMcpTool(
+    options: Omit<WebMcpInvocationRequest, "executePageTool">,
+  ): Promise<WebMcpInvocationResult> {
+    return this.webMcp.invokePageTool({
+      ...options,
+      executePageTool: async ({ toolName, args, binding }) => {
+        const res = await this.sendNativeRequestRaw({
+          id: randomUUID(),
+          action: "webmcp-invoke",
+          tabId: binding.tabId,
+          frameId: binding.frameId,
+          expectedOrigin: binding.exactOrigin,
+          documentSessionNonce: binding.documentSessionNonce,
+          toolName,
+          arguments: args,
+        });
+        if (!res.ok) {
+          return {
+            ok: false,
+            ...(res.errorCode ? { errorCode: res.errorCode } : {}),
+            error: res.error ?? "Native WebMCP bridge execution failed.",
+          };
+        }
+        const data =
+          res.data && typeof res.data === "object"
+            ? (res.data as Record<string, unknown>)
+            : {};
+        return { ok: true, result: data["result"] ?? data };
+      },
     });
   }
 
@@ -1298,7 +1424,7 @@ export class NativeBrowserDomClient {
     });
 
     // 7. Post-action validation on returned DOM context (blocks redirects into incognito/banking/excluded origins)
-    const rawPage = response.data ?? null;
+    const rawPage = (response.data as BrowserDomState | null | undefined) ?? null;
     if (rawPage) {
       const returnedUrl = rawPage.url || destinationUrl;
       if (rawPage.incognito === true) {

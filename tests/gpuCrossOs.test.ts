@@ -14,6 +14,7 @@ import {
 import {
   applyReasoningHistoryPolicy,
   buildEngineLlamaCppArgs,
+  isVramMemoryError,
   isVulkanFlashAttentionKvError,
   loadModelAndContextWithFallback,
   LocalEngine,
@@ -613,6 +614,64 @@ describe("Phase 3.1: Native MTP, verified rolling catalog, Vulkan FA recovery, a
     expect(res2.flashAttentionFallback).toBe(true);
     expect(res2.context).toBe("recovered-gpu-ctx");
     expect(attempt).toBe(2);
+  });
+
+  it("recognises node-llama-cpp's own out-of-memory error, which sets no name (R3)", () => {
+    // node-llama-cpp's InsufficientMemoryError extends Error and never sets `name`.
+    class InsufficientMemoryError extends Error {}
+    // Worded so only the class can give it away, not the message.
+    const unnamed = new InsufficientMemoryError("The model needs more than is free on the card");
+    expect(unnamed.name).toBe("Error");
+    expect(isVramMemoryError(unnamed)).toBe(true);
+    expect(
+      isVramMemoryError(new Error("Not enough VRAM to fit the model with the specified settings")),
+    ).toBe(true);
+    expect(isVramMemoryError(new Error("Loading was cancelled."))).toBe(false);
+  });
+
+  it("falls back to the CPU for one load after node-llama-cpp's out-of-memory, then tries the GPU again (R3)", async () => {
+    class InsufficientMemoryError extends Error {}
+    const gpuLayersSeen: unknown[] = [];
+    let cardBusy = true;
+    const loader = {
+      loadModel: vi.fn(async (opts: { gpuLayers?: unknown }): Promise<LoadableModel<string>> => {
+        gpuLayersSeen.push(opts.gpuLayers);
+        if (cardBusy && opts.gpuLayers !== 0) {
+          throw new InsufficientMemoryError(
+            "Not enough VRAM to fit the model with the specified settings",
+          );
+        }
+        return {
+          flashAttentionSupported: false,
+          createContext: vi.fn(async () => (opts.gpuLayers === 0 ? "cpu-ctx" : "gpu-ctx")),
+          dispose: vi.fn(async () => undefined),
+        };
+      }),
+    };
+    const opts = {
+      modelPath: "/models/test.gguf",
+      effectiveContextSize: 16_384,
+      effectiveLean: false,
+      allowLeanKv: true,
+      freeVramBytes: 8 * GIB,
+      adapter: null,
+    };
+    const before = structuredClone(opts);
+
+    const first = await loadModelAndContextWithFallback(loader, opts);
+    expect(first.cpuFallback).toBe(true);
+    expect(first.context).toBe("cpu-ctx");
+    expect(gpuLayersSeen.map((g) => g === 0)).toEqual([false, false, true]);
+
+    cardBusy = false;
+    gpuLayersSeen.length = 0;
+    const second = await loadModelAndContextWithFallback(loader, opts);
+    expect(second.cpuFallback).toBe(false);
+    expect(second.context).toBe("gpu-ctx");
+    expect(gpuLayersSeen).toHaveLength(1);
+    expect(gpuLayersSeen[0]).not.toBe(0);
+    // Nothing it was given was changed: the fallback is not a setting.
+    expect(opts).toEqual(before);
   });
 
   it("includes modernized 12-16 GB and 24-32 GB verified catalog entries (Gemma 4, Qwen3.6-35B-A3B MTP, GLM-4.7-Flash)", () => {

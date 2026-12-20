@@ -1,5 +1,5 @@
 import { HELPER_MODELS, type HelperModelKey } from "./helperModels.ts";
-import type { HubPinnedRepo } from "./hubModelPins.ts";
+import { HELPER_HUB_PINS, type HubPinnedRepo } from "./hubModelPins.ts";
 import { downloadPinnedFiles } from "./verifiedHub.ts";
 
 /**
@@ -19,5 +19,11 @@ export async function downloadHelperModel(
   const spec = HELPER_MODELS[key];
   if (spec.files === null) return;
   const { env } = await import("@huggingface/transformers");
-  await downloadPinnedFiles(env, { repo: spec.repo, files: spec.files, cacheDir, ...options });
+  await downloadPinnedFiles(env, {
+    repo: spec.repo,
+    files: spec.files,
+    cacheDir,
+    pins: options.pins ?? HELPER_HUB_PINS,
+    ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+  });
 }

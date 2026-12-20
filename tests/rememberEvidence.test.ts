@@ -9,10 +9,13 @@ import { ConfigStore } from "../src/core/config.ts";
 import type { LocalEngine } from "../src/core/engine.ts";
 import type { EnvironmentFacts } from "../src/core/environment.ts";
 import { MemoryStore } from "../src/core/memory.ts";
+import { addressTermsFor, classifyNoteProvenance } from "../src/core/memoryProvenance.ts";
 import { TOOLS } from "../src/core/permissions.ts";
 
 // #165's write-time check on `remember` reads the turn: his words, and what tools said. Her own
 // words are not evidence for her note: not a call she made, not what remember answered her.
+// On next a note the turn does not ground is kept as her reading, never as his words (sync 22),
+// and only one with a number the turn never held is refused.
 
 const tempDirs: string[] = [];
 
@@ -34,16 +37,20 @@ async function tempDir(): Promise<string> {
 type Note = { kind: string; text: string };
 
 /**
- * A brain whose model calls remember with each of `notes` in turn and records the replies.
- * `earlier` is the conversation before the turn, as the engine holds it.
+ * A brain whose model calls remember with each of `notes` in turn and records the replies;
+ * given a function, with the notes it picks for each prompt. `earlier` is the conversation
+ * before the turn, as the engine holds it. A prompt holding `holdOn` is answered only once
+ * the reply is stopped; `holding` settles when such a reply has begun.
  */
 async function brainCalling(
-  notes: readonly Note[],
+  notes: readonly Note[] | ((prompt: string) => readonly Note[]),
   earlier: readonly { type: "user"; text: string }[] = [],
+  holdOn?: string,
 ): Promise<{
   brain: Brain;
   memory: MemoryStore;
   replies: string[];
+  holding: Promise<void>;
 }> {
   const dir = await tempDir();
   const config = new ConfigStore(join(dir, "config.json"));
@@ -52,6 +59,10 @@ async function brainCalling(
   await memory.load();
   const replies: string[] = [];
   const history: unknown[] = [];
+  let began: () => void = () => undefined;
+  const holding = new Promise<void>((resolve) => {
+    began = resolve;
+  });
   const engine = {
     getHistory: () => [...earlier, ...history],
     setHistory: (items: unknown[]) => {
@@ -78,11 +89,26 @@ async function brainCalling(
     }),
     session: async () => ({
       prompt: async (
-        _text: string,
-        opts: { functions?: ChatSessionModelFunctions; onTextChunk?: (c: string) => void },
+        text: string,
+        opts: {
+          functions?: ChatSessionModelFunctions;
+          onTextChunk?: (c: string) => void;
+          signal?: AbortSignal;
+        },
       ) => {
+        if (holdOn !== undefined && text.includes(holdOn)) {
+          opts.onTextChunk?.("Got it, I");
+          const { signal } = opts;
+          if (signal && !signal.aborted) {
+            await new Promise<void>((resolve) => {
+              signal.addEventListener("abort", () => resolve(), { once: true });
+              began();
+            });
+          }
+          return "Got it, I";
+        }
         const remember = opts.functions?.[TOOLS.remember];
-        for (const note of notes) {
+        for (const note of typeof notes === "function" ? notes(text) : notes) {
           replies.push(String(await remember?.handler(note as never)));
         }
         const out = "Okay.";
@@ -115,7 +141,7 @@ async function brainCalling(
       if (event.type === "permission") brain.answerPermission(event.request.id, "allow");
     },
   });
-  return { brain, memory, replies };
+  return { brain, memory, replies, holding };
 }
 
 describe("a refused note stays refused when she tries again in the same turn", () => {
@@ -134,16 +160,17 @@ describe("a refused note stays refused when she tries again in the same turn", (
     }
   });
 
-  it("the same ungrounded note is refused both times", async () => {
+  it("the same ungrounded note stays her reading when she tries again", async () => {
     const note = { kind: "preference", text: "Captain prefers dark roast coffee" };
     const { brain, memory, replies } = await brainCalling([note, note]);
     try {
       expect(brain.send("hmm")).toBe(true);
       await brain.whenIdle();
       expect(replies).toHaveLength(2);
-      expect(replies[0]).toMatch(REFUSED);
-      expect(replies[1]).toMatch(REFUSED);
-      expect(memory.allHistory().some((m) => m.text.includes("dark roast"))).toBe(false);
+      expect(replies[0]?.startsWith("Saved")).toBe(true);
+      expect(replies[1]?.startsWith("Already knew that; refreshed")).toBe(true);
+      const saved = memory.allHistory().filter((m) => m.text.includes("dark roast"));
+      expect(saved.map((m) => m.provenanceClass)).toEqual(["agent_inferred"]);
     } finally {
       await brain.dispose();
     }
@@ -156,6 +183,8 @@ async function rememberWith(opts: {
   turn: string;
   /** His words alone: his message and his last few. */
   his: string;
+  /** His recent messages, oldest first, as the classifier reads them. */
+  ownerWords?: readonly string[];
 }): Promise<{
   memory: MemoryStore;
   call: (input: Record<string, unknown>) => Promise<string>;
@@ -177,6 +206,7 @@ async function rememberWith(opts: {
     step: () => 1,
     turnEvidenceText: () => opts.turn,
     turnOwnerText: () => opts.his,
+    ownerWords: () => [...(opts.ownerWords ?? [])],
   } as unknown as ToolHost;
   const tool = createTools(host)[TOOLS.remember] as unknown as {
     handler: (p: unknown) => Promise<string>;
@@ -185,22 +215,39 @@ async function rememberWith(opts: {
 }
 
 describe("only his words can ask her to remember", () => {
+  const COFFEE = "Captain prefers dark roast coffee";
+
   it("'note' in what a tool said is not his ask", async () => {
+    // His older words would make the note his; this turn does not ground it, and only an ask
+    // of his would keep it from being her reading.
+    const ownerWords = ["I prefer dark roast coffee", "hmm"];
+    expect(
+      classifyNoteProvenance({
+        noteText: COFFEE,
+        ownerMessages: ownerWords,
+        addressTerms: addressTermsFor("Captain"),
+      }),
+    ).toBe("owner_direct");
     const { memory, call } = await rememberWith({
       turn: "hmm\nCalendar: please note the standup moved to Friday",
       his: "hmm",
+      ownerWords,
     });
-    const reply = await call({ kind: "preference", text: "Captain prefers dark roast coffee" });
-    expect(reply).toMatch(REFUSED);
-    expect(memory.allHistory()).toHaveLength(0);
+    const reply = await call({ kind: "preference", text: COFFEE });
+    expect(reply.startsWith("Saved")).toBe(true);
+    expect(memory.all().find((m) => m.text === COFFEE)?.provenanceClass).toBe("agent_inferred");
   });
 
   it("his own 'remember' still is", async () => {
-    const said = "remember what I like in the morning";
-    const { memory, call } = await rememberWith({ turn: said, his: said });
-    const reply = await call({ kind: "preference", text: "Captain prefers dark roast coffee" });
+    const ownerWords = ["I prefer dark roast coffee", "remember that"];
+    const { memory, call } = await rememberWith({
+      turn: "remember that",
+      his: "remember that",
+      ownerWords,
+    });
+    const reply = await call({ kind: "preference", text: COFFEE });
     expect(reply.startsWith("Saved")).toBe(true);
-    expect(memory.all()).toHaveLength(1);
+    expect(memory.all().find((m) => m.text === COFFEE)?.provenanceClass).toBe("owner_direct");
   });
 });
 
@@ -239,62 +286,235 @@ describe("what the app put beside his messages is not his ask", () => {
   const ESPRESSO = { kind: "preference", text: "Captain prefers morning espresso" };
 
   it("a reminder the ship told, with 'remember' in it, is not his ask", async () => {
-    const { brain, memory, replies } = await brainCalling(
-      [ESPRESSO],
-      [{ type: "user", text: '[event] A reminder is due: "Remember to take the bins out"' }],
+    const { brain, memory, replies } = await brainCalling((prompt) =>
+      prompt.includes("thanks") ? [ESPRESSO] : [],
     );
     try {
+      for (const said of ["I prefer morning espresso", "ok", "sure", "fine"]) {
+        expect(brain.send(said)).toBe(true);
+        await brain.whenIdle();
+      }
+      brain.announce('A reminder is due: "Remember to take the bins out"');
+      await brain.whenIdle();
       expect(brain.send("thanks")).toBe(true);
       await brain.whenIdle();
-      expect(replies[0]).toMatch(REFUSED);
-      expect(memory.allHistory()).toHaveLength(0);
-    } finally {
-      await brain.dispose();
-    }
-  });
-
-  it("her notes after his message, with 'remember' in them, are not his ask", async () => {
-    const { brain, memory, replies } = await brainCalling(
-      [ESPRESSO],
-      [
-        {
-          type: "user",
-          text: "what's up\n\n[your notes]\n- Captain asked me to remember his sister's birthday",
-        },
-      ],
-    );
-    try {
-      expect(brain.send("thanks")).toBe(true);
-      await brain.whenIdle();
-      expect(replies[0]).toMatch(REFUSED);
-      expect(memory.allHistory()).toHaveLength(0);
+      expect(replies).toHaveLength(1);
+      expect(replies[0]?.startsWith("Saved")).toBe(true);
+      expect(memory.all().find((m) => m.text === ESPRESSO.text)?.provenanceClass).toBe(
+        "agent_inferred",
+      );
     } finally {
       await brain.dispose();
     }
   });
 
   it("a queued job's task, written by a mission or workflow, is not his ask", async () => {
-    const { brain, memory, replies } = await brainCalling([ESPRESSO]);
+    const { brain, memory, replies } = await brainCalling((prompt) =>
+      prompt.includes("remember what I like") ? [ESPRESSO] : [],
+    );
     try {
+      for (const said of ["I prefer morning espresso", "ok", "sure", "fine"]) {
+        expect(brain.send(said)).toBe(true);
+        await brain.whenIdle();
+      }
       expect(brain.send("remember what I like", { taskId: "queue:job-1" })).toBe(true);
       await brain.whenIdle();
-      expect(replies[0]).toMatch(REFUSED);
-      expect(memory.allHistory()).toHaveLength(0);
+      expect(replies[0]?.startsWith("Saved")).toBe(true);
+      expect(memory.all().find((m) => m.text === ESPRESSO.text)?.provenanceClass).toBe(
+        "agent_inferred",
+      );
     } finally {
       await brain.dispose();
     }
   });
 
-  it("his own 'remember' before the clock line still is", async () => {
-    const { brain, memory, replies } = await brainCalling(
-      [ESPRESSO],
-      [{ type: "user", text: "remember what I like in the morning\n\n[ship's clock] 09:12" }],
+  it("a job he typed asks, though he said its words before the window", async () => {
+    const ASK = "remember what I like";
+    let asked = 0;
+    const { brain, memory, replies } = await brainCalling((prompt) => {
+      if (!prompt.includes(ASK)) return [];
+      asked += 1;
+      return asked === 2 ? [ESPRESSO] : [];
+    });
+    try {
+      for (const said of ["I prefer morning espresso", ASK, "ok", "sure", "fine"]) {
+        expect(brain.send(said)).toBe(true);
+        await brain.whenIdle();
+      }
+      brain.noteJobWords("job-1", ASK);
+      expect(brain.send(ASK, { taskId: "queue:job-1" })).toBe(true);
+      await brain.whenIdle();
+      expect(replies).toHaveLength(1);
+      expect(memory.all().find((m) => m.text === ESPRESSO.text)?.provenanceClass).toBe(
+        "owner_direct",
+      );
+    } finally {
+      await brain.dispose();
+    }
+  });
+
+  /** Five turns of his: his preference, three short replies, then `last`; a note on the last. */
+  async function afterHisPreference(last: string) {
+    const made = await brainCalling((prompt) => (prompt.includes(last) ? [ESPRESSO] : []));
+    for (const said of ["I prefer morning espresso", "ok", "sure", "fine", last]) {
+      expect(made.brain.send(said)).toBe(true);
+      await made.brain.whenIdle();
+    }
+    return made;
+  }
+
+  it("his own 'remember' keeps a note his older words carry as his", async () => {
+    const { brain, memory, replies } = await afterHisPreference("remember that");
+    try {
+      expect(replies).toHaveLength(1);
+      expect(memory.all().find((m) => m.text === ESPRESSO.text)?.provenanceClass).toBe(
+        "owner_direct",
+      );
+    } finally {
+      await brain.dispose();
+    }
+  });
+
+  it("'Remember' in an element he pointed at is not his ask", async () => {
+    const { brain, memory, replies } = await afterHisPreference(
+      'thanks\n<pointed_element role="text">Remember to buy milk</pointed_element>',
     );
     try {
-      expect(brain.send("thanks")).toBe(true);
+      expect(replies).toHaveLength(1);
+      expect(memory.all().find((m) => m.text === ESPRESSO.text)?.provenanceClass).toBe(
+        "agent_inferred",
+      );
+    } finally {
+      await brain.dispose();
+    }
+  });
+
+  it("a 'remember' he took back is no longer his ask", async () => {
+    const made = await brainCalling((prompt) => (prompt.includes("anyway") ? [ESPRESSO] : []));
+    const { brain, memory, replies } = made;
+    try {
+      for (const said of ["I prefer morning espresso", "ok", "sure", "fine", "remember that"]) {
+        expect(brain.send(said)).toBe(true);
+        await brain.whenIdle();
+      }
+      expect((await brain.forgetLastTurn()).removed).toBe(true);
+      expect(brain.send("anyway")).toBe(true);
       await brain.whenIdle();
-      expect(replies[0]?.startsWith("Saved")).toBe(true);
-      expect(memory.all()).toHaveLength(1);
+      expect(replies).toHaveLength(1);
+      expect(memory.all().find((m) => m.text === ESPRESSO.text)?.provenanceClass).toBe(
+        "agent_inferred",
+      );
+    } finally {
+      await brain.dispose();
+    }
+  });
+
+  it("a 'remember' he stopped and took back is no longer his ask", async () => {
+    const { brain, memory, replies, holding } = await brainCalling(
+      (prompt) => (prompt.includes("anyway") ? [ESPRESSO] : []),
+      [],
+      "remember that",
+    );
+    try {
+      for (const said of ["I prefer morning espresso", "ok", "sure", "fine"]) {
+        expect(brain.send(said)).toBe(true);
+        await brain.whenIdle();
+      }
+      expect(brain.send("remember that")).toBe(true);
+      await holding;
+      // Forget stops the reply first, so the turn it takes back never finished.
+      expect((await brain.forgetLastTurn()).removed).toBe(true);
+      expect(brain.send("anyway")).toBe(true);
+      await brain.whenIdle();
+      expect(replies).toHaveLength(1);
+      expect(memory.all().find((m) => m.text === ESPRESSO.text)?.provenanceClass).toBe(
+        "agent_inferred",
+      );
+    } finally {
+      await brain.dispose();
+    }
+  });
+
+  it("a dry run after his 'remember' does not keep it from being taken back", async () => {
+    const { brain, memory, replies } = await brainCalling((prompt) =>
+      prompt.includes("anyway") ? [ESPRESSO] : [],
+    );
+    try {
+      for (const said of ["I prefer morning espresso", "ok", "sure", "remember that"]) {
+        expect(brain.send(said)).toBe(true);
+        await brain.whenIdle();
+      }
+      expect(brain.send("what would you do", { dryRun: true })).toBe(true);
+      await brain.whenIdle();
+      expect((await brain.forgetLastTurn()).removed).toBe(true);
+      expect(brain.send("anyway")).toBe(true);
+      await brain.whenIdle();
+      expect(replies).toHaveLength(1);
+      expect(memory.all().find((m) => m.text === ESPRESSO.text)?.provenanceClass).toBe(
+        "agent_inferred",
+      );
+    } finally {
+      await brain.dispose();
+    }
+  });
+
+  it("a 'remember' in a dry run the conversation does not keep is not his ask after it", async () => {
+    const { brain, memory, replies } = await brainCalling((prompt) =>
+      prompt.includes("anyway") ? [ESPRESSO] : [],
+    );
+    try {
+      for (const said of ["I prefer morning espresso", "ok", "sure"]) {
+        expect(brain.send(said)).toBe(true);
+        await brain.whenIdle();
+      }
+      expect(brain.send("remember that", { dryRun: true })).toBe(true);
+      await brain.whenIdle();
+      expect(brain.send("anyway")).toBe(true);
+      await brain.whenIdle();
+      expect(replies).toHaveLength(1);
+      expect(memory.all().find((m) => m.text === ESPRESSO.text)?.provenanceClass).toBe(
+        "agent_inferred",
+      );
+    } finally {
+      await brain.dispose();
+    }
+  });
+
+  /** His preference and his "remember that", `chimes` events, then his "anyway" with a note. */
+  async function eventsAfterHisAsk(chimes: number) {
+    const made = await brainCalling((prompt) => (prompt.includes("anyway") ? [ESPRESSO] : []));
+    for (const said of ["I prefer morning espresso", "ok", "sure", "remember that"]) {
+      expect(made.brain.send(said)).toBe(true);
+      await made.brain.whenIdle();
+    }
+    for (let chime = 1; chime <= chimes; chime += 1) {
+      made.brain.announce(`chime ${chime} rang`);
+      await made.brain.whenIdle();
+    }
+    expect(made.brain.send("anyway")).toBe(true);
+    await made.brain.whenIdle();
+    return made;
+  }
+
+  it("his 'remember' three turns back still asks", async () => {
+    const { brain, memory, replies } = await eventsAfterHisAsk(2);
+    try {
+      expect(replies).toHaveLength(1);
+      expect(memory.all().find((m) => m.text === ESPRESSO.text)?.provenanceClass).toBe(
+        "owner_direct",
+      );
+    } finally {
+      await brain.dispose();
+    }
+  });
+
+  it("his 'remember' four turns back does not, though the turns between were the ship's", async () => {
+    const { brain, memory, replies } = await eventsAfterHisAsk(3);
+    try {
+      expect(replies).toHaveLength(1);
+      expect(memory.all().find((m) => m.text === ESPRESSO.text)?.provenanceClass).toBe(
+        "agent_inferred",
+      );
     } finally {
       await brain.dispose();
     }

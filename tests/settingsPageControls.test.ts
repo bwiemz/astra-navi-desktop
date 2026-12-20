@@ -233,6 +233,7 @@ describe("Settings: voice, senses and search keys", () => {
       webcamPresence: () => settings.config.value.webcamPresence,
       hologramMode: () => settings.config.value.hologramMode,
       windowPerching: () => settings.config.value.windowPerching,
+      goWhereSheWorks: () => settings.config.value.goWhereSheWorks,
       workInPrograms: () => settings.config.value.hands.inPrograms,
       handsOff: () => settings.config.value.handsOff,
       doNotDisturb: () => settings.config.value.doNotDisturb,
@@ -243,6 +244,7 @@ describe("Settings: voice, senses and search keys", () => {
       fittingTools: () => settings.config.value.fittingTools,
       keepTraces: () => settings.config.value.keepTraces,
       lowPowerStage: () => settings.config.value.lowPowerStage,
+      stageFullFrameRate: () => settings.config.value.stageFullFrameRate,
       keepConversations: () => settings.config.value.keepConversations,
     };
     for (const [id, saved] of Object.entries(read)) {
@@ -254,6 +256,52 @@ describe("Settings: voice, senses and search keys", () => {
       expect(settings.input(id).checked, `#${id} shown`).toBe(!before);
       expect(settings.stamp(), `#${id} stamp`).toMatchObject({ text: "Saved", failed: false });
     }
+  });
+
+  it("has 'Go where she works' on by default, and clearing it keeps her home", async () => {
+    const settings = await open();
+    const box = settings.input("goWhereSheWorks");
+    expect(settings.isShown(box)).toBe(true);
+    expect(box.closest("label")?.textContent).toContain("Go where she works");
+    expect(box.checked).toBe(true);
+
+    settings.click(box);
+    await settings.settle();
+    expect(settings.calls("settings:save").at(-1)?.args[0]).toEqual({ goWhereSheWorks: false });
+    expect(settings.config.value.goWhereSheWorks).toBe(false);
+    expect((await settings.savedConfig())["goWhereSheWorks"]).toBe(false);
+    expect(box.checked).toBe(false);
+  });
+
+  it("has 'Full frame rate on any refresh rate' off by default, right after Low-power 3D stage", async () => {
+    let stageTold = 0;
+    const settings = await open({
+      deps: () => ({
+        applyStageOptions: () => {
+          stageTold += 1;
+        },
+      }),
+    });
+    const box = settings.input("stageFullFrameRate");
+    expect(settings.isShown(box)).toBe(true);
+    const row = box.closest("label");
+    expect(row?.textContent).toContain("Full frame rate on any refresh rate");
+    expect(row?.textContent).toContain("Off while Low-power 3D stage is on");
+    expect(row?.previousElementSibling?.querySelector("#lowPowerStage")).not.toBeNull();
+    expect(box.checked).toBe(false);
+    expect(settings.config.value.stageFullFrameRate).toBe(false);
+
+    settings.click(box);
+    await settings.settle();
+    expect(settings.calls("settings:save").at(-1)?.args[0]).toEqual({ stageFullFrameRate: true });
+    expect((await settings.savedConfig())["stageFullFrameRate"]).toBe(true);
+    expect(stageTold).toBe(1);
+
+    // Low power on keeps the choice: the box stays enabled and checked.
+    settings.click("lowPowerStage");
+    await settings.settle();
+    expect(box.disabled).toBe(false);
+    expect(box.checked).toBe(true);
   });
 
   it("ties the wake word to always listening, and keeps the names she answers to", async () => {

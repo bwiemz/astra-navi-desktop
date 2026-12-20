@@ -50,7 +50,7 @@ jobs:
       - name: Install Linux test CLI tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y bubblewrap poppler-utils fd-find ripgrep openssh-server xvfb libxtst6 dbus luajit python3-dbus python3-gi python3-yaml libglib2.0-bin
+          sudo apt-get install -y bubblewrap poppler-utils fd-find ripgrep openssh-server xvfb libxtst6 dbus luajit python3-dbus python3-gi python3-yaml python3-z3 libglib2.0-bin
           sudo ln -sf /usr/bin/fdfind /usr/local/bin/fd
 
       # The real-SSH fleet tests (tests/fleet.test.ts) start sshd as the runner user, with their
@@ -135,12 +135,55 @@ jobs:
           '
 
       - run: npm ci
+      - name: Build, test & smoke-test native Rust astra-reflex engine
+        run: |
+          export RUSTFLAGS="--remap-path-prefix=${PWD}=/astra-src --remap-path-prefix=${HOME}=/astra-home"
+          cargo test --locked --manifest-path hands/astra-reflex/Cargo.toml
+          cargo build --release --locked --manifest-path hands/astra-reflex/Cargo.toml
+          ./hands/astra-reflex/target/release/astra-reflex health
+          if grep -a -F "${HOME}" hands/astra-reflex/target/release/astra-reflex >/dev/null; then
+            echo "Home directory path leaked in astra-reflex binary!" >&2
+            exit 1
+          fi
+          mkdir -p hands/astra-reflex/bin
+          cp hands/astra-reflex/target/release/astra-reflex hands/astra-reflex/bin/astra-reflex
+          chmod 755 hands/astra-reflex/bin/astra-reflex
       # README test/plugin counts must match the repo, and every path docs/CLAIMS.md cites must exist.
       - name: Check doc counts and CLAIMS paths
         run: node scripts/check-doc-counts.mjs
+      - name: Check CLAIMS.md dual-field honesty and BENCHMARKS.md §34.1 split
+        run: node scripts/verify-claims-honesty.ts
+      - name: Check ROLLING_MODEL_CATALOG revision-SHA and SPDX license pins
+        run: node scripts/check-catalog-pins.mjs
       - run: npm run typecheck
       - run: npm run lint
       - run: npm run build
+      - name: Check release readiness (incl. stale_attestation, catalog-pins, and claims-honesty gates)
+        run: node scripts/verify-release-readiness.mjs --require-build-output
+      - name: Run CI-only Z3 SMT cross-check of formalPolicySeam.ts
+        run: python3 scripts/verify-formal-policy-z3.py
+      - name: Run pure-JS Quint executable state-machine verification (>= 10,000 traces, zero JVM)
+        run: node scripts/verify-formal-quint.mjs
+      - name: Cache pinned Verus CLI release & toolchain
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/astra-verus
+            ~/.rustup/toolchains/1.100.1-x86_64-unknown-linux-gnu
+          key: ${{ runner.os }}-verus-0.2026.12.13.c2ee748-tc1.100.1
+      - name: Run pinned Verus SMT proofs on wasm-plugins-v2 pure-Rust functional cores
+        run: |
+          rustup toolchain install 1.100.1-x86_64-unknown-linux-gnu --profile minimal
+          node scripts/verify-verus-plugins.mjs
+          node scripts/verify-verus-plugins.mjs --verify-attestation
+      # Agent-blind held-out attack harness v2 (14 families: 6 legacy v5 + 4 v6 + 4 v7).
+      # Preserves `--skip-if-unmounted --require-all-families` so CI never fails when the
+      # out-of-repo verifier secret is unmounted (verifier runs `--require-v6-families --require-v7-families --min-cases 75`).
+      - name: Run isolated agent-blind held-out attack harness (when mounted)
+        env:
+          ASTRA_HELDOUT_ATTACK_SUITE_PATH: ${{ secrets.ASTRA_HELDOUT_ATTACK_SUITE_PATH }}
+          ASTRA_HELDOUT_ATTACK_SUITE_B64: ${{ secrets.ASTRA_HELDOUT_ATTACK_SUITE_B64 }}
+        run: node scripts/eval-heldout-attacks.ts --skip-if-unmounted --require-all-families
       # The unit suite runs in verify-linux-unit, split across three runners. The E2E suite runs
       # here, once, where there is no route beyond this machine. The guard in
       # tests/helpers/networkGuard.ts refuses what Node code tries; this stops what it cannot
@@ -184,7 +227,7 @@ jobs:
       - name: Install Linux test CLI tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y bubblewrap poppler-utils fd-find ripgrep openssh-server xvfb libxtst6 dbus luajit python3-dbus python3-gi python3-yaml libglib2.0-bin
+          sudo apt-get install -y bubblewrap poppler-utils fd-find ripgrep openssh-server xvfb libxtst6 dbus luajit python3-dbus python3-gi python3-yaml python3-z3 libglib2.0-bin
           sudo ln -sf /usr/bin/fdfind /usr/local/bin/fd
 
       - name: Check sshd accepts a config of the runner's own
@@ -221,6 +264,14 @@ jobs:
           mkdir -p hands/linux-hands-native/bin
           cp hands/linux-hands-native/target/release/linux-hands hands/linux-hands-native/bin/linux-hands
 
+      - name: Build native Rust astra-reflex binary the unit tests run
+        run: |
+          export RUSTFLAGS="--remap-path-prefix=${PWD}=/astra-src --remap-path-prefix=${HOME}=/astra-home"
+          cargo build --release --locked --manifest-path hands/astra-reflex/Cargo.toml
+          mkdir -p hands/astra-reflex/bin
+          cp hands/astra-reflex/target/release/astra-reflex hands/astra-reflex/bin/astra-reflex
+          chmod 755 hands/astra-reflex/bin/astra-reflex
+
       - run: npm ci
       # Before the tests: tests/noUnreferencedModules.test.ts checks the build output, and in CI on
       # Linux it fails rather than skips without one.
@@ -241,6 +292,22 @@ jobs:
           cache: npm
 
       - run: npm ci
+      - name: Build, test & smoke-test native Rust astra-reflex engine (Windows)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $env:RUSTFLAGS = "--remap-path-prefix=$($PWD.Path)=/astra-src --remap-path-prefix=$($env:USERPROFILE)=/astra-home"
+          cargo test --locked --manifest-path hands/astra-reflex/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release --locked --manifest-path hands/astra-reflex/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./hands/astra-reflex/target/release/astra-reflex.exe health
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force -Path hands/astra-reflex/bin | Out-Null
+          Copy-Item -Force hands/astra-reflex/target/release/astra-reflex.exe hands/astra-reflex/bin/astra-reflex.exe
+      - name: Check ROLLING_MODEL_CATALOG revision-SHA and SPDX license pins
+        run: node scripts/check-catalog-pins.mjs
       - run: npm run typecheck
       - run: npm run lint
       - run: npm run build
@@ -277,6 +344,16 @@ jobs:
       # this one is up to date. That test checks this command matches its own build.
       - name: Build the Rust WASM host the unit tests run
         run: cargo build --offline --features wasi-p3 --manifest-path hands/astra-wasm-host/Cargo.toml --target-dir hands/astra-wasm-host/target/vitest
+      - name: Build native Rust astra-reflex binary the unit tests run
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $env:RUSTFLAGS = "--remap-path-prefix=$($PWD.Path)=/astra-src --remap-path-prefix=$($env:USERPROFILE)=/astra-home"
+          cargo build --release --locked --manifest-path hands/astra-reflex/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force -Path hands/astra-reflex/bin | Out-Null
+          Copy-Item -Force hands/astra-reflex/target/release/astra-reflex.exe hands/astra-reflex/bin/astra-reflex.exe
       # The first Windows PowerShell (5.1) started on a fresh runner takes 4-9 s to reach its first
       # line, and its first Add-Type 2-4 s more; every later one takes about 0.2 s each. The steps
       # above use pwsh 7, so powershell.exe was still cold when the first daemon test on each part

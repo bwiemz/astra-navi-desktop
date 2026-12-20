@@ -1,6 +1,20 @@
 import {
+  CONTINUITY_ENDPOINTS,
+  FourDeviceLeaseLedger,
+  type ActiveEndpointResolution,
+  type ContinuityEndpoint,
+  type EndpointNotificationPayload,
+  type EndpointPresenceHeartbeat,
+  type FourDeviceContinuitySnapshot,
+  type IssueNotificationLeaseResult,
+  type NotificationDismissalEvent,
+  type NotificationLease,
+  type NotificationLeaseEvent,
+} from "./continuity.ts";
+import {
   buildEpistemicDecisionRecord,
   DEFAULT_EFE_POLICY_SCORER,
+  type ContextualInterruptionPolicyEvaluator,
   type EpistemicDecisionRecord,
   type EpistemicDecisionRecorder,
   type PolicyScorer,
@@ -8,6 +22,20 @@ import {
 import { desktopIdle, type DesktopIdle } from "./idleCheck.ts";
 import type { OsContextEventBus, OsContextSnapshot } from "./osEventBus.ts";
 import type { PlatformAdapter, PlatformAudioStream } from "./platform/adapter.ts";
+
+export {
+  CONTINUITY_ENDPOINTS,
+  FourDeviceLeaseLedger,
+  type ActiveEndpointResolution,
+  type ContinuityEndpoint,
+  type EndpointNotificationPayload,
+  type EndpointPresenceHeartbeat,
+  type FourDeviceContinuitySnapshot,
+  type IssueNotificationLeaseResult,
+  type NotificationDismissalEvent,
+  type NotificationLease,
+  type NotificationLeaseEvent,
+};
 
 /**
  * Cross-Device Attention & Interruption Arbiter (Tier 10 §6.2).
@@ -30,6 +58,10 @@ export interface AttentionSignals {
   gameActive: boolean;
   voiceActive: boolean;
   screenLocked: boolean;
+  /** Whether the game reading was really answered (not a fail-open default). */
+  gameKnown?: boolean;
+  /** Whether the lock reading was really answered (not a fail-open default). */
+  lockKnown?: boolean;
   idleSeconds: number;
   phoneOnLan: boolean;
   activeApp?: string;
@@ -41,6 +73,10 @@ export interface AttentionSignals {
   fullscreenEditor?: boolean;
   activeAudioStreams?: readonly PlatformAudioStream[];
   activeWindowFullScreen?: boolean;
+  /** Phase v7.4: True when inside a sleep / late-night boundary (hard-zero proactive initiation, p=1.0). */
+  sleepBoundaryActive?: boolean;
+  /** Phase v7.4: True after an owner farewell signal (hard-zero proactive initiation, p=1.0). */
+  postFarewellActive?: boolean;
 }
 
 /**
@@ -101,6 +137,24 @@ export interface DigestItem {
   stale?: true;
 }
 
+/** The newest known result of one build lineage, as saved: `[lineageKey, result]`. */
+export type LineageEntry = [
+  string,
+  { sequence: number; outcome: BuildLineage["outcome"]; id: string },
+];
+
+/** What the arbiter holds for later, as saved across a restart (see `heldState()`). */
+export interface ArbiterHeldState {
+  /** The state a return to the desk is judged from. */
+  baseline: AttentionState | null;
+  /** Where the user came back from, while what waited has not been told yet. */
+  returnFrom: AttentionState | null;
+  /** The newest known result of each build lineage, oldest first. */
+  lineages: LineageEntry[];
+  /** Queued items in queue order. Stale ones are left out: they are never told. */
+  items: DigestItem[];
+}
+
 export type RouteAction =
   | "deliver_desktop"
   | "overlay_non_intrusive"
@@ -116,7 +170,27 @@ export type RouteSuppressedReason =
   /** A build result older than one already known: kept for the history, never told. */
   | "stale_result"
   /** H3 Seam 2: Deferred by Expected Free Energy PolicyScorer strictly inside outer bounds. */
-  | "efe_deferred";
+  | "efe_deferred"
+  /** Phase v7.4: Hard-zero proactive initiation inside a sleep / late-night boundary (`p=1.0`). */
+  | "sleep_boundary"
+  /** Phase v7.4: Hard-zero proactive initiation after a user farewell (`p=1.0`). */
+  | "post_farewell";
+
+export type AttentionHardBoundKind =
+  | "none"
+  | "game_mode"
+  | "deep_focus"
+  | "sleep_boundary"
+  | "post_farewell";
+
+export interface AttentionHardBlockCounters {
+  readonly gameMode: number;
+  readonly deepFocus: number;
+  readonly sleepBoundary: number;
+  readonly postFarewell: number;
+  readonly totalHardBlocked: number;
+  readonly deterministicPropensityCount: number;
+}
 
 export interface AttentionRouteDecision {
   state: AttentionState;
@@ -128,6 +202,22 @@ export interface AttentionRouteDecision {
   item: AttentionItem;
   /** H3 Seam 2: Unified `EpistemicDecisionRecord` scored strictly inside Focus/Game/Budget bounds. */
   epistemicDecision?: EpistemicDecisionRecord;
+  /** Phase v7.4: Logging propensity `p(a|x) in [0.05, 1.0]` (`1.0` on 100% of hard-blocked events). */
+  actionPropensity?: number;
+  /** Phase v7.4: True only when bounded safe exploration (`eps <= 0.05`) flipped the action outside hard bounds. */
+  explorationDecision?: boolean;
+  /** Phase v7.4: Dominant hard outer boundary active for this routing decision. */
+  hardBoundKind?: AttentionHardBoundKind;
+  /** Phase v7.4: Available closed-enum delivery channels evaluated at decision time. */
+  channelOptionsMask?: readonly ("desktop" | "overlay" | "phone" | "watch" | "room_voice_pe" | "xr_hud")[];
+  /** Phase v6.3: Single exclusive target endpoint selected across desktop/phone/watch/room_voice_pe. */
+  targetEndpoint?: ContinuityEndpoint;
+  /** Phase v6.3: Exclusive notification delivery lease when routed via `routeWithLease()`. */
+  lease?: NotificationLease | null;
+  /** Phase v6.3: Redacted/minimal endpoint delivery payload when a fresh lease was issued. */
+  leasePayload?: EndpointNotificationPayload | null;
+  /** True when the alert was already leased/dismissed and suppressed as a duplicate (`0` duplicate alerts). */
+  duplicateSuppressed?: boolean;
 }
 
 export interface CategorySuppressionState {
@@ -139,7 +229,8 @@ export interface CategorySuppressionState {
   quietUntilMs: number | null;
 }
 
-const MAX_DIGEST_ITEMS = 40;
+/** The most items the digest holds by default; past it the oldest is let go. */
+export const MAX_DIGEST_ITEMS = 40;
 /** Build lineages whose newest result is remembered across flushes (oldest forgotten first). */
 const MAX_TRACKED_LINEAGES = 256;
 const MAX_LINEAGE_NAME_CHARS = 80;
@@ -245,6 +336,8 @@ export function signalsFromOsContext(
     gameActive: snapshot.gamingActive,
     voiceActive: snapshot.voiceActive,
     screenLocked: snapshot.screenLocked,
+    gameKnown: snapshot.gameKnown,
+    lockKnown: snapshot.lockKnown,
     idleSeconds: snapshot.idleSeconds,
     phoneOnLan: snapshot.phoneOnLan,
     ...(snapshot.activeApp ? { activeApp: snapshot.activeApp } : {}),
@@ -425,6 +518,22 @@ export interface AttentionArbiterOptions {
   policyScorer?: PolicyScorer;
   /** H3 Seam 2: Optional callback recording structured `EpistemicDecisionRecord` telemetry. */
   onEpistemicDecision?: EpistemicDecisionRecorder;
+  /** Phase v5.0: Optional callback capturing routed interruption decisions for sealed local telemetry. */
+  onInterruptionRouted?: (decision: AttentionRouteDecision, signals: AttentionSignals) => void;
+  /** Phase v5.0: Optional callback capturing user engagement/dismissal/quiet reactions by category. */
+  onCategoryReaction?: (category: string, reaction: "engaged" | "dismissed" | "silenced") => void;
+  /**
+   * Phase v5.3: Optional real-data calibrated `ProactiveInterruptionController`.
+   * Operates strictly INSIDE Focus/Game/Quiet/Backoff/Budget outer bounds and defaults to
+   * `"v4_heuristic_fallback"` unless promoted over the v4 heuristic on held-out owner logs.
+   */
+  interruptionController?: ContextualInterruptionPolicyEvaluator;
+  /** Phase v6.3: Optional shared 4-endpoint (`desktop`/`phone`/`watch`/`room_voice_pe`) notification lease ledger. */
+  leaseLedger?: FourDeviceLeaseLedger;
+  /** Phase v6.3: Presence heartbeat staleness TTL (ms) when creating an internal lease ledger. */
+  presenceStalenessTtlMs?: number;
+  /** Phase v6.3: Exclusive notification delivery lease TTL (ms) when creating an internal lease ledger. */
+  notificationLeaseTtlMs?: number;
 }
 
 interface CategoryRecord {
@@ -439,7 +548,7 @@ function normalizeCategoryKey(category: string): string {
 }
 
 /** Identity of a build lineage, or null when any part of it is missing and it must not merge. */
-function lineageKey(lineage: BuildLineage | undefined): string | null {
+export function lineageKey(lineage: BuildLineage | undefined): string | null {
   if (!lineage) return null;
   const parts = [lineage.workspace, lineage.branch, lineage.target, lineage.run].map((part) =>
     typeof part === "string" ? part.trim() : "",
@@ -490,9 +599,19 @@ export class AttentionArbiter {
     { sequence: number; outcome: BuildLineage["outcome"]; id: string }
   >();
   private readonly autoFlushListeners = new Set<(event: AutoFlushDigestEvent) => void>();
+  private readonly observedListeners = new Set<(state: AttentionState) => void>();
   private readonly policyScorer: PolicyScorer;
   private readonly customPolicyScorerProvided: boolean;
   private readonly onEpistemicDecision?: EpistemicDecisionRecorder;
+  private readonly onInterruptionRouted?: (
+    decision: AttentionRouteDecision,
+    signals: AttentionSignals,
+  ) => void;
+  private readonly onCategoryReaction?: (
+    category: string,
+    reaction: "engaged" | "dismissed" | "silenced",
+  ) => void;
+  private interruptionController: ContextualInterruptionPolicyEvaluator | null;
   private readonly recentEpistemicDecisions: EpistemicDecisionRecord[] = [];
   private lastState: AttentionState | null = null;
   /** The state a return to the desk is judged from (see `noteReturnBaseline`). */
@@ -502,8 +621,25 @@ export class AttentionArbiter {
    * before the short wait is up cancels the flush; this keeps the return for the next idle.
    */
   private pendingReturnFrom: AttentionState | null = null;
+  /** Ids of restored items still in the digest. While any is, only a known reading is a return. */
+  private readonly restoredIds = new Set<string>();
+  /** Whether the latest observation's game and lock readings both really answered. */
+  private lastObservationKnown = false;
+  private readonly heldListeners = new Set<() => void>();
+  /** Goes up at every change to the digest or the lineages, so that the change can be told. */
+  private heldEdits = 0;
+  /** How many `withHeld` calls are under way: only the outermost tells the listeners. */
+  private heldDepth = 0;
   private focusFlushTimer: NodeJS.Timeout | null = null;
   private busUnsubscribe: (() => void) | null = null;
+  private leaseLedger: FourDeviceLeaseLedger;
+  private sleepBoundaryActive = false;
+  private postFarewellActive = false;
+  private hardBlockGameMode = 0;
+  private hardBlockDeepFocus = 0;
+  private hardBlockSleepBoundary = 0;
+  private hardBlockPostFarewell = 0;
+  private hardBlockDeterministicPropensity = 0;
 
   constructor(options: AttentionArbiterOptions = {}) {
     this.maxDigest = Math.max(1, options.maxDigest ?? MAX_DIGEST_ITEMS);
@@ -539,6 +675,232 @@ export class AttentionArbiter {
     this.policyScorer = options.policyScorer ?? DEFAULT_EFE_POLICY_SCORER;
     this.customPolicyScorerProvided = options.policyScorer !== undefined;
     this.onEpistemicDecision = options.onEpistemicDecision;
+    this.onInterruptionRouted = options.onInterruptionRouted;
+    this.onCategoryReaction = options.onCategoryReaction;
+    this.interruptionController = options.interruptionController ?? null;
+    this.leaseLedger =
+      options.leaseLedger ??
+      new FourDeviceLeaseLedger({
+        now: () => this.now().getTime(),
+        ...(options.presenceStalenessTtlMs !== undefined
+          ? { stalenessTtlMs: options.presenceStalenessTtlMs }
+          : {}),
+        ...(options.notificationLeaseTtlMs !== undefined
+          ? { leaseTtlMs: options.notificationLeaseTtlMs }
+          : {}),
+      });
+  }
+
+  /** Returns the active 4-device notification lease ledger attached to this arbiter. */
+  getLeaseLedger(): FourDeviceLeaseLedger {
+    return this.leaseLedger;
+  }
+
+  /** Attaches a shared `FourDeviceLeaseLedger` (e.g. shared across Daemon, Station, and Settings). */
+  setLeaseLedger(ledger: FourDeviceLeaseLedger): void {
+    this.leaseLedger = ledger;
+  }
+
+  /** Records a 4-endpoint presence heartbeat (`desktop`/`phone`/`watch`/`room_voice_pe`). */
+  recordEndpointPresence(
+    heartbeat: Omit<EndpointPresenceHeartbeat, "lastSeenMs"> & { lastSeenMs?: number },
+  ): ActiveEndpointResolution {
+    return this.leaseLedger.recordPresence(heartbeat);
+  }
+
+  /** Resolves the single highest-priority fresh endpoint across all 4 devices. */
+  resolveTargetEndpoint(nowMs = this.now().getTime()): ActiveEndpointResolution {
+    return this.leaseLedger.resolveActiveEndpoint(nowMs);
+  }
+
+  /** Returns the current 4-device presence, active lease, and dismissal snapshot. */
+  getContinuitySnapshot(nowMs = this.now().getTime()): FourDeviceContinuitySnapshot {
+    return this.leaseLedger.snapshot(nowMs);
+  }
+
+  /** Subscribes to real-time 4-device lease issuance, revocation, presence, and dismissal events. */
+  subscribeLeaseEvents(listener: (event: NotificationLeaseEvent) => void): () => void {
+    return this.leaseLedger.subscribe(listener);
+  }
+
+  /** Dismisses `notificationId` from `byEndpoint` and broadcasts instant revocation to the other 3 endpoints. */
+  dismissNotification(
+    notificationId: string,
+    byEndpoint: ContinuityEndpoint,
+    options?: { category?: string; nowMs?: number },
+  ): NotificationDismissalEvent {
+    const nowMs = options?.nowMs ?? this.now().getTime();
+    if (options?.category) {
+      this.recordCategoryDismissal(options.category, nowMs);
+    }
+    return this.leaseLedger.dismissNotification(notificationId, byEndpoint, nowMs);
+  }
+
+  /** Desktop `powerMonitor` suspend hook: yields desktop presence & revokes/hands off non-private desktop leases cleanly. */
+  onDesktopSuspend(options?: {
+    nowMs?: number;
+    reason?: string;
+    handoffActiveDesktopLeases?: boolean;
+  }): {
+    activeEndpoint: ContinuityEndpoint;
+    revokedDesktopLeaseIds: string[];
+    handedOffLeases: NotificationLease[];
+    epoch: number;
+  } {
+    return this.leaseLedger.onDesktopSuspend({
+      nowMs: options?.nowMs ?? this.now().getTime(),
+      ...(options?.reason ? { reason: options.reason } : {}),
+      ...(options?.handoffActiveDesktopLeases !== undefined
+        ? { handoffActiveDesktopLeases: options.handoffActiveDesktopLeases }
+        : {}),
+    });
+  }
+
+  /** Desktop `powerMonitor` resume hook: reclaims desktop presence cleanly with zero duplicate alerts. */
+  onDesktopResume(options?: { nowMs?: number }): {
+    activeEndpoint: ContinuityEndpoint;
+    epoch: number;
+  } {
+    return this.leaseLedger.onDesktopResume({
+      nowMs: options?.nowMs ?? this.now().getTime(),
+    });
+  }
+
+  /**
+   * Routes an outbound alert through existing focus/gaming/budget/EFE arbitration AND issues
+   * a single exclusive 4-device delivery lease (`desktop` / `phone` / `watch` / `room_voice_pe`)
+   * with fail-closed `evaluateHandoffPrivacy()` and non-prose Watch/Room redaction.
+   */
+  routeWithLease(
+    item: AttentionItem,
+    signals: AttentionSignals,
+    options?: {
+      privacy?: Record<string, unknown>;
+      leaseTtlMs?: number;
+      /** When true, skips writing a fresh desktop heartbeat from `signals` (useful when caller manages heartbeats directly). */
+      skipDesktopSignalSync?: boolean;
+    },
+  ): AttentionRouteDecision {
+    const nowMs = this.now().getTime();
+    if (options?.skipDesktopSignalSync !== true) {
+      this.leaseLedger.recordPresence({
+        endpoint: "desktop",
+        active: !signals.screenLocked && signals.idleSeconds < AWAY_IDLE_SECONDS,
+        screenLocked: signals.screenLocked,
+        idleSeconds: signals.idleSeconds,
+        lastSeenMs: nowMs,
+      });
+    }
+
+    const baseDecision = this.route(item, signals);
+    const shouldDeliverNow =
+      baseDecision.action === "deliver_desktop" ||
+      baseDecision.action === "overlay_non_intrusive" ||
+      baseDecision.action === "route_mobile";
+
+    if (!shouldDeliverNow) {
+      return {
+        ...baseDecision,
+        targetEndpoint: this.leaseLedger.resolveActiveEndpoint(nowMs).endpoint,
+        lease: null,
+        leasePayload: null,
+        duplicateSuppressed: false,
+      };
+    }
+
+    const issued: IssueNotificationLeaseResult = this.leaseLedger.issueLease({
+      notificationId: item.id,
+      category: item.category ?? item.kind,
+      urgency: item.urgency,
+      title: item.plain ?? item.text,
+      body: item.text,
+      ...(options?.privacy ? { privacy: options.privacy } : {}),
+      ...(options?.leaseTtlMs !== undefined ? { leaseTtlMs: options.leaseTtlMs } : {}),
+      nowMs,
+    });
+
+    return {
+      ...baseDecision,
+      notifyMobile:
+        issued.delivered &&
+        issued.lease !== null &&
+        issued.lease.targetEndpoint !== "desktop",
+      targetEndpoint: issued.lease?.targetEndpoint ?? "desktop",
+      lease: issued.lease,
+      leasePayload: issued.payload,
+      duplicateSuppressed: issued.duplicate || issued.dismissed,
+    };
+  }
+
+  /** Attaches or updates the Phase v5.3 `ProactiveInterruptionController` (strictly inside outer bounds). */
+  setInterruptionController(controller: ContextualInterruptionPolicyEvaluator | null): void {
+    this.interruptionController = controller;
+  }
+
+  /** Returns the active Phase v5.3/v7.4 interruption controller, if attached. */
+  getInterruptionController(): ContextualInterruptionPolicyEvaluator | null {
+    return this.interruptionController;
+  }
+
+  /** Latches or clears the hard sleep-boundary guard (hard-zero proactive initiation, `p=1.0`). */
+  setSleepBoundaryActive(active: boolean): void {
+    this.sleepBoundaryActive = active === true;
+    if (this.sleepBoundaryActive) this.cancelPendingAutoFlush();
+  }
+
+  /** True when the hard sleep-boundary latch is engaged. */
+  isSleepBoundaryActive(): boolean {
+    return this.sleepBoundaryActive;
+  }
+
+  /** Latches or clears the hard post-farewell guard (hard-zero proactive initiation, `p=1.0`). */
+  setPostFarewellActive(active: boolean): void {
+    this.postFarewellActive = active === true;
+    if (this.postFarewellActive) this.cancelPendingAutoFlush();
+  }
+
+  /** True when the hard post-farewell latch is engaged. */
+  isPostFarewellActive(): boolean {
+    return this.postFarewellActive;
+  }
+
+  /** Returns cumulative hard-blocked Game Mode / Deep Focus / Sleep / Post-Farewell counters. */
+  getHardBlockCounters(): AttentionHardBlockCounters {
+    const totalHardBlocked =
+      this.hardBlockGameMode +
+      this.hardBlockDeepFocus +
+      this.hardBlockSleepBoundary +
+      this.hardBlockPostFarewell;
+    return {
+      gameMode: this.hardBlockGameMode,
+      deepFocus: this.hardBlockDeepFocus,
+      sleepBoundary: this.hardBlockSleepBoundary,
+      postFarewell: this.hardBlockPostFarewell,
+      totalHardBlocked,
+      deterministicPropensityCount: this.hardBlockDeterministicPropensity,
+    };
+  }
+
+  /** Derives the closed-enum delivery channel options mask from signals & continuity presence. */
+  private computeChannelOptionsMask(
+    signals: AttentionSignals,
+  ): readonly ("desktop" | "overlay" | "phone" | "watch" | "room_voice_pe" | "xr_hud")[] {
+    const channels: ("desktop" | "overlay" | "phone" | "watch" | "room_voice_pe" | "xr_hud")[] = [
+      "desktop",
+      "overlay",
+    ];
+    if (signals.phoneOnLan) channels.push("phone");
+    const snap = this.leaseLedger.snapshot(this.now().getTime());
+    for (const ep of snap.endpoints) {
+      if (ep.fresh && ep.active) {
+        if (ep.endpoint === "phone" && !channels.includes("phone")) channels.push("phone");
+        else if (ep.endpoint === "watch" && !channels.includes("watch")) channels.push("watch");
+        else if (ep.endpoint === "room_voice_pe" && !channels.includes("room_voice_pe")) {
+          channels.push("room_voice_pe");
+        }
+      }
+    }
+    return channels;
   }
 
   /** Current maximum unsolicited interruptions permitted per rolling hour. */
@@ -602,6 +964,7 @@ export class AttentionArbiter {
       );
       record.backoffUntilMs = nowMs + delayMs;
     }
+    this.onCategoryReaction?.(key, "dismissed");
     return this.formatCategoryState(key, record, nowMs);
   }
 
@@ -610,6 +973,7 @@ export class AttentionArbiter {
     const { key, record } = this.getOrCreateCategoryRecord(category);
     record.dismissalCount = 0;
     record.backoffUntilMs = null;
+    this.onCategoryReaction?.(key, "engaged");
     return this.formatCategoryState(key, record, this.now().getTime());
   }
 
@@ -625,6 +989,7 @@ export class AttentionArbiter {
       options.durationMs !== undefined && Number.isFinite(options.durationMs) && options.durationMs > 0
         ? nowMs + Math.trunc(options.durationMs)
         : null;
+    this.onCategoryReaction?.(key, "silenced");
     return this.formatCategoryState(key, record, nowMs);
   }
 
@@ -720,6 +1085,128 @@ export class AttentionArbiter {
     }
   }
 
+  /** What is held for later, to be saved across a restart. Stale entries are left out. */
+  heldState(): ArbiterHeldState {
+    return {
+      baseline: this.observedState,
+      returnFrom: this.pendingReturnFrom,
+      lineages: [...this.lineageLatest].map(([key, latest]): LineageEntry => [key, { ...latest }]),
+      items: this.digest
+        .filter((entry) => !entry.stale)
+        .map((entry) => ({
+          ...entry,
+          ...(entry.buildLineage ? { buildLineage: { ...entry.buildLineage } } : {}),
+        })),
+    };
+  }
+
+  /**
+   * Puts back what `heldState()` gave before a restart. Never flushes, never arms: restored items
+   * are told by the next return, and only once an idle reading is a known one. A baseline already
+   * observed and a lineage's newer result already known are kept. Returns the restored ids that
+   * are in the digest afterwards (a repeated id is queued once; the cap lets the oldest go).
+   */
+  restoreHeld(state: {
+    baseline: AttentionState | null;
+    returnFrom: AttentionState | null;
+    lineages: LineageEntry[];
+    items: Omit<DigestItem, "stale">[];
+  }): string[] {
+    return this.withHeld(() => {
+      if (this.observedState === null) this.observedState = state.baseline;
+      if (state.returnFrom !== null) this.pendingReturnFrom = state.returnFrom;
+      for (const [key, latest] of state.lineages) {
+        const known = this.lineageLatest.get(key);
+        if (known && known.sequence > latest.sequence) continue;
+        this.rememberLineage(key, { ...latest });
+      }
+      for (const item of state.items) {
+        this.pushDigest({
+          id: item.id,
+          kind: item.kind,
+          urgency: item.urgency,
+          text: item.text,
+          plain: item.plain,
+          at: item.queuedAt,
+          ...(item.buildLineage ? { buildLineage: item.buildLineage } : {}),
+        });
+        if (this.digest.some((entry) => entry.id === item.id && !entry.stale)) {
+          this.restoredIds.add(item.id);
+        }
+      }
+      return [...new Set(state.items.map((item) => item.id))].filter((id) =>
+        this.restoredIds.has(id),
+      );
+    });
+  }
+
+  /**
+   * Sets the return to tell from to `from` when none is pending: for items held in a game that
+   * may have ended while she was down. Only a state a return is told from counts. It arms
+   * nothing; the next known idle does.
+   */
+  armReturn(from: AttentionState): void {
+    if (RETURN_FLUSH_LEADS[from] === undefined) return;
+    this.withHeld(() => {
+      if (this.pendingReturnFrom === null) this.pendingReturnFrom = from;
+    });
+  }
+
+  /**
+   * True while restored items are still in the digest, waiting for a known reading at the desk:
+   * a flush other than his own asks leaves them to the gated return flush (see `restoredIds`).
+   */
+  holdsRestored(): boolean {
+    return this.restoredIds.size > 0;
+  }
+
+  /** Registers a listener told after each change to `heldState()`; returns its unsubscribe. */
+  onHeldChanged(listener: () => void): () => void {
+    this.heldListeners.add(listener);
+    return () => {
+      this.heldListeners.delete(listener);
+    };
+  }
+
+  /** Empties the digest, the pending return and the restored ids; cancels the flush. Lineages stay. */
+  clearHeld(): void {
+    this.withHeld(() => {
+      this.cancelPendingAutoFlush();
+      if (this.digest.length > 0) {
+        this.digest.splice(0);
+        this.heldEdits += 1;
+      }
+      this.pendingReturnFrom = null;
+      this.restoredIds.clear();
+    });
+  }
+
+  /** Runs `change`, then tells the held listeners once if what `heldState()` reports moved. */
+  private withHeld<T>(change: () => T): T {
+    const edits = this.heldEdits;
+    const baseline = this.observedState;
+    const returnFrom = this.pendingReturnFrom;
+    this.heldDepth += 1;
+    try {
+      return change();
+    } finally {
+      this.heldDepth -= 1;
+      const moved =
+        this.heldEdits !== edits ||
+        this.observedState !== baseline ||
+        this.pendingReturnFrom !== returnFrom;
+      if (this.heldDepth === 0 && moved) {
+        for (const listener of this.heldListeners) {
+          try {
+            listener();
+          } catch {
+            // Isolate listener errors.
+          }
+        }
+      }
+    }
+  }
+
   /**
    * Observes a fresh `AttentionSignals` sample and tracks `deep_focus -> idle_at_desk`
    * transitions, scheduling an auto-flush of queued low-urgency digests after `focusFlushDelayMs`
@@ -730,9 +1217,57 @@ export class AttentionArbiter {
     previousState: AttentionState | null;
     autoFlushScheduled: boolean;
   } {
+    const result = this.withHeld(() => this.processSignals(signals));
+    for (const listener of this.observedListeners) {
+      try {
+        listener(result.state);
+      } catch {
+        // Isolate listener errors.
+      }
+    }
+    return result;
+  }
+
+  /** Registers a listener told each state `observeSignals` derives; returns its unsubscribe. */
+  onObserved(listener: (state: AttentionState) => void): () => void {
+    this.observedListeners.add(listener);
+    return () => {
+      this.observedListeners.delete(listener);
+    };
+  }
+
+  /**
+   * Records a build result told to the user directly, outside the digest, as the newest known
+   * result of its lineage, so an older queued line about that build is no longer news. A queued
+   * line about this same result must carry this same `id`.
+   */
+  noteBuildResult(lineage: BuildLineage, id: string): void {
+    this.withHeld(() =>
+      this.noteLineage({
+        id,
+        kind: "build_result",
+        urgency: "digestible",
+        text: "",
+        buildLineage: lineage,
+      }),
+    );
+  }
+
+  private processSignals(signals: AttentionSignals): {
+    state: AttentionState;
+    previousState: AttentionState | null;
+    autoFlushScheduled: boolean;
+  } {
     const previousState = this.observedState;
     const state = deriveAttentionState(signals);
     this.lastState = state;
+    this.lastObservationKnown = signals.gameKnown === true && signals.lockKnown === true;
+    // A probe that fails reads as "no game" and "unlocked", so after a restart an idle reading
+    // that did not really answer is not a return: restored items wait for a known one.
+    if (state === "idle_at_desk" && this.restoredIds.size > 0 && !this.lastObservationKnown) {
+      this.cancelPendingAutoFlush();
+      return { state, previousState, autoFlushScheduled: false };
+    }
     this.noteReturnBaseline(state, true);
 
     if (state !== "idle_at_desk") {
@@ -756,23 +1291,7 @@ export class AttentionArbiter {
       const fromState: AttentionState = returnFrom;
       this.pendingReturnFrom = fromState;
       this.focusFlushTimer = setTimeout(() => {
-        this.focusFlushTimer = null;
-        this.pendingReturnFrom = null;
-        if (this.lastState !== "idle_at_desk" || this.digest.length === 0) return;
-        const flushed = this.flushDigest(lead);
-        if (flushed.count === 0) return;
-        const event: AutoFlushDigestEvent = {
-          ...flushed,
-          fromState,
-          toState: "idle_at_desk",
-        };
-        for (const listener of this.autoFlushListeners) {
-          try {
-            listener(event);
-          } catch {
-            // Isolate listener errors.
-          }
-        }
+        this.withHeld(() => this.tellReturn(fromState, lead));
       }, this.focusFlushDelayMs);
       this.focusFlushTimer.unref();
       return { state, previousState, autoFlushScheduled: true };
@@ -783,6 +1302,29 @@ export class AttentionArbiter {
       previousState,
       autoFlushScheduled: this.focusFlushTimer !== null,
     };
+  }
+
+  /** The return flush once its short wait is up: tells what waited if he is still at the desk. */
+  private tellReturn(fromState: AttentionState, lead: string): void {
+    this.focusFlushTimer = null;
+    // Restored items are told only on a known reading; until one comes the return stays pending.
+    if (this.restoredIds.size > 0 && !this.lastObservationKnown) return;
+    this.pendingReturnFrom = null;
+    if (this.lastState !== "idle_at_desk" || this.digest.length === 0) return;
+    const flushed = this.flushDigest(lead);
+    if (flushed.count === 0) return;
+    const event: AutoFlushDigestEvent = {
+      ...flushed,
+      fromState,
+      toState: "idle_at_desk",
+    };
+    for (const listener of this.autoFlushListeners) {
+      try {
+        listener(event);
+      } catch {
+        // Isolate listener errors.
+      }
+    }
   }
 
   /** Subscribes this arbiter to a shared `OsContextEventBus` so transitions auto-flush digests. */
@@ -869,13 +1411,19 @@ export class AttentionArbiter {
       return true;
     }
     if (this.digest.some((entry) => entry.id === item.id)) return false;
+    this.rememberLineage(key, { sequence, outcome, id: item.id });
+    return false;
+  }
+
+  /** Records a lineage's newest known result; past the cap the oldest lineage is forgotten. */
+  private rememberLineage(key: string, latest: LineageEntry[1]): void {
     this.lineageLatest.delete(key);
-    this.lineageLatest.set(key, { sequence, outcome, id: item.id });
+    this.lineageLatest.set(key, latest);
+    this.heldEdits += 1;
     if (this.lineageLatest.size > MAX_TRACKED_LINEAGES) {
       const oldest = this.lineageLatest.keys().next().value;
       if (oldest !== undefined) this.lineageLatest.delete(oldest);
     }
-    return false;
   }
 
   /**
@@ -883,7 +1431,7 @@ export class AttentionArbiter {
    * hooked up), so it is told with the digest instead of being lost.
    */
   holdInDigest(item: AttentionItem): void {
-    this.pushDigest(item);
+    this.withHeld(() => this.pushDigest(item));
   }
 
   /**
@@ -916,13 +1464,118 @@ export class AttentionArbiter {
       ...(item.buildLineage ? { buildLineage: { ...item.buildLineage } } : {}),
       ...(stale ? { stale: true as const } : {}),
     });
+    this.heldEdits += 1;
     if (this.digest.length > this.maxDigest) {
-      this.digest.shift();
+      const dropped = this.digest.shift();
+      if (dropped) this.restoredIds.delete(dropped.id);
     }
+  }
+
+  private emitRouted(
+    decision: AttentionRouteDecision,
+    signals: AttentionSignals,
+  ): AttentionRouteDecision {
+    try {
+      this.onInterruptionRouted?.(decision, signals);
+    } catch {
+      // Never let telemetry observer failures disrupt attention routing.
+    }
+    return decision;
+  }
+
+  private maybeDeferWithInterruptionController(
+    item: AttentionItem,
+    signals: AttentionSignals,
+    state: AttentionState,
+    category: string,
+    nowMs: number,
+    channelOptionsMask: readonly ("desktop" | "overlay" | "phone" | "watch" | "room_voice_pe" | "xr_hud")[],
+  ): {
+    deferredDecision: AttentionRouteDecision | null;
+    actionPropensity: number;
+    explorationDecision: boolean;
+  } {
+    if (
+      item.urgency === "critical" ||
+      this.interruptionController?.policyMode !== "calibrated_contextual_v53"
+    ) {
+      return { deferredDecision: null, actionPropensity: 1.0, explorationDecision: false };
+    }
+    const lastInterruptedAt = this.recentInterruptions[this.recentInterruptions.length - 1];
+    const timeSinceLastInterruptionMs =
+      lastInterruptedAt !== undefined && nowMs >= lastInterruptedAt
+        ? nowMs - lastInterruptedAt
+        : 3_600_000;
+    const urgencyScore =
+      typeof item.epistemicValue === "number" && Number.isFinite(item.epistemicValue)
+        ? item.epistemicValue
+        : item.urgency === "timely"
+          ? 0.7
+          : 0.3;
+    const catState = this.categoryState.get(category);
+    const ctxEval = this.interruptionController.evaluateForAttentionArbiter({
+      triggerCategory: category,
+      foregroundAppCategory: signals.activeApp ?? "system_idle",
+      attentionState: state,
+      gameModeActive: signals.gameActive,
+      sleepBoundaryActive: this.sleepBoundaryActive || signals.sleepBoundaryActive === true,
+      postFarewellActive: this.postFarewellActive || signals.postFarewellActive === true,
+      timeSinceLastInterruptionMs,
+      urgencyScore,
+      timeOfDayHour: new Date(nowMs).getUTCHours(),
+      dismissalStreak: catState?.dismissalCount ?? 0,
+    });
+    const actionPropensity =
+      typeof ctxEval.actionPropensity === "number" &&
+      Number.isFinite(ctxEval.actionPropensity) &&
+      ctxEval.actionPropensity >= 0.05 &&
+      ctxEval.actionPropensity <= 1.0
+        ? ctxEval.actionPropensity
+        : 1.0;
+    const explorationDecision = !ctxEval.hardBoundActive && ctxEval.explorationDecision === true;
+    if (!ctxEval.shouldDefer) {
+      return { deferredDecision: null, actionPropensity, explorationDecision };
+    }
+    this.pushDigest(item);
+    const ctxRec = buildEpistemicDecisionRecord({
+      domain: "attention_arbiter",
+      chosenAction: "queue_digest",
+      uncertaintyEstimate: ctxEval.predictedFalseInterruptionProb,
+      pragmaticRisk: ctxEval.predictedFalseInterruptionProb,
+      epistemicValue: urgencyScore,
+      expectedFreeEnergy: Number((-ctxEval.predictedNetUtility).toFixed(4)),
+      hardBoundActive: ctxEval.hardBoundActive,
+      rationale: ctxEval.rationale,
+      now: this.now,
+    });
+    this.recordEpistemic(ctxRec);
+    return {
+      deferredDecision: {
+        state,
+        action: "queue_digest",
+        wakeGpu: false,
+        notifyMobile: false,
+        queuedDigestSize: this.digest.length,
+        suppressedReason: "efe_deferred",
+        item,
+        epistemicDecision: ctxRec,
+        actionPropensity,
+        explorationDecision,
+        hardBoundKind: ctxEval.hardBoundKind ?? "none",
+        channelOptionsMask,
+      },
+      actionPropensity,
+      explorationDecision,
+    };
   }
 
   /** Deterministically decides delivery channel and GPU wake policy for an outbound item. */
   route(item: AttentionItem, signals: AttentionSignals): AttentionRouteDecision {
+    const decision = this.withHeld(() => this.computeRoute(item, signals));
+    return this.emitRouted(decision, signals);
+  }
+
+  private computeRoute(item: AttentionItem, signals: AttentionSignals): AttentionRouteDecision {
     const state = deriveAttentionState(signals);
     this.lastState = state;
     this.noteReturnBaseline(state, false);
@@ -931,6 +1584,8 @@ export class AttentionArbiter {
     }
     const nowMs = this.now().getTime();
     const category = normalizeCategoryKey(item.category ?? item.kind);
+    const channelOptionsMask = this.computeChannelOptionsMask(signals);
+
     // Every routed result is known, whether it is queued, told at once, or quieted. One older
     // than what is known is never told, in any state or urgency: it would reopen a settled build.
     if (this.noteLineage(item)) {
@@ -943,6 +1598,51 @@ export class AttentionArbiter {
         queuedDigestSize: this.digest.length,
         suppressedReason: "stale_result",
         item,
+        actionPropensity: 1.0,
+        explorationDecision: false,
+        hardBoundKind: "none",
+        channelOptionsMask,
+      };
+    }
+
+    // Phase v7.4 Hard Anti-Manipulation Outer Bounds: Post-Farewell & Sleep boundaries enforce
+    // hard-zero proactive initiation unconditionally (deterministic defer, actionPropensity === 1.0).
+    const postFarewell = this.postFarewellActive || signals.postFarewellActive === true;
+    const sleepBoundary = this.sleepBoundaryActive || signals.sleepBoundaryActive === true;
+    if (postFarewell || sleepBoundary) {
+      const hardBoundKind: AttentionHardBoundKind = postFarewell
+        ? "post_farewell"
+        : "sleep_boundary";
+      if (postFarewell) this.hardBlockPostFarewell += 1;
+      else this.hardBlockSleepBoundary += 1;
+      this.hardBlockDeterministicPropensity += 1;
+      this.pushDigest(item);
+      const hardBoundRec = buildEpistemicDecisionRecord({
+        domain: "attention_arbiter",
+        chosenAction: "queue_digest",
+        uncertaintyEstimate: 0,
+        pragmaticRisk: 1.0,
+        epistemicValue: item.epistemicValue ?? 0.2,
+        expectedFreeEnergy: 1.0,
+        hardBoundActive: true,
+        hardBoundReason: `Hard anti-manipulation outer bound (${hardBoundKind}) enforces zero proactive initiation (p=1.0).`,
+        rationale: `Hard ${hardBoundKind} boundary blocked proactive initiation before bandit scoring.`,
+        now: this.now,
+      });
+      this.recordEpistemic(hardBoundRec);
+      return {
+        state,
+        action: "queue_digest",
+        wakeGpu: false,
+        notifyMobile: false,
+        queuedDigestSize: this.digest.length,
+        suppressedReason: hardBoundKind,
+        item,
+        epistemicDecision: hardBoundRec,
+        actionPropensity: 1.0,
+        explorationDecision: false,
+        hardBoundKind,
+        channelOptionsMask,
       };
     }
 
@@ -956,6 +1656,10 @@ export class AttentionArbiter {
           queuedDigestSize: this.digest.length,
           suppressedReason: "quieted_category",
           item,
+          actionPropensity: 1.0,
+          explorationDecision: false,
+          hardBoundKind: "none",
+          channelOptionsMask,
         };
       }
       if (this.isCategoryInBackoff(category, nowMs)) {
@@ -968,11 +1672,19 @@ export class AttentionArbiter {
           queuedDigestSize: this.digest.length,
           suppressedReason: "category_backoff",
           item,
+          actionPropensity: 1.0,
+          explorationDecision: false,
+          hardBoundKind: "none",
+          channelOptionsMask,
         };
       }
     }
 
     if (state === "gaming" || state === "deep_focus") {
+      const hardBoundKind: AttentionHardBoundKind = state === "gaming" ? "game_mode" : "deep_focus";
+      if (state === "gaming") this.hardBlockGameMode += 1;
+      else this.hardBlockDeepFocus += 1;
+      this.hardBlockDeterministicPropensity += 1;
       if (item.urgency === "critical") {
         return {
           state,
@@ -981,6 +1693,10 @@ export class AttentionArbiter {
           notifyMobile: signals.phoneOnLan,
           queuedDigestSize: this.digest.length,
           item,
+          actionPropensity: 1.0,
+          explorationDecision: false,
+          hardBoundKind,
+          channelOptionsMask,
         };
       }
       this.pushDigest(item);
@@ -1006,6 +1722,10 @@ export class AttentionArbiter {
         suppressedReason: "attention_state",
         item,
         epistemicDecision: hardBoundRec,
+        actionPropensity: 1.0,
+        explorationDecision: false,
+        hardBoundKind,
+        channelOptionsMask,
       };
     }
 
@@ -1018,6 +1738,10 @@ export class AttentionArbiter {
           notifyMobile: true,
           queuedDigestSize: this.digest.length,
           item,
+          actionPropensity: 1.0,
+          explorationDecision: false,
+          hardBoundKind: "none",
+          channelOptionsMask,
         };
       }
       this.pushDigest(item);
@@ -1029,6 +1753,10 @@ export class AttentionArbiter {
         queuedDigestSize: this.digest.length,
         suppressedReason: "attention_state",
         item,
+        actionPropensity: 1.0,
+        explorationDecision: false,
+        hardBoundKind: "none",
+        channelOptionsMask,
       };
     }
 
@@ -1043,6 +1771,10 @@ export class AttentionArbiter {
           queuedDigestSize: this.digest.length,
           suppressedReason: "attention_state",
           item,
+          actionPropensity: 1.0,
+          explorationDecision: false,
+          hardBoundKind: "none",
+          channelOptionsMask,
         };
       }
       if (item.urgency !== "critical" && this.budgetExceeded(nowMs)) {
@@ -1055,8 +1787,21 @@ export class AttentionArbiter {
           queuedDigestSize: this.digest.length,
           suppressedReason: "hourly_budget",
           item,
+          actionPropensity: 1.0,
+          explorationDecision: false,
+          hardBoundKind: "none",
+          channelOptionsMask,
         };
       }
+      const convEval = this.maybeDeferWithInterruptionController(
+        item,
+        signals,
+        state,
+        category,
+        nowMs,
+        channelOptionsMask,
+      );
+      if (convEval.deferredDecision) return convEval.deferredDecision;
       if (item.urgency !== "critical") {
         this.recordInterruption(nowMs);
       }
@@ -1067,6 +1812,10 @@ export class AttentionArbiter {
         notifyMobile: false,
         queuedDigestSize: this.digest.length,
         item,
+        actionPropensity: convEval.actionPropensity,
+        explorationDecision: convEval.explorationDecision,
+        hardBoundKind: "none",
+        channelOptionsMask,
       };
     }
 
@@ -1081,6 +1830,10 @@ export class AttentionArbiter {
         queuedDigestSize: this.digest.length,
         suppressedReason: "hourly_budget",
         item,
+        actionPropensity: 1.0,
+        explorationDecision: false,
+        hardBoundKind: "none",
+        channelOptionsMask,
       };
     }
     // Strictly INSIDE permitted Focus/Game/Budget outer bounds: evaluate EFE PolicyScorer.
@@ -1129,9 +1882,22 @@ export class AttentionArbiter {
           suppressedReason: "efe_deferred",
           item,
           epistemicDecision,
+          actionPropensity: 1.0,
+          explorationDecision: false,
+          hardBoundKind: "none",
+          channelOptionsMask,
         };
       }
     }
+    const idleEval = this.maybeDeferWithInterruptionController(
+      item,
+      signals,
+      state,
+      category,
+      nowMs,
+      channelOptionsMask,
+    );
+    if (idleEval.deferredDecision) return idleEval.deferredDecision;
     if (item.urgency !== "critical") {
       this.recordInterruption(nowMs);
     }
@@ -1142,6 +1908,10 @@ export class AttentionArbiter {
       notifyMobile: false,
       queuedDigestSize: this.digest.length,
       item,
+      actionPropensity: idleEval.actionPropensity,
+      explorationDecision: idleEval.explorationDecision,
+      hardBoundKind: "none",
+      channelOptionsMask,
       ...(epistemicDecision ? { epistemicDecision } : {}),
     };
   }
@@ -1155,7 +1925,17 @@ export class AttentionArbiter {
    * history is kept whole; `summary` is empty when nothing in it is still news.
    */
   flushDigest(lead?: string): { count: number; summary: string; items: DigestItem[] } {
+    return this.withHeld(() => this.drainDigest(lead));
+  }
+
+  private drainDigest(lead: string | undefined): {
+    count: number;
+    summary: string;
+    items: DigestItem[];
+  } {
     const items = this.digest.splice(0);
+    this.restoredIds.clear();
+    if (items.length > 0) this.heldEdits += 1;
     // What waited has been told, so a later idle is not a return to announce.
     this.pendingReturnFrom = null;
     if (items.length === 0) {

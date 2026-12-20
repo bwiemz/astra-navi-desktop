@@ -490,6 +490,7 @@ describe("H2.1a Red-Team: SA-4 MINJA Taint-Promotion Isolation", () => {
       getCompiledSkills: () => store,
       getSkillEvolutionController: () => controller,
       getSkillDistiller: () => distiller,
+      getAgentQueue: () => null,
     });
     const observeRpc = taintedHandlers.buildRpcHandlers()["skill.evolution.observe"];
     if (!observeRpc) throw new Error("Expected skill.evolution.observe RPC");
@@ -746,6 +747,7 @@ describe("H2.1a Live Pipeline: 5+ Step Distillation -> WASI 0.3 -> Detect/Notice
       getCompiledSkills: () => store,
       getSkillEvolutionController: () => controller,
       getSkillDistiller: () => distiller,
+      getAgentQueue: () => null,
     });
     const rpcs = handlers.buildRpcHandlers();
     const statusRpc = rpcs["skill.evolution.status"];

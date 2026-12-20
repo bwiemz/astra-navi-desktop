@@ -131,3 +131,36 @@ export function blendExpressiveGesture(
     postureEnergy: Math.max(0.5, Math.min(1.6, cue.postureEnergy)),
   };
 }
+
+/** Pause duration (ms) on a SmartTurn v3 hesitation hold before emitting a subtle listening nod. */
+export const HOLD_HESITATION_NOD_TRIGGER_MS = 600;
+/** Subtle non-interrupting backchannel nod scale factor (gentle listening acknowledgment). */
+export const HOLD_HESITATION_NOD_AMPLITUDE = 0.38;
+
+export interface HoldBackchannelNodCue {
+  readonly gesture: "nod";
+  readonly durationSec: number;
+  readonly amplitude: number;
+  readonly nonInterrupting: true;
+  readonly reason: "smart-turn-hold-hesitation";
+}
+
+/** Builds a subtle, strictly non-interrupting avatar listening nod cue for SmartTurn v3 hesitations (`> 600 ms`). */
+export function createHoldBackchannelNodCue(): HoldBackchannelNodCue {
+  return {
+    gesture: "nod",
+    durationSec: GESTURES.nod,
+    amplitude: HOLD_HESITATION_NOD_AMPLITUDE,
+    nonInterrupting: true,
+    reason: "smart-turn-hold-hesitation",
+  };
+}
+
+/** Evaluates subtle non-interrupting backchannel nod kinematics at progress `phase` in `[0, 1]`. */
+export function evaluateHoldBackchannelNod(phase: number): GestureMotionSample {
+  const sample = evaluateGestureMotion("nod", phase);
+  return {
+    ...sample,
+    nod: sample.nod * HOLD_HESITATION_NOD_AMPLITUDE,
+  };
+}

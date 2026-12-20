@@ -152,6 +152,21 @@ export interface NeuralAdapterEligibilityOptions {
   inferenceEndpointUrl?: string;
   /** Set true when a verified local ONNX neural session is feeding frames directly. */
   onnxLocalActive?: boolean;
+  /** Phase v5.2 / v7.4: selects opt-in BYO NVIDIA `Audio2Face-3D v3.0` or BYO `GestureLSM` BEAT2 checkpoint profile. */
+  modelProfile?:
+    | "audio2face-3d-regression-v2.3.1"
+    | "audio2face-3d-v3.0-byo"
+    | "gesturelsm-byo-beat2";
+  /** Phase v5.2: explicit user acknowledgment of NVIDIA Open Model License for BYO weights. */
+  byoNvidiaLicenseAccepted?: boolean;
+  /** Phase v7.4: set true when using an opt-in BYO local co-speech gesture checkpoint (e.g. GestureLSM / BEAT2). */
+  byoGestureCheckpoint?: boolean;
+  /** Phase v7.4: explicit user acknowledgment of BYO gesture checkpoint & BEAT2 license audit. */
+  byoGestureBeat2LicenseAccepted?: boolean;
+  /** Phase v5.2 `ResourceGovernor` projected total VRAM in MiB (`> 14,848 MiB` on `<= 16 GB` GPU trips auto-downgrade). */
+  projectedTotalVramMiB?: number;
+  /** Phase v5.2 `ResourceGovernor` incremental GPU power draw in watts (`> 40 W` trips auto-downgrade). */
+  incrementalGpuPowerWatts?: number;
 }
 
 export interface NeuralAdapterEligibility {
@@ -201,6 +216,161 @@ export const AUDIO2FACE_3D_PROFILE = Object.freeze({
   defaultEnabled: false,
   optInOnly: true,
 });
+
+/** Phase v5.2 `ResourceGovernor` kill-criterion ceilings for GPU Talker / BYO Audio2Face-3D v3.0. */
+export const NEURAL_AVATAR_16GB_VRAM_CEILING_MIB = 14_848 as const; // 14.5 GiB
+export const NEURAL_AVATAR_MAX_POWER_DELTA_WATTS = 40 as const;
+
+/**
+ * Strictly opt-in BYO `Audio2Face-3D v3.0` profile (`NVIDIA-Open-Model-License`, never bundled
+ * default!). Guarded by `ResourceGovernor` `<= 14.5 GB` (`14,848 MiB`) VRAM projection and
+ * `<= 40 W` incremental GPU power ceiling.
+ */
+export const AUDIO2FACE_3D_V3_BYO_PROFILE = Object.freeze({
+  id: "audio2face-3d-v3.0-byo" as const,
+  name: "NVIDIA Audio2Face-3D v3.0 (Opt-In BYO)",
+  license: "NVIDIA-Open-Model-License" as const,
+  optInByo: true as const,
+  bundledDefaultEligible: false as const,
+  defaultEnabled: false as const,
+  optInOnly: true as const,
+  minVramGb: 16,
+  minFreeVramGb: 2.0,
+  estimatedVramMiB: 1_536,
+  estimatedPowerDeltaWatts: 14,
+  maxProjectedVramMiBOn16Gb: NEURAL_AVATAR_16GB_VRAM_CEILING_MIB,
+  maxIncrementalGpuPowerWatts: NEURAL_AVATAR_MAX_POWER_DELTA_WATTS,
+});
+
+/**
+ * Phase v7.4 strictly opt-in BYO `GestureLSM` (BEAT2) local co-speech gesture worker profile.
+ * Never bundled as default; requires `userOptIn: true`, explicit `byoGestureBeat2LicenseAccepted: true`,
+ * `>= 16 GB` GPU, `<= 40 W` power cap, loopback-only sidecar worker, and 1-frame Game-Mode fallback.
+ */
+export const GESTURELSM_BYO_BEAT2_PROFILE = Object.freeze({
+  id: "gesturelsm-byo-beat2" as const,
+  name: "GestureLSM Co-Speech Gesture Worker (Opt-In BYO / BEAT2)",
+  license: "BYO-User-Checkpoint-BEAT2-Audit" as const,
+  optInByo: true as const,
+  bundledDefaultEligible: false as const,
+  defaultEnabled: false as const,
+  optInOnly: true as const,
+  minVramGb: 16,
+  minFreeVramGb: 2.0,
+  estimatedVramMiB: 1_280,
+  estimatedPowerDeltaWatts: 18,
+  maxProjectedVramMiBOn16Gb: NEURAL_AVATAR_16GB_VRAM_CEILING_MIB,
+  maxIncrementalGpuPowerWatts: NEURAL_AVATAR_MAX_POWER_DELTA_WATTS,
+});
+
+// --- Phase v5.2 AV-Sync Drift Measurement & Compensation (`|Δ_AV| <= 30 ms`) ---
+
+export const AV_SYNC_MAX_SKEW_MS = 30 as const;
+
+export interface AvSyncFrameMeasurement {
+  readonly audioClockMs: number;
+  readonly rawFrameTimestampMs: number;
+  readonly compensatedTimestampMs: number;
+  readonly rawSkewMs: number;
+  readonly residualSkewMs: number;
+  readonly within30MsBudget: boolean;
+}
+
+export interface AvSyncTelemetry {
+  readonly framesMeasured: number;
+  readonly withinBudgetCount: number;
+  readonly passRate: number;
+  readonly maxAbsResidualSkewMs: number;
+  readonly lastResidualSkewMs: number;
+  readonly lastRawSkewMs: number;
+  readonly driftCompensationOffsetMs: number;
+  readonly within30MsBudget: boolean;
+}
+
+/**
+ * Clock-locked Audio-Visual drift compensator for VRM 1.0 / MMD co-speech motion
+ * (`Audio2Face-3D` visemes + `GestureLSM` upper-body frames), maintaining `|Δ_AV| <= 30 ms`.
+ */
+export class AvSyncClockTracker {
+  private readonly maxSkewMs: number;
+  private readonly smoothingAlpha: number;
+  private readonly maxSlewMsPerFrame: number;
+  private estimatedOffsetMs = 0;
+  private framesMeasured = 0;
+  private withinBudgetCount = 0;
+  private maxAbsResidualSkewMs = 0;
+  private lastResidualSkewMs = 0;
+  private lastRawSkewMs = 0;
+
+  constructor(options: { maxSkewMs?: number; smoothingAlpha?: number; maxSlewMsPerFrame?: number } = {}) {
+    this.maxSkewMs = Math.max(5, Math.min(100, options.maxSkewMs ?? AV_SYNC_MAX_SKEW_MS));
+    this.smoothingAlpha = clamp(options.smoothingAlpha ?? 0.35, 0.05, 0.95);
+    this.maxSlewMsPerFrame = Math.max(1, Math.min(25, options.maxSlewMsPerFrame ?? 8));
+  }
+
+  /**
+   * Causally measures audio-vs-visual frame skew using the PRIOR clock-offset estimate FIRST,
+   * then updates the offset estimate for SUBSEQUENT frames via bounded slew-limited EMA so
+   * single-frame catastrophic desync spikes (e.g. ±500 ms) are NEVER retroactively erased!
+   */
+  recordFrame(audioClockMs: number, visualFrameTimestampMs: number): AvSyncFrameMeasurement {
+    const safeAudio = Number.isFinite(audioClockMs) ? audioClockMs : 0;
+    const safeVisual = Number.isFinite(visualFrameTimestampMs) ? visualFrameTimestampMs : safeAudio;
+    const rawSkewMs = safeVisual - safeAudio;
+
+    // 1. Causal compensation: apply ONLY the prior offset estimate to this frame.
+    const priorOffsetMs = this.estimatedOffsetMs;
+    const compensatedTimestampMs = safeVisual - priorOffsetMs;
+    const residualSkewMs = Number((compensatedTimestampMs - safeAudio).toFixed(3));
+    const absResidual = Math.abs(residualSkewMs);
+    const within30MsBudget = absResidual <= this.maxSkewMs;
+
+    // 2. Bounded causal EMA + slew-rate update for SUBSEQUENT frames only.
+    const rawUpdate = (rawSkewMs - priorOffsetMs) * this.smoothingAlpha;
+    const slewedUpdate = clamp(rawUpdate, -this.maxSlewMsPerFrame, this.maxSlewMsPerFrame);
+    this.estimatedOffsetMs = priorOffsetMs + slewedUpdate;
+
+    this.framesMeasured += 1;
+    if (within30MsBudget) this.withinBudgetCount += 1;
+    if (absResidual > this.maxAbsResidualSkewMs) this.maxAbsResidualSkewMs = absResidual;
+    this.lastResidualSkewMs = residualSkewMs;
+    this.lastRawSkewMs = Number(rawSkewMs.toFixed(3));
+
+    return {
+      audioClockMs: safeAudio,
+      rawFrameTimestampMs: safeVisual,
+      compensatedTimestampMs: Number(compensatedTimestampMs.toFixed(3)),
+      rawSkewMs: this.lastRawSkewMs,
+      residualSkewMs,
+      within30MsBudget,
+    };
+  }
+
+  getTelemetry(): AvSyncTelemetry {
+    return {
+      framesMeasured: this.framesMeasured,
+      withinBudgetCount: this.withinBudgetCount,
+      passRate:
+        this.framesMeasured > 0
+          ? Number((this.withinBudgetCount / this.framesMeasured).toFixed(4))
+          : 1,
+      maxAbsResidualSkewMs: Number(this.maxAbsResidualSkewMs.toFixed(3)),
+      lastResidualSkewMs: this.lastResidualSkewMs,
+      lastRawSkewMs: this.lastRawSkewMs,
+      driftCompensationOffsetMs: Number(this.estimatedOffsetMs.toFixed(3)),
+      within30MsBudget: this.maxAbsResidualSkewMs <= this.maxSkewMs,
+    };
+  }
+
+  reset(): void {
+    this.estimatedOffsetMs = 0;
+    this.framesMeasured = 0;
+    this.withinBudgetCount = 0;
+    this.maxAbsResidualSkewMs = 0;
+    this.lastResidualSkewMs = 0;
+    this.lastRawSkewMs = 0;
+  }
+}
 
 export const CO_SPEECH_GESTURE_PROFILES = Object.freeze({
   diffsheg: Object.freeze({
@@ -290,6 +460,63 @@ export function evaluateNeuralAvatarAdapterEligibility(
       reason: "Reduced-motion preference active; keeping calm heuristic motion.",
     };
   }
+  if (
+    options.modelProfile === "audio2face-3d-v3.0-byo" &&
+    options.byoNvidiaLicenseAccepted !== true
+  ) {
+    return {
+      eligible: false,
+      mode: "heuristic-zero-vram",
+      reason:
+        "Audio2Face-3D v3.0 (NVIDIA Open Model License) is strictly opt-in BYO and requires explicit byoNvidiaLicenseAccepted=true; using 0-VRAM heuristics.",
+    };
+  }
+  if (
+    (options.modelProfile === "gesturelsm-byo-beat2" || options.byoGestureCheckpoint === true) &&
+    options.byoGestureBeat2LicenseAccepted !== true
+  ) {
+    return {
+      eligible: false,
+      mode: "heuristic-zero-vram",
+      reason:
+        "BYO GestureLSM/BEAT2 co-speech checkpoint is strictly opt-in and requires explicit byoGestureBeat2LicenseAccepted=true; using 0-VRAM heuristics.",
+    };
+  }
+  // Phase v5.2 ResourceGovernor kill-criterion: fail closed on non-finite/negative or > 40 W power telemetry.
+  if (options.incrementalGpuPowerWatts !== undefined) {
+    if (
+      typeof options.incrementalGpuPowerWatts !== "number" ||
+      !Number.isFinite(options.incrementalGpuPowerWatts) ||
+      options.incrementalGpuPowerWatts < 0
+    ) {
+      return {
+        eligible: false,
+        mode: "heuristic-zero-vram",
+        reason: `ResourceGovernor v5.2 fail-closed: invalid incrementalGpuPowerWatts (${String(options.incrementalGpuPowerWatts)}); using 0-VRAM heuristics.`,
+      };
+    }
+    if (options.incrementalGpuPowerWatts > NEURAL_AVATAR_MAX_POWER_DELTA_WATTS) {
+      return {
+        eligible: false,
+        mode: "heuristic-zero-vram",
+        reason: `ResourceGovernor v5.2 kill-criterion tripped: incremental GPU power (${options.incrementalGpuPowerWatts.toFixed(1)} W) exceeds ${NEURAL_AVATAR_MAX_POWER_DELTA_WATTS} W ceiling; using 0-VRAM heuristics.`,
+      };
+    }
+  }
+  // Phase v5.2 ResourceGovernor fail-closed on non-finite/negative projectedTotalVramMiB regardless of tier.
+  if (options.projectedTotalVramMiB !== undefined) {
+    if (
+      typeof options.projectedTotalVramMiB !== "number" ||
+      !Number.isFinite(options.projectedTotalVramMiB) ||
+      options.projectedTotalVramMiB < 0
+    ) {
+      return {
+        eligible: false,
+        mode: "heuristic-zero-vram",
+        reason: `ResourceGovernor v5.2 fail-closed: invalid projectedTotalVramMiB (${String(options.projectedTotalVramMiB)}); using 0-VRAM heuristics.`,
+      };
+    }
+  }
   if (options.lanPinnedVerified === true) {
     return {
       eligible: true,
@@ -297,10 +524,47 @@ export function evaluateNeuralAvatarAdapterEligibility(
       reason: `Approved ${requirements.label} over verified pinned-mTLS LAN.`,
     };
   }
+  if (
+    options.totalVramGb !== undefined &&
+    (typeof options.totalVramGb !== "number" ||
+      !Number.isFinite(options.totalVramGb) ||
+      options.totalVramGb < 0)
+  ) {
+    return {
+      eligible: false,
+      mode: "heuristic-zero-vram",
+      reason: `Invalid totalVramGb (${String(options.totalVramGb)}); using 0-VRAM heuristics.`,
+    };
+  }
+  if (
+    options.freeVramGb !== undefined &&
+    options.freeVramGb !== null &&
+    (typeof options.freeVramGb !== "number" ||
+      !Number.isFinite(options.freeVramGb) ||
+      options.freeVramGb < 0)
+  ) {
+    return {
+      eligible: false,
+      mode: "heuristic-zero-vram",
+      reason: `Invalid freeVramGb (${String(options.freeVramGb)}); using 0-VRAM heuristics.`,
+    };
+  }
   const totalVramGb =
     typeof options.totalVramGb === "number" && Number.isFinite(options.totalVramGb)
       ? options.totalVramGb
       : 0;
+  // Phase v5.2 ResourceGovernor kill-criterion: on <= 16 GB consumer GPUs, VRAM projection > 14.5 GB (14,848 MiB) auto-downgrades!
+  if (
+    totalVramGb <= 16 &&
+    options.projectedTotalVramMiB !== undefined &&
+    options.projectedTotalVramMiB > NEURAL_AVATAR_16GB_VRAM_CEILING_MIB
+  ) {
+    return {
+      eligible: false,
+      mode: "heuristic-zero-vram",
+      reason: `ResourceGovernor v5.2 kill-criterion tripped: projected 16 GB GPU VRAM (${Math.round(options.projectedTotalVramMiB)} MiB) exceeds 14.5 GB (${NEURAL_AVATAR_16GB_VRAM_CEILING_MIB} MiB) ceiling; keeping ${requirements.label} disabled (0-VRAM heuristics).`,
+    };
+  }
   if (totalVramGb < requirements.minVramGb) {
     return {
       eligible: false,
@@ -598,6 +862,62 @@ export function synthesizeDspArkit52Frame(input: DspArkit52Input): Audio2Face3DF
 }
 
 export const LOOPBACK_NEURAL_FETCH_TIMEOUT_MS = 1_500;
+export const MAX_LOOPBACK_NEURAL_RESPONSE_BYTES = 64 * 1024;
+
+/**
+ * Reads a loopback JSON response with a strict hard byte cap (`<= maxBytes`) so a rogue or
+ * misbehaving local sidecar can NEVER exhaust renderer RAM with a chunk-bomb payload.
+ */
+async function readBoundedJsonResponse<T>(
+  response: Response,
+  maxBytes = MAX_LOOPBACK_NEURAL_RESPONSE_BYTES,
+): Promise<T> {
+  const declaredLen = response.headers?.get?.("content-length");
+  if (declaredLen !== null && declaredLen !== undefined) {
+    const parsedLen = Number(declaredLen);
+    if (Number.isFinite(parsedLen) && parsedLen > maxBytes) {
+      try {
+        await response.body?.cancel?.();
+      } catch {
+        // best-effort cancel
+      }
+      throw new Error(`Loopback neural response exceeds ${maxBytes} byte cap.`);
+    }
+  }
+  const body = response.body;
+  if (body && typeof body.getReader === "function") {
+    const reader = body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let totalBytes = 0;
+    let text = "";
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          totalBytes += value.byteLength;
+          if (totalBytes > maxBytes) {
+            await reader.cancel().catch(() => undefined);
+            throw new Error(`Loopback neural response stream exceeded ${maxBytes} byte cap.`);
+          }
+          text += decoder.decode(value, { stream: true });
+        }
+      }
+      text += decoder.decode();
+    } finally {
+      reader.releaseLock();
+    }
+    return JSON.parse(text) as T;
+  }
+  if (typeof response.text === "function") {
+    const text = await response.text();
+    if (new TextEncoder().encode(text).byteLength > maxBytes) {
+      throw new Error(`Loopback neural response text exceeded ${maxBytes} byte cap.`);
+    }
+    return JSON.parse(text) as T;
+  }
+  return (await response.json()) as T;
+}
 
 function parseNeuralWorkerMetadata(raw: unknown): {
   provider?: string;
@@ -680,7 +1000,7 @@ export function createLoopbackAudio2FaceProvider(
       if (!response.ok) {
         throw new Error(`Audio2Face loopback bridge returned HTTP ${response.status}`);
       }
-      const payload = (await response.json()) as Partial<Audio2Face3DFrame>;
+      const payload = await readBoundedJsonResponse<Partial<Audio2Face3DFrame>>(response);
       const t1 = typeof performance !== "undefined" ? performance.now() : Date.now();
       const meta = parseNeuralWorkerMetadata(payload);
       return {
@@ -727,6 +1047,7 @@ export class Audio2Face3DAdapter {
   private lastTensorShape: number[] | null = null;
   private consecutiveFailures = 0;
   private framesProcessed = 0;
+  private readonly avSync = new AvSyncClockTracker();
 
   constructor(
     options: {
@@ -1041,10 +1362,23 @@ export class Audio2Face3DAdapter {
     };
   }
 
+  /** Synchronizes the latest Audio2Face-3D/heuristic frame against the audio playback clock (`|Δ_AV| <= 30 ms`). */
+  syncAudioClock(audioClockMs: number, frameTimestampMs?: number): AvSyncFrameMeasurement {
+    const visualTs =
+      frameTimestampMs ?? (this.latestFrame ? this.latestFrameAtMs : audioClockMs);
+    return this.avSync.recordFrame(audioClockMs, visualTs);
+  }
+
+  /** Returns live AV-sync drift compensation telemetry for facial animation frames. */
+  getAvSyncTelemetry(): AvSyncTelemetry {
+    return this.avSync.getTelemetry();
+  }
+
   reset(): void {
     this.latestFrame = null;
     this.latestFrameSource = "heuristic-zero-vram";
     this.latestHeuristicViseme = null;
+    this.avSync.reset();
     this.clearModelMetadata();
   }
 }
@@ -1093,6 +1427,8 @@ export interface RetargetedUpperBodyPose {
   modelBackend?: NeuralModelBackend | null;
   inferenceMs?: number | null;
   boneRotations: Partial<Record<UpperBodyGestureBone, QuatTuple>>;
+  /** Smoothed upper-body Euler deltas (degrees) before quaternion conversion for downstream FK clearance clamping. */
+  smoothedEulerDegrees?: Partial<Record<UpperBodyGestureBone, EulerDeltaDeg>>;
   clampedForSeatedPerch: boolean;
 }
 
@@ -1200,6 +1536,26 @@ export type CoSpeechGestureInferenceProvider = (
  * Enforces `redirect: "error"` and a bounded abort timeout to prevent loopback redirect bypasses
  * or renderer stalls.
  */
+/** Strictly sanitizes untrusted sidecar/caller upper-body pose deltas (prototype-pollution & NaN safe). */
+function sanitizeUpperBodyBones(
+  raw: unknown,
+): Partial<Record<UpperBodyGestureBone, EulerDeltaDeg>> {
+  const clean: Partial<Record<UpperBodyGestureBone, EulerDeltaDeg>> = {};
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return clean;
+  const obj = raw as Record<string, unknown>;
+  for (const bone of UPPER_BODY_GESTURE_BONES) {
+    if (!Object.prototype.hasOwnProperty.call(obj, bone)) continue;
+    const entry = obj[bone];
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const rec = entry as Record<string, unknown>;
+    const pitchDeg = typeof rec["pitchDeg"] === "number" && Number.isFinite(rec["pitchDeg"]) ? rec["pitchDeg"] : 0;
+    const yawDeg = typeof rec["yawDeg"] === "number" && Number.isFinite(rec["yawDeg"]) ? rec["yawDeg"] : 0;
+    const rollDeg = typeof rec["rollDeg"] === "number" && Number.isFinite(rec["rollDeg"]) ? rec["rollDeg"] : 0;
+    clean[bone] = { pitchDeg, yawDeg, rollDeg };
+  }
+  return clean;
+}
+
 export function createLoopbackCoSpeechGestureProvider(
   endpointUrl: string,
   engine: NeuralGestureEngineId = "gesturelsm",
@@ -1224,12 +1580,12 @@ export function createLoopbackCoSpeechGestureProvider(
       if (!response.ok) {
         throw new Error(`Co-speech gesture loopback bridge returned HTTP ${response.status}`);
       }
-      const payload = (await response.json()) as Partial<NeuralUpperBodyPoseDeltaFrame>;
+      const payload = await readBoundedJsonResponse<Partial<NeuralUpperBodyPoseDeltaFrame>>(response);
       const meta = parseNeuralWorkerMetadata(payload);
       return {
         timestampMs: typeof payload.timestampMs === "number" ? payload.timestampMs : Date.now(),
         engine: payload.engine === "diffsheg" || payload.engine === "gesturelsm" ? payload.engine : engine,
-        bones: payload.bones && typeof payload.bones === "object" ? payload.bones : {},
+        bones: sanitizeUpperBodyBones(payload.bones),
         ...(typeof payload.energy === "number" ? { energy: payload.energy } : {}),
         ...(meta.provider ? { provider: meta.provider } : {}),
         ...(meta.modelBackend ? { modelBackend: meta.modelBackend } : {}),
@@ -1259,9 +1615,12 @@ export function retargetSmplxUpperBodyToVrm(
   for (const bone of UPPER_BODY_GESTURE_BONES) {
     const raw = bones[bone];
     if (!raw) continue;
-    let pitch = clamp(raw.pitchDeg * scale, -45, 45);
-    let yaw = clamp(raw.yawDeg * scale, -45, 45);
-    let roll = clamp(raw.rollDeg * scale, -45, 45);
+    const rawPitch = Number.isFinite(raw.pitchDeg) ? raw.pitchDeg : 0;
+    const rawYaw = Number.isFinite(raw.yawDeg) ? raw.yawDeg : 0;
+    const rawRoll = Number.isFinite(raw.rollDeg) ? raw.rollDeg : 0;
+    let pitch = clamp(rawPitch * scale, -45, 45);
+    let yaw = clamp(rawYaw * scale, -45, 45);
+    let roll = clamp(rawRoll * scale, -45, 45);
 
     if (bone === "spine" || bone === "chest" || bone === "upperChest") {
       pitch = clamp(pitch, -14, 14);
@@ -1324,6 +1683,7 @@ export class StreamingCoSpeechGestureAdapter {
   private consecutiveFailures = 0;
   private framesProcessed = 0;
   private elapsedSec = 0;
+  private readonly avSync = new AvSyncClockTracker();
 
   constructor(
     options: {
@@ -1414,6 +1774,7 @@ export class StreamingCoSpeechGestureAdapter {
     const elig = this.getEligibility();
     if (!elig.eligible) {
       this.targetBones = {};
+      this.smoothedBones = {};
       this.hasNeuralFrame = false;
       this.latestFrameSource = "heuristic-zero-vram";
       this.clearModelMetadata();
@@ -1462,7 +1823,7 @@ export class StreamingCoSpeechGestureAdapter {
       return false;
     }
     this.engine = frame.engine;
-    this.targetBones = { ...frame.bones };
+    this.targetBones = sanitizeUpperBodyBones(frame.bones);
     this.hasNeuralFrame = true;
     this.latestFrameSource = source ?? this.configuredProviderSource;
     this.latestFrameAtMs = frame.timestampMs || Date.now();
@@ -1540,11 +1901,24 @@ export class StreamingCoSpeechGestureAdapter {
     }
   }
 
+  /** Synchronizes the latest co-speech gesture frame against the audio playback clock (`|Δ_AV| <= 30 ms`). */
+  syncAudioClock(audioClockMs: number, frameTimestampMs?: number): AvSyncFrameMeasurement {
+    const visualTs =
+      frameTimestampMs ?? (this.hasNeuralFrame ? this.latestFrameAtMs : audioClockMs);
+    return this.avSync.recordFrame(audioClockMs, visualTs);
+  }
+
+  /** Returns live AV-sync drift compensation telemetry for co-speech upper-body gestures. */
+  getAvSyncTelemetry(): AvSyncTelemetry {
+    return this.avSync.getTelemetry();
+  }
+
   /** Clears neural gesture stream cleanly back to 0-VRAM heuristic rest. */
   clearStream(): void {
     this.targetBones = {};
     this.hasNeuralFrame = false;
     this.latestFrameSource = "heuristic-zero-vram";
+    this.avSync.reset();
     this.clearModelMetadata();
   }
 
@@ -1624,13 +1998,36 @@ export class StreamingCoSpeechGestureAdapter {
       const retargeted = retargetSmplxUpperBodyToVrm(this.smoothedBones, {
         seatedBlend: options.seatedBlend,
       });
+      const smoothedEulerDegrees: Partial<Record<UpperBodyGestureBone, EulerDeltaDeg>> = {};
+      for (const bone of UPPER_BODY_GESTURE_BONES) {
+        const entry = this.smoothedBones[bone];
+        if (entry) {
+          smoothedEulerDegrees[bone] = { ...entry };
+        }
+      }
       return {
         source: this.engine,
         inferenceSource: this.latestFrameSource,
         modelBackend: this.lastModelBackend,
         inferenceMs: this.lastInferenceMs,
         boneRotations: retargeted.boneRotations,
+        smoothedEulerDegrees,
         clampedForSeatedPerch: retargeted.clampedForSeatedPerch,
+      };
+    }
+
+    // 1-frame Game-Mode / Hands-Off instant fallback: drop immediately to 0-VRAM idle posture
+    if (this.eligibilityOptions.gameModeActive === true || this.eligibilityOptions.handsOff === true) {
+      this.targetBones = {};
+      this.smoothedBones = {};
+      this.hasNeuralFrame = false;
+      this.latestFrameSource = "heuristic-zero-vram";
+      return {
+        source: "heuristic-zero-vram",
+        inferenceSource: "heuristic-zero-vram",
+        boneRotations: {},
+        smoothedEulerDegrees: {},
+        clampedForSeatedPerch: false,
       };
     }
 

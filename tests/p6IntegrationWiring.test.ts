@@ -235,12 +235,12 @@ describe("Phase 6 Stage 2 Integration Wiring", () => {
     expect(verifyWorkflowActionLog(result.actionLog, result.hmacKey).valid).toBe(true);
   });
 
-  it("keeps ThermalVramArbiter strictly lazy with zero boot timers and PROFILE_STATE_FILES <= 36", () => {
+  it("keeps ThermalVramArbiter strictly lazy with zero boot timers and PROFILE_STATE_FILES <= 37", () => {
     const arbiter = new ThermalVramArbiter();
     cleanups.push(() => arbiter.dispose());
     expect(arbiter.isRunning()).toBe(false);
     expect(arbiter.getState()).toBe("nominal");
-    expect(PROFILE_STATE_FILES.length).toBeLessThanOrEqual(36);
+    expect(PROFILE_STATE_FILES.length).toBeLessThanOrEqual(37);
   });
 });
 

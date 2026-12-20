@@ -4,7 +4,18 @@ import type { PeripheralCueSignal } from "../core/innerThoughts.ts";
 import type { VerifiedToolReceipt } from "../core/runtimeTruth.ts";
 import type { AvatarEventKind } from "./avatarMotion.ts";
 import type { SnapshotCapturedEvent } from "./snapshotUndoEvents.ts";
-import type { PermissionRiskLevel } from "../core/riskRules.ts";
+import type { McpElicitationBridge } from "./v6MountedIpc.ts";
+import type { ApprovalPreviewBridge } from "./v61IfcWebMcpIpc.ts";
+import type {
+  RealtimeReflexActionResult,
+  ReflexHudOverlayPayload,
+} from "./v75RealtimeReflexIpc.ts";
+import type {
+  ActionPreview,
+  ApprovalBudgetSnapshot,
+  PermissionRiskLevel,
+} from "../core/riskRules.ts";
+import type { TaintLineageSnapshot } from "../core/shadowIfc.ts";
 import type { DroppedAttachment } from "../core/dropRouter.ts";
 import type {
   CallHushingState,
@@ -33,6 +44,13 @@ import type {
   PerchStatus,
   PerchTelemetry,
 } from "./windowPerching.ts";
+import type { StageCropState, StageDrawnSide } from "./stageCrop.ts";
+import type {
+  StageAnchor,
+  StageReachGeometry,
+  StageUiOpenState,
+  StageWorkPresence,
+} from "./workPresence.ts";
 import type {
   TacticalCalloutView,
   TacticalGameId,
@@ -210,6 +228,22 @@ export type Mood = (typeof MOODS)[number];
 
 export type PermissionDecision = "allow" | "allow-session" | "deny";
 
+/** What a voice-side "hold for his words" request answers (phase 8B-1). */
+export type HoldForWordsResult = "held" | "interrupted" | "none";
+/** What the listener is doing while a hold is open. */
+export type HoldListenerState = "busy" | "idle" | "called";
+/** How the voice side releases a hold. */
+export type VoiceHoldRelease = "words" | "no-words" | "not-for-her" | "answered-here";
+/** Every way a hold can end. */
+export type HoldEnd =
+  | VoiceHoldRelease
+  | "limit"
+  | "cap"
+  | "link-closed"
+  | "edit"
+  | "aborted"
+  | "turn-ended";
+
 export interface PermissionRequest {
   id: string;
   /** Plain question shown to the user, e.g. "Run this command?" */
@@ -228,7 +262,158 @@ export interface PermissionRequest {
   diff?: string | null;
   /** Optional raw command or script text for collapsible preview. */
   rawCommand?: string | null;
+  /** Underlying tool name for exact single-target declassification binding (`v6.1`). */
+  toolName?: string;
+  /** Enriched 4-row impact & counterfactual dry-run preview (`F6.4` + `v6.1`). */
+  actionPreview?: ActionPreview;
 }
+
+/** One error word for word, shown in a card under her reply. Desktop main strips `openPath` and `root`. */
+export interface DetailItem {
+  source: "build" | "diagnostics" | "tests";
+  /** As the project names it, shown. */
+  file?: string;
+  line?: number;
+  column?: number;
+  /** The tool's words, cleaned, at most 500 characters. */
+  text: string;
+  severity?: "error" | "warning";
+  /** Absolute; stripped by desktop main. */
+  openPath?: string;
+  /** The approved build-watch root it lies under; stripped likewise. */
+  root?: string;
+  /** Added by desktop main for the renderer. */
+  jumpId?: string;
+  /** The compiler's own code (MSVC's `C2065`), which the build parser takes out of the text. */
+  code?: string;
+  /** The failure this item belonged to has since passed; it no longer counts as a held error. */
+  resolved?: true;
+  /** The story offer this card carries, when one was made. */
+  offerId?: string;
+  /** The saved story this card calls back, when one matched. */
+  storyId?: string;
+}
+
+/** Whether a card holds an error: any item that isn't a warning (one naming no severity is one) or resolved. */
+export function cardHoldsError(items: readonly DetailItem[]): boolean {
+  return items.some((item) => item.severity !== "warning" && item.resolved !== true);
+}
+
+/** For each jump id asked about: the editor that would open it now, or null. */
+export type IdeCanOpenAnswer = Record<string, { ide: string } | null>;
+
+/** How opening a jump id ended; a refusal is in plain words, never a path or a stack. */
+export type IdeOpenAnswer = { ok: true } | { ok: false; reason: string };
+
+/** Why a mark may no longer point at what he marked ("these two", 8A). */
+export type StaleReasonView =
+  | { moved: { from: number; to: number } }
+  | { gone: true }
+  | { branch: { was: string; now: string } };
+
+/**
+ * One of his marks as the panel shows it. Never more of its text than `preview`, and none when
+ * `hidden` (its window is excluded now). Desktop main strips `openPath` and `root`, as for DetailItem.
+ */
+export interface MarkView {
+  label: "A" | "B";
+  source: string;
+  route: "ide" | "atspi" | "clipboard";
+  takenAt: number;
+  /** "Source/Shooter/MyActor.cpp:118-131" or "ShooterGame.log:4212"; null when unanchored or hidden. */
+  place: string | null;
+  /** "main @ 3f2a91c · committed" or "16:04:33 · Warning · LogShooter"; null when unknown or hidden. */
+  revision: string | null;
+  /**
+   * "appears 7 times; I took the one at 16:04:33": a log line found more than once in his logs
+   * (spec §3, R74). Absent when it was found once, for any other mark, and when hidden.
+   */
+  repeats?: string;
+  /** The first 3 lines of the redacted text, at most 400 characters; "" when hidden. */
+  preview: string;
+  moreLines: number;
+  cut: boolean;
+  stale: StaleReasonView | null;
+  hidden: boolean;
+  /** Absolute; stripped by desktop main. */
+  openPath?: string;
+  /** Stripped by desktop main. */
+  root?: string;
+  /** Added by desktop main for the renderer. */
+  jumpId?: string;
+}
+
+/** One fact worked out before the question goes to the model, and shown on the card whatever it says. */
+export interface EvidenceLine {
+  tag: "for" | "against" | "neutral";
+  text: string;
+}
+
+/** One mark a reply was asked with, as its log entry names it: never the mark's text (R66a). */
+export interface MarkedAsk {
+  label: "A" | "B";
+  place: string | null;
+}
+
+/** What the page is told when the panel's change failed: never the daemon's words (a path, say). */
+export const MARKS_NOT_CHANGED = "Her marks could not be changed.";
+
+/** Both marks, the evidence between them, and what she says about them now (said once). */
+export interface MarksView {
+  marks: MarkView[];
+  evidence: EvidenceLine[];
+  notice: string | null;
+  /** A first press is waiting for him to copy and press again. */
+  awaitingCopy: boolean;
+}
+
+/** One error the build watch saw, as a story or its draft keeps it (C1). */
+export interface StoryErrorItemView {
+  code?: string;
+  file?: string;
+  line?: number;
+  column?: number;
+  text: string;
+}
+
+/** One run of a failure chain, up to the run that passed. */
+export interface StoryStepView {
+  at: string;
+  outcome: "failed" | "passed";
+  branch: string;
+}
+
+/** The pass a story was offered for. */
+export interface StoryEvidenceView {
+  project: string;
+  target: string;
+  branch: string;
+  run: string;
+  passedAt: string;
+}
+
+/**
+ * A story offer's draft as her review card shows it: built by code from what the watch saw, with
+ * no match key, and the words for when it comes back. Only the goal and the fix are his to write.
+ */
+export interface StoryDraftView {
+  goal: string;
+  items: StoryErrorItemView[];
+  redForMs: number;
+  failedRuns: number;
+  steps: StoryStepView[];
+  evidence: StoryEvidenceView;
+  when: string;
+}
+
+/**
+ * The review card's draft, and whether the store can read now: false is "Unlock to save." with
+ * Save disabled. `ended` once the offer is no longer held.
+ */
+export type StoryDraftAnswer = { draft: StoryDraftView; readable: boolean } | { ended: true };
+
+/** How saving a story ended; a refusal's `reason` is the card's own words. */
+export type StorySaveResult = { ok: true } | { ok: false; reason: string };
 
 export type BrainEvent =
   | { type: "status"; state: "idle" }
@@ -236,6 +421,7 @@ export type BrainEvent =
   /** `initiated` is true when she is speaking first, about something that happened. */
   /** `away` is true when the message came from one of the user's other devices. */
   /** `correction` is true when she is putting right a reply of her own, not telling of an event. */
+  /** `reply` names this reply segment, so her voice and the window agree on what went unspoken. */
   | {
       type: "status";
       state: "thinking";
@@ -243,6 +429,7 @@ export type BrainEvent =
       initiated: boolean;
       away?: boolean;
       correction?: boolean;
+      reply?: string;
     }
   /** Getting her language model ready: fetching it the first time, then loading it. */
   | {
@@ -251,7 +438,19 @@ export type BrainEvent =
       label: string;
       progress: number | null;
     }
-  | { type: "reply-start" }
+  /**
+   * Her reply opens. `cardError`: the items its card holds so far include an error, so the page
+   * plays no success nod beside it (G37). Sent only when true; an error noted after this comes
+   * with the card itself. `marked` ("these two", 8A): the model call behind this reply segment,
+   * on this PC, carried his marks. Each mark's label and shown place (as the panel shows it, null
+   * when unanchored) and the evidence lines the call was given, which the page keeps in the
+   * reply's log entry. Never a mark's text. Sent only then.
+   */
+  | {
+      type: "reply-start";
+      cardError?: true;
+      marked?: { marks: MarkedAsk[]; evidence: EvidenceLine[] };
+    }
   | { type: "text"; delta: string }
   | { type: "reply-end" }
   | { type: "mood"; mood: Mood }
@@ -272,16 +471,34 @@ export type BrainEvent =
   | { type: "permission"; request: PermissionRequest }
   /**
    * `allowed` is how the question really ended, whatever was pressed in the window. `reason`
-   * "said-no": the no was his own answer, given wherever he gave it (this window, another one,
-   * the daemon), not one made for him by her reply being stopped.
+   * "spoke-over": he talked over the question, which closed it unapproved. "said-no": the no was
+   * his own answer, given wherever he gave it (this window, another one, the daemon), not one
+   * made for him by her reply being stopped.
    */
-  | { type: "permission-resolved"; id: string; allowed: boolean; reason?: "said-no" }
+  | {
+      type: "permission-resolved";
+      id: string;
+      allowed: boolean;
+      reason?: "spoke-over" | "said-no";
+    }
   /** Something she said does not match what actually happened; shown beneath her reply. */
   | { type: "caution"; message: string }
   /** Structured SHA-256 verified tool receipts decoupled from free-form LLM prose (H1.2). */
   | { type: "tool-receipts"; receipts: VerifiedToolReceipt[] }
+  /**
+   * What her tools read word for word in reply `reply` (its `status: thinking` id), for the card
+   * under it: at most 5 items, errors first; `more` counts the rest. Sent once, before `reply-end`.
+   */
+  | { type: "detail"; reply: string; items: DetailItem[]; more: number }
   /** Pre-change snapshot captured for 1-click Quick-Undo chips in `#live-footer`. */
   | SnapshotCapturedEvent
+  /** His marks A and B as they are now ("these two", 8A). Stays on this PC: never sent on. */
+  | { type: "marks"; view: MarksView }
+  /** Her work paused while his words are made out (8B-1), and how that pause ended. */
+  | { type: "hold"; state: "held" }
+  | { type: "hold"; state: "settled"; how: HoldEnd }
+  /** Deterministic per-turn / per-episode approval budget tripped (`v6.1`). */
+  | { type: "approval-budget-paused"; summary: ApprovalBudgetSnapshot }
   | { type: "error"; message: string };
 
 export type VoiceState = "off" | "starting" | "listening" | "hearing" | "transcribing";
@@ -291,14 +508,22 @@ export interface VoicePlaybackAck {
   text?: string;
   startedAtMs: number;
   durationMs: number;
+  /** "scheduled" when queued for playback, "started" when the audio really began. */
+  phase?: "scheduled" | "started";
 }
 
 export type VoiceEvent =
-  | { type: "state"; state: VoiceState }
+  /** `forHer`: speech heard now counts as said to her (no name needed, or a talk is open). */
+  | { type: "state"; state: VoiceState; forHer?: boolean }
+  /** What was just heard began with her name. Carries no text: it only turns her gaze. */
+  | { type: "addressed" }
+  /** Subtle non-interrupting avatar backchannel nod on Smart Turn v3 hesitation hold (`> 600 ms`). */
+  | { type: "hold-nod"; silenceMs: number; probability: number; amplitude: number }
   /** What the user was understood to have said. */
   /** `from` names the device, for a message sent from one of the user's other devices. */
   /** `noReply` is true for something heard that she will not answer (her name alone). */
-  | { type: "heard"; text: string; from?: string; noReply?: boolean }
+  /** `raw` is what the recognizer wrote, when the words he taught changed `text`. */
+  | { type: "heard"; text: string; from?: string; noReply?: boolean; raw?: string }
   /** A sentence/clause of her speech, ready to play, with time-aligned visemes & expressive cues. */
   | {
       type: "audio";
@@ -316,6 +541,8 @@ export type VoiceEvent =
     }
   /** Stop talking now and drop anything queued (optional smooth crossfade abort in ms). */
   | { type: "stop"; fadeOutMs?: number }
+  /** Her speech for this reply (the `reply` of its `status thinking`) was dropped before its end. */
+  | { type: "unspoken"; reply: string }
   | { type: "error"; message: string };
 
 export interface AvatarReactionEvent {
@@ -570,10 +797,14 @@ export interface AppState {
    * and the conversation log opens over the balloon's place, not beside her.
    */
   fixedSize: boolean;
+  /** How the stage window shows her page; null or absent means it fills the window. */
+  stageCrop?: StageCropState | null;
   /** Desktop window mode (`floating` overlay or `solid-docked` window). */
   windowMode: "floating" | "solid-docked";
   /** Battery-conscious 3D stage mode (reduced FPS and scaled pixel density). */
   lowPowerStage: boolean;
+  /** Average frame pacing for the stage (G28); off means strict, the default. */
+  stageFullFrameRate: boolean;
   /** Opt-in local webcam presence & head-parallax tracking (off by default, RAM-only). */
   webcamPresence: boolean;
   /** Opt-in Hologram Mode: off-axis 3D projection camera + eye contact / active-window glancing (off by default). */
@@ -636,6 +867,10 @@ export interface Presence {
   activeGrants?: number;
   /** True when the active conversation context carries untrusted screen/outside text (`T-1`). */
   contextTainted?: boolean;
+  /** Live `ShadowIfcTracker` plain-English taint lineage metadata for the provenance drawer (`v6.1`). */
+  taintLineage?: TaintLineageSnapshot;
+  /** True when the window's brain runs in her daemon, which the desktop is attached to. */
+  attached?: boolean;
   senses: Senses;
 }
 
@@ -742,6 +977,23 @@ export function resizeAboutCorner(
   return { bounds: placed, held: moved ? { corner, placed } : null };
 }
 
+/**
+ * RB45: resizes a window about its top-right corner, keeping it on the work area. While her
+ * balloon opens below her at a work spot her body is drawn at the window's top, so that corner
+ * is the part that must not move. Where the area is smaller than the window, its left and top
+ * edges are the ones kept in view, as `placeByCorner` does.
+ */
+export function resizeAboutTopRight(
+  bounds: Box,
+  size: { width: number; height: number },
+  area: Box,
+): Box {
+  const right = bounds.x + bounds.width;
+  const x = Math.max(area.x, Math.min(right - size.width, area.x + area.width - size.width));
+  const y = Math.max(area.y, Math.min(bounds.y, area.y + area.height - size.height));
+  return { x, y, width: size.width, height: size.height };
+}
+
 export const APP_NOTICE =
   "Astra Navi Desktop is an open-source, local-first AI desktop companion. " +
   "Local LLM inference, local voice, local memory, and explicit user approvals run on your own hardware by default; " +
@@ -756,7 +1008,22 @@ export interface CoachOverlayStepState {
   stepIndex: number;
   totalSteps: number;
   ariaAnnouncement?: string;
+  /** Present while the card walks a practice lesson (phase 9 E1). */
+  practice?: CoachPracticeCardState;
 }
+
+/** A practice on the main window's coach card: her line, the question asked, and its parts. */
+export interface CoachPracticeCardState {
+  say?: string;
+  asking?: "which-part" | "did-it-work";
+  /** While "Which part?" is asked: one button per step, by number. */
+  parts?: { number: number; title: string }[];
+  /** Her end line is on the card and nothing more is asked: no practice buttons. */
+  over: boolean;
+}
+
+/** What a practice button on the main window's coach card sends (`coach:practice`). */
+export type CoachPracticeCardAction = "hint" | "again" | "done" | "yes" | "no" | "pick";
 
 /** The API the preload script exposes to the window as `window.aichan`. */
 export interface AichanBridge {
@@ -764,7 +1031,12 @@ export interface AichanBridge {
   send(text: string): void;
   interrupt(): void;
   answerPermission(id: string, decision: PermissionDecision): void;
-  setLayout(layout: WindowLayout): void;
+  /**
+   * `anchor`: the corner the window keeps as it resizes, bottom-right or top-right while her
+   * balloon opens below her at a work spot (RB45). `drawn`: the side her body is drawn at, which
+   * picks the crop of the fixed page.
+   */
+  setLayout(layout: WindowLayout, anchor?: StageAnchor, drawn?: StageDrawnSide): void;
   /** The most recent exchanges from earlier sessions, oldest first. Empty when none are kept. */
   history(): Promise<PastExchange[]>;
   /** Puts text on the clipboard: used by the log's copy control. */
@@ -798,6 +1070,7 @@ export interface AichanBridge {
   setSpeaking(speaking: boolean): void;
   /** Reports exact `AudioContext` `source.start()` wall-clock scheduling ACK to sync `BargeInController`. */
   reportPlaybackAck?(ack: VoicePlaybackAck): void;
+  reportPlaybackStopped?(s: { at: number }): void;
   /** Updates automatic CPU silhouette click-through without altering the user's Click-Through Lock. */
   setSilhouettePassThrough?(passThrough: boolean): void;
   /** Toggles calm 1-hour Quiet / Tuck posture from the hover Controls Island. */
@@ -806,6 +1079,8 @@ export interface AichanBridge {
   clearContextTaint?(): Promise<{ cleared: boolean }>;
   /** Receives live updates when the conversation context taint state changes (`T-1`). */
   onContextTaintChange?(listener: (tainted: boolean) => void): void;
+  /** Receives live `ShadowIfcTracker` plain-English taint lineage updates (`v6.1`). */
+  onTaintLineageChange?(listener: (lineage: TaintLineageSnapshot) => void): void;
   onVoiceEvent(listener: (event: VoiceEvent) => void): void;
   onBrainEvent(listener: (event: BrainEvent) => void): void;
   onAppState(listener: (state: AppState) => void): void;
@@ -842,8 +1117,12 @@ export interface AichanBridge {
   onCustomBrainTelemetry?(listener: (status: CustomBrainDebugTelemetry) => void): void;
   /** Sends a guided coach navigation action ("prev" | "next" | "stop") from the overlay controls. */
   coachAction(action: "prev" | "next" | "stop"): void;
+  /** Sends a practice action from the coach card's practice buttons; `pick` is a part's number. */
+  coachPractice(action: CoachPracticeCardAction, pick?: string): void;
   /** Updates the "Show Me How" coach overlay step (or clears it when null). */
   onCoachStep(listener: (step: CoachOverlayStepState | null) => void): void;
+  /** The stage window's crop of the fixed page (Linux); sent when it changes. */
+  onStageCrop?(listener: (state: StageCropState) => void): void;
   /** Electron-local 12 Hz geometry-only screen cursor direction (`A-5`; never over `R-1` JSON-RPC). */
   onDesktopCursorDirection?(listener: (dir: { dx: number; dy: number }) => void): void;
   /** Opt-in music spectrum FFT bins (`0..255` or `0..1`) driving co-listening sway (`A-5`). */
@@ -911,12 +1190,41 @@ export interface AichanBridge {
   }>;
   /** Receives live active scoped grant count updates for the `#status-pill` shield dot (`SA-5b`). */
   onGrantsChanged?(listener: (payload: { activeCount: number; reason?: string }) => void): void;
+  /** Where she is in going to her work and back (geometry and enums only). */
+  onWorkPresence?(listener: (msg: StageWorkPresence) => void): void;
+  /** Her hand is in place for the work target `targetId`. */
+  reportWorkPresenceReady?(targetId: string): void;
+  /** Her shoulders and arm reach on the canvas, after a model load or framing change. */
+  reportReachGeometry?(geometry: StageReachGeometry): void;
+  /** Whether her ask box, log and reply balloon are open, on every change. */
+  reportUiOpenState?(state: StageUiOpenState): void;
   /** Receives strictly enum-only Level-1 `InnerThoughts` peripheral cues (`H1.4a`, 0 text/audio). */
   onPeripheralCue?(listener: (cue: PeripheralCueSignal) => void): void;
   /** Receives geometry-and-enum-only `SharedAttention` gaze hints (`H1.4c`, zero titles/text). */
   onSharedAttentionGaze?(listener: (signal: SharedAttentionGazeSignal) => void): void;
   /** Receives live updates to embodied 3D stage toggles (`oculesicsGaze`, `neuralFaceGesture`). */
   onStageEmbodimentConfig?(listener: (cfg: StageEmbodimentConfig) => void): void;
+  /** For each card item's `jumpId`: the editor that would open it now, or null (8B-3b). */
+  ideCanOpen(ids: string[]): Promise<IdeCanOpenAnswer>;
+  /** Opens a card item in his editor, by the `jumpId` desktop main gave it; never by a path. */
+  ideOpenLocation(id: string): Promise<IdeOpenAnswer>;
+  /** Forgets one of his marks, or both ("these two", 8A). A mark opens by its `jumpId`, as an item does. */
+  marksForget(which: "A" | "B" | "both"): Promise<void>;
+  /** His answer to a stale mark: true moves it to where it is now, false keeps it as taken. */
+  marksReanchor(label: "A" | "B", accept: boolean): Promise<void>;
+  /** IDE sessions came or went: ask `ideCanOpen` again. Returns a function that stops it. */
+  onIdeClientsChanged(listener: () => void): () => void;
+  /** The draft of a card's story offer (C1) and whether it can be saved now, or `ended`. */
+  storyDraft(offerId: string): Promise<StoryDraftAnswer>;
+  /** Saves the offer's story with his own words only: the draft is the one main holds. */
+  storySave(
+    offerId: string,
+    his: { goal?: string; fix?: string },
+  ): Promise<{ ok: true } | { ok: false; reason: string }>;
+  /** The line under a card item for its saved story; null when there is none to show now. */
+  storyLine(id: string): Promise<{ text: string } | null>;
+  /** "Don't bring this up again": turns the story's callbacks off. */
+  storyCallbacksOff(id: string): Promise<{ ok: boolean }>;
   /** Reports live neural animation provider & processed frame count telemetry to main/Settings (`H2.3b`). */
   reportNeuralTelemetry?(telemetry: StageNeuralAnimationTelemetry): void;
   /** Executes a strictly loopback-only, config-authoritative neural animation POST in Main (preserving strict renderer CSP). */
@@ -924,6 +1232,15 @@ export interface AichanBridge {
     kind: "audio2face" | "gesturelsm",
     bodyJson: string,
   ): Promise<{ ok: boolean; status: number; bodyJson: string }>;
+  /** Roadmap v6.0 Track 2: Live MCP 2026-07-28 interactive form & URL elicitation modal bridge. */
+  mcpElicitation?: McpElicitationBridge;
+  /** Roadmap v6.1 Track 1: 4-row ActionPreview, taint lineage, 2m/1-use declassification & approval budget bridge. */
+  approvalPreview?: ApprovalPreviewBridge;
+  /** Phase v7.5 Track 2: Stage Real-Time Reflex HUD latency telemetry overlay & fail-safe E-Stop bridge. */
+  reflexHud?: {
+    onTelemetry(listener: (payload: ReflexHudOverlayPayload) => void): () => void;
+    estop(reason?: string): Promise<RealtimeReflexActionResult>;
+  };
 }
 
 export type ProjectWatchTargetStatus =

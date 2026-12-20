@@ -831,8 +831,8 @@ describe("the Station the daemon builds, as a paired phone uses it", () => {
       expect(notPaired.status).toBe(401);
       expect(desk.cards()).toHaveLength(1);
 
-      // Whatever a client sends as an "approvalToken", the gate is the signed-in session.
-      const answered = await call(port, "/approve", {
+      // Supplying a forged approvalToken MUST fail closed with 403 and keep the question open.
+      const forgedToken = await call(port, "/approve", {
         method: "POST",
         token,
         session,
@@ -840,6 +840,19 @@ describe("the Station the daemon builds, as a paired phone uses it", () => {
           id: card.id,
           allow: true,
           approvalToken: { tokenId: "x", signature: "not-checked-by-anything" },
+        },
+      });
+      expect(forgedToken.status).toBe(403);
+      expect(desk.cards()).toHaveLength(1);
+
+      // Omitting approvalToken still lets a signed-in phone answer on its session alone.
+      const answered = await call(port, "/approve", {
+        method: "POST",
+        token,
+        session,
+        body: {
+          id: card.id,
+          allow: true,
         },
       });
       expect(answered.status).toBe(200);

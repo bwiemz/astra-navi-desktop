@@ -43,9 +43,12 @@ describe("which tools are offered for a message", () => {
       ["What was that notification just now?", TOOLS.notifications],
       ["Lock the screen.", TOOLS.lockScreen],
       ["Click the Save button in Kate.", TOOLS.operate],
+      ["Why is my PC so slow right now?", TOOLS.shipStatus],
+      ["How long have I been in this game?", TOOLS.shipStatus],
       ["音量を下げて", TOOLS.sound],
       ["今天有什么安排？", TOOLS.agenda],
       ["明日の天気は？", TOOLS.weather],
+      ["电脑现在状态怎么样？", TOOLS.shipStatus],
     ] as const) {
       const route = await router.route(said, { available: everything });
       expect(route.offered, said).toContain(tool);
@@ -135,5 +138,30 @@ describe("which tools are offered for a message", () => {
     const router = new ToolRouter(broken);
     const route = await router.route("Pause the music.", { available: everything });
     expect(route.offered).toContain(TOOLS.sound);
+  });
+});
+
+describe("save_task is offered for words that ask to save a new task (9j P6)", () => {
+  it.each([
+    'Save a new task for me called "Check then clean Downloads"',
+    "save the task",
+    "Save task Tidy",
+    "Save it as a task",
+    "save this as a task please",
+    "Make that a saved task",
+    "make it a task",
+    "新しいタスクとして保存して",
+    "保存为任务",
+  ])("offers it for: %s", async (said) => {
+    const route = await new ToolRouter(null).route(said, { available: everything });
+    expect(route.offered, said).toContain(TOOLS.saveTask);
+    expect(route.why[TOOLS.saveTask], said).toBe("words");
+  });
+
+  it("does not offer it for 'what tasks do I have'", async () => {
+    const route = await new ToolRouter(null).route("what tasks do I have", {
+      available: everything,
+    });
+    expect(route.offered).not.toContain(TOOLS.saveTask);
   });
 });

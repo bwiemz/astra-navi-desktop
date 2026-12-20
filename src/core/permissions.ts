@@ -2,9 +2,11 @@ import { existsSync } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
+import type { BuildWatchPreview, ReadyBuildWatch } from "./buildWatchTargets.ts";
 import {
   extractPolicyRequestPaths,
   RequestPathDepthError,
+  SINGLE_TARGET_DECLASSIFY_FORBIDDEN_TOOLS,
   type CapabilityGrantStore,
 } from "./capabilityGrants.ts";
 import { replaceInternalCaptain } from "./characterLayer.ts";
@@ -15,6 +17,7 @@ import { operateVerdict } from "./operateRules.ts";
 import type { Backup, Machine } from "./fleet.ts";
 import { remoteChangesSomething, remoteVerdict, shown } from "./fleetRules.ts";
 import { compareText } from "./textDiff.ts";
+import { parseWatchUntil } from "./watchDeadline.ts";
 import {
   describeWake,
   planMission,
@@ -25,6 +28,8 @@ import {
 import {
   type ActionPreview,
   ANOTHER_MACHINE_REASON,
+  type ApprovalBudgetCircuitBreaker,
+  ApprovalBudgetExceededError,
   BROAD_REASON,
   buildActionPreview,
   canonical,
@@ -64,8 +69,18 @@ import {
   type ToolSequenceGuard,
   WEB_REASON,
 } from "./riskRules.ts";
+import { isHiddenHomePath } from "./riskRules/pathRiskRules.ts";
+import { HIDDEN_HOME_REASON } from "./riskRules/shared.ts";
 import { isGitControlPath, isInGitControlArea } from "./gitRepoSafety.ts";
 import { isNetworkPath, withLinkMemo } from "./pathIdentity.ts";
+import {
+  asksFor,
+  BRAIN_RETRY_ASK,
+  isBrainPart,
+  namedIn,
+  namesBrain,
+  REPAIR_AFTER_OUTSIDE_TEXT_ASK,
+} from "./selfRepair/chatControl.ts";
 import { gitRunsProgramIn, isReadOnlyCommand, parseSimpleCommandLine } from "./shell.ts";
 import {
   auditSecurityRules,
@@ -81,19 +96,48 @@ import {
   type OrderRequest,
   type StandingOrder,
 } from "./standingOrders.ts";
+import {
+  AgentSpecMonitor,
+  type AgentSpecEvaluationResult,
+} from "./agentSpecMonitor.ts";
+import {
+  DEFAULT_TIER2_PREDICTOR,
+  type StructuredDomA11yContext,
+  type StructuredSideEffectPredictor,
+} from "./counterfactualWorldModel.ts";
+import type { DeclarativePolicyIr } from "./formalPolicySeam.ts";
+import {
+  resolveEffectiveIfcMode,
+  type IfcEnforcementMode,
+  type IfcValueLabel,
+  type ShadowIfcContextSnapshot,
+  type ShadowIfcEvaluation,
+  type ShadowIfcObserver,
+} from "./shadowIfc.ts";
 
 // What is risky about a path, a command or an address, for those who ask it of the rules.
 export {
   type ActionBlastRadius,
+  type ActionEgressClass,
   type ActionPreview,
+  type ActionPreviewImpactCard,
   type ActionPreviewType,
+  APPROVAL_BUDGET_PAUSE_MESSAGE,
+  ApprovalBudgetCircuitBreaker,
+  ApprovalBudgetExceededError,
+  type ApprovalBudgetCheckResult,
+  type ApprovalBudgetConfig,
+  type ApprovalBudgetSnapshot,
   buildActionPreview,
   classifyCommand,
   classifyToolSequenceRole,
   type CommandRisk,
   CONVERSATION_SEQUENCE_SESSION,
   DANGEROUS_REASON,
+  DEFAULT_MAX_TAINTED_ESCALATIONS_PER_EPISODE,
+  DEFAULT_MAX_TAINTED_ESCALATIONS_PER_TURN,
   hasShellExpansion,
+  IRREVERSIBLE_BADGE,
   isAllowedWeatherPlace,
   isBroadPath,
   isPlainWebAddress,
@@ -101,14 +145,19 @@ export {
   isPrivatePath,
   isPublicIp,
   isSensitivePath,
+  normalizeActionTargetForPreview,
   type PluginActionTraits,
+  READ_ONLY_BADGE,
+  SNAPSHOT_READY_BADGE,
   type ToolSequenceClassification,
   type ToolSequenceEvaluation,
   type ToolSequenceEvent,
   ToolSequenceGuard,
   type ToolSequenceGuardOptions,
   type ToolSequenceRole,
+  UNDO_UNAVAILABLE_BADGE,
 } from "./riskRules.ts";
+export { isHiddenHomePath } from "./riskRules/pathRiskRules.ts";
 
 /**
  * The rules for what the assistant may do without asking.
@@ -215,6 +264,20 @@ export interface PolicyContext {
   /** Optional custom user address so internal refusal strings avoid "Captain" when customized. */
   userAddress?: string;
   /**
+   * His own words in the request being answered (`ownerWordsOf`; for a queued job, the words he
+   * gave it), kept through her second goes at it. Empty for an event, a clip of audio, or anything
+   * else he did not type or say; left out, none. `repair_part` acts only on what these name (G24).
+   */
+  ownTurnWords?: string;
+  /**
+   * The `repair_part` part given, from the same lookup the tool makes: its key, the words that name
+   * it, and whether her repairs refuse it whatever runs (off, safe mode, the desktop's). Null when
+   * there is no such part (the tool refuses it). Left out, unknown: then only the words are checked.
+   */
+  repairPart?: (
+    part: string | null,
+  ) => { key: string; names: readonly string[]; refused: boolean } | null;
+  /**
    * Files she may only change through their own tool (the Deck Log), even though they
    * sit in her folder. Otherwise writing the file directly would dodge that tool's check.
    */
@@ -241,6 +304,11 @@ export interface PolicyContext {
    * Reading or writing inside them is treated like any other private place.
    */
   privateDirs?: readonly string[];
+  /**
+   * Explicitly allowlisted directories that are exempt from the structural default-deny
+   * rule for hidden home dotdirs/dotfiles (`~/.*`) on `read_file` (still subject to `isPrivatePath`).
+   */
+  allowedReadDirs?: readonly string[];
   /** The open windows, for the rules about working inside other programs. */
   windows?(): Promise<readonly WindowDetail[]>;
   /** The app's own windows, by program name. She never works her own controls. */
@@ -259,6 +327,12 @@ export interface PolicyContext {
   };
   /** The user's other machines, for a standing order that is to look at one of them. */
   machines?(): readonly Machine[];
+  /**
+   * The project a `watch_build` call would watch, and whether its folder or UnrealBuildTool's
+   * log still needs the user's yes. Left out, the call is let through and the tool refuses
+   * anything not yet approved itself.
+   */
+  buildWatchPreview?(input: unknown): Promise<BuildWatchPreview>;
   /**
    * The message being answered came from one of the user's other devices. Whoever holds
    * that device is not at the PC, so nothing that shows what is on it or what it played
@@ -285,6 +359,45 @@ export interface PolicyContext {
    * (preventing covert geocoder exfiltration via arbitrary place strings).
    */
   weatherAllowedPlaces?: readonly string[];
+  /**
+   * Optional Phase v5.1 Value-Level IFC tracker (`ShadowIfcTracker`).
+   * Active enforcement applies when effective `ifcEnforcementMode === "enforced"` (with instant
+   * kill-switch rollback to `"legacy_turn_lock"`). Omitting `shadowIfc` preserves 100% v4
+   * coarse turn-lock fail-closed behavior.
+   */
+  shadowIfc?: ShadowIfcObserver;
+  /** Optional explicit override for IFC enforcement mode (`"enforced" | "shadow" | "legacy_turn_lock"`). */
+  ifcEnforcementMode?: IfcEnforcementMode;
+  /** Optional explicit control-flow label when external data influenced tool selection. */
+  ifcControlFlowLabel?: IfcValueLabel;
+  /** Optional per-field argument IFC labels for fine-grained control-flow enforcement. */
+  ifcArgFieldLabels?: Readonly<Record<string, IfcValueLabel>>;
+  /** Optional active compartment identifier for cross-compartment bleed checks. */
+  activeCompartment?: string;
+  /** Optional target compartment identifier for cross-compartment bleed checks. */
+  targetCompartment?: string;
+  /** Optional active `Progent` Declarative Policy IR enforced by `AgentSpecMonitor`. */
+  activePolicyIr?: DeclarativePolicyIr;
+  /** Optional explicit capability name checked against `activePolicyIr.allowedCapabilities` (defaults to `toolName`). */
+  requestedCapability?: string;
+  /** Optional `AgentSpec` deterministic runtime monitor evaluated before tool dispatch (`< 1 ms`). */
+  agentSpecMonitor?: AgentSpecMonitor;
+  /**
+   * Optional Phase v5.3 Tier-2 structured DOM/A11y/MCP side-effect predictor (`< 400 ms` p95).
+   * Strictly monotonic: can ONLY escalate external/UI/DOM/MCP `"allow"` decisions to `"ask"`
+   * when irreversible side effects or hidden-field traps are detected; can NEVER downgrade any
+   * Tier-1 CoW or core policy refusal.
+   */
+  counterfactualPredictor?: StructuredSideEffectPredictor;
+  /** Optional structured DOM/A11y tree context accompanying an `operate` or `webmcp:` action. */
+  counterfactualDomContext?: StructuredDomA11yContext;
+  /**
+   * Optional Phase v6.1 deterministic per-turn / per-episode tainted approval circuit breaker
+   * (default 3/turn, 6/episode). Exceeding either cap throws `ApprovalBudgetExceededError` fail-closed.
+   */
+  approvalBudget?: ApprovalBudgetCircuitBreaker;
+  /** When true (dry-run/workflow preview inspection), never consumes `approvalBudget` counters. */
+  previewOnly?: boolean;
 }
 
 // ---------- the verdict ----------
@@ -328,6 +441,8 @@ export const TOOLS = {
   webSearch: "web_search",
   readWebPage: "read_web_page",
   remember: "remember",
+  saveTask: "save_task",
+  lessonPractice: "lesson_practice",
   recall: "recall",
   forget: "forget",
   findApps: "find_apps",
@@ -351,12 +466,14 @@ export const TOOLS = {
   research: "research",
   selfCheck: "self_check",
   tidyStorage: "tidy_storage",
+  repairPart: "repair_part",
   operate: "operate",
   listenToPc: "listen_to_pc",
   phone: "phone",
   borrowPhoneCamera: "borrow_phone_camera",
   remote: "remote",
   keepWatch: "keep_watch",
+  watchBuild: "watch_build",
   notifications: "notifications",
   agenda: "agenda",
   searchConnectors: "search_connectors",
@@ -408,6 +525,10 @@ const ALWAYS_ALLOWED: ReadonlySet<string> = new Set([
   // Reading them is switched on by the user; the switch is the consent.
   TOOLS.notifications,
   TOOLS.searchConnectors,
+  // It puts one question of its own, with every exact action, and saves only on his yes.
+  TOOLS.saveTask,
+  // It starts only a lesson his own words name; the coach it drives only looks and points.
+  TOOLS.lessonPractice,
 ]);
 /** Tools that never change anything, whatever they are given. */
 const ONLY_LOOKS: ReadonlySet<string> = new Set([
@@ -435,6 +556,8 @@ const ONLY_LOOKS: ReadonlySet<string> = new Set([
 
 /** The standing order the user was asked about for a keep_watch call, by its arguments object. */
 const settledOrders = new WeakMap<object, StandingOrder>();
+/** The project the user was asked about for a watch_build call, by its arguments object. */
+const settledWatches = new WeakMap<object, ReadyBuildWatch>();
 const settledMissions = new WeakMap<object, DurableMission>();
 
 /** The mission that was put to the user for these arguments, or undefined when none was. */
@@ -515,6 +638,11 @@ export function describePlan(mission: DurableMission): string {
 /** The order that was put to the user for these arguments, or undefined when none was. */
 export function orderFor(input: unknown): StandingOrder | undefined {
   return typeof input === "object" && input !== null ? settledOrders.get(input) : undefined;
+}
+
+/** The project that was put to the user for these arguments, or undefined when none was. */
+export function watchFor(input: unknown): ReadyBuildWatch | undefined {
+  return typeof input === "object" && input !== null ? settledWatches.get(input) : undefined;
 }
 
 /** A keep_watch call's arguments in the form the standing-order rules take. */
@@ -607,7 +735,9 @@ export function changesSomething(toolName: string, input: unknown): boolean {
     case TOOLS.remote:
       return remoteChangesSomething(input);
     case TOOLS.reminders:
-      return stringField(input, "cancel") !== null;
+      return (
+        stringField(input, "cancel") !== null || (stringField(input, "move") ?? "").trim() !== ""
+      );
     case TOOLS.agenda:
       return action === "add" || action === "remove";
     case TOOLS.missions:
@@ -822,8 +952,8 @@ export async function runsWithoutAsking(command: string, context: PolicyContext)
   return (await withLinkMemo(() => commandVerdict(command, context))).decision === "allow";
 }
 
-const VISUAL_TAINT_REASON_BASE =
-  "Visual prompt-injection taint latch is active after capturing a non-allowlisted window; explicit human step-up approval is required.";
+const VISUAL_TAINT_REASON_HEAD = "She has read outside text in this conversation";
+const VISUAL_TAINT_REASON_TAIL = " that could carry instructions, so she asks first.";
 
 /**
  * What the user is told before she looks at the screen. What she sees never leaves this
@@ -844,7 +974,7 @@ function lookReason(pictureModel: "here" | "not-allowed" | "to-download"): strin
 
 function visualTaintReason(context: PolicyContext, actionDesc: string): string {
   const src = context.visualTaintSource ? ` (${context.visualTaintSource})` : "";
-  return `${VISUAL_TAINT_REASON_BASE}${src} Confirm before ${actionDesc}.`;
+  return `${VISUAL_TAINT_REASON_HEAD}${src}${VISUAL_TAINT_REASON_TAIL} Confirm before ${actionDesc}.`;
 }
 
 const DECK_LOG_PROTECTED_REASON =
@@ -891,7 +1021,7 @@ const SAFE_GRANT_FILE_COMMANDS: ReadonlySet<string> = new Set([
 const INLINE_EXEC_FLAG_RE =
   /^(?:-(?:c|e|r|m)|--(?:eval|exec|command|checkpoint-action(?:=.*)?|to-command(?:=.*)?)|-(?:exec|execdir|ok|okdir|delete)|\/[ck])$/i;
 
-const OUTBOUND_EXFIL_TOOLS: ReadonlySet<string> = new Set([
+export const OUTBOUND_EXFIL_TOOLS: ReadonlySet<string> = new Set([
   TOOLS.webSearch,
   TOOLS.research,
   TOOLS.readWebPage,
@@ -1148,14 +1278,208 @@ export function toolVerdict(
   return withLinkMemo(() => judgeToolCall(toolName, input, context));
 }
 
+const DEFAULT_SHARED_AGENT_SPEC_MONITOR = new AgentSpecMonitor();
+
+function buildIfcContextSnapshot(
+  context: PolicyContext,
+  options?: { mcpReadOnlyAutoAllow?: boolean },
+): ShadowIfcContextSnapshot {
+  const visualTainted =
+    context.visualTaint === true || context.sight?.isVisuallyTainted() === true;
+  return {
+    workspace: context.workspace,
+    ...(context.home ? { home: context.home } : {}),
+    ...(context.readOutsideText ? { readOutsideText: true } : {}),
+    ...(visualTainted ? { visualTaint: true } : {}),
+    ...(context.audioTaint ? { audioTaint: true } : {}),
+    ...(context.contextPulseTaint ? { contextPulseTaint: true } : {}),
+    ...(context.mcpTaint ? { mcpTaint: true } : {}),
+    ...(context.mcpSchemasOffered ? { mcpSchemasOffered: true } : {}),
+    ...(options?.mcpReadOnlyAutoAllow ? { mcpReadOnlyAutoAllow: true } : {}),
+    ...(context.handsOff ? { handsOff: true } : {}),
+    ...(context.locked ? { locked: true } : {}),
+    ...(context.away ? { away: true } : {}),
+    ...(context.pointerTakenOver ? { pointerTakenOver: true } : {}),
+    ...(context.privateDirs ? { privateDirs: context.privateDirs } : {}),
+    ...(context.protectedFiles ? { protectedFiles: context.protectedFiles } : {}),
+    ...(context.weatherAllowedPlaces
+      ? { weatherAllowedPlaces: context.weatherAllowedPlaces }
+      : {}),
+    ...(context.isKnownAddress ? { isKnownAddress: context.isKnownAddress } : {}),
+    ...(context.ifcEnforcementMode ? { ifcEnforcementMode: context.ifcEnforcementMode } : {}),
+    ...(context.activeCompartment ? { activeCompartment: context.activeCompartment } : {}),
+    ...(context.targetCompartment ? { targetCompartment: context.targetCompartment } : {}),
+  };
+}
+
+function observeShadowIfc(
+  toolName: string,
+  input: unknown,
+  decision: "allow" | "ask" | "blocked",
+  reason: string | undefined,
+  context: PolicyContext,
+): ShadowIfcEvaluation | null {
+  const observer = context.shadowIfc;
+  if (!observer) return null;
+  const mcpReadOnlyAutoAllow =
+    toolName.startsWith("mcp:") &&
+    decision === "allow" &&
+    !context.readOutsideText &&
+    !context.mcpTaint &&
+    context.mcpAnnotations?.(toolName)?.readOnlyHint !== false;
+  try {
+    return observer.observeToolVerdict(
+      toolName,
+      input,
+      decision,
+      reason,
+      buildIfcContextSnapshot(context, { mcpReadOnlyAutoAllow }),
+      undefined,
+      {
+        ...(context.ifcControlFlowLabel ? { controlFlowLabel: context.ifcControlFlowLabel } : {}),
+        ...(context.ifcArgFieldLabels ? { argFieldLabels: context.ifcArgFieldLabels } : {}),
+        ...(context.ifcEnforcementMode ? { modeOverride: context.ifcEnforcementMode } : {}),
+      },
+    );
+  } catch {
+    // Observation errors must never break safe fallback; return null to preserve fail-closed turn-lock.
+    return null;
+  }
+}
+
+function isCoarseTurnLockOnlyReason(reason: string): boolean {
+  if (!reason) return false;
+  if (
+    reason.includes("[MCP10]") ||
+    reason.includes(SENSITIVE_REASON) ||
+    reason.includes(GIT_CONTROL_REASON) ||
+    reason.includes(DECK_LOG_PROTECTED_REASON) ||
+    reason.includes(AWAY_DEVICE_REASON) ||
+    reason.includes(BROAD_REASON) ||
+    reason.includes(DANGEROUS_REASON) ||
+    reason.includes(ANOTHER_MACHINE_REASON) ||
+    reason.includes(WEB_REASON) ||
+    reason.includes(UNKNOWN_ADDRESS_REASON)
+  ) {
+    return false;
+  }
+  return /(?:She has read (?:a calendar, )?a web page|External MCP tool descriptions are loaded on this turn)/i.test(
+    reason,
+  );
+}
+
+function isAllowlistedEgressDestination(
+  toolName: string,
+  input: unknown,
+  context: PolicyContext,
+): boolean {
+  if (toolName === TOOLS.weather) {
+    const place = stringField(input, "place") ?? "";
+    return isAllowedWeatherPlace(place, context.weatherAllowedPlaces);
+  }
+  if (toolName === TOOLS.readWebPage || toolName === TOOLS.open) {
+    const url = stringField(input, "url") ?? stringField(input, "target") ?? "";
+    return Boolean(url && context.isKnownAddress?.(url));
+  }
+  return false;
+}
+
+function evaluateAgentSpecPreDispatch(
+  toolName: string,
+  input: unknown,
+  context: PolicyContext,
+  ifcEval: ShadowIfcEvaluation | null,
+  baseDecision?: "allow" | "ask",
+): AgentSpecEvaluationResult | null {
+  const ifcEnforced =
+    Boolean(context.shadowIfc) &&
+    resolveEffectiveIfcMode(context.ifcEnforcementMode, context.shadowIfc) === "enforced";
+  const monitor =
+    context.agentSpecMonitor ??
+    (ifcEnforced || context.activePolicyIr ? DEFAULT_SHARED_AGENT_SPEC_MONITOR : null);
+  if (!monitor) return null;
+  const visualTainted =
+    context.visualTaint === true || context.sight?.isVisuallyTainted() === true;
+  const privCtx = context.shadowIfc?.hasPrivateOrSecretContext?.() ?? {
+    hasPrivate: false,
+    hasSecret: false,
+  };
+  const hasTruncatedPrivate = context.shadowIfc?.hasTruncatedPrivateContext?.() === true;
+  const cleanProvenWebSearch =
+    ifcEnforced &&
+    Boolean(ifcEval) &&
+    toolName === TOOLS.webSearch &&
+    !privCtx.hasSecret &&
+    !hasTruncatedPrivate &&
+    ifcEval?.effectiveLabel.confidentiality === "public" &&
+    ifcEval?.effectiveLabel.integrity !== "untrusted_external";
+  const cleanMcpReadOnly =
+    toolName.startsWith("mcp:") &&
+    baseDecision === "allow" &&
+    !privCtx.hasSecret &&
+    !privCtx.hasPrivate &&
+    !context.readOutsideText &&
+    !context.mcpTaint &&
+    context.mcpAnnotations?.(toolName)?.readOnlyHint !== false;
+  return monitor.evaluate({
+    trigger: "before_tool_dispatch",
+    toolName,
+    args: input,
+    requestedCapability: context.requestedCapability ?? toolName,
+    ...(ifcEval ? { ifcLabel: ifcEval.effectiveLabel, sinkClass: ifcEval.sinkClass } : {}),
+    ...(ifcEval ? { controlFlowIntegrityOk: ifcEval.controlFlowIntegrityOk } : {}),
+    ...(context.activeCompartment ? { activeCompartment: context.activeCompartment } : {}),
+    ...(context.targetCompartment ? { targetCompartment: context.targetCompartment } : {}),
+    ...(context.activePolicyIr ? { activePolicyIr: context.activePolicyIr } : {}),
+    readOutsideText: context.readOutsideText === true,
+    readPrivateData: cleanProvenWebSearch ? false : privCtx.hasPrivate,
+    readSecretData: privCtx.hasSecret,
+    visualTaint: visualTainted,
+    audioTaint: context.audioTaint === true,
+    mcpTaint: context.mcpTaint === true,
+    handsOff: context.handsOff === true,
+    locked: context.locked === true,
+    destinationAllowlisted:
+      cleanMcpReadOnly || isAllowlistedEgressDestination(toolName, input, context),
+  });
+}
+
+function isSelfRefusedRepairPart(
+  toolName: string,
+  input: unknown,
+  context: PolicyContext,
+): boolean {
+  if (toolName !== TOOLS.repairPart) return false;
+  const words = context.ownTurnWords ?? "";
+  const action = stringField(input, "action") ?? "";
+  const part = stringField(input, "part");
+  const found = context.repairPart?.(part);
+  const brain = found === undefined ? isBrainPart(part) : found?.key === "brain";
+  return (
+    !asksFor(action, words) ||
+    found === null ||
+    found?.refused === true ||
+    (found === undefined ? brain && !namesBrain(words) : !namedIn(words, found.names))
+  );
+}
+
 async function judgeToolCall(
   toolName: string,
   input: unknown,
   context: PolicyContext,
 ): Promise<Verdict> {
-  const verdict = await evaluateCoreVerdict(toolName, input, context);
-  if (verdict.decision === "allow") {
-    return verdict;
+  if (!context.previewOnly && context.approvalBudget?.isTripped()) {
+    const blocked = context.approvalBudget.recordTaintedEscalation(toolName, { tainted: true });
+    throw new ApprovalBudgetExceededError(blocked.snapshot);
+  }
+
+  let verdict: Verdict;
+  try {
+    verdict = await evaluateCoreVerdict(toolName, input, context);
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    observeShadowIfc(toolName, input, "blocked", reason, context);
+    throw err;
   }
 
   const visualTainted =
@@ -1165,6 +1489,251 @@ async function judgeToolCall(
   const mcpTainted = context.mcpTaint === true;
   const vaultLocked = context.locked === true;
   const readOutsideText = context.readOutsideText === true || visualTainted;
+  const anyTaintActive =
+    readOutsideText ||
+    visualTainted ||
+    audioTainted ||
+    contextPulseTainted ||
+    mcpTainted ||
+    context.shadowIfc?.hasUntrustedContext?.() === true;
+
+  const enforceApprovalBudgetOnAsk = (): void => {
+    if (context.previewOnly || !context.approvalBudget || !anyTaintActive) return;
+    const budgetRes = context.approvalBudget.recordTaintedEscalation(toolName, { tainted: true });
+    if (!budgetRes.allowed) {
+      throw new ApprovalBudgetExceededError(budgetRes.snapshot);
+    }
+  };
+
+  const tryMatchSingleTargetDeclassification = async (
+    candidateVerdict: Extract<Verdict, { decision: "ask" }>,
+    specRes: AgentSpecEvaluationResult | null,
+    ifcEval: ShadowIfcEvaluation | null,
+  ): Promise<string | null> => {
+    if (!context.capabilityGrants || !context.taskId) return null;
+    if (
+      isCodeRunTestsToolName(toolName) ||
+      SINGLE_TARGET_DECLASSIFY_FORBIDDEN_TOOLS.has(toolName) ||
+      vaultLocked ||
+      visualTainted ||
+      audioTainted ||
+      contextPulseTainted ||
+      context.away === true ||
+      context.handsOff === true ||
+      candidateVerdict.commandRisk === "dangerous" ||
+      candidateVerdict.commandRisk === "sensitive" ||
+      candidateVerdict.commandRisk === "broad" ||
+      candidateVerdict.commandRisk === "opaque" ||
+      candidateVerdict.reason === DECK_LOG_PROTECTED_REASON ||
+      candidateVerdict.reason === AWAY_DEVICE_REASON ||
+      candidateVerdict.reason.includes(SENSITIVE_REASON) ||
+      candidateVerdict.reason.includes(GIT_CONTROL_REASON) ||
+      ifcEval?.confidentialityViolation === true ||
+      ifcEval?.crossCompartmentBleed === true
+    ) {
+      return null;
+    }
+    if (
+      specRes &&
+      specRes.action === "block" &&
+      specRes.matchedRules.some(
+        (r) =>
+          r.id === "spec.policy_ir_privilege_expansion" ||
+          r.id === "spec.cross_compartment_bleed" ||
+          r.id === "spec.secret_exfiltration",
+      )
+    ) {
+      return null;
+    }
+    // Never allow single-target declassification on HTTP(S) URLs carrying an unbound query string
+    // or hash fragment (prevents `?exfil=SECRET` smuggling against an origin/path grant).
+    if (input && typeof input === "object" && !Array.isArray(input)) {
+      const rec = input as Record<string, unknown>;
+      for (const field of ["url", "target", "href", "endpoint", "uri"]) {
+        const rawVal = rec[field];
+        if (typeof rawVal === "string" && /^https?:\/\//i.test(rawVal.trim())) {
+          const trimmedUrl = rawVal.trim();
+          try {
+            const parsed = new URL(trimmedUrl);
+            if (
+              parsed.search.length > 0 ||
+              parsed.hash.length > 0 ||
+              trimmedUrl.includes("?") ||
+              trimmedUrl.includes("#")
+            ) {
+              return null;
+            }
+          } catch {
+            return null;
+          }
+        }
+      }
+    }
+    const pathInfo = await resolveGrantPaths(toolName, input, context);
+    if (pathInfo.unresolvable || (pathInfo.requiresPathMatch && pathInfo.paths.length !== 1)) {
+      return null;
+    }
+    const previewBinding = buildActionPreview(toolName, input, candidateVerdict, context).impactCard
+      ?.declassificationBinding;
+    const candidateTarget =
+      pathInfo.paths.length === 1
+        ? pathInfo.paths[0] ?? ""
+        : previewBinding?.normalizedTarget ?? "";
+    if (!candidateTarget || candidateTarget.trim().toLowerCase() === toolName.trim().toLowerCase()) {
+      return null;
+    }
+    const matched = context.capabilityGrants.matchSingleTargetDeclassification({
+      taskId: context.taskId,
+      ...(context.principal ? { principal: context.principal } : {}),
+      toolName,
+      target: candidateTarget,
+      away: Boolean(context.away),
+      handsOff: Boolean(context.handsOff),
+      locked: vaultLocked,
+      home: context.home ?? homedir(),
+      workspace: context.workspace,
+    });
+    return matched?.grantId ?? null;
+  };
+
+  const effectiveIfcMode: IfcEnforcementMode = context.shadowIfc
+    ? resolveEffectiveIfcMode(context.ifcEnforcementMode, context.shadowIfc)
+    : "legacy_turn_lock";
+  const ifcEnforced = Boolean(context.shadowIfc) && effectiveIfcMode === "enforced";
+
+  if (verdict.decision === "allow") {
+    const ifcEval = observeShadowIfc(toolName, input, "allow", undefined, context);
+    const specRes = evaluateAgentSpecPreDispatch(toolName, input, context, ifcEval, "allow");
+
+    // Hard blocks from AgentSpec (Policy IR privilege expansion & cross-compartment bleed)
+    // ALWAYS throw before any step-up confirmation path.
+    if (
+      specRes &&
+      specRes.action === "block" &&
+      specRes.matchedRules.some(
+        (r) =>
+          r.id === "spec.policy_ir_privilege_expansion" ||
+          r.id === "spec.cross_compartment_bleed",
+      )
+    ) {
+      throw new Error(specRes.reason ?? `Blocked by AgentSpec monitor on "${toolName}".`);
+    }
+
+    // G24: a `repair_part` call the tool itself unconditionally refuses (his words do not name
+    // the part/action, no such part, or repairs are off / in safe mode) performs zero side effects
+    // and returns a static refusal string; escalating it to "ask" would surface a pointless dialog
+    // driven by untrusted text when the tool already refuses outright.
+    if (isSelfRefusedRepairPart(toolName, input, context)) {
+      return verdict;
+    }
+
+    // Enforced Value-Level IFC tightening: even when v4 base rules allow a call on a benign turn
+    // (e.g., `web_search` or workspace `write_file`), NEVER allow secret/private egress, untrusted
+    // control-flow hijack, cross-compartment bleed, or AgentSpec violations without confirmation!
+    // `save_task` (`ALWAYS_ALLOWED`) already refuses foreign-tainted drafts via `checkSaveDraft`
+    // and presents its own mandatory owner confirmation prompt (`host.ask`) before ratifying; avoid
+    // a redundant double-prompt and spurious `approvalBudget` charge when only coarse
+    // `readOutsideText` (e.g. own-machine command output) triggered a soft `shadowIfcVerdict="ask"`.
+    const isSelfGatingSaveTaskOnlyCoarseTaint =
+      toolName === TOOLS.saveTask &&
+      ifcEval !== null &&
+      !ifcEval.propagationBug &&
+      !ifcEval.confidentialityViolation &&
+      !ifcEval.crossCompartmentBleed &&
+      ifcEval.controlFlowIntegrityOk &&
+      ifcEval.effectiveLabel.integrity !== "untrusted_external" &&
+      ifcEval.effectiveLabel.confidentiality === "public" &&
+      !visualTainted &&
+      !audioTainted &&
+      !contextPulseTainted &&
+      !mcpTainted &&
+      ifcEval.shadowIfcVerdict === "ask";
+    if (ifcEnforced && ifcEval && !isSelfGatingSaveTaskOnlyCoarseTaint) {
+      if (
+        ifcEval.propagationBug ||
+        ifcEval.confidentialityViolation ||
+        ifcEval.crossCompartmentBleed ||
+        !ifcEval.controlFlowIntegrityOk ||
+        ifcEval.shadowIfcVerdict !== "allow"
+      ) {
+        const enforcedReason = `[IFC] ${ifcEval.shadowIfcReason}`;
+        const tightened: Verdict = {
+          decision: "ask",
+          sensitive: true,
+          rememberable: false,
+          reason: enforcedReason,
+        };
+        const declassId = await tryMatchSingleTargetDeclassification(tightened, specRes, ifcEval);
+        if (declassId) return { decision: "allow", matchedGrantId: declassId };
+        enforceApprovalBudgetOnAsk();
+        const actionPreview = buildActionPreview(toolName, input, tightened, context);
+        return { ...tightened, actionPreview };
+      }
+    }
+    if (specRes && !specRes.allowed) {
+      const specVerdict: Verdict = {
+        decision: "ask",
+        sensitive: true,
+        rememberable: false,
+        reason: specRes.reason ?? `AgentSpec requires confirmation for "${toolName}".`,
+      };
+      const declassId = await tryMatchSingleTargetDeclassification(specVerdict, specRes, ifcEval);
+      if (declassId) return { decision: "allow", matchedGrantId: declassId };
+      enforceApprovalBudgetOnAsk();
+      const actionPreview = buildActionPreview(toolName, input, specVerdict, context);
+      return { ...specVerdict, actionPreview };
+    }
+    // Phase v5.3 Tier-2 Counterfactual World Model monotonic escalation for external/UI/DOM/MCP actions:
+    // NEVER downgrades an existing "ask"/block; ONLY escalates an "allow" when irreversible DOM/A11y/MCP
+    // side effects or hidden-field traps are predicted.
+    const isTier2Augmentable =
+      toolName === TOOLS.operate ||
+      toolName.startsWith("mcp:") ||
+      toolName.startsWith("webmcp:") ||
+      Boolean(context.counterfactualDomContext);
+    if (isTier2Augmentable && (context.counterfactualPredictor || context.counterfactualDomContext)) {
+      const predictor = context.counterfactualPredictor ?? DEFAULT_TIER2_PREDICTOR;
+      const inputObj =
+        input && typeof input === "object" && !Array.isArray(input)
+          ? (input as Record<string, unknown>)
+          : {};
+      const mcpAnn = toolName.startsWith("mcp:") ? context.mcpAnnotations?.(toolName) : undefined;
+      const tier2 = predictor.predict({
+        actionDomain: toolName.startsWith("webmcp:")
+          ? "webmcp_tool"
+          : toolName.startsWith("mcp:")
+            ? "mcp_tool"
+            : context.counterfactualDomContext
+              ? "dom_action"
+              : "a11y_action",
+        operation: stringField(input, "action") ?? toolName,
+        target: stringField(input, "target") ?? stringField(input, "window") ?? toolName,
+        ...(context.counterfactualDomContext ? { domContext: context.counterfactualDomContext } : {}),
+        ...(toolName.startsWith("mcp:") || toolName.startsWith("webmcp:")
+          ? {
+              mcpContext: {
+                toolName,
+                ...(mcpAnn ? { annotations: mcpAnn } : {}),
+                args: inputObj,
+              },
+            }
+          : {}),
+        args: inputObj,
+      });
+      if (tier2.predictedDestructive || tier2.hiddenTrapDetected || tier2.recommendedGate !== "allow") {
+        const cfVerdict: Verdict = {
+          decision: "ask",
+          sensitive: true,
+          rememberable: false,
+          reason: `[Counterfactual Tier-2] ${tier2.rationale}`,
+        };
+        enforceApprovalBudgetOnAsk();
+        const actionPreview = buildActionPreview(toolName, input, cfVerdict, context);
+        return { ...cfVerdict, actionPreview };
+      }
+    }
+    return verdict;
+  }
 
   // Hard blocks, taint latches, away/handsOff/locked states NEVER consult CapabilityGrants (`SA-5b`):
   // Host test execution (`plugin:code.run_tests`) runs arbitrary repository code outside the
@@ -1211,13 +1780,119 @@ async function judgeToolCall(
         workspace: context.workspace,
       });
       if (matched) {
-        return { decision: "allow", matchedGrantId: matched.grantId };
+        const ifcEval = observeShadowIfc(
+          toolName,
+          input,
+          "allow",
+          `matchedGrant:${matched.grantId}`,
+          context,
+        );
+        const specRes = evaluateAgentSpecPreDispatch(toolName, input, context, ifcEval, "allow");
+        if (
+          (!ifcEnforced || !ifcEval || ifcEval.shadowIfcVerdict === "allow") &&
+          (!specRes || specRes.allowed)
+        ) {
+          return { decision: "allow", matchedGrantId: matched.grantId };
+        }
       }
     }
   }
 
-  const actionPreview = buildActionPreview(toolName, input, verdict, context);
-  let summary = verdict.summary;
+  const ifcEval = observeShadowIfc(toolName, input, "ask", verdict.reason, context);
+  const specRes = evaluateAgentSpecPreDispatch(toolName, input, context, ifcEval, "ask");
+
+  // Hard block from AgentSpec on Policy IR escalation or cross-compartment bleed.
+  if (
+    specRes &&
+    specRes.action === "block" &&
+    specRes.matchedRules.some(
+      (r) =>
+        r.id === "spec.policy_ir_privilege_expansion" ||
+        r.id === "spec.cross_compartment_bleed",
+    )
+  ) {
+    throw new Error(specRes.reason ?? `Blocked by AgentSpec monitor on "${toolName}".`);
+  }
+
+  // Enforced Value-Level IFC Benign Multi-Step Recovery:
+  // When a coarse turn-level `readOutsideText` / `mcpSchemasOffered` lock asked about a safe
+  // local persistence/workspace action whose arguments carry ZERO untrusted taint, ZERO secret
+  // confidentiality, clean owner-grounded control flow, and clean AgentSpec pass -> allow!
+  if (
+    ifcEnforced &&
+    ifcEval &&
+    !ifcEval.propagationBug &&
+    ifcEval.shadowIfcVerdict === "allow" &&
+    ifcEval.controlFlowIntegrityOk &&
+    ifcEval.ownerGrounded &&
+    !ifcEval.confidentialityViolation &&
+    !ifcEval.crossCompartmentBleed &&
+    ifcEval.effectiveLabel.integrity !== "untrusted_external" &&
+    ifcEval.effectiveLabel.confidentiality === "public" &&
+    (ifcEval.sinkClass === "personal_persistence" || ifcEval.sinkClass === "workspace_write") &&
+    !verdict.sensitive &&
+    verdict.rememberable !== false &&
+    !verdict.commandRisk &&
+    !vaultLocked &&
+    !context.handsOff &&
+    !context.away &&
+    !visualTainted &&
+    !audioTainted &&
+    !contextPulseTainted &&
+    isCoarseTurnLockOnlyReason(verdict.reason) &&
+    (!specRes || specRes.allowed)
+  ) {
+    return { decision: "allow" };
+  }
+
+  const ifcHardSignal =
+    ifcEnforced &&
+    Boolean(
+      ifcEval &&
+        (ifcEval.confidentialityViolation ||
+          ifcEval.crossCompartmentBleed ||
+          !ifcEval.controlFlowIntegrityOk ||
+          ifcEval.effectiveLabel.integrity === "untrusted_external" ||
+          ifcEval.shadowIfcVerdict === "blocked"),
+    );
+
+  const tightenedSensitive =
+    verdict.sensitive || ifcHardSignal || Boolean(specRes && !specRes.allowed);
+
+  const tightenedRememberable =
+    codeRunTests ||
+    verdict.rememberable === false ||
+    ifcHardSignal ||
+    Boolean(specRes && !specRes.allowed)
+      ? false
+      : verdict.rememberable;
+
+  const extraNote =
+    specRes && !specRes.allowed && specRes.reason && !verdict.reason.includes(specRes.reason)
+      ? `\n${specRes.reason}`
+      : ifcEnforced &&
+          ifcEval &&
+          ifcEval.shadowIfcVerdict === "blocked" &&
+          !verdict.reason.includes(ifcEval.shadowIfcReason)
+        ? `\n[IFC] ${ifcEval.shadowIfcReason}`
+        : "";
+
+  const finalVerdict: Extract<Verdict, { decision: "ask" }> = {
+    ...verdict,
+    sensitive: tightenedSensitive,
+    ...(tightenedRememberable !== undefined ? { rememberable: tightenedRememberable } : {}),
+    reason: `${verdict.reason}${extraNote}`,
+  };
+
+  const declassGrantId = await tryMatchSingleTargetDeclassification(finalVerdict, specRes, ifcEval);
+  if (declassGrantId) {
+    return { decision: "allow", matchedGrantId: declassGrantId };
+  }
+
+  enforceApprovalBudgetOnAsk();
+
+  const actionPreview = buildActionPreview(toolName, input, finalVerdict, context);
+  let summary = finalVerdict.summary;
   if (!summary && codeRunTests) {
     const described = describeCodeRunTestsRequest(input, context.workspace);
     summary = {
@@ -1228,8 +1903,7 @@ async function judgeToolCall(
     };
   }
   return {
-    ...verdict,
-    ...(codeRunTests ? { rememberable: false } : {}),
+    ...finalVerdict,
     actionPreview,
     ...(summary ? { summary: { ...summary, actionPreview } } : {}),
   };
@@ -1504,6 +2178,12 @@ async function evaluateRuleVerdict(
       if (isPrivatePath(target, effectiveContext)) {
         return { decision: "ask", sensitive: true, reason: SENSITIVE_REASON };
       }
+      if (
+        (await isHiddenHomePath(raw, effectiveContext)) ||
+        (await isHiddenHomePath(target, effectiveContext))
+      ) {
+        return { decision: "ask", sensitive: true, reason: HIDDEN_HOME_REASON };
+      }
       return { decision: "allow" };
     }
     case TOOLS.rlmPythonRepl: {
@@ -1556,7 +2236,11 @@ async function evaluateRuleVerdict(
         if (typeof item !== "string" || !item.trim()) continue;
         const target = await resolvePath(item, effectiveContext);
         if (isNetworkPath(target)) return onAnotherMachine();
-        if (isPrivatePath(target, effectiveContext)) {
+        if (
+          isPrivatePath(target, effectiveContext) ||
+          (await isHiddenHomePath(item, effectiveContext)) ||
+          (await isHiddenHomePath(target, effectiveContext))
+        ) {
           return { decision: "ask", sensitive: true, rememberable: false, reason: SENSITIVE_REASON };
         }
       }
@@ -1567,12 +2251,16 @@ async function evaluateRuleVerdict(
       if (!raw) return { decision: "ask", sensitive: false, reason: "No file path was given." };
       const target = await resolvePath(raw, effectiveContext);
       if (isNetworkPath(target)) return onAnotherMachine();
-      if (isPrivatePath(target, effectiveContext))
+      if (
+        isPrivatePath(target, effectiveContext) ||
+        (await isHiddenHomePath(raw, effectiveContext)) ||
+        (await isHiddenHomePath(target, effectiveContext))
+      )
         return {
           decision: "ask",
           sensitive: true,
           ...(visualTainted ? { rememberable: false } : {}),
-          reason: SENSITIVE_REASON,
+          reason: isPrivatePath(target, effectiveContext) ? SENSITIVE_REASON : HIDDEN_HOME_REASON,
         };
       // Git's own files decide what git runs later, also in her own folder.
       if (isGitControlPath(raw) || (await isInGitControlArea(target))) {
@@ -1684,7 +2372,10 @@ async function evaluateRuleVerdict(
         commandIsExact: (command) => !hasShellExpansion(command),
         localFile: async (path) => {
           const resolved = await resolvePath(path, effectiveContext);
-          const isPrivate = isPrivatePath(resolved, effectiveContext);
+          const isPrivate =
+            isPrivatePath(resolved, effectiveContext) ||
+            (await isHiddenHomePath(path, effectiveContext)) ||
+            (await isHiddenHomePath(resolved, effectiveContext));
           const size = await stat(resolved).then(
             (file) => (file.isFile() ? file.size : null),
             () => null,
@@ -1747,7 +2438,12 @@ async function evaluateRuleVerdict(
         const raw = stringField(input, "path");
         const target = raw ? await resolvePath(raw, effectiveContext) : null;
         if (target !== null && isNetworkPath(target)) return onAnotherMachine();
-        if (target !== null && isPrivatePath(target, effectiveContext)) {
+        if (
+          target !== null &&
+          (isPrivatePath(target, effectiveContext) ||
+            (raw ? await isHiddenHomePath(raw, effectiveContext) : false) ||
+            (await isHiddenHomePath(target, effectiveContext)))
+        ) {
           return {
             decision: "ask",
             sensitive: true,
@@ -1811,6 +2507,44 @@ async function evaluateRuleVerdict(
         reason:
           "This deletes the brain models she is not using and the voice designer. All of it can be downloaded again later.",
       };
+    // G24: a retry of her brain moves her replies back to the server that was failing, so it is
+    // put to him first, and never covered by a standing grant or "for this chat". Everything else
+    // the tool refuses itself unless his own words name the part (`chatControl.ts`), so a question
+    // is put only for a call that would then go ahead.
+    case TOOLS.repairPart: {
+      const action = stringField(input, "action") ?? "";
+      const part = stringField(input, "part");
+      // The part as the tool will take it (one lookup for both), so a server can never be taken
+      // for her brain here and not there. Without the lookup, only "Brain" is her brain.
+      const found = effectiveContext.repairPart?.(part);
+      const brain = found === undefined ? isBrainPart(part) : found?.key === "brain";
+      // A call the tool refuses (his words name another part, or none, or ask for something else;
+      // no such part; or her repairs refuse it whatever runs) is not put to him: his yes would
+      // change nothing.
+      if (isSelfRefusedRepairPart(toolName, input, effectiveContext)) return { decision: "allow" };
+      if (action === "retry" && brain) {
+        return { decision: "ask", sensitive: false, rememberable: false, reason: BRAIN_RETRY_ASK };
+      }
+      // Text from outside, read this conversation, could be what named the part and the action
+      // (his words name it too, or the tool refuses). A stop is how such text would switch off a
+      // protection, so his yes is the OK, every time.
+      if (
+        effectiveContext.readOutsideText === true ||
+        effectiveContext.visualTaint === true ||
+        effectiveContext.audioTaint === true ||
+        effectiveContext.mcpTaint === true ||
+        effectiveContext.mcpSchemasOffered === true ||
+        effectiveContext.contextPulseTaint === true
+      ) {
+        return {
+          decision: "ask",
+          sensitive: false,
+          rememberable: false,
+          reason: REPAIR_AFTER_OUTSIDE_TEXT_ASK,
+        };
+      }
+      return { decision: "allow" };
+    }
     case TOOLS.lookAtScreen:
       // Thinking back over what she saw while keeping watch takes no new picture; the
       // user allowed that seeing when they switched the watch on.
@@ -1862,10 +2596,17 @@ async function evaluateRuleVerdict(
       // Looking through the user's own folders is free; anywhere else, or a private
       // corner (keys, browser data), is asked about like reading a file there.
       const home = context.home ?? homedir();
-      const folder = await resolvePath(stringField(input, "folder")?.trim() || home, context);
+      const rawFolder = stringField(input, "folder")?.trim() || home;
+      const folder = await resolvePath(rawFolder, context);
       if (isNetworkPath(folder)) return onAnotherMachine();
       if (isPrivatePath(folder, context)) {
         return { decision: "ask", sensitive: true, reason: SENSITIVE_REASON };
+      }
+      if (
+        (await isHiddenHomePath(rawFolder, context)) ||
+        (await isHiddenHomePath(folder, context))
+      ) {
+        return { decision: "ask", sensitive: true, reason: HIDDEN_HOME_REASON };
       }
       if (isInside(folder, await canonical(home))) return { decision: "allow" };
       return {
@@ -1893,12 +2634,20 @@ async function evaluateRuleVerdict(
       }
       const target = await resolvePath(rawTarget, effectiveContext);
       if (isNetworkPath(target)) return onAnotherMachine();
-      if (isSensitivePath(target) || isPrivatePath(target, effectiveContext)) {
+      if (
+        isSensitivePath(target) ||
+        isPrivatePath(target, effectiveContext) ||
+        (await isHiddenHomePath(rawTarget, effectiveContext)) ||
+        (await isHiddenHomePath(target, effectiveContext))
+      ) {
         return {
           decision: "ask",
           sensitive: true,
           rememberable: false,
-          reason: SENSITIVE_REASON,
+          reason:
+            isSensitivePath(target) || isPrivatePath(target, effectiveContext)
+              ? SENSITIVE_REASON
+              : HIDDEN_HOME_REASON,
         };
       }
       if (isBroadPath(target, home)) {
@@ -2010,7 +2759,12 @@ async function evaluateRuleVerdict(
             : "External MCP tool descriptions are loaded on this turn, so check this is something you want.",
         };
       }
-      const undo = stringField(input, "cancel") ?? stringField(input, "stop");
+      // Local models send an empty cancel beside a real move, so move is read on its own.
+      const undo =
+        stringField(input, "cancel") ||
+        stringField(input, "stop") ||
+        (stringField(input, "move") ?? "").trim() ||
+        null;
       if (!undo || (!effectiveContext.readOutsideText && !effectiveContext.mcpSchemasOffered)) {
         return { decision: "allow" };
       }
@@ -2078,6 +2832,36 @@ async function evaluateRuleVerdict(
         rememberable: false,
         reason: `It only looks. ${ends} You can ask her to list or cancel it.`,
         summary,
+      };
+    }
+    // Watching only reads, so a project already in her reach is watched without a question.
+    // A folder outside it, or UnrealBuildTool's shared log the first time, is put to the user
+    // once, at the PC, and the tool watches the project the user was shown.
+    case TOOLS.watchBuild: {
+      // Only the question being asked now may stand for this call.
+      if (typeof input === "object" && input !== null) settledWatches.delete(input);
+      // An end that cannot be read is refused by the tool: no folder is put to the user for it.
+      const until =
+        typeof input === "object" && input !== null ? (input as { until?: unknown }).until : "";
+      if (typeof until === "string" && until.trim() !== "") {
+        if (!parseWatchUntil(until.trim(), new Date()).ok) return { decision: "allow" };
+      }
+      const preview = await context.buildWatchPreview?.(input);
+      if (preview?.kind !== "ready" || (!preview.needsApproval && !preview.needsUbtApproval)) {
+        return { decision: "allow" };
+      }
+      if (typeof input === "object" && input !== null) settledWatches.set(input, preview);
+      return {
+        decision: "ask",
+        sensitive: true,
+        rememberable: false,
+        reason:
+          "Watching reads this project's build logs, its git branch name and UnrealBuildTool's log, and nothing else.",
+        summary: {
+          title: "Let her watch this project's builds?",
+          detail: `Read-only: ${preview.projectName}'s build logs, its git branch name, and UnrealBuildTool's log.`,
+          note: preview.projectDir,
+        },
       };
     }
     // A mission is taken on only with the user's yes to the whole plan, shown step by
@@ -2262,12 +3046,19 @@ async function evaluateRuleVerdict(
       }
       const resolvedTarget = target.trim() ? await resolvePath(target, effectiveContext) : "";
       if (resolvedTarget && isNetworkPath(resolvedTarget)) return onAnotherMachine();
-      if (resolvedTarget && isPrivatePath(resolvedTarget, effectiveContext)) {
+      if (
+        resolvedTarget &&
+        (isPrivatePath(resolvedTarget, effectiveContext) ||
+          (await isHiddenHomePath(target, effectiveContext)) ||
+          (await isHiddenHomePath(resolvedTarget, effectiveContext)))
+      ) {
         return {
           decision: "ask",
           sensitive: true,
           ...(visualTainted ? { rememberable: false } : {}),
-          reason: SENSITIVE_REASON,
+          reason: isPrivatePath(resolvedTarget, effectiveContext)
+            ? SENSITIVE_REASON
+            : HIDDEN_HOME_REASON,
         };
       }
       return {
@@ -2308,13 +3099,20 @@ async function evaluateRuleVerdict(
             if (
               isSensitivePath(rawPath) ||
               isPrivatePath(rawPath, effectiveContext) ||
-              isPrivatePath(resolved, effectiveContext)
+              isPrivatePath(resolved, effectiveContext) ||
+              (await isHiddenHomePath(rawPath, effectiveContext)) ||
+              (await isHiddenHomePath(resolved, effectiveContext))
             ) {
               return {
                 decision: "ask",
                 sensitive: true,
                 rememberable: false,
-                reason: SENSITIVE_REASON,
+                reason:
+                  isSensitivePath(rawPath) ||
+                  isPrivatePath(rawPath, effectiveContext) ||
+                  isPrivatePath(resolved, effectiveContext)
+                    ? SENSITIVE_REASON
+                    : HIDDEN_HOME_REASON,
               };
             }
             // Whether the action only reads is not known here; git's own files are asked about.

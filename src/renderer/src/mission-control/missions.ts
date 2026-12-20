@@ -1,6 +1,8 @@
 import type { MissionControlAction, MissionDagView } from "../../../shared/missionControl.ts";
 import type { MissionInboxSnapshot } from "../../../shared/missionInbox.ts";
+import type { DurableHtnSnapshotView } from "../../../shared/v83DurableHtnIpc.ts";
 import { renderAgentQueuePanel, type AgentQueueViewItem } from "./agentQueue.ts";
+import { renderDurableHtnPanel, type DurableHtnPanelActions } from "./durableHtnPanel.ts";
 import { renderMissionInboxPanel } from "./missionInbox.ts";
 import { renderWorkflowsPanel, type WorkflowViewItem } from "./workflows.ts";
 import { renderWorkspacesPanel, type WorkspaceViewItem } from "./workspaces.ts";
@@ -10,6 +12,8 @@ export interface MissionsPanelExtraData {
   agentQueue?: readonly AgentQueueViewItem[];
   workspaces?: readonly WorkspaceViewItem[];
   workflows?: readonly WorkflowViewItem[];
+  durableHtn?: DurableHtnSnapshotView | null;
+  durableHtnActions?: DurableHtnPanelActions;
 }
 
 interface MissionControlBridgeApi {
@@ -123,6 +127,8 @@ export function renderMissionsPanel(
   extra?: MissionsPanelExtraData,
 ): void {
   container.replaceChildren();
+  const durableHtnHost = el("div");
+  container.appendChild(durableHtnHost);
   const inboxHost = el("div");
   container.appendChild(inboxHost);
   const missionsSection = el("div");
@@ -244,6 +250,9 @@ export function renderMissionsPanel(
   };
 
   const renderExtra = (data: MissionsPanelExtraData): void => {
+    if (data.durableHtn !== undefined || data.durableHtnActions) {
+      renderDurableHtnPanel(durableHtnHost, data.durableHtn, data.durableHtnActions);
+    }
     if (data.missionInbox) {
       renderMissionInboxPanel(inboxHost, data.missionInbox, {
         onWhereWereWe: (id) => dispatchMultiplex(id, "inbox:where_were_we"),
@@ -278,6 +287,7 @@ export function renderMissionsPanel(
         onRun: (id) => dispatchMultiplex(id, "workflow:run"),
         onCancel: (id) => dispatchMultiplex(id, "workflow:cancel"),
         onRatify: (id) => dispatchMultiplex(id, "workflow:ratify"),
+        onRemove: (id) => dispatchMultiplex(id, "workflow:remove"),
         onExport: (id) => dispatchMultiplex(id, "workflow:export"),
       });
     }

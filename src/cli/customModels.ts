@@ -90,6 +90,7 @@ export const CUSTOM_MODELS_SUBCOMMANDS = new Set([
   "bind-local",
   "bind-endpoint",
   "vram",
+  "recommend",
 ]);
 
 export function isCustomModelsSubcommand(sub: string | undefined): boolean {
@@ -101,7 +102,8 @@ export const CUSTOM_MODELS_HELP_LINES: readonly string[] = [
   "  astra models import-hf <repoId|url> [--file <gguf>] [--quant <q>] [--sha256 <hex>] [--name <label>] [--revision <rev>] [--activate] [--yes] [--json]",
   "  astra models bind-local <ggufPath> [--name <label>] [--sha256 <hex>] [--activate] [--json]",
   "  astra models bind-endpoint <baseUrl> --model <modelName> [--name <label>] [--api-key-env <var>] [--activate] [--json]",
-  "  astra models vram [--set <auto|8gb|12gb|16gb|24gb|32gb|enterprise>] [--ram-cap-mb <mb>] [--json]",
+  "  astra models recommend [--verbose] [--json]   (plain-English local brain recommendation for this computer)",
+  "  astra models vram [--set <auto|8gb|12gb|16gb|24gb|32gb|enterprise>] [--ram-cap-mb <mb>] [--verbose] [--json]",
 ];
 
 // --- Hugging Face Repo Tree GGUF Resolver (SSRF-Hardened) ----------------
@@ -482,22 +484,34 @@ function formatPreflightReport(
   return `${lines.join("\n")}\n`;
 }
 
-function formatVramProfileOutput(data: HardwareRecommendProfileResponse): string {
+const PLAIN_TIER_HEADLINES: Record<string, string> = {
+  small: "Small — fast, lightweight local responses",
+  standard: "Standard — balanced speed and everyday capability",
+  large: "Large — high-accuracy reasoning and longer memory",
+  xl: "Workstation — maximum local reasoning capacity",
+};
+
+function formatVramProfileOutput(
+  data: HardwareRecommendProfileResponse,
+  options?: { verbose?: boolean },
+): string {
   const { recommendation: rec, snapshot: snap } = data;
   const primaryMark = rec.profile.primaryTarget ? " [PRIMARY TARGET]" : "";
+  const headline = PLAIN_TIER_HEADLINES[rec.recommendedBrainTier] ?? rec.recommendedBrainTier;
   const lines: string[] = [
-    `VRAM Budget Profile & ResourceGovernor Snapshot:`,
-    `  Configured profile: ${data.configuredProfile} (resolved tier: ${rec.tier}${primaryMark}, source: ${rec.source})`,
-    `  Tier label:         ${rec.profile.label}`,
-    `  Summary:            ${rec.profile.summary}`,
-    `  GPU VRAM:           total ${(snap.totalVramBytes / GIB).toFixed(2)} GiB | free ${(rec.freeVramBytes / GIB).toFixed(2)} GiB | allocated ${(snap.allocatedVramBytes / GIB).toFixed(2)} GiB`,
-    `  Host CPU RAM:       total ${(snap.systemRamBytes / GIB).toFixed(2)} GiB | RSS cap ${(snap.cpuRamCapBytes / GIB).toFixed(2)} GiB | current RSS ${(snap.currentRssBytes / GIB).toFixed(2)} GiB`,
-    `  Recommended brain:  ${rec.recommendedBrainTier} (${rec.recommendedBrainPresetId}), context ${rec.profile.recommendedContextSize}, Q8_0 lean KV=${rec.profile.recommendedLeanKv ? "on" : "off"}`,
-    `  Vision sidecar:     ${rec.recommendedVisionModelId} (GPU if free VRAM >= ${rec.profile.visionMinFreeGpuVramGb.toFixed(1)} GiB, else CPU -ngl 0)`,
-    `  GPU TTS:            ${rec.allowGpuTts ? `allowed (headroom ${rec.profile.gpuTtsHeadroomGb.toFixed(1)} GiB)` : "CPU-only on this tier"}`,
-    `  Stage yield mode:   ${snap.stageYieldMode} (yield recommended=${rec.stageYieldRecommended ? "yes" : "no"})`,
-    `  Tracked slots:      ${snap.slots.length} | Pooled ONNX sessions: ${snap.onnxSessions.length}`,
+    `Recommended brain: ${headline} (${rec.recommendedBrainPresetId})`,
+    `  Memory profile:     ${data.configuredProfile} (resolved tier: ${rec.tier}${primaryMark}, source: ${rec.source})`,
+    `  GPU memory:         total ${(snap.totalVramBytes / GIB).toFixed(2)} GiB | free ${(rec.freeVramBytes / GIB).toFixed(2)} GiB | allocated ${(snap.allocatedVramBytes / GIB).toFixed(2)} GiB`,
+    `  System RAM:         total ${(snap.systemRamBytes / GIB).toFixed(2)} GiB | RSS cap ${(snap.cpuRamCapBytes / GIB).toFixed(2)} GiB | current RSS ${(snap.currentRssBytes / GIB).toFixed(2)} GiB`,
+    `  Details:            tier=${rec.recommendedBrainTier}, context=${rec.profile.recommendedContextSize.toLocaleString()} tokens, memory=${rec.profile.recommendedLeanKv ? "lean" : "standard"}, vision=${rec.recommendedVisionModelId} (GPU if >= ${rec.profile.visionMinFreeGpuVramGb.toFixed(1)} GiB free, else CPU), voice=${rec.allowGpuTts ? `GPU allowed (${rec.profile.gpuTtsHeadroomGb.toFixed(1)} GiB headroom)` : "CPU-only"}`,
   ];
+  if (options?.verbose) {
+    lines.push(
+      `  Technical profile:  ${rec.profile.label}`,
+      `  Budget summary:     ${rec.profile.summary}`,
+      `  KV / runtime:       Q8_0 lean KV=${rec.profile.recommendedLeanKv ? "on" : "off"} | stage yield=${snap.stageYieldMode} (recommended=${rec.stageYieldRecommended ? "yes" : "no"}) | slots=${snap.slots.length} | ONNX sessions=${snap.onnxSessions.length}`,
+    );
+  }
   if (rec.warnings.length > 0) {
     lines.push(`  Warnings:`);
     for (const w of rec.warnings) {
@@ -556,8 +570,9 @@ export async function runCustomModelsCommand(ctx: CustomModelsCliContext): Promi
       dnsLookup: overrides?.dnsLookup,
     });
 
-  // 1. `astra models vram [--set <profile>] [--ram-cap-mb <mb>] [--json]`
-  if (sub === "vram") {
+  // 1. `astra models recommend|vram [--set <profile>] [--ram-cap-mb <mb>] [--verbose] [--json]`
+  if (sub === "vram" || sub === "recommend") {
+    const verbose = flags["verbose"] === true;
     const setRaw = stringFlag(flags, "set") ?? stringFlag(flags, "profile");
     let vramBudgetProfile: HardwareRecommendProfileRequest["vramBudgetProfile"];
     if (setRaw !== undefined) {
@@ -594,7 +609,7 @@ export async function runCustomModelsCommand(ctx: CustomModelsCliContext): Promi
     if (asJson) {
       out.write(`${JSON.stringify({ via, ...result }, null, 2)}\n`);
     } else {
-      out.write(formatVramProfileOutput(result));
+      out.write(formatVramProfileOutput(result, { verbose }));
     }
     return 0;
   }

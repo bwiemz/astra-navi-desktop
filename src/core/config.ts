@@ -13,6 +13,11 @@ import { isStrictLoopbackHost, validateListenerBindHost } from "./listenerSecuri
 import { MAX_MCP_SERVERS, McpServerConfigSchema, type McpServerConfig } from "./mcpClient.ts";
 import { openNoFollow } from "./noFollowOpen.ts";
 import {
+  MAX_VOCABULARY_ENTRIES,
+  VocabularyEntrySchema,
+  type VocabularyEntry,
+} from "./vocabulary.ts";
+import {
   CONFIG_REJECTED_FILE,
   CONFIG_SEALED_FILE,
   getAtConfigPath,
@@ -25,6 +30,7 @@ import {
 } from "./sealedConfig.ts";
 import { ALL_OPENAI_SERVER_PRESET_IDS } from "../shared/openaiPresets.ts";
 import { extractSafeLegacyFirstWordAlias, sanitizeLegacyWakeAliases } from "./wakeName.ts";
+import { IFC_ENFORCEMENT_MODES, type IfcEnforcementMode } from "./shadowIfc.ts";
 
 const CalendarSchema = z.object({
   name: z
@@ -116,6 +122,12 @@ export const ConfigSchema = z.object({
    */
   fittingTools: z.boolean().default(false),
   /**
+   * Phase v7.0 2-tier immutable deferred tool scaling (`tool_search` + `invoke_tool` in `< 2,200`
+   * Tier-0 prefix tokens): `"auto"` engages automatically at `>= 100` tools, `"on"` engages at
+   * `> 45` tools, `"off"` keeps legacy flat routing.
+   */
+  deferredToolCatalog: z.enum(["auto", "on", "off"]).default("auto"),
+  /**
    * Write the record of each reply (what was asked, the tools on offer, each call and its
    * answer, what she said, which checks stepped in) to a file in her data folder. The
    * last few are always kept in memory for the page that shows them; this keeps them
@@ -139,9 +151,12 @@ export const ConfigSchema = z.object({
       /**
        * Local GGUF inference engine preference (`"auto"` promotes managed loopback `llama-server`
        * when both a verified `llama-server` binary and local GGUF exist on disk, falling back to
-       * built-in `node-llama-cpp` otherwise; backed by §23 live 212-case `PROMOTE` gate).
+       * built-in `node-llama-cpp` otherwise; backed by §24 live 212-case `PROMOTE` gate).
        */
       localEngine: z.enum(["auto", "llama-server", "node-llama-cpp"]).optional(),
+      /** v8.2 Execution Engine profile (gated; falls back to speculative-ar-default) + opt-in RWKV-7 GGUF. */
+      executionEngineProfile: z.enum(["speculative-ar-default", "lumine2-streaming", "rwkv7-o1-recurrent", "block-diffusion-optin"]).optional(),
+      rwkvModelPath: z.string().max(400).optional(),
       /**
        * Managed local loopback `llama-server` backend (`R-7`).
        * Binds strictly to `127.0.0.1` with a per-launch random bearer token and optional `--mmproj`.
@@ -224,6 +239,24 @@ export const ConfigSchema = z.object({
        * setting when speech recognition keeps mishearing her name in your voice.
        */
       otherNames: z.array(z.string().max(40)).max(5).default([]),
+      /**
+       * Words he taught her in Settings: how they are spelled, misheard and said. One entry
+       * that will not do is left out by itself; it must not cost the other voice settings.
+       */
+      vocabulary: z
+        .preprocess(
+          (given) =>
+            Array.isArray(given)
+              ? given
+                  .flatMap((entry) => {
+                    const taken = VocabularyEntrySchema.safeParse(entry);
+                    return taken.success ? [taken.data] : [];
+                  })
+                  .slice(0, MAX_VOCABULARY_ENTRIES)
+              : [],
+          z.array(VocabularyEntrySchema).max(MAX_VOCABULARY_ENTRIES),
+        )
+        .default([]),
       /** With the microphone on, only answer speech that starts with her name. */
       needsName: z.boolean().default(false),
       /** When she speaks her replies: only when you spoke to her, always, or never. */
@@ -236,10 +269,32 @@ export const ConfigSchema = z.object({
       omniAudioEar: z.boolean().optional(),
       /** Opt-in full-duplex Talker-Reasoner spoken turn orchestrator (preserves MCP10 & OutcomeLedger; off by default). */
       talkerReasoner: z.boolean().optional(),
+      /** Smart Turn v3 semantic endpointing completion threshold (`0.35..0.95`, default `0.65`). */
+      smartTurnThreshold: z.number().min(0.35).max(0.95).optional(),
+      /** Emit subtle non-interrupting avatar backchannel nods on Smart Turn v3 hesitation holds (`> 600 ms`, default `true`). */
+      smartTurnHoldNod: z.boolean().optional(),
+      /** Phase v8.1 Policy-Split Thinker-Talker full-duplex voice settings (Hibiki/Mimi BYO opt-in default OFF). */
+      duplexVoice: z
+        .object({
+          enabled: z.boolean().default(true),
+          bargeIn: z.boolean().default(true),
+          speechEndpointUrl: z.string().max(240).default(""),
+          hibikiMimiByoOptIn: z.boolean().default(false),
+          noisyRoomAutoFallback: z.boolean().default(true),
+          preferredTalkerMode: z.enum(["auto", "http-audio-speech", "apache2-pcm-cascade"]).default("auto"),
+        })
+        .optional(),
     })
     .prefault({}),
   /** Her hands are off the controls: she can look things up and talk, and change nothing. */
   handsOff: z.boolean().default(false),
+  /**
+   * Phase v5.1 Value-Level Information Flow Control (`CaMeL`/`FIDES`) enforcement mode.
+   * - `"enforced"` (default): active dual-lattice control-flow integrity + confidentiality enforcement.
+   * - `"shadow"`: strictly non-enforcing observation alongside v4 turn-level taint lock.
+   * - `"legacy_turn_lock"`: instant kill-switch fallback to v4 coarse turn-level taint lock.
+   */
+  ifcEnforcementMode: z.enum(IFC_ENFORCEMENT_MODES).default("enforced"),
   /** When the app was first started: the day the two of them met. */
   firstMetAt: z.string().nullable().default(null),
   /** Keep past conversations on this computer so she can look back at what was said. */
@@ -261,6 +316,15 @@ export const ConfigSchema = z.object({
       llamaServerPath: z.string().max(300).default(""),
       /** Optional user-run loopback multimodal server (http://127.0.0.1:<port>) instead of managed spawn. */
       visionEndpoint: z.string().max(240).default(""),
+      /**
+       * Phase v7.2 visual grounding sidecar tier:
+       * - `"brain-mmproj-2pass"` (default, +0 GB VRAM): active multimodal brain + 2-pass native-DPI crop.
+       * - `"gta1-7b"`: SPDX-verified Apache-2.0 GTA1-7B GGUF opt-in specialist (~4.5 GB VRAM).
+       * - `"ui-tars-1.5-7b"`: SPDX-verified Apache-2.0 UI-TARS-1.5-7B GGUF opt-in specialist (~4.7 GB VRAM).
+       */
+      groundingTier: z
+        .enum(["brain-mmproj-2pass", "gta1-7b", "ui-tars-1.5-7b"])
+        .default("brain-mmproj-2pass"),
     })
     .prefault({}),
   hands: z
@@ -321,6 +385,16 @@ export const ConfigSchema = z.object({
       fadeSeconds: z.number().min(2).max(20).default(6),
     })
     .prefault({}),
+  /**
+   * Self-repair: the supervisor repairs one of her own parts when it breaks, and tells the
+   * user only after `maxAttempts` tries have failed.
+   */
+  selfRepair: z
+    .object({
+      enabled: z.boolean().default(true),
+      maxAttempts: z.number().int().min(3).max(20).default(10),
+    })
+    .prefault({}),
   notices: z
     .object({
       /**
@@ -364,8 +438,30 @@ export const ConfigSchema = z.object({
       /** Other devices on the home network may talk to her through a page she serves. */
       station: z.boolean().default(false),
       stationPort: z.number().int().min(1024).max(65535).default(47821),
+      /** Opt-in strict X25519MLKEM768-only TLS on Station (default false for phone/browser TLS 1.3 compat). */
+      stationStrictPqcOnly: z.boolean().default(false),
       /** Reminders are also sent to the paired phone (KDE Connect) when one is in reach. */
       pingPhone: z.boolean().default(false),
+    })
+    .prefault({}),
+  /** Non-secret metadata tracking active sovereign recovery shard backups (ZERO secret bytes). */
+  sovereignRecovery: z
+    .object({
+      slip39Backup: z
+        .object({
+          fingerprintSha256: z.string().regex(/^[0-9a-f]{64}$/),
+          identifier: z.number().int().min(0).max(65535),
+          groupThreshold: z.number().int().min(1).max(16),
+          groupCount: z.number().int().min(1).max(16),
+          groups: z
+            .array(z.object({ label: z.string().max(64), memberThreshold: z.number().int().min(1).max(16), memberCount: z.number().int().min(1).max(16) }))
+            .max(16),
+          extendable: z.boolean(),
+          hasPassphrase: z.boolean(),
+          createdAt: z.string().max(64),
+        })
+        .nullable()
+        .default(null),
     })
     .prefault({}),
   /**
@@ -407,6 +503,8 @@ export const ConfigSchema = z.object({
       kokoro: z.boolean().default(false),
       /** Qwen3-TTS, which the optional Python voice downloads itself the first time it speaks. */
       qwenTts: z.boolean().default(false),
+      /** nli-deberta-v3-xsmall-ONNX, which verifies reply spans on CPU against live turn evidence. */
+      nliSpanVerifier: z.boolean().default(false),
     })
     .prefault({}),
   /** While on, she only speaks first about things you asked for (reminders, jobs you started). */
@@ -480,6 +578,11 @@ export const ConfigSchema = z.object({
   /** Caps 3D stage FPS and resolution scaling for battery-conscious laptops. */
   lowPowerStage: z.boolean().default(false),
   /**
+   * "Full frame rate on any refresh rate" (G28): average frame pacing for the stage, so a 144 or
+   * 165 Hz display gets the full rate instead of 48 or 55. Off by default; low power wins.
+   */
+  stageFullFrameRate: z.boolean().default(false),
+  /**
    * Opt-in local webcam presence & gentle head-parallax tracking on the real stage.
    * Strictly off by default; frames stay in volatile renderer RAM only (zero disk writes, zero network egress).
    */
@@ -496,6 +599,8 @@ export const ConfigSchema = z.object({
    * Strictly off by default; pauses & restores on Hands-Off, Game Mode, fullscreen, lock, or private windows.
    */
   windowPerching: z.boolean().default(false),
+  /** She flies to the window her tools are working in, and reaches for the control. On by default; off keeps her where she is. */
+  goWhereSheWorks: z.boolean().default(true),
   /** Per-model camera zoom/offset and lighting/outline framing keyed by model hash. */
   avatarFraming: z
     .record(
@@ -511,12 +616,25 @@ export const ConfigSchema = z.object({
         .prefault({}),
     )
     .default({}),
+  /** "These two" (8A): marking two things he selected. Nothing here is ever turned on by her. */
+  theseTwo: z
+    .object({
+      /** Keep the accessibility switch on while she runs, so Firefox selections can be read. Off by default. */
+      keepAccessibilityOn: z.boolean().default(false),
+      /** The one-time line about Chrome's accessibility flag has been said. */
+      chromeNoteShown: z.boolean().default(false),
+    })
+    .prefault({}),
   /** Global desktop shortcuts (Electron Accelerator format, empty = unbound). */
   hotkeys: z
     .object({
       pushToTalk: z.string().max(40).default("CommandOrControl+Shift+Space"),
       summonHide: z.string().max(40).default("Alt+Shift+A"),
       clickThrough: z.string().max(40).default(""),
+      /** "These two" (8A): marks what he selected, A then B. */
+      markSelection: z.string().max(40).default("Alt+Shift+M"),
+      /** "These two": forgets both marks. Unbound unless he picks one. */
+      dismissMarks: z.string().max(40).default(""),
     })
     .prefault({}),
   /** Hardware VRAM budget tier override & host CPU RAM RSS cap tuning (`ResourceGovernor`). */
@@ -862,6 +980,18 @@ export const ConfigSchema = z.object({
     })
     .prefault({}),
   /**
+   * Phase v7.1 Track 2: Opt-In Privacy-Safe Visual Episodic Memory (`screenTimeline.ts` v2).
+   * Strictly Default OFF (`enabled: false`, `visualThumbnailsEnabled: false`), zero cold-boot writes.
+   */
+  visualEpisodic: z
+    .object({
+      enabled: z.boolean().default(false),
+      visualThumbnailsEnabled: z.boolean().default(false),
+      visualRetentionDays: z.number().int().min(7).max(30).default(7),
+      maxThumbnailRingMiB: z.number().int().min(1).max(256).default(256),
+    })
+    .prefault({}),
+  /**
    * Opt-in SA-8 Read-Only-First Live Personal Connectors (Draft-Only IMAP/JMAP Email,
    * Read-Only CalDAV Calendar, Pinned Read-Only GitHub Triage, Local Obsidian/Markdown VaultRagIndex).
    * Strictly OFF by default (`enabled: false`), local-only, and credentials sealed write-only.
@@ -1087,6 +1217,20 @@ export const ConfigSchema = z.object({
     })
     .prefault({}),
   /**
+   * Phase v7.3 Truthfulness, Single-Pass Conformal Calibration, Non-Receipt Anti-Sycophancy &
+   * Prefix GBNF Mood-Tag Grammar controls (`CLM-180`).
+   */
+  truthfulness: z
+    .object({
+      onnxSpanVerifierEnabled: z.boolean().default(true),
+      singlePassAbstentionEnabled: z.boolean().default(true),
+      conformalAlpha: z.number().min(0.01).max(0.25).default(0.05),
+      abstentionInflationCeiling: z.number().min(0.01).max(0.1).default(0.03),
+      antiSycophancyMode: z.enum(["off", "balanced", "strict"]).default("balanced"),
+      prefixMoodGbnfEnabled: z.boolean().default(true),
+    })
+    .prefault({}),
+  /**
    * Opt-in Overnight Self-Distillation Fine-Tuning (SDFT) QLoRA adaptation (`H2.2`):
    * Strictly OFF by default (`enabled: false`); runs ONLY when away, on AC power, idle, no game active,
    * GPU cool, and SA-4 taint-clean, with Ed25519 signing and 1-click atomic rollback.
@@ -1110,7 +1254,14 @@ export const ConfigSchema = z.object({
   stage: z
     .object({
       oculesicsGaze: z.boolean().default(true),
+      prosodyChoreographyEnabled: z.boolean().default(true),
       neuralFaceGesture: z.boolean().default(false),
+      byoGestureBeat2Ack: z.boolean().default(false),
+      xrHudEnabled: z.boolean().default(true),
+      xrAmbientGesturesEnabled: z.boolean().default(true),
+      xrAmbientMinDwellMs: z.number().int().min(250).max(5_000).default(250),
+      xrAmbientMinConfidence: z.number().min(0.5).max(0.99).default(0.75),
+      spatialObjectMemoryEnabled: z.boolean().default(false),
       audio2faceEndpoint: z
         .string()
         .max(300)
@@ -1157,6 +1308,21 @@ export const ConfigSchema = z.object({
           },
         )
         .default(""),
+    })
+    .prefault({}),
+  /** Phase v7.5 Real-Time Reflex & Input settings (Wayland dual-tier takeover, HUD overlay, live TunableParams). */
+  realtimeReflex: z
+    .object({
+      waylandTakeoverTier: z.enum(["zero_priv", "evdev_opt_in"]).default("zero_priv"),
+      hudOverlayEnabled: z.boolean().default(true),
+      s0ReflexEnabled: z.boolean().default(true),
+      s1ActionDslEnabled: z.boolean().default(true),
+      nightWatchEnabled: z.boolean().default(true),
+      coinBias: z.number().finite().min(0).max(1).default(0.15),
+      safetyMarginPx: z.number().finite().min(4).max(160).default(18),
+      pauseOnPopup: z.boolean().default(true),
+      leadTimeMs: z.number().finite().min(0).max(80).default(16),
+      dodgeThresholdTtcMs: z.number().finite().min(30).max(500).default(240),
     })
     .prefault({}),
 });
@@ -1336,6 +1502,9 @@ function checkMcpServers(
   return { ok: true, servers };
 }
 
+/** Said when a config path or call tries to change the words she knows. */
+export const VOCABULARY_SETTINGS_ONLY = "The words she knows are changed only from Settings.";
+
 export interface RemoteConfigBacking {
   update(patch: Partial<Config>): Promise<void>;
 }
@@ -1355,6 +1524,8 @@ export class ConfigStore {
   private sealedLoaded = false;
   /** Optional remote daemon backing when Electron attaches to an existing headless AstraDaemon. */
   private remoteBacking: RemoteConfigBacking | null = null;
+  /** Most recent reason recorded by `rollbackIfcToLegacyTurnLock()`, if triggered on this store. */
+  private lastIfcRollbackReason: string | null = null;
 
   constructor(file: string) {
     this.file = file;
@@ -1685,13 +1856,41 @@ export class ConfigStore {
     return this.current;
   }
 
+  get ifcRollbackReason(): string | null {
+    return this.lastIfcRollbackReason;
+  }
+
+  /**
+   * Emergency instant kill-switch: immediately rolls back `ifcEnforcementMode` to
+   * `"legacy_turn_lock"` synchronously in memory (zero restart required) and persists
+   * when storage is unlocked/writable.
+   */
+  rollbackIfcToLegacyTurnLock(reason?: string): Promise<void> {
+    const mode: IfcEnforcementMode = "legacy_turn_lock";
+    this.lastIfcRollbackReason =
+      typeof reason === "string" && reason.trim().length > 0 ? reason.trim() : "manual_kill_switch";
+    this.current = { ...this.current, ifcEnforcementMode: mode };
+    this.onChange?.();
+    if (this.sealed !== null && !this.sealedLoaded) {
+      return Promise.resolve();
+    }
+    if (this.sealedSettingsBeside()) {
+      return Promise.resolve();
+    }
+    return this.update({ ifcEnforcementMode: mode }).catch(() => undefined);
+  }
+
   /**
    * Sets one setting by its path ("character.userAddress", "fleet.machines.0.host"), as
    * `astra config set` does. The settings as they would then be are checked against the
    * schema first; a value it would refuse, or silently drop, is refused with the reason.
    */
   async setAtPath(path: string, value: unknown): Promise<void> {
-    const top = splitConfigPath(path)[0];
+    const parts = splitConfigPath(path);
+    if (parts[0] === "voice" && parts[1] === "vocabulary") {
+      throw new Error(VOCABULARY_SETTINGS_ONLY);
+    }
+    const top = parts[0];
     const candidate = setAtConfigPath(this.current as Record<string, unknown>, path, value);
     const parsed = ConfigSchema.safeParse(candidate);
     if (!parsed.success) {
@@ -1712,7 +1911,26 @@ export class ConfigStore {
     await this.update({ [key]: parsed.data[key] } as Partial<Config>);
   }
 
+  /**
+   * The only way to change the words she knows: `addVocabularyEntry` and
+   * `forgetVocabularyEntry` call it. `update` and `setAtPath` never change the list.
+   */
+  setVocabulary(entries: readonly VocabularyEntry[]): Promise<void> {
+    if (this.remoteBacking !== null) {
+      return Promise.reject(new Error("Change the words she knows through the daemon."));
+    }
+    return this.writePatch({ voice: { ...this.current.voice, vocabulary: [...entries] } });
+  }
+
   update(patch: Partial<Config>): Promise<void> {
+    // Any patch that carries `voice` keeps the stored list, whatever list it holds.
+    if (patch.voice !== undefined) {
+      patch = { ...patch, voice: { ...patch.voice, vocabulary: this.current.voice.vocabulary } };
+    }
+    return this.writePatch(patch);
+  }
+
+  private writePatch(patch: Partial<Config>): Promise<void> {
     if (patch.mcp !== undefined) {
       // The hub drops an entry it cannot use (on load too): one that would be dropped is
       // refused here instead, so Settings or the CLI can say so rather than lose it silently.

@@ -81,6 +81,8 @@ export interface SpokenPlaybackStart {
 
 interface SpokenHistoryEntry {
   tokens: string[];
+  /** When a say-as respelled the sentence: the words as the voice said them (judged apart). */
+  voiceTokens?: string[];
   /** When it was synthesised and sent to the window: not when it was heard. */
   atMs: number;
   chunkId?: number;
@@ -183,11 +185,14 @@ export class SelfEchoDetector {
    * Records a sentence sent to the window to be spoken, so a transcript of it heard back can be
    * dropped. Sent is not heard: it counts once the window reports it playing.
    */
-  recordSpokenText(text: string, atMs = this.nowMs(), chunkId?: number): void {
+  recordSpokenText(text: string, atMs = this.nowMs(), chunkId?: number, alsoSaid?: string): void {
     const tokens = tokenizeNormalized(text);
     if (tokens.length === 0) return;
+    const voiceTokens = alsoSaid === undefined ? [] : tokenizeNormalized(alsoSaid);
+    const respelled = voiceTokens.length > 0 && voiceTokens.join(" ") !== tokens.join(" ");
     this.spokenHistory.push({
       tokens,
+      ...(respelled ? { voiceTokens } : {}),
       atMs,
       ...(chunkId !== undefined ? { chunkId } : {}),
       ...(this.windowPlaying ? { playing: { from: atMs } } : {}),
@@ -441,6 +446,10 @@ export class SelfEchoDetector {
     // just before his speech began (the pre-roll) onwards.
     let startedWhileHeard = false;
     const recentTokenBag = new Set<string>();
+    // A respelled sentence also has the words as the voice said them. That is a second bag,
+    // judged by the same rule: the two forms are never mixed into one.
+    const voiceTokenBag = new Set<string>();
+    let anyRespelled = false;
     for (const entry of this.spokenHistory) {
       const span = this.heardSpan(entry);
       if (!span || span.from > nowMs) continue;
@@ -449,6 +458,8 @@ export class SelfEchoDetector {
       }
       if (span.to < speechStartAt - ECHO_LOOKBACK_MS) continue;
       for (const tok of entry.tokens) recentTokenBag.add(tok);
+      if (entry.voiceTokens) anyRespelled = true;
+      for (const tok of entry.voiceTokens ?? entry.tokens) voiceTokenBag.add(tok);
     }
     if (!startedWhileHeard) {
       return {
@@ -463,6 +474,13 @@ export class SelfEchoDetector {
     let matched = 0;
     for (const tok of candidateTokens) {
       if (recentTokenBag.has(tok)) matched += 1;
+    }
+    if (anyRespelled) {
+      let matchedVoice = 0;
+      for (const tok of candidateTokens) {
+        if (voiceTokenBag.has(tok)) matchedVoice += 1;
+      }
+      matched = Math.max(matched, matchedVoice);
     }
     const overlapRatio = matched / candidateTokens.length;
     if (overlapRatio >= this.lexicalOverlapThreshold) {

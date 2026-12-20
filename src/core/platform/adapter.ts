@@ -1,6 +1,7 @@
 import { join } from "node:path";
 import type { AntiCheatBoundaryGuard } from "../antiCheatGuard.ts";
 import type { DesktopLayout, MediaAction, NowPlaying, WindowAction, WindowDetail } from "../desktop.ts";
+import type { AccessibilitySwitch } from "../accessibilitySwitch.ts";
 import type { ControlList, Hands, HandsAbilities } from "../hands.ts";
 import type { MonitorChild } from "../notices.ts";
 import { resolveBundledRoot } from "../paths.ts";
@@ -41,6 +42,24 @@ export interface PlatformGpuVramStatus {
   source: "nvml" | "dxgi" | "metal" | "sysfs" | "unknown";
 }
 
+/** What the accessibility bus says is selected in the program in front. */
+export type SelectionRead =
+  | {
+      text: string;
+      toolkit: "konsole" | "firefox" | "chrome" | "gtk" | "qt" | "other";
+      app: string;
+      pid: number;
+      /** The program's own character offset where the selection starts (for a selection
+       * across objects, in its first object). */
+      start: number;
+      /** The program's own offset where it ends, in its own convention: for Konsole the last
+       * selected cell, inclusive (measured 2026-12-15); everywhere else one past the last
+       * selected character, exclusive. For a selection across objects, in its last object. */
+      end: number;
+      cut: boolean;
+    }
+  | { none: "no-selection" | "not-on-bus" | "no-focus" | "too-big" };
+
 /**
  * Strict cross-platform boundary isolating OS-specific plumbing (KWin/AT-SPI/PipeWire on
  * Linux; Win32/UIA/WGC/WASAPI/DXGI on Windows; JXA/AXUIElement/ScreenCaptureKit/Metal on
@@ -69,6 +88,8 @@ export interface PlatformAdapter {
       control: { name?: string; which?: number },
       text: string,
     ): Promise<{ field: string; now: string }>;
+    /** What is selected in the program in front, read over the accessibility bus. Linux only. */
+    readSelection?(): Promise<SelectionRead>;
   };
   readonly inputInjector: {
     pointer(
@@ -132,6 +153,8 @@ export interface PlatformAdapterOptions {
   companionOverlay?: PlatformCompanionOverlay;
   antiCheatGuard?: AntiCheatBoundaryGuard;
   nativeSubstrate?: NativeSubstrateSupervisor | NativeSubstrateAdapterConfig;
+  /** The one owner of the desktop's accessibility switch (Linux hands hold it while they work). */
+  accessibilitySwitch?: AccessibilitySwitch;
 }
 
 export function createPlatformAdapter(options: PlatformAdapterOptions): PlatformAdapter {
@@ -158,6 +181,7 @@ export function createPlatformAdapter(options: PlatformAdapterOptions): Platform
     companionOverlay: options.companionOverlay,
     ...(options.antiCheatGuard ? { antiCheatGuard: options.antiCheatGuard } : {}),
     ...(options.nativeSubstrate ? { nativeSubstrate: options.nativeSubstrate } : {}),
+    ...(options.accessibilitySwitch ? { accessibilitySwitch: options.accessibilitySwitch } : {}),
   });
 }
 

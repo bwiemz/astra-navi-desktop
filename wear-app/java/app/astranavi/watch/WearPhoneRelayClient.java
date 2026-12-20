@@ -173,6 +173,39 @@ final class WearPhoneRelayClient {
         return dispatchEnvelope(context, "ptt", env);
     }
 
+    /** Relays a non-prose cross-device notification dismissal from Wear OS through the paired phone. */
+    static RelayAttempt relayDismiss(Context context, String notificationId) {
+        if (notificationId == null || !PROPOSAL_ID.matcher(notificationId.trim()).matches()) {
+            return record(
+                    context,
+                    new RelayAttempt(false, "none", "invalid-id", "Invalid notification id", ""));
+        }
+        String cleanId = notificationId.trim();
+        String env = buildEnvelope("dismiss", cleanId, false, false, "", "");
+        return dispatchEnvelope(context, "dismiss", env);
+    }
+
+    /** Relays a Wear OS wrist-on presence heartbeat through the paired phone when off-Wi-Fi. */
+    static RelayAttempt relayPresence(Context context, boolean wristOn) {
+        try {
+            String reqId = "wrel_" + System.currentTimeMillis();
+            String env =
+                    new JSONObject()
+                            .put("v", 1)
+                            .put("op", "presence")
+                            .put("requestId", reqId)
+                            .put("active", wristOn)
+                            .put("wristOn", wristOn)
+                            .put("sentAt", System.currentTimeMillis())
+                            .toString();
+            return dispatchEnvelope(context, "presence", env);
+        } catch (Exception ignored) {
+            return record(
+                    context,
+                    new RelayAttempt(false, "none", "encode-error", "Failed to encode presence", ""));
+        }
+    }
+
     static String buildEnvelope(
             String op,
             String id,

@@ -4,6 +4,7 @@ import type { ReplayReport } from "../core/replay.ts";
 import type { RuleAuditFinding, RuleAuditSeverity } from "../core/ruleAudit.ts";
 import type { CompiledSkillStatus } from "../core/skillCompiler.ts";
 import type { MissionInboxSnapshot } from "./missionInbox.ts";
+import type { RepairLogView } from "./repairEvents.ts";
 
 /**
  * Shared types and pure graph builders for the standalone Mission Control & Memory
@@ -151,6 +152,8 @@ export interface MissionControlSnapshot {
   compiledSkills: CompiledSkillInspectorItem[];
   policyGraph: PolicyConflictGraph;
   recentTurns: ReplayTurnView[];
+  /** Her repair log, when the daemon runs self-repair; left out when it cannot be read. */
+  repairs?: RepairLogView;
   agentQueue?: Array<{
     id: string;
     title: string;
@@ -219,6 +222,16 @@ export interface MissionControlBridge {
   setSkillStatus(id: string, action: "ratify" | "revoke"): Promise<{ ok: boolean; message: string }>;
   verifyPolicies(): Promise<PolicyConflictGraph>;
   inspectReplay(bundlePath?: string): Promise<ReplayInspectResult>;
+  /** G23: the Repair log card's Retry: her replies go back to her brain's server. */
+  retryBrainServer(): Promise<{ ok: boolean; message: string }>;
+  /** Part 3: Apply on a code fix of hers, with the digest of the fix the card showed him. */
+  applyCodeFix(jobId: string, digest: string): Promise<{ ok: boolean; message: string }>;
+  undoCodeFix(jobId: string): Promise<{ ok: boolean; message: string }>;
+  discardCodeFix(jobId: string): Promise<{ ok: boolean; message: string }>;
+  stopCodeFix(jobId: string): Promise<{ ok: boolean; message: string }>;
+  tryCodeFixAgain(jobId: string): Promise<{ ok: boolean; message: string }>;
+  /** Restart now: her code is built, and the app relaunched only once the build passed. */
+  restartAfterCodeFix(): Promise<{ ok: boolean; message: string }>;
 }
 
 /** Builds sequential + retry/gate DAG edges for a mission's ordered steps. */

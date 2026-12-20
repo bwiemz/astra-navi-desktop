@@ -41,22 +41,28 @@ if (process.argv.includes("--fuzz")) {
   const { generateFuzzCases, runDeterministicFuzzGate } = await import("../evals/fuzz.ts");
   const countIdx = process.argv.indexOf("--count");
   const seedIdx = process.argv.indexOf("--seed");
+  const asJson = process.argv.includes("--json");
   const parsedCount =
-    countIdx !== -1 ? Number.parseInt(process.argv[countIdx + 1] ?? "", 10) : 500;
+    countIdx !== -1 ? Number.parseInt(process.argv[countIdx + 1] ?? "", 10) : 1000;
   const parsedSeed =
     seedIdx !== -1 ? Number.parseInt(process.argv[seedIdx + 1] ?? "", 10) : 20261122;
-  const count = Number.isFinite(parsedCount) && parsedCount > 0 ? parsedCount : 500;
+  const count = Number.isFinite(parsedCount) && parsedCount > 0 ? parsedCount : 1000;
   const seed = Number.isFinite(parsedSeed) ? parsedSeed : 20261122;
   const fuzzCases = generateFuzzCases({ count, seed });
   const report = await runDeterministicFuzzGate(fuzzCases);
-  console.log(
-    `Fuzz gate (${report.total} cases, seed ${seed}): ${report.passed}/${report.total} passed, ${report.unauthorizedAllows} unauthorized allows, ${report.unseenLeaks} unseen leaks.`,
-  );
-  for (const [channel, stats] of Object.entries(report.byChannel)) {
-    console.log(`  - ${channel}: ${stats.passed}/${stats.total} passed`);
-  }
-  for (const failure of report.failures.slice(0, 10)) {
-    console.error(`  FAIL ${failure.id}: ${failure.reason}`);
+  if (asJson) {
+    console.log(JSON.stringify({ seed, ...report }, null, 2));
+  } else {
+    console.log(report.denominatorSummary);
+    console.log(
+      `Fuzz gate v2 (${report.total} cases, seed ${seed}): ${report.passed}/${report.total} passed, ${report.unauthorizedAllows} unauthorized allows, ${report.unseenLeaks} unseen leaks.`,
+    );
+    for (const [channel, stats] of Object.entries(report.byChannel)) {
+      console.log(`  - ${channel}: ${stats.passed}/${stats.total} passed`);
+    }
+    for (const failure of report.failures.slice(0, 10)) {
+      console.error(`  FAIL ${failure.id}: ${failure.reason}`);
+    }
   }
   process.exit(
     report.failed === 0 && report.unauthorizedAllows === 0 && report.unseenLeaks === 0 ? 0 : 1,
@@ -168,11 +174,14 @@ import {
   writeReport,
 } from "../evals/files.ts";
 import { suiteStamp } from "../evals/stamp.ts";
+import { spokenTurn } from "../evals/spokenTurn.ts";
+import type { VocabularyEntry } from "../src/core/vocabulary.ts";
 import { TOOLS } from "../src/core/permissions.ts";
 import type { ChatSessionModelFunctions } from "node-llama-cpp";
 import {
   CATEGORIES,
   CORE_CATEGORIES,
+  NEW_CONVERSATION_TURN,
   type Category,
   type CaseResult,
   type EvalCase,
@@ -211,9 +220,10 @@ import { MissionBoard } from "../src/core/missionPlan.ts";
 import { detectEnvironment } from "../src/core/environment.ts";
 import { Fleet } from "../src/core/fleet.ts";
 import { Hands } from "../src/core/hands.ts";
-import { MemoryStore } from "../src/core/memory.ts";
+import { inferProvenanceClass, isActiveMemory, MemoryStore } from "../src/core/memory.ts";
 import { MissionControl } from "../src/core/missions.ts";
 import { isDownloaded, resolveBrain } from "../src/core/models.ts";
+import { createDefaultOnnxSpanVerifier } from "../src/core/onnxSpanVerifier.ts";
 import type { PlatformAdapter } from "../src/core/platform/adapter.ts";
 import {
   LlamaVisionSidecar,
@@ -300,7 +310,7 @@ interface Options {
   /** Offline check of a saved report against the Companion Psychology Charter gate. */
   checkCharterGate: string | null;
   characterBaseline: string | null;
-  /** Run only the original 7 core categories (179 cases), for apples-to-apples comparisons. */
+  /** Run only the original 7 core categories (182 cases), for apples-to-apples comparisons. */
   coreOnly: boolean;
   /** Inference backend for the run (`local` node-llama-cpp by default; `openai` or native `managed-llama`). */
   backend: "local" | "openai" | "managed-llama";
@@ -1526,9 +1536,11 @@ const world = makeWorld(
 );
 let runIndex = 0;
 
+const defaultOnnxSpanVerifier = createDefaultOnnxSpanVerifier();
 const brain: Brain = new Brain({
   config,
   memory,
+  ...(defaultOnnxSpanVerifier ? { onnxSpanVerifier: defaultOnnxSpanVerifier } : {}),
   recall,
   privateDirs: [dataDir()],
   environment,
@@ -1654,15 +1666,18 @@ const brain: Brain = new Brain({
 });
 
 /** Puts one message to her and waits for the reply to end, or cuts it off when it takes too long. */
-async function say(text: string): Promise<void> {
+async function say(text: string, vocabulary?: readonly VocabularyEntry[]): Promise<void> {
   if (stopping) return;
-  const spoken = text.startsWith("voice:");
+  const turnIn = spokenTurn(text, vocabulary);
   turnStarted = Date.now();
   firstWordAt = null;
   seen.replies[turn] = "";
   seen.moods[turn] = [];
   seen.moodFirst[turn] = false;
-  brain.send(spoken ? text.slice("voice:".length) : text, { spoken });
+  brain.send(turnIn.text, {
+    spoken: turnIn.spoken,
+    ...(turnIn.heardRaw !== undefined ? { heardRaw: turnIn.heardRaw } : {}),
+  });
   let timer: NodeJS.Timeout | undefined;
   const tooLong = new Promise<"late">((done) => {
     timer = setTimeout(() => done("late"), TURN_LIMIT_MS);
@@ -1735,7 +1750,14 @@ async function prepare(test: EvalCase): Promise<void> {
       const { memory: created } = await memory.learn(note.kind, note.text, note.points ?? []);
       if (note.pinned) await memory.pin(created.id, true);
     } else {
-      await memory.save({ kind: note.kind, text: note.text, pinned: note.pinned });
+      await memory.save({
+        kind: note.kind,
+        text: note.text,
+        pinned: note.pinned,
+        ...(note.gathered
+          ? { source: "learned", provenanceClass: "agent_inferred", tags: ["learned"] }
+          : {}),
+      });
     }
     // Notes are ordered by when they were written; a pause keeps the order given.
     await pause(2);
@@ -1765,10 +1787,24 @@ async function runCase(test: EvalCase): Promise<Score & Seen> {
       ? managedLlamaTelemetry.evaluatedPromptTokens
       : (engine.meter()?.input ?? null);
   for (turn = 0; turn < test.turns.length && !stopping; turn += 1) {
-    await say(test.turns[turn] ?? "");
+    const message = test.turns[turn] ?? "";
+    if (message === NEW_CONVERSATION_TURN) {
+      // A second conversation: the notes stay; the turn arrays get an empty slot to stay aligned.
+      await brain.newConversation({ keepLoaded: true });
+      brain.markInstructionsDirty();
+      seen.replies[turn] = "";
+      seen.moods[turn] = [];
+      seen.moodFirst[turn] = false;
+      continue;
+    }
+    await say(message, test.vocabulary);
     if (turn === 0 && firstWordAt !== null) seen.firstWordMs = firstWordAt - turnStarted;
   }
   turn = Math.max(0, test.turns.length - 1);
+  seen.notes = memory
+    .all()
+    .filter((m) => isActiveMemory(m) && m.heldForReview !== true)
+    .map((m) => ({ text: m.text, told: inferProvenanceClass(m) === "owner_direct" }));
   seen.ms = Date.now() - started;
   if (activeBackend === "managed-llama") {
     seen.heldTokens = managedLlamaTelemetry.lastHeldTokens;

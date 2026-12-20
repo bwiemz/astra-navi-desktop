@@ -1,4 +1,4 @@
-import { app, Menu, nativeImage, Tray, type BrowserWindow } from "electron";
+import { app, Menu, nativeImage, Tray, type BaseWindow } from "electron";
 import type { Brain } from "../core/brain.ts";
 import type { ConfigStore } from "../core/config.ts";
 import type { Initiative } from "../core/initiative.ts";
@@ -46,7 +46,7 @@ function trayIcon(): Electron.NativeImage {
 export interface TrayDeps {
   config: ConfigStore;
   windowTitle: string;
-  mainWindow(): BrowserWindow | null;
+  mainWindow(): BaseWindow | null;
   brain(): Brain | null;
   reach(): Reach | null;
   initiative(): Initiative | null;

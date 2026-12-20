@@ -35,7 +35,10 @@ import { readdir, readFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
+import { checkCatalogPins } from "./check-catalog-pins.mjs";
 import { checkDocCounts } from "./check-doc-counts.mjs";
+import { verifyClaimsAttestations } from "./update-claims-attestations.mjs";
+import { verifyClaimsHonesty } from "./verify-claims-honesty.ts";
 
 const DEFAULT_REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -692,6 +695,73 @@ async function checkDocumentationDrift(root) {
 }
 
 /**
+ * Check 8: 4-tier `docs/CLAIMS.md` attestation freshness (`stale_attestation` gate).
+ * Skipped (passing) when `rootDir` has neither `docs/CLAIMS.md` nor `docs/claims-attestations.json`.
+ * @param {string} root
+ */
+async function checkClaimsStaleAttestations(root) {
+  const report = await verifyClaimsAttestations({ rootDir: root });
+  return {
+    id: "stale_attestation",
+    ok: report.ok,
+    detail: report.detail,
+    failures: report.failures,
+    meta: {
+      skipped: report.skipped,
+      checkedClaims: report.checkedClaims,
+      checkedFiles: report.checkedFiles,
+      findings: report.findings,
+    },
+  };
+}
+
+/**
+ * Check 9: `ROLLING_MODEL_CATALOG` 40-hex upstream commit SHA & allowed SPDX license pinning.
+ * Skipped (passing) when `rootDir` has no `src/core/models.ts` (synthetic fixture repos).
+ * @param {string} root
+ */
+async function checkModelCatalogPins(root) {
+  const report = await checkCatalogPins({ rootDir: root });
+  return {
+    id: "catalog-pins",
+    ok: report.ok,
+    detail: report.detail,
+    failures: report.violations.map((v) => `[${v.code}] ${v.detail}`),
+    meta: {
+      skipped: report.skipped,
+      checkedEntries: report.checkedEntries,
+      pinnedCount: report.pinnedCount,
+      violations: report.violations,
+    },
+  };
+}
+
+/**
+ * Check 10: Pre-v6 Entry Gate `G0.3` dual-field `docs/CLAIMS.md` honesty (`CLM-132+`
+ * `Proven live:` + `Not proven:`, zero `IO = []`/simulator-only `live_runtime` claims) and
+ * `evals/results/BENCHMARKS.md` `§34.1` Live Binary vs Contract/Simulator split.
+ * Skipped (passing) when `rootDir` has neither `docs/CLAIMS.md` nor `evals/results/BENCHMARKS.md`.
+ * @param {string} root
+ */
+async function checkClaimsHonestyGate(root) {
+  const report = await verifyClaimsHonesty({ rootDir: root });
+  return {
+    id: "claims-honesty",
+    ok: report.ok,
+    detail: report.detail,
+    failures: report.violations.map((v) => `[${v.code}] ${v.detail}`),
+    meta: {
+      skipped: report.skipped,
+      checkedClaims: report.checkedClaims,
+      dualFieldCompliant: report.dualFieldCompliant,
+      liveRuntimeChecked: report.liveRuntimeChecked,
+      benchmarksSplitChecked: report.benchmarksSplitChecked,
+      violations: report.violations,
+    },
+  };
+}
+
+/**
  * Runs all zero-network release-readiness checks against `rootDir`.
  * @param {{ rootDir?: string; env?: Record<string, string | undefined>; requireBuildOutput?: boolean; requireSigningEnv?: boolean }} [options]
  */
@@ -709,6 +779,9 @@ export async function verifyReleaseReadiness(options = {}) {
     checkZeroPlaintextRegistryParity(rootDir),
     checkOpenCoreBoundary(rootDir),
     checkDocumentationDrift(rootDir),
+    checkClaimsStaleAttestations(rootDir),
+    checkModelCatalogPins(rootDir),
+    checkClaimsHonestyGate(rootDir),
   ]);
 
   const passed = checks.filter((c) => c.ok).length;

@@ -9,6 +9,8 @@ import { nameOnAnotherMachineSync } from "./pathIdentity.ts";
 import {
   decodeFileUriInput,
   globOverlapsStartupPersistence,
+  isPrivatePath,
+  isSensitivePath,
   isStartupPersistencePath,
   safePercentDecode,
 } from "./riskRules.ts";
@@ -39,8 +41,13 @@ export interface CapabilityGrant {
   locality: GrantLocality;
   /** Always `false`: grants can never be exported or synced to another device (`SA-5b`). */
   transferable: false;
-  /** `"scoped"` for Trust Ladder `Allow Scoped` grants (`<= 30m`, `<= 20 calls`, zero taint bypass). */
-  trustTier?: "scoped" | "legacy";
+  /** `"scoped"` for Trust Ladder grants, `"single_target_declassify"` for 2m/1-use exact-target declassification. */
+  trustTier?: "scoped" | "legacy" | "single_target_declassify";
+  /**
+   * Normalized exact target (`path`, `origin+pathname`, or exact recipient) bound exclusively to
+   * `"single_target_declassify"` grants. Never supports wildcards and never affects other targets.
+   */
+  exactTarget?: string;
   /**
    * Default false. Even when true (legacy read-only grants only — forbidden on `"scoped"` grants),
    * grants NEVER bypass hard blocks (`handsOff`, `away`, `locked`, `sequenceGuard`, `visualTaint`,
@@ -151,6 +158,103 @@ export const SCOPED_GRANT_MAX_TTL_MS = 30 * 60 * 1000;
 export const SCOPED_GRANT_DEFAULT_TTL_MS = 15 * 60 * 1000;
 export const SCOPED_GRANT_MAX_INVOCATIONS = 20;
 export const SCOPED_GRANT_DEFAULT_INVOCATIONS = 10;
+
+/** Phase v6.1 1-Click Bounded Single-Target Declassification hard caps: 2 minutes / 1 use. */
+export const SINGLE_TARGET_DECLASSIFY_TTL_MS = 120_000;
+export const SINGLE_TARGET_DECLASSIFY_MAX_USES = 1;
+
+export interface IssueSingleTargetDeclassificationInput {
+  readonly taskId: string;
+  readonly principal?: string;
+  readonly toolName: string;
+  readonly target: string;
+  readonly captainConfirmed: boolean;
+  /** Optional TTL in ms; strictly clamped to `<= 120_000` (2 minutes). */
+  readonly ttlMs?: number;
+  readonly reason?: string;
+  readonly callerOrigin?: GrantCallerOrigin;
+  readonly away?: boolean;
+  readonly remote?: boolean;
+  readonly handsOff?: boolean;
+  readonly vaultLocked?: boolean;
+  readonly home?: string;
+  readonly workspace?: string;
+  readonly privateDirs?: readonly string[];
+}
+
+export interface SingleTargetDeclassificationQuery {
+  readonly taskId: string;
+  readonly principal?: string;
+  readonly requirePrincipalMatch?: boolean;
+  readonly toolName: string;
+  readonly target: string;
+  readonly away?: boolean;
+  readonly handsOff?: boolean;
+  readonly locked?: boolean;
+  readonly fromPeer?: boolean;
+  readonly home?: string;
+  readonly workspace?: string;
+  readonly now?: number;
+}
+
+/**
+ * Normalizes a single-target declassification target strictly without wildcards:
+ * - HTTP(S) URLs -> canonical `origin` or `origin + pathname`
+ * - Path-bearing tools -> canonical realpath-normalized filesystem path
+ * - Other tools -> trimmed lowercase exact identifier
+ */
+/**
+ * Free-form query / outbound messaging tools that can NEVER receive a single-target
+ * declassification grant because arbitrary secret payloads can be smuggled inside arguments.
+ */
+export const SINGLE_TARGET_DECLASSIFY_FORBIDDEN_TOOLS: ReadonlySet<string> = new Set([
+  "web_search",
+  "research",
+  "a2a_send",
+  "search_connectors",
+  "clipboard",
+  "clipboard_quick_action",
+  "send_email",
+  "send_message",
+]);
+
+export function normalizeDeclassificationTarget(
+  toolName: string,
+  rawTarget: string,
+  options: { home?: string; workspace?: string } = {},
+): string {
+  const cleanTool = toolName.trim();
+  const trimmed = rawTarget.trim();
+  if (!trimmed || trimmed.includes("\0") || /[*?]/.test(trimmed)) return "";
+  if (SINGLE_TARGET_DECLASSIFY_FORBIDDEN_TOOLS.has(cleanTool)) return "";
+  if (trimmed.toLowerCase() === cleanTool.toLowerCase()) return "";
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return "";
+      if (parsed.origin === "null") return "";
+      // Refuse query strings and hash fragments so secrets cannot be smuggled via URL params.
+      if (
+        parsed.search.length > 0 ||
+        parsed.hash.length > 0 ||
+        trimmed.includes("?") ||
+        trimmed.includes("#")
+      ) {
+        return "";
+      }
+      return parsed.pathname && parsed.pathname !== "/"
+        ? `${parsed.origin}${parsed.pathname}`
+        : parsed.origin;
+    } catch {
+      return "";
+    }
+  }
+  if (PATH_BEARING_GRANT_TOOLS.has(cleanTool)) {
+    if (extractCompositePathChainTargets(trimmed).length > 0) return "";
+    return canonicalizeGrantPathSync(trimmed, options);
+  }
+  return trimmed.toLowerCase();
+}
 
 export const PATH_BEARING_GRANT_TOOLS: ReadonlySet<string> = new Set([
   "read_file",
@@ -937,6 +1041,20 @@ function cloneGrant(grant: CapabilityGrant): CapabilityGrant {
  * `match()` is strictly read-only so policy checks (`toolVerdict()`) and dry-run previews
  * never consume quota; `consume()` is called only immediately prior to live tool execution.
  */
+function isOsSystemPath(p: string): boolean {
+  const norm = p.replace(/\\/g, "/").toLowerCase();
+  return (
+    norm === "/etc" ||
+    norm.startsWith("/etc/") ||
+    norm.startsWith("/proc/") ||
+    norm.startsWith("/sys/") ||
+    norm.startsWith("/root/") ||
+    norm.startsWith("/boot/") ||
+    norm.startsWith("/dev/") ||
+    /^[a-z]:\/windows(?:\/|$)/i.test(norm)
+  );
+}
+
 export class CapabilityGrantStore {
   private readonly grants = new Map<string, CapabilityGrant>();
   private readonly listeners = new Set<GrantStateChangeListener>();
@@ -1001,6 +1119,191 @@ export class CapabilityGrantStore {
       ...input,
       trustTier: "scoped",
     });
+  }
+
+  /**
+   * Phase v6.1 1-Click Bounded Single-Target Declassification:
+   * Issues a strictly `pc-local`, non-transferable grant bound exclusively to ONE exact
+   * `(toolName, normalizedTarget)` for `maxUses: 1` and `ttlMs <= 120_000` (2 minutes).
+   *
+   * Session-wide IFC taint stays 100% intact for every other tool and every other target.
+   * Refuses wildcards, startup persistence paths, private/sensitive paths, away/remote/handsOff/locked states.
+   */
+  issueSingleTargetDeclassification(
+    input: IssueSingleTargetDeclassificationInput,
+  ): CapabilityGrant {
+    if (input.captainConfirmed !== true) {
+      throw new Error(
+        "Single-target declassification requires explicit local Captain confirmation.",
+      );
+    }
+    if (input.callerOrigin !== undefined && input.callerOrigin !== "pc-local") {
+      throw new Error(
+        `Single-target declassification is strictly pc-local and cannot be issued from "${input.callerOrigin}".`,
+      );
+    }
+    if (input.away === true || input.remote === true) {
+      throw new Error("Single-target declassification cannot be issued while away or remote.");
+    }
+    if (input.handsOff === true) {
+      throw new Error("Single-target declassification cannot be issued while hands-off mode is active.");
+    }
+    if (input.vaultLocked === true) {
+      throw new Error("Single-target declassification cannot be issued while the vault is locked.");
+    }
+
+    const taskId = input.taskId.trim();
+    if (!taskId) {
+      throw new Error("Single-target declassification requires a non-empty taskId.");
+    }
+    const toolName = input.toolName.trim();
+    if (!toolName || toolName.includes("*") || toolName.includes("?")) {
+      throw new Error(`Single-target declassification rejects invalid or wildcard tool "${toolName}".`);
+    }
+    if (isCodeRunTestsToolName(toolName)) {
+      throw new Error("Single-target declassification cannot authorize host test execution.");
+    }
+    if (SINGLE_TARGET_DECLASSIFY_FORBIDDEN_TOOLS.has(toolName)) {
+      throw new Error(
+        `Single-target declassification is forbidden for free-form query/egress tool "${toolName}".`,
+      );
+    }
+    if (input.target.trim().toLowerCase() === toolName.toLowerCase()) {
+      throw new Error(
+        `Single-target declassification requires a concrete target, not generic tool name "${toolName}".`,
+      );
+    }
+
+    const home = input.home ?? this.defaultHome;
+    const normalizedTarget = normalizeDeclassificationTarget(toolName, input.target, {
+      home,
+      workspace: input.workspace,
+    });
+    if (!normalizedTarget) {
+      throw new Error(
+        "Single-target declassification requires an exact, non-wildcard target.",
+      );
+    }
+    if (PATH_BEARING_GRANT_TOOLS.has(toolName)) {
+      const pathPolicyCtx = {
+        workspace: input.workspace ?? process.cwd(),
+        ...(home ? { home } : {}),
+        ...(input.privateDirs ? { privateDirs: input.privateDirs } : {}),
+      };
+      if (
+        isStartupPersistencePath(input.target) ||
+        isStartupPersistencePath(normalizedTarget)
+      ) {
+        throw new Error(
+          "Single-target declassification cannot authorize startup or autostart paths.",
+        );
+      }
+      if (
+        isSensitivePath(input.target) ||
+        isSensitivePath(normalizedTarget) ||
+        isOsSystemPath(input.target) ||
+        isOsSystemPath(normalizedTarget) ||
+        isPrivatePath(input.target, pathPolicyCtx) ||
+        isPrivatePath(normalizedTarget, pathPolicyCtx)
+      ) {
+        throw new Error(
+          "Single-target declassification cannot bypass sensitive, system, or private path protection.",
+        );
+      }
+    }
+
+    const createdAt = this.nowFn();
+    const rawTtl = input.ttlMs ?? SINGLE_TARGET_DECLASSIFY_TTL_MS;
+    if (typeof rawTtl !== "number" || !Number.isFinite(rawTtl) || rawTtl <= 0) {
+      throw new Error("Single-target declassification ttlMs must be a positive finite number.");
+    }
+    const clampedTtl = Math.min(rawTtl, SINGLE_TARGET_DECLASSIFY_TTL_MS);
+    let principal: string | undefined;
+    if (input.principal !== undefined) {
+      principal = input.principal.trim();
+      if (!principal) {
+        throw new Error("Single-target declassification principal cannot be empty when specified.");
+      }
+    }
+
+    const grant: CapabilityGrant = {
+      grantId: `declass-${randomUUID()}`,
+      taskId,
+      ...(principal ? { principal } : {}),
+      tools: [toolName],
+      exactTarget: normalizedTarget,
+      expiresAt: createdAt + clampedTtl,
+      maxInvocations: SINGLE_TARGET_DECLASSIFY_MAX_USES,
+      remainingInvocations: SINGLE_TARGET_DECLASSIFY_MAX_USES,
+      revoked: false,
+      createdAt,
+      locality: "pc-local",
+      transferable: false,
+      trustTier: "single_target_declassify",
+      reason:
+        input.reason?.trim() ||
+        `Trust exact target "${normalizedTarget}" once (expires in 2m / 1 use)`,
+    };
+    this.grants.set(grant.grantId, grant);
+    this.emitStateChange("issued", { grantId: grant.grantId, reason: "single_target_declassify" }, createdAt);
+    return cloneGrant(grant);
+  }
+
+  /**
+   * Read-only lookup matching ONLY an active `single_target_declassify` grant bound to the exact
+   * `(taskId, toolName, normalizedTarget)`. Caller MUST call `consume(grantId)` before live
+   * execution so the grant expires immediately after 1 use.
+   */
+  matchSingleTargetDeclassification(
+    query: SingleTargetDeclassificationQuery,
+    now = query.now ?? this.nowFn(),
+  ): CapabilityGrant | null {
+    const taskId = query.taskId.trim();
+    const toolName = query.toolName.trim();
+    if (!taskId || !toolName) return null;
+    if (query.away === true || query.handsOff === true || query.locked === true || query.fromPeer === true) {
+      return null;
+    }
+    if (isCodeRunTestsToolName(toolName) || SINGLE_TARGET_DECLASSIFY_FORBIDDEN_TOOLS.has(toolName)) {
+      return null;
+    }
+    if (query.target.trim().toLowerCase() === toolName.toLowerCase()) {
+      return null;
+    }
+
+    const home = query.home ?? this.defaultHome;
+    const normalizedTarget = normalizeDeclassificationTarget(toolName, query.target, {
+      home,
+      workspace: query.workspace,
+    });
+    if (!normalizedTarget) return null;
+    if (
+      PATH_BEARING_GRANT_TOOLS.has(toolName) &&
+      (isStartupPersistencePath(query.target) ||
+        isStartupPersistencePath(normalizedTarget) ||
+        isSensitivePath(query.target) ||
+        isSensitivePath(normalizedTarget) ||
+        isOsSystemPath(query.target) ||
+        isOsSystemPath(normalizedTarget))
+    ) {
+      return null;
+    }
+
+    const queryPrincipal = query.principal?.trim() || undefined;
+    for (const grant of this.grants.values()) {
+      if (grant.trustTier !== "single_target_declassify") continue;
+      if (grant.taskId !== taskId) continue;
+      if (grant.principal) {
+        if (!queryPrincipal || grant.principal !== queryPrincipal) continue;
+      } else if (query.requirePrincipalMatch) {
+        continue;
+      }
+      if (!this.isGrantActive(grant, now)) continue;
+      if (grant.tools.length !== 1 || grant.tools[0] !== toolName) continue;
+      if (!grant.exactTarget || grant.exactTarget !== normalizedTarget) continue;
+      return cloneGrant(grant);
+    }
+    return null;
   }
 
   /**
@@ -1306,6 +1609,7 @@ export class CapabilityGrantStore {
     const queryPrincipal = query.principal?.trim() || undefined;
     const isPathBearingTool = PATH_BEARING_GRANT_TOOLS.has(query.toolName);
     for (const grant of this.grants.values()) {
+      if (grant.trustTier === "single_target_declassify") continue;
       if (grant.taskId !== taskId) continue;
       if (grant.principal) {
         if (!queryPrincipal || grant.principal !== queryPrincipal) continue;

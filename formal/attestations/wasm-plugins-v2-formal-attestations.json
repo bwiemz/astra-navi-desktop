@@ -1,0 +1,270 @@
+{
+  "schemaVersion": 1,
+  "generatedBy": "scripts/verify-verus-plugins.mjs + scripts/verify-formal-quint.mjs",
+  "scope": "pure_rust_functional_core_only",
+  "z3PolicySeamScript": "scripts/verify-formal-policy-z3.py",
+  "verus": {
+    "version": "0.2026.12.13.c2ee748",
+    "pinnedReleaseTag": "release/0.2026.12.13.c2ee748",
+    "pinnedLinuxX64Sha256": "89abcab3d7c28414c3f6b8a438e67a5d1f45d4432e67a6f565130be60d76e865",
+    "pluginsVerified": 3,
+    "totalVerifiedItems": 12,
+    "totalErrors": 0
+  },
+  "quint": {
+    "quintVersion": "0.35.0",
+    "backend": "typescript",
+    "jvmRequired": false,
+    "specsVerified": 4,
+    "totalSimulationTraces": 10000,
+    "totalUnitTestsPassed": 7,
+    "totalViolations": 0,
+    "combinedSpecSha256": "5c110c5d2b42e46d55b1f5d05b5e7794514085418a3e14d5d346b82db013bdd3",
+    "combinedTraceDigestSha256": "2e82cd227eb2b87e217e95ad85b1d5056ec14080e5d146f54ff37110afda436d",
+    "specs": [
+      {
+        "id": "tool_sequence_guard",
+        "file": "formal/quint/tool_sequence_guard.qnt",
+        "main": "tool_sequence_guard",
+        "invariant": "safetyInvariant",
+        "checkedInvariants": [
+          "noUnapprovedTaintedExfil",
+          "handsOffAlwaysBlocksEgress",
+          "zeroSecurityViolations"
+        ],
+        "specSha256": "343eda0abf6aa741e3c377cdd910aac782b55f4ea2f1ce02c1c455a2c5fc2256",
+        "traceDigestSha256": "3568efeec69a117d8aa233a5a936ed95ef4326a142616df639ced09de9687c73",
+        "samplesRun": 2500,
+        "maxSteps": 20,
+        "unitTestsPassed": 2,
+        "violations": 0,
+        "ok": true
+      },
+      {
+        "id": "data_routing_policy",
+        "file": "formal/quint/data_routing_policy.qnt",
+        "main": "data_routing_policy",
+        "invariant": "safetyInvariant",
+        "checkedInvariants": [
+          "offlineNeverAllowsRemote",
+          "secretsNeverLeaveLocal",
+          "cloudRequiresExplicitOptIn",
+          "taintedNeverExfiltratedToCloud",
+          "unknownTargetFailsClosed"
+        ],
+        "specSha256": "3c2bb1470221898c547f496c5b8f7129027f467afd6894adff4564d5c1c125df",
+        "traceDigestSha256": "bebb7afb7f2e3382132c5d88521035d5b1677d32461bc532ad4a49d7615a00ce",
+        "samplesRun": 2500,
+        "maxSteps": 20,
+        "unitTestsPassed": 2,
+        "violations": 0,
+        "ok": true
+      },
+      {
+        "id": "update_floor_store",
+        "file": "formal/quint/update_floor_store.qnt",
+        "main": "update_floor_store",
+        "invariant": "safetyInvariant",
+        "checkedInvariants": [
+          "monotonicNonDecreasingFloor",
+          "floorNeverBelowInitial",
+          "rollbackAlwaysRejected",
+          "unsignedOrTamperedAlwaysRejected"
+        ],
+        "specSha256": "e5b524f4fe835603f3cbabbbe01772f91ead589d0edae64205d576be4f64cc20",
+        "traceDigestSha256": "919b2b5450424432b24d79cb4f5aa86b11e3524f06b086d32f48bd07ce271b64",
+        "samplesRun": 2500,
+        "maxSteps": 20,
+        "unitTestsPassed": 1,
+        "violations": 0,
+        "ok": true
+      },
+      {
+        "id": "a2a_trust_transitions",
+        "file": "formal/quint/a2a_trust_transitions.qnt",
+        "main": "a2a_trust_transitions",
+        "invariant": "safetyInvariant",
+        "checkedInvariants": [
+          "revokedOrUnpairedNeverDispatches",
+          "replayNonceAlwaysRejected",
+          "invalidSignatureAlwaysRejected",
+          "handsOffAlwaysBlocksDispatch",
+          "mutatingDispatchRequiresOwnerApproval",
+          "expiredOrForgedCardNeverDispatches",
+          "taintedOrVaultNeverCrossesNode",
+          "disconnectRollbackLeavesZeroOrphans"
+        ],
+        "specSha256": "560ae1f481204c10011eb49742767bec0be934d66613258c46de2cd3ef65e899",
+        "traceDigestSha256": "47a51447aa4862dea4493b87254851fb39a0bbfae143c898940bfb8ada13585e",
+        "samplesRun": 2500,
+        "maxSteps": 20,
+        "unitTestsPassed": 2,
+        "violations": 0,
+        "ok": true
+      }
+    ]
+  },
+  "plugins": [
+    {
+      "pluginId": "homelab-ops",
+      "version": "2.0.0",
+      "wasiTarget": "wasi-0.2",
+      "scope": "pure_rust_functional_core_only",
+      "unverifiedBoundary": "WASI host/guest async I/O glue (main.rs) is tested via live wasmtime smoke, not Verus",
+      "policyCoreRelPath": "wasm-plugins-v2/homelab-ops/src/policy_core.rs",
+      "wasmRelPath": "wasm-plugins-v2/homelab-ops/plugin.wasm",
+      "manifestRelPath": "wasm-plugins-v2/homelab-ops/manifest.json",
+      "wasmSha256": "f1ffc868713d9c20ade21453a5d74f2b10eec7031e0db30eb520ed4fdd425e7d",
+      "manifestSha256": "7eaae69a7ee4633616dde2d1f90269af9baeeacbd6de1b440dc5c4bf33120364",
+      "formalProof": {
+        "proofTool": "verus",
+        "toolVersion": "0.2026.12.13.c2ee748",
+        "pinnedArchiveSha256": "89abcab3d7c28414c3f6b8a438e67a5d1f45d4432e67a6f565130be60d76e865",
+        "proofArtifactSha256": "24caa28038669b03f62d07037f096763c54c7eb66b271a70eecfb504fc8ee0c1",
+        "proofOutputDigestSha256": "819ae072dbb363d2ff576b66de854a65430309e62dbfb48f1f1fd50c9ae0c3b3",
+        "verifiedFunctionsCount": 5,
+        "errorCount": 0,
+        "verifiedProperties": [
+          "is_safe_unit_bytes: 1..=64 bytes, strict SAFE_UNIT_RE allowlist, zero shell metacharacters",
+          "is_safe_node_name_bytes: 1..=63 bytes, safe charset, zero parent traversal ('..')",
+          "is_non_metadata_private_ipv4_octets: blocks 169.254.* metadata, 0.*, >=224.*, and public IPs"
+        ]
+      },
+      "quintProof": {
+        "quintVersion": "0.35.0",
+        "quintSpecSha256": "5c110c5d2b42e46d55b1f5d05b5e7794514085418a3e14d5d346b82db013bdd3",
+        "quintTraceDigestSha256": "2e82cd227eb2b87e217e95ad85b1d5056ec14080e5d146f54ff37110afda436d",
+        "checkedInvariants": [
+          "noUnapprovedTaintedExfil",
+          "handsOffAlwaysBlocksEgress",
+          "zeroSecurityViolations",
+          "offlineNeverAllowsRemote",
+          "secretsNeverLeaveLocal",
+          "cloudRequiresExplicitOptIn",
+          "taintedNeverExfiltratedToCloud",
+          "unknownTargetFailsClosed",
+          "monotonicNonDecreasingFloor",
+          "floorNeverBelowInitial",
+          "rollbackAlwaysRejected",
+          "unsignedOrTamperedAlwaysRejected",
+          "revokedOrUnpairedNeverDispatches",
+          "replayNonceAlwaysRejected",
+          "invalidSignatureAlwaysRejected",
+          "handsOffAlwaysBlocksDispatch",
+          "mutatingDispatchRequiresOwnerApproval",
+          "expiredOrForgedCardNeverDispatches",
+          "taintedOrVaultNeverCrossesNode",
+          "disconnectRollbackLeavesZeroOrphans"
+        ]
+      },
+      "proofCommitmentSha256": "6cd36ef017de6b2c9ef1eed5c8843533eefde172913c2d8608e52895d2b90f6a"
+    },
+    {
+      "pluginId": "creative-pipeline",
+      "version": "2.0.0",
+      "wasiTarget": "wasi-0.2",
+      "scope": "pure_rust_functional_core_only",
+      "unverifiedBoundary": "WASI host/guest async I/O glue (main.rs) is tested via live wasmtime smoke, not Verus",
+      "policyCoreRelPath": "wasm-plugins-v2/creative-pipeline/src/policy_core.rs",
+      "wasmRelPath": "wasm-plugins-v2/creative-pipeline/plugin.wasm",
+      "manifestRelPath": "wasm-plugins-v2/creative-pipeline/manifest.json",
+      "wasmSha256": "12ada2c1366e2bdbb862cac2df0c07e735d1839c7f50904d6622806a1e62eb95",
+      "manifestSha256": "0a436c7b0ca088ba68e8b26e83438a1b692f22fc9af1b7dd58d469e071099cc9",
+      "formalProof": {
+        "proofTool": "verus",
+        "toolVersion": "0.2026.12.13.c2ee748",
+        "pinnedArchiveSha256": "89abcab3d7c28414c3f6b8a438e67a5d1f45d4432e67a6f565130be60d76e865",
+        "proofArtifactSha256": "f690a376399e900fc33e74bc8fa952de7101ac64c81bb62efdf9d21defd1ae9b",
+        "proofOutputDigestSha256": "05ab1c10b49d48542112307524b5d2eeea77657914778d7e28c05fbb7034dea8",
+        "verifiedFunctionsCount": 3,
+        "errorCount": 0,
+        "verifiedProperties": [
+          "has_forbidden_output_path_bytes: blocks empty paths, NUL, ASCII control bytes, ':', and '..' traversal",
+          "is_allowed_loopback_render_port: enforces unprivileged port >= 1024 and rejects port 0"
+        ]
+      },
+      "quintProof": {
+        "quintVersion": "0.35.0",
+        "quintSpecSha256": "5c110c5d2b42e46d55b1f5d05b5e7794514085418a3e14d5d346b82db013bdd3",
+        "quintTraceDigestSha256": "2e82cd227eb2b87e217e95ad85b1d5056ec14080e5d146f54ff37110afda436d",
+        "checkedInvariants": [
+          "noUnapprovedTaintedExfil",
+          "handsOffAlwaysBlocksEgress",
+          "zeroSecurityViolations",
+          "offlineNeverAllowsRemote",
+          "secretsNeverLeaveLocal",
+          "cloudRequiresExplicitOptIn",
+          "taintedNeverExfiltratedToCloud",
+          "unknownTargetFailsClosed",
+          "monotonicNonDecreasingFloor",
+          "floorNeverBelowInitial",
+          "rollbackAlwaysRejected",
+          "unsignedOrTamperedAlwaysRejected",
+          "revokedOrUnpairedNeverDispatches",
+          "replayNonceAlwaysRejected",
+          "invalidSignatureAlwaysRejected",
+          "handsOffAlwaysBlocksDispatch",
+          "mutatingDispatchRequiresOwnerApproval",
+          "expiredOrForgedCardNeverDispatches",
+          "taintedOrVaultNeverCrossesNode",
+          "disconnectRollbackLeavesZeroOrphans"
+        ]
+      },
+      "proofCommitmentSha256": "278d62f8fa227967ec4fc32e1c8f3862ac05b12f0194af5698bb83a7970ca3cf"
+    },
+    {
+      "pluginId": "lan-game-copilot",
+      "version": "2.0.0",
+      "wasiTarget": "wasi-0.2",
+      "scope": "pure_rust_functional_core_only",
+      "unverifiedBoundary": "WASI host/guest async I/O glue (main.rs) is tested via live wasmtime smoke, not Verus",
+      "policyCoreRelPath": "wasm-plugins-v2/lan-game-copilot/src/policy_core.rs",
+      "wasmRelPath": "wasm-plugins-v2/lan-game-copilot/plugin.wasm",
+      "manifestRelPath": "wasm-plugins-v2/lan-game-copilot/manifest.json",
+      "wasmSha256": "5a84a433bfec6e5dfd519c6587222d56d45567538188c3f4ac3e36bfb7c52c62",
+      "manifestSha256": "c9b4f400405c0ea31231ec5c618abaf1c59fcfb45d6457b0bd2e6f1214db3c04",
+      "formalProof": {
+        "proofTool": "verus",
+        "toolVersion": "0.2026.12.13.c2ee748",
+        "pinnedArchiveSha256": "89abcab3d7c28414c3f6b8a438e67a5d1f45d4432e67a6f565130be60d76e865",
+        "proofArtifactSha256": "c14c5b13f135dd6b13c290814beac37affa021f7f3de6e412cc255ebb696cf97",
+        "proofOutputDigestSha256": "a377b2235066770b1827333476a8190c369f2337c8ce45618275a5118c1c36e2",
+        "verifiedFunctionsCount": 4,
+        "errorCount": 0,
+        "verifiedProperties": [
+          "is_safe_vfs_path_bytes: blocks empty paths, NUL, control chars, backslash, ':', and '..' traversal",
+          "is_loopback_ipv4_octets: restricts telemetry IPv4 strictly to 127.0.0.0/8 loopback",
+          "anti_cheat_capabilities_allowed: fail-closed refusal of memory reads, DLL injection, or HID synthesis"
+        ]
+      },
+      "quintProof": {
+        "quintVersion": "0.35.0",
+        "quintSpecSha256": "5c110c5d2b42e46d55b1f5d05b5e7794514085418a3e14d5d346b82db013bdd3",
+        "quintTraceDigestSha256": "2e82cd227eb2b87e217e95ad85b1d5056ec14080e5d146f54ff37110afda436d",
+        "checkedInvariants": [
+          "noUnapprovedTaintedExfil",
+          "handsOffAlwaysBlocksEgress",
+          "zeroSecurityViolations",
+          "offlineNeverAllowsRemote",
+          "secretsNeverLeaveLocal",
+          "cloudRequiresExplicitOptIn",
+          "taintedNeverExfiltratedToCloud",
+          "unknownTargetFailsClosed",
+          "monotonicNonDecreasingFloor",
+          "floorNeverBelowInitial",
+          "rollbackAlwaysRejected",
+          "unsignedOrTamperedAlwaysRejected",
+          "revokedOrUnpairedNeverDispatches",
+          "replayNonceAlwaysRejected",
+          "invalidSignatureAlwaysRejected",
+          "handsOffAlwaysBlocksDispatch",
+          "mutatingDispatchRequiresOwnerApproval",
+          "expiredOrForgedCardNeverDispatches",
+          "taintedOrVaultNeverCrossesNode",
+          "disconnectRollbackLeavesZeroOrphans"
+        ]
+      },
+      "proofCommitmentSha256": "b80b92811babb3a13f9176acb046b3ad1a7d1fd4b3829a88dc002efa1c735e0c"
+    }
+  ]
+}

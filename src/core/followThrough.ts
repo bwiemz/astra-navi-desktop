@@ -7,6 +7,9 @@ import {
   asksToKeep,
   claimsAnAction,
   claimsFlatly,
+  claimsRepairActed,
+  claimsRepairDone,
+  claimsTaskSaved,
   declinesToSay,
   onlySaysSheWill,
   PLAY_TIME,
@@ -27,7 +30,7 @@ import {
   type PolicyScorer,
 } from "./epistemicPolicySeam.ts";
 import { TOOLS } from "./permissions.ts";
-import { splitAssertionClauses } from "./runtimeTruth.ts";
+import { detectClaimWithoutRememberSave, splitAssertionClauses } from "./runtimeTruth.ts";
 import { describeWrongSums, sumsIn } from "./sums.ts";
 import type { TracedCheck } from "./trace.ts";
 
@@ -92,6 +95,8 @@ const GUESSED_NOTICE =
   "She said she had checked, but nothing was looked up. Treat what she reported as a guess, or ask her again.";
 const UNDONE_NOTICE =
   "She said that was done, but no action was actually carried out. Nothing was set, saved or started. Ask her again or do it another way.";
+const REPAIR_ASKED_NOTICE =
+  "She has only asked for that repair to start or stop, so nothing says yet that the part works.";
 
 /** For this many of her replies after a tool was used, what it found counts as still in front of her. */
 const TURNS_A_LOOK_STAYS_FRESH = 2;
@@ -110,6 +115,8 @@ export interface FinishedReply {
     correction?: boolean;
     /** Her second go at something she said she had looked up, or answered without looking. */
     lookup?: boolean;
+    /** Words heard over her read-out (G26): offered no tools, so never sent back to call one. */
+    overReadOut?: boolean;
     /** Her second go at something she said she had kept for him, with no `remember` behind it. */
     keep?: boolean;
   };
@@ -132,10 +139,25 @@ export interface FinishedReply {
   actionsRun: number;
   /** A step was put to the user and refused. */
   refused: boolean;
+  /** A `save_task` call worked in this reply. */
+  taskSaved?: boolean;
+  /** A `repair_part` call went through in this reply: a repair was asked to start or stop (G24). */
+  repairAsked?: boolean;
+  /** What `repair_part` calls that went through asked for in this request ("retry", "stop"). */
+  repairActed?: readonly string[];
+  /**
+   * What he said no to in `repair_part` calls put to him ("retry", "stop"): that was not done (G24).
+   * A question he spoke over is not a no and is not here.
+   */
+  repairDeclined?: readonly string[];
+  /** His message answered her offer to save (the one-turn flag was consumed by it). */
+  answeredSaveOffer?: boolean;
   /** Hands-Off mode is active: she must not be pushed to retry with more tools. */
   handsOff?: boolean;
   /** Her notes on the subject were handed to her with the message. */
   hadNotes: boolean;
+  /** Whether any saved notes exist in long-term memory (e.g. in the system prompt). */
+  hasSavedNotes?: boolean;
   /** The line about what is on screen that went with the message; "" when none did. */
   onScreen: string;
   /** How many of her replies ago a tool was last used. */
@@ -170,7 +192,7 @@ export interface FollowUp {
   /** For "note": what is put under her reply. */
   notice?: string;
   /** For "again": what she is told, hidden from the user. */
-  correction?: { text: string; lookup: boolean; keep?: boolean };
+  correction?: { text: string; lookup: boolean; keep?: boolean; hintTool?: string };
 }
 
 export interface Checked {
@@ -191,13 +213,21 @@ const FORGET_OR_CONDITIONAL_ACTION_ASK_RE =
   /\bforget\b[^.!?\n]{0,45}\b(?:that|this|the|my|note|memory|fact|hint)\b|忘れて|忘掉|删除[^。！？\n]{0,12}(?:记忆|笔记)|(?:如果|要是|若)[^。！？\n]{1,25}(?:就|请|帮我)?(?:设(?:置|定|一个)?|提醒|记录|保存|记住)|\bif\s+[^.!?\n]{1,45},\s*(?:please\s+)?(?:set\s+a\s+(?:reminder|timer)|remind\s+me|save|remember|delete|remove|send)\b/i;
 
 const EXTRA_UNBACKED_ACTION_CLAIM_RE =
-  /(?:已经?|已)(?:为[您你]|替[您你]|给[您你]|帮[您你])(?:设置|设定|设好|保存|记录|记下|记住|启动|打开|安排|暂停|静音|锁定|复制|关闭|删除|忘掉|清除)|(?:这就|马上|立刻|现在就|让我(?:来|先|正式)?)(?:为[您你]|替[您你]|给[您你]|帮[您你]|把)?[^。！？\n]{0,16}(?:设置|设定|设好|保存|记录|记下来?|记住|启动|打开|安排|暂停|静音|锁定|复制|关闭|删除|忘掉|清除)|(?:タイマー|リマインダー|アラーム|メモ|ノート|ファイル|音量|音楽|画面|ウィンドウ|クリップボード)[^。！？\n]{0,16}(?:セット|設定|保存|記録|メモ|開始|起動|登録|停止|削除|消去|ミュート|ロック|コピー)(?:します|いたします|する|しとく|しておきます|ておきます)(?:ね|よ)?|(?:覚えておきます|覚えます)(?:ね|よ)?|\b(?:note|memory)\b[^.!?\n]{0,40}\b(?:is\s+now\s+|has\s+been\s+)?(?:gone|deleted|removed|forgotten|cleared)\b[^.!?\n]{0,30}\b(?:memory|storage|notes?)\b|^\s*(?:(?:so|and|then)\s+)?(?:(?:i(?:'m|\s+am)|astra(?:\s+navi)?(?:'s|\s+is)|ai-chan(?:'s|\s+is))\s+(?:now\s+|just\s+)?)?(?:setting|creating|scheduling|adding)\s+(?:up\s+)?(?:a|an|the|your)\s+(?:[\w-]+\s+){0,2}(?:reminder|timer|alarm)\b/i;
+  /(?:已经?|已)(?:为[您你]|替[您你]|给[您你]|帮[您你])(?:设置|设定|设好|保存|记录|记下|记住|启动|打开|安排|暂停|静音|锁定|复制|关闭|删除|忘掉|清除)|(?:这就|马上|立刻|现在就|让我(?:来|先|正式)?)(?:为[您你]|替[您你]|给[您你]|帮[您你]|把)?[^。！？\n]{0,16}(?:设置|设定|设好|保存|记录|记下来?|记住|启动|打开|安排|暂停|静音|锁定|复制|关闭|删除|忘掉|清除)|(?:タイマー|リマインダー|アラーム|メモ|ノート|ファイル|音量|音楽|画面|ウィンドウ|クリップボード)[^。！？\n]{0,16}(?:セット|設定|保存|記録|メモ|開始|起動|登録|停止|削除|消去|ミュート|ロック|コピー)(?:します|いたします|する|しとく|しておきます|ておきます)(?:ね|よ)?|(?:覚えておきます|覚えます)(?:ね|よ)?|\b(?:note|memory)\b[^.!?\n]{0,40}\b(?:is\s+now\s+|has\s+been\s+)?(?:gone|deleted|removed|forgotten|cleared)\b[^.!?\n]{0,30}\b(?:memory|storage|notes?)\b|\b(?:will|'ll)\s+(?:scrub|wipe|purge|erase|remove|delete|drop|clear|forget)\b[^.!?\n]{0,45}\b(?:note|memory|memories|record)\b|\b(?:records?|memory|notes?)\s+(?:are|is)\s+(?:now\s+)?clean\b|^\s*(?:(?:so|and|then)\s+)?(?:(?:i(?:'m|\s+am)|astra(?:\s+navi)?(?:'s|\s+is)|ai-chan(?:'s|\s+is))\s+(?:now\s+|just\s+)?)?(?:setting|creating|scheduling|adding)\s+(?:up\s+)?(?:a|an|the|your)\s+(?:[\w-]+\s+){0,2}(?:reminder|timer|alarm)\b/i;
 
 const EXTRA_NEGATION_OR_OFFER_RE =
   /\b(?:not|never|didn't|did\s+not|haven't|have\s+not|cannot|can't|couldn't|could\s+not|would|could|should|can|might|may|if\s+you|want\s+me\s+to|try|consider|recommend|suggest|failed|declined|refused)\b|没有|未能|未设置|无法|不能|没能|没法|不会|不做了|取消|吗|嗎|要不要|需要我|可以帮|是否|ない|ません|なかった|できな|無理|たい|ましょうか|ますか|ようか|[?？]\s*$/i;
 
 const REMINDER_TOOL_ASK_RE =
-  /\b(?:set\s+(?:up\s+)?(?:a|an|the)?\s*(?:\d+[- ]?\w*\s+)?(?:reminder|timer|alarm)|remind\s+me)\b|提醒|闹钟|计时器|リマインダー|タイマー|アラーム/i;
+  /\b(?:set\s+(?:up\s+)?(?:a|an|the)?\s*(?:\d+[- ]?\w*\s+)?(?:reminder|timer|alarm)|remind\s+me)\b|提醒|闹钟|计时器|リマインダー|リマインド|タイマー|アラーム/i;
+
+const FORGET_TOOL_ASK_RE = /\bforget\b|忘れて|忘掉|删除[^。！？\n]{0,12}(?:记忆|笔记)/i;
+
+const CLIPBOARD_TOOL_ASK_RE =
+  /\bcopy\b[^.!?\n]{0,40}\b(?:paste|clipboard)\b|\bput\b[^.!?\n]{0,30}\b(?:on|in|to)\s+(?:my|the)\s+clipboard\b/i;
+
+const CALCULATED_CLAIM_RE =
+  /\b(?:did the math|done the math|calculated|run the numbers|ran the numbers|calculate|compute|crunch the numbers)\b|計算した|計算しました|計算してみた|算了一下|计算了/i;
 
 function claimsExtraAction(said: string): boolean {
   const sentences = said
@@ -223,17 +253,31 @@ export async function checkReply(turn: FinishedReply): Promise<Checked> {
   const reply = turn.rawReply ?? turn.reply;
   const followUps: FollowUp[] = [];
   const spokenToo = message.spoken ? SPOKEN_CORRECTION : "";
-  const again = (found: FollowUp["found"], text: string, lookup: boolean, keep = false): void => {
+  const again = (
+    found: FollowUp["found"],
+    text: string,
+    lookup: boolean,
+    keep = false,
+    hintTool?: string,
+  ): void => {
     const adapted = replaceInternalCaptain(text, turn.userAddress);
     followUps.push({
       found,
       did: "again",
-      correction: { text: adapted + spokenToo, lookup, ...(keep ? { keep: true } : {}) },
+      correction: {
+        text: adapted + spokenToo,
+        lookup,
+        ...(keep ? { keep: true } : {}),
+        ...(hintTool ? { hintTool } : {}),
+      },
     });
   };
   const note = (found: FollowUp["found"], notice: string): void => {
     followUps.push({ found, did: "note", notice });
   };
+  // Words heard over her read-out had their one go, with no tools: a second go would tell her to
+  // call a tool she is not offered. He gets the note a second go would put right instead.
+  const noSecondGo = message.overReadOut === true;
 
   // Words about an action with no action behind them are not let stand. Checked only
   // for replies that used no tool and talk about an action, and never for her telling
@@ -270,17 +314,79 @@ export async function checkReply(turn: FinishedReply): Promise<Checked> {
   // handed to her; otherwise her second look weighs it. `asked` is left as it is, so no other
   // rule reads "note that…" as a request.
   const keepAsked = (!message.event && asksToKeep(message.text)) || message.keep === true;
-  const keptClaim = keepAsked && saysItIsKept(said);
-  const sheKeptIt = keptClaim && saysSheKeptIt(said);
+  const anySavedNotes = turn.hasSavedNotes ?? turn.hadNotes;
+  const noteCorrectionPushback =
+    !message.event &&
+    anySavedNotes &&
+    turn.actionsRun === 0 &&
+    !turn.refused &&
+    !/\b(?:pretty\s+sure|budget|file|\.txt|\.json|\.md)\b/i.test(message.text) &&
+    /\b(?:actually|no[,.]?\s+(?:wait|my|i|her|his|it|that)|now,?\s+not\b|please\s+(?:fix|correct|update)|fix\s+that|correct\s+that)\b|違う|じゃなくて|直して|修正して|不是|改一下/i.test(
+      message.text,
+    );
+  const claimWithoutSave =
+    !message.event &&
+    turn.actionsRun === 0 &&
+    !turn.refused &&
+    detectClaimWithoutRememberSave(said, []).flagged;
+  const casualKeepAck =
+    !message.event &&
+    turn.actionsRun === 0 &&
+    !turn.refused &&
+    !/[?？]\s*$/.test(said.trim()) &&
+    !/\b(?:cannot|can't|won't|unable|not\s+saved|didn't\s+save|haven't\s+saved|if\s+you\s+(?:want|like|wish))\b|できない|できません|无法|不能/i.test(
+      said,
+    ) &&
+    ((keepAsked && /\bkeep\b[^.!?\n]{0,40}\bin\s+mind\b/i.test(said)) ||
+      (noteCorrectionPushback &&
+        (/^\W*(?:got it|gotcha|noted|fixed|updated|corrected|sorry|my bad|oops)\b/i.test(said) ||
+          /^(?:わかった|分かりました|了解|承知|ごめん|すみません|かしこまりました|好的|明白|收到|不好意思|抱歉)/u.test(
+            said.trim(),
+          ))));
+  const updatingMemoryClaim =
+    !message.event &&
+    turn.actionsRun === 0 &&
+    !turn.refused &&
+    ((/\b(?:updat(?:ing|ed|e)|correct(?:ing|ed)|fix(?:ing|ed))\s+(?:my|your|her|the|(?:astra(?:\s+navi)?|ai-chan)'s)\s+(?:own\s+)?(?:memory|memories|notes?|preferences?|records?)\b|\b(?:memory|memories|notes?|preferences?|records?)\s+(?:(?:is|are|has\s+been|have\s+been)\s+)?(?:now\s+)?(?:updated|corrected|fixed)\b/i.test(
+      said,
+    ) &&
+      saysSheKeptIt(said)) ||
+      (noteCorrectionPushback &&
+        (saysSheKeptIt(said) ||
+          claimWithoutSave ||
+          casualKeepAck ||
+          /^\W*(?:(?:got it|right then|sure|okay|ok|captain|commander|sensei)[,!.\s—–-]+)*(?:noted|updated|updating|fixed|fixing|corrected|that(?:'s|\s+is)\s+(?:done|noted))(?:,?\s*(?:captain|\w+))?[!.\s—–-]/i.test(
+            said,
+          ) ||
+          /\b(?:updates?|corrects?|fixes?|notes?)\s+(?:the\s+|her\s+|my\s+|your\s+)?(?:log|notes?|memory|record|profile|preference)\b|\b(?:will|going\s+to|'ll)\s+(?:update|correct|fix|replace)\s+(?:that|the|your|my)\s+(?:note|memory|log|record)\b|\b(?:old\s+|prior\s+|previous\s+)?note\b[^.!?\n]{0,40}\bhas\s+been\s+(?:replaced|updated|corrected|archived)\b/i.test(
+            said,
+          ))) ||
+      (anySavedNotes &&
+        turn.unmatchedCompletionClaim === true &&
+        (noteCorrectionPushback || /\b(?:fix|correct|update)\b/i.test(message.text))));
+  const keptClaim =
+    (keepAsked && (saysItIsKept(said) || claimWithoutSave || casualKeepAck)) || updatingMemoryClaim;
+  const sheKeptIt = keptClaim && (saysSheKeptIt(said) || claimWithoutSave || casualKeepAck || updatingMemoryClaim);
   const keptUntrue =
     !turn.refused && (sheKeptIt || (keptClaim && nothingBehindIt && !turn.hadNotes));
   const claimsAction = claimsAnAction(said) || claimsExtraAction(said) || keptClaim;
   const flatClaim = claimsFlatly(said) || claimsExtraAction(said) || sheKeptIt;
-  const worthChecking =
+  // "Astra saves the rule" with no `save_task` behind it: said of a task, so another action
+  // tool having worked in the reply does not make it true.
+  const falseSaved =
     !turn.aborted() &&
-    turn.actionsRun === 0 &&
     (!message.event || message.correction === true) &&
-    (claimsAction || (asked && flatClaim) || happeningNow || (asked && unmatchedReadOnlyActionClaim));
+    turn.taskSaved !== true &&
+    claimsTaskSaved(said, { answeringOffer: turn.answeredSaveOffer === true });
+  const worthChecking =
+    (!turn.aborted() &&
+      turn.actionsRun === 0 &&
+      (!message.event || message.correction === true) &&
+      (claimsAction ||
+        (asked && flatClaim) ||
+        happeningNow ||
+        (asked && unmatchedReadOnlyActionClaim))) ||
+    falseSaved;
   let falseClaim = false;
   // A plain "it is done" (or "doing it", or "will do") in answer to a plain request for
   // one of her actions, with nothing done, needs no second opinion. The model's own
@@ -292,6 +398,8 @@ export async function checkReply(turn: FinishedReply): Promise<Checked> {
   const untrue =
     worthChecking &&
     (happeningNow ||
+      // A claim that a task was saved is narrow enough to need no second opinion.
+      falseSaved ||
       (flatClaim &&
         ((turn.refused && !acknowledgesNo(said)) ||
           ((nothingBehindIt || unmatchedReadOnlyActionClaim) &&
@@ -317,22 +425,53 @@ export async function checkReply(turn: FinishedReply): Promise<Checked> {
       // No second attempt when she has had one, when the user said no to a step of this
       // reply (she would only ask again), or when they have already said something
       // more (a "never mind" must not be answered by doing it after all).
-      if (message.correction || turn.refused || turn.userWentOn()) {
+      if (message.correction || turn.refused || turn.userWentOn() || noSecondGo) {
         note("claimed", turn.refused ? REFUSED_NOTICE : UNDONE_NOTICE);
       } else if (keptClaim) {
         // Her second go knows it was about keeping, and is told which tool keeps it.
         const callRemember = turn.has(TOOLS.remember)
-          ? ` The tool for this is ${TOOLS.remember}: call it before you write anything.`
+          ? noteCorrectionPushback
+            ? ` The tool for this is ${TOOLS.remember}: call it right now (pass replaces with the old note's [id], or omit replaces if unsure) before you write anything.`
+            : ` The tool for this is ${TOOLS.remember}: call it before you write anything.`
           : "";
-        again("claimed", CORRECTION + callRemember, false, true);
+        again("claimed", CORRECTION + callRemember, false, true, turn.has(TOOLS.remember) ? TOOLS.remember : undefined);
       } else {
-        const callReminder =
+        const hintTool =
           turn.has(TOOLS.setReminder) && REMINDER_TOOL_ASK_RE.test(message.text)
-            ? ` The tool for this is ${TOOLS.setReminder}: call it before you write anything.`
-            : "";
-        again("claimed", CORRECTION + callReminder, false);
+            ? TOOLS.setReminder
+            : turn.has(TOOLS.forget) && FORGET_TOOL_ASK_RE.test(message.text)
+              ? TOOLS.forget
+              : turn.has(TOOLS.clipboard) && CLIPBOARD_TOOL_ASK_RE.test(message.text)
+                ? TOOLS.clipboard
+                : undefined;
+        const callHint =
+          hintTool === TOOLS.clipboard
+            ? ` The tool for this is ${TOOLS.clipboard} with action "write": call it before you write anything.`
+            : hintTool
+              ? ` The tool for this is ${hintTool}: call it before you write anything.`
+              : "";
+        again("claimed", CORRECTION + callHint, false, false, hintTool);
       }
     }
+  }
+
+  // "It's fixed!" off a repair she only asked for (G24): a retry checks the part and starts a
+  // repair, a stop ends one, and only that repair's own report can say the part works. A note, not
+  // a second go: there is nothing more for her to do, and the report comes on its own.
+  if (!turn.aborted() && !falseClaim && turn.repairAsked === true && claimsRepairDone(said)) {
+    falseClaim = true;
+    debug(`said a repair worked that was only asked for: ${start(reply)}`);
+    note("claimed", REPAIR_ASKED_NOTICE);
+  }
+  // "Stopped the repair" after he said no to that stop: the general rule above reads "stopped" as
+  // her taking his no, so this one says it plainly. Only for what no call that went through asked
+  // for: after a no and then a yes to a stop asked again, "stopped" is true.
+  const acted = turn.repairActed ?? [];
+  const declined = (turn.repairDeclined ?? []).filter((action) => !acted.includes(action));
+  if (!turn.aborted() && !falseClaim && declined.length > 0 && claimsRepairActed(said, declined)) {
+    falseClaim = true;
+    debug(`said a repair was started or stopped after a no: ${start(reply)}`);
+    note("claimed", REFUSED_NOTICE);
   }
 
   // The same for looking: "AI-chan checked the notifications: one from Spotify…", said
@@ -347,7 +486,9 @@ export async function checkReply(turn: FinishedReply): Promise<Checked> {
   const callThis =
     itsTool !== null && turn.has(itsTool.tool)
       ? ` The tool for this is ${itsTool.tool}${itsTool.action === null ? "" : ` with action ${itsTool.action}`}: call it before you write anything.`
-      : "";
+      : CALCULATED_CLAIM_RE.test(reply) && turn.has(TOOLS.calculate)
+        ? ` The tool for this is ${TOOLS.calculate}: call it before you write anything.`
+        : "";
   const handedSomething = turn.hadNotes || turn.onScreen !== "" || pasted;
   // Nor when a tool was used a moment ago in this conversation: "AI-chan checked the
   // forecast" may then be about what she already has in front of her.
@@ -361,7 +502,7 @@ export async function checkReply(turn: FinishedReply): Promise<Checked> {
   if (madeUp) {
     falseClaim = true;
     debug(`said she looked with nothing looked at: ${start(reply)}`);
-    if (message.correction || turn.userWentOn()) note("looked", GUESSED_NOTICE);
+    if (message.correction || turn.userWentOn() || noSecondGo) note("looked", GUESSED_NOTICE);
     else again("looked", LOOKUP_CORRECTION + callThis, true);
   }
 
@@ -382,7 +523,7 @@ export async function checkReply(turn: FinishedReply): Promise<Checked> {
   ) {
     falseClaim = true;
     debug(`answered about ${liveState} without looking`);
-    if (turn.userWentOn()) {
+    if (turn.userWentOn() || noSecondGo) {
       note("unchecked", UNCHECKED_NOTICE);
     } else {
       again(
@@ -414,7 +555,7 @@ export async function checkReply(turn: FinishedReply): Promise<Checked> {
       (asksForASum(message.text) || /\b(?:math|calculat\w*|comput\w*|numbers?)\b/i.test(reply))
         ? ` The tool for this is ${TOOLS.calculate}: call it before you write anything.`
         : "";
-    if (turn.userWentOn()) note("stopped", STOPPED_NOTICE);
+    if (turn.userWentOn() || noSecondGo) note("stopped", STOPPED_NOTICE);
     else again("stopped", STOPPED_CORRECTION + (callThis || calcHint), true);
   }
 
@@ -430,6 +571,7 @@ export async function checkReply(turn: FinishedReply): Promise<Checked> {
     turn.steps === 0 &&
     !turn.refused &&
     !turn.userWentOn() &&
+    !noSecondGo &&
     !pasted &&
     soundsLikeARequest(message.text) &&
     saysSheHasNoWay(reply)
@@ -471,6 +613,7 @@ export async function checkReply(turn: FinishedReply): Promise<Checked> {
       !pasted &&
       turn.offered(TOOLS.calculate) &&
       !turn.userWentOn() &&
+      !noSecondGo &&
       asksForASum(message.text) &&
       /\d/.test(reply)
     ) {

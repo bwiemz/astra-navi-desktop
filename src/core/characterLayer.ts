@@ -326,3 +326,68 @@ export function resolveBundleVoiceBinding(
     ...(speed !== undefined ? { speed } : {}),
   };
 }
+
+export interface CustomCharacterSlotValidationResult {
+  readonly text: string;
+  readonly repaired: boolean;
+  readonly leakedCaptainReplaced: boolean;
+  readonly leakedAstraReplaced: boolean;
+}
+
+/**
+ * Deterministically validates and repairs custom-character `userAddress` and `displayName` slots
+ * in prose outside code fences without altering the built-in default Astra/Captain prompt or replies.
+ */
+export function validateCustomCharacterReplySlots(
+  prose: string,
+  override: CharacterPersonaOverride | undefined,
+): CustomCharacterSlotValidationResult {
+  if (!override || !prose.trim()) {
+    return { text: prose, repaired: false, leakedCaptainReplaced: false, leakedAstraReplaced: false };
+  }
+  let out = prose;
+  let leakedCaptainReplaced = false;
+  let leakedAstraReplaced = false;
+
+  const customAddress = override.userAddress?.trim();
+  if (override.userAddress !== undefined && customAddress !== DEFAULT_USER_ADDRESS) {
+    const before = out;
+    if (customAddress) {
+      // Replace vocative/address & role-reference leaks ("Captain, ...", "the captain of...") with custom userAddress.
+      out = out
+        .replace(/(^|[.!?\n]\s*)Captain([,!?])/g, `$1${customAddress}$2`)
+        .replace(/([,;—–-]\s*)Captain(?=[.!?\s]|$)/g, `$1${customAddress}`)
+        .replace(/\bCaptain's\b/g, `${customAddress}'s`)
+        .replace(/\b(the|your|my|our)\s+captain\b/gi, `$1 ${customAddress}`)
+        .replace(/\bCaptain\b(?!\s+[A-Z])/g, customAddress);
+    } else {
+      // User explicitly cleared userAddress ("") -> drop vocative ", Captain" / "Captain, " cleanly.
+      out = out
+        .replace(/,\s*Captain(?=[.!?]|$)/g, "")
+        .replace(/(^|[.!?\n]\s*)Captain,\s+/g, "$1")
+        .replace(/\s+Captain(?=[.!?]|$)/g, "");
+    }
+    leakedCaptainReplaced = out !== before;
+  }
+
+  const customDisplay = override.displayName?.trim();
+  if (
+    customDisplay &&
+    customDisplay !== DEFAULT_DISPLAY_NAME &&
+    customDisplay !== "Astra"
+  ) {
+    const before = out;
+    // Replace third-person default companion self-reference leaks when a custom displayName is active.
+    out = out
+      .replace(/\bAstra Navi\b/g, customDisplay)
+      .replace(/(^|[.!?\n]\s*)Astra(?=\s+(?:checked|found|saved|opened|closed|wrote|is|has|can|will|didn't|couldn't|won't)\b)/g, `$1${customDisplay}`);
+    leakedAstraReplaced = out !== before;
+  }
+
+  return {
+    text: out,
+    repaired: leakedCaptainReplaced || leakedAstraReplaced,
+    leakedCaptainReplaced,
+    leakedAstraReplaced,
+  };
+}

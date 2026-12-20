@@ -46,7 +46,7 @@ export const MAX_UNREAL_LOG_TAIL_BYTES = 2 * 1024 * 1024;
  * Reads at most the trailing `maxBytes` (default 2 MiB) of a UE5 build log so multi-hundred-MB
  * `Saved/Logs/*.log` files never spike memory. When seeking mid-file, skips any partial first line.
  */
-async function readLogTail(
+export async function readLogTail(
   filePath: string,
   maxBytes = MAX_UNREAL_LOG_TAIL_BYTES,
 ): Promise<string> {
@@ -913,7 +913,12 @@ export class UnrealBuildWatcher {
     this.pollTimer.unref();
   }
 
-  /** Inspects `Saved/Logs/` immediately for any newly completed red/green build runs. */
+  /**
+   * Inspects `Saved/Logs/` immediately for any newly completed red/green build runs. Asked while
+   * a check is under way, it has that check look again and waits for it: the builds are delivered
+   * once through `onBuildDetected`, both calls return what that check found, and when it
+   * settles every build written before it was asked has been delivered.
+   */
   async checkNow(): Promise<UnrealWatchedBuildEvent[]> {
     if (!this.running) return [];
     if (this.checking && this.activeCheck) {
@@ -1017,12 +1022,16 @@ export class UnrealBuildWatcher {
 
         const targetName = parsed.targetName ?? this.options.targetName ?? "Editor";
         const logTimestampMs = Math.trunc(st.mtimeMs);
+        const ledgerCheckoutTs = this.options.projectWatchLedger?.getBranchCheckoutTimestampMs({
+          canonicalPath: this.project.projectDir,
+        });
         const branchProvenance = resolveBuildLogBranchProvenance({
           projectDir: this.project.projectDir,
           logText: text,
           logTimestampMs,
           explicitBranch: this.options.branch,
           explicitCommitSha: this.options.commitSha,
+          ...(ledgerCheckoutTs !== undefined ? { branchCheckoutTimestampMs: ledgerCheckoutTs } : {}),
         });
         // Never attribute an offline/pre-switch historical log to the newly checked-out branch!
         if (branchProvenance.mismatchedWithHead) {
@@ -1380,12 +1389,16 @@ export async function diagnoseRedBuild(
     }
   })();
 
+  const ledgerCheckoutTs = ctx.projectWatchLedger?.getBranchCheckoutTimestampMs({
+    canonicalPath: project.projectDir,
+  });
   const branchProvenance = resolveBuildLogBranchProvenance({
     projectDir: project.projectDir,
     logText: rawLog,
     logTimestampMs: logMtimeMs,
     explicitBranch: ctx.branch,
     explicitCommitSha: ctx.commitSha,
+    ...(ledgerCheckoutTs !== undefined ? { branchCheckoutTimestampMs: ledgerCheckoutTs } : {}),
   });
 
   let ledgerResult: ProjectWatchRecordBuildResult | undefined;
@@ -2290,8 +2303,26 @@ export class AsyncLongBuildTracker {
       b.workspace
     ) {
       const targetName = b.targetName || (b.tool === "unreal" ? "Editor" : b.tool);
+      const ledgerCheckoutTs = this.projectWatchLedger.getBranchCheckoutTimestampMs({
+        canonicalPath: b.workspace,
+      });
       const gitHead = readGitHeadContextSync(b.workspace);
-      const branch = b.branch ?? gitHead.branch;
+      const knownCheckoutMs = Math.max(gitHead.checkoutTimestampMs ?? 0, ledgerCheckoutTs ?? 0);
+      const provenance = resolveBuildLogBranchProvenance({
+        projectDir: b.workspace,
+        logTimestampMs: b.updatedAtMs,
+        explicitBranch: b.branch,
+        explicitCommitSha: b.commitSha,
+        ...(ledgerCheckoutTs !== undefined ? { branchCheckoutTimestampMs: ledgerCheckoutTs } : {}),
+        ...(knownCheckoutMs > 0 && b.startedAtMs > knownCheckoutMs
+          ? { provenPostCheckout: true }
+          : {}),
+      });
+      if (!b.branch && provenance.mismatchedWithHead) {
+        b.terminalEmitted = true;
+        return this.formatCompanionUpdate(b);
+      }
+      const branch = b.branch ?? provenance.branch ?? undefined;
       const check = this.projectWatchLedger.checkBuildAcceptanceSync({
         canonicalPath: b.workspace,
         displayName: b.projectName,
@@ -2300,6 +2331,8 @@ export class AsyncLongBuildTracker {
         ...(b.buildRevision !== undefined ? { buildRevision: b.buildRevision } : {}),
         logTimestampMs: b.updatedAtMs,
         ...(branch !== undefined ? { branch } : {}),
+        branchAttribution: provenance.branchAttribution,
+        historicalBranchMismatch: !b.branch && provenance.mismatchedWithHead,
       });
       if (!check.accepted) {
         // Stale older failure or out-of-branch build: NEVER reopen newer succeeded target or jump IDE!
@@ -2330,9 +2363,23 @@ export class AsyncLongBuildTracker {
       b.terminalEmitted = true;
       if (this.projectWatchLedger && !this.projectWatchLedger.isLocked() && b.workspace) {
         const targetName = b.targetName || (b.tool === "unreal" ? "Editor" : b.tool);
+        const ledgerCheckoutTs = this.projectWatchLedger.getBranchCheckoutTimestampMs({
+          canonicalPath: b.workspace,
+        });
         const gitHead = readGitHeadContextSync(b.workspace);
-        const branch = b.branch ?? gitHead.branch;
-        const commitSha = b.commitSha ?? gitHead.commitSha;
+        const knownCheckoutMs = Math.max(gitHead.checkoutTimestampMs ?? 0, ledgerCheckoutTs ?? 0);
+        const provenance = resolveBuildLogBranchProvenance({
+          projectDir: b.workspace,
+          logTimestampMs: b.updatedAtMs,
+          explicitBranch: b.branch,
+          explicitCommitSha: b.commitSha,
+          ...(ledgerCheckoutTs !== undefined ? { branchCheckoutTimestampMs: ledgerCheckoutTs } : {}),
+          ...(knownCheckoutMs > 0 && b.startedAtMs > knownCheckoutMs
+            ? { provenPostCheckout: true }
+            : {}),
+        });
+        const branch = b.branch ?? provenance.branch ?? undefined;
+        const commitSha = b.commitSha ?? provenance.commitSha ?? undefined;
         void this.projectWatchLedger
           .recordBuild({
             canonicalPath: b.workspace,
@@ -2343,6 +2390,8 @@ export class AsyncLongBuildTracker {
             logTimestampMs: b.updatedAtMs,
             ...(branch !== undefined ? { branch } : {}),
             ...(commitSha !== undefined ? { commitSha } : {}),
+            branchAttribution: provenance.branchAttribution,
+            historicalBranchMismatch: !b.branch && provenance.mismatchedWithHead,
             firstError: b.firstError
               ? {
                   file: b.firstError.relativeFile ?? b.firstError.file,

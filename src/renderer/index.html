@@ -9,6 +9,14 @@
     <title>Astra Navi Desktop</title>
   </head>
   <body data-layout="compact" data-mood="neutral">
+    <!-- The part of her page that her window shows (src/renderer/src/windowBox.ts): everything
+         shown is inside it, down to its closing tag above the script; left unindented so the
+         lines inside keep their history. -->
+    <div id="window-box" class="window-box">
+    <!-- His marks A and B ("these two", 8A): a panel of its own, pinned above the conversation
+         and her balloon from the first mark until both are cleared, whatever they show. What it
+         says is told to a screen reader by #marks-announce, not by the panel itself. -->
+    <div id="marks-panel" class="marks-panel" hidden></div>
     <!-- The conversation so far, opened on purpose: a panel to the left of her. -->
     <section id="log" class="log" hidden aria-label="Conversation">
       <header class="log-head">
@@ -42,9 +50,46 @@
       </button>
       <div id="live" class="live">
         <div id="taint-context-pill" class="taint-context-pill" role="status" aria-live="polite" hidden>
-          <span class="taint-pill-label">Using screen info</span>
+          <button
+            id="taint-provenance-toggle"
+            type="button"
+            class="taint-provenance-toggle"
+            aria-expanded="false"
+            aria-controls="taint-provenance-drawer"
+          >
+            <span class="taint-pill-label">Using screen info</span>
+          </button>
           <span aria-hidden="true">·</span>
           <button id="taint-start-fresh" type="button" class="taint-fresh-btn">Start fresh topic</button>
+        </div>
+        <div
+          id="taint-provenance-drawer"
+          class="taint-provenance-drawer"
+          role="region"
+          aria-label="Taint provenance details"
+          hidden
+        >
+          <p id="taint-provenance-summary" class="taint-provenance-summary"></p>
+          <p id="taint-provenance-mode" class="taint-provenance-mode"></p>
+          <ul id="taint-provenance-list" class="taint-provenance-list"></ul>
+        </div>
+        <div
+          id="approval-budget-card"
+          class="approval-budget-card"
+          role="status"
+          aria-live="polite"
+          hidden
+        >
+          <p id="approval-budget-title" class="approval-budget-title">
+            Paused: untrusted external content triggered too many action requests
+          </p>
+          <p id="approval-budget-detail" class="approval-budget-detail"></p>
+          <div class="approval-budget-actions">
+            <button id="approval-budget-fresh" type="button" class="button button-primary">
+              Start fresh topic
+            </button>
+            <button id="approval-budget-dismiss" type="button" class="button">Dismiss</button>
+          </div>
         </div>
         <div id="wakeup-card" class="wakeup-card" role="status" aria-live="polite" hidden>
           <p id="wakeup-title" class="wakeup-title">Hi! I'm waking up…</p>
@@ -133,6 +178,22 @@
             <span id="permission-risk" class="permission-risk" data-risk="modify">Modify</span>
             <span id="permission-flag" class="permission-flag" hidden>Private data</span>
           </p>
+          <dl id="permission-impact-card" class="permission-impact-card" aria-label="Action impact summary" hidden>
+            <div class="permission-impact-row">
+              <dt>Action &amp; target</dt>
+              <dd id="permission-impact-action-target" class="permission-impact-value"></dd>
+            </div>
+            <div class="permission-impact-row">
+              <dt>Reversibility</dt>
+              <dd>
+                <span id="permission-impact-reversibility" class="permission-impact-badge" data-tone="warning"></span>
+              </dd>
+            </div>
+            <div class="permission-impact-row">
+              <dt>Blast radius</dt>
+              <dd id="permission-impact-blast-radius" class="permission-impact-value"></dd>
+            </div>
+          </dl>
           <pre
             id="permission-detail"
             class="permission-detail"
@@ -141,7 +202,7 @@
           ></pre>
           <p id="permission-detail-more" class="permission-more" hidden></p>
           <details id="permission-preview" class="permission-preview" hidden>
-            <summary id="permission-preview-summary">View diff / raw command</summary>
+            <summary id="permission-preview-summary">View counterfactual diff / raw command</summary>
             <div id="permission-preview-body" class="permission-diff"></div>
           </details>
           <p
@@ -156,6 +217,14 @@
             <button id="permission-deny" type="button" class="button">Don't</button>
             <button id="permission-session" type="button" class="button">
               Allow for this chat
+            </button>
+            <button
+              id="permission-trust-target-once"
+              type="button"
+              class="button permission-trust-once"
+              hidden
+            >
+              Trust this exact target once (expires in 2m / 1 use)
             </button>
             <button id="permission-allow" type="button" class="button button-primary">
               Allow once
@@ -174,8 +243,19 @@
     <!-- For screen readers only. Her finished reply, said once; and a question she is
          waiting on, said at once without moving the focus. -->
     <div id="reply-aloud" class="visually-hidden" aria-live="polite"></div>
+    <!-- His marks' news, said once: her line about them, the labels held, and new evidence. -->
+    <div id="marks-announce" class="visually-hidden" aria-live="polite"></div>
     <p id="permission-ask" class="visually-hidden" role="alert"></p>
     <div id="coach-announce" class="visually-hidden" aria-live="assertive"></div>
+
+    <div
+      id="mcp-elicitation-modal"
+      class="mcp-elicitation-modal"
+      role="dialog"
+      aria-modal="true"
+      aria-label="MCP Elicitation Request"
+      hidden
+    ></div>
 
     <section
       id="coach-overlay"
@@ -190,6 +270,23 @@
         <strong id="coach-step-title" class="coach-step-title"></strong>
       </div>
       <p id="coach-step-instruction" class="coach-step-instruction"></p>
+      <p id="coach-practice-say" class="coach-practice-say" role="status" hidden></p>
+      <div id="coach-practice-actions" class="coach-practice-actions" hidden>
+        <button id="coach-practice-hint" type="button" class="button">Hint</button>
+        <button id="coach-practice-again" type="button" class="button">Show me again</button>
+        <button id="coach-practice-done" type="button" class="button">Done</button>
+      </div>
+      <div id="coach-practice-answer" class="coach-practice-actions" hidden>
+        <button id="coach-practice-yes" type="button" class="button button-primary">It worked</button>
+        <button id="coach-practice-no" type="button" class="button">It didn't</button>
+      </div>
+      <div
+        id="coach-practice-parts"
+        class="coach-practice-actions coach-practice-parts"
+        role="group"
+        aria-label="Which part?"
+        hidden
+      ></div>
       <div class="coach-overlay-actions">
         <button id="coach-prev" type="button" class="button" aria-label="Previous guided step">
           Previous
@@ -358,6 +455,14 @@
 
     <!-- What she is taking in right now. Each badge is only there while it is true. -->
     <div id="badges" class="badges" aria-label="What she is doing"></div>
+    <div
+      id="reflex-hud-overlay"
+      class="reflex-hud-overlay"
+      role="status"
+      aria-live="polite"
+      aria-label="Real-Time Reflex Latency HUD"
+      hidden
+    ></div>
 
     <div id="grip" class="grip" title="Drag to move"></div>
 
@@ -401,6 +506,8 @@
         <button class="button button-primary ask-send" type="submit">Send</button>
       </div>
     </form>
+    </div>
+    <!-- /window-box -->
 
     <script type="module" src="./src/main.ts"></script>
   </body>

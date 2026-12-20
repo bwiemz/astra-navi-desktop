@@ -368,6 +368,18 @@ function writeDay(date: Date): string {
 /** Sums about days: how long until a date, between two dates, or which date is so many days away. */
 function dateSum(text: string, today: Date): string | null {
   const day = String.raw`(\d{4}-\d{1,2}-\d{1,2}|today|tomorrow|yesterday|now)`;
+  const fnUntil = new RegExp(
+    String.raw`^days?_?until\s*\(\s*["']?${day}["']?(?:\s*,\s*["']?${day}["']?)?\s*\)$`,
+    "i",
+  ).exec(text);
+  const fnBetween = new RegExp(
+    String.raw`^days?_?between\s*\(\s*["']?${day}["']?\s*,\s*["']?${day}["']?\s*\)$`,
+    "i",
+  ).exec(text);
+  const untilFrom = new RegExp(
+    String.raw`^(?:days?\s+)?(?:until|till|to)\s+${day}\s+from\s+${day}$`,
+    "i",
+  ).exec(text);
   const until = new RegExp(String.raw`^(?:days?\s+)?(?:until|till|to|before)\s+${day}$`, "i").exec(
     text,
   );
@@ -396,6 +408,32 @@ function dateSum(text: string, today: Date): string | null {
   const say = (days: number): string =>
     `${formatNumber(days)} day${Math.abs(days) === 1 ? "" : "s"}`;
 
+  if (fnUntil) {
+    const to = need(fnUntil[1]);
+    const from = fnUntil[2] ? need(fnUntil[2]) : (parseDay("today", today) ?? today);
+    const days = daysApart(from, to);
+    const weeks =
+      Math.abs(days) >= 14 ? ` (${formatNumber(Math.round((days / 7) * 10) / 10)} weeks)` : "";
+    return fnUntil[2]
+      ? `${say(days)}${weeks} from ${writeDay(from)} to ${writeDay(to)}`
+      : `${say(days)} until ${writeDay(to)}`;
+  }
+  if (fnBetween) {
+    const from = need(fnBetween[1]);
+    const to = need(fnBetween[2]);
+    const days = daysApart(from, to);
+    const weeks =
+      Math.abs(days) >= 14 ? ` (${formatNumber(Math.round((days / 7) * 10) / 10)} weeks)` : "";
+    return `${say(days)}${weeks} from ${writeDay(from)} to ${writeDay(to)}`;
+  }
+  if (untilFrom) {
+    const to = need(untilFrom[1]);
+    const from = need(untilFrom[2]);
+    const days = daysApart(from, to);
+    const weeks =
+      Math.abs(days) >= 14 ? ` (${formatNumber(Math.round((days / 7) * 10) / 10)} weeks)` : "";
+    return `${say(days)}${weeks} from ${writeDay(from)} to ${writeDay(to)}`;
+  }
   if (until) {
     const target = need(until[1]);
     return `${say(daysApart(parseDay("today", today) ?? today, target))} until ${writeDay(target)}`;
@@ -429,19 +467,60 @@ function dateSum(text: string, today: Date): string | null {
   return null;
 }
 
+/** Clock-time arithmetic: "6:40 - 2 hours", "6:40 AM minus 2 hours", "22:30 + 90 minutes". */
+function clockSum(text: string): string | null {
+  const match =
+    /^(\d{1,2}):(\d{2})(?:\s*(am|pm))?\s*(\+|-|−|plus|minus)\s*(\d+(?:\.\d+)?)\s*(hours?|hrs?|h|minutes?|mins?|m)$/i.exec(
+      text,
+    );
+  if (!match) return null;
+  const rawHour = Number(match[1]);
+  const rawMinute = Number(match[2]);
+  const meridiem = (match[3] ?? "").toLowerCase();
+  const op = match[4] ?? "+";
+  const amount = Number(match[5]);
+  const unit = (match[6] ?? "m").toLowerCase();
+  if (!Number.isFinite(rawHour) || !Number.isFinite(rawMinute) || !Number.isFinite(amount)) {
+    return null;
+  }
+  if (rawMinute < 0 || rawMinute >= 60) return null;
+  if (meridiem ? rawHour < 1 || rawHour > 12 : rawHour < 0 || rawHour > 23) return null;
+
+  let hour24 = rawHour;
+  if (meridiem === "am") hour24 = rawHour === 12 ? 0 : rawHour;
+  else if (meridiem === "pm") hour24 = rawHour === 12 ? 12 : rawHour + 12;
+
+  const deltaMinutes = Math.round(amount * (unit.startsWith("h") ? 60 : 1));
+  const sign = op === "+" || op.toLowerCase() === "plus" ? 1 : -1;
+  const totalMinutes = (((hour24 * 60 + rawMinute + sign * deltaMinutes) % 1440) + 1440) % 1440;
+  const outHour24 = Math.floor(totalMinutes / 60);
+  const outMin = String(totalMinutes % 60).padStart(2, "0");
+
+  if (meridiem) {
+    const outMeridiem = outHour24 >= 12 ? "PM" : "AM";
+    const outHour12 = outHour24 % 12 === 0 ? 12 : outHour24 % 12;
+    return `${outHour12}:${outMin} ${outMeridiem}`;
+  }
+  return `${outHour24}:${outMin}`;
+}
+
 /**
  * Works out a sum, a unit conversion or a date sum and returns the answer as text.
  * Throws an Error with a plain explanation when it cannot.
  * @param today Injected so date sums can be tested.
  */
 export function calculate(input: string, today: Date = new Date()): string {
-  const text = input
+  const unquoted = input.trim().replace(/^(["'])([\s\S]*)\1$/, "$2");
+  const text = unquoted
     .trim()
     .replace(/[=?]+\s*$/, "")
     .replace(/^(?:what\s+is|what's|calculate|compute|how\s+much\s+is)\s+/i, "")
     .trim();
   if (text.length === 0) throw new Error("There is nothing to work out.");
   if (text.length > 300) throw new Error("That sum is too long.");
+
+  const clocked = clockSum(text);
+  if (clocked !== null) return clocked;
 
   const dated = dateSum(text, today);
   if (dated !== null) return dated;

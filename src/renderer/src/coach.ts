@@ -104,6 +104,7 @@ export function renderCoachOverlay(payload: CoachOverlayRenderPayload | null): v
   const stepInstruction = document.getElementById("coach-step-instruction");
   const reanchorNote = document.getElementById("coach-reanchor-note");
   const voiceHints = document.getElementById("coach-voice-hints");
+  const practiceSay = document.getElementById("coach-practice-say");
   const ariaLive = document.getElementById("coach-aria-live");
 
   if (!root || !ring || !ringLabel || !card || !stepBadge || !stepTitle || !stepInstruction) {
@@ -126,7 +127,14 @@ export function renderCoachOverlay(payload: CoachOverlayRenderPayload | null): v
       reanchorNote.hidden = true;
       reanchorNote.textContent = "";
     }
-    if (voiceHints) voiceHints.textContent = "";
+    if (voiceHints) {
+      voiceHints.hidden = false;
+      voiceHints.textContent = "";
+    }
+    if (practiceSay) {
+      practiceSay.hidden = true;
+      practiceSay.textContent = "";
+    }
     if (ariaLive) ariaLive.textContent = "";
     const cleared = renderGuidedCoachVisuals(root, {
       active: false,
@@ -175,8 +183,18 @@ export function renderCoachOverlay(payload: CoachOverlayRenderPayload | null): v
     }
   }
 
+  // A practice says its own words on its card; the generic coach words are not its commands.
+  const practice = payload.practice;
   if (voiceHints) {
-    voiceHints.textContent = 'Voice: "next" · "previous" · "repeat" · "stop coaching"';
+    voiceHints.hidden = practice !== undefined;
+    voiceHints.textContent = practice
+      ? ""
+      : 'Voice: "next" · "previous" · "repeat" · "stop coaching"';
+  }
+  if (practiceSay) {
+    const line = practice?.say ?? "";
+    practiceSay.hidden = line === "";
+    practiceSay.textContent = line;
   }
 
   if (ariaLive) {

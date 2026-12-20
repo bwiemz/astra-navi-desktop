@@ -1487,8 +1487,15 @@ export interface OptInVoiceModelPin {
   readonly license: string;
   readonly repo: string;
   readonly revision: string;
+  readonly githubRepo?: string;
+  readonly githubRevision?: string;
   readonly filePath: string;
   readonly file: {
+    readonly size: number;
+    readonly sha256: string;
+  };
+  readonly gpuFilePath?: string;
+  readonly gpuFile?: {
     readonly size: number;
     readonly sha256: string;
   };
@@ -1508,32 +1515,167 @@ export interface OptInVoiceModelPin {
 export const MAX_BYO_VOICE_ONNX_BYTES = 256 * 1024 * 1024;
 
 /**
- * Explicit opt-in ONNX pin scaffolding for Pipecat `smart-turn-v3` (`int8`) semantic endpointing
- * and Moonshine v2 incremental streaming checkpoints.
+ * Verified Phase v7.0 upstream cryptographic pin for `pipecat-ai/smart-turn-v3` (`BSD-2-Clause`).
+ * Commit SHAs, file sizes, and LFS SHA-256 digests verified directly against Hugging Face and GitHub.
+ */
+export const SMART_TURN_V3_PIN = {
+  id: "smart-turn-v3-int8",
+  spdxLicense: "BSD-2-Clause",
+  hfRepo: "pipecat-ai/smart-turn-v3",
+  hfRevision: "f766f81d3cfdf7737ac64aad813d91bbfd56bf93",
+  githubRepo: "pipecat-ai/smart-turn",
+  githubRevision: "4e12f2bbef04e47c348836f57100885f6973a5ae",
+  cpu: {
+    filePath: "smart-turn-v3.2-cpu.onnx",
+    size: 8_679_182,
+    sha256: "2bb026316b14a660486a75b1733cd3fbab8c2fd0314dc9af7be49f8cca967e4f",
+  },
+  gpu: {
+    filePath: "smart-turn-v3.2-gpu.onnx",
+    size: 32_411_198,
+    sha256: "ab8dc64b88713f90b571c15b714bd1330e6c883cad8763dacf65c9376dc539be",
+  },
+} as const;
+
+/**
+ * Verified Phase v7.1 upstream cryptographic pin for `MoritzLaurer/mDeBERTa-v3-base-mnli-xnli` (`MIT`).
+ * Used strictly for write-time supersession & idle STALE dreaming cross-lingual NLI (never chat hot path).
+ * Exact 40-hex commit SHA, byte sizes, and SHA-256 digests verified directly against Hugging Face & local file hashes.
+ */
+export const MDEBERTA_V3_XNLI_PIN = {
+  id: "mdeberta-v3-base-mnli-xnli-int8",
+  spdxLicense: "MIT",
+  hfRepo: "MoritzLaurer/mDeBERTa-v3-base-mnli-xnli",
+  hfRevision: "8adb042d524ecd5c26d3e3ba0e3fbcf7e2d0864c",
+  onnx: {
+    filePath: "onnx/model_quantized.onnx",
+    size: 338_679_133,
+    sha256: "27c39e884c14b03cf46cfc5485971b6db70ff330220d93dfe729c63fde43af0e",
+  },
+  tokenizer: {
+    filePath: "tokenizer.json",
+    size: 16_331_396,
+    sha256: "3aca3ce69a0a35aeb144a52c4f1d41c4246b8785f8f398315cc8fb6b24057810",
+  },
+  spm: {
+    filePath: "spm.model",
+    size: 4_305_025,
+    sha256: "13c8d666d62a7bc4ac8f040aab68e942c861f93303156cc28f5c7e885d86d6e3",
+  },
+  config: {
+    filePath: "config.json",
+    size: 1_066,
+    sha256: "4e4430c95100d613df80fa01276f231931e1b535557cf62fbb3cc50323e50cca",
+  },
+} as const;
+
+/**
+ * Verified Phase v7.3 upstream cryptographic pin for `onnx-community/nli-deberta-v3-xsmall-ONNX`
+ * (upstream base `cross-encoder/nli-deberta-v3-xsmall`, `Apache-2.0`).
+ * Real `< 150 MB` RAM, `<= 25 ms` CPU p95 neural NLI span verifier wired into `CpuSpanVerifier`.
+ * Exact 40-hex commit SHA, byte sizes, and SHA-256 digests verified directly against Hugging Face
+ * and local file hashes (`id2label`: `{ 0: "contradiction", 1: "entailment", 2: "neutral" }`).
+ */
+export const NLI_DEBERTA_V3_XSMALL_PIN = {
+  id: "nli-deberta-v3-xsmall-onnx-int8",
+  spdxLicense: "Apache-2.0",
+  hfRepo: "onnx-community/nli-deberta-v3-xsmall-ONNX",
+  upstreamBaseRepo: "cross-encoder/nli-deberta-v3-xsmall",
+  hfRevision: "e8b96a58cbfed9e8d43932208db32a2a74a98e51",
+  onnx: {
+    filePath: "onnx/model_int8.onnx",
+    size: 90_681_655,
+    sha256: "917be49acaa1b850ff0328437f0b29fdf901381295ec098962224ab50807593e",
+  },
+  tokenizer: {
+    filePath: "tokenizer.json",
+    size: 8_648_864,
+    sha256: "4b4f60231058db4b5794e7b124bb7945bc8ade6719282de4d2e0372ee527b929",
+  },
+  tokenizerConfig: {
+    filePath: "tokenizer_config.json",
+    size: 1_287,
+    sha256: "f88a516b0d225e564f8689068875d273684c6955d5f4869160a191c396745e5e",
+  },
+  specialTokensMap: {
+    filePath: "special_tokens_map.json",
+    size: 970,
+    sha256: "b2f1b2f15f29a6b6d9d6ea4eca1675d2c231a71477f151d48f79cc83a625ba21",
+  },
+  config: {
+    filePath: "config.json",
+    size: 1_119,
+    sha256: "325260849b9cb5997d44ab01bcfa1a636c4214bb216f68966a5768606b309b70",
+  },
+} as const;
+
+/**
+ * Combined pin registry for every downloadable helper model in `HELPER_MODELS`, preserving
+ * `HUB_MODEL_PINS` at the 6 core transformers.js repos while pinning `nli-deberta-v3-xsmall-ONNX`
+ * with exact commit revision + SHA-256 digests for Settings *Helper Models* downloads.
+ */
+export const HELPER_HUB_PINS: Readonly<Record<string, HubPinnedRepo>> = {
+  ...HUB_MODEL_PINS,
+  [NLI_DEBERTA_V3_XSMALL_PIN.hfRepo]: {
+    revision: NLI_DEBERTA_V3_XSMALL_PIN.hfRevision,
+    files: {
+      [NLI_DEBERTA_V3_XSMALL_PIN.config.filePath]: {
+        size: NLI_DEBERTA_V3_XSMALL_PIN.config.size,
+        sha256: NLI_DEBERTA_V3_XSMALL_PIN.config.sha256,
+      },
+      [NLI_DEBERTA_V3_XSMALL_PIN.tokenizer.filePath]: {
+        size: NLI_DEBERTA_V3_XSMALL_PIN.tokenizer.size,
+        sha256: NLI_DEBERTA_V3_XSMALL_PIN.tokenizer.sha256,
+      },
+      [NLI_DEBERTA_V3_XSMALL_PIN.tokenizerConfig.filePath]: {
+        size: NLI_DEBERTA_V3_XSMALL_PIN.tokenizerConfig.size,
+        sha256: NLI_DEBERTA_V3_XSMALL_PIN.tokenizerConfig.sha256,
+      },
+      [NLI_DEBERTA_V3_XSMALL_PIN.specialTokensMap.filePath]: {
+        size: NLI_DEBERTA_V3_XSMALL_PIN.specialTokensMap.size,
+        sha256: NLI_DEBERTA_V3_XSMALL_PIN.specialTokensMap.sha256,
+      },
+      [NLI_DEBERTA_V3_XSMALL_PIN.onnx.filePath]: {
+        size: NLI_DEBERTA_V3_XSMALL_PIN.onnx.size,
+        sha256: NLI_DEBERTA_V3_XSMALL_PIN.onnx.sha256,
+      },
+    },
+  },
+};
+
+/**
+ * Explicit opt-in ONNX pins for Pipecat `smart-turn-v3` (`int8` verified upstream in Phase v7.0)
+ * and Moonshine v2 incremental streaming checkpoints (still unverified placeholders -> fail closed).
  *
  * Kept strictly separate from `HUB_MODEL_PINS` (preserving the 6 core transformers.js pins and
- * `npm run check:model-sizes`). Entries remain `verifiedUpstreamPin: false` until replaced with
- * live-verified upstream commit SHAs + SHA-256 digests so remote fetches fail closed by default.
+ * `npm run check:model-sizes`).
  */
 export const OPT_IN_VOICE_MODEL_PINS: Readonly<Record<OptInVoiceModelId, OptInVoiceModelPin>> = {
   "smart-turn-v3-int8": {
     id: "smart-turn-v3-int8",
     name: "Pipecat Smart Turn v3 (ONNX int8)",
     role: "semantic-endpointing",
-    license: "BSD-2-Clause",
-    repo: "pipecat-ai/smart-turn-v3",
-    revision: "0000000000000000000000000000000000000000",
-    filePath: "smart-turn-v3.2-cpu.onnx",
+    license: SMART_TURN_V3_PIN.spdxLicense,
+    repo: SMART_TURN_V3_PIN.hfRepo,
+    revision: SMART_TURN_V3_PIN.hfRevision,
+    githubRepo: SMART_TURN_V3_PIN.githubRepo,
+    githubRevision: SMART_TURN_V3_PIN.githubRevision,
+    filePath: SMART_TURN_V3_PIN.cpu.filePath,
     file: {
-      size: 8_600_000,
-      sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      size: SMART_TURN_V3_PIN.cpu.size,
+      sha256: SMART_TURN_V3_PIN.cpu.sha256,
+    },
+    gpuFilePath: SMART_TURN_V3_PIN.gpu.filePath,
+    gpuFile: {
+      size: SMART_TURN_V3_PIN.gpu.size,
+      sha256: SMART_TURN_V3_PIN.gpu.sha256,
     },
     sampleRate: 16_000,
     maxWindowSeconds: 8,
     defaultEnabled: false,
     optInOnly: true,
     cpuOnly: true,
-    verifiedUpstreamPin: false,
+    verifiedUpstreamPin: true,
   },
   "moonshine-v2-streaming-tiny": {
     id: "moonshine-v2-streaming-tiny",
@@ -1729,3 +1871,366 @@ export async function loadVerifiedByoVoiceOnnx(
     await handle.close().catch(() => undefined);
   }
 }
+
+// --- Phase v7.2 Track 1: SPDX-Audited Local Visual Grounding Model Pins ---
+
+export type OptInGroundingModelPinId =
+  | "gta1-7b"
+  | "ui-tars-1.5-7b"
+  | "opencua-7b"
+  | "omniparser-icon-detect-v3";
+
+export interface OptInGroundingModelPin {
+  readonly id: OptInGroundingModelPinId;
+  readonly name: string;
+  readonly role: "grounding-vlm-sidecar" | "grounding-local-convert" | "som-detector-seam";
+  readonly spdxLicense: "Apache-2.0" | "MIT";
+  readonly upstreamBaseRepo: string;
+  readonly upstreamBaseRevision: string;
+  readonly ggufRepo?: string;
+  readonly ggufRevision?: string;
+  readonly githubRepo?: string;
+  readonly githubRevision?: string;
+  readonly defaultEnabled: false;
+  readonly optInOnly: true;
+  readonly requiresLocalConversion?: boolean;
+  readonly estimatedVramGb: number;
+  readonly coordinateSpace: "qwen25-vl-smart-resize" | "normalized-1000" | "normalized-unit";
+  readonly ggufModel: {
+    readonly fileName: string;
+    readonly url: string;
+    readonly size: number;
+    readonly sha256: string;
+  } | null;
+  readonly mmprojFiles: readonly {
+    readonly variant: "Q8_0" | "f16";
+    readonly fileName: string;
+    readonly url: string;
+    readonly size: number;
+    readonly sha256: string;
+  }[];
+  readonly notes: string;
+}
+
+/**
+ * Verified Phase v7.2 primary opt-in 7B grounding sidecar (`HelloKKMe/GTA1-7B`, `Apache-2.0`,
+ * drop-in GGUF `mradermacher/GTA1-7B-GGUF`). Exact 40-hex SHAs & LFS SHA-256 digests audited
+ * directly against Hugging Face.
+ */
+export const GTA1_7B_PIN: OptInGroundingModelPin = {
+  id: "gta1-7b",
+  name: "GTA1-7B (Q4_K_M + mmproj-Q8_0)",
+  role: "grounding-vlm-sidecar",
+  spdxLicense: "Apache-2.0",
+  upstreamBaseRepo: "HelloKKMe/GTA1-7B",
+  upstreamBaseRevision: "701bedc80b447863bd60e3318ae44f6cbbfafd78",
+  ggufRepo: "mradermacher/GTA1-7B-GGUF",
+  ggufRevision: "fa6997cb58276970f1436ae8edb941fe4976ab3b",
+  defaultEnabled: false,
+  optInOnly: true,
+  estimatedVramGb: 5.5,
+  coordinateSpace: "qwen25-vl-smart-resize",
+  ggufModel: {
+    fileName: "GTA1-7B.Q4_K_M.gguf",
+    url: "https://huggingface.co/mradermacher/GTA1-7B-GGUF/resolve/fa6997cb58276970f1436ae8edb941fe4976ab3b/GTA1-7B.Q4_K_M.gguf",
+    size: 4_683_073_824,
+    sha256: "91e64ff58257f20ed3d1847af2879aba46e2cb1642807573e73902e9b44ce4e4",
+  },
+  mmprojFiles: [
+    {
+      variant: "Q8_0",
+      fileName: "GTA1-7B.mmproj-Q8_0.gguf",
+      url: "https://huggingface.co/mradermacher/GTA1-7B-GGUF/resolve/fa6997cb58276970f1436ae8edb941fe4976ab3b/GTA1-7B.mmproj-Q8_0.gguf",
+      size: 853_119_680,
+      sha256: "ecafd6c3893a031a2ce1c73898b37242b2169ec752e22da02ba9693fa9d2b1c0",
+    },
+    {
+      variant: "f16",
+      fileName: "GTA1-7B.mmproj-f16.gguf",
+      url: "https://huggingface.co/mradermacher/GTA1-7B-GGUF/resolve/fa6997cb58276970f1436ae8edb941fe4976ab3b/GTA1-7B.mmproj-f16.gguf",
+      size: 1_354_162_880,
+      sha256: "1dc5bde679771d8446c38bb73a665133f5e1a2b161c30477e9fd8e2a8cbd9554",
+    },
+  ],
+  notes:
+    "Primary opt-in 7B GUI grounding sidecar (Apache-2.0 upstream base HelloKKMe/GTA1-7B; drop-in llama-server GGUF + mmproj).",
+};
+
+/**
+ * Verified Phase v7.2 secondary opt-in 7B grounding sidecar (`ByteDance-Seed/UI-TARS-1.5-7B`,
+ * upstream base `Apache-2.0`, drop-in GGUF `mradermacher/UI-TARS-1.5-7B-GGUF`).
+ */
+export const UI_TARS_1_5_7B_PIN: OptInGroundingModelPin = {
+  id: "ui-tars-1.5-7b",
+  name: "UI-TARS-1.5-7B (Q4_K_M + mmproj-Q8_0)",
+  role: "grounding-vlm-sidecar",
+  spdxLicense: "Apache-2.0",
+  upstreamBaseRepo: "ByteDance-Seed/UI-TARS-1.5-7B",
+  upstreamBaseRevision: "683d002dd99d8f95104d31e70391a39348857f4e",
+  ggufRepo: "mradermacher/UI-TARS-1.5-7B-GGUF",
+  ggufRevision: "ae7049069016c5829821d9af687f144aef72068a",
+  githubRepo: "bytedance/UI-TARS",
+  githubRevision: "582f3a7ea5d285ee8ed9e2e84048d1ab01453c49",
+  defaultEnabled: false,
+  optInOnly: true,
+  estimatedVramGb: 5.5,
+  coordinateSpace: "normalized-1000",
+  ggufModel: {
+    fileName: "UI-TARS-1.5-7B.Q4_K_M.gguf",
+    url: "https://huggingface.co/mradermacher/UI-TARS-1.5-7B-GGUF/resolve/ae7049069016c5829821d9af687f144aef72068a/UI-TARS-1.5-7B.Q4_K_M.gguf",
+    size: 4_683_073_856,
+    sha256: "3233f143243135ef458a3e18894c4d6883d384abcef23367a538a3a78003009b",
+  },
+  mmprojFiles: [
+    {
+      variant: "Q8_0",
+      fileName: "UI-TARS-1.5-7B.mmproj-Q8_0.gguf",
+      url: "https://huggingface.co/mradermacher/UI-TARS-1.5-7B-GGUF/resolve/ae7049069016c5829821d9af687f144aef72068a/UI-TARS-1.5-7B.mmproj-Q8_0.gguf",
+      size: 856_130_240,
+      sha256: "31492401b0da4d2fc68e353c66bdcf3837818c68abb5265207ec1923abf738d3",
+    },
+    {
+      variant: "f16",
+      fileName: "UI-TARS-1.5-7B.mmproj-f16.gguf",
+      url: "https://huggingface.co/mradermacher/UI-TARS-1.5-7B-GGUF/resolve/ae7049069016c5829821d9af687f144aef72068a/UI-TARS-1.5-7B.mmproj-f16.gguf",
+      size: 1_354_162_880,
+      sha256: "45fff9aa4ee4dcab82ad668e681b5ce0e061eb52a7dca26ddb8922435c567a8f",
+    },
+  ],
+  notes:
+    "Secondary opt-in 7B GUI grounding sidecar (explicitly inherits upstream base Apache-2.0 license from ByteDance-Seed/UI-TARS-1.5-7B).",
+};
+
+/**
+ * Verified Phase v7.2 optional local-convert grounding checkpoint (`xlangai/OpenCUA-7B`, `MIT`).
+ * Requires local `convert_hf_to_gguf.py` conversion (safetensors only upstream).
+ */
+export const OPENCUA_7B_PIN: OptInGroundingModelPin = {
+  id: "opencua-7b",
+  name: "OpenCUA-7B (Local Convert)",
+  role: "grounding-local-convert",
+  spdxLicense: "MIT",
+  upstreamBaseRepo: "xlangai/OpenCUA-7B",
+  upstreamBaseRevision: "a2efb7d2b104d477a4a2666a357e79550a28aafc",
+  githubRepo: "xlang-ai/OpenCUA",
+  githubRevision: "dfc91ba89f700d10f26ec50362d308571482ab8b",
+  defaultEnabled: false,
+  optInOnly: true,
+  requiresLocalConversion: true,
+  estimatedVramGb: 5.5,
+  coordinateSpace: "normalized-1000",
+  ggufModel: null,
+  mmprojFiles: [],
+  notes:
+    "Optional MIT-licensed grounding model (safetensors upstream; requires local convert_hf_to_gguf.py).",
+};
+
+/**
+ * Clean MIT-only Set-of-Mark icon detector seam (`OmniParser icon_detect_v3`) for opaque canvases.
+ * Legacy copyleft detectors are hard-banned by `catalogPinning.ts`.
+ */
+export const OMNIPARSER_ICON_DETECT_V3_SEAM: OptInGroundingModelPin = {
+  id: "omniparser-icon-detect-v3",
+  name: "OmniParser icon_detect_v3 (MIT CPU/NPU SoM Seam)",
+  role: "som-detector-seam",
+  spdxLicense: "MIT",
+  upstreamBaseRepo: "microsoft/OmniParser",
+  upstreamBaseRevision: "0000000000000000000000000000000000000000",
+  defaultEnabled: false,
+  optInOnly: true,
+  estimatedVramGb: 0.2,
+  coordinateSpace: "normalized-unit",
+  ggufModel: null,
+  mmprojFiles: [],
+  notes:
+    "Permissive MIT-only local CPU/NPU Set-of-Mark detector seam for opaque canvases (Blender/UE5/WebGL); strictly excludes copyleft detectors.",
+};
+
+export const OPT_IN_GROUNDING_MODEL_PINS: Readonly<
+  Record<OptInGroundingModelPinId, OptInGroundingModelPin>
+> = {
+  "gta1-7b": GTA1_7B_PIN,
+  "ui-tars-1.5-7b": UI_TARS_1_5_7B_PIN,
+  "opencua-7b": OPENCUA_7B_PIN,
+  "omniparser-icon-detect-v3": OMNIPARSER_ICON_DETECT_V3_SEAM,
+};
+
+// --- Phase v7.5 Track 2: Real-Time Reflex Perception, Watcher & Runtime Pins ---
+
+export type OptInReflexModelPinId =
+  | "rf-detr"
+  | "d-fine-n"
+  | "nightwatch-0.8b"
+  | "smolvlm2-256m"
+  | "smolvlm2-500m"
+  | "pykeio-ort";
+
+export interface OptInReflexModelPin {
+  readonly id: OptInReflexModelPinId;
+  readonly name: string;
+  readonly role: "s0-detector" | "s1-watcher" | "s1-micro-vlm-onnx" | "s0-runtime-crate";
+  readonly spdxLicense: "Apache-2.0" | "MIT OR Apache-2.0";
+  readonly hfRepo?: string;
+  readonly hfRevision?: string;
+  readonly githubRepo?: string;
+  readonly githubRevision?: string;
+  readonly upstreamBaseRepo?: string;
+  readonly upstreamBaseRevision?: string;
+  readonly allowedVariants?: readonly string[];
+  readonly onnxOpset?: number;
+  readonly crateVersion?: string;
+  readonly rustEdition?: "2024";
+  readonly rustMsrv?: string;
+  readonly defaultEnabled: false;
+  readonly optInOnly: true;
+  readonly estimatedVramGb: number;
+  readonly onnxFile: {
+    readonly filePath: string;
+    readonly url?: string;
+    readonly size: number;
+    readonly sha256: string;
+  } | null;
+  readonly notes: string;
+}
+
+/**
+ * Verified Dec 17, 2026 Phase v7.5 System-0 detector pin (`roboflow/rf-detr`, `Apache-2.0`).
+ * Strictly restricted to Apache-2.0 `Nano`, `Small`, `Medium`, `Large`, and `Seg` variants only.
+ */
+export const RF_DETR_PIN: OptInReflexModelPin = {
+  id: "rf-detr",
+  name: "RF-DETR (Nano / Small / Medium / Large / Seg)",
+  role: "s0-detector",
+  spdxLicense: "Apache-2.0",
+  githubRepo: "roboflow/rf-detr",
+  githubRevision: "b2b16ff8c4287f5c7582fa9b4b97c4d9842f45d4",
+  allowedVariants: ["nano", "small", "medium", "large", "seg"],
+  defaultEnabled: false,
+  optInOnly: true,
+  estimatedVramGb: 0.3,
+  onnxFile: null,
+  notes:
+    "Apache-2.0 real-time System-0 object detector (Nano, Small, Medium, Large, and Seg variants strictly).",
+};
+
+/**
+ * Verified Dec 17, 2026 Phase v7.5 System-0 detector pin (`Peterande/D-FINE`, `Apache-2.0`, opset 17).
+ */
+export const D_FINE_PIN: OptInReflexModelPin = {
+  id: "d-fine-n",
+  name: "D-FINE-N (ONNX Opset 17)",
+  role: "s0-detector",
+  spdxLicense: "Apache-2.0",
+  githubRepo: "Peterande/D-FINE",
+  githubRevision: "c09540b2475cc6eff45b1e1322bbb28eea19bb26",
+  allowedVariants: ["n", "s", "m", "l"],
+  onnxOpset: 17,
+  defaultEnabled: false,
+  optInOnly: true,
+  estimatedVramGb: 0.25,
+  onnxFile: null,
+  notes:
+    "Apache-2.0 System-0 detector exported with ONNX opset 17 to preserve FP16 numerical fidelity.",
+};
+
+/**
+ * Verified Dec 17, 2026 Phase v7.5 System-1 watcher pin (`nullptr04/NightWatch-0.8B`, `Apache-2.0`).
+ * Built directly on `Qwen/Qwen3.5-0.8B` (`2fc06364715b967f1860aea9cf38778875588b17`).
+ */
+export const NIGHTWATCH_0_8B_PIN: OptInReflexModelPin = {
+  id: "nightwatch-0.8b",
+  name: "NightWatch-0.8B Watcher (Qwen3.5-0.8B Base)",
+  role: "s1-watcher",
+  spdxLicense: "Apache-2.0",
+  hfRepo: "nullptr04/NightWatch-0.8B",
+  hfRevision: "133f968a6ef17e93e999c219c37c660305e6e89a",
+  githubRepo: "SuJQ0722/NightWatch",
+  githubRevision: "60e47da9f00d6e4186fd9d6fb8348cd449d3c2dc",
+  upstreamBaseRepo: "Qwen/Qwen3.5-0.8B",
+  upstreamBaseRevision: "2fc06364715b967f1860aea9cf38778875588b17",
+  defaultEnabled: false,
+  optInOnly: true,
+  estimatedVramGb: 1.0,
+  onnxFile: null,
+  notes:
+    "Apache-2.0 10-15 Hz proactive desktop watcher executing Interrupt, Void, and Wake decisions on ROI streams.",
+};
+
+/**
+ * Verified Dec 17, 2026 Phase v7.5 ultra-light ONNX micro-VLM fallback (`SmolVLM2-256M`, `Apache-2.0`).
+ */
+export const SMOLVLM2_256M_PIN: OptInReflexModelPin = {
+  id: "smolvlm2-256m",
+  name: "SmolVLM2-256M Video-Instruct (ONNX q4f16)",
+  role: "s1-micro-vlm-onnx",
+  spdxLicense: "Apache-2.0",
+  hfRepo: "HuggingFaceTB/SmolVLM2-256M-Video-Instruct",
+  hfRevision: "9cda5c165b28c68a52e9bb542d2b89f0f6963709",
+  defaultEnabled: false,
+  optInOnly: true,
+  estimatedVramGb: 0.35,
+  onnxFile: {
+    filePath: "onnx/decoder_model_merged_q4f16.onnx",
+    url: "https://huggingface.co/HuggingFaceTB/SmolVLM2-256M-Video-Instruct/resolve/9cda5c165b28c68a52e9bb542d2b89f0f6963709/onnx/decoder_model_merged_q4f16.onnx",
+    size: 77_366_473,
+    sha256: "6c9032242ea8d440e6d53f31e7a1216cf94a98b5b909b1a718d68dc2983c0398",
+  },
+  notes:
+    "Apache-2.0 ultra-light ONNX micro-VLM fallback for constrained 8-12 GB / edge reflex lanes.",
+};
+
+/**
+ * Verified Dec 17, 2026 Phase v7.5 compact ONNX micro-VLM fallback (`SmolVLM2-500M`, `Apache-2.0`).
+ */
+export const SMOLVLM2_500M_PIN: OptInReflexModelPin = {
+  id: "smolvlm2-500m",
+  name: "SmolVLM2-500M Video-Instruct (ONNX q4f16)",
+  role: "s1-micro-vlm-onnx",
+  spdxLicense: "Apache-2.0",
+  hfRepo: "HuggingFaceTB/SmolVLM2-500M-Video-Instruct",
+  hfRevision: "4cde9d208e19519c36917aa170fffc7e381aa0ad",
+  defaultEnabled: false,
+  optInOnly: true,
+  estimatedVramGb: 0.55,
+  onnxFile: {
+    filePath: "onnx/decoder_model_merged_q4f16.onnx",
+    url: "https://huggingface.co/HuggingFaceTB/SmolVLM2-500M-Video-Instruct/resolve/4cde9d208e19519c36917aa170fffc7e381aa0ad/onnx/decoder_model_merged_q4f16.onnx",
+    size: 205_328_508,
+    sha256: "6265f0aa571ad624f67b5f19b79f1562b4bfd4e6db812815c1794172985b3e5e",
+  },
+  notes:
+    "Apache-2.0 compact ONNX micro-VLM fallback for 8-12 GB / edge reflex lanes.",
+};
+
+/**
+ * Verified Dec 17, 2026 Phase v7.5 Rust ONNX Runtime binding pin (`pykeio/ort`, `MIT OR Apache-2.0`).
+ * Independent Cargo workspace (`edition = "2024"`, `rust-version = "1.92"`), isolated from Verus toolchain.
+ */
+export const PYKEIO_ORT_PIN: OptInReflexModelPin = {
+  id: "pykeio-ort",
+  name: "pykeio/ort Rust ONNX Runtime Wrapper (load-dynamic)",
+  role: "s0-runtime-crate",
+  spdxLicense: "MIT OR Apache-2.0",
+  githubRepo: "pykeio/ort",
+  githubRevision: "9e920aa10c875d4bba931978cd2ebd68262f2e2f",
+  crateVersion: "2.0.0-rc.15",
+  rustEdition: "2024",
+  rustMsrv: "1.92",
+  defaultEnabled: false,
+  optInOnly: true,
+  estimatedVramGb: 0,
+  onnxFile: null,
+  notes:
+    "MIT OR Apache-2.0 Rust ONNX Runtime dynamic-binding reference for independent hands/astra-reflex workspace.",
+};
+
+export const OPT_IN_REFLEX_MODEL_PINS: Readonly<
+  Record<OptInReflexModelPinId, OptInReflexModelPin>
+> = {
+  "rf-detr": RF_DETR_PIN,
+  "d-fine-n": D_FINE_PIN,
+  "nightwatch-0.8b": NIGHTWATCH_0_8B_PIN,
+  "smolvlm2-256m": SMOLVLM2_256M_PIN,
+  "smolvlm2-500m": SMOLVLM2_500M_PIN,
+  "pykeio-ort": PYKEIO_ORT_PIN,
+};

@@ -136,6 +136,8 @@ export interface TierRecommendation {
   moeCpuOffload?: MoeCpuOffloadPlan | null;
   stepDownFrom?: BrainModel["id"];
   reason: string;
+  /** Plain-English recommendation summary for first-run UI and CLI (free of quant/KV/architecture jargon). */
+  friendlyReason: string;
 }
 
 const GIB = 1024 ** 3;
@@ -730,6 +732,57 @@ function fitsBudget(
   };
 }
 
+/** Plain-English first-run recommendation copy (free of quantization, KV-cache, and architecture jargon). */
+export function buildFriendlyHardwareReason(params: {
+  tier: BrainModel["id"];
+  hasDiscreteGpu: boolean;
+  unifiedMemory?: boolean;
+  gpuName: string | null;
+  totalVramGb: number;
+  systemRamGb: number;
+  activeGameOrRender: boolean;
+  stepDownFrom?: BrainModel["id"];
+}): string {
+  const tierLabels: Record<BrainModel["id"], string> = {
+    small: "Small",
+    standard: "Standard",
+    large: "Large",
+    xl: "Workstation",
+  };
+  const tierLabel = tierLabels[params.tier];
+  const ramGb = Math.max(1, Math.round(params.systemRamGb));
+  const vramGb = Math.max(1, Math.round(params.totalVramGb));
+
+  if (!params.hasDiscreteGpu) {
+    return params.stepDownFrom
+      ? `Recommended: ${tierLabel} — scaled to run smoothly on your processor (${ramGb} GB system memory) without a dedicated graphics card.`
+      : `Recommended: ${tierLabel} — tuned to run smoothly on your processor (${ramGb} GB system memory) without a dedicated graphics card.`;
+  }
+
+  const gpuPhrase = params.unifiedMemory
+    ? `Apple Silicon unified memory (${vramGb} GB)`
+    : params.gpuName
+      ? `${params.gpuName} (${vramGb} GB graphics memory)`
+      : `graphics card (${vramGb} GB graphics memory)`;
+
+  if (params.activeGameOrRender) {
+    return `Recommended: ${tierLabel} — sized to leave room while your ${gpuPhrase} is busy with a game or 3D app.`;
+  }
+  if (params.stepDownFrom) {
+    return `Recommended: ${tierLabel} — sized to fit your ${gpuPhrase} comfortably without slowing down your computer.`;
+  }
+  if (params.tier === "small") {
+    return `Recommended: Small — fast, lightweight local responses that fit comfortably on your ${gpuPhrase}.`;
+  }
+  if (params.tier === "standard") {
+    return `Recommended: Standard — balanced speed and everyday capability for your ${gpuPhrase}.`;
+  }
+  if (params.tier === "large") {
+    return `Recommended: Large — high-accuracy reasoning and longer memory that fits cleanly on your ${gpuPhrase}.`;
+  }
+  return `Recommended: Workstation — maximum local reasoning capacity tailored to your ${gpuPhrase}.`;
+}
+
 /**
  * Recommends the highest-capability brain tier, quantization precision, architecture (dense vs
  * MoE), and KV-cache budget that fit within current VRAM (or system RAM on CPU-only machines),
@@ -936,6 +989,16 @@ export function recommendHardwareTier(
   const reason = stepDownFrom
     ? `Stepped down from ${stepDownFrom} to ${chosen} (${quantFit.quantization} ${architecture}, ${where}${profile.activeGameOrRender ? ", game/render active" : ""})${faNote}.`
     : `Selected ${chosen} (${quantFit.quantization} ${architecture}) with${leanMemory ? " lean" : " standard"} KV cache (${where})${faNote}.`;
+  const friendlyReason = buildFriendlyHardwareReason({
+    tier: chosen,
+    hasDiscreteGpu,
+    unifiedMemory: isUnifiedMac,
+    gpuName: profile.gpuName,
+    totalVramGb,
+    systemRamGb,
+    activeGameOrRender: profile.activeGameOrRender,
+    stepDownFrom,
+  });
 
   const recommendedPresetId =
     chosen === "small"
@@ -978,6 +1041,7 @@ export function recommendHardwareTier(
     moeCpuOffload: moeCpuOffload?.enabled ? moeCpuOffload : null,
     ...(stepDownFrom ? { stepDownFrom } : {}),
     reason,
+    friendlyReason,
   };
 }
 

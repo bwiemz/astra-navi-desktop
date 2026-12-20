@@ -250,6 +250,8 @@ export interface SelfCheckInputs {
   notices?: NoticeReading;
   /** Her agenda. Left out where she has none. */
   agenda?: AgendaReading;
+  /** Her repairs of the last day, in fixed words (self-repair's line). Left out when there were none. */
+  repairs?: RepairsReading | null;
   /** Operating system platform (defaults to `process.platform`; overridable in tests). */
   platform?: NodeJS.Platform;
   /** Whether the native `win-hands.exe` helper is available on Windows. */
@@ -325,6 +327,29 @@ export interface SelfCheckResult {
   storage: StorageItem[];
   /** Room left on the disk her data is on, when it can be read. */
   freeBytes: number | null;
+}
+
+/** Self-repair's line about the last day: built from fixed words, part names, times and counts. */
+export interface RepairsReading {
+  ok: boolean;
+  detail: string;
+}
+
+const REPAIRS = "Repairs";
+
+/**
+ * The findings with her repairs line put where `selfCheck` puts it (after the agenda, before
+ * her footprint), for a check run where her repairs are not known. Unchanged with none.
+ */
+export function withRepairs(
+  result: SelfCheckResult,
+  repairs: RepairsReading | null | undefined,
+): SelfCheckResult {
+  if (!repairs || result.lines.some((line) => line.system === REPAIRS)) return result;
+  const lines = [...result.lines];
+  const footprint = lines.findIndex((line) => line.system === "Footprint");
+  lines.splice(footprint < 0 ? lines.length : footprint, 0, { system: REPAIRS, ...repairs });
+  return { ...result, lines };
 }
 
 /** Looks over each of her systems and returns the findings. */
@@ -515,6 +540,9 @@ export async function selfCheck(inputs: SelfCheckInputs): Promise<SelfCheckResul
   }
   if (inputs.agenda) {
     lines.push({ system: "Agenda", ...describeAgendaReading(inputs.agenda, inputs.userAddress) });
+  }
+  if (inputs.repairs) {
+    lines.push({ system: REPAIRS, ...inputs.repairs });
   }
   if (inputs.memoryInUse !== null) {
     lines.push({

@@ -367,7 +367,7 @@ describe("P4-6b: Unified SignedRuntimeManifest, Sealed TUF Anti-Rollback Floor &
     expect(SEALED_NAME.test(UPDATE_FLOOR_SEALED_FILE)).toBe(true);
     expect(SEALED_FILES.some(([stem]) => stem === "update-floor")).toBe(true);
     expect(isPatternStateFile(UPDATE_FLOOR_SEALED_FILE)).toBe(true);
-    expect(PROFILE_STATE_FILES.length).toBe(36);
+    expect(PROFILE_STATE_FILES.length).toBe(37);
 
     const { publicKeyPem, privateKeyPem } = makeEd25519KeyPair();
     const dataDir = await makeTempDir("astra-p4-floor-");

@@ -2,7 +2,12 @@ import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { createConnection, type Socket } from "node:net";
+import { join } from "node:path";
 import { promisify } from "node:util";
+import { z } from "zod";
+import type { EncryptedStore } from "../encryptedStore.ts";
+import { SealedDocument } from "../sealedFile.ts";
+import { withoutSecrets } from "../secrets.ts";
 import {
   BusError,
   DBUS_INTERFACE,
@@ -12,6 +17,9 @@ import {
   sessionBusAddress,
   unixSocketOf,
 } from "../sessionBus.ts";
+
+/** Sealed encrypted Wayland XDG Desktop Portal `restore_token` store (`dataDir/portal-tokens.enc`). */
+export const PORTAL_TOKENS_SEALED_FILE = "portal-tokens.enc" as const;
 
 const execFileAsync = promisify(execFile);
 
@@ -24,6 +32,7 @@ export const PORTAL_INTERFACES = {
   ScreenCast: "org.freedesktop.portal.ScreenCast",
   GlobalShortcuts: "org.freedesktop.portal.GlobalShortcuts",
   RemoteDesktop: "org.freedesktop.portal.RemoteDesktop",
+  InputCapture: "org.freedesktop.portal.InputCapture",
   Background: "org.freedesktop.portal.Background",
 } as const;
 
@@ -31,6 +40,7 @@ export const IMPL_PORTAL_INTERFACES = {
   ScreenCast: "org.freedesktop.impl.portal.ScreenCast",
   GlobalShortcuts: "org.freedesktop.impl.portal.GlobalShortcuts",
   RemoteDesktop: "org.freedesktop.impl.portal.RemoteDesktop",
+  InputCapture: "org.freedesktop.impl.portal.InputCapture",
   Background: "org.freedesktop.impl.portal.Background",
 } as const;
 
@@ -71,6 +81,8 @@ export interface PortalInterfaceCapability {
   cursorModes?: number | null;
   deviceTypes?: number | null;
   supportsPersistMode?: boolean;
+  supportsConnectToEis?: boolean;
+  supportedCapabilities?: number | null;
   reason: string | null;
   fallbackHint: string | null;
 }
@@ -86,8 +98,21 @@ export interface XdgPortalCapabilities {
   screenCast: PortalInterfaceCapability;
   globalShortcuts: PortalInterfaceCapability;
   remoteDesktop: PortalInterfaceCapability;
+  inputCapture?: PortalInterfaceCapability;
   background?: PortalInterfaceCapability;
   notices: string[];
+}
+
+export interface WaylandPortalCapabilities extends XdgPortalCapabilities {
+  desktopSessionId: string;
+  tokenStorageKey: string;
+  connectToEis: {
+    available: boolean;
+    methodDetected: boolean;
+    remoteDesktopVersion: number | null;
+    reason: string | null;
+  };
+  inputCapture: PortalInterfaceCapability;
 }
 
 export interface GlobalShortcutSpec {
@@ -1368,11 +1393,20 @@ function extractStreamNodeIds(results: DbusDict): number[] {
 
 // ---------- Persistent Bus & Legacy Runner Probe Primitives ----------
 
-async function busIntrospect(
+interface IntrospectDetails {
+  interfaces: Set<string>;
+  rawText: string;
+}
+
+function hasConnectToEisInIntrospection(rawText: string): boolean {
+  return /\bConnectToEIS\b/.test(rawText);
+}
+
+async function busIntrospectWithRaw(
   bus: PortalDbusClient,
   busName: string,
   objectPath: string,
-): Promise<Set<string> | null> {
+): Promise<IntrospectDetails | null> {
   try {
     const [xml] = await bus.call(
       busName,
@@ -1385,7 +1419,38 @@ async function busIntrospect(
     );
     if (typeof xml !== "string") return null;
     const parsed = parseDbusIntrospectInterfaces(xml);
-    return parsed.size > 0 ? parsed : null;
+    return parsed.size > 0 ? { interfaces: parsed, rawText: xml } : null;
+  } catch {
+    return null;
+  }
+}
+
+async function runnerIntrospectWithRaw(
+  runner: DbusCommandRunner,
+  busName: string,
+  objectPath: string,
+): Promise<IntrospectDetails | null> {
+  try {
+    const out = await runner("busctl", ["--user", "introspect", busName, objectPath], 3_000);
+    const parsed = parseDbusIntrospectInterfaces(out);
+    if (parsed.size > 0) return { interfaces: parsed, rawText: out };
+  } catch {
+    // Fall back to dbus-send when busctl is unavailable (e.g. minimal containers / non-systemd).
+  }
+  try {
+    const out = await runner(
+      "dbus-send",
+      [
+        "--session",
+        "--print-reply",
+        `--dest=${busName}`,
+        objectPath,
+        "org.freedesktop.DBus.Introspectable.Introspect",
+      ],
+      3_000,
+    );
+    const parsed = parseDbusIntrospectInterfaces(out);
+    return parsed.size > 0 ? { interfaces: parsed, rawText: out } : null;
   } catch {
     return null;
   }
@@ -1428,37 +1493,6 @@ async function busListPortalBackends(bus: PortalDbusClient): Promise<string[]> {
       .sort();
   } catch {
     return [];
-  }
-}
-
-async function runnerIntrospect(
-  runner: DbusCommandRunner,
-  busName: string,
-  objectPath: string,
-): Promise<Set<string> | null> {
-  try {
-    const out = await runner("busctl", ["--user", "introspect", busName, objectPath], 3_000);
-    const parsed = parseDbusIntrospectInterfaces(out);
-    if (parsed.size > 0) return parsed;
-  } catch {
-    // Fall back to dbus-send when busctl is unavailable (e.g. minimal containers / non-systemd).
-  }
-  try {
-    const out = await runner(
-      "dbus-send",
-      [
-        "--session",
-        "--print-reply",
-        `--dest=${busName}`,
-        objectPath,
-        "org.freedesktop.DBus.Introspectable.Introspect",
-      ],
-      3_000,
-    );
-    const parsed = parseDbusIntrospectInterfaces(out);
-    return parsed.size > 0 ? parsed : null;
-  } catch {
-    return null;
   }
 }
 
@@ -1669,8 +1703,8 @@ export async function probeXdgDesktopPortal(options?: {
   const runner = options?.runner ?? defaultRunner;
 
   try {
-    const introspect = (busName: string, path: string): Promise<Set<string> | null> =>
-      bus ? busIntrospect(bus, busName, path) : runnerIntrospect(runner, busName, path);
+    const introspectWithRaw = (busName: string, path: string): Promise<IntrospectDetails | null> =>
+      bus ? busIntrospectWithRaw(bus, busName, path) : runnerIntrospectWithRaw(runner, busName, path);
     const getUint32 = (
       busName: string,
       path: string,
@@ -1683,10 +1717,12 @@ export async function probeXdgDesktopPortal(options?: {
     const listBackends = (): Promise<string[]> =>
       bus ? busListPortalBackends(bus) : runnerListPortalBackends(runner);
 
-    const [frontendInterfaces, detectedBackends] = await Promise.all([
-      introspect(PORTAL_BUS_NAME, PORTAL_OBJECT_PATH),
+    const [frontendDetails, detectedBackends] = await Promise.all([
+      introspectWithRaw(PORTAL_BUS_NAME, PORTAL_OBJECT_PATH),
       listBackends(),
     ]);
+    const frontendInterfaces = frontendDetails?.interfaces ?? null;
+    const frontendRawXml = frontendDetails?.rawText ?? "";
 
     if (!frontendInterfaces) {
       const reason =
@@ -1712,6 +1748,11 @@ export async function probeXdgDesktopPortal(options?: {
           reason,
           "Desktop input automation degrades cleanly to read-only screen awareness.",
         ),
+        inputCapture: unavailableCapability(
+          "InputCapture",
+          reason,
+          "Wayland InputCapture portal is unavailable without xdg-desktop-portal.",
+        ),
         background: unavailableCapability(
           "Background",
           reason,
@@ -1724,62 +1765,77 @@ export async function probeXdgDesktopPortal(options?: {
     const backendImplInterfaces = new Map<string, Set<string>>();
     await Promise.all(
       detectedBackends.map(async (busName) => {
-        const implIfaces = await introspect(busName, PORTAL_OBJECT_PATH);
-        if (implIfaces) {
-          backendImplInterfaces.set(busName, implIfaces);
+        const implDetails = await introspectWithRaw(busName, PORTAL_OBJECT_PATH);
+        if (implDetails) {
+          backendImplInterfaces.set(busName, implDetails.interfaces);
         }
       }),
     );
 
-    const [scVersion, scSources, scCursors, gsVersion, rdVersion, rdDevices, bgVersion] =
-      await Promise.all([
-        frontendInterfaces.has(PORTAL_INTERFACES.ScreenCast)
-          ? getUint32(PORTAL_BUS_NAME, PORTAL_OBJECT_PATH, PORTAL_INTERFACES.ScreenCast, "version")
-          : Promise.resolve(null),
-        frontendInterfaces.has(PORTAL_INTERFACES.ScreenCast)
-          ? getUint32(
-              PORTAL_BUS_NAME,
-              PORTAL_OBJECT_PATH,
-              PORTAL_INTERFACES.ScreenCast,
-              "AvailableSourceTypes",
-            )
-          : Promise.resolve(null),
-        frontendInterfaces.has(PORTAL_INTERFACES.ScreenCast)
-          ? getUint32(
-              PORTAL_BUS_NAME,
-              PORTAL_OBJECT_PATH,
-              PORTAL_INTERFACES.ScreenCast,
-              "AvailableCursorModes",
-            )
-          : Promise.resolve(null),
-        frontendInterfaces.has(PORTAL_INTERFACES.GlobalShortcuts)
-          ? getUint32(
-              PORTAL_BUS_NAME,
-              PORTAL_OBJECT_PATH,
-              PORTAL_INTERFACES.GlobalShortcuts,
-              "version",
-            )
-          : Promise.resolve(null),
-        frontendInterfaces.has(PORTAL_INTERFACES.RemoteDesktop)
-          ? getUint32(
-              PORTAL_BUS_NAME,
-              PORTAL_OBJECT_PATH,
-              PORTAL_INTERFACES.RemoteDesktop,
-              "version",
-            )
-          : Promise.resolve(null),
-        frontendInterfaces.has(PORTAL_INTERFACES.RemoteDesktop)
-          ? getUint32(
-              PORTAL_BUS_NAME,
-              PORTAL_OBJECT_PATH,
-              PORTAL_INTERFACES.RemoteDesktop,
-              "AvailableDeviceTypes",
-            )
-          : Promise.resolve(null),
-        frontendInterfaces.has(PORTAL_INTERFACES.Background)
-          ? getUint32(PORTAL_BUS_NAME, PORTAL_OBJECT_PATH, PORTAL_INTERFACES.Background, "version")
-          : Promise.resolve(null),
-      ]);
+    const [
+      scVersion,
+      scSources,
+      scCursors,
+      gsVersion,
+      rdVersion,
+      rdDevices,
+      icVersion,
+      icSupportedCaps,
+      bgVersion,
+    ] = await Promise.all([
+      frontendInterfaces.has(PORTAL_INTERFACES.ScreenCast)
+        ? getUint32(PORTAL_BUS_NAME, PORTAL_OBJECT_PATH, PORTAL_INTERFACES.ScreenCast, "version")
+        : Promise.resolve(null),
+      frontendInterfaces.has(PORTAL_INTERFACES.ScreenCast)
+        ? getUint32(
+            PORTAL_BUS_NAME,
+            PORTAL_OBJECT_PATH,
+            PORTAL_INTERFACES.ScreenCast,
+            "AvailableSourceTypes",
+          )
+        : Promise.resolve(null),
+      frontendInterfaces.has(PORTAL_INTERFACES.ScreenCast)
+        ? getUint32(
+            PORTAL_BUS_NAME,
+            PORTAL_OBJECT_PATH,
+            PORTAL_INTERFACES.ScreenCast,
+            "AvailableCursorModes",
+          )
+        : Promise.resolve(null),
+      frontendInterfaces.has(PORTAL_INTERFACES.GlobalShortcuts)
+        ? getUint32(
+            PORTAL_BUS_NAME,
+            PORTAL_OBJECT_PATH,
+            PORTAL_INTERFACES.GlobalShortcuts,
+            "version",
+          )
+        : Promise.resolve(null),
+      frontendInterfaces.has(PORTAL_INTERFACES.RemoteDesktop)
+        ? getUint32(PORTAL_BUS_NAME, PORTAL_OBJECT_PATH, PORTAL_INTERFACES.RemoteDesktop, "version")
+        : Promise.resolve(null),
+      frontendInterfaces.has(PORTAL_INTERFACES.RemoteDesktop)
+        ? getUint32(
+            PORTAL_BUS_NAME,
+            PORTAL_OBJECT_PATH,
+            PORTAL_INTERFACES.RemoteDesktop,
+            "AvailableDeviceTypes",
+          )
+        : Promise.resolve(null),
+      frontendInterfaces.has(PORTAL_INTERFACES.InputCapture)
+        ? getUint32(PORTAL_BUS_NAME, PORTAL_OBJECT_PATH, PORTAL_INTERFACES.InputCapture, "version")
+        : Promise.resolve(null),
+      frontendInterfaces.has(PORTAL_INTERFACES.InputCapture)
+        ? getUint32(
+            PORTAL_BUS_NAME,
+            PORTAL_OBJECT_PATH,
+            PORTAL_INTERFACES.InputCapture,
+            "SupportedCapabilities",
+          )
+        : Promise.resolve(null),
+      frontendInterfaces.has(PORTAL_INTERFACES.Background)
+        ? getUint32(PORTAL_BUS_NAME, PORTAL_OBJECT_PATH, PORTAL_INTERFACES.Background, "version")
+        : Promise.resolve(null),
+    ]);
 
     // 1. ScreenCast
     const screenCastBackendPresent =
@@ -1858,6 +1914,7 @@ export async function probeXdgDesktopPortal(options?: {
         : session.compositor === "sway" || session.compositor === "wlroots-other"
           ? "ScreenCast remains available via xdg-desktop-portal-wlr; pointer/keyboard automation degrades cleanly to read-only awareness or opt-in wlroots virtual input."
           : "Desktop input injection degrades cleanly to read-only screen awareness.";
+    const connectToEisMethodPresent = hasConnectToEisInIntrospection(frontendRawXml);
     const remoteDesktop: PortalInterfaceCapability = remoteDesktopAvailable
       ? {
           name: "RemoteDesktop",
@@ -1866,6 +1923,7 @@ export async function probeXdgDesktopPortal(options?: {
           version: rdVersion,
           deviceTypes: rdDevices,
           supportsPersistMode: rdVersion >= 2,
+          supportsConnectToEis: connectToEisMethodPresent || rdVersion >= 2,
           reason: null,
           fallbackHint: null,
         }
@@ -1878,7 +1936,35 @@ export async function probeXdgDesktopPortal(options?: {
           remoteDesktopFallback,
         );
 
-    // 4. Background (org.freedesktop.portal.Background for Flatpak autostart/background permission)
+    // 4. InputCapture (`org.freedesktop.portal.InputCapture` / libei barrier capture)
+    const inputCaptureBackendPresent =
+      backendImplInterfaces.size === 0 ||
+      [...backendImplInterfaces.values()].some((ifaces) =>
+        ifaces.has(IMPL_PORTAL_INTERFACES.InputCapture),
+      );
+    const inputCaptureAvailable =
+      frontendInterfaces.has(PORTAL_INTERFACES.InputCapture) &&
+      icVersion !== null &&
+      icVersion >= 1 &&
+      (icSupportedCaps === null || icSupportedCaps > 0) &&
+      inputCaptureBackendPresent;
+    const inputCapture: PortalInterfaceCapability = inputCaptureAvailable
+      ? {
+          name: "InputCapture",
+          dbusInterface: PORTAL_INTERFACES.InputCapture,
+          available: true,
+          version: icVersion,
+          supportedCapabilities: icSupportedCaps,
+          reason: null,
+          fallbackHint: null,
+        }
+      : unavailableCapability(
+          "InputCapture",
+          `Portal InputCapture is unavailable on ${session.desktop} (${session.compositor}).`,
+          "InputCapture degrades cleanly when the compositor lacks libei / InputCapture portal support.",
+        );
+
+    // 5. Background (org.freedesktop.portal.Background for Flatpak autostart/background permission)
     const backgroundAvailable =
       frontendInterfaces.has(PORTAL_INTERFACES.Background) &&
       (bgVersion === null || bgVersion >= 1);
@@ -1911,6 +1997,7 @@ export async function probeXdgDesktopPortal(options?: {
       screenCast,
       globalShortcuts,
       remoteDesktop,
+      inputCapture,
       background,
       notices,
     };
@@ -1928,6 +2015,233 @@ function generatePortalToken(prefix: string): string {
 function sanitizeToken(token: string): string {
   const cleaned = token.replace(/[^a-zA-Z0-9_]/g, "_").slice(0, 64);
   return cleaned.length > 0 ? cleaned : generatePortalToken("astra");
+}
+
+function sanitizeSessionKeyPart(raw: string): string {
+  const cleaned = raw.trim().replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 96);
+  return cleaned.length > 0 ? cleaned : "default";
+}
+
+/** Resolves a stable desktop session identifier for Wayland portal token keying. */
+export function resolveWaylandDesktopSessionId(
+  env: NodeJS.ProcessEnv = process.env,
+  override?: string,
+): string {
+  if (override?.trim()) return sanitizeSessionKeyPart(override);
+  const candidate =
+    env["XDG_SESSION_ID"] ||
+    env["WAYLAND_DISPLAY"] ||
+    env["DESKTOP_SESSION"] ||
+    env["XDG_CURRENT_DESKTOP"] ||
+    "default";
+  return sanitizeSessionKeyPart(candidate);
+}
+
+/** Builds the canonical `${compositor}:${desktopSessionId}` storage key for `portal-tokens.enc`. */
+export function resolveWaylandTokenStorageKey(
+  compositor: WaylandCompositor,
+  env: NodeJS.ProcessEnv = process.env,
+  desktopSessionIdOverride?: string,
+): string {
+  return `${compositor}:${resolveWaylandDesktopSessionId(env, desktopSessionIdOverride)}`;
+}
+
+/**
+ * Probes Wayland XDG Desktop Portal capabilities including `ScreenCast`, `GlobalShortcuts`,
+ * `RemoteDesktop` (`ConnectToEIS` capability), `org.freedesktop.portal.InputCapture`,
+ * and session storage keying (`${compositor}:${desktopSessionId}`).
+ */
+export async function probeWaylandPortalCapabilities(options?: {
+  env?: NodeJS.ProcessEnv;
+  runner?: DbusCommandRunner;
+  exists?: (path: string) => boolean;
+  portalBus?: PortalDbusClient;
+  openPortalBus?: () => Promise<PortalDbusClient>;
+  desktopSessionId?: string;
+}): Promise<WaylandPortalCapabilities> {
+  const env = options?.env ?? process.env;
+  const base = await probeXdgDesktopPortal(options);
+  const desktopSessionId = resolveWaylandDesktopSessionId(env, options?.desktopSessionId);
+  const tokenStorageKey = `${base.compositor}:${desktopSessionId}`;
+  const rdVersion = base.remoteDesktop.version;
+  const methodDetected = base.remoteDesktop.supportsConnectToEis === true;
+  const connectToEisAvailable = base.remoteDesktop.available && methodDetected;
+  const inputCapture: PortalInterfaceCapability =
+    base.inputCapture ??
+    unavailableCapability(
+      "InputCapture",
+      `Portal InputCapture is unavailable on ${base.desktop} (${base.compositor}).`,
+      "InputCapture degrades cleanly when the compositor lacks libei / InputCapture portal support.",
+    );
+  return {
+    ...base,
+    desktopSessionId,
+    tokenStorageKey,
+    connectToEis: {
+      available: connectToEisAvailable,
+      methodDetected,
+      remoteDesktopVersion: rdVersion,
+      reason: connectToEisAvailable
+        ? null
+        : base.remoteDesktop.reason ??
+          `RemoteDesktop.ConnectToEIS requires RemoteDesktop v2+ with EIS support on ${base.compositor}.`,
+    },
+    inputCapture,
+  };
+}
+
+const PortalTokenRecordSchema = z.object({
+  token: z.string().min(1).max(2048),
+  updatedAt: z.string().min(1).max(64),
+});
+
+const PortalSessionTokensSchema = z.object({
+  ScreenCast: PortalTokenRecordSchema.optional(),
+  RemoteDesktop: PortalTokenRecordSchema.optional(),
+});
+
+const PortalTokenStoreStateSchema = z.object({
+  schemaVersion: z.literal(1),
+  entries: z.record(z.string().min(1).max(160), PortalSessionTokensSchema),
+  updatedAt: z.string().min(1).max(64),
+});
+
+type PortalSessionTokens = z.infer<typeof PortalSessionTokensSchema>;
+type PortalTokenStoreState = z.infer<typeof PortalTokenStoreStateSchema>;
+
+/**
+ * Persistent encrypted Wayland XDG Desktop Portal `restore_token` store (`portal-tokens.enc`)
+ * keyed by `${compositor}:${desktopSessionId}`.
+ *
+ * Strictly obeys `CLM-60`: NEVER creates or writes `portal-tokens.enc` on virgin cold boot;
+ * writes lazily ONLY when a token is saved, rotated, or deleted.
+ */
+export class PortalTokenStore {
+  private readonly enc: EncryptedStore;
+  private readonly doc: SealedDocument;
+  private readonly nowMs: () => number;
+  private state: PortalTokenStoreState | null = null;
+  private opQueue: Promise<void> = Promise.resolve();
+
+  constructor(options: { encryptedStore: EncryptedStore; nowMs?: () => number }) {
+    this.enc = options.encryptedStore;
+    this.nowMs = options.nowMs ?? Date.now;
+    this.doc = new SealedDocument(
+      join(this.enc.dataDir, "portal-tokens.json"),
+      this.enc,
+      PORTAL_TOKENS_SEALED_FILE,
+    );
+  }
+
+  private runSerialized<T>(fn: () => Promise<T>): Promise<T> {
+    const res = this.opQueue.then(fn);
+    this.opQueue = res.then(
+      () => undefined,
+      () => undefined,
+    );
+    return res;
+  }
+
+  private emptyState(): PortalTokenStoreState {
+    return {
+      schemaVersion: 1,
+      entries: {},
+      updatedAt: new Date(this.nowMs()).toISOString(),
+    };
+  }
+
+  private async loadInternal(): Promise<PortalTokenStoreState> {
+    if (this.state) return this.state;
+    try {
+      const raw = await this.enc.readEncrypted(PORTAL_TOKENS_SEALED_FILE);
+      const parsed = PortalTokenStoreStateSchema.safeParse(JSON.parse(raw.toString("utf8")));
+      if (!parsed.success) {
+        throw new Error(`Invalid schema in ${PORTAL_TOKENS_SEALED_FILE}: ${parsed.error.message}`);
+      }
+      this.state = parsed.data;
+      return this.state;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        this.state = this.emptyState();
+        return this.state;
+      }
+      throw new Error(
+        `Failed to unseal ${PORTAL_TOKENS_SEALED_FILE} (fail-closed): ${withoutSecrets(
+          error instanceof Error ? error.message : String(error),
+        )}`,
+        { cause: error },
+      );
+    }
+  }
+
+  private async saveInternal(state: PortalTokenStoreState): Promise<void> {
+    state.updatedAt = new Date(this.nowMs()).toISOString();
+    const validated = PortalTokenStoreStateSchema.parse(state);
+    await this.doc.write(`${JSON.stringify(validated, null, 2)}\n`);
+    this.state = validated;
+  }
+
+  /** Reads a persisted restore_token without writing anything on cold boot. */
+  getToken(storageKey: string, portal: "ScreenCast" | "RemoteDesktop"): Promise<string | null> {
+    return this.runSerialized(async () => {
+      const state = await this.loadInternal();
+      return state.entries[storageKey]?.[portal]?.token ?? null;
+    });
+  }
+
+  /** Lazily persists or rotates a `restore_token` sealed inside `portal-tokens.enc`. */
+  setToken(
+    storageKey: string,
+    portal: "ScreenCast" | "RemoteDesktop",
+    token: string | null,
+  ): Promise<void> {
+    return this.runSerialized(async () => {
+      const trimmed = token?.trim() ?? "";
+      const state = await this.loadInternal();
+      if (!trimmed) {
+        const entry = state.entries[storageKey];
+        if (!entry || !entry[portal]) return;
+        const nextEntry: PortalSessionTokens = {
+          ...(portal !== "ScreenCast" && entry.ScreenCast ? { ScreenCast: entry.ScreenCast } : {}),
+          ...(portal !== "RemoteDesktop" && entry.RemoteDesktop
+            ? { RemoteDesktop: entry.RemoteDesktop }
+            : {}),
+        };
+        if (!nextEntry.ScreenCast && !nextEntry.RemoteDesktop) {
+          const nextEntries: Record<string, PortalSessionTokens> = {};
+          for (const [k, v] of Object.entries(state.entries)) {
+            if (k !== storageKey) nextEntries[k] = v;
+          }
+          state.entries = nextEntries;
+        } else {
+          state.entries[storageKey] = nextEntry;
+        }
+        await this.saveInternal(state);
+        return;
+      }
+      const existing = state.entries[storageKey] ?? {};
+      if (existing[portal]?.token === trimmed) return;
+      state.entries[storageKey] = {
+        ...existing,
+        [portal]: {
+          token: trimmed,
+          updatedAt: new Date(this.nowMs()).toISOString(),
+        },
+      };
+      await this.saveInternal(state);
+    });
+  }
+
+  listKeys(): Promise<string[]> {
+    return this.runSerialized(async () => {
+      const state = await this.loadInternal();
+      return Object.keys(state.entries).sort();
+    });
+  }
+
+  async flush(): Promise<void> {
+    await this.opQueue;
+  }
 }
 
 export interface BackgroundRequestOptions {
@@ -1981,14 +2295,34 @@ export interface RemoteDesktopSessionResult {
   restoreToken?: string;
 }
 
+export interface CombinedRemoteDesktopScreenCastResult {
+  requestPath: string;
+  sessionHandleToken: string;
+  sessionHandle: string;
+  deviceTypes: number;
+  sourceTypes: number;
+  cursorMode: number;
+  persistMode: number;
+  nodeIds: number[];
+  restoreToken?: string;
+  tokenStorageKey: string;
+}
+
+export interface ConnectToEisResult {
+  sessionHandle: string;
+  connected: boolean;
+  fdOrToken: number | null;
+}
+
 /**
  * Persistent capability-gated Linux `xdg-desktop-portal` adapter for `ScreenCast`,
- * `GlobalShortcuts`, `RemoteDesktop`, and `Background`.
+ * `GlobalShortcuts`, `RemoteDesktop`, `InputCapture`, and `Background`.
  *
  * Maintains a single persistent D-Bus session connection for the portal session lifetime
  * (so `xdg-desktop-portal` does not tear down sessions on connection close), subscribes to
  * `org.freedesktop.portal.Request::Response` BEFORE issuing every portal method call,
- * and supports `restore_token` handoff across sessions.
+ * and persists/rotates encrypted `restore_token`s in `portal-tokens.enc` keyed by
+ * `${compositor}:${desktopSessionId}` (lazy write ONLY on save/rotation).
  */
 export class XdgDesktopPortalAdapter {
   private readonly env: NodeJS.ProcessEnv;
@@ -1996,11 +2330,15 @@ export class XdgDesktopPortalAdapter {
   private readonly hasExplicitRunner: boolean;
   private readonly exists?: (path: string) => boolean;
   private readonly openPortalBusOverride?: () => Promise<PortalDbusClient>;
+  private readonly tokenStore: PortalTokenStore | null;
+  private readonly desktopSessionIdOverride?: string;
   private persistentBus: PortalDbusClient | null = null;
   private ownsPersistentBus = false;
   private cachedCapabilities: XdgPortalCapabilities | null = null;
   private readonly activeSessions = new Set<string>();
   private readonly restoreTokens = new Map<"ScreenCast" | "RemoteDesktop", string>();
+  private persistedTokensLoaded = false;
+  private pendingTokenSave: Promise<void> = Promise.resolve();
   private readonly signalUnsubscribers = new Set<() => void>();
 
   constructor(options?: {
@@ -2009,16 +2347,38 @@ export class XdgDesktopPortalAdapter {
     exists?: (path: string) => boolean;
     portalBus?: PortalDbusClient;
     openPortalBus?: () => Promise<PortalDbusClient>;
+    encryptedStore?: EncryptedStore | null;
+    tokenStore?: PortalTokenStore | null;
+    desktopSessionId?: string;
+    nowMs?: () => number;
   }) {
     this.env = options?.env ?? process.env;
     this.runner = options?.runner ?? defaultRunner;
     this.hasExplicitRunner = options?.runner !== undefined;
     this.exists = options?.exists;
     this.openPortalBusOverride = options?.openPortalBus;
+    this.desktopSessionIdOverride = options?.desktopSessionId;
+    this.tokenStore =
+      options?.tokenStore ??
+      (options?.encryptedStore
+        ? new PortalTokenStore({
+            encryptedStore: options.encryptedStore,
+            ...(options.nowMs ? { nowMs: options.nowMs } : {}),
+          })
+        : null);
     if (options?.portalBus) {
       this.persistentBus = options.portalBus;
       this.ownsPersistentBus = false;
     }
+  }
+
+  tokenStorageKey(): string {
+    const session = detectWaylandCompositor(this.env, this.exists);
+    return resolveWaylandTokenStorageKey(
+      session.compositor,
+      this.env,
+      this.desktopSessionIdOverride,
+    );
   }
 
   invalidateCache(): void {
@@ -2037,13 +2397,57 @@ export class XdgDesktopPortalAdapter {
     return this.restoreTokens.get(portal) ?? null;
   }
 
-  setRestoreToken(portal: "ScreenCast" | "RemoteDesktop", token: string | null): void {
+  async loadPersistedRestoreTokens(): Promise<void> {
+    if (!this.tokenStore || this.persistedTokensLoaded) return;
+    this.persistedTokensLoaded = true;
+    const key = this.tokenStorageKey();
+    const [sc, rd] = await Promise.all([
+      this.tokenStore.getToken(key, "ScreenCast"),
+      this.tokenStore.getToken(key, "RemoteDesktop"),
+    ]);
+    if (sc && !this.restoreTokens.has("ScreenCast")) this.restoreTokens.set("ScreenCast", sc);
+    if (rd && !this.restoreTokens.has("RemoteDesktop")) this.restoreTokens.set("RemoteDesktop", rd);
+  }
+
+  async getPersistedRestoreToken(portal: "ScreenCast" | "RemoteDesktop"): Promise<string | null> {
+    await this.loadPersistedRestoreTokens();
+    return this.restoreTokens.get(portal) ?? null;
+  }
+
+  private persistRestoreToken(
+    portal: "ScreenCast" | "RemoteDesktop",
+    token: string | null,
+  ): Promise<void> {
     const trimmed = token?.trim() ?? "";
     if (trimmed) {
       this.restoreTokens.set(portal, trimmed);
     } else {
       this.restoreTokens.delete(portal);
     }
+    const store = this.tokenStore;
+    if (!store) return Promise.resolve();
+    const key = this.tokenStorageKey();
+    const task = this.pendingTokenSave
+      .catch(() => undefined)
+      .then(() => store.setToken(key, portal, trimmed || null));
+    this.pendingTokenSave = task.catch(() => undefined);
+    return task;
+  }
+
+  setRestoreToken(portal: "ScreenCast" | "RemoteDesktop", token: string | null): void {
+    void this.persistRestoreToken(portal, token);
+  }
+
+  async saveRestoreToken(
+    portal: "ScreenCast" | "RemoteDesktop",
+    token: string | null,
+  ): Promise<void> {
+    await this.persistRestoreToken(portal, token);
+  }
+
+  async flushRestoreTokens(): Promise<void> {
+    await this.pendingTokenSave;
+    await this.tokenStore?.flush();
   }
 
   activeSessionHandles(): string[] {
@@ -2109,8 +2513,15 @@ export class XdgDesktopPortalAdapter {
     sessionToken?: string;
     restoreToken?: string;
     selectSources?: boolean;
+    /**
+     * When true, `ScreenCast.SelectSources()` is participating in a combined RemoteDesktop+ScreenCast
+     * session where `RemoteDesktop.SelectDevices()` is the SOLE `restore_token` owner per spec:
+     * `restore_token` and `persist_mode` are strictly omitted from `ScreenCast.SelectSources()`.
+     */
+    combinedWithRemoteDesktop?: boolean;
     timeoutMs?: number;
   }): Promise<PortalOperationResult<ScreenCastSessionResult>> {
+    await this.loadPersistedRestoreTokens();
     const caps = await this.probe();
     if (!caps.screenCast.available) {
       return {
@@ -2133,9 +2544,12 @@ export class XdgDesktopPortalAdapter {
     const availableSources = caps.screenCast.sourceTypes ?? requestedSources;
     const effectiveSources = (requestedSources & availableSources) || availableSources;
     const cursorMode = options?.cursorMode ?? SCREENCAST_CURSOR_MODES.EMBEDDED;
-    const persistMode = caps.screenCast.supportsPersistMode ? (options?.persistMode ?? 2) : 0;
-    const restoreToken =
-      options?.restoreToken?.trim() || this.restoreTokens.get("ScreenCast") || undefined;
+    const combined = options?.combinedWithRemoteDesktop === true;
+    const persistMode =
+      !combined && caps.screenCast.supportsPersistMode ? (options?.persistMode ?? 2) : 0;
+    const restoreToken = combined
+      ? undefined
+      : options?.restoreToken?.trim() || this.restoreTokens.get("ScreenCast") || undefined;
 
     const bus = await this.ensurePersistentBus();
     if (bus) {
@@ -2180,10 +2594,10 @@ export class XdgDesktopPortalAdapter {
             handle_token: dbusVariant("s", selectToken),
             types: dbusVariant("u", effectiveSources),
             cursor_mode: dbusVariant("u", cursorMode),
-            ...(caps.screenCast.supportsPersistMode
+            ...(!combined && caps.screenCast.supportsPersistMode
               ? { persist_mode: dbusVariant("u", persistMode) }
               : {}),
-            ...(restoreToken ? { restore_token: dbusVariant("s", restoreToken) } : {}),
+            ...(!combined && restoreToken ? { restore_token: dbusVariant("s", restoreToken) } : {}),
           };
           const selectRes = await bus.callPortalRequest({
             iface: PORTAL_INTERFACES.ScreenCast,
@@ -2336,7 +2750,7 @@ export class XdgDesktopPortalAdapter {
           ? res.results["restore_token"].trim()
           : undefined;
       if (restoreToken) {
-        this.restoreTokens.set("ScreenCast", restoreToken);
+        await this.persistRestoreToken("ScreenCast", restoreToken);
       }
       return {
         ok: true,
@@ -2750,6 +3164,7 @@ export class XdgDesktopPortalAdapter {
     parentWindow?: string;
     timeoutMs?: number;
   }): Promise<PortalOperationResult<RemoteDesktopSessionResult>> {
+    await this.loadPersistedRestoreTokens();
     const caps = await this.probe();
     if (!caps.remoteDesktop.available) {
       return {
@@ -2884,7 +3299,7 @@ export class XdgDesktopPortalAdapter {
               : undefined;
           if (returnedToken) {
             restoreToken = returnedToken;
-            this.restoreTokens.set("RemoteDesktop", returnedToken);
+            await this.persistRestoreToken("RemoteDesktop", returnedToken);
           }
         }
 
@@ -2969,6 +3384,303 @@ export class XdgDesktopPortalAdapter {
     restoreToken?: string;
   }): Promise<PortalOperationResult<RemoteDesktopSessionResult>> {
     return this.createRemoteDesktopSession(options);
+  }
+
+  /**
+   * Starts a combined `RemoteDesktop` + `ScreenCast` Wayland portal session per Freedesktop spec:
+   * 1. `RemoteDesktop.CreateSession()`
+   * 2. `RemoteDesktop.SelectDevices()` — SOLE `restore_token` and `persist_mode` owner!
+   * 3. `ScreenCast.SelectSources()` on the SAME `sessionHandle` — strictly OMITTING
+   *    `restore_token` and `persist_mode` (never duplicating token ownership!).
+   * 4. `RemoteDesktop.Start()` — extracts PipeWire stream node IDs and persists/rotates the
+   *    returned `restore_token` encrypted inside `portal-tokens.enc` keyed by
+   *    `${compositor}:${desktopSessionId}`.
+   */
+  async createCombinedRemoteDesktopScreenCastSession(options?: {
+    deviceTypes?: number;
+    sourceTypes?: number;
+    cursorMode?: number;
+    persistMode?: 0 | 1 | 2;
+    sessionToken?: string;
+    restoreToken?: string;
+    parentWindow?: string;
+    timeoutMs?: number;
+  }): Promise<PortalOperationResult<CombinedRemoteDesktopScreenCastResult>> {
+    await this.loadPersistedRestoreTokens();
+    const caps = await this.probe();
+    if (!caps.remoteDesktop.available) {
+      return {
+        ok: false,
+        unsupported: true,
+        portal: "RemoteDesktop",
+        compositor: caps.compositor,
+        reason: caps.remoteDesktop.reason ?? "RemoteDesktop portal is unavailable.",
+        fallbackHint: caps.remoteDesktop.fallbackHint,
+      };
+    }
+    if (!caps.screenCast.available) {
+      return {
+        ok: false,
+        unsupported: true,
+        portal: "ScreenCast",
+        compositor: caps.compositor,
+        reason: caps.screenCast.reason ?? "ScreenCast portal is unavailable.",
+        fallbackHint: caps.screenCast.fallbackHint,
+      };
+    }
+
+    const bus = await this.ensurePersistentBus();
+    if (!bus) {
+      return {
+        ok: false,
+        unsupported: true,
+        portal: "RemoteDesktop",
+        compositor: caps.compositor,
+        reason: "Persistent D-Bus session bus is required for combined RemoteDesktop+ScreenCast sessions.",
+        fallbackHint: caps.remoteDesktop.fallbackHint,
+      };
+    }
+
+    const timeoutMs = options?.timeoutMs ?? 20_000;
+    const handleToken = generatePortalToken("astra_rdsc_req");
+    const sessionHandleToken = options?.sessionToken
+      ? sanitizeToken(options.sessionToken)
+      : generatePortalToken("astra_rdsc_sess");
+    const requestedDevices =
+      options?.deviceTypes ??
+      (REMOTE_DESKTOP_DEVICE_TYPES.KEYBOARD | REMOTE_DESKTOP_DEVICE_TYPES.POINTER);
+    const availableDevices = caps.remoteDesktop.deviceTypes ?? requestedDevices;
+    const effectiveDevices = (requestedDevices & availableDevices) || availableDevices;
+
+    const requestedSources =
+      options?.sourceTypes ??
+      (SCREENCAST_SOURCE_TYPES.MONITOR | SCREENCAST_SOURCE_TYPES.WINDOW);
+    const availableSources = caps.screenCast.sourceTypes ?? requestedSources;
+    const effectiveSources = (requestedSources & availableSources) || availableSources;
+    const cursorMode = options?.cursorMode ?? SCREENCAST_CURSOR_MODES.EMBEDDED;
+    const persistMode = caps.remoteDesktop.supportsPersistMode ? (options?.persistMode ?? 2) : 0;
+    let restoreToken =
+      options?.restoreToken?.trim() || this.restoreTokens.get("RemoteDesktop") || undefined;
+
+    try {
+      // Step 1: RemoteDesktop.CreateSession
+      const createRes = await bus.callPortalRequest({
+        iface: PORTAL_INTERFACES.RemoteDesktop,
+        member: "CreateSession",
+        signature: "a{sv}",
+        body: [
+          {
+            handle_token: dbusVariant("s", handleToken),
+            session_handle_token: dbusVariant("s", sessionHandleToken),
+          },
+        ],
+        handleToken,
+        timeoutMs,
+      });
+      if (createRes.responseCode !== 0) {
+        return {
+          ok: false,
+          unsupported: false,
+          cancelled: createRes.responseCode === 1,
+          portal: "RemoteDesktop",
+          compositor: caps.compositor,
+          reason: `Combined RemoteDesktop CreateSession failed (response=${createRes.responseCode}).`,
+          fallbackHint: caps.remoteDesktop.fallbackHint,
+        };
+      }
+      const sessionHandle =
+        typeof createRes.results["session_handle"] === "string"
+          ? createRes.results["session_handle"]
+          : `/org/freedesktop/portal/desktop/session/${bus.uniqueName.replace(/^:/, "").replace(/\./g, "_")}/${sessionHandleToken}`;
+      this.activeSessions.add(sessionHandle);
+
+      // Step 2: RemoteDesktop.SelectDevices — SOLE restore_token & persist_mode owner!
+      const selDevToken = generatePortalToken("astra_rdsc_dev");
+      const selDevOpts: Record<string, DbusValue> = {
+        handle_token: dbusVariant("s", selDevToken),
+        types: dbusVariant("u", effectiveDevices),
+        ...(caps.remoteDesktop.supportsPersistMode
+          ? { persist_mode: dbusVariant("u", persistMode) }
+          : {}),
+        ...(restoreToken ? { restore_token: dbusVariant("s", restoreToken) } : {}),
+      };
+      const selDevRes = await bus.callPortalRequest({
+        iface: PORTAL_INTERFACES.RemoteDesktop,
+        member: "SelectDevices",
+        signature: "oa{sv}",
+        body: [sessionHandle, selDevOpts],
+        handleToken: selDevToken,
+        timeoutMs,
+      });
+      if (selDevRes.responseCode !== 0) {
+        await this.closeSession(sessionHandle);
+        return {
+          ok: false,
+          unsupported: false,
+          cancelled: selDevRes.responseCode === 1,
+          portal: "RemoteDesktop",
+          compositor: caps.compositor,
+          reason: `Combined RemoteDesktop SelectDevices failed (response=${selDevRes.responseCode}).`,
+          fallbackHint: caps.remoteDesktop.fallbackHint,
+        };
+      }
+
+      // Step 3: ScreenCast.SelectSources on SAME sessionHandle — NEVER passes restore_token or persist_mode!
+      const selSrcToken = generatePortalToken("astra_rdsc_src");
+      const selSrcOpts: Record<string, DbusValue> = {
+        handle_token: dbusVariant("s", selSrcToken),
+        types: dbusVariant("u", effectiveSources),
+        cursor_mode: dbusVariant("u", cursorMode),
+      };
+      const selSrcRes = await bus.callPortalRequest({
+        iface: PORTAL_INTERFACES.ScreenCast,
+        member: "SelectSources",
+        signature: "oa{sv}",
+        body: [sessionHandle, selSrcOpts],
+        handleToken: selSrcToken,
+        timeoutMs,
+      });
+      if (selSrcRes.responseCode !== 0) {
+        await this.closeSession(sessionHandle);
+        return {
+          ok: false,
+          unsupported: false,
+          cancelled: selSrcRes.responseCode === 1,
+          portal: "ScreenCast",
+          compositor: caps.compositor,
+          reason: `Combined ScreenCast SelectSources failed (response=${selSrcRes.responseCode}).`,
+          fallbackHint: caps.screenCast.fallbackHint,
+        };
+      }
+
+      // Step 4: RemoteDesktop.Start — rotates & persists restore_token encrypted in portal-tokens.enc
+      const startToken = generatePortalToken("astra_rdsc_start");
+      const startRes = await bus.callPortalRequest({
+        iface: PORTAL_INTERFACES.RemoteDesktop,
+        member: "Start",
+        signature: "osa{sv}",
+        body: [
+          sessionHandle,
+          options?.parentWindow ?? "",
+          { handle_token: dbusVariant("s", startToken) },
+        ],
+        handleToken: startToken,
+        timeoutMs,
+      });
+      if (startRes.responseCode !== 0) {
+        await this.closeSession(sessionHandle);
+        return {
+          ok: false,
+          unsupported: false,
+          cancelled: startRes.responseCode === 1,
+          portal: "RemoteDesktop",
+          compositor: caps.compositor,
+          reason: `Combined RemoteDesktop Start failed (response=${startRes.responseCode}).`,
+          fallbackHint: caps.remoteDesktop.fallbackHint,
+        };
+      }
+
+      const nodeIds = extractStreamNodeIds(startRes.results);
+      const returnedToken =
+        typeof startRes.results["restore_token"] === "string" &&
+        startRes.results["restore_token"].trim()
+          ? startRes.results["restore_token"].trim()
+          : undefined;
+      if (returnedToken) {
+        restoreToken = returnedToken;
+        await this.persistRestoreToken("RemoteDesktop", returnedToken);
+      }
+
+      return {
+        ok: true,
+        portal: "RemoteDesktop",
+        compositor: caps.compositor,
+        data: {
+          requestPath: startRes.requestPath,
+          sessionHandleToken,
+          sessionHandle,
+          deviceTypes: effectiveDevices,
+          sourceTypes: effectiveSources,
+          cursorMode,
+          persistMode,
+          nodeIds,
+          ...(restoreToken ? { restoreToken } : {}),
+          tokenStorageKey: this.tokenStorageKey(),
+        },
+      };
+    } catch (error) {
+      return {
+        ok: false,
+        unsupported: false,
+        portal: "RemoteDesktop",
+        compositor: caps.compositor,
+        reason: `Combined RemoteDesktop+ScreenCast session failed: ${error instanceof Error ? error.message : String(error)}`,
+        fallbackHint: caps.remoteDesktop.fallbackHint,
+      };
+    }
+  }
+
+  /**
+   * Connects an active `RemoteDesktop` session to the compositor's libei EIS socket via
+   * `org.freedesktop.portal.RemoteDesktop.ConnectToEIS`, degrading cleanly when unsupported.
+   */
+  async connectToEis(
+    sessionHandle: string,
+    options?: { timeoutMs?: number },
+  ): Promise<PortalOperationResult<ConnectToEisResult>> {
+    const caps = await this.probe();
+    if (!caps.remoteDesktop.available || !caps.remoteDesktop.supportsConnectToEis) {
+      return {
+        ok: false,
+        unsupported: true,
+        portal: "RemoteDesktop",
+        compositor: caps.compositor,
+        reason: `RemoteDesktop.ConnectToEIS is unavailable on ${caps.compositor}.`,
+        fallbackHint: caps.remoteDesktop.fallbackHint,
+      };
+    }
+    const bus = await this.ensurePersistentBus();
+    if (!bus) {
+      return {
+        ok: false,
+        unsupported: true,
+        portal: "RemoteDesktop",
+        compositor: caps.compositor,
+        reason: "Persistent D-Bus session bus is required for RemoteDesktop.ConnectToEIS.",
+        fallbackHint: caps.remoteDesktop.fallbackHint,
+      };
+    }
+    try {
+      const reply = await bus.call(
+        PORTAL_BUS_NAME,
+        PORTAL_OBJECT_PATH,
+        PORTAL_INTERFACES.RemoteDesktop,
+        "ConnectToEIS",
+        "oa{sv}",
+        [sessionHandle, {}],
+        { timeoutMs: options?.timeoutMs ?? 5_000 },
+      );
+      const fdOrToken = typeof reply[0] === "number" ? reply[0] : null;
+      return {
+        ok: true,
+        portal: "RemoteDesktop",
+        compositor: caps.compositor,
+        data: {
+          sessionHandle,
+          connected: true,
+          fdOrToken,
+        },
+      };
+    } catch (error) {
+      return {
+        ok: false,
+        unsupported: false,
+        portal: "RemoteDesktop",
+        compositor: caps.compositor,
+        reason: `RemoteDesktop.ConnectToEIS failed: ${error instanceof Error ? error.message : String(error)}`,
+        fallbackHint: caps.remoteDesktop.fallbackHint,
+      };
+    }
   }
 
   /**

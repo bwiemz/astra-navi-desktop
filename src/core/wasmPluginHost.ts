@@ -42,6 +42,11 @@ import {
   type WasmBinaryInspectionFailure,
 } from "./pluginWasmMeta.ts";
 import {
+  PROOF_CARRYING_WASI_TRUST_TIER,
+  verifyProofCarryingWasiPlugin,
+  type ProofCarryingWasiBundle,
+} from "./proofCarryingWasi.ts";
+import {
   ensurePrivateRuntimeDir,
   privateRuntimeDirSync,
   tidyPrivateRuntimeDir,
@@ -90,6 +95,13 @@ import {
   type WasmtimeProbeStatus,
   type WasmWasiTarget,
 } from "../shared/wasmPluginSandbox.ts";
+import {
+  createWasi03ConnectorPipeline,
+  evaluateWasi03RuntimeCapability,
+  type Wasi03ConnectorPipeline,
+  type Wasi03PipelineOptions,
+  type Wasi03RuntimeCapability,
+} from "./wasi03Streams.ts";
 
 /**
  * Cross-platform WebAssembly plugin host powered by Wasmtime (dual WASI 0.2 on Wasmtime 24+
@@ -1463,6 +1475,26 @@ export interface WasmPluginExecuteOptions {
   encryptedStore?: EncryptedStore | null;
   /** Optional trust tier verified by `PluginSandbox` / `CommunityPublisherKeyring`. */
   trustTier?: WasmPluginTrustTier;
+  /** Optional Phase v5.4 Verus/Dafny + Quint proof-carrying bundle (mandatory when `trustTier === "verified-proof-carrying"`). */
+  proofCarryingBundle?: ProofCarryingWasiBundle | null;
+  /** Trusted Ed25519 proof-authority public keys PEM for `"verified-proof-carrying"` verification. */
+  proofAuthorityPublicKeysPem?: readonly string[];
+  /** Optional revoked proof certificate IDs for `"verified-proof-carrying"` verification. */
+  revokedProofCertIds?: readonly string[];
+  /** Optional revoked proof-authority key fingerprints for `"verified-proof-carrying"` verification. */
+  revokedProofAuthorityFingerprints?: readonly string[];
+  /** Mandatory Ed25519 plugin signature when executing at `"verified-proof-carrying"` tier. */
+  pluginSignature?: string | null;
+  /** Trusted Ed25519 plugin signing public keys when executing at `"verified-proof-carrying"` tier. */
+  pluginTrustedPublicKeysPem?: readonly string[];
+  /** Optional raw manifest.json bytes for exact manifest SHA-256 verification under `"verified-proof-carrying"`. */
+  manifestBytes?: Uint8Array;
+  /** Optional raw Verus/Dafny proof artifact bytes to cross-check before Wasmtime spawn. */
+  proofArtifactBytes?: Uint8Array;
+  /** Optional raw Quint specification bytes to cross-check before Wasmtime spawn. */
+  quintSpecBytes?: Uint8Array;
+  /** Optional raw Quint trace bytes to cross-check before Wasmtime spawn. */
+  quintTraceBytes?: Uint8Array;
   /** Verified signing publisher key ID (for live revocation kill tracking). */
   publisherKeyId?: string;
   /** Verified signing publisher key fingerprint (for live revocation kill tracking). */
@@ -2226,6 +2258,45 @@ export async function executeWasmPlugin(
 
   const wasiTarget: WasmWasiTarget = options.wasiTarget ?? getPluginWasiTarget(options.manifest);
 
+  const trustTier: WasmPluginTrustTier = options.trustTier ?? "first-party";
+  const envProofFormat = options.manifest.verificationEnvelope?.proofFormat;
+  const requestsProofCarrying =
+    trustTier === PROOF_CARRYING_WASI_TRUST_TIER ||
+    options.manifest.verificationEnvelope?.requestedTrustTier === PROOF_CARRYING_WASI_TRUST_TIER ||
+    envProofFormat === "verus-quint-pcc-v1" ||
+    envProofFormat === "dafny-quint-pcc-v1";
+
+  if (requestsProofCarrying) {
+    if (wasiTarget !== "wasi-0.3") {
+      return blockedOutcome(
+        `Refused "${options.manifest.id}": verified-proof-carrying tier strictly requires WASI 0.3 (got "${wasiTarget}").`,
+        netEvents,
+      );
+    }
+    const pccCheck = await verifyProofCarryingWasiPlugin({
+      manifest: options.manifest,
+      ...(options.manifestBytes ? { manifestBytes: options.manifestBytes } : {}),
+      pluginSignature: options.pluginSignature,
+      wasmBytes: options.entryBytes,
+      ...(options.pluginTrustedPublicKeysPem
+        ? { trustedPluginPublicKeysPem: options.pluginTrustedPublicKeysPem }
+        : {}),
+      proofBundle: options.proofCarryingBundle,
+      trustedProofAuthorityPublicKeysPem: options.proofAuthorityPublicKeysPem ?? [],
+      ...(options.revokedProofCertIds ? { revokedProofCertIds: options.revokedProofCertIds } : {}),
+      ...(options.revokedProofAuthorityFingerprints
+        ? { revokedProofAuthorityFingerprints: options.revokedProofAuthorityFingerprints }
+        : {}),
+      ...(options.proofArtifactBytes ? { proofArtifactBytes: options.proofArtifactBytes } : {}),
+      ...(options.quintSpecBytes ? { quintSpecBytes: options.quintSpecBytes } : {}),
+      ...(options.quintTraceBytes ? { quintTraceBytes: options.quintTraceBytes } : {}),
+      evalContext: options.policyContext,
+    });
+    if (!pccCheck.ok) {
+      return blockedOutcome(`[${pccCheck.code}] ${pccCheck.reason}`, netEvents);
+    }
+  }
+
   const probe = options.probeWasmtime
     ? await options.probeWasmtime()
     : await probeWasmtime({
@@ -2251,7 +2322,6 @@ export async function executeWasmPlugin(
     );
   }
 
-  const trustTier: WasmPluginTrustTier = options.trustTier ?? "first-party";
   const isDevUnsigned = trustTier === "dev-unsigned";
   // Defense-in-depth runtime hard-lock for unsigned local dev `.wasm` quarantine:
   // unconditionally disable write_workspace, host_http, host_ws, network, allowed destinations, and secrets/settings.
@@ -3588,6 +3658,55 @@ export class WasmPluginHost {
       ...(encryptedStore ? { encryptedStore } : {}),
       ...(transientDirs ? { transientDirs } : {}),
       ...(transientScratchDir ? { transientScratchDir } : {}),
+    });
+  }
+
+  /**
+   * Probes Wasmtime `>= 46` (`MIN_WASMTIME_WASI03_MAJOR`) readiness for native WASI 0.3
+   * chained untrusted connector streams.
+   */
+  async probeWasi03StreamCapability(): Promise<Wasi03RuntimeCapability> {
+    const probe = this.options.probeWasmtime
+      ? await this.options.probeWasmtime()
+      : await probeWasmtime({
+          ...(this.options.wasmtimeBin ? { explicitBinaryPath: this.options.wasmtimeBin } : {}),
+          ...(this.options.bundledAppDir ? { bundledAppDir: this.options.bundledAppDir } : {}),
+          ...(this.options.expectedWasmtimeSha256
+            ? { expectedSha256: this.options.expectedWasmtimeSha256 }
+            : {}),
+          ...(this.options.wasmtimeChecksumManifest
+            ? { checksumManifest: this.options.wasmtimeChecksumManifest }
+            : {}),
+        });
+    return evaluateWasi03RuntimeCapability(probe);
+  }
+
+  /**
+   * Builds a bounded WASI 0.3 chained untrusted connector stream pipeline backed by this
+   * host's Wasmtime 46+ probe and `ASTRA_WASM_STREAM_MAX_QUEUE` backpressure cap.
+   */
+  async createWasi03ConnectorPipeline(
+    options: Omit<Wasi03PipelineOptions, "wasmtimeProbe"> & {
+      wasmtimeProbe?: WasmtimeProbeStatus | null;
+    },
+  ): Promise<Wasi03ConnectorPipeline> {
+    const probe =
+      options.wasmtimeProbe !== undefined
+        ? options.wasmtimeProbe
+        : this.options.probeWasmtime
+          ? await this.options.probeWasmtime()
+          : await probeWasmtime({
+              ...(this.options.wasmtimeBin ? { explicitBinaryPath: this.options.wasmtimeBin } : {}),
+              ...(this.options.bundledAppDir ? { bundledAppDir: this.options.bundledAppDir } : {}),
+            });
+    const boundedHwm = Math.min(
+      ASTRA_WASM_STREAM_MAX_QUEUE,
+      Math.max(1, Math.trunc(options.highWaterMark ?? 16)),
+    );
+    return createWasi03ConnectorPipeline({
+      ...options,
+      wasmtimeProbe: probe,
+      highWaterMark: boundedHwm,
     });
   }
 }

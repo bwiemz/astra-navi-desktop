@@ -70,8 +70,12 @@ export interface BuildBranchProvenance {
   currentHeadCommitSha: string | null;
   /** Provenance source used to resolve branch attribution. */
   branchAttribution: BuildBranchAttribution;
-  /** True when the log belongs to a different branch than current HEAD or predates checkout. */
+  /** True when the log belongs to a different branch than current HEAD or predates/ties checkout. */
   mismatchedWithHead: boolean;
+  /** Known checkout / branch-switch timestamp in ms when available. */
+  checkoutTimestampMs?: number;
+  /** Previous branch from git reflog before checkout when known. */
+  previousBranch?: string | null;
   /** Human-readable explanation when mismatched or indeterminate. */
   reason?: string;
 }
@@ -142,6 +146,8 @@ export interface WatchedProjectRecord {
   canonicalPath: string;
   branch: string;
   commitSha: string;
+  branchSwitchedAtMs?: number;
+  previousBranch?: string;
   selectedTarget: string | null;
   targets: Record<string, ProjectTargetState>;
   quietDuringGame: boolean;
@@ -162,6 +168,7 @@ export interface ProjectWatchSelectInput {
   displayName?: string;
   branch?: string;
   commitSha?: string;
+  branchSwitchedAtMs?: number;
   selectedTarget?: string | null;
   quietDuringGame?: boolean;
   userNotes?: string;
@@ -253,6 +260,7 @@ export interface ProjectWatchUpdateMemoryInput {
   displayName?: string;
   branch?: string;
   commitSha?: string;
+  branchSwitchedAtMs?: number;
   selectedTarget?: string | null;
   quietDuringGame?: boolean;
   userNotes?: string;
@@ -609,49 +617,142 @@ function resolveGitDirSync(projectDir: string): string | null {
   }
 }
 
+const VALID_GIT_BRANCH_TOKEN_RE = /^[A-Za-z0-9._/@+-]{1,120}$/;
+const FULL_SHA_RE = /^[0-9a-f]{40}$/i;
+const SHORT_OR_FULL_SHA_RE = /^[0-9a-f]{7,40}$/i;
+const ZERO_SHA = "0".repeat(40);
+const MAX_REFLOG_TAIL_BYTES = 256 * 1024;
+const MAX_PACKED_REFS_BYTES = 512 * 1024;
+
+function commitShaMatches(a: string | null | undefined, b: string | null | undefined): boolean {
+  if (!a || !b) return false;
+  const na = a.trim().toLowerCase();
+  const nb = b.trim().toLowerCase();
+  if (!SHORT_OR_FULL_SHA_RE.test(na) || !SHORT_OR_FULL_SHA_RE.test(nb)) return false;
+  if (na === ZERO_SHA || nb === ZERO_SHA) return false;
+  return na === nb || na.startsWith(nb) || nb.startsWith(na);
+}
+
+function readPackedRefShaSync(gitDir: string, fullRef: string): string | undefined {
+  try {
+    const packedPath = join(gitDir, "packed-refs");
+    if (!existsSync(packedPath)) return undefined;
+    const raw = readFileSync(packedPath, "utf8").slice(0, MAX_PACKED_REFS_BYTES);
+    for (const line of raw.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith("#") || trimmed.startsWith("^")) continue;
+      const spaceIdx = trimmed.indexOf(" ");
+      if (spaceIdx < 7) continue;
+      const sha = trimmed.slice(0, spaceIdx);
+      const refName = trimmed.slice(spaceIdx + 1).trim();
+      if (refName === fullRef && SHORT_OR_FULL_SHA_RE.test(sha)) {
+        return sha.slice(0, 40).toLowerCase();
+      }
+    }
+    return undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
- * Best-effort pure-fs `.git/HEAD` reader (zero shell spawn, strictly bounded).
- * Detects the active git branch and commit SHA inside `projectDir` when present.
+ * Best-effort pure-fs `.git/HEAD` + `.git/logs/HEAD` reader (zero shell spawn, strictly bounded).
+ * Detects the active git branch, commit SHA, checkout timestamp, and previous branch/SHA when present.
  */
 export function readGitHeadContextSync(projectDir: string): {
   branch?: string;
   commitSha?: string;
+  checkoutTimestampMs?: number;
+  previousBranch?: string;
+  previousCommitSha?: string;
 } {
   try {
     const gitDir = resolveGitDirSync(projectDir);
     if (!gitDir) return {};
     const headFile = join(gitDir, "HEAD");
     if (!existsSync(headFile)) return {};
+    const headMtimeMs = (() => {
+      try {
+        const m = statSync(headFile).mtimeMs;
+        return Number.isFinite(m) && m > 0 ? Math.trunc(m) : 0;
+      } catch {
+        return 0;
+      }
+    })();
     const head = readFileSync(headFile, "utf8").slice(0, 512).trim();
+
+    const reflog = parseGitHeadReflogSync(gitDir);
+    const checkouts = reflog.filter((e) => e.checkoutFrom && e.checkoutTo);
+    const latestCheckout = checkouts.length > 0 ? checkouts[checkouts.length - 1] : undefined;
+    const reflogCheckoutMs = latestCheckout ? latestCheckout.timestampSec * 1000 : 0;
+    const checkoutTimestampMs =
+      headMtimeMs > 0 && latestCheckout && Math.floor(headMtimeMs / 1000) === latestCheckout.timestampSec
+        ? headMtimeMs
+        : Math.max(headMtimeMs, reflogCheckoutMs) || undefined;
+    const previousBranch =
+      latestCheckout?.checkoutFrom &&
+      !FULL_SHA_RE.test(latestCheckout.checkoutFrom) &&
+      VALID_GIT_BRANCH_TOKEN_RE.test(latestCheckout.checkoutFrom)
+        ? scrubText(latestCheckout.checkoutFrom, MAX_BRANCH_CHARS)
+        : undefined;
+    const previousCommitSha =
+      latestCheckout?.oldSha && latestCheckout.oldSha !== ZERO_SHA
+        ? latestCheckout.oldSha
+        : undefined;
+
     const refMatch = /^ref:\s*(refs\/heads\/(.+))$/i.exec(head);
     if (refMatch?.[1] && refMatch[2]) {
       const branch = scrubText(refMatch[2], MAX_BRANCH_CHARS);
       let commitSha: string | undefined;
-      const refPath = join(gitDir, refMatch[1]);
-      if (existsSync(refPath)) {
-        const shaRaw = readFileSync(refPath, "utf8").slice(0, 128).trim();
-        if (/^[0-9a-f]{7,40}$/i.test(shaRaw)) {
-          commitSha = shaRaw.slice(0, 40);
+      const commonGitDir = (() => {
+        try {
+          const commonFile = join(gitDir, "commondir");
+          if (!existsSync(commonFile)) return gitDir;
+          const rel = readFileSync(commonFile, "utf8").slice(0, 512).trim();
+          return rel ? resolve(gitDir, rel) : gitDir;
+        } catch {
+          return gitDir;
         }
+      })();
+      const refPath = join(gitDir, refMatch[1]);
+      const commonRefPath = join(commonGitDir, refMatch[1]);
+      const resolvedRefPath = existsSync(refPath)
+        ? refPath
+        : existsSync(commonRefPath)
+          ? commonRefPath
+          : null;
+      if (resolvedRefPath) {
+        const shaRaw = readFileSync(resolvedRefPath, "utf8").slice(0, 128).trim();
+        if (/^[0-9a-f]{7,40}$/i.test(shaRaw)) {
+          commitSha = shaRaw.slice(0, 40).toLowerCase();
+        }
+      } else {
+        commitSha =
+          readPackedRefShaSync(gitDir, refMatch[1]) ??
+          (commonGitDir !== gitDir ? readPackedRefShaSync(commonGitDir, refMatch[1]) : undefined);
       }
       return {
         ...(branch ? { branch } : {}),
         ...(commitSha ? { commitSha } : {}),
+        ...(checkoutTimestampMs !== undefined ? { checkoutTimestampMs } : {}),
+        ...(previousBranch ? { previousBranch } : {}),
+        ...(previousCommitSha ? { previousCommitSha } : {}),
       };
     }
     if (/^[0-9a-f]{7,40}$/i.test(head)) {
-      return { branch: "detached", commitSha: head.slice(0, 40) };
+      return {
+        branch: "detached",
+        commitSha: head.slice(0, 40).toLowerCase(),
+        ...(checkoutTimestampMs !== undefined ? { checkoutTimestampMs } : {}),
+        ...(previousBranch ? { previousBranch } : {}),
+        ...(previousCommitSha ? { previousCommitSha } : {}),
+      };
     }
     return {};
   } catch {
     return {};
   }
 }
-
-const VALID_GIT_BRANCH_TOKEN_RE = /^[A-Za-z0-9._/@+-]{1,120}$/;
-const FULL_SHA_RE = /^[0-9a-f]{40}$/i;
-const ZERO_SHA = "0".repeat(40);
-const MAX_REFLOG_TAIL_BYTES = 256 * 1024;
 
 /** Extracts explicit branch/commit metadata lines from a build log header/body when present. */
 export function extractBuildLogBranchMetadata(logText?: string): {
@@ -745,14 +846,15 @@ function parseGitHeadReflogSync(gitDir: string): ParsedGitReflogEntry[] {
 
 /**
  * Resolves honest branch provenance for an offline or live build log without blindly stamping
- * the currently checked-out `.git/HEAD` onto a historical pre-switch build log:
+ * the currently checked-out `.git/HEAD` onto a historical pre-switch or same-timestamp build log:
  * 1. Explicit caller branch (when supplied),
- * 2. Explicit build log header/metadata (`Branch:`, `GitBranch=`, `[branch=...]`),
- * 3. Pure-fs `.git/logs/HEAD` reflog timestamps matched against `logTimestampMs` (+ millisecond
- *    `.git/HEAD` mtime tie-breaker for same-second branch switches),
- * 4. Fails closed to `branchAttribution: "historical_mismatch"` / `"unknown"` (with `branch: null`
- *    and `mismatchedWithHead: true`) whenever active `HEAD` was checked out after the log was
- *    written and the original branch cannot be verified.
+ * 2. Explicit build log header/metadata (`Branch:`, `GitBranch=`, `[branch=...]`, or a commit SHA
+ *    that uniquely proves the newly checked-out commit rather than the pre-checkout commit),
+ * 3. Strict causality (`logTimestampMs <= checkoutTimestampMs` ALWAYS rejects exact ties!) across
+ *    `.git/logs/HEAD` reflog timestamps, `.git/HEAD` mtime, and optional ledger `branchCheckoutTimestampMs`,
+ * 4. Fails closed to `branchAttribution: "git_reflog"` (previous branch) or `"historical_mismatch"`
+ *    (with `branch: null` and `mismatchedWithHead: true`) whenever a build log is older than or has
+ *    the exact same timestamp as the branch checkout.
  */
 export function resolveBuildLogBranchProvenance(input: {
   projectDir: string;
@@ -760,6 +862,10 @@ export function resolveBuildLogBranchProvenance(input: {
   logTimestampMs: number;
   explicitBranch?: string;
   explicitCommitSha?: string;
+  /** Optional known branch-switch / checkout timestamp (ms) tracked by the ledger or caller. */
+  branchCheckoutTimestampMs?: number;
+  /** Optional proof that this build run started/created strictly after the latest branch checkout. */
+  provenPostCheckout?: boolean;
 }): BuildBranchProvenance {
   const gitHead = readGitHeadContextSync(input.projectDir);
   const currentHeadBranch = gitHead.branch ?? null;
@@ -780,6 +886,10 @@ export function resolveBuildLogBranchProvenance(input: {
       currentHeadCommitSha,
       branchAttribution: "explicit",
       mismatchedWithHead,
+      ...(gitHead.checkoutTimestampMs !== undefined
+        ? { checkoutTimestampMs: gitHead.checkoutTimestampMs }
+        : {}),
+      ...(gitHead.previousBranch ? { previousBranch: gitHead.previousBranch } : {}),
       ...(mismatchedWithHead
         ? {
             reason: `Build log explicitly attributed to branch "${explicitBranch}" while current HEAD is "${currentHeadBranch}".`,
@@ -788,7 +898,7 @@ export function resolveBuildLogBranchProvenance(input: {
     };
   }
 
-  // 1. Build log metadata / header
+  // 1. Build log metadata / header (explicit branch always wins over timestamp ambiguity)
   const logMeta = extractBuildLogBranchMetadata(input.logText);
   if (logMeta.branch) {
     const mismatchedWithHead = Boolean(currentHeadBranch && logMeta.branch !== currentHeadBranch);
@@ -802,6 +912,10 @@ export function resolveBuildLogBranchProvenance(input: {
       currentHeadCommitSha,
       branchAttribution: "log_metadata",
       mismatchedWithHead,
+      ...(gitHead.checkoutTimestampMs !== undefined
+        ? { checkoutTimestampMs: gitHead.checkoutTimestampMs }
+        : {}),
+      ...(gitHead.previousBranch ? { previousBranch: gitHead.previousBranch } : {}),
       ...(mismatchedWithHead
         ? {
             reason: `Build log metadata attributes failure to branch "${logMeta.branch}" (not current HEAD "${currentHeadBranch}").`,
@@ -810,41 +924,17 @@ export function resolveBuildLogBranchProvenance(input: {
     };
   }
 
+  const callerCheckoutMs =
+    input.branchCheckoutTimestampMs !== undefined &&
+    Number.isFinite(input.branchCheckoutTimestampMs) &&
+    input.branchCheckoutTimestampMs > 0
+      ? Math.trunc(input.branchCheckoutTimestampMs)
+      : 0;
+  const logMs = Math.trunc(input.logTimestampMs);
   const gitDir = resolveGitDirSync(input.projectDir);
+
   if (!gitDir || !currentHeadBranch) {
-    return {
-      branch: null,
-      commitSha: explicitCommitSha ?? logMeta.commitSha ?? null,
-      currentHeadBranch,
-      currentHeadCommitSha,
-      branchAttribution: "unknown",
-      mismatchedWithHead: false,
-      reason: "No git repository HEAD metadata found for this build log.",
-    };
-  }
-
-  const headMtimeMs = (() => {
-    try {
-      return statSync(join(gitDir, "HEAD")).mtimeMs;
-    } catch {
-      return 0;
-    }
-  })();
-
-  // 2. Parse `.git/logs/HEAD` reflog against the log's timestamp
-  const logSec = Math.floor(input.logTimestampMs / 1000);
-  const headUpdatedAfterLog =
-    headMtimeMs > 0 && Math.trunc(headMtimeMs) > Math.trunc(input.logTimestampMs);
-  const reflog = parseGitHeadReflogSync(gitDir);
-  const checkouts = reflog.filter((e) => e.checkoutFrom && e.checkoutTo);
-  if (checkouts.length > 0) {
-    const sameSecCheckouts = checkouts.filter((e) => e.timestampSec === logSec);
-    const strictlyAfterCheckouts = checkouts.filter((e) => e.timestampSec > logSec);
-    if (
-      strictlyAfterCheckouts.length === 0 &&
-      sameSecCheckouts.length > 1 &&
-      headUpdatedAfterLog
-    ) {
+    if (callerCheckoutMs > 0 && logMs <= callerCheckoutMs && input.provenPostCheckout !== true) {
       return {
         branch: null,
         commitSha: explicitCommitSha ?? logMeta.commitSha ?? null,
@@ -852,29 +942,173 @@ export function resolveBuildLogBranchProvenance(input: {
         currentHeadCommitSha,
         branchAttribution: "historical_mismatch",
         mismatchedWithHead: true,
-        reason: `Multiple git checkouts occurred within the same second as this build log before active HEAD "${currentHeadBranch}"; original branch cannot be uniquely determined.`,
+        checkoutTimestampMs: callerCheckoutMs,
+        reason: `Build log timestamp (${logMs}) is not strictly newer than recorded branch checkout timestamp (${callerCheckoutMs}).`,
+      };
+    }
+    return {
+      branch: null,
+      commitSha: explicitCommitSha ?? logMeta.commitSha ?? null,
+      currentHeadBranch,
+      currentHeadCommitSha,
+      branchAttribution: "unknown",
+      mismatchedWithHead: false,
+      ...(callerCheckoutMs > 0 ? { checkoutTimestampMs: callerCheckoutMs } : {}),
+      reason: "No git repository HEAD metadata found for this build log.",
+    };
+  }
+
+  const headMtimeMs = (() => {
+    try {
+      const m = statSync(join(gitDir, "HEAD")).mtimeMs;
+      return Number.isFinite(m) && m > 0 ? Math.trunc(m) : 0;
+    } catch {
+      return 0;
+    }
+  })();
+
+  const reflog = parseGitHeadReflogSync(gitDir);
+  const checkouts = reflog.filter((e) => e.checkoutFrom && e.checkoutTo);
+  const latestCheckout = checkouts.length > 0 ? checkouts[checkouts.length - 1] : undefined;
+  const latestReflogCheckoutMs = latestCheckout ? latestCheckout.timestampSec * 1000 : 0;
+  const gitCheckoutMs =
+    headMtimeMs > 0 && latestCheckout && Math.floor(headMtimeMs / 1000) === latestCheckout.timestampSec
+      ? headMtimeMs
+      : Math.max(headMtimeMs, latestReflogCheckoutMs);
+  const knownCheckoutMs = Math.max(gitCheckoutMs, callerCheckoutMs);
+  const cleanPrevBranch =
+    latestCheckout?.checkoutFrom &&
+    !FULL_SHA_RE.test(latestCheckout.checkoutFrom) &&
+    VALID_GIT_BRANCH_TOKEN_RE.test(latestCheckout.checkoutFrom)
+      ? scrubText(latestCheckout.checkoutFrom, MAX_BRANCH_CHARS)
+      : null;
+
+  // 1b. Commit SHA provenance binding: if the log explicitly carries a commit SHA that UNIQUELY
+  //     proves the new HEAD commit (and does NOT match the pre-checkout commit), accept even on
+  //     an identical timestamp; if it matches the pre-checkout commit, reject immediately!
+  const logSha = explicitCommitSha ?? logMeta.commitSha ?? null;
+  if (logSha && currentHeadCommitSha) {
+    const matchesCurrentHeadSha = commitShaMatches(logSha, currentHeadCommitSha);
+    const matchesOldCheckoutSha = Boolean(
+      latestCheckout?.oldSha &&
+        latestCheckout.oldSha !== ZERO_SHA &&
+        commitShaMatches(logSha, latestCheckout.oldSha),
+    );
+    if (matchesCurrentHeadSha && !matchesOldCheckoutSha) {
+      return {
+        branch: currentHeadBranch,
+        commitSha: currentHeadCommitSha,
+        currentHeadBranch,
+        currentHeadCommitSha,
+        branchAttribution: explicitCommitSha ? "explicit" : "log_metadata",
+        mismatchedWithHead: false,
+        ...(knownCheckoutMs > 0 ? { checkoutTimestampMs: knownCheckoutMs } : {}),
+        ...(cleanPrevBranch ? { previousBranch: cleanPrevBranch } : {}),
+      };
+    }
+    if (!matchesCurrentHeadSha && matchesOldCheckoutSha) {
+      const prevMismatch = Boolean(!cleanPrevBranch || cleanPrevBranch !== currentHeadBranch);
+      return {
+        branch: cleanPrevBranch,
+        commitSha: latestCheckout?.oldSha ?? logSha,
+        currentHeadBranch,
+        currentHeadCommitSha,
+        branchAttribution: cleanPrevBranch ? "git_reflog" : "historical_mismatch",
+        mismatchedWithHead: prevMismatch,
+        ...(knownCheckoutMs > 0 ? { checkoutTimestampMs: knownCheckoutMs } : {}),
+        ...(cleanPrevBranch ? { previousBranch: cleanPrevBranch } : {}),
+        reason: cleanPrevBranch
+          ? `Build log commit SHA (${logSha}) matches pre-checkout branch "${cleanPrevBranch}" (not current HEAD "${currentHeadBranch}").`
+          : `Build log commit SHA (${logSha}) matches pre-checkout commit and is not attributed to "${currentHeadBranch}".`,
+      };
+    }
+  }
+
+  // 2. Strict causality (`<=` rejects tie!) across `.git/logs/HEAD`, `.git/HEAD` mtime,
+  //    and ledger `branchCheckoutTimestampMs`.
+  const logSec = Math.floor(logMs / 1000);
+  const headAtOrAfterLog = headMtimeMs > 0 && headMtimeMs >= logMs;
+  const callerCheckoutAtOrAfterLog = callerCheckoutMs > 0 && callerCheckoutMs >= logMs;
+
+  if (input.provenPostCheckout === true) {
+    if (latestCheckout?.checkoutTo && latestCheckout.checkoutTo !== currentHeadBranch) {
+      return {
+        branch: null,
+        commitSha: logSha,
+        currentHeadBranch,
+        currentHeadCommitSha,
+        branchAttribution: "historical_mismatch",
+        mismatchedWithHead: true,
+        ...(knownCheckoutMs > 0 ? { checkoutTimestampMs: knownCheckoutMs } : {}),
+        ...(cleanPrevBranch ? { previousBranch: cleanPrevBranch } : {}),
+        reason: `Current HEAD "${currentHeadBranch}" does not match latest reflog checkout "${latestCheckout.checkoutTo}".`,
+      };
+    }
+    return {
+      branch: currentHeadBranch,
+      commitSha: logSha ?? currentHeadCommitSha,
+      currentHeadBranch,
+      currentHeadCommitSha,
+      branchAttribution: "current_head",
+      mismatchedWithHead: false,
+      ...(knownCheckoutMs > 0 ? { checkoutTimestampMs: knownCheckoutMs } : {}),
+      ...(cleanPrevBranch ? { previousBranch: cleanPrevBranch } : {}),
+    };
+  }
+
+  if (checkouts.length > 0) {
+    const sameSecCheckouts = checkouts.filter((e) => e.timestampSec === logSec);
+    const strictlyAfterCheckouts = checkouts.filter((e) => e.timestampSec > logSec);
+    const latestSameSecProvenAfter =
+      latestCheckout !== undefined &&
+      headMtimeMs > 0 &&
+      Math.floor(headMtimeMs / 1000) >= latestCheckout.timestampSec &&
+      logMs > headMtimeMs &&
+      !callerCheckoutAtOrAfterLog;
+
+    if (
+      strictlyAfterCheckouts.length === 0 &&
+      sameSecCheckouts.length > 1 &&
+      !latestSameSecProvenAfter
+    ) {
+      return {
+        branch: null,
+        commitSha: logSha,
+        currentHeadBranch,
+        currentHeadCommitSha,
+        branchAttribution: "historical_mismatch",
+        mismatchedWithHead: true,
+        ...(knownCheckoutMs > 0 ? { checkoutTimestampMs: knownCheckoutMs } : {}),
+        ...(cleanPrevBranch ? { previousBranch: cleanPrevBranch } : {}),
+        reason: `Multiple git checkouts occurred within the same second as this build log before or at active HEAD "${currentHeadBranch}"; original branch cannot be uniquely determined.`,
       };
     }
 
-    let firstCheckoutAfterLog: ParsedGitReflogEntry | null = null;
+    let firstCheckoutAtOrAfterLog: ParsedGitReflogEntry | null = null;
     for (let i = 0; i < checkouts.length; i += 1) {
       const entry = checkouts[i];
       if (!entry) continue;
       const isLast = i === checkouts.length - 1;
       const strictlyAfterSec = entry.timestampSec > logSec;
-      const sameSecAfterByMtime =
-        isLast && entry.timestampSec === logSec && headUpdatedAfterLog;
-      if (strictlyAfterSec || sameSecAfterByMtime) {
-        firstCheckoutAfterLog = entry;
+      const sameSecProvenStrictlyAfter =
+        isLast &&
+        entry.timestampSec === logSec &&
+        headMtimeMs > 0 &&
+        Math.floor(headMtimeMs / 1000) >= entry.timestampSec &&
+        logMs > headMtimeMs &&
+        !callerCheckoutAtOrAfterLog;
+      const sameSecNotProvenAfter = entry.timestampSec === logSec && !sameSecProvenStrictlyAfter;
+      if (strictlyAfterSec || sameSecNotProvenAfter) {
+        firstCheckoutAtOrAfterLog = entry;
         break;
       }
     }
 
-    if (firstCheckoutAfterLog) {
-      const fromBranch = firstCheckoutAfterLog.checkoutFrom ?? "";
+    if (firstCheckoutAtOrAfterLog) {
+      const fromBranch = firstCheckoutAtOrAfterLog.checkoutFrom ?? "";
       const historicalSha =
-        firstCheckoutAfterLog.oldSha && firstCheckoutAfterLog.oldSha !== ZERO_SHA
-          ? firstCheckoutAfterLog.oldSha
+        firstCheckoutAtOrAfterLog.oldSha && firstCheckoutAtOrAfterLog.oldSha !== ZERO_SHA
+          ? firstCheckoutAtOrAfterLog.oldSha
           : null;
       if (
         fromBranch &&
@@ -885,72 +1119,97 @@ export function resolveBuildLogBranchProvenance(input: {
         const mismatchedWithHead = cleanFrom !== currentHeadBranch;
         return {
           branch: cleanFrom,
-          commitSha: explicitCommitSha ?? logMeta.commitSha ?? historicalSha,
+          commitSha: logSha ?? historicalSha,
           currentHeadBranch,
           currentHeadCommitSha,
           branchAttribution: "git_reflog",
           mismatchedWithHead,
+          ...(knownCheckoutMs > 0 ? { checkoutTimestampMs: knownCheckoutMs } : {}),
+          previousBranch: cleanFrom,
           ...(mismatchedWithHead
             ? {
-                reason: `Build log predates git checkout to "${currentHeadBranch}"; reflog attributes it to branch "${cleanFrom}".`,
+                reason: `Build log timestamp (${logMs}) predates or ties git checkout to "${currentHeadBranch}"; reflog attributes it to branch "${cleanFrom}".`,
               }
             : {}),
         };
       }
       return {
         branch: null,
-        commitSha: explicitCommitSha ?? logMeta.commitSha ?? historicalSha,
+        commitSha: logSha ?? historicalSha,
         currentHeadBranch,
         currentHeadCommitSha,
         branchAttribution: "historical_mismatch",
         mismatchedWithHead: true,
-        reason: `Build log predates git checkout to "${currentHeadBranch}" and original branch could not be determined.`,
+        ...(knownCheckoutMs > 0 ? { checkoutTimestampMs: knownCheckoutMs } : {}),
+        reason: `Build log timestamp (${logMs}) predates or ties git checkout to "${currentHeadBranch}" and original branch could not be determined.`,
       };
     }
 
-    const latestCheckout = checkouts[checkouts.length - 1];
     if (latestCheckout?.checkoutTo && latestCheckout.checkoutTo !== currentHeadBranch) {
       return {
         branch: null,
-        commitSha: explicitCommitSha ?? logMeta.commitSha ?? null,
+        commitSha: logSha,
         currentHeadBranch,
         currentHeadCommitSha,
         branchAttribution: "historical_mismatch",
         mismatchedWithHead: true,
+        ...(knownCheckoutMs > 0 ? { checkoutTimestampMs: knownCheckoutMs } : {}),
+        ...(cleanPrevBranch ? { previousBranch: cleanPrevBranch } : {}),
         reason: `Current HEAD "${currentHeadBranch}" does not match latest reflog checkout "${latestCheckout.checkoutTo}".`,
       };
     }
+
+    // Even when reflog checkouts precede logSec, if `.git/HEAD` or the ledger recorded a branch
+    // switch at or after `logMs`, refuse to attribute the log to `currentHeadBranch`!
+    if (headAtOrAfterLog || callerCheckoutAtOrAfterLog) {
+      return {
+        branch: null,
+        commitSha: logSha,
+        currentHeadBranch,
+        currentHeadCommitSha,
+        branchAttribution: "historical_mismatch",
+        mismatchedWithHead: true,
+        ...(knownCheckoutMs > 0 ? { checkoutTimestampMs: knownCheckoutMs } : {}),
+        ...(cleanPrevBranch ? { previousBranch: cleanPrevBranch } : {}),
+        reason: `Build log timestamp (${logMs}) is not strictly newer than active git HEAD / branch-switch timestamp (${knownCheckoutMs}) for "${currentHeadBranch}".`,
+      };
+    }
+
     return {
       branch: currentHeadBranch,
-      commitSha: explicitCommitSha ?? logMeta.commitSha ?? currentHeadCommitSha,
+      commitSha: logSha ?? currentHeadCommitSha,
       currentHeadBranch,
       currentHeadCommitSha,
       branchAttribution: "current_head",
       mismatchedWithHead: false,
+      ...(knownCheckoutMs > 0 ? { checkoutTimestampMs: knownCheckoutMs } : {}),
+      ...(cleanPrevBranch ? { previousBranch: cleanPrevBranch } : {}),
     };
   }
 
-  // 3. No reflog checkout entries: if `.git/HEAD` was checked out / modified AFTER the log was
-  //    written, refuse to blindly stamp current HEAD onto the historical log!
-  if (headUpdatedAfterLog) {
+  // 3. No reflog checkout entries: if `.git/HEAD` or ledger branch switch occurred AT OR AFTER
+  //    `logMs` (`<=` rejects exact timestamp ties!), fail closed and NEVER attribute to current HEAD!
+  if (headAtOrAfterLog || callerCheckoutAtOrAfterLog) {
     return {
       branch: null,
-      commitSha: explicitCommitSha ?? logMeta.commitSha ?? null,
+      commitSha: logSha,
       currentHeadBranch,
       currentHeadCommitSha,
       branchAttribution: "historical_mismatch",
       mismatchedWithHead: true,
-      reason: `Build log predates active git HEAD update ("${currentHeadBranch}"); original branch is unknown and not attributed to "${currentHeadBranch}".`,
+      ...(knownCheckoutMs > 0 ? { checkoutTimestampMs: knownCheckoutMs } : {}),
+      reason: `Build log timestamp (${logMs}) is not strictly newer than active git HEAD update (${knownCheckoutMs}) for "${currentHeadBranch}"; original branch is unknown and not attributed to "${currentHeadBranch}".`,
     };
   }
 
   return {
     branch: currentHeadBranch,
-    commitSha: explicitCommitSha ?? logMeta.commitSha ?? currentHeadCommitSha,
+    commitSha: logSha ?? currentHeadCommitSha,
     currentHeadBranch,
     currentHeadCommitSha,
     branchAttribution: "current_head",
     mismatchedWithHead: false,
+    ...(knownCheckoutMs > 0 ? { checkoutTimestampMs: knownCheckoutMs } : {}),
   };
 }
 
@@ -1206,6 +1465,17 @@ function parsePersisted(raw: unknown, nowMs: number): PersistedProjectWatchLedge
           ? sanitizeTargetName(rec["selectedTarget"])
           : null;
 
+      const branchSwitchedAtMs =
+        typeof rec["branchSwitchedAtMs"] === "number" &&
+        Number.isFinite(rec["branchSwitchedAtMs"]) &&
+        rec["branchSwitchedAtMs"] > 0
+          ? Math.trunc(rec["branchSwitchedAtMs"])
+          : undefined;
+      const previousBranch =
+        typeof rec["previousBranch"] === "string" && rec["previousBranch"].trim()
+          ? scrubText(rec["previousBranch"], MAX_BRANCH_CHARS)
+          : undefined;
+
       projects.push({
         projectId,
         displayName,
@@ -1213,6 +1483,8 @@ function parsePersisted(raw: unknown, nowMs: number): PersistedProjectWatchLedge
         branch: typeof rec["branch"] === "string" ? scrubText(rec["branch"], MAX_BRANCH_CHARS) : "",
         commitSha:
           typeof rec["commitSha"] === "string" ? scrubCommitSha(rec["commitSha"]) : "",
+        ...(branchSwitchedAtMs !== undefined ? { branchSwitchedAtMs } : {}),
+        ...(previousBranch ? { previousBranch } : {}),
         selectedTarget,
         targets,
         quietDuringGame: rec["quietDuringGame"] !== false,
@@ -1433,6 +1705,25 @@ export class ProjectWatchLedger {
       typeof input.logTimestampMs === "number" && Number.isFinite(input.logTimestampMs)
         ? Math.trunc(input.logTimestampMs)
         : this.nowFn();
+    // Strict branch-switch causality (`<=` rejects exact ties!): a log without explicit/log-metadata
+    // provenance for the new branch MUST be strictly newer than the recorded branch switch OR live
+    // `.git/HEAD` / `.git/logs/HEAD` checkout timestamp!
+    const hasExplicitBranchProof =
+      input.branchAttribution === "explicit" ||
+      input.branchAttribution === "log_metadata" ||
+      (incomingBranch !== undefined && input.branchAttribution === undefined);
+    if (!hasExplicitBranchProof) {
+      const liveGitCheckoutMs = project.canonicalPath
+        ? readGitHeadContextSync(project.canonicalPath).checkoutTimestampMs
+        : undefined;
+      const effectiveCheckoutMs = Math.max(
+        project.branchSwitchedAtMs ?? 0,
+        liveGitCheckoutMs ?? 0,
+      );
+      if (effectiveCheckoutMs > 0 && incomingTs <= effectiveCheckoutMs) {
+        return { accepted: false, reason: "branch_mismatch", heldQuietInGame };
+      }
+    }
     if (existing) {
       if (incomingRevision !== undefined && incomingRevision < existing.buildRevision) {
         return { accepted: false, reason: "stale_build_revision", heldQuietInGame };
@@ -1480,6 +1771,25 @@ export class ProjectWatchLedger {
       }
     }
     return { accepted: true, heldQuietInGame };
+  }
+
+  /** Returns the recorded branch-switch / checkout timestamp (ms) for a tracked project when known. */
+  getBranchCheckoutTimestampMs(input: {
+    projectId?: string;
+    canonicalPath?: string;
+    displayName?: string;
+  }): number | undefined {
+    if (this.isLockedFn()) return undefined;
+    const resolved = this.resolveExistingOrAmbiguous(input);
+    if (resolved.status !== "found") return undefined;
+    const liveGitCheckoutMs = resolved.project.canonicalPath
+      ? readGitHeadContextSync(resolved.project.canonicalPath).checkoutTimestampMs
+      : undefined;
+    const combined = Math.max(
+      resolved.project.branchSwitchedAtMs ?? 0,
+      liveGitCheckoutMs ?? 0,
+    );
+    return combined > 0 ? combined : undefined;
   }
 
   /**
@@ -1865,6 +2175,16 @@ export class ProjectWatchLedger {
         if (nextBranch && project.branch && nextBranch !== project.branch) {
           branchSwitched = true;
           previousBranch = project.branch;
+          project.previousBranch = previousBranch;
+          const liveGit = project.canonicalPath
+            ? readGitHeadContextSync(project.canonicalPath)
+            : {};
+          project.branchSwitchedAtMs =
+            input.branchSwitchedAtMs !== undefined && Number.isFinite(input.branchSwitchedAtMs)
+              ? Math.trunc(input.branchSwitchedAtMs)
+              : liveGit.branch === nextBranch && liveGit.checkoutTimestampMs !== undefined
+                ? liveGit.checkoutTimestampMs
+                : now;
         }
         project.branch = nextBranch;
       }
@@ -1915,6 +2235,10 @@ export class ProjectWatchLedger {
         input.commitSha !== undefined
           ? scrubCommitSha(input.commitSha)
           : (gitHead.commitSha ?? "");
+      const initialCheckoutMs =
+        input.branchSwitchedAtMs !== undefined && Number.isFinite(input.branchSwitchedAtMs)
+          ? Math.trunc(input.branchSwitchedAtMs)
+          : gitHead.checkoutTimestampMs;
 
       project = {
         projectId,
@@ -1922,6 +2246,8 @@ export class ProjectWatchLedger {
         canonicalPath: resolved.canonicalPath,
         branch,
         commitSha,
+        ...(initialCheckoutMs !== undefined ? { branchSwitchedAtMs: initialCheckoutMs } : {}),
+        ...(gitHead.previousBranch ? { previousBranch: gitHead.previousBranch } : {}),
         selectedTarget:
           input.selectedTarget !== undefined && input.selectedTarget !== null
             ? sanitizeTargetName(input.selectedTarget) || null
@@ -2036,6 +2362,10 @@ export class ProjectWatchLedger {
           input.commitSha !== undefined
             ? scrubCommitSha(input.commitSha)
             : (gitHead.commitSha ?? ""),
+        ...(gitHead.checkoutTimestampMs !== undefined
+          ? { branchSwitchedAtMs: gitHead.checkoutTimestampMs }
+          : {}),
+        ...(gitHead.previousBranch ? { previousBranch: gitHead.previousBranch } : {}),
         selectedTarget: cleanTargetRaw,
         targets: {},
         quietDuringGame: input.quietDuringGame !== false,
@@ -2107,6 +2437,31 @@ export class ProjectWatchLedger {
       typeof input.logTimestampMs === "number" && Number.isFinite(input.logTimestampMs)
         ? Math.trunc(input.logTimestampMs)
         : now;
+
+    // 3a. Strict branch-switch causality (`<=` rejects exact ties!): a log without explicit/log-metadata
+    //     branch provenance MUST be strictly newer than the ledger's recorded branch switch OR live
+    //     `.git/HEAD` / `.git/logs/HEAD` checkout timestamp!
+    const hasExplicitBranchProof =
+      input.branchAttribution === "explicit" ||
+      input.branchAttribution === "log_metadata" ||
+      (incomingBranch !== undefined && input.branchAttribution === undefined);
+    if (!hasExplicitBranchProof) {
+      const liveGitCheckoutMs = project.canonicalPath
+        ? readGitHeadContextSync(project.canonicalPath).checkoutTimestampMs
+        : undefined;
+      const effectiveCheckoutMs = Math.max(
+        project.branchSwitchedAtMs ?? 0,
+        liveGitCheckoutMs ?? 0,
+      );
+      if (effectiveCheckoutMs > 0 && incomingTs <= effectiveCheckoutMs) {
+        return emptyReject("branch_mismatch", {
+          project: cloneProject(project),
+          targetName: targetKey,
+          target: existing ? cloneTarget(existing) : null,
+          alertId: existing?.alertId ?? null,
+        });
+      }
+    }
 
     if (existing) {
       if (incomingRevision !== undefined && incomingRevision < existing.buildRevision) {
@@ -2418,6 +2773,16 @@ export class ProjectWatchLedger {
       if (nextBranch && project.branch && nextBranch !== project.branch) {
         branchSwitched = true;
         previousBranch = project.branch;
+        project.previousBranch = previousBranch;
+        const liveGit = project.canonicalPath
+          ? readGitHeadContextSync(project.canonicalPath)
+          : {};
+        project.branchSwitchedAtMs =
+          input.branchSwitchedAtMs !== undefined && Number.isFinite(input.branchSwitchedAtMs)
+            ? Math.trunc(input.branchSwitchedAtMs)
+            : liveGit.branch === nextBranch && liveGit.checkoutTimestampMs !== undefined
+              ? liveGit.checkoutTimestampMs
+              : this.nowFn();
       }
       project.branch = nextBranch;
     }

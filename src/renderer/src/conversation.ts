@@ -1,4 +1,10 @@
-import type { PermissionRiskLevel, VoiceState } from "../../shared/ipc.ts";
+import type { ApprovalBudgetSnapshot } from "../../core/riskRules.ts";
+import type {
+  HoldEnd,
+  PermissionRequest,
+  PermissionRiskLevel,
+  VoiceState,
+} from "../../shared/ipc.ts";
 
 /**
  * The parts of her window's conversation view that are plain reckoning, kept apart from
@@ -15,8 +21,8 @@ export interface Step {
   kind: "did" | "asking" | "allowed" | "refused";
   /** The question this step is about, for a step that began as one. */
   question?: string;
-  /** For a question that did not end in a yes: the user said no, or nobody answered. */
-  refusal?: "said-no" | "not-answered";
+  /** For a question not ended in a yes: the user said no, nobody answered, or he spoke over it. */
+  refusal?: "said-no" | "not-answered" | "spoke-over";
   /** True once an allowed question's step carries the name of what she then did. */
   named?: boolean;
   /** True once the tool behind this step ended having done nothing. */
@@ -33,6 +39,7 @@ export function stepAnswer(step: Step): string | null {
   }
   if (step.kind === "allowed") return "You allowed it";
   if (step.kind !== "refused") return null;
+  if (step.refusal === "spoke-over") return "Not approved: you spoke over the question";
   return step.refusal === "not-answered" ? "Not answered" : "You said no";
 }
 
@@ -81,15 +88,16 @@ export function stepAsked(steps: Step[], id: string, title: string): void {
  * Records how a question ended, on the step that was made for it. `allowed` is how it
  * really ended, as her brain reports it; what was pressed in the window only tells a
  * no the user gave from one nobody gave. A yes pressed just as the reply was stopped
- * never reached her, so it is not shown as one. `reason` "said-no" is her brain's word that
- * the no was his own, given wherever he gave it (another window, the daemon), not here.
+ * never reached her, so it is not shown as one. `reason` is her brain's word for how it closed:
+ * "spoke-over", he talked over the question, which closed it unapproved; "said-no", the no was
+ * his own, given wherever he gave it (another window, the daemon), not here.
  */
 export function stepAnswered(
   steps: Step[],
   id: string,
   allowed: boolean,
   pressed: "allow" | "allow-session" | "deny" | undefined,
-  reason?: "said-no",
+  reason?: "spoke-over" | "said-no",
 ): void {
   const step = steps.find((candidate) => candidate.question === id);
   if (!step || step.kind !== "asking") return;
@@ -97,7 +105,12 @@ export function stepAnswered(
     step.kind = "allowed";
   } else {
     step.kind = "refused";
-    step.refusal = reason === "said-no" || pressed === "deny" ? "said-no" : "not-answered";
+    step.refusal =
+      reason === "spoke-over"
+        ? "spoke-over"
+        : reason === "said-no" || pressed === "deny"
+          ? "said-no"
+          : "not-answered";
   }
 }
 
@@ -140,6 +153,8 @@ export interface Said {
   from?: string;
   /** For something typed in her window: which of the things typed it was, counted from 1. */
   typed?: number;
+  /** What the recognizer wrote, when the words he taught changed `text`. */
+  raw?: string;
 }
 
 /** Things said to her that she has not started answering yet, oldest first. */
@@ -176,16 +191,25 @@ export function takeSaid(
   waiting: SaidWaiting,
   turn: { initiated: boolean; away?: boolean; correction?: boolean },
   now: number,
-): { said: string | null; origin: Origin } {
+): { said: string | null; origin: Origin; raw?: string } {
   dropStale(waiting.here, now - SAID_HERE_WAITS_MS);
   dropStale(waiting.away, now - SAID_AWAY_WAITS_MS);
   if (turn.correction === true) return { said: null, origin: { kind: "correction" } };
   if (turn.initiated) return { said: null, origin: { kind: "herself" } };
   if (turn.away === true) {
     const next = waiting.away.shift();
-    return { said: next?.text ?? null, origin: { kind: "away", from: next?.from ?? null } };
+    return {
+      said: next?.text ?? null,
+      origin: { kind: "away", from: next?.from ?? null },
+      ...(next?.raw === undefined ? {} : { raw: next.raw }),
+    };
   }
-  return { said: waiting.here.shift()?.text ?? null, origin: { kind: "here" } };
+  const next = waiting.here.shift();
+  return {
+    said: next?.text ?? null,
+    origin: { kind: "here" },
+    ...(next?.raw === undefined ? {} : { raw: next.raw }),
+  };
 }
 
 /**
@@ -200,6 +224,33 @@ export function takeSaid(
 export function dropWaiting(waiting: SaidWaiting, typedTaken: number): void {
   waiting.here = waiting.here.filter((said) => said.typed !== undefined && said.typed > typedTaken);
   waiting.away = [];
+}
+
+/**
+ * Her work was paused for his words from `heldSince`, and the pause has ended `how`. On
+ * `words` what he said then was a work phrase for the held work, which no reply answers,
+ * so it goes. On `edit` her brain answers his new words next. It dropped what was queued
+ * before the pause, so only his words stay. Attached to her daemon, those queued messages
+ * stay queued there and are answered after his edit, so his words go first and theirs
+ * follow, each in their own order. Any other ending changes nothing.
+ */
+export function settleWaiting(
+  waiting: SaidWaiting,
+  how: HoldEnd,
+  heldSince: number,
+  attached = false,
+): void {
+  const during = (said: Said): boolean => said.at >= heldSince;
+  const before = (said: Said): boolean => said.at < heldSince;
+  if (how === "words") {
+    waiting.here = waiting.here.filter(before);
+    waiting.away = waiting.away.filter(before);
+  } else if (how === "edit") {
+    for (const list of ["here", "away"] as const) {
+      const queued = attached ? waiting[list].filter(before) : [];
+      waiting[list] = [...waiting[list].filter(during), ...queued];
+    }
+  }
 }
 
 /** The caption above a reply in the log: what was said, or why there is nothing to quote. */
@@ -374,6 +425,8 @@ export function computeStatusPill(input: {
   /** True while the user activated 1-click "Quiet 1h / Tuck" from the Controls Island. */
   quietMode?: boolean;
   quietLabel?: string | null;
+  /** True while her work waits for his words; she stays busy all the while. */
+  held?: boolean;
 }): StatusPillState {
   if (input.handsOff) {
     return {
@@ -381,6 +434,9 @@ export function computeStatusPill(input: {
       label: "Hands Off",
       showStop: input.busy || input.voiceState !== "off",
     };
+  }
+  if (input.held === true) {
+    return { kind: "listening", label: "Paused, listening", showStop: true };
   }
   if (input.busy) {
     return {
@@ -403,7 +459,7 @@ export function computeStatusPill(input: {
   if (input.activeJobs > 0) {
     return {
       kind: "job",
-      label: input.activeJobs === 1 ? "Background Job" : `${input.activeJobs} Background Jobs`,
+      label: input.activeJobs === 1 ? "Background job" : `${input.activeJobs} background jobs`,
       showStop: false,
     };
   }
@@ -592,4 +648,178 @@ export function mayAnswer(attempt: {
   return (
     attempt.pointerDownAt !== null && attempt.pointerDownAt >= attempt.shownAt + attempt.guardMs
   );
+}
+
+// ---------- v6.1 4-Row ActionPreview Impact Card & Approval Budget Pause Card ----------
+
+export interface ActionImpactCardView {
+  readonly actionLabel: string;
+  readonly exactTarget: string;
+  readonly reversibilityBadge: string;
+  readonly reversibilityTone: "snapshot" | "irreversible" | "read-only" | "warning";
+  readonly reversibilityDetail: string;
+  readonly blastRadiusSummary: string;
+  readonly egressClass: string;
+  readonly counterfactualTitle: string;
+  readonly counterfactualDiffText: string | null;
+  readonly declassification: {
+    readonly eligible: boolean;
+    readonly toolName: string;
+    readonly exactTarget: string;
+    readonly ttlMs: 120_000;
+    readonly maxUses: 1;
+    readonly buttonLabel: string;
+  } | null;
+}
+
+const TRUST_TARGET_ONCE_LABEL = "Trust this exact target once (expires in 2m / 1 use)";
+
+/**
+ * Projects any `PermissionRequest` (with or without a full backend `ActionPreview`) into a
+ * structured 4-row confirmation card:
+ * 1. Action & Exact Target
+ * 2. Reversibility & Snapshot Badge
+ * 3. Blast Radius (files, byte delta, egress class)
+ * 4. Expandable Counterfactual Dry-Run Diff
+ */
+export function formatActionImpactCard(request: PermissionRequest): ActionImpactCardView {
+  const preview = request.actionPreview;
+  const card = preview?.impactCard;
+  if (card) {
+    const tone: ActionImpactCardView["reversibilityTone"] =
+      card.reversible && card.snapshotAvailable
+        ? "snapshot"
+        : !card.reversible
+          ? "irreversible"
+          : card.snapshotBadge.toLowerCase().includes("read-only")
+            ? "read-only"
+            : "warning";
+
+    const diffText = card.counterfactualDiff ?? request.diff ?? request.rawCommand ?? null;
+    const counterfactualTitle = card.counterfactualSummary
+      ? `Counterfactual dry-run: ${card.counterfactualSummary}`
+      : card.counterfactualDiff || request.diff
+        ? "View counterfactual dry-run diff"
+        : request.rawCommand
+          ? "View raw command preview"
+          : "Counterfactual preview unavailable";
+
+    const binding = card.declassificationBinding;
+    const reversibilityDetail = card.snapshotAvailable
+      ? "Automatic snapshot can restore modified local files."
+      : !card.reversible
+        ? "Cannot be undone automatically once executed."
+        : card.snapshotBadge.toLowerCase().includes("read-only")
+          ? "Inspects data without mutating state."
+          : "No automatic snapshot available for this target.";
+
+    return {
+      actionLabel: card.actionLabel,
+      exactTarget: card.exactTarget,
+      reversibilityBadge: card.snapshotBadge,
+      reversibilityTone: tone,
+      reversibilityDetail,
+      blastRadiusSummary: card.blastRadiusLabel,
+      egressClass: card.egressClass,
+      counterfactualTitle,
+      counterfactualDiffText: diffText,
+      declassification:
+        binding &&
+        binding.toolName.trim().length > 0 &&
+        binding.normalizedTarget.trim().length > 0 &&
+        !binding.normalizedTarget.includes("*")
+          ? {
+              eligible: true,
+              toolName: binding.toolName,
+              exactTarget: binding.normalizedTarget,
+              ttlMs: 120_000,
+              maxUses: 1,
+              buttonLabel: TRUST_TARGET_ONCE_LABEL,
+            }
+          : null,
+    };
+  }
+
+  const risk: PermissionRiskLevel = request.risk ?? (request.sensitive ? "high-impact" : "modify");
+  const firstLine = (request.detail.split("\n")[0] ?? request.title).trim().slice(0, 180);
+  const reversibilityTone: ActionImpactCardView["reversibilityTone"] =
+    risk === "read-only" ? "read-only" : risk === "high-impact" ? "irreversible" : "warning";
+  const reversibilityBadge =
+    risk === "read-only"
+      ? "Read-only (no state change)"
+      : risk === "high-impact"
+        ? "Irreversible"
+        : "Undo snapshot unavailable";
+  const diffText = request.diff ?? request.rawCommand ?? null;
+  const counterfactualTitle = request.diff
+    ? "Counterfactual file diff"
+    : request.rawCommand
+      ? "View raw command preview"
+      : "Counterfactual preview unavailable";
+  const egressClass = request.toolName?.startsWith("webmcp:")
+    ? "browser_origin"
+    : request.toolName === "remote"
+      ? "remote_ssh"
+      : "local_only";
+
+  return {
+    actionLabel: request.title.replace(/\?\s*$/, ""),
+    exactTarget: firstLine || "(target specified in details)",
+    reversibilityBadge,
+    reversibilityTone,
+    reversibilityDetail:
+      risk === "high-impact"
+        ? "This action cannot be undone automatically once executed."
+        : risk === "read-only"
+          ? "Inspects data without mutating local files or external state."
+          : "Review the target details below before allowing.",
+    blastRadiusSummary: `Target scope shown below · Egress: ${egressClass}`,
+    egressClass,
+    counterfactualTitle,
+    counterfactualDiffText: diffText,
+    declassification:
+      request.toolName &&
+      !request.sensitive &&
+      firstLine.length > 0 &&
+      !firstLine.includes("*")
+        ? {
+            eligible: true,
+            toolName: request.toolName,
+            exactTarget: firstLine,
+            ttlMs: 120_000,
+            maxUses: 1,
+            buttonLabel: TRUST_TARGET_ONCE_LABEL,
+          }
+        : null,
+  };
+}
+
+export interface ApprovalBudgetPauseCardView {
+  readonly title: string;
+  readonly detail: string;
+  readonly turnCounter: string;
+  readonly episodeCounter: string;
+}
+
+/**
+ * Formats the single calm summary card rendered when the deterministic per-turn / per-episode
+ * approval budget circuit breaker halts an untrusted escalation flood.
+ */
+export function formatApprovalBudgetPauseCard(
+  summary: ApprovalBudgetSnapshot,
+): ApprovalBudgetPauseCardView {
+  const title =
+    summary.pausedMessage?.trim() ||
+    "Paused: untrusted external content triggered too many action requests";
+  const turnCounter = `${summary.turnEscalations}/${summary.maxPerTurn} this turn`;
+  const episodeCounter = `${summary.episodeEscalations}/${summary.maxPerEpisode} this episode`;
+  const detail =
+    `Stopped automatically after ${turnCounter} (${episodeCounter}) so external content cannot spam confirmations. ` +
+    "Untrusted tool output cannot reset this safeguard — start a fresh topic or send a new message when you are ready.";
+  return {
+    title,
+    detail,
+    turnCounter,
+    episodeCounter,
+  };
 }

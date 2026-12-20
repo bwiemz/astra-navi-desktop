@@ -158,6 +158,8 @@ describe("Character Layer: user address & identity prompts", () => {
       noTitleOverride,
     );
     expect(noTitlePrompt).not.toContain("Captain");
+    expect(noTitlePrompt).not.toContain("The person at the screen is sam");
+    expect(noTitlePrompt).not.toContain("User: sam");
     expect(formLine(false, noTitleOverride)).not.toContain("Captain");
     expect(wakeReplyFor("en", "")).not.toContain("Captain");
     expect(wakeReplyFor("en", "Sam")).toContain("Sam");

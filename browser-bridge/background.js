@@ -1,11 +1,29 @@
 (() => {
   "use strict";
   const HOST_NAME = "app.astranavi.dom_bridge";
-  const ALLOWED_ACTIONS = new Set(["ping", "read-page"]);
+  const ALLOWED_ACTIONS = new Set(["ping", "read-page", "webmcp-discover", "webmcp-invoke"]);
   const api = typeof browser !== "undefined" ? browser : chrome;
 
   let port = null;
   let reconnectTimer = null;
+
+  function extractExactOrigin(rawUrl) {
+    if (typeof rawUrl !== "string") return "";
+    const match = /^(https?:\/\/[^/?#\s@]+)/i.exec(rawUrl.trim());
+    if (!match || !match[1]) return "";
+    const raw = match[1];
+    const schemeEnd = raw.indexOf("://");
+    const scheme = raw.slice(0, schemeEnd).toLowerCase();
+    const authority = raw.slice(schemeEnd + 3).toLowerCase();
+    if (!authority) return "";
+    if (scheme === "https" && authority.endsWith(":443")) {
+      return `https://${authority.slice(0, -4)}`;
+    }
+    if (scheme === "http" && authority.endsWith(":80")) {
+      return `http://${authority.slice(0, -3)}`;
+    }
+    return `${scheme}://${authority}`;
+  }
 
   function connect() {
     if (port) return port;
@@ -29,10 +47,14 @@
     return port;
   }
 
-  function reply(id, ok, payload) {
+  function reply(id, ok, payload, extra) {
     const target = connect();
     if (!target) return;
-    target.postMessage(ok ? { id, ok: true, data: payload } : { id, ok: false, error: payload });
+    target.postMessage(
+      ok
+        ? { id, ok: true, data: payload }
+        : { id, ok: false, error: payload, ...(extra && typeof extra === "object" ? extra : {}) },
+    );
   }
 
   async function queryActiveTab() {
@@ -65,6 +87,25 @@
     });
   }
 
+  async function sendWebMcpMessage(tabId, payload) {
+    return new Promise((resolve, reject) => {
+      const onResp = (res) => {
+        const runtimeErr = api.runtime.lastError;
+        if (runtimeErr) {
+          reject(new Error(runtimeErr.message || "Content script unavailable."));
+          return;
+        }
+        resolve(res || { ok: false, error: "Empty WebMCP content-script response." });
+      };
+      // Strictly bind to main frame (frameId: 0) when the tabs API supports frame options.
+      if (api.tabs.sendMessage.length >= 4) {
+        api.tabs.sendMessage(tabId, payload, { frameId: 0 }, onResp);
+      } else {
+        api.tabs.sendMessage(tabId, payload, onResp);
+      }
+    });
+  }
+
   async function handleHostRequest(message) {
     const id = message && typeof message.id === "string" ? message.id : "";
     const action = message && typeof message.action === "string" ? message.action : "";
@@ -84,12 +125,114 @@
       }
       const tabUrl = String(tab.url || "");
       const requestedUrl = typeof message.url === "string" ? message.url : "";
-      if (requestedUrl && tabUrl && !tabUrl.startsWith(requestedUrl.split("#")[0])) {
-        reply(id, false, "Active tab URL does not match requested allowlisted page.");
+
+      if (action === "read-page") {
+        if (requestedUrl && tabUrl && !tabUrl.startsWith(requestedUrl.split("#")[0])) {
+          reply(id, false, "Active tab URL does not match requested allowlisted page.");
+          return;
+        }
+        const data = await extractTabDom(tab.id);
+        reply(id, true, data);
         return;
       }
-      const data = await extractTabDom(tab.id);
-      reply(id, true, data);
+
+      // Hard frameId === 0 & exact-origin check for WebMCP actions.
+      const requestedFrameId =
+        typeof message.frameId === "number" ? message.frameId : 0;
+      if (requestedFrameId !== 0) {
+        reply(id, false, "WebMCP actions are strictly restricted to main frame (frameId=0).", {
+          errorCode: "CROSS_ORIGIN_IFRAME",
+        });
+        return;
+      }
+      if (typeof message.tabId === "number" && message.tabId !== tab.id) {
+        reply(id, false, "Requested WebMCP tabId does not match active tab.", {
+          errorCode: "ORIGIN_OR_NONCE_MISMATCH",
+        });
+        return;
+      }
+
+      const tabOrigin = extractExactOrigin(tabUrl);
+      const expectedOrigin =
+        typeof message.expectedOrigin === "string"
+          ? extractExactOrigin(message.expectedOrigin)
+          : requestedUrl
+            ? extractExactOrigin(requestedUrl)
+            : "";
+
+      if (!tabOrigin || (expectedOrigin && tabOrigin !== expectedOrigin)) {
+        reply(id, false, "Active tab origin does not match requested WebMCP exactOrigin.", {
+          errorCode: "ORIGIN_OR_NONCE_MISMATCH",
+        });
+        return;
+      }
+
+      if (action === "webmcp-discover") {
+        const res = await sendWebMcpMessage(tab.id, { type: "webmcp-discover" });
+        if (!res || !res.ok || !res.data) {
+          reply(id, false, (res && res.error) || "WebMCP discovery failed.", {
+            ...(res && res.errorCode ? { errorCode: res.errorCode } : {}),
+          });
+          return;
+        }
+        const postTab = await queryActiveTab();
+        if (postTab.id !== tab.id || extractExactOrigin(String(postTab.url || "")) !== tabOrigin) {
+          reply(id, false, "Tab navigated during WebMCP discovery.", {
+            errorCode: "ORIGIN_OR_NONCE_MISMATCH",
+          });
+          return;
+        }
+        reply(id, true, {
+          ...res.data,
+          tabId: tab.id,
+          frameId: 0,
+          exactOrigin: tabOrigin,
+          apiSurface:
+            typeof res.data.apiSurface === "string" ? res.data.apiSurface : "none",
+        });
+        return;
+      }
+
+      if (action === "webmcp-invoke") {
+        const nonce =
+          typeof message.documentSessionNonce === "string" ? message.documentSessionNonce : "";
+        const toolName = typeof message.toolName === "string" ? message.toolName : "";
+        if (!expectedOrigin || !nonce || !toolName) {
+          reply(
+            id,
+            false,
+            "webmcp-invoke requires expectedOrigin, documentSessionNonce, and toolName.",
+            { errorCode: "ORIGIN_OR_NONCE_MISMATCH" },
+          );
+          return;
+        }
+        const res = await sendWebMcpMessage(tab.id, {
+          type: "webmcp-invoke",
+          expectedOrigin,
+          documentSessionNonce: nonce,
+          toolName,
+          arguments:
+            message.arguments &&
+            typeof message.arguments === "object" &&
+            !Array.isArray(message.arguments)
+              ? message.arguments
+              : {},
+        });
+        if (!res || !res.ok) {
+          reply(id, false, (res && res.error) || "WebMCP tool invocation failed.", {
+            ...(res && res.errorCode ? { errorCode: res.errorCode } : {}),
+          });
+          return;
+        }
+        const postTab = await queryActiveTab();
+        if (postTab.id !== tab.id || extractExactOrigin(String(postTab.url || "")) !== expectedOrigin) {
+          reply(id, false, "Navigation race detected after WebMCP invocation.", {
+            errorCode: "ORIGIN_OR_NONCE_MISMATCH",
+          });
+          return;
+        }
+        reply(id, true, res.data);
+      }
     } catch (error) {
       reply(id, false, error instanceof Error ? error.message : String(error));
     }

@@ -6,6 +6,15 @@ import {
   type AntiCheatBoundaryGuard,
 } from "./antiCheatGuard.ts";
 import type { ExclusionPolicy } from "./exclusionPolicy.ts";
+import {
+  buildAntiCollapsePromptGuardrail,
+  describeScaffoldingForLevel,
+  evaluateAntiCollapseTurn,
+  type AdaptiveScaffoldingProfile,
+  type AntiCollapseTurnDecision,
+  type HintRung,
+  type MasteryLevel,
+} from "./lessonFading.ts";
 import { forgetListed } from "./operateRules.ts";
 import type { PlatformAdapter } from "./platform/adapter.ts";
 import {
@@ -71,6 +80,46 @@ export interface CoachHighlight {
   windowTitle?: string;
 }
 
+/** A lesson the coach is walking him through; `say` and `asking` are the run's note on the card. */
+export interface CoachPractice {
+  lessonId: string;
+  name: string;
+  say?: string;
+  /** `say` names a file found in his folder: her voice speaks it as outside text. */
+  sayNamesFile?: true;
+  asking?: "which-part" | "did-it-work";
+  /** While "Which part?" is asked: each step's number and title, one button each on the card. */
+  parts?: CoachPracticePart[];
+  /** Phase v6.4 Contingent Fading-Scaffolding mastery state (L0–L3). */
+  masteryLevel?: MasteryLevel;
+  scaffolding?: AdaptiveScaffoldingProfile;
+  showFullSolutionEnabled?: boolean;
+  hintRung?: HintRung;
+}
+
+/** One step of a lesson as "Which part?" lists it. */
+export interface CoachPracticePart {
+  number: number;
+  title: string;
+}
+
+/** The most parts a card lists: a lesson has at most 20 steps. */
+const MAX_PRACTICE_PARTS = 20;
+
+export type GuidedCoachChange =
+  | "start"
+  | "next"
+  | "prev"
+  | "repeat"
+  | "replace"
+  | "stop"
+  | "completed";
+
+export type GuidedCoachSessionListener = (
+  session: GuidedCoachSession,
+  change: GuidedCoachChange,
+) => void;
+
 export interface CoachOverlayPayload {
   sessionId: string;
   active: boolean;
@@ -86,6 +135,8 @@ export interface CoachOverlayPayload {
   ariaAnnouncement: string;
   reanchorRequired: boolean;
   bindingId?: string;
+  /** Present only while a practice runs. */
+  practice?: CoachPractice;
 }
 
 export interface AriaNarration {
@@ -130,6 +181,7 @@ export interface GuidedCoachSession {
   totalSteps: number;
   currentStep: GuidedCoachStep | null;
   steps: readonly GuidedCoachStep[];
+  practice?: CoachPractice | null;
 }
 
 export interface GuidedCoachStepInput {
@@ -145,6 +197,10 @@ export interface GuidedCoachStepInput {
   selector?: string;
   windowTitle?: string;
   windowId?: string;
+  /** Practice only: `false` shows the card alone (no window lookup, no controls read, no ring). */
+  highlight?: boolean;
+  /** Practice only: the control's name, matched against control names. Never a selector. */
+  control?: string;
   /** Optional custom predicate verifying that the step's target is currently valid. */
   verifyTarget?: (win: CoachWindowTarget | null) => boolean;
 }
@@ -424,6 +480,43 @@ function scoreAccessibilityElement(
   return score;
 }
 
+/**
+ * Practice only: an element may carry the ring only when a NAME says so. A role match or
+ * the bounds bonus in `scoreAccessibilityElement` never qualifies it.
+ */
+function practiceNameMatches(
+  el: CoachAccessibilityElement,
+  control: string | undefined,
+  titleTokens: readonly string[],
+): boolean {
+  const name = (el.name ?? "").toLowerCase();
+  if (control) {
+    const want = control.trim().toLowerCase();
+    if (!want) return false;
+    const sel = (el.selector ?? "").toLowerCase();
+    return name.includes(want) || (sel !== "" && sel.includes(want));
+  }
+  return name !== "" && titleTokens.some((tok) => name.includes(tok));
+}
+
+function sanitizeStepInput(s: GuidedCoachStepInput): GuidedCoachStepInput {
+  const label = sanitizeCoachText(s.label ?? s.title ?? "Step", 160) || "Step";
+  const rect = validateCoachBounds(s.targetRect ?? s.bounds);
+  const control = s.control ? sanitizeCoachText(s.control, 80) : "";
+  return {
+    label,
+    title: label,
+    instruction: sanitizeCoachText(s.instruction, 280) || "Follow step.",
+    ...(s.selector ? { selector: sanitizeCoachText(s.selector, 120) } : {}),
+    ...(control ? { control } : {}),
+    ...(s.highlight === false ? { highlight: false } : {}),
+    ...(rect ? { targetRect: rect, bounds: rect } : {}),
+    ...(s.windowTitle ? { windowTitle: sanitizeCoachText(s.windowTitle, 160) } : {}),
+    ...(s.windowId ? { windowId: sanitizeCoachText(s.windowId, 120) } : {}),
+    ...(s.verifyTarget ? { verifyTarget: s.verifyTarget } : {}),
+  };
+}
+
 function windowGeometryChanged(
   prev: CoachWindowTarget | null,
   next: CoachWindowTarget | null,
@@ -462,6 +555,14 @@ interface InternalSession {
   getTargetLabel?: (task: string, stepIndex: number) => Promise<string>;
   unifiedTarget?: GuidedCoachUnifiedTargetContext;
   bindingId?: string;
+  practice?: CoachPractice;
+  /** Phase v6.4 Contingent Fading-Scaffolding & Anti-Collapse state for Practice Mode. */
+  masteryLevel?: MasteryLevel;
+  showFullSolutionEnabled: boolean;
+  hintRungIndex: number;
+  repeatedErrors: number;
+  /** Per step index: the newest resolution (or template swap) started, so an older one cannot write. */
+  resolveGen: Map<number, number>;
 }
 
 /**
@@ -482,6 +583,7 @@ export class GuidedCoach {
   private readonly sessions = new Map<string, InternalSession>();
   private activeSessionId: string | null = null;
   private guardUnsubscribe: (() => void) | null = null;
+  private readonly listeners = new Set<GuidedCoachSessionListener>();
 
   constructor(options: GuidedCoachOptions = {}) {
     this.options = options;
@@ -499,6 +601,194 @@ export class GuidedCoach {
         }
       });
     }
+  }
+
+  /**
+   * Reports every change to any session (start, next, prev, repeat, replace, stop, completed)
+   * to `fn`, whoever caused it. Returns the function that removes the listener.
+   */
+  addSessionListener(fn: GuidedCoachSessionListener): () => void {
+    this.listeners.add(fn);
+    return () => {
+      this.listeners.delete(fn);
+    };
+  }
+
+  private notify(view: GuidedCoachSession, change: GuidedCoachChange): void {
+    for (const fn of [...this.listeners]) {
+      try {
+        fn(view, change);
+      } catch {
+        // One listener's failure must not break the coach or the listeners after it.
+      }
+    }
+  }
+
+  /** True while the active session is a practice. */
+  isPracticeActive(): boolean {
+    const session = this.findSession();
+    return session !== null && session.active && session.practice !== undefined;
+  }
+
+  /**
+   * Sets (or, with null, clears) the run's note on a practice card, then re-emits. `parts` go
+   * with "Which part?" only: any other question, or none, takes them off.
+   */
+  setPracticeNote(
+    sessionId: string,
+    note: {
+      say?: string;
+      /** With `say`: the line names a file found in his folder. */
+      sayNamesFile?: boolean;
+      asking?: "which-part" | "did-it-work";
+      parts?: readonly CoachPracticePart[];
+    } | null,
+  ): void {
+    const session = this.findSession(sessionId);
+    if (!session || !session.active || !session.practice) return;
+    const { lessonId, name, say: oldSay, asking: oldAsking, parts: oldParts } = session.practice;
+    const say = note ? (note.say === undefined ? oldSay : sanitizeCoachText(note.say, 400)) : "";
+    const namesFile = note
+      ? note.say === undefined
+        ? session.practice.sayNamesFile === true
+        : note.sayNamesFile === true
+      : false;
+    const asking = note ? (note.asking ?? oldAsking) : undefined;
+    const parts =
+      asking !== "which-part"
+        ? undefined
+        : note?.parts
+          ? note.parts.slice(0, MAX_PRACTICE_PARTS).map((part) => ({
+              number: Math.trunc(part.number),
+              title: sanitizeCoachText(part.title, 80),
+            }))
+          : oldParts;
+    session.practice = {
+      ...session.practice,
+      lessonId,
+      name,
+      ...(say ? { say } : {}),
+      ...(say && namesFile ? { sayNamesFile: true as const } : {}),
+      ...(asking ? { asking } : {}),
+      ...(parts && parts.length > 0 ? { parts } : {}),
+    };
+    if (!say) {
+      delete session.practice.say;
+      delete session.practice.sayNamesFile;
+    }
+    if (!asking) delete session.practice.asking;
+    if (!parts || parts.length === 0) delete session.practice.parts;
+    this.emitUpdate(session);
+  }
+
+  /**
+   * Configures the active Practice Mode session's L0–L3 Mastery State and explicit
+   * "Show full solution" opt-in toggle, re-emitting the adaptive scaffolding profile.
+   */
+  setPracticeMasteryState(
+    sessionId: string,
+    state: {
+      masteryLevel: MasteryLevel;
+      showFullSolutionEnabled?: boolean;
+      repeatedErrors?: number;
+      userAskedShowMeHow?: boolean;
+      showHighlightClicked?: boolean;
+    },
+  ): AdaptiveScaffoldingProfile | null {
+    const session = this.findSession(sessionId);
+    if (!session || !session.active || !session.practice) return null;
+    session.masteryLevel = state.masteryLevel;
+    if (state.showFullSolutionEnabled !== undefined) {
+      session.showFullSolutionEnabled = state.showFullSolutionEnabled === true;
+    }
+    if (state.repeatedErrors !== undefined) {
+      session.repeatedErrors = Math.max(0, Math.trunc(state.repeatedErrors));
+    }
+    const profile = describeScaffoldingForLevel(state.masteryLevel, {
+      repeatedErrors: session.repeatedErrors,
+      userAskedShowMeHow: state.userAskedShowMeHow,
+      showHighlightClicked: state.showHighlightClicked,
+    });
+    session.practice = {
+      ...session.practice,
+      masteryLevel: state.masteryLevel,
+      scaffolding: profile,
+      showFullSolutionEnabled: session.showFullSolutionEnabled,
+    };
+    this.emitUpdate(session);
+    return profile;
+  }
+
+  /** Explicitly toggles "Show full solution" opt-in for an active Practice Mode session. */
+  setShowFullSolutionOptIn(sessionId: string, enabled: boolean): boolean {
+    const session = this.findSession(sessionId);
+    if (!session || !session.active || !session.practice) return false;
+    session.showFullSolutionEnabled = enabled === true;
+    session.practice = {
+      ...session.practice,
+      showFullSolutionEnabled: session.showFullSolutionEnabled,
+    };
+    this.emitUpdate(session);
+    return true;
+  }
+
+  /** Builds the deterministic Anti-Collapse prompt guardrail for an active Practice Mode session. */
+  getPracticePromptGuardrail(sessionId?: string): string | null {
+    const session = this.findSession(sessionId);
+    if (!session || !session.active || !session.practice) return null;
+    return buildAntiCollapsePromptGuardrail({
+      skillName: session.practice.name,
+      masteryLevel: session.masteryLevel ?? "L0",
+      currentHintRung: session.hintRungIndex,
+      showFullSolutionEnabled: session.showFullSolutionEnabled,
+    });
+  }
+
+  /**
+   * Evaluates a user turn during active Practice Mode under the deterministic Anti-Collapse policy:
+   * frustrated pushback escalates rung-by-rung (`diagnostic_question -> targeted_clue -> visual_highlight`)
+   * and NEVER dumps the full solution unless `showFullSolutionEnabled === true`.
+   */
+  handlePracticeUserTurn(
+    sessionId: string,
+    userUtterance: string,
+    options: {
+      stepDiagnosticQuestion?: string;
+      stepTargetedClue?: string;
+      stepHighlightLabel?: string;
+      stepFullSolution?: string;
+    } = {},
+  ): AntiCollapseTurnDecision | null {
+    const session = this.findSession(sessionId);
+    if (!session || !session.active || !session.practice) return null;
+    const currentStep = session.steps[session.stepIndex];
+    const template = session.templates[session.stepIndex];
+    const stepTitle = currentStep?.title ?? template?.title ?? template?.label ?? session.task;
+    const stepFullSolution =
+      options.stepFullSolution ?? template?.instruction ?? currentStep?.instruction ?? stepTitle;
+
+    const decision = evaluateAntiCollapseTurn({
+      practiceModeActive: true,
+      userUtterance,
+      masteryLevel: session.masteryLevel ?? "L1",
+      currentHintRung: session.hintRungIndex,
+      showFullSolutionEnabled: session.showFullSolutionEnabled,
+      stepTitle,
+      stepDiagnosticQuestion: options.stepDiagnosticQuestion,
+      stepTargetedClue: options.stepTargetedClue,
+      stepHighlightLabel: options.stepHighlightLabel ?? currentStep?.label,
+      stepFullSolution,
+    });
+
+    session.hintRungIndex = decision.nextHintRung;
+    session.practice = {
+      ...session.practice,
+      say: sanitizeCoachText(decision.responseText, 400),
+      hintRung: decision.rung,
+      showFullSolutionEnabled: session.showFullSolutionEnabled,
+    };
+    this.emitUpdate(session);
+    return decision;
   }
 
   /** Returns the `UnifiedTargetBindingRegistry` synced with highlighted Guided Coach steps. */
@@ -597,6 +887,7 @@ export class GuidedCoach {
     task: string,
     resolveWindowFn: ((task: string) => Promise<CoachWindowTarget | null>) | undefined,
     hint: { windowTitle?: string; windowId?: string } = {},
+    practice = false,
   ): Promise<{
     win: CoachWindowTarget | null;
     windowMissing: boolean;
@@ -616,6 +907,9 @@ export class GuidedCoach {
         return { win: null, windowMissing: true, spatialContext: null };
       }
     }
+
+    // A practice anchors only to the window its own resolver names: no pointer probe, no layout guess.
+    if (practice) return { win: null, windowMissing: false, spatialContext: null };
 
     if (this.options.spatialBinder) {
       try {
@@ -720,6 +1014,8 @@ export class GuidedCoach {
     spatialContext: SpatialContext | null;
     query: string;
     selectorHint?: string;
+    /** Practice only: a name match is required and the cursor fallback is skipped. */
+    practice?: { control?: string; titleTokens: readonly string[] };
   }): Promise<{
     rect: CoachBounds | null;
     label?: string;
@@ -728,7 +1024,7 @@ export class GuidedCoach {
     tier: PriorityTier | null;
     blockedPassword?: boolean;
   }> {
-    const { win, spatialContext, query, selectorHint } = input;
+    const { win, spatialContext, query, selectorHint, practice } = input;
     const queryTokens = tokenizeQuery(query);
 
     interface A11yHit {
@@ -759,6 +1055,7 @@ export class GuidedCoach {
           const elements = await this.options.resolveAccessibilityControls({ window: win, query });
           if (elements && elements.length > 0) {
             const ranked = [...elements]
+              .filter((el) => !practice || practiceNameMatches(el, practice.control, practice.titleTokens))
               .map((el) => ({ el, score: scoreAccessibilityElement(el, queryTokens, selectorHint) }))
               .sort((a, b) => b.score - a.score);
             const top = ranked[0]?.el;
@@ -807,6 +1104,7 @@ export class GuidedCoach {
             }));
           if (mapped.length > 0) {
             const ranked = mapped
+              .filter((el) => !practice || practiceNameMatches(el, practice.control, practice.titleTokens))
               .map((el) => ({ el, score: scoreAccessibilityElement(el, queryTokens, selectorHint) }))
               .sort((a, b) => b.score - a.score);
             const top = ranked[0]?.el;
@@ -833,7 +1131,7 @@ export class GuidedCoach {
         }
 
         // 3. SpatialContextBinder probed a11y element (when available & non-password)
-        const spatialEl: SpatialElementInfo | null = spatialContext?.element ?? null;
+        const spatialEl: SpatialElementInfo | null = practice ? null : (spatialContext?.element ?? null);
         if (spatialEl) {
           if (isPasswordOrSecureCoachElement(spatialEl)) {
             return {
@@ -892,11 +1190,21 @@ export class GuidedCoach {
       );
     }
 
-    const resolveWindowFn = session.resolveWindow ?? this.options.resolveWindow;
-    const windowResolution = await this.resolveTargetWindow(session.task, resolveWindowFn, {
-      windowTitle: template.windowTitle,
-      windowId: template.windowId,
-    });
+    const gen = this.bumpResolveGen(session, clampedIdx);
+    const practice = session.practice !== undefined;
+    // Practice: `highlight: false` is a card with no window lookup, no controls read and no ring.
+    const cardOnly = practice && template.highlight === false;
+    const resolveWindowFn = practice
+      ? session.resolveWindow
+      : (session.resolveWindow ?? this.options.resolveWindow);
+    const windowResolution = cardOnly
+      ? { win: null, windowMissing: false, spatialContext: null }
+      : await this.resolveTargetWindow(
+          session.task,
+          resolveWindowFn,
+          { windowTitle: template.windowTitle, windowId: template.windowId },
+          practice,
+        );
 
     if (windowResolution.blocked) {
       await this.stop(session.sessionId);
@@ -907,7 +1215,8 @@ export class GuidedCoach {
     }
 
     const win = windowResolution.win;
-    const windowMissing = windowResolution.windowMissing;
+    // A practice with no window just shows the card; it never pauses for a re-anchor.
+    const windowMissing = !practice && windowResolution.windowMissing;
 
     // Refuse and immediately tear down on excluded/private/banking windows.
     const privacyBlock = this.findPrivacyBlockReason({
@@ -976,12 +1285,23 @@ export class GuidedCoach {
       blockedPassword?: boolean;
     } = { rect: null, source: "none", tier: null };
 
-    if (!windowMissing && !rawExplicitRect) {
+    if (!windowMissing && !rawExplicitRect && !cardOnly) {
+      const control = template.control?.trim();
       a11yGrounded = await this.groundTargetViaAccessibility({
         win,
         spatialContext: windowResolution.spatialContext,
-        query: `${baseTitle} ${template.instruction} ${session.task}`,
+        query: practice
+          ? (control || baseTitle)
+          : `${baseTitle} ${template.instruction} ${session.task}`,
         selectorHint: template.selector,
+        ...(practice
+          ? {
+              practice: {
+                ...(control ? { control } : {}),
+                titleTokens: tokenizeQuery(baseTitle),
+              },
+            }
+          : {}),
       });
       if (a11yGrounded.blockedPassword) {
         await this.stop(session.sessionId);
@@ -991,6 +1311,11 @@ export class GuidedCoach {
         );
       }
     }
+
+    // A newer resolution or template swap for this index began while this one awaited: its
+    // card is the one to keep, so this stale one writes nothing and hands back the current step.
+    const current = session.steps[clampedIdx];
+    if (session.resolveGen.get(clampedIdx) !== gen && current) return current;
 
     if (a11yGrounded.label && !labelFn && !template.label) {
       rawLabel = a11yGrounded.label;
@@ -1012,7 +1337,7 @@ export class GuidedCoach {
     let groundingSource: CoachGroundingSource = "none";
     let groundingTier: PriorityTier | null = null;
 
-    if (!windowMissing) {
+    if (!windowMissing && !cardOnly) {
       if (a11yGrounded.rect) {
         resolvedRect = a11yGrounded.rect;
         rectVerified = true;
@@ -1024,7 +1349,7 @@ export class GuidedCoach {
         rectVerified = res.verified;
         groundingSource = res.verified ? "explicit-rect" : "none";
         groundingTier = res.verified ? "os_api" : null;
-      } else if (win) {
+      } else if (win && !practice) {
         const res = resolveVerifiedTargetRect(win, null);
         resolvedRect = res.rect;
         rectVerified = res.verified;
@@ -1041,7 +1366,7 @@ export class GuidedCoach {
     const reanchorRequired =
       windowMissing ||
       !customVerifyOk ||
-      (!isInitial && resolveWindowFn !== undefined && !win);
+      (!practice && !isInitial && resolveWindowFn !== undefined && !win);
 
     const status: GuidedCoachStep["status"] = reanchorRequired
       ? "reanchor"
@@ -1051,7 +1376,7 @@ export class GuidedCoach {
 
     const targetRect = reanchorRequired || !targetVerified ? null : resolvedRect;
 
-    const highlight: CoachHighlight | null = reanchorRequired
+    const highlight: CoachHighlight | null = reanchorRequired || (practice && !targetRect)
       ? null
       : {
           bounds: targetRect,
@@ -1154,6 +1479,12 @@ export class GuidedCoach {
     return step;
   }
 
+  private bumpResolveGen(session: InternalSession, index: number): number {
+    const gen = (session.resolveGen.get(index) ?? 0) + 1;
+    session.resolveGen.set(index, gen);
+    return gen;
+  }
+
   private toPublicSession(session: InternalSession): GuidedCoachSession {
     const currentStep = session.steps[session.stepIndex] ?? null;
     return {
@@ -1165,6 +1496,7 @@ export class GuidedCoach {
       totalSteps: session.templates.length,
       currentStep,
       steps: [...session.steps],
+      ...(session.practice ? { practice: { ...session.practice } } : {}),
     };
   }
 
@@ -1173,7 +1505,10 @@ export class GuidedCoach {
     this.options.onStepChange?.(view);
     if (this.options.onHighlight) {
       if (!view.active || !view.currentStep) {
-        this.options.onHighlight(null);
+        // A session closed by a newer one (a resolve still finishing) leaves the live card up.
+        const live = this.activeSessionId ? this.sessions.get(this.activeSessionId) : undefined;
+        const anotherLive = live?.active === true && live.sessionId !== view.sessionId;
+        if (view.active || !anotherLive) this.options.onHighlight(null);
       } else {
         this.options.onHighlight({
           sessionId: view.sessionId,
@@ -1190,6 +1525,7 @@ export class GuidedCoach {
           ariaAnnouncement: view.currentStep.ariaAnnouncement,
           reanchorRequired: view.currentStep.reanchorRequired,
           ...(view.currentStep.bindingId ? { bindingId: view.currentStep.bindingId } : {}),
+          ...(view.practice ? { practice: view.practice } : {}),
         });
       }
     }
@@ -1222,14 +1558,34 @@ export class GuidedCoach {
       resolveWindow?: (task: string) => Promise<CoachWindowTarget | null>;
       getTargetLabel?: (task: string, stepIndex: number) => Promise<string>;
       unifiedTarget?: GuidedCoachUnifiedTargetContext;
+      /** Walks a lesson he wrote: anchors only to `resolveWindow`, rings only a name match. */
+      practice?: {
+        lessonId: string;
+        name: string;
+        masteryLevel?: MasteryLevel;
+        showFullSolutionEnabled?: boolean;
+      };
     } = {},
   ): Promise<GuidedCoachSession> {
     const cleanTask = sanitizeCoachText(task, 200) || "Guided walkthrough";
     const stepWindowTitles = (options.steps ?? []).map((s) => s.windowTitle);
     this.assertCoachingAllowed(cleanTask, stepWindowTitles);
 
-    const resolveWindowFn = options.resolveWindow ?? this.options.resolveWindow;
-    const initialResolution = await this.resolveTargetWindow(cleanTask, resolveWindowFn);
+    const practice = options.practice !== undefined;
+    // A practice where no step can highlight (a quiet run, a run of hints) looks up no window at
+    // start; a step he later asks to see in full still anchors through `session.resolveWindow`.
+    const anyRing = (options.steps ?? []).some((s) => s.highlight !== false);
+    const resolveWindowFn = practice
+      ? anyRing
+        ? options.resolveWindow
+        : undefined
+      : (options.resolveWindow ?? this.options.resolveWindow);
+    const initialResolution = await this.resolveTargetWindow(
+      cleanTask,
+      resolveWindowFn,
+      {},
+      practice,
+    );
     if (initialResolution.blocked) {
       throw new GuidedCoachBlockedError(
         initialResolution.blocked.reason,
@@ -1253,20 +1609,7 @@ export class GuidedCoach {
 
     const templates: GuidedCoachStepInput[] =
       rawSteps && rawSteps.length > 0
-        ? rawSteps.map((s) => {
-            const label = sanitizeCoachText(s.label ?? s.title ?? "Step", 160) || "Step";
-            const rect = validateCoachBounds(s.targetRect ?? s.bounds);
-            return {
-              label,
-              title: label,
-              instruction: sanitizeCoachText(s.instruction, 280) || "Follow step.",
-              ...(s.selector ? { selector: sanitizeCoachText(s.selector, 120) } : {}),
-              ...(rect ? { targetRect: rect, bounds: rect } : {}),
-              ...(s.windowTitle ? { windowTitle: sanitizeCoachText(s.windowTitle, 160) } : {}),
-              ...(s.windowId ? { windowId: sanitizeCoachText(s.windowId, 120) } : {}),
-              ...(s.verifyTarget ? { verifyTarget: s.verifyTarget } : {}),
-            };
-          })
+        ? rawSteps.map(sanitizeStepInput)
         : buildStructuredFallbackPlan(cleanTask, initialWindow);
 
     const sessionId = randomUUID();
@@ -1278,12 +1621,38 @@ export class GuidedCoach {
       stepIndex: 0,
       templates,
       steps: [],
+      resolveGen: new Map(),
       lastAnchorWindow: initialWindow ? { ...initialWindow } : null,
       resolveWindow: options.resolveWindow,
       getTargetLabel: options.getTargetLabel,
+      showFullSolutionEnabled: options.practice?.showFullSolutionEnabled === true,
+      hintRungIndex: 0,
+      repeatedErrors: 0,
+      ...(options.practice?.masteryLevel ? { masteryLevel: options.practice.masteryLevel } : {}),
       ...(options.unifiedTarget ? { unifiedTarget: { ...options.unifiedTarget } } : {}),
       ...(options.unifiedTarget?.bindingId ? { bindingId: options.unifiedTarget.bindingId } : {}),
+      ...(options.practice
+        ? {
+            practice: {
+              lessonId: sanitizeCoachText(options.practice.lessonId, 80),
+              name: sanitizeCoachText(options.practice.name, 120),
+              ...(options.practice.masteryLevel
+                ? {
+                    masteryLevel: options.practice.masteryLevel,
+                    scaffolding: describeScaffoldingForLevel(options.practice.masteryLevel),
+                    showFullSolutionEnabled: options.practice.showFullSolutionEnabled === true,
+                  }
+                : {}),
+            },
+          }
+        : {}),
     };
+    // A new session replaces an active one: say so, so a listener is not left with a live ghost.
+    const prior = this.activeSessionId ? this.sessions.get(this.activeSessionId) : undefined;
+    if (prior?.active) {
+      prior.active = false;
+      this.notify(this.toPublicSession(prior), "stop");
+    }
     this.sessions.set(sessionId, session);
     this.activeSessionId = sessionId;
 
@@ -1291,7 +1660,32 @@ export class GuidedCoach {
       await this.resolveStep(session, i, i === 0);
     }
     session.stepIndex = 0;
-    return this.emitUpdate(session);
+    const view = this.emitUpdate(session);
+    this.notify(view, "start");
+    return view;
+  }
+
+  /**
+   * Swaps one step's input. On the current step it re-resolves, re-emits and fires "replace"
+   * and returns the new step; on any other index it only stores the swap (fires nothing,
+   * returns null; the step is resolved when reached). Never stops the session. Returns null
+   * for an unknown or inactive session or an index out of range.
+   */
+  async replaceStep(
+    sessionId: string,
+    index: number,
+    input: GuidedCoachStepInput,
+  ): Promise<GuidedCoachStep | null> {
+    const session = this.sessions.get(sessionId);
+    if (!session || !session.active) return null;
+    if (!Number.isInteger(index) || index < 0 || index >= session.templates.length) return null;
+    session.templates[index] = sanitizeStepInput(input);
+    this.bumpResolveGen(session, index);
+    if (index !== session.stepIndex) return null;
+    const step = await this.resolveStep(session, index, false);
+    const view = this.emitUpdate(session);
+    this.notify(view, "replace");
+    return step;
   }
 
   private findSession(sessionId?: string): InternalSession | null {
@@ -1308,12 +1702,14 @@ export class GuidedCoach {
       return null;
     }
     const nextIdx = Math.min(session.templates.length - 1, session.stepIndex + 1);
-    if (session.stepIndex >= session.templates.length - 1) {
+    const onLast = session.stepIndex >= session.templates.length - 1;
+    if (onLast) {
       session.completed = true;
     }
     session.stepIndex = nextIdx;
+    session.hintRungIndex = 0;
     const step = await this.resolveStep(session, nextIdx, false);
-    this.emitUpdate(session);
+    this.notify(this.emitUpdate(session), onLast ? "completed" : "next");
     return step;
   }
 
@@ -1327,8 +1723,9 @@ export class GuidedCoach {
     const prevIdx = Math.max(0, session.stepIndex - 1);
     session.completed = false;
     session.stepIndex = prevIdx;
+    session.hintRungIndex = 0;
     const step = await this.resolveStep(session, prevIdx, false);
-    this.emitUpdate(session);
+    this.notify(this.emitUpdate(session), "prev");
     return step;
   }
 
@@ -1340,7 +1737,7 @@ export class GuidedCoach {
       return null;
     }
     const step = await this.resolveStep(session, session.stepIndex, false);
-    this.emitUpdate(session);
+    this.notify(this.emitUpdate(session), "repeat");
     return step;
   }
 
@@ -1360,7 +1757,9 @@ export class GuidedCoach {
       if (this.activeSessionId === session.sessionId) {
         this.activeSessionId = null;
       }
-      return this.emitUpdate(session);
+      const view = this.emitUpdate(session);
+      this.notify(view, "stop");
+      return view;
     }
     return this.toPublicSession(session);
   }

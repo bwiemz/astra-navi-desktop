@@ -14,6 +14,8 @@ export interface WorkflowsPanelHandlers {
   /** Stops the run started here: the step running is stopped and no later step runs. */
   onCancel?(id: string): Promise<void>;
   onRatify?(id: string): Promise<void>;
+  /** Deletes the saved task; the button asks for a second click first. */
+  onRemove?(id: string): Promise<void>;
   onDiff?(id: string, fromVersion: number, toVersion: number): Promise<string | null>;
   onExport(id: string): Promise<void>;
 }
@@ -105,6 +107,33 @@ export function renderWorkflowsPanel(
         });
       });
       actions.appendChild(ratifyBtn);
+    }
+
+    if (handlers.onRemove) {
+      const onRemove = handlers.onRemove;
+      const removeBtn = el("button", "btn-danger", "Remove");
+      removeBtn.type = "button";
+      // Remove deletes an approved task, so the first click only arms it; it disarms after
+      // a few seconds so a stray click later does not finish the job.
+      let armTimer: ReturnType<typeof setTimeout> | null = null;
+      const disarm = (): void => {
+        if (armTimer !== null) clearTimeout(armTimer);
+        armTimer = null;
+        removeBtn.textContent = "Remove";
+      };
+      removeBtn.addEventListener("click", () => {
+        if (armTimer === null) {
+          removeBtn.textContent = "Remove? Click again";
+          armTimer = setTimeout(disarm, 4000);
+          return;
+        }
+        disarm();
+        removeBtn.disabled = true;
+        void onRemove(wf.id).finally(() => {
+          removeBtn.disabled = false;
+        });
+      });
+      actions.appendChild(removeBtn);
     }
 
     const diffPre = el("pre", "code-box");

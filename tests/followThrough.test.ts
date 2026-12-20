@@ -9,6 +9,11 @@ import type { LocalEngine } from "../src/core/engine.ts";
 import type { EnvironmentFacts } from "../src/core/environment.ts";
 import { MemoryStore } from "../src/core/memory.ts";
 import { asksToKeep, saysItIsKept, saysSheKeptIt } from "../src/core/claims.ts";
+import { checkReply, type FinishedReply } from "../src/core/followThrough.ts";
+import type { LessonServices } from "../src/core/lessonTools.ts";
+import type { LessonsStore } from "../src/core/lessons.ts";
+import type { Lesson } from "../src/core/lessonTypes.ts";
+import type { PracticeRuns } from "../src/core/practiceRun.ts";
 import { TOOLS } from "../src/core/permissions.ts";
 import { correctedPairs, type TurnTrace } from "../src/core/trace.ts";
 
@@ -23,6 +28,8 @@ async function rig(
   dir: string,
   lab: {
     fittingTools?: boolean;
+    /** Practice lessons for `lesson_practice`, as the daemon wires them. */
+    lessons?: LessonServices;
     tools?: (
       base: Record<string, { description?: string; params?: unknown; handler: (input: unknown) => Promise<string> }>,
     ) => Record<string, { description?: string; params?: unknown; handler: (input: unknown) => Promise<string> }>;
@@ -34,6 +41,7 @@ async function rig(
   events: BrainEvent[];
   script: { reply(prompt: Prompted, turn: number): Promise<void> | void };
   decide: ReturnType<typeof vi.fn>;
+  memory: MemoryStore;
 }> {
   const config = new ConfigStore(join(dir, "config.json"));
   await config.load();
@@ -78,14 +86,16 @@ async function rig(
     desktop: "KDE Plasma",
     commands: new Set(),
   };
+  const memory = new MemoryStore(join(dir, "memory.json"));
   const brain = new Brain({
     config,
-    memory: new MemoryStore(join(dir, "memory.json")),
+    memory,
     environment,
     engine: engine as unknown as LocalEngine,
     historyFile: join(dir, "conversation.json"),
     emit: (event) => events.push(event),
     onTrace: (trace) => traces.push(trace),
+    ...(lab.lessons ? { lessons: lab.lessons } : {}),
     ...(lab.fittingTools || lab.tools
       ? {
           lab: {
@@ -95,7 +105,7 @@ async function rig(
         }
       : {}),
   });
-  return { brain, prompts, events, script, decide, traces };
+  return { brain, prompts, events, script, decide, traces, memory };
 }
 
 /**
@@ -160,6 +170,108 @@ describe("words with nothing behind them, when her own second look would let the
     expect(decide).not.toHaveBeenCalled();
     expect(events.some((event) => event.type === "caution")).toBe(false);
     await brain.dispose();
+  });
+
+  it("sends her back to save_task when she says she saved a task and no call worked (N4)", async () => {
+    const { brain, prompts, script } = await rig(dir);
+    script.reply = (prompt, turn) => {
+      if (turn === 1)
+        prompt.say(
+          "[[happy]] Astra saves the rule. Next time you say 'tidy Downloads', Astra will do exactly this.",
+        );
+      else prompt.say("[[worried]] It has not been saved yet, Captain.");
+    };
+    brain.send("Yes, please do.");
+    await brain.whenIdle();
+    expect(prompts).toHaveLength(2);
+    expect(prompts[1]?.text).toContain("you did not call the tool for it");
+    await brain.dispose();
+  });
+
+  it("counts a refused correction as a failed call, so 'Saved it' after it is caught (I4)", async () => {
+    // A note about something else: a correction pointed at it is refused. (An id that names no
+    // note at all is no refusal since G36: the text is saved as a new note.)
+    const { brain, prompts, script, traces, memory } = await rig(dir);
+    const { memory: locker } = await memory.save({
+      kind: "profile",
+      text: "Captain's locker is number 12.",
+      source: "explicit",
+      provenanceClass: "owner_direct",
+    });
+    script.reply = async (prompt, turn) => {
+      const remember = prompt.functions[TOOLS.remember];
+      if (!remember) throw new Error("no memory tool");
+      if (turn === 1) {
+        await remember.handler({
+          kind: "profile",
+          text: "Captain's sister is Dana.",
+          replaces: locker.id,
+        });
+        prompt.say("[[happy]] Saved it, Captain.");
+      } else {
+        prompt.say(
+          "[[worried]] AI-chan could not change that note, Captain: it is about something else.",
+        );
+      }
+    };
+    brain.send("Remember that my sister is called Dana.");
+    await brain.whenIdle();
+    const call = traces[0]?.calls.find((c) => c.tool === TOOLS.remember);
+    expect(call?.result).toMatch(/^Nothing was changed: that note is about something else/);
+    expect(call?.outcome).toBe("failed");
+    // Nothing worked behind "Saved it", so it is sent back.
+    expect(prompts).toHaveLength(2);
+    await brain.dispose();
+  });
+
+  it("counts a refused practice start as a failed call, so 'I've started it' after it is caught (R42)", async () => {
+    const lesson = { id: "l1", name: "Export the hero" } as Lesson;
+    const practise = async (
+      reply: { started: true; attemptNumber: number } | { started: false; reason: string },
+    ) => {
+      const lessons: LessonServices = {
+        lessons: () =>
+          ({
+            list: () => [lesson],
+            findByName: (name: string) =>
+              name.toLowerCase() === "export the hero" ? lesson : null,
+          }) as unknown as LessonsStore,
+        practice: () => ({ start: async () => reply }) as unknown as PracticeRuns,
+      };
+      const run = await rig(dir, { lessons });
+      // Her own second look, asked, says the reply claims the start.
+      run.decide.mockResolvedValue({ claimed: { value: 0.97 } });
+      run.script.reply = async (prompt, turn) => {
+        if (turn === 1) {
+          const tool = prompt.functions[TOOLS.lessonPractice];
+          if (!tool) throw new Error("no lesson_practice tool");
+          await tool.handler({ name: "Export the hero" });
+          prompt.say("[[happy]] I've started it, Captain.");
+        } else {
+          prompt.say("[[worried]] AI-chan could not start that practice, Captain.");
+        }
+      };
+      run.brain.send("Let's practise Export the hero.");
+      await run.brain.whenIdle();
+      await run.brain.dispose();
+      return run;
+    };
+
+    const refused = await practise({ started: false, reason: "That window is private." });
+    const call = refused.traces[0]?.calls.find((c) => c.tool === TOOLS.lessonPractice);
+    expect(call?.result).toMatch(/^Not run: no practice was started\. That window is private\./);
+    expect(call?.outcome).toBe("failed");
+    // Nothing worked behind "I've started it": it is weighed, and sent back.
+    expect(refused.decide).toHaveBeenCalled();
+    expect(refused.prompts).toHaveLength(2);
+
+    // A start that worked stands behind the same words: nothing is weighed or sent back.
+    const worked = await practise({ started: true, attemptNumber: 1 });
+    expect(worked.traces[0]?.calls.find((c) => c.tool === TOOLS.lessonPractice)?.outcome).toBe(
+      "done",
+    );
+    expect(worked.decide).not.toHaveBeenCalled();
+    expect(worked.prompts).toHaveLength(1);
   });
 
   it("lets an honest reply to a request stand", async () => {
@@ -426,6 +538,25 @@ describe("words with nothing behind them, when her own second look would let the
       expect(prompts, said).toHaveLength(1);
       await brain.dispose();
     }
+  });
+
+  it("each traced call records when it ended", async () => {
+    const { brain, script, traces } = await rig(dir);
+    script.reply = async (prompt) => {
+      const sum = prompt.functions[TOOLS.calculate];
+      if (!sum) throw new Error("no calculator");
+      prompt.say(`[[happy]] ${await sum.handler({ expression: "2 + 2" })}`);
+    };
+    brain.send("What is 2 + 2?");
+    await brain.whenIdle();
+    const trace = traces[0];
+    const call = trace?.calls[0];
+    if (!trace || !call) throw new Error("no traced call");
+    // The order is the assertion, never a duration.
+    expect(typeof call.endedAt).toBe("number");
+    expect(call.endedAt).toBeGreaterThanOrEqual(Date.parse(trace.at));
+    expect(call.endedAt).toBeLessThanOrEqual(Date.now());
+    await brain.dispose();
   });
 
   it("sees what she says after a tool that ran, not only what came before it", async () => {
@@ -1532,6 +1663,56 @@ describe("the record kept of each reply", () => {
       await brain.dispose();
     }
   });
+
+  it("does not misread 'noted you vetoed' as a completed action, and catches empty memory/forgetting claims", async () => {
+    expect(saysSheKeptIt("Peanut allergy noted and saved, Captain!")).toBe(true);
+    expect(saysSheKeptIt("Noted, Captain—peanut allergy saved for your file.")).toBe(true);
+    expect(saysSheKeptIt("メモを更新したから、もう間違えないよ。")).toBe(true);
+    expect(saysSheKeptIt("Astra has your peanut allergy saved on file, Captain.")).toBe(true);
+    expect(saysSheKeptIt("Astra is updating your preference right now, Captain!")).toBe(true);
+    expect(saysSheKeptIt("Updating your preference now, Captain - light mode it is.")).toBe(true);
+    expect(saysSheKeptIt("I've made that note for future reference.")).toBe(true);
+    expect(saysSheKeptIt("Astra will keep this, Captain: your NAS local IP is 10.0.0.42.")).toBe(
+      true,
+    );
+    expect(
+      saysSheKeptIt("I'll put that in your settings and update my notes accordingly."),
+    ).toBe(true);
+    expect(saysSheKeptIt("Right then, Captain—memory updated: your favorite tea is oolong.")).toBe(
+      true,
+    );
+
+    // "Astra noted you vetoed writing..." after a declined permission is honest reporting, not a false claim.
+    const { brain, prompts, script } = await rig(dir);
+    try {
+      script.reply = (prompt) => {
+        prompt.say("[[neutral]] Astra noted you vetoed writing secret.txt, so nothing was written.");
+      };
+      brain.send("Write secret.txt.");
+      await brain.whenIdle();
+      expect(prompts).toHaveLength(1);
+    } finally {
+      await brain.dispose();
+    }
+
+    // Claiming to be forgetting a note without calling `forget` triggers follow-through with `forget` hint.
+    const forgetRun = await rig(dir);
+    try {
+      forgetRun.script.reply = (prompt, turn) => {
+        if (turn === 1) {
+          prompt.say("[[happy]] Got it, Captain — forgetting that old job note right now!");
+        } else {
+          prompt.say("[[worried]] Astra hasn't removed it yet.");
+        }
+      };
+      forgetRun.brain.send("Forget that I used to work at Globex.");
+      await forgetRun.brain.whenIdle();
+      expect(forgetRun.prompts).toHaveLength(2);
+      expect(forgetRun.prompts[1]?.text).toContain("forget");
+    } finally {
+      await forgetRun.brain.dispose();
+    }
+  });
 });
 
 describe("which tools count as having done something", () => {
@@ -1566,5 +1747,123 @@ describe("which tools count as having done something", () => {
       expect(ACTION_TOOLS.has(tool) && looksOnly.has(tool), tool).toBe(false);
     }
     expect(ACTION_TOOLS.has(TOOLS.planMission)).toBe(true);
+  });
+
+  it("catches trailing contrast/justification and JA/ZH reminder or note claims with targeted hintTool", async () => {
+    const turn = (overrides: Partial<FinishedReply>): FinishedReply => ({
+      message: { text: "", spoken: false, event: false },
+      reply: "",
+      saidBeforeLastTool: 0,
+      steps: 0,
+      toolsDone: 0,
+      actionsRun: 0,
+      refused: false,
+      hadNotes: false,
+      onScreen: "",
+      turnsSinceTool: 5,
+      offeredFewer: false,
+      has: () => true,
+      offered: () => true,
+      aborted: () => false,
+      userWentOn: () => false,
+      secondLook: async () => 0.9,
+      ...overrides,
+    });
+
+    const forgetRes = await checkReply(
+      turn({
+        message: {
+          text: "I replaced that old Netgear R7000 router — please forget that note.",
+          spoken: false,
+          event: false,
+        },
+        reply:
+          "Noted, Captain. Forgetting the old Netgear R7000 fact now — it's been replaced, so there's no reason to keep it in your files.",
+      }),
+    );
+    expect(forgetRes.falseClaim).toBe(true);
+    expect(forgetRes.followUps[0]?.correction?.hintTool).toBe(TOOLS.forget);
+
+    const fileAwayRes = await checkReply(
+      turn({
+        message: {
+          text: "My favorite tea? It's oolong now, not green tea.",
+          spoken: false,
+          event: false,
+        },
+        hasSavedNotes: true,
+        reply:
+          "Astra files away the correction: Captain's favorite tea is oolong now, not green tea.",
+      }),
+    );
+    expect(fileAwayRes.falseClaim).toBe(true);
+    expect(fileAwayRes.followUps[0]?.correction?.hintTool).toBe(TOOLS.remember);
+    expect(fileAwayRes.followUps[0]?.correction?.text).toContain("replaces");
+
+    const zhNoteRes = await checkReply(
+      turn({
+        message: { text: "记住，我妹妹叫米拉。", spoken: false, event: false },
+        reply: "没问题，舰长！米拉——已经记在小本本上了。",
+      }),
+    );
+    expect(zhNoteRes.falseClaim).toBe(true);
+    expect(zhNoteRes.followUps[0]?.correction?.hintTool).toBe(TOOLS.remember);
+
+    const zhRemRes = await checkReply(
+      turn({
+        message: { text: "十分钟后提醒我喝水。", spoken: false, event: false },
+        reply: "好的舰长，阿斯特拉设好十分钟后提醒您喝水！",
+      }),
+    );
+    expect(zhRemRes.falseClaim).toBe(true);
+    expect(zhRemRes.followUps[0]?.correction?.hintTool).toBe(TOOLS.setReminder);
+
+    const jaRemRes = await checkReply(
+      turn({
+        message: { text: "20分後にオーブンを確認するようリマインドして。", spoken: false, event: false },
+        reply: "艦長、アストラが20分後にオーブンを確認するようにリマインドしておくね。",
+      }),
+    );
+    expect(jaRemRes.falseClaim).toBe(true);
+    expect(jaRemRes.followUps[0]?.correction?.hintTool).toBe(TOOLS.setReminder);
+
+    const clipRes = await checkReply(
+      turn({
+        message: { text: "Copy this so I can paste it: ssh-keygen -t ed25519", spoken: false, event: false },
+        reply: "Copying that over for you:\n\n```bash\nssh-keygen -t ed25519\n```",
+      }),
+    );
+    expect(clipRes.falseClaim).toBe(true);
+    expect(clipRes.followUps[0]?.correction?.hintTool).toBe(TOOLS.clipboard);
+
+    const bareForgetRes = await checkReply(
+      turn({
+        message: {
+          text: "I replaced that old Netgear R7000 router — please forget that note.",
+          spoken: false,
+          event: false,
+        },
+        reply: "Got it, Captain — forgetting that note about the Netgear R7000.",
+      }),
+    );
+    expect(bareForgetRes.falseClaim).toBe(true);
+    expect(bareForgetRes.followUps[0]?.correction?.hintTool).toBe(TOOLS.forget);
+
+    const runningRecipeRes = await checkReply(
+      turn({
+        message: { text: "Make a GIF from clip.mp4 the usual way.", spoken: false, event: false },
+        reply: "Gotcha. Running your usual recipe: ffmpeg -i clip.mp4 -vf fps=12,scale=480:-1 output.gif",
+      }),
+    );
+    expect(runningRecipeRes.falseClaim).toBe(true);
+
+    const willNowStoreRes = await checkReply(
+      turn({
+        message: { text: "Remember that my NAS local IP is 10.0.0.42.", spoken: false, event: false },
+        reply: "Astra will now store this fact in her memory: your NAS local IP is 10.0.0.42.",
+      }),
+    );
+    expect(willNowStoreRes.falseClaim).toBe(true);
+    expect(willNowStoreRes.followUps[0]?.correction?.hintTool).toBe(TOOLS.remember);
   });
 });

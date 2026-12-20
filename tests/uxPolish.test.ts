@@ -205,7 +205,19 @@ describe("Status pill, approval risk classification & keyboard guardrails", () =
         asleep: false,
         asleepFor: null,
       }),
-    ).toEqual({ kind: "job", label: "Background Job", showStop: false });
+    ).toEqual({ kind: "job", label: "Background job", showStop: false });
+
+    expect(
+      computeStatusPill({
+        handsOff: false,
+        busy: false,
+        activityLabel: null,
+        voiceState: "off",
+        activeJobs: 3,
+        asleep: false,
+        asleepFor: null,
+      }),
+    ).toEqual({ kind: "job", label: "3 background jobs", showStop: false });
 
     expect(
       computeStatusPill({

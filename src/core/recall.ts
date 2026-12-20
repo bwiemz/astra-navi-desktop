@@ -1,16 +1,25 @@
 import { createHash } from "node:crypto";
 import { replaceInternalCaptain } from "./characterLayer.ts";
+import { deriveProvenanceEnvelope, provenanceMark } from "./memoryProvenance.ts";
 import type { Embedder } from "./embedder.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
 import type { EpisodeRecord } from "./episodic.ts";
 import type { ExclusionPolicy } from "./exclusionPolicy.ts";
-import { MEMORY_STATUS_NO_VERIFIED_RECORD, runHippoRagPpr } from "./hippoRagPpr.ts";
+import {
+  EncryptedHippoRagSqliteIndex,
+  FlatVectorIndex,
+  MEMORY_STATUS_NO_VERIFIED_RECORD,
+  runHippoRagPpr,
+  type SynonymyEdge,
+} from "./hippoRagPpr.ts";
+import { runMemR3Controller } from "./memR3Controller.ts";
 import type { MemoryConnectorManager, MemoryConnectorRecord } from "./memoryConnectors/index.ts";
 import {
   ACT_R_DECAY_LAMBDA,
   computeActrActivation,
   inferProvenanceClass,
   isActiveMemory,
+  isHeldForReview,
   isProactiveCooldownActive,
   isUntrustedOrLocalOnlyMemory,
   meaningfulTokens,
@@ -117,6 +126,10 @@ export interface HybridRecallResult {
   statusMarker?: string | null;
   /** Top HippoRAG-2 Passage-Anchored PPR score observed for this query. */
   pprTopScore?: number;
+  /** Phase v7.1 MemR3 bounded controller: true if the single zero-LLM secondary hop ran. */
+  memR3SecondaryHopUsed?: boolean;
+  /** Phase v7.1 MemR3 bridge entities expanded during the bounded secondary hop. */
+  memR3BridgeEntities?: readonly string[];
 }
 
 export interface AbstentionInput {
@@ -312,6 +325,10 @@ export class Recall {
   private readonly passages = new Map<string, Stored>();
   /** Each memory's first line as a statement, for telling whether two notes say the same thing. */
   private readonly statements = new Map<string, Stored>();
+  /** Phase v7.1 contiguous 8x-unrolled Float32 ANN index mirroring `passages` (< 2 ms at 5,000 notes). */
+  private readonly passageVectorIndex = new FlatVectorIndex();
+  /** Phase v7.1 sealed SQLite HippoRAG-2 index (`memory_os_notes`, `entity_edges`, `synonymy_edges`). */
+  private readonly sqliteAssociativeIndex: EncryptedHippoRagSqliteIndex | null;
 
   constructor(
     store: MemoryStore,
@@ -326,6 +343,12 @@ export class Recall {
     this.vaultRag = options.vaultRag ?? null;
     this.connectorManager = options.connectorManager ?? null;
     this.episodeProvider = options.episodeProvider ?? null;
+    this.sqliteAssociativeIndex = db ? new EncryptedHippoRagSqliteIndex(db, store.getEncryptedStore() ?? db.getEncryptedStore()) : null;
+  }
+
+  /** Exposes the encrypted SQLite HippoRAG-2 associative index (`entity_edges`, `synonymy_edges`) when DB-backed. */
+  getAssociativeIndex(): EncryptedHippoRagSqliteIndex | null {
+    return this.sqliteAssociativeIndex;
   }
 
   setEpisodeProvider(provider: (() => readonly EpisodeRecord[]) | null): void {
@@ -354,6 +377,7 @@ export class Recall {
     for (const id of ids) {
       this.passages.delete(id);
       this.statements.delete(id);
+      this.passageVectorIndex.delete(id);
     }
     const db = this.db && this.db.isOpen ? this.db : null;
     if (!db) return;
@@ -405,7 +429,10 @@ export class Recall {
       for (const row of rows) {
         if (cache.has(row.id)) continue;
         const vector = unpackVector(row.vector, vectorKey);
-        if (vector) cache.set(row.id, { hash: row.hash, vector });
+        if (vector) {
+          cache.set(row.id, { hash: row.hash, vector });
+          if (cacheKind === "passage") this.passageVectorIndex.upsert(row.id, vector);
+        }
       }
     }
 
@@ -420,7 +447,12 @@ export class Recall {
 
     const activePresent = new Set(this.store.all().map((memory) => memory.id));
     const allPresent = new Set(this.store.allHistory().map((memory) => memory.id));
-    for (const id of [...cache.keys()]) if (!allPresent.has(id)) cache.delete(id);
+    for (const id of [...cache.keys()]) {
+      if (!allPresent.has(id)) {
+        cache.delete(id);
+        if (cacheKind === "passage") this.passageVectorIndex.delete(id);
+      }
+    }
 
     if (db) {
       const vectorOrphans = db
@@ -498,6 +530,7 @@ export class Recall {
       const vector = vectors[index];
       if (!vector) return;
       cache.set(entry.id, { hash: entry.hash, vector });
+      if (cacheKind === "passage") this.passageVectorIndex.upsert(entry.id, vector);
       updated.push({ id: entry.id, hash: entry.hash, vector });
     });
     if (db && db.isOpen && updated.length > 0) {
@@ -617,6 +650,7 @@ export class Recall {
     const pool = rawPool.filter(
       (m) =>
         !skip.has(m.kind) &&
+        m.heldForReview !== true &&
         (options.includeQuarantined === true || m.quarantined !== true) &&
         (options.includeOutsideTainted === true ||
           !isUntrustedOrLocalOnlyMemory({ ...m, quarantined: false })) &&
@@ -668,6 +702,10 @@ export class Recall {
       };
     }
 
+    const poolById = new Map<string, Memory>();
+    for (const m of pool) poolById.set(m.id, m);
+    const largeCorpus = pool.length > 256;
+
     // Channel 2: SQLite FTS5 lexical (`memory_words`) + trigram (`memory_trigrams`) + BM25 overlap.
     const lexicalScores = new Map<string, number>();
     const trigramScores = new Map<string, number>();
@@ -680,17 +718,7 @@ export class Recall {
       !options.includeQuarantined &&
       !options.includeOutsideTainted
     ) {
-      const wordMatches = this.store
-        .scored(query, options.namespace)
-        .filter((entry) => poolIds.has(entry.memory.id));
-      const maxWordScore = wordMatches[0]?.score ?? 0;
-      for (const entry of wordMatches) {
-        lexicalScores.set(
-          entry.memory.id,
-          maxWordScore > 0 ? Math.min(1, entry.score / Math.max(1, maxWordScore)) : 0.5,
-        );
-      }
-
+      let usedFtsFastPath = false;
       if (this.db && this.db.isOpen) {
         const enc = this.store.getEncryptedStore() ?? this.db.getEncryptedStore();
         const ftsTokens = enc
@@ -699,9 +727,12 @@ export class Recall {
         const matchExpr = ftsQuery(ftsTokens);
         if (matchExpr && this.db.hasTable("memory_words")) {
           const rows = this.db.all<{ id: string }>(
-            "SELECT id FROM memory_words WHERE memory_words MATCH ?",
+            largeCorpus
+              ? "SELECT id FROM memory_words WHERE memory_words MATCH ? LIMIT 96"
+              : "SELECT id FROM memory_words WHERE memory_words MATCH ?",
             matchExpr,
           );
+          usedFtsFastPath = largeCorpus;
           for (const row of rows) {
             if (!poolIds.has(row.id)) continue;
             lexicalScores.set(row.id, Math.max(lexicalScores.get(row.id) ?? 0, 0.7));
@@ -710,15 +741,31 @@ export class Recall {
         const triExpr = enc ? null : ftsTrigramQuery(trigramTerms);
         if (triExpr && this.db.hasTable("memory_trigrams")) {
           const rows = this.db.all<{ id: string }>(
-            "SELECT id FROM memory_trigrams WHERE memory_trigrams MATCH ?",
+            largeCorpus
+              ? "SELECT id FROM memory_trigrams WHERE memory_trigrams MATCH ? LIMIT 96"
+              : "SELECT id FROM memory_trigrams WHERE memory_trigrams MATCH ?",
             triExpr,
           );
           for (const row of rows) {
             if (!poolIds.has(row.id)) continue;
-            const mem = pool.find((m) => m.id === row.id);
+            const mem = poolById.get(row.id);
             const overlap = mem ? trigramOverlapScore(trigramTerms, searchableText(mem)) : 0.6;
             trigramScores.set(row.id, Math.max(0.5, overlap));
           }
+        }
+      }
+      if (!usedFtsFastPath) {
+        const wordMatches = this.store
+          .scored(query, options.namespace)
+          .filter((entry) => poolIds.has(entry.memory.id));
+        const maxWordScore = wordMatches[0]?.score ?? 0;
+        for (const entry of wordMatches) {
+          const wordScore =
+            maxWordScore > 0 ? Math.min(1, entry.score / Math.max(1, maxWordScore)) : 0.5;
+          lexicalScores.set(
+            entry.memory.id,
+            Math.max(lexicalScores.get(entry.memory.id) ?? 0, wordScore),
+          );
         }
       }
     } else {
@@ -737,33 +784,57 @@ export class Recall {
       }
     }
 
-    // Fallback trigram matching in memory when no SQLite DB is attached or DB is encrypted.
+    // Pre-score semantic hits via contiguous SIMD-friendly `FlatVectorIndex` (top-K on large corpora).
+    const semanticScores = new Map<string, number>();
+    const directSeeds = new Set<string>();
+    const largeCandidateIds = new Set<string>();
+    if (queryVector) {
+      if (largeCorpus && this.passageVectorIndex.size > 0) {
+        const topAnn = this.passageVectorIndex.topK(queryVector, 64, { allowedIds: poolIds });
+        for (const hit of topAnn) {
+          const sim = Math.max(0, hit.score);
+          semanticScores.set(hit.id, sim);
+          largeCandidateIds.add(hit.id);
+          if (sim >= 0.8) directSeeds.add(hit.id);
+        }
+      } else {
+        for (const memory of pool) {
+          const stored = this.passages.get(memory.id);
+          if (stored) {
+            const sim = Math.max(0, dot(queryVector, stored.vector));
+            semanticScores.set(memory.id, sim);
+            if (sim >= 0.8) directSeeds.add(memory.id);
+          }
+        }
+      }
+    }
+
+    // Fallback trigram matching: full pool on small stores, bounded top candidates on 5,000-note stores.
     if (!this.db || !this.db.isOpen || (this.store.getEncryptedStore() ?? this.db.getEncryptedStore())) {
-      for (const memory of pool) {
+      const trigramPool = largeCorpus
+        ? [...new Set([...largeCandidateIds, ...lexicalScores.keys()])]
+            .map((id) => poolById.get(id))
+            .filter((m): m is Memory => m !== undefined)
+        : pool;
+      for (const memory of trigramPool) {
         if (trigramScores.has(memory.id)) continue;
         const tri = trigramOverlapScore(trigramTerms, searchableText(memory));
         if (tri > 0) trigramScores.set(memory.id, tri);
       }
     }
 
-    if (lexicalScores.size > 0 || trigramScores.size > 0) channelsUsed.push("fts5_lexical_trigram");
-
-    // Pre-score semantic hits to seed 1-to-2-hop entity-graph expansion.
-    const semanticScores = new Map<string, number>();
-    const directSeeds = new Set<string>();
-    for (const memory of pool) {
-      if (queryVector) {
-        const stored = this.passages.get(memory.id);
-        if (stored) {
-          const sim = Math.max(0, dot(queryVector, stored.vector));
-          semanticScores.set(memory.id, sim);
-          if (sim >= 0.8) directSeeds.add(memory.id);
-        }
-      }
-      if ((lexicalScores.get(memory.id) ?? 0) > 0 || (trigramScores.get(memory.id) ?? 0) >= 0.5) {
-        directSeeds.add(memory.id);
+    for (const id of lexicalScores.keys()) {
+      directSeeds.add(id);
+      if (largeCorpus) largeCandidateIds.add(id);
+    }
+    for (const [id, tri] of trigramScores) {
+      if (tri >= 0.5) {
+        directSeeds.add(id);
+        if (largeCorpus) largeCandidateIds.add(id);
       }
     }
+
+    if (lexicalScores.size > 0 || trigramScores.size > 0) channelsUsed.push("fts5_lexical_trigram");
 
     // Channel 3: 1-to-2-hop entity-graph expansion + HippoRAG-2 Passage-Anchored Dual-Node PPR.
     const isAuditQuery =
@@ -803,10 +874,20 @@ export class Recall {
     });
     const episodesForPpr =
       options.episodes ?? (this.episodeProvider ? this.episodeProvider() : []);
+    const synonymyEdgesForPpr: SynonymyEdge[] =
+      this.sqliteAssociativeIndex && this.db?.isOpen
+        ? this.sqliteAssociativeIndex.listSynonymyEdges()
+        : [];
+    const pprPool = largeCorpus
+      ? [...new Set([...largeCandidateIds, ...graphByFact.keys()])]
+          .map((id) => poolById.get(id))
+          .filter((m): m is Memory => m !== undefined)
+      : pool;
     const hasEntityGraphStructure =
       activeEdgesForPpr.length > 0 ||
+      synonymyEdgesForPpr.length > 0 ||
       episodesForPpr.length > 0 ||
-      pool.some((m) => Boolean(m.subject || m.value || m.field || m.tags.length > 0));
+      pprPool.some((m) => Boolean(m.subject || m.value || m.field || m.tags.length > 0));
     let pprTopScore = 0;
     let pprContributed = false;
     // Run HippoRAG-2 dual-node PPR only when genuine entity-graph anchors exist, outside
@@ -822,9 +903,10 @@ export class Recall {
         const w = Math.max(semW, lexW, triW);
         if (w > 0) passageSeedWeights.set(id, w);
       }
-      const ppr = runHippoRagPpr(query, pool, activeEdgesForPpr, episodesForPpr, {
+      const ppr = runHippoRagPpr(query, pprPool, activeEdgesForPpr, episodesForPpr, {
         extraSeedEntities: seedEntities,
         passageSeedWeights,
+        synonymyEdges: synonymyEdgesForPpr,
         limit: Math.max(limit * 3, 12),
         ...(options.pprVerifiedFloor !== undefined
           ? { verifiedFloor: options.pprVerifiedFloor }
@@ -852,9 +934,14 @@ export class Recall {
     if (graphByFact.size > 0) channelsUsed.push("entity_graph");
     if (pprContributed) channelsUsed.push("hipporag2_ppr");
 
-    // Fuse all 4 channels.
+    // Fuse all 4 channels (bounded to active candidate subgraph on large 5,000-note corpora).
+    const scoringPool = largeCorpus
+      ? [...new Set([...largeCandidateIds, ...graphByFact.keys()])]
+          .map((id) => poolById.get(id))
+          .filter((m): m is Memory => m !== undefined)
+      : pool;
     const scored: Recalled[] = [];
-    for (const memory of pool) {
+    for (const memory of scoringPool) {
       const sem = semanticScores.get(memory.id) ?? 0;
       const lex = lexicalScores.get(memory.id) ?? 0;
       const tri = trigramScores.get(memory.id) ?? 0;
@@ -926,10 +1013,74 @@ export class Recall {
     const passing = scored.filter((entry) => entry.score >= minScore);
     const best = passing[0]?.score ?? 0;
     const windowSpread = semanticAvailable ? NEAR_BEST : 0.25;
-    const results = passing
+    const initialResults = passing
       .filter((entry) => entry.score >= best - windowSpread || (entry.graphHops ?? 0) > 0)
       .slice(0, limit);
 
+    // Phase v7.1 Bounded MemR3 evidence-gap controller (max 1 targeted secondary hop, 0 LLM calls).
+    const memR3 = runMemR3Controller({
+      query,
+      initialHits: initialResults,
+      synonymyEdges: synonymyEdgesForPpr,
+      limit,
+      minVerifiedScore: minScore,
+      expandSecondaryHop: ({ bridgeEntities, excludeIds, limit: hopLimit }) => {
+        const hopExp = this.store.expandEntityGraph(bridgeEntities, {
+          maxHops: 2,
+          asOf: options.asOf,
+          namespace: options.namespace,
+        });
+        const secondary: Recalled[] = [];
+        const seenSec = new Set<string>(excludeIds);
+        for (const fHit of hopExp.factHits) {
+          if (seenSec.has(fHit.factId) || !poolIds.has(fHit.factId)) continue;
+          const mem = poolById.get(fHit.factId);
+          if (!mem) continue;
+          seenSec.add(mem.id);
+          const temp = temporalValidityRank(mem, options.asOf, refNowMs);
+          secondary.push({
+            memory: mem,
+            score: Number((minScore + 0.025 * fHit.weight + temp).toFixed(5)),
+            channels: {
+              semantic: Number((semanticScores.get(mem.id) ?? 0).toFixed(5)),
+              lexical: Number((lexicalScores.get(mem.id) ?? 0).toFixed(5)),
+              trigram: Number((trigramScores.get(mem.id) ?? 0).toFixed(5)),
+              graph: Number(fHit.weight.toFixed(5)),
+              temporal: temp,
+            },
+            graphHops: fHit.hops,
+          });
+        }
+        // Also bridge via direct bridge-entity mention inside active facts (e.g. "Starlight Forge" -> "Bevy" -> "Rust")
+        if (secondary.length < hopLimit && !largeCorpus) {
+          for (const mem of pool) {
+            if (seenSec.has(mem.id)) continue;
+            const low = mem.text.toLowerCase();
+            if (bridgeEntities.some((ent) => ent.length >= 3 && low.includes(ent))) {
+              seenSec.add(mem.id);
+              const temp = temporalValidityRank(mem, options.asOf, refNowMs);
+              secondary.push({
+                memory: mem,
+                score: Number((minScore + 0.015 + temp).toFixed(5)),
+                channels: {
+                  semantic: Number((semanticScores.get(mem.id) ?? 0).toFixed(5)),
+                  lexical: 0.5,
+                  trigram: 0,
+                  graph: 0.65,
+                  temporal: temp,
+                },
+                graphHops: 2,
+              });
+              if (secondary.length >= hopLimit) break;
+            }
+          }
+        }
+        return secondary.slice(0, hopLimit);
+      },
+    });
+    if (memR3.secondaryHopExecuted) channelsUsed.push("memr3_secondary_hop");
+
+    const results = memR3.hits;
     const abstained = results.length === 0;
     return {
       results,
@@ -937,9 +1088,11 @@ export class Recall {
       abstentionReason: abstained ? "below_confidence_threshold" : null,
       channelsUsed,
       filteredOutCount,
-      verifiedRecordStatus: abstained ? "NO_VERIFIED_RECORD" : "VERIFIED_RECORD",
-      statusMarker: abstained ? MEMORY_STATUS_NO_VERIFIED_RECORD : null,
+      verifiedRecordStatus: memR3.verifiedRecordStatus,
+      statusMarker: memR3.statusMarker,
       pprTopScore,
+      memR3SecondaryHopUsed: memR3.secondaryHopExecuted,
+      memR3BridgeEntities: memR3.bridgeEntitiesUsed,
     };
   }
 
@@ -1010,6 +1163,66 @@ export class Recall {
   }
 
   /**
+   * Top-K active same-kind notes ranked by semantic similarity (`multilingual-e5-small`),
+   * with fast lexical/token fallback when embeddings are unavailable. Used by Phase v7.1
+   * Target-Free Semantic Supersession when `remember` omits or mangles `replaces`.
+   */
+  async closestTopK(
+    text: string,
+    kinds: readonly MemoryKind[],
+    limit = 3,
+  ): Promise<Recalled[]> {
+    const k = Math.max(1, Math.min(16, Math.trunc(limit)));
+    const activeExclusion = this.exclusionPolicy ?? this.store.getExclusionPolicy();
+    const candidates = this.store
+      .all()
+      .filter(
+        (memory) =>
+          kinds.includes(memory.kind) &&
+          !isHeldForReview(memory) &&
+          !activeExclusion?.isMemoryExcluded(memory),
+      );
+    if (candidates.length === 0) return [];
+    try {
+      await this.refresh(
+        this.statements,
+        this.store.all(),
+        (memory) => memory.text,
+        "query",
+        "statement",
+      );
+      const [vector] = await this.embedder.embed([text], "query");
+      if (vector) {
+        const ranked: Recalled[] = [];
+        for (const memory of candidates) {
+          const stored = this.statements.get(memory.id);
+          if (!stored) continue;
+          ranked.push({ memory, score: dot(vector, stored.vector) });
+        }
+        if (ranked.length > 0) {
+          ranked.sort((a, b) => b.score - a.score);
+          return ranked.slice(0, k);
+        }
+      }
+    } catch (error) {
+      if (!isRecallModelNotDownloaded(error)) {
+        console.warn("[recall] could not rank top-K notes by meaning:", error);
+      }
+    }
+    const queryTokens = new Set(tokenize(text));
+    const lexicalRanked: Recalled[] = candidates
+      .map((memory) => {
+        const memTokens = tokenize(memory.text);
+        const shared = memTokens.filter((t) => queryTokens.has(t)).length;
+        const denom = Math.max(1, Math.min(queryTokens.size, memTokens.length));
+        return { memory, score: shared / denom };
+      })
+      .filter((entry) => entry.score > 0)
+      .sort((a, b) => b.score - a.score);
+    return lexicalRanked.slice(0, k);
+  }
+
+  /**
    * The existing note of this kind that says most nearly the same thing as `text`, with
    * how close it is. Used to add to a note that exists instead of starting a second one.
    * Returns null when there is none or the meaning model cannot be used.
@@ -1018,7 +1231,12 @@ export class Recall {
     const activeExclusion = this.exclusionPolicy ?? this.store.getExclusionPolicy();
     const candidates = this.store
       .all()
-      .filter((memory) => kinds.includes(memory.kind) && !activeExclusion?.isMemoryExcluded(memory));
+      .filter(
+        (memory) =>
+          kinds.includes(memory.kind) &&
+          !isHeldForReview(memory) &&
+          !activeExclusion?.isMemoryExcluded(memory),
+      );
     if (candidates.length === 0) return null;
     try {
       // Both sides are embedded the same way here: this compares two statements with
@@ -1205,20 +1423,42 @@ export function filterSupersededMemories<T extends { memory: Memory }>(
   });
 }
 
-/** Writes recalled memories as the short block put after the user's message. */
+/** Writes recalled memories as the short block put after the user's message with out-of-band 6-class badges. */
 export function describeRecalled(recalled: readonly Recalled[], userAddress?: string): string {
   const forUser = replaceInternalCaptain("for Captain", userAddress);
   return recalled
     .map(({ memory }) => {
       const points = memory.points.slice(-POINTS_SHOWN).join("; ");
+      const badge = deriveProvenanceEnvelope(memory).badge;
       switch (memory.kind) {
         case "topic":
-          return `- You two have talked about "${memory.text}" before. Key points: ${points || "(none noted)"}`;
+          return `- You two have talked about "${memory.text}" before. Key points: ${points || "(none noted)"} ${badge}`;
         case "skill":
-          return `- You have done "${memory.text}" ${forUser} ${memory.hits} time${memory.hits === 1 ? "" : "s"}. What worked: ${points || "(no steps noted)"}`;
+          return `- You have done "${memory.text}" ${forUser} ${memory.hits} time${memory.hits === 1 ? "" : "s"}. What worked: ${points || "(no steps noted)"} ${badge}`;
         default:
-          return `- (${memory.kind}) ${memory.text}`;
+          return `- [${memory.id}] (${memory.kind}, ${provenanceMark(inferProvenanceClass(memory))}) ${memory.text} ${badge}`;
       }
     })
     .join("\n");
+}
+
+const PURE_FACT_QUESTION_RE = /(?:\?\s*$|^\s*(?:which|what|who|where|how|do you remember)\b)/i;
+const ACTION_VERB_IN_QUESTION_RE =
+  /\b(?:run|execute|install|delete|remove|open|start|restart|stop|make|create|convert|change|update|set)\b/i;
+
+/** Formats auto-recalled notes and adds a concise direct-answer hint for pure fact/project lookups. */
+export function describeRecalledForTurn(
+  recalled: readonly Recalled[],
+  userQuery: string,
+  userAddress?: string,
+): string {
+  const described = describeRecalled(recalled, userAddress);
+  const isPureFactQuestion =
+    PURE_FACT_QUESTION_RE.test(userQuery) &&
+    !ACTION_VERB_IN_QUESTION_RE.test(userQuery) &&
+    recalled.length > 0 &&
+    recalled.every((h) => h.memory.kind === "fact" || h.memory.kind === "project");
+  return isPureFactQuestion
+    ? `${described}\n(Saved note already answers this — reply directly from the note without running commands.)`
+    : described;
 }

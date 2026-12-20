@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { randomBytes, timingSafeEqual } from "node:crypto";
 import { lstatSync } from "node:fs";
 import {
   chmod,
@@ -32,11 +32,19 @@ import {
   type KeyringSecretBackend,
 } from "./encryptedStore.ts";
 import { SEALED_MODEL_KEY_FILE } from "./modelKey.ts";
+import { isHeldForLaterSetAside } from "./heldForLaterFiles.ts";
 import {
   resolveLocalSecretBackend,
   zeroBuffer,
   type LocalSecretBackendProbe,
 } from "./secrets.ts";
+import {
+  combineSlip39Shares,
+  generateSlip39Shares,
+  Slip39Error,
+  type Slip39GenerationResult,
+  type Slip39GroupSpec,
+} from "./slip39Recovery.ts";
 import { PRE_RESTORE_BACKUPS_DIR, SNAPSHOTS_DIR } from "./snapshotVault.ts";
 
 export {
@@ -68,6 +76,10 @@ export interface RecoverEncryptedStoreOptions {
   dataDir: string;
   recoveryKey?: string;
   recoveryPassphrase?: string;
+  /** Optional two-level SLIP-0039 Shamir recovery shards reconstructing the 256-bit recovery key. */
+  slip39Shards?: readonly string[];
+  /** Optional SLIP-0039 passphrase paired with `slip39Shards`. */
+  slip39Passphrase?: string;
   keyring?: KeyringSecretBackend;
   secretBackend?: LocalSecretBackendProbe;
   rebindKeyring?: boolean;
@@ -84,7 +96,7 @@ export interface RecoverEncryptedStoreOptions {
 
 export interface RecoverEncryptedStoreResult {
   store: EncryptedStore;
-  method: "recovery-key" | "recovery-envelope" | "passphrase";
+  method: "recovery-key" | "recovery-envelope" | "passphrase" | "slip39";
   reboundToKeyring: boolean;
   rotatedToKeyring: boolean;
   /** The new passphrase now opens the data: she starts with `ASTRA_NAVI_PASSPHRASE` set to it. */
@@ -189,9 +201,12 @@ export async function recoverEncryptedStoreAccess(
     typeof options.recoveryPassphrase === "string" && options.recoveryPassphrase.trim().length > 0
       ? options.recoveryPassphrase
       : null;
+  const cleanSlip39Shards = Array.isArray(options.slip39Shards)
+    ? options.slip39Shards.map((s) => (typeof s === "string" ? s.trim() : "")).filter(Boolean)
+    : [];
 
-  if (!cleanKey && !cleanPassphrase) {
-    throw new Error("Provide a recovery key or recovery passphrase.");
+  if (!cleanKey && !cleanPassphrase && cleanSlip39Shards.length === 0) {
+    throw new Error("Provide a recovery key, recovery passphrase, or SLIP-0039 recovery shards.");
   }
   if (options.newPassphrase !== undefined && options.newPassphrase.trim().length === 0) {
     throw new Error("The new passphrase cannot be empty or only spaces. Nothing was changed.");
@@ -202,7 +217,34 @@ export async function recoverEncryptedStoreAccess(
   let recoveredMasterKey: Buffer | null = null;
   let verifiedStore: EncryptedStore;
 
-  if (cleanKey) {
+  if (cleanSlip39Shards.length > 0) {
+    const combined = combineSlip39Shares(cleanSlip39Shards, options.slip39Passphrase ?? "");
+    const slipKey = combined.masterSecret;
+    if (slipKey.length !== KEY_LENGTH) {
+      slipKey.fill(0);
+      throw new Error(
+        `SLIP-0039 shards recovered a ${slipKey.length * 8}-bit secret; encrypted storage requires a 256-bit (32-byte) key.`,
+      );
+    }
+    const dataKey = openRecoveryKeySlot(resolvedDir, slipKey) ?? slipKey;
+    if (
+      detectExistingCiphertextSync(resolvedDir).length === 0 &&
+      keySlotsStateFor(resolvedDir, dataKey) === "stale"
+    ) {
+      slipKey.fill(0);
+      throw new Error("These SLIP-0039 shards do not belong to the encrypted data in this folder.");
+    }
+    const candidate = new EncryptedStore({
+      dataDir: resolvedDir,
+      key: dataKey,
+      keyFileName: options.keyFileName,
+      secretBackend: options.secretBackend,
+    });
+    candidate.verifyKeyAccess();
+    recoveredMasterKey = dataKey;
+    verifiedStore = candidate;
+    method = "slip39";
+  } else if (cleanKey) {
     const parsedKey = parseRecoveryKey(cleanKey);
     const dataKey = openRecoveryKeySlot(resolvedDir, parsedKey) ?? parsedKey;
     // With no ciphertext to authenticate against, the key check is the only proof of the key.
@@ -422,7 +464,8 @@ export async function quarantineLockedDataDir(
   const candidates: string[] = [];
 
   for (const entry of entries) {
-    if (!isRecoveryEnvelopeTarget(entry.name)) continue;
+    // Her held-for-later set-asides do not end in ".enc", but they hold the same words.
+    if (!isRecoveryEnvelopeTarget(entry.name) && !isHeldForLaterSetAside(entry.name)) continue;
     const full = join(realDir, entry.name);
     const st = await lstat(full);
     if (st.isSymbolicLink()) {
@@ -857,4 +900,186 @@ export function createDaemonAuthUnlockController(
       }
     },
   };
+}
+
+/**
+ * Splits an `ANRK1-...` recovery key (or raw 32-byte key buffer) into human-readable two-level
+ * SLIP-0039 Shamir recovery shards in volatile RAM (zero cloud escrow, zero plaintext disk writes).
+ */
+export function splitRecoveryKeyToSlip39Shards(options: {
+  readonly recoveryKey: string | Uint8Array;
+  readonly groupThreshold: number;
+  readonly groups: readonly Slip39GroupSpec[];
+  readonly passphrase?: string;
+  readonly iterationExponent?: number;
+  readonly extendable?: boolean;
+}): Slip39GenerationResult {
+  const keyBuf =
+    typeof options.recoveryKey === "string"
+      ? parseRecoveryKey(options.recoveryKey)
+      : Buffer.from(options.recoveryKey);
+  try {
+    return generateSlip39Shares({
+      masterSecret: keyBuf,
+      groupThreshold: options.groupThreshold,
+      groups: options.groups,
+      ...(options.passphrase !== undefined ? { passphrase: options.passphrase } : {}),
+      ...(options.iterationExponent !== undefined
+        ? { iterationExponent: options.iterationExponent }
+        : {}),
+      ...(options.extendable !== undefined ? { extendable: options.extendable } : {}),
+    });
+  } finally {
+    zeroBuffer(keyBuf);
+  }
+}
+
+export type VerifySlip39VaultResult =
+  | {
+      readonly ok: true;
+      readonly unlocksRealVault: true;
+      readonly recoveredBits: number;
+      readonly fingerprintSha256: string;
+      readonly matchesExpected: boolean | null;
+      readonly identifier: number;
+      readonly groupThreshold: number;
+      readonly groupCount: number;
+      readonly usedGroupsCount: number;
+      readonly usedSharesCount: number;
+    }
+  | {
+      readonly ok: false;
+      readonly unlocksRealVault: false;
+      readonly errorCode: string;
+      readonly error: string;
+    };
+
+/**
+ * Reconstructs the 256-bit recovery secret from two-level SLIP-0039 shards and verifies it
+ * directly against the ACTUAL sealed vault (`key-slots.json` / `recovery-envelope.json` +
+ * ciphertext in `dataDir`). Unconditionally zeroizes both the reconstructed secret and the
+ * unwrapped vault master key in `finally` before returning.
+ */
+export async function verifySlip39ShardsAgainstVault(options: {
+  readonly dataDir: string;
+  readonly mnemonics: readonly string[];
+  readonly passphrase?: string;
+  readonly expectedFingerprintSha256?: string | null;
+  readonly keyFileName?: string;
+  readonly secretBackend?: LocalSecretBackendProbe;
+}): Promise<VerifySlip39VaultResult> {
+  const resolvedDir = resolve(options.dataDir);
+  const cleanMnemonics = options.mnemonics
+    .filter((m): m is string => typeof m === "string")
+    .map((m) => m.trim())
+    .filter(Boolean);
+  const expectedFp =
+    typeof options.expectedFingerprintSha256 === "string" &&
+    /^[0-9a-f]{64}$/i.test(options.expectedFingerprintSha256.trim())
+      ? options.expectedFingerprintSha256.trim().toLowerCase()
+      : null;
+
+  let combined: ReturnType<typeof combineSlip39Shares>;
+  try {
+    combined = combineSlip39Shares(cleanMnemonics, options.passphrase ?? "");
+  } catch (err: unknown) {
+    return {
+      ok: false,
+      unlocksRealVault: false,
+      errorCode: err instanceof Slip39Error ? err.code : "RECOVERY_FAILED",
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+
+  let unwrappedMasterKey: Buffer | null = null;
+  try {
+    const recoveredBits = combined.masterSecret.length * 8;
+    if (combined.masterSecret.length !== KEY_LENGTH) {
+      return {
+        ok: false,
+        unlocksRealVault: false,
+        errorCode: "INVALID_KEY_LENGTH",
+        error: `SLIP-0039 shards recovered a ${recoveredBits}-bit secret; encrypted vault requires a 256-bit recovery key.`,
+      };
+    }
+
+    // 1. Primary sealed vault recovery slot in key-slots.json
+    unwrappedMasterKey = openRecoveryKeySlot(resolvedDir, combined.masterSecret);
+
+    // 2. Fallback: passphrase-sealed recovery-envelope.json if present
+    if (unwrappedMasterKey === null && hasRecoveryEnvelope(resolvedDir)) {
+      try {
+        const envelopeRaw = (
+          await readFileNoFollow(join(resolvedDir, RECOVERY_ENVELOPE_FILE))
+        ).toString("utf8");
+        unwrappedMasterKey = unsealRecoveryEnvelopePayload(
+          envelopeRaw,
+          formatRecoveryKey(combined.masterSecret),
+        );
+      } catch {
+        unwrappedMasterKey = null;
+      }
+    }
+
+    // 3. Fallback: shards split a raw exported master key matching key-slots.json keyCheck
+    if (
+      unwrappedMasterKey === null &&
+      keySlotsStateFor(resolvedDir, combined.masterSecret) === "match"
+    ) {
+      unwrappedMasterKey = Buffer.from(combined.masterSecret);
+    }
+
+    if (unwrappedMasterKey === null) {
+      return {
+        ok: false,
+        unlocksRealVault: false,
+        errorCode: "VAULT_MISMATCH",
+        error: "These shards do not unlock the current vault recovery envelope.",
+      };
+    }
+
+    // Verify the unwrapped master key actually decrypts the vault's sealed files / her.db.
+    try {
+      const candidate = new EncryptedStore({
+        dataDir: resolvedDir,
+        key: unwrappedMasterKey,
+        keyFileName: options.keyFileName,
+        secretBackend: options.secretBackend,
+      });
+      candidate.verifyKeyAccess();
+    } catch {
+      return {
+        ok: false,
+        unlocksRealVault: false,
+        errorCode: "VAULT_MISMATCH",
+        error: "These shards do not unlock the current vault recovery envelope.",
+      };
+    }
+
+    const matchesExpected =
+      expectedFp === null
+        ? null
+        : timingSafeEqual(
+            Buffer.from(combined.fingerprintSha256, "hex"),
+            Buffer.from(expectedFp, "hex"),
+          );
+
+    return {
+      ok: true,
+      unlocksRealVault: true,
+      recoveredBits,
+      fingerprintSha256: combined.fingerprintSha256,
+      matchesExpected,
+      identifier: combined.identifier,
+      groupThreshold: combined.groupThreshold,
+      groupCount: combined.groupCount,
+      usedGroupsCount: combined.usedGroupsCount,
+      usedSharesCount: combined.usedSharesCount,
+    };
+  } finally {
+    zeroBuffer(combined.masterSecret);
+    if (unwrappedMasterKey !== null) {
+      zeroBuffer(unwrappedMasterKey);
+    }
+  }
 }

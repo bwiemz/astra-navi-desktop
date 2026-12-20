@@ -1,0 +1,559 @@
+import { createHash } from "node:crypto";
+import type { TracedCall } from "../trace.ts";
+import {
+  addPathTargets,
+  addRecipientTokens,
+  extractRawFileTargetsFromText,
+  extractReceiptRecipientsFromResult,
+  extractServiceCommandsFromShell,
+  normalizeTargetToken,
+} from "./receiptTargets.ts";
+import { verifyShellCommandPreExec } from "./toolAndShellGuards.ts";
+import type {
+  PostConditionAssertion,
+  ReceiptActionKind,
+  ReceiptCounts,
+  VerifiedToolReceipt,
+} from "./types.ts";
+
+export function sha256Hex(value: string | Buffer): string {
+  return createHash("sha256").update(value).digest("hex");
+}
+
+function finalizeReceipt(
+  base: Omit<VerifiedToolReceipt, "receiptHashSha256">,
+): VerifiedToolReceipt {
+  const receiptHashSha256 = sha256Hex(JSON.stringify(base));
+  return { ...base, receiptHashSha256 };
+}
+
+/** Deterministically verifies shell/build/test command post-conditions from structured output. */
+export function verifyCommandPostCondition(
+  command: string,
+  output: string,
+): { passed: boolean; exitCode: number | null; assertions: PostConditionAssertion[] } {
+  const assertions: PostConditionAssertion[] = [];
+  const exitMatch = /^exit\s+code\s+(-?\d+)\b/im.exec(output);
+  const exitCode = exitMatch ? Number.parseInt(exitMatch[1] ?? "", 10) : null;
+  if (exitCode !== null) {
+    assertions.push({
+      check: "exit_code_zero",
+      passed: exitCode === 0,
+      detail: `exit code ${exitCode}`,
+    });
+  } else {
+    const failedText = /^(?:that failed|error:|command failed|permission denied)/i.test(output.trim());
+    assertions.push({
+      check: "no_error_prefix",
+      passed: !failedText,
+      detail: failedText ? "output starts with failure prefix" : "no error prefix",
+    });
+  }
+
+  const isTestCmd = /\b(?:vitest|pytest|jest|cargo\s+test|go\s+test|dart\s+test|flutter\s+test|npm\s+test)\b/i.test(
+    command,
+  );
+  if (isTestCmd) {
+    const zeroTests = /\b(?:0\s+passed\b[^\n]*0\s+failed|no\s+tests?\s+(?:found|ran|executed)|collected\s+0\s+items)\b/i.test(
+      output,
+    );
+    assertions.push({
+      check: "tests_actually_ran",
+      passed: !zeroTests,
+      detail: zeroTests ? "test command ran 0 tests" : "tests executed",
+    });
+  }
+
+  const care = verifyShellCommandPreExec(command);
+  if (care.affectedServiceHints.length > 0) {
+    assertions.push({
+      check: "cache_wipe_service_warning",
+      passed: true,
+      detail: care.affectedServiceHints.join(" "),
+    });
+  }
+
+  return {
+    passed: assertions.every((a) => a.passed),
+    exitCode,
+    assertions,
+  };
+}
+
+const DRY_RUN_OUTPUT_RE =
+  /^\s*(?:\[?dry[- ]?run\b|simulated\s+dry[- ]?run\b)|"dryRun"\s*:\s*true\b/i;
+
+const DRAFT_ONLY_OUTPUT_RE =
+  /\b(?:saved\s+(?:as\s+)?(?:a\s+)?draft|not\s+sent(?:\s+yet)?|unsent|drafted\s+(?:only|for\s+review)|pending\s+(?:send|delivery|approval|review)|queued\s+for\s+(?:send|delivery))\b/i;
+
+const READ_ONLY_TOOLS = new Set([
+  "list_files",
+  "find_files",
+  "read_file",
+  "recall",
+  "web_search",
+  "read_web_page",
+  "weather",
+  "calculate",
+  "ship_status",
+  "notifications",
+  "look_at_screen",
+  "listen_to_pc",
+  "find_apps",
+  "search_connectors",
+  "ide_context",
+  "browser_tab",
+  "summarize_lecture",
+  "spawn_scout",
+  "self_check",
+  "activate_skill",
+  "rlm_python_repl",
+]);
+
+const TEST_CMD_RE =
+  /\b(?:vitest|pytest|jest|mocha|cargo\s+test|go\s+test|dart\s+test|flutter\s+test|npm\s+(?:run\s+)?test|pnpm\s+(?:run\s+)?test|yarn\s+(?:run\s+)?test|bun\s+test|unittest|ctest|mvn\s+test|gradle\s+test|dotnet\s+test|rspec|phpunit)\b/i;
+
+const BUILD_CMD_RE =
+  /\b(?:npm\s+run\s+(?:build|typecheck|compile)|pnpm\s+(?:run\s+)?build|yarn\s+(?:run\s+)?build|electron-vite\s+build|tsc\b|vite\s+build|webpack\b|esbuild\b|cargo\s+(?:build|check)|go\s+build|make\b|cmake\b|ninja\b|msbuild\b|dotnet\s+build|gradle\s+build|mvn\s+(?:compile|package|install)|gcc\b|g\+\+\b|clang\b|rustc\b|swift\s+build|flutter\s+build|dart\s+compile)\b/i;
+
+const FILE_WRITE_CMD_RE =
+  /(?:>>?|\btee\b|\bcp\b|\bmv\b|\btouch\b|\bsed\s+-i|\bpatch\b|\bgit\s+apply|\bsort\b[^\n]*-o\b|\bmkdir\b)/i;
+
+const FILE_DELETE_CMD_RE =
+  /\b(?:rm|rmdir|unlink|trash|git\s+rm|del|remove-item)\b|\bfind\b[^\n]*-delete\b/i;
+
+const DEPLOY_CMD_RE =
+  /\b(?:deploy|publish|vercel\b|netlify\s+deploy|fly(?:ctl)?\s+deploy|kubectl\s+(?:apply|rollout)|helm\s+(?:upgrade|install)|terraform\s+apply|docker\s+push|podman\s+push|azd\s+(?:deploy|up)|gh\s+release\s+create|firebase\s+deploy|wrangler\s+deploy|serverless\s+deploy|cdk\s+deploy|eb\s+deploy|heroku\s+deploy)\b/i;
+
+const GIT_COMMIT_CMD_RE = /\bgit\s+(?:-[^\n|;&]*\s+)?commit\b/i;
+
+const GIT_PUSH_CMD_RE = /\bgit\s+(?:-[^\n|;&]*\s+)?push\b/i;
+
+const PACKAGE_INSTALL_CMD_RE =
+  /\b(?:npm\s+(?:i|install|ci)|pnpm\s+(?:i|install|add)|yarn\s+(?:install|add)|bun\s+(?:i|install|add)|pip3?\s+install|uv\s+(?:pip\s+install|add)|cargo\s+(?:install|add)|apt(?:-get)?\s+install|brew\s+install|dnf\s+install|pacman\s+-S|choco\s+install|winget\s+install)\b/i;
+
+const SEND_TOOL_NAME_RE =
+  /(?:^|[_.:-])(?:send|deliver|dispatch|email|mail|post|submit)(?:$|[_.:-])/i;
+
+const DEPLOY_TOOL_NAME_RE = /(?:^|[_.:-])(?:deploy|publish|release)(?:$|[_.:-])/i;
+
+const GIT_COMMIT_TOOL_NAME_RE = /(?:^|[_.:-])(?:git_commit|commit)(?:$|[_.:-])/i;
+
+const GIT_PUSH_TOOL_NAME_RE = /(?:^|[_.:-])(?:git_push|push)(?:$|[_.:-])/i;
+
+const PACKAGE_INSTALL_TOOL_NAME_RE = /(?:^|[_.:-])(?:install|install_package|package_install)(?:$|[_.:-])/i;
+
+const DRAFT_TOOL_NAME_RE =
+  /(?:^|[_.:-])(?:draft|create_draft|save_draft|compose|prepare|stage|queue_message|plan_mission)(?:$|[_.:-])/i;
+
+const FILE_WRITE_TOOL_NAME_RE =
+  /(?:^|[.:])(?:write_file|edit_file|save_file|create_file|patch_file|update_file|append_file|write|edit|save|create|patch)(?:_?file)?$/i;
+
+const FILE_DELETE_TOOL_NAME_RE =
+  /(?:^|[.:])(?:delete_file|remove_file|unlink_file|rm_file|tidy_storage|batch_organize)$/i;
+
+const FILE_READ_TOOL_NAME_RE = /(?:^|[.:])read_file$/i;
+
+const READ_ONLY_MCP_TOOL_RE =
+  /(?:^|\.)(?:list|get|read|search|find|fetch|query|inspect|describe|show|lookup|stat|count|check_status)[_-]/i;
+
+export function extractReceiptCounts(
+  lowerTool: string,
+  parsedInput: Record<string, unknown> | null,
+  rawInput: string,
+  result: string,
+  kinds: ReadonlySet<ReceiptActionKind>,
+): ReceiptCounts | undefined {
+  const counts: ReceiptCounts = {};
+
+  if (kinds.has("test_run")) {
+    const testFilesMatch = /\bTest\s+Files\s+(?:\d+\s+failed\s*\|\s*)?(\d+)\s+passed\b/i.exec(result);
+    if (testFilesMatch?.[1]) {
+      counts.testFilesPassed = Number.parseInt(testFilesMatch[1], 10);
+    }
+    const testsLineMatch =
+      /(?:^|\n)\s*Tests\s*:?\s*(?:\d+\s+failed\s*(?:\||,)\s*)?(\d+)\s+passed\b/i.exec(result) ??
+      /\b(\d+)\s+(?:[a-z][a-z0-9_-]*\s+){0,2}tests?\s+passed\b/i.exec(result) ??
+      /\bpassed\s*[:=]\s*(\d+)\b/i.exec(result) ??
+      /\b(\d+)\s+passing\b/i.exec(result);
+    if (testsLineMatch?.[1]) {
+      counts.testsPassed = Number.parseInt(testsLineMatch[1], 10);
+    } else {
+      // Fallback: match `<N> passed` NOT preceded by `Test Files`.
+      const strippedTestFiles = result.replace(/\bTest\s+Files[^\n]*/gi, "");
+      const barePassed = /\b(\d+)\s+passed\b/i.exec(strippedTestFiles);
+      if (barePassed?.[1]) {
+        counts.testsPassed = Number.parseInt(barePassed[1], 10);
+      }
+    }
+    const strippedFailFiles = result.replace(/\bTest\s+Files[^\n]*/gi, "");
+    const failedMatch =
+      /\b(\d+)\s+(?:unit\s+|integration\s+|e2e\s+)?(?:tests?\s+)?failed\b/i.exec(strippedFailFiles) ??
+      /\bfailed\s*[:=]\s*(\d+)\b/i.exec(strippedFailFiles) ??
+      /\b(\d+)\s+failing\b/i.exec(strippedFailFiles) ??
+      /\b(\d+)\s+(?:test\s+)?failures?\b/i.exec(strippedFailFiles);
+    if (failedMatch?.[1]) {
+      counts.testsFailed = Number.parseInt(failedMatch[1], 10);
+    } else if (
+      typeof counts.testsPassed === "number" &&
+      counts.testsPassed > 0 &&
+      /^exit\s+code\s+0\b/im.test(result)
+    ) {
+      counts.testsFailed = 0;
+    }
+    const explicitRunMatch =
+      /\b(?:ran|executed)\s+(\d+)\s+(?:[a-z][a-z0-9_-]*\s+){0,2}tests?\b/i.exec(result) ??
+      /\b(\d+)\s+total\b/i.exec(strippedFailFiles) ??
+      /(?:^|\n)\s*Tests\s*:?[^\n]*\((\d+)\)\s*$/im.exec(result);
+    if (explicitRunMatch?.[1]) {
+      counts.testsRun = Number.parseInt(explicitRunMatch[1], 10);
+    } else if (typeof counts.testsPassed === "number" && typeof counts.testsFailed === "number") {
+      counts.testsRun = counts.testsPassed + counts.testsFailed;
+    } else if (typeof counts.testsPassed === "number") {
+      counts.testsRun = counts.testsPassed;
+    } else if (typeof counts.testsFailed === "number") {
+      counts.testsRun = counts.testsFailed;
+    }
+  }
+
+  if (kinds.has("file_delete")) {
+    const delResMatch =
+      /\b(?:deleted|removed|erased|unlinked)\s+(\d+)\s+(?:[a-z][a-z0-9_-]*\s+){0,2}files?\b/i.exec(result) ??
+      /\b(\d+)\s+(?:[a-z][a-z0-9_-]*\s+){0,2}files?\s+(?:were\s+|have\s+been\s+)?(?:deleted|removed|erased|unlinked)\b/i.exec(result);
+    if (delResMatch?.[1]) {
+      counts.filesDeleted = Number.parseInt(delResMatch[1], 10);
+    } else {
+      const verboseRemoved = result.match(/^removed\s+['"`]/gim);
+      if (verboseRemoved && verboseRemoved.length > 0) {
+        counts.filesDeleted = verboseRemoved.length;
+      } else if (
+        FILE_DELETE_TOOL_NAME_RE.test(lowerTool) &&
+        lowerTool !== "batch_organize" &&
+        lowerTool !== "tidy_storage"
+      ) {
+        counts.filesDeleted = 1;
+      } else if (lowerTool === "run_command" || lowerTool === "remote") {
+        const cmd = typeof parsedInput?.["command"] === "string" ? parsedInput["command"] : rawInput;
+        const rmMatch = /^\s*(?:rm|unlink)\s+([^\n|;&]+)$/.exec(cmd.trim());
+        if (rmMatch?.[1] && !/-[a-zA-Z]*[rR]/.test(rmMatch[1]) && !/[*?[\]]/.test(rmMatch[1])) {
+          const args = rmMatch[1]
+            .trim()
+            .split(/\s+/)
+            .filter((tok) => tok.length > 0 && !tok.startsWith("-"));
+          if (args.length > 0) counts.filesDeleted = args.length;
+        }
+      }
+    }
+  }
+
+  if (kinds.has("file_write")) {
+    const createResMatch =
+      /\bcreated\s+(\d+)\s+(?:[a-z][a-z0-9_-]*\s+){0,2}files?\b/i.exec(result) ??
+      /\b(\d+)\s+(?:[a-z][a-z0-9_-]*\s+){0,2}files?\s+(?:were\s+|have\s+been\s+)?created\b/i.exec(result);
+    const writeResMatch =
+      /\b(?:wrote|written|saved|updated|modified)\s+(\d+)\s+(?:[a-z][a-z0-9_-]*\s+){0,2}files?\b/i.exec(result) ??
+      /\b(\d+)\s+(?:[a-z][a-z0-9_-]*\s+){0,2}files?\s+(?:were\s+|have\s+been\s+)?(?:wrote|written|saved|updated|modified)\b/i.exec(
+        result,
+      );
+    if (createResMatch?.[1]) {
+      const n = Number.parseInt(createResMatch[1], 10);
+      counts.filesCreated = n;
+      counts.filesWritten = n;
+    } else if (writeResMatch?.[1]) {
+      counts.filesWritten = Number.parseInt(writeResMatch[1], 10);
+    } else if (FILE_WRITE_TOOL_NAME_RE.test(lowerTool)) {
+      counts.filesWritten = 1;
+      counts.filesCreated = 1;
+    }
+  }
+
+  if (kinds.has("file_read")) {
+    const readResMatch =
+      /\b(?:read|checked|inspected|scanned)\s+(\d+)\s+(?:[a-z][a-z0-9_-]*\s+){0,2}files?\b/i.exec(result) ??
+      /\b(\d+)\s+(?:[a-z][a-z0-9_-]*\s+){0,2}files?\s+(?:were\s+|have\s+been\s+)?(?:read|checked|inspected|scanned)\b/i.exec(
+        result,
+      );
+    if (readResMatch?.[1]) {
+      counts.filesRead = Number.parseInt(readResMatch[1], 10);
+    } else if (FILE_READ_TOOL_NAME_RE.test(lowerTool)) {
+      counts.filesRead = 1;
+    }
+  }
+
+  return Object.keys(counts).length > 0 ? counts : undefined;
+}
+
+function parseCallInput(raw: string): Record<string, unknown> | null {
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    // Non-JSON or truncated input.
+  }
+  return null;
+}
+
+export function classifyReceiptEvidence(
+  tool: string,
+  parsedInput: Record<string, unknown> | null,
+  rawInput: string,
+  result: string,
+): {
+  actionKinds: ReceiptActionKind[];
+  targets: string[];
+  filePaths: string[];
+  serviceTargets: string[];
+  recipients: string[];
+  counts?: ReceiptCounts;
+  isSendTool: boolean;
+} {
+  const kinds = new Set<ReceiptActionKind>();
+  const targets = new Set<string>();
+  const filePaths = new Set<string>();
+  const serviceTargets = new Set<string>();
+  const recipients = new Set<string>();
+  const lowerTool = tool.toLowerCase();
+  const actionArg =
+    typeof parsedInput?.["action"] === "string" ? parsedInput["action"].trim().toLowerCase() : "";
+
+  for (const key of ["path", "file", "filePath", "filename", "dest", "destination", "target"]) {
+    const val = parsedInput?.[key];
+    if (typeof val === "string" && val.trim()) {
+      addPathTargets(targets, filePaths, val);
+    }
+  }
+  for (const key of ["to", "recipient", "recipients", "cc", "bcc", "email", "contact", "channel", "handle", "user"]) {
+    const val = parsedInput?.[key];
+    if (val !== undefined) {
+      addRecipientTokens(recipients, val);
+      if (typeof val === "string" && val.trim()) {
+        targets.add(normalizeTargetToken(val).slice(0, 120));
+      }
+    }
+  }
+  for (const key of ["machine", "service", "name", "id", "query", "text", "title", "entry"]) {
+    const val = parsedInput?.[key];
+    if (typeof val === "string" && val.trim()) {
+      const norm = normalizeTargetToken(val).slice(0, 120);
+      targets.add(norm);
+      if (key === "service") serviceTargets.add(norm);
+    }
+  }
+  for (const extracted of extractRawFileTargetsFromText(result)) {
+    addPathTargets(targets, filePaths, extracted);
+  }
+
+  let isSendTool = false;
+
+  if (lowerTool === "run_command" || lowerTool === "remote") {
+    const isRemoteReadFile = lowerTool === "remote" && actionArg === "read_file";
+    const isRemoteReadOnly =
+      lowerTool === "remote" &&
+      (actionArg === "list" || actionArg === "read_file" || actionArg === "backups");
+    const isRemoteWrite = lowerTool === "remote" && (actionArg === "write_file" || actionArg === "restore");
+    if (isRemoteReadOnly) {
+      if (isRemoteReadFile) kinds.add("file_read");
+      kinds.add("read_only");
+    } else if (isRemoteWrite) {
+      kinds.add("file_write");
+      kinds.add("command");
+    } else {
+      const cmd =
+        typeof parsedInput?.["command"] === "string" ? parsedInput["command"] : rawInput;
+      kinds.add("command");
+      if (cmd.trim()) {
+        targets.add(normalizeTargetToken(cmd).slice(0, 200));
+        for (const f of extractRawFileTargetsFromText(cmd)) {
+          addPathTargets(targets, filePaths, f);
+        }
+      }
+      if (TEST_CMD_RE.test(cmd)) kinds.add("test_run");
+      if (BUILD_CMD_RE.test(cmd)) kinds.add("build_run");
+      const svcCmds = extractServiceCommandsFromShell(cmd);
+      for (const sc of svcCmds) {
+        kinds.add(sc.kind);
+        if (sc.service) {
+          serviceTargets.add(sc.service);
+          targets.add(sc.service);
+        }
+      }
+      if (FILE_WRITE_CMD_RE.test(cmd)) kinds.add("file_write");
+      if (FILE_DELETE_CMD_RE.test(cmd)) kinds.add("file_delete");
+      if (DEPLOY_CMD_RE.test(cmd)) kinds.add("deploy");
+      if (GIT_COMMIT_CMD_RE.test(cmd)) kinds.add("git_commit");
+      if (GIT_PUSH_CMD_RE.test(cmd)) kinds.add("git_push");
+      if (PACKAGE_INSTALL_CMD_RE.test(cmd)) kinds.add("package_install");
+      if (/\b(?:send|curl\s+-X\s+POST)\b/i.test(cmd)) {
+        kinds.add("message_send");
+      }
+    }
+  } else if (FILE_READ_TOOL_NAME_RE.test(lowerTool)) {
+    kinds.add("file_read");
+    kinds.add("read_only");
+  } else if (READ_ONLY_TOOLS.has(lowerTool) || READ_ONLY_MCP_TOOL_RE.test(lowerTool)) {
+    kinds.add("read_only");
+  } else if (
+    (lowerTool === "agenda" && (actionArg === "" || actionArg === "list")) ||
+    (lowerTool === "reminders" && (actionArg === "" || actionArg === "list")) ||
+    (lowerTool === "phone" && actionArg === "list") ||
+    (lowerTool === "windows" && actionArg === "list") ||
+    (lowerTool === "sound" && (actionArg === "get_volume" || actionArg === "now_playing")) ||
+    (lowerTool === "clipboard" && actionArg === "read")
+  ) {
+    kinds.add("read_only");
+  } else if (FILE_WRITE_TOOL_NAME_RE.test(lowerTool)) {
+    kinds.add("file_write");
+  } else if (FILE_DELETE_TOOL_NAME_RE.test(lowerTool)) {
+    kinds.add("file_delete");
+    if (lowerTool === "batch_organize" || lowerTool === "tidy_storage") {
+      kinds.add("file_write");
+    }
+  } else if (
+    lowerTool === "set_reminder" ||
+    lowerTool === "reminders" ||
+    lowerTool === "agenda"
+  ) {
+    kinds.add("reminder_create");
+  } else if (lowerTool === "remember" || lowerTool === "deck_log") {
+    kinds.add("note_save");
+  } else if (lowerTool === "forget") {
+    kinds.add("note_delete");
+  } else if (lowerTool === "spawn_isolated_worker") {
+    kinds.add("command");
+    kinds.add("file_write");
+    kinds.add("test_run");
+    kinds.add("build_run");
+  } else if (DRAFT_TOOL_NAME_RE.test(lowerTool)) {
+    kinds.add("other");
+  } else if (DEPLOY_TOOL_NAME_RE.test(lowerTool)) {
+    kinds.add("deploy");
+    kinds.add("command");
+  } else if (GIT_COMMIT_TOOL_NAME_RE.test(lowerTool)) {
+    kinds.add("git_commit");
+  } else if (GIT_PUSH_TOOL_NAME_RE.test(lowerTool)) {
+    kinds.add("git_push");
+  } else if (PACKAGE_INSTALL_TOOL_NAME_RE.test(lowerTool)) {
+    kinds.add("package_install");
+  } else if (lowerTool === "phone" || SEND_TOOL_NAME_RE.test(lowerTool)) {
+    isSendTool = true;
+    kinds.add("message_send");
+    if (lowerTool === "phone") {
+      recipients.add("phone");
+    }
+    extractReceiptRecipientsFromResult(result, recipients);
+  } else if (/(?:test|spec)/i.test(lowerTool)) {
+    kinds.add("test_run");
+  } else if (/(?:build|compile)/i.test(lowerTool)) {
+    kinds.add("build_run");
+  } else if (/(?:^|[_.:-])(?:stop_service|service_stop|stop_daemon|stop_server|stop_container|kill_service)/i.test(lowerTool)) {
+    kinds.add("service_stop");
+  } else if (/(?:^|[_.:-])(?:start_service|service_start|start_daemon|start_server|start_container)/i.test(lowerTool)) {
+    kinds.add("service_start");
+  } else if (/(?:^|[_.:-])(?:reload_service|service_reload|reload_daemon|reload_server)/i.test(lowerTool)) {
+    kinds.add("service_reload");
+  } else if (/(?:restart|service|daemon|container)/i.test(lowerTool)) {
+    if (actionArg === "stop" || actionArg === "kill") kinds.add("service_stop");
+    else if (actionArg === "start") kinds.add("service_start");
+    else if (actionArg === "reload") kinds.add("service_reload");
+    else kinds.add("service_restart");
+  } else {
+    kinds.add("other");
+  }
+
+  const counts = extractReceiptCounts(lowerTool, parsedInput, rawInput, result, kinds);
+
+  return {
+    actionKinds: [...kinds],
+    targets: [...targets],
+    filePaths: [...filePaths],
+    serviceTargets: [...serviceTargets],
+    recipients: [...recipients],
+    ...(counts ? { counts } : {}),
+    isSendTool,
+  };
+}
+
+/** Synthesizes cryptographically hashed `VerifiedToolReceipt`s from executed `TracedCall`s. */
+export function buildToolReceiptsFromCalls(
+  calls: readonly TracedCall[],
+  nowIso = new Date().toISOString(),
+  options: { dryRun?: boolean } = {},
+): VerifiedToolReceipt[] {
+  return calls.map((call, idx) => {
+    const argsHashSha256 = sha256Hex(call.input || "{}");
+    const parsedInput = parseCallInput(call.input || "{}");
+    const evidence = classifyReceiptEvidence(call.tool, parsedInput, call.input || "", call.result);
+    const assertions: PostConditionAssertion[] = [];
+    let postConditionStatus: VerifiedToolReceipt["postConditionStatus"] = "unverified";
+    const isDryRun = options.dryRun === true || DRY_RUN_OUTPUT_RE.test(call.result);
+
+    if (call.outcome === "failed" || call.outcome === "declined" || call.outcome === "refused") {
+      postConditionStatus = "failed";
+      assertions.push({
+        check: "tool_outcome",
+        passed: false,
+        detail: `tool ended with outcome=${call.outcome}`,
+      });
+    } else if (isDryRun) {
+      postConditionStatus = "dry_run";
+      assertions.push({
+        check: "not_dry_run",
+        passed: false,
+        detail: "dry-run simulation only; no real state changed",
+      });
+    } else if (call.tool === "run_command" || call.tool === "remote") {
+      const cmd =
+        typeof parsedInput?.["command"] === "string" ? parsedInput["command"] : call.input;
+      const check = verifyCommandPostCondition(cmd, call.result);
+      assertions.push(...check.assertions);
+      postConditionStatus = check.passed ? "verified" : "failed";
+    } else if (call.outcome === "done") {
+      const resultFailed = /^(?:that failed:|error:|failed to\b|could not\b|permission denied|exit code [1-9])/i.test(
+        call.result.trim(),
+      );
+      const draftOnly = evidence.isSendTool && DRAFT_ONLY_OUTPUT_RE.test(call.result);
+      if (resultFailed) {
+        assertions.push({
+          check: "tool_output_ok",
+          passed: false,
+          detail: "tool output reported failure",
+        });
+        postConditionStatus = "failed";
+      } else if (draftOnly) {
+        assertions.push({
+          check: "verified_delivery",
+          passed: false,
+          detail: "message was drafted/queued only, not verified sent",
+        });
+        postConditionStatus = "unverified";
+      } else {
+        assertions.push({
+          check: "tool_output_ok",
+          passed: true,
+          detail: "tool succeeded",
+        });
+        postConditionStatus = "verified";
+      }
+    }
+
+    return finalizeReceipt({
+      receiptId: `rcpt_${idx + 1}_${argsHashSha256.slice(0, 8)}`,
+      tool: call.tool,
+      argsHashSha256,
+      callOutcome: call.outcome,
+      postConditionStatus,
+      assertions,
+      stateDiffSummary: `${call.tool}: ${postConditionStatus} (${call.result.slice(0, 120).replace(/\s+/g, " ")})`,
+      recordedAtIso: nowIso,
+      actionKinds: evidence.actionKinds,
+      ...(evidence.targets.length > 0 ? { targets: evidence.targets } : {}),
+      ...(evidence.filePaths.length > 0 ? { filePaths: evidence.filePaths } : {}),
+      ...(evidence.serviceTargets.length > 0 ? { serviceTargets: evidence.serviceTargets } : {}),
+      ...(evidence.recipients.length > 0 ? { recipients: evidence.recipients } : {}),
+      ...(evidence.counts ? { counts: evidence.counts } : {}),
+      ...(isDryRun ? { dryRun: true } : {}),
+    });
+  });
+}

@@ -12,6 +12,16 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { copyFile, mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
+import {
+  createBinaryDeltaPatch,
+  generateMacDeltaFeed as buildSignedMacDeltaFeed,
+  signMacDeltaPackage,
+  type MacDeltaEntry,
+  type SignedMacDeltaFeed,
+  type UnsignedMacDeltaFeed,
+} from "../src/core/signedUpdater.ts";
+
+export { buildSignedMacDeltaFeed as generateMacDeltaFeed };
 
 const ROOT = resolve(import.meta.dirname, "..");
 
@@ -100,6 +110,12 @@ export function buildEffectiveElectronBuilderConfig(
       }
     }
 
+    if (opts.stripAzureSignOptions && topSection === "appx") {
+      if (/^\s+publisher:\s*["']?\$\{env\.AZURE_CODE_SIGNING_PUBLISHER\}["']?\s*$/.test(line)) {
+        continue;
+      }
+    }
+
     if (opts.disableMacNotarize && topSection === "mac") {
       const notarizeMatch = /^(\s+)notarize:\s*true(\s*(?:#.*)?)$/.exec(line);
       if (notarizeMatch) {
@@ -145,10 +161,154 @@ function readManifestVersion(path: string, fallback = "0.1.0"): string {
   }
 }
 
+export interface MacDeepSignCommandSpec {
+  readonly signDarwinHands: readonly string[];
+  readonly verifyDarwinHands: readonly string[];
+  readonly verifyBundledDarwinHands: readonly string[];
+  readonly verifyAppBundle: readonly string[];
+  readonly assessGatekeeper: readonly string[];
+  readonly validateStapler: readonly string[];
+}
+
+/**
+ * Produces the deterministic macOS deep-signing + Hardened Runtime + notarization stapling
+ * command set for `darwin-hands`, the packaged `.app` bundle, and `.dmg` installer.
+ */
+export function buildMacDeepSignCommands(input: {
+  signIdentity: string;
+  darwinHandsPath: string;
+  appBundlePath: string;
+  entitlementsPath?: string;
+  dmgPath: string;
+}): MacDeepSignCommandSpec {
+  const entitlements = input.entitlementsPath ?? "build/entitlements.mac.plist";
+  const bundledDarwinHands = join(
+    input.appBundlePath,
+    "Contents",
+    "Resources",
+    "hands",
+    "darwin-hands-native",
+    "bin",
+    "darwin-hands",
+  );
+  return {
+    signDarwinHands: [
+      "codesign",
+      "--force",
+      "--options",
+      "runtime",
+      "--timestamp",
+      "--entitlements",
+      entitlements,
+      "--sign",
+      input.signIdentity,
+      input.darwinHandsPath,
+    ],
+    verifyDarwinHands: ["codesign", "--verify", "--strict", "--verbose=2", input.darwinHandsPath],
+    verifyBundledDarwinHands: [
+      "codesign",
+      "--verify",
+      "--strict",
+      "--verbose=2",
+      bundledDarwinHands,
+    ],
+    verifyAppBundle: [
+      "codesign",
+      "--verify",
+      "--deep",
+      "--strict",
+      "--verbose=2",
+      input.appBundlePath,
+    ],
+    assessGatekeeper: [
+      "spctl",
+      "--assess",
+      "--type",
+      "execute",
+      "--verbose=4",
+      input.appBundlePath,
+    ],
+    validateStapler: ["xcrun", "stapler", "validate", input.dmgPath],
+  };
+}
+
+/**
+ * Generates a Squirrel.Mac `BinaryDelta` feed (and optional `.delta` patch file from a prior
+ * `.zip` release) on disk for a packaged macOS architecture.
+ */
+export async function generateMacDeltaFeedFromFiles(input: {
+  version: string;
+  arch: "arm64" | "x64";
+  sequenceNumber: number;
+  fullZipPath: string;
+  fullZipUrl: string;
+  previousZipPath?: string;
+  previousVersion?: string;
+  deltaUrl?: string;
+  deltaOutPath?: string;
+  feedOutPath?: string;
+  privateKeyPem?: string;
+  releaseNotes?: string;
+}): Promise<{
+  feed: UnsignedMacDeltaFeed | SignedMacDeltaFeed;
+  deltaWrittenPath: string | null;
+  feedWrittenPath: string | null;
+}> {
+  const targetBytes = await readFile(input.fullZipPath);
+  const fullZipSha256 = createHash("sha256").update(targetBytes).digest("hex");
+  const deltas: MacDeltaEntry[] = [];
+  let deltaWrittenPath: string | null = null;
+
+  if (input.previousZipPath && input.previousVersion && input.deltaUrl) {
+    const baseBytes = await readFile(input.previousZipPath);
+    const patchBytes = createBinaryDeltaPatch(baseBytes, targetBytes);
+    const deltaSha256 = createHash("sha256").update(patchBytes).digest("hex");
+    if (input.deltaOutPath) {
+      await mkdir(resolve(input.deltaOutPath, ".."), { recursive: true });
+      await writeFile(input.deltaOutPath, patchBytes);
+      deltaWrittenPath = input.deltaOutPath;
+    }
+    const deltaSignature = input.privateKeyPem
+      ? signMacDeltaPackage(patchBytes, input.privateKeyPem)
+      : undefined;
+    deltas.push({
+      fromVersion: input.previousVersion,
+      deltaUrl: input.deltaUrl,
+      deltaSha256,
+      deltaSizeBytes: patchBytes.byteLength,
+      ...(deltaSignature ? { deltaSignature } : {}),
+    });
+  }
+
+  const baseFeedInput = {
+    version: input.version,
+    arch: input.arch,
+    sequenceNumber: input.sequenceNumber,
+    fullZipUrl: input.fullZipUrl,
+    fullZipSha256,
+    fullZipSizeBytes: targetBytes.byteLength,
+    deltas,
+    ...(input.releaseNotes ? { releaseNotes: input.releaseNotes } : {}),
+  };
+  const feed: UnsignedMacDeltaFeed | SignedMacDeltaFeed = input.privateKeyPem
+    ? buildSignedMacDeltaFeed({ ...baseFeedInput, privateKeyPem: input.privateKeyPem })
+    : buildSignedMacDeltaFeed(baseFeedInput);
+
+  let feedWrittenPath: string | null = null;
+  if (input.feedOutPath) {
+    await mkdir(resolve(input.feedOutPath, ".."), { recursive: true });
+    await writeFile(input.feedOutPath, `${JSON.stringify(feed, null, 2)}\n`, "utf8");
+    feedWrittenPath = input.feedOutPath;
+  }
+
+  return { feed, deltaWrittenPath, feedWrittenPath };
+}
+
 async function main(): Promise<void> {
   const dryRun = process.argv.includes("--dry-run");
   const generateChecksums = process.argv.includes("--checksums");
   const includeRpm = process.argv.includes("--rpm");
+  const includeMsix = process.argv.includes("--msix");
 
   const defaultPlatform: ReleasePlatform =
     process.platform === "win32" ? "win" : process.platform === "darwin" ? "mac" : "linux";
@@ -244,6 +404,9 @@ async function main(): Promise<void> {
         ? [
             `dist/Astra Navi Desktop Setup ${pkgVersion}.exe`,
             `dist/Astra Navi Desktop ${pkgVersion}.exe`,
+            ...(includeMsix
+              ? [`dist/AstraNaviDesktop_${pkgVersion.replace(/-.*$/, "")}.0_${arch ?? "x64"}.msix`]
+              : []),
           ]
         : []),
       ...(platform === "mac" || platform === "all"
@@ -301,6 +464,7 @@ async function main(): Promise<void> {
   const builderArgs = ["--config", configArg, "--publish", "never"];
   const archArgs: string[] = arch === "arm64" ? ["--arm64"] : arch === "x64" ? ["--x64"] : [];
   const linuxTargets = includeRpm ? ["AppImage", "deb", "rpm"] : ["AppImage", "deb"];
+  const winTargets = includeMsix ? ["nsis", "portable", "appx"] : ["nsis", "portable"];
 
   if (stage === "unpacked") {
     if (platform === "linux") builderArgs.push("--linux", "--dir", ...archArgs);
@@ -328,19 +492,18 @@ async function main(): Promise<void> {
     }
     if (platform === "linux") builderArgs.push("--linux", ...linuxTargets, ...archArgs);
     else if (platform === "mac") builderArgs.push("--mac", "dmg", "zip", ...archArgs);
-    else builderArgs.push("--win", "nsis", "portable", ...archArgs);
+    else builderArgs.push("--win", ...winTargets, ...archArgs);
     builderArgs.push("--prepackaged", prepackagedDir);
   } else {
     if (platform === "linux") builderArgs.push("--linux", ...linuxTargets, ...archArgs);
-    else if (platform === "win") builderArgs.push("--win", "nsis", "portable", ...archArgs);
+    else if (platform === "win") builderArgs.push("--win", ...winTargets, ...archArgs);
     else if (platform === "mac") builderArgs.push("--mac", "dmg", "zip", ...archArgs);
     else {
       builderArgs.push(
         "--linux",
         ...linuxTargets,
         "--win",
-        "nsis",
-        "portable",
+        ...winTargets,
         "--mac",
         "dmg",
         "zip",

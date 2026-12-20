@@ -146,8 +146,11 @@ describe("Phase 3 Track 3 (T-3a): Zero-Network Release-Readiness Guardrails", ()
   it("passes all 7/7 offline release-readiness gates (incl. doc-counts) on the live repository via API and CLI", async () => {
     const report = await verifyReleaseReadiness({ rootDir: REPO_ROOT });
     expect(report.ok, JSON.stringify(report.checks, null, 2)).toBe(true);
-    expect(report.passed).toBe(7);
-    expect(report.total).toBe(7);
+    expect(report.passed).toBe(10);
+    expect(report.total).toBe(10);
+    expect(report.checks.find((c) => c.id === "stale_attestation")?.ok).toBe(true);
+    expect(report.checks.find((c) => c.id === "catalog-pins")?.ok).toBe(true);
+    expect(report.checks.find((c) => c.id === "claims-honesty")?.ok).toBe(true);
 
     const { stdout } = await execFileAsync(
       process.execPath,
@@ -156,8 +159,8 @@ describe("Phase 3 Track 3 (T-3a): Zero-Network Release-Readiness Guardrails", ()
     );
     const cliReport = JSON.parse(stdout) as { ok: boolean; passed: number; total: number };
     expect(cliReport.ok).toBe(true);
-    expect(cliReport.passed).toBe(7);
-    expect(cliReport.total).toBe(7);
+    expect(cliReport.passed).toBe(10);
+    expect(cliReport.total).toBe(10);
   });
 
   it("detects Windows Authenticode & macOS notarization signing env hooks cleanly", () => {

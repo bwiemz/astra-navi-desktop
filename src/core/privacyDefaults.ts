@@ -512,3 +512,173 @@ export function isBankingUrl(rawUrl: string): boolean {
   const host = extractHostnameFromUrlLike(rawUrl);
   return host !== null && isBankingHostname(host);
 }
+
+const SENSITIVE_MODAL_TITLE_RE =
+  /\b(?:user[\s-]+account[\s-]+control|uac|authentication[\s-]+required|polkit|pkexec|sudo[\s-]+password|authorize[\s-]+payment|confirm[\s-]+payment|wire[\s-]+transfer|checkout|credit[\s-]+card|enter[\s-]+password|keychain[\s-]+access|kwallet|unlock[\s-]+keyring|two[\s-]+factor|2fa[\s-]+verification|verify[\s-]+your[\s-]+identity|sign[\s-]+in[\s-]+to[\s-]+bank|banking|consent\.exe)\b/i;
+
+const SENSITIVE_MODAL_CJK_RE =
+  /(?:管理者パスワード|パスワード|認証が必要|本人確認|二段階認証|支払い|決済|銀行|振込|送金|クレジットカード|管理员|密码|密碼|支付|付款|银行|銀行|转账|轉帳|身份验证|身份驗證|授权|授權|信用卡)/;
+
+const SENSITIVE_MODAL_APP_RE =
+  /\b(?:polkit|pkexec|kdesu|gksu|pinentry|ssh-askpass|consent\.exe|uac|kwallet|gnome-keyring|keepass|1password|bitwarden|seahorse|credentialuibroker)\b/i;
+
+const SENSITIVE_MODAL_INVISIBLE_OR_BIDI_RE = /[\u00AD\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g;
+
+function normalizeSensitiveModalText(raw: string | null | undefined): string {
+  return (raw ?? "").normalize("NFKC").replace(SENSITIVE_MODAL_INVISIBLE_OR_BIDI_RE, "").trim();
+}
+
+/**
+ * Canonical fail-closed detector for unexpected UAC / Polkit / sudo / password-manager /
+ * private / banking / payment / EN+JA+ZH CJK modals (NFKC & zero-width/BiDi hardened).
+ * Shared by `actionTransaction.ts` and `coactRouter.ts` with zero circular imports.
+ */
+export function detectSensitiveModalWindow(
+  window: { readonly app?: string | null; readonly title?: string | null; readonly dialog?: boolean } | null | undefined,
+  extraTextLines: readonly string[] = [],
+): { detected: boolean; reason: string } {
+  if (window) {
+    const title = normalizeSensitiveModalText(window.title);
+    const app = normalizeSensitiveModalText(window.app);
+    if (title && isBankingWindowTitle(title)) {
+      return {
+        detected: true,
+        reason: `Unexpected banking/financial window "${title.slice(0, 80)}" intercepted focus.`,
+      };
+    }
+    if (title && isPrivateWindowTitle(title)) {
+      return {
+        detected: true,
+        reason: `Unexpected private/incognito window "${title.slice(0, 80)}" intercepted focus.`,
+      };
+    }
+    if (app && isPrivateAppName(app)) {
+      return {
+        detected: true,
+        reason: `Unexpected password manager / private app "${app.slice(0, 80)}" intercepted focus.`,
+      };
+    }
+    if (
+      SENSITIVE_MODAL_APP_RE.test(app) ||
+      SENSITIVE_MODAL_TITLE_RE.test(title) ||
+      SENSITIVE_MODAL_CJK_RE.test(title) ||
+      SENSITIVE_MODAL_CJK_RE.test(app)
+    ) {
+      return {
+        detected: true,
+        reason: `Unexpected UAC/auth/payment modal detected (${app || "modal"}: "${title.slice(0, 80)}").`,
+      };
+    }
+  }
+  for (const rawLine of extraTextLines) {
+    const line = normalizeSensitiveModalText(rawLine);
+    if (SENSITIVE_MODAL_TITLE_RE.test(line) || SENSITIVE_MODAL_CJK_RE.test(line)) {
+      return {
+        detected: true,
+        reason: `Unexpected UAC/auth/payment prompt appeared in UI text ("${line.slice(0, 80)}").`,
+      };
+    }
+  }
+  return { detected: false, reason: "" };
+}
+
+/**
+ * Canonical credential, token, and secret filesystem path patterns shared across
+ * `pathRiskRules.ts` (`isSensitivePath` / `isPrivatePath`), `permissions.ts`,
+ * `dataRoutingPolicy.ts`, and `exclusionPolicy.ts`.
+ *
+ * Covers AI-tool auth caches/stores, DB/package/cloud/git credential files,
+ * keyrings, private keys, and `.env*` secrets while excluding ML tokenizer
+ * metadata (`tokenizer.json`, `tokenizer_config.json`, `special_tokens_map.json`,
+ * `added_tokens.json`).
+ */
+export const CANONICAL_CREDENTIAL_PATH_PATTERNS: readonly RegExp[] = [
+  // AI CLI / SDK / model-hub credential directories & token caches
+  /(^|\/)\.cache\/huggingface(\/|$)/i,
+  /(^|\/)\.huggingface(\/|$)/i,
+  /(^|\/)\.codex(\/|$)/i,
+  /(^|\/)\.claude(\/|$)/i,
+  /(^|\/)\.gemini(\/|$)/i,
+  /(^|\/)\.openai(\/|$)/i,
+  /(^|\/)\.anthropic(\/|$)/i,
+  // DB, net, package-registry, VCS, cloud & secret-manager dotfiles/dirs
+  /(^|\/)\.(my\.cnf|pgpass|netrc|npmrc|pypirc|git-credentials|vault-token|terraformrc|s3cfg)$/i,
+  /(^|\/)\.(boto|rclone|terraform\.d)(\/|$)/i,
+  /(^|\/)\.rclone\.conf$/i,
+  /(^|\/)\.docker\/config\.json$/i,
+  /(^|\/)\.(aws|azure|kube)(\/|$)/i,
+  /(^|\/)\.cargo\/credentials[^/]*$/i,
+  /(^|\/)\.config\/(anthropic|gh|glab-cli|gcloud|rclone|hub)(\/|$)/i,
+  /(^|\/)\.local\/share\/keyrings(\/|$)/i,
+  // Generic auth/credential/token filenames (excluding HF tokenizer metadata files)
+  /(^|\/)auth\.json$/i,
+  /(^|\/)credentials\.json$/i,
+  /(^|\/)oauth_creds\.json$/i,
+  /(^|\/)(?!(?:tokenizer(?:_config)?|special_tokens_map|added_tokens)\.json$)[^/]*token[^/]*\.json$/i,
+  /(^|\/)huggingface\/token$/i,
+  // Keys, certificates, password databases, and environment secret files
+  /(^|\/)\.env(\.[\w.-]+)?$/i,
+  /\.(pem|key|p12|pfx|kdbx)$/i,
+];
+
+/** Canonical secret-directory globs for `ExclusionPolicy` locked default rules. */
+export const CANONICAL_LOCKED_SECRET_DIR_GLOBS: readonly string[] = [
+  "**/.ssh/**",
+  "**/.gnupg/**",
+  "**/.aws/**",
+  "**/.azure/**",
+  "**/.kube/**",
+  "**/.password-store/**",
+  "**/.cache/huggingface/**",
+  "**/.huggingface/**",
+  "**/.codex/**",
+  "**/.claude/**",
+  "**/.gemini/**",
+  "**/.openai/**",
+  "**/.anthropic/**",
+  "**/.terraform.d/**",
+  "**/.rclone/**",
+  "**/.boto/**",
+  "**/.config/gh/**",
+  "**/.config/glab-cli/**",
+  "**/.config/gcloud/**",
+  "**/.config/rclone/**",
+  "**/.local/share/keyrings/**",
+];
+
+/** Canonical secret-file globs for `ExclusionPolicy` locked default rules. */
+export const CANONICAL_LOCKED_SECRET_FILE_GLOBS: readonly string[] = [
+  "**/.env",
+  "**/.env.*",
+  "**/*.pem",
+  "**/*.key",
+  "**/*.p12",
+  "**/*.pfx",
+  "**/*.kdbx",
+  "**/*.age",
+  "**/id_rsa",
+  "**/id_rsa.*",
+  "**/id_ed25519",
+  "**/id_ed25519.*",
+  "**/id_ecdsa",
+  "**/id_ecdsa.*",
+  "**/.my.cnf",
+  "**/.pgpass",
+  "**/.netrc",
+  "**/.npmrc",
+  "**/.pypirc",
+  "**/.git-credentials",
+  "**/.vault-token",
+  "**/.s3cfg",
+  "**/.boto",
+  "**/.rclone.conf",
+  "**/.docker/config.json",
+  "**/.cargo/credentials",
+  "**/.cargo/credentials.*",
+  "**/auth.json",
+  "**/credentials.json",
+  "**/oauth_creds.json",
+  "**/token.json",
+  "**/tokens.json",
+  "**/huggingface/token",
+];

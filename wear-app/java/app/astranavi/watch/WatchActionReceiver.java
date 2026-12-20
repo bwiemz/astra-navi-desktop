@@ -4,6 +4,7 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.util.Log;
+import org.json.JSONObject;
 
 /**
  * Non-exported receiver executing one-tap Watch Tile Approve / Deny and PTT dispatches
@@ -13,10 +14,15 @@ public final class WatchActionReceiver extends BroadcastReceiver {
     private static final String TAG = "AstraWatchAction";
     static final String ACTION_APPROVE = "app.astranavi.watch.ACTION_APPROVE";
     static final String ACTION_DECIDE_RECOVERY = "app.astranavi.watch.ACTION_DECIDE_RECOVERY";
+    static final String ACTION_DISMISS = "app.astranavi.watch.ACTION_DISMISS";
+    static final String ACTION_PRESENCE_HEARTBEAT = "app.astranavi.watch.ACTION_PRESENCE_HEARTBEAT";
     static final String ACTION_PTT = "app.astranavi.watch.ACTION_PTT";
     static final String ACTION_RELAY_FALLBACK = "app.astranavi.watch.ACTION_RELAY_FALLBACK";
     static final String EXTRA_APPROVAL_ID = "approval_id";
     static final String EXTRA_PROPOSAL_ID = "proposal_id";
+    static final String EXTRA_NOTIFICATION_ID = "notification_id";
+    static final String EXTRA_APPROVAL_TOKEN_JSON = "approval_token_json";
+    static final String EXTRA_WRIST_ON = "wrist_on";
     static final String EXTRA_ALLOW = "allow";
     static final String EXTRA_PC_ONLY = "pc_only";
     static final String EXTRA_TEXT = "text";
@@ -53,8 +59,15 @@ public final class WatchActionReceiver extends BroadcastReceiver {
                                 } else if (ACTION_APPROVE.equals(action)) {
                                     String id = intent.getStringExtra(EXTRA_APPROVAL_ID);
                                     boolean allow = intent.getBooleanExtra(EXTRA_ALLOW, false);
+                                    JSONObject tokenJson =
+                                            parseTokenJson(
+                                                    intent.getStringExtra(EXTRA_APPROVAL_TOKEN_JSON));
                                     WatchStationClient.ApprovalResult res =
-                                            WatchStationClient.respondApproval(context, id, allow);
+                                            tokenJson != null
+                                                    ? WatchStationClient.respondApprovalWithToken(
+                                                            context, id, allow, tokenJson)
+                                                    : WatchStationClient.respondApproval(
+                                                            context, id, allow);
                                     if (res.ok) WatchHaptics.vibrateTapConfirm(context);
                                     Log.i(
                                             TAG,
@@ -68,6 +81,29 @@ public final class WatchActionReceiver extends BroadcastReceiver {
                                                     + res.httpStatus
                                                     + " code="
                                                     + res.errorCode);
+                                } else if (ACTION_DISMISS.equals(action)) {
+                                    String notifId = intent.getStringExtra(EXTRA_NOTIFICATION_ID);
+                                    boolean synced =
+                                            WatchStationClient.sendContinuityDismiss(
+                                                    context, notifId);
+                                    if (!synced) {
+                                        WearPhoneRelayClient.relayDismiss(context, notifId);
+                                    }
+                                    WatchHaptics.vibrateTapConfirm(context);
+                                    Log.i(
+                                            TAG,
+                                            "WatchAction dismiss id="
+                                                    + notifId
+                                                    + " directSynced="
+                                                    + synced);
+                                } else if (ACTION_PRESENCE_HEARTBEAT.equals(action)) {
+                                    boolean wristOn = intent.getBooleanExtra(EXTRA_WRIST_ON, true);
+                                    boolean ok =
+                                            WatchStationClient.sendWatchPresenceHeartbeat(
+                                                    context, wristOn);
+                                    if (!ok) {
+                                        WearPhoneRelayClient.relayPresence(context, wristOn);
+                                    }
                                 } else if (ACTION_PTT.equals(action)) {
                                     String text = intent.getStringExtra(EXTRA_TEXT);
                                     WatchStationClient.PttResult res =
@@ -100,6 +136,10 @@ public final class WatchActionReceiver extends BroadcastReceiver {
                                     } else if ("ptt".equals(op)) {
                                         WearPhoneRelayClient.relayPttText(
                                                 context, intent.getStringExtra(EXTRA_TEXT));
+                                    } else if ("dismiss".equals(op)) {
+                                        WearPhoneRelayClient.relayDismiss(
+                                                context,
+                                                intent.getStringExtra(EXTRA_NOTIFICATION_ID));
                                     }
                                 }
                             } finally {
@@ -109,5 +149,14 @@ public final class WatchActionReceiver extends BroadcastReceiver {
                         "astra-watch-action");
         t.setDaemon(true);
         t.start();
+    }
+
+    private static JSONObject parseTokenJson(String raw) {
+        if (raw == null || raw.trim().isEmpty()) return null;
+        try {
+            return new JSONObject(raw.trim());
+        } catch (Exception ignored) {
+            return null;
+        }
     }
 }

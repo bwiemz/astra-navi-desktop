@@ -930,6 +930,46 @@ describe("S-1: Hardened CompanionStateStore, [rapport] aside, persona.ts, and su
     await cloudBrain.dispose();
   });
 
+  it("gives a background job's turn no [rapport], whether queued with an id (`queue:<id>`) or without (`queue`)", async () => {
+    const dir = await makeTempDir("astra-s1-brain-rapport-queue-");
+    const env = makeEnv(dir);
+    await mkdir(env.workspace, { recursive: true });
+    const config = new ConfigStore(join(dir, "config.json"));
+    await config.load();
+    const memory = new MemoryStore(join(dir, "memory.json"));
+    const companion = new CompanionStateStore(join(dir, "companion-state.json"));
+    await companion.update({
+      mood: "playful",
+      recentTopic: "Shaders",
+      readOutsideText: false,
+      turnOfferedMcp: false,
+      visualTaint: false,
+    });
+    const rig = makeStubEngine({ onPrompt: async () => "[[happy]] On it." });
+    const brain = new Brain({
+      config,
+      memory,
+      companionState: companion,
+      environment: env,
+      engine: rig.engine,
+      historyFile: join(dir, "history.json"),
+      emit: () => undefined,
+    });
+    brain.send("Tidy the downloads folder.", { taskId: "queue:job-1" });
+    await brain.whenIdle();
+    brain.send("Tidy the downloads folder.", { taskId: "queue" });
+    await brain.whenIdle();
+    // A turn of his own on the same brain still gets it, so the rig does inject it.
+    brain.send("Checking my new toon shader.");
+    await brain.whenIdle();
+    const prompts = rig.getCapturedPrompts();
+    expect(prompts).toHaveLength(3);
+    expect(prompts[0]).not.toContain(RAPPORT_MARK);
+    expect(prompts[1]).not.toContain(RAPPORT_MARK);
+    expect(prompts[2]).toContain(RAPPORT_MARK);
+    await brain.dispose();
+  });
+
   it("fixes persona.ts env.userName leak & custom-card ship lore while keeping default Astra Navi prompt 100% byte-identical", () => {
     const env = makeEnv("/tmp/astra-persona");
     // 1. Default Astra Navi prompt is byte-identical between omitted override & defaultCharacterConfig()

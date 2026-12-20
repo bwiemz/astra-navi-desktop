@@ -19,6 +19,7 @@ import type {
   StandingOrderPreviewResult,
   StudioToolsBridge,
   TurnXraySnapshot,
+  TurnXrayTtcKvTelemetrySnapshot,
 } from "../shared/studioTools.ts";
 import type {
   LanPeerPairInput,
@@ -26,6 +27,96 @@ import type {
   Wave2Bridge,
   Wave2Snapshot,
 } from "../shared/wave2Control.ts";
+import type { ActionPreview } from "../core/riskRules.ts";
+import type {
+  WebMcpInspectorSnapshot,
+  WebMcpPreviewActionRequest,
+  WebMcpRegisterRequest,
+  WebMcpWorkbenchBridge,
+} from "../shared/v61IfcWebMcpIpc.ts";
+import type {
+  ProjectGraphEraseRequest,
+  ProjectGraphEraseResponse,
+  ProjectGraphIndexWorkspaceRequest,
+  ProjectGraphMatchFailureRequest,
+  ProjectGraphMcpCallRequest,
+  ProjectGraphPracticeTurnRequest,
+  ProjectGraphQuerySymbolsRequest,
+  ProjectGraphRecordEpisodeRequest,
+  ProjectGraphRecordFactRequest,
+  ProjectGraphResetMasteryRequest,
+  ProjectGraphSetMasteryRequest,
+  ProjectGraphShowFullSolutionRequest,
+  ProjectGraphWorkbenchBridge,
+  ProjectGraphWorkbenchSnapshot,
+} from "../shared/v64ProjectGraphIpc.ts";
+import type { ProjectFactQueryInput } from "../core/projectKnowledgeGraph.ts";
+import type {
+  WebMcpKillSwitchState,
+  WebMcpRegisterPageToolsResult,
+} from "../core/webMcpBridge.ts";
+import type {
+  A2aFleetActionResult,
+  A2aFleetApproveStepRequest,
+  A2aFleetDispatchRequest,
+  A2aFleetEnrollRequest,
+  A2aFleetSnapshot,
+  A2aFleetWorkbenchBridge,
+} from "../shared/v64A2aFleetIpc.ts";
+import type {
+  ToolCatalogSearchRequest,
+  ToolCatalogSearchResponse,
+  ToolCatalogSnapshotView,
+  ToolCatalogWorkbenchBridge,
+} from "../shared/v70ToolCatalogIpc.ts";
+import type {
+  SubWorkerCowActionResult,
+  SubWorkerCowApproveApplyRequest,
+  SubWorkerCowCodeActRequest,
+  SubWorkerCowDispatchRequest,
+  SubWorkerCowSnapshot,
+  SubWorkerCowWorkbenchBridge,
+} from "../shared/v72SubWorkerCowIpc.ts";
+import type {
+  ComputerUseMutationResult,
+  ComputerUseSnapshotView,
+  ComputerUseWorkbenchBridge,
+  GroundingTierIdView,
+} from "../shared/v72ComputerUseIpc.ts";
+import type {
+  VisionVpiActionResult,
+  VisionVpiSnapshotView,
+  VisionVpiWorkbenchBridge,
+} from "../shared/v73VisionVpiIpc.ts";
+import type {
+  HardwareAuthBeginAssertionRequest,
+  HardwareAuthBeginRegistrationRequest,
+  HardwareAuthEnrollRequest,
+  HardwareAuthSdJwtActionResult,
+  HardwareAuthSdJwtSnapshotView,
+  HardwareAuthSdJwtWorkbenchBridge,
+  HardwareAuthVerifyPresenceRequest,
+  SdJwtIssueCredentialRequest,
+  SdJwtPresentCredentialRequest,
+  SdJwtPreviewDisclosureRequest,
+  SdJwtVerifyPresentationRequest,
+} from "../shared/v80HardwareAuthSdJwtIpc.ts";
+import type {
+  HomeClusterActionResult,
+  HomeClusterAddPeerRequest,
+  HomeClusterByoEndpointRequest,
+  HomeClusterSnapshotView,
+  HomeClusterWorkbenchBridge,
+} from "../shared/v82HomeClusterIpc.ts";
+import type {
+  DurableHtnActionResult,
+  DurableHtnCreateMissionRequest,
+  DurableHtnLookaheadPreviewRequest,
+  DurableHtnRecordOutcomeRequest,
+  DurableHtnResolveApprovalRequest,
+  DurableHtnSnapshotView,
+  DurableHtnWorkbenchBridge,
+} from "../shared/v83DurableHtnIpc.ts";
 import { WORKBENCH_TABS, type WorkbenchBridge, type WorkbenchTab } from "../shared/workbench.ts";
 
 const VALID_TABS = new Set<string>(WORKBENCH_TABS.map((t) => t.id));
@@ -49,6 +140,29 @@ const missionControl: MissionControlBridge = {
   verifyPolicies: () => ipcRenderer.invoke("mc:policy-verify") as Promise<PolicyConflictGraph>,
   inspectReplay: (bundlePath?: string) =>
     ipcRenderer.invoke("mc:replay-inspect", bundlePath) as Promise<ReplayInspectResult>,
+  retryBrainServer: () =>
+    ipcRenderer.invoke("mc:brain-server-retry") as Promise<{ ok: boolean; message: string }>,
+  applyCodeFix: (jobId: string, digest: string) =>
+    ipcRenderer.invoke("mc:code-fix-apply", { jobId, digest }) as Promise<{
+      ok: boolean;
+      message: string;
+    }>,
+  undoCodeFix: (jobId: string) =>
+    ipcRenderer.invoke("mc:code-fix-undo", { jobId }) as Promise<{ ok: boolean; message: string }>,
+  discardCodeFix: (jobId: string) =>
+    ipcRenderer.invoke("mc:code-fix-discard", { jobId }) as Promise<{
+      ok: boolean;
+      message: string;
+    }>,
+  stopCodeFix: (jobId: string) =>
+    ipcRenderer.invoke("mc:code-fix-stop", { jobId }) as Promise<{ ok: boolean; message: string }>,
+  tryCodeFixAgain: (jobId: string) =>
+    ipcRenderer.invoke("mc:code-fix-try-again", { jobId }) as Promise<{
+      ok: boolean;
+      message: string;
+    }>,
+  restartAfterCodeFix: () =>
+    ipcRenderer.invoke("mc:code-fix-restart") as Promise<{ ok: boolean; message: string }>,
 };
 
 const studioTools: StudioToolsBridge = {
@@ -58,6 +172,8 @@ const studioTools: StudioToolsBridge = {
     ipcRenderer.invoke("studio:avatar-update", patch) as Promise<{ ok: boolean; message: string }>,
   getTurnXraySnapshot: (contextLimit?: number) =>
     ipcRenderer.invoke("studio:xray-snapshot", contextLimit) as Promise<TurnXraySnapshot>,
+  getTtcKvTelemetry: () =>
+    ipcRenderer.invoke("studio:xray-ttc-kv-telemetry") as Promise<TurnXrayTtcKvTelemetrySnapshot>,
   resolveMemoryConflict: (keepId: string, dropIds: string[]) =>
     ipcRenderer.invoke("studio:xray-resolve-conflict", keepId, dropIds) as Promise<{
       ok: boolean;
@@ -108,10 +224,237 @@ const wave2: Wave2Bridge = {
     ) as Promise<Wave2ActionResult>,
 };
 
+const webMcp: WebMcpWorkbenchBridge = {
+  getStatus: () => ipcRenderer.invoke("webmcp:status") as Promise<WebMcpInspectorSnapshot>,
+  registerPageTools: (input: WebMcpRegisterRequest) =>
+    ipcRenderer.invoke("webmcp:register-page-tools", input) as Promise<WebMcpRegisterPageToolsResult>,
+  disableMutations: (reason?: string) =>
+    ipcRenderer.invoke("webmcp:disable-mutations", reason) as Promise<WebMcpKillSwitchState>,
+  resetMutations: (input: { captainConfirmed: boolean; auditReason?: string }) =>
+    ipcRenderer.invoke("webmcp:reset-mutations", input) as Promise<WebMcpKillSwitchState>,
+  setOriginApproved: (input: { origin: string; approved: boolean }) =>
+    ipcRenderer.invoke("webmcp:set-origin-approved", input) as Promise<{
+      ok: boolean;
+      allowedOrigins: string[];
+      error?: string;
+    }>,
+  previewToolAction: (input: WebMcpPreviewActionRequest) =>
+    ipcRenderer.invoke("webmcp:preview-tool-action", input) as Promise<{
+      ok: boolean;
+      actionPreview?: ActionPreview;
+      error?: string;
+    }>,
+};
+
+const projectGraph: ProjectGraphWorkbenchBridge = {
+  getSnapshot: (projectId?: string) =>
+    ipcRenderer.invoke("project-graph:snapshot", projectId) as Promise<ProjectGraphWorkbenchSnapshot>,
+  recordFact: (input: ProjectGraphRecordFactRequest) =>
+    ipcRenderer.invoke("project-graph:record-fact", input),
+  queryFacts: (input: ProjectFactQueryInput) =>
+    ipcRenderer.invoke("project-graph:query-facts", input),
+  indexWorkspace: (input: ProjectGraphIndexWorkspaceRequest) =>
+    ipcRenderer.invoke("project-graph:index-workspace", input),
+  querySymbols: (input: ProjectGraphQuerySymbolsRequest) =>
+    ipcRenderer.invoke("project-graph:query-symbols", input),
+  recordEpisode: (input: ProjectGraphRecordEpisodeRequest) =>
+    ipcRenderer.invoke("project-graph:record-episode", input),
+  matchFailure: (input: ProjectGraphMatchFailureRequest) =>
+    ipcRenderer.invoke("project-graph:match-failure", input),
+  setMastery: (input: ProjectGraphSetMasteryRequest) =>
+    ipcRenderer.invoke("project-graph:set-mastery", input),
+  resetMastery: (input: ProjectGraphResetMasteryRequest) =>
+    ipcRenderer.invoke("project-graph:reset-mastery", input),
+  setShowFullSolution: (input: ProjectGraphShowFullSolutionRequest) =>
+    ipcRenderer.invoke("project-graph:set-show-full-solution", input),
+  evaluatePracticeTurn: (input: ProjectGraphPracticeTurnRequest) =>
+    ipcRenderer.invoke("project-graph:evaluate-practice-turn", input),
+  eraseProject: (input: ProjectGraphEraseRequest) =>
+    ipcRenderer.invoke("project-graph:erase-project", input) as Promise<ProjectGraphEraseResponse>,
+  mcpCall: (input: ProjectGraphMcpCallRequest) =>
+    ipcRenderer.invoke("project-graph:mcp-call", input),
+};
+
+const a2aFleet: A2aFleetWorkbenchBridge = {
+  getStatus: () => ipcRenderer.invoke("a2a-fleet:status") as Promise<A2aFleetSnapshot>,
+  enrollNode: (request: A2aFleetEnrollRequest) =>
+    ipcRenderer.invoke("a2a-fleet:enroll-node", request) as Promise<A2aFleetActionResult>,
+  revokeNode: (nodeId: string) =>
+    ipcRenderer.invoke("a2a-fleet:revoke-node", nodeId) as Promise<A2aFleetActionResult>,
+  dispatchMission: (request: A2aFleetDispatchRequest) =>
+    ipcRenderer.invoke("a2a-fleet:dispatch-mission", request) as Promise<A2aFleetActionResult>,
+  approveStep: (request: A2aFleetApproveStepRequest) =>
+    ipcRenderer.invoke("a2a-fleet:approve-step", request) as Promise<A2aFleetActionResult>,
+  abortMission: (missionId: string, reason?: string) =>
+    ipcRenderer.invoke("a2a-fleet:abort-mission", missionId, reason) as Promise<A2aFleetActionResult>,
+};
+
+const toolCatalog: ToolCatalogWorkbenchBridge = {
+  getSnapshot: () =>
+    ipcRenderer.invoke("tool-catalog:snapshot") as Promise<ToolCatalogSnapshotView>,
+  search: (request: ToolCatalogSearchRequest) =>
+    ipcRenderer.invoke("tool-catalog:search", request) as Promise<ToolCatalogSearchResponse>,
+  sync: () => ipcRenderer.invoke("tool-catalog:sync") as Promise<ToolCatalogSnapshotView>,
+};
+
+const subWorkerCow: SubWorkerCowWorkbenchBridge = {
+  getSnapshot: () =>
+    ipcRenderer.invoke("subworker-cow:snapshot") as Promise<SubWorkerCowSnapshot>,
+  dispatch: (request: SubWorkerCowDispatchRequest) =>
+    ipcRenderer.invoke("subworker-cow:dispatch", request) as Promise<SubWorkerCowActionResult>,
+  approveApply: (request: SubWorkerCowApproveApplyRequest) =>
+    ipcRenderer.invoke("subworker-cow:approve-apply", request) as Promise<SubWorkerCowActionResult>,
+  discardWorktree: (proposalId: string) =>
+    ipcRenderer.invoke("subworker-cow:discard-worktree", proposalId) as Promise<SubWorkerCowActionResult>,
+  runCodeAct: (request: SubWorkerCowCodeActRequest) =>
+    ipcRenderer.invoke("subworker-cow:run-codeact", request) as Promise<SubWorkerCowActionResult>,
+  abortAll: (reason?: string) =>
+    ipcRenderer.invoke("subworker-cow:abort-all", reason) as Promise<SubWorkerCowActionResult>,
+};
+
+const computerUse: ComputerUseWorkbenchBridge = {
+  getSnapshot: () =>
+    ipcRenderer.invoke("computer-use:snapshot") as Promise<ComputerUseSnapshotView>,
+  setGroundingTier: (tier: GroundingTierIdView) =>
+    ipcRenderer.invoke("computer-use:set-grounding-tier", tier) as Promise<ComputerUseMutationResult>,
+  probeNativeHands: () =>
+    ipcRenderer.invoke("computer-use:probe-native-hands") as Promise<ComputerUseSnapshotView>,
+  runSelfTest: () =>
+    ipcRenderer.invoke("computer-use:run-self-test") as Promise<ComputerUseMutationResult>,
+};
+
+const visionVpi: VisionVpiWorkbenchBridge = {
+  getSnapshot: () =>
+    ipcRenderer.invoke("vision-vpi:snapshot") as Promise<VisionVpiSnapshotView>,
+  setWatching: (enabled: boolean) =>
+    ipcRenderer.invoke("vision-vpi:set-watching", enabled) as Promise<VisionVpiActionResult>,
+  pause: (reason?: string) =>
+    ipcRenderer.invoke("vision-vpi:pause", reason) as Promise<VisionVpiActionResult>,
+  clearTaint: () =>
+    ipcRenderer.invoke("vision-vpi:clear-taint") as Promise<VisionVpiActionResult>,
+  setGameMode: (active: boolean, gameName?: string) =>
+    ipcRenderer.invoke("vision-vpi:set-game-mode", active, gameName) as Promise<VisionVpiActionResult>,
+  runSelfTest: () =>
+    ipcRenderer.invoke("vision-vpi:run-self-test") as Promise<VisionVpiActionResult>,
+};
+
+const credentials: HardwareAuthSdJwtWorkbenchBridge = {
+  getSnapshot: () =>
+    ipcRenderer.invoke("hardware-auth-sdjwt:snapshot") as Promise<HardwareAuthSdJwtSnapshotView>,
+  probeHardware: () =>
+    ipcRenderer.invoke("hardware-auth-sdjwt:probe-hardware") as Promise<HardwareAuthSdJwtActionResult>,
+  beginRegistration: (request?: HardwareAuthBeginRegistrationRequest) =>
+    ipcRenderer.invoke(
+      "hardware-auth-sdjwt:begin-registration",
+      request,
+    ) as Promise<HardwareAuthSdJwtActionResult>,
+  beginAssertion: (request?: HardwareAuthBeginAssertionRequest) =>
+    ipcRenderer.invoke(
+      "hardware-auth-sdjwt:begin-assertion",
+      request,
+    ) as Promise<HardwareAuthSdJwtActionResult>,
+  enrollAuthenticator: (request?: HardwareAuthEnrollRequest) =>
+    ipcRenderer.invoke(
+      "hardware-auth-sdjwt:enroll-authenticator",
+      request,
+    ) as Promise<HardwareAuthSdJwtActionResult>,
+  revokeAuthenticator: (credentialIdB64u: string) =>
+    ipcRenderer.invoke(
+      "hardware-auth-sdjwt:revoke-authenticator",
+      credentialIdB64u,
+    ) as Promise<HardwareAuthSdJwtActionResult>,
+  setHardwareLock: (required: boolean) =>
+    ipcRenderer.invoke(
+      "hardware-auth-sdjwt:set-hardware-lock",
+      required,
+    ) as Promise<HardwareAuthSdJwtActionResult>,
+  verifyPresence: (request?: HardwareAuthVerifyPresenceRequest) =>
+    ipcRenderer.invoke(
+      "hardware-auth-sdjwt:verify-presence",
+      request,
+    ) as Promise<HardwareAuthSdJwtActionResult>,
+  issueCredential: (request?: SdJwtIssueCredentialRequest) =>
+    ipcRenderer.invoke(
+      "hardware-auth-sdjwt:issue-credential",
+      request,
+    ) as Promise<HardwareAuthSdJwtActionResult>,
+  previewDisclosure: (request: SdJwtPreviewDisclosureRequest) =>
+    ipcRenderer.invoke(
+      "hardware-auth-sdjwt:preview-disclosure",
+      request,
+    ) as Promise<HardwareAuthSdJwtActionResult>,
+  presentCredential: (request: SdJwtPresentCredentialRequest) =>
+    ipcRenderer.invoke(
+      "hardware-auth-sdjwt:present-credential",
+      request,
+    ) as Promise<HardwareAuthSdJwtActionResult>,
+  verifyPresentation: (request: SdJwtVerifyPresentationRequest) =>
+    ipcRenderer.invoke(
+      "hardware-auth-sdjwt:verify-presentation",
+      request,
+    ) as Promise<HardwareAuthSdJwtActionResult>,
+  deleteCredential: (credentialId: string) =>
+    ipcRenderer.invoke(
+      "hardware-auth-sdjwt:delete-credential",
+      credentialId,
+    ) as Promise<HardwareAuthSdJwtActionResult>,
+  runSelfTest: () =>
+    ipcRenderer.invoke("hardware-auth-sdjwt:run-self-test") as Promise<HardwareAuthSdJwtActionResult>,
+};
+
+const homeCluster: HomeClusterWorkbenchBridge = {
+  getSnapshot: () => ipcRenderer.invoke("home-cluster:snapshot") as Promise<HomeClusterSnapshotView>,
+  addPeer: (request: HomeClusterAddPeerRequest) =>
+    ipcRenderer.invoke("home-cluster:add-peer", request) as Promise<HomeClusterActionResult>,
+  removePeer: (peerId: string) =>
+    ipcRenderer.invoke("home-cluster:remove-peer", peerId) as Promise<HomeClusterActionResult>,
+  probePeer: (peerId: string) =>
+    ipcRenderer.invoke("home-cluster:probe-peer", peerId) as Promise<HomeClusterActionResult>,
+  probeLocalGpu: () =>
+    ipcRenderer.invoke("home-cluster:probe-local-gpu") as Promise<HomeClusterActionResult>,
+  recordThermalEvent: (nodeId: string) =>
+    ipcRenderer.invoke("home-cluster:record-thermal-event", nodeId) as Promise<HomeClusterActionResult>,
+  resetCircuit: (nodeId: string) =>
+    ipcRenderer.invoke("home-cluster:reset-circuit", nodeId) as Promise<HomeClusterActionResult>,
+  registerByoEndpoint: (request: HomeClusterByoEndpointRequest) =>
+    ipcRenderer.invoke("home-cluster:register-byo-endpoint", request) as Promise<HomeClusterActionResult>,
+  runSelfTest: () => ipcRenderer.invoke("home-cluster:run-self-test") as Promise<HomeClusterActionResult>,
+};
+
+const durableHtn: DurableHtnWorkbenchBridge = {
+  getSnapshot: () => ipcRenderer.invoke("durable-htn:snapshot") as Promise<DurableHtnSnapshotView>,
+  createMission: (request?: DurableHtnCreateMissionRequest) =>
+    ipcRenderer.invoke("durable-htn:create-mission", request) as Promise<DurableHtnActionResult>,
+  stepMission: (missionId: string) =>
+    ipcRenderer.invoke("durable-htn:step-mission", missionId) as Promise<DurableHtnActionResult>,
+  resolveApproval: (request: DurableHtnResolveApprovalRequest) =>
+    ipcRenderer.invoke("durable-htn:resolve-approval", request) as Promise<DurableHtnActionResult>,
+  reconcileMission: (missionId: string) =>
+    ipcRenderer.invoke("durable-htn:reconcile-mission", missionId) as Promise<DurableHtnActionResult>,
+  runLookaheadPreview: (request?: DurableHtnLookaheadPreviewRequest) =>
+    ipcRenderer.invoke("durable-htn:run-lookahead-preview", request) as Promise<DurableHtnActionResult>,
+  recordLookaheadOutcome: (request: DurableHtnRecordOutcomeRequest) =>
+    ipcRenderer.invoke("durable-htn:record-lookahead-outcome", request) as Promise<DurableHtnActionResult>,
+  resetLookaheadCalibration: () =>
+    ipcRenderer.invoke("durable-htn:reset-lookahead-calibration") as Promise<DurableHtnActionResult>,
+  runChaosSelfTest: () =>
+    ipcRenderer.invoke("durable-htn:run-chaos-self-test") as Promise<DurableHtnActionResult>,
+};
+
 const workbench: WorkbenchBridge = {
   missionControl,
   studioTools,
   wave2,
+  webMcp,
+  projectGraph,
+  a2aFleet,
+  toolCatalog,
+  subWorkerCow,
+  computerUse,
+  visionVpi,
+  credentials,
+  homeCluster,
+  durableHtn,
   onSelectTab: (cb: (tab: WorkbenchTab) => void) => {
     const listener = (_event: Electron.IpcRendererEvent, tab: string): void => {
       if (VALID_TABS.has(tab)) cb(tab as WorkbenchTab);
@@ -119,9 +462,24 @@ const workbench: WorkbenchBridge = {
     ipcRenderer.on("workbench:select-tab", listener);
     return () => ipcRenderer.off("workbench:select-tab", listener);
   },
+  onRepairsChanged: (cb: () => void) => {
+    const listener = (): void => cb();
+    ipcRenderer.on("workbench:repairs-changed", listener);
+    return () => ipcRenderer.off("workbench:repairs-changed", listener);
+  },
 };
 
 contextBridge.exposeInMainWorld("workbench", workbench);
 contextBridge.exposeInMainWorld("missionControl", missionControl);
 contextBridge.exposeInMainWorld("studioTools", studioTools);
 contextBridge.exposeInMainWorld("wave2Control", wave2);
+contextBridge.exposeInMainWorld("webMcpControl", webMcp);
+contextBridge.exposeInMainWorld("projectGraphControl", projectGraph);
+contextBridge.exposeInMainWorld("a2aFleetControl", a2aFleet);
+contextBridge.exposeInMainWorld("toolCatalogControl", toolCatalog);
+contextBridge.exposeInMainWorld("subWorkerCowControl", subWorkerCow);
+contextBridge.exposeInMainWorld("computerUseControl", computerUse);
+contextBridge.exposeInMainWorld("visionVpiControl", visionVpi);
+contextBridge.exposeInMainWorld("credentialsControl", credentials);
+contextBridge.exposeInMainWorld("homeClusterControl", homeCluster);
+contextBridge.exposeInMainWorld("durableHtnControl", durableHtn);

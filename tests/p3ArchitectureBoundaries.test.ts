@@ -6,18 +6,134 @@ import { describe, expect, it } from "vitest";
 const ROOT = resolve(import.meta.dirname, "..");
 
 const RUNTIME_PATH = join(ROOT, "src", "daemon", "runtime.ts");
+const DAEMON_BOOTSTRAP_DIR = join(ROOT, "src", "daemon", "bootstrap");
 const DAEMON_HANDLERS_DIR = join(ROOT, "src", "daemon", "handlers");
 const SETTINGS_IPC_PATH = join(ROOT, "src", "main", "settingsIpc.ts");
 const SETTINGS_HANDLERS_DIR = join(ROOT, "src", "main", "settingsHandlers");
+const MAIN_INDEX_PATH = join(ROOT, "src", "main", "index.ts");
+const MAIN_BOOTSTRAP_DIR = join(ROOT, "src", "main", "bootstrap");
+const VOICE_CONTROL_PATH = join(ROOT, "src", "main", "voiceControl.ts");
+const MAIN_VOICE_DIR = join(ROOT, "src", "main", "voice");
+const RENDERER_MAIN_PATH = join(ROOT, "src", "renderer", "src", "main.ts");
+const RENDERER_MAIN_DIR = join(ROOT, "src", "renderer", "src", "main");
+const SETTINGS_HTML_PATH = join(ROOT, "src", "renderer", "settings.html");
 const RISK_RULES_BARREL_PATH = join(ROOT, "src", "core", "riskRules.ts");
 const RISK_RULES_MODULES_DIR = join(ROOT, "src", "core", "riskRules");
+const BRAIN_PATH = join(ROOT, "src", "core", "brain.ts");
+const CORE_BRAIN_DIR = join(ROOT, "src", "core", "brain");
 
-/** Size ceilings preventing monolith re-bloat (baselines: runtime.ts=10,560, settingsIpc.ts=5,295, riskRules.ts=5,110). */
-const RUNTIME_MAX_LOC = 5_500;
-const SETTINGS_IPC_MAX_LOC = 2_800;
+/**
+ * Size ceilings preventing monolith re-bloat.
+ * v6.0 Track 1A restored headroom across runtime/settingsIpc/handlers and added caps for the
+ * 4 previously uncapped monoliths (voiceControl.ts, main/index.ts, renderer/src/main.ts, settings.html).
+ */
+const RUNTIME_MAX_LOC = 4_200;
+const SETTINGS_IPC_MAX_LOC = 2_000;
 const HANDLER_MODULE_MAX_LOC = 1_750;
+const DECOMPOSED_DAEMON_HANDLER_MAX_LOC = 1_250;
+const VOICE_CONTROL_MAX_LOC = 3_000;
+const MAIN_INDEX_MAX_LOC = 3_200;
+const RENDERER_MAIN_MAX_LOC = 2_500;
+const SETTINGS_HTML_MAX_LOC = 1_200;
 const RISK_RULES_BARREL_MAX_LOC = 250;
 const RISK_RULES_MODULE_MAX_LOC = 1_750;
+/** Ratcheted down from 9_000 -> 1_999 in Pre-v8 Audit Wave 2 Track 3 (`CLM-192`). */
+const BRAIN_MAX_LOC = 1_999;
+const BRAIN_RUN_TURN_MAX_LOC = 250;
+const BRAIN_RUN_TURN_MAX_NESTING = 6;
+const DECOMPOSED_MONOLITH_MAX_LOC = 1_999;
+// Global monolith ratchet (CLM-192): src/** ts/tsx files > 2,000 LOC reduced from 77 -> 69.
+const MAX_SRC_FILES_OVER_2000_LOC = 69;
+
+const DECOMPOSED_CORE_AND_STAGE_MONOLITHS = [
+  { facade: "src/core/brain.ts", dir: "src/core/brain", isRenderer: false },
+  { facade: "src/core/runtimeTruth.ts", dir: "src/core/runtimeTruth", isRenderer: false },
+  { facade: "src/core/llamaServerBackend.ts", dir: "src/core/llamaServerBackend", isRenderer: false },
+  { facade: "src/core/station.ts", dir: "src/core/station", isRenderer: false },
+  { facade: "src/core/workflowRunner.ts", dir: "src/core/workflowRunner", isRenderer: false },
+  { facade: "src/core/memory.ts", dir: "src/core/memory", isRenderer: false },
+  { facade: "src/core/engine.ts", dir: "src/core/engine", isRenderer: false },
+  { facade: "src/renderer/src/stage.ts", dir: "src/renderer/src/stage", isRenderer: true },
+] as const;
+
+const CONTROL_FLOW_SYNTAX_KINDS: ReadonlySet<ts.SyntaxKind> = new Set([
+  ts.SyntaxKind.IfStatement,
+  ts.SyntaxKind.ForStatement,
+  ts.SyntaxKind.ForInStatement,
+  ts.SyntaxKind.ForOfStatement,
+  ts.SyntaxKind.WhileStatement,
+  ts.SyntaxKind.DoStatement,
+  ts.SyntaxKind.SwitchStatement,
+  ts.SyntaxKind.TryStatement,
+  ts.SyntaxKind.CatchClause,
+  ts.SyntaxKind.ConditionalExpression,
+]);
+
+function collectTsAndTsxFiles(dir: string): string[] {
+  const out: string[] = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      out.push(...collectTsAndTsxFiles(full));
+    } else if (
+      (entry.name.endsWith(".ts") || entry.name.endsWith(".tsx")) &&
+      !entry.name.endsWith(".d.ts")
+    ) {
+      out.push(full);
+    }
+  }
+  return out.sort();
+}
+
+function measureMethodAstComplexity(
+  filePath: string,
+  className: string,
+  methodName: string,
+): { found: boolean; lines: number; maxControlFlowDepth: number } {
+  const sourceText = readFileSync(filePath, "utf8");
+  const sf = ts.createSourceFile(filePath, sourceText, ts.ScriptTarget.Latest, true);
+  let found = false;
+  let lines = 0;
+  let maxControlFlowDepth = 0;
+
+  function walkControlFlow(node: ts.Node, depth: number): void {
+    const nextDepth = CONTROL_FLOW_SYNTAX_KINDS.has(node.kind) ? depth + 1 : depth;
+    if (nextDepth > maxControlFlowDepth) maxControlFlowDepth = nextDepth;
+    ts.forEachChild(node, (child) => walkControlFlow(child, nextDepth));
+  }
+
+  function visit(node: ts.Node): void {
+    if (ts.isClassDeclaration(node) && node.name?.text === className) {
+      for (const member of node.members) {
+        if (
+          ts.isMethodDeclaration(member) &&
+          ts.isIdentifier(member.name) &&
+          member.name.text === methodName
+        ) {
+          found = true;
+          const startLine = sf.getLineAndCharacterOfPosition(member.getStart(sf)).line + 1;
+          const endLine = sf.getLineAndCharacterOfPosition(member.getEnd()).line + 1;
+          lines = endLine - startLine + 1;
+          if (member.body) walkControlFlow(member.body, 0);
+        }
+      }
+    }
+    ts.forEachChild(node, visit);
+  }
+
+  visit(sf);
+  return { found, lines, maxControlFlowDepth };
+}
+
+const DECOMPOSED_DAEMON_HANDLERS = [
+  "src/daemon/handlers/cloudCascadeHandlers.ts",
+  "src/daemon/handlers/cloudCascadeRpc.ts",
+  "src/daemon/handlers/agencyMissionHandlers.ts",
+  "src/daemon/handlers/agencyMissionRpc.ts",
+  "src/daemon/handlers/syncConnectorsHandlers.ts",
+  "src/daemon/handlers/syncConnectorsRpc.ts",
+  "src/daemon/handlers/memoryDreamingMigration.ts",
+] as const;
 
 /** Value-import SCC ceiling across src/core, src/daemon, src/main (P3 baseline: 4 SCCs / 39 files -> P4-3b: 0 SCCs / 0 files). */
 const MAX_VALUE_IMPORT_SCCS = 0;
@@ -236,15 +352,21 @@ function collectSettingsIpcHandlers(filePaths: readonly string[]): DiscoveredIpc
 }
 
 describe("Phase 3 Architecture Boundaries & Static Security Invariants", () => {
+  const daemonBootstrapFiles = collectTsFiles(DAEMON_BOOTSTRAP_DIR);
   const daemonHandlerFiles = collectTsFiles(DAEMON_HANDLERS_DIR);
   const settingsHandlerFiles = collectTsFiles(SETTINGS_HANDLERS_DIR);
+  const mainBootstrapFiles = collectTsFiles(MAIN_BOOTSTRAP_DIR);
+  const mainVoiceFiles = collectTsFiles(MAIN_VOICE_DIR);
+  const rendererMainFiles = collectTsFiles(RENDERER_MAIN_DIR);
   const riskRuleModuleFiles = collectTsFiles(RISK_RULES_MODULES_DIR);
+  const coreBrainFiles = collectTsFiles(CORE_BRAIN_DIR);
   const allBackendFiles = [
     ...collectTsFiles(join(ROOT, "src", "core")),
     ...collectTsFiles(join(ROOT, "src", "daemon")),
     ...collectTsFiles(join(ROOT, "src", "main")),
   ];
   const backendFileSet = new Set(allBackendFiles);
+  const rendererFileSet = new Set(collectTsFiles(join(ROOT, "src", "renderer", "src")));
 
   it("keeps daemon handler modules isolated with zero value back-imports into runtime.ts", () => {
     expect(daemonHandlerFiles.length).toBeGreaterThanOrEqual(5);
@@ -261,6 +383,48 @@ describe("Phase 3 Architecture Boundaries & Static Security Invariants", () => {
     expect(violations).toEqual([]);
   });
 
+  it("keeps daemon/main bootstrap, voice, and renderer main submodules isolated with zero value back-imports", () => {
+    expect(daemonBootstrapFiles.length).toBeGreaterThanOrEqual(3);
+    expect(mainBootstrapFiles.length).toBeGreaterThanOrEqual(3);
+    expect(mainVoiceFiles.length).toBeGreaterThanOrEqual(3);
+    expect(rendererMainFiles.length).toBeGreaterThanOrEqual(3);
+
+    const violations: string[] = [];
+    for (const filePath of daemonBootstrapFiles) {
+      const rel = relative(ROOT, filePath).split("\\").join("/");
+      for (const edge of extractRelativeImportEdges(filePath, backendFileSet)) {
+        if (edge.resolvedTarget === RUNTIME_PATH && !edge.typeOnly) {
+          violations.push(`${rel} has non-type import of runtime.ts (${edge.specifier})`);
+        }
+      }
+    }
+    for (const filePath of mainBootstrapFiles) {
+      const rel = relative(ROOT, filePath).split("\\").join("/");
+      for (const edge of extractRelativeImportEdges(filePath, backendFileSet)) {
+        if (edge.resolvedTarget === MAIN_INDEX_PATH && !edge.typeOnly) {
+          violations.push(`${rel} has non-type import of main/index.ts (${edge.specifier})`);
+        }
+      }
+    }
+    for (const filePath of mainVoiceFiles) {
+      const rel = relative(ROOT, filePath).split("\\").join("/");
+      for (const edge of extractRelativeImportEdges(filePath, backendFileSet)) {
+        if (edge.resolvedTarget === VOICE_CONTROL_PATH && !edge.typeOnly) {
+          violations.push(`${rel} has non-type import of voiceControl.ts (${edge.specifier})`);
+        }
+      }
+    }
+    for (const filePath of rendererMainFiles) {
+      const rel = relative(ROOT, filePath).split("\\").join("/");
+      for (const edge of extractRelativeImportEdges(filePath, rendererFileSet)) {
+        if (edge.resolvedTarget === RENDERER_MAIN_PATH && !edge.typeOnly) {
+          violations.push(`${rel} has non-type import of renderer/src/main.ts (${edge.specifier})`);
+        }
+      }
+    }
+    expect(violations).toEqual([]);
+  });
+
   it("keeps settings IPC handler modules isolated with zero value back-imports into settingsIpc.ts", () => {
     expect(settingsHandlerFiles.length).toBeGreaterThanOrEqual(5);
 
@@ -270,6 +434,21 @@ describe("Phase 3 Architecture Boundaries & Static Security Invariants", () => {
       for (const edge of extractRelativeImportEdges(filePath, backendFileSet)) {
         if (edge.resolvedTarget === SETTINGS_IPC_PATH && !edge.typeOnly) {
           violations.push(`${rel} has non-type import of settingsIpc.ts (${edge.specifier})`);
+        }
+      }
+    }
+    expect(violations).toEqual([]);
+  });
+
+  it("keeps core/brain submodules isolated with zero value back-imports into brain.ts", () => {
+    expect(coreBrainFiles.length).toBeGreaterThanOrEqual(4);
+
+    const violations: string[] = [];
+    for (const filePath of coreBrainFiles) {
+      const rel = relative(ROOT, filePath).split("\\").join("/");
+      for (const edge of extractRelativeImportEdges(filePath, backendFileSet)) {
+        if (edge.resolvedTarget === BRAIN_PATH && !edge.typeOnly) {
+          violations.push(`${rel} has non-type import of brain.ts (${edge.specifier})`);
         }
       }
     }
@@ -305,7 +484,34 @@ describe("Phase 3 Architecture Boundaries & Static Security Invariants", () => {
   it("enforces LOC size ceilings on runtime.ts, settingsIpc.ts, riskRules.ts barrel, and extracted modules", () => {
     expect(countLines(RUNTIME_PATH)).toBeLessThanOrEqual(RUNTIME_MAX_LOC);
     expect(countLines(SETTINGS_IPC_PATH)).toBeLessThanOrEqual(SETTINGS_IPC_MAX_LOC);
+    expect(countLines(VOICE_CONTROL_PATH)).toBeLessThanOrEqual(VOICE_CONTROL_MAX_LOC);
+    expect(countLines(MAIN_INDEX_PATH)).toBeLessThanOrEqual(MAIN_INDEX_MAX_LOC);
+    expect(countLines(RENDERER_MAIN_PATH)).toBeLessThanOrEqual(RENDERER_MAIN_MAX_LOC);
+    expect(countLines(SETTINGS_HTML_PATH)).toBeLessThanOrEqual(SETTINGS_HTML_MAX_LOC);
     expect(countLines(RISK_RULES_BARREL_PATH)).toBeLessThanOrEqual(RISK_RULES_BARREL_MAX_LOC);
+    expect(countLines(BRAIN_PATH)).toBeLessThanOrEqual(BRAIN_MAX_LOC);
+
+    for (const rel of DECOMPOSED_DAEMON_HANDLERS) {
+      const loc = countLines(join(ROOT, rel));
+      expect(loc, `${rel} should be non-empty`).toBeGreaterThan(20);
+      expect(loc, `${rel} exceeded v6.0 decomposed daemon handler LOC ceiling`).toBeLessThanOrEqual(
+        DECOMPOSED_DAEMON_HANDLER_MAX_LOC,
+      );
+    }
+
+    for (const filePath of [
+      ...daemonBootstrapFiles,
+      ...mainBootstrapFiles,
+      ...mainVoiceFiles,
+      ...rendererMainFiles,
+      ...coreBrainFiles,
+    ]) {
+      const loc = countLines(filePath);
+      expect(loc, `${relative(ROOT, filePath)} should be non-empty`).toBeGreaterThan(20);
+      expect(loc, `${relative(ROOT, filePath)} exceeded extracted submodule LOC ceiling`).toBeLessThanOrEqual(
+        DECOMPOSED_DAEMON_HANDLER_MAX_LOC,
+      );
+    }
 
     for (const filePath of [...daemonHandlerFiles, ...settingsHandlerFiles]) {
       const loc = countLines(filePath);
@@ -323,6 +529,84 @@ describe("Phase 3 Architecture Boundaries & Static Security Invariants", () => {
         RISK_RULES_MODULE_MAX_LOC,
       );
     }
+  });
+
+  it("enforces Brain.runTurn AST line/nesting ceilings, decomposed monolith caps, zero back-imports, and the global >2,000-LOC ratchet (CLM-192)", () => {
+    // 1. Brain.runTurn AST complexity ratchet (before: 2,532 lines, nesting depth 9 -> <= 250 lines, depth <= 6).
+    const runTurnAst = measureMethodAstComplexity(BRAIN_PATH, "Brain", "runTurn");
+    expect(runTurnAst.found, "Brain.runTurn method must exist in src/core/brain.ts").toBe(true);
+    expect(
+      runTurnAst.lines,
+      `Brain.runTurn has ${runTurnAst.lines} lines (ceiling ${BRAIN_RUN_TURN_MAX_LOC})`,
+    ).toBeLessThanOrEqual(BRAIN_RUN_TURN_MAX_LOC);
+    expect(
+      runTurnAst.maxControlFlowDepth,
+      `Brain.runTurn max AST control-flow nesting depth is ${runTurnAst.maxControlFlowDepth} (ceiling ${BRAIN_RUN_TURN_MAX_NESTING})`,
+    ).toBeLessThanOrEqual(BRAIN_RUN_TURN_MAX_NESTING);
+
+    // 2. Per-file < 2,000 LOC caps on every decomposed monolith facade + <= 1,250 LOC & zero value back-imports on submodules.
+    const backImportViolations: string[] = [];
+    for (const entry of DECOMPOSED_CORE_AND_STAGE_MONOLITHS) {
+      const facadeAbs = join(ROOT, entry.facade);
+      const dirAbs = join(ROOT, entry.dir);
+      const facadeLoc = countLines(facadeAbs);
+      expect(
+        facadeLoc,
+        `${entry.facade} (${facadeLoc} LOC) must stay strictly below 2,000 LOC`,
+      ).toBeLessThanOrEqual(DECOMPOSED_MONOLITH_MAX_LOC);
+
+      const subFiles = collectTsFiles(dirAbs);
+      expect(subFiles.length, `${entry.dir} must hold extracted submodules`).toBeGreaterThanOrEqual(4);
+      const knownSet = entry.isRenderer ? rendererFileSet : backendFileSet;
+      for (const subPath of subFiles) {
+        const rel = relative(ROOT, subPath).split("\\").join("/");
+        const subLoc = countLines(subPath);
+        expect(subLoc, `${rel} should be non-empty`).toBeGreaterThan(20);
+        expect(
+          subLoc,
+          `${rel} (${subLoc} LOC) exceeded decomposed submodule ceiling (${DECOMPOSED_DAEMON_HANDLER_MAX_LOC})`,
+        ).toBeLessThanOrEqual(DECOMPOSED_DAEMON_HANDLER_MAX_LOC);
+        for (const edge of extractRelativeImportEdges(subPath, knownSet)) {
+          if (edge.resolvedTarget === facadeAbs && !edge.typeOnly) {
+            backImportViolations.push(`${rel} has value back-import into ${entry.facade} (${edge.specifier})`);
+          }
+        }
+      }
+    }
+    expect(backImportViolations).toEqual([]);
+
+    // 3. Global > 2,000-LOC monolith count ratchet across ALL of src/**/*.{ts,tsx}.
+    const allSrcFiles = collectTsAndTsxFiles(join(ROOT, "src"));
+    const over2000 = allSrcFiles
+      .map((filePath) => ({
+        rel: relative(ROOT, filePath).split("\\").join("/"),
+        loc: countLines(filePath),
+      }))
+      .filter((entry) => entry.loc > 2_000)
+      .sort((a, b) => b.loc - a.loc);
+    expect(
+      over2000.length,
+      `Global >2,000-LOC file count regressed to ${over2000.length} (ceiling ${MAX_SRC_FILES_OVER_2000_LOC}); largest: ${over2000
+        .slice(0, 5)
+        .map((e) => `${e.rel} (${e.loc})`)
+        .join(", ")}`,
+    ).toBeLessThanOrEqual(MAX_SRC_FILES_OVER_2000_LOC);
+
+    // 4. Zero value-import SCCs across ALL of src/**/*.{ts,tsx} (core, daemon, main, renderer, preload, cli, shared).
+    const allSrcSet = new Set(allSrcFiles);
+    const allAdjacency = new Map<string, string[]>();
+    const allNodes = allSrcFiles.map((f) => relative(ROOT, f).split("\\").join("/"));
+    for (const filePath of allSrcFiles) {
+      const fromRel = relative(ROOT, filePath).split("\\").join("/");
+      const targets = new Set<string>();
+      for (const edge of extractRelativeImportEdges(filePath, allSrcSet)) {
+        if (!edge.typeOnly && edge.resolvedTarget) {
+          targets.add(relative(ROOT, edge.resolvedTarget).split("\\").join("/"));
+        }
+      }
+      allAdjacency.set(fromRel, [...targets]);
+    }
+    expect(findStronglyConnectedComponents(allNodes, allAdjacency)).toEqual([]);
   });
 
   it("enforces assertSettingsWindow/fromSettingsWindow and data-lock guards across all settings IPC handlers", () => {
@@ -357,6 +641,9 @@ describe("Phase 3 Architecture Boundaries & Static Security Invariants", () => {
       "settings:daily-rituals-configure",
       "settings:scrapbook-delete",
       "settings:scrapbook-clear",
+      "settings:story-edit",
+      "settings:story-callbacks",
+      "settings:story-delete",
       "settings:episodic-forget-today",
       "settings:episodic-forget-last-hour",
       "settings:install-anpack",

@@ -1,27 +1,50 @@
 import { app, BrowserWindow } from "electron";
 import { join } from "node:path";
+import type { ActionTransactionRunner } from "../core/actionTransaction.ts";
 import type { Brain } from "../core/brain.ts";
 import type { ConfigStore } from "../core/config.ts";
 import type { EncryptedStore } from "../core/encryptedStore.ts";
 import type { EpisodicGraph } from "../core/episodic.ts";
 import type { ExclusionPolicy } from "../core/exclusionPolicy.ts";
+import type { McpHub } from "../core/mcpClient.ts";
 import type { McpLockfileStore } from "../core/mcpLockfile.ts";
 import type { MemoryStore } from "../core/memory.ts";
 import type { ApprovalDesk } from "../core/missionApproval.ts";
 import type { MissionBoard } from "../core/missionPlan.ts";
 import type { PeerStateSyncEngine } from "../core/peerSync.ts";
+import type { Reach } from "../core/reach.ts";
 import type { Recall } from "../core/recall.ts";
+import type { RepairClock } from "../core/selfRepair/clock.ts";
 import type { CompiledSkillStore } from "../core/skillCompiler.ts";
 import type { StandingOrders } from "../core/standingOrders.ts";
 import type { MemorySyncBridge } from "../core/sync/memorySyncBridge.ts";
 import type { TraceKeeper } from "../core/trace.ts";
 import type { PluginTrustVerifier } from "../core/pluginSigning.ts";
 import type { VaultReindexStats } from "../core/vaultRag.ts";
+import type { HybridVisualGrounder } from "../core/visualGrounder.ts";
 import type { AttachedDaemonClient } from "../daemon/attachedClient.ts";
+import type { ProjectGraphController } from "../daemon/handlers/projectGraphHandlers.ts";
+import type { A2aFleetController } from "../daemon/handlers/a2aFleetHandlers.ts";
+import type { RoomProtocolsController } from "../daemon/handlers/roomProtocolsHandlers.ts";
+import type { SubWorkerCowController } from "../daemon/handlers/subWorkerCowHandlers.ts";
+import type { HardwareAuthConciergeController } from "../daemon/handlers/hardwareAuthConciergeHandlers.ts";
+import type { HomeClusterController } from "../daemon/handlers/homeClusterHandlers.ts";
+import type { DurableHtnController } from "../daemon/handlers/durableHtnHandlers.ts";
+import type { VisionVpiController } from "../daemon/handlers/visionVpiHandlers.ts";
 import { WORKBENCH_TABS, type WorkbenchTab } from "../shared/workbench.ts";
-import { createMissionControlIpc } from "./missionControlIpc.ts";
+import { createA2aFleetIpc } from "./a2aFleetIpc.ts";
+import { createComputerUseIpc } from "./computerUseIpc.ts";
+import { createMissionControlIpc, type MissionControlDeps } from "./missionControlIpc.ts";
+import { createProjectGraphIpc } from "./projectGraphIpc.ts";
 import { createStudioToolsIpc } from "./studioToolsIpc.ts";
+import { createSubWorkerCowIpc } from "./subWorkerCowIpc.ts";
+import { createToolCatalogIpc } from "./toolCatalogIpc.ts";
+import { createHardwareAuthConciergeIpc } from "./hardwareAuthConciergeIpc.ts";
+import { createHomeClusterIpc } from "./homeClusterIpc.ts";
+import { createDurableHtnIpc } from "./durableHtnIpc.ts";
+import { createVisionVpiIpc } from "./visionVpiIpc.ts";
 import { createWave2Ipc } from "./wave2Ipc.ts";
+import { createWebMcpIpc } from "./webMcpIpc.ts";
 import { attachNavigationGuards, buildHardenedWebPreferences } from "./windowSecurity.ts";
 
 /**
@@ -57,7 +80,33 @@ export interface WorkbenchDeps {
   traces: TraceKeeper;
   recall(): Recall | null;
   brain(): Brain | null;
+  mcpHub?(): McpHub | null;
+  roomProtocols?(): RoomProtocolsController | null;
+  projectGraph?(): ProjectGraphController | null;
+  a2aFleet?(): A2aFleetController | null;
+  subWorkerCow?(): SubWorkerCowController | null;
+  visionVpi?(): VisionVpiController | null;
+  hardwareAuthConcierge?(): HardwareAuthConciergeController | null;
+  homeCluster?(): HomeClusterController | null;
+  durableHtn?(): DurableHtnController | null;
+  visualGrounder?(): HybridVisualGrounder | null;
+  actionTransactionRunner?(): ActionTransactionRunner | null;
+  reach?(): Reach | null;
+  isLocked?(): boolean;
+  assertDataUnlocked?(actionLabel: string): void;
   attachedClient?(): AttachedDaemonClient | null;
+  /** Her daemon's `repair.list` answer, for Mission Control's Repair log card. */
+  repairList?(): Promise<unknown>;
+  /** G23: `repair.retry` of her brain, for the Repair log card's Retry. */
+  retryBrainRepair?(): Promise<unknown>;
+  /** The clock the Retry's deadline runs on (tests pin it). */
+  repairClock?: RepairClock;
+  /** Part 3: her daemon's `repair.codeFix.*` RPCs, for the Repair log card's code fixes. */
+  codeFixCall?: MissionControlDeps["codeFixCall"];
+  /** True while her daemon runs inside the app: the card offers Restart now only then. */
+  daemonEmbedded?(): boolean;
+  /** Quits the app cleanly and starts it again (the card's Restart now, once her code built). */
+  relaunchApp?(): void;
 }
 
 export interface WorkbenchController {
@@ -66,6 +115,8 @@ export interface WorkbenchController {
   registerIpc(): void;
   fromWorkbenchWindow(event: Electron.IpcMainInvokeEvent | Electron.IpcMainEvent): boolean;
   activeTab(): WorkbenchTab;
+  /** Tells the open page her repair log changed, so its Repair log card reads it again. */
+  repairsChanged(): void;
 }
 
 const VALID_TABS = new Set<string>(WORKBENCH_TABS.map((t) => t.id));
@@ -123,6 +174,86 @@ export function createWorkbenchController(deps: WorkbenchDeps): WorkbenchControl
     reindexVault: deps.reindexVault,
     isAuthorizedSender: fromWorkbenchWindow,
   });
+  const webMcpIpc = createWebMcpIpc({
+    config: deps.config,
+    roomProtocols: deps.roomProtocols,
+    attachedClient: deps.attachedClient,
+    exclusionPolicy: deps.exclusionPolicy,
+    isAuthorizedSender: fromWorkbenchWindow,
+  });
+  const projectGraphIpc = createProjectGraphIpc({
+    config: deps.config,
+    workspaceDir: deps.workspaceDir,
+    encryptedStore: deps.encryptedStore,
+    projectGraph: deps.projectGraph,
+    attachedClient: deps.attachedClient,
+    isAuthorizedSender: fromWorkbenchWindow,
+  });
+  const a2aFleetIpc = createA2aFleetIpc({
+    config: deps.config,
+    a2aFleet: deps.a2aFleet,
+    attachedClient: deps.attachedClient,
+    assertDataUnlocked: deps.assertDataUnlocked,
+    isAuthorizedSender: fromWorkbenchWindow,
+  });
+  const toolCatalogIpc = createToolCatalogIpc({
+    config: deps.config,
+    brain: deps.brain,
+    mcpHub: deps.mcpHub,
+    roomProtocols: deps.roomProtocols,
+    a2aFleet: deps.a2aFleet,
+    assertDataUnlocked: deps.assertDataUnlocked,
+    isAuthorizedSender: fromWorkbenchWindow,
+  });
+  const subWorkerCowIpc = createSubWorkerCowIpc({
+    config: deps.config,
+    subWorkerCow: deps.subWorkerCow,
+    attachedClient: deps.attachedClient,
+    assertDataUnlocked: deps.assertDataUnlocked,
+    isAuthorizedSender: fromWorkbenchWindow,
+  });
+  const computerUseIpc = createComputerUseIpc({
+    config: deps.config,
+    dataDir: deps.dataDir,
+    visualGrounder: deps.visualGrounder,
+    actionTransactionRunner: deps.actionTransactionRunner,
+    reach: deps.reach,
+    isLocked: deps.isLocked,
+    assertDataUnlocked: deps.assertDataUnlocked,
+    isAuthorizedSender: fromWorkbenchWindow,
+  });
+  const visionVpiIpc = createVisionVpiIpc({
+    config: deps.config,
+    visionVpi: deps.visionVpi,
+    attachedClient: deps.attachedClient,
+    isLocked: deps.isLocked,
+    assertDataUnlocked: deps.assertDataUnlocked,
+    isAuthorizedSender: fromWorkbenchWindow,
+  });
+  const hardwareAuthConciergeIpc = createHardwareAuthConciergeIpc({
+    config: deps.config,
+    hardwareAuthConcierge: deps.hardwareAuthConcierge,
+    attachedClient: deps.attachedClient,
+    isLocked: deps.isLocked,
+    assertDataUnlocked: deps.assertDataUnlocked,
+    isAuthorizedSender: fromWorkbenchWindow,
+  });
+  const homeClusterIpc = createHomeClusterIpc({
+    config: deps.config,
+    homeCluster: deps.homeCluster,
+    attachedClient: deps.attachedClient,
+    isLocked: deps.isLocked,
+    assertDataUnlocked: deps.assertDataUnlocked,
+    isAuthorizedSender: fromWorkbenchWindow,
+  });
+  const durableHtnIpc = createDurableHtnIpc({
+    config: deps.config,
+    durableHtn: deps.durableHtn,
+    attachedClient: deps.attachedClient,
+    isLocked: deps.isLocked,
+    assertDataUnlocked: deps.assertDataUnlocked,
+    isAuthorizedSender: fromWorkbenchWindow,
+  });
 
   function sendTab(win: BrowserWindow, tab: WorkbenchTab): void {
     win.webContents.send("workbench:select-tab", tab);
@@ -175,6 +306,16 @@ export function createWorkbenchController(deps: WorkbenchDeps): WorkbenchControl
     mcIpc.registerIpc();
     studioIpc.registerIpc();
     wave2Ipc.registerIpc();
+    webMcpIpc.registerIpc();
+    projectGraphIpc.registerIpc();
+    a2aFleetIpc.registerIpc();
+    toolCatalogIpc.registerIpc();
+    subWorkerCowIpc.registerIpc();
+    computerUseIpc.registerIpc();
+    visionVpiIpc.registerIpc();
+    hardwareAuthConciergeIpc.registerIpc();
+    homeClusterIpc.registerIpc();
+    durableHtnIpc.registerIpc();
   }
 
   return {
@@ -183,5 +324,10 @@ export function createWorkbenchController(deps: WorkbenchDeps): WorkbenchControl
     registerIpc,
     fromWorkbenchWindow,
     activeTab: () => currentTab,
+    repairsChanged: () => {
+      if (wbWindow && !wbWindow.isDestroyed() && pageReady) {
+        wbWindow.webContents.send("workbench:repairs-changed");
+      }
+    },
   };
 }

@@ -1,8 +1,20 @@
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
+import { z } from "zod";
+import {
+  extractReleaseNotes,
+  MAX_RELEASE_NOTES_CHARS,
+} from "../scripts/extract-release-notes.mjs";
+import { buildEffectiveElectronBuilderConfig } from "../scripts/package-release.ts";
+import { pythonImportsGate } from "./helpers/pythonDbus.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 const ROOT = resolve(import.meta.dirname, "..");
+const PY_YAML = pythonImportsGate("python-yaml", "PyYAML (python3-yaml)", "import yaml");
 
 describe("release asset, legal, community & workflow completeness", () => {
   it("contains non-empty Windows ICO, extension PNGs, workflows, issue templates, legal docs & asset license", () => {
@@ -246,7 +258,865 @@ describe("release asset, legal, community & workflow completeness", () => {
       }
     }
   });
+
+  it("installs python3-z3 and libglib2.0-bin in package-linux and handles missing GLibUnix.signal_add in test-desktop-notify.py", () => {
+    const releaseLinuxSteps = stepsOf(jobOf(workflow("release.yml"), "package-linux"));
+    const installStep = releaseLinuxSteps.find((step) =>
+      step.includes("Install Linux dependencies"),
+    );
+    expect(installStep, "package-linux must have Install Linux dependencies step").toBeDefined();
+    const aptLine = (installStep ?? "")
+      .split("\n")
+      .find((line) => line.includes("apt-get install"));
+    expect(aptLine, "package-linux must run apt-get install").toBeDefined();
+    expect(aptLine).toMatch(/\bpython3-z3\b/);
+    expect(aptLine).toMatch(/\blibglib2\.0-bin\b/);
+
+    const notifyPy = readFileSync(join(ROOT, "scripts", "test-desktop-notify.py"), "utf8");
+    expect(notifyPy).toContain('getattr(glib_unix, "signal_add", None)');
+    expect(notifyPy).toMatch(/except\s*\([^)]*\bAttributeError\b[^)]*\)/);
+    expect(notifyPy).toContain(
+      "self.GLib.unix_signal_add(self.GLib.PRIORITY_DEFAULT, signum, handler)",
+    );
+  });
+
+  it("extracts bounded per-version release notes (<= 120,000 chars) and wires release-notes.md into release.yml", () => {
+    const changelog = readFileSync(join(ROOT, "CHANGELOG.md"), "utf8");
+    const beta5 = extractReleaseNotes({
+      changelogText: changelog,
+      tag: "v1.0.0-beta.5",
+      repo: "bwiemz/astra-navi-desktop",
+    });
+    expect(beta5.matchedSection).toBe("1.0.0-beta.5");
+    expect(beta5.truncated).toBe(false);
+    expect(beta5.notes.length).toBeGreaterThan(200);
+    expect(beta5.notes.length).toBeLessThan(MAX_RELEASE_NOTES_CHARS);
+    expect(beta5.notes).toContain("## [1.0.0-beta.5]");
+    expect(beta5.notes).not.toContain("## [1.0.0-beta.4]");
+    expect(beta5.notes).toContain(
+      "https://github.com/bwiemz/astra-navi-desktop/blob/v1.0.0-beta.5/CHANGELOG.md",
+    );
+
+    const beta4 = extractReleaseNotes({
+      changelogText: changelog,
+      tag: "v1.0.0-beta.4",
+      repo: "bwiemz/astra-navi-desktop",
+    });
+    expect(beta4.matchedSection).toBe("1.0.0-beta.4");
+    expect(beta4.truncated).toBe(false);
+    expect(beta4.notes.length).toBeGreaterThan(200);
+    expect(beta4.notes.length).toBeLessThan(MAX_RELEASE_NOTES_CHARS);
+    expect(beta4.notes).toContain("## [1.0.0-beta.4]");
+    expect(beta4.notes).not.toContain("## [1.0.0-beta.3]");
+    expect(beta4.notes).toContain(
+      "https://github.com/bwiemz/astra-navi-desktop/blob/v1.0.0-beta.4/CHANGELOG.md",
+    );
+
+    const beta3 = extractReleaseNotes({
+      changelogText: changelog,
+      tag: "v1.0.0-beta.3",
+      repo: "bwiemz/astra-navi-desktop",
+    });
+    expect(beta3.matchedSection).toBe("1.0.0-beta.3");
+    expect(beta3.truncated).toBe(false);
+    expect(beta3.notes.length).toBeGreaterThan(200);
+    expect(beta3.notes.length).toBeLessThan(MAX_RELEASE_NOTES_CHARS);
+    expect(beta3.notes).toContain("## [1.0.0-beta.3]");
+    expect(beta3.notes).not.toContain("## [1.0.0-beta.2]");
+    expect(beta3.notes).toContain(
+      "https://github.com/bwiemz/astra-navi-desktop/blob/v1.0.0-beta.3/CHANGELOG.md",
+    );
+
+    // Fallback when no exact tag section exists: selects latest non-Unreleased section.
+    const fallback = extractReleaseNotes({
+      changelogText: changelog,
+      tag: "v9.9.9-nonexistent",
+      repo: "bwiemz/astra-navi-desktop",
+    });
+    expect(fallback.matchedSection).toBe("1.0.0-beta.6");
+    expect(fallback.notes.length).toBeLessThanOrEqual(MAX_RELEASE_NOTES_CHARS);
+
+    // Hard-cap oversized synthetic changelog (200,000 chars) to <= 120,000 chars.
+    const hugeBody = `${"A".repeat(100)}\n`.repeat(2_000);
+    const hugeChangelog = `# Changelog\n\n## [2.0.0] - 2026-12-31\n\n${hugeBody}\n## [1.0.0]\n\nOld.\n`;
+    expect(hugeChangelog.length).toBeGreaterThan(200_000);
+    const capped = extractReleaseNotes({
+      changelogText: hugeChangelog,
+      tag: "v2.0.0",
+      repo: "bwiemz/astra-navi-desktop",
+    });
+    expect(capped.matchedSection).toBe("2.0.0");
+    expect(capped.truncated).toBe(true);
+    expect(capped.notes.length).toBeLessThanOrEqual(MAX_RELEASE_NOTES_CHARS);
+    expect(capped.notes).toContain("truncated");
+    expect(capped.notes).toContain("CHANGELOG.md");
+
+    // CLI round-trip on both real CHANGELOG.md and synthetic oversized changelog.
+    const tmp = mkdtempSync(join(tmpdir(), "astra-release-notes-"));
+    try {
+      const outPath = join(tmp, "release-notes.md");
+      execFileSync(
+        process.execPath,
+        [
+          join(ROOT, "scripts", "extract-release-notes.mjs"),
+          "--tag",
+          "v1.0.0-beta.5",
+          "--changelog",
+          join(ROOT, "CHANGELOG.md"),
+          "--out",
+          outPath,
+        ],
+        { cwd: ROOT, encoding: "utf8", timeout: 15_000 },
+      );
+      const written = readFileSync(outPath, "utf8");
+      expect(written).toBe(beta5.notes);
+
+      const hugePath = join(tmp, "HUGE_CHANGELOG.md");
+      const hugeOut = join(tmp, "huge-notes.md");
+      writeFileSync(hugePath, hugeChangelog, "utf8");
+      execFileSync(
+        process.execPath,
+        [
+          join(ROOT, "scripts", "extract-release-notes.mjs"),
+          "--tag",
+          "v2.0.0",
+          "--changelog",
+          hugePath,
+          "--out",
+          hugeOut,
+        ],
+        { cwd: ROOT, encoding: "utf8", timeout: 15_000 },
+      );
+      const writtenHuge = readFileSync(hugeOut, "utf8");
+      expect(writtenHuge.length).toBeLessThanOrEqual(MAX_RELEASE_NOTES_CHARS);
+      expect(writtenHuge).toContain("## [2.0.0]");
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+
+    // Workflow source check: release.yml uses extract-release-notes and --notes-file release-notes.md
+    const draftJob = jobOf(workflow("release.yml"), "draft-github-release");
+    const createReleaseStep = stepsOf(draftJob).find((step) =>
+      step.includes("Create Draft GitHub Release"),
+    );
+    expect(createReleaseStep, "draft-github-release must have Create Draft GitHub Release step").toBeDefined();
+    expect(createReleaseStep).toContain("scripts/extract-release-notes.mjs");
+    expect(createReleaseStep).toContain("--out release-notes.md");
+    expect(createReleaseStep).toContain("--notes-file release-notes.md");
+    expect(createReleaseStep).not.toContain("--notes-file CHANGELOG.md");
+    expect(createReleaseStep).not.toContain("--out upload/");
+    expectInOrder(createReleaseStep ?? "", [
+      "scripts/extract-release-notes.mjs",
+      'gh release create "${TAG}" upload/*',
+      "--notes-file release-notes.md",
+    ]);
+  });
+
+  it(
+    "validates electron-builder.yml (raw and effective configs) strictly against electron-builder@26.18.0 scheme.json",
+    () => {
+      const rawYaml = readFileSync(join(ROOT, "electron-builder.yml"), "utf8");
+      const strippedAzureYaml = buildEffectiveElectronBuilderConfig(rawYaml, {
+        stripAzureSignOptions: true,
+        disableMacNotarize: false,
+      });
+      const unsignedMacYaml = buildEffectiveElectronBuilderConfig(rawYaml, {
+        stripAzureSignOptions: true,
+        disableMacNotarize: true,
+      });
+
+      const variants = [
+        ["electron-builder.yml", rawYaml],
+        ["effective(stripAzureSignOptions)", strippedAzureYaml],
+        ["effective(stripAzureSignOptions+disableMacNotarize)", unsignedMacYaml],
+      ] as const;
+
+      const parsedByLabel = new Map<string, Record<string, unknown>>();
+      for (const [label, yamlText] of variants) {
+        const parsed = parseSimpleYamlObject(yamlText);
+        parsedByLabel.set(label, parsed);
+
+        if (PY_YAML.run) {
+          PY_YAML.require();
+          const pyOut = execFileSync(
+            "python3",
+            ["-c", "import json, sys, yaml; print(json.dumps(yaml.safe_load(sys.stdin.read())))"],
+            { input: yamlText, encoding: "utf8", timeout: 15_000 },
+          );
+          expect(parsed, `${label} parser must match PyYAML`).toEqual(JSON.parse(pyOut));
+        }
+
+        const zodRes = ELECTRON_BUILDER_26_SCHEMA.safeParse(parsed);
+        expect(
+          zodRes.success,
+          `${label} failed electron-builder@26.18.0 schema: ${
+            zodRes.success ? "" : JSON.stringify(zodRes.error.issues, null, 2)
+          }`,
+        ).toBe(true);
+
+        validateAgainstInstalledAppBuilderSchema(parsed, label);
+      }
+
+      // Regression guard for v1.0.0-beta.4 release.yml Run 50204844089:
+      // signingHashAlgorithms must live under win.signtoolOptions, never top-level win.
+      const rawParsed = parsedByLabel.get("electron-builder.yml") as {
+        win?: Record<string, unknown>;
+      };
+      expect(rawParsed.win).toBeDefined();
+      expect(rawParsed.win?.["signingHashAlgorithms"]).toBeUndefined();
+      expect(rawParsed.win?.["signtoolOptions"]).toEqual({
+        signingHashAlgorithms: ["sha256"],
+      });
+      expect(rawParsed.win?.["azureSignOptions"]).toBeDefined();
+
+      const strippedParsed = parsedByLabel.get("effective(stripAzureSignOptions)") as {
+        win?: Record<string, unknown>;
+      };
+      expect(strippedParsed.win?.["azureSignOptions"]).toBeUndefined();
+      expect(strippedParsed.win?.["signtoolOptions"]).toEqual({
+        signingHashAlgorithms: ["sha256"],
+      });
+
+      // Negative non-tautological assertions: invalid / misplaced keys must fail closed.
+      const brokenTopLevelWinHash = structuredClone(rawParsed) as {
+        win: Record<string, unknown>;
+      };
+      brokenTopLevelWinHash.win["signingHashAlgorithms"] = ["sha256"];
+      expect(ELECTRON_BUILDER_26_SCHEMA.safeParse(brokenTopLevelWinHash).success).toBe(false);
+
+      const brokenInvalidAlg = structuredClone(rawParsed) as {
+        win: { signtoolOptions: { signingHashAlgorithms: string[] } };
+      };
+      brokenInvalidAlg.win.signtoolOptions.signingHashAlgorithms = ["md5"];
+      expect(ELECTRON_BUILDER_26_SCHEMA.safeParse(brokenInvalidAlg).success).toBe(false);
+
+      const brokenAzureMissingRequired = structuredClone(rawParsed) as {
+        win: { azureSignOptions: Record<string, unknown> };
+      };
+      delete brokenAzureMissingRequired.win.azureSignOptions["publisherName"];
+      expect(ELECTRON_BUILDER_26_SCHEMA.safeParse(brokenAzureMissingRequired).success).toBe(false);
+
+      for (const section of ["win", "mac", "linux", "appx", "nsis"] as const) {
+        const mutated = structuredClone(rawParsed) as Record<string, Record<string, unknown>>;
+        const targetSection = mutated[section];
+        if (!targetSection) throw new Error(`Expected section ${section}`);
+        targetSection["nonExistentInvalidOption"] = true;
+        expect(
+          ELECTRON_BUILDER_26_SCHEMA.safeParse(mutated).success,
+          `unknown key under ${section} must fail schema validation`,
+        ).toBe(false);
+      }
+
+      const mutatedRoot = { ...structuredClone(rawParsed), unknownTopLevelOption: true };
+      expect(ELECTRON_BUILDER_26_SCHEMA.safeParse(mutatedRoot).success).toBe(false);
+    },
+    testLimit(20_000),
+  );
 });
+
+/** Mirrors `app-builder-lib@26.18.0/scheme.json` (`additionalProperties: false` on every object). */
+function optionalKeysSchema(keys: readonly string[]): Record<string, z.ZodTypeAny> {
+  const shape: Record<string, z.ZodTypeAny> = {};
+  for (const key of keys) {
+    shape[key] = z.unknown().optional();
+  }
+  return shape;
+}
+
+const ARCH_ENUM = z.enum(["arm64", "armv7l", "ia32", "universal", "x64"]);
+
+const FILE_SET_SCHEMA = z.strictObject({
+  from: z.string().optional(),
+  to: z.string().optional(),
+  filter: z.union([z.string(), z.array(z.string())]).optional(),
+});
+
+const TARGET_CONFIG_SCHEMA = z.strictObject({
+  target: z.string(),
+  arch: z.union([ARCH_ENUM, z.array(ARCH_ENUM)]).optional(),
+});
+
+const TARGET_LIST_SCHEMA = z.union([
+  z.string(),
+  TARGET_CONFIG_SCHEMA,
+  z.array(z.union([z.string(), TARGET_CONFIG_SCHEMA])),
+  z.null(),
+]);
+
+const LINUX_DESKTOP_FILE_SCHEMA = z.strictObject({
+  entry: z.record(z.string(), z.unknown()).nullable().optional(),
+  desktopActions: z.record(z.string(), z.unknown()).nullable().optional(),
+});
+
+const METADATA_DIRECTORIES_SCHEMA = z.strictObject({
+  app: z.string().nullable().optional(),
+  buildResources: z.string().nullable().optional(),
+  output: z.string().nullable().optional(),
+});
+
+const WINDOWS_SIGNTOOL_OPTIONS_SCHEMA = z.strictObject({
+  additionalCertificateFile: z.string().nullable().optional(),
+  certificateFile: z.string().nullable().optional(),
+  certificatePassword: z.string().nullable().optional(),
+  certificateSha1: z.string().nullable().optional(),
+  certificateSubjectName: z.string().nullable().optional(),
+  publisherName: z.union([z.string(), z.array(z.string()), z.null()]).optional(),
+  rfc3161TimeStampServer: z.string().nullable().optional(),
+  sign: z.string().nullable().optional(),
+  signingHashAlgorithms: z.array(z.enum(["sha1", "sha256"])).nullable().optional(),
+  timeStampServer: z.string().nullable().optional(),
+});
+
+const WINDOWS_AZURE_SIGN_OPTIONS_SCHEMA = z
+  .object({
+    certificateProfileName: z.string(),
+    codeSigningAccountName: z.string(),
+    endpoint: z.string(),
+    publisherName: z.string(),
+    fileDigest: z.string().optional(),
+    timestampDigest: z.string().optional(),
+    timestampRfc3161: z.string().optional(),
+  })
+  .catchall(z.string().nullable());
+
+const WINDOWS_CONFIG_SCHEMA = z.strictObject({
+  ...optionalKeysSchema([
+    "appId",
+    "artifactName",
+    "asar",
+    "asarUnpack",
+    "compression",
+    "cscKeyPassword",
+    "cscLink",
+    "defaultArch",
+    "detectUpdateChannel",
+    "disableDefaultIgnoredFiles",
+    "electronLanguages",
+    "electronUpdaterCompatibility",
+    "executableName",
+    "extraFiles",
+    "extraResources",
+    "fileAssociations",
+    "files",
+    "forceCodeSigning",
+    "generateUpdatesFilesForAllChannels",
+    "icon",
+    "legalTrademarks",
+    "protocols",
+    "publish",
+    "releaseInfo",
+    "requestedExecutionLevel",
+    "signAndEditExecutable",
+    "signExecutable",
+    "signExts",
+    "verifyUpdateCodeSignature",
+  ]),
+  target: TARGET_LIST_SCHEMA.optional(),
+  signAndEditExecutable: z.boolean().optional(),
+  verifyUpdateCodeSignature: z.boolean().optional(),
+  signtoolOptions: WINDOWS_SIGNTOOL_OPTIONS_SCHEMA.nullable().optional(),
+  azureSignOptions: WINDOWS_AZURE_SIGN_OPTIONS_SCHEMA.nullable().optional(),
+});
+
+const LINUX_CONFIG_SCHEMA = z.strictObject({
+  ...optionalKeysSchema([
+    "appId",
+    "artifactName",
+    "asar",
+    "asarUnpack",
+    "category",
+    "compression",
+    "cscKeyPassword",
+    "cscLink",
+    "defaultArch",
+    "description",
+    "detectUpdateChannel",
+    "disableDefaultIgnoredFiles",
+    "electronLanguages",
+    "electronUpdaterCompatibility",
+    "executableArgs",
+    "executableName",
+    "extraFiles",
+    "extraResources",
+    "fileAssociations",
+    "files",
+    "forceCodeSigning",
+    "generateUpdatesFilesForAllChannels",
+    "icon",
+    "maintainer",
+    "mimeTypes",
+    "packageCategory",
+    "protocols",
+    "publish",
+    "releaseInfo",
+    "syncDesktopName",
+    "synopsis",
+    "vendor",
+  ]),
+  target: TARGET_LIST_SCHEMA.optional(),
+  desktop: LINUX_DESKTOP_FILE_SCHEMA.nullable().optional(),
+});
+
+const APPX_OPTIONS_SCHEMA = z.strictObject({
+  ...optionalKeysSchema([
+    "addAutoLaunchExtension",
+    "applicationId",
+    "artifactName",
+    "backgroundColor",
+    "capabilities",
+    "customExtensionsPath",
+    "customManifestPath",
+    "displayName",
+    "electronUpdaterAware",
+    "identityName",
+    "languages",
+    "makeappxArgs",
+    "maxVersionTested",
+    "minVersion",
+    "publish",
+    "publisher",
+    "publisherDisplayName",
+    "setBuildNumber",
+    "showNameOnTiles",
+  ]),
+});
+
+const NSIS_OPTIONS_SCHEMA = z.strictObject({
+  ...optionalKeysSchema([
+    "allowElevation",
+    "allowToChangeInstallationDirectory",
+    "artifactName",
+    "buildUniversalInstaller",
+    "createDesktopShortcut",
+    "createStartMenuShortcut",
+    "customNsisBinary",
+    "customNsisResources",
+    "deleteAppDataOnUninstall",
+    "differentialPackage",
+    "displayLanguageSelector",
+    "guid",
+    "include",
+    "installerHeader",
+    "installerHeaderIcon",
+    "installerIcon",
+    "installerLanguages",
+    "installerSidebar",
+    "language",
+    "license",
+    "menuCategory",
+    "multiLanguageInstaller",
+    "oneClick",
+    "packElevateHelper",
+    "perMachine",
+    "preCompressedFileExtensions",
+    "publish",
+    "removeDefaultUninstallWelcomePage",
+    "runAfterFinish",
+    "script",
+    "selectPerMachineByDefault",
+    "shortcutName",
+    "unicode",
+    "uninstallDisplayName",
+    "uninstallUrlHelp",
+    "uninstallUrlInfoAbout",
+    "uninstallUrlReadme",
+    "uninstallUrlUpdateInfo",
+    "uninstallerIcon",
+    "uninstallerSidebar",
+    "useZip",
+    "warningsAsErrors",
+  ]),
+});
+
+const MAC_CONFIG_SCHEMA = z.strictObject({
+  ...optionalKeysSchema([
+    "additionalArguments",
+    "appId",
+    "artifactName",
+    "asar",
+    "asarUnpack",
+    "binaries",
+    "bundleShortVersion",
+    "bundleVersion",
+    "category",
+    "compression",
+    "cscInstallerKeyPassword",
+    "cscInstallerLink",
+    "cscKeyPassword",
+    "cscLink",
+    "darkModeSupport",
+    "defaultArch",
+    "detectUpdateChannel",
+    "disableDefaultIgnoredFiles",
+    "electronLanguages",
+    "electronUpdaterCompatibility",
+    "entitlements",
+    "entitlementsInherit",
+    "entitlementsLoginHelper",
+    "executableName",
+    "extendInfo",
+    "extraDistFiles",
+    "extraFiles",
+    "extraResources",
+    "fileAssociations",
+    "files",
+    "forceCodeSigning",
+    "gatekeeperAssess",
+    "generateUpdatesFilesForAllChannels",
+    "hardenedRuntime",
+    "helperBundleId",
+    "helperEHBundleId",
+    "helperGPUBundleId",
+    "helperNPBundleId",
+    "helperPluginBundleId",
+    "helperRendererBundleId",
+    "icon",
+    "identity",
+    "mergeASARs",
+    "minimumSystemVersion",
+    "notarize",
+    "preAutoEntitlements",
+    "protocols",
+    "provisioningProfile",
+    "publish",
+    "releaseInfo",
+    "requirements",
+    "sign",
+    "signIgnore",
+    "singleArchFiles",
+    "strictVerify",
+    "timestamp",
+    "type",
+    "x64ArchFiles",
+  ]),
+  target: TARGET_LIST_SCHEMA.optional(),
+});
+
+const ELECTRON_BUILDER_26_SCHEMA = z.strictObject({
+  ...optionalKeysSchema([
+    "afterAllArtifactBuild",
+    "afterExtract",
+    "afterPack",
+    "afterSign",
+    "allowMissingDependencies",
+    "apk",
+    "appId",
+    "appImage",
+    "appxManifestCreated",
+    "artifactBuildCompleted",
+    "artifactBuildStarted",
+    "artifactName",
+    "asar",
+    "asarUnpack",
+    "beforeBuild",
+    "beforePack",
+    "buildDependenciesFromSource",
+    "buildNumber",
+    "buildVersion",
+    "compression",
+    "concurrency",
+    "copyright",
+    "cscKeyPassword",
+    "cscLink",
+    "deb",
+    "defaultArch",
+    "detectUpdateChannel",
+    "disableAsarIntegrity",
+    "disableDefaultIgnoredFiles",
+    "disableSanityCheckAsar",
+    "dmg",
+    "downloadAlternateFFmpeg",
+    "electronBranding",
+    "electronCompile",
+    "electronDist",
+    "electronDownload",
+    "electronFuses",
+    "electronLanguages",
+    "electronUpdaterCompatibility",
+    "electronVersion",
+    "executableName",
+    "extends",
+    "extraFiles",
+    "extraMetadata",
+    "fileAssociations",
+    "flatpak",
+    "forceCodeSigning",
+    "framework",
+    "freebsd",
+    "generateUpdatesFilesForAllChannels",
+    "icon",
+    "includePdb",
+    "launchUiVersion",
+    "mas",
+    "masDev",
+    "msi",
+    "msiProjectCreated",
+    "msiWrapped",
+    "nativeRebuilder",
+    "nodeGypRebuild",
+    "nodeVersion",
+    "npmArgs",
+    "npmRebuild",
+    "nsisWeb",
+    "onNodeModuleFile",
+    "p5p",
+    "pacman",
+    "pkg",
+    "portable",
+    "productName",
+    "protocols",
+    "publish",
+    "releaseInfo",
+    "removePackageKeywords",
+    "removePackageScripts",
+    "rpm",
+    "snap",
+    "snapcraft",
+    "squirrelWindows",
+    "target",
+    "toolsets",
+    "$schema",
+  ]),
+  directories: METADATA_DIRECTORIES_SCHEMA.nullable().optional(),
+  files: z.union([z.string(), FILE_SET_SCHEMA, z.array(z.union([z.string(), FILE_SET_SCHEMA]))]).nullable().optional(),
+  extraResources: z
+    .union([z.string(), FILE_SET_SCHEMA, z.array(z.union([z.string(), FILE_SET_SCHEMA]))])
+    .nullable()
+    .optional(),
+  linux: LINUX_CONFIG_SCHEMA.nullable().optional(),
+  win: WINDOWS_CONFIG_SCHEMA.nullable().optional(),
+  appx: APPX_OPTIONS_SCHEMA.nullable().optional(),
+  nsis: NSIS_OPTIONS_SCHEMA.nullable().optional(),
+  mac: MAC_CONFIG_SCHEMA.nullable().optional(),
+});
+
+/** If `node_modules/app-builder-lib/scheme.json` is installed locally, also validate directly with it. */
+function validateAgainstInstalledAppBuilderSchema(
+  config: Record<string, unknown>,
+  label: string,
+): void {
+  const schemePath = join(ROOT, "node_modules", "app-builder-lib", "scheme.json");
+  if (!existsSync(schemePath)) return;
+  const req = createRequire(import.meta.url);
+  const schema = JSON.parse(readFileSync(schemePath, "utf8")) as Record<string, unknown>;
+  const validatorPath = join(
+    ROOT,
+    "node_modules",
+    "app-builder-lib",
+    "out",
+    "util",
+    "config",
+    "schemaValidator.js",
+  );
+  if (existsSync(validatorPath)) {
+    const mod = req(validatorPath) as {
+      validateSchema: (s: Record<string, unknown>, d: unknown, c?: { name?: string }) => void;
+    };
+    mod.validateSchema(schema, config, { name: label });
+    return;
+  }
+  const AjvCtor = req("ajv") as new (opts: Record<string, unknown>) => {
+    compile: (s: Record<string, unknown>) => { (d: unknown): boolean; errors?: unknown[] };
+  };
+  const ajv = new AjvCtor({ allErrors: true, verbose: true, coerceTypes: true, strict: false });
+  const validate = ajv.compile(schema);
+  expect(
+    validate(config),
+    `${label} failed app-builder-lib/scheme.json Ajv validation: ${JSON.stringify(validate.errors)}`,
+  ).toBe(true);
+}
+
+/** Deterministic zero-dependency parser for the block-YAML subset used by `electron-builder.yml`. */
+function parseSimpleYamlObject(text: string): Record<string, unknown> {
+  interface YamlLine {
+    indent: number;
+    content: string;
+  }
+
+  const lines: YamlLine[] = [];
+  for (const rawLine of text.split(/\r?\n/)) {
+    const stripped = stripYamlComment(rawLine);
+    if (stripped.trim().length === 0) continue;
+    const indent = stripped.length - stripped.trimStart().length;
+    lines.push({ indent, content: stripped.trim() });
+  }
+
+  let idx = 0;
+
+  function parseBlock(minIndent: number): unknown {
+    if (idx >= lines.length) return null;
+    const first = lines[idx];
+    if (!first || first.indent < minIndent) return null;
+    return first.content.startsWith("- ") || first.content === "-"
+      ? parseSeq(first.indent)
+      : parseMap(first.indent);
+  }
+
+  function parseSeq(seqIndent: number): unknown[] {
+    const arr: unknown[] = [];
+    while (idx < lines.length) {
+      const line = lines[idx];
+      if (!line || line.indent !== seqIndent) break;
+      if (!line.content.startsWith("- ") && line.content !== "-") break;
+      const rest = line.content === "-" ? "" : line.content.slice(2).trim();
+      idx += 1;
+
+      if (rest.length === 0) {
+        arr.push(parseBlock(seqIndent + 1));
+        continue;
+      }
+
+      const inlinePair = splitYamlKeyValue(rest);
+      if (inlinePair) {
+        const item: Record<string, unknown> = {};
+        const itemIndent = seqIndent + 2;
+        if (inlinePair.value.length > 0) {
+          item[inlinePair.key] = parseYamlScalar(inlinePair.value);
+        } else {
+          item[inlinePair.key] = parseBlock(itemIndent + 1);
+        }
+        while (idx < lines.length) {
+          const next = lines[idx];
+          if (!next || next.indent < itemIndent) break;
+          if (next.indent === itemIndent) {
+            const pair = splitYamlKeyValue(next.content);
+            if (!pair) break;
+            idx += 1;
+            item[pair.key] =
+              pair.value.length > 0 ? parseYamlScalar(pair.value) : parseBlock(itemIndent + 1);
+          } else {
+            break;
+          }
+        }
+        arr.push(item);
+      } else {
+        arr.push(parseYamlScalar(rest));
+      }
+    }
+    return arr;
+  }
+
+  function parseMap(mapIndent: number): Record<string, unknown> {
+    const obj: Record<string, unknown> = {};
+    while (idx < lines.length) {
+      const line = lines[idx];
+      if (!line || line.indent !== mapIndent) break;
+      if (line.content.startsWith("- ") || line.content === "-") break;
+      const pair = splitYamlKeyValue(line.content);
+      if (!pair) {
+        throw new Error(`Invalid YAML mapping line: ${line.content}`);
+      }
+      idx += 1;
+      obj[pair.key] =
+        pair.value.length > 0 ? parseYamlScalar(pair.value) : parseBlock(mapIndent + 1);
+    }
+    return obj;
+  }
+
+  const parsed = parseBlock(0);
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Expected top-level YAML mapping in electron-builder.yml");
+  }
+  return parsed as Record<string, unknown>;
+}
+
+function stripYamlComment(line: string): string {
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (quote === '"') {
+      if (ch === "\\") {
+        i += 1;
+      } else if (ch === '"') {
+        quote = null;
+      }
+    } else if (quote === "'") {
+      if (ch === "'" && line[i + 1] === "'") {
+        i += 1;
+      } else if (ch === "'") {
+        quote = null;
+      }
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === "#" && (i === 0 || /\s/.test(line[i - 1] ?? ""))) {
+      return line.slice(0, i).trimEnd();
+    }
+  }
+  return line.trimEnd();
+}
+
+function splitYamlKeyValue(content: string): { key: string; value: string } | null {
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < content.length; i += 1) {
+    const ch = content[i];
+    if (quote === '"') {
+      if (ch === "\\") i += 1;
+      else if (ch === '"') quote = null;
+    } else if (quote === "'") {
+      if (ch === "'" && content[i + 1] === "'") i += 1;
+      else if (ch === "'") quote = null;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === ":" && (i + 1 === content.length || /\s/.test(content[i + 1] ?? ""))) {
+      const rawKey = content.slice(0, i).trim();
+      const key =
+        rawKey.startsWith('"') && rawKey.endsWith('"')
+          ? (JSON.parse(rawKey) as string)
+          : rawKey.startsWith("'") && rawKey.endsWith("'")
+            ? rawKey.slice(1, -1).replace(/''/g, "'")
+            : rawKey;
+      return { key, value: content.slice(i + 1).trim() };
+    }
+  }
+  return null;
+}
+
+function parseYamlScalar(raw: string): unknown {
+  if (raw.startsWith('"') && raw.endsWith('"')) return JSON.parse(raw) as string;
+  if (raw.startsWith("'") && raw.endsWith("'")) return raw.slice(1, -1).replace(/''/g, "'");
+  if (raw.startsWith("[") && raw.endsWith("]")) {
+    const inner = raw.slice(1, -1).trim();
+    if (inner.length === 0) return [];
+    const items: unknown[] = [];
+    let current = "";
+    let quote: '"' | "'" | null = null;
+    for (let i = 0; i < inner.length; i += 1) {
+      const ch = inner[i];
+      if (quote === '"') {
+        current += ch;
+        if (ch === "\\" && i + 1 < inner.length) {
+          i += 1;
+          current += inner[i];
+        } else if (ch === '"') {
+          quote = null;
+        }
+      } else if (quote === "'") {
+        current += ch;
+        if (ch === "'" && inner[i + 1] === "'") {
+          i += 1;
+          current += inner[i];
+        } else if (ch === "'") {
+          quote = null;
+        }
+      } else if (ch === '"' || ch === "'") {
+        quote = ch;
+        current += ch;
+      } else if (ch === ",") {
+        items.push(parseYamlScalar(current.trim()));
+        current = "";
+      } else {
+        current += ch;
+      }
+    }
+    if (current.trim().length > 0) items.push(parseYamlScalar(current.trim()));
+    return items;
+  }
+  if (raw === "true") return true;
+  if (raw === "false") return false;
+  if (raw === "null" || raw === "~") return null;
+  if (/^-?\d+(?:\.\d+)?$/.test(raw)) return Number(raw);
+  return raw;
+}
 
 function workflow(name: string): string {
   return readFileSync(join(ROOT, ".github", "workflows", name), "utf8");

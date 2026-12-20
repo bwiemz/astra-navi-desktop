@@ -34,6 +34,7 @@ import {
 } from "./listenerSecurity.ts";
 import type { PolicyContext } from "./permissions.ts";
 import { canonicalJsonBytes } from "./pluginSdk.ts";
+import { assertPqcTlsHandshake, buildPqcTlsClientOptions, buildPqcTlsServerOptions } from "./pqcTls.ts";
 import { isPrivateIpv4, isPublicIp } from "./riskRules.ts";
 import { noteBroughtIn, notePlainCopyLeft, plainCopyIsHers } from "./sealedSince.ts";
 import { withoutSecrets } from "./secrets.ts";
@@ -1281,14 +1282,14 @@ export class A2aTransport {
     };
 
     const server = createHttpsServer(
-      {
+      buildPqcTlsServerOptions({
         ...buildHardenedHttpServerOptions(timeoutOpts),
         key: tlsCfg.keyPem,
         cert: tlsCfg.certPem,
         ...(tlsCfg.caPem ? { ca: tlsCfg.caPem } : {}),
         requestCert: true,
         rejectUnauthorized: Boolean(tlsCfg.caPem),
-      },
+      }),
       (req, res) => {
         void requestHandler(req, res).catch((err: unknown) => {
           sendJson(res, 500, {
@@ -1299,6 +1300,13 @@ export class A2aTransport {
       },
     );
     applyHardenedHttpServerTimeouts(server, timeoutOpts);
+    server.on("secureConnection", (tlsSock: TLSSocket) => {
+      try {
+        assertPqcTlsHandshake(tlsSock, { role: "server", context: "A2A server" });
+      } catch {
+        tlsSock.destroy();
+      }
+    });
     server.on("clientError", (_err, socket) => socket.destroy());
 
     await new Promise<void>((resolveListen, rejectListen) => {
@@ -1566,6 +1574,7 @@ export class A2aTransport {
                 },
               }
             : {}),
+          ...buildPqcTlsClientOptions(),
         },
         (res) => {
           this.readLimitedNodeResponse(res, resolveReq, rejectReq);
@@ -1574,9 +1583,27 @@ export class A2aTransport {
       req.setTimeout(this.requestTimeoutMs, () => {
         req.destroy(new Error("A2A outbound request timed out."));
       });
+      const verifyAndSend = (tlsSocket: TLSSocket): void => {
+        try {
+          assertPqcTlsHandshake(tlsSocket, { role: "client", context: "A2A peer" });
+        } catch (err: unknown) {
+          req.destroy(err instanceof Error ? err : new Error(String(err)));
+          return;
+        }
+        if (!req.destroyed) {
+          req.write(bodyStr);
+          req.end();
+        }
+      };
+      req.once("socket", (socket) => {
+        const tlsSocket = socket as TLSSocket;
+        if (!tlsSocket.connecting && tlsSocket.encrypted && tlsSocket.getPeerCertificate()?.raw?.byteLength) {
+          verifyAndSend(tlsSocket);
+        } else {
+          tlsSocket.once("secureConnect", () => verifyAndSend(tlsSocket));
+        }
+      });
       req.on("error", rejectReq);
-      req.write(bodyStr);
-      req.end();
     });
   }
 
@@ -1619,6 +1646,7 @@ export class A2aTransport {
                 },
               }
             : {}),
+          ...buildPqcTlsClientOptions(),
         },
         (res) => {
           this.readLimitedNodeResponse(res, resolveReq, rejectReq);
@@ -1629,38 +1657,36 @@ export class A2aTransport {
         req.destroy(new Error("A2A outbound request timed out."));
       });
 
-      let pinChecked = false;
-      req.on("socket", (socket) => {
-        const tlsSocket = socket as TLSSocket;
-        tlsSocket.once("secureConnect", () => {
-          pinChecked = true;
-          const peerCert = tlsSocket.getPeerCertificate();
-          if (!peerCert || !Buffer.isBuffer(peerCert.raw)) {
-            req.destroy(new Error("Missing peer TLS certificate for fingerprint pinning."));
-            return;
-          }
-          const actual = certDerSha256(peerCert.raw);
-          if (!fingerprintsEqual(actual, expectedCertSha256)) {
-            req.destroy(new Error("Peer TLS certificate fingerprint mismatch."));
-            return;
-          }
-        });
-      });
-
-      req.on("error", rejectReq);
-      // Wait for secureConnect pin check before transmitting body bytes if socket isn't encrypted yet.
-      req.once("socket", (socket) => {
-        const tlsSocket = socket as TLSSocket;
-        if (tlsSocket.encrypted && pinChecked) {
+      const verifyAndSendPinned = (tlsSocket: TLSSocket): void => {
+        try {
+          assertPqcTlsHandshake(tlsSocket, { role: "client", context: "A2A pinned peer" });
+        } catch (err: unknown) {
+          req.destroy(err instanceof Error ? err : new Error(String(err)));
+          return;
+        }
+        const peerCert = tlsSocket.getPeerCertificate();
+        if (!peerCert || !Buffer.isBuffer(peerCert.raw)) {
+          req.destroy(new Error("Missing peer TLS certificate for fingerprint pinning."));
+          return;
+        }
+        const actual = certDerSha256(peerCert.raw);
+        if (!fingerprintsEqual(actual, expectedCertSha256)) {
+          req.destroy(new Error("Peer TLS certificate fingerprint mismatch."));
+          return;
+        }
+        if (!req.destroyed) {
           req.write(bodyStr);
           req.end();
+        }
+      };
+
+      req.on("error", rejectReq);
+      req.once("socket", (socket) => {
+        const tlsSocket = socket as TLSSocket;
+        if (!tlsSocket.connecting && tlsSocket.encrypted && tlsSocket.getPeerCertificate()?.raw?.byteLength) {
+          verifyAndSendPinned(tlsSocket);
         } else {
-          tlsSocket.once("secureConnect", () => {
-            if (!req.destroyed) {
-              req.write(bodyStr);
-              req.end();
-            }
-          });
+          tlsSocket.once("secureConnect", () => verifyAndSendPinned(tlsSocket));
         }
       });
     });

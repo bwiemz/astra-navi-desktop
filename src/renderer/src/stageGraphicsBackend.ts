@@ -1,5 +1,6 @@
 import type { AbstractEngine } from "@babylonjs/core/Engines/abstractEngine";
 import { Engine } from "@babylonjs/core/Engines/engine";
+import { ShaderStore } from "@babylonjs/core/Engines/shaderStore";
 import { SdefInjector } from "babylon-mmd/esm/Loader/sdefInjector";
 import { registerHologramShaders, registerHologramWgslShaders } from "./hologramShader.ts";
 
@@ -191,6 +192,36 @@ async function defaultCreateWebGpuEngine(
   return gpuEngine as unknown as WebGpuEngineLike;
 }
 
+const REQUIRED_WGSL_SHADER_KEYS = [
+  "vrmMtoonVertexShader",
+  "vrmMtoonFragmentShader",
+  "cortanaFootRingVertexShader",
+  "cortanaFootRingFragmentShader",
+] as const;
+
+const GLSL_LEAK_RE =
+  /\b(?:uniform\s+vec[234]\b|uniform\s+sampler2D\b|varying\s+vec[234]\b|texture2D\s*\(|gl_FragColor\b)/;
+
+/** Raw hardcoded `@group(` bindings or non-Babylon entry signatures collide with `WebGPUShaderProcessorWGSL`. */
+const RAW_WGSL_PROCESSOR_CONFLICT_RE =
+  /@group\s*\(\s*\d+\s*\)|\bstruct\s+(?:VertexInput|VertexOutput|FragmentInput)\b/;
+
+/** Verifies registered standalone WGSL shaders exist, match Babylon v9 WGSL syntax, and contain zero GLSL leakage. */
+export function verifyRegisteredStageWgslShaders(): boolean {
+  for (const key of REQUIRED_WGSL_SHADER_KEYS) {
+    const src = ShaderStore.ShadersStoreWGSL[key];
+    if (
+      typeof src !== "string" ||
+      src.trim().length === 0 ||
+      GLSL_LEAK_RE.test(src) ||
+      RAW_WGSL_PROCESSOR_CONFLICT_RE.test(src)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /**
  * Bootstraps the Stage graphics engine with WebGL2 as default and strictly opt-in WebGPU + WGSL.
  * Automatically falls back to WebGL2 on probe failure, init error, or device loss, persisting
@@ -303,11 +334,13 @@ export async function createStageGraphicsEngine(
   }
 
   let gpuEngine: WebGpuEngineLike | null = null;
+  let failureCode: StageWebGpuFallbackCode = "init-failed";
   try {
     registerHologramShaders();
-    const wgslOk = registerHologramWgslShaders();
+    const wgslOk = registerHologramWgslShaders() && verifyRegisteredStageWgslShaders();
     if (!wgslOk) {
-      throw new Error("WGSL shader registration failed.");
+      failureCode = "shader-compile-failed";
+      throw new Error("WGSL shader registration or compatibility verification failed.");
     }
     gpuEngine = options.createWebGpuEngine
       ? await options.createWebGpuEngine(canvas)
@@ -321,7 +354,7 @@ export async function createStageGraphicsEngine(
         // ignore partial dispose errors
       }
     }
-    await notifyFallback("init-failed");
+    await notifyFallback(failureCode);
     const engine = createWebGl2StageEngine(canvas, powerPref);
     return {
       engine,
@@ -330,7 +363,7 @@ export async function createStageGraphicsEngine(
         requestedWebGpu: true,
         wgslEnabled: false,
         fallbackTriggered: true,
-        fallbackReason: "init-failed",
+        fallbackReason: failureCode,
         adapterName: probe.adapterName,
         deviceLostHandled: false,
       },

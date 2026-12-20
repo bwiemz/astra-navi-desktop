@@ -6,6 +6,9 @@ import type { OpenAiProbeResult } from "../core/openaiBackend.ts";
 import type { QrMatrix } from "../core/qrCode.ts";
 import type { SkillIndexEntry } from "../core/skillMdLoader.ts";
 import type { ShownTrace } from "../core/trace.ts";
+import type { Lesson } from "../core/lessonTypes.ts";
+import type { LessonDraft } from "../core/lessons.ts";
+import type { VocabularyCandidate } from "../core/vocabularyGuards.ts";
 import type { DoctorReport } from "../core/doctorFix.ts";
 import type {
   PluginConnectionRef,
@@ -37,6 +40,7 @@ import type {
   SettingsBridge,
   SettingsPatch,
   SettingsView,
+  StoryView,
   SupportBundleResultView,
 } from "../shared/settings.ts";
 import type {
@@ -89,9 +93,22 @@ import type {
   MicHotplugState,
   PipeWireAecStatusView,
   PipeWireAecToggleRequest,
+  SmartTurnConfigureRequest,
+  SmartTurnStatusView,
+  DuplexTaskResolveRequest,
+  DuplexTaskResolveResult,
+  DuplexVoiceConfigureRequest,
+  DuplexVoiceProbeResult,
+  DuplexVoiceStatusView,
   VoiceStudioPackBuildRequest,
   VoiceStudioPackResultView,
 } from "../shared/nativeVoiceIpc.ts";
+import type {
+  TruthfulnessConfigureRequest,
+  TruthfulnessStatusView,
+} from "../shared/v73TruthfulnessIpc.ts";
+import type { ProactivityV7Bridge } from "../shared/v74ProactivityIpc.ts";
+import type { FlourishingBridge } from "../shared/v83FlourishingIpc.ts";
 import type {
   PrivateMeshDiscoveryResult,
   PrivateMeshEndpointInput,
@@ -149,6 +166,25 @@ import type {
   AvatarStudioStageYieldRequest,
   AvatarStudioStageYieldState,
 } from "../shared/avatarStudioIpc.ts";
+import type {
+  AnlifeBundleBridge,
+  BetaDiagnosticsBridge,
+  ErasureCascadeBridge,
+  MemoryOsBridge,
+} from "../shared/v6MountedIpc.ts";
+import type { OnboardingShippingBridge } from "../shared/v61OnboardingShippingIpc.ts";
+import type { ComputeAudioBridge, ExecutionEngineBridge } from "../shared/v62ComputeAudioIpc.ts";
+import type { ContinuityReachyBridge } from "../shared/v63ContinuityReachyIpc.ts";
+import type { VrmXrContinuityBridge } from "../shared/v74VrmXrIpc.ts";
+import type { RealtimeReflexBridge } from "../shared/v75RealtimeReflexIpc.ts";
+import type { SovereignRecoveryBridge } from "../shared/v80SovereignRecoveryIpc.ts";
+import type {
+  Dreaming3CompartmentsBridge,
+  PluginsFormalVerificationBridge,
+  SmartHomeMatterBridge,
+} from "../shared/v62SmartHomeDreamingIpc.ts";
+import type { HouseholdRoomsBridge } from "../shared/v63HouseholdRoomsIpc.ts";
+import type { MemoryV7Bridge } from "../shared/v71MemoryIpc.ts";
 
 const bridge: SettingsBridge = {
   load: () => ipcRenderer.invoke("settings:load") as Promise<SettingsView>,
@@ -283,6 +319,27 @@ const bridge: SettingsBridge = {
     ipcRenderer.invoke("settings:hardware-profile", Boolean(force)) as Promise<HardwareRecommendationView>,
   previewVoice: (name: string) =>
     ipcRenderer.invoke("settings:preview-voice", name) as Promise<string | null>,
+  addVocabulary: (candidate: VocabularyCandidate) =>
+    ipcRenderer.invoke("settings:vocabulary-add", candidate) as Promise<SettingsView>,
+  forgetVocabulary: (id: string) =>
+    ipcRenderer.invoke("settings:vocabulary-forget", id) as Promise<SettingsView>,
+  sayVocabulary: (id: string) =>
+    ipcRenderer.invoke("settings:say-word", id) as Promise<string | null>,
+  listLessons: () => ipcRenderer.invoke("settings:lessons-list") as Promise<Lesson[]>,
+  reviewLesson: (draft: LessonDraft, id?: string) =>
+    ipcRenderer.invoke("settings:lesson-review", draft, id) as Promise<LessonDraft>,
+  saveLesson: (draft: LessonDraft, id?: string) =>
+    ipcRenderer.invoke("settings:lesson-save", draft, id) as Promise<Lesson[]>,
+  deleteLesson: (id: string) =>
+    ipcRenderer.invoke("settings:lesson-delete", id) as Promise<Lesson[]>,
+  resetLesson: (id: string) => ipcRenderer.invoke("settings:lesson-reset", id) as Promise<Lesson[]>,
+  deleteAllLessons: () => ipcRenderer.invoke("settings:lessons-delete-all") as Promise<Lesson[]>,
+  practiseLesson: (id: string) =>
+    ipcRenderer.invoke("settings:lesson-practise", id) as ReturnType<
+      SettingsBridge["practiseLesson"]
+    >,
+  pickLessonFolder: () =>
+    ipcRenderer.invoke("settings:lesson-pick-folder") as Promise<string | null>,
   downloadBrain: (tier: string) =>
     ipcRenderer.invoke("settings:download-brain", tier) as Promise<SettingsView>,
   allowRecallModel: () =>
@@ -316,7 +373,7 @@ const bridge: SettingsBridge = {
     ipcRenderer.invoke("settings:recover-encryption", input) as Promise<
       | {
           ok: true;
-          method: "recovery-key" | "recovery-envelope" | "passphrase";
+          method: "recovery-key" | "recovery-envelope" | "passphrase" | "slip39";
           reboundToKeyring: boolean;
           passphraseSet?: boolean;
           status: EncryptionRecoveryStatusView;
@@ -621,6 +678,17 @@ const bridge: SettingsBridge = {
     }>,
   clearScrapbook: () =>
     ipcRenderer.invoke("settings:scrapbook-clear") as Promise<DailyRitualsStatusView>,
+  listStories: () =>
+    ipcRenderer.invoke("settings:stories-list") as Promise<{
+      stories: StoryView[];
+      readable: boolean;
+    }>,
+  editStory: (id: string, his: { goal?: string; fix?: string }) =>
+    ipcRenderer.invoke("settings:story-edit", id, his) as Promise<{ ok: boolean }>,
+  setStoryCallbacks: (id: string, on: boolean) =>
+    ipcRenderer.invoke("settings:story-callbacks", id, on) as Promise<{ ok: boolean }>,
+  deleteStory: (id: string) =>
+    ipcRenderer.invoke("settings:story-delete", id) as Promise<{ deleted: boolean }>,
   forgetEpisodicToday: (includeRituals?: boolean) =>
     ipcRenderer.invoke("settings:episodic-forget-today", {
       includeRituals: includeRituals === true,
@@ -654,6 +722,30 @@ const bridge: SettingsBridge = {
     ipcRenderer.invoke("voice:studio-pack-validate", {
       packDir,
     }) as Promise<VoiceStudioPackResultView>,
+  smartTurn: {
+    getStatus: () =>
+      ipcRenderer.invoke("voice:smart-turn-status") as Promise<SmartTurnStatusView>,
+    configure: (patch: SmartTurnConfigureRequest) =>
+      ipcRenderer.invoke("voice:smart-turn-configure", patch) as Promise<SmartTurnStatusView>,
+  },
+  duplexVoice: {
+    getStatus: () =>
+      ipcRenderer.invoke("voice:duplex-status") as Promise<DuplexVoiceStatusView>,
+    configure: (patch: DuplexVoiceConfigureRequest) =>
+      ipcRenderer.invoke("voice:duplex-configure", patch) as Promise<DuplexVoiceStatusView>,
+    probeEndpoint: (endpointUrl?: string) =>
+      ipcRenderer.invoke("voice:duplex-probe", {
+        ...(endpointUrl !== undefined ? { endpointUrl } : {}),
+      }) as Promise<DuplexVoiceProbeResult>,
+    resolveTask: (req: DuplexTaskResolveRequest) =>
+      ipcRenderer.invoke("voice:duplex-task-resolve", req) as Promise<DuplexTaskResolveResult>,
+  },
+  truthfulness: {
+    getStatus: () =>
+      ipcRenderer.invoke("truthfulness:status") as Promise<TruthfulnessStatusView>,
+    configure: (patch: TruthfulnessConfigureRequest) =>
+      ipcRenderer.invoke("truthfulness:configure", patch) as Promise<TruthfulnessStatusView>,
+  },
   tailscaleMesh: {
     discover: () =>
       ipcRenderer.invoke("tailscale-mesh:discover") as Promise<PrivateMeshDiscoveryResult>,
@@ -913,6 +1005,529 @@ const bridge: SettingsBridge = {
       ) as Promise<ProjectWatchGameSummaryView>,
     forget: (input: { projectId: string; targetName?: string }) =>
       ipcRenderer.invoke("settings:project-watch-forget", input),
+  },
+  betaDiagnostics: {
+    gpuQuantStatus: (req) =>
+      ipcRenderer.invoke("beta:gpu-quant-status", req ?? {}) as ReturnType<
+        BetaDiagnosticsBridge["gpuQuantStatus"]
+      >,
+    updaterStatus: () =>
+      ipcRenderer.invoke("beta:updater-status") as ReturnType<
+        BetaDiagnosticsBridge["updaterStatus"]
+      >,
+    updaterSetChannel: (channel) =>
+      ipcRenderer.invoke("beta:updater-set-channel", { channel }) as ReturnType<
+        BetaDiagnosticsBridge["updaterSetChannel"]
+      >,
+    updaterRollback: (reason) =>
+      ipcRenderer.invoke("beta:updater-rollback", reason ? { reason } : {}) as ReturnType<
+        BetaDiagnosticsBridge["updaterRollback"]
+      >,
+    updaterSafeModeNotice: () =>
+      ipcRenderer.invoke("beta:updater-safe-mode-notice") as ReturnType<
+        BetaDiagnosticsBridge["updaterSafeModeNotice"]
+      >,
+    updaterDismissSafeModeNotice: () =>
+      ipcRenderer.invoke("beta:updater-dismiss-safe-mode-notice") as ReturnType<
+        BetaDiagnosticsBridge["updaterDismissSafeModeNotice"]
+      >,
+    crashHealthStatus: () =>
+      ipcRenderer.invoke("beta:crash-health-status") as ReturnType<
+        BetaDiagnosticsBridge["crashHealthStatus"]
+      >,
+    crashReportsSetEnabled: (enabled) =>
+      ipcRenderer.invoke("beta:crash-reports-set-enabled", { enabled }) as ReturnType<
+        BetaDiagnosticsBridge["crashReportsSetEnabled"]
+      >,
+    crashReportPreview: (crashId) =>
+      ipcRenderer.invoke("beta:crash-report-preview", crashId ? { crashId } : {}) as ReturnType<
+        BetaDiagnosticsBridge["crashReportPreview"]
+      >,
+    crashReportExport: (approvalDigest) =>
+      ipcRenderer.invoke("beta:crash-report-export", { approvalDigest }) as ReturnType<
+        BetaDiagnosticsBridge["crashReportExport"]
+      >,
+    crashpadSummaries: () =>
+      ipcRenderer.invoke("beta:crashpad-summaries") as ReturnType<
+        BetaDiagnosticsBridge["crashpadSummaries"]
+      >,
+    crashpadProcessNow: () =>
+      ipcRenderer.invoke("beta:crashpad-process-now") as ReturnType<
+        BetaDiagnosticsBridge["crashpadProcessNow"]
+      >,
+    interruptionSummary: () =>
+      ipcRenderer.invoke("beta:interruption-summary") as ReturnType<
+        BetaDiagnosticsBridge["interruptionSummary"]
+      >,
+    interruptionRecordReaction: (req) =>
+      ipcRenderer.invoke("beta:interruption-record-reaction", req) as ReturnType<
+        BetaDiagnosticsBridge["interruptionRecordReaction"]
+      >,
+    interruptionExportJsonl: () =>
+      ipcRenderer.invoke("beta:interruption-export-jsonl") as ReturnType<
+        BetaDiagnosticsBridge["interruptionExportJsonl"]
+      >,
+  },
+  memoryOs: {
+    snapshot: (options) =>
+      ipcRenderer.invoke("settings:memory-os-snapshot", options ?? {}) as ReturnType<
+        MemoryOsBridge["snapshot"]
+      >,
+    queryTimeline: (options) =>
+      ipcRenderer.invoke("settings:memory-os-query-timeline", options ?? {}) as ReturnType<
+        MemoryOsBridge["queryTimeline"]
+      >,
+    addFact: (input) =>
+      ipcRenderer.invoke("settings:memory-os-add-fact", input) as ReturnType<
+        MemoryOsBridge["addFact"]
+      >,
+  },
+  erasureCascade: {
+    run: (input) =>
+      ipcRenderer.invoke("settings:erasure-cascade-run", input) as ReturnType<
+        ErasureCascadeBridge["run"]
+      >,
+    listReceipts: () =>
+      ipcRenderer.invoke("settings:erasure-receipts-list") as ReturnType<
+        ErasureCascadeBridge["listReceipts"]
+      >,
+  },
+  anlifeBundle: {
+    exportBundle: (input) =>
+      ipcRenderer.invoke("settings:anlife-export", input) as ReturnType<
+        AnlifeBundleBridge["exportBundle"]
+      >,
+    importBundle: (input) =>
+      ipcRenderer.invoke("settings:anlife-import", input) as ReturnType<
+        AnlifeBundleBridge["importBundle"]
+      >,
+  },
+  onboardingShipping: {
+    assessHardwareFit: (tier) =>
+      ipcRenderer.invoke("onboarding:hardware-fit", tier) as ReturnType<
+        OnboardingShippingBridge["assessHardwareFit"]
+      >,
+    discoverLocalServers: () =>
+      ipcRenderer.invoke("onboarding:discover-local-servers") as ReturnType<
+        OnboardingShippingBridge["discoverLocalServers"]
+      >,
+    bindLocalServer: (req) =>
+      ipcRenderer.invoke("onboarding:bind-local-server", req) as ReturnType<
+        OnboardingShippingBridge["bindLocalServer"]
+      >,
+    twoStageStatus: () =>
+      ipcRenderer.invoke("onboarding:two-stage-status") as ReturnType<
+        OnboardingShippingBridge["twoStageStatus"]
+      >,
+    twoStageStart: (req) =>
+      ipcRenderer.invoke("onboarding:two-stage-start", req ?? {}) as ReturnType<
+        OnboardingShippingBridge["twoStageStart"]
+      >,
+    twoStagePause: () =>
+      ipcRenderer.invoke("onboarding:two-stage-pause") as ReturnType<
+        OnboardingShippingBridge["twoStagePause"]
+      >,
+    twoStageResume: () =>
+      ipcRenderer.invoke("onboarding:two-stage-resume") as ReturnType<
+        OnboardingShippingBridge["twoStageResume"]
+      >,
+    twoStageCancel: () =>
+      ipcRenderer.invoke("onboarding:two-stage-cancel") as ReturnType<
+        OnboardingShippingBridge["twoStageCancel"]
+      >,
+    onTwoStageProgress: (listener) => {
+      const wrapped = (
+        _event: unknown,
+        snapshot: Parameters<Parameters<OnboardingShippingBridge["onTwoStageProgress"]>[0]>[0],
+      ) => listener(snapshot);
+      ipcRenderer.on("onboarding:two-stage-progress", wrapped);
+      return () => {
+        ipcRenderer.removeListener("onboarding:two-stage-progress", wrapped);
+      };
+    },
+    previewBetaReport: (req) =>
+      ipcRenderer.invoke("beta-report:preview", req ?? {}) as ReturnType<
+        OnboardingShippingBridge["previewBetaReport"]
+      >,
+    saveBetaReport: (previewDigest) =>
+      ipcRenderer.invoke("beta-report:save", previewDigest) as ReturnType<
+        OnboardingShippingBridge["saveBetaReport"]
+      >,
+    openBetaReportGithubIssue: (previewDigest) =>
+      ipcRenderer.invoke("beta-report:open-github-issue", previewDigest) as ReturnType<
+        OnboardingShippingBridge["openBetaReportGithubIssue"]
+      >,
+  },
+  computeAudio: {
+    status: () =>
+      ipcRenderer.invoke("settings:compute-audio-status") as ReturnType<
+        ComputeAudioBridge["status"]
+      >,
+    probeHardware: () =>
+      ipcRenderer.invoke("settings:compute-audio-probe-hardware") as ReturnType<
+        ComputeAudioBridge["probeHardware"]
+      >,
+    setSentinelKillSwitch: (engaged, reason) =>
+      ipcRenderer.invoke("settings:compute-audio-sentinel-kill-switch", {
+        engaged,
+        reason,
+      }) as ReturnType<ComputeAudioBridge["setSentinelKillSwitch"]>,
+    setQuantPreference: (req) =>
+      ipcRenderer.invoke("settings:compute-audio-set-quant", req) as ReturnType<
+        ComputeAudioBridge["setQuantPreference"]
+      >,
+    setByoLicenseConsent: (req) =>
+      ipcRenderer.invoke("settings:compute-audio-set-consent", req) as ReturnType<
+        ComputeAudioBridge["setByoLicenseConsent"]
+      >,
+    selectAudioTier: (req) =>
+      ipcRenderer.invoke("settings:compute-audio-select-tier", req) as ReturnType<
+        ComputeAudioBridge["selectAudioTier"]
+      >,
+    executionEngine: {
+      status: () =>
+        ipcRenderer.invoke("settings:execution-engine-status") as ReturnType<ExecutionEngineBridge["status"]>,
+      probe: () =>
+        ipcRenderer.invoke("settings:execution-engine-probe") as ReturnType<ExecutionEngineBridge["probe"]>,
+      select: (profile) =>
+        ipcRenderer.invoke("settings:execution-engine-select", { profile }) as ReturnType<
+          ExecutionEngineBridge["select"]
+        >,
+      setSecondThought: (req) =>
+        ipcRenderer.invoke("settings:execution-engine-second-thought", req ?? {}) as ReturnType<
+          ExecutionEngineBridge["setSecondThought"]
+        >,
+      clearRwkvSnapshots: () =>
+        ipcRenderer.invoke("settings:execution-engine-rwkv-clear") as ReturnType<
+          ExecutionEngineBridge["clearRwkvSnapshots"]
+        >,
+    },
+  },
+  smartHomeMatter: {
+    status: () =>
+      ipcRenderer.invoke("settings:matter-status") as ReturnType<
+        SmartHomeMatterBridge["status"]
+      >,
+    commissionWithCode: (req) =>
+      ipcRenderer.invoke("settings:matter-commission", req) as ReturnType<
+        SmartHomeMatterBridge["commissionWithCode"]
+      >,
+    readCluster: (req) =>
+      ipcRenderer.invoke("settings:matter-read", req) as ReturnType<
+        SmartHomeMatterBridge["readCluster"]
+      >,
+    invokeCommand: (req) =>
+      ipcRenderer.invoke("settings:matter-invoke", req) as ReturnType<
+        SmartHomeMatterBridge["invokeCommand"]
+      >,
+    removeDevice: (nodeId) =>
+      ipcRenderer.invoke("settings:matter-remove", { nodeId }) as ReturnType<
+        SmartHomeMatterBridge["removeDevice"]
+      >,
+    setExperimentalCameras: (input) =>
+      ipcRenderer.invoke("settings:matter-set-experimental-cameras", input) as ReturnType<
+        SmartHomeMatterBridge["setExperimentalCameras"]
+      >,
+    signalExperimentalCameraWebRtc: (req) =>
+      ipcRenderer.invoke("settings:matter-signal-camera-webrtc", req) as ReturnType<
+        SmartHomeMatterBridge["signalExperimentalCameraWebRtc"]
+      >,
+  },
+  dreaming3: {
+    status: () =>
+      ipcRenderer.invoke("settings:dreaming3-status") as ReturnType<
+        Dreaming3CompartmentsBridge["status"]
+      >,
+    probeEnv: () =>
+      ipcRenderer.invoke("settings:dreaming3-probe-env") as ReturnType<
+        Dreaming3CompartmentsBridge["probeEnv"]
+      >,
+    setEnabled: (req) =>
+      ipcRenderer.invoke("settings:dreaming3-set-enabled", req) as ReturnType<
+        Dreaming3CompartmentsBridge["setEnabled"]
+      >,
+    admitRecord: (candidate) =>
+      ipcRenderer.invoke("settings:dreaming3-admit-record", candidate) as ReturnType<
+        Dreaming3CompartmentsBridge["admitRecord"]
+      >,
+    retrainCompartment: (req) =>
+      ipcRenderer.invoke("settings:dreaming3-retrain", req) as ReturnType<
+        Dreaming3CompartmentsBridge["retrainCompartment"]
+      >,
+    wipeCompartment: (req) =>
+      ipcRenderer.invoke("settings:dreaming3-wipe", req) as ReturnType<
+        Dreaming3CompartmentsBridge["wipeCompartment"]
+      >,
+    recordAuditReceipt: (receipt) =>
+      ipcRenderer.invoke("settings:dreaming3-record-audit-receipt", receipt) as ReturnType<
+        Dreaming3CompartmentsBridge["recordAuditReceipt"]
+      >,
+  },
+  pluginsFormalVerification: {
+    status: () =>
+      ipcRenderer.invoke("settings:plugins-formal-status") as ReturnType<
+        PluginsFormalVerificationBridge["status"]
+      >,
+  },
+  continuityReachy: {
+    status: () =>
+      ipcRenderer.invoke("settings:continuity-reachy-status") as ReturnType<
+        ContinuityReachyBridge["status"]
+      >,
+    recordPresence: (req) =>
+      ipcRenderer.invoke("settings:continuity-record-presence", req) as ReturnType<
+        ContinuityReachyBridge["recordPresence"]
+      >,
+    dispatchTestAlert: (req) =>
+      ipcRenderer.invoke("settings:continuity-dispatch-test-alert", req ?? {}) as ReturnType<
+        ContinuityReachyBridge["dispatchTestAlert"]
+      >,
+    dismissNotification: (req) =>
+      ipcRenderer.invoke("settings:continuity-dismiss-notification", req) as ReturnType<
+        ContinuityReachyBridge["dismissNotification"]
+      >,
+    reachyConnect: (req) =>
+      ipcRenderer.invoke("settings:reachy-connect", req) as ReturnType<
+        ContinuityReachyBridge["reachyConnect"]
+      >,
+    reachyDisconnect: () =>
+      ipcRenderer.invoke("settings:reachy-disconnect") as ReturnType<
+        ContinuityReachyBridge["reachyDisconnect"]
+      >,
+    reachySetPose: (req) =>
+      ipcRenderer.invoke("settings:reachy-set-pose", req) as ReturnType<
+        ContinuityReachyBridge["reachySetPose"]
+      >,
+    reachySetGazeFollow: (req) =>
+      ipcRenderer.invoke("settings:reachy-set-gaze-follow", req) as ReturnType<
+        ContinuityReachyBridge["reachySetGazeFollow"]
+      >,
+    reachySetLimits: (req) =>
+      ipcRenderer.invoke("settings:reachy-set-limits", req) as ReturnType<
+        ContinuityReachyBridge["reachySetLimits"]
+      >,
+    reachyResetSafetyLatch: (req) =>
+      ipcRenderer.invoke("settings:reachy-reset-safety-latch", req) as ReturnType<
+        ContinuityReachyBridge["reachyResetSafetyLatch"]
+      >,
+    reachyEstop: (reason) =>
+      ipcRenderer.invoke("settings:reachy-estop", reason ?? "") as ReturnType<
+        ContinuityReachyBridge["reachyEstop"]
+      >,
+  },
+  householdRooms: {
+    status: () =>
+      ipcRenderer.invoke("settings:household-status") as ReturnType<
+        HouseholdRoomsBridge["status"]
+      >,
+    setEnabled: (enabled) =>
+      ipcRenderer.invoke("settings:household-set-enabled", { enabled }) as ReturnType<
+        HouseholdRoomsBridge["setEnabled"]
+      >,
+    setGuestMode: (enabled) =>
+      ipcRenderer.invoke("settings:household-set-guest-mode", { enabled }) as ReturnType<
+        HouseholdRoomsBridge["setGuestMode"]
+      >,
+    enrollMember: (req) =>
+      ipcRenderer.invoke("settings:household-enroll-member", req) as ReturnType<
+        HouseholdRoomsBridge["enrollMember"]
+      >,
+    removeMember: (userId) =>
+      ipcRenderer.invoke("settings:household-remove-member", { userId }) as ReturnType<
+        HouseholdRoomsBridge["removeMember"]
+      >,
+    testSpeakerConfidence: (req) =>
+      ipcRenderer.invoke("settings:household-test-speaker", req ?? {}) as ReturnType<
+        HouseholdRoomsBridge["testSpeakerConfidence"]
+      >,
+    upsertRoom: (req) =>
+      ipcRenderer.invoke("settings:household-upsert-room", req) as ReturnType<
+        HouseholdRoomsBridge["upsertRoom"]
+      >,
+    removeRoom: (roomId) =>
+      ipcRenderer.invoke("settings:household-remove-room", { roomId }) as ReturnType<
+        HouseholdRoomsBridge["removeRoom"]
+      >,
+    inspectPartition: (partition) =>
+      ipcRenderer.invoke("settings:household-inspect-partition", { partition }) as ReturnType<
+        HouseholdRoomsBridge["inspectPartition"]
+      >,
+    wipePartition: (req) =>
+      ipcRenderer.invoke("settings:household-wipe-partition", req) as ReturnType<
+        HouseholdRoomsBridge["wipePartition"]
+      >,
+    setDiarizationConsent: (accepted) =>
+      ipcRenderer.invoke("settings:household-set-diarization-consent", {
+        accepted,
+      }) as ReturnType<HouseholdRoomsBridge["setDiarizationConsent"]>,
+    setDiarizationEnabled: (enabled, licenseOverride) =>
+      ipcRenderer.invoke("settings:household-set-diarization-enabled", {
+        enabled,
+        ...(licenseOverride !== undefined ? { licenseOverride } : {}),
+      }) as ReturnType<HouseholdRoomsBridge["setDiarizationEnabled"]>,
+  },
+  memoryV7: {
+    snapshot: () =>
+      ipcRenderer.invoke("settings:memory-v7-snapshot") as ReturnType<MemoryV7Bridge["snapshot"]>,
+    ratifySkill: (input) =>
+      ipcRenderer.invoke("settings:memory-v7-skill-ratify", input) as ReturnType<
+        MemoryV7Bridge["ratifySkill"]
+      >,
+    revokeSkill: (input) =>
+      ipcRenderer.invoke("settings:memory-v7-skill-revoke", input) as ReturnType<
+        MemoryV7Bridge["revokeSkill"]
+      >,
+    recalibrateSkill: (input) =>
+      ipcRenderer.invoke("settings:memory-v7-skill-recalibrate", input) as ReturnType<
+        MemoryV7Bridge["recalibrateSkill"]
+      >,
+    configureVisual: (input) =>
+      ipcRenderer.invoke("settings:memory-v7-visual-configure", input) as ReturnType<
+        MemoryV7Bridge["configureVisual"]
+      >,
+    forgetVisualRecent: (input) =>
+      ipcRenderer.invoke("settings:memory-v7-visual-forget-recent", input ?? {}) as ReturnType<
+        MemoryV7Bridge["forgetVisualRecent"]
+      >,
+    forgetVisualApp: (input) =>
+      ipcRenderer.invoke("settings:memory-v7-visual-forget-app", input) as ReturnType<
+        MemoryV7Bridge["forgetVisualApp"]
+      >,
+    shredVisual: () =>
+      ipcRenderer.invoke("settings:memory-v7-visual-shred") as ReturnType<
+        MemoryV7Bridge["shredVisual"]
+      >,
+    resolveConflict: (input) =>
+      ipcRenderer.invoke("settings:memory-v7-conflict-resolve", input) as ReturnType<
+        MemoryV7Bridge["resolveConflict"]
+      >,
+  },
+  proactivityV7: {
+    snapshot: () =>
+      ipcRenderer.invoke("settings:proactivity-v7-snapshot") as ReturnType<
+        ProactivityV7Bridge["snapshot"]
+      >,
+    trainAndEvaluate: () =>
+      ipcRenderer.invoke("settings:proactivity-v7-train") as ReturnType<
+        ProactivityV7Bridge["trainAndEvaluate"]
+      >,
+    resetPolicy: (reason) =>
+      ipcRenderer.invoke("settings:proactivity-v7-reset", reason) as ReturnType<
+        ProactivityV7Bridge["resetPolicy"]
+      >,
+    setExplorationEpsilon: (epsilon) =>
+      ipcRenderer.invoke("settings:proactivity-v7-set-epsilon", epsilon) as ReturnType<
+        ProactivityV7Bridge["setExplorationEpsilon"]
+      >,
+  },
+  vrmXrContinuity: {
+    status: () =>
+      ipcRenderer.invoke("settings:vrm-xr-status") as ReturnType<
+        VrmXrContinuityBridge["status"]
+      >,
+    configure: (req) =>
+      ipcRenderer.invoke("settings:vrm-xr-configure", req) as ReturnType<
+        VrmXrContinuityBridge["configure"]
+      >,
+    recordXrPresence: (req) =>
+      ipcRenderer.invoke("settings:vrm-xr-presence", req) as ReturnType<
+        VrmXrContinuityBridge["recordXrPresence"]
+      >,
+    listSpatialObjects: (req) =>
+      ipcRenderer.invoke("settings:vrm-xr-spatial-list", req ?? {}) as ReturnType<
+        VrmXrContinuityBridge["listSpatialObjects"]
+      >,
+    upsertSpatialObject: (req) =>
+      ipcRenderer.invoke("settings:vrm-xr-spatial-upsert", req) as ReturnType<
+        VrmXrContinuityBridge["upsertSpatialObject"]
+      >,
+    eraseSpatialMemory: (req) =>
+      ipcRenderer.invoke("settings:vrm-xr-spatial-erase", req) as ReturnType<
+        VrmXrContinuityBridge["eraseSpatialMemory"]
+      >,
+  },
+  realtimeReflex: {
+    status: () =>
+      ipcRenderer.invoke("settings:realtime-reflex-status") as ReturnType<
+        RealtimeReflexBridge["status"]
+      >,
+    configure: (req) =>
+      ipcRenderer.invoke("settings:realtime-reflex-configure", req) as ReturnType<
+        RealtimeReflexBridge["configure"]
+      >,
+    updateParams: (req) =>
+      ipcRenderer.invoke("settings:realtime-reflex-update-params", req) as ReturnType<
+        RealtimeReflexBridge["updateParams"]
+      >,
+    estop: (reason) =>
+      ipcRenderer.invoke("settings:realtime-reflex-estop", reason) as ReturnType<
+        RealtimeReflexBridge["estop"]
+      >,
+    clearEstop: () =>
+      ipcRenderer.invoke("settings:realtime-reflex-clear-estop") as ReturnType<
+        RealtimeReflexBridge["clearEstop"]
+      >,
+  },
+  sovereignRecovery: {
+    status: () =>
+      ipcRenderer.invoke("settings:sovereign-recovery-status") as ReturnType<
+        SovereignRecoveryBridge["status"]
+      >,
+    runPqcDiagnostic: (req) =>
+      ipcRenderer.invoke("settings:sovereign-recovery-pqc-diagnostic", req ?? {}) as ReturnType<
+        SovereignRecoveryBridge["runPqcDiagnostic"]
+      >,
+    setStationStrictPqcOnly: (req) =>
+      ipcRenderer.invoke("settings:sovereign-recovery-station-strict-pqc", req) as ReturnType<
+        SovereignRecoveryBridge["setStationStrictPqcOnly"]
+      >,
+    slip39Generate: (req) =>
+      ipcRenderer.invoke("settings:sovereign-recovery-slip39-generate", req) as ReturnType<
+        SovereignRecoveryBridge["slip39Generate"]
+      >,
+    slip39VerifyShare: (mnemonic) =>
+      ipcRenderer.invoke(
+        "settings:sovereign-recovery-slip39-verify-share",
+        mnemonic,
+      ) as ReturnType<SovereignRecoveryBridge["slip39VerifyShare"]>,
+    slip39TestRestore: (req) =>
+      ipcRenderer.invoke("settings:sovereign-recovery-slip39-test-restore", req) as ReturnType<
+        SovereignRecoveryBridge["slip39TestRestore"]
+      >,
+    slip39RecoverVault: (req) =>
+      ipcRenderer.invoke("settings:sovereign-recovery-slip39-recover-vault", req) as ReturnType<
+        SovereignRecoveryBridge["slip39RecoverVault"]
+      >,
+    anlifeExportHybrid: (req) =>
+      ipcRenderer.invoke("settings:sovereign-recovery-anlife-export-hybrid", req) as ReturnType<
+        SovereignRecoveryBridge["anlifeExportHybrid"]
+      >,
+    anlifeVerifyHybrid: (req) =>
+      ipcRenderer.invoke("settings:sovereign-recovery-anlife-verify-hybrid", req) as ReturnType<
+        SovereignRecoveryBridge["anlifeVerifyHybrid"]
+      >,
+  },
+  flourishing: {
+    status: (windowDays) =>
+      ipcRenderer.invoke("settings:flourishing-status", windowDays) as ReturnType<
+        FlourishingBridge["status"]
+      >,
+    configure: (req) =>
+      ipcRenderer.invoke("settings:flourishing-configure", req) as ReturnType<
+        FlourishingBridge["configure"]
+      >,
+    auditReply: (req) =>
+      ipcRenderer.invoke("settings:flourishing-audit-reply", req) as ReturnType<
+        FlourishingBridge["auditReply"]
+      >,
+    recordSession: (req) =>
+      ipcRenderer.invoke("settings:flourishing-record-session", req) as ReturnType<
+        FlourishingBridge["recordSession"]
+      >,
+    resetHistory: () =>
+      ipcRenderer.invoke("settings:flourishing-reset-history") as ReturnType<
+        FlourishingBridge["resetHistory"]
+      >,
   },
 };
 

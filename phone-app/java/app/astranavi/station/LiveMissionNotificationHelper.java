@@ -83,8 +83,39 @@ final class LiveMissionNotificationHelper {
         int total = Math.max(1, mission.optInt("totalSteps", 1));
         int done = Math.max(0, Math.min(total, mission.optInt("doneSteps", 0)));
         String status = stateJson.optString("status", "running").trim();
+        String roomLabel = extractActiveRoomLabel(stateJson);
+        if (!roomLabel.isEmpty()) {
+            status = status + " · Room: " + roomLabel;
+        }
         return postOrUpdateMissionProgress(
                 context, title, done, total, status, CompanionStateStore.isLiveBubbleEnabled(context));
+    }
+
+    static String extractActiveRoomLabel(JSONObject stateJson) {
+        if (stateJson == null) return "";
+        JSONObject continuity = stateJson.optJSONObject("continuity");
+        if (continuity == null) return "";
+        JSONObject activeRoom = continuity.optJSONObject("activeRoom");
+        if (activeRoom == null || !activeRoom.optBoolean("fresh", true)) return "";
+        String roomId = activeRoom.optString("roomId", "").trim();
+        if (roomId.isEmpty()) return "";
+        StringBuilder clean = new StringBuilder();
+        for (int i = 0; i < roomId.length() && clean.length() < 32; i++) {
+            char ch = roomId.charAt(i);
+            if (Character.isLetterOrDigit(ch) || ch == ' ' || ch == '-' || ch == '_') {
+                clean.append(ch);
+            }
+        }
+        return clean.toString().trim();
+    }
+
+    /**
+     * Immediately clears local phone mission/bubble notifications when a cross-device dismissal
+     * revocation arrives from Watch, Desktop, or Room Voice PE.
+     */
+    static void handleCrossDeviceDismissal(Context context, String notificationId) {
+        if (context == null || notificationId == null || notificationId.trim().isEmpty()) return;
+        cancelMissionNotifications(context);
     }
 
     static PostResult postOrUpdateMissionProgress(

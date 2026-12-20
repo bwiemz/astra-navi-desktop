@@ -31,12 +31,14 @@ import type { HandoffContinuityManager } from "../../core/handoffContinuity.ts";
 import { probeLocalHardware } from "../../core/hardwareTuner.ts";
 import type { Initiative } from "../../core/initiative.ts";
 import type { Learned } from "../../core/learner.ts";
+import type { LessonsStore } from "../../core/lessons.ts";
 import type { MissionInboxStore } from "../../core/missionInbox.ts";
 import type { MissionBoard } from "../../core/missionPlan.ts";
 import type { MissionControl } from "../../core/missions.ts";
 import type { EffectiveInferenceLocality } from "../../core/openaiBackend.ts";
 import type { OpenLoopTracker } from "../../core/openLoops.ts";
 import { deckLogFile } from "../../core/paths.ts";
+import type { PracticeRuns } from "../../core/practiceRun.ts";
 import type { ProactiveEmission, ProactiveTuningEngine } from "../../core/proactiveTuning.ts";
 import type { Reach } from "../../core/reach.ts";
 import type { ReminderStore } from "../../core/reminders.ts";
@@ -47,6 +49,7 @@ import { withoutSecrets } from "../../core/secrets.ts";
 import type { SharedAttention } from "../../core/sharedAttention.ts";
 import type { SpatialContextBinder } from "../../core/spatialBinding.ts";
 import { describeShipStatus, findAlerts, readShipStatus } from "../../core/status.ts";
+import type { Stories } from "../../core/storyOffers.ts";
 import {
   createProductionTalkerReasonerExecutor,
   evaluateTalkerReasonerEligibility,
@@ -71,6 +74,7 @@ import {
 import { installCommunityAnpack } from "../../core/workshopPack.ts";
 import type { DaemonIpcServer, DaemonRpcHandler } from "../ipcServer.ts";
 import { createSightCoworkHandlers } from "./sightCoworkHandlers.ts";
+import { createStoriesCalls, storiesHandlers } from "./storiesHandlers.ts";
 
 const execFileAsync = promisify(execFile);
 const BUSY_GPU_PERCENT = 60;
@@ -139,6 +143,12 @@ export interface CompanionHandlerDeps {
   getEpisodicGraph: () => EpisodicGraph | null;
   getOpenLoops: () => OpenLoopTracker | null;
   getDailyRituals: () => DailyRitualsManager | null;
+  /** Forget today / the last hour drop his practice attempts from that time (never the lessons). */
+  getLessons?: () => LessonsStore | null;
+  /** ...and keep a practice still open from writing its attempt when it ends. */
+  getPracticeRuns?: () => PracticeRuns | null;
+  /** The saved stories and their offers (C1): read at each call, never kept. */
+  getStories?: () => Stories | null;
   getIpcServer: () => DaemonIpcServer | null;
   forgetPastExchanges: () => Promise<void>;
   briefingDayEnd?: (now: Date) => number;
@@ -163,6 +173,7 @@ export function createCompanionHandlers(deps: CompanionHandlerDeps): CompanionCo
   // Strictly lazy H1.4b / H2.3a holders (zero boot timers / model loads on default boot).
   let voiceCascade: StreamingVoiceCascade | null = null;
   let talkerReasoner: TalkerReasonerOrchestrator | null = null;
+  const storyCalls = createStoriesCalls(() => deps.getStories?.() ?? null);
 
   const isDaemonLocked = (): boolean =>
     deps.getMissions()?.getEffectiveSafetyState().locked === true;
@@ -489,7 +500,9 @@ export function createCompanionHandlers(deps: CompanionHandlerDeps): CompanionCo
             });
           }
         }
-      } else if (diagnosis.status === "green") {
+      } else if (diagnosis.status === "green" && !diagnosis.allClearSuppressed) {
+        // With another target still broken the build watch marks the task failed, and nothing here
+        // may call the project's build done: a verified outcome is never taken back.
         deps.characterState.dispatch({
           type: "tool_outcome",
           outcome: {
@@ -767,6 +780,12 @@ export function createCompanionHandlers(deps: CompanionHandlerDeps): CompanionCo
         }));
       },
       "episodic.forgetToday": async (params) => {
+        // Lessons are not rituals: whatever `includeRituals` says and with or without the
+        // graph, today's practice attempts go first, before any step that can throw (D-9).
+        const now = new Date();
+        const midnight = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+        deps.getPracticeRuns?.()?.forgetOpenRunSince(midnight);
+        await deps.getLessons?.()?.forgetLessonAttemptsSince(midnight).catch(() => undefined);
         const episodicGraph = deps.getEpisodicGraph();
         const res = episodicGraph
           ? episodicGraph.forgetToday()
@@ -776,11 +795,16 @@ export function createCompanionHandlers(deps: CompanionHandlerDeps): CompanionCo
           if (Number.isFinite(sinceMs)) {
             await deps.getOpenLoops()?.forgetSince(sinceMs).catch(() => undefined);
             await deps.getDailyRituals()?.forgetScrapbookSince(sinceMs).catch(() => undefined);
+            await storyCalls.forgetSince(sinceMs).catch(() => undefined);
           }
         }
         return res;
       },
       "episodic.forgetLastHour": async (params) => {
+        // As in Forget today: the last hour's practice attempts go first, whatever else does.
+        const hourAgo = Date.now() - 60 * 60_000;
+        deps.getPracticeRuns?.()?.forgetOpenRunSince(hourAgo);
+        await deps.getLessons?.()?.forgetLessonAttemptsSince(hourAgo).catch(() => undefined);
         const episodicGraph = deps.getEpisodicGraph();
         const res = episodicGraph
           ? episodicGraph.forgetLastHour()
@@ -790,6 +814,7 @@ export function createCompanionHandlers(deps: CompanionHandlerDeps): CompanionCo
           if (Number.isFinite(sinceMs)) {
             await deps.getOpenLoops()?.forgetSince(sinceMs).catch(() => undefined);
             await deps.getDailyRituals()?.forgetScrapbookSince(sinceMs).catch(() => undefined);
+            await storyCalls.forgetSince(sinceMs).catch(() => undefined);
           }
         }
         return res;
@@ -897,6 +922,8 @@ export function createCompanionHandlers(deps: CompanionHandlerDeps): CompanionCo
         return { deleted };
       },
       "dailyRituals.clearScrapbook": async () => {
+        // First, so a scrapbook that fails to clear never keeps the stories.
+        await storyCalls.clear().catch(() => undefined);
         await deps.getDailyRituals()?.clearScrapbook();
         return { cleared: true };
       },
@@ -1358,6 +1385,7 @@ export function createCompanionHandlers(deps: CompanionHandlerDeps): CompanionCo
         getSharedAttention: deps.getSharedAttention,
         isLocked: isDaemonLocked,
       }),
+      ...storiesHandlers(storyCalls),
     };
   }
 

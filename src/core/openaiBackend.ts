@@ -280,6 +280,138 @@ function isLoopbackHost(host: string): boolean {
   return false;
 }
 
+const LOOPBACK_RETRY_DELAYS_MS = [25, 75] as const;
+const TRANSIENT_LOOPBACK_SOCKET_CODES = new Set([
+  "UND_ERR_SOCKET",
+  "UND_ERR_CLOSED",
+  "ECONNRESET",
+  "EPIPE",
+  "ERR_SOCKET_CLOSED",
+  "ECONNABORTED",
+]);
+const NON_RETRYABLE_FETCH_CODES = new Set([
+  "ERR_INVALID_URL",
+  "ERR_INVALID_ARG_TYPE",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "ERR_TLS_CERT_ALTNAME_INVALID",
+  "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+  "DEPTH_ZERO_SELF_SIGNED_CERT",
+  "SELF_SIGNED_CERT_IN_CHAIN",
+]);
+const TRANSIENT_LOOPBACK_MSG_RE =
+  /other side closed|socket hang up|ECONNRESET|EPIPE|premature close|UND_ERR_SOCKET/i;
+
+/**
+ * Classifies pre-response transient loopback HTTP keep-alive socket resets (such as Node/Undici
+ * hitting a closed `cpp-httplib` keep-alive connection with `TypeError: fetch failed` /
+ * `UND_ERR_SOCKET: other side closed`) before any response headers or body bytes arrive.
+ */
+export function isTransientLoopbackFetchError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const visited = new Set<unknown>();
+  let cur: unknown = error;
+  for (let depth = 0; depth < 5 && cur && typeof cur === "object" && !visited.has(cur); depth += 1) {
+    visited.add(cur);
+    const rec = cur as { name?: unknown; code?: unknown; message?: unknown; cause?: unknown };
+    const name = typeof rec.name === "string" ? rec.name : "";
+    if (name === "AbortError" || name === "TimeoutError") return false;
+    const code = typeof rec.code === "string" ? rec.code : "";
+    if (code && NON_RETRYABLE_FETCH_CODES.has(code)) return false;
+    if (code && TRANSIENT_LOOPBACK_SOCKET_CODES.has(code)) return true;
+    const msg = typeof rec.message === "string" ? rec.message : "";
+    if (msg && TRANSIENT_LOOPBACK_MSG_RE.test(msg)) return true;
+    cur = rec.cause;
+  }
+  return false;
+}
+
+function isLoopbackUrlString(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    const host = parsed.hostname.replace(/^\[(.*)\]$/, "$1").toLowerCase();
+    return isLoopbackHost(host);
+  } catch {
+    return false;
+  }
+}
+
+function withConnectionCloseHeader(
+  headers: RequestInit["headers"],
+): NonNullable<RequestInit["headers"]> {
+  if (headers instanceof Headers) {
+    const copy = new Headers(headers);
+    copy.set("connection", "close");
+    return copy;
+  }
+  if (Array.isArray(headers)) {
+    const filtered = headers.filter(([key]) => key.toLowerCase() !== "connection");
+    return [...filtered, ["connection", "close"]];
+  }
+  const out: Record<string, string> = {};
+  if (headers && typeof headers === "object") {
+    for (const [k, v] of Object.entries(headers)) {
+      if (k.toLowerCase() !== "connection" && typeof v === "string") {
+        out[k] = v;
+      }
+    }
+  }
+  out["connection"] = "close";
+  return out;
+}
+
+async function waitLoopbackRetryDelay(ms: number, signal?: AbortSignal | null): Promise<void> {
+  if (ms <= 0 || signal?.aborted) return;
+  await new Promise<void>((resolve) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      resolve();
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+/**
+ * Wraps a pre-response `fetch()` call with bounded retry (`<= 2` retries, short backoff, and
+ * `Connection: close` on retry to bypass stale pooled keep-alive sockets) strictly for loopback
+ * hosts (`127.0.0.1` / `localhost` / `::1`). Never retries non-loopback endpoints, HTTP status
+ * errors, aborted signals, or post-header stream failures (so tool side effects are never duplicated).
+ */
+export async function fetchLoopbackWithRetry(
+  fetchImpl: typeof fetch,
+  url: string,
+  init: RequestInit = {},
+  options: { isLoopback?: boolean; delaysMs?: readonly number[] } = {},
+): Promise<Response> {
+  const allowRetry = options.isLoopback ?? isLoopbackUrlString(url);
+  if (!allowRetry) {
+    return fetchImpl(url, init);
+  }
+  const delays = options.delaysMs ?? LOOPBACK_RETRY_DELAYS_MS;
+  for (let attempt = 0; ; attempt += 1) {
+    const attemptInit =
+      attempt === 0 ? init : { ...init, headers: withConnectionCloseHeader(init.headers) };
+    try {
+      return await fetchImpl(url, attemptInit);
+    } catch (error) {
+      const delay = delays[attempt];
+      if (
+        delay === undefined ||
+        init.signal?.aborted ||
+        !isTransientLoopbackFetchError(error)
+      ) {
+        throw error;
+      }
+      await waitLoopbackRetryDelay(delay, init.signal);
+      if (init.signal?.aborted) throw error;
+    }
+  }
+}
+
 function isMetadataHost(host: string): boolean {
   const mapped = normalizeMappedIpv4(host);
   return (
@@ -761,14 +893,19 @@ export async function probeOpenAiModels(
   // Every call to a model server follows a redirect only within its own origin.
   const fetchFn = sameOriginRedirectsOnly(options.fetchImpl ?? fetch);
   try {
-    const res = await fetchFn(`${checked.apiBaseUrl}/models`, {
-      method: "GET",
-      headers: {
-        accept: "application/json",
-        ...authHeaders(config.apiKey),
+    const res = await fetchLoopbackWithRetry(
+      fetchFn,
+      `${checked.apiBaseUrl}/models`,
+      {
+        method: "GET",
+        headers: {
+          accept: "application/json",
+          ...authHeaders(config.apiKey),
+        },
+        signal: AbortSignal.timeout(options.timeoutMs ?? 6000),
       },
-      signal: AbortSignal.timeout(options.timeoutMs ?? 6000),
-    });
+      { isLoopback: checked.scope === "local-loopback" },
+    );
     if (!res.ok) {
       return {
         ok: false,
@@ -846,19 +983,24 @@ export async function openAiSideQuestionOutcome(
     payload: Record<string, unknown>,
   ): Promise<{ res: Response; errBody?: string }> => {
     const post = (withThinkingToggle: boolean): Promise<Response> =>
-      safeFetch(`${checked.apiBaseUrl}/chat/completions`, {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          ...authHeaders(config.apiKey),
+      fetchLoopbackWithRetry(
+        safeFetch,
+        `${checked.apiBaseUrl}/chat/completions`,
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            ...authHeaders(config.apiKey),
+          },
+          body: JSON.stringify(
+            withThinkingToggle
+              ? { ...payload, chat_template_kwargs: { enable_thinking: false } }
+              : payload,
+          ),
+          signal,
         },
-        body: JSON.stringify(
-          withThinkingToggle
-            ? { ...payload, chat_template_kwargs: { enable_thinking: false } }
-            : payload,
-        ),
-        signal,
-      });
+        { isLoopback: checked.scope === "local-loopback" },
+      );
 
     const triedToggle = supportsThinkingToggle;
     let res = await post(triedToggle);
@@ -985,6 +1127,8 @@ export function scrubSerializedJsonArguments(
 
 export interface BeforeModelStepResult {
   systemPrompt?: string;
+  /** Optional step-level directive appended to the current user/turn tail without mutating `messages[0]`. */
+  userTurnTail?: string;
   scrubText?: (text: string) => string;
 }
 
@@ -1006,6 +1150,13 @@ export interface ChatSessionPromptOptions {
   topK?: number;
   tokenBias?: unknown;
   budgets?: unknown;
+  /** Optional `llama.cpp` GBNF grammar string (attached strictly when `tools.length === 0` and thinking is off). */
+  grammar?: string;
+  /**
+   * The turn's time budget (not `budgets`, the thought-token budget): once it says wrap up, the
+   * shared tool loop starts no further tool step and finishes with a tool-free wrap-up.
+   */
+  turnTimeBudget?: { shouldWrapUp(): boolean; wrapUpPrompt?(): string | undefined };
   beforeModelStep?: BeforeModelStepHook;
   onResponseChunk?: (chunk: { type: string; segmentType?: string; segmentEndTime?: number }) => void;
   onFunctionCallParamsChunk?: (chunk: {
@@ -1099,11 +1250,16 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
     try {
       const timeout = AbortSignal.timeout(1_500);
       const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
-      const res = await this.fetchImpl(`${this.locality.apiBaseUrl}/models`, {
-        method: "GET",
-        headers: { accept: "application/json", ...authHeaders(this.config.apiKey) },
-        signal: combined,
-      });
+      const res = await fetchLoopbackWithRetry(
+        this.fetchImpl,
+        `${this.locality.apiBaseUrl}/models`,
+        {
+          method: "GET",
+          headers: { accept: "application/json", ...authHeaders(this.config.apiKey) },
+          signal: combined,
+        },
+        { isLoopback: this.locality.scope === "local-loopback" },
+      );
       if (res.ok) {
         const payload = (await res.json()) as {
           data?: Record<string, unknown>[];
@@ -1341,20 +1497,25 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
     }
 
     const sendDecide = (withThinkingToggle: boolean): Promise<Response> =>
-      this.fetchImpl(`${this.locality.apiBaseUrl}/chat/completions`, {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          accept: "application/json",
-          ...authHeaders(this.config.apiKey),
+      fetchLoopbackWithRetry(
+        this.fetchImpl,
+        `${this.locality.apiBaseUrl}/chat/completions`,
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            accept: "application/json",
+            ...authHeaders(this.config.apiKey),
+          },
+          body: JSON.stringify(
+            withThinkingToggle
+              ? { ...basePayload, chat_template_kwargs: { enable_thinking: false } }
+              : basePayload,
+          ),
+          signal: extra?.signal,
         },
-        body: JSON.stringify(
-          withThinkingToggle
-            ? { ...basePayload, chat_template_kwargs: { enable_thinking: false } }
-            : basePayload,
-        ),
-        signal: extra?.signal,
-      });
+        { isLoopback: this.locality.scope === "local-loopback" },
+      );
 
     // Try `chat_template_kwargs: { enable_thinking: false }` for all servers (including remote
     // thinking models). Only permanently disable it for the session when an HTTP 400/422 error
@@ -1422,6 +1583,14 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
         maxParallelFunctionCalls: options.maxParallelFunctionCalls,
         maxTokens: options.maxTokens,
         signal: options.signal,
+        ...(options.turnTimeBudget
+          ? {
+              shouldWrapUp: () => options.turnTimeBudget?.shouldWrapUp() === true,
+              ...(options.turnTimeBudget.wrapUpPrompt
+                ? { wrapUpPrompt: () => options.turnTimeBudget?.wrapUpPrompt?.() }
+                : {}),
+            }
+          : {}),
         onTextChunk: options.onTextChunk,
         modelResponseParts,
         resolveToolName: (wireName) => nameMap.wireToReal.get(wireName) ?? wireName,
@@ -1677,16 +1846,21 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
           : bodyPayload,
       );
       this.inputTokens += approxTokens(encodedBody);
-      return this.fetchImpl(`${this.locality.apiBaseUrl}/chat/completions`, {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          accept: "text/event-stream",
-          ...authHeaders(this.config.apiKey),
+      return fetchLoopbackWithRetry(
+        this.fetchImpl,
+        `${this.locality.apiBaseUrl}/chat/completions`,
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            accept: "text/event-stream",
+            ...authHeaders(this.config.apiKey),
+          },
+          body: encodedBody,
+          signal: stepAbortController.signal,
         },
-        body: encodedBody,
-        signal: stepAbortController.signal,
-      });
+        { isLoopback: this.locality.scope === "local-loopback" },
+      );
     };
 
     // Invariants §3: disable thinking tokens by default on thinking-capable OpenAI-compatible

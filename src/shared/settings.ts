@@ -25,10 +25,36 @@ import type {
 } from "../core/openaiBackend.ts";
 import type { QrMatrix } from "../core/qrCode.ts";
 import type { ShownTrace } from "../core/trace.ts";
+import type { Lesson } from "../core/lessonTypes.ts";
+import type { LessonDraft } from "../core/lessons.ts";
+import type { VocabularyEntry } from "../core/vocabulary.ts";
+import type { VocabularyCandidate } from "../core/vocabularyGuards.ts";
 import type { DailyRitualsConfig, ScrapbookEntry } from "../core/dailyRituals.ts";
 import type { DoctorReport } from "../core/doctorFix.ts";
 import type { UpdateCheckResult } from "./distribution.ts";
 import type { AvatarStudioBridge } from "./avatarStudioIpc.ts";
+import type {
+  AnlifeBundleBridge,
+  BetaDiagnosticsBridge,
+  ErasureCascadeBridge,
+  MemoryOsBridge,
+} from "./v6MountedIpc.ts";
+import type { OnboardingShippingBridge } from "./v61OnboardingShippingIpc.ts";
+import type { ComputeAudioBridge } from "./v62ComputeAudioIpc.ts";
+import type { ContinuityReachyBridge } from "./v63ContinuityReachyIpc.ts";
+import type { MemoryV7Bridge } from "./v71MemoryIpc.ts";
+import type { SovereignRecoveryBridge } from "./v80SovereignRecoveryIpc.ts";
+import type { FlourishingBridge } from "./v83FlourishingIpc.ts";
+import type { ProactivityV7Bridge } from "./v74ProactivityIpc.ts";
+import type { TruthfulnessBridge } from "./v73TruthfulnessIpc.ts";
+import type { VrmXrContinuityBridge } from "./v74VrmXrIpc.ts";
+import type { RealtimeReflexBridge } from "./v75RealtimeReflexIpc.ts";
+import type {
+  Dreaming3CompartmentsBridge,
+  PluginsFormalVerificationBridge,
+  SmartHomeMatterBridge,
+} from "./v62SmartHomeDreamingIpc.ts";
+import type { HouseholdRoomsBridge } from "./v63HouseholdRoomsIpc.ts";
 import type {
   CallHushingState,
   ExpressiveGpuTtsEngine,
@@ -39,6 +65,13 @@ import type {
   MicHotplugState,
   PipeWireAecStatusView,
   PipeWireAecToggleRequest,
+  SmartTurnConfigureRequest,
+  SmartTurnStatusView,
+  DuplexTaskResolveRequest,
+  DuplexTaskResolveResult,
+  DuplexVoiceConfigureRequest,
+  DuplexVoiceProbeResult,
+  DuplexVoiceStatusView,
   VoiceStudioPackBuildRequest,
   VoiceStudioPackResultView,
 } from "./nativeVoiceIpc.ts";
@@ -93,6 +126,9 @@ import type {
   ProjectWatchTargetView,
   ProjectWatchUpdateMemoryRequest,
   StageNeuralAnimationTelemetry,
+  StoryErrorItemView,
+  StoryEvidenceView,
+  StoryStepView,
   SyncActiveCodeView,
   SyncPairedPeerView,
   SyncPendingIncomingView,
@@ -220,6 +256,8 @@ export interface SettingsView {
   alwaysListening: boolean;
   needsName: boolean;
   otherNames: string[];
+  /** The words she knows, as he taught them: read-only here. Change them with the vocabulary calls. */
+  vocabulary: VocabularyEntry[];
   lookWithoutAsking: boolean;
   handsOff: boolean;
   keepConversations: boolean;
@@ -299,18 +337,24 @@ export interface SettingsView {
   advancedSettings: boolean;
   windowMode: "floating" | "solid-docked";
   lowPowerStage: boolean;
+  /** Average frame pacing for the stage: its full rate on any refresh rate (off by default). */
+  stageFullFrameRate: boolean;
   /** Opt-in local webcam presence & head-parallax tracking (off by default, RAM-only). */
   webcamPresence: boolean;
   /** Opt-in Hologram Mode (off-axis 3D camera + eye contact / active-window glancing; off by default, RAM-only). */
   hologramMode: boolean;
   /** Opt-in Window Perching: sits Astra on the active window's title bar and steps aside from cursor (off by default). */
   windowPerching: boolean;
+  /** She goes to the window her tools work in and reaches for the control (on by default). */
+  goWhereSheWorks: boolean;
   /** Live runtime state/status for Window Perching reported by the main process. */
   windowPerchingStatus?: PerchStatus;
   /** Opt-in click-through live subtitles & translation settings (off by default, RAM-only). */
   liveSubtitles?: LiveSubtitlesConfig;
   /** Live runtime status for Live Subtitles reported by the main process. */
   liveSubtitlesStatus?: LiveSubtitlesStatus;
+  /** Self-repair: whether she repairs her own parts when they break, and how many tries before she tells you. */
+  selfRepair?: { enabled: boolean; maxAttempts: number };
   /** Opt-in anti-cheat-safe Tactical Officer game telemetry settings (off by default; zero raw tokens). */
   tacticalOfficer?: TacticalOfficerSettingsView;
   /** Live runtime status for Tactical Officer reported by the daemon/main process. */
@@ -321,7 +365,18 @@ export interface SettingsView {
   windowsAgentPlatformStatus?: WindowsAgentPlatformStatus;
   /** Live runtime state/error for webcam presence reported by the stage. */
   webcamPresenceStatus: WebcamPresenceStatus;
-  hotkeys: { pushToTalk: string; summonHide: string; clickThrough: string };
+  hotkeys: {
+    pushToTalk: string;
+    summonHide: string;
+    clickThrough: string;
+    markSelection: string;
+    dismissMarks: string;
+  };
+  /**
+   * "These two" (8A): whether the accessibility switch is kept on, and whether that means anything
+   * here (selections are read over the accessibility bus on Linux only).
+   */
+  theseTwo?: { keepAccessibilityOn: boolean; readsSelections: boolean };
   safeModeNotice?: { active: boolean; consecutiveCrashes: number; reason: string | null };
   updatePolicy?: { standaloneChecksEnabled: boolean; channel: string };
   /** Optional desktop session / compositor compatibility note (e.g. non-KDE Wayland or Flatpak). */
@@ -643,6 +698,7 @@ export interface HardwareRecommendationView {
   contextSize: number;
   leanMemory: boolean;
   reason: string;
+  friendlyReason?: string;
 }
 
 export interface PolicyAuditSummaryView {
@@ -739,8 +795,11 @@ export interface CharacterSettingsView {
 }
 
 /** Local `llama-server` + `mmproj` native vision status shown in Settings. */
+export type GroundingTierSetting = "brain-mmproj-2pass" | "gta1-7b" | "ui-tars-1.5-7b";
+
 export interface VisionSidecarView {
   nativeVision: boolean;
+  groundingTier?: GroundingTierSetting;
   llamaServerPath: string;
   visionEndpoint: string;
   available: boolean;
@@ -886,6 +945,7 @@ export interface SettingsPatch {
   otherNames?: string[];
   lookWithoutAsking?: boolean;
   nativeVision?: boolean;
+  groundingTier?: GroundingTierSetting;
   llamaServerPath?: string;
   visionEndpoint?: string;
   handsOff?: boolean;
@@ -917,13 +977,23 @@ export interface SettingsPatch {
   advancedSettings?: boolean;
   windowMode?: "floating" | "solid-docked";
   lowPowerStage?: boolean;
+  stageFullFrameRate?: boolean;
   webcamPresence?: boolean;
   hologramMode?: boolean;
   windowPerching?: boolean;
+  goWhereSheWorks?: boolean;
   liveSubtitles?: Partial<LiveSubtitlesConfig>;
+  selfRepair?: { enabled?: boolean; maxAttempts?: number };
   tacticalOfficer?: TacticalOfficerSettingsPatch;
   windowsAgentPlatform?: WindowsAgentPlatformSettingsPatch;
-  hotkeys?: Partial<{ pushToTalk: string; summonHide: string; clickThrough: string }>;
+  hotkeys?: Partial<{
+    pushToTalk: string;
+    summonHide: string;
+    clickThrough: string;
+    markSelection: string;
+    dismissMarks: string;
+  }>;
+  theseTwo?: { keepAccessibilityOn?: boolean };
   character?: Partial<{
     userAddress: string;
     displayName: string;
@@ -971,6 +1041,41 @@ export interface DailyRitualsStatusView {
   daysTogether: number;
   openLoopsCount: number;
 }
+
+/** Who wrote each part of a saved story (C1); the names are `ProvenanceClass` names. */
+export interface StoryProvenanceView {
+  /** `owner_direct` once he typed or edited it. */
+  goal: "agent_inferred" | "owner_direct";
+  /** Present only with fix words, which are only ever his. */
+  fix?: "owner_direct";
+  hard: "outside_tainted";
+  steps: "passive_os_event";
+  evidence: "passive_os_event";
+  ownerApprovedAt: string;
+  ownerCorrectedAt?: string;
+}
+
+/** A settings row for one saved story, with no match key; or one that could not be read (D-7). */
+export type StoryView =
+  | {
+      kind: "story";
+      id: string;
+      savedAt: string;
+      goal: string;
+      hard: { items: StoryErrorItemView[]; redForMs: number; failedRuns: number };
+      /** His words only; null when what fixed it was not recorded. */
+      fix: string | null;
+      steps: StoryStepView[];
+      evidence: StoryEvidenceView;
+      callbacksOff: boolean;
+      callbacks: { at: string; watchId: string; run: string }[];
+      provenance: StoryProvenanceView;
+      /** The words for when it comes back. */
+      when: string;
+      /** The line her card would show for it now. */
+      line: string;
+    }
+  | { kind: "unreadable"; id: string; line: string };
 
 export interface DailyRitualsSettingsPatch {
   morningHelloEnabled?: boolean;
@@ -1159,6 +1264,31 @@ export interface SettingsBridge {
   hardwareProfile(force?: boolean): Promise<HardwareRecommendationView>;
   /** Reads a bundled voice sample wav as a base64 data URI, or null if missing. */
   previewVoice(name: string): Promise<string | null>;
+  /** Teaches her a word; refuses with the reason on the page. Returns the view holding it. */
+  addVocabulary(candidate: VocabularyCandidate): Promise<SettingsView>;
+  /** Makes her forget a word he taught, by id. */
+  forgetVocabulary(id: string): Promise<SettingsView>;
+  /** Her saying a taught word (Listen), as a WAV data address; null when no voice is loaded. */
+  sayVocabulary(id: string): Promise<string | null>;
+  /** The saved lessons, newest last. */
+  listLessons(): Promise<Lesson[]>;
+  /**
+   * The lesson as saving it would store it (an edit when `id` is given): every save guard run,
+   * its text cleaned and its folder the real one. Writes nothing; refuses with the save's reason.
+   */
+  reviewLesson(draft: LessonDraft, id?: string): Promise<LessonDraft>;
+  /** Stores a lesson he reviewed (an edit when `id` is given); refuses with the reason. */
+  saveLesson(draft: LessonDraft, id?: string): Promise<Lesson[]>;
+  /** Each asks him once, and changes nothing on a no. Return the lessons as they now stand. */
+  deleteLesson(id: string): Promise<Lesson[]>;
+  resetLesson(id: string): Promise<Lesson[]>;
+  deleteAllLessons(): Promise<Lesson[]>;
+  /** Starts a practice; when it did not start, says why. */
+  practiseLesson(
+    id: string,
+  ): Promise<{ started: true; attemptNumber: number } | { started: false; reason: string }>;
+  /** The system folder picker; null when he cancels. */
+  pickLessonFolder(): Promise<string | null>;
   /** Switches to (and triggers download/load of) a brain tier from the onboarding wizard. */
   downloadBrain(tier: string): Promise<SettingsView>;
   /** The user's yes to fetching the recall model from Hugging Face; starts the download. */
@@ -1190,7 +1320,7 @@ export interface SettingsBridge {
   }): Promise<
     | {
         ok: true;
-        method: "recovery-key" | "recovery-envelope" | "passphrase";
+        method: "recovery-key" | "recovery-envelope" | "passphrase" | "slip39";
         reboundToKeyring: boolean;
         /** The new passphrase now opens her data (she is started with it from now on). */
         passphraseSet?: boolean;
@@ -1448,6 +1578,14 @@ export interface SettingsBridge {
   deleteScrapbookEntry?(id: string): Promise<{ deleted: boolean; view: DailyRitualsStatusView }>;
   /** Clears the Shared Scrapbook timeline (`S-4`). */
   clearScrapbook?(): Promise<DailyRitualsStatusView>;
+  /** His saved stories (C1); `readable` is false while their file can't be opened. */
+  listStories(): Promise<{ stories: StoryView[]; readable: boolean }>;
+  /** Corrects a story's goal or fix in his words; an empty fix means it wasn't recorded. */
+  editStory(id: string, his: { goal?: string; fix?: string }): Promise<{ ok: boolean }>;
+  /** Turns a story's callbacks on or off. */
+  setStoryCallbacks(id: string, on: boolean): Promise<{ ok: boolean }>;
+  /** Deletes one saved story. */
+  deleteStory(id: string): Promise<{ deleted: boolean }>;
   /** 1-click atomic "Forget today" across episodic SQLite + FTS5 (`S-2b`). */
   forgetEpisodicToday?(includeRituals?: boolean): Promise<{ deleted: number; sinceIso: string }>;
   /** 1-click atomic "Forget last hour" across episodic SQLite + FTS5 (`S-2b`). */
@@ -1579,6 +1717,54 @@ export interface SettingsBridge {
   onNeuralAnimationStatus?(listener: (status: StageNeuralAnimationTelemetry) => void): void;
   /** Inspectable, editable multi-project & per-target build watch ledger controls. */
   projectWatch?: ProjectWatchBridge;
+  /** Roadmap v6.0 Track 2: Beta updater channels, 2x <15s Safe Mode rollback, zero-PII Crashpad & interruption telemetry. */
+  betaDiagnostics?: BetaDiagnosticsBridge;
+  /** Roadmap v6.0 Track 2: 6-tier encrypted local Memory OS inspector & bitemporal timeline. */
+  memoryOs?: MemoryOsBridge;
+  /** Roadmap v6.0 Track 2: Widened 7-surface cryptographic erasure cascade & signed receipt log. */
+  erasureCascade?: ErasureCascadeBridge;
+  /** Roadmap v6.0 Track 2: Portable encrypted `.anlife` (`astra.companion.v2`) companion bundle export/import. */
+  anlifeBundle?: AnlifeBundleBridge;
+  /** Roadmap v6.1 Track 2: Hardware-Fit badge, loopback local server auto-discovery, two-stage warmup & unified Beta Report drawer. */
+  onboardingShipping?: OnboardingShippingBridge;
+  /** Roadmap v6.2 Track 1: 0-VRAM NPU/CPU Sentinel Kill Switch, Blackwell sm_120a quant policy & 3-Tier Audio/BYO consent. */
+  computeAudio?: ComputeAudioBridge;
+  /** Roadmap v6.2 Track 2: Pure-Node Matter 1.4 controller (+ experimental 1.5.1 RAM-only cameras). */
+  smartHomeMatter?: SmartHomeMatterBridge;
+  /** Roadmap v6.2 Track 2: Opt-in Dreaming 3.0 DurableUn skills/style compartments & BF16->INT4 audit verdict. */
+  dreaming3?: Dreaming3CompartmentsBridge;
+  /** Roadmap v6.2 Track 2: Plugins formal verification badges (Quint + Verus + Z3 + Ed25519). */
+  pluginsFormalVerification?: PluginsFormalVerificationBridge;
+  /** Roadmap v6.3 Track 1: Multi-user Household & Rooms presence, CAM++ speaker test, 4-tier vault & opt-in CC-BY-4.0 diarization. */
+  householdRooms?: HouseholdRoomsBridge;
+  /** Roadmap v6.3 Track 2: 4-Device Continuity Lease Ledger & Embodiment (Reachy Mini) controls. */
+  continuityReachy?: ContinuityReachyBridge;
+  /** Phase v7.0 Track 2: Smart Turn v3 ONNX audio endpointing status, threshold, and hold-nod controls. */
+  smartTurn?: {
+    getStatus(): Promise<SmartTurnStatusView>;
+    configure(patch: SmartTurnConfigureRequest): Promise<SmartTurnStatusView>;
+  };
+  /** Phase v8.1 Track 1: Policy-Split Thinker-Talker full-duplex voice, /v1/audio/speech probe & Gander/Shmem controls. */
+  duplexVoice?: {
+    getStatus(): Promise<DuplexVoiceStatusView>;
+    configure(patch: DuplexVoiceConfigureRequest): Promise<DuplexVoiceStatusView>;
+    probeEndpoint(endpointUrl?: string): Promise<DuplexVoiceProbeResult>;
+    resolveTask(req: DuplexTaskResolveRequest): Promise<DuplexTaskResolveResult>;
+  };
+  /** Phase v7.1 Track 2: Procedural skill compilation (Memp/WASI-0.3) & opt-in visual episodic memory controls. */
+  memoryV7?: MemoryV7Bridge;
+  /** Phase v7.3 Track 2: CPU ONNX span verifier, single-pass conformal α, anti-sycophancy stance & prefix GBNF mood grammar. */
+  truthfulness?: TruthfulnessBridge;
+  /** Phase v7.4 Track 1: Zero-PII interruption-log v2, DR-OPE contextual bandit, anti-manipulation reward transparency & 1-click policy reset. */
+  proactivityV7?: ProactivityV7Bridge;
+  /** Phase v7.4 Track 2: Prosody-coupled VRM choreography + 5-endpoint Android XR Glimmer HUD continuity & pcOnly guard. */
+  vrmXrContinuity?: VrmXrContinuityBridge;
+  /** Phase v7.5 Track 2: Real-Time Reflex & Input (Wayland dual-tier takeover, ExplicitUserIntentLease, Anti-Cheat lock, HUD overlay & fail-safe E-Stop). */
+  realtimeReflex?: RealtimeReflexBridge;
+  /** Phase v8.0 Track 1: Sovereign Recovery & PQC Transport (X25519MLKEM768 TLS 1.3 diagnostic, hybrid .anlife v2, two-level SLIP-0039). */
+  sovereignRecovery?: SovereignRecoveryBridge;
+  /** Phase v8.3 Track 2: Strictly Open-Core Well-Being & Boundaries (epistemic-honesty flourishing guard + local encrypted usage-health pacing). */
+  flourishing?: FlourishingBridge;
 }
 
 export type PosturePresetId = "companion" | "desktop-helper" | "full-ship-ai";

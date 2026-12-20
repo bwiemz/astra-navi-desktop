@@ -279,6 +279,12 @@ export function createPluginLifecycleHandlers(
     publisherKeyId?: string;
   }): PluginApprovalTrustMetadata {
     const trustTier: WasmPluginTrustTier = verified.trustTier ?? "first-party";
+    if (trustTier === "verified-proof-carrying") {
+      return {
+        trustTier,
+        publisherFingerprintSha256: resolveCommunityPublisherFingerprint(verified.publisherKeyId),
+      };
+    }
     if (trustTier === "community-publisher") {
       return {
         trustTier,

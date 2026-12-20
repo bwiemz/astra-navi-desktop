@@ -1,9 +1,16 @@
+import { performance } from "node:perf_hooks";
 import type * as TransformersModule from "@huggingface/transformers";
 import type { Tensor } from "@huggingface/transformers";
 import {
-  extractVoicePrint,
-  type HouseholdIsolationManager,
-  type HouseholdProfile,
+  createHoldBackchannelNodCue,
+  HOLD_HESITATION_NOD_TRIGGER_MS,
+  type HoldBackchannelNodCue,
+} from "../../shared/gestures.ts";
+import { SMART_TURN_V3_PIN } from "../hubModelPins.ts";
+import type {
+  HouseholdIsolationManager,
+  HouseholdProfile,
+  RoomSpeakerAttribution,
 } from "../household.ts";
 import { MIB, type OnnxPoolRegistration, type ResourceGovernor } from "../resourceGovernor.ts";
 import {
@@ -528,6 +535,36 @@ export interface SmartTurnEndpointDecision {
   reason: string;
 }
 
+export interface SmartTurnHoldHesitationEvent {
+  readonly silenceMs: number;
+  readonly speechMs: number;
+  readonly completenessProbability: number;
+  readonly source: SmartTurnEndpointDecision["source"];
+  readonly cue: HoldBackchannelNodCue;
+  readonly atMs: number;
+}
+
+export interface SmartTurnV3Telemetry {
+  readonly modelId: string;
+  readonly revision: string;
+  readonly spdxLicense: string;
+  readonly optInOnnx: boolean;
+  readonly onnxSessionLoaded: boolean;
+  readonly activeSource: "onnx-int8" | "prosody-lexical-fallback";
+  readonly p50CpuMs: number | null;
+  readonly p95CpuMs: number | null;
+  readonly lastInferenceMs: number | null;
+  readonly inferenceCount: number;
+  readonly completeThreshold: number;
+  readonly hesitationThreshold: number;
+  readonly holdNodEnabled: boolean;
+  readonly holdNodTriggerMs: number;
+  readonly holdEventsCount: number;
+  readonly commitCount: number;
+  readonly lastDecision: SmartTurnDecisionKind | null;
+  readonly lastProbability: number | null;
+}
+
 export interface SmartTurnV3EndpointDetectorOptions {
   /** Pause length in ms before invoking semantic endpoint scoring (default `180 ms`). */
   pauseTriggerMs?: number;
@@ -539,6 +576,10 @@ export interface SmartTurnV3EndpointDetectorOptions {
   completeThreshold?: number;
   /** Completeness probability threshold below which hesitation hold extends to `maxHoldMs` (default `0.4`). */
   hesitationThreshold?: number;
+  /** Enable subtle non-interrupting avatar backchannel nods on hesitation holds (`> 600 ms`, default `true`). */
+  holdNodEnabled?: boolean;
+  /** Hesitation silence threshold in ms before emitting a hold backchannel nod (default `600 ms`). */
+  holdNodTriggerMs?: number;
   /** Opt-in flag enabling `smart-turn-v3` `int8` ONNX inference when `loadOnnxSession` is provided (default `false`). */
   optInOnnx?: boolean;
   /** Optional lazy loader for a verified local `smart-turn-v3` `int8` ONNX session. */
@@ -550,7 +591,7 @@ export interface SmartTurnV3EndpointDetectorOptions {
 const HESITATION_TAIL_RE =
   /(?:\b(?:um+|uh+|uhm+|er+|erm+|hmm+|hm+|ah+|mm+|like|well|you\s+know|i\s+mean)\b[.…,\s]*$|(?:\.\.\.|…)\s*$|(?:えー+と|あのー*|うーん|そのー*|ええと|那个|嗯+|呃+)[、，…\s]*$)/i;
 const TRAILING_CONTINUATION_RE =
-  /(?:\b(?:and|but|or|so|because|while|although|though|however|if|when|where|which|who|that|to|for|with|from|about|into|onto|then|than|the|a|an|my|your|our|their|is|are|was|were|have|has|had|will|would|can|could|should|must|let's)\s*$|[,;:\-—–]\s*$|(?:けど|けれど|ので|から|そして|でも|だから|それで|ていうか|但是|而且|因为|所以|如果|然后|就是|还是)[、，\s]*$)/i;
+  /(?:\b(?:and|but|or|so|because|while|although|though|however|if|when|where|which|who|that|to|for|with|from|about|into|onto|then|than|the|a|an|my|your|our|their|is|are|was|were|have|has|had|will|would|can|could|should|must|let's|whether|still|keep|since|until|unless|before|after|under|over)\s*$|[,;:\-—–]\s*$|(?:けど|けれど|ので|から|そして|でも|だから|それで|ていうか|但是|而且|因为|所以|如果|然后|就是|还是)[、，\s]*$)/i;
 const TERMINAL_PUNCT_RE = /(?:(?<!\.)[.!?]|[。！？])\s*$/;
 const COMPLETE_PHRASE_START_RE =
   /^(?:what|where|when|who|how|why|can|could|would|will|is|are|do|does|did|open|close|mute|unmute|stop|play|pause|resume|set|check|tell|show|find|list|run|start|cancel|hey|hi|hello|thanks|thank\s+you|yes|no|yeah|yep|nope|okay|ok|sure|got\s+it|done|never\s+mind)\b/i;
@@ -729,18 +770,35 @@ function scoreProsodyAndLexicalCompleteness(input: SmartTurnEndpointInput): {
  * - Commits immediately (`~180–220 ms` vs `700 ms` fixed silence) on complete turns,
  * - Extends hold gracefully up to `1,400 ms` on mid-thought hesitations without cutting off!
  */
+function percentileMs(samples: readonly number[], p: number): number | null {
+  if (samples.length === 0) return null;
+  const sorted = [...samples].sort((a, b) => a - b);
+  const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1));
+  return Number((sorted[idx] ?? 0).toFixed(2));
+}
+
 export class SmartTurnV3EndpointDetector {
   readonly modelId = SMART_TURN_V3_MODEL_ID;
   readonly pauseTriggerMs: number;
   readonly maxHoldMs: number;
   readonly neutralSilenceMs: number;
-  readonly completeThreshold: number;
+  private _completeThreshold: number;
   readonly hesitationThreshold: number;
+  private _holdNodEnabled: boolean;
+  readonly holdNodTriggerMs: number;
   private readonly optInOnnx: boolean;
   private readonly loadOnnxSession?: () => Promise<SmartTurnOnnxSession | null>;
   private readonly resourceGovernorSource?: ResourceGovernor | (() => ResourceGovernor | null);
   private sessionPromise: Promise<SmartTurnOnnxSession | null> | null = null;
   private sessionLoaded = false;
+  private readonly inferenceLatenciesMs: number[] = [];
+  private lastInferenceMs: number | null = null;
+  private inferenceCount = 0;
+  private holdEventsCount = 0;
+  private commitCount = 0;
+  private lastDecision: SmartTurnDecisionKind | null = null;
+  private lastProbability: number | null = null;
+  private lastSource: "onnx-int8" | "prosody-lexical-fallback" = "prosody-lexical-fallback";
 
   constructor(options: SmartTurnV3EndpointDetectorOptions = {}) {
     this.pauseTriggerMs = Math.max(80, Math.min(400, options.pauseTriggerMs ?? SMART_TURN_V3_PAUSE_TRIGGER_MS));
@@ -749,15 +807,74 @@ export class SmartTurnV3EndpointDetector {
       this.pauseTriggerMs,
       Math.min(this.maxHoldMs, options.neutralSilenceMs ?? SMART_TURN_V3_NEUTRAL_SILENCE_MS),
     );
-    this.completeThreshold = Math.max(0.45, Math.min(0.95, options.completeThreshold ?? 0.65));
+    this._completeThreshold = Math.max(0.35, Math.min(0.95, options.completeThreshold ?? 0.65));
     this.hesitationThreshold = Math.max(0.05, Math.min(0.55, options.hesitationThreshold ?? 0.4));
+    this._holdNodEnabled = options.holdNodEnabled !== false;
+    this.holdNodTriggerMs = Math.max(
+      250,
+      Math.min(this.maxHoldMs, options.holdNodTriggerMs ?? HOLD_HESITATION_NOD_TRIGGER_MS),
+    );
     this.optInOnnx = options.optInOnnx === true;
     this.loadOnnxSession = options.loadOnnxSession;
     this.resourceGovernorSource = options.resourceGovernor;
   }
 
+  get completeThreshold(): number {
+    return this._completeThreshold;
+  }
+
+  setCompleteThreshold(threshold: number): number {
+    if (Number.isFinite(threshold)) {
+      this._completeThreshold = Number(Math.max(0.35, Math.min(0.95, threshold)).toFixed(2));
+    }
+    return this._completeThreshold;
+  }
+
+  get holdNodEnabled(): boolean {
+    return this._holdNodEnabled;
+  }
+
+  setHoldNodEnabled(enabled: boolean): boolean {
+    this._holdNodEnabled = Boolean(enabled);
+    return this._holdNodEnabled;
+  }
+
   get hasLoadedOnnxSession(): boolean {
     return this.sessionLoaded;
+  }
+
+  getTelemetry(): SmartTurnV3Telemetry {
+    return {
+      modelId: this.modelId,
+      revision: SMART_TURN_V3_PIN.hfRevision,
+      spdxLicense: SMART_TURN_V3_PIN.spdxLicense,
+      optInOnnx: this.optInOnnx,
+      onnxSessionLoaded: this.sessionLoaded,
+      activeSource: this.sessionLoaded ? "onnx-int8" : this.lastSource,
+      p50CpuMs: percentileMs(this.inferenceLatenciesMs, 50),
+      p95CpuMs: percentileMs(this.inferenceLatenciesMs, 95),
+      lastInferenceMs:
+        this.lastInferenceMs !== null ? Number(this.lastInferenceMs.toFixed(2)) : null,
+      inferenceCount: this.inferenceCount,
+      completeThreshold: this._completeThreshold,
+      hesitationThreshold: this.hesitationThreshold,
+      holdNodEnabled: this._holdNodEnabled,
+      holdNodTriggerMs: this.holdNodTriggerMs,
+      holdEventsCount: this.holdEventsCount,
+      commitCount: this.commitCount,
+      lastDecision: this.lastDecision,
+      lastProbability: this.lastProbability,
+    };
+  }
+
+  private recordLatency(ms: number): void {
+    const safe = Math.max(0, ms);
+    this.lastInferenceMs = safe;
+    this.inferenceCount += 1;
+    this.inferenceLatenciesMs.push(safe);
+    if (this.inferenceLatenciesMs.length > 64) {
+      this.inferenceLatenciesMs.shift();
+    }
   }
 
   private resolveOnnxPool() {
@@ -859,28 +976,45 @@ export class SmartTurnV3EndpointDetector {
     const onnx = await this.getOnnxSession();
     if (onnx) {
       const pool = this.resolveOnnxPool();
+      const t0 = performance.now();
       try {
         const rawProb = pool
           ? await pool.withLease("voice:endpoint:smart-turn-v3", () => onnx.score(boundedAudio))
           : await onnx.score(boundedAudio);
-        probability = Number(
-          Math.max(0, Math.min(1, Number.isFinite(rawProb) ? rawProb : 0.5)).toFixed(3),
-        );
+        this.recordLatency(performance.now() - t0);
+        let clampedProb = Math.max(0, Math.min(1, Number.isFinite(rawProb) ? rawProb : 0.5));
+        const partial = (input.partialText ?? "").trim();
+        const lexicalGuardTriggered =
+          partial.length > 0 &&
+          (HESITATION_TAIL_RE.test(partial) || TRAILING_CONTINUATION_RE.test(partial));
+        if (lexicalGuardTriggered) {
+          clampedProb = Math.min(clampedProb, Math.max(0.05, this.hesitationThreshold - 0.05));
+        }
+        probability = Number(clampedProb.toFixed(3));
         source = "onnx-int8";
-        reason = "smart-turn-v3-int8";
+        reason = lexicalGuardTriggered
+          ? "smart-turn-v3-int8+lexical-hesitation-guard"
+          : "smart-turn-v3-int8";
       } catch {
         const fallback = scoreProsodyAndLexicalCompleteness({ ...input, audio16k: boundedAudio });
         probability = fallback.probability;
         reason = `onnx-fallback:${fallback.reason}`;
       }
     } else {
+      const t0 = performance.now();
       const fallback = scoreProsodyAndLexicalCompleteness({ ...input, audio16k: boundedAudio });
+      this.recordLatency(performance.now() - t0);
       probability = fallback.probability;
       reason = fallback.reason;
     }
 
     // 4. Turn-commit vs graceful hesitation hold decision
-    if (probability >= this.completeThreshold) {
+    this.lastSource = source;
+    this.lastProbability = probability;
+
+    if (probability >= this._completeThreshold) {
+      this.lastDecision = "commit";
+      this.commitCount += 1;
       return {
         decision: "commit",
         completenessProbability: probability,
@@ -891,6 +1025,8 @@ export class SmartTurnV3EndpointDetector {
     }
 
     if (probability <= this.hesitationThreshold) {
+      this.lastDecision = "hold-hesitation";
+      this.holdEventsCount += 1;
       return {
         decision: "hold-hesitation",
         completenessProbability: probability,
@@ -902,6 +1038,8 @@ export class SmartTurnV3EndpointDetector {
 
     const decision: SmartTurnDecisionKind =
       input.silenceMs >= this.neutralSilenceMs ? "commit" : "continue";
+    this.lastDecision = decision;
+    if (decision === "commit") this.commitCount += 1;
     return {
       decision,
       completenessProbability: probability,
@@ -929,6 +1067,8 @@ export interface ListenerUtteranceAudioStats {
   signalRms: number;
   noiseFloorRms: number;
   speakerCosine?: number;
+  /** Structured AAL0 room/voice speaker attribution (`authTier: "voice_hint_only"`). */
+  speakerAttribution?: RoomSpeakerAttribution;
 }
 
 /**
@@ -985,10 +1125,13 @@ export interface ListenerOptions {
    */
   resourceGovernor?: ResourceGovernor | (() => ResourceGovernor | null);
   /**
-   * Optional household speaker isolation manager. When enabled, identifies the speaker's
-   * voice-print locally and forwards the matched `HouseholdProfile` (or null) to `onUtterance`.
+   * Optional household speaker isolation manager. When enabled, runs CPU-only CAM++ / calibrated
+   * 80-bin log-Mel Fbank speaker attribution locally and forwards the matched `HouseholdProfile`
+   * (or null) plus structured `speakerAttribution` (`authTier: "voice_hint_only"`) to `onUtterance`.
    */
   household?: HouseholdIsolationManager;
+  /** Optional room identifier for desktop microphone attribution (defaults to `"desktop-local"`). */
+  roomId?: string;
   /** Optional software NLMS echo canceller applied while `guarded` (speaker playing) is active. */
   aec?: NlmsEchoCanceller;
   /** Supplies matching 16 kHz speaker playback reference frames for `aec`. */
@@ -999,6 +1142,8 @@ export interface ListenerOptions {
   selfEcho?: SelfEchoDetector;
   /** Optional callback invoked when `bargeIn` triggers an interruption. */
   onBargeIn?: (event: BargeInEvent) => void;
+  /** Optional callback invoked on Smart Turn v3 hesitation hold (`> 600 ms`) for subtle non-interrupting avatar nods. */
+  onHoldHesitation?: (event: SmartTurnHoldHesitationEvent) => void;
   onUtterance(
     text: string,
     sttMs?: number,
@@ -1011,7 +1156,13 @@ export interface ListenerOptions {
      */
     meta?: { speechStartAt?: number; speechEndAt?: number },
   ): void;
-  onError(message: string): void;
+  /**
+   * Something heard ended without words: too short to count as speech (a click, a cough), or
+   * the recogniser found no words in it. Not called for an utterance handled natively.
+   */
+  onEndedWithoutWords?: () => void;
+  /** `error` is what was thrown, so a fixed class can be read from it (never its words). */
+  onError(message: string, error?: unknown): void;
 }
 
 interface VadModel {
@@ -1053,11 +1204,14 @@ export class Listener {
   private speechMs = 0;
   private silenceMs = 0;
   private announcedStart = false;
+  private holdNodEmittedForUtterance = false;
   /** While she is talking, her own voice may leak into the microphone: be harder to trigger. */
   private guarded = false;
   private chain: Promise<void> = Promise.resolve();
   private queued = 0;
   private epoch = 0;
+  /** Clips being turned into words now; one dropped by a reset still holds the model until done. */
+  private transcribing = 0;
   /** Rolling ambient room noise floor RMS tracked on unvoiced frames for wake-room SNR gating. */
   private noiseFloorRms = 0.006;
 
@@ -1101,6 +1255,42 @@ export class Listener {
     } catch {
       return "";
     }
+  }
+
+  /** True while speech is being captured or turned into words: a rebuild now would cut it off. */
+  busy(): boolean {
+    return this.recording || this.transcribing > 0;
+  }
+
+  /**
+   * Turns a 16 kHz clip into words in turn behind the microphone audio already queued, loading
+   * the models first if need be (downloads only as `mayDownload` allows). Unlike
+   * `transcribeWindowIfLoaded`, a failure is thrown, not hidden: her self-repair checks with it.
+   */
+  transcribeQueued(audio16k: Float32Array): Promise<string> {
+    const run = this.chain.then(async () => {
+      this.transcribing += 1;
+      try {
+        const { transcribe } = await this.load();
+        const { language } = this.options;
+        const runStt = () =>
+          language === null
+            ? transcribe(audio16k)
+            : transcribe(audio16k, { language, task: "transcribe" });
+        const pool = this.resolveOnnxPool();
+        const result = pool
+          ? await pool.withLease(this.sttPoolSessionId(), runStt)
+          : await runStt();
+        return (Array.isArray(result) ? (result[0]?.text ?? "") : result.text).trim();
+      } finally {
+        this.transcribing -= 1;
+      }
+    });
+    this.chain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
   }
 
   /** Releases loaded VAD & STT ONNX sessions and unregisters them from `ResourceGovernor.onnxPool`. */
@@ -1160,7 +1350,7 @@ export class Listener {
         this.queued -= 1;
       })
       .catch((error: unknown) => {
-        this.options.onError(error instanceof Error ? error.message : String(error));
+        this.options.onError(error instanceof Error ? error.message : String(error), error);
       });
   }
 
@@ -1174,6 +1364,7 @@ export class Listener {
     this.speechMs = 0;
     this.silenceMs = 0;
     this.announcedStart = false;
+    this.holdNodEmittedForUtterance = false;
     this.vadState = null;
     this.options.streamingAsrGate?.reset();
   }
@@ -1409,6 +1600,7 @@ export class Listener {
     if (speechProbability >= stayAbove) {
       this.speechMs += FRAME_MS;
       this.silenceMs = 0;
+      this.holdNodEmittedForUtterance = false;
       // Only once it is clearly speech, not a click or a cough, does it count as talking.
       if (!this.announcedStart && this.speechMs >= (this.guarded ? 480 : MIN_SPEECH_MS)) {
         this.announcedStart = true;
@@ -1444,6 +1636,22 @@ export class Listener {
           sampleRate: SAMPLE_RATE,
         });
         if (epoch !== this.epoch) return;
+        if (
+          decision.decision === "hold-hesitation" &&
+          detector.holdNodEnabled &&
+          this.silenceMs > detector.holdNodTriggerMs &&
+          !this.holdNodEmittedForUtterance
+        ) {
+          this.holdNodEmittedForUtterance = true;
+          this.options.onHoldHesitation?.({
+            silenceMs: this.silenceMs,
+            speechMs: this.speechMs,
+            completenessProbability: decision.completenessProbability,
+            source: decision.source,
+            cue: createHoldBackchannelNodCue(),
+            atMs: Date.now(),
+          });
+        }
         if (decision.decision !== "commit") return;
       } else if (this.silenceMs < END_SILENCE_MS) {
         return;
@@ -1458,8 +1666,10 @@ export class Listener {
     this.speechMs = 0;
     this.silenceMs = 0;
     this.announcedStart = false;
+    this.holdNodEmittedForUtterance = false;
     if (!wasSpeech) {
       this.options.streamingAsrGate?.reset();
+      this.options.onEndedWithoutWords?.();
       return;
     }
 
@@ -1468,6 +1678,7 @@ export class Listener {
     frames.forEach((part, index) => audio.set(part, index * FRAME));
     let text = "";
     let sttMs = 0;
+    this.transcribing += 1;
     try {
       if (this.options.onUtteranceAudio && (await this.options.onUtteranceAudio(audio))) {
         this.options.streamingAsrGate?.reset();
@@ -1501,6 +1712,7 @@ export class Listener {
         }
       }
     } finally {
+      this.transcribing -= 1;
       // Whatever happened, she is listening again; the window must not stay on "working it out".
       if (epoch === this.epoch) this.options.onState("listening");
     }
@@ -1508,14 +1720,28 @@ export class Listener {
     // Recognisers label silence and noise with bracketed tags; those are not words.
     // Permit 1-char CJK utterances alongside 2+ alphanumeric words so short CJK wake names never drop.
     if (hasRecognizedSpeechText(text)) {
-      const speaker = this.options.household?.enabled
-        ? this.options.household.identifySpeaker(extractVoicePrint(audio))
-        : undefined;
+      let speaker: HouseholdProfile | null | undefined;
+      let speakerAttribution: RoomSpeakerAttribution | undefined;
+      let speakerCosine: number | undefined;
+      if (this.options.household?.enabled) {
+        const attributed = await this.options.household.attributeRoomAudio(
+          this.options.roomId ?? "desktop-local",
+          audio,
+          SAMPLE_RATE,
+        );
+        speaker = attributed.profile;
+        speakerAttribution = attributed.attribution;
+        speakerCosine = attributed.attribution.confidence;
+      }
       const audioStats: ListenerUtteranceAudioStats = {
         signalRms: computeRms(audio),
         noiseFloorRms: this.noiseFloorRms,
+        ...(speakerCosine !== undefined ? { speakerCosine } : {}),
+        ...(speakerAttribution ? { speakerAttribution } : {}),
       };
       this.options.onUtterance(text, sttMs, speaker, audioStats, { speechStartAt, speechEndAt });
+    } else {
+      this.options.onEndedWithoutWords?.();
     }
   }
 }

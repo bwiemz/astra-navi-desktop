@@ -645,7 +645,7 @@ describe("R2 Owned Memory — Tier 1 Feature Coverage", () => {
         "HerStore",
         ["HerStore", "LAYOUT_VERSION"],
       );
-      expect(storeMod.LAYOUT_VERSION).toBe(6);
+      expect(storeMod.LAYOUT_VERSION).toBe(7);
 
       const dbPath = join(sb.dataDir, "her.db");
       const store = new storeMod.HerStore(dbPath);
@@ -658,7 +658,7 @@ describe("R2 Owned Memory — Tier 1 Feature Coverage", () => {
       await assertFileMode(dbPath, 0o600);
 
       const versionRow = store.one<{ user_version: number }>("PRAGMA user_version");
-      expect(versionRow?.user_version).toBe(6);
+      expect(versionRow?.user_version).toBe(7);
 
       store.together(() => {
         store.run(

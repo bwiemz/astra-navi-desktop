@@ -545,7 +545,8 @@ describe("F2.5 E2E Sync & F2.6 Open Export + Daemon Memory Subsystem", () => {
       expect(String(yml["yaml"])).toContain('schema: "astra.memory.v1"');
 
       const imported = await importMemoryBundle({ dataDir: dstDir, bundle: jsonld });
-      expect(imported.importedMemories).toBe(1);
+      // The note and the set-aside copy of its old version, kept by the edit above.
+      expect(imported.importedMemories).toBe(2);
       expect(imported.importedEpisodes).toBe(1);
 
       const syncRes = await client.call<{ ok: boolean }>("memory.sync", {});

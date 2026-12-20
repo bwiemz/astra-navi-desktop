@@ -12,7 +12,15 @@ export type KvQuantBits = 3 | 4;
 
 export type NegotiatedKvCacheType = "f16" | "f8_e4m3" | "q8_0" | "q4_0" | "tq3_0";
 
-export type SpeculativeDecodingMode = "none" | "mtp" | "eagle3" | "external_draft";
+export type SpeculativeDecodingMode =
+  | "none"
+  | "mtp"
+  | "eagle3"
+  | "external_draft"
+  | "ngram-mod"
+  | "ngram-map-k4v"
+  | "draft-simple"
+  | "draft-mtp,ngram-mod";
 
 export interface KvAndSpeculativeCapabilities {
   supportsCacheTypeK: boolean;
@@ -29,8 +37,20 @@ export interface KvAndSpeculativeCapabilities {
   supportsMtp: boolean;
   /** True when `--spec-type draft-eagle3` is advertised. */
   supportsEagle3: boolean;
+  /** True when `--spec-type draft-simple` is advertised. */
+  supportsDraftSimple?: boolean;
+  /** True when `--spec-type ngram-mod` is advertised. */
+  supportsNgramMod?: boolean;
+  /** True when `--spec-type ngram-map-k4v` is advertised. */
+  supportsNgramMapK4v?: boolean;
+  /** True when `--spec-draft-model` or `-md` is advertised. */
+  supportsSpecDraftModel?: boolean;
   /** True when `--spec-draft-n-max` (current upstream flag; `--draft-max` was removed) is advertised. */
   supportsSpecDraftNMax: boolean;
+  /** True when `--ctx-checkpoints` recurrent state checkpointing is advertised. */
+  supportsCtxCheckpoints?: boolean;
+  /** True when `--checkpoint-min-step` is advertised. */
+  supportsCheckpointMinStep?: boolean;
   /** True when `--enable-hidden-state-probe` (patched loopback SEP/Lookback Lens endpoint) is advertised. */
   supportsHiddenStateProbe: boolean;
 }
@@ -68,8 +88,145 @@ export interface SpeculativeDecodingArgsInput {
 
 export interface SpeculativeDecodingArgsResult {
   activeMode: SpeculativeDecodingMode;
+  /** Effective upstream `--spec-type` token/chain (or `"none"` when disabled). */
+  specTypeString?: string;
   cliArgs: string[];
   reason: string;
+}
+
+export interface SpeculativeAcceptanceObservation {
+  draftN: number;
+  draftNAccepted: number;
+  hasActiveTools?: boolean;
+  predictedPerSecond?: number | null;
+}
+
+export interface SpeculativeAcceptanceSnapshot {
+  specType: string;
+  observedSteps: number;
+  totalDrafted: number;
+  totalAccepted: number;
+  rollingAcceptanceRate: number | null;
+  minBreakEvenRate: number;
+  autoDisabled: boolean;
+  disableReason: string | null;
+}
+
+/**
+ * Live speculative-decoding acceptance-rate monitor with automatic break-even fallback.
+ *
+ * Monitors server-returned `timings.draft_n` and `timings.draft_n_accepted` over a rolling
+ * window of generation steps. If GBNF/tool schemas or low-agreement prose push acceptance below
+ * the break-even floor (default `0.35`, `0.45` for external draft models, `0.30` for native MTP),
+ * trips `autoDisabled = true` so subsequent turns/restarts disable speculation automatically
+ * rather than paying negative net speedup.
+ */
+export class SpeculativeAcceptanceTracker {
+  private readonly specType: string;
+  private readonly minBreakEvenRate: number;
+  private readonly minSampleSteps: number;
+  private readonly minDraftedTokens: number;
+  private readonly windowSize: number;
+  private readonly window: { draftN: number; draftNAccepted: number; hasActiveTools: boolean }[] = [];
+  private observedSteps = 0;
+  private totalDrafted = 0;
+  private totalAccepted = 0;
+  private autoDisabled = false;
+  private disableReason: string | null = null;
+
+  constructor(options: {
+    specType?: string;
+    minBreakEvenRate?: number;
+    minSampleSteps?: number;
+    minDraftedTokens?: number;
+    windowSize?: number;
+  } = {}) {
+    this.specType = (options.specType ?? "none").trim() || "none";
+    const defaultFloor = this.specType.includes("draft-mtp")
+      ? 0.3
+      : this.specType.includes("draft-simple") || this.specType === "external_draft"
+        ? 0.45
+        : 0.35;
+    this.minBreakEvenRate = Math.max(
+      0.05,
+      Math.min(0.95, options.minBreakEvenRate ?? defaultFloor),
+    );
+    this.minSampleSteps = Math.max(1, Math.trunc(options.minSampleSteps ?? 3));
+    this.minDraftedTokens = Math.max(4, Math.trunc(options.minDraftedTokens ?? 24));
+    this.windowSize = Math.max(3, Math.trunc(options.windowSize ?? 8));
+  }
+
+  /** Records a completed step's speculative draft statistics. Returns `true` if auto-fallback tripped. */
+  observe(obs: SpeculativeAcceptanceObservation): boolean {
+    if (this.specType === "none") return false;
+    const draftN = Math.max(0, Math.trunc(Number.isFinite(obs.draftN) ? obs.draftN : 0));
+    const draftNAccepted = Math.max(
+      0,
+      Math.min(draftN, Math.trunc(Number.isFinite(obs.draftNAccepted) ? obs.draftNAccepted : 0)),
+    );
+    if (draftN <= 0) return this.autoDisabled;
+
+    this.observedSteps += 1;
+    this.totalDrafted += draftN;
+    this.totalAccepted += draftNAccepted;
+    this.window.push({
+      draftN,
+      draftNAccepted,
+      hasActiveTools: obs.hasActiveTools === true,
+    });
+    while (this.window.length > this.windowSize) {
+      this.window.shift();
+    }
+
+    const winDrafted = this.window.reduce((s, item) => s + item.draftN, 0);
+    const winAccepted = this.window.reduce((s, item) => s + item.draftNAccepted, 0);
+    if (
+      !this.autoDisabled &&
+      this.window.length >= this.minSampleSteps &&
+      winDrafted >= this.minDraftedTokens
+    ) {
+      const rate = winAccepted / winDrafted;
+      if (rate < this.minBreakEvenRate) {
+        this.autoDisabled = true;
+        const toolSteps = this.window.filter((w) => w.hasActiveTools).length;
+        this.disableReason =
+          `Auto-disabled speculative decoding (${this.specType}): rolling acceptance ${(rate * 100).toFixed(1)}% ` +
+          `(${winAccepted}/${winDrafted} tokens across ${this.window.length} steps, ${toolSteps} with tools) ` +
+          `fell below ${(this.minBreakEvenRate * 100).toFixed(0)}% break-even threshold.`;
+      }
+    }
+    return this.autoDisabled;
+  }
+
+  isDisabled(): boolean {
+    return this.autoDisabled;
+  }
+
+  reset(): void {
+    this.window.length = 0;
+    this.observedSteps = 0;
+    this.totalDrafted = 0;
+    this.totalAccepted = 0;
+    this.autoDisabled = false;
+    this.disableReason = null;
+  }
+
+  getSnapshot(): SpeculativeAcceptanceSnapshot {
+    const winDrafted = this.window.reduce((s, item) => s + item.draftN, 0);
+    const winAccepted = this.window.reduce((s, item) => s + item.draftNAccepted, 0);
+    const rollingAcceptanceRate =
+      winDrafted > 0 ? Number((winAccepted / winDrafted).toFixed(4)) : null;
+    return {
+      specType: this.specType,
+      observedSteps: this.observedSteps,
+      totalDrafted: this.totalDrafted,
+      totalAccepted: this.totalAccepted,
+      rollingAcceptanceRate,
+      minBreakEvenRate: this.minBreakEvenRate,
+      autoDisabled: this.autoDisabled,
+      disableReason: this.disableReason,
+    };
+  }
 }
 
 function hasCliHelpFlag(helpText: string, flag: string): boolean {
@@ -128,7 +285,23 @@ export function probeKvAndSpeculativeCapabilities(helpText: string): KvAndSpecul
     supportsSpecType && (/\bdraft-mtp\b/i.test(helpText) || !/\bdraft-eagle3\b/i.test(helpText));
   const supportsEagle3 =
     supportsSpecType && /\b(?:draft-eagle3|eagle-?3)\b/i.test(helpText);
+  const supportsDraftSimple =
+    supportsSpecType && /\bdraft-simple\b/i.test(helpText);
+  const supportsNgramMod =
+    supportsSpecType && /\bngram-mod\b/i.test(helpText);
+  const supportsNgramMapK4v =
+    supportsSpecType && /\bngram-map-k4v\b/i.test(helpText);
+  const supportsSpecDraftModel =
+    hasCliHelpFlag(helpText, "--spec-draft-model") ||
+    hasCliHelpFlag(helpText, "-md") ||
+    hasCliHelpFlag(helpText, "--model-draft");
   const supportsSpecDraftNMax = hasCliHelpFlag(helpText, "--spec-draft-n-max");
+  const supportsCtxCheckpoints =
+    hasCliHelpFlag(helpText, "--ctx-checkpoints") ||
+    hasCliHelpFlag(helpText, "--swa-checkpoints") ||
+    hasCliHelpFlag(helpText, "-ctxcp");
+  const supportsCheckpointMinStep =
+    hasCliHelpFlag(helpText, "--checkpoint-min-step") || hasCliHelpFlag(helpText, "-cms");
   const supportsHiddenStateProbe = hasCliHelpFlag(helpText, "--enable-hidden-state-probe");
 
   return {
@@ -141,7 +314,13 @@ export function probeKvAndSpeculativeCapabilities(helpText: string): KvAndSpecul
     supportsSpecType,
     supportsMtp,
     supportsEagle3,
+    supportsDraftSimple,
+    supportsNgramMod,
+    supportsNgramMapK4v,
+    supportsSpecDraftModel,
     supportsSpecDraftNMax,
+    supportsCtxCheckpoints,
+    supportsCheckpointMinStep,
     supportsHiddenStateProbe,
   };
 }
@@ -255,16 +434,19 @@ export function negotiateKvCachePlan(input: KvCacheNegotiationInput): KvCacheNeg
   };
 }
 
-function isSafeDraftModelGgufPath(rawPath: string | null): rawPath is string {
+export function isSafeDraftModelGgufPath(rawPath: string | null | undefined): rawPath is string {
   if (!rawPath) return false;
-  if (rawPath.startsWith("-")) return false;
-  for (let i = 0; i < rawPath.length; i += 1) {
-    const code = rawPath.charCodeAt(i);
+  const trimmed = rawPath.trim();
+  if (!trimmed) return false;
+  if (trimmed.startsWith("-")) return false;
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const code = trimmed.charCodeAt(i);
     if (code < 0x20 || code === 0x7f) return false;
   }
-  const absolute = isAbsolute(rawPath) || /^[a-zA-Z]:[\\/]/.test(rawPath);
+  if (/(?:^|[\\/])\.\.(?:[\\/]|$)/.test(trimmed)) return false;
+  const absolute = isAbsolute(trimmed) || /^[a-zA-Z]:[\\/]/.test(trimmed);
   if (!absolute) return false;
-  if (!/\.gguf$/i.test(rawPath)) return false;
+  if (!/\.gguf$/i.test(trimmed)) return false;
   return true;
 }
 
@@ -284,13 +466,53 @@ export function resolveSpeculativeDecodingArgs(
   const rawDraftPath = input.draftModelPath?.trim() || null;
 
   if (input.mode === "none") {
-    return { activeMode: "none", cliArgs: [], reason: "Speculative decoding disabled." };
+    return {
+      activeMode: "none",
+      specTypeString: "none",
+      cliArgs: [],
+      reason: "Speculative decoding disabled.",
+    };
+  }
+
+  if (input.mode === "ngram-mod") {
+    if (caps && (caps.supportsSpecType === false || caps.supportsNgramMod === false)) {
+      return {
+        activeMode: "none",
+        specTypeString: "none",
+        cliArgs: [],
+        reason: "ngram-mod (--spec-type ngram-mod) is not advertised by this llama-server binary.",
+      };
+    }
+    return {
+      activeMode: "ngram-mod",
+      specTypeString: "ngram-mod",
+      cliArgs: ["--spec-type", "ngram-mod"],
+      reason: "Prompt-lookup speculative decoding enabled (--spec-type ngram-mod).",
+    };
+  }
+
+  if (input.mode === "ngram-map-k4v") {
+    if (caps && (caps.supportsSpecType === false || caps.supportsNgramMapK4v === false)) {
+      return {
+        activeMode: "none",
+        specTypeString: "none",
+        cliArgs: [],
+        reason: "ngram-map-k4v (--spec-type ngram-map-k4v) is not advertised by this llama-server binary.",
+      };
+    }
+    return {
+      activeMode: "ngram-map-k4v",
+      specTypeString: "ngram-map-k4v",
+      cliArgs: ["--spec-type", "ngram-map-k4v"],
+      reason: "N-gram k4v speculative decoding enabled (--spec-type ngram-map-k4v).",
+    };
   }
 
   if (input.mode === "eagle3") {
     if (caps && caps.supportsEagle3 !== true) {
       return {
         activeMode: "none",
+        specTypeString: "none",
         cliArgs: [],
         reason: "EAGLE-3 (--spec-type draft-eagle3) is not advertised by this llama-server binary.",
       };
@@ -298,6 +520,7 @@ export function resolveSpeculativeDecodingArgs(
     if (!isSafeDraftModelGgufPath(rawDraftPath)) {
       return {
         activeMode: "none",
+        specTypeString: "none",
         cliArgs: [],
         reason:
           "EAGLE-3 speculative decoding rejected invalid draftModelPath (must be an absolute .gguf path without leading '-' or control characters).",
@@ -309,47 +532,61 @@ export function resolveSpeculativeDecodingArgs(
     }
     return {
       activeMode: "eagle3",
+      specTypeString: "draft-eagle3",
       cliArgs: args,
       reason: `EAGLE-3 speculative decoding enabled (--spec-type draft-eagle3, n_max=${nMax}).`,
     };
   }
 
-  if (input.mode === "mtp") {
+  if (input.mode === "mtp" || input.mode === "draft-mtp,ngram-mod") {
     if (caps && (caps.supportsSpecType === false || caps.supportsMtp === false)) {
       return {
         activeMode: "none",
+        specTypeString: "none",
         cliArgs: [],
         reason: "Native MTP (--spec-type draft-mtp) is not advertised by this llama-server binary.",
       };
     }
+    const wantChain =
+      input.mode === "draft-mtp,ngram-mod" && (!caps || caps.supportsNgramMod !== false);
+    const specValue = wantChain ? "draft-mtp,ngram-mod" : "draft-mtp";
     const draftKv = input.mtpDraftKvPrecision ?? "f16";
-    const args = ["--spec-type", "draft-mtp"];
+    const args = ["--spec-type", specValue];
     if (!caps || caps.supportsSpecDraftNMax !== false) {
       args.push("--spec-draft-n-max", String(nMax));
     }
     args.push("-np", "1", "--cache-type-k-draft", draftKv, "--cache-type-v-draft", draftKv);
     return {
-      activeMode: "mtp",
+      activeMode: wantChain ? "draft-mtp,ngram-mod" : "mtp",
+      specTypeString: specValue,
       cliArgs: args,
-      reason: `Native MTP speculative decoding enabled (--spec-type draft-mtp, n_max=${nMax}, draftKv=${draftKv}).`,
+      reason: `Native MTP speculative decoding enabled (--spec-type ${specValue}, n_max=${nMax}, draftKv=${draftKv}).`,
     };
   }
 
   if (!isSafeDraftModelGgufPath(rawDraftPath)) {
     return {
       activeMode: "none",
+      specTypeString: "none",
       cliArgs: [],
       reason:
         "External draft speculative decoding rejected invalid draftModelPath (must be an absolute .gguf path without leading '-' or control characters).",
     };
   }
-  const args = ["-md", rawDraftPath];
+  const useDraftSimple =
+    input.mode === "draft-simple" && (!caps || (caps.supportsSpecType !== false && caps.supportsDraftSimple !== false));
+  const args = useDraftSimple
+    ? ["--spec-type", "draft-simple", "--spec-draft-model", rawDraftPath]
+    : ["-md", rawDraftPath];
   if (!caps || caps.supportsSpecDraftNMax !== false) {
     args.push("--spec-draft-n-max", String(nMax));
   }
   return {
-    activeMode: "external_draft",
+    activeMode: useDraftSimple ? "draft-simple" : "external_draft",
+    specTypeString: useDraftSimple ? "draft-simple" : "external_draft",
     cliArgs: args,
-    reason: `External draft model speculative decoding enabled (-md, n_max=${nMax}).`,
+    reason: useDraftSimple
+      ? `Draft-model speculative decoding enabled (--spec-type draft-simple, n_max=${nMax}).`
+      : `External draft model speculative decoding enabled (-md, n_max=${nMax}).`,
   };
 }

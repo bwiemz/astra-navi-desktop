@@ -18,6 +18,7 @@ import type { McpServerConfigInput } from "../../src/core/mcpClient.ts";
 import { planMission } from "../../src/core/missionPlan.ts";
 import type { RoutineWatch } from "../../src/core/routines.ts";
 import { openVectorBytes } from "../../src/core/sealedColumns.ts";
+import { RepairJournal } from "../../src/core/selfRepair/journal.ts";
 import type { CompiledSkill } from "../../src/core/skillCompiler.ts";
 import { localCopySealer, SnapshotVault } from "../../src/core/snapshotVault.ts";
 import type { TurnTrace } from "../../src/core/trace.ts";
@@ -731,6 +732,7 @@ type Kind =
   | "pre-restore-copy"
   | "pre-restore-under-data-key"
   | "database"
+  | "aux-database"
   | "wal"
   | "shm"
   | "socket"
@@ -756,10 +758,18 @@ export const SEALED_FILES: readonly (readonly [string, string])[] = [
   ["config", "her settings"],
   ["exclusions", "what the user told her never to look at or keep"],
   ["memory", "her notes, kept beside her.db"],
+  ["memory-os", "her 6-tier MIRIX-2.0 / A-MEM / Graphiti encrypted local Memory OS"],
+  ["erasure-receipts", "her signed cryptographic erasure cascade receipts and tombstones"],
+  [
+    "visual-episodic-thumbs",
+    "her opt-in AES-256-GCM rolling encrypted visual episodic thumbnail ring-buffer",
+  ],
   ["companion-state", "her local-only affective continuity state (mood, energy, trust tier, and rapport)"],
   ["daily-rituals", "her opt-in daily rituals, celebrated milestones, and local-only shared scrapbook"],
   ["open-loops", "her local-only soft owner open loops"],
+  ["stories", "the shared stories he saved: what was hard and what fixed it, in his words"],
   ["cloud-profile-card", "her opt-in default-off manual static Cloud Profile Card"],
+  ["lessons", "her practice lessons, which only her own functions write"],
   [
     "community-publisher-keys",
     "her PC-only sealed WASM-only community publisher keyring and dev-unsigned WASM pins",
@@ -769,7 +779,15 @@ export const SEALED_FILES: readonly (readonly [string, string])[] = [
     "project-watch-ledger",
     "her inspectable watched projects, per-target build state, and verified alert retirement ledger",
   ],
+  [
+    "project-knowledge-graph",
+    "her bi-temporal owner_projects knowledge graph, RepoGraph AST symbol cache, resolution episodes, and per-skill L0-L3 mastery state",
+  ],
   ["update-floor", "her monotonic TUF anti-rollback update floor"],
+  ["updater-state", "her signed updater channel, staged update, quarantine, and boot-health rollback state"],
+  ["crash-health", "her local opt-in sanitized crash ledger and session crash-free health counters"],
+  ["interruption-log", "her local PII-scrubbed owner proactive interruption and reaction telemetry log"],
+  ["portal-tokens", "her encrypted Wayland xdg-desktop-portal restore_tokens keyed by compositor and session"],
   ["wasm-registry-floor", "her monotonic TUF anti-rollback WASM registry version floor"],
   [
     "wasm-capability-lockfile",
@@ -778,6 +796,7 @@ export const SEALED_FILES: readonly (readonly [string, string])[] = [
   ["conversation", "the conversation so far"],
   ["conversations", "the archive of turns where no database is used"],
   ["journal", "turns not yet written up"],
+  ["held-for-later", "what she holds back to tell him later, kept across a restart"],
   ["agenda", "the user's agenda"],
   ["reminders", "the user's reminders"],
   ["routines", "the routines she noticed"],
@@ -799,6 +818,50 @@ export const SEALED_FILES: readonly (readonly [string, string])[] = [
   ["workflows-signing-key", "the key exported workflows are signed with"],
   ["sdft-epochs", "her local-only signed overnight SDFT QLoRA epoch registry"],
   ["sdft-signing-key", "her local-only Ed25519 key for signing overnight SDFT QLoRA epochs"],
+  [
+    "dreaming3-compartments",
+    "her opt-in Dreaming 3.0 compartmentalized skills/style source records and SMF/LoRA epoch metadata",
+  ],
+  [
+    "matter-fabric",
+    "her local-only Matter 1.4 smart-home commissioned device registry, capability scopes, and opt-in experimental camera flag",
+  ],
+  [
+    "matter-fabric-kv",
+    "her encrypted @matter/main fabric operational credentials, CASE keys, and commissioned peer storage across restarts",
+  ],
+  [
+    "household-member-vaults",
+    "her cryptographically isolated per-member HKDF household memory partitions, room privacy rules, and tamper-evident wipe receipts",
+  ],
+  [
+    "hardware-presence-auth",
+    "her WebAuthn L3 hardware authenticators, fail-closed hardware-lock policy, and presence audit log",
+  ],
+  [
+    "concierge-sdjwt-vault",
+    "her encrypted IETF RFC 9901 SD-JWT selective-disclosure credential vault and holder binding keys",
+  ],
+  [
+    "spatial-object-memory",
+    "her opt-in local-only encrypted 3D semantic object-memory SQLite store (zero raw video retention)",
+  ],
+  [
+    "rwkv-state-snapshots",
+    "her opt-in encrypted RWKV-7 O(1) recurrent-state snapshots (zero plaintext state bytes on disk)",
+  ],
+  [
+    "cluster-failover",
+    "her machine-local encrypted SQLite home-cluster turn/tool failover checkpoints and per-node circuit-breaker history",
+  ],
+  [
+    "durable-htn-missions",
+    "her machine-local encrypted SQLite-WAL multi-hour durable HTN mission DAGs, Ed25519 signed envelopes, idempotency keys, and side-effect ledger",
+  ],
+  [
+    "usage-health-pacing",
+    "her local-only encrypted SQLite nocturnal usage-health pacing, social-bridge nudge, and epistemic-honesty guard audit store (0 outbound bytes, 0 raw message text)",
+  ],
   ["skill-evolution-ledger", "her local-only Ed25519-signed evolved skill generation ledger"],
   ["skill-evolution-signing-key", "her local-only Ed25519 key for signing evolved skill generations"],
   ["durable-execution", "her durable job queue and workflow execution checkpoints"],
@@ -817,6 +880,7 @@ export const SEALED_FILES: readonly (readonly [string, string])[] = [
   ["traces", "the record of each reply, when the user asked for it to be kept"],
   ["training-pairs", "preference pairs set aside from corrected replies"],
   ["training-sft", "examples set aside from replies"],
+  ["repairs", "the record of each repair she tried"],
   ["skill-provenance", "which skills were imported from another assistant, and from which"],
   [
     "sealed-since",
@@ -828,7 +892,7 @@ export const SEALED_NAME_PATTERNS: readonly (readonly [string, string])[] = [
   [String.raw`workflow-[0-9a-f]{16}`, "a recorded workflow, named by a keyed digest"],
   [String.raw`fleet-[0-9a-f]{16}`, "a machine's keys, named by a keyed digest"],
   [
-    String.raw`(?:traces|training-pairs|training-sft)-0\d{9}`,
+    String.raw`(?:traces|training-pairs|training-sft|repairs)-0\d{9}`,
     "a closed segment of one of those logs, numbered from 1 in the order closed",
   ],
   [
@@ -931,6 +995,19 @@ export const DATA_DIR_LAYOUT: readonly Expected[] = [
     reason:
       "Promoted local-only SDFT LoRA binary GGUF adapter weights (0600, SHA-256 and Ed25519 manifest bound in sdft-epochs.enc).",
   },
+  {
+    match: new RegExp(String.raw`^${ASIDE}dreaming3-adapters$`),
+    kind: "folder",
+    reason:
+      "Disposable local-only binary SMF/LoRA compartment adapter cache for opt-in Dreaming 3.0 (zero plaintext JSON or keys).",
+  },
+  {
+    match: new RegExp(String.raw`^${ASIDE}dreaming3-adapters\/d3-[0-9a-f]{16}-e\d+\.(?:smf|gguf)$`),
+    kind: "binary-adapter",
+    viaTemp: true,
+    reason:
+      "Disposable opt-in Dreaming 3.0 binary SMF/LoRA compartment weights (0600, SHA-256 bound in dreaming3-compartments.enc, zero-overwritten on erasure).",
+  },
   // her.db.
   {
     match: new RegExp(String.raw`^${ASIDE}her\.db$`),
@@ -948,6 +1025,39 @@ export const DATA_DIR_LAYOUT: readonly Expected[] = [
     match: new RegExp(String.raw`^${ASIDE}her\.db-shm$`),
     kind: "shm",
     reason: "SQLite's index of the write-ahead log: page numbers, nothing of a row.",
+  },
+  // Phase v7.1 encrypted auxiliary SQLite stores (procedural-skills.db & visual-episodic.db).
+  {
+    match: new RegExp(String.raw`^${ASIDE}procedural-skills\.db$`),
+    kind: "aux-database",
+    reason:
+      "Her encrypted Memp dual-granularity procedural skill SQLite database (sealed payloads, sealed vectors, keyed digests, PRAGMA secure_delete = ON).",
+  },
+  {
+    match: new RegExp(String.raw`^${ASIDE}procedural-skills\.db-wal$`),
+    kind: "wal",
+    reason: "SQLite write-ahead log for her encrypted procedural-skills.db database.",
+  },
+  {
+    match: new RegExp(String.raw`^${ASIDE}procedural-skills\.db-shm$`),
+    kind: "shm",
+    reason: "SQLite WAL shared-memory index for her encrypted procedural-skills.db database.",
+  },
+  {
+    match: new RegExp(String.raw`^${ASIDE}visual-episodic\.db$`),
+    kind: "aux-database",
+    reason:
+      "Her opt-in local-only encrypted visual episodic SQLite database (sealed under visual_episodic HKDF compartment key, zero raw screenshots).",
+  },
+  {
+    match: new RegExp(String.raw`^${ASIDE}visual-episodic\.db-wal$`),
+    kind: "wal",
+    reason: "SQLite write-ahead log for her opt-in encrypted visual-episodic.db database.",
+  },
+  {
+    match: new RegExp(String.raw`^${ASIDE}visual-episodic\.db-shm$`),
+    kind: "shm",
+    reason: "SQLite WAL shared-memory index for her opt-in encrypted visual-episodic.db database.",
   },
   // Readable by necessity.
   {
@@ -1404,6 +1514,7 @@ export async function judgeFile(
         }
         break;
       case "database":
+      case "aux-database":
         if (bytes.length > 0 && !bytes.subarray(0, 16).equals(SQLITE_HEADER)) {
           findings.push({ rel, rule: "database", detail: "is not an SQLite database" });
         }
@@ -1548,6 +1659,10 @@ export async function auditDataDir(dataDir: string, options: AuditOptions): Prom
         dataKeys: options.dataKeys,
         connectorIds: [CONNECTOR_ITEM_ID],
       }).problems) {
+        findings.push({ rel, rule: "database", detail: problem });
+      }
+    } else if (entry?.kind === "aux-database") {
+      for (const problem of auditAuxEncryptedDb(full, dirname(full), options.dataKeys)) {
         findings.push({ rel, rule: "database", detail: problem });
       }
     }
@@ -1936,6 +2051,8 @@ const RANDOM_ID = {
   connectorItem: { t: "connector-id" } as ColumnRule,
   connectorSetAside: { t: "id", shape: /^sa-[0-9a-f]{16}$/ } as ColumnRule,
   dreamingJournal: { t: "id", shape: /^dj-[0-9a-f]{16}$/ } as ColumnRule,
+  entityEdge: { t: "id", shape: /^ee-[0-9a-f]{12}$/ } as ColumnRule,
+  synonymyEdge: { t: "id", shape: /^sy-[0-9a-f]{12}$/ } as ColumnRule,
 };
 
 /** The markers her program notes in `brought_over`, from the code that writes each. */
@@ -2133,6 +2250,27 @@ export const HER_DB_COLUMNS: Record<string, Record<string, ColumnRule>> = {
     fingerprint: DIGEST,
     meta: meta("dreaming_tombstones", "fingerprint"),
   },
+  memory_os_notes: {
+    id: DIGEST,
+    payload: sealedAs(field("mos", "id", "payload")),
+    vector: VECTOR,
+    meta: meta("memory_os_notes", "id"),
+  },
+  entity_edges: {
+    id: RANDOM_ID.entityEdge,
+    source_hash: DIGEST,
+    target_hash: DIGEST,
+    fact_id: DIGEST,
+    payload: sealedAs(field("eedge", "id", "payload")),
+    meta: meta("entity_edges", "id"),
+  },
+  synonymy_edges: {
+    id: RANDOM_ID.synonymyEdge,
+    node_a_hash: DIGEST,
+    node_b_hash: DIGEST,
+    payload: sealedAs(field("syn", "id", "payload")),
+    meta: meta("synonymy_edges", "id"),
+  },
   sqlite_sequence: { name: { t: "fixed", values: ["screen_timeline"] }, seq: INTEGER },
 };
 
@@ -2263,9 +2401,12 @@ export function dbContextShapes(
     /^connector_set_aside:sa-[0-9a-f]{16}$/,
     /^st:\d+:(?:app|title|url|path)$/,
     /^cost:\d+:(?:seen_summary|disclosed_targets)$/,
+    /^mos:hm1:[0-9a-f]{64}:payload$/,
+    /^eedge:ee-[0-9a-f]{12}:payload$/,
+    /^syn:sy-[0-9a-f]{12}:payload$/,
     /^vector$/,
     new RegExp(
-      `^meta:[a-z_]+:(?:\\d+|w-[0-9a-f]{6}|[0-9a-f]{8}|edge-[0-9a-f]{10}|or-[0-9a-f]{8}|dj-[0-9a-f]{16}|${conn}|hm1:[0-9a-f]{64}|memory)(?:\\|(?:hm1:[0-9a-f]{64}|memory))*$`,
+      `^meta:[a-z_]+:(?:\\d+|w-[0-9a-f]{6}|[0-9a-f]{8}|edge-[0-9a-f]{10}|or-[0-9a-f]{8}|dj-[0-9a-f]{16}|ee-[0-9a-f]{12}|sy-[0-9a-f]{12}|${conn}|hm1:[0-9a-f]{64}|memory)(?:\\|(?:hm1:[0-9a-f]{64}|memory))*$`,
     ),
   ];
 }
@@ -3161,6 +3302,15 @@ export async function exerciseUnreached(
   await sink.whenWritten();
   present.push(/^traces\.enc$/, /^training-sft\.enc$/, /^training-pairs\.enc$/);
 
+  // The record of a repair she tried, written before the fix ran.
+  const repairs = new RepairJournal(join(rig.dataDir, "repairs.jsonl"));
+  const dataKey = dataKeysOf(rig).at(-1);
+  if (!dataKey) throw new Error("The test's keyring holds no data key.");
+  await repairs.useEncryptedStore(new EncryptedStore({ dataDir: rig.dataDir, key: dataKey }));
+  await repairs.append({ t: "host-start", host: "daemon", at: 1 });
+  await repairs.whenSaved();
+  present.push(/^repairs\.enc$/);
+
   // A skill she compiled from what she did.
   const skills = daemon.getCompiledSkills();
   if (!skills) throw new Error("The daemon has no compiled skills.");
@@ -3437,4 +3587,118 @@ export async function readBack(
     disclosed: costAudit.query({ taskId: CANARY.auditTask }).map((e) => e.disclosedTargets),
     auditChain: costAudit.verifyChain().ok,
   };
+}
+
+/**
+ * Audits encrypted auxiliary SQLite stores (`procedural-skills.db`, `visual-episodic.db`):
+ * every sealed text column must open with one of `dataKeys` under its row-bound context,
+ * and every sealed vector blob must open via `openVectorBytes`.
+ */
+function auditAuxEncryptedDb(
+  dbPath: string,
+  dir: string,
+  dataKeys: readonly Buffer[],
+): string[] {
+  const problems: string[] = [];
+  const openers = openersFor(dataKeys, dir);
+  let db: DatabaseSync | null = null;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    const tables = db
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
+      .all() as Array<{ name: string }>;
+    const allowedTables = new Set([
+      "procedural_skills",
+      "procedural_skill_digest_stats",
+      "visual_compartment_meta",
+      "visual_episodes",
+    ]);
+    for (const { name } of tables) {
+      if (!allowedTables.has(name)) {
+        problems.push(`unexpected table "${name}"`);
+        continue;
+      }
+      if (name === "procedural_skills") {
+        const rows = db
+          .prepare("SELECT row_key, payload_enc, vector_enc FROM procedural_skills")
+          .all() as Array<{ row_key: string; payload_enc: string; vector_enc: Uint8Array | null }>;
+        for (const r of rows) {
+          const ctx = `proc_skill:${r.row_key}`;
+          const ok = openers.some((o) => {
+            try {
+              o.openSealedField(r.payload_enc, ctx);
+              return true;
+            } catch {
+              return false;
+            }
+          });
+          if (!ok) problems.push(`procedural_skills.payload_enc failed to open for ${r.row_key}`);
+          if (r.vector_enc instanceof Uint8Array && r.vector_enc.byteLength > 0) {
+            const vecOk = openers.some((o) => openVectorBytes(o, r.vector_enc as Uint8Array) !== null);
+            if (!vecOk) problems.push(`procedural_skills.vector_enc failed to open for ${r.row_key}`);
+          }
+        }
+      } else if (name === "procedural_skill_digest_stats") {
+        const rows = db
+          .prepare("SELECT digest_row_key, stats_enc FROM procedural_skill_digest_stats")
+          .all() as Array<{ digest_row_key: string; stats_enc: string }>;
+        for (const r of rows) {
+          const ctx = `proc_digest:${r.digest_row_key}`;
+          const ok = openers.some((o) => {
+            try {
+              o.openSealedField(r.stats_enc, ctx);
+              return true;
+            } catch {
+              return false;
+            }
+          });
+          if (!ok) problems.push(`procedural_skill_digest_stats.stats_enc failed to open`);
+        }
+      } else if (name === "visual_compartment_meta") {
+        const rows = db
+          .prepare("SELECT meta_enc FROM visual_compartment_meta")
+          .all() as Array<{ meta_enc: string }>;
+        for (const r of rows) {
+          const ok = openers.some((o) => {
+            try {
+              o.openSealedField(r.meta_enc, "visual_compartment_meta");
+              return true;
+            } catch {
+              return false;
+            }
+          });
+          if (!ok) problems.push(`visual_compartment_meta.meta_enc failed to open`);
+        }
+      } else if (name === "visual_episodes") {
+        const rows = db
+          .prepare("SELECT entry_key, payload_enc, vector_enc FROM visual_episodes")
+          .all() as Array<{ entry_key: string; payload_enc: string; vector_enc: Uint8Array | null }>;
+        for (const r of rows) {
+          const ctx = `visual_episode:${r.entry_key}`;
+          const ok = openers.some((o) => {
+            try {
+              o.openSealedField(r.payload_enc, ctx);
+              return true;
+            } catch {
+              return false;
+            }
+          });
+          if (!ok) problems.push(`visual_episodes.payload_enc failed to open for ${r.entry_key}`);
+          if (r.vector_enc instanceof Uint8Array && r.vector_enc.byteLength > 0) {
+            const vecOk = openers.some((o) => openVectorBytes(o, r.vector_enc as Uint8Array) !== null);
+            if (!vecOk) problems.push(`visual_episodes.vector_enc failed to open for ${r.entry_key}`);
+          }
+        }
+      }
+    }
+  } catch (err) {
+    problems.push(`failed to open auxiliary SQLite DB: ${err instanceof Error ? err.message : String(err)}`);
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // Ignore
+    }
+  }
+  return problems;
 }

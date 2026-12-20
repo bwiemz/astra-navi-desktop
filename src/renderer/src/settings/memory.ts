@@ -43,9 +43,11 @@ function sourceLabel(source: MemoryManagerEntry["source"]): string {
 /** How a set-aside note came to be set aside, in the words the list shows. */
 function setAsideLabel(entry: MemorySetAsideEntry): string {
   const until = entry.keptUntil.slice(0, 10);
-  return entry.by === "dreaming"
-    ? `Set aside by dreaming — kept until ${until}`
-    : `Set aside when you kept another note — kept until ${until}`;
+  if (entry.by === "dreaming") return `Set aside by dreaming — kept until ${until}`;
+  if (entry.by === "conversation" || entry.by === "owner_edit") {
+    return `Set aside when you corrected it — kept until ${until}`;
+  }
+  return `Set aside when you kept another note — kept until ${until}`;
 }
 
 /** The notes set aside (by dreaming, or by "Keep this one"), each with a Restore button. */

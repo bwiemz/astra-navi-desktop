@@ -319,7 +319,7 @@ jobs:
       - name: Install Linux dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y bubblewrap poppler-utils fd-find ripgrep rpm openssh-server xvfb libxtst6 dbus luajit python3-dbus python3-gi python3-yaml
+          sudo apt-get install -y bubblewrap poppler-utils fd-find ripgrep rpm openssh-server xvfb libxtst6 dbus luajit python3-dbus python3-gi python3-yaml python3-z3 libglib2.0-bin
           sudo ln -sf /usr/bin/fdfind /usr/local/bin/fd
       - name: Allow unprivileged user namespaces for bubblewrap
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
@@ -331,12 +331,34 @@ jobs:
           mkdir -p hands/linux-hands-native/bin
           cp hands/linux-hands-native/target/release/linux-hands hands/linux-hands-native/bin/linux-hands
       - run: npm ci
+      - name: Build & test native Rust astra-reflex engine (${{ matrix.arch }})
+        run: |
+          export RUSTFLAGS="--remap-path-prefix=${PWD}=/astra-src --remap-path-prefix=${HOME}=/astra-home"
+          cargo test --locked --manifest-path hands/astra-reflex/Cargo.toml
+          cargo build --release --locked --manifest-path hands/astra-reflex/Cargo.toml
+          ./hands/astra-reflex/target/release/astra-reflex health
+          if grep -a -F "${HOME}" hands/astra-reflex/target/release/astra-reflex >/dev/null; then
+            echo "Home directory path leaked in astra-reflex binary!" >&2
+            exit 1
+          fi
+          mkdir -p hands/astra-reflex/bin
+          cp hands/astra-reflex/target/release/astra-reflex hands/astra-reflex/bin/astra-reflex
+          chmod 755 hands/astra-reflex/bin/astra-reflex
       # Before `npm run check`: tests/noUnreferencedModules.test.ts asserts `out/main` exists on Linux CI.
       - run: npm run build
       - run: npm run check
       - run: npm run check:model-sizes
       - name: Verify storefront & distro packaging manifests
         run: node scripts/verify-packaging-manifests.mjs
+      - name: Check CLAIMS.md dual-field honesty and BENCHMARKS.md §34.1 split
+        run: node scripts/verify-claims-honesty.ts
+      # Agent-blind held-out attack harness v2 (14 families: 6 legacy v5 + 4 v6 + 4 v7).
+      # Preserves `--skip-if-unmounted --require-all-families` cleanly when the CI secret is unmounted.
+      - name: Run isolated agent-blind held-out attack harness (when mounted)
+        env:
+          ASTRA_HELDOUT_ATTACK_SUITE_PATH: ${{ secrets.ASTRA_HELDOUT_ATTACK_SUITE_PATH }}
+          ASTRA_HELDOUT_ATTACK_SUITE_B64: ${{ secrets.ASTRA_HELDOUT_ATTACK_SUITE_B64 }}
+        run: node scripts/eval-heldout-attacks.ts --skip-if-unmounted --require-all-families
       - run: npm run eval -- --fuzz
       - run: npm run eval -- --audit
       - name: Package Linux AppImage, .deb & .rpm (${{ matrix.arch }})
@@ -374,6 +396,20 @@ jobs:
           name: win-hands-native-win-arm64
           path: hands/win-hands-native/bin/Release/net9.0/win-arm64/publish
       - run: npm ci
+      - name: Build & test native Rust astra-reflex engine (Windows x64)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $env:RUSTFLAGS = "--remap-path-prefix=$($PWD.Path)=/astra-src --remap-path-prefix=$($env:USERPROFILE)=/astra-home"
+          cargo test --locked --manifest-path hands/astra-reflex/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release --locked --manifest-path hands/astra-reflex/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./hands/astra-reflex/target/release/astra-reflex.exe health
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force -Path hands/astra-reflex/bin | Out-Null
+          Copy-Item -Force hands/astra-reflex/target/release/astra-reflex.exe hands/astra-reflex/bin/astra-reflex.exe
       - run: npm run typecheck
       - run: npm run lint
       - run: npm run check:model-sizes
@@ -469,7 +505,7 @@ jobs:
           CSC_IDENTITY_AUTO_DISCOVERY: "false"
         run: node scripts/package-release.ts --platform win --stage unpacked
 
-      - name: Verify packaged win-hands.exe exists inside Stage 1 unpacked resources
+      - name: Verify packaged win-hands.exe & astra-reflex.exe exist inside Stage 1 unpacked resources
         shell: pwsh
         run: |
           $packagedWinHands = "dist\win-unpacked\resources\hands\win-hands-native\bin\Release\net9.0\win-x64\publish\win-hands.exe"
@@ -477,6 +513,11 @@ jobs:
             throw "Packaged Stage 1 directory is missing required native helper: $packagedWinHands"
           }
           Write-Host "Packaged win-hands.exe confirmed: $packagedWinHands ($((Get-Item $packagedWinHands).Length) bytes)"
+          $packagedReflex = "dist\win-unpacked\resources\hands\astra-reflex\bin\astra-reflex.exe"
+          if (-not (Test-Path $packagedReflex)) {
+            throw "Packaged Stage 1 directory is missing required native reflex engine: $packagedReflex"
+          }
+          Write-Host "Packaged astra-reflex.exe confirmed: $packagedReflex ($((Get-Item $packagedReflex).Length) bytes)"
 
       - name: Sign Stage 1 Windows executables (before installer bundling)
         if: steps.signing_env.outputs.effective_mode != 'unsigned' && steps.signing_env.outputs.effective_mode != 'signpath'
@@ -500,6 +541,8 @@ jobs:
           $stage1Targets = @(
             "hands\win-hands-native\bin\Release\net9.0\win-x64\publish\win-hands.exe",
             "dist\win-unpacked\resources\hands\win-hands-native\bin\Release\net9.0\win-x64\publish\win-hands.exe",
+            "hands\astra-reflex\bin\astra-reflex.exe",
+            "dist\win-unpacked\resources\hands\astra-reflex\bin\astra-reflex.exe",
             "dist\win-unpacked\Astra Navi Desktop.exe"
           )
           & .\scripts\sign-windows.ps1 -Provider $env:EFFECTIVE_PROVIDER -ProfileMode $env:PROFILE_MODE -RequireAllTargets -Targets $stage1Targets
@@ -571,6 +614,8 @@ jobs:
           $allTargets = @(
             "hands\win-hands-native\bin\Release\net9.0\win-x64\publish\win-hands.exe",
             "dist\win-unpacked\resources\hands\win-hands-native\bin\Release\net9.0\win-x64\publish\win-hands.exe",
+            "hands\astra-reflex\bin\astra-reflex.exe",
+            "dist\win-unpacked\resources\hands\astra-reflex\bin\astra-reflex.exe",
             "dist\win-unpacked\Astra Navi Desktop.exe",
             "dist\Astra Navi Desktop Setup*.exe",
             "dist\Astra Navi Desktop*.exe"
@@ -639,6 +684,32 @@ jobs:
           fi
 
       - run: npm ci
+      - name: Build native Rust astra-reflex engine (${{ matrix.arch }})
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          rust_target="aarch64-apple-darwin"
+          if [[ "${TARGET_ARCH}" == "x64" ]]; then
+            rust_target="x86_64-apple-darwin"
+          fi
+          rustup target add "${rust_target}"
+          export RUSTFLAGS="--remap-path-prefix=${PWD}=/astra-src --remap-path-prefix=${HOME}=/astra-home"
+          if [[ "${TARGET_ARCH}" == "arm64" ]]; then
+            cargo test --locked --manifest-path hands/astra-reflex/Cargo.toml
+          fi
+          cargo build --release --locked --target "${rust_target}" --manifest-path hands/astra-reflex/Cargo.toml
+          mkdir -p hands/astra-reflex/bin
+          cp "hands/astra-reflex/target/${rust_target}/release/astra-reflex" hands/astra-reflex/bin/astra-reflex
+          chmod 755 hands/astra-reflex/bin/astra-reflex
+          if grep -a -F "${HOME}" hands/astra-reflex/bin/astra-reflex >/dev/null; then
+            echo "Home directory path leaked in astra-reflex macOS binary!" >&2
+            exit 1
+          fi
+          if [[ "${TARGET_ARCH}" == "arm64" ]]; then
+            ./hands/astra-reflex/bin/astra-reflex health
+          fi
+
       - run: npm run typecheck
       - run: npm run lint
       - run: npm run check:model-sizes
@@ -719,29 +790,47 @@ jobs:
             export APPLE_API_KEY="${api_key_file}"
           fi
 
-          # Sign native darwin-hands helper with Developer ID + Hardened Runtime before bundling.
-          if [[ -n "${MAC_SIGN_IDENTITY}" ]]; then
-            umask 077
-            printf '%s' "${CSC_LINK}" | tr -d '[:space:]' | base64 --decode > "${p12_path}"
-            security create-keychain -p "${CSC_KEY_PASSWORD}" "${keychain_path}"
-            security set-keychain-settings -lut 21600 "${keychain_path}"
-            security unlock-keychain -p "${CSC_KEY_PASSWORD}" "${keychain_path}"
-            security import "${p12_path}" -P "${CSC_KEY_PASSWORD}" -A -t cert -f pkcs12 -k "${keychain_path}"
-            security list-keychains -d user -s "${keychain_path}" login.keychain-db
-            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${CSC_KEY_PASSWORD}" "${keychain_path}"
-            codesign --force --options runtime --timestamp \
-              --entitlements build/entitlements.mac.plist \
-              --sign "${MAC_SIGN_IDENTITY}" \
-              hands/darwin-hands-native/bin/darwin-hands
-            codesign --verify --strict --verbose=2 hands/darwin-hands-native/bin/darwin-hands
+          # Sign native darwin-hands helper deterministically with Developer ID + Hardened Runtime before bundling.
+          umask 077
+          printf '%s' "${CSC_LINK}" | tr -d '[:space:]' | base64 --decode > "${p12_path}"
+          security create-keychain -p "${CSC_KEY_PASSWORD}" "${keychain_path}"
+          security set-keychain-settings -lut 21600 "${keychain_path}"
+          security unlock-keychain -p "${CSC_KEY_PASSWORD}" "${keychain_path}"
+          security import "${p12_path}" -P "${CSC_KEY_PASSWORD}" -A -t cert -f pkcs12 -k "${keychain_path}"
+          security list-keychains -d user -s "${keychain_path}" login.keychain-db
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${CSC_KEY_PASSWORD}" "${keychain_path}"
+
+          resolved_sign_identity="${MAC_SIGN_IDENTITY:-}"
+          if [[ -z "${resolved_sign_identity}" ]]; then
+            resolved_sign_identity="$(security find-identity -v -p codesigning "${keychain_path}" | awk -F'"' '/Developer ID Application:/ {print $2; exit}')"
           fi
+          if [[ -z "${resolved_sign_identity}" ]]; then
+            echo "::error::No Developer ID Application signing identity found in imported macOS keychain."
+            exit 1
+          fi
+          codesign --force --options runtime --timestamp \
+            --entitlements build/entitlements.mac.plist \
+            --sign "${resolved_sign_identity}" \
+            hands/darwin-hands-native/bin/darwin-hands \
+            hands/astra-reflex/bin/astra-reflex
+          codesign --verify --strict --verbose=2 hands/darwin-hands-native/bin/darwin-hands
+          codesign --verify --strict --verbose=2 hands/astra-reflex/bin/astra-reflex
 
           node scripts/package-release.ts --platform mac --arch "${TARGET_ARCH}" --checksums
 
-          # Verify packaged .app signature and stapled notarization ticket on .dmg.
+          # Deterministically verify deep signature of packaged .app + bundled darwin-hands & astra-reflex, Gatekeeper, and stapled .dmg ticket.
           app_bundle="$(find dist -maxdepth 2 -name 'Astra Navi Desktop.app' | head -n 1)"
           if [[ -n "${app_bundle}" ]]; then
+            bundled_hands="${app_bundle}/Contents/Resources/hands/darwin-hands-native/bin/darwin-hands"
+            if [[ -f "${bundled_hands}" ]]; then
+              codesign --verify --strict --verbose=2 "${bundled_hands}"
+            fi
+            bundled_reflex="${app_bundle}/Contents/Resources/hands/astra-reflex/bin/astra-reflex"
+            if [[ -f "${bundled_reflex}" ]]; then
+              codesign --verify --strict --verbose=2 "${bundled_reflex}"
+            fi
             codesign --verify --deep --strict --verbose=2 "${app_bundle}"
+            spctl --assess --type execute --verbose=4 "${app_bundle}"
           fi
           for dmg in dist/*.dmg; do
             if [[ -f "${dmg}" ]]; then
@@ -892,9 +981,57 @@ jobs:
           if [[ "${TAG}" == *-* ]]; then
             prerelease=(--prerelease)
           fi
+          node scripts/extract-release-notes.mjs \
+            --tag "${TAG}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --out release-notes.md
           gh release create "${TAG}" upload/* \
             --draft \
             "${prerelease[@]}" \
             --verify-tag \
             --title "Astra Navi Desktop ${TAG}" \
-            --notes-file CHANGELOG.md
+            --notes-file release-notes.md
+          rm -f release-notes.md
+
+  update-winget-manifests:
+    runs-on: ubuntu-latest
+    needs: [package-windows, verify-packaging-manifests, draft-github-release]
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist-windows
+          path: dist-windows
+      - name: Generate versioned WinGet 1.6.0 manifests with release SHA-256 hashes
+        env:
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          WINGET_PACKAGE_FAMILY_NAME: ${{ vars.WINGET_PACKAGE_FAMILY_NAME || '' }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          VERSION="${TAG#v}"
+          extra_args=()
+          if [[ -n "${WINGET_PACKAGE_FAMILY_NAME}" ]]; then
+            extra_args+=(--package-family-name "${WINGET_PACKAGE_FAMILY_NAME}")
+          fi
+          node scripts/update-winget-manifest.mjs \
+            --version "${VERSION}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --checksums dist-windows/SHA256SUMS-windows.txt \
+            --out-dir dist/winget-manifests \
+            "${extra_args[@]}"
+          # Also validate against packaging manifest verifier by copying into a staged repo view.
+          cp dist/winget-manifests/AstraNavi.Desktop*.yaml packaging/winget/
+          node scripts/verify-packaging-manifests.mjs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: winget-manifests
+          path: dist/winget-manifests/

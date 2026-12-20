@@ -1,5 +1,5 @@
 cask "astra-navi" do
-  version "1.0.0-beta.2"
+  version "1.0.0-beta.6"
 
   on_arm do
     sha256 "REPLACE_WITH_RELEASE_SHA256_MACOS_ARM64_DMG"

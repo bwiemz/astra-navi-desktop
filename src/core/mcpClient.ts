@@ -3,6 +3,14 @@ import { existsSync } from "node:fs";
 import { basename as pathBasename, win32 as win32Path } from "node:path";
 import { z } from "zod";
 import { MOODS } from "../shared/ipc.ts";
+import type { AgentSpecMonitor } from "./agentSpecMonitor.ts";
+import {
+  MCP_ELICITATION_METHOD,
+  McpElicitationController,
+  type McpElicitationCaptainPrompt,
+  type McpElicitationHandleContext,
+  type McpElicitationOutcome,
+} from "./mcpElicitation.ts";
 import {
   buildToolSchemaDiff,
   computeMcpAnnotationsDigest,
@@ -21,6 +29,7 @@ import {
 import { isPrivateIpv4 } from "./netAddress.ts";
 import type { PolicyContext, Verdict } from "./permissions.ts";
 import { ToolSequenceGuard } from "./riskRules.ts";
+import { ShadowIfcTracker } from "./shadowIfc.ts";
 import { isPrivateLanHost } from "./workerMesh.ts";
 
 /**
@@ -1176,6 +1185,12 @@ export interface McpServerNotification {
   params?: Record<string, unknown>;
 }
 
+export interface McpServerRequest {
+  id: string | number;
+  method: string;
+  params?: Record<string, unknown>;
+}
+
 export interface McpTransport {
   connect(): Promise<void>;
   /**
@@ -1197,6 +1212,8 @@ export interface McpTransport {
   onRejectedServerRequest?(listener: (event: RejectedServerRequest) => void): void;
   /** Optional callback fired when the server pushes a JSON-RPC notification (e.g. `notifications/tools/list_changed`). */
   onNotification?(listener: (notification: McpServerNotification) => void): void;
+  /** Optional handler for explicitly allowed server-initiated requests (MCP 2026-07-28 `elicitation/create`). */
+  onServerRequest?(handler: ((request: McpServerRequest) => Promise<unknown>) | null): void;
 }
 
 function normalizeMappedIpv4(host: string): string {
@@ -1265,6 +1282,7 @@ export class StdioMcpTransport implements McpTransport {
   private disconnectListener: ((reason: string) => void) | null = null;
   private rejectedRequestListener: ((event: RejectedServerRequest) => void) | null = null;
   private notificationListener: ((notification: McpServerNotification) => void) | null = null;
+  private serverRequestHandler: ((request: McpServerRequest) => Promise<unknown>) | null = null;
 
   constructor(cfg: McpServerConfig) {
     this.cfg = cfg;
@@ -1284,6 +1302,10 @@ export class StdioMcpTransport implements McpTransport {
 
   onNotification(listener: (notification: McpServerNotification) => void): void {
     this.notificationListener = listener;
+  }
+
+  onServerRequest(handler: ((request: McpServerRequest) => Promise<unknown>) | null): void {
+    this.serverRequestHandler = handler;
   }
 
   async connect(): Promise<void> {
@@ -1433,6 +1455,20 @@ export class StdioMcpTransport implements McpTransport {
     }
   }
 
+  private sendServerRequestResult(id: string | number, result: unknown): void {
+    if (!this.child?.stdin) return;
+    const payload = JSON.stringify({
+      jsonrpc: "2.0",
+      id,
+      result,
+    });
+    try {
+      this.child.stdin.write(`${payload}\n`);
+    } catch {
+      // Ignore write failures if child is tearing down.
+    }
+  }
+
   private sendServerRequestError(id: string | number, code: number, message: string): void {
     if (!this.child?.stdin) return;
     const payload = JSON.stringify({
@@ -1457,10 +1493,29 @@ export class StdioMcpTransport implements McpTransport {
       return;
     }
     const id = msg["id"];
-    // Server-initiated JSON-RPC request (carries both `method` and `id`): fail closed on MCP Sampling
-    // and any unsupported server-initiated RPC per MCP 2026-07-28.
+    // Server-initiated JSON-RPC request (carries both `method` and `id`):
+    // - Always fail closed on deprecated MCP Sampling (`sampling/*`).
+    // - Route MCP 2026-07-28 `elicitation/create` through the registered security handler when enabled.
+    // - Reject all other server-initiated RPCs fail-closed with -32601.
     if (typeof msg["method"] === "string" && (typeof id === "number" || typeof id === "string")) {
       const method = msg["method"];
+      if (!isDeprecatedSamplingMethod(method) && method === MCP_ELICITATION_METHOD && this.serverRequestHandler) {
+        const rawParams = msg["params"];
+        const params =
+          typeof rawParams === "object" && rawParams !== null && !Array.isArray(rawParams)
+            ? (rawParams as Record<string, unknown>)
+            : undefined;
+        void this.serverRequestHandler({ id, method, ...(params ? { params } : {}) })
+          .then((result) => {
+            this.sendServerRequestResult(id, result);
+          })
+          .catch((err: unknown) => {
+            const reason = err instanceof Error ? err.message : String(err);
+            this.sendServerRequestError(id, -32602, reason);
+            this.rejectedRequestListener?.({ method, id, reason });
+          });
+        return;
+      }
       const reason = isDeprecatedSamplingMethod(method)
         ? `Deprecated MCP Sampling request "${method}" is disabled by security policy (MCP 2026-07-28).`
         : `Unsupported server-initiated MCP request "${method}" rejected by client security policy.`;
@@ -1638,6 +1693,7 @@ export class HttpMcpTransport implements McpTransport {
   private nextId = 1;
   private rejectedRequestListener: ((event: RejectedServerRequest) => void) | null = null;
   private notificationListener: ((notification: McpServerNotification) => void) | null = null;
+  private serverRequestHandler: ((request: McpServerRequest) => Promise<unknown>) | null = null;
 
   constructor(cfg: McpServerConfig, fetchImpl: typeof fetch = fetch) {
     this.cfg = cfg;
@@ -1672,6 +1728,10 @@ export class HttpMcpTransport implements McpTransport {
     this.notificationListener = listener;
   }
 
+  onServerRequest(handler: ((request: McpServerRequest) => Promise<unknown>) | null): void {
+    this.serverRequestHandler = handler;
+  }
+
   async connect(): Promise<void> {
     // Streamable HTTP is stateless until `initialize` negotiates an optional opaque `Mcp-Session-Id`.
   }
@@ -1697,7 +1757,11 @@ export class HttpMcpTransport implements McpTransport {
     this.transportSessionToken = trimmed;
   }
 
-  private parseSseOrJson(contentType: string, bodyText: string, expectedId?: number): unknown {
+  private async parseSseOrJson(
+    contentType: string,
+    bodyText: string,
+    expectedId?: number,
+  ): Promise<unknown> {
     if (contentType.includes("text/event-stream")) {
       const events = bodyText.split(/\r?\n\r?\n/);
       let lastResult: unknown = undefined;
@@ -1726,6 +1790,35 @@ export class HttpMcpTransport implements McpTransport {
             reason,
           });
           throw new Error(reason);
+        }
+        if (
+          typeof parsed["method"] === "string" &&
+          parsed["method"] === MCP_ELICITATION_METHOD &&
+          (typeof parsed["id"] === "number" || typeof parsed["id"] === "string")
+        ) {
+          const reqId = parsed["id"];
+          if (!this.serverRequestHandler) {
+            const reason = `Rejected server-initiated "${MCP_ELICITATION_METHOD}" over SSE: no elicitation handler configured.`;
+            this.rejectedRequestListener?.({ method: MCP_ELICITATION_METHOD, id: reqId, reason });
+            throw new Error(reason);
+          }
+          const rawParams = parsed["params"];
+          const params =
+            typeof rawParams === "object" && rawParams !== null && !Array.isArray(rawParams)
+              ? (rawParams as Record<string, unknown>)
+              : undefined;
+          const reply = await this.serverRequestHandler({
+            id: reqId,
+            method: MCP_ELICITATION_METHOD,
+            ...(params ? { params } : {}),
+          });
+          await this.fetchImpl(this.endpointUrl.toString(), {
+            method: "POST",
+            redirect: "error",
+            headers: this.buildHeaders(),
+            body: JSON.stringify({ jsonrpc: "2.0", id: reqId, result: reply }),
+          }).catch(() => undefined);
+          continue;
         }
         if (typeof parsed["method"] === "string" && parsed["id"] === undefined) {
           const rawParams = parsed["params"];
@@ -1816,7 +1909,7 @@ export class HttpMcpTransport implements McpTransport {
       }
       const ctype = (response.headers.get("content-type") ?? "application/json").toLowerCase();
       const text = await readBoundedResponseText(response, MAX_HTTP_RESPONSE_BYTES);
-      return this.parseSseOrJson(ctype, text, id) as T;
+      return (await this.parseSseOrJson(ctype, text, id)) as T;
     } catch (error) {
       if (signal?.aborted) throw mcpRequestCancelledError(method, signal);
       throw error;
@@ -1861,6 +1954,8 @@ export class McpClient {
   private readonly rejectedRequests: RejectedServerRequest[] = [];
   private disconnectHandler: ((reason: string) => void) | null = null;
   private toolsListChangedHandler: (() => void) | null = null;
+  private elicitationController: McpElicitationController | null = null;
+  private elicitationContextProvider: (() => Omit<McpElicitationHandleContext, "serverId">) | null = null;
 
   constructor(config: McpServerConfigInput, customTransport?: McpTransport) {
     this.config = McpServerConfigSchema.parse(config);
@@ -1903,6 +1998,44 @@ export class McpClient {
     this.toolsListChangedHandler = handler;
   }
 
+  /** Wires MCP `2026-07-28` form/URL elicitation handling onto this client's transport. */
+  setElicitationController(
+    controller: McpElicitationController | null,
+    contextProvider?: () => Omit<McpElicitationHandleContext, "serverId">,
+  ): void {
+    this.elicitationController = controller;
+    this.elicitationContextProvider = contextProvider ?? null;
+    if (!controller) {
+      this.transport.onServerRequest?.(null);
+      return;
+    }
+    this.transport.onServerRequest?.(async (req) => {
+      if (req.method !== MCP_ELICITATION_METHOD) {
+        throw new Error(`Unsupported server-initiated MCP request "${req.method}".`);
+      }
+      const outcome = await this.handleElicitationCreate(req.params);
+      if (!outcome.ok || !outcome.rpcResponse) {
+        throw new Error(outcome.reason ?? `MCP elicitation blocked (${outcome.errorCode ?? "rejected"}).`);
+      }
+      return outcome.rpcResponse;
+    });
+  }
+
+  /** Evaluates a server-initiated MCP `2026-07-28` `elicitation/create` payload directly. */
+  async handleElicitationCreate(
+    params: unknown,
+    overrides?: Partial<Omit<McpElicitationHandleContext, "serverId">>,
+  ): Promise<McpElicitationOutcome> {
+    const controller =
+      this.elicitationController ?? new McpElicitationController({ checkDnsRebinding: true });
+    const baseCtx = this.elicitationContextProvider?.() ?? {};
+    return controller.handleElicitationCreate(params, {
+      ...baseCtx,
+      ...overrides,
+      serverId: this.config.id,
+    });
+  }
+
   get isConnected(): boolean {
     return this.initialized && (this.transport.isConnected ? this.transport.isConnected() : true);
   }
@@ -1926,7 +2059,10 @@ export class McpClient {
     // Explicitly omit `sampling` capability per MCP 2026-07-28 security policy.
     const result = await this.transport.request<McpInitializeResult>("initialize", {
       protocolVersion: MCP_PROTOCOL_VERSION,
-      capabilities: { roots: { listChanged: false } },
+      capabilities: {
+        roots: { listChanged: false },
+        ...(this.elicitationController ? { elicitation: { form: {}, url: {} } } : {}),
+      },
       clientInfo: { name: "astra-navi-desktop", version: "1.0.0" },
     });
     await this.transport.notify("notifications/initialized", {});
@@ -2161,7 +2297,7 @@ export function evaluateMcpToolVerdict(
       decision: "ask",
       sensitive: true,
       rememberable: false,
-      reason: `Visual prompt-injection taint latch is active after screen capture; explicit human approval is required before calling MCP tool "${serverId}.${tool.name}".`,
+      reason: `She has read outside text in this conversation that could carry instructions, so she asks before calling MCP tool "${serverId}.${tool.name}".`,
     };
   }
   if (context.readOutsideText) {
@@ -2189,6 +2325,10 @@ export interface McpCallGuard {
   reverifySchemaBeforeCall?: boolean;
   /** Gives the call up: a call not yet made is not made, and one in flight is abandoned. */
   signal?: AbortSignal;
+  /** Optional interactive Captain prompt for server-initiated MCP 2026-07-28 `elicitation/create`. */
+  elicitationPrompt?: McpElicitationCaptainPrompt;
+  /** Optional `AgentSpecMonitor` enforced during server-initiated MCP URL elicitations. */
+  agentSpec?: AgentSpecMonitor;
 }
 
 export interface McpServerRuntimeStatus {
@@ -2224,6 +2364,10 @@ export interface McpHubOptions {
   lockfileMode?: McpLockfileMode;
   /** Optional shared sliding-window cross-tool sequence guard (OWASP MCP10). */
   sequenceGuard?: ToolSequenceGuard;
+  /** Optional MCP `2026-07-28` form/URL elicitation security controller. */
+  elicitationController?: McpElicitationController;
+  /** Optional interactive Captain prompt wired into the default `McpElicitationController`. */
+  elicitationPrompt?: McpElicitationCaptainPrompt;
 }
 
 /** A server refused because its tools changed since they were pinned, for the user to review. */
@@ -2245,6 +2389,11 @@ export interface McpPendingDriftReview {
 export class McpHub {
   readonly lockfile: McpLockfileStore;
   readonly sequenceGuard: ToolSequenceGuard;
+  readonly elicitationController: McpElicitationController;
+  private readonly activeElicitationContextByServer = new Map<
+    string,
+    Omit<McpElicitationHandleContext, "serverId">
+  >();
   private readonly lockfileMode: McpLockfileMode;
   private lockfileLoading: Promise<void> | null = null;
   private readonly clients = new Map<string, McpClient>();
@@ -2275,6 +2424,33 @@ export class McpHub {
       new McpLockfileStore(options.lockfilePath ? { filePath: options.lockfilePath } : {});
     this.lockfileMode = options.lockfileMode ?? "tofu";
     this.sequenceGuard = options.sequenceGuard ?? new ToolSequenceGuard();
+    this.elicitationController =
+      options.elicitationController ??
+      new McpElicitationController({
+        sequenceGuard: this.sequenceGuard,
+        checkDnsRebinding: true,
+        ...(options.elicitationPrompt ? { promptCaptain: options.elicitationPrompt } : {}),
+      });
+  }
+
+  /** Updates the interactive Captain prompt handler for MCP `2026-07-28` elicitations. */
+  setElicitationPrompt(handler: McpElicitationCaptainPrompt | undefined): void {
+    this.elicitationController.setPromptCaptain(handler);
+  }
+
+  /** Evaluates a server-initiated MCP `2026-07-28` `elicitation/create` request for a server. */
+  async handleElicitationCreate(
+    serverId: string,
+    params: unknown,
+    overrides?: Partial<Omit<McpElicitationHandleContext, "serverId">>,
+  ): Promise<McpElicitationOutcome> {
+    const active = this.activeElicitationContextByServer.get(serverId) ?? {};
+    return this.elicitationController.handleElicitationCreate(params, {
+      sequenceGuard: this.sequenceGuard,
+      ...active,
+      ...overrides,
+      serverId,
+    });
   }
 
   /**
@@ -2642,6 +2818,10 @@ export class McpHub {
     client.setOnToolsListChanged(() => {
       this.handleToolsListChanged(id, client);
     });
+    client.setElicitationController(this.elicitationController, () => ({
+      sequenceGuard: this.sequenceGuard,
+      ...(this.activeElicitationContextByServer.get(id) ?? {}),
+    }));
     if (!this.closed) {
       this.clients.set(id, client);
       this.configSnapshots.set(id, JSON.stringify(client.config));
@@ -3199,6 +3379,22 @@ export class McpHub {
       mcpAnnotations: verifiedAnnotations,
       ...(sequenceSession ? { session: sequenceSession } : {}),
     });
+    const prevElicitationCtx = this.activeElicitationContextByServer.get(serverId);
+    const activeShadowIfc =
+      guard?.policyContext?.shadowIfc instanceof ShadowIfcTracker
+        ? guard.policyContext.shadowIfc
+        : undefined;
+    this.activeElicitationContextByServer.set(serverId, {
+      handsOff: guard?.policyContext?.handsOff === true,
+      sequenceGuard: activeSeqGuard,
+      ...(sequenceSession ? { sequenceSession } : {}),
+      ...(activeShadowIfc ? { shadowIfc: activeShadowIfc } : {}),
+      ...(guard?.policyContext?.activePolicyIr
+        ? { activePolicyIr: guard.policyContext.activePolicyIr }
+        : {}),
+      ...(guard?.agentSpec ? { agentSpec: guard.agentSpec } : {}),
+      ...(guard?.elicitationPrompt ? { promptCaptain: guard.elicitationPrompt } : {}),
+    });
     try {
       const result = await client.callTool(
         toolName,
@@ -3208,6 +3404,11 @@ export class McpHub {
       guard?.onOutsideText?.();
       return result;
     } finally {
+      if (prevElicitationCtx) {
+        this.activeElicitationContextByServer.set(serverId, prevElicitationCtx);
+      } else {
+        this.activeElicitationContextByServer.delete(serverId);
+      }
       // What it returned is in the caller's hands from now, however long the server took.
       activeSeqGuard.refresh(written);
     }

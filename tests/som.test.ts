@@ -54,6 +54,50 @@ describe("Set-of-Mark (SoM) visual grounding", () => {
     expect(summary).toContain('[3] button "Play"');
   });
 
+  it("drops marks centred inside an excluded rect and keeps the numbering contiguous", () => {
+    const controls: Control[] = [
+      { n: 1, kind: "button", name: "Keep", rect: { x: 140, y: 100, width: 100, height: 40 } },
+      { n: 2, kind: "button", name: "Hers", rect: { x: 400, y: 300, width: 100, height: 40 } },
+      { n: 3, kind: "button", name: "Also", rect: { x: 140, y: 500, width: 100, height: 40 } },
+    ];
+    const ocrBoxes: OcrBox[] = [
+      {
+        text: "Balloon",
+        line: "Balloon",
+        near: "Balloon",
+        left: 500,
+        top: 100,
+        right: 580,
+        bottom: 130,
+        confidence: 0.9,
+      },
+    ];
+    const hers = { x: 400, y: 150, width: 280, height: 430 };
+    const all = buildSomMarks({ window: windowRect, desktop, controls, ocrBoxes });
+    expect(all.map((m) => m.label)).toEqual(["Keep", "Balloon", "Hers", "Also"]);
+    const marks = buildSomMarks({
+      window: windowRect,
+      desktop,
+      controls,
+      ocrBoxes,
+      excludeRects: [hers],
+    });
+    expect(marks.map((m) => `${m.id}:${m.label}`)).toEqual(["1:Keep", "2:Also"]);
+  });
+
+  it("compares in screenshot pixels: a rect on the mark's edge keeps it, one over it drops it", () => {
+    const controls: Control[] = [
+      { n: 1, kind: "button", name: "Edge", rect: { x: 140, y: 100, width: 100, height: 40 } },
+    ];
+    // Mark centre is at (190, 120) in desktop px.
+    const near = { x: 191, y: 0, width: 50, height: 500 };
+    const over = { x: 150, y: 100, width: 100, height: 40 };
+    const run = (rect: typeof over) =>
+      buildSomMarks({ window: windowRect, desktop, controls, ocrBoxes: [], excludeRects: [rect] });
+    expect(run(near)).toHaveLength(1);
+    expect(run(over)).toHaveLength(0);
+  });
+
   it("renders XML-escaped SVG and composites a valid PNG of matching size", async () => {
     const marks = buildSomMarks({
       window: windowRect,

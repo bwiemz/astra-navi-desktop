@@ -57,6 +57,29 @@ export interface SignedRevocationRecord {
   signature: string;
 }
 
+export const ERASURE_TOMBSTONE_NAMESPACE = "erasure_tombstone" as const;
+
+/** Ed25519-signed cryptographic erasure tombstone CRDT record replicated across paired LAN peers. */
+export interface SignedErasureTombstone {
+  tombstoneId: string;
+  issuerNodeId: string;
+  erasedAtMs: number;
+  /** SHA-256 hex digests of erased record keys (never raw sensitive text). */
+  targetKeyDigests: string[];
+  /** Optional SHA-256 hex digest of an erased compartment/namespace identifier. */
+  compartmentDigest: string | null;
+  reason: string;
+  /** Base64 Ed25519 signature created by `issuerNodeId`. */
+  signature: string;
+}
+
+export interface ApplyErasureTombstoneResult {
+  ok: boolean;
+  applied: boolean;
+  purgedLocalCount: number;
+  reason?: string;
+}
+
 export interface ExportDeltaEnvelopesOptions {
   /** Maximum serialized byte length per encrypted delta envelope (default 256 KiB). */
   maxChunkBytes?: number;
@@ -339,6 +362,105 @@ export function verifyRevocationSignature(
   }
 }
 
+/** Computes canonical SHA-256 hex digest for an erasure tombstone key or compartment token. */
+export function hashSyncErasureToken(raw: string): string {
+  return createHash("sha256").update(`astra-sync-erasure:v1:${raw.trim()}`, "utf8").digest("hex");
+}
+
+function erasureTombstoneSignPayload(
+  tombstone: Omit<SignedErasureTombstone, "signature">,
+): Buffer {
+  return canonicalJsonBytes({
+    type: "astranavi-erasure-tombstone-v1",
+    tombstoneId: tombstone.tombstoneId,
+    issuerNodeId: tombstone.issuerNodeId,
+    erasedAtMs: tombstone.erasedAtMs,
+    targetKeyDigests: [...tombstone.targetKeyDigests].sort(),
+    compartmentDigest: tombstone.compartmentDigest,
+    reason: tombstone.reason,
+  });
+}
+
+/** Validates structural shape of a `SignedErasureTombstone`. */
+export function isValidErasureTombstone(item: unknown): item is SignedErasureTombstone {
+  if (!item || typeof item !== "object" || Array.isArray(item)) return false;
+  const r = item as Record<string, unknown>;
+  const digests = r["targetKeyDigests"];
+  const digestsOk =
+    Array.isArray(digests) &&
+    digests.length <= 2_048 &&
+    digests.every((d) => typeof d === "string" && /^[0-9a-f]{64}$/i.test(d));
+  const compOk =
+    r["compartmentDigest"] === null ||
+    (typeof r["compartmentDigest"] === "string" && /^[0-9a-f]{64}$/i.test(r["compartmentDigest"]));
+  return (
+    typeof r["tombstoneId"] === "string" &&
+    r["tombstoneId"].trim().length > 0 &&
+    r["tombstoneId"].length <= 128 &&
+    typeof r["issuerNodeId"] === "string" &&
+    r["issuerNodeId"].trim().length > 0 &&
+    r["issuerNodeId"].length <= 160 &&
+    typeof r["erasedAtMs"] === "number" &&
+    Number.isFinite(r["erasedAtMs"]) &&
+    r["erasedAtMs"] > 0 &&
+    digestsOk &&
+    compOk &&
+    typeof r["reason"] === "string" &&
+    r["reason"].length <= 240 &&
+    typeof r["signature"] === "string" &&
+    /^[A-Za-z0-9+/=]{16,256}$/.test(r["signature"])
+  );
+}
+
+/** Signs a `SignedErasureTombstone` using the issuing node's Ed25519 private key. */
+export function signErasureTombstone(input: {
+  tombstoneId: string;
+  issuerNodeId: string;
+  erasedAtMs: number;
+  targetKeyDigests: readonly string[];
+  compartmentDigest?: string | null;
+  reason: string;
+  privateKeyPem: string;
+}): SignedErasureTombstone {
+  const unsigned: Omit<SignedErasureTombstone, "signature"> = {
+    tombstoneId: input.tombstoneId.trim().slice(0, 128),
+    issuerNodeId: input.issuerNodeId.trim().slice(0, 160),
+    erasedAtMs: Math.trunc(input.erasedAtMs),
+    targetKeyDigests: [...new Set(input.targetKeyDigests.map((d) => d.toLowerCase()))].sort(),
+    compartmentDigest: input.compartmentDigest ? input.compartmentDigest.toLowerCase() : null,
+    reason: input.reason.trim().slice(0, 240) || "Cryptographic erasure cascade",
+  };
+  const signature = sign(null, erasureTombstoneSignPayload(unsigned), input.privateKeyPem).toString(
+    "base64",
+  );
+  return { ...unsigned, signature };
+}
+
+/** Cryptographically verifies a `SignedErasureTombstone`'s Ed25519 signature. */
+export function verifyErasureTombstoneSignature(
+  tombstone: SignedErasureTombstone,
+  issuerPublicKeyPem: string,
+): boolean {
+  if (!isValidErasureTombstone(tombstone)) return false;
+  try {
+    return verify(
+      null,
+      erasureTombstoneSignPayload({
+        tombstoneId: tombstone.tombstoneId,
+        issuerNodeId: tombstone.issuerNodeId,
+        erasedAtMs: tombstone.erasedAtMs,
+        targetKeyDigests: tombstone.targetKeyDigests,
+        compartmentDigest: tombstone.compartmentDigest,
+        reason: tombstone.reason,
+      }),
+      issuerPublicKeyPem,
+      Buffer.from(tombstone.signature, "base64"),
+    );
+  } catch {
+    return false;
+  }
+}
+
 function valuesJsonEqual(a: unknown, b: unknown): boolean {
   if (Object.is(a, b)) return true;
   try {
@@ -374,6 +496,9 @@ export class PeerStateSyncEngine {
   private revocationEpoch = 0;
   private readonly onPeerRevoked: ((record: SignedRevocationRecord) => void) | null;
   private readonly records = new Map<string, SyncRecord>();
+  private readonly erasureTombstones = new Map<string, SignedErasureTombstone>();
+  private readonly erasureKeyWatermarks = new Map<string, number>();
+  private readonly erasureCompartmentWatermarks = new Map<string, number>();
   private localSeq = 0;
   private readonly versionVector = new Map<string, number>();
   private readonly peerVersionVectors = new Map<string, Record<string, number>>();
@@ -783,11 +908,227 @@ export class PeerStateSyncEngine {
     return includeDeleted ? out : out.filter((r) => !r.deleted);
   }
 
+  private extractRecordCompartment(rec: Pick<SyncRecord, "namespace" | "value">): string | null {
+    if (rec.value && typeof rec.value === "object" && !Array.isArray(rec.value)) {
+      const obj = rec.value as Record<string, unknown>;
+      if (typeof obj["compartmentId"] === "string" && obj["compartmentId"].trim().length > 0) {
+        return obj["compartmentId"].trim();
+      }
+      if (typeof obj["compartment"] === "string" && obj["compartment"].trim().length > 0) {
+        return obj["compartment"].trim();
+      }
+    }
+    return null;
+  }
+
+  private isSuppressedByErasureWatermark(
+    rec: Pick<SyncRecord, "key" | "namespace" | "value" | "updatedAtMs">,
+  ): boolean {
+    if (rec.namespace === ERASURE_TOMBSTONE_NAMESPACE) return false;
+    const keyDigest = hashSyncErasureToken(rec.key);
+    const keyWm = this.erasureKeyWatermarks.get(keyDigest);
+    if (keyWm !== undefined && rec.updatedAtMs <= keyWm) return true;
+
+    const nsDigest = hashSyncErasureToken(rec.namespace);
+    const nsWm = this.erasureCompartmentWatermarks.get(nsDigest);
+    if (nsWm !== undefined && rec.updatedAtMs <= nsWm) return true;
+
+    const comp = this.extractRecordCompartment(rec);
+    if (comp) {
+      const compWm = this.erasureCompartmentWatermarks.get(hashSyncErasureToken(comp));
+      if (compWm !== undefined && rec.updatedAtMs <= compWm) return true;
+    }
+    return false;
+  }
+
+  private purgeRecordsForTombstone(tombstone: SignedErasureTombstone): number {
+    const targetDigests = new Set(tombstone.targetKeyDigests);
+    let purged = 0;
+    for (const [sk, rec] of this.records.entries()) {
+      if (rec.namespace === ERASURE_TOMBSTONE_NAMESPACE) continue;
+      if (rec.updatedAtMs > tombstone.erasedAtMs) continue;
+      const keyMatches = targetDigests.has(hashSyncErasureToken(rec.key));
+      const nsMatches =
+        tombstone.compartmentDigest !== null &&
+        hashSyncErasureToken(rec.namespace) === tombstone.compartmentDigest;
+      const comp = this.extractRecordCompartment(rec);
+      const compMatches =
+        tombstone.compartmentDigest !== null &&
+        comp !== null &&
+        hashSyncErasureToken(comp) === tombstone.compartmentDigest;
+      if (keyMatches || nsMatches || compMatches) {
+        this.records.delete(sk);
+        purged += 1;
+      }
+    }
+    return purged;
+  }
+
+  /**
+   * Emits an Ed25519-signed `erasure_tombstone` CRDT record into this engine, immediately
+   * purges matching local records, advances anti-resurrection watermarks, and queues the
+   * signed tombstone for replication to all paired LAN peers on next sync.
+   */
+  emitErasureTombstone(input: {
+    targetKeys?: readonly string[];
+    compartmentId?: string;
+    reason?: string;
+    erasedAtMs?: number;
+    tombstoneId?: string;
+  }): { tombstone: SignedErasureTombstone; record: SyncRecord; purgedLocalCount: number } {
+    const targetKeyDigests = (input.targetKeys ?? [])
+      .map((k) => k.trim())
+      .filter((k) => k.length > 0)
+      .map((k) => hashSyncErasureToken(k));
+    const compartmentDigest =
+      input.compartmentId && input.compartmentId.trim().length > 0
+        ? hashSyncErasureToken(input.compartmentId)
+        : null;
+
+    // Clock-skew hardening: clamp `erasedAtMs` to at least the highest `updatedAtMs` among
+    // matching local records so local erasure always purges synced records even when local clock
+    // trails a remote peer within `DEFAULT_MAX_SKEW_MS`.
+    const targetDigestSet = new Set(targetKeyDigests);
+    let maxMatchingUpdatedAtMs = 0;
+    for (const rec of this.records.values()) {
+      if (rec.namespace === ERASURE_TOMBSTONE_NAMESPACE) continue;
+      const keyMatches = targetDigestSet.has(hashSyncErasureToken(rec.key));
+      const nsMatches =
+        compartmentDigest !== null && hashSyncErasureToken(rec.namespace) === compartmentDigest;
+      const comp = this.extractRecordCompartment(rec);
+      const compMatches =
+        compartmentDigest !== null &&
+        comp !== null &&
+        hashSyncErasureToken(comp) === compartmentDigest;
+      if ((keyMatches || nsMatches || compMatches) && rec.updatedAtMs > maxMatchingUpdatedAtMs) {
+        maxMatchingUpdatedAtMs = rec.updatedAtMs;
+      }
+    }
+    const erasedAtMs = Math.max(Math.trunc(input.erasedAtMs ?? this.now()), maxMatchingUpdatedAtMs);
+    const tombstoneId =
+      input.tombstoneId?.trim() || `tomb-${randomBytes(8).toString("hex")}`;
+
+    const tombstone = signErasureTombstone({
+      tombstoneId,
+      issuerNodeId: this.nodeId,
+      erasedAtMs,
+      targetKeyDigests,
+      compartmentDigest,
+      reason: input.reason ?? "Cryptographic erasure cascade",
+      privateKeyPem: this.privateKeyPem,
+    });
+
+    this.erasureTombstones.set(tombstone.tombstoneId, tombstone);
+    for (const digest of tombstone.targetKeyDigests) {
+      this.erasureKeyWatermarks.set(
+        digest,
+        Math.max(this.erasureKeyWatermarks.get(digest) ?? 0, tombstone.erasedAtMs),
+      );
+    }
+    if (tombstone.compartmentDigest) {
+      this.erasureCompartmentWatermarks.set(
+        tombstone.compartmentDigest,
+        Math.max(
+          this.erasureCompartmentWatermarks.get(tombstone.compartmentDigest) ?? 0,
+          tombstone.erasedAtMs,
+        ),
+      );
+    }
+
+    const purgedLocalCount = this.purgeRecordsForTombstone(tombstone);
+    const record = this.writeLocalRecord(
+      tombstone.tombstoneId,
+      ERASURE_TOMBSTONE_NAMESPACE,
+      tombstone,
+      false,
+      erasedAtMs,
+    );
+    return { tombstone, record, purgedLocalCount };
+  }
+
+  /**
+   * Verifies an incoming `SignedErasureTombstone`'s Ed25519 signature against the pinned key
+   * of a trusted non-revoked peer, advances anti-resurrection watermarks, and purges matching
+   * records locally. Fails closed on invalid/untrusted/revoked signatures.
+   */
+  applyErasureTombstone(tombstone: SignedErasureTombstone): ApplyErasureTombstoneResult {
+    if (!isValidErasureTombstone(tombstone)) {
+      return { ok: false, applied: false, purgedLocalCount: 0, reason: "Malformed erasure tombstone." };
+    }
+    const issuerId = tombstone.issuerNodeId.trim();
+    if (this.revokedPeers.has(issuerId)) {
+      return {
+        ok: false,
+        applied: false,
+        purgedLocalCount: 0,
+        reason: `Erasure tombstone issuer "${issuerId}" has been revoked.`,
+      };
+    }
+
+    let trustedPub: string;
+    if (issuerId === this.nodeId) {
+      trustedPub = this.publicKeyPem;
+    } else {
+      const keys = this.keysFor(issuerId);
+      if ("refused" in keys) {
+        return { ok: false, applied: false, purgedLocalCount: 0, reason: keys.refused };
+      }
+      trustedPub = keys.pub;
+    }
+
+    if (!verifyErasureTombstoneSignature(tombstone, trustedPub)) {
+      return {
+        ok: false,
+        applied: false,
+        purgedLocalCount: 0,
+        reason: "Invalid Ed25519 erasure tombstone signature.",
+      };
+    }
+
+    const alreadySeen = this.erasureTombstones.has(tombstone.tombstoneId);
+    this.erasureTombstones.set(tombstone.tombstoneId, {
+      ...tombstone,
+      targetKeyDigests: [...tombstone.targetKeyDigests],
+    });
+    for (const digest of tombstone.targetKeyDigests) {
+      this.erasureKeyWatermarks.set(
+        digest,
+        Math.max(this.erasureKeyWatermarks.get(digest) ?? 0, tombstone.erasedAtMs),
+      );
+    }
+    if (tombstone.compartmentDigest) {
+      this.erasureCompartmentWatermarks.set(
+        tombstone.compartmentDigest,
+        Math.max(
+          this.erasureCompartmentWatermarks.get(tombstone.compartmentDigest) ?? 0,
+          tombstone.erasedAtMs,
+        ),
+      );
+    }
+
+    const purgedLocalCount = this.purgeRecordsForTombstone(tombstone);
+    return { ok: true, applied: !alreadySeen || purgedLocalCount > 0, purgedLocalCount };
+  }
+
+  /** Lists all verified `SignedErasureTombstone` records held by this peer sync engine. */
+  listErasureTombstones(): SignedErasureTombstone[] {
+    return [...this.erasureTombstones.values()].map((t) => ({
+      ...t,
+      targetKeyDigests: [...t.targetKeyDigests],
+    }));
+  }
+
   /** Merges incoming LWW CRDT records deterministically. Returns count of newly accepted records. */
   mergeRecords(incoming: readonly SyncRecord[]): number {
     let applied = 0;
-    for (const next of incoming) {
-      if (!isValidSyncRecord(next)) continue;
+    // Pass 1: Process signed erasure tombstones first so anti-resurrection watermarks take effect
+    // even when a single batch contains both stale records and a newer erasure tombstone.
+    const tombstonesFirst = [
+      ...incoming.filter((r) => isValidSyncRecord(r) && r.namespace === ERASURE_TOMBSTONE_NAMESPACE),
+      ...incoming.filter((r) => isValidSyncRecord(r) && r.namespace !== ERASURE_TOMBSTONE_NAMESPACE),
+    ];
+
+    for (const next of tombstonesFirst) {
       const nextSeq =
         typeof next.seq === "number" && Number.isSafeInteger(next.seq) && next.seq > 0
           ? next.seq
@@ -799,6 +1140,19 @@ export class PeerStateSyncEngine {
           this.localSeq = nextSeq;
         }
       }
+
+      if (next.namespace === ERASURE_TOMBSTONE_NAMESPACE) {
+        // Tombstones are append-only anti-resurrection facts: never permit forged `deleted: true` suppression!
+        if (next.deleted) continue;
+        if (!isValidErasureTombstone(next.value)) continue;
+        if (next.value.issuerNodeId !== next.originNodeId) continue;
+        const tombRes = this.applyErasureTombstone(next.value);
+        if (!tombRes.ok) continue;
+      } else if (!next.deleted && this.isSuppressedByErasureWatermark(next)) {
+        // Anti-resurrection guard: reject stale copies of cryptographically erased records.
+        continue;
+      }
+
       const sk = recordStorageKey(next.namespace, next.key, next.originNodeId);
       const current = this.records.get(sk);
       const shouldTake =

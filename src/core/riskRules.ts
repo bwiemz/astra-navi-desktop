@@ -19,8 +19,15 @@ export { hasShellExpansion } from "./shellSnapshotTargets.ts";
 
 export {
   buildActionPreview,
+  IRREVERSIBLE_BADGE,
+  normalizeActionTargetForPreview,
+  READ_ONLY_BADGE,
+  SNAPSHOT_READY_BADGE,
+  UNDO_UNAVAILABLE_BADGE,
   type ActionBlastRadius,
+  type ActionEgressClass,
   type ActionPreview,
+  type ActionPreviewImpactCard,
   type ActionPreviewType,
 } from "./riskRules/actionPreview.ts";
 
@@ -38,13 +45,21 @@ export {
 } from "./riskRules/pathRiskRules.ts";
 
 export {
+  APPROVAL_BUDGET_PAUSE_MESSAGE,
+  ApprovalBudgetCircuitBreaker,
+  ApprovalBudgetExceededError,
   classifyToolSequenceRole,
   CONVERSATION_SEQUENCE_SESSION,
+  DEFAULT_MAX_TAINTED_ESCALATIONS_PER_EPISODE,
+  DEFAULT_MAX_TAINTED_ESCALATIONS_PER_TURN,
   DEFAULT_SAFE_WINDOW_ALLOWLIST,
   isAllowedWeatherPlace,
   isWindowAllowlisted,
   sanitizeVisualText,
   ToolSequenceGuard,
+  type ApprovalBudgetCheckResult,
+  type ApprovalBudgetConfig,
+  type ApprovalBudgetSnapshot,
   type PluginActionTraits,
   type ToolSequenceClassification,
   type ToolSequenceClassifyOptions,

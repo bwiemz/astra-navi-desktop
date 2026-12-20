@@ -32,7 +32,8 @@ export type SharedAttentionGazeTargetKind =
   | "viewer"
   | "active_window"
   | "text_caret"
-  | "failing_terminal";
+  | "failing_terminal"
+  | "attention_mark";
 
 /**
  * Strictly geometry-and-enum-only gaze hint bridged from `sharedAttention.ts` / `spatialBinding.ts`.
@@ -160,6 +161,9 @@ export class OculesicsGazeController {
   private glanceRemainingSec = 0;
   private thinkingSideSign: 1 | -1 = 1;
 
+  // Another gaze holds her eyes (the stage's layered gaze): no aim of her own while set
+  private gazeHeld = false;
+
   // 3-tier critically damped gaze springs (eyes fastest -> head -> spine)
   private eyeYaw: Spring1D = { value: 0, velocity: 0 };
   private eyePitch: Spring1D = { value: 0, velocity: 0 };
@@ -225,6 +229,19 @@ export class OculesicsGazeController {
       this.viewerX = 0;
       this.viewerY = 0;
     }
+  }
+
+  /**
+   * Another gaze holds her eyes (the stage's layered gaze: her reaching hand, him while he speaks
+   * or types, a work look). While held she adds no aim of her own: no thinking aversion,
+   * rhetorical side-glance, viewer anchor or shared-attention glance (one that comes meanwhile
+   * runs out unseen). Blinks, micro-saccades, nods and the brow cue go on, and asleep is unchanged.
+   */
+  setGazeHeld(held: boolean): void {
+    const next = Boolean(held);
+    if (next === this.gazeHeld) return;
+    this.gazeHeld = next;
+    this.wakeFromIdleSettle();
   }
 
   /** Updates the normalized viewer head anchor (`[-1, 1]^2`) from webcam tracking or resets to neutral. */
@@ -308,6 +325,14 @@ export class OculesicsGazeController {
     this.wakeFromIdleSettle();
   }
 
+  /** Returns the currently active geometry-only shared-attention glance signal, or `null` when expired/cleared. */
+  getActiveSharedAttentionTarget(): SharedAttentionGazeSignal | null {
+    if (!this.glanceSignal || this.glanceRemainingSec <= 0 || this.handsOff) {
+      return null;
+    }
+    return { ...this.glanceSignal };
+  }
+
   /** Forces wake from 0 Hz idle settle (e.g., on user pointer/voice activity). */
   wakeFromIdleSettle(): void {
     this.calmDurationSec = 0;
@@ -353,7 +378,10 @@ export class OculesicsGazeController {
       browTarget = this.stateElapsedSec < 0.75 ? 0.16 : 0.04;
     } else if (this.state === "thinking") {
       // Cognitive gaze aversion: glance slightly upward & aside (SARAH / InteractAvatar)
-      if (this.glanceSignal && activeTarget === "failing_terminal") {
+      if (
+        this.glanceSignal &&
+        (activeTarget === "failing_terminal" || activeTarget === "attention_mark")
+      ) {
         goalYawDeg = this.glanceSignal.dx * 24;
         goalPitchDeg = this.glanceSignal.dy * 14;
       } else {
@@ -361,9 +389,14 @@ export class OculesicsGazeController {
         goalPitchDeg = 8.2;
         activeTarget = "none";
       }
-    } else if (activeTarget !== "viewer" && this.glanceSignal) {
+    } else if (activeTarget !== "viewer" && this.glanceSignal && !this.gazeHeld) {
       // Physical glance toward active window, text caret, or failing build terminal
-      const gain = activeTarget === "failing_terminal" ? 26 : activeTarget === "text_caret" ? 20 : 22;
+      const gain =
+        activeTarget === "failing_terminal" || activeTarget === "attention_mark"
+          ? 26
+          : activeTarget === "text_caret"
+            ? 20
+            : 22;
       goalYawDeg = this.glanceSignal.dx * gain;
       goalPitchDeg = this.glanceSignal.dy * 14;
     } else if (this.state === "listening") {
@@ -391,6 +424,14 @@ export class OculesicsGazeController {
       // Idle state: return gently toward neutral viewer anchor so springs settle cleanly to 0 Hz
       goalYawDeg = this.viewerX * 10;
       goalPitchDeg = this.viewerY * 6;
+    }
+
+    // Another gaze holds her eyes: none of the aims above, only what follows
+    if (this.gazeHeld && this.state !== "asleep") {
+      goalYawDeg = 0;
+      goalPitchDeg = 0;
+      mutualGazeLock = false;
+      activeTarget = "none";
     }
 
     // Decay listening micro-nod goal back to 0 cleanly

@@ -1,9 +1,20 @@
+import { isAbsolute, relative, resolve } from "node:path";
+import type { DetailItem } from "../shared/ipc.ts";
 import { defineChatSessionFunction, type ChatSessionModelFunctions } from "./toolFunction.ts";
+import { detailFromUnrealError } from "./detailItems.ts";
 import type { Agenda } from "./agenda.ts";
 import { createAgendaTools } from "./agendaTools.ts";
 import { guarded, type ToolHost } from "./agentTools.ts";
+import type {
+  WatchCancelOutcome,
+  WatchStartOutcome,
+  WatchSummary,
+} from "./buildWatchSupervisor.ts";
+import { watchSubject, type BuildWatchPreview } from "./buildWatchTargets.ts";
 import { replaceInternalCaptain } from "./characterLayer.ts";
+import type { CommitmentSubject, WatchResultRecord } from "./commitments.ts";
 import { appendOwnerOnlyFile } from "./exportFiles.ts";
+import { formatDurationWords, type FastVoiceTimerManager } from "./fastVoiceCommands.ts";
 import {
   describeMission,
   planMission,
@@ -17,10 +28,27 @@ import {
   gigabytes,
   removeSpareStorage,
   spareStorage,
+  withRepairs,
+  type RepairsReading,
   type SelfCheckResult,
 } from "./selfCheck.ts";
-import { missionFor, missionRequest, orderFor, orderRequest, TOOLS } from "./permissions.ts";
+import {
+  missionFor,
+  missionRequest,
+  orderFor,
+  orderRequest,
+  TOOLS,
+  watchFor,
+} from "./permissions.ts";
 import { isAmbiguousClock, settleWhen, type ReminderStore } from "./reminders.ts";
+import {
+  asksFor,
+  findPart,
+  namedIn,
+  type RepairChatControl,
+  type RepairChatOutcome,
+} from "./selfRepair/chatControl.ts";
+import { CHAT_REPAIR_NOT_HIS_WORDS, chatRepairReply } from "./selfRepair/report.ts";
 import { withoutSecrets } from "./secrets.ts";
 import {
   describeCheck,
@@ -34,6 +62,18 @@ import {
   type StandingOrders,
 } from "./standingOrders.ts";
 import { describeShipStatus, findAlerts, readShipStatus } from "./status.ts";
+import { parseWatchUntil } from "./watchDeadline.ts";
+
+/** Her promises to keep an eye on Unreal builds. */
+export interface BuildWatchService {
+  /** The project a `watch_build` call names, and what still needs the user's yes at the PC. */
+  preview(input: unknown): Promise<BuildWatchPreview>;
+  /** The user said yes at the PC: the project's folder and UnrealBuildTool's log may be read. */
+  approve(projectDir: string): Promise<void>;
+  watch(subject: CommitmentSubject, until?: string): Promise<WatchStartOutcome>;
+  list(): WatchSummary[];
+  cancel(idOrName: string): Promise<WatchCancelOutcome>;
+}
 
 /** What the ship tools work with. */
 export interface ShipServices {
@@ -47,18 +87,110 @@ export interface ShipServices {
   research?: ResearchDesk;
   /** Looks over her own systems and storage. */
   selfCheck?(): Promise<SelfCheckResult>;
+  /** Her repairs of the last day, in self-repair's fixed words; null when there were none. */
+  repairs?(): RepairsReading | null;
+  /**
+   * G24: her self-repair host's control, for `repair_part`, while it runs; null when it does not.
+   * Offered only while it has parts to name.
+   */
+  repairControl?(): RepairChatControl | null;
   /** Checks that are run again and again until something happens. */
   orders?: StandingOrders;
   /** What is on: the user's calendars, which she reads, and her own list. */
   agenda?: Agenda;
   /** Which game is on and how long has been played today, in a line; empty when there is nothing to say. */
   games?: { describe(): string };
+  /** Watches of Unreal builds that she promised to keep. */
+  buildWatch?: BuildWatchService;
+  /** Voice timers, read-only: the model sees them, and changes them only by voice. */
+  timers?: Pick<FastVoiceTimerManager, "listActive" | "remainingMsOf">;
 }
 
-function clock(date: Date): string {
-  const sameDay = date.toDateString() === new Date().toDateString();
+/**
+ * One line per running voice timer: no id, and how to change it. A timer set with no name has the
+ * label "timer" (the voice timer manager's), which names nothing.
+ */
+function voiceTimerLines(timers: ShipServices["timers"]): string[] {
+  return (timers?.listActive() ?? []).map((t) => {
+    const name = t.label && t.label !== "timer" ? ` (${t.label})` : "";
+    return `Voice timer${name}: ${formatDurationWords(timers?.remainingMsOf(t) ?? 0)} left (change or cancel it by voice)`;
+  });
+}
+
+function clock(date: Date, now: Date = new Date()): string {
+  const sameDay = date.toDateString() === now.toDateString();
   const time = date.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
   return sameDay ? `${time} today` : `${time} on ${date.toLocaleDateString("en-CA")}`;
+}
+
+/**
+ * "5:30" was read as the morning. If the evening was meant, the user should hear which it is
+ * while it can still be put right. Empty when the time was not an ambiguous clock.
+ */
+function ambiguousClockNote(
+  input: { in_minutes?: number; at?: string },
+  due: Date,
+  address: string | undefined,
+): string {
+  if (
+    (typeof input.in_minutes === "number" && input.in_minutes > 0) ||
+    !isAmbiguousClock(input.at)
+  ) {
+    return "";
+  }
+  const tellWhich = replaceInternalCaptain(
+    "tell Captain which, in case the other was meant",
+    address,
+  );
+  return ` ("${(input.at ?? "").trim()}" was read on the 24-hour clock, so that is ${due.getHours() < 12 ? "in the morning" : "after noon"}; ${tellWhich})`;
+}
+
+/** " The last build failed: Foo.cpp:12: message.", with only the parts the error has. */
+function lastBuildSentence(last: WatchResultRecord): string {
+  if (last.outcome === "passed") return " The last build passed.";
+  const e = last.firstError;
+  const where = e?.file ? (e.line !== undefined ? `${e.file}:${e.line}` : e.file) : "";
+  const message =
+    e?.message
+      .replace(/\s+/g, " ")
+      .trim()
+      .replace(/(?<![\s.!?])[\s.!?]+$/, "") ?? "";
+  const detail = [where, message].filter((part) => part !== "").join(": ");
+  return ` The last build failed${detail ? `: ${detail}` : ""}.`;
+}
+
+/**
+ * The last failed build as a card item. The record holds no absolute path, so the item can be
+ * opened only when its file names a directory inside the watch's project (a bare name might be
+ * any file of that name). A file that climbs out of the project is not offered either.
+ */
+function lastBuildDetail(last: WatchResultRecord, projectDir: string): DetailItem | null {
+  const e = last.firstError;
+  if (last.outcome !== "failed" || !e) return null;
+  const file = e.file ?? "";
+  const item = detailFromUnrealError(
+    {
+      file,
+      ...(file !== "" ? { relativeFile: file } : {}),
+      line: e.line ?? 0,
+      column: 0,
+      message: e.message,
+      phase: "Compile",
+      inProject: true,
+      rawLine: "",
+    },
+    projectDir,
+  );
+  delete item.openPath;
+  delete item.column;
+  if (e.line === undefined) delete item.line;
+  const hasDirectory = /[\\/]/.test(file);
+  const opened = hasDirectory ? resolve(projectDir, file) : "";
+  const inside = relative(projectDir, opened);
+  if (hasDirectory && inside !== "" && !inside.startsWith("..") && !isAbsolute(inside)) {
+    item.openPath = opened;
+  }
+  return item;
 }
 
 /**
@@ -66,10 +198,13 @@ function clock(date: Date): string {
  * of the computer, keep promises about time, run long jobs in the background, and keep a log.
  */
 export function createShipTools(host: ToolHost, services: ShipServices): ChatSessionModelFunctions {
+  // Her parts as the tools are made: the tool's list follows his live config, and is read again
+  // at each call.
+  const repairParts = services.repairControl?.()?.parts() ?? [];
   return {
     [TOOLS.shipStatus]: defineChatSessionFunction({
       description:
-        "Read the state of this computer right now: processor, memory, disks, graphics card, temperatures, battery, busiest programs, and which game is running and how long Captain has played today. Use it whenever the user asks how the PC is doing, why it is slow, or how long they have been playing.",
+        "Read live PC metrics: CPU, RAM, disks, GPU, temps, battery, busiest apps, and active game playtime. Does not report OS/distro (already in '# This computer' and your notes).",
       params: { type: "object", properties: {} },
       handler: guarded<Record<string, never>>(
         host,
@@ -125,17 +260,7 @@ export function createShipTools(host: ToolHost, services: ShipServices): ChatSes
           }
           const { due } = settled;
           const reminder = await services.reminders.add(input.text, due, input.daily === true);
-          // "5:30" was read as the morning. If the evening was meant, the user should
-          // hear which it is while it can still be put right.
-          const tellWhich = replaceInternalCaptain(
-            "tell Captain which, in case the other was meant",
-            host.userAddress?.(),
-          );
-          const which =
-            !(typeof input.in_minutes === "number" && input.in_minutes > 0) &&
-            isAmbiguousClock(input.at)
-              ? ` ("${(input.at ?? "").trim()}" was read on the 24-hour clock, so that is ${due.getHours() < 12 ? "in the morning" : "after noon"}; ${tellWhich})`
-              : "";
+          const which = ambiguousClockNote(input, due, host.userAddress?.());
           return `Reminder [${reminder.id}] set for ${clock(due)}${reminder.daily ? ", repeating daily" : ""}${which}: ${reminder.text}`;
         },
       ),
@@ -143,12 +268,34 @@ export function createShipTools(host: ToolHost, services: ShipServices): ChatSes
 
     [TOOLS.reminders]: defineChatSessionFunction({
       description:
-        "List the reminders, timers and standing orders (keep_watch) that are set, or cancel one by giving its id.",
+        "List the reminders, timers, standing orders (keep_watch) and build watches (watch_build) that are set, cancel one by giving its id, or move a reminder to a new time by giving its id as move with at or in_minutes (and text to change its words). Moving keeps the reminder; it cannot change whether it repeats (cancel it and set a new one for that).",
       params: {
         type: "object",
-        properties: { cancel: { type: "string", description: "Id of a reminder to cancel." } },
+        properties: {
+          cancel: {
+            type: "string",
+            description: "Id of a reminder, standing order or build watch to cancel.",
+          },
+          move: { type: "string", description: "Id of a reminder to move to a new time." },
+          at: {
+            type: "string",
+            description:
+              'With move: the new clock time or date, like "18:00" or "tomorrow 8:00". Empty when in_minutes is used.',
+          },
+          in_minutes: {
+            type: "number",
+            description: "With move: minutes from now. 0 when at is used.",
+          },
+          text: { type: "string", description: "With move: new words, if they change." },
+        },
       },
-      handler: guarded<{ cancel?: string }>(
+      handler: guarded<{
+        cancel?: string;
+        move?: string;
+        at?: string;
+        in_minutes?: number;
+        text?: string;
+      }>(
         host,
         TOOLS.reminders,
         () => "Looking at the reminders",
@@ -156,9 +303,53 @@ export function createShipTools(host: ToolHost, services: ShipServices): ChatSes
           const cancel = (input.cancel ?? "").trim();
           if (cancel) {
             if (await services.orders?.cancel(cancel)) return `Cancelled standing order ${cancel}.`;
+            // A name that fits no build watch, or several, is no build watch's id.
+            const stopped = await services.buildWatch?.cancel(cancel);
+            if (stopped?.ok) {
+              return `Stopped watching the ${stopped.commitment.subject.projectName} build.`;
+            }
             return (await services.reminders.cancel(cancel))
               ? `Cancelled reminder ${cancel}.`
               : `No reminder has the id ${cancel}.`;
+          }
+          const move = (input.move ?? "").trim();
+          if (move) {
+            if (
+              (services.orders?.list() ?? []).some((order) => order.id === move) ||
+              (services.buildWatch?.list() ?? []).some((watch) => watch.id === move)
+            ) {
+              return "That one can't be moved; cancel it and set a new one.";
+            }
+            const old = services.reminders.list().find((r) => r.id === move);
+            if (!old) return `No reminder has the id ${move}.`;
+            const now = services.reminders.now();
+            const settled = settleWhen(
+              { at: input.at, in_minutes: input.in_minutes, daily: old.daily },
+              now,
+              "move",
+            );
+            if ("problem" in settled) {
+              return replaceInternalCaptain(settled.problem, host.userAddress?.());
+            }
+            const result = await services.reminders.reschedule(move, {
+              due: settled.due,
+              text: input.text,
+            });
+            if (!result.ok) {
+              return result.reason === "not-saved"
+                ? `Nothing was moved: the change could not be saved, so reminder [${move}] keeps its old time.`
+                : `No reminder has the id ${move}.`;
+            }
+            const stored = new Date(result.reminder.dueAt);
+            const which = ambiguousClockNote(input, stored, host.userAddress?.());
+            return `Moved reminder [${move}] to ${clock(stored, now)}${result.reminder.daily ? ", repeating daily" : ""}${which}: ${result.reminder.text}`;
+          }
+          if (
+            (typeof input.in_minutes === "number" && input.in_minutes > 0) ||
+            (input.at ?? "").trim() !== "" ||
+            (input.text ?? "").trim() !== ""
+          ) {
+            return "Nothing was set: reminders only lists, cancels, or moves existing reminders. To create a new timer or reminder, call set_reminder.";
           }
           const lines = [
             ...services.reminders
@@ -170,6 +361,10 @@ export function createShipTools(host: ToolHost, services: ShipServices): ChatSes
             ...(services.orders?.list() ?? []).map(
               (order) => `Standing order ${describeOrder(order)}`,
             ),
+            ...(services.buildWatch?.list() ?? [])
+              .filter((watch) => watch.status !== "ended")
+              .map((watch) => `Build watch [${watch.id}] ${watch.promise}`),
+            ...voiceTimerLines(services.timers),
           ];
           return lines.length === 0 ? "No reminders or standing orders are set." : lines.join("\n");
         },
@@ -180,7 +375,7 @@ export function createShipTools(host: ToolHost, services: ShipServices): ChatSes
       ? {
           [TOOLS.keepWatch]: defineChatSessionFunction({
             description:
-              'Keep watch and be told when something happens ("tell me when the render is done", "tell me if the NAS goes down"). One check that only looks is run again every few minutes without you; you get an [event] when its condition comes true. Captain is asked first. For a plain time use set_reminder.',
+              'Keep watch and be told when something happens ("tell me when the render is done", "tell me if the NAS goes down"). Always pass either command (local check) or address (http/https web URL). Captain is asked first. For a plain time use set_reminder.',
             params: {
               type: "object",
               properties: {
@@ -189,12 +384,12 @@ export function createShipTools(host: ToolHost, services: ShipServices): ChatSes
                 command: {
                   type: "string",
                   description:
-                    'A plain read-only command ("ls /home/sam/renders", "systemctl is-active nginx"; on a machine a status command like "qm status 101"). No wildcards, $ or ;. Empty if address is used.',
+                    'Plain read-only command, e.g. to watch for a file appearing: command "ls /home/sam/renders", tell_me_when "contains", value "final.mp4" (or "systemctl is-active nginx"; on a machine "qm status 101"). No wildcards, $, ;, or 2>&1. Empty if address is used.',
                 },
                 address: {
                   type: "string",
                   description:
-                    "Or a web address: only whether it answers is checked. Empty if command is used.",
+                    "Web URL only (http:// or https://, never a local file path): checks if it answers. Empty if command is used.",
                 },
                 tell_me_when: {
                   enum: [...TELL_WHEN],
@@ -209,10 +404,10 @@ export function createShipTools(host: ToolHost, services: ShipServices): ChatSes
                 repeat: {
                   type: "boolean",
                   description:
-                    "False: tell once (the usual). True only if Captain asked to be told every time.",
+                    "Always pass explicitly. false: tell once (the usual for 'tell me when...'). true only if Captain asked to be told every time.",
                 },
               },
-              required: ["title", "tell_me_when"],
+              required: ["title", "tell_me_when", "repeat"],
             },
             handler: guarded<Record<string, unknown>>(
               host,
@@ -247,6 +442,73 @@ export function createShipTools(host: ToolHost, services: ShipServices): ChatSes
                   return `No standing order was needed: it is already so (${describeCondition(order)}). ${now}\n${replaceInternalCaptain("Tell Captain that; nothing is being watched.", host.userAddress?.())}`;
                 }
                 return `Standing order [${order.id}] is in force: ${everyMinutes(order.everyMinutes)} you ${describeCheck(order.check)}, and you will be told when ${describeCondition(order)}. It ends by itself on ${order.expiresAt.slice(0, 10)}. ${now}\n${replaceInternalCaptain("Tell Captain it is set and what the check says now. Do not check it yourself again.", host.userAddress?.())}`;
+              },
+            ),
+          }),
+        }
+      : {}),
+
+    ...(services.buildWatch
+      ? {
+          [TOOLS.watchBuild]: defineChatSessionFunction({
+            description:
+              'Keep an eye on an Unreal project\'s builds ("watch the Orbit build", "keep an eye on the Unreal build"): from Rider or Visual Studio, and from the editor while it is open. Captain is told when a build fails and when it is fixed. If Captain said when to stop ("until 6", "for the next hour", "before my 3 o\'clock"), pass it in until; otherwise it ends by itself after 12 hours. reminders lists and cancels it. For a command or a web address use keep_watch. Say exactly what it answers.',
+            params: {
+              type: "object",
+              properties: {
+                project: {
+                  type: "string",
+                  description:
+                    'The project\'s name as Captain said it ("Orbit"). Empty for "the build" or "the Unreal build".',
+                },
+                until: {
+                  type: "string",
+                  description:
+                    'When to stop, in Captain\'s words ("until 6", "for an hour"). Else empty.',
+                },
+              },
+            },
+            handler: guarded<{ project?: string; until?: string }>(
+              host,
+              TOOLS.watchBuild,
+              (input) => `Setting up a build watch${input.project ? `: ${input.project}` : ""}`,
+              async (input) => {
+                const buildWatch = services.buildWatch;
+                if (!buildWatch) return "Nothing is watched: build watches are not available.";
+                // An end that cannot be read is refused before any folder is approved.
+                const wanted = typeof input.until === "string" ? input.until.trim() : "";
+                if (wanted !== "") {
+                  const parsed = parseWatchUntil(wanted, new Date());
+                  if (!parsed.ok) return parsed.message;
+                }
+                // The project the user was shown and said yes to, not one found a second time.
+                const settled = watchFor(input);
+                const target = settled ?? (await buildWatch.preview(input));
+                if (target.kind === "ambiguous") return target.question;
+                if (target.kind === "none") {
+                  return target.name
+                    ? `I couldn't find an Unreal project called ${target.name}.`
+                    : "I couldn't find an Unreal project.";
+                }
+                if (target.needsApproval || target.needsUbtApproval) {
+                  // Nobody at the PC said yes to this folder: nothing is read or remembered.
+                  if (!settled) {
+                    return `I need your OK at the PC before I watch the ${target.projectName} build.`;
+                  }
+                  await buildWatch.approve(target.projectDir);
+                }
+                const outcome = await buildWatch.watch(
+                  watchSubject(target),
+                  wanted === "" ? undefined : wanted,
+                );
+                if (!outcome.ok) return outcome.message;
+                const { lastBuild } = outcome;
+                // A compiler's words quote the project's source: text from outside.
+                if (lastBuild?.outcome === "failed") host.noteOutsideText();
+                const last = lastBuild ? lastBuildSentence(lastBuild) : "";
+                const item = lastBuild ? lastBuildDetail(lastBuild, target.projectDir) : null;
+                if (item) host.noteDetail?.([item]);
+                return `${outcome.promise}${last}`;
               },
             ),
           }),
@@ -326,7 +588,10 @@ export function createShipTools(host: ToolHost, services: ShipServices): ChatSes
               () => "Running a self-check",
               async () =>
                 describeSelfCheck(
-                  await (services.selfCheck?.() ?? Promise.reject(new Error("unavailable"))),
+                  withRepairs(
+                    await (services.selfCheck?.() ?? Promise.reject(new Error("unavailable"))),
+                    services.repairs?.(),
+                  ),
                 ),
             ),
           }),
@@ -351,6 +616,61 @@ export function createShipTools(host: ToolHost, services: ShipServices): ChatSes
                     .replace(" (only used to invent new voices)", ""),
                 );
                 return `Removed ${names.join(", ")}: ${gigabytes(freed)} freed.`;
+              },
+            ),
+          }),
+        }
+      : {}),
+
+    ...(repairParts.length > 0
+      ? {
+          [TOOLS.repairPart]: defineChatSessionFunction({
+            description:
+              'For "try fixing X again", "have another go at repairing X" or "stop repairing X", when X is one of your own parts: your brain, your voice, your hearing, or one of your tool connections (part lists them by name). retry checks that part again and repairs it if it is still broken; stop ends the repair of it running now. Only when Captain asks in their own words and names the part. Nothing else can be repaired with it, and it never changes your settings. It only starts or stops a repair: the part is not fixed until a report says so. self_check tells you how your repairs went.',
+            params: {
+              type: "object",
+              properties: {
+                action: {
+                  type: "string",
+                  enum: ["retry", "stop"],
+                  description:
+                    "retry: check it again and repair it if broken. stop: end the repair running now.",
+                },
+                part: {
+                  type: "string",
+                  enum: repairParts.map((part) => part.label),
+                  description:
+                    "Which of your parts, by its name here. A tool connection is named as Captain set it up.",
+                },
+              },
+              required: ["action", "part"],
+            },
+            handler: guarded<{ action: string; part: string }>(
+              host,
+              TOOLS.repairPart,
+              (input) =>
+                input.action === "stop"
+                  ? `Stopping the repair of ${input.part}`
+                  : `Checking ${input.part} again`,
+              async (input) => {
+                const control = services.repairControl?.() ?? null;
+                if (control === null) return chatRepairReply({ kind: "host-down" }, input.part);
+                const part = findPart(control.parts(), input.part ?? null);
+                if (part === undefined) return chatRepairReply({ kind: "unknown" }, input.part);
+                // His own words for this request must name it and ask for this action: an event, a
+                // job's carry-on text, a web page, an MCP result or her own words read back never
+                // start or stop a repair.
+                const ownWords = host.policy().ownTurnWords ?? "";
+                if (!namedIn(ownWords, part.names) || !asksFor(input.action, ownWords)) {
+                  return CHAT_REPAIR_NOT_HIS_WORDS;
+                }
+                const outcome: RepairChatOutcome =
+                  input.action === "retry"
+                    ? await control.retry(part.key)
+                    : input.action === "stop"
+                      ? control.stop(part.key)
+                      : { kind: "unknown" };
+                return chatRepairReply(outcome, part.label);
               },
             ),
           }),

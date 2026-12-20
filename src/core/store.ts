@@ -499,6 +499,38 @@ const LAYOUT: readonly string[] = [
   ALTER TABLE cost_audit DROP COLUMN snapshot_id;
   ALTER TABLE cost_audit DROP COLUMN grant_id;
   `,
+  // 7: Phase v7.1 encrypted SQLite HippoRAG-2 associative memory tables (`memory_os_notes`,
+  // `entity_edges`, `synonymy_edges` with precomputed cos >= 0.84 bridges). Every text/payload/meta
+  // column is sealed via `EncryptedStore` and every vector BLOB via `sealVectorBytes`; lookup
+  // columns store HMAC-SHA256 keyed digests (`lookupKey`) so `her.db` keeps 0 plaintext bytes on disk.
+  `
+  CREATE TABLE IF NOT EXISTS memory_os_notes (
+    id TEXT PRIMARY KEY,
+    payload TEXT NOT NULL,
+    vector BLOB,
+    meta TEXT NOT NULL DEFAULT ''
+  );
+  CREATE TABLE IF NOT EXISTS entity_edges (
+    id TEXT PRIMARY KEY,
+    source_hash TEXT NOT NULL,
+    target_hash TEXT NOT NULL,
+    fact_id TEXT,
+    payload TEXT NOT NULL,
+    meta TEXT NOT NULL DEFAULT ''
+  );
+  CREATE INDEX IF NOT EXISTS idx_entity_edges_src ON entity_edges (source_hash);
+  CREATE INDEX IF NOT EXISTS idx_entity_edges_dst ON entity_edges (target_hash);
+  CREATE INDEX IF NOT EXISTS idx_entity_edges_fact ON entity_edges (fact_id);
+  CREATE TABLE IF NOT EXISTS synonymy_edges (
+    id TEXT PRIMARY KEY,
+    node_a_hash TEXT NOT NULL,
+    node_b_hash TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    meta TEXT NOT NULL DEFAULT ''
+  );
+  CREATE INDEX IF NOT EXISTS idx_synonymy_edges_a ON synonymy_edges (node_a_hash);
+  CREATE INDEX IF NOT EXISTS idx_synonymy_edges_b ON synonymy_edges (node_b_hash);
+  `,
 ];
 
 /** The newest layout this version knows. A database from a later version is not opened. */

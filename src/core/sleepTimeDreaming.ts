@@ -4,11 +4,17 @@ import { buildTripleFingerprint } from "./dreamingJournal.ts";
 import type { ExclusionPolicy } from "./exclusionPolicy.ts";
 import {
   detectMemoryPoisoning,
+  inferProvenanceClass,
+  isActiveMemory,
+  isHeldForReview,
   normalizeField,
   UNTRUSTED_DREAMING_SOURCE_KINDS,
+  type Memory,
   type ProvenanceClass,
+  type ReviewCode,
   type TurnSourceKind,
 } from "./memory.ts";
+import { deriveProvenanceEnvelope, formatProvenanceBadge } from "./memoryProvenance.ts";
 import { withoutSecrets } from "./secrets.ts";
 
 /**
@@ -59,6 +65,99 @@ export interface SleepTimeDistillationBatch {
   triples: MultilingualSleepTriple[];
   lessons: ProceduralSleepLesson[];
   skippedTaintedTurns: number;
+  halted?: boolean;
+}
+
+export type StaleConflictDecision = "accept" | "keep_owner" | "dismiss";
+
+/**
+ * Live pairwise STALE Owner Conflict Review item rendered in Settings & resolved by the owner.
+ * Constructed on demand from active `MemoryStore` notes so forgotten/excluded words never linger.
+ */
+export interface StaleConflictDiffItem {
+  readonly ownerNoteId: string;
+  readonly challengerNoteId: string;
+  readonly ownerText: string;
+  readonly challengerText: string;
+  readonly ownerBadge: string;
+  readonly challengerBadge: string;
+  readonly ownerProvenanceClass: ProvenanceClass;
+  readonly challengerProvenanceClass: ProvenanceClass;
+  readonly contradictionScore: number;
+  readonly reasonCode: ReviewCode;
+  readonly question: string;
+  readonly detectedAt: string;
+  readonly status: "open" | "accepted_update" | "kept_owner" | "dismissed";
+}
+
+export interface Tier1CoreBriefResult {
+  readonly brief: string;
+  readonly includedIds: string[];
+  readonly generatedAt: string;
+}
+
+/**
+ * Pre-computes a compact, secret-scrubbed, zero-taint Tier-1 Core working brief during idle
+ * dreaming so interactive turns can read core owner profile/preferences at `0 ms` cost.
+ */
+export function buildTier1PrecomputedCoreBrief(
+  memories: readonly Memory[],
+  options: {
+    exclusionPolicy?: ExclusionPolicy | null;
+    nowIso?: string;
+    maxItems?: number;
+    maxChars?: number;
+  } = {},
+): Tier1CoreBriefResult {
+  const generatedAt = options.nowIso ?? new Date().toISOString();
+  const maxItems = Math.max(1, options.maxItems ?? 18);
+  const maxChars = Math.max(256, options.maxChars ?? 2800);
+
+  const eligible = memories.filter((m) => {
+    if (!isActiveMemory(m) || isHeldForReview(m)) return false;
+    if (m.quarantined === true) return false;
+    if (options.exclusionPolicy?.isMemoryExcluded(m) === true) return false;
+    const prov = inferProvenanceClass(m);
+    if (prov !== "owner_direct" && prov !== "agent_inferred") return false;
+    if (!isTurnZeroTaintForSleepTime(m)) return false;
+    if (detectMemoryPoisoning(m.text, m.points).poisoned) return false;
+    return true;
+  });
+
+  const sorted = [...eligible].sort((a, b) => {
+    const provA = inferProvenanceClass(a) === "owner_direct" ? 1 : 0;
+    const provB = inferProvenanceClass(b) === "owner_direct" ? 1 : 0;
+    if (provB !== provA) return provB - provA;
+    const pinDiff = Number(Boolean(b.pinned)) - Number(Boolean(a.pinned));
+    if (pinDiff !== 0) return pinDiff;
+    const kindWeight = (k: Memory["kind"]): number =>
+      k === "profile" ? 3 : k === "preference" ? 2 : k === "fact" ? 1 : 0;
+    const kwDiff = kindWeight(b.kind) - kindWeight(a.kind);
+    if (kwDiff !== 0) return kwDiff;
+    if (b.hits !== a.hits) return b.hits - a.hits;
+    return (b.updatedAt || b.createdAt).localeCompare(a.updatedAt || a.createdAt);
+  });
+
+  const lines: string[] = [];
+  const includedIds: string[] = [];
+  let charCount = 0;
+  for (const item of sorted) {
+    if (includedIds.length >= maxItems) break;
+    const cleanText = withoutSecrets(item.text).replace(/\s+/g, " ").trim();
+    if (!cleanText || cleanText !== item.text.replace(/\s+/g, " ").trim()) continue;
+    const badge = formatProvenanceBadge(deriveProvenanceEnvelope(item));
+    const line = `- (${item.kind}) ${cleanText} ${badge}`;
+    if (charCount + line.length + 1 > maxChars) break;
+    lines.push(line);
+    includedIds.push(item.id);
+    charCount += line.length + 1;
+  }
+
+  return {
+    brief: lines.join("\n"),
+    includedIds,
+    generatedAt,
+  };
 }
 
 export interface SleepTimeDistillerTurnInput {
@@ -590,6 +689,7 @@ export async function runLettaSleepTimeDistillation(options: {
   exclusionPolicy?: ExclusionPolicy | null;
   sleepTimeDistiller?: SleepTimeDistillerFn;
   localOnlyVerified: boolean;
+  shouldHalt?: () => boolean;
 }): Promise<SleepTimeDistillationBatch> {
   const triples: MultilingualSleepTriple[] = [];
   const lessons: ProceduralSleepLesson[] = [];
@@ -597,8 +697,22 @@ export async function runLettaSleepTimeDistillation(options: {
   const seenLessonFp = new Set<string>();
   let skippedTaintedTurns = 0;
   const cleanInputs: SleepTimeDistillerTurnInput[] = [];
+  let halted = false;
 
-  for (const turn of options.turns) {
+  for (let i = 0; i < options.turns.length; i += 1) {
+    if (options.shouldHalt?.()) {
+      halted = true;
+      break;
+    }
+    if (i > 0 && i % 16 === 0) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      if (options.shouldHalt?.()) {
+        halted = true;
+        break;
+      }
+    }
+    const turn = options.turns[i];
+    if (!turn) continue;
     if (!isTurnZeroTaintForSleepTime(turn)) {
       skippedTaintedTurns += 1;
       continue;
@@ -631,7 +745,7 @@ export async function runLettaSleepTimeDistillation(options: {
   }
 
   // Optional strictly local-only LLM sleep-time compute refinement (grounding-checked against verbatim turns!)
-  if (options.localOnlyVerified && options.sleepTimeDistiller && cleanInputs.length > 0) {
+  if (!halted && !options.shouldHalt?.() && options.localOnlyVerified && options.sleepTimeDistiller && cleanInputs.length > 0) {
     // Owner fact triples MUST be grounded in the owner's own utterances (never solely assistant replies!)
     const ownerSaidCorpus = cleanInputs.map((t) => t.said).join("\n");
     const corpusText = cleanInputs.map((t) => `${t.said}\n${t.reply}`).join("\n");
@@ -752,5 +866,5 @@ export async function runLettaSleepTimeDistillation(options: {
     }
   }
 
-  return { triples, lessons, skippedTaintedTurns };
+  return { triples, lessons, skippedTaintedTurns, halted };
 }

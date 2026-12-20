@@ -9,6 +9,34 @@ import { toolVerdict, type PolicyContext } from "./permissions.ts";
 import { withoutSecrets } from "./secrets.ts";
 import type { TurnTrace } from "./trace.ts";
 
+export {
+  computeSessionVcrDigest,
+  diffSessionVcr,
+  loadSessionVcrCassette,
+  MAX_VCR_UNCOMPRESSED_BYTES,
+  purgeSessionVcrCassettes,
+  replaySessionVcr,
+  scrubVcrText,
+  SESSION_VCR_EXTENSION,
+  SESSION_VCR_GZ_EXTENSION,
+  SessionVcrCassetteSchema,
+  SessionVcrRecorder,
+  verifySessionVcrDigest,
+  VirtualClock,
+  type PurgeSessionVcrResult,
+  type RecordToolEventInput,
+  type SessionVcrCassette,
+  type SessionVcrDiffReport,
+  type SessionVcrReplayDiff,
+  type SessionVcrReplayReport,
+  type VcrLlmResponse,
+  type VcrShadowIfcDecision,
+  type VcrToolEvent,
+  type VcrToolReceipt,
+  type VcrTurn,
+  type VcrTurnTaintFlags,
+} from "./sessionVcr.ts";
+
 /**
  * Deterministic Time-Travel Session Replay (ai_chan_plan.pdf p. 17).
  *
@@ -41,7 +69,7 @@ const TracedCheckSchema = z.object({
     "wrong-sum",
     "check-failed",
   ]),
-  did: z.enum(["again", "note", "skipped"]),
+  did: z.enum(["again", "note", "skipped", "wrap-up"]),
 });
 
 const TurnTraceSchema = z.object({

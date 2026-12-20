@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="xr_app_name">Astra Navi XR HUD</string>
+    <string name="xr_status_connected">Astra · Pinned TLS</string>
+    <string name="xr_status_offline">Astra · Offline</string>
+    <string name="xr_captions_empty">Listening for live captions…</string>
+    <string name="xr_approve_button">1-Tap Approve</string>
+    <string name="xr_deny_button">Deny</string>
+    <string name="xr_pconly_refused">PC-Only Action — Approve on Desktop</string>
+</resources>

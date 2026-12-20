@@ -16,6 +16,7 @@ const execFileAsync = promisify(execFile);
 const NATIVE_CHECK_TEST_MS = 30_000;
 const NATIVE_CHECK_KILL_MS = 25_000;
 
+const CORE_JAVA = join(process.cwd(), "station-client-core", "src", "main", "java", "app", "astranavi", "core");
 const PHONE_DIR = join(process.cwd(), "phone-app");
 const PHONE_JAVA = join(PHONE_DIR, "java", "app", "astranavi", "station");
 const WEAR_DIR = join(process.cwd(), "wear-app");
@@ -59,7 +60,9 @@ describe("Android Companion & Wear OS Watch Station security and architecture in
     expect(presence).toContain('PinnedTls.openPinned(address, fingerprint, "/api/phone/presence")');
 
     const pinnedTls = await readFile(join(PHONE_JAVA, "PinnedTls.java"), "utf8");
-    expect(pinnedTls).toContain("setInstanceFollowRedirects(false)");
+    const corePinnedTls = await readFile(join(CORE_JAVA, "PinnedTls.java"), "utf8");
+    expect(pinnedTls).toContain("app.astranavi.core.PinnedTls.openPinned(");
+    expect(corePinnedTls).toContain("setInstanceFollowRedirects(false)");
   });
 
   it("enforces strict WebView origin-pinned media permissions and never auto-submits exported intent prompts", async () => {
@@ -114,7 +117,9 @@ describe("Android Companion & Wear OS Watch Station security and architecture in
     expect(watchAction).toContain("replyLen=");
 
     const watchPinnedTls = await readFile(join(WEAR_JAVA, "WatchPinnedTls.java"), "utf8");
-    expect(watchPinnedTls).toContain("setInstanceFollowRedirects(false)");
+    const corePinnedTls = await readFile(join(CORE_JAVA, "PinnedTls.java"), "utf8");
+    expect(watchPinnedTls).toContain("PinnedTls.openPinned(");
+    expect(corePinnedTls).toContain("setInstanceFollowRedirects(false)");
   });
 
   it("enforces R-5 Continue with Astra handoff, biometric step-up, PC-only approvals, and fail-closed Private Mesh pinning", async () => {
@@ -122,7 +127,9 @@ describe("Android Companion & Wear OS Watch Station security and architecture in
     expect(manifest).toContain('android:host="pair-mesh"');
     expect(manifest).toContain('android:scheme="astranavi"');
 
-    const meshVal = await readFile(join(PHONE_JAVA, "PrivateMeshValidator.java"), "utf8");
+    const phoneMeshFacade = await readFile(join(PHONE_JAVA, "PrivateMeshValidator.java"), "utf8");
+    expect(phoneMeshFacade).toContain("app.astranavi.core.PrivateMeshValidator.");
+    const meshVal = await readFile(join(CORE_JAVA, "PrivateMeshValidator.java"), "utf8");
     expect(meshVal).toContain("FINGERPRINT_64");
     expect(meshVal).toContain("^[0-9A-F]{64}$");
     expect(meshVal).toContain("isTailscaleCgnatIpv4");
@@ -138,7 +145,9 @@ describe("Android Companion & Wear OS Watch Station security and architecture in
     expect(meshVal).toContain("uri.getPort() != -1");
     expect(meshVal).toContain("Tailscale mesh requires a 100.64.0.0/10");
 
-    const pinnedTls = await readFile(join(PHONE_JAVA, "PinnedTls.java"), "utf8");
+    const pinnedTlsFacade = await readFile(join(PHONE_JAVA, "PinnedTls.java"), "utf8");
+    expect(pinnedTlsFacade).toContain("app.astranavi.core.PinnedTls.");
+    const pinnedTls = await readFile(join(CORE_JAVA, "PinnedTls.java"), "utf8");
     expect(pinnedTls).toContain("PrivateMeshValidator.isAllowedPrivateAuthority");
     expect(pinnedTls).toContain("PrivateMeshValidator.normalizeFingerprint");
     expect(pinnedTls).toContain("probeReachability");
@@ -247,10 +256,12 @@ describe("Android Companion & Wear OS Watch Station security and architecture in
     expect(poller).not.toMatch(/private\s+volatile\s+Thread\s+worker\s*;/);
     expect(poller).not.toMatch(/private\s+volatile\s+HttpsURLConnection\s+activeConnection\s*;/);
 
+    const corePinned = await readFile(join(CORE_JAVA, "PinnedTls.java"), "utf8");
     const pinned = await readFile(join(PHONE_JAVA, "PinnedTls.java"), "utf8");
     const watchPinned = await readFile(join(WEAR_JAVA, "WatchPinnedTls.java"), "utf8");
-    expect(pinned).toContain('conn.setRequestProperty("Connection", "close")');
-    expect(watchPinned).toContain('conn.setRequestProperty("Connection", "close")');
+    expect(corePinned).toContain('conn.setRequestProperty("Connection", "close")');
+    expect(pinned).toContain("app.astranavi.core.PinnedTls.openPinned(");
+    expect(watchPinned).toContain("PinnedTls.openPinned(");
   });
 
   it("enforces Phase 3 Android 15 PTT banner, opt-in DND/mute-aware TTS, SmolLM2-135M fallback, and cached offline context", async () => {
@@ -336,13 +347,14 @@ describe("Android Companion & Wear OS Watch Station security and architecture in
   });
 
   it("seals Android phone and Wear OS bearer/session tokens in AndroidKeyStore AES-256-GCM with zero plaintext writes", async () => {
+    const coreVault = await readFile(join(CORE_JAVA, "TokenVault.java"), "utf8");
     const phoneVault = await readFile(join(PHONE_JAVA, "TokenVault.java"), "utf8");
     const wearVault = await readFile(join(WEAR_JAVA, "WatchTokenVault.java"), "utf8");
+    expect(phoneVault).toContain("app.astranavi.core.TokenVault.");
+    expect(wearVault).toContain("TokenVault.putToken(");
+    expect(wearVault).toContain("TokenVault.DEFAULT_WATCH_KEY_ALIAS");
 
-    for (const [label, src] of [
-      ["TokenVault.java", phoneVault],
-      ["WatchTokenVault.java", wearVault],
-    ] as const) {
+    for (const [label, src] of [["station-client-core/TokenVault.java", coreVault]] as const) {
       expect(src, label).toContain('"AndroidKeyStore"');
       expect(src, label).toContain('"AES/GCM/NoPadding"');
       expect(src, label).toContain("KeyGenParameterSpec.Builder");
@@ -418,19 +430,21 @@ describe("Android Companion & Wear OS Watch Station security and architecture in
 
   it("blocks 169.254.0.0/16 and fe80::/10 link-local addresses in WatchPinnedTls and PrivateMeshValidator", async () => {
     const watchTls = await readFile(join(WEAR_JAVA, "WatchPinnedTls.java"), "utf8");
+    expect(watchTls).toContain("PrivateMeshValidator.isAllowedPrivateAuthority");
+    expect(watchTls).toContain("PinnedTls.openPinned(");
     expect(watchTls).not.toMatch(/\|\|\s*\(n\[0\]\s*==\s*169\s*&&\s*n\[1\]\s*==\s*254\)/);
-    expect(watchTls).toContain("if (isLinkLocalIpv4(n)) return false;");
-    expect(watchTls).toContain("if ((groups[0] & 0xFFC0) == 0xFE80) return false;");
-    expect(watchTls).toContain("n[0] == 100 && n[1] >= 64 && n[1] <= 127");
-    expect(watchTls).toContain("(groups[0] & 0xFE00) == 0xFC00");
-    expect(watchTls).toContain("ts\\\\.net$");
-    expect(watchTls).toContain("^[0-9A-F]{64}$");
-    expect(watchTls).toContain("setInstanceFollowRedirects(false)");
-    expect(watchTls).toContain('conn.setRequestProperty("Connection", "close")');
 
-    const meshVal = await readFile(join(PHONE_JAVA, "PrivateMeshValidator.java"), "utf8");
+    const meshVal = await readFile(join(CORE_JAVA, "PrivateMeshValidator.java"), "utf8");
     expect(meshVal).toContain("if (isLinkLocalIpv4(host)) return false;");
     expect(meshVal).toContain("if ((groups[0] & 0xFFC0) == 0xFE80) return false;");
+    expect(meshVal).toContain("n[0] == 100 && n[1] >= 64 && n[1] <= 127");
+    expect(meshVal).toContain("(groups[0] & 0xFE00) == 0xFC00");
+    expect(meshVal).toContain("ts\\\\.net$");
+    expect(meshVal).toContain("^[0-9A-F]{64}$");
+
+    const coreTls = await readFile(join(CORE_JAVA, "PinnedTls.java"), "utf8");
+    expect(coreTls).toContain("setInstanceFollowRedirects(false)");
+    expect(coreTls).toContain('conn.setRequestProperty("Connection", "close")');
   });
 
   it("enforces Android 15/16 16 KB ELF page alignment and hard-gated mobile CI jobs", async () => {
@@ -470,7 +484,7 @@ describe("Android Companion & Wear OS Watch Station security and architecture in
     expect(manifest).not.toContain("FOREGROUND_SERVICE");
     expect(manifest).not.toContain("foregroundServiceType");
 
-    const pinnedTls = await readFile(join(PHONE_JAVA, "PinnedTls.java"), "utf8");
+    const pinnedTls = await readFile(join(CORE_JAVA, "PinnedTls.java"), "utf8");
     expect(pinnedTls).toContain("openPinnedSocket(");
     expect(pinnedTls).toContain("PrivateMeshValidator.isAllowedPrivateAuthority");
     expect(pinnedTls).toContain("MessageDigest.isEqual");
@@ -517,7 +531,7 @@ describe("Android Companion & Wear OS Watch Station security and architecture in
     expect(qrActivity).toContain("FLAG_SECURE");
     expect(qrActivity).toContain("PrivateMeshValidator.isActiveVpnTransport");
 
-    const meshVal = await readFile(join(PHONE_JAVA, "PrivateMeshValidator.java"), "utf8");
+    const meshVal = await readFile(join(CORE_JAVA, "PrivateMeshValidator.java"), "utf8");
     expect(meshVal).toContain("parsePairMeshDeepLink(");
     expect(meshVal).toContain("NetworkCapabilities.TRANSPORT_VPN");
     expect(meshVal).toContain("isActiveVpnTransport(");

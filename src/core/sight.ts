@@ -522,6 +522,10 @@ const DEFAULT_OWN_APPS: readonly string[] = [
 export interface CoWorkingWindowMeta {
   app: string;
   title: string;
+  appName?: string;
+  processName?: string;
+  windowTitle?: string;
+  sourceApp?: string;
   windowId?: string;
   pid?: number;
   windowBounds?: PixelRect;
@@ -586,6 +590,11 @@ export interface WindowScopedCapturePayload {
   height?: number;
   app?: string;
   title?: string;
+  appName?: string;
+  processName?: string;
+  windowTitle?: string;
+  windowId?: string;
+  sourceApp?: string;
   isPrivate?: boolean;
   abortedBeforeCapture?: boolean;
   abortedReason?: CoWorkingSuppressionReason;
@@ -803,6 +812,7 @@ export type CoWorkingSuppressionReason =
   | "protected_game_mode"
   | "excluded_overlay"
   | "outside_permitted_scope"
+  | "metadata_conflict"
   | "governor_denied"
   | "irrelevant_periodic_animation";
 
@@ -815,6 +825,8 @@ export type CoWorkingSampleFrameResult =
       captureMode?: "whole_screen" | "window_scoped";
       abortedBeforeCapture?: boolean;
       abortedReason?: CoWorkingSuppressionReason;
+      metadataConflict?: boolean;
+      metadataConflictReason?: string;
       requestedBounds?: PixelRect;
       requestedWindowId?: string;
     }
@@ -867,6 +879,7 @@ export interface CoWorkingTelemetrySnapshot {
   windowScopedRequests: number;
   screenshotsRequested: number;
   discardedOutOfScopeCaptures: number;
+  rejectedMetadataConflict: number;
   lateResultsDiscarded: number;
   excludedOverlayHits: number;
   periodicMotionSuppressed: number;
@@ -948,11 +961,32 @@ export interface CoWorkingSessionStartOptions {
 }
 
 function normalizeAppToken(name: string): string {
-  return name.trim().toLowerCase().replace(/\.exe$/i, "");
+  return name.trim().toLowerCase().replace(/\.(?:exe|app)$/i, "");
 }
 
 function collapseAppSeparators(token: string): string {
   return token.replace(/[\s_-]+/g, "");
+}
+
+const UNKNOWN_APP_IDENTITY_TOKENS = new Set([
+  "unknown",
+  "unknownapp",
+  "none",
+  "na",
+  "null",
+  "undefined",
+]);
+
+function isUnknownAppIdentity(value: string | undefined): boolean {
+  if (!value) return true;
+  const trimmed = value.trim();
+  if (!trimmed) return true;
+  const collapsed = collapseAppSeparators(normalizeAppToken(trimmed)).replace(/[^a-z0-9]/g, "");
+  return !collapsed || UNKNOWN_APP_IDENTITY_TOKENS.has(collapsed);
+}
+
+function isReverseDnsAppId(token: string): boolean {
+  return /^[a-z0-9-]+(?:\.[a-z0-9-]+){2,}$/i.test(token);
 }
 
 function appMatchesName(candidate: string, allowed: string): boolean {
@@ -963,13 +997,320 @@ function appMatchesName(candidate: string, allowed: string): boolean {
   const cCollapsed = collapseAppSeparators(c);
   const aCollapsed = collapseAppSeparators(a);
   if (cCollapsed && cCollapsed === aCollapsed) return true;
-  // Match reverse-DNS desktop IDs (e.g. "com.epicgames.unrealeditor" vs "unrealeditor" / "Unreal Editor").
-  const cTail = c.split(".").at(-1) ?? c;
-  const aTail = a.split(".").at(-1) ?? a;
-  if (cTail === aTail) return true;
-  const cTailCollapsed = collapseAppSeparators(cTail);
-  const aTailCollapsed = collapseAppSeparators(aTail);
-  return Boolean(cTailCollapsed && cTailCollapsed === aTailCollapsed);
+  // Match reverse-DNS desktop IDs (e.g. "com.epicgames.unrealeditor" vs "unrealeditor" / "Unreal Editor")
+  // strictly when one side is a reverse-DNS bundle ID and the other is a plain name (never match
+  // arbitrary dotted filenames by shared extension like "calc.bin" vs "unreal.bin").
+  if (isReverseDnsAppId(c) && !a.includes(".")) {
+    const cTail = c.split(".").at(-1) ?? "";
+    if (cTail && (cTail === a || collapseAppSeparators(cTail) === aCollapsed)) return true;
+  }
+  if (isReverseDnsAppId(a) && !c.includes(".")) {
+    const aTail = a.split(".").at(-1) ?? "";
+    if (aTail && (aTail === c || collapseAppSeparators(aTail) === cCollapsed)) return true;
+  }
+  return false;
+}
+
+function normalizeWindowTitle(title: string): string {
+  return title.trim().toLowerCase().replace(/\s+/g, " ");
+}
+
+function isTitleWordChar(ch: string | undefined): boolean {
+  return Boolean(ch && /[\p{L}\p{N}]/u.test(ch));
+}
+
+function isBoundedTitleSubstring(longer: string, shorter: string): boolean {
+  if (shorter.length < 3) return false;
+  let idx = longer.indexOf(shorter);
+  while (idx !== -1) {
+    const before = idx > 0 ? longer[idx - 1] : undefined;
+    const after = idx + shorter.length < longer.length ? longer[idx + shorter.length] : undefined;
+    if (!isTitleWordChar(before) && !isTitleWordChar(after)) {
+      return true;
+    }
+    idx = longer.indexOf(shorter, idx + 1);
+  }
+  return false;
+}
+
+function titlesCompatible(a: string, b: string): boolean {
+  const na = normalizeWindowTitle(a);
+  const nb = normalizeWindowTitle(b);
+  if (!na || !nb) return true;
+  if (na === nb) return true;
+  if (na.length >= nb.length) {
+    return isBoundedTitleSubstring(na, nb);
+  }
+  return isBoundedTitleSubstring(nb, na);
+}
+
+export interface CaptureProviderIdentityFields {
+  app?: string;
+  appName?: string;
+  processName?: string;
+  sourceApp?: string;
+  title?: string;
+  windowTitle?: string;
+  windowId?: string;
+  isPrivate?: boolean;
+}
+
+export interface CaptureProviderMetadataValidationResult {
+  valid: boolean;
+  conflict: boolean;
+  reason?: string;
+  canonicalApp?: string;
+  canonicalTitle?: string;
+  canonicalWindowId?: string;
+}
+
+function collectProviderAppFields(
+  provider: CaptureProviderIdentityFields,
+): Array<{ field: "app" | "appName" | "processName" | "sourceApp"; value: string }> {
+  const out: Array<{ field: "app" | "appName" | "processName" | "sourceApp"; value: string }> = [];
+  const entries: Array<["app" | "appName" | "processName" | "sourceApp", string | undefined]> = [
+    ["app", provider.app],
+    ["appName", provider.appName],
+    ["processName", provider.processName],
+    ["sourceApp", provider.sourceApp],
+  ];
+  for (const [field, raw] of entries) {
+    if (typeof raw === "string" && raw.trim().length > 0) {
+      out.push({ field, value: raw.trim() });
+    }
+  }
+  return out;
+}
+
+function collectProviderTitleFields(
+  provider: CaptureProviderIdentityFields,
+): Array<{ field: "title" | "windowTitle"; value: string }> {
+  const out: Array<{ field: "title" | "windowTitle"; value: string }> = [];
+  if (typeof provider.title === "string" && provider.title.trim().length > 0) {
+    out.push({ field: "title", value: provider.title.trim() });
+  }
+  if (typeof provider.windowTitle === "string" && provider.windowTitle.trim().length > 0) {
+    out.push({ field: "windowTitle", value: provider.windowTitle.trim() });
+  }
+  return out;
+}
+
+/**
+ * Validates all application-identity metadata returned by a custom capture provider or frame source
+ * (`app`, `appName`, `processName`, `sourceApp`, `title`, `windowTitle`, `windowId`) for:
+ * 1. Internal consistency across every supplied identity field,
+ * 2. Presence of verified non-unknown identity whenever app-restricted observation is enabled,
+ * 3. Agreement with the permitted application/title scope, and
+ * 4. Agreement with pre-capture and post-capture authoritative foreground window snapshots.
+ *
+ * Fails closed on ANY conflict, contradiction, spoofing, or missing restricted identity.
+ */
+export function validateCaptureProviderMetadata(options: {
+  provider: CaptureProviderIdentityFields;
+  scope?: CoWorkingPermittedScope;
+  preCaptureMeta?: CoWorkingWindowMeta | null;
+  postCaptureMeta?: CoWorkingWindowMeta | null;
+  requireProviderIdentity?: boolean;
+  requirePostCaptureLiveMeta?: boolean;
+}): CaptureProviderMetadataValidationResult {
+  const {
+    provider,
+    scope,
+    preCaptureMeta = null,
+    postCaptureMeta = null,
+    requireProviderIdentity = false,
+    requirePostCaptureLiveMeta = false,
+  } = options;
+
+  const appFields = collectProviderAppFields(provider);
+  const titleFields = collectProviderTitleFields(provider);
+  const providerWindowId =
+    typeof provider.windowId === "string" && provider.windowId.trim().length > 0
+      ? provider.windowId.trim()
+      : undefined;
+
+  // 1. Reject explicit unknown/sentinel app identity fields (e.g. appName: "unknown" or processName: "n/a").
+  for (const entry of appFields) {
+    if (isUnknownAppIdentity(entry.value)) {
+      return {
+        valid: false,
+        conflict: true,
+        reason: `Capture provider returned unknown application identity in "${entry.field}" ("${entry.value}").`,
+      };
+    }
+  }
+
+  // 2. Internal consistency across all app-identity fields returned by the provider.
+  for (let i = 0; i < appFields.length; i += 1) {
+    const a = appFields[i];
+    if (!a) continue;
+    for (let j = i + 1; j < appFields.length; j += 1) {
+      const b = appFields[j];
+      if (!b) continue;
+      if (!appMatchesName(a.value, b.value)) {
+        return {
+          valid: false,
+          conflict: true,
+          reason: `Capture provider returned conflicting app metadata: ${a.field}="${a.value}" contradicts ${b.field}="${b.value}".`,
+        };
+      }
+    }
+  }
+
+  // 3. Internal consistency across title & windowTitle returned by the provider.
+  const t0 = titleFields[0];
+  const t1 = titleFields[1];
+  if (t0 && t1) {
+    if (!titlesCompatible(t0.value, t1.value)) {
+      return {
+        valid: false,
+        conflict: true,
+        reason: `Capture provider returned conflicting window titles: ${t0.field}="${t0.value}" contradicts ${t1.field}="${t1.value}".`,
+      };
+    }
+  }
+
+  const allowedApps = scope?.apps && scope.apps.length > 0 ? scope.apps : null;
+  const titleIncludes =
+    scope?.titleIncludes && scope.titleIncludes.length > 0 ? scope.titleIncludes : null;
+  const appRestricted = Boolean(requireProviderIdentity || allowedApps);
+
+  // 4. Missing provider app identity while restricted to an application -> fail closed!
+  if (appRestricted && appFields.length === 0) {
+    return {
+      valid: false,
+      conflict: true,
+      reason: "Capture provider omitted application identity while application-restricted observation is active.",
+    };
+  }
+  if (titleIncludes && titleFields.length === 0) {
+    return {
+      valid: false,
+      conflict: true,
+      reason: "Capture provider omitted window title while title-restricted observation is active.",
+    };
+  }
+
+  // 5. Post-capture foreground window must remain known when adapter-backed app-restricted capture runs.
+  if (requirePostCaptureLiveMeta && (!postCaptureMeta || isUnknownAppIdentity(postCaptureMeta.app))) {
+    return {
+      valid: false,
+      conflict: true,
+      reason: "Post-capture foreground application became unknown during restricted capture.",
+    };
+  }
+
+  // 6. Pre-capture vs post-capture foreground window continuity check.
+  if (preCaptureMeta && postCaptureMeta) {
+    if (
+      !isUnknownAppIdentity(preCaptureMeta.app) &&
+      !isUnknownAppIdentity(postCaptureMeta.app) &&
+      !appMatchesName(preCaptureMeta.app, postCaptureMeta.app)
+    ) {
+      return {
+        valid: false,
+        conflict: true,
+        reason: `Foreground application changed during capture: pre-capture="${preCaptureMeta.app}" vs post-capture="${postCaptureMeta.app}".`,
+      };
+    }
+    const preWinId = preCaptureMeta.windowId?.trim();
+    const postWinId = postCaptureMeta.windowId?.trim();
+    if (preWinId && postWinId && preWinId !== postWinId) {
+      return {
+        valid: false,
+        conflict: true,
+        reason: `Foreground windowId changed during capture: pre-capture="${preWinId}" vs post-capture="${postWinId}".`,
+      };
+    }
+  }
+
+  // 7. Validate every provider identity field against BOTH pre-capture and post-capture foreground snapshots.
+  const snapshots: Array<{ phase: "pre-capture" | "post-capture"; meta: CoWorkingWindowMeta }> = [];
+  if (preCaptureMeta) snapshots.push({ phase: "pre-capture", meta: preCaptureMeta });
+  if (postCaptureMeta) snapshots.push({ phase: "post-capture", meta: postCaptureMeta });
+
+  for (const { phase, meta: fg } of snapshots) {
+    if (!isUnknownAppIdentity(fg.app)) {
+      for (const entry of appFields) {
+        if (!appMatchesName(entry.value, fg.app)) {
+          return {
+            valid: false,
+            conflict: true,
+            reason: `Capture provider ${entry.field}="${entry.value}" conflicts with ${phase} foreground app "${fg.app}".`,
+          };
+        }
+      }
+    }
+    const fgWindowId = fg.windowId?.trim();
+    if (providerWindowId && fgWindowId && providerWindowId !== fgWindowId) {
+      return {
+        valid: false,
+        conflict: true,
+        reason: `Capture provider windowId="${providerWindowId}" conflicts with ${phase} foreground windowId "${fgWindowId}".`,
+      };
+    }
+    if (fg.title && fg.title.trim().length > 0) {
+      for (const tEntry of titleFields) {
+        if (!titlesCompatible(tEntry.value, fg.title)) {
+          return {
+            valid: false,
+            conflict: true,
+            reason: `Capture provider ${tEntry.field}="${tEntry.value}" conflicts with ${phase} foreground title "${fg.title}".`,
+          };
+        }
+      }
+    }
+  }
+
+  // 8. Validate every provider identity field against the permitted application/title scope.
+  if (allowedApps) {
+    for (const entry of appFields) {
+      if (!allowedApps.some((allowed) => appMatchesName(entry.value, allowed))) {
+        const hasConflictContext =
+          snapshots.length > 0 || appFields.length > 1 || entry.field !== "app";
+        return {
+          valid: false,
+          conflict: hasConflictContext,
+          reason: `Capture provider ${entry.field}="${entry.value}" is outside permitted app scope.`,
+        };
+      }
+    }
+  }
+  if (titleIncludes) {
+    for (const tEntry of titleFields) {
+      const lower = tEntry.value.toLowerCase();
+      if (!titleIncludes.some((sub) => sub.trim() && lower.includes(sub.trim().toLowerCase()))) {
+        const hasConflictContext =
+          snapshots.length > 0 || titleFields.length > 1 || tEntry.field !== "title";
+        return {
+          valid: false,
+          conflict: hasConflictContext,
+          reason: `Capture provider ${tEntry.field}="${tEntry.value}" is outside permitted title scope.`,
+        };
+      }
+    }
+  }
+
+  const canonicalApp =
+    appFields[0]?.value ??
+    (postCaptureMeta && !isUnknownAppIdentity(postCaptureMeta.app) ? postCaptureMeta.app.trim() : undefined) ??
+    (preCaptureMeta && !isUnknownAppIdentity(preCaptureMeta.app) ? preCaptureMeta.app.trim() : undefined);
+  const canonicalTitle =
+    titleFields[0]?.value ??
+    (postCaptureMeta?.title?.trim() || undefined) ??
+    (preCaptureMeta?.title?.trim() || undefined);
+  const canonicalWindowId =
+    providerWindowId ??
+    (postCaptureMeta?.windowId?.trim() || undefined) ??
+    (preCaptureMeta?.windowId?.trim() || undefined);
+
+  return {
+    valid: true,
+    conflict: false,
+    ...(canonicalApp ? { canonicalApp } : {}),
+    ...(canonicalTitle ? { canonicalTitle } : {}),
+    ...(canonicalWindowId ? { canonicalWindowId } : {}),
+  };
 }
 
 export function computeLatencyPercentile(
@@ -1072,6 +1413,7 @@ export class CoWorkingSessionController {
   private wholeScreenRequests = 0;
   private windowScopedRequests = 0;
   private discardedOutOfScopeCaptures = 0;
+  private rejectedMetadataConflict = 0;
   private lateResultsDiscarded = 0;
   private excludedOverlayHits = 0;
   private periodicMotionSuppressed = 0;
@@ -1123,27 +1465,69 @@ export class CoWorkingSessionController {
     return this.isLockedCb?.() === true;
   }
 
-  private isProtectedGame(targetApp?: string): boolean {
+  private isProtectedGame(targetApp?: string, extraApps?: readonly string[]): boolean {
     if (this.isProtectedGameCb?.() === true) return true;
     const guard = this.resolveAntiCheatGuard();
     if (guard?.isVirtualHidLocked() === true) return true;
     if (targetApp && classifyProtectedGame(targetApp).protected) return true;
+    if (extraApps) {
+      for (const app of extraApps) {
+        if (app && classifyProtectedGame(app).protected) return true;
+      }
+    }
     return false;
   }
 
   private isWindowPrivate(meta: CoWorkingWindowMeta): boolean {
     if (meta.isPrivate === true) return true;
-    if (isPrivateAppName(meta.app)) return true;
-    if (isPrivateWindowTitle(meta.title) || isBankingWindowTitle(meta.title)) return true;
+    const appCandidates = collectProviderAppFields(meta).map((e) => e.value);
+    const titleCandidates = collectProviderTitleFields(meta).map((e) => e.value);
     const skipList = this.skipAppsCb?.() ?? [];
-    if (skipList.some((skip) => appMatchesName(meta.app, skip))) return true;
+    for (const app of appCandidates) {
+      if (isPrivateAppName(app)) return true;
+      if (skipList.some((skip) => appMatchesName(app, skip))) return true;
+    }
+    for (const title of titleCandidates) {
+      if (isPrivateWindowTitle(title) || isBankingWindowTitle(title)) return true;
+    }
     const policy = this.resolveExclusionPolicy();
-    return policy.isExcluded({
-      app: meta.app,
-      title: meta.title,
-      ...(meta.url ? { url: meta.url } : {}),
-      ...(meta.path ? { path: meta.path } : {}),
-    });
+    if (
+      policy.isExcluded({
+        app: meta.app,
+        title: meta.title,
+        ...(meta.url ? { url: meta.url } : {}),
+        ...(meta.path ? { path: meta.path } : {}),
+      })
+    ) {
+      return true;
+    }
+    for (const app of appCandidates) {
+      if (app === meta.app) continue;
+      if (
+        policy.isExcluded({
+          app,
+          title: meta.title,
+          ...(meta.url ? { url: meta.url } : {}),
+          ...(meta.path ? { path: meta.path } : {}),
+        })
+      ) {
+        return true;
+      }
+    }
+    for (const title of titleCandidates) {
+      if (title === meta.title) continue;
+      if (
+        policy.isExcluded({
+          app: meta.app,
+          title,
+          ...(meta.url ? { url: meta.url } : {}),
+          ...(meta.path ? { path: meta.path } : {}),
+        })
+      ) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private isOwnApp(app: string): boolean {
@@ -1205,6 +1589,7 @@ export class CoWorkingSessionController {
     this.wholeScreenRequests = 0;
     this.windowScopedRequests = 0;
     this.discardedOutOfScopeCaptures = 0;
+    this.rejectedMetadataConflict = 0;
     this.lateResultsDiscarded = 0;
     this.excludedOverlayHits = 0;
     this.periodicMotionSuppressed = 0;
@@ -1439,6 +1824,7 @@ export class CoWorkingSessionController {
       windowScopedRequests: this.windowScopedRequests,
       screenshotsRequested: this.wholeScreenRequests + this.windowScopedRequests,
       discardedOutOfScopeCaptures: this.discardedOutOfScopeCaptures,
+      rejectedMetadataConflict: this.rejectedMetadataConflict,
       lateResultsDiscarded: this.lateResultsDiscarded,
       excludedOverlayHits: this.excludedOverlayHits,
       periodicMotionSuppressed: this.periodicMotionSuppressed,
@@ -1609,12 +1995,39 @@ export class CoWorkingSessionController {
       let frame: VideoFrameInput | null = null;
       let ownedBuffer = false;
       if (sampled && "frame" in sampled) {
+        if (sampled.metadataConflict === true) {
+          sampled.frame?.luma.fill(0);
+          if (sampled.captureMode === "window_scoped") {
+            this.windowScopedRequests += 1;
+          } else if (sampled.captureMode === "whole_screen") {
+            this.wholeScreenRequests += 1;
+          }
+          if (sampled.metadataConflictReason || sampled.unavailableReason) {
+            this.captureUnavailableReason = withoutSecrets(
+              sampled.metadataConflictReason ?? sampled.unavailableReason ?? "",
+            ).slice(0, 240);
+          }
+          this.rejectedMetadataConflict += 1;
+          this.capturesSuppressedByScope += 1;
+          this.discardedOutOfScopeCaptures += 1;
+          return {
+            captured: false,
+            changed: false,
+            suppressed: true,
+            suppressionReason: "metadata_conflict",
+            discardedMidFlight: true,
+            emitted: false,
+          };
+        }
         if (sampled.abortedBeforeCapture === true) {
           const reason = sampled.abortedReason ?? preCaptureAbortReason ?? "outside_permitted_scope";
           if (sampled.unavailableReason) {
             this.captureUnavailableReason = withoutSecrets(sampled.unavailableReason).slice(0, 240);
           }
           if (reason === "outside_permitted_scope") {
+            this.capturesSuppressedByScope += 1;
+          } else if (reason === "metadata_conflict") {
+            this.rejectedMetadataConflict += 1;
             this.capturesSuppressedByScope += 1;
           } else if (reason === "protected_game_mode") {
             this.capturesSuppressedByGameMode += 1;
@@ -1672,7 +2085,7 @@ export class CoWorkingSessionController {
             emitted: false,
           };
         }
-        return await this.evaluateFrameInternal(frame, gen, abort.signal, true);
+        return await this.evaluateFrameInternal(frame, gen, abort.signal, true, preGate.liveMeta);
       } finally {
         if (ownedBuffer) {
           frame.luma.fill(0);
@@ -1784,7 +2197,7 @@ export class CoWorkingSessionController {
     requireAuthoritativeScopeMeta = false,
   ): Promise<
     | { allowed: true; liveMeta: CoWorkingWindowMeta | null }
-    | { allowed: false; reason: CoWorkingSuppressionReason }
+    | { allowed: false; reason: CoWorkingSuppressionReason; liveMeta?: CoWorkingWindowMeta | null }
   > {
     if (this.isHandsOff()) {
       this.clearRamBuffers();
@@ -1798,7 +2211,8 @@ export class CoWorkingSessionController {
       if (isPostAsync) this.lateResultsDiscarded += 1;
       return { allowed: false, reason: "vault_locked" };
     }
-    if (this.isProtectedGame(frameMeta?.app)) {
+    const frameAppNames = frameMeta ? collectProviderAppFields(frameMeta).map((e) => e.value) : undefined;
+    if (this.isProtectedGame(frameMeta?.app, frameAppNames)) {
       this.surfaceCaptureSuspendedForGame = true;
       this.clearRamBuffers();
       this.capturesSuppressedByGameMode += 1;
@@ -1825,13 +2239,13 @@ export class CoWorkingSessionController {
         this.clearRamBuffers();
         this.capturesSuppressedByGameMode += 1;
         if (isPostAsync) this.lateResultsDiscarded += 1;
-        return { allowed: false, reason: "protected_game_mode" };
+        return { allowed: false, reason: "protected_game_mode", liveMeta };
       }
       if (this.isWindowPrivate(liveMeta)) {
         this.clearRamBuffers();
         this.capturesSuppressedByPrivacy += 1;
         if (isPostAsync) this.lateResultsDiscarded += 1;
-        return { allowed: false, reason: "private_window" };
+        return { allowed: false, reason: "private_window", liveMeta };
       }
       if (this.isOwnApp(liveMeta.app) && ((!isPostAsync && !frameMeta) || requireAuthoritativeScopeMeta)) {
         this.excludedOverlayHits += 1;
@@ -1839,7 +2253,7 @@ export class CoWorkingSessionController {
           this.clearRamBuffers();
           this.lateResultsDiscarded += 1;
         }
-        return { allowed: false, reason: "excluded_overlay" };
+        return { allowed: false, reason: "excluded_overlay", liveMeta };
       }
       if (
         explicitScope &&
@@ -1850,7 +2264,7 @@ export class CoWorkingSessionController {
           this.lateResultsDiscarded += 1;
         }
         this.capturesSuppressedByScope += 1;
-        return { allowed: false, reason: "outside_permitted_scope" };
+        return { allowed: false, reason: "outside_permitted_scope", liveMeta };
       }
     } else if (explicitScope && (!frameMeta || requireAuthoritativeScopeMeta)) {
       // Fail closed when app/title capture scope is restricted and live foreground app identity
@@ -1860,7 +2274,7 @@ export class CoWorkingSessionController {
         this.lateResultsDiscarded += 1;
       }
       this.capturesSuppressedByScope += 1;
-      return { allowed: false, reason: "outside_permitted_scope" };
+      return { allowed: false, reason: "outside_permitted_scope", liveMeta: null };
     }
 
     return { allowed: true, liveMeta };
@@ -1871,6 +2285,7 @@ export class CoWorkingSessionController {
     gen: number,
     signal: AbortSignal,
     fromSampler = false,
+    preCaptureMeta: CoWorkingWindowMeta | null = null,
   ): Promise<CoWorkingSampleOutcome> {
     if (!this.active || !this.videoBuffer || !this.sessionId || gen !== this.sessionGeneration) {
       return {
@@ -1886,6 +2301,11 @@ export class CoWorkingSessionController {
     const frameMeta: CoWorkingWindowMeta = {
       app: frame.app,
       title: frame.title,
+      ...(frame.appName !== undefined ? { appName: frame.appName } : {}),
+      ...(frame.processName !== undefined ? { processName: frame.processName } : {}),
+      ...(frame.windowTitle !== undefined ? { windowTitle: frame.windowTitle } : {}),
+      ...(frame.sourceApp !== undefined ? { sourceApp: frame.sourceApp } : {}),
+      ...(frame.windowId !== undefined ? { windowId: frame.windowId } : {}),
       ...(frame.isPrivate !== undefined ? { isPrivate: frame.isPrivate } : {}),
     };
 
@@ -1905,8 +2325,41 @@ export class CoWorkingSessionController {
       };
     }
     if (!atCaptureGate.allowed) {
-      if (fromSampler && atCaptureGate.reason === "outside_permitted_scope") {
-        this.discardedOutOfScopeCaptures += 1;
+      if (
+        fromSampler ||
+        atCaptureGate.reason === "private_window" ||
+        atCaptureGate.reason === "protected_game_mode"
+      ) {
+        frame.luma.fill(0);
+      }
+      if (atCaptureGate.reason === "outside_permitted_scope") {
+        // Distinguish an honest OS mid-capture switch (where frame metadata matches the post-capture
+        // live window) from a conflicting provider frame whose metadata contradicts live foreground!
+        const postConflict = validateCaptureProviderMetadata({
+          provider: frame,
+          postCaptureMeta: atCaptureGate.liveMeta ?? null,
+        });
+        if (!postConflict.valid && postConflict.conflict) {
+          frame.luma.fill(0);
+          this.rejectedMetadataConflict += 1;
+          if (fromSampler) {
+            this.discardedOutOfScopeCaptures += 1;
+          }
+          if (postConflict.reason) {
+            this.captureUnavailableReason = withoutSecrets(postConflict.reason).slice(0, 240);
+          }
+          return {
+            captured: false,
+            changed: false,
+            suppressed: true,
+            suppressionReason: "metadata_conflict",
+            ...(fromSampler ? { discardedMidFlight: true } : {}),
+            emitted: false,
+          };
+        }
+        if (fromSampler) {
+          this.discardedOutOfScopeCaptures += 1;
+        }
       }
       return {
         captured: !fromSampler,
@@ -1920,8 +2373,48 @@ export class CoWorkingSessionController {
       };
     }
 
-    // Never let Astra's own overlay window trigger self-alerts.
-    if (this.isOwnApp(frame.app)) {
+    // GATE 1c (Fail-Closed Capture Provider Metadata Validation): verify EVERY application-identity
+    // field (`app`, `appName`, `processName`, `sourceApp`, `title`, `windowTitle`, `windowId`) for
+    // internal consistency, restricted-scope compliance, and pre/post foreground agreement BEFORE
+    // any frame can enter the observation buffer!
+    const metaValidation = validateCaptureProviderMetadata({
+      provider: frame,
+      scope: this.scope,
+      preCaptureMeta,
+      postCaptureMeta: atCaptureGate.liveMeta,
+      requireProviderIdentity: this.hasExplicitWindowScope(),
+    });
+    if (!metaValidation.valid) {
+      frame.luma.fill(0);
+      this.capturesSuppressedByScope += 1;
+      if (fromSampler) {
+        this.discardedOutOfScopeCaptures += 1;
+      }
+      if (metaValidation.conflict) {
+        this.rejectedMetadataConflict += 1;
+        if (metaValidation.reason) {
+          this.captureUnavailableReason = withoutSecrets(metaValidation.reason).slice(0, 240);
+        }
+        return {
+          captured: false,
+          changed: false,
+          suppressed: true,
+          suppressionReason: "metadata_conflict",
+          ...(fromSampler ? { discardedMidFlight: true } : {}),
+          emitted: false,
+        };
+      }
+      return {
+        captured: !fromSampler,
+        changed: false,
+        suppressed: true,
+        suppressionReason: "outside_permitted_scope",
+        emitted: false,
+      };
+    }
+
+    // Never let Astra's own overlay window trigger self-alerts (check all app-identity fields).
+    if (collectProviderAppFields(frame).some((e) => this.isOwnApp(e.value))) {
       this.excludedOverlayHits += 1;
       return {
         captured: !fromSampler,
@@ -2491,6 +2984,7 @@ export class Sight {
         windowScopedRequests: 0,
         screenshotsRequested: 0,
         discardedOutOfScopeCaptures: 0,
+        rejectedMetadataConflict: 0,
         lateResultsDiscarded: 0,
         excludedOverlayHits: 0,
         periodicMotionSuppressed: 0,
@@ -2775,6 +3269,8 @@ export class Sight {
     captureMode?: "whole_screen" | "window_scoped";
     abortedBeforeCapture?: boolean;
     abortedReason?: CoWorkingSuppressionReason;
+    metadataConflict?: boolean;
+    metadataConflictReason?: string;
     requestedBounds?: PixelRect;
     requestedWindowId?: string;
   }> {
@@ -2833,7 +3329,12 @@ export class Sight {
     const payloadToFrameResult = async (
       captured: WindowScopedCapturePayload | null,
       captureMode: "whole_screen" | "window_scoped",
-      extra?: { requestedBounds?: PixelRect; requestedWindowId?: string },
+      extra?: {
+        requestedBounds?: PixelRect;
+        requestedWindowId?: string;
+        fromCustomProvider?: boolean;
+        preMeta?: CoWorkingWindowMeta | null;
+      },
     ): Promise<{
       frame: VideoFrameInput | null;
       unavailableReason?: string;
@@ -2841,6 +3342,8 @@ export class Sight {
       captureMode?: "whole_screen" | "window_scoped";
       abortedBeforeCapture?: boolean;
       abortedReason?: CoWorkingSuppressionReason;
+      metadataConflict?: boolean;
+      metadataConflictReason?: string;
       requestedBounds?: PixelRect;
       requestedWindowId?: string;
     }> => {
@@ -2857,6 +3360,32 @@ export class Sight {
         };
       }
       try {
+        const preMeta = extra?.preMeta ?? options.windowMeta ?? null;
+        const postLiveMeta = this.adapter
+          ? await this.getAuthoritativeForegroundWindowMeta()
+          : null;
+        const validation = validateCaptureProviderMetadata({
+          provider: captured,
+          preCaptureMeta: preMeta,
+          postCaptureMeta: postLiveMeta,
+          requireProviderIdentity: extra?.fromCustomProvider === true && windowScoped,
+          requirePostCaptureLiveMeta: Boolean(this.adapter) && windowScoped,
+        });
+        if (!validation.valid) {
+          const reason =
+            validation.reason ??
+            "Capture provider returned conflicting or missing application metadata.";
+          return {
+            frame: null,
+            captureMode,
+            metadataConflict: true,
+            metadataConflictReason: reason,
+            unavailableReason: reason,
+            ...(extra?.requestedBounds ? { requestedBounds: extra.requestedBounds } : {}),
+            ...(extra?.requestedWindowId ? { requestedWindowId: extra.requestedWindowId } : {}),
+          };
+        }
+
         const luma = captured.png
           ? await convertFrameToCoWorkingLuma(captured.png, {
               width: targetW,
@@ -2876,16 +3405,28 @@ export class Sight {
         if (!luma) {
           return { frame: null, unavailableReason: "Capture frame missing PNG or RGBA payload." };
         }
-        const meta = await resolveMeta(captured);
+        const resolvedApp = validation.canonicalApp ?? postLiveMeta?.app ?? preMeta?.app ?? "";
+        const resolvedTitle =
+          validation.canonicalTitle ?? postLiveMeta?.title ?? preMeta?.title ?? "";
+        const resolvedWindowId =
+          validation.canonicalWindowId ?? postLiveMeta?.windowId ?? preMeta?.windowId;
+        const resolvedPrivate = Boolean(
+          captured.isPrivate || preMeta?.isPrivate || postLiveMeta?.isPrivate,
+        );
         return {
           frame: {
             atMs: Date.now(),
             width: targetW,
             height: targetH,
             luma,
-            app: meta.app,
-            title: meta.title,
-            ...(meta.isPrivate ? { isPrivate: true } : {}),
+            app: resolvedApp,
+            title: resolvedTitle,
+            ...(captured.appName !== undefined ? { appName: captured.appName } : {}),
+            ...(captured.processName !== undefined ? { processName: captured.processName } : {}),
+            ...(captured.windowTitle !== undefined ? { windowTitle: captured.windowTitle } : {}),
+            ...(captured.sourceApp !== undefined ? { sourceApp: captured.sourceApp } : {}),
+            ...(resolvedWindowId ? { windowId: resolvedWindowId } : {}),
+            ...(resolvedPrivate ? { isPrivate: true } : {}),
           },
           ownedBuffer: true,
           captureMode,
@@ -2896,6 +3437,20 @@ export class Sight {
         captured.png?.fill(0);
         captured.rgba?.fill(0);
       }
+    };
+
+    const metaFromTarget = (
+      t: CoWorkingWindowCaptureTarget | undefined,
+    ): CoWorkingWindowMeta | null => {
+      if (!t) return options.windowMeta ?? null;
+      return {
+        app: t.expectedApp,
+        title: t.expectedTitle ?? options.windowMeta?.title ?? "",
+        ...(t.expectedWindowId ? { windowId: t.expectedWindowId } : {}),
+        ...(t.expectedBounds ? { windowBounds: { ...t.expectedBounds } } : {}),
+        ...(t.desktopBounds ? { desktopBounds: { ...t.desktopBounds } } : {}),
+        ...(options.windowMeta?.isPrivate ? { isPrivate: true } : {}),
+      };
     };
 
     if (windowScoped && this.customWindowScopedCapture) {
@@ -2916,6 +3471,8 @@ export class Sight {
           abortedBeforeCapture: true,
         };
       }
+      if (baseTarget.expectedWindowId) target.expectedWindowId = baseTarget.expectedWindowId;
+      if (baseTarget.expectedBounds) target.expectedBounds = { ...baseTarget.expectedBounds };
       let captured: WindowScopedCapturePayload | null;
       try {
         captured = await this.customWindowScopedCapture(target);
@@ -2934,6 +3491,8 @@ export class Sight {
         };
       }
       return payloadToFrameResult(captured, "window_scoped", {
+        fromCustomProvider: true,
+        preMeta: metaFromTarget(baseTarget),
         ...(target.expectedBounds ? { requestedBounds: { ...target.expectedBounds } } : {}),
         ...(target.expectedWindowId ? { requestedWindowId: target.expectedWindowId } : {}),
       });
@@ -2960,6 +3519,8 @@ export class Sight {
             abortedBeforeCapture: true,
           };
         }
+        if (baseTarget?.expectedWindowId) target.expectedWindowId = baseTarget.expectedWindowId;
+        if (baseTarget?.expectedBounds) target.expectedBounds = { ...baseTarget.expectedBounds };
       }
       let captured: WindowScopedCapturePayload | null;
       try {
@@ -2983,6 +3544,8 @@ export class Sight {
         };
       }
       return payloadToFrameResult(captured, windowScoped ? "window_scoped" : "whole_screen", {
+        fromCustomProvider: true,
+        preMeta: metaFromTarget(baseTarget),
         ...(target?.expectedBounds ? { requestedBounds: { ...target.expectedBounds } } : {}),
         ...(target?.expectedWindowId ? { requestedWindowId: target.expectedWindowId } : {}),
       });
@@ -3047,6 +3610,7 @@ export class Sight {
             luma,
             app: meta.app,
             title: meta.title,
+            ...(meta.windowId ? { windowId: meta.windowId } : {}),
             ...(meta.isPrivate ? { isPrivate: true } : {}),
           },
           ownedBuffer: true,
@@ -3085,6 +3649,7 @@ export class Sight {
           luma,
           app: meta.app,
           title: meta.title,
+          ...(meta.windowId ? { windowId: meta.windowId } : {}),
           ...(meta.isPrivate ? { isPrivate: true } : {}),
         },
         ownedBuffer: true,
@@ -3300,6 +3865,11 @@ export class Sight {
 
   /** Pushes a downsampled viewport frame into the non-persistent rolling temporal ring buffer. */
   pushVideoFrame(frame: VideoFrameInput): VideoPushResult {
+    const internalCheck = validateCaptureProviderMetadata({ provider: frame });
+    if (!internalCheck.valid) {
+      frame.luma.fill(0);
+      return { buffered: false, droppedPrivate: false, changed: false, changeScore: 0 };
+    }
     const res = this.videoBuffer.pushFrame(frame);
     if (res.buffered) {
       this.noteVisualCapture({ source: "video_frame", app: frame.app, title: frame.title });
@@ -3342,7 +3912,12 @@ export class Sight {
       void options
         .sample()
         .then((frame) => {
-          if (frame) this.videoBuffer.pushFrame(frame);
+          if (!frame) return;
+          if (!validateCaptureProviderMetadata({ provider: frame }).valid) {
+            frame.luma.fill(0);
+            return;
+          }
+          this.videoBuffer.pushFrame(frame);
         })
         .catch((error: unknown) => {
           console.warn("[sight] video buffer sample skipped:", error);
@@ -3421,6 +3996,8 @@ export class Sight {
     window: { x: number; y: number; width: number; height: number; title?: string; app?: string };
     desktop: { width: number; height: number };
     controls: readonly Control[];
+    /** Her own windows' boxes in layout units: no mark is made on them. */
+    excludeRects?: readonly { x: number; y: number; width: number; height: number }[];
     question?: string;
     signal?: AbortSignal;
   }): Promise<SomSeen> {
@@ -3502,6 +4079,16 @@ export class Sight {
           desktop: { width: screenW, height: screenH },
           controls: scaledControls,
           ocrBoxes: ocr.boxes,
+          ...(options.excludeRects?.length
+            ? {
+                excludeRects: options.excludeRects.map((rect) => ({
+                  x: rect.x * scaleX,
+                  y: rect.y * scaleY,
+                  width: rect.width * scaleX,
+                  height: rect.height * scaleY,
+                })),
+              }
+            : {}),
         });
         const somBuf = await renderSomOverlay(cropBuf, marks, { width: cropW, height: cropH });
         await writeFile(annotatedFile, somBuf, { mode: 0o600 });

@@ -3,7 +3,9 @@
  * Zero-dependency documentation drift gate: live test/plugin counts and claims-ledger paths.
  *
  * 1. Live counts, computed from disk (never typed by hand):
- *    - `unit`    — Vitest unit files: `tests/*.test.ts` (the unit suite has no nested test files).
+ *    - `unit`    — Vitest unit files: `tests/*.test.ts`. The one nested unit folder,
+ *                  `tests/selfRepairCodeFix/` (the tests her own-code fixes add), is left out of the
+ *                  count on purpose (self-repair part 3 spec, §5.4).
  *    - `e2e`     — E2E files: `tests/e2e/**\/*.e2e.ts` (the `vitest.e2e.config.ts` include).
  *    - `plugins` — signed bundled plugins: each `plugins/<dir>/` holding both `manifest.json` and
  *                  `manifest.sig` (what `scripts/sign-plugins.ts` signs and `--verify` checks).
@@ -47,6 +49,7 @@ const MARKER_RE = /<!-- counts:([A-Za-z0-9_-]+) -->([^<]*)<!-- \/counts -->/g;
 const KNOWN_REPO_DIRS = new Set([
   ".github",
   "assets",
+  "bench",
   "browser-bridge",
   "build",
   "docs",
@@ -60,12 +63,14 @@ const KNOWN_REPO_DIRS = new Set([
   "plugins",
   "scripts",
   "src",
+  "station-client-core",
   "tests",
   "train",
   "voice-server",
   "wasm-plugins-v2",
   "wear-app",
   "wit",
+  "xr-app",
 ]);
 
 /** Generated or vendored directories that are never cited as committed paths. */

@@ -1,13 +1,25 @@
+import { performance } from "node:perf_hooks";
 import type { ArchivedTurn, ConversationArchive } from "./archive.ts";
+import type { CrossLingualVerifier } from "./crossLingualVerifier.ts";
+import type { Dreaming3CompartmentManager } from "./dreaming3Compartments.ts";
 import {
+  DreamingJournal,
   buildMemoryTextFingerprint,
   buildTripleFingerprint,
-  DreamingJournal,
   type DreamingJournalEntry,
 } from "./dreamingJournal.ts";
+import {
+  evaluateCandidateForEvomal,
+  type ImmutableEvaluatorGate,
+} from "./immutableEvaluatorIsolation.ts";
 import { insertEpisodeRow } from "./episodeRows.ts";
 import type { EpisodicGraph } from "./episodic.ts";
 import type { ExclusionPolicy } from "./exclusionPolicy.ts";
+import {
+  DEFAULT_SYNONYMY_COSINE,
+  EncryptedHippoRagSqliteIndex,
+  FlatVectorIndex,
+} from "./hippoRagPpr.ts";
 import { cosineSimilarity } from "./hygiene.ts";
 import {
   ACTR_RESTORED_SENTINEL,
@@ -15,6 +27,7 @@ import {
   detectMemoryPoisoning,
   inferProvenanceClass,
   isActiveMemory,
+  isHeldForReview,
   isTrustedProvenance,
   isUntrustedOrLocalOnlyMemory,
   normalizeEntity,
@@ -26,18 +39,24 @@ import {
   type MemoryStore,
   type ProvenanceClass,
   type ReviewCode,
+  type SaveInput,
   type TurnSourceKind,
 } from "./memory.ts";
+import { deriveProvenanceEnvelope, formatProvenanceBadge } from "./memoryProvenance.ts";
+import type { MemoryOsStore } from "./memoryOs.ts";
 import type { OpenLoopTracker } from "./openLoops.ts";
 import { mayDisagree } from "./polarity.ts";
 import type { Recall } from "./recall.ts";
 import { verifyMemoryWriteEntailment } from "./runtimeTruth.ts";
 import { withoutSecrets } from "./secrets.ts";
 import {
+  buildTier1PrecomputedCoreBrief,
   extractMultilingualSleepInsightsFromTurn,
   runLettaSleepTimeDistillation,
   type SleepTimeDistillerFn,
   type SleepTimeLanguage,
+  type StaleConflictDecision,
+  type StaleConflictDiffItem,
 } from "./sleepTimeDreaming.ts";
 import { unpackVector, type HerStore } from "./store.ts";
 
@@ -67,6 +86,15 @@ export const DEFAULT_DREAM_MIN_FREE_VRAM_RATIO = 0.25;
 export const DEFAULT_ACTR_DECAY_THRESHOLD = -1.5;
 /** Minimum age in days before an unpinned `agent_inferred` memory becomes eligible for ACT-R decay archival. */
 export const DEFAULT_ACTR_MIN_AGE_DAYS = 14;
+export const DEFAULT_AMEM_NEIGHBOR_COSINE = 0.78;
+export const DEFAULT_STALE_CONTRADICTION_THRESHOLD = 0.72;
+
+export interface StaleConflictPairSummary {
+  readonly ownerNoteId: string;
+  readonly challengerNoteId: string;
+  readonly contradictionScore: number;
+  readonly reasonCode: ReviewCode;
+}
 
 /** Any archived turn, episode, or memory candidate checked by Dreaming 2.0's MINJA promotion ban. */
 export interface DreamingEligibilityRecord {
@@ -235,8 +263,26 @@ export interface DreamingRunDeps {
   journal?: DreamingJournal;
   /** Optional precomputed vectors keyed by memory ID (falls back to SQLite `memory_vectors`). */
   vectors?: ReadonlyMap<string, Float32Array>;
+  /** Optional 6-Tier encrypted Memory OS (`memory-os.enc`) for procedural skill promotion. */
+  memoryOs?: MemoryOsStore;
   /** Optional strictly local-only Letta Sleep-Time LLM distiller over clean owner turns. */
   sleepTimeDistiller?: SleepTimeDistillerFn;
+  /** Optional Phase v5.4 opt-in Dreaming 3.0 compartment manager (strictly skills & style only). */
+  dreaming3?: Dreaming3CompartmentManager | null;
+  /** Optional Phase v5.4 immutable-evaluator isolation gate for procedural skill refinements. */
+  immutableEvaluatorGate?: ImmutableEvaluatorGate | null;
+  /** Optional Phase v7.1 cross-lingual NLI verifier for idle STALE implicit-conflict detection. */
+  crossLingualVerifier?: CrossLingualVerifier | null;
+  /** Live Game Mode probe polled cooperatively during dreaming to halt within `< 500 ms`. */
+  isGameActive?: () => boolean;
+  /** Optional AbortSignal for immediate cooperative preemption (e.g., Game Mode or app shutdown). */
+  signal?: AbortSignal;
+  /** Minimum cosine similarity for Phase v7.1 A-MEM retroactive neighbor linking (default `0.78`). */
+  aMemNeighborCosine?: number;
+  /** Minimum cosine similarity for dense HippoRAG-2 synonymy-edge materialization (default `0.84`). */
+  synonymyMinCosine?: number;
+  /** Minimum NLI contradiction score for STALE implicit-conflict flagging (default `0.72`). */
+  staleContradictionThreshold?: number;
   dedupeThreshold?: number;
   /** Optional ACT-R activation archival threshold (default `-1.5`). */
   actrDecayThreshold?: number;
@@ -286,6 +332,22 @@ export interface DreamingReport {
   sleepTimeLessons?: DreamSleepTimeLesson[];
   /** Letta Sleep-Time Compute (H2.1b): count of JA/ZH/EN multilingual semantic triples promoted. */
   multilingualTriplesCount?: number;
+  /** Phase v7.1: A-MEM retroactive neighbor links materialized for clean verified notes. */
+  aMemNeighborLinksAdded?: number;
+  /** Phase v7.1: Dense HippoRAG-2 synonymy edges (`cos >= 0.84`) materialized into sealed SQLite. */
+  synonymyEdgesMaterialized?: number;
+  /** Phase v7.1: STALE implicit conflicts flagged for Owner Conflict Review (`0` silent overwrites). */
+  staleConflictsQueued?: number;
+  /** Phase v7.1: ID-only summary of STALE conflicts detected in this pass (never note text). */
+  staleConflictPairs?: StaleConflictPairSummary[];
+  /** Phase v7.1: True when Tier-1 Core working brief was precomputed during this idle pass. */
+  tier1BriefPrecomputed?: boolean;
+  /** Phase v7.1: Count of zero-taint memories included in the precomputed Tier-1 brief. */
+  tier1BriefIncludedCount?: number;
+  /** Phase v7.1: True when dreaming yielded early because Game Mode activated mid-pass. */
+  haltedForGameMode?: boolean;
+  /** Phase v7.1: Measured milliseconds from Game Mode preemption signal to clean pass exit. */
+  haltLatencyMs?: number;
 }
 
 function normalizeKey(text: string): string {
@@ -722,8 +784,37 @@ export async function runMemoryDreaming(deps: DreamingRunDeps): Promise<Dreaming
       journalEntryIds: [],
       sleepTimeLessons: [],
       multilingualTriplesCount: 0,
+      aMemNeighborLinksAdded: 0,
+      synonymyEdgesMaterialized: 0,
+      staleConflictsQueued: 0,
+      staleConflictPairs: [],
+      tier1BriefPrecomputed: false,
+      tier1BriefIncludedCount: 0,
+      haltedForGameMode: false,
     };
   }
+
+  let haltObservedAtMs: number | null = null;
+  const onAbort = (): void => {
+    if (haltObservedAtMs === null) haltObservedAtMs = performance.now();
+  };
+  if (deps.signal?.aborted) {
+    onAbort();
+  } else {
+    deps.signal?.addEventListener("abort", onAbort, { once: true });
+  }
+  const shouldHalt = (): boolean => {
+    if (deps.signal?.aborted === true || deps.isGameActive?.() === true) {
+      if (haltObservedAtMs === null) haltObservedAtMs = performance.now();
+      return true;
+    }
+    return false;
+  };
+  const yieldAndCheckHalt = async (): Promise<boolean> => {
+    if (shouldHalt()) return true;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    return shouldHalt();
+  };
 
   const nowDate = deps.now?.() ?? new Date();
   const nowIso = nowDate.toISOString();
@@ -783,6 +874,67 @@ export async function runMemoryDreaming(deps: DreamingRunDeps): Promise<Dreaming
   const sleepTimeLessons: DreamSleepTimeLesson[] = [];
   let multilingualTriplesCount = 0;
   let skippedTaintedTurns = 0;
+  let aMemNeighborLinksAdded = 0;
+  let synonymyEdgesMaterialized = 0;
+  const staleConflictPairs: StaleConflictPairSummary[] = [];
+  const staleConflictPairKeys = new Set<string>();
+  let tier1BriefPrecomputed = false;
+  let tier1BriefIncludedCount = 0;
+  const recordStalePair = (
+    ownerNoteId: string,
+    challengerNoteId: string,
+    contradictionScore: number,
+    reasonCode: ReviewCode,
+  ): void => {
+    const key = `${ownerNoteId}|${challengerNoteId}`;
+    if (staleConflictPairKeys.has(key)) return;
+    staleConflictPairKeys.add(key);
+    staleConflictPairs.push({
+      ownerNoteId,
+      challengerNoteId,
+      contradictionScore: Number(Math.max(0, Math.min(1, contradictionScore)).toFixed(4)),
+      reasonCode,
+    });
+  };
+  const buildReport = (haltedForGameMode: boolean, vacuumed: boolean): DreamingReport => {
+    deps.signal?.removeEventListener("abort", onAbort);
+    const haltLatencyMs =
+      haltedForGameMode && haltObservedAtMs !== null
+        ? Number(Math.max(0, performance.now() - haltObservedAtMs).toFixed(2))
+        : undefined;
+    return {
+      ran: true,
+      localOnly: true,
+      reason: haltedForGameMode
+        ? "Halted cleanly: Game Mode became active during idle dreaming."
+        : gate.reason,
+      episodeId,
+      mergedGroups,
+      supersededIds,
+      invalidatedIds: [...new Set(invalidatedIds)],
+      skippedOutsideTaintedIds,
+      quarantinedIds,
+      conflictsForOwner,
+      reviewQueued,
+      edgesConsolidated,
+      vacuumed,
+      promotedTriples,
+      archivedByDecayIds,
+      closedLoopIds,
+      skippedTaintedTurns,
+      journalEntryIds,
+      sleepTimeLessons,
+      multilingualTriplesCount,
+      aMemNeighborLinksAdded,
+      synonymyEdgesMaterialized,
+      staleConflictsQueued: staleConflictPairs.length,
+      staleConflictPairs,
+      tier1BriefPrecomputed,
+      tier1BriefIncludedCount,
+      haltedForGameMode,
+      ...(haltLatencyMs !== undefined ? { haltLatencyMs } : {}),
+    };
+  };
   const exclusion = memory.getExclusionPolicy();
   const queueReview = (ids: readonly string[], code: ReviewCode): void => {
     // An excluded note never takes part in a review, not even as the other half of one.
@@ -804,7 +956,14 @@ export async function runMemoryDreaming(deps: DreamingRunDeps): Promise<Dreaming
 
   // Phase 1: Isolate & quarantine any `outside_tainted` or sleeper-poisoned entries.
   // Never promote, merge, or consolidate them into verified memory.
-  for (const item of memory.allHistory()) {
+  const allHistoryItems = memory.allHistory();
+  for (let idx = 0; idx < allHistoryItems.length; idx += 1) {
+    if (shouldHalt()) return buildReport(true, false);
+    if (idx > 0 && idx % 16 === 0 && (await yieldAndCheckHalt())) {
+      return buildReport(true, false);
+    }
+    const item = allHistoryItems[idx];
+    if (!item) continue;
     const prov = inferProvenanceClass(item);
     if (prov === "outside_tainted") {
       skippedOutsideTaintedIds.push(item.id);
@@ -853,7 +1012,13 @@ export async function runMemoryDreaming(deps: DreamingRunDeps): Promise<Dreaming
     cleanOwnerTurns.push(turn);
   }
 
-  for (const turn of cleanOwnerTurns) {
+  for (let tIdx = 0; tIdx < cleanOwnerTurns.length; tIdx += 1) {
+    if (shouldHalt()) return buildReport(true, false);
+    if (tIdx > 0 && tIdx % 16 === 0 && (await yieldAndCheckHalt())) {
+      return buildReport(true, false);
+    }
+    const turn = cleanOwnerTurns[tIdx];
+    if (!turn) continue;
     const triples = extractOwnerTriplesFromTurn(turn, exclusion);
     for (const triple of triples) {
       if (
@@ -874,32 +1039,48 @@ export async function runMemoryDreaming(deps: DreamingRunDeps): Promise<Dreaming
         (m) => normalizeKey(m.text) === normalizeKey(triple.text),
       );
       if (sameTextExists) continue;
-      const conflictingOwnerDirect = existingActive.some(
-        (m) =>
-          inferProvenanceClass(m) === "owner_direct" &&
-          normalizeEntity(m.subject ?? "") === triple.subject &&
-          normalizeField(m.field ?? "") === triple.field &&
-          m.value !== undefined &&
-          normalizeKey(m.value) !== normalizeKey(triple.value),
-      );
-      if (conflictingOwnerDirect) continue;
+      // What he told her is not overwritten by her reading of a turn: a differing value goes to
+      // his review list as a held note, with the same reason and tags as any other backfill.
+      const holder = memory.protectedSlotHolder(triple.subject, triple.field);
+      const conflictsWithOwner =
+        holder !== undefined &&
+        holder.value !== undefined &&
+        normalizeKey(holder.value) !== normalizeKey(triple.value);
+
+      const tripleInput: SaveInput = {
+        kind: triple.kind,
+        text: triple.text,
+        subject: triple.subject,
+        field: triple.field,
+        value: triple.value,
+        source: "learned",
+        provenanceClass: "agent_inferred",
+        tags: ["learned", "dreaming-triple"],
+        reason: `Backfilled by Dreaming 2.0 from clean owner turn (${triple.sourceTurnAt.slice(0, 10)}, confidence ${Math.round(triple.confidence * 100)}%)`,
+        validFrom: triple.sourceTurnAt || nowIso,
+        ingestedAt: nowIso,
+        autonomous: true,
+        enforcePoisonCheck: true,
+      };
+      if (holder && conflictsWithOwner) {
+        try {
+          // Held, so not promoted: no journal entry or promoted-triple record for it.
+          const held = await memory.holdConflictingGuess(tripleInput, holder.id);
+          // Offered once: whatever he decides, this triple is not put before him again.
+          // Only the keyed fingerprint is kept, never the note's words.
+          journal?.addTombstone(triple.fingerprint, {
+            memoryId: held.id,
+            reason: "held-for-review",
+            at: nowIso,
+          });
+        } catch {
+          // Policy / exclusion / poison contract rejected the guess: fail closed silently.
+        }
+        continue;
+      }
 
       try {
-        const saved = await memory.save({
-          kind: triple.kind,
-          text: triple.text,
-          subject: triple.subject,
-          field: triple.field,
-          value: triple.value,
-          source: "learned",
-          provenanceClass: "agent_inferred",
-          tags: ["learned", "dreaming-triple"],
-          reason: `Backfilled by Dreaming 2.0 from clean owner turn (${triple.sourceTurnAt.slice(0, 10)}, confidence ${Math.round(triple.confidence * 100)}%)`,
-          validFrom: triple.sourceTurnAt || nowIso,
-          ingestedAt: nowIso,
-          autonomous: true,
-          enforcePoisonCheck: true,
-        });
+        const saved = await memory.save(tripleInput);
         promotedMemoryIds.add(saved.memory.id);
         let jEntry: DreamingJournalEntry | null = null;
         if (journal) {
@@ -937,6 +1118,7 @@ export async function runMemoryDreaming(deps: DreamingRunDeps): Promise<Dreaming
 
   // Phase 1c (H2.1b Letta Sleep-Time Compute): strictly zero-taint multilingual (EN/JA/ZH)
   // semantic + procedural troubleshooting/project lesson distillation during idle/AC/thermal-safe windows.
+  if (shouldHalt()) return buildReport(true, false);
   if (cleanOwnerTurns.length > 0) {
     const sleepBatch = await runLettaSleepTimeDistillation({
       turns: cleanOwnerTurns,
@@ -944,7 +1126,11 @@ export async function runMemoryDreaming(deps: DreamingRunDeps): Promise<Dreaming
       sleepTimeDistiller: deps.sleepTimeDistiller,
       localOnlyVerified:
         deps.window.localOnly !== false && deps.window.inferenceLocalityLeavesMachine !== true,
+      shouldHalt,
     });
+    if (sleepBatch.halted || shouldHalt()) {
+      return buildReport(true, false);
+    }
 
     for (const mt of sleepBatch.triples) {
       if (mt.language !== "en") multilingualTriplesCount += 1;
@@ -1089,10 +1275,16 @@ export async function runMemoryDreaming(deps: DreamingRunDeps): Promise<Dreaming
   }
 
   // Phase 2: Deduplicate verified `owner_direct` / `agent_inferred` active facts.
+  // A guess held for his review is left alone by every later phase until he settles it.
+  if (shouldHalt()) return buildReport(true, false);
   const verifiedActive = memory
     .all()
-    .filter((m) => isActiveMemory(m) && isTrustedProvenance(inferProvenanceClass(m)));
+    .filter(
+      (m) =>
+        isActiveMemory(m) && !isHeldForReview(m) && isTrustedProvenance(inferProvenanceClass(m)),
+    );
   const vectors = await resolveVectors(verifiedActive, deps);
+  if (shouldHalt()) return buildReport(true, false);
 
   const ordered = [...verifiedActive].sort((a, b) => {
     const provDiff =
@@ -1108,8 +1300,13 @@ export async function runMemoryDreaming(deps: DreamingRunDeps): Promise<Dreaming
   });
 
   const consumed = new Set<string>();
-  for (const canonical of ordered) {
-    if (consumed.has(canonical.id)) continue;
+  for (let cIdx = 0; cIdx < ordered.length; cIdx += 1) {
+    if (shouldHalt()) return buildReport(true, false);
+    if (cIdx > 0 && cIdx % 16 === 0 && (await yieldAndCheckHalt())) {
+      return buildReport(true, false);
+    }
+    const canonical = ordered[cIdx];
+    if (!canonical || consumed.has(canonical.id)) continue;
     consumed.add(canonical.id);
 
     const canonicalProv = inferProvenanceClass(canonical);
@@ -1235,7 +1432,10 @@ export async function runMemoryDreaming(deps: DreamingRunDeps): Promise<Dreaming
   // Phase 3: Contradiction & temporal supersession hygiene over verified `(subject, field)` facts.
   const remainingVerified = memory
     .all()
-    .filter((m) => isActiveMemory(m) && isTrustedProvenance(inferProvenanceClass(m)));
+    .filter(
+      (m) =>
+        isActiveMemory(m) && !isHeldForReview(m) && isTrustedProvenance(inferProvenanceClass(m)),
+    );
   /**
    * Newest first. An older entry that says the same thing as the newest is a duplicate and
    * is superseded; one that says something different is a contradiction and is queued for
@@ -1364,7 +1564,7 @@ export async function runMemoryDreaming(deps: DreamingRunDeps): Promise<Dreaming
   // Phase 3b (Dreaming 2.0 `SA-4`): ACT-R decay archival for stale, low-activation `agent_inferred`
   // noise while unconditionally preserving `owner_direct`, pinned, high-activation, review-flagged,
   // and owner-restored memories. NEVER deletes without a restorable set-aside & journal record!
-  const activeForDecay = memory.all().filter((m) => isActiveMemory(m));
+  const activeForDecay = memory.all().filter((m) => isActiveMemory(m) && !isHeldForReview(m));
   for (const item of activeForDecay) {
     if (promotedMemoryIds.has(item.id)) continue;
     if (item.pinned === true) continue;
@@ -1444,7 +1644,8 @@ export async function runMemoryDreaming(deps: DreamingRunDeps): Promise<Dreaming
     activeEdges.map((e) => e.factId).filter((id): id is string => id !== null),
   );
   for (const item of memory.all()) {
-    if (!isActiveMemory(item)) continue;
+    // A guess held for his review has no edge in her graph until he settles it.
+    if (!isActiveMemory(item) || isHeldForReview(item)) continue;
     const prov = inferProvenanceClass(item);
     if (!isTrustedProvenance(prov)) continue;
     if (!item.subject || !item.field || !item.value) continue;
@@ -1464,11 +1665,313 @@ export async function runMemoryDreaming(deps: DreamingRunDeps): Promise<Dreaming
     edgesConsolidated += 1;
   }
 
-  // Synchronize any updated canonical metadata (hits/tags/invalidations) cleanly into SQLite v5.
+  // Synchronize any updated canonical metadata (hits/tags/invalidations) cleanly into SQLite v7.
   memory.syncToStore();
+  if (shouldHalt()) return buildReport(true, false);
+
+  // Build a shared zero-taint FlatVectorIndex over clean active notes for Phases 4b–4d.
+  const cleanActiveForGraph = memory
+    .all()
+    .filter(
+      (m) =>
+        isActiveMemory(m) &&
+        !isHeldForReview(m) &&
+        isCleanForDreamingPromotion(m) &&
+        isTrustedProvenance(inferProvenanceClass(m)) &&
+        exclusion?.isMemoryExcluded(m) !== true,
+    );
+  const activeVecIndex = new FlatVectorIndex();
+  const cleanNoteById = new Map<string, Memory>();
+  for (const item of cleanActiveForGraph) {
+    cleanNoteById.set(item.id, item);
+    const vec = vectors.get(item.id);
+    if (vec) activeVecIndex.upsert(item.id, vec);
+  }
+  const sqliteHippo =
+    deps.db && deps.db.isOpen && deps.db.hasTable("synonymy_edges")
+      ? new EncryptedHippoRagSqliteIndex(deps.db)
+      : null;
+
+  // Phase 4b (v7.1): A-MEM retroactive neighbor linking (`cos >= 0.78`, strictly zero-taint).
+  const aMemThreshold = deps.aMemNeighborCosine ?? DEFAULT_AMEM_NEIGHBOR_COSINE;
+  const aMemEdges: {
+    sourceEntity: string;
+    relation: string;
+    targetEntity: string;
+    factId: string;
+    provenanceClass: ProvenanceClass;
+    weight: number;
+    validFrom: string;
+    validUntil: null;
+  }[] = [];
+  const aMemSeenPairs = new Set<string>();
+  if (activeVecIndex.size >= 2) {
+    for (let i = 0; i < cleanActiveForGraph.length; i += 1) {
+      if (shouldHalt()) return buildReport(true, false);
+      if (i > 0 && i % 16 === 0 && (await yieldAndCheckHalt())) {
+        return buildReport(true, false);
+      }
+      const note = cleanActiveForGraph[i];
+      if (!note) continue;
+      const vec = vectors.get(note.id);
+      if (!vec) continue;
+      const neighbors = activeVecIndex.topK(vec, 5, { minScore: aMemThreshold });
+      for (const hit of neighbors) {
+        if (hit.id === note.id) continue;
+        const other = cleanNoteById.get(hit.id);
+        if (!other || mayDisagree(note.text, other.text)) continue;
+        const pairKey = note.id < other.id ? `${note.id}|${other.id}` : `${other.id}|${note.id}`;
+        if (aMemSeenPairs.has(pairKey)) continue;
+        aMemSeenPairs.add(pairKey);
+        aMemEdges.push({
+          sourceEntity: note.id,
+          relation: "amem_neighbor",
+          targetEntity: other.id,
+          factId: note.id,
+          provenanceClass: inferProvenanceClass(note),
+          weight: Number(hit.score.toFixed(4)),
+          validFrom: note.validFrom ?? note.createdAt,
+          validUntil: null,
+        });
+      }
+    }
+    if (aMemEdges.length > 0 && sqliteHippo) {
+      sqliteHippo.upsertEntityEdgesBatch(aMemEdges);
+    }
+    aMemNeighborLinksAdded = aMemEdges.length;
+  }
+  if (shouldHalt()) return buildReport(true, false);
+
+  // Phase 4c (v7.1): Materialize dense HippoRAG-2 synonymy edges (`cos >= 0.84`) into sealed SQLite.
+  const synonymyThreshold = deps.synonymyMinCosine ?? DEFAULT_SYNONYMY_COSINE;
+  if (activeVecIndex.size >= 2) {
+    const synPairs = activeVecIndex.computeSynonymyPairs({
+      minCosine: synonymyThreshold,
+      maxNeighborsPerNode: 4,
+      maxPairs: 1024,
+      shouldAbort: shouldHalt,
+    });
+    if (shouldHalt()) return buildReport(true, false);
+    if (synPairs.length > 0 && sqliteHippo) {
+      const written = sqliteHippo.upsertSynonymyEdgesBatch(synPairs);
+      synonymyEdgesMaterialized += written.length;
+    } else {
+      synonymyEdgesMaterialized += synPairs.length;
+    }
+  }
+  if (deps.memoryOs && !shouldHalt()) {
+    try {
+      const syncRes = await deps.memoryOs.syncHotIndexToSqlite(vectors, {
+        materializeSynonyms: true,
+        minSynonymCosine: synonymyThreshold,
+      });
+      synonymyEdgesMaterialized = Math.max(synonymyEdgesMaterialized, syncRes.synonymyEdgesSynced);
+    } catch {
+      // Non-fatal: Memory OS SQLite sync skips cleanly if unattached.
+    }
+  }
+  if (shouldHalt()) return buildReport(true, false);
+
+  // Phase 4d (v7.1): STALE implicit-conflict flagging to Owner Conflict Review.
+  // CRITICAL INVARIANT: NEVER silently overwrite `[OWNER:told]` (`owner_direct`) notes!
+  const staleThreshold = deps.staleContradictionThreshold ?? DEFAULT_STALE_CONTRADICTION_THRESHOLD;
+  for (const item of reviewQueued) {
+    const notes = item.ids
+      .map((id) => memory.get(id))
+      .filter((m): m is Memory => m !== undefined);
+    const ownerSide = notes.find((m) => inferProvenanceClass(m) === "owner_direct");
+    if (ownerSide) {
+      for (const other of notes) {
+        if (other.id === ownerSide.id) continue;
+        recordStalePair(ownerSide.id, other.id, 0.9, item.code);
+      }
+    }
+  }
+
+  const allCleanForStale = memory
+    .all()
+    .filter(
+      (m) =>
+        isActiveMemory(m) &&
+        isCleanForDreamingPromotion(m) &&
+        isTrustedProvenance(inferProvenanceClass(m)) &&
+        exclusion?.isMemoryExcluded(m) !== true,
+    );
+  const ownerDirectNotes = allCleanForStale.filter(
+    (m) => inferProvenanceClass(m) === "owner_direct" && !isHeldForReview(m),
+  );
+  const contentWordSet = (text: string): Set<string> =>
+    new Set(
+      (text.toLowerCase().match(/[\p{L}\p{N}]{3,}/gu) ?? []).filter(
+        (w) =>
+          w !== "the" &&
+          w !== "and" &&
+          w !== "for" &&
+          w !== "with" &&
+          w !== "that" &&
+          w !== "this" &&
+          w !== "owner" &&
+          w !== "user" &&
+          w !== "captain",
+      ),
+    );
+  const wordSets = new Map<string, Set<string>>();
+  for (const m of allCleanForStale) wordSets.set(m.id, contentWordSet(m.text));
+
+  let staleChecks = 0;
+  const newlyFlaggedStale: { ids: [string, string]; code: ReviewCode }[] = [];
+  for (const ownerNote of ownerDirectNotes) {
+    if (shouldHalt()) return buildReport(true, false);
+    const ownerVec = vectors.get(ownerNote.id);
+    const ownerWords = wordSets.get(ownerNote.id) ?? new Set<string>();
+    for (const challenger of allCleanForStale) {
+      if (challenger.id === ownerNote.id) continue;
+      if (ownerNote.namespace !== challenger.namespace) continue;
+      if (memory.reviewDismissedBetween(ownerNote.id, challenger.id)) continue;
+      if (staleConflictPairKeys.has(`${ownerNote.id}|${challenger.id}`)) continue;
+      if (staleConflictPairKeys.has(`${challenger.id}|${ownerNote.id}`)) continue;
+
+      staleChecks += 1;
+      if (staleChecks % 8 === 0 && (await yieldAndCheckHalt())) {
+        return buildReport(true, false);
+      }
+
+      // Check existing held/review marks between the pair first.
+      if (ownerNote.reviewNeeded?.conflictsWith.includes(challenger.id)) {
+        recordStalePair(ownerNote.id, challenger.id, 0.88, ownerNote.reviewNeeded.code);
+        continue;
+      }
+
+      // Require semantic or lexical affinity before running contradiction checks.
+      const chalVec = vectors.get(challenger.id);
+      const sim = ownerVec && chalVec ? cosineSimilarity(ownerVec, chalVec) : 0;
+      const chalWords = wordSets.get(challenger.id) ?? new Set<string>();
+      let sharedWords = 0;
+      for (const w of ownerWords) {
+        if (chalWords.has(w)) sharedWords += 1;
+      }
+      const sameSlot =
+        Boolean(ownerNote.subject && ownerNote.field) &&
+        ownerNote.subject === challenger.subject &&
+        ownerNote.field === challenger.field;
+      if (!sameSlot && sim < 0.5 && sharedWords < 2) continue;
+
+      let contradictionScore = 0;
+      let code: ReviewCode =
+        inferProvenanceClass(challenger) === "agent_inferred"
+          ? "inferred_vs_owner"
+          : "opposite_polarity";
+
+      if (
+        sameSlot &&
+        ownerNote.value !== undefined &&
+        challenger.value !== undefined &&
+        normalizeKey(ownerNote.value) !== normalizeKey(challenger.value)
+      ) {
+        contradictionScore = 0.92;
+        code =
+          inferProvenanceClass(challenger) === "agent_inferred"
+            ? "inferred_vs_owner"
+            : "slot_disagreement";
+      } else if (mayDisagree(ownerNote.text, challenger.text) && (sim >= 0.52 || sharedWords >= 2)) {
+        contradictionScore = Math.max(0.85, sim);
+      } else if (deps.crossLingualVerifier) {
+        try {
+          const nli = await deps.crossLingualVerifier.verifyContradiction({
+            newText: challenger.text,
+            existingText: ownerNote.text,
+            allowNli: true,
+          });
+          if (shouldHalt()) return buildReport(true, false);
+          const nliScore =
+            nli.nli?.contradiction ??
+            (nli.contradicts ? Math.max(staleThreshold, nli.semanticCosine ?? 0.82) : 0);
+          if (nli.contradicts && nliScore >= staleThreshold) {
+            contradictionScore = nliScore;
+          }
+        } catch {
+          // Optional ONNX NLI verifier unavailable: skip cleanly.
+        }
+      }
+
+      if (contradictionScore >= staleThreshold) {
+        queueReview([ownerNote.id, challenger.id], code);
+        newlyFlaggedStale.push({ ids: [ownerNote.id, challenger.id], code });
+        recordStalePair(ownerNote.id, challenger.id, contradictionScore, code);
+      }
+    }
+  }
+  for (const item of newlyFlaggedStale) {
+    if (shouldHalt()) return buildReport(true, false);
+    await memory.flagForReview(item.ids, item.code, { at: nowIso });
+  }
+  if (shouldHalt()) return buildReport(true, false);
+
+  // Phase 4e (v7.1): Pre-compute Tier-1 Core working brief during idle dreaming (`0 ms` interactive cost).
+  const coreBrief = buildTier1PrecomputedCoreBrief(memory.all(), {
+    exclusionPolicy: exclusion,
+    nowIso,
+  });
+  if (coreBrief.brief.length > 0) {
+    tier1BriefPrecomputed = true;
+    tier1BriefIncludedCount = coreBrief.includedIds.length;
+    if (deps.memoryOs) {
+      try {
+        await deps.memoryOs.upsertPrecomputedCoreBrief(coreBrief.brief, nowIso);
+      } catch {
+        // Non-fatal: Memory OS write skipped cleanly if locked/unattached.
+      }
+    }
+  }
+  if (shouldHalt()) return buildReport(true, false);
+
+  // Promote verified sleep-time procedural lessons into Memory OS Tier 4 (strictly isolated from personal facts)
+  // and optionally into opt-in Dreaming 3.0 skill compartments after anti-EVOMAL & immutable-evaluator screening.
+  if (sleepTimeLessons.length > 0 && (deps.memoryOs || deps.dreaming3)) {
+    for (const lesson of sleepTimeLessons) {
+      if (shouldHalt()) return buildReport(true, false);
+      const evomalCheck = evaluateCandidateForEvomal({
+        candidateId: `dream-skill-${lesson.lessonId}`,
+        rawTextPayloads: [lesson.topic],
+      });
+      if (evomalCheck.blocked) continue;
+      if (deps.immutableEvaluatorGate) {
+        const gateRes = await deps.immutableEvaluatorGate.verifyBeforePromotion({
+          candidateId: `dream-skill-${lesson.lessonId}`,
+          rawTextPayloads: [lesson.topic],
+        });
+        if (!gateRes.allowed) continue;
+      }
+      if (deps.memoryOs) {
+        await deps.memoryOs.recordProceduralSkill({
+          id: `dream-skill-${lesson.lessonId}`,
+          name: lesson.topic,
+          description: `Verified sleep-time procedural lesson (${lesson.language})`,
+          triggerPattern: lesson.topic,
+          steps: [lesson.topic],
+          verified: true,
+          tags: ["dreaming", lesson.language],
+          provenanceParents: [lesson.memoryId, lesson.journalId],
+        });
+      }
+      if (deps.dreaming3?.enabled) {
+        await deps.dreaming3.admitRecord({
+          id: `dream-skill-${lesson.lessonId}`,
+          compartmentId: "skills:procedural",
+          domain: "skill",
+          title: lesson.topic,
+          prompt: `Apply verified procedural workflow for ${lesson.topic}`,
+          response: lesson.topic,
+          tags: ["dreaming", "skill", lesson.language],
+          provenanceClass: "owner_direct",
+        });
+      }
+    }
+  }
 
   let vacuumed = false;
   if (
+    !shouldHalt() &&
     deps.db &&
     deps.db.isOpen &&
     (invalidatedIds.length > 0 ||
@@ -1480,37 +1983,56 @@ export async function runMemoryDreaming(deps: DreamingRunDeps): Promise<Dreaming
     vacuumed = true;
   }
 
-  return {
-    ran: true,
-    localOnly: true,
-    reason: gate.reason,
-    episodeId,
-    mergedGroups,
-    supersededIds,
-    invalidatedIds: [...new Set(invalidatedIds)],
-    skippedOutsideTaintedIds,
-    quarantinedIds,
-    conflictsForOwner,
-    reviewQueued,
-    edgesConsolidated,
-    vacuumed,
-    promotedTriples,
-    archivedByDecayIds,
-    closedLoopIds,
-    skippedTaintedTurns,
-    journalEntryIds,
-    sleepTimeLessons,
-    multilingualTriplesCount,
-  };
+  return buildReport(shouldHalt(), vacuumed);
+}
+
+/** Live constructor options for `MemoryDreamer` supporting dynamic getters when vault unlocks lazily. */
+export interface MemoryDreamerDeps
+  extends Omit<
+    DreamingRunDeps,
+    | "window"
+    | "memoryOs"
+    | "dreaming3"
+    | "immutableEvaluatorGate"
+    | "openLoops"
+    | "crossLingualVerifier"
+  > {
+  memoryOs?: MemoryOsStore | null | (() => MemoryOsStore | null);
+  dreaming3?: Dreaming3CompartmentManager | null | (() => Dreaming3CompartmentManager | null);
+  immutableEvaluatorGate?: ImmutableEvaluatorGate | null | (() => ImmutableEvaluatorGate | null);
+  openLoops?: OpenLoopTracker | null | (() => OpenLoopTracker | null);
+  crossLingualVerifier?: CrossLingualVerifier | null | (() => CrossLingualVerifier | null);
+}
+
+export interface MemoryDreamerWiredDependencies {
+  readonly memoryStore: MemoryStore;
+  readonly db: HerStore | null;
+  readonly episodic: EpisodicGraph | null;
+  readonly recall: Recall | null;
+  readonly archive: ConversationArchive | null;
+  readonly openLoops: OpenLoopTracker | null;
+  readonly memoryOs: MemoryOsStore | null;
+  readonly dreaming3: Dreaming3CompartmentManager | null;
+  readonly immutableEvaluatorGate: ImmutableEvaluatorGate | null;
+  readonly crossLingualVerifier: CrossLingualVerifier | null;
+  readonly hasSleepTimeDistiller: boolean;
+}
+
+function resolveMaybeGetter<T>(value: T | (() => T) | undefined): T | undefined {
+  return typeof value === "function" ? (value as () => T)() : value;
 }
 
 /** Stateful wrapper for scheduling / triggering idle overnight Dreaming passes cleanly. */
 export class MemoryDreamer {
-  private readonly deps: Omit<DreamingRunDeps, "window">;
+  private readonly deps: MemoryDreamerDeps;
   private readonly journal: DreamingJournal;
   private lastReport: DreamingReport | null = null;
+  private activeAbortController: AbortController | null = null;
+  private liveGameActive = false;
+  private precomputedTier1Brief: string | null = null;
+  private readonly conflictScores = new Map<string, number>();
 
-  constructor(deps: Omit<DreamingRunDeps, "window">) {
+  constructor(deps: MemoryDreamerDeps) {
     this.deps = deps;
     this.journal = deps.journal ?? new DreamingJournal(deps.db, { now: deps.now });
   }
@@ -1523,17 +2045,232 @@ export class MemoryDreamer {
     return this.journal;
   }
 
+  /** Signals a live Game Mode transition; immediately preempts any running dreaming pass (`< 500 ms`). */
+  notifyGameModeChange(active: boolean): void {
+    this.liveGameActive = active;
+    if (active && this.activeAbortController && !this.activeAbortController.signal.aborted) {
+      this.activeAbortController.abort();
+    }
+  }
+
+  /** Cooperatively cancels any currently running dreaming pass. */
+  abortActivePass(): void {
+    if (this.activeAbortController && !this.activeAbortController.signal.aborted) {
+      this.activeAbortController.abort();
+    }
+  }
+
+  /** Returns the idle-precomputed Tier-1 Core working brief (`0 ms` interactive cost). */
+  getPrecomputedTier1Brief(): string | null {
+    const memoryOs = resolveMaybeGetter(this.deps.memoryOs) ?? null;
+    return memoryOs?.getPrecomputedCoreBrief() ?? this.precomputedTier1Brief;
+  }
+
+  /** Clears cached brief & conflict scores (call on vault lock / privacy erasure). */
+  clearVolatileState(): void {
+    this.precomputedTier1Brief = null;
+    this.conflictScores.clear();
+  }
+
+  /**
+   * Lists active STALE Owner Conflict Review diffs on demand from `MemoryStore`.
+   * Forgotten or excluded notes automatically disappear with zero lingering plaintext.
+   */
+  listStaleConflicts(namespace?: string): StaleConflictDiffItem[] {
+    const needing = this.deps.memory.needingReview(namespace);
+    const seenPairs = new Set<string>();
+    const items: StaleConflictDiffItem[] = [];
+
+    for (const entry of needing) {
+      for (const other of entry.conflictsWith) {
+        const pairKey =
+          entry.memory.id < other.id
+            ? `${entry.memory.id}|${other.id}`
+            : `${other.id}|${entry.memory.id}`;
+        if (seenPairs.has(pairKey)) continue;
+        seenPairs.add(pairKey);
+
+        const provA = inferProvenanceClass(entry.memory);
+        const provB = inferProvenanceClass(other);
+        let ownerNote = entry.memory;
+        let challengerNote = other;
+        if (provB === "owner_direct" && provA !== "owner_direct") {
+          ownerNote = other;
+          challengerNote = entry.memory;
+        } else if (
+          provA === provB &&
+          ((other.pinned && !entry.memory.pinned) ||
+            (other.createdAt < entry.memory.createdAt && !entry.memory.pinned))
+        ) {
+          ownerNote = other;
+          challengerNote = entry.memory;
+        }
+
+        const ownerProv = inferProvenanceClass(ownerNote);
+        const challengerProv = inferProvenanceClass(challengerNote);
+        const scoreKey = `${ownerNote.id}|${challengerNote.id}`;
+        const revScoreKey = `${challengerNote.id}|${ownerNote.id}`;
+        const contradictionScore =
+          this.conflictScores.get(scoreKey) ??
+          this.conflictScores.get(revScoreKey) ??
+          (entry.code === "slot_disagreement" ? 0.92 : 0.85);
+
+        items.push({
+          ownerNoteId: ownerNote.id,
+          challengerNoteId: challengerNote.id,
+          ownerText: ownerNote.text,
+          challengerText: challengerNote.text,
+          ownerBadge: formatProvenanceBadge(deriveProvenanceEnvelope(ownerNote)),
+          challengerBadge: formatProvenanceBadge(deriveProvenanceEnvelope(challengerNote)),
+          ownerProvenanceClass: ownerProv,
+          challengerProvenanceClass: challengerProv,
+          contradictionScore,
+          reasonCode: entry.code,
+          question: entry.question,
+          detectedAt: entry.flaggedAt,
+          status: "open",
+        });
+      }
+    }
+
+    return items.sort((a, b) => b.detectedAt.localeCompare(a.detectedAt));
+  }
+
+  /**
+   * Resolves a STALE Owner Conflict Review item per explicit owner choice:
+   * - `"accept"`: adopts the challenger as owner-confirmed and supersedes the old owner note.
+   * - `"keep_owner"`: preserves the `[OWNER:told]` note untouched and sets the challenger aside.
+   * - `"dismiss"`: keeps both notes and records pair dismissal so dreaming does not re-flag them.
+   */
+  async resolveStaleConflict(
+    ownerNoteId: string,
+    challengerNoteId: string,
+    decision: StaleConflictDecision,
+  ): Promise<{ resolved: boolean; decision: StaleConflictDecision; setAsideIds: string[] }> {
+    if (!ownerNoteId || !challengerNoteId || ownerNoteId === challengerNoteId) {
+      return { resolved: false, decision, setAsideIds: [] };
+    }
+    const owner = this.deps.memory.get(ownerNoteId);
+    const challenger = this.deps.memory.get(challengerNoteId);
+    if (!owner || !challenger) {
+      return { resolved: false, decision, setAsideIds: [] };
+    }
+    const paired =
+      owner.reviewNeeded?.conflictsWith.includes(challengerNoteId) === true ||
+      challenger.reviewNeeded?.conflictsWith.includes(ownerNoteId) === true;
+    if (!paired) {
+      return { resolved: false, decision, setAsideIds: [] };
+    }
+    if (decision === "accept") {
+      if (
+        challenger.quarantined === true ||
+        deriveProvenanceEnvelope(challenger).writeAuthority <= 0
+      ) {
+        return { resolved: false, decision, setAsideIds: [] };
+      }
+    }
+
+    let result: { resolved: boolean; setAside: string[] };
+    if (decision === "accept") {
+      result = await this.deps.memory.resolveReview(challengerNoteId, { choice: "keep" });
+    } else if (decision === "keep_owner") {
+      result = await this.deps.memory.resolveReview(ownerNoteId, { choice: "keep" });
+    } else {
+      const targetId = owner.reviewNeeded ? ownerNoteId : challengerNoteId;
+      result = await this.deps.memory.resolveReview(targetId, { choice: "both" });
+    }
+
+    if (result.setAside.length > 0) {
+      this.deps.recall?.drop(result.setAside);
+    }
+    if (result.resolved) {
+      this.conflictScores.delete(`${ownerNoteId}|${challengerNoteId}`);
+      this.conflictScores.delete(`${challengerNoteId}|${ownerNoteId}`);
+      this.deps.memory.syncToStore();
+    }
+    return { resolved: result.resolved, decision, setAsideIds: result.setAside };
+  }
+
+  /** Resolves and returns all live wired dependencies for runtime diagnostics and audits. */
+  getWiredDependencies(): MemoryDreamerWiredDependencies {
+    return {
+      memoryStore: this.deps.memory,
+      db: this.deps.db ?? null,
+      episodic: this.deps.episodic ?? null,
+      recall: this.deps.recall ?? null,
+      archive: this.deps.archive ?? null,
+      openLoops: resolveMaybeGetter(this.deps.openLoops) ?? null,
+      memoryOs: resolveMaybeGetter(this.deps.memoryOs) ?? null,
+      dreaming3: resolveMaybeGetter(this.deps.dreaming3) ?? null,
+      immutableEvaluatorGate: resolveMaybeGetter(this.deps.immutableEvaluatorGate) ?? null,
+      crossLingualVerifier: resolveMaybeGetter(this.deps.crossLingualVerifier) ?? null,
+      hasSleepTimeDistiller: typeof this.deps.sleepTimeDistiller === "function",
+    };
+  }
+
   async dream(window: DreamingWindowState): Promise<DreamingReport> {
     // Set-aside notes past their keeping time are forgotten on every tick, whether or not the
     // pass itself may run: forgetting them is not dreaming work, and must not wait for it.
     await this.purgeExpiredSetAside();
-    const report = await runMemoryDreaming({
-      ...this.deps,
-      journal: this.journal,
-      window,
-    });
-    this.lastReport = report;
-    return report;
+    const {
+      openLoops: rawOpenLoops,
+      memoryOs: rawMemoryOs,
+      dreaming3: rawDreaming3,
+      immutableEvaluatorGate: rawEvaluatorGate,
+      crossLingualVerifier: rawVerifier,
+      isGameActive: externalIsGameActive,
+      signal: externalSignal,
+      ...baseDeps
+    } = this.deps;
+    const openLoops = resolveMaybeGetter(rawOpenLoops) ?? undefined;
+    const memoryOs = resolveMaybeGetter(rawMemoryOs) ?? undefined;
+    const dreaming3 = resolveMaybeGetter(rawDreaming3) ?? null;
+    const immutableEvaluatorGate = resolveMaybeGetter(rawEvaluatorGate) ?? null;
+    const crossLingualVerifier = resolveMaybeGetter(rawVerifier) ?? null;
+
+    const passController = new AbortController();
+    this.activeAbortController = passController;
+    const forwardExternalAbort = (): void => passController.abort();
+    if (externalSignal?.aborted) {
+      passController.abort();
+    } else {
+      externalSignal?.addEventListener("abort", forwardExternalAbort, { once: true });
+    }
+    const effectiveWindow: DreamingWindowState = this.liveGameActive
+      ? { ...window, gameActive: true }
+      : window;
+
+    try {
+      const report = await runMemoryDreaming({
+        ...baseDeps,
+        ...(openLoops ? { openLoops } : {}),
+        ...(memoryOs ? { memoryOs } : {}),
+        dreaming3,
+        immutableEvaluatorGate,
+        crossLingualVerifier,
+        isGameActive: () => this.liveGameActive || externalIsGameActive?.() === true,
+        signal: passController.signal,
+        journal: this.journal,
+        window: effectiveWindow,
+      });
+      for (const pair of report.staleConflictPairs ?? []) {
+        this.conflictScores.set(`${pair.ownerNoteId}|${pair.challengerNoteId}`, pair.contradictionScore);
+      }
+      if (report.tier1BriefPrecomputed) {
+        const briefRes = buildTier1PrecomputedCoreBrief(this.deps.memory.all(), {
+          exclusionPolicy: this.deps.memory.getExclusionPolicy(),
+          nowIso: (this.deps.now?.() ?? new Date()).toISOString(),
+        });
+        this.precomputedTier1Brief = briefRes.brief || null;
+      }
+      this.lastReport = report;
+      return report;
+    } finally {
+      externalSignal?.removeEventListener("abort", forwardExternalAbort);
+      if (this.activeAbortController === passController) {
+        this.activeAbortController = null;
+      }
+    }
   }
 
   /**

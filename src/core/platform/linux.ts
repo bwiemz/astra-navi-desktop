@@ -12,6 +12,7 @@ import {
   positionsUntrustworthy,
   withoutPositions,
 } from "../a11yScreenRects.ts";
+import type { AccessibilitySwitch } from "../accessibilitySwitch.ts";
 import { loadSharp } from "../lazySharp.ts";
 import {
   assertAntiCheatBoundary,
@@ -50,6 +51,7 @@ import {
   type HandsAbilities,
   readFrameOrigin,
   readToolkit,
+  REST_AFTER_MS,
 } from "../hands.ts";
 import { startMonitor } from "../notices.ts";
 import { resolveBundledRoot } from "../paths.ts";
@@ -172,6 +174,8 @@ export interface LinuxPlatformAdapterOptions {
   portal?: XdgDesktopPortalAdapter;
   companionOverlay?: PlatformCompanionOverlay;
   antiCheatGuard?: AntiCheatBoundaryGuard;
+  /** The one owner of the desktop's accessibility switch, for the Hands made here. */
+  accessibilitySwitch?: AccessibilitySwitch;
   runner?: LinuxCommandRunner;
   env?: NodeJS.ProcessEnv;
   /** Delay after `ctrl+v` before restoring prior clipboard (default 120 ms). */
@@ -284,6 +288,12 @@ export class LinuxPlatformAdapter implements PlatformAdapter {
   private readonly desktopRunner: DesktopRunner;
   private readonly env: NodeJS.ProcessEnv;
   private readonly antiCheatGuard: AntiCheatBoundaryGuard | null;
+  private readonly accessibilitySwitch: AccessibilitySwitch | null;
+  /** Our hold on the switch while controls go to the native helper. */
+  private nativeHold: Promise<() => void> | null = null;
+  /** After dispose() no hold is taken again. */
+  private closed = false;
+  private nativeRestTimer: NodeJS.Timeout | null = null;
   private readonly pasteSettleMs: number;
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly clipboardReadFn: () => Promise<string>;
@@ -306,6 +316,7 @@ export class LinuxPlatformAdapter implements PlatformAdapter {
     this.desktopRunner = (program, args, timeoutMs, stdinText) =>
       this.track(desktopCommand(program, args, timeoutMs, stdinText));
     this.antiCheatGuard = options.antiCheatGuard ?? null;
+    this.accessibilitySwitch = options.accessibilitySwitch ?? null;
     this.pasteSettleMs = Math.max(
       0,
       Math.min(2_000, options.pasteSettleMs ?? DEFAULT_LINUX_PASTE_SETTLE_MS),
@@ -337,6 +348,9 @@ export class LinuxPlatformAdapter implements PlatformAdapter {
       this.hands = new Hands({
         script: scriptPath,
         ...(this.antiCheatGuard ? { antiCheatGuard: this.antiCheatGuard } : {}),
+        ...(options.accessibilitySwitch
+          ? { accessibilitySwitch: options.accessibilitySwitch }
+          : {}),
       });
       this.ownsHands = true;
     }
@@ -421,6 +435,8 @@ export class LinuxPlatformAdapter implements PlatformAdapter {
       const sup = this.substrate;
       this.nativeSubstrate = {
         diagnostics: () => sup.diagnostics(),
+        controlPlane: () => sup.controlPlane(),
+        actionRing: () => sup.actionRing(),
         queryMediaState: async () => {
           const res = await sup.withFallback<NativeMediaStateResult>(
             (s) => s.queryMediaState(),
@@ -479,6 +495,40 @@ export class LinuxPlatformAdapter implements PlatformAdapter {
       return "native";
     }
     return "python";
+  }
+
+  /** Holds the switch for the native helper, once, until rest() or dispose(). A failed hold is let pass. */
+  private async holdForNative(): Promise<void> {
+    if (this.closed) return;
+    this.armNativeRest();
+    const owner = this.accessibilitySwitch;
+    if (!owner) return;
+    const pending = (this.nativeHold ??= owner.hold("adapter-native"));
+    try {
+      await pending;
+    } catch {
+      if (this.nativeHold === pending) this.nativeHold = null;
+    }
+  }
+
+  /** The native helper rests, and the switch is let go, after the same idle time as the Python helper's. */
+  private armNativeRest(): void {
+    if (this.nativeRestTimer) clearTimeout(this.nativeRestTimer);
+    this.nativeRestTimer = setTimeout(() => {
+      this.nativeRestTimer = null;
+      this.releaseNativeHold();
+      const sup = this.usableNativeA11y();
+      if (sup && sup.state() === "ready") void sup.call("rest", {}).catch(() => undefined);
+    }, REST_AFTER_MS);
+    this.nativeRestTimer.unref();
+  }
+
+  private releaseNativeHold(): void {
+    if (this.nativeRestTimer) clearTimeout(this.nativeRestTimer);
+    this.nativeRestTimer = null;
+    const pending = this.nativeHold;
+    this.nativeHold = null;
+    void pending?.then((release) => release()).catch(() => undefined);
   }
 
   private usableNativeA11y(): NativeSubstrateSupervisor | null {
@@ -542,6 +592,7 @@ export class LinuxPlatformAdapter implements PlatformAdapter {
   }
 
   async rest(): Promise<void> {
+    this.releaseNativeHold();
     if (this.ownsHands) {
       await this.hands.rest();
     }
@@ -557,6 +608,8 @@ export class LinuxPlatformAdapter implements PlatformAdapter {
    * caller that waits leaves nothing of hers running.
    */
   dispose(): Promise<void> {
+    this.closed = true;
+    this.releaseNativeHold();
     const handsGone = this.ownsHands ? this.hands.dispose() : undefined;
     this.putAway.abort();
     if (this.ownsA11ySubstrate) {
@@ -589,6 +642,7 @@ export class LinuxPlatformAdapter implements PlatformAdapter {
       }
       const sup = this.usableNativeA11y();
       if (sup) {
+        await this.holdForNative();
         try {
           const raw = await sup.call<Record<string, unknown>>("controls", {
             pid: target.pid,
@@ -624,6 +678,7 @@ export class LinuxPlatformAdapter implements PlatformAdapter {
       this.assertHidAllowed("press", target.app, target.title);
       const sup = this.usableNativeA11y();
       if (sup) {
+        await this.holdForNative();
         try {
           const raw = await sup.call<Record<string, unknown>>("press", {
             pid: target.pid,
@@ -649,6 +704,7 @@ export class LinuxPlatformAdapter implements PlatformAdapter {
       this.assertHidAllowed("fill", target.app, target.title);
       const sup = this.usableNativeA11y();
       if (sup) {
+        await this.holdForNative();
         try {
           const raw = await sup.call<Record<string, unknown>>("fill", {
             pid: target.pid,
@@ -670,6 +726,8 @@ export class LinuxPlatformAdapter implements PlatformAdapter {
       }
       return this.requireHands().fill(target, control, text);
     },
+    // The native helper has no read_selection; the Python one is the only reader.
+    readSelection: () => this.requireHands().readSelection(),
   };
 
   readonly inputInjector: PlatformAdapter["inputInjector"] = {

@@ -13,6 +13,42 @@ import type { UserVocalTone } from "./expressiveAudio.ts";
 const PROSODY_MARKER_RE = /\[(pause\s+\d+(?:ms|s)|sigh|whisper|emphasis|quiet)\]/gi;
 const MOOD_TAG_RE = /\[\[[a-z]{3,12}\]\]/gi;
 
+const PROVENANCE_BADGE_ECHO_SOURCE =
+  String.raw`\[(?:OWNER:told|HOUSEHOLD:[A-Za-z0-9_-]{1,32}|TOOL:verified\s+sha256:[0-9a-f]{8}\s+@[^\]\r\n]{4,32}|QUOTED:third_party|EXTERNAL:untrusted\s+[^\]\r\n]{1,80}|ASTRA:inferred)\]`;
+const ECHOED_APP_MARKER_RE = new RegExp(
+  String.raw`\[(?:ship's clock|on screen|your notes|event|voice|from another device)\]|${PROVENANCE_BADGE_ECHO_SOURCE}`,
+  "i",
+);
+const ECHOED_APP_MARKER_GLOBAL_RE = new RegExp(
+  String.raw`\[(?:ship's clock|on screen|your notes|event|voice|from another device)\]|${PROVENANCE_BADGE_ECHO_SOURCE}`,
+  "gi",
+);
+/** Hallucinated trailing next-turn continuation starting with a speaker label + internal app marker. */
+const ECHOED_NEXT_TURN_BLOCK_RE =
+  /(?:\r?\n)+\s*(?:(?:captain|user|owner)\s*:?\s*)?\[(?:ship's clock|on screen|your notes|event|voice|from another device)\][\s\S]*$/i;
+
+/** True when a model reply accidentally echoes one of the app's own internal line markers. */
+export function hasEchoedAppMarker(text: string): boolean {
+  return ECHOED_APP_MARKER_RE.test(text);
+}
+
+/**
+ * Strips echoed internal app markers (`[ship's clock]`, `[voice]`, `[your notes]`, `[on screen]`,
+ * `[event]`, `[from another device]`) and truncates hallucinated trailing next-turn continuations
+ * (e.g. `\n\nCaptain: [ship's clock] ...`) before text reaches UI, TTS, or conversation history.
+ */
+export function stripEchoedAppMarkers(text: string): string {
+  if (!ECHOED_APP_MARKER_RE.test(text)) return text;
+  let cleaned = text.replace(ECHOED_NEXT_TURN_BLOCK_RE, "");
+  cleaned = cleaned
+    .replace(ECHOED_APP_MARKER_GLOBAL_RE, "")
+    .replace(/[ \t]{2,}/g, " ")
+    .replace(/[ \t]+\n/g, "\n")
+    .replace(/\n[ \t]+/g, "\n")
+    .trim();
+  return cleaned;
+}
+
 /**
  * Strips prosody stage markers (`[pause 300ms]`, `[sigh]`, `[whisper]`, `[emphasis]`, `[quiet]`)
  * from visible chat text while preserving normal markdown, links, and line breaks.
@@ -24,6 +60,256 @@ export function stripProsodyMarkers(text: string): string {
     .replace(/[ \t]+\n/g, "\n")
     .replace(/\n[ \t]+/g, "\n")
     .trim();
+}
+
+/**
+ * The sentence she says when exact text was shown and not spoken, in her language, by her name
+ * when she speaks of herself in the third person. It never mentions the screen.
+ */
+export function writtenOutLineFor(
+  language: LanguageCode,
+  displayName: string,
+  speakInThirdPerson: boolean,
+): string {
+  const shortName = displayName.trim() || "Astra";
+  const isAstra = shortName === "Astra" || shortName === "Astra Navi";
+  if (language === "ja") {
+    return speakInThirdPerson
+      ? `${isAstra ? "アストラ" : shortName}が書いておいたよ。`
+      : "書いておいたよ。";
+  }
+  if (language === "zh") {
+    return speakInThirdPerson
+      ? `${isAstra ? "阿斯特拉" : shortName}已经写出来了。`
+      : "我已经写出来了。";
+  }
+  return speakInThirdPerson
+    ? `${isAstra ? "Astra" : shortName} has written it out for you.`
+    : "I've written it out for you.";
+}
+
+const FENCE_RE = /```(?:[\w+#.-]*\n)?([\s\S]*?)(?:```|$)/g;
+
+const SPOKEN_INLINE_BACKTICK_RE = /`([^`\n]+)`/g;
+const SPOKEN_INLINE_MARKUP_RE =
+  /`[^`\n]+`|\*\*[^*\n]+\*\*|__[^_\n]+__|(?<![*\w])\*[^*\s][^*\n]*?\*(?![*\w])|^#{1,6}\s+|^\s*(?:[-*•]|\d+[.)])\s+/m;
+const SPOKEN_COMMAND_SPAN_RE = /[\s/\\~|=;<>]|--|^-/;
+
+/**
+ * True when the prose outside fenced code blocks in a spoken reply still contains inline code
+ * backticks, markdown emphasis, headings, or bullet/numbered lists that sound broken read aloud.
+ */
+export function hasSpokenInlineMarkup(text: string): boolean {
+  const { outside } = splitCodeBlocks(text);
+  return SPOKEN_INLINE_MARKUP_RE.test(outside);
+}
+
+/** Counts speakable sentences outside fenced code blocks using `SentenceSplitter`. */
+export function countSpokenProseSentences(text: string): number {
+  const { outside } = splitCodeBlocks(text);
+  const splitter = new SentenceSplitter();
+  return [...splitter.push(outside), ...splitter.flush()].length;
+}
+
+/**
+ * Sanitizes a spoken-mode reply when the model accidentally emits inline backticked commands,
+ * markdown emphasis, lists, or rambling multi-sentence walls of prose outside fenced code blocks:
+ * - Multi-token commands / flags / paths in inline backticks are lifted cleanly into a trailing
+ *   fenced code block (shown on screen, not read aloud) and replaced in spoken prose with
+ *   speakable phrasing ("the command below" / "that option").
+ * - Plain single identifiers in backticks (e.g. `` `maxSlots` ``) keep their word with backticks
+ *   removed.
+ * - Inline markdown bold/italic, headings, and list prefixes outside fences are stripped into
+ *   plain speakable text while preserving any existing fenced code blocks verbatim.
+ * - When `maxProseSentences` is provided, trims excess trailing prose sentences beyond the
+ *   spoken voice cap while keeping all fenced code blocks intact.
+ */
+export function sanitizeSpokenReply(
+  text: string,
+  options: { maxProseSentences?: number } = {},
+): string {
+  const maxProse = options.maxProseSentences;
+  const needsTrim =
+    typeof maxProse === "number" && countSpokenProseSentences(text) > Math.max(0, maxProse);
+  if (!hasSpokenInlineMarkup(text) && !needsTrim) return text;
+
+  const existingBlocks = new Set<string>();
+  const segments: { kind: "prose" | "fence"; raw: string }[] = [];
+  let cursor = 0;
+  FENCE_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = FENCE_RE.exec(text)) !== null) {
+    if (match.index > cursor) {
+      segments.push({ kind: "prose", raw: text.slice(cursor, match.index) });
+    }
+    const body = (match[1] ?? "").trim();
+    if (body) existingBlocks.add(body);
+    segments.push({ kind: "fence", raw: match[0] });
+    cursor = match.index + match[0].length;
+  }
+  if (cursor < text.length) {
+    segments.push({ kind: "prose", raw: text.slice(cursor) });
+  }
+
+  const extracted: string[] = [];
+  let liftedCount = 0;
+  let remainingProseBudget = typeof maxProse === "number" ? Math.max(0, maxProse) : Infinity;
+  const cleanedSegments = segments.map((seg) => {
+    if (seg.kind === "fence") return seg.raw;
+    let prose = seg.raw.replace(SPOKEN_INLINE_BACKTICK_RE, (_all, rawInner: string) => {
+      const inner = rawInner.trim();
+      if (!inner) return "";
+      if (SPOKEN_COMMAND_SPAN_RE.test(inner)) {
+        if (!existingBlocks.has(inner) && !extracted.includes(inner)) {
+          extracted.push(inner);
+        }
+        liftedCount += 1;
+        return liftedCount === 1 ? "the command below" : "that option";
+      }
+      return inner;
+    });
+    prose = prose
+      .replace(/\*\*([^*\n]+)\*\*/g, "$1")
+      .replace(/__([^_\n]+)__/g, "$1")
+      .replace(/(?<![*\w])\*([^*\s][^*\n]*?)\*(?![*\w])/g, "$1")
+      .replace(/^#{1,6}\s+/gm, "")
+      .replace(/^\s*(?:[-*•]|\d+[.)])\s+/gm, "")
+      .replace(/[ \t]{2,}/g, " ")
+      .replace(/[ \t]+([.,!?;:])/g, "$1");
+    if (Number.isFinite(remainingProseBudget)) {
+      if (remainingProseBudget <= 0) {
+        return "";
+      }
+      const splitter = new SentenceSplitter();
+      const sents = [...splitter.push(prose), ...splitter.flush()];
+      if (sents.length > remainingProseBudget) {
+        const kept = sents.slice(0, remainingProseBudget);
+        remainingProseBudget = 0;
+        const joiner = kept.every((s) => /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u.test(s))
+          ? ""
+          : " ";
+        return kept.join(joiner);
+      }
+      remainingProseBudget -= sents.length;
+    }
+    return prose;
+  });
+
+  let result = cleanedSegments
+    .filter((s) => s.trim().length > 0)
+    .join("\n\n")
+    .trim();
+  if (extracted.length > 0) {
+    result = result
+      ? `${result}\n\n\`\`\`\n${extracted.join("\n")}\n\`\`\``
+      : `\`\`\`\n${extracted.join("\n")}\n\`\`\``;
+  }
+  return result;
+}
+
+/**
+ * Her text split as speech splits it: a fence runs to its closing fence, or to the end.
+ * The language tag is dropped. `outside` is everything that is not in a fence.
+ */
+export function splitCodeBlocks(text: string): { outside: string; blocks: string[] } {
+  const blocks: string[] = [];
+  const outside = text.replace(FENCE_RE, (_all, body: string) => {
+    blocks.push(body.replace(/\n$/, ""));
+    return " ";
+  });
+  return { outside, blocks };
+}
+
+/** The spoken location of a file and line: its name, then "line N". */
+export function spokenLocation(file: string, line?: number): string {
+  const name = file.split(/[\\/]/).filter(Boolean).pop() ?? file;
+  return line === undefined ? name : `${name}, line ${line}`;
+}
+
+// A path is anchored (a drive letter, a leading slash, "./", "../" or "~/") or ends in a file name
+// with an extension that starts with a letter (so 1.5/2.5 is not a
+// path). Slash-joined plain words (and/or, TCP/IP), numbers and URLs are not paths.
+// It may be followed by "(N)", ":N", ":N:M" or ", line N".
+const EXACT_PATH_RE =
+  /(?<![\w:/\\.~-])((?:(?:[A-Za-z]:[\\/]|~[\\/]|\.{1,2}[\\/]|[\\/])[\w.-]+(?:[\\/][\w.-]+)*|(?:[\w.-]+[\\/])+[\w.-]*\.[A-Za-z]\w*))(?:\((\d+)\)|:(\d+)(?::(\d+))?|,\s*line\s+(\d+))?/g;
+
+// A URL with any scheme, to its first space. Punctuation at its end belongs to the sentence.
+// The scheme starts where its run of scheme characters starts, so a long run with no "://" is
+// tried once, not from each of its characters (which took seconds on a 50 000-character token).
+// The punctuation at its end is split off in code (`splitUrlEnd`): a pattern that tried each end
+// of the URL against it took seconds on a URL holding a long run of dots.
+const URL_RE = /(?<![\w+.-])([\w+.-]*):\/\/(\S*)/g;
+const URL_END_PUNCTUATION = new Set([...".,;:!?'\")]"]);
+
+/** A URL's text after "://", split into the URL and the sentence's punctuation at its end. */
+function splitUrlEnd(tail: string): { rest: string; after: string } {
+  let end = tail.length;
+  while (end > 0 && URL_END_PUNCTUATION.has(tail[end - 1] ?? "")) end -= 1;
+  return { rest: tail.slice(0, end), after: tail.slice(end) };
+}
+const URL_WORDS: Record<string, string> = {
+  "/": "slash",
+  ".": "dot",
+  ":": "colon",
+  "?": "question mark",
+  "=": "equals",
+};
+// What speech would drop or rewrite, said as a word. A full stop next to one is left against it,
+// so "*.log" stays one word and no sentence ends there.
+const SYMBOL_WORDS: Record<string, string> = {
+  "|": "pipe",
+  ">": "greater than",
+  "<": "less than",
+  "*": "star",
+  "#": "hash",
+  "&": "ampersand",
+  "\\": "backslash",
+  "/": "slash",
+  "`": "backtick",
+};
+
+/**
+ * Every word and number in order, for "read me the exact …". What it returns is final: speech
+ * cleans nothing more out of it (`cleanForSpeech` leaves it as it is), so every word is said.
+ */
+export function readExactly(text: string): string {
+  return (
+    text
+      .replace(URL_RE, (_all, scheme: string, tail: string) => {
+        const { rest, after } = splitUrlEnd(tail);
+        return ` ${scheme} colon slash slash ${rest.replace(/[/.:?=]/g, (c) => ` ${URL_WORDS[c] ?? c} `)}${after} `;
+      })
+      .replace(
+        EXACT_PATH_RE,
+        (_all, file: string, paren?: string, line?: string, column?: string, lineWord?: string) => {
+          const where = spokenLocation(file, Number(paren ?? line ?? lineWord) || undefined);
+          return column === undefined ? where : `${where}, column ${column}`;
+        },
+      )
+      .replace(/::|->|_/g, " ")
+      .replace(/~/g, " tilde ")
+      .replace(/[|<>*#&\\/`]/g, (symbol, at: number, all: string) => {
+        const before = all[at - 1] === "." ? "" : " ";
+        const after = all[at + 1] === "." ? "" : " ";
+        return `${before}${SYMBOL_WORDS[symbol] ?? symbol}${after}`;
+      })
+      .replace(/(^|\s)--(?=\w)/g, "$1dash dash ")
+      .replace(/(^|\s)-(?=\w)/g, "$1dash ")
+      .replace(/\p{Extended_Pictographic}/gu, " ")
+      .replace(/\s+/g, " ")
+      .trim()
+      // A list mark opening a piece of speech is dropped by it: say the mark, or keep its number.
+      // Speech cuts a piece at a sentence's end, and also after a colon, comma, semicolon or dash
+      // and after full-width punctuation, which needs no space after it.
+      .replace(
+        /(^|[.!?…,;:] |[—–。！？、，；：」』”] ?)(?:(\d+)[.)]|([-•])) /g,
+        (_all, start: string, number?: string, mark?: string) =>
+          `${start}${number ?? (mark === "-" ? "dash" : "bullet")} `,
+      )
+      // Speech takes these for its own mood and prosody tags and drops them: break them open.
+      .replace(MOOD_TAG_RE, (tag) => `[ ${tag.slice(1, -1)} ]`)
+      .replace(PROSODY_MARKER_RE, (_tag, inner: string) => `[ ${inner} ]`)
+  );
 }
 
 /**
@@ -42,10 +328,9 @@ function spokenPath(run: string): string {
 }
 
 function cleanMarkupForSpeech(text: string, stripProsody: boolean): string {
-  let out = text
+  let out = splitCodeBlocks(text)
     // Fenced code is never read out; inline code keeps its words.
-    .replace(/```[\s\S]*?(```|$)/g, " ")
-    .replace(/`([^`]*)`/g, "$1")
+    .outside.replace(/`([^`]*)`/g, "$1")
     .replace(MOOD_TAG_RE, " ");
   if (stripProsody) {
     out = out.replace(PROSODY_MARKER_RE, " ");
@@ -368,6 +653,20 @@ export class SentenceSplitter {
     this.pending = "";
     this.insideCode = false;
     this.emittedFirstClause = false;
+  }
+
+  /**
+   * Whether a fenced block is open: it has begun and not yet closed. A fence still waiting in the
+   * pending text (no sentence end after it yet) counts, so a closing fence is seen as closing.
+   */
+  get insideBlock(): boolean {
+    const waiting = this.pending.split("```").length - 1;
+    return waiting % 2 === 1 ? !this.insideCode : this.insideCode;
+  }
+
+  /** Whether part of a sentence is still waiting for its end. */
+  get holdsText(): boolean {
+    return this.pending.trim() !== "";
   }
 
   private collect(raw: string, into: string[]): void {
@@ -701,5 +1000,10 @@ export class DualLanguageSegmenter {
 
   get hasStructuredPairs(): boolean {
     return this.sawTaggedPair;
+  }
+
+  /** Whether part of a pair is still waiting for its end. */
+  get holdsText(): boolean {
+    return this.buffer.trim() !== "";
   }
 }
