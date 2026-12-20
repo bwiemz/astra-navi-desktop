@@ -48,7 +48,6 @@ export interface RendererStageEmbodimentConfig {
 
 export interface Phase1StageBridgeHooks {
   onDesktopCursorDirection?: (listener: (dir: { dx: number; dy: number }) => void) => unknown;
-  onMusicSpectrum?: (listener: (bins: ArrayLike<number>) => void) => unknown;
   onMusicReactiveEnabled?: (listener: (enabled: boolean) => void) => unknown;
   onFocusCompanyMode?: (listener: (active: boolean) => void) => unknown;
   onHologramShader?: (
@@ -91,6 +90,7 @@ export interface StageTelemetryHudDeps {
   setStageLightingMood: (mood: StageLightingMood) => void;
   getLiveSubtitlesActive: () => boolean;
   setLiveSubtitlesActive: (on: boolean) => void;
+  setLiveSubtitlesError?: (error: string | null) => void;
   getStageYieldedTo2D: () => boolean;
   setStageYieldedTo2D: (on: boolean) => void;
   getStageSuspended: () => boolean;
@@ -103,6 +103,8 @@ export interface StageTelemetryHudDeps {
   syncControlsIsland: () => void;
   syncLiveFooterVisibility: () => void;
   showBalloon: () => void;
+  onCallHushingChange?: (state: { active: boolean; appName?: string | null }) => void;
+  onError?: (message: string) => void;
 }
 
 export interface StageTelemetryHudBinder {
@@ -120,7 +122,18 @@ export function wireStageTelemetryAndHud(deps: StageTelemetryHudDeps): StageTele
   let pendingSubtitlesTelemetry: LiveSubtitlesTelemetry | null = null;
   bridge.onSubtitlesTelemetry?.((telemetry) => {
     pendingSubtitlesTelemetry = telemetry;
-    deps.setLiveSubtitlesActive(telemetry.enabled === true);
+    const stateErr =
+      telemetry.state === "model-missing" || telemetry.state === "unavailable"
+        ? telemetry.state
+        : null;
+    const errText = telemetry.lastError ?? stateErr;
+    const active =
+      telemetry.enabled === true &&
+      telemetry.state !== "error" &&
+      telemetry.state !== "off" &&
+      stateErr === null;
+    deps.setLiveSubtitlesActive(active);
+    deps.setLiveSubtitlesError?.(active ? null : errText);
     deps.syncControlsIsland();
     deps.getStage()?.setSubtitlesTelemetry(telemetry);
   });
@@ -252,8 +265,9 @@ export function wireStageTelemetryAndHud(deps: StageTelemetryHudDeps): StageTele
         if (typeof phase1Bridge.revokeAllGrants === "function") {
           return phase1Bridge.revokeAllGrants();
         }
-        return { ok: true, activeCount: 0 };
+        return { ok: false, activeCount: 0, error: "Grant revocation is unavailable." };
       },
+      onError: (message) => deps.onError?.(message),
     });
     deps.setGrantShield(grantShield);
     phase1Bridge.onGrantsChanged?.((payload) => {
@@ -263,9 +277,6 @@ export function wireStageTelemetryAndHud(deps: StageTelemetryHudDeps): StageTele
 
   phase1Bridge.onDesktopCursorDirection?.((dir) => {
     deps.getStage()?.setDesktopCursorDirection?.(dir.dx, dir.dy);
-  });
-  phase1Bridge.onMusicSpectrum?.((bins) => {
-    deps.getStage()?.feedMusicSpectrum?.(bins);
   });
   phase1Bridge.onMusicReactiveEnabled?.((enabled) => {
     pendingPhase1.musicReactive = enabled;
@@ -308,6 +319,7 @@ export function wireStageTelemetryAndHud(deps: StageTelemetryHudDeps): StageTele
         deps.getStage()?.setHologramShader?.(enabled);
         phase1Bridge.setHologramShaderEnabled?.(enabled);
       },
+      // Lighting mood is session-only (not persisted to config across reloads).
       onChangeLightingMood: (mood) => {
         deps.setStageLightingMood(mood);
         document.body.dataset["lightingMood"] = mood;
@@ -327,6 +339,21 @@ export function wireStageTelemetryAndHud(deps: StageTelemetryHudDeps): StageTele
 
   bridge.onMicDevicePreference?.((pref) => {
     void voice.selectMicDevice(pref).catch(() => undefined);
+  });
+  bridge.onCallHushingState?.((state) => {
+    if (deps.onCallHushingChange) {
+      deps.onCallHushingChange(state);
+      return;
+    }
+    const pill = document.getElementById("status-pill");
+    if (!pill) return;
+    if (state.active) {
+      pill.dataset["callHushing"] = "true";
+      pill.title = state.appName ? `Call-hushing active (${state.appName})` : "Call-hushing active";
+    } else {
+      delete pill.dataset["callHushing"];
+      pill.title = "";
+    }
   });
   document.getElementById("coach-prev")?.addEventListener("click", () => {
     bridge.coachAction("prev");

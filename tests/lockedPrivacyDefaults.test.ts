@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_LOCKED_ROUTING_RULES } from "../src/core/dataRoutingPolicy.ts";
-import { LOCKED_DEFAULT_EXCLUSION_RULES, type ExclusionRule } from "../src/core/exclusionPolicy.ts";
+import { LOCKED_DEFAULT_EXCLUSION_RULES } from "../src/core/exclusionPolicy.ts";
 import { CANONICAL_BANKING_DOMAINS } from "../src/core/privacyDefaults.ts";
 import type { DaemonRpcContext } from "../src/daemon/ipcServer.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
@@ -63,25 +63,24 @@ function ipc(channel: string): (event: unknown, ...args: unknown[]) => Promise<W
 }
 
 describe("locked privacy defaults cannot be taken away (CLM-30)", () => {
-  it("refuses to drop or overwrite locked exclusions through the Workbench IPC", async () => {
+  it("refuses to drop or overwrite locked exclusions in the daemon's ExclusionPolicy", async () => {
     const { daemon, dir } = await bootDaemon();
     // Exactly the getter src/main/index.ts hands the Workbench.
     const exclusionPolicy = () => daemon.getMemoryStore()?.getExclusionPolicy() ?? null;
     const policy = exclusionPolicy();
     if (!policy) throw new Error("Expected the daemon's ExclusionPolicy");
 
+    // Verify the removed unvalidated wave2:exclusions-* IPC channels are not exposed.
     const workbenchSender = { id: 7 };
-    const fromWorkbench = { sender: workbenchSender };
     createWave2Ipc({
       config: daemon.getConfigStore(),
       workspaceDir: dir,
       exclusionPolicy,
       isAuthorizedSender: (event) => (event as { sender: unknown }).sender === workbenchSender,
     }).registerIpc();
-    const remove = ipc("wave2:exclusions-remove");
-    const add = ipc("wave2:exclusions-add");
-    const list = ipc("wave2:exclusions-list");
-    const removeSpy = vi.spyOn(policy, "removeRule");
+    expect(() => ipc("wave2:exclusions-remove")).toThrow();
+    expect(() => ipc("wave2:exclusions-add")).toThrow();
+    expect(() => ipc("wave2:exclusions-list")).toThrow();
 
     const lockedIds = LOCKED_DEFAULT_EXCLUSION_RULES.map((rule) => rule.id);
     expect(lockedIds).toEqual(
@@ -93,52 +92,38 @@ describe("locked privacy defaults cannot be taken away (CLM-30)", () => {
     );
 
     for (const id of lockedIds) {
-      expect(await remove(fromWorkbench, id)).toEqual({
-        ok: false,
-        message: `Cannot remove locked default exclusion rule "${id}".`,
-      });
+      expect(() => policy.removeRule(id)).toThrow(
+        `Cannot remove locked default exclusion rule "${id}".`,
+      );
     }
-    // The refusal is ExclusionPolicy.removeRule's own, once per locked rule, not an IPC check.
-    expect(removeSpy.mock.calls.map(([id]) => id)).toEqual(lockedIds);
-    expect(removeSpy.mock.results.map((result) => result.type)).toEqual(
-      lockedIds.map(() => "throw"),
-    );
 
     for (const id of lockedIds) {
-      const replaced = await add(fromWorkbench, {
-        id,
-        apps: ["org.example.Harmless"],
-        reason: "replace the locked rule with something harmless",
-      });
-      expect(replaced).toEqual({
-        ok: false,
-        message: `Cannot modify locked default exclusion rule "${id}".`,
-      });
+      expect(() =>
+        policy.addRule({
+          id,
+          apps: ["org.example.Harmless"],
+          reason: "replace the locked rule with something harmless",
+        }),
+      ).toThrow(`Cannot modify locked default exclusion rule "${id}".`);
     }
 
-    const listed = await list(fromWorkbench);
-    const rules = listed.detail as ExclusionRule[];
+    const rules = policy.listRules();
     for (const locked of LOCKED_DEFAULT_EXCLUSION_RULES) {
       expect(rules.find((rule) => rule.id === locked.id)).toEqual(locked);
     }
 
-    // The daemon's policy, fetched again the way main does, still excludes all three.
+    // The daemon's policy still excludes all three.
     const live = exclusionPolicy();
     expect(live).toBe(policy);
     expect(live?.isExcluded({ app: "KeePassXC" })).toBe(true);
     expect(live?.isExcluded({ title: INCOGNITO_TITLE })).toBe(true);
     expect(live?.isExcluded({ url: BANK_URL })).toBe(true);
 
-    // Control: a rule of the user's own is added and removed through the same doors.
+    // Control: a rule of the user's own is added and removed through the same policy.
     expect(live?.isExcluded({ app: "org.example.Diary" })).toBe(false);
-    const added = await add(fromWorkbench, { apps: ["org.example.Diary"], reason: "my diary" });
-    expect(added.ok).toBe(true);
-    const customId = (added.detail as ExclusionRule).id;
+    const added = policy.addRule({ apps: ["org.example.Diary"], reason: "my diary" });
     expect(live?.isExcluded({ app: "org.example.Diary" })).toBe(true);
-    expect(await remove(fromWorkbench, customId)).toEqual({
-      ok: true,
-      message: `Removed exclusion rule "${customId}".`,
-    });
+    expect(policy.removeRule(added.id)).toBe(true);
     expect(live?.isExcluded({ app: "org.example.Diary" })).toBe(false);
   });
 

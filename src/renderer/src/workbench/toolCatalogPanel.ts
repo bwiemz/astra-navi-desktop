@@ -99,7 +99,11 @@ export function renderWorkbenchToolCatalogPanel(
   mTotal.id = "tool-catalog-total-indexed";
   mTotal.append(
     el("span", "wb-muted", "Total Indexed Tools"),
-    el("strong", undefined, `${snapshot.totalIndexedCount} (${snapshot.tier0Count} Tier-0 · ${snapshot.deferredCount} Deferred)`),
+    el(
+      "strong",
+      undefined,
+      `${snapshot.totalIndexedCount} (+2 meta) (${snapshot.tier0Count} Tier-0 · ${snapshot.deferredCount} Deferred)`,
+    ),
   );
   const mPrefixHash = el("div", "wb-metric");
   mPrefixHash.id = "tool-catalog-prefix-hash";

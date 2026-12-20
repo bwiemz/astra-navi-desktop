@@ -1547,7 +1547,8 @@ body[data-fixed="true"] .log {
   background: var(--starfield);
 }
 
-.log-list:not(:empty) + .log-empty {
+.log-list:not(:empty) + .log-empty,
+#log:has(#log-live:not([hidden])) .log-empty {
   display: none;
 }
 
@@ -1992,23 +1993,21 @@ body[data-click-through="true"] .controls-island:focus-within {
   justify-content: center;
   gap: 3px;
   max-width: 100%;
-  overflow: hidden;
+  overflow: visible;
 }
 
 .ci-pill {
-  flex: 0 1 auto;
+  flex: 0 0 auto;
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
   white-space: nowrap;
-  padding: 2px 7px;
+  padding: 2px 6px;
   border: 1px solid var(--edge);
   border-radius: 999px;
   background: var(--void-glass);
   color: var(--starlight);
   font: inherit;
   font-family: var(--font-display);
-  font-size: 10.5px;
+  font-size: 10px;
   font-weight: 600;
   line-height: 1.25;
   cursor: pointer;
@@ -2272,6 +2271,7 @@ body[data-click-through="true"] .controls-island:focus-within {
 
 .status-stop {
   flex: none;
+  pointer-events: auto;
   padding: 0 7px;
   border: 1px solid var(--edge);
   border-radius: 999px;

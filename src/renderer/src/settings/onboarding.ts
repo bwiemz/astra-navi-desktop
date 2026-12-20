@@ -672,7 +672,15 @@ export function wireOnboarding(
         onView(view);
         element("wiz-hw-reason").textContent =
           `Downloading "${tier}" in the background — feel free to preview the avatar, test voices, or browse Settings while it finishes.`;
-        void bridge.downloadStatus().then(renderDownloadProgress);
+        void bridge
+          .downloadStatus()
+          .then(renderDownloadProgress)
+          .catch((error: unknown) => {
+            element("wiz-hw-reason").textContent = ipcErrorText(
+              error,
+              "Could not read download status.",
+            );
+          });
       })
       .catch((error: unknown) => {
         element("wiz-hw-reason").textContent = ipcErrorText(
@@ -705,7 +713,12 @@ export function wireOnboarding(
     bridge.importAvatarModel(),
   );
   bridge.onDownloadProgress(renderDownloadProgress);
-  void bridge.downloadStatus().then(renderDownloadProgress);
+  void bridge
+    .downloadStatus()
+    .then(renderDownloadProgress)
+    .catch((error: unknown) => {
+      element("wiz-dl-stats").textContent = ipcErrorText(error, "Could not read download status.");
+    });
   element<HTMLSelectElement>("wiz-language").addEventListener("change", (event) => {
     void savePatch({
       language: (event.currentTarget as HTMLSelectElement).value as SettingsView["language"],
@@ -727,7 +740,9 @@ export function wireOnboarding(
         }
         if (activePreviewAudio) activePreviewAudio.pause();
         activePreviewAudio = new Audio(dataUri);
-        void activePreviewAudio.play();
+        void activePreviewAudio.play().catch(() => {
+          note.textContent = "Could not play voice preview.";
+        });
         const plan = planHonestVoicePreview(voice, latestView?.designedVoicesReady === true);
         note.textContent = plan.statusText;
         if (plan.patch) {

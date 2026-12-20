@@ -1109,7 +1109,6 @@ export function createCloudCascadeHandlers(
       getSdftEpochManager,
       resolveBase,
       getEffectiveInferenceLocality,
-      grantOffMachineSessionConsent,
       getOffMachineConsentState,
       applyActivatedCustomBrain,
       resolveCustomHfSource,

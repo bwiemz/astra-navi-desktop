@@ -64,8 +64,8 @@ export function createA2aFleetHandlers(deps: A2aFleetHandlerDeps): A2aFleetContr
     if (!orchestrator) {
       const hub = deps.getStationContinuityHub?.() ?? null;
       return {
-        localNodeId: "astra-fleet-standby",
-        localDisplayName: "Astra Desktop Orchestrator",
+        localNodeId: "",
+        localDisplayName: "Orchestrator (not initialized)",
         localCertSha256: "",
         localEndpoint: null,
         mtlsPinningRequired: true,

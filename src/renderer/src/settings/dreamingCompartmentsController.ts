@@ -124,6 +124,7 @@ export function mountDreamingCompartmentsPanel(
         retrainBtn.dataset["action"] = "retrain";
         retrainBtn.textContent = "Retrain Compartment";
         retrainBtn.addEventListener("click", () => {
+          retrainBtn.disabled = true;
           if (admitFeedback) admitFeedback.textContent = `Retraining ${comp.compartmentId}...`;
           void api
             .retrainCompartment({ compartmentId: comp.compartmentId })
@@ -134,6 +135,14 @@ export function mountDreamingCompartmentsPanel(
                   : `Retrain failed: ${res.error ?? "unknown error"}`;
               }
               renderStatus(res.status);
+            })
+            .catch((err: unknown) => {
+              if (admitFeedback) {
+                admitFeedback.textContent = `Retrain failed: ${err instanceof Error ? err.message : String(err)}`;
+              }
+            })
+            .finally(() => {
+              retrainBtn.disabled = false;
             });
         });
 
@@ -142,7 +151,15 @@ export function mountDreamingCompartmentsPanel(
         wipeBtn.className = "danger";
         wipeBtn.dataset["action"] = "wipe";
         wipeBtn.textContent = "Wipe + 7-Surface Receipt";
+        let wipeArmed = false;
         wipeBtn.addEventListener("click", () => {
+          if (!wipeArmed) {
+            wipeArmed = true;
+            wipeBtn.textContent = "Confirm Wipe";
+            return;
+          }
+          wipeArmed = false;
+          wipeBtn.disabled = true;
           if (wipeStatusEl) wipeStatusEl.textContent = `Wiping ${comp.compartmentId}...`;
           void api
             .wipeCompartment({
@@ -160,6 +177,15 @@ export function mountDreamingCompartmentsPanel(
                   : `Wipe failed: ${res.error ?? "unknown error"}`;
               }
               renderStatus(res.status);
+            })
+            .catch((err: unknown) => {
+              if (wipeStatusEl) {
+                wipeStatusEl.textContent = `Wipe failed: ${err instanceof Error ? err.message : String(err)}`;
+              }
+            })
+            .finally(() => {
+              wipeBtn.disabled = false;
+              wipeBtn.textContent = "Wipe + 7-Surface Receipt";
             });
         });
 
@@ -187,14 +213,27 @@ export function mountDreamingCompartmentsPanel(
 
   enabledToggle?.addEventListener("change", async () => {
     const want = enabledToggle.checked;
-    const res = await api.setEnabled({
-      enabled: want,
-      captainOptIn: want,
-    });
-    if (!res.ok && statusLine) {
-      statusLine.textContent = res.error ?? "Could not update Dreaming 3.0 opt-in.";
+    enabledToggle.disabled = true;
+    try {
+      const res = await api.setEnabled({
+        enabled: want,
+        captainOptIn: want,
+      });
+      if (!res.ok) {
+        enabledToggle.checked = !want;
+        if (statusLine) {
+          statusLine.textContent = res.error ?? "Could not update Dreaming 3.0 opt-in.";
+        }
+      }
+      renderStatus(res.status);
+    } catch (err: unknown) {
+      enabledToggle.checked = !want;
+      if (statusLine) {
+        statusLine.textContent = err instanceof Error ? err.message : String(err);
+      }
+    } finally {
+      enabledToggle.disabled = false;
     }
-    renderStatus(res.status);
   });
 
   admitBtn?.addEventListener("click", async () => {
@@ -209,28 +248,37 @@ export function mountDreamingCompartmentsPanel(
       }
       return;
     }
-    const res = await api.admitRecord({
-      compartmentId,
-      domain,
-      title,
-      prompt,
-      response,
-    });
-    if (res.ok && res.admitted) {
-      if (admitFeedback) {
-        admitFeedback.textContent = `Admitted ${domain} record into "${compartmentId}".`;
+    admitBtn.disabled = true;
+    try {
+      const res = await api.admitRecord({
+        compartmentId,
+        domain,
+        title,
+        prompt,
+        response,
+      });
+      if (res.ok && res.admitted) {
+        if (admitFeedback) {
+          admitFeedback.textContent = `Admitted ${domain} record into "${compartmentId}".`;
+        }
+        if (titleEl) titleEl.value = "";
+        if (promptEl) promptEl.value = "";
+        if (responseEl) responseEl.value = "";
+      } else if (admitFeedback) {
+        admitFeedback.textContent =
+          res.error ??
+          (res.reasons?.length
+            ? `Rejected (${res.code ?? "FILTER"}): ${res.reasons.join("; ")}`
+            : "Record rejected by Dreaming 3.0 safety filter.");
       }
-      if (titleEl) titleEl.value = "";
-      if (promptEl) promptEl.value = "";
-      if (responseEl) responseEl.value = "";
-    } else if (admitFeedback) {
-      admitFeedback.textContent =
-        res.error ??
-        (res.reasons?.length
-          ? `Rejected (${res.code ?? "FILTER"}): ${res.reasons.join("; ")}`
-          : "Record rejected by Dreaming 3.0 safety filter.");
+      renderStatus(res.status);
+    } catch (err: unknown) {
+      if (admitFeedback) {
+        admitFeedback.textContent = `Admit failed: ${err instanceof Error ? err.message : String(err)}`;
+      }
+    } finally {
+      admitBtn.disabled = false;
     }
-    renderStatus(res.status);
   });
 
   if (options.autoLoad !== false) {

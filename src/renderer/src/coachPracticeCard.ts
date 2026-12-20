@@ -13,6 +13,17 @@ function byId(id: string): HTMLElement | null {
   return typeof document === "undefined" ? null : document.getElementById(id);
 }
 
+function setPracticeButtonsDisabled(disabled: boolean): void {
+  const containerIds = ["coach-practice-actions", "coach-practice-answer", "coach-practice-parts"];
+  for (const id of containerIds) {
+    const container = byId(id);
+    if (!container) continue;
+    for (const btn of container.querySelectorAll<HTMLButtonElement>("button")) {
+      btn.disabled = disabled;
+    }
+  }
+}
+
 /** Shows the practice in `step` on the card, or takes it off when there is none. */
 export function renderCoachPracticeCard(
   step: CoachOverlayStepState | null,
@@ -31,6 +42,7 @@ export function renderCoachPracticeCard(
   const asking = running ? (practice.asking ?? null) : null;
   if (actions) actions.hidden = !running || asking === "did-it-work";
   if (answer) answer.hidden = asking !== "did-it-work";
+  setPracticeButtonsDisabled(false);
   if (!parts) return;
   const listed = asking === "which-part" ? (practice?.parts ?? []) : [];
   parts.replaceChildren(
@@ -40,7 +52,10 @@ export function renderCoachPracticeCard(
       button.className = "button coach-practice-part";
       button.textContent = `${part.number}. ${part.title}`;
       button.setAttribute("aria-label", `Part ${part.number}: ${part.title}`);
-      button.addEventListener("click", () => send("pick", String(part.number)));
+      button.addEventListener("click", () => {
+        setPracticeButtonsDisabled(true);
+        send("pick", String(part.number));
+      });
       return button;
     }),
   );
@@ -50,7 +65,12 @@ export function renderCoachPracticeCard(
 /** Wires the card's fixed practice buttons to `send`. */
 export function wireCoachPracticeButtons(send: CoachPracticeSend): void {
   const wire = (id: string, action: CoachPracticeCardAction): void => {
-    byId(id)?.addEventListener("click", () => send(action));
+    const btn = byId(id) as HTMLButtonElement | null;
+    btn?.addEventListener("click", () => {
+      if (btn.disabled) return;
+      btn.disabled = true;
+      send(action);
+    });
   };
   wire("coach-practice-hint", "hint");
   wire("coach-practice-again", "again");

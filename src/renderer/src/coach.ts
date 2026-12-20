@@ -128,7 +128,7 @@ export function renderCoachOverlay(payload: CoachOverlayRenderPayload | null): v
       reanchorNote.textContent = "";
     }
     if (voiceHints) {
-      voiceHints.hidden = false;
+      voiceHints.hidden = true;
       voiceHints.textContent = "";
     }
     if (practiceSay) {

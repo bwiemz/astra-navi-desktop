@@ -1,3 +1,4 @@
+import type { WorkspaceFrame, WorkspaceInputEvent } from "../../../core/isolatedWorkspace.ts";
 import type { MissionControlAction, MissionDagView } from "../../../shared/missionControl.ts";
 import type { MissionInboxSnapshot } from "../../../shared/missionInbox.ts";
 import type { DurableHtnSnapshotView } from "../../../shared/v83DurableHtnIpc.ts";
@@ -7,6 +8,20 @@ import { renderMissionInboxPanel } from "./missionInbox.ts";
 import { renderWorkflowsPanel, type WorkflowViewItem } from "./workflows.ts";
 import { renderWorkspacesPanel, type WorkspaceViewItem } from "./workspaces.ts";
 
+/** Extracts printable diff text from `mc:mission-action` `workflow:diff` (`WorkflowDiffResult` or string). */
+export function extractWorkflowDiffText(result: unknown): string {
+  if (typeof result === "string") return result;
+  if (
+    result &&
+    typeof result === "object" &&
+    "text" in result &&
+    typeof (result as { text?: unknown }).text === "string"
+  ) {
+    return (result as { text: string }).text;
+  }
+  return "";
+}
+
 export interface MissionsPanelExtraData {
   missionInbox?: MissionInboxSnapshot;
   agentQueue?: readonly AgentQueueViewItem[];
@@ -14,6 +29,10 @@ export interface MissionsPanelExtraData {
   workflows?: readonly WorkflowViewItem[];
   durableHtn?: DurableHtnSnapshotView | null;
   durableHtnActions?: DurableHtnPanelActions;
+  onCaptureWorkspaceFrame?: (id: string) => Promise<WorkspaceFrame | null>;
+  onSendWorkspaceInput?: (id: string, event: WorkspaceInputEvent) => Promise<void>;
+  onDiffWorkflow?: (id: string, fromVersion: number, toVersion: number) => Promise<string>;
+  onError?: (message: string) => void;
 }
 
 interface MissionControlBridgeApi {
@@ -23,7 +42,17 @@ interface MissionControlBridgeApi {
     workspaces?: WorkspaceViewItem[];
     workflows?: WorkflowViewItem[];
   }>;
-  actMission?: (id: string, action: string) => Promise<{ ok: boolean; message: string }>;
+  actMission?: (
+    id: string,
+    action: string,
+  ) => Promise<{ ok: boolean; message: string; result?: unknown }>;
+  captureWorkspaceFrame?: (
+    id: string,
+  ) => Promise<{ ok: boolean; frame?: WorkspaceFrame; message?: string }>;
+  sendWorkspaceInput?: (
+    id: string,
+    event: WorkspaceInputEvent,
+  ) => Promise<{ ok: boolean; message: string }>;
 }
 
 interface MissionControlWindowApi {
@@ -165,7 +194,9 @@ export function renderMissionsPanel(
         btn.type = "button";
         btn.addEventListener("click", () => {
           btn.disabled = true;
-          void onAction(mission.id, action);
+          void Promise.resolve(onAction(mission.id, action)).finally(() => {
+            btn.disabled = false;
+          });
         });
         right.appendChild(btn);
       };
@@ -274,21 +305,62 @@ export function renderMissionsPanel(
       });
     }
     if (data.workspaces) {
+      const api = getMissionControlApi();
+      const onCaptureFrame =
+        data.onCaptureWorkspaceFrame ??
+        (api?.captureWorkspaceFrame
+          ? async (id: string) => {
+              const res = await api.captureWorkspaceFrame?.(id);
+              if (res && !res.ok) {
+                data.onError?.(res.message ?? "Could not capture workspace frame.");
+                return null;
+              }
+              return res?.frame ?? null;
+            }
+          : undefined);
+      const onSendInput =
+        data.onSendWorkspaceInput ??
+        (api?.sendWorkspaceInput
+          ? async (id: string, ev: WorkspaceInputEvent) => {
+              const res = await api.sendWorkspaceInput?.(id, ev);
+              if (res && !res.ok) {
+                data.onError?.(res.message || "Could not forward workspace input.");
+              }
+            }
+          : undefined);
       renderWorkspacesPanel(wsHost, data.workspaces, {
         onCreate: (name) => dispatchMultiplex(name, "workspace:create"),
         onWatch: (id) => dispatchMultiplex(id, "workspace:watch"),
         onTakeover: (id) => dispatchMultiplex(id, "workspace:takeover"),
         onHandback: (id) => dispatchMultiplex(id, "workspace:handback"),
         onStop: (id) => dispatchMultiplex(id, "workspace:stop"),
+        ...(onCaptureFrame ? { onCaptureFrame } : {}),
+        ...(onSendInput ? { onSendInput } : {}),
+        ...(data.onError ? { onError: data.onError } : {}),
       });
     }
     if (data.workflows) {
+      const api = getMissionControlApi();
+      const onDiff =
+        data.onDiffWorkflow ??
+        (api?.actMission
+          ? async (id: string, fromVersion: number, toVersion: number) => {
+              const res = await api.actMission?.(id, `workflow:diff:${fromVersion}:${toVersion}`);
+              if (!res) return "";
+              if (!res.ok) {
+                data.onError?.(res.message || "Could not diff workflow versions.");
+                return "";
+              }
+              return extractWorkflowDiffText(res.result);
+            }
+          : undefined);
       renderWorkflowsPanel(wfHost, data.workflows, {
         onRun: (id) => dispatchMultiplex(id, "workflow:run"),
         onCancel: (id) => dispatchMultiplex(id, "workflow:cancel"),
         onRatify: (id) => dispatchMultiplex(id, "workflow:ratify"),
         onRemove: (id) => dispatchMultiplex(id, "workflow:remove"),
         onExport: (id) => dispatchMultiplex(id, "workflow:export"),
+        ...(onDiff ? { onDiff } : {}),
       });
     }
   };

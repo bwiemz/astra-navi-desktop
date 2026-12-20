@@ -714,6 +714,9 @@ export function registerDesktopIpc(deps: DesktopIpcDeps): void {
       event,
     ): Promise<{ removed: boolean; userText: string | null; forgottenMemories: number }> => {
       if (!fromMainWindow(event)) throw new Error("Not allowed from here.");
+      if (forgetInFlight) {
+        throw new Error("Already forgetting the last turn.");
+      }
       forgetInFlight = true;
       try {
         const localBrain = deps.brain();

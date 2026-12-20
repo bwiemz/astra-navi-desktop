@@ -1,4 +1,5 @@
 import { contextBridge, ipcRenderer } from "electron";
+import type { WorkspaceFrame, WorkspaceInputEvent } from "../core/isolatedWorkspace.ts";
 import type { Config } from "../core/config.ts";
 import type { MemoryKind } from "../core/memory.ts";
 import type {
@@ -121,7 +122,15 @@ import { WORKBENCH_TABS, type WorkbenchBridge, type WorkbenchTab } from "../shar
 
 const VALID_TABS = new Set<string>(WORKBENCH_TABS.map((t) => t.id));
 
-const missionControl: MissionControlBridge = {
+const missionControl: MissionControlBridge & {
+  captureWorkspaceFrame: (
+    id: string,
+  ) => Promise<{ ok: boolean; frame?: WorkspaceFrame; message?: string }>;
+  sendWorkspaceInput: (
+    id: string,
+    inputEvent: WorkspaceInputEvent,
+  ) => Promise<{ ok: boolean; message: string }>;
+} = {
   getSnapshot: () => ipcRenderer.invoke("mc:snapshot") as Promise<MissionControlSnapshot>,
   actMission: (id: string, action: MissionControlAction) =>
     ipcRenderer.invoke("mc:mission-action", id, action) as Promise<MissionControlActionResult>,
@@ -163,6 +172,17 @@ const missionControl: MissionControlBridge = {
     }>,
   restartAfterCodeFix: () =>
     ipcRenderer.invoke("mc:code-fix-restart") as Promise<{ ok: boolean; message: string }>,
+  captureWorkspaceFrame: (id: string) =>
+    ipcRenderer.invoke("mc:workspace-frame", id) as Promise<{
+      ok: boolean;
+      frame?: WorkspaceFrame;
+      message?: string;
+    }>,
+  sendWorkspaceInput: (id: string, inputEvent: WorkspaceInputEvent) =>
+    ipcRenderer.invoke("mc:workspace-input", id, inputEvent) as Promise<{
+      ok: boolean;
+      message: string;
+    }>,
 };
 
 const studioTools: StudioToolsBridge = {

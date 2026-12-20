@@ -266,7 +266,7 @@ export function createPermissionController(deps: PermissionControllerDeps): Perm
     key?: string,
   ): void {
     const request = permissionQueue[0];
-    if (!request || answeredPermissions.has(request.id)) return;
+    if (!request || declassifyInFlight || answeredPermissions.has(request.id)) return;
     const risk: PermissionRiskLevel = request.risk ?? (request.sensitive ? "high-impact" : "modify");
     const counts = mayAnswer({
       now: performance.now(),

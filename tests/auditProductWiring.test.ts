@@ -44,6 +44,7 @@ import { ResourceGovernor } from "../src/core/resourceGovernor.ts";
 import { buildToolReceiptsFromCalls, CpuSpanVerifier } from "../src/core/runtimeTruth.ts";
 import { createRealtimeReflexHandlers } from "../src/daemon/handlers/realtimeReflexHandlers.ts";
 import { testLimit } from "./helpers/testLimit.ts";
+import { announceHostSkip, hostToolRequired } from "./helpers/hostTools.ts";
 
 const REPO_ROOT = resolve(process.cwd());
 
@@ -105,7 +106,7 @@ async function listAllFilesRecursive(root: string): Promise<string[]> {
 describe("Pre-v8 Audit Wave 1 Track 2 — Headline Product Wiring (CLM-190, zero mocks)", () => {
   it(
     "Gap 1: builds, packages, and wires live compiled Rust hands/astra-reflex through RealtimeReflexHandlers with zero orphan processes",
-    async () => {
+    async (ctx) => {
       // 1a. Verify CI, release, and electron-builder packaging manifests wire astra-reflex cleanly
       const ciYml = await readFile(join(REPO_ROOT, ".github/workflows/ci.yml"), "utf8");
       const releaseYml = await readFile(join(REPO_ROOT, ".github/workflows/release.yml"), "utf8");
@@ -189,6 +190,15 @@ describe("Pre-v8 Audit Wave 1 Track 2 — Headline Product Wiring (CLM-190, zero
 
       // 1c. Live compiled Rust astra-reflex binary via production RealtimeReflexHandlers
       const compiledBin = resolvePackagedReflexBinaryPath(REPO_ROOT);
+      if (!compiledBin && !hostToolRequired()) {
+        ctx.skip(
+          announceHostSkip(
+            "astra-reflex",
+            "hands/astra-reflex binary not built (build with cargo build --release --locked --manifest-path hands/astra-reflex/Cargo.toml)",
+          ),
+        );
+        return;
+      }
       expect(compiledBin, "Expected compiled hands/astra-reflex binary in worktree").toBeTruthy();
 
       const config = new ConfigStore(join(dir, "config.json"));
@@ -276,10 +286,22 @@ describe("Pre-v8 Audit Wave 1 Track 2 — Headline Product Wiring (CLM-190, zero
 
   it(
     "Gap 2: synchronizes real cross-process 0o600 OS SHM file bidirectionally between Node ShmemControlPlane, live Rust astra-reflex, AND live Rust linux-hands",
-    async () => {
+    async (ctx) => {
       const reflexBin = resolvePackagedReflexBinaryPath(REPO_ROOT);
       const linuxHandsBin =
         process.platform === "linux" ? resolveNativeHelperBinary("linux", REPO_ROOT) : null;
+      const missingBins: string[] = [];
+      if (!reflexBin) missingBins.push("hands/astra-reflex");
+      if (process.platform === "linux" && !linuxHandsBin) missingBins.push("hands/linux-hands-native");
+      if (missingBins.length > 0 && !hostToolRequired()) {
+        ctx.skip(
+          announceHostSkip(
+            "native-shm",
+            `${missingBins.join(" and ")} binary not built`,
+          ),
+        );
+        return;
+      }
       expect(reflexBin, "Expected compiled hands/astra-reflex binary").toBeTruthy();
       if (process.platform === "linux") {
         expect(linuxHandsBin, "Expected compiled hands/linux-hands-native binary on Linux").toBeTruthy();

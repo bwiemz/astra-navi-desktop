@@ -132,12 +132,21 @@ body {
   margin: 2px 0 0;
   color: var(--muted);
   font-size: 12px;
+  min-width: 0;
+  max-width: 42vw;
+  overflow-wrap: anywhere;
 }
 
 .wb-actions {
   display: flex;
   align-items: center;
   gap: 10px;
+  min-width: 0;
+  flex-shrink: 1;
+}
+
+.wb-actions > button {
+  flex-shrink: 0;
 }
 
 .wb-main {
@@ -179,6 +188,8 @@ body {
 
 .badge {
   display: inline-block;
+  flex-shrink: 0;
+  white-space: nowrap;
   padding: 2px 8px;
   border-radius: 999px;
   font-family: var(--font-display);

@@ -200,9 +200,6 @@ const bridge: AichanBridge = {
   onStageCrop: (listener) => {
     ipcRenderer.on("stage:crop", (_event, state: StageCropState) => listener(state));
   },
-  onMusicSpectrum: (listener) => {
-    ipcRenderer.on("stage:music-spectrum", (_event, bins: ArrayLike<number>) => listener(bins));
-  },
   onMusicReactiveEnabled: (listener) => {
     ipcRenderer.on("stage:music-reactive", (_event, enabled: boolean) => listener(enabled));
   },

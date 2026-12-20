@@ -189,9 +189,6 @@ describe("F2.2 Unified Recall & F2.4 Contextual Episodes + Provenance Inspection
 
     const { createWave2Ipc } = await import("../src/main/wave2Ipc.ts");
     const authSender = { id: 101 };
-    const authEv = { sender: authSender };
-    const badEv = { sender: { id: 999 } };
-
     const ctrl = createWave2Ipc({
       config: cfg,
       workspaceDir: dir,
@@ -204,59 +201,46 @@ describe("F2.2 Unified Recall & F2.4 Contextual Episodes + Provenance Inspection
     });
     ctrl.registerIpc();
 
-    const inspectH = ipcHandlers.get("wave2:memory-inspect");
-    const editH = ipcHandlers.get("wave2:memory-edit");
-    const epH = ipcHandlers.get("wave2:episodes-query");
-    const exclAddH = ipcHandlers.get("wave2:exclusions-add");
-    const exclListH = ipcHandlers.get("wave2:exclusions-list");
-    expect(inspectH && editH && epH && exclAddH && exclListH).toBeTruthy();
+    // Unwired/unvalidated wave2 memory/episodes/exclusions IPC channels were removed.
+    for (const removed of [
+      "wave2:memory-inspect",
+      "wave2:memory-edit",
+      "wave2:memory-forget",
+      "wave2:episodes-query",
+      "wave2:exclusions-list",
+      "wave2:exclusions-add",
+      "wave2:exclusions-remove",
+    ]) {
+      expect(ipcHandlers.get(removed), removed).toBeUndefined();
+    }
 
-    expect(((await inspectH?.(badEv, saved.memory.id)) as { ok: boolean }).ok).toBe(false);
-    const insRes = (await inspectH?.(authEv, saved.memory.id)) as {
-      ok: boolean;
-      detail: { provenanceClass: string };
-    };
-    expect(insRes.ok).toBe(true);
-    expect(insRes.detail.provenanceClass).toBe("owner_direct");
+    // Exercise the underlying MemoryStore, EpisodicGraph, and ExclusionPolicy directly.
+    const found = memory.get(saved.memory.id);
+    if (!found) throw new Error("Expected saved memory to exist");
+    expect(exclusionPolicy.isMemoryExcluded(found)).toBe(false);
+    expect(inspectMemoryItem(found, memory.reviewOf(found)).provenanceClass).toBe("owner_direct");
 
-    const editRes = (await editH?.(authEv, {
-      id: saved.memory.id,
-      text: "Updated IPC test fact",
-      pinned: true,
-    })) as { ok: boolean; detail: { text: string; pinned: boolean } };
-    expect(editRes.ok).toBe(true);
-    expect(editRes.detail.text).toBe("Updated IPC test fact");
-    expect(editRes.detail.pinned).toBe(true);
+    const updated = await memory.update(saved.memory.id, "Updated direct test fact", {
+      ownerConfirmed: true,
+    });
+    expect(updated?.text).toBe("Updated direct test fact");
+    const pinned = await memory.pin(saved.memory.id, true);
+    expect(pinned?.pinned).toBe(true);
 
-    const epRes = (await epH?.(authEv, { participant: "Dave", filePattern: "*.pdf" })) as {
-      ok: boolean;
-      detail: unknown[];
-    };
-    expect(epRes.ok).toBe(true);
-    expect(epRes.detail).toHaveLength(1);
+    const episodes = episodic.queryEpisodes({
+      participant: "Dave",
+      filePattern: "*.pdf",
+      exclusionPolicy,
+    });
+    expect(episodes).toHaveLength(1);
 
-    const addExclRes = (await exclAddH?.(authEv, { apps: ["Slack"] })) as { ok: boolean };
-    expect(addExclRes.ok).toBe(true);
-    const listExclRes = (await exclListH?.(authEv)) as { ok: boolean; detail: { id: string }[] };
-    expect(listExclRes.ok).toBe(true);
-    expect(listExclRes.detail.length).toBeGreaterThanOrEqual(4);
+    const added = exclusionPolicy.addRule({ apps: ["Slack"] });
+    expect(exclusionPolicy.listRules().length).toBeGreaterThanOrEqual(4);
+    expect(exclusionPolicy.removeRule(added.id)).toBe(true);
+    expect(() => exclusionPolicy.removeRule("locked-default-secret-dirs")).toThrow(/locked/i);
 
-    // Additional IPC coverage: exclusions-remove (custom succeeds, locked fails) & memory-forget
-    const rmExclH = ipcHandlers.get("wave2:exclusions-remove");
-    const forgetH = ipcHandlers.get("wave2:memory-forget");
-    expect(rmExclH && forgetH).toBeTruthy();
-
-    const customRule = listExclRes.detail.find((r) => !r.id.startsWith("locked-"));
-    expect(customRule).toBeDefined();
-    expect(((await rmExclH?.(authEv, customRule?.id)) as { ok: boolean }).ok).toBe(true);
-    expect(((await rmExclH?.(authEv, "locked-default-secret-dirs")) as { ok: boolean }).ok).toBe(
-      false,
-    );
-    expect(((await rmExclH?.(badEv, "x")) as { ok: boolean }).ok).toBe(false);
-
-    expect(((await forgetH?.(badEv, saved.memory.id)) as { ok: boolean }).ok).toBe(false);
-    expect(((await forgetH?.(authEv, saved.memory.id)) as { ok: boolean }).ok).toBe(true);
-    expect(((await inspectH?.(authEv, saved.memory.id)) as { ok: boolean }).ok).toBe(false);
+    expect(await memory.forget(saved.memory.id)).toBe(true);
+    expect(memory.get(saved.memory.id)).toBeUndefined();
     store.close();
   });
 
