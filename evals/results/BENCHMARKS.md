@@ -3087,3 +3087,17 @@ End-to-end verification (`tests/missionDecompOpVerifyVerifiedSpeech.test.ts`, `3
 | **3. Verified Incremental Speech** | Safe non-claim sub-sentence clauses stream live through `ReceiptBoundUtteranceBus` -> `DesktopDuplexSpeechChannel` -> PCM audio BEFORE full reply finishes; unreceipted claim clauses streamed token-by-token are held & blocked with **`0` unverified claim tokens** reaching TTS | **PASS** |
 
 - **Transparent Scope Boundary (`Not proven`):** LLM-generated free-form multi-file refactoring plans beyond deterministic natural-language decomposition, non-EN/JA/ZH operation verb morphology, and physical open-air microphone-to-speaker room acoustics.
+
+---
+
+## 60. Cluster Capability Parity, Truthful Resource Telemetry & 9-Scenario Interruption Benchmark (`CLM-212`, `2026-12-20`)
+
+End-to-end verification (`tests/clusterParityAndTruthfulTelemetry.test.ts` `3 / 3` PASS, `npm run eval:interruption-resumption` / `tests/interruptionResumptionBenchmark.test.ts` **`9 / 9 = 100.00%`** PASS, raw JSON in `evals/results/raw/interruption-resumption-latest.json`):
+
+| Priority | Verified Behavior | Result |
+| --- | --- | --- |
+| **4. Cluster Capability Parity** | `ClusterRoutedChatSession` runs unified `runSharedToolLoop(...)` across BOTH live pinned `X25519MLKEM768` LAN peers and local failover adapters, invoking `beforeModelStep` on every step, forwarding OpenAI `tools` + `providerTools`, blocking unapproved high-impact tools, and executing approved tools identically across routes | **PASS** |
+| **5. Truthful Resource Telemetry** | `RealtimeReflexStatusView` (`0 Hz` / `hasSamples: false` / `null` measured rates before real ticks, real inter-frame cadence & `p2aP50/95/99Ms` after real Rust ticks, separate `configuredTargets`) and `ResourceGovernor.getSnapshot().telemetryTruth` (`configuredTargets` vs `measuredPerformance` with `trackedSlotBytesAreEstimates: true`) | **PASS** |
+| **6. Ninth Interruption Benchmark (`9 / 9`)** | `desktop_user_requested_mission_end_to_end` executes a natural-language mission through `AstraDaemon` `durableHtn.createMission` / `stepMission` / `snapshot` (`0` skipped steps, real file + command verified, verified incremental speech, `0.00 ms` barge-in cut, `0` accidental cancels, operation-specific verification blocking unreceipted extra claims, and full daemon restart hydration with `0` plaintext leaks) | **PASS (`9 / 9 = 100%`)** |
+
+- **Transparent Scope Boundary (`Not proven`):** Multi-PC physical LAN tool-calling across separate hardware machines beyond loopback `X25519MLKEM768` TLS 1.3 OpenAI-compat peers, live NVML/DXGI sensor polling inside unit tests (probed separately via host `nvidia-smi`), and physical AC power-loss during an active mission.

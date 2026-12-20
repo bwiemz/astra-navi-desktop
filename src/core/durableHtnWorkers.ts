@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
 import { lstat, mkdir, readdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
@@ -660,8 +661,9 @@ export function createRealHtnLeafExecutor(deps: RealHtnLeafExecutorDeps = {}) {
     const commandSpec = parseCommandSpec(ctx.scopedInputs["commandSpec"]);
     const testCommandSpec = parseCommandSpec(ctx.scopedInputs["testCommand"]);
 
-    // 3a. Confined CoW git-worktree build_fix worker when edits or testCommandSpec are provided with a pool.
-    if (pool && (edits || testCommandSpec)) {
+    // 3a. Confined CoW git-worktree build_fix worker when edits or testCommandSpec are provided with a pool AND git repo.
+    const canUseCowGitPool = pool !== null && existsSync(join(allowedRoot, ".git"));
+    if (canUseCowGitPool && (edits || testCommandSpec)) {
       const parentPolicy = buildParentOrchestratorPolicyIr({
         policyId: `htn-${ctx.missionId}`,
         workspaceRoots: [allowedRoot],
@@ -721,8 +723,8 @@ export function createRealHtnLeafExecutor(deps: RealHtnLeafExecutorDeps = {}) {
       });
     }
 
-    // 3a-direct. Direct envelope-confined file edits when `edits` are supplied without a SubWorkerPool.
-    if (!pool && edits && edits.length > 0) {
+    // 3a-direct. Direct envelope-confined file edits when `edits` are supplied without a git CoW SubWorkerPool.
+    if (!canUseCowGitPool && edits && edits.length > 0) {
       const receipts: VerifiedToolReceipt[] = [];
       const writtenPaths: string[] = [];
       for (const edit of edits) {

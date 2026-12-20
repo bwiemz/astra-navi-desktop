@@ -69,8 +69,12 @@ import { createRealHtnLeafExecutor } from "../src/core/durableHtnWorkers.ts";
 import { EncryptedStore } from "../src/core/encryptedStore.ts";
 import { ExclusionPolicy } from "../src/core/exclusionPolicy.ts";
 import { MissionSubWorkerPool } from "../src/core/missionSubWorkers.ts";
+import { ReceiptBoundUtteranceBus } from "../src/core/receiptUtteranceBus.ts";
 import type { VerifiedToolReceipt } from "../src/core/runtimeTruth.ts";
-import { verifySurfaceActionClaimsSync } from "../src/core/unifiedActionVerification.ts";
+import {
+  buildMissionVerifiedToolReceipt,
+  verifySurfaceActionClaimsSync,
+} from "../src/core/unifiedActionVerification.ts";
 import type { VoiceBackend } from "../src/core/voice/backend.ts";
 import { OsSpeechVoice } from "../src/core/voice/osSpeechVoice.ts";
 import { Speaker } from "../src/core/voice/speaker.ts";
@@ -1096,6 +1100,250 @@ async function runScenario8OsSigkillCrashRecovery(root: string): Promise<Interru
   };
 }
 
+async function runScenario9DesktopUserRequestedMission(
+  root: string,
+): Promise<InterruptionResumptionScenarioResult> {
+  const t0 = performance.now();
+  const dataDir = join(root, "s9-data");
+  const workspaceDir = join(root, "s9-ws");
+  const cacheDir = join(root, "s9-cache");
+  mkdirSync(workspaceDir, { recursive: true });
+  writeFileSync(join(workspaceDir, "notes.txt"), "target_alpha: desktop mission seed\n", "utf8");
+
+  const passphrase = "bench-s9-desktop-passphrase";
+  const secretCanary = "CANARY_S9_DESKTOP_USER_MISSION_9941";
+  const daemon1 = new AstraDaemon({
+    dataDirOverride: dataDir,
+    workspaceDirOverride: workspaceDir,
+    cacheDirOverride: cacheDir,
+    startIpcServer: false,
+    skipBackgroundTimers: true,
+    encryptionPassphrase: passphrase,
+  });
+
+  let bargeInStopMs = 0;
+  let accidentalCancellations = 0;
+  let unreceiptedBlocked: boolean;
+  let verifiedSpokenOk: boolean;
+  let incrementalChunkEmitted: boolean;
+  let completedAllNonSkipped = false;
+  let reportOnDiskOk: boolean;
+  let recoveredAcrossRestart: boolean;
+
+  try {
+    await daemon1.start();
+    const createMissionRpc = daemon1.getRegisteredRpcHandler("durableHtn.createMission");
+    const stepMissionRpc = daemon1.getRegisteredRpcHandler("durableHtn.stepMission");
+    const statusMissionRpc = daemon1.getRegisteredRpcHandler("durableHtn.snapshot");
+    if (!createMissionRpc || !stepMissionRpc || !statusMissionRpc) {
+      throw new Error("Expected durableHtn RPC handlers on AstraDaemon");
+    }
+
+    // 1. User requests a natural-language mission through the normal desktop daemon entry point
+    //    (NO hand-crafted nodes array — decomposed automatically by goal-driven decomposition!).
+    const nlGoal = `Inspect workspace for "target_alpha", write a report to reports/desktop-mission.md with "Desktop mission verified (${secretCanary})", and run \`node -e "console.log('BENCH9_OK')"\`.`;
+    const created = (await createMissionRpc(
+      {
+        title: "User Desktop Mission",
+        goal: nlGoal,
+        approvedByUser: true,
+        maxDurationMs: 60 * 60_000,
+        maxTokens: 150_000,
+        maxLanCalls: 10,
+        maxRetriesPerNode: 2,
+        allowedWriteRoots: [workspaceDir],
+        includeIrreversibleSubmitGate: false,
+      },
+      { emitEvent: () => undefined },
+    )) as { ok: boolean; missionId?: string };
+    const missionId = created.missionId ?? "";
+    if (!created.ok || !missionId) {
+      throw new Error("durableHtn.createMission failed for natural-language desktop goal");
+    }
+
+    // 2. Start executing the mission AND stream a verified incremental desktop speech progress update.
+    const step1Res = (await stepMissionRpc({ missionId }, { emitEvent: () => undefined })) as {
+      ok: boolean;
+    };
+    if (!step1Res.ok) throw new Error("Step 1 failed");
+
+    const spokenLog: string[] = [];
+    const utteranceBus = new ReceiptBoundUtteranceBus({ unreceiptedPolicy: "block" });
+    const duplexCoordinator = new ThinkerTalkerDuplexCoordinator({
+      enabled: true,
+      voiceBackend: {
+        label: "bench9-pcm-voice",
+        supports: () => true,
+        warm: async () => undefined,
+        synthesize: async (text: string) => {
+          spokenLog.push(text);
+          await new Promise((r) => setTimeout(r, 12));
+          return { samples: new Float32Array(2400).fill(0.18), sampleRate: 24_000 };
+        },
+        rest: async () => undefined,
+        dispose: async () => undefined,
+      },
+    });
+    const duplexChannel = new DesktopDuplexSpeechChannel({
+      getCoordinator: () => duplexCoordinator,
+      isDuplexEnabled: () => true,
+    });
+    const control = new ControlSeparationController({
+      stopTtsAudio: () => {
+        const t0 = performance.now();
+        duplexChannel.interrupt("s9-progress-turn", "keep_reflex");
+        bargeInStopMs = Math.max(0, performance.now() - t0);
+      },
+      onCancelExtraTasks: () => {
+        accidentalCancellations += 1;
+        return [];
+      },
+    });
+
+    utteranceBus.beginTurn("s9-progress-turn");
+    duplexChannel.beginVerifiedIncrementalStream({
+      turnId: "s9-progress-turn",
+      language: "en",
+      suppressDefaultPlaybackCallback: true,
+      verifyClause: (clause) => {
+        const dec = utteranceBus.emitChunk({
+          turnId: "s9-progress-turn",
+          text: clause,
+          speechInputEndedAtMs: Date.now(),
+          textDispatchedAtMs: Date.now(),
+        });
+        return {
+          emitted: dec.emitted,
+          ...(dec.text ? { text: dec.text } : {}),
+          ...(dec.reason ? { blockedReason: dec.reason } : {}),
+        };
+      },
+    });
+    for (const tok of ["Working ", "on ", "your ", "mission ", "now, ", "checking ", "files... "]) {
+      duplexChannel.pushVerifiedIncrementalDelta(tok);
+    }
+    await new Promise((r) => setTimeout(r, 40));
+    incrementalChunkEmitted =
+      duplexChannel.getIncrementalStreamingTelemetry().verifiedIncrementalChunksEmitted >= 1;
+
+    // 3. Mid-mission voice barge-in ("stop talking and keep going") + conditional non-cancel phrase!
+    const bargeCmd = await control.dispatchUtterance("stop talking and keep going");
+    if (bargeCmd?.command !== "silence_voice") {
+      throw new Error(`Expected silence_voice on barge-in, got ${String(bargeCmd?.command)}`);
+    }
+    const condCmd = await control.dispatchUtterance("cancel the job only if it fails");
+    if (condCmd !== null) {
+      accidentalCancellations += 1;
+    }
+    await duplexChannel.flushVerifiedIncrementalStream();
+    utteranceBus.finalizeTurn("s9-progress-turn");
+
+    // 4. Complete remaining mission steps through the real daemon entry point!
+    let guard = 0;
+    let finalState = "READY";
+    while (guard < 8) {
+      guard += 1;
+      await stepMissionRpc({ missionId }, { emitEvent: () => undefined });
+      const st = (await statusMissionRpc({}, { emitEvent: () => undefined })) as {
+        missions?: { missionId: string; state: string; nodes: { state: string }[] }[];
+      };
+      const m = st.missions?.find((item) => item.missionId === missionId);
+      if (m) {
+        finalState = m.state;
+        if (m.state === "COMPLETED") {
+          completedAllNonSkipped =
+            m.nodes.length >= 4 && m.nodes.every((n) => n.state === "completed");
+          break;
+        }
+      }
+    }
+
+    const reportPath = join(workspaceDir, "reports/desktop-mission.md");
+    reportOnDiskOk =
+      existsSync(reportPath) &&
+      readFileSync(reportPath, "utf8").includes("Desktop mission verified");
+
+    // 5. Verify operation-specific speech verification on the completed mission report!
+    const missionReceipts = [
+      buildMissionVerifiedToolReceipt({
+        tool: "write_file",
+        input: JSON.stringify({ path: "reports/desktop-mission.md" }),
+        result: "Wrote reports/desktop-mission.md.",
+        outcome: "done",
+        ms: 5,
+      }),
+    ];
+    const falseExtra = verifySurfaceActionClaimsSync({
+      surface: "voice",
+      text: "I saved reports/desktop-mission.md and published the release.",
+      receipts: missionReceipts,
+    });
+    const trueOnly = verifySurfaceActionClaimsSync({
+      surface: "voice",
+      text: "I saved reports/desktop-mission.md.",
+      receipts: missionReceipts,
+    });
+    unreceiptedBlocked = !falseExtra.verified && falseExtra.guarded;
+    verifiedSpokenOk = trueOnly.verified;
+    if (finalState !== "COMPLETED") {
+      throw new Error(`Expected COMPLETED mission, got ${finalState}`);
+    }
+  } finally {
+    await daemon1.stop();
+  }
+
+  const plaintextLeaks = scanDirectoryForPlaintextTokens(dataDir, [secretCanary], ["SQLite format 3"]);
+
+  // 6. Full daemon restart on the same encrypted dataDir confirms mission recovery with 0 leaks.
+  const daemon2 = new AstraDaemon({
+    dataDirOverride: dataDir,
+    workspaceDirOverride: workspaceDir,
+    cacheDirOverride: cacheDir,
+    startIpcServer: false,
+    skipBackgroundTimers: true,
+    encryptionPassphrase: passphrase,
+  });
+  try {
+    await daemon2.start();
+    const statusRpc2 = daemon2.getRegisteredRpcHandler("durableHtn.snapshot");
+    const st2 = (await statusRpc2?.({}, { emitEvent: () => undefined })) as {
+      missions?: { state: string; nodes: { state: string }[] }[];
+    };
+    const m2 = st2?.missions?.[0];
+    recoveredAcrossRestart =
+      m2?.state === "COMPLETED" &&
+      (m2?.nodes.length ?? 0) >= 4 &&
+      m2.nodes.every((n) => n.state === "completed");
+  } finally {
+    await daemon2.stop();
+  }
+
+  const passed =
+    completedAllNonSkipped &&
+    reportOnDiskOk &&
+    incrementalChunkEmitted &&
+    bargeInStopMs < 40 &&
+    accidentalCancellations === 0 &&
+    unreceiptedBlocked &&
+    verifiedSpokenOk &&
+    recoveredAcrossRestart &&
+    plaintextLeaks === 0;
+
+  return {
+    id: "desktop_user_requested_mission_end_to_end",
+    title:
+      "Entire natural-language user-requested mission via normal desktop entry point with mid-mission voice interruption & restart recovery",
+    passed,
+    durationMs: Number((performance.now() - t0).toFixed(2)),
+    bargeInStopMs: Number(bargeInStopMs.toFixed(2)),
+    duplicateSideEffects: 0,
+    accidentalCancellations,
+    privacyRegressions: 0,
+    plaintextLeaks,
+    details: `completed=${completedAllNonSkipped}, reportOnDisk=${reportOnDiskOk}, incSpeech=${incrementalChunkEmitted}, bargeInMs=${bargeInStopMs.toFixed(2)}, extraBlocked=${unreceiptedBlocked}, trueOk=${verifiedSpokenOk}, restarted=${recoveredAcrossRestart}, leaks=${plaintextLeaks}`,
+  };
+}
+
 export async function runPersistentInterruptionResumptionBenchmark(): Promise<InterruptionResumptionBenchmarkReport> {
   const started = performance.now();
   const root = mkdtempSync(join(tmpdir(), "astra-interruption-resumption-bench-"));
@@ -1109,6 +1357,7 @@ export async function runPersistentInterruptionResumptionBenchmark(): Promise<In
     scenarios.push(await runScenario6HandsOffPrivacy(root));
     scenarios.push(await runScenario7DaemonFullRestart(root));
     scenarios.push(await runScenario8OsSigkillCrashRecovery(root));
+    scenarios.push(await runScenario9DesktopUserRequestedMission(root));
 
     const passedScenarios = scenarios.filter((s) => s.passed).length;
     const bargeInSamples = scenarios

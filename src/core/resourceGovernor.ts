@@ -1088,6 +1088,30 @@ export interface ResourceGovernorProfileRecommendation {
   warnings: string[];
 }
 
+export interface ResourceGovernorTelemetryTruth {
+  /** Static profile budgets & configured caps (never live sensor readings). */
+  readonly configuredTargets: {
+    readonly vramTier: VramBudgetTierId;
+    readonly nominalVramBytes: number;
+    readonly estimatedPeakVramBytes: number;
+    readonly cpuRamCapBytes: number;
+    readonly onnxPoolMaxRamBytes: number;
+    readonly reflexMaxExtraVramBytes: number;
+  };
+  /** Live measured process / hardware readings (`null` whenever no live GPU probe has run). */
+  readonly measuredPerformance: {
+    readonly totalVramBytes: number | null;
+    readonly vramMeasuredFromGpu: boolean;
+    readonly processRssBytes: number;
+    readonly liveGpuTempC: number | null;
+    readonly liveGpuVramUsedBytes: number | null;
+    readonly liveThermalSampledAtMs: number | null;
+    readonly trackedSlotVramEstimateBytes: number;
+    readonly trackedSlotRamEstimateBytes: number;
+    readonly trackedSlotBytesAreEstimates: true;
+  };
+}
+
 export interface ResourceGovernorSnapshot {
   tier: VramBudgetTierId;
   profile: VramTierBudgetProfile;
@@ -1110,6 +1134,8 @@ export interface ResourceGovernorSnapshot {
   thermalVramState?: ThermalVramState;
   /** Phase v7.5 live status for the `< 1.65 GiB` `"reflex"` slot, Brain deferral, and anti-cheat lock. */
   reflex?: ReflexResourceStatusSnapshot;
+  /** Explicit separation between static configured targets/budgets and live measured resource readings. */
+  telemetryTruth: ResourceGovernorTelemetryTruth;
 }
 
 export interface ResourceGovernorOptions {
@@ -2203,6 +2229,31 @@ export class ResourceGovernor {
       sentinelPlane: this.sentinelPlane.snapshot(),
       thermalVramState: this.thermalPolicy.getState(),
       reflex: this.getReflexResourceStatus(),
+      telemetryTruth: {
+        configuredTargets: {
+          vramTier: profile.tier,
+          nominalVramBytes: Math.round(profile.nominalVramGb * GIB),
+          estimatedPeakVramBytes: Math.round(profile.estimatedPeakVramGb * GIB),
+          cpuRamCapBytes: this.getCpuRamCapBytes(),
+          onnxPoolMaxRamBytes: this.onnxPool.getMaxRamBytes(),
+          reflexMaxExtraVramBytes: REFLEX_MAX_EXTRA_VRAM_BYTES,
+        },
+        measuredPerformance: {
+          totalVramBytes: hw && hw.totalVramBytes > 0 ? hw.totalVramBytes : null,
+          vramMeasuredFromGpu: Boolean(hw && hw.totalVramBytes > 0),
+          processRssBytes: this.rssBytes(),
+          liveGpuTempC: this.lastThermalSnapshot?.primary?.temperatureC ?? null,
+          liveGpuVramUsedBytes:
+            this.lastThermalSnapshot?.primary !== undefined &&
+            this.lastThermalSnapshot?.primary !== null
+              ? Math.round(this.lastThermalSnapshot.primary.vramUsedMiB * MIB)
+              : null,
+          liveThermalSampledAtMs: this.lastThermalSnapshot?.sampledAtMs ?? null,
+          trackedSlotVramEstimateBytes: this.allocatedVramBytes(),
+          trackedSlotRamEstimateBytes: this.allocatedRamBytes(),
+          trackedSlotBytesAreEstimates: true,
+        },
+      },
     };
   }
 

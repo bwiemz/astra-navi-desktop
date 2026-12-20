@@ -9,6 +9,7 @@ import {
 } from "./exclusionPolicy.ts";
 import type { ProvenanceClass } from "./memory.ts";
 import type { OfflineCoordinator } from "./offlineCoordinator.ts";
+import type { ChatSessionModelFunctions } from "node-llama-cpp";
 import {
   type ClusterFailoverController,
   type ClusterToolCallRequest,
@@ -58,6 +59,8 @@ export interface ClusterRoutedTurnRequest {
   readonly maxTokens?: number;
   readonly temperature?: number;
   readonly tools?: readonly Record<string, unknown>[];
+  /** Native Astra `ChatSessionModelFunctions` forwarded to local fallback adapters so tool calling stays identical across cluster and local routes. */
+  readonly providerTools?: ChatSessionModelFunctions;
   readonly dataClassification?: DataClassification;
   readonly sessionReadLocalOnly?: boolean;
   readonly credentials?: HomeClusterMtlsCredentials;
@@ -77,6 +80,8 @@ export interface ClusterRoutedTurnResult extends FailoverTurnResult {
   readonly negotiatedGroup: string | null;
   readonly serverCertSha256: string | null;
   readonly localFallbackProvider: ProviderKind | null;
+  /** Structured tool calls emitted by either the remote cluster peer or local fallback adapter on this step. */
+  readonly toolCalls?: readonly { id: string; name: string; params: Record<string, unknown> }[];
 }
 
 function isOpenAiCompatBackend(backend: ConfiguredClusterPeer["backend"]): boolean {
@@ -193,6 +198,7 @@ export async function runModelRouterClusterTurn(deps: {
       systemPrompt: normalized.system || undefined,
       messages: normalized.turns,
       dataClassification: "local-only",
+      ...(request.providerTools ? { tools: request.providerTools } : {}),
       maxTokens: request.maxTokens,
       temperature: request.temperature,
       signal: request.signal,
@@ -228,6 +234,7 @@ export async function runModelRouterClusterTurn(deps: {
       negotiatedGroup: null,
       serverCertSha256: null,
       localFallbackProvider: local.id,
+      ...(res.toolCalls && res.toolCalls.length > 0 ? { toolCalls: res.toolCalls } : {}),
     };
   };
 
@@ -263,6 +270,8 @@ export async function runModelRouterClusterTurn(deps: {
   let negotiatedGroup: string | null = null;
   let serverCertSha256: string | null = null;
   let usedLocalProvider: ProviderKind | null = null;
+  const clusterEmittedToolCalls: { id: string; name: string; params: Record<string, unknown> }[] = [];
+  let localEmittedToolCalls: { id: string; name: string; params: Record<string, unknown> }[] = [];
 
   const result = await failoverController.runTurnWithFailover({
     turnId: request.turnId,
@@ -301,7 +310,14 @@ export async function runModelRouterClusterTurn(deps: {
               cb.onToken(delta);
               request.onTextChunk?.(delta);
             },
-            onToolCall: (call) => cb.onToolCall(call),
+            onToolCall: (call) => {
+              clusterEmittedToolCalls.push({
+                id: call.callId,
+                name: call.toolName,
+                params: call.args,
+              });
+              cb.onToolCall(call);
+            },
             onTelemetry: (t) => cb.onTelemetry(t),
           },
           { connectTimeoutMs: request.connectTimeoutMs },
@@ -329,11 +345,13 @@ export async function runModelRouterClusterTurn(deps: {
         systemPrompt: normalized.system || undefined,
         messages: continuationMessages,
         dataClassification: "local-only",
+        ...(request.providerTools ? { tools: request.providerTools } : {}),
         maxTokens: request.maxTokens,
         temperature: request.temperature,
         signal: request.signal,
         onTextChunk: request.onTextChunk,
       });
+      localEmittedToolCalls = localRes.toolCalls ? [...localRes.toolCalls] : [];
       return localRes.text;
     },
     toolGate: request.toolGate,
@@ -347,11 +365,15 @@ export async function runModelRouterClusterTurn(deps: {
     },
   });
 
+  const emittedToolCalls =
+    result.executedOn === "cluster" ? clusterEmittedToolCalls : localEmittedToolCalls;
+
   return {
     ...result,
     peerId: peer.id,
     negotiatedGroup,
     serverCertSha256,
     localFallbackProvider: usedLocalProvider,
+    ...(emittedToolCalls.length > 0 ? { toolCalls: emittedToolCalls } : {}),
   };
 }

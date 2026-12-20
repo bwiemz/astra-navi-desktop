@@ -25,9 +25,29 @@ export interface RealtimeReflexLeaseSummary {
   readonly source: "explicit_owner_intent" | "none";
 }
 
+export interface RealtimeReflexConfiguredTargets {
+  readonly s0CadenceHz: number;
+  readonly s1CadenceHz: number;
+  readonly captureFps: number;
+}
+
+export interface RealtimeReflexMeasuredPerformance {
+  readonly hasSamples: boolean;
+  readonly sampleCount: number;
+  readonly s0CadenceHz: number | null;
+  readonly s1CadenceHz: number | null;
+  readonly captureFps: number | null;
+  readonly p2aP50Ms: number | null;
+  readonly p2aP95Ms: number | null;
+  readonly p2aP99Ms: number | null;
+  readonly lastMeasuredAtMs: number | null;
+}
+
 export interface RealtimeReflexLatencyTelemetry {
   readonly activeTier: "tier_a_graph" | "tier_b_wasi" | "s1_action_dsl" | "idle";
+  /** Measured System-0 cadence in Hz (`0` until live frames/ticks are actually measured). */
   readonly s0CadenceHz: number;
+  /** Measured System-1 cadence in Hz (`0` until live ticks are actually measured). */
   readonly s1CadenceHz: number;
   readonly p2aP50Ms: number;
   readonly p2aP95Ms: number;
@@ -36,6 +56,10 @@ export interface RealtimeReflexLatencyTelemetry {
   readonly nightWatchInterrupts: number;
   readonly nightWatchVoids: number;
   readonly nightWatchWakes: number;
+  /** Explicit configured target rates (never presented as measured live throughput). */
+  readonly configuredTargets?: RealtimeReflexConfiguredTargets;
+  /** Explicit measured runtime performance (`null` / `hasSamples: false` when unmeasured). */
+  readonly measuredPerformance?: RealtimeReflexMeasuredPerformance;
 }
 
 export interface RealtimeReflexTunableParamsView {
