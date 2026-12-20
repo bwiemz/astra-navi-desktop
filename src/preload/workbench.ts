@@ -118,6 +118,14 @@ import type {
   DurableHtnSnapshotView,
   DurableHtnWorkbenchBridge,
 } from "../shared/v83DurableHtnIpc.ts";
+import type {
+  WhiteBoxProbeActionResult,
+  WhiteBoxProbeCalibrateRequest,
+  WhiteBoxProbeEscalationMode,
+  WhiteBoxProbeEvaluateRequest,
+  WhiteBoxProbeSnapshotView,
+  WhiteBoxProbeWorkbenchBridge,
+} from "../shared/v90WhiteBoxProbesIpc.ts";
 import { WORKBENCH_TABS, type WorkbenchBridge, type WorkbenchTab } from "../shared/workbench.ts";
 
 const VALID_TABS = new Set<string>(WORKBENCH_TABS.map((t) => t.id));
@@ -475,6 +483,21 @@ const durableHtn: DurableHtnWorkbenchBridge = {
     ipcRenderer.invoke("durable-htn:run-chaos-self-test") as Promise<DurableHtnActionResult>,
 };
 
+const whiteBoxProbes: WhiteBoxProbeWorkbenchBridge = {
+  getSnapshot: () =>
+    ipcRenderer.invoke("whitebox-probes:snapshot") as Promise<WhiteBoxProbeSnapshotView>,
+  setMode: (mode: WhiteBoxProbeEscalationMode) =>
+    ipcRenderer.invoke("whitebox-probes:set-mode", mode) as Promise<WhiteBoxProbeActionResult>,
+  calibrate: (request?: WhiteBoxProbeCalibrateRequest) =>
+    ipcRenderer.invoke("whitebox-probes:calibrate", request) as Promise<WhiteBoxProbeActionResult>,
+  evaluate: (request?: WhiteBoxProbeEvaluateRequest) =>
+    ipcRenderer.invoke("whitebox-probes:evaluate", request) as Promise<WhiteBoxProbeActionResult>,
+  clearHistory: () =>
+    ipcRenderer.invoke("whitebox-probes:clear-history") as Promise<WhiteBoxProbeActionResult>,
+  runBenchmark: () =>
+    ipcRenderer.invoke("whitebox-probes:bench") as Promise<WhiteBoxProbeActionResult>,
+};
+
 const workbench: WorkbenchBridge = {
   missionControl,
   studioTools,
@@ -489,6 +512,7 @@ const workbench: WorkbenchBridge = {
   credentials,
   homeCluster,
   durableHtn,
+  whiteBoxProbes,
   onSelectTab: (cb: (tab: WorkbenchTab) => void) => {
     const listener = (_event: Electron.IpcRendererEvent, tab: string): void => {
       if (VALID_TABS.has(tab)) cb(tab as WorkbenchTab);
@@ -517,3 +541,4 @@ contextBridge.exposeInMainWorld("visionVpiControl", visionVpi);
 contextBridge.exposeInMainWorld("credentialsControl", credentials);
 contextBridge.exposeInMainWorld("homeClusterControl", homeCluster);
 contextBridge.exposeInMainWorld("durableHtnControl", durableHtn);
+contextBridge.exposeInMainWorld("whiteBoxProbesControl", whiteBoxProbes);

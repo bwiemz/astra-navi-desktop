@@ -31,6 +31,7 @@ import type { HardwareAuthConciergeController } from "../daemon/handlers/hardwar
 import type { HomeClusterController } from "../daemon/handlers/homeClusterHandlers.ts";
 import type { DurableHtnController } from "../daemon/handlers/durableHtnHandlers.ts";
 import type { VisionVpiController } from "../daemon/handlers/visionVpiHandlers.ts";
+import type { WhiteBoxProbeController } from "../daemon/handlers/whiteBoxProbeHandlers.ts";
 import { WORKBENCH_TABS, type WorkbenchTab } from "../shared/workbench.ts";
 import { createA2aFleetIpc } from "./a2aFleetIpc.ts";
 import { createComputerUseIpc } from "./computerUseIpc.ts";
@@ -43,6 +44,7 @@ import { createHardwareAuthConciergeIpc } from "./hardwareAuthConciergeIpc.ts";
 import { createHomeClusterIpc } from "./homeClusterIpc.ts";
 import { createDurableHtnIpc } from "./durableHtnIpc.ts";
 import { createVisionVpiIpc } from "./visionVpiIpc.ts";
+import { createWhiteBoxProbeIpc } from "./whiteBoxProbeIpc.ts";
 import { createWave2Ipc } from "./wave2Ipc.ts";
 import { createWebMcpIpc } from "./webMcpIpc.ts";
 import { attachNavigationGuards, buildHardenedWebPreferences } from "./windowSecurity.ts";
@@ -89,6 +91,7 @@ export interface WorkbenchDeps {
   hardwareAuthConcierge?(): HardwareAuthConciergeController | null;
   homeCluster?(): HomeClusterController | null;
   durableHtn?(): DurableHtnController | null;
+  whiteBoxProbes?(): WhiteBoxProbeController | null;
   visualGrounder?(): HybridVisualGrounder | null;
   actionTransactionRunner?(): ActionTransactionRunner | null;
   reach?(): Reach | null;
@@ -254,6 +257,14 @@ export function createWorkbenchController(deps: WorkbenchDeps): WorkbenchControl
     assertDataUnlocked: deps.assertDataUnlocked,
     isAuthorizedSender: fromWorkbenchWindow,
   });
+  const whiteBoxProbeIpc = createWhiteBoxProbeIpc({
+    config: deps.config,
+    whiteBoxProbes: deps.whiteBoxProbes,
+    attachedClient: deps.attachedClient,
+    isLocked: deps.isLocked,
+    assertDataUnlocked: deps.assertDataUnlocked,
+    isAuthorizedSender: fromWorkbenchWindow,
+  });
 
   function sendTab(win: BrowserWindow, tab: WorkbenchTab): void {
     win.webContents.send("workbench:select-tab", tab);
@@ -316,6 +327,7 @@ export function createWorkbenchController(deps: WorkbenchDeps): WorkbenchControl
     hardwareAuthConciergeIpc.registerIpc();
     homeClusterIpc.registerIpc();
     durableHtnIpc.registerIpc();
+    whiteBoxProbeIpc.registerIpc();
   }
 
   return {

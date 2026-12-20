@@ -6,6 +6,7 @@ import type {
   PermissionDecision,
 } from "../../shared/ipc.ts";
 import type { WorkPresencePort } from "../../shared/workPresence.ts";
+import type { WhiteBoxTurnProbeEventView } from "../../shared/v90WhiteBoxProbesIpc.ts";
 import type { ToolHost } from "../agentTools.ts";
 import type { AgentSpecMonitor } from "../agentSpecMonitor.ts";
 import type { CapabilityGrantStore } from "../capabilityGrants.ts";
@@ -289,6 +290,8 @@ export interface BrainTurnRuntime {
   lastTurnReceipts: VerifiedToolReceipt[];
   lastConformalDecision: ConformalAbstentionDecision | null;
   lastHiddenStateProbeEval: HiddenStateProbeEvaluation | null;
+  lastTurnProbeEscalated: boolean;
+  lastWhiteBoxProbeEvent: WhiteBoxTurnProbeEventView | null;
   lastStepTelemetries: ManagedLlamaStepTelemetry[];
   lastTtcDecision: TtcRouteDecision | null;
   lastTurnEntropyMean: number | null;
@@ -560,6 +563,8 @@ export interface TurnRunContext {
   sawFoldedBranchEcho: boolean;
   promptWallMs: number;
   deepVerifierResult: { ran: boolean; pass: boolean; slotId: number } | null;
+  probeEscalated: boolean;
+  whiteBoxProbeEvent: WhiteBoxTurnProbeEventView | null;
   turnReceipts: VerifiedToolReceipt[];
 
   // Populated in verifyAndCommitReplyPhase:

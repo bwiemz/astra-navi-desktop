@@ -286,6 +286,7 @@ import type { ExecutionEngineRpcController } from "./handlers/executionEngineHan
 import type { HomeClusterController } from "./handlers/homeClusterHandlers.ts";
 import type { DurableHtnController } from "./handlers/durableHtnHandlers.ts";
 import type { VisionVpiController } from "./handlers/visionVpiHandlers.ts";
+import type { WhiteBoxProbeController } from "./handlers/whiteBoxProbeHandlers.ts";
 import type { V5RuntimeHandlers } from "./handlers/v5RuntimeWiring.ts";
 
 import { settledWithin } from "./abortableWaits.ts";
@@ -822,6 +823,7 @@ export class AstraDaemon {
       this.v5Handlers.homeCluster.releaseLockedCaches();
       this.v5Handlers.durableHtn.releaseLockedCaches();
       this.v5Handlers.flourishing.releaseLockedCaches();
+      this.v5Handlers.whiteBoxProbes.releaseLockedCaches();
       this.emitClearedGaze(false, true);
       this.missions?.handleVaultLock();
       void killActiveWorkflows("screen-lock").catch(() => undefined);
@@ -1326,6 +1328,9 @@ export class AstraDaemon {
   }
   getDurableHtn(): DurableHtnController {
     return this.v5Handlers.durableHtn;
+  }
+  getWhiteBoxProbes(): WhiteBoxProbeController {
+    return this.v5Handlers.whiteBoxProbes;
   }
 
   /** Waits up to `timeoutMs` for the background boot hardware probe (if active) so VRAM cards hydrate cleanly. */
@@ -3297,6 +3302,7 @@ export class AstraDaemon {
     await this.v5Handlers.a2aFleet.dispose().catch(() => undefined);
     await this.v5Handlers.subWorkerCow.dispose().catch(() => undefined);
     await this.v5Handlers.visionVpi.dispose().catch(() => undefined);
+    await this.v5Handlers.whiteBoxProbes.dispose().catch(() => undefined);
     void this.sight?.rest();
 
     const closing = (async () => {
@@ -3418,6 +3424,7 @@ export class AstraDaemon {
       this.v5Handlers.executionEngine.releaseLockedCaches();
       this.v5Handlers.durableHtn.releaseLockedCaches();
       this.v5Handlers.flourishing.releaseLockedCaches();
+      this.v5Handlers.whiteBoxProbes.releaseLockedCaches();
       await this.v5Handlers.homeCluster.dispose().catch(() => undefined);
       await this.v5Handlers.realtimeReflex.dispose().catch(() => undefined);
       await this.screenTimeline?.stop().catch(() => undefined);

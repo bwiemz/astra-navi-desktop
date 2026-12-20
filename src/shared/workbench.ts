@@ -10,6 +10,7 @@ import type { VisionVpiWorkbenchBridge } from "./v73VisionVpiIpc.ts";
 import type { HardwareAuthSdJwtWorkbenchBridge } from "./v80HardwareAuthSdJwtIpc.ts";
 import type { HomeClusterWorkbenchBridge } from "./v82HomeClusterIpc.ts";
 import type { DurableHtnWorkbenchBridge } from "./v83DurableHtnIpc.ts";
+import type { WhiteBoxProbeWorkbenchBridge } from "./v90WhiteBoxProbesIpc.ts";
 import type { Wave2Bridge } from "./wave2Control.ts";
 
 /**
@@ -102,6 +103,7 @@ export interface WorkbenchBridge {
   credentials: HardwareAuthSdJwtWorkbenchBridge;
   homeCluster: HomeClusterWorkbenchBridge;
   durableHtn: DurableHtnWorkbenchBridge;
+  whiteBoxProbes: WhiteBoxProbeWorkbenchBridge;
   onSelectTab(cb: (tab: WorkbenchTab) => void): () => void;
   /** Her repair log changed: the Repair log card reads it again. Carries nothing. */
   onRepairsChanged(cb: () => void): () => void;

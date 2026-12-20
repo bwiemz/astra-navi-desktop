@@ -25,6 +25,7 @@ import type { ChatSessionPromptOptions, OpenAiToolNameMap } from "../openaiBacke
 import type { DataClassification } from "../providers/types.ts";
 import type { ResourceGovernor } from "../resourceGovernor.ts";
 import type { ThinkingSlotPolicy, TtcTier } from "../ttcRouter.ts";
+import type { CbEvalResidualTelemetry } from "../whiteBoxProbes.ts";
 
 export const LOOPBACK_LLAMA_HOST = "127.0.0.1" as const;
 export const CHAT_SLOT_ID = 0;
@@ -696,6 +697,8 @@ export interface ManagedLlamaStepTelemetry {
   /** True if flipping `enable_thinking` caused an observed slot-0 KV cache flush. */
   slot0Flushed?: boolean;
   logprobs?: TokenLogprobEntry[];
+  /** Live `cb_eval` mid-to-late residual tensor telemetry when emitted by patched `llama-server` (`v9.0` Track 2). */
+  cbEvalProbe?: CbEvalResidualTelemetry | null;
 }
 
 /**
@@ -828,6 +831,7 @@ export interface StepMetricsCapture {
   specAcceptanceRate: number | null;
   specAutoDisabled: boolean;
   slot0Flushed: boolean;
+  cbEvalProbe?: CbEvalResidualTelemetry | null;
 }
 
 export interface ManagedLlamaChatStepInput {

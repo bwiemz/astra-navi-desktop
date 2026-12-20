@@ -883,6 +883,10 @@ export const SEALED_FILES: readonly (readonly [string, string])[] = [
   ["repairs", "the record of each repair she tried"],
   ["skill-provenance", "which skills were imported from another assistant, and from which"],
   [
+    "whitebox-probes",
+    "calibrated quantized white-box probe profiles and Turn X-Ray advisory escalation audit trail",
+  ],
+  [
     "sealed-since",
     "which plain files an older version left when her data was first sealed, each by a digest: the only plain files ever read as hers",
   ],

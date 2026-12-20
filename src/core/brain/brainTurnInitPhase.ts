@@ -313,6 +313,8 @@ export function beginTurnPhase(brain: BrainTurnRuntime, message: QueuedMessage):
     sawFoldedBranchEcho: false,
     promptWallMs: 0,
     deepVerifierResult: null,
+    probeEscalated: false,
+    whiteBoxProbeEvent: null,
     turnReceipts: [],
     preFlushCaution: null,
     zeroToolSpanCaution: null,

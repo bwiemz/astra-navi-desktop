@@ -87,6 +87,10 @@ import {
   type VisionVpiController,
 } from "./visionVpiHandlers.ts";
 import {
+  createWhiteBoxProbeHandlers,
+  type WhiteBoxProbeController,
+} from "./whiteBoxProbeHandlers.ts";
+import {
   createWorldProactivityHandlers,
   type WorldProactivityController,
 } from "./worldProactivityHandlers.ts";
@@ -144,6 +148,7 @@ export interface V5RuntimeHandlers {
   readonly homeCluster: HomeClusterController;
   readonly durableHtn: DurableHtnController;
   readonly flourishing: FlourishingController;
+  readonly whiteBoxProbes: WhiteBoxProbeController;
   buildRpcHandlers(): Record<string, DaemonRpcHandler>;
 }
 
@@ -302,6 +307,12 @@ export function createV5RuntimeHandlers(deps: V5RuntimeWiringDeps): V5RuntimeHan
     getEncryptedStore: deps.getEncryptedStore,
     isScreenLocked: deps.isLocked,
   });
+  const whiteBoxProbes = createWhiteBoxProbeHandlers({
+    config: deps.config,
+    dataPath: deps.dataPath,
+    getEncryptedStore: deps.getEncryptedStore,
+    isLocked: deps.isLocked,
+  });
   return {
     roomProtocols,
     worldProactivity,
@@ -320,6 +331,7 @@ export function createV5RuntimeHandlers(deps: V5RuntimeWiringDeps): V5RuntimeHan
     homeCluster,
     durableHtn,
     flourishing,
+    whiteBoxProbes,
     buildRpcHandlers: () => ({
       ...roomProtocols.buildRpcHandlers(),
       ...worldProactivity.buildRpcHandlers(),
@@ -338,6 +350,7 @@ export function createV5RuntimeHandlers(deps: V5RuntimeWiringDeps): V5RuntimeHan
       ...homeCluster.buildRpcHandlers(),
       ...durableHtn.buildRpcHandlers(),
       ...flourishing.buildRpcHandlers(),
+      ...whiteBoxProbes.buildRpcHandlers(),
     }),
   };
 }

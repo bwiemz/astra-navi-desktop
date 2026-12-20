@@ -42,6 +42,7 @@ import { registerSovereignRecoveryIpc } from "./sovereignRecoveryIpc.ts";
 import { registerFlourishingIpc } from "./flourishingIpc.ts";
 import { registerStoriesSettingsIpc } from "./storiesIpc.ts";
 import { registerTruthfulnessIpc } from "./truthfulnessIpc.ts";
+import { registerWhiteBoxProbeSettingsIpc } from "../whiteBoxProbeIpc.ts";
 import { registerVocabularyIpc } from "./vocabularyIpc.ts";
 import { registerVoiceHardwareIpc } from "./voiceHardwareIpc.ts";
 import { registerVrmXrContinuityIpc } from "./vrmXrContinuityIpc.ts";
@@ -116,6 +117,15 @@ export function registerModularSettingsIpc(ctx: {
     isDataLocked,
     onnxSpanVerifierStatus: deps.onnxSpanVerifierStatus,
     dataDir: deps.dataDir,
+  });
+
+  registerWhiteBoxProbeSettingsIpc({
+    config,
+    assertSettingsWindow,
+    assertDataUnlocked,
+    isDataLocked,
+    whiteBoxProbes: deps.whiteBoxProbes,
+    attachedClient: deps.attachedClient,
   });
 
   registerVocabularyIpc({

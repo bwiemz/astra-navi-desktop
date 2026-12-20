@@ -43,6 +43,7 @@ import type { OnboardingShippingBridge } from "./v61OnboardingShippingIpc.ts";
 import type { ComputeAudioBridge } from "./v62ComputeAudioIpc.ts";
 import type { ContinuityReachyBridge } from "./v63ContinuityReachyIpc.ts";
 import type { MemoryV7Bridge } from "./v71MemoryIpc.ts";
+import type { WhiteBoxProbeSettingsBridge } from "./v90WhiteBoxProbesIpc.ts";
 import type { SovereignRecoveryBridge } from "./v80SovereignRecoveryIpc.ts";
 import type { FlourishingBridge } from "./v83FlourishingIpc.ts";
 import type { ProactivityV7Bridge } from "./v74ProactivityIpc.ts";
@@ -1765,6 +1766,8 @@ export interface SettingsBridge {
   sovereignRecovery?: SovereignRecoveryBridge;
   /** Phase v8.3 Track 2: Strictly Open-Core Well-Being & Boundaries (epistemic-honesty flourishing guard + local encrypted usage-health pacing). */
   flourishing?: FlourishingBridge;
+  /** Phase v9.0 Track 2: Calibrated quantized white-box linear probe & Top-K SAE advisory escalation toggle. */
+  whiteBoxProbes?: WhiteBoxProbeSettingsBridge;
 }
 
 export type PosturePresetId = "companion" | "desktop-helper" | "full-ship-ai";

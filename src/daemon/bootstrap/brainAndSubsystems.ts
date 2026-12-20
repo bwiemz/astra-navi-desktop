@@ -143,12 +143,14 @@ export function createDaemonBrain(ctx: CreateDaemonBrainContext): Brain {
   const ideBridgeServer = daemon.getIdeBridgeServer();
   const onnxSpanVerifier = daemon.getOnnxSpanVerifier() ?? createDefaultOnnxSpanVerifier();
   if (onnxSpanVerifier) daemon.setOnnxSpanVerifier(onnxSpanVerifier);
+  const whiteBoxProbeMonitor = daemon.getWhiteBoxProbes().getMonitor();
 
   return new Brain({
     config,
     memory,
     recall,
     ...(onnxSpanVerifier ? { onnxSpanVerifier } : {}),
+    whiteBoxProbeMonitor,
     ...(connectorManager ? { connectors: connectorManager } : {}),
     ...(skillLoader ? { skillLoader } : {}),
     learner,
