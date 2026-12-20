@@ -12,7 +12,9 @@ import {
 import {
   findCatalogEntry,
   getVettedPresets,
+  isThinkingCapableModel,
   resolvePresetChoice,
+  resolveReasoningHistoryRule,
   ROLLING_MODEL_CATALOG,
   signRollingCatalog,
   verifyRollingCatalog,
@@ -152,6 +154,27 @@ describe("Pillar 3 & 4: Strict Grammar-Constrained Tool Decoding, Loop Guards, a
     const xlMoe = findCatalogEntry("qwen3.5-122b-a10b-moe");
     expect(xlMoe?.model.fileName).toBe("Qwen3.5-122B-A10B-UD-IQ3_S.gguf");
     expect(xlMoe?.model.activeParamsB).toBe(10);
+
+    // Pinned Apache-2.0 multimodal presets: Qwen4 35B-A3B MoE and Muse Glimmer 1.5 30B
+    const qwen4 = findCatalogEntry("qwen4-35b-a3b-moe");
+    expect(qwen4?.spdxLicense).toBe("Apache-2.0");
+    expect(qwen4?.model.architecture).toBe("moe");
+    expect(qwen4?.model.totalParamsB).toBe(35);
+    expect(qwen4?.model.activeParamsB).toBe(3);
+    expect(qwen4?.model.supportsMtp).toBe(true);
+    expect(qwen4?.model.mmproj?.fileName).toBe("Qwen4-35B-A3B-mmproj-F16.gguf");
+    expect(resolvePresetChoice("qwen4-35b-a3b-moe", "/models", null).path.endsWith("Qwen4-35B-A3B-IQ4_XS.gguf")).toBe(true);
+    expect(isThinkingCapableModel("qwen4-35b-a3b-moe")).toBe(true);
+    expect(resolveReasoningHistoryRule("qwen4-35b-a3b-moe").policy).toBe("preserve-across-tools");
+
+    const museGlimmer = findCatalogEntry("muse-glimmer-1.5-30b");
+    expect(museGlimmer?.spdxLicense).toBe("Apache-2.0");
+    expect(museGlimmer?.model.architecture).toBe("dense");
+    expect(museGlimmer?.model.totalParamsB).toBe(30);
+    expect(museGlimmer?.model.mmproj?.fileName).toBe("Muse-Glimmer-1.5-30B-mmproj-Q4_K_M.gguf");
+    expect(resolvePresetChoice("muse-glimmer-1.5-30b", "/models", null).path.endsWith("Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf")).toBe(true);
+    expect(isThinkingCapableModel("muse-glimmer-1.5-30b")).toBe(true);
+    expect(resolveReasoningHistoryRule("muse-glimmer-1.5-30b").policy).toBe("preserve-across-tools");
 
     // Dead placeholder entries must not remain in the catalog
     expect(findCatalogEntry("qwen3.5-72b")).toBeNull();

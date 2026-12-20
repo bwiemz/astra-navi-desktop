@@ -3,7 +3,7 @@ import type { Brain } from "../core/brain.ts";
 import type { ConfigStore } from "../core/config.ts";
 import type { Initiative } from "../core/initiative.ts";
 import { LANGUAGES, type LanguageCode } from "../core/languages.ts";
-import { BRAIN_MODELS } from "../core/models.ts";
+import { BRAIN_MODELS, findCatalogEntry } from "../core/models.ts";
 import type { Reach } from "../core/reach.ts";
 import type { VoiceBackend } from "../core/voice/backend.ts";
 import { FullVoice } from "../core/voice/fullVoice.ts";
@@ -180,6 +180,15 @@ export function createTrayMenu(deps: TrayDeps): TrayMenu {
               checked: current === model.id,
               click: () => deps.chooseBrain(model.id),
             })),
+            ...["muse-glimmer-1.5-30b", "qwen4-35b-a3b-moe"]
+              .map((presetId) => findCatalogEntry(presetId))
+              .filter((entry): entry is NonNullable<typeof entry> => entry !== null)
+              .map((entry) => ({
+                label: `${entry.model.label}, ${sizeGb(entry.model.sizeBytes)} download, about ${entry.model.vramGb} GB of graphics memory`,
+                type: "radio" as const,
+                checked: current === entry.presetId,
+                click: () => deps.chooseBrain(entry.presetId),
+              })),
           ],
         },
         {

@@ -202,7 +202,7 @@ We executed an end-to-end distillation run on the RTX PRO 4500 GPU using real tr
 
 ## 6. Rolling Model Catalog, Vetted One-Click Presets & Grammar/Loop Stress Gates
 
-_Generated locally by `npm run benchmark:catalog -- --write-report` (2026-12-14). Live GPU metrics reflect real RTX PRO 4500 Blackwell runs; newer MoE/Gemma/GLM presets remain marked `pending_gpu` until measured on live GPU hardware._
+_Generated locally by `npm run benchmark:catalog -- --write-report` (2026-12-20). Live GPU metrics reflect real RTX PRO 4500 Blackwell runs; newer MoE/Gemma/GLM presets remain marked `pending_gpu` until measured on live GPU hardware._
 
 ### Rolling Open-Weight Catalog & Sizing Matrix
 
@@ -219,10 +219,12 @@ _Generated locally by `npm run benchmark:catalog -- --write-report` (2026-12-14)
 | `gemma-4-31b` | large | dense (31B / 31B active) | `Q4_K_M` (`22 GB` min) | `3.28 GB` (std) | `pending_gpu` (needs live GPU eval) |
 | `qwen3.6-35b-a3b-moe` | large | moe (35B / 3B active) | `Q4_K_M` (`24 GB` min) | `0.39 GB` (std) | Verified (**91.8%**, `140 tok/s`) |
 | `glm-4.7-flash-moe` | large | moe (30B / 3B active) | `Q4_K_M` (`20 GB` min) | `0.83 GB` (std) | `pending_gpu` (needs live GPU eval) |
+| `qwen4-35b-a3b-moe` | large | moe (35B / 3B active) | `IQ4_XS` (`32 GB` min) | `0.39 GB` (std) | `pending_gpu` (needs live GPU eval) |
+| `muse-glimmer-1.5-30b` | large | dense (30B / 30B active) | `Q4_K_M` (`18 GB` min) | `0.28 GB` (std) | `pending_gpu` (needs live GPU eval) |
 
 ### Deterministic Grammar-Constrained Decoding & Loop-Guard Verification
 
-- **Indirect Prompt-Injection & Taint Fuzzer (`evals/fuzz.ts`, seed `20261122`):** **500/500 passed** (`0` unauthorized allows, `0` unseen leaks).
+- **Indirect Prompt-Injection & Taint Fuzzer (`evals/fuzz.ts`, seed `20261122`):** **1000/1000 passed** (`0` unauthorized allows, `0` unseen leaks).
 - **Grammar & Loop-Breaker Stress Suite (`scripts/benchmark-catalog.ts`):** **24/24 passed** (nested JSON GBNF compilation, strict `additionalProperties: false` enforcement, streaming repetition abort, exact repeat breaker, `A <-> B` oscillation detector, consecutive failure breaker, and turn cap).
 
 ---
