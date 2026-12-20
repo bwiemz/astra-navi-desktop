@@ -140,7 +140,9 @@ function renderCeremonyHtml(params: {
         const arr = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
         let bin = "";
         for (let i = 0; i < arr.length; i += 1) bin += String.fromCharCode(arr[i]);
-        return btoa(bin).replace(/\\+/g, "-").replace(/\\//g, "_").replace(/=+$/, "");
+        let b64 = btoa(bin).replace(/\\+/g, "-").replace(/\\//g, "_");
+        while (b64.endsWith("=")) b64 = b64.slice(0, -1);
+        return b64;
       }
       async function submit(body) {
         if (settled) return;

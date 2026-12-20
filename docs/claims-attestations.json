@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-20T07:01:23.937Z",
-  "attestedCommit": "d24b4d010a6d2efa92efea5c71a0e7b23868595c",
+  "generatedAt": "2026-12-20T07:19:00.476Z",
+  "attestedCommit": "c111f8fd6e653b6a9f4073625e7b00f9ef3099ed",
   "tierCounts": {
     "A": 73,
     "B": 98,
@@ -5274,8 +5274,8 @@
       "claimId": "CLM-210",
       "tier": "A",
       "status": "verified",
-      "attestedCommit": "d24b4d010a6d2efa92efea5c71a0e7b23868595c",
-      "attestedAt": "2026-12-20T07:01:23.937Z",
+      "attestedCommit": "c111f8fd6e653b6a9f4073625e7b00f9ef3099ed",
+      "attestedAt": "2026-12-20T07:19:00.476Z",
       "rowDigest": "073d634569fa8c5790216ed405484de2545a646be85b063618e10caaa1722154",
       "citedFiles": {
         "evals/results/BENCHMARKS.md": "0b8b139c1eb9c937a6f49a47b39a987b3478d07f8548e96e1b6026e9c0c8a683",
@@ -5294,7 +5294,7 @@
         "src/main/voice/brainEventSpeech.ts": "bd4c404a764ae52dce17510176d5cb046f051b4dd370b6358054228795f77689",
         "src/main/voice/desktopDuplexBridge.ts": "84f9c2e51654746b784358a05e3ce4d904f46bdac795b428cacc0e7209a19330",
         "src/main/voiceControl.ts": "c0149466bc52de833ace5aa74598b2c16124e81552b35a4eb214ccf26689deb6",
-        "src/main/webAuthnCeremonyHost.ts": "0729fd3486acc0b0a4f25966518dfc145f85679aa59411f51eb7d7b70ba0893d",
+        "src/main/webAuthnCeremonyHost.ts": "3da8b67258f1cc213bcc51286384710c4a94742d05c42f2ac384a2527914cff3",
         "src/preload/workbench.ts": "14b94b934a9418ee37ad60ee890fe751576d5b3b1665b935d8965c8bd0e227db",
         "src/renderer/src/workbench/webAuthnBrowserCeremony.ts": "697143e7bc5f2275bf04aec0cb4dcf44a9d4da7701afdf3d649d1bb76a48f280",
         "src/shared/v80HardwareAuthSdJwtIpc.ts": "dd4df812976f8b66abc4a0083c600cfcea54fbff72bea623a133e0d101eb1dee",
@@ -5302,7 +5302,7 @@
         "xr-app/src/main/java/app/astranavi/xr/XrApprovalGuard.java": "0fc6ba87d1e9e8aa4f9b00f6ebdeeb752c0f390a939c06cd013bdcc97034bbe9",
         "xr-app/src/main/kotlin/app/astranavi/xr/XrAmbientGestureDetector.kt": "e4df3f6eff60e147e3ac789b429109df52c30901a12835b54cb9709a008acd21"
       },
-      "attestationDigest": "714663523027a0d0e6ead1f2970cf5d3afca67b195499af7c2eba7f4460ca83a"
+      "attestationDigest": "4990110aa9d16d76ddb186a6eddc98a07ab0796fd91257dd840412c88ddd4963"
     }
   }
 }
