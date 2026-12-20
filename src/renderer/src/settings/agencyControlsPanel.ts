@@ -631,10 +631,8 @@ export function mountAgencyControlsPanel(
       allowlist: patch.allowlist ? [...patch.allowlist] : [...browserConfig.allowlist],
     };
     if (!browserApi) {
-      browserConfig = nextConfig;
       browserStatusLine.className = "p3-status p3-status-warn";
-      browserStatusLine.textContent =
-        "Staged browser agency config locally (wire browserAgency bridge hook to persist into sealed config.browser).";
+      browserStatusLine.textContent = "Browser agency settings are unavailable right now.";
       renderBrowser();
       return;
     }
@@ -745,11 +743,9 @@ export function mountAgencyControlsPanel(
     }
     const desired = pulseToggle.checked;
     if (!pulseApi) {
-      pulseEnabled = desired;
+      pulseToggle.checked = pulseEnabled;
       pulseStatusLine.className = "p3-status p3-status-warn";
-      pulseStatusLine.textContent = desired
-        ? "Semantic Context Pulse staged ON (aside-only; wire contextPulse bridge hook to persist)."
-        : "Semantic Context Pulse off (zero idle GPU cost).";
+      pulseStatusLine.textContent = "Semantic Context Pulse settings are unavailable right now.";
       renderPulse();
       return;
     }

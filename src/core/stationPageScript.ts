@@ -4596,7 +4596,9 @@ export const STATION_SCRIPT = String.raw`
   // ----- saying something -----
   function grow() {
     say.style.height = "auto";
-    say.style.height = Math.min(say.scrollHeight + 5, 160) + "px";
+    var nextHeight = say.scrollHeight + 5;
+    say.style.height = Math.min(nextHeight, 160) + "px";
+    say.style.overflowY = nextHeight > 160 ? "auto" : "hidden";
   }
   say.addEventListener("input", grow);
   say.addEventListener("keydown", function (event) {

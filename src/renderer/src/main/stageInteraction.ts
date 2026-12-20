@@ -207,6 +207,44 @@ export function wireStageInteractions(deps: StageInteractionDeps): StageInteract
     syncFramingInputs(reset);
     scheduleFramingSave(reset);
   });
+  const closeStagePopovers = (): void => {
+    const emotePop = document.getElementById("emote-popover");
+    const emoteBtn = document.getElementById("emote-popover-toggle");
+    let closedAny = false;
+    if (!framingPopover.hidden) {
+      framingPopover.hidden = true;
+      framingTuneToggle.setAttribute("aria-expanded", "false");
+      closedAny = true;
+    }
+    if (emotePop && !emotePop.hidden) {
+      emotePop.hidden = true;
+      emoteBtn?.setAttribute("aria-expanded", "false");
+      closedAny = true;
+    }
+    if (closedAny) {
+      document.body.dataset["framingOpen"] = "false";
+      deps.getControlsIsland()?.setPopoverPinned(false);
+    }
+  };
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") closeStagePopovers();
+  });
+  document.addEventListener("click", (event) => {
+    const target = event.target as Node | null;
+    if (!target) return;
+    const emotePop = document.getElementById("emote-popover");
+    const emoteBtn = document.getElementById("emote-popover-toggle");
+    if (
+      framingPopover.contains(target) ||
+      framingTuneToggle.contains(target) ||
+      emotePop?.contains(target) ||
+      emoteBtn?.contains(target)
+    ) {
+      return;
+    }
+    closeStagePopovers();
+  });
+
   framingTuneToggle.addEventListener("click", () => {
     const open = Boolean(framingPopover.hidden);
     const emotePop = document.getElementById("emote-popover");
@@ -425,7 +463,12 @@ export function wireStageInteractions(deps: StageInteractionDeps): StageInteract
           btn.className = "emote-btn";
           btn.textContent = emote.label;
           btn.addEventListener("click", () => {
-            deps.getStage()?.playEmote(emote);
+            const stage = deps.getStage();
+            if (!stage) {
+              if (statusEl) statusEl.textContent = "3D stage is not active.";
+              return;
+            }
+            stage.playEmote(emote);
             if (statusEl) statusEl.textContent = `Playing emote: ${emote.label}`;
           });
           return btn;

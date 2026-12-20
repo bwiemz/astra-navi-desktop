@@ -36,6 +36,7 @@ import type {
   PerchStatus,
   StageEmbodimentConfig,
   StageNeuralAnimationTelemetry,
+  SyncSettingsSummaryView,
   WebcamPresenceStatus,
 } from "../../shared/ipc.ts";
 import {
@@ -129,6 +130,66 @@ export function buildSettingsControllerDeps(
   ctx: SettingsControllerDepsContext,
 ): Omit<SettingsIpcDeps, "onAmbientPresenceChanged" | "latestTtfaMs"> {
   const { config, voice } = ctx;
+  let cachedAttachedSyncStatus: SyncSettingsSummaryView | null = null;
+  let syncStatusError: string | null = null;
+
+  const sanitizeSyncStatus = (raw: Record<string, unknown>): SyncSettingsSummaryView => {
+    const rawPeers = Array.isArray(raw["peers"]) ? raw["peers"] : [];
+    const peers = rawPeers
+      .filter((p): p is Record<string, unknown> => typeof p === "object" && p !== null)
+      .map((peer) => ({
+        nodeId: String(peer["nodeId"] ?? ""),
+        label: String(peer["label"] ?? ""),
+        endpoint: String(peer["endpoint"] ?? ""),
+        fingerprint: String(peer["fingerprint"] ?? ""),
+        pairedAt: String(peer["pairedAt"] ?? ""),
+        lastSyncedAt: typeof peer["lastSyncedAt"] === "string" ? peer["lastSyncedAt"] : null,
+      }));
+    const activeCode =
+      typeof raw["activeCode"] === "object" && raw["activeCode"] !== null
+        ? (raw["activeCode"] as SyncSettingsSummaryView["activeCode"])
+        : null;
+    const pendingIncoming =
+      typeof raw["pendingIncoming"] === "object" && raw["pendingIncoming"] !== null
+        ? (raw["pendingIncoming"] as SyncSettingsSummaryView["pendingIncoming"])
+        : null;
+    const pendingOutgoing =
+      typeof raw["pendingOutgoing"] === "object" && raw["pendingOutgoing"] !== null
+        ? (raw["pendingOutgoing"] as SyncSettingsSummaryView["pendingOutgoing"])
+        : null;
+    return {
+      initialized: raw["initialized"] === true,
+      nodeId: typeof raw["nodeId"] === "string" ? raw["nodeId"] : null,
+      fingerprint: typeof raw["fingerprint"] === "string" ? raw["fingerprint"] : null,
+      pairedPeers: typeof raw["pairedPeers"] === "number" ? raw["pairedPeers"] : peers.length,
+      peers,
+      recordCount: typeof raw["recordCount"] === "number" ? raw["recordCount"] : 0,
+      lastSyncAt: typeof raw["lastSyncAt"] === "string" ? raw["lastSyncAt"] : null,
+      listenerEnabled:
+        typeof raw["listenerEnabled"] === "boolean"
+          ? raw["listenerEnabled"]
+          : config.value.listeners.sync.enabled,
+      listenerRunning: raw["listenerRunning"] === true,
+      listenerUrl: typeof raw["listenerUrl"] === "string" ? raw["listenerUrl"] : null,
+      listenerHost:
+        typeof raw["listenerHost"] === "string"
+          ? raw["listenerHost"]
+          : config.value.listeners.sync.host,
+      listenerPort:
+        typeof raw["listenerPort"] === "number"
+          ? raw["listenerPort"]
+          : config.value.listeners.sync.port,
+      listenerLanOptIn:
+        typeof raw["listenerLanOptIn"] === "boolean"
+          ? raw["listenerLanOptIn"]
+          : config.value.listeners.sync.lanOptIn,
+      listenerError: typeof raw["listenerError"] === "string" ? raw["listenerError"] : null,
+      activeCode,
+      pendingIncoming,
+      pendingOutgoing,
+    };
+  };
+
   return {
     appOrigin: ctx.appOrigin,
     config,
@@ -447,6 +508,8 @@ export function buildSettingsControllerDeps(
         lastReport: null,
       },
     memoryDreamer: () => ctx.getDaemon()?.getMemoryDreamer() ?? null,
+    skillEvolutionController: () =>
+      ctx.getDaemon()?.getEvolutionSdft().getSkillEvolutionController() ?? null,
     onDreamingChanged: () => {
       ctx.getDaemon()?.syncRoutingAndOfflineFromConfig();
     },
@@ -477,8 +540,18 @@ export function buildSettingsControllerDeps(
       if (attachedClient) return attachedClient.call("offline.replayOutbox");
       return { replayed: 0, failed: 0, remaining: 0, skippedOffline: false };
     },
-    syncStatus: () =>
-      ctx.getDaemon()?.getSyncStatus() ?? {
+    syncStatus: () => {
+      const daemon = ctx.getDaemon();
+      if (daemon) return daemon.getSyncStatus();
+      const attachedClient = ctx.getAttachedClient();
+      if (attachedClient && cachedAttachedSyncStatus) {
+        return cachedAttachedSyncStatus;
+      }
+      if (!attachedClient) {
+        cachedAttachedSyncStatus = null;
+        syncStatusError = null;
+      }
+      return {
         initialized: false,
         nodeId: null,
         fingerprint: null,
@@ -492,49 +565,128 @@ export function buildSettingsControllerDeps(
         listenerHost: config.value.listeners.sync.host,
         listenerPort: config.value.listeners.sync.port,
         listenerLanOptIn: config.value.listeners.sync.lanOptIn,
-        listenerError: null,
+        listenerError: syncStatusError,
         activeCode: null,
         pendingIncoming: null,
         pendingOutgoing: null,
-      },
+      };
+    },
+    refreshSyncStatus: async () => {
+      const daemon = ctx.getDaemon();
+      if (daemon) {
+        syncStatusError = null;
+        return daemon.getSyncStatus();
+      }
+      const attachedClient = ctx.getAttachedClient();
+      if (!attachedClient) {
+        cachedAttachedSyncStatus = null;
+        syncStatusError = null;
+        return null;
+      }
+      try {
+        const raw = await attachedClient.call<Record<string, unknown>>("sync.status");
+        cachedAttachedSyncStatus = sanitizeSyncStatus(raw ?? {});
+        syncStatusError = null;
+        return cachedAttachedSyncStatus;
+      } catch (error) {
+        cachedAttachedSyncStatus = null;
+        syncStatusError = error instanceof Error ? error.message : String(error);
+        throw error;
+      }
+    },
     syncPairBegin: async () => {
       const daemon = ctx.getDaemon();
-      if (!daemon) throw new Error("AstraDaemon is not running.");
-      return daemon.getSyncPairing().begin({ requireLocalConfirm: true });
+      if (daemon) return daemon.getSyncPairing().begin({ requireLocalConfirm: true });
+      const attachedClient = ctx.getAttachedClient();
+      if (attachedClient) {
+        return attachedClient.call("sync.pairBegin", { requireLocalConfirm: true });
+      }
+      throw new Error("AstraDaemon is not running.");
     },
-    syncPairCancel: () => ctx.getDaemon()?.cancelSyncPairingIfActive() ?? false,
+    syncPairCancel: async () => {
+      const daemon = ctx.getDaemon();
+      if (daemon) return daemon.cancelSyncPairingIfActive();
+      const attachedClient = ctx.getAttachedClient();
+      if (attachedClient) {
+        const res = await attachedClient.call<{ cancelled?: boolean }>("sync.pairCancel");
+        return res?.cancelled === true;
+      }
+      return false;
+    },
     syncPairConfirmIncoming: async (nodeId) => {
       const daemon = ctx.getDaemon();
-      if (!daemon) throw new Error("AstraDaemon is not running.");
-      return daemon.getSyncPairing().confirmIncoming(nodeId);
+      if (daemon) return daemon.getSyncPairing().confirmIncoming(nodeId);
+      const attachedClient = ctx.getAttachedClient();
+      if (attachedClient) {
+        return attachedClient.call("sync.pairConfirmIncoming", { nodeId });
+      }
+      throw new Error("AstraDaemon is not running.");
     },
-    syncPairRejectIncoming: (nodeId) => {
+    syncPairRejectIncoming: async (nodeId) => {
       const daemon = ctx.getDaemon();
-      return daemon ? daemon.getSyncPairing().rejectIncoming(nodeId) : false;
+      if (daemon) return daemon.getSyncPairing().rejectIncoming(nodeId);
+      const attachedClient = ctx.getAttachedClient();
+      if (attachedClient) {
+        const res = await attachedClient.call<{ rejected?: boolean }>(
+          "sync.pairRejectIncoming",
+          nodeId ? { nodeId } : {},
+        );
+        return res?.rejected === true;
+      }
+      return false;
     },
     syncPairJoinStart: async (input) => {
       const daemon = ctx.getDaemon();
-      if (!daemon) throw new Error("AstraDaemon is not running.");
-      return daemon.getSyncPairing().startJoin(input);
+      if (daemon) return daemon.getSyncPairing().startJoin(input);
+      const attachedClient = ctx.getAttachedClient();
+      if (attachedClient) {
+        return attachedClient.call("sync.pairJoinStart", {
+          endpoint: input.endpoint,
+          code: input.code,
+          ...(input.label ? { label: input.label } : {}),
+        });
+      }
+      throw new Error("AstraDaemon is not running.");
     },
     syncPairJoinConfirm: async (ticket) => {
       const daemon = ctx.getDaemon();
-      if (!daemon) throw new Error("AstraDaemon is not running.");
-      return daemon.getSyncPairing().confirmJoin(ticket);
+      if (daemon) return daemon.getSyncPairing().confirmJoin(ticket);
+      const attachedClient = ctx.getAttachedClient();
+      if (attachedClient) {
+        return attachedClient.call("sync.pairJoinConfirm", { ticket });
+      }
+      throw new Error("AstraDaemon is not running.");
     },
-    syncPairJoinCancel: (ticket) => {
+    syncPairJoinCancel: async (ticket) => {
       const daemon = ctx.getDaemon();
-      return daemon ? daemon.getSyncPairing().cancelJoin(ticket) : false;
+      if (daemon) return daemon.getSyncPairing().cancelJoin(ticket);
+      const attachedClient = ctx.getAttachedClient();
+      if (attachedClient) {
+        const res = await attachedClient.call<{ cancelled?: boolean }>(
+          "sync.pairJoinCancel",
+          ticket ? { ticket } : {},
+        );
+        return res?.cancelled === true;
+      }
+      return false;
     },
     syncRunNow: async () => {
       const daemon = ctx.getDaemon();
-      if (!daemon) throw new Error("AstraDaemon is not running.");
-      return daemon.runSyncNow();
+      if (daemon) return daemon.runSyncNow();
+      const attachedClient = ctx.getAttachedClient();
+      if (attachedClient) {
+        return attachedClient.call("sync.run");
+      }
+      throw new Error("AstraDaemon is not running.");
     },
     syncUnpairPeer: async (peerId) => {
       const daemon = ctx.getDaemon();
-      if (!daemon) throw new Error("AstraDaemon is not running.");
-      return daemon.revokeSyncPeer(peerId);
+      if (daemon) return daemon.revokeSyncPeer(peerId);
+      const attachedClient = ctx.getAttachedClient();
+      if (attachedClient) {
+        return attachedClient.call("sync.revokePeer", { peerId });
+      }
+      throw new Error("AstraDaemon is not running.");
     },
     revokeDeviceEverywhere: async (deviceId, opts) => {
       const daemon = ctx.getDaemon();

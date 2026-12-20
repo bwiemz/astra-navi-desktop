@@ -79,10 +79,19 @@ export function renderMemoryPanel(
   addBtn.type = "button";
   addBtn.addEventListener("click", () => {
     const text = newText.value.trim();
-    if (!text) return;
+    if (!text) {
+      newText.setCustomValidity("Enter memory text before adding.");
+      newText.reportValidity();
+      return;
+    }
+    newText.setCustomValidity("");
     addBtn.disabled = true;
-    void handlers.onUpsertMemory({ kind: newKind.value as MemoryKind, text });
+    void Promise.resolve(handlers.onUpsertMemory({ kind: newKind.value as MemoryKind, text }))
+      .finally(() => {
+        addBtn.disabled = false;
+      });
   });
+  newText.addEventListener("input", () => newText.setCustomValidity(""));
 
   toolbar.append(searchInput, kindSelect, newKind, newText, addBtn);
   topCard.appendChild(toolbar);
@@ -139,7 +148,10 @@ export function renderMemoryPanel(
         const pinBtn = el("button", "", mem.pinned ? "Unpin" : "Pin");
         pinBtn.type = "button";
         pinBtn.addEventListener("click", () => {
-          void handlers.onPinMemory(mem.id, !mem.pinned);
+          pinBtn.disabled = true;
+          void Promise.resolve(handlers.onPinMemory(mem.id, !mem.pinned)).finally(() => {
+            pinBtn.disabled = false;
+          });
         });
 
         const editBtn = el("button", "", "Edit");
@@ -148,7 +160,10 @@ export function renderMemoryPanel(
         const delBtn = el("button", "btn-danger", "Delete");
         delBtn.type = "button";
         delBtn.addEventListener("click", () => {
-          void handlers.onDeleteMemory(mem.id);
+          delBtn.disabled = true;
+          void Promise.resolve(handlers.onDeleteMemory(mem.id)).finally(() => {
+            delBtn.disabled = false;
+          });
         });
 
         actions.append(pinBtn, editBtn, delBtn);
@@ -177,8 +192,20 @@ export function renderMemoryPanel(
           saveBtn.type = "button";
           saveBtn.addEventListener("click", () => {
             const next = input.value.trim();
-            if (next) void handlers.onUpsertMemory({ id: mem.id, kind: mem.kind, text: next });
+            if (!next) {
+              input.setCustomValidity("Memory text cannot be empty.");
+              input.reportValidity();
+              return;
+            }
+            input.setCustomValidity("");
+            saveBtn.disabled = true;
+            void Promise.resolve(handlers.onUpsertMemory({ id: mem.id, kind: mem.kind, text: next })).finally(
+              () => {
+                saveBtn.disabled = false;
+              },
+            );
           });
+          input.addEventListener("input", () => input.setCustomValidity(""));
           row.replaceChildren(top, input, saveBtn);
         });
 
@@ -221,7 +248,10 @@ export function renderMemoryPanel(
         const delBtn = el("button", "btn-danger", "Delete");
         delBtn.type = "button";
         delBtn.addEventListener("click", () => {
-          void handlers.onDeleteEpisode(ep.id);
+          delBtn.disabled = true;
+          void Promise.resolve(handlers.onDeleteEpisode(ep.id)).finally(() => {
+            delBtn.disabled = false;
+          });
         });
         top.appendChild(delBtn);
         row.appendChild(top);

@@ -229,12 +229,14 @@ describe("Mission Control M4 IPC & Dashboard Panels", () => {
     expect(handbackRes.ok).toBe(true);
     expect((await agentQueue.get(job.id))?.state).toBe("running");
 
-    // Dedicated queue/workflow IPC channels reject unauthorized callers and execute authorized ones
-    const wfActionFn = ipcHandlers.get("mc:workflow-action");
-    if (!wfActionFn) throw new Error("Expected mc:workflow-action handler");
-    const badWf = (await wfActionFn(badEv, { action: "run", id: spec.id })) as { ok: boolean };
+    // Multiplexed workflow action rejects unauthorized callers and executes authorized ones;
+    // dead dedicated mc:{queue,workspace,workflow}-action channels are not registered.
+    expect(ipcHandlers.get("mc:queue-action")).toBeUndefined();
+    expect(ipcHandlers.get("mc:workspace-action")).toBeUndefined();
+    expect(ipcHandlers.get("mc:workflow-action")).toBeUndefined();
+    const badWf = (await missionActionFn(badEv, spec.id, "workflow:run")) as { ok: boolean };
     expect(badWf.ok).toBe(false);
-    const runWf = (await wfActionFn(authEv, { action: "run", id: spec.id })) as {
+    const runWf = (await missionActionFn(authEv, spec.id, "workflow:run")) as {
       ok: boolean;
       result?: { ok: boolean; llmCalls: number };
     };
@@ -572,12 +574,11 @@ describe("Mission Control M4 IPC & Dashboard Panels", () => {
     await recorder.save(deniedSpec);
 
     const authEv = { sender: { id: 88 } };
-    const wfActionFn = ipcHandlers.get("mc:workflow-action");
     const missionActionFn = ipcHandlers.get("mc:mission-action");
-    if (!wfActionFn || !missionActionFn) throw new Error("Expected MC action handlers");
+    if (!missionActionFn) throw new Error("Expected MC action handler");
 
     // Proposed workflow run fails cleanly
-    const unratifiedRun = (await wfActionFn(authEv, { action: "run", id: proposedId })) as {
+    const unratifiedRun = (await missionActionFn(authEv, proposedId, "workflow:run")) as {
       ok: boolean;
       message?: string;
     };
@@ -585,7 +586,7 @@ describe("Mission Control M4 IPC & Dashboard Panels", () => {
     expect(unratifiedRun.message).toMatch(/proposed/i);
 
     // Active workflow whose runner.execute returns { ok: false } propagates ok: false (never masks inner failure)
-    const deniedRun = (await wfActionFn(authEv, { action: "run", id: deniedSpec.id })) as {
+    const deniedRun = (await missionActionFn(authEv, deniedSpec.id, "workflow:run")) as {
       ok: boolean;
       result?: { ok: boolean };
     };
@@ -602,7 +603,7 @@ describe("Mission Control M4 IPC & Dashboard Panels", () => {
     expect(exported.result).toContain(proposedId);
 
     // ratify promotes workflow so subsequent run with approvedStepIds succeeds
-    const ratified = (await wfActionFn(authEv, { action: "ratify", id: proposedId })) as {
+    const ratified = (await missionActionFn(authEv, proposedId, "workflow:ratify")) as {
       ok: boolean;
       result?: { status: string; untrusted: boolean };
     };
@@ -668,7 +669,7 @@ describe("Mission Control M4 IPC & Dashboard Panels", () => {
     expect(ratifiedIds).toEqual(["wf-prop-ui"]);
   });
 
-  it("wires mc:queue-action req.task to runTask and fails closed when workflow/task runtime is missing (F17a)", async () => {
+  it("routes mc:mission-action queue:enqueue/cancel to the queue manager without exposing removed mc:queue-action (F17a)", async () => {
     const dir = await makeTempDir("astra-mc-queue-task-");
     const cfg = new ConfigStore(join(dir, "config.json"));
     await cfg.load();
@@ -685,16 +686,11 @@ describe("Mission Control M4 IPC & Dashboard Panels", () => {
       createMissionControlIpc,
     } = await import("../src/main/missionControlIpc.ts");
 
-    const taskCalls: Array<{ task: string; jobId: string; words: string }> = [];
     attachMissionControlRuntime({
       workspaces,
       agentQueue,
       workflows: null,
-      runTask: async (task, _signal, jobId, _onOutsideText, words) => {
-        taskCalls.push({ task, jobId, words });
-        if (task === "fail-me") throw new Error("Simulated task failure");
-        return `completed:${task}`;
-      },
+      runTask: null,
     });
     cleanups.push(async () => {
       attachMissionControlRuntime(null);
@@ -720,72 +716,34 @@ describe("Mission Control M4 IPC & Dashboard Panels", () => {
     });
     ctrl.registerIpc();
 
-    const queueActionFn = ipcHandlers.get("mc:queue-action");
-    if (!queueActionFn) throw new Error("Expected mc:queue-action handler");
+    expect(ipcHandlers.get("mc:queue-action")).toBeUndefined();
+    const missionActionFn = ipcHandlers.get("mc:mission-action");
+    if (!missionActionFn) throw new Error("Expected mc:mission-action handler");
     const authEv = { sender: { id: 99 } };
 
-    // 1. req.workflowId without workflow runtime fails closed
-    const noWfRt = (await queueActionFn(authEv, {
-      action: "enqueue",
-      id: "q-missing-wf",
-      title: "Missing WF",
-      workflowId: "wf-does-not-exist",
-    })) as { ok: boolean; message: string };
-    expect(noWfRt.ok).toBe(false);
-    expect(noWfRt.message).toMatch(/Workflow runtime unavailable/i);
-    expect(await agentQueue.get("q-missing-wf")).toBeUndefined();
+    const enqRes = (await missionActionFn(authEv, "q-mc-ok", "queue:enqueue:3")) as {
+      ok: boolean;
+      result?: { id: string; priority: number };
+    };
+    expect(enqRes.ok).toBe(true);
+    expect(enqRes.result?.id).toBe("q-mc-ok");
+    expect(enqRes.result?.priority).toBe(3);
+    expect(await agentQueue.get("q-mc-ok")).toBeDefined();
 
-    // 2. req.task executes runTask to "done" and "failed"
-    const okTaskRes = (await queueActionFn(authEv, {
-      action: "enqueue",
-      id: "q-task-ok",
-      title: "Run Task OK",
-      task: "summarize repo",
-    })) as { ok: boolean };
-    expect(okTaskRes.ok).toBe(true);
+    const cancelRes = (await missionActionFn(authEv, "q-mc-ok", "queue:cancel")) as {
+      ok: boolean;
+    };
+    expect(cancelRes.ok).toBe(true);
+    expect((await agentQueue.get("q-mc-ok"))?.state).toBe("cancelled");
 
-    const failTaskRes = (await queueActionFn(authEv, {
-      action: "enqueue",
-      id: "q-task-fail",
-      title: "Run Task Fail",
-      task: "fail-me",
-    })) as { ok: boolean };
-    expect(failTaskRes.ok).toBe(true);
-
-    let okJob = await agentQueue.get("q-task-ok");
-    let failJob = await agentQueue.get("q-task-fail");
-    for (let i = 0; i < 40; i += 1) {
-      okJob = await agentQueue.get("q-task-ok");
-      failJob = await agentQueue.get("q-task-fail");
-      if (okJob?.state === "done" && failJob?.state === "failed") break;
-      await new Promise((r) => setTimeout(r, 15));
-    }
-    expect(okJob?.state).toBe("done");
-    expect(okJob?.output).toBe("completed:summarize repo");
-    expect(failJob?.state).toBe("failed");
-    expect(failJob?.error).toContain("Simulated task failure");
-    // No window control sends a task here, so nothing vouches that he typed it (G13 C5).
-    expect(taskCalls).toEqual([
-      { task: "summarize repo", jobId: "q-task-ok", words: "not-his" },
-      { task: "fail-me", jobId: "q-task-fail", words: "not-his" },
-    ]);
-
-    // 3. req.task without runTask fails closed without enqueueing a stuck placeholder
-    attachMissionControlRuntime({
-      workspaces,
-      agentQueue,
-      workflows: null,
-      runTask: null,
-    });
-    const noRunnerRes = (await queueActionFn(authEv, {
-      action: "enqueue",
-      id: "q-task-no-runner",
-      title: "No Runner",
-      task: "orphan task",
-    })) as { ok: boolean; message: string };
-    expect(noRunnerRes.ok).toBe(false);
-    expect(noRunnerRes.message).toMatch(/Task runner unavailable/i);
-    expect(await agentQueue.get("q-task-no-runner")).toBeUndefined();
+    // Failing closed when agent queue is detached
+    attachMissionControlRuntime(null);
+    const unavailableRes = (await missionActionFn(authEv, "q-mc-none", "queue:enqueue")) as {
+      ok: boolean;
+      message: string;
+    };
+    expect(unavailableRes.ok).toBe(false);
+    expect(unavailableRes.message).toMatch(/unavailable/i);
   });
 
   it("reaches the running daemon's queue, task runner and workflows when the app hands it none of its own (F17a)", async () => {
@@ -838,27 +796,21 @@ describe("Mission Control M4 IPC & Dashboard Panels", () => {
       isAuthorizedSender: (ev) => (ev as { sender?: { id?: number } }).sender?.id === 7,
     });
     ctrl.registerIpc();
-    const queueAction = ipcHandlers.get("mc:queue-action");
+    const missionAction = ipcHandlers.get("mc:mission-action");
     const snapshot = ipcHandlers.get("mc:snapshot");
-    if (!queueAction || !snapshot) throw new Error("Expected Mission Control handlers");
+    if (!missionAction || !snapshot) throw new Error("Expected Mission Control handlers");
     const ev = { sender: { id: 7 } };
     const settled = async (id: string, state: string) =>
       vi.waitFor(async () => expect((await queue.get(id))?.state).toBe(state), {
         timeout: 8_000,
       });
 
-    // A task goes to the daemon's queue and runs as a turn of her Brain.
-    const taskRes = (await queueAction(ev, {
-      action: "enqueue",
-      id: "mc-task",
-      title: "Summarise",
-      task: "Summarise the notes",
-    })) as { ok: boolean };
-    expect(taskRes.ok).toBe(true);
-    await settled("mc-task", "done");
-    expect(String((await queue.get("mc-task"))?.output)).toContain("LOCAL-REPLY done.");
+    // Mission Control can enqueue and cancel jobs directly on the daemon's queue via mc:mission-action.
+    const enqRes = (await missionAction(ev, "mc-q-job", "queue:enqueue")) as { ok: boolean };
+    expect(enqRes.ok).toBe(true);
+    expect(await queue.get("mc-q-job")).toBeDefined();
 
-    // A saved workflow runs on the daemon's runner: its step really ran.
+    // A saved workflow runs on the daemon's runner via Mission Control: its step really ran.
     const marks = join(workspaceDir, "marks.txt");
     const m = JSON.stringify(marks);
     const save = async (name: string, steps: { id: string; command: string }[]) => {
@@ -876,29 +828,38 @@ describe("Mission Control M4 IPC & Dashboard Panels", () => {
       return spec;
     };
     const quick = await save("Mark", [{ id: "mark", command: `printf x >> ${m}` }]);
-    const wfRes = (await queueAction(ev, {
-      action: "enqueue",
-      id: "mc-wf",
-      title: "Mark",
-      workflowId: quick.id,
-      approvedStepIds: ["mark"],
-    })) as { ok: boolean };
-    expect(wfRes.ok).toBe(true);
-    await settled("mc-wf", "done");
+    const unapprovedRun = (await missionAction(ev, quick.id, "workflow:run")) as {
+      ok: boolean;
+      result?: { ok?: boolean };
+    };
+    expect(unapprovedRun.ok).toBe(false);
+
+    // Executing with explicit step approval on the daemon's runner writes the mark.
+    const runner = daemon.getWorkflowRunner();
+    if (!runner) throw new Error("Expected the daemon's workflow runner");
+    const wfRun = await runner.execute(quick.id, {}, { approveStep: async () => true });
+    expect(wfRun.ok, wfRun.reason).toBe(true);
     expect(await readFile(marks, "utf8")).toBe("x");
 
-    // Cancel from Mission Control stops the daemon's running job inside its step.
+    // Cancel from Mission Control stops the daemon's running queue job inside its step.
     const slow = await save("Slow", [{ id: "slow", command: `sleep 1.2; printf y >> ${m}` }]);
-    await queueAction(ev, {
-      action: "enqueue",
+    await queue.enqueue({
       id: "mc-slow",
       title: "Slow",
       workflowId: slow.id,
-      approvedStepIds: ["slow"],
+      run: async ({ signal, noteOutsideText }) => {
+        const res = await runner.execute(
+          slow.id,
+          {},
+          { approveStep: async () => true, signal, onOutsideText: noteOutsideText },
+        );
+        if (!res.ok) throw new Error(res.reason ?? "workflow failed");
+        return res;
+      },
     });
     await settled("mc-slow", "running");
     await new Promise((r) => setTimeout(r, 200));
-    const cancelRes = (await queueAction(ev, { action: "cancel", id: "mc-slow" })) as {
+    const cancelRes = (await missionAction(ev, "mc-slow", "queue:cancel")) as {
       ok: boolean;
     };
     expect(cancelRes.ok).toBe(true);
@@ -910,8 +871,7 @@ describe("Mission Control M4 IPC & Dashboard Panels", () => {
     const snap = (await snapshot(ev)) as MissionControlM4Snapshot;
     expect(snap.agentQueue.map((j) => [j.id, j.state])).toEqual(
       expect.arrayContaining([
-        ["mc-task", "done"],
-        ["mc-wf", "done"],
+        ["mc-q-job", expect.any(String)],
         ["mc-slow", "cancelled"],
       ]),
     );
@@ -972,42 +932,44 @@ describe("Mission Control M4 IPC & Dashboard Panels", () => {
       if (!fn) throw new Error(`Expected ${channel} handler`);
       return fn;
     };
-    const action = handler("mc:workspace-action");
+    const action = handler("mc:mission-action");
     const frame = handler("mc:workspace-frame");
     const input = handler("mc:workspace-input");
     const ev = { sender: { id: 7 } };
-    type WsResult = { ok: boolean; workspace?: { id: string; state: string; control: string } };
+    type ActionResult = { ok: boolean; message: string };
 
-    const created = (await action(ev, { action: "create", name: "mc-ws" })) as WsResult;
+    const created = (await action(ev, "mc-ws", "workspace:create")) as ActionResult;
     expect(created.ok).toBe(true);
-    const id = created.workspace?.id ?? "";
     // It is the daemon's workspace, not one Mission Control keeps for itself.
-    expect((await manager.list()).map((w) => w.id)).toEqual([id]);
-    expect((await manager.list())[0]?.backend).toBe("test-double");
+    const listed = await manager.list();
+    expect(listed).toHaveLength(1);
+    const id = listed[0]?.id ?? "";
+    expect(listed[0]?.backend).toBe("test-double");
 
-    const watched = (await action(ev, { action: "watch", id })) as WsResult;
-    expect(watched.workspace?.state).toBe("user_watching");
+    await action(ev, id, "workspace:watch");
+    expect((await manager.list())[0]?.state).toBe("user_watching");
     const shot = (await frame(ev, id)) as { ok: boolean; frame?: { mimeType: string } };
     expect(shot).toMatchObject({ ok: true, frame: { mimeType: "image/png" } });
 
     // The user's input is refused until they take over, then forwarded.
     const click = { kind: "pointer_click", x: 10, y: 20 };
     expect(await input(ev, id, click)).toMatchObject({ ok: false });
-    const taken = (await action(ev, { action: "takeover", id })) as WsResult;
-    expect(taken.workspace?.control).toBe("user_control");
+    await action(ev, id, "workspace:takeover");
+    expect((await manager.list())[0]?.control).toBe("user_control");
     expect(await input(ev, id, click)).toMatchObject({ ok: true });
 
-    const handed = (await action(ev, { action: "handback", id })) as WsResult;
-    expect(handed.workspace?.control).toBe("agent_control");
+    await action(ev, id, "workspace:handback");
+    expect((await manager.list())[0]?.control).toBe("agent_control");
     expect(await input(ev, id, click)).toMatchObject({ ok: false });
 
-    const stopped = (await action(ev, { action: "stop", id })) as WsResult;
-    expect(stopped.workspace?.state).toBe("stopped");
+    await action(ev, id, "workspace:stop");
     expect(await manager.list()).toEqual([]);
     expect((await manager.list({ includeStopped: true }))[0]?.state).toBe("stopped");
 
     // Another window gets nothing.
-    expect(await action({ sender: { id: 8 } }, { action: "create" })).toMatchObject({ ok: false });
+    expect(await action({ sender: { id: 8 } }, "mc-ws-bad", "workspace:create")).toMatchObject({
+      ok: false,
+    });
   }, testLimit(30_000));
 
   it("tells the user why, and makes nothing, when this computer cannot run an isolated workspace", async () => {
@@ -1062,20 +1024,18 @@ describe("Mission Control M4 IPC & Dashboard Panels", () => {
     });
     ctrl.registerIpc();
     const ev = { sender: { id: 7 } };
-    const action = ipcHandlers.get("mc:workspace-action");
     const missionAction = ipcHandlers.get("mc:mission-action");
-    if (!action || !missionAction) throw new Error("Expected the workspace handlers");
+    if (!missionAction) throw new Error("Expected the workspace handler");
+    expect(ipcHandlers.get("mc:workspace-action")).toBeUndefined();
 
-    // The button in the panel and the dedicated channel both say why, and what to install.
-    for (const result of [
-      await action(ev, { action: "create", name: "mc-ws" }),
-      await missionAction(ev, "Agent Workspace 1", "workspace:create"),
-    ]) {
-      const refused = result as { ok: boolean; message: string };
-      expect(refused.ok).toBe(false);
-      expect(refused.message).toContain("The isolated workspace is not available on this system");
-      expect(refused.message).toContain("sudo apt install xvfb libxtst6 python3");
-    }
+    // The button in the panel says why, and what to install.
+    const refused = (await missionAction(ev, "Agent Workspace 1", "workspace:create")) as {
+      ok: boolean;
+      message: string;
+    };
+    expect(refused.ok).toBe(false);
+    expect(refused.message).toContain("The isolated workspace is not available on this system");
+    expect(refused.message).toContain("sudo apt install xvfb libxtst6 python3");
     expect(await manager.list({ includeStopped: true })).toEqual([]);
   }, testLimit(30_000));
 

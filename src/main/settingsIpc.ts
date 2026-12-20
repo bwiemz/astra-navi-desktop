@@ -997,6 +997,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
         } catch {
           // Non-fatal: keep previous cached recommendation or placeholder.
         }
+        await deps.refreshSyncStatus?.().catch(() => undefined);
       }
       return settingsView();
     });

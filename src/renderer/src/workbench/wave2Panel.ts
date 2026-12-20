@@ -53,6 +53,8 @@ export function renderWorkbenchWave2Panel(
       const res = await ops.wave2.reindexVault();
       ops.setStatus(res.message);
       await ops.refresh();
+    } catch (err) {
+      ops.setStatus(err instanceof Error ? err.message : String(err));
     } finally {
       reindexBtn.disabled = false;
     }
@@ -81,9 +83,16 @@ export function renderWorkbenchWave2Panel(
       const removeBtn = el("button", "btn-danger", "Revoke");
       removeBtn.type = "button";
       removeBtn.addEventListener("click", async () => {
-        const res = await ops.wave2.removeVaultRoot(root.path);
-        ops.setStatus(res.message);
-        await ops.refresh();
+        removeBtn.disabled = true;
+        try {
+          const res = await ops.wave2.removeVaultRoot(root.path);
+          ops.setStatus(res.message);
+          await ops.refresh();
+        } catch (err) {
+          ops.setStatus(err instanceof Error ? err.message : String(err));
+        } finally {
+          removeBtn.disabled = false;
+        }
       });
       right.append(removeBtn);
       row.append(info, right);
@@ -100,10 +109,17 @@ export function renderWorkbenchWave2Panel(
   addVaultBtn.type = "button";
   addVaultBtn.dataset.action = "wave2-vault-add";
   addVaultBtn.addEventListener("click", async () => {
-    const res = await ops.wave2.addVaultRoot(vaultInput.value);
-    ops.setStatus(res.message);
-    if (res.ok) vaultInput.value = "";
-    await ops.refresh();
+    addVaultBtn.disabled = true;
+    try {
+      const res = await ops.wave2.addVaultRoot(vaultInput.value);
+      ops.setStatus(res.message);
+      if (res.ok) vaultInput.value = "";
+      await ops.refresh();
+    } catch (err) {
+      ops.setStatus(err instanceof Error ? err.message : String(err));
+    } finally {
+      addVaultBtn.disabled = false;
+    }
   });
   vaultForm.append(vaultInput, addVaultBtn);
   vaultCard.append(vaultForm);
@@ -151,16 +167,30 @@ export function renderWorkbenchWave2Panel(
       const probeBtn = el("button", undefined, "Sync Probe");
       probeBtn.type = "button";
       probeBtn.addEventListener("click", async () => {
-        const res = await ops.wave2.probeLanPeer(peer.id);
-        ops.setStatus(res.message);
-        await ops.refresh();
+        probeBtn.disabled = true;
+        try {
+          const res = await ops.wave2.probeLanPeer(peer.id);
+          ops.setStatus(res.message);
+          await ops.refresh();
+        } catch (err) {
+          ops.setStatus(err instanceof Error ? err.message : String(err));
+        } finally {
+          probeBtn.disabled = false;
+        }
       });
       const unpairBtn = el("button", "btn-danger", "Unpair");
       unpairBtn.type = "button";
       unpairBtn.addEventListener("click", async () => {
-        const res = await ops.wave2.removeLanPeer(peer.id);
-        ops.setStatus(res.message);
-        await ops.refresh();
+        unpairBtn.disabled = true;
+        try {
+          const res = await ops.wave2.removeLanPeer(peer.id);
+          ops.setStatus(res.message);
+          await ops.refresh();
+        } catch (err) {
+          ops.setStatus(err instanceof Error ? err.message : String(err));
+        } finally {
+          unpairBtn.disabled = false;
+        }
       });
       btns.append(probeBtn, unpairBtn);
       row.append(info, btns);
@@ -188,20 +218,27 @@ export function renderWorkbenchWave2Panel(
   pairBtn.type = "button";
   pairBtn.dataset.action = "wave2-peer-pair";
   pairBtn.addEventListener("click", async () => {
-    const res = await ops.wave2.pairLanPeer({
-      id: peerIdInput.value,
-      label: peerLabelInput.value,
-      endpoint: peerEndpointInput.value,
-      publicKeyPem: peerPemInput.value,
-    });
-    ops.setStatus(res.message);
-    if (res.ok) {
-      peerIdInput.value = "";
-      peerLabelInput.value = "";
-      peerEndpointInput.value = "";
-      peerPemInput.value = "";
+    pairBtn.disabled = true;
+    try {
+      const res = await ops.wave2.pairLanPeer({
+        id: peerIdInput.value,
+        label: peerLabelInput.value,
+        endpoint: peerEndpointInput.value,
+        publicKeyPem: peerPemInput.value,
+      });
+      ops.setStatus(res.message);
+      if (res.ok) {
+        peerIdInput.value = "";
+        peerLabelInput.value = "";
+        peerEndpointInput.value = "";
+        peerPemInput.value = "";
+      }
+      await ops.refresh();
+    } catch (err) {
+      ops.setStatus(err instanceof Error ? err.message : String(err));
+    } finally {
+      pairBtn.disabled = false;
     }
-    await ops.refresh();
   });
   peerGrid.append(
     peerRow1,
@@ -261,14 +298,21 @@ export function renderWorkbenchWave2Panel(
       if (plugin.verificationError) toggleBtn.title = plugin.verificationError;
     }
     toggleBtn.addEventListener("click", async () => {
-      // Turning it on approves what this card shows; the fingerprint names it.
-      const res = await ops.wave2.togglePlugin(
-        plugin.id,
-        !plugin.enabled,
-        plugin.enabled ? undefined : plugin.approvalFingerprint,
-      );
-      ops.setStatus(res.message);
-      await ops.refresh();
+      toggleBtn.disabled = true;
+      try {
+        // Turning it on approves what this card shows; the fingerprint names it.
+        const res = await ops.wave2.togglePlugin(
+          plugin.id,
+          !plugin.enabled,
+          plugin.enabled ? undefined : plugin.approvalFingerprint,
+        );
+        ops.setStatus(res.message);
+        await ops.refresh();
+      } catch (err) {
+        ops.setStatus(err instanceof Error ? err.message : String(err));
+      } finally {
+        toggleBtn.disabled = false;
+      }
     });
     controls.append(toggleBtn);
     top.append(left, controls);

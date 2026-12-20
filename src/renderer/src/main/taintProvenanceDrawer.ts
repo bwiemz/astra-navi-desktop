@@ -22,7 +22,7 @@ export interface TaintProvenanceDrawerDeps {
   readonly modeEl: HTMLElement | null;
   readonly listEl: HTMLElement | null;
   readonly onVisibilityChange: (tainted: boolean) => void;
-  readonly onClearTaint: () => void;
+  readonly onClearTaint: (() => Promise<{ cleared: boolean; error?: string }>) | (() => void);
 }
 
 export interface TaintProvenanceDrawerController {
@@ -73,11 +73,33 @@ export function formatProvenanceChipLabel(
   return `Extra confirmation · ${latest.sourceLabel} (${formatTurnAge(latest.turnsAgo)})`;
 }
 
+/** Invokes `bridge.clearContextTaint`, returning `{ cleared: false }` if unavailable or rejected. */
+export async function clearContextTaintSafely(
+  bridge: Pick<AichanBridge, "clearContextTaint">,
+  onCleared?: () => void,
+): Promise<{ cleared: boolean; error?: string }> {
+  const clear = bridge.clearContextTaint;
+  if (!clear) return { cleared: false, error: "Couldn't start a fresh topic right now." };
+  try {
+    const res = await clear();
+    if (res?.cleared) {
+      onCleared?.();
+      return { cleared: true };
+    }
+    return { cleared: false, error: "Couldn't start a fresh topic; extra confirmation remains active." };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return { cleared: false, error: `Couldn't start a fresh topic: ${msg}` };
+  }
+}
+
 export function createTaintProvenanceDrawer(
   deps: TaintProvenanceDrawerDeps,
 ): TaintProvenanceDrawerController {
   let tainted = false;
   let expanded = false;
+  let clearing = false;
+  let clearError: string | null = null;
   let latestLineage: TaintLineageSnapshot | null = null;
 
   function renderDrawerBody(): void {
@@ -92,8 +114,9 @@ export function createTaintProvenanceDrawer(
 
     if (deps.summaryEl) {
       deps.summaryEl.textContent =
-        latestLineage?.summary ||
-        "Extra confirmation is active because this chat read untrusted screen or external content.";
+        clearError ??
+        (latestLineage?.summary ||
+          "Extra confirmation is active because this chat read untrusted screen or external content.");
     }
     if (deps.modeEl) {
       deps.modeEl.textContent =
@@ -151,6 +174,7 @@ export function createTaintProvenanceDrawer(
 
   function setBooleanTainted(next: boolean): void {
     tainted = next;
+    clearError = null;
     if (!next) {
       latestLineage = null;
       expanded = false;
@@ -161,6 +185,7 @@ export function createTaintProvenanceDrawer(
   function setLineage(snapshot: TaintLineageSnapshot): void {
     latestLineage = snapshot;
     tainted = snapshot.tainted === true;
+    clearError = null;
     syncPill();
   }
 
@@ -190,8 +215,36 @@ export function createTaintProvenanceDrawer(
   });
 
   deps.startFreshBtn?.addEventListener("click", () => {
+    if (clearing) return;
+    const maybePromise = deps.onClearTaint();
     setBooleanTainted(false);
-    deps.onClearTaint();
+    if (maybePromise && typeof (maybePromise as PromiseLike<unknown>).then === "function") {
+      clearing = true;
+      if (deps.startFreshBtn) deps.startFreshBtn.disabled = true;
+      void Promise.resolve(maybePromise)
+        .then((res) => {
+          if (res && typeof res === "object" && res.cleared !== true) {
+            const detail =
+              typeof res.error === "string" && res.error.trim().length > 0 ? res.error.trim() : null;
+            clearError =
+              detail ?? "Could not start a fresh topic; extra confirmation remains active.";
+            tainted = true;
+            expanded = true;
+            syncPill();
+          }
+        })
+        .catch((err: unknown) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          clearError = `Could not start a fresh topic: ${msg}`;
+          tainted = true;
+          expanded = true;
+          syncPill();
+        })
+        .finally(() => {
+          clearing = false;
+          if (deps.startFreshBtn) deps.startFreshBtn.disabled = false;
+        });
+    }
   });
 
   return {

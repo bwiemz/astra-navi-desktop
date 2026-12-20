@@ -1915,6 +1915,10 @@ describe("pinned mission bridge and mobile trace drawer", () => {
     expect(STATION_STYLE).toContain("-webkit-user-select: none;");
     expect(STATION_STYLE).toContain("-webkit-touch-callout: none;");
     expect(STATION_STYLE).toContain("touch-action: none;");
+    expect(STATION_STYLE).toContain("overflow-y: hidden;");
+    expect(STATION_STYLE).toContain("@media (max-width: 480px)");
+    expect(STATION_STYLE).toContain(".composer textarea { font-size: 1rem; padding: 10px 10px; }");
+    expect(STATION_STYLE).toContain(".composer button { min-width: 0; padding: 10px 12px; font-size: 0.9rem; }");
     for (const evtType of ["contextmenu", "selectstart", "touchstart"]) {
       let prevented = false;
       page.byId("voice-hold").fire(evtType, {

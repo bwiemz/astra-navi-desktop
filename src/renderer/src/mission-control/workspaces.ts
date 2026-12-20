@@ -28,6 +28,7 @@ export interface WorkspacesPanelHandlers {
   onStop(id: string): Promise<void>;
   onCaptureFrame?(id: string): Promise<WorkspaceFrame | null>;
   onSendInput?(id: string, event: WorkspaceInputEvent): Promise<void>;
+  onError?(message: string): void;
 }
 
 function el<K extends keyof HTMLElementTagNameMap>(
@@ -99,13 +100,23 @@ export function renderWorkspacesPanel(
     top.appendChild(el("span", `badge ${ws.control}`, `${ws.state} · ${ws.control}`));
     item.appendChild(top);
 
+    const runWsAction = (btn: HTMLButtonElement, fn: () => Promise<void>): void => {
+      btn.disabled = true;
+      void Promise.resolve(fn())
+        .catch((err: unknown) => {
+          handlers.onError?.(err instanceof Error ? err.message : String(err));
+        })
+        .finally(() => {
+          btn.disabled = false;
+        });
+    };
+
     const actions = el("div", "btn-row");
     const watchBtn = el("button", "", "Watch");
     watchBtn.type = "button";
     watchBtn.disabled = ws.state === "user_takeover";
     watchBtn.addEventListener("click", () => {
-      watchBtn.disabled = true;
-      void handlers.onWatch(ws.id);
+      runWsAction(watchBtn, () => handlers.onWatch(ws.id));
     });
     actions.appendChild(watchBtn);
 
@@ -113,16 +124,14 @@ export function renderWorkspacesPanel(
       const takeoverBtn = el("button", "btn-primary", "Take Over");
       takeoverBtn.type = "button";
       takeoverBtn.addEventListener("click", () => {
-        takeoverBtn.disabled = true;
-        void handlers.onTakeover(ws.id);
+        runWsAction(takeoverBtn, () => handlers.onTakeover(ws.id));
       });
       actions.appendChild(takeoverBtn);
     } else {
       const handbackBtn = el("button", "btn-ok", "Hand Back to Agent");
       handbackBtn.type = "button";
       handbackBtn.addEventListener("click", () => {
-        handbackBtn.disabled = true;
-        void handlers.onHandback(ws.id);
+        runWsAction(handbackBtn, () => handlers.onHandback(ws.id));
       });
       actions.appendChild(handbackBtn);
     }
@@ -130,8 +139,7 @@ export function renderWorkspacesPanel(
     const stopBtn = el("button", "btn-danger", "Stop");
     stopBtn.type = "button";
     stopBtn.addEventListener("click", () => {
-      stopBtn.disabled = true;
-      void handlers.onStop(ws.id);
+      runWsAction(stopBtn, () => handlers.onStop(ws.id));
     });
     actions.appendChild(stopBtn);
     item.appendChild(actions);
@@ -164,6 +172,8 @@ export function renderWorkspacesPanel(
             button: "left",
             clicks: 1,
             source: "user",
+          }).catch((err: unknown) => {
+            handlers.onError?.(err instanceof Error ? err.message : String(err));
           });
         });
         img.addEventListener("keydown", (ev) => {
@@ -172,15 +182,22 @@ export function renderWorkspacesPanel(
             kind: "key",
             key: ev.key,
             source: "user",
+          }).catch((err: unknown) => {
+            handlers.onError?.(err instanceof Error ? err.message : String(err));
           });
         });
       }
       if (handlers.onCaptureFrame && !initialFrame) {
-        void handlers.onCaptureFrame(ws.id).then((frame) => {
-          if (frame) {
-            img.src = `data:${frame.mimeType};base64,${frame.base64}`;
-          }
-        });
+        void handlers
+          .onCaptureFrame(ws.id)
+          .then((frame) => {
+            if (frame) {
+              img.src = `data:${frame.mimeType};base64,${frame.base64}`;
+            }
+          })
+          .catch((err: unknown) => {
+            handlers.onError?.(err instanceof Error ? err.message : String(err));
+          });
       }
       previewWrap.appendChild(img);
       item.appendChild(previewWrap);

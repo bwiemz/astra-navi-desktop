@@ -49,7 +49,6 @@ export interface CloudCascadeRpcContext {
   getSdftEpochManager: () => SdftEpochManager;
   resolveBase: () => ReturnType<typeof resolveConfiguredSdftBaseModel>;
   getEffectiveInferenceLocality: (taskId?: string) => EffectiveInferenceLocality;
-  grantOffMachineSessionConsent: (targetKey?: string) => string;
   getOffMachineConsentState: CloudCascadeController["getOffMachineConsentState"];
   applyActivatedCustomBrain: (
     entry: CustomBrainModelEntry | null,
@@ -77,7 +76,6 @@ export function buildCloudCascadeRpcHandlers(
     getSdftEpochManager,
     resolveBase,
     getEffectiveInferenceLocality,
-    grantOffMachineSessionConsent,
     getOffMachineConsentState,
     applyActivatedCustomBrain,
     resolveCustomHfSource,
@@ -376,11 +374,6 @@ export function buildCloudCascadeRpcHandlers(
           ? params["modelOverride"].trim() || undefined
           : undefined;
       return getOffMachineConsentState(taskId, modelOverride);
-    },
-    "routing.grantSessionConsent": (params) => {
-      const targetKey = typeof params["targetKey"] === "string" ? params["targetKey"] : undefined;
-      const key = grantOffMachineSessionConsent(targetKey);
-      return { ok: true, grantedKey: key };
     },
     "model.list": () => {
       return (

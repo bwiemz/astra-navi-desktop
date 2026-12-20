@@ -1,4 +1,5 @@
 import "./style.css";
+import type { WorkspaceFrame, WorkspaceInputEvent } from "../../../core/isolatedWorkspace.ts";
 import type { MissionControlM4Snapshot } from "../../../main/missionControlIpc.ts";
 import type {
   AvatarStudioSnapshot,
@@ -19,7 +20,7 @@ import type { HomeClusterSnapshotView } from "../../../shared/v82HomeClusterIpc.
 import type { DurableHtnSnapshotView } from "../../../shared/v83DurableHtnIpc.ts";
 import { WORKBENCH_TABS, type WorkbenchBridge, type WorkbenchTab } from "../../../shared/workbench.ts";
 import { renderMemoryPanel } from "../mission-control/memory.ts";
-import { renderMissionsPanel } from "../mission-control/missions.ts";
+import { extractWorkflowDiffText, renderMissionsPanel } from "../mission-control/missions.ts";
 import { renderRepairLog, type RepairLogActions } from "../mission-control/repairs.ts";
 import { renderWorkbenchAudioPanel } from "./audioCalibration.ts";
 import { createWorkbenchAvatarPanel } from "./avatarStudio.ts";
@@ -437,7 +438,7 @@ function renderAll(): void {
   if (!lastMc || !lastPolicy || !lastXray || !lastAvatar || !lastWave2) return;
 
   subtitleEl.textContent =
-    `${lastMc.missions.length} missions · ${lastMc.memories.length} memories · ` +
+    `${lastMc.missions.length} board mission(s) · ${lastMc.memories.length} memories · ` +
     `${lastXray.turns.length} turns · ${lastMc.standingOrders.length} orders · ` +
     `${lastWave2.vaultRoots.length} vault(s) · ${lastWave2.lanPeers.length} peer(s)`;
 
@@ -445,13 +446,40 @@ function renderAll(): void {
     panelMap.missions,
     lastMc.missions,
     async (id, action) => {
-      const res = await window.workbench.missionControl.actMission(id, action);
-      setStatus(res.message);
-      await refresh();
-      if (res.ok && (action === "approve" || action === "resume")) {
-        setTimeout(() => {
-          if (!refreshBtn.disabled) void refresh();
-        }, 450);
+      try {
+        const res = await window.workbench.missionControl.actMission(id, action);
+        setStatus(res.message);
+        if (String(action) === "workflow:export" && res.ok && typeof res.result === "string") {
+          try {
+            const blob = new Blob([res.result], { type: "application/json" });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement("a");
+            a.href = url;
+            a.download = `workflow-${id.replace(/[^a-zA-Z0-9_-]/g, "_")}.bundle.json`;
+            a.click();
+            URL.revokeObjectURL(url);
+            setStatus(`${res.message} (downloaded bundle JSON)`);
+          } catch {
+            if (typeof navigator.clipboard?.writeText === "function") {
+              try {
+                await navigator.clipboard.writeText(res.result);
+                setStatus(`${res.message} (copied bundle JSON)`);
+              } catch {
+                setStatus(`${res.message} (download and clipboard copy failed)`);
+              }
+            } else {
+              setStatus(`${res.message} (download failed; clipboard unavailable)`);
+            }
+          }
+        }
+        await refresh();
+        if (res.ok && (action === "approve" || action === "resume")) {
+          setTimeout(() => {
+            if (!refreshBtn.disabled) void refresh();
+          }, 450);
+        }
+      } catch (err) {
+        setStatus(err instanceof Error ? err.message : String(err));
       }
     },
     {
@@ -459,6 +487,50 @@ function renderAll(): void {
       agentQueue: lastMc.agentQueue,
       workspaces: lastMc.workspaces,
       workflows: lastMc.workflows,
+      onError: setStatus,
+      onDiffWorkflow: async (id, fromVersion, toVersion) => {
+        const res = await window.workbench.missionControl.actMission(
+          id,
+          `workflow:diff:${fromVersion}:${toVersion}` as Parameters<
+            typeof window.workbench.missionControl.actMission
+          >[1],
+        );
+        if (!res.ok) {
+          setStatus(res.message || "Could not diff workflow versions.");
+          return "";
+        }
+        return extractWorkflowDiffText(res.result);
+      },
+      onCaptureWorkspaceFrame: async (id) => {
+        const mcApi = window.workbench.missionControl as unknown as {
+          captureWorkspaceFrame?: (
+            wsId: string,
+          ) => Promise<{ ok: boolean; frame?: WorkspaceFrame; message?: string }>;
+        };
+        if (!mcApi.captureWorkspaceFrame) return null;
+        const res = await mcApi.captureWorkspaceFrame(id);
+        if (!res.ok) {
+          setStatus(res.message ?? "Could not capture workspace frame.");
+          return null;
+        }
+        return res.frame ?? null;
+      },
+      onSendWorkspaceInput: async (id, event) => {
+        const mcApi = window.workbench.missionControl as unknown as {
+          sendWorkspaceInput?: (
+            wsId: string,
+            input: WorkspaceInputEvent,
+          ) => Promise<{ ok: boolean; message: string }>;
+        };
+        if (!mcApi.sendWorkspaceInput) {
+          setStatus("Workspace input bridge unavailable.");
+          return;
+        }
+        const res = await mcApi.sendWorkspaceInput(id, event);
+        if (!res.ok) {
+          setStatus(res.message || "Could not forward workspace input.");
+        }
+      },
       durableHtn: lastDurableHtn,
       durableHtnActions: {
         bridge: window.workbench.durableHtn,
@@ -476,24 +548,40 @@ function renderAll(): void {
 
   renderMemoryPanel(panelMap.memory, lastMc.memories, lastMc.episodes, lastMc.thresholds, {
     onUpsertMemory: async (input) => {
-      const res = await window.workbench.missionControl.upsertMemory(input);
-      setStatus(res.message);
-      await refresh();
+      try {
+        const res = await window.workbench.missionControl.upsertMemory(input);
+        setStatus(res.message);
+        await refresh();
+      } catch (err) {
+        setStatus(err instanceof Error ? err.message : String(err));
+      }
     },
     onPinMemory: async (id, pinned) => {
-      const res = await window.workbench.missionControl.pinMemory(id, pinned);
-      setStatus(res.message);
-      await refresh();
+      try {
+        const res = await window.workbench.missionControl.pinMemory(id, pinned);
+        setStatus(res.message);
+        await refresh();
+      } catch (err) {
+        setStatus(err instanceof Error ? err.message : String(err));
+      }
     },
     onDeleteMemory: async (id) => {
-      const res = await window.workbench.missionControl.deleteMemory(id);
-      setStatus(res.message);
-      await refresh();
+      try {
+        const res = await window.workbench.missionControl.deleteMemory(id);
+        setStatus(res.message);
+        await refresh();
+      } catch (err) {
+        setStatus(err instanceof Error ? err.message : String(err));
+      }
     },
     onDeleteEpisode: async (id) => {
-      const res = await window.workbench.missionControl.deleteEpisode(id);
-      setStatus(res.message);
-      await refresh();
+      try {
+        const res = await window.workbench.missionControl.deleteEpisode(id);
+        setStatus(res.message);
+        await refresh();
+      } catch (err) {
+        setStatus(err instanceof Error ? err.message : String(err));
+      }
     },
   });
 
@@ -513,14 +601,22 @@ function renderAll(): void {
       return graph;
     },
     onCancelOrder: async (id) => {
-      const res = await window.workbench.missionControl.cancelStandingOrder(id);
-      setStatus(res.message);
-      await refresh();
+      try {
+        const res = await window.workbench.missionControl.cancelStandingOrder(id);
+        setStatus(res.message);
+        await refresh();
+      } catch (err) {
+        setStatus(err instanceof Error ? err.message : String(err));
+      }
     },
     onSkillAction: async (id, action) => {
-      const res = await window.workbench.missionControl.setSkillStatus(id, action);
-      setStatus(res.message);
-      await refresh();
+      try {
+        const res = await window.workbench.missionControl.setSkillStatus(id, action);
+        setStatus(res.message);
+        await refresh();
+      } catch (err) {
+        setStatus(err instanceof Error ? err.message : String(err));
+      }
     },
     onRunReplay: (bundlePath) => window.workbench.missionControl.inspectReplay(bundlePath),
   });
@@ -773,6 +869,7 @@ async function refresh(): Promise<void> {
       computerUseRes,
       visionVpiRes,
       credentialsRes,
+      durableHtnRes,
     ].find((r): r is PromiseRejectedResult => r.status === "rejected");
     if (firstErr) {
       setStatus(

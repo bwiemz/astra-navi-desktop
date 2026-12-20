@@ -555,7 +555,7 @@ export function mountCloudCascadePanel(
         cardStatusLine.textContent = errorMessage(err, "Could not load Cloud Profile Card.");
       }
     } else {
-      notes.push("Cloud Profile Card runtime bridge not attached yet (showing safe default-OFF view).");
+      notes.push("Cloud Profile Card is unavailable right now.");
     }
 
     if (costAuditFn) {
@@ -606,19 +606,8 @@ export function mountCloudCascadePanel(
       staticBio: bioInput.value.trim(),
     };
     if (!cardApi) {
-      cardState = {
-        ...cardState,
-        enabled: payload.enabled,
-        fields: {
-          displayName: payload.displayName,
-          tonePreferences: payload.tonePreferences,
-          displayPreferences: payload.displayPreferences,
-          staticBio: payload.staticBio,
-        },
-      };
       cardStatusLine.className = "p3-status p3-status-warn";
-      cardStatusLine.textContent =
-        "Cloud Profile Card preload hook not wired yet — staged in UI only; wire settings:cloud-profile-card-set to persist sealed.";
+      cardStatusLine.textContent = "Cloud Profile Card is unavailable right now.";
       renderCard();
       return;
     }
@@ -760,7 +749,7 @@ export function mountCloudCascadePanel(
     }
     llamaStatusLine.className = "p3-status p3-status-warn";
     llamaStatusLine.textContent = desired
-      ? "Opt-in noted (connect managedLlamaServer bridge hook to start loopback unified LLM+Vision server)."
+      ? "Managed loopback llama-server is unavailable right now."
       : "Managed loopback llama-server off.";
     renderLlama();
   };

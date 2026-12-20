@@ -249,16 +249,23 @@ export function renderWorkbenchBrowserToolsPanel(
       );
       toggleOriginBtn.type = "button";
       toggleOriginBtn.addEventListener("click", async () => {
-        const res = await ops.webMcp.setOriginApproved({
-          origin: origin.exactOrigin,
-          approved: !origin.approved,
-        });
-        ops.setStatus(
-          res.ok
-            ? `${origin.approved ? "Revoked" : "Approved"} WebMCP origin ${origin.exactOrigin}.`
-            : (res.error ?? "Failed to update origin approval."),
-        );
-        await ops.refresh();
+        toggleOriginBtn.disabled = true;
+        try {
+          const res = await ops.webMcp.setOriginApproved({
+            origin: origin.exactOrigin,
+            approved: !origin.approved,
+          });
+          ops.setStatus(
+            res.ok
+              ? `${origin.approved ? "Revoked" : "Approved"} WebMCP origin ${origin.exactOrigin}.`
+              : (res.error ?? "Failed to update origin approval."),
+          );
+          await ops.refresh();
+        } catch (err) {
+          ops.setStatus(err instanceof Error ? err.message : String(err));
+        } finally {
+          toggleOriginBtn.disabled = false;
+        }
       });
       actions.append(toggleOriginBtn);
       row.append(info, actions);
@@ -287,11 +294,21 @@ export function renderWorkbenchBrowserToolsPanel(
   addOriginBtn.type = "button";
   addOriginBtn.addEventListener("click", async () => {
     const val = originInput.value.trim();
-    if (!val) return;
-    const res = await ops.webMcp.setOriginApproved({ origin: val, approved: true });
-    ops.setStatus(res.ok ? `Approved WebMCP origin ${val}.` : (res.error ?? "Origin rejected."));
-    if (res.ok) originInput.value = "";
-    await ops.refresh();
+    if (!val) {
+      ops.setStatus("Enter a WebMCP origin URL to approve.");
+      return;
+    }
+    addOriginBtn.disabled = true;
+    try {
+      const res = await ops.webMcp.setOriginApproved({ origin: val, approved: true });
+      ops.setStatus(res.ok ? `Approved WebMCP origin ${val}.` : (res.error ?? "Origin rejected."));
+      if (res.ok) originInput.value = "";
+      await ops.refresh();
+    } catch (err) {
+      ops.setStatus(err instanceof Error ? err.message : String(err));
+    } finally {
+      addOriginBtn.disabled = false;
+    }
   });
   originForm.append(originInput, addOriginBtn);
   originsCard.append(originForm);
@@ -351,12 +368,19 @@ export function renderWorkbenchBrowserToolsPanel(
       previewBtn.type = "button";
       previewBtn.dataset["webmcpPreviewTool"] = tool.fullName;
       previewBtn.addEventListener("click", async () => {
-        const res = await ops.webMcp.previewToolAction({ fullName: tool.fullName, args: {} });
-        if (res.ok && res.actionPreview) {
-          renderInlineActionPreview(previewHost, res.actionPreview);
-          ops.setStatus(`Previewed 4-row ActionPreview for ${tool.fullName}.`);
-        } else {
-          ops.setStatus(res.error ?? "Unable to preview tool action.");
+        previewBtn.disabled = true;
+        try {
+          const res = await ops.webMcp.previewToolAction({ fullName: tool.fullName, args: {} });
+          if (res.ok && res.actionPreview) {
+            renderInlineActionPreview(previewHost, res.actionPreview);
+            ops.setStatus(`Previewed 4-row ActionPreview for ${tool.fullName}.`);
+          } else {
+            ops.setStatus(res.error ?? "Unable to preview tool action.");
+          }
+        } catch (err) {
+          ops.setStatus(err instanceof Error ? err.message : String(err));
+        } finally {
+          previewBtn.disabled = false;
         }
       });
       badges.append(previewBtn);

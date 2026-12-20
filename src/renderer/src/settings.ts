@@ -459,7 +459,9 @@ function showVocabulary(view: SettingsView): void {
             }
             vocabularyAudio?.pause();
             vocabularyAudio = new Audio(address);
-            void vocabularyAudio.play();
+            void vocabularyAudio.play().catch((error: unknown) => {
+              note.textContent = ipcErrorText(error, "She could not say it.");
+            });
           })
           .catch((error: unknown) => {
             note.textContent = ipcErrorText(error, "She could not say it.");
@@ -731,11 +733,17 @@ element<HTMLInputElement>("braveMonthlyLimit").addEventListener("change", (event
 for (const button of document.querySelectorAll<HTMLButtonElement>("button[data-open]")) {
   button.addEventListener("click", () => bridge.open(button.dataset["open"] as SettingsPage));
 }
-element<HTMLButtonElement>("forget").addEventListener("click", () => {
+element<HTMLButtonElement>("forget").addEventListener("click", (event) => {
+  const btn = event.currentTarget as HTMLButtonElement;
+  if (btn.disabled) return;
+  btn.disabled = true;
   void bridge
     .forgetConversations()
     .then(show)
-    .catch((error: unknown) => stamp(ipcErrorText(error, "Not forgotten"), true));
+    .catch((error: unknown) => {
+      btn.disabled = false;
+      stamp(ipcErrorText(error, "Not forgotten"), true);
+    });
 });
 
 onChange<HTMLInputElement>("advancedSettings", (control) => {

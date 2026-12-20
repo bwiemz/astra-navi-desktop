@@ -916,8 +916,13 @@ body[data-link="lost"] .start .away { display: inline; }
   background: var(--card);
   border-top: var(--outline);
 }
-.composer textarea { flex: 1; min-height: 48px; max-height: 9.5em; resize: none; line-height: 1.35; }
-.composer button { min-width: 68px; }
+.composer textarea { flex: 1; min-width: 0; min-height: 48px; max-height: 9.5em; resize: none; line-height: 1.35; overflow-y: hidden; }
+.composer button { min-width: 68px; flex-shrink: 0; }
+@media (max-width: 480px) {
+  .composer { gap: 6px; padding: 8px 8px calc(8px + var(--safe-bottom)); }
+  .composer textarea { font-size: 1rem; padding: 10px 10px; }
+  .composer button { min-width: 0; padding: 10px 12px; font-size: 0.9rem; }
+}
 #stop { background: var(--lemon); }
 .voice-hold {
   background: var(--sky);
