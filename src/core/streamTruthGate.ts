@@ -34,6 +34,10 @@ import {
 } from "./runtimeTruth.ts";
 import type { TracedCall } from "./trace.ts";
 import {
+  globalUnifiedActionVerificationAudit,
+  sanitizeVerifiedReceiptsFailClosed,
+} from "./unifiedActionVerification.ts";
+import {
   countSpokenProseSentences,
   hasEchoedAppMarker,
   hasSpokenInlineMarkup,
@@ -618,12 +622,15 @@ export async function verifyHeldStreamCandidate(
     }
     return guarded;
   };
+  const sanitizedReceipts = sanitizeVerifiedReceiptsFailClosed(input.turnReceipts);
+  const effectiveTurnReceipts = sanitizedReceipts.receipts;
+
   if (input.tracedCalls.length > 0) {
     const preLedger = OutcomeLedger.fromTracedCalls(input.tracedCalls);
     const outcomeGuard = enforceOutcomeSpeechHonesty(candidateText, preLedger);
     const spanCheck = input.activeOnnxVerifier
-      ? await input.preFlushVerifier.verifyAsync(fullCandidateForContext, input.turnReceipts, evidenceForVerify)
-      : input.preFlushVerifier.verifySync(fullCandidateForContext, input.turnReceipts);
+      ? await input.preFlushVerifier.verifyAsync(fullCandidateForContext, effectiveTurnReceipts, evidenceForVerify)
+      : input.preFlushVerifier.verifySync(fullCandidateForContext, effectiveTurnReceipts);
     verifierCalls += spanCheck.verifierCalls ?? 0;
 
     if (outcomeGuard.guarded) {
@@ -638,16 +645,11 @@ export async function verifyHeldStreamCandidate(
       verifiedMutated = true;
       const hasActionSpan = spanCheck.ungroundedSpans.some((u) => u.kind !== "factual_claim");
       if (hasActionSpan) unmatchedCompletionClaim = true;
-      if (!outcomeGuard.guarded || !input.preFlushVerifier.verifySync(candidateText, input.turnReceipts).verified) {
-        const hasVerifiedReceipt = input.turnReceipts.some(
-          (r) =>
-            r.postConditionStatus === "verified" &&
-            r.callOutcome === "done" &&
-            r.dryRun !== true,
-        );
+      if (!outcomeGuard.guarded || !input.preFlushVerifier.verifySync(candidateText, effectiveTurnReceipts).verified) {
+        const hasVerifiedReceipt = sanitizedReceipts.verifiedReceipts.length > 0;
         const replacementReply =
           hasActionSpan && hasVerifiedReceipt
-            ? synthesizeCompletionFromReceipts(input.turnReceipts, {
+            ? synthesizeCompletionFromReceipts(effectiveTurnReceipts, {
                 language: input.language,
                 ...(spanCheck.unmatchedClaims ? { unverifiedClaims: spanCheck.unmatchedClaims } : {}),
                 ...(spanCheck.unmatchedClaimLabels
@@ -741,6 +743,16 @@ export async function verifyHeldStreamCandidate(
     }
   }
 
+  globalUnifiedActionVerificationAudit.record({
+    surface: "chat",
+    verified: !preFlushGuarded,
+    guarded: preFlushGuarded,
+    blocked: false,
+    zeroToolFalseClaim: preFlushGuarded && sanitizedReceipts.verifiedReceipts.length === 0,
+    mismatchedReceiptClaim: preFlushGuarded && sanitizedReceipts.verifiedReceipts.length > 0,
+    tamperedReceiptsRejected: sanitizedReceipts.tamperedCount,
+  });
+
   return {
     candidateText,
     preFlushGuarded,
@@ -785,6 +797,15 @@ export async function verifyEmittedStreamTail(input: {
         priorReadReceipts: input.priorReadReceipts,
       });
   if (!zeroSpan.verified) {
+    globalUnifiedActionVerificationAudit.record({
+      surface: "chat",
+      verified: false,
+      guarded: true,
+      blocked: false,
+      zeroToolFalseClaim: true,
+      mismatchedReceiptClaim: false,
+      tamperedReceiptsRejected: 0,
+    });
     return {
       preFlushGuarded: true,
       unmatchedCompletionClaim: zeroSpan.ungroundedSpans.some((u) => u.kind !== "factual_claim"),
@@ -792,6 +813,15 @@ export async function verifyEmittedStreamTail(input: {
       verifierCalls: zeroSpan.verifierCalls ?? 0,
     };
   }
+  globalUnifiedActionVerificationAudit.record({
+    surface: "chat",
+    verified: true,
+    guarded: false,
+    blocked: false,
+    zeroToolFalseClaim: false,
+    mismatchedReceiptClaim: false,
+    tamperedReceiptsRejected: 0,
+  });
   return {
     preFlushGuarded: false,
     unmatchedCompletionClaim: false,

@@ -9,6 +9,11 @@ import {
 import type { ExclusionPolicy } from "../../core/exclusionPolicy.ts";
 import type { GameWatch } from "../../core/gameWatch.ts";
 import type { PlatformAdapter } from "../../core/platform/adapter.ts";
+import {
+  isSystemPauseReason,
+  persistPrivacyChoicesPatch,
+  readPersistedPrivacyChoices,
+} from "../../core/privacyLifecycle.ts";
 import type { Reach } from "../../core/reach.ts";
 import { withoutSecrets } from "../../core/secrets.ts";
 import { evaluateEnforcedToolCall, ShadowIfcTracker } from "../../core/shadowIfc.ts";
@@ -62,6 +67,9 @@ export interface VisionVpiController {
   getSnapshot(): VisionVpiSnapshotView;
   setWatching(enabled: boolean): Promise<VisionVpiActionResult>;
   pause(reason?: string): Promise<VisionVpiActionResult>;
+  onLockChanged(locked: boolean): Promise<void>;
+  onHandsOffChanged(off: boolean): Promise<void>;
+  hydratePrivacyChoices(): void;
   clearVisionTaint(): Promise<VisionVpiActionResult>;
   onGameModeChanged(active: boolean, gameName?: string): Promise<VisionVpiActionResult>;
   pushOsEventTrigger(trigger: DeltaVisionOsTrigger): boolean;
@@ -110,6 +118,21 @@ export function createVisionVpiHandlers(deps: VisionVpiHandlerDeps): VisionVpiCo
       ? { intervalMs: deps.visionCaptureIntervalMs }
       : {}),
   });
+
+  const hydratePrivacyChoices = (): void => {
+    const persisted = readPersistedPrivacyChoices(deps.config);
+    if (persisted.deltaVisionUserState === "owner_paused") {
+      captureLoop.stop("owner_paused");
+      engine.hydratePrivacyChoice({
+        state: "owner_paused",
+        pauseReason: persisted.deltaVisionPauseReason,
+      });
+    } else if (persisted.deltaVisionUserState === "stopped") {
+      captureLoop.stop("stopped");
+      engine.hydratePrivacyChoice({ state: "stopped", pauseReason: null });
+    }
+  };
+  hydratePrivacyChoices();
 
   const getSnapshot = (): VisionVpiSnapshotView => {
     const locked = deps.isLocked();
@@ -162,7 +185,11 @@ export function createVisionVpiHandlers(deps: VisionVpiHandlerDeps): VisionVpiCo
     let nextState;
     if (enabled) {
       nextState = engine.startWatching();
-      if (nextState === "watching") {
+      await persistPrivacyChoicesPatch(deps.config, {
+        deltaVisionUserState: "watching",
+        deltaVisionPauseReason: null,
+      }).catch(() => undefined);
+      if (nextState === "watching" && !deps.isLocked() && deps.config.value.handsOff !== true) {
         captureLoop.start();
       } else {
         captureLoop.stop("watching_gated");
@@ -170,6 +197,10 @@ export function createVisionVpiHandlers(deps: VisionVpiHandlerDeps): VisionVpiCo
     } else {
       captureLoop.stop("stop_watching");
       nextState = await engine.stopWatching();
+      await persistPrivacyChoicesPatch(deps.config, {
+        deltaVisionUserState: "stopped",
+        deltaVisionPauseReason: null,
+      }).catch(() => undefined);
     }
     return {
       ok: true,
@@ -187,12 +218,56 @@ export function createVisionVpiHandlers(deps: VisionVpiHandlerDeps): VisionVpiCo
     const safeReason = withoutSecrets(reason).trim().slice(0, 120) || "owner_paused";
     captureLoop.stop(safeReason);
     await engine.pauseWatching(safeReason);
+    if (!isSystemPauseReason(safeReason)) {
+      await persistPrivacyChoicesPatch(deps.config, {
+        deltaVisionUserState: "owner_paused",
+        deltaVisionPauseReason: safeReason,
+      }).catch(() => undefined);
+    }
     return {
       ok: true,
       code: "VISION_PAUSED",
       message: `Continuous delta-vision paused (${safeReason}).`,
       snapshot: getSnapshot(),
     };
+  };
+
+  const onLockChanged = async (locked: boolean): Promise<void> => {
+    if (locked) {
+      captureLoop.stop("vault-locked");
+      await engine.pauseWatching("vault-locked");
+    } else {
+      const nextState = engine.releaseSystemSuspension("vault_lock");
+      if (
+        nextState === "watching" &&
+        !engine.isOwnerPaused() &&
+        !deps.isLocked() &&
+        deps.config.value.handsOff !== true
+      ) {
+        captureLoop.start();
+      } else {
+        captureLoop.stop("vault_unlock_preserved_privacy");
+      }
+    }
+  };
+
+  const onHandsOffChanged = async (off: boolean): Promise<void> => {
+    if (off) {
+      captureLoop.stop("hands-off");
+      await engine.pauseWatching("hands-off");
+    } else {
+      const nextState = engine.releaseSystemSuspension("hands_off");
+      if (
+        nextState === "watching" &&
+        !engine.isOwnerPaused() &&
+        !deps.isLocked() &&
+        deps.config.value.handsOff !== true
+      ) {
+        captureLoop.start();
+      } else {
+        captureLoop.stop("hands_off_preserved_privacy");
+      }
+    }
   };
 
   const clearVisionTaint = async (): Promise<VisionVpiActionResult> => {
@@ -215,7 +290,13 @@ export function createVisionVpiHandlers(deps: VisionVpiHandlerDeps): VisionVpiCo
       captureLoop.stop("game_mode_active");
     }
     const nextState = await engine.setGameModeActive(active, gameName);
-    if (!active && nextState === "watching") {
+    if (
+      !active &&
+      nextState === "watching" &&
+      !engine.isOwnerPaused() &&
+      !deps.isLocked() &&
+      deps.config.value.handsOff !== true
+    ) {
       captureLoop.start();
     }
     return {
@@ -238,6 +319,8 @@ export function createVisionVpiHandlers(deps: VisionVpiHandlerDeps): VisionVpiCo
     try {
       // 1. Stage-0 64x36 delta trigger + Game-Mode 0-fps freeze check
       const wasWatching = engine.getSnapshot().watchingArmed;
+      const wasOwnerPaused = engine.isOwnerPaused();
+      const wasOwnerPauseReason = engine.getOwnerPauseReason();
       const wasGameMode = engine.getSnapshot().gameModeActive;
       engine.startWatching();
       await engine.setGameModeActive(true, "SelfTest-3D-Engine");
@@ -256,7 +339,10 @@ export function createVisionVpiHandlers(deps: VisionVpiHandlerDeps): VisionVpiCo
         windowTitle: "SelfTest-3D-Engine",
       });
       await engine.setGameModeActive(wasGameMode);
-      if (!wasWatching) {
+      if (wasOwnerPaused) {
+        if (!wasWatching) await engine.stopWatching();
+        await engine.pauseWatching(wasOwnerPauseReason ?? "owner_paused");
+      } else if (!wasWatching) {
         await engine.stopWatching();
       }
 
@@ -365,6 +451,9 @@ export function createVisionVpiHandlers(deps: VisionVpiHandlerDeps): VisionVpiCo
     getSnapshot,
     setWatching,
     pause,
+    onLockChanged,
+    onHandsOffChanged,
+    hydratePrivacyChoices,
     clearVisionTaint,
     onGameModeChanged,
     pushOsEventTrigger: (trigger) => engine.pushOsEventTrigger(trigger),
