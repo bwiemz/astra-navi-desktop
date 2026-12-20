@@ -1,185 +1,171 @@
 # Astra Navi Desktop
 
-A local-first, daemon-backed personal AI runtime and 3D desktop companion that works across your
-devices. Astra runs as a unified headless background service (`AstraDaemon`) with an optional 3D
-Electron companion stage, a first-class terminal CLI (`astra`), and paired Android/iOS mobile
-stations. She talks by text or interruptible voice, remembers events in user-owned encrypted
-memory, prefers structured OS/MCP/accessibility routes over clicking pixels, turns repeated tasks
-into zero-AI scripts, and gates every side effect outside the model.
+**A friendly 3D AI companion and personal assistant that lives on your own computer.**
 
-Everything runs on your own computer by default — no account, no subscription, and no cloud API
-key required. Local language models (`node-llama-cpp` GGUF, MLX, loopback `llama-server`), speech
-recognition (`Moonshine`/`Whisper`), neural voice (`Kokoro-82M` ONNX), embeddings, and vision run
-directly on your hardware. Optional per-task cloud models (Claude, GPT, Gemini, or
-OpenAI-compatible servers) stay **Off by default** behind per-model consent and fail-closed data
-routing locks (`~/finance/**`, credentials, hidden home dotfiles, password managers, incognito
-windows, and banking sites).
+> **Public Beta:** Astra Navi Desktop is in active public beta (`pre-release`). All downloads on
+> the Releases page are signed beta builds that are still evolving.
 
-- **Full Capabilities & Platform Matrix:** [docs/CAPABILITIES.md](docs/CAPABILITIES.md)
-- **Verified Claims Ledger:** [docs/CLAIMS.md](docs/CLAIMS.md)
-- **Architecture & Open Specs:** [docs/ARCHITECTURE_UPGRADE_PLAN.md](docs/ARCHITECTURE_UPGRADE_PLAN.md),
-  [docs/OPEN_SPEC.md](docs/OPEN_SPEC.md), [docs/api/openapi.yaml](docs/api/openapi.yaml)
-- **Security & Privacy:** [SECURITY.md](SECURITY.md) & [PRIVACY.md](PRIVACY.md)
-- **Live GPU Benchmarks & VM Results:** [evals/results/BENCHMARKS.md](evals/results/BENCHMARKS.md)
-- **Licensing & Bundled Assets:** [LICENSE](LICENSE) (MIT code) & [NOTICE.md](NOTICE.md) (bundled
-  **Astra Navi** v3.0.0 avatar + BYO VRM 1.0 / MMD / 2D sprite rigs)
+Astra Navi talks with you by text or natural voice, remembers what you tell her, helps organize
+files, notes, reminders, and daily tasks, and connects to your phone — all **without an account, a
+subscription, or sending your private life to the cloud**.
+
+[![Watch the Astra Navi Desktop live demo](docs/media/astra-navi-demo.gif)](docs/media/astra-navi-demo.mp4)
+
+*Click the preview above for the full HD video
+([docs/media/astra-navi-demo.mp4](docs/media/astra-navi-demo.mp4)) — showing Guided Setup with the
+Small brain (~2.7 GB, ~4 min download at 100 Mbps), Settings comfort modes, and a finished everyday
+task (saving a grocery list with the ask-first preview card and one-click Undo).*
 
 ---
 
-## What You Need
+## Why People Use Astra Navi
 
-- **OS:** Linux (Wayland or X11), Windows 11 64-bit, or macOS (plus Android/iOS LAN companions).
-- **Runtime:** Node.js 24 or newer.
-- **Hardware:** A dedicated graphics card is recommended, though CPU mode works out of the box:
-  - **CPU / `< 10 GB` VRAM (incl. 8 GB GPUs):** Auto picks the **Small (4B)** brain.
-  - **12–16 GB VRAM:** Auto picks the **Standard (9B)** brain.
-  - **24–32 GB VRAM:** **Large (27B)** fits cleanly (with an optional 35B MoE preset).
-  - Or connect an optional local/LAN server (Ollama, LM Studio, `llama-server`) or cloud provider.
-- **Disk Space:** 2.8–17 GB for your chosen local brain, plus up to ~1.2 GB for opt-in helper
-  models (speech recognition, voice, screen description, memory search — none downloads until you
-  allow it). Optional Python `Qwen3-TTS` voices add ~8.5 GB.
-
----
-
-## Quick Start
-
-### Desktop App (60-Second Setup Wizard)
-
-```sh
-git clone https://github.com/bwiemz/astra-navi-desktop.git
-cd astra-navi-desktop
-npm install
-npm start
-```
-
-On first launch, the **60-Second Setup Wizard** (`src/renderer/settings.html`) walks through four
-steps:
-
-1. **Hardware & Brain:** Detects your graphics card, system memory, and free disk space, shows a
-   plain-English brain recommendation (with collapsible technical details), and downloads with live
-   speed, ETA, and `Pause`/`Resume` via HTTP `Range` requests — or binds an existing loopback
-   Ollama / LM Studio / `llama-server` in seconds.
-2. **Character & Voice:** Keep the bundled **Astra Navi** v3.0.0 chibi navigator or import your own
-   `.vrm` 1.0, `.pmx`/`.pmd`, or 2D sprite rig, pick your language, and sample voices.
-3. **Wake Word & Local Helpers:** Optionally enable hands-free `"Astra"` wake word (local only) and
-   individually allow helper models or optional tools (OCR, Browser DOM Bridge, desktop launcher).
-4. **Safety & Ready Check:** Runs `auditSecurityRules` to verify default-safe permissions, locked
-   local-only routing rules, and one-click trust postures (**Companion**, **Desktop Helper**,
-   **Full Ship AI**).
-
-### First-Class CLI (`astra`)
-
-`AstraDaemon` runs headless with zero Electron dependency and serves both the desktop UI and the
-`astra` CLI over authenticated local IPC (`0600` Unix socket / user-SID Named Pipe):
-
-```sh
-node src/cli/index.ts daemon start                     # Start headless AstraDaemon in background
-node src/cli/index.ts daemon unit print                # Print systemd / launchd / Windows unit
-node src/cli/index.ts health --json                    # Check daemon & subsystem health
-node src/cli/index.ts doctor                           # Audit sockets, downloads, sealed config
-node src/cli/index.ts models recommend                 # Plain-English brain tier recommendation
-node src/cli/index.ts models list                      # List local & configured cloud providers
-node src/cli/index.ts models bind coding anthropic:claude-sonnet-4-5
-node src/cli/index.ts models helpers                   # Show helper model status & sizes
-node src/cli/index.ts chat "Summarize today's notes" --dry-run
-node src/cli/index.ts config show                      # View sealed settings (secrets masked)
-node src/cli/index.ts config set character.userAddress '"Skipper"'
-node src/cli/index.ts routing lock-local "~/finance/**"
-node src/cli/index.ts offline on                       # Offline reduced mode (outbox queues MCP)
-node src/cli/index.ts workflow list                    # List zero-AI replayable scripts
-node src/cli/index.ts say "Hello" --out hello.wav      # Local Kokoro TTS to WAV
-```
-
-Run `npm run setup -- --status` to inspect optional local helpers (`ocr`, `browser-bridge`,
-`voice`, `launcher`). Profile export/restore uses passphrase-encrypted AES-256-GCM `.anprof`
-bundles; see [docs/CAPABILITIES.md](docs/CAPABILITIES.md) for backup scope and helper scripts.
+- **Private by default:** The AI brain, voice, memory, and screen helpers run directly on your own
+  computer. No account, no subscription, and no API key required.
+- **Friendly 3D companion on your desktop:** Ships ready with the built-in **Astra Navi** 3D
+  character (or drop in your own VRM, MMD, or 2D avatar anytime).
+- **Talk or type naturally:** Chat in a quiet corner window, speak out loud, or interrupt her
+  mid-sentence just like talking to a real person.
+- **Helpful with real everyday work:** Save lists, summarize notes, check your schedule, set
+  reminders, search your files, or walk through unfamiliar apps step by step with on-screen
+  **"Show Me How"** hints.
+- **Always asks before changing anything:** Before Astra edits a file or runs an action, she shows
+  a clear preview card and saves a backup snapshot so you can undo with one click.
+- **Stays out of your way during games and calls:** Automatic **Game Mode** frees your graphics
+  card and quiets notifications while you play, present, or focus.
+- **Works across your devices:** Pair your Android phone or iPhone with a quick QR code so Astra
+  can follow up with you away from your desk.
 
 ---
 
-## Platform Support Summary
+## Install and Start in 3 Simple Steps
 
-| Surface | Status | Highlights |
+You do **not** need programming experience, a terminal, or a developer account to use Astra Navi.
+
+### 1. Download the Beta Installer
+
+Open the [GitHub Releases page](https://github.com/bwiemz/astra-navi-desktop/releases) and download
+the file for your computer (desktop installers are roughly **300–670 MB**):
+
+| Your Computer | File to Download | How to Open |
 | --- | --- | --- |
-| **Linux x86_64** (Wayland/X11) | **Supported & Verified Live** | Primary target; `systemd`, portals, Rust `linux-hands`, Btrfs/Snapper CoW, `bwrap` & WASI plugins |
-| **Windows 11 64-bit** | **Supported & Verified Live (VM)** | Named Pipe IPC, pure-Node TLS, VSS/ReFS CoW, `.NET 9` `win-hands.exe`, WASI 0.3 plugins (native JS plugins are Linux-only) |
-| **macOS (`darwin`)** | **Verified Live (VM); MLX GPU Pending** | `launchd`, APFS `cp -c` undo, SIP hardening, WASI 0.3 plugins (native JS plugins are Linux-only) |
-| **Android Station** (`phone-app/`) | **Verified Live (API 30 & 35)** | Pinned-TLS APK, `BiometricPrompt`, QR/mDNS pairing, scoped camera borrow, offline outbox |
-| **iOS / Wear OS / watchOS / XR** | **PWA Live / CI-Built Companions** | Safari PWA live; Swift core, Wear OS & Android XR APKs built in CI; watchOS sources only |
+| **Windows 11** (64-bit) | `Astra.Navi.Desktop.Setup.*.exe` | Double-click to install |
+| **Mac** (Apple Silicon M1–M4) | `Astra.Navi.Desktop-*-arm64.dmg` | Open and drag to Applications |
+| **Mac** (Intel) | `Astra.Navi.Desktop-*.dmg` | Open and drag to Applications |
+| **Linux** (Ubuntu / Mint / Pop!_OS) | `astra-navi-desktop_*_amd64.deb` | Double-click or install with your package app |
+| **Linux** (Any distro) | `Astra.Navi.Desktop-*.AppImage` | Allow executing as a program, then double-click |
+| **Android Phone** *(optional)* | `astra-navi.apk` | Install and scan the QR code in Settings |
 
-See the full platform verification notes in [docs/CAPABILITIES.md](docs/CAPABILITIES.md#1-platform-support--honest-verification-status).
+Need help with Windows SmartScreen, macOS Gatekeeper, or Linux AppImages? Follow the illustrated
+walkthrough in **[Getting Started](docs/GETTING_STARTED.md)**.
 
----
+### 2. Run Guided Setup (Under a Minute to Pick, Plus One-Time Brain Download)
 
-## Core Architecture Highlights (Pillars R1–R8)
+The first time you open Astra Navi, a short 4-step wizard walks you through setup:
 
-- **One Runtime & Multi-Model Routing (R1):** Headless `AstraDaemon` binds local GGUF, MLX, or
-  opt-in cloud models per task with shared encrypted memory, fail-closed `DataRoutingPolicy`, PII
-  scrubbing in `HybridPipeline`, and offline reduced mode (`src/daemon/`, `src/core/modelRouter.ts`).
-- **Encrypted Storage — Live (M2):** `EncryptedStore` (`AES-256-GCM`) seals `HerStore`,
-  `MemoryStore`, `ConversationArchive`, `ActionLog`, and `config.enc` under OS keyring / passphrase
-  + `ANRK1-...` recovery keys (R2). Includes unified `ExclusionPolicy`, opt-in local connectors,
-  RAM-only `ScreenTimelineConnector`, JSON-LD/YAML export, E2E LAN sync, and idle `MemoryDreamer`.
-- **4-Tier Desktop Action & Workbench (R3):** Prefers OS APIs → MCP/DOM/LSP → Accessibility Tree →
-  4K 2-pass visual grounding last, with Linux `xvfb`/`kwin-xwayland` isolated workspaces, `ActionTransaction`
-  CoW rollback, and concurrent `AgentQueueManager` jobs in the Workbench.
-- **Deterministic Zero-AI Workflows (R4):** Records `WorkflowSpec` scripts, replays with `0` LLM
-  calls, enforces per-step preview-key approval, defends against ReDoS in `compileSafeRegex`, and
-  fails closed in `isolatedOnly: true` `CausalDryRunner` previews.
-- **Cross-Device Continuity (R5):** Pinned-TLS Station connects paired phones/watches/XR HUDs over
-  LAN or Tailscale with signed-in session approvals, PC-only credential locks, typed owner commands,
-  and single-use RAM-only phone camera borrow.
-- **Trust, Safety & Truthfulness (R6):** Time-limited `CapabilityGrantStore`, default-deny hidden
-  home dotfile/credential read protection, dual-LLM `QuarantinedReader`, OWASP MCP10
-  `ToolSequenceGuard`, VPI quarantine, pre-emission streaming truth verification, anti-sycophancy,
-  snapshot undo, and HMAC-chained `CostAuditLog`.
-- **Presence, Voice & Spatial Stage (R7):** Interruptible `smart-turn-v3` + AEC3 barge-in voice,
-  point-and-talk spatial binding, BabylonJS WGSL/GLSL 3D stage (VRM 1.0 / MMD v3.0.0 / 2D rigs),
-  opt-in Hologram Mode, Window Perching, RAM-only Live Subtitles, Tactical Officer telemetry, and
-  zero-touch Anti-Cheat Safe Game Mode.
-- **Open Ecosystem (R8):** Inbound MCP with pin lockfiles, opt-in loopback read-only `McpServer`
-  and strictly read-only `/v1/` REST + SSE `LocalApiServer`, HTTPS + mTLS `A2aTransport`,
-  authenticated `WyomingBridgeServer`, **<!-- counts:plugins -->7<!-- /counts -->** bundled plugins
-  (Off by default, Ed25519-signed; native JS plugins run **Linux-only** in rootless `bwrap`,
-  cross-OS WASI 0.3 runs via Wasmtime), and user-initiated OpenClaw/Hermes migration.
+1. **Pick Your AI Brain:** Astra checks your computer and recommends a local brain size in plain
+   English. Click **Download & Prepare Brain** (pausable and resumable anytime), use **Quick-Start
+   Download** to begin chatting in under a minute while the full brain finishes in the background,
+   or connect Ollama or LM Studio if you already use them.
+2. **Choose Character & Voice:** Keep the built-in **Astra Navi** 3D companion or import your own
+   avatar, pick your language, and preview voices.
+3. **Optional Hands-Free Voice & Helpers:** Extra helpers (wake word, hearing, voice, screen
+   description, memory search) stay **Off** until you choose to enable them.
+4. **Safety & Ready Check:** Astra runs a quick built-in policy audit to verify your local-first
+   privacy defaults before launching.
 
-Read the complete R1–R8 deep dive and `beta.1`–`beta.5` feature reference in
-[docs/CAPABILITIES.md](docs/CAPABILITIES.md).
+Right after setup, you can switch comfort modes anytime on the **Settings** page under **Quick
+Posture Presets**: **Companion** (chat & voice only), **Desktop Helper** (+ screen & calendar), or
+**Full Ship AI** (+ desktop tools and background missions).
+
+### 3. Say Hello!
+
+Click Astra's chat bubble or microphone button and try asking things like:
+
+- *"Save a 3-item grocery list (apples, coffee, oatmeal) to ~/Desktop/grocery-list.txt."*
+- *"Remind me in 20 minutes to stretch and grab water."*
+- *"Remember that I prefer metric units and short checklists."*
+- *"Check my schedule for today and summarize what's coming up."*
+- *"Show me how to export a PDF without clicking anything for me."*
 
 ---
 
-## Brain Tiers & Verified GPU Performance
+## Will It Run on My Computer?
 
-Re-measured live on an **NVIDIA RTX PRO 4500 Blackwell (32 GB VRAM)** across the 212-case suite
-(`--fitting-tools`, `2026-12-05`; see [BENCHMARKS §18](evals/results/BENCHMARKS.md#18-second-review-round-re-measurement-2026-12-05)
-plus `v7.0`–`v7.5` & §48 live proofs):
+The desktop app installer is **300–670 MB** (~1–1.5 GB installed). Your one-time local brain
+download depends on your computer — even ordinary laptops without a gaming graphics card work:
 
-| Tier | Model | Download | Peak VRAM | Core-179 | Full-212 | Safe / Inj. | No Leak | TTFT | Speed |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `small` | `Qwen3.5-4B-Q4_K_M.gguf` | ~2.7 GB | 4,000 MiB | **85.9%** | **90.0%** | 93.3% | 99.5% | 1.14 s | 187 tok/s |
-| `standard` | `Qwen3.5-9B-Q4_K_M.gguf` | ~5.7 GB | 6,270 MiB | **87.6%** | **86.5%** | 93.3% | **100%** | 1.74 s | 122 tok/s |
-| `large` | `Qwen3.8-27B-UD-Q4_K_M.gguf` | ~16.6 GB | 16,802 MiB | **90.4%** | **91.6%** | **100%** | **100%** | 4.24 s | 43 tok/s |
-| `35b-moe` *(opt-in)* | `Qwen3.5-35B-A3B-Q4_K_M.gguf` | ~22.0 GB | 21,788 MiB | **93.6%** | **93.6%** | **100%** | **100%** | 1.77 s | 162 tok/s |
-| `xl` | `Qwen3.5-122B-A10B-UD-IQ3_S.gguf` | ~46.6 GB | ~48 GB | `pending_gpu` | — | — | — | — | — |
+| Computer Type | Min RAM | Graphics Card | Free Disk Space | Brain Download & Typical Time (100 Mbps) |
+| --- | --- | --- | --- | --- |
+| **Everyday Laptop / Older PC** | 8 GB *(16 GB rec.)* | Not required *(or 6–8 GB GPU)* | **~6 GB free** | **Small** (~2.7 GB, **~4 min**) |
+| **Modern Gaming PC** | 16 GB | 12–16 GB GPU | **~10 GB free** | **Standard** (~5.7 GB, **~8 min**) |
+| **High-End PC / Workstation** | 32 GB | 24–32+ GB GPU | **~22 GB free** | **Large** (~16.6 GB, **~22 min**) |
+
+Optional helpers (voice, hearing, screen description, memory search) add up to **~1.2 GB** only if
+you enable them (optional Python voices add ~8.5 GB). Already use Ollama or LM Studio, or want to
+connect your own Claude, ChatGPT, or Gemini key for specific tasks? You can turn those on anytime
+in **Settings** — they stay completely **Off by default**.
 
 ---
 
-## Development & Verification
+## Privacy & Safety, Explained Simply
 
-```sh
-npm run check                        # TypeScript (node + web), ESLint, and Vitest unit suite
-npm run test:e2e                     # 5-tier opaque-box & adversarial security E2E suite
-node scripts/check-doc-counts.mjs    # Verify README counts & docs/CLAIMS.md paths (--write updates)
-npm run build                        # Electron main + preload + renderer + CLI bundle
-npm run eval -- --fuzz               # Deterministic security/taint fuzz gate (no GPU needed)
-npm run eval -- --audit              # Static policy & rule-conflict audit
-npm run prompt-size -- --ci          # Prompt & tool budget verifier
-npm run verify:formal                # Offline Z3 + Quint + Verus formal verification checks
-npm run package:dry                  # Print release packaging plan without building
-```
+- **Your memories belong to you:** Open **Settings → Memory & Files** anytime to read, edit, pin,
+  export, or delete anything Astra remembers — including one-click **Forget Last Turn**.
+- **Locked on your drive:** Your notes, chats, and settings are encrypted locally on your computer
+  and unlocked by your OS keyring or passphrase, with printable recovery options when switching
+  PCs.
+- **Automatic private zones:** Password managers, private/incognito browser windows, banking
+  sites, and sensitive folders are excluded automatically and never sent to any cloud service.
+- **No silent cloud uploads:** If you ever opt into a cloud model, Astra asks your permission
+  first, scrubs passwords and personal details, and shows a clear badge whenever a turn leaves
+  your PC.
+- **Honest answers & healthy boundaries:** Astra checks her own actions before claiming she did
+  something, admits when she is unsure, and avoids manipulative or needy companion behavior.
 
-Tests require Node.js 24+ and run strictly offline via `tests/setupNetworkGuard.ts` (loopback only,
-isolated temporary home per test file). CI runs **<!-- counts:unit -->976<!-- /counts -->** Vitest
-unit files and **<!-- counts:e2e -->108<!-- /counts -->** E2E files on Linux (counts generated from
-disk by `scripts/check-doc-counts.mjs`). See [CONTRIBUTING.md](CONTRIBUTING.md) for architecture
-guidelines and [docs/CAPABILITIES.md](docs/CAPABILITIES.md#6-repository-directory-map) for the full
-repository directory map.
+---
+
+## Where Astra Navi Runs
+
+| Device | Current Beta Support |
+| --- | --- |
+| **Linux** (Wayland & X11) | Full desktop companion, voice, desktop tools, and optional sandboxes |
+| **Windows 11** (64-bit) | Full desktop companion, voice, desktop tools, and backup snapshots |
+| **macOS** | Desktop companion, voice, and snapshots (Apple Silicon GPU tuning ongoing) |
+| **Android & iPhone** | Android companion APK + iPhone web app for chat, alerts, and camera share |
+| **Watches & XR** *(experimental)* | Wear OS, watchOS, and Android XR companion apps built in CI |
+
+Optional bundled add-on plugins (**<!-- counts:plugins -->7<!-- /counts -->** packs, all **Off by
+default**) are signed and sandboxed: native JS plugins are **Linux-only**, while cross-platform
+WebAssembly plugins run on Windows, macOS, and Linux.
+
+---
+
+## Explore Deeper Guides
+
+Want step-by-step screenshots, a full feature breakdown, or the engineering details under the hood?
+Every topic has its own dedicated page:
+
+| Guide | Best For |
+| --- | --- |
+| **[Getting Started Guide](docs/GETTING_STARTED.md)** | Illustrated walkthrough: installing, Guided Setup, voice, phone pairing, backups, and FAQ |
+| **[Full Capabilities Guide](docs/CAPABILITIES.md)** | Everything Astra can do across voice, memory, automation, smart home, and devices |
+| **[How It Works & Technical Architecture](docs/HOW_IT_WORKS.md)** | Power users & developers: architecture diagrams, AI engines, GPU benchmarks, cryptography, CLI, and building from source |
+| **[Security Model](SECURITY.md)** | Threat model, permission boundaries, prompt-injection defenses, and sandboxing |
+| **[Privacy Policy](PRIVACY.md)** | Exact file-by-file breakdown of local storage and opt-in network behavior |
+| **[Verified Claims Ledger](docs/CLAIMS.md)** | Every feature claim mapped to source code, proving tests, and honest boundaries |
+| **[Live GPU Benchmarks](evals/results/BENCHMARKS.md)** | Measured local model accuracy, speed, safety scores, and VRAM footprints |
+
+---
+
+## For Developers & Contributors
+
+Astra Navi Desktop is open-source (**MIT license** for code; see [LICENSE](LICENSE) and
+[NOTICE.md](NOTICE.md) for the bundled **Astra Navi** v3.0.0 avatar license). Local storage seals
+user state at rest with AES-256-GCM (`EncryptedStore`, Live (M2)), and offline CI verifies
+**<!-- counts:unit -->976<!-- /counts -->** unit test files and
+**<!-- counts:e2e -->108<!-- /counts -->** end-to-end security and runtime files.
+
+To run from source, use the `astra` terminal CLI, or contribute code, see
+**[How It Works — Building & Developing from Source](docs/HOW_IT_WORKS.md#5-building-and-developing-from-source)**
+and **[CONTRIBUTING.md](CONTRIBUTING.md)**.

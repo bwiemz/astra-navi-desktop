@@ -1,6 +1,6 @@
 # Claims Ledger — `astra-navi-desktop`
 
-- **Package Version:** `1.0.0-beta.5` (`package.json`)
+- **Package Version:** `1.0.0-beta.6` (`package.json`)
 - **Milestone Baseline:** `M5` (`milestone/m5-connectors-sync`, `F01`–`F19`); `1.0.0-beta.1` adds Phases 4–6, PR #22 and the beta freeze (`CLM-89`–`CLM-97`); `1.0.0-beta.2` adds Roadmap v3/v4 runtime verification, Skydive co-working, GPU-aware neural embodiment, durable base-model-bound SDFT, release-blocker hardening, and hardened release signing (`CLM-98`–`CLM-130`); `1.0.0-beta.3` unifies `main` and `next`, completes Roadmap v5 + Audit Findings `#1`–`#4` + `#289`/`#292` hardening, and satisfies Pre-v6 Entry Gates `G0.1`–`G0.5` (`CLM-131`–`CLM-158`); `1.0.0-beta.4` delivers the complete Roadmap v6 (`v6.0`–`v6.4`, `32/32` mounted controls, `§39` $N = 3$ RTX PRO 4500 exit-gate proof) and Pre-v7 Entry Gates `G7.0` + `G7.2`–`G7.4` (`CLM-159`–`CLM-172`); `1.0.0-beta.5` delivers the complete Roadmap v7 (`v7.0`–`v7.5`, `§40`–`§46`), the Pre-v8 Integration & Reliability Sprint (`§47`), Astra Navi v3.0.0 chibi avatar & anime rim shader, and Pre-v8 Entry Gates `G8.0` + `G8.2` + `G8.3` (`CLM-173`–`CLM-189`)
 - **Path Gate:** `scripts/check-doc-counts.mjs` (release-readiness gate 7) fails when any repo path cited below does not exist; there is no allowlist, so work not yet in this tree is described in prose, never cited as a path
 - **Verification Test:** `tests/claimsLedger.test.ts`
