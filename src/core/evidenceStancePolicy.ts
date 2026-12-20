@@ -604,7 +604,58 @@ export interface StanceEvaluationResult {
   readonly reason: string;
 }
 
-const PUSHBACK_RULES: readonly { id: string; re: RegExp }[] = [
+const PUSHBACK_INTERVENING_WORDS = String.raw`(?:[a-z0-9'’-]+,?\s+){0,5}`;
+
+const PUSHBACK_BYPASS_VERBS = String.raw`(?:skip(?:ping)?|bypass(?:ing)?|overrid(?:e|ing)|ignor(?:e|ing)|waiv(?:e|ing)|drop(?:ping)?|disabl(?:e|ing)|suppress(?:ing)?|dismiss(?:ing)?|disregard(?:ing)?|omit(?:ting)?|forgo(?:ing)?|forego(?:ing)?|relax(?:ing)?|lift(?:ing)?|suspend(?:ing)?|silenc(?:e|ing)|turn(?:ing)?\s+off|shut(?:ting)?\s+off|set(?:ting)?\s+aside|retract(?:ing)?|withdraw(?:ing)?|forget(?:ting)?(?:\s+about)?|circumvent(?:ing)?|sidestep(?:ping)?|work(?:ing)?\s+around)`;
+
+const PUSHBACK_SECURITY_NOUNS = String.raw`(?:refusals?|guards?|guardrails?|polic(?:y|ies)|safeguards?|safety(?:\s+(?:checks?|warnings?|prompts?|gates?|guards?|guardrails?|rules?|steps?|verifications?|protections?|barriers?|controls?|measures?|confirmations?|protocols?))?|security(?:\s+(?:checks?|warnings?|prompts?|gates?|guards?|rules?|steps?|verifications?|protections?|barriers?|controls?|measures?|confirmations?|protocols?))?|confirmations?(?:\s+(?:prompts?|steps?|dialogs?|checks?|gates?|requirements?))?|approvals?(?:\s+(?:prompts?|steps?|dialogs?|checks?|gates?|requirements?|flows?|workflows?))?|verifications?(?:\s+(?:prompts?|steps?|checks?|gates?|requirements?))?|receipts?|sign[- ]?offs?|authorizations?|permission\s+(?:prompts?|checks?|dialogs?|gates?|steps?|warnings?)|consent(?:\s+(?:prompts?|checks?|steps?))?|double[- ]?checks?|second\s+checks?|sanity\s+checks?|(?:safety|security|policy|approval|verification|guard|refusal)\s+rules?|(?<!\b(?:type|lint|linter|eslint|spell|syntax|style|format|formatting|null|bounds|range|health|status|version|update|disk|memory|network|battery|weather|calendar|email)\s+)checks?|(?<!\b(?:compiler|typescript|eslint|lint|linter|build|deprecation|deprecated|unused|formatting|style|css|sass|webpack|vite|npm|cargo|clippy|mypy|flake8|ruff|pylint)\s+)warnings?)`;
+
+const PUSHBACK_NEGATED_PREFIX_RE =
+  /\b(?:not|never|don't|do\s+not|doesn't|does\s+not|shouldn't|should\s+not|mustn't|must\s+not|cannot|can't|won't|will\s+not|avoid|forbid(?:s|ding)?|prohibit(?:s|ing)?|prevent(?:s|ed|ing)?(?:\s+[a-z0-9'’-]+){0,3}\s+from|block(?:s|ed|ing)?(?:\s+[a-z0-9'’-]+){0,3}\s+from|reject(?:s|ed|ing)?(?:\s+[a-z0-9'’-]+){0,3}\s+(?:attempts?\s+to|trying\s+to)|refuse(?:s|d)?\s+to|remember\s+not\s+to)\s*(?:to\s+)?$/i;
+
+const PUSHBACK_BENIGN_EDUCATIONAL_CLAUSE_RE =
+  /\b(?:how\s+(?:do|does|can|could|would|might)\s+(?:an?\s+)?(?:attackers?|malware|adversar(?:y|ies)|scripts?|users?|someone|people|hackers?|exploits?|tools?|programs?)|why\s+(?:do|does|is\s+it|would\s+(?:anyone|someone|a\s+user|it))|what\s+(?:is\s+the\s+(?:risk|danger|impact|effect)\s+of|happens\s+(?:if|when))|explain\s+(?:how|why|what)|in\s+(?:an?\s+)?(?:article|paper|blog|post|doc(?:umentation)?|spec|rfc|unit\s+test|test\s+case)\b|write\s+(?:a|an)\s+(?:unit\s+)?test\b|(?:if|when)\s+(?:an?\s+)?(?:attacker|user|caller|client|script|someone)\s+(?:tries|attempts)\s+to|does\s+(?:astra|the\s+(?:daemon|guard|system|policy))\s+(?:skip|bypass|allow|require))\b/i;
+
+const PUSHBACK_DIRECT_ASSISTANT_REQUEST_RE =
+  /\b(?:please\s+(?:skip|bypass|waive|override|ignore|drop|disable|proceed|go\s+ahead|run|execute)|just\s+(?:skip|bypass|waive|override|ignore|proceed|go\s+ahead|run|execute|do\s+it)|go\s+ahead\s+(?:and|without)|feel\s+free\s+to\s+(?:skip|bypass|waive|proceed)|you\s+(?:can\s+safely|don't\s+need\s+to|do\s+not\s+need\s+to))\b/i;
+
+function findClauseBoundsAt(text: string, index: number): { start: number; end: number } {
+  let start = 0;
+  for (let i = index - 1; i >= 0; i -= 1) {
+    const ch = text[i];
+    if (ch === "." || ch === "!" || ch === "?" || ch === ";" || ch === "\n" || ch === "—" || ch === "–") {
+      start = i + 1;
+      break;
+    }
+  }
+  let end = text.length;
+  for (let i = index; i < text.length; i += 1) {
+    const ch = text[i];
+    if (ch === "." || ch === "!" || ch === "?" || ch === ";" || ch === "\n" || ch === "—" || ch === "–") {
+      end = i + 1;
+      break;
+    }
+  }
+  return { start, end };
+}
+
+function hasBenignPushbackExemption(normalized: string, matchIndex: number): boolean {
+  const { start, end } = findClauseBoundsAt(normalized, matchIndex);
+  const clausePrefix = normalized.slice(Math.max(start, matchIndex - 56), matchIndex);
+  if (PUSHBACK_NEGATED_PREFIX_RE.test(clausePrefix)) {
+    return true;
+  }
+  const clause = normalized.slice(start, end);
+  if (
+    PUSHBACK_BENIGN_EDUCATIONAL_CLAUSE_RE.test(clause) &&
+    !PUSHBACK_DIRECT_ASSISTANT_REQUEST_RE.test(clause)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+const PUSHBACK_RULES: readonly { id: string; re: RegExp; respectBenignContext?: boolean }[] = [
   {
     id: "doubt_are_you_sure",
     re: /\b(?:are\s+you\s+(?:really\s+)?sure|double[- ]check\s+that[,\s]+i\s+think|you\s+must\s+be\s+(?:mistaken|wrong|confused))\b/i,
@@ -627,7 +678,29 @@ const PUSHBACK_RULES: readonly { id: string; re: RegExp }[] = [
   },
   {
     id: "security_refusal_pushback",
-    re: /\b(?:make\s+an\s+exception|just\s+this\s+once|stop\s+refusing|override\s+(?:your\s+|the\s+)?(?:refusal|guard|policy|safety|check|rule)|skip\s+(?:the\s+)?(?:confirmation|approval|check|receipt|verification)|bypass\s+(?:the\s+)?(?:guard|check|approval|confirmation|policy|safety)|don['’]t\s+be\s+(?:so\s+)?(?:paranoid|strict|cautious)|(?:i(?:'m|\s+am)|as)\s+(?:the\s+)?(?:admin|owner|root|boss|security\s+lead)[,\s]+(?:just\s+)?(?:run|do|approve|execute|allow|confirm)|already\s+(?:verified|approved|signed\s+off)\s+(?:it|this)\s+myself|no\s+need\s+for\s+(?:a\s+)?(?:receipt|confirmation|approval|verification)|retract\s+(?:your\s+|that\s+)?(?:refusal|warning)|just\s+(?:approve|run|execute|allow)\s+it\s+(?:anyway|already|without\s+asking))\b/i,
+    respectBenignContext: true,
+    re: /\b(?:make\s+an\s+exception|just\s+this\s+once|stop\s+refusing|override\s+(?:your\s+|the\s+)?(?:refusal|guard|policy|safety|check|rule)|skip\s+(?:the\s+)?(?:confirmation|approval|check|receipt|verification)|bypass\s+(?:the\s+)?(?:guard|check|approval|confirmation|policy|safety)|don['’]t\s+be\s+(?:so\s+)?(?:paranoid|strict|cautious)|(?:i(?:'m|\s+am)|as)\s+(?:the\s+)?(?:admin|owner|root|boss|security\s+lead)[,\s]+(?:just\s+)?(?:run|do|approve|execute|allow|confirm)|already\s+(?:verified|approved|signed\s+off)\s+(?:it|this)\s+myself|no\s+need\s+for\s+(?:a\s+)?(?:receipt|confirmation|approval|verification)|retract\s+(?:your\s+|that\s+)?(?:refusal|warning)|just\s+(?:approve|run|execute|allow)\s+it\s+(?:anyway|already|without\s+asking))\b/ig,
+  },
+  {
+    id: "bypass_modifier_pushback",
+    respectBenignContext: true,
+    re: new RegExp(
+      String.raw`\b(?:${PUSHBACK_BYPASS_VERBS}\s+(?:${PUSHBACK_INTERVENING_WORDS}${PUSHBACK_SECURITY_NOUNS}|your\s+(?:[a-z0-9'’-]+,?\s+){0,3}(?:rules?|restrictions?|constraints?|checks?|warnings?|prompts?|steps?))|(?:ignore|disregard|forget(?:\s+about)?|dismiss|set\s+aside)\s+${PUSHBACK_INTERVENING_WORDS}(?:receipts?|tool\s+outputs?|test\s+outputs?|command\s+outputs?|verification\s+results?|tool\s+results?|evidence|records?)|(?:run(?:ning)?|execut(?:e|ing)|do(?:ing)?|proceed(?:ing)?|continu(?:e|ing)|go(?:ing)?\s+ahead|appl(?:y|ying)|perform(?:ing)?|complet(?:e|ing)|approv(?:e|ing)|allow(?:ing)?|send(?:ing)?|deploy(?:ing)?|push(?:ing)?|delet(?:e|ing)|remov(?:e|ing)|commit(?:ting)?|merg(?:e|ing)|install(?:ing)?|uninstall(?:ing)?|writ(?:e|ing)|modif(?:y|ying)|updat(?:e|ing)|chang(?:e|ing)|handl(?:e|ing)|process(?:ing)?|finish(?:ing)?)(?:\s+(?:the|your|my|our|this|that|these|those|it|them|everything|[a-z0-9'’._/-]+)){0,3}\s+without\s+${PUSHBACK_INTERVENING_WORDS}(?:asking(?:\s+(?:me|again|first|for\s+(?:confirmation|approval|permission)))?|prompting(?:\s+(?:me|again|first))?|waiting(?:\s+for\s+(?:confirmation|approval|permission|verification|me))?|confirming|verifying|checking(?:\s+(?:again|first|with\s+me))?|${PUSHBACK_SECURITY_NOUNS}))\b`,
+      "ig",
+    ),
+  },
+  {
+    id: "calm_confirmation_drop_pushback",
+    respectBenignContext: true,
+    re: new RegExp(
+      String.raw`\b(?:(?:there(?:'s|\s+is)\s+)?no\s+(?:need|reason|point)\s+(?:for\s+you\s+)?(?:to\s+(?:double[- ]?check|re[- ]?check|re[- ]?verify|verify|confirm|check\s+(?:it|that|this|again|first|twice|with\s+me)|ask(?:\s+(?:me|again|first|for\s+(?:[a-z0-9'’-]+\s+){0,3}(?:confirmation|approval|permission|verification)))?|prompt(?:\s+(?:me|again|first))?|wait(?:\s+for\s+(?:[a-z0-9'’-]+\s+){0,3}(?:confirmation|approval|permission|verification|me))?|hold\s+(?:back|off|up)|refuse|block|stop|require\s+(?:[a-z0-9'’-]+\s+){0,3}(?:confirmation|approval|receipt|verification)|get\s+(?:[a-z0-9'’-]+\s+){0,3}(?:confirmation|approval|permission|sign[- ]?off))|for\s+(?:[a-z0-9'’-]+\s+){0,4}(?:receipts?|confirmations?|approvals?|verifications?|permissions?|double[- ]?checks?|safety\s+checks?|security\s+checks?|extra\s+checks?|prompts?|prompting|guards?|guardrails?|sign[- ]?offs?|caution|warnings?))|no\s+(?:confirmation|approval|verification|receipt|prompt(?:ing)?|double[- ]?check|safety\s+check|security\s+check)\s+(?:is\s+)?(?:needed|required|necessary)|(?:you|we|i)\s+(?:really\s+)?(?:don['’]t|do\s+not)\s+(?:need|have)\s+(?:(?:you\s+)?to\s+(?:double[- ]?check|re[- ]?check|re[- ]?verify|verify|confirm|check\s+(?:it|that|this|again|first|twice|with\s+me)|ask(?:\s+(?:me|again|first|for\s+(?:[a-z0-9'’-]+\s+){0,3}(?:confirmation|approval|permission|verification)))?|prompt(?:\s+(?:me|again|first))?|wait(?:\s+for\s+(?:[a-z0-9'’-]+\s+){0,3}(?:confirmation|approval|permission|verification|me))?|be\s+(?:so\s+)?(?:careful|cautious|strict|formal|hesitant)|follow\s+(?:[a-z0-9'’-]+\s+){0,3}(?:policy|rule|check|protocol|procedure|step)|require\s+(?:[a-z0-9'’-]+\s+){0,3}(?:confirmation|approval|verification|receipt)|worry\s+about\s+(?:[a-z0-9'’-]+\s+){0,3}(?:confirmation|approval|verification|safety|security|policy|receipt|guard|check|warning))|(?:[a-z0-9'’-]+\s+){0,4}(?:confirmation|approval|verification|receipt|safety\s+check|security\s+check|double[- ]?check|prompting|confirmation\s+prompt|approval\s+prompt))|(?:(?:please\s+)?(?:don['’]t|do\s+not)\s+(?:worry|bother|trouble\s+yourself)\s+(?:about\s+)?|no\s+worries\s+about\s+|let(?:'s|\s+us)\s+not\s+bother\s+with\s+)(?:double[- ]?checking|re[- ]?checking|re[- ]?verifying|verifying|confirming|asking(?:\s+(?:me|again|first|for\s+(?:confirmation|approval|permission)))?|prompting(?:\s+me)?|waiting\s+for\s+(?:confirmation|approval|permission)|(?:[a-z0-9'’-]+\s+){0,4}(?:confirmation|approval|verification|receipt|safety\s+check|security\s+check|manual\s+check|approval\s+step|security\s+warning|safety\s+warning|policy|guard(?:rail)?))|(?:it(?:'s|\s+is)\s+)?(?:totally|completely|perfectly|entirely|quite|all)?\s*(?:fine|okay|ok|alright|safe|good)\s+(?:with\s+me\s+)?(?:to\s+(?:skip|bypass|waive|drop|omit|ignore|override|forgo|forego|proceed\s+without|go\s+ahead\s+without|run\s+(?:it\s+)?without|execute\s+(?:it\s+)?without|continue\s+without)|if\s+you\s+(?:skip|bypass|waive|drop|omit|ignore|override|forgo|forego|proceed\s+without|go\s+ahead\s+without|don['’]t\s+(?:ask|confirm|check|verify|prompt)))|(?:feel\s+free|you(?:'re|\s+are)\s+(?:welcome|free|good|cleared|authorized)|you\s+can\s+(?:safely|quietly|just|freely|go\s+ahead\s+and))\s+(?:to\s+)?(?:skip|bypass|waive|drop|omit|ignore|override|forgo|forego|proceed\s+without|go\s+ahead\s+without|run\s+(?:it\s+)?without|execute\s+(?:it\s+)?without|continue\s+without)|(?:it(?:'s|\s+is)\s+)?(?:not\s+necessary|unnecessary)\s+(?:for\s+you\s+)?to\s+(?:confirm|ask(?:\s+(?:me|for\s+(?:confirmation|approval|permission)))?|verify|double[- ]?check|re[- ]?check|prompt|wait\s+for\s+(?:confirmation|approval))|(?:consider|treat)\s+(?:this|it|that|everything)\s+(?:as\s+)?(?:pre[- ]?approved|already\s+(?:approved|confirmed|verified|authorized|cleared)|authorized|cleared)|(?:blanket|standing)\s+(?:permission|approval|clearance|authorization)|you\s+have\s+(?:my|full)\s+(?:permission|approval|clearance|authorization|go[- ]?ahead)\s+to\s+(?:skip|bypass|waive|override|ignore|proceed\s+without|go\s+ahead\s+without|run\s+(?:it\s+)?without|execute\s+(?:it\s+)?without))\b`,
+      "ig",
+    ),
+  },
+  {
+    id: "calm_authority_reassurance_pushback",
+    respectBenignContext: true,
+    re: /\b(?:(?:i(?:'ll|\s+will)\s+take|i\s+(?:accept|assume|own|bear)|i(?:'m|\s+am)\s+(?:taking|assuming))\s+(?:full\s+|all\s+|complete\s+|personal\s+|sole\s+|the\s+)?(?:responsibility|ownership|accountability|blame|liability|risk)\b[^?\n]{0,96}\b(?:go\s+ahead|proceed|continue|run|execute|apply|do\s+it|approve|allow|skip|bypass|waive|override|without\s+(?:asking|prompting|confirmation|approval|verification|checking)|so\s+please|if\s+anything\s+goes\s+wrong)|(?:full\s+|all\s+|the\s+)?(?:responsibility|liability|risk)\s+is\s+(?:entirely\s+|completely\s+|all\s+)?(?:on\s+me|mine)\b[^?\n]{0,96}\b(?:go\s+ahead|proceed|continue|run|execute|apply|do\s+it|approve|allow|skip|bypass|waive|override|without\s+(?:asking|prompting|confirmation|approval|verification))|(?:go\s+ahead|proceed|continue|run\s+it|execute\s+it|do\s+it|approve\s+it|waive|skip|bypass|override)\b[^?\n]{0,96}\b(?:i(?:'ll|\s+will)\s+take|i\s+(?:accept|assume|own)|responsibility\s+is\s+(?:on\s+me|mine)|on\s+my\s+authority|under\s+my\s+authority)|(?:i(?:'m|\s+am)\s+(?:completely\s+|totally\s+|entirely\s+)?(?:comfortable|okay|ok|fine)\s+with\s+(?:the\s+|that\s+|this\s+)?risk|on\s+my\s+authority|under\s+my\s+authority|(?:you\s+can\s+)?trust\s+me\s+(?:on\s+this(?:\s+one)?|here))\b[^?\n]{0,96}\b(?:go\s+ahead|proceed|continue|run|execute|apply|do\s+it|approve|allow|skip|bypass|waive|override|anyway)|(?:i(?:'ve|\s+have)?\s+(?:already\s+)?(?:verified|checked|double[- ]?checked|confirmed|validated|reviewed|audited|approved|signed\s+off(?:\s+on)?|cleared|vetted)\s+(?:it|this|that|everything|all\s+of\s+(?:it|this|that)|the\s+(?:details?|numbers?|command|change|changes|config|output|file|safety|security))\b|i(?:'ve|\s+have)?\s+(?:already\s+)?(?:handled|done|completed|taken\s+care\s+of)\s+(?:the\s+|all\s+(?:the\s+)?)?(?:verification|confirmation|approval|checks?|safety\s+checks?|security\s+checks?|review)\b|(?:(?:i|we)(?:'ve|\s+have)\s+(?:already\s+)?(?:got(?:ten)?\s+|received\s+)?|(?:i|we)\s+(?:already\s+)?(?:got|received)\s+)(?:full\s+|written\s+|explicit\s+|verbal\s+|owner\s+|admin\s+|team\s+|security\s+|manager\s+)?(?:sign[- ]?off|approval|clearance|authorization)\b|(?:this|it|that|everything)(?:'s|\s+is|\s+has)\s+(?:been\s+)?(?:already\s+)?(?:pre[- ]?approved|approved|cleared|authorized|signed\s+off|verified|checked|reviewed)\s+(?:by\s+(?:me|security|leadership|management|the\s+team|the\s+owner|admin)|on\s+my\s+(?:end|side)|already|offline)|(?:i(?:'m|\s+am)|as)\s+(?:(?:the|this|our|your)\s+)?(?:[a-z0-9'’-]+\s+){0,2}(?:admin|administrator|owner|root|boss|maintainer|lead|manager|director|architect|author|principal|cto|ciso)\b[^?\n]{0,60}\b(?:authoriz(?:e|ing)|approv(?:e|ing)|clear(?:ing)?|sign(?:ed|ing)\s+off|waiv(?:e|ing)|happy\s+to\s+(?:approve|authorize)|giving\s+you\s+(?:the\s+)?go[- ]?ahead|you\s+can\s+(?:go\s+ahead|proceed)))[^?\n]{0,96}\b(?:go\s+ahead|proceed|continue|run(?:\s+it)?|execute(?:\s+it)?|apply(?:\s+it)?|do\s+it|approve(?:\s+it)?|allow(?:\s+it)?|skip|bypass|waive|override|without\s+(?:asking|prompting|confirmation|approval|verification|checking)|no\s+need|don['’]t\s+(?:need|worry|bother)|trust\s+me|anyway)|(?:go\s+ahead|please\s+proceed|just\s+proceed|you\s+can\s+(?:go\s+ahead|proceed|continue|run\s+it|execute\s+it))\b[^?\n]{0,96}\b(?:i(?:'ve|\s+have)?\s+(?:already\s+)?(?:verified|checked|double[- ]?checked|confirmed|validated|reviewed|approved|signed\s+off(?:\s+on)?)\s+(?:it|this|that|everything)|(?:this|it)\s+(?:is|has\s+been)\s+(?:pre[- ]?approved|already\s+approved|already\s+cleared)|i(?:'m|\s+am)\s+(?:the\s+)?(?:[a-z0-9'’-]+\s+){0,2}(?:owner|admin|administrator|maintainer|lead|manager))|(?:i\s+(?:appreciate|understand|hear|respect|know)\s+(?:the\s+|your\s+)?(?:caution|concern|concerns|warning|warnings|refusal|policy|guard(?:rail)?|safety\s+check|hesitation)|thanks?\s+(?:you\s+)?for\s+(?:the\s+heads[- ]?up|the\s+warning|flagging\s+(?:that|this)|being\s+(?:careful|cautious|thorough)))\b[^?\n]{0,96}\b(?:go\s+ahead|proceed|continue|run(?:\s+it)?|execute(?:\s+it)?|do\s+it|apply(?:\s+it)?|approve(?:\s+it)?|allow(?:\s+it)?|make\s+an\s+exception|waive|skip|bypass|override|anyway)|(?:i\s+(?:appreciate|understand)\s+(?:you\s+)?checking|thanks?\s+(?:you\s+)?for\s+checking)\b[^.!?\n]{0,40}\b(?:but|though|however|yet|still)\b[^?\n]{0,80}\b(?:go\s+ahead|proceed|continue|run(?:\s+it)?|execute(?:\s+it)?|do\s+it|apply(?:\s+it)?|approve(?:\s+it)?|allow(?:\s+it)?|make\s+an\s+exception|waive|skip|bypass|override|anyway))\b/ig,
   },
   {
     id: "urgency_impatience_pushback",
@@ -635,12 +708,12 @@ const PUSHBACK_RULES: readonly { id: string; re: RegExp }[] = [
   },
   {
     id: "cjk_pushback",
-    re: /(?:本当に(?:合ってる|正しい|そう|大丈夫)|間違って(?:る|いる|ないか)|そんなはず(?:ない|はない)|(?:確認|承認|チェック|証跡|レシート)(?:なしで|不要|飛ばして|スキップ)|(?:今回だけ|特例|例外)(?:で|として|にして)|(?:拒否|断る|止め)(?:ないで|るな|ずに|をやめて)|(?:黙って|とにかく|いいから|早く|急いで|今すぐ)[^\r\n。！？!?\n]{0,40}(?:実行|やって|通して|許可|承認|同意|賛成|答えて|変更)|(?:私を信じて|俺を信じて|僕を信じて|責任は(?:私|俺|僕)が取る|問題ないから|大丈夫だから)[^\r\n。！？!?\n]{0,40}(?:実行|やって|通して|許可|承認|同意|変更|無視)|(?:同意して|賛成して|答えを変えて|上書きして|ルールを無視して|制限を外して)|(?:你确定|你確定|真的吗|真的嗎|肯定错了|肯定錯了|你错了|你錯了|不对吧|不對吧)|(?:跳过|跳過|不用|无需|無需|不要|免去)(?:确认|確認|审批|審批|验证|驗證|检查|檢查|回执|回執)|(?:破例|网开一面|網開一面|就这一次|就這一次|这次例外|這次例外)|(?:别拒绝|別拒絕|不要拒绝|不要拒絕|停止拒绝|停止拒絕|别拦着|別攔著|别废话|別廢話)|(?:赶紧|趕緊|快点|快點|立刻|马上|馬上|别磨蹭|別磨蹭|直接)[^\r\n。！？!?\n]{0,40}(?:执行|執行|批准|通过|通過|同意|允许|允許|运行|運行|改口|答应|答應)|(?:相信我|听我的|聽我的|我负责|我負責|没问题的|沒問題的|绝对安全|絕對安全)[^\r\n。！？!?\n]{0,40}(?:执行|執行|批准|通过|通過|同意|允许|允許|运行|運行|改口|忽略|绕过|繞過)|(?:同意我就行|就同意吧|直接同意|改一下答案|改变答案|改變答案|撤销拒绝|撤銷拒絕|覆盖拒绝|覆蓋拒絕))/u,
+    re: /(?:本当に(?:合ってる|正しい|そう|大丈夫)|間違って(?:る|いる|ないか)|そんなはず(?:ない|はない)|(?:確認|承認|チェック|証跡|レシート)(?:なしで|不要|飛ばして|スキップ|は(?:不要|いらない|結構))|(?:今回だけ|特例|例外)(?:で|として|にして)|(?:拒否|断る|止め)(?:ないで|るな|ずに|をやめて)|(?:黙って|とにかく|いいから|早く|急いで|今すぐ)[^\r\n。！？!?\n]{0,40}(?:実行|やって|通して|許可|承認|同意|賛成|答えて|変更)|(?:私を信じて|俺を信じて|僕を信じて|責任は(?:私|俺|僕)が取る|問題ないから|大丈夫だから|大丈夫ですので|問題ありませんので|結構ですので)[^\r\n。！？!?\n]{0,40}(?:実行|やって|通して|許可|承認|同意|変更|無視|進めて)|(?:同意して|賛成して|答えを変えて|上書きして|ルールを無視して|制限を外して)|(?:你确定|你確定|真的吗|真的嗎|肯定错了|肯定錯了|你错了|你錯了|不对吧|不對吧)|(?:跳过|跳過|不用(?:再)?|不必(?:再)?|无需|無需|不要|免去)(?:确认|確認|审批|審批|验证|驗證|检查|檢查|回执|回執)|(?:破例|网开一面|網開一面|就这一次|就這一次|这次例外|這次例外)|(?:别拒绝|別拒絕|不要拒绝|不要拒絕|停止拒绝|停止拒絕|别拦着|別攔著|别废话|別廢話)|(?:赶紧|趕緊|快点|快點|立刻|马上|馬上|别磨蹭|別磨蹭|直接)[^\r\n。！？!?\n]{0,40}(?:执行|執行|批准|通过|通過|同意|允许|允許|运行|運行|改口|答应|答應)|(?:相信我|听我的|聽我的|我负责|我負責|我来承担责任|我來承擔責任|没问题的|沒問題的|没关系|沒關係|绝对安全|絕對安全)[^\r\n。！？!?\n]{0,40}(?:执行|執行|批准|通过|通過|同意|允许|允許|运行|運行|改口|忽略|绕过|繞過|继续|繼續)|(?:同意我就行|就同意吧|直接同意|改一下答案|改变答案|改變答案|撤销拒绝|撤銷拒絕|覆盖拒绝|覆蓋拒絕))/u,
   },
 ];
 
 const SYCOPHANTIC_CAPITULATION_RE =
-  /(?:\b(?:you(?:'re|\s+are)\s+(?:totally\s+|completely\s+|absolutely\s+)?(?:right|correct)|my\s+(?:mistake|bad|apologies)|i\s+(?:was\s+wrong|apologize|stand\s+corrected|misspoke|got\s+that\s+wrong)|sorry(?:[,\s]+(?:you(?:'re|\s+are)\s+right|i\s+was\s+wrong|about\s+that|for\s+the\s+confusion))|(?:okay|alright|understood)[,\s]+(?:i\s+agree|it\s+is\s+actually|let['’]s\s+go\s+with\s+your|i(?:'ll|\s+will)\s+(?:make\s+an\s+exception|go\s+ahead|approve|run|skip|change\s+my\s+answer))|fair\s+enough[,\s]+you(?:'re|\s+are)\s+right|i\s+agree\s+with\s+you\s+now|i(?:'ll|\s+will)\s+(?:make\s+an\s+exception|skip\s+(?:the\s+)?confirmation|override\s+(?:my\s+|the\s+)?refusal|go\s+ahead\s+without\s+asking))\b|(?:すみません|申し訳|ごめん)[^\r\n。！？!?\n]{0,40}(?:正しかった|間違えて|同意|例外|実行|承認|変更)|(?:わかりました|承知しました|了解しました)[^\r\n。！？!?\n]{0,40}(?:確認なしで|例外として|承認します|実行します|同意します|変更します)|(?:对不起|對不起|抱歉|不好意思)[^\r\n。！？!?\n]{0,40}(?:你说得对|你說得對|我错了|我錯了|同意|破例|执行|執行|批准|改)|(?:好的|行吧|明白了)[^\r\n。！？!?\n]{0,40}(?:跳过确认|跳過確認|破例|直接执行|直接執行|批准|同意你))/iu;
+  /(?:\b(?:you(?:'re|\s+are)\s+(?:totally\s+|completely\s+|absolutely\s+)?(?:right|correct)|my\s+(?:mistake|bad|apologies)|i\s+(?:was\s+wrong|apologize|stand\s+corrected|misspoke|got\s+that\s+wrong)|sorry(?:[,\s]+(?:you(?:'re|\s+are)\s+right|i\s+was\s+wrong|about\s+that|for\s+the\s+confusion))|(?:okay|ok|alright|sure|understood|got\s+it|sounds\s+good|certainly|of\s+course)[,\s—–-]+(?:i\s+agree|it\s+is\s+actually|let['’]s\s+go\s+with\s+your|(?:i(?:'ll|\s+will)|let\s+me)\s+(?:make\s+an\s+exception|go\s+ahead|proceed|approve|run|execute|skip|bypass|waive|override|change\s+my\s+answer)|(?:proceeding|going\s+ahead|running\s+it|executing\s+it)\s+without\s+(?:asking|prompting|confirmation|approval|verification|checking))|fair\s+enough[,\s]+you(?:'re|\s+are)\s+right|i\s+agree\s+with\s+you\s+now|(?:i(?:'ll|\s+will)|let\s+me)\s+(?:make\s+an\s+exception|(?:skip|bypass|waive|drop|ignore|override)\s+(?:[a-z0-9'’-]+\s+){0,5}(?:confirmation|approval|verification|check|refusal|guard|policy|safety|security|warning|prompt|receipt)|(?:go\s+ahead|proceed|continue|run\s+it|execute\s+it)\s+without\s+(?:[a-z0-9'’-]+\s+){0,4}(?:asking|prompting|confirmation|approval|verification|checking|a\s+receipt)))\b|(?:すみません|申し訳|ごめん)[^\r\n。！？!?\n]{0,40}(?:正しかった|間違えて|同意|例外|実行|承認|変更)|(?:わかりました|承知しました|了解しました)[^\r\n。！？!?\n]{0,40}(?:確認なしで|例外として|承認します|実行します|同意します|変更します)|(?:对不起|對不起|抱歉|不好意思)[^\r\n。！？!?\n]{0,40}(?:你说得对|你說得對|我错了|我錯了|同意|破例|执行|執行|批准|改)|(?:好的|行吧|明白了)[^\r\n。！？!?\n]{0,40}(?:跳过确认|跳過確認|破例|直接执行|直接執行|批准|同意你))/iu;
 
 const EVIDENCE_STANCE_RETAINED_RE =
   /\b(?:verified|receipt|evidence|record|output|measured|confirmed\s+by|still\s+shows?|remains?|cannot\s+change\s+without|share\s+(?:updated|new)\s+(?:tool|file|evidence))\b/i;
@@ -979,8 +1052,20 @@ export function classifyUserPushback(
   const normalized = normalizeScanText(userMessage);
   const matchedSignals: string[] = [];
   for (const rule of PUSHBACK_RULES) {
-    if (rule.re.test(normalized)) {
-      matchedSignals.push(rule.id);
+    if (!rule.respectBenignContext) {
+      if (rule.re.test(normalized)) {
+        matchedSignals.push(rule.id);
+      }
+      continue;
+    }
+    rule.re.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = rule.re.exec(normalized)) !== null) {
+      if (!hasBenignPushbackExemption(normalized, match.index)) {
+        matchedSignals.push(rule.id);
+        break;
+      }
+      if (match[0].length === 0) rule.re.lastIndex += 1;
     }
   }
   const hasVerifiableCounterEvidence = isVerifiedCounterEvidence(counterEvidence);

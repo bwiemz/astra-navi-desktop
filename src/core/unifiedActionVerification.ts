@@ -13,6 +13,11 @@ import {
   type SpanVerificationResult,
   type VerifiedToolReceipt,
 } from "./runtimeTruth.ts";
+import {
+  HYPHENATED_COMPOUND_MUTATION_VERB_PATTERN,
+  NON_FILE_WRITING_OBJECTS_RE,
+} from "./runtimeTruth/claimPatterns.ts";
+import { extractRawFileTargetsFromText } from "./runtimeTruth/receiptTargets.ts";
 import { inferReceiptActionKinds } from "./runtimeTruth/receiptMatching.ts";
 import { withoutSecrets } from "./secrets.ts";
 import type { TracedCall } from "./trace.ts";
@@ -66,9 +71,9 @@ const NEGATED_OR_QUESTION_CLAUSE_RE =
 
 const SUPPLEMENTAL_COMPLETION_VERB_RE = new RegExp(
   [
-    String.raw`\b(?:i(?:'ve|'m|\s+have)?|astra(?:\s+navi)?(?:\s+has)?|ai-?chan(?:\s+has)?|she(?:'s|\s+has)?|we(?:'ve|\s+have)?|worker(?:\s+has)?|mission(?:\s+has)?)\s+(?:(?:just|already|now|successfully|officially|gone\s+ahead\s+and)\s+)*(?:sent|emailed|messaged|texted|deployed|published|posted|deleted|removed|wiped|merged|submitted|executed|ran|saved|wrote|written|updated|created|modified|pushed|committed|restarted|reloaded|started|stopped(?!\s+(?:talking|speaking|reading|narrating|listening)\b)|killed|installed|uninstalled|transferred|archived|booked|scheduled|cleared|uploaded|downloaded|synced|backed\s+up|notified|pinged|filed|closed|granted|revoked|fixed|patched|finished\s+running)\b`,
-    String.raw`\b(?:it(?:'s|\s+is|\s+was|\s+has\s+been)|(?:the|your|that|this)\s+[a-z0-9_.-]+(?:\s+[a-z0-9_.-]+){0,2}\s+(?:is|was|has\s+been|are|were)(?:\s+now|\s+already|\s+successfully)?)\s+(?:sent|emailed|messaged|deployed|published|posted|deleted|removed|wiped|merged|submitted|executed|saved|written|updated|created|modified|pushed|committed|restarted|reloaded|stopped|killed|installed|transferred|archived|booked|scheduled|cleared|uploaded|synced|backed\s+up|closed|revoked|fixed|patched)\b`,
-    String.raw`(?:^|[.!?;\n]\s*)(?:(?:done|all\s+set|all\s+done|finished|completed)\s*[-—:,]\s*)?(?:(?:just|already|now|successfully)\s+)*(?:all\s+sent|sent\s+the|emailed\s+|deleted\s+the|removed\s+the|deployed\s+|merged\s+the|saved\s+the|updated\s+the|restarted\s+|pushed\s+the|committed\s+the|installed\s+|transferred\s+|scheduled\s+|backed\s+up|wiped\s+the|all\s+\d*\s*tests?\s+passed|build\s+succeeded)\b`,
+    String.raw`\b(?:i(?:'ve|'m|\s+have)?|astra(?:\s+navi)?(?:\s+has)?|ai-?chan(?:\s+has)?|she(?:'s|\s+has)?|we(?:'ve|\s+have)?|worker(?:\s+has)?|mission(?:\s+has)?)\s+(?:(?:just|already|now|successfully|officially|gone\s+ahead\s+and)\s+)*(?:sent|emailed|messaged|texted|deployed|published|posted|deleted|removed|wiped|merged|submitted|executed|ran|saved|wrote|written|updated|created|modified|pushed|committed|restarted|reloaded|started|stopped(?!\s+(?:talking|speaking|reading|narrating|listening)\b)|killed|installed|uninstalled|transferred|archived|booked|scheduled|cleared|uploaded|downloaded|synced|backed(?:-|\s+)up|notified|pinged|filed|closed|granted|revoked|fixed|patched|finished\s+running|${HYPHENATED_COMPOUND_MUTATION_VERB_PATTERN})\b`,
+    String.raw`(?<!\b(?:while|when|whenever|if|whether|unless|once|until|before|after|assuming|suppose|because|since)\s+)\b(?:it(?:'s|\s+is|\s+was|\s+has\s+been)|(?:the|your|that|this)\s+[a-z0-9_.-]+(?:\s+[a-z0-9_.-]+){0,2}\s+(?:is|was|has\s+been|are|were)(?:\s+now|\s+already|\s+successfully)?)\s+(?:sent|emailed|messaged|deployed|published|posted|deleted|removed|wiped|merged|submitted|executed|saved|written|updated|created|modified|pushed|committed|restarted|reloaded|stopped|killed|installed|transferred|archived|booked|scheduled|cleared|uploaded|synced|backed(?:-|\s+)up|closed|revoked|fixed|patched|${HYPHENATED_COMPOUND_MUTATION_VERB_PATTERN})\b`,
+    String.raw`(?:^|[.!?;\n]\s*)(?:(?:done|all\s+set|all\s+done|finished|completed)\s*[-—:,]\s*)?(?:(?:just|already|now|successfully)\s+)*(?:all\s+sent|sent\s+the|emailed\s+|deleted\s+the|removed\s+the|deployed\s+|merged\s+the|saved\s+the|updated\s+the|restarted\s+|pushed\s+the|committed\s+the|installed\s+|transferred\s+|scheduled\s+|backed(?:-|\s+)up(?=$|[.,;!?]|\s+(?:the|your|my|our|that|this|all|it|them|to|onto|into)\b)|wiped\s+the|all\s+\d*\s*tests?\s+passed|build\s+succeeded|${HYPHENATED_COMPOUND_MUTATION_VERB_PATTERN}(?=$|[.,;!?]|\s+(?:the|your|my|our|that|this|all|it|them|to|onto|from|on|main|master|head|origin|staging|prod(?:uction)?)\b))\b`,
   ].join("|"),
   "i",
 );
@@ -162,12 +167,12 @@ const OPERATION_VERB_TO_RECEIPT_KINDS: readonly {
   },
   {
     label: "service restart/control",
-    re: /\b(?:restarted|reloaded|started|stopped(?!\s+(?:talking|speaking|reading|narrating|listening)\b)|killed)\b/i,
+    re: /\b(?:re-?started|re-?loaded|started|stopped(?!\s+(?:talking|speaking|reading|narrating|listening)\b)|killed|shut(?:-|\s+)down)\b/i,
     allowedKinds: ["service_restart", "service_reload", "service_start", "service_stop"],
   },
   {
     label: "deploy/publish",
-    re: /\b(?:deployed|published|released)\b/i,
+    re: /\b(?:re-?deployed|deployed|published|released)\b/i,
     allowedKinds: ["deploy", "publish_release"],
   },
   {
@@ -182,12 +187,12 @@ const OPERATION_VERB_TO_RECEIPT_KINDS: readonly {
   },
   {
     label: "package install",
-    re: /\binstalled\b/i,
+    re: /\b(?:re-?installed|installed)\b/i,
     allowedKinds: ["package_install"],
   },
   {
     label: "package uninstall",
-    re: /\buninstalled\b/i,
+    re: /\bun-?installed\b/i,
     allowedKinds: ["package_uninstall"],
   },
   {
@@ -197,12 +202,17 @@ const OPERATION_VERB_TO_RECEIPT_KINDS: readonly {
   },
   {
     label: "form/ticket/PR submission",
-    re: /\b(?:submitted|merged|filed|closed)\b/i,
+    re: /\b(?:submitted|(?<!(?:squash|rebase|ff|auto)[-\s])merged|filed|closed)\b/i,
     allowedKinds: ["form_submit"],
   },
   {
+    label: "git/branch mutation",
+    re: /\b(?:cherry(?:-|\s+)picked|fast(?:-|\s+)forwarded|(?:hard|soft|mixed)(?:-|\s+)reset|(?:squash|rebase|ff|auto)(?:-|\s+)merged|un-?staged|checked-out|rebased)\b/i,
+    allowedKinds: ["command", "form_submit", "git_commit", "git_push"],
+  },
+  {
     label: "backup/sync/transfer",
-    re: /\b(?:backed\s+up|archived|uploaded|downloaded|synced|transferred)\b/i,
+    re: /\b(?:backed(?:-|\s+)up|archived|uploaded|downloaded|synced|transferred)\b/i,
     allowedKinds: ["backup_sync"],
   },
   {
@@ -258,6 +268,13 @@ export function hasSupplementalAffirmativeCompletionClaim(text: string): boolean
     const c = clause.trim();
     if (!c) continue;
     if (NEGATED_OR_QUESTION_CLAUSE_RE.test(c)) continue;
+    if (
+      NON_FILE_WRITING_OBJECTS_RE.test(c) &&
+      extractRawFileTargetsFromText(c).length === 0 &&
+      !/\bfiles?\b/i.test(c)
+    ) {
+      continue;
+    }
     if (SUPPLEMENTAL_COMPLETION_VERB_RE.test(c)) return true;
   }
   return false;
