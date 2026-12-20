@@ -1,3 +1,5 @@
+import { existsSync } from "node:fs";
+import { join } from "node:path";
 import type { ConfigStore } from "../../core/config.ts";
 import {
   DURABLE_HTN_SEALED_FILE,
@@ -147,6 +149,13 @@ export function createDurableHtnHandlers(deps: DurableHtnHandlerDeps): DurableHt
     }
 
     let missions: DurableHtnSnapshotView["missions"] = [];
+    if (!engine && deps.getEncryptedStore() && existsSync(join(deps.dataPath, DURABLE_HTN_SEALED_FILE))) {
+      try {
+        getEngine();
+      } catch {
+        // Leave engine null if sealed store cannot be opened yet.
+      }
+    }
     if (engine && deps.getEncryptedStore()) {
       try {
         missions = await engine.listMissions();

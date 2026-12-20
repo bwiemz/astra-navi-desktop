@@ -144,6 +144,29 @@ export interface ResourceGovernorProfileRecommendationView {
   warnings: string[];
 }
 
+/** 1:1 with `ResourceGovernorTelemetryTruth` in `src/core/resourceGovernor.ts`. */
+export interface ResourceGovernorTelemetryTruthView {
+  readonly configuredTargets: {
+    readonly vramTier: VramBudgetTierIdView;
+    readonly nominalVramBytes: number;
+    readonly estimatedPeakVramBytes: number;
+    readonly cpuRamCapBytes: number;
+    readonly onnxPoolMaxRamBytes: number;
+    readonly reflexMaxExtraVramBytes: number;
+  };
+  readonly measuredPerformance: {
+    readonly totalVramBytes: number | null;
+    readonly vramMeasuredFromGpu: boolean;
+    readonly processRssBytes: number;
+    readonly liveGpuTempC: number | null;
+    readonly liveGpuVramUsedBytes: number | null;
+    readonly liveThermalSampledAtMs: number | null;
+    readonly trackedSlotVramEstimateBytes: number;
+    readonly trackedSlotRamEstimateBytes: number;
+    readonly trackedSlotBytesAreEstimates: true;
+  };
+}
+
 /** 1:1 with `ResourceGovernorSnapshot` in `src/core/resourceGovernor.ts`. */
 export interface ResourceGovernorSnapshotView {
   tier: VramBudgetTierIdView;
@@ -157,6 +180,7 @@ export interface ResourceGovernorSnapshotView {
   stageYieldMode: StageYieldModeView;
   slots: ResourceSlotSnapshotView[];
   onnxSessions: OnnxPoolSessionSnapshotView[];
+  telemetryTruth: ResourceGovernorTelemetryTruthView;
 }
 
 /** Persisted hardware VRAM/RAM tuning slice (`config.hardware`). */

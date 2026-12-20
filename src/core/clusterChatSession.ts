@@ -1,19 +1,24 @@
 import { randomUUID } from "node:crypto";
-import type { ChatHistoryItem } from "node-llama-cpp";
+import type { ChatHistoryItem, ChatModelResponse, ChatSessionModelFunctions } from "node-llama-cpp";
 import type { ModelRouter } from "./modelRouter.ts";
 import type {
   ChatSessionLike,
   ChatSessionPromptOptions,
 } from "./openaiBackend.ts";
 import type { SimpleProviderMessage } from "./providers/types.ts";
+import { runSharedToolLoop } from "./sharedToolLoop.ts";
 
 /**
  * Stateful `ChatSessionLike` backed by `ModelRouter.dispatchClusterTurnWithFailover(...)`
- * (`src/core/clusterChatSession.ts`).
+ * AND Astra's unified `runSharedToolLoop(...)` (`src/core/clusterChatSession.ts`).
  *
- * Routes ordinary `Brain` chat turns through configured pinned-PQC-TLS LAN Home Cluster peers
- * (`/v1/chat/completions` streaming SSE) with automatic `< 2.0 s` failover to Astra's real
- * local inference adapter whenever a peer drops or its circuit breaker opens.
+ * Preserves full capability parity across Home Cluster LAN peers and local failover routes:
+ * - Serializes `options.functions` to OpenAI-compatible wire `tools` for remote peers AND forwards
+ *   `providerTools` to local fallback adapters.
+ * - Runs `options.beforeModelStep` before EVERY model step (cluster OR local failover).
+ * - Executes EVERY emitted tool call through `functions[name].handler(...)` (preserving Astra's
+ *   full permission, approval, `ShadowIfc`, `ToolSequenceGuard`, and `MCP10` enforcement).
+ * - Honors `maxToolSteps`, `turnTimeBudget` wrap-up, empty-reply recovery, and `AbortSignal`.
  */
 export interface ClusterRoutedChatSessionOptions {
   readonly modelRouter: ModelRouter;
@@ -23,6 +28,29 @@ export interface ClusterRoutedChatSessionOptions {
   readonly localModelId?: string;
   readonly peerId?: string;
   readonly sessionReadLocalOnly?: () => boolean;
+}
+
+function serializeFunctionsToOpenAiTools(
+  functions: ChatSessionModelFunctions | undefined,
+): Record<string, unknown>[] {
+  if (!functions) return [];
+  const tools: Record<string, unknown>[] = [];
+  for (const [name, fn] of Object.entries(functions)) {
+    if (!fn) continue;
+    const params =
+      fn.params && typeof fn.params === "object"
+        ? (fn.params as Record<string, unknown>)
+        : { type: "object", properties: {} };
+    tools.push({
+      type: "function",
+      function: {
+        name,
+        description: typeof fn.description === "string" ? fn.description : "",
+        parameters: params,
+      },
+    });
+  }
+  return tools;
 }
 
 function historyToSimpleMessages(history: readonly ChatHistoryItem[]): SimpleProviderMessage[] {
@@ -51,6 +79,8 @@ export class ClusterRoutedChatSession implements ChatSessionLike {
     failedOverToLocal: boolean;
     localFallbackProvider: string | null;
     negotiatedGroup: string | null;
+    toolStepsExecuted: number;
+    beforeModelStepCalls: number;
   } | null = null;
 
   constructor(opts: ClusterRoutedChatSessionOptions) {
@@ -76,48 +106,135 @@ export class ClusterRoutedChatSession implements ChatSessionLike {
   }
 
   async prompt(text: string, options?: ChatSessionPromptOptions): Promise<string> {
-    const priorMessages = historyToSimpleMessages(this.history);
-    const turnId = `cluster-turn-${randomUUID().slice(0, 12)}`;
-    const messages: SimpleProviderMessage[] = [
-      ...priorMessages,
+    const workingMessages: SimpleProviderMessage[] = [
+      ...historyToSimpleMessages(this.history),
       { role: "user", content: text },
     ];
-    let streamed = "";
-    const res = await this.opts.modelRouter.dispatchClusterTurnWithFailover({
-      taskId: this.opts.taskId,
-      conversationId: this.opts.taskId,
-      turnId,
-      ...(this.opts.peerId ? { peerId: this.opts.peerId } : {}),
-      ...(this.opts.modelId ? { modelId: this.opts.modelId } : {}),
-      ...(this.opts.localModelId ? { localModelId: this.opts.localModelId } : {}),
-      systemPrompt: this.systemPrompt,
-      prompt: text,
-      messages,
-      ...(typeof options?.maxTokens === "number" ? { maxTokens: options.maxTokens } : {}),
-      ...(typeof options?.temperature === "number" ? { temperature: options.temperature } : {}),
-      ...(options?.signal ? { signal: options.signal } : {}),
-      ...(this.opts.sessionReadLocalOnly?.() ? { sessionReadLocalOnly: true } : {}),
+    const modelResponseParts: ChatModelResponse["response"] = [];
+    let lastPeerId: string | null = null;
+    let anyFailedOver = false;
+    let lastLocalProvider: string | null = null;
+    let lastNegotiatedGroup: string | null = null;
+    let beforeModelStepCalls = 0;
+
+    const loopResult = await runSharedToolLoop({
+      functions: options?.functions,
+      maxTokens: options?.maxTokens,
+      signal: options?.signal,
+      modelResponseParts,
       onTextChunk: (delta: string) => {
         if (!delta) return;
-        streamed += delta;
         options?.onTextChunk?.(delta);
         options?.onResponseChunk?.({ type: "text" });
       },
+      shouldWrapUp: options?.turnTimeBudget
+        ? () => options.turnTimeBudget?.shouldWrapUp() === true
+        : undefined,
+      wrapUpPrompt: options?.turnTimeBudget?.wrapUpPrompt
+        ? () => options.turnTimeBudget?.wrapUpPrompt?.()
+        : undefined,
+      executeStep: async ({ step, isWrapUp, maxTokens }) => {
+        const allowTools = !isWrapUp;
+        let stepSystemPrompt = this.systemPrompt;
+        const stepMessages: SimpleProviderMessage[] = [...workingMessages];
+        if (options?.beforeModelStep) {
+          beforeModelStepCalls += 1;
+          const stepHook = await options.beforeModelStep({
+            step,
+            kind: "prompt",
+            provider: "openai",
+            locality: "private-lan",
+            host: this.opts.peerId ?? null,
+            systemPrompt: stepSystemPrompt,
+            messages: [...stepMessages],
+          });
+          if (stepHook && typeof stepHook.systemPrompt === "string") {
+            stepSystemPrompt = stepHook.systemPrompt;
+          }
+          if (stepHook && typeof stepHook.userTurnTail === "string" && stepHook.userTurnTail.trim()) {
+            stepMessages.push({ role: "user", content: stepHook.userTurnTail });
+          }
+        }
+        const activeFunctions = allowTools ? options?.functions : undefined;
+        const wireTools = allowTools ? serializeFunctionsToOpenAiTools(activeFunctions) : [];
+        const turnId = `cluster-turn-${randomUUID().slice(0, 12)}-s${step}`;
+        let stepStreamed = "";
+        const res = await this.opts.modelRouter.dispatchClusterTurnWithFailover({
+          taskId: this.opts.taskId,
+          conversationId: this.opts.taskId,
+          turnId,
+          ...(this.opts.peerId ? { peerId: this.opts.peerId } : {}),
+          ...(this.opts.modelId ? { modelId: this.opts.modelId } : {}),
+          ...(this.opts.localModelId ? { localModelId: this.opts.localModelId } : {}),
+          systemPrompt: stepSystemPrompt,
+          prompt: text,
+          messages: stepMessages,
+          ...(wireTools.length > 0 ? { tools: wireTools } : {}),
+          ...(activeFunctions ? { providerTools: activeFunctions } : {}),
+          ...(typeof maxTokens === "number" ? { maxTokens } : {}),
+          ...(typeof options?.temperature === "number" ? { temperature: options.temperature } : {}),
+          ...(options?.signal ? { signal: options.signal } : {}),
+          ...(this.opts.sessionReadLocalOnly?.() ? { sessionReadLocalOnly: true } : {}),
+          onTextChunk: (delta: string) => {
+            if (!delta) return;
+            stepStreamed += delta;
+            options?.onTextChunk?.(delta);
+            options?.onResponseChunk?.({ type: "text" });
+          },
+        });
+        lastPeerId = res.peerId;
+        if (res.failoverTriggered) anyFailedOver = true;
+        if (res.localFallbackProvider) lastLocalProvider = res.localFallbackProvider;
+        if (res.negotiatedGroup) lastNegotiatedGroup = res.negotiatedGroup;
+        const stepText = res.content || stepStreamed;
+        const toolCalls = (res.toolCalls ?? []).map((tc) => ({
+          id: tc.id,
+          wireName: tc.name,
+          params: tc.params,
+        }));
+        return {
+          text: stepText,
+          textAlreadyStreamed: stepStreamed.length > 0,
+          toolCalls,
+        };
+      },
+      appendToolTurn: (stepResult, executions) => {
+        const callSummary = executions
+          .map((e) => `${e.realName}(${JSON.stringify(e.params)})`)
+          .join(", ");
+        workingMessages.push({
+          role: "assistant",
+          content: stepResult.text
+            ? `${stepResult.text}\n[tool_calls: ${callSummary}]`
+            : `[tool_calls: ${callSummary}]`,
+        });
+        for (const exec of executions) {
+          workingMessages.push({
+            role: "tool",
+            toolCallId: exec.call.id,
+            content: exec.resultText,
+          });
+        }
+      },
+      appendWrapUpPrompt: (wrapUpText) => {
+        workingMessages.push({ role: "user", content: wrapUpText });
+      },
     });
-    const reply = res.content || streamed;
-    if (!streamed && reply) {
-      options?.onTextChunk?.(reply);
-      options?.onResponseChunk?.({ type: "text" });
-    }
+
     this.lastRouteMetadata = {
-      peerId: res.peerId,
-      failedOverToLocal: res.failoverTriggered,
-      localFallbackProvider: res.localFallbackProvider,
-      negotiatedGroup: res.negotiatedGroup,
+      peerId: lastPeerId,
+      failedOverToLocal: anyFailedOver,
+      localFallbackProvider: lastLocalProvider,
+      negotiatedGroup: lastNegotiatedGroup,
+      toolStepsExecuted: loopResult.toolStepsExecuted,
+      beforeModelStepCalls,
     };
     this.history.push({ type: "user", text });
-    this.history.push({ type: "model", response: [reply] });
-    return reply;
+    this.history.push({
+      type: "model",
+      response: modelResponseParts.length > 0 ? modelResponseParts : [loopResult.text],
+    });
+    return loopResult.text;
   }
 
   async decide(): Promise<{ claimed: { value: number } }> {

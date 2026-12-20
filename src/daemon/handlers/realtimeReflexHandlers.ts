@@ -143,10 +143,12 @@ export function createRealtimeReflexHandlers(
     lastError: null as string | null,
   };
   const recentP2aSamplesMs: number[] = [];
+  const recentTickTimestampsMs: number[] = [];
+  let lastMeasuredAtMs: number | null = null;
   let telemetry: RealtimeReflexStatusView["telemetry"] = {
     activeTier: "idle",
-    s0CadenceHz: 60,
-    s1CadenceHz: 15,
+    s0CadenceHz: 0,
+    s1CadenceHz: 0,
     p2aP50Ms: 0,
     p2aP95Ms: 0,
     p2aP99Ms: 0,
@@ -332,14 +334,21 @@ export function createRealtimeReflexHandlers(
       (substrate?.leaseActive === true || simulatedLeaseApp !== null);
     const rawLeaseApp = substrate?.leaseTargetApp ?? simulatedLeaseApp;
 
+    const hasMeasuredSamples = telemetry.sampleCount > 0;
     const effectiveS0Hz =
-      estopActive || antiCheatHidLocked || !cfg.s0ReflexEnabled
+      estopActive || antiCheatHidLocked || !cfg.s0ReflexEnabled || !hasMeasuredSamples
         ? 0
         : telemetry.s0CadenceHz;
     const effectiveS1Hz =
-      estopActive || antiCheatHidLocked || !cfg.s1ActionDslEnabled
+      estopActive || antiCheatHidLocked || !cfg.s1ActionDslEnabled || !hasMeasuredSamples
         ? 0
         : telemetry.s1CadenceHz;
+    const measuredCaptureFps =
+      substrate && typeof substrate.captureFps === "number" && substrate.captureFps > 0
+        ? substrate.captureFps
+        : hasMeasuredSamples && effectiveS0Hz > 0
+          ? effectiveS0Hz
+          : null;
     const isRunning = managedClient?.isRunning() === true;
 
     return {
@@ -381,7 +390,7 @@ export function createRealtimeReflexHandlers(
         targetApp: vaultLocked ? null : rawLeaseApp,
         targetPid: vaultLocked ? null : (substrate?.leaseTargetPid ?? null),
         controlEpoch: substrate?.controlEpoch ?? controlEpoch,
-        captureFps: leaseActive ? (substrate?.captureFps ?? 60) : 0,
+        captureFps: leaseActive ? (measuredCaptureFps ?? 0) : 0,
         source: leaseActive ? "explicit_owner_intent" : "none",
       },
       telemetry: {
@@ -392,6 +401,22 @@ export function createRealtimeReflexHandlers(
         nightWatchInterrupts: nwSnap.interruptCount,
         nightWatchVoids: nwSnap.voidCount,
         nightWatchWakes: nwSnap.wakeCount,
+        configuredTargets: {
+          s0CadenceHz: cfg.s0ReflexEnabled && !estopActive && !antiCheatHidLocked ? 60 : 0,
+          s1CadenceHz: cfg.s1ActionDslEnabled && !estopActive && !antiCheatHidLocked ? 15 : 0,
+          captureFps: cfg.s0ReflexEnabled && !estopActive && !antiCheatHidLocked ? 60 : 0,
+        },
+        measuredPerformance: {
+          hasSamples: hasMeasuredSamples,
+          sampleCount: telemetry.sampleCount,
+          s0CadenceHz: hasMeasuredSamples ? effectiveS0Hz : null,
+          s1CadenceHz: hasMeasuredSamples && effectiveS1Hz > 0 ? effectiveS1Hz : null,
+          captureFps: leaseActive ? measuredCaptureFps : null,
+          p2aP50Ms: hasMeasuredSamples ? telemetry.p2aP50Ms : null,
+          p2aP95Ms: hasMeasuredSamples ? telemetry.p2aP95Ms : null,
+          p2aP99Ms: hasMeasuredSamples ? telemetry.p2aP99Ms : null,
+          lastMeasuredAtMs,
+        },
       },
       tunableParams: cfg.tunableParams,
     };
@@ -700,12 +725,23 @@ export function createRealtimeReflexHandlers(
     const result = (resp["result"] ?? {}) as Record<string, unknown>;
     const latency = typeof result["latency_ms"] === "number" ? result["latency_ms"] : null;
     if (latency !== null && Number.isFinite(latency)) {
+      const nowMs = Date.now();
+      lastMeasuredAtMs = nowMs;
       recentP2aSamplesMs.push(latency);
       if (recentP2aSamplesMs.length > 256) recentP2aSamplesMs.shift();
+      recentTickTimestampsMs.push(nowMs);
+      if (recentTickTimestampsMs.length > 64) recentTickTimestampsMs.shift();
+      let measuredHz = 1;
+      if (recentTickTimestampsMs.length >= 2) {
+        const firstTs = recentTickTimestampsMs[0] ?? nowMs;
+        const spanMs = Math.max(1, nowMs - firstTs);
+        measuredHz = Math.min(240, Math.max(1, Math.round(((recentTickTimestampsMs.length - 1) * 1000) / spanMs)));
+      }
       const sorted = [...recentP2aSamplesMs].sort((a, b) => a - b);
       const pick = (p: number) => sorted[Math.min(sorted.length - 1, Math.round((sorted.length - 1) * p))] ?? 0;
       recordTelemetrySample({
         activeTier: "tier_a_graph",
+        s0CadenceHz: measuredHz,
         p2aP50Ms: pick(0.5),
         p2aP95Ms: pick(0.95),
         p2aP99Ms: pick(0.99),
