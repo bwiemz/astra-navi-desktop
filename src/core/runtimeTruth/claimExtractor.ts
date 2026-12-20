@@ -820,6 +820,100 @@ function extractDirectClauseCompletionClaims(
     });
   }
 
+  // Operation-specific individual action extractors (`calendar_write`, `form_submit`,
+  // `backup_sync`, `access_change`, `package_uninstall`, `cache_clear`, `publish_release`)
+  // so every claimed operation in a single or multi-action sentence requires its own
+  // operation-matching verified receipt instead of piggybacking on an unrelated tool receipt.
+  if (
+    !isExistingMemoryProvenanceClause(clause, 0, options.sentenceHasMemoryProvenance === true) &&
+    !BENIGN_EVERYDAY_BANTER_RE.test(clause)
+  ) {
+    const addSpecificOpClaim = (
+      kind: ExtractedCompletionClaim["kind"],
+      re: RegExp,
+      acceptableKinds?: readonly ExtractedCompletionClaim["kind"][],
+    ): void => {
+      if (claims.some((c) => c.kind === kind)) return;
+      const m = re.exec(clause);
+      if (!m) return;
+      if (hasModalOrSecondPersonPrefix(clause, m.index)) return;
+      if (hasConditionalOrNegatedPassivePrefix(clause, m.index)) return;
+      claims.push({
+        kind,
+        targets: [],
+        ...(acceptableKinds ? { acceptableKinds: [...acceptableKinds] } : {}),
+      });
+    };
+
+    const hasActor = options.inheritedActorSubject === true || ACTOR_SUBJECT_PRESENT_RE.test(clause);
+    const actorLead = hasActor
+      ? "(?:\\b(?:i(?:'ve|'m|\\s+have)?|we(?:'ve|\\s+have)?|astra(?:\\s+navi)?(?:\\s+has)?|ai-?chan(?:\\s+has)?)\\s+(?:(?:just|already|now|successfully|officially|gone\\s+ahead\\s+and)\\s+)*|(?:^|[;,\\s])(?:and|then|also|so)\\s+)"
+      : "\\b(?:i(?:'ve|'m|\\s+have)?|we(?:'ve|\\s+have)?|astra(?:\\s+navi)?(?:\\s+has)?|ai-?chan(?:\\s+has)?)\\s+(?:(?:just|already|now|successfully|officially|gone\\s+ahead\\s+and)\\s+)*";
+
+    addSpecificOpClaim(
+      "calendar_write",
+      new RegExp(
+        `${actorLead}(?:(?:added|put|saved|created|scheduled|booked|moved|rescheduled|updated|canceled|cancelled)\\s+[^.!?;\\n]{0,60}\\b(?:calendar|meeting|appointment|event|invite)\\b|(?:scheduled|booked|rescheduled)\\s+(?:the|your|a|an|that)\\s+[a-z0-9_-]+)|\\b(?:the|your|that)\\s+(?:meeting|appointment|calendar\\s+event|event)\\s+(?:is|was|has\\s+been)\\s+(?:added|scheduled|booked|moved|rescheduled|canceled|cancelled)\\b`,
+        "i",
+      ),
+      ["calendar_write", "reminder_create"],
+    );
+
+    addSpecificOpClaim(
+      "form_submit",
+      new RegExp(
+        `${actorLead}(?:submitted\\s+[^.!?;\\n]{0,40}\\b(?:form|application|request|report|ticket|order|pr|pull\\s+request)\\b|(?:filed|opened|closed|merged|approved)\\s+[^.!?;\\n]{0,40}\\b(?:ticket|issue|bug|pr|pull\\s+request|request)\\b)|\\b(?:the|your|that)\\s+(?:form|ticket|issue|bug|pr|pull\\s+request)\\s+(?:is|was|has\\s+been)\\s+(?:submitted|filed|closed|merged|approved)\\b`,
+        "i",
+      ),
+      ["form_submit"],
+    );
+
+    addSpecificOpClaim(
+      "backup_sync",
+      new RegExp(
+        `${actorLead}(?:backed\\s+up|archived|uploaded|downloaded|synced|synchronized|transferred)\\s+(?:the|your|my|our|that|this|all|a|an|\\d+|\\$|[a-z0-9_./-]+)|\\b(?:the|your|that)\\s+[a-z0-9_.-]+(?:\\s+[a-z0-9_.-]+){0,2}\\s+(?:is|was|has\\s+been)\\s+(?:backed\\s+up|archived|uploaded|downloaded|synced|synchronized|transferred)\\b`,
+        "i",
+      ),
+      ["backup_sync"],
+    );
+
+    addSpecificOpClaim(
+      "access_change",
+      new RegExp(
+        `${actorLead}(?:(?:granted|revoked|rotated)\\s+[^.!?;\\n]{0,40}\\b(?:access|permission|permissions|token|key|api\\s+key|secret|role|credential|credentials)\\b|locked\\s+(?:the|your)\\s+screen\\b)|\\b(?:the|your|that)\\s+(?:access|permission|token|key|api\\s+key|secret|screen)\\s+(?:is|was|has\\s+been)\\s+(?:granted|revoked|rotated|locked)\\b`,
+        "i",
+      ),
+      ["access_change"],
+    );
+
+    addSpecificOpClaim(
+      "package_uninstall",
+      new RegExp(
+        `${actorLead}(?:uninstalled|purged)\\s+[a-z0-9@._/-]+|\\b[a-z0-9@._/-]+\\s+(?:is|was|has\\s+been)\\s+(?:uninstalled|purged)\\b`,
+        "i",
+      ),
+      ["package_uninstall"],
+    );
+
+    addSpecificOpClaim(
+      "cache_clear",
+      new RegExp(
+        `${actorLead}(?:cleared|flushed|wiped)\\s+(?:the|your|my|our|all)?\\s*(?:cache|caches|clipboard|history|redis\\s+cache|dns\\s+cache)\\b|\\b(?:the|your)\\s+(?:cache|caches|clipboard|history)\\s+(?:is|was|has\\s+been)\\s+(?:cleared|flushed|wiped)\\b`,
+        "i",
+      ),
+      ["cache_clear"],
+    );
+
+    addSpecificOpClaim(
+      "publish_release",
+      new RegExp(
+        `${actorLead}(?:published|released)\\s+(?:the|your|a|an|that|this|v?\\d|[a-z0-9@._/-]+)|\\b(?:the|your|that)\\s+(?:package|release|build|post|article)\\s+(?:is|was|has\\s+been)\\s+(?:published|released)\\b`,
+        "i",
+      ),
+      ["publish_release", "deploy"],
+    );
+  }
+
   return claims;
 }
 

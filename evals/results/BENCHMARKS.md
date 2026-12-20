@@ -3073,3 +3073,17 @@ End-to-end runtime verification (`tests/realWiringAllSixSubsystems.test.ts`, `6 
 | **6. Rust `astra-reflex` Live Frame Feeder** | `sightCoworkHandlers` (`sampleFrame` + `sight.cowork.pushFrame`) -> `realtimeReflex.feedObservedFrame(...)` sends bounded `<= 32x24` 3-bpp pixels directly to compiled release `hands/astra-reflex` (`tick_raw_frame`, `0` orphan processes), blocked fail-closed under Hands-Off / protected anti-cheat apps | **PASS** |
 
 - **Transparent Scope Boundary (`Not proven`):** Physical USB FIDO2 / Windows Hello / macOS Touch ID biometric taps inside signed macOS/Windows installers, multi-PC physical LAN inference against separate remote machines, multi-GB `RWKV-7` / upstream mainline block-diffusion token generation, physical Android XR headset eye-tracking / Gradle Compose APK assembly, and live over-the-air mobile phone audio streams.
+
+---
+
+## 59. Goal-Driven Mission Decomposition, Operation-Specific Verification & Verified Incremental Speech (`CLM-211`, `2026-12-20`)
+
+End-to-end verification (`tests/missionDecompOpVerifyVerifiedSpeech.test.ts`, `3 / 3` PASS, plus 15 regression suites `100%` PASS):
+
+| Priority | Verified Behavior | Result |
+| --- | --- | --- |
+| **1. Goal-Driven Mission Decomposition** | Natural-language goal (`research` + `write reports/status.md` + `verify file` + `run node command` + `verify loopback /health`) decomposed into 5 concrete executable steps with `verificationCriteria`, executed via `DurableHtnEngine` + `createRealHtnLeafExecutor` with **`0` skipped steps**, real file written/verified, exit `0`, HTTP `200`, and irreversible external publish gate | **PASS** |
+| **2. Operation-Specific Action Verification** | `9 / 9` multi-action piggybacking claims (`calendar_write`, `form_submit`, `backup_sync`, `access_change`, `cache_clear`, `publish_release`, `package_uninstall`, `service_restart`) rejected across Chat, Voice & Mission even when a verified `write_file` receipt exists; valid multi-receipt combination accepted cleanly | **PASS** |
+| **3. Verified Incremental Speech** | Safe non-claim sub-sentence clauses stream live through `ReceiptBoundUtteranceBus` -> `DesktopDuplexSpeechChannel` -> PCM audio BEFORE full reply finishes; unreceipted claim clauses streamed token-by-token are held & blocked with **`0` unverified claim tokens** reaching TTS | **PASS** |
+
+- **Transparent Scope Boundary (`Not proven`):** LLM-generated free-form multi-file refactoring plans beyond deterministic natural-language decomposition, non-EN/JA/ZH operation verb morphology, and physical open-air microphone-to-speaker room acoustics.

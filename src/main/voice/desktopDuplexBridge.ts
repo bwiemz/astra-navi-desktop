@@ -1,4 +1,7 @@
 import type { LanguageCode } from "../../core/languages.ts";
+import { CpuSpanVerifier, isPotentialClaimTriggerToken } from "../../core/runtimeTruth.ts";
+import { shouldHoldSentenceForTruthVerification } from "../../core/streamTruthGate.ts";
+import { hasSupplementalAffirmativeCompletionClaim } from "../../core/unifiedActionVerification.ts";
 import type { ProsodyHints, SpokenAudio, SpokenAudioStreamChunk, VoiceBackend } from "../../core/voice/backend.ts";
 import type { TalkerPcmChunkEvent } from "../../core/voice/speechEndpointClient.ts";
 import type {
@@ -130,6 +133,97 @@ export interface DesktopDuplexSpeechChannelOptions {
   readonly isSpeakerQuiet?: () => boolean;
 }
 
+export interface VerifiedIncrementalClauseDecision {
+  readonly emitted: boolean;
+  readonly text?: string;
+  readonly blockedReason?: string;
+}
+
+export interface BeginVerifiedIncrementalStreamOptions {
+  readonly turnId: string;
+  readonly language?: LanguageCode;
+  readonly verifyClause: (clause: string) => VerifiedIncrementalClauseDecision;
+  readonly transformText?: (verifiedText: string) => string;
+  /**
+   * Optional sink delivering each verified sub-sentence clause into `Speaker` (preserving pause/resume
+   * hold, taught vocabulary `sayAsFor`, and code-block tracking while still synthesizing through
+   * `wrapBackend` -> `ThinkerTalkerDuplexCoordinator`). When omitted, verified clauses stream
+   * directly into `AsyncTokenDeltaQueue` -> `coordinator.streamThinkerToTalker(...)`.
+   */
+  readonly deliverVerifiedClause?: (verifiedText: string, turnId: string) => void;
+  readonly onVerifiedClause?: (verifiedText: string) => void;
+  readonly onBlockedClause?: (rawClause: string, reason?: string) => void;
+  readonly onPcmChunk?: (chunk: TalkerPcmChunkEvent) => void;
+  readonly suppressDefaultPlaybackCallback?: boolean;
+}
+
+function findCompleteSentenceEndIndex(text: string): number {
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i] ?? "";
+    if (ch === "\n" || ch === "!" || ch === "?" || ch === "。" || ch === "！" || ch === "？") {
+      return i + 1;
+    }
+    if (ch === ".") {
+      const prev = i > 0 ? (text[i - 1] ?? "") : "";
+      const next = i + 1 < text.length ? (text[i + 1] ?? "") : "";
+      const isDecimalOrFilename =
+        /[a-zA-Z0-9_-]/.test(prev) && /[a-zA-Z0-9_-]/.test(next);
+      if (!isDecimalOrFilename && next !== "" && /\s|["')\]”]/.test(next)) {
+        return i + 1;
+      }
+    }
+  }
+  return -1;
+}
+
+const INCREMENTAL_CLAUSE_PRE_FLUSH_VERIFIER = new CpuSpanVerifier({ language: "en" });
+
+function findVerifiedClausePunctuationSplitIndex(text: string): number {
+  let bracketDepth = 0;
+  let braceDepth = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i] ?? "";
+    if (ch === "[" || ch === "(") {
+      bracketDepth += 1;
+      continue;
+    }
+    if ((ch === "]" || ch === ")") && bracketDepth > 0) {
+      bracketDepth -= 1;
+      continue;
+    }
+    if (ch === "{") {
+      braceDepth += 1;
+      continue;
+    }
+    if (ch === "}" && braceDepth > 0) {
+      braceDepth -= 1;
+      continue;
+    }
+    if (bracketDepth > 0 || braceDepth > 0) continue;
+    const next = i + 1 < text.length ? (text[i + 1] ?? "") : "";
+    if ((ch === "," || ch === ";" || ch === ":" || ch === "—" || ch === "–") && /\s/.test(next) && i >= 10) {
+      return i + 2;
+    }
+  }
+  return -1;
+}
+
+function shouldHoldIncrementalClauseForVerification(buffer: string): boolean {
+  const trimmed = buffer.trim();
+  if (!trimmed) return false;
+  if (trimmed.length < 18 && !/[,;—–:\n]/.test(trimmed) && isPotentialClaimTriggerToken(trimmed)) {
+    return true;
+  }
+  return (
+    shouldHoldSentenceForTruthVerification(trimmed, {
+      preFlushVerifier: INCREMENTAL_CLAUSE_PRE_FLUSH_VERIFIER,
+      priorReadReceipts: [],
+      hasAsyncVerifier: false,
+      hasTurnEvidence: false,
+    }) || hasSupplementalAffirmativeCompletionClaim(trimmed)
+  );
+}
+
 export class DesktopDuplexSpeechChannel {
   private readonly opts: DesktopDuplexSpeechChannelOptions;
   private synthSeq = 0;
@@ -143,8 +237,18 @@ export class DesktopDuplexSpeechChannel {
   private lastCompletedResult: DuplexTurnExecutionResult | null = null;
   private activeTokenQueue: AsyncTokenDeltaQueue | null = null;
   private activeTokenStreamPromise: Promise<DuplexTurnExecutionResult> | null = null;
+  private activeClauseVerifier: ((clause: string) => VerifiedIncrementalClauseDecision) | null = null;
+  private activeDeliverVerifiedClause: ((verifiedText: string, turnId: string) => void) | null = null;
+  private activeVerifiedTurnId: string | null = null;
+  private activeTransformText: ((text: string) => string) | null = null;
+  private activeOnVerifiedClause: ((text: string) => void) | null = null;
+  private activeOnBlockedClause: ((raw: string, reason?: string) => void) | null = null;
+  private verifiedClauseBuffer = "";
+  private insideMarkdownFence = false;
   private liveTokenStreamingTurns = 0;
   private incrementalDeltasFed = 0;
+  private verifiedIncrementalChunksEmitted = 0;
+  private unverifiedIncrementalChunksBlocked = 0;
 
   constructor(opts: DesktopDuplexSpeechChannelOptions) {
     this.opts = opts;
@@ -210,11 +314,200 @@ export class DesktopDuplexSpeechChannel {
     return true;
   }
 
-  /** Feeds a single raw LLM token delta into the active incremental duplex stream. */
-  pushTokenDelta(delta: string): boolean {
-    if (!this.activeTokenQueue || !delta) return false;
+  /**
+   * Opens a **verified** incremental LLM-token-to-Talker duplex stream for `turnId`.
+   * Every sub-sentence non-claim clause AND every held claim sentence MUST pass through
+   * `options.verifyClause(...)` (wired to `ReceiptBoundUtteranceBus.emitChunk`) BEFORE a single
+   * character is pushed into `AsyncTokenDeltaQueue` -> `ThinkerTalkerDuplexCoordinator`.
+   */
+  beginVerifiedIncrementalStream(options: BeginVerifiedIncrementalStreamOptions): boolean {
+    if (options.deliverVerifiedClause) {
+      this.endLiveTokenStream();
+      this.currentReplyTurnId = options.turnId;
+      this.currentReplySpokenSegments = [];
+      this.activeVerifiedTurnId = options.turnId;
+      this.activeClauseVerifier = options.verifyClause;
+      this.activeDeliverVerifiedClause = options.deliverVerifiedClause;
+      this.activeTransformText = options.transformText ?? null;
+      this.activeOnVerifiedClause = options.onVerifiedClause ?? null;
+      this.activeOnBlockedClause = options.onBlockedClause ?? null;
+      this.verifiedClauseBuffer = "";
+      this.insideMarkdownFence = false;
+      this.liveTokenStreamingTurns += 1;
+      return true;
+    }
+    const started = this.beginLiveTokenStream({
+      turnId: options.turnId,
+      ...(options.language ? { language: options.language } : {}),
+      ...(options.onPcmChunk ? { onPcmChunk: options.onPcmChunk } : {}),
+      ...(options.suppressDefaultPlaybackCallback !== undefined
+        ? { suppressDefaultPlaybackCallback: options.suppressDefaultPlaybackCallback }
+        : {}),
+    });
+    if (!started) return false;
+    this.activeVerifiedTurnId = options.turnId;
+    this.activeClauseVerifier = options.verifyClause;
+    this.activeDeliverVerifiedClause = null;
+    this.activeTransformText = options.transformText ?? null;
+    this.activeOnVerifiedClause = options.onVerifiedClause ?? null;
+    this.activeOnBlockedClause = options.onBlockedClause ?? null;
+    this.verifiedClauseBuffer = "";
+    this.insideMarkdownFence = false;
+    return true;
+  }
+
+  hasActiveVerifiedIncrementalStream(): boolean {
+    return (
+      this.activeClauseVerifier !== null &&
+      (this.activeTokenQueue !== null || this.activeDeliverVerifiedClause !== null)
+    );
+  }
+
+  private dispatchVerifiedSegment(segment: string): { emitted: boolean } {
+    const clean = segment.trim();
+    if (
+      !clean ||
+      !this.activeClauseVerifier ||
+      (!this.activeTokenQueue && !this.activeDeliverVerifiedClause)
+    ) {
+      return { emitted: false };
+    }
+    const decision = this.activeClauseVerifier(clean);
+    if (!decision.emitted || !decision.text?.trim()) {
+      this.unverifiedIncrementalChunksBlocked += 1;
+      this.activeOnBlockedClause?.(clean, decision.blockedReason);
+      return { emitted: false };
+    }
+    const verifiedText = decision.text.trim();
+    const spoken = this.activeTransformText ? this.activeTransformText(verifiedText) : verifiedText;
+    if (!spoken.trim()) return { emitted: false };
+    this.verifiedIncrementalChunksEmitted += 1;
     this.incrementalDeltasFed += 1;
-    this.activeTokenQueue.push(delta);
+    if (this.activeDeliverVerifiedClause) {
+      this.activeDeliverVerifiedClause(spoken, this.activeVerifiedTurnId ?? this.currentReplyTurnId ?? "turn");
+    } else {
+      this.activeTokenQueue?.push(`${spoken} `);
+    }
+    this.activeOnVerifiedClause?.(verifiedText);
+    return { emitted: true };
+  }
+
+  /**
+   * Feeds a raw LLM token delta into the verified incremental speech queue.
+   * Safe non-claim sub-sentence clauses emit incrementally after passing `verifyClause`;
+   * potential action/factual claim clauses are held until complete and verified before speaking.
+   */
+  pushVerifiedIncrementalDelta(delta: string): {
+    readonly queuedClauses: number;
+    readonly blockedClauses: number;
+  } {
+    if (
+      !this.activeClauseVerifier ||
+      (!this.activeTokenQueue && !this.activeDeliverVerifiedClause) ||
+      !delta
+    ) {
+      return { queuedClauses: 0, blockedClauses: 0 };
+    }
+    this.verifiedClauseBuffer += delta;
+    let queuedClauses = 0;
+    let blockedClauses = 0;
+
+    // Strip fenced markdown code blocks cleanly without speaking code aloud (Speaker's
+    // `noteReplyText` already tracks code blocks for `writtenLineDue()`).
+    while (this.verifiedClauseBuffer.includes("```")) {
+      const fenceIdx = this.verifiedClauseBuffer.indexOf("```");
+      if (!this.insideMarkdownFence) {
+        const proseBefore = this.verifiedClauseBuffer.slice(0, fenceIdx);
+        if (proseBefore.trim()) {
+          const res = this.dispatchVerifiedSegment(proseBefore);
+          if (res.emitted) queuedClauses += 1;
+          else blockedClauses += 1;
+        }
+        this.verifiedClauseBuffer = this.verifiedClauseBuffer.slice(fenceIdx + 3);
+        this.insideMarkdownFence = true;
+      } else {
+        this.verifiedClauseBuffer = this.verifiedClauseBuffer.slice(fenceIdx + 3);
+        this.insideMarkdownFence = false;
+      }
+    }
+    if (this.insideMarkdownFence) {
+      // Wait for closing fence without speaking code contents.
+      this.verifiedClauseBuffer = "";
+      return { queuedClauses, blockedClauses };
+    }
+
+    while (
+      this.verifiedClauseBuffer.length > 0 &&
+      (this.activeTokenQueue !== null || this.activeDeliverVerifiedClause !== null)
+    ) {
+      // Hold trailing 1-2 backticks in case a ``` fence is split across streaming deltas.
+      if (this.verifiedClauseBuffer.endsWith("`")) {
+        break;
+      }
+      const sentenceEnd = findCompleteSentenceEndIndex(this.verifiedClauseBuffer);
+      if (sentenceEnd > 0) {
+        const segment = this.verifiedClauseBuffer.slice(0, sentenceEnd);
+        this.verifiedClauseBuffer = this.verifiedClauseBuffer.slice(sentenceEnd);
+        const res = this.dispatchVerifiedSegment(segment);
+        if (res.emitted) queuedClauses += 1;
+        else if (segment.trim()) blockedClauses += 1;
+        continue;
+      }
+
+      if (shouldHoldIncrementalClauseForVerification(this.verifiedClauseBuffer)) {
+        break;
+      }
+
+      const clauseSplit = findVerifiedClausePunctuationSplitIndex(this.verifiedClauseBuffer);
+      if (clauseSplit > 0 && clauseSplit <= this.verifiedClauseBuffer.length) {
+        const clause = this.verifiedClauseBuffer.slice(0, clauseSplit);
+        if (!shouldHoldIncrementalClauseForVerification(clause)) {
+          this.verifiedClauseBuffer = this.verifiedClauseBuffer.slice(clauseSplit);
+          const res = this.dispatchVerifiedSegment(clause);
+          if (res.emitted) queuedClauses += 1;
+          else if (clause.trim()) blockedClauses += 1;
+          continue;
+        }
+      }
+      break;
+    }
+
+    return { queuedClauses, blockedClauses };
+  }
+
+  /** Verifies and flushes any held tail buffer, then cleanly closes the live incremental stream. */
+  flushVerifiedIncrementalStream(): Promise<DuplexTurnExecutionResult | null> {
+    if (
+      !this.insideMarkdownFence &&
+      this.verifiedClauseBuffer.trim() &&
+      this.activeClauseVerifier &&
+      (this.activeTokenQueue !== null || this.activeDeliverVerifiedClause !== null)
+    ) {
+      const tail = this.verifiedClauseBuffer;
+      this.verifiedClauseBuffer = "";
+      this.dispatchVerifiedSegment(tail);
+    } else {
+      this.verifiedClauseBuffer = "";
+    }
+    this.activeClauseVerifier = null;
+    this.activeDeliverVerifiedClause = null;
+    this.activeVerifiedTurnId = null;
+    this.activeTransformText = null;
+    this.activeOnVerifiedClause = null;
+    this.activeOnBlockedClause = null;
+    this.insideMarkdownFence = false;
+    return this.endLiveTokenStream();
+  }
+
+  /** Feeds a single token delta into the active incremental duplex stream (routing through verification whenever attached). */
+  pushTokenDelta(delta: string): boolean {
+    if ((!this.activeTokenQueue && !this.activeDeliverVerifiedClause) || !delta) return false;
+    if (this.activeClauseVerifier) {
+      this.pushVerifiedIncrementalDelta(delta);
+      return true;
+    }
+    this.incrementalDeltasFed += 1;
+    this.activeTokenQueue?.push(delta);
     return true;
   }
 
@@ -223,6 +516,14 @@ export class DesktopDuplexSpeechChannel {
     const queue = this.activeTokenQueue;
     const promise = this.activeTokenStreamPromise;
     this.activeTokenQueue = null;
+    this.activeClauseVerifier = null;
+    this.activeDeliverVerifiedClause = null;
+    this.activeVerifiedTurnId = null;
+    this.activeTransformText = null;
+    this.activeOnVerifiedClause = null;
+    this.activeOnBlockedClause = null;
+    this.verifiedClauseBuffer = "";
+    this.insideMarkdownFence = false;
     queue?.close();
     return promise ? promise.catch(() => null) : Promise.resolve(null);
   }
@@ -230,10 +531,14 @@ export class DesktopDuplexSpeechChannel {
   getIncrementalStreamingTelemetry(): {
     readonly liveTokenStreamingTurns: number;
     readonly incrementalDeltasFed: number;
+    readonly verifiedIncrementalChunksEmitted: number;
+    readonly unverifiedIncrementalChunksBlocked: number;
   } {
     return {
       liveTokenStreamingTurns: this.liveTokenStreamingTurns,
       incrementalDeltasFed: this.incrementalDeltasFed,
+      verifiedIncrementalChunksEmitted: this.verifiedIncrementalChunksEmitted,
+      unverifiedIncrementalChunksBlocked: this.unverifiedIncrementalChunksBlocked,
     };
   }
 

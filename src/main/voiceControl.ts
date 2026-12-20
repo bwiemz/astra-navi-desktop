@@ -787,9 +787,16 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     const tail = busThinkStripper.flush();
     if (tail) {
       speaker?.noteReplyText(tail);
-      for (const sentence of busSentenceSplitter.push(tail)) {
-        emitGatedReplySentence(sentence);
+      if (desktopDuplexChannel.hasActiveVerifiedIncrementalStream()) {
+        desktopDuplexChannel.pushVerifiedIncrementalDelta(tail);
+      } else {
+        for (const sentence of busSentenceSplitter.push(tail)) {
+          emitGatedReplySentence(sentence);
+        }
       }
+    }
+    if (desktopDuplexChannel.hasActiveVerifiedIncrementalStream()) {
+      void desktopDuplexChannel.flushVerifiedIncrementalStream();
     }
     for (const sentence of busSentenceSplitter.flush()) {
       emitGatedReplySentence(sentence);
@@ -800,6 +807,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   const resetBusTextBuffers = (): void => {
     busThinkStripper.reset();
     busSentenceSplitter = createBusSentenceSplitter();
+    void desktopDuplexChannel.endLiveTokenStream();
   };
   const talkerStreaming = createVoiceTalkerAndStreaming({
     deps,
@@ -2101,12 +2109,45 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         },
         currentStreamingTtsTier: talkerStreaming.currentStreamingTtsTier,
         emitGatedReplySentence,
-        beginDuplexSpeechTurn: (turnId) => desktopDuplexChannel.beginReplyTurn(turnId),
-        pushDuplexTokenDelta: (delta) => {
-          desktopDuplexChannel.pushTokenDelta(delta);
+        beginDuplexSpeechTurn: (turnId) => {
+          desktopDuplexChannel.beginReplyTurn(turnId);
+          // Connect live verified incremental speech queue through `ReceiptBoundUtteranceBus`
+          // and `Speaker` (preserving pause/resume hold, `sayAsFor` vocabulary, and code-block tracking
+          // while streaming verified sub-sentence clauses through `ThinkerTalkerDuplexCoordinator`).
+          if (!voiceMuted && speaker) {
+            desktopDuplexChannel.beginVerifiedIncrementalStream({
+              turnId,
+              language: deps.config.value.language,
+              verifyClause: (clause) => {
+                const speechEndedAt = activeTurnSpeechInputEndedAtMs ?? busNowMs();
+                const decision = utteranceBus.emitChunk({
+                  turnId,
+                  text: clause,
+                  speechInputEndedAtMs: speechEndedAt,
+                  textDispatchedAtMs: busNowMs(),
+                });
+                return {
+                  emitted: decision.emitted,
+                  ...(decision.text ? { text: decision.text } : {}),
+                  ...(decision.reason ? { blockedReason: decision.reason } : {}),
+                };
+              },
+              deliverVerifiedClause: (verifiedText, verifiedTurnId) => {
+                if (!speakThisReply || !speaker || voiceMuted) return;
+                trackPendingAudioTurn(verifiedTurnId);
+                speaker.setActiveTurnId(verifiedTurnId);
+                speaker.push(`${verifiedText}\n`, { turnId: verifiedTurnId });
+              },
+            });
+          }
+        },
+        hasActiveVerifiedIncrementalSpeech: () =>
+          desktopDuplexChannel.hasActiveVerifiedIncrementalStream(),
+        pushVerifiedIncrementalSpeech: (delta) => {
+          desktopDuplexChannel.pushVerifiedIncrementalDelta(delta);
         },
         endDuplexSpeechTurn: () => {
-          void desktopDuplexChannel.endLiveTokenStream();
+          void desktopDuplexChannel.flushVerifiedIncrementalStream();
         },
         playMicroFiller,
         setToldListenerState: holdState.setToldListenerState,

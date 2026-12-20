@@ -279,7 +279,7 @@ function parseEdits(raw: unknown): BuildFixFileEdit[] | undefined {
   for (const item of raw) {
     if (!item || typeof item !== "object" || Array.isArray(item)) continue;
     const rec = item as Record<string, unknown>;
-    const filePath = asString(rec["relativePath"], 240);
+    const filePath = asString(rec["relativePath"], 240) ?? asString(rec["path"], 240);
     const content = typeof rec["content"] === "string" ? rec["content"] : undefined;
     if (filePath && content !== undefined) {
       out.push({ relativePath: filePath, content });
@@ -513,6 +513,72 @@ export function createRealHtnLeafExecutor(deps: RealHtnLeafExecutorDeps = {}) {
         });
       }
 
+      // Direct loopback HTTP probe when `stagingOrigin` is provided without a SubWorkerPool (strictly loopback-only).
+      if (stagingOrigin && !pool) {
+        let parsedOrigin: URL | null = null;
+        try {
+          parsedOrigin = new URL(stagingOrigin);
+        } catch {
+          // Invalid URL handled fail-closed below.
+        }
+        const host = parsedOrigin?.hostname.toLowerCase() ?? "";
+        const isLoopback = host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
+        if (!parsedOrigin || !isLoopback) {
+          const elapsedMs = performance.now() - started;
+          const receipt = buildMissionVerifiedToolReceipt({
+            tool: "read_web_page",
+            input: JSON.stringify({ url: `${stagingOrigin}${probePath}` }),
+            result: `Refused non-loopback UI probe origin "${stagingOrigin}".`,
+            outcome: "refused",
+            ms: Math.round(elapsedMs),
+          });
+          return buildVerifiedLeafOutcome({
+            ok: false,
+            rawSummary: `Refused non-loopback UI probe origin "${stagingOrigin}".`,
+            actionSignature: `${ctx.capability}:${phase}`,
+            elapsedMs,
+            receipts: [receipt],
+            errorMessage: "Only loopback stagingOrigin is allowed for ui_verify probes.",
+          });
+        }
+        const targetUrl = `${parsedOrigin.origin}${probePath.startsWith("/") ? probePath : `/${probePath}`}`;
+        let status = 0;
+        let byteLength = 0;
+        let probeErr: string | null = null;
+        try {
+          const resp = await fetch(targetUrl, {
+            method: "GET",
+            redirect: "error",
+            signal: AbortSignal.timeout(8_000),
+          });
+          status = resp.status;
+          byteLength = (await resp.arrayBuffer()).byteLength;
+        } catch (err) {
+          probeErr = err instanceof Error ? err.message : String(err);
+        }
+        const ok = probeErr === null && status >= 200 && status < 400;
+        const elapsedMs = performance.now() - started;
+        const receipt = buildMissionVerifiedToolReceipt({
+          tool: "read_web_page",
+          input: JSON.stringify({ url: targetUrl }),
+          result: ok
+            ? `Loopback UI probe succeeded (HTTP ${status}, ${byteLength} bytes).`
+            : `Loopback UI probe failed (${probeErr ?? `HTTP ${status}`}).`,
+          outcome: ok ? "done" : "failed",
+          ms: Math.round(elapsedMs),
+        });
+        return buildVerifiedLeafOutcome({
+          ok,
+          rawSummary: ok
+            ? `Loopback UI probe verified ${targetUrl} (HTTP ${status}).`
+            : `Loopback UI probe failed: ${probeErr ?? `HTTP ${status}`}`,
+          actionSignature: `${ctx.capability}:${phase}`,
+          elapsedMs,
+          receipts: [receipt],
+          ...(ok ? {} : { errorMessage: probeErr ?? `HTTP ${status}` }),
+        });
+      }
+
       // Deterministic workspace UI/artifact ground-truth verification
       const artifactRel = asString(ctx.scopedInputs["artifactPath"], 240);
       if (artifactRel) {
@@ -652,6 +718,47 @@ export function createRealHtnLeafExecutor(deps: RealHtnLeafExecutorDeps = {}) {
         elapsedMs,
         receipts: [receipt],
         ...(passed ? {} : { errorMessage: cowRes.error ?? "CoW build_fix failed." }),
+      });
+    }
+
+    // 3a-direct. Direct envelope-confined file edits when `edits` are supplied without a SubWorkerPool.
+    if (!pool && edits && edits.length > 0) {
+      const receipts: VerifiedToolReceipt[] = [];
+      const writtenPaths: string[] = [];
+      for (const edit of edits) {
+        const resolvedPath = ctx.assertWriteWithinEnvelope(
+          isAbsolute(edit.relativePath) ? edit.relativePath : join(allowedRoot, edit.relativePath),
+        );
+        const editEffect = await ctx.executeNonIdempotentEffect({
+          idempotencyKey: `${ctx.missionId}:${ctx.nodeId}:edit:${createHash("sha256").update(resolvedPath).digest("hex").slice(0, 12)}`,
+          effectKind: "file_write",
+          target: resolvedPath,
+          payload: { path: resolvedPath, bytes: Buffer.byteLength(edit.content, "utf8") },
+          reversible: true,
+          execute: async () => {
+            await mkdir(dirname(resolvedPath), { recursive: true });
+            await writeFile(resolvedPath, edit.content, "utf8");
+            const st = await stat(resolvedPath);
+            return { bytes: st.size };
+          },
+        });
+        writtenPaths.push(resolvedPath);
+        receipts.push(
+          buildMissionVerifiedToolReceipt({
+            tool: "write_file",
+            input: JSON.stringify({ path: resolvedPath }),
+            result: `Wrote ${resolvedPath} (${editEffect.result.bytes} bytes, replayed=${String(editEffect.replayedFromLedger)}).`,
+            outcome: "done",
+            ms: Math.round(performance.now() - started),
+          }),
+        );
+      }
+      return buildVerifiedLeafOutcome({
+        ok: true,
+        rawSummary: `Wrote ${writtenPaths.length} file(s): ${writtenPaths.join(", ")}.`,
+        actionSignature: `${ctx.capability}:${phase}`,
+        elapsedMs: performance.now() - started,
+        receipts,
       });
     }
 
