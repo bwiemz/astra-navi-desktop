@@ -1,0 +1,58 @@
+{
+  "ok": true,
+  "schemaVersion": 1,
+  "scope": "pure_rust_causal_microkernel_core_and_pinned_lean4_tap_spec",
+  "unverifiedBoundary": "Thin stdio NDJSON transport/JSON parsing (main.rs, protocol.rs) and HMAC-SHA256 implementation (crypto.rs) are verified by Rust cargo tests and live IPC chaos tests rather than Verus; Kani proof harnesses are checked by cargo test when cargo-kani is not installed; Lean 4 theorems are statically audited (0 sorry/axiom) and SHA-256-pinned when lean CLI is not installed.",
+  "verus": {
+    "version": "0.2026.12.13.c2ee748",
+    "pinnedReleaseTag": "release/0.2026.12.13.c2ee748",
+    "pinnedLinuxX64Sha256": "89abcab3d7c28414c3f6b8a438e67a5d1f45d4432e67a6f565130be60d76e865",
+    "kernelCoreRelPath": "hands/astra-vharness-kernel/src/kernel_core.rs",
+    "kernelCoreSha256": "d08692f2c8c2990010c6f2ae9db29f91b04f906a83b740cb4538a6c6fc02ef9b",
+    "verifiedItems": 44,
+    "errors": 0,
+    "zeroAdmitAssume": true,
+    "verifiedProperties": [
+      "begin_turn: strictly monotonic epoch and turn_id; fail-closed while vault_locked",
+      "cancel_turn: monotonically advances cancelled_epoch >= epoch and latches turn_cancelled barrier",
+      "check_tool_callback: rejects post-cancel, stale-epoch, inactive-turn, and duplicate/reordered callback_seq",
+      "verify_ticket_decision: enforces vault unlock, active non-cancelled turn, exact epoch/turn match, immutable spec hash, single-use nonce non-replay, bounded TTL <= 300000 ms, signature match, Tier-3 owner approval, and C-Trace consent/purpose/erasure policy",
+      "constant_time_eq_32: full 32-byte XOR accumulator returning true iff every byte matches"
+    ]
+  },
+  "kani": {
+    "ffiBoundsRelPath": "hands/astra-vharness-kernel/src/ffi_bounds.rs",
+    "ffiBoundsSha256": "028b53c83533d87b469473d441290f9acb140bfddd177bf682fe94522281da87",
+    "harnessCount": 6,
+    "harnesses": [
+      "kani_proof_ipc_frame_bounds_no_panic",
+      "kani_proof_decode_hex32_bounds_no_panic",
+      "kani_proof_nonce_ring_replay_and_bounds",
+      "kani_proof_causal_epoch_monotonic_and_cancel_barrier",
+      "kani_proof_tap_ticket_all_reject_paths",
+      "kani_proof_immutable_spec_path_normalizer_bounds"
+    ],
+    "cargoTestsPassed": true
+  },
+  "lean": {
+    "specRelPath": "formal/lean/TapActionGuard.lean",
+    "specSha256": "44e36055a0a6b31294c22ea96025fcde260713ee64cda27ab722fa7feb62964f",
+    "rustPinnedSha256Matched": true,
+    "tsPinnedSha256Matched": true,
+    "zeroSorryOrAxiom": true,
+    "theoremCount": 10,
+    "theorems": [
+      "immutable_spec_never_editable",
+      "vault_lock_blocks_all_tickets",
+      "cancelled_turn_blocks_all_tickets",
+      "stale_cancelled_epoch_rejected",
+      "replayed_nonce_rejected",
+      "spec_hash_mismatch_rejected",
+      "tier3_requires_owner_approval",
+      "tier3_blocked_by_erasure",
+      "cancelled_turn_blocks_tool_callbacks",
+      "duplicate_or_reordered_callback_rejected"
+    ]
+  },
+  "proofCommitmentSha256": "758e688c389f02d59852a7651800f1e2bd119899061a3a6b58a82f8f64ba30be"
+}

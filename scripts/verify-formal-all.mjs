@@ -79,4 +79,15 @@ runStep("Committed Quint + Verus formal attestation SHA-256 cross-check", proces
   "--verify-attestation",
 ]);
 
-console.log("\nAll formal verification gates (Z3 + Quint + Verus) PASSED.");
+runStep(
+  "Pinned Verus SMT proofs + Kani bounds + Lean 4 TAP spec pin on astra-vharness-kernel",
+  process.execPath,
+  [join(REPO_ROOT, "scripts", "verify-verus-vharness.mjs")],
+);
+
+runStep("Committed vHarness formal attestation SHA-256 cross-check", process.execPath, [
+  join(REPO_ROOT, "scripts", "verify-verus-vharness.mjs"),
+  "--verify-attestation",
+]);
+
+console.log("\nAll formal verification gates (Z3 + Quint + Verus plugins + Verus vHarness) PASSED.");

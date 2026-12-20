@@ -66,6 +66,7 @@ import type { CarryOnQueue, TurnBudgetLimits } from "../turnBudget.ts";
 import type { UserVocalTone } from "../voice/expressiveAudio.ts";
 import type { WorkflowRecorder } from "../workflowRecorder.ts";
 import type { WorkflowRunner } from "../workflowRunner.ts";
+import type { TapProofTicketGate } from "../vharnessKernel.ts";
 
 export interface BrainDeps {
   config: ConfigStore;
@@ -217,6 +218,8 @@ export interface BrainDeps {
   whiteBoxProbeMonitor?: WhiteBoxProbeMonitor | null;
   /** Optional Phase v8.2 `ExecutionEngineController` wiring profile resolution, Second Thought & Lumine 2 shortlist into live turns. */
   executionEngine?: ExecutionEngineController | (() => ExecutionEngineController | null);
+  /** Optional Roadmap v9 Verus-verified `astra-vharness-kernel` causal & TAP proof ticket gate. */
+  vharnessGate?: TapProofTicketGate | (() => TapProofTicketGate | null);
   /** Optional explicit Strict Verified Mode override (`H2.2`). */
   strictVerifiedMode?: boolean | (() => boolean);
   /** Optional observer notified on every H3 Seam 2 `EpistemicDecisionRecord`. */

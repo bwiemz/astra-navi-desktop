@@ -862,6 +862,10 @@ export const SEALED_FILES: readonly (readonly [string, string])[] = [
     "usage-health-pacing",
     "her local-only encrypted SQLite nocturnal usage-health pacing, social-bridge nudge, and epistemic-honesty guard audit store (0 outbound bytes, 0 raw message text)",
   ],
+  [
+    "vharness-audit",
+    "her machine-local encrypted Verus astra-vharness-kernel TAP proof-ticket and cancel-barrier audit ledger",
+  ],
   ["skill-evolution-ledger", "her local-only Ed25519-signed evolved skill generation ledger"],
   ["skill-evolution-signing-key", "her local-only Ed25519 key for signing evolved skill generations"],
   ["durable-execution", "her durable job queue and workflow execution checkpoints"],

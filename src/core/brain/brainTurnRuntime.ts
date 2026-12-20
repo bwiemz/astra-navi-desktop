@@ -77,6 +77,7 @@ import type { TtcRouteDecision, TurnInferenceTelemetry } from "../ttcRouter.ts";
 import type { CarryOnSettled, TurnBudget } from "../turnBudget.ts";
 import type { TurnHookContext, TurnHookPipeline } from "../turnHooks.ts";
 import type { WorkflowRecorder } from "../workflowRecorder.ts";
+import type { VHarnessTurnHandle } from "../vharnessKernel.ts";
 import type { ToolPresence } from "../workPresenceHost.ts";
 import type { characterOverrideFromConfig } from "../characterLayer.ts";
 import type { createBeforeModelStepHelper } from "./brainToolLoopHelpers.ts";
@@ -300,6 +301,8 @@ export interface BrainTurnRuntime {
   lastTurnInferenceTelemetry: TurnInferenceTelemetry | null;
   readonly coActDecisions: CoActTierSelection[];
   lastPostActionHealth: PostActionHealthReport | null;
+  activeVHarnessTurn: VHarnessTurnHandle | null;
+  activeVHarnessTurnPromise: Promise<VHarnessTurnHandle | null> | null;
 
   // Methods invoked by phase/subsystem helpers:
   takeInterruptedAnswer(): Omit<InterruptionRecordInput, "offMachine"> | null;

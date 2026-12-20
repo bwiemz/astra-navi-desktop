@@ -126,6 +126,11 @@ import type {
   WhiteBoxProbeSnapshotView,
   WhiteBoxProbeWorkbenchBridge,
 } from "../shared/v90WhiteBoxProbesIpc.ts";
+import type {
+  VHarnessActionResult,
+  VHarnessSnapshotView,
+  VHarnessWorkbenchBridge,
+} from "../shared/v90VharnessIpc.ts";
 import { WORKBENCH_TABS, type WorkbenchBridge, type WorkbenchTab } from "../shared/workbench.ts";
 
 const VALID_TABS = new Set<string>(WORKBENCH_TABS.map((t) => t.id));
@@ -498,6 +503,14 @@ const whiteBoxProbes: WhiteBoxProbeWorkbenchBridge = {
     ipcRenderer.invoke("whitebox-probes:bench") as Promise<WhiteBoxProbeActionResult>,
 };
 
+const vharness: VHarnessWorkbenchBridge = {
+  getSnapshot: () => ipcRenderer.invoke("vharness:snapshot") as Promise<VHarnessSnapshotView>,
+  probeKernel: () => ipcRenderer.invoke("vharness:probe-kernel") as Promise<VHarnessActionResult>,
+  cancelActiveTurn: (reason?: string) =>
+    ipcRenderer.invoke("vharness:cancel-active-turn", reason) as Promise<VHarnessActionResult>,
+  runSelfTest: () => ipcRenderer.invoke("vharness:run-self-test") as Promise<VHarnessActionResult>,
+};
+
 const workbench: WorkbenchBridge = {
   missionControl,
   studioTools,
@@ -513,6 +526,7 @@ const workbench: WorkbenchBridge = {
   homeCluster,
   durableHtn,
   whiteBoxProbes,
+  vharness,
   onSelectTab: (cb: (tab: WorkbenchTab) => void) => {
     const listener = (_event: Electron.IpcRendererEvent, tab: string): void => {
       if (VALID_TABS.has(tab)) cb(tab as WorkbenchTab);
@@ -542,3 +556,4 @@ contextBridge.exposeInMainWorld("credentialsControl", credentials);
 contextBridge.exposeInMainWorld("homeClusterControl", homeCluster);
 contextBridge.exposeInMainWorld("durableHtnControl", durableHtn);
 contextBridge.exposeInMainWorld("whiteBoxProbesControl", whiteBoxProbes);
+contextBridge.exposeInMainWorld("vharnessControl", vharness);

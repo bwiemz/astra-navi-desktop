@@ -90,6 +90,7 @@ export function buildWorkbenchControllerDeps(ctx: {
     homeCluster: () => ctx.getDaemon()?.getHomeCluster() ?? null,
     durableHtn: () => ctx.getDaemon()?.getDurableHtn() ?? null,
     whiteBoxProbes: () => ctx.getDaemon()?.getWhiteBoxProbes() ?? null,
+    vharness: () => ctx.getDaemon()?.getVHarness() ?? null,
     visualGrounder: () => ctx.getDaemon()?.getVisualGrounder() ?? null,
     actionTransactionRunner: () => ctx.getDaemon()?.getActionTransactionRunner() ?? null,
     reach: () => ctx.getDaemon()?.getReach() ?? null,

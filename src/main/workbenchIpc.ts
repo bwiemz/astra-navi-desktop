@@ -30,6 +30,7 @@ import type { SubWorkerCowController } from "../daemon/handlers/subWorkerCowHand
 import type { HardwareAuthConciergeController } from "../daemon/handlers/hardwareAuthConciergeHandlers.ts";
 import type { HomeClusterController } from "../daemon/handlers/homeClusterHandlers.ts";
 import type { DurableHtnController } from "../daemon/handlers/durableHtnHandlers.ts";
+import type { VHarnessController } from "../daemon/handlers/vharnessHandlers.ts";
 import type { VisionVpiController } from "../daemon/handlers/visionVpiHandlers.ts";
 import type { WhiteBoxProbeController } from "../daemon/handlers/whiteBoxProbeHandlers.ts";
 import { WORKBENCH_TABS, type WorkbenchTab } from "../shared/workbench.ts";
@@ -43,6 +44,7 @@ import { createToolCatalogIpc } from "./toolCatalogIpc.ts";
 import { createHardwareAuthConciergeIpc } from "./hardwareAuthConciergeIpc.ts";
 import { createHomeClusterIpc } from "./homeClusterIpc.ts";
 import { createDurableHtnIpc } from "./durableHtnIpc.ts";
+import { createVHarnessIpc } from "./vharnessIpc.ts";
 import { createVisionVpiIpc } from "./visionVpiIpc.ts";
 import { createWhiteBoxProbeIpc } from "./whiteBoxProbeIpc.ts";
 import { createWave2Ipc } from "./wave2Ipc.ts";
@@ -92,6 +94,7 @@ export interface WorkbenchDeps {
   homeCluster?(): HomeClusterController | null;
   durableHtn?(): DurableHtnController | null;
   whiteBoxProbes?(): WhiteBoxProbeController | null;
+  vharness?(): VHarnessController | null;
   visualGrounder?(): HybridVisualGrounder | null;
   actionTransactionRunner?(): ActionTransactionRunner | null;
   reach?(): Reach | null;
@@ -265,6 +268,13 @@ export function createWorkbenchController(deps: WorkbenchDeps): WorkbenchControl
     assertDataUnlocked: deps.assertDataUnlocked,
     isAuthorizedSender: fromWorkbenchWindow,
   });
+  const vharnessIpc = createVHarnessIpc({
+    vharness: deps.vharness,
+    attachedClient: deps.attachedClient,
+    isLocked: deps.isLocked,
+    assertDataUnlocked: deps.assertDataUnlocked,
+    isAuthorizedSender: fromWorkbenchWindow,
+  });
 
   function sendTab(win: BrowserWindow, tab: WorkbenchTab): void {
     win.webContents.send("workbench:select-tab", tab);
@@ -328,6 +338,7 @@ export function createWorkbenchController(deps: WorkbenchDeps): WorkbenchControl
     homeClusterIpc.registerIpc();
     durableHtnIpc.registerIpc();
     whiteBoxProbeIpc.registerIpc();
+    vharnessIpc.registerIpc();
   }
 
   return {

@@ -91,6 +91,7 @@ import { RWKV_STATE_SNAPSHOTS_SEALED_FILE } from "./rwkvRecurrentProfile.ts";
 import { CLUSTER_FAILOVER_SEALED_FILE } from "./clusterFailover.ts";
 import { DURABLE_HTN_SEALED_FILE } from "./durableHtnEngine.ts";
 import { USAGE_HEALTH_PACING_SEALED_FILE } from "./flourishingGuard.ts";
+import { VHARNESS_AUDIT_SEALED_FILE } from "./tapProofTickets.ts";
 import { SDFT_ADAPTERS_DIR_NAME } from "./sdftEpochManager.ts";
 import { UPDATE_FLOOR_SEALED_FILE } from "./signedRuntimeManifest.ts";
 import { STORIES_SEALED_FILE } from "./storiesStore.ts";
@@ -372,6 +373,7 @@ const KEPT_ACROSS_RESTORE: ReadonlySet<string> = new Set([
   DURABLE_HTN_SEALED_FILE,
   USAGE_HEALTH_PACING_SEALED_FILE,
   WHITEBOX_PROBES_SEALED_FILE,
+  VHARNESS_AUDIT_SEALED_FILE,
 ]);
 /**
  * The same, for files named after what they hold: each recorded workflow

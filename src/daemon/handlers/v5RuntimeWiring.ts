@@ -82,6 +82,7 @@ import {
 import { createHomeClusterHandlers, type HomeClusterController } from "./homeClusterHandlers.ts";
 import { createDurableHtnHandlers, type DurableHtnController } from "./durableHtnHandlers.ts";
 import { createFlourishingHandlers, type FlourishingController } from "./flourishingHandlers.ts";
+import { createVHarnessHandlers, type VHarnessController } from "./vharnessHandlers.ts";
 import {
   createVisionVpiHandlers,
   type VisionVpiController,
@@ -149,6 +150,7 @@ export interface V5RuntimeHandlers {
   readonly durableHtn: DurableHtnController;
   readonly flourishing: FlourishingController;
   readonly whiteBoxProbes: WhiteBoxProbeController;
+  readonly vharness: VHarnessController;
   buildRpcHandlers(): Record<string, DaemonRpcHandler>;
 }
 
@@ -291,6 +293,11 @@ export function createV5RuntimeHandlers(deps: V5RuntimeWiringDeps): V5RuntimeHan
     getEncryptedStore: deps.getEncryptedStore,
     isLocked: deps.isLocked,
   });
+  const vharness = createVHarnessHandlers({
+    dataPath: deps.dataPath,
+    getEncryptedStore: deps.getEncryptedStore,
+    isLocked: deps.isLocked,
+  });
   const durableHtn = createDurableHtnHandlers({
     config: deps.config,
     dataPath: deps.dataPath,
@@ -300,6 +307,7 @@ export function createV5RuntimeHandlers(deps: V5RuntimeWiringDeps): V5RuntimeHan
     getExclusionPolicy: deps.getExclusionPolicy,
     getSubWorkerPool: () => subWorkerCow.getPool(),
     getCodeActRunner: () => subWorkerCow.getCodeActRunner(),
+    getVHarnessTapGate: () => vharness.getTapGate(),
     isLocked: deps.isLocked,
   });
   const flourishing = createFlourishingHandlers({
@@ -332,6 +340,7 @@ export function createV5RuntimeHandlers(deps: V5RuntimeWiringDeps): V5RuntimeHan
     durableHtn,
     flourishing,
     whiteBoxProbes,
+    vharness,
     buildRpcHandlers: () => ({
       ...roomProtocols.buildRpcHandlers(),
       ...worldProactivity.buildRpcHandlers(),
@@ -351,6 +360,7 @@ export function createV5RuntimeHandlers(deps: V5RuntimeWiringDeps): V5RuntimeHan
       ...durableHtn.buildRpcHandlers(),
       ...flourishing.buildRpcHandlers(),
       ...whiteBoxProbes.buildRpcHandlers(),
+      ...vharness.buildRpcHandlers(),
     }),
   };
 }
