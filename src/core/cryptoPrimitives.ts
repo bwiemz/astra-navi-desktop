@@ -67,6 +67,7 @@ export const KEY_SLOTS_FILE = "key-slots.json";
 export const KEY_SLOTS_MAGIC = "ASTRANAVI_KEY_SLOTS_V1";
 const KEY_SLOT_AAD_PREFIX = "astranavi-key-slot:v1:";
 const RECOVERY_SLOT_HKDF_INFO = "astranavi-recovery-slot:v1";
+const SLIP39_SLOT_HKDF_INFO = "astranavi-slip39-slot:v1";
 const KEY_CHANGE_SLOT_HKDF_INFO = "astranavi-key-change-slot:v1:";
 const KEY_CHECK_DOMAIN = "astranavi-key-check:v1:";
 
@@ -189,11 +190,12 @@ export async function pausePointForTests(point: string): Promise<void> {
 }
 
 /**
- * What a slot's key is wrapped by: a passphrase (scrypt), the recovery key (HKDF), or, during
- * a key change, the other of the two data keys (`next-key`: the new key wrapped by the old one;
- * `previous-key`: the old key wrapped by the new one).
+ * What a slot's key is wrapped by: a passphrase (scrypt), the recovery key (HKDF), independent
+ * SLIP-0039 recovery shards (HKDF), or, during a key change, the other of the two data keys
+ * (`next-key`: the new key wrapped by the old one; `previous-key`: the old key wrapped by the
+ * new one).
  */
-type KeySlotKind = "passphrase" | "recovery" | "next-key" | "previous-key";
+type KeySlotKind = "passphrase" | "recovery" | "slip39" | "next-key" | "previous-key";
 
 /**
  * What a key slot's `createdAt` holds. The key slots have to be readable before anything
@@ -224,6 +226,11 @@ export interface RecoveryKeySlot extends WrappedKeySlot {
   acknowledged: boolean;
 }
 
+export interface Slip39KeySlot extends WrappedKeySlot {
+  /** SHA-256 hex digest of the 256-bit SLIP-0039 master secret (zero secret bytes stored). */
+  fingerprintSha256?: string;
+}
+
 export interface KeySlotsFile {
   magic: typeof KEY_SLOTS_MAGIC;
   version: 1;
@@ -232,6 +239,12 @@ export interface KeySlotsFile {
   keyCheck?: string;
   passphrase?: WrappedKeySlot;
   recovery?: RecoveryKeySlot;
+  /**
+   * Independent SLIP-0039 Shamir shard slot wrapping the same vault master key.
+   * Kept strictly separate from `recovery` so generating shards NEVER overwrites the user's
+   * written-down recovery key, and rotating/showing the recovery key NEVER invalidates shards.
+   */
+  slip39?: Slip39KeySlot;
   /**
    * Set while data is being re-sealed under this key (the passphrase upgrade). The slots are
    * written before any data changes, so an interrupted upgrade leaves every file readable
@@ -484,7 +497,11 @@ function slotWrappingKey(
   }
   const raw = typeof secret === "string" ? Buffer.from(secret, "utf8") : secret;
   const info =
-    kind === "recovery" ? RECOVERY_SLOT_HKDF_INFO : `${KEY_CHANGE_SLOT_HKDF_INFO}${kind}`;
+    kind === "recovery"
+      ? RECOVERY_SLOT_HKDF_INFO
+      : kind === "slip39"
+        ? SLIP39_SLOT_HKDF_INFO
+        : `${KEY_CHANGE_SLOT_HKDF_INFO}${kind}`;
   return Buffer.from(hkdfSync("sha256", raw, salt, info, params.keyLength));
 }
 
@@ -609,6 +626,17 @@ export function parseKeySlotsFile(raw: string): KeySlotsFile {
     const rec = parsed["recovery"] as Record<string, unknown>;
     out.recovery = { ...recovery, acknowledged: rec["acknowledged"] === true };
   }
+  if (parsed["slip39"] !== undefined) {
+    const slip39 = parseWrappedKeySlot(parsed["slip39"], "slip39");
+    const rec = parsed["slip39"] as Record<string, unknown>;
+    const fp = rec["fingerprintSha256"];
+    out.slip39 = {
+      ...slip39,
+      ...(typeof fp === "string" && /^[0-9a-f]{64}$/i.test(fp)
+        ? { fingerprintSha256: fp.toLowerCase() }
+        : {}),
+    };
+  }
   if (parsed["resealPending"] === true) out.resealPending = true;
   if (parsed["keyChange"] !== undefined) {
     if (typeof keyCheck !== "string") {
@@ -616,7 +644,7 @@ export function parseKeySlotsFile(raw: string): KeySlotsFile {
     }
     out.keyChange = parseKeyChangeJournal(parsed["keyChange"]);
   }
-  for (const kind of ["passphrase", "recovery"] as const) {
+  for (const kind of ["passphrase", "recovery", "slip39"] as const) {
     const slot = parsed[kind];
     if (isRecord(slot) && slot["createdAt"] !== KEY_SLOT_NO_TIME) SLOTS_WITH_CLOCK_TIME.add(out);
   }
@@ -724,6 +752,62 @@ export function openRecoveryKeySlot(dataDir: string, recoveryKey: string | Buffe
     return keyMatchesCheck(master, slots) ? master : null;
   } catch {
     return null;
+  }
+}
+
+/**
+ * Opens the data key from `dataDir`'s dedicated `slip39` recovery slot using the reconstructed
+ * 256-bit SLIP-0039 master secret. Falls back to `slots.recovery` ONLY for legacy beta.6 shards
+ * that wrapped the standalone recovery slot before `slip39` became an independent slot.
+ */
+export function openSlip39KeySlot(dataDir: string, slip39Secret: Buffer): Buffer | null {
+  const slots = readKeySlotsSync(resolve(dataDir));
+  if (!slots) return null;
+  if (slots.slip39) {
+    try {
+      const master = unwrapKeySlot(slots.slip39, "slip39", slots.storeId, slip39Secret);
+      if (keyMatchesCheck(master, slots)) return master;
+    } catch {
+      // Fall through to legacy recovery slot check below in case user redeemed an older shard set.
+    }
+  }
+  if (slots.recovery) {
+    try {
+      const master = unwrapKeySlot(slots.recovery, "recovery", slots.storeId, slip39Secret);
+      if (keyMatchesCheck(master, slots)) return master;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+/**
+ * True when `dataDir`'s on-disk `key-slots.json` currently has an active `slip39` key slot
+ * matching `expectedFingerprintSha256` (when provided). Used by Settings to ensure shard backup
+ * status never falsely reports an active backup after rotation or legacy invalidation.
+ */
+export function hasActiveSlip39KeySlot(
+  dataDir: string,
+  expectedFingerprintSha256?: string | null,
+): boolean {
+  try {
+    const slots = readKeySlotsSync(resolve(dataDir));
+    if (!slots?.slip39) return false;
+    if (
+      typeof expectedFingerprintSha256 === "string" &&
+      /^[0-9a-f]{64}$/i.test(expectedFingerprintSha256.trim())
+    ) {
+      const expected = expectedFingerprintSha256.trim().toLowerCase();
+      if (!slots.slip39.fingerprintSha256) return false;
+      return timingSafeEqual(
+        Buffer.from(slots.slip39.fingerprintSha256, "hex"),
+        Buffer.from(expected, "hex"),
+      );
+    }
+    return true;
+  } catch {
+    return false;
   }
 }
 

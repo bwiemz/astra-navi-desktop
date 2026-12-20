@@ -431,7 +431,10 @@ export function createDurableHtnHandlers(deps: DurableHtnHandlerDeps): DurableHt
             title: "CoW idempotent checkpoint",
             capability: "CodeAct",
             estimatedDurationMs: 5 * 60_000,
-            scopedInputs: { phase: "cow_self_test" },
+            scopedInputs: {
+              phase: "cow_self_test",
+              artifactPath: ".astra-htn-selftest-1-cow.checkpoint.json",
+            },
           },
           {
             nodeId: "selftest-2-gate",

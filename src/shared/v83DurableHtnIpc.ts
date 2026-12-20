@@ -35,6 +35,7 @@ export type DurableDagNodeState =
   | "running"
   | "awaiting_approval"
   | "completed"
+  | "skipped"
   | "loop_halted"
   | "replan_replaced"
   | "failed"

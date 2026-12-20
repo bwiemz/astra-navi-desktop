@@ -481,7 +481,7 @@ export function createShipServices(deps: ShipServicesDeps): CreatedShipServices 
           detail: withoutSecrets(
             `${step.where === "here" ? "this PC" : step.whereName}: ${step.command}${step.approved ? ` (yes given ${describeFrom(step.approved.by)})` : ""}`,
           ),
-          outcome: result.ok ? "done" : "failed",
+          outcome: result.ok ? (result.skipped === true ? "skipped" : "done") : "failed",
           asked: step.approved !== null,
           by: "mission",
         });
@@ -510,7 +510,7 @@ export function createShipServices(deps: ShipServicesDeps): CreatedShipServices 
         detail: withoutSecrets(
           `${step.where === "here" ? "this PC" : step.whereName}: ${step.command}${step.approved ? ` (yes given ${describeFrom(step.approved.by)})` : ""}`,
         ),
-        outcome: result.ok ? "done" : "failed",
+        outcome: result.ok ? (result.skipped === true ? "skipped" : "done") : "failed",
         asked: step.approved !== null,
         by: "mission",
       });

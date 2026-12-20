@@ -1,6 +1,7 @@
 import {
   createCipheriv,
   createDecipheriv,
+  createHash,
   createHmac,
   hkdfSync,
   randomBytes,
@@ -32,6 +33,7 @@ import {
   extractSealedEnvelopesFromWal,
   formatRecoveryKey,
   getScryptInvocationCount,
+  hasActiveSlip39KeySlot,
   hasPassphraseKeySlot,
   hasSqliteWalHeader,
   isCipherAuthFailure,
@@ -56,6 +58,7 @@ import {
   newStoreId,
   noPassphraseMessage,
   openRecoveryKeySlot,
+  openSlip39KeySlot,
   parseEnvelope,
   parseKeySlotsFile,
   parseRecoveryKey,
@@ -106,6 +109,7 @@ import {
   type RecoveryKeySlot,
   type ScryptParams,
   type SetAsideSealedFile,
+  type Slip39KeySlot,
 } from "./cryptoPrimitives.ts";
 import { assertDataDirWritable, isDataDirFrozen } from "./dataDirFreeze.ts";
 import {
@@ -175,6 +179,7 @@ export {
   detectExistingCiphertextSync,
   formatRecoveryKey,
   getScryptInvocationCount,
+  hasActiveSlip39KeySlot,
   hasPassphraseKeySlot,
   hasSealedRowsMarker,
   hasUnsealedDataInDatabase,
@@ -191,6 +196,7 @@ export {
   migrateStorePlaintextToSealedSync,
   noPassphraseMessage,
   openRecoveryKeySlot,
+  openSlip39KeySlot,
   parseRecoveryKey,
   PAUSE_AT_ENV,
   probeSqliteMigrationNeedSync,
@@ -225,6 +231,7 @@ export {
   type KeyUnavailableReason,
   type ScryptParams,
   type SetAsideSealedFile,
+  type Slip39KeySlot,
 };
 
 
@@ -1647,6 +1654,46 @@ export class EncryptedStore {
     this.pendingRecoverySecret?.fill(0);
     this.pendingRecoverySecret = secret;
     return formatRecoveryKey(secret);
+  }
+
+  /**
+   * Creates a fresh 256-bit SLIP-0039 master secret bound to an independent `slip39` key slot in
+   * `key-slots.json`. Strictly preserves any existing `recovery` slot (and its `acknowledged`
+   * flag) so generating recovery shards NEVER overwrites the user's written-down recovery key and
+   * NEVER causes the "Save your recovery key" banner to reappear or invalidate shards on restart.
+   *
+   * Callers MUST zeroize the returned buffer (`secret.fill(0)`) immediately after splitting.
+   */
+  createSlip39RecoverySecret(): Buffer {
+    this.ensureKeyMaterial();
+    const master = this.slotsKey();
+    if (master === null) {
+      throw new Error(
+        "SLIP-0039 recovery shards can only be made once the data key is unlocked (start Astra Navi once so a passphrase store is upgraded).",
+      );
+    }
+    const current = this.peekKeySlots(true);
+    const secret = randomBytes(KEY_LENGTH);
+    const fingerprintSha256 = createHash("sha256").update(secret).digest("hex");
+    const storeId = current?.storeId ?? newStoreId();
+    const slip39: Slip39KeySlot = {
+      ...wrapKeySlot(master, "slip39", storeId, secret),
+      fingerprintSha256,
+    };
+    const next: KeySlotsFile =
+      current && current.keyCheck !== undefined && keyMatchesCheck(master, current)
+        ? { ...current, slip39 }
+        : {
+            magic: KEY_SLOTS_MAGIC,
+            version: 1,
+            storeId,
+            keyCheck: keyCheckFor(master, storeId),
+            ...(current?.passphrase ? { passphrase: current.passphrase } : {}),
+            ...(current?.recovery ? { recovery: current.recovery } : {}),
+            slip39,
+          };
+    this.writeKeySlots(next);
+    return secret;
   }
 
   /**

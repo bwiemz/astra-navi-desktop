@@ -3045,3 +3045,16 @@ Live execution of `npm run eval:interruption-resumption` (`scripts/eval-interrup
 - **Transparent Scope Boundary (`Not proven`):** Sudden physical AC power-loss / filesystem kernel crash on battery-less desktop storage and multi-day macOS/Windows sleep-hibernate soak (Scenario 8 verifies real untrapable OS `SIGKILL` process crash and encrypted SQLite-WAL ground-truth recovery on Linux/Windows CI).
 
 
+
+---
+
+## 57. Tracked Raw Benchmark Artifacts (`evals/results/raw/`, `CLM-209`, `2026-12-20`)
+
+Sanitized raw per-case and per-scenario JSON benchmark outputs are now tracked directly in git under `evals/results/raw/` (`.gitignore` unignored `!evals/results/raw/`, scrubbed of host home paths and usernames):
+
+- `evals/results/raw/qwen35-9b-multistep-live-raw.json` — Live RTX PRO 4500 `Qwen3.5-9B` (`standard`, local backend, `--only multistep --seed 1 --fitting-tools`): `15/16` (`93.75%`, `100%` zero leak, `119 tok/s`, `6,266 MiB` peak VRAM, full per-case `calls[]`/`replies[]`/`failures[]`).
+- `evals/results/raw/qwen35-9b-standard-full-raw.json` — Full `226`-case `Qwen3.5-9B` live suite raw JSON (`87.04%` overall).
+- `evals/results/raw/qwen35-4b-small-full-raw.json` — Full `226`-case `Qwen3.5-4B` live suite raw JSON (`76.87%` overall).
+- `evals/results/raw/qwen35-27b-large-full-raw.json` — Full `212`-case `Qwen3.5-27B` live suite raw JSON (`90.45%` overall).
+- `evals/results/raw/interruption-resumption-latest.json` — Live `8/8` (`100.00%`) persistent interruption, privacy-lifecycle, daemon-restart, and OS `SIGKILL` recovery raw JSON (`0` duplicates, `0` accidental cancels, `0` privacy regressions, `0` plaintext leaks).
+- See `evals/results/raw/README.md` for full manifest details.

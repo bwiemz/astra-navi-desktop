@@ -43,6 +43,7 @@ evals/results/*
 !evals/results/README.md
 !evals/results/BENCHMARKS.md
 !evals/results/summaries/
+!evals/results/raw/
 
 # Signing keys, keystores, local trained weights, env files, and proprietary Steamworks SDK must never enter git.
 *.p12

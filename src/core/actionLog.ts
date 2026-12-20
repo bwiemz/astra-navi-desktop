@@ -25,7 +25,7 @@ import { noteBroughtIn, notePlainCopyLeft, plainCopyIsHers } from "./sealedSince
 import type { HerStore } from "./store.ts";
 
 /** How an action ended; see `ActionEntry.outcome`. */
-export type ActionOutcome = "done" | "failed" | "declined" | "refused" | "cancelled";
+export type ActionOutcome = "done" | "skipped" | "failed" | "declined" | "refused" | "cancelled";
 
 /** One thing she did, tried to do, or was stopped from doing. */
 export interface ActionEntry {
@@ -116,7 +116,11 @@ const ACTIONS_KEYED = ACTIONS_KEYED_MARKER;
 const UNKEYED_ACTION_SQL = `SELECT 1 AS hit FROM actions WHERE entry_hash IS NOT NULL AND entry_hash NOT LIKE '${KEYED_DIGEST_PREFIX}%' LIMIT 1`;
 
 function validOutcome(value: unknown): ActionEntry["outcome"] {
-  return value === "failed" || value === "declined" || value === "refused" || value === "cancelled"
+  return value === "skipped" ||
+    value === "failed" ||
+    value === "declined" ||
+    value === "refused" ||
+    value === "cancelled"
     ? value
     : "done";
 }
@@ -879,6 +883,7 @@ export class ActionLog {
 
 const OUTCOME_WORDS: Record<ActionEntry["outcome"], string> = {
   done: "done",
+  skipped: "skipped",
   failed: "failed",
   declined: "you said no",
   // Hands off, a rule, or a question nobody was there to answer: not run, and not by your no.

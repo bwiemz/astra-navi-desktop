@@ -128,10 +128,18 @@ export function mountSovereignRecoveryPanel(
     }
     if (slipBackupStatusEl) {
       const b = view.slip39Backup;
-      slipBackupStatusEl.textContent = b
-        ? `Active vault recovery key backed up by ${b.groupThreshold}-of-${b.groupCount} SLIP-0039 shards ` +
-          `(ID #${b.identifier}, fingerprint ${b.fingerprintSha256.slice(0, 16)}…, created ${b.createdAt}, zero secret bytes stored).`
-        : "No SLIP-0039 shard backup recorded for the active vault yet. Generate shards while the vault is unlocked.";
+      if (b && view.slip39BackupValid !== false) {
+        slipBackupStatusEl.textContent =
+          `Active vault SLIP-0039 shard backup verified on disk (${b.groupThreshold}-of-${b.groupCount} groups, ` +
+          `ID #${b.identifier}, fingerprint ${b.fingerprintSha256.slice(0, 16)}…, created ${b.createdAt}, ` +
+          `independent of your standalone recovery key, zero secret bytes stored).`;
+      } else if (view.slip39BackupStale === true) {
+        slipBackupStatusEl.textContent =
+          "Previous SLIP-0039 shard backup no longer matches the active vault key slot (e.g. after vault key rotation or legacy slot replacement). Generate fresh shards while unlocked.";
+      } else {
+        slipBackupStatusEl.textContent =
+          "No SLIP-0039 shard backup recorded for the active vault yet. Generate shards while the vault is unlocked (preserves your existing recovery key).";
+      }
     }
     if (transportsEl) {
       transportsEl.replaceChildren(

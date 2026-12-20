@@ -23,6 +23,7 @@ import {
   type KeyUnavailableError,
   type KeyUnavailableReason,
   openRecoveryKeySlot,
+  openSlip39KeySlot,
   parseRecoveryKey,
   QUARANTINE_DIR_NAME,
   readFileNoFollow,
@@ -226,7 +227,7 @@ export async function recoverEncryptedStoreAccess(
         `SLIP-0039 shards recovered a ${slipKey.length * 8}-bit secret; encrypted storage requires a 256-bit (32-byte) key.`,
       );
     }
-    const dataKey = openRecoveryKeySlot(resolvedDir, slipKey) ?? slipKey;
+    const dataKey = openSlip39KeySlot(resolvedDir, slipKey) ?? slipKey;
     if (
       detectExistingCiphertextSync(resolvedDir).length === 0 &&
       keySlotsStateFor(resolvedDir, dataKey) === "stale"
@@ -1003,8 +1004,8 @@ export async function verifySlip39ShardsAgainstVault(options: {
       };
     }
 
-    // 1. Primary sealed vault recovery slot in key-slots.json
-    unwrappedMasterKey = openRecoveryKeySlot(resolvedDir, combined.masterSecret);
+    // 1. Primary dedicated SLIP-0039 slot (with legacy fallback to recovery slot in key-slots.json)
+    unwrappedMasterKey = openSlip39KeySlot(resolvedDir, combined.masterSecret);
 
     // 2. Fallback: passphrase-sealed recovery-envelope.json if present
     if (unwrappedMasterKey === null && hasRecoveryEnvelope(resolvedDir)) {

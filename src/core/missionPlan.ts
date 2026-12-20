@@ -41,6 +41,8 @@ export type StepState =
   | "asking"
   | "running"
   | "done"
+  /** Not actually executed (e.g. skipped by guard, dry-run, or already-settled check). */
+  | "skipped"
   /** Ran and did not work, with no tries left. */
   | "failed"
   /** The user said no to it, or the rules do not allow it at all. */
@@ -637,6 +639,8 @@ export type StepVerdict =
 export interface StepResult {
   ok: boolean;
   output: string;
+  /** True when the step was intentionally not executed; persisted as `"skipped"`, never `"done"`. */
+  skipped?: boolean;
   /** Optional extra step artifacts returned alongside stdout/stderr. */
   artifacts?: { name: string; content: string }[];
 }
@@ -721,6 +725,7 @@ const STEP_STATES: readonly StepState[] = [
   "asking",
   "running",
   "done",
+  "skipped",
   "failed",
   "refused",
   "interrupted",
@@ -1361,7 +1366,7 @@ export class MissionBoard {
     let changed = false;
     for (const mission of found) {
       for (const step of mission.steps) {
-        if (step.state !== "done" && step.approved) {
+        if (step.state !== "done" && step.state !== "skipped" && step.approved) {
           step.approved = null;
           changed = true;
         }
@@ -1883,7 +1888,9 @@ export class MissionBoard {
     const mission = this.missions.find((entry) => entry.id === id);
     if (!mission || mission.steps.length === 0) return false;
     this.halt(id);
-    const firstNotDone = mission.steps.findIndex((s) => s.state !== "done");
+    const firstNotDone = mission.steps.findIndex(
+      (s) => s.state !== "done" && s.state !== "skipped",
+    );
     const resetFrom = firstNotDone === -1 ? mission.steps.length - 1 : firstNotDone;
     let clearedRecovery = false;
     for (let i = resetFrom; i < mission.steps.length; i += 1) {
@@ -2032,7 +2039,9 @@ export class MissionBoard {
           }
         }
       }
-      const index = mission.steps.findIndex((step) => step.state !== "done");
+      const index = mission.steps.findIndex(
+        (step) => step.state !== "done" && step.state !== "skipped",
+      );
       const step = mission.steps[index];
       if (!step) {
         mission.runs = (mission.runs ?? 0) + 1;
@@ -2229,9 +2238,16 @@ export class MissionBoard {
       await this.recordArtifacts(mission, index, step, result);
       if (signal.aborted) return;
       if (result.ok) {
-        step.state = "done";
+        step.state = result.skipped === true ? "skipped" : "done";
         step.finishedAt = this.now().toISOString();
-        this.pushThread(mission, { from: "mission" }, "step", `Completed step ${index + 1}: ${step.title}`);
+        this.pushThread(
+          mission,
+          { from: "mission" },
+          "step",
+          result.skipped === true
+            ? `Skipped step ${index + 1}: ${step.title}`
+            : `Completed step ${index + 1}: ${step.title}`,
+        );
         await this.save();
         if (mission.pinnedToDevices) this.notifyPinned();
         continue;
@@ -2467,6 +2483,8 @@ export function failedStep(mission: DurableMission): MissionStep | null {
  */
 export function describeMission(mission: DurableMission, userAddress?: string): string {
   const done = mission.steps.filter((step) => step.state === "done").length;
+  const skipped = mission.steps.filter((step) => step.state === "skipped").length;
+  const skippedTag = skipped > 0 ? `, ${skipped} skipped` : "";
   const state: Record<MissionState, string> = {
     planned:
       mission.wake?.kind === "standing_order" && mission.wakeMet === false
@@ -2507,7 +2525,7 @@ export function describeMission(mission: DurableMission, userAddress?: string): 
       ? ` Wake: ${describeWake(mission.wake)}.`
       : "";
   return [
-    `[${mission.id}] ${mission.title}${pinnedTag}: ${state[mission.state]}, ${done} of ${mission.steps.length} steps done.${wakeTag}${mission.note ? ` ${mission.note}` : ""}`,
+    `[${mission.id}] ${mission.title}${pinnedTag}: ${state[mission.state]}, ${done} of ${mission.steps.length} steps done${skippedTag}.${wakeTag}${mission.note ? ` ${mission.note}` : ""}`,
     ...lines,
     ...noteLines,
   ].join("\n");

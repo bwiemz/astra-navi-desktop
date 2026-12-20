@@ -54,6 +54,10 @@ export interface SovereignRecoveryStatusView {
   readonly mlKemCiphertextBytes: number;
   readonly slip39WordlistCount: number;
   readonly slip39Backup: Slip39BackupMetadataView | null;
+  /** True strictly when on-disk `key-slots.json` holds an active `slip39` slot matching `slip39Backup`. */
+  readonly slip39BackupValid?: boolean;
+  /** True when a legacy/stale `slip39Backup` record exists in config without a matching active `slip39` slot on disk. */
+  readonly slip39BackupStale?: boolean;
   readonly zeroCloudEscrow: true;
   readonly hasEncryptedStore: boolean;
   readonly dataLocked: boolean;

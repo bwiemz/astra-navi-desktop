@@ -1,0 +1,106 @@
+{
+  "schemaVersion": 1,
+  "generatedAtIso": "2026-12-20T06:07:08.356Z",
+  "platform": "linux",
+  "nodeVersion": "v24.19.0",
+  "totalScenarios": 8,
+  "passedScenarios": 8,
+  "passRatePct": 100,
+  "totalDuplicateSideEffects": 0,
+  "totalAccidentalCancellations": 0,
+  "totalPrivacyRegressions": 0,
+  "totalPlaintextLeaks": 0,
+  "maxBargeInStopMs": 0.041,
+  "totalDurationMs": 2158.75,
+  "scenarios": [
+    {
+      "id": "duplex_barge_in_preserves_background",
+      "title": "Mid-speech desktop full-duplex barge-in preserves background work (<40ms)",
+      "passed": true,
+      "durationMs": 171.96,
+      "duplicateSideEffects": 0,
+      "accidentalCancellations": 0,
+      "privacyRegressions": 0,
+      "plaintextLeaks": 0,
+      "bargeInStopMs": 0.041,
+      "details": "command=silence_voice, bargeInStopMs=0.04ms, bgMid=running, bgEnd=completed, passiveAlive=true"
+    },
+    {
+      "id": "side_question_hold_and_resume",
+      "title": "Side-question interruption holds active work and resumes to completion",
+      "passed": true,
+      "durationMs": 116.45,
+      "duplicateSideEffects": 0,
+      "accidentalCancellations": 0,
+      "privacyRegressions": 0,
+      "plaintextLeaks": 0,
+      "details": "sideControl=null, outcome=words, resumed=true, final=completed"
+    },
+    {
+      "id": "mid_mission_redirect_unified_truth",
+      "title": "Mid-mission redirect supersedes remaining plan with unified receipt verification",
+      "passed": true,
+      "durationMs": 267.47,
+      "duplicateSideEffects": 0,
+      "accidentalCancellations": 0,
+      "privacyRegressions": 0,
+      "plaintextLeaks": 0,
+      "details": "step1=node_completed, redirected=mission_completed, origExists=false, redirectedExists=true, trueVerified=true, falseBlocked=true"
+    },
+    {
+      "id": "conditional_and_non_command_safety",
+      "title": "Conditional, negated & question phrases cause 0% accidental cancellation",
+      "passed": true,
+      "durationMs": 1.71,
+      "duplicateSideEffects": 0,
+      "accidentalCancellations": 0,
+      "privacyRegressions": 0,
+      "plaintextLeaks": 0,
+      "details": "nonCancel=7/7 safe, positives=3/3"
+    },
+    {
+      "id": "vault_lock_unlock_privacy_persistence",
+      "title": "Vault Lock -> Unlock preserves all explicit privacy choices & resumes authorized work",
+      "passed": true,
+      "durationMs": 123.17,
+      "duplicateSideEffects": 0,
+      "accidentalCancellations": 0,
+      "privacyRegressions": 0,
+      "plaintextLeaks": 0,
+      "details": "regressions=0, visionState=paused/owner_paused, resumedOk=true"
+    },
+    {
+      "id": "hands_off_toggle_privacy_persistence",
+      "title": "Hands-Off & Game Mode toggles preserve explicit privacy pauses & resume authorized work",
+      "passed": true,
+      "durationMs": 114.63,
+      "duplicateSideEffects": 0,
+      "accidentalCancellations": 0,
+      "privacyRegressions": 0,
+      "plaintextLeaks": 0,
+      "details": "regressions=0, visionState=paused/owner_paused, resumedOk=true"
+    },
+    {
+      "id": "daemon_full_restart_encrypted_recovery",
+      "title": "Full AstraDaemon stop + restart recovers sealed state with 0 duplicates & 0 plaintext leaks",
+      "passed": true,
+      "durationMs": 354.07,
+      "duplicateSideEffects": 0,
+      "accidentalCancellations": 0,
+      "privacyRegressions": 0,
+      "plaintextLeaks": 0,
+      "details": "regressions=0, serverBroken=true, inboxRecovered=true, step1Lines=1, s2=mission_completed, verified=true, leaks=0"
+    },
+    {
+      "id": "os_sigkill_crash_recovery_zero_duplicates",
+      "title": "Real child-process OS SIGKILL crash recovers WAL with 0 duplicate side effects",
+      "passed": true,
+      "durationMs": 1000.26,
+      "duplicateSideEffects": 0,
+      "accidentalCancellations": 0,
+      "privacyRegressions": 0,
+      "plaintextLeaks": 0,
+      "details": "signal=SIGKILL, reconciled=true, s2=mission_completed, step1Count=1, trueVerified=true, falseBlocked=true, leaks=0"
+    }
+  ]
+}
