@@ -13,7 +13,7 @@ import {
   CONNECTOR_SCOPE_PROMPTS,
   connectorConfigKey,
 } from "../../core/memoryConnectors/index.ts";
-import { BRAIN_MODELS, MOE_WORKSTATION_MODELS } from "../../core/models.ts";
+import { BRAIN_MODELS, findCatalogEntry, MOE_WORKSTATION_MODELS } from "../../core/models.ts";
 import { describeInferenceLocality } from "../../core/openaiBackend.ts";
 import { dataDir, modelsDir } from "../../core/paths.ts";
 import type { StationAccount } from "../../core/stationAccount.ts";
@@ -227,6 +227,12 @@ export function buildSettingsViewSnapshot(
       BRAIN_MODELS.small,
       BRAIN_MODELS.standard,
       BRAIN_MODELS.large,
+      ...["muse-glimmer-1.5-30b", "qwen4-35b-a3b-moe"]
+        .map((presetId) => {
+          const entry = findCatalogEntry(presetId);
+          return entry ? { ...entry.model, id: presetId } : null;
+        })
+        .filter((entry): entry is NonNullable<typeof entry> => entry !== null),
       { ...MOE_WORKSTATION_MODELS.largeMoe, id: "qwen3.5-35b-a3b-moe" },
       BRAIN_MODELS.xl,
     ].map((model) => ({

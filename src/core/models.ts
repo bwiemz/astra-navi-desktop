@@ -586,7 +586,7 @@ export function isThinkingCapableModel(
     return true;
   }
   const norm = modelOrId.toLowerCase();
-  return /qwen3(?:\.[568])?|gemma[-_.\s]?4|glm[-_.\s]?4\.7|deepseek[-_.\s]?r1|qwq|thinking/.test(
+  return /qwen3(?:\.[568])?|qwen4|muse[-_.\s]?glimmer|gemma[-_.\s]?4|glm[-_.\s]?4\.7|deepseek[-_.\s]?r1|qwq|thinking/.test(
     norm,
   );
 }
@@ -894,7 +894,7 @@ export function resolveReasoningHistoryRule(
   if (/gemma[-_.\s]?4/.test(norm)) {
     return FAMILY_REASONING_HISTORY_RULES["strip-before-user-turn"];
   }
-  if (/qwen3\.[568]|glm[-_.\s]?4\.7/.test(norm)) {
+  if (/qwen3\.[568]|qwen4|muse[-_.\s]?glimmer|glm[-_.\s]?4\.7/.test(norm)) {
     return FAMILY_REASONING_HISTORY_RULES["preserve-across-tools"];
   }
   return FAMILY_REASONING_HISTORY_RULES.default;
@@ -1858,6 +1858,92 @@ export const ROLLING_MODEL_CATALOG: readonly RollingModelEntry[] = [
       minCpuMoeHostRamGb: 32,
     },
     notes: "MIT-licensed 24–32 GB VRAM (or 12 GB + MoE CPU offload) 30B-A3B MLA MoE preset with native MTP head weights; preserves thinking across tool turns.",
+  },
+  {
+    presetId: "qwen4-35b-a3b-moe",
+    tier: "large",
+    family: "Qwen4-MoE",
+    releaseTag: "2026.12",
+    upstreamRevision: "beca70cfdea28322e3ed11e224848936fb0ccfc6",
+    spdxLicense: "Apache-2.0",
+    recommended: false,
+    benchmarkStatus: "pending_gpu",
+    model: {
+      id: "large",
+      label: "Large MoE (Qwen4 35B-A3B)",
+      fileName: "Qwen4-35B-A3B-IQ4_XS.gguf",
+      url: "https://huggingface.co/bartowski/Qwen4-35B-A3B-GGUF/resolve/beca70cfdea28322e3ed11e224848936fb0ccfc6/Qwen4-35B-A3B-IQ4_XS.gguf",
+      sizeBytes: 32_227_348_768,
+      sha256: "5b04ce3872f18b5732b8e06445eb212b52f84c9203991d496a4d66e5970b5b2d",
+      vramGb: 32,
+      architecture: "moe",
+      quantization: "IQ4_XS",
+      kvBytesPerToken: 20_480,
+      attentionLayout: {
+        kind: "hybrid-linear",
+        totalLayers: 40,
+        fullAttentionLayers: 10,
+        linearAttentionLayers: 30,
+        kvHeads: 2,
+        headDim: 256,
+        recurrentStateBytes: 83_886_080, // ~80 MiB fixed recurrent state across 30 linear layers
+      },
+      supportsMtp: true,
+      reasoningHistoryPolicy: "preserve-across-tools",
+      totalParamsB: 35,
+      activeParamsB: 3,
+      minCpuMoeHostRamGb: 32,
+      mmproj: {
+        fileName: "Qwen4-35B-A3B-mmproj-F16.gguf",
+        url: "https://huggingface.co/bartowski/Qwen4-35B-A3B-GGUF/resolve/beca70cfdea28322e3ed11e224848936fb0ccfc6/mmproj-Qwen4-35B-A3B-f16.gguf",
+        sizeBytes: 899_283_168,
+        sha256: "96366d806953a079b225b2357bda77c5bed90712d0147e2815f6747667c7bbad",
+      },
+    },
+    notes:
+      "Apache-2.0 Qwen4 35B-A3B MoE multimodal preset (10/40 hybrid full+linear attention, 1M native context, 20B n-gram embedding, native MTP head, unified --mmproj vision; fits 32 GB VRAM cards or 16–24 GB VRAM with --n-cpu-moe / -ot expert CPU offload).",
+  },
+  {
+    presetId: "muse-glimmer-1.5-30b",
+    tier: "large",
+    family: "MuseGlimmer",
+    releaseTag: "2026.12",
+    upstreamRevision: "ed6648bec6218743a833b54606b4ab8a6fce0d87",
+    spdxLicense: "Apache-2.0",
+    recommended: false,
+    benchmarkStatus: "pending_gpu",
+    model: {
+      id: "large",
+      label: "Large Dense (Muse Glimmer 1.5 30B)",
+      fileName: "Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf",
+      url: "https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF/resolve/ed6648bec6218743a833b54606b4ab8a6fce0d87/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf",
+      sizeBytes: 15_686_273_120,
+      sha256: "638bff03d01a73b9a6efb869f8044e629f42664e947d1fc41956cdc192d584fa",
+      vramGb: 18,
+      architecture: "dense",
+      quantization: "Q4_K_M",
+      kvBytesPerToken: 13_312,
+      attentionLayout: {
+        kind: "hybrid-sliding",
+        totalLayers: 52,
+        fullAttentionLayers: 13,
+        slidingAttentionLayers: 39,
+        slidingWindowTokens: 2048,
+        kvHeads: 2,
+        headDim: 128,
+      },
+      reasoningHistoryPolicy: "preserve-across-tools",
+      totalParamsB: 30,
+      activeParamsB: 30,
+      mmproj: {
+        fileName: "Muse-Glimmer-1.5-30B-mmproj-Q4_K_M.gguf",
+        url: "https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF/resolve/ed6648bec6218743a833b54606b4ab8a6fce0d87/mmproj-Muse-Glimmer-1.5-30B-Q4_K_M.gguf",
+        sizeBytes: 1_664_293_824,
+        sha256: "117d56155de6e58119cc05d29ec1a7a9870c27430ec519648c3323bd3179a629",
+      },
+    },
+    notes:
+      "Apache-2.0 Muse Glimmer 1.5 30B dense multimodal reasoning preset (13/52 full-attention + 39 sliding-window layers, 1M native context, unified --mmproj vision; Unsloth Dynamic Q4_K_XL 14.61 GiB weights fit 18–24 GB VRAM).",
   },
 ];
 
