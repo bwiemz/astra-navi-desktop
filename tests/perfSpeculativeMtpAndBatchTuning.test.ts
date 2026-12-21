@@ -881,8 +881,99 @@ describe("Track 2: Pre-Spawn Draft SHA-256 Enforcement, Modern Binary Discovery 
     };
     const enginePlan = engine.buildLlamaServerLaunchPlan(hw16, eeCaps);
     expect(enginePlan.args).toContain("--spec-type");
+    expect(enginePlan.args).toContain("--spec-draft-sampling");
+    expect(enginePlan.args[enginePlan.args.indexOf("--spec-draft-sampling") + 1]).toBe(
+      "probabilistic",
+    );
     expect(enginePlan.args).toContain("-b");
     expect(enginePlan.args).toContain("-ub");
     await engine.dispose();
+
+    // Verify 32 GB RTX PRO 4500 hardwareTuner & LocalEngine parity for Qwen4-35B-A3B and Qwen3.8-27B
+    const hw32: HardwareProfile = {
+      gpuName: "NVIDIA RTX PRO 4500 Blackwell",
+      gpuVendor: "nvidia",
+      totalVramBytes: 32 * GIB,
+      freeVramBytes: 30 * GIB,
+      systemRamBytes: 64 * GIB,
+      cpuThreads: 16,
+      activeGameOrRender: false,
+      platform: "linux",
+    };
+    const qwen4Catalog = findCatalogEntry("qwen4-35b-a3b-moe");
+    const qwen27Catalog = findCatalogEntry("qwen3.8-27b");
+    expect(qwen4Catalog).not.toBeNull();
+    expect(qwen27Catalog).not.toBeNull();
+    if (!qwen4Catalog || !qwen27Catalog) throw new Error("Missing catalog entries");
+
+    // Qwen4 without standalone MTP on disk -> f16 KV + 0 --n-cpu-moe + built-in draft-mtp n=2 + probabilistic
+    const qwen4BuiltinPlan = recommendModelRunPlan(hw32, qwen4Catalog.model, {
+      modelsDir: dir,
+      capabilities: caps,
+    });
+    expect(qwen4BuiltinPlan.moeCpuOffload.enabled).toBe(false);
+    expect(qwen4BuiltinPlan.kvKeyPrecision).toBe("f16");
+    expect(qwen4BuiltinPlan.kvValuePrecision).toBe("f16");
+    expect(qwen4BuiltinPlan.mtp.enabled).toBe(true);
+    expect(qwen4BuiltinPlan.mtp.mtpDraftTokens).toBe(2);
+    expect(qwen4BuiltinPlan.activeSpecType).toBe("draft-mtp");
+    expect(qwen4BuiltinPlan.cliArgs[qwen4BuiltinPlan.cliArgs.indexOf("-ctk") + 1]).toBe("f16");
+    expect(qwen4BuiltinPlan.cliArgs[qwen4BuiltinPlan.cliArgs.indexOf("-ctv") + 1]).toBe("f16");
+    expect(qwen4BuiltinPlan.cliArgs[qwen4BuiltinPlan.cliArgs.indexOf("--spec-draft-n-max") + 1]).toBe(
+      "2",
+    );
+    expect(
+      qwen4BuiltinPlan.cliArgs[qwen4BuiltinPlan.cliArgs.indexOf("--spec-draft-sampling") + 1],
+    ).toBe("probabilistic");
+
+    // Qwen4 with standalone mtp-Qwen4-35B-A3B-Q4_K.gguf on disk -> f16 KV + -md + draft-mtp n=4 + probabilistic
+    const qwen4MtpPath = join(dir, "mtp-Qwen4-35B-A3B-Q4_K.gguf");
+    await writeFile(qwen4MtpPath, "stub-qwen4-mtp");
+    const qwen4StandalonePlan = recommendModelRunPlan(hw32, qwen4Catalog.model, {
+      modelsDir: dir,
+      capabilities: caps,
+    });
+    expect(qwen4StandalonePlan.kvKeyPrecision).toBe("f16");
+    expect(qwen4StandalonePlan.activeSpecType).toBe("draft-mtp");
+    expect(qwen4StandalonePlan.cliArgs[qwen4StandalonePlan.cliArgs.indexOf("-md") + 1]).toBe(
+      qwen4MtpPath,
+    );
+    expect(
+      qwen4StandalonePlan.cliArgs[qwen4StandalonePlan.cliArgs.indexOf("--spec-draft-n-max") + 1],
+    ).toBe("4");
+    expect(
+      qwen4StandalonePlan.cliArgs[qwen4StandalonePlan.cliArgs.indexOf("--spec-draft-sampling") + 1],
+    ).toBe("probabilistic");
+
+    // LocalEngine launch plan for Qwen4 forwards supportsSpecDraftSampling + f16 KV + standalone MTP n=4
+    const qwen4Engine = new LocalEngine({
+      modelsDir: dir,
+      choice: "qwen4-35b-a3b-moe",
+      contextSize: 16_384,
+      idleUnloadMs: 0,
+      onStatus: () => undefined,
+    });
+    const qwen4EnginePlan = qwen4Engine.buildLlamaServerLaunchPlan(hw32, eeCaps);
+    expect(qwen4EnginePlan.args[qwen4EnginePlan.args.indexOf("--spec-type") + 1]).toBe("draft-mtp");
+    expect(qwen4EnginePlan.args[qwen4EnginePlan.args.indexOf("--spec-draft-n-max") + 1]).toBe("4");
+    expect(
+      qwen4EnginePlan.args[qwen4EnginePlan.args.indexOf("--spec-draft-sampling") + 1],
+    ).toBe("probabilistic");
+    expect(qwen4EnginePlan.args[qwen4EnginePlan.args.indexOf("-ctk") + 1]).toBe("f16");
+    await qwen4Engine.dispose();
+
+    // Qwen3.8-27B with verified on-disk DFlash2 -> prefers draft-dflash2 n=15 over built-in MTP n=3
+    const qwen27DflashPath = join(dir, "Qwen3.8-27B-DFlash2-Q4_K_M.gguf");
+    await writeFile(qwen27DflashPath, "stub-27b-dflash2");
+    const qwen27Plan = recommendModelRunPlan(hw32, qwen27Catalog.model, {
+      modelsDir: dir,
+      capabilities: caps,
+    });
+    expect(qwen27Plan.activeSpecType).toBe("draft-dflash2");
+    expect(qwen27Plan.cliArgs[qwen27Plan.cliArgs.indexOf("-md") + 1]).toBe(qwen27DflashPath);
+    expect(qwen27Plan.cliArgs[qwen27Plan.cliArgs.indexOf("--spec-draft-n-max") + 1]).toBe("15");
+    expect(qwen27Plan.cliArgs[qwen27Plan.cliArgs.indexOf("--spec-draft-sampling") + 1]).toBe(
+      "probabilistic",
+    );
   });
 });
