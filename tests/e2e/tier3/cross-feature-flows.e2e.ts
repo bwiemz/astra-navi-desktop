@@ -393,6 +393,7 @@ interface SnapshotUndoManagerLike {
     reason: string;
     workspace?: string;
   }): Promise<{ snapshotId: string }>;
+  recordPostChange(snapshotId: string): Promise<unknown>;
   undo(snapshotId: string): Promise<{ ok: boolean; restoredPaths: string[] }>;
 }
 
@@ -1661,6 +1662,7 @@ describe("EM5 Tier 3 — Cross-Feature Pairwise Flows (F01–F20)", () => {
       reason: "f08 mutation",
     });
     await writeFile(safeFile, "mutated", "utf8");
+    await snapMgr.recordPostChange(snap.snapshotId);
     const undo = await snapMgr.undo(snap.snapshotId);
     expect(undo.ok).toBe(true);
     expect(await readFile(safeFile, "utf8")).toBe("initial-mount-data");
