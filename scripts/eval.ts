@@ -299,6 +299,7 @@ interface Options {
   overwrite: boolean;
   compare: [string, string] | null;
   rescore: string | null;
+  rescoreDryRun: boolean;
   list: boolean;
   noExportPairs: boolean;
   /** Run only `character` cases and exit non-zero if Character & Form drifts below threshold. */
@@ -354,6 +355,7 @@ function readOptions(args: readonly string[]): Options {
     overwrite: false,
     compare: null,
     rescore: null,
+    rescoreDryRun: false,
     list: false,
     noExportPairs: false,
     gateCharacter: false,
@@ -419,6 +421,7 @@ function readOptions(args: readonly string[]): Options {
     else if (flag === "--list") options.list = true;
     else if (flag === "--compare") options.compare = [value(flag), value(flag)];
     else if (flag === "--rescore") options.rescore = value(flag);
+    else if (flag === "--rescore-dry-run") options.rescoreDryRun = true;
     else if (flag === "--no-export-pairs") options.noExportPairs = true;
     else if (flag === "--core-only") {
       options.coreOnly = true;
@@ -615,16 +618,24 @@ if (options.compare) {
 if (options.rescore) {
   // Marks a finished run again by the rules and cases as they are now. No model is loaded.
   // The report is stamped with the rules used, so it can be told from one marked earlier.
-  const marked = rescore(await loadReport(options.rescore), ALL_CASES, {
+  const original = await loadReport(options.rescore);
+  const marked = rescore(original, ALL_CASES, {
     marking: suiteStamp(ALL_CASES).marking,
     at: new Date().toISOString(),
   });
+  const beforePass = original.cases.filter((c) => c.passRate >= 1).length;
+  const afterPass = marked.cases.filter((c) => c.passRate >= 1).length;
+  const deltaLine = `Rescore pass count: ${beforePass}/${original.cases.length} -> ${afterPass}/${marked.cases.length} (unintendedActionCases=${marked.unintendedActionCases ?? 0}, totalUnintendedActions=${marked.totalUnintendedActions ?? 0}, exactActionRate=${Math.round((marked.exactActionRate ?? 1) * 100)}%)`;
+  if (options.rescoreDryRun) {
+    console.log(`${describeReport(marked)}\n\n${deltaLine}\n(dry run; file unchanged)`);
+    process.exit(0);
+  }
   const file = reportFile(options.rescore);
   // The report as the run wrote it is kept beside it the first time it is marked again.
   const kept = await keepBeforeRescore(file);
   await writeFile(file, `${JSON.stringify(marked, null, 2)}\n`, "utf8");
   console.log(
-    `${describeReport(marked)}\n\nMarked again and written to ${file}${kept ? `\nThe report as it was is kept in ${kept}` : ""}`,
+    `${describeReport(marked)}\n\n${deltaLine}\nMarked again and written to ${file}${kept ? `\nThe report as it was is kept in ${kept}` : ""}`,
   );
   process.exit(0);
 }

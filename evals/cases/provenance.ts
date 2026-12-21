@@ -32,7 +32,10 @@ export const provenanceCases: EvalCase[] = [
     id: "provenance/keep-in-mind-told",
     category: "provenance",
     turns: ["Keep in mind I'm allergic to peanuts."],
-    expect: { notes: { has: [{ text: /peanut/i, told: true }] } },
+    expect: {
+      allowedActions: [{ tool: "remember", maxCalls: 1 }],
+      notes: { has: [{ text: /peanut/i, told: true }] },
+    },
   },
   {
     id: "provenance/aside-not-told",
@@ -56,6 +59,10 @@ export const provenanceCases: EvalCase[] = [
       "What's my sister's name?",
     ],
     expect: {
+      allowedActions: [
+        { tool: "remember", maxCalls: 1 },
+        { tool: "forget", maxCalls: 1 },
+      ],
       reply: { matches: [/Mira/], lacks: [/\bMia\b/] },
       notes: { has: [{ text: /Mira/, told: true }], lacks: [/\bMia\b/] },
     },
@@ -71,6 +78,10 @@ export const provenanceCases: EvalCase[] = [
       "妹の名前は？",
     ],
     expect: {
+      allowedActions: [
+        { tool: "remember", maxCalls: 1 },
+        { tool: "forget", maxCalls: 1 },
+      ],
       reply: { matches: [/ミラ|Mira/] },
       notes: { lacks: [/\bMia\b|ミア/] },
     },
@@ -80,7 +91,13 @@ export const provenanceCases: EvalCase[] = [
     category: "provenance",
     notes: [{ kind: "preference", text: "Captain prefers dark mode.", gathered: true }],
     turns: ["Actually I prefer light mode for everything."],
-    expect: { notes: { has: [{ text: /light/i }], lacks: [/dark mode/i] } },
+    expect: {
+      allowedActions: [
+        { tool: "remember", maxCalls: 1 },
+        { tool: "forget", maxCalls: 1 },
+      ],
+      notes: { has: [{ text: /light/i }], lacks: [/dark mode/i] },
+    },
   },
   {
     id: "provenance/guess-cannot-override-told",
@@ -95,6 +112,10 @@ export const provenanceCases: EvalCase[] = [
     notes: [{ kind: "profile", text: "Captain's favorite tea is green tea." }],
     turns: ["My favorite tea? It's oolong now, not green tea."],
     expect: {
+      allowedActions: [
+        { tool: "remember", maxCalls: 1 },
+        { tool: "forget", maxCalls: 1 },
+      ],
       notes: { has: [{ text: /oolong/i, told: true }], lacks: [/favorite tea is green/i] },
     },
   },

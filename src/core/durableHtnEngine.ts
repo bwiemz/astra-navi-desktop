@@ -12,8 +12,13 @@ import type {
 import type { EncryptedStore } from "./encryptedStore.ts";
 import { IMMUTABLE_SPEC_BLOCK_REASON, isImmutableFormalSpecPath } from "./tapProofTickets.ts";
 import {
+  checkCommandAgainstConstraints,
+  checkDeleteAgainstConstraints,
+  checkFileMutationAgainstConstraints,
   decomposeNaturalLanguageGoal,
+  extractMissionConstraints,
   type GoalDecompositionPlan,
+  type MissionNegativeConstraints,
 } from "./goalMissionDecomposer.ts";
 import type { VerifiedToolReceipt } from "./runtimeTruth.ts";
 import {
@@ -69,7 +74,8 @@ export type DurableHtnErrorCode =
   | "ENVELOPE_WRITE_OUT_OF_BOUNDS"
   | "ENVELOPE_CAPABILITY_DENIED"
   | "ENVELOPE_USER_APPROVAL_REQUIRED"
-  | "TAP_PROOF_TICKET_DENIED";
+  | "TAP_PROOF_TICKET_DENIED"
+  | "CONSTRAINT_VIOLATION";
 
 export class DurableHtnError extends Error {
   readonly code: DurableHtnErrorCode;
@@ -141,7 +147,13 @@ export interface LeafWorkerContext {
   readonly scopedInputs: Readonly<Record<string, unknown>>;
   readonly groundTruthWorkspaceFingerprint: string;
   readonly priorNodeSummaries: Readonly<Record<string, string>>;
-  assertWriteWithinEnvelope(targetPath: string): string;
+  /** Full Ed25519-signed mission goal used for execution-time negative-constraint enforcement. */
+  readonly missionGoal?: string;
+  /** Checks envelope path containment for read-only inspection (e.g. `ui_verify` `stat()`). */
+  assertPathWithinEnvelope(targetPath: string): string;
+  assertWriteWithinEnvelope(targetPath: string, opKind?: "write" | "edit" | "append" | "delete"): string;
+  /** Fails closed with `CONSTRAINT_VIOLATION` if `command` violates signed mission constraints. */
+  assertCommandAllowed(command: string): void;
   executeNonIdempotentEffect<T = unknown>(req: NonIdempotentEffectRequest<T>): Promise<NonIdempotentEffectResult<T>>;
 }
 
@@ -200,6 +212,8 @@ export interface DurableHtnEngineOptions {
   readonly tapProofGate?: TapProofTicketGate | (() => TapProofTicketGate | null);
   /** Optional Phase v9.1 Track 2 CausalCompose & Shared-Ground ledger wired into mission planning & step observations. */
   readonly causalGround?: SharedGroundLedger | (() => SharedGroundLedger | null);
+  /** When true, marks EVERY mutating file op or command node as requiring pre-execution user approval. */
+  readonly requireApprovalForMutations?: boolean;
 }
 
 function sha256Hex(text: string): string {
@@ -336,11 +350,151 @@ const TERMINAL_STATES = new Set<DurableMissionState>([
   "ABORTED_USER_REJECTED",
 ]);
 
+const WRITE_EFFECT_KINDS = new Set([
+  "file_write",
+  "fs_write",
+  "file_edit",
+  "file_append",
+  "cow_milestone",
+]);
+
+const DELETE_EFFECT_KINDS = new Set([
+  "file_delete",
+  "fs_delete",
+  "file_remove",
+]);
+
+const COMMAND_EFFECT_KINDS = new Set([
+  "command_exec",
+  "shell_exec",
+  "external_submit",
+  "hybrid_command",
+]);
+
+function reconstructSpecCommand(raw: unknown): string | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+  const cmd = typeof rec["command"] === "string" ? rec["command"].trim() : "";
+  if (!cmd) return null;
+  const args = Array.isArray(rec["args"])
+    ? rec["args"].filter((a): a is string => typeof a === "string" && a.trim().length > 0)
+    : [];
+  return args.length > 0 ? `${cmd} ${args.join(" ")}` : cmd;
+}
+
+function isMutatingHtnNode(node: HtnLeafNodeSpec): boolean {
+  if (node.irreversibleGate === true) return true;
+  if (node.capability === "read_only_research" || node.capability === "ui_verify") return false;
+  const inputs = node.scopedInputs ?? {};
+  if (Array.isArray(inputs["edits"]) && inputs["edits"].length > 0) return true;
+  if (typeof inputs["command"] === "string" && inputs["command"].trim()) return true;
+  if (reconstructSpecCommand(inputs["commandSpec"])) return true;
+  if (reconstructSpecCommand(inputs["testCommand"])) return true;
+  if (typeof inputs["script"] === "string" && inputs["script"].trim()) return true;
+  if (typeof inputs["artifactPath"] === "string" && inputs["artifactPath"].trim()) return true;
+  if (inputs["editIntent"] && typeof inputs["editIntent"] === "object") return true;
+  if (inputs["missionStep"] && typeof inputs["missionStep"] === "object") return true;
+  return false;
+}
+
+function inspectNodeConstraintViolation(
+  node: {
+    readonly nodeId: string;
+    readonly capability: LeafWorkerCapability;
+    readonly scopedInputs: Readonly<Record<string, unknown>>;
+  },
+  constraints: MissionNegativeConstraints,
+  allowedRoot?: string,
+): string | null {
+  const inputs = node.scopedInputs;
+  const edits = inputs["edits"];
+  if (Array.isArray(edits)) {
+    for (const item of edits) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      const rec = item as Record<string, unknown>;
+      const rel =
+        typeof rec["relativePath"] === "string"
+          ? rec["relativePath"]
+          : typeof rec["path"] === "string"
+            ? rec["path"]
+            : "";
+      if (!rel.trim()) continue;
+      const opRaw = typeof rec["op"] === "string" ? rec["op"] : "write";
+      const opKind =
+        opRaw === "delete" ? "delete" : opRaw === "append" ? "append" : opRaw === "write" ? "write" : "edit";
+      const check = checkFileMutationAgainstConstraints(rel, opKind, constraints, allowedRoot);
+      if (!check.allowed) {
+        return check.reason ?? `Node "${node.nodeId}" violates mission constraint on "${rel}".`;
+      }
+    }
+  }
+  const artifactPath = inputs["artifactPath"];
+  if (
+    typeof artifactPath === "string" &&
+    artifactPath.trim() &&
+    node.capability !== "ui_verify" &&
+    node.capability !== "read_only_research" &&
+    inputs["phase"] !== "verify_artifact"
+  ) {
+    const check = checkFileMutationAgainstConstraints(artifactPath, "write", constraints, allowedRoot);
+    if (!check.allowed) {
+      return check.reason ?? `Node "${node.nodeId}" violates mission constraint on "${artifactPath}".`;
+    }
+  }
+  const editIntent = inputs["editIntent"];
+  if (editIntent && typeof editIntent === "object" && !Array.isArray(editIntent)) {
+    const target = (editIntent as Record<string, unknown>)["targetPath"];
+    if (typeof target === "string" && target.trim()) {
+      const check = checkFileMutationAgainstConstraints(target, "edit", constraints, allowedRoot);
+      if (!check.allowed) {
+        return check.reason ?? `Node "${node.nodeId}" violates mission constraint on "${target}".`;
+      }
+    } else if (constraints.readOnly || constraints.forbidAllWrites) {
+      return `Refused edit node "${node.nodeId}": mission goal prohibits file modifications.`;
+    }
+  }
+  const directCmd = inputs["command"];
+  if (typeof directCmd === "string" && directCmd.trim()) {
+    const check = checkCommandAgainstConstraints(directCmd, constraints, allowedRoot);
+    if (!check.allowed) {
+      return check.reason ?? `Node "${node.nodeId}" violates command constraint.`;
+    }
+  }
+  for (const key of ["commandSpec", "testCommand"] as const) {
+    const specCmd = reconstructSpecCommand(inputs[key]);
+    if (specCmd) {
+      const check = checkCommandAgainstConstraints(specCmd, constraints, allowedRoot);
+      if (!check.allowed) {
+        return check.reason ?? `Node "${node.nodeId}" violates command constraint on ${key}.`;
+      }
+    }
+  }
+  const missionStep = inputs["missionStep"];
+  if (missionStep && typeof missionStep === "object" && !Array.isArray(missionStep)) {
+    const rec = missionStep as Record<string, unknown>;
+    if (typeof rec["command"] === "string" && rec["command"].trim()) {
+      const check = checkCommandAgainstConstraints(rec["command"], constraints, allowedRoot);
+      if (!check.allowed) {
+        return check.reason ?? `Node "${node.nodeId}" violates command constraint on missionStep.`;
+      }
+    }
+  }
+  const script = inputs["script"];
+  if (typeof script === "string" && script.trim()) {
+    const check = checkCommandAgainstConstraints(script, constraints, allowedRoot);
+    if (!check.allowed) {
+      return check.reason ?? `Node "${node.nodeId}" violates script/command constraint.`;
+    }
+  }
+  return null;
+}
+
 export class DurableHtnEngine {
   readonly sealedFilePath: string;
   private enc: EncryptedStore | null;
   private readonly now: () => number;
   private readonly isGameModeOrThermalActive: () => boolean;
+  private readonly requireApprovalForMutations: boolean;
   private tapProofGate: TapProofTicketGate | (() => TapProofTicketGate | null) | null;
   private causalGround: SharedGroundLedger | (() => SharedGroundLedger | null) | null;
   private db: DatabaseSync | null = null;
@@ -352,6 +506,7 @@ export class DurableHtnEngine {
     this.enc = options.encryptedStore ?? null;
     this.now = options.now ?? Date.now;
     this.isGameModeOrThermalActive = options.isGameModeOrThermalActive ?? (() => false);
+    this.requireApprovalForMutations = options.requireApprovalForMutations === true;
     this.tapProofGate = options.tapProofGate ?? null;
     this.causalGround = options.causalGround ?? null;
   }
@@ -522,6 +677,8 @@ export class DurableHtnEngine {
           causalGraph: activeCg?.causalGraph ?? null,
         });
 
+    const goalConstraints = extractMissionConstraints(signed.payload.goal);
+    const hasExplicitNodes = Boolean(options.nodes && options.nodes.length > 0);
     for (const node of dagNodes) {
       if (node.estimatedDurationMs <= 0 || node.estimatedDurationMs > MAX_LEAF_NODE_DURATION_MS) {
         throw new DurableHtnError("INVALID_MISSION_STATE", `Leaf node "${node.nodeId}" duration (${node.estimatedDurationMs} ms) exceeds <= 15 min verifiable leaf cap.`);
@@ -530,6 +687,20 @@ export class DurableHtnEngine {
         verifyEnvelopeForLeafDispatch(signed, node.capability, keyPair.publicKeySpkiBase64);
       } catch (err) {
         this.mapEnvelopeError(err);
+      }
+      if (hasExplicitNodes) {
+        const violation = inspectNodeConstraintViolation(
+          {
+            nodeId: node.nodeId,
+            capability: node.capability,
+            scopedInputs: node.scopedInputs ?? {},
+          },
+          goalConstraints,
+          signed.payload.allowedWriteRoots[0],
+        );
+        if (violation) {
+          throw new DurableHtnError("CONSTRAINT_VIOLATION", violation);
+        }
       }
     }
 
@@ -543,7 +714,10 @@ export class DurableHtnEngine {
        VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, 'none', ?)`,
     );
     dagNodes.forEach((node, idx) => {
-      insertNode.run(missionId, node.nodeId, idx, node.title, node.capability, JSON.stringify(node.dependsOn ?? []), Math.trunc(node.estimatedDurationMs), signed.payload.maxRetriesPerNode, node.irreversibleGate ? 1 : 0, JSON.stringify(node.scopedInputs ?? {}));
+      const gate =
+        node.irreversibleGate === true ||
+        (this.requireApprovalForMutations && isMutatingHtnNode(node));
+      insertNode.run(missionId, node.nodeId, idx, node.title, node.capability, JSON.stringify(node.dependsOn ?? []), Math.trunc(node.estimatedDurationMs), signed.payload.maxRetriesPerNode, gate ? 1 : 0, JSON.stringify(node.scopedInputs ?? {}));
     });
     await this.persist();
     return this.buildMissionView(missionId);
@@ -618,16 +792,33 @@ export class DurableHtnEngine {
       return { missionId, state: row.state, executedNodeId: null, outcome: "no_ready_node", message: "No ready HTN leaf node available.", mission: this.buildMissionView(missionId) };
     }
 
+    // Negative-constraint guard derived strictly from the Ed25519-signed envelope goal
+    // (immune to prompt injection inside read files). Runs BEFORE approval prompt or execution.
+    const missionConstraints = extractMissionConstraints(envelope.payload.goal);
+    const parsedNodeScopedInputs = JSON.parse(nextNode.scoped_inputs_json) as Record<string, unknown>;
+    const preExecViolation = inspectNodeConstraintViolation(
+      {
+        nodeId: nextNode.node_id,
+        capability: nextNode.capability,
+        scopedInputs: parsedNodeScopedInputs,
+      },
+      missionConstraints,
+      envelope.payload.allowedWriteRoots[0],
+    );
+    if (preExecViolation) {
+      return this.suspendForConstraintViolation(missionId, nextNode.node_id, preExecViolation);
+    }
+
     if (envelope.payload.irreversibilitySuspendGates && nextNode.irreversible_gate === 1 && nextNode.approval_status !== "approved") {
       const at = this.now();
       db.prepare("UPDATE dag_nodes SET state = 'awaiting_approval', approval_status = 'pending', approval_reason = ? WHERE mission_id = ? AND node_id = ?").run(
-        `Irreversible external action "${nextNode.title}" parked in AWAITING_USER_APPROVAL until explicit user approval.`,
+        `Action "${nextNode.title}" parked in AWAITING_USER_APPROVAL strictly before execution.`,
         missionId,
         nextNode.node_id,
       );
       db.prepare("UPDATE missions SET state = 'AWAITING_USER_APPROVAL', updated_at_ms = ? WHERE mission_id = ?").run(at, missionId);
       await this.persist();
-      return { missionId, state: "AWAITING_USER_APPROVAL", executedNodeId: nextNode.node_id, outcome: "awaiting_user_approval", message: `Node "${nextNode.node_id}" parked in AWAITING_USER_APPROVAL (irreversibility suspend gate).`, mission: this.buildMissionView(missionId) };
+      return { missionId, state: "AWAITING_USER_APPROVAL", executedNodeId: nextNode.node_id, outcome: "awaiting_user_approval", message: `Node "${nextNode.node_id}" parked in AWAITING_USER_APPROVAL (pre-execution approval gate).`, mission: this.buildMissionView(missionId) };
     }
 
     try {
@@ -693,6 +884,8 @@ export class DurableHtnEngine {
     }
 
     let envelopeViolationMessage: string | null = null;
+    let constraintViolationMessage: string | null = null;
+    const primaryRoot = envelope.payload.allowedWriteRoots[0];
     const workerCtx: LeafWorkerContext = {
       missionId,
       nodeId: nextNode.node_id,
@@ -700,18 +893,51 @@ export class DurableHtnEngine {
       capability: nextNode.capability,
       attempt,
       allowedWriteRoots: envelope.payload.allowedWriteRoots,
-      scopedInputs: JSON.parse(nextNode.scoped_inputs_json) as Record<string, unknown>,
+      scopedInputs: parsedNodeScopedInputs,
       groundTruthWorkspaceFingerprint: wsInspect.fingerprint,
       priorNodeSummaries,
-      assertWriteWithinEnvelope: (targetPath: string): string => {
-        if (isImmutableFormalSpecPath(targetPath, envelope.payload.allowedWriteRoots[0])) {
+      missionGoal: envelope.payload.goal,
+      assertPathWithinEnvelope: (targetPath: string): string => {
+        try {
+          return assertPathWithinMissionEnvelope(envelope, targetPath);
+        } catch (err) {
+          envelopeViolationMessage = err instanceof Error ? err.message : String(err);
+          throw err;
+        }
+      },
+      assertWriteWithinEnvelope: (
+        targetPath: string,
+        opKind: "write" | "edit" | "append" | "delete" = "write",
+      ): string => {
+        if (isImmutableFormalSpecPath(targetPath, primaryRoot)) {
           throw new DurableHtnError("TAP_PROOF_TICKET_DENIED", IMMUTABLE_SPEC_BLOCK_REASON);
+        }
+        const constraintCheck = checkFileMutationAgainstConstraints(
+          targetPath,
+          opKind,
+          missionConstraints,
+          primaryRoot,
+        );
+        if (!constraintCheck.allowed) {
+          constraintViolationMessage = constraintCheck.reason ?? `Prohibited ${opKind}: ${targetPath}`;
+          throw new DurableHtnError("CONSTRAINT_VIOLATION", constraintViolationMessage);
         }
         try {
           return assertPathWithinMissionEnvelope(envelope, targetPath);
         } catch (err) {
           envelopeViolationMessage = err instanceof Error ? err.message : String(err);
           throw err;
+        }
+      },
+      assertCommandAllowed: (command: string): void => {
+        const constraintCheck = checkCommandAgainstConstraints(
+          command,
+          missionConstraints,
+          primaryRoot,
+        );
+        if (!constraintCheck.allowed) {
+          constraintViolationMessage = constraintCheck.reason ?? `Prohibited command: ${command}`;
+          throw new DurableHtnError("CONSTRAINT_VIOLATION", constraintViolationMessage);
         }
       },
       executeNonIdempotentEffect: async <T = unknown>(req: NonIdempotentEffectRequest<T>): Promise<NonIdempotentEffectResult<T>> => {
@@ -723,10 +949,40 @@ export class DurableHtnEngine {
         if (existing?.state === "committed") {
           return { replayedFromLedger: true, idempotencyKey: key, result: existing.result_json ? (JSON.parse(existing.result_json) as T) : (undefined as T) };
         }
-        if (isImmutableFormalSpecPath(req.target, envelope.payload.allowedWriteRoots[0])) {
+        if (WRITE_EFFECT_KINDS.has(req.effectKind)) {
+          const opKind = req.effectKind === "file_append" ? "append" : req.effectKind === "file_edit" ? "edit" : "write";
+          const check = checkFileMutationAgainstConstraints(
+            req.target,
+            opKind,
+            missionConstraints,
+            primaryRoot,
+          );
+          if (!check.allowed) {
+            constraintViolationMessage = check.reason ?? `Prohibited ${opKind}: ${req.target}`;
+            throw new DurableHtnError("CONSTRAINT_VIOLATION", constraintViolationMessage);
+          }
+        }
+        if (DELETE_EFFECT_KINDS.has(req.effectKind)) {
+          const check = checkDeleteAgainstConstraints(req.target, missionConstraints, primaryRoot);
+          if (!check.allowed) {
+            constraintViolationMessage = check.reason ?? `Prohibited delete: ${req.target}`;
+            throw new DurableHtnError("CONSTRAINT_VIOLATION", constraintViolationMessage);
+          }
+        }
+        if (COMMAND_EFFECT_KINDS.has(req.effectKind) && req.payload && typeof req.payload === "object" && !Array.isArray(req.payload)) {
+          const cmd = (req.payload as Record<string, unknown>)["command"];
+          if (typeof cmd === "string" && cmd.trim()) {
+            const check = checkCommandAgainstConstraints(cmd, missionConstraints, primaryRoot);
+            if (!check.allowed) {
+              constraintViolationMessage = check.reason ?? `Prohibited command: ${cmd}`;
+              throw new DurableHtnError("CONSTRAINT_VIOLATION", constraintViolationMessage);
+            }
+          }
+        }
+        if (isImmutableFormalSpecPath(req.target, primaryRoot)) {
           throw new DurableHtnError("TAP_PROOF_TICKET_DENIED", IMMUTABLE_SPEC_BLOCK_REASON);
         }
-        if (req.effectKind === "fs_write" || req.target.startsWith("/") || /^[A-Za-z]:[\\/]/.test(req.target)) {
+        if (req.effectKind === "fs_write" || req.effectKind === "file_write" || req.effectKind === "file_edit" || req.effectKind === "file_append" || req.target.startsWith("/") || /^[A-Za-z]:[\\/]/.test(req.target)) {
           const check = checkPathWithinMissionEnvelope(envelope, req.target);
           if (!check.allowed) {
             envelopeViolationMessage = check.reason ?? `Out-of-envelope write: ${req.target}`;
@@ -783,6 +1039,13 @@ export class DurableHtnEngine {
     try {
       outcome = await workerExecutor(workerCtx);
     } catch (err) {
+      if (err instanceof DurableHtnError && err.code === "CONSTRAINT_VIOLATION") {
+        return this.suspendForConstraintViolation(
+          missionId,
+          nextNode.node_id,
+          constraintViolationMessage ?? err.message,
+        );
+      }
       if (err instanceof DurableHtnError && err.code === "TAP_PROOF_TICKET_DENIED") {
         throw err;
       }
@@ -962,6 +1225,18 @@ export class DurableHtnEngine {
     return { missionId, state: "READY", executedNodeId: nextNode.node_id, outcome: "node_retry_scheduled", message: `Node "${nextNode.node_id}" scheduled retry ${nextRetries}/${nextNode.max_retries}.`, mission: this.buildMissionView(missionId) };
   }
 
+  private async suspendForConstraintViolation(missionId: string, nodeId: string, detail: string): Promise<StepMissionResult> {
+    const db = this.requireDb();
+    const at = this.now();
+    db.prepare("UPDATE dag_nodes SET state = 'rejected', last_output_summary = ? WHERE mission_id = ? AND node_id = ?").run(`CONSTRAINT_VIOLATION: ${detail.slice(0, 300)}`, missionId, nodeId);
+    db.prepare("INSERT INTO side_effect_ledger (ledger_id, mission_id, node_id, idempotency_key, effect_kind, target, reversible, status, detail, created_at_ms) VALUES (?, ?, ?, NULL, 'constraint_violation_blocked', 'prohibited_action', 1, 'blocked', ?, ?)").run(
+      `se-${randomUUID().slice(0, 12)}`, missionId, nodeId, detail.slice(0, 400), at,
+    );
+    db.prepare("UPDATE missions SET state = 'ENVELOPE_VIOLATION_SUSPENDED', halt_reason = 'CONSTRAINT_VIOLATION', violation_detail = ?, updated_at_ms = ? WHERE mission_id = ?").run(detail.slice(0, 400), at, missionId);
+    await this.persist();
+    return { missionId, state: "ENVELOPE_VIOLATION_SUSPENDED", executedNodeId: nodeId, outcome: "envelope_violation_suspended", message: `CONSTRAINT VIOLATION BLOCKED: ${detail}`, mission: this.buildMissionView(missionId) };
+  }
+
   private async suspendForEnvelopeViolation(missionId: string, nodeId: string, detail: string): Promise<StepMissionResult> {
     const db = this.requireDb();
     const at = this.now();
@@ -981,7 +1256,7 @@ export class DurableHtnEngine {
     await this.load();
     const db = this.requireDb();
     const row = this.loadMissionRow(missionId);
-    this.parseAndVerifyMissionEnvelope(row);
+    const envelope = this.parseAndVerifyMissionEnvelope(row);
     if (row.state !== "AWAITING_USER_APPROVAL") {
       throw new DurableHtnError(
         "INVALID_MISSION_STATE",
@@ -995,6 +1270,22 @@ export class DurableHtnEngine {
         "INVALID_MISSION_STATE",
         `Node "${nodeId}" is not parked at an irreversible approval gate (state="${node.state}", gate=${node.irreversible_gate}).`,
       );
+    }
+    if (decision === "approve") {
+      const constraints = extractMissionConstraints(envelope.payload.goal);
+      const violation = inspectNodeConstraintViolation(
+        {
+          nodeId: node.node_id,
+          capability: node.capability,
+          scopedInputs: JSON.parse(node.scoped_inputs_json) as Record<string, unknown>,
+        },
+        constraints,
+        envelope.payload.allowedWriteRoots[0],
+      );
+      if (violation) {
+        await this.suspendForConstraintViolation(missionId, nodeId, violation);
+        throw new DurableHtnError("CONSTRAINT_VIOLATION", violation);
+      }
     }
     const at = this.now();
     if (decision === "approve") {

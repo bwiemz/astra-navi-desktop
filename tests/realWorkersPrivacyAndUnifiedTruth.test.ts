@@ -166,6 +166,14 @@ describe("Track 1 — Real production mission workers (zero simulated execution)
         expect(m1.elapsedVirtualMs).toBeLessThan(60_000);
         expect(m1.tokensUsed).toBe(0);
 
+        const s2Park = await htn.stepMission("m-real-exec");
+        expect(s2Park.code).toBe("AWAITING_USER_APPROVAL");
+        expect(existsSync(join(workspaceDir, "real-output.txt"))).toBe(false);
+        await htn.resolveApproval({
+          missionId: "m-real-exec",
+          nodeId: "n-cmd",
+          decision: "approve",
+        });
         const s2 = await htn.stepMission("m-real-exec");
         expect(s2.ok).toBe(true);
         expect(existsSync(join(workspaceDir, "real-output.txt"))).toBe(true);
@@ -173,6 +181,14 @@ describe("Track 1 — Real production mission workers (zero simulated execution)
           "verified-by-real-worker",
         );
 
+        const s3Park = await htn.stepMission("m-real-exec");
+        expect(s3Park.code).toBe("AWAITING_USER_APPROVAL");
+        expect(existsSync(join(workspaceDir, "build-proof.json"))).toBe(false);
+        await htn.resolveApproval({
+          missionId: "m-real-exec",
+          nodeId: "n-artifact",
+          decision: "approve",
+        });
         const s3 = await htn.stepMission("m-real-exec");
         expect(s3.ok).toBe(true);
         expect(existsSync(join(workspaceDir, "build-proof.json"))).toBe(true);
@@ -207,6 +223,9 @@ describe("Track 1 — Real production mission workers (zero simulated execution)
           getExclusionPolicy: () => exclusion,
           getSubWorkerPool: () => pool,
         });
+        const badCmdPark = await engine.stepMission("m-real-fail", realExec);
+        expect(badCmdPark.state).toBe("AWAITING_USER_APPROVAL");
+        await engine.resolveApproval("m-real-fail", "n-bad-cmd", "approve");
         const badCmd = await engine.stepMission("m-real-fail", realExec);
         expect(badCmd.outcome).toBe("node_retry_scheduled");
 

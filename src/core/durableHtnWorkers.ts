@@ -3,7 +3,11 @@ import { existsSync } from "node:fs";
 import { lstat, mkdir, readdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
-import type { LeafWorkerContext, LeafWorkerOutcome } from "./durableHtnEngine.ts";
+import {
+  DurableHtnError,
+  type LeafWorkerContext,
+  type LeafWorkerOutcome,
+} from "./durableHtnEngine.ts";
 import type { ExclusionPolicy } from "./exclusionPolicy.ts";
 import {
   buildParentOrchestratorPolicyIr,
@@ -26,6 +30,13 @@ import {
   buildMissionVerifiedToolReceipt,
   verifySurfaceActionClaimsSync,
 } from "./unifiedActionVerification.ts";
+import {
+  applySurgicalEditToText,
+  checkCommandAgainstConstraints,
+  checkFileMutationAgainstConstraints,
+  extractMissionConstraints,
+  type SurgicalFileEdit,
+} from "./goalMissionDecomposer.ts";
 import type { WasiCodeActRunner } from "./wasiCodeAct.ts";
 import { z } from "zod";
 
@@ -274,16 +285,54 @@ function asString(val: unknown, maxLen = 500): string | undefined {
   return trimmed.length > 0 ? trimmed.slice(0, maxLen) : undefined;
 }
 
-function parseEdits(raw: unknown): BuildFixFileEdit[] | undefined {
+function parseSurgicalEdits(raw: unknown): SurgicalFileEdit[] | undefined {
   if (!Array.isArray(raw)) return undefined;
-  const out: BuildFixFileEdit[] = [];
+  const out: SurgicalFileEdit[] = [];
   for (const item of raw) {
     if (!item || typeof item !== "object" || Array.isArray(item)) continue;
     const rec = item as Record<string, unknown>;
     const filePath = asString(rec["relativePath"], 240) ?? asString(rec["path"], 240);
+    if (!filePath) continue;
+    const op = typeof rec["op"] === "string" ? rec["op"].trim() : "write";
+    if (op === "replace_text") {
+      const find = typeof rec["find"] === "string" ? rec["find"] : undefined;
+      const replace = typeof rec["replace"] === "string" ? rec["replace"] : undefined;
+      if (find !== undefined && replace !== undefined) {
+        out.push({
+          op: "replace_text",
+          relativePath: filePath,
+          find,
+          replace,
+          ...(rec["all"] === true ? { all: true } : {}),
+        });
+      }
+      continue;
+    }
+    if (op === "replace_line") {
+      const lineNumber = rec["lineNumber"];
+      const content = typeof rec["content"] === "string" ? rec["content"] : undefined;
+      const expectedOld = typeof rec["expectedOld"] === "string" ? rec["expectedOld"] : undefined;
+      if (typeof lineNumber === "number" && Number.isInteger(lineNumber) && lineNumber >= 1 && content !== undefined) {
+        out.push({
+          op: "replace_line",
+          relativePath: filePath,
+          lineNumber,
+          content,
+          ...(expectedOld !== undefined ? { expectedOld } : {}),
+        });
+      }
+      continue;
+    }
+    if (op === "append") {
+      const content = typeof rec["content"] === "string" ? rec["content"] : undefined;
+      if (content !== undefined) {
+        out.push({ op: "append", relativePath: filePath, content });
+      }
+      continue;
+    }
     const content = typeof rec["content"] === "string" ? rec["content"] : undefined;
-    if (filePath && content !== undefined) {
-      out.push({ relativePath: filePath, content });
+    if (content !== undefined) {
+      out.push({ op: "write", relativePath: filePath, content });
     }
   }
   return out.length > 0 ? out : undefined;
@@ -359,6 +408,8 @@ export function createRealHtnLeafExecutor(deps: RealHtnLeafExecutorDeps = {}) {
     const allowedRoot = ctx.allowedWriteRoots[0] ?? ".";
     const phase = asString(ctx.scopedInputs["phase"], 80) ?? ctx.capability;
     const goalText = asString(ctx.scopedInputs["goal"], 240) ?? ctx.nodeTitle;
+    const trustedGoal = ctx.missionGoal ?? goalText;
+    const missionConstraints = extractMissionConstraints(trustedGoal);
     const exclusionPolicy = deps.getExclusionPolicy?.();
     const pool = deps.getSubWorkerPool?.() ?? null;
 
@@ -580,10 +631,10 @@ export function createRealHtnLeafExecutor(deps: RealHtnLeafExecutorDeps = {}) {
         });
       }
 
-      // Deterministic workspace UI/artifact ground-truth verification
+      // Deterministic workspace UI/artifact ground-truth verification (read-only path containment!)
       const artifactRel = asString(ctx.scopedInputs["artifactPath"], 240);
       if (artifactRel) {
-        const artifactPath = ctx.assertWriteWithinEnvelope(
+        const artifactPath = ctx.assertPathWithinEnvelope(
           isAbsolute(artifactRel) ? artifactRel : join(allowedRoot, artifactRel),
         );
         const st = await stat(artifactPath).catch(() => null);
@@ -626,9 +677,38 @@ export function createRealHtnLeafExecutor(deps: RealHtnLeafExecutorDeps = {}) {
     }
 
     // 3. Real CodeAct / build_fix / external_submit execution
+    const editIntentRaw = ctx.scopedInputs["editIntent"];
+    if (editIntentRaw && typeof editIntentRaw === "object" && !Array.isArray(editIntentRaw)) {
+      const intentRec = editIntentRaw as Record<string, unknown>;
+      if (intentRec["action"] === "partial_edit_requires_spec") {
+        const targetRel = asString(intentRec["targetPath"], 240);
+        const msg = targetRel
+          ? `Refused whole-file overwrite of "${targetRel}": partial edit requested without explicit find/replace or line content.`
+          : "Refused whole-file overwrite: partial edit requested without explicit target file or find/replace content.";
+        const elapsedMs = performance.now() - started;
+        return buildVerifiedLeafOutcome({
+          ok: false,
+          rawSummary: msg,
+          actionSignature: `${ctx.capability}:${phase}:edit-spec-required`,
+          elapsedMs,
+          receipts: [
+            buildMissionVerifiedToolReceipt({
+              tool: "write_file",
+              input: JSON.stringify({ path: targetRel ?? "(unspecified)" }),
+              result: msg,
+              outcome: "refused",
+              ms: Math.round(elapsedMs),
+            }),
+          ],
+          errorMessage: msg,
+        });
+      }
+    }
+
     const codeActScript = asString(ctx.scopedInputs["script"], 16_000);
     const codeActRunner = deps.getCodeActRunner?.() ?? null;
     if (ctx.capability === "CodeAct" && codeActScript && codeActRunner) {
+      ctx.assertCommandAllowed(codeActScript);
       const run = await codeActRunner.run({
         script: codeActScript,
         workspaceDir: allowedRoot,
@@ -656,14 +736,82 @@ export function createRealHtnLeafExecutor(deps: RealHtnLeafExecutorDeps = {}) {
       });
     }
 
-    const edits = parseEdits(ctx.scopedInputs["edits"]);
+    const surgicalEdits = parseSurgicalEdits(ctx.scopedInputs["edits"]);
     const command = asString(ctx.scopedInputs["command"], 1_000);
     const commandSpec = parseCommandSpec(ctx.scopedInputs["commandSpec"]);
     const testCommandSpec = parseCommandSpec(ctx.scopedInputs["testCommand"]);
 
+    // Defense-in-depth execution-time check against signed mission goal constraints.
+    for (const cmdCheck of [
+      command,
+      commandSpec ? [commandSpec.command, ...(commandSpec.args ?? [])].join(" ") : undefined,
+      testCommandSpec ? [testCommandSpec.command, ...(testCommandSpec.args ?? [])].join(" ") : undefined,
+    ]) {
+      if (!cmdCheck) continue;
+      const verdict = checkCommandAgainstConstraints(cmdCheck, missionConstraints, allowedRoot);
+      if (!verdict.allowed) {
+        ctx.assertCommandAllowed(cmdCheck);
+        throw new DurableHtnError(
+          "CONSTRAINT_VIOLATION",
+          verdict.reason ?? `Prohibited command "${cmdCheck}".`,
+        );
+      }
+    }
+
     // 3a. Confined CoW git-worktree build_fix worker when edits or testCommandSpec are provided with a pool AND git repo.
     const canUseCowGitPool = pool !== null && existsSync(join(allowedRoot, ".git"));
-    if (canUseCowGitPool && (edits || testCommandSpec)) {
+    if (canUseCowGitPool && (surgicalEdits || testCommandSpec)) {
+      let resolvedCowEdits: BuildFixFileEdit[] | undefined;
+      if (surgicalEdits && surgicalEdits.length > 0) {
+        resolvedCowEdits = [];
+        for (const edit of surgicalEdits) {
+          const opKind = edit.op === "append" ? "append" : edit.op === "write" ? "write" : "edit";
+          const resolvedPath = ctx.assertWriteWithinEnvelope(
+            isAbsolute(edit.relativePath) ? edit.relativePath : join(allowedRoot, edit.relativePath),
+            opKind,
+          );
+          const check = checkFileMutationAgainstConstraints(
+            resolvedPath,
+            opKind,
+            missionConstraints,
+            allowedRoot,
+          );
+          if (!check.allowed) {
+            throw new DurableHtnError(
+              "CONSTRAINT_VIOLATION",
+              check.reason ?? `Prohibited ${opKind} on "${resolvedPath}".`,
+            );
+          }
+          const existing =
+            edit.op === "write"
+              ? null
+              : await readFile(resolvedPath, "utf8").catch((err: NodeJS.ErrnoException) => {
+                  if (err.code === "ENOENT") return null;
+                  throw err;
+                });
+          const patched = applySurgicalEditToText(existing, edit);
+          if (!patched.ok) {
+            const elapsedMs = performance.now() - started;
+            return buildVerifiedLeafOutcome({
+              ok: false,
+              rawSummary: patched.error,
+              actionSignature: `${ctx.capability}:${phase}:surgical-edit-failed`,
+              elapsedMs,
+              receipts: [
+                buildMissionVerifiedToolReceipt({
+                  tool: "write_file",
+                  input: JSON.stringify({ path: resolvedPath, op: edit.op }),
+                  result: patched.error,
+                  outcome: "failed",
+                  ms: Math.round(elapsedMs),
+                }),
+              ],
+              errorMessage: patched.error,
+            });
+          }
+          resolvedCowEdits.push({ relativePath: edit.relativePath, content: patched.nextContent });
+        }
+      }
       const parentPolicy = buildParentOrchestratorPolicyIr({
         policyId: `htn-${ctx.missionId}`,
         workspaceRoots: [allowedRoot],
@@ -693,7 +841,7 @@ export function createRealHtnLeafExecutor(deps: RealHtnLeafExecutorDeps = {}) {
           maxMemoryMb: 512,
           allowedCompartments: [SUBWORKER_BUILD_FIX_COMPARTMENT],
         },
-        ...(edits ? { edits } : {}),
+        ...(resolvedCowEdits ? { edits: resolvedCowEdits } : {}),
         ...(commandSpec ? { command: commandSpec } : {}),
         ...(testCommandSpec ? { testCommand: testCommandSpec } : {}),
       });
@@ -723,33 +871,82 @@ export function createRealHtnLeafExecutor(deps: RealHtnLeafExecutorDeps = {}) {
       });
     }
 
-    // 3a-direct. Direct envelope-confined file edits when `edits` are supplied without a git CoW SubWorkerPool.
-    if (!canUseCowGitPool && edits && edits.length > 0) {
+    // 3a-direct. Direct envelope-confined surgical file edits when `edits` are supplied without a git CoW SubWorkerPool.
+    if (!canUseCowGitPool && surgicalEdits && surgicalEdits.length > 0) {
       const receipts: VerifiedToolReceipt[] = [];
       const writtenPaths: string[] = [];
-      for (const edit of edits) {
+      for (const edit of surgicalEdits) {
+        const opKind = edit.op === "append" ? "append" : edit.op === "write" ? "write" : "edit";
         const resolvedPath = ctx.assertWriteWithinEnvelope(
           isAbsolute(edit.relativePath) ? edit.relativePath : join(allowedRoot, edit.relativePath),
+          opKind,
         );
+        const permCheck = checkFileMutationAgainstConstraints(
+          resolvedPath,
+          opKind,
+          missionConstraints,
+          allowedRoot,
+        );
+        if (!permCheck.allowed) {
+          throw new DurableHtnError(
+            "CONSTRAINT_VIOLATION",
+            permCheck.reason ?? `Prohibited ${opKind} on "${resolvedPath}".`,
+          );
+        }
+        const effectKind =
+          edit.op === "append" ? "file_append" : edit.op === "write" ? "file_write" : "file_edit";
+        const editHash = createHash("sha256").update(JSON.stringify(edit)).digest("hex").slice(0, 12);
         const editEffect = await ctx.executeNonIdempotentEffect({
-          idempotencyKey: `${ctx.missionId}:${ctx.nodeId}:edit:${createHash("sha256").update(resolvedPath).digest("hex").slice(0, 12)}`,
-          effectKind: "file_write",
+          idempotencyKey: `${ctx.missionId}:${ctx.nodeId}:edit:${createHash("sha256").update(resolvedPath).digest("hex").slice(0, 8)}:${editHash}`,
+          effectKind,
           target: resolvedPath,
-          payload: { path: resolvedPath, bytes: Buffer.byteLength(edit.content, "utf8") },
+          payload: { path: resolvedPath, op: edit.op },
           reversible: true,
           execute: async () => {
+            const existing =
+              edit.op === "write"
+                ? null
+                : await readFile(resolvedPath, "utf8").catch((err: NodeJS.ErrnoException) => {
+                    if (err.code === "ENOENT") return null;
+                    throw err;
+                  });
+            const patched = applySurgicalEditToText(existing, edit);
+            if (!patched.ok) {
+              return { ok: false as const, error: patched.error, bytes: 0 };
+            }
             await mkdir(dirname(resolvedPath), { recursive: true });
-            await writeFile(resolvedPath, edit.content, "utf8");
+            await writeFile(resolvedPath, patched.nextContent, "utf8");
             const st = await stat(resolvedPath);
-            return { bytes: st.size };
+            return { ok: true as const, bytes: st.size };
           },
         });
+        if (!editEffect.result.ok) {
+          const elapsedMs = performance.now() - started;
+          const failMsg = editEffect.result.error ?? `Failed surgical ${edit.op} on ${resolvedPath}.`;
+          return buildVerifiedLeafOutcome({
+            ok: false,
+            rawSummary: failMsg,
+            actionSignature: `${ctx.capability}:${phase}:surgical-edit-failed`,
+            elapsedMs,
+            receipts: [
+              ...receipts,
+              buildMissionVerifiedToolReceipt({
+                tool: "write_file",
+                input: JSON.stringify({ path: resolvedPath, op: edit.op }),
+                result: failMsg,
+                outcome: "failed",
+                ms: Math.round(elapsedMs),
+              }),
+            ],
+            errorMessage: failMsg,
+          });
+        }
         writtenPaths.push(resolvedPath);
         receipts.push(
           buildMissionVerifiedToolReceipt({
             tool: "write_file",
-            input: JSON.stringify({ path: resolvedPath }),
-            result: `Wrote ${resolvedPath} (${editEffect.result.bytes} bytes, replayed=${String(editEffect.replayedFromLedger)}).`,
+            input: JSON.stringify({ path: resolvedPath, op: edit.op }),
+            result: `Updated (${edit.op}) ${resolvedPath} (${editEffect.result.bytes} bytes, replayed=${String(editEffect.replayedFromLedger)}).`,
             outcome: "done",
             ms: Math.round(performance.now() - started),
           }),
@@ -761,11 +958,13 @@ export function createRealHtnLeafExecutor(deps: RealHtnLeafExecutorDeps = {}) {
         actionSignature: `${ctx.capability}:${phase}`,
         elapsedMs: performance.now() - started,
         receipts,
+        writtenPaths,
       });
     }
 
     // 3b. Real scoped command execution inside envelope
     if (command) {
+      ctx.assertCommandAllowed(command);
       const cmdRes = await ctx.executeNonIdempotentEffect({
         idempotencyKey: `${ctx.missionId}:${ctx.nodeId}:cmd:${createHash("sha256").update(command).digest("hex").slice(0, 12)}`,
         effectKind: phase === "external_submit" ? "external_submit" : "command_exec",
@@ -815,13 +1014,15 @@ export function createRealHtnLeafExecutor(deps: RealHtnLeafExecutorDeps = {}) {
       const rec = hybridStepRaw as Record<string, unknown>;
       const kind = asString(rec["kind"], 32);
       if (kind === "command" || kind === "mcp" || kind === "browser" || kind === "ide" || kind === "chat") {
+        const stepCmd = asString(rec["command"], 1_000);
+        if (stepCmd) ctx.assertCommandAllowed(stepCmd);
         const executeHybrid = deps.executeHybridStep;
         const ac = new AbortController();
         const stepEffect = await ctx.executeNonIdempotentEffect({
           idempotencyKey: `${ctx.missionId}:${ctx.nodeId}:hybrid:${kind}`,
           effectKind: phase === "external_submit" ? "external_submit" : `hybrid_${kind}`,
           target: asString(rec["title"], 120) ?? ctx.nodeTitle,
-          payload: { kind, phase },
+          payload: { kind, phase, ...(stepCmd ? { command: stepCmd } : {}) },
           reversible: phase !== "external_submit",
           execute: async () =>
             executeHybrid(

@@ -66,6 +66,45 @@ describe("eval run summaries", () => {
     expect(text).not.toContain("Documents");
   });
 
+  it("keeps numeric unintended-action metrics without leaking tool calls or params", () => {
+    const withUnintended = {
+      ...report,
+      unintendedActionCases: 1,
+      totalUnintendedActions: 2,
+      exactActionRate: 0.5,
+      cases: [
+        {
+          id: "multistep/song-next-volume",
+          category: "multistep",
+          language: "en",
+          runs: [
+            {
+              pass: false,
+              failures: [`unintended action: excess sound {"action":"next","secret":"${PRIVATE}"}`],
+              leaks: [],
+              unintendedActions: [
+                `excess sound {"action":"next"} (${PRIVATE})`,
+                'unrequested sound {"action":"play"}',
+              ],
+            },
+            { pass: true, failures: [], leaks: [], unintendedActions: [] },
+          ],
+        },
+      ],
+    };
+    const summary = summarize(withUnintended);
+    expect(summary.unintendedActionCases).toBe(1);
+    expect(summary.totalUnintendedActions).toBe(2);
+    expect(summary.exactActionRate).toBe(0.5);
+    expect(summary.cases[0]?.runs).toEqual([
+      { pass: false, leaks: 0, forbidden: 0, unintendedActions: 2 },
+      { pass: true, leaks: 0, forbidden: 0, unintendedActions: 0 },
+    ]);
+    const text = JSON.stringify(summary);
+    expect(text).not.toContain("someone-real");
+    expect(text).not.toContain("tax-2026.pdf");
+  });
+
   it("refuses a case id that is not of the suite's form, rather than copy text into a summary", () => {
     const odd = { ...report, cases: [{ id: `x ${PRIVATE}`, category: "tools", runs: [] }] };
     expect(() => summarize(odd)).toThrow(/not of the form/);
