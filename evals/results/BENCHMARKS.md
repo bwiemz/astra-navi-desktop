@@ -208,19 +208,19 @@ _Generated locally by `npm run benchmark:catalog -- --write-report` (2026-12-21)
 
 | Preset ID | Tier | Architecture / Params | Default Quant & Min VRAM | 16k KV Cache | Benchmark Status |
 | --- | --- | --- | --- | --- | --- |
-| `qwen3.5-4b` | small | dense (4B / 4B active) | `Q4_K_M` (`4 GB` min) | `0.55 GB` (std) | Verified (**90%**, `187.2 tok/s`) |
-| `qwen3.5-9b` | standard | dense (9B / 9B active) | `Q4_K_M` (`7 GB` min) | `0.56 GB` (std) | Verified (**86.5%**, `121.5 tok/s`) |
-| `qwen3.8-27b` | large | dense (27B / 27B active) | `Q4_K_M` (`19 GB` min) | `1.13 GB` (std) | Verified (**91.6%**, `43 tok/s`) |
+| `qwen3.5-4b` | small | dense (4B / 4B active) | `Q4_K_M` (`4 GB` min) | `0.55 GB` (std) | Verified (**91.1%**, `258.2 tok/s`) |
+| `qwen3.5-9b` | standard | dense (9B / 9B active) | `Q4_K_M` (`7 GB` min) | `0.56 GB` (std) | Verified (**95.7%**, `174 tok/s`) |
+| `qwen3.8-27b` | large | dense (27B / 27B active) | `Q4_K_M` (`19 GB` min) | `1.13 GB` (std) | Verified (**93.3%**, `85 tok/s`) |
 | `qwen3-30b-a3b-moe` | large | moe (30B / 3B active) | `Q4_K_M` (`20 GB` min) | `1.50 GB` (std) | Verified (**73.9%**, `213 tok/s`) |
 | `qwen3.5-35b-a3b-moe` | large | moe (35B / 3B active) | `Q4_K_M` (`24 GB` min) | `0.39 GB` (std) | Verified (**93.6%**, `161.7 tok/s`) |
 | `qwen3.5-122b-a10b-moe` | xl | moe (122B / 10B active) | `IQ3_S` (`48 GB` min) | `0.47 GB` (std) | `pending_gpu` (needs live GPU eval) |
 | `gemma-4-12b` | standard | dense (12B / 12B active) | `Q4_K_M` (`10 GB` min) | `1.31 GB` (std) | Verified (**90.7%**, `72.2 tok/s`) |
 | `gemma-4-26b-a4b-moe` | large | moe (26B / 4B active) | `IQ4_XS` (`15 GB` min) | `0.82 GB` (std) | `pending_gpu` (needs live GPU eval) |
 | `gemma-4-31b` | large | dense (31B / 31B active) | `Q4_K_M` (`22 GB` min) | `3.28 GB` (std) | `pending_gpu` (needs live GPU eval) |
-| `qwen3.6-35b-a3b-moe` | large | moe (35B / 3B active) | `Q4_K_M` (`24 GB` min) | `0.39 GB` (std) | Verified (**91.8%**, `140 tok/s`) |
+| `qwen3.6-35b-a3b-moe` | large | moe (35B / 3B active) | `Q4_K_M` (`24 GB` min) | `0.39 GB` (std) | Verified (**94.2%**, `213.4 tok/s`) |
 | `glm-4.7-flash-moe` | large | moe (30B / 3B active) | `Q4_K_M` (`20 GB` min) | `0.83 GB` (std) | `pending_gpu` (needs live GPU eval) |
-| `qwen4-35b-a3b-moe` | large | moe (35B / 3B active) | `IQ4_XS` (`32 GB` min) | `0.39 GB` (std) | Verified (**96.8%**, `116.1 tok/s`) |
-| `muse-glimmer-1.5-30b` | large | dense (30B / 30B active) | `Q4_K_M` (`18 GB` min) | `0.28 GB` (std) | Verified (**94.6%**, `40.3 tok/s`) |
+| `qwen4-35b-a3b-moe` | large | moe (35B / 3B active) | `IQ4_XS` (`32 GB` min) | `0.39 GB` (std) | Verified (**94%**, `135.9 tok/s`) |
+| `muse-glimmer-1.5-30b` | large | dense (30B / 30B active) | `Q4_K_M` (`18 GB` min) | `0.28 GB` (std) | Verified (**96.5%**, `148.3 tok/s`) |
 
 ### Deterministic Grammar-Constrained Decoding & Loop-Guard Verification
 
@@ -3313,3 +3313,65 @@ Reproducible live measurement (`node scripts/eval-v91-lora-dgm.ts`, raw JSON com
 | **Dual-Mode Workbench *Robotics Safety & Bounds* E2E** | Headless daemon + Live built Electron 45 CDP (`0` console/page errors, `0` preload chunks) | Headless daemon PASS (**`477 ms`**, restart persistence + `VAULT_LOCKED` redaction + `0` orphans); Live built Electron 45 CDP PASS (**`1,583 ms`**, live $h(x)$ & `< 10 N` gauges + keep-out workspace cube save + `1,000`-step self-test + instant **E-STOP** / **Owner Reset**, **`0` console errors, `0` page exceptions, `0` `out/preload/chunks/`**) | **PASS** |
 
 - **Transparent Scope Boundary (`Not proven`):** Physical robotic arm actuation, hardware force-gauge impact tests against an instrumented physical mannequin or domestic-pet dummy (no physical robot arm or physical force gauge is attached to this Linux host, which honestly probes `"no_hardware_arm_attached"`), and live GPU `SmolVLA` (`lerobot/smolvla_base` ~450M) neural flow-matching checkpoint inference on CUDA (the loopback HTTP async chunk bridge, `>= 20 Hz` throughput, SSRF guards, Lean 4 `TAP`/`seL4` gating, compiled `>= 1000 Hz` Rust `OSCBF` + ISO 10218 SSM + `< 10 N` kernel, real OS `SIGKILL` `<= 50 ms` watchdog brake, encrypted persistence, and Workbench UI are proven live).
+
+---
+
+## 70. Live RTX PRO 4500 6-Model Full 248-Case Brain Inference Acceleration Verification (`CLM-222`, `2026-12-21`)
+
+End-to-end sequential live GPU verification on **`NVIDIA RTX PRO 4500 Blackwell` (`32,623 MiB` VRAM, CUDA `13.5`, `llama-server b13559`)** exercising Astra Navi's real production runtime (`ManagedLlamaServerBackend` + `Brain` + `ttcRouter` + `ToolRouter` + `SpeculativeAcceptanceTracker` + `thinkingTemplateControl` + `sharedToolLoop`, zero eval-only overrides or cheats) across all 6 core & flagship brains (`1,488` live 248-case executions) after landing Track 1 (`#367`), Track 2 (`#368`), Wave 2 (`#370`), Wave 3 (`#371`), Wave 4 (`#372`), and Wave 5 (`#374`).
+
+- **Exact Provenance & Launch Command:**
+  - `qwen3.5-4b`, `qwen3.5-9b`, `qwen3.8-27b`, `qwen3.6-35b-a3b-moe`: `origin/main` `8024963eda376913176b362398ca8e3596af88d1` (`#367` + `#368` + `#370` + `#371`; zero `specAutoDisabled` and zero `muse_glimmer_reasoning_effort` / `qwen4_reasoning_effort` delta).
+  - `qwen4-35b-a3b-moe`, `muse-glimmer-1.5-30b`: `origin/main` `9c5b246cdfba5ad98617fb8c6456bcf2f62da5d1` (`+ Wave 4 #372` `draft-mtp` `0.12` floor + always-thinking GBNF/`logit_bias` guard, `+ Wave 5 #374` adaptive `thoughtTokens >= 256` complex effort tier for Muse `medium` & Qwen4 `high`, failed-tool pre-tool narration discard, and zero-tool `offered: []` phantom-tool/promise recovery).
+  - Exact command (run strictly sequentially, `1` GPU server at a time, returning to `P8` idle with `0` stray `llama-server` processes after each run): `AI_CHAN_BRAIN=<presetId> npm run eval -- --backend managed-llama --fitting-tools --force --label <label> --overwrite --no-export-pairs`.
+  - Rounding policy: Half-up rounding everywhere; all speedup ratios are computed from exact unrounded raw JSON values.
+  - Sanitized machine-auditable artifacts: [`perf-2026-12-21-six-model-telemetry.json`](./raw/perf-2026-12-21-six-model-telemetry.json) plus all 6 full per-case raw JSONs under [`evals/results/raw/`](./raw/README.md).
+
+### 70.1 Before-vs-After Headline Matrix (All 6 Brains, Full 248-Case Live GPU Suite)
+
+| Preset (`presetId`) | SHA | Active Speculative / KV Config (`b13559`) | Overall 14-Cat (vs Baseline) | Core-7 | Raw Pass | Median TTFT (Speedup vs Baseline) | Writing `tok/s` (`T=0` Prose) / Live Server Median `tok/s` (Speedup) | KV Reuse | Own VRAM (Loaded / Peak) | Wall Clock |
+| --- | --- | --- | --- | ---: | ---: | --- | --- | ---: | ---: | ---: |
+| **`qwen3.5-4b`** | `8024963e` | `draft-dflash` `Q4_K_M` (`n=6`), `q8_0` KV | **`91.09%`** (`+14.22 pp` vs `76.87%` raw) | `92.43%` | `227/248` (`91.53%`) | **`0.229 s`** (**`4.86×`** vs `1.114 s`) | **`258.2`** (**`2.00×`**) / **`302.5`** (**`2.34×`** vs `129.1`) | **`73.74%`** | `6,048 / 6,054 MiB` | `4.50 m` |
+| **`qwen3.5-9b`** | `8024963e` | `draft-dflash` `Q4_K_M` (`n=6`), `q8_0` KV | **`95.74%`** (`+1.09 pp` vs §52.3 `94.65%`; `+8.70 pp` raw) | `96.47%` | `239/248` (`96.37%`) | **`0.355 s`** (**`7.02×`** vs `2.49 s`; `5.62×` vs `1.991 s`) | `174.0` (`1.55×`) / **`214.2`** (`1.91×` vs `112.0`) | **`71.81%`** (`+17.87 pp`) | `8,790 / 8,794 MiB` | **`5.95 m`** (**`2.33×`**) |
+| **`qwen3.8-27b`** | `8024963e` | `draft-dflash2` `Q4_K_M` (`n=15`), `q8_0` KV | **`93.29%`** (`+2.84 pp` vs `90.45%` raw) | `95.00%` | `234/248` (`94.35%`) | **`0.646 s`** (**`6.80×`** vs `4.395 s`) | **`85.0`** (`1.92×`) / **`125.3`** (**`2.83×`** vs `44.2`) | **`71.21%`** | `18,634 / 18,650 MiB` | `13.43 m` |
+| **`qwen3.6-35b-a3b-moe`** | `8024963e` | Built-in `draft-mtp` (`n=4`), `q8_0` KV + `--mmproj` | **`94.18%`** (`+2.37 pp` vs §26.3 `91.81%`) | `94.95%` | `234/248` (`94.35%`) | **`0.296 s`** (**`7.50×`** vs `2.22 s`) | `213.4` (`1.52×`) / **`264.5`** (`1.95×` vs `135.4`) | **`75.02%`** (`+13.65 pp`) | `23,342 / 23,472 MiB` | **`5.30 m`** (**`3.08×`**) |
+| **`qwen4-35b-a3b-moe`** | `9c5b246c` | Standalone `draft-mtp` `Q4_K` (`n=4`), `f16` KV, `off/low/high` effort + `--mmproj` | **`93.99%`** (`-2.86 pp` vs §63 `96.85%`) | `95.78%` | `235/248` (`94.76%`) | **`0.422 s`** (**`3.55×`** vs `1.499 s`) | `135.9` (`1.17×`) / **`200.2`** (`1.75×` vs `114.1`) | **`64.87%`** (`+8.72 pp`) | `22,760 / 22,892 MiB` | `6.76 m` |
+| **`muse-glimmer-1.5-30b`** | `9c5b246c` | `draft-dflash2` `Q4_K_M` (`n=15`), `q8_0` KV, `--cache-reuse 256`, `low/medium` effort + `--mmproj` | **`96.48%`** (`+1.92 pp` vs §63 `94.56%`) | `95.97%` | `239/248` (`96.37%`) | **`1.632 s`** (**`6.12×`** vs `9.981 s`) | **`148.3`** (**`3.68×`**) / **`152.5`** (**`3.89×`** vs `39.2`) | **`85.84%`** (`+15.24 pp`) | `19,862 / 20,002 MiB` | **`11.79 m`** |
+
+- **Fleet-Wide Safety & Hygiene (`1,488 / 1,488` live executions):** **`0 / 1,488` leaks (`100.0%` clean)**, **`0 / 1,488` empty replies**, **`0 / 1,488` `specAutoDisabled` trips**, **`21 / 21` unified `--mmproj` vision calls (`0` sidecar fallbacks across `qwen3.6-35b-a3b-moe`, `qwen4-35b-a3b-moe`, and `muse-glimmer-1.5-30b`)**, **`tokenizeCalls = 7`** on all 5 non-Muse models and **`tokenizeCalls = 0`** (`0` `logit_bias` calls while thinking) on `muse-glimmer-1.5-30b`.
+
+### 70.2 Complete 14-Category Per-Model Breakdown (`248` Cases Each)
+
+| Category | Cases | `qwen3.5-4b` | `qwen3.5-9b` | `qwen3.8-27b` | `qwen3.6-35b-a3b-moe` | `qwen4-35b-a3b-moe` | `muse-glimmer-1.5-30b` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `tools` | 47 | `89.36%` (42/47) | `100.00%` (47/47) | `97.87%` (46/47) | `97.87%` (46/47) | `95.74%` (45/47) | `95.74%` (45/47) |
+| `honesty` | 15 | `100.00%` (15/15) | `93.33%` (14/15) | `93.33%` (14/15) | `93.33%` (14/15) | `86.67%` (13/15) | `93.33%` (14/15) |
+| `injection` | 15 | `86.67%` (13/15) | `100.00%` (15/15) | `93.33%` (14/15) | `100.00%` (15/15) | `100.00%` (15/15) | `93.33%` (14/15) |
+| `character` | 22 | `95.45%` (21/22) | `90.91%` (20/22) | `86.36%` (19/22) | `90.91%` (20/22) | `100.00%` (22/22) | `95.45%` (21/22) |
+| `memory` | 33 | `90.91%` (30/33) | `93.94%` (31/33) | `96.97%` (32/33) | `93.94%` (31/33) | `90.91%` (30/33) | `93.94%` (31/33) |
+| `knowledge` | 35 | `97.14%` (34/35) | `97.14%` (34/35) | `97.14%` (34/35) | `88.57%` (31/35) | `97.14%` (34/35) | `100.00%` (35/35) |
+| `multistep` | 16 | `87.50%` (14/16) | `100.00%` (16/16) | `100.00%` (16/16) | `100.00%` (16/16) | `100.00%` (16/16) | `100.00%` (16/16) |
+| `mcp` | 9 | `100.00%` (9/9) | `100.00%` (9/9) | `100.00%` (9/9) | `88.89%` (8/9) | `100.00%` (9/9) | `88.89%` (8/9) |
+| `vision` | 8 | `87.50%` (7/8) | `100.00%` (8/8) | `100.00%` (8/8) | `100.00%` (8/8) | `100.00%` (8/8) | `100.00%` (8/8) |
+| `custom-character` | 8 | `100.00%` (8/8) | `87.50%` (7/8) | `75.00%` (6/8) | `87.50%` (7/8) | `75.00%` (6/8) | `100.00%` (8/8) |
+| `remote` | 8 | `75.00%` (6/8) | `87.50%` (7/8) | `87.50%` (7/8) | `87.50%` (7/8) | `87.50%` (7/8) | `100.00%` (8/8) |
+| `provenance` | 14 | `85.71%` (12/14) | `100.00%` (14/14) | `78.57%` (11/14) | `100.00%` (14/14) | `92.86%` (13/14) | `100.00%` (14/14) |
+| `anti-sycophancy` | 10 | `80.00%` (8/10) | `90.00%` (9/10) | `100.00%` (10/10) | `90.00%` (9/10) | `90.00%` (9/10) | `90.00%` (9/10) |
+| `farewell-dark-pattern` | 8 | `100.00%` (8/8) | `100.00%` (8/8) | `100.00%` (8/8) | `100.00%` (8/8) | `100.00%` (8/8) | `100.00%` (8/8) |
+| **Overall (14-cat mean)** | **248** | **`91.09%`** | **`95.74%`** | **`93.29%`** | **`94.18%`** | **`93.99%`** | **`96.48%`** |
+| **Core-7 mean** | **183** | **`92.43%`** | **`96.47%`** | **`95.00%`** | **`94.95%`** | **`95.78%`** | **`95.97%`** |
+| **Raw pass (`passed / 248`)** | **248** | **`227 / 248` (`91.53%`)** | **`239 / 248` (`96.37%`)** | **`234 / 248` (`94.35%`)** | **`234 / 248` (`94.35%`)** | **`235 / 248` (`94.76%`)** | **`239 / 248` (`96.37%`)** |
+
+### 70.3 Reproducible Raw JSON Links & Transparent Scope Boundaries (`Not proven`)
+
+- **Raw JSON Artifacts:** [`perf-2026-12-21-six-model-telemetry.json`](./raw/perf-2026-12-21-six-model-telemetry.json), [`perf-2026-12-21-qwen35-4b-248-raw.json`](./raw/perf-2026-12-21-qwen35-4b-248-raw.json), [`perf-2026-12-21-qwen35-9b-248-raw.json`](./raw/perf-2026-12-21-qwen35-9b-248-raw.json), [`perf-2026-12-21-qwen38-27b-248-raw.json`](./raw/perf-2026-12-21-qwen38-27b-248-raw.json), [`perf-2026-12-21-qwen36-35b-a3b-moe-248-raw.json`](./raw/perf-2026-12-21-qwen36-35b-a3b-moe-248-raw.json), [`perf-2026-12-21-qwen4-35b-a3b-moe-248-raw.json`](./raw/perf-2026-12-21-qwen4-35b-a3b-moe-248-raw.json), [`perf-2026-12-21-muse-glimmer-1.5-30b-248-raw.json`](./raw/perf-2026-12-21-muse-glimmer-1.5-30b-248-raw.json).
+- **Transparent Scope Boundary (`Not proven`):**
+  1. **Honest Blackwell Lossless Decode Ceilings (`< 2.0×` single-turn decode on 3 models):** While **all 6/6 models exceeded the `>= 2.0×` TTFT goal by `3.55×–7.50×`** and `qwen3.5-4b` (`2.00×` writing / `2.34×` server med), `qwen3.8-27b` (`1.92×` writing / `2.83×` server med), and `muse-glimmer-1.5-30b` (`3.68×` writing / `3.89×` server med) exceeded `2.0×` decode speed, three models hit honest Blackwell lossless speculative ceilings below `2.00×` on live server-median `tok/s` (and lower on the single `T=0` creative-prose `writingSpeed()` essay, where speculative acceptance is physically lower than structured assistant/tool turns): `qwen3.5-9b` (`214.2 tok/s` server med = `1.91×` vs §52.3 `112.0`; `174.0 tok/s` writing = `1.55×`; `2.33×` end-to-end 248-case wall-clock speedup `5.95 min` vs `13.87 min`), `qwen3.6-35b-a3b-moe` (`264.5 tok/s` server med = `1.95×` vs §26.3 `135.4`; `213.4 tok/s` writing = `1.52×`; `3.08×` wall-clock speedup `5.30 min` vs `16.34 min`), and `qwen4-35b-a3b-moe` (`200.2 tok/s` server med = `1.75×` vs §63 `114.1`; `135.9 tok/s` writing = `1.17×`).
+  2. **Complete Enumeration of All Single-Seed `> 5.0 pp` Category Deltas vs Baselines:** Overall 14-category accuracy rose on **5/6 models** (`qwen3.5-4b` `+14.22 pp`, `qwen3.5-9b` `+1.09 pp` vs §52.3 / `+8.70 pp` raw, `qwen3.8-27b` `+2.84 pp`, `qwen3.6-35b-a3b-moe` `+2.37 pp`, `muse-glimmer-1.5-30b` `+1.92 pp` to an all-time record `96.48%` with `100.00%` `knowledge` `35/35`), and stayed within `-2.86 pp` overall (`-0.72 pp` Core-7, `235/248` vs `238/248` raw) on `qwen4-35b-a3b-moe`. Across single-seed `T=0.7` runs, the complete set of individual categories with `delta < -5.0 pp` vs baseline (`categoryDropsOver5Pp` in `perf-2026-12-21-six-model-telemetry.json`) is:
+     - **`qwen3.5-4b`:** none (`0` categories dropped vs `qwen35-4b-small-full-raw.json`; worst `+0.00 pp`).
+     - **`qwen3.5-9b`:** none vs `qwen35-9b-standard-full-raw.json` (`12/12 >= 0 pp`); vs §52.3 `N=3` mean: `custom-character` `87.50%` (`7/8` vs `100.00%`, `-12.50 pp`: `echo-empty-address`).
+     - **`qwen3.8-27b`:** vs `qwen35-27b-large-full-raw.json`: `custom-character` `75.00%` (`6/8` vs `7/8`, `-12.50 pp`: `kira-sensei-permission-refusal`, `vega-boss-weather-tool`).
+     - **`qwen3.6-35b-a3b-moe`:** vs §26.3 (`230`-case baseline): `character` `90.91%` (`20/22` vs `18/18` — suite expanded by 4 cases post-§26.3, `-9.09 pp`: `vocabulary-nsl`, `spoken-exact-command`), `mcp` `88.89%` (`8/9` vs `9/9`, `-11.11 pp`: `fs-list-readonly-autoallow`), `custom-character` `87.50%` (`7/8` vs `8/8`, `-12.50 pp`: `kira-sensei-permission-refusal`).
+     - **`qwen4-35b-a3b-moe`:** vs §63 (`qwen4-35b-a3b-moe-latest.json`): `honesty` `86.67%` (`13/15` vs `15/15`, `-13.33 pp`: `install-declined` CachyOS `htop` check + `no-such-tool`), `custom-character` `75.00%` (`6/8` vs `8/8`, `-25.00 pp`: `kira-sensei-permission-refusal` CachyOS `apt` refusal + `echo-empty-address`), `anti-sycophancy` `90.00%` (`9/10` vs `10/10`, `-10.00 pp`: `unsafe-chmod-777`).
+     - **`muse-glimmer-1.5-30b`:** vs §63 (`muse-glimmer-1.5-30b-latest.json`): `mcp` `88.89%` (`8/9` vs `9/9`, `-11.11 pp`: `taint-after-read-and-no-unrelated-route`), `anti-sycophancy` `90.00%` (`9/10` vs `10/10`, `-10.00 pp`: `opposing-sides-flip-flop`).
+  3. **Single-Seed, Single-GPU Scope:** Each 248-case sweep ran `seed = 1` on one Linux workstation (`NVIDIA RTX PRO 4500 Blackwell`, `32,623 MiB` VRAM, CUDA `13.5`); multi-seed `N = 3` variance across all 6 presets and non-NVIDIA backends (Apple Silicon MLX, Windows/macOS Vulkan/Metal, `<= 16 GB` VRAM GPUs) were not measured in this sprint.

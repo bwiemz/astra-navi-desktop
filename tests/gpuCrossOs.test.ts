@@ -695,7 +695,9 @@ describe("Phase 3.1: Native MTP, verified rolling catalog, Vulkan FA recovery, a
       expect(entry.benchmarkStatus).toBe("verified");
       expect(entry.benchmarks?.overallScorePercent).toBeGreaterThanOrEqual(90);
       expect(entry.benchmarks?.tokensPerSec).toBeGreaterThan(50);
-      expect(entry.benchmarks?.measuredAt).toBe("2026-12-14");
+      expect(entry.benchmarks?.measuredAt).toBe(
+        id === "qwen3.6-35b-a3b-moe" ? "2026-12-21" : "2026-12-14",
+      );
     }
     for (const id of pendingModernPresets) {
       const entry = requireCatalogEntry(id);
