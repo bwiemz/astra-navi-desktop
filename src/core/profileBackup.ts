@@ -1185,6 +1185,14 @@ function parseAndVerifyArchive(
       { cause: error },
     );
   }
+  if (
+    plain.byteLength > 32 * 1024 * 1024 &&
+    plain.byteLength / Math.max(1, rawGzip.byteLength) > 100
+  ) {
+    throw new Error(
+      "Invalid profile archive: decompression ratio exceeded safety limit (possible decompression bomb).",
+    );
+  }
   let rawJson: unknown;
   try {
     rawJson = JSON.parse(plain.toString("utf8"));
