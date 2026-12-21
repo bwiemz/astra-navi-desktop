@@ -5,6 +5,8 @@ import { basename, dirname, isAbsolute, join } from "node:path";
 import { z } from "zod";
 import {
   auditRollingModelCatalog,
+  auditSpeculativeDraftPins,
+  type AllowedDefaultSpdxLicense,
   type AllowedSpdxLicense,
   type CatalogPinAuditReport,
 } from "./catalogPinning.ts";
@@ -23,6 +25,12 @@ export type ModelQuantization = "IQ3_S" | "IQ4_XS" | "Q4_K_M" | "Q5_K_M" | "Q6_K
 
 export type KvCachePrecision = "f16" | "f8_e4m3" | "q8_0" | "q4_0" | "tq4" | "tq3";
 
+export type SpeculativeDraftSpecType =
+  | "draft-simple"
+  | "draft-dflash"
+  | "draft-dflash2"
+  | "draft-mtp";
+
 export interface SpeculativeDraftModel {
   id: "qwen3.5-0.8b" | "qwen3.5-2b" | "qwen3.5-4b";
   family: "qwen3.5";
@@ -30,6 +38,13 @@ export interface SpeculativeDraftModel {
   vramGb: number;
   maxTargetParamsB: number;
   expectedSpeedup: number;
+  specType?: SpeculativeDraftSpecType;
+  upstreamRevision?: string;
+  url?: string;
+  sizeBytes?: number;
+  sha256?: string;
+  spdxLicense?: AllowedDefaultSpdxLicense;
+  recommendedDraftMax?: number;
 }
 
 export const DRAFT_MODELS: readonly SpeculativeDraftModel[] = [
@@ -40,6 +55,13 @@ export const DRAFT_MODELS: readonly SpeculativeDraftModel[] = [
     vramGb: 0.75,
     maxTargetParamsB: 14,
     expectedSpeedup: 1.85,
+    specType: "draft-simple",
+    upstreamRevision: "6ab461498e2023f6e3c1baea90a8f0fe38ab64d0",
+    url: "https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/resolve/6ab461498e2023f6e3c1baea90a8f0fe38ab64d0/Qwen3.5-0.8B-Q4_K_M.gguf",
+    sizeBytes: 532_517_120,
+    sha256: "bd258782e35f7f458f8aced1adc053e6e92e89bc735ba3be89d38a06121dc517",
+    spdxLicense: "Apache-2.0",
+    recommendedDraftMax: 5,
   },
   {
     id: "qwen3.5-2b",
@@ -48,6 +70,13 @@ export const DRAFT_MODELS: readonly SpeculativeDraftModel[] = [
     vramGb: 1.55,
     maxTargetParamsB: 32,
     expectedSpeedup: 2.15,
+    specType: "draft-simple",
+    upstreamRevision: "f6d5376be1edb4d416d56da11e5397a961aca8ae",
+    url: "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/f6d5376be1edb4d416d56da11e5397a961aca8ae/Qwen3.5-2B-Q4_K_M.gguf",
+    sizeBytes: 1_280_835_840,
+    sha256: "aaf42c8b7c3cab2bf3d69c355048d4a0ee9973d48f16c731c0520ee914699223",
+    spdxLicense: "Apache-2.0",
+    recommendedDraftMax: 5,
   },
   {
     id: "qwen3.5-4b",
@@ -56,8 +85,329 @@ export const DRAFT_MODELS: readonly SpeculativeDraftModel[] = [
     vramGb: 2.9,
     maxTargetParamsB: 120,
     expectedSpeedup: 2.4,
+    specType: "draft-simple",
+    upstreamRevision: "e87f176479d0855a907a41277aca2f8ee7a09523",
+    url: "https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/e87f176479d0855a907a41277aca2f8ee7a09523/Qwen3.5-4B-Q4_K_M.gguf",
+    sizeBytes: 2_740_937_888,
+    sha256: "00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4",
+    spdxLicense: "Apache-2.0",
+    recommendedDraftMax: 5,
   },
 ];
+
+export interface PinnedSpeculativeDraftAsset {
+  readonly id: string;
+  readonly label: string;
+  readonly family: string;
+  readonly specType: SpeculativeDraftSpecType;
+  readonly fileName: string;
+  readonly upstreamRevision: string;
+  readonly url: string;
+  readonly sizeBytes: number;
+  readonly sha256: string;
+  readonly spdxLicense: AllowedDefaultSpdxLicense;
+  /** Approximate total GPU VRAM overhead (weights + draft KV + scratch) in GiB. */
+  readonly vramGb: number;
+  /** Minimum total GPU VRAM (GiB) required before auto-enabling this GPU draft asset (never <= 8 GB). */
+  readonly minTotalVramGb: number;
+  /** Recommended `--spec-draft-n-max` token lookahead for this lossless drafter. */
+  readonly recommendedDraftMax: number;
+  /** Optional greedy draft probability threshold (`--spec-draft-p-min`) when using autoregressive drafts. */
+  readonly recommendedDraftPMin?: number;
+  /** Priority rank (higher wins when multiple compatible verified drafts exist on disk). */
+  readonly priority: number;
+  /** Target model presetIds / filename patterns that share an exact lossless vocabulary with this draft. */
+  readonly targetPresetIds: readonly string[];
+  readonly targetFilePatterns: readonly RegExp[];
+  readonly notes: string;
+}
+
+/**
+ * Commit-pinned, permissive OSI SPDX (`Apache-2.0` / `MIT`) lossless speculative decoding draft
+ * and block-diffusion (`dFlash` / `dFlash2`) / MTP sidecar GGUF assets verified on Hugging Face.
+ */
+export const PINNED_SPECULATIVE_DRAFT_ASSETS: readonly PinnedSpeculativeDraftAsset[] = [
+  {
+    id: "dflash-qwen3.5-4b",
+    label: "Qwen3.5 4B DFlash Drafter (Q4_K_M)",
+    family: "Qwen3.5",
+    specType: "draft-dflash",
+    fileName: "qwen35-4b-dflash-Q4_K_M.gguf",
+    upstreamRevision: "a79bafa7f383f8627f925250f547fe1ebbc43ff6",
+    url: "https://huggingface.co/Anbeeld/Qwen3.5-4B-DFlash-GGUF/resolve/a79bafa7f383f8627f925250f547fe1ebbc43ff6/qwen35-4b-dflash-Q4_K_M.gguf",
+    sizeBytes: 381_456_064,
+    sha256: "83586a63eab58b4ef9dd1d72de667738fcedb289e97d98d01d8df66f23df610f",
+    spdxLicense: "Apache-2.0",
+    vramGb: 2.6,
+    minTotalVramGb: 10,
+    recommendedDraftMax: 6,
+    priority: 100,
+    targetPresetIds: ["qwen3.5-4b"],
+    targetFilePatterns: [/qwen3\.5[-_.\s]?4b/i],
+    notes: "Apache-2.0 DFlash lossless parallel block drafter for Qwen3.5 4B (RTX PRO 4500 measured 394.9 tok/s, 2.1-3.1x).",
+  },
+  {
+    id: "dflash-qwen3.5-9b",
+    label: "Qwen3.5 9B DFlash Drafter (Q4_K_M)",
+    family: "Qwen3.5",
+    specType: "draft-dflash",
+    fileName: "qwen3.5-9b-dflash-Q4_K_M.gguf",
+    upstreamRevision: "b3db2fbcd58c68d4471f0f69182b389296b0d3de",
+    url: "https://huggingface.co/onion515/Qwen3.5-9B-DFlash-GGUF/resolve/b3db2fbcd58c68d4471f0f69182b389296b0d3de/qwen3.5-9b-dflash-Q4_K_M.gguf",
+    sizeBytes: 765_960_384,
+    sha256: "d9999163059b9ae0e87b0f503d76451d922b5483c981d9afae250d82804b5f0d",
+    spdxLicense: "Apache-2.0",
+    vramGb: 3.0,
+    minTotalVramGb: 12,
+    recommendedDraftMax: 6,
+    priority: 100,
+    targetPresetIds: ["qwen3.5-9b"],
+    targetFilePatterns: [/qwen3\.5[-_.\s]?9b/i],
+    notes: "Apache-2.0 DFlash lossless parallel block drafter for Qwen3.5 9B (RTX PRO 4500 measured 302.2 tok/s, 2.5-2.7x).",
+  },
+  {
+    id: "dflash-qwen3.8-27b",
+    label: "Qwen3.8 27B DFlash-2 Drafter (Q4_K_M)",
+    family: "Qwen3.8",
+    specType: "draft-dflash2",
+    fileName: "Qwen3.8-27B-DFlash2-Q4_K_M.gguf",
+    upstreamRevision: "2d9571f8ce46e151f61c6499c99dee6079e1d610",
+    url: "https://huggingface.co/z-lab/Qwen3.8-27B-DFlash2-GGUF/resolve/2d9571f8ce46e151f61c6499c99dee6079e1d610/Qwen3.8-27B-DFlash2-Q4_K_M.gguf",
+    sizeBytes: 1_143_006_816,
+    sha256: "1a25c56858e1ebe93f2718ac1d49d1151f9323325c1bbfd6209370f4db131ebd",
+    spdxLicense: "Apache-2.0",
+    vramGb: 2.5,
+    minTotalVramGb: 24,
+    recommendedDraftMax: 15,
+    priority: 100,
+    targetPresetIds: ["qwen3.8-27b"],
+    targetFilePatterns: [/qwen3\.8[-_.\s]?27b/i],
+    notes: "Official Apache-2.0 z-lab/incoai DFlash-2 lossless parallel block drafter for Qwen3.8 27B (RTX PRO 4500 measured 171.1 tok/s, 3.9x).",
+  },
+  {
+    id: "dflash-muse-glimmer-1.5-30b",
+    label: "Muse Glimmer 1.5 30B DFlash-2 Drafter (Q4_K_M)",
+    family: "MuseGlimmer",
+    specType: "draft-dflash2",
+    fileName: "dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf",
+    upstreamRevision: "ed6648bec6218743a833b54606b4ab8a6fce0d87",
+    url: "https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF/resolve/ed6648bec6218743a833b54606b4ab8a6fce0d87/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf",
+    sizeBytes: 1_883_987_232,
+    sha256: "06617fd223cfaaa9ced6eb06d926a63e28b91f3ddfe9601de39933203f0e4be9",
+    spdxLicense: "Apache-2.0",
+    vramGb: 2.9,
+    minTotalVramGb: 24,
+    recommendedDraftMax: 15,
+    priority: 100,
+    targetPresetIds: ["muse-glimmer-1.5-30b"],
+    targetFilePatterns: [/muse[-_.\s]?glimmer[-_.\s]?1\.5(?:[-_.\s]?30b)?/i],
+    notes: "Official Apache-2.0 DFlash-2 lossless parallel block drafter for Muse Glimmer 1.5 30B (RTX PRO 4500 measured 176.3 tok/s, 4.4x).",
+  },
+  {
+    id: "mtp-qwen4-35b-a3b",
+    label: "Qwen4 35B-A3B Standalone MTP Head (Q4_K)",
+    family: "Qwen4-MoE",
+    specType: "draft-mtp",
+    fileName: "mtp-Qwen4-35B-A3B-Q4_K.gguf",
+    upstreamRevision: "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+    url: "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3260a77d6f04ad2a5b227b1915b6a1d148140fad/MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf",
+    sizeBytes: 1_578_429_920,
+    sha256: "7f8c0bb48b83d2cb25bc97d1106c6d751a8be588ef8dd4a109b18b15e86e33aa",
+    spdxLicense: "Apache-2.0",
+    vramGb: 1.85,
+    minTotalVramGb: 24,
+    recommendedDraftMax: 4,
+    priority: 100,
+    targetPresetIds: ["qwen4-35b-a3b-moe"],
+    targetFilePatterns: [/qwen4[-_.\s]?35b[-_.\s]?a3b/i],
+    notes: "Apache-2.0 standalone Qwen4 35B-A3B MTP head (n=4 + f16 KV + probabilistic; RTX PRO 4500 measured 252.8 tok/s, 2.18x).",
+  },
+  {
+    id: "qwen3.5-0.8b-draft",
+    label: "Qwen3.5 0.8B Tight-VRAM Draft for 4B (Q4_K_M)",
+    family: "Qwen3.5",
+    specType: "draft-simple",
+    fileName: "Qwen3.5-0.8B-Q4_K_M.gguf",
+    upstreamRevision: "6ab461498e2023f6e3c1baea90a8f0fe38ab64d0",
+    url: "https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/resolve/6ab461498e2023f6e3c1baea90a8f0fe38ab64d0/Qwen3.5-0.8B-Q4_K_M.gguf",
+    sizeBytes: 532_517_120,
+    sha256: "bd258782e35f7f458f8aced1adc053e6e92e89bc735ba3be89d38a06121dc517",
+    spdxLicense: "Apache-2.0",
+    vramGb: 0.75,
+    minTotalVramGb: 10,
+    recommendedDraftMax: 5,
+    recommendedDraftPMin: 0.5,
+    priority: 60,
+    targetPresetIds: ["qwen3.5-4b"],
+    targetFilePatterns: [/qwen3\.5[-_.\s]?4b/i],
+    notes: "Tight-VRAM Apache-2.0 Qwen3.5-0.8B fallback draft strictly for Qwen3.5 4B (198-298 tok/s); never paired with 9B/27B/35B where autoregressive 0.8B regresses throughput.",
+  },
+];
+
+/** Minimum OS/compositor VRAM safety reserve (GiB) kept free before admitting a GPU draft model. */
+export const SPECULATIVE_DRAFT_VRAM_RESERVE_GB = 1.5;
+
+/** Looks up a pinned speculative draft catalog entry by exact GGUF basename (case-insensitive). */
+export function findPinnedSpeculativeDraftByFileName(
+  fileNameOrPath: string | null | undefined,
+): PinnedSpeculativeDraftAsset | null {
+  if (!fileNameOrPath) return null;
+  const target = basename(fileNameOrPath).toLowerCase();
+  return (
+    PINNED_SPECULATIVE_DRAFT_ASSETS.find((entry) => entry.fileName.toLowerCase() === target) ??
+    null
+  );
+}
+
+export interface ResolvedSpeculativeDraftMatch {
+  readonly asset: PinnedSpeculativeDraftAsset;
+  readonly draftPath: string;
+  readonly onDisk: boolean;
+  readonly fitsVram: boolean;
+  readonly requiredFreeVramBytes: number;
+  readonly specType: SpeculativeDraftSpecType;
+  readonly recommendedDraftMax: number;
+  readonly recommendedDraftPMin?: number;
+  readonly expectedSha256: string;
+  readonly reason: string;
+}
+
+/**
+ * Resolves the highest-priority compatible pinned lossless draft model (`dFlash` / `dFlash2` /
+ * standalone `MTP` / same-family `Qwen3.5-0.8B`) for `targetModel`, checking on-disk availability
+ * in `modelsDir` and enforcing strict VRAM headroom guards (`<= 8 GB` cards never load GPU drafts).
+ */
+export function resolveSpeculativeDraftForModel(
+  targetModel:
+    | string
+    | Partial<Pick<BrainModel, "id" | "fileName" | "label" | "vramGb" | "totalParamsB">>
+    | null
+    | undefined,
+  modelsDir: string,
+  freeVramBytes: number | null,
+  options?: {
+    totalVramBytes?: number | null;
+    requireOnDisk?: boolean;
+    allowedSpecTypes?: readonly SpeculativeDraftSpecType[];
+    fileExists?: (path: string) => boolean;
+  },
+): ResolvedSpeculativeDraftMatch | null {
+  if (!targetModel) return null;
+  const exists = options?.fileExists ?? existsSync;
+  const requireOnDisk = options?.requireOnDisk !== false;
+  const allowedSet = options?.allowedSpecTypes ? new Set(options.allowedSpecTypes) : null;
+
+  let presetId = "";
+  let fileName: string;
+  let label: string;
+  let targetVramGb = 0;
+
+  if (typeof targetModel === "string") {
+    const hit = findCatalogEntry(targetModel) ?? findCatalogEntry(basename(targetModel));
+    if (hit) {
+      presetId = hit.presetId;
+      fileName = hit.model.fileName;
+      label = hit.model.label;
+      targetVramGb = hit.model.vramGb;
+    } else {
+      fileName = basename(targetModel);
+      label = targetModel;
+    }
+  } else {
+    fileName = targetModel.fileName ? basename(targetModel.fileName) : "";
+    label = targetModel.label ?? "";
+    targetVramGb = targetModel.vramGb ?? 0;
+    const hit =
+      (fileName ? findCatalogEntry(fileName) : null) ??
+      (fileName
+        ? ROLLING_MODEL_CATALOG.find(
+            (e) => e.model.fileName.toLowerCase() === fileName.toLowerCase(),
+          ) ?? null
+        : null);
+    if (hit) {
+      presetId = hit.presetId;
+      if (!targetVramGb) targetVramGb = hit.model.vramGb;
+    }
+  }
+
+  const haystack = `${presetId} ${fileName} ${label}`.trim();
+  if (!haystack) return null;
+
+  const totalVramGb =
+    typeof options?.totalVramBytes === "number" &&
+    Number.isFinite(options.totalVramBytes) &&
+    options.totalVramBytes > 0
+      ? options.totalVramBytes / MODELS_GIB
+      : null;
+
+  // Hard VRAM guard: <= 8 GB cards (<= 8.5 GiB) must NEVER load a GPU draft model (fall back to zero-VRAM ngram-mod).
+  const tightEightGbCard = totalVramGb !== null && totalVramGb <= 8.5;
+
+  const matching = PINNED_SPECULATIVE_DRAFT_ASSETS.filter((asset) => {
+    if (allowedSet && !allowedSet.has(asset.specType)) return false;
+    // Never pair a model with itself as its own draft!
+    if (fileName && asset.fileName.toLowerCase() === fileName.toLowerCase()) return false;
+    if (presetId && asset.targetPresetIds.includes(presetId)) return true;
+    return asset.targetFilePatterns.some((re) => re.test(haystack));
+  }).sort((a, b) => b.priority - a.priority || a.vramGb - b.vramGb);
+
+  let bestUnavailable: ResolvedSpeculativeDraftMatch | null = null;
+
+  for (const asset of matching) {
+    const draftPath = join(modelsDir, asset.fileName);
+    const onDisk = Boolean(modelsDir) && exists(draftPath);
+    const requiredFreeVramBytes = Math.round(
+      (asset.vramGb + SPECULATIVE_DRAFT_VRAM_RESERVE_GB) * MODELS_GIB,
+    );
+    const meetsTotalFloor =
+      !tightEightGbCard &&
+      (totalVramGb === null || totalVramGb >= asset.minTotalVramGb - 0.5) &&
+      (freeVramBytes !== null ||
+        totalVramGb === null ||
+        targetVramGb <= 0 ||
+        totalVramGb >= targetVramGb + asset.vramGb + 1.0);
+    const meetsFreeBudget =
+      freeVramBytes === null
+        ? !tightEightGbCard && meetsTotalFloor
+        : Number.isFinite(freeVramBytes) && freeVramBytes >= requiredFreeVramBytes;
+    const fitsVram = meetsTotalFloor && meetsFreeBudget;
+
+    const match: ResolvedSpeculativeDraftMatch = {
+      asset,
+      draftPath,
+      onDisk,
+      fitsVram,
+      requiredFreeVramBytes,
+      specType: asset.specType,
+      recommendedDraftMax: asset.recommendedDraftMax,
+      ...(asset.recommendedDraftPMin !== undefined
+        ? { recommendedDraftPMin: asset.recommendedDraftPMin }
+        : {}),
+      expectedSha256: asset.sha256,
+      reason: !fitsVram
+        ? tightEightGbCard
+          ? `Blocked GPU draft "${asset.id}": <= 8 GB VRAM card uses zero-VRAM ngram-mod fallback.`
+          : `Insufficient free VRAM for "${asset.id}" (needs ${(requiredFreeVramBytes / MODELS_GIB).toFixed(2)} GiB free including ${SPECULATIVE_DRAFT_VRAM_RESERVE_GB.toFixed(1)} GiB reserve).`
+        : onDisk
+          ? `Matched verified on-disk ${asset.specType} draft "${asset.fileName}" (+${asset.vramGb.toFixed(2)} GiB VRAM).`
+          : `Compatible ${asset.specType} draft "${asset.fileName}" not downloaded in modelsDir.`,
+    };
+
+    if (onDisk && fitsVram) {
+      return match;
+    }
+    if (!bestUnavailable) {
+      bestUnavailable = match;
+    }
+  }
+
+  return requireOnDisk ? null : bestUnavailable;
+}
+
+/** Audits every `PINNED_SPECULATIVE_DRAFT_ASSETS` entry for commit SHAs, LFS digests, and OSI SPDX licenses. */
+export function auditSpeculativeDraftCatalogPins(): CatalogPinAuditReport {
+  return auditSpeculativeDraftPins(PINNED_SPECULATIVE_DRAFT_ASSETS);
+}
 
 const KV_PRECISION_FACTOR: Record<KvCachePrecision, number> = {
   f16: 1.0,
@@ -716,10 +1066,13 @@ export function resolveMtpLaunchConfig(
 } {
   const flashSafe = options?.flashAttentionSafe !== false;
   const preferQuantKv = options?.preferQuantizedMainKv !== false;
+  const modelTag = `${model?.fileName ?? ""} ${model?.label ?? ""}`;
+  const isQwen4 = /qwen4[-_.\s]?35b/i.test(modelTag);
+  const isQwen36 = /qwen3\.6[-_.\s]?35b/i.test(modelTag);
   const modelSupports =
     model?.supportsMtp === true ||
-    /(?:^|[-_])mtp(?:[-_.]|$)|qwen3\.6-35b-a3b|qwen3\.8-27b|glm-4\.7-flash/i.test(
-      `${model?.fileName ?? ""} ${model?.label ?? ""}`,
+    /(?:^|[-_])mtp(?:[-_.]|$)|qwen3\.6-35b-a3b|qwen3\.8-27b|qwen4[-_.\s]?35b|glm-4\.7-flash/i.test(
+      modelTag,
     );
   const enabled =
     options?.enabled === false
@@ -728,8 +1081,9 @@ export function resolveMtpLaunchConfig(
         ? true
         : modelSupports;
 
+  const defaultMtpTokens = isQwen4 ? 2 : isQwen36 ? 4 : 3;
   const mtpDraftTokens = enabled
-    ? Math.min(8, Math.max(1, Math.trunc(options?.draftTokens ?? 3)))
+    ? Math.min(8, Math.max(1, Math.trunc(options?.draftTokens ?? defaultMtpTokens)))
     : 0;
   const mainKvKeyPrecision: LlamaCliKvPrecision = preferQuantKv ? "q8_0" : "f16";
   // Never quantize V cache when Flash Attention is unavailable (prevents Vulkan crash).
@@ -1400,6 +1754,9 @@ export function listCatalogDownloadAssets(): CatalogDownloadAsset[] {
     add(vis.label, vis.modelFileName, vis.modelUrl, vis.modelSizeBytes, vis.modelSha256);
     const { fileName, url, sizeBytes, sha256 } = vis.mmproj;
     add(`${vis.label} mmproj`, fileName, url, sizeBytes, sha256);
+  }
+  for (const draft of PINNED_SPECULATIVE_DRAFT_ASSETS) {
+    add(draft.label, draft.fileName, draft.url, draft.sizeBytes, draft.sha256);
   }
   return [...byUrl.values()];
 }

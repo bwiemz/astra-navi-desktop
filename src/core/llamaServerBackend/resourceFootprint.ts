@@ -4,6 +4,7 @@ import { basename } from "node:path";
 import {
   estimateHybridKvCacheBreakdown,
   findCatalogEntry,
+  findPinnedSpeculativeDraftByFileName,
   type BrainModel,
   type LlamaCliKvPrecision,
 } from "../models.ts";
@@ -202,6 +203,14 @@ export function estimateManagedLlamaResourceFootprint(
       : 0;
 
   const isCpu = input.gpuLayers === "0";
+  const isQwen4HostRamNgram = /qwen4[-_.\s]?35b/i.test(
+    `${input.modelId ?? ""} ${basename(input.modelPath)} ${catalogModel?.label ?? ""}`,
+  );
+  // Qwen4-35B-A3B keeps its 20B n-gram embedding table (~34% of GGUF bytes, ~10.3 GiB) in host RAM
+  // automatically even at `-ngl 99` (measured 20,226 MiB own VRAM on RTX PRO 4500 with MTP).
+  const hostRamResidentWeightsBytes =
+    !isCpu && isQwen4HostRamNgram ? Math.round(modelBytes * 0.34) : 0;
+  const gpuEligibleModelBytes = Math.max(0, modelBytes - hostRamResidentWeightsBytes);
   const totalLayers =
     catalogModel?.attentionLayout?.totalLayers ??
     (isQwen3Omni ? 48 : modelBytes >= 14 * GIB ? 48 : modelBytes >= 6 * GIB ? 36 : 32);
@@ -219,10 +228,10 @@ export function estimateManagedLlamaResourceFootprint(
   let moeCpuSpillBytes = 0;
   if (!isCpu) {
     if (input.moeTensorOverride && /cpu/i.test(input.moeTensorOverride)) {
-      moeCpuSpillBytes = Math.round(modelBytes * expertFraction);
+      moeCpuSpillBytes = Math.round(gpuEligibleModelBytes * expertFraction);
     } else if (typeof input.cpuMoeLayers === "number" && input.cpuMoeLayers > 0) {
       const layerFraction = Math.min(1, input.cpuMoeLayers / Math.max(1, totalLayers));
-      moeCpuSpillBytes = Math.round(modelBytes * expertFraction * layerFraction);
+      moeCpuSpillBytes = Math.round(gpuEligibleModelBytes * expertFraction * layerFraction);
     }
   }
 
@@ -238,7 +247,7 @@ export function estimateManagedLlamaResourceFootprint(
       input.gpuLayers === "99" || !Number.isFinite(parsedNgl) || parsedNgl >= totalLayers
         ? 1
         : Math.max(0, Math.min(1, parsedNgl / Math.max(1, totalLayers)));
-    const residentAfterMoeSpill = Math.max(0, modelBytes - moeCpuSpillBytes);
+    const residentAfterMoeSpill = Math.max(0, gpuEligibleModelBytes - moeCpuSpillBytes);
     modelWeightsVramBytes = Math.round(residentAfterMoeSpill * gpuLayerFrac);
     modelWeightsRamBytes = Math.max(0, modelBytes - modelWeightsVramBytes);
   }
@@ -257,8 +266,39 @@ export function estimateManagedLlamaResourceFootprint(
     slotMultiplier: kvSlotMultiplier,
     isQwen3Omni,
   });
-  const mtpDraftKvBytes = input.mtpEnabled ? 64 * MIB : 0;
+  // Native MTP adds ~896 MiB draft KV + head scratch on 20B+ checkpoints (live RTX PRO 4500 §26: +870 MiB).
+  const mtpDraftKvBytes = input.mtpEnabled
+    ? modelBytes >= 10 * GIB || (catalogModel?.totalParamsB ?? 0) >= 20
+      ? 896 * MIB
+      : 256 * MIB
+    : 0;
   const kvCacheBytes = baseKvBytes + mtpDraftKvBytes;
+
+  // External GPU speculative draft / DFlash GGUF weights + draft KV scratch.
+  let draftModelVramBytes = 0;
+  let draftModelRamBytes = 0;
+  const draftOnGpu = !isCpu && input.draftGpuLayers !== "0" && input.draftGpuLayers !== 0;
+  if (input.draftModelPath) {
+    let rawDraftBytes = input.draftModelBytesOverride;
+    if (rawDraftBytes === undefined) {
+      try {
+        rawDraftBytes = statSync(input.draftModelPath).size;
+      } catch {
+        const pinnedDraft = findPinnedSpeculativeDraftByFileName(input.draftModelPath);
+        rawDraftBytes = pinnedDraft ? pinnedDraft.sizeBytes : 512 * MIB;
+      }
+    }
+    const pinnedDraft = findPinnedSpeculativeDraftByFileName(input.draftModelPath);
+    const draftKvScratchBytes = pinnedDraft
+      ? Math.max(128 * MIB, Math.round(pinnedDraft.vramGb * GIB - pinnedDraft.sizeBytes))
+      : 192 * MIB;
+    const totalDraftBytes = Math.max(0, Math.round(rawDraftBytes)) + draftKvScratchBytes;
+    if (draftOnGpu) {
+      draftModelVramBytes = totalDraftBytes;
+    } else {
+      draftModelRamBytes = totalDraftBytes;
+    }
+  }
 
   // Host prompt-cache RAM (`--cache-ram <MiB>`) always lives in CPU RAM.
   const cacheRamBytes = Math.max(0, Math.round(input.cacheRamMb)) * MIB;
@@ -269,6 +309,7 @@ export function estimateManagedLlamaResourceFootprint(
     ? 0
     : modelWeightsVramBytes +
       kvCacheBytes +
+      draftModelVramBytes +
       mmprojWeightsBytes +
       vitScratchBytes +
       audioEncoderScratchBytes +
@@ -281,6 +322,7 @@ export function estimateManagedLlamaResourceFootprint(
         vitScratchBytes +
         audioEncoderScratchBytes
       : modelWeightsRamBytes) +
+    draftModelRamBytes +
     cacheRamBytes +
     runtimeOverheadRamBytes;
 
@@ -292,6 +334,7 @@ export function estimateManagedLlamaResourceFootprint(
       modelWeightsRamBytes,
       moeCpuSpillBytes,
       kvCacheBytes,
+      draftModelVramBytes,
       mmprojWeightsBytes,
       vitScratchBytes,
       audioEncoderScratchBytes,

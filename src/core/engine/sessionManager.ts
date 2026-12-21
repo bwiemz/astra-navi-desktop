@@ -431,10 +431,38 @@ export function buildLlamaServerLaunchPlan(
   if (resolved.download) {
     const plan = recommendModelRunPlan(effectiveProfile, resolved.download, {
       modelPath: resolved.path,
+      modelsDir: options.modelsDir,
       requestedContextSize: options.contextSize,
       enableMtp: options.mtp?.enabled,
       mtpDraftTokens: options.mtp?.draftTokens,
       preferredBackend: options.processorOnly ? "cpu" : options.preferredBackend,
+      ...(capabilities
+        ? {
+            capabilities: {
+              supportsSpecType:
+                effectiveCaps.supportsMtp ||
+                effectiveCaps.supportsNgramMod ||
+                effectiveCaps.supportsDflash === true ||
+                effectiveCaps.supportsDflash2 === true,
+              supportsMtp: effectiveCaps.supportsMtp,
+              supportsNgramMod: effectiveCaps.supportsNgramMod,
+              supportsDraftSimple: effectiveCaps.specTypes.includes("draft-simple"),
+              supportsDflash: effectiveCaps.supportsDflash,
+              supportsDflash2: effectiveCaps.supportsDflash2,
+              supportsSpecDraftModel: true,
+              supportsSpecDraftNMax: effectiveCaps.supportsSpecDraftNMax,
+              supportsSpecDraftNMin: effectiveCaps.supportsSpecDraftNMin,
+              supportsSpecDraftPMin: effectiveCaps.supportsSpecDraftPMin,
+              supportsSpecDraftNgl: effectiveCaps.supportsSpecDraftNgl,
+              supportsSpecDraftSampling: effectiveCaps.supportsSpecDraftSampling,
+              supportsCacheTypeK: effectiveCaps.kvCacheTypes.length > 0,
+              supportsCacheTypeV: effectiveCaps.kvCacheTypes.length > 0,
+              supportsBatchSize: effectiveCaps.supportsBatchSize,
+              supportsUbatchSize: effectiveCaps.supportsUbatchSize,
+              supportsCacheReuse: effectiveCaps.supportsCacheReuse,
+            },
+          }
+        : {}),
     });
     const applied = applyExecutionEngineOverrides(plan.cliArgs);
     return {

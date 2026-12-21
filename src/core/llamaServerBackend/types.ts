@@ -22,7 +22,7 @@ import type {
   StreamDeadline,
   StreamLimits,
 } from "../llamaStreamDeadline.ts";
-import type { BrainModel, LlamaCliKvPrecision } from "../models.ts";
+import type { BrainModel, LlamaCliKvPrecision, SpeculativeDraftSpecType } from "../models.ts";
 import type { AudioTaintContext, OmniAudioInputPayload } from "../omniAudioInput.ts";
 import type { ChatSessionPromptOptions, OpenAiToolNameMap } from "../openaiBackend.ts";
 import type { DataClassification } from "../providers/types.ts";
@@ -218,8 +218,28 @@ export interface ManagedLlamaServerConfig {
   /** Native Multi-Token Prediction (`--spec-type draft-mtp --spec-draft-n-max N`). */
   enableMtp?: boolean;
   mtpDraftTokens?: number;
-  /** Optional external speculative draft GGUF (`-md`) when MTP is off. */
+  /** Optional minimum speculative draft tokens (`--spec-draft-n-min N`, probed-only). */
+  specDraftNMin?: number | null;
+  /** Optional greedy speculative draft probability floor (`--spec-draft-p-min P`, probed-only). */
+  specDraftPMin?: number | null;
+  /** Optional external speculative draft GGUF (`-md`) when MTP is off (or standalone MTP/DFlash head). */
   draftModelPath?: string | null;
+  /** Optional expected 64-hex SHA-256 of `draftModelPath`, verified fail-closed before passing `-md`. */
+  draftModelSha256?: string | null;
+  /** GPU offload layer count for external draft model (`-ngld`, defaults to `99` on GPU when VRAM fits). */
+  draftGpuLayers?: number | "all" | "auto" | "0" | null;
+  /** Logical prefill batch size (`-b`, probed-only; scaled down gracefully on `<= 8 GB` cards). */
+  batchSize?: number | null;
+  /** Physical prefill micro-batch size (`-ub`, probed-only; scaled down gracefully on `<= 8 GB` cards). */
+  ubatchSize?: number | null;
+  /** Suffix KV reuse minimum chunk (`--cache-reuse N`, probed-only; `0` or `null` disables). */
+  cacheReuseTokens?: number | null;
+  /** Optional local models directory used to auto-discover pinned lossless draft/DFlash GGUFs. */
+  modelsDir?: string | null;
+  /** Optional total GPU VRAM in bytes (used for `<= 8 GB` batch/draft VRAM budget gating). */
+  totalVramBytes?: number | null;
+  /** Optional free GPU VRAM in bytes (used for draft/MTP VRAM budget gating). */
+  freeVramBytes?: number | null;
   /** Granular MoE expert CPU offload count (`--n-cpu-moe N`, clamped 1..256). */
   cpuMoeLayers?: number | null;
   /** Explicit MoE tensor override (`-ot`, e.g. `".ffn_.*_exps.=CPU"`). */
@@ -306,7 +326,7 @@ export interface ManagedLlamaServerConfig {
   preferTurboQuant?: boolean;
   /** Opt-in Expected Attention KV compression (`--kv-compress expected-attention`) when advertised. */
   preferExpectedAttention?: boolean;
-  /** Optional explicit speculative decoding mode (`"none" | "mtp" | "eagle3" | "external_draft" | "ngram-mod" | "ngram-map-k4v" | "draft-simple" | "draft-mtp,ngram-mod"`). */
+  /** Optional speculative decoding mode (`"auto" | "none" | "mtp" | "eagle3" | "external_draft" | "ngram-mod" | "ngram-map-k4v" | "draft-simple" | "draft-dflash" | "draft-dflash2" | "draft-mtp,ngram-mod"`). */
   speculativeMode?: SpeculativeDecodingMode;
   /** Optional `--ctx-checkpoints <N>` override (defaults to `32` on DeltaNet/hybrid-linear models when supported; pass `null` to omit). */
   ctxCheckpoints?: number | null;
@@ -362,6 +382,7 @@ export const DEFAULT_MANAGED_LLAMA_SERVER_CONFIG: Readonly<ManagedLlamaServerCon
   flashAttention: true,
   kvCachePrecision: "q8_0",
   enableMtp: false,
+  speculativeMode: "auto",
   cpuMoeLayers: null,
   parallelSlots: 2,
   enableJinja: true,
@@ -408,6 +429,10 @@ export interface ManagedLlamaServerStatus {
   expectedAttentionActive?: boolean;
   eagle3Enabled?: boolean;
   activeSpecType?: string;
+  activeDraftModelPath?: string | null;
+  batchSize?: number | null;
+  ubatchSize?: number | null;
+  cacheReuseTokens?: number | null;
   hiddenStateProbeEnabled?: boolean;
   rpcEndpoints?: readonly string[];
   activeTurns?: number;
@@ -536,6 +561,10 @@ export interface LlamaServerCapabilities {
   supportsEagle3?: boolean;
   /** Probed `--spec-type draft-simple` external draft support. */
   supportsDraftSimple?: boolean;
+  /** Probed `--spec-type draft-dflash` block-diffusion drafter support. */
+  supportsDflash?: boolean;
+  /** Probed `--spec-type draft-dflash2` block-diffusion drafter support. */
+  supportsDflash2?: boolean;
   /** Probed `--spec-type ngram-mod` prompt-lookup speculative decoding support. */
   supportsNgramMod?: boolean;
   /** Probed `--spec-type ngram-map-k4v` n-gram speculative decoding support. */
@@ -546,6 +575,20 @@ export interface LlamaServerCapabilities {
   supportsCheckpointMinStep?: boolean;
   /** Probed `--spec-draft-n-max` support (current upstream flag replacing removed `--draft-max`). */
   supportsSpecDraftNMax?: boolean;
+  /** Probed `--spec-draft-n-min` support (current upstream flag replacing removed `--draft-min`). */
+  supportsSpecDraftNMin?: boolean;
+  /** Probed `--spec-draft-p-min` / `--draft-p-min` greedy draft probability threshold support. */
+  supportsSpecDraftPMin?: boolean;
+  /** Probed `--spec-draft-ngl` / `-ngld` draft GPU layer offload support. */
+  supportsSpecDraftNgl?: boolean;
+  /** Probed `--spec-draft-sampling {greedy,probabilistic}` lossless rejection sampling support. */
+  supportsSpecDraftSampling?: boolean;
+  /** Probed `-b` / `--batch-size` logical prefill batch support. */
+  supportsBatchSize?: boolean;
+  /** Probed `-ub` / `--ubatch-size` physical prefill micro-batch support. */
+  supportsUbatchSize?: boolean;
+  /** Probed `--cache-reuse` suffix KV reuse support. */
+  supportsCacheReuse?: boolean;
   /** Probed `--enable-hidden-state-probe` custom loopback SEP/Lookback Lens endpoint support. */
   supportsHiddenStateProbe?: boolean;
   /** Probed `--lora` GGUF adapter flag support. */
@@ -599,6 +642,14 @@ export interface ManagedLlamaResourceFootprintInput {
   mmprojBytesOverride?: number;
   /** True when native audio input (e.g. Qwen3-Omni 12.5 Hz AuT encoder) is active. */
   audioInputActive?: boolean;
+  /** Optional external draft/DFlash GGUF path loaded on GPU alongside the main model. */
+  draftModelPath?: string | null;
+  /** Optional draft GGUF byte size override for deterministic tests. */
+  draftModelBytesOverride?: number;
+  /** Draft model GPU layers (`"0"` keeps draft off GPU VRAM). */
+  draftGpuLayers?: number | "all" | "auto" | "0" | null;
+  /** Active speculative type (e.g. `"draft-mtp"`, `"draft-dflash"`, `"draft-simple"`, `"ngram-mod"`). */
+  specType?: string | null;
 }
 
 export interface ManagedLlamaResourceFootprint {
@@ -609,6 +660,7 @@ export interface ManagedLlamaResourceFootprint {
     modelWeightsRamBytes: number;
     moeCpuSpillBytes: number;
     kvCacheBytes: number;
+    draftModelVramBytes: number;
     mmprojWeightsBytes: number;
     vitScratchBytes: number;
     /** Working VRAM scratch for audio encoders (e.g. `640 MiB` 12.5 Hz AuT encoder on Qwen3-Omni Thinker). */
@@ -658,6 +710,22 @@ export interface ManagedLlamaServerArgsInput {
   fp4Support?: LlamaServerFp4Support | null;
   /** Optional flag indicating whether a requested FP4 GGUF artifact is locally present. */
   fp4ArtifactAvailable?: boolean;
+  /** Optional total GPU VRAM in bytes (for `<= 8 GB` batch/draft VRAM budget gating). */
+  totalVramBytes?: number | null;
+  /** Optional free GPU VRAM in bytes (for draft/MTP VRAM budget gating). */
+  freeVramBytes?: number | null;
+  /** Optional local models directory for pinned lossless draft discovery. */
+  modelsDir?: string | null;
+  /** Pre-verified (SHA-256 + symlink checked) draft GGUF path supplied by `ManagedLlamaServerBackend`. */
+  verifiedDraftModelPath?: string | null;
+  /** True when pre-spawn SHA-256 draft verification already ran (blocks unverified `modelsDir` fallback scan). */
+  draftVerificationCompleted?: boolean;
+  /** Speculative type associated with `verifiedDraftModelPath`. */
+  verifiedDraftSpecType?: SpeculativeDraftSpecType | null;
+  /** Recommended `--spec-draft-n-max` for `verifiedDraftModelPath`. */
+  verifiedDraftRecommendedMax?: number | null;
+  /** Recommended `--spec-draft-p-min` for `verifiedDraftModelPath`. */
+  verifiedDraftRecommendedPMin?: number | null;
 }
 
 export interface TokenLogprobEntry {
@@ -747,6 +815,10 @@ export interface RunningConnection {
   supportsCtxCheckpoints: boolean;
   ctxCheckpoints: number | null;
   activeSpecType: string;
+  activeDraftModelPath?: string | null;
+  batchSize?: number | null;
+  ubatchSize?: number | null;
+  cacheReuseTokens?: number | null;
   staticBasePrefixCacheActive: boolean;
   staticBasePrefixFileName: string | null;
   staticSlotCacheDir: string | null;

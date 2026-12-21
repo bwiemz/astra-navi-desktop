@@ -12,6 +12,7 @@ import {
   isMoeCpuOffloadAllowedForHostRam,
   MOE_WORKSTATION_MODELS,
   resolveMtpLaunchConfig,
+  resolveSpeculativeDraftForModel,
   selectQuantizationForBudget,
   selectSpeculativeDraft,
   type BrainModel,
@@ -21,6 +22,7 @@ import {
   type ModelQuantization,
   type SpeculativeDraftModel,
 } from "./models.ts";
+import { resolveSpeculativeDecodingArgs, type KvAndSpeculativeCapabilities } from "./kvCompression.ts";
 import { parseMacOsSysctlMemory } from "./platform/macos.ts";
 import {
   resolveVramBudgetTierId,
@@ -424,6 +426,17 @@ export function nextFallbackBackend(
 }
 
 /**
+ * Returns GPU-resident weight bytes for a model, accounting for Qwen4-35B-A3B's 20B host-RAM
+ * n-gram embedding table (~34% of GGUF bytes kept in CPU RAM automatically even at `-ngl 99`).
+ */
+function estimateGpuResidentWeightBytes(
+  model: Pick<BrainModel, "fileName" | "label" | "sizeBytes">,
+): number {
+  const isQwen4HostRamNgram = /qwen4[-_.\s]?35b/i.test(`${model.fileName ?? ""} ${model.label ?? ""}`);
+  return isQwen4HostRamNgram ? Math.round(model.sizeBytes * 0.66) : model.sizeBytes;
+}
+
+/**
  * Computes the longest supported context window that fits inside `availableVramGb` when
  * accounting for hybrid linear/sliding/MLA attention KV cache savings (e.g. Qwen3.8-27B
  * 16/64 full-attention layers unlocking 32k–64k+ context on 24 GB GPUs).
@@ -446,7 +459,7 @@ export function computeHybridMaxContext(
     IQ4_XS: 0.86,
     IQ3_S: 0.72,
   };
-  const baseWeightGb = model.sizeBytes / GIB;
+  const baseWeightGb = estimateGpuResidentWeightBytes(model) / GIB;
   const baseMult = quantMultiplier[model.quantization ?? "Q4_K_M"];
   const targetMult = quantMultiplier[quantization ?? model.quantization ?? "Q4_K_M"];
   const weightGb = (baseWeightGb / baseMult) * targetMult;
@@ -483,7 +496,9 @@ export function recommendMoeCpuOffload(
   contextSize = 16_384,
 ): MoeCpuOffloadPlan {
   const totalLayers = model.attentionLayout?.totalLayers ?? 40;
-  const totalWeightGb = model.sizeBytes / GIB;
+  const gpuWeightBytes = estimateGpuResidentWeightBytes(model);
+  const hostRamNgramGb = Math.max(0, (model.sizeBytes - gpuWeightBytes) / GIB);
+  const totalWeightGb = gpuWeightBytes / GIB;
   const kvGb =
     estimateHybridKvCacheBreakdown(model, contextSize, "q8_0").totalBytes / GIB;
   const mmprojGb = model.mmproj ? model.mmproj.sizeBytes / GIB : 0;
@@ -530,7 +545,7 @@ export function recommendMoeCpuOffload(
       tensorOverridePattern: null,
       cliFlags: [],
       estimatedVramGb: Number((totalWeightGb + kvGb + visionOverheadGb).toFixed(2)),
-      estimatedCpuRamGb: 0,
+      estimatedCpuRamGb: Number(hostRamNgramGb.toFixed(2)),
       reason: `Full MoE model (${totalWeightGb.toFixed(1)} GB + ${kvGb.toFixed(1)} GB KV${visionOverheadGb > 0 ? ` + ${visionOverheadGb.toFixed(1)} GB mmproj/ViT` : ""}) fits entirely in ${effectiveVramGb.toFixed(1)} GB VRAM.`,
     };
   }
@@ -631,11 +646,13 @@ export function recommendModelRunPlan(
   model: BrainModel,
   options?: {
     modelPath?: string;
+    modelsDir?: string;
     requestedContextSize?: number;
     enableMtp?: boolean;
     mtpDraftTokens?: number;
     preferredBackend?: "auto" | ComputeBackend;
     vulkanProbe?: VulkanFlashAttentionProbeResult;
+    capabilities?: Partial<KvAndSpeculativeCapabilities> | null;
   },
 ): {
   backend: BackendSelectionResult;
@@ -645,6 +662,9 @@ export function recommendModelRunPlan(
   hybridKvBreakdown: HybridKvCacheBreakdown;
   moeCpuOffload: MoeCpuOffloadPlan;
   mtp: ReturnType<typeof resolveMtpLaunchConfig>;
+  batchSize: number | null;
+  ubatchSize: number | null;
+  activeSpecType: string;
   cliArgs: string[];
 } {
   const backend = selectComputeBackend(profile, {
@@ -676,21 +696,115 @@ export function recommendModelRunPlan(
     : hybridFit.maxContextTokens;
   const hybridKvBreakdown = estimateHybridKvCacheBreakdown(model, contextSize, kvValuePrecision);
   const moeCpuOffload = recommendMoeCpuOffload(profile, model, contextSize);
+  const totalVramGb = profile.totalVramBytes > 0 ? profile.totalVramBytes / GIB : 0;
+  const tightEightGbCard = totalVramGb > 0 && totalVramGb <= 8.5;
+  const gpuWeightBytes =
+    backend.selectedBackend !== "cpu"
+      ? estimateGpuResidentWeightBytes(model)
+      : model.sizeBytes;
+  const modelVramGb = moeCpuOffload.enabled
+    ? moeCpuOffload.estimatedVramGb
+    : gpuWeightBytes / GIB;
+  const mtpAllowedByVram =
+    options?.enableMtp === true ||
+    (!tightEightGbCard &&
+      backend.selectedBackend !== "cpu" &&
+      (profile.totalVramBytes <= 0 ||
+        effectiveVramGb >= modelVramGb + hybridKvBreakdown.totalBytes / GIB + 1.5));
+  const qwen4F16KvBytes = /qwen4[-_.\s]?35b/i.test(`${model.fileName} ${model.label}`)
+    ? estimateHybridKvCacheBreakdown(model, contextSize, "f16").totalBytes
+    : 0;
+  const isQwen4F16Kv =
+    qwen4F16KvBytes > 0 &&
+    backend.selectedBackend !== "cpu" &&
+    (profile.totalVramBytes <= 0 ||
+      (totalVramGb >= 23.5 &&
+        (contextSize < 65_536 ||
+          effectiveVramGb >= modelVramGb + qwen4F16KvBytes / GIB + 2.0)));
   const mtp = resolveMtpLaunchConfig(model, {
-    enabled: options?.enableMtp,
+    enabled: options?.enableMtp !== undefined ? options.enableMtp : mtpAllowedByVram ? undefined : false,
     draftTokens: options?.mtpDraftTokens,
     flashAttentionSafe: backend.flashAttentionSafe,
-    preferQuantizedMainKv: kvKeyPrecision !== "f16",
+    preferQuantizedMainKv: !isQwen4F16Kv && kvKeyPrecision !== "f16",
   });
+
+  const caps = options?.capabilities ?? null;
+  const activeKvBytesForSpare = isQwen4F16Kv ? qwen4F16KvBytes : hybridKvBreakdown.totalBytes;
+  const spareFreeBytes = Math.max(
+    0,
+    (profile.freeVramBytes > 0 ? profile.freeVramBytes : profile.totalVramBytes) -
+      (gpuWeightBytes + activeKvBytesForSpare),
+  );
+  const matchedDraft =
+    backend.selectedBackend !== "cpu" && options?.modelsDir
+      ? resolveSpeculativeDraftForModel(model, options.modelsDir, spareFreeBytes, {
+          totalVramBytes: profile.totalVramBytes > 0 ? profile.totalVramBytes : null,
+          requireOnDisk: true,
+        })
+      : null;
+
+  // Align priority with ManagedLlamaServerBackend: verified on-disk DFlash/DFlash-2 beats built-in
+  // MTP (e.g. Qwen3.8-27B DFlash2 n=15 171.1 tok/s > built-in MTP n=3 110.1 tok/s), standalone MTP
+  // head upgrades built-in MTP (e.g. Qwen4 mtp-Q4_K n=4 252.8 tok/s > built-in n=2 208.5 tok/s).
+  const matchedDflashSpec =
+    options?.enableMtp !== true &&
+    matchedDraft &&
+    matchedDraft.onDisk &&
+    matchedDraft.fitsVram &&
+    (matchedDraft.specType === "draft-dflash" || matchedDraft.specType === "draft-dflash2")
+      ? resolveSpeculativeDecodingArgs({
+          mode: matchedDraft.specType,
+          draftModelPath: matchedDraft.draftPath,
+          draftTokens: matchedDraft.recommendedDraftMax,
+          draftPMin: matchedDraft.recommendedDraftPMin ?? null,
+          draftGpuLayers: 99,
+          draftSampling: "probabilistic",
+          capabilities: caps,
+        })
+      : null;
+  const useMatchedDflash =
+    matchedDflashSpec !== null &&
+    matchedDflashSpec.activeMode !== "none" &&
+    matchedDflashSpec.cliArgs.length > 0;
+  const standaloneMtpDraft =
+    !useMatchedDflash &&
+    mtp.enabled &&
+    matchedDraft &&
+    matchedDraft.onDisk &&
+    matchedDraft.fitsVram &&
+    matchedDraft.specType === "draft-mtp"
+      ? matchedDraft
+      : null;
+  const effectiveMtp = useMatchedDflash
+    ? { ...mtp, enabled: false, mtpDraftTokens: 0 }
+    : standaloneMtpDraft
+      ? {
+          ...mtp,
+          mtpDraftTokens: options?.mtpDraftTokens ?? standaloneMtpDraft.recommendedDraftMax,
+        }
+      : mtp;
+  const effectiveKvKey: LlamaCliKvPrecision = isQwen4F16Kv
+    ? "f16"
+    : effectiveMtp.enabled
+      ? effectiveMtp.mainKvKeyPrecision
+      : kvKeyPrecision;
+  const effectiveKvVal: LlamaCliKvPrecision = isQwen4F16Kv
+    ? "f16"
+    : effectiveMtp.enabled
+      ? effectiveMtp.mainKvValuePrecision
+      : kvValuePrecision;
 
   const cliArgs = buildLlamaCpp10Args({
     modelPath: options?.modelPath ?? model.fileName,
     contextSize,
     flashAttention: backend.flashAttentionSafe,
-    kvCacheKeyPrecision: mtp.enabled ? mtp.mainKvKeyPrecision : kvKeyPrecision,
-    kvCacheValuePrecision: mtp.enabled ? mtp.mainKvValuePrecision : kvValuePrecision,
-    ...(mtp.enabled
-      ? { mtpDraftTokens: mtp.mtpDraftTokens, mtpDraftKvPrecision: mtp.mtpDraftKvPrecision }
+    kvCacheKeyPrecision: effectiveKvKey,
+    kvCacheValuePrecision: effectiveKvVal,
+    ...(effectiveMtp.enabled && !standaloneMtpDraft
+      ? {
+          mtpDraftTokens: effectiveMtp.mtpDraftTokens,
+          mtpDraftKvPrecision: effectiveMtp.mtpDraftKvPrecision,
+        }
       : {}),
     ...(moeCpuOffload.enabled
       ? moeCpuOffload.strategy === "all-experts-cpu"
@@ -698,15 +812,71 @@ export function recommendModelRunPlan(
         : { moeCpuOffloadLayers: moeCpuOffload.nCpuMoeLayers }
       : {}),
   });
+  if (isQwen4F16Kv && caps?.supportsCacheTypeK !== false && caps?.supportsCacheTypeV !== false) {
+    cliArgs.push("-ctk", "f16", "-ctv", "f16");
+  }
+
+  let activeSpecType = "none";
+  if (useMatchedDflash && matchedDflashSpec) {
+    cliArgs.push(...matchedDflashSpec.cliArgs);
+    activeSpecType = matchedDflashSpec.specTypeString ?? matchedDflashSpec.activeMode;
+  } else if (standaloneMtpDraft) {
+    const mtpRes = resolveSpeculativeDecodingArgs({
+      mode: "mtp",
+      draftModelPath: standaloneMtpDraft.draftPath,
+      draftTokens: effectiveMtp.mtpDraftTokens,
+      draftGpuLayers: 99,
+      draftSampling: "probabilistic",
+      mtpDraftKvPrecision: effectiveMtp.mtpDraftKvPrecision,
+      capabilities: caps,
+    });
+    if (mtpRes.activeMode !== "none" && mtpRes.cliArgs.length > 0) {
+      cliArgs.push(...mtpRes.cliArgs);
+      activeSpecType = mtpRes.specTypeString ?? "draft-mtp";
+    }
+  } else if (effectiveMtp.enabled) {
+    activeSpecType = "draft-mtp";
+    if (caps?.supportsSpecDraftSampling === true) {
+      cliArgs.push("--spec-draft-sampling", "probabilistic");
+    }
+  } else if (matchedDraft && matchedDraft.onDisk && matchedDraft.fitsVram) {
+    const specRes = resolveSpeculativeDecodingArgs({
+      mode: matchedDraft.specType === "draft-mtp" ? "mtp" : matchedDraft.specType,
+      draftModelPath: matchedDraft.draftPath,
+      draftTokens: matchedDraft.recommendedDraftMax,
+      draftPMin: matchedDraft.recommendedDraftPMin ?? null,
+      draftGpuLayers: 99,
+      draftSampling: "probabilistic",
+      capabilities: caps,
+    });
+    if (specRes.activeMode !== "none" && specRes.cliArgs.length > 0) {
+      cliArgs.push(...specRes.cliArgs);
+      activeSpecType = specRes.specTypeString ?? specRes.activeMode;
+    }
+  }
+
+  let batchSize: number | null = null;
+  let ubatchSize: number | null = null;
+  if (backend.selectedBackend !== "cpu" && caps?.supportsBatchSize === true) {
+    batchSize = tightEightGbCard ? 1024 : 2048;
+    cliArgs.push("-b", String(batchSize));
+  }
+  if (backend.selectedBackend !== "cpu" && caps?.supportsUbatchSize === true) {
+    ubatchSize = tightEightGbCard ? 512 : 1024;
+    cliArgs.push("-ub", String(ubatchSize));
+  }
 
   return {
     backend,
     contextSize,
-    kvKeyPrecision: mtp.enabled ? mtp.mainKvKeyPrecision : kvKeyPrecision,
-    kvValuePrecision: mtp.enabled ? mtp.mainKvValuePrecision : kvValuePrecision,
+    kvKeyPrecision: effectiveKvKey,
+    kvValuePrecision: effectiveKvVal,
     hybridKvBreakdown,
     moeCpuOffload,
-    mtp,
+    mtp: effectiveMtp,
+    batchSize,
+    ubatchSize,
+    activeSpecType,
     cliArgs,
   };
 }

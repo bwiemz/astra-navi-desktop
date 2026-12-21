@@ -70,6 +70,15 @@ export interface ExecutionEngineHelpFlags {
   readonly supportsGbnf: boolean;
   readonly supportsNgramMod: boolean;
   readonly supportsSpecDraftNMax: boolean;
+  readonly supportsSpecDraftNMin?: boolean;
+  readonly supportsSpecDraftPMin?: boolean;
+  readonly supportsSpecDraftNgl?: boolean;
+  readonly supportsSpecDraftSampling?: boolean;
+  readonly supportsDflash?: boolean;
+  readonly supportsDflash2?: boolean;
+  readonly supportsBatchSize?: boolean;
+  readonly supportsUbatchSize?: boolean;
+  readonly supportsCacheReuse?: boolean;
   readonly supportsSlotSavePath: boolean;
   readonly supportsMamba3Mimo?: boolean;
   readonly supportsTitansFastWeight?: boolean;
@@ -106,6 +115,15 @@ export function parseExecutionEngineHelpOutput(helpText: string): ExecutionEngin
     supportsGbnf: hasHelpFlag(helpText, "--grammar"),
     supportsNgramMod: specTypes.includes("ngram-mod") || kvSpec.supportsNgramMod === true,
     supportsSpecDraftNMax: kvSpec.supportsSpecDraftNMax === true,
+    supportsSpecDraftNMin: kvSpec.supportsSpecDraftNMin === true,
+    supportsSpecDraftPMin: kvSpec.supportsSpecDraftPMin === true,
+    supportsSpecDraftNgl: kvSpec.supportsSpecDraftNgl === true,
+    supportsSpecDraftSampling: kvSpec.supportsSpecDraftSampling === true,
+    supportsDflash: specTypes.includes("draft-dflash") || kvSpec.supportsDflash === true,
+    supportsDflash2: specTypes.includes("draft-dflash2") || kvSpec.supportsDflash2 === true,
+    supportsBatchSize: kvSpec.supportsBatchSize === true,
+    supportsUbatchSize: kvSpec.supportsUbatchSize === true,
+    supportsCacheReuse: kvSpec.supportsCacheReuse === true,
     supportsSlotSavePath: hasHelpFlag(helpText, "--slot-save-path"),
     supportsMamba3Mimo: MAMBA3_MIMO_SERVER_FLAGS.some((f) => hasHelpFlag(helpText, f)),
     supportsTitansFastWeight: TITANS_FAST_WEIGHT_SERVER_FLAGS.some((f) => hasHelpFlag(helpText, f)),
@@ -144,6 +162,15 @@ export function unprobedExecutionEngineCapabilities(reason: string): ExecutionEn
     supportsGbnf: false,
     supportsNgramMod: false,
     supportsSpecDraftNMax: false,
+    supportsSpecDraftNMin: false,
+    supportsSpecDraftPMin: false,
+    supportsSpecDraftNgl: false,
+    supportsSpecDraftSampling: false,
+    supportsDflash: false,
+    supportsDflash2: false,
+    supportsBatchSize: false,
+    supportsUbatchSize: false,
+    supportsCacheReuse: false,
     supportsSlotSavePath: false,
     supportsMamba3Mimo: false,
     supportsTitansFastWeight: false,
@@ -202,6 +229,15 @@ export function executionEngineCapabilitiesFromLlamaCaps(
     supportsGbnf: caps.supportsGbnf === true,
     supportsNgramMod: caps.supportsNgramMod === true || specTypes.includes("ngram-mod"),
     supportsSpecDraftNMax: caps.supportsSpecDraftNMax === true,
+    supportsSpecDraftNMin: caps.supportsSpecDraftNMin === true,
+    supportsSpecDraftPMin: caps.supportsSpecDraftPMin === true,
+    supportsSpecDraftNgl: caps.supportsSpecDraftNgl === true,
+    supportsSpecDraftSampling: caps.supportsSpecDraftSampling === true,
+    supportsDflash: caps.supportsDflash === true || specTypes.includes("draft-dflash"),
+    supportsDflash2: caps.supportsDflash2 === true || specTypes.includes("draft-dflash2"),
+    supportsBatchSize: caps.supportsBatchSize === true,
+    supportsUbatchSize: caps.supportsUbatchSize === true,
+    supportsCacheReuse: caps.supportsCacheReuse === true,
     supportsSlotSavePath: caps.supportsSlotSavePath === true,
     supportsMamba3Mimo: caps.supportsMamba3Mimo === true,
     supportsTitansFastWeight: caps.supportsTitansFastWeight === true,

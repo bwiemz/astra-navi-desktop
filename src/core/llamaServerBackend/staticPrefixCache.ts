@@ -131,7 +131,7 @@ export function isDeltaNetRecurrentModel(
 ): boolean {
   if (modelMeta?.attentionLayout?.kind === "hybrid-linear") return true;
   const haystack = `${modelId ?? ""} ${modelMeta?.fileName ?? ""} ${modelMeta?.label ?? ""}`;
-  return /\bqwen[-_.\s]?3\.[568]\b|\bdeltanet\b|\bmamba\b|\brwkv\b|\bjamba\b/i.test(haystack);
+  return /\bqwen[-_.\s]?3\.[568]\b|\bqwen[-_.\s]?4\b|\bdeltanet\b|\bmamba\b|\brwkv\b|\bjamba\b/i.test(haystack);
 }
 
 /**
@@ -447,6 +447,7 @@ export function resolveManagedLlamaAutoConfig(input: {
 
 const VALID_KV_PRECISIONS: ReadonlySet<string> = new Set(["f16", "f8_e4m3", "q8_0", "q4_0"]);
 const VALID_SPEC_MODES: ReadonlySet<string> = new Set([
+  "auto",
   "none",
   "mtp",
   "eagle3",
@@ -454,6 +455,8 @@ const VALID_SPEC_MODES: ReadonlySet<string> = new Set([
   "ngram-mod",
   "ngram-map-k4v",
   "draft-simple",
+  "draft-dflash",
+  "draft-dflash2",
   "draft-mtp,ngram-mod",
 ]);
 

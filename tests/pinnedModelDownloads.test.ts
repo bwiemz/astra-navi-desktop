@@ -35,7 +35,8 @@ import {
  */
 
 const HEX64 = /^[a-f0-9]{64}$/;
-const COMMIT_PINNED = /^https:\/\/huggingface\.co\/[^/]+\/[^/]+\/resolve\/[a-f0-9]{40}\/[^/]+$/;
+const COMMIT_PINNED =
+  /^https:\/\/huggingface\.co\/[^/]+\/[^/]+\/resolve\/[a-f0-9]{40}\/(?:[^/]+\/)*[^/]+$/;
 
 const cleanups: Cleanups = [];
 afterEach(() => runCleanups(cleanups));

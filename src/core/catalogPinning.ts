@@ -1407,3 +1407,132 @@ export function auditV93SpatialAvatarSbom(
     violations,
   };
 }
+
+export interface SpeculativeDraftPinAuditCandidate {
+  readonly id: string;
+  readonly label: string;
+  readonly family: string;
+  readonly specType: "draft-simple" | "draft-dflash" | "draft-dflash2" | "draft-mtp";
+  readonly fileName: string;
+  readonly upstreamRevision: string;
+  readonly url: string;
+  readonly sizeBytes: number;
+  readonly sha256: string;
+  readonly spdxLicense: string;
+  readonly vramGb: number;
+  readonly notes?: string;
+}
+
+/**
+ * Audits pinned lossless speculative decoding draft/MTP/DFlash GGUF assets:
+ * - Exact 40-hex commit SHA matching the Hugging Face resolve URL.
+ * - Exact 64-hex lowercase LFS SHA-256 and positive integer `sizeBytes`.
+ * - Strictly permissive OSI SPDX license (`Apache-2.0`, `MIT`, `BSD-3-Clause`, `BSD-2-Clause`).
+ * - Zero forbidden identifiers or blocked licenses.
+ */
+export function auditSpeculativeDraftPins(
+  entries: readonly SpeculativeDraftPinAuditCandidate[],
+): CatalogPinAuditReport {
+  const violations: CatalogPinViolation[] = [];
+  let pinnedCount = 0;
+
+  for (const entry of entries) {
+    const own: CatalogPinViolation[] = [];
+    const id = entry.id || "<unknown>";
+    const rev = entry.upstreamRevision?.trim() ?? "";
+
+    if (!HEX40_RE.test(rev) || /^0{40}$/.test(rev)) {
+      own.push({
+        presetId: id,
+        code: "missing_or_invalid_revision_sha",
+        detail: `Speculative draft "${id}" must pin a real 40-hex lowercase upstreamRevision (got "${rev}").`,
+      });
+    }
+
+    const parsed = extractHfRepoAndRevision(entry.url);
+    if (!parsed) {
+      own.push({
+        presetId: id,
+        code: "url_not_commit_pinned",
+        detail: `Speculative draft "${id}" url is not pinned to a 40-hex Hugging Face commit: ${entry.url}`,
+      });
+    } else if (HEX40_RE.test(rev) && parsed.revision !== rev) {
+      own.push({
+        presetId: id,
+        code: "revision_url_mismatch",
+        detail: `Speculative draft "${id}" upstreamRevision (${rev}) does not match url commit (${parsed.revision}).`,
+      });
+    }
+
+    if (
+      !HEX64_RE.test(entry.sha256) ||
+      !Number.isInteger(entry.sizeBytes) ||
+      entry.sizeBytes <= 0
+    ) {
+      own.push({
+        presetId: id,
+        code: "invalid_file_sha256",
+        detail: `Speculative draft "${id}" sha256/sizeBytes is invalid.`,
+      });
+    }
+
+    const license = withoutUnseen(String(entry.spdxLicense ?? "").normalize("NFKC")).trim();
+    const blockedHit = BLOCKED_LICENSE_RES.find(({ re }) => re.test(license));
+    if (blockedHit) {
+      own.push({
+        presetId: id,
+        code: "blocked_license",
+        detail: `Speculative draft "${id}" uses hard-blocked license "${license}" (${blockedHit.label}).`,
+      });
+    } else if (!ALLOWED_DEFAULT_SET.has(license)) {
+      own.push({
+        presetId: id,
+        code: "disallowed_license",
+        detail: `Speculative draft "${id}" license "${license}" is not in permissive OSI SPDX allowlist (${ALLOWED_DEFAULT_SPDX_LICENSES.join(", ")}).`,
+      });
+    }
+
+    const identity = [entry.id, entry.label, entry.family, entry.fileName, entry.url].join(" ");
+    const combined = `${identity} ${entry.notes ?? ""}`;
+    for (const { label, re } of FORBIDDEN_IDENTIFIER_RES) {
+      if (re.test(combined)) {
+        own.push({
+          presetId: id,
+          code: "forbidden_identifier",
+          detail: `Speculative draft "${id}" matches hard-blocked identifier "${label}".`,
+        });
+      }
+    }
+    for (const { label, re } of FORBIDDEN_MODEL_IDENTITY_RES) {
+      if (re.test(identity)) {
+        own.push({
+          presetId: id,
+          code: "forbidden_identifier",
+          detail: `Speculative draft "${id}" identity matches hard-blocked identifier "${label}".`,
+        });
+      }
+    }
+    for (const { label, re } of BLOCKED_LICENSE_RES) {
+      if (re.test(entry.notes ?? "")) {
+        own.push({
+          presetId: id,
+          code: "blocked_license",
+          detail: `Speculative draft "${id}" notes reference hard-blocked license "${label}".`,
+        });
+      }
+    }
+
+    if (own.length === 0) {
+      pinnedCount += 1;
+    } else {
+      violations.push(...own);
+    }
+  }
+
+  return {
+    ok: entries.length > 0 && violations.length === 0,
+    checkedEntries: entries.length,
+    pinnedCount,
+    violations,
+  };
+}

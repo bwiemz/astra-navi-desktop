@@ -1443,6 +1443,8 @@ async function ensureBackend(target: ActiveEvalBackend): Promise<void> {
             parallelSlots: 2,
             enableJinja: true,
             reasoningBudget: config.value.thinkingTokens,
+            speculativeMode: "auto",
+            modelsDir: dirname(wanted.path),
             idleUnloadMs: 0,
           },
           extraBinDirs: ["/usr/local/lib/ollama", "/usr/lib/ollama"],
