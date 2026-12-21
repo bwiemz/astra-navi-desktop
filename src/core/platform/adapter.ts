@@ -96,6 +96,7 @@ export interface PlatformAdapter {
       x: number,
       y: number,
       click?: { button: "left" | "right" | "middle"; clicks: number },
+      screen?: { width: number; height: number; originX?: number; originY?: number },
     ): Promise<void>;
     keys(combo: readonly string[], times?: number): Promise<void>;
     type(text: string): Promise<void>;

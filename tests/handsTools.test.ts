@@ -370,7 +370,7 @@ describe("pressing a control", () => {
       'Clicked on "Play" in org.kde.kate. Check what changed before the next step.',
     );
     expect(findOnScreen).toHaveBeenCalledWith("Play", undefined);
-    expect(hands.pointer).toHaveBeenCalledWith(0.25, 0.3, { button: "left", clicks: 1 });
+    expect(hands.pointer).toHaveBeenCalledWith(0.25, 0.3, { button: "left", clicks: 1 }, { width: 2000, height: 1000, originX: 0, originY: 0 });
   });
 
   it("looks for the words on screen when the program describes nothing", async () => {
@@ -1024,7 +1024,7 @@ describe("pressing a control", () => {
         expect(findOnScreen).toHaveBeenCalledWith("Underline", undefined);
         expect(hands.pointer).not.toHaveBeenCalledWith(MARK_AT.x, MARK_AT.y, expect.anything());
         // The one place the words are written is clicked, as a press by name would click it.
-        expect(hands.pointer).toHaveBeenCalledWith(0.25, 0.5, { button: "left", clicks: 1 });
+        expect(hands.pointer).toHaveBeenCalledWith(0.25, 0.5, { button: "left", clicks: 1 }, { width: 2000, height: 1000, originX: 0, originY: 0 });
       });
     });
 
@@ -1066,7 +1066,7 @@ describe("clicking on words she can see", () => {
     // 0.25 of 2000 and 0.3 of 1000: where the click would land, in the desktop's own units.
     expect(desk.windowAt).toHaveBeenCalledWith(SCRIPTS, 500, 300);
     expect(hands.pointer).toHaveBeenCalledTimes(1);
-    expect(hands.pointer).toHaveBeenCalledWith(0.25, 0.3, { button: "left", clicks: 1 });
+    expect(hands.pointer).toHaveBeenCalledWith(0.25, 0.3, { button: "left", clicks: 1 }, { width: 2000, height: 1000, originX: 0, originY: 0 });
     expect(desk.windowAt.mock.invocationCallOrder[0]).toBeLessThan(
       hands.pointer.mock.invocationCallOrder[0] ?? 0,
     );
@@ -1076,9 +1076,9 @@ describe("clicking on words she can see", () => {
     const { operate, hands, findOnScreen } = rig();
     findOnScreen.mockResolvedValue([{ line: "report.odt", x: 0.25, y: 0.3 }]);
     await operate({ action: "click", window: "kate", name: "report.odt", how: "double" });
-    expect(hands.pointer).toHaveBeenLastCalledWith(0.25, 0.3, { button: "left", clicks: 2 });
+    expect(hands.pointer).toHaveBeenLastCalledWith(0.25, 0.3, { button: "left", clicks: 2 }, { width: 2000, height: 1000, originX: 0, originY: 0 });
     await operate({ action: "click", window: "kate", name: "report.odt", how: "right" });
-    expect(hands.pointer).toHaveBeenLastCalledWith(0.25, 0.3, { button: "right", clicks: 1 });
+    expect(hands.pointer).toHaveBeenLastCalledWith(0.25, 0.3, { button: "right", clicks: 1 }, { width: 2000, height: 1000, originX: 0, originY: 0 });
   });
 
   it("brings a window that is behind to the front first, and gives up if it will not come", async () => {
@@ -1146,7 +1146,7 @@ describe("clicking on words she can see", () => {
     ]);
     await operate({ action: "click", window: "kate", name: "Edit" });
     expect(hands.pointer).toHaveBeenCalledTimes(1);
-    expect(hands.pointer).toHaveBeenCalledWith(0.25, 0.3, { button: "left", clicks: 1 });
+    expect(hands.pointer).toHaveBeenCalledWith(0.25, 0.3, { button: "left", clicks: 1 }, { width: 2000, height: 1000, originX: 0, originY: 0 });
 
     findOnScreen.mockResolvedValue([{ line: "Edit (in another program)", x: 0.9, y: 0.9 }]);
     expect(await operate({ action: "click", window: "kate", name: "Edit" })).toBe(
@@ -1187,7 +1187,7 @@ describe("clicking on words she can see", () => {
     expect(findOnScreen).toHaveBeenCalledTimes(2);
     expect(desk.windowAt).toHaveBeenLastCalledWith(SCRIPTS, 600, 550);
     expect(hands.pointer).toHaveBeenCalledTimes(1);
-    expect(hands.pointer).toHaveBeenCalledWith(0.3, 0.55, { button: "left", clicks: 1 });
+    expect(hands.pointer).toHaveBeenCalledWith(0.3, 0.55, { button: "left", clicks: 1 }, { width: 2000, height: 1000, originX: 0, originY: 0 });
   });
 
   it("shows the list again when the screen no longer has as many places as she chose from", async () => {
@@ -1215,7 +1215,7 @@ describe("clicking on words she can see", () => {
     expect(await operate({ action: "click", window: "kate", name: "Open", which: 1 })).toContain(
       'Clicked on "Open"',
     );
-    expect(hands.pointer).toHaveBeenCalledWith(0.2, 0.2, { button: "left", clicks: 1 });
+    expect(hands.pointer).toHaveBeenCalledWith(0.2, 0.2, { button: "left", clicks: 1 }, { width: 2000, height: 1000, originX: 0, originY: 0 });
   });
 
   it("does not take a number she was never given a list for", async () => {
@@ -1301,7 +1301,7 @@ describe("clicking on words she can see", () => {
       detail: 'Click on "Send message" in org.kde.kate ("notes.txt — Kate")',
       rememberable: false,
     });
-    expect(hands.pointer).toHaveBeenCalledWith(0.25, 0.3, { button: "left", clicks: 1 });
+    expect(hands.pointer).toHaveBeenCalledWith(0.25, 0.3, { button: "left", clicks: 1 }, { width: 2000, height: 1000, originX: 0, originY: 0 });
   });
 
   it("takes a choice made with press as well as with click", async () => {
@@ -1314,7 +1314,7 @@ describe("clicking on words she can see", () => {
     await operate({ action: "press", window: "kate", name: "Open", which: 1 });
     expect(hands.press).not.toHaveBeenCalled();
     expect(findOnScreen).toHaveBeenCalledTimes(2); // the screen is read again for the pick
-    expect(hands.pointer).toHaveBeenCalledWith(0.06, 0.12, { button: "left", clicks: 1 });
+    expect(hands.pointer).toHaveBeenCalledWith(0.06, 0.12, { button: "left", clicks: 1 }, { width: 2000, height: 1000, originX: 0, originY: 0 });
   });
 
   it("refuses a number that is not in the list it gave", async () => {
@@ -1362,7 +1362,7 @@ describe("clicking on words she can see", () => {
         'Clicked on "Play" in org.kde.kate. Check what changed before the next step.',
       );
       expect(hands.pointer).toHaveBeenCalledTimes(1);
-      expect(hands.pointer).toHaveBeenCalledWith(0.15, 0.3, { button: "left", clicks: 1 });
+      expect(hands.pointer).toHaveBeenCalledWith(0.15, 0.3, { button: "left", clicks: 1 }, { width: 2000, height: 1000, originX: 0, originY: 0 });
     });
 
     it("counts words only under her window as not found", async () => {
@@ -1462,7 +1462,7 @@ describe("clicking on words she can see", () => {
           expect(await operate({ action: "click", window: "kate", name: "Play" })).toContain(
             'Clicked on "Play"',
           );
-          expect(hands.pointer).toHaveBeenCalledWith(0.25, 0.3, { button: "left", clicks: 1 });
+          expect(hands.pointer).toHaveBeenCalledWith(0.25, 0.3, { button: "left", clicks: 1 }, { width: 2000, height: 1000, originX: 0, originY: 0 });
         },
       );
 
@@ -1997,6 +1997,7 @@ describe("Set-of-Mark visual grounding & clicking", () => {
       expect.closeTo(132 / 2000, 4),
       expect.closeTo(116 / 1000, 4),
       { button: "left", clicks: 1 },
+      { width: 2000, height: 1000, originX: 0, originY: 0 },
     );
 
     // Clicking a risky SoM target [3] ("Delete") without naming it requires explicit confirmation words

@@ -9,8 +9,10 @@ import { replaceInternalCaptain } from "./characterLayer.ts";
 import {
   actOnWindow,
   desktopLayout,
+  normalizedToScreenPoint,
   readClipboard,
   rehearsing,
+  screenPointToNormalized,
   windowAt,
   writeClipboard,
   type DesktopLayout,
@@ -553,6 +555,7 @@ export function createHandsTools(
     target: WindowDetail;
     expectedWindow: WindowBoundsSnapshot;
     point: { normX: number; normY: number; screenX: number; screenY: number };
+    desktop?: Pick<DesktopLayout, "width" | "height" | "originX" | "originY">;
     button: "left" | "right";
     clicks: 1 | 2;
     elementRect?: PresenceRect;
@@ -562,6 +565,7 @@ export function createHandsTools(
       normY: number;
       screenX: number;
       screenY: number;
+      desktop?: Pick<DesktopLayout, "width" | "height" | "originX" | "originY">;
     } | null>;
   }): Promise<string> => {
     // Shown before the safety look below, so the look stays right before the click.
@@ -574,6 +578,7 @@ export function createHandsTools(
     let activeTarget = params.target;
     let activeExpected = params.expectedWindow;
     let activePoint = { ...params.point };
+    let activeDesktop = params.desktop;
     let lastPreProbe: LivePreActProbe | null = null;
 
     const tx = await txRunner.execute({
@@ -627,16 +632,14 @@ export function createHandsTools(
                 screenX: refreshed.screenX,
                 screenY: refreshed.screenY,
               };
+              if (refreshed.desktop) activeDesktop = refreshed.desktop;
               return activeExpected;
             },
           }
         : {}),
       executeAction: async () => {
         assertAntiCheatSafe("click", activeTarget, lastPreProbe?.under);
-        await injector.pointer(activePoint.normX, activePoint.normY, {
-          button: params.button,
-          clicks: params.clicks,
-        });
+        await injector.pointer(activePoint.normX, activePoint.normY, { button: params.button, clicks: params.clicks }, activeDesktop && activeDesktop.width > 0 && activeDesktop.height > 0 ? { width: activeDesktop.width, height: activeDesktop.height, originX: activeDesktop.originX ?? 0, originY: activeDesktop.originY ?? 0 } : undefined);
       },
       observePostAction: async () => ({
         liveWindow: await readLivePostActWindow(activeTarget, {
@@ -924,8 +927,11 @@ export function createHandsTools(
               height: capturedBounds.height,
             }
           : windowToBounds(target);
-        const x = mark.center.x * layout.width;
-        const y = mark.center.y * layout.height;
+        const { screenX: x, screenY: y } = normalizedToScreenPoint(
+          mark.center.x,
+          mark.center.y,
+          layout,
+        );
         const button = step.how === "right" ? "right" : "left";
         const clicks: 1 | 2 = step.how === "double" ? 2 : 1;
         return executeGuardedClick({
@@ -936,6 +942,7 @@ export function createHandsTools(
           target,
           expectedWindow,
           point: { normX: mark.center.x, normY: mark.center.y, screenX: x, screenY: y },
+          desktop: layout,
           button,
           clicks,
           reground: async () => {
@@ -973,12 +980,14 @@ export function createHandsTools(
             ) {
               return null;
             }
+            const norm = screenPointToNormalized(newScreenX, newScreenY, freshLayout);
             return {
               target: freshTarget,
-              normX: newScreenX / freshLayout.width,
-              normY: newScreenY / freshLayout.height,
+              normX: norm.normX,
+              normY: norm.normY,
               screenX: newScreenX,
               screenY: newScreenY,
+              desktop: freshLayout,
             };
           },
         });
@@ -1068,18 +1077,22 @@ export function createHandsTools(
         if (grounded.outsideTextTainted) {
           host.noteOutsideText();
         }
-        const groundedOnHers = grounded.coordinate
-          ? overHers(
-              grounded.coordinate.normX * groundedLayout.width,
-              grounded.coordinate.normY * groundedLayout.height,
+        const groundedPt = grounded.coordinate
+          ? normalizedToScreenPoint(
+              grounded.coordinate.normX,
+              grounded.coordinate.normY,
+              groundedLayout,
             )
+          : null;
+        const groundedOnHers = groundedPt
+          ? overHers(groundedPt.screenX, groundedPt.screenY)
           : false;
-        if (grounded.grounded && grounded.coordinate && !groundedOnHers) {
+        if (grounded.grounded && grounded.coordinate && groundedPt && !groundedOnHers) {
           if (isRiskyName(phrase)) {
             host.noteOutsideText();
           }
-          const gx = grounded.coordinate.normX * groundedLayout.width;
-          const gy = grounded.coordinate.normY * groundedLayout.height;
+          const gx = groundedPt.screenX;
+          const gy = groundedPt.screenY;
           const button = step.how === "right" ? "right" : "left";
           const clicks: 1 | 2 = step.how === "double" ? 2 : 1;
           const groundedCoord = grounded.coordinate;
@@ -1098,6 +1111,7 @@ export function createHandsTools(
               screenX: gx,
               screenY: gy,
             },
+            desktop: groundedLayout,
             button,
             clicks,
             reground: async () => {
@@ -1138,8 +1152,11 @@ export function createHandsTools(
               }
               if (regrounded.outsideTextTainted) host.noteOutsideText();
               if (!regrounded.grounded || !regrounded.coordinate) return null;
-              const newGx = regrounded.coordinate.normX * freshLayout.width;
-              const newGy = regrounded.coordinate.normY * freshLayout.height;
+              const { screenX: newGx, screenY: newGy } = normalizedToScreenPoint(
+                regrounded.coordinate.normX,
+                regrounded.coordinate.normY,
+                freshLayout,
+              );
               const freshHers = ownWindowRects(freshLayout.windows, ownApps, freshTarget);
               if (
                 freshHers.some(
@@ -1158,6 +1175,7 @@ export function createHandsTools(
                 normY: regrounded.coordinate.normY,
                 screenX: newGx,
                 screenY: newGy,
+                desktop: freshLayout,
               };
             },
           });
@@ -1197,8 +1215,7 @@ export function createHandsTools(
       );
       return `Nothing was clicked: those words are part of "${spot.near}", which may be hard to undo. ${tail}`;
     }
-    const x = spot.x * groundedLayout.width;
-    const y = spot.y * groundedLayout.height;
+    const { screenX: x, screenY: y } = normalizedToScreenPoint(spot.x, spot.y, groundedLayout);
     const button = step.how === "right" ? "right" : "left";
     const clicks: 1 | 2 = step.how === "double" ? 2 : 1;
     const pickedCount = spots.length;
@@ -1211,6 +1228,7 @@ export function createHandsTools(
       target: groundedTarget,
       expectedWindow: windowToBounds(groundedTarget),
       point: { normX: spot.x, normY: spot.y, screenX: x, screenY: y },
+      desktop: groundedLayout,
       button,
       clicks,
       reground: async () => {
@@ -1228,9 +1246,10 @@ export function createHandsTools(
         }
         if (detectUnexpectedSensitiveModal(windowToBounds(freshTarget)).detected) return null;
         const freshHers = ownWindowRects(freshLayout.windows, ownApps, freshTarget);
+        const freshNormOrigin = screenPointToNormalized(freshTarget.x, freshTarget.y, freshLayout);
         const freshFound = await sight.findOnScreen(phrase, host.signal(), {
-          left: freshTarget.x / freshLayout.width,
-          top: freshTarget.y / freshLayout.height,
+          left: freshNormOrigin.normX,
+          top: freshNormOrigin.normY,
           width: freshTarget.width / freshLayout.width,
           height: freshTarget.height / freshLayout.height,
         });
@@ -1241,8 +1260,11 @@ export function createHandsTools(
         });
         const freshSpots = freshFound
           .filter((entry) => {
-            const sx = entry.x * freshLayout.width;
-            const sy = entry.y * freshLayout.height;
+            const { screenX: sx, screenY: sy } = normalizedToScreenPoint(
+              entry.x,
+              entry.y,
+              freshLayout,
+            );
             const onHers = freshHers.some(
               (rect) =>
                 sx >= rect.x &&
@@ -1263,12 +1285,14 @@ export function createHandsTools(
         const freshSpot = freshSpots[pickedIndex];
         if (!freshSpot) return null;
         if (isRiskyName(freshSpot.near) && !isRiskyName(phrase)) return null;
+        const freshPt = normalizedToScreenPoint(freshSpot.x, freshSpot.y, freshLayout);
         return {
           target: freshTarget,
           normX: freshSpot.x,
           normY: freshSpot.y,
-          screenX: freshSpot.x * freshLayout.width,
-          screenY: freshSpot.y * freshLayout.height,
+          screenX: freshPt.screenX,
+          screenY: freshPt.screenY,
+          desktop: freshLayout,
         };
       },
     });
@@ -1613,6 +1637,7 @@ export function createHandsTools(
                       const controlName = matched.control.name;
                       const controlKind = matched.control.kind;
                       const howLabel = step.how;
+                      const a11yNorm = screenPointToNormalized(px, py, layout);
                       return executeGuardedClick({
                         actionName: `click:a11y:${controlName}`,
                         tier: "a11y_tree",
@@ -1621,11 +1646,12 @@ export function createHandsTools(
                         target,
                         expectedWindow: windowToBounds(target),
                         point: {
-                          normX: px / layout.width,
-                          normY: py / layout.height,
+                          normX: a11yNorm.normX,
+                          normY: a11yNorm.normY,
                           screenX: px,
                           screenY: py,
                         },
+                        desktop: layout,
                         button,
                         clicks,
                         elementRect: rect,
@@ -1670,12 +1696,14 @@ export function createHandsTools(
                           }
                           const newPx = freshRect.x + freshRect.width / 2;
                           const newPy = freshRect.y + freshRect.height / 2;
+                          const newNorm = screenPointToNormalized(newPx, newPy, freshLayout);
                           return {
                             target: freshTarget,
-                            normX: newPx / freshLayout.width,
-                            normY: newPy / freshLayout.height,
+                            normX: newNorm.normX,
+                            normY: newNorm.normY,
                             screenX: newPx,
                             screenY: newPy,
+                            desktop: freshLayout,
                           };
                         },
                       });

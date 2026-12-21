@@ -190,6 +190,16 @@ public final class PresenceMonitorService extends JobService {
         }
 
         Observation obs = observe(context, homeSsid, homeBssidHash, homeBt);
+        if (obs == null) {
+            prefs.edit()
+                    .remove(CompanionStateStore.KEY_PRESENCE_PENDING_STATE)
+                    .remove(CompanionStateStore.KEY_PRESENCE_PENDING_SINCE)
+                    .apply();
+            Log.w(
+                    TAG,
+                    "Skipping presence report: Wi-Fi connected or sensor active but unreadable (check background location / Bluetooth permissions).");
+            return;
+        }
         long now = System.currentTimeMillis();
         long debounceMs =
                 forceImmediate
@@ -253,7 +263,7 @@ public final class PresenceMonitorService extends JobService {
                             .put("source", obs.source)
                             .put("deviceName", deviceName)
                             .put("timestamp", now)
-                            .put("immediate", forceImmediate || debounceMs == 0L);
+                            .put("immediate", forceImmediate);
             if (obs.bssidHash != null && !obs.bssidHash.isEmpty()) {
                 body.put("bssidHash", obs.bssidHash);
             }
@@ -343,9 +353,13 @@ public final class PresenceMonitorService extends JobService {
         boolean checkBt = !homeBt.isEmpty();
 
         boolean wifiHome = false;
+        boolean wifiConnected = false;
+        boolean wifiUnreadable = false;
         String currentBssidHash = null;
         if (checkWifi) {
             WifiSnapshot wifi = readWifi(context);
+            wifiConnected = wifi.connected;
+            wifiUnreadable = wifi.unreadable;
             if (wifi.connected) {
                 currentBssidHash = wifi.bssidHash;
                 boolean ssidMatch = !homeSsid.isEmpty() && homeSsid.equalsIgnoreCase(wifi.ssid);
@@ -357,7 +371,21 @@ public final class PresenceMonitorService extends JobService {
             }
         }
 
+        boolean btPermissionMissing =
+                checkBt
+                        && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+                        && context.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT)
+                                != PackageManager.PERMISSION_GRANTED;
         boolean btHome = checkBt && isHomeBluetoothPresent(context, homeBt);
+
+        if (!wifiHome && !btHome) {
+            if (checkWifi && wifiConnected && wifiUnreadable) {
+                return null;
+            }
+            if (!checkWifi && checkBt && btPermissionMissing) {
+                return null;
+            }
+        }
 
         String state = (wifiHome || btHome) ? "home" : "away";
         String source;
@@ -378,11 +406,13 @@ public final class PresenceMonitorService extends JobService {
         final boolean connected;
         final String ssid;
         final String bssidHash;
+        final boolean unreadable;
 
-        WifiSnapshot(boolean connected, String ssid, String bssidHash) {
+        WifiSnapshot(boolean connected, String ssid, String bssidHash, boolean unreadable) {
             this.connected = connected;
             this.ssid = ssid;
             this.bssidHash = bssidHash;
+            this.unreadable = unreadable;
         }
     }
 
@@ -390,12 +420,12 @@ public final class PresenceMonitorService extends JobService {
     private static WifiSnapshot readWifi(Context context) {
         try {
             ConnectivityManager cm = context.getSystemService(ConnectivityManager.class);
-            if (cm == null) return new WifiSnapshot(false, "", null);
+            if (cm == null) return new WifiSnapshot(false, "", null, false);
             Network active = cm.getActiveNetwork();
-            if (active == null) return new WifiSnapshot(false, "", null);
+            if (active == null) return new WifiSnapshot(false, "", null, false);
             NetworkCapabilities caps = cm.getNetworkCapabilities(active);
             if (caps == null || !caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
-                return new WifiSnapshot(false, "", null);
+                return new WifiSnapshot(false, "", null, false);
             }
             WifiInfo info = null;
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -427,9 +457,10 @@ public final class PresenceMonitorService extends JobService {
                                     && !"02:00:00:00:00:00".equals(rawBssid))
                             ? sha256Hex(rawBssid.toUpperCase(Locale.ROOT))
                             : null;
-            return new WifiSnapshot(true, ssid, bssidHash);
+            boolean unreadable = ssid.isEmpty() && bssidHash == null;
+            return new WifiSnapshot(true, ssid, bssidHash, unreadable);
         } catch (RuntimeException err) {
-            return new WifiSnapshot(false, "", null);
+            return new WifiSnapshot(false, "", null, false);
         }
     }
 

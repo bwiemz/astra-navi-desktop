@@ -402,6 +402,8 @@ export function formatNotificationsSummary(
   return `${items.length} phone notifications arrived:\n${lines.join("\n")}`;
 }
 
+export const DEFAULT_AWAY_HYSTERESIS_MS = 60_000;
+
 export class CompanionSenses {
   private readonly options: CompanionSensesOptions;
   private notificationsEnabled: boolean;
@@ -447,13 +449,16 @@ export class CompanionSenses {
     this.options = options;
     this.notificationsEnabled = options.notificationsEnabled ?? true;
     this.presenceEnabled = options.presenceEnabled ?? true;
-    this.lockOnAway = options.lockOnAway ?? true;
+    this.lockOnAway = options.lockOnAway ?? false;
     this.lockDryRun =
       options.lockDryRun ??
       Boolean(
         process.env["AI_CHAN_REHEARSE_DESKTOP"] || process.env["ASTRA_PRESENCE_LOCK_DRY_RUN"],
       );
-    this.awayHysteresisMs = Math.max(0, Math.trunc(options.awayHysteresisMs ?? 0));
+    this.awayHysteresisMs = Math.max(
+      0,
+      Math.trunc(options.awayHysteresisMs ?? DEFAULT_AWAY_HYSTERESIS_MS),
+    );
     this.lockCooldownMs = Math.max(0, Math.trunc(options.lockCooldownMs ?? 15_000));
     this.quietHours = options.quietHours ?? null;
     if (options.osEventBus) {
@@ -1037,8 +1042,7 @@ export class CompanionSenses {
       parsed.state === "away" &&
       this.presenceState === "home" &&
       this.awayHysteresisMs > 0 &&
-      parsed.immediate !== true &&
-      parsed.source !== "combined";
+      parsed.immediate !== true;
 
     if (needsAwayHysteresis) {
       if (!this.pendingAway || this.pendingAway.targetState !== "away") {

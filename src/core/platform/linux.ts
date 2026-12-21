@@ -731,9 +731,9 @@ export class LinuxPlatformAdapter implements PlatformAdapter {
   };
 
   readonly inputInjector: PlatformAdapter["inputInjector"] = {
-    pointer: async (x, y, click) => {
+    pointer: async (x, y, click, screen) => {
       this.assertHidAllowed("pointer");
-      return this.requireHands().pointer(x, y, click);
+      return this.requireHands().pointer(x, y, click, undefined, screen);
     },
     keys: async (combo, times) => {
       this.assertHidAllowed("keys");
