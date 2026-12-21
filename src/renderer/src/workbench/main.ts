@@ -24,6 +24,7 @@ import type { ProjectLoraDgmSnapshotView } from "../../../shared/v91ProjectLoraD
 import type { CausalGroundSnapshotView } from "../../../shared/v91CausalGroundIpc.ts";
 import type { Sel4EdgeSnapshotView } from "../../../shared/v92Sel4EdgeIpc.ts";
 import type { OmniShadowSnapshotView } from "../../../shared/v92OmniShadowIpc.ts";
+import type { RoomTwinSnapshotView } from "../../../shared/v93RoomTwinIpc.ts";
 import { WORKBENCH_TABS, type WorkbenchBridge, type WorkbenchTab } from "../../../shared/workbench.ts";
 import { renderMemoryPanel } from "../mission-control/memory.ts";
 import { extractWorkflowDiffText, renderMissionsPanel } from "../mission-control/missions.ts";
@@ -61,6 +62,10 @@ import {
 } from "./sharedGroundPanel.ts";
 import { renderWorkbenchSel4EdgePanel } from "./sel4EdgePanel.ts";
 import { renderWorkbenchOmniShadowPanel } from "./omniShadowPanel.ts";
+import {
+  renderWorkbenchRoomTwinPanel,
+  type RoomTwinPanelUiState,
+} from "./roomTwinPanel.ts";
 import { renderWorkbenchVisionScopeTaintPanel } from "./visionScopeTaint.ts";
 import { renderWorkbenchWave2Panel } from "./wave2Panel.ts";
 
@@ -102,6 +107,7 @@ const panelMap: Record<WorkbenchTab, HTMLElement> = {
   "shared-ground": requireEl<HTMLElement>("panel-shared-ground"),
   "sel4-edge": requireEl<HTMLElement>("panel-sel4-edge"),
   "omni-shadow": requireEl<HTMLElement>("panel-omni-shadow"),
+  "room-twin": requireEl<HTMLElement>("panel-room-twin"),
 };
 const navButtons = Array.from(document.querySelectorAll<HTMLButtonElement>(".wb-nav-btn"));
 
@@ -127,6 +133,11 @@ let lastProjectLoraDgm: ProjectLoraDgmSnapshotView | null = null;
 let lastCausalGround: CausalGroundSnapshotView | null = null;
 let lastSel4Edge: Sel4EdgeSnapshotView | null = null;
 let lastOmniShadow: OmniShadowSnapshotView | null = null;
+let lastRoomTwin: RoomTwinSnapshotView | null = null;
+const roomTwinUiState: RoomTwinPanelUiState = {
+  recallQueryDraft: "",
+  lastRecallMessage: null,
+};
 const sharedGroundUiState: SharedGroundPanelUiState = {
   editingId: null,
   editingDraftSummary: "",
@@ -236,6 +247,9 @@ function selectTab(next: WorkbenchTab): void {
   }
   if (next === "omni-shadow" && !lastOmniShadow) {
     void refreshOmniShadowOnly();
+  }
+  if (next === "room-twin" && !lastRoomTwin) {
+    void refreshRoomTwinOnly();
   }
 }
 
@@ -482,6 +496,21 @@ async function refreshOmniShadowOnly(): Promise<void> {
       setStatus,
       refresh: async () => {
         await refreshOmniShadowOnly();
+      },
+    });
+  } catch (error) {
+    setStatus(error instanceof Error ? error.message : String(error));
+  }
+}
+
+async function refreshRoomTwinOnly(): Promise<void> {
+  try {
+    lastRoomTwin = await window.workbench.roomTwin.getSnapshot();
+    renderWorkbenchRoomTwinPanel(panelMap["room-twin"], lastRoomTwin, roomTwinUiState, {
+      roomTwin: window.workbench.roomTwin,
+      setStatus,
+      refresh: async () => {
+        await refreshRoomTwinOnly();
       },
     });
   } catch (error) {
@@ -1026,6 +1055,9 @@ async function refresh(): Promise<void> {
     }
     if (lastOmniShadow || activeTab === "omni-shadow") {
       await refreshOmniShadowOnly();
+    }
+    if (lastRoomTwin || activeTab === "room-twin") {
+      await refreshRoomTwinOnly();
     }
     renderAll();
     const firstErr = [

@@ -303,6 +303,97 @@ export const VRM_XR_CONTINUITY_NODES: readonly PanelNode[] = [
           ],
         ],
       ],
+      [
+        "div",
+        { id: "room-twin-erasure-root", class: "mcp-card" },
+        [
+          ["strong", null, ["Room Twin & Erasure (Clio BSD-2-Clause + SpatialLM-0.5B + MIT L2 Relighting + Stereo AR)"]],
+          [
+            "div",
+            { class: "backup-actions" },
+            [
+              [
+                "span",
+                { id: "room-twin-vram-ram-badge", class: "mcp-badge mcp-badge-ok" },
+                ["Resource Cap: < 1.5 GB VRAM / < 2 GB RAM (Game-Mode Auto-Pause Armed)"],
+              ],
+              [
+                "span",
+                { id: "room-twin-sbom-badge", class: "mcp-badge mcp-badge-ok" },
+                ["SBOM Gate: 0 FLAME / HOV-SG / MonoGS / RTG-SLAM / InsightFace"],
+              ],
+            ],
+          ],
+          [
+            "label",
+            { class: "row switch" },
+            [
+              ["input", { id: "room-twin-enabled-toggle", type: "checkbox" }],
+              ["span", { class: "what" }, ["Enable Local Encrypted 3D Room Digital Twin (Clio, Default OFF)"]],
+              [
+                "span",
+                { class: "why" },
+                ["Indexes oriented 3D room/desk bboxes in room-digital-twin.enc with volatile RAM zeroization and 0 outbound network traffic."],
+              ],
+            ],
+          ],
+          [
+            "label",
+            { class: "row switch" },
+            [
+              ["input", { id: "room-twin-spatiallm-toggle", type: "checkbox" }],
+              ["span", { class: "what" }, ["Enable Opt-In SpatialLM-Qwen-0.5B (CC-BY-4.0) 3D Layout Engine"]],
+              [
+                "span",
+                { class: "why" },
+                ["Strictly opt-in local loopback 3D layout parser for higher cluttered-desk bbox precision."],
+              ],
+            ],
+          ],
+          [
+            "label",
+            { class: "row switch" },
+            [
+              ["input", { id: "room-twin-relighting-toggle", type: "checkbox", checked: "" }],
+              ["span", { class: "what" }, ["Enable FLAME-Free ICT-FaceKit (MIT) L2 Ambient Room-Probe Relighting"]],
+              [
+                "span",
+                { class: "why" },
+                ["9-band spherical harmonic relighting (< 2 ms @ 60 FPS, 100% custom-mod compatible, 0 FLAME hashes)."],
+              ],
+            ],
+          ],
+          [
+            "label",
+            { class: "row switch" },
+            [
+              ["input", { id: "room-twin-stereo-ar-toggle", type: "checkbox" }],
+              ["span", { class: "what" }, ["Enable Tethered OpenXR Stereo AR (XREAL Aura ~70° FoV)"]],
+              [
+                "span",
+                { class: "why" },
+                ["6DoF room-locked avatar & 3D spatial object pin overlays over pinned X25519MLKEM768 TLS (< 3 cm anchor drift)."],
+              ],
+            ],
+          ],
+          [
+            "div",
+            { class: "backup-actions" },
+            [
+              [
+                "button",
+                { id: "room-twin-erase-btn", type: "button", class: "quiet" },
+                ["Erase Room Twin (7-Surface Erasure)"],
+              ],
+              [
+                "span",
+                { id: "room-twin-status-line", class: "why", role: "status", "aria-live": "polite" },
+                ["Room Twin OFF · 0 objects · room-digital-twin.enc (0 cold-boot writes)."],
+              ],
+            ],
+          ],
+        ],
+      ],
     ],
   ],
 ];

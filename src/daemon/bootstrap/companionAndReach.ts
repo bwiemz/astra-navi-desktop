@@ -68,6 +68,7 @@ import {
 } from "../handlers/ambientContinuityHandlers.ts";
 import type { BuildWatchHandlers } from "../handlers/buildWatchHandlers.ts";
 import type { CloudCascadeController } from "../handlers/cloudCascadeHandlers.ts";
+import type { RoomTwinController } from "../handlers/roomTwinHandlers.ts";
 import type { SyncConnectorsController } from "../handlers/syncConnectorsHandlers.ts";
 import type { VoiceAudioController } from "../handlers/voiceAudioHandlers.ts";
 import type { WatchSupervisorHandlers } from "../handlers/watchSupervisorHandlers.ts";
@@ -96,6 +97,7 @@ export interface CompanionAndReachDeps {
   buildWatch: BuildWatchHandlers;
   watchSupervisor: WatchSupervisorHandlers;
   voiceAudio: VoiceAudioController;
+  roomTwin?: RoomTwinController;
   getBrain: () => Brain | null;
   getEngine: () => LocalEngine | null;
   getGameWatch: () => GameWatch | null;
@@ -635,6 +637,58 @@ export async function initializeCompanionAndReach(
     crossDevice: () => deps.getCrossDeviceDispatcher(),
     companionSenses,
     moodChannel: deps.moodChannel,
+    ...(deps.roomTwin
+      ? {
+          roomTwinAr: {
+            getSpatialObjectPins: async () => {
+              if (deps.isLocked()) return [];
+              const rt = deps.roomTwin;
+              if (!rt) return [];
+              const twin = rt.getTwin();
+              if (!twin.isEnabled || twin.isTamperLatched) return [];
+              const objs = await twin.listObjects({ limit: 64 }).catch(() => []);
+              rt.getStereoArSession().projectSpatialObjectPins(objs);
+              return objs.map((obj) => ({
+                objectId: obj.id,
+                label: obj.objectLabel,
+                roomZone: obj.roomZone,
+                worldCenter: obj.center,
+                confidence: obj.confidence,
+              }));
+            },
+            ingestAnchorTelemetry: async (input) => {
+              if (deps.isLocked()) {
+                return {
+                  ok: false,
+                  status: 423,
+                  code: "VAULT_LOCKED",
+                  message: "Vault is locked; Stereo AR anchor telemetry rejected fail-closed.",
+                };
+              }
+              const rt = deps.roomTwin;
+              if (!rt) {
+                return {
+                  ok: false,
+                  status: 503,
+                  code: "ROOM_TWIN_AR_UNAVAILABLE",
+                  message: "Room Digital Twin & Stereo AR controller unavailable.",
+                };
+              }
+              try {
+                const updated = rt.getStereoArSession().ingestExternalAnchorTelemetry(input);
+                return { ok: true, anchor: updated.anchor, stereo: updated.stereo };
+              } catch (err) {
+                return {
+                  ok: false,
+                  status: 400,
+                  code: "INVALID_ANCHOR_TELEMETRY",
+                  message: err instanceof Error ? err.message : String(err),
+                };
+              }
+            },
+          },
+        }
+      : {}),
     getMemorySyncBridge: () => {
       try {
         return deps.ensureSyncSubsystem().bridge;

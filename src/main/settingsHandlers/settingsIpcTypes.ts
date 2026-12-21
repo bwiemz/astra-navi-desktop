@@ -59,6 +59,7 @@ import type { UpdateCheckResult } from "../../core/updateCheck.ts";
 import type { LlamaVisionSidecar } from "../../core/visionSidecar.ts";
 import type { WindowsAgentPlatformController } from "../../core/windowsAgentPlatform/index.ts";
 import type { ReachyMiniController } from "../../daemon/handlers/reachyMiniHandlers.ts";
+import type { RoomTwinController } from "../../daemon/handlers/roomTwinHandlers.ts";
 import type {
   CustomBrainDownloadProgressView,
   CustomBrainRpcMap,
@@ -335,6 +336,7 @@ export interface SettingsIpcDeps {
   ): Promise<DuplexTaskResolveResult> | DuplexTaskResolveResult;
   onnxSpanVerifierStatus?(): OnnxSpanVerifierStatus | null;
   whiteBoxProbes?(): WhiteBoxProbeController | null;
+  roomTwin?(): RoomTwinController | null;
   dataDir?(): string;
   workspaceDir?(): string;
   memoryOs?(): MemoryOsStore | null;

@@ -97,6 +97,10 @@ import {
   type OmniShadowController,
 } from "./omniShadowHandlers.ts";
 import {
+  createRoomTwinHandlers,
+  type RoomTwinController,
+} from "./roomTwinHandlers.ts";
+import {
   createVisionVpiHandlers,
   type VisionVpiController,
 } from "./visionVpiHandlers.ts";
@@ -168,6 +172,7 @@ export interface V5RuntimeHandlers {
   readonly causalGround: CausalGroundController;
   readonly sel4Edge: Sel4EdgeController;
   readonly omniShadow: OmniShadowController;
+  readonly roomTwin: RoomTwinController;
   buildRpcHandlers(): Record<string, DaemonRpcHandler>;
 }
 
@@ -347,6 +352,18 @@ export function createV5RuntimeHandlers(deps: V5RuntimeWiringDeps): V5RuntimeHan
     getVHarnessTapGate: () => vharness.getTapGate(),
     getShadowIfcTracker: () => deps.getBrain()?.getShadowIfcTracker() ?? null,
   });
+  const roomTwin = createRoomTwinHandlers({
+    config: deps.config,
+    dataPath: deps.dataPath,
+    getEncryptedStore: deps.getEncryptedStore,
+    isLocked: deps.isLocked,
+    getResourceGovernor: deps.getResourceGovernor,
+    getGameWatch: deps.getGameWatch,
+    getSpatialObjectMemory: () => spatialMemory.getStoreIfUnlocked(),
+    ...(deps.getMemoryStore ? { getMemoryStore: deps.getMemoryStore } : {}),
+    ...(deps.getMemoryOs ? { getMemoryOs: deps.getMemoryOs } : {}),
+    ...(deps.getErasureReceiptStore ? { getErasureReceiptStore: deps.getErasureReceiptStore } : {}),
+  });
   const durableHtn = createDurableHtnHandlers({
     config: deps.config,
     dataPath: deps.dataPath,
@@ -395,6 +412,7 @@ export function createV5RuntimeHandlers(deps: V5RuntimeWiringDeps): V5RuntimeHan
     causalGround,
     sel4Edge,
     omniShadow,
+    roomTwin,
     buildRpcHandlers: () => ({
       ...roomProtocols.buildRpcHandlers(),
       ...worldProactivity.buildRpcHandlers(),
@@ -419,6 +437,7 @@ export function createV5RuntimeHandlers(deps: V5RuntimeWiringDeps): V5RuntimeHan
       ...causalGround.buildRpcHandlers(),
       ...sel4Edge.buildRpcHandlers(),
       ...omniShadow.buildRpcHandlers(),
+      ...roomTwin.buildRpcHandlers(),
     }),
   };
 }

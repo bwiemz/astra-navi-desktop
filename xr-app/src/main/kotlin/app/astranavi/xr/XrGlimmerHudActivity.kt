@@ -45,6 +45,10 @@ class XrGlimmerHudActivity : ComponentActivity() {
     private var ambientGestureStatus by mutableStateOf(
         "OpenXR Gaze + Gyro Sensors Ready (>=250 ms dwell)",
     )
+    private val stereoAnchorController = XrStereoArAnchorController()
+    private var projectedPins by mutableStateOf<List<XrStereoArAnchorController.ProjectedStereoPin>>(
+        emptyList(),
+    )
 
     private lateinit var gestureDetector: XrAmbientGestureDetector
 
@@ -67,29 +71,36 @@ class XrGlimmerHudActivity : ComponentActivity() {
         refreshFromStation(prefs)
 
         setContent {
-            XrProjectedGlassesHost.GlimmerHudSurface(
-                snapshot = hudSnapshot,
-                ambientGestureStatus = ambientGestureStatus,
-                gestureDetector = gestureDetector,
-                onApproveSafeCard = { card ->
-                    ioExecutor.execute {
-                        XrStationClient.submitOneTapApproval(prefs, card, true, null)
-                        refreshFromStation(prefs)
-                    }
-                },
-                onDenyCard = { card ->
-                    ioExecutor.execute {
-                        XrStationClient.submitOneTapApproval(prefs, card, false, null)
-                        refreshFromStation(prefs)
-                    }
-                },
-                onDismissCaption = {
-                    clearLiveCaption()
-                },
-                onAmbientGesture = { event, targetCard ->
-                    dispatchDetectedAmbientGesture(prefs, event, targetCard)
-                },
-            )
+            androidx.compose.foundation.layout.Column {
+                XrProjectedGlassesHost.GlimmerHudSurface(
+                    snapshot = hudSnapshot,
+                    ambientGestureStatus = ambientGestureStatus,
+                    gestureDetector = gestureDetector,
+                    onApproveSafeCard = { card ->
+                        ioExecutor.execute {
+                            XrStationClient.submitOneTapApproval(prefs, card, true, null)
+                            refreshFromStation(prefs)
+                        }
+                    },
+                    onDenyCard = { card ->
+                        ioExecutor.execute {
+                            XrStationClient.submitOneTapApproval(prefs, card, false, null)
+                            refreshFromStation(prefs)
+                        }
+                    },
+                    onDismissCaption = {
+                        clearLiveCaption()
+                    },
+                    onAmbientGesture = { event, targetCard ->
+                        dispatchDetectedAmbientGesture(prefs, event, targetCard)
+                    },
+                )
+                XrStereoArOverlayHost.StereoArPinOverlayCard(
+                    anchor = stereoAnchorController.getAnchorState(),
+                    stereo = stereoAnchorController.getStereoProjectionState(),
+                    projectedPins = projectedPins,
+                )
+            }
         }
     }
 
@@ -197,8 +208,11 @@ class XrGlimmerHudActivity : ComponentActivity() {
     private fun refreshFromStation(prefs: android.content.SharedPreferences) {
         ioExecutor.execute {
             val next = XrStationClient.fetchHudSnapshot(prefs)
+            val pins = XrStationClient.fetchSpatialObjectPins(prefs)
+            val projected = stereoAnchorController.projectSpatialPins(pins)
             runOnUiThread {
                 hudSnapshot = next
+                projectedPins = projected
             }
         }
     }

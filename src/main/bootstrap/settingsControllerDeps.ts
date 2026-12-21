@@ -954,6 +954,7 @@ export function buildSettingsControllerDeps(
     },
     onnxSpanVerifierStatus: () => ctx.getDaemon()?.getOnnxSpanVerifierStatus() ?? null,
     whiteBoxProbes: () => ctx.getDaemon()?.getWhiteBoxProbes() ?? null,
+    roomTwin: () => ctx.getDaemon()?.getRoomTwin() ?? null,
     gameWatch: () => ctx.getDaemon()?.getGameWatch() ?? null,
     dataDir: () => ctx.getDaemon()?.getDataDir() ?? dataDir(),
     workspaceDir: () => ctx.getDaemon()?.getEnvironment()?.workspace ?? workspaceDir(),

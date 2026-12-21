@@ -74,6 +74,11 @@ export const FORBIDDEN_CATALOG_IDENTIFIERS = [
   "Ultralytics",
   "YOLOv11",
   "YOLOv12",
+  "HOV-SG",
+  "MonoGS",
+  "RTG-SLAM",
+  "generic_model.pkl",
+  "InsightFace",
 ] as const;
 
 /** Phase v7.0–v7.5 Hard SPDX & Upstream Artifact Ban List (fail-closed in CI and catalog audits). */
@@ -199,6 +204,11 @@ const FORBIDDEN_IDENTIFIER_RES: readonly { label: string; re: RegExp }[] = [
   { label: "Ultralytics", re: /(?<![A-Za-z])Ultralytics(?![A-Za-z])/i },
   { label: "YOLOv11", re: /(?<![A-Za-z])YOLO[\s_-]?v?11(?![A-Za-z0-9])/i },
   { label: "YOLOv12", re: /(?<![A-Za-z])YOLO[\s_-]?v?12(?![A-Za-z0-9])/i },
+  { label: "HOV-SG", re: /(?<![A-Za-z])HOV[\s_-]?SG(?![A-Za-z])/i },
+  { label: "MonoGS", re: /(?<![A-Za-z])Mono[\s_-]?GS(?![A-Za-z])/i },
+  { label: "RTG-SLAM", re: /(?<![A-Za-z])RTG[\s_-]?SLAM(?![A-Za-z])/i },
+  { label: "generic_model.pkl", re: /(?<![A-Za-z0-9_])generic_model\.pkl(?![A-Za-z0-9_])/i },
+  { label: "InsightFace", re: /(?<![A-Za-z])Insight[\s_-]?Face(?![A-Za-z])/i },
 ];
 
 /** Blocks standalone Llama model families in identity/artifact fields without flagging `managed-llama` in prose notes. */
@@ -1179,5 +1189,221 @@ export function auditNextGenEngineWeightPins(
     pinnedCount,
     violations,
     entries: audited,
+  };
+}
+
+// ─── Phase v9.3 Track 1: 3D Room Digital Twin & FLAME-Free Avatar SBOM Gate ────
+
+/**
+ * Phase v9.3 Hard License & Non-Commercial Asset Ban List (fail-closed in CI and runtime SBOM):
+ * - `HOV-SG`: academic-only MIT commercial restriction clause.
+ * - `MonoGS` (`arXiv:2311.11700`): Imperial College non-commercial license.
+ * - In-process `RTG-SLAM` (`arXiv:2404.19706`): `GPL-3.0` copyleft (external user IPC only, banned in-process).
+ * - MPI `FLAME` (`generic_model.pkl`): Max Planck Institute non-commercial head model.
+ * - `InsightFace`: non-commercial face/landmark detector checkpoints (`buffalo_l` / `antelopev2`).
+ */
+export const V93_HARD_LICENSE_BAN_LIST = {
+  licenses: [
+    "GPL-3.0",
+    "AGPL-3.0",
+    "CC-BY-NC-4.0",
+    "CC-BY-NC-SA-4.0",
+    "Non-Commercial",
+    "MIT-Academic-Only",
+    "Imperial-Non-Commercial",
+    "MPI-FLAME-Non-Commercial",
+  ],
+  identifiers: [
+    "HOV-SG",
+    "MonoGS",
+    "RTG-SLAM",
+    "FLAME",
+    "generic_model.pkl",
+    "InsightFace",
+  ],
+} as const;
+
+export const V93_BANNED_SBOM_FILE_PATTERNS: readonly { readonly label: string; readonly re: RegExp }[] = [
+  { label: "MPI FLAME (generic_model.pkl)", re: /(?:^|[/\\])(?:generic_model|flame(?:_20\d\d)?|flame_static_embedding|flame_dynamic_embedding)\.(?:pkl|npz|obj|fbx|glb)$/i },
+  { label: "HOV-SG", re: /(?:^|[/\\._-])hov[_-]?sg(?:[/\\._-]|$)/i },
+  { label: "MonoGS", re: /(?:^|[/\\._-])mono[_-]?gs(?:[/\\._-]|$)/i },
+  { label: "RTG-SLAM (GPL-3.0)", re: /(?:^|[/\\._-])rtg[_-]?slam(?:[/\\._-]|$)/i },
+  { label: "InsightFace", re: /(?:^|[/\\._-])(?:insightface|buffalo_[ls]|antelopev2)(?:[/\\._-]|$)/i },
+];
+
+export const V93_BANNED_SBOM_MANIFEST_PATTERNS: readonly { readonly label: string; readonly re: RegExp }[] = [
+  { label: "HOV-SG", re: /(?<![A-Za-z])HOV[\s_-]?SG(?![A-Za-z])/i },
+  { label: "MonoGS", re: /(?<![A-Za-z])Mono[\s_-]?GS(?![A-Za-z])/i },
+  { label: "RTG-SLAM", re: /(?<![A-Za-z])RTG[\s_-]?SLAM(?![A-Za-z])/i },
+  { label: "MPI FLAME (generic_model.pkl)", re: /(?<![A-Za-z0-9_])(?:generic_model\.pkl|flame_model|mpi[_-]?flame)(?![A-Za-z0-9_])/i },
+  { label: "InsightFace", re: /(?<![A-Za-z])Insight[\s_-]?Face(?![A-Za-z])/i },
+];
+
+export type V93SpatialAvatarRole =
+  | "room-twin-scene-graph"
+  | "room-twin-layout-optin"
+  | "avatar-relighting-rig"
+  | "tethered-openxr-ar";
+
+export interface V93SpatialAvatarPin {
+  readonly id: string;
+  readonly name: string;
+  readonly role: V93SpatialAvatarRole;
+  readonly spdxLicense: string;
+  readonly optInOnly: boolean;
+  readonly upstreamRepo: string;
+  readonly paperRef?: string;
+  readonly flameFree: boolean;
+  readonly inProcessAllowed: boolean;
+  readonly notes?: string;
+}
+
+const ALLOWED_V93_DEFAULT_SPDX = new Set<string>(ALLOWED_DEFAULT_SPDX_LICENSES);
+const ALLOWED_V93_OPTIN_SPDX = new Set<string>([
+  ...ALLOWED_DEFAULT_SPDX_LICENSES,
+  "CC-BY-4.0",
+]);
+
+/**
+ * Audited Phase v9.3 Track 1 spatial twin, avatar relighting, and OpenXR AR component SBOM.
+ * Strictly zero FLAME, HOV-SG, MonoGS, in-process RTG-SLAM (GPL-3.0), or InsightFace assets.
+ */
+export const V93_SPATIAL_AVATAR_PINS: readonly V93SpatialAvatarPin[] = Object.freeze([
+  {
+    id: "clio-scene-graph",
+    name: "Clio Task-Driven Open-Set 3D Scene Graph (MIT-SPARK)",
+    role: "room-twin-scene-graph",
+    spdxLicense: "BSD-2-Clause",
+    optInOnly: true,
+    upstreamRepo: "MIT-SPARK/Clio",
+    paperRef: "arXiv:2404.13696",
+    flameFree: true,
+    inProcessAllowed: true,
+    notes: "Local-only volatile-RAM 3D semantic clustering under <1.5 GB VRAM / <2 GB RAM caps.",
+  },
+  {
+    id: "spatiallm-qwen-0.5b",
+    name: "SpatialLM-Qwen-0.5B Oriented 3D Layout Model",
+    role: "room-twin-layout-optin",
+    spdxLicense: "CC-BY-4.0",
+    optInOnly: true,
+    upstreamRepo: "manycore-research/SpatialLM-Qwen-0.5B",
+    paperRef: "arXiv:2506.07491",
+    flameFree: true,
+    inProcessAllowed: true,
+    notes: "Strictly opt-in CC-BY-4.0 0.5B oriented 3D bounding-box layout parser over loopback.",
+  },
+  {
+    id: "ict-facekit-relighting",
+    name: "USC-ICT/ICT-FaceKit MIT Morphable Head & L2 SH Relighting",
+    role: "avatar-relighting-rig",
+    spdxLicense: "MIT",
+    optInOnly: false,
+    upstreamRepo: "USC-ICT/ICT-FaceKit",
+    flameFree: true,
+    inProcessAllowed: true,
+    notes: "100% custom-mod compatible MIT 9-band L2 spherical harmonic ambient relighting (<2 ms @ 60 FPS).",
+  },
+  {
+    id: "openxr-stereo-ar-xreal",
+    name: "Android XR / OpenXR Tethered Stereo AR (XREAL Aura ~70 deg FoV)",
+    role: "tethered-openxr-ar",
+    spdxLicense: "Apache-2.0",
+    optInOnly: true,
+    upstreamRepo: "androidx.xr",
+    flameFree: true,
+    inProcessAllowed: true,
+    notes: "6DoF room-anchor tracker & 3D spatial object pin overlay over pinned X25519MLKEM768 TLS.",
+  },
+]);
+
+/**
+ * Audits Phase v9.3 spatial digital twin & avatar SBOM entries fail-closed against the
+ * 5 hard-banned assets (`HOV-SG`, `MonoGS`, in-process `RTG-SLAM` `GPL-3.0`, MPI `FLAME`
+ * `generic_model.pkl`, and `InsightFace`) and SPDX license rules (`CC-BY-4.0` strictly opt-in).
+ */
+export function auditV93SpatialAvatarSbom(
+  entries: readonly V93SpatialAvatarPin[] = V93_SPATIAL_AVATAR_PINS,
+): CatalogPinAuditReport {
+  const violations: CatalogPinViolation[] = [];
+  let pinnedCount = 0;
+
+  for (const entry of entries) {
+    const own: CatalogPinViolation[] = [];
+    const id = entry.id || "<unknown>";
+    const license = withoutUnseen(String(entry.spdxLicense ?? "").normalize("NFKC")).trim();
+
+    const blockedHit = BLOCKED_LICENSE_RES.find(({ re }) => re.test(license));
+    if (blockedHit || /academic[- ]?only|imperial[- ]?non[- ]?commercial|mpi[- ]?flame/i.test(license)) {
+      own.push({
+        presetId: id,
+        code: "blocked_license",
+        detail: `v9.3 SBOM entry "${id}" uses hard-blocked license "${license}" (${blockedHit?.label ?? "non-commercial"}).`,
+      });
+    } else if (entry.optInOnly) {
+      if (!ALLOWED_V93_OPTIN_SPDX.has(license)) {
+        own.push({
+          presetId: id,
+          code: "disallowed_license",
+          detail: `v9.3 opt-in SBOM entry "${id}" license "${license}" is not in allowed SPDX list (${[...ALLOWED_V93_OPTIN_SPDX].join(", ")}).`,
+        });
+      }
+    } else if (!ALLOWED_V93_DEFAULT_SPDX.has(license)) {
+      own.push({
+        presetId: id,
+        code: "byo_license_not_opt_in",
+        detail: `v9.3 default SBOM entry "${id}" license "${license}" requires optInOnly: true.`,
+      });
+    }
+
+    if (entry.flameFree !== true) {
+      own.push({
+        presetId: id,
+        code: "forbidden_identifier",
+        detail: `v9.3 SBOM entry "${id}" is not certified FLAME-free (flameFree must be true).`,
+      });
+    }
+    if (entry.inProcessAllowed !== true) {
+      own.push({
+        presetId: id,
+        code: "forbidden_identifier",
+        detail: `v9.3 SBOM entry "${id}" is prohibited from in-process execution.`,
+      });
+    }
+
+    const combined = withoutUnseen(
+      `${entry.id} ${entry.name} ${entry.upstreamRepo} ${entry.notes ?? ""}`.normalize("NFKC"),
+    );
+    for (const { label, re } of FORBIDDEN_IDENTIFIER_RES) {
+      if (re.test(combined)) {
+        own.push({
+          presetId: id,
+          code: "forbidden_identifier",
+          detail: `v9.3 SBOM entry "${id}" matches hard-blocked identifier "${label}".`,
+        });
+      }
+    }
+    for (const { label, re } of BLOCKED_LICENSE_RES) {
+      if (re.test(withoutUnseen((entry.notes ?? "").normalize("NFKC")))) {
+        own.push({
+          presetId: id,
+          code: "blocked_license",
+          detail: `v9.3 SBOM entry "${id}" notes reference hard-blocked license "${label}".`,
+        });
+      }
+    }
+
+    if (own.length === 0) {
+      pinnedCount += 1;
+    } else {
+      violations.push(...own);
+    }
+  }
+
+  return {
+    ok: entries.length > 0 && violations.length === 0,
+    checkedEntries: entries.length,
+    pinnedCount,
+    violations,
   };
 }

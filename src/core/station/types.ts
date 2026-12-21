@@ -383,6 +383,49 @@ export interface StationDeps {
   /** Optional local VRM model provider enabling the Pocket Astra VRM preview toggle. */
   vrmModel?(): { file: string; name: string } | null;
   /**
+   * Optional Phase v9.3 Track 1 Encrypted 3D Room Digital Twin & Tethered OpenXR Stereo AR bridge
+   * backing `GET /api/room-twin/pins` and `POST /api/room-twin/anchor` over pinned `X25519MLKEM768` TLS.
+   */
+  roomTwinAr?: {
+    getSpatialObjectPins(): Promise<
+      readonly {
+        readonly objectId: string;
+        readonly label: string;
+        readonly roomZone: string;
+        readonly worldCenter: readonly [number, number, number];
+        readonly confidence: number;
+      }[]
+    >;
+    ingestAnchorTelemetry(input: {
+      readonly anchorId: string;
+      readonly locked: boolean;
+      readonly currentDriftMeters: number;
+      readonly maxObservedDriftMeters: number;
+      readonly relocalizationCount: number;
+      readonly stereoRenderHz: number;
+      readonly tlsGroup?: string;
+      readonly ipdMeters?: number;
+      readonly pose?: {
+        readonly x: number;
+        readonly y: number;
+        readonly z: number;
+        readonly qx: number;
+        readonly qy: number;
+        readonly qz: number;
+        readonly qw: number;
+        readonly timestampMs: number;
+      };
+      readonly rawSensorDriftDeltaMeters?: readonly [number, number, number];
+    }): Promise<{
+      readonly ok: boolean;
+      readonly status?: number;
+      readonly code?: string;
+      readonly message?: string;
+      readonly anchor?: unknown;
+      readonly stereo?: unknown;
+    }>;
+  };
+  /**
    * Whoever holds a paired device asked for the sign-in password to be reset. Nothing
    * has been changed: the person at the PC is to be told, and may set a new one there.
    */

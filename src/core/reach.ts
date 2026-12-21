@@ -135,6 +135,8 @@ export interface ReachDeps {
   synthesizeVoiceReply?: StationDeps["synthesizeVoiceReply"];
   /** Optional local VRM model provider forwarded into Station `/api/avatar/vrm`. */
   vrmModel?: StationDeps["vrmModel"];
+  /** Optional Phase v9.3 Track 1 Room Digital Twin & Stereo AR endpoints forwarded into Station. */
+  roomTwinAr?: StationDeps["roomTwinAr"];
   /** Optional strict-priority semantic resolver forwarded to desktop and hands tools. */
   semanticResolver?: SemanticResolver;
   /** Optional shared `OsContextEventBus` for `V-6b` acoustic event OS-context fusion. */
@@ -528,6 +530,7 @@ export class Reach {
         ? { synthesizeVoiceReply: this.deps.synthesizeVoiceReply }
         : {}),
       ...(this.deps.vrmModel ? { vrmModel: this.deps.vrmModel } : {}),
+      ...(this.deps.roomTwinAr ? { roomTwinAr: this.deps.roomTwinAr } : {}),
       handsOff: this.deps.config.value.handsOff,
       isHandsOff: () => this.deps.config.value.handsOff,
       ...(this.deps.isGameActive ? { isGameActive: this.deps.isGameActive } : {}),

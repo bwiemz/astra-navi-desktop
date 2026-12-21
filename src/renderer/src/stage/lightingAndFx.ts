@@ -9,6 +9,11 @@ import { Mesh } from "@babylonjs/core/Meshes/mesh";
 import { VertexData } from "@babylonjs/core/Meshes/mesh.vertexData";
 import { TransformNode } from "@babylonjs/core/Meshes/transformNode";
 import type { Scene } from "@babylonjs/core/scene";
+import type {
+  AmbientRelightingEngine,
+  AmbientRelightingFrame,
+  AmbientRelightingTelemetry,
+} from "../../../core/ambientRelighting.ts";
 import {
   ROOM_SCENE_SPECS,
   type ModelFraming,
@@ -412,6 +417,122 @@ export function applyLightingToBabylonScene(params: {
   rig?.vrmRig?.updateLighting(mtoonLighting);
   mmdAnimeShader.updateLighting(mtoonLighting);
   return baseLighting;
+}
+
+/**
+ * Applies a FLAME-free `USC-ICT/ICT-FaceKit` (`MIT`) 9-band L2 Spherical-Harmonic ambient
+ * room-probe relighting frame directly into Babylon lights + VRM 1.0 MToon / MMD custom-mod shaders
+ * (`< 2 ms` budget at `60 FPS`).
+ */
+export function applyAmbientRoomProbeToBabylonScene(params: {
+  scene: Scene;
+  skyLight: HemisphericLight;
+  sunLight: DirectionalLight;
+  probeFrame: AmbientRelightingFrame;
+  rimLight: number;
+  rig: Rig | null;
+  mmdAnimeShader: MmdAnimeShaderController;
+}): StageBaseLighting {
+  const { scene, skyLight, sunLight, probeFrame, rimLight, rig, mmdAnimeShader } = params;
+  const st = probeFrame.stageLightingState;
+  const scale = Math.max(0.4, Math.min(1.8, Number.isFinite(rimLight) ? rimLight : 1));
+  skyLight.diffuse = new Color3(st.skyColor[0], st.skyColor[1], st.skyColor[2]);
+  skyLight.groundColor = new Color3(
+    probeFrame.groundBounceColor[0],
+    probeFrame.groundBounceColor[1],
+    probeFrame.groundBounceColor[2],
+  );
+  skyLight.intensity = st.skyIntensity * scale;
+  sunLight.diffuse = new Color3(
+    Math.min(1, probeFrame.dominantLightColor[0]),
+    Math.min(1, probeFrame.dominantLightColor[1]),
+    Math.min(1, probeFrame.dominantLightColor[2]),
+  );
+  sunLight.direction = new Vector3(
+    probeFrame.dominantLightDir[0],
+    probeFrame.dominantLightDir[1],
+    probeFrame.dominantLightDir[2],
+  );
+  sunLight.intensity = st.sunIntensity * scale;
+  scene.ambientColor = new Color3(
+    Math.min(1, probeFrame.ambientFillColor[0]),
+    Math.min(1, probeFrame.ambientFillColor[1]),
+    Math.min(1, probeFrame.ambientFillColor[2]),
+  );
+  const mtoonLighting = {
+    lightDir: [
+      probeFrame.mtoonUniforms.lightDir[0],
+      probeFrame.mtoonUniforms.lightDir[1],
+      probeFrame.mtoonUniforms.lightDir[2],
+    ] as [number, number, number],
+    lightColor: [
+      Math.min(1.5, probeFrame.mtoonUniforms.lightColor[0] * scale),
+      Math.min(1.5, probeFrame.mtoonUniforms.lightColor[1] * scale),
+      Math.min(1.5, probeFrame.mtoonUniforms.lightColor[2] * scale),
+    ] as [number, number, number],
+    ambientColor: [
+      Math.min(1.2, probeFrame.mtoonUniforms.ambientColor[0] * scale),
+      Math.min(1.2, probeFrame.mtoonUniforms.ambientColor[1] * scale),
+      Math.min(1.2, probeFrame.mtoonUniforms.ambientColor[2] * scale),
+    ] as [number, number, number],
+  };
+  rig?.vrmRig?.updateLighting(mtoonLighting);
+  mmdAnimeShader.updateLighting(mtoonLighting);
+  return { skyIntensity: st.skyIntensity, sunIntensity: st.sunIntensity };
+}
+
+/**
+ * Live runtime toggle wiring `config.stage.ambientRelightingEnabled` directly into Babylon lights
+ * and VRM 1.0 MToon / MMD custom-mod shaders (shared by `Stage` and Node runtime tests).
+ */
+export function applyAmbientRelightingToggleToBabylonScene(params: {
+  engine: AmbientRelightingEngine;
+  enabled: boolean;
+  scene: Scene;
+  skyLight: HemisphericLight;
+  sunLight: DirectionalLight;
+  rimLight: number;
+  rig: Rig | null;
+  mmdAnimeShader: MmdAnimeShaderController;
+  monitorRgb?: readonly [number, number, number];
+}): {
+  readonly baseLighting: StageBaseLighting;
+  readonly lightingState: StageLightingState | null;
+  readonly telemetry: AmbientRelightingTelemetry;
+} {
+  params.engine.setEnabled(params.enabled);
+  if (params.enabled) {
+    const probeFrame = params.engine.stepFromRoomEnvironment(
+      params.monitorRgb ? { monitorRgb: params.monitorRgb } : {},
+    );
+    const baseLighting = applyAmbientRoomProbeToBabylonScene({
+      scene: params.scene,
+      skyLight: params.skyLight,
+      sunLight: params.sunLight,
+      probeFrame,
+      rimLight: params.rimLight,
+      rig: params.rig,
+      mmdAnimeShader: params.mmdAnimeShader,
+    });
+    return {
+      baseLighting,
+      lightingState: probeFrame.stageLightingState,
+      telemetry: params.engine.getTelemetry(),
+    };
+  }
+  const baseLighting = applyDefaultLightingToBabylonScene({
+    scene: params.scene,
+    skyLight: params.skyLight,
+    sunLight: params.sunLight,
+    rimLight: params.rimLight,
+    rig: params.rig,
+    mmdAnimeShader: params.mmdAnimeShader,
+  });
+  return {
+    baseLighting,
+    lightingState: null,
+    telemetry: params.engine.getTelemetry(),
+  };
 }
 
 export function applyDefaultLightingToBabylonScene(params: {

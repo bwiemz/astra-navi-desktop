@@ -20,6 +20,12 @@ import type {
   WebcamPauseReason,
   WebcamPresenceStatus,
 } from "../../shared/ipc.ts";
+import {
+  AmbientRelightingEngine,
+  type AmbientRelightingFrame,
+  type AmbientRelightingTelemetry,
+  type VolatileProbeBufferInput,
+} from "../../core/ambientRelighting.ts";
 import { cloneCharacterStateFrame, type CharacterStateFrame } from "../../core/characterState.ts";
 import type { HologramTelemetry } from "../../shared/hologramCamera.ts";
 import type { LiveSubtitlesTelemetry } from "../../shared/liveSubtitles.ts";
@@ -150,6 +156,8 @@ import {
   wireStageTouchReactions,
 } from "./stage/lifecycle.ts";
 import {
+  applyAmbientRelightingToggleToBabylonScene,
+  applyAmbientRoomProbeToBabylonScene,
   applyDefaultLightingToBabylonScene,
   applyFramingToSceneMaterials,
   applyLightingToBabylonScene,
@@ -304,6 +312,7 @@ export class Stage {
   private transientPropDatapad: StageTransientPropMesh | null = null;
   private readonly cortanaHologram: CortanaHologramController;
   private readonly mmdAnimeShader = new MmdAnimeShaderController();
+  private readonly ambientRelighting = new AmbientRelightingEngine();
   private rig: Rig | null = null;
   private loadToken = 0;
   private framing: ModelFraming = { ...DEFAULT_MODEL_FRAMING };
@@ -1240,9 +1249,72 @@ export class Stage {
 
   getLightingMood(): StageLightingMood { return this.lightingMood; }
 
+  /**
+   * Projects a volatile RAM room-probe frame through the FLAME-free `USC-ICT/ICT-FaceKit` (`MIT`)
+   * L2 (9-band SH) relighting engine (`< 2 ms` @ `60 FPS`) and applies it live to VRM 1.0 / MMD lights.
+   */
+  applyAmbientRoomProbe(input?: VolatileProbeBufferInput): AmbientRelightingFrame {
+    const frame = input
+      ? this.ambientRelighting.stepFromVolatileRoomProbe(input)
+      : this.ambientRelighting.stepFromRoomEnvironment();
+    this.currentLighting = frame.stageLightingState;
+    this.baseLighting = applyAmbientRoomProbeToBabylonScene({
+      scene: this.scene,
+      skyLight: this.skyLight,
+      sunLight: this.sunLight,
+      probeFrame: frame,
+      rimLight: this.framing.rimLight,
+      rig: this.rig,
+      mmdAnimeShader: this.mmdAnimeShader,
+    });
+    if (!this.suspended && !this.gpuYieldedTo2D) {
+      this.stir();
+    }
+    return frame;
+  }
+
+  getAmbientRelightingTelemetry(): AmbientRelightingTelemetry {
+    return this.ambientRelighting.getTelemetry();
+  }
+
+  /**
+   * Live runtime toggle wired from `config.stage.ambientRelightingEnabled` via `stageEmbodiment`.
+   * Enabling drives `applyAmbientRoomProbe()` immediately; disabling restores non-probe lighting.
+   */
+  setAmbientRelightingEnabled(enabled: boolean): AmbientRelightingTelemetry {
+    if (enabled) {
+      this.ambientRelighting.setEnabled(true);
+      this.applyAmbientRoomProbe();
+      return this.getAmbientRelightingTelemetry();
+    }
+    const res = applyAmbientRelightingToggleToBabylonScene({
+      engine: this.ambientRelighting,
+      enabled: false,
+      scene: this.scene,
+      skyLight: this.skyLight,
+      sunLight: this.sunLight,
+      rimLight: this.framing.rimLight,
+      rig: this.rig,
+      mmdAnimeShader: this.mmdAnimeShader,
+    });
+    this.baseLighting = res.baseLighting;
+    if (this.lightingMode === "mood") {
+      this.setLightingMood(this.lightingMood);
+    } else if (this.lightingMode !== "default") {
+      this.setLightingMode(this.lightingMode);
+    } else if (!this.suspended && !this.gpuYieldedTo2D) {
+      this.stir();
+    }
+    return res.telemetry;
+  }
+
   setLightingMode(mode: "default" | "time-of-day" | "screen-ambient", now = new Date()): void {
     this.lightingMode = mode;
     if (mode === "default") {
+      if (this.ambientRelighting.isEnabled) {
+        this.applyAmbientRoomProbe();
+        return;
+      }
       this.baseLighting = applyDefaultLightingToBabylonScene({
         scene: this.scene,
         skyLight: this.skyLight,
@@ -1364,6 +1436,23 @@ export class Stage {
   }
 
   applyScreenAmbientColor(rgb: readonly [number, number, number], strength = 0.45): StageLightingState {
+    if (this.ambientRelighting.isEnabled) {
+      const frame = this.ambientRelighting.stepFromRoomEnvironment({ monitorRgb: rgb });
+      this.currentLighting = frame.stageLightingState;
+      this.baseLighting = applyAmbientRoomProbeToBabylonScene({
+        scene: this.scene,
+        skyLight: this.skyLight,
+        sunLight: this.sunLight,
+        probeFrame: frame,
+        rimLight: this.framing.rimLight,
+        rig: this.rig,
+        mmdAnimeShader: this.mmdAnimeShader,
+      });
+      if (!this.suspended && !this.gpuYieldedTo2D) {
+        this.stir();
+      }
+      return frame.stageLightingState;
+    }
     const blended = blendAmbientScreenLighting(this.currentLighting, rgb, strength);
     this.applyLightingState(blended);
     return blended;

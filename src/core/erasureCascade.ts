@@ -50,6 +50,7 @@ export const ERASURE_RECEIPTS_SEALED_FILE = "erasure-receipts.enc" as const;
 export const REGISTERED_HKDF_ERASURE_COMPARTMENTS = [
   "visual_episodic",
   "spatial_object_memory",
+  "room_digital_twin",
 ] as const;
 export type RegisteredHkdfErasureCompartment = (typeof REGISTERED_HKDF_ERASURE_COMPARTMENTS)[number];
 
@@ -97,6 +98,27 @@ export interface CausalGroundErasureSurface {
 export interface FastWeightShadowErasureSurface {
   zeroizeForErasureCascade(reason?: string): Promise<FastWeightShadowErasureReport>;
   inspectFastWeightTextForAudit(): string;
+}
+
+export interface RoomDigitalTwinSurfaceReport {
+  readonly executed: boolean;
+  readonly purgedRows: number;
+  readonly vacuumed: boolean;
+  readonly resealed: boolean;
+  readonly residualRows: number;
+}
+
+export interface RoomDigitalTwinErasureSurface {
+  purgeForErasureCascade(options?: {
+    readonly targetIds?: readonly string[];
+    readonly matchTokens?: readonly string[];
+    readonly objectLabels?: readonly string[];
+    readonly roomZones?: readonly string[];
+    readonly sinceMs?: number;
+    readonly untilMs?: number;
+    readonly wipeAll?: boolean;
+  }): Promise<RoomDigitalTwinSurfaceReport>;
+  inspectRoomTwinTextForAudit(): Promise<string> | string;
 }
 
 export interface VisualEpisodicSurfaceReport {
@@ -287,6 +309,15 @@ export const ErasureCascadeReceiptSchema = z.object({
         erasureEpoch: z.number().int().min(0),
       })
       .optional(),
+    roomDigitalTwin: z
+      .object({
+        executed: z.boolean(),
+        purgedRows: z.number().int().min(0),
+        vacuumed: z.boolean(),
+        resealed: z.boolean(),
+        residualRows: z.number().int().min(0),
+      })
+      .optional(),
   }),
   prevReceiptHash: z.string().regex(SHA256_RE).nullable(),
   receiptHash: z.string().regex(SHA256_RE),
@@ -356,6 +387,8 @@ export interface ErasureCascadeSurfaces {
   readonly causalGround?: CausalGroundErasureSurface | null;
   /** Optional Phase v9.2 Track 1 IFC-Isolated Fast-Weight Shadow-State surface (`fast-weight-shadow.enc`). */
   readonly fastWeightShadow?: FastWeightShadowErasureSurface | null;
+  /** Optional Phase v9.3 Track 1 Local Encrypted 3D Room Digital Twin surface (`room-digital-twin.enc`). */
+  readonly roomDigitalTwin?: RoomDigitalTwinErasureSurface | null;
 }
 
 export interface ErasureCascadeRequest {
@@ -370,6 +403,7 @@ export interface ErasureCascadeRequest {
   readonly spatialSinceMs?: number;
   readonly spatialUntilMs?: number;
   readonly wipeSpatialMemory?: boolean;
+  readonly wipeRoomDigitalTwin?: boolean;
   readonly wipeCausalGround?: boolean;
   readonly reason: string;
   readonly requestedBy?: "owner" | "policy" | "peer_tombstone";
@@ -1251,6 +1285,33 @@ export async function executeCryptographicErasure(
     );
   }
 
+  let roomDigitalTwinSurface: RoomDigitalTwinSurfaceReport | undefined;
+  const roomTwinRequested =
+    request.wipeRoomDigitalTwin === true ||
+    request.wipeSpatialMemory === true ||
+    compartmentId === "room_digital_twin" ||
+    compartmentId === "spatial_object_memory" ||
+    (request.spatialObjectLabels?.length ?? 0) > 0 ||
+    (request.spatialRoomZones?.length ?? 0) > 0 ||
+    request.spatialSinceMs !== undefined ||
+    request.spatialUntilMs !== undefined ||
+    allCascadeIds.length > 0 ||
+    allMatchNeedles.length > 0;
+  if (surfaces.roomDigitalTwin && roomTwinRequested) {
+    roomDigitalTwinSurface = await surfaces.roomDigitalTwin.purgeForErasureCascade({
+      targetIds: allCascadeIds,
+      matchTokens: allMatchNeedles,
+      ...(request.spatialObjectLabels ? { objectLabels: request.spatialObjectLabels } : {}),
+      ...(request.spatialRoomZones ? { roomZones: request.spatialRoomZones } : {}),
+      ...(request.spatialSinceMs !== undefined ? { sinceMs: request.spatialSinceMs } : {}),
+      ...(request.spatialUntilMs !== undefined ? { untilMs: request.spatialUntilMs } : {}),
+      wipeAll:
+        request.wipeRoomDigitalTwin === true ||
+        request.wipeSpatialMemory === true ||
+        compartmentId === "room_digital_twin",
+    });
+  }
+
   const prevReceiptHash = surfaces.receiptStore
     ? await surfaces.receiptStore.latestReceiptHash()
     : null;
@@ -1316,6 +1377,7 @@ export async function executeCryptographicErasure(
       ...(projectLoraAdaptersSurface ? { projectLoraAdapters: projectLoraAdaptersSurface } : {}),
       ...(causalGroundSurface ? { causalGround: causalGroundSurface } : {}),
       ...(fastWeightShadowSurface ? { fastWeightShadow: fastWeightShadowSurface } : {}),
+      ...(roomDigitalTwinSurface ? { roomDigitalTwin: roomDigitalTwinSurface } : {}),
     },
     prevReceiptHash,
   };
@@ -1418,6 +1480,10 @@ export async function auditErasureCanaryResiduals(input: {
     FastWeightShadowErasureSurface,
     "inspectFastWeightTextForAudit"
   > | null;
+  readonly roomDigitalTwin?: Pick<
+    RoomDigitalTwinErasureSurface,
+    "inspectRoomTwinTextForAudit"
+  > | null;
   readonly interruptionTelemetry?: InterruptionTelemetryStore | null;
   readonly crashHealth?: CrashHealthStore | null;
   readonly receiptStore?: ErasureReceiptStore | null;
@@ -1505,6 +1571,18 @@ export async function auditErasureCanaryResiduals(input: {
     const json = input.fastWeightShadow.inspectFastWeightTextForAudit();
     scanBufferForCanaries(
       "fastWeightShadow",
+      "logical",
+      Buffer.from(json, "utf8"),
+      input.canaries,
+      leaks,
+    );
+  }
+
+  if (input.roomDigitalTwin) {
+    scannedSurfaces.push("roomDigitalTwin:logical");
+    const json = await input.roomDigitalTwin.inspectRoomTwinTextForAudit();
+    scanBufferForCanaries(
+      "roomDigitalTwin",
       "logical",
       Buffer.from(json, "utf8"),
       input.canaries,

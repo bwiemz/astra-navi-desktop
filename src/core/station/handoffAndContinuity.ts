@@ -744,6 +744,189 @@ export async function handleContinuityGesturePostRoute(
   sendJson(response, 200, result);
 }
 
+/**
+ * Serves live 3D Room Digital Twin spatial object pins (`GET /api/room-twin/pins`) to paired
+ * owner XR clients over DER-pinned `X25519MLKEM768` Station HTTPS.
+ * Fail-closed: returns empty `pins: []` whenever vault is locked, twin is disabled, or tampered.
+ */
+export async function handleRoomTwinPinsGetRoute(
+  host: Pick<HandoffContinuityHost, "deps">,
+  _request: IncomingMessage,
+  response: ServerResponse,
+): Promise<void> {
+  const provider = host.deps.roomTwinAr;
+  if (!provider) {
+    return sendJson(response, 200, { ok: true, pins: [] });
+  }
+  const pins = await provider.getSpatialObjectPins();
+  sendJson(response, 200, { ok: true, pins });
+}
+
+function readFiniteNumber(obj: Record<string, unknown>, key: string): number {
+  const raw = obj[key];
+  if (typeof raw !== "number" || !Number.isFinite(raw)) {
+    throw new Refusal(400, `Field "${key}" must be a finite number.`, null, {
+      ok: false,
+      code: "INVALID_ANCHOR_TELEMETRY",
+    });
+  }
+  return raw;
+}
+
+/**
+ * Ingests tethered OpenXR Stereo AR 6DoF room-anchor telemetry (`POST /api/room-twin/anchor`)
+ * from `XrStationClient.postStereoAnchorTelemetry` over pinned `X25519MLKEM768` HTTPS.
+ * Strictly validates finite numbers and PQC TLS group fail-closed before updating `StereoArSessionController`.
+ */
+export async function handleRoomTwinAnchorPostRoute(
+  host: Pick<HandoffContinuityHost, "deps">,
+  request: IncomingMessage,
+  response: ServerResponse,
+): Promise<void> {
+  const body = await readJson(request);
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    throw new Refusal(400, "Anchor telemetry payload must be a JSON object.", null, {
+      ok: false,
+      code: "INVALID_ANCHOR_TELEMETRY",
+    });
+  }
+  const rec = body as Record<string, unknown>;
+  const rawAnchorId = typeof rec["anchorId"] === "string" ? rec["anchorId"].trim() : "";
+  if (!rawAnchorId || rawAnchorId.length > 80) {
+    throw new Refusal(400, 'Field "anchorId" must be a non-empty string (<= 80 chars).', null, {
+      ok: false,
+      code: "INVALID_ANCHOR_TELEMETRY",
+    });
+  }
+  if (typeof rec["locked"] !== "boolean") {
+    throw new Refusal(400, 'Field "locked" must be a boolean.', null, {
+      ok: false,
+      code: "INVALID_ANCHOR_TELEMETRY",
+    });
+  }
+  const currentDriftMeters = readFiniteNumber(rec, "currentDriftMeters");
+  const maxObservedDriftMeters = readFiniteNumber(rec, "maxObservedDriftMeters");
+  const relocalizationCount = readFiniteNumber(rec, "relocalizationCount");
+  const stereoRenderHz = readFiniteNumber(rec, "stereoRenderHz");
+
+  if (
+    currentDriftMeters < 0 ||
+    currentDriftMeters > 10 ||
+    maxObservedDriftMeters < 0 ||
+    maxObservedDriftMeters > 10 ||
+    relocalizationCount < 0 ||
+    stereoRenderHz <= 0 ||
+    stereoRenderHz > 480
+  ) {
+    throw new Refusal(400, "Numeric anchor telemetry values are out of valid bounds.", null, {
+      ok: false,
+      code: "INVALID_ANCHOR_TELEMETRY",
+    });
+  }
+
+  let tlsGroup: string | undefined;
+  if (rec["tlsGroup"] !== undefined) {
+    if (typeof rec["tlsGroup"] !== "string" || rec["tlsGroup"] !== "X25519MLKEM768") {
+      throw new Refusal(400, "tlsGroup must be X25519MLKEM768.", null, {
+        ok: false,
+        code: "INVALID_ANCHOR_TELEMETRY",
+      });
+    }
+    tlsGroup = rec["tlsGroup"];
+  }
+
+  let ipdMeters: number | undefined;
+  if (rec["ipdMeters"] !== undefined) {
+    ipdMeters = readFiniteNumber(rec, "ipdMeters");
+    if (ipdMeters <= 0 || ipdMeters > 0.12) {
+      throw new Refusal(400, 'Field "ipdMeters" is out of range.', null, {
+        ok: false,
+        code: "INVALID_ANCHOR_TELEMETRY",
+      });
+    }
+  }
+
+  let pose:
+    | {
+        readonly x: number;
+        readonly y: number;
+        readonly z: number;
+        readonly qx: number;
+        readonly qy: number;
+        readonly qz: number;
+        readonly qw: number;
+        readonly timestampMs: number;
+      }
+    | undefined;
+  if (rec["pose"] !== undefined) {
+    if (!rec["pose"] || typeof rec["pose"] !== "object" || Array.isArray(rec["pose"])) {
+      throw new Refusal(400, 'Field "pose" must be an object.', null, {
+        ok: false,
+        code: "INVALID_ANCHOR_TELEMETRY",
+      });
+    }
+    const p = rec["pose"] as Record<string, unknown>;
+    pose = {
+      x: readFiniteNumber(p, "x"),
+      y: readFiniteNumber(p, "y"),
+      z: readFiniteNumber(p, "z"),
+      qx: readFiniteNumber(p, "qx"),
+      qy: readFiniteNumber(p, "qy"),
+      qz: readFiniteNumber(p, "qz"),
+      qw: readFiniteNumber(p, "qw"),
+      timestampMs: readFiniteNumber(p, "timestampMs"),
+    };
+  }
+
+  let rawSensorDriftDeltaMeters: readonly [number, number, number] | undefined;
+  if (rec["rawSensorDriftDeltaMeters"] !== undefined) {
+    const arr = rec["rawSensorDriftDeltaMeters"];
+    if (
+      !Array.isArray(arr) ||
+      arr.length !== 3 ||
+      typeof arr[0] !== "number" ||
+      typeof arr[1] !== "number" ||
+      typeof arr[2] !== "number" ||
+      !Number.isFinite(arr[0]) ||
+      !Number.isFinite(arr[1]) ||
+      !Number.isFinite(arr[2])
+    ) {
+      throw new Refusal(400, "rawSensorDriftDeltaMeters must be a 3-tuple of finite numbers.", null, {
+        ok: false,
+        code: "INVALID_ANCHOR_TELEMETRY",
+      });
+    }
+    rawSensorDriftDeltaMeters = [arr[0], arr[1], arr[2]];
+  }
+
+  const provider = host.deps.roomTwinAr;
+  if (!provider) {
+    throw new Refusal(503, "Room Digital Twin & Stereo AR handler is not attached.", null, {
+      ok: false,
+      code: "ROOM_TWIN_AR_UNAVAILABLE",
+    });
+  }
+  const result = await provider.ingestAnchorTelemetry({
+    anchorId: rawAnchorId,
+    locked: rec["locked"],
+    currentDriftMeters,
+    maxObservedDriftMeters,
+    relocalizationCount,
+    stereoRenderHz,
+    ...(tlsGroup !== undefined ? { tlsGroup } : {}),
+    ...(ipdMeters !== undefined ? { ipdMeters } : {}),
+    ...(pose !== undefined ? { pose } : {}),
+    ...(rawSensorDriftDeltaMeters !== undefined ? { rawSensorDriftDeltaMeters } : {}),
+  });
+  if (!result.ok) {
+    throw new Refusal(result.status ?? 400, result.message ?? "Anchor telemetry rejected.", null, {
+      ok: false,
+      code: result.code ?? "INVALID_ANCHOR_TELEMETRY",
+    });
+  }
+  sendJson(response, 200, result);
+}
+
 export async function handleVoiceStreamTurn(
   host: Pick<HandoffContinuityHost, "deps" | "broadcast" | "broadcastToTarget">,
   turn: VoiceStreamTurnContext,

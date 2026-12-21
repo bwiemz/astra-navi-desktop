@@ -1294,6 +1294,34 @@ export const ConfigSchema = z.object({
       xrAmbientMinDwellMs: z.number().int().min(250).max(5_000).default(250),
       xrAmbientMinConfidence: z.number().min(0.5).max(0.99).default(0.75),
       spatialObjectMemoryEnabled: z.boolean().default(false),
+      roomDigitalTwinEnabled: z.boolean().default(false),
+      spatialLmOptIn: z.boolean().default(false),
+      ambientRelightingEnabled: z.boolean().default(true),
+      stereoArEnabled: z.boolean().default(false),
+      roomTwinEndpoint: z
+        .string()
+        .max(300)
+        .transform((val) => val.trim())
+        .refine(
+          (val) => {
+            if (!val) return true;
+            try {
+              const u = new URL(val);
+              if (u.protocol !== "http:" && u.protocol !== "https:") return false;
+              if (u.username || u.password) return false;
+              const h = u.hostname.toLowerCase();
+              const bare = h.startsWith("[") && h.endsWith("]") ? h.slice(1, -1) : h;
+              return bare === "127.0.0.1" || bare === "localhost" || bare === "::1";
+            } catch {
+              return false;
+            }
+          },
+          {
+            message:
+              "stage.roomTwinEndpoint must be empty or a loopback http(s) URL (127.0.0.1, ::1, localhost) without credentials.",
+          },
+        )
+        .default(""),
       audio2faceEndpoint: z
         .string()
         .max(300)

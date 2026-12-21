@@ -463,6 +463,7 @@ function readStageEmbodimentConfig(overrides?: {
   neuralFaceGesture?: boolean;
   audio2FaceEndpointUrl?: string;
   gestureEndpointUrl?: string;
+  ambientRelightingEnabled?: boolean;
 }): MainStageEmbodimentConfig {
   return readStageEmbodimentConfigHelper(
     {

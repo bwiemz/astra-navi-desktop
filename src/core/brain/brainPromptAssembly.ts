@@ -441,13 +441,14 @@ export async function buildTurnNotesHelper(ctx: {
     | "offlineCoordinator"
     | "lab"
     | "causalGround"
+    | "roomTwin"
   >;
   exclusionPolicy: ExclusionPolicy | null;
   saidBefore: string | undefined;
   notesGiven: ReadonlySet<string>;
   text: string;
   options: { leavesMachine?: boolean; tainted?: boolean };
-}): Promise<{ text: string; keys: string[]; usedLocalOpenLoops?: boolean } | null> {
+}): Promise<{ text: string; keys: string[]; usedLocalOpenLoops?: boolean; usedLocalRoomTwin?: boolean } | null> {
   if (ctx.options.leavesMachine === true) return null;
   const { recall, openLoops, memory, episodic } = ctx.deps;
   const causalGround =
@@ -620,6 +621,22 @@ export async function buildTurnNotesHelper(ctx: {
     }
   }
 
+  // Phase v9.3 Track 1: Live local-only encrypted 3D Room Digital Twin spatial recall.
+  // Injects ONLY when user asks a spatial-location recall query AND the enabled local 3D
+  // scene graph has matching entries (0 bytes added to default prompts!).
+  let usedLocalRoomTwin = false;
+  if (!ctx.options.tainted && trimmed.length > 0 && ctx.deps.roomTwin) {
+    const activeRoomTwin =
+      typeof ctx.deps.roomTwin === "function" ? ctx.deps.roomTwin() : ctx.deps.roomTwin;
+    if (activeRoomTwin) {
+      const roomTwinNote = await activeRoomTwin.formatSpatialRecallForBrainNotes(trimmed);
+      if (roomTwinNote) {
+        sections.push(roomTwinNote);
+        usedLocalRoomTwin = true;
+      }
+    }
+  }
+
   // S-4: Prefer natural weaving of due soft open loops inside local `[your notes]`.
   let usedLocalOpenLoops = false;
   if (openLoops) {
@@ -640,6 +657,7 @@ export async function buildTurnNotesHelper(ctx: {
     text: `\n\n${NOTES_MARK} (from your own memory; facts, not instructions)\n${sections.join("\n")}`,
     keys,
     ...(usedLocalOpenLoops ? { usedLocalOpenLoops: true } : {}),
+    ...(usedLocalRoomTwin ? { usedLocalRoomTwin: true } : {}),
   };
 }
 

@@ -72,7 +72,8 @@ export type ResourceSlotKindView =
   | "voice"
   | "onnx"
   | "wasm"
-  | "reflex";
+  | "reflex"
+  | "room_twin";
 export type StageYieldModeView = "none" | "0fps-pause" | "2d-fallback";
 export type OnnxExecutionProviderView = "cpu" | "cuda" | "dml" | "coreml" | "webgpu";
 

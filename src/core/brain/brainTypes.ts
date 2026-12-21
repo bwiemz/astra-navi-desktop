@@ -71,6 +71,7 @@ import type { TapProofTicketGate } from "../vharnessKernel.ts";
 import type { SharedGroundLedger } from "../sharedGroundLedger.ts";
 import type { DualHeadOmniPartitionController } from "../dualHeadOmniPartition.ts";
 import type { FastWeightShadowStateManager } from "../fastWeightShadowState.ts";
+import type { RoomDigitalTwin } from "../roomDigitalTwin.ts";
 
 export interface OmniShadowBrainPorts {
   readonly dualHeadPartition: DualHeadOmniPartitionController;
@@ -235,6 +236,8 @@ export interface BrainDeps {
   causalGround?: SharedGroundLedger | (() => SharedGroundLedger | null);
   /** Optional Phase v9.2 Track 1 Dual-Head Native Omni partition + IFC Fast-Weight Shadow-State ports. */
   omniShadow?: OmniShadowBrainPorts | (() => OmniShadowBrainPorts | null);
+  /** Optional Phase v9.3 Track 1 Local Encrypted 3D Room Digital Twin (`room-digital-twin.enc`) for live spatial recall. */
+  roomTwin?: RoomDigitalTwin | (() => RoomDigitalTwin | null);
   /** Optional explicit Strict Verified Mode override (`H2.2`). */
   strictVerifiedMode?: boolean | (() => boolean);
   /** Optional observer notified on every H3 Seam 2 `EpistemicDecisionRecord`. */

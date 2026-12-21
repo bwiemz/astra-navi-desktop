@@ -67,6 +67,24 @@ export function mountVrmXrContinuityPanel(
   const xrAmbientLastGestureLine = doc.getElementById("xr-ambient-last-gesture-line");
   const spatialXrFeedback = doc.getElementById("spatial-xr-feedback");
 
+  // Phase v9.3 Track 1 controls: Room Twin & Erasure
+  const roomTwinVramRamBadge = doc.getElementById("room-twin-vram-ram-badge");
+  const roomTwinSbomBadge = doc.getElementById("room-twin-sbom-badge");
+  const roomTwinEnabledToggle = doc.getElementById(
+    "room-twin-enabled-toggle",
+  ) as HTMLInputElement | null;
+  const roomTwinSpatialLmToggle = doc.getElementById(
+    "room-twin-spatiallm-toggle",
+  ) as HTMLInputElement | null;
+  const roomTwinRelightingToggle = doc.getElementById(
+    "room-twin-relighting-toggle",
+  ) as HTMLInputElement | null;
+  const roomTwinStereoArToggle = doc.getElementById(
+    "room-twin-stereo-ar-toggle",
+  ) as HTMLInputElement | null;
+  const roomTwinEraseBtn = doc.getElementById("room-twin-erase-btn") as HTMLButtonElement | null;
+  const roomTwinStatusLine = doc.getElementById("room-twin-status-line");
+
   const renderSpatialObjects = (
     objects: readonly SpatialObjectRecordView[],
     vaultLocked: boolean,
@@ -120,6 +138,38 @@ export function mountVrmXrContinuityPanel(
     const xr = view.xrContinuity;
     const sp = view.spatialMemory;
     const gest = view.xrAmbientGestures;
+    const rt = view.roomTwin;
+
+    if (roomTwinEnabledToggle && rt) {
+      roomTwinEnabledToggle.checked = rt.enabled;
+    }
+    if (roomTwinSpatialLmToggle && rt) {
+      roomTwinSpatialLmToggle.checked = rt.spatialLmOptIn;
+    }
+    if (roomTwinRelightingToggle && rt) {
+      roomTwinRelightingToggle.checked = rt.ambientRelightingEnabled;
+    }
+    if (roomTwinStereoArToggle && rt) {
+      roomTwinStereoArToggle.checked = rt.stereoArEnabled;
+    }
+    if (roomTwinVramRamBadge && rt) {
+      roomTwinVramRamBadge.className = rt.gameModePaused
+        ? "mcp-badge mcp-badge-off"
+        : "mcp-badge mcp-badge-ok";
+      roomTwinVramRamBadge.textContent = rt.gameModePaused
+        ? "Game-Mode Auto-Pause: PAUSED (0 B VRAM / 0 B RAM)"
+        : `Resource Cap: ${(rt.allocatedVramBytes / 1e6).toFixed(0)}/${(rt.maxVramBytes / 1e6).toFixed(0)} MB VRAM · ${(rt.allocatedRamBytes / 1e6).toFixed(0)}/${(rt.maxRamBytes / 1e6).toFixed(0)} MB RAM`;
+    }
+    if (roomTwinSbomBadge && rt) {
+      roomTwinSbomBadge.className =
+        rt.sbomBannedHits === 0 ? "mcp-badge mcp-badge-ok" : "mcp-badge mcp-badge-off";
+      roomTwinSbomBadge.textContent = `SBOM Gate: ${rt.sbomBannedHits} Banned Hits (0 FLAME / HOV-SG / MonoGS / RTG-SLAM / InsightFace)`;
+    }
+    if (roomTwinStatusLine && rt) {
+      roomTwinStatusLine.textContent = view.vaultLocked
+        ? "Vault locked — Room Twin objects redacted."
+        : `Room Twin ${rt.enabled ? "ON" : "OFF"} · ${rt.objectCount} objects across ${rt.zoneCount} zone(s) · ${rt.sealedFile}${rt.tamperLatched ? " (TAMPER LATCHED)" : ""}`;
+    }
 
     if (choreographyToggle) {
       choreographyToggle.checked = vrm.prosodyChoreographyEnabled;
@@ -434,6 +484,71 @@ export function mountVrmXrContinuityPanel(
     } catch (err: unknown) {
       if (spatialXrFeedback) {
         spatialXrFeedback.textContent = err instanceof Error ? err.message : String(err);
+      }
+    }
+  });
+
+  roomTwinEnabledToggle?.addEventListener("change", () => {
+    const want = roomTwinEnabledToggle.checked;
+    void applyConfig(
+      { roomDigitalTwinEnabled: want },
+      () => {
+        roomTwinEnabledToggle.checked = !want;
+      },
+      roomTwinStatusLine,
+    );
+  });
+
+  roomTwinSpatialLmToggle?.addEventListener("change", () => {
+    const want = roomTwinSpatialLmToggle.checked;
+    void applyConfig(
+      { spatialLmOptIn: want },
+      () => {
+        roomTwinSpatialLmToggle.checked = !want;
+      },
+      roomTwinStatusLine,
+    );
+  });
+
+  roomTwinRelightingToggle?.addEventListener("change", () => {
+    const want = roomTwinRelightingToggle.checked;
+    void applyConfig(
+      { ambientRelightingEnabled: want },
+      () => {
+        roomTwinRelightingToggle.checked = !want;
+      },
+      roomTwinStatusLine,
+    );
+  });
+
+  roomTwinStereoArToggle?.addEventListener("change", () => {
+    const want = roomTwinStereoArToggle.checked;
+    void applyConfig(
+      { stereoArEnabled: want },
+      () => {
+        roomTwinStereoArToggle.checked = !want;
+      },
+      roomTwinStatusLine,
+    );
+  });
+
+  roomTwinEraseBtn?.addEventListener("click", async () => {
+    if (!api.eraseRoomTwin) return;
+    try {
+      const res = await api.eraseRoomTwin({
+        wipeAll: true,
+        reason: "Owner triggered 7-surface Room Digital Twin erasure from Settings",
+      });
+      renderStatus(res.status);
+      await refreshSpatialList(res.status);
+      if (roomTwinStatusLine) {
+        roomTwinStatusLine.textContent = res.ok
+          ? `7-Surface Room Twin Erasure complete: ${res.purgedRows} purged, residual=${res.residualRows}, receipt=${res.receiptId ?? "local"} (verified=${res.receiptVerified}).`
+          : `Room Twin erase failed: ${res.error ?? "unknown error"}`;
+      }
+    } catch (err: unknown) {
+      if (roomTwinStatusLine) {
+        roomTwinStatusLine.textContent = err instanceof Error ? err.message : String(err);
       }
     }
   });

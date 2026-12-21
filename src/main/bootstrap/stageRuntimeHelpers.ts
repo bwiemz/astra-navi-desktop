@@ -40,6 +40,7 @@ export interface MainStageEmbodimentConfig {
   gpuName: string | null;
   audio2FaceEndpointUrl: string;
   gestureEndpointUrl: string;
+  ambientRelightingEnabled: boolean;
 }
 
 export interface CachedStageGpuTelemetry {
@@ -121,6 +122,7 @@ export function readStageEmbodimentConfig(
     neuralFaceGesture?: boolean;
     audio2FaceEndpointUrl?: string;
     gestureEndpointUrl?: string;
+    ambientRelightingEnabled?: boolean;
   },
 ): MainStageEmbodimentConfig {
   deps.ensureProbed();
@@ -154,6 +156,10 @@ export function readStageEmbodimentConfig(
     gpuName: gpu.gpuName,
     audio2FaceEndpointUrl: rawA2f.trim(),
     gestureEndpointUrl: rawGlsm.trim(),
+    ambientRelightingEnabled:
+      overrides?.ambientRelightingEnabled !== undefined
+        ? overrides.ambientRelightingEnabled
+        : rec?.["ambientRelightingEnabled"] !== false,
   };
 }
 

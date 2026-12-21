@@ -1623,6 +1623,12 @@ async function applyState(state: AppState): Promise<void> {
     if (typeof emb.oculesicsGaze === "boolean") {
       stage?.setOculesicsGazeEnabled?.(emb.oculesicsGaze);
     }
+    if (typeof emb.ambientRelightingEnabled === "boolean") {
+      const relTelemetry = stage?.setAmbientRelightingEnabled?.(emb.ambientRelightingEnabled);
+      if (relTelemetry) {
+        document.body.dataset["ambientRelighting"] = relTelemetry.enabled ? "on" : "off";
+      }
+    }
     if (typeof emb.neuralFaceGesture === "boolean") {
       stage?.configureNeuralFaceGesture?.({
         userOptIn: emb.neuralFaceGesture,
