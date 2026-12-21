@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { X509Certificate } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -34,6 +34,7 @@ import {
   Tb5RdmaBridge,
   validateTb5RdmaPeerConfig,
 } from "../src/core/tb5RdmaBridge.ts";
+import { VHarnessKernelSupervisor } from "../src/core/vharnessKernel.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 import { createHomeClusterHandlers } from "../src/daemon/handlers/homeClusterHandlers.ts";
 import { createSel4EdgeHandlers } from "../src/daemon/handlers/sel4EdgeHandlers.ts";
@@ -808,6 +809,138 @@ describe("Phase v9.2 Track 2: Zero-Python TB5 RDMA Bridge & seL4 Microkit Rust E
       expect(redactedSel4.recentEvents).toEqual([]);
       expect(SEL4_CAP_OBSERVE).toBe(1);
       expect(SEL4_CAP_EDGE_ACTUATOR).toBe(16);
+    },
+    testLimit(60_000),
+  );
+
+  it(
+    "latches fail-closed Policy Halt on 1-bit disk tamper of sel4-edge-supervisor.enc and blocks queued serialize() ops after releaseLockedCaches()",
+    async () => {
+      const { dataDir, enc } = await makeTempEnc("astra-v92-tamper-lock-");
+      const sealedPath = join(dataDir, SEL4_EDGE_SEALED_FILE);
+      const localSupervisors: Sel4EdgeSupervisor[] = [];
+
+      try {
+        // 1. Trigger and persist a Policy Halt, then dispose cleanly
+        const sup1 = new Sel4EdgeSupervisor({
+          dataDir,
+          repoRoot: REPO_ROOT,
+          encryptedStore: enc,
+        });
+        localSupervisors.push(sup1);
+        const halted1 = await sup1.triggerPolicyHalt("pre_tamper_halt");
+        expect(halted1.halted).toBe(true);
+        expect(existsSync(sealedPath)).toBe(true);
+        await sup1.dispose();
+
+        // 2. Flip 1 bit of ciphertext in sel4-edge-supervisor.enc on disk
+        const originalRaw = await readFile(sealedPath, "utf8");
+        const parsed = JSON.parse(originalRaw) as Record<string, unknown>;
+        const ctKey =
+          typeof parsed["ct"] === "string"
+            ? "ct"
+            : typeof parsed["ciphertext"] === "string"
+              ? "ciphertext"
+              : null;
+        expect(ctKey).not.toBeNull();
+        const ctVal = String(parsed[ctKey as string]);
+        const buf = Buffer.from(ctVal, "base64");
+        buf[0] = (buf[0] ?? 0) ^ 0x01;
+        parsed[ctKey as string] = buf.toString("base64");
+        const tamperedRaw = JSON.stringify(parsed);
+        expect(tamperedRaw).not.toBe(originalRaw);
+        await writeFile(sealedPath, tamperedRaw, "utf8");
+
+        // 3. Restart -> hydrateIfPersisted MUST fail closed and latch ERR_STATE_TAMPERED_HALT
+        const sup2 = new Sel4EdgeSupervisor({
+          dataDir,
+          repoRoot: REPO_ROOT,
+          encryptedStore: enc,
+        });
+        localSupervisors.push(sup2);
+        const hydrated = await sup2.hydrateIfPersisted();
+        expect(hydrated).toBe(false);
+        expect(sup2.isPolicyHalted()).toBe(true);
+        expect(sup2.getHaltStatus().code).toBe("ERR_STATE_TAMPERED_HALT");
+
+        // 4. Subsequent heartbeat & VHarness Tier-3 & runSelfTest all fail closed, and disk evidence is NOT overwritten
+        const hb = await sup2.sendHeartbeat();
+        expect(hb.allowed).toBe(false);
+        expect(hb.halted).toBe(true);
+        expect(hb.code).toBe("ERR_STATE_TAMPERED_HALT");
+
+        const vharness = new VHarnessKernelSupervisor({
+          dataDir,
+          repoRoot: REPO_ROOT,
+          encryptedStore: enc,
+          getSel4EdgeGate: () => sup2,
+        });
+        try {
+          const blocked = await vharness.authorizeTier3Action({
+            source: "direct_verify",
+            toolName: "run_command",
+            targetPath: "/workspace/tamper-blocked.sh",
+            ownerApproved: true,
+            ctrace: { consent: "granted", purpose: "owner_direct_task", erasure: "none", tainted: false },
+          });
+          expect(blocked.allowed).toBe(false);
+          expect(blocked.code).toBe("SEL4_EDGE_POLICY_HALT");
+
+          const selfTestBlocked = await sup2.runSelfTest();
+          expect(selfTestBlocked.ok).toBe(false);
+          expect(selfTestBlocked.code).toBe("ERR_STATE_TAMPERED_HALT");
+
+          // Tampered file on disk MUST remain intact (not silently overwritten) until Owner clears!
+          expect(await readFile(sealedPath, "utf8")).toBe(tamperedRaw);
+
+          // 5. Explicit Owner clearPolicyHalt clears halt, writes clean sealed state, and restores nominal operation
+          const cleared = await sup2.clearPolicyHalt({
+            ownerConfirmed: true,
+            reason: "owner_verified_tamper_recovery",
+          });
+          expect(cleared.allowed).toBe(true);
+          expect(cleared.halted).toBe(false);
+          expect(sup2.isPolicyHalted()).toBe(false);
+
+          const hbAfterClear = await sup2.sendHeartbeat();
+          expect(hbAfterClear.allowed).toBe(true);
+          expect(hbAfterClear.code).toBe("OK");
+
+          const resumed = await vharness.authorizeTier3Action({
+            source: "direct_verify",
+            toolName: "run_command",
+            targetPath: "/workspace/tamper-resumed.sh",
+            ownerApproved: true,
+            ctrace: { consent: "granted", purpose: "owner_direct_task", erasure: "none", tainted: false },
+          });
+          expect(resumed.allowed).toBe(true);
+        } finally {
+          await vharness.dispose();
+        }
+        await sup2.dispose();
+
+        // 6. Queued serialize() -> synchronous releaseLockedCaches() race must NEVER re-decrypt into RAM
+        const sup3 = new Sel4EdgeSupervisor({
+          dataDir,
+          repoRoot: REPO_ROOT,
+          encryptedStore: enc,
+        });
+        localSupervisors.push(sup3);
+        const probePromise = sup3.probeSupervisor();
+        const hbPromise = sup3.sendHeartbeat();
+        sup3.releaseLockedCaches();
+        const [probeRes, hbRes] = await Promise.all([probePromise, hbPromise]);
+        expect(probeRes.ok).toBe(false);
+        expect(probeRes.code).toBe("VAULT_LOCKED");
+        expect(hbRes.allowed).toBe(false);
+        expect(hbRes.code).toBe("ERR_VAULT_LOCKED");
+        expect(sup3.isHydrated()).toBe(false);
+        await sup3.dispose();
+      } finally {
+        for (const s of localSupervisors) {
+          await s.dispose().catch(() => undefined);
+        }
+      }
     },
     testLimit(60_000),
   );

@@ -495,6 +495,7 @@ export class Sel4EdgeSupervisor implements Sel4EdgePolicyGate {
   private lastSelfTestSummary: string | null = null;
 
   private hydrated = false;
+  private diskStateTampered = false;
   private cacheGeneration = 0;
   private opQueue: Promise<void> = Promise.resolve();
   private persistQueue: Promise<void> = Promise.resolve();
@@ -585,13 +586,34 @@ export class Sel4EdgeSupervisor implements Sel4EdgePolicyGate {
     };
   }
 
-  private serialize<T>(fn: () => Promise<T>): Promise<T> {
-    const res = this.opQueue.then(fn, fn);
+  private serialize<T>(fn: (enqueuedGen: number) => Promise<T>): Promise<T> {
+    const enqueuedGen = this.cacheGeneration;
+    const run = async (): Promise<T> => fn(enqueuedGen);
+    const res = this.opQueue.then(run, run);
     this.opQueue = res.then(
       () => undefined,
       () => undefined,
     );
     return res;
+  }
+
+  private latchTamperedDiskHalt(detail: string): void {
+    this.diskStateTampered = true;
+    this.state.halted = true;
+    this.state.haltCode = "ERR_STATE_TAMPERED_HALT";
+    this.state.haltReason = `Refused tampered/corrupted ${SEL4_EDGE_SEALED_FILE}; Policy Halt latched fail-closed until Owner clears (${detail.slice(0, 120)}).`;
+    this.state.haltEpoch = Math.max(1, this.state.haltEpoch + 1);
+    this.lastError = this.state.haltReason;
+    this.hydrated = true;
+    if (this.client?.isRunning()) {
+      void this.client
+        .call("restore_halt", {
+          halt_epoch: Math.max(1, this.state.haltEpoch),
+          last_seq: this.state.lastSeq,
+          now_ms: this.now(),
+        })
+        .catch(() => undefined);
+    }
   }
 
   private readPersistedUnlocked(): PersistedSel4State | null {
@@ -628,19 +650,21 @@ export class Sel4EdgeSupervisor implements Sel4EdgePolicyGate {
    * Lazily hydrates persisted halt state & audit history from `sel4-edge-supervisor.enc`
    * ONLY when the sealed file already exists on disk (`0` cold-boot writes!).
    * Guarded by `cacheGeneration` so an unlock/lock race can never re-populate RAM after lock.
+   * Fail-closed on disk tamper/corruption: latches `ERR_STATE_TAMPERED_HALT` until Owner clears.
    */
-  async hydrateIfPersisted(): Promise<boolean> {
-    if (this.isLockedFn() || !this.enc) return false;
-    if (this.hydrated) return true;
+  async hydrateIfPersisted(expectedGen?: number): Promise<boolean> {
+    const gen = expectedGen ?? this.cacheGeneration;
+    if (this.isLockedFn() || !this.enc || this.cacheGeneration !== gen) return false;
+    if (this.hydrated) return !this.diskStateTampered;
     if (!existsSync(this.sealedFilePath)) return false;
 
-    const expectedGen = this.cacheGeneration;
     try {
       const loaded = this.readPersistedUnlocked();
       if (!loaded) return false;
-      if (this.cacheGeneration !== expectedGen || this.isLockedFn()) {
+      if (this.cacheGeneration !== gen || this.isLockedFn()) {
         return false;
       }
+      this.diskStateTampered = false;
       this.state.halted = loaded.halted;
       this.state.haltCode = loaded.haltCode;
       this.state.haltReason = loaded.haltReason;
@@ -661,16 +685,26 @@ export class Sel4EdgeSupervisor implements Sel4EdgePolicyGate {
       this.hydrated = true;
       return true;
     } catch (err) {
-      this.lastError = err instanceof Error ? err.message : String(err);
+      if (this.cacheGeneration !== gen || this.isLockedFn()) {
+        return false;
+      }
+      this.latchTamperedDiskHalt(err instanceof Error ? err.message : String(err));
       return false;
     }
   }
 
-  private schedulePersist(pendingEvent?: Sel4EdgeAuditEventView): Promise<void> {
-    const enqueuedGen = this.cacheGeneration;
+  private schedulePersist(
+    pendingEvent?: Sel4EdgeAuditEventView,
+    options?: { readonly allowOverwriteTampered?: boolean; readonly expectedGen?: number },
+  ): Promise<void> {
+    const enqueuedGen = options?.expectedGen ?? this.cacheGeneration;
     const job = async (): Promise<void> => {
       // Strictly abort if vault locked / cacheGeneration advanced before this queued write ran!
       if (this.cacheGeneration !== enqueuedGen || this.isLockedFn() || !this.enc) {
+        return;
+      }
+      // Never silently overwrite tamper evidence before Owner explicitly clears the tamper halt!
+      if (this.diskStateTampered && options?.allowOverwriteTampered !== true) {
         return;
       }
       if (!this.hydrated && existsSync(this.sealedFilePath)) {
@@ -687,8 +721,12 @@ export class Sel4EdgeSupervisor implements Sel4EdgePolicyGate {
               .slice(0, MAX_RETAINED_EVENTS);
           }
           this.hydrated = true;
-        } catch {
-          // If unreadable, overwrite only with current verified state.
+        } catch (err) {
+          if (this.cacheGeneration !== enqueuedGen || this.isLockedFn()) return;
+          if (options?.allowOverwriteTampered !== true) {
+            this.latchTamperedDiskHalt(err instanceof Error ? err.message : String(err));
+            return;
+          }
         }
       }
       if (pendingEvent) {
@@ -771,8 +809,14 @@ export class Sel4EdgeSupervisor implements Sel4EdgePolicyGate {
     this.state.haltClears = Math.max(this.state.haltClears, num("halt_clears", 0));
   }
 
-  private async ensureBinaryReadyUnlocked(): Promise<Sel4EdgeSupervisorClient> {
-    await this.hydrateIfPersisted();
+  private async ensureBinaryReadyUnlocked(expectedGen: number): Promise<Sel4EdgeSupervisorClient> {
+    if (this.cacheGeneration !== expectedGen || this.isLockedFn()) {
+      throw new Error("VAULT_LOCKED: cache generation changed before supervisor command ran.");
+    }
+    await this.hydrateIfPersisted(expectedGen);
+    if (this.cacheGeneration !== expectedGen || this.isLockedFn()) {
+      throw new Error("VAULT_LOCKED: cache generation changed during supervisor hydration.");
+    }
     if (this.client && this.client.isRunning() && this.keyArmed) {
       if (this.binaryVaultLocked && !this.isLockedFn()) {
         const resp = await this.client
@@ -781,7 +825,20 @@ export class Sel4EdgeSupervisor implements Sel4EdgePolicyGate {
         if (resp?.ok) {
           this.binaryVaultLocked = false;
           this.syncStateFromBinary(resp.result);
+          if (this.diskStateTampered) {
+            this.state.halted = true;
+            this.state.haltCode = "ERR_STATE_TAMPERED_HALT";
+          }
         }
+      }
+      if (this.state.halted && this.diskStateTampered) {
+        await this.client
+          .call("restore_halt", {
+            halt_epoch: Math.max(1, this.state.haltEpoch),
+            last_seq: this.state.lastSeq,
+            now_ms: this.now(),
+          })
+          .catch(() => undefined);
       }
       return this.client;
     }
@@ -819,8 +876,9 @@ export class Sel4EdgeSupervisor implements Sel4EdgePolicyGate {
       max_force_milli_n: this.state.maxForceMilliN,
     });
 
-    // If a Policy Halt survived restart in sel4-edge-supervisor.enc, re-latch it inside the fresh binary!
+    // If a Policy Halt survived restart (or disk tamper latched fail-closed), re-latch it inside the fresh binary!
     if (this.state.halted) {
+      const preservedCode = this.diskStateTampered ? "ERR_STATE_TAMPERED_HALT" : this.state.haltCode;
       const restored = await client.call("restore_halt", {
         halt_epoch: Math.max(1, this.state.haltEpoch),
         last_seq: this.state.lastSeq,
@@ -828,6 +886,10 @@ export class Sel4EdgeSupervisor implements Sel4EdgePolicyGate {
       });
       if (restored.ok) {
         this.syncStateFromBinary(restored.result);
+        if (this.diskStateTampered) {
+          this.state.halted = true;
+          this.state.haltCode = preservedCode;
+        }
       }
     } else {
       this.syncStateFromBinary(armResp.result?.["state"]);
@@ -879,8 +941,8 @@ export class Sel4EdgeSupervisor implements Sel4EdgePolicyGate {
   }
 
   probeSupervisor(): Promise<{ ok: boolean; code: string; message: string }> {
-    return this.serialize(async () => {
-      if (this.isLockedFn()) {
+    return this.serialize(async (enqueuedGen) => {
+      if (this.isLockedFn() || this.cacheGeneration !== enqueuedGen) {
         return {
           ok: false,
           code: "VAULT_LOCKED",
@@ -888,7 +950,7 @@ export class Sel4EdgeSupervisor implements Sel4EdgePolicyGate {
         };
       }
       try {
-        const client = await this.ensureBinaryReadyUnlocked();
+        const client = await this.ensureBinaryReadyUnlocked(enqueuedGen);
         const t0 = performance.now();
         const resp = await client.call("health");
         const totalMs = performance.now() - t0;
@@ -897,6 +959,10 @@ export class Sel4EdgeSupervisor implements Sel4EdgePolicyGate {
           return { ok: false, code: "SUPERVISOR_PROBE_FAILED", message: this.lastError };
         }
         this.syncStateFromBinary(resp.result?.["state"]);
+        if (this.diskStateTampered) {
+          this.state.halted = true;
+          this.state.haltCode = "ERR_STATE_TAMPERED_HALT";
+        }
         return {
           ok: true,
           code: "SUPERVISOR_READY",
@@ -904,7 +970,11 @@ export class Sel4EdgeSupervisor implements Sel4EdgePolicyGate {
         };
       } catch (err) {
         this.lastError = err instanceof Error ? err.message : String(err);
-        return { ok: false, code: "SUPERVISOR_UNAVAILABLE", message: this.lastError };
+        return {
+          ok: false,
+          code: this.lastError.startsWith("VAULT_LOCKED:") ? "VAULT_LOCKED" : "SUPERVISOR_UNAVAILABLE",
+          message: this.lastError,
+        };
       }
     });
   }
@@ -913,9 +983,9 @@ export class Sel4EdgeSupervisor implements Sel4EdgePolicyGate {
     frame: Sel4EdgeFrameInput,
     options?: { readonly nowMs?: number; readonly persist?: boolean },
   ): Promise<Sel4EdgeFrameDecision> {
-    return this.serialize(async () => {
+    return this.serialize(async (enqueuedGen) => {
       const t0 = performance.now();
-      if (this.isLockedFn()) {
+      if (this.isLockedFn() || this.cacheGeneration !== enqueuedGen) {
         return {
           allowed: false,
           halted: this.state.halted,
@@ -926,7 +996,24 @@ export class Sel4EdgeSupervisor implements Sel4EdgePolicyGate {
           totalCheckMs: Number((performance.now() - t0).toFixed(4)),
         };
       }
-      const client = await this.ensureBinaryReadyUnlocked();
+      let client: Sel4EdgeSupervisorClient;
+      try {
+        client = await this.ensureBinaryReadyUnlocked(enqueuedGen);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.startsWith("VAULT_LOCKED:")) {
+          return {
+            allowed: false,
+            halted: this.state.halted,
+            haltTriggered: false,
+            code: "ERR_VAULT_LOCKED",
+            reason: msg,
+            kernelLatencyMs: null,
+            totalCheckMs: Number((performance.now() - t0).toFixed(4)),
+          };
+        }
+        throw err;
+      }
       const nowMs = options?.nowMs ?? this.now();
       const resp = await client.call("verify_frame", {
         now_ms: nowMs,
@@ -943,11 +1030,19 @@ export class Sel4EdgeSupervisor implements Sel4EdgePolicyGate {
       const totalCheckMs = Number((performance.now() - t0).toFixed(4));
       const res = resp.result ?? {};
       this.syncStateFromBinary(res["state"]);
-      const allowed = resp.ok === true && res["allowed"] === true;
-      const halted = res["halted"] === true;
+      if (this.diskStateTampered) {
+        this.state.halted = true;
+        this.state.haltCode = "ERR_STATE_TAMPERED_HALT";
+      }
+      const allowed = resp.ok === true && res["allowed"] === true && !this.diskStateTampered;
+      const halted = res["halted"] === true || this.diskStateTampered;
       const haltTriggered = res["halt_triggered"] === true;
-      const code = String(res["code"] ?? resp.error ?? "ERR_SUPERVISOR");
-      const reason = String(res["reason"] ?? resp.error ?? code);
+      const code = this.diskStateTampered
+        ? "ERR_STATE_TAMPERED_HALT"
+        : String(res["code"] ?? resp.error ?? "ERR_SUPERVISOR");
+      const reason = this.diskStateTampered
+        ? (this.state.haltReason ?? "Refused tampered sel4-edge-supervisor.enc; Policy Halt latched.")
+        : String(res["reason"] ?? resp.error ?? code);
       const kernelLatencyMs =
         typeof res["latency_ms"] === "number" ? Number(res["latency_ms"]) : null;
       if (haltTriggered) {
@@ -971,7 +1066,7 @@ export class Sel4EdgeSupervisor implements Sel4EdgePolicyGate {
         totalCheckMs,
       };
       if (options?.persist !== false) {
-        await this.schedulePersist(event);
+        await this.schedulePersist(event, { expectedGen: enqueuedGen });
       }
       return {
         allowed,
@@ -1009,9 +1104,9 @@ export class Sel4EdgeSupervisor implements Sel4EdgePolicyGate {
   }
 
   triggerPolicyHalt(reason = "owner_manual_policy_halt"): Promise<Sel4EdgeFrameDecision> {
-    return this.serialize(async () => {
+    return this.serialize(async (enqueuedGen) => {
       const t0 = performance.now();
-      if (this.isLockedFn()) {
+      if (this.isLockedFn() || this.cacheGeneration !== enqueuedGen) {
         return {
           allowed: false,
           halted: this.state.halted,
@@ -1023,12 +1118,32 @@ export class Sel4EdgeSupervisor implements Sel4EdgePolicyGate {
         };
       }
       const cleanReason = reason.trim().slice(0, 140) || "owner_manual_policy_halt";
-      const client = await this.ensureBinaryReadyUnlocked();
+      let client: Sel4EdgeSupervisorClient;
+      try {
+        client = await this.ensureBinaryReadyUnlocked(enqueuedGen);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.startsWith("VAULT_LOCKED:")) {
+          return {
+            allowed: false,
+            halted: this.state.halted,
+            haltTriggered: false,
+            code: "ERR_VAULT_LOCKED",
+            reason: msg,
+            kernelLatencyMs: null,
+            totalCheckMs: Number((performance.now() - t0).toFixed(4)),
+          };
+        }
+        throw err;
+      }
       const resp = await client.call("trigger_halt", { now_ms: this.now() });
       const totalCheckMs = Number((performance.now() - t0).toFixed(4));
       const res = resp.result ?? {};
       this.syncStateFromBinary(res["state"]);
       this.state.halted = true;
+      if (this.diskStateTampered) {
+        this.state.haltCode = "ERR_STATE_TAMPERED_HALT";
+      }
       this.state.haltReason = `Owner Policy Halt (${cleanReason})`;
       const kernelLatencyMs =
         typeof res["latency_ms"] === "number" ? Number(res["latency_ms"]) : null;
@@ -1048,7 +1163,7 @@ export class Sel4EdgeSupervisor implements Sel4EdgePolicyGate {
         kernelLatencyMs,
         totalCheckMs,
       };
-      await this.schedulePersist(event);
+      await this.schedulePersist(event, { expectedGen: enqueuedGen });
       return {
         allowed: false,
         halted: true,
@@ -1065,9 +1180,9 @@ export class Sel4EdgeSupervisor implements Sel4EdgePolicyGate {
     readonly ownerConfirmed: boolean;
     readonly reason?: string;
   }): Promise<Sel4EdgeFrameDecision> {
-    return this.serialize(async () => {
+    return this.serialize(async (enqueuedGen) => {
       const t0 = performance.now();
-      if (this.isLockedFn()) {
+      if (this.isLockedFn() || this.cacheGeneration !== enqueuedGen) {
         return {
           allowed: false,
           halted: this.state.halted,
@@ -1078,7 +1193,24 @@ export class Sel4EdgeSupervisor implements Sel4EdgePolicyGate {
           totalCheckMs: Number((performance.now() - t0).toFixed(4)),
         };
       }
-      const client = await this.ensureBinaryReadyUnlocked();
+      let client: Sel4EdgeSupervisorClient;
+      try {
+        client = await this.ensureBinaryReadyUnlocked(enqueuedGen);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.startsWith("VAULT_LOCKED:")) {
+          return {
+            allowed: false,
+            halted: this.state.halted,
+            haltTriggered: false,
+            code: "ERR_VAULT_LOCKED",
+            reason: msg,
+            kernelLatencyMs: null,
+            totalCheckMs: Number((performance.now() - t0).toFixed(4)),
+          };
+        }
+        throw err;
+      }
       const clearSeq = this.nextSeq();
       const nowMs = this.now();
       const sigHex = options.ownerConfirmed
@@ -1108,9 +1240,14 @@ export class Sel4EdgeSupervisor implements Sel4EdgePolicyGate {
           ? `Owner cleared Policy Halt (${(options.reason ?? "owner_confirmed").trim().slice(0, 120)}).`
           : String(res["reason"] ?? "Owner confirmation required to clear Policy Halt.");
       if (allowed) {
+        this.diskStateTampered = false;
         this.state.halted = false;
         this.state.haltCode = "OK";
         this.state.haltReason = null;
+        this.lastError = null;
+      } else if (this.diskStateTampered) {
+        this.state.halted = true;
+        this.state.haltCode = "ERR_STATE_TAMPERED_HALT";
       }
 
       const event: Sel4EdgeAuditEventView = {
@@ -1126,7 +1263,10 @@ export class Sel4EdgeSupervisor implements Sel4EdgePolicyGate {
         kernelLatencyMs,
         totalCheckMs,
       };
-      await this.schedulePersist(event);
+      await this.schedulePersist(event, {
+        allowOverwriteTampered: allowed,
+        expectedGen: enqueuedGen,
+      });
       return {
         allowed,
         halted,
@@ -1175,6 +1315,16 @@ export class Sel4EdgeSupervisor implements Sel4EdgePolicyGate {
       };
     }
     try {
+      await this.hydrateIfPersisted();
+      if (this.diskStateTampered) {
+        return {
+          ok: false,
+          code: "ERR_STATE_TAMPERED_HALT",
+          message:
+            this.state.haltReason ??
+            `Refused self-test while ${SEL4_EDGE_SEALED_FILE} tamper Policy Halt is latched; Owner must explicitly clear Policy Halt first.`,
+        };
+      }
       const wasHaltedBefore = this.state.halted;
       if (wasHaltedBefore) {
         const cleared = await this.clearPolicyHalt({

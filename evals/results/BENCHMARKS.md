@@ -3249,7 +3249,7 @@ Reproducible live measurement (`node scripts/eval-v91-lora-dgm.ts`, raw JSON com
 
 ## 66. Phase v9.2 Track 2: Zero-Python C++ `mlx.distributed`/JACCL TB5 RDMA Tensor-Parallel Bridge & `seL4` Microkit Rust Edge Safety Supervisor (`CLM-217`, `2026-12-21`)
 
-- **Reproducible Harness & Raw JSON:** `node scripts/eval-v92-tb5-sel4.ts` -> [`evals/results/raw/v92-tb5-sel4-latest.json`](./raw/v92-tb5-sel4-latest.json); unit & live runtime suite `tests/v92Tb5RdmaAndSel4Supervisor.test.ts` (`5/5` PASS); Rust crate tests `cargo check --lib --no-default-features --offline --locked` + `cargo test --offline --locked` (`4/4` PASS, `0` external crates, `0` unsafe); dual-mode E2E `tests/e2e/opaque/v92_tb5_sel4_workbench.e2e.ts` (headless daemon + live built Electron 45 CDP).
+- **Reproducible Harness & Raw JSON:** `node scripts/eval-v92-tb5-sel4.ts` -> [`evals/results/raw/v92-tb5-sel4-latest.json`](./raw/v92-tb5-sel4-latest.json); unit & live runtime suite `tests/v92Tb5RdmaAndSel4Supervisor.test.ts` (`6/6` PASS); Rust crate tests `cargo check --lib --no-default-features --offline --locked` + `cargo test --offline --locked` (`4/4` PASS, `0` external crates, `0` unsafe); dual-mode E2E `tests/e2e/opaque/v92_tb5_sel4_workbench.e2e.ts` (headless daemon + live built Electron 45 CDP).
 
 | Verification Gate | Target / Pass Criterion | Live Measured Result | Verdict |
 | --- | --- | --- | --- |
