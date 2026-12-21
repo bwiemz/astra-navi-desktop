@@ -146,6 +146,7 @@ export class VoiceIO {
   private workletPendingChunks = 0;
   private fillerPlaying = false;
   private nextStartAt = 0;
+  private fallbackEndAtSec = 0;
   private speaking = false;
   private levelFrame = 0;
 
@@ -497,7 +498,17 @@ export class VoiceIO {
     const abortFadeMs = Math.max(5, Math.min(50, options.abortFillerFadeMs ?? FILLER_ABORT_FADE_MS));
 
     // Path A: Playback AudioWorklet ring buffer (10 ms jitter buffer, 5 ms clickless overlap-add).
-    if (this.playbackWorkletState === "ready" && this.playbackNode) {
+    // Keep scheduling on Path B while a fallback buffer (e.g. Sentence 1) is still playing so
+    // a newly warmed worklet cannot overlap Sentence 2 on top of Sentence 1.
+    if (abortingFiller && this.playbackWorkletState === "ready" && this.playbackNode && this.playing.size > 0) {
+      this.fadeOutFallbackFillers(context, abortFadeMs);
+      this.fallbackEndAtSec = 0;
+      this.nextStartAt = context.currentTime;
+    }
+    const fallbackStillPlaying =
+      !abortingFiller &&
+      (this.playing.size > 0 || this.fallbackEndAtSec > context.currentTime + 0.005);
+    if (this.playbackWorkletState === "ready" && this.playbackNode && !fallbackStillPlaying) {
       const targetRate =
         typeof context.sampleRate === "number" && context.sampleRate > 0
           ? context.sampleRate
@@ -601,6 +612,7 @@ export class VoiceIO {
       : Math.max(nowCtxSec + 0.02, this.nextStartAt + gapSec);
     source.start(startAt);
     this.nextStartAt = startAt + buffer.duration;
+    this.fallbackEndAtSec = Math.max(this.fallbackEndAtSec, startAt + buffer.duration);
 
     const entry: ActiveFallbackSource = {
       source,
@@ -663,6 +675,7 @@ export class VoiceIO {
       }
     }
     this.fillerPlaying = false;
+    this.fallbackEndAtSec = 0;
   }
 
   /** Plays a gentle `<50ms` zero-wait Day-1 Wake-Up harmonic chime on the shared `AudioContext`. */
@@ -728,6 +741,7 @@ export class VoiceIO {
       this.playing.clear();
     }
     this.nextStartAt = 0;
+    this.fallbackEndAtSec = 0;
     this.setSpeaking(false);
     this.callbacks.onPlaybackStopped?.({ at: Date.now() + appliedFadeMs });
   }

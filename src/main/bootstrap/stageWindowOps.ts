@@ -402,6 +402,32 @@ export function createWorkPresenceControllerHelper(
   });
 }
 
+export class StageRendererRecoveryGuard {
+  private readonly timestamps: number[] = [];
+  private readonly windowMs: number;
+  private readonly maxRecoveries: number;
+  private readonly now: () => number;
+
+  constructor(options: { windowMs?: number; maxRecoveries?: number; now?: () => number } = {}) {
+    this.windowMs = options.windowMs ?? 60_000;
+    this.maxRecoveries = options.maxRecoveries ?? 3;
+    this.now = options.now ?? (() => Date.now());
+  }
+
+  recordAndShouldRecover(): boolean {
+    const nowMs = this.now();
+    const cutoff = nowMs - this.windowMs;
+    while (this.timestamps.length > 0 && (this.timestamps[0] ?? 0) < cutoff) {
+      this.timestamps.shift();
+    }
+    if (this.timestamps.length >= this.maxRecoveries) {
+      return false;
+    }
+    this.timestamps.push(nowMs);
+    return true;
+  }
+}
+
 export function attachStageWindowAuxEvents(
   created: StageWindow,
   ctx: {
@@ -415,6 +441,7 @@ export function attachStageWindowAuxEvents(
     syncDesktopCursorGazeTimer: () => void;
     sendPresence: () => void;
     resyncMarks: () => void;
+    onRenderProcessGone?: (details: { reason: string; exitCode: number }) => void;
   },
 ): void {
   const window = created.window;
@@ -458,6 +485,10 @@ export function attachStageWindowAuxEvents(
       console.log(`[window:${details.level}] ${details.message}`);
     });
   }
+  created.contents.on("render-process-gone", (_event, details) => {
+    if (ctx.isQuitting() || ctx.isRecreatingWindow() || details.reason === "clean-exit") return;
+    ctx.onRenderProcessGone?.({ reason: details.reason, exitCode: details.exitCode });
+  });
   // A page loaded again has no panel yet: it gets her marks as they are.
   created.contents.on("did-finish-load", ctx.resyncMarks);
   if (!app.isPackaged && process.env["ASTRA_NAVI_SMOKE_FIRST_WINDOW"] === "1") {

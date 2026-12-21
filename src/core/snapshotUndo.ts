@@ -119,6 +119,8 @@ export interface CapturePreChangeRequest {
 export interface UndoOptions {
   asked?: boolean;
   by?: ActionEntry["by"];
+  /** Explicit override allowing undo even when post-action hashes were not recorded. */
+  allowUnverifiedPostState?: boolean;
 }
 
 export interface UndoResult {
@@ -2309,6 +2311,12 @@ export class SnapshotUndoManager {
             );
             continue;
           }
+        } else if (options?.allowUnverifiedPostState !== true) {
+          recordConflict(
+            target.path,
+            "Post-action state was not recorded; refusing destructive removal of existing file.",
+          );
+          continue;
         }
         addPreUndoPath(target.path);
         plannedOps.push({ kind: "remove-file", path: target.path });
@@ -2472,6 +2480,22 @@ export class SnapshotUndoManager {
             );
             continue;
           }
+        } else if (options?.allowUnverifiedPostState !== true && cur) {
+          if (!cur.isFile()) {
+            recordConflict(
+              target.path,
+              "Post-action state was not recorded; refusing overwrite of replaced path.",
+            );
+            continue;
+          }
+          const liveHash = await sha256File(target.path).catch(() => null);
+          if (!target.sha256Before || liveHash !== target.sha256Before) {
+            recordConflict(
+              target.path,
+              "Post-action state was not recorded; refusing overwrite of modified file.",
+            );
+            continue;
+          }
         }
         addPreUndoPath(target.path);
         plannedOps.push({ kind: "restore-file", target, curIsDir: Boolean(cur?.isDirectory()) });
@@ -2528,6 +2552,12 @@ export class SnapshotUndoManager {
               continue;
             }
           }
+        } else if (options?.allowUnverifiedPostState !== true && dirInfo && !dirInfo.isDirectory()) {
+          recordConflict(
+            target.path,
+            "Post-action state was not recorded; refusing removal of non-directory replacement.",
+          );
+          continue;
         }
 
         const removeNonDir = Boolean(dirInfo && !dirInfo.isDirectory());
@@ -2597,6 +2627,12 @@ export class SnapshotUndoManager {
                   );
                   continue;
                 }
+              } else if (options?.allowUnverifiedPostState !== true) {
+                recordConflict(
+                  absPath,
+                  "Post-action state was not recorded; preserving added file without deletion.",
+                );
+                continue;
               }
               addPreUndoPath(absPath);
               plannedOps.push({ kind: "remove-file", path: absPath });
@@ -2780,6 +2816,22 @@ export class SnapshotUndoManager {
                 );
                 continue;
               }
+            }
+          } else if (options?.allowUnverifiedPostState !== true && cur) {
+            if (!cur.isFile()) {
+              recordConflict(
+                dstPath,
+                "Post-action state was not recorded; refusing overwrite of replaced path.",
+              );
+              continue;
+            }
+            const liveHash = await sha256File(dstPath).catch(() => null);
+            if (liveHash !== item.sha256) {
+              recordConflict(
+                dstPath,
+                "Post-action state was not recorded; refusing overwrite of modified file.",
+              );
+              continue;
             }
           }
           if (!removeNonDir) {

@@ -780,8 +780,15 @@ export function registerAppLifecycleGuards(ctx: {
   isQuitting: () => boolean;
   setQuitting: (quitting: boolean) => void;
   showWindow: (focusInput: boolean) => void;
+  showLockedWindow?: () => void;
 }): void {
-  app.on("second-instance", () => ctx.showWindow(true));
+  app.on("second-instance", () => {
+    if (ctx.isLockedEncryption()) {
+      ctx.showLockedWindow?.();
+      return;
+    }
+    ctx.showWindow(true);
+  });
   app.on("window-all-closed", () => {
     if (ctx.isLockedEncryption() && !ctx.isQuitting()) app.quit();
   });

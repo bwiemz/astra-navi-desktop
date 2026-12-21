@@ -83,6 +83,8 @@ export interface ModelFilesDeps {
   encryptedStore(): EncryptedStore | null;
   /** Optional A-8 import-time compatibility diagnostics callback. */
   onAvatarDiagnostics?(report: AvatarCompatibilityReport): void;
+  /** Called after importing a standalone model so any older saved characterBundle reference is cleared. */
+  onImportedStandaloneModel?(): Promise<void> | void;
 }
 
 export interface ModelFiles {
@@ -280,6 +282,7 @@ export function createModelFiles(deps: ModelFilesDeps): ModelFiles {
 
     try {
       const files = await packIntoBundle(file);
+      await deps.onImportedStandaloneModel?.();
       await loadModelBundle();
       await inspectImportedModelDiagnostics(file);
       deps.sendToWindow("app:state", deps.appState(false));
@@ -300,6 +303,7 @@ export function createModelFiles(deps: ModelFilesDeps): ModelFiles {
   > {
     try {
       const files = await packIntoBundle(filePath);
+      await deps.onImportedStandaloneModel?.();
       await loadModelBundle();
       const compatibility = await inspectImportedModelDiagnostics(filePath);
       deps.sendToWindow("app:state", deps.appState(false));

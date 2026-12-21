@@ -765,6 +765,7 @@ export const SEALED_FILES: readonly (readonly [string, string])[] = [
     "her opt-in AES-256-GCM rolling encrypted visual episodic thumbnail ring-buffer",
   ],
   ["companion-state", "her local-only affective continuity state (mood, energy, trust tier, and rapport)"],
+  ["commitments", "her durable commitment and build-watch ledger"],
   ["daily-rituals", "her opt-in daily rituals, celebrated milestones, and local-only shared scrapbook"],
   ["open-loops", "her local-only soft owner open loops"],
   ["stories", "the shared stories he saved: what was hard and what fixed it, in his words"],
@@ -1234,6 +1235,15 @@ export const DATA_DIR_LAYOUT: readonly Expected[] = [
     reason:
       "A sealed file of hers too large for a restore to copy, moved as it was (under her data " +
       "key, its own name its context) until the next start makes it a copy like the others.",
+  },
+  {
+    match: new RegExp(
+      String.raw`^${ASIDE}pre-restore-backups\/r-[0-9a-f]{32}\/restore-in-progress\.json$`,
+    ),
+    kind: "readable",
+    viaTemp: true,
+    reason:
+      "The temporary recovery journal written before a profile restore replaces files, deleted as soon as the restore commits.",
   },
   // Kept aside as found.
   {

@@ -1571,6 +1571,7 @@ const wireEmotePopover = (): void => stageInteractions.wireEmotePopover();
 // ---------- start-up ----------
 
 let loadedModelUrl: string | null = null;
+let loadingModelUrl: string | null = null;
 
 async function applyState(state: AppState): Promise<void> {
   notice = state.modelCredit
@@ -1675,22 +1676,30 @@ async function applyState(state: AppState): Promise<void> {
   }
   if (state.modelUrl === null) {
     loadedModelUrl = null;
+    loadingModelUrl = null;
     stage.clearModel();
     standIn.hidden = false;
     return;
   }
-  if (state.modelUrl === loadedModelUrl) return;
+  if (state.modelUrl === loadedModelUrl || state.modelUrl === loadingModelUrl) return;
+  const targetUrl = state.modelUrl;
+  loadingModelUrl = targetUrl;
   try {
     // A load that was overtaken by a newer one (or by "Remove") must not touch the stand-in.
-    if (await stage.loadModel(state.modelUrl)) {
-      loadedModelUrl = state.modelUrl;
+    if (await stage.loadModel(targetUrl)) {
+      if (loadingModelUrl === targetUrl) loadingModelUrl = null;
+      loadedModelUrl = targetUrl;
       const framing = stage.setFraming(state.modelFraming ?? DEFAULT_MODEL_FRAMING);
       syncFramingInputs(framing);
       reportReachGeometry();
       standIn.hidden = true;
       stage.play("wave"); // hello
+    } else if (loadingModelUrl === targetUrl) {
+      loadingModelUrl = null;
     }
   } catch (error) {
+    if (loadingModelUrl !== targetUrl) return;
+    loadingModelUrl = null;
     loadedModelUrl = null;
     const message = error instanceof Error ? error.message : String(error);
     console.error(error);

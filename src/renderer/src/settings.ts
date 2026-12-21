@@ -712,7 +712,20 @@ onChange<HTMLInputElement>("noticesSkip", (control) => ({
     .filter(Boolean),
 }));
 onChange<HTMLInputElement>("searxngUrl", (control) => ({ searxngUrl: control.value.trim() }));
-onChange<HTMLInputElement>("braveApiKey", (control) => ({ braveApiKey: control.value.trim() }));
+const braveApiKeyInput = element<HTMLInputElement>("braveApiKey");
+let skipNextBraveChange = false;
+braveApiKeyInput.addEventListener("keydown", (event) => {
+  if (event.key !== "Enter") return;
+  event.preventDefault();
+  skipNextBraveChange = true;
+  void save({ braveApiKey: braveApiKeyInput.value.trim() }).finally(() => {
+    skipNextBraveChange = false;
+  });
+});
+braveApiKeyInput.addEventListener("change", () => {
+  if (skipNextBraveChange) return;
+  void save({ braveApiKey: braveApiKeyInput.value.trim() });
+});
 element<HTMLInputElement>("braveMonthlyLimit").addEventListener("change", (event) => {
   const control = event.target as HTMLInputElement;
   const typed = control.value.trim();
@@ -832,6 +845,66 @@ bridge.onSubtitlesStatus?.(showSubtitlesStatus);
 bridge.onTacticalStatus?.(showTacticalOfficerStatus);
 bridge.onWindowsAgentStatus?.(showWindowsAgentPlatformStatus);
 
-// The tray menu changes the same settings; pick those changes up when the window comes back.
-window.addEventListener("focus", () => void reload());
+// The tray menu changes the same settings; pick those changes up when the window comes back
+// without replacing list DOM nodes mid-click (which would drop the user's first click).
+let pointerDownInWindow = false;
+let pendingFocusReload = false;
+let pendingFocusView: SettingsView | null = null;
+let focusReloadTimer = 0;
+
+const flushPendingFocusReload = (): void => {
+  if (pointerDownInWindow) return;
+  if (pendingFocusView !== null) {
+    const view = pendingFocusView;
+    pendingFocusView = null;
+    pendingFocusReload = false;
+    show(view);
+    return;
+  }
+  if (pendingFocusReload) {
+    pendingFocusReload = false;
+    void reload();
+  }
+};
+
+const notePointerDown = (): void => {
+  pointerDownInWindow = true;
+  window.clearTimeout(focusReloadTimer);
+};
+const notePointerUp = (): void => {
+  if (!pointerDownInWindow) return;
+  pointerDownInWindow = false;
+  if (pendingFocusReload || pendingFocusView !== null) {
+    window.clearTimeout(focusReloadTimer);
+    focusReloadTimer = window.setTimeout(flushPendingFocusReload, 0);
+  }
+};
+document.addEventListener("pointerdown", notePointerDown, true);
+document.addEventListener("mousedown", notePointerDown, true);
+window.addEventListener("pointerup", notePointerUp, true);
+window.addEventListener("mouseup", notePointerUp, true);
+window.addEventListener("pointercancel", notePointerUp, true);
+window.addEventListener("blur", () => {
+  pointerDownInWindow = false;
+  window.clearTimeout(focusReloadTimer);
+});
+
+window.addEventListener("focus", () => {
+  if (pointerDownInWindow) {
+    pendingFocusReload = true;
+    return;
+  }
+  bridge.load().then(
+    (view) => {
+      if (pointerDownInWindow) {
+        pendingFocusView = view;
+        return;
+      }
+      show(view);
+    },
+    (error: unknown) => {
+      stamp(ipcErrorText(error, "The settings could not be read."), true);
+    },
+  );
+});
 void reload();
