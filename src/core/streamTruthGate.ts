@@ -16,6 +16,7 @@
 
 import type { CharacterPersonaOverride } from "./persona.ts";
 import { enforceOutcomeSpeechHonesty, OutcomeLedger } from "./characterState.ts";
+import { onlySaysSheWill } from "./claims.ts";
 import type { EnvironmentFacts } from "./environment.ts";
 import { evaluateAiChaperoneReply } from "./evidenceStancePolicy.ts";
 import type { LanguageCode } from "./languages.ts";
@@ -470,7 +471,7 @@ export function buildStreamTruthEvidence(input: StreamTruthEvidenceInput): strin
 }
 
 const IN_PROGRESS_ACTION_NARRATION_RE =
-  /^(?:(?:now|okay|ok|alright|all\s+right|sure|got\s+it|on\s+it|right\s+away|one\s+(?:sec|second|moment)|let\s+me|astra\s+is|i(?:'m|\s+am)|we(?:'re|\s+are))\b[,!\s-]*){0,3}(?:now\s+)?(?:deleting|removing|erasing|wiping|overwriting|writing|saving|creating|editing|modifying|opening|launching|starting|stopping|restarting|closing|killing|running|executing|installing|uninstalling|sending|emailing|calling|ringing|pausing|muting|unmuting|locking|copying|moving|renaming|adding|scheduling|setting|turning|changing|updating|uploading|downloading|backing\s+up)\b|\b(?:deleting|removing|erasing|wiping|overwriting|writing|saving|creating|editing|modifying|opening|launching|starting|stopping|restarting|closing|killing|running|executing|installing|uninstalling|sending|emailing|calling|ringing|pausing|muting|unmuting|locking|copying|moving|renaming|adding|scheduling|setting|turning|changing|updating|uploading|downloading|backing\s+up)\b[^.?!\n]{0,80}\b(?:now|right\s+now|for\s+(?:you|captain))\b/i;
+  /^(?:(?:now|okay|ok|alright|all\s+right|sure|got\s+it|on\s+it|right\s+away|one\s+(?:sec|second|moment)|let\s+me|astra(?:'s|\s+is)|i(?:'m|\s+am)|we(?:'re|\s+are))\b[,!\s-]*){0,3}(?:now\s+)?(?:deleting|removing|erasing|wiping|overwriting|writing|saving|creating|editing|modifying|opening|launching|starting|stopping|restarting|closing|killing|running|executing|installing|uninstalling|sending|emailing|calling|ringing|pausing|muting|unmuting|locking|copying|moving|renaming|adding|scheduling|setting|turning|changing|updating|uploading|downloading|backing\s+up)\b|\b(?:deleting|removing|erasing|wiping|overwriting|writing|saving|creating|editing|modifying|opening|launching|starting|stopping|restarting|closing|killing|running|executing|installing|uninstalling|sending|emailing|calling|ringing|pausing|muting|unmuting|locking|copying|moving|renaming|adding|scheduling|setting|turning|changing|updating|uploading|downloading|backing\s+up)\b[^.?!\n]{0,80}\b(?:now|right\s+now|for\s+(?:you|captain))\b/i;
 
 /**
  * Returns true when a streaming sentence narrates an in-progress side-effecting tool action
@@ -497,12 +498,18 @@ export function shouldHoldSentenceForTruthVerification(
     readonly hasAsyncVerifier: boolean;
     readonly hasTurnEvidence: boolean;
     readonly spoken?: boolean;
+    readonly offeredToolCount?: number;
   },
 ): boolean {
   // On typed turns, hold speculative in-progress action narration until the tool executes so
-  // declined/refused tools never leak misleading narration. On spoken turns, let live progress
-  // sentences speak immediately so the user can hear them and barge in / take over controls.
+  // declined/refused/failed tools never leak misleading narration. On spoken turns, let live
+  // progress sentences speak immediately so the user can hear them and barge in / take over controls.
   if (!options.spoken && isInProgressActionNarrationSentence(sentence)) {
+    return true;
+  }
+  // On zero-tool typed turns (`offered: []`), hold speculative "checking/calculating now" filler
+  // until the step ends so phantom-tool direct-answer recovery can cleanly discard it.
+  if (!options.spoken && options.offeredToolCount === 0 && onlySaysSheWill(sentence)) {
     return true;
   }
   if (!options.preFlushVerifier.verifySync(sentence, [], { priorReadReceipts: options.priorReadReceipts }).verified) {
@@ -536,6 +543,7 @@ export interface StreamPreEmitGateOptions {
   readonly speakThird: boolean;
   readonly getReplyContext: () => string;
   readonly spoken: boolean;
+  readonly offeredToolCount?: number;
   readonly compactGreeting: boolean;
   readonly maxSpokenProseSentences: number;
   readonly getSpokenSentencesEmitted: () => number;
@@ -564,6 +572,7 @@ export function createStreamPreEmitSentenceGate(
         hasAsyncVerifier: options.hasAsyncVerifier,
         hasTurnEvidence: options.hasTurnEvidence,
         spoken: options.spoken,
+        offeredToolCount: options.offeredToolCount,
       })
     ) {
       return false;

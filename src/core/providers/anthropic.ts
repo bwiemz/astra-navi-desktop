@@ -210,6 +210,9 @@ class AnthropicChatSession implements ChatSessionLike {
             }
           : {}),
         onTextChunk: options.onTextChunk,
+        ...(options.onDeclinedToolStep
+          ? { onDeclinedToolStep: () => options.onDeclinedToolStep?.() }
+          : {}),
         modelResponseParts,
         resolveToolName: (wireName) => nameMap.wireToReal.get(wireName) ?? wireName,
         executeStep: async (req): Promise<SharedModelStepResult> => {

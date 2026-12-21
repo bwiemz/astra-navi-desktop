@@ -93,6 +93,14 @@ export const FOLDED_BRANCH_ECHO_RECOVERY_NUDGE =
 export const FOLDED_BRANCH_ECHO_SAFE_FALLBACK =
   "I hit an internal context-formatting glitch while preparing that reply. Please send a short follow-up or tell me which step to continue next.";
 
+/**
+ * Explicit direct-answer recovery nudge injected when the model attempts a tool call (or emits
+ * inline tool-call markup / triggers a server-side tool-parse error) on a turn where zero tools
+ * were offered (`offered: []`).
+ */
+export const NO_TOOLS_DIRECT_ANSWER_NUDGE =
+  "No external tools are available in this turn — do not wait for or call any tool. Work out and give the complete final answer directly in plain text now.";
+
 /** Maximum bounded in-turn recoveries from `StreamingJsonParamGuard` oversized/malformed tool-arg aborts. */
 export const DEFAULT_MAX_PARAM_GUARD_RECOVERIES = 2;
 
@@ -181,6 +189,11 @@ export interface SharedModelStepResult {
   hadThinking?: boolean;
   /** True when the transport detected and stripped internal `<folded_branch>` echo markup in this step. */
   hadFoldedBranchEcho?: boolean;
+  /**
+   * True when the transport observed a phantom tool call, inline tool-call markup, or server-side
+   * SSE error while zero tools were offered (`allowTools === false` / `tools.length === 0`).
+   */
+  attemptedToolWithoutTools?: boolean;
   /**
    * True when the transport already streamed `text` to `onTextChunk`. When false/omitted and
    * `text` is non-empty, `runSharedToolLoop` forwards `text` to `onTextChunk` uniformly.
@@ -274,6 +287,8 @@ export interface SharedToolLoopResult {
   endedBy?: "budget";
   /** True when the anti-echo guard rejected `<folded_branch>` model output and triggered a bounded retry. */
   usedFoldedEchoRecovery?: boolean;
+  /** True when a zero-tool turn attempted a phantom tool call and ran a bounded 1-shot direct-answer retry. */
+  usedNoToolsDirectRetry?: boolean;
   /** True when even the anti-echo retry failed to produce genuine text/tool calls and a safe fallback was emitted without polluting history. */
   foldedEchoFallbackUsed?: boolean;
   /** Number of bounded in-turn recoveries performed after `StreamingToolParamGuardError`. */
@@ -399,6 +414,30 @@ export function parseToolCallArguments(
 const DECLINED_OR_REFUSED_TOOL_RESULT_RE =
   /^(?:The user said no\b|Not done\.|Refused\b|Closed-world resolver rejected\b)/i;
 
+const FAILED_TOOL_RESULT_RE =
+  /^(?:That failed(?::| at step \d+ of \d+)|Error:|Failed to\b|Could not\b|Stopped before it finished\b|Not saved\b|Not run\b|Exit code \S+ \(failed\)|It was stopped after running too long|No open window matches|That window is gone|Nothing was (?:set|added|removed|listed|closed|changed|copied|pressed|clicked|typed|filled in|sent|scrolled|heard)|That time could not be understood|No player is open|No running mission|Nothing running has the id|No memory has the id|No installed application matches|There is nothing unused|No phone is (?:paired|in reach)|No machine is called|No other machines have been added|No control matches|Several controls match|This program does not describe)/i;
+
+const INLINE_TOOL_CALL_MARKUP_RE =
+  /<tool_call\b|<\/tool_call>|<function=|<\|\s*tool_call\b|<\|\s*call\s*\|>/i;
+
+const INLINE_TOOL_CALL_STRIP_RE =
+  /(?:<tool_call\b[\s\S]*?(?:<\/tool_call>|$)|<function=[\s\S]*?(?:<\/function>|$)|<\|\s*tool_call\b[\s\S]*?(?:tool_call\s*\|>|$)|<\|\s*call\s*\|>[\s\S]*$)/gi;
+
+/**
+ * Returns true when raw assistant text contains unexecuted inline tool-call markup
+ * (e.g. Qwen/Muse `<tool_call>` / `<function=`, Gemma `<|tool_call>` / `<|call|>`).
+ */
+export function containsInlineToolCallMarkup(text: string): boolean {
+  if (!text) return false;
+  return INLINE_TOOL_CALL_MARKUP_RE.test(text);
+}
+
+/** Strips unexecuted inline tool-call markup blocks from assistant text. */
+export function stripInlineToolCallMarkup(text: string): string {
+  if (!text || !INLINE_TOOL_CALL_MARKUP_RE.test(text)) return text;
+  return text.replace(INLINE_TOOL_CALL_STRIP_RE, "").trim();
+}
+
 /**
  * Returns true when a tool execution result represents a permission decline, Hands-Off refusal,
  * or policy rejection where no side effect was performed (meaning any speculative pre-tool
@@ -407,6 +446,34 @@ const DECLINED_OR_REFUSED_TOOL_RESULT_RE =
 export function isDeclinedOrRefusedToolResult(resultText: string): boolean {
   if (!resultText) return false;
   return DECLINED_OR_REFUSED_TOOL_RESULT_RE.test(resultText.trim());
+}
+
+/**
+ * Returns true when a tool execution result reports that the requested tool action failed
+ * or found no target to act on (e.g. `"That failed: ..."`, `"Exit code 127 (failed)..."`,
+ * `"No player is open, so there is nothing to control."`).
+ */
+export function isFailedToolResult(resultText: string): boolean {
+  if (!resultText) return false;
+  return FAILED_TOOL_RESULT_RE.test(resultText.trim());
+}
+
+/** Returns true when a tool execution result is declined, refused, or failed. */
+export function isDeclinedOrFailedToolResult(resultText: string): boolean {
+  return isDeclinedOrRefusedToolResult(resultText) || isFailedToolResult(resultText);
+}
+
+/**
+ * Returns true when a tool execution record represents a declined, refused, failed, errored,
+ * unknown, or cancelled tool call where speculative pre-tool narration must not be kept.
+ */
+export function isDeclinedOrFailedToolExecution(
+  exec: Pick<SharedToolExecutionRecord, "status" | "resultText">,
+): boolean {
+  if (exec.status === "error" || exec.status === "unknown" || exec.status === "cancelled") {
+    return true;
+  }
+  return isDeclinedOrFailedToolResult(exec.resultText);
 }
 
 /** Formats an unknown-tool error uniformly across all backends. */
@@ -438,6 +505,7 @@ export async function runSharedToolLoop(
   let usedWrapUp = false;
   let usedEmptyReplyRecovery = false;
   let usedFoldedEchoRecovery = false;
+  let usedNoToolsDirectRetry = false;
   let foldedEchoFallbackUsed = false;
   let paramGuardRecoveries = 0;
   let exhaustedToolSteps = false;
@@ -647,8 +715,38 @@ export async function runSharedToolLoop(
       throw error;
     }
 
+    const attemptedToolWhenNoneOffered =
+      (!hasFunctions || !functions) &&
+      (stepResult.toolCalls.length > 0 ||
+        stepResult.attemptedToolWithoutTools === true ||
+        containsInlineToolCallMarkup(stepResult.text));
+    if (attemptedToolWhenNoneOffered && !usedNoToolsDirectRetry && !options.signal?.aborted) {
+      usedNoToolsDirectRetry = true;
+      options.onDeclinedToolStep?.(stepResult, []);
+      options.appendWrapUpPrompt(NO_TOOLS_DIRECT_ANSWER_NUDGE);
+      const directRetry = await invokeStepWithBoundedEmptyRecovery({
+        step: step + 1,
+        isWrapUp: false,
+        allowTools: false,
+        ...(options.maxTokens !== undefined ? { maxTokens: options.maxTokens } : {}),
+        isPostToolStep: false,
+        lastToolStepHadError: false,
+        lastToolNames: [],
+        lastToolResultTexts: [],
+      });
+      recordStepText({
+        ...directRetry,
+        text: stripInlineToolCallMarkup(directRetry.text),
+      });
+      break;
+    }
+
     if (stepResult.toolCalls.length === 0 || !hasFunctions || !functions) {
-      recordStepText(stepResult);
+      recordStepText(
+        !hasFunctions || !functions
+          ? { ...stepResult, text: stripInlineToolCallMarkup(stepResult.text) }
+          : stepResult,
+      );
       break;
     }
 
@@ -734,20 +832,22 @@ export async function runSharedToolLoop(
       });
     }
 
+    const cleanPreToolText = stripFoldedBranchMarkup(stepResult.text);
     const stepHadDeclinedOrRefused = executions.some((e) =>
       isDeclinedOrRefusedToolResult(e.resultText),
     );
-    if (stepHadDeclinedOrRefused) {
-      options.onDeclinedToolStep?.(stepResult, executions);
-    } else {
-      const cleanPreToolText = stripFoldedBranchMarkup(stepResult.text);
-      if (cleanPreToolText) {
-        if (!stepResult.textAlreadyStreamed) {
-          options.onTextChunk?.(cleanPreToolText);
-        }
-        finalAssistantText += cleanPreToolText;
-        modelResponseParts.splice(partsIdxBeforeTools, 0, cleanPreToolText);
+    const stepAllDeclinedOrFailed =
+      executions.length > 0 && executions.every((e) => isDeclinedOrFailedToolExecution(e));
+    if (stepHadDeclinedOrRefused || stepAllDeclinedOrFailed) {
+      if (cleanPreToolText.trim().length > 0) {
+        options.onDeclinedToolStep?.(stepResult, executions);
       }
+    } else if (cleanPreToolText) {
+      if (!stepResult.textAlreadyStreamed) {
+        options.onTextChunk?.(cleanPreToolText);
+      }
+      finalAssistantText += cleanPreToolText;
+      modelResponseParts.splice(partsIdxBeforeTools, 0, cleanPreToolText);
     }
 
     options.appendToolTurn(stepResult, executions);
@@ -812,6 +912,7 @@ export async function runSharedToolLoop(
     usedEmptyReplyRecovery,
     ...(endedByBudget ? { endedBy: "budget" as const } : {}),
     ...(usedFoldedEchoRecovery ? { usedFoldedEchoRecovery: true } : {}),
+    ...(usedNoToolsDirectRetry ? { usedNoToolsDirectRetry: true } : {}),
     ...(foldedEchoFallbackUsed ? { foldedEchoFallbackUsed: true } : {}),
     ...(paramGuardRecoveries > 0 ? { paramGuardRecoveries } : {}),
     ...(foldTracker ? { contextFoldStats: foldTracker.getStats() } : {}),

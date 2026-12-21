@@ -166,6 +166,7 @@ export async function executePromptStreamPhase(
         speakThird: ctx.speakThird,
         getReplyContext: () => brain.replyText,
         spoken: message.spoken === true,
+        offeredToolCount: Object.keys(functions).length,
         compactGreeting: ctx.compactGreeting,
         maxSpokenProseSentences: MAX_SPOKEN_PROSE_SENTENCES,
         getSpokenSentencesEmitted: () => ctx.spokenProseSentencesEmitted,

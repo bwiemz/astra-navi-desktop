@@ -658,9 +658,17 @@ describe("Track 1: TTFT Acceleration — Canonical KV Prefix, Zero-Waste Pre-LLM
         modelHint: "Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf",
         enableThinking: true,
         ttcTier: "short_think",
+        thoughtTokens: 128,
+      }),
+    ).toEqual({ reasoning_effort: "medium" });
+    expect(
+      buildThinkingChatTemplateKwargs({
+        modelHint: "Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf",
+        enableThinking: true,
+        ttcTier: "short_think",
         thoughtTokens: 256,
       }),
-    ).toEqual({ reasoning_effort: "low" });
+    ).toEqual({ reasoning_effort: "medium" });
     expect(
       buildThinkingChatTemplateKwargs({
         modelHint: "Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf",
@@ -840,7 +848,7 @@ describe("Track 1: TTFT Acceleration — Canonical KV Prefix, Zero-Waste Pre-LLM
       budgets: { thoughtTokens: 256 },
       ttcTier: "short_think",
     } as ManagedLlamaSessionPromptOptions);
-    expect(museBodies[1]?.["chat_template_kwargs"]).toEqual({ reasoning_effort: "low" });
+    expect(museBodies[1]?.["chat_template_kwargs"]).toEqual({ reasoning_effort: "medium" });
 
     await museSession.prompt("Verify production migration carefully", {
       budgets: { thoughtTokens: 512 },
@@ -921,6 +929,7 @@ describe("Track 1: TTFT Acceleration — Canonical KV Prefix, Zero-Waste Pre-LLM
     });
 
     await qwen4Session.prompt("Fast turn", { budgets: { thoughtTokens: 0 }, preferredSlotId: 0 } as ManagedLlamaSessionPromptOptions);
+    await qwen4Session.prompt("Compact thinking turn", { budgets: { thoughtTokens: 128 }, ttcTier: "short_think", preferredSlotId: 0 } as ManagedLlamaSessionPromptOptions);
     await qwen4Session.prompt("Thinking turn", { budgets: { thoughtTokens: 256 }, ttcTier: "short_think", preferredSlotId: 0 } as ManagedLlamaSessionPromptOptions);
     await qwen4Session.decide({ claimed: { instruction: "Acted?" } });
 
@@ -930,9 +939,13 @@ describe("Track 1: TTFT Acceleration — Canonical KV Prefix, Zero-Waste Pre-LLM
     expect(qwen4Bodies[1]?.["chat_template_kwargs"]).toEqual({
       reasoning_effort: "low",
     });
+    expect(qwen4Bodies[2]?.["id_slot"]).toBe(1);
+    expect(qwen4Bodies[2]?.["chat_template_kwargs"]).toEqual({
+      reasoning_effort: "high",
+    });
     // On 3-slot Qwen4 server, stateless decide() uses slot 2 (keeping slot 0 AND slot 1 warm!)
-    expect(qwen4Bodies[2]?.["id_slot"]).toBe(2);
-    expect(qwen4Bodies[2]?.["chat_template_kwargs"]).toEqual({ enable_thinking: false });
+    expect(qwen4Bodies[3]?.["id_slot"]).toBe(2);
+    expect(qwen4Bodies[3]?.["chat_template_kwargs"]).toEqual({ enable_thinking: false });
     expect(qwen4Backend.getSlot0FlushGuardSnapshot().slot0FlushCount).toBe(0);
 
     // 4. OpenAiCompatibleSession & openAiSideQuestionOutcome also send reasoning_effort: "low" for Muse-Glimmer-1.5

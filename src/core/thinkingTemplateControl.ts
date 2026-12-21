@@ -84,13 +84,16 @@ export function buildThinkingChatTemplateKwargs(
   const deepReasoning =
     input.ttcTier === "deep_verify" ||
     (typeof input.thoughtTokens === "number" && input.thoughtTokens > 256);
+  const complexReasoning =
+    deepReasoning || (typeof input.thoughtTokens === "number" && input.thoughtTokens >= 256);
 
   if (family === "muse_glimmer_reasoning_effort") {
-    // Live GPU sweep (#1458): Muse-Glimmer-1.5 raises a Jinja exception on `"off"` and defaults to
-    // `"xhigh"` (512). `"low"` (strength 8) drops warm TTFT ~5-15x while `"medium"` still burns
-    // 800+ reasoning chars; use `"low"` for both `no_think` and `short_think` (and vision/decide),
-    // reserving `"medium"` strictly for `deep_verify` (`thoughtTokens > 256`).
-    return { reasoning_effort: input.enableThinking && deepReasoning ? "medium" : "low" };
+    // Muse-Glimmer-1.5 raises a Jinja exception on `"off"` and defaults to `"xhigh"` (512).
+    // Use `"low"` (strength 8) for `no_think` (`!enableThinking`) and `"medium"` (strength 32,
+    // still 16x shorter than baseline `"xhigh"`) whenever thinking is enabled (`short_think`
+    // compact 128, complex 256, and `deep_verify`) so math/honesty/MCP/anti-sycophancy turns
+    // are never starved to 8 strength.
+    return { reasoning_effort: input.enableThinking ? "medium" : "low" };
   }
 
   if (family === "qwen4_reasoning_effort") {
@@ -98,9 +101,10 @@ export function buildThinkingChatTemplateKwargs(
       // Sets `effort = 'off'` without conflicting with `enable_thinking: false`.
       return { enable_thinking: false };
     }
-    // Live GPU sweep (#1458): Qwen4 Jinja resolves `enable_thinking: none` + `reasoning_effort: "low"`
-    // cleanly without conflict (rLen 150-224 chars, 200.9 tok/s, 95.4% KV hit on isolated Slot 1).
-    return { reasoning_effort: deepReasoning ? "high" : "low" };
+    // Use `"low"` for compact single-tool / recall `short_think` (`thoughtTokens < 256`) and
+    // Qwen4's native `"high"` tier for complex `short_think` (`thoughtTokens >= 256`: riddles,
+    // multi-step chains, anti-sycophancy, injection, provenance pushback) and `deep_verify`.
+    return { reasoning_effort: complexReasoning ? "high" : "low" };
   }
 
   if (family === "qwen38_reasoning_effort") {
