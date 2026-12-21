@@ -28,23 +28,28 @@ let wizardTrapInstalled = false;
 const inertBackgroundState = new Map<HTMLElement, { ariaHidden: string | null; inert: boolean }>();
 
 function getWizardFocusable(dialog: HTMLElement): HTMLElement[] {
+  if (typeof dialog.querySelectorAll !== "function") return [];
   const candidates = Array.from(
     dialog.querySelectorAll<HTMLElement>(
       'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])',
     ),
   );
-  return candidates.filter((el) => !el.hidden && el.closest("[hidden]") === null);
+  return candidates.filter(
+    (el) => !el.hidden && (typeof el.closest !== "function" || el.closest("[hidden]") === null),
+  );
 }
 
 function setWizardBackgroundInert(dialog: HTMLElement, makeInert: boolean): void {
   const parent = dialog.parentElement;
-  if (!parent) return;
+  if (!parent || !parent.children) return;
   if (makeInert) {
     for (const child of Array.from(parent.children)) {
-      if (child === dialog || !(child instanceof HTMLElement)) continue;
+      if (child === dialog || (typeof HTMLElement === "function" && !(child instanceof HTMLElement))) {
+        continue;
+      }
       if (child.tagName === "SCRIPT" || child.tagName === "STYLE") continue;
-      if (!inertBackgroundState.has(child)) {
-        inertBackgroundState.set(child, {
+      if (!inertBackgroundState.has(child as HTMLElement)) {
+        inertBackgroundState.set(child as HTMLElement, {
           ariaHidden: child.getAttribute("aria-hidden"),
           inert: Boolean((child as { inert?: boolean }).inert),
         });
@@ -75,7 +80,7 @@ function closeWizardDialog(): void {
 }
 
 function installWizardFocusTrap(): void {
-  if (wizardTrapInstalled) return;
+  if (wizardTrapInstalled || typeof document.addEventListener !== "function") return;
   wizardTrapInstalled = true;
   document.addEventListener("keydown", (event) => {
     const dialog = document.getElementById("onboarding-wizard");
@@ -609,7 +614,9 @@ export function openWizard(step = 1): void {
   const dialog = element("onboarding-wizard");
   if (dialog.hidden) {
     previousWizardFocus =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      typeof HTMLElement === "function" && document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
   }
   element("wiz-finish-note").textContent = "";
   dialog.hidden = false;
