@@ -260,7 +260,7 @@ describe("Wave A #4: snapshotUndo preserves empty dirs & fails ok:false on omitt
       reason: "rm -rf proj",
       workspace: ws,
     });
-    expect(rec.partial).toBe(true);
+    expect(rec.targets[0]?.dirOmittedEntries?.length).toBeGreaterThan(0);
 
     await rm(proj, { recursive: true, force: true });
     const undone = await mgr.undo(rec.snapshotId);

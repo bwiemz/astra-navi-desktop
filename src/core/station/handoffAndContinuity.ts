@@ -715,7 +715,7 @@ export async function handleContinuityGesturePostRoute(
       code: DESKTOP_ENDPOINT_LOCAL_ONLY_CODE,
     });
   }
-  if (rawEp !== "xr_hud") {
+  if (rawEp === "phone" || rawEp === "watch") {
     throw new Refusal(
       403,
       "Ambient gestures are strictly restricted to paired xr_hud glasses.",
@@ -725,6 +725,12 @@ export async function handleContinuityGesturePostRoute(
         code: "AMBIENT_ACTION_FORBIDDEN",
       },
     );
+  }
+  if (rawEp !== "xr_hud") {
+    throw new Refusal(400, "Invalid continuity endpoint.", null, {
+      ok: false,
+      code: "INVALID_CONTINUITY_ENDPOINT",
+    });
   }
   const endpoint: ContinuityEndpoint = "xr_hud";
   const gesturePayload =

@@ -1468,7 +1468,6 @@ export class SnapshotUndoManager {
             path: abs,
             reason: "Symbolic link was omitted from directory snapshot.",
           });
-          if (copyLimit > 0) truncated = true;
           continue;
         }
         if (!isInside(abs, rootCanon)) continue;
@@ -1480,7 +1479,6 @@ export class SnapshotUndoManager {
               path: abs,
               reason: `Ignored directory "${entry.name}" was omitted from directory snapshot.`,
             });
-            if (copyLimit > 0) truncated = true;
             continue;
           }
           if (allDirRelPaths.length >= maxInventory) {
@@ -2251,6 +2249,7 @@ export class SnapshotUndoManager {
     const removedPaths: string[] = [];
     const skippedPaths: { path: string; reason: string }[] = [];
     const conflicts: { path: string; reason: string }[] = [];
+    let hadLostOmittedEntries = false;
     const snapshotRootCanonical = await canonical(this.snapshotRoot);
 
     type PlannedOp =
@@ -2572,9 +2571,14 @@ export class SnapshotUndoManager {
           });
         }
 
-        // Report entries that were omitted from capture (symlinks, ignored dirs such as .git / node_modules).
+        // Report entries that were omitted from capture (symlinks, ignored dirs such as .git / node_modules)
+        // ONLY when they are actually missing/lost on disk during undo.
         for (const omitted of target.dirOmittedEntries ?? []) {
-          pushUniqueSkip(omitted.path, omitted.reason);
+          const { stat: curOmitted } = await lstatSafe(omitted.path);
+          if (!curOmitted) {
+            hadLostOmittedEntries = true;
+            pushUniqueSkip(omitted.path, omitted.reason);
+          }
         }
 
         const expectedByRel = new Map(
@@ -3334,11 +3338,11 @@ export class SnapshotUndoManager {
 
     const hasPartialCapture =
       record.partial === true ||
+      hadLostOmittedEntries ||
       record.targets.some((t) =>
         Boolean(
           t.dirTruncated ||
             t.dirInventoryTruncated ||
-            (t.dirOmittedEntries && t.dirOmittedEntries.length > 0) ||
             (t.captureErrors && t.captureErrors.length > 0),
         ),
       );

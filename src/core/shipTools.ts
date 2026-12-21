@@ -314,8 +314,8 @@ export function createShipTools(host: ToolHost, services: ShipServices): ChatSes
           }
           const move = (input.move ?? "").trim();
           if (move) {
-            await services.reminders.ensureLoaded();
-            await services.orders?.ensureLoaded();
+            await services.reminders.ensureLoaded?.();
+            await services.orders?.ensureLoaded?.();
             if (
               (services.orders?.list() ?? []).some((order) => order.id === move) ||
               (services.buildWatch?.list() ?? []).some((watch) => watch.id === move)
@@ -353,8 +353,8 @@ export function createShipTools(host: ToolHost, services: ShipServices): ChatSes
           ) {
             return "Nothing was set: reminders only lists, cancels, or moves existing reminders. To create a new timer or reminder, call set_reminder.";
           }
-          await services.reminders.ensureLoaded();
-          await services.orders?.ensureLoaded();
+          await services.reminders.ensureLoaded?.();
+          await services.orders?.ensureLoaded?.();
           const lines = [
             ...services.reminders
               .list()
@@ -867,7 +867,7 @@ export function createShipTools(host: ToolHost, services: ShipServices): ChatSes
                 return `Nothing running has the id ${input.stop}.`;
             }
           }
-          await services.board?.ensureLoaded();
+          await services.board?.ensureLoaded?.();
           const all = services.missions.list();
           const research = services.research?.list() ?? [];
           const planned = (services.board?.list() ?? []).filter(

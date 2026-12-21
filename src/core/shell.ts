@@ -1209,7 +1209,13 @@ const READ_ONLY_RULES: Record<string, Rule> = {
   date: (args) =>
     args.every((arg) => arg.startsWith("+") || ["-u", "--utc", "-R", "-I"].includes(arg)),
   df: forbidOptionNames(new Set(["--files0-from"]), ["--files0-from="]),
-  du: forbidOptionNames(new Set(["--files0-from", "--exclude-from", "-X"]), ["--files0-from=", "--exclude-from="]),
+  du: (args) =>
+    forbidOptionNames(new Set(["--exclude-from", "-X"]), ["--exclude-from="])(args) &&
+    args.every((arg, i) => {
+      if (arg === "--files0-from") return args[i + 1] === "-";
+      if (arg.startsWith("--files0-from=")) return arg === "--files0-from=-";
+      return true;
+    }),
   free: onlyOptions(["-h", "-b", "-k", "-m", "-g", "-t", "-w", "--si", "--mega", "--giga"]),
   nproc: onlyFlags(["--all", /^--ignore=\d+$/]),
   lscpu: forbidOptionNames(new Set(["-s", "--sysroot"]), ["--sysroot="]),
