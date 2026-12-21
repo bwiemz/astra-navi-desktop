@@ -81,6 +81,7 @@ export interface ManagedLlamaChatSessionHost {
 
 export class ManagedLlamaChatSession implements ChatSessionLike {
   readonly supportsWordLogitBias = true;
+  readonly supportsRawGbnfGrammar = true;
   private readonly backend: ManagedLlamaChatSessionHost;
   private readonly modelId: string;
   private systemPrompt: string;
@@ -213,6 +214,7 @@ export class ManagedLlamaChatSession implements ChatSessionLike {
     };
 
     const runLoop = async (): Promise<void> => {
+      let turnFirstStepSlotId: number | null = null;
       const loopResult = await runSharedToolLoop({
         functions: options.functions,
         maxToolSteps: options.maxToolSteps,
@@ -305,8 +307,43 @@ export class ManagedLlamaChatSession implements ChatSessionLike {
             }
           }
 
-          const stepOptions: ManagedLlamaSessionPromptOptions =
+          const rawStepThinkingOverride =
+            !req.disableThinkingForRecovery && options.resolveStepThinking
+              ? options.resolveStepThinking({
+                  step: req.step,
+                  isPostToolStep: req.isPostToolStep,
+                  isWrapUp: req.isWrapUp,
+                  lastToolStepHadError: req.lastToolStepHadError === true,
+                  lastToolNames: req.lastToolNames ?? [],
+                  lastToolResultTexts: req.lastToolResultTexts ?? [],
+                })
+              : null;
+          // If Step 0 already isolated onto Slot 1 (e.g. Qwen4 effort-in-system-prefix model),
+          // keep post-tool steps of the same turn on Slot 1 instead of flipping to cold Slot 0!
+          const stepThinkingOverride =
+            req.isPostToolStep &&
+            !req.isWrapUp &&
+            turnFirstStepSlotId === 1 &&
+            rawStepThinkingOverride?.enableThinking === false
+              ? null
+              : rawStepThinkingOverride;
+          const stepOptionsBase: ManagedLlamaSessionPromptOptions =
             req.maxTokens !== undefined ? { ...options, maxTokens: req.maxTokens } : options;
+          const stepOptions: ManagedLlamaSessionPromptOptions = stepThinkingOverride
+            ? {
+                ...stepOptionsBase,
+                budgets: {
+                  ...(stepOptionsBase.budgets ?? {}),
+                  thoughtTokens: stepThinkingOverride.enableThinking
+                    ? Math.max(1, stepThinkingOverride.thoughtTokens ?? 256)
+                    : 0,
+                },
+                ...(stepThinkingOverride.ttcTier ? { ttcTier: stepThinkingOverride.ttcTier } : {}),
+              }
+            : stepOptionsBase;
+          const forceDisableThinkingForStep =
+            req.disableThinkingForRecovery ||
+            (stepThinkingOverride !== null && stepThinkingOverride.enableThinking === false);
           const rawActiveTools = req.allowTools ? tools : [];
           const requestedMaxTokens = stepOptions.maxTokens ?? 4096;
 
@@ -400,11 +437,15 @@ export class ManagedLlamaChatSession implements ChatSessionLike {
                 toolChoice: stabilized.toolChoice,
                 options: { ...stepOptions, maxTokens: effectiveMaxTokens },
                 nameMap,
-                forceDisableThinking: req.disableThinkingForRecovery,
+                forceDisableThinking: forceDisableThinkingForStep,
                 isRecoveryRetry: req.disableThinkingForRecovery,
+                prefixFingerprint: stabilized.prefixFingerprint,
                 captureLogprobs: stepOptions.logprobs === true ? stepCapture : undefined,
                 captureStepMetrics: stepMetrics,
               });
+              if (turnFirstStepSlotId === null) {
+                turnFirstStepSlotId = stepMetrics.slotId;
+              }
               const srvCacheN = stepMetrics.timings?.cacheN ?? null;
               const srvPromptN = stepMetrics.timings?.promptN ?? null;
               const srvReuseRatio =

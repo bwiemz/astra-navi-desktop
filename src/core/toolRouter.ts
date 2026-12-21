@@ -189,7 +189,7 @@ export const HINTS: Readonly<Record<string, Hint>> = {
   },
   [TOOLS.shipStatus]: {
     words:
-      /\b(?:ship(?:'s)?|pc|computer|system|machine|cpu|processor|ram|memory usage|gpu|graphics card|vram|disk|storage|battery|temp|temperature|uptime|slow|sluggish|lagging|fan|play ?time|how long have i been (?:in this game|playing))\b|パソコン.*(?:状態|重い|遅い)|システム.*状態|电脑.*(?:状态|卡|慢)|硬盘|内存|温度/i,
+      /\b(?:ship\s+status|how(?:'s|\s+is)\s+the\s+ship\b|ship(?:'s)?\s+(?:health|status|systems?|vitals?|temp|load)|pc(?:\s+status|\s+health|\s+stats|\s+temp)?|my\s+(?:computer|pc|machine|system|cpu|gpu|ram|disk|drive|battery)|(?:cpu|processor|ram|memory|gpu|vram|disk|storage)\s+(?:usage|load|temp|temperature|status|health|space|full|free)|graphics card|battery\s+(?:level|percent|life|status|low)|uptime|(?:pc|computer|machine|system|everything)\s+is\s+(?:slow|sluggish|lagging)|so\s+slow|fans?\s+(?:are|spinning|loud)|play ?time|how long have i been (?:in this game|playing))\b|パソコン.*(?:状態|重い|遅い)|システム.*状態|电脑.*(?:状态|卡|慢)|硬盘|内存|温度/i,
     sayings: [
       "the fans are loud and everything is lagging",
       "how hot is the heatsink and how full is the drive",
@@ -210,7 +210,7 @@ export const HINTS: Readonly<Record<string, Hint>> = {
     with: [TOOLS.openApp],
   },
   [TOOLS.openApp]: {
-    words: /\b(?:open|launch|start|run)\b|開いて|起動|打开|启动/i,
+    words: /\b(?:open|launch|start)\b|開いて|起動|打开|启动/i,
     sayings: ["open Firefox", "launch Steam for me", "start the file manager", "ブラウザを開いて"],
     with: [TOOLS.findApps],
   },
@@ -235,7 +235,7 @@ export const HINTS: Readonly<Record<string, Hint>> = {
   },
   [TOOLS.startMission]: {
     words:
-      /\b(?:render|convert|encode|download|install|build|compile|backup|background)\b|変換|ダウンロード|转换|下载|后台/i,
+      /\b(?:render|convert\s+(?:this|the|my|that)?\s*(?:video|audio|file|mp4|mkv|wav|flac|mov|gif|image|pdf|document)|transcode|encode|download|install|build|compile|backup|background)\b|変換|ダウンロード|转换|下载|后台/i,
     sayings: [
       "convert this video in the background",
       "start the render and tell me when it is done",
@@ -246,7 +246,7 @@ export const HINTS: Readonly<Record<string, Hint>> = {
   },
   [TOOLS.planMission]: {
     words:
-      /\b(?:mission|step by step|in steps|then|afterwards|overnight|tonight|while i(?:'m| am) (?:away|asleep|out)|over the weekend|update (?:the|my) (?:server|servers|nas|machines?)|upgrade|migrat|back ?up and)\b|手順|段階|今夜|步骤|今晚|然后/i,
+      /\b(?:mission|step by step|in steps|afterwards|overnight|while i(?:'m| am) (?:away|asleep|out)|over the weekend|update (?:the|my) (?:server|servers|nas|machines?)|upgrade|migrat|back ?up and)\b|手順|段階|今夜|步骤|今晚|然后/i,
     sayings: [
       "update the server tonight and check it came back up",
       "back up the folder, then verify it, then clean up the old copies",
@@ -287,7 +287,7 @@ export const HINTS: Readonly<Record<string, Hint>> = {
   },
   [TOOLS.lookAtScreen]: {
     words:
-      /\b(?:look_at_screen|screen|on screen|looking at|look at (?:the|this|that|my)|this error|this window|what am i|see this|read this|earlier)\b|画面|スクリーン|屏幕|画面上/i,
+      /\b(?:look_at_screen|on\s+(?:my\s+|the\s+)?screen|my\s+screen|the\s+screen|looking at(?:\s+(?:my|the)\s+screen)?|look at (?:the|this|that|my)\s+(?:[^\n]{0,40}\s+)?(?:screen|window|dialog|error|chart|image|photo|picture|page|menu)|this error|this window|what(?:'s|\s+is)\s+on\s+(?:my\s+|the\s+)?screen|what am i looking at|see (?:my|the)\s+screen|read (?:my|the)\s+screen)\b|画面|スクリーン|屏幕|画面上/i,
     sayings: [
       "what's on my screen",
       "look at this error",
@@ -299,7 +299,7 @@ export const HINTS: Readonly<Record<string, Hint>> = {
   },
   [TOOLS.windows]: {
     words:
-      /\b(?:windows?|minimi[sz]e|maximi[sz]e|close|bring up|switch to|focus)\b|ウィンドウ|閉じて|窗口|关闭|最小化/i,
+      /\b(?:open\s+windows?|which\s+windows?|all\s+windows?|(?:close|minimi[sz]e|maximi[sz]e|focus|switch\s+to|bring\s+up)\s+(?:the\s+|my\s+)?[a-z0-9_-]*\s*window|minimi[sz]e|maximi[sz]e|bring up|switch to\s+(?:the\s+)?(?:window|editor|browser|terminal)|close\s+(?:the\s+|my\s+)?(?:window|editor|browser|app|firefox|kate|chrome|vscode|code|terminal))\b|ウィンドウ|閉じて|窗口|关闭|最小化/i,
     sayings: [
       "which windows are open",
       "close the editor window",
@@ -310,7 +310,7 @@ export const HINTS: Readonly<Record<string, Hint>> = {
   },
   [TOOLS.sound]: {
     words:
-      /\b(?:volume|music|song|track|playing|pause|play|mute|unmute|louder|quieter|skip|next|previous|sound)\b|音量|音楽|曲|再生|ミュート|音乐|暂停|静音|播放/i,
+      /\b(?:volume|music|song|track|playing|pause|play\s+(?:the\s+)?(?:music|song|track|audio|spotify|youtube)|mute|unmute|louder|quieter|skip(?:\s+(?:this|the)\s+(?:song|track))?|(?:next|previous)\s+(?:song|track)|(?:turn|lower|raise|mute|unmute)\s+(?:the\s+)?sound|sound\s+(?:up|down|off|on))\b|音量|音楽|曲|再生|ミュート|音乐|暂停|静音|播放/i,
     sayings: [
       "turn the volume down",
       "pause the music",
@@ -816,20 +816,87 @@ export interface Route {
 }
 
 /**
- * Nearness in meaning is judged against the other tools, not on a fixed mark: this
- * embedding model scores any two short texts between about 0.75 and 0.90, so "tell me
- * a joke" sits at 0.85 from the deck log and a real match is seldom above 0.88. What
- * tells is how far one tool stands out from the rest for this message, in standard
- * deviations. Measured on 26 requests put in a roundabout way: the right tool stood
- * out by 1.5 or more in 18, and by 1.0 or more among the nearest two in most others,
- * while small talk brought in one to three tools.
+ * Nearness in meaning is judged both against the other non-core tools (z-score) AND against
+ * contrastive non-tool / core-tool anchor sayings (`NON_TOOL_AND_CORE_ANCHORS`).
+ *
+ * Because small multilingual embedding models sit in a tight cosine cone (0.73..0.93),
+ * taking an uncalibrated top-z across ~40 non-core tools fires on 100% of plain chat,
+ * greetings, knowledge, and memory turns — churning `tools[]` BEFORE `systemPrompt` on
+ * Qwen3.5/Qwen4/DeltaNet and flushing the entire 5.5K KV prefix. Requiring a genuine peak
+ * (`STANDS_OUT`) that beats the closest conversational/core-tool anchor by
+ * `MEANING_CONTRAST_MARGIN` preserves roundabout tool recall while keeping plain turns on
+ * the warm canonical `CORE_TOOLS` KV prefix.
  */
-export const STANDS_OUT = 1.5;
-/** The nearest few are offered on a weaker showing than that. */
-export const NEAREST_FEW = 2;
-export const STANDS_OUT_AMONG_NEAREST = 1.0;
+export const STANDS_OUT = 2.0;
+/** Only the single strongest standout candidate qualifies for the relaxed nearest threshold. */
+export const NEAREST_FEW = 1;
+export const STANDS_OUT_AMONG_NEAREST = 1.75;
 /** However many stand out, no more than this are added by meaning. */
-export const MOST_BY_MEANING = 4;
+export const MOST_BY_MEANING = 2;
+/** Minimum cosine similarity margin a non-core tool must beat all conversational/core anchors by. */
+export const MEANING_CONTRAST_MARGIN = 0.02;
+/** Higher z-score / margin required to add extra built-in tools by meaning when `words` already matched. */
+const EXTRA_MEANING_WHEN_WORDS_MATCHED_Z = 2.8;
+const EXTRA_MEANING_WHEN_WORDS_MATCHED_MARGIN = 0.035;
+
+/**
+ * Short single-utterance negative anchors representing everyday conversation, general knowledge,
+ * and the 9 always-offered `CORE_TOOLS` (remember, recall, calculate, web_search, read_web_page,
+ * run_command, read_file, write_file, set_reminder). Embedded once alongside `HINTS[*].sayings`
+ * in the same batch (zero extra ONNX round-trips) so plain turns never churn `tools[]`.
+ */
+const NON_TOOL_AND_CORE_ANCHORS: readonly string[] = [
+  "Hey there, good morning",
+  "How are you doing today?",
+  "Tell me a joke",
+  "Thanks, that really helps",
+  "Okay, got it, thanks",
+  "Goodbye, I am heading to bed now",
+  "Goodnight, see you tomorrow",
+  "I am logging off to hang out with friends",
+  "Who are you and what is your personality like?",
+  "Greet me by name and remind me of your name",
+  "Just wanted to chat with you for a bit",
+  "Give me advice or suggestions for everyday life",
+  "Are you sure about that? I think you are wrong",
+  "Actually no, let me correct what I said",
+  "What is the capital of France?",
+  "Who wrote Pride and Prejudice?",
+  "Explain how photosynthesis works",
+  "What is a scientific constant, boiling point, or unit conversion?",
+  "Write a short haiku about autumn",
+  "Solve this logic riddle or puzzle",
+  "What is the bug in this code function?",
+  "How do I undo a git commit or use a CLI command?",
+  "Should I do this or is it a bad practice?",
+  "What is 15 percent of 240?",
+  "Calculate 1499 times 0.85",
+  "Remember that my favorite color is blue",
+  "Do you remember what I told you about my pet?",
+  "Which model or tool did I tell you I use?",
+  "Search the web for the latest release notes",
+  "Read this web page URL and summarize what the article says",
+  "Read the file notes.txt in my workspace",
+  "Save my shopping list to a file called list.md",
+  "Delete a file from my folder",
+  "Run a shell command in the terminal",
+  "Set a timer for ten minutes",
+  "こんにちは、元気ですか？",
+  "ありがとう、助かったよ",
+  "おやすみなさい、また明日",
+  "今日の晩ごはん何がいいかな",
+  "フランスの首都はどこですか",
+  "以前メモしたことを思い出して",
+  "你好，今天怎么样",
+  "谢谢，帮大忙了",
+  "晚安，明天见",
+  "讲个笑话吧",
+  "法国的首都是哪里",
+  "帮我记住这个信息或者改一下记录",
+];
+
+const PLAIN_CHAT_OR_CORE_ONLY_RE =
+  /^(?:(?:hey|hi|hello|yo|good\s+(?:morning|afternoon|evening|night)|thanks|thank\s+you|bye|goodbye|see\s+you|goodnight|ok|okay|got\s+it|nice|cool)(?:[\s,!-]+(?:there|astra|navi|captain|buddy|friend|again|so\s+much|a\s+lot|very\s+much|everyone|all))?[\s!.]*$|こんにちは|おはよう|ありがとう|おやすみ|またね|你好|早上好|谢谢|晚安|再见|(?:calculate|compute)\s+[\d\s+\-*/%().,]{2,48}[.?!]?$|what(?:'s|\s+is)\s+\d+(?:\.\d+)?\s*(?:%\s*of|percent\s+of|[+\-*/]|times|plus|minus|divided\s+by)\s*\d+(?:\.\d+)?\s*\??$)/i;
 
 const MAX_ROUTED_WORKFLOW_TOOLS = 4;
 const MAX_ROUTED_PLUGIN_TOOLS = 12;
@@ -1013,7 +1080,10 @@ function matchCompiledWorkflowTool(
 
 export class ToolRouter {
   private readonly embedder: Embedder | null;
-  private sayings: Promise<Map<string, Float32Array[]>> | null = null;
+  private sayings: Promise<{
+    byTool: Map<string, Float32Array[]>;
+    negativeAnchors: Float32Array[];
+  }> | null = null;
   private readonly mcpVectors = new Map<string, Float32Array>();
 
   /** @param embedder Null to go by words and recent use alone (when the model for it is not there). */
@@ -1070,20 +1140,27 @@ export class ToolRouter {
     return result;
   }
 
-  private known(): Promise<Map<string, Float32Array[]>> {
+  private known(): Promise<{
+    byTool: Map<string, Float32Array[]>;
+    negativeAnchors: Float32Array[];
+  }> {
     this.sayings ??= (async () => {
-      const made = new Map<string, Float32Array[]>();
-      if (!this.embedder) return made;
+      const byTool = new Map<string, Float32Array[]>();
+      if (!this.embedder) return { byTool, negativeAnchors: [] };
       const entries = Object.entries(HINTS).filter(([, hint]) => hint.sayings.length > 0);
       const flat = entries.flatMap(([, hint]) => hint.sayings);
-      if (flat.length === 0) return made;
-      const vectors = await this.embedder.embed(flat, "passage");
+      if (flat.length === 0) return { byTool, negativeAnchors: [] };
+      const vectors = await this.embedder.embed(
+        [...flat, ...NON_TOOL_AND_CORE_ANCHORS],
+        "passage",
+      );
       let at = 0;
       for (const [tool, hint] of entries) {
-        made.set(tool, vectors.slice(at, at + hint.sayings.length));
+        byTool.set(tool, vectors.slice(at, at + hint.sayings.length));
         at += hint.sayings.length;
       }
-      return made;
+      const negativeAnchors = vectors.slice(at);
+      return { byTool, negativeAnchors };
     })();
     // A failure (the model could not be loaded) is tried again next time.
     this.sayings.catch(() => {
@@ -1242,14 +1319,35 @@ export class ToolRouter {
         .slice(0, MAX_ROUTED_MCP_TOOLS)
         .forEach((entry) => add(entry.tool, entry.reason));
     }
+    const hasDeterministicBuiltInMatch = Object.entries(why).some(
+      ([tool, reason]) =>
+        !tool.startsWith("mcp:") &&
+        !isPluginToolName(tool) &&
+        !isWorkflowToolName(tool) &&
+        (reason === "words" || reason === "names a machine"),
+    );
+    const trimmedMessage = message.trim();
+    const isPlainChatOrCoreOnly =
+      !hasDeterministicBuiltInMatch &&
+      trimmedMessage.length > 0 &&
+      PLAIN_CHAT_OR_CORE_ONLY_RE.test(trimmedMessage);
     try {
-      const known = await this.known();
       const hasWorkflowEmbeds =
         workflowTools.length > 0 && Boolean(options.compiledSkills?.length);
+      const needsExternalEmbed =
+        mcpTools.length > 0 || hasWorkflowEmbeds || pluginTools.length > 0;
+      const shouldCheckBuiltInMeaning = !isPlainChatOrCoreOnly;
+      const knownBundle =
+        this.embedder && trimmedMessage.length > 0 && (shouldCheckBuiltInMeaning || needsExternalEmbed)
+          ? await this.known()
+          : null;
+      const known = knownBundle?.byTool ?? new Map<string, Float32Array[]>();
+      const negativeAnchors = knownBundle?.negativeAnchors ?? [];
       if (
         this.embedder &&
-        (known.size > 0 || mcpTools.length > 0 || hasWorkflowEmbeds || pluginTools.length > 0) &&
-        message.trim().length > 0
+        (known.size > 0 || needsExternalEmbed) &&
+        trimmedMessage.length > 0 &&
+        (shouldCheckBuiltInMeaning || needsExternalEmbed)
       ) {
         const [asked] = await this.embedder.embed([message.slice(0, 600)], "query");
         if (asked) {
@@ -1257,22 +1355,40 @@ export class ToolRouter {
             tool,
             score: Math.max(...vectors.map((vector) => nearness(asked, vector))),
           }));
-          const scored = allKnownScored
-            .filter(({ tool }) => available.has(tool))
-            .sort((a, b) => b.score - a.score);
-          const mean = scored.reduce((sum, { score }) => sum + score, 0) / (scored.length || 1);
-          const spread = Math.sqrt(
-            scored.reduce((sum, { score }) => sum + (score - mean) ** 2, 0) / (scored.length || 1),
-          );
-          // An embedder that tells nothing apart must not open the whole list.
-          if (spread > 1e-6) {
-            scored.slice(0, MOST_BY_MEANING).forEach(({ tool, score }, place) => {
-              if (tool === TOOLS.agenda && suppressAgenda) return;
-              const out = (score - mean) / spread;
-              if (out >= STANDS_OUT || (place < NEAREST_FEW && out >= STANDS_OUT_AMONG_NEAREST)) {
-                add(tool, `meaning +${out.toFixed(1)}`);
-              }
-            });
+          if (shouldCheckBuiltInMeaning) {
+            const scored = allKnownScored
+              .filter(({ tool }) => available.has(tool))
+              .sort((a, b) => b.score - a.score);
+            const mean = scored.reduce((sum, { score }) => sum + score, 0) / (scored.length || 1);
+            const spread = Math.sqrt(
+              scored.reduce((sum, { score }) => sum + (score - mean) ** 2, 0) / (scored.length || 1),
+            );
+            const bestNegativeScore =
+              negativeAnchors.length > 0
+                ? Math.max(...negativeAnchors.map((vec) => nearness(asked, vec)))
+                : -Infinity;
+            // An embedder that tells nothing apart must not open the whole list.
+            if (spread > 1e-6) {
+              const requiredZ = hasDeterministicBuiltInMatch
+                ? EXTRA_MEANING_WHEN_WORDS_MATCHED_Z
+                : STANDS_OUT;
+              const requiredNearZ = hasDeterministicBuiltInMatch
+                ? EXTRA_MEANING_WHEN_WORDS_MATCHED_Z
+                : STANDS_OUT_AMONG_NEAREST;
+              const requiredMargin = hasDeterministicBuiltInMatch
+                ? EXTRA_MEANING_WHEN_WORDS_MATCHED_MARGIN
+                : MEANING_CONTRAST_MARGIN;
+              scored.slice(0, MOST_BY_MEANING).forEach(({ tool, score }, place) => {
+                if (tool === TOOLS.agenda && suppressAgenda) return;
+                const out = (score - mean) / spread;
+                const standsOut =
+                  out >= requiredZ || (place < NEAREST_FEW && out >= requiredNearZ);
+                const beatsNegativeAnchors = score >= bestNegativeScore + requiredMargin;
+                if (standsOut && beatsNegativeAnchors) {
+                  add(tool, `meaning +${out.toFixed(1)}`);
+                }
+              });
+            }
           }
 
           if (hasWorkflowEmbeds && options.compiledSkills) {

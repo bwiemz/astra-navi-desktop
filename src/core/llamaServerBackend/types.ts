@@ -41,8 +41,13 @@ export const DEFAULT_REASONING_BUDGET = 256;
  */
 export const DEFAULT_REASONING_BUDGET_MESSAGE =
   "\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n";
-/** Default repeat-penalty parity with `node-llama-cpp` (`penalty: 1.1`, `lastTokens: 64`) since `llama-server` defaults to `1.0` (disabled). */
-export const DEFAULT_LLAMA_REPEAT_PENALTY = 1.1;
+/**
+ * Neutral repeat penalty (`1.0`, matching official Qwen3.5/Qwen3.6/Qwen4/Muse-Glimmer model cards):
+ * `repeat_penalty > 1.0` distorts target logits relative to lossless DFlash/MTP drafters, slashing
+ * speculative acceptance across all 6 brains by 14–58% (RTX PRO 4500 5.8K-prompt A/B probe);
+ * Astra's `StreamingJsonParamGuard` + `ToolLoopGuard` already guard against runaway loops.
+ */
+export const DEFAULT_LLAMA_REPEAT_PENALTY = 1.0;
 export const DEFAULT_LLAMA_REPEAT_LAST_N = 64;
 /** Default 3–5 s GameWatch yield cooldown preventing rapid Alt-Tab VRAM thrashing. */
 export const DEFAULT_YIELD_COOLDOWN_MS = 4_000;
@@ -847,6 +852,24 @@ export interface ParsedServerStepTimings {
 export interface ManagedLlamaSessionPromptOptions extends ChatSessionPromptOptions {
   /** Adaptive TTC tier assigned for this turn (`no_think | short_think | deep_verify`). */
   ttcTier?: TtcTier;
+  /**
+   * Optional per-step adaptive TTC thinking resolver invoked before each tool-loop step.
+   * Allows clean post-tool summary steps (`step >= 1`) to skip redundant `<think>` tokens
+   * while dynamically escalating to `short_think` if a tool errored or returned suspicious
+   * untrusted prompt-injection text.
+   */
+  resolveStepThinking?: (step: {
+    readonly step: number;
+    readonly isPostToolStep: boolean;
+    readonly isWrapUp: boolean;
+    readonly lastToolStepHadError: boolean;
+    readonly lastToolNames: readonly string[];
+    readonly lastToolResultTexts: readonly string[];
+  }) => {
+    readonly enableThinking: boolean;
+    readonly thoughtTokens?: number;
+    readonly ttcTier?: TtcTier;
+  } | null;
   /** Optional preferred `llama-server` slot ID (`0` chat prefix; `1` isolated thinking/verifier). */
   preferredSlotId?: 0 | 1;
   /** Optional RAM-only `libmtmd` audio clip (never persisted to disk or retained in history). */
@@ -955,6 +978,8 @@ export interface ManagedLlamaChatStepInput {
   nameMap: OpenAiToolNameMap;
   forceDisableThinking?: boolean;
   isRecoveryRetry?: boolean;
+  /** Optional static `[tools + system]` prefix fingerprint passed to `Slot0ThinkingFlushGuard`. */
+  prefixFingerprint?: string;
   captureLogprobs?: TokenLogprobEntry[];
   captureStepMetrics?: StepMetricsCapture;
 }

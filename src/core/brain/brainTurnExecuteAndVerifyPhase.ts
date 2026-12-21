@@ -7,6 +7,7 @@ import {
   StreamingFoldBranchStripper,
 } from "../contextFolding.ts";
 import {
+  analyzeNonReceiptFraming,
   classifyUserPushback,
   evaluateAiChaperoneReply,
   shouldHoldForNonReceiptStanceCheck,
@@ -35,7 +36,7 @@ import {
   verifyEmittedStreamTail,
   verifyHeldStreamCandidate,
 } from "../streamTruthGate.ts";
-import { routeTestTimeCompute } from "../ttcRouter.ts";
+import { resolvePostToolStepTtc, routeTestTimeCompute } from "../ttcRouter.ts";
 import { hasEchoedAppMarker, stripEchoedAppMarkers } from "../voice/speechText.ts";
 import { FIRST_PERSON_WORDS, MAX_REPLY_TOKENS } from "./brainHelpers.ts";
 import type { BrainTurnRuntime, TurnRunContext } from "./brainTurnRuntime.ts";
@@ -180,19 +181,22 @@ export async function executePromptStreamPhase(
   ctx.turnLogprobs = turnLogprobs;
   ctx.stepTelemetries = stepTelemetries;
 
-  // Count only explicit lexical/name tool matches for TTC difficulty routing so noisy semantic
-  // embedding matches on trivial turns (e.g., "hi there", "What is 1499 times 0.85?") never
-  // falsely escalate to `short_think`, and avoid letting KV-pinned tools from earlier turns
-  // trigger `hasComplexOrchestrationTool` on unrelated follow-up turns.
-  const explicitMatchedToolCount = brain.pickedFor
-    ? brain.pickedOut.filter((tool) => {
-        const reason = brain.pickedFor?.[tool] ?? "";
-        return /^(?:words|names a machine|mcp (?:exact name|server)|plugin (?:exact|keyword)|workflow exact)\b/.test(
-          reason,
-        );
-      }).length
-    : brain.pickedOut.length;
-  const activeTurnOfferedTools = brain.pickedFor ? brain.pickedOut : Object.keys(functions);
+  const nonReceiptFraming = !isNonCorrectionEvent
+    ? analyzeNonReceiptFraming(brain.requestOwnWords || ctx.effectiveMessageText)
+    : null;
+  const pushbackOrPressureDetected =
+    hasAnchoredPushback || nonReceiptFraming?.isLeadingOrPressuring === true;
+
+  // Count only explicit lexical/name tool matches for TTC difficulty routing so semantic
+  // embedding matches or KV-pinned tools from earlier turns never falsely escalate
+  // `short_think` or `hasComplexOrchestrationTool` on unrelated turns.
+  const EXPLICIT_TOOL_MATCH_RE =
+    /^(?:words|names a machine|mcp (?:exact name|server)|plugin (?:exact|keyword)|workflow exact)\b/;
+  const explicitMatchedTools = brain.pickedFor
+    ? brain.pickedOut.filter((tool) => EXPLICIT_TOOL_MATCH_RE.test(brain.pickedFor?.[tool] ?? ""))
+    : brain.pickedOut;
+  const explicitMatchedToolCount = explicitMatchedTools.length;
+  const activeTurnOfferedTools = brain.pickedFor ? explicitMatchedTools : Object.keys(functions);
 
   const ttcDecision = routeTestTimeCompute({
     text: ctx.effectiveMessageText,
@@ -207,6 +211,7 @@ export async function executePromptStreamPhase(
       brain.audioTaint ||
       brain.mcpTaint ||
       brain.visualTaint !== null,
+    pushbackDetected: pushbackOrPressureDetected,
     strictVerifiedMode: strictCfg.enabled,
     priorEntropyMean: brain.lastTurnEntropyMean,
     priorUncertaintyScore: brain.lastTurnUncertaintyScore,
@@ -272,7 +277,7 @@ export async function executePromptStreamPhase(
     maxTokens: MAX_REPLY_TOKENS,
     temperature: deps.lab?.temperature ?? 0.7,
     ...(seed === undefined ? {} : { seed }),
-    topP: 0.9,
+    topP: 0.95,
     topK: 40,
     budgets: {
       thoughtTokens: ttcDecision.thoughtTokens,
@@ -280,6 +285,36 @@ export async function executePromptStreamPhase(
     ...({
       beforeModelStep: ctx.beforeModelStep ?? undefined,
       ttcTier: ttcDecision.tier,
+      resolveStepThinking: (stepReq: {
+        readonly step: number;
+        readonly isPostToolStep: boolean;
+        readonly isWrapUp: boolean;
+        readonly lastToolStepHadError: boolean;
+        readonly lastToolNames: readonly string[];
+        readonly lastToolResultTexts: readonly string[];
+      }) => {
+        const recentCount = Math.max(1, stepReq.lastToolNames.length);
+        const recentTraced = brain.tracedCalls.slice(-recentCount);
+        const tracedHadFailureOrRefusal = recentTraced.some(
+          (call) =>
+            call.outcome !== "done" || call.gate === "refused" || call.gate === "ask-declined",
+        );
+        return resolvePostToolStepTtc({
+          initialDecision: ttcDecision,
+          step: stepReq.step,
+          isPostToolStep: stepReq.isPostToolStep,
+          isWrapUp: stepReq.isWrapUp,
+          spoken: message.spoken === true,
+          configuredThinkingTokens: deps.config.value.thinkingTokens,
+          lastToolStepHadError: stepReq.lastToolStepHadError || tracedHadFailureOrRefusal,
+          tainted:
+            brain.readOutsideText ||
+            brain.audioTaint ||
+            brain.mcpTaint ||
+            brain.visualTaint !== null,
+          lastToolResultTexts: stepReq.lastToolResultTexts,
+        });
+      },
       preferredSlotId: ttcDecision.preferredSlotId,
       monotonicToolPrefix: useMonotonicToolPrefix,
       preserveToolsOnWrapUp: true,
@@ -298,7 +333,8 @@ export async function executePromptStreamPhase(
       ...(truthCfg?.prefixMoodGbnfEnabled !== false &&
       !isNonCorrectionEvent &&
       Object.keys(functions).length === 0 &&
-      ttcDecision.thoughtTokens === 0
+      ttcDecision.thoughtTokens === 0 &&
+      (session as unknown as { supportsRawGbnfGrammar?: boolean }).supportsRawGbnfGrammar === true
         ? { grammar: buildPrefixMoodGbnfGrammar() }
         : {}),
       onStepTelemetry: (telemetry: ManagedLlamaStepTelemetry) => {

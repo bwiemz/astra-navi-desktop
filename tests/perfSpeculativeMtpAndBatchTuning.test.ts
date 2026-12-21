@@ -186,13 +186,13 @@ describe("Track 2: Pinned Lossless Speculative Draft Catalog & Compatibility", (
     expect(qwen27bMatch?.recommendedDraftMax).toBe(15);
     expect(qwen27bMatch?.fitsVram).toBe(true);
 
-    // Qwen3.5-9B -> DFlash (n=6) on 16 GB GPU (never Qwen3.5-0.8B which regresses 9B to 0.69x)
+    // Qwen3.5-9B -> DFlash (n=4, optimal 5.8K acceptance & throughput) on 16 GB GPU (never Qwen3.5-0.8B)
     const qwen9b16gb = resolveSpeculativeDraftForModel("qwen3.5-9b", dir, 8 * GIB, {
       totalVramBytes: 16 * GIB,
     });
     expect(qwen9b16gb?.asset.id).toBe("dflash-qwen3.5-9b");
     expect(qwen9b16gb?.specType).toBe("draft-dflash");
-    expect(qwen9b16gb?.recommendedDraftMax).toBe(6);
+    expect(qwen9b16gb?.recommendedDraftMax).toBe(4);
     expect(qwen9b16gb?.fitsVram).toBe(true);
 
     // When ONLY Qwen3.5-0.8B is on disk: pairs strictly with 4B (tight-VRAM fallback), NEVER with 9B/27B/36-35B!
@@ -292,11 +292,12 @@ describe("Track 2: Lossless Speculative Priority, VRAM Gating & Probed-Only CLI 
     expect(dflashArgs.cliArgs).not.toContain("--draft-max");
     expect(dflashArgs.cliArgs).not.toContain("--draft-min");
 
-    // SpeculativeAcceptanceTracker uses 0.10 floor for DFlash/DFlash2 so Muse (0.209) & 9B (0.327) stay active!
+    // SpeculativeAcceptanceTracker uses 0.06 floor for DFlash/DFlash2 so Muse prose (0.087-0.101,
+    // 2.05x speedup!) & 9B (0.329) stay active while genuinely broken <6% drafters still auto-disable.
     const dflashTracker = new SpeculativeAcceptanceTracker({ specType: "draft-dflash2" });
-    expect(dflashTracker.getSnapshot().minBreakEvenRate).toBe(0.1);
+    expect(dflashTracker.getSnapshot().minBreakEvenRate).toBe(0.06);
     for (let i = 0; i < 4; i += 1) {
-      expect(dflashTracker.observe({ draftN: 100, draftNAccepted: 21 })).toBe(false);
+      expect(dflashTracker.observe({ draftN: 100, draftNAccepted: 9 })).toBe(false);
     }
     expect(dflashTracker.isDisabled()).toBe(false);
 
