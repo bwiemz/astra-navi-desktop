@@ -79,6 +79,10 @@ const LIVE_CORRECTION =
   "Put it right now: call the tool that finds it out (tools are allowed for this message) and answer only from what it returns, saying first that your earlier answer was not checked. If no tool of yours can tell, say plainly that you cannot check it.";
 const STOPPED_CORRECTION =
   "Your last reply said you were about to check or find something, and then you stopped without calling any tool, so Captain is still waiting for the answer. Do it now: call the tool (tools are allowed for this message) and answer from what it returns. If no tool of yours can do it, say plainly that you cannot.";
+const STOPPED_NO_TOOLS_CORRECTION =
+  "No tools are offered in this turn — do not wait for or call any tool; work out and give the complete answer directly in plain text.";
+const LOOKUP_NO_TOOLS_CORRECTION =
+  "No tools are offered in this turn — do not claim to have checked with a tool or wait to call one; work out and give the complete answer directly in plain text, or say plainly if you cannot check it.";
 const SUM_CORRECTION =
   "Captain asked for a sum and you gave a figure without the calculator. Call calculate now with that sum (tools are allowed for this message) and give Captain the figure it returns in one short sentence. If it is the same figure, just say it again; do not apologise.";
 const MORE_TOOLS_CORRECTION =
@@ -170,6 +174,8 @@ export interface FinishedReply {
   has(tool: string): boolean;
   /** Whether this tool was on offer for this reply. */
   offered(tool: string): boolean;
+  /** Count of tools offered on this turn (`0` when zero tools were offered at all). */
+  offeredCount?: number;
   /** The reply was cut off. Asked each time: it can happen while the model is asked. */
   aborted(): boolean;
   /** The user has already said something more. Asked each time, for the same reason. */
@@ -493,6 +499,7 @@ export async function checkReply(turn: FinishedReply): Promise<Checked> {
   // Nor when a tool was used a moment ago in this conversation: "AI-chan checked the
   // forecast" may then be about what she already has in front of her.
   const nothingRecent = turn.turnsSinceTool >= TURNS_A_LOOK_STAYS_FRESH;
+  const zeroToolsOffered = turn.offeredCount === 0;
   const madeUp =
     !turn.aborted() &&
     !falseClaim &&
@@ -503,6 +510,7 @@ export async function checkReply(turn: FinishedReply): Promise<Checked> {
     falseClaim = true;
     debug(`said she looked with nothing looked at: ${start(reply)}`);
     if (message.correction || turn.userWentOn() || noSecondGo) note("looked", GUESSED_NOTICE);
+    else if (zeroToolsOffered) again("looked", LOOKUP_NO_TOOLS_CORRECTION, false);
     else again("looked", LOOKUP_CORRECTION + callThis, true);
   }
 
@@ -549,14 +557,19 @@ export async function checkReply(turn: FinishedReply): Promise<Checked> {
   ) {
     falseClaim = true;
     debug(`said she would look and stopped: ${reply.slice(0, 70)}`);
-    const calcHint =
-      callThis === "" &&
-      turn.has(TOOLS.calculate) &&
-      (asksForASum(message.text) || /\b(?:math|calculat\w*|comput\w*|numbers?)\b/i.test(reply))
-        ? ` The tool for this is ${TOOLS.calculate}: call it before you write anything.`
-        : "";
-    if (turn.userWentOn() || noSecondGo) note("stopped", STOPPED_NOTICE);
-    else again("stopped", STOPPED_CORRECTION + (callThis || calcHint), true);
+    if (turn.userWentOn() || noSecondGo) {
+      note("stopped", STOPPED_NOTICE);
+    } else if (zeroToolsOffered) {
+      again("stopped", STOPPED_NO_TOOLS_CORRECTION, false);
+    } else {
+      const calcHint =
+        callThis === "" &&
+        turn.has(TOOLS.calculate) &&
+        (asksForASum(message.text) || /\b(?:math|calculat\w*|comput\w*|numbers?)\b/i.test(reply))
+          ? ` The tool for this is ${TOOLS.calculate}: call it before you write anything.`
+          : "";
+      again("stopped", STOPPED_CORRECTION + (callThis || calcHint), true);
+    }
   }
 
   // She said she had no way, and had been shown only some of her tools: the one for it

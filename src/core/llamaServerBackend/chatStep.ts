@@ -10,6 +10,7 @@ import type { SpeculativeAcceptanceTracker } from "../kvCompression.ts";
 import { readPromptProgress, type StreamDeadline } from "../llamaStreamDeadline.ts";
 import { fetchLoopbackWithRetry } from "../openaiBackend.ts";
 import {
+  containsInlineToolCallMarkup,
   StreamingToolParamGuardError,
   type SharedModelStepResult,
 } from "../sharedToolLoop.ts";
@@ -586,6 +587,8 @@ export async function executeManagedLlamaChatStep(
         actualStream ? "text/event-stream" : "application/json",
         {
           enableThinking,
+          thoughtTokens: requestedThoughtTokens,
+          ttcTier: input.options.ttcTier,
           slotId: stepSlotId,
           cachePrompt: true,
           logitBias,
@@ -608,6 +611,7 @@ export async function executeManagedLlamaChatStep(
         cleanupStepSignal();
       })) as Record<string, unknown> & {
       choices?: {
+        finish_reason?: string | null;
         message?: {
           content?: string | null;
           reasoning_content?: string | null;
@@ -679,12 +683,20 @@ export async function executeManagedLlamaChatStep(
             argumentsJson: c.function?.arguments ?? "{}",
           }))
       : [];
+    const nonStreamFinishReason =
+      typeof data.choices?.[0]?.finish_reason === "string" ? data.choices[0].finish_reason : null;
+    const attemptedToolWithoutTools =
+      input.tools.length === 0 &&
+      (calls.length > 0 ||
+        nonStreamFinishReason === "tool_calls" ||
+        containsInlineToolCallMarkup(text));
     if (text) input.options.onTextChunk?.(text);
     return {
       text,
       reasoning,
       hadThinking: reasoning.trim().length > 0 || rawContent.toLowerCase().includes("<think>"),
       ...(hadFoldedBranchEcho ? { hadFoldedBranchEcho: true } : {}),
+      ...(attemptedToolWithoutTools ? { attemptedToolWithoutTools: true } : {}),
       toolCalls: calls,
       textAlreadyStreamed: true,
     };
@@ -704,6 +716,8 @@ export async function executeManagedLlamaChatStep(
   const forwardedParamCalls = new Map<number, string>();
   const streamTimings: { current: ParsedServerStepTimings | null } = { current: null };
   let firstVisibleTokenMs: number | null = null;
+  let streamFinishReason: string | null = null;
+  let streamErrorMessage: string | null = null;
   /** When this step's reading began, for a server whose progress reports carry no time. */
   let readStartedAt: number | null = null;
 
@@ -717,6 +731,16 @@ export async function executeManagedLlamaChatStep(
     try {
       chunk = JSON.parse(payload) as Record<string, unknown>;
     } catch {
+      return;
+    }
+    const chunkError = chunk["error"];
+    if (chunkError !== undefined && chunkError !== null) {
+      streamErrorMessage =
+        typeof chunkError === "string"
+          ? chunkError
+          : typeof (chunkError as { message?: unknown }).message === "string"
+            ? String((chunkError as { message: string }).message)
+            : JSON.stringify(chunkError).slice(0, 200);
       return;
     }
     if (chunk["timings"] || chunk["usage"]) {
@@ -738,6 +762,9 @@ export async function executeManagedLlamaChatStep(
     deadline.token();
     const choices = Array.isArray(chunk["choices"]) ? chunk["choices"] : [];
     const first = choices[0] as Record<string, unknown> | undefined;
+    if (typeof first?.["finish_reason"] === "string" && first["finish_reason"].length > 0) {
+      streamFinishReason = first["finish_reason"];
+    }
     if (input.captureLogprobs) {
       const lpObj = first?.["logprobs"] as { content?: unknown } | undefined;
       if (Array.isArray(lpObj?.content)) {
@@ -932,11 +959,19 @@ export async function executeManagedLlamaChatStep(
         : Math.round(performance.now() - stepStartedAt)),
   );
 
+  const attemptedToolWithoutTools =
+    input.tools.length === 0 &&
+    (toolCalls.length > 0 ||
+      streamFinishReason === "tool_calls" ||
+      streamErrorMessage !== null ||
+      containsInlineToolCallMarkup(fullText));
+
   return {
     text: fullText.trimStart(),
     reasoning: reasoningText,
     hadThinking: reasoningText.trim().length > 0 || thinkStripper.hadThinkBlocks,
     ...(foldStripper.hadFoldedBranch ? { hadFoldedBranchEcho: true } : {}),
+    ...(attemptedToolWithoutTools ? { attemptedToolWithoutTools: true } : {}),
     toolCalls,
     textAlreadyStreamed: true,
   };
