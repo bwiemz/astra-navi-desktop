@@ -1187,17 +1187,15 @@ function gate<Input>(
       // and Lean 4 TAP proof-carrying action ticket enforcement for every Tier-3 irreversible call.
       const vharnessGate = resolveVHarnessGate();
       let vharnessTurnHandle: VHarnessTurnHandle | null = null;
-      if (host.signal()?.aborted) {
-        if (vharnessGate) {
-          await vharnessGate.cancelTurn("tool_pre_exec_aborted").catch(() => undefined);
-        }
-        audit("refused", "refused", "cancelled before tool execution");
-        return "That failed: cancelled by vHarness interrupt barrier before execution (0 post-cancellation side effects).";
-      }
       if (vharnessGate) {
+        if (host.signal?.()?.aborted) {
+          await vharnessGate.cancelTurn("tool_pre_exec_aborted").catch(() => undefined);
+          audit("refused", "refused", "cancelled before tool execution");
+          return "That failed: cancelled by vHarness interrupt barrier before execution (0 post-cancellation side effects).";
+        }
         vharnessTurnHandle = (await host.vharnessTurn?.().catch(() => null)) ?? null;
         if (vharnessTurnHandle) {
-          if (host.signal()?.aborted || vharnessGate.isTurnCancelled(vharnessTurnHandle.epoch)) {
+          if (host.signal?.()?.aborted || vharnessGate.isTurnCancelled(vharnessTurnHandle.epoch)) {
             await vharnessGate.checkToolCallback({
               epoch: vharnessTurnHandle.epoch,
               turnId: vharnessTurnHandle.turnId,
@@ -1282,14 +1280,6 @@ function gate<Input>(
       } finally {
         // What it read is in her hands from now, however long it ran.
         if (written) policySnapshot.sequenceGuard?.refresh(written);
-      }
-      if (
-        host.signal()?.aborted ||
-        (vharnessGate && vharnessTurnHandle && vharnessGate.isTurnCancelled(vharnessTurnHandle.epoch))
-      ) {
-        finished(false);
-        audit("refused", "refused", "discarded late tool callback after vHarness cancellation");
-        return "That failed: discarded stale tool callback after vHarness turn cancellation.";
       }
       const result = await quarantineGateResult(host, policySnapshot, toolName, rawResult);
       noteAnswer(result);

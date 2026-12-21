@@ -5,11 +5,9 @@ import {
   existsSync,
   lstatSync,
   readFileSync,
-  readlinkSync,
-  realpathSync,
   statSync,
 } from "node:fs";
-import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type {
   VHarnessCancelRejectionView,
@@ -22,6 +20,11 @@ import type {
 } from "../shared/v90VharnessIpc.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
 import { openNoFollowSync } from "./noFollowOpen.ts";
+import {
+  canonicalNameSync,
+  isNetworkPath,
+  leadsToAnotherMachineSync,
+} from "./pathIdentity.ts";
 
 /**
  * Roadmap v9 Phase `v9.0` Track 1 — Lean 4 `TAP` Proof-Carrying Action Tickets,
@@ -100,8 +103,6 @@ function constantTimeHexEq(a: string, b: string): boolean {
   return timingSafeEqual(aa, bb);
 }
 
-const MAX_SYMLINK_RESOLVE_HOPS = 40;
-
 function hasFormalLeanSegments(candidate: string): boolean {
   const parts = candidate.split(/[\\/]/);
   const stack: string[] = [];
@@ -130,116 +131,113 @@ function isContainedInsideDir(dirPath: string, targetPath: string): boolean {
   return true;
 }
 
-/**
- * Resolves symlink chains (file symlinks, directory symlinks, multi-hop chains, and dangling
- * symlinks) by walking up to the nearest existing ancestor via `realpathSync` and re-joining
- * any non-existent tail segments.
- */
-export function resolveCanonicalPathWithTail(absTarget: string): string {
-  let current = resolve(absTarget);
-  for (let hop = 0; hop < MAX_SYMLINK_RESOLVE_HOPS; hop += 1) {
-    let cur = current;
-    const tail: string[] = [];
-
-    while (true) {
-      let st: ReturnType<typeof lstatSync>;
-      try {
-        st = lstatSync(cur);
-      } catch {
-        const parent = dirname(cur);
-        if (parent === cur) {
-          return tail.length > 0 ? join(cur, ...tail.reverse()) : cur;
-        }
-        tail.push(basename(cur));
-        cur = parent;
-        continue;
-      }
-
-      if (st.isSymbolicLink()) {
-        try {
-          const real = realpathSync(cur);
-          return tail.length > 0 ? join(real, ...tail.reverse()) : real;
-        } catch {
-          // Dangling symlink (e.g. `link -> formal/lean/NewFile.lean`): expand readlink target and continue resolving.
-          try {
-            const linkTarget = readlinkSync(cur);
-            const nextBase = isAbsolute(linkTarget)
-              ? resolve(linkTarget)
-              : resolve(dirname(cur), linkTarget);
-            current = tail.length > 0 ? join(nextBase, ...tail.reverse()) : nextBase;
-            break;
-          } catch {
-            return tail.length > 0 ? join(cur, ...tail.reverse()) : cur;
-          }
-        }
-      }
-
-      try {
-        const realAncestor = realpathSync(cur);
-        return tail.length > 0 ? join(realAncestor, ...tail.reverse()) : realAncestor;
-      } catch {
-        return tail.length > 0 ? join(cur, ...tail.reverse()) : cur;
-      }
-    }
-  }
-  return current;
+function isUncOrRemotePathSpelling(raw: string): boolean {
+  if (isNetworkPath(raw)) return true;
+  const s = raw.trimStart();
+  return /^\\\\/.test(s) || /^\\\?\?\\/.test(s) || /^\/\?\?\//.test(s);
 }
 
 /**
- * Normalizes separators, `..` segments, and symlink chains (`realpathSync` + non-existent tail
- * & dangling-symlink resolution) and returns true iff the path touches `formal/lean`
+ * Resolves symlink chains (file symlinks, directory symlinks, multi-hop chains, and dangling
+ * symlinks) while NEVER touching Windows UNC/network shares and reusing `pathIdentity.ts`'s
+ * per-verdict `withLinkMemo` cache so lookup cost remains strictly bounded.
+ */
+export function resolveCanonicalPathWithTail(absTarget: string): string {
+  if (isUncOrRemotePathSpelling(absTarget) || leadsToAnotherMachineSync(absTarget)) {
+    return absTarget;
+  }
+  const normalized = resolve(absTarget);
+  if (isUncOrRemotePathSpelling(normalized) || leadsToAnotherMachineSync(normalized)) {
+    return normalized;
+  }
+  return canonicalNameSync(normalized);
+}
+
+function resolveLeanDirContext(baseDir?: string): {
+  readonly baseDir: string;
+  readonly lexicalLeanDir: string;
+  readonly canonicalLeanDir: string;
+} | null {
+  if (!baseDir || !baseDir.trim()) return null;
+  if (isUncOrRemotePathSpelling(baseDir) || leadsToAnotherMachineSync(baseDir)) {
+    return null;
+  }
+  const cleanBase = resolve(baseDir);
+  const lexicalLeanDir = resolve(cleanBase, "formal", "lean");
+  let canonicalLeanDir: string;
+  try {
+    canonicalLeanDir = resolveCanonicalPathWithTail(lexicalLeanDir);
+  } catch {
+    canonicalLeanDir = lexicalLeanDir;
+  }
+  return { baseDir: cleanBase, lexicalLeanDir, canonicalLeanDir };
+}
+
+function checkImmutablePathWithContext(
+  rawPath: string,
+  ctx: {
+    readonly baseDir: string;
+    readonly lexicalLeanDir: string;
+    readonly canonicalLeanDir: string;
+  } | null,
+): boolean {
+  if (typeof rawPath !== "string") return false;
+  const trimmed = rawPath.trim();
+  if (!trimmed) return false;
+
+  if (hasFormalLeanSegments(trimmed)) return true;
+  if (isUncOrRemotePathSpelling(trimmed)) return false;
+  if (trimmed.startsWith("~") || trimmed.startsWith("-")) return false;
+
+  let absTarget: string | null = null;
+  if (isAbsolute(trimmed)) {
+    absTarget = resolve(trimmed);
+  } else if (ctx) {
+    absTarget = resolve(ctx.baseDir, trimmed);
+  }
+  if (!absTarget) return false;
+  if (isUncOrRemotePathSpelling(absTarget) || leadsToAnotherMachineSync(absTarget)) {
+    return false;
+  }
+
+  try {
+    const canonicalTarget = resolveCanonicalPathWithTail(absTarget);
+    if (hasFormalLeanSegments(canonicalTarget)) {
+      return true;
+    }
+    if (ctx) {
+      if (
+        isContainedInsideDir(ctx.canonicalLeanDir, canonicalTarget) ||
+        isContainedInsideDir(ctx.lexicalLeanDir, absTarget) ||
+        isContainedInsideDir(ctx.lexicalLeanDir, canonicalTarget)
+      ) {
+        return true;
+      }
+    }
+  } catch {
+    // Ignore unexpected fs errors; lexical checks already ran.
+  }
+  return false;
+}
+
+/**
+ * Normalizes separators, `..` segments, and symlink chains (`canonicalNameSync` + `withLinkMemo`
+ * with zero UNC/network share touches) and returns true iff the path touches `formal/lean`
  * (case-insensitive, cross-OS `/` and `\`, matching `is_immutable_lean_spec_path_bytes`).
  */
 export function isImmutableFormalSpecPath(rawPath: string, baseDir?: string): boolean {
   if (typeof rawPath !== "string") return false;
   const trimmed = rawPath.trim();
   if (!trimmed) return false;
-
   if (hasFormalLeanSegments(trimmed)) return true;
-
-  const absCandidates = new Set<string>();
-  if (isAbsolute(trimmed)) {
-    absCandidates.add(resolve(trimmed));
-  } else if (baseDir && baseDir.trim()) {
-    absCandidates.add(resolve(baseDir, trimmed));
-  }
-
-  let canonicalLeanDir: string | null = null;
-  if (baseDir && baseDir.trim()) {
-    try {
-      canonicalLeanDir = resolveCanonicalPathWithTail(resolve(baseDir, "formal", "lean"));
-    } catch {
-      canonicalLeanDir = resolve(baseDir, "formal", "lean");
-    }
-  }
-
-  for (const absTarget of absCandidates) {
-    try {
-      const canonicalTarget = resolveCanonicalPathWithTail(absTarget);
-      if (hasFormalLeanSegments(canonicalTarget)) {
-        return true;
-      }
-      if (canonicalLeanDir && isContainedInsideDir(canonicalLeanDir, canonicalTarget)) {
-        return true;
-      }
-      if (baseDir && baseDir.trim()) {
-        const lexicalLeanDir = resolve(baseDir, "formal", "lean");
-        if (
-          isContainedInsideDir(lexicalLeanDir, absTarget) ||
-          isContainedInsideDir(lexicalLeanDir, canonicalTarget)
-        ) {
-          return true;
-        }
-      }
-    } catch {
-      // Ignore unexpected fs errors; lexical checks already ran.
-    }
-  }
-  return false;
+  if (isUncOrRemotePathSpelling(trimmed)) return false;
+  const ctx = resolveLeanDirContext(baseDir);
+  return checkImmutablePathWithContext(trimmed, ctx);
 }
 
 /**
- * Checks whether a shell command string references `formal/lean` (lexically or via symlinks in `baseDir`).
+ * Checks whether a shell command string references `formal/lean` (lexically or via symlinks in `baseDir`),
+ * strictly avoiding UNC/network path lookups and resolving `baseDir` once per command.
  */
 export function commandTargetsImmutableFormalSpec(command: string, baseDir?: string): boolean {
   if (typeof command !== "string" || !command.trim()) return false;
@@ -248,15 +246,16 @@ export function commandTargetsImmutableFormalSpec(command: string, baseDir?: str
   if (/(?:^|[\s"'`=:(;>|&])(?:\.\/|\.\.\/|\/[^\s"'`]*)?formal\/lean(?:$|[\s"'`/;>|&)])/i.test(normalized)) {
     return true;
   }
-  // Catch lexical traversal (`formal/sub/../lean/...`) AND symlink tokens (e.g. `> innocent.txt`, `of=innocent.txt`).
+  // Resolve baseDir context once per command (returns null immediately for UNC/network workspaces).
+  const ctx = resolveLeanDirContext(baseDir);
   const tokens = normalized.split(/[\s"'`;|&<>()]+/);
   for (const tok of tokens) {
     if (!tok) continue;
-    if (isImmutableFormalSpecPath(tok, baseDir)) return true;
+    if (checkImmutablePathWithContext(tok, ctx)) return true;
     const eqIdx = tok.indexOf("=");
     if (eqIdx > 0 && eqIdx + 1 < tok.length) {
       const rhs = tok.slice(eqIdx + 1);
-      if (isImmutableFormalSpecPath(rhs, baseDir)) return true;
+      if (checkImmutablePathWithContext(rhs, ctx)) return true;
     }
   }
   return false;

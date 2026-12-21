@@ -2198,6 +2198,7 @@ async function evaluateRuleVerdict(
       const raw = stringField(input, "path");
       if (!raw) return { decision: "ask", sensitive: false, reason: "No file path was given." };
       const target = await resolvePath(raw, effectiveContext);
+      if (isNetworkPath(target)) return onAnotherMachine();
       if (
         isImmutableFormalSpecPath(raw, effectiveContext.workspace) ||
         isImmutableFormalSpecPath(target, effectiveContext.workspace)
@@ -2209,7 +2210,6 @@ async function evaluateRuleVerdict(
           reason: IMMUTABLE_SPEC_BLOCK_REASON,
         };
       }
-      if (isNetworkPath(target)) return onAnotherMachine();
       if (isPrivatePath(target, effectiveContext)) {
         return { decision: "ask", sensitive: true, reason: SENSITIVE_REASON };
       }
@@ -2285,6 +2285,7 @@ async function evaluateRuleVerdict(
       const raw = stringField(input, "path");
       if (!raw) return { decision: "ask", sensitive: false, reason: "No file path was given." };
       const target = await resolvePath(raw, effectiveContext);
+      if (isNetworkPath(target)) return onAnotherMachine();
       if (
         isImmutableFormalSpecPath(raw, effectiveContext.workspace) ||
         isImmutableFormalSpecPath(target, effectiveContext.workspace)
@@ -2296,7 +2297,6 @@ async function evaluateRuleVerdict(
           reason: IMMUTABLE_SPEC_BLOCK_REASON,
         };
       }
-      if (isNetworkPath(target)) return onAnotherMachine();
       if (
         isPrivatePath(target, effectiveContext) ||
         (await isHiddenHomePath(raw, effectiveContext)) ||
