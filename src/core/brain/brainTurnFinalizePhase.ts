@@ -786,6 +786,54 @@ export async function recordTurnTelemetryAndCarryOnPhase(
   }
 
   const withheldFromJob = brain.turnReadUnsaved || readFromOutside(brain.taintSnapshot());
+
+  // Roadmap v9 Phase v9.1 Track 2: Observe live executed tool calls into CausalComposeGraph &
+  // record local-only cognitive-offloading Agency telemetry (0 outbound bytes, skipped on dry-run/event).
+  const activeCausalGround =
+    typeof deps.causalGround === "function" ? deps.causalGround() : (deps.causalGround ?? null);
+  if (activeCausalGround && !turnDryRun && !message.event && !signal.aborted) {
+    const turnEventId = `turn-${traceBegan}`;
+    for (const call of brain.tracedCalls) {
+      if (call.outcome !== "done" && call.outcome !== "failed") continue;
+      let targetPaths: string[] = [];
+      let command: string | undefined;
+      try {
+        const parsed = JSON.parse(call.input) as Record<string, unknown>;
+        const pathCandidate =
+          typeof parsed["path"] === "string"
+            ? parsed["path"]
+            : typeof parsed["file"] === "string"
+              ? parsed["file"]
+              : typeof parsed["targetPath"] === "string"
+                ? parsed["targetPath"]
+                : null;
+        if (pathCandidate) targetPaths = [pathCandidate];
+        if (typeof parsed["command"] === "string") command = parsed["command"];
+      } catch {
+        // non-JSON tool input
+      }
+      activeCausalGround.causalGraph.observeToolExecution({
+        toolName: call.tool,
+        targetPaths,
+        ...(command ? { command } : {}),
+        succeeded: call.outcome === "done",
+        latencyMs: call.ms,
+        outputExcerpt: withheldFromJob ? "" : call.result.slice(0, 240),
+        provenance: "tool_execution",
+        sourceEventId: turnEventId,
+      });
+    }
+    if (brain.tracedCalls.length > 0) {
+      void activeCausalGround
+        .recordAgencyOutcome({
+          mode: deps.config.value.companion?.agencyMode ?? "copilot",
+          delegated: true,
+          unaidedAttempt: false,
+        })
+        .catch(() => undefined);
+    }
+  }
+
   brain.turnAsk?.done.push(
     ...callsInOrder(brain.tracedCalls, brain.untracedRuns)
       .filter((call) => call.outcome === "done" || call.outcome === "failed")

@@ -62,6 +62,11 @@ export function showCharacterAndVision(view: SettingsView): void {
   const bio = element<HTMLTextAreaElement>("char-bio");
   if (document.activeElement !== bio) bio.value = char.bio;
 
+  const agencyModeEl = element<HTMLSelectElement>("companion-agencyMode");
+  if (document.activeElement !== agencyModeEl) {
+    agencyModeEl.value = view.companion?.agencyMode ?? "copilot";
+  }
+
   // A SOUL.md persona held from an import: shown as plain text, never put into the fields.
   const held = char.importedPersona;
   element("char-imported").hidden = held === null;
@@ -168,6 +173,14 @@ export function wireCharacterAndVision(
   element<HTMLTextAreaElement>("char-bio").addEventListener("change", (event) => {
     const input = event.target as HTMLTextAreaElement;
     saveCharacterField({ bio: input.value.trim() });
+  });
+  element<HTMLSelectElement>("companion-agencyMode").addEventListener("change", (event) => {
+    const select = event.target as HTMLSelectElement;
+    const mode = select.value;
+    if (mode === "delegate" || mode === "copilot" || mode === "socratic_mentor") {
+      charStatus.textContent = "";
+      void save({ companion: { agencyMode: mode } });
+    }
   });
 
   const importBtn = element<HTMLButtonElement>("char-import-card");

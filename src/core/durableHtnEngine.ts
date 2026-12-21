@@ -21,6 +21,8 @@ import {
   verifySurfaceActionClaimsSync,
 } from "./unifiedActionVerification.ts";
 import type { TapProofTicketGate } from "./vharnessKernel.ts";
+import type { CausalComposeGraph } from "./causalComposeGraph.ts";
+import type { SharedGroundLedger } from "./sharedGroundLedger.ts";
 import {
   ALL_LEAF_WORKER_CAPABILITIES,
   assertPathWithinMissionEnvelope,
@@ -196,6 +198,8 @@ export interface DurableHtnEngineOptions {
   readonly isGameModeOrThermalActive?: () => boolean;
   /** Optional Roadmap v9 Verus-verified vHarness TAP proof ticket gate for irreversible HTN steps. */
   readonly tapProofGate?: TapProofTicketGate | (() => TapProofTicketGate | null);
+  /** Optional Phase v9.1 Track 2 CausalCompose & Shared-Ground ledger wired into mission planning & step observations. */
+  readonly causalGround?: SharedGroundLedger | (() => SharedGroundLedger | null);
 }
 
 function sha256Hex(text: string): string {
@@ -207,6 +211,7 @@ export function decomposeGoalToHtnDag(input: {
   readonly goal: string;
   readonly workspaceRoots?: readonly string[];
   readonly includeIrreversibleSubmitGate?: boolean;
+  readonly causalGraph?: CausalComposeGraph | null;
 }): HtnLeafNodeSpec[] {
   return decomposeNaturalLanguageGoal(input).nodes;
 }
@@ -337,6 +342,7 @@ export class DurableHtnEngine {
   private readonly now: () => number;
   private readonly isGameModeOrThermalActive: () => boolean;
   private tapProofGate: TapProofTicketGate | (() => TapProofTicketGate | null) | null;
+  private causalGround: SharedGroundLedger | (() => SharedGroundLedger | null) | null;
   private db: DatabaseSync | null = null;
   private loaded = false;
   private persistQueue: Promise<void> = Promise.resolve();
@@ -347,6 +353,15 @@ export class DurableHtnEngine {
     this.now = options.now ?? Date.now;
     this.isGameModeOrThermalActive = options.isGameModeOrThermalActive ?? (() => false);
     this.tapProofGate = options.tapProofGate ?? null;
+    this.causalGround = options.causalGround ?? null;
+  }
+
+  setCausalGround(ledger: SharedGroundLedger | (() => SharedGroundLedger | null) | null): void {
+    this.causalGround = ledger;
+  }
+
+  private resolveCausalGround(): SharedGroundLedger | null {
+    return typeof this.causalGround === "function" ? this.causalGround() : this.causalGround;
   }
 
   setTapProofGate(gate: TapProofTicketGate | (() => TapProofTicketGate | null) | null): void {
@@ -494,12 +509,17 @@ export class DurableHtnEngine {
       this.mapEnvelopeError(err);
     }
 
+    const activeCg = this.resolveCausalGround();
+    if (activeCg) {
+      await activeCg.hydrateIfPersisted().catch(() => undefined);
+    }
     const dagNodes = options.nodes && options.nodes.length > 0
       ? options.nodes
       : decomposeGoalToHtnDag({
           goal: options.goal,
           workspaceRoots: options.allowedWriteRoots,
           includeIrreversibleSubmitGate: options.includeIrreversibleSubmitGate,
+          causalGraph: activeCg?.causalGraph ?? null,
         });
 
     for (const node of dagNodes) {
@@ -857,6 +877,29 @@ export class DurableHtnEngine {
       const nextState: DurableMissionState = allDone ? "COMPLETED" : "READY";
       db.prepare("UPDATE missions SET state = ?, updated_at_ms = ? WHERE mission_id = ?").run(nextState, doneAt, missionId);
       await this.persist();
+      const cgDone = this.resolveCausalGround();
+      if (cgDone) {
+        await cgDone.hydrateIfPersisted().catch(() => undefined);
+        const parsedScoped = JSON.parse(nextNode.scoped_inputs_json) as Record<string, unknown>;
+        const targetPaths = [
+          ...(outcome.writtenPaths ?? []),
+          ...(typeof parsedScoped["artifactPath"] === "string" ? [parsedScoped["artifactPath"]] : []),
+        ];
+        cgDone.causalGraph.observeToolExecution({
+          toolName: `durable_htn:${nextNode.capability}`,
+          targetPaths,
+          ...(typeof parsedScoped["command"] === "string"
+            ? { command: parsedScoped["command"] }
+            : {}),
+          succeeded: true,
+          exitCode: 0,
+          latencyMs: deltaVirtualMs,
+          outputExcerpt: outcome.summary.slice(0, 240),
+          provenance: "htn_mission",
+          sourceEventId: `${missionId}:${nextNode.node_id}`,
+          observedAtMs: doneAt,
+        });
+      }
       return {
         missionId,
         state: nextState,

@@ -363,6 +363,9 @@ export function buildSettingsViewSnapshot(
           }
         : null,
     },
+    companion: {
+      agencyMode: config.value.companion.agencyMode,
+    },
     vision: (() => {
       const st = deps.visionSidecar?.()?.status();
       const ready = Boolean(st?.modelReady && st?.mmprojReady);

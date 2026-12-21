@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
+import { CausalMemoryInterventionGate } from "./causalMemoryIntervention.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
 import type { EpisodeRecord } from "./episodic.ts";
 import type { BiTemporalEdge, Memory, ProvenanceClass } from "./memory.ts";
@@ -120,6 +121,8 @@ export interface HippoRagPprOptions {
   extraSeedEntities?: readonly string[];
   /** Optional precomputed dense synonymy edges (`cos >= 0.84`) materialized in SQLite (`v7.1`). */
   synonymyEdges?: readonly SynonymyEdge[];
+  /** Optional Phase v9.1 Selective CMI causal memory gate applied to PPR passage hits. */
+  cmiGate?: CausalMemoryInterventionGate | null;
 }
 
 export function normalizeHippoEntity(raw: string): string {
@@ -592,7 +595,7 @@ export function runHippoRagPpr(
 
   rawHits.sort((a, b) => b.score - a.score);
 
-  const hits: HippoRagPassageHit[] = rawHits.slice(0, limit).map((item) => ({
+  let hits: HippoRagPassageHit[] = rawHits.slice(0, limit).map((item) => ({
     sourceType: item.node.sourceType,
     sourceId: item.node.sourceId,
     pprScore: Number(item.score.toFixed(6)),
@@ -603,6 +606,48 @@ export function runHippoRagPpr(
     provenanceClass: item.node.provenanceClass,
     hops: item.hops,
   }));
+
+  if (options.cmiGate && hits.length > 0) {
+    const memoryById = new Map<string, Memory>();
+    for (const m of memories) memoryById.set(m.id, m);
+    const episodeById = new Map<string, EpisodeRecord>();
+    for (const ep of episodes) episodeById.set(String(ep.id), ep);
+
+    const trustedAnchors = memories.map((m) =>
+      CausalMemoryInterventionGate.memoryToCmiCandidate(m),
+    );
+    const gated = options.cmiGate.filterCandidates(
+      hits,
+      (h) => {
+        if (h.sourceType === "memory") {
+          const backing = memoryById.get(h.sourceId);
+          if (backing) {
+            return CausalMemoryInterventionGate.memoryToCmiCandidate(backing, h.pprScore);
+          }
+        } else {
+          const ep = episodeById.get(h.sourceId);
+          if (ep) {
+            return {
+              id: h.sourceId,
+              text: h.verbatimPassage,
+              provenanceClass: ep.provenanceClass ?? h.provenanceClass,
+              updatedAt: ep.at,
+              tainted: ep.tainted,
+              retrievalScore: h.pprScore,
+            };
+          }
+        }
+        return {
+          id: h.sourceId,
+          text: h.verbatimPassage,
+          provenanceClass: h.provenanceClass,
+          retrievalScore: h.pprScore,
+        };
+      },
+      { query, trustedAnchors },
+    );
+    hits = [...gated.accepted];
+  }
 
   const topScore = hits[0]?.pprScore ?? 0;
   const verified = hits.length > 0 && topScore >= verifiedFloor;

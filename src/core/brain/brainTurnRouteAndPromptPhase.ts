@@ -94,9 +94,24 @@ export async function authorizeRouteAndOpenSessionPhase(
   // Her instructions only describe the abilities, character & locality that are active.
   // When one changes mid-conversation they are written afresh; local memory stays excluded off-machine.
   const characterOverride = characterOverrideFromConfig(deps.config.value.character);
+  const activeCausalGround =
+    typeof deps.causalGround === "function" ? deps.causalGround() : (deps.causalGround ?? null);
+  if (activeCausalGround) {
+    await activeCausalGround.hydrateIfPersisted().catch(() => undefined);
+  }
+  const agencyModeNow = deps.config.value.companion?.agencyMode ?? "copilot";
+  const scaffoldingLevelNow = activeCausalGround
+    ? activeCausalGround.getAgencyTelemetrySync(agencyModeNow).scaffoldingLevel
+    : agencyModeNow === "delegate"
+      ? "autonomous_delegate"
+      : agencyModeNow === "socratic_mentor"
+        ? "high_guidance"
+        : "balanced_copilot";
   const abilities = JSON.stringify({
     abilities: brain.abilities(),
     character: characterOverride ?? null,
+    agencyMode: agencyModeNow,
+    scaffoldingLevel: scaffoldingLevelNow,
     locality: activeLocality
       ? {
           leavesMachine: activeLocality.leavesMachine,
@@ -600,6 +615,21 @@ export async function assembleToolsAndPromptPhase(
       ? brain.takeRepairAside()
       : null;
   brain.repairAsideTaken = repairAside;
+  const activeCausalGroundForAside =
+    typeof deps.causalGround === "function" ? deps.causalGround() : (deps.causalGround ?? null);
+  const sharedGroundAside =
+    !message.event &&
+    !isQueuedBackgroundTask &&
+    !activeLocality?.leavesMachine &&
+    activeCausalGroundForAside
+      ? activeCausalGroundForAside.formatSharedGroundDeltaForTurn()
+      : null;
+  if (sharedGroundAside) {
+    ctx.turnDataKinds.add("local-only");
+    brain.sessionReadLocalOnly = true;
+    brain.sessionLocalOnlySources.add("shared-ground");
+    deps.engine.markSessionLocalOnly?.({ cloudOnly: true });
+  }
   const aside = [
     brain.clock.next(deps.lab?.now?.()),
     ctx.onScreen,
@@ -610,6 +640,7 @@ export async function assembleToolsAndPromptPhase(
       : null,
     rapportAside,
     toneAside,
+    sharedGroundAside,
     contextPulseAside?.text ?? null,
   ]
     .filter(Boolean)

@@ -287,6 +287,7 @@ import type { HomeClusterController } from "./handlers/homeClusterHandlers.ts";
 import type { DurableHtnController } from "./handlers/durableHtnHandlers.ts";
 import type { VHarnessController } from "./handlers/vharnessHandlers.ts";
 import type { ProjectLoraDgmController } from "./handlers/projectLoraDgmHandlers.ts";
+import type { CausalGroundController } from "./handlers/causalGroundHandlers.ts";
 import type { VisionVpiController } from "./handlers/visionVpiHandlers.ts";
 import type { WhiteBoxProbeController } from "./handlers/whiteBoxProbeHandlers.ts";
 import type { V5RuntimeHandlers } from "./handlers/v5RuntimeWiring.ts";
@@ -828,13 +829,19 @@ export class AstraDaemon {
       this.v5Handlers.whiteBoxProbes.releaseLockedCaches();
       this.v5Handlers.vharness.releaseLockedCaches();
       this.v5Handlers.projectLoraDgm.releaseLockedCaches();
+      this.v5Handlers.causalGround.releaseLockedCaches();
       this.emitClearedGaze(false, true);
       this.missions?.handleVaultLock();
       void killActiveWorkflows("screen-lock").catch(() => undefined);
       this.vaultRagIndex = null;
       this.vaultRagRootsKey = "";
-    } else if (readPersistedPrivacyChoices(this.config).sessionLocalOnlyLocked) {
-      this.engine?.markSessionLocalOnly({ cloudOnly: false });
+    } else {
+      if (readPersistedPrivacyChoices(this.config).sessionLocalOnlyLocked) {
+        this.engine?.markSessionLocalOnly({ cloudOnly: false });
+      }
+      if (!this.isLocked()) {
+        void this.v5Handlers.causalGround.getLedger().hydrateIfPersisted().catch(() => undefined);
+      }
     }
   }
   killSyncHandsOff(off: boolean): void {
@@ -1341,6 +1348,9 @@ export class AstraDaemon {
   }
   getProjectLoraDgm(): ProjectLoraDgmController {
     return this.v5Handlers.projectLoraDgm;
+  }
+  getCausalGround(): CausalGroundController {
+    return this.v5Handlers.causalGround;
   }
 
   /** Waits up to `timeoutMs` for the background boot hardware probe (if active) so VRAM cards hydrate cleanly. */
@@ -2523,6 +2533,8 @@ export class AstraDaemon {
     this.stories = memBoot.stories;
     this.embedder = memBoot.embedder;
     this.recall = memBoot.recall;
+    this.recall.setCmiGate(this.v5Handlers.causalGround.getLedger().cmiGate);
+    await this.v5Handlers.causalGround.getLedger().hydrateIfPersisted().catch(() => undefined);
     this.learner = memBoot.learner;
     this.archive = memBoot.archive;
     this.memoryDreamer = memBoot.memoryDreamer;
@@ -3437,6 +3449,7 @@ export class AstraDaemon {
       this.v5Handlers.whiteBoxProbes.releaseLockedCaches();
       this.v5Handlers.vharness.releaseLockedCaches();
       this.v5Handlers.projectLoraDgm.releaseLockedCaches();
+      this.v5Handlers.causalGround.releaseLockedCaches();
       await this.v5Handlers.homeCluster.dispose().catch(() => undefined);
       await this.v5Handlers.realtimeReflex.dispose().catch(() => undefined);
       await this.v5Handlers.vharness.dispose().catch(() => undefined);

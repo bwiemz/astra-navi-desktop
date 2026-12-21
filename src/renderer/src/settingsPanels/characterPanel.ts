@@ -275,6 +275,69 @@ export const CHARACTER_TOP_NODES: readonly PanelNode[] = [
     ]
   ],
   [
+    "label",
+    {
+      "class": "row"
+    },
+    [
+      [
+        "span",
+        {
+          "class": "what"
+        },
+        [
+          "Agency & collaboration mode"
+        ]
+      ],
+      " ",
+      [
+        "select",
+        {
+          "id": "companion-agencyMode"
+        },
+        [
+          [
+            "option",
+            {
+              "value": "delegate"
+            },
+            [
+              "Delegate — execute multi-step work end-to-end"
+            ]
+          ],
+          [
+            "option",
+            {
+              "value": "copilot"
+            },
+            [
+              "Co-Pilot (default) — collaborate and keep you in the loop"
+            ]
+          ],
+          [
+            "option",
+            {
+              "value": "socratic_mentor"
+            },
+            [
+              "Socratic Mentor — guided hints with fading scaffolding"
+            ]
+          ]
+        ]
+      ],
+      " ",
+      [
+        "span",
+        {
+          "class": "why"
+        },
+        [
+          "Controls how much scaffolding Astra uses. Tracks cognitive-offloading vs. unaided accuracy locally only (0 outbound telemetry)."
+        ]
+      ]
+    ]
+  ],
+  [
     "div",
     {
       "class": "row"

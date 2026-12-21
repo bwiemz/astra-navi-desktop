@@ -21,6 +21,7 @@ import {
 } from "../../core/riskRules/actionPreview.ts";
 import type { WasiCodeActRunner } from "../../core/wasiCodeAct.ts";
 import type { TapProofTicketGate } from "../../core/vharnessKernel.ts";
+import type { SharedGroundLedger } from "../../core/sharedGroundLedger.ts";
 import { WebDreamerLookaheadEngine } from "../../core/webDreamerLookahead.ts";
 import type {
   DurableHtnActionResult,
@@ -54,6 +55,7 @@ export interface DurableHtnHandlerDeps {
   readonly getSubWorkerPool?: () => MissionSubWorkerPool | null;
   readonly getCodeActRunner?: () => WasiCodeActRunner | null;
   readonly getVHarnessTapGate?: () => TapProofTicketGate | null;
+  readonly getCausalGround?: () => SharedGroundLedger | null;
   readonly isLocked: () => boolean;
   readonly now?: () => number;
 }
@@ -98,6 +100,7 @@ export function createDurableHtnHandlers(deps: DurableHtnHandlerDeps): DurableHt
         now,
         isGameModeOrThermalActive: () => deps.getGameWatch?.()?.isGamingActive() === true,
         ...(deps.getVHarnessTapGate ? { tapProofGate: deps.getVHarnessTapGate } : {}),
+        ...(deps.getCausalGround ? { causalGround: deps.getCausalGround } : {}),
       });
     }
     engine.setEncryptedStore(deps.getEncryptedStore());

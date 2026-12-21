@@ -1,4 +1,8 @@
 import { createHash } from "node:crypto";
+import {
+  CausalMemoryInterventionGate,
+  type CmiCandidateInput,
+} from "./causalMemoryIntervention.ts";
 import { replaceInternalCaptain } from "./characterLayer.ts";
 import { deriveProvenanceEnvelope, provenanceMark } from "./memoryProvenance.ts";
 import type { Embedder } from "./embedder.ts";
@@ -110,6 +114,8 @@ export interface RecallOptions {
   connectorManager?: MemoryConnectorManager;
   /** Optional provider returning recent clean active episodes anchored into HippoRAG-2 Passage PPR. */
   episodeProvider?: () => readonly EpisodeRecord[];
+  /** Optional Phase v9.1 Selective CMI causal memory intervention gate. */
+  cmiGate?: CausalMemoryInterventionGate | null;
 }
 
 export { MEMORY_STATUS_NO_VERIFIED_RECORD };
@@ -130,6 +136,8 @@ export interface HybridRecallResult {
   memR3SecondaryHopUsed?: boolean;
   /** Phase v7.1 MemR3 bridge entities expanded during the bounded secondary hop. */
   memR3BridgeEntities?: readonly string[];
+  /** Phase v9.1 Selective CMI rejected low-provenance/poisoned/stale memory count. */
+  cmiFilteredOutCount?: number;
 }
 
 export interface AbstentionInput {
@@ -321,6 +329,7 @@ export class Recall {
   private vaultRag: VaultRagIndex | null;
   private connectorManager: MemoryConnectorManager | null;
   private episodeProvider: (() => readonly EpisodeRecord[]) | null;
+  private cmiGate: CausalMemoryInterventionGate | null;
   /** Each memory's whole text as something to be found. Kept until the text changes. */
   private readonly passages = new Map<string, Stored>();
   /** Each memory's first line as a statement, for telling whether two notes say the same thing. */
@@ -343,7 +352,16 @@ export class Recall {
     this.vaultRag = options.vaultRag ?? null;
     this.connectorManager = options.connectorManager ?? null;
     this.episodeProvider = options.episodeProvider ?? null;
+    this.cmiGate = options.cmiGate ?? null;
     this.sqliteAssociativeIndex = db ? new EncryptedHippoRagSqliteIndex(db, store.getEncryptedStore() ?? db.getEncryptedStore()) : null;
+  }
+
+  setCmiGate(gate: CausalMemoryInterventionGate | null): void {
+    this.cmiGate = gate;
+  }
+
+  getCmiGate(): CausalMemoryInterventionGate | null {
+    return this.cmiGate;
   }
 
   /** Exposes the encrypted SQLite HippoRAG-2 associative index (`entity_edges`, `synonymy_edges`) when DB-backed. */
@@ -1080,19 +1098,45 @@ export class Recall {
     });
     if (memR3.secondaryHopExecuted) channelsUsed.push("memr3_secondary_hop");
 
-    const results = memR3.hits;
+    let results = memR3.hits;
+    let cmiFilteredOutCount = 0;
+    if (this.cmiGate && !isAuditQuery && results.length > 0) {
+      const trustedAnchors: CmiCandidateInput[] = this.store
+        .all()
+        .filter((m) => isActiveMemory(m))
+        .map((m) => CausalMemoryInterventionGate.memoryToCmiCandidate(m));
+      const cmiRes = this.cmiGate.filterCandidates(
+        results,
+        (entry) => CausalMemoryInterventionGate.memoryToCmiCandidate(entry.memory, entry.score),
+        {
+          query,
+          trustedAnchors,
+          nowMs: refNowMs,
+        },
+      );
+      cmiFilteredOutCount = cmiRes.rejected.length;
+      if (cmiFilteredOutCount > 0) {
+        channelsUsed.push("selective_cmi_gate");
+      }
+      results = [...cmiRes.accepted];
+    }
     const abstained = results.length === 0;
     return {
       results,
       abstained,
-      abstentionReason: abstained ? "below_confidence_threshold" : null,
+      abstentionReason: abstained
+        ? cmiFilteredOutCount > 0
+          ? "cmi_rejected_all_candidates"
+          : "below_confidence_threshold"
+        : null,
       channelsUsed,
-      filteredOutCount,
-      verifiedRecordStatus: memR3.verifiedRecordStatus,
-      statusMarker: memR3.statusMarker,
+      filteredOutCount: filteredOutCount + cmiFilteredOutCount,
+      verifiedRecordStatus: abstained ? "NO_VERIFIED_RECORD" : memR3.verifiedRecordStatus,
+      statusMarker: abstained ? MEMORY_STATUS_NO_VERIFIED_RECORD : memR3.statusMarker,
       pprTopScore,
       memR3SecondaryHopUsed: memR3.secondaryHopExecuted,
       memR3BridgeEntities: memR3.bridgeEntitiesUsed,
+      ...(cmiFilteredOutCount > 0 ? { cmiFilteredOutCount } : {}),
     };
   }
 

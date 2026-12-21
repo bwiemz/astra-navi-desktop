@@ -140,6 +140,15 @@ import type {
   ProjectLoraRegisterParams,
   SkillDgmRatifyParams,
 } from "../shared/v91ProjectLoraDgmIpc.ts";
+import type {
+  AgencyMode,
+  AgencyOutcomeRecordRequest,
+  CausalGroundActionResult,
+  CausalGroundSnapshotView,
+  CausalGroundWorkbenchBridge,
+  SharedGroundEditRequest,
+  SharedGroundUpsertRequest,
+} from "../shared/v91CausalGroundIpc.ts";
 import { WORKBENCH_TABS, type WorkbenchBridge, type WorkbenchTab } from "../shared/workbench.ts";
 
 const VALID_TABS = new Set<string>(WORKBENCH_TABS.map((t) => t.id));
@@ -551,6 +560,28 @@ const projectLoraDgm: ProjectLoraDgmWorkbenchBridge = {
     ) as Promise<ProjectLoraDgmActionResult>,
 };
 
+const causalGround: CausalGroundWorkbenchBridge = {
+  getSnapshot: () =>
+    ipcRenderer.invoke("causal-ground:snapshot") as Promise<CausalGroundSnapshotView>,
+  upsertEntry: (request: SharedGroundUpsertRequest) =>
+    ipcRenderer.invoke("causal-ground:upsert-entry", request) as Promise<CausalGroundActionResult>,
+  editEntry: (request: SharedGroundEditRequest) =>
+    ipcRenderer.invoke("causal-ground:edit-entry", request) as Promise<CausalGroundActionResult>,
+  deleteEntry: (id: string) =>
+    ipcRenderer.invoke("causal-ground:delete-entry", id) as Promise<CausalGroundActionResult>,
+  markFindingsSeen: (ids: readonly string[]) =>
+    ipcRenderer.invoke("causal-ground:mark-seen", ids) as Promise<CausalGroundActionResult>,
+  setAgencyMode: (mode: AgencyMode) =>
+    ipcRenderer.invoke("causal-ground:set-agency-mode", mode) as Promise<CausalGroundActionResult>,
+  recordAgencyOutcome: (request: AgencyOutcomeRecordRequest) =>
+    ipcRenderer.invoke(
+      "causal-ground:record-agency-outcome",
+      request,
+    ) as Promise<CausalGroundActionResult>,
+  runSelfTest: () =>
+    ipcRenderer.invoke("causal-ground:run-self-test") as Promise<CausalGroundActionResult>,
+};
+
 const workbench: WorkbenchBridge = {
   missionControl,
   studioTools,
@@ -568,6 +599,7 @@ const workbench: WorkbenchBridge = {
   whiteBoxProbes,
   vharness,
   projectLoraDgm,
+  causalGround,
   onSelectTab: (cb: (tab: WorkbenchTab) => void) => {
     const listener = (_event: Electron.IpcRendererEvent, tab: string): void => {
       if (VALID_TABS.has(tab)) cb(tab as WorkbenchTab);
@@ -599,3 +631,4 @@ contextBridge.exposeInMainWorld("durableHtnControl", durableHtn);
 contextBridge.exposeInMainWorld("whiteBoxProbesControl", whiteBoxProbes);
 contextBridge.exposeInMainWorld("vharnessControl", vharness);
 contextBridge.exposeInMainWorld("projectLoraDgmControl", projectLoraDgm);
+contextBridge.exposeInMainWorld("causalGroundControl", causalGround);

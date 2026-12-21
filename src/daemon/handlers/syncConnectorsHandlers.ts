@@ -10,6 +10,7 @@ import type { EpisodicGraph } from "../../core/episodic.ts";
 import {
   ErasureReceiptStore,
   executeCryptographicErasure,
+  type CausalGroundErasureSurface,
   type ErasureCascadeExecutionResult,
   type ErasureCascadeReceipt,
   type SpatialObjectMemoryErasureSurface,
@@ -136,6 +137,7 @@ export interface SyncConnectorsHandlerDeps {
   getProjectKnowledgeGraph?: () => ProjectKnowledgeGraphStore | null;
   getProjectLoraAdapters?: () => ProjectLoraAdapterManager | null;
   getSpatialObjectMemory?: () => SpatialObjectMemoryErasureSurface | null;
+  getCausalGround?: () => CausalGroundErasureSurface | null;
   getLessons?: () => LessonsStore | null;
   getSkillLoader: () => SkillMdLoader | null;
   getImportedSkillRecord: () => ImportedSkillRecord | null;
@@ -930,6 +932,7 @@ export function createSyncConnectorsHandlers(
         lessonsStore: deps.getLessons?.() ?? null,
         visualEpisodic: deps.getScreenTimeline() ?? null,
         spatialObjectMemory: deps.getSpatialObjectMemory?.() ?? null,
+        causalGround: deps.getCausalGround?.() ?? null,
       },
     });
   }

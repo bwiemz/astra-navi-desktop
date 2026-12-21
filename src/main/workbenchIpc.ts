@@ -32,6 +32,7 @@ import type { HomeClusterController } from "../daemon/handlers/homeClusterHandle
 import type { DurableHtnController } from "../daemon/handlers/durableHtnHandlers.ts";
 import type { VHarnessController } from "../daemon/handlers/vharnessHandlers.ts";
 import type { ProjectLoraDgmController } from "../daemon/handlers/projectLoraDgmHandlers.ts";
+import type { CausalGroundController } from "../daemon/handlers/causalGroundHandlers.ts";
 import type { VisionVpiController } from "../daemon/handlers/visionVpiHandlers.ts";
 import type { WhiteBoxProbeController } from "../daemon/handlers/whiteBoxProbeHandlers.ts";
 import { WORKBENCH_TABS, type WorkbenchTab } from "../shared/workbench.ts";
@@ -47,6 +48,7 @@ import { createHomeClusterIpc } from "./homeClusterIpc.ts";
 import { createDurableHtnIpc } from "./durableHtnIpc.ts";
 import { createVHarnessIpc } from "./vharnessIpc.ts";
 import { createProjectLoraDgmIpc } from "./projectLoraDgmIpc.ts";
+import { createCausalGroundIpc } from "./causalGroundIpc.ts";
 import { createVisionVpiIpc } from "./visionVpiIpc.ts";
 import { createWhiteBoxProbeIpc } from "./whiteBoxProbeIpc.ts";
 import { createWave2Ipc } from "./wave2Ipc.ts";
@@ -98,6 +100,7 @@ export interface WorkbenchDeps {
   whiteBoxProbes?(): WhiteBoxProbeController | null;
   vharness?(): VHarnessController | null;
   projectLoraDgm?(): ProjectLoraDgmController | null;
+  causalGround?(): CausalGroundController | null;
   visualGrounder?(): HybridVisualGrounder | null;
   actionTransactionRunner?(): ActionTransactionRunner | null;
   reach?(): Reach | null;
@@ -285,6 +288,13 @@ export function createWorkbenchController(deps: WorkbenchDeps): WorkbenchControl
     assertDataUnlocked: deps.assertDataUnlocked,
     isAuthorizedSender: fromWorkbenchWindow,
   });
+  const causalGroundIpc = createCausalGroundIpc({
+    causalGround: deps.causalGround,
+    attachedClient: deps.attachedClient,
+    isLocked: deps.isLocked,
+    assertDataUnlocked: deps.assertDataUnlocked,
+    isAuthorizedSender: fromWorkbenchWindow,
+  });
 
   function sendTab(win: BrowserWindow, tab: WorkbenchTab): void {
     win.webContents.send("workbench:select-tab", tab);
@@ -350,6 +360,7 @@ export function createWorkbenchController(deps: WorkbenchDeps): WorkbenchControl
     whiteBoxProbeIpc.registerIpc();
     vharnessIpc.registerIpc();
     projectLoraDgmIpc.registerIpc();
+    causalGroundIpc.registerIpc();
   }
 
   return {

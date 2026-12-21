@@ -438,6 +438,10 @@ export const SettingsPatchSchema = z
         debounceMs: z.number().int().min(600_000).max(86_400_000).optional(),
         hysteresisMs: z.number().int().min(0).max(600_000).optional(),
       }),
+    companion: z
+      .strictObject({
+        agencyMode: z.enum(["delegate", "copilot", "socratic_mentor"]).optional(),
+      }),
   })
   .partial()
   .strict();
