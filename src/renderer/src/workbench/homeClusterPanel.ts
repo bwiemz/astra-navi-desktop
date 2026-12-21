@@ -128,6 +128,8 @@ export function renderWorkbenchHomeClusterPanel(
   const controls = el("div", "wb-actions");
   const gpuBtn = button("hc-probe-local-gpu-btn", "Refresh Local GPU Telemetry", "btn-primary");
   gpuBtn.addEventListener("click", act(() => deps.homeCluster.probeLocalGpu()));
+  const tb5Btn = button("hc-probe-tb5-btn", "Probe TB5 RDMA / JACCL Host");
+  tb5Btn.addEventListener("click", act(() => deps.homeCluster.probeTb5Host()));
   const selfBtn = button("hc-selftest-btn", "Verify Security Policy Guardrails");
   selfBtn.addEventListener(
     "click",
@@ -152,7 +154,7 @@ export function renderWorkbenchHomeClusterPanel(
       }),
     ),
   );
-  controls.append(gpuBtn, selfBtn, bundleBtn);
+  controls.append(gpuBtn, tb5Btn, selfBtn, bundleBtn);
   head.append(controls);
   if (uiState.lastSelfTestSummary) {
     const st = el("p", undefined, uiState.lastSelfTestSummary);
@@ -193,6 +195,47 @@ export function renderWorkbenchHomeClusterPanel(
     ),
   );
   root.append(localCard);
+
+  // ── 2b. Zero-Python mlx.distributed / JACCL TB5 RDMA Tensor-Parallel Bridge ──
+  const tb5Card = el("section", "wb-card");
+  tb5Card.id = "hc-tb5-rdma-card";
+  const tb5 = snapshot.tb5Rdma;
+  tb5Card.dataset["hostStatus"] = tb5.hostStatus;
+  tb5Card.dataset["topology"] = tb5.topology;
+  tb5Card.dataset["zeroPython"] = String(tb5.zeroPythonEnforced);
+  tb5Card.append(el("h3", undefined, "Zero-Python mlx.distributed / JACCL TB5 RDMA Tensor-Parallel Mesh"));
+  const tb5Badges = el("div", "wb-actions");
+  tb5Badges.append(
+    badge(
+      tb5.hostStatus === "rdma_active"
+        ? `Host TB5 RDMA active (${tb5.maxTheoreticalBandwidthGbps} Gbps)`
+        : `Host TB5 RDMA: ${tb5.hostStatus} (${tb5.platform}/${tb5.arch})`,
+      tb5.hostStatus === "rdma_active" ? true : null,
+      "hc-tb5-host-badge",
+    ),
+    badge(
+      tb5.zeroPythonEnforced ? "Zero-Python C++/JACCL enforced" : "Python unverified",
+      tb5.zeroPythonEnforced,
+      "hc-tb5-zero-python-badge",
+    ),
+    badge(
+      `Mesh: ${tb5.topology} (TP=${tb5.tensorParallelDegree}, ${tb5.healthyTb5Peers}/${tb5.configuredTb5Peers} healthy)`,
+      tb5.healthyTb5Peers > 0 ? true : null,
+      "hc-tb5-mesh-badge",
+    ),
+  );
+  const tb5Reason = el("p", "wb-muted", tb5.hostReason);
+  tb5Reason.id = "hc-tb5-host-reason";
+  const tb5Telemetry = el(
+    "p",
+    "wb-muted",
+    tb5.hasSamples
+      ? `Measured TB5/PQC-mTLS telemetry: last dispatch/all-reduce=${tb5.lastAllReduceLatencyMs ?? "n/a"} ms · connect=${tb5.lastConnectLatencyMs ?? "n/a"} ms · group=${tb5.lastNegotiatedGroup ?? "none"} · dispatches=${tb5.totalDispatches} · failovers=${tb5.totalFailovers} · pin refusals=${tb5.totalPinRefusals} · PQC downgrade refusals=${tb5.totalPqcDowngradeRefusals}`
+      : `Ring/all-reduce telemetry idle (no TB5 peer dispatches yet · protocol ${tb5.protocol} · collective ${tb5.collective} · pin refusals=${tb5.totalPinRefusals} · PQC downgrade refusals=${tb5.totalPqcDowngradeRefusals}).`,
+  );
+  tb5Telemetry.id = "hc-tb5-telemetry-line";
+  tb5Card.append(tb5Badges, tb5Reason, tb5Telemetry);
+  root.append(tb5Card);
 
   // ── 3. Configured Remote LAN Cluster Peers ──
   const topo = el("section", "wb-card");

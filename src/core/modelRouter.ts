@@ -103,6 +103,7 @@ import {
   type ProviderResponse,
 } from "./providers/types.ts";
 import type { ResourceGovernor } from "./resourceGovernor.ts";
+import { probeTb5RdmaHostCapability, type Tb5RdmaBridge, type Tb5RdmaHostProbe } from "./tb5RdmaBridge.ts";
 
 export {
   createPinnedLanFetch,
@@ -191,6 +192,8 @@ export interface ModelRouterOptions {
   homeClusterFabric?: HomeClusterFabricManager;
   /** Optional v8.2+ `ClusterFailoverController` for real pinned PQC-TLS cluster routing + local failover. */
   clusterFailoverController?: ClusterFailoverController;
+  /** Optional v9.2 zero-Python `mlx.distributed`/JACCL TB5 RDMA bridge wired alongside `prima.cpp`. */
+  tb5RdmaBridge?: Tb5RdmaBridge;
   /** Optional Phase v5.3 `LMCache`/DSA/PLE Host-RAM KV Tier Manager with compartment isolation. */
   hostRamKvTierManager?: HostRamKvTierManager;
   /** Optional Phase v5.3 Opt-In Apache-2.0 Block-Diffusion Sidecar (`enabled: false` by default). */
@@ -450,6 +453,7 @@ export class ModelRouter {
   private modelCallGate?: ModelCallGate;
   private homeClusterFabric: HomeClusterFabricManager | null = null;
   private clusterFailoverController: ClusterFailoverController | null = null;
+  private tb5RdmaBridge: Tb5RdmaBridge | null = null;
   private hostRamKvTierManager: HostRamKvTierManager | null = null;
   private blockDiffusionSidecar: BlockDiffusionSidecarController | null = null;
   private readonly bindingListeners = new Set<BindingsChangedListener>();
@@ -504,6 +508,9 @@ export class ModelRouter {
     }
     if (options.clusterFailoverController) {
       this.clusterFailoverController = options.clusterFailoverController;
+    }
+    if (options.tb5RdmaBridge) {
+      this.tb5RdmaBridge = options.tb5RdmaBridge;
     }
     if (options.hostRamKvTierManager) {
       this.hostRamKvTierManager = options.hostRamKvTierManager;
@@ -653,6 +660,20 @@ export class ModelRouter {
     return this.clusterFailoverController;
   }
 
+  /** Attaches or detaches the v9.2 zero-Python `mlx.distributed`/JACCL TB5 RDMA bridge. */
+  setTb5RdmaBridge(bridge: Tb5RdmaBridge | null): void {
+    this.tb5RdmaBridge = bridge;
+  }
+
+  getTb5RdmaBridge(): Tb5RdmaBridge | null {
+    return this.tb5RdmaBridge;
+  }
+
+  /** Honestly probes local hardware for zero-Python `mlx.distributed`/JACCL TB5 RDMA support. */
+  probeTb5RdmaHost(): Tb5RdmaHostProbe {
+    return this.tb5RdmaBridge ? this.tb5RdmaBridge.probeHost() : probeTb5RdmaHostCapability();
+  }
+
   /**
    * Streams a real chat/tool turn to a configured pinned-PQC-TLS LAN cluster peer via
    * `ClusterFailoverController`, failing over cleanly to Astra's registered real local
@@ -663,6 +684,7 @@ export class ModelRouter {
   ): Promise<ClusterRoutedTurnResult> {
     return runModelRouterClusterTurn({
       failoverController: this.clusterFailoverController,
+      tb5RdmaBridge: this.tb5RdmaBridge,
       pickLocalFallbackAdapter: () => this.pickLocalFallbackAdapter(),
       dataRoutingPolicy: this.dataRoutingPolicy,
       exclusionPolicy: this.exclusionPolicy,

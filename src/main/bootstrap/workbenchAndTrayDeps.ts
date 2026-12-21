@@ -93,6 +93,7 @@ export function buildWorkbenchControllerDeps(ctx: {
     vharness: () => ctx.getDaemon()?.getVHarness() ?? null,
     projectLoraDgm: () => ctx.getDaemon()?.getProjectLoraDgm() ?? null,
     causalGround: () => ctx.getDaemon()?.getCausalGround() ?? null,
+    sel4Edge: () => ctx.getDaemon()?.getSel4Edge() ?? null,
     visualGrounder: () => ctx.getDaemon()?.getVisualGrounder() ?? null,
     actionTransactionRunner: () => ctx.getDaemon()?.getActionTransactionRunner() ?? null,
     reach: () => ctx.getDaemon()?.getReach() ?? null,

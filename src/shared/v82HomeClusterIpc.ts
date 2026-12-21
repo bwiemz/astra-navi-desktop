@@ -21,6 +21,7 @@ export const HOME_CLUSTER_IPC_CHANNELS = {
   removePeer: "home-cluster:remove-peer",
   probePeer: "home-cluster:probe-peer",
   probeLocalGpu: "home-cluster:probe-local-gpu",
+  probeTb5Host: "home-cluster:probe-tb5-host",
   recordThermalEvent: "home-cluster:record-thermal-event",
   resetCircuit: "home-cluster:reset-circuit",
   registerByoEndpoint: "home-cluster:register-byo-endpoint",
@@ -89,6 +90,35 @@ export interface HomeClusterFailoverView {
   readonly circuitState: NodeCircuitState;
 }
 
+export interface HomeClusterTb5RdmaView {
+  readonly hostStatus: "rdma_active" | "unavailable_on_host";
+  readonly protocol: string;
+  readonly zeroPythonEnforced: boolean;
+  readonly platform: string;
+  readonly arch: string;
+  readonly hasAppleSilicon: boolean;
+  readonly hasThunderbolt5: boolean;
+  readonly hasRdmaVerbs: boolean;
+  readonly hasNativeMlxCpp: boolean;
+  readonly maxTheoreticalBandwidthGbps: number;
+  readonly hostReason: string;
+  readonly topology: "unconfigured" | "direct" | "ring";
+  readonly collective: "none" | "direct_pinned_pqc_mtls" | "jaccl_ring_all_reduce";
+  readonly worldSize: number;
+  readonly configuredTb5Peers: number;
+  readonly healthyTb5Peers: number;
+  readonly tensorParallelDegree: number;
+  readonly hasSamples: boolean;
+  readonly lastAllReduceLatencyMs: number | null;
+  readonly lastConnectLatencyMs: number | null;
+  readonly lastNegotiatedGroup: string | null;
+  readonly totalDispatches: number;
+  readonly totalFailovers: number;
+  readonly totalPinRefusals: number;
+  readonly totalPqcDowngradeRefusals: number;
+  readonly probedAtMs: number | null;
+}
+
 export interface HomeClusterSnapshotView {
   readonly vaultLocked: boolean;
   readonly handsOff: boolean;
@@ -97,6 +127,7 @@ export interface HomeClusterSnapshotView {
   readonly requiredGroup: "X25519MLKEM768";
   readonly runtimePqcSupported: boolean;
   readonly localGpu: HomeClusterLocalGpuView;
+  readonly tb5Rdma: HomeClusterTb5RdmaView;
   readonly nodes: readonly HomeClusterNodeView[];
   readonly checkpoint: HomeClusterCheckpointView;
   readonly lastFailover: HomeClusterFailoverView | null;
@@ -140,6 +171,7 @@ export interface HomeClusterWorkbenchBridge {
   removePeer(peerId: string): Promise<HomeClusterActionResult>;
   probePeer(peerId: string): Promise<HomeClusterActionResult>;
   probeLocalGpu(): Promise<HomeClusterActionResult>;
+  probeTb5Host(): Promise<HomeClusterActionResult>;
   recordThermalEvent(nodeId: string): Promise<HomeClusterActionResult>;
   resetCircuit(nodeId: string): Promise<HomeClusterActionResult>;
   registerByoEndpoint(request: HomeClusterByoEndpointRequest): Promise<HomeClusterActionResult>;
