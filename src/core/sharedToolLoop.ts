@@ -160,6 +160,12 @@ export interface SharedModelStepRequest {
   maxTokens?: number;
   /** True once at least one tool turn has completed in the current reply. */
   isPostToolStep: boolean;
+  /** True when any tool execution in the immediately preceding step errored, refused, or failed. */
+  lastToolStepHadError?: boolean;
+  /** Internal tool names executed in the immediately preceding step. */
+  lastToolNames?: readonly string[];
+  /** Bounded text outputs returned by tools in the immediately preceding step. */
+  lastToolResultTexts?: readonly string[];
 }
 
 export interface SharedModelStepResult {
@@ -414,6 +420,9 @@ export async function runSharedToolLoop(
   let paramGuardRecoveries = 0;
   let exhaustedToolSteps = false;
   let endedByBudget = false;
+  let lastToolStepHadError = false;
+  let lastToolNames: string[] = [];
+  let lastToolResultTexts: string[] = [];
   const maxParamGuardRecoveries =
     typeof options.maxParamGuardRecoveries === "number" &&
     Number.isFinite(options.maxParamGuardRecoveries) &&
@@ -557,6 +566,9 @@ export async function runSharedToolLoop(
         allowTools: hasFunctions,
         ...(options.maxTokens !== undefined ? { maxTokens: options.maxTokens } : {}),
         isPostToolStep: toolStepsExecuted > 0,
+        lastToolStepHadError,
+        lastToolNames,
+        lastToolResultTexts,
       });
     } catch (error) {
       if (
@@ -602,6 +614,9 @@ export async function runSharedToolLoop(
         } else {
           options.appendWrapUpPrompt(feedback);
         }
+        lastToolStepHadError = true;
+        lastToolNames = [realName];
+        lastToolResultTexts = [feedback.slice(0, 2048)];
         if (step === maxToolSteps - 1) {
           exhaustedToolSteps = true;
         }
@@ -698,6 +713,9 @@ export async function runSharedToolLoop(
     }
 
     options.appendToolTurn(stepResult, executions);
+    lastToolStepHadError = executions.some((e) => e.status !== "executed");
+    lastToolNames = executions.map((e) => e.realName);
+    lastToolResultTexts = executions.map((e) => e.resultText.slice(0, 4096));
 
     if (foldTracker && options.contextFolding) {
       for (const exec of executions) {
@@ -740,6 +758,9 @@ export async function runSharedToolLoop(
       allowTools: false,
       ...(options.maxTokens !== undefined ? { maxTokens: options.maxTokens } : {}),
       isPostToolStep: true,
+      lastToolStepHadError,
+      lastToolNames,
+      lastToolResultTexts,
     });
     recordStepText(wrapUpResult);
   }

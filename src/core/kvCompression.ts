@@ -170,8 +170,10 @@ export class SpeculativeAcceptanceTracker {
     windowSize?: number;
   } = {}) {
     this.specType = (options.specType ?? "none").trim() || "none";
+    // DFlash/DFlash2 parallel block drafters (n=15 on Muse-Glimmer) deliver 2.05x+ speedup even
+    // at 0.087-0.101 acceptance on long prose, so keep their break-even floor at 0.06.
     const defaultFloor = this.specType.includes("draft-dflash")
-      ? 0.1
+      ? 0.06
       : this.specType.includes("draft-mtp")
         ? 0.3
         : this.specType.includes("draft-simple") || this.specType === "external_draft"

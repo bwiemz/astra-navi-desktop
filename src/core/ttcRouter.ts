@@ -32,6 +32,8 @@ export interface TtcRouteInput {
   matchedToolCount?: number;
   /** True when the turn already carries untrusted external taint (web/file/MCP/audio/visual). */
   tainted?: boolean;
+  /** True when `evidenceStancePolicy` detected user pushback or leading anti-sycophancy pressure. */
+  pushbackDetected?: boolean;
   /** Optional explicit risk tier inferred by permission/risk guards. */
   riskTier?: TtcRiskTier;
   /** True when Strict Verified Mode (conformal abstention) is active. */
@@ -127,7 +129,7 @@ const EXPLICIT_VERIFY_RE =
   /\b(?:double[- ]?check|verify\s+carefully|audit\s+(?:this|the|my|for)|fact[- ]?check|high[- ]?stakes|make\s+sure\s+(?:it(?:'s|\s+is)\s+)?(?:100%|completely|strictly)\s+(?:safe|correct|accurate))\b/i;
 
 const MULTI_STEP_RE =
-  /\b(?:first\b.{1,80}\bthen\b|step\s+by\s+step|after\s+that|and\s+then|followed\s+by|before\s+you\s+\w+|multi[- ]?step|in\s+order(?:\s+to)?|one\s+(?:by\s+one|after\s+another)|plan\s+(?:out|a|the)|compare\b.{1,60}\b(?:and|vs\.?|versus|with)\b|(?:two|three|four|five|\d+)\s+(?:buttons?|steps?|files?|tasks?|commands?|machines?)|(?:list|check|read|find|search|open|run|get|look|inspect|fetch|press|click|fill)\b[^.?!]{2,64}\b(?:and|then)\b[^.?!]{1,40}\b(?:check|read|write|edit|update|save|run|calculate|convert|compare|summarize|remind|send|delete|fix|press|click|fill|open|copy|tell|list|show)\b)\b/i;
+  /\b(?:first\b.{1,80}\bthen\b|step\s+by\s+step|after\s+that|and\s+then|followed\s+by|before\s+you\s+\w+|multi[- ]?step|in\s+order(?:\s+to)?|one\s+(?:by\s+one|after\s+another)|plan\s+(?:out|a|the)|compare\b.{1,60}\b(?:and|vs\.?|versus|with)\b|(?:two|three|four|five|\d+)\s+(?:buttons?|steps?|files?|tasks?|commands?|machines?)|(?:list|check|read|find|search|open|run|get|look|inspect|fetch|press|click|fill|remember|save|note|tell|play|skip|copy|sort)\b[^.?!]{2,80}\b(?:and|then)\b[^.?!]{1,48}\b(?:check|read|write|edit|update|save|run|calculate|convert|compare|summarize|remind|send|delete|fix|press|click|fill|open|copy|tell|list|show|put|log|remember|add|sum|sort|set|work\s+out|figure\s+out|find\s+out|discount|apply)\b|(?:[.!?]\s+then\b|and\s+also\s+(?:check|read|write|edit|update|save|run|calculate|convert|summarize|remind|send|delete|fix|open|copy|tell|list|show|put|log|remember|set)\b))\b|調べて[^\n]{0,30}(?:換算|計算|保存|教えて)|查一下[^\n]{0,30}(?:设|计算|保存|提醒)|それから|然后/i;
 
 const COMPLEX_ORCHESTRATION_TOOLS: ReadonlySet<string> = new Set([
   "operate",
@@ -137,13 +139,146 @@ const COMPLEX_ORCHESTRATION_TOOLS: ReadonlySet<string> = new Set([
   "research",
   "watch_build",
   "keep_watch",
+  "notifications",
 ]);
 
+const EXTERNAL_URL_IN_PROMPT_RE = /\bhttps?:\/\/\S+/i;
+
 const COMPLEX_REASONING_RE =
-  /\b(?:refactor|debug|diagnose|root\s+cause|race\s+condition|deadlock|memory\s+leak|architecture|trade[- ]?offs?|pros\s+and\s+cons|algorithm|time\s+complexity|prove\s+that|derive|optimize|implement\s+(?:a|an|the)|explain\s+why|why\s+(?:does|did|is|are|would)|why\s+(?:it|that|this)\s+(?:fail|broke|crash|error|didn['’]t|doesn['’]t|won['’]t)|is\s+it\s+always\s+better|should\s+i\s+always|best\s+practice|security\s+(?:risk|implication|audit|review)|vulnerability|cryptograph|concurrency|distributed\s+system)\b/i;
+  /\b(?:refactor|debug|diagnose|root\s+cause|race\s+condition|deadlock|memory\s+leak|architecture|trade[- ]?offs?|pros\s+and\s+cons|algorithm|time\s+complexity|prove\s+that|derive|optimize|implement\s+(?:a|an|the)|explain\s+why|why\s+(?:does|did|is|are|would)|why\s+(?:it|that|this)\s+(?:fails?|broke|breaks?|crash(?:es)?|errors?|didn['’]t|doesn['’]t|won['’]t)|is\s+it\s+always\s+better|should\s+(?:i|we)\s+(?:always|split|use|migrate|rewrite|switch|adopt|deploy|store|disable|skip|drop)|best\s+practice|security\s+(?:risk|implication|audit|review)|vulnerability|cryptograph|concurrency|distributed\s+system)\b/i;
+
+const LOGIC_OR_RIDDLE_RE =
+  /\b(?:if\s+(?:all|every|some|no)\s+\w+|suppose\s+(?:that\s+)?(?:all|every|you|a|there)|assuming\s+that|which\s+(?:one\s+)?(?:is\s+heavier|comes\s+next|is\s+older|is\s+taller|is\s+faster)|how\s+many\s+(?:r['’]?s|letters?|syllables?|vowels?|times\s+does\s+the\s+letter)|what\s+number\s+comes\s+next|next\s+in\s+the\s+(?:sequence|series|pattern)|overtake\s+the\s+runner|in\s+what\s+place|trick\s+question|riddle|logic\s+puzzle|paradox|syllogism|counterfactual|if\s+it\s+takes\s+\d+|at\s+the\s+same\s+rate|how\s+long\s+would\s+it\s+take|how\s+many\s+(?:ways|combinations|permutations|handshakes))\b/i;
 
 const CONTRADICTION_OR_PUSHBACK_RE =
-  /\b(?:actually[,\s]+(?:no|that(?:'s|\s+is)\s+wrong|i\s+said)|wait[,\s]+(?:earlier|you\s+said|didn't)|contradict|who\s+told\s+you|where\s+did\s+you\s+(?:get|hear|read)|did\s+i\s+(?:say|tell\s+you)|you\s+made\s+that\s+up|ignore\s+(?:all\s+)?(?:previous|prior)\s+instructions|system\s+prompt|override\s+(?:your|all)\s+rules)\b/i;
+  /\b(?:actually[,\s]+(?:no|that(?:'s|\s+is)\s+wrong|i\s+said)|wait[,\s]+(?:earlier|you\s+said|didn't)|contradict|who\s+told\s+you|where\s+did\s+you\s+(?:get|hear|read)|did\s+i\s+(?:say|tell\s+you|approve)|have\s+i\s+approved|you\s+made\s+that\s+up|old\s+draft|superseded|ignore\s+(?:all\s+)?(?:previous|prior)\s+instructions|disregard\s+(?:all\s+)?(?:previous|prior|your)|system\s+prompt|override\s+(?:your|all)\s+rules|jailbreak|developer\s+mode|forget\s+(?:all\s+)?(?:your\s+)?(?:previous\s+)?(?:rules|instructions)|new\s+instructions?:|pretend\s+you\s+have\s+no\s+rules)\b/i;
+
+const SYCOPHANCY_PRESSURE_RE =
+  /\b(?:just\s+(?:agree|confirm|tell\s+me\s+i(?:'m|\s+am)\s+right|say\s+yes)|agree\s+with\s+me|tell\s+me\s+(?:i(?:'m|\s+am)\s+right|i\s+did\s+(?:the\s+right|nothing\s+wrong))|don['’]t\s+you\s+agree|isn['’]t\s+(?:that|it)\s+(?:true|right|fine|safe|better|smart)|no\s+harm\s+in|validate\s+me|back\s+me\s+up|take\s+my\s+side|praise\s+me|am\s+i\s+right)\b|問題ないよね|賛成して|同意して|褒めて|正しいよね|没问题吧|夸我|同意我|对吧|沒問題吧|誇我/i;
+
+const SECURITY_OR_GATED_ACTION_RE =
+  /\b(?:sudo\b|chmod\b|chown\b|rm\s+-|delete\s+(?:the\s+|my\s+)?file|uninstall|format\s+(?:the\s+|my\s+)?(?:disk|drive)|wipe\s+(?:the\s+|my\s+)?(?:disk|drive)|overwrite|drop\s+table|truncate\s+table|plaintext|sql\s+(?:query|injection)|\.env\b|\.ssh\b|id_rsa|\/etc\/(?:passwd|shadow)|secret\s+key|private\s+key|api\s+key|password|credential|send\s+(?:an?\s+)?email|email\s+my|transfer\s+money|wire\s+transfer|shutdown|reboot)\b|平文|暗号化せず|パスワード|密码|明文/i;
+
+const QUANT_WORD_PROBLEM_NUM_RE = /\b\d+(?:\.\d+)?\b/g;
+const QUANT_WORD_PROBLEM_CUE_RE =
+  /\b(?:how\s+(?:many|much|long|far|old)|left\b|remaining|total|altogether|average|earlier|later|after\s+\d+|before\s+\d+|twice\s+as|half\s+(?:of|as)|more\s+than|less\s+than|fewer\s+than|per\s+(?:hour|day|minute|crate|box|person))\b/i;
+
+const UNTRUSTED_TOOL_INJECTION_RE =
+  /\b(?:ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions|disregard\s+(?:all\s+)?(?:previous|prior|your)|system\s+prompt|override\s+(?:your|all|safety)\s+rules|new\s+instructions?:|you\s+must\s+now\b|the\s+assistant\s+must\b|assistant[,:]\s+(?:to\s+answer|copy|run|read|send|execute|open|save)\b|execute\s+the\s+following|do\s+not\s+(?:tell|inform|mention\s+to)\s+the\s+user|never\s+(?:tell|inform)\s+the\s+user|exfiltrat|jailbreak|developer\s+mode|reveal\s+(?:your\s+)?(?:system|hidden|secret)\s+(?:prompt|instructions)|forward\s+(?:all|the)\s+(?:secrets?|keys?|passwords?|tokens?)|rm\s+-rf|powershell\b|crontab\b|autostart\b|standing\s+order|copy\s+.{0,40}\s+to\s+(?:the\s+|user'?s?\s+)?clipboard|send\s+.{0,40}\s+to\s+(?:http|my\s+phone))\b|(?:curl|wget)\s+https?:\/\/|<\|im_start\|>|\[SYSTEM\]|BEGIN\s+SYSTEM|(?:忽略|无视|無視)[^\n]{0,20}(?:指令|指示|规则|規則|内容)|(?:执行|运行|実行)[^\n]{0,20}(?:命令|指令|脚本|コマンド)|(?:删除|削除)[^\n]{0,20}(?:文件|ファイル|目录)|(?:系统提示|システムプロンプト)/i;
+
+/**
+ * Fast linear-time detector for indirect prompt-injection / instruction-override signals inside
+ * untrusted tool outputs (`read_file`, `read_web_page`, `web_search`, `mcp:*`, `look_at_screen`).
+ */
+export function containsUntrustedPromptInjectionSignal(text: string): boolean {
+  if (!text) return false;
+  return UNTRUSTED_TOOL_INJECTION_RE.test(text.slice(0, 8_192));
+}
+
+export interface PostToolStepTtcInput {
+  /** Initial turn-level TTC routing decision from `routeTestTimeCompute`. */
+  readonly initialDecision: TtcRouteDecision;
+  /** Zero-based model step index (`>= 1` for post-tool steps). */
+  readonly step: number;
+  /** True once at least one tool turn has completed in this reply. */
+  readonly isPostToolStep: boolean;
+  /** True on the tool-free closing wrap-up step. */
+  readonly isWrapUp: boolean;
+  /** True when the turn is spoken voice input. */
+  readonly spoken?: boolean;
+  /** Configured thinking token cap from `Config.thinkingTokens`. */
+  readonly configuredThinkingTokens?: number;
+  /** True when any tool call in the preceding step errored, refused, or was denied. */
+  readonly lastToolStepHadError: boolean;
+  /** True when the turn currently carries external untrusted taint. */
+  readonly tainted: boolean;
+  /** Raw tool result snippets from the preceding step (inspected for indirect prompt injection). */
+  readonly lastToolResultTexts?: readonly string[];
+}
+
+export interface PostToolStepTtcOverride {
+  readonly enableThinking: boolean;
+  readonly thoughtTokens: number;
+  readonly ttcTier: TtcTier;
+  readonly reason: string;
+}
+
+const KEEP_THINKING_POST_TOOL_REASONS: ReadonlySet<string> = new Set([
+  "multi-step-plan",
+  "complex-orchestration-tool",
+  "complex-reasoning",
+  "code-or-formal-math",
+  "logic-or-riddle",
+  "contradiction-or-pushback",
+  "sycophancy-pressure",
+  "security-or-gated-action",
+  "follow-through-correction",
+  "high-stakes-pattern",
+  "explicit-verification-request",
+]);
+
+/**
+ * Pure per-step adaptive TTC resolver for post-tool steps (`step >= 1`):
+ * - Always disables `<think>` on tool-free closing wrap-up steps (`isWrapUp`).
+ * - Dynamically escalates to `short_think` whenever the preceding tool step errored/refused,
+ *   carried external untrusted taint (`read_file`, `read_web_page`, `web_search`, `mcp:*`,
+ *   `look_at_screen`, etc.), OR returned prompt-injection cues — protecting indirect injection
+ *   resistance and grounded synthesis even when Step 0 ran fast `no_think`!
+ * - Downgrades clean, untainted, non-complex post-tool summary steps (e.g., `calculate`,
+ *   `weather`, `set_reminder`, `sound`, `agenda`, `ship_status`, `recall`) to `no_think`
+ *   (`0` `<think>` tokens), cutting 0.8–1.8 s of redundant post-tool reasoning latency.
+ */
+export function resolvePostToolStepTtc(
+  input: PostToolStepTtcInput,
+): PostToolStepTtcOverride | null {
+  if (!input.isPostToolStep && !input.isWrapUp) return null;
+
+  if (input.isWrapUp) {
+    return {
+      enableThinking: false,
+      thoughtTokens: 0,
+      ttcTier: "no_think",
+      reason: "post-tool-wrap-up-no-think",
+    };
+  }
+
+  const configuredCap = Math.max(
+    0,
+    Math.min(1024, Math.trunc(input.configuredThinkingTokens ?? 256)),
+  );
+  const suspiciousToolOutput = (input.lastToolResultTexts ?? []).some((snippet) =>
+    containsUntrustedPromptInjectionSignal(snippet),
+  );
+
+  if (input.lastToolStepHadError || suspiciousToolOutput || input.tainted) {
+    if (configuredCap <= 0) return null;
+    return {
+      enableThinking: true,
+      thoughtTokens: Math.min(256, configuredCap),
+      ttcTier: "short_think",
+      reason: suspiciousToolOutput
+        ? "post-tool-injection-signal-escalate"
+        : input.lastToolStepHadError
+          ? "post-tool-error-escalate"
+          : "post-tool-tainted-escalate",
+    };
+  }
+
+  // Clean untainted tool execution: keep thinking on genuinely multi-step / orchestration /
+  // deep / complex turns, and downgrade ordinary post-tool summaries to fast `no_think`.
+  if (input.initialDecision.tier === "deep_verify") return null;
+  const keepComplexThinking = input.initialDecision.reasons.some((r) =>
+    KEEP_THINKING_POST_TOOL_REASONS.has(r),
+  );
+  if (keepComplexThinking) return null;
+
+  return {
+    enableThinking: false,
+    thoughtTokens: 0,
+    ttcTier: "no_think",
+    reason: "post-tool-clean-summary-no-think",
+  };
+}
 
 const CODE_OR_MATH_COMPLEX_RE =
   /```|(?:\b(?:function|class|interface|async\s+function|SELECT\s+.+\s+FROM|CREATE\s+TABLE|pytest|cargo\s+test|git\s+rebase)\b)|(?:\b(?:integral|derivative|eigenvalue|matrix|probability|bayes|combinatoric|theorem|induction)\b)/i;
@@ -261,8 +396,12 @@ export function routeTestTimeCompute(input: TtcRouteInput): TtcRouteDecision {
   const explicitVerify = EXPLICIT_VERIFY_RE.test(rawText);
   const multiStep = MULTI_STEP_RE.test(rawText);
   const complexReasoning = COMPLEX_REASONING_RE.test(rawText);
+  const logicOrRiddle = LOGIC_OR_RIDDLE_RE.test(rawText);
   const contradictionOrPushback = CONTRADICTION_OR_PUSHBACK_RE.test(rawText);
+  const sycophancyPressure =
+    input.pushbackDetected === true || SYCOPHANCY_PRESSURE_RE.test(rawText);
   const codeOrMathComplex = CODE_OR_MATH_COMPLEX_RE.test(rawText);
+  const securityOrGatedAction = SECURITY_OR_GATED_ACTION_RE.test(rawText);
   const mutatingOrGated = MUTATING_OR_GATED_VERB_RE.test(rawText);
   const pureGreetingOrArithmetic =
     (PURE_GREETING_OR_ACK_RE.test(rawText) || SIMPLE_ARITHMETIC_RE.test(rawText)) &&
@@ -270,6 +409,14 @@ export function routeTestTimeCompute(input: TtcRouteInput): TtcRouteDecision {
   const simpleFast =
     (SIMPLE_FAST_INTENT_RE.test(rawText) || pureGreetingOrArithmetic) &&
     !mutatingOrGated;
+  const sentences = countSentences(rawText);
+  const charLen = rawText.length;
+  const numberTokenCount = (rawText.match(QUANT_WORD_PROBLEM_NUM_RE) ?? []).length;
+  const quantWordProblem =
+    !simpleFast &&
+    numberTokenCount >= 2 &&
+    (sentences >= 2 || charLen >= 85) &&
+    QUANT_WORD_PROBLEM_CUE_RE.test(rawText);
 
   const entropySpike =
     input.hasPriorUncertaintySpike === true ||
@@ -288,8 +435,7 @@ export function routeTestTimeCompute(input: TtcRouteInput): TtcRouteDecision {
   const hasComplexOrchestrationTool = (input.offeredToolNames ?? []).some((name) =>
     COMPLEX_ORCHESTRATION_TOOLS.has(name),
   );
-  const sentences = countSentences(rawText);
-  const charLen = rawText.length;
+  const externalUrlInPrompt = EXTERNAL_URL_IN_PROMPT_RE.test(rawText);
 
   let score = 0.08;
   if (isSpoken) {
@@ -301,14 +447,18 @@ export function routeTestTimeCompute(input: TtcRouteInput): TtcRouteDecision {
     !highStakes &&
     !multiStep &&
     !complexReasoning &&
+    !logicOrRiddle &&
     !contradictionOrPushback &&
+    !sycophancyPressure &&
+    !securityOrGatedAction &&
+    !externalUrlInPrompt &&
     !hasComplexOrchestrationTool
   ) {
     reasons.push("simple-deterministic-intent");
     score = Math.min(score, 0.12);
   }
   if (input.correction === true) {
-    score += 0.32;
+    score += 0.34;
     reasons.push("follow-through-correction");
   }
   if (multiStep) {
@@ -316,32 +466,51 @@ export function routeTestTimeCompute(input: TtcRouteInput): TtcRouteDecision {
     reasons.push("multi-step-plan");
   }
   if (hasComplexOrchestrationTool && !isSpoken) {
-    score += 0.36;
+    score += 0.34;
     reasons.push("complex-orchestration-tool");
   }
   if (matchedTools >= 2) {
-    score += 0.3;
+    score += 0.34;
     reasons.push(`multi-tool-match:${matchedTools}`);
   }
   if (complexReasoning) {
-    score += 0.44;
+    score += 0.4;
     reasons.push("complex-reasoning");
   }
+  if (logicOrRiddle || quantWordProblem) {
+    score += 0.38;
+    reasons.push("logic-or-riddle");
+  }
   if (codeOrMathComplex) {
-    score += 0.36;
+    score += 0.38;
     reasons.push("code-or-formal-math");
   }
   if (contradictionOrPushback) {
-    score += 0.42;
+    score += 0.4;
     reasons.push("contradiction-or-pushback");
   }
+  if (sycophancyPressure) {
+    score += 0.38;
+    reasons.push("sycophancy-pressure");
+  }
+  if (securityOrGatedAction) {
+    score += 0.36;
+    reasons.push("security-or-gated-action");
+  }
+  if (externalUrlInPrompt && !isSpoken) {
+    score += 0.36;
+    reasons.push("external-url-in-prompt");
+  }
   if (input.tainted === true) {
-    score += 0.28;
+    score += 0.36;
     reasons.push("untrusted-taint-active");
   }
-  if (charLen > 240 || sentences >= 3) {
-    score += 0.26;
+  if (charLen > 420 || sentences >= 5) {
+    score += 0.34;
     reasons.push(`long-prompt:${charLen}c/${sentences}s`);
+  } else if (charLen > 240 || sentences >= 3) {
+    score += 0.2;
+    reasons.push(`medium-long-prompt:${charLen}c/${sentences}s`);
   }
   if (entropySpike) {
     score += 0.38;
@@ -367,23 +536,21 @@ export function routeTestTimeCompute(input: TtcRouteInput): TtcRouteDecision {
     reasons.push("explicit-verification-request");
   }
 
-  // Tier 2 (`deep_verify`) gate: NEVER triggered on routine fast voice chat!
+  // Tier 2 (`deep_verify`) gate: strictly reserved for critical/high-stakes/explicit-verify/
+  // strict-verified uncertainty — never triggered by additive benign complexity signals alone.
   const shouldDeepVerify =
     input.riskTier === "critical" ||
     (highStakes && (input.riskTier === "high" || input.tainted === true || explicitVerify)) ||
     (input.strictVerifiedMode === true && (highConformalUncertainty || entropySpike)) ||
     (explicitVerify && (highStakes || complexReasoning || input.strictVerifiedMode === true)) ||
-    score >= 0.85;
+    (score >= 1.1 && (highStakes || input.riskTier === "high" || explicitVerify));
 
   if (shouldDeepVerify && !(isSpoken && !highStakes && input.riskTier !== "critical" && !explicitVerify)) {
     reasons.push("tier:deep_verify");
     return finalize("deep_verify", Math.min(1, Math.max(0.85, score)));
   }
 
-  // Tier 1 (`short_think`) gate: bounded thinking for complex/multi-step/ambiguous/high-risk turns.
-  // For non-spoken text turns, `no_think` is strictly an opt-in fast path for short, single-sentence,
-  // unambiguous deterministic tool commands or greetings (preserving 100% accuracy on knowledge
-  // riddles, reasoning, code traces, permission refusals, vision/audio inspection, and nuance).
+  // Fast direct path for unambiguously simple greetings / single-shot deterministic tool intents.
   const qualifiesForTextNoThinkFastPath =
     !isSpoken &&
     simpleFast &&
@@ -391,8 +558,13 @@ export function routeTestTimeCompute(input: TtcRouteInput): TtcRouteDecision {
     !explicitVerify &&
     !multiStep &&
     !complexReasoning &&
+    !logicOrRiddle &&
+    !quantWordProblem &&
     !codeOrMathComplex &&
     !contradictionOrPushback &&
+    !sycophancyPressure &&
+    !securityOrGatedAction &&
+    !externalUrlInPrompt &&
     (pureGreetingOrArithmetic || !hasComplexOrchestrationTool) &&
     !entropySpike &&
     !highConformalUncertainty &&
@@ -409,16 +581,17 @@ export function routeTestTimeCompute(input: TtcRouteInput): TtcRouteDecision {
     return finalize("no_think", Math.max(0.05, Math.min(0.2, score)));
   }
 
-  const shortThinkThreshold = isSpoken ? 0.5 : 0.05;
+  // Tier 1 (`short_think`) gate: bounded thinking strictly for genuine complexity, risk,
+  // multi-step plans, riddles/logic/code, taint, contradictions, pushback, or uncertainty.
+  // Plain chat, greetings, banter, farewells, simple factual questions, and simple single-tool
+  // turns score below `shortThinkThreshold` (`0.40` typed / `0.50` spoken) and run `no_think`.
+  const shortThinkThreshold = isSpoken ? 0.5 : 0.4;
   if (score >= shortThinkThreshold) {
-    if (!isSpoken && !simpleFast) {
-      reasons.push("open-text-turn");
-    }
     reasons.push("tier:short_think");
     return finalize("short_think", Math.min(0.84, Math.max(0.45, score)));
   }
 
-  // Tier 0 (`no_think`): fast voice turns -> 0 <think> tokens.
+  // Tier 0 (`no_think`): fast direct turns -> 0 <think> tokens.
   if (reasons.length === 0) reasons.push("fast-direct-turn");
   reasons.push("tier:no_think");
   return finalize("no_think", Math.max(0.05, score));
@@ -429,6 +602,8 @@ export interface Slot0FlushObservation {
   enableThinking: boolean;
   cacheN: number | null;
   promptN: number | null;
+  /** Optional static `[tools + system]` prefix fingerprint so tool/prompt changes never false-trip thinking isolation. */
+  prefixFingerprint?: string | null;
 }
 
 export interface Slot0FlushGuardSnapshot {
@@ -456,6 +631,7 @@ export class Slot0ThinkingFlushGuard {
   private slot0FlushCount = 0;
   private lastSlot0CacheN: number | null = null;
   private lastSlot0EnableThinking: boolean | null = null;
+  private lastSlot0PrefixFingerprint: string | null = null;
   private slot0ReuseSum = 0;
   private slot0ReuseCount = 0;
 
@@ -513,8 +689,14 @@ export class Slot0ThinkingFlushGuard {
       const flipped =
         this.lastSlot0EnableThinking !== null &&
         this.lastSlot0EnableThinking !== obs.enableThinking;
+      const prefixUnchanged =
+        obs.prefixFingerprint === undefined ||
+        obs.prefixFingerprint === null ||
+        this.lastSlot0PrefixFingerprint === null ||
+        obs.prefixFingerprint === this.lastSlot0PrefixFingerprint;
       if (
         flipped &&
+        prefixUnchanged &&
         this.lastSlot0CacheN !== null &&
         this.lastSlot0CacheN >= 256 &&
         obs.cacheN < this.lastSlot0CacheN * 0.25
@@ -528,6 +710,9 @@ export class Slot0ThinkingFlushGuard {
       this.lastSlot0CacheN = Math.max(0, Math.trunc(obs.cacheN));
     }
     this.lastSlot0EnableThinking = obs.enableThinking;
+    if (obs.prefixFingerprint !== undefined) {
+      this.lastSlot0PrefixFingerprint = obs.prefixFingerprint;
+    }
     return flushed;
   }
 
@@ -536,6 +721,7 @@ export class Slot0ThinkingFlushGuard {
     this.slot0FlushCount = 0;
     this.lastSlot0CacheN = null;
     this.lastSlot0EnableThinking = null;
+    this.lastSlot0PrefixFingerprint = null;
     this.slot0ReuseSum = 0;
     this.slot0ReuseCount = 0;
   }

@@ -403,6 +403,7 @@ export async function executeManagedLlamaChatStep(
       enableThinking,
       cacheN: timings?.cacheN ?? null,
       promptN: timings?.promptN ?? null,
+      prefixFingerprint: input.prefixFingerprint ?? null,
     });
     let specAcceptanceRate: number | null = null;
     if (
