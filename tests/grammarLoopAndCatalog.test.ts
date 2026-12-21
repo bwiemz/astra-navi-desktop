@@ -139,7 +139,7 @@ describe("Pillar 3 & 4: Strict Grammar-Constrained Tool Decoding, Loop Guards, a
     expect(qwen36Moe?.benchmarkStatus).toBe("verified");
     expect(qwen36Moe?.recommended).toBe(false);
     expect(qwen36Moe?.model.supportsMtp).toBe(true);
-    expect(qwen36Moe?.benchmarks?.casesTotal).toBe(230);
+    expect(qwen36Moe?.benchmarks?.casesTotal).toBe(248);
 
     const moe = findCatalogEntry("qwen3-30b-a3b-moe");
     expect(moe?.benchmarkStatus).toBe("verified");
