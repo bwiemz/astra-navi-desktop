@@ -31,6 +31,7 @@ import type { HardwareAuthConciergeController } from "../daemon/handlers/hardwar
 import type { HomeClusterController } from "../daemon/handlers/homeClusterHandlers.ts";
 import type { DurableHtnController } from "../daemon/handlers/durableHtnHandlers.ts";
 import type { VHarnessController } from "../daemon/handlers/vharnessHandlers.ts";
+import type { ProjectLoraDgmController } from "../daemon/handlers/projectLoraDgmHandlers.ts";
 import type { VisionVpiController } from "../daemon/handlers/visionVpiHandlers.ts";
 import type { WhiteBoxProbeController } from "../daemon/handlers/whiteBoxProbeHandlers.ts";
 import { WORKBENCH_TABS, type WorkbenchTab } from "../shared/workbench.ts";
@@ -45,6 +46,7 @@ import { createHardwareAuthConciergeIpc } from "./hardwareAuthConciergeIpc.ts";
 import { createHomeClusterIpc } from "./homeClusterIpc.ts";
 import { createDurableHtnIpc } from "./durableHtnIpc.ts";
 import { createVHarnessIpc } from "./vharnessIpc.ts";
+import { createProjectLoraDgmIpc } from "./projectLoraDgmIpc.ts";
 import { createVisionVpiIpc } from "./visionVpiIpc.ts";
 import { createWhiteBoxProbeIpc } from "./whiteBoxProbeIpc.ts";
 import { createWave2Ipc } from "./wave2Ipc.ts";
@@ -95,6 +97,7 @@ export interface WorkbenchDeps {
   durableHtn?(): DurableHtnController | null;
   whiteBoxProbes?(): WhiteBoxProbeController | null;
   vharness?(): VHarnessController | null;
+  projectLoraDgm?(): ProjectLoraDgmController | null;
   visualGrounder?(): HybridVisualGrounder | null;
   actionTransactionRunner?(): ActionTransactionRunner | null;
   reach?(): Reach | null;
@@ -275,6 +278,13 @@ export function createWorkbenchController(deps: WorkbenchDeps): WorkbenchControl
     assertDataUnlocked: deps.assertDataUnlocked,
     isAuthorizedSender: fromWorkbenchWindow,
   });
+  const projectLoraDgmIpc = createProjectLoraDgmIpc({
+    projectLoraDgm: deps.projectLoraDgm,
+    attachedClient: deps.attachedClient,
+    isLocked: deps.isLocked,
+    assertDataUnlocked: deps.assertDataUnlocked,
+    isAuthorizedSender: fromWorkbenchWindow,
+  });
 
   function sendTab(win: BrowserWindow, tab: WorkbenchTab): void {
     win.webContents.send("workbench:select-tab", tab);
@@ -339,6 +349,7 @@ export function createWorkbenchController(deps: WorkbenchDeps): WorkbenchControl
     durableHtnIpc.registerIpc();
     whiteBoxProbeIpc.registerIpc();
     vharnessIpc.registerIpc();
+    projectLoraDgmIpc.registerIpc();
   }
 
   return {

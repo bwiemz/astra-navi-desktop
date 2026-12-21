@@ -55,6 +55,7 @@ import {
 } from "../../core/universalClipboard.ts";
 import type { LessonsStore } from "../../core/lessons.ts";
 import type { ProjectKnowledgeGraphStore } from "../../core/projectKnowledgeGraph.ts";
+import type { ProjectLoraAdapterManager } from "../../core/projectLoraAdapters.ts";
 import type { PlatformAdapter } from "../../core/platform/adapter.ts";
 import type { Recall } from "../../core/recall.ts";
 import type { SkillIndexEntry, SkillMdLoader } from "../../core/skillMdLoader.ts";
@@ -133,6 +134,7 @@ export interface SyncConnectorsHandlerDeps {
   getHostRamKvTier?: () => HostRamKvTierManager | null;
   getDreaming3Compartments?: () => Dreaming3CompartmentManager | null;
   getProjectKnowledgeGraph?: () => ProjectKnowledgeGraphStore | null;
+  getProjectLoraAdapters?: () => ProjectLoraAdapterManager | null;
   getSpatialObjectMemory?: () => SpatialObjectMemoryErasureSurface | null;
   getLessons?: () => LessonsStore | null;
   getSkillLoader: () => SkillMdLoader | null;
@@ -924,6 +926,7 @@ export function createSyncConnectorsHandlers(
         receiptStore: getErasureReceiptStore(),
         dreaming3Compartments: deps.getDreaming3Compartments?.() ?? null,
         projectKnowledgeGraph: deps.getProjectKnowledgeGraph?.() ?? null,
+        projectLoraAdapters: deps.getProjectLoraAdapters?.() ?? null,
         lessonsStore: deps.getLessons?.() ?? null,
         visualEpisodic: deps.getScreenTimeline() ?? null,
         spatialObjectMemory: deps.getSpatialObjectMemory?.() ?? null,

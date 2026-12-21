@@ -88,6 +88,7 @@ import {
   OpenAiAdapter,
   type ProviderAdapter,
 } from "../../core/providers/index.ts";
+import type { ProjectLoraAdapterManager } from "../../core/projectLoraAdapters.ts";
 import type { Recall } from "../../core/recall.ts";
 import type { ResourceGovernor } from "../../core/resourceGovernor.ts";
 import {
@@ -132,6 +133,7 @@ export interface CloudCascadeHandlerDeps {
   getMcpHub: () => McpHub | null;
   getCostAudit: () => CostAuditLog | null;
   getIpcServer: () => DaemonIpcServer | null;
+  getProjectLoraAdapters?: () => ProjectLoraAdapterManager | null;
   activeMcpServers: () => McpServerConfig[];
   syncWithPairedPeers: () => Promise<{ syncedPeers: number }>;
   syncVaultRagFromConfig: () => unknown;
@@ -396,6 +398,13 @@ export function createCloudCascadeHandlers(
           },
           resolveActiveLora: async (ctx) => {
             try {
+              const projectLora = deps.getProjectLoraAdapters?.();
+              if (projectLora) {
+                const resolvedProject = await projectLora.resolveActiveAdapterForBaseModel({
+                  baseModelSha256: ctx?.baseModelSha256 ?? null,
+                });
+                if (resolvedProject) return resolvedProject;
+              }
               return await resolveSdftLoraSpecForBaseModel({
                 manager: getSdftEpochManager(),
                 base: resolveBase(),

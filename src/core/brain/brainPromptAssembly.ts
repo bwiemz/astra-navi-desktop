@@ -140,10 +140,16 @@ export async function selectFittingToolsHelper(ctx: {
     (name) => name.startsWith("skill:") || name.startsWith("workflow:"),
   );
   const rec = ctx.resolveWorkflowRecorder();
-  const { descriptors: compiledSkillDescriptors } = await recallProceduralSkillsForPlanning({
+  const resolvedSkillDgm =
+    typeof deps.skillDgm === "function" ? deps.skillDgm() : (deps.skillDgm ?? null);
+  const {
+    descriptors: compiledSkillDescriptors,
+    dgmBoostedToolNames,
+  } = await recallProceduralSkillsForPlanning({
     query: message.text,
     compiledSkills: deps.compiledSkills,
     proceduralSkills: deps.proceduralSkills,
+    skillDgm: resolvedSkillDgm,
     embedder: deps.recall?.embedder ?? null,
     includeCompiledFallback: wanted || hasWorkflowTools,
   });
@@ -228,6 +234,7 @@ export async function selectFittingToolsHelper(ctx: {
     ? new Set([
         ...pinnedBuiltinsNow,
         ...route.offered.filter((name) => !name.startsWith("mcp:")),
+        ...dgmBoostedToolNames.filter((name) => Object.hasOwn(all, name)),
         ...routedMcp,
       ])
     : new Set([

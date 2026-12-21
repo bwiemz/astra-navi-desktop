@@ -1232,6 +1232,23 @@ export function registerMemorySubsystem(
         const removed = await memory.forget(id);
         if (removed) {
           (ctxRef?.recall ?? daemon.getRecall())?.drop([id]);
+          const projectScopes = new Set<string>();
+          if (typeof params["projectScopeId"] === "string" && params["projectScopeId"].trim()) {
+            projectScopes.add(params["projectScopeId"].trim());
+          }
+          for (const tag of existing.tags ?? []) {
+            if (tag.startsWith("project:") && tag.length > 8) {
+              projectScopes.add(tag.slice(8).trim());
+            }
+          }
+          if (projectScopes.size > 0 && !daemon.isLocked()) {
+            const loraMgr = daemon.getProjectLoraDgm().getAdapterManager();
+            for (const scope of projectScopes) {
+              await loraMgr
+                .forgetProjectAdapter(scope, { reason: `memory.forget(${id})` })
+                .catch(() => undefined);
+            }
+          }
         }
         return { ok: true, removed, id };
       },

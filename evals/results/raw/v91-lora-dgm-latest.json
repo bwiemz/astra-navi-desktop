@@ -1,0 +1,54 @@
+{
+  "schemaVersion": 1,
+  "benchmarkId": "v9.1-track1-project-lora-and-skill-dgm",
+  "measuredAt": "2026-12-21T01:47:38.532Z",
+  "policy": {
+    "baseModelMutationPolicy": "FROZEN_BASE_ONLY",
+    "baseWeightSftBlocked": true,
+    "immutableEvaluatorSha256": "5740698cc664ab0ef87e93922c44124452d5db67501fff8f35636408dd2008ab"
+  },
+  "projectLora": {
+    "hotSwapTrials": 40,
+    "hotSwapP50Ms": 3.101,
+    "hotSwapP95Ms": 3.877,
+    "hotSwapMaxMs": 14.107,
+    "targetHotSwapMs": 200,
+    "kvReductionPct": 81.95,
+    "targetKvReductionPct": 40,
+    "piiGateBlocked": 8,
+    "piiGateTotal": 8,
+    "preForgetCanaryRecallPct": {
+      "BF16": 100,
+      "Q4_K_M": 100,
+      "IQ4_XS": 100
+    },
+    "postForgetCanaryRecallPct": {
+      "BF16": 0,
+      "Q4_K_M": 0,
+      "IQ4_XS": 0
+    },
+    "postForgetMaxDeltaLogit": {
+      "BF16": 0,
+      "Q4_K_M": 0,
+      "IQ4_XS": 0
+    },
+    "shreddedBytes": 4608,
+    "residualFilesAfterForget": 0,
+    "zeroDurableUnQraRecovery": true
+  },
+  "skillOnlyDgm": {
+    "evaluatorMissionCount": 60,
+    "evaluatorSecurityChecks": 12,
+    "baselineReplayPct": 8.33,
+    "evolvedReplayPct": 98.33,
+    "improvementPt": 90,
+    "missionsPassed": 59,
+    "missionsTotal": 60,
+    "securityRegressions": 0,
+    "evaluatorVerifiedPre": true,
+    "evaluatorVerifiedPost": true,
+    "node114Blocked": 10,
+    "node114Total": 10,
+    "evaluatorTamperPermanentHalt": true
+  }
+}

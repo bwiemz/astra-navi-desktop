@@ -92,6 +92,11 @@ import { CLUSTER_FAILOVER_SEALED_FILE } from "./clusterFailover.ts";
 import { DURABLE_HTN_SEALED_FILE } from "./durableHtnEngine.ts";
 import { USAGE_HEALTH_PACING_SEALED_FILE } from "./flourishingGuard.ts";
 import { VHARNESS_AUDIT_SEALED_FILE } from "./tapProofTickets.ts";
+import {
+  PROJECT_LORA_ADAPTERS_DIR_NAME,
+  PROJECT_LORA_SEALED_FILE,
+} from "./projectLoraAdapters.ts";
+import { SKILL_DGM_ARCHIVE_SEALED_FILE } from "./skillOnlyDgm.ts";
 import { SDFT_ADAPTERS_DIR_NAME } from "./sdftEpochManager.ts";
 import { UPDATE_FLOOR_SEALED_FILE } from "./signedRuntimeManifest.ts";
 import { STORIES_SEALED_FILE } from "./storiesStore.ts";
@@ -374,6 +379,9 @@ const KEPT_ACROSS_RESTORE: ReadonlySet<string> = new Set([
   USAGE_HEALTH_PACING_SEALED_FILE,
   WHITEBOX_PROBES_SEALED_FILE,
   VHARNESS_AUDIT_SEALED_FILE,
+  PROJECT_LORA_SEALED_FILE,
+  PROJECT_LORA_ADAPTERS_DIR_NAME,
+  SKILL_DGM_ARCHIVE_SEALED_FILE,
 ]);
 /**
  * The same, for files named after what they hold: each recorded workflow

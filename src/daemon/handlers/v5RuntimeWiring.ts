@@ -84,6 +84,10 @@ import { createDurableHtnHandlers, type DurableHtnController } from "./durableHt
 import { createFlourishingHandlers, type FlourishingController } from "./flourishingHandlers.ts";
 import { createVHarnessHandlers, type VHarnessController } from "./vharnessHandlers.ts";
 import {
+  createProjectLoraDgmHandlers,
+  type ProjectLoraDgmController,
+} from "./projectLoraDgmHandlers.ts";
+import {
   createVisionVpiHandlers,
   type VisionVpiController,
 } from "./visionVpiHandlers.ts";
@@ -151,6 +155,7 @@ export interface V5RuntimeHandlers {
   readonly flourishing: FlourishingController;
   readonly whiteBoxProbes: WhiteBoxProbeController;
   readonly vharness: VHarnessController;
+  readonly projectLoraDgm: ProjectLoraDgmController;
   buildRpcHandlers(): Record<string, DaemonRpcHandler>;
 }
 
@@ -195,6 +200,16 @@ export function createV5RuntimeHandlers(deps: V5RuntimeWiringDeps): V5RuntimeHan
     getWyomingRouter: () => roomProtocols.getWyomingRouter(),
     isScreenLocked: deps.isLocked,
   });
+  const projectLoraDgm = createProjectLoraDgmHandlers({
+    dataPath: deps.dataPath,
+    getEncryptedStore: deps.getEncryptedStore,
+    isLocked: deps.isLocked,
+    ...(deps.getManagedLlamaServer ? { getManagedLlamaServer: deps.getManagedLlamaServer } : {}),
+    ...(deps.getMemoryStore ? { getMemoryStore: deps.getMemoryStore } : {}),
+    ...(deps.getHerStore ? { getHerStore: deps.getHerStore } : {}),
+    ...(deps.getMemoryOs ? { getMemoryOs: deps.getMemoryOs } : {}),
+    ...(deps.getErasureReceiptStore ? { getErasureReceiptStore: deps.getErasureReceiptStore } : {}),
+  });
   const projectGraph = createProjectGraphHandlers({
     config: deps.config,
     dataPath: deps.dataPath,
@@ -206,6 +221,7 @@ export function createV5RuntimeHandlers(deps: V5RuntimeWiringDeps): V5RuntimeHan
     ...(deps.getMemoryOs ? { getMemoryOs: deps.getMemoryOs } : {}),
     ...(deps.getErasureReceiptStore ? { getErasureReceiptStore: deps.getErasureReceiptStore } : {}),
     ...(deps.getLessons ? { getLessons: deps.getLessons } : {}),
+    getProjectLoraAdapters: () => projectLoraDgm.getAdapterManager(),
   });
   const a2aFleet = createA2aFleetHandlers({
     config: deps.config,
@@ -341,6 +357,7 @@ export function createV5RuntimeHandlers(deps: V5RuntimeWiringDeps): V5RuntimeHan
     flourishing,
     whiteBoxProbes,
     vharness,
+    projectLoraDgm,
     buildRpcHandlers: () => ({
       ...roomProtocols.buildRpcHandlers(),
       ...worldProactivity.buildRpcHandlers(),
@@ -361,6 +378,7 @@ export function createV5RuntimeHandlers(deps: V5RuntimeWiringDeps): V5RuntimeHan
       ...flourishing.buildRpcHandlers(),
       ...whiteBoxProbes.buildRpcHandlers(),
       ...vharness.buildRpcHandlers(),
+      ...projectLoraDgm.buildRpcHandlers(),
     }),
   };
 }

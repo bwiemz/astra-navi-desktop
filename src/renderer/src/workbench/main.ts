@@ -20,6 +20,7 @@ import type { HomeClusterSnapshotView } from "../../../shared/v82HomeClusterIpc.
 import type { DurableHtnSnapshotView } from "../../../shared/v83DurableHtnIpc.ts";
 import type { WhiteBoxProbeSnapshotView } from "../../../shared/v90WhiteBoxProbesIpc.ts";
 import type { VHarnessSnapshotView } from "../../../shared/v90VharnessIpc.ts";
+import type { ProjectLoraDgmSnapshotView } from "../../../shared/v91ProjectLoraDgmIpc.ts";
 import { WORKBENCH_TABS, type WorkbenchBridge, type WorkbenchTab } from "../../../shared/workbench.ts";
 import { renderMemoryPanel } from "../mission-control/memory.ts";
 import { extractWorkflowDiffText, renderMissionsPanel } from "../mission-control/missions.ts";
@@ -50,6 +51,7 @@ import {
 import { renderWorkbenchXrayPanel } from "./turnXray.ts";
 import { renderWorkbenchTurnXrayProbePanel } from "./turnXrayPanel.ts";
 import { renderWorkbenchVHarnessAuditPanel } from "./vharnessAuditPanel.ts";
+import { renderWorkbenchSkillEvolutionDgmPanel } from "./skillEvolutionDgmPanel.ts";
 import { renderWorkbenchVisionScopeTaintPanel } from "./visionScopeTaint.ts";
 import { renderWorkbenchWave2Panel } from "./wave2Panel.ts";
 
@@ -87,6 +89,7 @@ const panelMap: Record<WorkbenchTab, HTMLElement> = {
   credentials: requireEl<HTMLElement>("panel-credentials"),
   "home-cluster": requireEl<HTMLElement>("panel-home-cluster"),
   vharness: requireEl<HTMLElement>("panel-vharness"),
+  "skill-evolution-dgm": requireEl<HTMLElement>("panel-skill-evolution-dgm"),
 };
 const navButtons = Array.from(document.querySelectorAll<HTMLButtonElement>(".wb-nav-btn"));
 
@@ -108,6 +111,7 @@ let lastHomeCluster: HomeClusterSnapshotView | null = null;
 let lastDurableHtn: DurableHtnSnapshotView | null = null;
 let lastWhiteBoxProbes: WhiteBoxProbeSnapshotView | null = null;
 let lastVHarness: VHarnessSnapshotView | null = null;
+let lastProjectLoraDgm: ProjectLoraDgmSnapshotView | null = null;
 const homeClusterUiState: HomeClusterUiState = {
   lastSelfTestSummary: null,
   peerBackend: "llama-server",
@@ -198,6 +202,9 @@ function selectTab(next: WorkbenchTab): void {
   }
   if (next === "vharness" && !lastVHarness) {
     void refreshVHarnessOnly();
+  }
+  if (next === "skill-evolution-dgm" && !lastProjectLoraDgm) {
+    void refreshProjectLoraDgmOnly();
   }
 }
 
@@ -379,6 +386,21 @@ async function refreshVHarnessOnly(): Promise<void> {
       setStatus,
       refresh: async () => {
         await refreshVHarnessOnly();
+      },
+    });
+  } catch (error) {
+    setStatus(error instanceof Error ? error.message : String(error));
+  }
+}
+
+async function refreshProjectLoraDgmOnly(): Promise<void> {
+  try {
+    lastProjectLoraDgm = await window.workbench.projectLoraDgm.getSnapshot();
+    renderWorkbenchSkillEvolutionDgmPanel(panelMap["skill-evolution-dgm"], lastProjectLoraDgm, {
+      projectLoraDgm: window.workbench.projectLoraDgm,
+      setStatus,
+      refresh: async () => {
+        await refreshProjectLoraDgmOnly();
       },
     });
   } catch (error) {
@@ -911,6 +933,9 @@ async function refresh(): Promise<void> {
     }
     if (lastVHarness || activeTab === "vharness") {
       await refreshVHarnessOnly();
+    }
+    if (lastProjectLoraDgm || activeTab === "skill-evolution-dgm") {
+      await refreshProjectLoraDgmOnly();
     }
     renderAll();
     const firstErr = [

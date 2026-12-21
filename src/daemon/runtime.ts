@@ -286,6 +286,7 @@ import type { ExecutionEngineRpcController } from "./handlers/executionEngineHan
 import type { HomeClusterController } from "./handlers/homeClusterHandlers.ts";
 import type { DurableHtnController } from "./handlers/durableHtnHandlers.ts";
 import type { VHarnessController } from "./handlers/vharnessHandlers.ts";
+import type { ProjectLoraDgmController } from "./handlers/projectLoraDgmHandlers.ts";
 import type { VisionVpiController } from "./handlers/visionVpiHandlers.ts";
 import type { WhiteBoxProbeController } from "./handlers/whiteBoxProbeHandlers.ts";
 import type { V5RuntimeHandlers } from "./handlers/v5RuntimeWiring.ts";
@@ -826,6 +827,7 @@ export class AstraDaemon {
       this.v5Handlers.flourishing.releaseLockedCaches();
       this.v5Handlers.whiteBoxProbes.releaseLockedCaches();
       this.v5Handlers.vharness.releaseLockedCaches();
+      this.v5Handlers.projectLoraDgm.releaseLockedCaches();
       this.emitClearedGaze(false, true);
       this.missions?.handleVaultLock();
       void killActiveWorkflows("screen-lock").catch(() => undefined);
@@ -1336,6 +1338,9 @@ export class AstraDaemon {
   }
   getVHarness(): VHarnessController {
     return this.v5Handlers.vharness;
+  }
+  getProjectLoraDgm(): ProjectLoraDgmController {
+    return this.v5Handlers.projectLoraDgm;
   }
 
   /** Waits up to `timeoutMs` for the background boot hardware probe (if active) so VRAM cards hydrate cleanly. */
@@ -3431,9 +3436,11 @@ export class AstraDaemon {
       this.v5Handlers.flourishing.releaseLockedCaches();
       this.v5Handlers.whiteBoxProbes.releaseLockedCaches();
       this.v5Handlers.vharness.releaseLockedCaches();
+      this.v5Handlers.projectLoraDgm.releaseLockedCaches();
       await this.v5Handlers.homeCluster.dispose().catch(() => undefined);
       await this.v5Handlers.realtimeReflex.dispose().catch(() => undefined);
       await this.v5Handlers.vharness.dispose().catch(() => undefined);
+      await this.v5Handlers.projectLoraDgm.dispose().catch(() => undefined);
       await this.screenTimeline?.stop().catch(() => undefined);
       this.screenTimeline = null;
       this.connectorManager = null;
