@@ -260,7 +260,7 @@ describe("Wave C2 Storage fixes", () => {
             const bkpRoot = join(oldData, "pre-restore-backups");
             const dirs = await readdir(bkpRoot);
             savedJournalDir = join(bkpRoot, dirs[0] ?? "");
-            savedJournalBody = await readFile(join(savedJournalDir, RESTORE_JOURNAL_FILE), "utf8");
+            savedJournalBody = await readFile(join(savedJournalDir, "..", RESTORE_JOURNAL_FILE), "utf8");
             halfAgendaBytes = await readFile(join(oldData, "agenda.enc"));
             halfRemBytes = await readFile(join(newData, "reminders.enc"));
             throw new Error("SIMULATED_POWER_LOSS");
@@ -273,14 +273,14 @@ describe("Wave C2 Storage fixes", () => {
     // Re-create the half-written state left by a hard kill (process never ran catch rollback).
     await writeFile(join(oldData, "agenda.enc"), halfAgendaBytes);
     await writeFile(join(oldData, "reminders.enc"), halfRemBytes);
-    await writeFile(join(savedJournalDir, RESTORE_JOURNAL_FILE), savedJournalBody);
+    await writeFile(join(savedJournalDir, "..", RESTORE_JOURNAL_FILE), savedJournalBody);
 
     const recovered = await recoverInterruptedProfileRestore(oldData, { encryptedStore: oldEnc });
     expect(recovered.recovered).toBe(true);
     expect((await oldEnc.readEncrypted("agenda.enc")).toString("utf8")).toBe('{"old":true}');
     expect((await oldEnc.readEncrypted("routines.enc")).toString("utf8")).toBe('{"oldRoutine":true}');
     expect(existsSync(join(oldData, "reminders.enc"))).toBe(false);
-    expect(existsSync(join(savedJournalDir, RESTORE_JOURNAL_FILE))).toBe(false);
+    expect(existsSync(join(savedJournalDir, "..", RESTORE_JOURNAL_FILE))).toBe(false);
   }, 60_000);
 
   it("refuses snapshot undo without recorded post-action state when files changed, unless overridden", async () => {
@@ -392,7 +392,9 @@ describe("Wave C2 Desktop UI fixes", () => {
 
     const mainIndex = readFileSync(join(process.cwd(), "src/main/index.ts"), "utf8");
     expect(mainIndex).toContain("function shouldYieldStage2d()");
-    expect(mainIndex).toContain('if (shouldYieldStage2d()) created.contents.send("stage:yield-2d", { yield: true });');
+    expect(mainIndex).toContain(
+      'if (shouldYieldStage2d() && !window.isDestroyed()) {\n      created.contents.send("stage:yield-2d", { yield: true });',
+    );
   });
 
   it("preserves onboarding wizard brain selection across refreshes, removes Brave key on Enter, and survives first click after focus", async () => {

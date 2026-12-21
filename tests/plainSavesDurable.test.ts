@@ -31,8 +31,8 @@ const MOVES_NOT_SAVES: Readonly<Record<string, { count: number; why: string }>> 
   "src/core/keyRecovery.ts": { count: 2, why: "key files set aside for a recovery, and put back" },
   "src/core/mcpLockfile.ts": { count: 1, why: "a lockfile that does not open is set aside" },
   "src/core/profileBackup.ts": {
-    count: 4,
-    why: "folders and files moved aside for a restore, and put back",
+    count: 5,
+    why: "folders and files moved aside for a restore, and put back (including interrupted-restore rollback)",
   },
   "src/core/sealedConfigFile.ts": { count: 1, why: "a refused settings file is set aside" },
   "src/core/sealedFile.ts": { count: 2, why: "a document that does not open is set aside" },

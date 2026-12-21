@@ -879,8 +879,10 @@ const notePointerUp = (): void => {
     focusReloadTimer = window.setTimeout(flushPendingFocusReload, 0);
   }
 };
-document.addEventListener("pointerdown", notePointerDown, true);
-document.addEventListener("mousedown", notePointerDown, true);
+if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+  document.addEventListener("pointerdown", notePointerDown, true);
+  document.addEventListener("mousedown", notePointerDown, true);
+}
 window.addEventListener("pointerup", notePointerUp, true);
 window.addEventListener("mouseup", notePointerUp, true);
 window.addEventListener("pointercancel", notePointerUp, true);

@@ -2102,8 +2102,8 @@ export async function importProfileBackup(
       await mkdir(snapshotDir, { recursive: true, mode: 0o700 });
       snapshotCreated = true;
     }
-    journalDir = snapshotDir;
-    journalPath = join(snapshotDir, RESTORE_JOURNAL_FILE);
+    journalDir = backupsRoot;
+    journalPath = join(backupsRoot, RESTORE_JOURNAL_FILE);
     const journal: RestoreJournal = {
       version: 1,
       snapshotDirName: basename(snapshotDir),
@@ -2300,20 +2300,21 @@ export async function importProfileBackup(
 
 /**
  * Rolls back any profile restore interrupted mid-flight (leaving `restore-in-progress.json`
- * inside `pre-restore-backups/r-*`). Safe to run on every daemon start and before any new restore.
+ * inside `pre-restore-backups/`). Safe to run on every daemon start and before any new restore.
  */
 export async function recoverInterruptedProfileRestore(
   targetDataDir: string,
   options: { encryptedStore?: EncryptedStore | null } = {},
 ): Promise<{ recovered: boolean; restoredFiles: string[]; removedFiles: string[] }> {
   const backupsRoot = join(resolve(targetDataDir), PRE_RESTORE_BACKUPS_DIR);
-  let entries: string[];
+  const journalPath = join(backupsRoot, RESTORE_JOURNAL_FILE);
+  let rawJournal: Buffer;
   try {
     const rootStat = await lstat(backupsRoot);
     if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) {
       return { recovered: false, restoredFiles: [], removedFiles: [] };
     }
-    entries = await readdir(backupsRoot);
+    rawJournal = await readRegularFileBounded(journalPath, MAX_SINGLE_FILE_BYTES, "restore journal");
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") {
       return { recovered: false, restoredFiles: [], removedFiles: [] };
@@ -2326,20 +2327,20 @@ export async function recoverInterruptedProfileRestore(
   const removedFiles: string[] = [];
   let recoveredAny = false;
 
-  for (const dirName of entries.sort()) {
+  const parsedTop = RestoreJournalSchema.safeParse(JSON.parse(rawJournal.toString("utf8")));
+  if (!parsedTop.success) {
+    throw new Error("Refused malformed restore recovery journal.");
+  }
+  const entries = [parsedTop.data.snapshotDirName];
+
+  for (const dirName of entries) {
     if (!/^r-[0-9a-f]{32}$/.test(dirName)) continue;
     const snapshotDir = join(backupsRoot, dirName);
     const dirStat = await lstat(snapshotDir).catch(() => null);
-    if (!dirStat?.isDirectory() || dirStat.isSymbolicLink()) continue;
-    const journalPath = join(snapshotDir, RESTORE_JOURNAL_FILE);
-    let rawJournal: Buffer;
-    try {
-      rawJournal = await readRegularFileBounded(journalPath, MAX_SINGLE_FILE_BYTES, "restore journal");
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
-      throw error;
+    if (!dirStat?.isDirectory() || dirStat.isSymbolicLink()) {
+      throw new Error(`Invalid restore snapshot directory for journal: "${dirName}".`);
     }
-    const parsed = RestoreJournalSchema.safeParse(JSON.parse(rawJournal.toString("utf8")));
+    const parsed = parsedTop;
     if (!parsed.success || parsed.data.snapshotDirName !== dirName) {
       throw new Error(`Refused malformed restore recovery journal in "${dirName}".`);
     }

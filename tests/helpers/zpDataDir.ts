@@ -1238,7 +1238,7 @@ export const DATA_DIR_LAYOUT: readonly Expected[] = [
   },
   {
     match: new RegExp(
-      String.raw`^${ASIDE}pre-restore-backups\/r-[0-9a-f]{32}\/restore-in-progress\.json$`,
+      String.raw`^${ASIDE}pre-restore-backups\/restore-in-progress\.json$`,
     ),
     kind: "readable",
     viaTemp: true,

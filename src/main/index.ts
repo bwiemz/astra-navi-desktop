@@ -1077,9 +1077,10 @@ function createWindow(options?: { showOnReady?: WindowShowBehavior }): BaseWindo
   // screen is locked (the desktop started locked, or the window was made again) is told now:
   // it listens from its first script on.
   created.contents.on("did-finish-load", () => {
-    if (window.isDestroyed()) return;
-    if (screenLocked) created.contents.send("stage:suspend", true);
-    if (shouldYieldStage2d()) created.contents.send("stage:yield-2d", { yield: true });
+    if (screenLocked && !window.isDestroyed()) created.contents.send("stage:suspend", true);
+    if (shouldYieldStage2d() && !window.isDestroyed()) {
+      created.contents.send("stage:yield-2d", { yield: true });
+    }
   });
   created.contents.on("did-finish-load", sendStageCrop);
   attachNavigationGuards(created.contents, {

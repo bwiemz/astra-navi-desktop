@@ -179,6 +179,14 @@ function whyNotSealed(dataDir: string, path: string, bytes: Buffer): string | nu
       ? null
       : "not a SQLite file";
   }
+  // Interrupted-restore journal holds only file names and snapshot folder id (no user prose or secrets).
+  if (target === "pre-restore-backups/restore-in-progress.json") {
+    const parsed = JSON.parse(bytes.toString("utf8")) as Record<string, unknown>;
+    return Object.keys(parsed).sort().join(",") ===
+      "hadFiles,restoreNames,sealedCopies,snapshotDirName,staleSealedFiles,staleUnderDataKey,staleUnopenedFiles,version"
+      ? null
+      : "not a restore journal";
+  }
   return notAnEnvelope(bytes);
 }
 
