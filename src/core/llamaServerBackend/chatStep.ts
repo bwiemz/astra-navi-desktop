@@ -31,6 +31,7 @@ import {
   buildThinkingChatTemplateKwargs,
   doesThinkingStepShiftSystemPrefix,
   extractThoughtTokensBudget,
+  isAlwaysThinkingTemplateModel,
   isEffortInSystemPrefixModel,
   parseServerStepTimings,
   prependNoThinkRecoveryInstruction,
@@ -267,7 +268,7 @@ export async function resolveWordLogitBiasRequest(
  * Sends a `/v1/chat/completions` request authenticated with the random bearer token,
  * pinning `id_slot` / `cache_prompt` for dual-slot isolation, honoring `enableThinking`
  * (with automatic HTTP 400/422 retry fallback), and attaching `logit_bias` strictly when
- * `enableThinking === false`.
+ * `enableThinking === false` and the model is not an always-thinking template family.
  */
 export async function postChatCompletionRequest(
   host: PostChatCompletionHost,
@@ -288,7 +289,9 @@ export async function postChatCompletionRequest(
   };
 
   const enableThinking = requestOpts?.enableThinking === true;
-  const modelHint = `${conn.modelId} ${conn.modelPath}`;
+  const bodyModel = typeof baseBody["model"] === "string" ? baseBody["model"] : "";
+  const modelHint = `${conn.modelId} ${conn.modelPath}${bodyModel ? ` ${bodyModel}` : ""}`;
+  const modelEmitsThinking = enableThinking || isAlwaysThinkingTemplateModel(modelHint);
   const thinkingTemplateKwargs = buildThinkingChatTemplateKwargs({
     modelHint,
     enableThinking,
@@ -302,10 +305,13 @@ export async function postChatCompletionRequest(
   if (typeof requestOpts?.cachePrompt === "boolean") {
     payloadBase["cache_prompt"] = requestOpts.cachePrompt;
   }
-  // Hard invariant: NEVER attach first-person `logit_bias` when `enable_thinking === true`
-  // because HTTP `logit_bias` applies across the whole completion including internal thought tokens.
-  if (enableThinking) {
+  // Hard invariant: NEVER attach first-person `logit_bias` or token-0 prefix `grammar` when
+  // the model emits thinking tokens (`enable_thinking === true` or always-thinking templates
+  // such as Muse-Glimmer-1.5), because HTTP `logit_bias` applies across internal thought tokens
+  // and token-0 GBNF grammar collides with `<think>` and forces empty output.
+  if (modelEmitsThinking) {
     delete payloadBase["logit_bias"];
+    delete payloadBase["grammar"];
   } else if (requestOpts?.logitBias && Object.keys(requestOpts.logitBias).length > 0) {
     payloadBase["logit_bias"] = requestOpts.logitBias;
   }
@@ -369,7 +375,8 @@ export async function executeManagedLlamaChatStep(
     requestedThoughtTokens !== null &&
     requestedThoughtTokens > 0 &&
     conn.modelSupportsThinking;
-  const modelHint = `${conn.modelId} ${conn.modelPath}`;
+  const modelHint = `${conn.modelId} ${conn.modelPath}${input.model ? ` ${input.model}` : ""}`;
+  const modelEmitsThinking = enableThinking || isAlwaysThinkingTemplateModel(modelHint);
   if (isEffortInSystemPrefixModel(modelHint)) {
     host.slot0FlushGuard.preArmEffortPrefixIsolation();
   }
@@ -436,7 +443,7 @@ export async function executeManagedLlamaChatStep(
   };
 
   let logitBias: Record<string, number> | null = null;
-  if (!enableThinking) {
+  if (!modelEmitsThinking) {
     const parsedBias = resolvePromptBiasInput(input.options.tokenBias);
     if (parsedBias.directMap) {
       logitBias = parsedBias.directMap;
@@ -502,7 +509,7 @@ export async function executeManagedLlamaChatStep(
       bodyPayload["parallel_tool_calls"] = false;
     }
   } else if (
-    !enableThinking &&
+    !modelEmitsThinking &&
     typeof input.options.grammar === "string" &&
     input.options.grammar.trim().length > 0
   ) {

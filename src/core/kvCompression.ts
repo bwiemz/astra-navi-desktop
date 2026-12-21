@@ -145,7 +145,7 @@ export interface SpeculativeAcceptanceSnapshot {
  *
  * Monitors server-returned `timings.draft_n` and `timings.draft_n_accepted` over a rolling
  * window of generation steps. If GBNF/tool schemas or low-agreement prose push acceptance below
- * the break-even floor (default `0.35`, `0.45` for external draft models, `0.30` for native MTP),
+ * the break-even floor (default `0.35`, `0.45` for external draft models, `0.12` for native MTP, `0.06` for DFlash/DFlash2),
  * trips `autoDisabled = true` so subsequent turns/restarts disable speculation automatically
  * rather than paying negative net speedup.
  */
@@ -172,10 +172,12 @@ export class SpeculativeAcceptanceTracker {
     this.specType = (options.specType ?? "none").trim() || "none";
     // DFlash/DFlash2 parallel block drafters (n=15 on Muse-Glimmer) deliver 2.05x+ speedup even
     // at 0.087-0.101 acceptance on long prose, so keep their break-even floor at 0.06.
+    // Native MTP heads (`draft-mtp`, including standalone `mtp-Qwen4-35B`) stay net-positive even
+    // during short-reply dips to ~0.26 acceptance (129.8 vs 114.1 tok/s); true break-even is ~10-12%.
     const defaultFloor = this.specType.includes("draft-dflash")
       ? 0.06
       : this.specType.includes("draft-mtp")
-        ? 0.3
+        ? 0.12
         : this.specType.includes("draft-simple") || this.specType === "external_draft"
           ? 0.45
           : 0.35;

@@ -31,7 +31,7 @@ export type ThinkingTemplateTtcTier = "no_think" | "short_think" | "deep_verify"
 export const THINKING_KWARGS_REJECTION_RE =
   /chat_template_kwargs|enable_thinking|reasoning_effort|unsupported[\s_-]*reasoning|unexpected[\s_-]*reasoning|extra_body|unknown[\s_-]*field|unrecognized|additional[\s_-]*propert|extra_forbidden|unexpected[\s_-]*field/i;
 
-const MUSE_GLIMMER_RE = /\bmuse[-_\s]?glimmer\b/i;
+const MUSE_GLIMMER_RE = /(?:^|[^a-z0-9])muse[-_\s]?glimmer(?:[-_\s./]|$)/i;
 const QWEN4_RE = /\bqwen\s*4(?:[-_\s./]|$)/i;
 const QWEN38_RE = /\bqwen\s*3\.8(?:[-_\s./]|$)/i;
 
@@ -53,6 +53,17 @@ export function detectThinkingTemplateFamily(modelHint: string | null | undefine
  */
 export function isEffortInSystemPrefixModel(modelHint: string | null | undefined): boolean {
   return detectThinkingTemplateFamily(modelHint) === "qwen4_reasoning_effort";
+}
+
+/**
+ * Returns true when the model's Jinja chat template ALWAYS emits a `<think>...</think>` block
+ * even when `enableThinking` is false (e.g., `Muse-Glimmer-1.5`, whose template raises a Jinja
+ * exception on `reasoning_effort: "off"` and uses `reasoning_effort: "low"` instead).
+ * Callers MUST omit token-0 prefix GBNF grammars (`grammar`) and HTTP `logit_bias` for these
+ * models so neither collides with nor distorts internal `<think>` tokens.
+ */
+export function isAlwaysThinkingTemplateModel(modelHint?: string | null): boolean {
+  return detectThinkingTemplateFamily(modelHint) === "muse_glimmer_reasoning_effort";
 }
 
 export interface ThinkingTemplateKwargsInput {
