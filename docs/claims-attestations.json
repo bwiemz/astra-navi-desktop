@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-21T21:31:05.801Z",
-  "attestedCommit": "9c5b246cdfba5ad98617fb8c6456bcf2f62da5d1",
+  "generatedAt": "2026-12-21T21:46:54.752Z",
+  "attestedCommit": "76bdfaf8b9cccb7b29acf1f5485863a57d70572d",
   "tierCounts": {
     "A": 83,
     "B": 99,
@@ -834,11 +834,11 @@
       "claimId": "CLM-33",
       "tier": "B",
       "status": "verified",
-      "attestedCommit": "5e2e74afd741a1be404f99bb4008337c2e403ab5",
-      "attestedAt": "2026-12-21T21:12:19.196Z",
+      "attestedCommit": "76bdfaf8b9cccb7b29acf1f5485863a57d70572d",
+      "attestedAt": "2026-12-21T21:46:54.752Z",
       "rowDigest": "95394bb0317c6d869022f54d2b47aabc245842d00bf7942753d221be1dcb59de",
       "citedFiles": {
-        "browser-bridge/background.js": "5c0908041c3eefaff069e7087a02038b65a09397fca5e0b3130d24d18edbc8dd",
+        "browser-bridge/background.js": "be5f3639a136a9369ec235204ab8cc6115b6cfa50d581708a8aa06bcc2959437",
         "browser-bridge/native-host.mjs": "8435875a23f0c063f0794f9b0df901a91d2d17cb3d83ed307cd746d09f7d8785",
         "PRIVACY.md": "5d062de6cf10b0f2f4e7ea38246f55e425cbc2e713418fdef433425f1101cd9b",
         "src/core/offlineCoordinator.ts": "bc7b48fae4ef39c73e755c78d437d5d725d6a0cd4c5f0a327bc9f031c300dfaf",
@@ -849,7 +849,7 @@
         "tests/semanticBridge.test.ts": "1f52ee229b65f73beb4cda7372e33d9381ea72e2cd74abe366d9203cdb3566a3",
         "tests/web.test.ts": "4c7a5bf14b6ff32caa39c5a798a0132f0bc52cfaa4bff4e17843c7edf2b8e0df"
       },
-      "attestationDigest": "27130850a316151c19966f3d32e83154fc336ac5303bbecd2b8cc6d66f4d9ecb"
+      "attestationDigest": "ee257724ab130654438b21e5b5d705befeabf18e1a615db5be2dc5866e07946a"
     },
     "CLM-34": {
       "claimId": "CLM-34",
@@ -3181,11 +3181,11 @@
       "claimId": "CLM-144",
       "tier": "B",
       "status": "verified",
-      "attestedCommit": "5e2e74afd741a1be404f99bb4008337c2e403ab5",
-      "attestedAt": "2026-12-21T21:12:19.196Z",
+      "attestedCommit": "76bdfaf8b9cccb7b29acf1f5485863a57d70572d",
+      "attestedAt": "2026-12-21T21:46:54.752Z",
       "rowDigest": "45fdf6f33144231dcd079744070dc5ebd074e80045d34a928774e58b02f862cd",
       "citedFiles": {
-        "browser-bridge/background.js": "5c0908041c3eefaff069e7087a02038b65a09397fca5e0b3130d24d18edbc8dd",
+        "browser-bridge/background.js": "be5f3639a136a9369ec235204ab8cc6115b6cfa50d581708a8aa06bcc2959437",
         "browser-bridge/content.js": "5c36dd8902b0633422863e351e895e64afd5d2015eb913a96088ed97be72757d",
         "browser-bridge/native-host.mjs": "8435875a23f0c063f0794f9b0df901a91d2d17cb3d83ed307cd746d09f7d8785",
         "scripts/eval-v52-room-protocols.ts": "f452b10f0a78ebe6f81dbddeac2a703dff743f859061a8fe778648286a0d3871",
@@ -3200,7 +3200,7 @@
         "tests/v52McpElicitationAndWebMcp.test.ts": "25ad59f6e11f163cd1c3ac2bd3991cccb37a608949ce5b99d4fd99d8a952f945",
         "tests/v52Wasi03ConnectorStreams.test.ts": "cb5c4525862132ce65bb0e7239919108186eae9c9c7153ed6414cafd47f74e88"
       },
-      "attestationDigest": "dd084b27d173011db5c914a53632d48e141b2c939a7f7dc4b2c17dff50a255df"
+      "attestationDigest": "ea70067475f242a8f7a22c62dd62043400268dcd71dae9962e29bb627eb8ab3b"
     },
     "CLM-145": {
       "claimId": "CLM-145",
