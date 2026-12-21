@@ -467,7 +467,7 @@ describe("Android Companion & Wear OS Watch Station security and architecture in
     const androidJob =
       /\n {2}verify-android:\n[\s\S]*?(?=\n {2}[a-z][a-z0-9-]*:\n|$)/.exec(ci)?.[0] ?? "";
     expect(androidJob).toContain("runs-on: ubuntu-latest");
-    expect(androidJob).toContain("actions/cache@v4");
+    expect(androidJob).toMatch(/actions\/cache@[0-9a-f]{40}\s+#\s+v4\b/);
     expect(androidJob).toContain("scripts/setup-android.sh");
     expect(androidJob).toContain("scripts/build-android.sh");
     expect(androidJob).toContain("scripts/build-wear.sh");

@@ -1,9 +1,9 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync, statSync } from "node:fs";
 import { connect, isIP } from "node:net";
 import { homedir } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { CoActHybridRouter } from "./coactRouter.ts";
@@ -1095,63 +1095,79 @@ export class NativeBrowserDomClient {
   private sendNativeRequestRaw(
     req: NativeBrowserBridgeRequest,
   ): Promise<NativeBrowserBridgeResponse> {
-    if (this.transport) {
-      return this.transport(req);
+    if (this.transport) return this.transport(req);
+    const primary = this.socketPath();
+    const candidates = [primary];
+    if (process.platform !== "win32") {
+      try {
+        const dir = dirname(primary);
+        const prefix = `${basename(primary, ".sock")}.`;
+        const siblings = readdirSync(dir)
+          .filter((f) => f.startsWith(prefix) && f.endsWith(".sock"))
+          .map((f) => ({ p: join(dir, f), m: statSync(join(dir, f)).mtimeMs }))
+          .sort((a, b) => b.m - a.m)
+          .map((e) => e.p);
+        candidates.push(...siblings);
+      } catch {
+        // missing dir or unreadable siblings: try primary only
+      }
     }
-    return new Promise((resolve, reject) => {
-      const targetSocket = this.socketPath();
-      const socket = connect(targetSocket);
-      let recv = Buffer.alloc(0);
-      let settled = false;
-
-      const finish = (err: Error | null, value: NativeBrowserBridgeResponse | null): void => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        socket.destroy();
-        if (err) reject(err);
-        else resolve(value ?? { ok: false, error: "Empty browser bridge response." });
-      };
-
-      const timer = setTimeout(
-        () => finish(new Error(`Browser DOM bridge timed out waiting for ${NATIVE_HOST_NAME}.`), null),
-        this.timeoutMs,
-      );
-
-      socket.on("connect", () => {
-        socket.write(encodeNativeMessage(req));
-      });
-      socket.on("data", (chunk: Buffer) => {
-        const combined = Buffer.concat([recv, chunk]);
-        const decoded = decodeNativeMessages(combined);
-        recv = Buffer.from(decoded.rest);
-        for (const msg of decoded.messages) {
-          if (typeof msg !== "object" || msg === null) continue;
-          const record = msg as Record<string, unknown>;
-          if (record["id"] !== req.id) continue;
-          if (record["ok"] !== true) {
-            finish(null, {
-              ok: false,
-              error: String(record["error"] ?? "Browser DOM bridge failed."),
-              ...(typeof record["errorCode"] === "string"
-                ? { errorCode: record["errorCode"] }
-                : {}),
-            });
+    const tryOne = (targetSocket: string): Promise<NativeBrowserBridgeResponse> =>
+      new Promise((resolve, reject) => {
+        const socket = connect(targetSocket);
+        let recv = Buffer.alloc(0);
+        let settled = false;
+        const finish = (err: Error | null, value: NativeBrowserBridgeResponse | null): void => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          socket.destroy();
+          if (err) reject(err);
+          else resolve(value ?? { ok: false, error: "Empty browser bridge response." });
+        };
+        const timer = setTimeout(
+          () => finish(new Error(`Browser DOM bridge timed out waiting for ${NATIVE_HOST_NAME}.`), null),
+          this.timeoutMs,
+        );
+        socket.on("connect", () => { socket.write(encodeNativeMessage(req)); });
+        socket.on("data", (chunk: Buffer) => {
+          recv = Buffer.concat([recv, chunk]);
+          const decoded = decodeNativeMessages(recv);
+          recv = Buffer.from(decoded.rest);
+          for (const msg of decoded.messages) {
+            if (typeof msg !== "object" || msg === null) continue;
+            const record = msg as Record<string, unknown>;
+            if (record["id"] !== req.id) continue;
+            if (record["ok"] !== true) {
+              finish(null, {
+                ok: false,
+                error: String(record["error"] ?? "Browser DOM bridge failed."),
+                ...(typeof record["errorCode"] === "string" ? { errorCode: record["errorCode"] } : {}),
+              });
+              return;
+            }
+            const data = record["data"] as BrowserDomState | Record<string, unknown> | undefined;
+            const detail = typeof record["detail"] === "string" ? record["detail"] : undefined;
+            finish(null, { ok: true, data: data ?? null, ...(detail ? { detail } : {}) });
             return;
           }
-          const data = record["data"] as BrowserDomState | Record<string, unknown> | undefined;
-          const detail = typeof record["detail"] === "string" ? record["detail"] : undefined;
-          finish(null, {
-            ok: true,
-            data: data ?? null,
-            ...(detail ? { detail } : {}),
-          });
-          return;
-        }
+        });
+        socket.on("error", (err) => finish(err, null));
+        socket.on("end", () => finish(new Error("Browser DOM bridge disconnected before replying."), null));
       });
-      socket.on("error", (err) => finish(err, null));
-      socket.on("end", () => finish(new Error("Browser DOM bridge disconnected before replying."), null));
-    });
+    return (async () => {
+      let lastErr: unknown;
+      for (const candidate of candidates) {
+        try {
+          return await tryOne(candidate);
+        } catch (err) {
+          lastErr = err;
+          const code = (err as NodeJS.ErrnoException | undefined)?.code;
+          if (code !== "ENOENT" && code !== "ECONNREFUSED") throw err;
+        }
+      }
+      throw lastErr instanceof Error ? lastErr : new Error("Browser DOM bridge unavailable.");
+    })();
   }
 
   private async sendNativeRequest(

@@ -20,6 +20,7 @@ import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Pattern;
 import javax.net.ssl.HttpsURLConnection;
 import org.json.JSONObject;
@@ -48,6 +49,9 @@ public final class PhoneWearRelayService extends Service {
     private static final Pattern PROPOSAL_ID = Pattern.compile("^[A-Za-z0-9_:-]{6,80}$");
     private static final Pattern HANDOFF_TICKET_ID = Pattern.compile("^[A-Za-z0-9_-]{8,96}$");
     private static final Pattern SESSION_KEY = Pattern.compile("^[A-Za-z0-9_-]{40,50}$");
+    private static final AtomicBoolean BT_LISTENER_RUNNING = new AtomicBoolean(false);
+    private static volatile BluetoothServerSocket activeServerSocket = null;
+    private static volatile Thread btListenerThread = null;
 
     static final class RelayResult {
         final boolean ok;
@@ -335,6 +339,101 @@ public final class PhoneWearRelayService extends Service {
         return recordResult(
                 context,
                 new RelayResult(false, 400, op, requestId, "unsupported-op", "Unsupported relay op"));
+    }
+
+    /**
+     * Starts the bounded paired-phone Bluetooth RFCOMM relay accept loop while the app is active.
+     * Guarded by BLUETOOTH_CONNECT, paired Station state, and zero FOREGROUND_SERVICE usage.
+     */
+    static void startBluetoothRelayListener(Context context) {
+        if (context == null) return;
+        final Context appCtx = context.getApplicationContext();
+        SharedPreferences prefs = appCtx.getSharedPreferences(MainActivity.PREFS, Context.MODE_PRIVATE);
+        String address = prefs.getString(MainActivity.KEY_ADDRESS, null);
+        String fingerprint = prefs.getString(MainActivity.KEY_FINGERPRINT, null);
+        if (address == null || fingerprint == null) return;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+                && appCtx.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT)
+                        != PackageManager.PERMISSION_GRANTED) {
+            return;
+        }
+        if (!BT_LISTENER_RUNNING.compareAndSet(false, true)) return;
+        Thread listener =
+                new Thread(
+                        () -> {
+                            BluetoothServerSocket server = null;
+                            try {
+                                BluetoothManager bm = appCtx.getSystemService(BluetoothManager.class);
+                                BluetoothAdapter adapter = bm == null ? null : bm.getAdapter();
+                                if (adapter == null || !adapter.isEnabled()) return;
+                                server =
+                                        adapter.listenUsingRfcommWithServiceRecord(
+                                                "AstraWearRelay", BT_RELAY_UUID);
+                                activeServerSocket = server;
+                                while (BT_LISTENER_RUNNING.get()) {
+                                    BluetoothSocket client = null;
+                                    try {
+                                        client = server.accept();
+                                        if (client == null) continue;
+                                        String envelope =
+                                                readBoundedUtf8(
+                                                        client.getInputStream(),
+                                                        MAX_RELAY_PAYLOAD_BYTES);
+                                        RelayResult res = processEnvelopeBlocking(appCtx, envelope);
+                                        byte[] resp =
+                                                (res.toNonSecretJson().toString() + "\n")
+                                                        .getBytes(StandardCharsets.UTF_8);
+                                        client.getOutputStream().write(resp);
+                                        client.getOutputStream().flush();
+                                    } catch (Exception ignored) {
+                                        if (!BT_LISTENER_RUNNING.get()) break;
+                                    } finally {
+                                        if (client != null) {
+                                            try {
+                                                client.close();
+                                            } catch (Exception ignored) {
+                                                // ignore close failure
+                                            }
+                                        }
+                                    }
+                                }
+                            } catch (Exception ignored) {
+                                // Bluetooth unavailable or listener closed
+                            } finally {
+                                activeServerSocket = null;
+                                BT_LISTENER_RUNNING.set(false);
+                                btListenerThread = null;
+                                if (server != null) {
+                                    try {
+                                        server.close();
+                                    } catch (Exception ignored) {
+                                        // ignore close failure
+                                    }
+                                }
+                            }
+                        },
+                        "astra-phone-wear-bt-listener");
+        listener.setDaemon(true);
+        btListenerThread = listener;
+        listener.start();
+    }
+
+    /** Stops the Bluetooth RFCOMM relay listener cleanly when the phone app leaves the foreground. */
+    static void stopBluetoothRelayListener() {
+        BT_LISTENER_RUNNING.set(false);
+        BluetoothServerSocket server = activeServerSocket;
+        activeServerSocket = null;
+        if (server != null) {
+            try {
+                server.close();
+            } catch (Exception ignored) {
+                // ignore close failure
+            }
+        }
+        Thread thread = btListenerThread;
+        if (thread != null) {
+            thread.interrupt();
+        }
     }
 
     /**

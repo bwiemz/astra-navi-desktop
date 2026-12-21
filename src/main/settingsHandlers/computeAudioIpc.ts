@@ -121,8 +121,33 @@ export function registerComputeAudioIpc(ctx: ComputeAudioIpcDeps): void {
   const supportedBackends = buildSupportedBackendsSummary();
   registerExecutionEngineIpc(ctx);
 
-  let preferredQuant: GpuQuantProfile = "Q4_K_M";
-  let experimentalFp4OptIn = false;
+  const persistedCompute = deps.config.value.computeAudio;
+  if (persistedCompute) {
+    audioManager.hydrateFromPersisted({
+      audioTier: persistedCompute.audioTier,
+      byoEndpoints: persistedCompute.byoEndpoints,
+      consents: persistedCompute.consents,
+    });
+  }
+  let preferredQuant: GpuQuantProfile =
+    persistedCompute && VALID_QUANT_PREFERENCES.has(persistedCompute.preferredQuant)
+      ? persistedCompute.preferredQuant
+      : "Q4_K_M";
+  let experimentalFp4OptIn = persistedCompute?.experimentalFp4OptIn === true;
+
+  const persistComputeAudio = async (): Promise<void> => {
+    if (typeof deps.config.update !== "function") return;
+    const audioSnap = audioManager.snapshot();
+    await deps.config.update({
+      computeAudio: {
+        preferredQuant,
+        experimentalFp4OptIn,
+        audioTier: audioSnap.activeTier,
+        byoEndpoints: { ...audioSnap.byoEndpoints },
+        consents: { ...audioSnap.consents },
+      },
+    });
+  };
   let probedGpu: NvidiaGpuDetectionResult | null = null;
   let probedFp4: LlamaServerFp4Support | null = null;
   let probedPlugin: CudaPluginSm120aInspection | null = null;
@@ -262,7 +287,7 @@ export function registerComputeAudioIpc(ctx: ComputeAudioIpcDeps): void {
   // 4. Blackwell quant preference update (always falls back cleanly to `Q4_K_M` unless verified).
   ipcMain.handle(
     COMPUTE_AUDIO_IPC_CHANNELS.setQuantPreference,
-    (event, rawReq: unknown): ComputeAudioActionResult => {
+    async (event, rawReq: unknown): Promise<ComputeAudioActionResult> => {
       assertSettingsWindow(event);
       if (!rawReq || typeof rawReq !== "object") {
         return {
@@ -281,6 +306,7 @@ export function registerComputeAudioIpc(ctx: ComputeAudioIpcDeps): void {
       }
       preferredQuant = req.preferredQuant;
       experimentalFp4OptIn = req.experimentalFp4OptIn === true;
+      await persistComputeAudio();
       return { ok: true, status: buildStatus() };
     },
   );
@@ -288,7 +314,7 @@ export function registerComputeAudioIpc(ctx: ComputeAudioIpcDeps): void {
   // 5. Explicit BYO license consent confirmation (`CC-BY-4.0` or `NVIDIA-Open-Model-License`).
   ipcMain.handle(
     COMPUTE_AUDIO_IPC_CHANNELS.setByoLicenseConsent,
-    (event, rawReq: unknown): ComputeAudioActionResult => {
+    async (event, rawReq: unknown): Promise<ComputeAudioActionResult> => {
       assertSettingsWindow(event);
       if (!rawReq || typeof rawReq !== "object") {
         return {
@@ -306,6 +332,7 @@ export function registerComputeAudioIpc(ctx: ComputeAudioIpcDeps): void {
         };
       }
       audioManager.recordLicenseConsent(req.license, req.accepted === true);
+      await persistComputeAudio();
       return { ok: true, status: buildStatus() };
     },
   );
@@ -313,7 +340,7 @@ export function registerComputeAudioIpc(ctx: ComputeAudioIpcDeps): void {
   // 6. 3-Tier Audio Runtime selector (enforces Linux/WSL2 OS boundary + BYO license consents + LAN URL validation).
   ipcMain.handle(
     COMPUTE_AUDIO_IPC_CHANNELS.selectAudioTier,
-    (event, rawReq: unknown): ComputeAudioActionResult => {
+    async (event, rawReq: unknown): Promise<ComputeAudioActionResult> => {
       assertSettingsWindow(event);
       if (!rawReq || typeof rawReq !== "object") {
         return {
@@ -332,6 +359,9 @@ export function registerComputeAudioIpc(ctx: ComputeAudioIpcDeps): void {
         tierId,
         ...(endpointUrl ? { endpointUrl } : {}),
       });
+      if (res.ok) {
+        await persistComputeAudio();
+      }
       return {
         ok: res.ok,
         ...(res.ok ? {} : { error: res.reason }),

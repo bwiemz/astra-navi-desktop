@@ -1399,6 +1399,38 @@ export const ConfigSchema = z.object({
       dodgeThresholdTtcMs: z.number().finite().min(30).max(500).default(240),
     })
     .prefault({}),
+  /** Persisted Compute & Sentinel quant profile, audio runtime tier, BYO endpoints, and license consents. */
+  computeAudio: z
+    .object({
+      preferredQuant: z.enum(["Q4_K_M", "MXFP4", "NVFP4"]).default("Q4_K_M"),
+      experimentalFp4OptIn: z.boolean().default(false),
+      audioTier: z
+        .enum([
+          "apache2_mit_default",
+          "kyutai_unmute_moshi",
+          "vllm_omni_lan",
+          "sglang_llada_lan",
+          "audio2face_3d_byo",
+        ])
+        .default("apache2_mit_default"),
+      byoEndpoints: z
+        .object({
+          kyutaiMoshiUrl: z.string().max(300).default(""),
+          vllmOmniUrl: z.string().max(300).default(""),
+          sglangLladaUrl: z.string().max(300).default(""),
+          audio2Face3dUrl: z.string().max(300).default(""),
+        })
+        .prefault({}),
+      consents: z
+        .object({
+          ccBy40Accepted: z.boolean().default(false),
+          ccBy40AcceptedAtIso: z.string().nullable().default(null),
+          nvidiaOpenModelAccepted: z.boolean().default(false),
+          nvidiaOpenModelAcceptedAtIso: z.string().nullable().default(null),
+        })
+        .prefault({}),
+    })
+    .prefault({}),
 });
 
 export type Config = z.infer<typeof ConfigSchema>;

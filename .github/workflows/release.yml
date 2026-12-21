@@ -28,14 +28,16 @@ on:
         type: boolean
 
 permissions:
-  contents: write
-  id-token: write
+  contents: read
 
 env:
   NODE_OPTIONS: "--max-old-space-size=4096"
 
 jobs:
   win-hands-native:
+    permissions:
+      contents: read
+      id-token: write
     strategy:
       fail-fast: false
       matrix:
@@ -48,9 +50,9 @@ jobs:
             smoke_test: true
     runs-on: ${{ matrix.runs_on }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
         with:
           dotnet-version: "9.0.x"
 
@@ -130,7 +132,7 @@ jobs:
 
       - name: Azure Login (OIDC)
         if: steps.signing_env.outputs.use_azure_oidc == 'true'
-        uses: azure/login@v2
+        uses: azure/login@514eba5804f0f7e4d1ff10eb33856fe14bc5f3f2 # v2
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
@@ -189,7 +191,7 @@ jobs:
             & .\scripts\sign-windows.ps1 -DryRun -Targets $helper
           }
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: win-hands-native-${{ matrix.rid }}
           path: hands/win-hands-native/bin/Release/net9.0/${{ matrix.rid }}/publish/win-hands.exe
@@ -197,14 +199,14 @@ jobs:
   browser-extension:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "24"
           cache: npm
       - run: npm ci
       - run: npm run package:extension
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: browser-bridge-store-zips
           path: |
@@ -215,7 +217,7 @@ jobs:
   android-apk:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Build release APK when Android release keystore is configured
         env:
           ANDROID_RELEASE_KEYSTORE_B64: ${{ secrets.ANDROID_RELEASE_KEYSTORE_B64 }}
@@ -267,7 +269,7 @@ jobs:
           ASTRA_NAVI_ANDROID_RELEASE_PASS_FILE="${pass_path}" \
           ASTRA_NAVI_ANDROID_RELEASE_ALIAS="${clean_alias}" \
             bash scripts/build-android.sh --release
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: android-release-apk
           path: phone-app/build/
@@ -278,8 +280,8 @@ jobs:
   verify-plugins:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "24"
           cache: npm
@@ -292,8 +294,8 @@ jobs:
   verify-packaging-manifests:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "24"
       - name: Verify storefront & multi-arch packaging manifests
@@ -311,8 +313,8 @@ jobs:
             runs_on: ubuntu-24.04-arm
     runs-on: ${{ matrix.runs_on }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "24"
           cache: npm
@@ -422,7 +424,7 @@ jobs:
           set -euo pipefail
           node scripts/package-release.ts --platform linux --arch "${TARGET_ARCH}" --rpm --checksums
           (cd dist && sha256sum *.AppImage *.deb *.rpm > "SHA256SUMS-linux-${TARGET_ARCH}.txt")
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: dist-linux-${{ matrix.arch }}
           path: |
@@ -432,19 +434,22 @@ jobs:
             dist/SHA256SUMS*.txt
 
   package-windows:
+    permissions:
+      contents: read
+      id-token: write
     runs-on: windows-latest
     needs: [win-hands-native, verify-plugins]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "24"
           cache: npm
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: win-hands-native-win-x64
           path: hands/win-hands-native/bin/Release/net9.0/win-x64/publish
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         continue-on-error: true
         with:
           name: win-hands-native-win-arm64
@@ -592,7 +597,7 @@ jobs:
 
       - name: Azure Login (OIDC)
         if: steps.signing_env.outputs.use_azure_oidc == 'true'
-        uses: azure/login@v2
+        uses: azure/login@514eba5804f0f7e4d1ff10eb33856fe14bc5f3f2 # v2
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
@@ -777,7 +782,7 @@ jobs:
 
       - name: Upload dry-run self-signed Windows artifacts
         if: steps.signing_env.outputs.effective_mode == 'self-signed-test'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: dist-windows-signing-dry-run
           path: |
@@ -787,7 +792,7 @@ jobs:
 
       - name: Upload Windows installers
         if: steps.signing_env.outputs.effective_mode != 'self-signed-test'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: dist-windows
           path: |
@@ -803,8 +808,8 @@ jobs:
       matrix:
         arch: [arm64, x64]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "24"
           cache: npm
@@ -1130,7 +1135,7 @@ jobs:
           set -euo pipefail
           (cd dist && shasum -a 256 *.dmg *.zip > "SHA256SUMS-macos-${TARGET_ARCH}.txt")
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: dist-macos-${{ matrix.arch }}
           path: |
@@ -1152,10 +1157,10 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "24"
           cache: npm
@@ -1171,13 +1176,27 @@ jobs:
             echo "::error::Tag ${TAG} does not match package.json version v${PKG_VERSION}."
             exit 1
           fi
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: release-artifacts
       - name: Consolidate artifacts & compute unified SHA256SUMS.txt
         run: |
+          set -euo pipefail
           mkdir -p upload
-          find release-artifacts -type f \( -name '*.AppImage' -o -name '*.deb' -o -name '*.rpm' -o -name '*.exe' -o -name '*.dmg' -o -name '*.blockmap' -o -name '*.zip' -o -name '*.apk' \) -exec cp -v {} upload/ \;
+          if [[ -f release-artifacts/win-hands-native-win-x64/win-hands.exe ]]; then
+            cp -v release-artifacts/win-hands-native-win-x64/win-hands.exe upload/win-hands-win-x64.exe
+          fi
+          if [[ -f release-artifacts/win-hands-native-win-arm64/win-hands.exe ]]; then
+            cp -v release-artifacts/win-hands-native-win-arm64/win-hands.exe upload/win-hands-win-arm64.exe
+          fi
+          while IFS= read -r -d '' file; do
+            base="$(basename "${file}")"
+            if [[ -e "upload/${base}" ]]; then
+              echo "::error::Artifact filename collision detected for ${base} (source: ${file})."
+              exit 1
+            fi
+            cp -v "${file}" "upload/${base}"
+          done < <(find release-artifacts -path 'release-artifacts/win-hands-native-*' -prune -o -type f \( -name '*.AppImage' -o -name '*.deb' -o -name '*.rpm' -o -name '*.exe' -o -name '*.dmg' -o -name '*.blockmap' -o -name '*.zip' -o -name '*.apk' \) -print0)
           (cd upload && sha256sum * > SHA256SUMS.txt)
       # The key goes from the secret to one file under runner.temp that only this user can
       # read, and nowhere else: it is never printed and never passed on a command line.
@@ -1274,13 +1293,13 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "24"
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: dist-windows
           path: dist-windows
@@ -1305,7 +1324,7 @@ jobs:
           # Also validate against packaging manifest verifier by copying into a staged repo view.
           cp dist/winget-manifests/AstraNavi.Desktop*.yaml packaging/winget/
           node scripts/verify-packaging-manifests.mjs
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: winget-manifests
           path: dist/winget-manifests/

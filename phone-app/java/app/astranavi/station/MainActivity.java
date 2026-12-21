@@ -650,6 +650,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onStop() {
         stopNsdDiscovery();
+        PhoneWearRelayService.stopBluetoothRelayListener();
         denyPendingWebPermission();
         cancelVoiceNow();
         stopOpusVoiceStream();
@@ -669,6 +670,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onStart() {
         super.onStart();
+        PhoneWearRelayService.startBluetoothRelayListener(getApplicationContext());
         if (wasAway && web != null) {
             web.evaluateJavascript("window.astraNaviShown && window.astraNaviShown()", null);
         }
@@ -685,6 +687,7 @@ public final class MainActivity extends Activity {
     protected void onDestroy() {
         unregisterPresenceMonitors();
         stopNsdDiscovery();
+        PhoneWearRelayService.stopBluetoothRelayListener();
         denyPendingWebPermission();
         cancelVoiceNow();
         stopOpusVoiceStream();

@@ -927,6 +927,35 @@ internal static class Program
         return JsonDocument.Parse(raw);
     }
 
+    private static string ExtractRequestIdJson(string raw)
+    {
+        int limit = Math.Min(raw.Length, 1024);
+        string slice = raw[..limit];
+        int keyIdx = slice.IndexOf("\"id\"", StringComparison.Ordinal);
+        if (keyIdx < 0) return "";
+        int i = keyIdx + 4;
+        while (i < limit && char.IsWhiteSpace(slice[i])) i++;
+        if (i >= limit || slice[i] != ':') return "";
+        i++;
+        while (i < limit && char.IsWhiteSpace(slice[i])) i++;
+        if (i >= limit) return "";
+        if (slice[i] == '"')
+        {
+            int start = i + 1;
+            int end = start;
+            while (end < limit)
+            {
+                if (slice[end] == '\\') { end += 2; continue; }
+                if (slice[end] == '"') return slice[start..end];
+                end++;
+            }
+            return "";
+        }
+        int numStart = i;
+        while (i < limit && (char.IsAsciiDigit(slice[i]) || slice[i] == '-')) i++;
+        return i > numStart ? slice[numStart..i] : "";
+    }
+
     private static int RunServeLoop()
     {
         string? line;
@@ -950,6 +979,7 @@ internal static class Program
             }
             catch (Exception ex)
             {
+                if (string.IsNullOrEmpty(reqId)) reqId = ExtractRequestIdJson(line);
                 WriteRpc(new RpcResponse(reqId, false, null, ex.Message));
             }
         }
@@ -2056,9 +2086,13 @@ internal static partial class Win32Bridge
         {
             foreach (var item in keysProp.EnumerateArray())
             {
-                if (item.ValueKind != JsonValueKind.String) continue;
-                ushort vk = ResolveVk(item.GetString() ?? "");
-                if (vk > 0) vks.Add(vk);
+                if (item.ValueKind != JsonValueKind.String)
+                    throw new InvalidOperationException("Key token must be a string.");
+                string token = item.GetString() ?? "";
+                ushort vk = ResolveVk(token);
+                if (vk == 0)
+                    throw new InvalidOperationException($"Unsupported Windows key token \"{token}\".");
+                vks.Add(vk);
             }
         }
         if (vks.Count > 0)
@@ -3046,22 +3080,34 @@ internal static partial class Win32Bridge
         "ctrl" or "control" => 0x11,
         "alt" => 0x12,
         "shift" => 0x10,
-        "win" or "super" => 0x5B,
+        "win" or "super" or "cmd" or "meta" => 0x5B,
         "enter" or "return" => 0x0D,
         "tab" => 0x09,
         "escape" or "esc" => 0x1B,
         "backspace" => 0x08,
-        "delete" => 0x2E,
+        "insert" => 0x2D,
+        "delete" or "del" => 0x2E,
         "space" => 0x20,
-        "left" => 0x25,
-        "up" => 0x26,
-        "right" => 0x27,
-        "down" => 0x28,
+        "left" or "arrowleft" => 0x25,
+        "up" or "arrowup" => 0x26,
+        "right" or "arrowright" => 0x27,
+        "down" or "arrowdown" => 0x28,
         "home" => 0x24,
         "end" => 0x23,
-        "pageup" => 0x21,
-        "pagedown" => 0x22,
-        var s when s.StartsWith('f') && int.TryParse(s[1..], out int fn) && fn is >= 1 and <= 12 => (ushort)(0x6F + fn),
+        "pageup" or "page_up" => 0x21,
+        "pagedown" or "page_down" => 0x22,
+        ";" or "semicolon" => 0xBA,
+        "=" or "equal" or "+" or "plus" => 0xBB,
+        "," or "comma" => 0xBC,
+        "-" or "minus" => 0xBD,
+        "." or "period" or "dot" => 0xBE,
+        "/" or "slash" => 0xBF,
+        "`" or "grave" => 0xC0,
+        "[" or "bracketleft" => 0xDB,
+        "\\" or "backslash" => 0xDC,
+        "]" or "bracketright" => 0xDD,
+        "'" or "apostrophe" => 0xDE,
+        var s when s.StartsWith('f') && int.TryParse(s[1..], out int fn) && fn is >= 1 and <= 24 => (ushort)(0x6F + fn),
         var s when s.Length == 1 && char.IsAsciiLetterOrDigit(s[0]) => (ushort)char.ToUpperInvariant(s[0]),
         _ => 0,
     };

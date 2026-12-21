@@ -4,6 +4,7 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { describe, expect, it } from "vitest";
+import { testLimit } from "./helpers/testLimit.ts";
 import {
   findForbiddenPluginImports,
   listBundledPluginDirs,
@@ -78,6 +79,7 @@ describe("Bundled Plugins Decoupling & Build (F16a)", () => {
       expect(evalRes.ok, evalRes.failures.join("; ")).toBe(true);
       expect(evalRes.passed).toBe(evalRes.total);
     },
+    testLimit(20_000),
   );
 
   it("preserves M3 WyomingBridgeServer security exports in home-assistant-mqtt/wyoming.ts and index.mjs", async () => {

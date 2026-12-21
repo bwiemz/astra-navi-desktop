@@ -6,10 +6,10 @@
  * private local user IPC socket / Windows named pipe so the desktop app can request
  * read-only DOM extraction on allowlisted origins.
  */
-import { createServer } from "node:net";
-import { chmodSync, mkdirSync, unlinkSync } from "node:fs";
+import { createConnection, createServer } from "node:net";
+import { chmodSync, existsSync, mkdirSync, unlinkSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 
 const MAX_BYTES = 1024 * 1024;
 const REQUEST_TIMEOUT_MS = 8000;
@@ -69,8 +69,35 @@ export function createFrameDecoder(onMessage) {
   };
 }
 
+export function siblingDomSocketPath(socketPath, pid = process.pid, platform = process.platform) {
+  if (platform === "win32") return `${socketPath}-${pid}`;
+  const stem = basename(socketPath, ".sock");
+  return join(dirname(socketPath), `${stem}.${pid}.sock`);
+}
+
+export function probeSocketAlive(socketPath, timeoutMs = 250) {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (alive) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      sock.destroy();
+      resolve(alive);
+    };
+    const sock = createConnection(socketPath);
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    sock.once("connect", () => finish(true));
+    sock.once("error", () => finish(false));
+  });
+}
+
 function writeStdout(payload) {
-  process.stdout.write(encodeFrame(payload));
+  try {
+    process.stdout.write(encodeFrame(payload));
+  } catch {
+    // ignore broken browser pipe during shutdown
+  }
 }
 
 if (import.meta.main) {
@@ -89,15 +116,55 @@ if (import.meta.main) {
       }),
     );
   } else {
-    const socketPath = defaultDomSocketPath();
+    const primarySocketPath = defaultDomSocketPath();
+    let boundSocketPath = primarySocketPath;
+    let triedSibling = false;
     if (process.platform !== "win32") {
-      mkdirSync(dirname(socketPath), { recursive: true, mode: 0o700 });
-      try {
-        unlinkSync(socketPath);
-      } catch {
-        // ignore missing stale socket
-      }
+      mkdirSync(dirname(primarySocketPath), { recursive: true, mode: 0o700 });
     }
+
+    const startListening = async () => {
+      if (process.platform !== "win32") {
+        if (existsSync(primarySocketPath)) {
+          const alive = await probeSocketAlive(primarySocketPath);
+          if (alive) {
+            boundSocketPath = siblingDomSocketPath(primarySocketPath);
+            triedSibling = true;
+          } else {
+            try {
+              unlinkSync(primarySocketPath);
+            } catch {
+              // ignore race removing stale socket
+            }
+          }
+        }
+        if (boundSocketPath !== primarySocketPath && existsSync(boundSocketPath)) {
+          try {
+            unlinkSync(boundSocketPath);
+          } catch {
+            // ignore stale sibling socket with reused pid
+          }
+        }
+      }
+      server.listen(boundSocketPath, () => {
+        if (process.platform !== "win32") {
+          try {
+            chmodSync(boundSocketPath, 0o600);
+          } catch {
+            // best-effort permission hardening
+          }
+        }
+      });
+    };
+
+    const failPendingForConn = (conn, message) => {
+      for (const [id, entry] of pending) {
+        if (entry.conn !== conn) continue;
+        clearTimeout(entry.timer);
+        pending.delete(id);
+        entry.resolve({ id, ok: false, error: message });
+      }
+    };
 
     process.stdin.on(
       "data",
@@ -112,28 +179,36 @@ if (import.meta.main) {
     );
 
     const server = createServer((conn) => {
+      const drop = () => failPendingForConn(conn, "Desktop IPC client disconnected.");
+      conn.on("error", drop);
+      conn.on("close", drop);
       conn.on(
         "data",
         createFrameDecoder((req) => {
           const id = typeof req?.id === "string" ? req.id : `req-${++seq}`;
           const action = typeof req?.action === "string" ? req.action : "read-page";
           if (!ALLOWED_BRIDGE_ACTIONS.has(action)) {
-            conn.write(encodeFrame({ id, ok: false, error: "Unsupported bridge action." }));
+            if (!conn.destroyed) {
+              conn.write(encodeFrame({ id, ok: false, error: "Unsupported bridge action." }));
+            }
             return;
           }
           const timer = setTimeout(() => {
             pending.delete(id);
             try {
-              conn.write(encodeFrame({ id, ok: false, error: "Browser extension timed out." }));
+              if (!conn.destroyed) {
+                conn.write(encodeFrame({ id, ok: false, error: "Browser extension timed out." }));
+              }
             } catch {
               // ignore closed client
             }
           }, REQUEST_TIMEOUT_MS);
           pending.set(id, {
             timer,
+            conn,
             resolve: (res) => {
               try {
-                conn.write(encodeFrame(res));
+                if (!conn.destroyed) conn.write(encodeFrame(res));
               } catch {
                 // ignore closed client
               }
@@ -173,27 +248,38 @@ if (import.meta.main) {
       );
     });
 
-    server.listen(socketPath, () => {
-      if (process.platform !== "win32") {
-        try {
-          chmodSync(socketPath, 0o600);
-        } catch {
-          // best-effort permission hardening
-        }
+    server.on("error", (err) => {
+      if (err && err.code === "EADDRINUSE" && !triedSibling) {
+        triedSibling = true;
+        boundSocketPath = siblingDomSocketPath(primarySocketPath);
+        server.listen(boundSocketPath, () => {
+          if (process.platform !== "win32") {
+            try {
+              chmodSync(boundSocketPath, 0o600);
+            } catch {
+              // best-effort permission hardening
+            }
+          }
+        });
       }
     });
 
+    void startListening();
+
     const cleanup = () => {
+      for (const entry of pending.values()) clearTimeout(entry.timer);
+      pending.clear();
       server.close();
       if (process.platform !== "win32") {
         try {
-          unlinkSync(socketPath);
+          unlinkSync(boundSocketPath);
         } catch {
           // ignore
         }
       }
       process.exit(0);
     };
+    process.stdout.on("error", cleanup);
     process.stdin.on("end", cleanup);
     process.on("SIGTERM", cleanup);
     process.on("SIGINT", cleanup);

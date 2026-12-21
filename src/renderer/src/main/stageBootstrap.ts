@@ -45,6 +45,7 @@ export interface RendererStageEmbodimentConfig {
   audio2FaceEndpointUrl?: string;
   gestureEndpointUrl?: string;
   ambientRelightingEnabled?: boolean;
+  prosodyChoreographyEnabled?: boolean;
 }
 
 export interface Phase1StageBridgeHooks {

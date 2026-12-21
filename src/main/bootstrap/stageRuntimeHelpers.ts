@@ -41,6 +41,7 @@ export interface MainStageEmbodimentConfig {
   audio2FaceEndpointUrl: string;
   gestureEndpointUrl: string;
   ambientRelightingEnabled: boolean;
+  prosodyChoreographyEnabled: boolean;
 }
 
 export interface CachedStageGpuTelemetry {
@@ -136,6 +137,7 @@ export function readStageEmbodimentConfig(
       : typeof rec?.["audio2faceEndpoint"] === "string"
         ? rec["audio2faceEndpoint"]
         : "";
+  const beat2Ack = rec?.["byoGestureBeat2Ack"] === true;
   const rawGlsm =
     overrides?.gestureEndpointUrl !== undefined
       ? overrides.gestureEndpointUrl
@@ -155,11 +157,17 @@ export function readStageEmbodimentConfig(
     gpuFreeVramGb: gpu.gpuFreeVramGb,
     gpuName: gpu.gpuName,
     audio2FaceEndpointUrl: rawA2f.trim(),
-    gestureEndpointUrl: rawGlsm.trim(),
+    gestureEndpointUrl:
+      overrides?.gestureEndpointUrl !== undefined
+        ? rawGlsm.trim()
+        : beat2Ack
+          ? rawGlsm.trim()
+          : "",
     ambientRelightingEnabled:
       overrides?.ambientRelightingEnabled !== undefined
         ? overrides.ambientRelightingEnabled
         : rec?.["ambientRelightingEnabled"] !== false,
+    prosodyChoreographyEnabled: rec?.["prosodyChoreographyEnabled"] !== false,
   };
 }
 

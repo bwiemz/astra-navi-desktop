@@ -670,6 +670,9 @@ export function registerDesktopIpc(deps: DesktopIpcDeps): void {
       if (kind !== "audio2face" && kind !== "gesturelsm") {
         return { ok: false, status: 400, bodyJson: "" };
       }
+      if (kind === "gesturelsm" && config.value.stage.byoGestureBeat2Ack !== true) {
+        return { ok: false, status: 403, bodyJson: "" };
+      }
       if (typeof bodyJson !== "string" || bodyJson.length === 0 || bodyJson.length > 128 * 1024) {
         return { ok: false, status: 413, bodyJson: "" };
       }

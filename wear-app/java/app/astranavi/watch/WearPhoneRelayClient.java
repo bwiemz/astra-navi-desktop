@@ -118,9 +118,9 @@ final class WearPhoneRelayClient {
                 context,
                 new RelayAttempt(
                         false,
-                        "queued-for-phone",
                         "phone-unreachable",
-                        "Open Astra Navi on your phone to continue.",
+                        "phone-unreachable",
+                        "Paired phone unreachable over Bluetooth — open Astra Navi on your phone to continue.",
                         env));
     }
 
@@ -251,9 +251,9 @@ final class WearPhoneRelayClient {
                 context,
                 new RelayAttempt(
                         false,
-                        "queued-bluetooth",
+                        "bluetooth-unavailable",
                         "phone-bt-offline",
-                        "Queued for paired phone Bluetooth relay (" + op + ")",
+                        "Phone Bluetooth relay not connected (" + op + ") — open Astra Navi on your paired phone or connect watch to Wi-Fi.",
                         env));
     }
 

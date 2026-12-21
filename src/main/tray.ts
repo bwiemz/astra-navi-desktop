@@ -48,6 +48,7 @@ export interface TrayDeps {
   windowTitle: string;
   mainWindow(): BaseWindow | null;
   brain(): Brain | null;
+  newConversation?: () => Promise<unknown>;
   reach(): Reach | null;
   initiative(): Initiative | null;
   voiceBackend(): VoiceBackend | null;
@@ -471,10 +472,9 @@ export function createTrayMenu(deps: TrayDeps): TrayMenu {
           label: "Start a new conversation",
           click: () => {
             deps.reach()?.forgetExchanges();
-            void deps
-              .brain()
-              ?.newConversation()
-              .catch((error: unknown) => console.error(error));
+            const brain = deps.brain();
+            const task = brain ? brain.newConversation() : deps.newConversation?.();
+            void Promise.resolve(task).catch((error: unknown) => console.error(error));
             deps.toldStopped(); // it stops her reply first
           },
         },

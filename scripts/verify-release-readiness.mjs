@@ -761,6 +761,48 @@ async function checkClaimsHonestyGate(root) {
   };
 }
 
+/** Verifies `electron-builder.yml` hooks `scripts/apply-electron-fuses.mjs` locking all 6 fuses. */
+async function checkElectronFusesConfig(root) {
+  const failures = [];
+  const builderPath = join(root, "electron-builder.yml");
+  const scriptPath = join(root, "scripts", "apply-electron-fuses.mjs");
+  if (!existsSync(builderPath)) {
+    failures.push("electron-builder.yml is missing.");
+  } else {
+    const builderYml = await readFile(builderPath, "utf8");
+    if (!/^afterPack:\s*scripts\/apply-electron-fuses\.mjs\s*$/m.test(builderYml)) {
+      failures.push("electron-builder.yml must set `afterPack: scripts/apply-electron-fuses.mjs`.");
+    }
+  }
+  if (!existsSync(scriptPath)) {
+    failures.push("scripts/apply-electron-fuses.mjs is missing.");
+  } else {
+    const scriptSrc = await readFile(scriptPath, "utf8");
+    const required = [
+      "[FuseV1Options.RunAsNode]: false",
+      "[FuseV1Options.EnableCookieEncryption]: true",
+      "[FuseV1Options.EnableNodeOptionsEnvironmentVariable]: false",
+      "[FuseV1Options.EnableNodeCliInspectArguments]: false",
+      "[FuseV1Options.EnableEmbeddedAsarIntegrityValidation]: true",
+      "[FuseV1Options.OnlyLoadAppFromAsar]: true",
+    ];
+    for (const needle of required) {
+      if (!scriptSrc.includes(needle)) {
+        failures.push(`scripts/apply-electron-fuses.mjs missing fuse setting: ${needle}`);
+      }
+    }
+  }
+  return {
+    id: "electron-fuses",
+    ok: failures.length === 0,
+    detail:
+      failures.length === 0
+        ? "electron-builder.yml wires scripts/apply-electron-fuses.mjs locking all 6 Electron security fuses."
+        : failures.join(" "),
+    failures,
+  };
+}
+
 /**
  * Runs all zero-network release-readiness checks against `rootDir`.
  * @param {{ rootDir?: string; env?: Record<string, string | undefined>; requireBuildOutput?: boolean; requireSigningEnv?: boolean }} [options]
@@ -782,6 +824,7 @@ export async function verifyReleaseReadiness(options = {}) {
     checkClaimsStaleAttestations(rootDir),
     checkModelCatalogPins(rootDir),
     checkClaimsHonestyGate(rootDir),
+    checkElectronFusesConfig(rootDir),
   ]);
 
   const passed = checks.filter((c) => c.ok).length;

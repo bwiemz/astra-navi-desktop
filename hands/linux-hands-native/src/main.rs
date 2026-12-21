@@ -18,7 +18,7 @@ const WATCH_INTERFACE: &str = "app.astranavi.HandsWatch";
 const MAX_LINE_BYTES: usize = 65_536;
 const MAX_JSON_DEPTH: usize = 32;
 const MAX_JSON_ITEMS: usize = 256;
-const MAX_STR_LEN: usize = 4096;
+const MAX_STR_LEN: usize = 60_000;
 pub(crate) const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug)]
@@ -365,10 +365,46 @@ pub(crate) fn id_json(id: Option<&JsonVal>) -> String {
 }
 
 fn is_valid_key_token(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 32
-        && !s.starts_with('-')
-        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    if s.is_empty() || s.len() > 32 {
+        return false;
+    }
+    if s.len() == 1 {
+        let b = s.as_bytes()[0];
+        return b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'+' | b'-'
+                    | b'='
+                    | b'['
+                    | b']'
+                    | b'\\'
+                    | b';'
+                    | b'\''
+                    | b','
+                    | b'.'
+                    | b'/'
+                    | b'`'
+            );
+    }
+    !s.starts_with('-') && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn xdotool_keysym_name(token: &str) -> String {
+    match token.to_ascii_lowercase().as_str() {
+        "+" | "plus" => "plus".to_string(),
+        "-" | "minus" => "minus".to_string(),
+        "=" | "equal" => "equal".to_string(),
+        "/" | "slash" => "slash".to_string(),
+        "." | "period" | "dot" => "period".to_string(),
+        "," | "comma" => "comma".to_string(),
+        ";" | "semicolon" => "semicolon".to_string(),
+        "'" | "apostrophe" => "apostrophe".to_string(),
+        "`" | "grave" => "grave".to_string(),
+        "[" | "bracketleft" => "bracketleft".to_string(),
+        "]" | "bracketright" => "bracketright".to_string(),
+        "\\" | "backslash" => "backslash".to_string(),
+        _ => token.to_string(),
+    }
 }
 
 fn wtype_modifier_name(token: &str) -> Option<&'static str> {
@@ -411,6 +447,18 @@ fn wtype_keysym_name(token: &str) -> String {
         "f10" => "F10".to_string(),
         "f11" => "F11".to_string(),
         "f12" => "F12".to_string(),
+        "+" | "plus" => "plus".to_string(),
+        "-" | "minus" => "minus".to_string(),
+        "=" | "equal" => "equal".to_string(),
+        "/" | "slash" => "slash".to_string(),
+        "." | "period" | "dot" => "period".to_string(),
+        "," | "comma" => "comma".to_string(),
+        ";" | "semicolon" => "semicolon".to_string(),
+        "'" | "apostrophe" => "apostrophe".to_string(),
+        "`" | "grave" => "grave".to_string(),
+        "[" | "bracketleft" => "bracketleft".to_string(),
+        "]" | "bracketright" => "bracketright".to_string(),
+        "\\" | "backslash" => "backslash".to_string(),
         _ => token.to_string(),
     }
 }
@@ -768,21 +816,78 @@ impl Drop for InputSessionGuard {
     }
 }
 
+const MAX_ID_PREFIX_BYTES: usize = 1024;
+
+pub(crate) fn extract_request_id_json(raw: &[u8]) -> String {
+    let slice = &raw[..raw.len().min(MAX_ID_PREFIX_BYTES)];
+    let needle = b"\"id\"";
+    let Some(pos) = slice.windows(needle.len()).position(|w| w == needle) else {
+        return "null".to_string();
+    };
+    let mut i = pos + needle.len();
+    while i < slice.len() && slice[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i >= slice.len() || slice[i] != b':' {
+        return "null".to_string();
+    }
+    i += 1;
+    while i < slice.len() && slice[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i >= slice.len() {
+        return "null".to_string();
+    }
+    if slice[i] == b'"' {
+        let start = i + 1;
+        let mut end = start;
+        while end < slice.len() {
+            if slice[end] == b'\\' {
+                end = end.saturating_add(2);
+                continue;
+            }
+            if slice[end] == b'"' {
+                if let Ok(s) = std::str::from_utf8(&slice[start..end]) {
+                    return json_escape(s);
+                }
+                return "null".to_string();
+            }
+            end += 1;
+        }
+        return "null".to_string();
+    }
+    let start = i;
+    if slice[i] == b'-' {
+        i += 1;
+    }
+    let digit_start = i;
+    while i < slice.len() && slice[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i > digit_start {
+        if let Ok(s) = std::str::from_utf8(&slice[start..i]) {
+            return s.to_string();
+        }
+    }
+    "null".to_string()
+}
+
 enum LineReadOutcome {
     Line(String),
-    TooLong,
+    TooLong(Vec<u8>),
     Eof,
 }
 
 fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<LineReadOutcome> {
     let mut buf: Vec<u8> = Vec::with_capacity(256);
+    let mut id_prefix: Vec<u8> = Vec::new();
     let mut too_long = false;
 
     loop {
         let available = reader.fill_buf()?;
         if available.is_empty() {
             if too_long {
-                return Ok(LineReadOutcome::TooLong);
+                return Ok(LineReadOutcome::TooLong(id_prefix));
             }
             if buf.is_empty() {
                 return Ok(LineReadOutcome::Eof);
@@ -795,13 +900,20 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result
             if !too_long {
                 if buf.len() + nl_idx > max_bytes {
                     too_long = true;
+                    if id_prefix.is_empty() {
+                        id_prefix.extend_from_slice(&buf[..buf.len().min(MAX_ID_PREFIX_BYTES)]);
+                    }
+                    if id_prefix.len() < MAX_ID_PREFIX_BYTES {
+                        let need = MAX_ID_PREFIX_BYTES - id_prefix.len();
+                        id_prefix.extend_from_slice(&available[..nl_idx.min(need)]);
+                    }
                 } else {
                     buf.extend_from_slice(&available[..nl_idx]);
                 }
             }
             reader.consume(nl_idx + 1);
             if too_long {
-                return Ok(LineReadOutcome::TooLong);
+                return Ok(LineReadOutcome::TooLong(id_prefix));
             }
             let s = String::from_utf8(buf)
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Invalid UTF-8 frame"))?;
@@ -812,6 +924,11 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result
         if !too_long {
             if buf.len() + len > max_bytes {
                 too_long = true;
+                id_prefix.extend_from_slice(&buf[..buf.len().min(MAX_ID_PREFIX_BYTES)]);
+                if id_prefix.len() < MAX_ID_PREFIX_BYTES {
+                    let need = MAX_ID_PREFIX_BYTES - id_prefix.len();
+                    id_prefix.extend_from_slice(&available[..len.min(need)]);
+                }
                 buf.clear();
             } else {
                 buf.extend_from_slice(available);
@@ -1124,7 +1241,11 @@ pub(crate) fn handle_request(req: &HashMap<String, JsonVal>, guard: &mut InputSe
                 );
             }
             if has_xdotool {
-                let combo = keys.join("+");
+                let combo = keys
+                    .iter()
+                    .map(|k| xdotool_keysym_name(k))
+                    .collect::<Vec<_>>()
+                    .join("+");
                 guard.mark_injected();
                 for _ in 0..times {
                     if let Err(err) =
@@ -1153,6 +1274,13 @@ pub(crate) fn handle_request(req: &HashMap<String, JsonVal>, guard: &mut InputSe
             format!(
                 "{{\"id\":{id_str},\"ok\":false,\"error\":{}}}",
                 json_escape("No native key injector (Wayland EIS, /dev/uinput, xdotool, or wtype) available.")
+            )
+        }
+        "read_selection" => {
+            let fields = guard.atspi.read_selection();
+            format!(
+                "{{\"id\":{id_str},\"ok\":true,\"switchOn\":{},{fields}}}",
+                guard.atspi.is_switch_on()
             )
         }
         "watch" => format!(
@@ -1215,9 +1343,10 @@ fn main() {
     loop {
         match read_bounded_line(&mut reader, MAX_LINE_BYTES) {
             Ok(LineReadOutcome::Eof) => break,
-            Ok(LineReadOutcome::TooLong) => {
+            Ok(LineReadOutcome::TooLong(prefix)) => {
+                let req_id = extract_request_id_json(&prefix);
                 emit(&format!(
-                    "{{\"id\":null,\"ok\":false,\"error\":\"Input frame exceeded {MAX_LINE_BYTES} byte limit.\"}}"
+                    "{{\"id\":{req_id},\"ok\":false,\"error\":\"Input frame exceeded {MAX_LINE_BYTES} byte limit.\"}}"
                 ));
             }
             Ok(LineReadOutcome::Line(raw)) => {
@@ -1234,8 +1363,9 @@ fn main() {
                         }
                     }
                     Err(err) => {
+                        let req_id = extract_request_id_json(trimmed.as_bytes());
                         emit(&format!(
-                            "{{\"id\":null,\"ok\":false,\"error\":{}}}",
+                            "{{\"id\":{req_id},\"ok\":false,\"error\":{}}}",
                             json_escape(&err)
                         ));
                     }
@@ -1265,7 +1395,7 @@ mod tests {
         payload.push_str("{\"id\":1,\"op\":\"ping\"}\n");
         let mut cursor = Cursor::new(payload.into_bytes());
         match read_bounded_line(&mut cursor, 64).unwrap() {
-            LineReadOutcome::TooLong => {}
+            LineReadOutcome::TooLong(_) => {}
             _ => panic!("expected TooLong"),
         }
         match read_bounded_line(&mut cursor, 64).unwrap() {
@@ -1334,5 +1464,29 @@ mod tests {
             build_wtype_args(&["escape".to_string()], 1),
             vec!["-k", "Escape"]
         );
+    }
+
+    #[test]
+    fn preserves_reply_id_on_overlong_lines_and_handles_punctuation_shortcuts() {
+        let long_payload = format!("{{\"id\":\"req-42\",\"op\":\"fill\",\"text\":\"{}\"}}\n", "x".repeat(200));
+        let mut cursor = Cursor::new(long_payload.into_bytes());
+        match read_bounded_line(&mut cursor, 64).unwrap() {
+            LineReadOutcome::TooLong(prefix) => assert_eq!(extract_request_id_json(&prefix), "\"req-42\""),
+            _ => panic!("expected TooLong"),
+        }
+        assert_eq!(extract_request_id_json(br#"{"id": 99, "op": "x"}"#), "99");
+        assert!(is_valid_key_token("+"));
+        assert!(is_valid_key_token("-"));
+        assert!(is_valid_key_token("/"));
+        assert!(!is_valid_key_token("--clearmodifiers"));
+        assert_eq!(xdotool_keysym_name("+"), "plus");
+        assert_eq!(xdotool_keysym_name("/"), "slash");
+        assert_eq!(wtype_keysym_name("+"), "plus");
+        assert_eq!(wtype_keysym_name("-"), "minus");
+
+        let mut guard = InputSessionGuard::new(false);
+        let sel = JsonParser::new(r#"{"id":7,"op":"read_selection"}"#).parse_root().unwrap();
+        let resp = handle_request(sel.as_obj().unwrap(), &mut guard);
+        assert!(resp.contains("\"id\":7") && resp.contains("\"ok\":true"), "{resp}");
     }
 }

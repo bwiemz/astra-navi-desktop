@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   # A change to anything under plugins/ must come with a signature by the release key
   # (docs/RELEASING.md). The key is not here: this checks against its public half, pinned in
@@ -13,8 +16,8 @@ jobs:
   verify-plugins:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "24"
           cache: npm
@@ -27,9 +30,9 @@ jobs:
   verify-linux:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "24"
           cache: npm
@@ -221,7 +224,7 @@ jobs:
       - name: Run pure-JS Quint executable state-machine verification (>= 10,000 traces, zero JVM)
         run: node scripts/verify-formal-quint.mjs
       - name: Cache pinned Verus CLI release & toolchain
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
             ~/.cache/astra-verus
@@ -274,9 +277,9 @@ jobs:
       matrix:
         shard: [1, 2, 3]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "24"
           cache: npm
@@ -371,9 +374,9 @@ jobs:
   verify-windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "24"
           cache: npm
@@ -479,9 +482,9 @@ jobs:
       matrix:
         shard: [1, 2, 3]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "24"
           cache: npm
@@ -557,9 +560,9 @@ jobs:
   win-hands-native:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
         with:
           dotnet-version: "9.0.x"
 
@@ -653,7 +656,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "win_hands.ps1 -Serve exited $LASTEXITCODE" }
           if (-not ($out | Select-String '"ok":true')) { throw "win_hands.ps1 -Serve did not answer: $out" }
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: win-hands-native-win-x64
           path: dist/win-hands-native/win-hands.exe
@@ -669,7 +672,7 @@ jobs:
       run:
         working-directory: ios-app
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - run: swift --version
       - run: swift build
       - run: swift test
@@ -683,7 +686,7 @@ jobs:
       run:
         working-directory: hands/darwin-hands-native
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - run: swift --version
       - run: swift build
       - run: swift test
@@ -709,7 +712,7 @@ jobs:
       run:
         working-directory: ios-app
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - run: xcodebuild -version
       - name: List the package's schemes
         run: xcodebuild -list
@@ -728,14 +731,14 @@ jobs:
   verify-android:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "24"
           cache: npm
       - run: npm ci --ignore-scripts
       - name: Cache Android SDK & Temurin JDK
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/.local/share/astra-navi-android
           key: ${{ runner.os }}-android-sdk-${{ hashFiles('scripts/setup-android.sh') }}
@@ -758,10 +761,30 @@ jobs:
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "24"
           cache: npm
       - run: npm ci
       - run: npm run check:model-sizes
+
+  perf-budgets:
+    runs-on: ubuntu-latest
+    env:
+      ASTRA_STRICT_PERF_BUDGETS: "1"
+      ONNXRUNTIME_NODE_INSTALL_CUDA: skip
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+          cache: npm
+      - run: npm ci
+      - name: Run strict single-worker performance budget suite
+        run: >
+          npx vitest run --maxWorkers=1 --fileParallelism=false
+          tests/v71ProvenanceHippoRag.test.ts
+          tests/contextFolding.test.ts
+          tests/dataRoutingPolicy.test.ts
+          tests/auditSecurityAndHonesty.test.ts

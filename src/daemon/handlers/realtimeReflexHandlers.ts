@@ -309,6 +309,7 @@ export function createRealtimeReflexHandlers(
   const getStatus = async (): Promise<RealtimeReflexStatusView> => {
     const vaultLocked = deps.isLocked();
     const cfg = readConfigReflex();
+    nightWatch.setEnabled(cfg.nightWatchEnabled && !estopActive);
     const gov = deps.getResourceGovernor();
     const govReflex = gov?.getReflexResourceStatus();
     const substrate = readLiveTrack1Substrate();
@@ -475,6 +476,7 @@ export function createRealtimeReflexHandlers(
     }
     if (typeof req.nightWatchEnabled === "boolean") {
       nextPatch["nightWatchEnabled"] = req.nightWatchEnabled;
+      nightWatch.setEnabled(req.nightWatchEnabled && !estopActive);
     }
     if (typeof req.simulateAntiCheatLock === "boolean") {
       simulatedAntiCheatLock = req.simulateAntiCheatLock;

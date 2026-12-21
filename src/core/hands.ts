@@ -927,11 +927,34 @@ function restoreAccessibilitySwitch(): void {
 }
 
 /** Splits "ctrl+shift+s" into its keys. A lone "+" is the plus key itself. */
+const LITERAL_PUNCT_NAMES: Readonly<Record<string, string>> = {
+  "+": "plus",
+  "-": "minus",
+  "=": "equal",
+  "/": "slash",
+  ".": "period",
+  ",": "comma",
+  ";": "semicolon",
+  "'": "apostrophe",
+  "`": "grave",
+  "[": "bracketleft",
+  "]": "bracketright",
+  "\\": "backslash",
+};
+
 export function parseKeys(written: string): string[] {
   const text = written.trim().toLowerCase();
+  if (!text) return [];
   if (text === "+") return ["="];
-  return text
+  // Protect literal "+" key tokens (e.g. "ctrl++", "ctrl + +") so splitting on "+"
+  // separators never drops the main key and leaves a bare modifier.
+  const sentinel = "\u0000plus\u0000";
+  const normalized = text
+    .replace(/\+\s*\+(?=\s*$|\s*\+|\s+)/g, `+${sentinel}`)
+    .replace(/^\+\s*(?=\+)/, sentinel);
+  return normalized
     .split(/\s*\+\s*|\s+/)
     .map((key) => key.trim())
-    .filter((key) => key.length > 0);
+    .filter((key) => key.length > 0)
+    .map((key) => (key === sentinel ? "plus" : (LITERAL_PUNCT_NAMES[key] ?? key)));
 }

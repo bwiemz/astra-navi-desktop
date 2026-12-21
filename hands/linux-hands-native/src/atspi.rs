@@ -2356,6 +2356,169 @@ impl AtspiSession {
             rehearsed: false,
         })
     }
+
+    /// Reads the active foreground selection over AT-SPI2 without toggling the switch,
+    /// injecting input, or reading password/protected controls (fail-closed).
+    pub fn read_selection(&mut self) -> String {
+        let conn = match self.ensure_connection() {
+            Ok(c) => c,
+            Err(_) => return "\"none\":\"not-on-bus\"".to_string(),
+        };
+        let apps = atspi_get_children(
+            conn,
+            "org.a11y.atspi.Registry",
+            "/org/a11y/atspi/accessible/root",
+        );
+        if apps.is_empty() {
+            return "\"none\":\"not-on-bus\"".to_string();
+        }
+        let mut active_app: Option<(String, String, String, i64, String)> = None;
+        for (app_bus, app_path) in apps {
+            let frames = atspi_get_children(conn, &app_bus, &app_path);
+            for (f_bus, f_path) in frames {
+                let Ok(st) = atspi_get_state(conn, &f_bus, &f_path) else {
+                    continue;
+                };
+                if st.has(STATE_ACTIVE) {
+                    let app_name = atspi_get_name(conn, &app_bus, &app_path);
+                    let pid = atspi_get_pid(conn, &app_bus).unwrap_or(-1);
+                    let kit_raw = atspi_get_toolkit(conn, &app_bus)
+                        .map(|(n, _)| n.to_ascii_lowercase())
+                        .unwrap_or_default();
+                    let app_lc = app_name.to_ascii_lowercase();
+                    let toolkit = if app_lc.contains("konsole") {
+                        "konsole"
+                    } else if app_lc.contains("firefox") {
+                        "firefox"
+                    } else if app_lc.contains("chrom") || app_lc.contains("brave") || app_lc.contains("edge") {
+                        "chrome"
+                    } else if kit_raw.contains("gtk") {
+                        "gtk"
+                    } else if kit_raw.contains("qt") {
+                        "qt"
+                    } else {
+                        "other"
+                    };
+                    active_app = Some((f_bus, f_path, app_name, pid, toolkit.to_string()));
+                    break;
+                }
+            }
+            if active_app.is_some() {
+                break;
+            }
+        }
+        let Some((frame_bus, frame_path, app_name, pid, toolkit)) = active_app else {
+            return "\"none\":\"no-focus\"".to_string();
+        };
+
+        let mut stack: Vec<(String, String, usize)> = vec![(frame_bus, frame_path, 0)];
+        let mut visited: HashSet<(String, String)> = HashSet::new();
+        let mut saw_protected = false;
+        while let Some((bus, path, depth)) = stack.pop() {
+            if visited.len() >= MAX_VISITED || depth > MAX_DEPTH {
+                break;
+            }
+            if !visited.insert((bus.clone(), path.clone())) {
+                continue;
+            }
+            let Ok(role) = atspi_get_role(conn, &bus, &path) else {
+                continue;
+            };
+            let Ok(states) = atspi_get_state(conn, &bus, &path) else {
+                continue;
+            };
+            let attrs = atspi_get_attributes(conn, &bus, &path);
+            let is_sensitive = is_password_or_protected(role, &states)
+                || has_protected_attributes(&attrs);
+            if is_sensitive {
+                if states.has(STATE_FOCUSED) {
+                    saw_protected = true;
+                }
+                continue;
+            }
+            if is_text_role(role) || states.has(STATE_EDITABLE) || states.has(STATE_FOCUSED) {
+                let label = atspi_get_label(conn, &bus, &path);
+                if is_sensitive_control_name(&label) {
+                    if states.has(STATE_FOCUSED) {
+                        saw_protected = true;
+                    }
+                    continue;
+                }
+                if let Ok(n_sel) = conn
+                    .call(
+                        &bus,
+                        &path,
+                        "org.a11y.atspi.Text",
+                        "GetNSelections",
+                        "",
+                        &[],
+                    )
+                    .and_then(|r| DbusReader::new(&r.body, r.is_be).read_i32())
+                {
+                    if n_sel > 0 {
+                        if let Ok((start, end)) = conn
+                            .call(
+                                &bus,
+                                &path,
+                                "org.a11y.atspi.Text",
+                                "GetSelection",
+                                "i",
+                                &{
+                                    let mut w = DbusWriter::new();
+                                    w.write_i32(0);
+                                    w.into_bytes()
+                                },
+                            )
+                            .and_then(|r| {
+                                let mut dr = DbusReader::new(&r.body, r.is_be);
+                                Ok((dr.read_i32()?, dr.read_i32()?))
+                            })
+                        {
+                            if end > start && start >= 0 {
+                                let capped_end = end.min(start.saturating_add(MAX_TEXT_CHARS as i32));
+                                if let Ok(text) = conn
+                                    .call(
+                                        &bus,
+                                        &path,
+                                        "org.a11y.atspi.Text",
+                                        "GetText",
+                                        "ii",
+                                        &{
+                                            let mut w = DbusWriter::new();
+                                            w.write_i32(start);
+                                            w.write_i32(capped_end);
+                                            w.into_bytes()
+                                        },
+                                    )
+                                    .and_then(|r| DbusReader::new(&r.body, r.is_be).read_string())
+                                {
+                                    if !text.trim().is_empty() {
+                                        let cut = end > capped_end;
+                                        return format!(
+                                            "\"text\":{},\"toolkit\":{},\"app\":{},\"pid\":{pid},\"start\":{start},\"end\":{end},\"cut\":{cut}",
+                                            json_escape(&text),
+                                            json_escape(&toolkit),
+                                            json_escape(&app_name),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if depth < MAX_DEPTH {
+                for child in atspi_get_children(conn, &bus, &path)
+                    .into_iter()
+                    .take(MAX_CHILDREN_PER_NODE)
+                {
+                    stack.push((child.0, child.1, depth + 1));
+                }
+            }
+        }
+        let _ = saw_protected;
+        "\"none\":\"no-selection\"".to_string()
+    }
 }
 
 impl Drop for AtspiSession {

@@ -1629,6 +1629,9 @@ async function applyState(state: AppState): Promise<void> {
         document.body.dataset["ambientRelighting"] = relTelemetry.enabled ? "on" : "off";
       }
     }
+    if (typeof emb.prosodyChoreographyEnabled === "boolean") {
+      stage?.setProsodyChoreographyEnabled?.(emb.prosodyChoreographyEnabled);
+    }
     if (typeof emb.neuralFaceGesture === "boolean") {
       stage?.configureNeuralFaceGesture?.({
         userOptIn: emb.neuralFaceGesture,

@@ -71,6 +71,7 @@ function textInput(id: string, value: string, placeholder: string, onInput: (v: 
   input.id = id;
   input.type = "text";
   input.placeholder = placeholder;
+  input.setAttribute("aria-label", placeholder || id);
   input.value = value;
   input.addEventListener("input", () => onInput(input.value));
   return input;
@@ -328,6 +329,7 @@ export function renderWorkbenchHomeClusterPanel(
   );
   const backendSel = document.createElement("select");
   backendSel.id = "hc-peer-backend";
+  backendSel.setAttribute("aria-label", "Cluster peer backend");
   for (const [value, label] of Object.entries(BACKEND_LABEL)) {
     const opt = document.createElement("option");
     opt.value = value;
@@ -341,6 +343,7 @@ export function renderWorkbenchHomeClusterPanel(
 
   const roleSel = document.createElement("select");
   roleSel.id = "hc-peer-role";
+  roleSel.setAttribute("aria-label", "Cluster peer role");
   for (const role of ["primary", "worker", "standby"] as const) {
     const opt = document.createElement("option");
     opt.value = role;

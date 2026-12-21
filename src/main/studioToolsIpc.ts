@@ -257,6 +257,7 @@ export function buildPolicyComposerSnapshot(
     title: EXPERIMENTAL_OPTION_DESCRIPTIONS[key].title,
     summary: EXPERIMENTAL_OPTION_DESCRIPTIONS[key].summary,
     riskTier: EXPERIMENTAL_OPTION_DESCRIPTIONS[key].riskTier,
+    wiredToRuntime: EXPERIMENTAL_OPTION_DESCRIPTIONS[key].wiredToRuntime,
     enabled: cfg.tier10[key],
   }));
 
@@ -476,6 +477,13 @@ export function createStudioToolsIpc(deps: StudioToolsDeps): StudioToolsIpcContr
         if (!(flag in EXPERIMENTAL_OPTION_DESCRIPTIONS)) {
           return { ok: false, message: `Unknown experimental flag "${String(flag)}".` };
         }
+        const meta = EXPERIMENTAL_OPTION_DESCRIPTIONS[flag];
+        if (!meta.wiredToRuntime && enabled) {
+          return {
+            ok: false,
+            message: `${meta.title} is not wired in this build and cannot be enabled yet.`,
+          };
+        }
         await deps.config.update({
           tier10: {
             ...deps.config.value.tier10,
@@ -487,7 +495,7 @@ export function createStudioToolsIpc(deps: StudioToolsDeps): StudioToolsIpcContr
         }
         return {
           ok: true,
-          message: `${EXPERIMENTAL_OPTION_DESCRIPTIONS[flag].title} ${enabled ? "enabled" : "disabled"}.`,
+          message: `${meta.title} ${enabled ? "enabled" : "disabled"}.`,
         };
       },
     );

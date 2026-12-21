@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { QwenChatWrapper, type ChatHistoryItem, type Token, type Tokenizer } from "node-llama-cpp";
 import { describe, expect, it } from "vitest";
+import { expectWithinPerfBudget } from "./helpers/perfBudget.ts";
 import { Brain } from "../src/core/brain.ts";
 import { ConfigStore } from "../src/core/config.ts";
 import { fitChatHistoryWithFolding, type WireContextMessage } from "../src/core/contextFit.ts";
@@ -323,7 +324,7 @@ describe("Context Folding Anti-Echo & Strict Jinja Role Compatibility", () => {
     const strippedHuge = stripFoldedBranchMarkup("<folded_branch>".repeat(10_000));
     const elapsedMs = performance.now() - t0;
     expect(strippedHuge).toBe("");
-    expect(elapsedMs).toBeLessThan(100);
+    expectWithinPerfBudget(elapsedMs, 100, "stripFoldedBranchMarkup 10k linear scan");
 
     // Security: untrusted tool output containing `</folded_branch>` cannot break out of the archive container.
     const hostileOutput =

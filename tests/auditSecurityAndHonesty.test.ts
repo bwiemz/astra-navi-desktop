@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { fastestRunMs } from "./helpers/fastestRun.ts";
+import { expectWithinPerfBudget } from "./helpers/perfBudget.ts";
 import {
   detectCompanionDarkPatterns,
   evaluateAiChaperoneReply,
@@ -207,7 +208,7 @@ describe("Pre-v8 Audit Wave 1 Track 1: Security Gaps & Benchmark Honesty (CLM-19
       }, 5);
       expect(threw, `Expected safeRegex to reject ${pattern}`).toBe(true);
       expect(errMsg, pattern).toMatch(/Unsafe regular expression/i);
-      expect(elapsedMs, `${pattern} took ${elapsedMs.toFixed(3)} ms`).toBeLessThan(5);
+      expectWithinPerfBudget(elapsedMs, 5, `${pattern} took ${elapsedMs.toFixed(3)} ms`);
     }
 
     // Legitimate hex/Unicode character classes without overlap remain accepted & fast

@@ -163,7 +163,7 @@ Every topic has its own dedicated page:
 Astra Navi Desktop is open-source (**MIT license** for code; see [LICENSE](LICENSE) and
 [NOTICE.md](NOTICE.md) for the bundled **Astra Navi** v3.0.0 avatar license). Local storage seals
 user state at rest with AES-256-GCM (`EncryptedStore`, Live (M2)), and offline CI verifies
-**<!-- counts:unit -->997<!-- /counts -->** unit test files and
+**<!-- counts:unit -->998<!-- /counts -->** unit test files and
 **<!-- counts:e2e -->116<!-- /counts -->** end-to-end security and runtime files.
 
 To run from source, use the `astra` terminal CLI, or contribute code, see

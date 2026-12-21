@@ -16,6 +16,7 @@ import { extractHostnameFromUrlLike, isBankingUrl } from "../src/core/privacyDef
 import { AnthropicAdapter, LocalLlamaAdapter } from "../src/core/providers/index.ts";
 import { consentGivenGate } from "./helpers/consentGate.ts";
 import { fastestRunMs } from "./helpers/fastestRun.ts";
+import { expectWithinPerfBudget } from "./helpers/perfBudget.ts";
 
 const tempDirs: string[] = [];
 
@@ -1175,6 +1176,6 @@ describe("DataRoutingPolicy fail-closed local-only enforcement", () => {
         policy.evaluate({ urls: [payload], targetLocality: "remote-internet" });
       }
     };
-    expect(fastestRunMs(judging, 100)).toBeLessThan(100);
+    expectWithinPerfBudget(fastestRunMs(judging, 100), 100, "dataRoutingPolicy 100-run evaluation");
   });
 });

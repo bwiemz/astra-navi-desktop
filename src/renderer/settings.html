@@ -85,6 +85,7 @@
           type="password"
           maxlength="512"
           placeholder="Enter recovery passphrase or ANRK1-… recovery key"
+          aria-label="Recovery passphrase or ANRK1 recovery key"
           autocomplete="off"
         />
         <input
@@ -110,6 +111,7 @@
             type="text"
             maxlength="16"
             placeholder="Type RESET to confirm"
+            aria-label="Type RESET to confirm quarantining locked data"
             autocomplete="off"
           />
           <button id="enc-quarantine-submit" type="button" class="danger">
@@ -131,10 +133,18 @@
       </div>
     </div>
 
-    <section id="onboarding-wizard" class="wizard-overlay" hidden aria-label="Guided setup wizard">
+    <section
+      id="onboarding-wizard"
+      class="wizard-overlay"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="wiz-dialog-title"
+      tabindex="-1"
+      hidden
+    >
       <div class="wizard-card">
         <header class="wizard-head">
-          <h2>Astra Navi Guided Setup</h2>
+          <h2 id="wiz-dialog-title">Astra Navi Guided Setup</h2>
           <p id="wiz-step-indicator" class="why">Step 1 of 4</p>
         </header>
 
@@ -149,7 +159,7 @@
           <p id="wiz-disk-status" class="why" role="status"></p>
           <div class="row">
             <span class="what">Brain tier</span>
-            <select id="wiz-brain-select"></select>
+            <select id="wiz-brain-select" aria-label="Brain tier"></select>
             <button id="wiz-use-recommended" type="button">Download &amp; Prepare Brain</button>
             <button id="wiz-hw-refresh" type="button" class="quiet">Re-probe</button>
           </div>
@@ -186,7 +196,7 @@
           </label>
           <div class="row">
             <span class="what">Voice preset</span>
-            <select id="wiz-voice"></select>
+            <select id="wiz-voice" aria-label="Voice preset"></select>
             <button id="wiz-voice-preview" type="button">Play sample</button>
             <span id="wiz-voice-status" class="why" role="status"></span>
           </div>
@@ -647,8 +657,8 @@
         </label>
         <div class="row">
           <span class="what">Local API bind</span>
-          <input id="listener-localapi-host" type="text" maxlength="120" value="127.0.0.1" />
-          <input id="listener-localapi-port" type="number" min="0" max="65535" value="47822" />
+          <input id="listener-localapi-host" type="text" maxlength="120" value="127.0.0.1" aria-label="Local API bind host" />
+          <input id="listener-localapi-port" type="number" min="0" max="65535" value="47822" aria-label="Local API bind port" />
           <button id="listener-localapi-gen" type="button">Generate token</button>
           <button id="listener-localapi-clear" type="button" class="danger">Clear token</button>
         </div>
@@ -660,8 +670,8 @@
         </label>
         <div class="row">
           <span class="what">MCP bind</span>
-          <input id="listener-mcp-host" type="text" maxlength="120" value="127.0.0.1" />
-          <input id="listener-mcp-port" type="number" min="0" max="65535" value="47823" />
+          <input id="listener-mcp-host" type="text" maxlength="120" value="127.0.0.1" aria-label="MCP server bind host" />
+          <input id="listener-mcp-port" type="number" min="0" max="65535" value="47823" aria-label="MCP server bind port" />
           <button id="listener-mcp-gen" type="button">Generate token</button>
           <button id="listener-mcp-clear" type="button" class="danger">Clear token</button>
         </div>
@@ -678,8 +688,8 @@
         </label>
         <div class="row">
           <span class="what">A2A bind</span>
-          <input id="listener-a2a-host" type="text" maxlength="120" value="127.0.0.1" />
-          <input id="listener-a2a-port" type="number" min="0" max="65535" value="47824" />
+          <input id="listener-a2a-host" type="text" maxlength="120" value="127.0.0.1" aria-label="A2A transport bind host" />
+          <input id="listener-a2a-port" type="number" min="0" max="65535" value="47824" aria-label="A2A transport bind port" />
           <button id="listener-a2a-gen" type="button">Generate token</button>
           <button id="listener-a2a-clear" type="button" class="danger">Clear token</button>
         </div>
@@ -696,8 +706,8 @@
         </label>
         <div class="row">
           <span class="what">Wyoming bind</span>
-          <input id="listener-wyoming-host" type="text" maxlength="120" value="127.0.0.1" />
-          <input id="listener-wyoming-port" type="number" min="0" max="65535" value="10700" />
+          <input id="listener-wyoming-host" type="text" maxlength="120" value="127.0.0.1" aria-label="Wyoming voice bridge bind host" />
+          <input id="listener-wyoming-port" type="number" min="0" max="65535" value="10700" aria-label="Wyoming voice bridge bind port" />
           <button id="listener-wyoming-gen" type="button">Generate token</button>
           <button id="listener-wyoming-clear" type="button" class="danger">Clear token</button>
         </div>
