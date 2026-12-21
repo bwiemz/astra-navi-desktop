@@ -4,7 +4,6 @@ import { existsSync } from "node:fs";
 import { lstat } from "node:fs/promises";
 import { totalmem } from "node:os";
 import { basename, dirname, resolve } from "node:path";
-import { performance } from "node:perf_hooks";
 import {
   DEFAULT_EXECUTION_ENGINE_PROFILE,
   isExecutionEngineProfileId,
@@ -48,10 +47,7 @@ import {
 } from "./providers/types.ts";
 import { sameOriginRedirectsOnly } from "./sameOriginFetch.ts";
 import { tryComputeVerifiedBaseModelSha256 } from "./sdftEpochManager.ts";
-import {
-  DEFAULT_MAX_TOOL_STEPS,
-  type SharedModelStepResult,
-} from "./sharedToolLoop.ts";
+import type { SharedModelStepResult } from "./sharedToolLoop.ts";
 import {
   Slot0ThinkingFlushGuard,
   type Slot0FlushGuardSnapshot,
@@ -65,7 +61,6 @@ import {
 import {
   allocateLoopbackPort,
   buildManagedLlamaServerArgs as buildManagedLlamaServerArgsImpl,
-  clearLlamaServerCapabilityCache,
   hasSafeNonSymlinkControlVectorPath,
   isSafeControlVectorGgufPath as isSafeControlVectorGgufPathImpl,
   normalizeCpuMoeLayers,
@@ -94,130 +89,64 @@ import {
 import {
   hotSwapLlamaServerLoraAdapter,
   hotUnloadLlamaServerLoraAdapters,
-  PROJECT_LORA_HOTSWAP_TARGET_MS,
   type LoraHotSwapResult,
   type LoraHotUnloadResult,
 } from "./llamaServerBackend/loraHotSwap.ts";
 import {
-  buildMultimodalUserContent,
   checkOmniInferenceModelLicense,
   createOmniAudioEnvelope as createOmniAudioEnvelopeImpl,
-  isOmniAudioCapableModel,
   isQwen3OmniThinkerModel,
-  MAX_OMNI_AUDIO_DURATION_MS,
-  MAX_OMNI_AUDIO_WAV_BYTES,
-  QWEN3_OMNI_AUT_ENCODER_SCRATCH_BYTES,
-  QWEN3_OMNI_THINKER_DEFAULT_WEIGHTS_BYTES,
-  QWEN3_OMNI_THINKER_MMPROJ_BYTES,
-  QWEN3_TTS_06B_GPU_VRAM_BYTES,
   validateOmniAudioEnvelope as validateOmniAudioEnvelopeImpl,
-  type OmniModelLicenseCheck,
 } from "./llamaServerBackend/omniAudio.ts";
 import {
-  estimateAsymmetricKvMiB,
   estimateManagedLlamaResourceFootprint,
   resolveDefaultCacheRamMb,
   resolveQwen3OmniThinkerLaunchPlan as resolveQwen3OmniThinkerLaunchPlanImpl,
-  type Qwen3OmniThinkerLaunchPlanInput,
-  type Qwen3OmniThinkerLaunchPlanResult,
 } from "./llamaServerBackend/resourceFootprint.ts";
 import {
-  buildSlot0PrewarmPayload,
-  computeSlot0PrewarmFingerprint,
+  executeManagedLlamaAotWarmup,
+  executeManagedLlamaYieldGpu,
   executeSlot0PrefixPrewarm,
+  waitForManagedLlamaHealth,
   type Slot0PrewarmHost,
 } from "./llamaServerBackend/slotPrewarm.ts";
+import { resolveAndVerifyPreSpawnDraft } from "./llamaServerBackend/speculativeAndBatch.ts";
 import {
-  hasVramHeadroomForGpuSpeculation,
-  PERF_ENGINE_DEFAULTS,
-  resolveAndVerifyPreSpawnDraft,
-  resolveAutoLosslessSpeculativePlan,
-  resolvePrefillBatchAndCacheReuseArgs,
-  verifyManagedDraftModelFile,
-  type AutoSpeculativePlanInput,
-  type AutoSpeculativePlanResult,
-  type DraftModelVerificationResult,
-  type PrefillBatchAndCacheReuseResolution,
-} from "./llamaServerBackend/speculativeAndBatch.ts";
-import {
-  buildStaticBasePrefixSlotFileName,
-  canUseStaticBasePrefixCache,
   evaluateUnifiedEnginePromotionGate as evaluateUnifiedEnginePromotionGateImpl,
   extractExtendedManagedLlamaConfig as extractExtendedManagedLlamaConfigImpl,
-  isDeltaNetRecurrentModel,
   resolveManagedLlamaAutoConfig as resolveManagedLlamaAutoConfigImpl,
   resolveStaticBasePrefixCacheDir,
-  STATIC_BASE_PREFIX_FORBIDDEN_PATTERNS,
-  STATIC_BASE_PREFIX_SLOT_FILE_RE,
-  UNIFIED_ENGINE_PROMOTION_THRESHOLDS,
   validateStaticBasePrefixPrompt,
   wipeStaticBasePrefixCacheDir,
-  type StaticBasePrefixCacheDirOptions,
-  type StaticBasePrefixPromptCheck,
-  type UnifiedEnginePromotionGateInput,
-  type UnifiedEnginePromotionGateResult,
 } from "./llamaServerBackend/staticPrefixCache.ts";
 import {
-  CHAT_SLOT_ID,
-  DEFAULT_ACTIVE_TURN_DRAIN_MS,
   DEFAULT_IDLE_UNLOAD_MS,
   DEFAULT_KILL_TIMEOUT_MS,
-  DEFAULT_LLAMA_REPEAT_LAST_N,
-  DEFAULT_LLAMA_REPEAT_PENALTY,
   DEFAULT_MANAGED_LLAMA_SERVER_CONFIG,
-  DEFAULT_MID_CHAT_YIELD_GRACE_MS,
-  DEFAULT_REASONING_BUDGET,
-  DEFAULT_REASONING_BUDGET_MESSAGE,
   DEFAULT_REQUEST_TIMEOUT_MS,
-  DEFAULT_STARTUP_TIMEOUT_MS,
   DEFAULT_YIELD_COOLDOWN_MS,
   ESTIMATED_UNIFIED_CUDA_SAVED_MB,
-  FIRST_PERSON_WORDS,
   LOOPBACK_LLAMA_HOST,
   MAX_STDERR_TAIL_CHARS,
   STATELESS_SLOT_ID as STATELESS_SLOT_ID_IMPL,
-  WORD_LOGIT_BIAS_CARRIER_BRAND,
-  type AsymmetricKvEstimate,
-  type ExecFileHelpFn,
   type LlamaServerCapabilities,
-  type ManagedLlamaAutoResolution,
   type ManagedLlamaChatStepInput,
   type ManagedLlamaMultimodalRequest,
-  type ManagedLlamaResourceFootprint,
-  type ManagedLlamaResourceFootprintInput,
-  type ManagedLlamaServerArgsInput,
   type ManagedLlamaServerBackendOptions,
   type ManagedLlamaServerConfig,
   type ManagedLlamaServerStatus,
-  type ManagedLlamaSessionPromptOptions,
   type ManagedLlamaSpawnFn,
-  type ManagedLlamaStepTelemetry,
   type ManagedLlamaYieldOptions,
   type ManagedLlamaYieldResult,
-  type OmniAudioSource,
   type OmniAudioTransportEnvelope,
-  type OmniAudioValidationResult,
-  type OpenAiImageUrlPart,
-  type OpenAiInputAudioPart,
-  type OpenAiMultimodalContentPart,
-  type OpenAiTextPart,
   type PostChatCompletionOptions,
-  type ResolvedManagedLoraSpec,
   type RunningConnection,
   type Slot0PrewarmProvider,
   type Slot0PrewarmResult,
   type Slot0PrewarmSpec,
-  type TokenLogprobEntry,
   type WordLogitBias,
-  type WordLogitBiasCarrier,
 } from "./llamaServerBackend/types.ts";
-import {
-  createWordLogitBiasCarrier,
-  redactToken,
-  resolvePromptBiasInput,
-  StreamingThinkStripper,
-  stripThinkingBlocks,
-} from "./llamaServerBackend/wireAndThinking.ts";
+import { redactToken } from "./llamaServerBackend/wireAndThinking.ts";
 
 /**
  * Opt-In Managed Loopback `llama-server` Unified LLM + Vision Backend (`R-7`).
@@ -250,106 +179,119 @@ export const STATELESS_SLOT_ID = STATELESS_SLOT_ID_IMPL;
 export const validateControlVectorLayerRange = validateControlVectorLayerRangeImpl;
 export const validateOmniAudioEnvelope = validateOmniAudioEnvelopeImpl;
 
+export { DEFAULT_MAX_TOOL_STEPS } from "./sharedToolLoop.ts";
+export {
+  clearLlamaServerCapabilityCache,
+  probeLlamaServerCapabilities,
+} from "./llamaServerBackend/capabilitiesAndArgs.ts";
+export {
+  hotSwapLlamaServerLoraAdapter,
+  hotUnloadLlamaServerLoraAdapters,
+  PROJECT_LORA_HOTSWAP_TARGET_MS,
+  type LoraHotSwapResult,
+  type LoraHotUnloadResult,
+} from "./llamaServerBackend/loraHotSwap.ts";
 export {
   buildMultimodalUserContent,
+  checkOmniInferenceModelLicense,
+  isOmniAudioCapableModel,
+  isQwen3OmniThinkerModel,
+  MAX_OMNI_AUDIO_DURATION_MS,
+  MAX_OMNI_AUDIO_WAV_BYTES,
+  QWEN3_OMNI_AUT_ENCODER_SCRATCH_BYTES,
+  QWEN3_OMNI_THINKER_DEFAULT_WEIGHTS_BYTES,
+  QWEN3_OMNI_THINKER_MMPROJ_BYTES,
+  QWEN3_TTS_06B_GPU_VRAM_BYTES,
+  type OmniModelLicenseCheck,
+} from "./llamaServerBackend/omniAudio.ts";
+export {
+  estimateAsymmetricKvMiB,
+  estimateManagedLlamaResourceFootprint,
+  resolveDefaultCacheRamMb,
+  type Qwen3OmniThinkerLaunchPlanInput,
+  type Qwen3OmniThinkerLaunchPlanResult,
+} from "./llamaServerBackend/resourceFootprint.ts";
+export {
   buildSlot0PrewarmPayload,
+  computeSlot0PrewarmFingerprint,
+} from "./llamaServerBackend/slotPrewarm.ts";
+export {
+  hasVramHeadroomForGpuSpeculation,
+  PERF_ENGINE_DEFAULTS,
+  resolveAutoLosslessSpeculativePlan,
+  resolvePrefillBatchAndCacheReuseArgs,
+  verifyManagedDraftModelFile,
+  type AutoSpeculativePlanInput,
+  type AutoSpeculativePlanResult,
+  type DraftModelVerificationResult,
+  type PrefillBatchAndCacheReuseResolution,
+} from "./llamaServerBackend/speculativeAndBatch.ts";
+export {
   buildStaticBasePrefixSlotFileName,
   canUseStaticBasePrefixCache,
+  isDeltaNetRecurrentModel,
+  resolveStaticBasePrefixCacheDir,
+  STATIC_BASE_PREFIX_FORBIDDEN_PATTERNS,
+  STATIC_BASE_PREFIX_SLOT_FILE_RE,
+  UNIFIED_ENGINE_PROMOTION_THRESHOLDS,
+  validateStaticBasePrefixPrompt,
+  wipeStaticBasePrefixCacheDir,
+  type StaticBasePrefixCacheDirOptions,
+  type StaticBasePrefixPromptCheck,
+  type UnifiedEnginePromotionGateInput,
+  type UnifiedEnginePromotionGateResult,
+} from "./llamaServerBackend/staticPrefixCache.ts";
+export {
   CHAT_SLOT_ID,
-  checkOmniInferenceModelLicense,
-  clearLlamaServerCapabilityCache,
-  computeSlot0PrewarmFingerprint,
-  createWordLogitBiasCarrier,
   DEFAULT_ACTIVE_TURN_DRAIN_MS,
   DEFAULT_LLAMA_REPEAT_LAST_N,
   DEFAULT_LLAMA_REPEAT_PENALTY,
   DEFAULT_MANAGED_LLAMA_SERVER_CONFIG,
-  DEFAULT_MAX_TOOL_STEPS,
   DEFAULT_MID_CHAT_YIELD_GRACE_MS,
   DEFAULT_REASONING_BUDGET,
   DEFAULT_REASONING_BUDGET_MESSAGE,
   DEFAULT_YIELD_COOLDOWN_MS,
   ESTIMATED_UNIFIED_CUDA_SAVED_MB,
-  estimateAsymmetricKvMiB,
-  estimateManagedLlamaResourceFootprint,
   FIRST_PERSON_WORDS,
-  isDeltaNetRecurrentModel,
-  isOmniAudioCapableModel,
-  isQwen3OmniThinkerModel,
   LOOPBACK_LLAMA_HOST,
-  MAX_OMNI_AUDIO_DURATION_MS,
-  MAX_OMNI_AUDIO_WAV_BYTES,
-  probeLlamaServerCapabilities,
-  QWEN3_OMNI_AUT_ENCODER_SCRATCH_BYTES,
-  QWEN3_OMNI_THINKER_DEFAULT_WEIGHTS_BYTES,
-  QWEN3_OMNI_THINKER_MMPROJ_BYTES,
-  QWEN3_TTS_06B_GPU_VRAM_BYTES,
-  hasVramHeadroomForGpuSpeculation,
-  PERF_ENGINE_DEFAULTS,
-  resolveAutoLosslessSpeculativePlan,
-  resolveDefaultCacheRamMb,
-  resolvePrefillBatchAndCacheReuseArgs,
+  WORD_LOGIT_BIAS_CARRIER_BRAND,
+  type AsymmetricKvEstimate,
+  type ExecFileHelpFn,
+  type LlamaServerCapabilities,
+  type ManagedLlamaAutoResolution,
+  type ManagedLlamaMultimodalRequest,
+  type ManagedLlamaResourceFootprint,
+  type ManagedLlamaResourceFootprintInput,
+  type ManagedLlamaServerArgsInput,
+  type ManagedLlamaServerBackendOptions,
+  type ManagedLlamaServerConfig,
+  type ManagedLlamaServerStatus,
+  type ManagedLlamaSessionPromptOptions,
+  type ManagedLlamaSpawnFn,
+  type ManagedLlamaStepTelemetry,
+  type ManagedLlamaYieldOptions,
+  type ManagedLlamaYieldResult,
+  type OmniAudioSource,
+  type OmniAudioTransportEnvelope,
+  type OmniAudioValidationResult,
+  type OpenAiImageUrlPart,
+  type OpenAiInputAudioPart,
+  type OpenAiMultimodalContentPart,
+  type OpenAiTextPart,
+  type ResolvedManagedLoraSpec,
+  type Slot0PrewarmProvider,
+  type Slot0PrewarmResult,
+  type Slot0PrewarmSpec,
+  type TokenLogprobEntry,
+  type WordLogitBias,
+  type WordLogitBiasCarrier,
+} from "./llamaServerBackend/types.ts";
+export {
+  createWordLogitBiasCarrier,
   resolvePromptBiasInput,
-  resolveStaticBasePrefixCacheDir,
-  STATIC_BASE_PREFIX_FORBIDDEN_PATTERNS,
-  STATIC_BASE_PREFIX_SLOT_FILE_RE,
   StreamingThinkStripper,
   stripThinkingBlocks,
-  UNIFIED_ENGINE_PROMOTION_THRESHOLDS,
-  validateStaticBasePrefixPrompt,
-  verifyManagedDraftModelFile,
-  wipeStaticBasePrefixCacheDir,
-  hotSwapLlamaServerLoraAdapter,
-  hotUnloadLlamaServerLoraAdapters,
-  PROJECT_LORA_HOTSWAP_TARGET_MS,
-  WORD_LOGIT_BIAS_CARRIER_BRAND,
-};
-
-export type {
-  AsymmetricKvEstimate,
-  AutoSpeculativePlanInput,
-  AutoSpeculativePlanResult,
-  DraftModelVerificationResult,
-  ExecFileHelpFn,
-  LlamaServerCapabilities,
-  LoraHotSwapResult,
-  LoraHotUnloadResult,
-  ManagedLlamaAutoResolution,
-  ManagedLlamaMultimodalRequest,
-  ManagedLlamaResourceFootprint,
-  ManagedLlamaResourceFootprintInput,
-  ManagedLlamaServerArgsInput,
-  ManagedLlamaServerBackendOptions,
-  ManagedLlamaServerConfig,
-  ManagedLlamaServerStatus,
-  ManagedLlamaSessionPromptOptions,
-  ManagedLlamaSpawnFn,
-  ManagedLlamaStepTelemetry,
-  ManagedLlamaYieldOptions,
-  ManagedLlamaYieldResult,
-  OmniAudioSource,
-  OmniAudioTransportEnvelope,
-  OmniAudioValidationResult,
-  OmniModelLicenseCheck,
-  OpenAiImageUrlPart,
-  OpenAiInputAudioPart,
-  OpenAiMultimodalContentPart,
-  OpenAiTextPart,
-  PrefillBatchAndCacheReuseResolution,
-  Qwen3OmniThinkerLaunchPlanInput,
-  Qwen3OmniThinkerLaunchPlanResult,
-  ResolvedManagedLoraSpec,
-  Slot0PrewarmProvider,
-  Slot0PrewarmResult,
-  Slot0PrewarmSpec,
-  StaticBasePrefixCacheDirOptions,
-  StaticBasePrefixPromptCheck,
-  TokenLogprobEntry,
-  UnifiedEnginePromotionGateInput,
-  UnifiedEnginePromotionGateResult,
-  WordLogitBias,
-  WordLogitBiasCarrier,
-};
+} from "./llamaServerBackend/wireAndThinking.ts";
 
 export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescriber {
   readonly id = "local-llama" as const;
@@ -1533,35 +1475,17 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
     isDisposed: () => boolean,
     signal?: AbortSignal,
   ): Promise<void> {
-    const deadline =
-      Date.now() + Math.max(500, this.opts.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS);
-    const headers: Record<string, string> = { Authorization: `Bearer ${apiKey}` };
-    while (Date.now() < deadline) {
-      if (isDisposed() || signal?.aborted) {
-        throw new Error("Managed llama-server startup aborted.");
-      }
-      const spawnErr = getSpawnError();
-      if (spawnErr) {
-        throw new Error(`Failed to spawn llama-server: ${spawnErr.message}`);
-      }
-      if (!isActiveChild()) {
-        const tail = getStderrTail().slice(-300).trim();
-        throw new Error(
-          `Managed llama-server exited before becoming ready.${tail ? ` (${tail})` : ""}`,
-        );
-      }
-      try {
-        const res = await this.fetchImpl(`${baseUrl}/health`, {
-          headers,
-          signal: AbortSignal.timeout(1_500),
-        });
-        if (res.ok) return;
-      } catch {
-        // Still booting.
-      }
-      await new Promise((resolveTick) => setTimeout(resolveTick, 100));
-    }
-    throw new Error("Timed out waiting for managed loopback llama-server /health.");
+    await waitForManagedLlamaHealth({
+      fetchImpl: this.fetchImpl,
+      baseUrl,
+      apiKey,
+      startupTimeoutMs: this.opts.startupTimeoutMs,
+      getSpawnError,
+      getStderrTail,
+      isActiveChild,
+      isDisposed,
+      signal,
+    });
   }
 
   /**
@@ -1574,45 +1498,16 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
     modelId: string,
     signal?: AbortSignal,
   ): Promise<void> {
-    const startedPerf = performance.now();
-    try {
-      const timeoutSig = AbortSignal.timeout(15_000);
-      const reqSignal = signal ? AbortSignal.any([signal, timeoutSig]) : timeoutSig;
-      const res = await this.fetchImpl(`${baseUrl}/v1/chat/completions`, {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          Authorization: `Bearer ${apiKey}`,
-        },
-        body: JSON.stringify({
-          model: modelId,
-          messages: [{ role: "user", content: "." }],
-          max_tokens: 1,
-          temperature: 0,
-          stream: false,
-          cache_prompt: true,
-          slot_id: 0,
-          chat_template_kwargs: { enable_thinking: false },
-        }),
-        signal: reqSignal,
-      });
-      await res.text().catch(() => "");
-      this.runningAotWarmupMs = Number((performance.now() - startedPerf).toFixed(2));
-      if (res.ok) {
-        this.runningAotWarmupExecuted = true;
-        this.runningAotWarmupError = null;
-      } else {
-        this.runningAotWarmupExecuted = false;
-        this.runningAotWarmupError = `AOT warmup HTTP ${res.status}`;
-      }
-    } catch (err) {
-      this.runningAotWarmupExecuted = false;
-      this.runningAotWarmupMs = Number((performance.now() - startedPerf).toFixed(2));
-      this.runningAotWarmupError = redactToken(
-        err instanceof Error ? err.message : String(err),
-        apiKey,
-      );
-    }
+    const result = await executeManagedLlamaAotWarmup({
+      fetchImpl: this.fetchImpl,
+      baseUrl,
+      apiKey,
+      modelId,
+      signal,
+    });
+    this.runningAotWarmupExecuted = result.executed;
+    this.runningAotWarmupMs = result.elapsedMs;
+    this.runningAotWarmupError = result.error;
   }
 
   /** A streamed chat step's limit (see `llamaStreamDeadline.ts`). */
@@ -1952,97 +1847,27 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
    *   conversations never lose VRAM state mid-exchange.
    */
   async yieldGpu(options?: ManagedLlamaYieldOptions): Promise<ManagedLlamaYieldResult> {
-    if (options?.force === true) {
-      this.clearDeferredYieldTimer();
-      const wasRunning = this.child !== null;
-      await this.stop();
-      if (wasRunning) {
-        this.lastYieldAtMs = this.now();
-      }
-      return {
-        yielded: wasRunning,
-        deferred: false,
-        drainedActiveTurns: false,
-        reason: options.reason ?? "forced",
-      };
-    }
-
-    let drainedActiveTurns = false;
-    if (this.activeTurns > 0) {
-      const drainTimeout =
-        options?.drainTimeoutMs ??
-        this.opts.activeTurnDrainTimeoutMs ??
-        DEFAULT_ACTIVE_TURN_DRAIN_MS;
-      await this.waitForActiveTurnsDrain(drainTimeout);
-      drainedActiveTurns = true;
-    }
-
-    const isGameWatchMode =
-      options?.respectMidChatGrace === true ||
-      options?.reason === "game-watch" ||
-      (options?.respectMidChatGrace !== false && this.opts.gpuBusy?.() === true);
-
-    if (isGameWatchMode) {
-      const nowMs = this.now();
-      const cooldownMs = Math.max(
-        0,
-        Math.trunc(options?.cooldownMs ?? this.opts.yieldCooldownMs ?? DEFAULT_YIELD_COOLDOWN_MS),
-      );
-      if (cooldownMs > 0 && this.lastYieldAtMs > 0) {
-        const elapsed = nowMs - this.lastYieldAtMs;
-        if (elapsed < cooldownMs) {
-          const retryAfterMs = Math.max(1, cooldownMs - elapsed);
-          this.scheduleDeferredYield(retryAfterMs, options);
-          return {
-            yielded: false,
-            deferred: true,
-            drainedActiveTurns,
-            retryAfterMs,
-            reason: "cooldown",
-          };
-        }
-      }
-
-      const graceMs = Math.max(
-        0,
-        Math.trunc(
-          options?.graceMs ?? this.opts.midChatYieldGraceMs ?? DEFAULT_MID_CHAT_YIELD_GRACE_MS,
-        ),
-      );
-      if (graceMs > 0 && this.lastChatTurnEndedAtMs > 0) {
-        const elapsedSinceChat = nowMs - this.lastChatTurnEndedAtMs;
-        if (elapsedSinceChat < graceMs) {
-          const retryAfterMs = Math.max(1, graceMs - elapsedSinceChat);
-          this.scheduleDeferredYield(retryAfterMs, options);
-          return {
-            yielded: false,
-            deferred: true,
-            drainedActiveTurns,
-            retryAfterMs,
-            reason: "mid-chat-grace",
-          };
-        }
-      }
-    }
-
-    if (!this.child) {
-      return {
-        yielded: false,
-        deferred: false,
-        drainedActiveTurns,
-        reason: "not-running",
-      };
-    }
-
-    this.clearDeferredYieldTimer();
-    await this.stop();
-    this.lastYieldAtMs = this.now();
-    return {
-      yielded: true,
-      deferred: false,
-      drainedActiveTurns,
-      reason: options?.reason ?? "yielded",
-    };
+    return executeManagedLlamaYieldGpu(
+      {
+        now: this.now,
+        hasChild: () => this.child !== null,
+        getActiveTurns: () => this.activeTurns,
+        getLastYieldAtMs: () => this.lastYieldAtMs,
+        setLastYieldAtMs: (ms) => {
+          this.lastYieldAtMs = ms;
+        },
+        getLastChatTurnEndedAtMs: () => this.lastChatTurnEndedAtMs,
+        isGpuBusy: () => this.opts.gpuBusy?.() === true,
+        defaultActiveTurnDrainMs: this.opts.activeTurnDrainTimeoutMs,
+        defaultYieldCooldownMs: this.opts.yieldCooldownMs,
+        defaultMidChatYieldGraceMs: this.opts.midChatYieldGraceMs,
+        clearDeferredYieldTimer: () => this.clearDeferredYieldTimer(),
+        waitForActiveTurnsDrain: (timeoutMs) => this.waitForActiveTurnsDrain(timeoutMs),
+        scheduleDeferredYield: (delayMs, yieldOpts) => this.scheduleDeferredYield(delayMs, yieldOpts),
+        stop: () => this.stop(),
+      },
+      options,
+    );
   }
 
   private scheduleDeferredYield(delayMs: number, options?: ManagedLlamaYieldOptions): void {

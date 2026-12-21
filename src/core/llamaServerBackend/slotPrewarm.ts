@@ -3,13 +3,20 @@ import { performance } from "node:perf_hooks";
 import { splitStaticSystemPrefix } from "../contextFolding.ts";
 import {
   CHAT_SLOT_ID,
+  DEFAULT_ACTIVE_TURN_DRAIN_MS,
+  DEFAULT_MID_CHAT_YIELD_GRACE_MS,
+  DEFAULT_STARTUP_TIMEOUT_MS,
+  DEFAULT_YIELD_COOLDOWN_MS,
   FIRST_PERSON_WORDS,
+  type ManagedLlamaYieldOptions,
+  type ManagedLlamaYieldResult,
   type PostChatCompletionOptions,
   type RunningConnection,
   type Slot0PrewarmResult,
   type Slot0PrewarmSpec,
   type WordLogitBias,
 } from "./types.ts";
+import { redactToken } from "./wireAndThinking.ts";
 
 export const DEFAULT_SLOT0_PREWARM_TIMEOUT_MS = 15_000;
 
@@ -190,4 +197,203 @@ export async function executeSlot0PrefixPrewarm(
     }
     return { warmed: false, skippedReason: "error", elapsedMs: elapsed() };
   }
+}
+
+export async function waitForManagedLlamaHealth(input: {
+  fetchImpl: typeof fetch;
+  baseUrl: string;
+  apiKey: string;
+  startupTimeoutMs?: number;
+  getSpawnError: () => Error | null;
+  getStderrTail: () => string;
+  isActiveChild: () => boolean;
+  isDisposed: () => boolean;
+  signal?: AbortSignal;
+}): Promise<void> {
+  const deadline =
+    Date.now() + Math.max(500, input.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS);
+  const headers: Record<string, string> = { Authorization: `Bearer ${input.apiKey}` };
+  while (Date.now() < deadline) {
+    if (input.isDisposed() || input.signal?.aborted) {
+      throw new Error("Managed llama-server startup aborted.");
+    }
+    const spawnErr = input.getSpawnError();
+    if (spawnErr) {
+      throw new Error(`Failed to spawn llama-server: ${spawnErr.message}`);
+    }
+    if (!input.isActiveChild()) {
+      const tail = input.getStderrTail().slice(-300).trim();
+      throw new Error(
+        `Managed llama-server exited before becoming ready.${tail ? ` (${tail})` : ""}`,
+      );
+    }
+    try {
+      const res = await input.fetchImpl(`${input.baseUrl}/health`, {
+        headers,
+        signal: AbortSignal.timeout(1_500),
+      });
+      if (res.ok) return;
+    } catch {
+      // Still booting.
+    }
+    await new Promise((resolveTick) => setTimeout(resolveTick, 100));
+  }
+  throw new Error("Timed out waiting for managed loopback llama-server /health.");
+}
+
+export async function executeManagedLlamaAotWarmup(input: {
+  fetchImpl: typeof fetch;
+  baseUrl: string;
+  apiKey: string;
+  modelId: string;
+  signal?: AbortSignal;
+}): Promise<{ executed: boolean; elapsedMs: number; error: string | null }> {
+  const startedPerf = performance.now();
+  try {
+    const timeoutSig = AbortSignal.timeout(15_000);
+    const reqSignal = input.signal ? AbortSignal.any([input.signal, timeoutSig]) : timeoutSig;
+    const res = await input.fetchImpl(`${input.baseUrl}/v1/chat/completions`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        Authorization: `Bearer ${input.apiKey}`,
+      },
+      body: JSON.stringify({
+        model: input.modelId,
+        messages: [{ role: "user", content: "." }],
+        max_tokens: 1,
+        temperature: 0,
+        stream: false,
+        cache_prompt: true,
+        slot_id: 0,
+        chat_template_kwargs: { enable_thinking: false },
+      }),
+      signal: reqSignal,
+    });
+    await res.text().catch(() => "");
+    const elapsedMs = Number((performance.now() - startedPerf).toFixed(2));
+    return res.ok
+      ? { executed: true, elapsedMs, error: null }
+      : { executed: false, elapsedMs, error: `AOT warmup HTTP ${res.status}` };
+  } catch (err) {
+    return {
+      executed: false,
+      elapsedMs: Number((performance.now() - startedPerf).toFixed(2)),
+      error: redactToken(err instanceof Error ? err.message : String(err), input.apiKey),
+    };
+  }
+}
+
+export interface ManagedLlamaYieldGpuHost {
+  now: () => number;
+  hasChild: () => boolean;
+  getActiveTurns: () => number;
+  getLastYieldAtMs: () => number;
+  setLastYieldAtMs: (ms: number) => void;
+  getLastChatTurnEndedAtMs: () => number;
+  isGpuBusy: () => boolean;
+  defaultActiveTurnDrainMs?: number;
+  defaultYieldCooldownMs?: number;
+  defaultMidChatYieldGraceMs?: number;
+  clearDeferredYieldTimer: () => void;
+  waitForActiveTurnsDrain: (timeoutMs: number) => Promise<boolean>;
+  scheduleDeferredYield: (delayMs: number, options?: ManagedLlamaYieldOptions) => void;
+  stop: () => Promise<void>;
+}
+
+export async function executeManagedLlamaYieldGpu(
+  host: ManagedLlamaYieldGpuHost,
+  options?: ManagedLlamaYieldOptions,
+): Promise<ManagedLlamaYieldResult> {
+  if (options?.force === true) {
+    host.clearDeferredYieldTimer();
+    const wasRunning = host.hasChild();
+    await host.stop();
+    if (wasRunning) {
+      host.setLastYieldAtMs(host.now());
+    }
+    return {
+      yielded: wasRunning,
+      deferred: false,
+      drainedActiveTurns: false,
+      reason: options.reason ?? "forced",
+    };
+  }
+
+  let drainedActiveTurns = false;
+  if (host.getActiveTurns() > 0) {
+    const drainTimeout =
+      options?.drainTimeoutMs ??
+      host.defaultActiveTurnDrainMs ??
+      DEFAULT_ACTIVE_TURN_DRAIN_MS;
+    await host.waitForActiveTurnsDrain(drainTimeout);
+    drainedActiveTurns = true;
+  }
+
+  const isGameWatchMode =
+    options?.respectMidChatGrace === true ||
+    options?.reason === "game-watch" ||
+    (options?.respectMidChatGrace !== false && host.isGpuBusy());
+
+  if (isGameWatchMode) {
+    const nowMs = host.now();
+    const cooldownMs = Math.max(
+      0,
+      Math.trunc(options?.cooldownMs ?? host.defaultYieldCooldownMs ?? DEFAULT_YIELD_COOLDOWN_MS),
+    );
+    if (cooldownMs > 0 && host.getLastYieldAtMs() > 0) {
+      const elapsed = nowMs - host.getLastYieldAtMs();
+      if (elapsed < cooldownMs) {
+        const retryAfterMs = Math.max(1, cooldownMs - elapsed);
+        host.scheduleDeferredYield(retryAfterMs, options);
+        return {
+          yielded: false,
+          deferred: true,
+          drainedActiveTurns,
+          retryAfterMs,
+          reason: "cooldown",
+        };
+      }
+    }
+
+    const graceMs = Math.max(
+      0,
+      Math.trunc(
+        options?.graceMs ?? host.defaultMidChatYieldGraceMs ?? DEFAULT_MID_CHAT_YIELD_GRACE_MS,
+      ),
+    );
+    if (graceMs > 0 && host.getLastChatTurnEndedAtMs() > 0) {
+      const elapsedSinceChat = nowMs - host.getLastChatTurnEndedAtMs();
+      if (elapsedSinceChat < graceMs) {
+        const retryAfterMs = Math.max(1, graceMs - elapsedSinceChat);
+        host.scheduleDeferredYield(retryAfterMs, options);
+        return {
+          yielded: false,
+          deferred: true,
+          drainedActiveTurns,
+          retryAfterMs,
+          reason: "mid-chat-grace",
+        };
+      }
+    }
+  }
+
+  if (!host.hasChild()) {
+    return {
+      yielded: false,
+      deferred: false,
+      drainedActiveTurns,
+      reason: "not-running",
+    };
+  }
+
+  host.clearDeferredYieldTimer();
+  await host.stop();
+  host.setLastYieldAtMs(host.now());
+  return {
+    yielded: true,
+    deferred: false,
+    drainedActiveTurns,
+    reason: options?.reason ?? "yielded",
+  };
 }
