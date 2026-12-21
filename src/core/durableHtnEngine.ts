@@ -10,6 +10,7 @@ import type {
   DurableMissionState,
 } from "../shared/v83DurableHtnIpc.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
+import { IMMUTABLE_SPEC_BLOCK_REASON, isImmutableFormalSpecPath } from "./tapProofTickets.ts";
 import {
   decomposeNaturalLanguageGoal,
   type GoalDecompositionPlan,
@@ -624,10 +625,18 @@ export class DurableHtnEngine {
         typeof parsedScoped["targetPath"] === "string" && parsedScoped["targetPath"].trim()
           ? parsedScoped["targetPath"].trim()
           : (envelope.payload.allowedWriteRoots[0] ?? nextNode.node_id);
+      const tapBaseDir = envelope.payload.allowedWriteRoots[0];
+      if (isImmutableFormalSpecPath(tapTarget, tapBaseDir)) {
+        throw new DurableHtnError(
+          "TAP_PROOF_TICKET_DENIED",
+          `Verus vHarness TAP kernel denied irreversible HTN node "${nextNode.node_id}" (ERR_IMMUTABLE_SPEC_EDIT): ${IMMUTABLE_SPEC_BLOCK_REASON}`,
+        );
+      }
       const tapRes = await tapGate.authorizeTier3Action({
         source: "durable_htn",
         toolName: `durable_htn:${nextNode.capability}`,
         targetPath: tapTarget,
+        ...(tapBaseDir ? { baseDir: tapBaseDir } : {}),
         actionInput: { missionId, nodeId: nextNode.node_id, capability: nextNode.capability },
         tier: 3,
         ownerApproved: nextNode.approval_status === "approved" && envelope.payload.approvedByUser,
@@ -675,6 +684,9 @@ export class DurableHtnEngine {
       groundTruthWorkspaceFingerprint: wsInspect.fingerprint,
       priorNodeSummaries,
       assertWriteWithinEnvelope: (targetPath: string): string => {
+        if (isImmutableFormalSpecPath(targetPath, envelope.payload.allowedWriteRoots[0])) {
+          throw new DurableHtnError("TAP_PROOF_TICKET_DENIED", IMMUTABLE_SPEC_BLOCK_REASON);
+        }
         try {
           return assertPathWithinMissionEnvelope(envelope, targetPath);
         } catch (err) {
@@ -691,6 +703,9 @@ export class DurableHtnEngine {
         if (existing?.state === "committed") {
           return { replayedFromLedger: true, idempotencyKey: key, result: existing.result_json ? (JSON.parse(existing.result_json) as T) : (undefined as T) };
         }
+        if (isImmutableFormalSpecPath(req.target, envelope.payload.allowedWriteRoots[0])) {
+          throw new DurableHtnError("TAP_PROOF_TICKET_DENIED", IMMUTABLE_SPEC_BLOCK_REASON);
+        }
         if (req.effectKind === "fs_write" || req.target.startsWith("/") || /^[A-Za-z]:[\\/]/.test(req.target)) {
           const check = checkPathWithinMissionEnvelope(envelope, req.target);
           if (!check.allowed) {
@@ -703,6 +718,9 @@ export class DurableHtnEngine {
             source: "durable_htn",
             toolName: `durable_htn:${req.effectKind}`,
             targetPath: req.target,
+            ...(envelope.payload.allowedWriteRoots[0]
+              ? { baseDir: envelope.payload.allowedWriteRoots[0] }
+              : {}),
             actionInput: req.payload,
             tier: 3,
             ownerApproved:

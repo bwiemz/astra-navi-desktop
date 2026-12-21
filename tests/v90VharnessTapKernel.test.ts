@@ -1,10 +1,10 @@
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { guarded, type ToolHost } from "../src/core/agentTools.ts";
+import { createTools, guarded, type ToolHost } from "../src/core/agentTools.ts";
 import { DurableHtnEngine } from "../src/core/durableHtnEngine.ts";
 import { MemoryStore } from "../src/core/memory.ts";
 import { toolVerdict, type PolicyContext } from "../src/core/permissions.ts";
@@ -729,6 +729,149 @@ describe("Phase v9.0 Track 1: Verus astra-vharness-kernel, Kani FFI Bounds & Lea
 
       expect(p95Kernel).toBeLessThan(1.5);
       expect(p95Total).toBeLessThan(process.platform === "win32" ? 15.0 : 5.0);
+    },
+    testLimit(60_000),
+  );
+
+  it(
+    "hard-blocks file, directory, multi-hop, and dangling symlink bypasses targeting formal/lean/ across createTools().write_file, run_command, vharnessKernel, and DurableHtnEngine with 0 bytes modified",
+    async () => {
+      const dir = await makeTempDir("astra-v90-symlink-spec-");
+      const leanDir = join(dir, "formal", "lean");
+      await mkdir(leanDir, { recursive: true });
+      const sentinelContent = "-- IMMUTABLE LEAN 4 SPEC SENTINEL\ntheorem untouched : True := trivial\n";
+      const specFile = join(leanDir, "TapActionGuard.lean");
+      await writeFile(specFile, sentinelContent, "utf8");
+
+      const fileLink = join(dir, "innocent.txt");
+      const dirLink = join(dir, "linkdir");
+      const hop2 = join(dir, "hop2.txt");
+      const hop1 = join(dir, "hop1.txt");
+      const dirHop1 = join(dir, "dirhop1");
+      const danglingLink = join(dir, "dangling.txt");
+
+      try {
+        await symlink(specFile, fileLink);
+        await symlink(leanDir, dirLink, process.platform === "win32" ? "junction" : "dir");
+        await symlink(specFile, hop2);
+        await symlink(hop2, hop1);
+        await symlink(dirLink, dirHop1, process.platform === "win32" ? "junction" : "dir");
+        await symlink(join(leanDir, "GhostSpec.lean"), danglingLink);
+      } catch (err) {
+        if (process.platform === "win32" && (err as NodeJS.ErrnoException).code === "EPERM") {
+          return;
+        }
+        throw err;
+      }
+
+      const sup = new VHarnessKernelSupervisor({ dataDir: join(dir, "data") });
+      activeSupervisors.push(sup);
+      let askCalled = 0;
+      const host = makeTestToolHost({
+        workspace: dir,
+        sup,
+        onAsk: () => {
+          askCalled += 1;
+        },
+      });
+      const tools = createTools(host);
+      const writeHandler = tools["write_file"]?.handler as
+        | ((params: { path: string; content: string }) => Promise<string>)
+        | undefined;
+      const runCmdHandler = tools["run_command"]?.handler as
+        | ((params: { command: string }) => Promise<string>)
+        | undefined;
+      if (!writeHandler || !runCmdHandler) {
+        throw new Error("Expected write_file and run_command tools on createTools(host)");
+      }
+
+      // 1. Live createTools().write_file MUST hard-block every symlink vector BEFORE ask() or disk write
+      for (const target of [
+        "innocent.txt",
+        fileLink,
+        "linkdir/TapActionGuard.lean",
+        "linkdir/NewBypass.lean",
+        "hop1.txt",
+        "dirhop1/TapActionGuard.lean",
+        "dirhop1/NestedNew.lean",
+        "dangling.txt",
+      ]) {
+        const out = await writeHandler({ path: target, content: "pwned-via-symlink" });
+        expect(out, `Expected symlink target "${target}" to be blocked`).toContain(
+          IMMUTABLE_SPEC_BLOCK_REASON,
+        );
+      }
+      expect(askCalled).toBe(0);
+      expect(await readFile(specFile, "utf8")).toBe(sentinelContent);
+      expect(existsSync(join(leanDir, "NewBypass.lean"))).toBe(false);
+      expect(existsSync(join(leanDir, "NestedNew.lean"))).toBe(false);
+      expect(existsSync(join(leanDir, "GhostSpec.lean"))).toBe(false);
+
+      // 2. Shell commands redirecting to or writing through symlinks MUST be hard-blocked before ask()
+      for (const cmd of [
+        "echo pwned > innocent.txt",
+        "cp /etc/hosts linkdir/TapActionGuard.lean",
+        "dd if=/dev/zero of=dirhop1/NewBypass.lean count=1",
+      ]) {
+        const out = await runCmdHandler({ command: cmd });
+        expect(out, `Expected shell symlink command "${cmd}" to be blocked`).toContain(
+          IMMUTABLE_SPEC_BLOCK_REASON,
+        );
+      }
+      expect(askCalled).toBe(0);
+
+      // 3. VHarnessKernelSupervisor.authorizeTier3Action MUST reject symlink targets with baseDir
+      const turn = await sup.beginTurn();
+      for (const target of ["innocent.txt", "linkdir/NewBypass.lean", "dangling.txt"]) {
+        const res = await sup.authorizeTier3Action({
+          source: "brain_tool",
+          epoch: turn.epoch,
+          turnId: turn.turnId,
+          toolName: "write_file",
+          targetPath: target,
+          baseDir: dir,
+          ownerApproved: true,
+          ctrace: { consent: "granted", purpose: "owner_direct_task", erasure: "none", tainted: false },
+        });
+        expect(res.allowed).toBe(false);
+        expect(res.code).toBe("ERR_IMMUTABLE_SPEC_EDIT");
+      }
+      await sup.finishTurn(turn);
+
+      // 4. DurableHtnEngine MUST reject symlink writes targeting formal/lean/ fail-closed
+      const daemon = new AstraDaemon({
+        dataDirOverride: join(dir, "htn-data"),
+        startIpcServer: false,
+        skipBackgroundTimers: true,
+        encryptionPassphrase: "v90-symlink-htn-passphrase",
+      });
+      activeDaemons.push(daemon);
+      await daemon.start();
+      const enc = daemon.getEncryptedStore();
+      if (!enc) throw new Error("Expected unlocked EncryptedStore");
+      const htnEngine = new DurableHtnEngine({
+        dataDir: join(dir, "htn-store"),
+        encryptedStore: enc,
+        tapProofGate: sup,
+      });
+      const mission = await htnEngine.createMission({
+        title: "Symlink Spec Guard Mission",
+        goal: "Verify symlink writes to formal/lean are blocked.",
+        approvedByUser: true,
+        maxDurationMs: 600_000,
+        maxTokens: 50_000,
+        maxLanCalls: 10,
+        maxRetriesPerNode: 2,
+        allowedWriteRoots: [dir],
+        includeIrreversibleSubmitGate: false,
+      });
+      await expect(
+        htnEngine.stepMission(mission.missionId, async (ctx) => {
+          ctx.assertWriteWithinEnvelope(join(dir, "innocent.txt"));
+          return { ok: true, summary: "must not reach" };
+        }),
+      ).rejects.toMatchObject({ code: "TAP_PROOF_TICKET_DENIED" });
+      expect(await readFile(specFile, "utf8")).toBe(sentinelContent);
     },
     testLimit(60_000),
   );

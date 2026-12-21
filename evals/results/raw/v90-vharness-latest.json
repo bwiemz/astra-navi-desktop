@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "claimId": "CLM-213",
+  "claimId": "CLM-214",
   "phase": "v9.0-track-1",
   "title": "Verus-Verified astra-vharness-kernel Microkernel, Kani FFI Bounds & Lean 4 TAP Proof-Carrying Action Tickets",
   "measuredAt": "2026-12-20",
@@ -60,11 +60,12 @@
   "adversarialAndLiveChecks": {
     "unitChaosSuite": {
       "file": "tests/v90VharnessTapKernel.test.ts",
-      "passed": 6,
-      "total": 6,
+      "passed": 7,
+      "total": 7,
       "postCancelSideEffects": 0,
       "unauthorizedTier3Executions": 0,
       "immutableSpecEditsAllowed": 0,
+      "symlinkSpecBypassesAllowed": 0,
       "coldBootAuditWrites": 0,
       "plaintextAuditBytes": 0,
       "orphanKernelProcessesAfterDaemonStop": 0,

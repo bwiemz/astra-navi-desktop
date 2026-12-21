@@ -381,6 +381,7 @@ export interface TapProofTicketGate {
     readonly turnId?: number;
     readonly toolName: string;
     readonly targetPath: string;
+    readonly baseDir?: string;
     readonly actionInput?: unknown;
     readonly tier?: TapActionTier;
     readonly ownerApproved: boolean;
@@ -796,6 +797,7 @@ export class VHarnessKernelSupervisor implements TapProofTicketGate {
     readonly turnId?: number;
     readonly toolName: string;
     readonly targetPath: string;
+    readonly baseDir?: string;
     readonly actionInput?: unknown;
     readonly tier?: TapActionTier;
     readonly ownerApproved: boolean;
@@ -814,7 +816,10 @@ export class VHarnessKernelSupervisor implements TapProofTicketGate {
       });
       const tier: TapActionTier = req.tier ?? 3;
 
-      if (isImmutableFormalSpecPath(req.targetPath, this.repoRoot)) {
+      if (
+        isImmutableFormalSpecPath(req.targetPath, this.repoRoot) ||
+        (req.baseDir ? isImmutableFormalSpecPath(req.targetPath, req.baseDir) : false)
+      ) {
         const totalCheckMs = Number((performance.now() - t0).toFixed(4));
         const auditEntry: VHarnessTicketAuditEntryView = {
           auditId: `aud-${randomUUID().slice(0, 12)}`,

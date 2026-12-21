@@ -2198,7 +2198,10 @@ async function evaluateRuleVerdict(
       const raw = stringField(input, "path");
       if (!raw) return { decision: "ask", sensitive: false, reason: "No file path was given." };
       const target = await resolvePath(raw, effectiveContext);
-      if (isImmutableFormalSpecPath(raw) || isImmutableFormalSpecPath(target)) {
+      if (
+        isImmutableFormalSpecPath(raw, effectiveContext.workspace) ||
+        isImmutableFormalSpecPath(target, effectiveContext.workspace)
+      ) {
         return {
           decision: "ask",
           sensitive: true,
@@ -2282,7 +2285,10 @@ async function evaluateRuleVerdict(
       const raw = stringField(input, "path");
       if (!raw) return { decision: "ask", sensitive: false, reason: "No file path was given." };
       const target = await resolvePath(raw, effectiveContext);
-      if (isImmutableFormalSpecPath(raw) || isImmutableFormalSpecPath(target)) {
+      if (
+        isImmutableFormalSpecPath(raw, effectiveContext.workspace) ||
+        isImmutableFormalSpecPath(target, effectiveContext.workspace)
+      ) {
         return {
           decision: "ask",
           sensitive: true,
@@ -2369,7 +2375,7 @@ async function evaluateRuleVerdict(
     }
     case TOOLS.runCommand: {
       const rawCommandText = stringField(input, "command") ?? "";
-      if (commandTargetsImmutableFormalSpec(rawCommandText)) {
+      if (commandTargetsImmutableFormalSpec(rawCommandText, effectiveContext.workspace)) {
         return {
           decision: "ask",
           sensitive: true,

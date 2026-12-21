@@ -3128,7 +3128,7 @@ Reproducible native Rust CPU benchmark (`node scripts/eval-v90-whitebox-probes.t
 
 ## 62. Phase v9.0 Track 1: Verus-Verified `astra-vharness-kernel` Microkernel, Kani FFI Bounds & Lean 4 `TAP` Proof-Carrying Action Tickets (`CLM-214`, `2026-12-20`)
 
-End-to-end formal proof, chaos-concurrency, live `AstraDaemon`/`DurableHtnEngine` wiring, and dual-mode Workbench UI verification (`scripts/verify-verus-vharness.mjs`, `tests/v90VharnessTapKernel.test.ts` `6 / 6` PASS, `tests/e2e/opaque/v90_vharness_workbench.e2e.ts` PASS in BOTH headless daemon AND live built Electron 45 CDP, raw JSON in `evals/results/raw/v90-vharness-latest.json`):
+End-to-end formal proof, chaos-concurrency, live `AstraDaemon`/`DurableHtnEngine` wiring, and dual-mode Workbench UI verification (`scripts/verify-verus-vharness.mjs`, `tests/v90VharnessTapKernel.test.ts` `7 / 7` PASS, `tests/e2e/opaque/v90_vharness_workbench.e2e.ts` PASS in BOTH headless daemon AND live built Electron 45 CDP, raw JSON in `evals/results/raw/v90-vharness-latest.json`):
 
 | Metric / Gate | Target | Measured Result | Status |
 | --- | --- | --- | --- |

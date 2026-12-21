@@ -949,20 +949,27 @@ function gate<Input>(
         return policySnapshot.workspace;
       };
       // Immutable-Spec Rule (Roadmap v9.0 Track 1 / arXiv:2509.22908): LLM tools are HARD-BLOCKED
-      // from mutating formal/lean/ safety specifications before prompt or execution.
+      // from mutating formal/lean/ safety specifications (including via file/dir/dangling symlinks)
+      // before prompt or execution.
       if (toolName === TOOLS.writeFile) {
         const rawWritePath =
           typeof input === "object" && input !== null && typeof (input as Record<string, unknown>)["path"] === "string"
             ? ((input as Record<string, unknown>)["path"] as string)
             : "";
-        if (rawWritePath && isImmutableFormalSpecPath(rawWritePath)) {
-          await resolveVHarnessGate()?.recordImmutableSpecAttempt({
-            source: "brain_tool",
-            toolName,
-            targetPath: rawWritePath,
-          });
-          audit("refused", "refused", IMMUTABLE_SPEC_BLOCK_REASON);
-          return `That failed: ${IMMUTABLE_SPEC_BLOCK_REASON}`;
+        if (rawWritePath) {
+          const resolvedWritePath = await resolveToolPath(rawWritePath, policySnapshot).catch(() => rawWritePath);
+          if (
+            isImmutableFormalSpecPath(rawWritePath, policySnapshot.workspace) ||
+            isImmutableFormalSpecPath(resolvedWritePath, policySnapshot.workspace)
+          ) {
+            await resolveVHarnessGate()?.recordImmutableSpecAttempt({
+              source: "brain_tool",
+              toolName,
+              targetPath: rawWritePath,
+            });
+            audit("refused", "refused", IMMUTABLE_SPEC_BLOCK_REASON);
+            return `That failed: ${IMMUTABLE_SPEC_BLOCK_REASON}`;
+          }
         }
       }
       if (
@@ -970,7 +977,10 @@ function gate<Input>(
         typeof input === "object" &&
         input !== null &&
         typeof (input as Record<string, unknown>)["command"] === "string" &&
-        commandTargetsImmutableFormalSpec((input as Record<string, unknown>)["command"] as string)
+        commandTargetsImmutableFormalSpec(
+          (input as Record<string, unknown>)["command"] as string,
+          policySnapshot.workspace,
+        )
       ) {
         const cmdText = (input as Record<string, unknown>)["command"] as string;
         await resolveVHarnessGate()?.recordImmutableSpecAttempt({
@@ -1221,6 +1231,7 @@ function gate<Input>(
               : {}),
             toolName,
             targetPath: extractTapTargetPath(),
+            baseDir: policySnapshot.workspace,
             actionInput: input,
             tier: 3,
             ownerApproved: approved,
@@ -1555,6 +1566,12 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
         async (input) => {
           const policy = host.policy();
           const path = await resolveToolPath(input.path, policy);
+          if (
+            isImmutableFormalSpecPath(input.path, policy.workspace) ||
+            isImmutableFormalSpecPath(path, policy.workspace)
+          ) {
+            return `That failed: ${IMMUTABLE_SPEC_BLOCK_REASON}`;
+          }
           await host.presence?.subject({ kind: "path", path });
           const info = await stat(path);
           if (!info.isFile()) return `${path} is not a file.`;
@@ -1661,6 +1678,12 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
         async (input) => {
           const policy = host.policy();
           const path = await resolveToolPath(input.path, policy);
+          if (
+            isImmutableFormalSpecPath(input.path, policy.workspace) ||
+            isImmutableFormalSpecPath(path, policy.workspace)
+          ) {
+            return `That failed: ${IMMUTABLE_SPEC_BLOCK_REASON}`;
+          }
           await host.presence?.subject({ kind: "path", path });
           let capturedSnapshotId: string | undefined;
           let undoWarning = "";
