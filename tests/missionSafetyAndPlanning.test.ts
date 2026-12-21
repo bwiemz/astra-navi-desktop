@@ -1,6 +1,6 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { createDisposableWorkspaceRoot } from "./helpers/disposableMissionWorkspace.ts";
 import { afterEach, describe, expect, it } from "vitest";
 import { ConfigStore } from "../src/core/config.ts";
 import { type DurableHtnError } from "../src/core/durableHtnEngine.ts";
@@ -27,7 +27,7 @@ function setTestEnv(key: string, value: string): void {
 }
 
 function makeTempWorkspace(prefix: string): { root: string; dataDir: string; wsDir: string } {
-  const root = mkdtempSync(join(tmpdir(), prefix));
+  const root = createDisposableWorkspaceRoot(prefix);
   tempDirs.push(root);
   const dataDir = join(root, "data");
   const wsDir = join(root, "ws");

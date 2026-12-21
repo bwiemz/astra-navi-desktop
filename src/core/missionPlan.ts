@@ -11,6 +11,7 @@ import {
   checkCommandAgainstConstraints,
   checkDeleteAgainstConstraints,
   checkFileMutationAgainstConstraints,
+  checkNetworkAgainstConstraints,
   extractMissionConstraints,
 } from "./goalMissionDecomposer.ts";
 import { SealedDocument } from "./sealedFile.ts";
@@ -1093,6 +1094,10 @@ function checkMissionStepAgainstGoalConstraints(goal: string, step: MissionStep)
   if (typeof toolCall.args["command"] === "string" && toolCall.args["command"].trim()) {
     const res = checkCommandAgainstConstraints(toolCall.args["command"], constraints);
     return res.allowed ? null : (res.reason ?? "Step violates mission command constraint.");
+  }
+  if (/(?:^|[^a-z])(?:web_search|read_web_page|fetch_url|http_get|http_post|browse|navigate)(?:$|[^a-z])/.test(lowerTool)) {
+    const res = checkNetworkAgainstConstraints(toolCall.tool, constraints);
+    if (!res.allowed) return res.reason ?? "Step violates mission network constraint.";
   }
   return null;
 }

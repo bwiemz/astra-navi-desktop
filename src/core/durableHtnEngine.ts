@@ -15,6 +15,7 @@ import {
   checkCommandAgainstConstraints,
   checkDeleteAgainstConstraints,
   checkFileMutationAgainstConstraints,
+  checkNetworkAgainstConstraints,
   decomposeNaturalLanguageGoal,
   extractMissionConstraints,
   type GoalDecompositionPlan,
@@ -484,6 +485,13 @@ function inspectNodeConstraintViolation(
     const check = checkCommandAgainstConstraints(script, constraints, allowedRoot);
     if (!check.allowed) {
       return check.reason ?? `Node "${node.nodeId}" violates script/command constraint.`;
+    }
+  }
+  if (inputs["phase"] === "web_search" || typeof inputs["stagingOrigin"] === "string") {
+    const netTarget = String(inputs["stagingOrigin"] ?? inputs["webSearchQuery"] ?? "web_search");
+    const check = checkNetworkAgainstConstraints(netTarget, constraints);
+    if (!check.allowed) {
+      return check.reason ?? `Node "${node.nodeId}" violates network constraint.`;
     }
   }
   return null;

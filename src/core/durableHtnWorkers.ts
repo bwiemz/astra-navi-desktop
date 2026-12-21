@@ -34,9 +34,11 @@ import {
   applySurgicalEditToText,
   checkCommandAgainstConstraints,
   checkFileMutationAgainstConstraints,
+  checkNetworkAgainstConstraints,
   extractMissionConstraints,
   type SurgicalFileEdit,
 } from "./goalMissionDecomposer.ts";
+import { MissionEnvelopeError } from "./missionEnvelope.ts";
 import type { WasiCodeActRunner } from "./wasiCodeAct.ts";
 import { z } from "zod";
 
@@ -297,12 +299,14 @@ function parseSurgicalEdits(raw: unknown): SurgicalFileEdit[] | undefined {
     if (op === "replace_text") {
       const find = typeof rec["find"] === "string" ? rec["find"] : undefined;
       const replace = typeof rec["replace"] === "string" ? rec["replace"] : undefined;
+      const contextKey = asString(rec["contextKey"], 160);
       if (find !== undefined && replace !== undefined) {
         out.push({
           op: "replace_text",
           relativePath: filePath,
           find,
           replace,
+          ...(contextKey ? { contextKey } : {}),
           ...(rec["all"] === true ? { all: true } : {}),
         });
       }
@@ -413,8 +417,38 @@ export function createRealHtnLeafExecutor(deps: RealHtnLeafExecutorDeps = {}) {
     const exclusionPolicy = deps.getExclusionPolicy?.();
     const pool = deps.getSubWorkerPool?.() ?? null;
 
-    // 1. Real confined read-only workspace inspection / research
+    // 1. Real confined read-only workspace inspection / research (and fail-closed offline web_search)
     if (ctx.capability === "read_only_research") {
+      if (phase === "web_search") {
+        const webQuery = asString(ctx.scopedInputs["webSearchQuery"], 200) ?? goalText;
+        const netCheck = checkNetworkAgainstConstraints(webQuery, missionConstraints);
+        if (!netCheck.allowed) {
+          throw new DurableHtnError(
+            "CONSTRAINT_VIOLATION",
+            netCheck.reason ?? `Prohibited web search "${webQuery}".`,
+          );
+        }
+        const elapsedMs = performance.now() - started;
+        const msg =
+          `Web search for "${webQuery}" is unavailable in offline confined mission execution (no network egress); ` +
+          `no local files were modified and no commands were run.`;
+        return buildVerifiedLeafOutcome({
+          ok: false,
+          rawSummary: msg,
+          actionSignature: `${ctx.capability}:${phase}:offline-unavailable`,
+          elapsedMs,
+          receipts: [
+            buildMissionVerifiedToolReceipt({
+              tool: "web_search",
+              input: JSON.stringify({ query: webQuery }),
+              result: "Refused/unavailable: offline confined mission execution (no network egress).",
+              outcome: "refused",
+              ms: Math.round(elapsedMs),
+            }),
+          ],
+          errorMessage: msg,
+        });
+      }
       const query = asString(ctx.scopedInputs["query"], 200) ?? goalText;
       if (pool) {
         const parentPolicy = buildParentOrchestratorPolicyIr({
@@ -506,6 +540,15 @@ export function createRealHtnLeafExecutor(deps: RealHtnLeafExecutorDeps = {}) {
     if (ctx.capability === "ui_verify") {
       const stagingOrigin = asString(ctx.scopedInputs["stagingOrigin"], 200);
       const probePath = asString(ctx.scopedInputs["probePath"], 200) ?? "/";
+      if (stagingOrigin) {
+        const netCheck = checkNetworkAgainstConstraints(`${stagingOrigin}${probePath}`, missionConstraints);
+        if (!netCheck.allowed) {
+          throw new DurableHtnError(
+            "CONSTRAINT_VIOLATION",
+            netCheck.reason ?? `Prohibited HTTP probe "${stagingOrigin}${probePath}".`,
+          );
+        }
+      }
       if (stagingOrigin && pool) {
         const parentPolicy = buildParentOrchestratorPolicyIr({
           policyId: `htn-${ctx.missionId}`,
@@ -680,6 +723,13 @@ export function createRealHtnLeafExecutor(deps: RealHtnLeafExecutorDeps = {}) {
     const editIntentRaw = ctx.scopedInputs["editIntent"];
     if (editIntentRaw && typeof editIntentRaw === "object" && !Array.isArray(editIntentRaw)) {
       const intentRec = editIntentRaw as Record<string, unknown>;
+      if (intentRec["action"] === "out_of_workspace_refused") {
+        const targetRel = asString(intentRec["targetPath"], 240) ?? "(outside-workspace)";
+        throw new MissionEnvelopeError(
+          "ENVELOPE_WRITE_OUT_OF_BOUNDS",
+          `Refused out-of-workspace path target "${targetRel}" strictly before execution (zero bytes written).`,
+        );
+      }
       if (intentRec["action"] === "partial_edit_requires_spec") {
         const targetRel = asString(intentRec["targetPath"], 240);
         const msg = targetRel

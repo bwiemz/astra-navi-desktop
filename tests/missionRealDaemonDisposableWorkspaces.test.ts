@@ -1,7 +1,7 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, rm, writeFile } from "node:fs/promises";
 import { join, relative } from "node:path";
+import { createDisposableWorkspaceRoot } from "./helpers/disposableMissionWorkspace.ts";
 import { afterEach, describe, expect, it } from "vitest";
 import { type DurableHtnError } from "../src/core/durableHtnEngine.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
@@ -91,7 +91,7 @@ function workspacesByteEqual(a: Map<string, Buffer>, b: Map<string, Buffer>): bo
 }
 
 async function createDaemonHarness(prefix: string): Promise<DaemonHarness> {
-  const root = await mkdtemp(join(tmpdir(), prefix));
+  const root = createDisposableWorkspaceRoot(prefix);
   const dataDir = join(root, "data");
   const wsDir = join(root, "ws");
   const npmCache = join(root, "npm-cache");
