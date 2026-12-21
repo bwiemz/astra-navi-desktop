@@ -2,16 +2,18 @@ import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, win32 as win32Path } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { createTools, guarded, type ToolHost } from "../src/core/agentTools.ts";
 import { DurableHtnEngine } from "../src/core/durableHtnEngine.ts";
 import { MemoryStore } from "../src/core/memory.ts";
+import type { PathHost } from "../src/core/pathIdentity.ts";
 import { toolVerdict, type PolicyContext } from "../src/core/permissions.ts";
 import {
   IMMUTABLE_SPEC_BLOCK_REASON,
   IMMUTABLE_TAP_SPEC_REL_PATH,
   IMMUTABLE_TAP_SPEC_SHA256,
+  resolveCanonicalPathWithTail,
   VHARNESS_AUDIT_SEALED_FILE,
   verifyImmutableTapSpecOnDisk,
   type TapProofTicket,
@@ -812,6 +814,7 @@ describe("Phase v9.0 Track 1: Verus astra-vharness-kernel, Kani FFI Bounds & Lea
         "echo pwned > innocent.txt",
         "cp /etc/hosts linkdir/TapActionGuard.lean",
         "dd if=/dev/zero of=dirhop1/NewBypass.lean count=1",
+        "dd if=/dev/zero of=dirhop1\\NewBypass.lean count=1",
       ]) {
         const out = await runCmdHandler({ command: cmd });
         expect(out, `Expected shell symlink command "${cmd}" to be blocked`).toContain(
@@ -819,6 +822,52 @@ describe("Phase v9.0 Track 1: Verus astra-vharness-kernel, Kani FFI Bounds & Lea
         );
       }
       expect(askCalled).toBe(0);
+
+      // 2b. Windows backslash path + multi-hop junction pointing to non-existent tail inside formal/lean/
+      const winLinks = new Map<string, string>([
+        ["C:/Users/runner/ws/dirhop1", "C:\\Users\\runner\\ws\\linkdir"],
+        ["C:/Users/runner/ws/linkdir", "C:\\Users\\runner\\ws\\formal\\lean"],
+      ]);
+      const winExisting = new Set<string>([
+        "C:/",
+        "C:/Users",
+        "C:/Users/runner",
+        "C:/Users/runner/ws",
+        "C:/Users/runner/ws/formal",
+        "C:/Users/runner/ws/formal/lean",
+        "C:/Users/runner/ws/linkdir",
+        "C:/Users/runner/ws/dirhop1",
+      ]);
+      const mockWinHost: PathHost = {
+        platform: "win32",
+        path: win32Path,
+        isSymlinkSync: (p) => {
+          const s = p.replace(/\\/g, "/");
+          if (winLinks.has(s)) return true;
+          if (winExisting.has(s)) return false;
+          const e = new Error("ENOENT") as NodeJS.ErrnoException;
+          e.code = "ENOENT";
+          throw e;
+        },
+        readlinkSync: (p) => {
+          const target = winLinks.get(p.replace(/\\/g, "/"));
+          if (!target) throw new Error("EINVAL");
+          return target;
+        },
+        realpathNativeSync: (p) => {
+          const s = p.replace(/\\/g, "/");
+          if (winExisting.has(s)) return s;
+          const e = new Error("ENOENT") as NodeJS.ErrnoException;
+          e.code = "ENOENT";
+          throw e;
+        },
+        identitySync: () => null,
+      };
+      const resolvedWin = resolveCanonicalPathWithTail(
+        "C:\\Users\\runner\\ws\\dirhop1\\NewBypass.lean",
+        mockWinHost,
+      );
+      expect(resolvedWin).toBe("C:/Users/runner/ws/formal/lean/NewBypass.lean");
 
       // 3. VHarnessKernelSupervisor.authorizeTier3Action MUST reject symlink targets with baseDir
       const turn = await sup.beginTurn();

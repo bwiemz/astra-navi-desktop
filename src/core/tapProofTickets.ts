@@ -24,6 +24,8 @@ import {
   canonicalNameSync,
   isNetworkPath,
   leadsToAnotherMachineSync,
+  NODE_PATH_HOST,
+  type PathHost,
 } from "./pathIdentity.ts";
 
 /**
@@ -123,7 +125,11 @@ function hasFormalLeanSegments(candidate: string): boolean {
 }
 
 function isContainedInsideDir(dirPath: string, targetPath: string): boolean {
-  const rel = relative(dirPath, targetPath);
+  const normDir = dirPath.replace(/\\/g, "/");
+  const normTarget = targetPath.replace(/\\/g, "/");
+  const cmpDir = process.platform === "win32" ? normDir.toLowerCase() : normDir;
+  const cmpTarget = process.platform === "win32" ? normTarget.toLowerCase() : normTarget;
+  const rel = relative(cmpDir, cmpTarget);
   if (rel === "") return true;
   if (rel === ".." || rel.startsWith("../") || rel.startsWith("..\\") || isAbsolute(rel)) {
     return false;
@@ -141,16 +147,23 @@ function isUncOrRemotePathSpelling(raw: string): boolean {
  * Resolves symlink chains (file symlinks, directory symlinks, multi-hop chains, and dangling
  * symlinks) while NEVER touching Windows UNC/network shares and reusing `pathIdentity.ts`'s
  * per-verdict `withLinkMemo` cache so lookup cost remains strictly bounded.
+ *
+ * Always normalizes separators to forward slashes before invoking `canonicalNameSync`
+ * (required on Windows so `followLinksSync` walks every directory/junction segment even when
+ * the leaf file does not yet exist).
  */
-export function resolveCanonicalPathWithTail(absTarget: string): string {
-  if (isUncOrRemotePathSpelling(absTarget) || leadsToAnotherMachineSync(absTarget)) {
+export function resolveCanonicalPathWithTail(
+  absTarget: string,
+  host: PathHost = NODE_PATH_HOST,
+): string {
+  if (isUncOrRemotePathSpelling(absTarget) || leadsToAnotherMachineSync(absTarget, host)) {
     return absTarget;
   }
-  const normalized = resolve(absTarget);
-  if (isUncOrRemotePathSpelling(normalized) || leadsToAnotherMachineSync(normalized)) {
+  const normalized = host === NODE_PATH_HOST ? resolve(absTarget) : absTarget;
+  if (isUncOrRemotePathSpelling(normalized) || leadsToAnotherMachineSync(normalized, host)) {
     return normalized;
   }
-  return canonicalNameSync(normalized);
+  return canonicalNameSync(normalized.replace(/\\/g, "/"), host);
 }
 
 function resolveLeanDirContext(baseDir?: string): {

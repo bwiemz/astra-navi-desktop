@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-21T00:46:45.568Z",
-  "attestedCommit": "12181f02f6e1092d7f63ec0d4d70a2ec3e07faf6",
+  "generatedAt": "2026-12-21T01:05:51.410Z",
+  "attestedCommit": "fd4cf5914a506c944a5911379563352417ebb308",
   "tierCounts": {
     "A": 77,
     "B": 98,
@@ -5414,8 +5414,8 @@
       "claimId": "CLM-214",
       "tier": "A",
       "status": "verified",
-      "attestedCommit": "12181f02f6e1092d7f63ec0d4d70a2ec3e07faf6",
-      "attestedAt": "2026-12-21T00:46:45.568Z",
+      "attestedCommit": "fd4cf5914a506c944a5911379563352417ebb308",
+      "attestedAt": "2026-12-21T01:05:51.410Z",
       "rowDigest": "1b61838a0b72b248ac1d4652b356250b6a1858947372faaa81089989b95c756f",
       "citedFiles": {
         "evals/results/BENCHMARKS.md": "bf431d7a52d2820df5c7a46659b133da28096e6eb2ae013f75070d525fba2fd5",
@@ -5435,7 +5435,7 @@
         "src/core/durableHtnEngine.ts": "481658ab36d58b7067fdb3845dd856409073b1973fa3aff78b5d77a02839f491",
         "src/core/permissions.ts": "b018b7403bfde8a0ca88bd93080e611d24ffc43048fb79b537c3deef422587ad",
         "src/core/profileBackup.ts": "b09a8f3002dae46122c2ccec49f9d23cc916a504b57e1c94000d1c75e6f2ceb0",
-        "src/core/tapProofTickets.ts": "dc32564f8d59fe15383c2b54eba3a0366ef35a7b6ceda528b2275650e9aae131",
+        "src/core/tapProofTickets.ts": "9148ca95b1cb99e68830881355732e2f74f19d5946e137fa4b30eb85f6484944",
         "src/core/vharnessKernel.ts": "27da394ab9433a6c2c89742eeea50adb3960ebfd4abf8e40c527b7186463f66b",
         "src/daemon/handlers/vharnessHandlers.ts": "0beaf5b871f229c68b57945cd34e5dc52f9a37ce8ea9475e72070bdee0a4c611",
         "src/daemon/runtime.ts": "1222dc7c6559ba1d889e393b1a50042b092ac0fc363d0d9c9fad4daade7d3e88",
@@ -5444,9 +5444,9 @@
         "src/renderer/src/workbench/vharnessAuditPanel.ts": "a8cbe6311ebf2c15e39fa47e1cd64b0adb7cf6592b06e6ec60b1731d066f9196",
         "tests/e2e/opaque/v90_vharness_workbench.e2e.ts": "4a853b7cb9a494b76f53b1560ecb16b9e1385e4c55943733206ab334efa56807",
         "tests/helpers/zpDataDir.ts": "5a2d708c48e00212026c4b9a50e9f296ec1dc707fc739d86f845f98c9427416a",
-        "tests/v90VharnessTapKernel.test.ts": "8b567542beea3500126a4ee12d8c896cdc412c0fc14d52d02a94a8e0c573b365"
+        "tests/v90VharnessTapKernel.test.ts": "15a0c36c94f7632350867e31fceb8ccd1f0cc8737b45e5bbbbd10c9dc12a48eb"
       },
-      "attestationDigest": "11a7bb39697adc14cfe83f36fbb5f21aa5ce2c037629a824371520c8f9a7b602"
+      "attestationDigest": "35f92699bc18de6c9819a3368799aac3ed16e982533d4f6214b59ff959ebffc0"
     }
   }
 }
