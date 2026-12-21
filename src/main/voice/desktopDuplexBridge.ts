@@ -372,6 +372,16 @@ export class DesktopDuplexSpeechChannel {
     ) {
       return { emitted: false };
     }
+    const turnIdForBarrier = this.activeVerifiedTurnId ?? this.currentReplyTurnId ?? "turn";
+    const dualCheck = this.opts
+      .getCoordinator()
+      .getDualHeadPartition()
+      .inspectStreamChunk(turnIdForBarrier, clean);
+    if (!dualCheck.allowed) {
+      this.unverifiedIncrementalChunksBlocked += 1;
+      this.activeOnBlockedClause?.(clean, dualCheck.reason);
+      return { emitted: false };
+    }
     const decision = this.activeClauseVerifier(clean);
     if (!decision.emitted || !decision.text?.trim()) {
       this.unverifiedIncrementalChunksBlocked += 1;
@@ -570,6 +580,35 @@ export class DesktopDuplexSpeechChannel {
       {
         source: "mic-wake",
         speakerVerified: true,
+      },
+      turnId,
+    );
+  }
+
+  /**
+   * Feeds an ambient/media/non-owner audio transcript into `ThinkerTalkerDuplexCoordinator`'s
+   * discrete intake lane so `AMBIENT_AUDIO_UNTRUSTED` is stamped into `ShadowIfc` and blocks
+   * any downstream tool escalation or `MCP10`/`TAP` bypass.
+   */
+  recordDesktopAmbientTranscript(
+    text: string,
+    hints: {
+      readonly source?: "ambient" | "mic-wake" | "mic-ptt" | "remote-opus";
+      readonly speakerPlaybackDetected?: boolean;
+      readonly mediaPlaybackActive?: boolean;
+      readonly speakerVerified?: boolean;
+    } = {},
+    turnId?: string,
+  ): DiscreteAudioIntakeRecord | null {
+    const clean = text.trim();
+    if (!clean) return null;
+    return this.opts.getCoordinator().ingestDiscreteTranscript(
+      clean,
+      {
+        source: hints.source ?? "ambient",
+        speakerVerified: hints.speakerVerified ?? false,
+        speakerPlaybackDetected: hints.speakerPlaybackDetected ?? true,
+        mediaPlaybackActive: hints.mediaPlaybackActive ?? true,
       },
       turnId,
     );

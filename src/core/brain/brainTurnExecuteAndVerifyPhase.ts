@@ -1,4 +1,5 @@
 import type { BrainEvent } from "../../shared/ipc.ts";
+import type { FastWeightProvenance } from "../../shared/v92OmniShadowIpc.ts";
 import { characterOverrideFromConfig } from "../characterLayer.ts";
 import { computeStreamingSpanEntropy } from "../conformalCalibration.ts";
 import {
@@ -201,6 +202,36 @@ export async function executePromptStreamPhase(
   ctx.ttcDecision = ttcDecision;
   brain.lastTtcDecision = ttcDecision;
 
+  const omniShadowPorts =
+    typeof deps.omniShadow === "function" ? deps.omniShadow() : (deps.omniShadow ?? null);
+  const shadowTurnId = ctx.turnRecordId || `brain-turn-${Date.now()}`;
+  const activeEngineProfile =
+    deps.config.value.inference.executionEngineProfile ?? "speculative-ar-default";
+  const initialShadowProvenance: FastWeightProvenance =
+    brain.audioTaint || Boolean(message.omniAudio)
+      ? "ambient_audio_untrusted"
+      : brain.mcpTaint
+        ? "mcp_untrusted"
+        : brain.visualTaint !== null
+          ? "vision_untrusted"
+          : brain.readOutsideText
+            ? "web_untrusted"
+            : "owner_trusted";
+  let activeShadowTurnStarted = false;
+  if (omniShadowPorts && !isNonCorrectionEvent && !signal.aborted) {
+    try {
+      await omniShadowPorts.fastWeightShadow.beginTurn({
+        turnId: shadowTurnId,
+        provenance: initialShadowProvenance,
+        engineProfile: activeEngineProfile,
+        tainted: initialShadowProvenance !== "owner_trusted",
+      });
+      activeShadowTurnStarted = true;
+    } catch {
+      // Vault-locked or unavailable shadow store must never block ordinary turns.
+    }
+  }
+
   const useMonotonicToolPrefix =
     !message.event && !message.correction && !brain.turnAway && !activeLocality?.leavesMachine;
   const promptRun = session.prompt(ctx.prompt, {
@@ -268,6 +299,15 @@ export async function executePromptStreamPhase(
             handsOff: deps.config.value.handsOff,
             onAudioTaint: (taint: AudioTaintContext) => {
               ctx.latchOmniAudioTaint(taint);
+              omniShadowPorts?.dualHeadPartition.tagIncomingAudio(
+                shadowTurnId,
+                ctx.effectiveMessageText,
+                {
+                  source: taint.source === "ambient-audio" ? "ambient" : "mic-ptt",
+                  speakerVerified: taint.source !== "ambient-audio",
+                  speakerPlaybackDetected: taint.source === "ambient-audio",
+                },
+              );
             },
           }
         : {}),
@@ -288,6 +328,15 @@ export async function executePromptStreamPhase(
         if (!brain.replyOpen) brain.replyHasText = false;
         return;
       }
+      if (omniShadowPorts && !isNonCorrectionEvent) {
+        const dualCheck = omniShadowPorts.dualHeadPartition.inspectStreamChunk(
+          shadowTurnId,
+          cleanChunk,
+        );
+        if (!dualCheck.allowed && !brain.moodStream.isHoldingForVerification()) {
+          brain.moodStream.beginVerificationHold();
+        }
+      }
       if (!brain.moodStream.isHoldingForVerification() && !brain.moodStream.isSentenceGateArmed()) {
         brain.openReply();
       } else if (!brain.replyOpen) {
@@ -297,11 +346,56 @@ export async function executePromptStreamPhase(
     },
   });
 
-  const rawPromptReturn: unknown = await promptRun.finally(() => {
+  let rawPromptReturn: unknown;
+  try {
+    rawPromptReturn = await promptRun;
+  } catch (err) {
+    if (omniShadowPorts && activeShadowTurnStarted) {
+      await omniShadowPorts.fastWeightShadow
+        .rollbackTurn(
+          shadowTurnId,
+          "Brain turn threw during execution: rolled back shadow fast-weight state byte-identically.",
+          { isTaintAutoRollback: false },
+        )
+        .catch(() => undefined);
+      omniShadowPorts.dualHeadPartition.clearTurn(shadowTurnId);
+    }
+    throw err;
+  } finally {
     stopListener?.();
     if (brain.turnMarks !== null) brain.leaveMarksStub(brain.turnMarks.stub);
-  });
+  }
   ctx.rawPromptReturn = rawPromptReturn;
+
+  if (omniShadowPorts && activeShadowTurnStarted) {
+    const turnTainted =
+      brain.readOutsideText ||
+      brain.audioTaint ||
+      brain.mcpTaint ||
+      brain.visualTaint !== null ||
+      ctx.paramGuardTrippedReason !== null ||
+      brain.turnRefused;
+    try {
+      if (signal.aborted || turnTainted) {
+        await omniShadowPorts.fastWeightShadow.rollbackTurn(
+          shadowTurnId,
+          signal.aborted
+            ? "Brain turn aborted: rolled back shadow fast-weight state byte-identically."
+            : "Untrusted/tainted Brain turn: rolled back disposable shadow fast-weight state.",
+          { isTaintAutoRollback: turnTainted && !signal.aborted },
+        );
+      } else {
+        await omniShadowPorts.fastWeightShadow.commitTurn(shadowTurnId, {
+          taintViolation: false,
+          ambientAudioTainted: false,
+        });
+      }
+    } catch {
+      // Never throw on shadow cleanup if vault locked mid-turn.
+    } finally {
+      omniShadowPorts.dualHeadPartition.clearTurn(shadowTurnId);
+    }
+  }
 
   const foldTail = foldStripper.flush();
   if (foldTail) {

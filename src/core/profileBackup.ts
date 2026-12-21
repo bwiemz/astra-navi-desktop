@@ -99,6 +99,7 @@ import {
 import { SKILL_DGM_ARCHIVE_SEALED_FILE } from "./skillOnlyDgm.ts";
 import { CAUSAL_GROUND_SEALED_FILE } from "./sharedGroundLedger.ts";
 import { SEL4_EDGE_SEALED_FILE } from "./sel4EdgeSupervisor.ts";
+import { FAST_WEIGHT_SHADOW_SEALED_FILE } from "./fastWeightShadowState.ts";
 import { SDFT_ADAPTERS_DIR_NAME } from "./sdftEpochManager.ts";
 import { UPDATE_FLOOR_SEALED_FILE } from "./signedRuntimeManifest.ts";
 import { STORIES_SEALED_FILE } from "./storiesStore.ts";
@@ -386,6 +387,7 @@ const KEPT_ACROSS_RESTORE: ReadonlySet<string> = new Set([
   SKILL_DGM_ARCHIVE_SEALED_FILE,
   CAUSAL_GROUND_SEALED_FILE,
   SEL4_EDGE_SEALED_FILE,
+  FAST_WEIGHT_SHADOW_SEALED_FILE,
 ]);
 /**
  * The same, for files named after what they hold: each recorded workflow

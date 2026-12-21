@@ -34,6 +34,7 @@ import type { VHarnessController } from "../daemon/handlers/vharnessHandlers.ts"
 import type { ProjectLoraDgmController } from "../daemon/handlers/projectLoraDgmHandlers.ts";
 import type { CausalGroundController } from "../daemon/handlers/causalGroundHandlers.ts";
 import type { Sel4EdgeController } from "../daemon/handlers/sel4EdgeHandlers.ts";
+import type { OmniShadowController } from "../daemon/handlers/omniShadowHandlers.ts";
 import type { VisionVpiController } from "../daemon/handlers/visionVpiHandlers.ts";
 import type { WhiteBoxProbeController } from "../daemon/handlers/whiteBoxProbeHandlers.ts";
 import { WORKBENCH_TABS, type WorkbenchTab } from "../shared/workbench.ts";
@@ -51,6 +52,7 @@ import { createVHarnessIpc } from "./vharnessIpc.ts";
 import { createProjectLoraDgmIpc } from "./projectLoraDgmIpc.ts";
 import { createCausalGroundIpc } from "./causalGroundIpc.ts";
 import { createSel4EdgeIpc } from "./sel4EdgeIpc.ts";
+import { createOmniShadowIpc } from "./omniShadowIpc.ts";
 import { createVisionVpiIpc } from "./visionVpiIpc.ts";
 import { createWhiteBoxProbeIpc } from "./whiteBoxProbeIpc.ts";
 import { createWave2Ipc } from "./wave2Ipc.ts";
@@ -104,6 +106,7 @@ export interface WorkbenchDeps {
   projectLoraDgm?(): ProjectLoraDgmController | null;
   causalGround?(): CausalGroundController | null;
   sel4Edge?(): Sel4EdgeController | null;
+  omniShadow?(): OmniShadowController | null;
   visualGrounder?(): HybridVisualGrounder | null;
   actionTransactionRunner?(): ActionTransactionRunner | null;
   reach?(): Reach | null;
@@ -305,6 +308,13 @@ export function createWorkbenchController(deps: WorkbenchDeps): WorkbenchControl
     assertDataUnlocked: deps.assertDataUnlocked,
     isAuthorizedSender: fromWorkbenchWindow,
   });
+  const omniShadowIpc = createOmniShadowIpc({
+    omniShadow: deps.omniShadow,
+    attachedClient: deps.attachedClient,
+    isLocked: deps.isLocked,
+    assertDataUnlocked: deps.assertDataUnlocked,
+    isAuthorizedSender: fromWorkbenchWindow,
+  });
 
   function sendTab(win: BrowserWindow, tab: WorkbenchTab): void {
     win.webContents.send("workbench:select-tab", tab);
@@ -372,6 +382,7 @@ export function createWorkbenchController(deps: WorkbenchDeps): WorkbenchControl
     projectLoraDgmIpc.registerIpc();
     causalGroundIpc.registerIpc();
     sel4EdgeIpc.registerIpc();
+    omniShadowIpc.registerIpc();
   }
 
   return {

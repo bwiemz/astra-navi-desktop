@@ -256,6 +256,7 @@ export function createDaemonRuntimeHandlers(
     getProjectLoraAdapters: () => v5Handlers.projectLoraDgm.getAdapterManager(),
     getSpatialObjectMemory: () => v5Handlers.spatialMemory.getStoreIfUnlocked(),
     getCausalGround: () => v5Handlers.causalGround.getLedger(),
+    getFastWeightShadow: () => v5Handlers.omniShadow.getFastWeightShadow(),
     getLessons: () => daemon.getLessons(),
     getSkillLoader: () => daemon.getSkillLoader(),
     getImportedSkillRecord: ctx.getImportedSkillRecord,

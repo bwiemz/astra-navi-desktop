@@ -289,6 +289,7 @@ import type { VHarnessController } from "./handlers/vharnessHandlers.ts";
 import type { ProjectLoraDgmController } from "./handlers/projectLoraDgmHandlers.ts";
 import type { CausalGroundController } from "./handlers/causalGroundHandlers.ts";
 import type { Sel4EdgeController } from "./handlers/sel4EdgeHandlers.ts";
+import type { OmniShadowController } from "./handlers/omniShadowHandlers.ts";
 import type { VisionVpiController } from "./handlers/visionVpiHandlers.ts";
 import type { WhiteBoxProbeController } from "./handlers/whiteBoxProbeHandlers.ts";
 import type { V5RuntimeHandlers } from "./handlers/v5RuntimeWiring.ts";
@@ -832,6 +833,7 @@ export class AstraDaemon {
       this.v5Handlers.projectLoraDgm.releaseLockedCaches();
       this.v5Handlers.causalGround.releaseLockedCaches();
       this.v5Handlers.sel4Edge.releaseLockedCaches();
+      this.v5Handlers.omniShadow.releaseLockedCaches();
       this.emitClearedGaze(false, true);
       this.missions?.handleVaultLock();
       void killActiveWorkflows("screen-lock").catch(() => undefined);
@@ -844,6 +846,7 @@ export class AstraDaemon {
       if (!this.isLocked()) {
         void this.v5Handlers.causalGround.getLedger().hydrateIfPersisted().catch(() => undefined);
         void this.v5Handlers.sel4Edge.getSupervisor().hydrateIfPersisted().catch(() => undefined);
+        void this.v5Handlers.omniShadow.hydrateIfPersisted().catch(() => undefined);
       }
     }
   }
@@ -1357,6 +1360,9 @@ export class AstraDaemon {
   }
   getSel4Edge(): Sel4EdgeController {
     return this.v5Handlers.sel4Edge;
+  }
+  getOmniShadow(): OmniShadowController {
+    return this.v5Handlers.omniShadow;
   }
 
   /** Waits up to `timeoutMs` for the background boot hardware probe (if active) so VRAM cards hydrate cleanly. */
@@ -2543,6 +2549,10 @@ export class AstraDaemon {
     this.recall.setCmiGate(this.v5Handlers.causalGround.getLedger().cmiGate);
     await this.v5Handlers.causalGround.getLedger().hydrateIfPersisted().catch(() => undefined);
     await this.v5Handlers.sel4Edge.getSupervisor().hydrateIfPersisted().catch(() => undefined);
+    this.voiceAudio
+      .getDuplexCoordinator()
+      .setDualHeadPartition(this.v5Handlers.omniShadow.getDualHeadPartition());
+    await this.v5Handlers.omniShadow.hydrateIfPersisted().catch(() => undefined);
     this.learner = memBoot.learner;
     this.archive = memBoot.archive;
     this.memoryDreamer = memBoot.memoryDreamer;
@@ -3459,6 +3469,7 @@ export class AstraDaemon {
       this.v5Handlers.projectLoraDgm.releaseLockedCaches();
       this.v5Handlers.causalGround.releaseLockedCaches();
       this.v5Handlers.sel4Edge.releaseLockedCaches();
+      this.v5Handlers.omniShadow.releaseLockedCaches();
       await this.v5Handlers.homeCluster.dispose().catch(() => undefined);
       await this.v5Handlers.realtimeReflex.dispose().catch(() => undefined);
       await this.v5Handlers.vharness.dispose().catch(() => undefined);

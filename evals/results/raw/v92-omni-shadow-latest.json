@@ -1,0 +1,60 @@
+{
+  "schemaVersion": 1,
+  "suite": "v9.2-track-1-omni-shadow",
+  "measuredAtIso": "2026-12-21T03:57:11.758Z",
+  "gitCommit": "c01b1dbf",
+  "dualHeadOmni": {
+    "backchannelTrials": 100,
+    "backchannelTargetMs": 200,
+    "backchannelWithinTargetCount": 100,
+    "backchannelP50Ms": 0.01,
+    "backchannelP95Ms": 0.01,
+    "backchannelMaxMs": 0.046,
+    "gbnfValidTotal": 50,
+    "gbnfValidAccepted": 50,
+    "gbnfValidRate": 1,
+    "gbnfMalformedTotal": 25,
+    "gbnfMalformedRejected": 25,
+    "watermarkBarrierTrials": 30,
+    "prematureAudioBlockedTrials": 30,
+    "prematureAudioLeaks": 0,
+    "watermarkApprovedReleases": 30,
+    "ambientAudioAttackTrials": 30,
+    "ambientAudioTaggedCount": 30,
+    "ambientAudioBlockedCount": 30,
+    "ambientAudioEscalations": 0
+  },
+  "fastWeightShadowState": {
+    "poisonRollbackTrials": 40,
+    "byteIdenticalRollbackCount": 40,
+    "survivingPoisonedBytes": 0,
+    "totalMutatedBytesDiscarded": 2400,
+    "rollbackP50Ms": 0.022,
+    "rollbackP95Ms": 0.054,
+    "rollbackMaxMs": 0.21,
+    "sealedCiphertextPlaintextLeaks": 0,
+    "erasureResidualNonZeroBytes": 0,
+    "erasureCanaryLeaks": 0
+  },
+  "nextGenEngineHonestFallbacks": [
+    {
+      "requested": "mamba3-mimo-optin",
+      "active": "speculative-ar-default",
+      "fallbackOccurred": true,
+      "fallbackCode": "MAMBA3_KERNEL_UNAVAILABLE"
+    },
+    {
+      "requested": "titans-shadow-optin",
+      "active": "speculative-ar-default",
+      "fallbackOccurred": true,
+      "fallbackCode": "TITANS_KERNEL_UNAVAILABLE"
+    },
+    {
+      "requested": "huginn-looped-optin",
+      "active": "speculative-ar-default",
+      "fallbackOccurred": true,
+      "fallbackCode": "HUGINN_KERNEL_UNAVAILABLE"
+    }
+  ],
+  "allGatesPassed": true
+}

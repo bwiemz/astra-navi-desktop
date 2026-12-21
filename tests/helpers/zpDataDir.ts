@@ -882,6 +882,10 @@ export const SEALED_FILES: readonly (readonly [string, string])[] = [
     "sel4-edge-supervisor",
     "her machine-local encrypted seL4 Microkit Rust edge safety supervisor policy-halt latch and rejection audit ledger",
   ],
+  [
+    "fast-weight-shadow",
+    "her local-only encrypted IFC-isolated Titans/TTT-E2E fast-weight base state snapshot and poison-rollback audit ledger",
+  ],
   ["skill-evolution-ledger", "her local-only Ed25519-signed evolved skill generation ledger"],
   ["skill-evolution-signing-key", "her local-only Ed25519 key for signing evolved skill generations"],
   ["durable-execution", "her durable job queue and workflow execution checkpoints"],

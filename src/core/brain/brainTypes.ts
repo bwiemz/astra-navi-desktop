@@ -69,6 +69,13 @@ import type { WorkflowRecorder } from "../workflowRecorder.ts";
 import type { WorkflowRunner } from "../workflowRunner.ts";
 import type { TapProofTicketGate } from "../vharnessKernel.ts";
 import type { SharedGroundLedger } from "../sharedGroundLedger.ts";
+import type { DualHeadOmniPartitionController } from "../dualHeadOmniPartition.ts";
+import type { FastWeightShadowStateManager } from "../fastWeightShadowState.ts";
+
+export interface OmniShadowBrainPorts {
+  readonly dualHeadPartition: DualHeadOmniPartitionController;
+  readonly fastWeightShadow: FastWeightShadowStateManager;
+}
 
 export interface BrainDeps {
   config: ConfigStore;
@@ -226,6 +233,8 @@ export interface BrainDeps {
   vharnessGate?: TapProofTicketGate | (() => TapProofTicketGate | null);
   /** Optional Phase v9.1 Track 2 Selective CMI, CausalCompose, Shared Ground & Agency ledger. */
   causalGround?: SharedGroundLedger | (() => SharedGroundLedger | null);
+  /** Optional Phase v9.2 Track 1 Dual-Head Native Omni partition + IFC Fast-Weight Shadow-State ports. */
+  omniShadow?: OmniShadowBrainPorts | (() => OmniShadowBrainPorts | null);
   /** Optional explicit Strict Verified Mode override (`H2.2`). */
   strictVerifiedMode?: boolean | (() => boolean);
   /** Optional observer notified on every H3 Seam 2 `EpistemicDecisionRecord`. */

@@ -341,6 +341,9 @@ const PROFILE_LABELS: Readonly<Record<string, string>> = {
   "lumine2-streaming": "Lumine 2 streaming",
   "rwkv7-o1-recurrent": "RWKV-7 O(1)-VRAM recurrent",
   "block-diffusion-optin": "Block-diffusion (gated)",
+  "mamba3-mimo-optin": "Mamba-3 MIMO SSM (opt-in)",
+  "titans-shadow-optin": "Titans / TTT-E2E Shadow-State (opt-in)",
+  "huginn-looped-optin": "Huginn Adaptive Looped Depth (opt-in)",
 };
 
 function listItem(title: string, detail: string, ok?: boolean): HTMLLIElement {
@@ -409,6 +412,9 @@ export function mountExecutionEngineSection(api: ExecutionEngineBridge): { refre
         listItem("Probe", c.probed ? `${c.versionLine ?? "llama-server"}` : "not probed", c.probed),
         listItem("Block-diffusion", `${c.supportsBlockDiffusion ? "supported" : "absent"} — ${c.blockDiffusionReason}`, c.supportsBlockDiffusion),
         listItem("RWKV-7", `${c.supportsRwkv7 ? "verified" : "absent"} — ${c.rwkv7Reason}`, c.supportsRwkv7),
+        listItem("Mamba-3 MIMO", `${c.supportsMamba3Mimo ? "supported" : "absent"} — ${c.mamba3Reason ?? "not probed"}`, c.supportsMamba3Mimo),
+        listItem("Titans / TTT-E2E Shadow", `${c.supportsTitansFastWeight ? "supported" : "absent"} — ${c.titansReason ?? "not probed"}`, c.supportsTitansFastWeight),
+        listItem("Huginn Looped", `${c.supportsHuginnLooped ? "supported" : "absent"} — ${c.huginnReason ?? "not probed"}`, c.supportsHuginnLooped),
         listItem("FP8 KV", c.supportsFp8Kv ? "advertised" : `absent (q8_0 fallback; KV types: ${c.kvCacheTypes.join(", ") || "unknown"})`, c.supportsFp8Kv),
         listItem("MTP (draft-mtp)", c.supportsMtp ? "advertised" : "absent", c.supportsMtp),
         listItem("AOT warmup (--warmup)", c.supportsAotWarmup ? "advertised" : "absent", c.supportsAotWarmup),

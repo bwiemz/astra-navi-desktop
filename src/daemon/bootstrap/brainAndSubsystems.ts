@@ -244,6 +244,7 @@ export function createDaemonBrain(ctx: CreateDaemonBrainContext): Brain {
     executionEngine: () => daemon.getExecutionEngine().getController(),
     vharnessGate: () => daemon.getVHarness().getTapGate(),
     causalGround: () => daemon.getCausalGround().getLedger(),
+    omniShadow: () => daemon.getOmniShadow().getBrainPorts(),
     historyFile: historyFile(dataPath),
     encryptedStore,
     compiledSkills: daemon.getCompiledSkills() ?? undefined,

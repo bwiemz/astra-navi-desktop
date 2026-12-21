@@ -78,7 +78,13 @@ export function resolveBrainExecutionEngineState(
     fallbackCode:
       fallbackOccurred && requestedProfile === "block-diffusion-optin"
         ? "NO_MAINLINE_SERVER_SUPPORT"
-        : null,
+        : fallbackOccurred && requestedProfile === "mamba3-mimo-optin"
+          ? "MAMBA3_KERNEL_UNAVAILABLE"
+          : fallbackOccurred && requestedProfile === "titans-shadow-optin"
+            ? "TITANS_KERNEL_UNAVAILABLE"
+            : fallbackOccurred && requestedProfile === "huginn-looped-optin"
+              ? "HUGINN_KERNEL_UNAVAILABLE"
+              : null,
     fallbackReason: fallbackOccurred
       ? `Fell back to speculative-ar-default: ${requestedProfile} is not active on this runtime.`
       : null,

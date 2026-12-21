@@ -155,6 +155,12 @@ import type {
   Sel4EdgeSnapshotView,
   Sel4EdgeWorkbenchBridge,
 } from "../shared/v92Sel4EdgeIpc.ts";
+import type {
+  OmniShadowActionResult,
+  OmniShadowEngineProfileId,
+  OmniShadowSnapshotView,
+  OmniShadowWorkbenchBridge,
+} from "../shared/v92OmniShadowIpc.ts";
 import { WORKBENCH_TABS, type WorkbenchBridge, type WorkbenchTab } from "../shared/workbench.ts";
 
 const VALID_TABS = new Set<string>(WORKBENCH_TABS.map((t) => t.id));
@@ -604,6 +610,22 @@ const sel4Edge: Sel4EdgeWorkbenchBridge = {
     ipcRenderer.invoke("sel4-edge:run-self-test") as Promise<Sel4EdgeActionResult>,
 };
 
+const omniShadow: OmniShadowWorkbenchBridge = {
+  getSnapshot: () =>
+    ipcRenderer.invoke("omni-shadow:snapshot") as Promise<OmniShadowSnapshotView>,
+  rollbackShadow: (reason?: string) =>
+    ipcRenderer.invoke("omni-shadow:rollback-shadow", reason) as Promise<OmniShadowActionResult>,
+  zeroizeState: (reason?: string) =>
+    ipcRenderer.invoke("omni-shadow:zeroize-state", reason) as Promise<OmniShadowActionResult>,
+  selectEngineProfile: (profile: OmniShadowEngineProfileId) =>
+    ipcRenderer.invoke(
+      "omni-shadow:select-engine-profile",
+      profile,
+    ) as Promise<OmniShadowActionResult>,
+  runSelfTest: () =>
+    ipcRenderer.invoke("omni-shadow:run-self-test") as Promise<OmniShadowActionResult>,
+};
+
 const workbench: WorkbenchBridge = {
   missionControl,
   studioTools,
@@ -623,6 +645,7 @@ const workbench: WorkbenchBridge = {
   projectLoraDgm,
   causalGround,
   sel4Edge,
+  omniShadow,
   onSelectTab: (cb: (tab: WorkbenchTab) => void) => {
     const listener = (_event: Electron.IpcRendererEvent, tab: string): void => {
       if (VALID_TABS.has(tab)) cb(tab as WorkbenchTab);
@@ -656,3 +679,4 @@ contextBridge.exposeInMainWorld("vharnessControl", vharness);
 contextBridge.exposeInMainWorld("projectLoraDgmControl", projectLoraDgm);
 contextBridge.exposeInMainWorld("causalGroundControl", causalGround);
 contextBridge.exposeInMainWorld("sel4EdgeControl", sel4Edge);
+contextBridge.exposeInMainWorld("omniShadowControl", omniShadow);

@@ -357,6 +357,9 @@ export function buildValidatedInferencePatch(
     ...(infPatch.provider !== undefined ? { provider: infPatch.provider } : {}),
     ...(infPatch.preset !== undefined ? { preset: infPatch.preset } : {}),
     ...(infPatch.localEngine !== undefined ? { localEngine: infPatch.localEngine } : {}),
+    ...(infPatch.executionEngineProfile !== undefined
+      ? { executionEngineProfile: infPatch.executionEngineProfile }
+      : {}),
     baseUrl: nextBaseUrl,
     ...(infPatch.model !== undefined ? { model: infPatch.model.trim() } : {}),
     apiKey: nextApiKey,

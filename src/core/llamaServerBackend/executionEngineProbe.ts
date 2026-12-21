@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { probeKvAndSpeculativeCapabilities } from "../kvCompression.ts";
+import { verifyNextGenEngineGgufWeights } from "../fastWeightShadowState.ts";
 import { verifyRwkv7GgufWeights } from "../rwkvRecurrentProfile.ts";
 import { buildLlamaServerEnv } from "../visionSidecar.ts";
 import type { ExecFileHelpFn, LlamaServerCapabilities } from "./types.ts";
@@ -15,6 +16,18 @@ const BLOCK_DIFFUSION_SERVER_FLAGS = [
   "--diffusion-block-length",
   "--diffusion-algorithm",
   "--block-diffusion",
+] as const;
+
+const MAMBA3_MIMO_SERVER_FLAGS = ["--mamba-mimo", "--mamba3-mimo", "--ssm-mimo"] as const;
+const TITANS_FAST_WEIGHT_SERVER_FLAGS = [
+  "--titans-lmm",
+  "--ttt-state-path",
+  "--fast-weight-shadow",
+] as const;
+const HUGINN_LOOPED_SERVER_FLAGS = [
+  "--huginn-loops",
+  "--recurrent-depth",
+  "--looped-depth",
 ] as const;
 
 function hasHelpFlag(helpText: string, flag: string): boolean {
@@ -58,6 +71,9 @@ export interface ExecutionEngineHelpFlags {
   readonly supportsNgramMod: boolean;
   readonly supportsSpecDraftNMax: boolean;
   readonly supportsSlotSavePath: boolean;
+  readonly supportsMamba3Mimo?: boolean;
+  readonly supportsTitansFastWeight?: boolean;
+  readonly supportsHuginnLooped?: boolean;
   readonly specTypes: readonly string[];
   readonly kvCacheTypes: readonly string[];
   /** Speculative drafters that are themselves block-diffusion models (e.g. `draft-dflash`). */
@@ -91,6 +107,9 @@ export function parseExecutionEngineHelpOutput(helpText: string): ExecutionEngin
     supportsNgramMod: specTypes.includes("ngram-mod") || kvSpec.supportsNgramMod === true,
     supportsSpecDraftNMax: kvSpec.supportsSpecDraftNMax === true,
     supportsSlotSavePath: hasHelpFlag(helpText, "--slot-save-path"),
+    supportsMamba3Mimo: MAMBA3_MIMO_SERVER_FLAGS.some((f) => hasHelpFlag(helpText, f)),
+    supportsTitansFastWeight: TITANS_FAST_WEIGHT_SERVER_FLAGS.some((f) => hasHelpFlag(helpText, f)),
+    supportsHuginnLooped: HUGINN_LOOPED_SERVER_FLAGS.some((f) => hasHelpFlag(helpText, f)),
     specTypes,
     kvCacheTypes,
     blockDiffusionDraftSpecTypes: specTypes.filter((t) => /dflash|diffusion/.test(t)),
@@ -107,6 +126,9 @@ export interface ExecutionEngineCapabilities extends ExecutionEngineHelpFlags {
   readonly rwkv7Reason: string;
   readonly rwkv7StateBytes: number | null;
   readonly blockDiffusionReason: string;
+  readonly mamba3Reason?: string;
+  readonly titansReason?: string;
+  readonly huginnReason?: string;
   readonly probedAtMs: number;
 }
 
@@ -123,6 +145,9 @@ export function unprobedExecutionEngineCapabilities(reason: string): ExecutionEn
     supportsNgramMod: false,
     supportsSpecDraftNMax: false,
     supportsSlotSavePath: false,
+    supportsMamba3Mimo: false,
+    supportsTitansFastWeight: false,
+    supportsHuginnLooped: false,
     specTypes: [],
     kvCacheTypes: [],
     blockDiffusionDraftSpecTypes: [],
@@ -131,6 +156,9 @@ export function unprobedExecutionEngineCapabilities(reason: string): ExecutionEn
     rwkv7Reason: reason,
     rwkv7StateBytes: null,
     blockDiffusionReason: reason,
+    mamba3Reason: reason,
+    titansReason: reason,
+    huginnReason: reason,
     probedAtMs: 0,
   };
 }
@@ -175,6 +203,9 @@ export function executionEngineCapabilitiesFromLlamaCaps(
     supportsNgramMod: caps.supportsNgramMod === true || specTypes.includes("ngram-mod"),
     supportsSpecDraftNMax: caps.supportsSpecDraftNMax === true,
     supportsSlotSavePath: caps.supportsSlotSavePath === true,
+    supportsMamba3Mimo: caps.supportsMamba3Mimo === true,
+    supportsTitansFastWeight: caps.supportsTitansFastWeight === true,
+    supportsHuginnLooped: caps.supportsHuginnLooped === true,
     specTypes,
     kvCacheTypes,
     blockDiffusionDraftSpecTypes: specTypes.filter((t) => /dflash|diffusion/.test(t)),
@@ -189,6 +220,18 @@ export function executionEngineCapabilitiesFromLlamaCaps(
     blockDiffusionReason: supportsBlockDiffusion
       ? "llama-server advertises block-diffusion decoding flags."
       : "NO_MAINLINE_SERVER_SUPPORT: installed llama-server advertises no block-diffusion decoding flags.",
+    mamba3Reason:
+      caps.supportsMamba3Mimo === true
+        ? "llama-server advertises Mamba-3 MIMO kernel flags."
+        : "NO_MAINLINE_SERVER_SUPPORT: installed llama-server lacks Mamba-3 MIMO ggml kernels.",
+    titansReason:
+      caps.supportsTitansFastWeight === true
+        ? "llama-server advertises Titans/TTT-E2E fast-weight state flags."
+        : "NO_MAINLINE_SERVER_SUPPORT: installed llama-server lacks Titans/TTT-E2E fast-weight kernels.",
+    huginnReason:
+      caps.supportsHuginnLooped === true
+        ? "llama-server advertises Huginn adaptive looped-depth flags."
+        : "NO_MAINLINE_SERVER_SUPPORT: installed llama-server lacks Huginn adaptive looped-depth kernels.",
     probedAtMs: caps.mtimeMs,
   };
 }
@@ -203,6 +246,9 @@ export async function probeExecutionEngineCapabilities(
     readonly execFileImpl?: ExecFileHelpFn;
     readonly timeoutMs?: number;
     readonly rwkvModelPath?: string | null;
+    readonly mamba3ModelPath?: string | null;
+    readonly titansModelPath?: string | null;
+    readonly huginnModelPath?: string | null;
     readonly nowMs?: () => number;
   },
 ): Promise<ExecutionEngineCapabilities> {
@@ -237,8 +283,26 @@ export async function probeExecutionEngineCapabilities(
   const exeSuffix = process.platform === "win32" ? ".exe" : "";
   const diffusionCliPresent = existsSync(join(dirname(binaryPath), `llama-diffusion-cli${exeSuffix}`));
   const rwkv = await verifyRwkv7GgufWeights(options?.rwkvModelPath ?? null);
+  const mamba3Gguf = options?.mamba3ModelPath
+    ? await verifyNextGenEngineGgufWeights("mamba3-mimo-optin", options.mamba3ModelPath)
+    : null;
+  const titansGguf = options?.titansModelPath
+    ? await verifyNextGenEngineGgufWeights("titans-shadow-optin", options.titansModelPath)
+    : null;
+  const huginnGguf = options?.huginnModelPath
+    ? await verifyNextGenEngineGgufWeights("huginn-looped-optin", options.huginnModelPath)
+    : null;
+  const supportsMamba3Mimo =
+    flags.supportsMamba3Mimo && (mamba3Gguf ? mamba3Gguf.verified : true);
+  const supportsTitansFastWeight =
+    flags.supportsTitansFastWeight && (titansGguf ? titansGguf.verified : true);
+  const supportsHuginnLooped =
+    flags.supportsHuginnLooped && (huginnGguf ? huginnGguf.verified : true);
   return {
     ...flags,
+    supportsMamba3Mimo,
+    supportsTitansFastWeight,
+    supportsHuginnLooped,
     probed: true,
     binaryPath,
     versionLine,
@@ -251,6 +315,21 @@ export async function probeExecutionEngineCapabilities(
       : `NO_MAINLINE_SERVER_SUPPORT: Installed llama-server advertises no block-diffusion decoding flags${
           diffusionCliPresent ? " (llama-diffusion-cli is an example CLI, not server decoding)" : ""
         }${flags.blockDiffusionDraftSpecTypes.length > 0 ? `; ${flags.blockDiffusionDraftSpecTypes.join("/")} is a speculative drafter, not Fast-dLLM v2 decoding` : ""}.`,
+    mamba3Reason: !flags.supportsMamba3Mimo
+      ? "NO_MAINLINE_SERVER_SUPPORT: Installed llama-server lacks Mamba-3 MIMO ggml kernel flags."
+      : mamba3Gguf && !mamba3Gguf.verified
+        ? mamba3Gguf.reason
+        : "llama-server advertises Mamba-3 MIMO kernel flags.",
+    titansReason: !flags.supportsTitansFastWeight
+      ? "NO_MAINLINE_SERVER_SUPPORT: Installed llama-server lacks Titans/TTT-E2E fast-weight kernel flags."
+      : titansGguf && !titansGguf.verified
+        ? titansGguf.reason
+        : "llama-server advertises Titans/TTT-E2E fast-weight state flags (IFC shadow-state isolated).",
+    huginnReason: !flags.supportsHuginnLooped
+      ? "NO_MAINLINE_SERVER_SUPPORT: Installed llama-server lacks Huginn adaptive looped-depth kernel flags."
+      : huginnGguf && !huginnGguf.verified
+        ? huginnGguf.reason
+        : "llama-server advertises Huginn adaptive looped-depth flags.",
     probedAtMs: now(),
   };
 }
