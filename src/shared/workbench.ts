@@ -13,6 +13,7 @@ import type { DurableHtnWorkbenchBridge } from "./v83DurableHtnIpc.ts";
 import type { WhiteBoxProbeWorkbenchBridge } from "./v90WhiteBoxProbesIpc.ts";
 import type { VHarnessWorkbenchBridge } from "./v90VharnessIpc.ts";
 import type { ProjectLoraDgmWorkbenchBridge } from "./v91ProjectLoraDgmIpc.ts";
+import type { CausalGroundWorkbenchBridge } from "./v91CausalGroundIpc.ts";
 import type { Wave2Bridge } from "./wave2Control.ts";
 
 /**
@@ -38,7 +39,8 @@ export type WorkbenchTab =
   | "credentials"
   | "home-cluster"
   | "vharness"
-  | "skill-evolution-dgm";
+  | "skill-evolution-dgm"
+  | "shared-ground";
 
 export interface WorkbenchTabMeta {
   id: WorkbenchTab;
@@ -101,6 +103,11 @@ export const WORKBENCH_TABS: readonly WorkbenchTabMeta[] = [
     label: "Project LoRA & Skill Evolution",
     shortDesc: "Per-project deletable .lora adapters, immutable evaluator SHA & DGM ratification",
   },
+  {
+    id: "shared-ground",
+    label: "Shared Ground & Causality",
+    shortDesc: "Selective CMI memory gate, CausalCompose edges, Shared Ground & Agency",
+  },
 ];
 
 export interface WorkbenchBridge {
@@ -120,6 +127,7 @@ export interface WorkbenchBridge {
   whiteBoxProbes: WhiteBoxProbeWorkbenchBridge;
   vharness: VHarnessWorkbenchBridge;
   projectLoraDgm: ProjectLoraDgmWorkbenchBridge;
+  causalGround: CausalGroundWorkbenchBridge;
   onSelectTab(cb: (tab: WorkbenchTab) => void): () => void;
   /** Her repair log changed: the Repair log card reads it again. Carries nothing. */
   onRepairsChanged(cb: () => void): () => void;

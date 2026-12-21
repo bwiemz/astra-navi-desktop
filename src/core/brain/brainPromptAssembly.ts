@@ -1,4 +1,6 @@
 import type { ChatSessionModelFunctions } from "node-llama-cpp";
+import { CausalMemoryInterventionGate } from "../causalMemoryIntervention.ts";
+import { SHARED_GROUND_MARK } from "../sharedGroundLedger.ts";
 import { replaceInternalCaptain } from "../characterLayer.ts";
 import { compact, historyText } from "../compaction.ts";
 import { RAPPORT_MARK } from "../companionState.ts";
@@ -361,6 +363,7 @@ export async function makeRoomInHistoryHelper(ctx: {
           RAPPORT_MARK,
           TONE_MARK,
           CONTEXT_PULSE_MARK,
+          SHARED_GROUND_MARK,
         ],
         fromTheShip: (text) => text.startsWith(EVENT_MARK),
         userAddress: ctx.deps.config.value.character.userAddress,
@@ -429,7 +432,15 @@ export async function makeRoomInHistoryHelper(ctx: {
 export async function buildTurnNotesHelper(ctx: {
   deps: Pick<
     BrainDeps,
-    "recall" | "openLoops" | "memory" | "episodic" | "config" | "engine" | "offlineCoordinator" | "lab"
+    | "recall"
+    | "openLoops"
+    | "memory"
+    | "episodic"
+    | "config"
+    | "engine"
+    | "offlineCoordinator"
+    | "lab"
+    | "causalGround"
   >;
   exclusionPolicy: ExclusionPolicy | null;
   saidBefore: string | undefined;
@@ -439,6 +450,16 @@ export async function buildTurnNotesHelper(ctx: {
 }): Promise<{ text: string; keys: string[]; usedLocalOpenLoops?: boolean } | null> {
   if (ctx.options.leavesMachine === true) return null;
   const { recall, openLoops, memory, episodic } = ctx.deps;
+  const causalGround =
+    typeof ctx.deps.causalGround === "function"
+      ? ctx.deps.causalGround()
+      : (ctx.deps.causalGround ?? null);
+  const recallCmiGate = typeof recall?.getCmiGate === "function" ? recall.getCmiGate() : null;
+  const activeCmiGate = causalGround?.cmiGate ?? recallCmiGate ?? null;
+  const trustedCmiAnchors =
+    activeCmiGate && memory && typeof memory.all === "function"
+      ? memory.all().map((m) => CausalMemoryInterventionGate.memoryToCmiCandidate(m))
+      : [];
   const userAddress = ctx.deps.config.value.character.userAddress;
   const activeExclusion =
     ctx.exclusionPolicy ??
@@ -472,9 +493,20 @@ export async function buildTurnNotesHelper(ctx: {
       const keyOf = (item: { id: string; updatedAt: string }): string =>
         `${item.id}@${item.updatedAt}`;
       const freshAll = found.filter(({ memory: item }) => !ctx.notesGiven.has(keyOf(item)));
-      const fresh = memory
+      const nonSuperseded = memory
         ? filterSupersededMemories(freshAll, memory.all(), trimmed)
         : freshAll;
+      const fresh =
+        activeCmiGate && nonSuperseded.length > 0 && !recallCmiGate
+          ? [
+              ...activeCmiGate.filterCandidates(
+                nonSuperseded,
+                (entry) =>
+                  CausalMemoryInterventionGate.memoryToCmiCandidate(entry.memory, entry.score),
+                { query: recallQuery, trustedAnchors: trustedCmiAnchors },
+              ).accepted,
+            ]
+          : nonSuperseded;
       if (fresh.length > 0) {
         const described = describeRecalledForTurn(fresh, trimmed, userAddress);
         if (process.env["AI_CHAN_DEBUG"]) {
@@ -517,7 +549,7 @@ export async function buildTurnNotesHelper(ctx: {
     let autoInjected = 0;
     if (memory) {
       const allMemories = memory.all();
-      const lexicalHits = filterSupersededMemories(
+      const rawLexicalHits = filterSupersededMemories(
         lexicalTrigramRecall(trimmed, allMemories, {
           exclusionPolicy: activeExclusion,
           limit: maxAutoInject,
@@ -527,6 +559,17 @@ export async function buildTurnNotesHelper(ctx: {
         allMemories,
         trimmed,
       );
+      const lexicalHits =
+        activeCmiGate && rawLexicalHits.length > 0
+          ? [
+              ...activeCmiGate.filterCandidates(
+                rawLexicalHits,
+                (entry) =>
+                  CausalMemoryInterventionGate.memoryToCmiCandidate(entry.memory, entry.score),
+                { query: trimmed, trustedAnchors: trustedCmiAnchors },
+              ).accepted,
+            ]
+          : rawLexicalHits;
       if (lexicalHits.length > 0) {
         const isPureFactQuestion =
           /(?:\?\s*$|^\s*(?:which|what|who|where|how|do you remember)\b)/i.test(trimmed) &&

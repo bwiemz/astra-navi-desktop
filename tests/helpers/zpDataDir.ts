@@ -874,6 +874,10 @@ export const SEALED_FILES: readonly (readonly [string, string])[] = [
     "skill-dgm-archive",
     "her local-only encrypted Skill-Only Darwinian Evolution archive, ratified procedural skills, and Node-114 quarantine log",
   ],
+  [
+    "causal-ground",
+    "her local-only encrypted SQLite Shared-Ground ledger, empirical CausalCompose tool-effect graph, Selective CMI audit log, and anti-deskilling Agency telemetry (0 outbound bytes)",
+  ],
   ["skill-evolution-ledger", "her local-only Ed25519-signed evolved skill generation ledger"],
   ["skill-evolution-signing-key", "her local-only Ed25519 key for signing evolved skill generations"],
   ["durable-execution", "her durable job queue and workflow execution checkpoints"],

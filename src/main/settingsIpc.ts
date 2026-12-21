@@ -499,6 +499,14 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
           }
         : {}),
       ...(nextCharacter !== undefined ? { character: nextCharacter } : {}),
+      ...(patch.companion?.agencyMode !== undefined
+        ? {
+            companion: {
+              ...config.value.companion,
+              agencyMode: patch.companion.agencyMode,
+            },
+          }
+        : {}),
       ...(patch.discardImportedPersona === true ? { importedPersona: null } : {}),
       ...(nextInference !== undefined ? { inference: nextInference } : {}),
       ...(patch.pingPhone !== undefined

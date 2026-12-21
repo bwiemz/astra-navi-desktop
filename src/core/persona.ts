@@ -369,6 +369,7 @@ export function buildSystemPrompt(
     label?: string;
   },
   promptTier: PromptProfileTier = "compact",
+  agencyModeDirective?: string,
 ): string {
   const today = new Date().toLocaleDateString("en-CA");
   const tongue = LANGUAGES[language];
@@ -582,7 +583,7 @@ ${!isDefaultAddress && /\bCaptain\b/.test(memorySnapshot) ? `Your saved notes (f
 ${memorySnapshot}
 </memories>
 
-# This computer
+${agencyModeDirective && agencyModeDirective.trim().length > 0 ? `${agencyModeDirective.trim()}\n\n` : ""}# This computer
 - ${
   !isDefaultAddress
     ? customAddress.trim().length > 0

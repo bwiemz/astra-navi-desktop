@@ -147,6 +147,7 @@ import {
   TurnHookPipeline,
   type TurnHookContext,
 } from "./turnHooks.ts";
+import { buildAgencyModeSystemPromptSection } from "./agencyScaffolding.ts";
 import {
   buildSystemPrompt,
   resolvePromptProfileTier,
@@ -1390,6 +1391,14 @@ export class Brain implements BrainTurnRuntime {
     const memorySnapshot = locality?.leavesMachine
       ? "(excluded — off-machine model)"
       : deps.memory.snapshot(undefined, undefined, deps.config.value.character.userAddress);
+    const cg =
+      typeof deps.causalGround === "function" ? deps.causalGround() : (deps.causalGround ?? null);
+    const agencyMode = deps.config.value.companion?.agencyMode ?? "copilot";
+    const userRef =
+      deps.config.value.character.userAddress === "Captain" ? "Captain" : "the user";
+    const agencyDirective = cg
+      ? cg.buildAgencyPromptDirectiveSync(agencyMode, userRef)
+      : buildAgencyModeSystemPromptSection(agencyMode, undefined, userRef);
     return buildSystemPrompt(
       deps.environment,
       memorySnapshot,
@@ -1399,6 +1408,7 @@ export class Brain implements BrainTurnRuntime {
       characterOverrideFromConfig(deps.config.value.character),
       locality,
       promptTier,
+      agencyDirective,
     );
   }
 

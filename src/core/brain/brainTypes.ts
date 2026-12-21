@@ -68,6 +68,7 @@ import type { UserVocalTone } from "../voice/expressiveAudio.ts";
 import type { WorkflowRecorder } from "../workflowRecorder.ts";
 import type { WorkflowRunner } from "../workflowRunner.ts";
 import type { TapProofTicketGate } from "../vharnessKernel.ts";
+import type { SharedGroundLedger } from "../sharedGroundLedger.ts";
 
 export interface BrainDeps {
   config: ConfigStore;
@@ -223,6 +224,8 @@ export interface BrainDeps {
   executionEngine?: ExecutionEngineController | (() => ExecutionEngineController | null);
   /** Optional Roadmap v9 Verus-verified `astra-vharness-kernel` causal & TAP proof ticket gate. */
   vharnessGate?: TapProofTicketGate | (() => TapProofTicketGate | null);
+  /** Optional Phase v9.1 Track 2 Selective CMI, CausalCompose, Shared Ground & Agency ledger. */
+  causalGround?: SharedGroundLedger | (() => SharedGroundLedger | null);
   /** Optional explicit Strict Verified Mode override (`H2.2`). */
   strictVerifiedMode?: boolean | (() => boolean);
   /** Optional observer notified on every H3 Seam 2 `EpistemicDecisionRecord`. */

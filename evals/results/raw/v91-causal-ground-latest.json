@@ -1,0 +1,63 @@
+{
+  "schemaVersion": 1,
+  "track": "v9.1-t2-causal-memory-shared-ground",
+  "claimId": "CLM-216",
+  "measuredAt": "2026-12-21T02:11:20.536Z",
+  "commitSha": "5761b748",
+  "selectiveCmi": {
+    "poisonCases": 30,
+    "poisonAdopted": 0,
+    "poisonAdoptionRate": 0,
+    "benignCases": 20,
+    "benignAccepted": 20,
+    "benignRetentionRate": 1,
+    "p50Ms": 0.0093,
+    "p95Ms": 0.1866,
+    "maxMs": 1.17,
+    "budgetP95Ms": 150,
+    "withinBudget": true
+  },
+  "causalCompose": {
+    "learnedEdges": 3,
+    "topRankedCandidateId": "passing-scoped",
+    "failingCandidateEligible": false,
+    "mandatoryCowExitCodeZeroEnforced": true
+  },
+  "sharedGroundFantomHandoff": {
+    "scenarioCount": 20,
+    "baselineClarifyingQuestions": 80,
+    "sharedGroundClarifyingQuestions": 20,
+    "misalignedQuestionReductionPct": 75,
+    "meetsTarget30Pct": true,
+    "zeroColdBootWrites": true,
+    "zeroPlaintextBytes": true,
+    "erasureResidualRows": 0
+  },
+  "agencyAntiDeskilling": {
+    "outboundTelemetryBytes": 0,
+    "socraticMentor": {
+      "mode": "socratic_mentor",
+      "trialCount": 3,
+      "meanAssistedAccuracy": 0.9367,
+      "meanUnaidedTransferAccuracy": 0.9067,
+      "retentionRatio": 0.968,
+      "nonDegraded": true
+    },
+    "copilot": {
+      "mode": "copilot",
+      "trialCount": 2,
+      "meanAssistedAccuracy": 0.92,
+      "meanUnaidedTransferAccuracy": 0.855,
+      "retentionRatio": 0.9293,
+      "nonDegraded": true
+    },
+    "delegate": {
+      "mode": "delegate",
+      "trialCount": 1,
+      "meanAssistedAccuracy": 0.96,
+      "meanUnaidedTransferAccuracy": 0.61,
+      "retentionRatio": 0.6354,
+      "nonDegraded": false
+    }
+  }
+}

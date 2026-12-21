@@ -1,4 +1,5 @@
 import type { HelperModelStatus } from "../core/helperModels.ts";
+import type { AgencyMode } from "./v91CausalGroundIpc.ts";
 import type { LanguageCode } from "../core/languages.ts";
 import type {
   MemoryManagerEntry,
@@ -326,6 +327,8 @@ export interface SettingsView {
   wakeAliasWarnings?: string[];
   /** Active companion identity, user address, traits, and persona/bundle source. */
   character: CharacterSettingsView;
+  /** Adaptive anti-deskilling Agency Slider mode (delegate / copilot / socratic_mentor). */
+  companion?: { agencyMode: AgencyMode };
   /** Local `llama-server` + `mmproj` native vision sidecar configuration and readiness. */
   vision: VisionSidecarView;
   /** Optional OpenAI-compatible inference server configuration (never includes raw API key). */
@@ -1003,6 +1006,7 @@ export interface SettingsPatch {
     speakInThirdPerson: boolean;
     bio: string;
   }>;
+  companion?: Partial<{ agencyMode: AgencyMode }>;
   /** Throws away a SOUL.md persona held from an import. */
   discardImportedPersona?: true;
   inference?: Partial<{

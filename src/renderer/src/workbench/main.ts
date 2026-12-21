@@ -21,6 +21,7 @@ import type { DurableHtnSnapshotView } from "../../../shared/v83DurableHtnIpc.ts
 import type { WhiteBoxProbeSnapshotView } from "../../../shared/v90WhiteBoxProbesIpc.ts";
 import type { VHarnessSnapshotView } from "../../../shared/v90VharnessIpc.ts";
 import type { ProjectLoraDgmSnapshotView } from "../../../shared/v91ProjectLoraDgmIpc.ts";
+import type { CausalGroundSnapshotView } from "../../../shared/v91CausalGroundIpc.ts";
 import { WORKBENCH_TABS, type WorkbenchBridge, type WorkbenchTab } from "../../../shared/workbench.ts";
 import { renderMemoryPanel } from "../mission-control/memory.ts";
 import { extractWorkflowDiffText, renderMissionsPanel } from "../mission-control/missions.ts";
@@ -52,6 +53,10 @@ import { renderWorkbenchXrayPanel } from "./turnXray.ts";
 import { renderWorkbenchTurnXrayProbePanel } from "./turnXrayPanel.ts";
 import { renderWorkbenchVHarnessAuditPanel } from "./vharnessAuditPanel.ts";
 import { renderWorkbenchSkillEvolutionDgmPanel } from "./skillEvolutionDgmPanel.ts";
+import {
+  renderWorkbenchSharedGroundPanel,
+  type SharedGroundPanelUiState,
+} from "./sharedGroundPanel.ts";
 import { renderWorkbenchVisionScopeTaintPanel } from "./visionScopeTaint.ts";
 import { renderWorkbenchWave2Panel } from "./wave2Panel.ts";
 
@@ -90,6 +95,7 @@ const panelMap: Record<WorkbenchTab, HTMLElement> = {
   "home-cluster": requireEl<HTMLElement>("panel-home-cluster"),
   vharness: requireEl<HTMLElement>("panel-vharness"),
   "skill-evolution-dgm": requireEl<HTMLElement>("panel-skill-evolution-dgm"),
+  "shared-ground": requireEl<HTMLElement>("panel-shared-ground"),
 };
 const navButtons = Array.from(document.querySelectorAll<HTMLButtonElement>(".wb-nav-btn"));
 
@@ -112,6 +118,14 @@ let lastDurableHtn: DurableHtnSnapshotView | null = null;
 let lastWhiteBoxProbes: WhiteBoxProbeSnapshotView | null = null;
 let lastVHarness: VHarnessSnapshotView | null = null;
 let lastProjectLoraDgm: ProjectLoraDgmSnapshotView | null = null;
+let lastCausalGround: CausalGroundSnapshotView | null = null;
+const sharedGroundUiState: SharedGroundPanelUiState = {
+  editingId: null,
+  editingDraftSummary: "",
+  draftCategory: "declared_constraints",
+  draftKey: "",
+  draftSummary: "",
+};
 const homeClusterUiState: HomeClusterUiState = {
   lastSelfTestSummary: null,
   peerBackend: "llama-server",
@@ -205,6 +219,9 @@ function selectTab(next: WorkbenchTab): void {
   }
   if (next === "skill-evolution-dgm" && !lastProjectLoraDgm) {
     void refreshProjectLoraDgmOnly();
+  }
+  if (next === "shared-ground" && !lastCausalGround) {
+    void refreshSharedGroundOnly();
   }
 }
 
@@ -403,6 +420,26 @@ async function refreshProjectLoraDgmOnly(): Promise<void> {
         await refreshProjectLoraDgmOnly();
       },
     });
+  } catch (error) {
+    setStatus(error instanceof Error ? error.message : String(error));
+  }
+}
+
+async function refreshSharedGroundOnly(): Promise<void> {
+  try {
+    lastCausalGround = await window.workbench.causalGround.getSnapshot();
+    renderWorkbenchSharedGroundPanel(
+      panelMap["shared-ground"],
+      lastCausalGround,
+      sharedGroundUiState,
+      {
+        causalGround: window.workbench.causalGround,
+        setStatus,
+        refresh: async () => {
+          await refreshSharedGroundOnly();
+        },
+      },
+    );
   } catch (error) {
     setStatus(error instanceof Error ? error.message : String(error));
   }
@@ -936,6 +973,9 @@ async function refresh(): Promise<void> {
     }
     if (lastProjectLoraDgm || activeTab === "skill-evolution-dgm") {
       await refreshProjectLoraDgmOnly();
+    }
+    if (lastCausalGround || activeTab === "shared-ground") {
+      await refreshSharedGroundOnly();
     }
     renderAll();
     const firstErr = [

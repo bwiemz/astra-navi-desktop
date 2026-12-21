@@ -557,6 +557,13 @@ export const ConfigSchema = z.object({
       wakeAliasMigrated: z.boolean().optional(),
     })
     .prefault({}),
+  /** Adaptive anti-deskilling & collaboration controls (v9.1 Track 2). */
+  companion: z
+    .object({
+      /** Agency Slider: "delegate" | "copilot" (default) | "socratic_mentor". */
+      agencyMode: z.enum(["delegate", "copilot", "socratic_mentor"]).default("copilot"),
+    })
+    .prefault({}),
   /**
    * A persona read from another agent's SOUL.md during an import, held for the owner to read.
    * Nothing here is ever put into her instructions: the owner adopts any of it only by typing

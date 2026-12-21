@@ -88,6 +88,10 @@ import {
   type ProjectLoraDgmController,
 } from "./projectLoraDgmHandlers.ts";
 import {
+  createCausalGroundHandlers,
+  type CausalGroundController,
+} from "./causalGroundHandlers.ts";
+import {
   createVisionVpiHandlers,
   type VisionVpiController,
 } from "./visionVpiHandlers.ts";
@@ -156,6 +160,7 @@ export interface V5RuntimeHandlers {
   readonly whiteBoxProbes: WhiteBoxProbeController;
   readonly vharness: VHarnessController;
   readonly projectLoraDgm: ProjectLoraDgmController;
+  readonly causalGround: CausalGroundController;
   buildRpcHandlers(): Record<string, DaemonRpcHandler>;
 }
 
@@ -314,6 +319,12 @@ export function createV5RuntimeHandlers(deps: V5RuntimeWiringDeps): V5RuntimeHan
     getEncryptedStore: deps.getEncryptedStore,
     isLocked: deps.isLocked,
   });
+  const causalGround = createCausalGroundHandlers({
+    config: deps.config,
+    dataPath: deps.dataPath,
+    getEncryptedStore: deps.getEncryptedStore,
+    isLocked: deps.isLocked,
+  });
   const durableHtn = createDurableHtnHandlers({
     config: deps.config,
     dataPath: deps.dataPath,
@@ -324,6 +335,7 @@ export function createV5RuntimeHandlers(deps: V5RuntimeWiringDeps): V5RuntimeHan
     getSubWorkerPool: () => subWorkerCow.getPool(),
     getCodeActRunner: () => subWorkerCow.getCodeActRunner(),
     getVHarnessTapGate: () => vharness.getTapGate(),
+    getCausalGround: () => causalGround.getLedger(),
     isLocked: deps.isLocked,
   });
   const flourishing = createFlourishingHandlers({
@@ -358,6 +370,7 @@ export function createV5RuntimeHandlers(deps: V5RuntimeWiringDeps): V5RuntimeHan
     whiteBoxProbes,
     vharness,
     projectLoraDgm,
+    causalGround,
     buildRpcHandlers: () => ({
       ...roomProtocols.buildRpcHandlers(),
       ...worldProactivity.buildRpcHandlers(),
@@ -379,6 +392,7 @@ export function createV5RuntimeHandlers(deps: V5RuntimeWiringDeps): V5RuntimeHan
       ...whiteBoxProbes.buildRpcHandlers(),
       ...vharness.buildRpcHandlers(),
       ...projectLoraDgm.buildRpcHandlers(),
+      ...causalGround.buildRpcHandlers(),
     }),
   };
 }

@@ -73,6 +73,26 @@ export interface SpatialObjectMemoryErasureSurface {
   inspectSpatialTextForAudit(): Promise<string> | string;
 }
 
+export interface CausalGroundSurfaceReport {
+  readonly executed: boolean;
+  readonly purgedSharedGroundRows: number;
+  readonly purgedCausalEdges: number;
+  readonly purgedCmiEvents: number;
+  readonly purgedAgencyEvents: number;
+  readonly vacuumed: boolean;
+  readonly resealed: boolean;
+  readonly residualRows: number;
+}
+
+export interface CausalGroundErasureSurface {
+  purgeForErasureCascade(options?: {
+    readonly targetIds?: readonly string[];
+    readonly matchTokens?: readonly string[];
+    readonly wipeAll?: boolean;
+  }): Promise<CausalGroundSurfaceReport>;
+  inspectTextForAudit(): Promise<string> | string;
+}
+
 export interface VisualEpisodicSurfaceReport {
   readonly executed: boolean;
   readonly scope: "last_minutes" | "app" | "shred_all" | "cascade";
@@ -239,6 +259,18 @@ export const ErasureCascadeReceiptSchema = z.object({
         residualFiles: z.number().int().min(0),
       })
       .optional(),
+    causalGround: z
+      .object({
+        executed: z.boolean(),
+        purgedSharedGroundRows: z.number().int().min(0),
+        purgedCausalEdges: z.number().int().min(0),
+        purgedCmiEvents: z.number().int().min(0),
+        purgedAgencyEvents: z.number().int().min(0),
+        vacuumed: z.boolean(),
+        resealed: z.boolean(),
+        residualRows: z.number().int().min(0),
+      })
+      .optional(),
   }),
   prevReceiptHash: z.string().regex(SHA256_RE).nullable(),
   receiptHash: z.string().regex(SHA256_RE),
@@ -304,6 +336,8 @@ export interface ErasureCascadeSurfaces {
     ProjectLoraAdapterManager,
     "shredForErasureCascade"
   > | null;
+  /** Optional Phase v9.1 Track 2 Shared-Ground & Causal Compose SQLite surface (`causal-ground.enc`). */
+  readonly causalGround?: CausalGroundErasureSurface | null;
 }
 
 export interface ErasureCascadeRequest {
@@ -318,6 +352,7 @@ export interface ErasureCascadeRequest {
   readonly spatialSinceMs?: number;
   readonly spatialUntilMs?: number;
   readonly wipeSpatialMemory?: boolean;
+  readonly wipeCausalGround?: boolean;
   readonly reason: string;
   readonly requestedBy?: "owner" | "policy" | "peer_tombstone";
   readonly surfaces: ErasureCascadeSurfaces;
@@ -1177,6 +1212,20 @@ export async function executeCryptographicErasure(
     });
   }
 
+  let causalGroundSurface: CausalGroundSurfaceReport | undefined;
+  const causalGroundRequested =
+    request.wipeCausalGround === true ||
+    compartmentId === "causal_ground" ||
+    allCascadeIds.length > 0 ||
+    allMatchNeedles.length > 0;
+  if (surfaces.causalGround && causalGroundRequested) {
+    causalGroundSurface = await surfaces.causalGround.purgeForErasureCascade({
+      targetIds: allCascadeIds,
+      matchTokens: allMatchNeedles,
+      wipeAll: request.wipeCausalGround === true || compartmentId === "causal_ground",
+    });
+  }
+
   const prevReceiptHash = surfaces.receiptStore
     ? await surfaces.receiptStore.latestReceiptHash()
     : null;
@@ -1240,6 +1289,7 @@ export async function executeCryptographicErasure(
       ...(visualEpisodicSurface ? { visualEpisodic: visualEpisodicSurface } : {}),
       ...(spatialObjectMemorySurface ? { spatialObjectMemory: spatialObjectMemorySurface } : {}),
       ...(projectLoraAdaptersSurface ? { projectLoraAdapters: projectLoraAdaptersSurface } : {}),
+      ...(causalGroundSurface ? { causalGround: causalGroundSurface } : {}),
     },
     prevReceiptHash,
   };

@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join, normalize } from "node:path";
+import type { CausalComposeGraph, CausalPlanAdvisory } from "./causalComposeGraph.ts";
 import type { HtnLeafNodeSpec } from "./durableHtnEngine.ts";
 
 /**
@@ -28,6 +29,8 @@ export interface GoalDecompositionInput {
   readonly goal: string;
   readonly workspaceRoots?: readonly string[];
   readonly includeIrreversibleSubmitGate?: boolean;
+  /** Optional empirical `CausalCompose` tool-effect graph enriching planned nodes with downstream impact advisories. */
+  readonly causalGraph?: CausalComposeGraph | null;
 }
 
 export interface GoalDecompositionPlan {
@@ -36,6 +39,7 @@ export interface GoalDecompositionPlan {
   readonly detectedIntents: readonly string[];
   readonly nodes: HtnLeafNodeSpec[];
   readonly verificationCriteria: readonly GoalVerificationCriterion[];
+  readonly causalAdvisories?: readonly CausalPlanAdvisory[];
 }
 
 interface ExtractedFileIntent {
@@ -644,12 +648,38 @@ export function decomposeNaturalLanguageGoal(
     );
   }
 
-  const summary = `Decomposed "${goalSnippet}" into ${nodes.length} verifiable step(s): ${nodes.map((n) => n.title).join(" -> ")}.`;
+  const causalTargetSet = new Set<string>(fileWrites.map((fw) => fw.path));
+  SAFE_RELATIVE_FILE_RE.lastIndex = 0;
+  let causalFileMatch: RegExpExecArray | null;
+  while ((causalFileMatch = SAFE_RELATIVE_FILE_RE.exec(goal)) !== null) {
+    const safe = causalFileMatch[1] ? sanitizeRelativeWorkspacePath(causalFileMatch[1]) : null;
+    if (safe) causalTargetSet.add(safe);
+  }
+  const causalTargetPaths = [...causalTargetSet];
+  const causalAdvisories =
+    input.causalGraph && causalTargetPaths.length > 0
+      ? input.causalGraph.advisePlanForPaths(causalTargetPaths)
+      : [];
+  const enrichedNodes =
+    causalAdvisories.length > 0
+      ? nodes.map((node) => ({
+          ...node,
+          scopedInputs: {
+            ...(node.scopedInputs ?? {}),
+            causalComposeAdvisories: causalAdvisories.map(
+              (a) => `${a.actionKey} -> ${a.predictedEffect} (p=${a.confidence})`,
+            ),
+          },
+        }))
+      : nodes;
+
+  const summary = `Decomposed "${goalSnippet}" into ${enrichedNodes.length} verifiable step(s): ${enrichedNodes.map((n) => n.title).join(" -> ")}.`;
   return {
     goal,
     summary,
     detectedIntents,
-    nodes,
+    nodes: enrichedNodes,
     verificationCriteria,
+    ...(causalAdvisories.length > 0 ? { causalAdvisories } : {}),
   };
 }
