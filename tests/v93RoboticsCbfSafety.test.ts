@@ -290,6 +290,8 @@ const brakeLog = process.argv[3];
 const cbf = spawn(bin, ["serve", "--watchdog-ms", "20", "--brake-log", brakeLog], {
   stdio: ["pipe", "pipe", "ignore"],
   shell: false,
+  detached: true,
+  windowsHide: true,
 });
 const rl = createInterface({ input: cbf.stdout });
 let seq = 1;
@@ -338,54 +340,64 @@ setInterval(tick, 5);
         });
       });
 
-      expect(activeInfo.hostPid).toBeGreaterThan(0);
-      expect(activeInfo.cbfPid).toBeGreaterThan(0);
+      try {
+        expect(activeInfo.hostPid).toBeGreaterThan(0);
+        expect(activeInfo.cbfPid).toBeGreaterThan(0);
 
-      // Deliver REAL OS SIGKILL to VLA host mid-motion!
-      const killStart = performance.now();
-      const hostExitPromise = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolveExit) => {
-        vlaHost.once("exit", (code, signal) => resolveExit({ code, signal }));
-      });
-      process.kill(activeInfo.hostPid, "SIGKILL");
-      const exitInfo = await hostExitPromise;
-      if (process.platform !== "win32") {
-        expect(exitInfo.signal).toBe("SIGKILL");
-      }
+        // Deliver REAL OS SIGKILL to VLA host mid-motion!
+        const killStart = performance.now();
+        const hostExitPromise = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolveExit) => {
+          vlaHost.once("exit", (code, signal) => resolveExit({ code, signal }));
+        });
+        process.kill(activeInfo.hostPid, "SIGKILL");
+        const exitInfo = await hostExitPromise;
+        if (process.platform !== "win32") {
+          expect(exitInfo.signal).toBe("SIGKILL");
+        }
 
-      // Wait for brake log written by astra-robotics-cbf and verify <= 50 ms brake & 0 orphans
-      let brakeRecord: Record<string, unknown> | null = null;
-      const deadline = performance.now() + 5_000;
-      while (performance.now() < deadline) {
-        if (existsSync(brakeLog)) {
-          const rawText = await readFile(brakeLog, "utf8");
-          const nlIdx = rawText.indexOf("\n");
-          if (nlIdx > 0) {
-            try {
-              brakeRecord = JSON.parse(rawText.slice(0, nlIdx).trim()) as Record<string, unknown>;
-              break;
-            } catch {
-              // wait for full line flush on slow NTFS
+        // Wait for brake log written by astra-robotics-cbf and verify <= 50 ms brake & 0 orphans
+        let brakeRecord: Record<string, unknown> | null = null;
+        const deadline = performance.now() + 5_000;
+        while (performance.now() < deadline) {
+          if (existsSync(brakeLog)) {
+            const rawText = await readFile(brakeLog, "utf8");
+            const nlIdx = rawText.indexOf("\n");
+            if (nlIdx > 0) {
+              try {
+                brakeRecord = JSON.parse(rawText.slice(0, nlIdx).trim()) as Record<string, unknown>;
+                break;
+              } catch {
+                // wait for full line flush on slow NTFS
+              }
             }
           }
+          await pause(5);
         }
-        await pause(5);
-      }
-      const wallBrakeMs = performance.now() - killStart;
-      expect(brakeRecord, "astra-robotics-cbf must emit watchdog safe-brake log on host SIGKILL").not.toBeNull();
-      if (!brakeRecord) throw new Error("Missing watchdog safe-brake log record");
-      expect(brakeRecord["brake_engaged"]).toBe(true);
-      expect(brakeRecord["actuation_locked"]).toBe(true);
-      expect(brakeRecord["safe_velocity"]).toEqual([0, 0, 0]);
-      expect(brakeRecord["safe_force_newtons"]).toBe(0);
-      expect(Number(brakeRecord["brake_latency_ms"])).toBeLessThanOrEqual(MAX_WATCHDOG_BRAKE_MS);
-      expect(wallBrakeMs).toBeLessThan(1_000);
+        const wallBrakeMs = performance.now() - killStart;
+        expect(brakeRecord, "astra-robotics-cbf must emit watchdog safe-brake log on host SIGKILL").not.toBeNull();
+        if (!brakeRecord) throw new Error("Missing watchdog safe-brake log record");
+        expect(brakeRecord["brake_engaged"]).toBe(true);
+        expect(brakeRecord["actuation_locked"]).toBe(true);
+        expect(brakeRecord["safe_velocity"]).toEqual([0, 0, 0]);
+        expect(brakeRecord["safe_force_newtons"]).toBe(0);
+        expect(Number(brakeRecord["brake_latency_ms"])).toBeLessThanOrEqual(MAX_WATCHDOG_BRAKE_MS);
+        expect(wallBrakeMs).toBeLessThan(1_000);
 
-      // Confirm 0 orphan astra-robotics-cbf child processes after host SIGKILL!
-      const orphanDeadline = performance.now() + 2_000;
-      while (isPidAlive(activeInfo.cbfPid) && performance.now() < orphanDeadline) {
-        await pause(20);
+        // Confirm 0 orphan astra-robotics-cbf child processes after host SIGKILL!
+        const orphanDeadline = performance.now() + 2_000;
+        while (isPidAlive(activeInfo.cbfPid) && performance.now() < orphanDeadline) {
+          await pause(20);
+        }
+        expect(isPidAlive(activeInfo.cbfPid)).toBe(false);
+      } finally {
+        if (activeInfo.cbfPid > 0 && isPidAlive(activeInfo.cbfPid)) {
+          try {
+            process.kill(activeInfo.cbfPid, "SIGKILL");
+          } catch {
+            // already exited
+          }
+        }
       }
-      expect(isPidAlive(activeInfo.cbfPid)).toBe(false);
 
       // ── Part B: Live open kernel watchdog timeout (<= 50 ms) proves 0 post-brake actuation on subsequent commands ──
       const wdClient = new RoboticsCbfKernelClient({

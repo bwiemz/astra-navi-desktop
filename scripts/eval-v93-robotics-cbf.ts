@@ -172,6 +172,8 @@ import { createInterface } from "node:readline";
 const cbf = spawn(process.argv[2], ["serve", "--watchdog-ms", "20", "--brake-log", process.argv[3]], {
   stdio: ["pipe", "pipe", "ignore"],
   shell: false,
+  detached: true,
+  windowsHide: true,
 });
 const rl = createInterface({ input: cbf.stdout });
 let seq = 1;

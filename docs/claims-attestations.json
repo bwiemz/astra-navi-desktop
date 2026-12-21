@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-21T06:16:55.668Z",
-  "attestedCommit": "6c66b151d8aba99144c251425dd994fa9e4a9dc9",
+  "generatedAt": "2026-12-21T06:19:09.016Z",
+  "attestedCommit": "9b2c8be941f0a84ab5129f8813dd4906d79c704f",
   "tierCounts": {
     "A": 83,
     "B": 98,
@@ -5676,8 +5676,8 @@
       "claimId": "CLM-220",
       "tier": "A",
       "status": "verified",
-      "attestedCommit": "6c66b151d8aba99144c251425dd994fa9e4a9dc9",
-      "attestedAt": "2026-12-21T06:16:55.668Z",
+      "attestedCommit": "9b2c8be941f0a84ab5129f8813dd4906d79c704f",
+      "attestedAt": "2026-12-21T06:19:09.016Z",
       "rowDigest": "5b90ffc31f83fb1e0b25ae834951fb5a3a801e2e98cf5d19df270d35ef728a9e",
       "citedFiles": {
         ".github/workflows/ci.yml": "e17632e7d0478e5f3b37039fe77fbc9e69843dec16db4f639146fadc50777057",
@@ -5690,7 +5690,7 @@
         "hands/astra-robotics-cbf/src/lib.rs": "db270bcd397a1ef737aa81025acd8d60d900bb7302ab8858a682f2d0ad86e67d",
         "hands/astra-robotics-cbf/src/main.rs": "b6f272d53f0deed802c67a0152e960d15c5147406b34324ce61f0a22810df973",
         "hands/astra-robotics-cbf/src/protocol.rs": "db25f3b9168ab1b0da7808432cf21c4e46fb7fd7ff26c77a1c2c7166e84fae34",
-        "scripts/eval-v93-robotics-cbf.ts": "ab29cbbfb628480a3751dcca68fcb2ac91cd13dfb82b78455991f755261d11d3",
+        "scripts/eval-v93-robotics-cbf.ts": "dc883d8a694888bddda9c4895aff3d522fec3dda374be3c23fe302e3a76952e5",
         "src/core/profileBackup.ts": "0e7cdc03267f9e69de27334dcfb5fa64baae77d8f71609c5da25bad562d464c5",
         "src/core/roboticsCbfClient.ts": "e68ccf256f76385456e31f0a55f85618f2022356fdd80b623752e9ceb1044e79",
         "src/core/roboticsSafetyBridge.ts": "d6da78b449d5e8d899d749c107267630ed699a69a8a4fcfddf45dddda6db317c",
@@ -5709,9 +5709,9 @@
         "tests/e2e/opaque/v93_robotics_cbf_workbench.e2e.ts": "60d058f2c100b3621bf46ef9fdefdaad4e2e46bfcd1ed377190db52d9089f7e4",
         "tests/helpers/zpDataDir.ts": "f319384c055c69619905772f10a877e85eb2163e7e406d063d2946048d3a4864",
         "tests/runtimeWiringContract.test.ts": "55fc4eaec0024314198e952985fc9fa3ff7987595942d18813e5dd15530ed482",
-        "tests/v93RoboticsCbfSafety.test.ts": "d1d821bd97611af39ce8c2f1153ee12670b1bd2cc8358bf1a1ae4e7d2f05f444"
+        "tests/v93RoboticsCbfSafety.test.ts": "71157953b1a910bbd76e7e981de263069f6e53e7c9a30847a9095478cbe92fb8"
       },
-      "attestationDigest": "5561926ca0fdb19f4b6a15e5c6cdd2fd508df361c376f86c39303457c15cfead"
+      "attestationDigest": "a1691cc5f58a41a2af42cea57a6bf3335466b215378f390cf795e6a695274772"
     }
   }
 }
