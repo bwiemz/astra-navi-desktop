@@ -241,7 +241,7 @@ describe("browser-bridge: desktop app -> native host (stdio) -> extension", () =
     "keeps both native-host instances alive on non-clashing sockets when two browsers connect",
     async () => {
       const dir = await makeTempDir("astra-dom-multi-");
-      const primarySock = join(dir, "dom-bridge.sock");
+      const primarySock = localIpcPath(dir, "dom-bridge");
       const spawnHost = () => {
         const host = spawn(process.execPath, [HOST_SCRIPT], {
           env: {
@@ -264,7 +264,10 @@ describe("browser-bridge: desktop app -> native host (stdio) -> extension", () =
       const host1 = spawnHost();
       await waitFor(async () => isListening(primarySock), 10_000, "first native host socket");
       const host2 = spawnHost();
-      const siblingSock = join(dir, `dom-bridge.${host2.pid}.sock`);
+      const siblingSock =
+        process.platform === "win32"
+          ? `${primarySock}-${host2.pid}`
+          : join(dir, `dom-bridge.${host2.pid}.sock`);
       await waitFor(async () => isListening(siblingSock), 10_000, "second native host sibling socket");
       expect(host1.exitCode).toBeNull();
       expect(host2.exitCode).toBeNull();
