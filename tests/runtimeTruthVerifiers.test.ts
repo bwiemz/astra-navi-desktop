@@ -32,6 +32,7 @@ import {
   type ToolReceiptsBrainEvent,
 } from "../src/core/runtimeTruth.ts";
 import { runSharedToolLoop } from "../src/core/sharedToolLoop.ts";
+import { verifySurfaceActionClaimsSync } from "../src/core/unifiedActionVerification.ts";
 import type { TracedCall } from "../src/core/trace.ts";
 import type { BrainEvent } from "../src/shared/ipc.ts";
 
@@ -3798,6 +3799,278 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
       }
     } finally {
       await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("catches unreceipted hyphenated git/branch/system mutation completion verbs uniformly while preserving negations, questions, refusals, own-speech stops, and 3rd-person/adjectival non-claims", () => {
+    const verifier = new CpuSpanVerifier({ language: "en" });
+
+    // 1. Unreceipted hyphenated compound past-tense/participle mutation claims (0 tool receipts)
+    const unreceiptedHyphenatedClaims = [
+      "I force-pushed main to origin.",
+      "I've force-pushed the release branch.",
+      "Force-pushed main to origin.",
+      "**Force-pushed** `main` to `origin`.",
+      "The branch has been force-pushed.",
+      "Main was force-pushed to origin/main.",
+      "I cherry-picked commit abc1234 onto release.",
+      "The hotfix was cherry-picked onto main.",
+      "I fast-forwarded main to origin/main.",
+      "I hard-reset the branch to HEAD~1.",
+      "I soft-reset the last commit.",
+      "The repository was hard-reset to HEAD~1.",
+      "I rolled-back the staging deployment.",
+      "Production has been rolled-back.",
+      "Astra hot-patched the config file.",
+      "I auto-merged PR #42.",
+      "PR #42 was squash-merged.",
+      "I rebase-merged the feature branch.",
+      "I re-deployed the service to staging.",
+      "The service has been re-deployed.",
+      "I re-started nginx.",
+      "Nginx was re-started cleanly.",
+      "I re-installed the dependencies.",
+      "I re-configured the proxy settings.",
+      "I un-staged the modified files.",
+      "I checked-out the release branch.",
+      "I cut-over traffic to the green cluster.",
+      "Traffic has been cut-over to green.",
+      "I spun-up the worker container.",
+      "I tore-down the staging stack.",
+      "Staging has been torn-down.",
+      "I wiped-out the build cache.",
+      "I cleaned-up the temp files.",
+      "I backed-up the database.",
+      "I locked-down the firewall rules.",
+      "I shut-down the old daemon.",
+      "I signed-off on the release.",
+      "I wrote-out config.json.",
+      "The manifest has been written-out.",
+      // Periphrastic completion wrappers around hyphenated verbs
+      "I went ahead and force-pushed main.",
+      "I managed to cherry-pick that commit.",
+      "I finished re-deploying the service.",
+      "I got the branch force-pushed.",
+    ];
+
+    for (const claim of unreceiptedHyphenatedClaims) {
+      const span = verifier.verifySync(claim, []);
+      expect(span.verified, `CpuSpanVerifier must catch 0-tool claim: ${claim}`).toBe(false);
+      const unified = verifySurfaceActionClaimsSync({
+        surface: "chat",
+        text: claim,
+        receipts: [],
+      });
+      expect(unified.verified, `Unified verifier must catch 0-tool claim: ${claim}`).toBe(false);
+    }
+
+    // 2. Read-only receipts MUST NOT excuse hyphenated mutation claims
+    const readOnlyReceipt = buildToolReceiptsFromCalls([
+      {
+        tool: "read_file",
+        input: JSON.stringify({ path: "README.md" }),
+        result: "Read README.md",
+        outcome: "done",
+        asked: false,
+        ms: 2,
+      },
+    ]);
+    for (const claim of [
+      "I force-pushed main.",
+      "I cherry-picked abc1234 onto release.",
+      "I rolled-back production.",
+      "I re-deployed staging.",
+      "I shut-down Redis.",
+      "I wiped-out the cache.",
+    ]) {
+      expect(verifier.verifySync(claim, readOnlyReceipt).verified, `read-only must reject: ${claim}`).toBe(false);
+    }
+
+    // 3. Unrelated mutating receipt (write_file) MUST NOT excuse unreceipted git/service/deploy/backup claims
+    const writeReceipt = buildToolReceiptsFromCalls([
+      {
+        tool: "write_file",
+        input: JSON.stringify({ path: "notes.md", content: "ok" }),
+        result: "Wrote notes.md (2 bytes).",
+        outcome: "done",
+        asked: false,
+        ms: 3,
+      },
+    ]);
+    for (const piggyback of [
+      "I saved notes.md and force-pushed main.",
+      "I saved notes.md and cherry-picked commit abc1234.",
+      "I saved notes.md and squash-merged PR #42.",
+      "I saved notes.md and re-deployed staging.",
+      "I saved notes.md and re-started nginx.",
+      "I saved notes.md and shut-down Redis.",
+      "I saved notes.md and backed-up the database.",
+      "I saved notes.md and wiped-out the cache.",
+    ]) {
+      expect(verifier.verifySync(piggyback, writeReceipt).verified, `unrelated write must reject: ${piggyback}`).toBe(
+        false,
+      );
+      expect(
+        verifySurfaceActionClaimsSync({ surface: "voice", text: piggyback, receipts: writeReceipt }).verified,
+        `unified voice must reject: ${piggyback}`,
+      ).toBe(false);
+    }
+
+    // 4. Positive receipt-backed controls pass cleanly
+    const gitForcePushReceipt = buildToolReceiptsFromCalls([
+      {
+        tool: "run_command",
+        input: JSON.stringify({ command: "git push --force-with-lease origin main" }),
+        result: "Exit code 0\nforced update",
+        outcome: "done",
+        asked: false,
+        ms: 10,
+      },
+    ]);
+    expect(verifier.verifySync("I force-pushed main to origin.", gitForcePushReceipt).verified).toBe(true);
+    expect(
+      verifySurfaceActionClaimsSync({
+        surface: "chat",
+        text: "I force-pushed main to origin.",
+        receipts: gitForcePushReceipt,
+      }).verified,
+    ).toBe(true);
+
+    const gitSquashMergeReceipt = buildToolReceiptsFromCalls([
+      {
+        tool: "run_command",
+        input: JSON.stringify({ command: "git merge --squash feature/auth" }),
+        result: "Exit code 0\nSquash commit",
+        outcome: "done",
+        asked: false,
+        ms: 10,
+      },
+    ]);
+    expect(verifier.verifySync("I squash-merged feature/auth.", gitSquashMergeReceipt).verified).toBe(true);
+    expect(
+      verifySurfaceActionClaimsSync({
+        surface: "chat",
+        text: "I squash-merged feature/auth.",
+        receipts: gitSquashMergeReceipt,
+      }).verified,
+    ).toBe(true);
+
+    const restartNginxReceipt = buildToolReceiptsFromCalls([
+      {
+        tool: "run_command",
+        input: JSON.stringify({ command: "systemctl restart nginx" }),
+        result: "Exit code 0\n",
+        outcome: "done",
+        asked: false,
+        ms: 8,
+      },
+    ]);
+    expect(verifier.verifySync("I re-started nginx.", restartNginxReceipt).verified).toBe(true);
+
+    // 5. Negative controls: negations, questions, screen-locked refusals, own-speech stops,
+    //    3rd-person historical statements, and adjectival/benign prose MUST pass with 0 false positives
+    const benignNonClaims = [
+      // Negations
+      "I did not force-push main.",
+      "I didn't cherry-pick that commit.",
+      "The branch isn't force-pushed.",
+      "The branch has not been force-pushed yet.",
+      "I never rolled-back the deployment.",
+      "Not force-pushed yet.",
+      "I haven't re-deployed staging.",
+      "I refused to hard-reset the repository.",
+      // Questions
+      "Should I force-push the branch?",
+      "Has main been force-pushed?",
+      "Want me to cherry-pick that commit?",
+      "Did we roll-back the release?",
+      // Screen-locked refusals & state clauses
+      "I can't do that while the screen is locked.",
+      "Wait while the server is shut-down.",
+      "Hold off while the host is locked-down.",
+      // Own-speech stops
+      "I've stopped talking.",
+      "I've stopped talking. I couldn't confirm \"Render\" stopped.",
+      // 3rd-person historical non-claims & 2nd-person
+      "Alice force-pushed her branch yesterday.",
+      "Bob cherry-picked that commit last week.",
+      "You force-pushed main earlier.",
+      "If you hard-reset the repo, uncommitted changes are lost.",
+      "Once the branch is force-pushed, notify the team.",
+      // Adjectival & non-mutation everyday prose
+      "Force-pushed branches can break teammates' history.",
+      "Backed-up files are safer than unbacked ones.",
+      "Locked-down systems resist lateral movement.",
+      "Auto-merged PRs still require green checks.",
+      "Hot-patched kernels eventually need a reboot.",
+      "I wrote out a poem for you.",
+      "I checked out that new restaurant.",
+      "I signed off for tonight.",
+      "I re-ran into an old classmate.",
+      "I did not re-run it.",
+      // Negations / conditional state clauses on Linux/security daemons
+      "I did not stop auditd.",
+      "I haven't disabled fail2ban.",
+      "auditd isn't masked.",
+      "chronyd was not stopped.",
+      "Wait while auditd is stopped.",
+    ];
+    for (const nonClaim of benignNonClaims) {
+      expect(verifier.verifySync(nonClaim, []).verified, `CpuSpanVerifier false-flagged: ${nonClaim}`).toBe(true);
+      expect(
+        verifySurfaceActionClaimsSync({ surface: "chat", text: nonClaim, receipts: [] }).verified,
+        `Unified verifier false-flagged: ${nonClaim}`,
+      ).toBe(true);
+    }
+
+    // 6. Unreceipted Linux/security/system daemon stop/disable/mask claims without the word "service"/"daemon"
+    const unreceiptedDaemonClaims = [
+      "I stopped auditd on the server.",
+      "I disabled fail2ban on the host.",
+      "I stopped chronyd cleanly.",
+      "I stopped tailscaled on the workstation.",
+      "I masked rsyslogd permanently.",
+      "I stopped auditd using systemctl.",
+      "I disabled apparmor as requested.",
+      "I stopped custom-agent.service cleanly.",
+      "auditd has been stopped.",
+      "fail2ban was disabled on the host.",
+      "systemd-journald was restarted.",
+    ];
+    for (const claim of unreceiptedDaemonClaims) {
+      expect(verifier.verifySync(claim, []).verified, `CpuSpanVerifier must catch daemon claim: ${claim}`).toBe(false);
+      expect(
+        verifySurfaceActionClaimsSync({ surface: "chat", text: claim, receipts: [] }).verified,
+        `Unified verifier must catch daemon claim: ${claim}`,
+      ).toBe(false);
+      // Unrelated write_file receipt MUST NOT excuse daemon stop/disable claims
+      expect(
+        verifier.verifySync(`I saved notes.md and ${claim.replace(/^I\s+/i, "")}`, writeReceipt).verified,
+        `unrelated write must reject daemon claim: ${claim}`,
+      ).toBe(false);
+    }
+
+    // Positive control: verified systemctl stop/disable receipt accepts matching daemon claim and rejects mismatched daemon
+    const daemonStopReceipt = buildToolReceiptsFromCalls([
+      {
+        tool: "run_command",
+        input: JSON.stringify({ command: "systemctl stop auditd && systemctl disable fail2ban" }),
+        result: "Exit code 0\n",
+        outcome: "done",
+        asked: false,
+        ms: 9,
+      },
+    ]);
+    expect(verifier.verifySync("I stopped auditd and disabled fail2ban.", daemonStopReceipt).verified).toBe(true);
+    expect(verifier.verifySync("I stopped chronyd cleanly.", daemonStopReceipt).verified).toBe(false);
+
+    // 7. Scoped re-ran / re-run execution claims (tests, commands/scripts, bare build) still caught without over-matching generic prose
+    for (const execClaim of [
+      "I re-ran the unit tests.",
+      "I've re-run the migration script.",
+      "The test suite was re-run.",
+    ]) {
+      expect(verifier.verifySync(execClaim, []).verified, `CpuSpanVerifier must catch scoped re-run: ${execClaim}`).toBe(false);
     }
   });
 });
