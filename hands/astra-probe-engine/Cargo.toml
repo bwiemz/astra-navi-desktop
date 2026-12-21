@@ -1,0 +1,29 @@
+[workspace]
+members = ["."]
+resolver = "3"
+
+[package]
+name = "astra-probe-engine"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+license = "MIT"
+description = "Astra Navi Desktop v9.0 calibrated quantized white-box linear probe and JumpReLU top-k SAE advisory escalation sensor engine for llama.cpp cb_eval residual tensors"
+
+[lib]
+name = "astra_probe_engine"
+path = "src/lib.rs"
+
+[[bin]]
+name = "astra-probe-engine"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+debug = false

@@ -36,6 +36,7 @@ import type { SkillEvolutionAdmissionController } from "../../core/skillEvolutio
 import type { NoticeWatch } from "../../core/notices.ts";
 import type { OfflineState } from "../../core/offlineCoordinator.ts";
 import type { OnnxSpanVerifierStatus } from "../../core/onnxSpanVerifier.ts";
+import type { WhiteBoxProbeController } from "../../daemon/handlers/whiteBoxProbeHandlers.ts";
 import type { OpenLoopTracker } from "../../core/openLoops.ts";
 import type { PracticeRuns } from "../../core/practiceRun.ts";
 import type { ProjectWatchLedger } from "../../core/projectWatchLedger.ts";
@@ -333,6 +334,7 @@ export interface SettingsIpcDeps {
     req: DuplexTaskResolveRequest,
   ): Promise<DuplexTaskResolveResult> | DuplexTaskResolveResult;
   onnxSpanVerifierStatus?(): OnnxSpanVerifierStatus | null;
+  whiteBoxProbes?(): WhiteBoxProbeController | null;
   dataDir?(): string;
   workspaceDir?(): string;
   memoryOs?(): MemoryOsStore | null;

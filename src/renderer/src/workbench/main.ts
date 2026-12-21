@@ -18,6 +18,7 @@ import type { VisionVpiSnapshotView } from "../../../shared/v73VisionVpiIpc.ts";
 import type { HardwareAuthSdJwtSnapshotView } from "../../../shared/v80HardwareAuthSdJwtIpc.ts";
 import type { HomeClusterSnapshotView } from "../../../shared/v82HomeClusterIpc.ts";
 import type { DurableHtnSnapshotView } from "../../../shared/v83DurableHtnIpc.ts";
+import type { WhiteBoxProbeSnapshotView } from "../../../shared/v90WhiteBoxProbesIpc.ts";
 import { WORKBENCH_TABS, type WorkbenchBridge, type WorkbenchTab } from "../../../shared/workbench.ts";
 import { renderMemoryPanel } from "../mission-control/memory.ts";
 import { extractWorkflowDiffText, renderMissionsPanel } from "../mission-control/missions.ts";
@@ -46,6 +47,7 @@ import {
   type SubWorkerCowUiState,
 } from "./subWorkerCowDiff.ts";
 import { renderWorkbenchXrayPanel } from "./turnXray.ts";
+import { renderWorkbenchTurnXrayProbePanel } from "./turnXrayPanel.ts";
 import { renderWorkbenchVisionScopeTaintPanel } from "./visionScopeTaint.ts";
 import { renderWorkbenchWave2Panel } from "./wave2Panel.ts";
 
@@ -101,6 +103,7 @@ let lastVisionVpi: VisionVpiSnapshotView | null = null;
 let lastCredentials: HardwareAuthSdJwtSnapshotView | null = null;
 let lastHomeCluster: HomeClusterSnapshotView | null = null;
 let lastDurableHtn: DurableHtnSnapshotView | null = null;
+let lastWhiteBoxProbes: WhiteBoxProbeSnapshotView | null = null;
 const homeClusterUiState: HomeClusterUiState = {
   lastSelfTestSummary: null,
   peerBackend: "llama-server",
@@ -185,6 +188,24 @@ function selectTab(next: WorkbenchTab): void {
   }
   if (next === "home-cluster" && !lastHomeCluster) {
     void refreshHomeClusterOnly();
+  }
+  if (next === "xray" && !lastWhiteBoxProbes) {
+    void refreshWhiteBoxProbesOnly();
+  }
+}
+
+async function refreshWhiteBoxProbesOnly(): Promise<void> {
+  try {
+    lastWhiteBoxProbes = await window.workbench.whiteBoxProbes.getSnapshot();
+    renderWorkbenchTurnXrayProbePanel(panelMap.xray, lastWhiteBoxProbes, {
+      whiteBoxProbes: window.workbench.whiteBoxProbes,
+      setStatus,
+      refresh: async () => {
+        await refreshWhiteBoxProbesOnly();
+      },
+    });
+  } catch (error) {
+    setStatus(error instanceof Error ? error.message : String(error));
   }
 }
 
@@ -626,6 +647,15 @@ function renderAll(): void {
     setStatus,
     refresh,
   });
+  if (lastWhiteBoxProbes) {
+    renderWorkbenchTurnXrayProbePanel(panelMap.xray, lastWhiteBoxProbes, {
+      whiteBoxProbes: window.workbench.whiteBoxProbes,
+      setStatus,
+      refresh: async () => {
+        await refreshWhiteBoxProbesOnly();
+      },
+    });
+  }
 
   avatarPanel.update(lastAvatar);
 
@@ -729,6 +759,7 @@ async function refresh(): Promise<void> {
       visionVpiRes,
       credentialsRes,
       durableHtnRes,
+      whiteBoxProbesRes,
     ] = await Promise.allSettled([
       window.workbench.missionControl.getSnapshot(),
       window.workbench.studioTools.getPolicyComposerSnapshot(),
@@ -744,8 +775,10 @@ async function refresh(): Promise<void> {
       window.workbench.visionVpi.getSnapshot(),
       window.workbench.credentials.getSnapshot(),
       window.workbench.durableHtn.getSnapshot(),
+      window.workbench.whiteBoxProbes.getSnapshot(),
     ]);
     if (durableHtnRes.status === "fulfilled") lastDurableHtn = durableHtnRes.value;
+    if (whiteBoxProbesRes.status === "fulfilled") lastWhiteBoxProbes = whiteBoxProbesRes.value;
     if (mcRes.status === "fulfilled") lastMc = mcRes.value as MissionControlM4Snapshot;
     if (policyRes.status === "fulfilled") lastPolicy = policyRes.value;
     if (xrayRes.status === "fulfilled") lastXray = xrayRes.value;
@@ -870,6 +903,7 @@ async function refresh(): Promise<void> {
       visionVpiRes,
       credentialsRes,
       durableHtnRes,
+      whiteBoxProbesRes,
     ].find((r): r is PromiseRejectedResult => r.status === "rejected");
     if (firstErr) {
       setStatus(

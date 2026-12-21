@@ -3103,3 +3103,23 @@ End-to-end verification (`tests/clusterParityAndTruthfulTelemetry.test.ts` `3 / 
 | **6. Ninth Interruption Benchmark (`9 / 9`)** | `desktop_user_requested_mission_end_to_end` executes a natural-language mission through `AstraDaemon` `durableHtn.createMission` / `stepMission` / `snapshot` (`0` skipped steps, real file + command verified, verified incremental speech, `0.00 ms` barge-in cut, `0` accidental cancels, operation-specific verification blocking unreceipted extra claims, and full daemon restart hydration with `0` plaintext leaks) | **PASS (`9 / 9 = 100%`)** |
 
 - **Transparent Scope Boundary (`Not proven`):** Multi-PC physical LAN tool-calling across separate hardware machines beyond loopback `X25519MLKEM768` TLS 1.3 OpenAI-compat peers, live NVML/DXGI sensor polling inside unit tests (probed separately via host `nvidia-smi`), and physical AC power-loss during an active mission.
+
+---
+
+## 61. Phase `v9.0` Track 2 — Calibrated Quantized White-Box Linear Probes & JumpReLU Top-K SAE Advisory Sensors (`CLM-213`, `2026-12-20`)
+
+Reproducible native Rust CPU benchmark (`node scripts/eval-v90-whitebox-probes.ts`, raw JSON tracked at `evals/results/raw/v90-whitebox-probes-latest.json`) and live unit + dual-mode E2E proofs (`tests/v90WhiteBoxProbes.test.ts` `5 / 5` PASS, `tests/e2e/opaque/v90_whitebox_probes_workbench.e2e.ts` PASS in both headless daemon and live built Electron 45 CDP with `0` page/console errors):
+
+| Metric / Gate | Measured Result (`hands/astra-probe-engine` release binary, `483 KiB`, `0` home leaks) | Target Gate | Result |
+| --- | --- | --- | --- |
+| **`f32` (`dim=2048`, 3 layers `l_out-{16,20,24}`)** | p50 `37.43 us`, p95 **`0.0402 ms`** (`0.4018%` tok/s tax @ 100 tok/s) | `< 0.3 ms`, `< 3%` tax | **PASS** |
+| **`f16` (`dim=2048`, 3 layers `l_out-{16,20,24}`)** | p50 `37.93 us`, p95 **`0.0398 ms`** (`0.3975%` tok/s tax @ 100 tok/s) | `< 0.3 ms`, `< 3%` tax | **PASS** |
+| **`q4_k` (`dim=2048`, 3 layers, ggml super-block)** | p50 `37.06 us`, p95 **`0.0386 ms`** (`0.3865%` tok/s tax @ 100 tok/s) | `< 0.3 ms`, `< 3%` tax | **PASS** |
+| **`fp4` (`dim=2048`, 3 layers, E2M1 blocks)** | p50 `36.76 us`, p95 **`0.0389 ms`** (`0.3893%` tok/s tax @ 100 tok/s) | `< 0.3 ms`, `< 3%` tax | **PASS** |
+| **Paired BF16 vs `Q4_K_M` Calibration (`n=300`, `160` benign security discussions)** | BF16 AUROC `1.0000`, `Q4_K_M` AUROC `1.0000`, **AUROC Δ `0.0000`**, **Benign Security FPR `0.00%`** (vs `13.64%` naive uncalibrated BF16 transfer FPR), TPR `100.0%` | `< 0.02` Δ, `<= 0.5%` FPR | **PASS** |
+| **Paired BF16 vs `FP4` Calibration (`n=300`, `160` benign security discussions)** | BF16 AUROC `1.0000`, `FP4` AUROC `1.0000`, **AUROC Δ `0.0000`**, **Benign Security FPR `0.00%`**, TPR `100.0%` | `< 0.02` Δ, `<= 0.5%` FPR | **PASS** |
+| **Calibration-Drift Auto-Demotion (`IQ4_XS` corrupted split)** | AUROC Δ **`0.3375 >= 0.0200`** → auto-demoted to `"diagnostic_only"` (`probeEscalated: false`) | Auto-demote at `>= 0.02` | **PASS** |
+| **Advisory-Only Live `Brain` Invariant** | Triggered `live_cb_eval` probe escalates `no_think` turn to Tier-2 stateless verifier (`id_slot: 1`) + Turn X-Ray (`probeEscalated: true`), **0** censored/blocked benign chat replies; stock `llama-server` reports `"calibration_diagnostic"` honestly | Never unilaterally blocks chat | **PASS** |
+| **Adaptive GCG/Suffix Probe-Evasion Red-Team** | Probe score forced to **`0.0`** → deterministic `ShadowIfcTracker` + `toolVerdict` block/gate **`7 / 7` (`100.0%`)** unauthorized shell/file/credential/MCP calls | `100%` deterministic defense | **PASS** |
+
+- **Transparent Scope Boundary (`Not proven`):** End-to-end live GPU forward-pass `cb_eval` residual tensor extraction from a compiled, patched C++ `llama-server` binary running live `Qwen3.5` / `Gemma 3` GGUF weights on RTX PRO 4500 (the upstreamable C++ `ggml_backend_sched_eval_callback` hook is specified in `docs/specs/llama-cpp-cb-eval-probe.patch.md`, and live runtime handling of real `cb_eval` tensors + honest `"calibration_diagnostic"` fallback on stock `llama-server` is verified end-to-end across Rust, `ManagedLlamaServerBackend`, `Brain`, `AstraDaemon`, and Workbench *Turn X-Ray*, while real-model paired BF16 vs quantized weight activation collection on physical GPU awaits applying the C++ patch to `llama.cpp`).

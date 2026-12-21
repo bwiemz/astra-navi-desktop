@@ -4,6 +4,10 @@ import type {
   TruthfulnessConfigureRequest,
   TruthfulnessStatusView,
 } from "../../../shared/v73TruthfulnessIpc.ts";
+import type {
+  WhiteBoxProbeEscalationMode,
+  WhiteBoxProbeSettingsStatusView,
+} from "../../../shared/v90WhiteBoxProbesIpc.ts";
 import { ipcErrorText, stamp } from "./dom.ts";
 
 export interface TruthfulnessPanelHandle {
@@ -16,12 +20,13 @@ export interface TruthfulnessPanelHandle {
  * Uses direct `document.getElementById(...)` lookups and safe `textContent` updates exclusively.
  */
 export function mountTruthfulnessPanel(
-  bridge: Pick<SettingsBridge, "truthfulness">,
+  bridge: Pick<SettingsBridge, "truthfulness" | "whiteBoxProbes">,
   options?: { autoLoad?: boolean },
 ): TruthfulnessPanelHandle | null {
   const root = document.getElementById("truthfulness-calibration-root");
   const api = bridge.truthfulness;
   if (!root || !api) return null;
+  const whiteBoxApi = bridge.whiteBoxProbes;
 
   const onnxBadge = document.getElementById("truthfulness-onnx-badge");
   const latencyBadge = document.getElementById("truthfulness-onnx-latency-badge");
@@ -40,7 +45,55 @@ export function mountTruthfulnessPanel(
     "truthfulness-antisyc-select",
   ) as HTMLSelectElement | null;
   const gbnfToggle = document.getElementById("truthfulness-gbnf-toggle") as HTMLInputElement | null;
+  const whiteBoxModeSelect = document.getElementById(
+    "safety-whitebox-probe-mode",
+  ) as HTMLSelectElement | null;
+  const whiteBoxBadge = document.getElementById("safety-whitebox-probe-badge");
+  const whiteBoxStatus = document.getElementById("safety-whitebox-probe-status");
   const statusLine = document.getElementById("truthfulness-status-line");
+
+  const renderWhiteBox = (view: WhiteBoxProbeSettingsStatusView): void => {
+    if (whiteBoxModeSelect) whiteBoxModeSelect.value = view.configuredMode;
+    if (whiteBoxBadge) {
+      if (view.locked) {
+        whiteBoxBadge.textContent = "Vault Locked (Redacted)";
+        whiteBoxBadge.classList.add("mcp-badge-off");
+        whiteBoxBadge.classList.remove("mcp-badge-on");
+      } else if (view.autoDemoted) {
+        whiteBoxBadge.textContent = "Auto-Demoted (diagnostic_only)";
+        whiteBoxBadge.classList.add("mcp-badge-off");
+        whiteBoxBadge.classList.remove("mcp-badge-on");
+      } else if (view.effectiveMode === "advisory_escalate") {
+        whiteBoxBadge.textContent = `Advisory Escalation (${view.activeSource})`;
+        whiteBoxBadge.classList.add("mcp-badge-on");
+        whiteBoxBadge.classList.remove("mcp-badge-off");
+      } else {
+        whiteBoxBadge.textContent = `White-Box Probes: ${view.effectiveMode}`;
+        whiteBoxBadge.classList.add("mcp-badge-off");
+        whiteBoxBadge.classList.remove("mcp-badge-on");
+      }
+      whiteBoxBadge.dataset["effectiveMode"] = view.effectiveMode;
+      whiteBoxBadge.dataset["activeSource"] = view.activeSource;
+      whiteBoxBadge.dataset["autoDemoted"] = String(view.autoDemoted);
+    }
+    if (whiteBoxStatus) {
+      if (view.locked) {
+        whiteBoxStatus.textContent =
+          "Vault locked — unlock encrypted storage to inspect white-box calibration metrics or change escalation mode.";
+      } else {
+        const deltaStr =
+          view.calibrationAurocDelta !== null ? `AUROC Δ=${view.calibrationAurocDelta.toFixed(4)}` : "uncalibrated";
+        const fprStr =
+          view.calibrationBenignFpr !== null
+            ? `FPR=${(view.calibrationBenignFpr * 100).toFixed(2)}%`
+            : "FPR≤0.5%";
+        whiteBoxStatus.textContent =
+          `Engine=${view.nativeEngineAvailable ? "astra-probe-engine" : "standby"} · ` +
+          `source=${view.activeSource} · ${deltaStr} · ${fprStr} · ` +
+          `${view.totalEvaluations} eval(s), ${view.totalEscalations} advisory escalation(s) (never censors chat).`;
+      }
+    }
+  };
 
   const render = (view: TruthfulnessStatusView): void => {
     if (onnxBadge) {
@@ -106,6 +159,10 @@ export function mountTruthfulnessPanel(
     try {
       const view = await api.getStatus();
       render(view);
+      if (whiteBoxApi) {
+        const wb = await whiteBoxApi.getStatus();
+        renderWhiteBox(wb);
+      }
     } catch (error) {
       if (statusLine) {
         statusLine.textContent = ipcErrorText(error, "Could not load Truthfulness & Calibration status.");
@@ -170,6 +227,24 @@ export function mountTruthfulnessPanel(
 
   gbnfToggle?.addEventListener("change", () => {
     void saveConfig({ prefixMoodGbnfEnabled: gbnfToggle.checked });
+  });
+
+  whiteBoxModeSelect?.addEventListener("change", () => {
+    const val = whiteBoxModeSelect.value;
+    if (val === "advisory_escalate" || val === "diagnostic_only" || val === "off") {
+      if (!whiteBoxApi) return;
+      void whiteBoxApi
+        .configure({ whiteBoxProbeEscalation: val as WhiteBoxProbeEscalationMode })
+        .then((nextView) => {
+          renderWhiteBox(nextView);
+          stamp("White-box probe escalation policy saved");
+        })
+        .catch((error) => {
+          const msg = ipcErrorText(error, "Could not update white-box probe escalation policy.");
+          if (whiteBoxStatus) whiteBoxStatus.textContent = msg;
+          stamp(msg, true);
+        });
+    }
   });
 
   refreshBtn?.addEventListener("click", () => {

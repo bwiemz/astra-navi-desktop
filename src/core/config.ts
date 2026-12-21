@@ -1234,6 +1234,18 @@ export const ConfigSchema = z.object({
     })
     .prefault({}),
   /**
+   * Phase v9.0 Track 2 safety oversight settings:
+   * White-box quantized linear probes & JumpReLU top-k SAE advisory escalation sensors.
+   * Strictly advisory — NEVER unilaterally blocks or censors chat.
+   */
+  safety: z
+    .object({
+      whiteBoxProbeEscalation: z
+        .enum(["advisory_escalate", "diagnostic_only", "off"])
+        .default("advisory_escalate"),
+    })
+    .prefault({}),
+  /**
    * Opt-in Overnight Self-Distillation Fine-Tuning (SDFT) QLoRA adaptation (`H2.2`):
    * Strictly OFF by default (`enabled: false`); runs ONLY when away, on AC power, idle, no game active,
    * GPU cool, and SA-4 taint-clean, with Ed25519 signing and 1-click atomic rollback.

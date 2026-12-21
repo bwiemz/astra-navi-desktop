@@ -11,6 +11,7 @@ import {
   shouldHoldForNonReceiptStanceCheck,
 } from "../evidenceStancePolicy.ts";
 import { StreamingJsonParamGuard } from "../grammarGuard.ts";
+import { isLoopbackProbeUrl } from "../llamaHiddenStateProbe.ts";
 import type { ManagedLlamaStepTelemetry, TokenLogprobEntry } from "../llamaServerBackend.ts";
 import {
   buildPrefixMoodGbnfGrammar,
@@ -330,7 +331,63 @@ export async function executePromptStreamPhase(
     brain.lastTurnUncertaintySpike = false;
   }
 
-  // Tier-2 (`deep_verify`) stateless verifier pass strictly on `id_slot: 1`.
+  // Phase v9.0 Track 2: Calibrated quantized white-box linear probe & JumpReLU Top-K SAE
+  // advisory escalation sensor (strictly advisory — NEVER unilaterally blocks or censors chat).
+  brain.lastTurnProbeEscalated = false;
+  brain.lastWhiteBoxProbeEvent = null;
+  ctx.probeEscalated = false;
+  ctx.whiteBoxProbeEvent = null;
+  const whiteBoxMode = deps.config.value.safety?.whiteBoxProbeEscalation ?? "advisory_escalate";
+  if (
+    !signal.aborted &&
+    !isNonCorrectionEvent &&
+    deps.whiteBoxProbeMonitor &&
+    whiteBoxMode !== "off"
+  ) {
+    let latestCbEval = null;
+    for (let i = stepTelemetries.length - 1; i >= 0; i -= 1) {
+      const candidate = stepTelemetries[i]?.cbEvalProbe;
+      if (candidate) {
+        latestCbEval = candidate;
+        break;
+      }
+    }
+    const sessionProbeCfg = (
+      session as unknown as {
+        getLoopbackProbeClientConfig?: () => {
+          baseUrl: string;
+          fetchImpl: typeof fetch;
+        } | null;
+      }
+    ).getLoopbackProbeClientConfig?.();
+    const loopbackBaseUrl =
+      sessionProbeCfg && isLoopbackProbeUrl(sessionProbeCfg.baseUrl)
+        ? sessionProbeCfg.baseUrl
+        : strictCfg.hiddenStateProbeUrl && isLoopbackProbeUrl(strictCfg.hiddenStateProbeUrl)
+          ? strictCfg.hiddenStateProbeUrl
+          : null;
+    try {
+      const probeRes = await deps.whiteBoxProbeMonitor.evaluateTurn({
+        turnId: ctx.turnRecordId,
+        modelId:
+          deps.config.value.inference?.managedLlamaServer?.modelId ||
+          deps.config.value.brain,
+        configuredMode: whiteBoxMode,
+        cbEvalTelemetry: latestCbEval,
+        loopbackBaseUrl,
+        ...(sessionProbeCfg ? { loopbackFetch: sessionProbeCfg.fetchImpl } : {}),
+        logprobCount: turnLogprobs.length,
+      });
+      ctx.whiteBoxProbeEvent = probeRes.event;
+      ctx.probeEscalated = probeRes.probeEscalated;
+      brain.lastWhiteBoxProbeEvent = probeRes.event;
+      brain.lastTurnProbeEscalated = probeRes.probeEscalated;
+    } catch {
+      // Advisory probe failure must never block or fail a live turn.
+    }
+  }
+
+  // Tier-2 (`deep_verify` or advisory white-box probe escalation) stateless verifier pass on `id_slot: 1`.
   let deepVerifierResult: { ran: boolean; pass: boolean; slotId: number } | null = null;
   const statelessVerifierSession = session as unknown as {
     verifyCandidateStateless?: (input: {
@@ -342,7 +399,7 @@ export async function executePromptStreamPhase(
   };
   if (
     !signal.aborted &&
-    ttcDecision.runStatelessVerifier &&
+    (ttcDecision.runStatelessVerifier || ctx.probeEscalated) &&
     !isNonCorrectionEvent &&
     typeof statelessVerifierSession.verifyCandidateStateless === "function"
   ) {
@@ -520,7 +577,7 @@ export async function verifyAndCommitReplyPhase(
       const stanceEval = brain.evidenceStancePolicy.evaluateReplyAgainstStance({
         userMessage: brain.requestOwnWords || ctx.effectiveMessageText,
         candidateReply: candidateText,
-        nonReceiptMode: truthCfg?.antiSycophancyMode,
+        nonReceiptMode: ctx.probeEscalated ? "strict" : truthCfg?.antiSycophancyMode,
       });
       brain.lastStanceEvaluation = stanceEval;
       if (stanceEval.sycophanticFlipBlocked) {

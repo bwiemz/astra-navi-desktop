@@ -12,6 +12,7 @@ import type {
 } from "../shared/ipc.ts";
 import { herFullName, herShortName, isWorkPhrase } from "../shared/interruptionPhrases.ts";
 import type { WorkPresencePort } from "../shared/workPresence.ts";
+import type { WhiteBoxTurnProbeEventView } from "../shared/v90WhiteBoxProbesIpc.ts";
 import type { ToolPresence } from "./workPresenceHost.ts";
 import { defineChatSessionFunction } from "./toolFunction.ts";
 import type { ToolHost } from "./agentTools.ts";
@@ -447,6 +448,8 @@ export class Brain implements BrainTurnRuntime {
   /** @internal */ lastTurnReceipts: VerifiedToolReceipt[] = [];
   /** @internal */ lastConformalDecision: ConformalAbstentionDecision | null = null;
   /** @internal */ lastHiddenStateProbeEval: HiddenStateProbeEvaluation | null = null;
+  /** @internal */ lastTurnProbeEscalated = false;
+  /** @internal */ lastWhiteBoxProbeEvent: WhiteBoxTurnProbeEventView | null = null;
   /** @internal */ lastStepTelemetries: ManagedLlamaStepTelemetry[] = [];
   /** @internal */ lastTtcDecision: TtcRouteDecision | null = null;
   /** @internal */ lastTurnEntropyMean: number | null = null;
@@ -572,6 +575,14 @@ export class Brain implements BrainTurnRuntime {
 
   getLastHiddenStateProbeEval(): HiddenStateProbeEvaluation | null {
     return this.lastHiddenStateProbeEval;
+  }
+
+  isLastTurnProbeEscalated(): boolean {
+    return this.lastTurnProbeEscalated;
+  }
+
+  getLastWhiteBoxProbeEvent(): WhiteBoxTurnProbeEventView | null {
+    return this.lastWhiteBoxProbeEvent;
   }
 
   getLastStepTelemetries(): readonly ManagedLlamaStepTelemetry[] {

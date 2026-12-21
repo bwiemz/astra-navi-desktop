@@ -14,6 +14,7 @@ import {
   type SharedModelStepResult,
 } from "../sharedToolLoop.ts";
 import type { Slot0ThinkingFlushGuard } from "../ttcRouter.ts";
+import { parseCbEvalResidualTelemetry } from "../whiteBoxProbes.ts";
 import {
   DEFAULT_LLAMA_REPEAT_LAST_N,
   DEFAULT_LLAMA_REPEAT_PENALTY,
@@ -479,6 +480,14 @@ export async function executeManagedLlamaChatStep(
         ? Math.round(parsedTimings.promptMs)
         : Math.round(performance.now() - stepStartedAt);
     recordStepTimings(parsedTimings, nonStreamTtftMs);
+    if (input.captureStepMetrics && "astra_cb_eval_probe" in (data as Record<string, unknown>)) {
+      const parsedCbEval = parseCbEvalResidualTelemetry(
+        (data as Record<string, unknown>)["astra_cb_eval_probe"],
+      );
+      if (parsedCbEval) {
+        input.captureStepMetrics.cbEvalProbe = parsedCbEval;
+      }
+    }
     if (input.captureLogprobs && Array.isArray(data.choices?.[0]?.logprobs?.content)) {
       for (const item of data.choices[0].logprobs.content) {
         if (typeof item.token === "string" && typeof item.logprob === "number") {
@@ -563,6 +572,12 @@ export async function executeManagedLlamaChatStep(
     }
     if (chunk["timings"] || chunk["usage"]) {
       streamTimings.current = parseServerStepTimings(chunk, streamTimings.current);
+    }
+    if (input.captureStepMetrics && chunk["astra_cb_eval_probe"] !== undefined) {
+      const parsedCbEval = parseCbEvalResidualTelemetry(chunk["astra_cb_eval_probe"]);
+      if (parsedCbEval) {
+        input.captureStepMetrics.cbEvalProbe = parsedCbEval;
+      }
     }
     const progress = readPromptProgress(chunk["prompt_progress"], readStartedAt, host.now());
     if (progress !== null) {

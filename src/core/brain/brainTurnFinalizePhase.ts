@@ -746,6 +746,8 @@ export async function recordTurnTelemetryAndCarryOnPhase(
         ...(brain.contextPulseTaint ? { contextPulseTaint: true } : {}),
         ...(turnTainted ? { tainted: true } : {}),
         inferenceTelemetry: turnInferenceTelemetry,
+        ...(ctx.whiteBoxProbeEvent ? { whiteBoxProbe: ctx.whiteBoxProbeEvent } : {}),
+        ...(ctx.probeEscalated ? { probeEscalated: true } : {}),
         ms: {
           whole: Date.now() - traceBegan,
           firstWord: brain.firstWordAt === null ? null : brain.firstWordAt - traceBegan,

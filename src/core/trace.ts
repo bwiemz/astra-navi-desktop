@@ -17,6 +17,7 @@
  */
 
 import type { HoldEnd } from "../shared/ipc.ts";
+import type { WhiteBoxTurnProbeEventView } from "../shared/v90WhiteBoxProbesIpc.ts";
 import type { TurnInferenceTelemetry } from "./ttcRouter.ts";
 import type { TurnBudgetKind } from "./turnBudget.ts";
 
@@ -142,6 +143,10 @@ export interface TurnTrace {
   connectorKind?: string;
   /** Phase v7.0 live TTC tier, slot-0 KV reuse (`timings.cache_n`), TTFT, and speculative acceptance telemetry. */
   inferenceTelemetry?: TurnInferenceTelemetry;
+  /** Phase v9.0 Track 2 calibrated quantized white-box linear probe & JumpReLU Top-K SAE advisory event. */
+  whiteBoxProbe?: WhiteBoxTurnProbeEventView;
+  /** True when the advisory white-box probe crossed its quantized-calibrated threshold and escalated verification. */
+  probeEscalated?: boolean;
 }
 
 /** Long inputs and answers are cut to this many characters in a trace. */

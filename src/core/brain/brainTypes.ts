@@ -31,6 +31,7 @@ import type { Learner } from "../learner.ts";
 import type { LessonServices } from "../lessonTools.ts";
 import type { LlamaHiddenStateProbeClient } from "../llamaHiddenStateProbe.ts";
 import type { OmniAudioTransportEnvelope } from "../llamaServerBackend.ts";
+import type { WhiteBoxProbeMonitor } from "../whiteBoxProbes.ts";
 import type { McpHub } from "../mcpClient.ts";
 import type { MemoryStore } from "../memory.ts";
 import type { MemoryConnectorManager } from "../memoryConnectors/index.ts";
@@ -212,6 +213,8 @@ export interface BrainDeps {
   conformalCalibrationStore?: ConformalCalibrationStore;
   /** Optional custom loopback `llama.cpp` hidden-state probe client (`H2.2`). */
   hiddenStateProbeClient?: LlamaHiddenStateProbeClient | null;
+  /** Optional Phase v9.0 Track 2 calibrated quantized white-box probe advisory monitor. */
+  whiteBoxProbeMonitor?: WhiteBoxProbeMonitor | null;
   /** Optional Phase v8.2 `ExecutionEngineController` wiring profile resolution, Second Thought & Lumine 2 shortlist into live turns. */
   executionEngine?: ExecutionEngineController | (() => ExecutionEngineController | null);
   /** Optional explicit Strict Verified Mode override (`H2.2`). */

@@ -953,6 +953,7 @@ export function buildSettingsControllerDeps(
       return voiceRes;
     },
     onnxSpanVerifierStatus: () => ctx.getDaemon()?.getOnnxSpanVerifierStatus() ?? null,
+    whiteBoxProbes: () => ctx.getDaemon()?.getWhiteBoxProbes() ?? null,
     gameWatch: () => ctx.getDaemon()?.getGameWatch() ?? null,
     dataDir: () => ctx.getDaemon()?.getDataDir() ?? dataDir(),
     workspaceDir: () => ctx.getDaemon()?.getEnvironment()?.workspace ?? workspaceDir(),

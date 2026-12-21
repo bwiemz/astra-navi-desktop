@@ -1069,6 +1069,35 @@ export const USER_FACING_REGISTRY: readonly UserFacingWiringEntry[] = [
     ],
     notes: "Mounted v8.3 Track 2: Strictly open-core, never-paywalled RCT-backed Epistemic-Honesty & Anti-Dependency Flourishing Guard (Guingrich & Graziano AIES 2025, Zhang et al. 2025, Fang et al. MIT+OpenAI RCT) + Local-Only Encrypted SQLite Usage-Health Pacing (usage-health-pacing.enc via node:sqlite + EncryptedStore, 0 plaintext bytes, 0 cold-boot writes, 0 outbound telemetry bytes) -> evidenceStancePolicy + flourishingHandlers + flourishingIpc -> preload/settings.ts flourishing -> Settings Well-Being & Boundaries panel.",
   },
+  {
+    id: "whiteBoxProbesTurnXrayV90",
+    status: "mounted",
+    coreModule: "src/core/whiteBoxProbes.ts",
+    daemonOrMainModule: "src/daemon/handlers/whiteBoxProbeHandlers.ts",
+    mainIpcModule: "src/main/whiteBoxProbeIpc.ts",
+    preloadModule: "src/preload/workbench.ts",
+    preloadChannel: "whitebox-probes:snapshot",
+    mainChannelConst: "WHITEBOX_PROBES_IPC_CHANNELS.snapshot",
+    preloadSymbol: "whiteBoxProbes",
+    uiOrCliOrMobileSurface: "src/renderer/src/workbench/turnXrayPanel.ts",
+    uiBridgeCaller: "src/renderer/src/workbench/main.ts",
+    domAnchors: ["tab-xray", "panel-xray"],
+    notes: "Mounted v9.0 Track 2: Calibrated Quantized White-Box Linear Probes & JumpReLU Top-K SAE Advisory Escalation Sensors (compiled Rust hands/astra-probe-engine over f32/f16/q4_k/fp4 l_out-{k} residual tensors <0.3ms / <3% tok/s tax, paired BF16 vs Q4_K_M/FP4 Platt+temperature calibration enforcing <0.02 AUROC delta & <=0.5% benign FPR with auto-demotion to diagnostic_only, live Brain advisory escalation to Tier-2 verifier never censoring chat, encrypted whitebox-probes.enc with 0 cold-boot writes & 0 plaintext) -> whiteBoxProbeHandlers + whiteBoxProbeIpc -> preload/workbench.ts whiteBoxProbes -> Workbench Turn X-Ray probe panel.",
+  },
+  {
+    id: "whiteBoxProbesSettingsV90",
+    status: "mounted",
+    coreModule: "src/core/whiteBoxProbes.ts",
+    daemonOrMainModule: "src/daemon/handlers/whiteBoxProbeHandlers.ts",
+    mainIpcModule: "src/main/whiteBoxProbeIpc.ts",
+    preloadModule: "src/preload/settings.ts",
+    preloadChannel: "settings:whitebox-probes-configure",
+    mainChannelConst: "WHITEBOX_PROBES_IPC_CHANNELS.settingsConfigure",
+    preloadSymbol: "whiteBoxProbes",
+    uiOrCliOrMobileSurface: "src/renderer/src/settings/truthfulnessController.ts",
+    domAnchors: ["safety-whitebox-probe-mode", "safety-whitebox-probe-badge"],
+    notes: "Mounted v9.0 Track 2 Settings toggle: persisted config.safety.whiteBoxProbeEscalation (advisory_escalate | diagnostic_only | off) driving live Brain/AstraDaemon via registerWhiteBoxProbeSettingsIpc -> preload/settings.ts whiteBoxProbes -> Settings Truthfulness & Calibration panel.",
+  },
 ];
 
 const PRODUCTION_ENTRYPOINTS = [
@@ -1216,6 +1245,7 @@ function loadRendererDomCorpus(): string {
     "src/renderer/src/workbench/subWorkerCowDiff.ts",
     "src/renderer/src/workbench/computerUsePanel.ts",
     "src/renderer/src/workbench/visionScopeTaint.ts",
+    "src/renderer/src/workbench/turnXrayPanel.ts",
   ];
   return files
     .map((rel) => join(ROOT, rel))

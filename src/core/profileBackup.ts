@@ -56,6 +56,7 @@ import { PROJECT_KNOWLEDGE_GRAPH_SEALED_FILE } from "./projectKnowledgeGraph.ts"
 import { PROJECT_WATCH_LEDGER_SEALED_FILE } from "./projectWatchLedger.ts";
 import { CRASH_HEALTH_SEALED_FILE } from "./crashReport.ts";
 import { ERASURE_RECEIPTS_SEALED_FILE } from "./erasureCascade.ts";
+import { WHITEBOX_PROBES_SEALED_FILE } from "./whiteBoxProbes.ts";
 import { INTERRUPTION_LOG_SEALED_FILE } from "./interruptionTelemetry.ts";
 import { PORTAL_TOKENS_SEALED_FILE } from "./platform/xdgPortal.ts";
 import { PROCEDURAL_SKILLS_DB_FILE } from "./proceduralSkillStore.ts";
@@ -370,6 +371,7 @@ const KEPT_ACROSS_RESTORE: ReadonlySet<string> = new Set([
   CLUSTER_FAILOVER_SEALED_FILE,
   DURABLE_HTN_SEALED_FILE,
   USAGE_HEALTH_PACING_SEALED_FILE,
+  WHITEBOX_PROBES_SEALED_FILE,
 ]);
 /**
  * The same, for files named after what they hold: each recorded workflow

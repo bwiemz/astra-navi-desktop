@@ -441,6 +441,7 @@ export class ManagedLlamaChatSession implements ChatSessionLike {
                 specAutoDisabled: stepMetrics.specAutoDisabled,
                 slot0Flushed: stepMetrics.slot0Flushed,
                 ...(stepOptions.logprobs === true ? { logprobs: stepCapture } : {}),
+                ...(stepMetrics.cbEvalProbe ? { cbEvalProbe: stepMetrics.cbEvalProbe } : {}),
               });
               break;
             } catch (err) {

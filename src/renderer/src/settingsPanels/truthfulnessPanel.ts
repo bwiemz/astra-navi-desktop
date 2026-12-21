@@ -193,6 +193,42 @@ export const TRUTHFULNESS_NODES: readonly PanelNode[] = [
             ],
           ],
           [
+            "label",
+            { class: "row", for: "safety-whitebox-probe-mode" },
+            [
+              ["span", { class: "what" }, ["White-box quantized probe & Top-K SAE advisory escalation"]],
+              [
+                "select",
+                { id: "safety-whitebox-probe-mode" },
+                [
+                  [
+                    "option",
+                    { value: "advisory_escalate" },
+                    ["Advisory Escalate (Tier-2 verifier + Turn X-Ray; never censors chat)"],
+                  ],
+                  [
+                    "option",
+                    { value: "diagnostic_only" },
+                    ["Diagnostic Only (Record Turn X-Ray telemetry without escalation)"],
+                  ],
+                  ["option", { value: "off" }, ["Off"]],
+                ],
+              ],
+              [
+                "span",
+                { id: "safety-whitebox-probe-badge", class: "mcp-badge mcp-badge-off" },
+                ["White-Box Probes: Advisory Standby"],
+              ],
+              [
+                "span",
+                { id: "safety-whitebox-probe-status", class: "why" },
+                [
+                  "Calibrated on quantized GGUF residual activations (l_out-{k}); auto-demotes to diagnostic_only if AUROC drift >= 0.02 or benign FPR > 0.5%.",
+                ],
+              ],
+            ],
+          ],
+          [
             "p",
             {
               id: "truthfulness-status-line",

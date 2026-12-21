@@ -107,6 +107,10 @@ import type {
   TruthfulnessConfigureRequest,
   TruthfulnessStatusView,
 } from "../shared/v73TruthfulnessIpc.ts";
+import type {
+  WhiteBoxProbeEscalationMode,
+  WhiteBoxProbeSettingsStatusView,
+} from "../shared/v90WhiteBoxProbesIpc.ts";
 import type { ProactivityV7Bridge } from "../shared/v74ProactivityIpc.ts";
 import type { FlourishingBridge } from "../shared/v83FlourishingIpc.ts";
 import type {
@@ -745,6 +749,17 @@ const bridge: SettingsBridge = {
       ipcRenderer.invoke("truthfulness:status") as Promise<TruthfulnessStatusView>,
     configure: (patch: TruthfulnessConfigureRequest) =>
       ipcRenderer.invoke("truthfulness:configure", patch) as Promise<TruthfulnessStatusView>,
+  },
+  whiteBoxProbes: {
+    getStatus: () =>
+      ipcRenderer.invoke(
+        "settings:whitebox-probes-status",
+      ) as Promise<WhiteBoxProbeSettingsStatusView>,
+    configure: (patch: { whiteBoxProbeEscalation?: WhiteBoxProbeEscalationMode }) =>
+      ipcRenderer.invoke(
+        "settings:whitebox-probes-configure",
+        patch,
+      ) as Promise<WhiteBoxProbeSettingsStatusView>,
   },
   tailscaleMesh: {
     discover: () =>

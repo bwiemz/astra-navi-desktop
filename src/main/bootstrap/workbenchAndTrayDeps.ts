@@ -89,6 +89,7 @@ export function buildWorkbenchControllerDeps(ctx: {
     hardwareAuthConcierge: () => ctx.getDaemon()?.getHardwareAuthConcierge() ?? null,
     homeCluster: () => ctx.getDaemon()?.getHomeCluster() ?? null,
     durableHtn: () => ctx.getDaemon()?.getDurableHtn() ?? null,
+    whiteBoxProbes: () => ctx.getDaemon()?.getWhiteBoxProbes() ?? null,
     visualGrounder: () => ctx.getDaemon()?.getVisualGrounder() ?? null,
     actionTransactionRunner: () => ctx.getDaemon()?.getActionTransactionRunner() ?? null,
     reach: () => ctx.getDaemon()?.getReach() ?? null,
