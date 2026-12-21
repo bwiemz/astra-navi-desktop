@@ -1239,6 +1239,11 @@ export function evaluateShadowToolCall(input: ShadowToolCallInput): ShadowIfcEva
     shadowIfcReason = `Untrusted external data (${effectiveLabel.taintSources.join(", ") || "external"}) flows into ${sinkClass} (${toolName}).`;
   } else if (sinkClass === "code_exec_or_system") {
     const cmd = getArgString(args, "command");
+    const hasExternalSessionTaint = (input.sessionTaintLabels ?? []).some(
+      (l) =>
+        l.integrity === "untrusted_external" &&
+        l.taintSources.some((src) => src !== "run_command" && src !== "read_file"),
+    );
     const isCleanReadOnlyShell =
       toolName === "run_command" &&
       Boolean(cmd) &&
@@ -1247,6 +1252,7 @@ export function evaluateShadowToolCall(input: ShadowToolCallInput): ShadowIfcEva
       !visualTainted &&
       !context?.audioTaint &&
       !context?.mcpTaint &&
+      !hasExternalSessionTaint &&
       effectiveLabel.confidentiality === "public";
     if (isCleanReadOnlyShell) {
       shadowIfcVerdict = "allow";

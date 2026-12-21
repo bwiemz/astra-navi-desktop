@@ -1044,6 +1044,17 @@ describe("Wave C1 Permissions Experience fixes", () => {
       ctx,
     );
     expect(injected.decision).toBe("ask");
+
+    // External web taint MUST still require asking even for read-only shell commands like cat.
+    const webTracker = new ShadowIfcTracker({ mode: "enforced" });
+    webTracker.registerUserInput("Read docs");
+    webTracker.recordToolResult("read_web_page", { url: "https://example.com" }, "untrusted web");
+    const underWebTaint = await toolVerdict(
+      "run_command",
+      { command: "cat README.md" },
+      { ...ctx, shadowIfc: webTracker },
+    );
+    expect(underWebTaint.decision).toBe("ask");
   });
 
   it("blocks computer-use actions against iTerm2, PuTTY, ConEmu, Cmder, and SecureCRT", () => {
