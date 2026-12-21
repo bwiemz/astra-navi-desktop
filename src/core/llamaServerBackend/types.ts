@@ -398,6 +398,8 @@ export interface ManagedLlamaServerStatus {
   staticBasePrefixFileName?: string | null;
   asymmetricKvActive?: boolean;
   activeLoraPath?: string | null;
+  activeLoraProjectScopeId?: string | null;
+  lastLoraHotSwapMs?: number | null;
   loraIncompatibleReason?: string | null;
   turboQuantActive?: boolean;
   expectedAttentionActive?: boolean;

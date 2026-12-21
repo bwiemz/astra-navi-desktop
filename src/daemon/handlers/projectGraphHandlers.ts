@@ -27,6 +27,7 @@ import {
   isPathStrictlyInsideRoot,
   validateContainedNonSymlinkPath,
 } from "../../core/repoAstGraph.ts";
+import type { ProjectLoraAdapterManager } from "../../core/projectLoraAdapters.ts";
 import { withoutSecrets } from "../../core/secrets.ts";
 import type { HerStore } from "../../core/store.ts";
 import type {
@@ -55,6 +56,7 @@ export interface ProjectGraphHandlersDeps {
   readonly getMemoryOs?: () => MemoryOsStore | null;
   readonly getErasureReceiptStore?: () => ErasureReceiptStore | null;
   readonly getLessons?: () => LessonsStore | null;
+  readonly getProjectLoraAdapters?: () => ProjectLoraAdapterManager | null;
 }
 
 export interface ProjectGraphController {
@@ -558,6 +560,7 @@ export function createProjectGraphHandlers(deps: ProjectGraphHandlersDeps): Proj
           surfaces: {
             projectKnowledgeGraph: pg,
             lessonsStore: deps.getLessons?.() ?? null,
+            projectLoraAdapters: deps.getProjectLoraAdapters?.() ?? null,
             memoryStore: deps.getMemoryStore?.() ?? null,
             herStore: deps.getHerStore?.() ?? null,
             memoryOs: deps.getMemoryOs?.() ?? null,

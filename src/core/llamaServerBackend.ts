@@ -89,6 +89,13 @@ import {
   type CompletionsAndSlotsHost,
 } from "./llamaServerBackend/completionsAndSlots.ts";
 import {
+  hotSwapLlamaServerLoraAdapter,
+  hotUnloadLlamaServerLoraAdapters,
+  PROJECT_LORA_HOTSWAP_TARGET_MS,
+  type LoraHotSwapResult,
+  type LoraHotUnloadResult,
+} from "./llamaServerBackend/loraHotSwap.ts";
+import {
   buildMultimodalUserContent,
   checkOmniInferenceModelLicense,
   createOmniAudioEnvelope as createOmniAudioEnvelopeImpl,
@@ -261,6 +268,9 @@ export {
   UNIFIED_ENGINE_PROMOTION_THRESHOLDS,
   validateStaticBasePrefixPrompt,
   wipeStaticBasePrefixCacheDir,
+  hotSwapLlamaServerLoraAdapter,
+  hotUnloadLlamaServerLoraAdapters,
+  PROJECT_LORA_HOTSWAP_TARGET_MS,
   WORD_LOGIT_BIAS_CARRIER_BRAND,
 };
 
@@ -268,6 +278,8 @@ export type {
   AsymmetricKvEstimate,
   ExecFileHelpFn,
   LlamaServerCapabilities,
+  LoraHotSwapResult,
+  LoraHotUnloadResult,
   ManagedLlamaAutoResolution,
   ManagedLlamaMultimodalRequest,
   ManagedLlamaResourceFootprint,
@@ -326,6 +338,8 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
   private runningStaticBasePrefixFileName: string | null = null;
   private runningAsymmetricKvActive = false;
   private runningLoraPath: string | null = null;
+  private runningLoraProjectScopeId: string | null = null;
+  private runningLastLoraHotSwapMs: number | null = null;
   private runningLoraIncompatibleReason: string | null = null;
   private runningTurboQuantActive = false;
   private runningExpectedAttentionActive = false;
@@ -533,6 +547,8 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
         this.conn?.staticBasePrefixFileName ?? this.runningStaticBasePrefixFileName,
       asymmetricKvActive: this.runningAsymmetricKvActive,
       activeLoraPath: this.runningLoraPath,
+      activeLoraProjectScopeId: this.runningLoraProjectScopeId,
+      lastLoraHotSwapMs: this.runningLastLoraHotSwapMs,
       loraIncompatibleReason: this.runningLoraIncompatibleReason,
       turboQuantActive: this.runningTurboQuantActive,
       expectedAttentionActive: this.runningExpectedAttentionActive,
@@ -565,9 +581,112 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
     };
   }
 
-  /** Returns the verified active SDFT LoRA GGUF path currently loaded by `llama-server` (or `null`). */
+  /** Returns the verified active LoRA GGUF path currently loaded by `llama-server` (or `null`). */
   getActiveLoraPath(): string | null {
     return this.runningLoraPath;
+  }
+
+  /** Returns the live loopback endpoint & base model binding for per-project `.lora` hot-swaps. */
+  getHotSwapEndpoint(): {
+    readonly baseUrl: string;
+    readonly apiKey: string | null;
+    readonly modelPath: string | null;
+    readonly baseModelSha256: string | null;
+  } | null {
+    const conn = this.conn;
+    if (!conn || !this.child) return null;
+    return {
+      baseUrl: conn.baseUrl,
+      apiKey: conn.apiKey,
+      modelPath: conn.modelPath,
+      baseModelSha256: null,
+    };
+  }
+
+  /**
+   * Hot-swaps a manifest-pinned per-project `.lora` adapter over `llama-server`'s `/lora-adapters`
+   * endpoint (`< 200 ms` target) after verifying base-model SHA-256 and `.lora` file SHA-256.
+   */
+  async hotSwapProjectLora(req: {
+    readonly adapterPath: string;
+    readonly adapterSha256: string;
+    readonly expectedBaseModelSha256: string;
+    readonly projectScopeId: string;
+    readonly scale?: number;
+    readonly overrideBaseUrl?: string | null;
+    readonly overrideApiKey?: string | null;
+    readonly overrideBaseModelSha256?: string | null;
+  }): Promise<LoraHotSwapResult> {
+    const conn = this.conn;
+    const baseUrl = req.overrideBaseUrl?.trim() || conn?.baseUrl || "";
+    if (!baseUrl) {
+      return {
+        ok: false,
+        code: "TIMEOUT_OR_NETWORK_ERROR",
+        projectScopeId: req.projectScopeId,
+        adapterPath: null,
+        adapterIdOnServer: null,
+        scale: 0,
+        latencyMs: 0,
+        withinTarget200Ms: true,
+        message: "Managed llama-server is not running; cannot hot-swap /lora-adapters.",
+      };
+    }
+    const res = await hotSwapLlamaServerLoraAdapter({
+      baseUrl,
+      apiKey: req.overrideApiKey !== undefined ? req.overrideApiKey : (conn?.apiKey ?? null),
+      adapterPath: req.adapterPath,
+      adapterSha256: req.adapterSha256,
+      expectedBaseModelSha256: req.expectedBaseModelSha256,
+      activeModelPath: conn?.modelPath ?? this.currentConfig().modelPath,
+      activeBaseModelSha256: req.overrideBaseModelSha256 ?? null,
+      projectScopeId: req.projectScopeId,
+      ...(req.scale !== undefined ? { scale: req.scale } : {}),
+      fetchImpl: this.fetchImpl,
+    });
+    if (res.ok) {
+      this.runningLoraPath = res.adapterPath;
+      this.runningLoraProjectScopeId = req.projectScopeId;
+      this.runningLastLoraHotSwapMs = res.latencyMs;
+      this.runningLoraIncompatibleReason = null;
+    } else if (res.code === "BASE_MODEL_SHA_MISMATCH" || res.code === "ADAPTER_INTEGRITY_FAILED") {
+      this.runningLoraIncompatibleReason = res.message;
+    }
+    return res;
+  }
+
+  /**
+   * Hot-unloads active LoRA adapter(s) from `llama-server` (`POST /lora-adapters` with `scale: 0`)
+   * so forgotten/shredded project `.lora` files leave zero active weights in memory.
+   */
+  async unloadActiveLora(
+    targetAdapterPath?: string | null,
+    override?: { readonly baseUrl?: string | null; readonly apiKey?: string | null },
+  ): Promise<LoraHotUnloadResult> {
+    const conn = this.conn;
+    const baseUrl = override?.baseUrl?.trim() || conn?.baseUrl || "";
+    if (!baseUrl) {
+      this.runningLoraPath = null;
+      this.runningLoraProjectScopeId = null;
+      return {
+        ok: true,
+        code: "UNLOADED",
+        unloadedCount: 0,
+        latencyMs: 0,
+        message: "llama-server stopped; cleared active LoRA tracking.",
+      };
+    }
+    const res = await hotUnloadLlamaServerLoraAdapters({
+      baseUrl,
+      apiKey: override?.apiKey !== undefined ? override.apiKey : (conn?.apiKey ?? null),
+      targetAdapterPath: targetAdapterPath ?? this.runningLoraPath,
+      fetchImpl: this.fetchImpl,
+    });
+    if (res.ok && (!targetAdapterPath || this.runningLoraPath === targetAdapterPath)) {
+      this.runningLoraPath = null;
+      this.runningLoraProjectScopeId = null;
+    }
+    return res;
   }
 
   /**
@@ -1708,6 +1827,8 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
     this.runningKey = null;
     this.runningRpcEndpoints = [];
     this.runningAsymmetricKvActive = false;
+    this.runningLoraPath = null;
+    this.runningLoraProjectScopeId = null;
     if (child) {
       await this.terminateChild(child);
     }

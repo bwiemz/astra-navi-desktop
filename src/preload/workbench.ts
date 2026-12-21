@@ -131,6 +131,15 @@ import type {
   VHarnessSnapshotView,
   VHarnessWorkbenchBridge,
 } from "../shared/v90VharnessIpc.ts";
+import type {
+  ProjectLoraDgmActionResult,
+  ProjectLoraDgmSnapshotView,
+  ProjectLoraDgmWorkbenchBridge,
+  ProjectLoraForgetParams,
+  ProjectLoraHotSwapParams,
+  ProjectLoraRegisterParams,
+  SkillDgmRatifyParams,
+} from "../shared/v91ProjectLoraDgmIpc.ts";
 import { WORKBENCH_TABS, type WorkbenchBridge, type WorkbenchTab } from "../shared/workbench.ts";
 
 const VALID_TABS = new Set<string>(WORKBENCH_TABS.map((t) => t.id));
@@ -511,6 +520,37 @@ const vharness: VHarnessWorkbenchBridge = {
   runSelfTest: () => ipcRenderer.invoke("vharness:run-self-test") as Promise<VHarnessActionResult>,
 };
 
+const projectLoraDgm: ProjectLoraDgmWorkbenchBridge = {
+  getSnapshot: () =>
+    ipcRenderer.invoke("project-lora-dgm:snapshot") as Promise<ProjectLoraDgmSnapshotView>,
+  registerAdapter: (params: ProjectLoraRegisterParams) =>
+    ipcRenderer.invoke(
+      "project-lora-dgm:register-adapter",
+      params,
+    ) as Promise<ProjectLoraDgmActionResult>,
+  hotSwapAdapter: (params: ProjectLoraHotSwapParams) =>
+    ipcRenderer.invoke(
+      "project-lora-dgm:hot-swap-adapter",
+      params,
+    ) as Promise<ProjectLoraDgmActionResult>,
+  forgetAdapter: (params: ProjectLoraForgetParams) =>
+    ipcRenderer.invoke(
+      "project-lora-dgm:forget-adapter",
+      params,
+    ) as Promise<ProjectLoraDgmActionResult>,
+  runEvolutionCycle: () =>
+    ipcRenderer.invoke("project-lora-dgm:run-evolution-cycle") as Promise<ProjectLoraDgmActionResult>,
+  ratifyCandidate: (params: SkillDgmRatifyParams) =>
+    ipcRenderer.invoke(
+      "project-lora-dgm:ratify-candidate",
+      params,
+    ) as Promise<ProjectLoraDgmActionResult>,
+  probeTamperRejection: () =>
+    ipcRenderer.invoke(
+      "project-lora-dgm:probe-tamper-rejection",
+    ) as Promise<ProjectLoraDgmActionResult>,
+};
+
 const workbench: WorkbenchBridge = {
   missionControl,
   studioTools,
@@ -527,6 +567,7 @@ const workbench: WorkbenchBridge = {
   durableHtn,
   whiteBoxProbes,
   vharness,
+  projectLoraDgm,
   onSelectTab: (cb: (tab: WorkbenchTab) => void) => {
     const listener = (_event: Electron.IpcRendererEvent, tab: string): void => {
       if (VALID_TABS.has(tab)) cb(tab as WorkbenchTab);
@@ -557,3 +598,4 @@ contextBridge.exposeInMainWorld("homeClusterControl", homeCluster);
 contextBridge.exposeInMainWorld("durableHtnControl", durableHtn);
 contextBridge.exposeInMainWorld("whiteBoxProbesControl", whiteBoxProbes);
 contextBridge.exposeInMainWorld("vharnessControl", vharness);
+contextBridge.exposeInMainWorld("projectLoraDgmControl", projectLoraDgm);

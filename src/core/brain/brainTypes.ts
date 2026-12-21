@@ -42,6 +42,7 @@ import type { OrchestrationToolsServices } from "../orchestrationTools.ts";
 import type { PhoneCameraTransport } from "../phone.ts";
 import type { PluginRegistry } from "../pluginSdk.ts";
 import type { ProceduralSkillStore } from "../proceduralSkillStore.ts";
+import type { SkillOnlyDgmEngine } from "../skillOnlyDgm.ts";
 import type { ProviderKind, ProviderLocality } from "../providers/types.ts";
 import type { QuarantinedReader } from "../quarantinedReader.ts";
 import type { Recall } from "../recall.ts";
@@ -178,6 +179,8 @@ export interface BrainDeps {
   compiledSkills?: CompiledSkillStore;
   /** Encrypted SQLite Memp procedural skill store for `< 15 ms` planning recall (v7.1). */
   proceduralSkills?: ProceduralSkillStore;
+  /** Phase v9.1 Owner-ratified Skill-Only DGM engine supplying live procedural skills & routing heuristics. */
+  skillDgm?: SkillOnlyDgmEngine | (() => SkillOnlyDgmEngine | null);
   /** Workflow recorder providing ratified deterministic workflows for `workflow:*` tools. */
   workflowRecorder?: WorkflowRecorder | (() => WorkflowRecorder | undefined);
   /** Told when a saved task fails on a step, so a later step can offer to repair it. */

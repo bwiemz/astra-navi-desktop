@@ -1,6 +1,7 @@
 import type { Embedder } from "./embedder.ts";
 import type { ProceduralSkillRecallResult, ProceduralSkillStore } from "./proceduralSkillStore.ts";
 import type { CompiledSkillStore } from "./skillCompiler.ts";
+import type { SkillOnlyDgmEngine } from "./skillOnlyDgm.ts";
 import type { CompiledWorkflowRouteDescriptor } from "./toolRouter.ts";
 
 /**
@@ -15,6 +16,7 @@ export interface SkillPlanningRecallInput {
   readonly query: string;
   readonly compiledSkills?: CompiledSkillStore | null;
   readonly proceduralSkills?: ProceduralSkillStore | null;
+  readonly skillDgm?: SkillOnlyDgmEngine | null;
   readonly embedder?: Embedder | null;
   readonly includeCompiledFallback: boolean;
   readonly topK?: number;
@@ -23,6 +25,7 @@ export interface SkillPlanningRecallInput {
 export interface SkillPlanningRecallOutput {
   readonly descriptors: CompiledWorkflowRouteDescriptor[];
   readonly proceduralRecall: ProceduralSkillRecallResult | null;
+  readonly dgmBoostedToolNames: readonly string[];
 }
 
 /**
@@ -62,8 +65,25 @@ export async function recallProceduralSkillsForPlanning(
     }
   }
 
+  const dgmBoostedToolNames: string[] = [];
+  if (input.skillDgm) {
+    const ratifiedDescriptors = await input.skillDgm.getRatifiedSkillDescriptors();
+    for (const desc of ratifiedDescriptors) {
+      if (!byToolName.has(desc.toolName)) {
+        byToolName.set(desc.toolName, desc);
+      }
+    }
+    const routingHits = await input.skillDgm.matchRatifiedToolRoutingHeuristics(input.query);
+    for (const hit of routingHits) {
+      if (!dgmBoostedToolNames.includes(hit.toolName)) {
+        dgmBoostedToolNames.push(hit.toolName);
+      }
+    }
+  }
+
   return {
     descriptors: [...byToolName.values()],
     proceduralRecall,
+    dgmBoostedToolNames,
   };
 }

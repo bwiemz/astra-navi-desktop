@@ -15,6 +15,7 @@ import type { MemoryStore } from "./memory.ts";
 import { digestErasureIdentifier, type MemoryOsStore } from "./memoryOs.ts";
 import type { PeerStateSyncEngine, SignedErasureTombstone } from "./peerSync.ts";
 import type { ProjectKnowledgeGraphStore } from "./projectKnowledgeGraph.ts";
+import type { ProjectLoraAdapterManager } from "./projectLoraAdapters.ts";
 import { SealedDocument } from "./sealedFile.ts";
 import { withoutSecrets } from "./secrets.ts";
 import {
@@ -228,6 +229,16 @@ export const ErasureCascadeReceiptSchema = z.object({
         residualRows: z.number().int().min(0),
       })
       .optional(),
+    projectLoraAdapters: z
+      .object({
+        executed: z.boolean(),
+        shreddedAdapterCount: z.number().int().min(0),
+        shreddedFiles: z.number().int().min(0),
+        shreddedBytes: z.number().int().min(0),
+        unloadedFromServer: z.boolean(),
+        residualFiles: z.number().int().min(0),
+      })
+      .optional(),
   }),
   prevReceiptHash: z.string().regex(SHA256_RE).nullable(),
   receiptHash: z.string().regex(SHA256_RE),
@@ -288,6 +299,11 @@ export interface ErasureCascadeSurfaces {
   readonly visualEpisodicReport?: VisualEpisodicSurfaceReport | null;
   /** Optional Phase v8.1 Local-Only Encrypted 3D Semantic Object-Memory SQLite surface (`spatial-object-memory.enc`). */
   readonly spatialObjectMemory?: SpatialObjectMemoryErasureSurface | null;
+  /** Optional Phase v9.1 Per-Project Deletable `.lora` Adapter Manager shredded atomically on project erasure. */
+  readonly projectLoraAdapters?: Pick<
+    ProjectLoraAdapterManager,
+    "shredForErasureCascade"
+  > | null;
 }
 
 export interface ErasureCascadeRequest {
@@ -1141,6 +1157,26 @@ export async function executeCryptographicErasure(
     });
   }
 
+  let projectLoraAdaptersSurface:
+    | {
+        executed: boolean;
+        shreddedAdapterCount: number;
+        shreddedFiles: number;
+        shreddedBytes: number;
+        unloadedFromServer: boolean;
+        residualFiles: number;
+      }
+    | undefined;
+  if (surfaces.projectLoraAdapters) {
+    projectLoraAdaptersSurface = await surfaces.projectLoraAdapters.shredForErasureCascade({
+      ...(request.projectId ? { projectId: request.projectId } : {}),
+      ...(compartmentId ? { compartmentId } : {}),
+      targetIds: [...expandedCascadeIds],
+      matchTokens: allMatchNeedles,
+      reason: request.reason,
+    });
+  }
+
   const prevReceiptHash = surfaces.receiptStore
     ? await surfaces.receiptStore.latestReceiptHash()
     : null;
@@ -1203,6 +1239,7 @@ export async function executeCryptographicErasure(
       ...(projectGraphSurface ? { projectKnowledgeGraph: projectGraphSurface } : {}),
       ...(visualEpisodicSurface ? { visualEpisodic: visualEpisodicSurface } : {}),
       ...(spatialObjectMemorySurface ? { spatialObjectMemory: spatialObjectMemorySurface } : {}),
+      ...(projectLoraAdaptersSurface ? { projectLoraAdapters: projectLoraAdaptersSurface } : {}),
     },
     prevReceiptHash,
   };

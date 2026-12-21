@@ -866,6 +866,14 @@ export const SEALED_FILES: readonly (readonly [string, string])[] = [
     "vharness-audit",
     "her machine-local encrypted Verus astra-vharness-kernel TAP proof-ticket and cancel-barrier audit ledger",
   ],
+  [
+    "project-lora-adapters",
+    "her local-only encrypted per-project deletable .lora adapter manifest registry and shred audit log",
+  ],
+  [
+    "skill-dgm-archive",
+    "her local-only encrypted Skill-Only Darwinian Evolution archive, ratified procedural skills, and Node-114 quarantine log",
+  ],
   ["skill-evolution-ledger", "her local-only Ed25519-signed evolved skill generation ledger"],
   ["skill-evolution-signing-key", "her local-only Ed25519 key for signing evolved skill generations"],
   ["durable-execution", "her durable job queue and workflow execution checkpoints"],
@@ -1015,6 +1023,19 @@ export const DATA_DIR_LAYOUT: readonly Expected[] = [
     viaTemp: true,
     reason:
       "Disposable opt-in Dreaming 3.0 binary SMF/LoRA compartment weights (0600, SHA-256 bound in dreaming3-compartments.enc, zero-overwritten on erasure).",
+  },
+  {
+    match: new RegExp(String.raw`^${ASIDE}project-lora-adapters$`),
+    kind: "folder",
+    reason:
+      "Disposable local-only per-project binary .lora adapter cache (0600, hashed filenames, zero plaintext JSON or PII).",
+  },
+  {
+    match: new RegExp(String.raw`^${ASIDE}project-lora-adapters\/plora-[0-9a-f]{16}-e\d+\.lora$`),
+    kind: "binary-adapter",
+    viaTemp: true,
+    reason:
+      "Deletable per-project binary GGUF .lora adapter weights (0600, SHA-256 and baseModelSha256 manifest bound in project-lora-adapters.enc, random+zero shredded on forget).",
   },
   // her.db.
   {

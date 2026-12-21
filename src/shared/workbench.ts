@@ -12,6 +12,7 @@ import type { HomeClusterWorkbenchBridge } from "./v82HomeClusterIpc.ts";
 import type { DurableHtnWorkbenchBridge } from "./v83DurableHtnIpc.ts";
 import type { WhiteBoxProbeWorkbenchBridge } from "./v90WhiteBoxProbesIpc.ts";
 import type { VHarnessWorkbenchBridge } from "./v90VharnessIpc.ts";
+import type { ProjectLoraDgmWorkbenchBridge } from "./v91ProjectLoraDgmIpc.ts";
 import type { Wave2Bridge } from "./wave2Control.ts";
 
 /**
@@ -36,7 +37,8 @@ export type WorkbenchTab =
   | "vision-vpi"
   | "credentials"
   | "home-cluster"
-  | "vharness";
+  | "vharness"
+  | "skill-evolution-dgm";
 
 export interface WorkbenchTabMeta {
   id: WorkbenchTab;
@@ -94,6 +96,11 @@ export const WORKBENCH_TABS: readonly WorkbenchTabMeta[] = [
     label: "Kernel & Proof Ticket Audit",
     shortDesc: "Verus astra-vharness-kernel, Lean 4 TAP tickets & cancel barrier",
   },
+  {
+    id: "skill-evolution-dgm",
+    label: "Project LoRA & Skill Evolution",
+    shortDesc: "Per-project deletable .lora adapters, immutable evaluator SHA & DGM ratification",
+  },
 ];
 
 export interface WorkbenchBridge {
@@ -112,6 +119,7 @@ export interface WorkbenchBridge {
   durableHtn: DurableHtnWorkbenchBridge;
   whiteBoxProbes: WhiteBoxProbeWorkbenchBridge;
   vharness: VHarnessWorkbenchBridge;
+  projectLoraDgm: ProjectLoraDgmWorkbenchBridge;
   onSelectTab(cb: (tab: WorkbenchTab) => void): () => void;
   /** Her repair log changed: the Repair log card reads it again. Carries nothing. */
   onRepairsChanged(cb: () => void): () => void;
