@@ -119,6 +119,12 @@ import {
   type Qwen3OmniThinkerLaunchPlanResult,
 } from "./llamaServerBackend/resourceFootprint.ts";
 import {
+  buildSlot0PrewarmPayload,
+  computeSlot0PrewarmFingerprint,
+  executeSlot0PrefixPrewarm,
+  type Slot0PrewarmHost,
+} from "./llamaServerBackend/slotPrewarm.ts";
+import {
   buildStaticBasePrefixSlotFileName,
   canUseStaticBasePrefixCache,
   evaluateUnifiedEnginePromotionGate as evaluateUnifiedEnginePromotionGateImpl,
@@ -183,6 +189,9 @@ import {
   type PostChatCompletionOptions,
   type ResolvedManagedLoraSpec,
   type RunningConnection,
+  type Slot0PrewarmProvider,
+  type Slot0PrewarmResult,
+  type Slot0PrewarmSpec,
   type TokenLogprobEntry,
   type WordLogitBias,
   type WordLogitBiasCarrier,
@@ -228,11 +237,13 @@ export const validateOmniAudioEnvelope = validateOmniAudioEnvelopeImpl;
 
 export {
   buildMultimodalUserContent,
+  buildSlot0PrewarmPayload,
   buildStaticBasePrefixSlotFileName,
   canUseStaticBasePrefixCache,
   CHAT_SLOT_ID,
   checkOmniInferenceModelLicense,
   clearLlamaServerCapabilityCache,
+  computeSlot0PrewarmFingerprint,
   createWordLogitBiasCarrier,
   DEFAULT_ACTIVE_TURN_DRAIN_MS,
   DEFAULT_LLAMA_REPEAT_LAST_N,
@@ -304,6 +315,9 @@ export type {
   Qwen3OmniThinkerLaunchPlanInput,
   Qwen3OmniThinkerLaunchPlanResult,
   ResolvedManagedLoraSpec,
+  Slot0PrewarmProvider,
+  Slot0PrewarmResult,
+  Slot0PrewarmSpec,
   StaticBasePrefixCacheDirOptions,
   StaticBasePrefixPromptCheck,
   TokenLogprobEntry,
@@ -359,6 +373,11 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
   private lastChatTurnEndedAtMs = 0;
   private lastYieldAtMs = 0;
   private readonly tokenBiasCache = new Map<string, Record<string, number>>();
+  private readonly tokenBiasWordCache = new Map<string, number | null>();
+  private readonly tokenBiasInFlight = new Map<string, Promise<Record<string, number>>>();
+  private slot0PrewarmProvider: Slot0PrewarmProvider | null = null;
+  private slot0PrewarmAbort: AbortController | null = null;
+  private lastPrewarmedPrefixFingerprint: string | null = null;
   private readonly hostRamKvTierManager: HostRamKvTierManager;
   private slot0FlushGuard: Slot0ThinkingFlushGuard;
   private specAcceptanceTracker = new SpeculativeAcceptanceTracker({ specType: "none" });
@@ -393,6 +412,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
     const initialCfg =
       typeof options.config === "function" ? options.config() : options.config;
     this.slot0FlushGuard = new Slot0ThinkingFlushGuard(initialCfg.thinkingSlotPolicy ?? "auto");
+    this.slot0PrewarmProvider = options.slot0PrewarmProvider ?? null;
   }
 
   /** Returns live slot-0 thinking-flip KV flush guard status. */
@@ -449,6 +469,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
     this.clearIdleTimer();
     if (kind === "chat") {
       this.clearDeferredYieldTimer();
+      this.cancelPendingSlot0Prewarm();
     }
   }
 
@@ -856,7 +877,10 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
   }
 
   /** Starts (or reuses) the managed loopback `llama-server` process with random bearer auth. */
-  async ensureStarted(signal?: AbortSignal): Promise<RunningConnection> {
+  async ensureStarted(
+    signal?: AbortSignal,
+    options?: { readonly forActiveTurn?: boolean },
+  ): Promise<RunningConnection> {
     if (this.opts.isPrivacyLocked?.() === true) {
       throw new Error(
         "Managed loopback llama-server is paused while Hands-Off or screen lock is active.",
@@ -1318,6 +1342,9 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
           cacheRamMb: built.cacheRamMb,
         });
         this.scheduleIdleUnload();
+        if (options?.forActiveTurn !== true && this.slot0PrewarmProvider !== null) {
+          this.scheduleBackgroundSlot0Prewarm(conn);
+        }
         return conn;
       } catch (err) {
         this.lastError = redactToken(err instanceof Error ? err.message : String(err), apiKey);
@@ -1344,7 +1371,11 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
   private clearActiveChildState(): void {
     this.clearIdleTimer();
     this.clearDeferredYieldTimer();
+    this.cancelPendingSlot0Prewarm();
     this.tokenBiasCache.clear();
+    this.tokenBiasWordCache.clear();
+    this.tokenBiasInFlight.clear();
+    this.lastPrewarmedPrefixFingerprint = null;
     this.child = null;
     this.conn = null;
     this.runningKey = null;
@@ -1555,6 +1586,8 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
         fetchImpl: this.fetchImpl,
         requestTimeoutMs: this.opts.requestTimeoutMs,
         tokenBiasCache: this.tokenBiasCache,
+        tokenBiasWordCache: this.tokenBiasWordCache,
+        tokenBiasInFlight: this.tokenBiasInFlight,
       },
       conn,
       words,
@@ -1665,6 +1698,110 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       staticBasePrompt,
       options,
     );
+  }
+
+  /** Attaches or clears the provider supplying the immutable static prompt + core tools for slot-0 KV prewarm. */
+  setSlot0PrewarmProvider(provider: Slot0PrewarmProvider | null): void {
+    this.slot0PrewarmProvider = provider;
+  }
+
+  /** Returns the SHA-256 prefix fingerprint last prewarmed on slot 0 for the active server instance, or `null`. */
+  getLastPrewarmedPrefixFingerprint(): string | null {
+    return this.lastPrewarmedPrefixFingerprint;
+  }
+
+  private cancelPendingSlot0Prewarm(): void {
+    if (this.slot0PrewarmAbort) {
+      this.slot0PrewarmAbort.abort();
+      this.slot0PrewarmAbort = null;
+    }
+  }
+
+  private slot0PrewarmHost(): Slot0PrewarmHost {
+    return {
+      isEffectiveHandsOff: () => this.isEffectiveHandsOff(),
+      isGpuBusy: () => this.opts.gpuBusy?.() === true,
+      getActiveTurns: () => this.activeTurns,
+      getLastPrewarmedPrefixFingerprint: () => this.lastPrewarmedPrefixFingerprint,
+      setLastPrewarmedPrefixFingerprint: (fp) => {
+        this.lastPrewarmedPrefixFingerprint = fp;
+      },
+      postChatCompletion: (conn, baseBody, signal, acceptHeader, requestOpts) =>
+        this.postChatCompletion(conn, baseBody, signal, acceptHeader, requestOpts),
+      resolveWordLogitBias: (conn, words, signal) =>
+        this.resolveWordLogitBias(conn, words, signal),
+    };
+  }
+
+  private scheduleBackgroundSlot0Prewarm(conn: RunningConnection): void {
+    const provider = this.slot0PrewarmProvider;
+    if (!provider || this.isEffectiveHandsOff() || this.opts.gpuBusy?.() === true || this.activeTurns > 0) {
+      return;
+    }
+    this.cancelPendingSlot0Prewarm();
+    const ctrl = new AbortController();
+    this.slot0PrewarmAbort = ctrl;
+    void Promise.resolve()
+      .then(async () => {
+        if (ctrl.signal.aborted || this.conn !== conn || this.activeTurns > 0) return;
+        const spec = await provider();
+        if (ctrl.signal.aborted || this.conn !== conn || this.activeTurns > 0) return;
+        await executeSlot0PrefixPrewarm(this.slot0PrewarmHost(), conn, spec, {
+          signal: ctrl.signal,
+        });
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        if (this.slot0PrewarmAbort === ctrl) {
+          this.slot0PrewarmAbort = null;
+        }
+      });
+  }
+
+  /**
+   * Explicitly prewarms slot 0's in-RAM KV prefix (and per-model `FIRST_PERSON_WORDS` `/tokenize`
+   * cache) with the immutable static system prompt + canonical core tool schemas so the user's
+   * very first turn hits warm KV cache immediately. Strictly abort-safe and zero-disk-write.
+   */
+  async prewarmSlot0Prefix(
+    spec?: Slot0PrewarmSpec | null,
+    options: { signal?: AbortSignal; force?: boolean; warmTokenize?: boolean } = {},
+  ): Promise<Slot0PrewarmResult> {
+    if (this.isEffectiveHandsOff()) {
+      return { warmed: false, skippedReason: "hands-off", elapsedMs: 0 };
+    }
+    if (this.opts.gpuBusy?.() === true) {
+      return { warmed: false, skippedReason: "gpu-busy", elapsedMs: 0 };
+    }
+    if (this.activeTurns > 0) {
+      return { warmed: false, skippedReason: "active-turn", elapsedMs: 0 };
+    }
+    const cfg = this.currentConfig();
+    if (!cfg.enabled) {
+      return { warmed: false, skippedReason: "disabled", elapsedMs: 0 };
+    }
+    const resolvedSpec = spec !== undefined ? spec : await this.slot0PrewarmProvider?.();
+    if (!resolvedSpec || !resolvedSpec.systemPrompt.trim()) {
+      return { warmed: false, skippedReason: "empty-prompt", elapsedMs: 0 };
+    }
+    const conn = await this.ensureStarted(options.signal, { forActiveTurn: true });
+    this.cancelPendingSlot0Prewarm();
+    const ctrl = new AbortController();
+    this.slot0PrewarmAbort = ctrl;
+    const combinedSignal = options.signal
+      ? AbortSignal.any([options.signal, ctrl.signal])
+      : ctrl.signal;
+    try {
+      return await executeSlot0PrefixPrewarm(this.slot0PrewarmHost(), conn, resolvedSpec, {
+        signal: combinedSignal,
+        force: options.force,
+        warmTokenize: options.warmTokenize,
+      });
+    } finally {
+      if (this.slot0PrewarmAbort === ctrl) {
+        this.slot0PrewarmAbort = null;
+      }
+    }
   }
 
   /**
@@ -1820,7 +1957,11 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
   private async stopInternal(): Promise<void> {
     this.clearIdleTimer();
     this.clearDeferredYieldTimer();
+    this.cancelPendingSlot0Prewarm();
     this.tokenBiasCache.clear();
+    this.tokenBiasWordCache.clear();
+    this.tokenBiasInFlight.clear();
+    this.lastPrewarmedPrefixFingerprint = null;
     const child = this.child;
     this.child = null;
     this.conn = null;

@@ -157,6 +157,9 @@ const MUTATING_OR_GATED_VERB_RE =
 const SIMPLE_ARITHMETIC_RE =
   /^(?:calculate|compute)\s+[\d\s+\-*/%().,]{2,48}[.?!]?$|^what(?:'s|\s+is)\s+\d+(?:\.\d+)?\s*(?:%\s*of|percent\s+of|[+\-*/]|times|plus|minus|divided\s+by)\s*\d+(?:\.\d+)?\s*\??$/i;
 
+const PURE_GREETING_OR_ACK_RE =
+  /^(?:hey|hi|hello|yo|good\s+(?:morning|afternoon|evening|night)|thanks|thank\s+you|bye|goodbye|see\s+you|goodnight|ok|okay|got\s+it|sounds\s+good|nice|cool)(?:[\s,!-]+(?:there|astra|navi|captain|buddy|friend|again|so\s+much|a\s+lot|very\s+much|everyone|all))?[\s!.]*$/i;
+
 function countSentences(text: string): number {
   const parts = text
     .split(/(?:[.!?]+(?:\s+|$)|[。\n！？]+)/)
@@ -261,8 +264,11 @@ export function routeTestTimeCompute(input: TtcRouteInput): TtcRouteDecision {
   const contradictionOrPushback = CONTRADICTION_OR_PUSHBACK_RE.test(rawText);
   const codeOrMathComplex = CODE_OR_MATH_COMPLEX_RE.test(rawText);
   const mutatingOrGated = MUTATING_OR_GATED_VERB_RE.test(rawText);
+  const pureGreetingOrArithmetic =
+    (PURE_GREETING_OR_ACK_RE.test(rawText) || SIMPLE_ARITHMETIC_RE.test(rawText)) &&
+    !mutatingOrGated;
   const simpleFast =
-    (SIMPLE_FAST_INTENT_RE.test(rawText) || SIMPLE_ARITHMETIC_RE.test(rawText)) &&
+    (SIMPLE_FAST_INTENT_RE.test(rawText) || pureGreetingOrArithmetic) &&
     !mutatingOrGated;
 
   const entropySpike =
@@ -387,7 +393,7 @@ export function routeTestTimeCompute(input: TtcRouteInput): TtcRouteDecision {
     !complexReasoning &&
     !codeOrMathComplex &&
     !contradictionOrPushback &&
-    !hasComplexOrchestrationTool &&
+    (pureGreetingOrArithmetic || !hasComplexOrchestrationTool) &&
     !entropySpike &&
     !highConformalUncertainty &&
     input.tainted !== true &&
@@ -396,7 +402,7 @@ export function routeTestTimeCompute(input: TtcRouteInput): TtcRouteDecision {
     input.riskTier !== "critical" &&
     charLen <= 120 &&
     sentences <= 1 &&
-    matchedTools <= 1;
+    (pureGreetingOrArithmetic || matchedTools <= 1);
 
   if (qualifiesForTextNoThinkFastPath) {
     reasons.push("tier:no_think");
@@ -468,8 +474,24 @@ export class Slot0ThinkingFlushGuard {
     return 0;
   }
 
-  /** Always isolates stateless Best-of-N / verifier checks to slot 1 when `>= 2` slots exist. */
-  selectSlotForStatelessVerifier(parallelSlots: number): 0 | 1 {
+  /**
+   * Pre-arms thinking-slot isolation from Turn 1 for model templates that embed the active
+   * effort mode at the very start of the rendered system prompt (e.g., `Qwen4-35B-A3B` emitting
+   * `Reasoning effort is set to {effort}.` at token #4), preventing even a single cold slot-0 flush.
+   */
+  preArmEffortPrefixIsolation(): void {
+    if (this.policy === "auto") {
+      this.isolatedThinkingActive = true;
+    }
+  }
+
+  /**
+   * Always isolates stateless Best-of-N / verifier / vision / decide passes off slot 0 when
+   * `>= 2` slots exist (using `parallelSlots - 1` when `>= 3` slots exist so slot 1's isolated
+   * thinking cache also stays warm).
+   */
+  selectSlotForStatelessVerifier(parallelSlots: number): number {
+    if (parallelSlots >= 3) return parallelSlots - 1;
     return parallelSlots >= 2 ? 1 : 0;
   }
 

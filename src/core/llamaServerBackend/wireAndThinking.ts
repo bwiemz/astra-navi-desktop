@@ -2,6 +2,13 @@ import type { ChatHistoryItem } from "node-llama-cpp";
 import { stripFoldedBranchMarkup } from "../contextFolding.ts";
 import type { OpenAiToolNameMap } from "../openaiBackend.ts";
 import {
+  buildThinkingChatTemplateKwargs,
+  detectThinkingTemplateFamily,
+  doesThinkingStepShiftSystemPrefix,
+  isEffortInSystemPrefixModel,
+  THINKING_KWARGS_REJECTION_RE,
+} from "../thinkingTemplateControl.ts";
+import {
   WORD_LOGIT_BIAS_CARRIER_BRAND,
   type ParsedServerStepTimings,
   type WireMessage,
@@ -9,8 +16,13 @@ import {
   type WordLogitBiasCarrier,
 } from "./types.ts";
 
-export const THINK_REJECTION_RE =
-  /chat_template_kwargs|enable_thinking|extra_body|unknown[\s_-]*field|unrecognized|additional[\s_-]*propert|extra_forbidden|unexpected[\s_-]*field/i;
+export const THINK_REJECTION_RE = THINKING_KWARGS_REJECTION_RE;
+export {
+  buildThinkingChatTemplateKwargs,
+  detectThinkingTemplateFamily,
+  doesThinkingStepShiftSystemPrefix,
+  isEffortInSystemPrefixModel,
+};
 
 /** Wraps word-level logit bias entries so `LocalEngine.wordBias()` can forward them to `ManagedLlamaChatSession`. */
 export function createWordLogitBiasCarrier(

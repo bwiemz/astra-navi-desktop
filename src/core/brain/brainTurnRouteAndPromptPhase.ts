@@ -343,6 +343,24 @@ export async function assembleToolsAndPromptPhase(
   const host = brain.toolHost(effectiveMaxToolSteps);
   ctx.host = host;
 
+  // Overlap local memory/CMI/room-twin recall with skill/workflow loading, tool routing, and
+  // prefix anchoring; capture any error lazily so early abort/throw never causes an unhandled rejection.
+  let notesError: unknown = null;
+  let hasNotesError = false;
+  const notesPromise: Promise<TurnRunContext["notes"]> | null =
+    message.event || activeLocality?.leavesMachine || signal.aborted
+      ? null
+      : brain
+          .notesFor(message.text, {
+            leavesMachine: activeLocality?.leavesMachine === true,
+            tainted: brain.readOutsideText || visualTaintedNow,
+          })
+          .catch((err: unknown) => {
+            notesError = err;
+            hasNotesError = true;
+            return null;
+          });
+
   const mark = message.event
     ? `${EVENT_MARK} `
     : message.spoken
@@ -511,14 +529,9 @@ export async function assembleToolsAndPromptPhase(
   await deps.engine.anchor(functions, signal);
   if (signal.aborted) return { earlyReturn: true };
 
-  const notes =
-    message.event || activeLocality?.leavesMachine
-      ? null
-      : await brain.notesFor(message.text, {
-          leavesMachine: activeLocality?.leavesMachine === true,
-          tainted: brain.readOutsideText || visualTaintedNow,
-        });
+  const notes = notesPromise ? await notesPromise : null;
   if (signal.aborted) return { earlyReturn: true };
+  if (hasNotesError) throw notesError;
   ctx.notes = notes;
   // Counted as shown only now that the message carrying them is really being sent.
   for (const key of notes?.keys ?? []) brain.notesGiven.add(key);

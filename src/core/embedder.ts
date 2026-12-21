@@ -130,6 +130,7 @@ export type Extractor = ((
 };
 
 const ONNX_POOL_EMBEDDER_ID = "embedder";
+const MAX_QUERY_EMBED_CACHE = 32;
 
 /**
  * A small multilingual model (about 135 MB, runs on the processor in a few milliseconds)
@@ -152,6 +153,8 @@ export class LocalEmbedder implements Embedder {
   private generation = 0;
   private inFlight = 0;
   private lastUsedMs = 0;
+  private readonly queryCache = new Map<string, Float32Array>();
+  private readonly queryInFlight = new Map<string, Promise<Float32Array>>();
 
   constructor(cacheDir: string, options: LocalEmbedderOptions = {}) {
     this.cacheDir = cacheDir;
@@ -208,6 +211,7 @@ export class LocalEmbedder implements Embedder {
     this.extractor = null;
     this.loadedExtractor = null;
     this.loadState = "unavailable";
+    this.clearQueryCache();
     this.resourceGovernor?.onnxPool.unregister(ONNX_POOL_EMBEDDER_ID);
 
     let instance: Extractor | null = ready;
@@ -246,6 +250,7 @@ export class LocalEmbedder implements Embedder {
       const parsed = DistilledEmbedderAdapterSchema.safeParse(raw);
       if (!parsed.success) return false;
       this.adapter = parsed.data;
+      this.clearQueryCache();
       return true;
     } catch {
       return false;
@@ -254,6 +259,23 @@ export class LocalEmbedder implements Embedder {
 
   setDistilledAdapter(adapter: DistilledEmbedderAdapter | null): void {
     this.adapter = adapter;
+    this.clearQueryCache();
+  }
+
+  private clearQueryCache(): void {
+    this.queryCache.clear();
+    this.queryInFlight.clear();
+  }
+
+  private rememberQueryVector(key: string, vec: Float32Array, gen: number): void {
+    if (this.generation !== gen) return;
+    if (this.queryCache.has(key)) {
+      this.queryCache.delete(key);
+    } else if (this.queryCache.size >= MAX_QUERY_EMBED_CACHE) {
+      const oldest = this.queryCache.keys().next().value;
+      if (oldest !== undefined) this.queryCache.delete(oldest);
+    }
+    this.queryCache.set(key, new Float32Array(vec));
   }
 
   applyAdapter(vec: Float32Array): Float32Array {
@@ -287,6 +309,44 @@ export class LocalEmbedder implements Embedder {
 
   async embed(texts: readonly string[], kind: "query" | "passage"): Promise<Float32Array[]> {
     if (texts.length === 0) return [];
+    // Deduplicate and cache single-query embeddings across concurrent pre-LLM callers
+    // (ToolRouter.route + Recall.relevant + skill planning) so ONNX runs once per unique query.
+    if (kind === "query" && texts.length === 1) {
+      const cacheKey = (texts[0] ?? "").slice(0, 1200);
+      const cached = this.queryCache.get(cacheKey);
+      if (cached && this.loadedExtractor) {
+        this.queryCache.delete(cacheKey);
+        this.queryCache.set(cacheKey, cached);
+        this.lastUsedMs = Date.now();
+        this.scheduleIdleEviction();
+        return [new Float32Array(cached)];
+      }
+      const existing = this.queryInFlight.get(cacheKey);
+      if (existing) {
+        return [new Float32Array(await existing)];
+      }
+      const gen = this.generation;
+      const run = this.embedUncached(texts, kind).then((vecs) => {
+        const vec = vecs[0] ?? new Float32Array(0);
+        this.rememberQueryVector(cacheKey, vec, gen);
+        return vec;
+      });
+      this.queryInFlight.set(cacheKey, run);
+      try {
+        return [new Float32Array(await run)];
+      } finally {
+        if (this.queryInFlight.get(cacheKey) === run) {
+          this.queryInFlight.delete(cacheKey);
+        }
+      }
+    }
+    return this.embedUncached(texts, kind);
+  }
+
+  private async embedUncached(
+    texts: readonly string[],
+    kind: "query" | "passage",
+  ): Promise<Float32Array[]> {
     this.inFlight += 1;
     this.clearIdleTimer();
     let poolAcquired = false;

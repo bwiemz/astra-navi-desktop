@@ -34,6 +34,10 @@ import {
   type SharedModelStepResult,
 } from "./sharedToolLoop.ts";
 import {
+  buildThinkingChatTemplateKwargs,
+  THINKING_KWARGS_REJECTION_RE,
+} from "./thinkingTemplateControl.ts";
+import {
   OPENAI_SERVER_PRESETS,
   type InferenceProvider,
   type OpenAiServerPreset,
@@ -107,8 +111,7 @@ export interface OpenAiToolSpec {
   };
 }
 
-const THINK_REJECTION_RE =
-  /chat_template_kwargs|enable_thinking|extra_body|unknown[\s_-]*field|unrecognized|additional[\s_-]*propert|extra_forbidden|unexpected[\s_-]*field/i;
+const THINK_REJECTION_RE = THINKING_KWARGS_REJECTION_RE;
 
 /**
  * Strips `<think>...</think>` blocks and any unclosed trailing `<think>...` block in linear time
@@ -978,6 +981,10 @@ export async function openAiSideQuestionOutcome(
   if (!checked.ok || !model) return { text: null, failure: "not configured" };
   const safeFetch = sameOriginRedirectsOnly(fetchImpl);
   let supportsThinkingToggle = true;
+  const noThinkKwargs = buildThinkingChatTemplateKwargs({
+    modelHint: model,
+    enableThinking: false,
+  });
 
   const sendRequest = async (
     payload: Record<string, unknown>,
@@ -993,9 +1000,7 @@ export async function openAiSideQuestionOutcome(
             ...authHeaders(config.apiKey),
           },
           body: JSON.stringify(
-            withThinkingToggle
-              ? { ...payload, chat_template_kwargs: { enable_thinking: false } }
-              : payload,
+            withThinkingToggle ? { ...payload, chat_template_kwargs: noThinkKwargs } : payload,
           ),
           signal,
         },
@@ -1496,6 +1501,10 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
       }
     }
 
+    const decideThinkingKwargs = buildThinkingChatTemplateKwargs({
+      modelHint: this.config.model,
+      enableThinking: false,
+    });
     const sendDecide = (withThinkingToggle: boolean): Promise<Response> =>
       fetchLoopbackWithRetry(
         this.fetchImpl,
@@ -1509,7 +1518,7 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
           },
           body: JSON.stringify(
             withThinkingToggle
-              ? { ...basePayload, chat_template_kwargs: { enable_thinking: false } }
+              ? { ...basePayload, chat_template_kwargs: decideThinkingKwargs }
               : basePayload,
           ),
           signal: extra?.signal,
@@ -1839,10 +1848,14 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
       options.signal?.removeEventListener("abort", onParentAbort);
     };
 
+    const stepThinkingKwargs = buildThinkingChatTemplateKwargs({
+      modelHint: this.config.model,
+      enableThinking: false,
+    });
     const sendStep = (withThinkingToggle: boolean): Promise<Response> => {
       const encodedBody = JSON.stringify(
         withThinkingToggle
-          ? { ...bodyPayload, chat_template_kwargs: { enable_thinking: false } }
+          ? { ...bodyPayload, chat_template_kwargs: stepThinkingKwargs }
           : bodyPayload,
       );
       this.inputTokens += approxTokens(encodedBody);

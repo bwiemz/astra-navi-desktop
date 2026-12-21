@@ -483,6 +483,8 @@ export interface ManagedLlamaServerBackendOptions {
     modelId?: string;
     baseModelSha256: string | null;
   }) => Promise<ResolvedManagedLoraSpec | null> | ResolvedManagedLoraSpec | null;
+  /** Optional async/sync resolver supplying the immutable static system prompt + canonical core tool schemas for automatic boot/idle slot-0 KV prewarm. */
+  slot0PrewarmProvider?: Slot0PrewarmProvider;
   fetchImpl?: typeof fetch;
   spawnImpl?: ManagedLlamaSpawnFn;
   allocatePort?: () => Promise<number>;
@@ -822,8 +824,37 @@ export interface ManagedLlamaMultimodalRequest {
   dataClassification?: DataClassification;
 }
 
+export interface Slot0PrewarmSpec {
+  readonly systemPrompt: string;
+  readonly tools?: readonly unknown[];
+  readonly modelId?: string;
+}
+
+export type Slot0PrewarmProvider = () =>
+  | Promise<Slot0PrewarmSpec | null>
+  | Slot0PrewarmSpec
+  | null;
+
+export interface Slot0PrewarmResult {
+  readonly warmed: boolean;
+  readonly skippedReason?:
+    | "disabled"
+    | "hands-off"
+    | "gpu-busy"
+    | "active-turn"
+    | "empty-prompt"
+    | "already-warm"
+    | "aborted"
+    | "error";
+  readonly prefixFingerprint?: string;
+  readonly tokenizeWarmed?: boolean;
+  readonly elapsedMs: number;
+}
+
 export interface PostChatCompletionOptions {
   enableThinking?: boolean;
+  thoughtTokens?: number | null;
+  ttcTier?: TtcTier;
   slotId?: number;
   cachePrompt?: boolean;
   logitBias?: Record<string, number> | null;

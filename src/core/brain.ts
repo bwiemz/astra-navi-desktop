@@ -173,6 +173,7 @@ import {
   wordsForRawChecks,
 } from "./brain/brainHelpers.ts";
 import {
+  buildBrainSlot0PrewarmSpecHelper,
   buildStandingPolicyHelper,
   buildTurnNotesHelper,
   makeRoomInHistoryHelper,
@@ -1410,6 +1411,30 @@ export class Brain implements BrainTurnRuntime {
       promptTier,
       agencyDirective,
     );
+  }
+
+  /** Builds the immutable local static prefix + canonical core tool schemas for slot-0 KV prewarm. */
+  buildPrewarmPrefixSpec() {
+    const locality =
+      this.deps.engine.effectiveLocality?.(this.activeTaskId) ??
+      this.deps.engine.inferenceLocality?.();
+    if (this.deps.config.value.handsOff || locality?.leavesMachine) return null;
+    const prewarmAbort = new AbortController();
+    const builtInTools = this.buildBuiltInTools(
+      this.toolHost(),
+      { text: "", spoken: false, event: false },
+      "default",
+      prewarmAbort.signal,
+      new Set<string>(),
+      new Set<ProvenanceClass>(),
+      () => null,
+    );
+    return buildBrainSlot0PrewarmSpecHelper({
+      handsOff: this.deps.config.value.handsOff,
+      leavesMachine: locality?.leavesMachine === true,
+      instructions: this.instructions(locality),
+      builtInTools,
+    });
   }
 
   /** @internal */

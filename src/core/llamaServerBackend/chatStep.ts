@@ -28,7 +28,10 @@ import {
   type WordLogitBias,
 } from "./types.ts";
 import {
+  buildThinkingChatTemplateKwargs,
+  doesThinkingStepShiftSystemPrefix,
   extractThoughtTokensBudget,
+  isEffortInSystemPrefixModel,
   parseServerStepTimings,
   prependNoThinkRecoveryInstruction,
   redactToken,
@@ -42,6 +45,8 @@ export interface WordBiasHost {
   readonly fetchImpl: typeof fetch;
   readonly requestTimeoutMs?: number;
   readonly tokenBiasCache: Map<string, Record<string, number>>;
+  readonly tokenBiasWordCache?: Map<string, number | null>;
+  readonly tokenBiasInFlight?: Map<string, Promise<Record<string, number>>>;
 }
 
 export interface PostChatCompletionHost {
@@ -75,9 +80,37 @@ export interface ChatStepHost extends PostChatCompletionHost {
   ): Promise<Response>;
 }
 
+function canonicalWordsCacheKey(words: readonly WordLogitBias[]): string {
+  return [...words]
+    .map((w) => `${w.text}:${w.logit}`)
+    .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+    .join("\u0001");
+}
+
+function awaitWithAbort<T>(promise: Promise<T>, signal: AbortSignal | undefined, fallback: T): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.resolve(fallback);
+  return new Promise<T>((resolve) => {
+    const onAbort = (): void => resolve(fallback);
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      () => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(fallback);
+      },
+    );
+  });
+}
+
 /**
  * Translates a list of `{ text, logit }` word biases (e.g. `FIRST_PERSON_WORDS`) into
- * model-specific single-token IDs once per loaded model via `POST /tokenize` (cached per model).
+ * model-specific single-token IDs once per loaded model instance via parallel `POST /tokenize`
+ * requests (with per-model word caching and in-flight deduplication so concurrent turns or
+ * retries NEVER post redundant `/tokenize` round-trips).
  * Multi-token words are skipped (matching `LocalEngine.wordBias()`) so subword pieces are never distorted.
  */
 export async function resolveWordLogitBiasRequest(
@@ -87,69 +120,147 @@ export async function resolveWordLogitBiasRequest(
   signal?: AbortSignal,
 ): Promise<Record<string, number>> {
   if (words.length === 0) return {};
-  const wordsKey = words.map((w) => `${w.text}:${w.logit}`).join("\u0001");
-  const cacheKey = `${conn.modelPath}\0${wordsKey}`;
+  const modelInstanceKey = `${conn.modelPath || conn.modelId}\0${conn.apiKey}`;
+  const wordsKey = canonicalWordsCacheKey(words);
+  const cacheKey = `${modelInstanceKey}\0${wordsKey}`;
   const cached = host.tokenBiasCache.get(cacheKey);
   if (cached) return cached;
+  if (signal?.aborted) return {};
 
-  const timeoutSignal = AbortSignal.timeout(
-    Math.min(10_000, Math.max(1_000, host.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS)),
-  );
-  const combinedSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
-  const headers: Record<string, string> = {
-    "content-type": "application/json",
-    accept: "application/json",
-    Authorization: `Bearer ${conn.apiKey}`,
-  };
+  const existingInFlight = host.tokenBiasInFlight?.get(cacheKey);
+  if (existingInFlight) {
+    return awaitWithAbort(existingInFlight, signal, {});
+  }
 
-  const resolved: Record<string, number> = {};
-  let endpointUnavailable = false;
-  for (const entry of words) {
-    if (combinedSignal.aborted) break;
-    try {
-      const res = await fetchLoopbackWithRetry(
-        host.fetchImpl,
-        `${conn.baseUrl}/tokenize`,
-        {
-          method: "POST",
-          headers,
-          body: JSON.stringify({
-            content: entry.text,
-            add_special: false,
-          }),
-          signal: combinedSignal,
-        },
-        { isLoopback: true },
-      );
-      if (res.status === 404 || res.status === 405 || res.status === 501) {
-        endpointUnavailable = true;
-        break;
+  const run = (async (): Promise<Record<string, number>> => {
+    const timeoutSignal = AbortSignal.timeout(
+      Math.min(10_000, Math.max(1_000, host.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS)),
+    );
+    const headers: Record<string, string> = {
+      "content-type": "application/json",
+      accept: "application/json",
+      Authorization: `Bearer ${conn.apiKey}`,
+    };
+
+    const uniqueTexts: string[] = [];
+    const seenTexts = new Set<string>();
+    for (const entry of words) {
+      if (!seenTexts.has(entry.text)) {
+        seenTexts.add(entry.text);
+        uniqueTexts.push(entry.text);
       }
-      if (!res.ok) continue;
-      const data = (await res.json()) as { tokens?: unknown };
-      if (
-        Array.isArray(data.tokens) &&
-        data.tokens.length === 1 &&
-        typeof data.tokens[0] === "number" &&
-        Number.isInteger(data.tokens[0]) &&
-        data.tokens[0] >= 0
-      ) {
-        const tokenKey = String(data.tokens[0]);
-        const prev = resolved[tokenKey];
-        if (prev === undefined || Math.abs(entry.logit) > Math.abs(prev)) {
-          resolved[tokenKey] = entry.logit;
+    }
+
+    const tokenIdByText = new Map<string, number | null>();
+    const toFetch: string[] = [];
+    for (const text of uniqueTexts) {
+      const wordKey = `${modelInstanceKey}\0${text}`;
+      if (host.tokenBiasWordCache?.has(wordKey)) {
+        tokenIdByText.set(text, host.tokenBiasWordCache.get(wordKey) ?? null);
+      } else {
+        toFetch.push(text);
+      }
+    }
+
+    let endpointUnavailable = false;
+    let sawTransportAbort = false;
+    if (toFetch.length > 0) {
+      const results = await Promise.all(
+        toFetch.map(async (text): Promise<{
+          text: string;
+          tokenId: number | null;
+          unavailable: boolean;
+          aborted: boolean;
+          cacheable: boolean;
+        }> => {
+          try {
+            const res = await fetchLoopbackWithRetry(
+              host.fetchImpl,
+              `${conn.baseUrl}/tokenize`,
+              {
+                method: "POST",
+                headers,
+                body: JSON.stringify({
+                  content: text,
+                  add_special: false,
+                }),
+                signal: timeoutSignal,
+              },
+              { isLoopback: true },
+            );
+            if (res.status === 404 || res.status === 405 || res.status === 501) {
+              return { text, tokenId: null, unavailable: true, aborted: false, cacheable: false };
+            }
+            if (!res.ok) {
+              return { text, tokenId: null, unavailable: false, aborted: false, cacheable: false };
+            }
+            const data = (await res.json()) as { tokens?: unknown };
+            if (
+              Array.isArray(data.tokens) &&
+              data.tokens.length === 1 &&
+              typeof data.tokens[0] === "number" &&
+              Number.isInteger(data.tokens[0]) &&
+              data.tokens[0] >= 0
+            ) {
+              return {
+                text,
+                tokenId: data.tokens[0],
+                unavailable: false,
+                aborted: false,
+                cacheable: true,
+              };
+            }
+            return { text, tokenId: null, unavailable: false, aborted: false, cacheable: true };
+          } catch {
+            return {
+              text,
+              tokenId: null,
+              unavailable: !timeoutSignal.aborted,
+              aborted: timeoutSignal.aborted,
+              cacheable: false,
+            };
+          }
+        }),
+      );
+
+      for (const item of results) {
+        if (item.unavailable) endpointUnavailable = true;
+        if (item.aborted) sawTransportAbort = true;
+        if (item.cacheable) {
+          tokenIdByText.set(item.text, item.tokenId);
+          host.tokenBiasWordCache?.set(`${modelInstanceKey}\0${item.text}`, item.tokenId);
         }
       }
-    } catch {
-      endpointUnavailable = true;
-      break;
     }
-  }
 
-  if (!combinedSignal.aborted || endpointUnavailable) {
-    host.tokenBiasCache.set(cacheKey, resolved);
-  }
-  return resolved;
+    const resolved: Record<string, number> = {};
+    if (!endpointUnavailable) {
+      for (const entry of words) {
+        const tokenId = tokenIdByText.get(entry.text);
+        if (typeof tokenId === "number") {
+          const tokenKey = String(tokenId);
+          const prev = resolved[tokenKey];
+          if (prev === undefined || Math.abs(entry.logit) > Math.abs(prev)) {
+            resolved[tokenKey] = entry.logit;
+          }
+        }
+      }
+    }
+
+    if (!sawTransportAbort || endpointUnavailable) {
+      host.tokenBiasCache.set(cacheKey, resolved);
+    }
+    return resolved;
+  })();
+
+  host.tokenBiasInFlight?.set(cacheKey, run);
+  run.finally(() => {
+    if (host.tokenBiasInFlight?.get(cacheKey) === run) {
+      host.tokenBiasInFlight.delete(cacheKey);
+    }
+  });
+
+  return awaitWithAbort(run, signal, {});
 }
 
 /**
@@ -177,6 +288,13 @@ export async function postChatCompletionRequest(
   };
 
   const enableThinking = requestOpts?.enableThinking === true;
+  const modelHint = `${conn.modelId} ${conn.modelPath}`;
+  const thinkingTemplateKwargs = buildThinkingChatTemplateKwargs({
+    modelHint,
+    enableThinking,
+    thoughtTokens: requestOpts?.thoughtTokens,
+    ttcTier: requestOpts?.ttcTier,
+  });
   const payloadBase: Record<string, unknown> = { ...baseBody };
   if (typeof requestOpts?.slotId === "number" && Number.isInteger(requestOpts.slotId)) {
     payloadBase["id_slot"] = requestOpts.slotId;
@@ -201,7 +319,7 @@ export async function postChatCompletionRequest(
         headers,
         body: JSON.stringify(
           withThinkingToggle
-            ? { ...payloadBase, chat_template_kwargs: { enable_thinking: enableThinking } }
+            ? { ...payloadBase, chat_template_kwargs: thinkingTemplateKwargs }
             : payloadBase,
         ),
         signal: combinedSignal,
@@ -251,10 +369,24 @@ export async function executeManagedLlamaChatStep(
     requestedThoughtTokens !== null &&
     requestedThoughtTokens > 0 &&
     conn.modelSupportsThinking;
+  const modelHint = `${conn.modelId} ${conn.modelPath}`;
+  if (isEffortInSystemPrefixModel(modelHint)) {
+    host.slot0FlushGuard.preArmEffortPrefixIsolation();
+  }
+  const shiftsSystemPrefix = doesThinkingStepShiftSystemPrefix({
+    modelHint,
+    enableThinking,
+    thoughtTokens: requestedThoughtTokens,
+    ttcTier: input.options.ttcTier,
+  });
   const stepSlotId =
     input.options.preferredSlotId === 1 && conn.parallelSlots >= 2
       ? 1
-      : host.slot0FlushGuard.selectSlotForStep(enableThinking, conn.parallelSlots);
+      : shiftsSystemPrefix &&
+          conn.parallelSlots >= 2 &&
+          host.slot0FlushGuard.snapshot().policy !== "shared-slot0"
+        ? 1
+        : host.slot0FlushGuard.selectSlotForStep(enableThinking, conn.parallelSlots);
   const stepStartedAt = performance.now();
   if (input.captureStepMetrics) {
     input.captureStepMetrics.slotId = stepSlotId;
@@ -390,6 +522,8 @@ export async function executeManagedLlamaChatStep(
       useStream ? "text/event-stream" : "application/json",
       {
         enableThinking,
+        thoughtTokens: requestedThoughtTokens,
+        ttcTier: input.options.ttcTier,
         slotId: stepSlotId,
         cachePrompt: true,
         logitBias,
