@@ -291,6 +291,7 @@ import type { CausalGroundController } from "./handlers/causalGroundHandlers.ts"
 import type { Sel4EdgeController } from "./handlers/sel4EdgeHandlers.ts";
 import type { OmniShadowController } from "./handlers/omniShadowHandlers.ts";
 import type { RoomTwinController } from "./handlers/roomTwinHandlers.ts";
+import type { RoboticsSafetyController } from "./handlers/roboticsSafetyHandlers.ts";
 import type { VisionVpiController } from "./handlers/visionVpiHandlers.ts";
 import type { WhiteBoxProbeController } from "./handlers/whiteBoxProbeHandlers.ts";
 import type { V5RuntimeHandlers } from "./handlers/v5RuntimeWiring.ts";
@@ -836,6 +837,7 @@ export class AstraDaemon {
       this.v5Handlers.sel4Edge.releaseLockedCaches();
       this.v5Handlers.omniShadow.releaseLockedCaches();
       this.v5Handlers.roomTwin.releaseLockedCaches();
+      this.v5Handlers.roboticsSafety.releaseLockedCaches();
       this.emitClearedGaze(false, true);
       this.missions?.handleVaultLock();
       void killActiveWorkflows("screen-lock").catch(() => undefined);
@@ -850,6 +852,7 @@ export class AstraDaemon {
         void this.v5Handlers.sel4Edge.getSupervisor().hydrateIfPersisted().catch(() => undefined);
         void this.v5Handlers.omniShadow.hydrateIfPersisted().catch(() => undefined);
         void this.v5Handlers.roomTwin.hydrateIfPersisted().catch(() => undefined);
+        void this.v5Handlers.roboticsSafety.getBridge().hydrateIfPersisted().catch(() => undefined);
       }
     }
   }
@@ -1369,6 +1372,9 @@ export class AstraDaemon {
   }
   getRoomTwin(): RoomTwinController {
     return this.v5Handlers.roomTwin;
+  }
+  getRoboticsSafety(): RoboticsSafetyController {
+    return this.v5Handlers.roboticsSafety;
   }
 
   /** Waits up to `timeoutMs` for the background boot hardware probe (if active) so VRAM cards hydrate cleanly. */
@@ -2560,6 +2566,7 @@ export class AstraDaemon {
       .setDualHeadPartition(this.v5Handlers.omniShadow.getDualHeadPartition());
     await this.v5Handlers.omniShadow.hydrateIfPersisted().catch(() => undefined);
     await this.v5Handlers.roomTwin.hydrateIfPersisted().catch(() => undefined);
+    await this.v5Handlers.roboticsSafety.getBridge().hydrateIfPersisted().catch(() => undefined);
     this.learner = memBoot.learner;
     this.archive = memBoot.archive;
     this.memoryDreamer = memBoot.memoryDreamer;
@@ -3479,11 +3486,13 @@ export class AstraDaemon {
       this.v5Handlers.sel4Edge.releaseLockedCaches();
       this.v5Handlers.omniShadow.releaseLockedCaches();
       this.v5Handlers.roomTwin.releaseLockedCaches();
+      this.v5Handlers.roboticsSafety.releaseLockedCaches();
       await this.v5Handlers.homeCluster.dispose().catch(() => undefined);
       await this.v5Handlers.realtimeReflex.dispose().catch(() => undefined);
       await this.v5Handlers.vharness.dispose().catch(() => undefined);
       await this.v5Handlers.projectLoraDgm.dispose().catch(() => undefined);
       await this.v5Handlers.sel4Edge.dispose().catch(() => undefined);
+      await this.v5Handlers.roboticsSafety.dispose().catch(() => undefined);
       await this.screenTimeline?.stop().catch(() => undefined);
       this.screenTimeline = null;
       this.connectorManager = null;

@@ -169,6 +169,14 @@ import type {
   RoomTwinSnapshotView,
   RoomTwinWorkbenchBridge,
 } from "../shared/v93RoomTwinIpc.ts";
+import type {
+  RoboticsConfigureSmolVlaRequest,
+  RoboticsOwnerResetRequest,
+  RoboticsSafetyActionResult,
+  RoboticsSafetySnapshotView,
+  RoboticsSafetyWorkbenchBridge,
+  RoboticsUpdateBoundsRequest,
+} from "../shared/v93RoboticsCbfIpc.ts";
 import { WORKBENCH_TABS, type WorkbenchBridge, type WorkbenchTab } from "../shared/workbench.ts";
 
 const VALID_TABS = new Set<string>(WORKBENCH_TABS.map((t) => t.id));
@@ -651,6 +659,31 @@ const roomTwin: RoomTwinWorkbenchBridge = {
     ipcRenderer.invoke("room-twin:run-diagnostic") as Promise<RoomTwinActionResult>,
 };
 
+const roboticsSafety: RoboticsSafetyWorkbenchBridge = {
+  getSnapshot: () =>
+    ipcRenderer.invoke("robotics-safety:snapshot") as Promise<RoboticsSafetySnapshotView>,
+  probeKernel: () =>
+    ipcRenderer.invoke("robotics-safety:probe-kernel") as Promise<RoboticsSafetyActionResult>,
+  updateWorkspaceBounds: (request: RoboticsUpdateBoundsRequest) =>
+    ipcRenderer.invoke(
+      "robotics-safety:update-workspace-bounds",
+      request,
+    ) as Promise<RoboticsSafetyActionResult>,
+  configureSmolvla: (request: RoboticsConfigureSmolVlaRequest) =>
+    ipcRenderer.invoke(
+      "robotics-safety:configure-smolvla",
+      request,
+    ) as Promise<RoboticsSafetyActionResult>,
+  runAdversarialSelfTest: () =>
+    ipcRenderer.invoke(
+      "robotics-safety:run-adversarial-self-test",
+    ) as Promise<RoboticsSafetyActionResult>,
+  triggerEstop: (reason?: string) =>
+    ipcRenderer.invoke("robotics-safety:trigger-estop", reason) as Promise<RoboticsSafetyActionResult>,
+  ownerReset: (request: RoboticsOwnerResetRequest) =>
+    ipcRenderer.invoke("robotics-safety:owner-reset", request) as Promise<RoboticsSafetyActionResult>,
+};
+
 const workbench: WorkbenchBridge = {
   missionControl,
   studioTools,
@@ -672,6 +705,7 @@ const workbench: WorkbenchBridge = {
   sel4Edge,
   omniShadow,
   roomTwin,
+  roboticsSafety,
   onSelectTab: (cb: (tab: WorkbenchTab) => void) => {
     const listener = (_event: Electron.IpcRendererEvent, tab: string): void => {
       if (VALID_TABS.has(tab)) cb(tab as WorkbenchTab);
@@ -707,3 +741,4 @@ contextBridge.exposeInMainWorld("causalGroundControl", causalGround);
 contextBridge.exposeInMainWorld("sel4EdgeControl", sel4Edge);
 contextBridge.exposeInMainWorld("omniShadowControl", omniShadow);
 contextBridge.exposeInMainWorld("roomTwinControl", roomTwin);
+contextBridge.exposeInMainWorld("roboticsSafetyControl", roboticsSafety);

@@ -1,0 +1,28 @@
+[workspace]
+members = ["."]
+resolver = "2"
+
+[package]
+name = "astra-robotics-cbf"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Deterministic >=1000 Hz pure-Rust Operational-Space Control Barrier Function (OSCBF), ISO 10218 SSM, <10 N pet-safe force limiter, and <=50 ms dead-man watchdog safety kernel for Astra Navi Desktop (v9.3 Track 2)"
+
+[lib]
+name = "astra_robotics_cbf"
+path = "src/lib.rs"
+
+[[bin]]
+name = "astra-robotics-cbf"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+debug = false
