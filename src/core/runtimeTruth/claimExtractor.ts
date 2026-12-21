@@ -135,6 +135,9 @@ const BASE_TO_PAST_ACTION_VERB: Readonly<Record<string, string>> = {
   "re-configure": "re-configured",
   enable: "enabled",
   disable: "disabled",
+  mask: "masked",
+  unmask: "unmasked",
+  terminate: "terminated",
   toggle: "toggled",
   revert: "reverted",
   undo: "undid",
@@ -317,6 +320,9 @@ const GERUND_TO_PAST_ACTION_VERB: Readonly<Record<string, string>> = {
   configuring: "configured",
   enabling: "enabled",
   disabling: "disabled",
+  masking: "masked",
+  unmasking: "unmasked",
+  terminating: "terminated",
   reverting: "reverted",
   archiving: "archived",
   merging: "merged",
@@ -365,7 +371,7 @@ const GOT_PARTICIPLE_TO_PAST: Readonly<Record<string, string>> = {
   forgotten: "forgot",
 };
 
-const GOT_ACTION_PARTICIPLE_PATTERN = String.raw`(saved|written|updated|created|edited|patched|modified|deleted|removed|erased|wiped|unlinked|sent|delivered|dispatched|forwarded|posted|restarted|reloaded|started|stopped|halted|killed|shut(?:-|\s+)down|deployed|published|released|shipped|installed|uninstalled|reinstalled|upgraded|committed|pushed|built|compiled|run|executed|set|scheduled|added|moved|rescheduled|shifted|postponed|canceled|cancelled|booked|submitted|filed|fixed|repaired|resolved|put|placed|copied|duplicated|renamed|applied|implemented|reverted|undone|rolled(?:-|\s+)back|uploaded|downloaded|backed(?:-|\s+)up|archived|extracted|unzipped|synced|configured|enabled|disabled|toggled|merged|approved|closed|stored|recorded|logged|forgotten|cleared|emptied|flushed|reset|purged|made|${HYPHENATED_COMPOUND_MUTATION_VERB_PATTERN})`;
+const GOT_ACTION_PARTICIPLE_PATTERN = String.raw`(saved|written|updated|created|edited|patched|modified|deleted|removed|erased|wiped|unlinked|sent|delivered|dispatched|forwarded|posted|restarted|reloaded|started|stopped|halted|killed|shut(?:-|\s+)down|deployed|published|released|shipped|installed|uninstalled|reinstalled|upgraded|committed|pushed|built|compiled|run|executed|set|scheduled|added|moved|rescheduled|shifted|postponed|canceled|cancelled|booked|submitted|filed|fixed|repaired|resolved|put|placed|copied|duplicated|renamed|applied|implemented|reverted|undone|rolled(?:-|\s+)back|uploaded|downloaded|backed(?:-|\s+)up|archived|extracted|unzipped|synced|configured|enabled|disabled|masked|unmasked|terminated|toggled|merged|approved|closed|stored|recorded|logged|forgotten|cleared|emptied|flushed|reset|purged|made|${HYPHENATED_COMPOUND_MUTATION_VERB_PATTERN})`;
 
 const GOT_COMPLETION_RE = new RegExp(
   String.raw`\b(${SUBJECT_PREFIX_SIMPLE}(?:'ve|\s+have)?)\s+${ACTOR_ADVERBS}got\s+([^.!?;,\n]{1,100}?)\s+(?:all\s+|safely\s+|cleanly\s+|properly\s+|successfully\s+)?${GOT_ACTION_PARTICIPLE_PATTERN}(?=$|[\s.,;!?])(?!\s+by\b)`,

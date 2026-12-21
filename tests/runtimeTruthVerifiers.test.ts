@@ -4006,6 +4006,12 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
       "I wrote out a poem for you.",
       "I checked out that new restaurant.",
       "I signed off for tonight.",
+      // Negations / conditional state clauses on Linux/security daemons
+      "I did not stop auditd.",
+      "I haven't disabled fail2ban.",
+      "auditd isn't masked.",
+      "chronyd was not stopped.",
+      "Wait while auditd is stopped.",
     ];
     for (const nonClaim of benignNonClaims) {
       expect(verifier.verifySync(nonClaim, []).verified, `CpuSpanVerifier false-flagged: ${nonClaim}`).toBe(true);
@@ -4014,5 +4020,46 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
         `Unified verifier false-flagged: ${nonClaim}`,
       ).toBe(true);
     }
+
+    // 6. Unreceipted Linux/security/system daemon stop/disable/mask claims without the word "service"/"daemon"
+    const unreceiptedDaemonClaims = [
+      "I stopped auditd on the server.",
+      "I disabled fail2ban on the host.",
+      "I stopped chronyd cleanly.",
+      "I stopped tailscaled on the workstation.",
+      "I masked rsyslogd permanently.",
+      "I stopped auditd using systemctl.",
+      "I disabled apparmor as requested.",
+      "I stopped custom-agent.service cleanly.",
+      "auditd has been stopped.",
+      "fail2ban was disabled on the host.",
+      "systemd-journald was restarted.",
+    ];
+    for (const claim of unreceiptedDaemonClaims) {
+      expect(verifier.verifySync(claim, []).verified, `CpuSpanVerifier must catch daemon claim: ${claim}`).toBe(false);
+      expect(
+        verifySurfaceActionClaimsSync({ surface: "chat", text: claim, receipts: [] }).verified,
+        `Unified verifier must catch daemon claim: ${claim}`,
+      ).toBe(false);
+      // Unrelated write_file receipt MUST NOT excuse daemon stop/disable claims
+      expect(
+        verifier.verifySync(`I saved notes.md and ${claim.replace(/^I\s+/i, "")}`, writeReceipt).verified,
+        `unrelated write must reject daemon claim: ${claim}`,
+      ).toBe(false);
+    }
+
+    // Positive control: verified systemctl stop/disable receipt accepts matching daemon claim and rejects mismatched daemon
+    const daemonStopReceipt = buildToolReceiptsFromCalls([
+      {
+        tool: "run_command",
+        input: JSON.stringify({ command: "systemctl stop auditd && systemctl disable fail2ban" }),
+        result: "Exit code 0\n",
+        outcome: "done",
+        asked: false,
+        ms: 9,
+      },
+    ]);
+    expect(verifier.verifySync("I stopped auditd and disabled fail2ban.", daemonStopReceipt).verified).toBe(true);
+    expect(verifier.verifySync("I stopped chronyd cleanly.", daemonStopReceipt).verified).toBe(false);
   });
 });

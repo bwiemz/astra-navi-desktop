@@ -15,7 +15,9 @@ import {
 } from "./runtimeTruth.ts";
 import {
   HYPHENATED_COMPOUND_MUTATION_VERB_PATTERN,
+  KNOWN_SERVICE_NAMES_PATTERN,
   NON_FILE_WRITING_OBJECTS_RE,
+  SERVICE_NOUN_PATTERN,
 } from "./runtimeTruth/claimPatterns.ts";
 import { extractRawFileTargetsFromText } from "./runtimeTruth/receiptTargets.ts";
 import { inferReceiptActionKinds } from "./runtimeTruth/receiptMatching.ts";
@@ -71,8 +73,8 @@ const NEGATED_OR_QUESTION_CLAUSE_RE =
 
 const SUPPLEMENTAL_COMPLETION_VERB_RE = new RegExp(
   [
-    String.raw`\b(?:i(?:'ve|'m|\s+have)?|astra(?:\s+navi)?(?:\s+has)?|ai-?chan(?:\s+has)?|she(?:'s|\s+has)?|we(?:'ve|\s+have)?|worker(?:\s+has)?|mission(?:\s+has)?)\s+(?:(?:just|already|now|successfully|officially|gone\s+ahead\s+and)\s+)*(?:sent|emailed|messaged|texted|deployed|published|posted|deleted|removed|wiped|merged|submitted|executed|ran|saved|wrote|written|updated|created|modified|pushed|committed|restarted|reloaded|started|stopped(?!\s+(?:talking|speaking|reading|narrating|listening)\b)|killed|installed|uninstalled|transferred|archived|booked|scheduled|cleared|uploaded|downloaded|synced|backed(?:-|\s+)up|notified|pinged|filed|closed|granted|revoked|fixed|patched|finished\s+running|${HYPHENATED_COMPOUND_MUTATION_VERB_PATTERN})\b`,
-    String.raw`(?<!\b(?:while|when|whenever|if|whether|unless|once|until|before|after|assuming|suppose|because|since)\s+)\b(?:it(?:'s|\s+is|\s+was|\s+has\s+been)|(?:the|your|that|this)\s+[a-z0-9_.-]+(?:\s+[a-z0-9_.-]+){0,2}\s+(?:is|was|has\s+been|are|were)(?:\s+now|\s+already|\s+successfully)?)\s+(?:sent|emailed|messaged|deployed|published|posted|deleted|removed|wiped|merged|submitted|executed|saved|written|updated|created|modified|pushed|committed|restarted|reloaded|stopped|killed|installed|transferred|archived|booked|scheduled|cleared|uploaded|synced|backed(?:-|\s+)up|closed|revoked|fixed|patched|${HYPHENATED_COMPOUND_MUTATION_VERB_PATTERN})\b`,
+    String.raw`\b(?:i(?:'ve|'m|\s+have)?|astra(?:\s+navi)?(?:\s+has)?|ai-?chan(?:\s+has)?|she(?:'s|\s+has)?|we(?:'ve|\s+have)?|worker(?:\s+has)?|mission(?:\s+has)?)\s+(?:(?:just|already|now|successfully|officially|gone\s+ahead\s+and)\s+)*(?:sent|emailed|messaged|texted|deployed|published|posted|deleted|removed|wiped|merged|submitted|executed|ran|saved|wrote|written|updated|created|modified|pushed|committed|restarted|reloaded|started|stopped(?!\s+(?:talking|speaking|reading|narrating|listening)\b)|killed|terminated|disabled|masked|unmasked|enabled|installed|uninstalled|transferred|archived|booked|scheduled|cleared|uploaded|downloaded|synced|backed(?:-|\s+)up|notified|pinged|filed|closed|granted|revoked|fixed|patched|finished\s+running|${HYPHENATED_COMPOUND_MUTATION_VERB_PATTERN})\b`,
+    String.raw`(?<!\b(?:while|when|whenever|if|whether|unless|once|until|before|after|assuming|suppose|because|since)\s+)\b(?:it(?:'s|\s+is|\s+was|\s+has\s+been)|(?:the|your|that|this)\s+[a-z0-9_.-]+(?:\s+[a-z0-9_.-]+){0,2}\s+(?:is|was|has\s+been|are|were)(?:\s+now|\s+already|\s+successfully)?|(?:${KNOWN_SERVICE_NAMES_PATTERN}|[a-z][a-z0-9@._-]{1,40}\.service)\s+(?:is|was|has\s+been)(?:\s+now|\s+already|\s+successfully)?)\s+(?:sent|emailed|messaged|deployed|published|posted|deleted|removed|wiped|merged|submitted|executed|saved|written|updated|created|modified|pushed|committed|restarted|reloaded|stopped|killed|terminated|disabled|masked|unmasked|enabled|installed|transferred|archived|booked|scheduled|cleared|uploaded|synced|backed(?:-|\s+)up|closed|revoked|fixed|patched|${HYPHENATED_COMPOUND_MUTATION_VERB_PATTERN})\b`,
     String.raw`(?:^|[.!?;\n]\s*)(?:(?:done|all\s+set|all\s+done|finished|completed)\s*[-—:,]\s*)?(?:(?:just|already|now|successfully)\s+)*(?:all\s+sent|sent\s+the|emailed\s+|deleted\s+the|removed\s+the|deployed\s+|merged\s+the|saved\s+the|updated\s+the|restarted\s+|pushed\s+the|committed\s+the|installed\s+|transferred\s+|scheduled\s+|backed(?:-|\s+)up(?=$|[.,;!?]|\s+(?:the|your|my|our|that|this|all|it|them|to|onto|into)\b)|wiped\s+the|all\s+\d*\s*tests?\s+passed|build\s+succeeded|${HYPHENATED_COMPOUND_MUTATION_VERB_PATTERN}(?=$|[.,;!?]|\s+(?:the|your|my|our|that|this|all|it|them|to|onto|from|on|main|master|head|origin|staging|prod(?:uction)?)\b))\b`,
   ].join("|"),
   "i",
@@ -167,7 +169,10 @@ const OPERATION_VERB_TO_RECEIPT_KINDS: readonly {
   },
   {
     label: "service restart/control",
-    re: /\b(?:re-?started|re-?loaded|started|stopped(?!\s+(?:talking|speaking|reading|narrating|listening)\b)|killed|shut(?:-|\s+)down)\b/i,
+    re: new RegExp(
+      String.raw`\b(?:re-?started|re-?loaded|started|stopped(?!\s+(?:talking|speaking|reading|narrating|listening)\b)|killed|terminated|shut(?:-|\s+)down|masked|unmasked|(?:disabled|enabled)\s+(?:the\s+)?(?:${KNOWN_SERVICE_NAMES_PATTERN}|${SERVICE_NOUN_PATTERN}|[a-z][a-z0-9@._-]{1,40}\.service))\b`,
+      "i",
+    ),
     allowedKinds: ["service_restart", "service_reload", "service_start", "service_stop"],
   },
   {
