@@ -659,6 +659,8 @@ export interface StageEmbodimentConfig {
   audio2FaceEndpointUrl?: string;
   /** Optional loopback DiffSHEG/GestureLSM inference endpoint (`http://127.0.0.1:<port>/...`). */
   gestureEndpointUrl?: string;
+  /** FLAME-free ICT-FaceKit (MIT) L2 9-band SH ambient room-probe relighting toggle (default ON). */
+  ambientRelightingEnabled?: boolean;
 }
 
 export type StageNeuralFaceProvider =

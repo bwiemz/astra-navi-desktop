@@ -196,6 +196,7 @@ export function createRoomTwinHandlers(deps: RoomTwinHandlersDeps): RoomTwinCont
     if (deps.isLocked()) return lockedResult();
     try {
       const activeTwin = syncFromConfig();
+      await activeTwin.hydrateIfPersisted();
       if (activeTwin.isTamperLatched) {
         throw new RoomDigitalTwinError(
           "ROOM_TWIN_STORE_TAMPERED",

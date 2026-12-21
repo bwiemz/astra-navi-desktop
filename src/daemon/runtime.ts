@@ -2586,6 +2586,7 @@ export class AstraDaemon {
       buildWatch: this.buildWatch,
       watchSupervisor: this.watchSupervisor,
       voiceAudio: this.voiceAudio,
+      roomTwin: this.v5Handlers.roomTwin,
       getBrain: () => this.brain,
       getEngine: () => this.engine,
       getGameWatch: () => this.gameWatch,

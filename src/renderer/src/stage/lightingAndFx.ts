@@ -9,7 +9,11 @@ import { Mesh } from "@babylonjs/core/Meshes/mesh";
 import { VertexData } from "@babylonjs/core/Meshes/mesh.vertexData";
 import { TransformNode } from "@babylonjs/core/Meshes/transformNode";
 import type { Scene } from "@babylonjs/core/scene";
-import type { AmbientRelightingFrame } from "../../../core/ambientRelighting.ts";
+import type {
+  AmbientRelightingEngine,
+  AmbientRelightingFrame,
+  AmbientRelightingTelemetry,
+} from "../../../core/ambientRelighting.ts";
 import {
   ROOM_SCENE_SPECS,
   type ModelFraming,
@@ -475,6 +479,60 @@ export function applyAmbientRoomProbeToBabylonScene(params: {
   rig?.vrmRig?.updateLighting(mtoonLighting);
   mmdAnimeShader.updateLighting(mtoonLighting);
   return { skyIntensity: st.skyIntensity, sunIntensity: st.sunIntensity };
+}
+
+/**
+ * Live runtime toggle wiring `config.stage.ambientRelightingEnabled` directly into Babylon lights
+ * and VRM 1.0 MToon / MMD custom-mod shaders (shared by `Stage` and Node runtime tests).
+ */
+export function applyAmbientRelightingToggleToBabylonScene(params: {
+  engine: AmbientRelightingEngine;
+  enabled: boolean;
+  scene: Scene;
+  skyLight: HemisphericLight;
+  sunLight: DirectionalLight;
+  rimLight: number;
+  rig: Rig | null;
+  mmdAnimeShader: MmdAnimeShaderController;
+  monitorRgb?: readonly [number, number, number];
+}): {
+  readonly baseLighting: StageBaseLighting;
+  readonly lightingState: StageLightingState | null;
+  readonly telemetry: AmbientRelightingTelemetry;
+} {
+  params.engine.setEnabled(params.enabled);
+  if (params.enabled) {
+    const probeFrame = params.engine.stepFromRoomEnvironment(
+      params.monitorRgb ? { monitorRgb: params.monitorRgb } : {},
+    );
+    const baseLighting = applyAmbientRoomProbeToBabylonScene({
+      scene: params.scene,
+      skyLight: params.skyLight,
+      sunLight: params.sunLight,
+      probeFrame,
+      rimLight: params.rimLight,
+      rig: params.rig,
+      mmdAnimeShader: params.mmdAnimeShader,
+    });
+    return {
+      baseLighting,
+      lightingState: probeFrame.stageLightingState,
+      telemetry: params.engine.getTelemetry(),
+    };
+  }
+  const baseLighting = applyDefaultLightingToBabylonScene({
+    scene: params.scene,
+    skyLight: params.skyLight,
+    sunLight: params.sunLight,
+    rimLight: params.rimLight,
+    rig: params.rig,
+    mmdAnimeShader: params.mmdAnimeShader,
+  });
+  return {
+    baseLighting,
+    lightingState: null,
+    telemetry: params.engine.getTelemetry(),
+  };
 }
 
 export function applyDefaultLightingToBabylonScene(params: {

@@ -306,6 +306,90 @@ export class StereoArSessionController {
     return this.getAnchorState();
   }
 
+  /**
+   * Ingests verified 6DoF room-anchor telemetry posted by a tethered OpenXR XR client over
+   * pinned `X25519MLKEM768` Station HTTPS (`POST /api/room-twin/anchor`), validating every numeric
+   * field fail-closed (`NaN`/`Infinity`/negative/downgraded TLS rejected).
+   */
+  ingestExternalAnchorTelemetry(input: {
+    readonly anchorId: string;
+    readonly locked: boolean;
+    readonly currentDriftMeters: number;
+    readonly maxObservedDriftMeters: number;
+    readonly relocalizationCount: number;
+    readonly stereoRenderHz: number;
+    readonly tlsGroup?: string;
+    readonly ipdMeters?: number;
+    readonly pose?: Pose6DoF;
+    readonly rawSensorDriftDeltaMeters?: readonly [number, number, number];
+  }): { readonly anchor: RoomAnchorState; readonly stereo: StereoProjectionState } {
+    if (
+      input.tlsGroup !== undefined &&
+      input.tlsGroup !== XREAL_AURA_STEREO_PROFILE.transportTlsGroup
+    ) {
+      throw new RangeError(
+        `StereoArSessionController requires ${XREAL_AURA_STEREO_PROFILE.transportTlsGroup} pinned TLS transport.`,
+      );
+    }
+    if (
+      !Number.isFinite(input.currentDriftMeters) ||
+      input.currentDriftMeters < 0 ||
+      input.currentDriftMeters > 10 ||
+      !Number.isFinite(input.maxObservedDriftMeters) ||
+      input.maxObservedDriftMeters < 0 ||
+      input.maxObservedDriftMeters > 10 ||
+      !Number.isFinite(input.relocalizationCount) ||
+      input.relocalizationCount < 0 ||
+      !Number.isFinite(input.stereoRenderHz) ||
+      input.stereoRenderHz <= 0 ||
+      input.stereoRenderHz > 480
+    ) {
+      throw new RangeError(
+        "StereoArSessionController refused non-finite or out-of-range XR anchor telemetry fail-closed.",
+      );
+    }
+    if (input.ipdMeters !== undefined && (!Number.isFinite(input.ipdMeters) || input.ipdMeters <= 0)) {
+      throw new RangeError("StereoArSessionController refused non-finite IPD value fail-closed.");
+    }
+    if (input.pose) {
+      assertFinitePose(input.pose);
+    }
+
+    this.setHardwareAttached(true, {
+      stereoRenderHz: input.stereoRenderHz,
+      ...(input.ipdMeters !== undefined ? { ipdMeters: input.ipdMeters } : {}),
+    });
+
+    if (input.pose) {
+      this.anchorId = input.anchorId.trim().slice(0, 80) || this.anchorId;
+      this.ingestPoseSample({
+        trueOrReferencePose: input.pose,
+        ...(input.rawSensorDriftDeltaMeters
+          ? { rawSensorDriftDeltaMeters: input.rawSensorDriftDeltaMeters }
+          : {}),
+        frameTimeMs: 1000 / input.stereoRenderHz,
+      });
+    } else {
+      const cleanId = input.anchorId.trim().slice(0, 80);
+      if (cleanId) this.anchorId = cleanId;
+      this.anchorLocked = Boolean(input.locked);
+      this.currentDriftMeters = round4(input.currentDriftMeters);
+      this.maxObservedDriftMeters = round4(
+        Math.max(this.maxObservedDriftMeters, input.maxObservedDriftMeters, input.currentDriftMeters),
+      );
+      this.relocalizationCount = Math.max(this.relocalizationCount, Math.trunc(input.relocalizationCount));
+      this.sampleCount += 1;
+      const now = this.nowMs();
+      if (this.walkStartedAtMs === null) this.walkStartedAtMs = now;
+      this.lastSampleAtMs = now;
+    }
+
+    return {
+      anchor: this.getAnchorState(),
+      stereo: this.getStereoProjectionState(),
+    };
+  }
+
   getStereoProjectionState(): StereoProjectionState {
     const tanHalfX = round4(
       Math.tan(((XREAL_AURA_STEREO_PROFILE.horizontalFovDeg / 2) * Math.PI) / 180),

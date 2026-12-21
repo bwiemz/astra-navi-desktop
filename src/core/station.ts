@@ -142,6 +142,8 @@ import {
   handleContinuityDismissPostRoute,
   handleContinuityGesturePostRoute,
   handleContinuityPresencePostRoute,
+  handleRoomTwinAnchorPostRoute,
+  handleRoomTwinPinsGetRoute,
   handleHandoffPendingRoute,
   handleHandoffRoute,
   handleHandoffThreadRoute,
@@ -1566,6 +1568,18 @@ export class Station {
       requireSession(this.authStreamsHost, request, device);
       requireOwnerRoleForHousehold(device, this.deps.household);
       return handleContinuityGesturePostRoute(this.handoffHost, request, response, device);
+    }
+    if (route === "GET /api/room-twin/pins") {
+      const device = authenticateDevice(this.authStreamsHost, request, address);
+      requireSession(this.authStreamsHost, request, device, false);
+      requireOwnerRoleForHousehold(device, this.deps.household);
+      return handleRoomTwinPinsGetRoute(this.handoffHost, request, response);
+    }
+    if (route === "POST /api/room-twin/anchor") {
+      const device = authenticateDevice(this.authStreamsHost, request, address);
+      requireSession(this.authStreamsHost, request, device);
+      requireOwnerRoleForHousehold(device, this.deps.household);
+      return handleRoomTwinAnchorPostRoute(this.handoffHost, request, response);
     }
     if (route === "GET /api/mission/inbox") {
       const device = authenticateDevice(this.authStreamsHost, request, address);

@@ -2,6 +2,8 @@ import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import https from "node:https";
+import { createServer } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
@@ -42,12 +44,18 @@ import {
   RoomDigitalTwinError,
   type RoomTwinObservationInput,
 } from "../src/core/roomDigitalTwin.ts";
+import { Station } from "../src/core/station.ts";
 import {
   StereoArSessionController,
   XREAL_AURA_STEREO_PROFILE,
 } from "../src/core/stereoArSession.ts";
+import { createRoomTwinHandlers } from "../src/daemon/handlers/roomTwinHandlers.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
-import { applyAmbientRoomProbeToBabylonScene } from "../src/renderer/src/stage/lightingAndFx.ts";
+import { readStageEmbodimentConfig } from "../src/main/bootstrap/stageRuntimeHelpers.ts";
+import {
+  applyAmbientRelightingToggleToBabylonScene,
+  applyAmbientRoomProbeToBabylonScene,
+} from "../src/renderer/src/stage/lightingAndFx.ts";
 import type {
   RoomTwinActionResult,
   RoomTwinSnapshotView,
@@ -59,8 +67,13 @@ const REPO_ROOT = resolve(import.meta.dirname, "..");
 
 const activeDirs: string[] = [];
 const activeDaemons: AstraDaemon[] = [];
+const activeStations: Station[] = [];
 
 afterEach(async () => {
+  while (activeStations.length > 0) {
+    const st = activeStations.pop();
+    if (st) await st.stop().catch(() => undefined);
+  }
   while (activeDaemons.length > 0) {
     const d = activeDaemons.pop();
     if (d) await d.stop().catch(() => undefined);
@@ -70,6 +83,90 @@ afterEach(async () => {
     if (dir) await rm(dir, { recursive: true, force: true }).catch(() => undefined);
   }
 });
+
+async function pickFreePort(): Promise<number> {
+  return new Promise((resolvePort, rejectPort) => {
+    const srv = createServer();
+    srv.unref();
+    srv.on("error", rejectPort);
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      if (!addr || typeof addr === "string") {
+        srv.close();
+        rejectPort(new Error("Could not allocate loopback port"));
+        return;
+      }
+      const { port } = addr;
+      srv.close(() => resolvePort(port));
+    });
+  });
+}
+
+function pinnedHttpsJson(
+  port: number,
+  expectedCertSha256: string,
+  path: string,
+  options: {
+    method?: string;
+    token?: string;
+    session?: string;
+    body?: Record<string, unknown>;
+  } = {},
+): Promise<{ status: number; json: Record<string, unknown>; tlsProtocol: string | null }> {
+  return new Promise((resolveReq, rejectReq) => {
+    const bodyStr = options.body ? JSON.stringify(options.body) : "";
+    const req = https.request(
+      {
+        host: "127.0.0.1",
+        port,
+        path,
+        method: options.method ?? "GET",
+        ecdhCurve: "X25519MLKEM768:X25519",
+        rejectUnauthorized: false,
+        checkServerIdentity: (_host, cert) => {
+          const actual = createHash("sha256").update(cert.raw).digest("hex").toUpperCase();
+          if (actual !== expectedCertSha256) {
+            return new Error(`PRE_TRANSMIT_TLS_PIN_MISMATCH: expected ${expectedCertSha256}, got ${actual}`);
+          }
+          return undefined;
+        },
+        headers: {
+          ...(options.token ? { Authorization: `Bearer ${options.token}` } : {}),
+          ...(options.session ? { "X-Session": options.session } : {}),
+          ...(bodyStr
+            ? {
+                "Content-Type": "application/json",
+                "Content-Length": Buffer.byteLength(bodyStr, "utf8"),
+              }
+            : {}),
+        },
+      },
+      (res) => {
+        const sock = res.socket as { getProtocol?: () => string | null } | null;
+        const tlsProtocol = sock && typeof sock.getProtocol === "function" ? sock.getProtocol() : null;
+        const chunks: Buffer[] = [];
+        res.on("data", (c: Buffer) => chunks.push(c));
+        res.on("end", () => {
+          const raw = Buffer.concat(chunks).toString("utf8");
+          let parsed: Record<string, unknown>;
+          try {
+            parsed = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+          } catch {
+            parsed = { raw };
+          }
+          resolveReq({
+            status: res.statusCode ?? 0,
+            json: parsed,
+            tlsProtocol,
+          });
+        });
+      },
+    );
+    req.on("error", rejectReq);
+    if (bodyStr) req.write(bodyStr);
+    req.end();
+  });
+}
 
 function memoryKeyring() {
   const map = new Map<string, Buffer>();
@@ -1272,6 +1369,381 @@ describe("Phase v9.3 Track 1: Encrypted 3D Room Digital Twin, FLAME-Free Relight
       expect(recovered.twin.enabled).toBe(true);
       expect(recovered.twin.objectCount).toBe(1);
       expect(recovered.objects[0]?.objectLabel).toBe("AirPods");
+    },
+    testLimit(60_000),
+  );
+
+  it(
+    "(g) proves live pinned X25519MLKEM768 Station /api/room-twin/pins & /api/room-twin/anchor routes, live Stage ambientRelightingEnabled lighting wiring, in-flight writeEncrypted/extractor cacheGeneration lock safety, and pre-extract/unhydrated tamper fail-closed",
+    async () => {
+      // ── 1. Live pinned X25519MLKEM768 HTTPS Station routes (/api/room-twin/pins & /api/room-twin/anchor) ──
+      const stationDir = await mkdtemp(join(tmpdir(), "astra-v93-station-ar-"));
+      activeDirs.push(stationDir);
+      const enc = new EncryptedStore({
+        dataDir: stationDir,
+        keyring: memoryKeyring(),
+        secretBackend: { platform: "linux", safeStorageAvailable: true, hasSecretService: true },
+      });
+      const cfg = new ConfigStore(join(stationDir, "config.json"));
+      await cfg.load();
+      let vaultLocked = false;
+      const roomTwinCtrl = createRoomTwinHandlers({
+        config: cfg,
+        dataPath: stationDir,
+        getEncryptedStore: () => (vaultLocked ? null : enc),
+        isLocked: () => vaultLocked,
+        getResourceGovernor: () => null,
+        getGameWatch: () => null,
+      });
+
+      const port = await pickFreePort();
+      const station = new Station({
+        dir: stationDir,
+        port,
+        mdns: false,
+        onSay: () => true,
+        onStop: () => undefined,
+        roomTwinAr: {
+          getSpatialObjectPins: async () => {
+            if (vaultLocked) return [];
+            const twin = roomTwinCtrl.getTwin();
+            if (!twin.isEnabled || twin.isTamperLatched) return [];
+            const objs = await twin.listObjects({ limit: 64 }).catch(() => []);
+            roomTwinCtrl.getStereoArSession().projectSpatialObjectPins(objs);
+            return objs.map((obj) => ({
+              objectId: obj.id,
+              label: obj.objectLabel,
+              roomZone: obj.roomZone,
+              worldCenter: obj.center,
+              confidence: obj.confidence,
+            }));
+          },
+          ingestAnchorTelemetry: async (input) => {
+            if (vaultLocked) {
+              return { ok: false, status: 423, code: "VAULT_LOCKED", message: "Vault locked" };
+            }
+            const updated = roomTwinCtrl.getStereoArSession().ingestExternalAnchorTelemetry(input);
+            return { ok: true, anchor: updated.anchor, stereo: updated.stereo };
+          },
+        },
+      });
+      await station.start();
+      activeStations.push(station);
+      const certSha256 = (station.fingerprint() ?? "").replace(/:/g, "").toUpperCase();
+      expect(certSha256).toMatch(/^[0-9A-F]{64}$/);
+
+      await station.setAccount("captain", "v93-station-owner-pass-987");
+      const { code } = station.beginPairing();
+      const pairRes = await pinnedHttpsJson(port, certSha256, "/pair", {
+        method: "POST",
+        body: { code, name: "XREAL Aura Owner" },
+      });
+      expect(pairRes.status).toBe(200);
+      const token = String(pairRes.json["token"] ?? "");
+      const signInRes = await pinnedHttpsJson(port, certSha256, "/sign-in", {
+        method: "POST",
+        token,
+        body: { username: "captain", password: "v93-station-owner-pass-987" },
+      });
+      expect(signInRes.status).toBe(200);
+      const session = String(signInRes.json["session"] ?? "");
+
+      // Unauthenticated requests refused fail-closed
+      const unauthPins = await pinnedHttpsJson(port, certSha256, "/api/room-twin/pins");
+      expect(unauthPins.status).toBe(401);
+
+      // Room Twin OFF by default -> empty pins
+      const pinsOff = await pinnedHttpsJson(port, certSha256, "/api/room-twin/pins", { token, session });
+      expect(pinsOff.status).toBe(200);
+      expect(pinsOff.tlsProtocol).toBe("TLSv1.3");
+      expect(pinsOff.json["pins"]).toEqual([]);
+
+      // Enable Room Twin + upsert soldering iron -> GET /api/room-twin/pins serves live 3D pin!
+      await roomTwinCtrl.configure({ enabled: true });
+      await roomTwinCtrl.getTwin().upsertObservation({
+        objectLabel: "soldering iron",
+        roomZone: "desk_workbench",
+        bbox: { minX: 1.0, minY: 0.75, minZ: -0.45, maxX: 1.24, maxY: 0.81, maxZ: -0.39 },
+        confidence: 0.96,
+      });
+      const pinsOn = await pinnedHttpsJson(port, certSha256, "/api/room-twin/pins", { token, session });
+      expect(pinsOn.status).toBe(200);
+      const pinArr = pinsOn.json["pins"] as Array<{ label: string; roomZone: string }>;
+      expect(pinArr).toHaveLength(1);
+      expect(pinArr[0]?.label).toBe("soldering iron");
+      expect(pinArr[0]?.roomZone).toBe("desk_workbench");
+
+      // POST /api/room-twin/anchor with valid X25519MLKEM768 telemetry updates live StereoArSessionController!
+      const anchorOk = await pinnedHttpsJson(port, certSha256, "/api/room-twin/anchor", {
+        method: "POST",
+        token,
+        session,
+        body: {
+          endpoint: "xr_hud",
+          device: "XREAL Aura",
+          tlsGroup: "X25519MLKEM768",
+          diagonalFovDeg: 70.0,
+          stereoRenderHz: 61.0,
+          anchorId: "desk_anchor_live_01",
+          locked: true,
+          currentDriftMeters: 0.0085,
+          maxObservedDriftMeters: 0.0117,
+          relocalizationCount: 14,
+        },
+      });
+      expect(anchorOk.status).toBe(200);
+      expect(anchorOk.json["ok"]).toBe(true);
+      const arSnap = roomTwinCtrl.getStereoArSession().status();
+      expect(arSnap.hardwareAttached).toBe(true);
+      expect(arSnap.deviceStatus).toBe("attached_tethered_openxr");
+      expect(arSnap.anchor.anchorId).toBe("desk_anchor_live_01");
+      expect(arSnap.anchor.maxObservedDriftMeters).toBe(0.0117);
+      expect(arSnap.stereo.stereoRenderHz).toBe(61);
+
+      // Non-finite / malformed / classical TLS downgrade rejected fail-closed with 400
+      for (const badBody of [
+        { anchorId: "a", locked: true, currentDriftMeters: null, maxObservedDriftMeters: 0.01, relocalizationCount: 1, stereoRenderHz: 60 },
+        { anchorId: "a", locked: true, currentDriftMeters: 0.01, maxObservedDriftMeters: 0.01, relocalizationCount: 1, stereoRenderHz: 60, tlsGroup: "X25519" },
+        { anchorId: "a", locked: true, currentDriftMeters: -0.05, maxObservedDriftMeters: 0.01, relocalizationCount: 1, stereoRenderHz: 60 },
+      ]) {
+        const badRes = await pinnedHttpsJson(port, certSha256, "/api/room-twin/anchor", {
+          method: "POST",
+          token,
+          session,
+          body: badBody,
+        });
+        expect(badRes.status).toBe(400);
+        expect(badRes.json["code"]).toBe("INVALID_ANCHOR_TELEMETRY");
+      }
+
+      // Vault lock redacts GET /api/room-twin/pins to [] and rejects POST /api/room-twin/anchor with 423
+      vaultLocked = true;
+      roomTwinCtrl.releaseLockedCaches();
+      const pinsLocked = await pinnedHttpsJson(port, certSha256, "/api/room-twin/pins", { token, session });
+      expect(pinsLocked.status).toBe(200);
+      expect(pinsLocked.json["pins"]).toEqual([]);
+      const anchorLocked = await pinnedHttpsJson(port, certSha256, "/api/room-twin/anchor", {
+        method: "POST",
+        token,
+        session,
+        body: {
+          anchorId: "desk_anchor_live_01",
+          locked: true,
+          currentDriftMeters: 0.005,
+          maxObservedDriftMeters: 0.005,
+          relocalizationCount: 1,
+          stereoRenderHz: 60,
+          tlsGroup: "X25519MLKEM768",
+        },
+      });
+      expect(anchorLocked.status).toBe(423);
+      expect(anchorLocked.json["code"]).toBe("VAULT_LOCKED");
+
+      // ── 2. Live Stage ambientRelightingEnabled config + Stage.setAmbientRelightingEnabled wiring ──
+      const embDefault = readStageEmbodimentConfig({
+        config: cfg,
+        getDaemon: () => null,
+        state: { cached: null, probePromise: null, latestNeural: null },
+        ensureProbed: () => undefined,
+      });
+      expect(embDefault.ambientRelightingEnabled).toBe(true);
+      await cfg.update({ stage: { ...cfg.value.stage, ambientRelightingEnabled: false } });
+      const embDisabled = readStageEmbodimentConfig({
+        config: cfg,
+        getDaemon: () => null,
+        state: { cached: null, probePromise: null, latestNeural: null },
+        ensureProbed: () => undefined,
+      });
+      expect(embDisabled.ambientRelightingEnabled).toBe(false);
+
+      let vrmLightingCalls = 0;
+      let mmdLightingCalls = 0;
+      const stageEngine = new AmbientRelightingEngine({ enabled: false });
+      const fakeScene = { ambientColor: null as unknown };
+      const fakeSky = { diffuse: null as unknown, groundColor: null as unknown, intensity: 0 };
+      const fakeSun = { diffuse: null as unknown, direction: null as unknown, intensity: 0 };
+      const fakeRig = { vrmRig: { updateLighting: () => { vrmLightingCalls += 1; } } };
+      const fakeMmd = { updateLighting: () => { mmdLightingCalls += 1; } };
+
+      const enabledRes = applyAmbientRelightingToggleToBabylonScene({
+        engine: stageEngine,
+        enabled: true,
+        scene: fakeScene as never,
+        skyLight: fakeSky as never,
+        sunLight: fakeSun as never,
+        rimLight: 1.0,
+        rig: fakeRig as never,
+        mmdAnimeShader: fakeMmd as never,
+      });
+      expect(enabledRes.telemetry.enabled).toBe(true);
+      expect(enabledRes.telemetry.framesComputed).toBe(1);
+      expect(enabledRes.telemetry.flameFree).toBe(true);
+      expect(enabledRes.telemetry.flameHashCount).toBe(0);
+      expect(vrmLightingCalls).toBe(1);
+      expect(mmdLightingCalls).toBe(1);
+
+      // Screen ambient lighting routes through L2 SH relighting while enabled
+      const monRes = applyAmbientRelightingToggleToBabylonScene({
+        engine: stageEngine,
+        enabled: true,
+        scene: fakeScene as never,
+        skyLight: fakeSky as never,
+        sunLight: fakeSun as never,
+        rimLight: 1.0,
+        rig: fakeRig as never,
+        mmdAnimeShader: fakeMmd as never,
+        monitorRgb: [0.2, 0.5, 0.9],
+      });
+      expect(monRes.telemetry.framesComputed).toBe(2);
+
+      // Disabling ambientRelightingEnabled reverts cleanly to default Babylon lighting
+      const disabledRes = applyAmbientRelightingToggleToBabylonScene({
+        engine: stageEngine,
+        enabled: false,
+        scene: fakeScene as never,
+        skyLight: fakeSky as never,
+        sunLight: fakeSun as never,
+        rimLight: 1.0,
+        rig: fakeRig as never,
+        mmdAnimeShader: fakeMmd as never,
+      });
+      expect(disabledRes.telemetry.enabled).toBe(false);
+      expect(vrmLightingCalls).toBe(3);
+
+      // Verify live Stage + renderer bootstrap + main.ts call sites are wired end-to-end
+      const [stageSrc, stageBootSrc, rendererMainSrc] = await Promise.all([
+        readFile(join(REPO_ROOT, "src/renderer/src/stage.ts"), "utf8"),
+        readFile(join(REPO_ROOT, "src/renderer/src/main/stageBootstrap.ts"), "utf8"),
+        readFile(join(REPO_ROOT, "src/renderer/src/main.ts"), "utf8"),
+      ]);
+      expect(stageSrc).toContain("setAmbientRelightingEnabled(");
+      expect(stageSrc).toContain("this.applyAmbientRoomProbe()");
+      expect(stageBootSrc).toContain("setAmbientRelightingEnabled");
+      expect(rendererMainSrc).toContain("setAmbientRelightingEnabled");
+
+      // ── 3. In-flight writeEncrypted & empty-extractor cacheGeneration vault-lock safety ──
+      const raceDir = await mkdtemp(join(tmpdir(), "astra-v93-race-"));
+      activeDirs.push(raceDir);
+      const baseEnc = new EncryptedStore({
+        dataDir: raceDir,
+        keyring: memoryKeyring(),
+        secretBackend: { platform: "linux", safeStorageAvailable: true, hasSecretService: true },
+      });
+      let holdWrite = false;
+      let releaseWrite!: () => void;
+      const writeStarted = new Promise<void>((resolveStarted) => {
+        const origWrite = baseEnc.writeEncrypted.bind(baseEnc);
+        baseEnc.writeEncrypted = async (fileName: string, data: Buffer) => {
+          if (holdWrite) {
+            resolveStarted();
+            await new Promise<void>((r) => {
+              releaseWrite = r;
+            });
+          }
+          return origWrite(fileName, data);
+        };
+      });
+
+      const raceTwin = new RoomDigitalTwin({
+        dataDir: raceDir,
+        encryptedStore: baseEnc,
+        enabled: true,
+      });
+
+      // Repro A: lock vault while writeEncrypted() is in-flight -> ROOM_TWIN_LOCKED (NEVER ERR_INVALID_STATE!)
+      holdWrite = true;
+      const pendingUpsert = raceTwin.upsertObservation({
+        objectLabel: "in-flight write object",
+        roomZone: "desk",
+        bbox: { minX: 0, minY: 0, minZ: 0, maxX: 0.1, maxY: 0.1, maxZ: 0.1 },
+        confidence: 0.9,
+      });
+      await writeStarted;
+      raceTwin.releaseLockedCaches();
+      releaseWrite();
+      await expect(pendingUpsert).rejects.toMatchObject({ code: "ROOM_TWIN_LOCKED" });
+      holdWrite = false;
+
+      // Repro B: lock vault while extractor() returning [] is in-flight -> ROOM_TWIN_LOCKED + 0 counter repopulation!
+      let releaseEmptyExt!: () => void;
+      const emptyExtGate = new Promise<void>((r) => {
+        releaseEmptyExt = r;
+      });
+      const raceBuf = new Uint8Array(512).fill(0x55);
+      const pendingEmpty = raceTwin.ingestVolatileObservationFrame(raceBuf, async () => {
+        await emptyExtGate;
+        return [];
+      });
+      // Let hydrateIfPersisted finish and enter extractor, then lock before extractor resolves
+      await new Promise((r) => setTimeout(r, 15));
+      raceTwin.releaseLockedCaches();
+      releaseEmptyExt();
+      await expect(pendingEmpty).rejects.toMatchObject({ code: "ROOM_TWIN_LOCKED" });
+      expect(raceBuf.every((b) => b === 0)).toBe(true);
+      const afterEmptyLock = await raceTwin.status({ redactSensitive: false });
+      expect(afterEmptyLock.volatileFramesProcessed).toBe(0);
+      expect(afterEmptyLock.volatileBytesZeroized).toBe(0);
+      expect(afterEmptyLock.allocatedVramBytes).toBe(0);
+      expect(afterEmptyLock.allocatedRamBytes).toBe(0);
+
+      // ── 4. 1-bit GCM tamper fail-closed on empty-extractor ingest AND unhydrated configure() ──
+      const tamperDir = await mkdtemp(join(tmpdir(), "astra-v93-tamper-unhydrated-"));
+      activeDirs.push(tamperDir);
+      const tamperEnc = new EncryptedStore({
+        dataDir: tamperDir,
+        keyring: memoryKeyring(),
+        secretBackend: { platform: "linux", safeStorageAvailable: true, hasSecretService: true },
+      });
+      const seedTwin = new RoomDigitalTwin({
+        dataDir: tamperDir,
+        encryptedStore: tamperEnc,
+        enabled: true,
+      });
+      await seedTwin.upsertObservation({
+        objectLabel: "seed item",
+        roomZone: "desk",
+        bbox: { minX: 0, minY: 0, minZ: 0, maxX: 0.1, maxY: 0.1, maxZ: 0.1 },
+        confidence: 0.95,
+      });
+      const sealedFile = join(tamperDir, ROOM_DIGITAL_TWIN_SEALED_FILE);
+      const tampered = Buffer.from(await readFile(sealedFile));
+      tampered[tampered.length - 6] = (tampered[tampered.length - 6] ?? 0) ^ 0x01;
+      await writeFile(sealedFile, tampered);
+
+      // Repro A: fresh RoomDigitalTwin calling ingestVolatileObservationFrame(buf, () => []) detects tamper BEFORE extraction!
+      const freshTamperTwin = new RoomDigitalTwin({
+        dataDir: tamperDir,
+        encryptedStore: tamperEnc,
+        enabled: true,
+      });
+      let extractorRanOnTampered = false;
+      const tBuf = new Uint8Array(256).fill(0x7e);
+      await expect(
+        freshTamperTwin.ingestVolatileObservationFrame(tBuf, () => {
+          extractorRanOnTampered = true;
+          return [];
+        }),
+      ).rejects.toMatchObject({ code: "ROOM_TWIN_STORE_TAMPERED" });
+      expect(extractorRanOnTampered).toBe(false);
+      expect(freshTamperTwin.isTamperLatched).toBe(true);
+      expect(tBuf.every((b) => b === 0)).toBe(true);
+
+      // Repro B: fresh createRoomTwinHandlers calling configure() BEFORE getSnapshot() refuses tamper WITHOUT mutating config!
+      const tamperCfg = new ConfigStore(join(tamperDir, "config.json"));
+      await tamperCfg.load();
+      expect(tamperCfg.value.stage.spatialLmOptIn).toBe(false);
+      const freshHandlers = createRoomTwinHandlers({
+        config: tamperCfg,
+        dataPath: tamperDir,
+        getEncryptedStore: () => tamperEnc,
+        isLocked: () => false,
+        getResourceGovernor: () => null,
+        getGameWatch: () => null,
+      });
+      const cfgRefused = await freshHandlers.configure({ spatialLmOptIn: true });
+      expect(cfgRefused.ok).toBe(false);
+      expect(cfgRefused.code).toBe("ROOM_TWIN_STORE_TAMPERED");
+      expect(tamperCfg.value.stage.spatialLmOptIn).toBe(false);
     },
     testLimit(60_000),
   );

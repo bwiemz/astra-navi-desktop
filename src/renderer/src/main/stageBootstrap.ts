@@ -44,6 +44,7 @@ export interface RendererStageEmbodimentConfig {
   gpuName?: string | null;
   audio2FaceEndpointUrl?: string;
   gestureEndpointUrl?: string;
+  ambientRelightingEnabled?: boolean;
 }
 
 export interface Phase1StageBridgeHooks {
@@ -187,6 +188,9 @@ export function wireStageTelemetryAndHud(deps: StageTelemetryHudDeps): StageTele
     pendingPhase1.stageEmbodiment = cfg;
     const stage = deps.getStage();
     stage?.setOculesicsGazeEnabled?.(cfg.oculesicsGaze);
+    if (typeof cfg.ambientRelightingEnabled === "boolean") {
+      stage?.setAmbientRelightingEnabled?.(cfg.ambientRelightingEnabled);
+    }
     stage?.configureNeuralFaceGesture?.({
       userOptIn: cfg.neuralFaceGesture,
       faceEnabled: cfg.neuralFaceGesture,
@@ -417,6 +421,9 @@ export function wireStageTelemetryAndHud(deps: StageTelemetryHudDeps): StageTele
     }
     if (pendingPhase1.stageEmbodiment !== undefined) {
       stage.setOculesicsGazeEnabled?.(pendingPhase1.stageEmbodiment.oculesicsGaze);
+      if (typeof pendingPhase1.stageEmbodiment.ambientRelightingEnabled === "boolean") {
+        stage.setAmbientRelightingEnabled?.(pendingPhase1.stageEmbodiment.ambientRelightingEnabled);
+      }
       stage.configureNeuralFaceGesture?.({
         userOptIn: pendingPhase1.stageEmbodiment.neuralFaceGesture,
         faceEnabled: pendingPhase1.stageEmbodiment.neuralFaceGesture,

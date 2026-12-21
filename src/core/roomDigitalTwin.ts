@@ -953,6 +953,12 @@ export class RoomDigitalTwin {
     try {
       const buf = Buffer.from(serialized.buffer, serialized.byteOffset, serialized.byteLength);
       await this.enc.writeEncrypted(ROOM_DIGITAL_TWIN_SEALED_FILE, buf);
+      if (gen !== this.cacheGeneration || !this.enc) {
+        throw new RoomDigitalTwinError(
+          "ROOM_TWIN_LOCKED",
+          "Vault locked while Room Digital Twin persistence was in flight; refused RAM cache refresh.",
+        );
+      }
       this.refreshSyncCache(db);
       return true;
     } finally {
@@ -1324,6 +1330,7 @@ export class RoomDigitalTwin {
     } = {},
   ): Promise<RoomTwinIngestFrameResult> {
     const byteLength = rawFrameBytes.byteLength;
+    const outerGen = this.cacheGeneration;
     try {
       return await this.runSerialized(async (gen) => {
         if (!this.enabled) {
@@ -1353,9 +1360,24 @@ export class RoomDigitalTwin {
             "SpatialLM-Qwen-0.5B (CC-BY-4.0) is strictly opt-in.",
           );
         }
+        // Fail-closed BEFORE budget arbitration or extraction if disk ciphertext is tampered or vault locks
+        await this.hydrateIfPersisted(gen);
+        if (gen !== this.cacheGeneration || !this.enc) {
+          throw new RoomDigitalTwinError(
+            "ROOM_TWIN_LOCKED",
+            "Vault locked while verifying Room Digital Twin store; aborted fail-closed.",
+          );
+        }
         const budget = this.arbitrateBudget(engineSource, options);
 
         const extracted = await extractor(rawFrameBytes);
+        if (gen !== this.cacheGeneration || !this.enc) {
+          this.evictGovernorSlot();
+          throw new RoomDigitalTwinError(
+            "ROOM_TWIN_LOCKED",
+            "Vault locked during volatile frame extraction; aborted fail-closed without mutating RAM caches.",
+          );
+        }
         if (!Array.isArray(extracted)) {
           throw new RoomDigitalTwinError(
             "ROOM_TWIN_INVALID_RECORD",
@@ -1366,6 +1388,13 @@ export class RoomDigitalTwin {
         const validated = extracted.map((item) =>
           this.validateObservation({ ...item, engineSource: item.engineSource ?? engineSource }),
         );
+        if (gen !== this.cacheGeneration || !this.enc) {
+          this.evictGovernorSlot();
+          throw new RoomDigitalTwinError(
+            "ROOM_TWIN_LOCKED",
+            "Vault locked before committing volatile frame observations; aborted fail-closed.",
+          );
+        }
         this.volatileFramesProcessed += 1;
 
         if (validated.length === 0) {
@@ -1411,7 +1440,9 @@ export class RoomDigitalTwin {
       });
     } finally {
       rawFrameBytes.fill(0);
-      this.volatileBytesZeroized += byteLength;
+      if (outerGen === this.cacheGeneration) {
+        this.volatileBytesZeroized += byteLength;
+      }
     }
   }
 
@@ -1776,6 +1807,12 @@ export class RoomDigitalTwin {
           this.lastVacuumAtMs = this.nowMs();
           vacuumed = true;
         }
+      }
+      if (gen !== this.cacheGeneration) {
+        throw new RoomDigitalTwinError(
+          "ROOM_TWIN_LOCKED",
+          "Vault locked while Room Digital Twin erasure was in flight; aborted fail-closed.",
+        );
       }
       if (options.wipeAll) {
         this.lastRecallQuery = null;
