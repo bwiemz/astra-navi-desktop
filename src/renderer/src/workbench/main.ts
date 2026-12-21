@@ -22,6 +22,7 @@ import type { WhiteBoxProbeSnapshotView } from "../../../shared/v90WhiteBoxProbe
 import type { VHarnessSnapshotView } from "../../../shared/v90VharnessIpc.ts";
 import type { ProjectLoraDgmSnapshotView } from "../../../shared/v91ProjectLoraDgmIpc.ts";
 import type { CausalGroundSnapshotView } from "../../../shared/v91CausalGroundIpc.ts";
+import type { Sel4EdgeSnapshotView } from "../../../shared/v92Sel4EdgeIpc.ts";
 import { WORKBENCH_TABS, type WorkbenchBridge, type WorkbenchTab } from "../../../shared/workbench.ts";
 import { renderMemoryPanel } from "../mission-control/memory.ts";
 import { extractWorkflowDiffText, renderMissionsPanel } from "../mission-control/missions.ts";
@@ -57,6 +58,7 @@ import {
   renderWorkbenchSharedGroundPanel,
   type SharedGroundPanelUiState,
 } from "./sharedGroundPanel.ts";
+import { renderWorkbenchSel4EdgePanel } from "./sel4EdgePanel.ts";
 import { renderWorkbenchVisionScopeTaintPanel } from "./visionScopeTaint.ts";
 import { renderWorkbenchWave2Panel } from "./wave2Panel.ts";
 
@@ -96,6 +98,7 @@ const panelMap: Record<WorkbenchTab, HTMLElement> = {
   vharness: requireEl<HTMLElement>("panel-vharness"),
   "skill-evolution-dgm": requireEl<HTMLElement>("panel-skill-evolution-dgm"),
   "shared-ground": requireEl<HTMLElement>("panel-shared-ground"),
+  "sel4-edge": requireEl<HTMLElement>("panel-sel4-edge"),
 };
 const navButtons = Array.from(document.querySelectorAll<HTMLButtonElement>(".wb-nav-btn"));
 
@@ -119,6 +122,7 @@ let lastWhiteBoxProbes: WhiteBoxProbeSnapshotView | null = null;
 let lastVHarness: VHarnessSnapshotView | null = null;
 let lastProjectLoraDgm: ProjectLoraDgmSnapshotView | null = null;
 let lastCausalGround: CausalGroundSnapshotView | null = null;
+let lastSel4Edge: Sel4EdgeSnapshotView | null = null;
 const sharedGroundUiState: SharedGroundPanelUiState = {
   editingId: null,
   editingDraftSummary: "",
@@ -222,6 +226,9 @@ function selectTab(next: WorkbenchTab): void {
   }
   if (next === "shared-ground" && !lastCausalGround) {
     void refreshSharedGroundOnly();
+  }
+  if (next === "sel4-edge" && !lastSel4Edge) {
+    void refreshSel4EdgeOnly();
   }
 }
 
@@ -440,6 +447,21 @@ async function refreshSharedGroundOnly(): Promise<void> {
         },
       },
     );
+  } catch (error) {
+    setStatus(error instanceof Error ? error.message : String(error));
+  }
+}
+
+async function refreshSel4EdgeOnly(): Promise<void> {
+  try {
+    lastSel4Edge = await window.workbench.sel4Edge.getSnapshot();
+    renderWorkbenchSel4EdgePanel(panelMap["sel4-edge"], lastSel4Edge, {
+      sel4Edge: window.workbench.sel4Edge,
+      setStatus,
+      refresh: async () => {
+        await refreshSel4EdgeOnly();
+      },
+    });
   } catch (error) {
     setStatus(error instanceof Error ? error.message : String(error));
   }
@@ -976,6 +998,9 @@ async function refresh(): Promise<void> {
     }
     if (lastCausalGround || activeTab === "shared-ground") {
       await refreshSharedGroundOnly();
+    }
+    if (lastSel4Edge || activeTab === "sel4-edge") {
+      await refreshSel4EdgeOnly();
     }
     renderAll();
     const firstErr = [

@@ -23,6 +23,7 @@ import {
 } from "./clusterOpenAiStream.ts";
 import { HomeClusterFabricError, type HomeClusterMtlsCredentials } from "./homeClusterFabric.ts";
 import { ClusterAdapterError } from "./primaClusterAdapter.ts";
+import type { Tb5RdmaBridge } from "./tb5RdmaBridge.ts";
 import {
   normalizeMessagesToSimple,
   type DataClassification,
@@ -133,13 +134,14 @@ export interface ClusterRoutingPrivacyContext {
 
 export async function runModelRouterClusterTurn(deps: {
   readonly failoverController: ClusterFailoverController | null;
+  readonly tb5RdmaBridge?: Tb5RdmaBridge | null;
   readonly pickLocalFallbackAdapter: () => ProviderAdapter | undefined;
   readonly dataRoutingPolicy: DataRoutingPolicy;
   readonly exclusionPolicy: ExclusionPolicy;
   readonly offlineCoordinator?: OfflineCoordinator;
   readonly request: ClusterRoutedTurnRequest & ClusterRoutingPrivacyContext;
 }): Promise<ClusterRoutedTurnResult> {
-  const { failoverController, pickLocalFallbackAdapter, dataRoutingPolicy, exclusionPolicy, offlineCoordinator, request } = deps;
+  const { failoverController, tb5RdmaBridge, pickLocalFallbackAdapter, dataRoutingPolicy, exclusionPolicy, offlineCoordinator, request } = deps;
   const decision = dataRoutingPolicy.evaluate({
     paths: request.paths,
     apps: request.apps,
@@ -287,41 +289,46 @@ export async function runModelRouterClusterTurn(deps: {
       request.signal?.addEventListener("abort", abortMerged, { once: true });
       if (cb.signal.aborted || request.signal?.aborted) mergedController.abort();
       try {
-        const streamRes = await streamOpenAiChatViaPinnedPqcTls(
-          {
-            id: peer.id,
-            host: peer.host,
-            port: peer.port,
-            certPinSha256: peer.certPinSha256,
-            apiKey: request.apiKey,
-            credentials: request.credentials,
+        const peerTarget = {
+          id: peer.id,
+          host: peer.host,
+          port: peer.port,
+          certPinSha256: peer.certPinSha256,
+          apiKey: request.apiKey,
+          credentials: request.credentials,
+        };
+        const chatReq = {
+          model: targetModel,
+          messages: wireMessages,
+          maxTokens: request.maxTokens,
+          temperature: request.temperature,
+          tools: request.tools,
+        };
+        const streamHooks = {
+          signal: mergedController.signal,
+          idleTimeoutMs: request.idleTimeoutMs,
+          onToken: (delta: string) => {
+            cb.onToken(delta);
+            request.onTextChunk?.(delta);
           },
-          {
-            model: targetModel,
-            messages: wireMessages,
-            maxTokens: request.maxTokens,
-            temperature: request.temperature,
-            tools: request.tools,
+          onToolCall: (call: ClusterToolCallRequest) => {
+            clusterEmittedToolCalls.push({
+              id: call.callId,
+              name: call.toolName,
+              params: call.args,
+            });
+            cb.onToolCall(call);
           },
-          {
-            signal: mergedController.signal,
-            idleTimeoutMs: request.idleTimeoutMs,
-            onToken: (delta) => {
-              cb.onToken(delta);
-              request.onTextChunk?.(delta);
-            },
-            onToolCall: (call) => {
-              clusterEmittedToolCalls.push({
-                id: call.callId,
-                name: call.toolName,
-                params: call.args,
+          onTelemetry: (t: { gpuTempC: number; throttling: boolean }) => cb.onTelemetry(t),
+        };
+        const streamRes =
+          peer.backend === "mlx-distributed-byo" && tb5RdmaBridge
+            ? await tb5RdmaBridge.streamPinnedTb5Peer(peerTarget, chatReq, streamHooks, {
+                connectTimeoutMs: request.connectTimeoutMs,
+              })
+            : await streamOpenAiChatViaPinnedPqcTls(peerTarget, chatReq, streamHooks, {
+                connectTimeoutMs: request.connectTimeoutMs,
               });
-              cb.onToolCall(call);
-            },
-            onTelemetry: (t) => cb.onTelemetry(t),
-          },
-          { connectTimeoutMs: request.connectTimeoutMs },
-        );
         negotiatedGroup = streamRes.negotiatedGroup;
         serverCertSha256 = streamRes.serverCertSha256;
         return streamRes;

@@ -14,6 +14,7 @@ import type { WhiteBoxProbeWorkbenchBridge } from "./v90WhiteBoxProbesIpc.ts";
 import type { VHarnessWorkbenchBridge } from "./v90VharnessIpc.ts";
 import type { ProjectLoraDgmWorkbenchBridge } from "./v91ProjectLoraDgmIpc.ts";
 import type { CausalGroundWorkbenchBridge } from "./v91CausalGroundIpc.ts";
+import type { Sel4EdgeWorkbenchBridge } from "./v92Sel4EdgeIpc.ts";
 import type { Wave2Bridge } from "./wave2Control.ts";
 
 /**
@@ -40,7 +41,8 @@ export type WorkbenchTab =
   | "home-cluster"
   | "vharness"
   | "skill-evolution-dgm"
-  | "shared-ground";
+  | "shared-ground"
+  | "sel4-edge";
 
 export interface WorkbenchTabMeta {
   id: WorkbenchTab;
@@ -108,6 +110,11 @@ export const WORKBENCH_TABS: readonly WorkbenchTabMeta[] = [
     label: "Shared Ground & Causality",
     shortDesc: "Selective CMI memory gate, CausalCompose edges, Shared Ground & Agency",
   },
+  {
+    id: "sel4-edge",
+    label: "seL4 Edge Supervisor",
+    shortDesc: "Microkit Rust no_std policy PD, <5 ms policy halt & Tier-3 fail-closed gate",
+  },
 ];
 
 export interface WorkbenchBridge {
@@ -128,6 +135,7 @@ export interface WorkbenchBridge {
   vharness: VHarnessWorkbenchBridge;
   projectLoraDgm: ProjectLoraDgmWorkbenchBridge;
   causalGround: CausalGroundWorkbenchBridge;
+  sel4Edge: Sel4EdgeWorkbenchBridge;
   onSelectTab(cb: (tab: WorkbenchTab) => void): () => void;
   /** Her repair log changed: the Repair log card reads it again. Carries nothing. */
   onRepairsChanged(cb: () => void): () => void;

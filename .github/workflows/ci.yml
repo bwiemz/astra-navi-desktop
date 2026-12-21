@@ -175,6 +175,21 @@ jobs:
           mkdir -p hands/astra-vharness-kernel/bin
           cp hands/astra-vharness-kernel/target/release/astra-vharness-kernel hands/astra-vharness-kernel/bin/astra-vharness-kernel
           chmod 755 hands/astra-vharness-kernel/bin/astra-vharness-kernel
+      - name: Build, no_std-check, test & smoke-test native Rust astra-sel4-supervisor
+        run: |
+          export RUSTFLAGS="--remap-path-prefix=${PWD}=/astra-src --remap-path-prefix=${HOME}=/astra-home"
+          cargo check --lib --no-default-features --offline --locked --manifest-path hands/astra-sel4-supervisor/Cargo.toml
+          cargo test --offline --locked --manifest-path hands/astra-sel4-supervisor/Cargo.toml
+          cargo build --release --offline --locked --manifest-path hands/astra-sel4-supervisor/Cargo.toml
+          ./hands/astra-sel4-supervisor/target/release/astra-sel4-supervisor health
+          ./hands/astra-sel4-supervisor/target/release/astra-sel4-supervisor bench --trials 200
+          if grep -a -F "${HOME}" hands/astra-sel4-supervisor/target/release/astra-sel4-supervisor >/dev/null; then
+            echo "Home directory path leaked in astra-sel4-supervisor binary!" >&2
+            exit 1
+          fi
+          mkdir -p hands/astra-sel4-supervisor/bin
+          cp hands/astra-sel4-supervisor/target/release/astra-sel4-supervisor hands/astra-sel4-supervisor/bin/astra-sel4-supervisor
+          chmod 755 hands/astra-sel4-supervisor/bin/astra-sel4-supervisor
       # README test/plugin counts must match the repo, and every path docs/CLAIMS.md cites must exist.
       - name: Check doc counts and CLAIMS paths
         run: node scripts/check-doc-counts.mjs
@@ -315,6 +330,13 @@ jobs:
           mkdir -p hands/astra-vharness-kernel/bin
           cp hands/astra-vharness-kernel/target/release/astra-vharness-kernel hands/astra-vharness-kernel/bin/astra-vharness-kernel
           chmod 755 hands/astra-vharness-kernel/bin/astra-vharness-kernel
+      - name: Build native Rust astra-sel4-supervisor binary the unit tests run
+        run: |
+          export RUSTFLAGS="--remap-path-prefix=${PWD}=/astra-src --remap-path-prefix=${HOME}=/astra-home"
+          cargo build --release --offline --locked --manifest-path hands/astra-sel4-supervisor/Cargo.toml
+          mkdir -p hands/astra-sel4-supervisor/bin
+          cp hands/astra-sel4-supervisor/target/release/astra-sel4-supervisor hands/astra-sel4-supervisor/bin/astra-sel4-supervisor
+          chmod 755 hands/astra-sel4-supervisor/bin/astra-sel4-supervisor
 
       - run: npm ci
       # Before the tests: tests/noUnreferencedModules.test.ts checks the build output, and in CI on
@@ -378,6 +400,24 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           New-Item -ItemType Directory -Force -Path hands/astra-vharness-kernel/bin | Out-Null
           Copy-Item -Force hands/astra-vharness-kernel/target/release/astra-vharness-kernel.exe hands/astra-vharness-kernel/bin/astra-vharness-kernel.exe
+      - name: Build, no_std-check, test & smoke-test native Rust astra-sel4-supervisor (Windows)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $env:RUSTFLAGS = "--remap-path-prefix=$($PWD.Path)=/astra-src --remap-path-prefix=$($env:USERPROFILE)=/astra-home"
+          cargo check --lib --no-default-features --offline --locked --manifest-path hands/astra-sel4-supervisor/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --offline --locked --manifest-path hands/astra-sel4-supervisor/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release --offline --locked --manifest-path hands/astra-sel4-supervisor/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./hands/astra-sel4-supervisor/target/release/astra-sel4-supervisor.exe health
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./hands/astra-sel4-supervisor/target/release/astra-sel4-supervisor.exe bench --trials 200
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force -Path hands/astra-sel4-supervisor/bin | Out-Null
+          Copy-Item -Force hands/astra-sel4-supervisor/target/release/astra-sel4-supervisor.exe hands/astra-sel4-supervisor/bin/astra-sel4-supervisor.exe
       - name: Check ROLLING_MODEL_CATALOG revision-SHA and SPDX license pins
         run: node scripts/check-catalog-pins.mjs
       - run: npm run typecheck
@@ -446,6 +486,16 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           New-Item -ItemType Directory -Force -Path hands/astra-vharness-kernel/bin | Out-Null
           Copy-Item -Force hands/astra-vharness-kernel/target/release/astra-vharness-kernel.exe hands/astra-vharness-kernel/bin/astra-vharness-kernel.exe
+      - name: Build native Rust astra-sel4-supervisor binary the unit tests run
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $env:RUSTFLAGS = "--remap-path-prefix=$($PWD.Path)=/astra-src --remap-path-prefix=$($env:USERPROFILE)=/astra-home"
+          cargo build --release --offline --locked --manifest-path hands/astra-sel4-supervisor/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force -Path hands/astra-sel4-supervisor/bin | Out-Null
+          Copy-Item -Force hands/astra-sel4-supervisor/target/release/astra-sel4-supervisor.exe hands/astra-sel4-supervisor/bin/astra-sel4-supervisor.exe
       # The first Windows PowerShell (5.1) started on a fresh runner takes 4-9 s to reach its first
       # line, and its first Add-Type 2-4 s more; every later one takes about 0.2 s each. The steps
       # above use pwsh 7, so powershell.exe was still cold when the first daemon test on each part

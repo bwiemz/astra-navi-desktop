@@ -3,6 +3,7 @@ import type { TapProofTicket } from "../../core/tapProofTickets.ts";
 import {
   VHarnessKernelSupervisor,
   type TapProofTicketGate,
+  type VHarnessSel4EdgeGateView,
 } from "../../core/vharnessKernel.ts";
 import type {
   VHarnessActionResult,
@@ -26,6 +27,7 @@ export interface VHarnessHandlerDeps {
   readonly repoRoot?: string;
   readonly binaryPath?: string | null;
   readonly now?: () => number;
+  readonly getSel4EdgeGate?: () => VHarnessSel4EdgeGateView | null;
 }
 
 export interface VHarnessController {
@@ -52,6 +54,7 @@ export function createVHarnessHandlers(deps: VHarnessHandlerDeps): VHarnessContr
     ...(deps.repoRoot !== undefined ? { repoRoot: deps.repoRoot } : {}),
     ...(deps.binaryPath !== undefined ? { binaryPath: deps.binaryPath } : {}),
     ...(deps.now ? { now: deps.now } : {}),
+    ...(deps.getSel4EdgeGate ? { getSel4EdgeGate: deps.getSel4EdgeGate } : {}),
   });
 
   const syncEnc = (): VHarnessKernelSupervisor => {

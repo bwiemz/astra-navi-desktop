@@ -403,6 +403,17 @@ export interface TapProofTicketGate {
   }): Promise<void>;
 }
 
+export interface VHarnessSel4EdgeGateView {
+  isPolicyHalted(): boolean;
+  getHaltStatus(): {
+    readonly halted: boolean;
+    readonly code: string;
+    readonly reason: string;
+    readonly haltEpoch: number;
+  };
+  recordTier3BlockedByHalt?(req: { readonly toolName: string; readonly targetPath: string }): Promise<void>;
+}
+
 export interface VHarnessSupervisorOptions {
   readonly dataDir: string;
   readonly repoRoot?: string;
@@ -410,6 +421,7 @@ export interface VHarnessSupervisorOptions {
   readonly encryptedStore?: EncryptedStore | null;
   readonly isLocked?: () => boolean;
   readonly now?: () => number;
+  readonly getSel4EdgeGate?: () => VHarnessSel4EdgeGateView | null;
 }
 
 function percentile(sorted: readonly number[], p: number): number {
@@ -478,6 +490,7 @@ export class VHarnessKernelSupervisor implements TapProofTicketGate {
   private readonly explicitBinaryPath?: string | null;
   private readonly isLockedFn: () => boolean;
   private readonly now: () => number;
+  private getSel4EdgeGate?: () => VHarnessSel4EdgeGateView | null;
   private readonly issuer: TapProofTicketIssuer;
   private readonly auditStore: VHarnessAuditStore;
 
@@ -512,6 +525,7 @@ export class VHarnessKernelSupervisor implements TapProofTicketGate {
     this.explicitBinaryPath = options.binaryPath;
     this.isLockedFn = options.isLocked ?? (() => false);
     this.now = options.now ?? Date.now;
+    this.getSel4EdgeGate = options.getSel4EdgeGate;
     this.issuer = new TapProofTicketIssuer({ now: this.now });
     this.auditStore = new VHarnessAuditStore({
       dataDir: options.dataDir,
@@ -521,6 +535,11 @@ export class VHarnessKernelSupervisor implements TapProofTicketGate {
 
   setEncryptedStore(enc: EncryptedStore | null): void {
     this.auditStore.setEncryptedStore(enc);
+  }
+
+  /** Connects the live v9.2 `Sel4EdgeSupervisor` halt gate to Tier-3 authorization. */
+  setSel4EdgeGate(getter: (() => VHarnessSel4EdgeGateView | null) | undefined): void {
+    this.getSel4EdgeGate = getter;
   }
 
   getIssuer(): TapProofTicketIssuer {
@@ -856,6 +875,45 @@ export class VHarnessKernelSupervisor implements TapProofTicketGate {
           allowed: false,
           code: "ERR_VAULT_LOCKED",
           reason: "Encrypted vault is locked; TAP proof tickets are refused fail-closed.",
+          ticket: null,
+          kernelLatencyMs: null,
+          totalCheckMs,
+        };
+      }
+
+      // Live v9.2 seL4 Edge Supervisor Policy Halt gate: fail closed on Tier-3 / edge actions
+      // whenever the isolated edge supervisor has latched a Policy Halt until Owner clears it.
+      const sel4Gate = this.getSel4EdgeGate?.() ?? null;
+      if (sel4Gate && sel4Gate.isPolicyHalted()) {
+        const halt = sel4Gate.getHaltStatus();
+        const totalCheckMs = Number((performance.now() - t0).toFixed(4));
+        const haltReason = `Blocked by seL4 Edge Supervisor Policy Halt (${halt.code}, epoch ${halt.haltEpoch}): ${halt.reason}`;
+        const auditEntry: VHarnessTicketAuditEntryView = {
+          auditId: `aud-${randomUUID().slice(0, 12)}`,
+          ticketId: "blocked-sel4-policy-halt",
+          timestampMs: this.now(),
+          source: req.source,
+          toolName: req.toolName.slice(0, 128),
+          targetPath: req.targetPath.slice(0, 256),
+          tier,
+          epoch: req.epoch ?? this.state.epoch,
+          turnId: req.turnId ?? this.state.activeTurnId,
+          allowed: false,
+          code: "SEL4_EDGE_POLICY_HALT",
+          reason: haltReason,
+          ctrace,
+          specHashMatched: true,
+          kernelLatencyMs: null,
+          totalCheckMs,
+        };
+        await this.auditStore.recordTicketAudit(auditEntry).catch(() => undefined);
+        await sel4Gate
+          .recordTier3BlockedByHalt?.({ toolName: req.toolName, targetPath: req.targetPath })
+          .catch(() => undefined);
+        return {
+          allowed: false,
+          code: "SEL4_EDGE_POLICY_HALT",
+          reason: haltReason,
           ticket: null,
           kernelLatencyMs: null,
           totalCheckMs,

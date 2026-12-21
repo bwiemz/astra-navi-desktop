@@ -48,6 +48,35 @@ const REDACTED_GPU = {
   probedAtMs: null,
 };
 
+const REDACTED_TB5_RDMA = {
+  hostStatus: "unavailable_on_host" as const,
+  protocol: "mlx-jaccl-tb5-mtls/1",
+  zeroPythonEnforced: true,
+  platform: process.platform,
+  arch: process.arch,
+  hasAppleSilicon: process.platform === "darwin" && process.arch === "arm64",
+  hasThunderbolt5: false,
+  hasRdmaVerbs: false,
+  hasNativeMlxCpp: false,
+  maxTheoreticalBandwidthGbps: 0,
+  hostReason: "Redacted while encrypted vault is locked.",
+  topology: "unconfigured" as const,
+  collective: "none" as const,
+  worldSize: 0,
+  configuredTb5Peers: 0,
+  healthyTb5Peers: 0,
+  tensorParallelDegree: 0,
+  hasSamples: false,
+  lastAllReduceLatencyMs: null,
+  lastConnectLatencyMs: null,
+  lastNegotiatedGroup: null,
+  totalDispatches: 0,
+  totalFailovers: 0,
+  totalPinRefusals: 0,
+  totalPqcDowngradeRefusals: 0,
+  probedAtMs: null,
+};
+
 function redact(snap: HomeClusterSnapshotView): HomeClusterSnapshotView {
   return {
     ...snap,
@@ -55,6 +84,7 @@ function redact(snap: HomeClusterSnapshotView): HomeClusterSnapshotView {
     mode: "local_only",
     modeNotice: "Locked — Home Cluster Topology Redacted.",
     localGpu: REDACTED_GPU,
+    tb5Rdma: REDACTED_TB5_RDMA,
     nodes: [],
     lastFailover: null,
     checkpoint: { ...snap.checkpoint, turnCount: 0, lastTurnId: null, lastRecoveredTurnId: null },
@@ -71,6 +101,7 @@ function fallbackSnapshot(config: ConfigStore, locked: boolean): HomeClusterSnap
     requiredGroup: "X25519MLKEM768",
     runtimePqcSupported: false,
     localGpu: REDACTED_GPU,
+    tb5Rdma: REDACTED_TB5_RDMA,
     nodes: [],
     checkpoint: {
       sealedFile: "cluster-failover.enc",
@@ -160,6 +191,12 @@ export function createHomeClusterIpc(deps: HomeClusterIpcDeps): HomeClusterIpcCo
     ipcMain.handle(HOME_CLUSTER_IPC_CHANNELS.probeLocalGpu, (event) => {
       assertWorkbenchWindow(event);
       return mutate("probing local host GPU telemetry", "homeCluster.probeLocalGpu", {}, (c) => c.probeLocalGpu());
+    });
+    ipcMain.handle(HOME_CLUSTER_IPC_CHANNELS.probeTb5Host, (event) => {
+      assertWorkbenchWindow(event);
+      return mutate("probing local TB5 RDMA / JACCL host capability", "homeCluster.probeTb5Host", {}, (c) =>
+        c.probeTb5Host(),
+      );
     });
     ipcMain.handle(HOME_CLUSTER_IPC_CHANNELS.recordThermalEvent, (event, rawNodeId: unknown) => {
       assertWorkbenchWindow(event);

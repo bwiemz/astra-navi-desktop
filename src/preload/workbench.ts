@@ -149,6 +149,12 @@ import type {
   SharedGroundEditRequest,
   SharedGroundUpsertRequest,
 } from "../shared/v91CausalGroundIpc.ts";
+import type {
+  Sel4EdgeActionResult,
+  Sel4EdgeClearHaltRequest,
+  Sel4EdgeSnapshotView,
+  Sel4EdgeWorkbenchBridge,
+} from "../shared/v92Sel4EdgeIpc.ts";
 import { WORKBENCH_TABS, type WorkbenchBridge, type WorkbenchTab } from "../shared/workbench.ts";
 
 const VALID_TABS = new Set<string>(WORKBENCH_TABS.map((t) => t.id));
@@ -477,6 +483,8 @@ const homeCluster: HomeClusterWorkbenchBridge = {
     ipcRenderer.invoke("home-cluster:probe-peer", peerId) as Promise<HomeClusterActionResult>,
   probeLocalGpu: () =>
     ipcRenderer.invoke("home-cluster:probe-local-gpu") as Promise<HomeClusterActionResult>,
+  probeTb5Host: () =>
+    ipcRenderer.invoke("home-cluster:probe-tb5-host") as Promise<HomeClusterActionResult>,
   recordThermalEvent: (nodeId: string) =>
     ipcRenderer.invoke("home-cluster:record-thermal-event", nodeId) as Promise<HomeClusterActionResult>,
   resetCircuit: (nodeId: string) =>
@@ -582,6 +590,20 @@ const causalGround: CausalGroundWorkbenchBridge = {
     ipcRenderer.invoke("causal-ground:run-self-test") as Promise<CausalGroundActionResult>,
 };
 
+const sel4Edge: Sel4EdgeWorkbenchBridge = {
+  getSnapshot: () => ipcRenderer.invoke("sel4-edge:snapshot") as Promise<Sel4EdgeSnapshotView>,
+  probeSupervisor: () =>
+    ipcRenderer.invoke("sel4-edge:probe-supervisor") as Promise<Sel4EdgeActionResult>,
+  sendHeartbeat: () =>
+    ipcRenderer.invoke("sel4-edge:send-heartbeat") as Promise<Sel4EdgeActionResult>,
+  triggerPolicyHalt: (reason?: string) =>
+    ipcRenderer.invoke("sel4-edge:trigger-policy-halt", reason) as Promise<Sel4EdgeActionResult>,
+  clearPolicyHalt: (request: Sel4EdgeClearHaltRequest) =>
+    ipcRenderer.invoke("sel4-edge:clear-policy-halt", request) as Promise<Sel4EdgeActionResult>,
+  runSelfTest: () =>
+    ipcRenderer.invoke("sel4-edge:run-self-test") as Promise<Sel4EdgeActionResult>,
+};
+
 const workbench: WorkbenchBridge = {
   missionControl,
   studioTools,
@@ -600,6 +622,7 @@ const workbench: WorkbenchBridge = {
   vharness,
   projectLoraDgm,
   causalGround,
+  sel4Edge,
   onSelectTab: (cb: (tab: WorkbenchTab) => void) => {
     const listener = (_event: Electron.IpcRendererEvent, tab: string): void => {
       if (VALID_TABS.has(tab)) cb(tab as WorkbenchTab);
@@ -632,3 +655,4 @@ contextBridge.exposeInMainWorld("whiteBoxProbesControl", whiteBoxProbes);
 contextBridge.exposeInMainWorld("vharnessControl", vharness);
 contextBridge.exposeInMainWorld("projectLoraDgmControl", projectLoraDgm);
 contextBridge.exposeInMainWorld("causalGroundControl", causalGround);
+contextBridge.exposeInMainWorld("sel4EdgeControl", sel4Edge);

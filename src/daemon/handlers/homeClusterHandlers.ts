@@ -26,6 +26,7 @@ import {
   probeGgmlRpcViaLoopbackTunnel,
   validateClusterBackendConfig,
 } from "../../core/primaClusterAdapter.ts";
+import { Tb5RdmaBridge } from "../../core/tb5RdmaBridge.ts";
 import { nvidiaSmiProgram } from "../../core/windowsPrograms.ts";
 import {
   HOME_CLUSTER_LOCAL_ONLY_NOTICE,
@@ -72,11 +73,13 @@ export interface HomeClusterHandlerDeps {
 export interface HomeClusterController {
   getFailoverController(): ClusterFailoverController;
   getFabric(): HomeClusterFabricManager;
+  getTb5RdmaBridge(): Tb5RdmaBridge;
   getSnapshot(): Promise<HomeClusterSnapshotView>;
   addPeer(request: HomeClusterAddPeerRequest): Promise<HomeClusterActionResult>;
   removePeer(peerId: string): Promise<HomeClusterActionResult>;
   probePeer(peerId: string): Promise<HomeClusterActionResult>;
   probeLocalGpu(): Promise<HomeClusterActionResult>;
+  probeTb5Host(): Promise<HomeClusterActionResult>;
   recordThermalEvent(nodeId: string): Promise<HomeClusterActionResult>;
   resetCircuit(nodeId: string): Promise<HomeClusterActionResult>;
   registerByoEndpoint(request: HomeClusterByoEndpointRequest): Promise<HomeClusterActionResult>;
@@ -206,6 +209,12 @@ export function createHomeClusterHandlers(deps: HomeClusterHandlerDeps): HomeClu
     isHandsOff: () => deps.config.value.handsOff === true,
     now,
   });
+  const tb5Bridge = new Tb5RdmaBridge({
+    isLocked: deps.isLocked,
+    isHandsOff: () => deps.config.value.handsOff === true,
+    now,
+  });
+  fabric.setTb5RdmaBridge(tb5Bridge);
   const tunnels = new LlamaRpcTunnelManager({ now });
   const peerTelemetry = new Map<string, PeerRuntimeTelemetry>();
   let localGpu: HomeClusterLocalGpuView = emptyLocalGpu();
@@ -224,6 +233,7 @@ export function createHomeClusterHandlers(deps: HomeClusterHandlerDeps): HomeClu
   };
 
   const getFabric = (): HomeClusterFabricManager => fabric;
+  const getTb5RdmaBridge = (): Tb5RdmaBridge => tb5Bridge;
   const handsOff = (): boolean => deps.config.value.handsOff === true;
 
   const loadPeersAndHealth = async (): Promise<{
@@ -269,6 +279,7 @@ export function createHomeClusterHandlers(deps: HomeClusterHandlerDeps): HomeClu
         mode: "local_only",
         modeNotice: "Locked — Home Cluster Topology Redacted.",
         localGpu: emptyLocalGpu(),
+        tb5Rdma: tb5Bridge.buildSnapshotView([], new Map(), new Set(), true),
         nodes: [],
         checkpoint,
         lastFailover: null,
@@ -276,9 +287,11 @@ export function createHomeClusterHandlers(deps: HomeClusterHandlerDeps): HomeClu
     }
 
     const { peers, health } = await loadPeersAndHealth();
+    const healthyPeerIds = new Set<string>();
     const nodes: HomeClusterNodeView[] = peers.map((p) => {
       const h = health.get(p.id);
       const t = peerTelemetry.get(p.id);
+      if (t?.healthy === true) healthyPeerIds.add(p.id);
       return {
         id: p.id,
         label: p.label,
@@ -318,6 +331,7 @@ export function createHomeClusterHandlers(deps: HomeClusterHandlerDeps): HomeClu
       mode,
       modeNotice,
       localGpu,
+      tb5Rdma: tb5Bridge.buildSnapshotView(peers, health, healthyPeerIds, false),
       nodes,
       checkpoint,
       lastFailover: ctrl?.getLastFailoverSummary() ?? null,
@@ -422,10 +436,16 @@ export function createHomeClusterHandlers(deps: HomeClusterHandlerDeps): HomeClu
 
     const startedAt = performance.now();
     if (peer.backend === "llama-server" || peer.backend === "mlx-distributed-byo" || peer.backend === "exo-external-byo") {
-      const probe = await probeOpenAiPinnedPqcPeer(
-        { id: peer.id, host: peer.host, port: peer.port, certPinSha256: peer.certPinSha256 },
-        3_000,
-      );
+      const probe =
+        peer.backend === "mlx-distributed-byo"
+          ? await tb5Bridge.probePeer(
+              { id: peer.id, host: peer.host, port: peer.port, certPinSha256: peer.certPinSha256 },
+              3_000,
+            )
+          : await probeOpenAiPinnedPqcPeer(
+              { id: peer.id, host: peer.host, port: peer.port, certPinSha256: peer.certPinSha256 },
+              3_000,
+            );
       peerTelemetry.set(peer.id, {
         healthy: probe.ok,
         negotiatedGroup: probe.negotiatedGroup,
@@ -501,6 +521,18 @@ export function createHomeClusterHandlers(deps: HomeClusterHandlerDeps): HomeClu
       ? `${localGpu.gpuName} (${localGpu.vramFreeMb}/${localGpu.vramTotalMb} MB free, temp ${localGpu.gpuTempC ?? "unknown"} °C, ${localGpu.computeBackend})`
       : `No discrete GPU detected (${localGpu.computeBackend}, source=${localGpu.source})`;
     return result(true, "LOCAL_GPU_PROBED", `Probed real local host hardware: ${desc}.`);
+  };
+
+  const probeTb5Host = async (): Promise<HomeClusterActionResult> => {
+    if (deps.isLocked()) {
+      return result(false, "VAULT_LOCKED", "Refused TB5 RDMA host probe: screen or vault is locked.");
+    }
+    const probe = tb5Bridge.probeHost();
+    return result(
+      true,
+      probe.available ? "TB5_RDMA_ACTIVE" : "TB5_RDMA_UNAVAILABLE_ON_HOST",
+      `TB5 RDMA/JACCL host status=${probe.hostStatus} (${probe.platform}/${probe.arch}, zeroPython=true): ${probe.reason}`,
+    );
   };
 
   const recordThermalEvent = async (nodeId: string): Promise<HomeClusterActionResult> => {
@@ -625,6 +657,7 @@ export function createHomeClusterHandlers(deps: HomeClusterHandlerDeps): HomeClu
   const releaseLockedCaches = (): void => {
     void fabric.killAll("vault-locked").catch(() => undefined);
     void tunnels.onPrivacyBoundary("screen-lock").catch(() => undefined);
+    tb5Bridge.releaseLockedCaches();
     peerTelemetry.clear();
     localGpu = emptyLocalGpu();
     failover?.releaseLockedCaches();
@@ -633,6 +666,7 @@ export function createHomeClusterHandlers(deps: HomeClusterHandlerDeps): HomeClu
   const dispose = async (): Promise<void> => {
     await fabric.killAll("home-cluster-dispose").catch(() => undefined);
     await tunnels.onPrivacyBoundary("revoked").catch(() => undefined);
+    tb5Bridge.dispose();
     peerTelemetry.clear();
     failover?.releaseLockedCaches();
   };
@@ -644,6 +678,7 @@ export function createHomeClusterHandlers(deps: HomeClusterHandlerDeps): HomeClu
     "homeCluster.removePeer": async (p) => removePeer(str(p["peerId"]) || str(p["nodeId"])),
     "homeCluster.probePeer": async (p) => probePeer(str(p["peerId"]) || str(p["nodeId"])),
     "homeCluster.probeLocalGpu": async () => probeLocalGpu(),
+    "homeCluster.probeTb5Host": async () => probeTb5Host(),
     "homeCluster.recordThermalEvent": async (p) => recordThermalEvent(str(p["nodeId"])),
     "homeCluster.resetCircuit": async (p) => resetCircuit(str(p["nodeId"])),
     "homeCluster.registerByoEndpoint": async (p) => registerByoEndpoint(p as HomeClusterByoEndpointRequest),
@@ -653,11 +688,13 @@ export function createHomeClusterHandlers(deps: HomeClusterHandlerDeps): HomeClu
   return {
     getFailoverController,
     getFabric,
+    getTb5RdmaBridge,
     getSnapshot,
     addPeer,
     removePeer,
     probePeer,
     probeLocalGpu,
+    probeTb5Host,
     recordThermalEvent,
     resetCircuit,
     registerByoEndpoint,

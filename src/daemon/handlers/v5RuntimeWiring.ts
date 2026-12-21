@@ -91,6 +91,7 @@ import {
   createCausalGroundHandlers,
   type CausalGroundController,
 } from "./causalGroundHandlers.ts";
+import { createSel4EdgeHandlers, type Sel4EdgeController } from "./sel4EdgeHandlers.ts";
 import {
   createVisionVpiHandlers,
   type VisionVpiController,
@@ -161,6 +162,7 @@ export interface V5RuntimeHandlers {
   readonly vharness: VHarnessController;
   readonly projectLoraDgm: ProjectLoraDgmController;
   readonly causalGround: CausalGroundController;
+  readonly sel4Edge: Sel4EdgeController;
   buildRpcHandlers(): Record<string, DaemonRpcHandler>;
 }
 
@@ -314,10 +316,16 @@ export function createV5RuntimeHandlers(deps: V5RuntimeWiringDeps): V5RuntimeHan
     getEncryptedStore: deps.getEncryptedStore,
     isLocked: deps.isLocked,
   });
+  const sel4Edge = createSel4EdgeHandlers({
+    dataPath: deps.dataPath,
+    getEncryptedStore: deps.getEncryptedStore,
+    isLocked: deps.isLocked,
+  });
   const vharness = createVHarnessHandlers({
     dataPath: deps.dataPath,
     getEncryptedStore: deps.getEncryptedStore,
     isLocked: deps.isLocked,
+    getSel4EdgeGate: () => sel4Edge.getPolicyGate(),
   });
   const causalGround = createCausalGroundHandlers({
     config: deps.config,
@@ -371,6 +379,7 @@ export function createV5RuntimeHandlers(deps: V5RuntimeWiringDeps): V5RuntimeHan
     vharness,
     projectLoraDgm,
     causalGround,
+    sel4Edge,
     buildRpcHandlers: () => ({
       ...roomProtocols.buildRpcHandlers(),
       ...worldProactivity.buildRpcHandlers(),
@@ -393,6 +402,7 @@ export function createV5RuntimeHandlers(deps: V5RuntimeWiringDeps): V5RuntimeHan
       ...vharness.buildRpcHandlers(),
       ...projectLoraDgm.buildRpcHandlers(),
       ...causalGround.buildRpcHandlers(),
+      ...sel4Edge.buildRpcHandlers(),
     }),
   };
 }

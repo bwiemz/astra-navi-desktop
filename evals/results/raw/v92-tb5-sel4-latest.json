@@ -1,0 +1,60 @@
+{
+  "schemaVersion": 1,
+  "phase": "v9.2-track-2",
+  "claimId": "CLM-217",
+  "measuredAtIso": "2026-12-21T03:47:07.414Z",
+  "commitSha": "7f2b6a20",
+  "host": {
+    "platform": "linux",
+    "arch": "x64",
+    "nodeVersion": "v24.19.0"
+  },
+  "tb5RdmaBridge": {
+    "hostStatus": "unavailable_on_host",
+    "zeroPythonEnforced": true,
+    "pythonSpawnRefusalCode": "TB5_PYTHON_SPAWN_REFUSED",
+    "pinnedStreamNegotiatedGroup": "X25519MLKEM768",
+    "pinnedStreamExpectedGroup": "X25519MLKEM768",
+    "pinnedStreamLatencyMs": 5.27,
+    "mitmRefusalCode": "MITM_CERT_PIN_MISMATCH",
+    "mitmApplicationBytesLeaked": 0,
+    "mitmFailoverMs": 0.01,
+    "mitmWithin2sTarget": true,
+    "downgradeRefusalCode": "PQC_TLS_DOWNGRADE",
+    "downgradeApplicationBytesLeaked": 0,
+    "downgradeFailoverMs": 0.02,
+    "downgradeWithin2sTarget": true
+  },
+  "sel4EdgeSupervisor": {
+    "hostBridgeStatus": "host_bridge_verified",
+    "hardwareBoardStatus": "hardware_board_not_attached",
+    "microkitSdfPresent": true,
+    "microkitPdPresent": true,
+    "noStdCore": true,
+    "zeroUnsafe": true,
+    "gplFreeLicense": "Apache-2.0",
+    "rustCore200TrialBench": {
+      "halts_enforced": 200,
+      "max_ms": 0.006,
+      "mean_ms": 0.0018,
+      "p50_ms": 0.0018,
+      "p95_ms": 0.002,
+      "p99_ms": 0.0032,
+      "trials": 200,
+      "within_5ms_budget": true
+    },
+    "stdioRpc40TrialHalts": {
+      "trials": 40,
+      "haltsEnforced": 40,
+      "p50Ms": 0.0453,
+      "p95Ms": 0.0732,
+      "within5msBudget": true
+    },
+    "vharnessTier3BlockedCode": "SEL4_EDGE_POLICY_HALT",
+    "vharnessTier3BlockedAllowed": false,
+    "vharnessTier3ResumedAllowed": true,
+    "coldBootWrites": 0,
+    "plaintextLeakDetected": false
+  },
+  "allGatesPassed": true
+}

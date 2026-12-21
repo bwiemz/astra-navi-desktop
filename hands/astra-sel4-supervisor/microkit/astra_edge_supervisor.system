@@ -1,0 +1,83 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Astra Navi Desktop (v9.2 Track 2) — seL4 Microkit System Description Format (SDF)
+  Target hardware: Dedicated ARM64 (aarch64) / RISC-V (riscv64) companion hub or
+  desktop robotics controller board running seL4 + seL4/microkit (BSD-2-Clause).
+
+  License boundary: Original Apache-2.0 SDF manifest authored for Astra Navi Desktop.
+  Zero GPL-2.0-only seL4 kernel source is bundled in this repository; users building
+  a dedicated board image supply an external seL4 Microkit SDK at board-build time.
+
+  Spatial isolation guarantees:
+  - `host_bridge_untrusted` (priority 100) terminates host USB/UART/Ethernet framing
+    and can ONLY write into `host_to_supervisor_ring` (never into actuator rings or
+    the read-only signing key page).
+  - `astra_policy_supervisor` (priority 254) executes `microkit/pd_entry.rs` ->
+    `astra_sel4_supervisor::policy_pd` (pure no_std, zero unsafe, zero heap) with
+    read-only access to `supervisor_key_ro`, read-only access to `host_to_supervisor_ring`,
+    and exclusive write access to `supervisor_to_actuator_ring` + hard-halt channel 4.
+  - `watchdog_timer_drv` (priority 255) delivers deterministic hardware timer ticks
+    on channel 2 so stale or crashed host OSes trigger `< 5 ms` Policy Halt.
+  - `actuator_driver` (priority 200) drives physical outputs ONLY from verified frames
+    in `supervisor_to_actuator_ring` and immediately enters compliant safe-brake on
+    channel 4 halt notification.
+-->
+<system>
+    <!-- Bounded shared-memory ring buffers (4 KiB pages, strict directional permissions) -->
+    <memory_region name="host_to_supervisor_ring" size="0x1000" />
+    <memory_region name="supervisor_to_host_ring" size="0x1000" />
+    <memory_region name="supervisor_to_actuator_ring" size="0x1000" />
+    <!-- Provisioned at board image creation with the device's 256-bit HMAC root key -->
+    <memory_region name="supervisor_key_ro" size="0x1000" />
+
+    <!-- 1. Untrusted Host Transport Bridge (USB-CDC / UART / LAN framing) -->
+    <protection_domain name="host_bridge_untrusted" priority="100" budget="500" period="1000">
+        <program_image path="host_bridge_untrusted.elf" />
+        <map mr="host_to_supervisor_ring" vaddr="0x2000000" perms="rw" cached="true" setvar_vaddr="tx_ring_vaddr" />
+        <map mr="supervisor_to_host_ring" vaddr="0x2001000" perms="r" cached="true" setvar_vaddr="rx_ring_vaddr" />
+    </protection_domain>
+
+    <!-- 2. High-Priority Deterministic Policy Protection Domain (Rust no_std policy_pd.rs) -->
+    <protection_domain name="astra_policy_supervisor" priority="254" budget="500" period="1000">
+        <program_image path="astra_policy_supervisor.elf" />
+        <map mr="host_to_supervisor_ring" vaddr="0x3000000" perms="r" cached="true" setvar_vaddr="host_rx_vaddr" />
+        <map mr="supervisor_to_host_ring" vaddr="0x3001000" perms="rw" cached="true" setvar_vaddr="host_tx_vaddr" />
+        <map mr="supervisor_to_actuator_ring" vaddr="0x3002000" perms="rw" cached="true" setvar_vaddr="actuator_tx_vaddr" />
+        <map mr="supervisor_key_ro" vaddr="0x3003000" perms="r" cached="true" setvar_vaddr="key_ro_vaddr" />
+    </protection_domain>
+
+    <!-- 3. Hardware Watchdog Timer Driver (monotonic tick notifications) -->
+    <protection_domain name="watchdog_timer_drv" priority="255" budget="200" period="1000">
+        <program_image path="watchdog_timer_drv.elf" />
+    </protection_domain>
+
+    <!-- 4. Isolated Actuator / Robotics Driver (obeys Policy Halt channel 4 unconditionally) -->
+    <protection_domain name="actuator_driver" priority="200" budget="500" period="1000">
+        <program_image path="actuator_driver.elf" />
+        <map mr="supervisor_to_actuator_ring" vaddr="0x4000000" perms="r" cached="true" setvar_vaddr="cmd_rx_vaddr" />
+    </protection_domain>
+
+    <!-- Channel 1: Untrusted host bridge notifies Policy PD of an inbound signed frame -->
+    <channel>
+        <end pd="host_bridge_untrusted" id="1" />
+        <end pd="astra_policy_supervisor" id="1" />
+    </channel>
+
+    <!-- Channel 2: Hardware watchdog timer notifies Policy PD on monotonic tick -->
+    <channel>
+        <end pd="watchdog_timer_drv" id="2" />
+        <end pd="astra_policy_supervisor" id="2" />
+    </channel>
+
+    <!-- Channel 3: Policy PD notifies Actuator Driver of a verified in-envelope frame -->
+    <channel>
+        <end pd="astra_policy_supervisor" id="3" />
+        <end pd="actuator_driver" id="3" />
+    </channel>
+
+    <!-- Channel 4: Policy PD asserts immediate fail-closed Policy Halt to Actuator Driver -->
+    <channel>
+        <end pd="astra_policy_supervisor" id="4" />
+        <end pd="actuator_driver" id="4" />
+    </channel>
+</system>

@@ -883,6 +883,16 @@ export interface HomeClusterFabricManagerOptions {
  * - Quarantine of unauthenticated mDNS `fp=` hints (never trusted as certificate pins).
  * - Instant privacy kill-switch (`onPrivacyBoundary` / `killAll`) destroying all sockets in `< 100 ms`.
  */
+export interface HomeClusterTb5RdmaLink {
+  probeHost(): {
+    readonly hostStatus: "rdma_active" | "unavailable_on_host";
+    readonly available: boolean;
+    readonly reason: string;
+  };
+  releaseLockedCaches(): void;
+  dispose(): void;
+}
+
 export class HomeClusterFabricManager implements DistributedInferenceFabric {
   readonly fabricId: string;
   readonly profile: HomeClusterTransportProfile;
@@ -895,6 +905,7 @@ export class HomeClusterFabricManager implements DistributedInferenceFabric {
   private readonly isHandsOffFn?: () => boolean;
   private readonly now: () => number;
   private readonly exoHardwareOverrides?: Parameters<typeof probeExoTb5RdmaCapability>[0];
+  private tb5RdmaBridge: HomeClusterTb5RdmaLink | null = null;
   private locked = false;
   private revoked = false;
   private lockReason: string | null = null;
@@ -1132,6 +1143,15 @@ export class HomeClusterFabricManager implements DistributedInferenceFabric {
 
   probeExoTb5Hardware(): ExoTb5RdmaHardwareProbe {
     return probeExoTb5RdmaCapability(this.exoHardwareOverrides);
+  }
+
+  /** Attaches the v9.2 zero-Python `mlx.distributed`/JACCL TB5 RDMA bridge alongside `prima.cpp`. */
+  setTb5RdmaBridge(bridge: HomeClusterTb5RdmaLink | null): void {
+    this.tb5RdmaBridge = bridge;
+  }
+
+  getTb5RdmaBridge(): HomeClusterTb5RdmaLink | null {
+    return this.tb5RdmaBridge;
   }
 
   /** Probes a single pinned peer over pre-transmit pinned mTLS and updates health status. */

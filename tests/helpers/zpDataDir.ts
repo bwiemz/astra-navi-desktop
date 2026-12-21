@@ -878,6 +878,10 @@ export const SEALED_FILES: readonly (readonly [string, string])[] = [
     "causal-ground",
     "her local-only encrypted SQLite Shared-Ground ledger, empirical CausalCompose tool-effect graph, Selective CMI audit log, and anti-deskilling Agency telemetry (0 outbound bytes)",
   ],
+  [
+    "sel4-edge-supervisor",
+    "her machine-local encrypted seL4 Microkit Rust edge safety supervisor policy-halt latch and rejection audit ledger",
+  ],
   ["skill-evolution-ledger", "her local-only Ed25519-signed evolved skill generation ledger"],
   ["skill-evolution-signing-key", "her local-only Ed25519 key for signing evolved skill generations"],
   ["durable-execution", "her durable job queue and workflow execution checkpoints"],
