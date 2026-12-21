@@ -370,18 +370,27 @@ export function buildLlamaServerLaunchPlan(
   } => {
     const out = [...baseArgs];
     const overrides: string[] = [];
-    if (activeExecutionEngineProfile === "lumine2-streaming") {
-      if (!out.includes("--parallel") && !out.includes("-np")) {
+    if (
+      activeExecutionEngineProfile === "lumine2-streaming" ||
+      activeExecutionEngineProfile === "mamba3-mimo-optin" ||
+      activeExecutionEngineProfile === "titans-shadow-optin" ||
+      activeExecutionEngineProfile === "huginn-looped-optin"
+    ) {
+      if (
+        activeExecutionEngineProfile === "lumine2-streaming" &&
+        !out.includes("--parallel") &&
+        !out.includes("-np")
+      ) {
         out.push("--parallel", "2");
         overrides.push("--parallel", "2");
       }
       for (let i = 0; i < eePlan.args.length; i += 1) {
         const flag = eePlan.args[i];
         if (!flag) continue;
-        if (flag === "--warmup") {
-          if (!out.includes("--warmup")) {
-            out.push("--warmup");
-            overrides.push("--warmup");
+        if (flag === "--warmup" || flag === "--mamba-mimo" || flag === "--titans-lmm") {
+          if (!out.includes(flag)) {
+            out.push(flag);
+            overrides.push(flag);
           }
           continue;
         }

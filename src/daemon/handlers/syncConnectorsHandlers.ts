@@ -13,6 +13,7 @@ import {
   type CausalGroundErasureSurface,
   type ErasureCascadeExecutionResult,
   type ErasureCascadeReceipt,
+  type FastWeightShadowErasureSurface,
   type SpatialObjectMemoryErasureSurface,
 } from "../../core/erasureCascade.ts";
 import type { GameWatch } from "../../core/gameWatch.ts";
@@ -138,6 +139,7 @@ export interface SyncConnectorsHandlerDeps {
   getProjectLoraAdapters?: () => ProjectLoraAdapterManager | null;
   getSpatialObjectMemory?: () => SpatialObjectMemoryErasureSurface | null;
   getCausalGround?: () => CausalGroundErasureSurface | null;
+  getFastWeightShadow?: () => FastWeightShadowErasureSurface | null;
   getLessons?: () => LessonsStore | null;
   getSkillLoader: () => SkillMdLoader | null;
   getImportedSkillRecord: () => ImportedSkillRecord | null;
@@ -933,6 +935,7 @@ export function createSyncConnectorsHandlers(
         visualEpisodic: deps.getScreenTimeline() ?? null,
         spatialObjectMemory: deps.getSpatialObjectMemory?.() ?? null,
         causalGround: deps.getCausalGround?.() ?? null,
+        fastWeightShadow: deps.getFastWeightShadow?.() ?? null,
       },
     });
   }

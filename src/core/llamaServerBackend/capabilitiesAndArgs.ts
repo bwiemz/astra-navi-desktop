@@ -156,6 +156,9 @@ export function parseLlamaServerHelpOutput(
     supportsMtp: eeFlags.supportsMtp,
     supportsBlockDiffusion: eeFlags.supportsBlockDiffusion,
     supportsRwkv7: false,
+    supportsMamba3Mimo: eeFlags.supportsMamba3Mimo,
+    supportsTitansFastWeight: eeFlags.supportsTitansFastWeight,
+    supportsHuginnLooped: eeFlags.supportsHuginnLooped,
     specTypes: eeFlags.specTypes,
     kvCacheTypes: eeFlags.kvCacheTypes,
   };
@@ -714,6 +717,15 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
         activeSpecType = "ngram-mod";
       }
     }
+  } else if (activeExecutionEngineProfile === "mamba3-mimo-optin") {
+    baseArgs.push("--mamba-mimo");
+    executionEngineLaunchArgOverrides.push("--mamba-mimo");
+  } else if (activeExecutionEngineProfile === "titans-shadow-optin") {
+    baseArgs.push("--titans-lmm");
+    executionEngineLaunchArgOverrides.push("--titans-lmm");
+  } else if (activeExecutionEngineProfile === "huginn-looped-optin") {
+    baseArgs.push("--huginn-loops", "8");
+    executionEngineLaunchArgOverrides.push("--huginn-loops", "8");
   }
 
   const args: string[] = [

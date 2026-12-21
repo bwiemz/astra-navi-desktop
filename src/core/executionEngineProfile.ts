@@ -52,6 +52,9 @@ export const EXECUTION_ENGINE_PROFILE_IDS = [
   "lumine2-streaming",
   "rwkv7-o1-recurrent",
   "block-diffusion-optin",
+  "mamba3-mimo-optin",
+  "titans-shadow-optin",
+  "huginn-looped-optin",
 ] as const;
 export type ExecutionEngineProfileId = (typeof EXECUTION_ENGINE_PROFILE_IDS)[number];
 export const DEFAULT_EXECUTION_ENGINE_PROFILE: ExecutionEngineProfileId = "speculative-ar-default";
@@ -97,6 +100,27 @@ export const EXECUTION_ENGINE_PROFILES: readonly ExecutionEngineProfileDescripto
     optIn: true,
     summary: "Fast-dLLM v2 / LLaDA 2.0 block-cached diffusion; gated by the v8.2 graduation contract.",
   },
+  {
+    id: "mamba3-mimo-optin",
+    label: "Mamba-3 MIMO SSM (opt-in)",
+    paperRef: "arXiv:2603.15569",
+    optIn: true,
+    summary: "Complex-valued Mamba-3 MIMO state-space kernel; requires mainline ggml Mamba-3 support + Apache-2.0 GGUF.",
+  },
+  {
+    id: "titans-shadow-optin",
+    label: "Titans / TTT-E2E Shadow-State (opt-in)",
+    paperRef: "arXiv:2501.00663",
+    optIn: true,
+    summary: "Surprise-gated neural LMM / TTT-E2E fast weights with mandatory IFC-isolated disposable shadow-state rollback.",
+  },
+  {
+    id: "huginn-looped-optin",
+    label: "Huginn Adaptive Looped Depth (opt-in)",
+    paperRef: "arXiv:2502.05171",
+    optIn: true,
+    summary: "Adaptive looped latent-depth reasoning backbone; requires mainline ggml Huginn support + Apache-2.0 GGUF.",
+  },
 ]);
 
 export interface ProfileGate {
@@ -108,6 +132,9 @@ export interface ProfileGate {
 export type ExecutionEngineFallbackCode =
   | "NO_MAINLINE_SERVER_SUPPORT"
   | "RWKV7_UNAVAILABLE"
+  | "MAMBA3_KERNEL_UNAVAILABLE"
+  | "TITANS_KERNEL_UNAVAILABLE"
+  | "HUGINN_KERNEL_UNAVAILABLE"
   | "LUMINE_CAPABILITIES_MISSING"
   | "UNPROBED"
   | null;
@@ -180,6 +207,36 @@ export function resolveExecutionEngine(input: ExecutionEngineResolutionInput): E
             : "Verified rwkv7 GGUF + Apache-2.0 pins (opt-in; tool/memory parity not graduated).",
     },
     { profile: "block-diffusion-optin", selectable: blockDiffusionActive, reason: blockDiffusionGateReason },
+    {
+      profile: "mamba3-mimo-optin",
+      selectable: caps.probed && caps.supportsMamba3Mimo === true,
+      reason: !caps.probed
+        ? "llama-server capabilities not probed yet."
+        : caps.supportsMamba3Mimo === true
+          ? "Mainline ggml Mamba-3 MIMO kernel flags verified on host (opt-in)."
+          : caps.mamba3Reason ??
+            "NO_MAINLINE_SERVER_SUPPORT: upstream ggml Mamba-3 MIMO kernels or Apache-2.0 GGUF unavailable on host.",
+    },
+    {
+      profile: "titans-shadow-optin",
+      selectable: caps.probed && caps.supportsTitansFastWeight === true,
+      reason: !caps.probed
+        ? "llama-server capabilities not probed yet."
+        : caps.supportsTitansFastWeight === true
+          ? "Titans/TTT-E2E fast-weight kernel flags verified on host with IFC shadow-state isolation."
+          : caps.titansReason ??
+            "NO_MAINLINE_SERVER_SUPPORT: upstream ggml Titans/TTT-E2E kernels or Apache-2.0 GGUF unavailable on host.",
+    },
+    {
+      profile: "huginn-looped-optin",
+      selectable: caps.probed && caps.supportsHuginnLooped === true,
+      reason: !caps.probed
+        ? "llama-server capabilities not probed yet."
+        : caps.supportsHuginnLooped === true
+          ? "Mainline ggml Huginn adaptive looped-depth flags verified on host (opt-in)."
+          : caps.huginnReason ??
+            "NO_MAINLINE_SERVER_SUPPORT: upstream ggml Huginn looped-depth kernels or Apache-2.0 GGUF unavailable on host.",
+    },
   ];
   const gate = gates.find((g) => g.profile === input.requested);
   const ok = gate?.selectable === true;
@@ -189,6 +246,12 @@ export function resolveExecutionEngine(input: ExecutionEngineResolutionInput): E
       fallbackCode = caps.supportsBlockDiffusion ? "LUMINE_CAPABILITIES_MISSING" : "NO_MAINLINE_SERVER_SUPPORT";
     } else if (input.requested === "rwkv7-o1-recurrent") {
       fallbackCode = caps.probed ? "RWKV7_UNAVAILABLE" : "UNPROBED";
+    } else if (input.requested === "mamba3-mimo-optin") {
+      fallbackCode = caps.probed ? "MAMBA3_KERNEL_UNAVAILABLE" : "UNPROBED";
+    } else if (input.requested === "titans-shadow-optin") {
+      fallbackCode = caps.probed ? "TITANS_KERNEL_UNAVAILABLE" : "UNPROBED";
+    } else if (input.requested === "huginn-looped-optin") {
+      fallbackCode = caps.probed ? "HUGINN_KERNEL_UNAVAILABLE" : "UNPROBED";
     } else if (input.requested === "lumine2-streaming") {
       fallbackCode = caps.probed ? "LUMINE_CAPABILITIES_MISSING" : "UNPROBED";
     }
@@ -257,6 +320,30 @@ export function resolveExecutionEngineLaunchPlan(
           ? "Mainline llama-server block-diffusion decoding flags active."
           : "Opt-in BYO LAN block-diffusion sidecar active.",
       ],
+    };
+  }
+  if (active === "mamba3-mimo-optin") {
+    return {
+      profile: active,
+      args: ["--mamba-mimo", "-np", "1"],
+      kvCacheType: "mamba3-ssm-complex",
+      notes: ["Mamba-3 complex-valued MIMO SSM kernel active (opt-in; zero decode-latency penalty)."],
+    };
+  }
+  if (active === "titans-shadow-optin") {
+    return {
+      profile: active,
+      args: ["--titans-lmm", "-np", "1"],
+      kvCacheType: "titans-fast-weight-shadow",
+      notes: ["Titans / TTT-E2E fast-weight LMM active behind IFC-isolated shadow-state rollback manager."],
+    };
+  }
+  if (active === "huginn-looped-optin") {
+    return {
+      profile: active,
+      args: ["--huginn-loops", "8"],
+      kvCacheType: kv.kvType,
+      notes: ["Huginn adaptive looped-depth latent reasoning active (opt-in)."],
     };
   }
   return {

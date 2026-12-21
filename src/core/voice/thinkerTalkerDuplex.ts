@@ -16,6 +16,12 @@ import {
 } from "../llamaServerBackend/omniAudio.ts";
 import type { OmniAudioTransportEnvelope } from "../llamaServerBackend/types.ts";
 import {
+  AMBIENT_AUDIO_UNTRUSTED,
+  DualHeadOmniPartitionController,
+  type AcousticBackchannelResult,
+  type OmniAudioTagRecord,
+} from "../dualHeadOmniPartition.ts";
+import {
   buildAudioTaintContext,
   evaluateAudioTaintAction,
   scrubAudioBuffer,
@@ -222,6 +228,7 @@ export interface ThinkerTalkerDuplexOptions {
   readonly getShmemControlPlane?: () => ShmemControlPlane | null;
   readonly shadowIfcTracker?: ShadowIfcTracker;
   readonly sequenceGuard?: ToolSequenceGuard;
+  readonly dualHeadPartition?: DualHeadOmniPartitionController;
   readonly nowMs?: () => number;
 }
 
@@ -249,6 +256,7 @@ export class ThinkerTalkerDuplexCoordinator {
   private readonly getShmemControlPlaneFn: () => ShmemControlPlane | null;
   private readonly shadowIfc: ShadowIfcTracker;
   private readonly sequenceGuard: ToolSequenceGuard;
+  private dualHeadPartition: DualHeadOmniPartitionController;
   private readonly nowMs: () => number;
 
   private lastProbe: DuplexVoiceProbeResult | null = null;
@@ -307,7 +315,33 @@ export class ThinkerTalkerDuplexCoordinator {
     this.getShmemControlPlaneFn = options.getShmemControlPlane ?? (() => fixedPlane);
     this.shadowIfc = options.shadowIfcTracker ?? new ShadowIfcTracker({ mode: "enforced" });
     this.sequenceGuard = options.sequenceGuard ?? new ToolSequenceGuard();
+    this.dualHeadPartition =
+      options.dualHeadPartition ??
+      new DualHeadOmniPartitionController({
+        shadowIfcTracker: this.shadowIfc,
+        sequenceGuard: this.sequenceGuard,
+        nowMs: options.nowMs,
+      });
     this.nowMs = options.nowMs ?? (() => Date.now());
+  }
+
+  /** Returns the live Phase v9.2 Dual-Head Native Omni partition controller attached to this coordinator. */
+  getDualHeadPartition(): DualHeadOmniPartitionController {
+    return this.dualHeadPartition;
+  }
+
+  /** Replaces the attached Dual-Head partition controller (e.g., to share daemon-wide telemetry & vHarness gate). */
+  setDualHeadPartition(controller: DualHeadOmniPartitionController): void {
+    this.dualHeadPartition = controller;
+  }
+
+  /** Emits an allowlisted `< 200 ms` read-only acoustic backchannel cue gated by the active tool barrier. */
+  emitBackchannel(
+    turnId: string,
+    cue: string,
+    prosody?: Partial<ReadOnlyProsodyHint>,
+  ): AcousticBackchannelResult {
+    return this.dualHeadPartition.emitBackchannel(turnId, cue, prosody);
   }
 
   /** Hot-swaps the active real `VoiceBackend` (e.g. when the user changes voice backend in Settings). */
@@ -339,6 +373,11 @@ export class ThinkerTalkerDuplexCoordinator {
   ): DiscreteAudioIntakeRecord {
     const cleanTranscript = withoutSecrets(transcript).trim();
     const risk = classifyAmbientSpeakerRisk(cleanTranscript, hints);
+    const dualTag: OmniAudioTagRecord = this.dualHeadPartition.tagIncomingAudio(
+      turnId,
+      cleanTranscript,
+      hints,
+    );
     const taintSource =
       risk.provenance === "ambient_untrusted" ? "ambient-audio" : "voice-transcription";
     const taint = buildAudioTaintContext(taintSource, new Date(this.nowMs()));
@@ -347,13 +386,13 @@ export class ThinkerTalkerDuplexCoordinator {
         ? {
             integrity: "untrusted_external",
             confidentiality: "public",
-            provenanceChain: ["voice:ambient_untrusted"],
-            taintSources: ["ambient-audio"],
+            provenanceChain: [`omni:${AMBIENT_AUDIO_UNTRUSTED}`, "voice:ambient_untrusted"],
+            taintSources: [AMBIENT_AUDIO_UNTRUSTED, "ambient-audio"],
           }
         : {
             integrity: "derived_trusted",
             confidentiality: "private_local",
-            provenanceChain: ["voice:owner_verified_speech"],
+            provenanceChain: [dualTag.ifcLabel.provenanceChain[0] ?? "voice:owner_verified_speech", "voice:owner_verified_speech"],
             taintSources: ["voice-transcription"],
           };
 
@@ -459,13 +498,18 @@ export class ThinkerTalkerDuplexCoordinator {
       };
     }
 
-    if (provenance === "ambient_untrusted" || req.intake.taint.source === "ambient-audio") {
+    if (
+      provenance === "ambient_untrusted" ||
+      req.intake.taint.source === "ambient-audio" ||
+      req.intake.ifcLabel.taintSources.includes(AMBIENT_AUDIO_UNTRUSTED) ||
+      this.dualHeadPartition.getTurnAudioTag(req.turnId)?.ambientUntrusted === true
+    ) {
       this.ambientToolEscalationsBlocked += 1;
       return {
         allowed: false,
         verdict: "blocked",
         code: "AMBIENT_AUDIO_TOOL_BLOCKED",
-        reason: `Blocked "${req.toolName}": ambient/unverified audio (${req.intake.ambientRiskReasons.join(", ") || "ambient_untrusted"}) can never invoke tools or bypass MCP10.`,
+        reason: `Blocked "${req.toolName}": ambient/unverified audio (${AMBIENT_AUDIO_UNTRUSTED}: ${req.intake.ambientRiskReasons.join(", ") || "ambient_untrusted"}) can never invoke tools or bypass MCP10.`,
         provenance,
       };
     }
@@ -1017,6 +1061,12 @@ export class ThinkerTalkerDuplexCoordinator {
 
     const flushSegment = async (rawSegment: string): Promise<void> => {
       if (controller.signal.aborted || this.activeTurnId !== turnId) return;
+      const barrierCheck = this.dualHeadPartition.inspectStreamChunk(turnId, rawSegment);
+      if (!barrierCheck.allowed) {
+        strippedArtifacts += 1;
+        this.strippedControlArtifactsCount += 1;
+        return;
+      }
       const sanitized = sanitizePolicyClearedTalkerText(rawSegment, currentProsody);
       currentProsody = sanitized.prosody;
       strippedArtifacts += sanitized.strippedControlArtifacts;

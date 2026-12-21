@@ -15,6 +15,7 @@ import type { VHarnessWorkbenchBridge } from "./v90VharnessIpc.ts";
 import type { ProjectLoraDgmWorkbenchBridge } from "./v91ProjectLoraDgmIpc.ts";
 import type { CausalGroundWorkbenchBridge } from "./v91CausalGroundIpc.ts";
 import type { Sel4EdgeWorkbenchBridge } from "./v92Sel4EdgeIpc.ts";
+import type { OmniShadowWorkbenchBridge } from "./v92OmniShadowIpc.ts";
 import type { Wave2Bridge } from "./wave2Control.ts";
 
 /**
@@ -42,7 +43,8 @@ export type WorkbenchTab =
   | "vharness"
   | "skill-evolution-dgm"
   | "shared-ground"
-  | "sel4-edge";
+  | "sel4-edge"
+  | "omni-shadow";
 
 export interface WorkbenchTabMeta {
   id: WorkbenchTab;
@@ -115,6 +117,11 @@ export const WORKBENCH_TABS: readonly WorkbenchTabMeta[] = [
     label: "seL4 Edge Supervisor",
     shortDesc: "Microkit Rust no_std policy PD, <5 ms policy halt & Tier-3 fail-closed gate",
   },
+  {
+    id: "omni-shadow",
+    label: "Omni & Shadow-State",
+    shortDesc: "Dual-head <|tool_call|> watermark, AMBIENT_AUDIO_UNTRUSTED & Titans shadow rollback",
+  },
 ];
 
 export interface WorkbenchBridge {
@@ -136,6 +143,7 @@ export interface WorkbenchBridge {
   projectLoraDgm: ProjectLoraDgmWorkbenchBridge;
   causalGround: CausalGroundWorkbenchBridge;
   sel4Edge: Sel4EdgeWorkbenchBridge;
+  omniShadow: OmniShadowWorkbenchBridge;
   onSelectTab(cb: (tab: WorkbenchTab) => void): () => void;
   /** Her repair log changed: the Repair log card reads it again. Carries nothing. */
   onRepairsChanged(cb: () => void): () => void;

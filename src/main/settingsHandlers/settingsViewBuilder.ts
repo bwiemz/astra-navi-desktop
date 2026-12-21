@@ -396,6 +396,7 @@ export function buildSettingsViewSnapshot(
         provider: inf.provider,
         preset: inf.preset,
         localEngine: inf.localEngine ?? "auto",
+        executionEngineProfile: inf.executionEngineProfile ?? "speculative-ar-default",
         baseUrl: inf.baseUrl,
         model: inf.model,
         hasApiKey: inf.apiKey.trim().length > 0,

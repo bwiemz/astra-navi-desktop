@@ -8,6 +8,7 @@ import type { CrashHealthStore } from "./crashReport.ts";
 import type { Dreaming3CompartmentManager } from "./dreaming3Compartments.ts";
 import { writeFileDurably } from "./durableFile.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
+import type { FastWeightShadowErasureReport } from "./fastWeightShadowState.ts";
 import type { HostRamKvTierManager } from "./hostRamKvTiering.ts";
 import type { InterruptionTelemetryStore } from "./interruptionTelemetry.ts";
 import type { LessonsStore } from "./lessons.ts";
@@ -91,6 +92,11 @@ export interface CausalGroundErasureSurface {
     readonly wipeAll?: boolean;
   }): Promise<CausalGroundSurfaceReport>;
   inspectTextForAudit(): Promise<string> | string;
+}
+
+export interface FastWeightShadowErasureSurface {
+  zeroizeForErasureCascade(reason?: string): Promise<FastWeightShadowErasureReport>;
+  inspectFastWeightTextForAudit(): string;
 }
 
 export interface VisualEpisodicSurfaceReport {
@@ -271,6 +277,16 @@ export const ErasureCascadeReceiptSchema = z.object({
         residualRows: z.number().int().min(0),
       })
       .optional(),
+    fastWeightShadow: z
+      .object({
+        executed: z.boolean(),
+        zeroizedBytes: z.number().int().min(0),
+        shreddedActiveShadows: z.number().int().min(0),
+        residualNonZeroBytes: z.number().int().min(0),
+        wipedDiskFile: z.boolean(),
+        erasureEpoch: z.number().int().min(0),
+      })
+      .optional(),
   }),
   prevReceiptHash: z.string().regex(SHA256_RE).nullable(),
   receiptHash: z.string().regex(SHA256_RE),
@@ -338,6 +354,8 @@ export interface ErasureCascadeSurfaces {
   > | null;
   /** Optional Phase v9.1 Track 2 Shared-Ground & Causal Compose SQLite surface (`causal-ground.enc`). */
   readonly causalGround?: CausalGroundErasureSurface | null;
+  /** Optional Phase v9.2 Track 1 IFC-Isolated Fast-Weight Shadow-State surface (`fast-weight-shadow.enc`). */
+  readonly fastWeightShadow?: FastWeightShadowErasureSurface | null;
 }
 
 export interface ErasureCascadeRequest {
@@ -1226,6 +1244,13 @@ export async function executeCryptographicErasure(
     });
   }
 
+  let fastWeightShadowSurface: FastWeightShadowErasureReport | undefined;
+  if (surfaces.fastWeightShadow) {
+    fastWeightShadowSurface = await surfaces.fastWeightShadow.zeroizeForErasureCascade(
+      request.reason,
+    );
+  }
+
   const prevReceiptHash = surfaces.receiptStore
     ? await surfaces.receiptStore.latestReceiptHash()
     : null;
@@ -1290,6 +1315,7 @@ export async function executeCryptographicErasure(
       ...(spatialObjectMemorySurface ? { spatialObjectMemory: spatialObjectMemorySurface } : {}),
       ...(projectLoraAdaptersSurface ? { projectLoraAdapters: projectLoraAdaptersSurface } : {}),
       ...(causalGroundSurface ? { causalGround: causalGroundSurface } : {}),
+      ...(fastWeightShadowSurface ? { fastWeightShadow: fastWeightShadowSurface } : {}),
     },
     prevReceiptHash,
   };
@@ -1388,6 +1414,10 @@ export async function auditErasureCanaryResiduals(input: {
     SpatialObjectMemoryErasureSurface,
     "inspectSpatialTextForAudit"
   > | null;
+  readonly fastWeightShadow?: Pick<
+    FastWeightShadowErasureSurface,
+    "inspectFastWeightTextForAudit"
+  > | null;
   readonly interruptionTelemetry?: InterruptionTelemetryStore | null;
   readonly crashHealth?: CrashHealthStore | null;
   readonly receiptStore?: ErasureReceiptStore | null;
@@ -1463,6 +1493,18 @@ export async function auditErasureCanaryResiduals(input: {
     const json = await input.spatialObjectMemory.inspectSpatialTextForAudit();
     scanBufferForCanaries(
       "spatialObjectMemory",
+      "logical",
+      Buffer.from(json, "utf8"),
+      input.canaries,
+      leaks,
+    );
+  }
+
+  if (input.fastWeightShadow) {
+    scannedSurfaces.push("fastWeightShadow:logical");
+    const json = input.fastWeightShadow.inspectFastWeightTextForAudit();
+    scanBufferForCanaries(
+      "fastWeightShadow",
       "logical",
       Buffer.from(json, "utf8"),
       input.canaries,

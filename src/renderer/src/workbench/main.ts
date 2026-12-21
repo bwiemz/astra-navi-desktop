@@ -23,6 +23,7 @@ import type { VHarnessSnapshotView } from "../../../shared/v90VharnessIpc.ts";
 import type { ProjectLoraDgmSnapshotView } from "../../../shared/v91ProjectLoraDgmIpc.ts";
 import type { CausalGroundSnapshotView } from "../../../shared/v91CausalGroundIpc.ts";
 import type { Sel4EdgeSnapshotView } from "../../../shared/v92Sel4EdgeIpc.ts";
+import type { OmniShadowSnapshotView } from "../../../shared/v92OmniShadowIpc.ts";
 import { WORKBENCH_TABS, type WorkbenchBridge, type WorkbenchTab } from "../../../shared/workbench.ts";
 import { renderMemoryPanel } from "../mission-control/memory.ts";
 import { extractWorkflowDiffText, renderMissionsPanel } from "../mission-control/missions.ts";
@@ -59,6 +60,7 @@ import {
   type SharedGroundPanelUiState,
 } from "./sharedGroundPanel.ts";
 import { renderWorkbenchSel4EdgePanel } from "./sel4EdgePanel.ts";
+import { renderWorkbenchOmniShadowPanel } from "./omniShadowPanel.ts";
 import { renderWorkbenchVisionScopeTaintPanel } from "./visionScopeTaint.ts";
 import { renderWorkbenchWave2Panel } from "./wave2Panel.ts";
 
@@ -99,6 +101,7 @@ const panelMap: Record<WorkbenchTab, HTMLElement> = {
   "skill-evolution-dgm": requireEl<HTMLElement>("panel-skill-evolution-dgm"),
   "shared-ground": requireEl<HTMLElement>("panel-shared-ground"),
   "sel4-edge": requireEl<HTMLElement>("panel-sel4-edge"),
+  "omni-shadow": requireEl<HTMLElement>("panel-omni-shadow"),
 };
 const navButtons = Array.from(document.querySelectorAll<HTMLButtonElement>(".wb-nav-btn"));
 
@@ -123,6 +126,7 @@ let lastVHarness: VHarnessSnapshotView | null = null;
 let lastProjectLoraDgm: ProjectLoraDgmSnapshotView | null = null;
 let lastCausalGround: CausalGroundSnapshotView | null = null;
 let lastSel4Edge: Sel4EdgeSnapshotView | null = null;
+let lastOmniShadow: OmniShadowSnapshotView | null = null;
 const sharedGroundUiState: SharedGroundPanelUiState = {
   editingId: null,
   editingDraftSummary: "",
@@ -229,6 +233,9 @@ function selectTab(next: WorkbenchTab): void {
   }
   if (next === "sel4-edge" && !lastSel4Edge) {
     void refreshSel4EdgeOnly();
+  }
+  if (next === "omni-shadow" && !lastOmniShadow) {
+    void refreshOmniShadowOnly();
   }
 }
 
@@ -460,6 +467,21 @@ async function refreshSel4EdgeOnly(): Promise<void> {
       setStatus,
       refresh: async () => {
         await refreshSel4EdgeOnly();
+      },
+    });
+  } catch (error) {
+    setStatus(error instanceof Error ? error.message : String(error));
+  }
+}
+
+async function refreshOmniShadowOnly(): Promise<void> {
+  try {
+    lastOmniShadow = await window.workbench.omniShadow.getSnapshot();
+    renderWorkbenchOmniShadowPanel(panelMap["omni-shadow"], lastOmniShadow, {
+      omniShadow: window.workbench.omniShadow,
+      setStatus,
+      refresh: async () => {
+        await refreshOmniShadowOnly();
       },
     });
   } catch (error) {
@@ -1001,6 +1023,9 @@ async function refresh(): Promise<void> {
     }
     if (lastSel4Edge || activeTab === "sel4-edge") {
       await refreshSel4EdgeOnly();
+    }
+    if (lastOmniShadow || activeTab === "omni-shadow") {
+      await refreshOmniShadowOnly();
     }
     renderAll();
     const firstErr = [

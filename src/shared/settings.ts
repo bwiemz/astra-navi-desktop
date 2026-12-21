@@ -41,7 +41,7 @@ import type {
   MemoryOsBridge,
 } from "./v6MountedIpc.ts";
 import type { OnboardingShippingBridge } from "./v61OnboardingShippingIpc.ts";
-import type { ComputeAudioBridge } from "./v62ComputeAudioIpc.ts";
+import type { ComputeAudioBridge, ExecutionEngineProfileIdView } from "./v62ComputeAudioIpc.ts";
 import type { ContinuityReachyBridge } from "./v63ContinuityReachyIpc.ts";
 import type { MemoryV7Bridge } from "./v71MemoryIpc.ts";
 import type { WhiteBoxProbeSettingsBridge } from "./v90WhiteBoxProbesIpc.ts";
@@ -824,6 +824,7 @@ export interface InferenceSettingsView {
   provider: InferenceProvider;
   preset: OpenAiServerPreset;
   localEngine?: LocalEnginePreference;
+  executionEngineProfile?: ExecutionEngineProfileIdView;
   baseUrl: string;
   model: string;
   hasApiKey: boolean;
@@ -1013,6 +1014,7 @@ export interface SettingsPatch {
     provider: InferenceProvider;
     preset: OpenAiServerPreset;
     localEngine: LocalEnginePreference;
+    executionEngineProfile: ExecutionEngineProfileIdView;
     baseUrl: string;
     model: string;
     /** A new Bearer key, or an empty string `""` to clear the saved key. */

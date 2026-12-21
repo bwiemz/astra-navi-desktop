@@ -93,6 +93,10 @@ import {
 } from "./causalGroundHandlers.ts";
 import { createSel4EdgeHandlers, type Sel4EdgeController } from "./sel4EdgeHandlers.ts";
 import {
+  createOmniShadowHandlers,
+  type OmniShadowController,
+} from "./omniShadowHandlers.ts";
+import {
   createVisionVpiHandlers,
   type VisionVpiController,
 } from "./visionVpiHandlers.ts";
@@ -163,6 +167,7 @@ export interface V5RuntimeHandlers {
   readonly projectLoraDgm: ProjectLoraDgmController;
   readonly causalGround: CausalGroundController;
   readonly sel4Edge: Sel4EdgeController;
+  readonly omniShadow: OmniShadowController;
   buildRpcHandlers(): Record<string, DaemonRpcHandler>;
 }
 
@@ -333,6 +338,15 @@ export function createV5RuntimeHandlers(deps: V5RuntimeWiringDeps): V5RuntimeHan
     getEncryptedStore: deps.getEncryptedStore,
     isLocked: deps.isLocked,
   });
+  const omniShadow = createOmniShadowHandlers({
+    config: deps.config,
+    dataPath: deps.dataPath,
+    getEncryptedStore: deps.getEncryptedStore,
+    isLocked: deps.isLocked,
+    getExecutionEngine: () => executionEngine.getController(),
+    getVHarnessTapGate: () => vharness.getTapGate(),
+    getShadowIfcTracker: () => deps.getBrain()?.getShadowIfcTracker() ?? null,
+  });
   const durableHtn = createDurableHtnHandlers({
     config: deps.config,
     dataPath: deps.dataPath,
@@ -380,6 +394,7 @@ export function createV5RuntimeHandlers(deps: V5RuntimeWiringDeps): V5RuntimeHan
     projectLoraDgm,
     causalGround,
     sel4Edge,
+    omniShadow,
     buildRpcHandlers: () => ({
       ...roomProtocols.buildRpcHandlers(),
       ...worldProactivity.buildRpcHandlers(),
@@ -403,6 +418,7 @@ export function createV5RuntimeHandlers(deps: V5RuntimeWiringDeps): V5RuntimeHan
       ...projectLoraDgm.buildRpcHandlers(),
       ...causalGround.buildRpcHandlers(),
       ...sel4Edge.buildRpcHandlers(),
+      ...omniShadow.buildRpcHandlers(),
     }),
   };
 }

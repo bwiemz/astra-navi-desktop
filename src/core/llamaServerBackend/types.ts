@@ -10,7 +10,10 @@ export type ExecutionEngineProfileId =
   | "speculative-ar-default"
   | "lumine2-streaming"
   | "rwkv7-o1-recurrent"
-  | "block-diffusion-optin";
+  | "block-diffusion-optin"
+  | "mamba3-mimo-optin"
+  | "titans-shadow-optin"
+  | "huginn-looped-optin";
 import type { HostRamKvTierManager } from "../hostRamKvTiering.ts";
 import type { SpeculativeDecodingMode } from "../kvCompression.ts";
 import type { LlamaRpcTunnelManager, LlamaRpcTunnelSpec } from "../llamaRpcTunnel.ts";
@@ -338,7 +341,7 @@ export interface ManagedLlamaServerConfig {
   controlVectorScale?: number | null;
   /** Optional inclusive positive 1-based layer range `[startLayer, endLayer]` for `--control-vector-layer-range`. */
   controlVectorLayerRange?: readonly [number, number] | null;
-  /** Phase v8.2 execution engine profile (`speculative-ar-default | lumine2-streaming | rwkv7-o1-recurrent | block-diffusion-optin`). */
+  /** Phase v8.2 / v9.2 execution engine profile (`speculative-ar-default | lumine2-streaming | rwkv7-o1-recurrent | block-diffusion-optin | mamba3-mimo-optin | titans-shadow-optin | huginn-looped-optin`). */
   executionEngineProfile?: ExecutionEngineProfileId;
 }
 
@@ -560,6 +563,10 @@ export interface LlamaServerCapabilities {
   supportsMtp?: boolean;
   supportsBlockDiffusion?: boolean;
   supportsRwkv7?: boolean;
+  /** Probed Phase v9.2 next-gen execution engine flags (`Mamba-3 MIMO`, `Titans/TTT-E2E`, `Huginn`). */
+  supportsMamba3Mimo?: boolean;
+  supportsTitansFastWeight?: boolean;
+  supportsHuginnLooped?: boolean;
   specTypes?: readonly string[];
   kvCacheTypes?: readonly string[];
 }
