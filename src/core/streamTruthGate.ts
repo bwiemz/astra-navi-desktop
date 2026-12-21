@@ -496,9 +496,13 @@ export function shouldHoldSentenceForTruthVerification(
     readonly priorReadReceipts: readonly VerifiedToolReceipt[];
     readonly hasAsyncVerifier: boolean;
     readonly hasTurnEvidence: boolean;
+    readonly spoken?: boolean;
   },
 ): boolean {
-  if (isInProgressActionNarrationSentence(sentence)) {
+  // On typed turns, hold speculative in-progress action narration until the tool executes so
+  // declined/refused tools never leak misleading narration. On spoken turns, let live progress
+  // sentences speak immediately so the user can hear them and barge in / take over controls.
+  if (!options.spoken && isInProgressActionNarrationSentence(sentence)) {
     return true;
   }
   if (!options.preFlushVerifier.verifySync(sentence, [], { priorReadReceipts: options.priorReadReceipts }).verified) {
@@ -559,6 +563,7 @@ export function createStreamPreEmitSentenceGate(
         priorReadReceipts: options.priorReadReceipts,
         hasAsyncVerifier: options.hasAsyncVerifier,
         hasTurnEvidence: options.hasTurnEvidence,
+        spoken: options.spoken,
       })
     ) {
       return false;

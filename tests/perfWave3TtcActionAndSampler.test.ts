@@ -288,6 +288,24 @@ describe("Wave 3: Surgical TTC Action/Memory/Vision Routing & Speculative Sample
     expect(isInProgressActionNarrationSentence("Let me check that for you.")).toBe(false);
     expect(isInProgressActionNarrationSentence("The capital of France is Paris.")).toBe(false);
 
+    // Spoken turns must let live in-progress narration ("Opening the file menu now.") through
+    // the sentence gate immediately so voice users can hear it and barge in / take over controls.
+    const spokenGate = createStreamPreEmitSentenceGate({
+      preFlushVerifier: new CpuSpanVerifier({ language: "en" }),
+      hasAsyncVerifier: false,
+      hasTurnEvidence: true,
+      priorReadReceipts: [],
+      customCharOverride: undefined,
+      speakThird: true,
+      getReplyContext: () => "",
+      spoken: true,
+      compactGreeting: false,
+      maxSpokenProseSentences: 3,
+      getSpokenSentencesEmitted: () => 0,
+      addSpokenSentencesEmitted: () => undefined,
+    });
+    expect(spokenGate("Opening the file menu now.")).toBe(true);
+
     // 1. Declined run_command: Step 0 emits pre-tool narration alongside call -> user declines ->
     //    discarded from finalAssistantText, modelResponseParts, and streamed MoodStream buffer!
     const emittedText: string[] = [];
