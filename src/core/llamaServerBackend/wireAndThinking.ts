@@ -5,6 +5,7 @@ import {
   buildThinkingChatTemplateKwargs,
   detectThinkingTemplateFamily,
   doesThinkingStepShiftSystemPrefix,
+  isAlwaysThinkingTemplateModel,
   isEffortInSystemPrefixModel,
   THINKING_KWARGS_REJECTION_RE,
 } from "../thinkingTemplateControl.ts";
@@ -21,6 +22,7 @@ export {
   buildThinkingChatTemplateKwargs,
   detectThinkingTemplateFamily,
   doesThinkingStepShiftSystemPrefix,
+  isAlwaysThinkingTemplateModel,
   isEffortInSystemPrefixModel,
 };
 

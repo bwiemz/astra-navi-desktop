@@ -306,6 +306,21 @@ describe("Track 2: Lossless Speculative Priority, VRAM Gating & Probed-Only CLI 
       brokenDflashTracker.observe({ draftN: 100, draftNAccepted: 5 });
     }
     expect(brokenDflashTracker.isDisabled()).toBe(true);
+
+    // Wave 4: native MTP break-even floor is 0.12 so Qwen4-35B short-reply dips (~0.26) stay active
+    // while genuinely broken <12% MTP acceptance still auto-disables after the consecutive window.
+    const mtpTracker = new SpeculativeAcceptanceTracker({ specType: "draft-mtp" });
+    expect(mtpTracker.getSnapshot().minBreakEvenRate).toBe(0.12);
+    for (let i = 0; i < 4; i += 1) {
+      expect(mtpTracker.observe({ draftN: 100, draftNAccepted: 26 })).toBe(false);
+    }
+    expect(mtpTracker.isDisabled()).toBe(false);
+
+    const brokenMtpTracker = new SpeculativeAcceptanceTracker({ specType: "draft-mtp" });
+    for (let i = 0; i < 3; i += 1) {
+      brokenMtpTracker.observe({ draftN: 100, draftNAccepted: 11 });
+    }
+    expect(brokenMtpTracker.isDisabled()).toBe(true);
   });
 
   it("selects DFlash2 > native MTP (with -np 2 on b13559+) > tight-VRAM 4B draft > disabled cleanly", () => {
