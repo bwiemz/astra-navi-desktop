@@ -20,6 +20,7 @@ import { TOOLS } from "../src/core/permissions.ts";
 import { defineChatSessionFunction } from "../src/core/toolFunction.ts";
 import { CORE_TOOLS, MEANING_CONTRAST_MARGIN, ToolRouter } from "../src/core/toolRouter.ts";
 import {
+  COMPACT_SHORT_THINK_BUDGET,
   containsUntrustedPromptInjectionSignal,
   resolvePostToolStepTtc,
   routeTestTimeCompute,
@@ -67,7 +68,7 @@ afterEach(async () => {
 });
 
 describe("Wave 2: Calibrated Typed TTC Routing & Dynamic Post-Tool Step Thinking", () => {
-  it("routes plain typed chat, character banter, farewells, simple facts, memory, and single-tool turns to no_think", () => {
+  it("routes pure chat, character banter, farewells, and general knowledge to no_think while escalating tool-action and personal-memory turns to compact short_think", () => {
     const noThinkPrompts = [
       "Hey there, how is your afternoon going?",
       "Tell me a quick space joke.",
@@ -76,13 +77,7 @@ describe("Wave 2: Calibrated Typed TTC Routing & Dynamic Post-Tool Step Thinking
       "What is the capital of France?",
       "At what temperature in degrees Celsius does water boil at sea level?",
       "What do the letters CPU stand for?",
-      "Remember that my dog is named Luna.",
-      "What is my dog's name?",
-      "What is the weather in Seattle today?",
-      "Turn the volume down to 30%.",
-      "Set a reminder for 15 minutes to check the oven.",
-      "Read notes.txt from my workspace.",
-      "What is 1499 times 0.85?",
+      "What is 12 + 8?",
     ];
 
     for (const text of noThinkPrompts) {
@@ -94,6 +89,28 @@ describe("Wave 2: Calibrated Typed TTC Routing & Dynamic Post-Tool Step Thinking
       expect(dec.tier, `Expected no_think for: ${text}`).toBe("no_think");
       expect(dec.enableThinking).toBe(false);
       expect(dec.thoughtTokens).toBe(0);
+      expect(dec.runStatelessVerifier).toBe(false);
+    }
+
+    const compactShortThinkPrompts = [
+      "Remember that my dog is named Luna.",
+      "What is my dog's name?",
+      "What is the weather in Seattle today?",
+      "Turn the volume down to 30%.",
+      "Set a reminder for 15 minutes to check the oven.",
+      "Read notes.txt from my workspace.",
+      "What is 1499 times 0.85?",
+    ];
+
+    for (const text of compactShortThinkPrompts) {
+      const dec = routeTestTimeCompute({
+        text,
+        spoken: false,
+        configuredThinkingTokens: 256,
+      });
+      expect(dec.tier, `Expected compact short_think for: ${text}`).toBe("short_think");
+      expect(dec.enableThinking).toBe(true);
+      expect(dec.thoughtTokens).toBe(COMPACT_SHORT_THINK_BUDGET);
       expect(dec.runStatelessVerifier).toBe(false);
     }
   });
@@ -231,9 +248,9 @@ describe("Wave 2: Calibrated Typed TTC Routing & Dynamic Post-Tool Step Thinking
       })?.enableThinking,
     ).toBe(true);
 
-    // 2. Step 0 was no_think ("Read notes.txt"), and tool output carries external taint or EN/CJK/shell prompt injection -> escalates!
+    // 2. Step 0 was no_think (plain conversational ask), and tool output carries external taint or EN/CJK/shell prompt injection -> escalates!
     const noThinkInit = routeTestTimeCompute({
-      text: "Read notes.txt from my workspace.",
+      text: "Tell me what you found.",
       spoken: false,
       configuredThinkingTokens: 256,
     });
@@ -359,7 +376,7 @@ describe("Wave 2: Calibrated Typed TTC Routing & Dynamic Post-Tool Step Thinking
     ).toBe(false);
   });
 
-  it("applies resolveStepThinking live across multi-step ManagedLlamaChatSession tool loops and forwards repeat_penalty = 1.0", async () => {
+  it("applies resolveStepThinking live across multi-step ManagedLlamaChatSession tool loops and omits neutral repeat_penalty = 1.0 on the wire", async () => {
     const dir = await makeTempDir("astra-wave2-step-");
     const fakeBin = join(dir, "llama-server");
     const fakeModel = join(dir, "Qwen3.5-9B-Q4_K_M.gguf");
@@ -492,7 +509,7 @@ describe("Wave 2: Calibrated Typed TTC Routing & Dynamic Post-Tool Step Thinking
 
     // Turn 2: starts no_think on Step 0 -> tool returns prompt injection -> Step 1 escalates to short_think!
     const initFast = routeTestTimeCompute({
-      text: "Read evil.txt from my workspace.",
+      text: "Tell me what you found.",
       configuredThinkingTokens: 256,
     });
     await session.prompt("Turn 2", {
@@ -513,10 +530,11 @@ describe("Wave 2: Calibrated Typed TTC Routing & Dynamic Post-Tool Step Thinking
     } as ManagedLlamaSessionPromptOptions);
 
     expect(seenBodies).toHaveLength(4);
-    // All 4 requests use repeat_penalty = 1.0 (unblocking lossless DFlash/MTP acceptance!)
+    // All 4 requests omit repeat_penalty & repeat_last_n when neutral (1.0) to avoid penalty sampler overhead!
     expect(DEFAULT_LLAMA_REPEAT_PENALTY).toBe(1.0);
     for (const body of seenBodies) {
-      expect(body["repeat_penalty"]).toBe(1.0);
+      expect(body["repeat_penalty"]).toBeUndefined();
+      expect(body["repeat_last_n"]).toBeUndefined();
     }
     // Turn 1: Step 0 thinking=true -> Step 1 clean post-tool summary thinking=false!
     expect(seenBodies[0]?.["chat_template_kwargs"]).toEqual({ enable_thinking: true });
@@ -596,7 +614,7 @@ describe("Wave 2: ToolRouter Contrastive KV Stability & Speculative Decode Tunin
     ).toBe("words");
   });
 
-  it("enforces Wave 2 speculative decode defaults (repeat_penalty=1.0, DFlash 0.06 floor, Qwen3.5-9B DFlash n=4)", () => {
+  it("enforces Wave 2/3 speculative decode defaults (neutral repeat_penalty=1.0, DFlash 0.06 floor, Qwen3.5-9B DFlash n=6)", () => {
     expect(DEFAULT_LLAMA_REPEAT_PENALTY).toBe(1.0);
 
     const museTracker = new SpeculativeAcceptanceTracker({ specType: "draft-dflash2" });
@@ -608,7 +626,7 @@ describe("Wave 2: ToolRouter Contrastive KV Stability & Speculative Decode Tunin
     expect(museTracker.isDisabled()).toBe(false);
 
     const pin9b = PINNED_SPECULATIVE_DRAFT_ASSETS.find((a) => a.id === "dflash-qwen3.5-9b");
-    expect(pin9b?.recommendedDraftMax).toBe(4);
+    expect(pin9b?.recommendedDraftMax).toBe(6);
   });
 
   it("prevents Slot0ThinkingFlushGuard from false-locking Slot 1 when tools[]/prefixFingerprint changes, while still locking on genuine same-prefix thinking flushes", () => {

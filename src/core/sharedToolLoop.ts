@@ -212,6 +212,15 @@ export interface SharedToolLoopOptions {
   /** Streaming text callback forwarded uniformly when a step returns non-streamed text. */
   onTextChunk?: (chunk: string) => void;
   /**
+   * Optional hook invoked when a tool step ends with one or more declined/refused tool results
+   * (e.g. user declined permission or Hands-Off refused), allowing streaming sinks (`MoodStream`)
+   * to discard buffered speculative pre-tool narration before the honest refusal reply arrives.
+   */
+  onDeclinedToolStep?: (
+    stepResult: SharedModelStepResult,
+    executions: readonly SharedToolExecutionRecord[],
+  ) => void;
+  /**
    * Optional pre-allocated response parts array mutated in place as steps complete so callers'
    * `finally` blocks preserve executed tool calls and streamed text even on mid-turn abort/error.
    */
@@ -385,6 +394,19 @@ export function parseToolCallArguments(
     // Fall back to empty params on malformed JSON.
   }
   return {};
+}
+
+const DECLINED_OR_REFUSED_TOOL_RESULT_RE =
+  /^(?:The user said no\b|Not done\.|Refused\b|Closed-world resolver rejected\b)/i;
+
+/**
+ * Returns true when a tool execution result represents a permission decline, Hands-Off refusal,
+ * or policy rejection where no side effect was performed (meaning any speculative pre-tool
+ * narration emitted alongside the call must be discarded rather than prepended to the refusal).
+ */
+export function isDeclinedOrRefusedToolResult(resultText: string): boolean {
+  if (!resultText) return false;
+  return DECLINED_OR_REFUSED_TOOL_RESULT_RE.test(resultText.trim());
 }
 
 /** Formats an unknown-tool error uniformly across all backends. */
@@ -625,12 +647,12 @@ export async function runSharedToolLoop(
       throw error;
     }
 
-    recordStepText(stepResult);
-
     if (stepResult.toolCalls.length === 0 || !hasFunctions || !functions) {
+      recordStepText(stepResult);
       break;
     }
 
+    const partsIdxBeforeTools = modelResponseParts.length;
     toolStepsExecuted += 1;
 
     const limit = Math.max(
@@ -710,6 +732,22 @@ export async function runSharedToolLoop(
         resultText,
         status,
       });
+    }
+
+    const stepHadDeclinedOrRefused = executions.some((e) =>
+      isDeclinedOrRefusedToolResult(e.resultText),
+    );
+    if (stepHadDeclinedOrRefused) {
+      options.onDeclinedToolStep?.(stepResult, executions);
+    } else {
+      const cleanPreToolText = stripFoldedBranchMarkup(stepResult.text);
+      if (cleanPreToolText) {
+        if (!stepResult.textAlreadyStreamed) {
+          options.onTextChunk?.(cleanPreToolText);
+        }
+        finalAssistantText += cleanPreToolText;
+        modelResponseParts.splice(partsIdxBeforeTools, 0, cleanPreToolText);
+      }
     }
 
     options.appendToolTurn(stepResult, executions);

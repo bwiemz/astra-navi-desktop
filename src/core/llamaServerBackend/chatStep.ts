@@ -472,8 +472,15 @@ export async function executeManagedLlamaChatStep(
     messages: effectiveMessages,
     temperature: input.options.temperature ?? 0.7,
     max_tokens: input.options.maxTokens ?? 4096,
-    repeat_penalty: DEFAULT_LLAMA_REPEAT_PENALTY,
-    repeat_last_n: DEFAULT_LLAMA_REPEAT_LAST_N,
+    // Omit `repeat_penalty` and `repeat_last_n` when penalty is neutral (`1.0`): sending
+    // `repeat_last_n: 64` keeps llama-server's penalty sampler stage active on every token and
+    // slows speculative decode by 12–33% on Qwen4-35B / Muse-Glimmer-1.5 (RTX PRO 4500 probe).
+    ...(DEFAULT_LLAMA_REPEAT_PENALTY !== 1.0
+      ? {
+          repeat_penalty: DEFAULT_LLAMA_REPEAT_PENALTY,
+          repeat_last_n: DEFAULT_LLAMA_REPEAT_LAST_N,
+        }
+      : {}),
     stream: useStream,
     // A `prompt_progress` chunk per batch read: what the step's limit follows (see
     // `llamaStreamDeadline.ts`). A server without it sends none, and the flat limits apply.

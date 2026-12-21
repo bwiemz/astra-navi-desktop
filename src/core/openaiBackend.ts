@@ -1171,6 +1171,8 @@ export interface ChatSessionPromptOptions {
     done: boolean;
   }) => void;
   onTextChunk?: (chunk: string) => void;
+  /** Invoked when a tool step ends with declined/refused tool results so streaming buffers can discard unexecuted pre-tool narration. */
+  onDeclinedToolStep?: () => void;
   /** Optional RAM-only `libmtmd` audio clip (strictly local-only, never sent off-machine). */
   omniAudio?: OmniAudioTransportEnvelope | null;
   /** Explicit Hands-Off override blocking multimodal audio transport fail-closed. */
@@ -1601,6 +1603,9 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
             }
           : {}),
         onTextChunk: options.onTextChunk,
+        ...(options.onDeclinedToolStep
+          ? { onDeclinedToolStep: () => options.onDeclinedToolStep?.() }
+          : {}),
         modelResponseParts,
         resolveToolName: (wireName) => nameMap.wireToReal.get(wireName) ?? wireName,
         executeStep: async (req) => {

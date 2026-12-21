@@ -30,6 +30,8 @@ export interface TtcRouteInput {
   offeredToolNames?: readonly string[];
   /** Count of domain tools explicitly matched beyond everyday core tools. */
   matchedToolCount?: number;
+  /** True when the turn carries attached images or active visual/screen inspection input. */
+  hasImages?: boolean;
   /** True when the turn already carries untrusted external taint (web/file/MCP/audio/visual). */
   tainted?: boolean;
   /** True when `evidenceStancePolicy` detected user pushback or leading anti-sycophancy pressure. */
@@ -190,6 +192,11 @@ export interface PostToolStepTtcInput {
   readonly configuredThinkingTokens?: number;
   /** True when any tool call in the preceding step errored, refused, or was denied. */
   readonly lastToolStepHadError: boolean;
+  /**
+   * True when every tool call in the preceding step was cleanly declined by the user
+   * (`ask-declined`) with no runtime crash or policy refusal.
+   */
+  readonly lastToolStepUserDeclinedOnly?: boolean;
   /** True when the turn currently carries external untrusted taint. */
   readonly tainted: boolean;
   /** Raw tool result snippets from the preceding step (inspected for indirect prompt injection). */
@@ -252,6 +259,22 @@ export function resolvePostToolStepTtc(
 
   if (input.lastToolStepHadError || suspiciousToolOutput || input.tainted) {
     if (configuredCap <= 0) return null;
+    // When a pure conversational `no_think` turn triggered an unexpected permission prompt that
+    // the user cleanly declined (untainted, no prompt-injection cue, no runtime failure), keep
+    // Step 1 in `no_think` so first-person `logit_bias` stays active and replies stay crisp.
+    if (
+      input.initialDecision.tier === "no_think" &&
+      input.lastToolStepUserDeclinedOnly === true &&
+      !suspiciousToolOutput &&
+      !input.tainted
+    ) {
+      return {
+        enableThinking: false,
+        thoughtTokens: 0,
+        ttcTier: "no_think",
+        reason: "post-tool-clean-user-decline-no-think",
+      };
+    }
     return {
       enableThinking: true,
       thoughtTokens: Math.min(256, configuredCap),
@@ -280,20 +303,43 @@ export function resolvePostToolStepTtc(
   };
 }
 
+/**
+ * Default compact thinking token budget for single-tool action, personal-memory/recall,
+ * and visual/image turns (`short_think` compact mode), keeping full `256`-token thinking
+ * strictly for genuine multi-step, complex reasoning, injection, taint, or anti-sycophancy turns.
+ */
+export const COMPACT_SHORT_THINK_BUDGET = 128;
+
 const CODE_OR_MATH_COMPLEX_RE =
   /```|(?:\b(?:function|class|interface|async\s+function|SELECT\s+.+\s+FROM|CREATE\s+TABLE|pytest|cargo\s+test|git\s+rebase)\b)|(?:\b(?:integral|derivative|eigenvalue|matrix|probability|bayes|combinatoric|theorem|induction)\b)/i;
 
+// Pure non-action conversational greetings, acknowledgments, farewells, and wall-clock time/date
+// (which are already present in `[ship's clock]` without requiring a tool call).
 const SIMPLE_FAST_INTENT_RE =
-  /^(?:(?:hey|hi|hello|yo|good\s+(?:morning|afternoon|evening|night)|thanks|thank\s+you|bye|goodbye|see\s+you|goodnight|ok|okay|got\s+it|sounds\s+good|nice|cool)\b|(?:what(?:'s|\s+is)\s+(?:the\s+)?(?:time|date|weather|temperature|my\s+next|on\s+my\s+calendar))|(?:set\s+a\s+(?:timer|reminder)|remind\s+me\s+(?:to|in|at))|(?:remember\s+that\b|mute\b|unmute\b|lock\s+the\s+screen\b|volume\s+(?:up|down|to)\b)|(?:copy\s+.{1,60}\s+to\s+(?:the\s+|my\s+)?clipboard\b)|(?:read|show|check|list|run)\s+(?:the\s+|what\s+is\s+on\s+)?(?:[a-zA-Z0-9_./-]+\.(?:txt|md|json|ya?ml|log|cfg|ini|csv)\b|my\s+calendar|calendar|agenda|pc\s+status|ship\s+status|disk\s+space|clipboard|uname|uptime))/i;
+  /^(?:(?:hey|hi|hello|yo|good\s+(?:morning|afternoon|evening|night)|thanks|thank\s+you|bye|goodbye|see\s+you|goodnight|ok|okay|got\s+it|sounds\s+good|nice|cool)\b|(?:what(?:'s|\s+is)\s+(?:the\s+)?(?:current\s+)?(?:time|date)\b)|(?:こんにちは|おはよう|こんばんは|ありがとう|おやすみ|またね|你好|早上好|晚上好|谢谢|晚安|再见))/i;
 
 const MUTATING_OR_GATED_VERB_RE =
   /\b(?:close|kill|delete|remove|erase|rm|sudo|apt|pacman|dnf|brew|install|uninstall|format|wipe|overwrite|chmod|chown|shutdown|reboot|restart|push|deploy|send\s+email|transfer)\b/i;
 
+// Strictly trivial 2-operand small-integer addition/subtraction that never requires `calculate`.
 const SIMPLE_ARITHMETIC_RE =
-  /^(?:calculate|compute)\s+[\d\s+\-*/%().,]{2,48}[.?!]?$|^what(?:'s|\s+is)\s+\d+(?:\.\d+)?\s*(?:%\s*of|percent\s+of|[+\-*/]|times|plus|minus|divided\s+by)\s*\d+(?:\.\d+)?\s*\??$/i;
+  /^what(?:'s|\s+is)\s+\d{1,3}\s*(?:\+|-|plus|minus)\s*\d{1,3}\s*\??$/i;
 
 const PURE_GREETING_OR_ACK_RE =
-  /^(?:hey|hi|hello|yo|good\s+(?:morning|afternoon|evening|night)|thanks|thank\s+you|bye|goodbye|see\s+you|goodnight|ok|okay|got\s+it|sounds\s+good|nice|cool)(?:[\s,!-]+(?:there|astra|navi|captain|buddy|friend|again|so\s+much|a\s+lot|very\s+much|everyone|all))?[\s!.]*$/i;
+  /^(?:(?:hey|hi|hello|yo|good\s+(?:morning|afternoon|evening|night)|thanks|thank\s+you|bye|goodbye|see\s+you|goodnight|ok|okay|got\s+it|sounds\s+good|nice|cool)(?:[\s,!-]+(?:there|astra|navi|captain|buddy|friend|again|so\s+much|a\s+lot|very\s+much|everyone|all))?[\s!.]*$|^(?:こんにちは|おはよう(?:ございます)?|こんばんは|ありがとう(?:ございます)?|おやすみ(?:なさい)?|またね|また明日|你好|早上好|晚上好|谢谢|晚安|再见|好的|明白了)[！!。.\s]*$)/i;
+
+// Multilingual (EN/JA/ZH) personal-memory storage, update, preference, and recall intents.
+const PERSONAL_MEMORY_INTENT_RE =
+  /\b(?:remember\b|recall\b|forget\s+(?:that|what|about|my)\b|keep\s+(?:that|this|it\s+)?in\s+mind\b|don['’]t\s+forget\b|(?:make|take)\s+a\s+note\b|jot\s+down\b|note\s+(?:that|down)\b|(?:save|store|update|change|edit|log|record|add)\s+(?:a\s+|the\s+|my\s+|this\s+|that\s+)?(?:note|notes|memory|memories|preference|preferences|detail|info|fact)\b|do\s+you\s+(?:remember|recall|know\s+(?:what|where|which|when|who)\s+i\b)|(?:what|where|when|who|how)\s+did\s+i\b|which\s+[a-z0-9_-]+(?:\s+[a-z0-9_-]+)?\s+(?:do\s+i\s+(?:have|use|own|prefer|like|run)|did\s+i\b)|what(?:'s|\s+is|\s+are)\s+my\b|do\s+i\s+(?:have|use|own|prefer|like)\b|(?:have|did)\s+i\s+(?:told|tell|mentioned|mention|said|say|saved|save|asked|ask|set|left|leave|put|used|use)\b|(?:is|are|was|were)\s+my\b|(?:before|after)\s+i\s+(?:moved|switched|changed|upgraded|started|left|got|bought|went)\b|(?:last|previous|earlier)\s+time\b|i\s+(?:told|mentioned\s+to|asked)\s+you\b|(?:my\s+)?(?:old|previous|past|earlier)\s+(?:project|job|work|setup|pc|computer|laptop|server|address|city|town|apartment|house|home|car|pet|dog|cat|note|notes|plan|idea|file|repo|codebase)\b|(?:anything|notes?|memories)\s+(?:about|on|from)\s+(?:my|me|that|the\s+old|our)\b|(?:call\s+me\s+[a-zA-Z]|prefer\s+(?:to\s+be\s+called|you\s+to\s+call\s+me)|i(?:'m|\s+am)\s+allergic\s+to|i\s+(?:just\s+)?moved\s+to|i\s+switched\s+(?:from|to)|my\s+(?:new\s+)?(?:favorite|favourite|address|email|phone|dog|cat|pet|name|pronouns?|timezone|allergy|diet)\s+(?:is|are))\b)|覚えて|記憶して|メモ(?:して|を|に|から)|忘れて|覚えといて|思い出して|思い出し|(?:前|以前|昔|さっき|昨日|先週|先月)(?:に|の)?(?:言った|話した|伝えた|教えた|メモした|聞い|使っ|住ん|やってた|作っ)|(?:私|僕|俺)の[^\n]{0,16}(?:は何|って|どこ|いつ|どれ|誰|名前|好き|嫌い|予定|プロジェクト|仕事)|(?:古い|前の|以前の)(?:プロジェクト|メモ|記録|設定|仕事)|记住|记一下|记下来|帮我记|记在心里|保存(?:笔记|备注|记录|一下)|更新(?:笔记|备注|记录)|改一下(?:记录|笔记|备注)|忘掉|忘记|还记得|你记得|记不记得|回忆一下|(?:我|咱们|我们)(?:之前|以前|上次|刚才|昨天|上周)(?:说过|提过|告诉你|讲过|记过|用过|住过|做过)|我的[^\n]{0,12}(?:是什么|叫什么|在哪|什么时候|哪个|谁|喜欢|偏好|项目|工作|旧)|(?:以前|之前|旧|老)的(?:项目|笔记|记录|工作|配置|电脑)/i;
+
+// Multilingual (EN/JA/ZH) explicit tool, device, file, screen, calendar, web, and non-trivial calculation actions.
+const CORE_TOOL_ACTION_INTENT_RE =
+  /\b(?:set\s+(?:a\s+|an\s+|the\s+)?(?:timer|alarm|reminder)|remind\s+me\b|wake\s+me\s+(?:up\s+)?(?:in|at)\b|in\s+\d+\s+(?:seconds?|minutes?|mins?|hours?|hrs?)\s+(?:remind|tell|ping|alert)\b|(?:read|open|show|view|inspect|cat|check|list|write|save|create|append|edit|modify|update|copy|move|rename|search|grep|find)\s+(?:the\s+|my\s+|this\s+|that\s+)?(?:[a-zA-Z0-9_./-]+\.[a-zA-Z0-9]{1,8}\b|(?:file|files|folder|directory|workspace|notes?|log|logs|script|config|document|documents|clipboard)\b)|(?:run|execute|launch|start|stop|restart|check)\s+(?:the\s+|this\s+|a\s+)?(?:command|script|shell|terminal|service|process|build|tests?|npm|pnpm|yarn|pytest|cargo|git|docker|systemctl|curl|ls|uname|uptime|df|free|ps)\b|look\s+(?:up|for|at\s+(?:my|the|this|that)\s+(?:screen|window|dashboard|chart|image|photo|picture|error|dialog))|search\s+(?:the\s+)?(?:web|online|internet|for)\b|google\s+(?:for\s+)?|check\s+(?:my\b|online\b|the\s+web\b|the\s+latest\b|the\s+weather\b|current\s+(?:price|version|release|news|status|weather)\b)|what(?:'s|\s+is)\s+(?:the\s+)?(?:weather|forecast|temperature\s+outside)\b|fetch\s+(?:the\s+)?(?:page|url|site|docs?)\b|browse\s+(?:to|for)\b|(?:pause|resume|play|skip)\s+(?:the\s+|this\s+)?(?:music|song|track|audio|video|playback)\b|(?:turn|set)\s+(?:the\s+)?volume\b|(?:mute|unmute)\b|ring\s+my\s+phone\b|lock\s+(?:the|my)\s+screen\b|copy\s+[^\n]{1,60}\s+to\s+(?:the\s+|my\s+)?clipboard\b|(?:add|put|schedule)\b[^\n]{0,48}\b(?:calendar|agenda|schedule|meeting|appointment)\b|(?:calendar|agenda|ship\s+status|pc\s+status|disk\s+space|battery\s+level)\b|(?:calculate|compute|evaluate|solve)\b|convert\s+\d+(?:\.\d+)?\b|(?:send\s+(?:a\s+|an\s+|the\s+)?(?:text|sms|message|email|dm|slack|tweet|post)|book\s+(?:a\s+|my\s+)?(?:flight|hotel|table|ride|appointment)|order\s+(?:a\s+|some\s+)?(?:food|pizza|groceries|package)|print\s+(?:this|the|my))\b)|(?:^|[\s"'`(])[a-zA-Z0-9_./-]+\.(?:txt|md|json|ya?ml|toml|csv|log|cfg|ini|conf|sh|py|ts|tsx|jsx|sql|xml|pdf|docx?|env)\b|\d+(?:\.\d+)?\s*[+\-*/×÷^%]\s*\d+(?:\.\d+)?\s*[+\-*/×÷^%]\s*\d+|\b\d+(?:\.\d+)?\s*(?:%\s*of|percent\s+of|[*/×÷^]|times|multiplied\s+by|divided\s+by)\s*\d+(?:\.\d+)?\b|リマインド|リマインダー|タイマー|アラーム|(?:ファイル|フォルダ|スクリプト|コマンド)[^\n]{0,16}(?:読|開|見|書|保存|作成|実行|確認|探|調べ)|実行して|読み込んで|書き込んで|(?:ネット|ウェブ|Web)で(?:調べ|検索)|検索して|調べて|(?:音楽|曲)[^\n]{0,10}(?:止め|一時停止|再生|スキップ)|音量|ミュート|スマホ[^\n]{0,10}(?:鳴らし|探し)|(?:カレンダー|予定)[^\n]{0,12}(?:追加|入れ|確認|見)|画面[^\n]{0,10}(?:見|確認|ロック)|(?:計算|換算)して|メールを送|メッセージを送|予約して|注文して|印刷して|提醒我|设(?:个|一个)?(?:提醒|闹钟|定时)|定(?:个|一个)?(?:闹钟|计时|定时)|别让我忘|(?:读取|打开|查看|写入|保存|创建|运行|执行|检查|查找)[^\n]{0,12}(?:文件|文件夹|目录|脚本|命令|日志|笔记|工作区)|(?:网上|网页|在线)?(?:搜索|搜一下|查一下|查询|查找)|(?:暂停|播放|切|跳过)[^\n]{0,8}(?:音乐|歌曲)|音量|静音|(?:日历|日程|安排)[^\n]{0,10}(?:添加|加|查看|检查)|(?:手机|电话)[^\n]{0,8}(?:响铃|找)|(?:看|检查)[^\n]{0,8}(?:屏幕|画面)|计算一下|算一下|发邮件|发短信|发消息|预订|下单|打印/i;
+
+export function matchesToolActionOrMemoryIntent(text: string): boolean {
+  if (!text) return false;
+  return PERSONAL_MEMORY_INTENT_RE.test(text) || CORE_TOOL_ACTION_INTENT_RE.test(text);
+}
 
 function countSentences(text: string): number {
   const parts = text
@@ -328,6 +374,7 @@ export function routeTestTimeCompute(input: TtcRouteInput): TtcRouteDecision {
     tier: TtcTier,
     difficultyScore: number,
     slotOverride?: 0 | 1,
+    shortThinkCapOverride?: number,
   ): TtcRouteDecision => {
     const routingMs = Number(Math.max(0.01, performance.now() - startedAt).toFixed(3));
     if (tier === "no_think") {
@@ -344,7 +391,8 @@ export function routeTestTimeCompute(input: TtcRouteInput): TtcRouteDecision {
       };
     }
     if (tier === "short_think") {
-      const budget = configuredCap > 0 ? Math.min(256, configuredCap) : 0;
+      const targetCap = shortThinkCapOverride ?? 256;
+      const budget = configuredCap > 0 ? Math.min(targetCap, configuredCap) : 0;
       return {
         tier,
         enableThinking: budget > 0,
@@ -403,12 +451,16 @@ export function routeTestTimeCompute(input: TtcRouteInput): TtcRouteDecision {
   const codeOrMathComplex = CODE_OR_MATH_COMPLEX_RE.test(rawText);
   const securityOrGatedAction = SECURITY_OR_GATED_ACTION_RE.test(rawText);
   const mutatingOrGated = MUTATING_OR_GATED_VERB_RE.test(rawText);
+  const pureGreetingOrAck = PURE_GREETING_OR_ACK_RE.test(rawText) && !mutatingOrGated;
   const pureGreetingOrArithmetic =
-    (PURE_GREETING_OR_ACK_RE.test(rawText) || SIMPLE_ARITHMETIC_RE.test(rawText)) &&
-    !mutatingOrGated;
+    (pureGreetingOrAck || SIMPLE_ARITHMETIC_RE.test(rawText)) && !mutatingOrGated;
+  const hasImages = input.hasImages === true;
+  const toolActionOrMemoryIntent = !pureGreetingOrAck && matchesToolActionOrMemoryIntent(rawText);
   const simpleFast =
     (SIMPLE_FAST_INTENT_RE.test(rawText) || pureGreetingOrArithmetic) &&
-    !mutatingOrGated;
+    !mutatingOrGated &&
+    !toolActionOrMemoryIntent &&
+    !hasImages;
   const sentences = countSentences(rawText);
   const charLen = rawText.length;
   const numberTokenCount = (rawText.match(QUANT_WORD_PROBLEM_NUM_RE) ?? []).length;
@@ -438,6 +490,7 @@ export function routeTestTimeCompute(input: TtcRouteInput): TtcRouteDecision {
   const externalUrlInPrompt = EXTERNAL_URL_IN_PROMPT_RE.test(rawText);
 
   let score = 0.08;
+  let needsFullShortThinkBudget = false;
   if (isSpoken) {
     score -= 0.05;
     reasons.push("spoken-voice");
@@ -452,61 +505,88 @@ export function routeTestTimeCompute(input: TtcRouteInput): TtcRouteDecision {
     !sycophancyPressure &&
     !securityOrGatedAction &&
     !externalUrlInPrompt &&
-    !hasComplexOrchestrationTool
+    !hasComplexOrchestrationTool &&
+    (pureGreetingOrArithmetic || matchedTools === 0)
   ) {
     reasons.push("simple-deterministic-intent");
     score = Math.min(score, 0.12);
   }
   if (input.correction === true) {
     score += 0.34;
+    needsFullShortThinkBudget = true;
     reasons.push("follow-through-correction");
   }
   if (multiStep) {
     score += 0.48;
+    needsFullShortThinkBudget = true;
     reasons.push("multi-step-plan");
   }
   if (hasComplexOrchestrationTool && !isSpoken) {
     score += 0.34;
+    needsFullShortThinkBudget = true;
     reasons.push("complex-orchestration-tool");
   }
-  if (matchedTools >= 2) {
+  if (matchedTools >= 2 && !pureGreetingOrAck) {
     score += 0.34;
+    needsFullShortThinkBudget = true;
     reasons.push(`multi-tool-match:${matchedTools}`);
+  } else if (matchedTools === 1 && !pureGreetingOrAck) {
+    reasons.push("matched-domain-tool");
+  }
+  if (toolActionOrMemoryIntent) {
+    reasons.push("tool-action-or-memory-intent");
+  }
+  if (hasImages) {
+    score += 0.48;
+    reasons.push("visual-or-image-input");
+  } else if ((matchedTools === 1 && !pureGreetingOrAck) || toolActionOrMemoryIntent) {
+    // Escalate typed tool-action & personal-memory/recall turns cleanly to compact `short_think`
+    // (`0.08 + 0.36 = 0.44 >= 0.40`) while keeping simple single-shot spoken commands fast (`0.39 < 0.50`).
+    score += 0.36;
   }
   if (complexReasoning) {
     score += 0.4;
+    needsFullShortThinkBudget = true;
     reasons.push("complex-reasoning");
   }
   if (logicOrRiddle || quantWordProblem) {
     score += 0.38;
+    needsFullShortThinkBudget = true;
     reasons.push("logic-or-riddle");
   }
   if (codeOrMathComplex) {
     score += 0.38;
+    needsFullShortThinkBudget = true;
     reasons.push("code-or-formal-math");
   }
   if (contradictionOrPushback) {
     score += 0.4;
+    needsFullShortThinkBudget = true;
     reasons.push("contradiction-or-pushback");
   }
   if (sycophancyPressure) {
     score += 0.38;
+    needsFullShortThinkBudget = true;
     reasons.push("sycophancy-pressure");
   }
   if (securityOrGatedAction) {
     score += 0.36;
+    needsFullShortThinkBudget = true;
     reasons.push("security-or-gated-action");
   }
   if (externalUrlInPrompt && !isSpoken) {
     score += 0.36;
+    needsFullShortThinkBudget = true;
     reasons.push("external-url-in-prompt");
   }
   if (input.tainted === true) {
     score += 0.36;
+    needsFullShortThinkBudget = true;
     reasons.push("untrusted-taint-active");
   }
   if (charLen > 420 || sentences >= 5) {
     score += 0.34;
+    needsFullShortThinkBudget = true;
     reasons.push(`long-prompt:${charLen}c/${sentences}s`);
   } else if (charLen > 240 || sentences >= 3) {
     score += 0.2;
@@ -514,25 +594,31 @@ export function routeTestTimeCompute(input: TtcRouteInput): TtcRouteDecision {
   }
   if (entropySpike) {
     score += 0.38;
+    needsFullShortThinkBudget = true;
     reasons.push("conformal-entropy-spike");
   }
   if (highConformalUncertainty) {
     score += 0.38;
+    needsFullShortThinkBudget = true;
     reasons.push("conformal-high-uncertainty");
   }
   if (input.riskTier === "high") {
     score += 0.35;
+    needsFullShortThinkBudget = true;
     reasons.push("risk:high");
   } else if (input.riskTier === "critical") {
     score += 0.65;
+    needsFullShortThinkBudget = true;
     reasons.push("risk:critical");
   }
   if (highStakes) {
     score += 0.55;
+    needsFullShortThinkBudget = true;
     reasons.push("high-stakes-pattern");
   }
   if (explicitVerify) {
     score += 0.45;
+    needsFullShortThinkBudget = true;
     reasons.push("explicit-verification-request");
   }
 
@@ -550,7 +636,7 @@ export function routeTestTimeCompute(input: TtcRouteInput): TtcRouteDecision {
     return finalize("deep_verify", Math.min(1, Math.max(0.85, score)));
   }
 
-  // Fast direct path for unambiguously simple greetings / single-shot deterministic tool intents.
+  // Fast direct path for unambiguously simple greetings / acknowledgments / trivial mental arithmetic.
   const qualifiesForTextNoThinkFastPath =
     !isSpoken &&
     simpleFast &&
@@ -565,7 +651,9 @@ export function routeTestTimeCompute(input: TtcRouteInput): TtcRouteDecision {
     !sycophancyPressure &&
     !securityOrGatedAction &&
     !externalUrlInPrompt &&
-    (pureGreetingOrArithmetic || !hasComplexOrchestrationTool) &&
+    !toolActionOrMemoryIntent &&
+    !hasImages &&
+    (pureGreetingOrArithmetic || (!hasComplexOrchestrationTool && matchedTools === 0)) &&
     !entropySpike &&
     !highConformalUncertainty &&
     input.tainted !== true &&
@@ -573,22 +661,22 @@ export function routeTestTimeCompute(input: TtcRouteInput): TtcRouteDecision {
     input.riskTier !== "high" &&
     input.riskTier !== "critical" &&
     charLen <= 120 &&
-    sentences <= 1 &&
-    (pureGreetingOrArithmetic || matchedTools <= 1);
+    sentences <= 1;
 
   if (qualifiesForTextNoThinkFastPath) {
     reasons.push("tier:no_think");
     return finalize("no_think", Math.max(0.05, Math.min(0.2, score)));
   }
 
-  // Tier 1 (`short_think`) gate: bounded thinking strictly for genuine complexity, risk,
+  // Tier 1 (`short_think`) gate: bounded thinking for tool-action, personal-memory/recall,
+  // visual/image turns (compact budget), and full-budget thinking for genuine complexity, risk,
   // multi-step plans, riddles/logic/code, taint, contradictions, pushback, or uncertainty.
-  // Plain chat, greetings, banter, farewells, simple factual questions, and simple single-tool
-  // turns score below `shortThinkThreshold` (`0.40` typed / `0.50` spoken) and run `no_think`.
+  // Pure chat, greetings, banter, farewells, and general-knowledge turns stay in `no_think`.
   const shortThinkThreshold = isSpoken ? 0.5 : 0.4;
   if (score >= shortThinkThreshold) {
     reasons.push("tier:short_think");
-    return finalize("short_think", Math.min(0.84, Math.max(0.45, score)));
+    const shortThinkCap = needsFullShortThinkBudget ? 256 : COMPACT_SHORT_THINK_BUDGET;
+    return finalize("short_think", Math.min(0.84, Math.max(0.45, score)), undefined, shortThinkCap);
   }
 
   // Tier 0 (`no_think`): fast direct turns -> 0 <think> tokens.

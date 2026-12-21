@@ -186,13 +186,13 @@ describe("Track 2: Pinned Lossless Speculative Draft Catalog & Compatibility", (
     expect(qwen27bMatch?.recommendedDraftMax).toBe(15);
     expect(qwen27bMatch?.fitsVram).toBe(true);
 
-    // Qwen3.5-9B -> DFlash (n=4, optimal 5.8K acceptance & throughput) on 16 GB GPU (never Qwen3.5-0.8B)
+    // Qwen3.5-9B -> DFlash (n=6 + topK=20, optimal 5.8K acceptance & throughput) on 16 GB GPU (never Qwen3.5-0.8B)
     const qwen9b16gb = resolveSpeculativeDraftForModel("qwen3.5-9b", dir, 8 * GIB, {
       totalVramBytes: 16 * GIB,
     });
     expect(qwen9b16gb?.asset.id).toBe("dflash-qwen3.5-9b");
     expect(qwen9b16gb?.specType).toBe("draft-dflash");
-    expect(qwen9b16gb?.recommendedDraftMax).toBe(4);
+    expect(qwen9b16gb?.recommendedDraftMax).toBe(6);
     expect(qwen9b16gb?.fitsVram).toBe(true);
 
     // When ONLY Qwen3.5-0.8B is on disk: pairs strictly with 4B (tight-VRAM fallback), NEVER with 9B/27B/36-35B!

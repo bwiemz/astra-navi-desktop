@@ -105,13 +105,13 @@ describe("Phase v7.0 Track 1: Adaptive TTC Router & Slot-0 Flush Guard", () => {
 
     const measuredRoutingMs: number[] = [];
 
-    // Tier 0: voice & simple single-tool turns
+    // Tier 0: fast voice commands, greetings, farewells, general knowledge, and trivial mental math
     const fastPrompts = [
       { text: "Hey Astra, good morning!", spoken: true },
       { text: "Set a timer for 5 minutes", spoken: true },
-      { text: "Read budget.txt from my workspace.", spoken: false },
-      { text: "What is 15% of 240?", spoken: false },
-      { text: "Copy hello to clipboard.", spoken: false },
+      { text: "What is the capital of France?", spoken: false },
+      { text: "What is 12 + 8?", spoken: false },
+      { text: "Thanks, Astra!", spoken: false },
       { text: "Goodnight Astra, heading to bed.", spoken: true },
     ];
     for (const p of fastPrompts) {
@@ -119,6 +119,22 @@ describe("Phase v7.0 Track 1: Adaptive TTC Router & Slot-0 Flush Guard", () => {
       expect(dec.tier).toBe("no_think");
       expect(dec.enableThinking).toBe(false);
       expect(dec.thoughtTokens).toBe(0);
+      expect(dec.runStatelessVerifier).toBe(false);
+      measuredRoutingMs.push(dec.routingMs);
+    }
+
+    // Typed tool-action & calculation prompts use compact short_think (128 tokens) to prevent
+    // no_think tool-call hallucinations while preserving fast post-tool no_think summaries.
+    const compactActionPrompts = [
+      { text: "Read budget.txt from my workspace.", spoken: false },
+      { text: "What is 15% of 240?", spoken: false },
+      { text: "Copy hello to clipboard.", spoken: false },
+    ];
+    for (const p of compactActionPrompts) {
+      const dec = routeTestTimeCompute({ ...p, configuredThinkingTokens: 256 });
+      expect(dec.tier).toBe("short_think");
+      expect(dec.enableThinking).toBe(true);
+      expect(dec.thoughtTokens).toBe(128);
       expect(dec.runStatelessVerifier).toBe(false);
       measuredRoutingMs.push(dec.routingMs);
     }

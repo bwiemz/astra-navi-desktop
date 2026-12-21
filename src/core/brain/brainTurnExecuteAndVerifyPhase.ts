@@ -187,16 +187,26 @@ export async function executePromptStreamPhase(
   const pushbackOrPressureDetected =
     hasAnchoredPushback || nonReceiptFraming?.isLeadingOrPressuring === true;
 
-  // Count only explicit lexical/name tool matches for TTC difficulty routing so semantic
-  // embedding matches or KV-pinned tools from earlier turns never falsely escalate
-  // `short_think` or `hasComplexOrchestrationTool` on unrelated turns.
+  // Separate explicit lexical matches (used to detect complex orchestration tools without
+  // semantic false positives) from all current-turn domain tool matches (including contrastive
+  // semantic matches, excluding `"used just now"`, `"goes with"`, and KV-pinned tools from
+  // earlier turns) so single-tool action & vision turns reliably get compact `short_think`.
   const EXPLICIT_TOOL_MATCH_RE =
     /^(?:words|names a machine|mcp (?:exact name|server)|plugin (?:exact|keyword)|workflow exact)\b/;
+  const DOMAIN_TOOL_MATCH_RE =
+    /^(?:words|meaning|names a machine|mcp (?:exact name|server|meaning)|plugin (?:exact|keyword|meaning)|workflow (?:exact|meaning))\b/;
   const explicitMatchedTools = brain.pickedFor
     ? brain.pickedOut.filter((tool) => EXPLICIT_TOOL_MATCH_RE.test(brain.pickedFor?.[tool] ?? ""))
     : brain.pickedOut;
-  const explicitMatchedToolCount = explicitMatchedTools.length;
+  const matchedDomainTools = brain.pickedFor
+    ? brain.pickedOut.filter((tool) => DOMAIN_TOOL_MATCH_RE.test(brain.pickedFor?.[tool] ?? ""))
+    : brain.pickedOut;
+  const matchedDomainToolCount = matchedDomainTools.length;
   const activeTurnOfferedTools = brain.pickedFor ? explicitMatchedTools : Object.keys(functions);
+  const turnHasImages =
+    Boolean(message.seenOnScreen && message.seenOnScreen.length > 0) ||
+    Boolean((message as { imagePng?: Buffer | null }).imagePng) ||
+    matchedDomainTools.includes(TOOLS.lookAtScreen);
 
   const ttcDecision = routeTestTimeCompute({
     text: ctx.effectiveMessageText,
@@ -205,7 +215,8 @@ export async function executePromptStreamPhase(
     correction: message.correction === true,
     emptyRetry: message.emptyRetry === true,
     offeredToolNames: activeTurnOfferedTools,
-    matchedToolCount: explicitMatchedToolCount,
+    matchedToolCount: matchedDomainToolCount,
+    hasImages: turnHasImages,
     tainted:
       brain.readOutsideText ||
       brain.audioTaint ||
@@ -278,7 +289,7 @@ export async function executePromptStreamPhase(
     temperature: deps.lab?.temperature ?? 0.7,
     ...(seed === undefined ? {} : { seed }),
     topP: 0.95,
-    topK: 40,
+    topK: 20,
     budgets: {
       thoughtTokens: ttcDecision.thoughtTokens,
     },
@@ -299,6 +310,10 @@ export async function executePromptStreamPhase(
           (call) =>
             call.outcome !== "done" || call.gate === "refused" || call.gate === "ask-declined",
         );
+        const tracedUserDeclinedOnly =
+          recentTraced.length > 0 &&
+          recentTraced.every((call) => call.gate === "ask-declined") &&
+          !stepReq.lastToolStepHadError;
         return resolvePostToolStepTtc({
           initialDecision: ttcDecision,
           step: stepReq.step,
@@ -307,6 +322,7 @@ export async function executePromptStreamPhase(
           spoken: message.spoken === true,
           configuredThinkingTokens: deps.config.value.thinkingTokens,
           lastToolStepHadError: stepReq.lastToolStepHadError || tracedHadFailureOrRefusal,
+          lastToolStepUserDeclinedOnly: tracedUserDeclinedOnly,
           tainted:
             brain.readOutsideText ||
             brain.audioTaint ||
@@ -342,6 +358,9 @@ export async function executePromptStreamPhase(
         if (Array.isArray(telemetry.logprobs) && telemetry.logprobs.length > 0) {
           turnLogprobs.push(...telemetry.logprobs);
         }
+      },
+      onDeclinedToolStep: () => {
+        brain.moodStream.discardHeldPreToolNarration();
       },
       ...(message.omniAudio && !activeLocality?.leavesMachine
         ? {

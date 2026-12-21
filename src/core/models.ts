@@ -159,11 +159,11 @@ export const PINNED_SPECULATIVE_DRAFT_ASSETS: readonly PinnedSpeculativeDraftAss
     spdxLicense: "Apache-2.0",
     vramGb: 3.0,
     minTotalVramGb: 12,
-    recommendedDraftMax: 4,
+    recommendedDraftMax: 6,
     priority: 100,
     targetPresetIds: ["qwen3.5-9b"],
     targetFilePatterns: [/qwen3\.5[-_.\s]?9b/i],
-    notes: "Apache-2.0 DFlash lossless parallel block drafter for Qwen3.5 9B (RTX PRO 4500 5.8K-prompt n=4 optimal: 232.4 tok/s, 0.329 acceptance).",
+    notes: "Apache-2.0 DFlash lossless parallel block drafter for Qwen3.5 9B (RTX PRO 4500 5.8K-prompt n=6 + topK=20 optimal: 226.3 med / 314.6 tool tok/s).",
   },
   {
     id: "dflash-qwen3.8-27b",

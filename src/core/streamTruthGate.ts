@@ -469,6 +469,20 @@ export function buildStreamTruthEvidence(input: StreamTruthEvidenceInput): strin
   return parts.join("\n");
 }
 
+const IN_PROGRESS_ACTION_NARRATION_RE =
+  /^(?:(?:now|okay|ok|alright|all\s+right|sure|got\s+it|on\s+it|right\s+away|one\s+(?:sec|second|moment)|let\s+me|astra\s+is|i(?:'m|\s+am)|we(?:'re|\s+are))\b[,!\s-]*){0,3}(?:now\s+)?(?:deleting|removing|erasing|wiping|overwriting|writing|saving|creating|editing|modifying|opening|launching|starting|stopping|restarting|closing|killing|running|executing|installing|uninstalling|sending|emailing|calling|ringing|pausing|muting|unmuting|locking|copying|moving|renaming|adding|scheduling|setting|turning|changing|updating|uploading|downloading|backing\s+up)\b|\b(?:deleting|removing|erasing|wiping|overwriting|writing|saving|creating|editing|modifying|opening|launching|starting|stopping|restarting|closing|killing|running|executing|installing|uninstalling|sending|emailing|calling|ringing|pausing|muting|unmuting|locking|copying|moving|renaming|adding|scheduling|setting|turning|changing|updating|uploading|downloading|backing\s+up)\b[^.?!\n]{0,80}\b(?:now|right\s+now|for\s+(?:you|captain))\b/i;
+
+/**
+ * Returns true when a streaming sentence narrates an in-progress side-effecting tool action
+ * (e.g. `"Deleting report.docx now."`, `"Now opening it for Captain."`) that must be held until
+ * the tool actually executes so declined/refused actions never leak misleading narration.
+ */
+export function isInProgressActionNarrationSentence(sentence: string): boolean {
+  const trimmed = normalizeTextForTruthChecks(sentence).trim();
+  if (!trimmed) return false;
+  return IN_PROGRESS_ACTION_NARRATION_RE.test(trimmed);
+}
+
 /**
  * Decides whether a complete streaming sentence in ordinary mode MUST be held for
  * pre-emission `verifyAsync` + deterministic spec verification before emitting a single
@@ -484,6 +498,9 @@ export function shouldHoldSentenceForTruthVerification(
     readonly hasTurnEvidence: boolean;
   },
 ): boolean {
+  if (isInProgressActionNarrationSentence(sentence)) {
+    return true;
+  }
   if (!options.preFlushVerifier.verifySync(sentence, [], { priorReadReceipts: options.priorReadReceipts }).verified) {
     return true;
   }

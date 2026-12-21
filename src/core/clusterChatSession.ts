@@ -127,6 +127,9 @@ export class ClusterRoutedChatSession implements ChatSessionLike {
         options?.onTextChunk?.(delta);
         options?.onResponseChunk?.({ type: "text" });
       },
+      ...(options?.onDeclinedToolStep
+        ? { onDeclinedToolStep: () => options.onDeclinedToolStep?.() }
+        : {}),
       shouldWrapUp: options?.turnTimeBudget
         ? () => options.turnTimeBudget?.shouldWrapUp() === true
         : undefined,
