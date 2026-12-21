@@ -43,9 +43,11 @@ export const DEFAULT_REASONING_BUDGET_MESSAGE =
   "\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n";
 /**
  * Neutral repeat penalty (`1.0`, matching official Qwen3.5/Qwen3.6/Qwen4/Muse-Glimmer model cards):
- * `repeat_penalty > 1.0` distorts target logits relative to lossless DFlash/MTP drafters, slashing
- * speculative acceptance across all 6 brains by 14–58% (RTX PRO 4500 5.8K-prompt A/B probe);
- * Astra's `StreamingJsonParamGuard` + `ToolLoopGuard` already guard against runaway loops.
+ * `repeat_penalty > 1.0` distorts target logits relative to lossless DFlash/MTP drafters, and even
+ * sending `repeat_last_n: 64` alongside `repeat_penalty: 1.0` keeps llama-server's penalty sampler
+ * active and costs 12–33% decode throughput on Qwen4-35B / Muse-Glimmer-1.5 (RTX PRO 4500 probe).
+ * Both fields are omitted on the wire when `DEFAULT_LLAMA_REPEAT_PENALTY === 1.0`; Astra's
+ * `StreamingJsonParamGuard` + `ToolLoopGuard` already guard against runaway loops.
  */
 export const DEFAULT_LLAMA_REPEAT_PENALTY = 1.0;
 export const DEFAULT_LLAMA_REPEAT_LAST_N = 64;

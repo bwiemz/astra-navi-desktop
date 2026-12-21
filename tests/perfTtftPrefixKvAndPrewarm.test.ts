@@ -723,7 +723,8 @@ describe("Track 1: TTFT Acceleration — Canonical KV Prefix, Zero-Waste Pre-LLM
       }),
     ).toEqual({ reasoning_effort: "high" });
 
-    // Trivial greetings and single arithmetic turns stay no_think even when noisy embedding matches occur
+    // Trivial greetings and trivial small addition stay no_think even when noisy embedding matches occur,
+    // while non-trivial calculation & debugging escalate to short_think so `calculate` is invoked reliably.
     expect(
       routeTestTimeCompute({
         text: "hi there",
@@ -734,12 +735,18 @@ describe("Track 1: TTFT Acceleration — Canonical KV Prefix, Zero-Waste Pre-LLM
     ).toBe("no_think");
     expect(
       routeTestTimeCompute({
-        text: "What is 1499 times 0.85?",
+        text: "What is 12 + 8?",
         spoken: false,
         matchedToolCount: 3,
         offeredToolNames: ["operate", "calculate", "search_connectors", "ship_status"],
       }).tier,
     ).toBe("no_think");
+    expect(
+      routeTestTimeCompute({
+        text: "What is 1499 times 0.85?",
+        spoken: false,
+      }).tier,
+    ).toBe("short_think");
     expect(
       routeTestTimeCompute({
         text: "Debug why this async mutex deadlocks on shutdown.",

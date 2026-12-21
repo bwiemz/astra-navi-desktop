@@ -619,6 +619,38 @@ export class MoodStream {
     this.resetTurnState();
   }
 
+  /**
+   * Discards speculative pre-tool narration held in verification or sentence buffers when a tool
+   * call in that step is declined or refused, while keeping `holdingForVerification` armed so the
+   * model's subsequent honest refusal reply is cleanly captured and verified.
+   */
+  discardHeldPreToolNarration(): void {
+    this.bufferedText = "";
+    this.bufferedMoods = [];
+    this.bufferedPostures = [];
+    this.bufferedCharacterStates = [];
+    this.held = "";
+    this.unsure = "";
+    this.inlineBuf = "";
+    this.muted = false;
+    this.watching = true;
+    this.watched = "";
+    this.lineStart = "";
+    this.atLineStart = true;
+    this.droppingLine = false;
+    this.afterThought = false;
+    this.trimNextSpace = false;
+    this.sentenceVerifier = null;
+    this.sentenceBuf = "";
+    this.currentSentencePrefix = "";
+    this.escalatedSentencePrefix = "";
+    this.sentenceHoldActive = false;
+    this.sentencePendingMoods = [];
+    this.sentencePendingPostures = [];
+    this.sentencePendingCharacterStates = [];
+    this.holdingForVerification = true;
+  }
+
   private resetTurnState(): void {
     this.held = "";
     this.unsure = "";

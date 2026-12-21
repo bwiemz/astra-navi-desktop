@@ -299,10 +299,13 @@ describe("ManagedLlamaServerBackend (R-7 Unified Loopback llama-server)", () => 
     expect(reply).toBe("Streamed answer!");
     expect(streamedChunks.join("")).not.toContain("<think>");
     expect(streamedChunks.join("")).not.toContain("hidden reasoning");
-    // Chat step forwards node-llama-cpp repeat_penalty / repeat_last_n parity to llama-server
+    // Neutral repeat_penalty (1.0) omits repeat_penalty / repeat_last_n on the wire so
+    // llama-server skips the penalty sampler stage on lossless speculative decode paths.
     const chatPayload = seenPayloads.find((p) => p["stream"] === true);
-    expect(chatPayload?.["repeat_penalty"]).toBe(DEFAULT_LLAMA_REPEAT_PENALTY);
-    expect(chatPayload?.["repeat_last_n"]).toBe(DEFAULT_LLAMA_REPEAT_LAST_N);
+    expect(DEFAULT_LLAMA_REPEAT_PENALTY).toBe(1.0);
+    expect(DEFAULT_LLAMA_REPEAT_LAST_N).toBeGreaterThan(0);
+    expect(chatPayload?.["repeat_penalty"]).toBeUndefined();
+    expect(chatPayload?.["repeat_last_n"]).toBeUndefined();
 
     // Only ONE process spawned across LLM + Vision + Session, bearer never exposed in status!
     expect(spawnCount).toBe(1);
