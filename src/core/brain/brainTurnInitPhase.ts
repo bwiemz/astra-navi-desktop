@@ -351,7 +351,15 @@ export async function prepareTurnIngressPhase(
   if (message.modelOverride) {
     ctx.endModelOverride = brain.beginTurnModelOverride(turnTaskId, message.modelOverride);
   }
-  await brain.loadSavedConversationOnce();
+  const activeCausalGround =
+    typeof deps.causalGround === "function" ? deps.causalGround() : (deps.causalGround ?? null);
+  await Promise.all([
+    brain.loadSavedConversationOnce(),
+    brain.ensureWorkspaceDir(),
+    activeCausalGround
+      ? activeCausalGround.hydrateIfPersisted().catch(() => undefined)
+      : Promise.resolve(),
+  ]);
   ctx.exchangesBeforeTurn = splitHistoryExchanges(deps.engine.getHistory()).exchanges.length;
   ctx.taintBeforeTurn = {
     outsideText: brain.readOutsideText,
@@ -361,7 +369,6 @@ export async function prepareTurnIngressPhase(
   };
   ctx.turnRecordId = randomUUID();
   if (turnDryRun) ctx.historyBeforeDryRun = [...deps.engine.getHistory()];
-  await brain.ensureWorkspaceDir();
   ctx.effectiveMessageText = message.text;
   // Latched again here: a new conversation may have begun since it was announced, and
   // this turn puts the text into whichever conversation is current.

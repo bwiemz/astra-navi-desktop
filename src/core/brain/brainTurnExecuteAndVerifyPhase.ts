@@ -180,14 +180,28 @@ export async function executePromptStreamPhase(
   ctx.turnLogprobs = turnLogprobs;
   ctx.stepTelemetries = stepTelemetries;
 
+  // Count only explicit lexical/name tool matches for TTC difficulty routing so noisy semantic
+  // embedding matches on trivial turns (e.g., "hi there", "What is 1499 times 0.85?") never
+  // falsely escalate to `short_think`, and avoid letting KV-pinned tools from earlier turns
+  // trigger `hasComplexOrchestrationTool` on unrelated follow-up turns.
+  const explicitMatchedToolCount = brain.pickedFor
+    ? brain.pickedOut.filter((tool) => {
+        const reason = brain.pickedFor?.[tool] ?? "";
+        return /^(?:words|names a machine|mcp (?:exact name|server)|plugin (?:exact|keyword)|workflow exact)\b/.test(
+          reason,
+        );
+      }).length
+    : brain.pickedOut.length;
+  const activeTurnOfferedTools = brain.pickedFor ? brain.pickedOut : Object.keys(functions);
+
   const ttcDecision = routeTestTimeCompute({
     text: ctx.effectiveMessageText,
     spoken: message.spoken === true,
     event: message.event === true,
     correction: message.correction === true,
     emptyRetry: message.emptyRetry === true,
-    offeredToolNames: Object.keys(functions),
-    matchedToolCount: brain.pickedOut.length,
+    offeredToolNames: activeTurnOfferedTools,
+    matchedToolCount: explicitMatchedToolCount,
     tainted:
       brain.readOutsideText ||
       brain.audioTaint ||

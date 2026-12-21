@@ -82,6 +82,86 @@ export const CORE_TOOLS: readonly string[] = [
   TOOLS.setReminder,
 ];
 
+export const CORE_TOOL_SET: ReadonlySet<string> = new Set(CORE_TOOLS);
+const CORE_TOOL_ORDER_INDEX: ReadonlyMap<string, number> = new Map(
+  CORE_TOOLS.map((name, idx) => [name, idx]),
+);
+
+function isDynamicTailToolName(name: string): boolean {
+  return (
+    name.startsWith("plugin:") ||
+    name.startsWith("skill:") ||
+    name.startsWith("workflow:") ||
+    name.startsWith("mcp:")
+  );
+}
+
+function dynamicTailGroupRank(name: string): number {
+  if (name.startsWith("plugin:")) return 0;
+  if (name.startsWith("skill:") || name.startsWith("workflow:")) return 1;
+  if (name.startsWith("mcp:")) return 2;
+  return 3;
+}
+
+/**
+ * Orders offered tool names into a deterministic KV-cache-stable sequence so `llama-server`
+ * slot-0 KV prefixes never invalidate when optional or transient tools appear across turns:
+ * 1. Always-offered `CORE_TOOLS` in exact canonical order (never interleaved with non-core tools).
+ * 2. Previously pinned non-core built-in tools in their stable append-only order.
+ * 3. Newly matched non-core built-in tools sorted lexicographically.
+ * 4. Dynamic tail tools (`plugin:*`, then `skill:*`/`workflow:*`, then `mcp:*`), each sorted.
+ */
+export function orderToolsForKvPrefix(
+  toolNames: Iterable<string>,
+  options: { pinnedNonCoreBuiltins?: readonly string[] } = {},
+): string[] {
+  const unique = new Set<string>();
+  for (const name of toolNames) {
+    if (name) unique.add(name);
+  }
+  if (unique.size <= 1) return [...unique];
+
+  const ordered: string[] = [];
+  const emitted = new Set<string>();
+  const push = (name: string): void => {
+    if (!unique.has(name) || emitted.has(name)) return;
+    emitted.add(name);
+    ordered.push(name);
+  };
+
+  // 1. Canonical core built-in prefix (always identical across turns and conversations).
+  for (const coreName of CORE_TOOLS) push(coreName);
+
+  // 2. Append-only pinned non-core built-ins from earlier turns in this conversation.
+  for (const pinned of options.pinnedNonCoreBuiltins ?? []) {
+    if (!CORE_TOOL_SET.has(pinned) && !isDynamicTailToolName(pinned)) {
+      push(pinned);
+    }
+  }
+
+  // 3. Remaining non-core built-ins in deterministic sorted order.
+  const remainingBuiltins: string[] = [];
+  const dynamicTail: string[] = [];
+  for (const name of unique) {
+    if (emitted.has(name)) continue;
+    if (isDynamicTailToolName(name)) dynamicTail.push(name);
+    else remainingBuiltins.push(name);
+  }
+  remainingBuiltins.sort((a, b) => a.localeCompare(b));
+  for (const name of remainingBuiltins) push(name);
+
+  // 4. Dynamic external tools strictly at the tail (`plugin:*` -> `skill:*`/`workflow:*` -> `mcp:*`).
+  dynamicTail.sort((a, b) => dynamicTailGroupRank(a) - dynamicTailGroupRank(b) || a.localeCompare(b));
+  for (const name of dynamicTail) push(name);
+
+  return ordered;
+}
+
+/** Returns the canonical core-prefix index for a tool name, or `-1` if non-core. */
+export function coreToolPrefixIndex(name: string): number {
+  return CORE_TOOL_ORDER_INDEX.get(name) ?? -1;
+}
+
 /** What points to a tool: words that name it outright, and things a person might say. */
 interface Hint {
   /** Any of these in the message and the tool is offered, whatever the rest says. */
@@ -720,6 +800,12 @@ export interface RouteOptions {
   readOnlyMcpTools?: ReadonlySet<string>;
   /** Optional compiled skills / deterministic workflow descriptors routed selectively (never unconditional). */
   compiledSkills?: readonly CompiledWorkflowRouteDescriptor[];
+  /**
+   * When true, returns `offered` in canonical KV-stable order (`CORE_TOOLS` first, then sorted
+   * non-core built-ins, then dynamic `plugin:`/`skill:`/`workflow:`/`mcp:` tail) instead of raw
+   * `available` insertion order.
+   */
+  canonicalOrder?: boolean;
 }
 
 export interface Route {
@@ -933,6 +1019,12 @@ export class ToolRouter {
   /** @param embedder Null to go by words and recent use alone (when the model for it is not there). */
   constructor(embedder: Embedder | null) {
     this.embedder = embedder;
+  }
+
+  /** Pre-warms built-in tool saying embeddings asynchronously so Turn 1 pays zero cold embed cost. */
+  async warm(): Promise<void> {
+    if (!this.embedder) return;
+    await this.known().catch(() => undefined);
   }
 
   private async mcpEmbeddingsFor(
@@ -1221,12 +1313,18 @@ export class ToolRouter {
             }
           }
 
-          // Semantic matching against external MCP tool descriptions using the same embedder,
-          // gated by a stricter standing-out threshold measured against the full built-in
-          // tool baseline so small talk never trips MCP prompts and small `available` sets
-          // still have a meaningful z-score distribution.
-          if (mcpTools.length > 0) {
-            const mcpVecs = await this.mcpEmbeddingsFor(mcpTools, options.toolDescriptions);
+          // Semantic matching against external MCP and plugin tool descriptions in parallel
+          // using the same embedder, gated by a stricter standing-out threshold measured against
+          // the full built-in tool baseline so small talk never trips external prompts.
+          const [mcpVecs, pluginVecs] = await Promise.all([
+            mcpTools.length > 0
+              ? this.mcpEmbeddingsFor(mcpTools, options.toolDescriptions)
+              : Promise.resolve(null),
+            pluginTools.length > 0
+              ? this.pluginEmbeddingsFor(pluginTools, options.toolDescriptions)
+              : Promise.resolve(null),
+          ]);
+          if (mcpVecs && mcpVecs.size > 0) {
             const mcpScored = [...mcpVecs.entries()]
               .map(([tool, vec]) => ({ tool, score: nearness(asked, vec) }))
               .sort((a, b) => b.score - a.score);
@@ -1253,8 +1351,7 @@ export class ToolRouter {
             }
           }
 
-          if (pluginTools.length > 0) {
-            const pluginVecs = await this.pluginEmbeddingsFor(pluginTools, options.toolDescriptions);
+          if (pluginVecs && pluginVecs.size > 0) {
             const pluginScored = [...pluginVecs.entries()]
               .map(([tool, vec]) => ({ tool, score: nearness(asked, vec) }))
               .sort((a, b) => b.score - a.score);
@@ -1289,8 +1386,9 @@ export class ToolRouter {
     for (const tool of Object.keys(why)) {
       for (const companion of HINTS[tool]?.with ?? []) add(companion, `goes with ${tool}`);
     }
+    const rawOffered = options.available.filter((tool) => CORE_TOOLS.includes(tool) || tool in why);
     return {
-      offered: options.available.filter((tool) => CORE_TOOLS.includes(tool) || tool in why),
+      offered: options.canonicalOrder === true ? orderToolsForKvPrefix(rawOffered) : rawOffered,
       why,
     };
   }

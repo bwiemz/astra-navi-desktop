@@ -1410,7 +1410,10 @@ export function foldChatHistorySubTrajectories(
 
 // --- Manus-Style Deterministic Static KV Prefix Preservation ----------------
 
-/** Fixed canonical priority ordering for core tools so slot KV prefix never churns across turns. */
+/**
+ * Fixed canonical priority ordering for core tools so slot KV prefix never churns across turns.
+ * Matches `CORE_TOOLS` (`toolRouter.ts`) 1-to-1 first, followed by frequent optional built-ins.
+ */
 const CANONICAL_CORE_TOOL_ORDER: readonly string[] = [
   "remember",
   "recall",
@@ -1420,19 +1423,20 @@ const CANONICAL_CORE_TOOL_ORDER: readonly string[] = [
   "run_command",
   "read_file",
   "write_file",
-  "find_files",
   "set_reminder",
+  "find_files",
   "ship_status",
 ];
 
+const ALWAYS_CORE_TOOL_COUNT = 9;
 const CORE_ORDER_INDEX = new Map<string, number>(
   CANONICAL_CORE_TOOL_ORDER.map((name, idx) => [name, idx]),
 );
 
 /** Sub-day per-step/per-turn volatile lines (always relocated out of `messages[0]`). */
 const SUB_DAY_VOLATILE_LINE_PATTERNS: readonly RegExp[] = [
-  /^\s*(?:Current (?:time|date|timestamp)|Timestamp|Now|Clock|Active window|Foreground window)\s*:\s*.*$/i,
-  /^\s*\[(?:clock|now|timestamp|turn_state|runtime_state|ephemeral|active_window|screen_state)\b[^\]]*\].*$/i,
+  /^\s*(?:Current (?:time|date|timestamp)|Timestamp|Now|Clock|Active window|Foreground window|Turn budget|Active reminders?|Transient reminder)\s*:\s*.*$/i,
+  /^\s*\[(?:clock|ship's clock|now|timestamp|turn_state|runtime_state|ephemeral|active_window|screen_state|on screen|shared ground|rapport|tone|context pulse|turn budget)\b[^\]]*\].*$/i,
 ];
 
 /** Daily date/day-counter lines (constant all day; kept in `messages[0]` on Turn 1 unless midnight rollover or opt-in). */
@@ -1690,13 +1694,33 @@ export class SessionKvPrefixStabilizer<TTool extends KvToolSpecLike = KvToolSpec
   stabilize<TMsg extends FoldableWireMessage>(
     input: StabilizeWireRequestInput<TMsg, TTool>,
   ): StabilizeWireRequestOutput<TMsg, TTool> {
-    // 1. Preserve exact original tool schema & registry order by default (zero JSON-schema key
-    //    scrambling on Turn 0!), while maintaining append-only ordering across turns in a session.
-    //    Opt-in `canonicalizeToolSchemas: true` enables recursive key sorting + core-first sort.
-    const incomingList: readonly TTool[] =
+    // 1. Keep core built-in tools canonically ordered at the front of `tools[]` (without
+    //    scrambling JSON Schema key order unless `canonicalizeToolSchemas: true`), while
+    //    maintaining append-only ordering across turns in a session so non-core or transient
+    //    tools never interleave inside the core KV prefix.
+    const rawIncoming: readonly TTool[] =
       input.canonicalizeToolSchemas === true
         ? canonicalizeToolSchemasForKvPrefix(input.tools)
         : input.tools.filter((t) => Boolean(t?.function?.name));
+    const incomingList: readonly TTool[] =
+      input.canonicalizeToolSchemas === true || rawIncoming.length <= 1
+        ? rawIncoming
+        : (() => {
+            const coreSlice: TTool[] = [];
+            const nonCoreSlice: TTool[] = [];
+            for (const tool of rawIncoming) {
+              const idx = CORE_ORDER_INDEX.get(tool.function.name);
+              if (idx !== undefined && idx < ALWAYS_CORE_TOOL_COUNT) coreSlice.push(tool);
+              else nonCoreSlice.push(tool);
+            }
+            if (coreSlice.length === 0) return rawIncoming;
+            coreSlice.sort(
+              (a, b) =>
+                (CORE_ORDER_INDEX.get(a.function.name) ?? 999) -
+                (CORE_ORDER_INDEX.get(b.function.name) ?? 999),
+            );
+            return [...coreSlice, ...nonCoreSlice];
+          })();
     const incomingNames = new Set(incomingList.map((t) => t.function.name));
     let addedNewTools = false;
     let mutatedToolSchema = false;
@@ -1779,8 +1803,8 @@ export class SessionKvPrefixStabilizer<TTool extends KvToolSpecLike = KvToolSpec
       // Extract `<memories>...</memories>` so mid-session memory writes (including Turn 1 without
       // `<memories>` -> Turn 2 first `<memories>` write) relocate onto the active user turn tail
       // rather than mutating Turn 1's frozen `messages[0]` KV prefix!
-      const memMatch = /<memories>[\s\S]*?<\/memories>/i.exec(dailySplit.staticPrefix);
-      const currentMemBlock = memMatch ? memMatch[0] : null;
+      const memMatches = dailySplit.staticPrefix.match(/<memories>[\s\S]*?<\/memories>/gi);
+      const currentMemBlock = memMatches && memMatches.length > 0 ? memMatches.join("\n") : null;
       const currentWithoutMem = dailySplit.staticPrefix
         .replace(/\n?<memories>[\s\S]*?<\/memories>\n?/gi, "\n")
         .replace(/\n{3,}/g, "\n\n")

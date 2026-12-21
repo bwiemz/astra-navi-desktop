@@ -51,7 +51,10 @@ import {
 import { historyToWireMessages } from "./wireAndThinking.ts";
 
 export interface ManagedLlamaChatSessionHost {
-  ensureStarted(signal?: AbortSignal): Promise<RunningConnection>;
+  ensureStarted(
+    signal?: AbortSignal,
+    options?: { readonly forActiveTurn?: boolean },
+  ): Promise<RunningConnection>;
   isEffectiveHandsOff(override?: boolean): boolean;
   createLoopbackProbeClientConfig(): { baseUrl: string; fetchImpl: typeof fetch } | null;
   runStatelessVerifier(input: {
@@ -133,7 +136,7 @@ export class ManagedLlamaChatSession implements ChatSessionLike {
   }
 
   async prompt(text: string, options: ManagedLlamaSessionPromptOptions = {}): Promise<string> {
-    const conn = await this.backend.ensureStarted(options.signal);
+    const conn = await this.backend.ensureStarted(options.signal, { forActiveTurn: true });
     const userItem: ChatHistoryItem = { type: "user", text };
     const knownToolNames = new Set<string>(Object.keys(options.functions ?? {}));
     for (const item of this.history) {
@@ -635,8 +638,14 @@ export class ManagedLlamaChatSession implements ChatSessionLike {
       }
     }
 
-    // Pin stateless claim verification to slot 1 (`cache_prompt: false`) so it never evicts slot 0 chat KV/DeltaNet state.
-    const statelessSlot = conn.parallelSlots >= 2 ? STATELESS_SLOT_ID : CHAT_SLOT_ID;
+    // Pin stateless claim verification off slot 0 (`cache_prompt: false`, using slot `N-1` when
+    // `>= 3` slots exist so both slot 0 chat and slot 1 isolated thinking KV stay warm).
+    const statelessSlot =
+      conn.parallelSlots >= 3
+        ? conn.parallelSlots - 1
+        : conn.parallelSlots >= 2
+          ? STATELESS_SLOT_ID
+          : CHAT_SLOT_ID;
     this.backend.beginActiveTurn("stateless");
     try {
       const res = await this.backend.postChatCompletion(

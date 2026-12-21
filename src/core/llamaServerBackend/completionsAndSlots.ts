@@ -36,7 +36,6 @@ import {
 } from "./staticPrefixCache.ts";
 import {
   CHAT_SLOT_ID,
-  STATELESS_SLOT_ID,
   type ManagedLlamaMultimodalRequest,
   type ManagedLlamaServerConfig,
   type OmniAudioTransportEnvelope,
@@ -279,7 +278,7 @@ export async function executeManagedCompleteMultimodal(
       : []),
     { role: "user" as const, content: parts },
   ];
-  const statelessSlot = conn.parallelSlots >= 2 ? STATELESS_SLOT_ID : CHAT_SLOT_ID;
+  const statelessSlot = host.slot0FlushGuard.selectSlotForStatelessVerifier(conn.parallelSlots);
   const executeRequest = async (): Promise<ProviderResponse> => {
     const res = await host.postChatCompletion(
       conn,
@@ -396,7 +395,7 @@ export async function executeManagedDescribeImage(
     }
   }
 
-  const statelessSlot = conn.parallelSlots >= 2 ? STATELESS_SLOT_ID : CHAT_SLOT_ID;
+  const statelessSlot = host.slot0FlushGuard.selectSlotForStatelessVerifier(conn.parallelSlots);
   const executeDescribe = async (): Promise<string | null> => {
     const res = await host.postChatCompletion(
       conn,

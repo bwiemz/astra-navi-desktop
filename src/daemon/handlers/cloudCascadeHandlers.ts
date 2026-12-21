@@ -425,6 +425,7 @@ export function createCloudCascadeHandlers(
           ...(rpcTunnelManager ? { rpcTunnelManager } : {}),
           ...(resourceGovernor ? { resourceGovernor } : {}),
           gpuBusy: () => (deps.getGameWatch()?.current()?.game ?? null) !== null,
+          slot0PrewarmProvider: () => deps.getBrain()?.buildPrewarmPrefixSpec() ?? null,
           fetchImpl: deps.fetchImpl,
         });
       }

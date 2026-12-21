@@ -4,17 +4,21 @@ import { SHARED_GROUND_MARK } from "../sharedGroundLedger.ts";
 import { replaceInternalCaptain } from "../characterLayer.ts";
 import { compact, historyText } from "../compaction.ts";
 import { RAPPORT_MARK } from "../companionState.ts";
+import { splitStaticSystemPrefix } from "../contextFolding.ts";
 import { CONTEXT_PULSE_MARK } from "../contextPulse.ts";
 import type { ExclusionPolicy } from "../exclusionPolicy.ts";
 import type { Machine } from "../fleet.ts";
+import { hardenFunctionsForGrammar } from "../grammarGuard.ts";
 import { INTERRUPTION_MARK } from "../interruptionRecord.ts";
 import { withoutSecrets, type ToolRecord } from "../learner.ts";
+import type { Slot0PrewarmSpec } from "../llamaServerBackend/types.ts";
 import { MAX_EXPOSED_MCP_TOOLS } from "../mcpTools.ts";
 import {
   isOwnerRecallCue,
   lexicalTrigramRecall,
   selectRelevantPreferencesForTurn,
 } from "../memory.ts";
+import { buildOpenAiToolNameMap, convertFunctionsToOpenAiTools } from "../openaiBackend.ts";
 import type { PolicyContext } from "../permissions.ts";
 import { EVENT_MARK, FORM_MARK, NOTES_MARK } from "../persona.ts";
 import {
@@ -25,7 +29,7 @@ import {
 import { isOfferableWorkflow, isSavedTask } from "../savedTasks.ts";
 import { recallProceduralSkillsForPlanning } from "../skillPlanningHook.ts";
 import type { MarkedTurn } from "../theseTwo/markedPrompt.ts";
-import { ToolRouter } from "../toolRouter.ts";
+import { CORE_TOOLS, orderToolsForKvPrefix, ToolRouter } from "../toolRouter.ts";
 import { TONE_MARK } from "../voice/expressiveAudio.ts";
 import type { WorkflowRecorder } from "../workflowRecorder.ts";
 import {
@@ -69,10 +73,26 @@ export async function selectFittingToolsHelper(ctx: {
         .filter(({ serverId }) => deps.mcp?.getClient(serverId)?.config.alwaysOffer === true)
         .map(({ fullName }) => fullName)
     : [];
+  const buildOrderedFunctions = (
+    allowedNames: Iterable<string>,
+    pinnedOrder: readonly string[] = ctx.pinnedBuiltinOrder,
+  ): ChatSessionModelFunctions => {
+    const orderedNames = orderToolsForKvPrefix(allowedNames, {
+      pinnedNonCoreBuiltins: pinnedOrder,
+    });
+    const entries: [string, ChatSessionModelFunctions[string]][] = [];
+    for (const name of orderedNames) {
+      if (!Object.hasOwn(all, name)) continue;
+      const fn = all[name];
+      if (fn) entries.push([name, fn]);
+    }
+    return Object.fromEntries(entries);
+  };
+
   if (message.event) {
     // Targeted follow-through retry where the exact missing tool is already known: keep the
-    // compact pinned tool prefix + that tool (avoiding dumping 45 unrelated tools onto a 9B
-    // model while preserving KV-cache prefix stability). `MORE_TOOLS_CORRECTION` has no
+    // canonical core + pinned tool prefix + that tool (avoiding dumping 45 unrelated tools onto
+    // a 9B model while preserving KV-cache prefix stability). `MORE_TOOLS_CORRECTION` has no
     // `hintTool` and still receives all built-in tools.
     if (
       message.correction === true &&
@@ -80,20 +100,17 @@ export async function selectFittingToolsHelper(ctx: {
       Object.hasOwn(all, message.hintTool) &&
       ctx.pinnedBuiltinOrder.length > 0
     ) {
-      const focusedNames = [...new Set([...ctx.pinnedBuiltinOrder, message.hintTool])];
-      const focusedEntries: [string, ChatSessionModelFunctions[string]][] = [];
-      for (const name of focusedNames) {
-        const fn = all[name];
-        if (fn) focusedEntries.push([name, fn]);
-      }
-      if (focusedEntries.length > 0) {
-        state.offeredFewer = focusedEntries.length < allNames.length;
-        return Object.fromEntries(focusedEntries);
+      const focused = buildOrderedFunctions([...ctx.pinnedBuiltinOrder, message.hintTool]);
+      const focusedCount = Object.keys(focused).length;
+      if (focusedCount > 0) {
+        state.offeredFewer = focusedCount < allNames.length;
+        return focused;
       }
     }
     // Correction turns are queued as events and receive all built-in tools, but still enforce
     // the 48-tool MCP ceiling so up to 512 registered MCP schemas cannot ride on one retry,
-    // AND preserve pinned built-in prefix order so retries do not shuffle earlier KV slots.
+    // AND preserve canonical core-first + pinned built-in prefix order so retries never shuffle
+    // earlier KV slots.
     const mcpNames = allNames.filter((name) => name.startsWith("mcp:"));
     const cappedMcp =
       mcpNames.length <= MAX_EXPOSED_MCP_TOOLS
@@ -114,26 +131,7 @@ export async function selectFittingToolsHelper(ctx: {
       ...cappedMcp,
     ]);
     state.offeredFewer = allowed.size < allNames.length;
-    if (ctx.pinnedBuiltinOrder.length === 0 && mcpNames.length <= MAX_EXPOSED_MCP_TOOLS) {
-      return all;
-    }
-    const orderedEntries: [string, ChatSessionModelFunctions[string]][] = [];
-    const emitted = new Set<string>();
-    const pushIfAllowed = (name: string): void => {
-      if (!allowed.has(name) || emitted.has(name) || !Object.hasOwn(all, name)) return;
-      const fn = all[name];
-      if (!fn) return;
-      emitted.add(name);
-      orderedEntries.push([name, fn]);
-    };
-    for (const name of ctx.pinnedBuiltinOrder) pushIfAllowed(name);
-    for (const name of allNames) {
-      if (isBuiltinToolName(name)) pushIfAllowed(name);
-    }
-    for (const name of allNames) {
-      if (!isBuiltinToolName(name)) pushIfAllowed(name);
-    }
-    return Object.fromEntries(orderedEntries);
+    return buildOrderedFunctions(allowed);
   }
   const wanted = deps.lab?.fittingTools ?? deps.config.value.fittingTools;
   const hasMcp = allNames.some((name) => name.startsWith("mcp:"));
@@ -144,19 +142,19 @@ export async function selectFittingToolsHelper(ctx: {
   const rec = ctx.resolveWorkflowRecorder();
   const resolvedSkillDgm =
     typeof deps.skillDgm === "function" ? deps.skillDgm() : (deps.skillDgm ?? null);
-  const {
-    descriptors: compiledSkillDescriptors,
-    dgmBoostedToolNames,
-  } = await recallProceduralSkillsForPlanning({
-    query: message.text,
-    compiledSkills: deps.compiledSkills,
-    proceduralSkills: deps.proceduralSkills,
-    skillDgm: resolvedSkillDgm,
-    embedder: deps.recall?.embedder ?? null,
-    includeCompiledFallback: wanted || hasWorkflowTools,
-  });
-  if (rec && (wanted || hasWorkflowTools)) {
-    const wfList = await rec.list();
+  const [{ descriptors: compiledSkillDescriptors, dgmBoostedToolNames }, wfList] =
+    await Promise.all([
+      recallProceduralSkillsForPlanning({
+        query: message.text,
+        compiledSkills: deps.compiledSkills,
+        proceduralSkills: deps.proceduralSkills,
+        skillDgm: resolvedSkillDgm,
+        embedder: deps.recall?.embedder ?? null,
+        includeCompiledFallback: wanted || hasWorkflowTools,
+      }),
+      rec && (wanted || hasWorkflowTools) ? rec.list() : Promise.resolve(null),
+    ]);
+  if (wfList) {
     for (const wf of wfList) {
       if (!isOfferableWorkflow(wf)) continue;
       const savedTask = isSavedTask(wf);
@@ -173,7 +171,9 @@ export async function selectFittingToolsHelper(ctx: {
       });
     }
   }
-  if (!wanted && !hasMcp && !hasWorkflowTools && !hasPluginTools) return all;
+  if (!wanted && !hasMcp && !hasWorkflowTools && !hasPluginTools) {
+    return buildOrderedFunctions(allNames);
+  }
   state.router ??= new ToolRouter(deps.recall?.embedder ?? null);
   const toolDescriptions = Object.fromEntries(
     Object.entries(all).map(([name, fn]) => [name, fn.description ?? ""]),
@@ -217,12 +217,23 @@ export async function selectFittingToolsHelper(ctx: {
     (name) => name.startsWith("skill:") || name.startsWith("workflow:"),
   );
   const routedPlugins = route.offered.filter((name) => name.startsWith("plugin:"));
-  // R-3 Monotonically additive built-in tool prefix: once a built-in tool is routed in this
-  // conversation, keep its slot appended in stable insertion order to avoid KV prefix
-  // oscillation across turns. Strictly exclude `mcp:*`, `plugin:*`, `skill:*`, and `workflow:*`
-  // so `mcpSchemasOffered` stays untainted on clean turns and dynamic tools expire normally.
+  // R-3 Monotonically additive built-in tool prefix: ALWAYS place canonical `CORE_TOOLS` first
+  // so non-core built-ins (`forget`, `find_files`, `open_app`, `ship_status`) NEVER interleave
+  // inside the core prefix, then append newly routed non-core built-ins in deterministic sorted
+  // order. Strictly exclude `mcp:*`, `plugin:*`, `skill:*`, and `workflow:*` so `mcpSchemasOffered`
+  // stays untainted on clean turns and dynamic tools expire normally.
   if (wanted) {
-    for (const name of route.offered) {
+    const canonicalRouted = orderToolsForKvPrefix(
+      [...route.offered, ...dgmBoostedToolNames],
+      { pinnedNonCoreBuiltins: ctx.pinnedBuiltinOrder },
+    );
+    for (const coreName of CORE_TOOLS) {
+      if (Object.hasOwn(all, coreName) && !ctx.pinnedBuiltinSet.has(coreName)) {
+        ctx.pinnedBuiltinSet.add(coreName);
+        ctx.pinnedBuiltinOrder.push(coreName);
+      }
+    }
+    for (const name of canonicalRouted) {
       if (isBuiltinToolName(name) && Object.hasOwn(all, name) && !ctx.pinnedBuiltinSet.has(name)) {
         ctx.pinnedBuiltinSet.add(name);
         ctx.pinnedBuiltinOrder.push(name);
@@ -301,26 +312,11 @@ export async function selectFittingToolsHelper(ctx: {
       }`,
     );
   }
-  // Emit pinned built-ins FIRST in append-only order, then remaining built-ins, then
-  // dynamic non-builtin tools (`plugin:*`, `skill:*`, `workflow:*`, `mcp:*`) at the tail
-  // so adding a new built-in or transient MCP tool never shuffles earlier prefix slots.
-  const orderedEntries: [string, ChatSessionModelFunctions[string]][] = [];
-  const emitted = new Set<string>();
-  const pushIfOffered = (name: string): void => {
-    if (!offered.has(name) || emitted.has(name) || !Object.hasOwn(all, name)) return;
-    const fn = all[name];
-    if (!fn) return;
-    emitted.add(name);
-    orderedEntries.push([name, fn]);
-  };
-  for (const name of pinnedBuiltinsNow) pushIfOffered(name);
-  for (const name of allNames) {
-    if (isBuiltinToolName(name)) pushIfOffered(name);
-  }
-  for (const name of allNames) {
-    if (!isBuiltinToolName(name)) pushIfOffered(name);
-  }
-  return Object.fromEntries(orderedEntries);
+  // Emit canonical `CORE_TOOLS` FIRST, then pinned non-core built-ins in append-only order,
+  // then remaining built-ins sorted, then dynamic non-builtin tools (`plugin:*`, `skill:*`,
+  // `workflow:*`, `mcp:*`) at the tail so adding a new built-in or transient MCP tool never
+  // shuffles earlier KV prefix slots.
+  return buildOrderedFunctions(offered, pinnedBuiltinsNow);
 }
 
 export async function makeRoomInHistoryHelper(ctx: {
@@ -457,9 +453,11 @@ export async function buildTurnNotesHelper(ctx: {
       : (ctx.deps.causalGround ?? null);
   const recallCmiGate = typeof recall?.getCmiGate === "function" ? recall.getCmiGate() : null;
   const activeCmiGate = causalGround?.cmiGate ?? recallCmiGate ?? null;
+  // Snapshot `memory.all()` once per turn to avoid redundant synchronous scans/copies.
+  const allMemories = memory && typeof memory.all === "function" ? memory.all() : null;
   const trustedCmiAnchors =
-    activeCmiGate && memory && typeof memory.all === "function"
-      ? memory.all().map((m) => CausalMemoryInterventionGate.memoryToCmiCandidate(m))
+    activeCmiGate && allMemories
+      ? allMemories.map((m) => CausalMemoryInterventionGate.memoryToCmiCandidate(m))
       : [];
   const userAddress = ctx.deps.config.value.character.userAddress;
   const activeExclusion =
@@ -473,8 +471,8 @@ export async function buildTurnNotesHelper(ctx: {
   const includedIds = new Set<string>();
   const quietRecall = Boolean((recall as { quiet?: boolean } | undefined)?.quiet);
 
+  let recallQuery: string | null = null;
   if (recall) {
-    let recallQuery: string | null = null;
     if (trimmed.length >= MIN_CHARS_FOR_NOTES) {
       recallQuery = ctx.text;
     } else if (trimmed.length > 0 && !SHORT_TURN_CHITCHAT_RE.test(trimmed) && ctx.saidBefore) {
@@ -483,41 +481,58 @@ export async function buildTurnNotesHelper(ctx: {
         recallQuery = combined;
       }
     }
-    if (recallQuery !== null) {
-      const found = await recall.relevant(recallQuery, {
-        limit: 3,
-        // Who the user is and how they like things is in her instructions already.
-        skipKinds: ["profile", "preference"],
-        patienceMs: NOTES_PATIENCE_MS,
-        allowLexicalFallback: ctx.deps.offlineCoordinator?.shouldUseLexicalFallback() === true,
-      });
-      const keyOf = (item: { id: string; updatedAt: string }): string =>
-        `${item.id}@${item.updatedAt}`;
-      const freshAll = found.filter(({ memory: item }) => !ctx.notesGiven.has(keyOf(item)));
-      const nonSuperseded = memory
-        ? filterSupersededMemories(freshAll, memory.all(), trimmed)
-        : freshAll;
-      const fresh =
-        activeCmiGate && nonSuperseded.length > 0 && !recallCmiGate
-          ? [
-              ...activeCmiGate.filterCandidates(
-                nonSuperseded,
-                (entry) =>
-                  CausalMemoryInterventionGate.memoryToCmiCandidate(entry.memory, entry.score),
-                { query: recallQuery, trustedAnchors: trustedCmiAnchors },
-              ).accepted,
-            ]
-          : nonSuperseded;
-      if (fresh.length > 0) {
-        const described = describeRecalledForTurn(fresh, trimmed, userAddress);
-        if (process.env["AI_CHAN_DEBUG"]) {
-          console.log(`\n[brain] notes brought back:\n${described}`);
-        }
-        sections.push(described);
-        for (const { memory: item } of fresh) {
-          keys.push(keyOf(item));
-          includedIds.add(item.id);
-        }
+  }
+
+  const activeRoomTwin =
+    !ctx.options.tainted && trimmed.length > 0 && ctx.deps.roomTwin
+      ? typeof ctx.deps.roomTwin === "function"
+        ? ctx.deps.roomTwin()
+        : ctx.deps.roomTwin
+      : null;
+
+  // Run semantic memory recall and 3D room-twin spatial recall concurrently (independent I/O).
+  const [found, roomTwinNote] = await Promise.all([
+    recall && recallQuery !== null
+      ? recall.relevant(recallQuery, {
+          limit: 3,
+          // Who the user is and how they like things is in her instructions already.
+          skipKinds: ["profile", "preference"],
+          patienceMs: NOTES_PATIENCE_MS,
+          allowLexicalFallback: ctx.deps.offlineCoordinator?.shouldUseLexicalFallback() === true,
+        })
+      : Promise.resolve(null),
+    activeRoomTwin
+      ? activeRoomTwin.formatSpatialRecallForBrainNotes(trimmed)
+      : Promise.resolve(null),
+  ]);
+
+  if (found && recallQuery !== null) {
+    const keyOf = (item: { id: string; updatedAt: string }): string =>
+      `${item.id}@${item.updatedAt}`;
+    const freshAll = found.filter(({ memory: item }) => !ctx.notesGiven.has(keyOf(item)));
+    const nonSuperseded = allMemories
+      ? filterSupersededMemories(freshAll, allMemories, trimmed)
+      : freshAll;
+    const fresh =
+      activeCmiGate && nonSuperseded.length > 0 && !recallCmiGate
+        ? [
+            ...activeCmiGate.filterCandidates(
+              nonSuperseded,
+              (entry) =>
+                CausalMemoryInterventionGate.memoryToCmiCandidate(entry.memory, entry.score),
+              { query: recallQuery, trustedAnchors: trustedCmiAnchors },
+            ).accepted,
+          ]
+        : nonSuperseded;
+    if (fresh.length > 0) {
+      const described = describeRecalledForTurn(fresh, trimmed, userAddress);
+      if (process.env["AI_CHAN_DEBUG"]) {
+        console.log(`\n[brain] notes brought back:\n${described}`);
+      }
+      sections.push(described);
+      for (const { memory: item } of fresh) {
+        keys.push(keyOf(item));
+        includedIds.add(item.id);
       }
     }
   }
@@ -526,8 +541,8 @@ export async function buildTurnNotesHelper(ctx: {
   // Keeps `skipKinds: ["profile", "preference"]` above so generic profile dumps never bloat
   // turns, while surfacing a concise 1-line clean preference reminder relevant to this turn.
   // Strictly skipped on tainted turns so tainted outside text cannot steer memory recall.
-  if (!ctx.options.tainted && memory && trimmed.length > 0) {
-    const relevantPrefs = selectRelevantPreferencesForTurn(memory.all(), trimmed, {
+  if (!ctx.options.tainted && allMemories && trimmed.length > 0) {
+    const relevantPrefs = selectRelevantPreferencesForTurn(allMemories, trimmed, {
       exclusionPolicy: activeExclusion,
       limit: 2,
     });
@@ -548,8 +563,7 @@ export async function buildTurnNotesHelper(ctx: {
   if (!ctx.options.tainted && !quietRecall && trimmed.length > 0 && isOwnerRecallCue(trimmed)) {
     const maxAutoInject = 2;
     let autoInjected = 0;
-    if (memory) {
-      const allMemories = memory.all();
+    if (allMemories) {
       const rawLexicalHits = filterSupersededMemories(
         lexicalTrigramRecall(trimmed, allMemories, {
           exclusionPolicy: activeExclusion,
@@ -625,16 +639,9 @@ export async function buildTurnNotesHelper(ctx: {
   // Injects ONLY when user asks a spatial-location recall query AND the enabled local 3D
   // scene graph has matching entries (0 bytes added to default prompts!).
   let usedLocalRoomTwin = false;
-  if (!ctx.options.tainted && trimmed.length > 0 && ctx.deps.roomTwin) {
-    const activeRoomTwin =
-      typeof ctx.deps.roomTwin === "function" ? ctx.deps.roomTwin() : ctx.deps.roomTwin;
-    if (activeRoomTwin) {
-      const roomTwinNote = await activeRoomTwin.formatSpatialRecallForBrainNotes(trimmed);
-      if (roomTwinNote) {
-        sections.push(roomTwinNote);
-        usedLocalRoomTwin = true;
-      }
-    }
+  if (roomTwinNote) {
+    sections.push(roomTwinNote);
+    usedLocalRoomTwin = true;
   }
 
   // S-4: Prefer natural weaving of due soft open loops inside local `[your notes]`.
@@ -742,5 +749,38 @@ export function buildStandingPolicyHelper(deps: BrainDeps): PolicyContext {
           })),
         }
       : {}),
+  };
+}
+
+/**
+ * Builds the immutable static system prompt + canonical `CORE_TOOLS` OpenAI schema spec used
+ * for automatic boot/idle slot-0 KV prefix prewarming (`ManagedLlamaServerBackend`), strictly
+ * returning `null` under Hands-Off or off-machine inference and performing zero disk writes.
+ */
+export function buildBrainSlot0PrewarmSpecHelper(ctx: {
+  handsOff: boolean;
+  leavesMachine: boolean;
+  instructions: string;
+  builtInTools: ChatSessionModelFunctions;
+}): Slot0PrewarmSpec | null {
+  if (ctx.handsOff || ctx.leavesMachine) return null;
+  const staticSystemPrompt = splitStaticSystemPrefix(ctx.instructions, {
+    includeDailyLines: false,
+  }).staticPrefix;
+  if (!staticSystemPrompt.trim()) return null;
+  const coreNames = orderToolsForKvPrefix(
+    CORE_TOOLS.filter((name) => Object.hasOwn(ctx.builtInTools, name)),
+  );
+  const coreEntries: [string, ChatSessionModelFunctions[string]][] = [];
+  for (const name of coreNames) {
+    const fn = ctx.builtInTools[name];
+    if (fn) coreEntries.push([name, fn]);
+  }
+  const hardened = hardenFunctionsForGrammar(Object.fromEntries(coreEntries));
+  const nameMap = buildOpenAiToolNameMap(Object.keys(hardened));
+  const tools = convertFunctionsToOpenAiTools(hardened, nameMap);
+  return {
+    systemPrompt: staticSystemPrompt,
+    tools,
   };
 }
