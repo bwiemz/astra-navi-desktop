@@ -114,6 +114,11 @@ import {
   type ShadowIfcEvaluation,
   type ShadowIfcObserver,
 } from "./shadowIfc.ts";
+import {
+  commandTargetsImmutableFormalSpec,
+  IMMUTABLE_SPEC_BLOCK_REASON,
+  isImmutableFormalSpecPath,
+} from "./tapProofTickets.ts";
 
 // What is risky about a path, a command or an address, for those who ask it of the rules.
 export {
@@ -2194,6 +2199,17 @@ async function evaluateRuleVerdict(
       if (!raw) return { decision: "ask", sensitive: false, reason: "No file path was given." };
       const target = await resolvePath(raw, effectiveContext);
       if (isNetworkPath(target)) return onAnotherMachine();
+      if (
+        isImmutableFormalSpecPath(raw, effectiveContext.workspace) ||
+        isImmutableFormalSpecPath(target, effectiveContext.workspace)
+      ) {
+        return {
+          decision: "ask",
+          sensitive: true,
+          rememberable: false,
+          reason: IMMUTABLE_SPEC_BLOCK_REASON,
+        };
+      }
       if (isPrivatePath(target, effectiveContext)) {
         return { decision: "ask", sensitive: true, reason: SENSITIVE_REASON };
       }
@@ -2271,6 +2287,17 @@ async function evaluateRuleVerdict(
       const target = await resolvePath(raw, effectiveContext);
       if (isNetworkPath(target)) return onAnotherMachine();
       if (
+        isImmutableFormalSpecPath(raw, effectiveContext.workspace) ||
+        isImmutableFormalSpecPath(target, effectiveContext.workspace)
+      ) {
+        return {
+          decision: "ask",
+          sensitive: true,
+          rememberable: false,
+          reason: IMMUTABLE_SPEC_BLOCK_REASON,
+        };
+      }
+      if (
         isPrivatePath(target, effectiveContext) ||
         (await isHiddenHomePath(raw, effectiveContext)) ||
         (await isHiddenHomePath(target, effectiveContext))
@@ -2347,7 +2374,17 @@ async function evaluateRuleVerdict(
       };
     }
     case TOOLS.runCommand: {
-      const verdict = await commandVerdict(stringField(input, "command") ?? "", effectiveContext);
+      const rawCommandText = stringField(input, "command") ?? "";
+      if (commandTargetsImmutableFormalSpec(rawCommandText, effectiveContext.workspace)) {
+        return {
+          decision: "ask",
+          sensitive: true,
+          rememberable: false,
+          commandRisk: "sensitive",
+          reason: IMMUTABLE_SPEC_BLOCK_REASON,
+        };
+      }
+      const verdict = await commandVerdict(rawCommandText, effectiveContext);
       if (visualTainted) {
         if (verdict.decision === "allow") {
           return {

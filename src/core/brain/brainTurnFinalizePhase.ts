@@ -863,6 +863,20 @@ export function cleanupTurnFinallyPhase(
     brain.backlog.unshift({ ...message, retold: true });
   }
   brain.abort = null;
+  const activeVhTurn = brain.activeVHarnessTurn;
+  brain.activeVHarnessTurn = null;
+  brain.activeVHarnessTurnPromise = null;
+  if (activeVhTurn) {
+    const vhGate =
+      typeof deps.vharnessGate === "function" ? deps.vharnessGate() : (deps.vharnessGate ?? null);
+    if (vhGate) {
+      if (signal.aborted) {
+        void vhGate.cancelTurn("turn_aborted").catch(() => undefined);
+      } else {
+        void vhGate.finishTurn(activeVhTurn).catch(() => undefined);
+      }
+    }
+  }
   brain.resetPresenceTurn();
   brain.turnConsent = null;
   brain.denyAllPending();

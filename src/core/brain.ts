@@ -264,6 +264,7 @@ import {
   type TurnTaintProvenance,
   type UntracedRun,
 } from "./brain/brainTypes.ts";
+import type { VHarnessTurnHandle } from "./vharnessKernel.ts";
 import {
   buildTurnEvidenceTextHelper,
   evaluateTurnConformalPreEmissionHelper,
@@ -458,6 +459,8 @@ export class Brain implements BrainTurnRuntime {
   /** @internal */ lastTurnInferenceTelemetry: TurnInferenceTelemetry | null = null;
   /** @internal */ readonly coActDecisions: CoActTierSelection[] = [];
   /** @internal */ lastPostActionHealth: PostActionHealthReport | null = null;
+  /** @internal */ activeVHarnessTurn: VHarnessTurnHandle | null = null;
+  /** @internal */ activeVHarnessTurnPromise: Promise<VHarnessTurnHandle | null> | null = null;
   private readonly epistemicDecisions: EpistemicDecisionRecord[] = [];
 
   constructor(deps: BrainDeps) {
@@ -1165,6 +1168,8 @@ export class Brain implements BrainTurnRuntime {
     }
     this.denyAllPending();
     this.wordsHold?.settle("aborted");
+    const vh = typeof this.deps.vharnessGate === "function" ? this.deps.vharnessGate() : this.deps.vharnessGate;
+    void vh?.cancelTurn("owner_interrupt").catch(() => undefined);
     this.abort?.abort();
   }
 
@@ -1247,6 +1252,8 @@ export class Brain implements BrainTurnRuntime {
     if (this.turnActive && this.activeTaskId === taskId) {
       this.denyAllPending();
       this.wordsHold?.settle("aborted");
+      const vh = typeof this.deps.vharnessGate === "function" ? this.deps.vharnessGate() : this.deps.vharnessGate;
+      void vh?.cancelTurn(`cancel_task:${taskId}`).catch(() => undefined);
       this.abort?.abort();
     }
   }

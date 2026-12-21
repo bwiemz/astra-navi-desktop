@@ -19,6 +19,7 @@ import type { HardwareAuthSdJwtSnapshotView } from "../../../shared/v80HardwareA
 import type { HomeClusterSnapshotView } from "../../../shared/v82HomeClusterIpc.ts";
 import type { DurableHtnSnapshotView } from "../../../shared/v83DurableHtnIpc.ts";
 import type { WhiteBoxProbeSnapshotView } from "../../../shared/v90WhiteBoxProbesIpc.ts";
+import type { VHarnessSnapshotView } from "../../../shared/v90VharnessIpc.ts";
 import { WORKBENCH_TABS, type WorkbenchBridge, type WorkbenchTab } from "../../../shared/workbench.ts";
 import { renderMemoryPanel } from "../mission-control/memory.ts";
 import { extractWorkflowDiffText, renderMissionsPanel } from "../mission-control/missions.ts";
@@ -48,6 +49,7 @@ import {
 } from "./subWorkerCowDiff.ts";
 import { renderWorkbenchXrayPanel } from "./turnXray.ts";
 import { renderWorkbenchTurnXrayProbePanel } from "./turnXrayPanel.ts";
+import { renderWorkbenchVHarnessAuditPanel } from "./vharnessAuditPanel.ts";
 import { renderWorkbenchVisionScopeTaintPanel } from "./visionScopeTaint.ts";
 import { renderWorkbenchWave2Panel } from "./wave2Panel.ts";
 
@@ -84,6 +86,7 @@ const panelMap: Record<WorkbenchTab, HTMLElement> = {
   "vision-vpi": requireEl<HTMLElement>("panel-vision-vpi"),
   credentials: requireEl<HTMLElement>("panel-credentials"),
   "home-cluster": requireEl<HTMLElement>("panel-home-cluster"),
+  vharness: requireEl<HTMLElement>("panel-vharness"),
 };
 const navButtons = Array.from(document.querySelectorAll<HTMLButtonElement>(".wb-nav-btn"));
 
@@ -104,6 +107,7 @@ let lastCredentials: HardwareAuthSdJwtSnapshotView | null = null;
 let lastHomeCluster: HomeClusterSnapshotView | null = null;
 let lastDurableHtn: DurableHtnSnapshotView | null = null;
 let lastWhiteBoxProbes: WhiteBoxProbeSnapshotView | null = null;
+let lastVHarness: VHarnessSnapshotView | null = null;
 const homeClusterUiState: HomeClusterUiState = {
   lastSelfTestSummary: null,
   peerBackend: "llama-server",
@@ -191,6 +195,9 @@ function selectTab(next: WorkbenchTab): void {
   }
   if (next === "xray" && !lastWhiteBoxProbes) {
     void refreshWhiteBoxProbesOnly();
+  }
+  if (next === "vharness" && !lastVHarness) {
+    void refreshVHarnessOnly();
   }
 }
 
@@ -357,6 +364,21 @@ async function refreshHomeClusterOnly(): Promise<void> {
       setStatus,
       refresh: async () => {
         await refreshHomeClusterOnly();
+      },
+    });
+  } catch (error) {
+    setStatus(error instanceof Error ? error.message : String(error));
+  }
+}
+
+async function refreshVHarnessOnly(): Promise<void> {
+  try {
+    lastVHarness = await window.workbench.vharness.getSnapshot();
+    renderWorkbenchVHarnessAuditPanel(panelMap.vharness, lastVHarness, {
+      vharness: window.workbench.vharness,
+      setStatus,
+      refresh: async () => {
+        await refreshVHarnessOnly();
       },
     });
   } catch (error) {
@@ -886,6 +908,9 @@ async function refresh(): Promise<void> {
     }
     if (lastHomeCluster || activeTab === "home-cluster") {
       await refreshHomeClusterOnly();
+    }
+    if (lastVHarness || activeTab === "vharness") {
+      await refreshVHarnessOnly();
     }
     renderAll();
     const firstErr = [

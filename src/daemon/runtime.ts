@@ -285,6 +285,7 @@ import type { SpatialMemoryController } from "./handlers/spatialMemoryHandlers.t
 import type { ExecutionEngineRpcController } from "./handlers/executionEngineHandlers.ts";
 import type { HomeClusterController } from "./handlers/homeClusterHandlers.ts";
 import type { DurableHtnController } from "./handlers/durableHtnHandlers.ts";
+import type { VHarnessController } from "./handlers/vharnessHandlers.ts";
 import type { VisionVpiController } from "./handlers/visionVpiHandlers.ts";
 import type { WhiteBoxProbeController } from "./handlers/whiteBoxProbeHandlers.ts";
 import type { V5RuntimeHandlers } from "./handlers/v5RuntimeWiring.ts";
@@ -824,6 +825,7 @@ export class AstraDaemon {
       this.v5Handlers.durableHtn.releaseLockedCaches();
       this.v5Handlers.flourishing.releaseLockedCaches();
       this.v5Handlers.whiteBoxProbes.releaseLockedCaches();
+      this.v5Handlers.vharness.releaseLockedCaches();
       this.emitClearedGaze(false, true);
       this.missions?.handleVaultLock();
       void killActiveWorkflows("screen-lock").catch(() => undefined);
@@ -1331,6 +1333,9 @@ export class AstraDaemon {
   }
   getWhiteBoxProbes(): WhiteBoxProbeController {
     return this.v5Handlers.whiteBoxProbes;
+  }
+  getVHarness(): VHarnessController {
+    return this.v5Handlers.vharness;
   }
 
   /** Waits up to `timeoutMs` for the background boot hardware probe (if active) so VRAM cards hydrate cleanly. */
@@ -3425,8 +3430,10 @@ export class AstraDaemon {
       this.v5Handlers.durableHtn.releaseLockedCaches();
       this.v5Handlers.flourishing.releaseLockedCaches();
       this.v5Handlers.whiteBoxProbes.releaseLockedCaches();
+      this.v5Handlers.vharness.releaseLockedCaches();
       await this.v5Handlers.homeCluster.dispose().catch(() => undefined);
       await this.v5Handlers.realtimeReflex.dispose().catch(() => undefined);
+      await this.v5Handlers.vharness.dispose().catch(() => undefined);
       await this.screenTimeline?.stop().catch(() => undefined);
       this.screenTimeline = null;
       this.connectorManager = null;

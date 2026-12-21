@@ -1,0 +1,7 @@
+# Independent Cargo configuration for hands/astra-vharness-kernel.
+# Kept path-free so release binaries never embed local home directories.
+# Build with:
+#   RUSTFLAGS="--remap-path-prefix=$PWD=/astra-src --remap-path-prefix=$HOME=/astra-home" cargo build --release --offline --locked
+
+[net]
+offline = true

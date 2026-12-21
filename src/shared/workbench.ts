@@ -11,6 +11,7 @@ import type { HardwareAuthSdJwtWorkbenchBridge } from "./v80HardwareAuthSdJwtIpc
 import type { HomeClusterWorkbenchBridge } from "./v82HomeClusterIpc.ts";
 import type { DurableHtnWorkbenchBridge } from "./v83DurableHtnIpc.ts";
 import type { WhiteBoxProbeWorkbenchBridge } from "./v90WhiteBoxProbesIpc.ts";
+import type { VHarnessWorkbenchBridge } from "./v90VharnessIpc.ts";
 import type { Wave2Bridge } from "./wave2Control.ts";
 
 /**
@@ -34,7 +35,8 @@ export type WorkbenchTab =
   | "computer-use"
   | "vision-vpi"
   | "credentials"
-  | "home-cluster";
+  | "home-cluster"
+  | "vharness";
 
 export interface WorkbenchTabMeta {
   id: WorkbenchTab;
@@ -87,6 +89,11 @@ export const WORKBENCH_TABS: readonly WorkbenchTabMeta[] = [
     label: "Home Cluster Topology & Thermal",
     shortDesc: "prima.cpp / rpc-server PQC mTLS ring & failover",
   },
+  {
+    id: "vharness",
+    label: "Kernel & Proof Ticket Audit",
+    shortDesc: "Verus astra-vharness-kernel, Lean 4 TAP tickets & cancel barrier",
+  },
 ];
 
 export interface WorkbenchBridge {
@@ -104,6 +111,7 @@ export interface WorkbenchBridge {
   homeCluster: HomeClusterWorkbenchBridge;
   durableHtn: DurableHtnWorkbenchBridge;
   whiteBoxProbes: WhiteBoxProbeWorkbenchBridge;
+  vharness: VHarnessWorkbenchBridge;
   onSelectTab(cb: (tab: WorkbenchTab) => void): () => void;
   /** Her repair log changed: the Repair log card reads it again. Carries nothing. */
   onRepairsChanged(cb: () => void): () => void;

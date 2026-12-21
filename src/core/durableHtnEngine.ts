@@ -10,6 +10,7 @@ import type {
   DurableMissionState,
 } from "../shared/v83DurableHtnIpc.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
+import { IMMUTABLE_SPEC_BLOCK_REASON, isImmutableFormalSpecPath } from "./tapProofTickets.ts";
 import {
   decomposeNaturalLanguageGoal,
   type GoalDecompositionPlan,
@@ -19,6 +20,7 @@ import {
   buildMissionVerifiedToolReceipt,
   verifySurfaceActionClaimsSync,
 } from "./unifiedActionVerification.ts";
+import type { TapProofTicketGate } from "./vharnessKernel.ts";
 import {
   ALL_LEAF_WORKER_CAPABILITIES,
   assertPathWithinMissionEnvelope,
@@ -64,7 +66,8 @@ export type DurableHtnErrorCode =
   | "ENVELOPE_KEY_MISMATCH"
   | "ENVELOPE_WRITE_OUT_OF_BOUNDS"
   | "ENVELOPE_CAPABILITY_DENIED"
-  | "ENVELOPE_USER_APPROVAL_REQUIRED";
+  | "ENVELOPE_USER_APPROVAL_REQUIRED"
+  | "TAP_PROOF_TICKET_DENIED";
 
 export class DurableHtnError extends Error {
   readonly code: DurableHtnErrorCode;
@@ -191,6 +194,8 @@ export interface DurableHtnEngineOptions {
   readonly encryptedStore?: EncryptedStore | null;
   readonly now?: () => number;
   readonly isGameModeOrThermalActive?: () => boolean;
+  /** Optional Roadmap v9 Verus-verified vHarness TAP proof ticket gate for irreversible HTN steps. */
+  readonly tapProofGate?: TapProofTicketGate | (() => TapProofTicketGate | null);
 }
 
 function sha256Hex(text: string): string {
@@ -331,6 +336,7 @@ export class DurableHtnEngine {
   private enc: EncryptedStore | null;
   private readonly now: () => number;
   private readonly isGameModeOrThermalActive: () => boolean;
+  private tapProofGate: TapProofTicketGate | (() => TapProofTicketGate | null) | null;
   private db: DatabaseSync | null = null;
   private loaded = false;
   private persistQueue: Promise<void> = Promise.resolve();
@@ -340,6 +346,15 @@ export class DurableHtnEngine {
     this.enc = options.encryptedStore ?? null;
     this.now = options.now ?? Date.now;
     this.isGameModeOrThermalActive = options.isGameModeOrThermalActive ?? (() => false);
+    this.tapProofGate = options.tapProofGate ?? null;
+  }
+
+  setTapProofGate(gate: TapProofTicketGate | (() => TapProofTicketGate | null) | null): void {
+    this.tapProofGate = gate;
+  }
+
+  private resolveTapProofGate(): TapProofTicketGate | null {
+    return typeof this.tapProofGate === "function" ? this.tapProofGate() : this.tapProofGate;
   }
 
   setEncryptedStore(enc: EncryptedStore | null): void {
@@ -601,6 +616,46 @@ export class DurableHtnEngine {
       this.mapEnvelopeError(err);
     }
 
+    // Roadmap v9.0 Track 1: Every approved irreversible HTN leaf node MUST obtain a verified
+    // Lean 4 TAP proof ticket from the real Verus-verified `astra-vharness-kernel` binary.
+    const tapGate = this.resolveTapProofGate();
+    if (nextNode.irreversible_gate === 1 && tapGate) {
+      const parsedScoped = JSON.parse(nextNode.scoped_inputs_json) as Record<string, unknown>;
+      const tapTarget =
+        typeof parsedScoped["targetPath"] === "string" && parsedScoped["targetPath"].trim()
+          ? parsedScoped["targetPath"].trim()
+          : (envelope.payload.allowedWriteRoots[0] ?? nextNode.node_id);
+      const tapBaseDir = envelope.payload.allowedWriteRoots[0];
+      if (isImmutableFormalSpecPath(tapTarget, tapBaseDir)) {
+        throw new DurableHtnError(
+          "TAP_PROOF_TICKET_DENIED",
+          `Verus vHarness TAP kernel denied irreversible HTN node "${nextNode.node_id}" (ERR_IMMUTABLE_SPEC_EDIT): ${IMMUTABLE_SPEC_BLOCK_REASON}`,
+        );
+      }
+      const tapRes = await tapGate.authorizeTier3Action({
+        source: "durable_htn",
+        toolName: `durable_htn:${nextNode.capability}`,
+        targetPath: tapTarget,
+        ...(tapBaseDir ? { baseDir: tapBaseDir } : {}),
+        actionInput: { missionId, nodeId: nextNode.node_id, capability: nextNode.capability },
+        tier: 3,
+        ownerApproved: nextNode.approval_status === "approved" && envelope.payload.approvedByUser,
+        ctrace: {
+          consent: nextNode.approval_status === "approved" ? "granted" : "missing",
+          purpose: "durable_mission_approved",
+          erasure: "none",
+          tainted: false,
+        },
+        nowMs: this.now(),
+      });
+      if (!tapRes.allowed) {
+        throw new DurableHtnError(
+          "TAP_PROOF_TICKET_DENIED",
+          `Verus vHarness TAP kernel denied irreversible HTN node "${nextNode.node_id}" (${tapRes.code}): ${tapRes.reason}`,
+        );
+      }
+    }
+
     const wsInspect = inspectWorkspaceRoots(envelope);
     if (wsInspect.symlinkViolations.length > 0) {
       return this.suspendForEnvelopeViolation(missionId, nextNode.node_id, wsInspect.symlinkViolations.join("; "));
@@ -629,6 +684,9 @@ export class DurableHtnEngine {
       groundTruthWorkspaceFingerprint: wsInspect.fingerprint,
       priorNodeSummaries,
       assertWriteWithinEnvelope: (targetPath: string): string => {
+        if (isImmutableFormalSpecPath(targetPath, envelope.payload.allowedWriteRoots[0])) {
+          throw new DurableHtnError("TAP_PROOF_TICKET_DENIED", IMMUTABLE_SPEC_BLOCK_REASON);
+        }
         try {
           return assertPathWithinMissionEnvelope(envelope, targetPath);
         } catch (err) {
@@ -645,11 +703,42 @@ export class DurableHtnEngine {
         if (existing?.state === "committed") {
           return { replayedFromLedger: true, idempotencyKey: key, result: existing.result_json ? (JSON.parse(existing.result_json) as T) : (undefined as T) };
         }
+        if (isImmutableFormalSpecPath(req.target, envelope.payload.allowedWriteRoots[0])) {
+          throw new DurableHtnError("TAP_PROOF_TICKET_DENIED", IMMUTABLE_SPEC_BLOCK_REASON);
+        }
         if (req.effectKind === "fs_write" || req.target.startsWith("/") || /^[A-Za-z]:[\\/]/.test(req.target)) {
           const check = checkPathWithinMissionEnvelope(envelope, req.target);
           if (!check.allowed) {
             envelopeViolationMessage = check.reason ?? `Out-of-envelope write: ${req.target}`;
             throw new MissionEnvelopeError("ENVELOPE_WRITE_OUT_OF_BOUNDS", envelopeViolationMessage);
+          }
+        }
+        if (req.reversible === false && tapGate) {
+          const effTap = await tapGate.authorizeTier3Action({
+            source: "durable_htn",
+            toolName: `durable_htn:${req.effectKind}`,
+            targetPath: req.target,
+            ...(envelope.payload.allowedWriteRoots[0]
+              ? { baseDir: envelope.payload.allowedWriteRoots[0] }
+              : {}),
+            actionInput: req.payload,
+            tier: 3,
+            ownerApproved:
+              envelope.payload.approvedByUser &&
+              (nextNode.irreversible_gate !== 1 || nextNode.approval_status === "approved"),
+            ctrace: {
+              consent: envelope.payload.approvedByUser ? "granted" : "missing",
+              purpose: "durable_mission_approved",
+              erasure: "none",
+              tainted: false,
+            },
+            nowMs: this.now(),
+          });
+          if (!effTap.allowed) {
+            throw new DurableHtnError(
+              "TAP_PROOF_TICKET_DENIED",
+              `Verus vHarness TAP kernel denied irreversible effect "${req.effectKind}" on "${req.target}" (${effTap.code}): ${effTap.reason}`,
+            );
           }
         }
         const payloadSha = sha256Hex(JSON.stringify(req.payload ?? null));
@@ -674,6 +763,9 @@ export class DurableHtnEngine {
     try {
       outcome = await workerExecutor(workerCtx);
     } catch (err) {
+      if (err instanceof DurableHtnError && err.code === "TAP_PROOF_TICKET_DENIED") {
+        throw err;
+      }
       if (err instanceof MissionEnvelopeError && err.code === "ENVELOPE_WRITE_OUT_OF_BOUNDS") {
         return this.suspendForEnvelopeViolation(missionId, nextNode.node_id, envelopeViolationMessage ?? err.message);
       }

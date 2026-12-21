@@ -392,6 +392,31 @@ export function createBrainToolHost(brain: BrainTurnRuntime, maxToolSteps?: numb
       return allowed;
     },
     turnBudget: () => brain.turnBudget ?? undefined,
+    vharnessGate: () =>
+      typeof deps.vharnessGate === "function" ? deps.vharnessGate() : (deps.vharnessGate ?? null),
+    vharnessTurn: async () => {
+      const gate =
+        typeof deps.vharnessGate === "function" ? deps.vharnessGate() : (deps.vharnessGate ?? null);
+      if (!gate) return null;
+      if (turnStop?.aborted) {
+        await gate.cancelTurn("brain_turn_aborted").catch(() => undefined);
+        return null;
+      }
+      if (brain.activeVHarnessTurn) return brain.activeVHarnessTurn;
+      if (!brain.activeVHarnessTurnPromise) {
+        brain.activeVHarnessTurnPromise = gate
+          .beginTurn("brain_turn")
+          .then((handle) => {
+            brain.activeVHarnessTurn = handle;
+            if (turnStop?.aborted) {
+              void gate.cancelTurn("brain_turn_aborted_during_begin");
+            }
+            return handle;
+          })
+          .catch(() => null);
+      }
+      return brain.activeVHarnessTurnPromise;
+    },
     step: () => {
       if (!brain.currentTurnIsEvent && !brain.moodStream.isHoldingForVerification()) {
         brain.moodStream.afterTool();

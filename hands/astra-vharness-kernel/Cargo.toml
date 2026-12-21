@@ -1,0 +1,31 @@
+[workspace]
+members = ["."]
+resolver = "2"
+
+[package]
+name = "astra-vharness-kernel"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Verus-verified causal session & TAP proof-carrying action ticket microkernel for Astra Navi Desktop (v9.0 Track 1)"
+
+[lib]
+name = "astra_vharness_kernel"
+path = "src/lib.rs"
+
+[[bin]]
+name = "astra-vharness-kernel"
+path = "src/main.rs"
+
+[dependencies]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(verus_keep_ghost)'] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+debug = false

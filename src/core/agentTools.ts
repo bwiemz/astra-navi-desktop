@@ -132,6 +132,13 @@ import { BUDGET_DECLINE_RESULT, cutWhole, oneLine, type TurnBudget } from "./tur
 import { readWebPage, webSearch, type PageLink, type SearchResult } from "./web.ts";
 import { resolvePluginTool, type PluginRegistry } from "./pluginSdk.ts";
 import { verifyMemoryWriteEntailment, verifyShellCommandPreExec } from "./runtimeTruth.ts";
+import {
+  classifyToolActionTier,
+  commandTargetsImmutableFormalSpec,
+  IMMUTABLE_SPEC_BLOCK_REASON,
+  isImmutableFormalSpecPath,
+} from "./tapProofTickets.ts";
+import type { TapProofTicketGate, VHarnessTurnHandle } from "./vharnessKernel.ts";
 import type { DetailItem } from "../shared/ipc.ts";
 import { detailFromDiagnostic, detailFromTestFailure } from "./detailItems.ts";
 
@@ -467,6 +474,10 @@ export interface ToolHost {
    * as for her research process, whose whole job is searching.
    */
   searchesPerReply?: number;
+  /** Optional Roadmap v9 Verus-verified vHarness causal & TAP proof ticket gate. */
+  vharnessGate?: TapProofTicketGate | (() => TapProofTicketGate | null);
+  /** Optional lazy causal turn handle bound to the current Brain turn. */
+  vharnessTurn?(): Promise<VHarnessTurnHandle | null>;
   /** Tells the desktop app where a tool is about to act, so she can go there. */
   presence?: ToolPresence;
 }
@@ -925,6 +936,61 @@ function gate<Input>(
           return ENOUGH_SEARCHING;
         }
       }
+      const resolveVHarnessGate = (): TapProofTicketGate | null =>
+        typeof host.vharnessGate === "function" ? host.vharnessGate() : (host.vharnessGate ?? null);
+      const extractTapTargetPath = (): string => {
+        if (typeof input === "object" && input !== null) {
+          const rec = input as Record<string, unknown>;
+          for (const key of ["path", "target", "url", "command", "to", "file"]) {
+            const v = rec[key];
+            if (typeof v === "string" && v.trim()) return v.trim().slice(0, 512);
+          }
+        }
+        return policySnapshot.workspace;
+      };
+      // Immutable-Spec Rule (Roadmap v9.0 Track 1 / arXiv:2509.22908): LLM tools are HARD-BLOCKED
+      // from mutating formal/lean/ safety specifications (including via file/dir/dangling symlinks)
+      // before prompt or execution.
+      if (toolName === TOOLS.writeFile) {
+        const rawWritePath =
+          typeof input === "object" && input !== null && typeof (input as Record<string, unknown>)["path"] === "string"
+            ? ((input as Record<string, unknown>)["path"] as string)
+            : "";
+        if (rawWritePath) {
+          const resolvedWritePath = await resolveToolPath(rawWritePath, policySnapshot).catch(() => rawWritePath);
+          if (
+            isImmutableFormalSpecPath(rawWritePath, policySnapshot.workspace) ||
+            isImmutableFormalSpecPath(resolvedWritePath, policySnapshot.workspace)
+          ) {
+            await resolveVHarnessGate()?.recordImmutableSpecAttempt({
+              source: "brain_tool",
+              toolName,
+              targetPath: rawWritePath,
+            });
+            audit("refused", "refused", IMMUTABLE_SPEC_BLOCK_REASON);
+            return `That failed: ${IMMUTABLE_SPEC_BLOCK_REASON}`;
+          }
+        }
+      }
+      if (
+        (toolName === TOOLS.runCommand || toolName === TOOLS.startMission) &&
+        typeof input === "object" &&
+        input !== null &&
+        typeof (input as Record<string, unknown>)["command"] === "string" &&
+        commandTargetsImmutableFormalSpec(
+          (input as Record<string, unknown>)["command"] as string,
+          policySnapshot.workspace,
+        )
+      ) {
+        const cmdText = (input as Record<string, unknown>)["command"] as string;
+        await resolveVHarnessGate()?.recordImmutableSpecAttempt({
+          source: "brain_tool",
+          toolName,
+          targetPath: cmdText.slice(0, 256),
+        });
+        audit("refused", "refused", IMMUTABLE_SPEC_BLOCK_REASON);
+        return `That failed: ${IMMUTABLE_SPEC_BLOCK_REASON}`;
+      }
       const carePreExec =
         toolName === TOOLS.runCommand &&
         typeof input === "object" &&
@@ -1114,6 +1180,74 @@ function gate<Input>(
         if (!host.consumeGrant(matchedGrantId)) {
           audit("refused", "refused", "capability grant expired or exhausted");
           return "That failed: capability grant expired or was exhausted.";
+        }
+      }
+
+      // Roadmap v9.0 Track 1: Verus-verified vHarness cancel-barrier, causal callback ordering,
+      // and Lean 4 TAP proof-carrying action ticket enforcement for every Tier-3 irreversible call.
+      const vharnessGate = resolveVHarnessGate();
+      let vharnessTurnHandle: VHarnessTurnHandle | null = null;
+      if (vharnessGate) {
+        if (host.signal?.()?.aborted) {
+          await vharnessGate.cancelTurn("tool_pre_exec_aborted").catch(() => undefined);
+          audit("refused", "refused", "cancelled before tool execution");
+          return "That failed: cancelled by vHarness interrupt barrier before execution (0 post-cancellation side effects).";
+        }
+        vharnessTurnHandle = (await host.vharnessTurn?.().catch(() => null)) ?? null;
+        if (vharnessTurnHandle) {
+          if (host.signal?.()?.aborted || vharnessGate.isTurnCancelled(vharnessTurnHandle.epoch)) {
+            await vharnessGate.checkToolCallback({
+              epoch: vharnessTurnHandle.epoch,
+              turnId: vharnessTurnHandle.turnId,
+              callbackSeq: vharnessTurnHandle.nextCallbackSeq(),
+              toolName,
+            }).catch(() => undefined);
+            audit("refused", "refused", "cancelled by vHarness causal barrier");
+            return "That failed: cancelled by vHarness interrupt barrier before execution (0 post-cancellation side effects).";
+          }
+          const cbOrder = await vharnessGate.checkToolCallback({
+            epoch: vharnessTurnHandle.epoch,
+            turnId: vharnessTurnHandle.turnId,
+            callbackSeq: vharnessTurnHandle.nextCallbackSeq(),
+            toolName,
+          });
+          if (!cbOrder.allowed) {
+            audit("refused", "refused", `vHarness causal barrier rejected (${cbOrder.code})`);
+            return `That failed: tool execution blocked by vHarness causal barrier (${cbOrder.code}).`;
+          }
+        }
+        const tier = classifyToolActionTier(
+          toolName,
+          input,
+          verdict.decision === "ask" ? verdict.actionPreview : undefined,
+        );
+        if (tier === 3) {
+          const tapDecision = await vharnessGate.authorizeTier3Action({
+            source: "brain_tool",
+            ...(vharnessTurnHandle
+              ? { epoch: vharnessTurnHandle.epoch, turnId: vharnessTurnHandle.turnId }
+              : {}),
+            toolName,
+            targetPath: extractTapTargetPath(),
+            baseDir: policySnapshot.workspace,
+            actionInput: input,
+            tier: 3,
+            ownerApproved: approved,
+            ctrace: {
+              consent: approved ? "granted" : "missing",
+              purpose: "owner_direct_task",
+              erasure: "none",
+              tainted:
+                tainted ||
+                policySnapshot.visualTaint === true ||
+                policySnapshot.audioTaint === true ||
+                policySnapshot.mcpTaint === true,
+            },
+          });
+          if (!tapDecision.allowed) {
+            audit("refused", "refused", `TAP proof ticket denied (${tapDecision.code}): ${tapDecision.reason}`);
+            return `That failed: Tier-3 action denied by Verus vHarness TAP kernel (${tapDecision.code}): ${tapDecision.reason}`;
+          }
         }
       }
 
@@ -1422,6 +1556,12 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
         async (input) => {
           const policy = host.policy();
           const path = await resolveToolPath(input.path, policy);
+          if (
+            isImmutableFormalSpecPath(input.path, policy.workspace) ||
+            isImmutableFormalSpecPath(path, policy.workspace)
+          ) {
+            return `That failed: ${IMMUTABLE_SPEC_BLOCK_REASON}`;
+          }
           await host.presence?.subject({ kind: "path", path });
           const info = await stat(path);
           if (!info.isFile()) return `${path} is not a file.`;
@@ -1528,6 +1668,12 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
         async (input) => {
           const policy = host.policy();
           const path = await resolveToolPath(input.path, policy);
+          if (
+            isImmutableFormalSpecPath(input.path, policy.workspace) ||
+            isImmutableFormalSpecPath(path, policy.workspace)
+          ) {
+            return `That failed: ${IMMUTABLE_SPEC_BLOCK_REASON}`;
+          }
           await host.presence?.subject({ kind: "path", path });
           let capturedSnapshotId: string | undefined;
           let undoWarning = "";

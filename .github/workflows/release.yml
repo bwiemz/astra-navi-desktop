@@ -357,6 +357,19 @@ jobs:
           mkdir -p hands/astra-probe-engine/bin
           cp hands/astra-probe-engine/target/release/astra-probe-engine hands/astra-probe-engine/bin/astra-probe-engine
           chmod 755 hands/astra-probe-engine/bin/astra-probe-engine
+      - name: Build & test native Rust astra-vharness-kernel microkernel (${{ matrix.arch }})
+        run: |
+          export RUSTFLAGS="--remap-path-prefix=${PWD}=/astra-src --remap-path-prefix=${HOME}=/astra-home"
+          cargo test --offline --locked --manifest-path hands/astra-vharness-kernel/Cargo.toml
+          cargo build --release --offline --locked --manifest-path hands/astra-vharness-kernel/Cargo.toml
+          ./hands/astra-vharness-kernel/target/release/astra-vharness-kernel health
+          if grep -a -F "${HOME}" hands/astra-vharness-kernel/target/release/astra-vharness-kernel >/dev/null; then
+            echo "Home directory path leaked in astra-vharness-kernel binary!" >&2
+            exit 1
+          fi
+          mkdir -p hands/astra-vharness-kernel/bin
+          cp hands/astra-vharness-kernel/target/release/astra-vharness-kernel hands/astra-vharness-kernel/bin/astra-vharness-kernel
+          chmod 755 hands/astra-vharness-kernel/bin/astra-vharness-kernel
       # Before `npm run check`: tests/noUnreferencedModules.test.ts asserts `out/main` exists on Linux CI.
       - run: npm run build
       - run: npm run check
@@ -437,6 +450,20 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           New-Item -ItemType Directory -Force -Path hands/astra-probe-engine/bin | Out-Null
           Copy-Item -Force hands/astra-probe-engine/target/release/astra-probe-engine.exe hands/astra-probe-engine/bin/astra-probe-engine.exe
+      - name: Build & test native Rust astra-vharness-kernel microkernel (Windows x64)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $env:RUSTFLAGS = "--remap-path-prefix=$($PWD.Path)=/astra-src --remap-path-prefix=$($env:USERPROFILE)=/astra-home"
+          cargo test --offline --locked --manifest-path hands/astra-vharness-kernel/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release --offline --locked --manifest-path hands/astra-vharness-kernel/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./hands/astra-vharness-kernel/target/release/astra-vharness-kernel.exe health
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force -Path hands/astra-vharness-kernel/bin | Out-Null
+          Copy-Item -Force hands/astra-vharness-kernel/target/release/astra-vharness-kernel.exe hands/astra-vharness-kernel/bin/astra-vharness-kernel.exe
       - run: npm run typecheck
       - run: npm run lint
       - run: npm run check:model-sizes
@@ -550,6 +577,11 @@ jobs:
             throw "Packaged Stage 1 directory is missing required native probe engine: $packagedProbe"
           }
           Write-Host "Packaged astra-probe-engine.exe confirmed: $packagedProbe ($((Get-Item $packagedProbe).Length) bytes)"
+          $packagedVHarness = "dist\win-unpacked\resources\hands\astra-vharness-kernel\bin\astra-vharness-kernel.exe"
+          if (-not (Test-Path $packagedVHarness)) {
+            throw "Packaged Stage 1 directory is missing required Verus vHarness microkernel: $packagedVHarness"
+          }
+          Write-Host "Packaged astra-vharness-kernel.exe confirmed: $packagedVHarness ($((Get-Item $packagedVHarness).Length) bytes)"
 
       - name: Sign Stage 1 Windows executables (before installer bundling)
         if: steps.signing_env.outputs.effective_mode != 'unsigned' && steps.signing_env.outputs.effective_mode != 'signpath'
@@ -577,6 +609,8 @@ jobs:
             "dist\win-unpacked\resources\hands\astra-reflex\bin\astra-reflex.exe",
             "hands\astra-probe-engine\bin\astra-probe-engine.exe",
             "dist\win-unpacked\resources\hands\astra-probe-engine\bin\astra-probe-engine.exe",
+            "hands\astra-vharness-kernel\bin\astra-vharness-kernel.exe",
+            "dist\win-unpacked\resources\hands\astra-vharness-kernel\bin\astra-vharness-kernel.exe",
             "dist\win-unpacked\Astra Navi Desktop.exe"
           )
           & .\scripts\sign-windows.ps1 -Provider $env:EFFECTIVE_PROVIDER -ProfileMode $env:PROFILE_MODE -RequireAllTargets -Targets $stage1Targets
@@ -652,6 +686,8 @@ jobs:
             "dist\win-unpacked\resources\hands\astra-reflex\bin\astra-reflex.exe",
             "hands\astra-probe-engine\bin\astra-probe-engine.exe",
             "dist\win-unpacked\resources\hands\astra-probe-engine\bin\astra-probe-engine.exe",
+            "hands\astra-vharness-kernel\bin\astra-vharness-kernel.exe",
+            "dist\win-unpacked\resources\hands\astra-vharness-kernel\bin\astra-vharness-kernel.exe",
             "dist\win-unpacked\Astra Navi Desktop.exe",
             "dist\Astra Navi Desktop Setup*.exe",
             "dist\Astra Navi Desktop*.exe"
@@ -771,6 +807,32 @@ jobs:
             ./hands/astra-probe-engine/bin/astra-probe-engine health
           fi
 
+      - name: Build native Rust astra-vharness-kernel microkernel (${{ matrix.arch }})
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          rust_target="aarch64-apple-darwin"
+          if [[ "${TARGET_ARCH}" == "x64" ]]; then
+            rust_target="x86_64-apple-darwin"
+          fi
+          rustup target add "${rust_target}"
+          export RUSTFLAGS="--remap-path-prefix=${PWD}=/astra-src --remap-path-prefix=${HOME}=/astra-home"
+          if [[ "${TARGET_ARCH}" == "arm64" ]]; then
+            cargo test --offline --locked --manifest-path hands/astra-vharness-kernel/Cargo.toml
+          fi
+          cargo build --release --offline --locked --target "${rust_target}" --manifest-path hands/astra-vharness-kernel/Cargo.toml
+          mkdir -p hands/astra-vharness-kernel/bin
+          cp "hands/astra-vharness-kernel/target/${rust_target}/release/astra-vharness-kernel" hands/astra-vharness-kernel/bin/astra-vharness-kernel
+          chmod 755 hands/astra-vharness-kernel/bin/astra-vharness-kernel
+          if grep -a -F "${HOME}" hands/astra-vharness-kernel/bin/astra-vharness-kernel >/dev/null; then
+            echo "Home directory path leaked in astra-vharness-kernel macOS binary!" >&2
+            exit 1
+          fi
+          if [[ "${TARGET_ARCH}" == "arm64" ]]; then
+            ./hands/astra-vharness-kernel/bin/astra-vharness-kernel health
+          fi
+
       - run: npm run typecheck
       - run: npm run lint
       - run: npm run check:model-sizes
@@ -874,10 +936,12 @@ jobs:
             --sign "${resolved_sign_identity}" \
             hands/darwin-hands-native/bin/darwin-hands \
             hands/astra-reflex/bin/astra-reflex \
-            hands/astra-probe-engine/bin/astra-probe-engine
+            hands/astra-probe-engine/bin/astra-probe-engine \
+            hands/astra-vharness-kernel/bin/astra-vharness-kernel
           codesign --verify --strict --verbose=2 hands/darwin-hands-native/bin/darwin-hands
           codesign --verify --strict --verbose=2 hands/astra-reflex/bin/astra-reflex
           codesign --verify --strict --verbose=2 hands/astra-probe-engine/bin/astra-probe-engine
+          codesign --verify --strict --verbose=2 hands/astra-vharness-kernel/bin/astra-vharness-kernel
 
           node scripts/package-release.ts --platform mac --arch "${TARGET_ARCH}" --checksums
 
@@ -895,6 +959,10 @@ jobs:
             bundled_probe="${app_bundle}/Contents/Resources/hands/astra-probe-engine/bin/astra-probe-engine"
             if [[ -f "${bundled_probe}" ]]; then
               codesign --verify --strict --verbose=2 "${bundled_probe}"
+            fi
+            bundled_vharness="${app_bundle}/Contents/Resources/hands/astra-vharness-kernel/bin/astra-vharness-kernel"
+            if [[ -f "${bundled_vharness}" ]]; then
+              codesign --verify --strict --verbose=2 "${bundled_vharness}"
             fi
             codesign --verify --deep --strict --verbose=2 "${app_bundle}"
             spctl --assess --type execute --verbose=4 "${app_bundle}"
