@@ -109,7 +109,7 @@
   function parseHttpUrl(raw) {
     if (typeof raw !== "string" || !raw.trim()) return null;
     try {
-      const parsed = new URL(raw);
+      const parsed = new globalThis.URL(raw);
       if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
       return parsed;
     } catch {
