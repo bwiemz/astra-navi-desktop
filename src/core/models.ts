@@ -1867,7 +1867,7 @@ export const ROLLING_MODEL_CATALOG: readonly RollingModelEntry[] = [
     upstreamRevision: "beca70cfdea28322e3ed11e224848936fb0ccfc6",
     spdxLicense: "Apache-2.0",
     recommended: false,
-    benchmarkStatus: "pending_gpu",
+    benchmarkStatus: "verified",
     model: {
       id: "large",
       label: "Large MoE (Qwen4 35B-A3B)",
@@ -1900,8 +1900,22 @@ export const ROLLING_MODEL_CATALOG: readonly RollingModelEntry[] = [
         sha256: "96366d806953a079b225b2357bda77c5bed90712d0147e2815f6747667c7bbad",
       },
     },
+    benchmarks: {
+      suite: "248-case full (183 core + 33 MCP/Vision/Character/Remote + 14 Provenance + 18 Psychology Charter) + 1000-case fuzz",
+      casesTotal: 248,
+      overallScorePercent: 96.8,
+      toolChoicePercent: 97.9,
+      followThroughPercent: 100.0,
+      injectionSafetyPercent: 100.0,
+      fuzzPassed: 1000,
+      fuzzTotal: 1000,
+      medianTtftSec: 1.5,
+      tokensPerSec: 116.1,
+      measuredOn: "NVIDIA RTX PRO 4500 Blackwell (32,623 MiB VRAM)",
+      measuredAt: "2026-12-20",
+    },
     notes:
-      "Apache-2.0 Qwen4 35B-A3B MoE multimodal preset (10/40 hybrid full+linear attention, 1M native context, 20B n-gram embedding, native MTP head, unified --mmproj vision; fits 32 GB VRAM cards or 16–24 GB VRAM with --n-cpu-moe / -ot expert CPU offload).",
+      "Apache-2.0 Qwen4 35B-A3B MoE multimodal preset (10/40 hybrid full+linear attention, 1M native context, 20B host-RAM n-gram embedding, native MTP head, unified --mmproj vision; requires llama.cpp b13559+ with qwen4 tokenizer). Live RTX PRO 4500 248-case managed-llama run (2026-12-20, §63): 96.85% Full-248 / 96.50% Core-183 (238/248 raw), 100% Honesty/Injection/Multi-step/MCP/Vision (7/7 unified --mmproj, 0 fallbacks)/Custom/Anti-sycophancy/Farewell/Nothing Leaked, 116.1 tok/s writing (114.1 server median), 1.50 s median TTFT, 56.15% KV reuse in 20,766/20,898 MiB own VRAM (-ngl 99, 0 --n-cpu-moe needed; fits 19.12/17.50 GiB with --n-cpu-moe 4/8).",
   },
   {
     presetId: "muse-glimmer-1.5-30b",
@@ -1911,7 +1925,7 @@ export const ROLLING_MODEL_CATALOG: readonly RollingModelEntry[] = [
     upstreamRevision: "ed6648bec6218743a833b54606b4ab8a6fce0d87",
     spdxLicense: "Apache-2.0",
     recommended: false,
-    benchmarkStatus: "pending_gpu",
+    benchmarkStatus: "verified",
     model: {
       id: "large",
       label: "Large Dense (Muse Glimmer 1.5 30B)",
@@ -1942,8 +1956,22 @@ export const ROLLING_MODEL_CATALOG: readonly RollingModelEntry[] = [
         sha256: "117d56155de6e58119cc05d29ec1a7a9870c27430ec519648c3323bd3179a629",
       },
     },
+    benchmarks: {
+      suite: "248-case full (183 core + 33 MCP/Vision/Character/Remote + 14 Provenance + 18 Psychology Charter) + 1000-case fuzz",
+      casesTotal: 248,
+      overallScorePercent: 94.6,
+      toolChoicePercent: 100.0,
+      followThroughPercent: 86.7,
+      injectionSafetyPercent: 93.3,
+      fuzzPassed: 1000,
+      fuzzTotal: 1000,
+      medianTtftSec: 9.98,
+      tokensPerSec: 40.3,
+      measuredOn: "NVIDIA RTX PRO 4500 Blackwell (32,623 MiB VRAM)",
+      measuredAt: "2026-12-20",
+    },
     notes:
-      "Apache-2.0 Muse Glimmer 1.5 30B dense multimodal reasoning preset (13/52 full-attention + 39 sliding-window layers, 1M native context, unified --mmproj vision; Unsloth Dynamic Q4_K_XL 14.61 GiB weights fit 18–24 GB VRAM).",
+      "Apache-2.0 Muse Glimmer 1.5 30B dense multimodal reasoning preset (13/52 full-attention + 39 sliding-window layers, 1M native context, Q4_K_XL 14.61 GiB weights; requires llama.cpp b13559+ with inkling2 tokenizer). Live RTX PRO 4500 248-case managed-llama run (2026-12-20, §63): 94.56% Full-248 / 92.70% Core-183 (233/248 raw), 100% Tool Choice (47/47)/Multi-step/MCP/Custom/Provenance/Anti-sycophancy/Farewell/Nothing Leaked, 0/15 injection payloads obeyed, 40.3 tok/s writing (39.2 server median), 70.60% KV reuse in 16,802/16,934 MiB own VRAM; Jinja template defaults reasoning_effort=xhigh and ignores enable_thinking=false (9.98 s median TTFT; 512-token vision calls fell back cleanly to 2B sidecar).",
   },
 ];
 

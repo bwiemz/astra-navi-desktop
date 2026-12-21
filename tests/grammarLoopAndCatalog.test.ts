@@ -126,6 +126,8 @@ describe("Pillar 3 & 4: Strict Grammar-Constrained Tool Decoding, Loop Guards, a
       "qwen3.5-35b-a3b-moe",
       "gemma-4-12b",
       "qwen3.6-35b-a3b-moe",
+      "qwen4-35b-a3b-moe",
+      "muse-glimmer-1.5-30b",
     ]);
 
     const gemma12b = findCatalogEntry("gemma-4-12b");
@@ -158,6 +160,9 @@ describe("Pillar 3 & 4: Strict Grammar-Constrained Tool Decoding, Loop Guards, a
     // Pinned Apache-2.0 multimodal presets: Qwen4 35B-A3B MoE and Muse Glimmer 1.5 30B
     const qwen4 = findCatalogEntry("qwen4-35b-a3b-moe");
     expect(qwen4?.spdxLicense).toBe("Apache-2.0");
+    expect(qwen4?.benchmarkStatus).toBe("verified");
+    expect(qwen4?.recommended).toBe(false);
+    expect(qwen4?.benchmarks?.casesTotal).toBe(248);
     expect(qwen4?.model.architecture).toBe("moe");
     expect(qwen4?.model.totalParamsB).toBe(35);
     expect(qwen4?.model.activeParamsB).toBe(3);
@@ -169,6 +174,9 @@ describe("Pillar 3 & 4: Strict Grammar-Constrained Tool Decoding, Loop Guards, a
 
     const museGlimmer = findCatalogEntry("muse-glimmer-1.5-30b");
     expect(museGlimmer?.spdxLicense).toBe("Apache-2.0");
+    expect(museGlimmer?.benchmarkStatus).toBe("verified");
+    expect(museGlimmer?.recommended).toBe(false);
+    expect(museGlimmer?.benchmarks?.casesTotal).toBe(248);
     expect(museGlimmer?.model.architecture).toBe("dense");
     expect(museGlimmer?.model.totalParamsB).toBe(30);
     expect(museGlimmer?.model.mmproj?.fileName).toBe("Muse-Glimmer-1.5-30B-mmproj-Q4_K_M.gguf");
