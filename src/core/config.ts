@@ -181,7 +181,21 @@ export const ConfigSchema = z.object({
           binaryPath: z.string().max(300).default(""),
           port: z.number().int().min(0).max(65535).default(0),
           enableMtp: z.boolean().default(false),
-          speculativeMode: z.enum(["none", "mtp", "eagle3", "external_draft"]).optional(),
+          speculativeMode: z
+            .enum([
+              "auto",
+              "none",
+              "mtp",
+              "eagle3",
+              "external_draft",
+              "ngram-mod",
+              "ngram-map-k4v",
+              "draft-simple",
+              "draft-dflash",
+              "draft-dflash2",
+              "draft-mtp,ngram-mod",
+            ])
+            .optional(),
           draftModelPath: z.string().max(400).optional(),
           preferTurboQuant: z.boolean().optional(),
           preferExpectedAttention: z.boolean().optional(),

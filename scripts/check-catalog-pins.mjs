@@ -22,6 +22,7 @@ import {
   auditOptInVisualMemoryPins,
   auditOptInVoiceModelPins,
   auditRollingModelCatalog,
+  auditSpeculativeDraftPins,
   auditV93SpatialAvatarSbom,
   V93_BANNED_SBOM_FILE_PATTERNS,
   V93_BANNED_SBOM_MANIFEST_PATTERNS,
@@ -36,7 +37,7 @@ import {
   OPT_IN_REFLEX_MODEL_PINS,
   OPT_IN_VOICE_MODEL_PINS,
 } from "../src/core/hubModelPins.ts";
-import { ROLLING_MODEL_CATALOG } from "../src/core/models.ts";
+import { PINNED_SPECULATIVE_DRAFT_ASSETS, ROLLING_MODEL_CATALOG } from "../src/core/models.ts";
 
 const DEFAULT_REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -146,6 +147,7 @@ export async function checkCatalogPins(options = {}) {
   }
 
   let catalog = ROLLING_MODEL_CATALOG;
+  let speculativeDraftPins = PINNED_SPECULATIVE_DRAFT_ASSETS;
   let optInVoicePins = Object.values(OPT_IN_VOICE_MODEL_PINS);
   let optInGroundingPins = Object.values(OPT_IN_GROUNDING_MODEL_PINS);
   let optInReflexPins = Object.values(OPT_IN_REFLEX_MODEL_PINS);
@@ -166,6 +168,9 @@ export async function checkCatalogPins(options = {}) {
   if (root !== DEFAULT_REPO_ROOT) {
     const mod = await import(`${pathToFileURL(modelsPath).href}?t=${Date.now()}`);
     catalog = Array.isArray(mod.ROLLING_MODEL_CATALOG) ? mod.ROLLING_MODEL_CATALOG : [];
+    speculativeDraftPins = Array.isArray(mod.PINNED_SPECULATIVE_DRAFT_ASSETS)
+      ? mod.PINNED_SPECULATIVE_DRAFT_ASSETS
+      : [];
     const hubPinsPath = join(root, "src", "core", "hubModelPins.ts");
     if (existsSync(hubPinsPath)) {
       const hubMod = await import(`${pathToFileURL(hubPinsPath).href}?t=${Date.now()}`);
@@ -220,6 +225,10 @@ export async function checkCatalogPins(options = {}) {
   }
 
   const report = auditRollingModelCatalog(catalog);
+  const speculativeDraftReport =
+    speculativeDraftPins.length > 0
+      ? auditSpeculativeDraftPins(speculativeDraftPins)
+      : { ok: true, checkedEntries: 0, pinnedCount: 0, violations: [] };
   const optInVoiceReport =
     optInVoicePins.length > 0
       ? auditOptInVoiceModelPins(optInVoicePins)
@@ -244,6 +253,7 @@ export async function checkCatalogPins(options = {}) {
   const v93RepoAssetScan = scanRepoForBannedV93Assets(root);
   const combinedViolations = [
     ...report.violations,
+    ...speculativeDraftReport.violations,
     ...optInVoiceReport.violations,
     ...optInVisualReport.violations,
     ...optInNliReport.violations,
@@ -254,6 +264,7 @@ export async function checkCatalogPins(options = {}) {
   ];
   const combinedOk =
     report.ok &&
+    speculativeDraftReport.ok &&
     optInVoiceReport.ok &&
     optInVisualReport.ok &&
     optInNliReport.ok &&
@@ -265,6 +276,7 @@ export async function checkCatalogPins(options = {}) {
     ...report,
     ok: combinedOk,
     violations: combinedViolations,
+    speculativeDraftAudit: speculativeDraftReport,
     optInVoiceAudit: optInVoiceReport,
     optInVisualAudit: optInVisualReport,
     optInNliAudit: optInNliReport,
@@ -274,7 +286,7 @@ export async function checkCatalogPins(options = {}) {
     v93RepoAssetScan,
     skipped: false,
     detail: combinedOk
-      ? `${report.pinnedCount}/${report.checkedEntries} ROLLING_MODEL_CATALOG entries + ${optInVoiceReport.pinnedCount}/${optInVoiceReport.checkedEntries} opt-in voice pins + ${optInVisualReport.pinnedCount}/${optInVisualReport.checkedEntries} opt-in visual/PII pins + ${optInNliReport.pinnedCount}/${optInNliReport.checkedEntries} opt-in NLI pins + ${optInGroundingReport.pinnedCount}/${optInGroundingReport.checkedEntries} opt-in grounding pins + ${optInReflexReport.pinnedCount}/${optInReflexReport.checkedEntries} opt-in reflex pins + ${v93SpatialSbomReport.pinnedCount}/${v93SpatialSbomReport.checkedEntries} v9.3 spatial/avatar SBOM pins verified (0 FLAME/HOV-SG/MonoGS/RTG-SLAM/InsightFace hits across ${v93RepoAssetScan.scannedFiles} files)`
+      ? `${report.pinnedCount}/${report.checkedEntries} ROLLING_MODEL_CATALOG entries + ${speculativeDraftReport.pinnedCount}/${speculativeDraftReport.checkedEntries} speculative draft pins + ${optInVoiceReport.pinnedCount}/${optInVoiceReport.checkedEntries} opt-in voice pins + ${optInVisualReport.pinnedCount}/${optInVisualReport.checkedEntries} opt-in visual/PII pins + ${optInNliReport.pinnedCount}/${optInNliReport.checkedEntries} opt-in NLI pins + ${optInGroundingReport.pinnedCount}/${optInGroundingReport.checkedEntries} opt-in grounding pins + ${optInReflexReport.pinnedCount}/${optInReflexReport.checkedEntries} opt-in reflex pins + ${v93SpatialSbomReport.pinnedCount}/${v93SpatialSbomReport.checkedEntries} v9.3 spatial/avatar SBOM pins verified (0 FLAME/HOV-SG/MonoGS/RTG-SLAM/InsightFace hits across ${v93RepoAssetScan.scannedFiles} files)`
       : combinedViolations.map((v) => `[${v.code}] ${v.detail}`).join("; "),
   };
 }

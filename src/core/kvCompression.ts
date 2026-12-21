@@ -13,6 +13,7 @@ export type KvQuantBits = 3 | 4;
 export type NegotiatedKvCacheType = "f16" | "f8_e4m3" | "q8_0" | "q4_0" | "tq3_0";
 
 export type SpeculativeDecodingMode =
+  | "auto"
   | "none"
   | "mtp"
   | "eagle3"
@@ -20,6 +21,8 @@ export type SpeculativeDecodingMode =
   | "ngram-mod"
   | "ngram-map-k4v"
   | "draft-simple"
+  | "draft-dflash"
+  | "draft-dflash2"
   | "draft-mtp,ngram-mod";
 
 export interface KvAndSpeculativeCapabilities {
@@ -39,6 +42,10 @@ export interface KvAndSpeculativeCapabilities {
   supportsEagle3: boolean;
   /** True when `--spec-type draft-simple` is advertised. */
   supportsDraftSimple?: boolean;
+  /** True when `--spec-type draft-dflash` block-diffusion drafter is advertised. */
+  supportsDflash?: boolean;
+  /** True when `--spec-type draft-dflash2` block-diffusion drafter is advertised. */
+  supportsDflash2?: boolean;
   /** True when `--spec-type ngram-mod` is advertised. */
   supportsNgramMod?: boolean;
   /** True when `--spec-type ngram-map-k4v` is advertised. */
@@ -47,6 +54,20 @@ export interface KvAndSpeculativeCapabilities {
   supportsSpecDraftModel?: boolean;
   /** True when `--spec-draft-n-max` (current upstream flag; `--draft-max` was removed) is advertised. */
   supportsSpecDraftNMax: boolean;
+  /** True when `--spec-draft-n-min` (current upstream flag; `--draft-min` was removed) is advertised. */
+  supportsSpecDraftNMin?: boolean;
+  /** True when `--spec-draft-p-min` / `--draft-p-min` is advertised. */
+  supportsSpecDraftPMin?: boolean;
+  /** True when `--spec-draft-ngl` / `-ngld` / `--gpu-layers-draft` is advertised. */
+  supportsSpecDraftNgl?: boolean;
+  /** True when `--spec-draft-sampling {greedy,probabilistic}` lossless rejection sampling is advertised. */
+  supportsSpecDraftSampling?: boolean;
+  /** True when `-b` / `--batch-size` is advertised. */
+  supportsBatchSize?: boolean;
+  /** True when `-ub` / `--ubatch-size` is advertised. */
+  supportsUbatchSize?: boolean;
+  /** True when `--cache-reuse` suffix KV reuse is advertised. */
+  supportsCacheReuse?: boolean;
   /** True when `--ctx-checkpoints` recurrent state checkpointing is advertised. */
   supportsCtxCheckpoints?: boolean;
   /** True when `--checkpoint-min-step` is advertised. */
@@ -81,6 +102,13 @@ export interface KvCacheNegotiationPlan {
 export interface SpeculativeDecodingArgsInput {
   mode: SpeculativeDecodingMode;
   draftTokens?: number;
+  draftTokensMin?: number | null;
+  draftPMin?: number | null;
+  draftGpuLayers?: number | "all" | "auto" | "0" | null;
+  /** Speculative sampling mode (`"probabilistic"` lossless rejection sampling unlocks +35-55% at T=0.7). */
+  draftSampling?: "probabilistic" | "greedy" | null;
+  /** When true (b13559+ with `--kv-unified`), MTP keeps caller's `-np` instead of forcing `-np 1`. */
+  allowParallelSlots?: boolean;
   draftModelPath?: string | null;
   capabilities?: Partial<KvAndSpeculativeCapabilities> | null;
   mtpDraftKvPrecision?: "f16" | "q8_0";
@@ -142,11 +170,13 @@ export class SpeculativeAcceptanceTracker {
     windowSize?: number;
   } = {}) {
     this.specType = (options.specType ?? "none").trim() || "none";
-    const defaultFloor = this.specType.includes("draft-mtp")
-      ? 0.3
-      : this.specType.includes("draft-simple") || this.specType === "external_draft"
-        ? 0.45
-        : 0.35;
+    const defaultFloor = this.specType.includes("draft-dflash")
+      ? 0.1
+      : this.specType.includes("draft-mtp")
+        ? 0.3
+        : this.specType.includes("draft-simple") || this.specType === "external_draft"
+          ? 0.45
+          : 0.35;
     this.minBreakEvenRate = Math.max(
       0.05,
       Math.min(0.95, options.minBreakEvenRate ?? defaultFloor),
@@ -287,6 +317,10 @@ export function probeKvAndSpeculativeCapabilities(helpText: string): KvAndSpecul
     supportsSpecType && /\b(?:draft-eagle3|eagle-?3)\b/i.test(helpText);
   const supportsDraftSimple =
     supportsSpecType && /\bdraft-simple\b/i.test(helpText);
+  const supportsDflash =
+    supportsSpecType && /\bdraft-dflash\b/i.test(helpText);
+  const supportsDflash2 =
+    supportsSpecType && /\bdraft-dflash2\b/i.test(helpText);
   const supportsNgramMod =
     supportsSpecType && /\bngram-mod\b/i.test(helpText);
   const supportsNgramMapK4v =
@@ -296,6 +330,20 @@ export function probeKvAndSpeculativeCapabilities(helpText: string): KvAndSpecul
     hasCliHelpFlag(helpText, "-md") ||
     hasCliHelpFlag(helpText, "--model-draft");
   const supportsSpecDraftNMax = hasCliHelpFlag(helpText, "--spec-draft-n-max");
+  const supportsSpecDraftNMin = hasCliHelpFlag(helpText, "--spec-draft-n-min");
+  const supportsSpecDraftPMin =
+    hasCliHelpFlag(helpText, "--spec-draft-p-min") || hasCliHelpFlag(helpText, "--draft-p-min");
+  const supportsSpecDraftNgl =
+    hasCliHelpFlag(helpText, "--spec-draft-ngl") ||
+    hasCliHelpFlag(helpText, "-ngld") ||
+    hasCliHelpFlag(helpText, "--gpu-layers-draft") ||
+    hasCliHelpFlag(helpText, "--n-gpu-layers-draft");
+  const supportsSpecDraftSampling = hasCliHelpFlag(helpText, "--spec-draft-sampling");
+  const supportsBatchSize =
+    hasCliHelpFlag(helpText, "-b") || hasCliHelpFlag(helpText, "--batch-size");
+  const supportsUbatchSize =
+    hasCliHelpFlag(helpText, "-ub") || hasCliHelpFlag(helpText, "--ubatch-size");
+  const supportsCacheReuse = hasCliHelpFlag(helpText, "--cache-reuse");
   const supportsCtxCheckpoints =
     hasCliHelpFlag(helpText, "--ctx-checkpoints") ||
     hasCliHelpFlag(helpText, "--swa-checkpoints") ||
@@ -315,10 +363,19 @@ export function probeKvAndSpeculativeCapabilities(helpText: string): KvAndSpecul
     supportsMtp,
     supportsEagle3,
     supportsDraftSimple,
+    supportsDflash,
+    supportsDflash2,
     supportsNgramMod,
     supportsNgramMapK4v,
     supportsSpecDraftModel,
     supportsSpecDraftNMax,
+    supportsSpecDraftNMin,
+    supportsSpecDraftPMin,
+    supportsSpecDraftNgl,
+    supportsSpecDraftSampling,
+    supportsBatchSize,
+    supportsUbatchSize,
+    supportsCacheReuse,
     supportsCtxCheckpoints,
     supportsCheckpointMinStep,
     supportsHiddenStateProbe,
@@ -462,10 +519,56 @@ export function resolveSpeculativeDecodingArgs(
   input: SpeculativeDecodingArgsInput,
 ): SpeculativeDecodingArgsResult {
   const caps = input.capabilities ?? null;
-  const nMax = Math.min(8, Math.max(1, Math.trunc(input.draftTokens ?? 3)));
+  const nMax = Math.min(16, Math.max(1, Math.trunc(input.draftTokens ?? 3)));
+  const nMin =
+    typeof input.draftTokensMin === "number" &&
+    Number.isFinite(input.draftTokensMin) &&
+    input.draftTokensMin >= 1
+      ? Math.min(nMax, Math.trunc(input.draftTokensMin))
+      : null;
+  const pMin =
+    typeof input.draftPMin === "number" &&
+    Number.isFinite(input.draftPMin) &&
+    input.draftPMin > 0 &&
+    input.draftPMin < 1
+      ? Number(input.draftPMin.toFixed(2))
+      : null;
+  const draftNgl =
+    input.draftGpuLayers === "all" || input.draftGpuLayers === "auto" || input.draftGpuLayers === "0"
+      ? input.draftGpuLayers
+      : typeof input.draftGpuLayers === "number" &&
+          Number.isFinite(input.draftGpuLayers) &&
+          input.draftGpuLayers >= 0
+        ? String(Math.min(999, Math.trunc(input.draftGpuLayers)))
+        : null;
   const rawDraftPath = input.draftModelPath?.trim() || null;
 
-  if (input.mode === "none") {
+  const draftSampling =
+    input.draftSampling === "greedy" || input.draftSampling === "probabilistic"
+      ? input.draftSampling
+      : input.draftSampling === null
+        ? null
+        : "probabilistic";
+
+  const appendOptionalDraftTuningArgs = (args: string[]): void => {
+    if (draftNgl !== null && (!caps || caps.supportsSpecDraftNgl === true)) {
+      args.push("-ngld", draftNgl);
+    }
+    if (!caps || caps.supportsSpecDraftNMax !== false) {
+      args.push("--spec-draft-n-max", String(nMax));
+    }
+    if (nMin !== null && (!caps || caps.supportsSpecDraftNMin === true)) {
+      args.push("--spec-draft-n-min", String(nMin));
+    }
+    if (pMin !== null && (!caps || caps.supportsSpecDraftPMin === true)) {
+      args.push("--spec-draft-p-min", String(pMin));
+    }
+    if (draftSampling !== null && caps?.supportsSpecDraftSampling === true) {
+      args.push("--spec-draft-sampling", draftSampling);
+    }
+  };
+
+  if (input.mode === "none" || input.mode === "auto") {
     return {
       activeMode: "none",
       specTypeString: "none",
@@ -538,6 +641,45 @@ export function resolveSpeculativeDecodingArgs(
     };
   }
 
+  if (input.mode === "draft-dflash" || input.mode === "draft-dflash2") {
+    const requestedType = input.mode;
+    const supported =
+      !caps ||
+      (caps.supportsSpecType !== false &&
+        (requestedType === "draft-dflash2"
+          ? caps.supportsDflash2 === true || caps.supportsDflash === true
+          : caps.supportsDflash === true));
+    if (!supported) {
+      return {
+        activeMode: "none",
+        specTypeString: "none",
+        cliArgs: [],
+        reason: `${requestedType} (--spec-type ${requestedType}) is not advertised by this llama-server binary.`,
+      };
+    }
+    if (!isSafeDraftModelGgufPath(rawDraftPath)) {
+      return {
+        activeMode: "none",
+        specTypeString: "none",
+        cliArgs: [],
+        reason:
+          "DFlash speculative decoding rejected invalid draftModelPath (must be an absolute .gguf path without leading '-' or control characters).",
+      };
+    }
+    const effectiveType =
+      requestedType === "draft-dflash2" && caps && caps.supportsDflash2 !== true && caps.supportsDflash === true
+        ? "draft-dflash"
+        : requestedType;
+    const args = ["--spec-type", effectiveType, "-md", rawDraftPath];
+    appendOptionalDraftTuningArgs(args);
+    return {
+      activeMode: effectiveType,
+      specTypeString: effectiveType,
+      cliArgs: args,
+      reason: `DFlash block-diffusion speculative decoding enabled (--spec-type ${effectiveType}, n_max=${nMax}).`,
+    };
+  }
+
   if (input.mode === "mtp" || input.mode === "draft-mtp,ngram-mod") {
     if (caps && (caps.supportsSpecType === false || caps.supportsMtp === false)) {
       return {
@@ -552,10 +694,25 @@ export function resolveSpeculativeDecodingArgs(
     const specValue = wantChain ? "draft-mtp,ngram-mod" : "draft-mtp";
     const draftKv = input.mtpDraftKvPrecision ?? "f16";
     const args = ["--spec-type", specValue];
+    if (isSafeDraftModelGgufPath(rawDraftPath) && (!caps || caps.supportsSpecDraftModel !== false)) {
+      args.push("-md", rawDraftPath);
+      if (draftNgl !== null && (!caps || caps.supportsSpecDraftNgl === true)) {
+        args.push("-ngld", draftNgl);
+      }
+    }
     if (!caps || caps.supportsSpecDraftNMax !== false) {
       args.push("--spec-draft-n-max", String(nMax));
     }
-    args.push("-np", "1", "--cache-type-k-draft", draftKv, "--cache-type-v-draft", draftKv);
+    if (nMin !== null && (!caps || caps.supportsSpecDraftNMin === true)) {
+      args.push("--spec-draft-n-min", String(nMin));
+    }
+    if (draftSampling !== null && caps?.supportsSpecDraftSampling === true) {
+      args.push("--spec-draft-sampling", draftSampling);
+    }
+    if (input.allowParallelSlots !== true) {
+      args.push("-np", "1");
+    }
+    args.push("--cache-type-k-draft", draftKv, "--cache-type-v-draft", draftKv);
     return {
       activeMode: wantChain ? "draft-mtp,ngram-mod" : "mtp",
       specTypeString: specValue,
@@ -578,9 +735,7 @@ export function resolveSpeculativeDecodingArgs(
   const args = useDraftSimple
     ? ["--spec-type", "draft-simple", "--spec-draft-model", rawDraftPath]
     : ["-md", rawDraftPath];
-  if (!caps || caps.supportsSpecDraftNMax !== false) {
-    args.push("--spec-draft-n-max", String(nMax));
-  }
+  appendOptionalDraftTuningArgs(args);
   return {
     activeMode: useDraftSimple ? "draft-simple" : "external_draft",
     specTypeString: useDraftSimple ? "draft-simple" : "external_draft",

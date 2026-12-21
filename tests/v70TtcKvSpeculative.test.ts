@@ -22,7 +22,9 @@ import {
   type ManagedLlamaSessionPromptOptions,
   type ManagedLlamaStepTelemetry,
 } from "../src/core/llamaServerBackend.ts";
+import { findPinnedSpeculativeDraftByFileName } from "../src/core/models.ts";
 import { buildSystemPrompt, EVERY_ABILITY } from "../src/core/persona.ts";
+import { recordPinVerified } from "../src/core/pinnedDigest.ts";
 import { TraceKeeper } from "../src/core/trace.ts";
 import {
   parseStatelessVerifierResult,
@@ -887,6 +889,10 @@ describe("Phase v7.0 Track 1: Runtime Guard & Security Hardening Regression Prob
     writeFileSync(fakeBin, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
     writeFileSync(fakeModel, "GGUF");
     writeFileSync(fakeDraft, "GGUF");
+    const pinnedDraft = findPinnedSpeculativeDraftByFileName(fakeDraft);
+    if (pinnedDraft) {
+      await recordPinVerified(fakeDraft, { sha256: pinnedDraft.sha256 });
+    }
 
     const spawnedArgHistory: string[][] = [];
     const server = createServer((req: IncomingMessage, res: ServerResponse) => {

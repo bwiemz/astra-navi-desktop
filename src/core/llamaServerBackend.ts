@@ -32,7 +32,10 @@ import {
   DEFAULT_STREAM_LIMITS,
   StreamDeadline,
 } from "./llamaStreamDeadline.ts";
-import type { LlamaCliKvPrecision } from "./models.ts";
+import {
+  findCatalogEntry,
+  type LlamaCliKvPrecision,
+} from "./models.ts";
 import type { AudioTaintContext } from "./omniAudioInput.ts";
 import type { ChatSessionLike } from "./openaiBackend.ts";
 import {
@@ -124,6 +127,18 @@ import {
   executeSlot0PrefixPrewarm,
   type Slot0PrewarmHost,
 } from "./llamaServerBackend/slotPrewarm.ts";
+import {
+  hasVramHeadroomForGpuSpeculation,
+  PERF_ENGINE_DEFAULTS,
+  resolveAndVerifyPreSpawnDraft,
+  resolveAutoLosslessSpeculativePlan,
+  resolvePrefillBatchAndCacheReuseArgs,
+  verifyManagedDraftModelFile,
+  type AutoSpeculativePlanInput,
+  type AutoSpeculativePlanResult,
+  type DraftModelVerificationResult,
+  type PrefillBatchAndCacheReuseResolution,
+} from "./llamaServerBackend/speculativeAndBatch.ts";
 import {
   buildStaticBasePrefixSlotFileName,
   canUseStaticBasePrefixCache,
@@ -269,7 +284,11 @@ export {
   QWEN3_OMNI_THINKER_DEFAULT_WEIGHTS_BYTES,
   QWEN3_OMNI_THINKER_MMPROJ_BYTES,
   QWEN3_TTS_06B_GPU_VRAM_BYTES,
+  hasVramHeadroomForGpuSpeculation,
+  PERF_ENGINE_DEFAULTS,
+  resolveAutoLosslessSpeculativePlan,
   resolveDefaultCacheRamMb,
+  resolvePrefillBatchAndCacheReuseArgs,
   resolvePromptBiasInput,
   resolveStaticBasePrefixCacheDir,
   STATIC_BASE_PREFIX_FORBIDDEN_PATTERNS,
@@ -278,6 +297,7 @@ export {
   stripThinkingBlocks,
   UNIFIED_ENGINE_PROMOTION_THRESHOLDS,
   validateStaticBasePrefixPrompt,
+  verifyManagedDraftModelFile,
   wipeStaticBasePrefixCacheDir,
   hotSwapLlamaServerLoraAdapter,
   hotUnloadLlamaServerLoraAdapters,
@@ -287,6 +307,9 @@ export {
 
 export type {
   AsymmetricKvEstimate,
+  AutoSpeculativePlanInput,
+  AutoSpeculativePlanResult,
+  DraftModelVerificationResult,
   ExecFileHelpFn,
   LlamaServerCapabilities,
   LoraHotSwapResult,
@@ -312,6 +335,7 @@ export type {
   OpenAiInputAudioPart,
   OpenAiMultimodalContentPart,
   OpenAiTextPart,
+  PrefillBatchAndCacheReuseResolution,
   Qwen3OmniThinkerLaunchPlanInput,
   Qwen3OmniThinkerLaunchPlanResult,
   ResolvedManagedLoraSpec,
@@ -382,6 +406,10 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
   private slot0FlushGuard: Slot0ThinkingFlushGuard;
   private specAcceptanceTracker = new SpeculativeAcceptanceTracker({ specType: "none" });
   private runningActiveSpecType = "none";
+  private runningActiveDraftModelPath: string | null = null;
+  private runningBatchSize: number | null = null;
+  private runningUbatchSize: number | null = null;
+  private runningCacheReuseTokens: number | null = null;
   private runningRequestedExecutionEngineProfile: ExecutionEngineProfileId =
     DEFAULT_EXECUTION_ENGINE_PROFILE;
   private runningActiveExecutionEngineProfile: ExecutionEngineProfileId =
@@ -575,6 +603,10 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       expectedAttentionActive: this.runningExpectedAttentionActive,
       eagle3Enabled: this.runningEagle3Enabled,
       activeSpecType: this.conn?.activeSpecType ?? this.runningActiveSpecType,
+      activeDraftModelPath: this.conn?.activeDraftModelPath ?? this.runningActiveDraftModelPath,
+      batchSize: this.conn?.batchSize ?? this.runningBatchSize,
+      ubatchSize: this.conn?.ubatchSize ?? this.runningUbatchSize,
+      cacheReuseTokens: this.conn?.cacheReuseTokens ?? this.runningCacheReuseTokens,
       hiddenStateProbeEnabled: this.runningHiddenStateProbeEnabled,
       rpcEndpoints: [...this.runningRpcEndpoints],
       activeTurns: this.activeTurns,
@@ -1020,7 +1052,15 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       enableMtp: cfg.enableMtp ?? false,
       speculativeMode: cfg.speculativeMode ?? null,
       draftModelPath: cfg.draftModelPath ?? null,
+      draftModelSha256: cfg.draftModelSha256 ?? null,
+      draftGpuLayers: cfg.draftGpuLayers ?? null,
       mtpDraftTokens: cfg.mtpDraftTokens ?? 0,
+      specDraftNMin: cfg.specDraftNMin ?? null,
+      specDraftPMin: cfg.specDraftPMin ?? null,
+      batchSize: cfg.batchSize ?? null,
+      ubatchSize: cfg.ubatchSize ?? null,
+      cacheReuseTokens: cfg.cacheReuseTokens ?? null,
+      modelsDir: cfg.modelsDir ?? null,
       ctxCheckpoints: cfg.ctxCheckpoints ?? null,
       checkpointMinStep: cfg.checkpointMinStep ?? null,
       thinkingSlotPolicy: cfg.thinkingSlotPolicy ?? "auto",
@@ -1152,6 +1192,44 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
         this.specAutoDisabledBaseKey = null;
       }
       const effectiveSpecMode = specDisabledForConfig ? ("none" as const) : cfg.speculativeMode;
+      const govSnap = this.opts.resourceGovernor?.getSnapshot() ?? null;
+      const totalVramBytes =
+        cfg.totalVramBytes ??
+        (govSnap && govSnap.totalVramBytes > 0 ? govSnap.totalVramBytes : null);
+      const nonLlmVram = govSnap
+        ? govSnap.slots.filter((s) => s.id !== "llm").reduce((sum, s) => sum + s.vramBytes, 0)
+        : 0;
+      const freeVramBytes =
+        cfg.freeVramBytes ??
+        (govSnap && govSnap.totalVramBytes > 0
+          ? Math.max(0, govSnap.totalVramBytes - nonLlmVram)
+          : null);
+      const modelsDir = cfg.modelsDir?.trim() || dirname(modelPath);
+      const catalogMeta =
+        (cfg.modelId ? findCatalogEntry(cfg.modelId)?.model : null) ??
+        findCatalogEntry(basename(modelPath))?.model ??
+        null;
+      const draftCheck = await resolveAndVerifyPreSpawnDraft({
+        effectiveSpecMode,
+        specDisabledForConfig,
+        desiredGpuLayers,
+        explicitDraftModelPath: cfg.draftModelPath ?? null,
+        explicitDraftModelSha256: cfg.draftModelSha256 ?? null,
+        targetModelMeta: {
+          ...(catalogMeta ?? {}),
+          ...(cfg.modelMeta ?? {}),
+          fileName: cfg.modelMeta?.fileName ?? catalogMeta?.fileName ?? modelPath,
+          label: cfg.modelMeta?.label ?? catalogMeta?.label ?? cfg.modelId ?? "",
+        },
+        modelsDir,
+        totalVramBytes,
+        freeVramBytes,
+      });
+      const draftRejectReason = draftCheck.rejectReason;
+      if (draftRejectReason) {
+        this.lastError = draftRejectReason;
+      }
+
       if (cfg.controlVectorPath?.trim()) {
         const cvPath = cfg.controlVectorPath.trim();
         if (
@@ -1181,7 +1259,11 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
         config: {
           ...cfg,
           ...(effectiveSpecMode !== undefined ? { speculativeMode: effectiveSpecMode } : {}),
-          ...(specDisabledForConfig ? { enableMtp: false, draftModelPath: null } : {}),
+          ...(specDisabledForConfig
+            ? { enableMtp: false, draftModelPath: null }
+            : draftRejectReason
+              ? { draftModelPath: null }
+              : {}),
           modelPath,
           mmprojPath,
           loraPath: resolvedLoraPath,
@@ -1191,6 +1273,14 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
         apiKey,
         gpuBusy,
         hostRamBytes,
+        totalVramBytes,
+        freeVramBytes,
+        modelsDir,
+        verifiedDraftModelPath: draftCheck.verifiedDraftModelPath,
+        draftVerificationCompleted: true,
+        verifiedDraftSpecType: draftCheck.verifiedDraftSpecType,
+        verifiedDraftRecommendedMax: draftCheck.verifiedDraftRecommendedMax,
+        verifiedDraftRecommendedPMin: draftCheck.verifiedDraftRecommendedPMin,
         capabilities,
         staticSlotCacheDir,
         llamaCppBuild: resolvedLlamaCppBuild,
@@ -1226,6 +1316,10 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       this.runningExpectedAttentionActive = built.expectedAttentionActive;
       this.runningEagle3Enabled = built.eagle3Enabled;
       this.runningActiveSpecType = built.activeSpecType;
+      this.runningActiveDraftModelPath = built.activeDraftModelPath;
+      this.runningBatchSize = built.batchSize;
+      this.runningUbatchSize = built.ubatchSize;
+      this.runningCacheReuseTokens = built.cacheReuseTokens;
       this.runningRequestedExecutionEngineProfile = built.requestedExecutionEngineProfile;
       this.runningActiveExecutionEngineProfile = built.activeExecutionEngineProfile;
       this.runningExecutionEngineFallbackOccurred = built.executionEngineFallbackOccurred;
@@ -1306,6 +1400,10 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
           supportsCtxCheckpoints: capabilities.supportsCtxCheckpoints,
           ctxCheckpoints: built.ctxCheckpoints,
           activeSpecType: built.activeSpecType,
+          activeDraftModelPath: built.activeDraftModelPath,
+          batchSize: built.batchSize,
+          ubatchSize: built.ubatchSize,
+          cacheReuseTokens: built.cacheReuseTokens,
           staticBasePrefixCacheActive: built.staticBasePrefixCacheActive,
           staticBasePrefixFileName: built.staticBasePrefixFileName,
           staticSlotCacheDir: built.staticBasePrefixCacheActive ? staticSlotCacheDir : null,
@@ -1322,7 +1420,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
         this.conn = conn;
         this.runningBaseKey = baseDesiredKey;
         this.runningKey = desiredKey;
-        this.lastError = loraRejectReason;
+        this.lastError = loraRejectReason ?? draftRejectReason;
         this.registerResourceSlot({
           modelPath,
           mmprojPath,
@@ -1337,6 +1435,9 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
           parallelSlots: built.parallelSlots,
           kvUnified: built.kvUnified,
           mtpEnabled: built.mtpEnabled,
+          draftModelPath: built.activeDraftModelPath,
+          draftGpuLayers: cfg.draftGpuLayers ?? 99,
+          specType: built.activeSpecType,
           cpuMoeLayers: built.cpuMoeLayers,
           moeTensorOverride: built.moeOffloadBlockedByHostRam ? null : (cfg.moeTensorOverride ?? null),
           cacheRamMb: built.cacheRamMb,
@@ -1398,6 +1499,9 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
     parallelSlots: number;
     kvUnified?: boolean;
     mtpEnabled: boolean;
+    draftModelPath?: string | null;
+    draftGpuLayers?: number | "all" | "auto" | "0" | null;
+    specType?: string | null;
     cpuMoeLayers: number | null;
     moeTensorOverride: string | null;
     cacheRamMb: number;

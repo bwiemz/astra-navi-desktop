@@ -376,6 +376,8 @@ export function createCloudCascadeHandlers(
               ...(cur && cur.port > 0 ? { port: cur.port } : {}),
               contextSize: deps.config.value.contextSize,
               enableMtp: cur?.enableMtp === true,
+              speculativeMode: cur?.speculativeMode ?? "auto",
+              modelsDir: modelsDir(deps.dataPath),
               cpuMoeLayers: cur?.cpuMoeLayers ?? null,
               parallelSlots: cur?.parallelSlots ?? 2,
               ...(deps.config.value.inference.executionEngineProfile

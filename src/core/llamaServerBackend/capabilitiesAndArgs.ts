@@ -1,8 +1,8 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { createReadStream, lstatSync, statSync } from "node:fs";
+import { createReadStream, statSync } from "node:fs";
 import { createServer } from "node:net";
-import { basename, resolve, parse, sep } from "node:path";
+import { basename, resolve } from "node:path";
 import {
   DEFAULT_EXECUTION_ENGINE_PROFILE,
   isExecutionEngineProfileId,
@@ -56,6 +56,13 @@ import {
   isDeltaNetRecurrentModel,
   validateStaticBasePrefixPrompt,
 } from "./staticPrefixCache.ts";
+import {
+  hasSafeNonSymlinkDraftPath,
+  PERF_ENGINE_DEFAULTS,
+  resolveAutoLosslessSpeculativePlan,
+  resolvePrefillBatchAndCacheReuseArgs,
+  shouldPreferF16KvForModel,
+} from "./speculativeAndBatch.ts";
 import {
   DEFAULT_REASONING_BUDGET,
   DEFAULT_REASONING_BUDGET_MESSAGE,
@@ -139,11 +146,20 @@ export function parseLlamaServerHelpOutput(
     supportsExpectedAttention: kvSpecCaps.supportsExpectedAttention,
     supportsEagle3: kvSpecCaps.supportsEagle3,
     supportsDraftSimple: kvSpecCaps.supportsDraftSimple,
+    supportsDflash: kvSpecCaps.supportsDflash || eeFlags.supportsDflash === true,
+    supportsDflash2: kvSpecCaps.supportsDflash2 || eeFlags.supportsDflash2 === true,
     supportsNgramMod: kvSpecCaps.supportsNgramMod || eeFlags.supportsNgramMod,
     supportsNgramMapK4v: kvSpecCaps.supportsNgramMapK4v,
     supportsSpecDraftModel: kvSpecCaps.supportsSpecDraftModel,
     supportsCheckpointMinStep: kvSpecCaps.supportsCheckpointMinStep,
     supportsSpecDraftNMax: kvSpecCaps.supportsSpecDraftNMax,
+    supportsSpecDraftNMin: kvSpecCaps.supportsSpecDraftNMin === true,
+    supportsSpecDraftPMin: kvSpecCaps.supportsSpecDraftPMin === true,
+    supportsSpecDraftNgl: kvSpecCaps.supportsSpecDraftNgl === true,
+    supportsSpecDraftSampling: kvSpecCaps.supportsSpecDraftSampling === true,
+    supportsBatchSize: kvSpecCaps.supportsBatchSize === true,
+    supportsUbatchSize: kvSpecCaps.supportsUbatchSize === true,
+    supportsCacheReuse: kvSpecCaps.supportsCacheReuse === true,
     supportsHiddenStateProbe: kvSpecCaps.supportsHiddenStateProbe,
     supportsLora: hasHelpFlag(helpText, "--lora"),
     supportsControlVector: hasHelpFlag(helpText, "--control-vector"),
@@ -340,45 +356,7 @@ export function hasSafeNonSymlinkControlVectorPath(
   absPath: string,
   requireTargetExists: boolean,
 ): boolean {
-  const normalized = resolve(absPath);
-  const parsed = parse(normalized);
-  const rel = normalized.slice(parsed.root.length);
-  const parts = rel.split(/[\\/]+/).filter(Boolean);
-  if (parts.length === 0) return false;
-
-  let cur = parsed.root;
-  for (let i = 0; i < parts.length; i += 1) {
-    const part = parts[i] ?? "";
-    cur = i === 0 ? `${parsed.root}${part}` : `${cur}${cur.endsWith(sep) ? "" : sep}${part}`;
-    const isFinal = i === parts.length - 1;
-    // macOS standard OS-root symlinks (/var -> /private/var, /tmp -> /private/tmp, /etc -> /private/etc)
-    if (
-      !isFinal &&
-      process.platform === "darwin" &&
-      (cur === "/var" || cur === "/tmp" || cur === "/etc")
-    ) {
-      continue;
-    }
-    try {
-      const st = lstatSync(cur);
-      if (st.isSymbolicLink()) return false;
-      if (isFinal) {
-        if (!st.isFile()) return false;
-      } else if (!st.isDirectory()) {
-        return false;
-      }
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException)?.code;
-      if (code === "ENOENT") {
-        if (requireTargetExists) return false;
-        // Synthetic unit-test paths (not yet on disk): stop once remaining components don't exist,
-        // having already verified every existing ancestor directory above is a real non-symlink dir.
-        return true;
-      }
-      return false;
-    }
-  }
-  return true;
+  return hasSafeNonSymlinkDraftPath(absPath, requireTargetExists);
 }
 
 /**
@@ -452,6 +430,10 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
   expectedAttentionActive: boolean;
   eagle3Enabled: boolean;
   activeSpecType: string;
+  activeDraftModelPath: string | null;
+  batchSize: number | null;
+  ubatchSize: number | null;
+  cacheReuseTokens: number | null;
   ctxCheckpoints: number | null;
   hiddenStateProbeEnabled: boolean;
   activeLoraPath: string | null;
@@ -486,8 +468,10 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
     fileName: cfg.modelMeta?.fileName ?? catalogMeta?.fileName ?? cfg.modelPath,
     label: cfg.modelMeta?.label ?? catalogMeta?.label ?? cfg.modelId ?? "",
   };
+  const isAutoSpecMode =
+    cfg.speculativeMode === "auto" && cfg.enableMtp !== true;
   const wantsMtp =
-    cfg.speculativeMode === "none"
+    cfg.speculativeMode === "none" || isAutoSpecMode
       ? false
       : cfg.enableMtp === true ||
         cfg.speculativeMode === "mtp" ||
@@ -562,12 +546,29 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
   const asymmetricKvActive = wantsAsymmetricKv && binarySupportsAsymmetricKv;
   const fallbackUnsupportedAsymmetric = wantsAsymmetricKv && !binarySupportsAsymmetricKv;
 
+  const preferF16Kv =
+    !asymmetricKvActive &&
+    cfg.kvCacheKeyPrecision === undefined &&
+    cfg.kvCacheValuePrecision === undefined &&
+    cfg.preferTurboQuant !== true &&
+    shouldPreferF16KvForModel({
+      modelMeta: resolvedModelMeta,
+      modelId: cfg.modelId,
+      totalVramBytes: input.totalVramBytes ?? cfg.totalVramBytes ?? null,
+      contextSize: effectiveContextSize,
+      gpuLayers,
+    });
+
   let kvKeyPrecision: LlamaCliKvPrecision = asymmetricKvActive
     ? (cfg.kvCacheKeyPrecision ?? "q8_0")
-    : (cfg.kvCacheKeyPrecision ?? cfg.kvCachePrecision ?? mtpResolved.mainKvKeyPrecision);
+    : preferF16Kv
+      ? "f16"
+      : (cfg.kvCacheKeyPrecision ?? cfg.kvCachePrecision ?? mtpResolved.mainKvKeyPrecision);
   const requestedKvVal: LlamaCliKvPrecision = asymmetricKvActive
     ? (cfg.kvCacheValuePrecision ?? "q4_0")
-    : (cfg.kvCacheValuePrecision ?? cfg.kvCachePrecision ?? mtpResolved.mainKvValuePrecision);
+    : preferF16Kv
+      ? "f16"
+      : (cfg.kvCacheValuePrecision ?? cfg.kvCachePrecision ?? mtpResolved.mainKvValuePrecision);
   let kvValuePrecision: LlamaCliKvPrecision = flashAttention ? requestedKvVal : "f16";
 
   if (fallbackUnsupportedAsymmetric && caps) {
@@ -585,6 +586,7 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
     (caps === null || caps.supportsNgramMod !== false);
   const nonMtpExplicitSpecMode =
     !mtpResolved.enabled &&
+    !isAutoSpecMode &&
     cfg.speculativeMode !== undefined &&
     cfg.speculativeMode !== "none" &&
     cfg.speculativeMode !== "mtp" &&
@@ -592,15 +594,22 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
       ? cfg.speculativeMode
       : null;
 
-  const safeDraftModelPath = isSafeDraftModelGgufPath(cfg.draftModelPath)
-    ? cfg.draftModelPath.trim()
+  const rawDraftForArgs =
+    input.draftVerificationCompleted === true
+      ? (input.verifiedDraftModelPath ?? null)
+      : (input.verifiedDraftModelPath ?? cfg.draftModelPath);
+  const safeDraftModelPath = isSafeDraftModelGgufPath(rawDraftForArgs)
+    ? rawDraftForArgs.trim()
     : null;
 
   let baseArgs = buildLlamaCpp10Args({
     modelPath: cfg.modelPath,
     contextSize: effectiveContextSize,
     draftModelPath:
-      mtpResolved.enabled || cfg.speculativeMode === "none" || nonMtpExplicitSpecMode !== null
+      mtpResolved.enabled ||
+      isAutoSpecMode ||
+      cfg.speculativeMode === "none" ||
+      nonMtpExplicitSpecMode !== null
         ? null
         : safeDraftModelPath,
     ...(mtpResolved.enabled
@@ -637,6 +646,11 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
     }
   }
 
+  if (preferF16Kv && caps?.supportsCacheTypeK === true && caps?.supportsCacheTypeV === true) {
+    baseArgs = stripCliFlagPair(stripCliFlagPair(baseArgs, "-ctk"), "-ctv");
+    baseArgs.push("-ctk", "f16", "-ctv", "f16");
+  }
+
   // H2.2 TurboQuant (`tq3_0`) / Expected Attention capability-gated KV negotiation
   const negotiatedKv = negotiateKvCachePlan({
     contextSize: effectiveContextSize,
@@ -656,26 +670,89 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
     baseArgs.push("--kv-compress", "expected-attention");
   }
 
+  // Track 2 automatic lossless speculative decoding (`speculativeMode: "auto"`):
+  // Priority: DFlash/DFlash-2 -> native `draft-mtp` -> verified same-family `-md` -> zero-VRAM `ngram-mod`.
+  const autoSpecPlan = isAutoSpecMode
+    ? resolveAutoLosslessSpeculativePlan({
+        config: cfg,
+        modelMeta: resolvedModelMeta,
+        capabilities: caps,
+        gpuLayers,
+        contextSize: effectiveContextSize,
+        kvKeyPrecision,
+        kvValuePrecision,
+        parallelSlots:
+          typeof cfg.parallelSlots === "number" && cfg.parallelSlots >= 1
+            ? Math.min(8, Math.floor(cfg.parallelSlots))
+            : 2,
+        kvUnified: caps?.supportsKvUnified === true,
+        cpuMoeLayers,
+        moeTensorOverride: effectiveMoeTensorOverride,
+        cacheRamMb: emitCacheRam ? requestedCacheRamMb : 0,
+        totalVramBytes: input.totalVramBytes ?? cfg.totalVramBytes ?? null,
+        freeVramBytes: input.freeVramBytes ?? cfg.freeVramBytes ?? null,
+        modelsDir: input.modelsDir ?? cfg.modelsDir ?? null,
+        verifiedDraftModelPath:
+          input.draftVerificationCompleted === true
+            ? (input.verifiedDraftModelPath ?? null)
+            : input.verifiedDraftModelPath !== undefined
+              ? input.verifiedDraftModelPath
+              : safeDraftModelPath,
+        draftVerificationCompleted: input.draftVerificationCompleted === true,
+        verifiedDraftSpecType: input.verifiedDraftSpecType ?? null,
+        verifiedDraftRecommendedMax: input.verifiedDraftRecommendedMax ?? null,
+        verifiedDraftRecommendedPMin: input.verifiedDraftRecommendedPMin ?? null,
+      })
+    : null;
+
   // Phase v7.0 unified `--spec-type` speculative decoding chains (`ngram-mod`, `ngram-map-k4v`,
-  // `draft-simple`, `draft-eagle3`, `external_draft`) — capability-gated via `kvCompression.ts`.
+  // `draft-simple`, `draft-dflash`, `draft-dflash2`, `draft-eagle3`, `external_draft`).
   const resolvedSpec =
     nonMtpExplicitSpecMode !== null
       ? resolveSpeculativeDecodingArgs({
           mode: nonMtpExplicitSpecMode,
-          draftTokens: cfg.mtpDraftTokens ?? 3,
+          draftTokens: cfg.mtpDraftTokens ?? PERF_ENGINE_DEFAULTS.mtpDraftTokens,
+          draftTokensMin: cfg.specDraftNMin ?? null,
+          draftPMin: cfg.specDraftPMin ?? null,
+          draftGpuLayers: cfg.draftGpuLayers ?? null,
           draftModelPath: safeDraftModelPath,
           capabilities: caps,
         })
       : null;
-  if (resolvedSpec && resolvedSpec.activeMode !== "none" && resolvedSpec.cliArgs.length > 0) {
+
+  let effectiveMtpEnabled = mtpResolved.enabled;
+  let activeDraftModelPath: string | null = null;
+  if (autoSpecPlan && autoSpecPlan.activeSpecType !== "none" && autoSpecPlan.cliArgs.length > 0) {
+    baseArgs = stripCliFlagPair(stripCliFlagPair(baseArgs, "-md"), "--spec-draft-model");
+    baseArgs.push(...autoSpecPlan.cliArgs);
+    effectiveMtpEnabled = autoSpecPlan.mtpEnabled;
+    activeDraftModelPath = autoSpecPlan.draftModelPath;
+  } else if (resolvedSpec && resolvedSpec.activeMode !== "none" && resolvedSpec.cliArgs.length > 0) {
     baseArgs = stripCliFlagPair(stripCliFlagPair(baseArgs, "-md"), "--spec-draft-model");
     baseArgs.push(...resolvedSpec.cliArgs);
+    activeDraftModelPath =
+      resolvedSpec.activeMode === "ngram-mod" || resolvedSpec.activeMode === "ngram-map-k4v"
+        ? null
+        : safeDraftModelPath;
+  } else if (!mtpResolved.enabled && !isAutoSpecMode && cfg.speculativeMode !== "none" && safeDraftModelPath) {
+    activeDraftModelPath = safeDraftModelPath;
   }
-  const activeSpecTypeBase = mtpResolved.enabled
-    ? useMtpNgramChain
-      ? "draft-mtp,ngram-mod"
-      : "draft-mtp"
-    : (resolvedSpec?.specTypeString ??
+
+  const mtpAllowsDualSlot =
+    caps?.supportsSpecDraftSampling === true && caps?.supportsKvUnified === true;
+  if (mtpResolved.enabled) {
+    if (caps?.supportsSpecDraftSampling === true) {
+      baseArgs.push("--spec-draft-sampling", PERF_ENGINE_DEFAULTS.specDraftSampling);
+    }
+    if (mtpAllowsDualSlot) {
+      baseArgs = stripCliFlagPair(baseArgs, "-np");
+    }
+  }
+
+  const activeSpecTypeBase = effectiveMtpEnabled
+    ? autoSpecPlan?.activeSpecType ?? (useMtpNgramChain ? "draft-mtp,ngram-mod" : "draft-mtp")
+    : (autoSpecPlan?.activeSpecType ??
+      resolvedSpec?.specTypeString ??
       (cfg.speculativeMode !== "none" && safeDraftModelPath !== null ? "external_draft" : "none"));
   let activeSpecType = activeSpecTypeBase;
 
@@ -728,8 +805,21 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
     executionEngineLaunchArgOverrides.push("--huginn-loops", "8");
   }
 
+  const prefillTuning = resolvePrefillBatchAndCacheReuseArgs({
+    capabilities: caps,
+    gpuLayers,
+    totalVramBytes: input.totalVramBytes ?? cfg.totalVramBytes ?? null,
+    cacheRamMb: emitCacheRam ? requestedCacheRamMb : 0,
+    modelMeta: resolvedModelMeta,
+    modelId: cfg.modelId,
+    batchSizeOverride: cfg.batchSize,
+    ubatchSizeOverride: cfg.ubatchSize,
+    cacheReuseOverride: cfg.cacheReuseTokens,
+  });
+
   const args: string[] = [
     ...baseArgs,
+    ...prefillTuning.args,
     "--host",
     LOOPBACK_LLAMA_HOST,
     "--port",
@@ -820,16 +910,17 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
   // Slot 0 holds the persistent conversation KV/DeltaNet prefix; Slot 1 handles stateless vision & decide().
   // Under `lumine2-streaming`, enforces `parallelSlots >= 2` (when MTP does not force 1) for concurrent
   // Second Thought idle speculation and emits explicit `--parallel <N>` + `--warmup`.
-  const baseParallelSlots = mtpResolved.enabled
+  const mtpForcesSingleSlot = effectiveMtpEnabled && !mtpAllowsDualSlot;
+  const baseParallelSlots = mtpForcesSingleSlot
     ? 1
     : typeof cfg.parallelSlots === "number" && cfg.parallelSlots >= 1
       ? Math.min(8, Math.floor(cfg.parallelSlots))
       : 2;
   const effectiveParallelSlots =
-    activeExecutionEngineProfile === "lumine2-streaming" && !mtpResolved.enabled
+    activeExecutionEngineProfile === "lumine2-streaming" && !mtpForcesSingleSlot
       ? Math.max(2, baseParallelSlots)
       : baseParallelSlots;
-  if (!mtpResolved.enabled) {
+  if (!mtpForcesSingleSlot) {
     if (activeExecutionEngineProfile === "lumine2-streaming") {
       args.push("--parallel", String(effectiveParallelSlots));
       executionEngineLaunchArgOverrides.push("--parallel", String(effectiveParallelSlots));
@@ -842,7 +933,7 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
     executionEngineLaunchArgOverrides.push("--warmup");
   }
   const kvUnified =
-    !mtpResolved.enabled &&
+    !mtpForcesSingleSlot &&
     effectiveParallelSlots >= 2 &&
     caps?.supportsKvUnified === true;
   if (kvUnified) {
@@ -1008,7 +1099,7 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
   return {
     args,
     gpuLayers,
-    mtpEnabled: mtpResolved.enabled,
+    mtpEnabled: effectiveMtpEnabled,
     cpuMoeLayers,
     moeOffloadBlockedByHostRam,
     unifiedVision,
@@ -1029,6 +1120,10 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
     expectedAttentionActive: negotiatedKv.expectedAttentionActive,
     eagle3Enabled: resolvedSpec?.activeMode === "eagle3",
     activeSpecType,
+    activeDraftModelPath,
+    batchSize: prefillTuning.batchSize,
+    ubatchSize: prefillTuning.ubatchSize,
+    cacheReuseTokens: prefillTuning.cacheReuseTokens,
     ctxCheckpoints,
     hiddenStateProbeEnabled,
     activeLoraPath,
