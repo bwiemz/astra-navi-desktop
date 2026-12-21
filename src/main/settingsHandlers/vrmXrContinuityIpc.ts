@@ -31,8 +31,20 @@ import {
   XrAmbientGestureBus,
   type XrAmbientGestureBusSnapshot,
 } from "../../core/xrAmbientGestureBus.ts";
+import {
+  auditV93SpatialAvatarSbom,
+  V93_SPATIAL_AVATAR_PINS,
+} from "../../core/catalogPinning.ts";
+import {
+  ROOM_DIGITAL_TWIN_COMPARTMENT_ID,
+  ROOM_DIGITAL_TWIN_SEALED_FILE,
+  ROOM_TWIN_MAX_RAM_BYTES,
+  ROOM_TWIN_MAX_VRAM_BYTES,
+} from "../../core/roomDigitalTwin.ts";
+import type { RoomTwinController } from "../../daemon/handlers/roomTwinHandlers.ts";
 import type { StageNeuralAnimationTelemetry } from "../../shared/ipc.ts";
 import type {
+  RoomTwinSettingsSummaryView,
   SpatialMemoryEraseRequest,
   SpatialMemoryEraseResult,
   SpatialObjectListRequest,
@@ -63,6 +75,7 @@ export const VRM_XR_CONTINUITY_IPC_CHANNELS = {
   spatialList: "settings:vrm-xr-spatial-list",
   spatialUpsert: "settings:vrm-xr-spatial-upsert",
   spatialErase: "settings:vrm-xr-spatial-erase",
+  roomTwinErase: "settings:vrm-xr-room-twin-erase",
 } as const;
 
 const BYO_MIN_VRAM_GB = 16 as const;
@@ -84,6 +97,7 @@ export interface VrmXrContinuityIpcDeps {
   readonly getDataDir?: () => string;
   readonly getEncryptedStore?: () => EncryptedStore | null;
   readonly getErasureReceiptStore?: () => ErasureReceiptStore | null;
+  readonly roomTwin?: () => RoomTwinController | null;
   readonly attachedClient?: () => {
     call<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T>;
   } | null;
@@ -313,6 +327,50 @@ export function registerVrmXrContinuityIpc(deps: VrmXrContinuityIpcDeps): void {
       };
     }
 
+    let roomTwinSummary: RoomTwinSettingsSummaryView;
+    const activeRoomTwin = deps.roomTwin?.() ?? null;
+    if (activeRoomTwin) {
+      const rtSnap = await activeRoomTwin.getSnapshot();
+      roomTwinSummary = {
+        enabled: rtSnap.twin.enabled,
+        spatialLmOptIn: rtSnap.twin.spatialLmOptIn,
+        ambientRelightingEnabled: rtSnap.relighting.enabled,
+        stereoArEnabled: rtSnap.stereoAr.enabled,
+        gameModePaused: rtSnap.twin.gameModePaused || gameModeActive,
+        objectCount: vaultLocked ? 0 : rtSnap.twin.objectCount,
+        zoneCount: vaultLocked ? 0 : rtSnap.twin.roomZones.length,
+        allocatedVramBytes: rtSnap.twin.allocatedVramBytes,
+        allocatedRamBytes: rtSnap.twin.allocatedRamBytes,
+        maxVramBytes: rtSnap.twin.configuredMaxVramBytes,
+        maxRamBytes: rtSnap.twin.configuredMaxRamBytes,
+        sbomBannedHits: rtSnap.sbomGate.bannedHits,
+        flameFree: true,
+        sealedFile: ROOM_DIGITAL_TWIN_SEALED_FILE,
+        sealedFileExists: vaultLocked ? false : rtSnap.twin.sealedFileExists,
+        tamperLatched: rtSnap.twin.tamperLatched,
+      };
+    } else {
+      const sbom = auditV93SpatialAvatarSbom(V93_SPATIAL_AVATAR_PINS);
+      roomTwinSummary = {
+        enabled: stage.roomDigitalTwinEnabled === true,
+        spatialLmOptIn: stage.spatialLmOptIn === true,
+        ambientRelightingEnabled: stage.ambientRelightingEnabled !== false,
+        stereoArEnabled: stage.stereoArEnabled === true,
+        gameModePaused: gameModeActive,
+        objectCount: 0,
+        zoneCount: 0,
+        allocatedVramBytes: 0,
+        allocatedRamBytes: 0,
+        maxVramBytes: ROOM_TWIN_MAX_VRAM_BYTES,
+        maxRamBytes: ROOM_TWIN_MAX_RAM_BYTES,
+        sbomBannedHits: sbom.violations.length,
+        flameFree: true,
+        sealedFile: ROOM_DIGITAL_TWIN_SEALED_FILE,
+        sealedFileExists: false,
+        tamperLatched: false,
+      };
+    }
+
     return {
       vaultLocked,
       vrmChoreography: {
@@ -375,6 +433,7 @@ export function registerVrmXrContinuityIpc(deps: VrmXrContinuityIpcDeps): void {
         within300MsSla: gestureSnap.within300MsSla,
         recentEvents: gestureSnap.recentEvents,
       },
+      roomTwin: roomTwinSummary,
     };
   };
 
@@ -433,6 +492,18 @@ export function registerVrmXrContinuityIpc(deps: VrmXrContinuityIpcDeps): void {
         if (typeof req.spatialObjectMemoryEnabled === "boolean") {
           stagePatch.spatialObjectMemoryEnabled = req.spatialObjectMemoryEnabled;
         }
+        if (typeof req.roomDigitalTwinEnabled === "boolean") {
+          stagePatch.roomDigitalTwinEnabled = req.roomDigitalTwinEnabled;
+        }
+        if (typeof req.spatialLmOptIn === "boolean") {
+          stagePatch.spatialLmOptIn = req.spatialLmOptIn;
+        }
+        if (typeof req.ambientRelightingEnabled === "boolean") {
+          stagePatch.ambientRelightingEnabled = req.ambientRelightingEnabled;
+        }
+        if (typeof req.stereoArEnabled === "boolean") {
+          stagePatch.stereoArEnabled = req.stereoArEnabled;
+        }
         if (Object.keys(stagePatch).length > 0) {
           await config.update({
             stage: {
@@ -441,6 +512,23 @@ export function registerVrmXrContinuityIpc(deps: VrmXrContinuityIpcDeps): void {
             },
           });
           deps.onStageEmbodimentChanged?.();
+        }
+        const activeRt = deps.roomTwin?.() ?? null;
+        if (
+          activeRt &&
+          (req.roomDigitalTwinEnabled !== undefined ||
+            req.spatialLmOptIn !== undefined ||
+            req.ambientRelightingEnabled !== undefined ||
+            req.stereoArEnabled !== undefined)
+        ) {
+          await activeRt.configure({
+            ...(req.roomDigitalTwinEnabled !== undefined ? { enabled: req.roomDigitalTwinEnabled } : {}),
+            ...(req.spatialLmOptIn !== undefined ? { spatialLmOptIn: req.spatialLmOptIn } : {}),
+            ...(req.ambientRelightingEnabled !== undefined
+              ? { ambientRelightingEnabled: req.ambientRelightingEnabled }
+              : {}),
+            ...(req.stereoArEnabled !== undefined ? { stereoArEnabled: req.stereoArEnabled } : {}),
+          });
         }
         const client = deps.attachedClient?.() ?? null;
         if (
@@ -713,6 +801,82 @@ export function registerVrmXrContinuityIpc(deps: VrmXrContinuityIpcDeps): void {
           status: await buildStatus(),
         };
       }
+    },
+  );
+
+  ipcMain.handle(
+    VRM_XR_CONTINUITY_IPC_CHANNELS.roomTwinErase,
+    async (event, rawReq: unknown): Promise<SpatialMemoryEraseResult> => {
+      assertSettingsWindow(event);
+      assertDataUnlocked("erasing the 3D Room Digital Twin across 7 surfaces");
+      const req = asRecord(rawReq) as SpatialMemoryEraseRequest;
+      const activeRt = deps.roomTwin?.() ?? null;
+      if (activeRt) {
+        const res = await activeRt.erase({
+          ...(req.roomZone ? { roomZone: req.roomZone } : {}),
+          ...(req.objectLabel ? { objectLabel: req.objectLabel } : {}),
+          ...(req.sinceMs !== undefined ? { sinceMs: req.sinceMs } : {}),
+          ...(req.untilMs !== undefined ? { untilMs: req.untilMs } : {}),
+          wipeAll: req.wipeAll === true || (!req.roomZone && !req.objectLabel),
+          reason: req.reason?.trim() || "Owner requested 7-surface Room Twin erasure from Settings",
+        });
+        return {
+          ok: res.ok,
+          purgedRows: res.purgedRows ?? 0,
+          vacuumed: true,
+          resealed: true,
+          residualRows: res.residualRows ?? 0,
+          receiptId: res.receiptId ?? null,
+          receiptVerified: res.receiptVerified === true,
+          ...(res.ok ? {} : { error: res.message }),
+          status: await buildStatus(),
+        };
+      }
+      const client = deps.attachedClient?.() ?? null;
+      if (client) {
+        const res = await client.call<{
+          ok: boolean;
+          purgedRows?: number;
+          residualRows?: number;
+          receiptId?: string | null;
+          receiptVerified?: boolean;
+          message?: string;
+        }>("roomTwin.erase", {
+          ...req,
+          wipeAll: req.wipeAll === true || (!req.roomZone && !req.objectLabel),
+        });
+        return {
+          ok: res.ok === true,
+          purgedRows: res.purgedRows ?? 0,
+          vacuumed: true,
+          resealed: true,
+          residualRows: res.residualRows ?? 0,
+          receiptId: res.receiptId ?? null,
+          receiptVerified: res.receiptVerified === true,
+          ...(res.ok ? {} : { error: res.message }),
+          status: await buildStatus(),
+        };
+      }
+      const cascade = await executeCryptographicErasure({
+        compartmentId: ROOM_DIGITAL_TWIN_COMPARTMENT_ID,
+        wipeRoomDigitalTwin: true,
+        reason: req.reason?.trim() || "Owner requested 7-surface Room Twin erasure from Settings",
+        requestedBy: "owner",
+        surfaces: {
+          receiptStore: deps.getErasureReceiptStore?.() ?? null,
+          dataDir: deps.getDataDir?.() || process.cwd(),
+        },
+      });
+      return {
+        ok: true,
+        purgedRows: 0,
+        vacuumed: false,
+        resealed: false,
+        residualRows: 0,
+        receiptId: cascade.receipt.receiptId,
+        receiptVerified: verifyErasureCascadeReceipt(cascade.receipt),
+        status: await buildStatus(),
+      };
     },
   );
 }

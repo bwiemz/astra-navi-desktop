@@ -1460,6 +1460,10 @@ const bridge: SettingsBridge = {
       ipcRenderer.invoke("settings:vrm-xr-spatial-erase", req) as ReturnType<
         VrmXrContinuityBridge["eraseSpatialMemory"]
       >,
+    eraseRoomTwin: (req) =>
+      ipcRenderer.invoke("settings:vrm-xr-room-twin-erase", req) as Promise<
+        Awaited<ReturnType<VrmXrContinuityBridge["eraseSpatialMemory"]>>
+      >,
   },
   realtimeReflex: {
     status: () =>

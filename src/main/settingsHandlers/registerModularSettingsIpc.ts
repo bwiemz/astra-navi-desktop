@@ -400,6 +400,7 @@ export function registerModularSettingsIpc(ctx: {
     getDataDir: () => deps.dataDir?.() || dataDir(),
     getEncryptedStore: () => deps.encryptedStore?.() ?? null,
     getErasureReceiptStore: () => deps.erasureReceiptStore?.() ?? null,
+    roomTwin: deps.roomTwin,
     attachedClient: deps.attachedClient,
   });
 

@@ -375,7 +375,7 @@ export interface BrainTurnRuntime {
   notesFor(
     text: string,
     options?: { leavesMachine?: boolean; tainted?: boolean },
-  ): Promise<{ text: string; keys: string[]; usedLocalOpenLoops?: boolean } | null>;
+  ): Promise<{ text: string; keys: string[]; usedLocalOpenLoops?: boolean; usedLocalRoomTwin?: boolean } | null>;
   continuationOf(
     message: QueuedMessage,
   ): { ownerWords: string; taint: TaintSnapshot } | undefined;
@@ -536,7 +536,7 @@ export interface TurnRunContext {
   everyTool: ChatSessionModelFunctions;
   loopGuard: ToolLoopGuard | null;
   functions: ChatSessionModelFunctions;
-  notes: { text: string; keys: string[]; usedLocalOpenLoops?: boolean } | null;
+  notes: { text: string; keys: string[]; usedLocalOpenLoops?: boolean; usedLocalRoomTwin?: boolean } | null;
   isQueuedBackgroundTask: boolean;
   contextPulseAside: SemanticContextPulseAside | null;
   prompt: string;

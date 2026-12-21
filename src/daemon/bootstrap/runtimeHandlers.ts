@@ -257,6 +257,7 @@ export function createDaemonRuntimeHandlers(
     getSpatialObjectMemory: () => v5Handlers.spatialMemory.getStoreIfUnlocked(),
     getCausalGround: () => v5Handlers.causalGround.getLedger(),
     getFastWeightShadow: () => v5Handlers.omniShadow.getFastWeightShadow(),
+    getRoomDigitalTwin: () => v5Handlers.roomTwin.getTwin(),
     getLessons: () => daemon.getLessons(),
     getSkillLoader: () => daemon.getSkillLoader(),
     getImportedSkillRecord: ctx.getImportedSkillRecord,
@@ -456,7 +457,10 @@ export function createDaemonRuntimeHandlers(
                 : "running",
         );
     },
-    onGameTransitionHook: (active) => buildWatch.onGameTransition(active),
+    onGameTransitionHook: (active) => {
+      buildWatch.onGameTransition(active);
+      v5Handlers.roomTwin.onGameTransition(active);
+    },
   });
 
   const buildWatch = createBuildWatchHandlers({

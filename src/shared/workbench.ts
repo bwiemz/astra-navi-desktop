@@ -16,6 +16,7 @@ import type { ProjectLoraDgmWorkbenchBridge } from "./v91ProjectLoraDgmIpc.ts";
 import type { CausalGroundWorkbenchBridge } from "./v91CausalGroundIpc.ts";
 import type { Sel4EdgeWorkbenchBridge } from "./v92Sel4EdgeIpc.ts";
 import type { OmniShadowWorkbenchBridge } from "./v92OmniShadowIpc.ts";
+import type { RoomTwinWorkbenchBridge } from "./v93RoomTwinIpc.ts";
 import type { Wave2Bridge } from "./wave2Control.ts";
 
 /**
@@ -44,7 +45,8 @@ export type WorkbenchTab =
   | "skill-evolution-dgm"
   | "shared-ground"
   | "sel4-edge"
-  | "omni-shadow";
+  | "omni-shadow"
+  | "room-twin";
 
 export interface WorkbenchTabMeta {
   id: WorkbenchTab;
@@ -122,6 +124,11 @@ export const WORKBENCH_TABS: readonly WorkbenchTabMeta[] = [
     label: "Omni & Shadow-State",
     shortDesc: "Dual-head <|tool_call|> watermark, AMBIENT_AUDIO_UNTRUSTED & Titans shadow rollback",
   },
+  {
+    id: "room-twin",
+    label: "3D Room Twin & Stereo AR",
+    shortDesc: "Clio/SpatialLM-0.5B encrypted 3D twin, MIT L2 relighting & XREAL Aura 6DoF AR",
+  },
 ];
 
 export interface WorkbenchBridge {
@@ -144,6 +151,7 @@ export interface WorkbenchBridge {
   causalGround: CausalGroundWorkbenchBridge;
   sel4Edge: Sel4EdgeWorkbenchBridge;
   omniShadow: OmniShadowWorkbenchBridge;
+  roomTwin: RoomTwinWorkbenchBridge;
   onSelectTab(cb: (tab: WorkbenchTab) => void): () => void;
   /** Her repair log changed: the Repair log card reads it again. Carries nothing. */
   onRepairsChanged(cb: () => void): () => void;

@@ -531,6 +531,13 @@ export async function assembleToolsAndPromptPhase(
     brain.sessionLocalOnlySources.add("open-loops");
     deps.engine.markSessionLocalOnly?.();
   }
+  if (notes?.usedLocalRoomTwin) {
+    ctx.turnDataKinds.add("local-only");
+    brain.sessionReadLocalOnly = true;
+    brain.lanOwnerHandoffBlocked = true;
+    brain.sessionLocalOnlySources.add("room-digital-twin");
+    deps.engine.markSessionLocalOnly?.();
+  }
   brain.moodStream.hideToolMarkup = Object.keys(functions).length === 0;
   const isQueuedBackgroundTask = isQueueTaskId(turnTaskId);
   ctx.isQueuedBackgroundTask = isQueuedBackgroundTask;

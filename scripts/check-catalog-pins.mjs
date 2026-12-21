@@ -12,8 +12,8 @@
  *   node scripts/check-catalog-pins.mjs --json
  */
 import console from "node:console";
-import { existsSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { dirname, join, relative, resolve } from "node:path";
 import process from "node:process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
@@ -22,6 +22,10 @@ import {
   auditOptInVisualMemoryPins,
   auditOptInVoiceModelPins,
   auditRollingModelCatalog,
+  auditV93SpatialAvatarSbom,
+  V93_BANNED_SBOM_FILE_PATTERNS,
+  V93_BANNED_SBOM_MANIFEST_PATTERNS,
+  V93_SPATIAL_AVATAR_PINS,
 } from "../src/core/catalogPinning.ts";
 import {
   OPT_IN_NLI_HELPER_SPECS,
@@ -35,6 +39,93 @@ import {
 import { ROLLING_MODEL_CATALOG } from "../src/core/models.ts";
 
 const DEFAULT_REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+
+const SBOM_IGNORED_DIRS = new Set([
+  ".git",
+  "node_modules",
+  "out",
+  "dist",
+  "target",
+  "coverage",
+  ".cache",
+  ".turbo",
+]);
+
+const SBOM_MANIFEST_NAMES = new Set([
+  "package.json",
+  "Cargo.toml",
+  "build.gradle.kts",
+  "build.gradle",
+  "pyproject.toml",
+  "requirements.txt",
+]);
+
+/**
+ * Walks `rootDir` to verify 0 banned v9.3 assets (`generic_model.pkl` / MPI `FLAME`, `HOV-SG`,
+ * `MonoGS`, in-process `RTG-SLAM` `GPL-3.0`, `InsightFace`) exist as files or manifest dependencies.
+ * @param {string} rootDir
+ */
+export function scanRepoForBannedV93Assets(rootDir) {
+  /** @type {Array<{ presetId: string; code: "forbidden_identifier"; detail: string }>} */
+  const violations = [];
+  let scannedFiles = 0;
+  let scannedManifests = 0;
+
+  /** @param {string} dir */
+  const walk = (dir) => {
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (entry.isDirectory()) {
+        if (SBOM_IGNORED_DIRS.has(entry.name)) continue;
+        walk(join(dir, entry.name));
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      scannedFiles += 1;
+      const fullPath = join(dir, entry.name);
+      const rel = relative(rootDir, fullPath).split("\\").join("/");
+      for (const { label, re } of V93_BANNED_SBOM_FILE_PATTERNS) {
+        if (re.test(rel)) {
+          violations.push({
+            presetId: rel,
+            code: "forbidden_identifier",
+            detail: `Repository file "${rel}" matches hard-banned v9.3 asset "${label}".`,
+          });
+        }
+      }
+      if (SBOM_MANIFEST_NAMES.has(entry.name)) {
+        scannedManifests += 1;
+        try {
+          const text = readFileSync(fullPath, "utf8");
+          for (const { label, re } of V93_BANNED_SBOM_MANIFEST_PATTERNS) {
+            if (re.test(text)) {
+              violations.push({
+                presetId: rel,
+                code: "forbidden_identifier",
+                detail: `Manifest "${rel}" references hard-banned v9.3 dependency "${label}".`,
+              });
+            }
+          }
+        } catch {
+          // Ignore unreadable manifest
+        }
+      }
+    }
+  };
+
+  walk(rootDir);
+  return {
+    ok: violations.length === 0,
+    scannedFiles,
+    scannedManifests,
+    violations,
+  };
+}
 
 /**
  * Checks catalog revision-SHA and SPDX license pins for `rootDir`.
@@ -149,6 +240,8 @@ export async function checkCatalogPins(options = {}) {
     optInReflexPins.length > 0
       ? auditOptInReflexModelPins(optInReflexPins)
       : { ok: true, checkedEntries: 0, pinnedCount: 0, violations: [] };
+  const v93SpatialSbomReport = auditV93SpatialAvatarSbom(V93_SPATIAL_AVATAR_PINS);
+  const v93RepoAssetScan = scanRepoForBannedV93Assets(root);
   const combinedViolations = [
     ...report.violations,
     ...optInVoiceReport.violations,
@@ -156,6 +249,8 @@ export async function checkCatalogPins(options = {}) {
     ...optInNliReport.violations,
     ...optInGroundingReport.violations,
     ...optInReflexReport.violations,
+    ...v93SpatialSbomReport.violations,
+    ...v93RepoAssetScan.violations,
   ];
   const combinedOk =
     report.ok &&
@@ -163,7 +258,9 @@ export async function checkCatalogPins(options = {}) {
     optInVisualReport.ok &&
     optInNliReport.ok &&
     optInGroundingReport.ok &&
-    optInReflexReport.ok;
+    optInReflexReport.ok &&
+    v93SpatialSbomReport.ok &&
+    v93RepoAssetScan.ok;
   return {
     ...report,
     ok: combinedOk,
@@ -173,9 +270,11 @@ export async function checkCatalogPins(options = {}) {
     optInNliAudit: optInNliReport,
     optInGroundingAudit: optInGroundingReport,
     optInReflexAudit: optInReflexReport,
+    v93SpatialSbomAudit: v93SpatialSbomReport,
+    v93RepoAssetScan,
     skipped: false,
     detail: combinedOk
-      ? `${report.pinnedCount}/${report.checkedEntries} ROLLING_MODEL_CATALOG entries + ${optInVoiceReport.pinnedCount}/${optInVoiceReport.checkedEntries} opt-in voice pins + ${optInVisualReport.pinnedCount}/${optInVisualReport.checkedEntries} opt-in visual/PII pins + ${optInNliReport.pinnedCount}/${optInNliReport.checkedEntries} opt-in NLI pins + ${optInGroundingReport.pinnedCount}/${optInGroundingReport.checkedEntries} opt-in grounding pins + ${optInReflexReport.pinnedCount}/${optInReflexReport.checkedEntries} opt-in reflex pins verified against 40-hex SHAs & v7 SPDX ban list`
+      ? `${report.pinnedCount}/${report.checkedEntries} ROLLING_MODEL_CATALOG entries + ${optInVoiceReport.pinnedCount}/${optInVoiceReport.checkedEntries} opt-in voice pins + ${optInVisualReport.pinnedCount}/${optInVisualReport.checkedEntries} opt-in visual/PII pins + ${optInNliReport.pinnedCount}/${optInNliReport.checkedEntries} opt-in NLI pins + ${optInGroundingReport.pinnedCount}/${optInGroundingReport.checkedEntries} opt-in grounding pins + ${optInReflexReport.pinnedCount}/${optInReflexReport.checkedEntries} opt-in reflex pins + ${v93SpatialSbomReport.pinnedCount}/${v93SpatialSbomReport.checkedEntries} v9.3 spatial/avatar SBOM pins verified (0 FLAME/HOV-SG/MonoGS/RTG-SLAM/InsightFace hits across ${v93RepoAssetScan.scannedFiles} files)`
       : combinedViolations.map((v) => `[${v.code}] ${v.detail}`).join("; "),
   };
 }

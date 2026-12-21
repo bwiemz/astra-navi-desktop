@@ -10,6 +10,8 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
+import java.util.Collections;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
 import javax.net.ssl.HttpsURLConnection;
 import org.json.JSONArray;
@@ -35,6 +37,8 @@ public final class XrStationClient {
     public static final String KEY_TOKEN = "xr_alert_token";
     public static final String KEY_SESSION = "xr_session_token";
     public static final String PATH_CONTINUITY_GESTURE = "/api/continuity/gesture";
+    public static final String PATH_ROOM_TWIN_PINS = "/api/room-twin/pins";
+    public static final String PATH_ROOM_TWIN_ANCHOR = "/api/room-twin/anchor";
 
     private static final AtomicLong GESTURE_SEQUENCE = new AtomicLong(0L);
 
@@ -325,6 +329,59 @@ public final class XrStationClient {
         String body = StationWireHelper.buildDismissPayloadJson(
                 notificationId, StationWireHelper.ENDPOINT_XR_HUD);
         return postPinnedJson(address, fp, bearer, session, StationWireHelper.PATH_CONTINUITY_DISMISS, body);
+    }
+
+    /**
+     * Fetches encrypted Room Digital Twin 3D spatial object pins from Station strictly over
+     * pre-transmit DER-pinned `X25519MLKEM768` TLS (`0` cleartext, `0` public WAN).
+     */
+    public static List<XrStereoArAnchorController.SpatialObjectPin> fetchSpatialObjectPins(
+            SharedPreferences prefs) {
+        String address = prefs.getString(KEY_ADDRESS, "");
+        String fp = prefs.getString(KEY_FINGERPRINT, "");
+        String bearer = readBearerToken(prefs);
+        String session = readSessionToken(prefs);
+        if (!PrivateMeshValidator.isAllowedPrivateAuthority(address) || bearer == null) {
+            return Collections.emptyList();
+        }
+        HttpsURLConnection conn = null;
+        try {
+            conn = PinnedTls.openPinned(address, fp, PATH_ROOM_TWIN_PINS, 5_000, 8_000);
+            conn.setRequestMethod("GET");
+            conn.setRequestProperty("Accept", "application/json");
+            conn.setRequestProperty("Authorization", "Bearer " + bearer);
+            if (session != null && !session.isEmpty()) {
+                conn.setRequestProperty("X-Session", session);
+            }
+            int status = conn.getResponseCode();
+            if (status < 200 || status >= 300) {
+                return Collections.emptyList();
+            }
+            return XrStereoArAnchorController.parseSpatialPinsJson(readBody(conn));
+        } catch (IOException | GeneralSecurityException | JSONException err) {
+            return Collections.emptyList();
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    /** Posts 6DoF room-anchor drift & XREAL Aura stereo projection telemetry over pinned TLS. */
+    public static ActionOutcome postStereoAnchorTelemetry(
+            SharedPreferences prefs,
+            XrStereoArAnchorController.RoomAnchorState anchor,
+            XrStereoArAnchorController.StereoProjectionState stereo) {
+        if (anchor == null || stereo == null) {
+            return new ActionOutcome(false, 400, "INVALID_TELEMETRY", "Missing stereo AR anchor state.");
+        }
+        String address = prefs.getString(KEY_ADDRESS, "");
+        String fp = prefs.getString(KEY_FINGERPRINT, "");
+        String bearer = readBearerToken(prefs);
+        String session = readSessionToken(prefs);
+        if (!PrivateMeshValidator.isAllowedPrivateAuthority(address) || bearer == null) {
+            return new ActionOutcome(false, 0, "UNPAIRED", "XR HUD is not paired.");
+        }
+        String body = XrStereoArAnchorController.buildAnchorTelemetryJson(anchor, stereo);
+        return postPinnedJson(address, fp, bearer, session, PATH_ROOM_TWIN_ANCHOR, body);
     }
 
     static HudSnapshot parseHudSnapshot(String rawJson) throws JSONException {

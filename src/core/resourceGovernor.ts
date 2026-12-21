@@ -92,6 +92,10 @@ export const DEFAULT_WASM_MEMORY_CAP_BYTES = 256 * MIB;
 
 /** Phase v7.5 hard ceiling on combined extra GPU VRAM for System-0 + System-1 reflex slots (1.65 GiB). */
 export const REFLEX_MAX_EXTRA_VRAM_BYTES = Math.round(1.65 * GIB);
+/** Phase v9.3 Track 1 hard ceiling on 3D Room Digital Twin (`Clio` + `SpatialLM-Qwen-0.5B`) GPU VRAM (`< 1.5 GB`). */
+export const ROOM_TWIN_MAX_VRAM_BYTES = 1_500_000_000;
+/** Phase v9.3 Track 1 hard ceiling on 3D Room Digital Twin host RAM (`< 2.0 GB`). */
+export const ROOM_TWIN_MAX_RAM_BYTES = 2_000_000_000;
 /** Default bounded cooperative Brain prefill deferral window during active reflex bursts (ms). */
 export const REFLEX_DEFAULT_BRAIN_DEFERRAL_MS = 1_500;
 export const REFLEX_MAX_BRAIN_DEFERRAL_MS = 5_000;
@@ -105,7 +109,8 @@ export type ResourceSlotKind =
   | "voice"
   | "onnx"
   | "wasm"
-  | "reflex";
+  | "reflex"
+  | "room_twin";
 
 /** Stage GPU-yield mode requested when VRAM headroom gets tight. */
 export type StageYieldMode = "none" | "0fps-pause" | "2d-fallback";
@@ -2029,7 +2034,7 @@ export class ResourceGovernor {
     freedVramBytes += onnxFreed.freedBytes;
 
     const toEvict = [...this.slots.values()].filter(
-      (s) => s.kind === "reflex" || s.kind === "vision",
+      (s) => s.kind === "reflex" || s.kind === "vision" || s.kind === "room_twin",
     );
     for (const slot of toEvict) {
       this.slots.delete(slot.id);
@@ -2044,12 +2049,124 @@ export class ResourceGovernor {
 
     let remainingReflexVramBytes = 0;
     for (const s of this.slots.values()) {
-      if (s.kind === "reflex" || s.kind === "vision") {
+      if (s.kind === "reflex" || s.kind === "vision" || s.kind === "room_twin") {
         remainingReflexVramBytes += s.vramBytes;
       }
     }
 
     return { evictedIds, freedVramBytes, remainingReflexVramBytes };
+  }
+
+  /**
+   * Phase v9.3 Track 1 `"room_twin"` slot arbiter (`Clio` + `SpatialLM-Qwen-0.5B`):
+   * - Hard caps: strictly `< 1.5 GB` VRAM (`ROOM_TWIN_MAX_VRAM_BYTES`) and `< 2.0 GB` RAM (`ROOM_TWIN_MAX_RAM_BYTES`).
+   * - Auto-evicts to `0` VRAM / `0` RAM immediately during Game Mode or anti-cheat lock.
+   */
+  arbitrateRoomTwinSlot(req: {
+    readonly id?: string;
+    readonly label?: string;
+    readonly requestedVramBytes: number;
+    readonly requestedRamBytes: number;
+    readonly gameModeActive?: boolean;
+    readonly onEvict?: (reason: "idle" | "vram-pressure" | "ram-pressure" | "anticheat-lock") => Promise<void> | void;
+  }): {
+    readonly granted: boolean;
+    readonly device: "gpu" | "cpu" | "denied";
+    readonly allocatedVramBytes: number;
+    readonly allocatedRamBytes: number;
+    readonly maxVramBytes: number;
+    readonly maxRamBytes: number;
+    readonly reason: string;
+  } {
+    const slotId = req.id?.trim() || "room_twin";
+    const label = req.label?.trim() || "3D Room Digital Twin (Clio + SpatialLM-0.5B)";
+    if (req.gameModeActive === true || this.antiCheatHidLocked) {
+      this.slots.delete(slotId);
+      return {
+        granted: false,
+        device: "denied",
+        allocatedVramBytes: 0,
+        allocatedRamBytes: 0,
+        maxVramBytes: ROOM_TWIN_MAX_VRAM_BYTES,
+        maxRamBytes: ROOM_TWIN_MAX_RAM_BYTES,
+        reason: "Game Mode or anti-cheat lock active: 3D Room Digital Twin slot evicted to 0 B VRAM / 0 B RAM.",
+      };
+    }
+    if (
+      !Number.isFinite(req.requestedVramBytes) ||
+      !Number.isFinite(req.requestedRamBytes) ||
+      req.requestedVramBytes < 0 ||
+      req.requestedRamBytes < 0
+    ) {
+      return {
+        granted: false,
+        device: "denied",
+        allocatedVramBytes: 0,
+        allocatedRamBytes: 0,
+        maxVramBytes: ROOM_TWIN_MAX_VRAM_BYTES,
+        maxRamBytes: ROOM_TWIN_MAX_RAM_BYTES,
+        reason: "Refused non-finite or negative Room Twin VRAM/RAM budget request fail-closed.",
+      };
+    }
+    const vram = Math.round(req.requestedVramBytes);
+    const ram = Math.round(req.requestedRamBytes);
+    if (vram >= ROOM_TWIN_MAX_VRAM_BYTES) {
+      return {
+        granted: false,
+        device: "denied",
+        allocatedVramBytes: 0,
+        allocatedRamBytes: 0,
+        maxVramBytes: ROOM_TWIN_MAX_VRAM_BYTES,
+        maxRamBytes: ROOM_TWIN_MAX_RAM_BYTES,
+        reason: `Requested Room Twin VRAM (${(vram / 1e9).toFixed(2)} GB) violates strict < 1.5 GB cap.`,
+      };
+    }
+    if (ram >= ROOM_TWIN_MAX_RAM_BYTES) {
+      return {
+        granted: false,
+        device: "denied",
+        allocatedVramBytes: 0,
+        allocatedRamBytes: 0,
+        maxVramBytes: ROOM_TWIN_MAX_VRAM_BYTES,
+        maxRamBytes: ROOM_TWIN_MAX_RAM_BYTES,
+        reason: `Requested Room Twin RAM (${(ram / 1e9).toFixed(2)} GB) violates strict < 2.0 GB cap.`,
+      };
+    }
+    this.registerSlot({
+      id: slotId,
+      kind: "room_twin",
+      label,
+      vramBytes: vram,
+      ramBytes: ram,
+      priority: 55,
+      evictable: true,
+      idleEvictMs: 120_000,
+      onEvict: req.onEvict,
+    });
+    return {
+      granted: true,
+      device: vram > 0 ? "gpu" : "cpu",
+      allocatedVramBytes: vram,
+      allocatedRamBytes: ram,
+      maxVramBytes: ROOM_TWIN_MAX_VRAM_BYTES,
+      maxRamBytes: ROOM_TWIN_MAX_RAM_BYTES,
+      reason: `Granted Room Twin slot (${(vram / MIB).toFixed(0)} MiB VRAM < 1.5 GB, ${(ram / MIB).toFixed(0)} MiB RAM < 2.0 GB).`,
+    };
+  }
+
+  /** Immediately releases all `"room_twin"` slots (e.g. on Game Mode auto-pause, vault lock, or erasure). */
+  evictRoomTwinSlots(): { readonly evictedIds: string[]; readonly freedVramBytes: number; readonly freedRamBytes: number } {
+    const evictedIds: string[] = [];
+    let freedVramBytes = 0;
+    let freedRamBytes = 0;
+    for (const slot of [...this.slots.values()]) {
+      if (slot.kind !== "room_twin") continue;
+      this.slots.delete(slot.id);
+      evictedIds.push(slot.id);
+      freedVramBytes += slot.vramBytes;
+      freedRamBytes += slot.ramBytes;
+    }
+    return { evictedIds, freedVramBytes, freedRamBytes };
   }
 
   /**

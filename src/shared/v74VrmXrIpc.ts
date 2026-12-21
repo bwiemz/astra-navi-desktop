@@ -145,12 +145,32 @@ export interface XrAmbientGesturesView {
   readonly recentEvents: readonly XrAmbientGestureEventView[];
 }
 
+export interface RoomTwinSettingsSummaryView {
+  readonly enabled: boolean;
+  readonly spatialLmOptIn: boolean;
+  readonly ambientRelightingEnabled: boolean;
+  readonly stereoArEnabled: boolean;
+  readonly gameModePaused: boolean;
+  readonly objectCount: number;
+  readonly zoneCount: number;
+  readonly allocatedVramBytes: number;
+  readonly allocatedRamBytes: number;
+  readonly maxVramBytes: number;
+  readonly maxRamBytes: number;
+  readonly sbomBannedHits: number;
+  readonly flameFree: true;
+  readonly sealedFile: "room-digital-twin.enc";
+  readonly sealedFileExists: boolean;
+  readonly tamperLatched: boolean;
+}
+
 export interface VrmXrContinuityStatusView {
   readonly vaultLocked: boolean;
   readonly vrmChoreography: VrmChoreographySettingsView;
   readonly xrContinuity: XrContinuitySettingsView;
   readonly spatialMemory: SpatialMemorySettingsView;
   readonly xrAmbientGestures: XrAmbientGesturesView;
+  readonly roomTwin?: RoomTwinSettingsSummaryView;
 }
 
 export interface VrmXrContinuityConfigureRequest {
@@ -163,6 +183,10 @@ export interface VrmXrContinuityConfigureRequest {
   readonly xrAmbientMinConfidence?: number;
   readonly spatialObjectMemoryEnabled?: boolean;
   readonly spatialRetentionDays?: number;
+  readonly roomDigitalTwinEnabled?: boolean;
+  readonly spatialLmOptIn?: boolean;
+  readonly ambientRelightingEnabled?: boolean;
+  readonly stereoArEnabled?: boolean;
   readonly simulateGameMode?: boolean;
 }
 
@@ -236,4 +260,5 @@ export interface VrmXrContinuityBridge {
     readonly status: VrmXrContinuityStatusView;
   }>;
   eraseSpatialMemory(req: SpatialMemoryEraseRequest): Promise<SpatialMemoryEraseResult>;
+  eraseRoomTwin?(req: SpatialMemoryEraseRequest): Promise<SpatialMemoryEraseResult>;
 }

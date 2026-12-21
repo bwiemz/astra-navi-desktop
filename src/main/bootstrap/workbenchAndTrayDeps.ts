@@ -95,6 +95,7 @@ export function buildWorkbenchControllerDeps(ctx: {
     causalGround: () => ctx.getDaemon()?.getCausalGround() ?? null,
     sel4Edge: () => ctx.getDaemon()?.getSel4Edge() ?? null,
     omniShadow: () => ctx.getDaemon()?.getOmniShadow() ?? null,
+    roomTwin: () => ctx.getDaemon()?.getRoomTwin() ?? null,
     visualGrounder: () => ctx.getDaemon()?.getVisualGrounder() ?? null,
     actionTransactionRunner: () => ctx.getDaemon()?.getActionTransactionRunner() ?? null,
     reach: () => ctx.getDaemon()?.getReach() ?? null,

@@ -1720,7 +1720,7 @@ export class Brain implements BrainTurnRuntime {
   async notesFor(
     text: string,
     options: { leavesMachine?: boolean; tainted?: boolean } = {},
-  ): Promise<{ text: string; keys: string[]; usedLocalOpenLoops?: boolean } | null> {
+  ): Promise<{ text: string; keys: string[]; usedLocalOpenLoops?: boolean; usedLocalRoomTwin?: boolean } | null> {
     return buildTurnNotesHelper({
       deps: this.deps,
       exclusionPolicy: this.exclusionPolicy,

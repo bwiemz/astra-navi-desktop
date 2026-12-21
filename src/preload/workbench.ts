@@ -161,6 +161,14 @@ import type {
   OmniShadowSnapshotView,
   OmniShadowWorkbenchBridge,
 } from "../shared/v92OmniShadowIpc.ts";
+import type {
+  RoomTwinActionResult,
+  RoomTwinConfigureRequest,
+  RoomTwinEraseRequest,
+  RoomTwinListRequest,
+  RoomTwinSnapshotView,
+  RoomTwinWorkbenchBridge,
+} from "../shared/v93RoomTwinIpc.ts";
 import { WORKBENCH_TABS, type WorkbenchBridge, type WorkbenchTab } from "../shared/workbench.ts";
 
 const VALID_TABS = new Set<string>(WORKBENCH_TABS.map((t) => t.id));
@@ -626,6 +634,23 @@ const omniShadow: OmniShadowWorkbenchBridge = {
     ipcRenderer.invoke("omni-shadow:run-self-test") as Promise<OmniShadowActionResult>,
 };
 
+const roomTwin: RoomTwinWorkbenchBridge = {
+  getSnapshot: () =>
+    ipcRenderer.invoke("room-twin:snapshot") as Promise<RoomTwinSnapshotView>,
+  configure: (request: RoomTwinConfigureRequest) =>
+    ipcRenderer.invoke("room-twin:configure", request) as Promise<RoomTwinActionResult>,
+  listObjects: (request?: RoomTwinListRequest) =>
+    ipcRenderer.invoke("room-twin:list-objects", request ?? {}) as ReturnType<
+      RoomTwinWorkbenchBridge["listObjects"]
+    >,
+  queryRecall: (query: string) =>
+    ipcRenderer.invoke("room-twin:query-recall", query) as Promise<RoomTwinActionResult>,
+  erase: (request: RoomTwinEraseRequest) =>
+    ipcRenderer.invoke("room-twin:erase", request) as Promise<RoomTwinActionResult>,
+  runDiagnostic: () =>
+    ipcRenderer.invoke("room-twin:run-diagnostic") as Promise<RoomTwinActionResult>,
+};
+
 const workbench: WorkbenchBridge = {
   missionControl,
   studioTools,
@@ -646,6 +671,7 @@ const workbench: WorkbenchBridge = {
   causalGround,
   sel4Edge,
   omniShadow,
+  roomTwin,
   onSelectTab: (cb: (tab: WorkbenchTab) => void) => {
     const listener = (_event: Electron.IpcRendererEvent, tab: string): void => {
       if (VALID_TABS.has(tab)) cb(tab as WorkbenchTab);
@@ -680,3 +706,4 @@ contextBridge.exposeInMainWorld("projectLoraDgmControl", projectLoraDgm);
 contextBridge.exposeInMainWorld("causalGroundControl", causalGround);
 contextBridge.exposeInMainWorld("sel4EdgeControl", sel4Edge);
 contextBridge.exposeInMainWorld("omniShadowControl", omniShadow);
+contextBridge.exposeInMainWorld("roomTwinControl", roomTwin);
