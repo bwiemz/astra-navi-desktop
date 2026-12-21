@@ -859,23 +859,46 @@ export class BrowserDomBridge {
     if (page.incognito === true) {
       throw new Error("Private browsing tabs are excluded from local DOM inspection.");
     }
+    const returnedUrl = typeof page.url === "string" ? page.url.trim() : "";
+    if (!returnedUrl) {
+      throw new Error("Browser DOM bridge refused page with missing URL.");
+    }
+    let parsedRequested: URL;
+    let parsedReturned: URL;
+    try {
+      parsedRequested = new URL(url);
+      parsedReturned = new URL(returnedUrl);
+    } catch {
+      throw new Error("Browser DOM bridge refused malformed page URL.");
+    }
+    if (
+      (parsedReturned.protocol !== "http:" && parsedReturned.protocol !== "https:") ||
+      parsedReturned.origin !== parsedRequested.origin
+    ) {
+      throw new Error(
+        `Browser DOM bridge refused mismatched tab origin (${parsedReturned.origin} != ${parsedRequested.origin}).`,
+      );
+    }
+    if (!isBrowserOriginAllowed(returnedUrl, this.allowlist())) {
+      throw new Error(`Browser DOM bridge refused unlisted or restricted origin: ${returnedUrl}`);
+    }
     if (
       this.exclusionPolicy?.isExcluded({
-        url: page.url || url,
+        url: returnedUrl,
         title: page.title,
       })
     ) {
       throw new Error("Browser DOM bridge refused excluded page title or URL.");
     }
     if (
-      isBankingOrFinancialOrigin(page.url || url) ||
+      isBankingOrFinancialOrigin(returnedUrl) ||
       isPrivateWindowTitle(page.title) ||
       isBankingWindowTitle(page.title)
     ) {
       throw new Error("Browser DOM bridge refused private or banking page.");
     }
     this.onOutsideText?.({
-      url: page.url || url,
+      url: returnedUrl,
       title: page.title,
       action: "read-page",
     });

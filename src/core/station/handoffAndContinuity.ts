@@ -699,11 +699,12 @@ export async function handleContinuityApprovePostRoute(
 }
 
 export async function handleContinuityGesturePostRoute(
-  host: Pick<HandoffContinuityHost, "continuityHub" | "isOwnerDevice">,
+  host: Pick<HandoffContinuityHost, "continuityHub" | "isOwnerDevice" | "requireFreshAuth">,
   request: IncomingMessage,
   response: ServerResponse,
   device: StoredDevice,
 ): Promise<void> {
+  host.requireFreshAuth(request, device);
   const body = await readJson(request);
   const rawEp = String(field(body, "endpoint") ?? "xr_hud")
     .trim()
@@ -714,13 +715,18 @@ export async function handleContinuityGesturePostRoute(
       code: DESKTOP_ENDPOINT_LOCAL_ONLY_CODE,
     });
   }
-  if (!isRemoteContinuityEndpoint(rawEp)) {
-    throw new Refusal(400, "endpoint must be phone, watch, room_voice_pe, or xr_hud.", null, {
-      ok: false,
-      code: "INVALID_ENDPOINT",
-    });
+  if (rawEp !== "xr_hud") {
+    throw new Refusal(
+      403,
+      "Ambient gestures are strictly restricted to paired xr_hud glasses.",
+      null,
+      {
+        ok: false,
+        code: "AMBIENT_ACTION_FORBIDDEN",
+      },
+    );
   }
-  const endpoint: ContinuityEndpoint = rawEp;
+  const endpoint: ContinuityEndpoint = "xr_hud";
   const gesturePayload =
     field(body, "gesture") && typeof field(body, "gesture") === "object"
       ? field(body, "gesture")

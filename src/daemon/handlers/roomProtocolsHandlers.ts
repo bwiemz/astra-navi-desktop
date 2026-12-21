@@ -640,6 +640,10 @@ export function createRoomProtocolsHandlers(
       if (!brain) {
         return { ok: false, sessionTaintIntact: true as const, error: "Brain is not active." };
       }
+      const permissionId =
+        typeof params["permissionId"] === "string" && params["permissionId"].trim()
+          ? params["permissionId"].trim()
+          : undefined;
       const toolName = typeof params["toolName"] === "string" ? params["toolName"].trim() : "";
       const target = typeof params["target"] === "string" ? params["target"].trim() : "";
       const ttlMs =
@@ -647,6 +651,7 @@ export function createRoomProtocolsHandlers(
           ? params["ttlMs"]
           : undefined;
       return brain.issueSingleTargetDeclassification({
+        ...(permissionId ? { permissionId } : {}),
         toolName,
         target,
         ...(ttlMs !== undefined ? { ttlMs } : {}),
