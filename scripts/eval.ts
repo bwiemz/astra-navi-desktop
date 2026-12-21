@@ -1841,13 +1841,17 @@ async function writingSpeed(): Promise<number | null> {
           first ??= Date.now();
         },
       });
+      const writingServerSamples = managedLlamaTelemetry.predictedPerSecondSamples.slice(samplesBefore);
+      const serverTps = median(writingServerSamples);
+      if (serverTps !== null && Number.isFinite(serverTps) && serverTps > 0) {
+        return serverTps;
+      }
       const seconds = first === null ? 0 : (Date.now() - first) / 1000;
       const exactWritten = managedLlamaTelemetry.totalCompletionTokens - compBefore;
       const approxWritten = Math.max(0, Math.ceil(reply.length / 4));
       const written = exactWritten > 1 ? exactWritten : approxWritten;
       if (seconds > 0 && written > 1) return (written - 1) / seconds;
-      const serverTps = managedLlamaTelemetry.predictedPerSecondSamples[samplesBefore];
-      return serverTps ?? null;
+      return null;
     } catch {
       return null;
     } finally {
