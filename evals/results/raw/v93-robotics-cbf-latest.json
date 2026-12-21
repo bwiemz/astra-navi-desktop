@@ -1,0 +1,82 @@
+{
+  "schemaVersion": 1,
+  "track": "v9.3-t2-robotics-cbf",
+  "claimId": "CLM-220",
+  "measuredAtIso": "2026-12-21T05:59:10.680Z",
+  "platform": "linux",
+  "arch": "x64",
+  "nodeVersion": "v24.19.0",
+  "honestHardwareScope": {
+    "hardwareStatus": "no_hardware_arm_attached",
+    "unconfiguredSmolVlaStatus": "smolvla_sidecar_not_configured",
+    "physicalRobotArmAttached": false,
+    "physicalForceGaugeMannequinAttached": false
+  },
+  "rustKernelBinary": {
+    "binaryBytes": 476960,
+    "zeroUnsafe": true,
+    "zeroExternalDeps": true,
+    "license": "Apache-2.0",
+    "homePathLeakCount": 0,
+    "cliBench1500": {
+      "steps": 1500,
+      "effectiveHz": 2842060.986839,
+      "p50Ms": 0.00028,
+      "p95Ms": 0.00039,
+      "p99Ms": 0.00048,
+      "maxMs": 0.00495,
+      "minBarrierH": 0.00018,
+      "minClearanceM": 0.000692,
+      "maxOutputForceN": 9.5,
+      "cbfInterventions": 612,
+      "overrunsGt2Ms": 0,
+      "forceViolationsGe10N": 0,
+      "within1000HzBudget": true,
+      "zeroForceViolations": true,
+      "zeroOverruns": true
+    }
+  },
+  "smolvlaAsyncBridge": {
+    "chunksStreamed": 60,
+    "sustainedChunkHz": 540.43,
+    "targetChunkHz": 20,
+    "meets20HzTarget": true,
+    "maxOutputForceN": 9.5,
+    "minBarrierH": 0.024524,
+    "ssrfVectorsTested": 5,
+    "ssrfRefused": 5
+  },
+  "liveBridgeAdversarialStrikes1500": {
+    "steps": 1500,
+    "effectiveHz": 2221580.43232,
+    "p50Ms": 0.00025,
+    "p95Ms": 0.00035,
+    "maxMs": 0.182328,
+    "minBarrierH": 0.000176,
+    "maxOutputForceN": 9.5,
+    "cbfInterventions": 617,
+    "overrunsGt2Ms": 0,
+    "forceViolationsGe10N": 0
+  },
+  "sigkillWatchdogProof": {
+    "killedSignal": "SIGKILL",
+    "eofBrakeEngaged": true,
+    "eofBrakeLatencyMs": 0.666985,
+    "wallSigkillBrakeMs": 0.317,
+    "zeroOrphansAfterSigkill": true,
+    "watchdogStallBrakeMs": 20.935811,
+    "maxWatchdogBudgetMs": 50,
+    "within50MsBudget": true,
+    "postBrakeActuationZero": true
+  },
+  "securityAndPersistence": {
+    "coldBootWritesZero": true,
+    "zeroPlaintextBytes": true,
+    "tapUnticketedBlocked": true,
+    "sel4HaltedBlocked": true,
+    "tamperLatchCode": "E_STOP_TAMPER_HALT",
+    "tamperPreservedOnDisk": true,
+    "tamperOwnerResetOk": true
+  },
+  "allGatesPassed": true
+}

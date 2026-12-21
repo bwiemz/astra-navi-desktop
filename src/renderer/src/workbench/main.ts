@@ -25,6 +25,7 @@ import type { CausalGroundSnapshotView } from "../../../shared/v91CausalGroundIp
 import type { Sel4EdgeSnapshotView } from "../../../shared/v92Sel4EdgeIpc.ts";
 import type { OmniShadowSnapshotView } from "../../../shared/v92OmniShadowIpc.ts";
 import type { RoomTwinSnapshotView } from "../../../shared/v93RoomTwinIpc.ts";
+import type { RoboticsSafetySnapshotView } from "../../../shared/v93RoboticsCbfIpc.ts";
 import { WORKBENCH_TABS, type WorkbenchBridge, type WorkbenchTab } from "../../../shared/workbench.ts";
 import { renderMemoryPanel } from "../mission-control/memory.ts";
 import { extractWorkflowDiffText, renderMissionsPanel } from "../mission-control/missions.ts";
@@ -66,6 +67,7 @@ import {
   renderWorkbenchRoomTwinPanel,
   type RoomTwinPanelUiState,
 } from "./roomTwinPanel.ts";
+import { renderWorkbenchRoboticsSafetyPanel } from "./roboticsSafetyPanel.ts";
 import { renderWorkbenchVisionScopeTaintPanel } from "./visionScopeTaint.ts";
 import { renderWorkbenchWave2Panel } from "./wave2Panel.ts";
 
@@ -108,6 +110,7 @@ const panelMap: Record<WorkbenchTab, HTMLElement> = {
   "sel4-edge": requireEl<HTMLElement>("panel-sel4-edge"),
   "omni-shadow": requireEl<HTMLElement>("panel-omni-shadow"),
   "room-twin": requireEl<HTMLElement>("panel-room-twin"),
+  "robotics-safety": requireEl<HTMLElement>("panel-robotics-safety"),
 };
 const navButtons = Array.from(document.querySelectorAll<HTMLButtonElement>(".wb-nav-btn"));
 
@@ -138,6 +141,7 @@ const roomTwinUiState: RoomTwinPanelUiState = {
   recallQueryDraft: "",
   lastRecallMessage: null,
 };
+let lastRoboticsSafety: RoboticsSafetySnapshotView | null = null;
 const sharedGroundUiState: SharedGroundPanelUiState = {
   editingId: null,
   editingDraftSummary: "",
@@ -250,6 +254,9 @@ function selectTab(next: WorkbenchTab): void {
   }
   if (next === "room-twin" && !lastRoomTwin) {
     void refreshRoomTwinOnly();
+  }
+  if (next === "robotics-safety" && !lastRoboticsSafety) {
+    void refreshRoboticsSafetyOnly();
   }
 }
 
@@ -511,6 +518,21 @@ async function refreshRoomTwinOnly(): Promise<void> {
       setStatus,
       refresh: async () => {
         await refreshRoomTwinOnly();
+      },
+    });
+  } catch (error) {
+    setStatus(error instanceof Error ? error.message : String(error));
+  }
+}
+
+async function refreshRoboticsSafetyOnly(): Promise<void> {
+  try {
+    lastRoboticsSafety = await window.workbench.roboticsSafety.getSnapshot();
+    renderWorkbenchRoboticsSafetyPanel(panelMap["robotics-safety"], lastRoboticsSafety, {
+      roboticsSafety: window.workbench.roboticsSafety,
+      setStatus,
+      refresh: async () => {
+        await refreshRoboticsSafetyOnly();
       },
     });
   } catch (error) {
@@ -1058,6 +1080,9 @@ async function refresh(): Promise<void> {
     }
     if (lastRoomTwin || activeTab === "room-twin") {
       await refreshRoomTwinOnly();
+    }
+    if (lastRoboticsSafety || activeTab === "robotics-safety") {
+      await refreshRoboticsSafetyOnly();
     }
     renderAll();
     const firstErr = [

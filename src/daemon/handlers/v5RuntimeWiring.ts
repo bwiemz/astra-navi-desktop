@@ -101,6 +101,10 @@ import {
   type RoomTwinController,
 } from "./roomTwinHandlers.ts";
 import {
+  createRoboticsSafetyHandlers,
+  type RoboticsSafetyController,
+} from "./roboticsSafetyHandlers.ts";
+import {
   createVisionVpiHandlers,
   type VisionVpiController,
 } from "./visionVpiHandlers.ts";
@@ -173,6 +177,7 @@ export interface V5RuntimeHandlers {
   readonly sel4Edge: Sel4EdgeController;
   readonly omniShadow: OmniShadowController;
   readonly roomTwin: RoomTwinController;
+  readonly roboticsSafety: RoboticsSafetyController;
   buildRpcHandlers(): Record<string, DaemonRpcHandler>;
 }
 
@@ -364,6 +369,13 @@ export function createV5RuntimeHandlers(deps: V5RuntimeWiringDeps): V5RuntimeHan
     ...(deps.getMemoryOs ? { getMemoryOs: deps.getMemoryOs } : {}),
     ...(deps.getErasureReceiptStore ? { getErasureReceiptStore: deps.getErasureReceiptStore } : {}),
   });
+  const roboticsSafety = createRoboticsSafetyHandlers({
+    dataPath: deps.dataPath,
+    getEncryptedStore: deps.getEncryptedStore,
+    isLocked: deps.isLocked,
+    getVHarnessSupervisor: () => vharness.getSupervisor(),
+    getSel4EdgeGate: () => sel4Edge.getPolicyGate(),
+  });
   const durableHtn = createDurableHtnHandlers({
     config: deps.config,
     dataPath: deps.dataPath,
@@ -413,6 +425,7 @@ export function createV5RuntimeHandlers(deps: V5RuntimeWiringDeps): V5RuntimeHan
     sel4Edge,
     omniShadow,
     roomTwin,
+    roboticsSafety,
     buildRpcHandlers: () => ({
       ...roomProtocols.buildRpcHandlers(),
       ...worldProactivity.buildRpcHandlers(),
@@ -438,6 +451,7 @@ export function createV5RuntimeHandlers(deps: V5RuntimeWiringDeps): V5RuntimeHan
       ...sel4Edge.buildRpcHandlers(),
       ...omniShadow.buildRpcHandlers(),
       ...roomTwin.buildRpcHandlers(),
+      ...roboticsSafety.buildRpcHandlers(),
     }),
   };
 }

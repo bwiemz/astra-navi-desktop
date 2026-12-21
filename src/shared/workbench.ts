@@ -17,6 +17,7 @@ import type { CausalGroundWorkbenchBridge } from "./v91CausalGroundIpc.ts";
 import type { Sel4EdgeWorkbenchBridge } from "./v92Sel4EdgeIpc.ts";
 import type { OmniShadowWorkbenchBridge } from "./v92OmniShadowIpc.ts";
 import type { RoomTwinWorkbenchBridge } from "./v93RoomTwinIpc.ts";
+import type { RoboticsSafetyWorkbenchBridge } from "./v93RoboticsCbfIpc.ts";
 import type { Wave2Bridge } from "./wave2Control.ts";
 
 /**
@@ -46,7 +47,8 @@ export type WorkbenchTab =
   | "shared-ground"
   | "sel4-edge"
   | "omni-shadow"
-  | "room-twin";
+  | "room-twin"
+  | "robotics-safety";
 
 export interface WorkbenchTabMeta {
   id: WorkbenchTab;
@@ -129,6 +131,11 @@ export const WORKBENCH_TABS: readonly WorkbenchTabMeta[] = [
     label: "3D Room Twin & Stereo AR",
     shortDesc: "Clio/SpatialLM-0.5B encrypted 3D twin, MIT L2 relighting & XREAL Aura 6DoF AR",
   },
+  {
+    id: "robotics-safety",
+    label: "Robotics Safety & Bounds",
+    shortDesc: "SmolVLA bridge, >=1000 Hz Rust OSCBF, ISO 10218 <10 N clamp & E-STOP",
+  },
 ];
 
 export interface WorkbenchBridge {
@@ -152,6 +159,7 @@ export interface WorkbenchBridge {
   sel4Edge: Sel4EdgeWorkbenchBridge;
   omniShadow: OmniShadowWorkbenchBridge;
   roomTwin: RoomTwinWorkbenchBridge;
+  roboticsSafety: RoboticsSafetyWorkbenchBridge;
   onSelectTab(cb: (tab: WorkbenchTab) => void): () => void;
   /** Her repair log changed: the Repair log card reads it again. Carries nothing. */
   onRepairsChanged(cb: () => void): () => void;

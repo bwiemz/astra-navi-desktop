@@ -890,6 +890,10 @@ export const SEALED_FILES: readonly (readonly [string, string])[] = [
     "room-digital-twin",
     "her opt-in local-only encrypted Clio + SpatialLM-Qwen-0.5B 3D Room Digital Twin SQLite scene graph (zero raw video retention)",
   ],
+  [
+    "robotics-safety",
+    "her machine-local encrypted robotics safety workspace keep-out bounds, E-stop/tamper latch, SmolVLA loopback config, and adversarial OSCBF intervention ledger",
+  ],
   ["skill-evolution-ledger", "her local-only Ed25519-signed evolved skill generation ledger"],
   ["skill-evolution-signing-key", "her local-only Ed25519 key for signing evolved skill generations"],
   ["durable-execution", "her durable job queue and workflow execution checkpoints"],
