@@ -145,6 +145,9 @@ class MlxChatSession implements ChatSessionLike {
         ...(options.onDeclinedToolStep
           ? { onDeclinedToolStep: () => options.onDeclinedToolStep?.() }
           : {}),
+        ...(options.onStepTextCommitted
+          ? { onStepTextCommitted: (committedText) => options.onStepTextCommitted?.(committedText) }
+          : {}),
         modelResponseParts,
         resolveToolName: (wireName) => nameMap.wireToReal.get(wireName) ?? wireName,
         executeStep: async (req): Promise<SharedModelStepResult> => {
@@ -243,6 +246,8 @@ class MlxChatSession implements ChatSessionLike {
               argumentsJson: tc.argumentsJson,
             })),
             textAlreadyStreamed: true,
+            finishReason: result.finishReason,
+            truncatedByLength: result.finishReason === "length",
           };
         },
         appendToolTurn: (stepRes, executions) => {
@@ -262,6 +267,9 @@ class MlxChatSession implements ChatSessionLike {
         },
         appendWrapUpPrompt: (wrapUpPrompt) => {
           wire.push({ role: "user", content: wrapUpPrompt });
+        },
+        appendAssistantMessage: (assistantText) => {
+          wire.push({ role: "assistant", content: assistantText });
         },
       });
       completedNormally = true;

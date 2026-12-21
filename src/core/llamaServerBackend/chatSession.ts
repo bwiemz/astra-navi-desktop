@@ -233,6 +233,9 @@ export class ManagedLlamaChatSession implements ChatSessionLike {
         ...(options.onDeclinedToolStep
           ? { onDeclinedToolStep: () => options.onDeclinedToolStep?.() }
           : {}),
+        ...(options.onStepTextCommitted
+          ? { onStepTextCommitted: (committedText) => options.onStepTextCommitted?.(committedText) }
+          : {}),
         modelResponseParts,
         resolveToolName: (wireName) => nameMap.wireToReal.get(wireName) ?? wireName,
         executeStep: async (req) => {
@@ -560,6 +563,9 @@ export class ManagedLlamaChatSession implements ChatSessionLike {
           } else {
             wire.push({ role: "user", content: wrapUpPrompt });
           }
+        },
+        appendAssistantMessage: (assistantText) => {
+          wire.push({ role: "assistant", content: assistantText });
         },
         contextFolding: {
           tracker: this.foldTracker,

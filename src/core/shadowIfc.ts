@@ -1,6 +1,6 @@
 import { classifyToolSequenceRole, isPrivatePath, isSensitivePath } from "./riskRules.ts";
 import { withoutSecrets } from "./secrets.ts";
-import { isReadOnlyCommand } from "./shell.ts";
+import { isReadOnlyCommand, mayPrintOutsideText } from "./shell.ts";
 
 /**
  * Phase v5.1 Enforced Value-Level Information Flow Control (`CaMeL`/`FIDES` dual-lattice IFC).
@@ -754,6 +754,15 @@ export function labelToolResult(
       ["fleet"],
     );
   }
+  if (toolName === "run_command") {
+    const cmd = getArgString(args, "command");
+    if (mayPrintOutsideText(cmd)) {
+      return createUntrustedLabel(
+        "run_command",
+        resultHasSecret ? "secret_credential" : "public",
+      );
+    }
+  }
   if (UNTRUSTED_READ_TOOLS.has(toolName)) {
     const conf: IfcConfidentiality = resultHasSecret
       ? "secret_credential"
@@ -1230,7 +1239,19 @@ export function evaluateShadowToolCall(input: ShadowToolCallInput): ShadowIfcEva
     shadowIfcReason = `Untrusted external data (${effectiveLabel.taintSources.join(", ") || "external"}) flows into ${sinkClass} (${toolName}).`;
   } else if (sinkClass === "code_exec_or_system") {
     const cmd = getArgString(args, "command");
-    if (
+    const isCleanReadOnlyShell =
+      toolName === "run_command" &&
+      Boolean(cmd) &&
+      isReadOnlyCommand(cmd) &&
+      turnLockVerdict === "allow" &&
+      !visualTainted &&
+      !context?.audioTaint &&
+      !context?.mcpTaint &&
+      effectiveLabel.confidentiality === "public";
+    if (isCleanReadOnlyShell) {
+      shadowIfcVerdict = "allow";
+      shadowIfcReason = `Read-only shell command with clean trusted arguments defers to base permission policy (${toolName}).`;
+    } else if (
       context?.readOutsideText ||
       visualTainted ||
       context?.audioTaint ||

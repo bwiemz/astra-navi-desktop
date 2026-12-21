@@ -363,6 +363,9 @@ export async function executePromptStreamPhase(
       onDeclinedToolStep: () => {
         brain.moodStream.discardHeldPreToolNarration();
       },
+      onStepTextCommitted: () => {
+        brain.moodStream.commitHeldStepBoundary();
+      },
       ...(message.omniAudio && !activeLocality?.leavesMachine
         ? {
             omniAudio: message.omniAudio,

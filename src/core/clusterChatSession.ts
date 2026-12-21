@@ -130,6 +130,9 @@ export class ClusterRoutedChatSession implements ChatSessionLike {
       ...(options?.onDeclinedToolStep
         ? { onDeclinedToolStep: () => options.onDeclinedToolStep?.() }
         : {}),
+      ...(options?.onStepTextCommitted
+        ? { onStepTextCommitted: (committedText) => options.onStepTextCommitted?.(committedText) }
+        : {}),
       shouldWrapUp: options?.turnTimeBudget
         ? () => options.turnTimeBudget?.shouldWrapUp() === true
         : undefined,

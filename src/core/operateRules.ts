@@ -59,7 +59,7 @@ export const MAX_TYPED_CHARS = 600;
 
 /** A terminal's keyboard runs commands. She has run_command for that, which the user can read first. */
 const TERMINALS =
-  /terminal|termite|sakura|konsole|yakuake|terminator|terminology|term($|[.\-_])|(^|[\\/._-])(kitty|alacritty|foot|footclient|urxvt|rxvt|st|ghostty|ptyxis|kgx|console|tilix|contour|rio|blackbox|warp|tabby|hyper|guake|tilda|cool-retro-term|wt|windowsterminal|openconsole|cmd|powershell|pwsh|conhost|mintty)(\.exe|-gui)?($|[.\-_])/i;
+  /terminal|termite|sakura|konsole|yakuake|terminator|terminology|term($|[.\-_])|(^|[\\/._-])(kitty|alacritty|foot|footclient|urxvt|rxvt|st|ghostty|ptyxis|kgx|console|tilix|contour|rio|blackbox|warp|tabby|hyper|guake|tilda|cool-retro-term|iterm2?|putty|conemu(?:64|c)?|cmder|securecrt|wt|windowsterminal|openconsole|cmd|powershell|pwsh|conhost|mintty)(\.exe|-gui)?($|[.\-_])/i;
 
 /** Where passwords and keys are kept. Not read, not touched. */
 const SECRET_KEEPERS = new RegExp(

@@ -149,6 +149,8 @@ export interface SharedToolCall {
   argumentsJson?: string;
   /** Pre-parsed argument object for wire protocols using structured objects (Anthropic / Gemini). */
   params?: Record<string, unknown>;
+  /** True when streamed/serialized JSON tool arguments were invalid or truncated. */
+  malformedArguments?: boolean;
   /** Optional provider-specific metadata preserved across intra-turn messages (e.g. Gemini `thoughtSignature`). */
   meta?: Record<string, unknown>;
 }
@@ -199,6 +201,10 @@ export interface SharedModelStepResult {
    * `text` is non-empty, `runSharedToolLoop` forwards `text` to `onTextChunk` uniformly.
    */
   textAlreadyStreamed?: boolean;
+  /** Raw provider finish/stop reason (e.g. `"stop"`, `"length"`, `"max_tokens"`, `"MAX_TOKENS"`). */
+  finishReason?: string | null;
+  /** True when generation ended because it hit the output token limit. */
+  truncatedByLength?: boolean;
 }
 
 export interface SharedToolExecutionRecord {
@@ -234,6 +240,11 @@ export interface SharedToolLoopOptions {
     executions: readonly SharedToolExecutionRecord[],
   ) => void;
   /**
+   * Optional hook invoked whenever accepted step text is committed (so verification-hold sinks
+   * like `MoodStream` can protect prior answers from being discarded by a later declined step).
+   */
+  onStepTextCommitted?: (text: string) => void;
+  /**
    * Optional pre-allocated response parts array mutated in place as steps complete so callers'
    * `finally` blocks preserve executed tool calls and streamed text even on mid-turn abort/error.
    */
@@ -252,6 +263,8 @@ export interface SharedToolLoopOptions {
   ) => void;
   /** Appends the concise tool-free closing wrap-up nudge before the final wrap-up step. */
   appendWrapUpPrompt: (wrapUpPrompt: string) => void;
+  /** Optional hook to append partial assistant text before requesting a length-limit continuation. */
+  appendAssistantMessage?: (text: string) => void;
   /**
    * Asked before every step after the first: true means the turn's time budget (or approval
    * escalation safety budget) is spent, so the loop starts no further tool step and runs a
@@ -293,6 +306,8 @@ export interface SharedToolLoopResult {
   foldedEchoFallbackUsed?: boolean;
   /** Number of bounded in-turn recoveries performed after `StreamingToolParamGuardError`. */
   paramGuardRecoveries?: number;
+  /** True when the final reply remained truncated at the output token limit. */
+  truncatedByLength?: boolean;
   /** Populated when `contextFolding` was supplied on `SharedToolLoopOptions`. */
   contextFoldStats?: ContextFoldStats;
 }
@@ -508,6 +523,7 @@ export async function runSharedToolLoop(
   let usedNoToolsDirectRetry = false;
   let foldedEchoFallbackUsed = false;
   let paramGuardRecoveries = 0;
+  let finalTruncatedByLength = false;
   let exhaustedToolSteps = false;
   let endedByBudget = false;
   let lastToolStepHadError = false;
@@ -536,6 +552,45 @@ export async function runSharedToolLoop(
     }
     finalAssistantText += cleanText;
     modelResponseParts.push(cleanText);
+    options.onStepTextCommitted?.(cleanText);
+  };
+
+  const appendTruncationNotice = (): void => {
+    const notice = "\n\n[Response truncated at the output token limit.]";
+    finalTruncatedByLength = true;
+    options.onTextChunk?.(notice);
+    finalAssistantText += notice;
+    modelResponseParts.push(notice);
+    options.onStepTextCommitted?.(notice);
+  };
+
+  const inspectToolCallArguments = (
+    call: SharedToolCall,
+  ): { ok: true; params: Record<string, unknown> } | { ok: false; reason: string } => {
+    if (call.malformedArguments === true) {
+      return {
+        ok: false,
+        reason: "tool arguments were truncated or invalid JSON",
+      };
+    }
+    if (typeof call.argumentsJson === "string") {
+      const trimmed = call.argumentsJson.trim();
+      if (trimmed.length > 0) {
+        try {
+          const parsed = JSON.parse(trimmed) as unknown;
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            return { ok: true, params: parsed as Record<string, unknown> };
+          }
+          return { ok: false, reason: "tool arguments must decode to a JSON object" };
+        } catch {
+          return { ok: false, reason: "tool arguments were truncated or invalid JSON" };
+        }
+      }
+    }
+    if (call.params && typeof call.params === "object" && !Array.isArray(call.params)) {
+      return { ok: true, params: call.params };
+    }
+    return { ok: true, params: {} };
   };
 
   const emitSafeFoldFallback = (): SharedModelStepResult => {
@@ -742,11 +797,43 @@ export async function runSharedToolLoop(
     }
 
     if (stepResult.toolCalls.length === 0 || !hasFunctions || !functions) {
-      recordStepText(
+      const cleanRes =
         !hasFunctions || !functions
           ? { ...stepResult, text: stripInlineToolCallMarkup(stepResult.text) }
-          : stepResult,
-      );
+          : stepResult;
+      recordStepText(cleanRes);
+      if (cleanRes.truncatedByLength === true) {
+        if (
+          !options.signal?.aborted &&
+          options.appendAssistantMessage &&
+          cleanRes.text.trim().length > 0
+        ) {
+          options.appendAssistantMessage(cleanRes.text);
+          options.appendWrapUpPrompt(
+            "Your previous reply was cut off at the output token limit. Continue cleanly from exactly where you stopped without repeating earlier text.",
+          );
+          const cont = await invokeStepWithBoundedEmptyRecovery({
+            step: step + 1,
+            isWrapUp: false,
+            allowTools: false,
+            maxTokens: Math.max(baseMaxTokens, RECOVERY_MIN_MAX_TOKENS),
+            isPostToolStep: toolStepsExecuted > 0,
+            lastToolStepHadError,
+            lastToolNames,
+            lastToolResultTexts,
+          });
+          const cleanCont =
+            !hasFunctions || !functions
+              ? { ...cont, text: stripInlineToolCallMarkup(cont.text) }
+              : cont;
+          recordStepText(cleanCont);
+          if (cleanCont.truncatedByLength === true || cleanCont.text.trim().length === 0) {
+            appendTruncationNotice();
+          }
+        } else {
+          appendTruncationNotice();
+        }
+      }
       break;
     }
 
@@ -787,12 +874,19 @@ export async function runSharedToolLoop(
         continue;
       }
 
-      const parsedParams = parseToolCallArguments(call.argumentsJson, call.params);
+      const argCheck = inspectToolCallArguments(call);
+      const parsedParams = argCheck.ok ? argCheck.params : {};
       const fn = functions[realName];
       let resultText: string;
       let status: SharedToolExecutionRecord["status"];
 
-      if (!fn) {
+      if (stepResult.truncatedByLength === true || !argCheck.ok) {
+        const why = !argCheck.ok
+          ? argCheck.reason
+          : "the reply hit the output token limit";
+        resultText = `Tool call "${realName}" was NOT executed because ${why}. Emit a smaller, complete tool call or split the work into smaller steps.`;
+        status = "error";
+      } else if (!fn) {
         resultText = formatUnknownToolError(realName);
         status = "unknown";
       } else {
@@ -848,6 +942,7 @@ export async function runSharedToolLoop(
       }
       finalAssistantText += cleanPreToolText;
       modelResponseParts.splice(partsIdxBeforeTools, 0, cleanPreToolText);
+      options.onStepTextCommitted?.(cleanPreToolText);
     }
 
     options.appendToolTurn(stepResult, executions);
@@ -901,6 +996,9 @@ export async function runSharedToolLoop(
       lastToolResultTexts,
     });
     recordStepText(wrapUpResult);
+    if (wrapUpResult.truncatedByLength === true) {
+      appendTruncationNotice();
+    }
   }
 
   return {
@@ -914,6 +1012,7 @@ export async function runSharedToolLoop(
     ...(usedFoldedEchoRecovery ? { usedFoldedEchoRecovery: true } : {}),
     ...(usedNoToolsDirectRetry ? { usedNoToolsDirectRetry: true } : {}),
     ...(foldedEchoFallbackUsed ? { foldedEchoFallbackUsed: true } : {}),
+    ...(finalTruncatedByLength ? { truncatedByLength: true } : {}),
     ...(paramGuardRecoveries > 0 ? { paramGuardRecoveries } : {}),
     ...(foldTracker ? { contextFoldStats: foldTracker.getStats() } : {}),
   };

@@ -133,19 +133,25 @@ export function nextCronTime(schedule: CronSchedule, after: Date): Date | null {
   const monthSet = new Set(schedule.months);
   const dowSet = new Set(schedule.daysOfWeek);
 
-  const cursor = new Date(after.getTime());
-  cursor.setSeconds(0, 0);
-  cursor.setMinutes(cursor.getMinutes() + 1);
+  // Step from a monotonic epoch minute boundary so ambiguous DST fall-back hours never loop backward.
+  const startMs = Math.floor(after.getTime() / 60_000) * 60_000 + 60_000;
+  const cursor = new Date(startMs);
+  const afterOffset = after.getTimezoneOffset();
+  const specificHours = schedule.hours.length < 24;
 
   const limit = new Date(after.getTime());
   limit.setFullYear(limit.getFullYear() + 4);
   const limitMs = limit.getTime();
 
-  for (let steps = 0; steps < 50_000 && cursor.getTime() <= limitMs; steps += 1) {
+  const advanceStrictly = (candidate: Date, fallbackMs = 30 * 60_000): void => {
+    const nextMs = candidate.getTime();
+    cursor.setTime(nextMs > cursor.getTime() ? nextMs : cursor.getTime() + fallbackMs);
+  };
+
+  for (let steps = 0; steps < 100_000 && cursor.getTime() <= limitMs; steps += 1) {
     if (!monthSet.has(cursor.getMonth() + 1)) {
-      cursor.setDate(1);
-      cursor.setHours(0, 0, 0, 0);
-      cursor.setMonth(cursor.getMonth() + 1);
+      const next = new Date(cursor.getFullYear(), cursor.getMonth() + 1, 1, 0, 0, 0, 0);
+      advanceStrictly(next, 60 * 60_000);
       continue;
     }
 
@@ -160,25 +166,58 @@ export function nextCronTime(schedule: CronSchedule, after: Date): Date | null {
             ? domOk
             : domOk || dowOk;
     if (!dayMatches) {
-      cursor.setHours(0, 0, 0, 0);
-      cursor.setDate(cursor.getDate() + 1);
+      // Jump to start of next local day, guarding against midnight DST skips/folds.
+      const nextDay = new Date(cursor.getFullYear(), cursor.getMonth(), cursor.getDate() + 1, 0, 0, 0, 0);
+      if (nextDay.getTime() > cursor.getTime() && nextDay.getTime() - cursor.getTime() <= 26 * 60 * 60_000) {
+        cursor.setTime(nextDay.getTime());
+      } else {
+        cursor.setTime(cursor.getTime() + 30 * 60_000);
+      }
       continue;
     }
 
     if (!hourSet.has(cursor.getHours())) {
-      cursor.setMinutes(0, 0, 0);
-      cursor.setHours(cursor.getHours() + 1);
+      // Step forward monotonically by at most 30 minutes (or to the next hour boundary) so
+      // 30-min / 60-min DST transitions never overshoot or cycle backwards.
+      const minsToHour = Math.max(1, 60 - cursor.getMinutes());
+      cursor.setTime(cursor.getTime() + Math.min(minsToHour, 30) * 60_000);
       continue;
     }
 
     if (!minuteSet.has(cursor.getMinutes())) {
-      cursor.setMinutes(cursor.getMinutes() + 1, 0, 0);
+      cursor.setTime(cursor.getTime() + 60_000);
       continue;
     }
 
     if (cursor.getTime() <= after.getTime()) {
-      cursor.setMinutes(cursor.getMinutes() + 1, 0, 0);
+      cursor.setTime(cursor.getTime() + 60_000);
       continue;
+    }
+
+    // Fall-back DST guard: for hour-specific schedules (e.g. `30 1 * * *`), skip the second
+    // occurrence of a repeated local hour when `after` was already at or past the first
+    // occurrence (different UTC offset), preventing duplicate daily runs on fall-back day.
+    if (specificHours) {
+      const curOffset = cursor.getTimezoneOffset();
+      const probe = new Date(cursor.getTime() - 60 * 60_000);
+      const offsetDiffMin = curOffset - probe.getTimezoneOffset();
+      if (offsetDiffMin > 0) {
+        const firstOccurrence = new Date(cursor.getTime() - offsetDiffMin * 60_000);
+        const sameLocalWallTime =
+          firstOccurrence.getFullYear() === cursor.getFullYear() &&
+          firstOccurrence.getMonth() === cursor.getMonth() &&
+          firstOccurrence.getDate() === cursor.getDate() &&
+          firstOccurrence.getHours() === cursor.getHours() &&
+          firstOccurrence.getMinutes() === cursor.getMinutes();
+        if (
+          sameLocalWallTime &&
+          afterOffset !== curOffset &&
+          firstOccurrence.getTime() <= after.getTime()
+        ) {
+          cursor.setTime(cursor.getTime() + 60_000);
+          continue;
+        }
+      }
     }
     return cursor;
   }

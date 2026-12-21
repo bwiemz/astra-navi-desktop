@@ -828,18 +828,34 @@ function historyToWireMessages(
       continue;
     }
     if (item.type === "model") {
-      const textParts: string[] = [];
-      const toolCalls: NonNullable<WireMessage["tool_calls"]> = [];
-      const toolResults: WireMessage[] = [];
+      let pendingTextParts: string[] = [];
+      let pendingToolCalls: NonNullable<WireMessage["tool_calls"]> = [];
+      let pendingToolResults: WireMessage[] = [];
+      const flushPendingTools = (): void => {
+        if (pendingToolCalls.length === 0) return;
+        wire.push({
+          role: "assistant",
+          content: pendingTextParts.join("") || null,
+          tool_calls: pendingToolCalls,
+        });
+        wire.push(...pendingToolResults);
+        pendingTextParts = [];
+        pendingToolCalls = [];
+        pendingToolResults = [];
+      };
       for (const part of item.response) {
         if (typeof part === "string") {
           const cleanPart = stripFoldedBranchMarkup(part);
-          if (cleanPart.length > 0) textParts.push(cleanPart);
+          if (cleanPart.length === 0) continue;
+          if (pendingToolCalls.length > 0) {
+            flushPendingTools();
+          }
+          pendingTextParts.push(cleanPart);
         } else if (part.type === "functionCall") {
           callCounter += 1;
           const callId = `hist_call_${callCounter}`;
           const wireName = nameMap?.realToWire.get(part.name) ?? sanitizeOpenAiToolName(part.name);
-          toolCalls.push({
+          pendingToolCalls.push({
             id: callId,
             type: "function",
             function: {
@@ -847,7 +863,7 @@ function historyToWireMessages(
               arguments: JSON.stringify(part.params ?? {}),
             },
           });
-          toolResults.push({
+          pendingToolResults.push({
             role: "tool",
             tool_call_id: callId,
             content:
@@ -857,15 +873,10 @@ function historyToWireMessages(
           });
         }
       }
-      if (toolCalls.length > 0) {
-        wire.push({
-          role: "assistant",
-          content: textParts.join("") || null,
-          tool_calls: toolCalls,
-        });
-        wire.push(...toolResults);
-      } else if (textParts.length > 0) {
-        wire.push({ role: "assistant", content: textParts.join("") });
+      if (pendingToolCalls.length > 0) {
+        flushPendingTools();
+      } else if (pendingTextParts.length > 0) {
+        wire.push({ role: "assistant", content: pendingTextParts.join("") });
       }
     }
   }
@@ -1173,6 +1184,8 @@ export interface ChatSessionPromptOptions {
   onTextChunk?: (chunk: string) => void;
   /** Invoked when a tool step ends with declined/refused tool results so streaming buffers can discard unexecuted pre-tool narration. */
   onDeclinedToolStep?: () => void;
+  /** Invoked when accepted step text is committed so verification-hold sinks preserve earlier answers. */
+  onStepTextCommitted?: (text: string) => void;
   /** Optional RAM-only `libmtmd` audio clip (strictly local-only, never sent off-machine). */
   omniAudio?: OmniAudioTransportEnvelope | null;
   /** Explicit Hands-Off override blocking multimodal audio transport fail-closed. */
@@ -1462,7 +1475,7 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
             return `${lastReply.slice(0, sliceLen)}\n...\n${lastReply.slice(midStart, midStart + sliceLen)}\n...\n${lastReply.slice(-sliceLen)}`;
           })();
 
-    const basePayload = {
+    const basePayload: Record<string, unknown> = {
       model: this.config.model.trim(),
       messages: [
         {
@@ -1477,27 +1490,30 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
           content: `${instruction}\n\nAssistant's most recent reply:\n${replyExcerpt}`,
         },
       ],
-      temperature: 0,
+      ...(openAiModelSupportsTemperature(this.config.model) ? { temperature: 0 } : {}),
       // Keep ample headroom (1024 tokens) in case a server ignores `enable_thinking: false` and emits `<think>...</think>`.
-      max_tokens: 1_024,
+      ...(usesOpenAiMaxCompletionTokens(this.config.model)
+        ? { max_completion_tokens: 1_024 }
+        : { max_tokens: 1_024 }),
       stream: false,
     };
 
     if (extra?.beforeModelStep) {
+      const decideMessages = basePayload["messages"] as { role: string; content: string }[];
       const hookRes = await extra.beforeModelStep({
         step: 0,
         kind: "decide",
         provider: "openai",
         locality: this.locality.scope,
         host: this.locality.host,
-        systemPrompt: basePayload.messages[0]?.content ?? "",
-        messages: basePayload.messages,
+        systemPrompt: decideMessages[0]?.content ?? "",
+        messages: decideMessages,
       });
-      if (hookRes?.systemPrompt !== undefined && basePayload.messages[0]) {
-        basePayload.messages[0].content = hookRes.systemPrompt;
+      if (hookRes?.systemPrompt !== undefined && decideMessages[0]) {
+        decideMessages[0].content = hookRes.systemPrompt;
       }
       if (hookRes?.scrubText) {
-        for (const msg of basePayload.messages) {
+        for (const msg of decideMessages) {
           msg.content = hookRes.scrubText(msg.content);
         }
       }
@@ -1605,6 +1621,9 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
         onTextChunk: options.onTextChunk,
         ...(options.onDeclinedToolStep
           ? { onDeclinedToolStep: () => options.onDeclinedToolStep?.() }
+          : {}),
+        ...(options.onStepTextCommitted
+          ? { onStepTextCommitted: (committedText) => options.onStepTextCommitted?.(committedText) }
           : {}),
         modelResponseParts,
         resolveToolName: (wireName) => nameMap.wireToReal.get(wireName) ?? wireName,
@@ -1780,6 +1799,9 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
             wire.push({ role: "user", content: wrapUpPrompt });
           }
         },
+        appendAssistantMessage: (assistantText) => {
+          wire.push({ role: "assistant", content: assistantText });
+        },
         contextFolding: {
           tracker: this.foldTracker,
           preRotCeilingTokens: DEFAULT_PRE_ROT_CONTEXT_TOKENS,
@@ -1826,11 +1848,15 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
     options: ChatSessionPromptOptions,
     nameMap: OpenAiToolNameMap,
   ): Promise<SharedModelStepResult> {
+    const modelId = this.config.model.trim();
+    const useMaxCompletion = usesOpenAiMaxCompletionTokens(modelId);
     const bodyPayload: Record<string, unknown> = {
-      model: this.config.model.trim(),
+      model: modelId,
       messages,
-      temperature: options.temperature ?? 0.7,
-      max_tokens: options.maxTokens ?? 4096,
+      ...(openAiModelSupportsTemperature(modelId) ? { temperature: options.temperature ?? 0.7 } : {}),
+      ...(useMaxCompletion
+        ? { max_completion_tokens: options.maxTokens ?? 4096 }
+        : { max_tokens: options.maxTokens ?? 4096 }),
       stream: true,
     };
     if (options.topP !== undefined) bodyPayload["top_p"] = options.topP;
@@ -1857,11 +1883,11 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
       modelHint: this.config.model,
       enableThinking: false,
     });
-    const sendStep = (withThinkingToggle: boolean): Promise<Response> => {
+    const sendStep = (withThinkingToggle: boolean, overrideBody: Record<string, unknown> = bodyPayload): Promise<Response> => {
       const encodedBody = JSON.stringify(
         withThinkingToggle
-          ? { ...bodyPayload, chat_template_kwargs: stepThinkingKwargs }
-          : bodyPayload,
+          ? { ...overrideBody, chat_template_kwargs: stepThinkingKwargs }
+          : overrideBody,
       );
       this.inputTokens += approxTokens(encodedBody);
       return fetchLoopbackWithRetry(
@@ -1883,16 +1909,41 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
 
     // Invariants §3: disable thinking tokens by default on thinking-capable OpenAI-compatible
     // servers, with graceful HTTP 400/422 retry fallback when strict third-party APIs reject
-    // `chat_template_kwargs`.
+    // `chat_template_kwargs` or require `max_completion_tokens`.
     let res: Response;
     try {
       const tryDisableThinking = this.supportsChatTemplateKwargs;
-      res = await sendStep(tryDisableThinking);
-      if (tryDisableThinking && (res.status === 400 || res.status === 422)) {
+      let activeBody = bodyPayload;
+      let useToggle = tryDisableThinking;
+      res = await sendStep(useToggle, activeBody);
+      if (useToggle && (res.status === 400 || res.status === 422)) {
         const errBody = await res.text().catch(() => "");
         if (THINK_REJECTION_RE.test(errBody)) {
           this.supportsChatTemplateKwargs = false;
-          res = await sendStep(false);
+          useToggle = false;
+          res = await sendStep(false, activeBody);
+        } else if (
+          activeBody["max_tokens"] !== undefined &&
+          /max_completion_tokens/i.test(errBody)
+        ) {
+          activeBody = { ...activeBody, max_completion_tokens: activeBody["max_tokens"] };
+          delete activeBody["max_tokens"];
+          res = await sendStep(useToggle, activeBody);
+        } else {
+          throw new Error(
+            `OpenAI-compatible server (${this.locality.host}) returned HTTP ${res.status}${errBody ? `: ${errBody.slice(0, 180)}` : ""}`,
+          );
+        }
+      }
+      if (
+        res.status === 400 &&
+        activeBody["max_tokens"] !== undefined
+      ) {
+        const errBody = await res.text().catch(() => "");
+        if (/max_completion_tokens/i.test(errBody)) {
+          activeBody = { ...activeBody, max_completion_tokens: activeBody["max_tokens"] };
+          delete activeBody["max_tokens"];
+          res = await sendStep(useToggle, activeBody);
         } else {
           throw new Error(
             `OpenAI-compatible server (${this.locality.host}) returned HTTP ${res.status}${errBody ? `: ${errBody.slice(0, 180)}` : ""}`,
@@ -1915,7 +1966,9 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
     if (!res.body || contentType.includes("application/json")) {
       try {
         const data = (await res.json()) as {
+          error?: unknown;
           choices?: {
+            finish_reason?: string | null;
             message?: {
               content?: string | null;
               reasoning_content?: string | null;
@@ -1924,7 +1977,16 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
             };
           }[];
         };
+        if (data.error !== undefined && data.error !== null) {
+          throw new Error(
+            `OpenAI-compatible server (${this.locality.host}) error: ${formatProviderStreamError(data.error)}`,
+          );
+        }
         const msg = data.choices?.[0]?.message;
+        const finishReason =
+          typeof data.choices?.[0]?.finish_reason === "string"
+            ? data.choices[0].finish_reason
+            : null;
         const rawContent = typeof msg?.content === "string" ? msg.content : "";
         const reasoningContent =
           typeof msg?.reasoning_content === "string"
@@ -1957,6 +2019,8 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
           ...(hadFoldedBranchEcho ? { hadFoldedBranchEcho: true } : {}),
           toolCalls: calls,
           textAlreadyStreamed: true,
+          finishReason,
+          truncatedByLength: finishReason === "length",
         };
       } finally {
         cleanupStepSignal();
@@ -1973,12 +2037,23 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
     let fullText = "";
     let reasoningText = "";
     let inReasoningSegment = false;
+    let currentEventType = "";
+    let finishReason: string | null = null;
+    let streamError: Error | null = null;
     const toolAcc = new Map<number, { id: string; name: string; args: string }>();
     const forwardedParamCalls = new Map<number, string>();
 
     const handleLine = (line: string): void => {
-      if (trippedGuardError) return;
+      if (trippedGuardError || streamError) return;
       const trimmed = line.trim();
+      if (!trimmed) {
+        currentEventType = "";
+        return;
+      }
+      if (trimmed.startsWith("event:")) {
+        currentEventType = trimmed.slice(6).trim().toLowerCase();
+        return;
+      }
       if (!trimmed.startsWith("data:")) return;
       const payload = trimmed.slice(5).trim();
       if (!payload || payload === "[DONE]") return;
@@ -1988,9 +2063,21 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
       } catch {
         return;
       }
+      if (
+        currentEventType === "error" ||
+        (chunk["error"] !== undefined && chunk["error"] !== null)
+      ) {
+        streamError = new Error(
+          `OpenAI-compatible server (${this.locality.host}) stream error: ${formatProviderStreamError(chunk["error"] ?? chunk)}`,
+        );
+        return;
+      }
       const choices = Array.isArray(chunk["choices"]) ? chunk["choices"] : [];
       const first = choices[0] as Record<string, unknown> | undefined;
       if (!first) return;
+      if (typeof first["finish_reason"] === "string" && first["finish_reason"].length > 0) {
+        finishReason = first["finish_reason"];
+      }
       const delta = first["delta"] as Record<string, unknown> | undefined;
       if (!delta) return;
 
@@ -2076,19 +2163,20 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
 
     try {
       while (true) {
-        if (trippedGuardError) break;
+        if (trippedGuardError || streamError) break;
         const { done, value } = await reader.read();
         if (done) break;
         buffer += decoder.decode(value, { stream: true });
         let newlineIdx = buffer.indexOf("\n");
-        while (newlineIdx !== -1 && !trippedGuardError) {
+        while (newlineIdx !== -1 && !trippedGuardError && !streamError) {
           handleLine(buffer.slice(0, newlineIdx));
           buffer = buffer.slice(newlineIdx + 1);
           newlineIdx = buffer.indexOf("\n");
         }
-        if (trippedGuardError) break;
+        if (trippedGuardError || streamError) break;
       }
-      if (!trippedGuardError && buffer.trim()) handleLine(buffer);
+      if (!trippedGuardError && !streamError && buffer.trim()) handleLine(buffer);
+      if (streamError) throw streamError;
       if (inReasoningSegment) {
         inReasoningSegment = false;
         options.onResponseChunk?.({
@@ -2103,7 +2191,7 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
       }
       throw readErr;
     } finally {
-      if (trippedGuardError) {
+      if (trippedGuardError || streamError) {
         await reader.cancel().catch(() => undefined);
       }
       // Always close every forwarded tool-param stream (`done: true`) — including on guard trip
@@ -2150,7 +2238,39 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
       ...(foldStripper.hadFoldedBranch ? { hadFoldedBranchEcho: true } : {}),
       toolCalls,
       textAlreadyStreamed: true,
+      finishReason,
+      truncatedByLength: finishReason === "length",
     };
+  }
+}
+
+/**
+ * True for OpenAI reasoning / GPT-5 series models that require `max_completion_tokens`
+ * instead of `max_tokens`.
+ */
+export function usesOpenAiMaxCompletionTokens(modelId: string): boolean {
+  return /^(?:o1|o3|o4)(?:$|[-.])|^gpt-5(?:$|[-.])/i.test(modelId.trim());
+}
+
+/**
+ * False for OpenAI `o1`/`o3`/`o4` reasoning models that reject custom `temperature` values.
+ */
+export function openAiModelSupportsTemperature(modelId: string): boolean {
+  return !/^(?:o1|o3|o4)(?:$|[-.])/i.test(modelId.trim());
+}
+
+function formatProviderStreamError(err: unknown): string {
+  if (typeof err === "string") return err.slice(0, 200);
+  if (err && typeof err === "object") {
+    const rec = err as { message?: unknown; type?: unknown; code?: unknown };
+    if (typeof rec.message === "string" && rec.message.trim()) {
+      return rec.message.slice(0, 200);
+    }
+  }
+  try {
+    return JSON.stringify(err).slice(0, 200);
+  } catch {
+    return String(err).slice(0, 200);
   }
 }
 

@@ -379,6 +379,10 @@ export class MoodStream {
   private bufferedMoods: Mood[] = [];
   private bufferedPostures: PostureHint[] = [];
   private bufferedCharacterStates: CharacterStateFrame[] = [];
+  private committedBufferedTextLen = 0;
+  private committedMoodsLen = 0;
+  private committedPosturesLen = 0;
+  private committedCharacterStatesLen = 0;
   /**
    * Optional sentence-level pre-emission gate armed on ordinary-mode 0-tool turns (`P0-2`).
    * Clean banter/question sentences flush live at sentence/line boundaries while any sentence
@@ -584,6 +588,10 @@ export class MoodStream {
     this.bufferedMoods = [];
     this.bufferedPostures = [];
     this.bufferedCharacterStates = [];
+    this.committedBufferedTextLen = 0;
+    this.committedMoodsLen = 0;
+    this.committedPosturesLen = 0;
+    this.committedCharacterStatesLen = 0;
 
     for (const mood of moodsToEmit) {
       if (this.singleMoodPerTurn && this.turnMoodEmitted) continue;
@@ -616,19 +624,40 @@ export class MoodStream {
     this.bufferedMoods = [];
     this.bufferedPostures = [];
     this.bufferedCharacterStates = [];
+    this.committedBufferedTextLen = 0;
+    this.committedMoodsLen = 0;
+    this.committedPosturesLen = 0;
+    this.committedCharacterStatesLen = 0;
     this.resetTurnState();
   }
 
   /**
-   * Discards speculative pre-tool narration held in verification or sentence buffers when a tool
-   * call in that step is declined or refused, while keeping `holdingForVerification` armed so the
-   * model's subsequent honest refusal reply is cleanly captured and verified.
+   * Locks all currently buffered verification-hold text, moods, postures, and character states
+   * as committed from an already-accepted step so a later declined/refused tool step only
+   * discards its own speculative pre-tool narration.
+   */
+  commitHeldStepBoundary(): void {
+    if (!this.holdingForVerification) return;
+    this.drainHeld();
+    this.committedBufferedTextLen = this.bufferedText.length;
+    this.committedMoodsLen = this.bufferedMoods.length;
+    this.committedPosturesLen = this.bufferedPostures.length;
+    this.committedCharacterStatesLen = this.bufferedCharacterStates.length;
+  }
+
+  /**
+   * Discards speculative pre-tool narration held in verification or sentence buffers since the
+   * last committed step boundary when a tool call in that step is declined or refused, while
+   * keeping earlier accepted answers intact and `holdingForVerification` armed.
    */
   discardHeldPreToolNarration(): void {
-    this.bufferedText = "";
-    this.bufferedMoods = [];
-    this.bufferedPostures = [];
-    this.bufferedCharacterStates = [];
+    this.bufferedText = this.bufferedText.slice(0, this.committedBufferedTextLen);
+    this.bufferedMoods = this.bufferedMoods.slice(0, this.committedMoodsLen);
+    this.bufferedPostures = this.bufferedPostures.slice(0, this.committedPosturesLen);
+    this.bufferedCharacterStates = this.bufferedCharacterStates.slice(
+      0,
+      this.committedCharacterStatesLen,
+    );
     this.held = "";
     this.unsure = "";
     this.inlineBuf = "";

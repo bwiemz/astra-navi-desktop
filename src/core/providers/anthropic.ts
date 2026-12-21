@@ -106,22 +106,33 @@ function historyToAnthropicWire(
       continue;
     }
     if (item.type === "model") {
-      const assistantBlocks: AnthropicBlock[] = [];
-      const toolResults: AnthropicBlock[] = [];
+      let pendingBlocks: AnthropicBlock[] = [];
+      let pendingResults: AnthropicBlock[] = [];
+      const flushPendingTools = (): void => {
+        if (pendingResults.length === 0) return;
+        wire.push({ role: "assistant", content: pendingBlocks });
+        wire.push({ role: "user", content: pendingResults });
+        pendingBlocks = [];
+        pendingResults = [];
+      };
       for (const part of item.response) {
         if (typeof part === "string" && part.length > 0) {
           const clean = stripFoldedBranchMarkup(part);
-          if (clean.length > 0) assistantBlocks.push({ type: "text", text: clean });
+          if (clean.length === 0) continue;
+          if (pendingResults.length > 0) {
+            flushPendingTools();
+          }
+          pendingBlocks.push({ type: "text", text: clean });
         } else if (typeof part === "object" && part.type === "functionCall") {
           counter += 1;
           const id = `toolu_hist_${counter}`;
-          assistantBlocks.push({
+          pendingBlocks.push({
             type: "tool_use",
             id,
             name: nameMap.realToWire.get(part.name) ?? part.name,
             input: (part.params as Record<string, unknown>) ?? {},
           });
-          toolResults.push({
+          pendingResults.push({
             type: "tool_result",
             tool_use_id: id,
             content:
@@ -129,11 +140,10 @@ function historyToAnthropicWire(
           });
         }
       }
-      if (assistantBlocks.length > 0) {
-        wire.push({ role: "assistant", content: assistantBlocks });
-      }
-      if (toolResults.length > 0) {
-        wire.push({ role: "user", content: toolResults });
+      if (pendingResults.length > 0) {
+        flushPendingTools();
+      } else if (pendingBlocks.length > 0) {
+        wire.push({ role: "assistant", content: pendingBlocks });
       }
     }
   }
@@ -212,6 +222,9 @@ class AnthropicChatSession implements ChatSessionLike {
         onTextChunk: options.onTextChunk,
         ...(options.onDeclinedToolStep
           ? { onDeclinedToolStep: () => options.onDeclinedToolStep?.() }
+          : {}),
+        ...(options.onStepTextCommitted
+          ? { onStepTextCommitted: (committedText) => options.onStepTextCommitted?.(committedText) }
           : {}),
         modelResponseParts,
         resolveToolName: (wireName) => nameMap.wireToReal.get(wireName) ?? wireName,
@@ -295,8 +308,11 @@ class AnthropicChatSession implements ChatSessionLike {
               id: tc.id,
               wireName: tc.wireName,
               params: tc.params,
+              ...(tc.malformedArguments ? { malformedArguments: true } : {}),
             })),
             textAlreadyStreamed: true,
+            finishReason: stepRes.stopReason ?? null,
+            truncatedByLength: stepRes.stopReason === "max_tokens",
           };
         },
         appendToolTurn: (stepRes, executions) => {
@@ -338,6 +354,9 @@ class AnthropicChatSession implements ChatSessionLike {
           } else {
             wire.push({ role: "user", content: wrapUpPrompt });
           }
+        },
+        appendAssistantMessage: (assistantText) => {
+          wire.push({ role: "assistant", content: assistantText });
         },
       });
       completedNormally = true;
@@ -489,9 +508,15 @@ export class AnthropicAdapter implements ProviderAdapter {
     reasoning: string;
     thinkingBlocks: AnthropicBlock[];
     hadThinking: boolean;
-    toolCalls: { id: string; wireName: string; params: Record<string, unknown> }[];
+    toolCalls: {
+      id: string;
+      wireName: string;
+      params: Record<string, unknown>;
+      malformedArguments?: boolean;
+    }[];
     inputTokens: number;
     outputTokens: number;
+    stopReason?: string | null;
   }> {
     assertProviderClassificationAllowed(params.dataClassification, this.locality, "anthropic");
     if (!this.apiKey) {
@@ -531,13 +556,28 @@ export class AnthropicAdapter implements ProviderAdapter {
     const contentType = res.headers.get("content-type") ?? "";
     if (!useStream || !res.body || contentType.includes("application/json")) {
       const json = (await res.json()) as {
+        type?: string;
+        error?: { message?: string } | string;
+        stop_reason?: string | null;
         content?: AnthropicBlock[];
         usage?: { input_tokens?: number; output_tokens?: number };
       };
+      if (json.type === "error" || (json.error !== undefined && json.error !== null)) {
+        const detail =
+          typeof json.error === "string"
+            ? json.error
+            : json.error?.message ?? JSON.stringify(json.error ?? json);
+        throw new Error(`Anthropic API error: ${detail.slice(0, 180)}`);
+      }
       let text = "";
       let reasoning = "";
       const thinkingBlocks: AnthropicBlock[] = [];
-      const toolCalls: { id: string; wireName: string; params: Record<string, unknown> }[] = [];
+      const toolCalls: {
+        id: string;
+        wireName: string;
+        params: Record<string, unknown>;
+        malformedArguments?: boolean;
+      }[] = [];
       for (const blk of json.content ?? []) {
         if (blk.type === "thinking" && typeof blk.thinking === "string") {
           reasoning += blk.thinking;
@@ -567,6 +607,7 @@ export class AnthropicAdapter implements ProviderAdapter {
         toolCalls,
         inputTokens: json.usage?.input_tokens ?? 0,
         outputTokens: json.usage?.output_tokens ?? 0,
+        stopReason: typeof json.stop_reason === "string" ? json.stop_reason : null,
       };
     }
 
@@ -578,6 +619,9 @@ export class AnthropicAdapter implements ProviderAdapter {
     let inThinkingSegment = false;
     let inputTokens = 0;
     let outputTokens = 0;
+    let stopReason: string | null = null;
+    let currentEventType = "";
+    let streamError: Error | null = null;
     const blockAcc = new Map<
       number,
       {
@@ -591,7 +635,16 @@ export class AnthropicAdapter implements ProviderAdapter {
     >();
 
     const handleLine = (line: string): void => {
+      if (streamError) return;
       const trimmed = line.trim();
+      if (!trimmed) {
+        currentEventType = "";
+        return;
+      }
+      if (trimmed.startsWith("event:")) {
+        currentEventType = trimmed.slice(6).trim().toLowerCase();
+        return;
+      }
       if (!trimmed.startsWith("data:")) return;
       const payload = trimmed.slice(5).trim();
       if (!payload || payload === "[DONE]") return;
@@ -602,11 +655,30 @@ export class AnthropicAdapter implements ProviderAdapter {
         return;
       }
       const evType = ev["type"];
+      if (
+        currentEventType === "error" ||
+        evType === "error" ||
+        (ev["error"] !== undefined && ev["error"] !== null)
+      ) {
+        const errObj = ev["error"];
+        const detail =
+          typeof errObj === "string"
+            ? errObj
+            : errObj && typeof errObj === "object" && typeof (errObj as { message?: unknown }).message === "string"
+              ? String((errObj as { message: string }).message)
+              : JSON.stringify(errObj ?? ev);
+        streamError = new Error(`Anthropic stream error: ${detail.slice(0, 180)}`);
+        return;
+      }
       if (evType === "message_start") {
         const msg = ev["message"] as Record<string, unknown> | undefined;
         const usage = msg?.["usage"] as Record<string, unknown> | undefined;
         if (typeof usage?.["input_tokens"] === "number") inputTokens = usage["input_tokens"];
       } else if (evType === "message_delta") {
+        const delta = ev["delta"] as Record<string, unknown> | undefined;
+        if (typeof delta?.["stop_reason"] === "string" && delta["stop_reason"].length > 0) {
+          stopReason = delta["stop_reason"];
+        }
         const usage = ev["usage"] as Record<string, unknown> | undefined;
         if (typeof usage?.["output_tokens"] === "number") outputTokens = usage["output_tokens"];
       } else if (evType === "content_block_start") {
@@ -679,17 +751,20 @@ export class AnthropicAdapter implements ProviderAdapter {
 
     try {
       while (true) {
+        if (streamError) break;
         const { done, value } = await reader.read();
         if (done) break;
         buffer += decoder.decode(value, { stream: true });
         let nl = buffer.indexOf("\n");
-        while (nl !== -1) {
+        while (nl !== -1 && !streamError) {
           handleLine(buffer.slice(0, nl));
           buffer = buffer.slice(nl + 1);
           nl = buffer.indexOf("\n");
         }
+        if (streamError) break;
       }
-      if (buffer.trim()) handleLine(buffer);
+      if (!streamError && buffer.trim()) handleLine(buffer);
+      if (streamError) throw streamError;
       if (inThinkingSegment) {
         inThinkingSegment = false;
         params.onResponseChunk?.({
@@ -699,6 +774,9 @@ export class AnthropicAdapter implements ProviderAdapter {
         });
       }
     } finally {
+      if (streamError) {
+        await reader.cancel().catch(() => undefined);
+      }
       reader.releaseLock();
     }
 
@@ -715,15 +793,27 @@ export class AnthropicAdapter implements ProviderAdapter {
       .filter(([, b]) => b.type === "tool_use" && b.name.length > 0)
       .map(([, b]) => {
         let parsedParams: Record<string, unknown> = {};
-        try {
-          const parsed = JSON.parse(b.jsonBuf || "{}") as unknown;
-          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-            parsedParams = parsed as Record<string, unknown>;
+        let malformedArguments = false;
+        const rawJson = b.jsonBuf.trim();
+        if (rawJson.length > 0) {
+          try {
+            const parsed = JSON.parse(rawJson) as unknown;
+            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+              parsedParams = parsed as Record<string, unknown>;
+            } else {
+              malformedArguments = true;
+            }
+          } catch {
+            malformedArguments = true;
+            parsedParams = {};
           }
-        } catch {
-          parsedParams = {};
         }
-        return { id: b.id, wireName: b.name, params: parsedParams };
+        return {
+          id: b.id,
+          wireName: b.name,
+          params: parsedParams,
+          ...(malformedArguments ? { malformedArguments: true } : {}),
+        };
       });
 
     return {
@@ -734,6 +824,7 @@ export class AnthropicAdapter implements ProviderAdapter {
       toolCalls,
       inputTokens,
       outputTokens,
+      stopReason,
     };
   }
 

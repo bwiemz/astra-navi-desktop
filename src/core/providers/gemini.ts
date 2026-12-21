@@ -95,21 +95,32 @@ function historyToGeminiContents(
       continue;
     }
     if (item.type === "model") {
-      const modelParts: GeminiPart[] = [];
-      const toolResponses: GeminiPart[] = [];
+      let pendingModelParts: GeminiPart[] = [];
+      let pendingToolResponses: GeminiPart[] = [];
+      const flushPendingTools = (): void => {
+        if (pendingToolResponses.length === 0) return;
+        out.push({ role: "model", parts: pendingModelParts });
+        out.push({ role: "user", parts: pendingToolResponses });
+        pendingModelParts = [];
+        pendingToolResponses = [];
+      };
       for (const part of item.response) {
         if (typeof part === "string" && part.length > 0) {
           const clean = stripFoldedBranchMarkup(part);
-          if (clean.length > 0) modelParts.push({ text: clean });
+          if (clean.length === 0) continue;
+          if (pendingToolResponses.length > 0) {
+            flushPendingTools();
+          }
+          pendingModelParts.push({ text: clean });
         } else if (typeof part === "object" && part.type === "functionCall") {
           const wireName = nameMap.realToWire.get(part.name) ?? part.name;
-          modelParts.push({
+          pendingModelParts.push({
             functionCall: {
               name: wireName,
               args: (part.params as Record<string, unknown>) ?? {},
             },
           });
-          toolResponses.push({
+          pendingToolResponses.push({
             functionResponse: {
               name: wireName,
               response: {
@@ -120,8 +131,11 @@ function historyToGeminiContents(
           });
         }
       }
-      if (modelParts.length > 0) out.push({ role: "model", parts: modelParts });
-      if (toolResponses.length > 0) out.push({ role: "user", parts: toolResponses });
+      if (pendingToolResponses.length > 0) {
+        flushPendingTools();
+      } else if (pendingModelParts.length > 0) {
+        out.push({ role: "model", parts: pendingModelParts });
+      }
     }
   }
   return out;
@@ -199,6 +213,9 @@ class GeminiChatSession implements ChatSessionLike {
         onTextChunk: options.onTextChunk,
         ...(options.onDeclinedToolStep
           ? { onDeclinedToolStep: () => options.onDeclinedToolStep?.() }
+          : {}),
+        ...(options.onStepTextCommitted
+          ? { onStepTextCommitted: (committedText) => options.onStepTextCommitted?.(committedText) }
           : {}),
         modelResponseParts,
         resolveToolName: (wireName) => nameMap.wireToReal.get(wireName) ?? wireName,
@@ -287,6 +304,8 @@ class GeminiChatSession implements ChatSessionLike {
               ...(tc.thoughtSignature ? { meta: { thoughtSignature: tc.thoughtSignature } } : {}),
             })),
             textAlreadyStreamed: true,
+            finishReason: stepRes.finishReason ?? null,
+            truncatedByLength: stepRes.finishReason === "MAX_TOKENS",
           };
         },
         appendToolTurn: (stepRes, executions) => {
@@ -330,6 +349,9 @@ class GeminiChatSession implements ChatSessionLike {
           } else {
             contents.push({ role: "user", parts: [{ text: wrapUpPrompt }] });
           }
+        },
+        appendAssistantMessage: (assistantText) => {
+          contents.push({ role: "model", parts: [{ text: assistantText }] });
         },
       });
       completedNormally = true;
@@ -492,6 +514,7 @@ export class GeminiAdapter implements ProviderAdapter {
     }[];
     inputTokens: number;
     outputTokens: number;
+    finishReason?: string | null;
   }> {
     assertProviderClassificationAllowed(params.dataClassification, this.locality, "gemini");
     if (!this.apiKey) {
@@ -557,7 +580,18 @@ export class GeminiAdapter implements ProviderAdapter {
       }[];
       inputTokens: number;
       outputTokens: number;
+      finishReason: string | null;
     } => {
+      if (payload["error"] !== undefined && payload["error"] !== null) {
+        const errObj = payload["error"];
+        const rawErr =
+          typeof errObj === "string"
+            ? errObj
+            : errObj && typeof errObj === "object" && typeof (errObj as { message?: unknown }).message === "string"
+              ? String((errObj as { message: string }).message)
+              : JSON.stringify(errObj);
+        throw new Error(`Gemini stream error: ${rawErr.replaceAll(this.apiKey, "[hidden]").slice(0, 180)}`);
+      }
       let text = "";
       let reasoning = "";
       const thinkingBlocks: GeminiPart[] = [];
@@ -569,6 +603,10 @@ export class GeminiAdapter implements ProviderAdapter {
       }[] = [];
       const candidates = Array.isArray(payload["candidates"]) ? payload["candidates"] : [];
       const first = candidates[0] as Record<string, unknown> | undefined;
+      const finishReason =
+        typeof first?.["finishReason"] === "string" && first["finishReason"].length > 0
+          ? first["finishReason"]
+          : null;
       const content = first?.["content"] as Record<string, unknown> | undefined;
       const parts = Array.isArray(content?.["parts"]) ? (content["parts"] as GeminiPart[]) : [];
       for (const part of parts) {
@@ -619,6 +657,7 @@ export class GeminiAdapter implements ProviderAdapter {
         inputTokens: typeof usage?.["promptTokenCount"] === "number" ? usage["promptTokenCount"] : 0,
         outputTokens:
           typeof usage?.["candidatesTokenCount"] === "number" ? usage["candidatesTokenCount"] : 0,
+        finishReason,
       };
     };
 
@@ -648,6 +687,9 @@ export class GeminiAdapter implements ProviderAdapter {
     let lastThoughtSignature = "";
     let inputTokens = 0;
     let outputTokens = 0;
+    let finishReason: string | null = null;
+    let currentEventType = "";
+    let streamError: Error | null = null;
     const toolCalls: {
       id: string;
       wireName: string;
@@ -656,7 +698,16 @@ export class GeminiAdapter implements ProviderAdapter {
     }[] = [];
 
     const handleLine = (line: string): void => {
+      if (streamError) return;
       const trimmed = line.trim();
+      if (!trimmed) {
+        currentEventType = "";
+        return;
+      }
+      if (trimmed.startsWith("event:")) {
+        currentEventType = trimmed.slice(6).trim().toLowerCase();
+        return;
+      }
       if (!trimmed.startsWith("data:")) return;
       const payload = trimmed.slice(5).trim();
       if (!payload || payload === "[DONE]") return;
@@ -666,7 +717,16 @@ export class GeminiAdapter implements ProviderAdapter {
       } catch {
         return;
       }
-      const extracted = extractFromPayload(chunk, true);
+      let extracted: ReturnType<typeof extractFromPayload>;
+      try {
+        if (currentEventType === "error" && chunk["error"] === undefined) {
+          throw new Error(`Gemini stream error: ${payload.replaceAll(this.apiKey, "[hidden]").slice(0, 180)}`);
+        }
+        extracted = extractFromPayload(chunk, true);
+      } catch (err) {
+        streamError = err instanceof Error ? err : new Error(String(err));
+        return;
+      }
       fullText += extracted.text;
       fullReasoning += extracted.reasoning;
       for (const blk of extracted.thinkingBlocks) {
@@ -675,21 +735,25 @@ export class GeminiAdapter implements ProviderAdapter {
       toolCalls.push(...extracted.toolCalls);
       if (extracted.inputTokens > 0) inputTokens = extracted.inputTokens;
       if (extracted.outputTokens > 0) outputTokens = extracted.outputTokens;
+      if (extracted.finishReason) finishReason = extracted.finishReason;
     };
 
     try {
       while (true) {
+        if (streamError) break;
         const { done, value } = await reader.read();
         if (done) break;
         buffer += decoder.decode(value, { stream: true });
         let nl = buffer.indexOf("\n");
-        while (nl !== -1) {
+        while (nl !== -1 && !streamError) {
           handleLine(buffer.slice(0, nl));
           buffer = buffer.slice(nl + 1);
           nl = buffer.indexOf("\n");
         }
+        if (streamError) break;
       }
-      if (buffer.trim()) handleLine(buffer);
+      if (!streamError && buffer.trim()) handleLine(buffer);
+      if (streamError) throw streamError;
       if (inThoughtSegment) {
         inThoughtSegment = false;
         params.onResponseChunk?.({
@@ -699,6 +763,9 @@ export class GeminiAdapter implements ProviderAdapter {
         });
       }
     } finally {
+      if (streamError) {
+        await reader.cancel().catch(() => undefined);
+      }
       reader.releaseLock();
     }
 
@@ -720,6 +787,7 @@ export class GeminiAdapter implements ProviderAdapter {
       toolCalls,
       inputTokens,
       outputTokens,
+      finishReason,
     };
   }
 
