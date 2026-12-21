@@ -4006,6 +4006,8 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
       "I wrote out a poem for you.",
       "I checked out that new restaurant.",
       "I signed off for tonight.",
+      "I re-ran into an old classmate.",
+      "I did not re-run it.",
       // Negations / conditional state clauses on Linux/security daemons
       "I did not stop auditd.",
       "I haven't disabled fail2ban.",
@@ -4061,5 +4063,14 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
     ]);
     expect(verifier.verifySync("I stopped auditd and disabled fail2ban.", daemonStopReceipt).verified).toBe(true);
     expect(verifier.verifySync("I stopped chronyd cleanly.", daemonStopReceipt).verified).toBe(false);
+
+    // 7. Scoped re-ran / re-run execution claims (tests, commands/scripts, bare build) still caught without over-matching generic prose
+    for (const execClaim of [
+      "I re-ran the unit tests.",
+      "I've re-run the migration script.",
+      "The test suite was re-run.",
+    ]) {
+      expect(verifier.verifySync(execClaim, []).verified, `CpuSpanVerifier must catch scoped re-run: ${execClaim}`).toBe(false);
+    }
   });
 });
