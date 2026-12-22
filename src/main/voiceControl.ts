@@ -1644,8 +1644,12 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     }
     if (!listener || !speaker || on === listening) return;
     if (rebuildingVoice && on) {
-      // Asked for while the voice is being swapped: do it once the swap is done.
-      void voiceRebuild.then(() => applyListening(true));
+      // Asked for while the voice is being swapped: do it once the swap is done,
+      // unless the user muted or stopped listening meanwhile.
+      const requestedChoices = listenChoices;
+      void voiceRebuild.then(() => {
+        if (!micMuted && requestedChoices === listenChoices) applyListening(true);
+      });
       return;
     }
     listening = on;
@@ -1800,14 +1804,15 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     activeStreamingAsrGate = built.streamingAsrGate;
   }
 
-  /** `byRepair`: her self-repair asked for it, so his listening or mic choice made meanwhile stands. */
+  /** `byRepair`: whether her self-repair asked for it. User mic/listening choices made meanwhile always stand. */
   async function rebuildVoice(byRepair: boolean): Promise<void> {
+    void byRepair;
     const wasListening = listening;
     const choices = listenChoices;
     const prevWasOnnx = voiceBackend instanceof OnnxVoice;
     if (wasListening) {
       applyListening(false);
-      pausedForRebuild = byRepair;
+      pausedForRebuild = true;
     }
     stopSpeaking({ suppressBargeIn: true });
     rebuildingVoice = true;
@@ -1822,8 +1827,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       rebuildingVoice = false;
       pausedForRebuild = false;
     }
-    // A repair's rebuild never undoes his mute or his "stop listening" made while it ran.
-    if (wasListening && (!byRepair || choices === listenChoices)) applyListening(true);
+    // Never undo a mic mute or "stop listening" choice made while the rebuild ran.
+    if (wasListening && !micMuted && choices === listenChoices) applyListening(true);
   }
 
   /** Builds the voice and the listener for the current settings, replacing any earlier ones. */

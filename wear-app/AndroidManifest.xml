@@ -36,6 +36,7 @@
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:host="station" android:scheme="astranavi-watch" />
+                <data android:host="pair-mesh" android:scheme="astranavi-watch" />
             </intent-filter>
         </activity>
 

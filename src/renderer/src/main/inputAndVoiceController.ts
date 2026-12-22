@@ -333,6 +333,8 @@ export function createVoiceUiController(ctx: {
   markNotReadAloud: (replyId: string) => void;
 }): VoiceUiController {
   const { setListening, micButton, voice, userAttention, saidWaiting } = ctx;
+  let micSyncGen = 0;
+  let micStartPromise: Promise<void> | null = null;
 
   function setVoiceState(state: VoiceState, forHer = false): void {
     ctx.setVoiceStateVar(state);
@@ -353,20 +355,36 @@ export function createVoiceUiController(ctx: {
 
   async function toggleVoice(): Promise<void> {
     if (ctx.getVoiceState() !== "off") {
+      micSyncGen += 1;
+      micStartPromise = null;
       voice.stopMic();
       voice.stopPlayback();
       setListening(false);
       setVoiceState("off");
       return;
     }
+    const gen = ++micSyncGen;
+    let startPromise: Promise<void> | null = null;
     try {
       setVoiceState("starting");
-      await voice.startMic();
+      startPromise = voice.startMic();
+      micStartPromise = startPromise;
+      await startPromise;
+      if (gen !== micSyncGen) {
+        voice.stopMic();
+        return;
+      }
       setListening(true);
     } catch (error) {
+      if (gen !== micSyncGen) return;
+      voice.stopMic();
       setVoiceState("off");
       const reason = error instanceof Error ? error.message : String(error);
       ctx.setReply(`The microphone could not be opened: ${reason}`, true);
+    } finally {
+      if (startPromise !== null && micStartPromise === startPromise) {
+        micStartPromise = null;
+      }
     }
   }
 
@@ -377,8 +395,37 @@ export function createVoiceUiController(ctx: {
     switch (event.type) {
       case "state":
         // The app may switch voice off by itself, for example when it fails to start.
-        if (event.state === "off" && voice.micOn) voice.stopMic();
+        if (event.state === "off") {
+          micSyncGen += 1;
+          micStartPromise = null;
+          if (voice.micOn) voice.stopMic();
+          setVoiceState("off", false);
+          break;
+        }
         setVoiceState(event.state, event.forHer === true);
+        // Re-open the mic when main transitions back to active listening (e.g. unmute or voice rebuild).
+        if (!voice.micOn && !micStartPromise) {
+          const gen = ++micSyncGen;
+          const startPromise = voice.startMic();
+          micStartPromise = startPromise;
+          startPromise.then(
+            () => {
+              if (micStartPromise === startPromise) micStartPromise = null;
+              if (gen !== micSyncGen || ctx.getVoiceState() === "off") {
+                voice.stopMic();
+              }
+            },
+            (error: unknown) => {
+              if (micStartPromise === startPromise) micStartPromise = null;
+              if (gen !== micSyncGen) return;
+              voice.stopMic();
+              setListening(false);
+              setVoiceState("off");
+              const reason = error instanceof Error ? error.message : String(error);
+              ctx.setReply(`The microphone could not be opened: ${reason}`, true);
+            },
+          );
+        }
         break;
       case "addressed":
         userAttention.addressed();

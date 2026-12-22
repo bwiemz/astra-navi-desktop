@@ -1,8 +1,11 @@
 package app.astranavi.xr
 
+import android.app.AlertDialog
 import android.content.Context
+import android.content.Intent
 import android.hardware.Sensor
 import android.hardware.SensorManager
+import android.os.Build
 import android.os.Bundle
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -68,6 +71,7 @@ class XrGlimmerHudActivity : ComponentActivity() {
             },
         )
 
+        handlePairingIntent(intent, prefs)
         refreshFromStation(prefs)
 
         setContent {
@@ -102,6 +106,55 @@ class XrGlimmerHudActivity : ComponentActivity() {
                 )
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val prefs = getSharedPreferences(XrStationClient.PREFS_NAME, Context.MODE_PRIVATE)
+        handlePairingIntent(intent, prefs)
+    }
+
+    private fun handlePairingIntent(intent: Intent?, prefs: android.content.SharedPreferences) {
+        val rawUri = intent?.data?.toString() ?: return
+        intent.data = null
+        val req = XrStationClient.parsePairingUri(rawUri)
+        if (req == null) {
+            ambientGestureStatus = "Rejected invalid pairing link"
+            return
+        }
+        val tail = req.fingerprint.takeLast(16)
+        AlertDialog.Builder(this)
+            .setTitle("Pair XR HUD with Station?")
+            .setMessage("Connect to ${req.authority}\nCert tail: $tail")
+            .setCancelable(false)
+            .setPositiveButton("Trust") { _, _ ->
+                if (req.code.isEmpty()) {
+                    ambientGestureStatus = "Pairing link missing code; regenerate on desktop"
+                    return@setPositiveButton
+                }
+                ioExecutor.execute {
+                    val outcome = XrStationClient.pairWithStation(
+                        prefs,
+                        req.authority,
+                        req.fingerprint,
+                        req.code,
+                        Build.MODEL ?: "Android XR HUD",
+                    )
+                    runOnUiThread {
+                        ambientGestureStatus = if (outcome.ok) {
+                            "Paired with ${req.authority}"
+                        } else {
+                            "Pair failed (${outcome.code})"
+                        }
+                    }
+                    if (outcome.ok) {
+                        refreshFromStation(prefs)
+                    }
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {

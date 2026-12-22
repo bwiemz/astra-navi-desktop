@@ -3,7 +3,7 @@ import { appendFile, chmod, lstat, mkdir, readdir, rename, rm } from "node:fs/pr
 import { basename, dirname, join } from "node:path";
 import { assertDataDirWritable } from "./dataDirFreeze.ts";
 import { writeFileDurably } from "./durableFile.ts";
-import { readFileNoFollow, type EncryptedStore } from "./encryptedStore.ts";
+import { KeyUnavailableError, readFileNoFollow, type EncryptedStore } from "./encryptedStore.ts";
 import {
   establishSealedSince,
   noteBroughtIn,
@@ -32,6 +32,44 @@ export function sealedNameFor(plainFile: string): string {
 
 function isMissing(error: unknown): boolean {
   return (error as NodeJS.ErrnoException).code === "ENOENT";
+}
+
+const READ_LOCK_RETRY_DELAYS_MS = [25, 75, 150] as const;
+const TRANSIENT_SEALED_READ_CODES = new Set([
+  "EBUSY",
+  "EAGAIN",
+  "EACCES",
+  "EPERM",
+  "EMFILE",
+  "ENFILE",
+  "ETXTBSY",
+]);
+
+/** True when a sealed read failure is caused by a transient OS file lock / descriptor error. */
+export function isTransientSealedReadError(error: unknown): boolean {
+  let cur: unknown = error;
+  for (let depth = 0; depth < 4 && cur !== null && cur !== undefined; depth += 1) {
+    if (typeof cur === "object") {
+      const code = (cur as { code?: unknown }).code;
+      if (typeof code === "string" && TRANSIENT_SEALED_READ_CODES.has(code)) return true;
+      cur = (cur as { cause?: unknown }).cause;
+    } else {
+      break;
+    }
+  }
+  return false;
+}
+
+async function readWithLockRetry<T>(fn: () => Promise<T>): Promise<T> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await fn();
+    } catch (error) {
+      const delay = READ_LOCK_RETRY_DELAYS_MS[attempt];
+      if (delay === undefined || !isTransientSealedReadError(error)) throw error;
+      await new Promise<void>((resolve) => setTimeout(resolve, delay));
+    }
+  }
 }
 
 async function writePlainPrivate(file: string, text: string): Promise<void> {
@@ -92,6 +130,8 @@ export class SealedDocument {
   private unopened = false;
   /** Its owner read it and could not use it (`keepAsideOnNextWrite`): moved aside the same way. */
   private unread = false;
+  /** Last read failed due to a transient lock or locked vault key: never set aside or overwrite. */
+  private transientReadFailed = false;
   private swept = false;
 
   /**
@@ -123,20 +163,38 @@ export class SealedDocument {
     const enc = this.enc;
     if (!enc) {
       try {
-        return (await readFileNoFollow(this.plainFile)).toString("utf8");
+        const bytes = await readWithLockRetry(() => readFileNoFollow(this.plainFile));
+        this.transientReadFailed = false;
+        return bytes.toString("utf8");
       } catch (error) {
-        if (isMissing(error)) return null;
+        if (isMissing(error)) {
+          this.transientReadFailed = false;
+          return null;
+        }
+        if (isTransientSealedReadError(error)) {
+          this.transientReadFailed = true;
+        }
         throw error;
       }
     }
     await this.sweep();
     let sealed: Buffer | null = null;
     try {
-      sealed = await enc.readEncrypted(this.sealedName);
+      sealed = await readWithLockRetry(() => enc.readEncrypted(this.sealedName));
       this.unopened = false;
+      this.transientReadFailed = false;
     } catch (error) {
-      if (!isMissing(error)) {
+      if (isMissing(error)) {
+        this.unopened = false;
+        this.transientReadFailed = false;
+      } else if (isTransientSealedReadError(error) || error instanceof KeyUnavailableError) {
+        // Transient lock or locked vault key: never mark as damaged or move aside.
+        this.unopened = false;
+        this.transientReadFailed = true;
+        throw error;
+      } else {
         this.unopened = true;
+        this.transientReadFailed = false;
         throw error;
       }
     }
@@ -198,6 +256,11 @@ export class SealedDocument {
 
   /** Writes the document whole. A plain file at the plain name is not touched (see `read`). */
   async write(text: string): Promise<void> {
+    if (this.transientReadFailed) {
+      throw new Error(
+        `Refused to overwrite "${this.sealedName}" after a transient read failure; retry reading once the file lock clears.`,
+      );
+    }
     if (this.unopened) await this.moveAside("did not open");
     else if (this.unread) await this.moveAside("could not be read");
     if (!this.enc) {
@@ -253,6 +316,7 @@ export class SealedDocument {
     await rm(`${this.plainFile}.tmp`, { force: true });
     this.unopened = false;
     this.unread = false;
+    this.transientReadFailed = false;
     return existed;
   }
 
@@ -478,11 +542,18 @@ export class SealedLog {
     const closed = await this.closedNames(enc);
     let raw: string | null = null;
     try {
-      raw = (await enc.readEncrypted(this.openName)).toString("utf8");
+      raw = (await readWithLockRetry(() => enc.readEncrypted(this.openName))).toString("utf8");
     } catch (error) {
-      // One the system could not read (its permissions, a disk error) is not taken for damaged.
+      // One the system could not read (its permissions, a disk error, transient lock, or locked key)
+      // is never taken for damaged.
       const code = (error as NodeJS.ErrnoException).code;
-      if (typeof code === "string" && /^E[A-Z0-9]+$/.test(code) && code !== "ENOENT") throw error;
+      if (
+        error instanceof KeyUnavailableError ||
+        isTransientSealedReadError(error) ||
+        (typeof code === "string" && /^E[A-Z0-9]+$/.test(code) && code !== "ENOENT")
+      ) {
+        throw error;
+      }
       if (!isMissing(error)) {
         // It does not open: it is kept as it is, beside the new one, never written over.
         noteSealedFileDamaged(enc, join(enc.dataDir, this.openName), error);

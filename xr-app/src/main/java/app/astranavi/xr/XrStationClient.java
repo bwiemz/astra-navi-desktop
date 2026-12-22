@@ -8,11 +8,15 @@ import app.astranavi.core.TokenVault;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.URI;
+import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.regex.Pattern;
 import javax.net.ssl.HttpsURLConnection;
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -41,6 +45,173 @@ public final class XrStationClient {
     public static final String PATH_ROOM_TWIN_ANCHOR = "/api/room-twin/anchor";
 
     private static final AtomicLong GESTURE_SEQUENCE = new AtomicLong(0L);
+    private static final Pattern PAIRING_CODE = Pattern.compile("^[A-Za-z0-9_-]{6,64}$");
+    private static final Pattern DEVICE_TOKEN = Pattern.compile("^[A-Za-z0-9_-]{20,128}$");
+
+    public static final class PairRequest {
+        public final String authority;
+        public final String fingerprint;
+        public final String code;
+        public final String meshType;
+
+        public PairRequest(String authority, String fingerprint, String code, String meshType) {
+            this.authority = authority;
+            this.fingerprint = fingerprint;
+            this.code = code;
+            this.meshType = meshType;
+        }
+    }
+
+    /**
+     * Pure-Java fail-closed parser for `astranavi://pair-mesh`, `astranavi-xr://pair-mesh`,
+     * `astranavi-xr://station`, and `astranavi://station` pairing URIs.
+     * Validates private/mesh host authority and 64-hex DER SHA-256 certificate fingerprint.
+     */
+    public static PairRequest parsePairingUri(String rawUri) {
+        if (rawUri == null || rawUri.trim().isEmpty()) return null;
+        try {
+            URI uri = new URI(rawUri.trim());
+            String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
+            String host = uri.getHost() == null ? "" : uri.getHost().toLowerCase(Locale.ROOT);
+            if (!"astranavi".equals(scheme) && !"astranavi-xr".equals(scheme)) return null;
+            if (!"pair-mesh".equals(host) && !"station".equals(host)) return null;
+            if (uri.getRawUserInfo() != null || uri.getRawFragment() != null) return null;
+            String rawPath = uri.getRawPath();
+            if (rawPath != null && !rawPath.isEmpty() && !"/".equals(rawPath)) return null;
+
+            String addr = null;
+            String fp = null;
+            String code = "";
+            String meshType = "lan";
+            String rawQuery = uri.getRawQuery();
+            if (rawQuery != null && !rawQuery.isEmpty()) {
+                for (String pair : rawQuery.split("&")) {
+                    if (pair.isEmpty()) continue;
+                    int eq = pair.indexOf('=');
+                    String k =
+                            URLDecoder.decode(
+                                    eq >= 0 ? pair.substring(0, eq) : pair,
+                                    StandardCharsets.UTF_8);
+                    String v =
+                            eq >= 0
+                                    ? URLDecoder.decode(
+                                            pair.substring(eq + 1), StandardCharsets.UTF_8)
+                                    : "";
+                    if ("pair-mesh".equals(host) && "addr".equals(k)) {
+                        addr = v.trim();
+                    } else if ("station".equals(host) && "at".equals(k)) {
+                        addr = v.trim();
+                    } else if ("fp".equals(k)) {
+                        fp = v;
+                    } else if ("code".equals(k) || "token".equals(k)) {
+                        if (code.isEmpty() && !v.trim().isEmpty()) code = v.replaceAll("\\s+", "");
+                    } else if ("mesh".equals(k)) {
+                        String m = v.trim().toLowerCase(Locale.ROOT);
+                        if ("tailscale".equals(m) || "wireguard".equals(m) || "lan".equals(m)) {
+                            meshType = m;
+                        }
+                    }
+                }
+            }
+            if (addr == null || !PrivateMeshValidator.isAllowedPrivateAuthority(addr)) return null;
+            String normFp = PrivateMeshValidator.normalizeFingerprint(fp);
+            if (normFp == null) return null;
+            if (!code.isEmpty() && !PAIRING_CODE.matcher(code).matches()) return null;
+            return new PairRequest(addr, normFp, code, meshType);
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    /**
+     * Seals a paired Station bearer token in AndroidKeyStore using {@link TokenVault} and saves
+     * endpoint metadata. Fails closed without modifying prefs if sealing fails.
+     */
+    public static boolean storePairedCredentials(
+            SharedPreferences prefs, String address, String fingerprint, String deviceToken) {
+        if (prefs == null) return false;
+        String cleanAddr = address == null ? "" : address.trim();
+        String normFp = PrivateMeshValidator.normalizeFingerprint(fingerprint);
+        String cleanTok = deviceToken == null ? "" : deviceToken.trim();
+        if (!PrivateMeshValidator.isAllowedPrivateAuthority(cleanAddr) || normFp == null) {
+            return false;
+        }
+        if (!DEVICE_TOKEN.matcher(cleanTok).matches()) return false;
+        if (!TokenVault.putToken(prefs, KEY_TOKEN, cleanTok, TokenVault.DEFAULT_XR_KEY_ALIAS)) {
+            return false;
+        }
+        TokenVault.clearToken(prefs, KEY_SESSION);
+        prefs.edit()
+                .putString(KEY_ADDRESS, cleanAddr)
+                .putString(KEY_FINGERPRINT, normFp)
+                .apply();
+        return true;
+    }
+
+    /**
+     * Exchanges a short-lived pairing code over pre-transmit DER SHA-256 pinned TLS (`POST /pair`)
+     * and seals the returned device token with {@link TokenVault#DEFAULT_XR_KEY_ALIAS}.
+     */
+    public static ActionOutcome pairWithStation(
+            SharedPreferences prefs,
+            String address,
+            String fingerprint,
+            String pairingCode,
+            String deviceName) {
+        String cleanAddr = address == null ? "" : address.trim();
+        String normFp = PrivateMeshValidator.normalizeFingerprint(fingerprint);
+        String cleanCode = pairingCode == null ? "" : pairingCode.replaceAll("\\s+", "");
+        if (!PrivateMeshValidator.isAllowedPrivateAuthority(cleanAddr) || normFp == null) {
+            return new ActionOutcome(false, 400, "INVALID_TARGET", "Invalid address or certificate pin.");
+        }
+        if (!PAIRING_CODE.matcher(cleanCode).matches()) {
+            return new ActionOutcome(false, 400, "INVALID_CODE", "Invalid pairing code.");
+        }
+        String safeName =
+                deviceName == null || deviceName.trim().isEmpty()
+                        ? "Android XR HUD"
+                        : deviceName.trim().substring(0, Math.min(deviceName.trim().length(), 48));
+        HttpsURLConnection conn = null;
+        try {
+            byte[] payload =
+                    new JSONObject()
+                            .put("code", cleanCode)
+                            .put("name", safeName)
+                            .toString()
+                            .getBytes(StandardCharsets.UTF_8);
+            conn = PinnedTls.openPinned(cleanAddr, normFp, "/pair");
+            conn.setRequestMethod("POST");
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Content-Type", "application/json");
+            conn.setRequestProperty("Accept", "application/json");
+            conn.setFixedLengthStreamingMode(payload.length);
+            try (OutputStream out = conn.getOutputStream()) {
+                out.write(payload);
+            }
+            int status = conn.getResponseCode();
+            String body = readBody(conn);
+            if (status < 200 || status >= 300) {
+                return new ActionOutcome(
+                        false,
+                        status,
+                        "PAIR_REFUSED",
+                        body.isEmpty() ? ("Pairing refused (HTTP " + status + ").") : body);
+            }
+            String token = new JSONObject(body).optString("token", "").trim();
+            if (!storePairedCredentials(prefs, cleanAddr, normFp, token)) {
+                return new ActionOutcome(
+                        false,
+                        500,
+                        "KEYSTORE_ERROR",
+                        "Could not validate or seal paired device token.");
+            }
+            return new ActionOutcome(true, status, "PAIRED", "Paired with Station.");
+        } catch (IOException | GeneralSecurityException | JSONException err) {
+            return new ActionOutcome(false, 0, "TLS_ERROR", err.getClass().getSimpleName());
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
 
     public static final class AmbientGestureEvent {
         public final String modality;

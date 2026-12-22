@@ -3,8 +3,8 @@ import { mkdir, readFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { z } from "zod";
 import { writeFileDurably } from "./durableFile.ts";
-import type { EncryptedStore } from "./encryptedStore.ts";
-import { SealedDocument } from "./sealedFile.ts";
+import { KeyUnavailableError, type EncryptedStore } from "./encryptedStore.ts";
+import { SealedDocument, isTransientSealedReadError } from "./sealedFile.ts";
 
 const ReminderSchema = z.object({
   id: z.string(),
@@ -287,13 +287,22 @@ export class ReminderStore {
         }
       }
     } catch (error) {
+      if (error instanceof KeyUnavailableError || isTransientSealedReadError(error)) {
+        // Keep `loaded = false` so callers retry once the lock clears instead of overwriting with empty state.
+        console.warn("[reminders] saved reminders temporarily unreadable; will retry.", error);
+        throw error;
+      }
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") console.warn("[reminders]", error);
     }
   }
 
   /** Loads saved reminders and starts watching the clock. */
   async start(): Promise<void> {
-    await this.ensureLoaded();
+    try {
+      await this.ensureLoaded();
+    } catch (error) {
+      console.warn("[reminders] initial load deferred after transient error:", error);
+    }
     this.started = true;
     this.schedule();
   }

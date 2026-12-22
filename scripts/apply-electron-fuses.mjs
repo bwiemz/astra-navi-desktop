@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
+import process from "node:process";
 import { FuseV1Options, FuseVersion, flipFuses } from "@electron/fuses";
 
 /**
@@ -32,10 +33,34 @@ export function resolveElectronBinaryPath(context) {
   return join(appOutDir, executableName);
 }
 
+/**
+ * Builds the fuse configuration for the current target platform and signing mode.
+ * On unsigned Apple Silicon (arm64 / universal) macOS builds, flipping fuses invalidates the
+ * bundled Mach-O signature, so `resetAdHocDarwinSignature: true` is required for launch.
+ */
+export function buildElectronFuseConfig(context, env = process.env) {
+  const isDarwin = context?.electronPlatformName === "darwin";
+  const archRaw = context?.arch;
+  const archLower = String(archRaw ?? "").toLowerCase();
+  const isArm64OrUniversal =
+    archRaw === 3 || archRaw === 4 || archLower === "arm64" || archLower === "universal";
+  const isUnsigned =
+    env?.ASTRA_NAVI_MAC_UNSIGNED_DRAFT === "1" ||
+    env?.CSC_IDENTITY_AUTO_DISCOVERY === "false" ||
+    !String(env?.CSC_LINK ?? "").trim();
+  if (isDarwin && isArm64OrUniversal && isUnsigned) {
+    return {
+      ...REQUIRED_ELECTRON_FUSES,
+      resetAdHocDarwinSignature: true,
+    };
+  }
+  return { ...REQUIRED_ELECTRON_FUSES };
+}
+
 export default async function applyElectronFuses(context) {
   const binaryPath = resolveElectronBinaryPath(context);
   if (!existsSync(binaryPath)) {
     throw new Error(`Cannot apply Electron fuses: binary not found at ${binaryPath}`);
   }
-  await flipFuses(binaryPath, REQUIRED_ELECTRON_FUSES);
+  await flipFuses(binaryPath, buildElectronFuseConfig(context, process.env));
 }

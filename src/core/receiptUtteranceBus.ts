@@ -97,6 +97,12 @@ export interface UtteranceChunkInput {
   readonly pcmChunk?: Uint8Array | Int16Array | Float32Array;
   /** Optional prosody/affect mirror gain request (strictly clamped to `<= 0.35`). */
   readonly requestedMirrorGain?: unknown;
+  /**
+   * Skips Brain turn / tool-receipt completion-claim checking when synthesizing caller-supplied
+   * standalone TTS text outside an autonomous Brain turn (e.g. daemon `voice.say` / Wyoming `synthesize`).
+   * Barge-in abort, AI Chaperone checks, and first-audible latency telemetry still execute.
+   */
+  readonly skipReceiptClaimCheck?: boolean;
 }
 
 /** Explicit per-turn latency milestones separating text verification/dispatch from real first-audible audio onset. */
@@ -810,45 +816,50 @@ export class ReceiptBoundUtteranceBus {
       if (verifyReceiptIntegrity(rec)) extraAllowedTokens.set(tok, rec.verifiedToolReceipt);
     }
 
-    const unified = verifySurfaceActionClaimsSync({
-      surface: "voice",
-      text: originalText,
-      receipts: verifiedToolReceipts,
-      outcomeLedger: st.ledger,
-      ...(input.claimedReceiptIds ? { claimedReceiptIds: input.claimedReceiptIds } : {}),
-      extraAllowedReceiptTokens: extraAllowedTokens,
-      isBackchannel: input.isBackchannel === true,
-      unreceiptedPolicy: this.unreceiptedPolicy,
-      verifier: this.verifier,
-    });
-
-    const matchedReceiptIds = new Set<string>(unified.matchedReceiptIds);
-    for (const r of verifiedReceipts) {
-      if (unified.matchedReceiptIds.includes(r.verifiedToolReceipt.receiptId)) {
-        matchedReceiptIds.add(r.receiptId);
-      }
-    }
-    const unreceiptedReason = unified.reason;
+    const matchedReceiptIds = new Set<string>();
+    let unreceiptedReason: string | null = null;
     let candidateText = originalText;
     let guarded = false;
     let unreceiptedClaimsBlocked = 0;
 
-    if (unreceiptedReason) {
-      guarded = true;
-      unreceiptedClaimsBlocked = unified.unmatchedClaimsCount;
-      this.totalUnreceiptedBlocked += 1;
-      if (this.unreceiptedPolicy === "block") {
-        candidateText = "";
-      } else {
-        candidateText =
-          input.isBackchannel === true
-            ? "On it — let me check and verify that first."
-            : unified.text ||
-              "I can't confirm that action is complete yet — there is no matching verified execution receipt for this turn.";
-      }
-    } else if (verifiedReceipts.length > 0) {
+    if (!input.skipReceiptClaimCheck) {
+      const unified = verifySurfaceActionClaimsSync({
+        surface: "voice",
+        text: originalText,
+        receipts: verifiedToolReceipts,
+        outcomeLedger: st.ledger,
+        ...(input.claimedReceiptIds ? { claimedReceiptIds: input.claimedReceiptIds } : {}),
+        extraAllowedReceiptTokens: extraAllowedTokens,
+        isBackchannel: input.isBackchannel === true,
+        unreceiptedPolicy: this.unreceiptedPolicy,
+        verifier: this.verifier,
+      });
+
+      for (const id of unified.matchedReceiptIds) matchedReceiptIds.add(id);
       for (const r of verifiedReceipts) {
-        matchedReceiptIds.add(r.receiptId);
+        if (unified.matchedReceiptIds.includes(r.verifiedToolReceipt.receiptId)) {
+          matchedReceiptIds.add(r.receiptId);
+        }
+      }
+      unreceiptedReason = unified.reason;
+
+      if (unreceiptedReason) {
+        guarded = true;
+        unreceiptedClaimsBlocked = unified.unmatchedClaimsCount;
+        this.totalUnreceiptedBlocked += 1;
+        if (this.unreceiptedPolicy === "block") {
+          candidateText = "";
+        } else {
+          candidateText =
+            input.isBackchannel === true
+              ? "On it — let me check and verify that first."
+              : unified.text ||
+                "I can't confirm that action is complete yet — there is no matching verified execution receipt for this turn.";
+        }
+      } else if (verifiedReceipts.length > 0) {
+        for (const r of verifiedReceipts) {
+          matchedReceiptIds.add(r.receiptId);
+        }
       }
     }
 
