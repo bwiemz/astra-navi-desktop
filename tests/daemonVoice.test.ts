@@ -442,8 +442,8 @@ describe("her voice in the headless daemon", () => {
   }, 60_000);
 
   it("refuses over-long text before loading, stops when the speech passes the listener's size cap, ends with a cancelled request, and does not queue without end", async () => {
-    // 600,000 samples a clause: the second clause takes the speech past the bridge's 2 MiB.
-    const long = standInVoice({ samplesPerClause: 600_000 });
+    // 5,000,000 samples a clause: the second clause takes the speech past the bridge's 16 MiB.
+    const long = standInVoice({ samplesPerClause: 5_000_000 });
     const daemon = await startDaemon({ voiceOverrides: { loadEngine: long.loadEngine } });
     const client = await satellite(await openWyoming(daemon));
 
@@ -454,7 +454,7 @@ describe("her voice in the headless daemon", () => {
     expect(long.loads).toBe(0);
 
     await expect(client.synthesize("One. Two. Three. Four.")).rejects.toThrow(
-      /too long to speak in one request \(more than about 43 seconds of speech\)/,
+      /too long to speak in one request \(more than about 349 seconds of speech\)/,
     );
     // It stopped at the clause that passed the cap; the rest was never spoken.
     expect(long.said.map((clause) => clause.text)).toEqual(["One.", "Two."]);

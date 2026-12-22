@@ -110,7 +110,7 @@ export type {
 export const HARDWARE_MUTE_STATES = ["muted", "unmuted", "unknown"] as const;
 export type HardwareMuteState = (typeof HARDWARE_MUTE_STATES)[number];
 
-const DEFAULT_MAX_FRAMES_PER_MIN = 4_800;
+const DEFAULT_MAX_FRAMES_PER_MIN = 120_000;
 
 export function normalizeHardwareMuteState(raw: unknown): HardwareMuteState | null {
   if (typeof raw === "boolean") {

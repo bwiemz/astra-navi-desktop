@@ -32,6 +32,14 @@ export interface RestoreJournal {
   staleUnderDataKey: string[];
 }
 
+export interface ProfileRestoreMixedStateWarning {
+  readonly detectedAt: string;
+  readonly reason: string;
+  readonly failedFiles: string[];
+  readonly journalFile: string | null;
+  readonly recoveryCopiesDir: string | null;
+}
+
 export interface BackupFileEntry {
   name: string;
   sha256: string;

@@ -137,6 +137,13 @@ export interface SettingsIpcDeps {
   showSelfCheck(): Promise<void>;
   runSelfCheck?(): Promise<SelfCheckResult>;
   desktopSessionNotice?(): string | null;
+  restoreMixedStateWarning?(): {
+    readonly detectedAt: string;
+    readonly reason: string;
+    readonly failedFiles: string[];
+    readonly journalFile: string | null;
+    readonly recoveryCopiesDir: string | null;
+  } | null;
   recentErrors?(): readonly string[];
   crashpadSummaries?(): Promise<readonly CrashpadSummary[]> | readonly CrashpadSummary[];
   safeModeStatus?(): { active: boolean; consecutiveCrashes: number; reason: string | null };

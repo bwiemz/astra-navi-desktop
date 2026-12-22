@@ -619,6 +619,20 @@ export function readMission(raw: unknown): DurableMission | null {
   }
   const wake = readWake(record["wake"]);
   const runsRaw = Number(record["runs"]);
+  const rawHandsOff = record["pausedByHandsOff"];
+  const pausedByHandsOff: DurableMission["pausedByHandsOff"] =
+    typeof rawHandsOff === "object" &&
+    rawHandsOff !== null &&
+    ((rawHandsOff as Record<string, unknown>)["previousState"] === "planned" ||
+      (rawHandsOff as Record<string, unknown>)["previousState"] === "awaiting_approval") &&
+    typeof (rawHandsOff as Record<string, unknown>)["pausedAt"] === "string"
+      ? {
+          previousState: (rawHandsOff as Record<string, unknown>)["previousState"] as
+            | "planned"
+            | "awaiting_approval",
+          pausedAt: String((rawHandsOff as Record<string, unknown>)["pausedAt"]).slice(0, 40),
+        }
+      : null;
   return {
     id,
     title: tidy(record["title"], 100) || "Mission",
@@ -634,6 +648,7 @@ export function readMission(raw: unknown): DurableMission | null {
     wakeMet: typeof record["wakeMet"] === "boolean" ? record["wakeMet"] : wake?.kind !== "standing_order",
     runs: Number.isFinite(runsRaw) && runsRaw >= 0 ? Math.floor(runsRaw) : 0,
     pinnedToDevices: record["pinnedToDevices"] === true,
+    ...(pausedByHandsOff ? { pausedByHandsOff } : {}),
     thread: readThread(record["thread"]),
   };
 }

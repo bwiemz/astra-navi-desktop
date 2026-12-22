@@ -211,6 +211,14 @@ export function createBrainToolHost(brain: BrainTurnRuntime, maxToolSteps?: numb
       brain.nonPulseLanHandoffBlocked = true;
       brain.noteOutsideTextInActiveCall = true;
     },
+    noteWorkspaceRead: () => {
+      brain.outsideNotes += 1;
+      brain.readOutsideText = true;
+      brain.nonPulseOutsideText = true;
+      brain.lanOwnerHandoffBlocked = true;
+      brain.nonPulseLanHandoffBlocked = true;
+      brain.noteOutsideTextInActiveCall = true;
+    },
     noteDetail: (items) => {
       if (!brain.isBeingWritten(turnStop)) return;
       for (const item of items) brain.turnDetail.push({ ...item });

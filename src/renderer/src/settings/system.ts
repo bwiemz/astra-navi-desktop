@@ -165,6 +165,25 @@ export function showSystem(view: SettingsView): void {
         : "";
   }
 
+  const mixedRestore = view.restoreMixedStateWarning ?? null;
+  const mixedBanner = document.getElementById("restore-mixed-state-banner");
+  const mixedMsg = document.getElementById("restore-mixed-state-message");
+  if (mixedBanner && mixedMsg) {
+    mixedBanner.hidden = !mixedRestore;
+    if (mixedRestore) {
+      const filesSuffix =
+        mixedRestore.failedFiles.length > 0
+          ? ` Files affected: ${mixedRestore.failedFiles.join(", ")}.`
+          : "";
+      const refSuffix = mixedRestore.journalFile
+        ? ` Details recorded in pre-restore-backups/${mixedRestore.journalFile}.`
+        : "";
+      mixedMsg.textContent = `${mixedRestore.reason}${filesSuffix}${refSuffix}`;
+    } else {
+      mixedMsg.textContent = "";
+    }
+  }
+
   renderEncryptionState(view);
 
   element<HTMLSelectElement>("windowMode").value = view.windowMode;

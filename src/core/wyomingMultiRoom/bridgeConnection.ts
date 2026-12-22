@@ -12,6 +12,7 @@ import {
   AUTHENTICATED_PAUSE_HIGH_WATER,
   AUTHENTICATED_RESUME_LOW_WATER,
   DEFAULT_MAX_PENDING_FRAMES,
+  MAX_UTTERANCE_AUDIO_BYTES,
 } from "./constantsAndHelpers.ts";
 import type {
   HardwareMuteState,
@@ -100,9 +101,18 @@ export function handleWyomingBridgeConnection(
   };
   let detachScrubber: (() => void) | null = null;
   const queuedEvents: WyomingEvent[] = [];
+  let queuedAudioBytes = 0;
+  let queuedControlEvents = 0;
+  let activeOutboundWrites = 0;
   let drainingQueue = false;
   let pausedForBackpressure = false;
   let forceDestroyTimer: ReturnType<typeof setTimeout> | null = null;
+  const maxQueuedAudioBytes = Math.max(
+    deps.maxSocketBackpressureBytes * 16,
+    MAX_UTTERANCE_AUDIO_BYTES,
+  );
+  const pauseAudioHighWaterBytes = Math.max(64 * 1024, deps.maxSocketBackpressureBytes);
+  const resumeAudioLowWaterBytes = Math.floor(pauseAudioHighWaterBytes / 2);
 
   const scrubPendingChunks = (): { bytesZeroized: number; residualNonZeroBytes: number } => {
     let bytesZeroized = 0;
@@ -147,6 +157,12 @@ export function handleWyomingBridgeConnection(
         resolveDrain(false);
         return;
       }
+      // In Node.js, "drain" is only emitted when writableNeedDrain is true; returning immediately
+      // avoids deadlocking when maxSocketBackpressureBytes is below socket.writableHighWaterMark.
+      if (!socket.writableNeedDrain) {
+        resolveDrain(true);
+        return;
+      }
       let settled = false;
       const finish = (ok: boolean): void => {
         if (settled) return;
@@ -159,11 +175,50 @@ export function handleWyomingBridgeConnection(
       };
       const onDrain = (): void => finish(!state.closed && !socket.destroyed && socket.writable);
       const onFail = (): void => finish(false);
-      const timer = setTimeout(() => finish(false), deps.requestTimeoutMs);
+      // Wait cleanly for kernel drain up to the connection idle timeout so long streamed replies
+      // never cut off mid-utterance while the peer is actively reading.
+      const timer = setTimeout(() => {
+        finish(false);
+        state.closed = true;
+        if (!socket.destroyed) socket.destroy();
+      }, Math.max(deps.requestTimeoutMs, deps.idleTimeoutMs));
       timer.unref?.();
       socket.once("drain", onDrain);
       socket.once("close", onFail);
       socket.once("error", onFail);
+    });
+
+  const writeWithCallback = (encoded: Buffer): Promise<boolean> =>
+    new Promise<boolean>((resolveWrite) => {
+      if (state.closed || socket.destroyed || !socket.writable) {
+        resolveWrite(false);
+        return;
+      }
+      let settled = false;
+      const finish = (ok: boolean): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        socket.off("close", onFail);
+        socket.off("error", onFail);
+        resolveWrite(ok);
+      };
+      const onFail = (): void => finish(false);
+      const timer = setTimeout(() => {
+        finish(false);
+        state.closed = true;
+        if (!socket.destroyed) socket.destroy();
+      }, Math.max(deps.requestTimeoutMs, deps.idleTimeoutMs));
+      timer.unref?.();
+      socket.once("close", onFail);
+      socket.once("error", onFail);
+      try {
+        socket.write(encoded, (err) => {
+          finish(!err && !state.closed && !socket.destroyed && socket.writable);
+        });
+      } catch {
+        finish(false);
+      }
     });
 
   const writeEventAsync = async (ev: WyomingEvent): Promise<boolean> => {
@@ -179,15 +234,25 @@ export function handleWyomingBridgeConnection(
       }
       return false;
     }
-    if (socket.writableLength >= deps.maxSocketBackpressureBytes) {
-      if (!(await waitForDrain())) return false;
+    activeOutboundWrites += 1;
+    try {
+      if (socket.writableLength >= deps.maxSocketBackpressureBytes && socket.writableNeedDrain) {
+        if (!(await waitForDrain())) return false;
+      }
+      if (state.closed || socket.destroyed || !socket.writable) return false;
+      if (socket.writableLength >= deps.maxSocketBackpressureBytes && !socket.writableNeedDrain) {
+        if (!(await writeWithCallback(encoded))) return false;
+        if (socket.writableNeedDrain && !(await waitForDrain())) return false;
+        return true;
+      }
+      const ok = socket.write(encoded);
+      if (!ok && socket.writableNeedDrain) {
+        if (!(await waitForDrain())) return false;
+      }
+      return true;
+    } finally {
+      activeOutboundWrites = Math.max(0, activeOutboundWrites - 1);
     }
-    if (state.closed || socket.destroyed || !socket.writable) return false;
-    const ok = socket.write(encoded);
-    if (!ok && socket.writableLength >= Math.floor(deps.maxSocketBackpressureBytes / 2)) {
-      if (!(await waitForDrain())) return false;
-    }
-    return true;
   };
 
   const cleanup = (): void => {
@@ -258,6 +323,14 @@ export function handleWyomingBridgeConnection(
 
   socket.setTimeout(deps.idleTimeoutMs);
   socket.on("timeout", () => {
+    if (
+      !state.closed &&
+      (drainingQueue || queuedEvents.length > 0 || activeOutboundWrites > 0)
+    ) {
+      // Node.js socket "timeout" is one-shot; re-arm so the socket is still reaped once idle.
+      socket.setTimeout(deps.idleTimeoutMs);
+      return;
+    }
     state.closed = true;
     socket.destroy();
   });
@@ -349,21 +422,33 @@ export function handleWyomingBridgeConnection(
     bindSatelliteFromData,
   };
 
+  const maybeResumeSocket = (): void => {
+    if (
+      pausedForBackpressure &&
+      queuedEvents.length <= AUTHENTICATED_RESUME_LOW_WATER &&
+      queuedAudioBytes <= resumeAudioLowWaterBytes &&
+      !state.closed &&
+      !socket.destroyed
+    ) {
+      pausedForBackpressure = false;
+      socket.resume();
+    }
+  };
+
   const drainQueue = async (): Promise<void> => {
     if (drainingQueue) return;
     drainingQueue = true;
     try {
       while (!state.closed && queuedEvents.length > 0) {
         const ev = queuedEvents.shift();
-        if (
-          pausedForBackpressure &&
-          queuedEvents.length <= AUTHENTICATED_RESUME_LOW_WATER &&
-          !state.closed &&
-          !socket.destroyed
-        ) {
-          pausedForBackpressure = false;
-          socket.resume();
+        if (ev) {
+          if (ev.type === "audio-chunk") {
+            queuedAudioBytes = Math.max(0, queuedAudioBytes - (ev.payload?.length ?? 0));
+          } else {
+            queuedControlEvents = Math.max(0, queuedControlEvents - 1);
+          }
         }
+        maybeResumeSocket();
         if (!ev) continue;
         try {
           await processWyomingBridgeEvent(eventCtx, ev);
@@ -379,15 +464,7 @@ export function handleWyomingBridgeConnection(
       }
     } finally {
       drainingQueue = false;
-      if (
-        pausedForBackpressure &&
-        queuedEvents.length <= AUTHENTICATED_RESUME_LOW_WATER &&
-        !state.closed &&
-        !socket.destroyed
-      ) {
-        pausedForBackpressure = false;
-        socket.resume();
-      }
+      maybeResumeSocket();
     }
   };
 
@@ -408,20 +485,43 @@ export function handleWyomingBridgeConnection(
     }
     for (const ev of events) {
       if (state.closed) break;
-      const hardLimit = state.authenticated
-        ? AUTHENTICATED_HARD_QUEUE_CAP
-        : DEFAULT_MAX_PENDING_FRAMES;
-      if (queuedEvents.length >= hardLimit) {
+      const isAudioChunk = ev.type === "audio-chunk";
+      const payloadBytes = isAudioChunk ? (ev.payload?.length ?? 0) : 0;
+      if (!state.authenticated) {
+        if (queuedEvents.length >= DEFAULT_MAX_PENDING_FRAMES) {
+          closeSocketWithFrame({
+            type: "error",
+            data: { code: "rate_limited", text: "Too many queued Wyoming frames." },
+          });
+          return;
+        }
+      } else if (isAudioChunk) {
+        // Bound authenticated audio queues strictly by byte budget + socket pause/resume
+        // backpressure rather than disconnecting long replies sent in small chunks.
+        if (queuedAudioBytes + payloadBytes > maxQueuedAudioBytes) {
+          closeSocketWithFrame({
+            type: "error",
+            data: { code: "audio_too_large", text: "Queued Wyoming audio exceeded byte limit." },
+          });
+          return;
+        }
+      } else if (queuedControlEvents >= AUTHENTICATED_HARD_QUEUE_CAP) {
         closeSocketWithFrame({
           type: "error",
-          data: { code: "rate_limited", text: "Too many queued Wyoming frames." },
+          data: { code: "rate_limited", text: "Too many queued Wyoming control frames." },
         });
         return;
       }
       queuedEvents.push(ev);
+      if (isAudioChunk) {
+        queuedAudioBytes += payloadBytes;
+      } else {
+        queuedControlEvents += 1;
+      }
       if (
         state.authenticated &&
-        queuedEvents.length >= AUTHENTICATED_PAUSE_HIGH_WATER &&
+        (queuedEvents.length >= AUTHENTICATED_PAUSE_HIGH_WATER ||
+          queuedAudioBytes >= pauseAudioHighWaterBytes) &&
         !pausedForBackpressure
       ) {
         pausedForBackpressure = true;

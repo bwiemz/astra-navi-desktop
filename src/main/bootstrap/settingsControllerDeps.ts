@@ -297,6 +297,7 @@ export function buildSettingsControllerDeps(
       app.exit(0);
     },
     encryptedStore: () => ctx.getDaemon()?.getEncryptedStore() ?? null,
+    restoreMixedStateWarning: () => ctx.getDaemon()?.getRestoreMixedStateWarning() ?? null,
     encryptionLockState: () => {
       const err = ctx.getLockedEncryptionError();
       return err

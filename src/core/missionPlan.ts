@@ -359,6 +359,27 @@ export class MissionBoard {
         mission.state = "planned";
         changed = true;
       }
+      if (
+        this.deps.handsOff !== undefined &&
+        !this.deps.handsOff() &&
+        mission.state === "blocked" &&
+        mission.pausedByHandsOff &&
+        !mission.steps.some(
+          (step) =>
+            step.state === "interrupted" || step.state === "failed" || step.state === "refused",
+        )
+      ) {
+        mission.state = "planned";
+        mission.pausedByHandsOff = null;
+        mission.note = null;
+        this.pushThread(
+          mission,
+          { from: "mission" },
+          "state",
+          'Resumed after "Hands off the controls" was turned off.',
+        );
+        changed = true;
+      }
     }
     this.missions = found;
     if (this.deps.encryptedStore) {
@@ -630,6 +651,7 @@ export class MissionBoard {
     mission.state = "cancelled";
     mission.finishedAt = this.now().toISOString();
     mission.note = null;
+    mission.pausedByHandsOff = null;
     // A stop that cannot be written down still stops what is running now.
     this.halt(id);
     let clearedRecovery = false;
@@ -699,6 +721,7 @@ export class MissionBoard {
     }
     mission.state = "planned";
     mission.note = null;
+    mission.pausedByHandsOff = null;
     this.pushThread(mission, { from: "pc" }, "state", "Resumed from the PC.");
     await this.save();
     if (clearedRecovery) {
@@ -754,6 +777,7 @@ export class MissionBoard {
     }
     mission.state = "blocked";
     mission.note = "Paused from Mission Control.";
+    mission.pausedByHandsOff = null;
     this.pushThread(mission, { from: "pc" }, "state", "Paused from Mission Control.");
     await this.save();
     if (mission.pinnedToDevices) this.notifyPinned();
@@ -784,6 +808,7 @@ export class MissionBoard {
     }
     mission.state = "blocked";
     mission.finishedAt = null;
+    mission.pausedByHandsOff = null;
     mission.note = `Rolled back to step ${resetFrom + 1} checkpoint.`;
     this.pushThread(mission, { from: "pc" }, "state", mission.note);
     await this.save();
@@ -824,13 +849,21 @@ export class MissionBoard {
   /**
    * Pauses every active (`running`, `planned`, `awaiting_approval`) mission into `blocked`
    * state without discarding completed steps, aborting running commands immediately first.
+   * When `options.byHandsOff` is true, idle/scheduled missions (`planned` / `awaiting_approval`
+   * with no running step) record `pausedByHandsOff` so turning Hands-Off back off restores them
+   * cleanly while interrupted running missions remain blocked pending owner review.
    */
-  async pauseAll(reason = 'Paused because "Hands off the controls" was enabled.'): Promise<number> {
+  async pauseAll(
+    reason = 'Paused because "Hands off the controls" was enabled.',
+    options?: { byHandsOff?: boolean },
+  ): Promise<number> {
     this.abortActiveSync();
     await this.ensureLoaded();
     let paused = 0;
     let anyPinned = false;
     const pausedMissions: DurableMission[] = [];
+    const byHandsOff = options?.byHandsOff === true;
+    const pausedAt = this.now().toISOString();
     for (const mission of this.missions) {
       if (
         mission.state !== "running" &&
@@ -839,6 +872,9 @@ export class MissionBoard {
       ) {
         continue;
       }
+      const previousState = mission.state;
+      const hadRunningStep =
+        previousState === "running" || mission.steps.some((step) => step.state === "running");
       this.halt(mission.id);
       this.retryNotBefore.delete(mission.id);
       for (const step of mission.steps) {
@@ -847,6 +883,14 @@ export class MissionBoard {
       }
       mission.state = "blocked";
       mission.note = reason;
+      if (byHandsOff && !hadRunningStep) {
+        mission.pausedByHandsOff = {
+          previousState: previousState === "awaiting_approval" ? "awaiting_approval" : "planned",
+          pausedAt,
+        };
+      } else {
+        mission.pausedByHandsOff = null;
+      }
       this.pushThread(mission, { from: "pc" }, "state", reason);
       paused += 1;
       if (mission.pinnedToDevices) anyPinned = true;
@@ -862,6 +906,54 @@ export class MissionBoard {
       }
     }
     return paused;
+  }
+
+  /**
+   * Restores idle/scheduled missions that were paused strictly by "Hands off the controls"
+   * back to `"planned"` state and reschedules their wake timers. Missions with interrupted,
+   * failed, or refused steps remain `"blocked"` until the owner explicitly resumes them.
+   */
+  async resumeHandsOffPaused(): Promise<number> {
+    await this.ensureLoaded();
+    let resumed = 0;
+    let anyPinned = false;
+    const toAdvance: string[] = [];
+    for (const mission of this.missions) {
+      if (mission.state !== "blocked" || !mission.pausedByHandsOff) continue;
+      const hasStoppedStep = mission.steps.some(
+        (step) =>
+          step.state === "interrupted" || step.state === "failed" || step.state === "refused",
+      );
+      if (hasStoppedStep) {
+        mission.pausedByHandsOff = null;
+        continue;
+      }
+      for (const step of mission.steps) {
+        if (step.state === "asking") step.state = "waiting";
+      }
+      mission.state = "planned";
+      mission.pausedByHandsOff = null;
+      mission.note = null;
+      this.pushThread(
+        mission,
+        { from: "pc" },
+        "state",
+        'Resumed after "Hands off the controls" was turned off.',
+      );
+      resumed += 1;
+      toAdvance.push(mission.id);
+      if (mission.pinnedToDevices) anyPinned = true;
+    }
+    if (resumed > 0) {
+      await this.save().catch((error: unknown) =>
+        console.warn("[missions] could not save hands-off resume:", error),
+      );
+      if (anyPinned) this.notifyPinned();
+      if (!this.disposed) {
+        for (const id of toAdvance) this.advance(id);
+      }
+    }
+    return resumed;
   }
 
   /** Stops everything, for when she closes. What was running is found interrupted next time. */
@@ -964,6 +1056,7 @@ export class MissionBoard {
       const mission = this.missions.find((entry) => entry.id === id);
       if (!mission || signal.aborted) return;
       if (mission.state !== "planned" && mission.state !== "running") return;
+      if (this.deps.handsOff?.() === true) return;
       // The wait between two tries is never cut short, whoever asked to look again now.
       const notBefore = this.retryNotBefore.get(id);
       if (notBefore !== undefined) {
