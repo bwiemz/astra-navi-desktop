@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-22T02:24:34.103Z",
-  "attestedCommit": "0c7a9ddc682e744621d4811b0361a3c054e16d3b",
+  "generatedAt": "2026-12-22T02:54:49.734Z",
+  "attestedCommit": "cbec4ffeb161b3ab517f9483302d57f2678765c3",
   "tierCounts": {
     "A": 84,
     "B": 99,
@@ -633,8 +633,8 @@
       "claimId": "CLM-25",
       "tier": "B",
       "status": "verified",
-      "attestedCommit": "37142ee89e3fdc783094e1438fb7721b42049a52",
-      "attestedAt": "2026-12-22T02:03:57.850Z",
+      "attestedCommit": "cbec4ffeb161b3ab517f9483302d57f2678765c3",
+      "attestedAt": "2026-12-22T02:54:49.734Z",
       "rowDigest": "6bc339bb3a85f3c7f124c01f69f67761a04c0685d39cd2fbef9c56896abeb50f",
       "citedFiles": {
         "plugins/coding-companion/manifest.json": "1cbb81630adebb5aa7bd5173202512809f175558ae0abf11bca6d111dd241c94",
@@ -650,7 +650,7 @@
         "src/daemon/runtime.ts": "2edee665c649773f13b9101e0de8e7bc3ff4333a0232b82932d1460558e9df83",
         "src/main/wave2Ipc.ts": "6911093b31e7d54f7918edf690690af5fe42c67e276875db5d5b9225107612e0",
         "tests/pluginApprovalWiring.test.ts": "db31b63c53d156af197a818282721112d957971d74c741ac62a49683bd12cfe3",
-        "tests/pluginBuildAndDecoupling.test.ts": "2fa05ebc0633da81eb37e8b701590072fe1758e53c629100d1fba8f28258e4bc",
+        "tests/pluginBuildAndDecoupling.test.ts": "624c3d74e00cd3ed4b11ecfd989e1b002bb81d9f85d63f349ba347c24b10581f",
         "tests/pluginBundledHonesty.test.ts": "d77b7219a009ab9b36696de4cb2b3cbdf11b519e590ba3803b589139a1b4d60d",
         "tests/pluginConnectionsDaemon.test.ts": "4f234e677aa440e9ddfe9aaa2427ac78330e619d4bdaf39c89d44c8230d49070",
         "tests/pluginManifestServerApproval.test.ts": "4ab4833e811cd3078528a265d56ce1baa74449d6996bd2d73d30aa73eb4fe294",
@@ -663,7 +663,7 @@
         "tests/wave2Workbench.test.ts": "ff9e2ff14f59671069a0fb60e73ad901a68dc8f856a7361675c117ad321ce620",
         "tests/workbenchPageExtensions.test.ts": "ed4069af7acac2c653438a0ea2f8821bfda775a80f016c366fb1016f691f066f"
       },
-      "attestationDigest": "cd0b742ff0391260c609f32f7d08dce3b922deda9055438cb88725b2536010ce"
+      "attestationDigest": "d566d24406959a354791e9f0af078dbbfbc60dc508977eaab10d832484506e2c"
     },
     "CLM-26": {
       "claimId": "CLM-26",
@@ -1841,8 +1841,8 @@
       "claimId": "CLM-81",
       "tier": "C",
       "status": "verified",
-      "attestedCommit": "37142ee89e3fdc783094e1438fb7721b42049a52",
-      "attestedAt": "2026-12-22T02:03:57.850Z",
+      "attestedCommit": "cbec4ffeb161b3ab517f9483302d57f2678765c3",
+      "attestedAt": "2026-12-22T02:54:49.734Z",
       "rowDigest": "2594ffc90a31467dd486c3007d982fb1b567882da28513868c6e66e2dcbb5ea5",
       "citedFiles": {
         "PRIVACY.md": "5d062de6cf10b0f2f4e7ea38246f55e425cbc2e713418fdef433425f1101cd9b",
@@ -1858,10 +1858,10 @@
         "src/core/workspaceBackendSelect.ts": "a6ca418ee03f5736888dc03e72d480fcf3e2637a20eba5f808d9b33e76b5674f",
         "src/renderer/settings.html": "c1bd68b961931338a5506b864e3b339312a7f615b0954a36313bc911232050d9",
         "src/shared/windowsAgentPlatform.ts": "6d4e0e74b3a28e841bc1f66df50709ea5d41f892876cdab2d5d3930bee6ebf08",
-        "tests/settingsPageWindowsAgentPlatform.test.ts": "c659715d680f7248e0055dcb0d8ec26b81b8578b79e376c6e7c107c6f4a70dd7",
+        "tests/settingsPageWindowsAgentPlatform.test.ts": "b27468cdd8b7ce50a11773a66c887fb6f9ae3e73483125ff18e2a8cbe4b56b53",
         "tests/windowsAgentPlatform.test.ts": "07bad77065d4dbfa6ecdffd412cff2b467a4190fef296b82710f452a10a98d85"
       },
-      "attestationDigest": "9b56e9fcdac5af5918b2889a1041e0360a73256b77e2b116f948abdfd4932709"
+      "attestationDigest": "d9baed579e263cd6a51c4eafc02146b1aafea6427822be295408337be7746aeb"
     },
     "CLM-82": {
       "claimId": "CLM-82",
