@@ -1,5 +1,5 @@
 import { generateKeyPairSync, sign } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import vm from "node:vm";
@@ -998,10 +998,21 @@ describe("Phase 5 Track p5-voice-omni (VO-8a, VO-5, VO-6, VO-7)", () => {
       const plainWriteSync = /\bwriteFileSync\b/;
 
       for (const rel of files) {
-        const src = readFileSync(join(ROOT, rel), "utf8");
-        expect(staticMlImport.test(src), `${rel} must not statically import ML runtimes`).toBe(false);
-        expect(unsafeHtml.test(src), `${rel} must not use unsafe HTML sinks`).toBe(false);
-        expect(plainWriteSync.test(src), `${rel} must not call writeFileSync`).toBe(false);
+        const siblingDir = join(ROOT, rel.replace(/\.ts$/, ""));
+        const targets = [
+          rel,
+          ...(existsSync(siblingDir)
+            ? readdirSync(siblingDir)
+                .filter((name) => name.endsWith(".ts"))
+                .map((name) => `${rel.replace(/\.ts$/, "")}/${name}`)
+            : []),
+        ];
+        for (const targetRel of targets) {
+          const src = readFileSync(join(ROOT, targetRel), "utf8");
+          expect(staticMlImport.test(src), `${targetRel} must not statically import ML runtimes`).toBe(false);
+          expect(unsafeHtml.test(src), `${targetRel} must not use unsafe HTML sinks`).toBe(false);
+          expect(plainWriteSync.test(src), `${targetRel} must not call writeFileSync`).toBe(false);
+        }
       }
     });
   });
